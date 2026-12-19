@@ -767,7 +767,7 @@ impl NvidiaOpen {
                 return served_system(served, policy);
             }
         }
-        let vmo = VmObject::new_physical(start, pages);
+        let vmo = VmObject::new_physical(start, pages)?;
         // A VMO nobody has mapped yet always takes a policy; Linux answers a
         // caching it cannot encode with ENXIO.
         vmo.set_cache_policy(policy).map_err(|_| LxError::ENXIO)?;

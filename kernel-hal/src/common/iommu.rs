@@ -63,6 +63,24 @@ pub trait DmaDomain: Send + Sync {
     /// The caller never asks for a page of [`reserved`](Self::reserved).
     fn unmap(&self, paddr: PhysAddr, len: usize);
 
+    /// Make the accesses of `len` bytes at `paddr`, pages a grant already
+    /// put in the domain, exactly `flags`: fewer when a grant that asked
+    /// for more has ended, and back to what they were when a grant that
+    /// widened them failed. When this answers `Ok` the device can no longer
+    /// do what `flags` leaves out: the rewrite is in memory and the unit's
+    /// translation caches have been invalidated. An `Err` may leave a page
+    /// with its old accesses or its new ones, so the caller takes it out
+    /// with [`unmap`](Self::unmap): fail closed, never with more than it
+    /// was given.
+    ///
+    /// The default takes the pages out and puts them back, which leaves the
+    /// device without them for an instant; a backend that can rewrite a
+    /// leaf in place and invalidate after it does that instead.
+    fn set_access(&self, paddr: PhysAddr, len: usize, flags: MMUFlags) -> HalResult {
+        self.unmap(paddr, len);
+        self.map(paddr, len, flags)
+    }
+
     /// Let the device raise only the interrupts whose vectors are in
     /// `vectors` (sent to the CPU the kernel routes device interrupts to),
     /// and drop every other message it writes to the interrupt window: a

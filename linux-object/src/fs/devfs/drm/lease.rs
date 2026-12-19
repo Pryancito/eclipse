@@ -129,7 +129,7 @@ pub fn lease_holds(file: usize, obj: u32) -> bool {
         .leases
         .iter()
         .find(|l| l.lessee == file)
-        .map_or(true, |l| l.objects.contains(&obj))
+        .is_none_or(|l| l.objects.contains(&obj))
 }
 
 /// The lease side of `drm_file_free` for the open `file`, at its last close:

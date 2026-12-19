@@ -140,9 +140,10 @@ pub fn paddr_recently_freed_dma(paddr: usize) -> Option<u64> {
 // sit in this file, which nothing but an x86 bare build compiles.
 
 /// Pin `[paddr, paddr+pages*PAGE)` against returning to the frame pool.
-/// Called from `VmObject::new_physical`.
-pub fn dma_pin_user(paddr: usize, pages: usize) {
-    crate::dma_pin::pin(paddr, pages);
+/// Called from `VmObject::new_physical`, which makes no VMO on `Err`: the
+/// kernel heap had no room to record the pin.
+pub fn dma_pin_user(paddr: usize, pages: usize) -> crate::HalResult {
+    crate::dma_pin::pin(paddr, pages)
 }
 
 /// Drop one pin. When the last pin on a range goes away, any DMA free that was

@@ -202,7 +202,7 @@ mod tests {
         // genuinely exclusive, which is what a physical window models.
         let frames = PhysFrame::new_contiguous(2, 0);
         assert_eq!(frames.len(), 2, "could not reserve two contiguous frames");
-        let vmo = VmObject::new_physical(frames[0].paddr(), 2);
+        let vmo = VmObject::new_physical(frames[0].paddr(), 2).unwrap();
         assert_eq!(vmo.cache_policy(), CachePolicy::Uncached);
         super::super::tests::read_write(&vmo);
     }
@@ -213,7 +213,7 @@ mod tests {
     fn with_window(f: impl FnOnce(&VmObject, usize)) {
         let frames = PhysFrame::new_contiguous(2, 0);
         assert_eq!(frames.len(), 2, "could not reserve two contiguous frames");
-        let vmo = VmObject::new_physical(frames[0].paddr(), 2);
+        let vmo = VmObject::new_physical(frames[0].paddr(), 2).unwrap();
         let len = vmo.len();
         assert_eq!(len, 2 * PAGE_SIZE);
         f(&vmo, len);

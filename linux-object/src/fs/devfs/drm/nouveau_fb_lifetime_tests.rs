@@ -235,8 +235,8 @@ fn the_cpu_map_cache_lets_go_of_objects_that_are_gone_and_only_those() {
     let live = gem_mmap::DRIVER_HANDLE_BASE + 0x5b;
     gem_mmap::register(gone, 0x2_0000, 4096, 1);
     gem_mmap::register(live, 0x3_0000, 4096, 1);
-    let mapped = nouveau_cpu_vmo(gone, 0x2_0000, 4096);
-    let _ = nouveau_cpu_vmo(live, 0x3_0000, 4096);
+    let mapped = nouveau_cpu_vmo(gone, 0x2_0000, 4096).unwrap();
+    let _ = nouveau_cpu_vmo(live, 0x3_0000, 4096).unwrap();
     assert!(cpu_vmo_cached(gone) && cpu_vmo_cached(live));
     // Still in the table: kept.
     nouveau_cpu_vmo_forget_if_gone(live);

@@ -865,7 +865,7 @@ impl DrmDev {
             // and an mmap that fails to install was still a client that
             // needed this object host-visible.
             zcore_drivers::scheme::gem_mmap::note_host_pa_handed_out(handle_id);
-            Ok(drm::nouveau_cpu_vmo(handle_id, phys_addr, size as usize))
+            drm::nouveau_cpu_vmo(handle_id, phys_addr, size as usize).map_err(|_| FsError::NoMemory)
         } else {
             Err(FsError::InvalidParam)
         }
