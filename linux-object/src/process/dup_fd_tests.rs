@@ -82,6 +82,7 @@ pub(super) fn a_process() -> LinuxProcess {
         root_inode: kernel_hal::sync::RwLock::new(Log::new()),
         mnt_ns: kernel_hal::sync::RwLock::new(crate::fs::MountNamespace::initial()),
         nsproxy: kernel_hal::sync::RwLock::new(super::NsProxy::initial()),
+        exec_claimed: core::sync::atomic::AtomicBool::new(false),
         own_user_ns: core::sync::atomic::AtomicBool::new(false),
         pid: crate::process::PidNumber::new(crate::process::PidNamespace::initial()),
         pid_ns_for_children: kernel_hal::sync::RwLock::new(None),
