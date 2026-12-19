@@ -1364,7 +1364,7 @@ impl DrmDev {
                 //    after labwc's first page-flip swallowed labwc's completion
                 //    -- wlroots waited on it forever and the desktop froze on
                 //    its first frame until a VT cycle forced a re-enable. Events
-                //    are now cancelled only when the flip-owning process EXITS
+                //    are now cancelled only when the process that queued them EXITS
                 //    (drm::cancel_events_for_exit in release_process).
                 //  * set_atomic_client(false): DRM_CLIENT_CAP_ATOMIC is
                 //    per-file in Linux and never revoked by a master drop;
