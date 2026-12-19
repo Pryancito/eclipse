@@ -6318,24 +6318,25 @@ impl DrmScheme for NvidiaGpu {
             );
         }
         // Linux frees a BO only once the fences on its reservation have
-        // signaled (`ttm_bo_release`): a close by the last holder while a
-        // ring still has the buffer queued -- the compositor's blit of a
-        // client's frame, a pushbuffer its client is done with -- must not
-        // hand the memory back under the GPU, nor unmap it from a VAS the
-        // ring is still translating through. Every ring whose VM maps the
-        // object, and the caller's own, that still has work queued gets a
-        // probe fence (`ring_idle_probe`, as `CPU_PREP` waits); the memory
-        // and the mappings go once those have passed
-        // (`reap_deferred_frees`), the handle went above.
+        // signaled (`ttm_bo_release`): ring readers need probes, and the
+        // display front end is a separate asynchronous reader. A surfaceflip
+        // submit returns before fetch completes, so drain it before freeing.
         let probes = self.buffer_ring_probes(handle, owner_pid);
-        if !probes.is_empty() {
+        let display_device = if self.surfaceflip_state.load(Ordering::Acquire) == 1 {
+            *self.rm_device_instance.lock()
+        } else {
+            None
+        };
+        let display_pending = display_device
+            .is_some_and(|dev| surfaceflip_drain(dev).is_none());
+        if !probes.is_empty() || display_pending {
             let mappings = self.take_vm_mappings(|m| m.gem_handle == handle);
             log::info!(
-                "[nouveau-uapi] GEM_CLOSE handle={} h_memory={:#010x}: {} ring(s) still have it queued (ctx {:?}); {} mapping(s) and the memory go once they have passed",
+                "[nouveau-uapi] GEM_CLOSE handle={} h_memory={:#010x}: {} ring(s) pending, display_fetch_pending={}; {} mapping(s) and memory deferred",
                 handle,
                 obj.h_memory,
                 probes.len(),
-                probes.iter().map(|p| p.ctx_idx).collect::<Vec<_>>(),
+                display_pending,
                 mappings.len()
             );
             self.nouveau_deferred_frees.lock().push(DeferredGemFree {
@@ -6346,6 +6347,7 @@ impl DrmScheme for NvidiaGpu {
                 phys: obj.phys_addr,
                 mappings,
                 probes,
+                display_device: if display_pending { display_device } else { None },
                 born_us: unsafe { crate::bus::drivers_timer_now_as_micros() },
             });
             return true;
