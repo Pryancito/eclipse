@@ -2623,7 +2623,7 @@ fn transfer_locked(
     // the counter here handles as the binary slot all the same.
     obj.chain = dst_point > 0;
     // `signaled` = dst advanced (wake waiters on the landed point).
-    // `submitted` = a HW fence was attached but has not landed yet — same
+    // `submitted` = a HW fence was attached but has not landed yet -- same
     // announcement [`attach_hw_fence`] makes, so SYNCOBJ_EVENTFD /
     // sync_file pollers re-arm when waiters already sit on `dst`. Without
     // it, `export_fence` (GLX/DRI3 SYNC_FD) copied the fence onto the

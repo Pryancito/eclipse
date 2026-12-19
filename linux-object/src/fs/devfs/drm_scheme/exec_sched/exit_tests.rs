@@ -102,7 +102,8 @@ fn signal_of(fence: u32) -> u32 {
 }
 
 fn run_now(driver: &Arc<dyn DrmScheme>, job: &Job) {
-    async_std::task::block_on(run(driver, job));
+    // No entity at this key: nothing sent straight from an ioctl to wait for.
+    async_std::task::block_on(run((0, u32::MAX), driver, job));
 }
 
 /// A queued its jobs and exited, with nobody to inherit them: none reaches

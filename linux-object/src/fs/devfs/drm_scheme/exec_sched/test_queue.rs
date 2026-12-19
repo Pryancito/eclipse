@@ -85,26 +85,20 @@ impl Queue {
         let fence = syncobj::create_scheduled(pid);
         let mut entities = ENTITIES.lock();
         let driver: Arc<dyn DrmScheme> = Arc::new(Card);
-        entities
+        let e = entities
             .entry(self.key)
-            .or_insert_with(|| Entity {
-                active_pid: None,
-                active_fence: None,
-                active_state: None,
-                jobs: VecDeque::new(),
-                driver,
-                _file: self._file.clone(),
-            })
-            .jobs
-            .push_back(Job {
-                msg: Vec::new(),
-                cmd: 0,
-                waits: (Vec::new(), Vec::new()),
-                fence: Some(fence),
-                pid,
-                queued_us: 0,
-                state: waiting(),
-            });
+            .or_insert_with(|| Entity::new(driver, self._file.clone()));
+        let seq = e.take_seq();
+        e.insert(Job {
+            msg: Vec::new(),
+            cmd: 0,
+            waits: (Vec::new(), Vec::new()),
+            fence: Some(fence),
+            pid,
+            queued_us: 0,
+            state: waiting(),
+            seq,
+        });
         IN_QUEUE.fetch_add(1, Ordering::Relaxed);
         fence
     }
