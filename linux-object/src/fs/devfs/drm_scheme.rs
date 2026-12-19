@@ -3090,6 +3090,12 @@ impl DrmDev {
                 };
                 enc.possible_crtcs = 1; // bitmask: CRTC index 0
                 enc.possible_clones = 0;
+                // An encoder is no lease object, so a lessee may look it up,
+                // but it sees only its own CRTCs through it
+                // (`drm_mode_getencoder`: `drm_lease_held` on the CRTC,
+                // `drm_lease_filter_crtcs` on the mask).
+                enc.crtc_id = self.lease_visible_crtc(enc.crtc_id);
+                enc.possible_crtcs = self.lease_filter_crtcs(enc.possible_crtcs);
                 Ok(0)
             }
             DRM_IOCTL_MODE_GETCRTC => {
@@ -3176,9 +3182,12 @@ impl DrmDev {
             DRM_IOCTL_MODE_GETPLANE => {
                 let res = unsafe { &mut *(data as *mut DrmModeGetPlane) };
                 if let Some(plane) = drm::get_plane_on(self.minor, res.plane_id) {
-                    res.crtc_id = plane.crtc_id;
+                    // A lessee's plane may sit on, or reach, CRTCs its lease
+                    // does not hold; it sees only its own
+                    // (`drm_mode_getplane`).
+                    res.crtc_id = self.lease_visible_crtc(plane.crtc_id);
                     res.fb_id = plane.fb_id;
-                    res.possible_crtcs = plane.possible_crtcs;
+                    res.possible_crtcs = self.lease_filter_crtcs(plane.possible_crtcs);
                     // `drm_mode_getplane` writes `gamma_size = 0` after the
                     // lookup ("FIXME: Plane gamma"); the caller's value was
                     // left as it came, so a client read its own garbage back.
