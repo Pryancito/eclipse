@@ -857,10 +857,19 @@ fn the_x86_entry_forgets_a_write_and_nothing_else() {
     let mut global = X86PTE::from_raw(fresh.raw() | X86_DIRTY | X86_GLOBAL);
     assert!(!global.clear_dirty());
     assert_eq!(global.dirty(), Some(true));
-    // Nor a huge leaf, whose one bit speaks for 512 pages.
-    let mut huge = X86PTE::from_raw(fresh.raw() | X86_DIRTY | X86_PS);
-    assert!(!huge.clear_dirty());
-    assert_eq!(huge.dirty(), Some(true));
+    // Bit 7 is NOT consulted. At the one level this is called from (the 4 KiB
+    // table, reached through `p1_table_of_mut`) bit 7 is the PAT bit, not PS,
+    // so a write-combining 4 KiB mapping sets it and the level-agnostic
+    // `is_leaf()` calls it a huge leaf. Refusing on it left every WC page
+    // reading clean for ever (9999efc). A huge leaf never reaches here.
+    let mut wc = X86PTE::from_raw(fresh.raw() | X86_DIRTY | X86_PS);
+    assert!(wc.clear_dirty());
+    assert_eq!(wc.dirty(), Some(false));
+    assert_eq!(
+        wc.raw(),
+        fresh.raw() | X86_PS,
+        "only bit 6 goes: the PAT bit stays"
+    );
 }
 
 /// The two formats that cannot say whether a page was written cannot

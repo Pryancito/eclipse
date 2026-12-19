@@ -195,3 +195,49 @@ fn a_c_string_whose_nul_would_land_on_a_page_it_may_not_write_is_refused() {
     assert_eq!(bytes_at(at + PAGE_SIZE - 2, 2), b"a\0");
     allow_user_access(at + PAGE_SIZE, PAGE_SIZE, MMUFlags::WRITE);
 }
+
+/// A futex word is loaded and stored by the caller itself, as an atomic,
+/// never through this pointer's own `read`/`write`: `check_for` is the only
+/// thing that asks whether the page allows that, and it must ask for the
+/// access the caller will make and not merely whether the page is there.
+///
+/// `FUTEX_WAIT` only reads the word; `FUTEX_WAKE_OP` and the requeue pair
+/// read and write it (`linux_syscall::misc`). On a read-only page the first
+/// must work and the second must be `EFAULT`.
+#[test]
+fn a_futex_word_is_checked_for_the_access_its_caller_will_make() {
+    install();
+    let at = pages(1, 0);
+    refuse_user_access(at, PAGE_SIZE, MMUFlags::WRITE);
+    let word = UserInOutPtr::<u32>::from(at);
+    assert_eq!(word.check_for(MMUFlags::READ), Ok(()), "a readable page");
+    assert_eq!(
+        word.check_for(MMUFlags::READ | MMUFlags::WRITE),
+        Err(Error::InvalidPointer),
+        "a page that may not be written was accepted for a read-modify-write"
+    );
+    allow_user_access(at, PAGE_SIZE, MMUFlags::WRITE);
+    assert_eq!(word.check_for(MMUFlags::READ | MMUFlags::WRITE), Ok(()));
+}
+
+/// And it checks the word, not the byte: a four-byte word whose last bytes
+/// fall on the next page needs that page too. Linux refuses an unaligned
+/// futex address outright, so the only way a word can straddle a boundary
+/// here is a caller that did not, and the check must still cover all of it.
+#[test]
+fn a_futex_word_straddling_a_page_it_may_not_read_is_refused() {
+    install();
+    let at = pages(2, 0);
+    refuse_user_access(at + PAGE_SIZE, PAGE_SIZE, MMUFlags::READ);
+    assert_eq!(
+        UserInPtr::<u32>::from(at + PAGE_SIZE - 2).check_for(MMUFlags::READ),
+        Err(Error::InvalidPointer),
+        "only the first byte of the word was checked"
+    );
+    // A word wholly inside the page before it is fine.
+    assert_eq!(
+        UserInPtr::<u32>::from(at + PAGE_SIZE - 4).check_for(MMUFlags::READ),
+        Ok(())
+    );
+    allow_user_access(at + PAGE_SIZE, PAGE_SIZE, MMUFlags::READ);
+}

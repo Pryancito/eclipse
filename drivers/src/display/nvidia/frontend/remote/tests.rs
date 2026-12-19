@@ -979,3 +979,299 @@ fn a_gpu_the_process_brings_up_later_is_in_the_cards_from_then_on() {
     assert_eq!(cards()[0].instance, Some(1));
     gone(&link);
 }
+
+/// A word of a message is little-endian, and a 64-bit one is its low half
+/// first: both ends read the same bytes, and the kernel's reader is these
+/// two functions alone.
+#[test]
+fn a_word_of_a_message_is_read_little_endian_and_its_low_half_first() {
+    let b = [0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x89, 0xff];
+    assert_eq!(u32_at(&b, 0), 0x1234_5678);
+    assert_eq!(u32_at(&b, 4), 0x89ab_cdef);
+    assert_eq!(u64_at(&b, 0), 0x89ab_cdef_1234_5678);
+    // Any offset, not only a multiple of four.
+    assert_eq!(u32_at(&b, 1), 0xef12_3456);
+    assert_eq!(u32_at(&b, 5), 0xff89_abcd);
+}
+
+/// The forty-eight bytes of an `ExternalMapping` on the link, handle by
+/// handle: the process's RM passes them to `nvUvmInterfaceMapExternal`,
+/// and a client, a device and a VA space are all `u32` -- two of them
+/// swapped would be a mapping the RM refuses for no reason the kernel can
+/// see, so the bytes are pinned here and not only the round trip.
+#[test]
+fn the_bytes_of_an_external_mapping_say_which_handle_is_which() {
+    let m = ExternalMapping {
+        h_client: 0x1111_2222,
+        h_device: 0x3333_4444,
+        h_va_space: 0x5555_6666,
+        h_memory: 0x7777_8888,
+        offset: 0x0102_0304_0506_0708,
+        base: 0x1122_3344_5566_7788,
+        length: 0xdead_beef,
+        read_only: true,
+        gpu_caching: GpuCaching::ForceCached,
+    };
+    let b = encode_external(&m);
+    assert_eq!(b.len(), EXTERNAL_LEN);
+    assert_eq!(
+        b,
+        [
+            0x22, 0x22, 0x11, 0x11, // h_client
+            0x44, 0x44, 0x33, 0x33, // h_device
+            0x66, 0x66, 0x55, 0x55, // h_va_space
+            0x88, 0x88, 0x77, 0x77, // h_memory
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // offset
+            0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // base
+            0xef, 0xbe, 0xad, 0xde, 0x00, 0x00, 0x00, 0x00, // length
+            0x01, 0x00, 0x00, 0x00, // read_only
+            0x02, 0x00, 0x00, 0x00, // gpu_caching
+        ]
+    );
+    assert_eq!(decode_external(&b), Some(m));
+    // A message of any other length is not one.
+    assert_eq!(decode_external(&b[..EXTERNAL_LEN - 1]), None);
+    let mut longer = b.clone();
+    longer.push(0);
+    assert_eq!(decode_external(&longer), None);
+    // The two fields that are not free: a flag is 0 or 1, and the caching
+    // is one of the three `UvmGpuCachingType`s.
+    for bad in [2u8, 0xff] {
+        let mut odd = b.clone();
+        odd[40] = bad;
+        assert_eq!(decode_external(&odd), None, "read_only {}", bad);
+    }
+    for bad in [3u8, 0xff] {
+        let mut odd = b.clone();
+        odd[44] = bad;
+        assert_eq!(decode_external(&odd), None, "caching {}", bad);
+    }
+    for (raw, caching) in [
+        (0u8, GpuCaching::Default),
+        (1, GpuCaching::ForceUncached),
+        (2, GpuCaching::ForceCached),
+    ] {
+        let mut one = b.clone();
+        one[44] = raw;
+        assert_eq!(decode_external(&one).unwrap().gpu_caching, caching);
+    }
+}
+
+/// A `SkedRange` is three handles, a word that must be zero, and the span:
+/// the reserved word keeps the two `u64` aligned on both sides of the
+/// link, and a message that fills it is not one.
+#[test]
+fn a_sked_range_is_three_handles_a_reserved_word_and_a_span() {
+    let r = SkedRange {
+        h_client: 0xaabb_ccdd,
+        h_device: 0x0011_2233,
+        h_va_space: 0x4455_6677,
+        base: 0x0000_1000_0000_0000,
+        length: 0x0010_0000,
+    };
+    let b = encode_sked(&r);
+    assert_eq!(b.len(), SKED_LEN);
+    assert_eq!(
+        b,
+        [
+            0xdd, 0xcc, 0xbb, 0xaa, // h_client
+            0x33, 0x22, 0x11, 0x00, // h_device
+            0x77, 0x66, 0x55, 0x44, // h_va_space
+            0x00, 0x00, 0x00, 0x00, // reserved
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, // base
+            0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, // length
+        ]
+    );
+    assert_eq!(decode_sked(&b), Some(r));
+    for at in 12..16usize {
+        let mut odd = b.clone();
+        odd[at] = 1;
+        assert_eq!(decode_sked(&odd), None, "byte {} of the reserved word", at);
+    }
+    assert_eq!(decode_sked(&b[..SKED_LEN - 1]), None);
+    let mut longer = b.clone();
+    longer.push(0);
+    assert_eq!(decode_sked(&longer), None);
+}
+
+/// The peer-to-peer capabilities are three bytes, a byte at zero and the
+/// connectivity: read, write and atomics are each one byte, so two of them
+/// swapped reads as a GPU pair that can do what it cannot.
+#[test]
+fn the_p2p_caps_are_three_bytes_a_pad_and_the_connectivity() {
+    let c = P2pCaps {
+        read: 1,
+        write: 2,
+        atomics: 3,
+        connectivity: 0x0a0b_0c0d,
+    };
+    let b = encode_caps(&c);
+    assert_eq!(b, [0x01, 0x02, 0x03, 0x00, 0x0d, 0x0c, 0x0b, 0x0a]);
+    assert_eq!(decode_caps(&b), c);
+    // The byte the encoder leaves at zero says nothing either way.
+    let mut padded = b;
+    padded[3] = 0xff;
+    assert_eq!(decode_caps(&padded), c);
+}
+
+/// What the RM said of a mapping it refused: its four words, then its nine
+/// addresses in the order the struct has them. Two addresses swapped would
+/// print a `/proc` line blaming the wrong range.
+#[test]
+fn a_map_failures_bytes_are_its_four_words_then_its_nine_addresses() {
+    let f = MapFailure {
+        stage: 0x0000_0007,
+        status: 0x0000_0056,
+        small_pages: 0x0000_0001,
+        ranges: 0x0000_0002,
+        base: 0x11,
+        length: 0x22,
+        offset: 0x33,
+        va_start: 0x44,
+        va_limit: 0x55,
+        internal_start: 0x66,
+        internal_limit: 0x77,
+        server_start: 0x88,
+        server_limit: 0x99,
+    };
+    let b = encode_failure(&f);
+    assert_eq!(b.len(), FAILURE_LEN);
+    assert_eq!(
+        b[..16],
+        [
+            0x07, 0x00, 0x00, 0x00, // stage
+            0x56, 0x00, 0x00, 0x00, // status
+            0x01, 0x00, 0x00, 0x00, // small_pages
+            0x02, 0x00, 0x00, 0x00, // ranges
+        ]
+    );
+    // Each address is eight little-endian bytes, in the struct's order.
+    for (i, want) in [0x11u64, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99]
+        .iter()
+        .enumerate()
+    {
+        let at = 16 + 8 * i;
+        assert_eq!(&b[at..at + 8], &want.to_le_bytes(), "address {}", i);
+    }
+    assert_eq!(decode_failure(&b), Some(f));
+    assert_eq!(decode_failure(&b[..FAILURE_LEN - 1]), None);
+}
+
+/// An OS event's message is the client, four bytes at zero and the open:
+/// the open is the `u64` the kernel matches the queue by, so a message
+/// that fills the gap is not one.
+#[test]
+fn an_os_event_message_is_the_client_four_zero_bytes_and_the_open() {
+    let b = encode_os_event(0x1234_5678, 0x7fff_dead_0000);
+    assert_eq!(
+        b,
+        [
+            0x78, 0x56, 0x34, 0x12, // client
+            0x00, 0x00, 0x00, 0x00, // reserved
+            0x00, 0x00, 0xad, 0xde, 0xff, 0x7f, 0x00, 0x00, // os_info
+        ]
+    );
+    assert_eq!(decode_os_event(&b), Some((0x1234_5678, 0x7fff_dead_0000)));
+    for at in 4..8usize {
+        let mut odd = b;
+        odd[at] = 1;
+        assert_eq!(decode_os_event(&odd), None, "byte {} of the gap", at);
+    }
+    assert_eq!(decode_os_event(&b[..OS_EVENT_LEN - 1]), None);
+    assert_eq!(decode_os_event(&[0u8; OS_EVENT_LEN + 1]), None);
+    assert_eq!(decode_os_event(&[0u8; OS_EVENT_LEN]), Some((0, 0)));
+}
+
+/// The tail of a lent-pages message: the client, the device and whether
+/// the GPU caches them, with a word at zero after them.
+#[test]
+fn the_tail_of_a_lent_pages_message_is_the_client_the_device_and_the_caching() {
+    let mut b = words(&[0x1111_2222, 0x3333_4444, 1, 0]);
+    assert_eq!(
+        b,
+        [
+            0x22, 0x22, 0x11, 0x11, 0x44, 0x44, 0x33, 0x33, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00
+        ]
+    );
+    assert_eq!(
+        decode_pages_tail(&b),
+        Some((0x1111_2222, 0x3333_4444, true))
+    );
+    b[8] = 0;
+    assert_eq!(
+        decode_pages_tail(&b),
+        Some((0x1111_2222, 0x3333_4444, false))
+    );
+    // The caching is a flag, not a number.
+    b[8] = 2;
+    assert_eq!(decode_pages_tail(&b), None);
+    b[8] = 1;
+    // The word at the end is not the driver's to fill.
+    for at in 12..16usize {
+        let mut odd = b.clone();
+        odd[at] = 1;
+        assert_eq!(decode_pages_tail(&odd), None, "byte {}", at);
+    }
+    assert_eq!(decode_pages_tail(&b[..15]), None);
+    let mut longer = b.clone();
+    longer.push(0);
+    assert_eq!(decode_pages_tail(&longer), None);
+}
+
+/// A loan's head: its id, the user address of its first page, whether it
+/// is writable, how many pages it has and how many of them were sent
+/// ahead. The count and the flag are `u32` side by side, and the pages
+/// that follow are counted off the difference, so the two must not swap.
+#[test]
+fn a_loans_head_says_its_id_its_address_and_how_many_pages_went_ahead() {
+    // The pages this decodes come back to whoever is serving when they are
+    // dropped, as `a_loan_goes_whole` does: not while another test serves.
+    let _g = crate::test_globals::LOCK.lock();
+    let pages = pinned(0x7f00_1000, vec![0x1000, 0x2000, 0x3000]);
+    let b = encode_loan(0x0102_0304_0506_0708, &pages, 1);
+    assert_eq!(b.len(), LOAN_LEN);
+    assert_eq!(
+        b,
+        [
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // id
+            0x00, 0x10, 0x00, 0x7f, 0x00, 0x00, 0x00, 0x00, // va
+            0x01, 0x00, 0x00, 0x00, // writable
+            0x03, 0x00, 0x00, 0x00, // pages
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // ahead
+        ]
+    );
+    // Read back with none sent ahead: the three addresses follow the head.
+    let whole = encode_loan(7, &pages, 0);
+    let mut msg = whole.to_vec();
+    for p in &pages.phys {
+        msg.extend_from_slice(&p.to_le_bytes());
+    }
+    msg.extend_from_slice(b"after");
+    let (back, rest) = decode_loan(&msg).unwrap();
+    assert_eq!((back.va, back.writable), (0x7f00_1000, true));
+    assert_eq!(back.phys, [0x1000, 0x2000, 0x3000]);
+    assert_eq!(rest, b"after");
+    // A head that says more pages than the message carries, and one whose
+    // flag is neither 0 nor 1.
+    assert!(decode_loan(&msg[..LOAN_LEN + 16]).is_none());
+    assert!(decode_loan(&whole[..LOAN_LEN - 1]).is_none());
+    let mut odd = msg.clone();
+    odd[16] = 2;
+    assert!(decode_loan(&odd).is_none(), "a flag that is 2");
+    // More sent ahead than the loan has pages at all.
+    let mut backwards = encode_loan(9, &pages, 4).to_vec();
+    backwards.extend_from_slice(&0u64.to_le_bytes());
+    assert!(decode_loan(&backwards).is_none(), "ahead past the count");
+}
+
+/// Pages sent ahead of their loan are whole addresses: a message of no
+/// pages, or one cut in the middle of an address, is refused before any
+/// of it is kept.
+#[test]
+fn pages_sent_ahead_of_their_loan_are_whole_addresses() {
+    assert_eq!(pages_ahead(u64::MAX, &[]), Err(EINVAL));
+    assert_eq!(pages_ahead(u64::MAX, &[0; 7]), Err(EINVAL));
+    assert_eq!(pages_ahead(u64::MAX, &[0; 9]), Err(EINVAL));
+    assert_eq!(pages_ahead(u64::MAX, &[0; 15]), Err(EINVAL));
+}

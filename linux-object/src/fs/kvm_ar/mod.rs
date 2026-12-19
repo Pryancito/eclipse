@@ -22,6 +22,10 @@
 use super::kvm_common::{self, IoEvent, Slot};
 pub use super::kvm_common::{IoEventFdArgs, MAX_SLOTS};
 use super::*;
+/// The capability table and the register-id sizes: declared in `fs` too, so
+/// the host build has them and their tests run (see `fs::kvm_ar_tables`).
+use crate::fs::kvm_ar_tables as tables;
+pub use crate::fs::kvm_ar_tables::MAX_VCPUS;
 use crate::sync::{Event, EventBus};
 use alloc::collections::BTreeMap;
 use alloc::sync::Weak;
@@ -77,30 +81,9 @@ pub const API_VERSION: usize = 12;
 /// The bytes of the vCPU mapping: `struct kvm_run`.
 pub const VCPU_MMAP_SIZE: usize = PAGE_SIZE;
 
-/// The most vCPUs one VM may have (`KVM_CAP_NR_VCPUS`/`MAX_VCPUS`).
-pub const MAX_VCPUS: usize = 64;
-
 /// `KVM_CAP_*` both architectures answer, then the architecture's own.
 fn check_extension(cap: usize) -> usize {
-    match cap {
-        3 => 1,                   // USER_MEMORY
-        9 => MAX_VCPUS,           // NR_VCPUS
-        10 => MAX_SLOTS as usize, // NR_MEMSLOTS
-        14 => 1,                  // MP_STATE
-        16 => 1,                  // SYNC_MMU
-        21 => 1,                  // DESTROY_MEMORY_REGION_WORKS
-        30 => 1,                  // JOIN_MEMORY_REGIONS_WORKS
-        36 => 1,                  // IOEVENTFD
-        40 => 1,                  // INTERNAL_ERROR_DATA
-        66 => MAX_VCPUS,          // MAX_VCPUS
-        70 => 1,                  // ONE_REG
-        81 => 1,                  // READONLY_MEM
-        105 => 1,                 // CHECK_EXTENSION_VM
-        122 => 1,                 // IOEVENTFD_ANY_LENGTH
-        128 => MAX_VCPUS,         // MAX_VCPU_ID
-        136 => 1,                 // IMMEDIATE_EXIT
-        c => arch::check_extension(c),
-    }
+    tables::check_extension(cap, MAX_SLOTS as usize).unwrap_or_else(|| arch::check_extension(cap))
 }
 
 /// `/dev/kvm`.
@@ -794,10 +777,7 @@ impl VcpuFd {
     fn one_reg(&self, arg: usize, set: bool) -> LxResult<usize> {
         let r: [u64; 2] = UserInPtr::<[u64; 2]>::from(arg).read()?;
         let (id, addr) = (r[0], r[1] as usize);
-        let size = 1usize << ((id >> 52) & 0xf);
-        if size > 16 {
-            return Err(LxError::EINVAL);
-        }
+        let size = tables::one_reg_size(id)?;
         if set {
             let bytes = UserInPtr::<u8>::from(addr).read_array(size)?;
             self.with(|st| {

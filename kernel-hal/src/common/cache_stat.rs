@@ -586,6 +586,94 @@ mod tests {
         assert!(out.contains("CACHESTAT=0"), "{}", out);
     }
 
+    /// The program-slot table and the boot switch, both of them global and
+    /// one-way: a name takes a slot for the rest of the boot, and the table
+    /// filling up is a state nothing undoes. So this is the **only** test
+    /// that touches [`program_slot`] or [`configure`], and it asks everything
+    /// it has to ask here, in order, ending with the table full.
+    ///
+    /// What it is about: the slot is what every count is filed under, so two
+    /// programs sharing one slot is two programs' work charged to one name,
+    /// and one program taking a new slot on every `execve` is a table that
+    /// fills up in a few seconds of shell.
+    #[test]
+    fn program_slots_are_one_per_name_kept_to_fifteen_bytes_until_the_table_fills() {
+        configure("ROOT=/dev/vda:LOG=error");
+        assert!(enabled(), "nothing on the line turned it off");
+
+        // A name gets a slot, and asking again gets the same one: `execve` of
+        // the same program must not take a slot each time.
+        let a = program_slot("prog-a");
+        assert_ne!(a, 0, "a named program is not slot 0 (no program yet)");
+        assert_ne!(a, (PROG_SLOTS - 1) as u16, "nor the overflow slot");
+        assert_eq!(program_slot("prog-a"), a, "the same name took a new slot");
+        let b = program_slot("prog-b");
+        assert_ne!(b, a, "two programs share one slot");
+        assert_eq!(program_slot("prog-a"), a, "and the first one still holds");
+
+        // Fifteen bytes of the name are kept, as Linux's `comm` is: two
+        // programs that differ only past the fifteenth byte ARE one slot, and
+        // two that differ inside it are not.
+        let fifteen = program_slot("0123456789abcde");
+        assert_eq!(
+            program_slot("0123456789abcde-and-more"),
+            fifteen,
+            "the name is not cut at fifteen bytes"
+        );
+        assert_ne!(
+            program_slot("0123456789abcdX"),
+            fifteen,
+            "a difference inside the fifteen bytes was lost"
+        );
+        // A short name is not confused with a longer one that starts with it:
+        // the key is zero-padded, not compared as a prefix.
+        assert_ne!(program_slot("0123456789abcd"), fifteen);
+
+        // Off, every program is slot 0: nothing is counted, so nothing needs
+        // a name.
+        configure("LOG=error:CACHESTAT=0:ROOT=/dev/vda");
+        assert!(!enabled());
+        assert_eq!(program_slot("prog-a"), 0);
+        assert_eq!(program_slot("never-seen-before"), 0);
+        configure("ROOT=/dev/vda:LOG=error");
+        assert_eq!(program_slot("prog-a"), a, "the slot survived the switch");
+
+        // And the table fills up: once it is full every further program is
+        // the last slot, shared, rather than overwriting someone else's.
+        let mut fitted = 0;
+        let mut slot = 0;
+        for i in 0..PROG_SLOTS {
+            slot = program_slot(&alloc::format!("fill{}", i));
+            if slot == (PROG_SLOTS - 1) as u16 {
+                break;
+            }
+            fitted += 1;
+        }
+        assert_eq!(
+            slot,
+            (PROG_SLOTS - 1) as u16,
+            "the table never filled: {} names in {} slots",
+            fitted,
+            PROG_SLOTS
+        );
+        assert_eq!(
+            program_slot("one-more-after-the-end"),
+            (PROG_SLOTS - 1) as u16,
+            "a program past the table did not share the last slot"
+        );
+        // Slot 0 is "no program" and the last is "everyone else", so the
+        // names that fit are the ones in between: `PROG_SLOTS - 2` of them,
+        // five of which this test took before it started filling (`prog-a`,
+        // `prog-b` and the three fifteen-byte keys).
+        const TAKEN_ABOVE: usize = 5;
+        assert_eq!(
+            fitted + TAKEN_ABOVE,
+            PROG_SLOTS - 2,
+            "the table holds the wrong number of programs"
+        );
+        assert_eq!(program_slot("prog-a"), a, "a full table lost a known name");
+    }
+
     #[test]
     fn ten_thousandths_print_as_percent() {
         let mut s = String::new();

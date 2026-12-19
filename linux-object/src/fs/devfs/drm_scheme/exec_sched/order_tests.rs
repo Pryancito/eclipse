@@ -135,6 +135,26 @@ impl Channel {
         drop(ticket);
     }
 
+    /// This test is the channel's task, and the only one: the entity is
+    /// marked as having a task before anything is pushed, so the `push`
+    /// inside the ioctl does not spawn a second runner on the executor
+    /// ([`Entity::insert`] spawns one whenever none runs).
+    ///
+    /// Without this a test that pushes and then runs the task by hand has
+    /// TWO runners on the same entity: each pops jobs under its own take of
+    /// [`ENTITIES`] and sends them, so the order the driver records is
+    /// whichever won the race. On its own the spawned one rarely got that
+    /// far, but in a full suite run the executor has other work to
+    /// interleave with and these tests failed one run in a few, reporting
+    /// the two jobs the other way round.
+    fn claim_task(&self) {
+        ENTITIES
+            .lock()
+            .get_mut(&self.key)
+            .expect("a channel that has decided has its entity")
+            .task_running = true;
+    }
+
     /// Run the channel's task to its end, as `entity_task` does, here on
     /// this thread.
     fn run_task(&self) {
@@ -189,6 +209,7 @@ fn a_later_exec_does_not_overtake_one_still_being_queued() {
     let ch = Channel::new();
     let a = queued(ch.decide(false));
     let b = queued(ch.decide(true));
+    ch.claim_task();
     // B is pushed first; its task finds A's place still being built.
     b.push(job(0xB));
     assert!(matches!(next_of(ch.key), Next::Blocked));
@@ -210,6 +231,7 @@ fn a_queued_job_waits_for_an_earlier_exec_sent_straight() {
         matches!(ch.decide(true), Decision::Queue(_)),
         "a channel with one out is not idle"
     );
+    ch.claim_task();
     a.push(job(0xA));
     let key = ch.key;
     let rec = ch.rec.clone();
@@ -263,6 +285,7 @@ fn a_refused_job_does_not_hold_the_channel() {
     let ch = Channel::new();
     let a = queued(ch.decide(false));
     let b = queued(ch.decide(true));
+    ch.claim_task();
     b.push(job(0xB));
     assert!(matches!(next_of(ch.key), Next::Blocked));
     drop(a);
@@ -280,6 +303,7 @@ fn a_failed_job_lets_the_next_go_and_nothing_is_sent_twice() {
     let a = queued(ch.decide(false));
     let b = queued(ch.decide(false));
     let c = queued(ch.decide(true));
+    ch.claim_task();
     let failing = job(0xA);
     failing
         .state

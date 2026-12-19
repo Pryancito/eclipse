@@ -4264,3 +4264,6 @@ mod process_memory_tests;
 
 #[cfg(test)]
 mod user_limit_tests;
+
+#[cfg(test)]
+mod mapping_lookup_tests;
