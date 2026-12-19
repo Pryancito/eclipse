@@ -407,6 +407,35 @@ pub fn add_ref(handle: u32, pid: u64) -> Option<u32> {
     })
 }
 
+/// Looks up a GEM backing for KMS and takes the framebuffer's reference
+/// in the same critical section. A separate `lookup_for` followed later by
+/// `add_ref` is not safe: a concurrent last `GEM_CLOSE` can remove the entry
+/// and free its backing between those calls, leaving KMS with a stale physical
+/// address. The caller must not use the returned range unless this succeeds.
+#[cfg(not(feature = "process"))]
+pub fn lookup_for_and_add_ref(
+    handle: u32,
+    pid: u64,
+    holder: u64,
+) -> Option<(u64, u64)> {
+    let mut table = MAPPINGS.lock();
+    let entry = table.iter_mut().find(|e| e.handle == handle)?;
+    if pid != 0 && !entry.holders.contains(&pid) {
+        return None;
+    }
+
+    // Pin the object before exposing its physical range. GEM_CLOSE and
+    // process-exit release use this same table lock, so either they win first
+    // and this lookup fails, or this reference wins and keeps the backing alive.
+    entry.holders.push(holder);
+    if !entry.host_pa_given {
+        entry.host_pa_given = true;
+        HOST_PA_COUNT.fetch_add(1, Ordering::Relaxed);
+        HOST_PA_BYTES.fetch_add(entry.size, Ordering::Relaxed);
+    }
+    Some((entry.phys_addr, entry.size))
+}
+
 /// Who holds `handle` (pids, `DMABUF_HOLDER`, a KMS framebuffer's holder),
 /// or `None` if it is not tracked here. For the GEM quota's report.
 #[cfg(not(feature = "process"))]
@@ -1722,5 +1751,48 @@ mod host_pa_counter_tests {
             drop_handle(a);
             drop_handle(b);
         });
+    }
+}
+
+
+/// KMS must acquire the GEM reference in the same lock transaction that
+/// resolves the physical range, so a concurrent last close cannot win between
+/// lookup and pinning.
+#[cfg(test)]
+mod kms_atomic_reference_tests {
+    use super::*;
+
+    const OWNER: u64 = 91_001;
+    const KMS: u64 = u64::MAX;
+    const STRANGER: u64 = 91_002;
+
+    #[test]
+    fn lookup_and_kms_reference_are_one_atomic_operation() {
+        let _g = crate::test_globals::LOCK.lock();
+        let handle = DRIVER_HANDLE_BASE + 0x0210_0011;
+        let phys = 0x5_1000_0000;
+        register(handle, phys, 0x4000, OWNER);
+
+        assert_eq!(
+            lookup_for_and_add_ref(handle, OWNER, KMS),
+            Some((phys, 0x4000)),
+        );
+        // The creator may close immediately after ADDFB2. The KMS reference
+        // must be the one left, keeping both the entry and backing address live.
+        assert_eq!(dec_ref(handle, OWNER), DecRef::StillReferenced(1));
+        assert_eq!(lookup(handle), Some((phys, 0x4000)));
+        assert_eq!(dec_ref(handle, KMS), DecRef::Freed);
+        assert_eq!(lookup(handle), None);
+    }
+
+    #[test]
+    fn lookup_and_kms_reference_refuses_a_non_holder() {
+        let _g = crate::test_globals::LOCK.lock();
+        let handle = DRIVER_HANDLE_BASE + 0x0210_0012;
+        register(handle, 0x5_1001_0000, 0x1000, OWNER);
+
+        assert_eq!(lookup_for_and_add_ref(handle, STRANGER, KMS), None);
+        assert_eq!(ref_count(handle), Some(1));
+        assert_eq!(dec_ref(handle, OWNER), DecRef::Freed);
     }
 }
