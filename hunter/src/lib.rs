@@ -73,6 +73,14 @@ pub use av::check_exec_av;
 pub use clock::set_time_source;
 pub use event_log::{set_sink, Severity};
 pub use integrity::check_exec_integrity;
+
+/// Forget the digests and the scan verdict kept under `image_id`: the exec
+/// that made them found afterwards that the bytes may have changed while
+/// they were read.
+pub fn forget_image(image_id: u64) {
+    integrity::forget_image(image_id);
+    av::forget_image(image_id);
+}
 pub use policy::Mode;
 
 /// Reasons hunter rejects an operation.

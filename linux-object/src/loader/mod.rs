@@ -423,6 +423,7 @@ const _: () = assert!(
 
 mod abi;
 mod exec_image;
+pub mod exec_stats;
 mod layout;
 mod preflight;
 
@@ -579,7 +580,17 @@ impl LinuxElfLoader {
         path: String,
     ) -> LxResult<Loaded> {
         let view = KernelView::of(vmo)?;
-        self.load_impl(vmar, view.bytes(), args, envs, path, 0, Some(vmo), None)
+        self.load_impl(
+            vmar,
+            view.bytes(),
+            args,
+            envs,
+            path,
+            0,
+            Some(vmo),
+            None,
+            None,
+        )
     }
 
     /// [`Self::load`] of the image `execve` took: from the page cache, only
@@ -603,6 +614,7 @@ impl LinuxElfLoader {
                 0,
                 Some(&image.vmo),
                 Some(image.len),
+                head.relocs(),
             ),
             None => self.load(vmar, &image.vmo, args, envs, path),
         }
@@ -653,6 +665,7 @@ impl LinuxElfLoader {
         recursion: u8,
         image: Option<&Arc<VmObject>>,
         file_len: Option<usize>,
+        relocs: Option<&[u8]>,
     ) -> LxResult<Loaded> {
         debug!(
             "elf: load_impl recursion={} len={:#x} path={:?}",
@@ -710,6 +723,7 @@ impl LinuxElfLoader {
             // policy so `#!/tmp/evil` is recorded (or blocked in Enforce). Use
             // the path-only check — the interpreter may itself be a script, for
             // which ELF-magic validation would be inappropriate.
+            let interp_from = exec_stats::now();
             if !hunter::check_exec_path(interp) {
                 return Err(ZxError::ACCESS_DENIED.into());
             }
@@ -728,6 +742,9 @@ impl LinuxElfLoader {
             // Trusted only once both gates agreed, never before.
             hunter::learn_exec(interp);
             let interp_view = KernelView::of(&interp_vmo)?;
+            // The script's interpreter found, read and appraised; loading it
+            // is the recursion below, timed as a program's segments.
+            exec_stats::note(exec_stats::Stage::Interp, exec_stats::since(interp_from));
 
             let interp_path: String = interp.into();
             let mut new_args = vec![interp_path.clone()];
@@ -744,6 +761,7 @@ impl LinuxElfLoader {
                 interp_path,
                 recursion + 1,
                 Some(&interp_vmo),
+                None,
                 None,
             );
         }
@@ -772,6 +790,7 @@ impl LinuxElfLoader {
             let app_size = elf.load_segment_size();
             let app_vmar = allocate_image_vmar(vmar, &elf, app_size)?;
             let app_base = app_vmar.addr();
+            let segments_from = exec_stats::now();
             let _app_vmo = match image {
                 Some(img) => app_vmar.load_from_elf_image_ext(&elf, img, file_len.is_some()),
                 None => app_vmar.load_from_elf(&elf),
@@ -779,6 +798,10 @@ impl LinuxElfLoader {
             .inspect_err(|&e| {
                 error!("elf: load app from elf failed: {:?}", e);
             })?;
+            exec_stats::note(
+                exec_stats::Stage::Segments,
+                exec_stats::since(segments_from),
+            );
             layout::name_segments(vmar, &elf, app_base, &path);
             let app_entry = entry_address(app_base, elf.header.pt2.entry_point(), abi)?;
 
@@ -804,6 +827,7 @@ impl LinuxElfLoader {
             // hunter P7: audit the dynamic linker (PT_INTERP) through the
             // exec-path policy so a `/tmp/ld.so` interpreter is recorded (or
             // blocked in Enforce) before it is mapped and executed.
+            let interp_from = exec_stats::now();
             if !hunter::check_exec_path(interp) {
                 return Err(ZxError::ACCESS_DENIED.into());
             }
@@ -935,6 +959,7 @@ impl LinuxElfLoader {
             }
 
             drop(interp_view);
+            exec_stats::note(exec_stats::Stage::Interp, exec_stats::since(interp_from));
 
             let stack_vmo = VmObject::new_paged(self.stack_pages);
             let stack_flags = stack_mmu_flags(&elf);
@@ -1075,13 +1100,18 @@ impl LinuxElfLoader {
         let size = elf.load_segment_size();
         let image_vmar = allocate_image_vmar(vmar, &elf, size)?;
         let base = image_vmar.addr();
+        let segments_from = exec_stats::now();
         let _vmo = match image {
-            Some(img) => image_vmar.load_from_elf_image(&elf, img),
+            Some(img) => image_vmar.load_from_elf_image_ext(&elf, img, file_len.is_some()),
             None => image_vmar.load_from_elf(&elf),
         }
         .inspect_err(|&e| {
             error!("elf: load_from_elf failed: {:?}", e);
         })?;
+        exec_stats::note(
+            exec_stats::Stage::Segments,
+            exec_stats::since(segments_from),
+        );
         layout::name_segments(vmar, &elf, base, &path);
         let entry = entry_address(base, elf.header.pt2.entry_point(), abi)?;
 
@@ -1099,7 +1129,21 @@ impl LinuxElfLoader {
             image_vmar.write_memory(base + offset as usize, &self.syscall_entry.to_ne_bytes())?;
         }
 
-        match elf.relocate(image_vmar, vmar) {
+        // From the page cache, `elf` is the headers alone, and the sections
+        // to relocate from are an ELF of their own (`Head::relocs`).
+        let reloc_elf = match relocs {
+            Some(bytes) => Some(
+                parse_checked_elf_in(bytes, file_len.unwrap_or(0).max(bytes.len())).inspect_err(
+                    |&e| error!("elf: cannot parse the relocations of {:?}: {:?}", path, e),
+                )?,
+            ),
+            None => None,
+        };
+        match reloc_elf
+            .as_ref()
+            .unwrap_or(&elf)
+            .relocate(image_vmar, vmar)
+        {
             Ok(()) => info!("elf relocate passed !"),
             Err(error) => {
                 // Segments stay mapped under `image_vmar.addr()`; do not clobber `base` with the

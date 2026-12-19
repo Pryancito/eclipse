@@ -1694,6 +1694,10 @@ impl Syscall<'_> {
         envp: UserInPtr<UserInPtr<u8>>,
         flags: usize,
     ) -> SysResult {
+        // Stage by stage, for `/proc/perf/kernel` (`exec_stats`).
+        use linux_object::loader::exec_stats::{self, Lap, Stage};
+        let started = exec_stats::now();
+        let mut lap = Lap::start();
         let path_str = path.as_c_path().inspect_err(|&e| {
             error!("execve: path.as_c_path() failed: {:?}", e);
         })?;
@@ -1827,13 +1831,16 @@ impl Syscall<'_> {
         // as a script, prints "not found") instead of the process dying on
         // the instruction after the syscall. Linux draws the same line: the
         // `bprm` is fully built before `begin_new_exec` commits.
+        lap.lap(Stage::Resolve);
         let past_every_check = execve_preflight(inode, self.syscall_entry, self.zircon_process())?;
+        lap.lap(Stage::Preflight);
         // The whole image only now, once the preflight has read its headers
         // and found a program: a file that is not one -- a block device, a
         // multi-gigabyte data file with the execute bit -- is refused before
         // a byte more of it is copied into memory.
         // From the page cache, read as the program touches it, when it can.
         let image = linux_object::loader::ExecImage::of(inode, &target.name)?;
+        lap.lap(Stage::Image);
         let vmo = image.vmo.clone();
         // Whose set-user-ID bits count: the program a `#!` chain ends at,
         // never the script. Asked here, while a failure is still an errno.
@@ -1854,12 +1861,7 @@ impl Syscall<'_> {
             let mut header = [0u8; 64];
             let _ = vmo.read(0, &mut header);
             if !hunter::check_exec_target(&target.name, absolute, &header)
-                || !linux_object::fs::hunter_config::appraise_bytes(
-                    &[target.name.as_str(), absolute.as_str()],
-                    &vmo,
-                    image.image_id,
-                    image.len,
-                )
+                || !image.appraise(&[target.name.as_str(), absolute.as_str()])
             {
                 return Err(LxError::EACCES);
             }
@@ -1868,6 +1870,7 @@ impl Syscall<'_> {
             // so a program the appraisal then refused was already trusted.
             hunter::learn_exec(&target.name);
         }
+        lap.lap(Stage::Hunter);
 
         // POSIX/Linux: execve in a multithreaded process kills every other
         // thread in the group before the address space is replaced. Leaving
@@ -1892,6 +1895,7 @@ impl Syscall<'_> {
             &past_every_check,
         )
         .await?;
+        lap.lap(Stage::DeThread);
         // `exec_update_lock`: whoever checked its right to reach into this
         // process before now checked it against the image going away, and
         // the new one may be set-user-ID. From here no such check opens it,
@@ -1940,6 +1944,7 @@ impl Syscall<'_> {
             // the same order: `begin_new_exec()` commits the credentials, and
             // `create_elf_tables()` writes the aux vector afterwards.
             let privileged = proc.apply_exec_metadata(&credentials_from, may_suid);
+            let load_from = exec_stats::now();
             let loaded = LinuxElfLoader {
                 syscall_entry: self.syscall_entry,
                 stack_pages: USER_STACK_PAGES,
@@ -1958,6 +1963,7 @@ impl Syscall<'_> {
             .inspect_err(|&e| {
                 error!("execve: LinuxElfLoader::load failed: {:?}", e);
             });
+            exec_stats::note(Stage::Load, exec_stats::since(load_from));
             (loaded, privileged)
         };
         // Past the point of no return (see the preflight above): `vmar.clear()`
@@ -2086,6 +2092,7 @@ impl Syscall<'_> {
                     ) {
                         Ok(()) => {
                             self.thread.exit();
+                            exec_stats::note(Stage::Total, exec_stats::since(started));
                             return Ok(0);
                         }
                         Err(e) => {
@@ -2110,6 +2117,7 @@ impl Syscall<'_> {
             #[cfg(target_arch = "x86_64")]
             ctx.set_compat32(abi.is_32bit());
         })?;
+        exec_stats::note(Stage::Total, exec_stats::since(started));
         Ok(0)
     }
 

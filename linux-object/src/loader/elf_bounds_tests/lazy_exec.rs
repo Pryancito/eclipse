@@ -111,6 +111,7 @@ fn exec(w: &World) -> (Arc<VmAddressRegion>, ExecImage) {
         vmo,
         len,
         image_id: 0,
+        content: None,
         head: Some(head),
     };
     let vmar = VmAddressRegion::new_root();
@@ -237,4 +238,255 @@ fn a_rewritten_program_runs_as_it_is_now() {
     crate::fs::cache_overlay_write(&w.prog, 0x300, &new_code);
     let (second, _) = exec(&w);
     assert!(all(&read(&second, w.base + 0x300, 0x100), 0xc3));
+}
+
+/// What hunter read of the image, through a counting reader.
+fn scans(image: &ExecImage, names: &[&str]) -> (bool, bool, usize) {
+    let mut read = 0usize;
+    let mut through = |off: usize, buf: &mut [u8]| {
+        read += buf.len();
+        image.vmo.read(off, buf).is_ok()
+    };
+    let integrity = hunter::check_exec_integrity(names, image.image_id, image.len, &mut through);
+    let av = hunter::check_exec_av(names, image.image_id, image.len, &mut through);
+    (integrity, av, read)
+}
+
+/// Hunter's verdicts on a program run from its page cache: kept for the same
+/// bytes, so a second `execve` reads nothing, and never for changed ones. A
+/// write, or a `MAP_SHARED` mapping of the file, sends it back to reading
+/// every byte, and a pinned digest or a signature still refuses the program.
+#[test]
+fn hunter_keeps_a_verdict_only_while_the_bytes_stand_still() {
+    use hunter::{integrity, policy, Mode};
+    let g = registry();
+    let w = world();
+    let names = ["/exec-content-test/prog"];
+    // A signature no other file has, and the program's digest pinned.
+    let marker = b"exec-content-test: not this program";
+    let hex: alloc::string::String = marker.iter().map(|b| alloc::format!("{:02x}", b)).collect();
+    let sig = hunter::av::parse_signature(&alloc::format!("bytes:{}:Test.ExecContent", hex))
+        .unwrap()
+        .unwrap();
+    hunter::av::add_signature(sig.clone());
+    let len = w.prog.metadata().unwrap().size;
+    let clean = ExecImage::from_page_cache(&w.prog, names[0]).ok().unwrap();
+    let digest = integrity::sha256_image(len, &mut |o, b| clean.vmo.read(o, b).is_ok()).unwrap();
+    let (pin, _) = integrity::parse_sums_line(&alloc::format!(
+        "{}  {}",
+        integrity::Pin::Sha256(digest).to_hex(),
+        names[0]
+    ))
+    .unwrap()
+    .unwrap();
+    integrity::add_exec_hash(names[0], pin);
+    policy::set_integrity_mode(Mode::Enforce);
+    policy::set_av_mode(Mode::Enforce);
+
+    assert_ne!(clean.image_id, 0, "an unchanged page cache has a token");
+    assert_eq!(scans(&clean, &names), (true, true, 2 * len));
+    let again = ExecImage::from_page_cache(&w.prog, names[0]).ok().unwrap();
+    assert_eq!(again.image_id, clean.image_id);
+    assert_eq!(
+        scans(&again, &names),
+        (true, true, 0),
+        "the same bytes are not read again"
+    );
+
+    // `write(2)` puts the signature in: a new token, read whole, refused.
+    let at = RO_END - marker.len();
+    w.prog.write_at(at, marker).unwrap();
+    crate::fs::cache_overlay_write(&w.prog, at, marker);
+    let changed = ExecImage::from_page_cache(&w.prog, names[0]).ok().unwrap();
+    assert_ne!(changed.image_id, clean.image_id);
+    assert!(
+        !changed.appraise(&names),
+        "a changed program is appraised again"
+    );
+    assert_eq!(
+        scans(&changed, &names).0,
+        false,
+        "the pinned digest no longer matches"
+    );
+
+    // A store through a `MAP_SHARED` mapping: no token for as long as that
+    // cache lives, so every exec reads it all.
+    drop((clean, again, changed));
+    drop(g);
+    let (_mapping, held) = crate::fs::store_through_mapping(&w.prog, at, &[0u8; 1]);
+    drop(held);
+    let shared = ExecImage::from_page_cache(&w.prog, names[0]).ok().unwrap();
+    assert_eq!(shared.image_id, 0);
+    let (_, _, read) = scans(&shared, &names);
+    assert!(read >= len);
+
+    hunter::av::remove_signature(&sig);
+    policy::set_av_mode(Mode::Report);
+    policy::set_integrity_mode(Mode::Report);
+}
+
+/// A static-pie, laid out as `world`'s program is but with no `PT_INTERP`,
+/// relocated by the loader from a `.rela.dyn` that sits, with the section
+/// table, at the end of the file: one `R_X86_64_RELATIVE` into `.data`, one
+/// into the read-only segment (a text relocation), and a section the loader
+/// never reads (`.junk`) in between.
+fn static_pie() -> (Arc<rcore_fs_ramfs::RamFS>, Arc<dyn INode>, Vec<u8>) {
+    const RELA_AT: usize = 0x1900;
+    const NAMES_AT: usize = 0x1a00;
+    const JUNK_AT: usize = 0x1a80;
+    const TABLE_AT: usize = 0x1b00;
+    let names = b"\0.rela.dyn\0.shstrtab\0.junk\0";
+    let mut f = Elf::new()
+        .phdr(Phdr {
+            p_type: 1,
+            flags: 0b101,
+            offset: 0,
+            virtual_addr: 0,
+            file_size: RO_END as u64,
+            mem_size: RO_END as u64,
+            ..Default::default()
+        })
+        .phdr(Phdr {
+            p_type: 1,
+            flags: 0b110,
+            offset: RW_AT as u64,
+            virtual_addr: (0x1000 + RW_AT) as u64,
+            file_size: RW_FILE as u64,
+            mem_size: RW_MEM as u64,
+            ..Default::default()
+        })
+        .build();
+    f[16] = 3; // ET_DYN
+               // No section table up front: it goes at the end, as linkers put it.
+    f[40..48].fill(0);
+    f[60..64].fill(0);
+    let head = f.len();
+    f.resize(TABLE_AT + 4 * SHDR_SIZE, 0);
+    f[head..RO_END].fill(CODE);
+    f[RO_END..RW_AT].fill(GAP);
+    f[RW_AT..RW_AT + RW_FILE].fill(DATA);
+    let rela = |r_offset: u64, addend: u64| {
+        let mut e = [0u8; 24];
+        e[0..8].copy_from_slice(&r_offset.to_le_bytes());
+        e[8..16].copy_from_slice(&8u64.to_le_bytes()); // R_X86_64_RELATIVE
+        e[16..24].copy_from_slice(&addend.to_le_bytes());
+        e
+    };
+    f[RELA_AT..RELA_AT + 24].copy_from_slice(&rela((0x1000 + RW_AT + 0x10) as u64, 0x4242));
+    f[RELA_AT + 24..RELA_AT + 48].copy_from_slice(&rela(0x400, 0x1234));
+    f[NAMES_AT..NAMES_AT + names.len()].copy_from_slice(names);
+    f[JUNK_AT..JUNK_AT + 8].copy_from_slice(b"junkjunk");
+    let shdr = |name: u32, ty: u32, off: usize, size: usize| {
+        let mut e = [0u8; SHDR_SIZE];
+        e[0..4].copy_from_slice(&name.to_le_bytes());
+        e[4..8].copy_from_slice(&ty.to_le_bytes());
+        e[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+        e[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+        e[56..64].copy_from_slice(&24u64.to_le_bytes()); // sh_entsize
+        e
+    };
+    let table = [
+        [0u8; SHDR_SIZE],
+        shdr(1, 4, RELA_AT, 48),            // .rela.dyn, SHT_RELA
+        shdr(11, 3, NAMES_AT, names.len()), // .shstrtab, SHT_STRTAB
+        shdr(21, 1, JUNK_AT, 8),            // .junk, SHT_PROGBITS
+    ];
+    for (i, e) in table.iter().enumerate() {
+        f[TABLE_AT + i * SHDR_SIZE..TABLE_AT + (i + 1) * SHDR_SIZE].copy_from_slice(e);
+    }
+    f[40..48].copy_from_slice(&(TABLE_AT as u64).to_le_bytes());
+    f[58..60].copy_from_slice(&(SHDR_SIZE as u16).to_le_bytes());
+    f[60..62].copy_from_slice(&4u16.to_le_bytes());
+    f[62..64].copy_from_slice(&2u16.to_le_bytes());
+
+    let fs = rcore_fs_ramfs::RamFS::new();
+    let prog = fs
+        .root_inode()
+        .create("sprog", FileType::File, 0o755)
+        .unwrap();
+    prog.write_at(0, &f).unwrap();
+    (fs, prog, f)
+}
+
+/// Load `image`, and what the program sees of both its segments.
+fn load_static(fs: &Arc<rcore_fs_ramfs::RamFS>, image: &ExecImage) -> Vec<u8> {
+    let vmar = VmAddressRegion::new_root();
+    let loader = LinuxElfLoader {
+        syscall_entry: 0,
+        stack_pages: 1,
+        root_inode: fs.root_inode(),
+        interp_lookup: None,
+        identity: Default::default(),
+    };
+    let loaded = loader
+        .load_image(
+            &vmar,
+            image,
+            vec!["sprog".into()],
+            Vec::new(),
+            "/sprog".into(),
+        )
+        .expect("the static program loads");
+    let base = loaded.6.start_code;
+    let mut seen = read(&vmar, base, 0x1000 + RO_END);
+    seen.extend(read(&vmar, base + 0x1000 + RW_AT, RW_MEM));
+    seen
+}
+
+/// A static program runs from its page cache relocated exactly as the old
+/// path, which copied the whole file, relocates it; and neither relocation
+/// reaches the page cache, the read-only segment's one included.
+#[test]
+fn a_static_program_runs_from_its_page_cache_relocated_as_before() {
+    let _g = registry();
+    let (fs, prog, file) = static_pie();
+    let lazy = ExecImage::from_page_cache(&prog, "/sprog")
+        .ok()
+        .expect("a lazy image");
+    assert!(lazy.is_lazy());
+    let relocs = lazy
+        .head
+        .as_ref()
+        .unwrap()
+        .relocs()
+        .expect("the relocation sections");
+    assert!(relocs.len() < file.len());
+    let from_cache = load_static(&fs, &lazy);
+
+    let whole = ExecImage::whole_for_test(&prog);
+    assert!(!whole.is_lazy());
+    let from_copy = load_static(&fs, &whole);
+    assert_eq!(
+        from_cache, from_copy,
+        "the two paths load different programs"
+    );
+    // The relocations were applied (and are not the file's bytes).
+    let rw = 0x1000 + RO_END;
+    assert_ne!(
+        &from_cache[rw + 0x10..rw + 0x18],
+        &file[RW_AT + 0x10..RW_AT + 0x18]
+    );
+    assert_ne!(&from_cache[0x400..0x408], &file[0x400..0x408]);
+
+    let mut cache = vec![0u8; file.len()];
+    lazy.vmo.read(0, &mut cache).unwrap();
+    assert_eq!(cache, file, "a relocation was written into the page cache");
+}
+
+/// The sections the loader does not relocate from are not copied, and none
+/// of the copy is taken for a segment's bytes: the headers the segments are
+/// mapped from have no section table at all.
+#[test]
+fn a_static_programs_head_carries_only_its_relocation_sections() {
+    let _g = registry();
+    let (_fs, prog, _) = static_pie();
+    let image = ExecImage::from_page_cache(&prog, "/sprog").ok().unwrap();
+    let head = image.head.as_ref().unwrap();
+    assert!(
+        head.bytes()[40..48].iter().all(|&b| b == 0),
+        "e_shoff left in the head"
+    );
+    let relocs = head.relocs().unwrap();
+    assert!(!relocs.windows(8).any(|w| w == b"junkjunk"));
+    assert!(relocs.windows(10).any(|w| w == b".rela.dyn\0"));
 }

@@ -227,6 +227,8 @@ pub(super) fn write_mirrored(
     let made = CACHES_MADE.load(Ordering::Acquire);
     let cached = lookup(key);
     let held = cached.as_ref().map(|_| lock(key));
+    // No program run from this file is appraised once while it changes.
+    let _writing = crate::fs::exec_content::writing(md.as_ref());
     let n = write(buf)?;
     if n == 0 {
         return Ok(0);
@@ -255,6 +257,7 @@ pub fn resize_cached(inode: &Arc<dyn INode>, len: usize) -> Result<(), FsError> 
     let key = cache_key_from(&**inode, md.as_ref());
     let cached = lookup(key);
     let _held = cached.as_ref().map(|_| lock(key));
+    let _writing = crate::fs::exec_content::writing(md.as_ref());
     inode.resize(len)?;
     forget_exec_image(md.as_ref());
     if let Some(vmo) = cached {

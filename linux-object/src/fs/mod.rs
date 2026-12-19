@@ -15,6 +15,7 @@ pub(crate) mod epoll;
 pub use epoll::stats as epoll_stats;
 mod drm_bring_up;
 mod eventfd;
+pub mod exec_content;
 mod file;
 mod flagged_fs;
 pub mod flock;
@@ -259,7 +260,6 @@ pub use eclipsefs_mount::set_read_after_writers as set_eclipsefs_read_after_writ
 pub use eclipsefs_mount::set_stat_cache as set_eclipsefs_stat_cache;
 pub use eventfd::{wait_for_write_room, EventFd};
 pub(crate) use file::cache_overlay_read;
-pub(crate) use file::exec_cache_vmo;
 #[cfg(test)]
 pub(crate) use file::store_through_mapping;
 #[cfg(test)]
@@ -268,6 +268,7 @@ pub use file::{
     cache_truncate, fs_grow_error, resize_cached, sync_page_cache, sync_shared_file_vmo, File,
     OpenFlags, PollEvents, SeekFrom, WriteTurn,
 };
+pub(crate) use file::{exec_cache_key, exec_cache_vmo, may_be_shared};
 pub use handle_fd::HandleFd;
 pub use inotify::{inotify_mask_contradiction, inotify_watch_lookup, Inotify, WatchLookup};
 pub use memfd::*;

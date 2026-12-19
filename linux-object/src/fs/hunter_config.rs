@@ -316,9 +316,30 @@ pub fn appraise_bytes(
     image_id: u64,
     len: usize,
 ) -> bool {
-    let mut read = |off: usize, buf: &mut [u8]| vmo.read(off, buf).is_ok();
-    hunter::check_exec_integrity(names, image_id, len, &mut read)
-        && hunter::check_exec_av(names, image_id, len, &mut read)
+    use crate::loader::exec_stats;
+    // What each check read, for the `exec hunter` line of /proc/perf/kernel.
+    let mut bytes = 0u64;
+    let mut read = |off: usize, buf: &mut [u8]| {
+        bytes += buf.len() as u64;
+        vmo.read(off, buf).is_ok()
+    };
+    let from = exec_stats::now();
+    let integrity = hunter::check_exec_integrity(names, image_id, len, &mut read);
+    let integrity_took = exec_stats::since(from);
+    let mut av_bytes = 0u64;
+    let mut av_took = core::time::Duration::ZERO;
+    let ok = integrity && {
+        let mut read = |off: usize, buf: &mut [u8]| {
+            av_bytes += buf.len() as u64;
+            vmo.read(off, buf).is_ok()
+        };
+        let from = exec_stats::now();
+        let ok = hunter::check_exec_av(names, image_id, len, &mut read);
+        av_took = exec_stats::since(from);
+        ok
+    };
+    exec_stats::note_appraisal(integrity_took, bytes, av_took, av_bytes);
+    ok
 }
 
 /// The operator's stance: modes, learning, heuristics, extra entries, seal.
