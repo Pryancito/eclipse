@@ -1119,4 +1119,316 @@ mod dns_tests {
         );
         assert_eq!(resolve_local(&root, "elsewhere", DnsFamily::Unspec), None);
     }
+
+    /// `rcode` is four bits, and the three that a resolver meets most --
+    /// FORMERR, SERVFAIL, NXDOMAIN -- are 1, 2 and 3. Reading one bit fewer
+    /// turns every odd rcode into "no error" and the rest of the packet,
+    /// which a failing server need not have filled in, gets parsed as
+    /// answers.
+    #[test]
+    fn an_answer_that_is_not_ok_is_the_servers_error() {
+        let good = response(0, &qname("example.com"), &[&record(QTYPE_A, &[1, 2, 3, 4])]);
+        assert!(parse_addresses(&good, QTYPE_A).is_ok());
+        for rcode in 1..=15u8 {
+            let pkt = response(
+                rcode,
+                &qname("example.com"),
+                &[&record(QTYPE_A, &[1, 2, 3, 4])],
+            );
+            assert!(
+                matches!(parse_addresses(&pkt, QTYPE_A), Err(LxError::EIO)),
+                "rcode {} was taken for an answer",
+                rcode
+            );
+        }
+    }
+
+    /// A record whose ten-byte header is itself cut short: the type, class,
+    /// ttl and rdlen are read from fixed offsets, so the bound has to be the
+    /// whole header. One byte of slack and a record with nine bytes left
+    /// reads `rdlen` from past the end of the packet.
+    #[test]
+    fn a_record_header_cut_short_is_the_end_of_the_answers() {
+        let whole = response(
+            0,
+            &qname("example.com"),
+            &[
+                &record(QTYPE_A, &[9, 9, 9, 9]),
+                &record(QTYPE_A, &[7, 7, 7, 7]),
+            ],
+        );
+        // Where the second record starts: the first is 2 + 10 + 4 bytes.
+        let second = whole.len() - 16;
+        let first = alloc::vec![IpAddress::Ipv4(Ipv4Address::new(9, 9, 9, 9))];
+        for left in 0..12usize {
+            let pkt = whole[..second + left].to_vec();
+            let got = parse_addresses(&pkt, QTYPE_A).unwrap();
+            assert_eq!(
+                got, first,
+                "a second record with {} bytes behind it was read anyway",
+                left
+            );
+        }
+        // And the whole second record is read when all of it is there.
+        assert_eq!(parse_addresses(&whole, QTYPE_A).unwrap().len(), 2);
+    }
+
+    /// An address is as wide as its family and no wider. `from_bytes`
+    /// **panics** when handed anything but four or sixteen octets, so the
+    /// width is a bound on a length the sender chose, not a formality: an
+    /// `AAAA` with seventeen bytes of rdata would take the kernel down from
+    /// one reply. And a record of another type that happens to carry four or
+    /// sixteen bytes is not an address either.
+    #[test]
+    fn an_address_record_wider_than_its_address_is_not_an_address() {
+        for n in [0usize, 1, 3, 5, 15, 16, 17, 32] {
+            let pkt = response(
+                0,
+                &qname("example.com"),
+                &[&record(QTYPE_A, &alloc::vec![1u8; n])],
+            );
+            assert!(
+                matches!(parse_addresses(&pkt, QTYPE_A), Err(LxError::ENOENT)),
+                "an A record of {} bytes was taken for an address",
+                n
+            );
+        }
+        for n in [0usize, 1, 4, 15, 17, 20, 32] {
+            let pkt = response(
+                0,
+                &qname("example.com"),
+                &[&record(QTYPE_AAAA, &alloc::vec![2u8; n])],
+            );
+            assert!(
+                matches!(parse_addresses(&pkt, QTYPE_AAAA), Err(LxError::ENOENT)),
+                "an AAAA record of {} bytes was taken for an address",
+                n
+            );
+        }
+        // Another type of the right width is still not an address.
+        for rtype in [5u16, 0x00ff, 0xffff] {
+            let v4 = response(0, &qname("example.com"), &[&record(rtype, &[1, 2, 3, 4])]);
+            assert!(
+                matches!(parse_addresses(&v4, QTYPE_A), Err(LxError::ENOENT)),
+                "a type {} record was taken for an A",
+                rtype
+            );
+            let v6 = response(0, &qname("example.com"), &[&record(rtype, &[3u8; 16])]);
+            assert!(
+                matches!(parse_addresses(&v6, QTYPE_AAAA), Err(LxError::ENOENT)),
+                "a type {} record was taken for an AAAA",
+                rtype
+            );
+        }
+    }
+
+    /// The walk over a name is bounded because a packet can hold a name of
+    /// as many labels as it has bytes. The bound is 128 labels, and a name
+    /// of exactly 129 is over it: one label of slack and a packet built to
+    /// sit on the bound walks further than the kernel means to.
+    #[test]
+    fn a_name_of_more_labels_than_the_walk_follows_is_refused() {
+        let mut data = Vec::new();
+        for _ in 0..129 {
+            data.push(1u8);
+            data.push(b'a');
+        }
+        data.push(0);
+        assert_eq!(skip_name(&data, 0), None, "129 labels is past the bound");
+        let mut short = Vec::new();
+        for _ in 0..128 {
+            short.push(1u8);
+            short.push(b'a');
+        }
+        short.push(0);
+        assert_eq!(
+            skip_name(&short, 0),
+            Some(short.len()),
+            "128 is not, and the name ends where its root label does"
+        );
+    }
+
+    /// A name is at most 253 bytes, and the check is on the name the caller
+    /// asked for, before anything is read or sent. An empty name is not a
+    /// name either: encoded it is the root, which asks the nameserver about
+    /// the root zone in the caller's name.
+    #[test]
+    fn a_hostname_longer_than_the_dns_limit_is_refused() {
+        use rcore_fs::vfs::{FileSystem, FileType};
+        let fs = rcore_fs_ramfs::RamFS::new();
+        let root = fs.root_inode();
+        let etc = root.create("etc", FileType::Dir, 0o755).unwrap();
+        let hosts = etc.create("hosts", FileType::File, 0o644).unwrap();
+        // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253, every label legal.
+        let long = alloc::format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(long.len(), 253);
+        let line = alloc::format!("10.0.0.9 {} {}x\n", long, long);
+        hosts.write_at(0, line.as_bytes()).unwrap();
+        // The name `/etc/hosts` knows is answered, so nothing goes out.
+        assert_eq!(
+            async_std::task::block_on(resolve(&root, &long, DnsFamily::V4)).unwrap(),
+            alloc::vec![IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 9))]
+        );
+        // One byte more is refused, though `/etc/hosts` names it too.
+        let too_long = alloc::format!("{}x", long);
+        assert_eq!(too_long.len(), 254);
+        assert!(matches!(
+            async_std::task::block_on(resolve(&root, &too_long, DnsFamily::V4)),
+            Err(LxError::EINVAL)
+        ));
+        assert!(matches!(
+            async_std::task::block_on(resolve(&root, "", DnsFamily::V4)),
+            Err(LxError::EINVAL)
+        ));
+    }
+
+    /// Names in `/etc/hosts` are matched without regard to case, as
+    /// `gethostbyname` does, and an address named twice is answered once:
+    /// a caller that tries them in order would otherwise dial the same dead
+    /// address twice before reaching the second one.
+    #[test]
+    fn a_name_in_etc_hosts_is_matched_whatever_the_case_and_answered_once() {
+        use rcore_fs::vfs::{FileSystem, FileType};
+        let fs = rcore_fs_ramfs::RamFS::new();
+        let root = fs.root_inode();
+        let etc = root.create("etc", FileType::Dir, 0o755).unwrap();
+        let hosts = etc.create("hosts", FileType::File, 0o644).unwrap();
+        hosts
+            .write_at(
+                0,
+                b"10.0.0.7 NAS.Local\n10.0.0.7 nas.local\n10.0.0.8 nas.local\n",
+            )
+            .unwrap();
+        let got = lookup_hosts(&root, "nas.LOCAL", DnsFamily::V4);
+        assert_eq!(
+            got,
+            alloc::vec![
+                IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 7)),
+                IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 8)),
+            ],
+            "the case does not matter and 10.0.0.7 is answered once"
+        );
+    }
+
+    /// The root label a fully-qualified name ends in is the one the encoding
+    /// already adds, so `example.com.` is `example.com`. Two dots are not
+    /// one: `example.com..` holds an empty label, which is not a name.
+    #[test]
+    fn a_trailing_dot_is_the_root_label_and_two_dots_are_not_a_name() {
+        assert_eq!(qname("example.com."), qname("example.com"));
+        let mut out = Vec::new();
+        assert!(
+            matches!(
+                encode_qname("example.com..", &mut out),
+                Err(LxError::EINVAL)
+            ),
+            "an empty label is not a label"
+        );
+        let mut out = Vec::new();
+        assert!(matches!(
+            encode_qname(".example.com", &mut out),
+            Err(LxError::EINVAL)
+        ));
+        let mut root = Vec::new();
+        encode_qname(".", &mut root).unwrap();
+        assert_eq!(root, alloc::vec![0u8], "a lone dot is the root itself");
+    }
+
+    /// `resolv.conf`, line by line: only a line that *starts* with
+    /// `nameserver` names one, a link-local address without a zone names
+    /// nothing reachable, and the built-in servers go at the end without
+    /// being listed twice.
+    #[test]
+    fn the_nameservers_of_resolv_conf_are_the_lines_that_name_one() {
+        use rcore_fs::vfs::{FileSystem, FileType};
+        let fs = rcore_fs_ramfs::RamFS::new();
+        let root = fs.root_inode();
+        let etc = root.create("etc", FileType::Dir, 0o755).unwrap();
+        let conf = etc.create("resolv.conf", FileType::File, 0o644).unwrap();
+        conf.write_at(
+            0,
+            b"# the nameserver below is the router\n\
+              search nameserver.example 10.9.9.9\n\
+              ;nameserver 9.9.9.9\n\
+              options nameserver\n\
+              nameserver 10.0.0.1\n\
+              nameserver fe80::1\n\
+              nameserver fe80::2%eth0\n\
+              nameserver 8.8.8.8\n",
+        )
+        .unwrap();
+        let got = read_nameservers(&root);
+        assert_eq!(
+            got,
+            alloc::vec![
+                IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)),
+                IpAddress::Ipv6(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
+                IpAddress::Ipv4(Ipv4Address::new(8, 8, 8, 8)),
+                IpAddress::Ipv4(Ipv4Address::new(1, 1, 1, 1)),
+            ],
+            "a comment, a search list and an option name no server; a \
+             link-local one without a zone names nothing; and 8.8.8.8, \
+             already listed, is not added again. A word further along a \
+             line that is not one -- a search domain, a `;` comment -- \
+             names no server either"
+        );
+    }
+
+    /// The caps on the two config files are caps on what is read, not on
+    /// what is answered: a file one byte over is ignored whole, so the cap
+    /// itself has to be readable or a legal file is thrown away.
+    #[test]
+    fn a_config_file_is_read_up_to_its_cap_and_ignored_past_it() {
+        use rcore_fs::vfs::{FileSystem, FileType};
+        let fs = rcore_fs_ramfs::RamFS::new();
+        let root = fs.root_inode();
+        let etc = root.create("etc", FileType::Dir, 0o755).unwrap();
+
+        let hosts = etc.create("hosts", FileType::File, 0o644).unwrap();
+        let entry = b"10.0.0.7 nas.local\n";
+        let pad = |total: usize| {
+            let mut v = alloc::vec![b'#'; total - entry.len() - 1];
+            v.push(b'\n');
+            v.extend_from_slice(entry);
+            v
+        };
+        let at_cap = pad(65536);
+        assert_eq!(at_cap.len(), 65536);
+        hosts.write_at(0, &at_cap).unwrap();
+        assert_eq!(
+            lookup_hosts(&root, "nas.local", DnsFamily::V4),
+            alloc::vec![IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 7))],
+            "a file of exactly the cap is read"
+        );
+        hosts.write_at(65536, b"#").unwrap();
+        assert!(
+            lookup_hosts(&root, "nas.local", DnsFamily::V4).is_empty(),
+            "one byte over and the file is not read at all"
+        );
+
+        let conf = etc.create("resolv.conf", FileType::File, 0o644).unwrap();
+        let line = b"nameserver 10.0.0.1\n";
+        let mut body = alloc::vec![b'#'; 8192 - line.len() - 1];
+        body.push(b'\n');
+        body.extend_from_slice(line);
+        assert_eq!(body.len(), 8192);
+        conf.write_at(0, &body).unwrap();
+        assert_eq!(
+            read_nameservers(&root)[0],
+            IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 1)),
+            "a resolv.conf of exactly the cap is read"
+        );
+        conf.write_at(8192, b"#").unwrap();
+        assert_eq!(
+            read_nameservers(&root),
+            fallback_nameservers(),
+            "one byte over and only the built-in servers are left"
+        );
+    }
 }
