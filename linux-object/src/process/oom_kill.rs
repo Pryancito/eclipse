@@ -15,7 +15,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
@@ -111,7 +111,8 @@ pub fn oom_unkillable(pid: KoID, adj: i16) -> bool {
     oom_badness(pid, adj, 0, 1) == 0
 }
 
-/// The pid [`kill_worst`] last signalled, or 0.
+/// Every process [`kill_worst`] last signalled -- the victim and the rest of
+/// its process group ([`job_of`]) -- and when.
 ///
 /// `TIF_MEMDIE` in Linux, and for the same reason: the kill is asynchronous --
 /// `SIGKILL` has to reach the process, every thread has to leave the kernel,
@@ -119,17 +120,36 @@ pub fn oom_unkillable(pid: KoID, adj: i16) -> bool {
 /// otherwise see the same shortage, pick the next process and kill that too,
 /// and a machine briefly short of memory would lose every process it has in
 /// the order of their size.
-static DYING: AtomicU64 = AtomicU64::new(0);
+///
+/// The whole group, not the victim alone: the group is what was killed, and
+/// its members leave at their own pace. Watching only the victim's pid, a
+/// victim that left in 5 ms while its group was still tearing down gigabytes
+/// let the next shortage take a second, unrelated process.
+static DYING: lock::Mutex<Dying> = lock::Mutex::new(Dying::NONE);
 
-/// Whether `pid` is the victim the killer last chose. A faulting thread of
-/// the victim stops waiting for memory: what it is waiting for is its own
-/// death, which comes on its way out of the trap.
-pub fn is_oom_victim(pid: KoID) -> bool {
-    pid != 0 && DYING.load(Ordering::Relaxed) == pid
+/// What [`DYING`] holds.
+struct Dying {
+    /// The pids signalled by the last kill, the victim first. Empty when
+    /// nobody was killed yet.
+    pids: Vec<KoID>,
+    /// When they were, in milliseconds of `timer_now`.
+    since_ms: u64,
 }
 
-/// When [`DYING`] was chosen, in milliseconds of `timer_now`.
-static DYING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+impl Dying {
+    const NONE: Dying = Dying {
+        pids: Vec::new(),
+        since_ms: 0,
+    };
+}
+
+/// Whether `pid` is one the killer last signalled (the victim or one of its
+/// group). A faulting thread of such a process stops waiting for memory:
+/// what it is waiting for is its own death, which comes on its way out of
+/// the trap.
+pub fn is_oom_victim(pid: KoID) -> bool {
+    pid != 0 && DYING.lock().pids.contains(&pid)
+}
 
 /// How long a victim may take to give its memory back before the killer
 /// stops waiting for it and picks another: Linux's oom_reaper gives a
@@ -137,20 +157,45 @@ static DYING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 /// sets `MMF_OOM_SKIP`. A victim with a thread stuck in a wait SIGKILL does
 /// not end never leaves its job, and without a bound the killer waited for
 /// it for the rest of the boot while every fault and `mmap` gave up.
+///
+/// One grace for the whole group, counted from the kill: a member stuck
+/// past it no longer holds kills back, and is never picked again (see
+/// [`select_and_kill`]).
 pub const OOM_VICTIM_GRACE_MS: u64 = 2000;
 
 fn now_ms() -> u64 {
     kernel_hal::timer::timer_now().as_millis() as u64
 }
 
-/// Record `pid` as the victim on its way out, as of `now_ms`.
-fn mark_dying(pid: KoID, now_ms: u64) {
-    DYING_SINCE_MS.store(now_ms, Ordering::Relaxed);
-    DYING.store(pid, Ordering::Relaxed);
+/// Record `pids` (the victim and its group) as on their way out, as of
+/// `now_ms`, in place of whoever the last kill took.
+fn mark_dying(pids: Vec<KoID>, now_ms: u64) {
+    let old = {
+        let mut dying = DYING.lock();
+        dying.since_ms = now_ms;
+        core::mem::replace(&mut dying.pids, pids)
+    };
+    // Freed outside the lock.
+    drop(old);
+}
+
+/// Forget the last kill.
+#[cfg(test)]
+fn clear_dying() {
+    mark_dying(Vec::new(), 0);
+}
+
+/// The pids the last kill signalled, for [`select_and_kill`] to leave
+/// alone: a process already signalled is not picked twice.
+fn dying_pids() -> Vec<KoID> {
+    DYING.lock().pids.clone()
 }
 
 /// Whether a process this killer signalled is still on its way out, and so
 /// whether a new kill must wait for it.
+///
+/// Any of them: the victim and every member of its group killed with it.
+/// The victim leaving first is not the group's memory coming back.
 ///
 /// `present` is every process that has not finished terminating
 /// ([`census`]), the exited ones included: `SIGKILL` marks the victim
@@ -162,13 +207,13 @@ fn mark_dying(pid: KoID, now_ms: u64) {
 /// Answered by the census rather than by a flag the dying process clears: the
 /// process that is leaving cannot be relied on to say so, and a flag nothing
 /// clears is a killer that kills once per boot. And for at most
-/// [`OOM_VICTIM_GRACE_MS`]: a victim that is not gone by then is stuck, and
+/// [`OOM_VICTIM_GRACE_MS`]: a member that is not gone by then is stuck, and
 /// waiting longer is a killer that kills once per boot too.
 fn still_dying(present: impl IntoIterator<Item = KoID>, now_ms: u64) -> bool {
-    let dying = DYING.load(Ordering::Relaxed);
-    dying != 0
-        && now_ms.saturating_sub(DYING_SINCE_MS.load(Ordering::Relaxed)) < OOM_VICTIM_GRACE_MS
-        && present.into_iter().any(|pid| pid == dying)
+    let dying = DYING.lock();
+    !dying.pids.is_empty()
+        && now_ms.saturating_sub(dying.since_ms) < OOM_VICTIM_GRACE_MS
+        && present.into_iter().any(|pid| dying.pids.contains(&pid))
 }
 
 /// Pick the worst process and kill it. Answers whom, or `None` when there was
@@ -301,15 +346,19 @@ fn select_and_kill(reason: &str) -> Kill {
     if still_dying(live.iter().map(|p| p.id()), now) {
         return Kill::StillDying;
     }
-    // A victim past its grace is not picked again: it was signalled, and
-    // what it holds is not coming back by killing it twice (`MMF_OOM_SKIP`).
-    // Nor is a process that has exited (its memory is on its way back), or
-    // one that is not a Linux process, which a `SIGKILL` cannot reach and
-    // would hold every later kill back for its grace.
-    let stuck = DYING.load(Ordering::Relaxed);
+    // A process signalled by the last kill and still here past its grace
+    // (the victim or any of its group) is not picked again: it was
+    // signalled, and what it holds is not coming back by killing it twice
+    // (`MMF_OOM_SKIP`). Nor is a process that has exited (its memory is on
+    // its way back), or one that is not a Linux process, which a `SIGKILL`
+    // cannot reach and would hold every later kill back for its grace.
+    let stuck = dying_pids();
     live.retain(|p| {
-        p.id() != stuck && p.try_linux().is_some() && !matches!(p.status(), Status::Exited(_))
+        !stuck.contains(&p.id())
+            && p.try_linux().is_some()
+            && !matches!(p.status(), Status::Exited(_))
     });
+    drop(stuck);
     let (_, total) = kernel_hal::mem::memory_usage();
     let total_pages = total as u64 / BADNESS_PAGE;
     let rows = live.iter().map(|proc| {
@@ -365,10 +414,6 @@ fn select_and_kill(reason: &str) -> Kill {
         victim.held_bytes / (1024 * 1024),
         total / (1024 * 1024),
     );
-    mark_dying(victim.pid, now);
-    // Best effort: a process that has exited between the census and here is
-    // one whose memory is already coming back, which is what was wanted.
-    let _ = send_signal_to_process(victim.pid as usize, LinuxSignal::SIGKILL);
     // Its job goes with it (see `job_of`).
     let members = live.iter().filter_map(|p| {
         let lp = p.try_linux()?;
@@ -387,10 +432,25 @@ fn select_and_kill(reason: &str) -> Kill {
             victim.pid
         );
     }
+    // Marked before any signal goes, and all of them: from the first
+    // `SIGKILL` on, a fault of any of them is a fault of a process that is
+    // dying, and the next kill waits until the last of them has left.
+    mark_dying(signalled_by_kill(victim.pid, &job), now);
+    // Best effort: a process that has exited between the census and here is
+    // one whose memory is already coming back, which is what was wanted.
+    let _ = send_signal_to_process(victim.pid as usize, LinuxSignal::SIGKILL);
     for pid in job {
         let _ = send_signal_to_process(pid as usize, LinuxSignal::SIGKILL);
     }
     Kill::Killed(victim)
+}
+
+/// Every pid one kill signals: the victim first, then its job.
+fn signalled_by_kill(victim: KoID, job: &[KoID]) -> Vec<KoID> {
+    let mut pids = Vec::with_capacity(job.len() + 1);
+    pids.push(victim);
+    pids.extend_from_slice(job);
+    pids
 }
 
 /// A live process, as [`job_of`] sees it: its ids as stored (`0` is its own
