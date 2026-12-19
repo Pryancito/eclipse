@@ -449,3 +449,85 @@ fn a_real_member_not_yet_torn_down_holds_the_kill_back_once_its_leader_is_gone()
     );
     clear_dying();
 }
+
+/// A victim still giving RAM back is leaving, not stuck: the grace counts
+/// from the last megabyte it gave back. On real hardware the killer took
+/// ollama, then Xwayland and labwc, then etcher, the portal and the
+/// terminal, each almost exactly the grace after the last, while each was
+/// still tearing down.
+#[test]
+fn a_victim_still_giving_memory_back_is_waited_for_past_the_grace() {
+    let _g = DYING_TEST_LOCK.lock();
+    const GIB: usize = 1 << 30;
+    mark_dying_at(vec![77], 0, Some(40 * GIB), None);
+    // Half a grace in, a gigabyte has come back.
+    assert!(still_dying_at(
+        [77],
+        OOM_VICTIM_GRACE_MS / 2,
+        Some(39 * GIB)
+    ));
+    // Past the grace from the kill, but not from the gigabyte.
+    assert!(
+        still_dying_at([77], OOM_VICTIM_GRACE_MS + 10, Some(39 * GIB)),
+        "the killer gave up on a victim that was still giving memory back"
+    );
+    // Nothing more comes back: a grace after the last gigabyte it is stuck.
+    assert!(!still_dying_at(
+        [77],
+        OOM_VICTIM_GRACE_MS / 2 + OOM_VICTIM_GRACE_MS,
+        Some(39 * GIB)
+    ));
+    clear_dying();
+}
+
+/// Less than a megabyte back is noise (other processes), not the victim
+/// leaving.
+#[test]
+fn a_trickle_of_memory_does_not_keep_a_stuck_victim_waited_for() {
+    let _g = DYING_TEST_LOCK.lock();
+    mark_dying_at(vec![77], 0, Some(100 << 20), None);
+    assert!(!still_dying_at(
+        [77],
+        OOM_VICTIM_GRACE_MS,
+        Some((100 << 20) - PROGRESS_STEP / 2)
+    ));
+    clear_dying();
+}
+
+/// However much it gives back, a victim is waited for at most
+/// `OOM_VICTIM_MAX_MS` from the kill.
+#[test]
+fn a_victim_is_never_waited_for_past_the_longest_wait() {
+    assert!(grace_left(0, OOM_VICTIM_MAX_MS - 1, OOM_VICTIM_MAX_MS - 1));
+    assert!(!grace_left(0, OOM_VICTIM_MAX_MS - 1, OOM_VICTIM_MAX_MS));
+    assert!(grace_left(0, 0, OOM_VICTIM_GRACE_MS - 1));
+    assert!(!grace_left(0, 0, OOM_VICTIM_GRACE_MS));
+}
+
+/// A kill for the kernel heap is worth repeating only if the last one gave
+/// the heap room: when what fills it is not a process, every kill is a
+/// program lost for nothing.
+#[test]
+fn a_heap_kill_helped_only_if_it_gave_the_heap_room() {
+    assert!(!heap_kill_helped(0, 0));
+    assert!(!heap_kill_helped(
+        1 << 20,
+        (1 << 20) + HEAP_KILL_MIN_GAIN - 1
+    ));
+    assert!(heap_kill_helped(1 << 20, (1 << 20) + HEAP_KILL_MIN_GAIN));
+    // Room shrinking meanwhile is no help either.
+    assert!(!heap_kill_helped(64 << 20, 1 << 20));
+}
+
+/// The heap's room at a kill made for it is taken by the next judgement
+/// once, and a kill for RAM records none.
+#[test]
+fn only_a_heap_kill_is_judged_on_the_heap() {
+    let _g = DYING_TEST_LOCK.lock();
+    mark_dying_at(vec![77], 0, None, None);
+    assert_eq!(DYING.lock().heap_room_at_kill, None);
+    mark_dying_at(vec![77], 0, None, Some(4096));
+    assert_eq!(DYING.lock().heap_room_at_kill.take(), Some(4096));
+    assert_eq!(DYING.lock().heap_room_at_kill, None);
+    clear_dying();
+}
