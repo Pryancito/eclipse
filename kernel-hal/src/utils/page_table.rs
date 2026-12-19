@@ -380,8 +380,8 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
     /// why each half of it exists, lives in
     /// [`crate::common::ipi::aspace_filter`]; here it is only handed this
     /// table's root and whatever the architecture publishes as the kernel's.
-    fn aspace_filter(&self) -> Option<usize> {
-        crate::common::ipi::aspace_filter(self.table_phys(), crate::vm::kernel_vmtoken())
+    fn aspace_filter(&self, vaddr: Option<VirtAddr>) -> Option<usize> {
+        shootdown_filter(vaddr, self.table_phys(), crate::vm::kernel_vmtoken())
     }
 
     /// This CPU's TLB, for a table the CPU walks itself. A second-stage
@@ -399,7 +399,7 @@ impl<L: PageTableLevel, PTE: GenericPTE> PageTableImpl<L, PTE> {
     #[inline]
     fn host_remote_flush(&self, vaddr: Option<VirtAddr>) {
         if PTE::HOST_TLB {
-            crate::common::ipi::remote_flush_tlb_aspace(vaddr, self.aspace_filter());
+            crate::common::ipi::remote_flush_tlb_aspace(vaddr, self.aspace_filter(vaddr));
         }
     }
 
@@ -1063,6 +1063,32 @@ impl<L: PageTableLevel, PTE: GenericPTE> GenericPageTable for PageTableImpl<L, P
 
 const ENTRY_COUNT: usize = 512;
 
+/// The `aspace` argument of the shootdown for a change at `vaddr` (`None`:
+/// the whole table) in the table rooted at `root`.
+///
+/// [`crate::common::ipi::aspace_filter`] decides by the root, which is right
+/// for the user half: only a CPU that has that root loaded can hold its
+/// translations. The kernel half is not the root's. Every address space
+/// shares it (`pt_clone_kernel_space`), so a table built with `from_current`
+/// over whatever root is loaded -- a user process's, in a syscall -- changes
+/// a translation every CPU may hold, whichever root that CPU runs. Filtered
+/// by the root, the physmap's cache attribute flips of
+/// `drivers_dma_mark_uncached` / `drivers_dma_dealloc` reached only the CPUs
+/// running the calling process, and the rest kept a WB alias of a page now
+/// UC (or a UC alias of a page handed back as WB): the mixed memory types
+/// those functions exist to prevent. The kernel half is the one whose top
+/// bit is set, on all three architectures.
+pub(crate) fn shootdown_filter(
+    vaddr: Option<VirtAddr>,
+    root: PhysAddr,
+    kernel_token: PhysAddr,
+) -> Option<usize> {
+    if vaddr.is_some_and(|va| (va as isize) < 0) {
+        return None;
+    }
+    crate::common::ipi::aspace_filter(root, kernel_token)
+}
+
 const fn p4_index(vaddr: usize) -> usize {
     (vaddr >> (12 + 27)) & (ENTRY_COUNT - 1)
 }
@@ -1320,6 +1346,41 @@ fn paging_error(e: page_walk::WalkError) -> PagingError {
 /// tells a mapped frame from a pointer to the next table. The walker only
 /// ever asks a `GenericPTE` those questions, so that is enough to exercise it
 /// exactly as the real ones do.
+#[cfg(test)]
+mod shootdown_filter_tests {
+    use super::shootdown_filter;
+
+    const KERNEL: usize = 0x1000;
+    const USER: usize = 0x2000;
+
+    #[test]
+    /// A kernel-half address is every CPU's, whichever root the table was
+    /// walked from: x86_64's physmap, riscv64's Sv39 kernel window, aarch64's
+    /// TTBR1 half.
+    fn a_kernel_address_is_flushed_everywhere_from_a_user_root() {
+        for va in [
+            0xffff_8000_0000_1000usize,
+            0xffff_ffc0_8000_0000,
+            0xffff_0000_4000_0000,
+        ] {
+            assert_eq!(shootdown_filter(Some(va), USER, KERNEL), None, "{va:#x}");
+        }
+    }
+
+    #[test]
+    /// The user half and a whole-table flush stay filtered by the root, as
+    /// before: only a CPU with that root loaded can hold them.
+    fn a_user_address_stays_with_its_root() {
+        assert_eq!(shootdown_filter(Some(0x40_0000), USER, KERNEL), Some(USER));
+        assert_eq!(
+            shootdown_filter(Some(0x7fff_ffff_f000), USER, KERNEL),
+            Some(USER)
+        );
+        assert_eq!(shootdown_filter(None, USER, KERNEL), Some(USER));
+        assert_eq!(shootdown_filter(None, KERNEL, KERNEL), None);
+    }
+}
+
 #[cfg(test)]
 mod walker_tests {
     use super::*;

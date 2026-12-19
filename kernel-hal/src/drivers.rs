@@ -1271,6 +1271,7 @@ mod drivers_ffi {
             use crate::{CachePolicy, MMUFlags};
             let vaddr_base = paddr + KCONFIG.phys_to_virt_offset;
             let mut pt = PageTable::from_current();
+            let mut restored = false;
             for i in 0..pages {
                 let va = vaddr_base + i * PAGE_SIZE;
                 if let Ok((_, flags, _)) = pt.query(va) {
@@ -1284,11 +1285,22 @@ mod drivers_ffi {
                                 core::arch::x86_64::_mm_clflush((va + line) as *const u8);
                             }
                         }
-                        let _ = pt.update(va, None, Some(MMUFlags::READ | MMUFlags::WRITE));
+                        let _ = pt.update_no_shootdown(
+                            va,
+                            None,
+                            Some(MMUFlags::READ | MMUFlags::WRITE),
+                        );
+                        restored = true;
                     }
                 }
             }
             core::mem::forget(pt);
+            // One shootdown for the whole block, and to EVERY CPU: the physmap
+            // is every address space's, and a CPU left with the UC entry keeps
+            // using it on a page that is WB again.
+            if restored {
+                crate::common::ipi::remote_flush_tlb_aspace(None, None);
+            }
         }
         // Record the block BEFORE returning it to the pool, so the
         // null-execute/soft-smash fault path can later recognise a corrupted
@@ -1326,6 +1338,9 @@ mod drivers_ffi {
             | MMUFlags::WRITE
             | MMUFlags::from_bits_truncate(CachePolicy::Uncached as usize);
         let mut pt = PageTable::from_current();
+        // Pages whose entry this call changed, all at the front of the block.
+        let mut changed = 0;
+        let mut result = 0;
         for i in 0..pages {
             let va = vaddr + i * PAGE_SIZE;
             match pt.query(va) {
@@ -1342,38 +1357,55 @@ mod drivers_ffi {
                             va,
                             size
                         );
-                        return -1;
+                        result = -1;
+                        break;
                     }
                     // Never pass a paddr here: `update` would `set_addr` the
                     // entry, and `query` returns the offset-adjusted physical
                     // address — harmlessly redundant for a 4K entry, but a
                     // catastrophic repoint should a huge entry ever slip
-                    // through. Flags-only is all this function means.
-                    if let Err(e) = pt.update(va, None, Some(flags)) {
+                    // through. Flags-only is all this function means. No
+                    // shootdown per page: one for the block, below.
+                    if let Err(e) = pt.update_no_shootdown(va, None, Some(flags)) {
                         trace!("drivers_dma_mark_uncached: update {:#x} failed {:?}", va, e);
-                        return -1;
+                        result = -1;
+                        break;
                     }
-                    // WB -> UC transition: flush any cached lines for this page
-                    // (physically tagged, so this alias covers all mappings) so
-                    // no stale dirty line can later evict on top of device DMA.
-                    #[cfg(target_arch = "x86_64")]
-                    unsafe {
-                        for line in (0..PAGE_SIZE).step_by(64) {
-                            core::arch::x86_64::_mm_clflush((va + line) as *const u8);
-                        }
-                    }
+                    changed = i + 1;
                 }
                 Err(_) => {
                     if let Err(e) = pt.map_cont(va, PAGE_SIZE, paddr + i * PAGE_SIZE, flags) {
                         trace!("drivers_dma_mark_uncached: map {:#x} failed {:?}", va, e);
-                        return -1;
+                        result = -1;
+                        break;
                     }
                 }
             }
         }
         flush_tlb(None);
         core::mem::forget(pt);
-        0
+        // Every CPU, not only the ones running the caller's address space
+        // (`from_current` walked whichever root is loaded): the physmap is
+        // shared by all of them, and one that kept the WB entry can go on
+        // filling cache lines for a page the device now reads uncached.
+        crate::common::ipi::remote_flush_tlb_aspace(None, None);
+        // WB -> UC transition: write back and drop the cached lines of every
+        // page made UC (physically tagged, so this alias covers all
+        // mappings), so no stale dirty line can later evict on top of device
+        // DMA. After the shootdown, not before it: until then a CPU with the
+        // old WB entry could bring a line straight back.
+        #[cfg(target_arch = "x86_64")]
+        for i in 0..changed {
+            let va = vaddr + i * PAGE_SIZE;
+            unsafe {
+                for line in (0..PAGE_SIZE).step_by(64) {
+                    core::arch::x86_64::_mm_clflush((va + line) as *const u8);
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = changed;
+        result
     }
 
     /// Verify contiguous DMA pages are mapped uncacheable (PAT/PCD/PWT set in PTE).
