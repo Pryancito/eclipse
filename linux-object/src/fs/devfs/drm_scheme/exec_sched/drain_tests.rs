@@ -108,6 +108,7 @@ fn queue(file: &Arc<drm::DrmFileState>, key: (usize, u32), pid: u64) {
         .entry(key)
         .or_insert_with(|| Entity {
             active_pid: None,
+            active_fence: None,
             jobs: VecDeque::new(),
             driver,
             _file: file.clone(),

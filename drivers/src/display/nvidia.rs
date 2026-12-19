@@ -6210,6 +6210,28 @@ impl DrmScheme for NvidiaGpu {
             .collect()
     }
 
+    fn job_pids(&self, gem_handle: u32, allocator: bool) -> Vec<u64> {
+        // The same owner lookup and the same mappers as `queued_fences`; a
+        // per-file key is its process to the DRM core's queue.
+        let owner = self
+            .nouveau_gem
+            .lock()
+            .iter()
+            .find(|o| o.handle == gem_handle)
+            .map(|o| o.owner_pid);
+        let Some(owner) = owner else {
+            return Vec::new();
+        };
+        let mut pids = self.buffer_mappers(gem_handle);
+        if allocator {
+            pids.push(owner);
+        }
+        let mut pids: Vec<u64> = pids.into_iter().map(file_ctx::pid_of).collect();
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
     fn nouveau_gem_close(&self, handle: u32, owner_pid: u64) -> bool {
         let _phase = crate::scheme::times::span(crate::scheme::times::GEM_CLOSE);
         // A close is where an earlier close's ring may have passed -- unless

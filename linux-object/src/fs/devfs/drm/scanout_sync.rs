@@ -109,6 +109,39 @@ pub fn queued_fences(gem_handle: u32) -> Vec<zcore_drivers::scheme::syncobj::HwF
         .collect()
 }
 
+/// The processes whose rings a wait on `gem_handle` probes, from every
+/// registered driver (`DrmScheme::job_pids`): the buffer's mappers, and its
+/// allocator too when `allocator`. Their jobs still held in the DRM core's
+/// `EXEC` queue are on no ring yet, and the wait takes their fences as well
+/// (`exec_sched::job_fences_of`). Sorted, once each.
+pub fn job_pids(gem_handle: u32, allocator: bool) -> Vec<u64> {
+    let drivers = DRM_STATE.lock().drivers.clone();
+    let mut pids: Vec<u64> = drivers
+        .iter()
+        .flat_map(|d| d.job_pids(gem_handle, allocator))
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// [`job_pids`] for a scanout of `fb_id`: the buffer's allocator, whose
+/// ring [`scanout_render_fence`] probes, and its mappers. Empty for an
+/// unknown framebuffer, or with `drm.flip_fence` off (the same hatch as
+/// the probe's).
+pub fn scanout_job_pids(fb_id: u32) -> Vec<u64> {
+    if !flip_fence_enabled() {
+        return Vec::new();
+    }
+    let handle = DRM_STATE
+        .lock()
+        .framebuffers
+        .iter()
+        .find(|f| f.id == fb_id)
+        .map(|f| f.gem_handle_id);
+    handle.map_or_else(Vec::new, |h| job_pids(h, true))
+}
+
 /// The fences userspace imported onto the buffer behind `fb_id`
 /// (`DMA_BUF_IOCTL_IMPORT_SYNC_FILE`) that a scanout of it has to wait for:
 /// the writes, as `drm_gem_plane_helper_prepare_fb` takes

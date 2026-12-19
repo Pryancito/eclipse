@@ -143,14 +143,31 @@ impl DmaBuf {
             super::devfs::x11_present::on_sync_file(handle);
         }
         use zcore_drivers::scheme::resv::{export_mode, ExportMode};
+        // The jobs the DRM core's EXEC queue still holds for the processes
+        // whose rings the probes below stand for: on no ring yet, so no
+        // probe covers them (`exec_sched::job_fences_of`). Taken FIRST: a
+        // job sent meanwhile is in this list (its fence follows the ring
+        // once the driver attached it), never in neither.
+        let scheduled =
+            super::devfs::drm_scheme::exec_sched::job_fences_with(|| match self.nouveau_handle {
+                Some(handle) if export_mode() != ExportMode::Imported => {
+                    super::devfs::drm::job_pids(handle, export_mode() == ExportMode::Queued)
+                }
+                _ => alloc::vec::Vec::new(),
+            });
         let hw = match self.nouveau_handle {
             Some(handle) if export_mode() != ExportMode::Imported => {
                 super::devfs::drm::queued_fences(handle)
             }
             _ => alloc::vec::Vec::new(),
         };
-        let deps = zcore_drivers::scheme::resv::fences(self.phys_addr, write);
+        let mut deps = zcore_drivers::scheme::resv::fences(self.phys_addr, write);
+        // A job's fence is a write: readers and writers both wait for it.
+        deps.extend(scheduled.deps());
         let carrier = zcore_drivers::scheme::syncobj::bundle_fence(&hw, &deps);
+        // `scheduled` lets its references go here: the merge's links keep
+        // what they still wait for (the orphan rule).
+        drop(scheduled);
         SyncobjHandle::new_sync_file(carrier, 1)
     }
 

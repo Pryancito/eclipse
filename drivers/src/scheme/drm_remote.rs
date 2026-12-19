@@ -99,6 +99,9 @@ pub mod op {
     /// `scanout_flip_pending`: 1 while the display engine is still
     /// fetching a submitted flip.
     pub const SCANOUT_FLIP_PENDING: u32 = 100;
+    /// `job_pids` of handle `a`, with the allocator when `b` is 1: a count
+    /// (u32), then a u64 pid each.
+    pub const JOB_PIDS: u32 = 101;
 }
 
 pub mod exec_msg;
@@ -552,6 +555,14 @@ pub fn answer(
                 .map(|f| fence_of(f.fence_va, f.fence_gpu_va, f.payload, f.ctx_idx))
                 .collect();
             fences_out(&mut o, &fences);
+            Ok(0)
+        }
+        op::JOB_PIDS => {
+            let pids = gpu.job_pids(a as u32, b == 1);
+            o.u32(pids.len() as u32);
+            for pid in pids {
+                o.u64(pid);
+            }
             Ok(0)
         }
         _ => Err(EINVAL),
@@ -1015,6 +1026,21 @@ impl<T: Transport> DrmScheme for Remote<T> {
                 ctx_idx: ctx,
             })
             .collect()
+    }
+
+    fn job_pids(&self, gem_handle: u32, allocator: bool) -> Vec<u64> {
+        let Ok((_, back)) = self.call(op::JOB_PIDS, gem_handle as u64, allocator as u64, &[])
+        else {
+            return Vec::new();
+        };
+        let mut i = In(&back);
+        let Some(n) = i.u32() else {
+            return Vec::new();
+        };
+        if n as usize > back.len() / 8 {
+            return Vec::new();
+        }
+        (0..n).map_while(|_| i.u64()).collect()
     }
 
     fn nouveau_file_closed(&self, file: usize) {
