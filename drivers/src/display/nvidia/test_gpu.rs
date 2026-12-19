@@ -66,6 +66,8 @@ impl NvidiaGpu {
             rm_attach_result: Mutex::new(None),
             rm_device_instance: Mutex::new(None),
             surfaceflip_state: core::sync::atomic::AtomicU8::new(0),
+            surfaceflip_gem_refs: Mutex::new(SurfaceflipGemRefs::default()),
+            display_lifetime: Mutex::new(()),
             hwcur_state: core::sync::atomic::AtomicU8::new(0),
             nvkms_device: spin::Mutex::new(None),
             vblank_head: AtomicU32::new(u32::MAX),

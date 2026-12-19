@@ -12,24 +12,74 @@ const STATUS_DRIVER: u8 = 2;
 const STATUS_DRIVER_OK: u8 = 4;
 const STATUS_FEATURES_OK: u8 = 8;
 
-/// The values a driver writes to `device_status` to bring a modern device up:
-/// a reset first, then one bit added per step, `DRIVER_OK` last (spec 1.1 §3.1.1).
+/// The values a driver writes to `device_status` to negotiate features with a
+/// modern device: a reset first, then one bit added per step, ending at
+/// `FEATURES_OK` (spec 1.1 §3.1.1 steps 1-5). `DRIVER_OK` is not part of it:
+/// it is written by [`bring_up`] only once the device has been read back and
+/// still holds `FEATURES_OK` (step 6), because the device clears that bit to
+/// refuse the negotiation, and a `DRIVER_OK` written over the refusal would
+/// both start a device that said no and set `FEATURES_OK` again.
 ///
-/// This is a list, and not the five `|=` statements it replaces, because five
-/// plain read-modify-writes of one MMIO field are five loads and stores of the
-/// same address where only the last value is observable: the compiler is
-/// entitled to fold them into a single store of `0x0f`, and does. The device
-/// then never sees the reset --- it comes up in whatever state the last boot
-/// left it in --- and never sees `FEATURES_OK` before `DRIVER_OK`. Written one
-/// `write_volatile` per element, the sequence survives the optimiser.
-const fn status_sequence() -> [u8; 5] {
+/// This is a list, and not the `|=` statements it replaces, because plain
+/// read-modify-writes of one MMIO field are loads and stores of the same
+/// address where only the last value is observable: the compiler is entitled
+/// to fold them into a single store, and does. The device then never sees the
+/// reset --- it comes up in whatever state the last boot left it in. Written
+/// one `write_volatile` per element, the sequence survives the optimiser.
+const fn features_sequence() -> [u8; 4] {
     [
         0,
         STATUS_ACKNOWLEDGE,
         STATUS_ACKNOWLEDGE | STATUS_DRIVER,
         STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK,
-        STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK,
     ]
+}
+
+/// What `device_status` holds once the device is live.
+const STATUS_LIVE: u8 = STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK;
+
+/// The `device_status` register, as the handshake sees it. A trait so that the
+/// tests can stand in a device that answers: ordinary memory keeps every byte
+/// written to it and so can never refuse a negotiation.
+trait StatusRegister {
+    fn write(&mut self, value: u8);
+    fn read(&mut self) -> u8;
+}
+
+/// `device_status` in a mapped common configuration window.
+struct MmioStatus(*mut u8);
+
+impl StatusRegister for MmioStatus {
+    fn write(&mut self, value: u8) {
+        unsafe { self.0.write_volatile(value) }
+    }
+    fn read(&mut self) -> u8 {
+        unsafe { self.0.read_volatile() }
+    }
+}
+
+/// Runs the status handshake (spec 1.1 §3.1.1). Writes the feature
+/// negotiation, reads `device_status` back, and only if the device kept
+/// `FEATURES_OK` writes `DRIVER_OK`. A device that cleared it is reset and
+/// refused, and never sees `DRIVER_OK`.
+fn bring_up(status: &mut impl StatusRegister) -> DeviceResult {
+    for step in features_sequence() {
+        status.write(step);
+    }
+    let settled = status.read();
+    if settled & STATUS_FEATURES_OK == 0 {
+        // The device clears FEATURES_OK to say it cannot work with what was
+        // offered. Nothing is offered here, so this means the device is
+        // unusable rather than fussy; either way it must not be started.
+        error!(
+            "[virtio-gpu] device refused feature negotiation (status {:#x} after FEATURES_OK); resetting it",
+            settled
+        );
+        status.write(0);
+        return Err(DeviceError::NotSupported);
+    }
+    status.write(STATUS_LIVE);
+    Ok(())
 }
 
 pub struct VirtIoGpu<'a> {
@@ -104,19 +154,7 @@ impl<'a> VirtIoGpu<'a> {
         let status = unsafe {
             core::ptr::addr_of_mut!((*(common_vaddr as *mut VirtioPciCommonCfg)).device_status)
         };
-        for step in status_sequence() {
-            unsafe { status.write_volatile(step) };
-        }
-        let settled = unsafe { status.read_volatile() };
-        if settled & STATUS_FEATURES_OK == 0 {
-            // The device is allowed to clear FEATURES_OK to say it cannot work
-            // with what was offered. Nothing is offered here, so this means the
-            // device is unusable rather than fussy.
-            warn!(
-                "[virtio-gpu] device cleared FEATURES_OK (status {:#x}) during bring-up",
-                settled
-            );
-        }
+        bring_up(&mut MmioStatus(status))?;
 
         // In Modern mode, we don't use the legacy InnerDriver because it requires a legacy header.
         Ok(Self { info, inner: None })
@@ -378,18 +416,16 @@ mod tests {
     }
 
     #[test]
-    fn the_status_handshake_resets_first_and_ends_at_driver_ok() {
-        let seq = status_sequence();
+    fn the_negotiation_resets_first_and_stops_at_features_ok() {
+        let seq = features_sequence();
         assert_eq!(seq[0], 0, "the first write must be the reset");
         assert_eq!(
             seq[seq.len() - 1],
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK
+            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK
         );
-        let features_ok = seq.iter().position(|s| s & STATUS_FEATURES_OK != 0);
-        let driver_ok = seq.iter().position(|s| s & STATUS_DRIVER_OK != 0);
         assert!(
-            features_ok < driver_ok,
-            "FEATURES_OK must be set before DRIVER_OK, got {:?}",
+            seq.iter().all(|s| s & STATUS_DRIVER_OK == 0),
+            "DRIVER_OK belongs after the FEATURES_OK read-back, got {:?}",
             seq
         );
         for pair in seq[1..].windows(2) {
@@ -402,16 +438,75 @@ mod tests {
             );
             assert_ne!(pair[0], pair[1], "a step that changes nothing");
         }
+        assert_eq!(STATUS_LIVE & seq[seq.len() - 1], seq[seq.len() - 1]);
+    }
+
+    /// A device model: records every write, and when `refuse` is set clears
+    /// `FEATURES_OK` from any write that sets it, as a device that does not
+    /// accept the negotiated features does (spec 1.1 §2.1.1).
+    struct FakeDevice {
+        writes: Vec<u8>,
+        status: u8,
+        refuse: bool,
+    }
+
+    impl FakeDevice {
+        fn new(refuse: bool) -> Self {
+            // Whatever the previous boot left behind.
+            Self {
+                writes: Vec::new(),
+                status: 0xff,
+                refuse,
+            }
+        }
+    }
+
+    impl StatusRegister for FakeDevice {
+        fn write(&mut self, value: u8) {
+            self.writes.push(value);
+            self.status = if self.refuse {
+                value & !STATUS_FEATURES_OK
+            } else {
+                value
+            };
+        }
+        fn read(&mut self) -> u8 {
+            self.status
+        }
+    }
+
+    #[test]
+    fn a_device_that_keeps_features_ok_is_driven_live() {
+        let mut dev = FakeDevice::new(false);
+        assert!(bring_up(&mut dev).is_ok());
+        let mut expected = features_sequence().to_vec();
+        expected.push(STATUS_LIVE);
+        assert_eq!(dev.writes, expected);
+        assert_eq!(dev.status, STATUS_LIVE);
+    }
+
+    #[test]
+    fn a_device_that_clears_features_ok_is_refused_and_reset() {
+        let mut dev = FakeDevice::new(true);
+        assert_eq!(bring_up(&mut dev), Err(DeviceError::NotSupported));
+        assert!(
+            dev.writes.iter().all(|w| w & STATUS_DRIVER_OK == 0),
+            "DRIVER_OK written to a device that refused: {:?}",
+            dev.writes
+        );
+        assert_eq!(
+            dev.writes.last(),
+            Some(&0),
+            "the refused device must be reset"
+        );
+        assert_eq!(dev.status, 0);
     }
 
     #[test]
     fn a_modern_gpu_walks_the_handshake_over_the_window_it_was_given() {
         let cfg = fake_common_cfg();
         let gpu = VirtIoGpu::new_modern(cfg, 0, 0, 0x1000_0000, MODE_BYTES).unwrap();
-        assert_eq!(
-            status_of(cfg),
-            STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK
-        );
+        assert_eq!(status_of(cfg), STATUS_LIVE);
         assert!(!gpu.need_flush());
     }
 
@@ -432,21 +527,6 @@ mod tests {
         // right and the address wrong, which is the half the size check cannot
         // see.
         assert!(VirtIoGpu::new_modern(cfg, 0, 0, 0, MODE_BYTES).is_err());
-    }
-
-    /// What these tests cannot see, and why.
-    ///
-    /// The handshake's *content* is pinned by
-    /// [`the_status_handshake_resets_first_and_ends_at_driver_ok`] and the fact
-    /// that it is written at all by
-    /// [`a_modern_gpu_walks_the_handshake_over_the_window_it_was_given`]. That
-    /// each step reaches the device as its own store is not testable here: the
-    /// window under test is ordinary memory, so folding the five writes into
-    /// one leaves exactly the same final byte. It is the reason the writes are
-    /// `write_volatile` and the reason the sequence is a list.
-    #[test]
-    fn the_handshake_is_five_writes_and_a_fake_device_cannot_count_them() {
-        assert_eq!(status_sequence().len(), 5);
     }
 
     #[test]
