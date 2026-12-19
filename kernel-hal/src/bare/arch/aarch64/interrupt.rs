@@ -116,6 +116,12 @@ hal_fn_impl! {
             Ok(())
         }
 
+        fn ipi_addressable(cpuid: usize) -> bool {
+            super::cpu::logical_to_affinity(cpuid)
+                .and_then(crate::common::cpu_topology::gicv2_sgi_target)
+                .is_some()
+        }
+
         /// The scheduler's reschedule kick: the same SGI `send_ipi` delivers,
         /// with **no queue entry** — `handle_ipi` drains and acknowledges, and
         /// an empty drain asks for no flush.

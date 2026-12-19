@@ -108,6 +108,10 @@ hal_fn_impl! {
             Ok(())
         }
 
+        fn ipi_addressable(cpuid: usize) -> bool {
+            super::smp::logical_to_apic(cpuid).is_some()
+        }
+
         fn send_wake_ipi(cpuid: usize) {
             // Reschedule kick for a halted executor: deliberately NO queue
             // entry — the 0xf3 handler treats an empty drain as a pure wake

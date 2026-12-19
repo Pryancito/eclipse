@@ -313,7 +313,13 @@ pub fn ap_signal_online() {
     // of `cpu_online_mask()` / `online_cpu_count()` — the `/proc` accounting and
     // the affinity syscalls among them — reported a uniprocessor machine no
     // matter how many cores had actually come up.
-    crate::common::ipi::mark_cpu_online(super::cpu::cpu_id() as usize);
+    if !crate::common::ipi::admit_online(super::cpu::cpu_id() as usize) {
+        // No SGI can reach this core, so no shootdown could: it must never
+        // run a thread. Parked before it held a user translation.
+        loop {
+            unsafe { core::arch::asm!("msr daifset, #0xf", "wfi", options(nomem, nostack)) };
+        }
+    }
     AP_ONLINE_COUNT.fetch_add(1, Ordering::Release);
 }
 

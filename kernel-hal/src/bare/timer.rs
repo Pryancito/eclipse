@@ -816,6 +816,9 @@ hal_fn_impl! {
 
         fn timer_tick() {
             crate::kstats::note_timer_tick();
+            // A shootdown whose IPI could not be sent to this CPU waits for
+            // this drain (`common::ipi::reach`): one queue peek when idle.
+            crate::common::ipi::tlb_shootdown_pump();
             // Mark the *entire* tick — not only Box callbacks. Pre-loop work
             // (cursor blink → DisplayScheme vtable, xHCI poll → EventListener
             // handlers, mono_floor → CLOCK_OBSERVER) also does indirect calls

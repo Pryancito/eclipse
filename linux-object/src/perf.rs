@@ -1434,6 +1434,16 @@ pub fn kernel_report() -> String {
         "tlb flushes:  {} left to a CPU with no thread instead of interrupting it, {} made on taking one up",
         left, made
     );
+    // A shootdown that could not interrupt a CPU waits for that CPU's tick
+    // (unsent), or, where no IPI could ask at all, holds freed frames until
+    // the CPU has flushed (owed/held/released/lost). All zero on a healthy
+    // machine.
+    let (unsent, owed, held, released, lost) = kernel_hal::shootdown_debt_stats();
+    let _ = writeln!(
+        out,
+        "tlb unreached: {} sends failed, {} flushes owed, {} frames held now, {} released, {} kept out",
+        unsent, owed, held, released, lost
+    );
     // A thread that waits for a driver or a file system in another process
     // gives its CPU away in the middle of a system call: that wait is in the
     // span its poll measures and is not counted as CPU time of the thread
