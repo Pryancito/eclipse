@@ -508,6 +508,7 @@ async fn de_thread(
     }
     for t in kill_siblings(proc, caller.id()) {
         let id = t.id();
+        let sibling = t.clone();
         let obj: Arc<dyn KernelObject> = t;
         // `TASK_KILLABLE`, as Linux's `de_thread` waits. A raw wait here was
         // a pair of exec'ing threads that had killed each other, each asleep
@@ -521,6 +522,13 @@ async fn de_thread(
                 return Err(LxError::EAGAIN);
             }
             kernel_hal::thread::yield_now().await;
+        }
+        // What the process was sent and this sibling was holding stays the
+        // process's across the exec, as Linux's `shared_pending` does: it
+        // goes to the caller, or back to the process if the caller blocks
+        // it.
+        if let Some(lp) = proc.try_linux() {
+            lp.rehome_shared_signals(proc, &sibling);
         }
     }
     Ok(())
