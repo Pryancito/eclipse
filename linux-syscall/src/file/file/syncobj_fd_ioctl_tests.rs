@@ -58,3 +58,46 @@ fn a_missing_handle_is_einval_on_the_opaque_export_and_enoent_elsewhere() {
         LxError::ENOENT
     );
 }
+
+/// `SYNCOBJ_EVENTFD` looks the handle up in the DRM file's table, like the
+/// other syncobj ioctls: a process sharing the file after `fork` may arm a
+/// waiter on a handle the file holds for its parent, and a process that
+/// holds no reference through it may not. It asked the pid alone, so the
+/// child was ENOENT.
+#[test]
+fn the_eventfd_handle_is_looked_up_in_the_drm_files_table() {
+    use super::eventfd_handle_usable;
+    use linux_object::fs::devfs::drm::DrmFileState;
+    // Pids of their own: no other test creates syncobjs for them.
+    const PARENT: u64 = 0x7e_0001;
+    const CHILD: u64 = 0x7e_0002;
+    let shared = DrmFileState::new();
+    let other = DrmFileState::new();
+    let h = syncobj::try_create_for(PARENT, false).expect("SYNCOBJ_CREATE");
+    shared.note_syncobj(h, PARENT);
+
+    assert!(eventfd_handle_usable(Some(&shared), PARENT, h));
+    assert!(
+        eventfd_handle_usable(Some(&shared), CHILD, h),
+        "the child shares the file that holds the handle"
+    );
+    assert!(
+        !eventfd_handle_usable(Some(&other), CHILD, h),
+        "another file does not hold it"
+    );
+    assert!(
+        !eventfd_handle_usable(None, CHILD, h),
+        "no file: only the caller's own handles"
+    );
+    assert!(eventfd_handle_usable(None, PARENT, h));
+    assert!(
+        !eventfd_handle_usable(Some(&shared), CHILD, 0),
+        "wlroots' probe, handle 0, stays ENOENT"
+    );
+    drop(other);
+    drop(shared);
+    assert!(
+        !syncobj::usable_by(PARENT, h),
+        "the file's close gave it back"
+    );
+}
