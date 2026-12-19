@@ -44,6 +44,7 @@
 //! the same claim as having seen a compressed surface come out right. That is
 //! why this is behind a flag.
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -170,43 +171,68 @@ pub(super) fn may_honour_compressed_kind(caps: ComptagCaps, vram: bool, size: u6
     caps.one_to_one && caps.vas_for_ce
 }
 
-/// The GPU's comptag caps, read once at init. `None` until
-/// [`set_caps`] runs, and `None` is a refusal: a failed query (which is what
-/// happens with no GPU) leaves compression off rather than guessing.
-static CAPS: spin::Mutex<Option<ComptagCaps>> = spin::Mutex::new(None);
+/// Each GPU's comptag caps, by RM device instance, read once per GPU. A GPU
+/// with no entry has not been asked yet; an entry of `None` is a failed
+/// query, and `None` is a refusal: a failed query (which is what happens
+/// with no GPU) leaves compression off rather than guessing.
+///
+/// Per GPU because the answer is: one cache for the system held the first
+/// GPU's answer, and every other GPU's binds were decided on it -- a card
+/// with its compbit backing store off, or in another comptag mode, would
+/// have had compressed kinds honoured that its own caps refuse.
+static CAPS: spin::Mutex<Vec<(u32, Option<ComptagCaps>)>> = spin::Mutex::new(Vec::new());
 
-/// Called once per GPU bring-up with what `eclipse_rm_comptag_caps` returned,
-/// or with `None` when the query failed. Cached because a game binds dozens of
-/// surfaces a second and each bind would otherwise take the RM lock to ask a
-/// question whose answer is static after state load.
-pub fn set_caps(caps: Option<ComptagCaps>) {
-    *CAPS.lock() = caps;
+/// Called once per GPU bring-up with what `eclipse_rm_comptag_caps`
+/// returned for `device_instance`, or with `None` when the query failed.
+/// Cached because a game binds dozens of surfaces a second and each bind
+/// would otherwise take the RM lock to ask a question whose answer is static
+/// after state load.
+pub fn set_caps(device_instance: u32, caps: Option<ComptagCaps>) {
+    let mut all = CAPS.lock();
+    match all.iter_mut().find(|e| e.0 == device_instance) {
+        Some(e) => e.1 = caps,
+        None => all.push((device_instance, caps)),
+    }
 }
 
-/// True the first time it is called and false ever after, so the caller asks
-/// the RM for the caps once rather than on every bind. Separate from
-/// [`set_caps`] because a FAILED query must also count as asked: otherwise a
-/// GPU-less boot would re-enter the RM on every single bind.
-pub(super) fn claim_caps_query() -> bool {
-    !CAPS_ASKED.swap(true, Ordering::Relaxed)
+/// True the first time it is called for `device_instance` and false ever
+/// after, so the caller asks the RM for that GPU's caps once rather than on
+/// every bind. Separate from [`set_caps`] because a FAILED query must also
+/// count as asked: otherwise a GPU-less boot would re-enter the RM on every
+/// single bind.
+pub(super) fn claim_caps_query(device_instance: u32) -> bool {
+    let mut all = CAPS.lock();
+    if all.iter().any(|e| e.0 == device_instance) {
+        return false;
+    }
+    all.push((device_instance, None));
+    true
 }
 
-static CAPS_ASKED: AtomicBool = AtomicBool::new(false);
+fn caps_of(device_instance: u32) -> Option<ComptagCaps> {
+    CAPS.lock()
+        .iter()
+        .find(|e| e.0 == device_instance)
+        .and_then(|e| e.1)
+}
 
-/// What is cached, for the tests of the reader next door.
+/// What is cached for `device_instance`, for the tests of the reader next
+/// door.
 #[cfg(test)]
-pub(super) fn caps() -> Option<ComptagCaps> {
-    *CAPS.lock()
+pub(super) fn caps(device_instance: u32) -> Option<ComptagCaps> {
+    caps_of(device_instance)
 }
 
-/// Puts the one-shot back, so a test can watch the claim happen.
+/// Forgets every GPU's caps and every claim, so a test starts from a boot
+/// that has asked nothing.
 #[cfg(test)]
-pub(super) fn reset_caps_asked() {
-    CAPS_ASKED.store(false, Ordering::Relaxed);
+pub(super) fn reset_caps() {
+    CAPS.lock().clear();
 }
 
 /// Everything `VM_BIND` needs to decide, in one call: the hatch, whether the
-/// kind is compressible at all, the GPU's caps and the surface's placement.
+/// kind is compressible at all, the caps of the GPU (`device_instance`) the
+/// bind runs on and the surface's placement.
 ///
 /// `true` means the C glue is asked to leave the kind alone so the RM derives
 /// the comptag line itself. Anything unknown returns `false`, which is the
@@ -216,13 +242,14 @@ pub(super) fn reset_caps_asked() {
 /// hardware will use -- that number is the first thing worth checking against
 /// a real board, and there is nowhere else to read it from.
 pub(super) fn honour_for_bind(
+    device_instance: u32,
     kind: u32,
     obj: &super::super::nouveau_uapi::NouveauGemObject,
 ) -> bool {
     if !enabled() || !kind_is_compressible(kind) {
         return false;
     }
-    let Some(caps) = *CAPS.lock() else {
+    let Some(caps) = caps_of(device_instance) else {
         return false;
     };
     let vram = obj.domain & super::super::nouveau_uapi::NOUVEAU_GEM_DOMAIN_VRAM != 0;
@@ -483,29 +510,29 @@ mod tests {
     fn a_bind_is_refused_without_both_the_hatch_and_the_caps() {
         let _g = crate::test_globals::LOCK.lock();
         let obj = vram_obj();
-        set_caps(None);
+        reset_caps();
         set_enabled(false);
-        assert!(!honour_for_bind(0x08, &obj), "hatch off, no caps");
+        assert!(!honour_for_bind(0, 0x08, &obj), "hatch off, no caps");
         set_enabled(true);
         assert!(
-            !honour_for_bind(0x08, &obj),
+            !honour_for_bind(0, 0x08, &obj),
             "hatch on but the caps query never succeeded -- the no-GPU case",
         );
-        set_caps(Some(caps_ok()));
+        set_caps(0, Some(caps_ok()));
         assert!(
-            !honour_for_bind(0x06, &obj),
+            !honour_for_bind(0, 0x06, &obj),
             "an uncompressed kind is never 'honoured'",
         );
         assert!(
-            honour_for_bind(0x08, &obj),
+            honour_for_bind(0, 0x08, &obj),
             "hatch on, caps good, kind compressible",
         );
         set_enabled(false);
         assert!(
-            !honour_for_bind(0x08, &obj),
+            !honour_for_bind(0, 0x08, &obj),
             "and the hatch alone takes it back off",
         );
-        set_caps(None);
+        reset_caps();
     }
 
     /// A sysmem object with the same everything else: the decision is the
@@ -516,30 +543,65 @@ mod tests {
         let mut obj = vram_obj();
         obj.domain = super::super::super::nouveau_uapi::NOUVEAU_GEM_DOMAIN_GART;
         set_enabled(true);
-        set_caps(Some(caps_ok()));
-        assert!(!honour_for_bind(0x08, &obj));
+        set_caps(0, Some(caps_ok()));
+        assert!(!honour_for_bind(0, 0x08, &obj));
         set_enabled(false);
-        set_caps(None);
+        reset_caps();
     }
 
-    /// The query is claimed exactly once. It matters in the failing case: with
-    /// no GPU the caps read never succeeds, so without this every single
-    /// `VM_BIND` would take the RM lock to be told so again.
+    /// The query is claimed exactly once per GPU. It matters in the failing
+    /// case: with no GPU the caps read never succeeds, so without this every
+    /// single `VM_BIND` would take the RM lock to be told so again.
     ///
-    /// `CAPS_ASKED` is a one-shot static shared by the whole test binary;
-    /// `reset_caps_asked` puts it back, here and in `comptag_caps`'s tests,
-    /// under the one lock, so the order the tests run in does not matter.
+    /// The cache is a static shared by the whole test binary; `reset_caps`
+    /// puts it back, here and in `comptag_caps`'s tests, under the one lock,
+    /// so the order the tests run in does not matter.
     #[test]
-    fn the_caps_query_is_claimed_once_and_never_again() {
+    fn the_caps_query_is_claimed_once_per_gpu_and_never_again() {
         let _serialised = crate::test_globals::LOCK.lock();
-        reset_caps_asked();
+        reset_caps();
         assert!(
-            claim_caps_query(),
+            claim_caps_query(0),
             "the first bind that needs the caps must be allowed to ask",
         );
-        assert!(!claim_caps_query(), "no second bind may re-enter the RM");
-        assert!(!claim_caps_query());
-        reset_caps_asked();
+        assert!(!claim_caps_query(0), "no second bind may re-enter the RM");
+        assert!(!claim_caps_query(0));
+        assert!(
+            claim_caps_query(1),
+            "another GPU's first bind asks for that GPU's own caps"
+        );
+        assert!(!claim_caps_query(1));
+        reset_caps();
+    }
+
+    /// Two GPUs, two answers: a bind is decided on the caps of the GPU it
+    /// runs on. One cache for the system held the first GPU's answer for
+    /// every GPU.
+    #[test]
+    fn each_gpu_binds_on_its_own_caps() {
+        let _g = crate::test_globals::LOCK.lock();
+        let obj = vram_obj();
+        reset_caps();
+        set_enabled(true);
+        set_caps(0, Some(caps_ok()));
+        set_caps(
+            1,
+            Some(ComptagCaps {
+                compbit_backing_off: true,
+                ..caps_ok()
+            }),
+        );
+        assert!(honour_for_bind(0, 0x08, &obj), "GPU 0 can compress");
+        assert!(
+            !honour_for_bind(1, 0x08, &obj),
+            "GPU 1 has no compbit backing store: its own caps refuse"
+        );
+        assert!(
+            !honour_for_bind(2, 0x08, &obj),
+            "a GPU never asked has no caps, and no caps is a refusal"
+        );
+        set_enabled(false);
+        reset_caps();
     }
 
     #[test]
@@ -569,7 +631,7 @@ mod tests {
                 .map(|(_, l)| l)
                 .collect()
         };
-        set_caps(Some(caps_ok()));
+        set_caps(0, Some(caps_ok()));
         set_enabled(true);
         let _ = said();
         for (offset, why) in [
@@ -578,7 +640,7 @@ mod tests {
         ] {
             let mut obj = vram_obj();
             obj.vram_offset = offset;
-            assert!(honour_for_bind(0x08, &obj), "{}", why);
+            assert!(honour_for_bind(0, 0x08, &obj), "{}", why);
             let lines = said();
             assert!(
                 lines
@@ -590,6 +652,6 @@ mod tests {
             );
         }
         set_enabled(false);
-        set_caps(None);
+        reset_caps();
     }
 }

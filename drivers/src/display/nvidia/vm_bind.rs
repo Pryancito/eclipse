@@ -173,7 +173,7 @@ impl NvidiaGpu {
                 (
                     o.h_memory,
                     o.owner_ctx,
-                    comptags::honour_for_bind(pte_kind, o),
+                    comptags::honour_for_bind(device_instance, pte_kind, o),
                 )
             });
         let mapped = h_memory
@@ -620,7 +620,7 @@ impl NvidiaGpu {
                     (
                         obj.h_memory,
                         obj.owner_ctx,
-                        comptags::honour_for_bind(rm_pte_kind, obj),
+                        comptags::honour_for_bind(device_instance, rm_pte_kind, obj),
                     )
                 };
                 // REPLACE semantics, like Linux's gpuvm: a MAP over an
