@@ -668,6 +668,13 @@ mod tests {
         let fd = tfd(OpenFlags::empty());
         let before = kernel_hal::timer::timer_now();
         fd.set_time(40 * MS, 0, false);
+        // Asked for before the blocking read, so a timer that never counts
+        // its one expiration fails this test by name instead of hanging it
+        // in the read for good.
+        assert!(
+            within_two_seconds(|| fd.poll(PollEvents::IN).unwrap().read),
+            "the one-shot never counted its expiration"
+        );
         assert_eq!(read8(&fd).unwrap(), 1);
         let waited = kernel_hal::timer::timer_now() - before;
         // It really waited rather than returning a stale expiration.
