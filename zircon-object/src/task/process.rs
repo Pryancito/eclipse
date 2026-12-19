@@ -1492,14 +1492,20 @@ impl Process {
 
     /// Get a futex from the process
     pub fn get_futex(&self, addr: &'static AtomicI32) -> Arc<Futex> {
+        self.get_futex_at(addr as *const AtomicI32 as usize)
+    }
+
+    /// [`get_futex`](Self::get_futex) for a user word known by its address
+    /// (see [`Futex::new_at`]): what the futex syscalls pass, so that no
+    /// `&'static` reference is ever made to user memory.
+    pub fn get_futex_at(&self, addr: usize) -> Arc<Futex> {
         // The table's sweep hands its victims out rather than dropping them, so
         // they go with the futex lock released: see `FutexTable::get_or_create`.
         let mut swept = Vec::new();
-        let futex = self.futexes.lock().get_or_create(
-            addr as *const AtomicI32 as usize,
-            || Futex::new(addr),
-            &mut swept,
-        );
+        let futex = self
+            .futexes
+            .lock()
+            .get_or_create(addr, || Futex::new_at(addr), &mut swept);
         drop(swept);
         futex
     }

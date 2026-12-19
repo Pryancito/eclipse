@@ -86,8 +86,7 @@ impl Syscall<'_> {
         // check were all there was, and `as_ref` on any other address read
         // it as the kernel, a fault with no fixup behind it.
         check_futex_word(proc, &value_ptr, kernel_hal::MMUFlags::READ)?;
-        let value = value_ptr.as_ref();
-        let futex = proc.get_futex(value);
+        let futex = proc.get_futex_at(value_ptr.as_addr());
         let caller = self.thread.inner();
         let new_owner = self.new_futex_owner(new_futex_owner, Some(&caller))?;
         let future = futex.wait_with_owner(current_value, Some(caller), new_owner);
@@ -121,14 +120,12 @@ impl Syscall<'_> {
         if requeue_ptr.is_null() || !requeue_ptr.as_addr().is_multiple_of(4) {
             return Err(ZxError::INVALID_ARGS);
         }
-        let value = value_ptr.as_ref();
-        let requeue = requeue_ptr.as_ref();
         if value_ptr.as_addr() == requeue_ptr.as_addr() {
             return Err(ZxError::INVALID_ARGS);
         }
         let new_requeue_owner = self.new_futex_owner(new_requeue_owner, None)?;
-        let wake_futex = proc.get_futex(value);
-        let requeue_futex = proc.get_futex(requeue);
+        let wake_futex = proc.get_futex_at(value_ptr.as_addr());
+        let requeue_futex = proc.get_futex_at(requeue_ptr.as_addr());
         wake_futex.requeue(
             current_value,
             wake_count as usize,
@@ -148,9 +145,8 @@ impl Syscall<'_> {
         if value_ptr.is_null() || !value_ptr.as_addr().is_multiple_of(4) {
             return Err(ZxError::INVALID_ARGS);
         }
-        let value = value_ptr.as_ref();
         let proc = self.thread.proc();
-        let futex = proc.get_futex(value);
+        let futex = proc.get_futex_at(value_ptr.as_addr());
         futex.wake(count as usize);
         Ok(())
     }
@@ -161,9 +157,8 @@ impl Syscall<'_> {
         if value_ptr.is_null() || !value_ptr.as_addr().is_multiple_of(4) {
             return Err(ZxError::INVALID_ARGS);
         }
-        let value = value_ptr.as_ref();
         let proc = self.thread.proc();
-        proc.get_futex(value).wake_single_owner();
+        proc.get_futex_at(value_ptr.as_addr()).wake_single_owner();
         Ok(())
     }
 }

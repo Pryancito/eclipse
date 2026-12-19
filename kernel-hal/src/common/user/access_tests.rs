@@ -62,9 +62,9 @@ fn a_read_from_a_page_that_may_not_be_read_is_refused() {
     let ptr = UserInPtr::<u8>::from(at);
     assert_eq!(ptr.read(), Err(Error::InvalidPointer), "read");
     assert_eq!(ptr.read_if_not_null(), Err(Error::InvalidPointer));
-    assert!(ptr.as_slice(4).is_err(), "as_slice");
+    assert!(unsafe { ptr.as_slice(4) }.is_err(), "as_slice");
     assert!(ptr.read_array(4).is_err(), "read_array");
-    assert!(ptr.as_str(4).is_err(), "as_str");
+    assert!(unsafe { ptr.as_str(4) }.is_err(), "as_str");
     assert!(ptr.as_c_str().is_err(), "as_c_str");
     assert!(
         UserInPtr::<UserInPtr<u8>>::from(at)
@@ -135,7 +135,7 @@ fn a_c_string_that_runs_into_a_page_it_may_not_read_is_refused() {
     );
     allow_user_access(at + PAGE_SIZE, PAGE_SIZE, MMUFlags::READ);
     // Allowed, the same string is read whole, across the boundary.
-    assert_eq!(name.as_c_str().map(str::len), Ok(PAGE_SIZE));
+    assert_eq!(name.as_c_str().map(|s| s.len()), Ok(PAGE_SIZE));
 }
 
 /// Nor does a string that ends before the page it may not read need it.
@@ -146,7 +146,7 @@ fn a_c_string_that_ends_before_that_page_is_read() {
     refuse_user_access(at + PAGE_SIZE, PAGE_SIZE, MMUFlags::READ);
     unsafe { *((at + PAGE_SIZE - 1) as *mut u8) = 0 };
     assert_eq!(
-        UserInPtr::<u8>::from(at).as_c_str().map(str::len),
+        UserInPtr::<u8>::from(at).as_c_str().map(|s| s.len()),
         Ok(PAGE_SIZE - 1)
     );
     allow_user_access(at + PAGE_SIZE, PAGE_SIZE, MMUFlags::READ);

@@ -127,8 +127,8 @@ impl Syscall<'_> {
             "mq_open: name={:?}, oflag={:#o}, mode={:#o}",
             name, oflag, mode
         );
-        check_name(name)?;
-        let (queue, created) = mq_open(name, oflag, mode as u32 & 0o7777, attr, &self.mq_cred())?;
+        check_name(&name)?;
+        let (queue, created) = mq_open(&name, oflag, mode as u32 & 0o7777, attr, &self.mq_cred())?;
         let file = MqFile::new(queue.clone(), oflag);
         match self.linux_process().add_file_cloexec(file, true) {
             Ok(fd) => Ok(fd.into()),
@@ -145,7 +145,7 @@ impl Syscall<'_> {
     pub fn sys_mq_unlink(&self, name: usize) -> SysResult {
         let name = UserInPtr::<u8>::from(name).as_c_str()?;
         info!("mq_unlink: name={:?}", name);
-        mq_unlink(name, &self.mq_cred())?;
+        mq_unlink(&name, &self.mq_cred())?;
         Ok(0)
     }
 

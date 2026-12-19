@@ -257,6 +257,19 @@ uaccess_fns!(arch_asm, "_nf", 1);
 
 // The byte copy: resolving kind only. Returns the bytes left uncopied, which
 // is also what its fixup returns -- the count register says how far it got.
+//
+// Every `UserPtr` read and write goes through it (MK-04), so it moves 8-byte
+// words while it can. On x86_64 that is `rep movsq` and then `rep movsb` for
+// the tail, the shape of `compiler_builtins`' `memcpy` that the plain copies
+// used: a bare `rep movsb` measured +45 % on a 4 KiB `read` of `/dev/zero`
+// under QEMU icount (it counts one step per byte) and +168 % at 64 KiB. A
+// fault in the word part leaves `rcx` words and the tail in `rdx` uncopied,
+// which is what its fixup answers. On aarch64 and riscv64 it moves 8-byte
+// words while it can (both ends 8-aligned, which a
+// `Vec` and most user buffers are) and bytes only for the tail: a byte loop
+// for a 64 KiB `write()` staging chunk was 64 Ki iterations. A word that
+// faults has not been counted off yet, so the count stays exact enough: the
+// bytes before it were copied, the ones from it on were not.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     "
@@ -266,9 +279,17 @@ core::arch::global_asm!(
     .hidden __eclipse_uaccess_copy_bytes
 __eclipse_uaccess_copy_bytes:
     mov rcx, rdx
+    shr rcx, 3
+    and edx, 7
+.Lcpq:
+    rep movsq
+    mov rcx, rdx
 .Lcp:
     rep movsb
     xor eax, eax
+    ret
+.Lcpq_fix:
+    lea rax, [rdx + rcx * 8]
     ret
 .Lcp_fix:
     mov rax, rcx
@@ -276,6 +297,7 @@ __eclipse_uaccess_copy_bytes:
     .popsection
     .pushsection __ex_table, \"a\"
     .balign 8
+    .quad .Lcpq, .Lcpq_fix, 0
     .quad .Lcp, .Lcp_fix, 0
     .popsection
 "
@@ -289,6 +311,20 @@ core::arch::global_asm!(
     .globl __eclipse_uaccess_copy_bytes
     .hidden __eclipse_uaccess_copy_bytes
 __eclipse_uaccess_copy_bytes:
+    cbz x2, .Lcp_done
+    orr x3, x0, x1
+    tst x3, #7
+    b.ne .Lcp_ld
+.Lcp_w:
+    cmp x2, #8
+    b.lo .Lcp_tail
+.Lcp_wld:
+    ldr x3, [x1], #8
+.Lcp_wst:
+    str x3, [x0], #8
+    sub x2, x2, #8
+    b .Lcp_w
+.Lcp_tail:
     cbz x2, .Lcp_done
 .Lcp_ld:
     ldrb w3, [x1], #1
@@ -305,6 +341,8 @@ __eclipse_uaccess_copy_bytes:
     .popsection
     .pushsection __ex_table, \"a\"
     .balign 8
+    .quad .Lcp_wld, .Lcp_fix, 0
+    .quad .Lcp_wst, .Lcp_fix, 0
     .quad .Lcp_ld, .Lcp_fix, 0
     .quad .Lcp_st, .Lcp_fix, 0
     .popsection
@@ -319,6 +357,22 @@ core::arch::global_asm!(
     .globl __eclipse_uaccess_copy_bytes
     .hidden __eclipse_uaccess_copy_bytes
 __eclipse_uaccess_copy_bytes:
+    beqz a2, .Lcp_done
+    or t1, a0, a1
+    andi t1, t1, 7
+    bnez t1, .Lcp_ld
+.Lcp_w:
+    li t1, 8
+    bltu a2, t1, .Lcp_tail
+.Lcp_wld:
+    ld t0, 0(a1)
+.Lcp_wst:
+    sd t0, 0(a0)
+    addi a0, a0, 8
+    addi a1, a1, 8
+    addi a2, a2, -8
+    j .Lcp_w
+.Lcp_tail:
     beqz a2, .Lcp_done
 .Lcp_ld:
     lb t0, 0(a1)
@@ -337,6 +391,8 @@ __eclipse_uaccess_copy_bytes:
     .popsection
     .pushsection __ex_table, \"a\"
     .balign 8
+    .quad .Lcp_wld, .Lcp_fix, 0
+    .quad .Lcp_wst, .Lcp_fix, 0
     .quad .Lcp_ld, .Lcp_fix, 0
     .quad .Lcp_st, .Lcp_fix, 0
     .popsection

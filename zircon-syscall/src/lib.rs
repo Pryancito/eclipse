@@ -12,7 +12,7 @@ extern crate log;
 
 use alloc::sync::Arc;
 use core::convert::TryFrom;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::AtomicI32;
 
 use futures::pin_mut;
 use kernel_hal::user::{IoVecIn, IoVecOut, UserInOutPtr, UserInPtr, UserOutPtr};
@@ -416,7 +416,9 @@ impl Syscall<'_> {
                 // was written as the kernel. Zircon's vDSO does this store
                 // in user mode, where a bad word faults the caller; here a
                 // bad word skips the store and the wake, and the thread
-                // still exits.
+                // still exits. The store is a `uaccess` one (`SeqCst`, so
+                // at least the `Release` asked for): a word unmapped after
+                // the check is the same skipped store, not a kernel fault.
                 let value_ptr = UserInPtr::<AtomicI32>::from(a0);
                 if futex::check_futex_word(
                     self.thread.proc(),
@@ -424,8 +426,8 @@ impl Syscall<'_> {
                     kernel_hal::MMUFlags::WRITE,
                 )
                 .is_ok()
+                    && kernel_hal::uaccess::write_u32(a0, a2 as u32).is_ok()
                 {
-                    value_ptr.as_ref().store(a2 as i32, Ordering::Release);
                     let _ = self.sys_futex_wake(a0.into(), a1 as _);
                 }
                 let _ = self.sys_handle_close(a3 as _);

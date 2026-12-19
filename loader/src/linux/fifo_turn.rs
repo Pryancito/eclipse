@@ -110,11 +110,9 @@ pub(super) fn reply_then(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<Tur
         let bytes = room_for(len, &mut small, &mut big);
         // Copied out before the FIFO's lock is taken: a fault on the
         // caller's page must not happen with a lock held.
-        bytes.copy_from_slice(
-            UserInPtr::<u8>::from(buf)
-                .as_slice(len)
-                .map_err(|_| ZxError::INVALID_ARGS)?,
-        );
+        UserInPtr::<u8>::from(buf)
+            .read_into(bytes)
+            .map_err(|_| ZxError::INVALID_ARGS)?;
         if let Err((e, put)) = put_all(&fifo, elem_size, bytes, replies) {
             let _ = count.write(put);
             return Err(e);

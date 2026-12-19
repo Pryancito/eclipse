@@ -100,6 +100,7 @@ impl Syscall<'_> {
         } else {
             Some(name.as_c_str()?)
         };
+        let name = name.as_deref();
         info!("xattr: op={:?}, target={:?}, name={:?}", op, target, name);
         xattr_precheck(op, name)?;
         let proc = self.linux_process();

@@ -63,7 +63,7 @@ impl Syscall<'_> {
             )?;
         }
         let actual_count =
-            socket.write_charged(user_bytes.as_slice(write_size)?, queue_account(proc))?;
+            socket.write_charged(&user_bytes.read_array(write_size)?, queue_account(proc))?;
         actual_count_ptr.write_if_not_null(actual_count)?;
         Ok(())
     }

@@ -162,8 +162,8 @@ impl Syscall<'_> {
         match property {
             Property::Name => {
                 let length = buffer_size.min(MAX_NAME_LEN);
-                let name = UserInPtr::<u8>::from(buffer).as_str(length)?;
-                object.set_name(stored_name(name));
+                let name = UserInPtr::<u8>::from(buffer).read_string(length)?;
+                object.set_name(stored_name(&name));
                 Ok(())
             }
             Property::ProcessDebugAddr => {

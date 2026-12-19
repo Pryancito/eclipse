@@ -16,7 +16,8 @@ impl Syscall<'_> {
         mut proc_handle: UserOutPtr<HandleValue>,
         mut vmar_handle: UserOutPtr<HandleValue>,
     ) -> ZxResult {
-        let name = name.as_str(name_size)?;
+        let name = name.read_string(name_size)?;
+        let name = name.as_str();
         info!(
             "proc.create: job={:#x?}, name={:?}, options={:#x?}",
             job, name, options,
@@ -70,7 +71,8 @@ impl Syscall<'_> {
         options: u32,
         mut thread_handle: UserOutPtr<HandleValue>,
     ) -> ZxResult {
-        let name = name.as_str(name_size)?;
+        let name = name.read_string(name_size)?;
+        let name = name.as_str();
         info!(
             "thread.create: proc={:#x?}, name={:?}, options={:#x?}",
             proc_handle, name, options,
@@ -173,7 +175,7 @@ impl Syscall<'_> {
             .proc()
             .get_object_with_rights::<Thread>(handle, Rights::WRITE)?;
         let kind = ThreadStateKind::try_from(kind).map_err(|_| ZxError::INVALID_ARGS)?;
-        thread.write_state(kind, buffer.as_slice(buffer_size)?)
+        thread.write_state(kind, &buffer.read_array(buffer_size)?)
     }
 
     /// Sets process as critical to job.
@@ -502,7 +504,7 @@ impl Syscall<'_> {
         }
         let len = process
             .vmar()
-            .write_memory(vaddr, buffer.as_slice(buffer_size)?)?;
+            .write_memory(vaddr, &buffer.read_array(buffer_size)?)?;
         actual.write(len)?;
         Ok(())
     }

@@ -2302,10 +2302,9 @@ impl LinuxProcess {
         let mut swept = Vec::new();
         let futex = self.futexes.lock().get_or_create(
             uaddr,
-            || {
-                let value = unsafe { &*(uaddr as *const AtomicI32) };
-                Futex::new(value)
-            },
+            // By address: no `&'static` reference to a user word, which the
+            // user can unmap at any time (see `Futex::new_at`).
+            || Futex::new_at(uaddr),
             &mut swept,
         );
         drop(swept);

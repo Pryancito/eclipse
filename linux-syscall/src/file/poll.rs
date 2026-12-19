@@ -1525,8 +1525,14 @@ impl FdSet {
             // `while (select(...) < 0 && errno == EINTR) continue;` loop then
             // re-entered on a set with no fds in it and waited for an event
             // that could no longer be asked for.
-            let origin = BitVec::from_slice(addr.as_slice(len)?).unwrap();
-            let ready = BitVec::from_slice(&alloc::vec![0; len]).unwrap();
+            //
+            // Copied onto the stack: the set is at most `MAX_FDSET_SIZE`
+            // words, and a `Vec` for it (on top of the `BitVec`s' own) was
+            // +9 % on `select` under icount.
+            let mut words = [0u32; MAX_FDSET_SIZE];
+            addr.read_into(&mut words[..len])?;
+            let origin = BitVec::from_slice(&words[..len]).unwrap();
+            let ready = BitVec::from_slice(&[0u32; MAX_FDSET_SIZE][..len]).unwrap();
             Ok(FdSet {
                 addr,
                 origin,
