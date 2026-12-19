@@ -20,7 +20,9 @@
 //! `EXECLAZY=0` is given.
 
 use {
+    super::exec_stats::{self, Fallback},
     crate::error::LxResult,
+    crate::fs::exec_content::{self, ContentKey},
     crate::fs::INodeExt,
     alloc::{sync::Arc, vec, vec::Vec},
     core::convert::{TryFrom, TryInto},
@@ -64,9 +66,12 @@ pub struct ExecImage {
     pub vmo: Arc<VmObject>,
     /// The file's size: the page cache is longer, to the end of its last page.
     pub len: usize,
-    /// What hunter keeps its verdicts under: 0 (none) for the page cache, which
-    /// a write to the file changes under the same id.
+    /// What hunter keeps its verdicts under: the private copy's object id, or
+    /// the token of the page cache's bytes (see `fs::exec_content`); 0 (none)
+    /// while the page cache gives no token.
     pub image_id: u64,
+    /// The token's terms, to be checked again once hunter has read the bytes.
+    pub(super) content: Option<(ContentKey, (usize, usize))>,
     /// The headers the loader parses, when the image is the page cache.
     pub(super) head: Option<Head>,
 }
@@ -74,18 +79,41 @@ pub struct ExecImage {
 impl ExecImage {
     /// The image of `inode`, found at `path`.
     pub fn of(inode: &Arc<dyn INode>, path: &str) -> LxResult<Self> {
-        if lazy_exec() && !kernel_hal::LIBOS {
-            if let Some(image) = Self::from_page_cache(inode, path) {
-                return Ok(image);
+        let why = if lazy_exec() && !kernel_hal::LIBOS {
+            match Self::from_page_cache(inode, path) {
+                Ok(image) => {
+                    exec_stats::note_lazy(image.len);
+                    return Ok(image);
+                }
+                Err(why) => why,
             }
-        }
+        } else {
+            Fallback::Off
+        };
         let vmo = inode.read_as_vmo_cached()?;
+        exec_stats::note_whole(vmo.content_size(), why);
         Ok(Self {
             len: vmo.content_size(),
             image_id: vmo.id(),
             vmo,
+            content: None,
             head: None,
         })
+    }
+
+    /// Hunter's appraisal of the image, under `names`. A verdict on the page
+    /// cache is kept only if its bytes stood still while they were read: if
+    /// a write ran meanwhile, or a `MAP_SHARED` mapping was handed out, it
+    /// is forgotten again, and the next `execve` reads them all once more.
+    pub fn appraise(&self, names: &[&str]) -> bool {
+        let ok =
+            crate::fs::hunter_config::appraise_bytes(names, &self.vmo, self.image_id, self.len);
+        if let Some((key, cache)) = &self.content {
+            if !key.still_holds(|| crate::fs::may_be_shared(*cache)) {
+                hunter::forget_image(key.token);
+            }
+        }
+        ok
     }
 
     /// Whether the program runs from the file's page cache.
@@ -93,19 +121,50 @@ impl ExecImage {
         self.head.is_some()
     }
 
-    fn from_page_cache(inode: &Arc<dyn INode>, path: &str) -> Option<Self> {
-        let md = inode.metadata().ok()?;
+    pub(super) fn from_page_cache(inode: &Arc<dyn INode>, path: &str) -> Result<Self, Fallback> {
+        let md = inode.metadata().map_err(|_| Fallback::NotFile)?;
         if md.type_ != FileType::File || md.size == 0 {
-            return None;
+            return Err(Fallback::NotFile);
         }
-        let vmo = crate::fs::exec_cache_vmo(inode, path, md.size)?;
-        let head = Head::read(&vmo, md.size)?;
-        Some(Self {
+        let vmo = crate::fs::exec_cache_vmo(inode, path, md.size).ok_or(Fallback::NoCache)?;
+        // The token first: the headers read below are bytes it stands for.
+        let cache = crate::fs::exec_cache_key(&**inode, &md);
+        let content = exec_content::key_of(&md, vmo.id(), || crate::fs::may_be_shared(cache))
+            .map(|key| (key, cache));
+        let head = Head::read(&vmo, md.size).ok_or_else(|| why_no_head(&vmo, md.size))?;
+        Ok(Self {
             vmo,
             len: md.size,
-            image_id: 0,
+            image_id: content.as_ref().map_or(0, |(key, _)| key.token),
+            content,
             head: Some(head),
         })
+    }
+}
+
+/// Why [`Head::read`] refused the `file_len`-byte file in `vmo`: asked only
+/// once it has, for the `exec images` line.
+fn why_no_head(vmo: &VmObject, file_len: usize) -> Fallback {
+    let mut ehdr = [0u8; EHDR64];
+    if file_len < EHDR64 || vmo.read(0, &mut ehdr).is_err() {
+        return Fallback::NotElf64;
+    }
+    let Some((phoff, phnum)) = elf64_program_table(&ehdr) else {
+        return Fallback::NotElf64;
+    };
+    let mut table = vec![0u8; phnum * PHENT64];
+    if vmo.read(phoff, &mut table).is_err() {
+        return Fallback::Headers;
+    }
+    let has_interp = table
+        .as_chunks::<PHENT64>()
+        .0
+        .iter()
+        .any(|e| u32::from_le_bytes([e[0], e[1], e[2], e[3]]) == PT_INTERP);
+    if has_interp {
+        Fallback::Headers
+    } else {
+        Fallback::Static
     }
 }
 

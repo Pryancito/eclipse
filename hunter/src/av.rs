@@ -311,6 +311,14 @@ fn find(hay: &[u8], pat: &[Option<u8>], from: usize) -> bool {
     false
 }
 
+/// Drop the verdict kept under `image_id`: the bytes it stood for may not be
+/// the ones that were scanned.
+pub fn forget_image(image_id: u64) {
+    if image_id != 0 {
+        CACHE.lock().remove(&image_id);
+    }
+}
+
 /// The exec hook: scans the image about to run. `names` are its paths (for
 /// the record), `image_id` its kernel object id (`0` disables the cache).
 /// Returns `true` if execution may proceed under [`policy::av_mode`].

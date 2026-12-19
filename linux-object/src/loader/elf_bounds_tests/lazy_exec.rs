@@ -111,6 +111,7 @@ fn exec(w: &World) -> (Arc<VmAddressRegion>, ExecImage) {
         vmo,
         len,
         image_id: 0,
+        content: None,
         head: Some(head),
     };
     let vmar = VmAddressRegion::new_root();
@@ -237,4 +238,89 @@ fn a_rewritten_program_runs_as_it_is_now() {
     crate::fs::cache_overlay_write(&w.prog, 0x300, &new_code);
     let (second, _) = exec(&w);
     assert!(all(&read(&second, w.base + 0x300, 0x100), 0xc3));
+}
+
+/// What hunter read of the image, through a counting reader.
+fn scans(image: &ExecImage, names: &[&str]) -> (bool, bool, usize) {
+    let mut read = 0usize;
+    let mut through = |off: usize, buf: &mut [u8]| {
+        read += buf.len();
+        image.vmo.read(off, buf).is_ok()
+    };
+    let integrity = hunter::check_exec_integrity(names, image.image_id, image.len, &mut through);
+    let av = hunter::check_exec_av(names, image.image_id, image.len, &mut through);
+    (integrity, av, read)
+}
+
+/// Hunter's verdicts on a program run from its page cache: kept for the same
+/// bytes, so a second `execve` reads nothing, and never for changed ones. A
+/// write, or a `MAP_SHARED` mapping of the file, sends it back to reading
+/// every byte, and a pinned digest or a signature still refuses the program.
+#[test]
+fn hunter_keeps_a_verdict_only_while_the_bytes_stand_still() {
+    use hunter::{integrity, policy, Mode};
+    let g = registry();
+    let w = world();
+    let names = ["/exec-content-test/prog"];
+    // A signature no other file has, and the program's digest pinned.
+    let marker = b"exec-content-test: not this program";
+    let hex: alloc::string::String = marker.iter().map(|b| alloc::format!("{:02x}", b)).collect();
+    let sig = hunter::av::parse_signature(&alloc::format!("bytes:{}:Test.ExecContent", hex))
+        .unwrap()
+        .unwrap();
+    hunter::av::add_signature(sig.clone());
+    let len = w.prog.metadata().unwrap().size;
+    let clean = ExecImage::from_page_cache(&w.prog, names[0]).ok().unwrap();
+    let digest = integrity::sha256_image(len, &mut |o, b| clean.vmo.read(o, b).is_ok()).unwrap();
+    let (pin, _) = integrity::parse_sums_line(&alloc::format!(
+        "{}  {}",
+        integrity::Pin::Sha256(digest).to_hex(),
+        names[0]
+    ))
+    .unwrap()
+    .unwrap();
+    integrity::add_exec_hash(names[0], pin);
+    policy::set_integrity_mode(Mode::Enforce);
+    policy::set_av_mode(Mode::Enforce);
+
+    assert_ne!(clean.image_id, 0, "an unchanged page cache has a token");
+    assert_eq!(scans(&clean, &names), (true, true, 2 * len));
+    let again = ExecImage::from_page_cache(&w.prog, names[0]).ok().unwrap();
+    assert_eq!(again.image_id, clean.image_id);
+    assert_eq!(
+        scans(&again, &names),
+        (true, true, 0),
+        "the same bytes are not read again"
+    );
+
+    // `write(2)` puts the signature in: a new token, read whole, refused.
+    let at = RO_END - marker.len();
+    w.prog.write_at(at, marker).unwrap();
+    crate::fs::cache_overlay_write(&w.prog, at, marker);
+    let changed = ExecImage::from_page_cache(&w.prog, names[0]).ok().unwrap();
+    assert_ne!(changed.image_id, clean.image_id);
+    assert!(
+        !changed.appraise(&names),
+        "a changed program is appraised again"
+    );
+    assert_eq!(
+        scans(&changed, &names).0,
+        false,
+        "the pinned digest no longer matches"
+    );
+
+    // A store through a `MAP_SHARED` mapping: no token for as long as that
+    // cache lives, so every exec reads it all.
+    drop((clean, again, changed));
+    drop(g);
+    let (_mapping, held) = crate::fs::store_through_mapping(&w.prog, at, &[0u8; 1]);
+    drop(held);
+    let shared = ExecImage::from_page_cache(&w.prog, names[0]).ok().unwrap();
+    assert_eq!(shared.image_id, 0);
+    let (_, _, read) = scans(&shared, &names);
+    assert!(read >= len);
+
+    hunter::av::remove_signature(&sig);
+    policy::set_av_mode(Mode::Report);
+    policy::set_integrity_mode(Mode::Report);
 }

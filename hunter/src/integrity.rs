@@ -357,6 +357,23 @@ fn remember(image_id: u64, d: Pin) {
     cache.insert((image_id, d.hash()), d);
 }
 
+/// Drop every digest kept under `image_id`: the bytes it stood for may not be
+/// the ones that were hashed.
+pub fn forget_image(image_id: u64) {
+    if image_id == 0 {
+        return;
+    }
+    let mut cache = CACHE.lock();
+    let stale: Vec<(u64, &'static str)> = cache
+        .range((image_id, "")..)
+        .take_while(|((id, _), _)| *id == image_id)
+        .map(|(k, _)| *k)
+        .collect();
+    for key in stale {
+        cache.remove(&key);
+    }
+}
+
 /// Records an integrity violation and answers whether the exec may proceed.
 fn violation(mode: Mode, what: String) -> bool {
     if mode == Mode::Enforce {

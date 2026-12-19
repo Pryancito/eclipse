@@ -1217,6 +1217,10 @@ pub fn kernel_report() -> String {
             file_reads_line(zircon_object::vm::file_read_stats())
         );
     }
+    // Where an `execve` spends its time, by stage (`loader::exec_stats`).
+    if let Some(lines) = crate::loader::exec_stats::lines() {
+        let _ = writeln!(out, "{}", lines);
+    }
     // Where a fork's time actually goes, per mapping cloned.
     {
         let stats = zircon_object::vm::fork_phase_stats();

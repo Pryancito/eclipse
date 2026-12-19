@@ -569,6 +569,19 @@ pub fn shared_file_vmo_refs() -> (usize, usize, usize, usize) {
     )
 }
 
+/// The registry key of `inode`'s page cache, which `md` describes: for
+/// [`may_be_shared`].
+pub(crate) fn exec_cache_key(inode: &dyn INode, md: &Metadata) -> (usize, usize) {
+    cache_key_from(inode, Some(md))
+}
+
+/// Whether the page cache under `key` may have been handed out `MAP_SHARED`
+/// while it lives: then a store through a mapping can change its bytes with
+/// no `write(2)`. `false` is certain.
+pub(crate) fn may_be_shared(key: (usize, usize)) -> bool {
+    writeback::maybe_shared(key)
+}
+
 /// The page cache of the regular file `inode`, for `execve` to run from as
 /// Linux does: pages are read when the program first touches them, and are
 /// the same frames every `mmap` and `read(2)` of the file see. `None` when the
@@ -1259,6 +1272,7 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
 /// all four as they were, so the next `execve` ran the bytes the file used
 /// to hold.
 fn forget_exec_image(md: Option<&Metadata>) {
+    super::exec_content::changed(md);
     if let Some(md) = md.filter(|md| md.type_ == FileType::File) {
         super::forget_cached_exec_image(md.dev, md.inode);
     }
