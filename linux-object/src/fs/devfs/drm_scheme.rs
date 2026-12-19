@@ -1581,6 +1581,9 @@ impl DrmDev {
                 let size = size64 as usize;
 
                 if let Some(handle) = drm::alloc_buffer(size) {
+                    // The file it came through: a child that inherits this
+                    // fd by fork() keeps the buffer when we exit.
+                    drm::note_dumb_file(handle.id, self.file_owner());
                     info.handle = handle.id;
                     info.pitch = pitch;
                     info.size = size as u64;
@@ -3446,6 +3449,9 @@ impl DrmDev {
                     req.flags & DRM_SYNCOBJ_CREATE_SIGNALED != 0,
                 )
                 .map_err(|_| FsError::NoMemory)?;
+                // The file's reference (`syncobj_idr`): usable by every
+                // process sharing this open, and its to give back.
+                self.file.note_syncobj(handle, drm::current_pid());
                 req.handle = handle;
                 // Bounded probe (first N this boot), VISIBLE on hardware. Answers
                 // the one thing the "failed to create timeline semaphore" spam
@@ -3487,7 +3493,9 @@ impl DrmDev {
                 // table, and a handle that is not there (never created,
                 // destroyed already, another file's) is EINVAL, not the
                 // ENOENT of `drm_syncobj_find`. This said ENOENT.
-                if zcore_drivers::scheme::syncobj::destroy_for(drm::current_pid(), req.handle) {
+                // The caller's own reference, or one this file holds for a
+                // process that shares it (`fork`): the file's handle table.
+                if self.file.destroy_syncobj(req.handle, drm::current_pid()) {
                     Ok(0)
                 } else {
                     Err(FsError::InvalidParam)
@@ -3522,7 +3530,7 @@ impl DrmDev {
                 // is ENOENT and none of the others is touched.
                 let handles: alloc::vec::Vec<u32> =
                     unsafe { uget_vec::<u32>(req.handles, req.count_handles as usize)? };
-                if !zcore_drivers::scheme::syncobj::all_usable_by(drm::current_pid(), &handles) {
+                if !drm::syncobjs_usable(&self.file, drm::current_pid(), &handles) {
                     return Err(FsError::EntryNotFound);
                 }
                 for handle in handles {
@@ -3565,7 +3573,7 @@ impl DrmDev {
                 // signaled (`drm_syncobj_array_find`).
                 let handles: alloc::vec::Vec<u32> =
                     unsafe { uget_vec::<u32>(req.handles, req.count_handles as usize)? };
-                if !zcore_drivers::scheme::syncobj::all_usable_by(drm::current_pid(), &handles) {
+                if !drm::syncobjs_usable(&self.file, drm::current_pid(), &handles) {
                     return Err(FsError::EntryNotFound);
                 }
                 // The points come after the lookup, and a null array is
@@ -3609,13 +3617,13 @@ impl DrmDev {
                     return Err(FsError::InvalidParam);
                 }
                 let pid = drm::current_pid();
-                if !zcore_drivers::scheme::syncobj::usable_by(pid, req.dst_handle) {
+                if !drm::syncobjs_usable(&self.file, pid, &[req.dst_handle]) {
                     return Err(FsError::EntryNotFound);
                 }
                 if req.flags & !DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT != 0 {
                     return Err(FsError::InvalidParam);
                 }
-                if !zcore_drivers::scheme::syncobj::usable_by(pid, req.src_handle) {
+                if !drm::syncobjs_usable(&self.file, pid, &[req.src_handle]) {
                     return Err(FsError::EntryNotFound);
                 }
                 // Without WAIT_FOR_SUBMIT the source has to carry a fence at
@@ -3687,7 +3695,7 @@ impl DrmDev {
                 // written back (`drm_syncobj_array_find`).
                 let handles: alloc::vec::Vec<u32> =
                     unsafe { uget_vec::<u32>(req.handles, req.count_handles as usize)? };
-                if !zcore_drivers::scheme::syncobj::all_usable_by(drm::current_pid(), &handles) {
+                if !drm::syncobjs_usable(&self.file, drm::current_pid(), &handles) {
                     return Err(FsError::EntryNotFound);
                 }
                 // The points are written with `copy_to_user` after the
@@ -3744,7 +3752,7 @@ impl DrmDev {
                 };
                 // The caller's own handles (`drm_syncobj_array_find`): a wait
                 // on another process's syncobj is ENOENT, not a wait.
-                if !zcore_drivers::scheme::syncobj::all_usable_by(drm::current_pid(), &handles) {
+                if !drm::syncobjs_usable(&self.file, drm::current_pid(), &handles) {
                     syncobj_wait_klog(timeline, &handles, "not the caller's handle (ENOENT)");
                     return Err(FsError::EntryNotFound);
                 }

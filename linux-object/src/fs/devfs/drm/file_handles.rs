@@ -124,6 +124,31 @@ impl DrmFileState {
         self.gem_handles.lock().iter().any(|e| e.handle == handle)
     }
 
+    /// The references this file holds for `from` become `to`'s, in the
+    /// file's table and in `gem_mmap` (`to` takes its reference before
+    /// `from`'s goes, so the object is never unheld in between). For a file
+    /// that `from` shared with `to` by `fork()` and that outlives `from`:
+    /// see [`super::file_inherit`]. Returns how many it moved.
+    pub(super) fn hand_over_handles(&self, from: u64, to: u64) -> usize {
+        let moved: Vec<u32> = {
+            let mut handles = self.gem_handles.lock();
+            handles
+                .iter_mut()
+                .filter(|e| e.pid == from)
+                .map(|e| {
+                    e.pid = to;
+                    e.handle
+                })
+                .collect()
+        };
+        for &h in &moved {
+            if gem_mmap::add_ref(h, to).is_some() {
+                let _ = gem_mmap::dec_ref(h, from);
+            }
+        }
+        moved.len()
+    }
+
     /// Take one of this file's references on `handle`, the newest: the pid
     /// it was taken for, or `None` when the file holds none.
     fn take_handle(&self, handle: u32) -> Option<u64> {

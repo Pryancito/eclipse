@@ -40,6 +40,9 @@ pub struct DrmFileState {
     /// Linux's `object_idr` and `drm_prime_file_private.lookup` in one
     /// table. See [`super::file_handles`].
     pub(super) gem_handles: Mutex<Vec<super::file_handles::FileHandle>>,
+    /// The syncobj references this open holds, `(handle, pid counted for)`:
+    /// Linux's `syncobj_idr`. See [`super::file_syncobjs`].
+    pub(super) syncobjs: Mutex<Vec<(u32, u64)>>,
     /// The node this file was opened on: what its DRM master and its auth
     /// magic are scoped to. [`NO_MINOR`] for a registry placeholder that
     /// never issues an ioctl.
@@ -82,6 +85,7 @@ impl DrmFileState {
             event_jobs: Arc::new(AtomicUsize::new(0)),
             eventbus: EventBus::new(),
             gem_handles: Mutex::new(Vec::new()),
+            syncobjs: Mutex::new(Vec::new()),
             minor,
             magic: AtomicU32::new(0),
             vblank_wait_timed_out: AtomicUsize::new(0),
@@ -325,6 +329,14 @@ impl Drop for DrmFileState {
             log::info!(
                 "[drm] DRM file closed: dropped its reference on {} framebuffer(s)",
                 fbs
+            );
+        }
+        // `drm_syncobj_release`: the syncobjs it still holds.
+        let syncobjs = self.release_syncobjs();
+        if syncobjs > 0 {
+            log::info!(
+                "[drm] DRM file closed: gave back {} syncobj reference(s)",
+                syncobjs
             );
         }
         // `drm_gem_release`: the GEM handles it still holds. Queued, closed
