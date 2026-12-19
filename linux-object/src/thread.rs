@@ -1035,6 +1035,15 @@ impl CurrentThreadExt for CurrentThread {
             }
         }
         self.exit();
+        // Dying from here on, so no sender picks this thread again (it skips
+        // one on its way out, under this thread's lock): what was sent to the
+        // PROCESS and is still queued here goes back to it, for a thread
+        // that stays. Left here, a `sigqueue` to the process that this thread
+        // was chosen to take, between its last return to user mode and its
+        // `exit`, was answered 0 and never delivered.
+        if let Some(lp) = self.proc().try_linux() {
+            lp.rehome_shared_signals(self.proc(), self);
+        }
     }
 }
 
@@ -1865,6 +1874,36 @@ impl LinuxThread {
     /// entry ([`SigQueue::send_timer`]).
     pub fn send_timer_signal(&mut self, signal: Signal, info: SigInfo) {
         self.queue.send_timer(&mut self.signals, signal, info);
+    }
+
+    /// [`Self::send_signal`] of a signal sent to the whole process, which this
+    /// thread was chosen to take: if it leaves before it does, the signal
+    /// goes back to the process ([`SigQueue::send_shared`]).
+    pub fn send_shared_signal(
+        &mut self,
+        signal: Signal,
+        info: Option<SigInfo>,
+        to: Option<Receiver>,
+    ) -> Result<(), QueueFull> {
+        self.queue.send_shared(&mut self.signals, signal, info, to)
+    }
+
+    /// [`Self::send_timer_signal`] of a timer aimed at the whole process.
+    pub fn send_shared_timer_signal(&mut self, signal: Signal, info: SigInfo) {
+        self.queue
+            .send_timer_shared(&mut self.signals, signal, info);
+    }
+
+    /// The thread end of [`SigQueue::hand_back_shared`]: what was sent to
+    /// the process and is still queued here goes back onto `into`, the
+    /// process's queue. Answers the signals handed back.
+    pub(crate) fn hand_back_shared(
+        &mut self,
+        into: &mut SigQueue,
+        into_pending: &mut Sigset,
+    ) -> Sigset {
+        self.queue
+            .hand_back_shared(&mut self.signals, into, into_pending)
     }
 
     /// Take `signal`'s first entry out of the pending set: its `siginfo_t`,

@@ -4319,10 +4319,78 @@ impl LinuxProcess {
         if self.exit_path.shared_pending_bits.load(Ordering::Acquire) == 0 {
             return;
         }
+        // A thread on its way out takes nothing more: what it pulled now
+        // would only have to go back (`rehome_shared_signals`).
+        if is_on_its_way_out(thread) {
+            return;
+        }
         let Some(mut lt) = thread.try_lock_linux() else {
             return;
         };
         self.pull_shared_pending_locked(&mut lt);
+    }
+
+    /// What `dying` was sent as a member of this process and has not taken,
+    /// handed to a thread of it that stays, or to the process itself when
+    /// every one of them blocks it: see [`SigQueue::hand_back_shared`].
+    ///
+    /// Called by a thread leaving with `exit(2)` while the process goes on,
+    /// once it is `Dying`, so that no sender can choose it again. The new
+    /// home is picked the way a sender picks one ([`send_signal_to_process`]),
+    /// and woken the same way.
+    pub fn rehome_shared_signals(&self, process: &Arc<Process>, dying: &Thread) {
+        use crate::signal::queue::SigQueue;
+        use crate::thread::ThreadExt;
+        let mut queue = SigQueue::default();
+        let mut pending = Sigset::empty();
+        {
+            let Some(mut lt) = dying.try_lock_linux() else {
+                return;
+            };
+            if lt.hand_back_shared(&mut queue, &mut pending).is_empty() {
+                return;
+            }
+        }
+        let mut rest = pending;
+        while let Some(signal) = rest.find_first_signal() {
+            rest.remove(signal);
+            let mut home = None;
+            for thread in process.threads() {
+                if thread.id() == dying.id() || is_on_its_way_out(&thread) {
+                    continue;
+                }
+                if let Some(mut lt) = thread.try_lock_linux() {
+                    // Asked again under its lock: see `send_to_process`.
+                    if lt.wants_signal(signal) && !is_on_its_way_out(&thread) {
+                        lt.absorb_signal(&mut queue, &mut pending, signal);
+                        home = Some(thread.clone());
+                    }
+                }
+                if home.is_some() {
+                    break;
+                }
+            }
+            match home {
+                Some(thread) => wake_signal_sleeper(&thread),
+                None => {
+                    {
+                        let mut guard = self.inner.lock();
+                        let inner = &mut *guard;
+                        queue.move_into(
+                            &mut pending,
+                            signal,
+                            &mut inner.shared_queue,
+                            &mut inner.shared_pending,
+                        );
+                        self.refresh_exit_path(&guard);
+                    }
+                    for thread in process.threads() {
+                        wake_signal_sleeper(&thread);
+                    }
+                }
+            }
+        }
+        child_event(process);
     }
 
     /// Same as [`Self::pull_shared_pending_into`] when the caller already holds
