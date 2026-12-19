@@ -1,4 +1,4 @@
-use crate::waker_page::{WakerPage, WakerRef, WAKER_PAGE_SIZE};
+use crate::waker_page::{Route, WakerPage, WakerRef, WAKER_PAGE_SIZE};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -41,6 +41,9 @@ pub struct Task {
     /// meaningful (same data pointer across polls), which keeps waker
     /// registries (net RX, sleep slots) deduplicated.
     waker: spin::Once<Arc<WakerRef>>,
+    /// Where the task lives now, shared by every waker it has had on every
+    /// queue it moved through (see [`Route`]).
+    route: Arc<Route>,
 }
 
 struct TaskInner {
@@ -115,6 +118,7 @@ impl Task {
             finish: Arc::new(AtomicBool::new(false)),
             affinity,
             waker: spin::Once::new(),
+            route: Arc::new(Route::new()),
         }
     }
 
@@ -252,6 +256,7 @@ impl Task {
             finish: self.finish.clone(),
             affinity: self.affinity.clone(),
             waker: spin::Once::new(),
+            route: self.route.clone(),
         })
     }
 
@@ -349,7 +354,7 @@ impl FutureCollection {
         let page = page.clone();
         let task = self.slab.get(key).unwrap();
         let waker = Arc::new(
-            page.make_waker(subpage_idx, &task.finish)
+            page.make_waker_on(subpage_idx, &task.finish, &task.route)
                 .with_affinity(task.affinity.clone()),
         );
         task.waker.call_once(|| waker);
@@ -4309,5 +4314,142 @@ mod move_tests {
         let other = Arc::new(Task::new(core::future::pending::<()>(), 0, None));
         assert!(s.born.move_task(key, &other, &old, &s.pinned).is_none());
         assert_eq!(s.born.task_num(), 1);
+    }
+
+    /// A wait queue keeps the waker a task was born with while the task moves
+    /// between two CPU queues two thousand times (what `adopt_stranded` and
+    /// `adopt_partner` can do over a task's life). That copy must still wake
+    /// the task exactly once, where it is, in ONE step through its route, on
+    /// a 32 KiB stack; it must say whether the task waits for a CPU and drop
+    /// it, the same way; and the wakers of the queues it passed through must
+    /// be gone. The old `moved` chain walked (and dropped) one waker per move,
+    /// recursively, and kept them all alive.
+    #[test]
+    fn a_waker_kept_from_birth_reaches_the_task_in_one_step_after_two_thousand_moves() {
+        use crate::waker_page::ROUTE_STEPS;
+        let _s = Setup::new();
+        const MOVES: usize = 2_000;
+        let queues = [TaskCollection::new(BORN), TaskCollection::new(PINNED)];
+        let polls = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        queues[0].add_task(
+            Counted {
+                polls: polls.clone(),
+                done: done.clone(),
+            },
+            None,
+        );
+        let (mut key, mut task, mut waker) = queues[0].try_take_task().unwrap();
+        // What a wait queue keeps: a copy of the waker, as `Waker::clone`.
+        let kept = Arc::new((*waker).clone());
+        let mut passed = alloc::vec::Vec::new();
+        for i in 0..MOVES {
+            let (from, to) = (&queues[i % 2], &queues[(i + 1) % 2]);
+            assert_eq!(poll(&task, &waker), Poll::Pending);
+            let new = from.move_task(key, &task, &waker, to).expect("the move");
+            if i % 500 == 250 {
+                passed.push(Arc::downgrade(&waker));
+            }
+            let (k, t, w) = to.try_take_task().expect("runnable where it moved");
+            assert!(Arc::ptr_eq(&w, &new));
+            (key, task, waker) = (k, t, w);
+        }
+        let here = &queues[MOVES % 2];
+        assert_eq!(poll(&task, &waker), Poll::Pending);
+        waker.mark_borrowed(false);
+        assert!(here.try_take_task().is_none(), "runnable before any wake");
+        assert!(!kept.waiting_for_cpu());
+
+        // Every call on the kept copy, on a stack the old recursion overflows,
+        // counting the steps it takes through the route.
+        let on_small_stack = |f: fn(&WakerRef)| {
+            let kept = kept.clone();
+            std::thread::Builder::new()
+                .stack_size(32 * 1024)
+                .spawn(move || {
+                    f(&kept);
+                    ROUTE_STEPS.with(|c| c.get())
+                })
+                .unwrap()
+                .join()
+                .expect("an old waker overflowed the stack")
+        };
+        assert_eq!(
+            on_small_stack(|w| w.wake_by_ref()),
+            1,
+            "wake: steps grew with the moves"
+        );
+        assert_eq!(on_small_stack(|w| assert!(w.waiting_for_cpu())), 1);
+        // Woken once: polled once, and then there is nothing more to run.
+        let (_, again, w) = here.try_take_task().expect("the wake was lost");
+        assert!(Arc::ptr_eq(&again, &task));
+        let before = polls.load(Ordering::SeqCst);
+        assert_eq!(poll(&again, &w), Poll::Pending);
+        assert_eq!(polls.load(Ordering::SeqCst), before + 1);
+        w.mark_borrowed(false);
+        assert!(here.try_take_task().is_none(), "one wake gave two polls");
+        assert!(!kept.waiting_for_cpu());
+        for (n, gone) in passed.iter().enumerate() {
+            assert!(
+                gone.upgrade().is_none(),
+                "the waker of a queue the task left ({}) is still alive",
+                n
+            );
+        }
+
+        // Over, and dropped through the copy kept from birth.
+        done.store(true, Ordering::SeqCst);
+        kept.wake_by_ref();
+        let (_, last, w) = here.try_take_task().unwrap();
+        assert_eq!(poll(&last, &w), Poll::Ready(()));
+        assert_eq!(
+            on_small_stack(|w| w.drop_by_ref()),
+            1,
+            "drop: steps grew with the moves"
+        );
+        assert!(here.try_take_task().is_none());
+        assert_eq!(here.task_num(), 0, "the finished task is reaped");
+        drop((w, last, again, task, waker));
+        // With the task gone there is nothing to wake, and asking costs one
+        // step still.
+        assert_eq!(on_small_stack(|w| w.wake_by_ref()), 1);
+        assert!(!kept.waiting_for_cpu());
+    }
+
+    /// A move that lands while an old waker's wake is landing: the wake is
+    /// not lost, whichever side wins, over many rounds on two threads.
+    #[test]
+    fn a_wake_through_an_old_waker_racing_a_move_is_never_lost() {
+        let _s = Setup::new();
+        let queues = Arc::new([TaskCollection::new(BORN), TaskCollection::new(PINNED)]);
+        let done = Arc::new(AtomicBool::new(false));
+        queues[0].add_task(
+            Counted {
+                polls: Arc::new(AtomicUsize::new(0)),
+                done: done.clone(),
+            },
+            None,
+        );
+        let (mut key, mut task, mut waker) = queues[0].try_take_task().unwrap();
+        let kept = Arc::new((*waker).clone());
+        let mut at = 0;
+        for _round in 0..300 {
+            assert_eq!(poll(&task, &waker), Poll::Pending);
+            let k2 = kept.clone();
+            let waking = std::thread::spawn(move || k2.wake_by_ref());
+            let to = 1 - at;
+            let new = queues[at]
+                .move_task(key, &task, &waker, &queues[to])
+                .unwrap();
+            waking.join().unwrap();
+            // Runnable on its new queue, whether the wake landed before the
+            // move (the move puts it there runnable) or after (the route).
+            let (k, t, w) = queues[to].try_take_task().expect("a racing wake was lost");
+            assert!(Arc::ptr_eq(&w, &new));
+            (key, task, waker, at) = (k, t, w, to);
+        }
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(poll(&task, &waker), Poll::Ready(()));
+        waker.drop_by_ref();
     }
 }

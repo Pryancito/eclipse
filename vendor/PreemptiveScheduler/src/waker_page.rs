@@ -509,13 +509,27 @@ impl WakerPage {
     }
 
     pub fn make_waker(self: &Arc<Self>, idx: usize, dropped: &Arc<AtomicBool>) -> WakerRef {
+        self.make_waker_on(idx, dropped, &Arc::new(Route::new()))
+    }
+
+    /// [`make_waker`](Self::make_waker) for a task that already has a
+    /// [`Route`]: one that moved here from another CPU's queue. The waker is
+    /// the route's next generation; it becomes the current one when the old
+    /// waker forwards to it.
+    pub(crate) fn make_waker_on(
+        self: &Arc<Self>,
+        idx: usize,
+        dropped: &Arc<AtomicBool>,
+        route: &Arc<Route>,
+    ) -> WakerRef {
         WakerRef {
             page: self.clone(),
             idx,
             dropped: dropped.clone(),
             lifecycle: Arc::new(spin::Mutex::new(())),
             affinity: None,
-            moved: Arc::new(spin::Once::new()),
+            hop: route.issued.fetch_add(1, Ordering::Relaxed),
+            route: route.clone(),
         }
     }
 }
@@ -565,10 +579,61 @@ pub struct WakerRef {
     /// The task's affinity mask, shared with the task (so a later
     /// `sched_setaffinity` is seen here too). `None`: runs anywhere.
     affinity: Option<Arc<core::sync::atomic::AtomicU64>>,
-    /// Where the task went when it moved to another CPU's queue (see
-    /// `TaskCollection::move_task`): this slot is not its any more, and
-    /// whoever kept this waker wakes it there. Shared by every copy.
-    moved: Arc<spin::Once<Arc<WakerRef>>>,
+    /// This waker's generation in its task's [`Route`]: 0 for the waker the
+    /// task was born with, one more for each queue it moved to since.
+    hop: usize,
+    /// Where the task is now, shared by every waker the task ever had (see
+    /// [`Route`]). A waker whose `hop` is older than the route's current one
+    /// belongs to a slot the task left, and wakes it there in one step.
+    route: Arc<Route>,
+}
+
+/// Where a task that moves between CPU queues lives now: one per task,
+/// shared by every waker it has had.
+///
+/// Each move (`TaskCollection::move_task`) gives the task a new waker on its
+/// new queue. The old waker used to keep a strong reference to the new one
+/// (`moved: Once<Arc<WakerRef>>`), so a task that moved N times left a chain
+/// `A -> B -> C -> ...` of N wakers, every one alive for as long as any copy
+/// of the first was kept by a wait queue, and `wake_by_ref`, `drop_by_ref`
+/// and `waiting_for_cpu` on that copy walked it **recursively**: kernel stack
+/// and time both grew with the number of migrations, with no bound
+/// (`adopt_stranded` and `adopt_partner` can move a task any number of
+/// times), and dropping the first waker dropped the chain recursively too.
+///
+/// Now every waker points at this one shared place, which names the current
+/// waker directly: an old waker is one step from the task however many times
+/// it moved, and the wakers in between are freed with the queues' tasks that
+/// held them. The current waker is held weakly, because the task owns it and
+/// it owns the route: once the task is gone, so is anything to wake.
+pub struct Route {
+    /// Generation of the waker the task lives behind now.
+    current_gen: AtomicUsize,
+    /// Generations handed out (the next waker made for this task gets this).
+    issued: AtomicUsize,
+    /// That waker. A lock with interrupts off (`lock::Mutex`), not `spin`:
+    /// an old waker is woken from interrupt handlers too, and may interrupt
+    /// a move on its own CPU. Only taken on the slow path (an old waker) and
+    /// by a move; nothing is called while it is held.
+    current: lock::Mutex<alloc::sync::Weak<WakerRef>>,
+}
+
+impl Route {
+    pub(crate) fn new() -> Self {
+        Route {
+            current_gen: AtomicUsize::new(0),
+            issued: AtomicUsize::new(0),
+            current: lock::Mutex::new(alloc::sync::Weak::new()),
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Steps taken through [`Route`]s on this thread, so a test can prove
+    /// that the cost of an old waker does not grow with how often its task
+    /// moved.
+    pub(crate) static ROUTE_STEPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 impl WakerRef {
@@ -584,9 +649,16 @@ impl WakerRef {
     /// Runnable and checked out to nobody: a wake (or yield) is pending and no
     /// executor is polling it.
     pub(crate) fn waiting_for_cpu(&self) -> bool {
-        if let Some(to) = self.moved.get() {
-            return to.waiting_for_cpu();
+        if self.has_moved() {
+            return match self.current() {
+                Some(to) => to.waiting_for_cpu_here(),
+                None => false,
+            };
         }
+        self.waiting_for_cpu_here()
+    }
+
+    fn waiting_for_cpu_here(&self) -> bool {
         !self.dropped.load(Ordering::SeqCst)
             && self.page.has_pending_wake(self.idx)
             && !self.page.is_borrowed(self.idx)
@@ -666,7 +738,7 @@ impl WakerRef {
     pub fn mark_borrowed(&self, borrowed: bool) {
         let _lifecycle = self.lifecycle.lock();
         // A slot the task left may be another task's by now.
-        if self.dropped.load(Ordering::SeqCst) || self.moved.get().is_some() {
+        if self.dropped.load(Ordering::SeqCst) || self.has_moved() {
             return;
         }
         self.page.mark_borrowed(self.idx, borrowed);
@@ -676,18 +748,32 @@ impl WakerRef {
     }
 
     pub fn wake_by_ref(&self) {
-        if let Some(to) = self.moved.get() {
-            return to.wake_by_ref();
-        }
-        self.wake_here();
-        // The task moved while this wake was landing on the slot it left,
-        // which is nobody's now or another task's: it is woken where it is.
-        // The fence pairs with the one in `forward_to`: either this sees the
-        // move, or the move came after the notify and the task, put on its
-        // new queue runnable, is polled after it.
-        core::sync::atomic::fence(Ordering::SeqCst);
-        if let Some(to) = self.moved.get() {
-            to.wake_by_ref();
+        // A loop, not recursion: each turn is a newer generation of the
+        // task's waker (the route only moves forward), and it takes more than
+        // one turn only when the task moves again while this wake is landing.
+        let mut held: Option<Arc<WakerRef>> = None;
+        loop {
+            let here: &WakerRef = held.as_deref().unwrap_or(self);
+            if here.has_moved() {
+                match here.current() {
+                    Some(to) => {
+                        held = Some(to);
+                        continue;
+                    }
+                    // The task is over: nothing to wake.
+                    None => return,
+                }
+            }
+            here.wake_here();
+            // The task moved while this wake was landing on the slot it left,
+            // which is nobody's now or another task's: it is woken where it
+            // is. The fence pairs with the one in `forward_to`: either this
+            // sees the move, or the move came after the notify and the task,
+            // put on its new queue runnable, is polled after it.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if !here.has_moved() {
+                return;
+            }
         }
     }
 
@@ -782,9 +868,16 @@ impl WakerRef {
     }
 
     pub fn drop_by_ref(&self) {
-        if let Some(to) = self.moved.get() {
-            return to.drop_by_ref();
+        if self.has_moved() {
+            if let Some(to) = self.current() {
+                to.drop_here();
+            }
+            return;
         }
+        self.drop_here();
+    }
+
+    fn drop_here(&self) {
         let _lifecycle = self.lifecycle.lock();
         if !self.dropped.swap(true, Ordering::SeqCst) {
             self.page.mark_dropped(self.idx);
@@ -793,14 +886,39 @@ impl WakerRef {
 
     /// The task now lives at `to`: every copy of this waker wakes it there.
     /// Its slot here is let go after this, by `FutureCollection::release`.
+    ///
+    /// `to` must be a waker of the same task, made on its route
+    /// ([`WakerPage::make_waker_on`]); it becomes the route's current waker,
+    /// for this waker and for every older one alike.
     pub(crate) fn forward_to(&self, to: Arc<WakerRef>) {
-        self.moved.call_once(|| to);
+        debug_assert!(
+            Arc::ptr_eq(&self.route, &to.route),
+            "forward to another task"
+        );
+        debug_assert!(to.hop > self.hop, "forward to an older waker");
+        let old = {
+            let mut current = self.route.current.lock();
+            let old = core::mem::replace(&mut *current, Arc::downgrade(&to));
+            self.route.current_gen.fetch_max(to.hop, Ordering::SeqCst);
+            old
+        };
+        // Freed (if it is the last reference) outside the lock.
+        drop(old);
         core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     /// Whether the task left this slot for another CPU's queue.
     pub(crate) fn has_moved(&self) -> bool {
-        self.moved.get().is_some()
+        self.route.current_gen.load(Ordering::SeqCst) > self.hop
+    }
+
+    /// The task's current waker, for one that moved; `None` once the task is
+    /// over (its last waker went with it). One step, however many moves.
+    fn current(&self) -> Option<Arc<WakerRef>> {
+        #[cfg(test)]
+        ROUTE_STEPS.with(|c| c.set(c.get() + 1));
+        let weak = self.route.current.lock().clone();
+        weak.upgrade()
     }
 
     /// Let the slot go without finishing the task: it moved (see
@@ -834,7 +952,8 @@ impl Clone for WakerRef {
             dropped: self.dropped.clone(),
             lifecycle: self.lifecycle.clone(),
             affinity: self.affinity.clone(),
-            moved: self.moved.clone(),
+            hop: self.hop,
+            route: self.route.clone(),
         }
     }
 }
