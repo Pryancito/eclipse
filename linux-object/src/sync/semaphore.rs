@@ -586,6 +586,7 @@ mod semop_primitive_tests {
 
     use super::*;
     use core::pin::pin;
+    use core::sync::atomic::{AtomicUsize, Ordering};
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
     fn can_acquire(sem: &Semaphore) -> bool {
@@ -771,5 +772,67 @@ mod semop_primitive_tests {
             1,
             "the released unit must still be there for whoever re-plans first"
         );
+    }
+    /// A waker that counts how often it was asked to look again.
+    ///
+    /// [`noop_waker`] cannot tell a parked future that was TOLD to wake from
+    /// one that was left asleep until the 100 ms backstop, and that
+    /// difference is the whole of what `SEMAPHORE_REMOVED` does: polling
+    /// again always reports `EIDRM`, so a test that only polls measures the
+    /// check and not the wakeup.
+    fn counting_waker(count: Arc<AtomicUsize>) -> Waker {
+        unsafe fn clone(p: *const ()) -> RawWaker {
+            Arc::increment_strong_count(p as *const AtomicUsize);
+            RawWaker::new(p, &VTABLE)
+        }
+        unsafe fn wake(p: *const ()) {
+            let count = Arc::from_raw(p as *const AtomicUsize);
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn wake_by_ref(p: *const ()) {
+            (*(p as *const AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe fn drop_waker(p: *const ()) {
+            drop(Arc::from_raw(p as *const AtomicUsize));
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+        unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(count) as *const (), &VTABLE)) }
+    }
+
+    /// `IPC_RMID` has to WAKE whoever is already parked, not merely answer
+    /// `EIDRM` to the next poll. A `semop` blocked on a set that is removed
+    /// has nothing else coming: no release will ever move the generation on,
+    /// so without the event on the bus the caller sleeps until the 100 ms
+    /// backstop notices -- and the tests that remove a semaphore BEFORE
+    /// parking never reach the bus at all.
+    #[test]
+    fn removing_a_semaphore_wakes_whoever_is_already_parked() {
+        let sem = Semaphore::new(0);
+        let woken = Arc::new(AtomicUsize::new(0));
+        let waker = counting_waker(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        let (_, generation) = sem.get_versioned();
+        let mut fut = pin!(sem.wait_for_change(generation));
+
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "a wait on the current generation must park"
+        );
+        assert_eq!(parked(&sem), 1, "and park itself on the bus");
+        assert_eq!(
+            woken.load(Ordering::SeqCst),
+            0,
+            "nothing has happened to wake it yet"
+        );
+
+        sem.remove();
+        assert!(
+            woken.load(Ordering::SeqCst) >= 1,
+            "a removed set must wake its waiters, not leave them to the backstop"
+        );
+        assert!(matches!(
+            fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(LxError::EIDRM))
+        ));
     }
 }

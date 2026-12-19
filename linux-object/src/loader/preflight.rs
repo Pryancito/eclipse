@@ -1016,6 +1016,79 @@ mod tests {
         assert_eq!(fs.run(&v), Err(LxError::ENOEXEC));
     }
 
+    /// A file long enough to hold a header, whose first four bytes are not
+    /// the ELF magic, is not an ELF. Nothing else in the module hands the
+    /// preflight a file that would parse PERFECTLY well once the magic is
+    /// ignored: the short files and the `#!` ones fail for other reasons, so
+    /// a reader that never looked at `e_ident[0..4]` passed them all.
+    #[test]
+    fn a_file_that_does_not_start_with_the_elf_magic_is_not_an_elf() {
+        let fs = Fs::new();
+        let mut v = image(&[]);
+        // A PE image, which is exactly the mix-up the magic is checked for:
+        // everything after the first bytes still reads as a sane ELF64.
+        v[..4].copy_from_slice(b"MZ\x90\x00");
+        assert_eq!(fs.run(&v), Err(LxError::ENOEXEC));
+        // And one byte of the four is enough to not be it.
+        let mut v = image(&[]);
+        v[3] = b'f';
+        assert_eq!(fs.run(&v), Err(LxError::ENOEXEC));
+    }
+
+    /// `EI_CLASS` and `e_machine` are judged TOGETHER: a 64-bit file claiming
+    /// `EM_386`, or a 32-bit one claiming the 64-bit machine, is neither of
+    /// the two images this kernel starts, and each would send the loader to
+    /// read a header of the wrong shape. Every file before this one agreed
+    /// with itself, so a check that asked about the machine alone, or about
+    /// the machine and merely "some class this kernel knows", answered the
+    /// same for all of them.
+    ///
+    /// Measured on a Linux 6.18 host: `ENOEXEC` for both crossings.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_class_that_does_not_match_its_machine_is_enoexec() {
+        let fs = Fs::new();
+        let mut v = image(&[]);
+        put16(&mut v, 18, EM_I386);
+        assert_eq!(
+            fs.run(&v),
+            Err(LxError::ENOEXEC),
+            "an ELFCLASS64 file claiming EM_386"
+        );
+        let mut v = image_i386(&[]);
+        put16(&mut v, 18, EM_HOST);
+        assert_eq!(
+            fs.run(&v),
+            Err(LxError::ENOEXEC),
+            "an ELFCLASS32 file claiming the 64-bit machine"
+        );
+    }
+
+    /// The offset fields of an ELF32 header are FOUR bytes wide, and reading
+    /// them eight bytes wide swallows the next field along. It goes unnoticed
+    /// on a stripped image -- `e_phoff` read as eight bytes is the same
+    /// number while the `e_shoff` beside it is zero -- so it takes a 32-bit
+    /// image with a section table, which is what a linker actually emits.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_offset_fields_of_a_32_bit_header_are_four_bytes_wide() {
+        let fs = Fs::new();
+        // One section header, the 40 bytes the last segment covers.
+        let mut v = image_i386(&[(PT_LOAD, &[0u8; SHDR_SIZE_32 as usize])]);
+        let table = v.len() as u32 - SHDR_SIZE_32 as u32;
+        put32(&mut v, 32, table);
+        put16(&mut v, 46, SHDR_SIZE_32 as u16);
+        put16(&mut v, 48, 1);
+        assert_eq!(fs.run(&v), Ok(()), "a 32-bit image with a section table");
+        // And the same field is what the section table is measured by.
+        put32(&mut v, 32, table + 1);
+        assert_eq!(
+            fs.run(&v),
+            Err(LxError::ENOEXEC),
+            "one byte past the end of the file"
+        );
+    }
+
     /// `load_script`'s "No interpreter name found". A file that is only
     /// `#!` is not one: the zeroes past its end end an empty name, which
     /// Linux opens and refuses (measured on 6.18: EACCES, the directory the
