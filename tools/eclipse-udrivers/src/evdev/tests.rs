@@ -568,3 +568,17 @@ fn a_device_that_repeats_itself_is_not_repeated_again() {
     press(&mut dev, KEY_A, 1);
     assert_eq!(dev.repeat_due(i64::MAX), None);
 }
+
+#[test]
+fn a_device_back_on_another_port_answers_where_it_is_now() {
+    let mut dev = keyboard();
+    let (fh, _) = dev.open();
+    let mut d = [0u8; 256];
+    // It kept this node when it came back, so EVIOCGPHYS has to say where
+    // it is and not where it was.
+    dev.moved_to("usb-xhci0-7/input0".into());
+    assert_eq!(dev.info().phys, "usb-xhci0-7/input0");
+    let n = dev.ioctl(fh, ioc(IOC_READ, 0x07, 64), 0, &mut d).unwrap();
+    assert_eq!(n, (19, 19));
+    assert_eq!(&d[..19], b"usb-xhci0-7/input0\0");
+}

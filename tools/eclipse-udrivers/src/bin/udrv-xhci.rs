@@ -93,9 +93,16 @@ fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, ke
     // /dev/input/event* after a few dozen plugs, and a thread each.
     let again = {
         let mut quiet = lock(&shared.quiet);
+        // Where it is plugged first, and then the same device wherever it
+        // is: a keyboard does not have to come back on the port it left.
         let at = quiet
             .iter()
-            .position(|s| same_device(lock(&s.dev).info(), &info));
+            .position(|s| same_device(lock(&s.dev).info(), &info))
+            .or_else(|| {
+                quiet
+                    .iter()
+                    .position(|s| same_kind(lock(&s.dev).info(), &info))
+            });
         at.map(|i| quiet.remove(i))
     };
     if let Some(served) = again {
@@ -103,6 +110,7 @@ fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, ke
             "{NAME}: {place} \"{}\" is /dev/{} again",
             info.name, served.name
         );
+        lock(&served.dev).moved_to(info.phys.clone());
         if keyboard {
             watch_leds(shared, served, hid);
         }
@@ -150,6 +158,25 @@ fn serve(shared: &'static Shared, hid: usize, info: evdev::Info, place: &str, ke
 /// name, identity, place and codes.
 fn same_device(a: &evdev::Info, b: &evdev::Info) -> bool {
     a.name == b.name && a.id == b.id && a.phys == b.phys && a.bits == b.bits
+}
+
+/// Whether `a` and `b` are the same device wherever it is plugged: all of
+/// [`same_device`] but the port it is on.
+///
+/// A device that comes back is given its node back, and a node that
+/// nobody gives back is a keyboard that enumerated perfectly and typed
+/// nothing: there is no udev here, so whoever reads `/dev/input` -- the
+/// compositor, the text console -- opened the nodes that were there and
+/// does not come back for one that appeared afterwards. And a keyboard
+/// does not have to come back where it was: a USB 3 connector has a port
+/// of its own for each speed, so the same socket enumerates on another
+/// port number when the device is reached at the other one, and a hub's
+/// port or a different socket is another path again. Only a node whose
+/// device went quiet is ever matched this way, so a second keyboard of
+/// the same make, plugged in while the first one is live, takes a node of
+/// its own.
+fn same_kind(a: &evdev::Info, b: &evdev::Info) -> bool {
+    a.name == b.name && a.id == b.id && a.bits == b.bits && a.uniq == b.uniq
 }
 
 /// The LEDs the readers of keyboard `hid`'s node light, as the keyboard
@@ -1034,6 +1061,21 @@ mod tests {
         assert!(!same_device(&kbd, &elsewhere));
         let mouse = usbhid::boot_mouse().info("Kbd", "usb-xhci0-3/input0", [1, 2, 3]);
         assert!(!same_device(&kbd, &mouse));
+    }
+
+    #[test]
+    fn the_same_keyboard_on_another_port_is_the_same_keyboard() {
+        let kbd = usbhid::keyboard_info("Kbd", "usb-xhci0-3/input0", [1, 2, 3]);
+        // The socket a USB 3 connector enumerates on depends on the speed
+        // it is reached at, so the same keyboard back in the same hole can
+        // be another port: it still gets its node back.
+        let elsewhere = usbhid::keyboard_info("Kbd", "usb-xhci0-4/input0", [1, 2, 3]);
+        assert!(same_kind(&kbd, &elsewhere));
+        // Another make, or a pointer, is not it wherever it is.
+        let other = usbhid::keyboard_info("Kbd", "usb-xhci0-3/input0", [1, 2, 9]);
+        assert!(!same_kind(&kbd, &other));
+        let mouse = usbhid::boot_mouse().info("Kbd", "usb-xhci0-4/input0", [1, 2, 3]);
+        assert!(!same_kind(&kbd, &mouse));
     }
 
     #[test]
