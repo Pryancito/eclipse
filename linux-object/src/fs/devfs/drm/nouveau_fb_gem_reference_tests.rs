@@ -130,3 +130,36 @@ fn rejected_framebuffer_releases_its_temporary_gem_reference() {
     );
     assert_eq!(gem_mmap::dec_ref(handle, CLIENT), DecRef::Freed);
 }
+
+
+/// A CPU/CE present snapshots the physical range after dropping DRM_STATE.
+/// Its independent holder must survive RMFB until the present operation ends.
+#[test]
+fn scanout_snapshot_keeps_nouveau_gem_alive_after_rmfb() {
+    let _serialised = super::test_globals::lock();
+    let handle = gem_mmap::DRIVER_HANDLE_BASE + 0x85;
+    gem_new(handle, CLIENT);
+    let fb_id = create_fb(handle, 1, 1, 4).expect("ADDFB2 over a nouveau GEM object");
+
+    let (_, _, scanout_ref) =
+        snapshot_fb_for_present(fb_id).expect("snapshot the registered framebuffer");
+    assert!(scanout_ref.is_some());
+    assert_eq!(
+        gem_mmap::ref_count(handle),
+        Some(3),
+        "creator, framebuffer and in-flight scanout each own a reference",
+    );
+
+    assert!(rmfb(fb_id));
+    assert_eq!(
+        gem_mmap::ref_count(handle),
+        Some(2),
+        "RMFB must not free memory while the present still holds its snapshot",
+    );
+
+    drop(scanout_ref);
+    assert!(
+        gem_mmap::lookup(handle).is_none(),
+        "the last in-flight reference releases the GEM after presentation ends",
+    );
+}
