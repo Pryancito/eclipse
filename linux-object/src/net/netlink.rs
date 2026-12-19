@@ -2031,6 +2031,36 @@ mod netlink_tests {
         assert_eq!(parse_ifaddr_cidr(&msg), None);
     }
 
+    /// An `RTA_DST` whose payload is neither four bytes nor sixteen is not a
+    /// destination, and must not be taken for one: the copy that follows is
+    /// into a fixed `[u8; 16]`, and `copy_from_slice` of seventeen bytes
+    /// into it **panics** -- the kernel down from an attribute a process
+    /// wrote, which is the shape every bound in this module exists for.
+    ///
+    /// The route is then the one the rest of the message names, as Linux
+    /// takes it: a default route through the gateway.
+    #[test]
+    fn a_destination_that_is_not_an_address_long_is_not_a_destination() {
+        for len in [1usize, 3, 5, 15, 17, 20, 32] {
+            let bytes = alloc::vec![7u8; len];
+            let msg = newroute_request(0, Some(&bytes), Some(&[10, 0, 0, 1]), 2);
+            let (_, dst, gw, oif) =
+                parse_route_request(&msg).unwrap_or_else(|| panic!("len {}", len));
+            assert_eq!(
+                dst,
+                IpCidr::new(IpAddress::v4(0, 0, 0, 0), 0),
+                "len {}: the attribute is ignored, not read as an address",
+                len
+            );
+            assert_eq!(gw, Some(IpAddress::v4(10, 0, 0, 1)), "len {}", len);
+            assert_eq!(oif, 2, "len {}", len);
+        }
+        // And the two lengths that ARE an address still are.
+        let msg = newroute_request(24, Some(&[192, 168, 1, 0]), None, 2);
+        let (_, dst, _, _) = parse_route_request(&msg).expect("a v4 destination");
+        assert_eq!(dst, IpCidr::new(IpAddress::v4(192, 168, 1, 0), 24));
+    }
+
     #[test]
     fn a_route_message_with_an_impossible_prefix_is_dropped() {
         let msg = newroute_request(33, Some(&[10, 0, 0, 0]), None, 2);
@@ -2774,6 +2804,43 @@ mod connect_tests {
             Err(LxError::ECONNREFUSED)
         );
         assert!(nl.data.lock().is_empty(), "the request was run anyway");
+    }
+
+    /// The port a socket bound is the port it reports, and **port 1 is a
+    /// port**. Zero is the kernel's own, which in a `bind` means "pick one
+    /// for me", so zero is the only value that falls back to the automatic
+    /// one. Every test that bound a port used a big number, and a check
+    /// written against any other single value answered the same for all of
+    /// them.
+    #[test]
+    fn a_bound_port_is_reported_back_and_port_one_is_a_port() {
+        for port in [1u32, 2, 1234, u32::MAX] {
+            let nl = NetlinkSocketState::new(SocketType::SOCK_RAW);
+            assert_eq!(
+                Socket::bind(&nl, Endpoint::Netlink(NetlinkEndpoint::new(port, 0))),
+                Ok(0)
+            );
+            assert_eq!(nl.local_port_id(), port, "port {}", port);
+            assert!(
+                matches!(
+                    Socket::endpoint(&nl),
+                    Some(Endpoint::Netlink(e)) if e.port_id == port
+                ),
+                "and getsockname says the same: port {}",
+                port
+            );
+        }
+        // Zero is the one that means "give me one".
+        let nl = NetlinkSocketState::new(SocketType::SOCK_RAW);
+        assert_eq!(
+            Socket::bind(&nl, Endpoint::Netlink(NetlinkEndpoint::new(0, 0))),
+            Ok(0)
+        );
+        assert_ne!(
+            nl.local_port_id(),
+            0,
+            "a socket bound to port 0 is given a port of its own"
+        );
     }
 
     #[test]
