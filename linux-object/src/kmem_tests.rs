@@ -572,6 +572,43 @@ mod queues {
         });
     }
 
+    /// Trimming a lock from its own start takes no new lock: the piece that
+    /// survives is the far one, and it keeps the charge the whole lock held.
+    /// Counting it as a split asks for room that is not needed, and an
+    /// `F_UNLCK` of bytes the caller already owns comes back `ENOLCK` at the
+    /// limit -- a process unable to let go of its own lock.
+    #[test]
+    fn trimming_a_lock_from_its_own_start_needs_no_new_room() {
+        use crate::fs::record_lock::{release_description, setlk, LockRequest, HELD_COST};
+        as_a_process_limited_to(45_209, HELD_COST, |acct| {
+            let key = (usize::MAX - 4, 1);
+            let r = |start, end| LockRequest {
+                exclusive: true,
+                start,
+                end,
+                owner: 0xF10D,
+                ofd: true,
+            };
+            assert_eq!(setlk(key, &r(0, 100), false), Ok(true));
+            assert_eq!(
+                charged(acct),
+                HELD_COST,
+                "one lock, and no room for another"
+            );
+            assert_eq!(
+                setlk(key, &r(0, 50), true),
+                Ok(true),
+                "the head is trimmed with the room the lock already has"
+            );
+            assert_eq!(charged(acct), HELD_COST);
+            // The same from the far end: the near piece keeps the charge.
+            assert_eq!(setlk(key, &r(80, 200), true), Ok(true));
+            assert_eq!(charged(acct), HELD_COST);
+            release_description(0xF10D);
+            assert_eq!(charged(acct), 0);
+        });
+    }
+
     #[test]
     fn a_property_blob_is_charged_to_its_maker_until_it_goes() {
         use crate::fs::devfs::drm;
