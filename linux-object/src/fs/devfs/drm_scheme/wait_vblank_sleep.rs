@@ -85,10 +85,9 @@ impl DrmDev {
     /// answer 0 with that count, and a client pacing on the ioctl took the
     /// 3 s stall for the vblank it asked for.
     pub async fn wait_vblank_sleep_capped(&self, data: usize, cap: Duration) -> LxResult<()> {
-        if ucheck(data, core::mem::size_of::<DrmWaitVblank>()).is_err() {
+        let Ok(req) = super::super::ucopy::uread::<DrmWaitVblank>(data) else {
             return Ok(()); // io_control will reject it with EFAULT in a moment
-        }
-        let req = unsafe { *(data as *const DrmWaitVblank) };
+        };
         if wait_vblank_check(self.minor, req.typ).is_err() {
             return Ok(()); // the sync arm refuses it at once; nothing to sleep for
         }

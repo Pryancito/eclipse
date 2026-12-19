@@ -55,23 +55,25 @@ fn exec_wait_gave_up(handles: &[u32], points: &[u64], data: usize) -> LxResult<(
 /// waiter on one (NVK's, INT64_MAX deadline) waits forever. Only the
 /// caller's own handles; an array that cannot be read is left alone.
 fn release_exec_sigs(data: usize) {
-    // SAFETY: the caller checked `EXEC_REQUEST_BYTES` at `data` readable.
-    let (sig_ptr, sig_count) = unsafe { zcore_drivers::display::exec_sig_list(data) };
+    let Ok(kreq) = ucopy_in(data, zcore_drivers::display::EXEC_REQUEST_BYTES) else {
+        return;
+    };
+    // SAFETY: `kreq` is a kernel copy of `EXEC_REQUEST_BYTES`.
+    let (sig_ptr, sig_count) =
+        unsafe { zcore_drivers::display::exec_sig_list(kreq.as_ptr() as usize) };
     if sig_ptr == 0 || sig_count == 0 || sig_count > zcore_drivers::display::EXEC_MAX_WAITS {
         return;
     }
-    if ucheck(
+    let Ok(ksigs) = ucopy_in(
         sig_ptr,
         sig_count as usize * zcore_drivers::display::EXEC_SYNC_BYTES,
-    )
-    .is_err()
-    {
+    ) else {
         return;
-    }
+    };
     let pid = drm::current_pid();
-    // SAFETY: `ucheck` just said the array is readable.
+    // SAFETY: `ksigs` is a kernel copy of the `sig_count` entries.
     for (handle, point, binary) in
-        unsafe { zcore_drivers::display::exec_sig_entries(sig_ptr, sig_count) }
+        unsafe { zcore_drivers::display::exec_sig_entries(ksigs.as_ptr() as usize, sig_count) }
     {
         if zcore_drivers::scheme::syncobj::usable_by(pid, handle) {
             zcore_drivers::scheme::syncobj::fail_point(handle, point, binary);
@@ -106,30 +108,29 @@ impl DrmDev {
         // before they are read: the driver's arm reads them after
         // `io_control` has vetted the fd, and this runs on anything
         // userspace hands us.
-        if ucheck(data, zcore_drivers::display::EXEC_REQUEST_BYTES).is_err() {
+        let Ok(kreq) = ucopy_in(data, zcore_drivers::display::EXEC_REQUEST_BYTES) else {
             return Ok(());
-        }
-        // SAFETY: `ucheck` just said those bytes are readable.
-        let (wait_ptr, wait_count) = unsafe { zcore_drivers::display::exec_wait_list(data) };
+        };
+        // SAFETY: `kreq` is a kernel copy of `EXEC_REQUEST_BYTES`.
+        let (wait_ptr, wait_count) =
+            unsafe { zcore_drivers::display::exec_wait_list(kreq.as_ptr() as usize) };
         if wait_count == 0 || wait_count > zcore_drivers::display::EXEC_MAX_WAITS {
             return Ok(());
         }
-        if ucheck(
+        let Ok(kwaits) = ucopy_in(
             wait_ptr,
             wait_count as usize * zcore_drivers::display::EXEC_SYNC_BYTES,
-        )
-        .is_err()
-        {
+        ) else {
             return Ok(());
-        }
+        };
         // Every wait landed already (the common case of a frame: its waits
         // are the frames before it): nothing to sleep on, whichever of them
         // the driver would wait for on the CPU, and no need to ask it which.
         // That question is a trip to the driver's process when the GPU is
         // served, a tenth of a frame.
-        // SAFETY: `ucheck` just said the array is readable.
+        // SAFETY: `kwaits` is a kernel copy of the `wait_count` entries.
         if let Some((all, points)) =
-            unsafe { zcore_drivers::display::exec_waits(wait_ptr, wait_count) }
+            unsafe { zcore_drivers::display::exec_waits(kwaits.as_ptr() as usize, wait_count) }
         {
             if let Some(Ok(_)) =
                 zcore_drivers::scheme::syncobj::wait_ready(&all, Some(&points), true, u64::MAX)

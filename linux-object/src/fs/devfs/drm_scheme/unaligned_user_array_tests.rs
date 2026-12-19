@@ -387,17 +387,14 @@ fn an_atomic_commit_reads_its_four_arrays_at_whatever_address_the_client_gave() 
 fn a_user_array_is_copied_fallibly() {
     let odd = Odd::new(3 * 4);
     for (i, v) in [7u32, 8, 9].iter().copied().enumerate() {
-        unsafe { uput::<u32>(odd.at, i, v) };
+        uput::<u32>(odd.at, i, v).unwrap();
     }
-    assert_eq!(
-        unsafe { uget_vec::<u32>(odd.at, 3) },
-        Ok(alloc::vec![7, 8, 9])
-    );
+    assert_eq!(uget_vec::<u32>(odd.at, 3), Ok(alloc::vec![7, 8, 9]));
     // More elements than the address space holds: capacity overflow, which
     // `try_reserve_exact` reports and `with_capacity` would have panicked on.
     // Nothing is read.
     assert_eq!(
-        unsafe { uget_vec::<u64>(odd.at, usize::MAX / 4) },
+        uget_vec::<u64>(odd.at, usize::MAX / 4),
         Err(FsError::NoMemory)
     );
 }

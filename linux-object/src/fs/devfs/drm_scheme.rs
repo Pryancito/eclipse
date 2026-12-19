@@ -347,16 +347,18 @@ impl DrmDev {
         // A request the sync arm will refuse, or answer without waiting, is
         // not slept on. `data` is the caller's own pointer here, so the struct
         // is checked before it is read (`read_syncobj_wait` does not).
-        if ucheck(data, syncobj_wait_prefix(cmd)).is_err() {
+        // Copied in first: `read_syncobj_wait` reads the struct in place, and
+        // the caller's memory can be unmapped under it.
+        let Ok(kreq) = ucopy_in(data, syncobj_wait_prefix(cmd)) else {
             return Ok(());
-        }
+        };
         let Ok(Some(SyncobjWaitReq {
             handles,
             points,
             timeout_nsec,
             flags,
             ..
-        })) = read_syncobj_wait(cmd, data)
+        })) = read_syncobj_wait(cmd, kreq.as_ptr() as usize)
         else {
             return Ok(());
         };
@@ -563,12 +565,13 @@ impl DrmDev {
         // `data` is the caller's own pointer, checked before it is read: the
         // driver's arm reads it unchecked, but that runs after `io_control`
         // has vetted the fd, and this runs on anything userspace hands us.
-        if ucheck(data, zcore_drivers::display::CPU_PREP_REQUEST_BYTES).is_err() {
+        let Ok(kreq) = ucopy_in(data, zcore_drivers::display::CPU_PREP_REQUEST_BYTES) else {
             return Ok(());
-        }
-        // SAFETY: `is_cpu_prep_ioctl` accepted the size, and `ucheck` just
-        // said those bytes are readable by this process.
-        let (handle, flags) = unsafe { zcore_drivers::display::cpu_prep_request(data) };
+        };
+        // SAFETY: `kreq` is a kernel copy of the `CPU_PREP_REQUEST_BYTES`
+        // `is_cpu_prep_ioctl` accepted the size for.
+        let (handle, flags) =
+            unsafe { zcore_drivers::display::cpu_prep_request(kreq.as_ptr() as usize) };
         // The jobs of the buffer's mappers that the DRM core's EXEC queue
         // still holds: on no ring yet, so the driver's probes below cannot
         // see them, and another process's are not drained ahead of this
@@ -647,18 +650,14 @@ impl DrmDev {
         // Read-only, and anything malformed simply does not wait: the sync arm
         // is about to reject it with EFAULT/EINVAL on its own.
         let fb_id = match kind {
-            LegacyPresent::PageFlip => {
-                if ucheck(data, core::mem::size_of::<DrmModeCrtcPageFlip>()).is_err() {
-                    return Ok(());
-                }
-                unsafe { (*(data as *const DrmModeCrtcPageFlip)).fb_id }
-            }
-            LegacyPresent::SetCrtc => {
-                if ucheck(data, core::mem::size_of::<DrmModeGetCrtc>()).is_err() {
-                    return Ok(());
-                }
-                unsafe { (*(data as *const DrmModeGetCrtc)).fb_id }
-            }
+            LegacyPresent::PageFlip => match super::ucopy::uread::<DrmModeCrtcPageFlip>(data) {
+                Ok(req) => req.fb_id,
+                Err(_) => return Ok(()),
+            },
+            LegacyPresent::SetCrtc => match super::ucopy::uread::<DrmModeGetCrtc>(data) {
+                Ok(req) => req.fb_id,
+                Err(_) => return Ok(()),
+            },
         };
         // A `SETCRTC` with a null fb turns the pipe off. It presents nothing,
         // so there is nothing to wait for.
@@ -800,10 +799,7 @@ impl DrmDev {
         if !self.file.atomic_client() {
             return None;
         }
-        if ucheck(data, core::mem::size_of::<DrmModeAtomic>()).is_err() {
-            return None;
-        }
-        let req = unsafe { *(data as *const DrmModeAtomic) };
+        let req = super::ucopy::uread::<DrmModeAtomic>(data).ok()?;
         // A TEST_ONLY probe presents nothing, so it has nothing to wait for --
         // and wlroots test-commits its swapchain constantly.
         if req.flags & DRM_MODE_ATOMIC_TEST_ONLY != 0 {
@@ -876,8 +872,8 @@ impl DrmDev {
     /// size the client encoded with the size we parse, exactly as Linux's
     /// `drm_ioctl()` does.
     #[allow(unsafe_code)]
-    fn drm_ioctl_dispatch(&self, cmd: u32, data: usize) -> Result<usize> {
-        let r = self.drm_ioctl_dispatch_inner(cmd, data);
+    fn drm_ioctl_dispatch(&self, cmd: u32, data: usize, uarg: usize) -> Result<usize> {
+        let r = self.drm_ioctl_dispatch_inner(cmd, data, uarg);
         // Every REFUSAL of a KMS query, on its own klog channel.
         //
         // Mesa's `wsi_get_connectors()` is the first thing all three
@@ -922,7 +918,10 @@ impl DrmDev {
     /// The body of [`DrmDev::drm_ioctl_dispatch`]; see its wrapper for the
     /// refusal trace that wraps it.
     #[allow(unsafe_code)]
-    fn drm_ioctl_dispatch_inner(&self, cmd: u32, data: usize) -> Result<usize> {
+    fn drm_ioctl_dispatch_inner(&self, cmd: u32, data: usize, uarg: usize) -> Result<usize> {
+        // `uarg` is the caller's own address of the argument: what the async
+        // pre-sleeps saw and keyed their marks by (`WAIT_VBLANK`), since
+        // `data` is the kernel copy here. Never dereferenced.
         // NOTE `data` is NOT necessarily a user address here: [`drm_ioctl`] hands
         // this a kernel bounce buffer whenever it had to reconcile a struct size,
         // exactly as `drm_ioctl_kernel()` hands the handler `kdata`. The
@@ -1104,9 +1103,7 @@ impl DrmDev {
                 let unique = self.bus_id();
                 if u.unique_len >= unique.len() && !unique.is_empty() {
                     ucheck(u.unique as usize, unique.len())?;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(unique.as_ptr(), u.unique, unique.len());
-                    }
+                    ucopy_bytes_out(u.unique as usize, unique.as_bytes())?;
                 }
                 u.unique_len = unique.len();
                 Ok(0)
@@ -1945,7 +1942,7 @@ impl DrmDev {
                     let n = req.count_connectors as usize;
                     ucheck_n::<u32>(req.set_connectors_ptr as usize, n)?;
                     for i in 0..n {
-                        let id = unsafe { uget::<u32>(req.set_connectors_ptr, i) };
+                        let id = uget::<u32>(req.set_connectors_ptr, i)?;
                         // `drm_connector_lookup`: the object, by id, as
                         // `get_crtc` above -- the synthetic connector stays
                         // answerable beside a card that owns the resource
@@ -2154,7 +2151,7 @@ impl DrmDev {
                 // Both forms served the counter here, and a client paced on
                 // a pipe that was off as if it were on.
                 let cut_short =
-                    typ & _DRM_VBLANK_EVENT == 0 && self.file.take_vblank_wait_cut_short(data);
+                    typ & _DRM_VBLANK_EVENT == 0 && self.file.take_vblank_wait_cut_short(uarg);
                 if !cut_short && drm::crtc_blanked_on(self.minor) {
                     return Err(FsError::InvalidParam);
                 }
@@ -2234,7 +2231,7 @@ impl DrmDev {
                     // reply filled all the same (`drm_ioctl` copies it out
                     // whatever the code). This answered 0, and a client
                     // pacing on the ioctl took the stall for its vblank.
-                    if self.file.take_vblank_wait_timed_out(data) {
+                    if self.file.take_vblank_wait_timed_out(uarg) {
                         return Err(FsError::Busy);
                     }
                 }
@@ -2531,7 +2528,7 @@ impl DrmDev {
                     ucheck_n::<DrmClipRect>(cmd.clips_ptr as usize, cmd.num_clips as usize)?;
                     let mut union: Option<(u32, u32, u32, u32)> = None;
                     for i in 0..cmd.num_clips as usize {
-                        let clip = unsafe { uget::<DrmClipRect>(cmd.clips_ptr, i) };
+                        let clip = uget::<DrmClipRect>(cmd.clips_ptr, i)?;
                         if clip.x2 <= clip.x1 || clip.y2 <= clip.y1 {
                             continue;
                         }
@@ -2690,7 +2687,7 @@ impl DrmDev {
                 let fill = ids.len().min(req.count_lessees as usize);
                 if fill > 0 {
                     ucheck_n::<u32>(req.lessees_ptr as usize, fill)?;
-                    unsafe { ucopy_out(req.lessees_ptr, &ids[..fill]) };
+                    ucopy_out(req.lessees_ptr, &ids[..fill])?;
                 }
                 unsafe {
                     (*(data as *mut DrmModeListLessees)).count_lessees = ids.len() as u32;
@@ -2986,7 +2983,7 @@ impl DrmDev {
                     // EFAULT, not a skip.
                     if conn_res.count_encoders >= 1 {
                         ucheck_n::<u32>(conn_res.encoders_ptr as usize, 1)?;
-                        unsafe { uput(conn_res.encoders_ptr, 0, drm::SYNTH_ENCODER_ID) };
+                        uput(conn_res.encoders_ptr, 0, drm::SYNTH_ENCODER_ID)?;
                     }
                     conn_res.count_encoders = 1;
 
@@ -3001,12 +2998,10 @@ impl DrmDev {
                             ucheck(conn_res.modes_ptr as usize, n * 68)?;
                             for (i, m) in modes.iter().enumerate() {
                                 let info = modeinfo::make_modeinfo_for(m);
-                                unsafe {
-                                    ucopy_out(
-                                        (conn_res.modes_ptr as usize + i * 68) as u64,
-                                        &info[..],
-                                    )
-                                };
+                                ucopy_out(
+                                    (conn_res.modes_ptr as usize + i * 68) as u64,
+                                    &info[..],
+                                )?;
                             }
                         }
                         conn_res.count_modes = n as u32;
@@ -3014,13 +3009,7 @@ impl DrmDev {
                         if conn_res.count_modes >= 1 {
                             let mode = make_modeinfo(w, h);
                             ucheck(conn_res.modes_ptr as usize, mode.len())?;
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    mode.as_ptr(),
-                                    conn_res.modes_ptr as *mut u8,
-                                    mode.len(),
-                                );
-                            }
+                            ucopy_bytes_out(conn_res.modes_ptr as usize, &mode[..])?;
                         }
                         conn_res.count_modes = 1;
                     } else {
@@ -3214,7 +3203,7 @@ impl DrmDev {
                     // they all fit, and room with a null array is EFAULT.
                     if res.count_format_types >= FORMATS.len() as u32 {
                         ucheck_n::<u32>(res.format_type_ptr as usize, FORMATS.len())?;
-                        unsafe { ucopy_out(res.format_type_ptr, &FORMATS) };
+                        ucopy_out(res.format_type_ptr, &FORMATS)?;
                     }
                     res.count_format_types = FORMATS.len() as u32;
                     Ok(0)
@@ -3283,7 +3272,7 @@ impl DrmDev {
                     // two arrays were once written without one.
                     ucheck_n::<u64>(res.values_ptr as usize, n_values)?;
                     for (i, v) in spec.values[..n_values].iter().enumerate() {
-                        unsafe { uput(res.values_ptr, i, *v) };
+                        uput(res.values_ptr, i, *v)?;
                     }
                 }
                 res.count_values = spec.values.len() as u32;
@@ -3298,7 +3287,7 @@ impl DrmDev {
                             };
                             let ln = nm.len().min(31);
                             e.name[..ln].copy_from_slice(&nm.as_bytes()[..ln]);
-                            unsafe { uput(res.enum_blob_ptr, i, e) };
+                            uput(res.enum_blob_ptr, i, e)?;
                         }
                     }
                     res.count_enum_blobs = spec.enums.len() as u32;
@@ -3318,13 +3307,7 @@ impl DrmDev {
                 let copy_out = |res: &mut DrmModeGetBlob, bytes: &[u8]| -> Result<usize> {
                     if res.length as usize == bytes.len() {
                         ucheck(res.data as usize, bytes.len())?;
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                bytes.as_ptr(),
-                                res.data as *mut u8,
-                                bytes.len(),
-                            );
-                        }
+                        ucopy_bytes_out(res.data as usize, bytes)?;
                     }
                     res.length = bytes.len() as u32;
                     Ok(0)
@@ -3367,9 +3350,9 @@ impl DrmDev {
                     return Err(FsError::InvalidParam);
                 }
                 ucheck(req.data as usize, req.length as usize)?;
-                let src = unsafe {
-                    core::slice::from_raw_parts(req.data as *const u8, req.length as usize)
-                };
+                // One copy: what is charged and stored is what was read.
+                let src: alloc::vec::Vec<u8> = uget_vec::<u8>(req.data, req.length as usize)?;
+                let src = &src[..];
                 // On this file's list, as `drm_mode_createblob_ioctl` puts
                 // it on `file_priv->blobs`: only this open may destroy it,
                 // and it goes when the open does.
@@ -3514,7 +3497,9 @@ impl DrmDev {
                 // creation, installed after the commit.
                 if let (Some(ptr), Some(fence)) = (out_fence_ptr, out_fence) {
                     if commit.is_ok() {
-                        write_out_fence_slot(ptr, fence.fd);
+                        // A slot unmapped since the staging wrote it: the
+                        // fd stays installed, as after a failed `put_user`.
+                        let _ = write_out_fence_slot(ptr, fence.fd);
                     } else {
                         fence.put_back();
                     }
@@ -3621,7 +3606,7 @@ impl DrmDev {
                 // handles (`drm_syncobj_array_find`): one it does not hold
                 // is ENOENT and none of the others is touched.
                 let handles: alloc::vec::Vec<u32> =
-                    unsafe { uget_vec::<u32>(req.handles, req.count_handles as usize)? };
+                    uget_vec::<u32>(req.handles, req.count_handles as usize)?;
                 if !drm::syncobjs_usable(&self.file, drm::current_pid(), &handles) {
                     return Err(FsError::EntryNotFound);
                 }
@@ -3630,7 +3615,7 @@ impl DrmDev {
                         return Err(FsError::EntryNotFound);
                     }
                 }
-                let h0 = unsafe { uget::<u32>(req.handles, 0) };
+                let h0 = uget::<u32>(req.handles, 0)?;
                 trace_syncobj(
                     if cmd == DRM_IOCTL_SYNCOBJ_RESET {
                         "RESET"
@@ -3664,7 +3649,7 @@ impl DrmDev {
                 // The caller's own handles, all of them, before any is
                 // signaled (`drm_syncobj_array_find`).
                 let handles: alloc::vec::Vec<u32> =
-                    unsafe { uget_vec::<u32>(req.handles, req.count_handles as usize)? };
+                    uget_vec::<u32>(req.handles, req.count_handles as usize)?;
                 if !drm::syncobjs_usable(&self.file, drm::current_pid(), &handles) {
                     return Err(FsError::EntryNotFound);
                 }
@@ -3676,19 +3661,19 @@ impl DrmDev {
                 if req.points != 0 {
                     ucheck_n::<u64>(req.points as usize, req.count_handles as usize)?;
                 }
-                let point_at = |i: usize| -> u64 {
-                    if req.points == 0 {
-                        0
-                    } else {
-                        unsafe { uget::<u64>(req.points, i) }
-                    }
+                // Copied once, so the point used is the point read.
+                let points: alloc::vec::Vec<u64> = if req.points == 0 {
+                    alloc::vec::Vec::new()
+                } else {
+                    uget_vec::<u64>(req.points, req.count_handles as usize)?
                 };
+                let point_at = |i: usize| -> u64 { points.get(i).copied().unwrap_or(0) };
                 for (i, handle) in handles.into_iter().enumerate() {
                     if !zcore_drivers::scheme::syncobj::timeline_signal(handle, point_at(i)) {
                         return Err(FsError::EntryNotFound);
                     }
                 }
-                let h0 = unsafe { uget::<u32>(req.handles, 0) };
+                let h0 = uget::<u32>(req.handles, 0)?;
                 trace_syncobj("TIMELINE_SIGNAL", drm::current_pid(), h0, point_at(0), "ok");
                 Ok(0)
             }
@@ -3786,7 +3771,7 @@ impl DrmDev {
                 // The caller's own handles, all of them, before any point is
                 // written back (`drm_syncobj_array_find`).
                 let handles: alloc::vec::Vec<u32> =
-                    unsafe { uget_vec::<u32>(req.handles, req.count_handles as usize)? };
+                    uget_vec::<u32>(req.handles, req.count_handles as usize)?;
                 if !drm::syncobjs_usable(&self.file, drm::current_pid(), &handles) {
                     return Err(FsError::EntryNotFound);
                 }
@@ -3804,9 +3789,9 @@ impl DrmDev {
                     if i == 0 {
                         first_pt = point;
                     }
-                    unsafe { uput(req.points, i, point) };
+                    uput(req.points, i, point)?;
                 }
-                let h0 = unsafe { uget::<u32>(req.handles, 0) };
+                let h0 = uget::<u32>(req.handles, 0)?;
                 trace_syncobj(
                     if last_submitted {
                         "QUERY_LAST_SUBMITTED"
@@ -4717,6 +4702,7 @@ fn trace_syncobj(op: &str, pid: u64, handle: u32, point: u64, result: &str) {
 const DRM_ECLIPSE_COMPUTE_NR: u32 = 0x90;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct DrmEclipseCompute {
     op: u32,
     status: i32,
@@ -4870,53 +4856,86 @@ fn ucheck_n<T>(addr: usize, count: usize) -> Result<()> {
     }
 }
 
-/// `get_user` on element `i` of a user array `ucheck_n` passed. Linux
-/// reads nested arrays with `get_user`/`copy_from_user`, which take any
-/// address; `*(ptr as *const T).add(i)` wanted `T`'s alignment, which an
-/// odd pointer breaks: UB in release, an abort of the kernel under debug
-/// assertions ("misaligned pointer dereference").
-///
-/// # Safety
-/// `ucheck_n::<T>(ptr, i + 1)` passed, so the element is the caller's.
-unsafe fn uget<T: Copy>(ptr: u64, i: usize) -> T {
-    core::ptr::read_unaligned((ptr as *const T).wrapping_add(i))
+/// `get_user` on element `i` of a user array: a copy through `uaccess`, so
+/// a page the caller unmapped (or never mapped) is EFAULT, never a kernel
+/// page fault. Linux reads nested arrays with `get_user`/`copy_from_user`,
+/// which take any address and any alignment, and so does this.
+fn uget<T: Copy>(ptr: u64, i: usize) -> Result<T> {
+    let at = elem_addr::<T>(ptr, i)?;
+    super::ucopy::uread(at)
 }
 
-/// The `count` elements of a user array `ucheck_n` passed, copied into a
-/// kernel `Vec` that is asked for fallibly: `memdup_array_user`, ENOMEM
-/// when the heap cannot hold it. The count is the caller's -- a `u32`, so
-/// up to 16 GiB of `u32`s -- and a `collect()` of it was an infallible
-/// allocation, which is `alloc_error` and a kernel panic, not ENOMEM.
-///
-/// # Safety
-/// `ucheck_n::<T>(ptr, count)` passed.
-unsafe fn uget_vec<T: Copy>(ptr: u64, count: usize) -> Result<alloc::vec::Vec<T>> {
+/// The address of element `i` of a user array of `T`s at `ptr`: EFAULT when
+/// it does not fit the address space (no wrap into the kernel half).
+fn elem_addr<T>(ptr: u64, i: usize) -> Result<usize> {
+    i.checked_mul(core::mem::size_of::<T>())
+        .and_then(|off| (ptr as usize).checked_add(off))
+        .ok_or(FsError::BadAddress)
+}
+
+/// The `count` elements of a user array, copied into a kernel `Vec` that is
+/// asked for fallibly: `memdup_array_user`, ENOMEM when the heap cannot hold
+/// it. The count is the caller's -- a `u32`, so up to 16 GiB of `u32`s -- and
+/// a `collect()` of it was an infallible allocation, which is `alloc_error`
+/// and a kernel panic, not ENOMEM. One copy through `uaccess`: EFAULT for a
+/// range the caller unmapped, even after `ucheck_n` passed it.
+fn uget_vec<T: Copy>(ptr: u64, count: usize) -> Result<alloc::vec::Vec<T>> {
     let mut out = alloc::vec::Vec::new();
     out.try_reserve_exact(count)
         .map_err(|_| FsError::NoMemory)?;
-    out.extend((0..count).map(|i| uget::<T>(ptr, i)));
+    // Cannot overflow: the reservation of `count` `T`s succeeded.
+    let bytes = count * core::mem::size_of::<T>();
+    // SAFETY: the spare capacity holds `count` `T`s (`bytes` bytes); the
+    // length is set only once every byte of them was copied, and the uAPI
+    // element types are plain integers, valid for any bit pattern.
+    unsafe {
+        kernel_hal::uaccess::copy_from_user_raw(out.as_mut_ptr() as *mut u8, ptr as usize, bytes)
+            .map_err(|_| FsError::BadAddress)?;
+        out.set_len(count);
+    }
     Ok(out)
 }
 
-/// `put_user` of `v` as element `i` of a user array `ucheck_n` passed.
-///
-/// # Safety
-/// As [`uget`].
-unsafe fn uput<T: Copy>(ptr: u64, i: usize, v: T) {
-    core::ptr::write_unaligned((ptr as *mut T).wrapping_add(i), v)
+/// `put_user` of `v` as element `i` of a user array, through `uaccess`.
+fn uput<T: Copy>(ptr: u64, i: usize, v: T) -> Result<()> {
+    let at = elem_addr::<T>(ptr, i)?;
+    super::ucopy::uwrite(at, v)
 }
 
-/// `copy_to_user` of `vals` to a user array `ucheck_n` passed, byte by
-/// byte, so the destination needs no alignment.
-///
-/// # Safety
-/// `ucheck_n::<T>(ptr, vals.len())` passed.
-unsafe fn ucopy_out<T: Copy>(ptr: u64, vals: &[T]) {
-    core::ptr::copy_nonoverlapping(
-        vals.as_ptr() as *const u8,
-        ptr as *mut u8,
-        core::mem::size_of_val(vals),
-    )
+/// `copy_to_user` of `vals` to a user array, through `uaccess`, so the
+/// destination needs no alignment and a page unmapped under it is EFAULT.
+fn ucopy_out<T: Copy>(ptr: u64, vals: &[T]) -> Result<()> {
+    ucopy_bytes_out(ptr as usize, kbytes(vals))
+}
+
+/// The bytes of a slice of plain uAPI values.
+fn kbytes<T: Copy>(vals: &[T]) -> &[u8] {
+    // SAFETY: `vals` is ours; reading its bytes is reading plain C structs.
+    unsafe { core::slice::from_raw_parts(vals.as_ptr() as *const u8, core::mem::size_of_val(vals)) }
+}
+
+/// `copy_to_user` of raw bytes.
+fn ucopy_bytes_out(addr: usize, bytes: &[u8]) -> Result<()> {
+    // SAFETY: `bytes` is ours.
+    unsafe { kernel_hal::uaccess::copy_to_user_raw(addr, bytes.as_ptr(), bytes.len()) }
+        .map_err(|_| FsError::BadAddress)
+}
+
+/// `bytes` of the caller's memory at `addr`, copied into a kernel buffer
+/// aligned for any uAPI struct: what an async pre-sleep reads a request
+/// from, so the driver helpers that take a struct's address are handed
+/// kernel memory and never the caller's (which another thread may unmap
+/// under them).
+fn ucopy_in(addr: usize, bytes: usize) -> Result<alloc::vec::Vec<u64>> {
+    let words = bytes.div_ceil(8);
+    let mut buf = alloc::vec::Vec::new();
+    buf.try_reserve_exact(words)
+        .map_err(|_| FsError::NoMemory)?;
+    buf.resize(words, 0u64);
+    // SAFETY: `buf` holds `words * 8 >= bytes` bytes we own.
+    unsafe { kernel_hal::uaccess::copy_from_user_raw(buf.as_mut_ptr() as *mut u8, addr, bytes) }
+        .map_err(|_| FsError::BadAddress)?;
+    Ok(buf)
 }
 
 /// `drm_copy_field`: `value` cut to the room in `*buf_len`, no terminator,
@@ -4927,9 +4946,7 @@ fn drm_copy_field(buf: *mut u8, buf_len: &mut usize, value: &[u8]) -> Result<()>
     *buf_len = value.len();
     if len > 0 && !buf.is_null() {
         ucheck(buf as usize, len)?;
-        unsafe {
-            core::ptr::copy_nonoverlapping(value.as_ptr(), buf, len);
-        }
+        ucopy_bytes_out(buf as usize, &value[..len])?;
     }
     Ok(())
 }
@@ -5054,10 +5071,9 @@ fn read_syncobj_wait(cmd: u32, data: usize) -> Result<Option<SyncobjWaitReq>> {
     if timeline && points_ptr != 0 {
         ucheck_n::<u64>(points_ptr as usize, count_handles as usize)?;
     }
-    let handles: alloc::vec::Vec<u32> =
-        unsafe { uget_vec::<u32>(handles_ptr, count_handles as usize)? };
+    let handles: alloc::vec::Vec<u32> = uget_vec::<u32>(handles_ptr, count_handles as usize)?;
     let points: Option<alloc::vec::Vec<u64>> = if timeline && points_ptr != 0 {
-        Some(unsafe { uget_vec::<u64>(points_ptr, count_handles as usize)? })
+        Some(uget_vec::<u64>(points_ptr, count_handles as usize)?)
     } else {
         None
     };
@@ -5070,8 +5086,14 @@ fn read_syncobj_wait(cmd: u32, data: usize) -> Result<Option<SyncobjWaitReq>> {
     }))
 }
 
+/// The driver-private compute launch. Its argument is the caller's own
+/// memory (driver-private ioctls are not copied by [`drm_ioctl_reconciled`]),
+/// so the struct is copied in and its answer copied back.
 fn eclipse_compute_ioctl(minor: u32, data: usize) -> Result<usize> {
-    let req = unsafe { &mut *(data as *mut DrmEclipseCompute) };
+    super::ucopy::uinout::<DrmEclipseCompute, _>(data, |req| eclipse_compute_in(minor, req))
+}
+
+fn eclipse_compute_in(minor: u32, req: &mut DrmEclipseCompute) -> Result<usize> {
     // The node decides the GPU: `ecl-compute` on card2 must launch on the card
     // card2 names, not on whichever one happens to be "the" compute GPU. Falls
     // back to the old global choice for a node with no table entry.
@@ -6070,7 +6092,7 @@ fn fill_id_list(ptr: u64, room: u32, ids: &[u32]) -> Result<()> {
     // null pointer used to be a silent skip, with the count still written.
     if fill > 0 {
         ucheck_n::<u32>(ptr as usize, fill)?;
-        unsafe { ucopy_out(ptr, &ids[..fill]) };
+        ucopy_out(ptr, &ids[..fill])?;
     }
     Ok(())
 }
@@ -6086,10 +6108,8 @@ fn fill_prop_list(props_ptr: u64, values_ptr: u64, room: u32, props: &[(u32, u64
         ucheck_n::<u32>(props_ptr as usize, fill)?;
         ucheck_n::<u64>(values_ptr as usize, fill)?;
         for (i, (pid, val)) in props.iter().take(fill).enumerate() {
-            unsafe {
-                uput(props_ptr, i, *pid);
-                uput(values_ptr, i, *val);
-            }
+            uput(props_ptr, i, *pid)?;
+            uput(values_ptr, i, *val)?;
         }
     }
     Ok(())
@@ -6448,8 +6468,8 @@ fn walk_atomic_props(
     ucheck_n::<u32>(req.count_props_ptr as usize, req.count_objs as usize)?;
     let mut prop_idx = 0usize;
     for i in 0..req.count_objs as usize {
-        let obj_id = unsafe { uget::<u32>(req.objs_ptr, i) };
-        let count_props = unsafe { uget::<u32>(req.count_props_ptr, i) };
+        let obj_id = uget::<u32>(req.objs_ptr, i)?;
+        let count_props = uget::<u32>(req.count_props_ptr, i)?;
         if count_props > 64 {
             return Err(FsError::InvalidParam);
         }
@@ -6457,8 +6477,8 @@ fn walk_atomic_props(
         ucheck_n::<u32>(req.props_ptr as usize, span)?;
         ucheck_n::<u64>(req.prop_values_ptr as usize, span)?;
         for _ in 0..count_props {
-            let prop_id = unsafe { uget::<u32>(req.props_ptr, prop_idx) };
-            let value = unsafe { uget::<u64>(req.prop_values_ptr, prop_idx) };
+            let prop_id = uget::<u32>(req.props_ptr, prop_idx)?;
+            let value = uget::<u64>(req.prop_values_ptr, prop_idx)?;
             prop_idx += 1;
             visit(obj_id, prop_id, value)?;
         }
@@ -6640,7 +6660,7 @@ fn atomic_stage_on(
             PROP_OUT_FENCE_PTR => {
                 if value != 0 {
                     ucheck(value as usize, core::mem::size_of::<i32>())?;
-                    write_out_fence_slot(value, -1);
+                    write_out_fence_slot(value, -1)?;
                 }
                 upd.out_fence_ptr = Some(value);
             }
@@ -6730,10 +6750,8 @@ impl OutFence {
 }
 
 /// `put_user` into the client's `OUT_FENCE_PTR` slot, checked by the staging.
-fn write_out_fence_slot(ptr: u64, fd: i32) {
-    unsafe {
-        *(ptr as *mut i32) = fd;
-    }
+fn write_out_fence_slot(ptr: u64, fd: i32) -> Result<()> {
+    super::ucopy::uwrite(ptr as usize, fd)
 }
 
 mod wsi_trace;
@@ -6782,7 +6800,7 @@ fn drm_ioctl(dev: &DrmDev, cmd: u32, data: usize) -> Result<usize> {
     // `drm_gem_release` of the files closed since the last ioctl.
     drm::file_handles::drain_closed_files();
     let ret = drm_ioctl_reconciled(cmd, data, |canon, kdata| {
-        dev.drm_ioctl_dispatch(canon, kdata)
+        dev.drm_ioctl_dispatch(canon, kdata, data)
     });
     drm_trail::record(
         drm::current_pid() as u32,
@@ -6873,12 +6891,6 @@ fn drm_ioctl_reconciled(
             return dispatch(cmd, data);
         }
     };
-    if ioc_size(cmd) == ioc_size(canon) {
-        // Fast path: the client's struct is the one the arms parse. No bounce
-        // buffer, no copy -- byte-for-byte the behaviour before this layer.
-        ucheck(data, ioc_size(cmd))?;
-        return dispatch(canon, data);
-    }
     let IoctlSizes {
         in_size,
         out_size,
@@ -6889,26 +6901,46 @@ fn drm_ioctl_reconciled(
     }
     // `access_ok()` over the range the CLIENT encoded, before either copy.
     ucheck(data, core::cmp::max(in_size, out_size))?;
-    let mut kdata = alloc::vec![0u8; ksize];
+    // Always a kernel copy, as `drm_ioctl()` makes one (`stack_kdata[128]`,
+    // else `kmalloc`): the arms work on `*(data as *mut T)`, and on the
+    // caller's own memory that was a store the check above cannot make
+    // safe -- it asks for READ, so an `_IOR` struct on a read-only page
+    // faulted in the arm, and another thread could unmap the page between
+    // the check and the arm. Both are kernel page faults, and an arm that
+    // holds a lock when it takes one halts the kernel. u64s, so the copy is
+    // aligned for every struct the arms cast it to.
+    let mut stack = [0u64; 16];
+    let mut heap = alloc::vec::Vec::new();
+    let kdata: &mut [u64] = if ksize <= core::mem::size_of_val(&stack) {
+        &mut stack[..]
+    } else {
+        heap.try_reserve_exact(ksize.div_ceil(8))
+            .map_err(|_| FsError::NoMemory)?;
+        heap.resize(ksize.div_ceil(8), 0u64);
+        &mut heap[..]
+    };
+    let kptr = kdata.as_mut_ptr() as *mut u8;
     if in_size != 0 {
-        // SAFETY: `ucheck` proved `data..data + in_size` is user memory, and
-        // `kdata` is `ksize >= in_size` bytes we own. The tail stays zero, which
-        // is the whole point: fields a shorter client did not send must read as
-        // zero, not as whatever the arm would otherwise find.
-        unsafe {
-            core::ptr::copy_nonoverlapping(data as *const u8, kdata.as_mut_ptr(), in_size);
-        }
+        // The tail stays zero, which is the whole point when the sizes
+        // differ: fields a shorter client did not send must read as zero,
+        // not as whatever the arm would otherwise find.
+        // SAFETY: `kdata` holds `ksize >= in_size` bytes we own.
+        unsafe { kernel_hal::uaccess::copy_from_user_raw(kptr, data, in_size) }
+            .map_err(|_| FsError::BadAddress)?;
     }
-    // `as_mut_ptr`: the arms cast this straight to `*mut T` and write their
-    // reply through it, so the pointer they get has to carry write provenance.
-    let ret = dispatch(canon, kdata.as_mut_ptr() as usize)?;
+    // `kptr`: the arms cast this straight to `*mut T` and write their reply
+    // through it, so the pointer they get has to carry write provenance.
+    let ret = dispatch(canon, kptr as usize);
+    // Back on an error too, as `drm_ioctl()` copies `kdata` out whatever the
+    // handler answered: several arms fill the reply before they refuse
+    // (`GET_CAP` zeroes `value`, `SET_VERSION` reports the version,
+    // `WAIT_VBLANK` the count there is), and a client reads it.
     if out_size != 0 {
-        // SAFETY: same range, checked above; `kdata` holds at least `out_size`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(kdata.as_ptr(), data as *mut u8, out_size);
-        }
+        // SAFETY: `kdata` holds at least `out_size` bytes.
+        unsafe { kernel_hal::uaccess::copy_to_user_raw(data, kptr, out_size) }
+            .map_err(|_| FsError::BadAddress)?;
     }
-    Ok(ret)
+    ret
 }
 
 mod drm_inode;
