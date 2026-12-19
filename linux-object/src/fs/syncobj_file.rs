@@ -397,10 +397,9 @@ impl SyncobjHandle {
         let Some(point) = self.sync_file_point else {
             return Err(LxError::ENOTTY);
         };
-        if !kernel_hal::user::user_range_ok(arg, core::mem::size_of::<SyncFileInfo>()) {
-            return Err(LxError::EFAULT);
-        }
-        let mut info = unsafe { core::ptr::read_unaligned(arg as *const SyncFileInfo) };
+        let mut info = kernel_hal::user::UserInPtr::<SyncFileInfo>::from(arg)
+            .read_unaligned()
+            .map_err(|_| LxError::EFAULT)?;
         if info.flags != 0 || info.pad != 0 {
             return Err(LxError::EINVAL);
         }
@@ -477,24 +476,28 @@ impl SyncobjHandle {
             if !kernel_hal::user::user_range_ok(dst, size) {
                 return Err(LxError::EFAULT);
             }
-            for (i, entry) in entries.iter().enumerate() {
-                unsafe { core::ptr::write_unaligned((dst as *mut SyncFenceInfo).add(i), *entry) };
-            }
+            // A byte copy: `sync_fence_info` need not be aligned.
+            // SAFETY: `entries` is ours, `size` bytes of plain C structs.
+            let bytes = unsafe { core::slice::from_raw_parts(entries.as_ptr() as *const u8, size) };
+            kernel_hal::user::UserOutPtr::<u8>::from(dst)
+                .write_array(bytes)
+                .map_err(|_| LxError::EFAULT)?;
         }
         info.name = self.name();
         info.status = status;
         info.num_fences = entries.len() as u32;
-        unsafe { core::ptr::write_unaligned(arg as *mut SyncFileInfo, info) };
+        kernel_hal::user::UserOutPtr::<SyncFileInfo>::from(arg)
+            .write_unaligned(info)
+            .map_err(|_| LxError::EFAULT)?;
         Ok(0)
     }
 
     /// `SYNC_IOC_SET_DEADLINE`: `dma_fence_set_deadline` is a hint no fence
     /// here acts on, so the struct is checked and dropped.
     fn set_deadline(&self, arg: usize) -> LxResult<usize> {
-        if !kernel_hal::user::user_range_ok(arg, core::mem::size_of::<SyncSetDeadline>()) {
-            return Err(LxError::EFAULT);
-        }
-        let ts = unsafe { core::ptr::read_unaligned(arg as *const SyncSetDeadline) };
+        let ts = kernel_hal::user::UserInPtr::<SyncSetDeadline>::from(arg)
+            .read_unaligned()
+            .map_err(|_| LxError::EFAULT)?;
         if ts.pad != 0 {
             return Err(LxError::EINVAL);
         }

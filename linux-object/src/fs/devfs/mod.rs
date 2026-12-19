@@ -23,6 +23,7 @@ mod random;
 pub mod served;
 mod snd;
 mod uartdev;
+mod ucopy;
 pub mod x11_pace;
 pub mod x11_present;
 

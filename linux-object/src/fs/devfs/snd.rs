@@ -55,13 +55,7 @@ use rcore_fs_devfs::DevFS;
 use crate::error::LxResult;
 use crate::fs::OpenFlags;
 
-fn ucheck<T>(addr: usize) -> Result<()> {
-    if kernel_hal::user::user_range_ok(addr, core::mem::size_of::<T>()) {
-        Ok(())
-    } else {
-        Err(FsError::BadAddress)
-    }
-}
+use super::ucopy::{uinout, uread, uwrite};
 
 /// Periodic LPIB poll while HDA DMA is in RUN. PulseAudio corks at end of
 /// mpg123 and stops calling write/poll; without this the cyclic ring keeps
@@ -235,6 +229,7 @@ struct SndMask {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndPcmHwParams {
     flags: u32,
     masks: [SndMask; 3],
@@ -254,6 +249,7 @@ struct SndPcmHwParams {
 const _: () = assert!(core::mem::size_of::<SndPcmHwParams>() == 608);
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndPcmSwParams {
     tstamp_mode: i32,
     period_step: u32,
@@ -278,6 +274,7 @@ struct Timespec {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndPcmStatus {
     state: i32,
     _pad0: i32,
@@ -298,6 +295,7 @@ struct SndPcmStatus {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndPcmMmapStatus {
     state: i32,
     _pad1: i32,
@@ -309,12 +307,14 @@ struct SndPcmMmapStatus {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndPcmMmapControl {
     appl_ptr: u64,
     avail_min: u64,
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndPcmSyncPtr {
     flags: u32,
     _pad: u32,
@@ -325,6 +325,7 @@ struct SndPcmSyncPtr {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndXferI {
     result: i64,
     buf: u64,
@@ -333,6 +334,7 @@ struct SndXferI {
 
 /// `struct snd_pcm_channel_info` (x86_64).
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndPcmChannelInfo {
     channel: u32,
     _pad: u32,
@@ -342,6 +344,7 @@ struct SndPcmChannelInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndPcmInfo {
     device: u32,
     subdevice: u32,
@@ -359,6 +362,7 @@ struct SndPcmInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndCtlCardInfo {
     card: i32,
     _pad: i32,
@@ -387,6 +391,7 @@ const NAME_SWITCH: &str = "Master Playback Switch";
 const MIXER_ELEMS: u32 = 2;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndCtlElemId {
     numid: u32,
     iface: i32,
@@ -397,6 +402,7 @@ struct SndCtlElemId {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndCtlElemList {
     offset: u32,
     space: u32,
@@ -407,6 +413,7 @@ struct SndCtlElemList {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndCtlElemInfo {
     id: SndCtlElemId,
     type_: i32,
@@ -421,6 +428,7 @@ struct SndCtlElemInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndCtlElemValue {
     id: SndCtlElemId,
     _indirect: u32,
@@ -1598,12 +1606,9 @@ impl PcmDev {
     /// A signal ends the wait as it ends Linux's: the frames already queued
     /// are the result, and with none queued the call fails with `EINTR`.
     pub async fn writei_sleeping(&self, data: usize) -> LxResult<()> {
-        ucheck::<SndXferI>(data)?;
+        let xfer = uread::<SndXferI>(data)?;
         self.writei_admit()?;
-        let (total_bytes, src) = {
-            let xfer = unsafe { &*(data as *const SndXferI) };
-            ((xfer.frames * BYTES_PER_FRAME) as usize, xfer.buf as usize)
-        };
+        let (total_bytes, src) = ((xfer.frames * BYTES_PER_FRAME) as usize, xfer.buf as usize);
         let mut done = 0usize;
         let mut deadline = kernel_hal::timer::timer_now() + WRITE_STALL_LIMIT;
         while done < total_bytes {
@@ -1629,9 +1634,10 @@ impl PcmDev {
                 break;
             }
         }
-        // Re-checked: the process may have unmapped the struct while asleep.
-        ucheck::<SndXferI>(data)?;
-        unsafe { (*(data as *mut SndXferI)).result = (done as u64 / BYTES_PER_FRAME) as i64 };
+        // The process may have unmapped the struct while asleep: the copy
+        // out answers EFAULT for that, as `put_user` does.
+        let result = (done as u64 / BYTES_PER_FRAME) as i64;
+        uwrite::<i64>(data + core::mem::offset_of!(SndXferI, result), result)?;
         Ok(())
     }
 
@@ -1826,14 +1832,11 @@ impl PcmDev {
         match nr {
             0x00 => {
                 // PVERSION
-                ucheck::<i32>(data)?;
-                unsafe { *(data as *mut i32) = SNDRV_PCM_VERSION };
+                uwrite::<i32>(data, SNDRV_PCM_VERSION)?;
                 Ok(0)
             }
-            0x01 => {
+            0x01 => uinout::<SndPcmInfo, _>(data, |info| {
                 // INFO
-                ucheck::<SndPcmInfo>(data)?;
-                let info = unsafe { &mut *(data as *mut SndPcmInfo) };
                 unsafe {
                     core::ptr::write_bytes(
                         info as *mut SndPcmInfo as *mut u8,
@@ -1851,15 +1854,13 @@ impl PcmDev {
                 info.subdevices_count = 1;
                 info.subdevices_avail = 1;
                 Ok(0)
-            }
+            }),
             // TSTAMP / TTSTAMP / USER_PVERSION: accepted, ignored.
             0x02..=0x04 => Ok(0),
-            0x10 => {
+            0x10 => uinout::<SndPcmHwParams, _>(data, |p| {
                 // HW_REFINE. Returning EINVAL is how alsa-lib's `*_near`
                 // helpers search; only an empty result on the initial
                 // `hw_params_any` (wide-open intervals) is a real fault.
-                ucheck::<SndPcmHwParams>(data)?;
-                let p = unsafe { &mut *(data as *mut SndPcmHwParams) };
                 let is_any = p.rmask == !0
                     && p.intervals[Self::IV_RATE].min == 0
                     && p.intervals[Self::IV_RATE].max == u32::MAX;
@@ -1876,24 +1877,22 @@ impl PcmDev {
                     }
                     Err(FsError::InvalidParam)
                 }
-            }
-            0x11 => {
+            }),
+            0x11 => uinout::<SndPcmHwParams, _>(data, |p| {
                 // HW_PARAMS: only on a stream that is not live (Linux
                 // `snd_pcm_hw_params`: OPEN, SETUP or PREPARED, else EBADFD).
                 // alsa-lib drops or frees a running stream before it
                 // renegotiates, so this only ever refuses a caller that
                 // skipped that -- and reconfiguring a live ring under it is
                 // exactly what must not happen.
-                ucheck::<SndPcmHwParams>(data)?;
                 let state = self.st.lock().state;
                 if !matches!(state, STATE_OPEN | STATE_SETUP | STATE_PREPARED) {
                     return Err(FsError::BadState);
                 }
-                let p = unsafe { &mut *(data as *mut SndPcmHwParams) };
                 self.install(p)?;
                 let _ = self.audio.set_start_hold(false);
                 Ok(0)
-            }
+            }),
             0x12 => {
                 // HW_FREE: from SETUP or PREPARED only, as on Linux.
                 let mut st = self.st.lock();
@@ -1906,13 +1905,11 @@ impl PcmDev {
                 st.stalled_since = None;
                 Ok(0)
             }
-            0x13 => {
+            0x13 => uinout::<SndPcmSwParams, _>(data, |p| {
                 // SW_PARAMS, with Linux's validation (`snd_pcm_sw_params`)
                 // and the struct handed back the way the kernel keeps it:
                 // the boundary is the kernel's to report, never the client's
                 // to set.
-                ucheck::<SndPcmSwParams>(data)?;
-                let p = unsafe { &mut *(data as *mut SndPcmSwParams) };
                 let mut st = self.st.lock();
                 if st.state == STATE_OPEN {
                     return Err(FsError::BadState);
@@ -1963,17 +1960,14 @@ impl PcmDev {
                     self.start_running(&mut st);
                 }
                 Ok(0)
-            }
-            0x20 | 0x24 => {
+            }),
+            0x20 | 0x24 => uinout::<SndPcmStatus, _>(data, |s| {
                 // STATUS / STATUS_EXT
-                ucheck::<SndPcmStatus>(data)?;
-                let s = unsafe { &mut *(data as *mut SndPcmStatus) };
                 self.fill_status(s);
                 Ok(0)
-            }
+            }),
             0x21 => {
                 // DELAY
-                ucheck::<i64>(data)?;
                 let mut st = self.st.lock();
                 self.note_underrun(&mut st);
                 if st.state == STATE_XRUN {
@@ -1985,7 +1979,7 @@ impl PcmDev {
                 // (Linux adds `runtime->delay`, the hardware's own latency,
                 // the same way).
                 let delay = self.audio.delay_bytes() as u64 / BYTES_PER_FRAME;
-                unsafe { *(data as *mut i64) = delay as i64 };
+                uwrite::<i64>(data, delay as i64)?;
                 Ok(0)
             }
             0x22 => {
@@ -1997,17 +1991,13 @@ impl PcmDev {
                 }
                 Ok(0)
             }
-            0x23 => {
+            0x23 => uinout::<SndPcmSyncPtr, _>(data, |sp| {
                 // SYNC_PTR
-                ucheck::<SndPcmSyncPtr>(data)?;
-                let sp = unsafe { &mut *(data as *mut SndPcmSyncPtr) };
                 self.sync_ptr(sp);
                 Ok(0)
-            }
-            0x32 => {
+            }),
+            0x32 => uinout::<SndPcmChannelInfo, _>(data, |info| {
                 // CHANNEL_INFO — interleaved S16LE stereo (32 bits per frame).
-                ucheck::<SndPcmChannelInfo>(data)?;
-                let info = unsafe { &mut *(data as *mut SndPcmChannelInfo) };
                 let ch = info.channel;
                 if ch > 1 {
                     return Err(FsError::InvalidParam);
@@ -2016,7 +2006,7 @@ impl PcmDev {
                 info.first = ch * 16;
                 info.step = 32;
                 Ok(0)
-            }
+            }),
             0x40 => {
                 // PREPARE — also the recovery path out of XRUN, so the stall
                 // clock starts over with the freshly reset ring. Linux
@@ -2117,8 +2107,7 @@ impl PcmDev {
             }
             0x46 => {
                 // REWIND — drop the most recently written frames.
-                ucheck::<u64>(data)?;
-                let frames = unsafe { *(data as *mut u64) };
+                let frames = uread::<u64>(data)?;
                 let bytes = (frames * BYTES_PER_FRAME) as usize;
                 let dropped = self.audio.rewind(bytes).unwrap_or(0);
                 let dropped_frames = dropped as u64 / BYTES_PER_FRAME;
@@ -2126,7 +2115,7 @@ impl PcmDev {
                     let mut st = self.st.lock();
                     st.appl_ptr = (st.appl_ptr + st.boundary - dropped_frames) % st.boundary.max(1);
                 }
-                unsafe { *(data as *mut u64) = dropped_frames };
+                uwrite::<u64>(data, dropped_frames)?;
                 Ok(0)
             }
             0x47 => {
@@ -2177,8 +2166,7 @@ impl PcmDev {
                 // queue and keep `appl_ptr` -- the opposite operation: the
                 // audio due to play next was thrown away and `appl_ptr` was
                 // `frames` short of where alsa-lib and PulseAudio put it.
-                ucheck::<u64>(data)?;
-                let frames = unsafe { *(data as *mut u64) };
+                let frames = uread::<u64>(data)?;
                 let want = {
                     let st = self.st.lock();
                     frames.min(self.avail(&st))
@@ -2196,16 +2184,14 @@ impl PcmDev {
                     let mut st = self.st.lock();
                     st.appl_ptr = (st.appl_ptr + moved) % st.boundary.max(1);
                 }
-                unsafe { *(data as *mut u64) = moved };
+                uwrite::<u64>(data, moved)?;
                 Ok(0)
             }
-            0x50 => {
+            0x50 => uinout::<SndXferI, _>(data, |xfer| {
                 // WRITEI_FRAMES
-                ucheck::<SndXferI>(data)?;
-                let xfer = unsafe { &mut *(data as *mut SndXferI) };
                 self.writei(xfer, flags)?;
                 Ok(0)
-            }
+            }),
             _ => {
                 debug!("[snd] pcm ioctl 'A' nr={:#x} unsupported", nr);
                 Err(FsError::NotSupported)
@@ -2412,12 +2398,14 @@ struct SndTimerId {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndTimerSelect {
     id: SndTimerId,
     reserved: [u8; 32],
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndTimerInfo {
     flags: u32,
     card: i32,
@@ -2440,6 +2428,7 @@ struct SndTimerParams {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SndTimerStatus {
     tstamp: Timespec,
     resolution: u32,
@@ -3005,15 +2994,13 @@ impl INode for TimerClient {
         match nr {
             0x00 => {
                 // PVERSION
-                ucheck::<i32>(data)?;
-                unsafe { *(data as *mut i32) = SNDRV_TIMER_VERSION };
+                uwrite::<i32>(data, SNDRV_TIMER_VERSION)?;
                 Ok(0)
             }
             0x02 | 0xa4 => {
                 // TREAD (old) / TREAD64: extended, timestamped records. Only
                 // before SELECT, as Linux insists.
-                ucheck::<i32>(data)?;
-                let on = unsafe { *(data as *const i32) };
+                let on = uread::<i32>(data)?;
                 let mut st = self.st.lock();
                 if st.selected.is_some() {
                     return Err(FsError::Busy);
@@ -3026,8 +3013,7 @@ impl INode for TimerClient {
                 // PCM, device 0, subdevice<<1|stream == 0 (playback of
                 // substream 0) — anything else is ENODEV, like a card that
                 // has no such timer.
-                ucheck::<SndTimerSelect>(data)?;
-                let sel = unsafe { &*(data as *const SndTimerSelect) };
+                let sel = &uread::<SndTimerSelect>(data)?;
                 let id = sel.id;
                 let card = usize::try_from(id.card).map_err(|_| FsError::NoDevice)?;
                 if id.dev_class != TIMER_CLASS_PCM || id.device != 0 || id.subdevice != 0 {
@@ -3043,10 +3029,8 @@ impl INode for TimerClient {
                 }
                 Ok(0)
             }
-            0x11 => {
+            0x11 => uinout::<SndTimerInfo, _>(data, |info| {
                 // INFO
-                ucheck::<SndTimerInfo>(data)?;
-                let info = unsafe { &mut *(data as *mut SndTimerInfo) };
                 let mut st = self.st.lock();
                 let Some(card) = st.selected else {
                     return Err(FsError::BadState);
@@ -3064,20 +3048,17 @@ impl INode for TimerClient {
                 fill_cstr(&mut info.name, "PCM playback");
                 info.resolution = st.resolution_ns;
                 Ok(0)
-            }
+            }),
             0x12 => {
                 // PARAMS
-                ucheck::<SndTimerParams>(data)?;
-                let p = unsafe { *(data as *const SndTimerParams) };
+                let p = uread::<SndTimerParams>(data)?;
                 let mut st = self.st.lock();
                 self.sample(&mut st);
                 st.params(&p, now_timespec())?;
                 Ok(0)
             }
-            0x14 => {
+            0x14 => uinout::<SndTimerStatus, _>(data, |s| {
                 // STATUS
-                ucheck::<SndTimerStatus>(data)?;
-                let s = unsafe { &mut *(data as *mut SndTimerStatus) };
                 let mut st = self.st.lock();
                 if st.selected.is_none() {
                     return Err(FsError::BadState);
@@ -3095,7 +3076,7 @@ impl INode for TimerClient {
                 s.overrun = st.overrun;
                 s.queue = st.queue.len() as u32;
                 Ok(0)
-            }
+            }),
             // START / STOP / CONTINUE / PAUSE, new (0xa0..) and pre-1.0.9
             // (0x20..) numbers: alsa-lib picks by the version we report.
             0xa0 | 0x20 => {
@@ -3171,8 +3152,10 @@ impl CtlDev {
     }
 
     fn elem_list(&self, data: usize) -> Result<usize> {
-        ucheck::<SndCtlElemList>(data)?;
-        let list = unsafe { &mut *(data as *mut SndCtlElemList) };
+        uinout::<SndCtlElemList, _>(data, |list| self.elem_list_in(list))
+    }
+
+    fn elem_list_in(&self, list: &mut SndCtlElemList) -> Result<usize> {
         list.count = MIXER_ELEMS;
         let offset = list.offset;
         let space = list.space;
@@ -3195,13 +3178,18 @@ impl CtlDev {
             return Err(FsError::BadAddress);
         }
         if list.pids != 0 && space > 0 {
-            let ids = list.pids as *mut SndCtlElemId;
+            let ids = list.pids as usize;
             while used < space {
                 let idx = offset.saturating_add(used);
                 let Some(elem) = mixer_elem_at(idx) else {
                     break;
                 };
-                unsafe { fill_elem_id(&mut *ids.add(used as usize), elem) };
+                // SAFETY: all-zero is a valid `SndCtlElemId` (integers and
+                // a byte array); `fill_elem_id` zeroes it anyway.
+                let mut id: SndCtlElemId = unsafe { core::mem::zeroed() };
+                fill_elem_id(&mut id, elem);
+                let at = ids.wrapping_add(used as usize * core::mem::size_of::<SndCtlElemId>());
+                uwrite(at, id)?;
                 used += 1;
             }
         }
@@ -3210,8 +3198,10 @@ impl CtlDev {
     }
 
     fn elem_info(&self, data: usize) -> Result<usize> {
-        ucheck::<SndCtlElemInfo>(data)?;
-        let info = unsafe { &mut *(data as *mut SndCtlElemInfo) };
+        uinout::<SndCtlElemInfo, _>(data, |info| self.elem_info_in(info))
+    }
+
+    fn elem_info_in(&self, info: &mut SndCtlElemInfo) -> Result<usize> {
         let elem = elem_from_id(&info.id).ok_or(FsError::EntryNotFound)?;
         unsafe {
             core::ptr::write_bytes(
@@ -3242,8 +3232,10 @@ impl CtlDev {
     }
 
     fn elem_read(&self, data: usize) -> Result<usize> {
-        ucheck::<SndCtlElemValue>(data)?;
-        let val = unsafe { &mut *(data as *mut SndCtlElemValue) };
+        uinout::<SndCtlElemValue, _>(data, |val| self.elem_read_in(val))
+    }
+
+    fn elem_read_in(&self, val: &mut SndCtlElemValue) -> Result<usize> {
         let elem = elem_from_id(&val.id).ok_or(FsError::EntryNotFound)?;
         fill_elem_id(&mut val.id, elem);
         let (l, r, mute_l, mute_r) = self.audio.gain();
@@ -3262,8 +3254,7 @@ impl CtlDev {
     }
 
     fn elem_write(&self, data: usize) -> Result<usize> {
-        ucheck::<SndCtlElemValue>(data)?;
-        let val = unsafe { &*(data as *const SndCtlElemValue) };
+        let val = &uread::<SndCtlElemValue>(data)?;
         let elem = elem_from_id(&val.id).ok_or(FsError::EntryNotFound)?;
         let (mut l, mut r, mut mute_l, mut mute_r) = self.audio.gain();
         match elem {
@@ -3309,14 +3300,11 @@ impl INode for CtlDev {
         }
         match nr {
             0x00 => {
-                ucheck::<i32>(data)?;
-                unsafe { *(data as *mut i32) = SNDRV_CTL_VERSION };
+                uwrite::<i32>(data, SNDRV_CTL_VERSION)?;
                 Ok(0)
             }
-            0x01 => {
+            0x01 => uinout::<SndCtlCardInfo, _>(data, |info| {
                 // CARD_INFO
-                ucheck::<SndCtlCardInfo>(data)?;
-                let info = unsafe { &mut *(data as *mut SndCtlCardInfo) };
                 unsafe {
                     core::ptr::write_bytes(
                         info as *mut SndCtlCardInfo as *mut u8,
@@ -3332,30 +3320,26 @@ impl INode for CtlDev {
                 fill_cstr(&mut info.mixername, "Eclipse Mixer");
                 fill_cstr(&mut info.components, "");
                 Ok(0)
-            }
+            }),
             0x10 => self.elem_list(data),
             0x11 => self.elem_info(data),
             0x12 => self.elem_read(data),
             0x13 => self.elem_write(data),
             0x14 | 0x15 => Ok(0), // ELEM_LOCK / ELEM_UNLOCK
-            0x16 => {
+            0x16 => uinout::<i32, _>(data, |v| {
                 // SUBSCRIBE_EVENTS: we don't queue notifications yet (poll
                 // never signals), but alsamixer aborts if this ioctl fails.
-                ucheck::<i32>(data)?;
-                let v = unsafe { &mut *(data as *mut i32) };
                 if *v < 0 {
                     *v = 0;
                 }
                 Ok(0)
-            }
-            0x30 => {
+            }),
+            0x30 => uinout::<i32, _>(data, |v| {
                 // PCM_NEXT_DEVICE: single PCM device (0).
-                ucheck::<i32>(data)?;
-                let v = unsafe { &mut *(data as *mut i32) };
                 *v = if *v < 0 { 0 } else { -1 };
                 Ok(0)
-            }
-            0x31 => {
+            }),
+            0x31 => uinout::<SndPcmInfo, _>(data, |info| {
                 // PCM_INFO (`SNDRV_CTL_IOCTL_PCM_INFO`). Only playback device 0
                 // exists (`pcmC{n}D0p`), with one subdevice. The refusals come
                 // in the order of Linux's `snd_pcm_control_ioctl`:
@@ -3367,8 +3351,6 @@ impl INode for CtlDev {
                 //  * `subdevice >= substream_count`: ENXIO.
                 // Every refusal used to be ENOENT, which told a client asking
                 // about device 1 that device 1 exists and only lacks a stream.
-                ucheck::<SndPcmInfo>(data)?;
-                let info = unsafe { &mut *(data as *mut SndPcmInfo) };
                 if !(0..=1).contains(&info.stream) {
                     return Err(FsError::InvalidParam);
                 }
@@ -3400,7 +3382,7 @@ impl INode for CtlDev {
                 info.subdevices_count = 1;
                 info.subdevices_avail = 1;
                 Ok(0)
-            }
+            }),
             0x32 => Ok(0), // PCM_PREFER_SUBDEVICE
             0x1a => {
                 // TLV_READ: neither control carries a dB scale (the gain is
@@ -3411,8 +3393,7 @@ impl INode for CtlDev {
             }
             0x20 | 0x40 => {
                 // HWDEP_NEXT_DEVICE / RAWMIDI_NEXT_DEVICE: none on this card.
-                ucheck::<i32>(data)?;
-                unsafe { *(data as *mut i32) = -1 };
+                uwrite::<i32>(data, -1)?;
                 Ok(0)
             }
             // POWER: Linux does not implement it either -- `snd_ctl_ioctl`
@@ -3421,8 +3402,7 @@ impl INode for CtlDev {
             0xd0 => Err(FsError::ProtocolNotAvailable),
             0xd1 => {
                 // POWER_STATE: SNDRV_CTL_POWER_D0.
-                ucheck::<i32>(data)?;
-                unsafe { *(data as *mut i32) = 0 };
+                uwrite::<i32>(data, 0)?;
                 Ok(0)
             }
             _ => {
