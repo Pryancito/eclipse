@@ -836,6 +836,48 @@ mod shm_tests {
         clear_ids();
     }
 
+    /// `IPC_RMID` makes the key private in the SEGMENT's own `shmid_ds`, not
+    /// only in the key table. Linux's `do_shm_rmid` writes
+    /// `shp->shm_perm.key = IPC_PRIVATE`, and that field is the first column
+    /// of `/proc/sysvipc/shm`: `ipcs -m` shows a removed-but-attached segment
+    /// with key 0, and nothing goes looking for it under a key that no longer
+    /// leads anywhere. It is also what makes a second `unlink_key` on the
+    /// same segment a no-op by its own first line.
+    ///
+    /// Every test of that pair before this one used a PRIVATE segment, whose
+    /// key was 0 before the removal as well, so leaving the field alone
+    /// answered the same for all of them.
+    #[test]
+    fn ipc_rmid_makes_the_key_private_in_the_segment_itself() {
+        let _guard = test_lock();
+        clear_ids();
+        const KEY: u32 = 0x5b_2012;
+        let seg = get(KEY, PAGE_SIZE, CREAT | 0o666).unwrap();
+        let id = shm_register(&seg).unwrap();
+        assert_eq!(seg.lock().shmid_ds.lock().perm.key, KEY);
+
+        // Attached, so the segment outlives the removal and can be asked.
+        seg.lock().attach(1);
+        assert!(shm_unlink(id, &seg), "IPC_RMID on a segment with a key");
+        assert_eq!(
+            seg.lock().shmid_ds.lock().perm.key,
+            0,
+            "a removed segment carries no key of its own any more"
+        );
+        let table = shm_proc_table();
+        let line = table.lines().nth(1).expect("the one segment registered");
+        assert_eq!(
+            line.split_whitespace().next(),
+            Some("0"),
+            "and ipcs -m reads that zero out of /proc/sysvipc/shm: {}",
+            line
+        );
+
+        seg.lock().detach(1);
+        shm_destroy_if_orphaned(id, &seg);
+        clear_ids();
+    }
+
     /// The `shmat`/`IPC_RMID` race, both ways round. An attach counted
     /// before the remove keeps the id alive under `SHM_DEST`; one that comes
     /// after the id is gone is `EIDRM`, never a mapping of a nameless
@@ -1342,6 +1384,60 @@ mod shm_tests {
             &b,
             &get(KEY, PAGE_SIZE, 0o666).expect("B still holds the key")
         ));
+    }
+
+    /// An `IPC_RMID` on an id that no longer names THIS segment must do
+    /// nothing at all -- not free the caller's key, and above all not drop
+    /// the stranger now sitting under that number.
+    ///
+    /// Ids here climb and are never handed out twice, so the comparison is a
+    /// defence rather than a case userspace can reach today; Linux's are idr
+    /// slots and ARE reused, and the module already says the id "does not
+    /// name `guard` any more" is what `false` means. Asking only whether the
+    /// id is in the table at all answers the same for every test there is, so
+    /// the collision is built here on purpose: the second segment is filed
+    /// under the first one's number by hand.
+    #[test]
+    fn an_ipc_rmid_on_an_id_that_names_another_segment_now_does_nothing() {
+        let _guard = test_lock();
+        clear_ids();
+        const MINE: u32 = 0x5b_2010;
+        const THEIRS: u32 = 0x5b_2011;
+        let mine = get(MINE, PAGE_SIZE, CREAT | 0o666).unwrap();
+        let id = shm_register(&mine).unwrap();
+        let theirs = get(THEIRS, PAGE_SIZE, CREAT | 0o666).unwrap();
+        assert!(!Arc::ptr_eq(&mine, &theirs));
+        crate::ipc::ns::current()
+            .shmid2shm
+            .write()
+            .insert(id, theirs.clone());
+
+        assert!(
+            !shm_unlink(id, &mine),
+            "the id does not name this segment any more"
+        );
+        assert!(
+            crate::ipc::ns::current()
+                .shmid2shm
+                .read()
+                .get(&id)
+                .is_some_and(|filed| Arc::ptr_eq(filed, &theirs)),
+            "the stranger under that number stays in the table"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &theirs,
+                &get(THEIRS, PAGE_SIZE, 0o666).expect("the stranger still holds its key")
+            ),
+            "and keeps its own key"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &mine,
+                &get(MINE, PAGE_SIZE, 0o666).expect("the caller still holds its key")
+            ),
+            "a refused IPC_RMID frees nothing of the caller's either"
+        );
     }
 
     /// A private segment has no key of its own, so removing it must leave key

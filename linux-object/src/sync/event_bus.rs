@@ -1041,6 +1041,47 @@ mod tests {
         );
     }
 
+    /// The entry a full table evicts is WOKEN before it is dropped. Losing
+    /// the subscription is not the problem -- a poll re-scan parks a fresh
+    /// waker every pass and would park another -- but a waiter whose ONLY
+    /// subscription this was has nothing left to wake it, and a blocking
+    /// socket read parked here forever froze the whole compositor.
+    ///
+    /// `an_evicted_waiter_parks_itself_again_too` measures that the oldest id
+    /// goes and that a waiter which is polled again parks anew. It cannot
+    /// measure this one: it never asks whether the evicted entry was CALLED,
+    /// and the future it uses is polled again by the test itself.
+    #[test]
+    fn the_entry_the_cap_evicts_is_told_to_look_again() {
+        static WOKE: AtomicBool = AtomicBool::new(false);
+        let mut bus = EventBus::default();
+        // The oldest entry, and the only one its waiter has.
+        let oldest = bus
+            .subscribe(Box::new(|_| {
+                WOKE.store(true, Ordering::SeqCst);
+                false
+            }))
+            .expect("the first subscription of an empty bus");
+        for _ in 0..(TEST_MAX_EVENT_CALLBACKS - 1) {
+            let _ = bus.subscribe(Box::new(|_| false));
+        }
+        assert!(
+            !WOKE.load(Ordering::SeqCst),
+            "a full table is not an event: nothing has fired yet"
+        );
+
+        // One more than fits.
+        let _ = bus.subscribe(Box::new(|_| false));
+        assert!(
+            !bus.is_subscribed(oldest),
+            "the oldest entry is the one the cap evicts"
+        );
+        assert!(
+            WOKE.load(Ordering::SeqCst),
+            "an evicted waiter has to be told to look again, or it never wakes"
+        );
+    }
+
     #[test]
     fn unsubscribe_removes_exact_id() {
         let mut bus = EventBus::default();
