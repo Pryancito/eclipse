@@ -413,6 +413,104 @@ mod tests {
 
     /// El silenciado gana sobre el porcentaje, también sobre el 100.
     #[test]
+    fn the_bottom_and_top_notches_of_the_scale_are_their_own_gains() {
+        // 1% is the quietest a slider reaches and it is NOT mute: a gain of
+        // zero there makes the bottom notch silent, which reads as the
+        // slider having one dead position.
+        assert_eq!(gain_from_percent(1, false), ZERO_DB / 100);
+        assert!(gain_from_percent(1, false) > 0);
+        // And 99% is not unity: without a step there, the top two notches
+        // sound the same and the passthrough kicks in one notch early.
+        assert_eq!(gain_from_percent(99, false), 99 * ZERO_DB / 100);
+        assert!(gain_from_percent(99, false) < ZERO_DB);
+        assert_eq!(gain_from_percent(1, true), 0, "mute still wins");
+    }
+
+    #[test]
+    fn a_target_outside_the_scale_is_pulled_back_onto_it() {
+        // A gain over 0 dB is amplification, which this component does not
+        // do: `scale_s16` saturates there and the waveform clips. Below
+        // zero it would invert the sample.
+        let mut v = Volume::new(0, 2);
+        v.set_target(0, ZERO_DB * 4);
+        assert_eq!(v.current()[0], ZERO_DB, "nothing plays above 0 dB");
+        v.set_target(0, -5);
+        assert_eq!(v.current()[0], 0, "and nothing below silence");
+    }
+
+    #[test]
+    fn a_rate_whose_updates_do_not_divide_its_ramp_still_lands_on_the_target() {
+        // 44.1 kHz is the one rate a desktop plays that is not a round
+        // number of frames per millisecond, and two things only it shows.
+        // The ramp length keeps the 0.1 kHz that a truncating division
+        // drops; and the last update lands PAST the end of the ramp, where
+        // an interpolation that is not cut off there overshoots the target
+        // instead of stopping at it. At 48 kHz the updates divide the ramp
+        // exactly (1536 = 128 * 12), so the gain never leaves the grid and
+        // neither fault is visible.
+        let mut v = Volume::new(44100, 2);
+        assert_eq!(
+            v.ramp_frames,
+            44100 / 1000 * RAMP_MS + (44100 % 1000) * RAMP_MS / 1000,
+            "the ramp lost the part of the rate below a kHz"
+        );
+        assert!(
+            v.ramp_frames % v.update_frames != 0,
+            "this rate has to be off the update grid for the test to mean anything"
+        );
+        // The gain is recomputed once per update and held in between, so
+        // the ramp ends at the end of the update that holds its last frame,
+        // not at `ramp_frames` itself. At 48 kHz those are the same frame
+        // and nothing shows the difference; here the last update reaches
+        // eight frames past the end, and what happens in those eight is the
+        // question: held at the target, or carried past it.
+        let settled = (v.ramp_frames.div_ceil(v.update_frames) * v.update_frames) as usize;
+        assert!(settled > v.ramp_frames as usize);
+        v.set_target(0, ZERO_DB / 2);
+        v.set_target(1, ZERO_DB / 2);
+        let out = run_left(&mut v, 20000, settled + 100);
+        for w in out.windows(2) {
+            assert!(w[1] <= w[0], "gain went back up: {} -> {}", w[0], w[1]);
+        }
+        assert!(
+            out[settled..].iter().all(|&s| s == 10000),
+            "the ramp did not stop at its target: {:?}",
+            &out[settled..]
+        );
+        assert_eq!(v.current()[0], ZERO_DB / 2);
+        assert_eq!(v.current()[1], ZERO_DB / 2);
+        assert!(!v.is_passthrough());
+    }
+
+    #[test]
+    fn a_rate_too_low_for_one_update_per_period_still_advances_a_frame() {
+        // `update_frames` is the frames of audio in 250 us; under 4 kHz that
+        // rounds to zero, and a block of zero frames is a `process` whose
+        // loop never advances -- the fill would spin for ever holding the
+        // ring. The floor of one frame is the whole reason it terminates.
+        let v = Volume::new(1000, 2);
+        assert!(
+            v.update_frames >= 1,
+            "a block of zero frames never advances the loop"
+        );
+        assert!(v.ramp_frames > 0, "and this rate does ramp");
+    }
+
+    #[test]
+    fn a_destination_shorter_than_the_source_takes_only_what_fits() {
+        // `process` is documented for equal lengths and the ring fill hands
+        // it equal lengths, but the bound is what keeps a caller that gets
+        // it wrong from writing past the end of its own buffer.
+        let mut v = Volume::new(48000, 2);
+        v.set_target(0, ZERO_DB / 2);
+        v.set_target(1, ZERO_DB / 2);
+        let src = pcm(&[20000; 16]);
+        let mut dst = vec![0u8; 8];
+        v.process(&src, &mut dst);
+        assert_eq!(samples(&dst).len(), 4, "only the frames that fit");
+    }
+
+    #[test]
     fn mute_wins_over_any_percent() {
         assert_eq!(gain_from_percent(100, true), 0);
         assert_eq!(gain_from_percent(0, false), 0);

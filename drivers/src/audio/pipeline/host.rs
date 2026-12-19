@@ -1023,4 +1023,71 @@ mod tests {
         // Cero canales no existe: el marco nunca es cero.
         assert_eq!(HostStream::new(CAP, 0).frame_bytes(), 2);
     }
+
+    /// A byte count that is not a whole number of frames leaves the stream
+    /// straddling a sample, and from there on every left sample is played as
+    /// a right one -- the channels swap for the rest of the stream, with
+    /// every call still answering `Ok`. What `free` offers is always whole
+    /// frames, so only a client that offers an odd count reaches this.
+    #[test]
+    fn a_write_that_is_not_whole_frames_leaves_the_odd_bytes_with_the_client() {
+        let mut s = HostStream::new(CAP, 2);
+        let frame = s.frame_bytes();
+        assert_eq!(s.write(&[0x11u8; 13]), 13 / frame * frame);
+        assert_eq!(s.queued_link() % frame, 0, "the queue straddles a sample");
+        assert_eq!(s.queued_link(), 12);
+        // And the same at the far end, where `free` is what bounds it.
+        let mut s = HostStream::new(frame * 3, 2);
+        assert_eq!(s.write(&[0x22u8; 64]), frame * 3);
+        assert_eq!(s.queued_link(), frame * 3);
+    }
+
+    /// Which end `rewind` takes from is the whole point of it: ALSA rewinds
+    /// to replace what has not been heard yet. Taking from the head instead
+    /// would drop what is about to play and leave the tail playing late --
+    /// the same byte count, the wrong audio, and every count still adding
+    /// up. `forward` is the same question from the other side: it silences
+    /// what plays NEXT, and the time it takes is still spent.
+    #[test]
+    fn a_rewind_takes_the_newest_pcm_and_a_forward_silences_the_oldest() {
+        let mut s = HostStream::new(CAP, 2);
+        let old = [0x11u8; 16];
+        let new = [0x22u8; 16];
+        s.write(&old);
+        s.write(&new);
+        assert_eq!(s.rewind(16), 16);
+        let mut got = [0u8; 16];
+        assert_eq!(s.pull(&mut got), 16);
+        assert_eq!(got, old, "rewind took from the head, not the tail");
+        assert_eq!(s.queued_link(), 0);
+
+        let mut s = HostStream::new(CAP, 2);
+        s.write(&old);
+        s.write(&new);
+        assert_eq!(s.forward(16), 16);
+        let mut got = [0u8; 32];
+        assert_eq!(s.pull(&mut got), 32);
+        assert_eq!(&got[..16], &[0u8; 16], "forward silenced the wrong end");
+        assert_eq!(&got[16..], &new, "and it kept what comes after");
+    }
+
+    /// The start hold can arrive after the stream has started -- it is what
+    /// a second opener's first write waits on -- so `is_active` has to
+    /// answer for the hold of now, not for the one at the first write. A
+    /// held stream that the mixer still pulls from plays on through
+    /// whatever the hold was taken for.
+    #[test]
+    fn a_held_stream_gives_the_mixer_nothing_even_once_it_has_started() {
+        let mut s = HostStream::new(CAP, 2);
+        s.write(&[0x11u8; 32]);
+        assert!(s.is_started() && s.is_active());
+        s.set_start_hold(true);
+        assert!(s.is_started(), "a hold does not un-start a stream");
+        assert!(!s.is_active(), "but a held stream is not pulled from");
+        let mut got = [0u8; 32];
+        assert_eq!(s.pull(&mut got), 0);
+        assert_eq!(s.queued_link(), 32, "and it keeps its pcm");
+        assert!(s.set_start_hold(false));
+        assert_eq!(s.pull(&mut got), 32);
+    }
 }
