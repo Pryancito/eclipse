@@ -146,12 +146,11 @@ impl DrmDev {
                 d.exec_cpu_waits(data, pid)
             } else {
                 // The kernel's own driver reads the request it is handed:
-                // hand it a kernel copy, arrays included.
-                super::driver_copy::on_kernel_copy(cmd, data, self.file_owner(), |at| {
-                    d.exec_cpu_waits(at, pid)
-                })
-                .ok()
-                .and_then(|(waits, _)| waits)
+                // hand it a kernel copy of the struct (its arrays it
+                // copies itself, see `driver_copy`).
+                super::driver_copy::on_kernel_copy(cmd, data, |at| d.exec_cpu_waits(at, pid))
+                    .ok()
+                    .and_then(|(waits, _)| waits)
             }
         }) else {
             return Ok(());
