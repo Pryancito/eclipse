@@ -196,6 +196,15 @@ fn the_client_mem_section_is_empty_until_a_gem_new_and_then_adds_up() {
     record_vm_bind(true, false, 0x00, false);
     record_vm_bind(true, true, 0x05, true);
     record_vm_bind(false, false, 0x00, false);
+    // The kinds are a bitset of four 64-bit words, and every kind this test
+    // used to carry sat in the bottom HALF of the first word: the word index
+    // and the bit within it were both pinned by their low bits only. These
+    // four reach the top half of a word, the other three words, and the
+    // highest kind there is -- which a mask one bit short reports as 0x7f.
+    record_vm_bind(true, false, 0x3f, false);
+    record_vm_bind(true, false, 0x40, false);
+    record_vm_bind(true, false, 0xbe, false);
+    record_vm_bind(true, false, 0xff, false);
     let s = format_client_mem();
     let lines = body(&s);
     assert_eq!(
@@ -210,12 +219,12 @@ fn the_client_mem_section_is_empty_until_a_gem_new_and_then_adds_up() {
     );
     assert!(lines[2].starts_with("GEM host PA handed out"), "{}", s);
     assert!(
-        lines[3].starts_with("VM_BIND: map=2 unmap=1 sparse=1 non_generic_kind=1 <-"),
+        lines[3].starts_with("VM_BIND: map=6 unmap=1 sparse=1 non_generic_kind=1 <-"),
         "{}",
         s
     );
     assert_eq!(
-        lines[4], "PTE kinds seen: 0x00 0x05 0x07",
+        lines[4], "PTE kinds seen: 0x00 0x05 0x07 0x3f 0x40 0xbe 0xff",
         "every bind notes its kind, pitch included; the tiled object its tile kind: {}",
         s
     );

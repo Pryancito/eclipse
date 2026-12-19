@@ -1134,6 +1134,16 @@ mod exec_waits_tests {
             Some((alloc::vec![3, 4], alloc::vec![1, 7]))
         );
         assert_eq!(syncs_as_waits(&[sync(0x5, 3, 0)]), None);
+        // The type is the bottom four bits and nothing else: NVK sets flags
+        // above them, and reading the word whole turns every one of those
+        // waits into an unknown type -- which is the arm refusing the whole
+        // EXEC, not one wait. `0x5` above rejects for its TYPE, so it
+        // measures the match arms and says nothing about the mask.
+        assert_eq!(
+            syncs_as_waits(&[sync(0x10, 5, 0), sync(0x11, 6, 9)]),
+            Some((alloc::vec![5, 6], alloc::vec![1, 9])),
+            "a flag above the type field must not change what the wait is"
+        );
         // SAFETY: the array is right there, two entries long.
         let read = unsafe { exec_waits(waits.as_ptr() as usize, 2) };
         assert_eq!(read, syncs_as_waits(&waits));
@@ -3038,6 +3048,37 @@ mod gl_client_abi_tests {
         assert!(!is_cpu_prep_ioctl(ioc(RW, DRM, NR_GEM_CPU_FINI, full)));
         assert!(!is_cpu_prep_ioctl(ioc(RW, DRM, NR_GEM_PUSHBUF, full)));
         assert!(!is_cpu_prep_ioctl(ioc(RW, 0x65, NR_GEM_CPU_PREP, full)));
+    }
+
+    /// `EXEC` is found the same way as `GEM_CPU_PREP`: by NR, with a floor
+    /// on the bytes the pre-wait reads, and with the DRM type byte checked.
+    /// Nothing exercised this one at all, and it decides whether an EXEC's
+    /// waits are waited for on the CPU: taken for another subsystem's ioctl
+    /// of the same NR, the pre-wait reads that caller's struct as an EXEC.
+    #[test]
+    fn only_an_exec_long_enough_to_read_takes_the_wait_pre_pass() {
+        let ioc = |dir: u32, ty: u32, nr: u32, size: usize| -> u32 {
+            (dir << 30) | ((size as u32) << 16) | (ty << 8) | nr
+        };
+        const DRM: u32 = 0x64;
+        const RW: u32 = 0x3;
+        let full = size_of::<DrmNouveauExec>();
+        assert_eq!(full, EXEC_REQUEST_BYTES);
+        assert!(is_exec_ioctl(ioc(RW, DRM, NR_EXEC, full)));
+        // A struct that grew a field is still this ioctl, and the direction
+        // is advisory, as the dispatch treats it.
+        assert!(is_exec_ioctl(ioc(RW, DRM, NR_EXEC, full + 8)));
+        assert!(is_exec_ioctl(ioc(0, DRM, NR_EXEC, full)));
+        // One byte short of what the pre-wait parses: left to the sync arm.
+        assert!(!is_exec_ioctl(ioc(RW, DRM, NR_EXEC, full - 1)));
+        assert!(!is_exec_ioctl(ioc(RW, DRM, NR_EXEC, 0)));
+        // Its neighbours, and another subsystem's ioctl of the same NR.
+        assert!(!is_exec_ioctl(ioc(RW, DRM, NR_VM_BIND, full)));
+        assert!(!is_exec_ioctl(ioc(RW, DRM, NR_GEM_NEW, full)));
+        assert!(
+            !is_exec_ioctl(ioc(RW, 0x65, NR_EXEC, full)),
+            "the DRM type byte is part of finding it"
+        );
     }
 
     /// The four ioctls that cannot be served right with the RM cold, and only
