@@ -15,7 +15,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::*;
 
@@ -134,12 +134,25 @@ struct Dying {
     pids: Vec<KoID>,
     /// When they were, in milliseconds of `timer_now`.
     since_ms: u64,
+    /// When the machine last got memory back while they were leaving: the
+    /// kill itself, then every [`PROGRESS_STEP`] of RAM given back. The
+    /// grace counts from here (see [`still_dying_at`]).
+    progress_ms: u64,
+    /// The least RAM in use seen since the kill, in bytes; `None` when the
+    /// kill was recorded without a figure (the host tests).
+    ram_low: Option<usize>,
+    /// For a kill made for the kernel heap, the heap's room when it was made
+    /// (see [`heap_kill_helped`]); `None` for a kill made for RAM.
+    heap_room_at_kill: Option<usize>,
 }
 
 impl Dying {
     const NONE: Dying = Dying {
         pids: Vec::new(),
         since_ms: 0,
+        progress_ms: 0,
+        ram_low: None,
+        heap_room_at_kill: None,
     };
 }
 
@@ -163,16 +176,36 @@ pub fn is_oom_victim(pid: KoID) -> bool {
 /// [`select_and_kill`]).
 pub const OOM_VICTIM_GRACE_MS: u64 = 2000;
 
+/// The longest a kill is waited for while its victims keep giving memory
+/// back: a victim tearing down tens of gigabytes takes longer than
+/// [`OOM_VICTIM_GRACE_MS`], and it is not stuck while RAM keeps coming back.
+pub const OOM_VICTIM_MAX_MS: u64 = 30_000;
+
+/// RAM given back that counts as a victim's teardown moving: a megabyte, so
+/// that the noise of other processes does not keep a stuck victim waited for.
+pub const PROGRESS_STEP: usize = 1 << 20;
+
 fn now_ms() -> u64 {
     kernel_hal::timer::timer_now().as_millis() as u64
 }
 
 /// Record `pids` (the victim and its group) as on their way out, as of
 /// `now_ms`, in place of whoever the last kill took.
+#[cfg(test)]
 fn mark_dying(pids: Vec<KoID>, now_ms: u64) {
+    mark_dying_at(pids, now_ms, None, None);
+}
+
+/// Record a kill, with the RAM in use at it (the start of the
+/// progress [`still_dying_at`] watches) and, for a kill made for the
+/// kernel heap, the heap's room then.
+fn mark_dying_at(pids: Vec<KoID>, now_ms: u64, ram_used: Option<usize>, heap_room: Option<usize>) {
     let old = {
         let mut dying = DYING.lock();
         dying.since_ms = now_ms;
+        dying.progress_ms = now_ms;
+        dying.ram_low = ram_used;
+        dying.heap_room_at_kill = heap_room;
         core::mem::replace(&mut dying.pids, pids)
     };
     // Freed outside the lock.
@@ -209,11 +242,43 @@ fn dying_pids() -> Vec<KoID> {
 /// clears is a killer that kills once per boot. And for at most
 /// [`OOM_VICTIM_GRACE_MS`]: a member that is not gone by then is stuck, and
 /// waiting longer is a killer that kills once per boot too.
+#[cfg(test)]
 fn still_dying(present: impl IntoIterator<Item = KoID>, now_ms: u64) -> bool {
-    let dying = DYING.lock();
-    !dying.pids.is_empty()
-        && now_ms.saturating_sub(dying.since_ms) < OOM_VICTIM_GRACE_MS
-        && present.into_iter().any(|pid| dying.pids.contains(&pid))
+    still_dying_at(present, now_ms, None)
+}
+
+/// [`still_dying`], told how much RAM is in use now.
+///
+/// The grace counts from the last time the machine got memory back, not
+/// from the kill: a victim whose teardown keeps giving RAM back is leaving,
+/// not stuck. On real hardware ollama, then Xwayland and labwc, then etcher,
+/// then the portal, gvfsd and the terminal were killed one after the other,
+/// almost exactly [`OOM_VICTIM_GRACE_MS`] apart: each time the killer
+/// stopped waiting for a victim that was still tearing down and took the
+/// next. Still bounded by [`OOM_VICTIM_MAX_MS`] from the kill.
+fn still_dying_at(
+    present: impl IntoIterator<Item = KoID>,
+    now_ms: u64,
+    ram_used: Option<usize>,
+) -> bool {
+    let mut dying = DYING.lock();
+    if dying.pids.is_empty() || !present.into_iter().any(|pid| dying.pids.contains(&pid)) {
+        return false;
+    }
+    if let (Some(now), Some(low)) = (ram_used, dying.ram_low) {
+        if now.saturating_add(PROGRESS_STEP) <= low {
+            dying.ram_low = Some(now);
+            dying.progress_ms = now_ms;
+        }
+    }
+    grace_left(dying.since_ms, dying.progress_ms, now_ms)
+}
+
+/// Whether a kill made at `since_ms`, whose victims last gave memory back
+/// at `progress_ms`, is still waited for at `now_ms`. Pure.
+pub fn grace_left(since_ms: u64, progress_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(progress_ms.max(since_ms)) < OOM_VICTIM_GRACE_MS
+        && now_ms.saturating_sub(since_ms) < OOM_VICTIM_MAX_MS
 }
 
 /// Pick the worst process and kill it. Answers whom, or `None` when there was
@@ -222,24 +287,98 @@ fn still_dying(present: impl IntoIterator<Item = KoID>, now_ms: u64) -> bool {
 /// `reason` goes in the report, which is the whole point of having one: an OOM
 /// kill that leaves no line is a process that "just vanished".
 pub fn kill_worst(reason: &str) -> Option<Victim> {
-    match locked_kill(reason)? {
+    kill_worst_for(reason, Need::Ram)
+}
+
+/// [`kill_worst`] for the kernel heap: held back while kills are not
+/// giving the heap any room (see [`heap_kill_helped`]).
+pub fn kill_worst_for_heap(reason: &str) -> Option<Victim> {
+    kill_worst_for(reason, Need::Heap)
+}
+
+fn kill_worst_for(reason: &str, need: Need) -> Option<Victim> {
+    match locked_kill(reason, need)? {
         Kill::Killed(victim) => Some(victim),
         Kill::StillDying | Kill::Nobody => None,
     }
 }
 
+/// What a kill is for: the memory a fault or the reclaim worker could not
+/// find, or room in the kernel heap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Need {
+    Ram,
+    Heap,
+}
+
 /// [`select_and_kill`] under [`OOM_LOCK`], or `None` when another CPU is
 /// already choosing: what it frees is what this caller wanted.
-fn locked_kill(reason: &str) -> Option<Kill> {
+fn locked_kill(reason: &str, need: Need) -> Option<Kill> {
     if OOM_LOCK
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         return None;
     }
-    let outcome = select_and_kill(reason);
+    let outcome = select_and_kill(reason, need);
     OOM_LOCK.store(false, Ordering::Release);
     Some(outcome)
+}
+
+/// The least room a kill made for the kernel heap must have given it, once
+/// its victims are gone, for the next one to be worth making.
+pub const HEAP_KILL_MIN_GAIN: usize = 8 << 20;
+
+/// How long kills for the kernel heap are held back once one gave it no
+/// room: what fills the heap is not a process the killer can take (the
+/// kernel's own memory, a leak), and every further kill is a program lost
+/// for nothing. `mmap` and `fork` fail with `ENOMEM` meanwhile, as Linux
+/// fails them when its slab is gone; a fault for RAM still kills.
+pub const HEAP_FUTILE_MS: u64 = 60_000;
+
+/// Until when (milliseconds of `timer_now`) kills for the heap are held back.
+static HEAP_FUTILE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a kill made for the kernel heap, with `before` bytes of room
+/// then, gave it room: `after` is the room once its victims are gone.
+/// Pure.
+pub fn heap_kill_helped(before: usize, after: usize) -> bool {
+    after >= before.saturating_add(HEAP_KILL_MIN_GAIN)
+}
+
+/// The kernel heap's room: what it can reach (`kmem::admit_heap`'s figure)
+/// less what it uses. `None` when the heap's size is unknown.
+fn heap_room() -> Option<usize> {
+    let (used, total) = kernel_hal::mem::kernel_heap_usage_approx();
+    if total == 0 {
+        return None;
+    }
+    let reach = kernel_hal::mem::kernel_heap_limit().max(total);
+    Some(reach.saturating_sub(used))
+}
+
+/// Whether kills for the heap are held back at `now_ms`, judging the last
+/// one (whose victims are gone) if it was made for the heap.
+fn heap_kills_futile(now_ms: u64) -> bool {
+    if now_ms < HEAP_FUTILE_UNTIL_MS.load(Ordering::Relaxed) {
+        return true;
+    }
+    let before = DYING.lock().heap_room_at_kill.take();
+    let (Some(before), Some(after)) = (before, heap_room()) else {
+        return false;
+    };
+    if heap_kill_helped(before, after) {
+        return false;
+    }
+    HEAP_FUTILE_UNTIL_MS.store(now_ms + HEAP_FUTILE_MS, Ordering::Relaxed);
+    zcore_drivers::klog_warn!(
+        "[oom] kernel heap: the last kill gave it {} KiB of room ({} KiB now): what \
+         fills it is not a process; no more kills for it for {} s, mmap/fork get ENOMEM",
+        after.saturating_sub(before) / 1024,
+        after / 1024,
+        HEAP_FUTILE_MS / 1000,
+    );
+    true
 }
 
 /// What one go of the OOM killer did.
@@ -286,7 +425,7 @@ pub fn pagefault_out_of_memory(attempt: u32) -> FaultOom {
     if attempt >= FAULT_OOM_RETRIES {
         return FaultOom::GiveUp;
     }
-    match locked_kill("page fault: out of memory") {
+    match locked_kill("page fault: out of memory", Need::Ram) {
         Some(outcome) => fault_oom_after(outcome),
         None => FaultOom::Retry,
     }
@@ -314,7 +453,7 @@ pub fn heap_out_of_memory(attempt: u32) -> FaultOom {
     if attempt >= HEAP_OOM_RETRIES {
         return FaultOom::GiveUp;
     }
-    match locked_kill("kernel heap into its reserve") {
+    match locked_kill("kernel heap into its reserve", Need::Heap) {
         Some(outcome) => fault_oom_after(outcome),
         None => FaultOom::Retry,
     }
@@ -340,11 +479,16 @@ pub fn held_bytes(page_bytes: u64, page_table_bytes: u64, kmem: u64, mappings: u
         .saturating_add(mappings.saturating_mul(MAPPING_HEAP_BYTES))
 }
 
-fn select_and_kill(reason: &str) -> Kill {
+fn select_and_kill(reason: &str, need: Need) -> Kill {
     let now = now_ms();
+    let (ram_used, ram_total) = kernel_hal::mem::memory_usage();
+    let ram_used = (ram_total != 0).then_some(ram_used);
     let mut live = census();
-    if still_dying(live.iter().map(|p| p.id()), now) {
+    if still_dying_at(live.iter().map(|p| p.id()), now, ram_used) {
         return Kill::StillDying;
+    }
+    if need == Need::Heap && heap_kills_futile(now) {
+        return Kill::Nobody;
     }
     // A process signalled by the last kill and still here past its grace
     // (the victim or any of its group) is not picked again: it was
@@ -435,7 +579,16 @@ fn select_and_kill(reason: &str) -> Kill {
     // Marked before any signal goes, and all of them: from the first
     // `SIGKILL` on, a fault of any of them is a fault of a process that is
     // dying, and the next kill waits until the last of them has left.
-    mark_dying(signalled_by_kill(victim.pid, &job), now);
+    let heap_room = match need {
+        Need::Heap => heap_room(),
+        Need::Ram => None,
+    };
+    mark_dying_at(
+        signalled_by_kill(victim.pid, &job),
+        now,
+        ram_used,
+        heap_room,
+    );
     // Best effort: a process that has exited between the census and here is
     // one whose memory is already coming back, which is what was wanted.
     let _ = send_signal_to_process(victim.pid as usize, LinuxSignal::SIGKILL);

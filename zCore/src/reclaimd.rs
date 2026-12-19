@@ -288,7 +288,7 @@ pub fn start() {
             // Then, once the heap has room again, the reserve goes back where
             // the next OOM can find it.
             if crate::oom::take_kill_request() && (freed == 0 || short) {
-                match linux_object::process::kill_worst("kernel heap exhausted") {
+                match linux_object::process::kill_worst_for_heap("kernel heap exhausted") {
                     Some(_) => {}
                     None => log::warn!(
                         "[oom] kernel heap exhausted: no process to kill (or the last \
@@ -307,7 +307,7 @@ pub fn start() {
                     heap_reach >> 20,
                     heap_headroom(heap_reach) >> 20,
                 );
-                linux_object::process::kill_worst("kernel heap short");
+                linux_object::process::kill_worst_for_heap("kernel heap short");
             }
             period = if short || crate::oom::kill_pending() {
                 SHORT_PERIOD_MS
