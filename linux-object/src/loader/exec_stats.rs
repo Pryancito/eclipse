@@ -119,7 +119,8 @@ pub enum Fallback {
     NoCache,
     /// Not a 64-bit little-endian ELF: a 32-bit program, a `#!` script.
     NotElf64,
-    /// No `PT_INTERP`: a static program.
+    /// A static program whose section table this does not read, or with
+    /// more relocations than it copies.
     Static,
     /// Its headers lie past the first 256 KiB, or past its end.
     Headers,

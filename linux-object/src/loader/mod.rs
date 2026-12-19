@@ -580,7 +580,17 @@ impl LinuxElfLoader {
         path: String,
     ) -> LxResult<Loaded> {
         let view = KernelView::of(vmo)?;
-        self.load_impl(vmar, view.bytes(), args, envs, path, 0, Some(vmo), None)
+        self.load_impl(
+            vmar,
+            view.bytes(),
+            args,
+            envs,
+            path,
+            0,
+            Some(vmo),
+            None,
+            None,
+        )
     }
 
     /// [`Self::load`] of the image `execve` took: from the page cache, only
@@ -604,6 +614,7 @@ impl LinuxElfLoader {
                 0,
                 Some(&image.vmo),
                 Some(image.len),
+                head.relocs(),
             ),
             None => self.load(vmar, &image.vmo, args, envs, path),
         }
@@ -654,6 +665,7 @@ impl LinuxElfLoader {
         recursion: u8,
         image: Option<&Arc<VmObject>>,
         file_len: Option<usize>,
+        relocs: Option<&[u8]>,
     ) -> LxResult<Loaded> {
         debug!(
             "elf: load_impl recursion={} len={:#x} path={:?}",
@@ -749,6 +761,7 @@ impl LinuxElfLoader {
                 interp_path,
                 recursion + 1,
                 Some(&interp_vmo),
+                None,
                 None,
             );
         }
@@ -1089,7 +1102,7 @@ impl LinuxElfLoader {
         let base = image_vmar.addr();
         let segments_from = exec_stats::now();
         let _vmo = match image {
-            Some(img) => image_vmar.load_from_elf_image(&elf, img),
+            Some(img) => image_vmar.load_from_elf_image_ext(&elf, img, file_len.is_some()),
             None => image_vmar.load_from_elf(&elf),
         }
         .inspect_err(|&e| {
@@ -1116,7 +1129,21 @@ impl LinuxElfLoader {
             image_vmar.write_memory(base + offset as usize, &self.syscall_entry.to_ne_bytes())?;
         }
 
-        match elf.relocate(image_vmar, vmar) {
+        // From the page cache, `elf` is the headers alone, and the sections
+        // to relocate from are an ELF of their own (`Head::relocs`).
+        let reloc_elf = match relocs {
+            Some(bytes) => Some(
+                parse_checked_elf_in(bytes, file_len.unwrap_or(0).max(bytes.len())).inspect_err(
+                    |&e| error!("elf: cannot parse the relocations of {:?}: {:?}", path, e),
+                )?,
+            ),
+            None => None,
+        };
+        match reloc_elf
+            .as_ref()
+            .unwrap_or(&elf)
+            .relocate(image_vmar, vmar)
+        {
             Ok(()) => info!("elf relocate passed !"),
             Err(error) => {
                 // Segments stay mapped under `image_vmar.addr()`; do not clobber `base` with the
