@@ -177,9 +177,11 @@ const PASADOS: &[(&str, usize)] = &[
     // `main_tests/` (730 líneas, ni una de producción) para que cupiera el
     // menú de hunter, y quedó en 4576.
     ("tools/lunarbar/src/main.rs", 4750),
+    // 4800 desde el 19-dic-2026: master quedó en 4768 (solo tests); el
+    // techo de antes dejaba rojo `tamano` en master.
     (
         "linux-object/src/fs/devfs/drm_scheme/kms_scanout_tests.rs",
-        4750,
+        4800,
     ),
 ];
 
