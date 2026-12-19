@@ -6211,14 +6211,6 @@ fn arm_coalesced_drm_timer(pending: PendingDrmTimer) {
     arm_coalesced_drm_timer_locked();
 }
 
-/// The pid whose page-flip completion is (or was last) in flight. Flip events
-/// belong to the compositor that submitted the flip -- in Linux they are
-/// per-drm_file and survive DROP_MASTER; only closing the file destroys them.
-/// This tag lets `cancel_events_for_exit` cancel them when THAT process dies
-/// (the freed-user_data hazard) without letting any other client's
-/// DROP_MASTER/exit swallow a live compositor's completion.
-static LAST_FLIP_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
 fn schedule_flip_event(crtc_id: u32, user_data: u64, file: &Arc<DrmFileState>) {
     schedule_flip_completion(crtc_id, user_data, file, true, None);
 }
@@ -6242,7 +6234,6 @@ fn schedule_flip_completion(
     // flush seeing an empty queue yet FLIP_EVENT_PENDING = true -> EBUSY ->
     // wlroots tears down the output on the very first few frames (real hardware,
     // where multi-core interleaving makes the race non-negligible).
-    LAST_FLIP_PID.store(current_pid(), Ordering::Relaxed);
     hw_vblank::note_flip();
     {
         let mut q = PENDING_DRM_TIMERS.lock();
@@ -6505,25 +6496,36 @@ fn cancel_pending_timers_where(doomed: impl Fn(&PendingDrmTimer) -> bool) {
     }
 }
 
-/// Cancel pending flip/vblank completions IF `pid` is the process whose flip
-/// is in flight. Called from `release_process` (process exit): a dead
-/// compositor must not leave a timer that later feeds a reader with a stale
-/// `user_data`, but an unrelated DRM client's exit must never swallow a live
-/// compositor's completion.
+/// Cancel every pending flip, vblank and sequence completion `pid` queued.
+/// Called from `release_process` (process exit): a dead client must not
+/// leave a timer that later feeds a reader a stale `user_data` (its fd may
+/// live on in another process through a shared reference).
+///
+/// The selection is per job ([`PendingDrmTimer::pid`]), never a single
+/// global "last flipper" pid: that used to gate the whole cancellation, so
+/// a process whose `WAIT_VBLANK` / `CRTC_QUEUE_SEQUENCE` was queued while
+/// another process flipped left its events behind when it exited.
 ///
 /// Only the jobs `pid` queued go, through the path a file's close takes
-/// (out-fences signaled, the flip count given back one by one). This used
-/// to clear the whole queue: every other file's `WAIT_VBLANK` and
-/// `CRTC_QUEUE_SEQUENCE` events gone unsent, another client's flip
-/// out-fence never signaled, and the in-flight count forced to zero under
-/// a flip still being delivered.
+/// (out-fences signaled, the flip count given back one by one): every
+/// other process's events, flips and out-fences stay queued.
 pub fn cancel_events_for_exit(pid: u64) {
-    if pid != 0 && LAST_FLIP_PID.load(Ordering::Relaxed) == pid {
+    if pid == 0 {
+        return;
+    }
+    let owned = core::cell::Cell::new(0usize);
+    cancel_pending_timers_where(|job| {
+        let mine = job.pid() == pid;
+        owned.set(owned.get() + mine as usize);
+        mine
+    });
+    let owned = owned.get();
+    if owned > 0 {
         kernel_hal::klog_info!(
-            "[drm] pid={} exited with its flip completion pending -- cancelling its events",
-            pid
+            "[drm] pid={} exited with {} DRM completion(s) pending -- cancelled",
+            pid,
+            owned
         );
-        cancel_pending_timers_where(|job| job.pid() == pid);
     }
 }
 
@@ -8581,11 +8583,11 @@ mod prime_import_chain_tests;
 #[cfg(test)]
 mod prime_import_card_tests;
 
+#[cfg(test)]
+mod atomic_transaction_tests;
 /// Turning a screen off, and a commit that fails leaving nothing behind.
 #[cfg(test)]
 mod blanking_and_atomic_rollback_tests;
-#[cfg(test)]
-mod atomic_transaction_tests;
 
 #[cfg(test)]
 mod cursor_invalidate_tests;
