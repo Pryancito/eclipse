@@ -105,10 +105,28 @@ fn a_dumb_buffer_framebuffer_takes_no_gem_reference() {
     let _serialised = super::test_globals::lock();
     let low = 4242; // below DRIVER_HANDLE_BASE: a CREATE_DUMB handle
     assert!(gem_mmap::lookup(low).is_none());
-    fb_take_gem_ref(low);
-    assert!(
-        gem_mmap::lookup(low).is_none(),
-        "a dumb handle must never appear in the nouveau table",
+    assert_eq!(
+        gem_mmap::lookup_for_and_add_ref(low, CLIENT, super::KMS_FB_HOLDER),
+        None,
+        "dumb handles are backed by their VMO Arc, not the nouveau table",
     );
-    fb_drop_gem_ref(low); // and dropping one that was never taken is safe
+    assert!(gem_mmap::lookup(low).is_none());
+}
+
+
+/// A failed ADDFB2 must give back the GEM reference it acquired before
+/// validating the dimensions, rather than pinning an unusable object forever.
+#[test]
+fn rejected_framebuffer_releases_its_temporary_gem_reference() {
+    let _serialised = super::test_globals::lock();
+    let handle = gem_mmap::DRIVER_HANDLE_BASE + 0x84;
+    gem_new(handle, CLIENT);
+
+    assert!(create_fb(handle, 128, 128, 512).is_none());
+    assert_eq!(
+        gem_mmap::ref_count(handle),
+        Some(1),
+        "only the creator's reference should remain after ADDFB2 rejects the size",
+    );
+    assert_eq!(gem_mmap::dec_ref(handle, CLIENT), DecRef::Freed);
 }
