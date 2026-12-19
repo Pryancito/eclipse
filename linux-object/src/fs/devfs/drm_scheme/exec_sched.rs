@@ -82,6 +82,9 @@ struct Job {
     /// [`JobState`], shared with [`Entity::active_state`] while the job
     /// runs, so [`release_pid`] can cancel it before it is sent.
     state: Arc<AtomicU8>,
+    /// Its place on the channel ([`Entity::next_seq`]), taken when the
+    /// ioctl decided to queue it, before the job was built.
+    seq: u64,
 }
 
 /// Where a job is, for [`release_pid`] and [`run`] to agree on which of
@@ -140,10 +143,193 @@ struct Entity {
     active_fence: Option<u32>,
     /// That job's [`Job::state`].
     active_state: Option<Arc<AtomicU8>>,
+    /// In [`Job::seq`] order.
     jobs: VecDeque<Job>,
+    /// The places taken by ioctls that decided to queue a job and are still
+    /// building it ([`Reservation`]): a job behind one of them waits for it,
+    /// whichever is pushed first.
+    pending: Vec<u64>,
+    /// The next place on the channel.
+    next_seq: u64,
+    /// `EXEC`s sent straight from the ioctl ([`ExecPath::Now`]) that have
+    /// not reached the driver yet ([`NowTicket`]). Taken only on an idle
+    /// channel, so every job queued while one is out was decided after it,
+    /// and waits for it before it is sent ([`wait_for_now_sends`]).
+    now_inflight: usize,
+    /// Whether [`entity_task`] runs for it.
+    task_running: bool,
     driver: Arc<dyn DrmScheme>,
     /// Held while jobs are queued: the file closes behind them.
     _file: Arc<drm::DrmFileState>,
+}
+
+impl Entity {
+    fn new(driver: Arc<dyn DrmScheme>, file: Arc<drm::DrmFileState>) -> Entity {
+        Entity {
+            active_pid: None,
+            active_fence: None,
+            active_state: None,
+            jobs: VecDeque::new(),
+            pending: Vec::new(),
+            next_seq: 0,
+            now_inflight: 0,
+            task_running: false,
+            driver,
+            _file: file,
+        }
+    }
+
+    /// Nothing on the channel: no job queued, running, being built or being
+    /// sent from an ioctl. Only then may an `EXEC` skip the queue.
+    fn idle(&self) -> bool {
+        self.jobs.is_empty()
+            && self.active_pid.is_none()
+            && self.pending.is_empty()
+            && self.now_inflight == 0
+    }
+
+    /// Whether nothing keeps the entry: idle, and no task of its own.
+    fn unused(&self) -> bool {
+        self.idle() && !self.task_running
+    }
+
+    fn take_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    /// Put `job` at its place. Returns whether a task has to be spawned.
+    fn insert(&mut self, job: Job) -> bool {
+        let at = self.jobs.partition_point(|j| j.seq < job.seq);
+        self.jobs.insert(at, job);
+        MAX_DEPTH.fetch_max(self.jobs.len() as u64, Ordering::Relaxed);
+        let spawn = !self.task_running;
+        self.task_running = true;
+        spawn
+    }
+}
+
+/// What an `EXEC` on a served card does, decided in ONE take of
+/// [`ENTITIES`] for its (DRM file, channel) ([`decide`]). The look at the
+/// channel and the choice used to be two: an `EXEC` that found the channel
+/// empty and went straight to the driver could overtake one that had found
+/// it empty a moment earlier and was about to queue -- two threads of a
+/// process, or two processes sharing the file after a `fork()`.
+enum Decision {
+    /// Straight to the driver, holding the channel's ticket until it is
+    /// there.
+    Now(NowTicket),
+    /// Queued, at the place this holds until the job is pushed.
+    Queue(Reservation),
+}
+
+/// [`Decision::Now`]'s hold on the channel: dropped once the `EXEC` went
+/// through the driver (or failed), which lets the jobs queued behind it go.
+#[derive(Debug)]
+pub struct NowTicket {
+    key: (usize, u32),
+}
+
+impl Drop for NowTicket {
+    fn drop(&mut self) {
+        let mut entities = ENTITIES.lock();
+        if let Some(e) = entities.get_mut(&self.key) {
+            e.now_inflight = e.now_inflight.saturating_sub(1);
+            if e.unused() {
+                entities.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// [`Decision::Queue`]'s place on the channel, until the job is pushed;
+/// given back if the ioctl refuses the job instead, so that nothing behind
+/// it waits for a job that never comes.
+struct Reservation {
+    key: (usize, u32),
+    seq: u64,
+    pushed: bool,
+}
+
+impl Reservation {
+    /// The job takes the place. Spawns the entity's task if none runs.
+    fn push(mut self, mut job: Job) {
+        job.seq = self.seq;
+        let spawn = {
+            let mut entities = ENTITIES.lock();
+            let e = entities
+                .get_mut(&self.key)
+                .expect("a reservation keeps its entity");
+            e.pending.retain(|&s| s != self.seq);
+            IN_QUEUE.fetch_add(1, Ordering::Relaxed);
+            e.insert(job)
+        };
+        self.pushed = true;
+        QUEUED.fetch_add(1, Ordering::Relaxed);
+        if spawn {
+            kernel_hal::thread::spawn(entity_task(self.key));
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.pushed {
+            return;
+        }
+        let mut entities = ENTITIES.lock();
+        if let Some(e) = entities.get_mut(&self.key) {
+            e.pending.retain(|&s| s != self.seq);
+            if e.unused() {
+                entities.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// [`Decision`] for an `EXEC` on channel `key`, `now_ok` when nothing it
+/// waits for is left for the CPU. Straight to the driver only on an idle
+/// channel ([`Entity::idle`]); anything else queues behind what is there.
+fn decide(
+    key: (usize, u32),
+    now_ok: bool,
+    driver: &Arc<dyn DrmScheme>,
+    file: &Arc<drm::DrmFileState>,
+) -> Decision {
+    let mut entities = ENTITIES.lock();
+    let e = entities
+        .entry(key)
+        .or_insert_with(|| Entity::new(driver.clone(), file.clone()));
+    if now_ok && e.idle() {
+        e.now_inflight += 1;
+        Decision::Now(NowTicket { key })
+    } else {
+        let seq = e.take_seq();
+        e.pending.push(seq);
+        Decision::Queue(Reservation {
+            key,
+            seq,
+            pushed: false,
+        })
+    }
+}
+
+/// Wait, before job of channel `key` is sent, for the `EXEC`s that went
+/// straight from the ioctl ahead of it to reach the driver: they were
+/// decided first ([`Entity::now_inflight`]). Returns `false` if the job's
+/// process exits meanwhile.
+async fn wait_for_now_sends(key: (usize, u32), job: &Job) -> bool {
+    loop {
+        if job.cancelled() {
+            return false;
+        }
+        let out = ENTITIES.lock().get(&key).map_or(0, |e| e.now_inflight);
+        if out == 0 {
+            return true;
+        }
+        kernel_hal::thread::yield_now().await;
+    }
 }
 
 /// The entities with work, by (DRM file, channel). One is here from its
@@ -273,7 +459,7 @@ fn fail(job: &Job, why: core::fmt::Arguments) {
 }
 
 /// Run one job: wait for its dependencies, then send it.
-async fn run(driver: &Arc<dyn DrmScheme>, job: &Job) {
+async fn run(key: (usize, u32), driver: &Arc<dyn DrmScheme>, job: &Job) {
     let start = now_us();
     let deadline = start + JOB_WAIT_US;
     let (handles, points) = (&job.waits.0, &job.waits.1);
@@ -333,6 +519,12 @@ async fn run(driver: &Arc<dyn DrmScheme>, job: &Job) {
             }
         }
     }
+    // The EXECs that went straight to the driver before this job was
+    // queued go first: they were decided first.
+    if !wait_for_now_sends(key, job).await {
+        fail(job, format_args!("its process exited first"));
+        return;
+    }
     // The last word on it: once claimed, the job is the driver's, as an
     // `EXEC` the ioctl sent is; a job whose process exited first is never
     // sent (its context is gone, and the pid may be someone else's soon).
@@ -353,24 +545,51 @@ async fn run(driver: &Arc<dyn DrmScheme>, job: &Job) {
 
 /// The next job of entity `key`, now its running one ([`Entity::active_pid`]),
 /// or `None` once the queue is empty (the entity is then gone).
+#[cfg(test)]
 fn take_next(key: (usize, u32)) -> Option<(Job, Arc<dyn DrmScheme>)> {
+    match next_of(key) {
+        Next::Job(job, driver) => Some((job, driver)),
+        Next::Blocked | Next::Done => None,
+    }
+}
+
+/// What entity `key`'s task finds.
+enum Next {
+    /// Its next job, now its running one.
+    Job(Job, Arc<dyn DrmScheme>),
+    /// A job is queued, but a place ahead of it is still being built
+    /// ([`Entity::pending`]): wait for that one.
+    Blocked,
+    /// Nothing queued: the task ends (an `EXEC` queued later starts one).
+    Done,
+}
+
+fn next_of(key: (usize, u32)) -> Next {
     let mut entities = ENTITIES.lock();
-    let entity = entities.get_mut(&key)?;
+    let Some(entity) = entities.get_mut(&key) else {
+        return Next::Done;
+    };
     entity.active_pid = None;
     entity.active_fence = None;
     entity.active_state = None;
-    match entity.jobs.pop_front() {
-        Some(job) => {
+    let first_pending = entity.pending.iter().copied().min();
+    match entity.jobs.front() {
+        Some(front) if first_pending.is_some_and(|p| p < front.seq) => Next::Blocked,
+        Some(_) => {
+            let job = entity.jobs.pop_front().expect("a front");
             // Under the same lock as the pop: a `drain_pid` (or an export,
             // `job_fences_of`) never sees the job in neither place.
             entity.active_pid = Some(job.pid);
             entity.active_fence = job.fence;
             entity.active_state = Some(job.state.clone());
-            Some((job, entity.driver.clone()))
+            Next::Job(job, entity.driver.clone())
         }
         None => {
-            entities.remove(&key);
-            None
+            entity.task_running = false;
+            if entity.unused() {
+                entities.remove(&key);
+            }
+            Next::Done
         }
     }
 }
@@ -378,10 +597,17 @@ fn take_next(key: (usize, u32)) -> Option<(Job, Arc<dyn DrmScheme>)> {
 /// The task of entity `key`: its jobs in order, until the queue is empty.
 async fn entity_task(key: (usize, u32)) {
     loop {
-        let Some((job, driver)) = take_next(key) else {
-            return;
+        let (job, driver) = match next_of(key) {
+            Next::Job(job, driver) => (job, driver),
+            Next::Blocked => {
+                // The place ahead is being built in an ioctl, with no wait
+                // in it: a moment.
+                kernel_hal::thread::yield_now().await;
+                continue;
+            }
+            Next::Done => return,
         };
-        run(&driver, &job).await;
+        run(key, &driver, &job).await;
         finish_active(key);
         IN_QUEUE.fetch_sub(1, Ordering::Relaxed);
         // The job's fence goes with the job: once the driver attached its
@@ -603,13 +829,16 @@ pub async fn drain_current() {
 }
 
 /// Where [`DrmDev::exec_queue`] sends an `EXEC`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ExecPath {
     /// Queued: the ioctl answers 0.
     Queued,
     /// To the driver from the ioctl, with nothing to wait for on the CPU
-    /// (asked already: no second trip to the driver).
-    Now,
+    /// (asked already: no second trip to the driver). The ticket is the
+    /// channel's ([`NowTicket`]): hold it until the driver has the `EXEC`,
+    /// so a job queued meanwhile waits for it. `None` for the health probe,
+    /// which pushes nothing.
+    Now(Option<NowTicket>),
     /// To the driver from the ioctl as before this queue, its pre-wait
     /// first ([`DrmDev::exec_wait_sleep`]).
     AsBefore,
@@ -670,25 +899,29 @@ impl DrmDev {
         {
             return None;
         }
-        let behind = ENTITIES.lock().contains_key(&key);
-        if !behind {
-            // Nothing queued on the channel: straight to the driver when
-            // nothing is to wait for on the CPU.
-            if handles.is_empty() || matches!(ready(&handles, &points, false), Some(Ok(_))) {
-                return Some(ExecPath::Now);
-            }
-            match driver.exec_cpu_waits_message(&msg, pid) {
-                None => return None,
-                Some((cpu_h, cpu_p)) => {
-                    if cpu_h.is_empty() || matches!(ready(&cpu_h, &cpu_p, false), Some(Ok(_))) {
-                        return Some(ExecPath::Now);
-                    }
-                }
-            }
-        } else if exec.push_count == 0 && exec.waits.is_empty() && exec.sigs.is_empty() {
-            // The channel health probe: pushes nothing, signals nothing.
-            return Some(ExecPath::Now);
+        // The channel health probe pushes nothing and signals nothing: it
+        // holds no place, as it did not before.
+        if exec.push_count == 0 && exec.waits.is_empty() && exec.sigs.is_empty() {
+            return Some(ExecPath::Now(None));
         }
+        // Whether this EXEC has nothing left for the CPU to wait for: asked
+        // (of the driver too) only when the channel looks idle, outside the
+        // lock. The decision itself is taken under it ([`decide`]), and a
+        // channel that stopped being idle meanwhile queues the job.
+        let looks_idle = ENTITIES.lock().get(&key).is_none_or(|e| e.idle());
+        let now_ok = looks_idle
+            && (handles.is_empty()
+                || matches!(ready(&handles, &points, false), Some(Ok(_)))
+                || match driver.exec_cpu_waits_message(&msg, pid) {
+                    None => return None,
+                    Some((cpu_h, cpu_p)) => {
+                        cpu_h.is_empty() || matches!(ready(&cpu_h, &cpu_p, false), Some(Ok(_)))
+                    }
+                });
+        let reservation = match decide(key, now_ok, &driver, &self.file) {
+            Decision::Now(ticket) => return Some(ExecPath::Now(Some(ticket))),
+            Decision::Queue(r) => r,
+        };
         // The job's fence, in the caller's signals now; a job with none
         // gets it as its one signal (`exec_msg::with_one_sig`), so that a
         // buffer wait of another process finds the job (`job_fences_of`).
@@ -726,27 +959,9 @@ impl DrmDev {
             pid,
             queued_us: now_us(),
             state: waiting(),
+            seq: 0,
         };
-        let spawn = {
-            let mut entities = ENTITIES.lock();
-            let spawn = !entities.contains_key(&key);
-            let entity = entities.entry(key).or_insert_with(|| Entity {
-                active_pid: None,
-                active_fence: None,
-                active_state: None,
-                jobs: VecDeque::new(),
-                driver,
-                _file: self.file.clone(),
-            });
-            entity.jobs.push_back(job);
-            MAX_DEPTH.fetch_max(entity.jobs.len() as u64, Ordering::Relaxed);
-            IN_QUEUE.fetch_add(1, Ordering::Relaxed);
-            spawn
-        };
-        QUEUED.fetch_add(1, Ordering::Relaxed);
-        if spawn {
-            kernel_hal::thread::spawn(entity_task(key));
-        }
+        reservation.push(job);
         Some(ExecPath::Queued)
     }
 }
@@ -761,3 +976,6 @@ pub(crate) mod test_queue;
 
 #[cfg(test)]
 mod exit_tests;
+
+#[cfg(test)]
+mod order_tests;

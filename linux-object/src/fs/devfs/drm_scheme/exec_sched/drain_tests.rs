@@ -91,6 +91,7 @@ fn job(pid: u64) -> Job {
         pid,
         queued_us: 0,
         state: waiting(),
+        seq: 0,
     }
 }
 
@@ -105,18 +106,12 @@ fn file(channel: u32) -> (Arc<drm::DrmFileState>, (usize, u32)) {
 fn queue(file: &Arc<drm::DrmFileState>, key: (usize, u32), pid: u64) {
     let mut entities = ENTITIES.lock();
     let driver: Arc<dyn DrmScheme> = Arc::new(Card);
-    entities
+    let e = entities
         .entry(key)
-        .or_insert_with(|| Entity {
-            active_pid: None,
-            active_fence: None,
-            active_state: None,
-            jobs: VecDeque::new(),
-            driver,
-            _file: file.clone(),
-        })
-        .jobs
-        .push_back(job(pid));
+        .or_insert_with(|| Entity::new(driver, file.clone()));
+    let mut j = job(pid);
+    j.seq = e.take_seq();
+    e.insert(j);
     IN_QUEUE.fetch_add(1, Ordering::Relaxed);
 }
 
