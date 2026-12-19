@@ -150,6 +150,8 @@ fn every_reason_has_its_own_console_text() {
         PresentError::NoSuchFb,
         PresentError::NoDisplay,
         PresentError::NoBacking,
+        PresentError::UnsupportedLayout,
+        PresentError::FlushFailed(zcore_drivers::DeviceError::IoError),
     ];
     for (i, a) in all.iter().enumerate() {
         assert!(!a.as_str().is_empty());
@@ -157,4 +159,17 @@ fn every_reason_has_its_own_console_text() {
             assert_ne!(a.as_str(), b.as_str(), "{:?} and {:?} read alike", a, b);
         }
     }
+}
+
+/// Which failed presents still owe the flip its completion. Only the ones
+/// where the flip stands and only this frame's copy was lost; never a missing
+/// framebuffer or a display that refused the frame, because those fail the
+/// ioctl and a completion would report a frame that is not on the screen.
+#[test]
+fn only_a_frame_that_stands_owes_a_completion() {
+    assert!(!PresentError::NoSuchFb.flip_still_completes());
+    assert!(!PresentError::FlushFailed(zcore_drivers::DeviceError::IoError).flip_still_completes());
+    assert!(PresentError::NoDisplay.flip_still_completes());
+    assert!(PresentError::NoBacking.flip_still_completes());
+    assert!(PresentError::UnsupportedLayout.flip_still_completes());
 }

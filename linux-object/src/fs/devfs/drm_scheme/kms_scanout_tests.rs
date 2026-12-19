@@ -4673,3 +4673,6 @@ fn a_dumb_buffer_is_sized_by_the_bpp_asked_for_and_a_zero_is_refused() {
 /// The repair-round cap and the watchdog's black, in a file of their own
 /// because this one is at its size ceiling (`xtask tamano`).
 mod bound_tests;
+
+/// What a present answers when the display refuses its flush.
+mod flush_error_tests;

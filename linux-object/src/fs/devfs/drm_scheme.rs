@@ -2533,18 +2533,40 @@ impl DrmDev {
                 };
                 #[cfg(test)]
                 DIRTY_SPANS_BLITTED.store(if by_box { n } else { 1 }, Ordering::Relaxed);
+                // The first refusal of the display itself, if any: see below.
+                let mut refused = None;
+                let mut note = |r: core::result::Result<(), drm::PresentError>| match r {
+                    Ok(()) => true,
+                    Err(e @ drm::PresentError::FlushFailed(_)) => {
+                        refused.get_or_insert(e);
+                        false
+                    }
+                    Err(_) => false,
+                };
                 let presented = if by_box {
                     // Every box, even if one of them cannot be scanned out: they
                     // are separate pieces of damage and dropping the rest because
                     // the first failed would leave the screen half updated.
                     let mut ok = true;
                     for span in spans.iter().take(n) {
-                        ok &= drm::present_on_region(self.minor, cmd.fb_id, 1, Some(*span));
+                        ok &= note(drm::present_on_checked(
+                            self.minor,
+                            cmd.fb_id,
+                            1,
+                            Some(*span),
+                        ));
                     }
                     ok
                 } else {
-                    drm::present_on_region(self.minor, cmd.fb_id, 1, rect)
+                    note(drm::present_on_checked(self.minor, cmd.fb_id, 1, rect))
                 };
+                // A display that refused the update is not a damage flush that
+                // merely had nothing to copy: the client's pixels are not on
+                // the screen, and `drm_atomic_helper_dirtyfb` hands the
+                // commit's error back in that case. `EIO`, not a quiet 0.
+                if let Some(e) = refused {
+                    present_failed("DIRTYFB", cmd.fb_id, 1, e)?;
+                }
                 if !presented {
                     // Best-effort: a damage flush that can't scan out (e.g. the
                     // fb id is unknown to the software path) is not fatal — the
