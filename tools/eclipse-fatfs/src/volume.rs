@@ -972,6 +972,142 @@ mod tests {
         Volume::open(image, len).unwrap()
     }
 
+    /// The image `mkfs.vfat -F 32` leaves on a volume of `mib` MiB, one
+    /// sector of 512 bytes to the cluster: the boot sector field by
+    /// field, its backup, the FSInfo sector and the two FATs, with the
+    /// root a chain of one cluster. Nothing else is written, which is
+    /// what a fresh volume holds.
+    fn mkfs_vfat_f32(mib: usize) -> Vec<u8> {
+        const BPS: u32 = 512;
+        const RESERVED: u32 = 32;
+        const FATS: u32 = 2;
+        let total_sectors = (mib as u32) * 1024 * 1024 / BPS;
+        // The size of one FAT, resolved by iterating as dosfstools does.
+        let mut sectors_per_fat = 1;
+        loop {
+            let clusters = total_sectors - RESERVED - FATS * sectors_per_fat;
+            let need = ((clusters + 2) * 4).div_ceil(BPS);
+            if need <= sectors_per_fat {
+                break;
+            }
+            sectors_per_fat = need;
+        }
+        let clusters = total_sectors - RESERVED - FATS * sectors_per_fat;
+
+        let mut boot = vec![0u8; BPS as usize];
+        boot[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        boot[3..11].copy_from_slice(b"mkfs.fat");
+        let put16 =
+            |b: &mut [u8], at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 =
+            |b: &mut [u8], at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put16(&mut boot, 11, BPS as u16);
+        boot[13] = 1; // sectors per cluster
+        put16(&mut boot, 14, RESERVED as u16);
+        boot[16] = FATS as u8;
+        put16(&mut boot, 17, 0); // root entries: zero on FAT32
+
+        // dosfstools writes the sector count here whenever it fits in 16
+        // bits -- every volume up to 32 MiB -- although the FAT32
+        // specification has this field zero and the count in the 32 bit
+        // one below.
+        put16(&mut boot, 19, u16::try_from(total_sectors).unwrap_or(0));
+        boot[21] = 0xF8; // media
+        put16(&mut boot, 22, 0); // sectors per FAT 16: zero on FAT32
+        put16(&mut boot, 24, 32); // sectors per track
+        put16(&mut boot, 26, 64); // heads
+        put32(
+            &mut boot,
+            32,
+            if total_sectors > u32::from(u16::MAX) {
+                total_sectors
+            } else {
+                0
+            },
+        );
+        put32(&mut boot, 36, sectors_per_fat);
+        put32(&mut boot, 44, 2); // the root is cluster 2
+        put16(&mut boot, 48, 1); // FSInfo sector
+        put16(&mut boot, 50, 6); // backup boot sector
+        boot[64] = 0x80;
+        boot[66] = 0x29;
+        put32(&mut boot, 67, 0xDEAD_BEEF);
+        boot[71..82].copy_from_slice(b"ECLIPSE    ");
+        boot[82..90].copy_from_slice(b"FAT32   ");
+        put16(&mut boot, 510, 0xAA55);
+
+        let mut info = vec![0u8; BPS as usize];
+        put32(&mut info, 0, 0x4161_5252);
+        put32(&mut info, 484, 0x6141_7272);
+        put32(&mut info, 488, clusters - 1); // free clusters
+        put32(&mut info, 492, 2); // next free
+        put16(&mut info, 510, 0xAA55);
+
+        let mut fat = vec![0u8; (sectors_per_fat * BPS) as usize];
+        put32(&mut fat, 0, 0x0FFF_FFF8);
+        put32(&mut fat, 4, 0x0FFF_FFFF);
+        put32(&mut fat, 8, 0x0FFF_FFFF); // cluster 2: the root, end of chain
+
+        let mut image = vec![0u8; (total_sectors * BPS) as usize];
+        let sector = |n: u32| (n * BPS) as usize;
+        image[sector(0)..sector(1)].copy_from_slice(&boot);
+        image[sector(1)..sector(2)].copy_from_slice(&info);
+        image[sector(6)..sector(7)].copy_from_slice(&boot);
+        image[sector(7)..sector(8)].copy_from_slice(&info);
+        for i in 0..FATS {
+            let at = sector(RESERVED + i * sectors_per_fat);
+            image[at..at + fat.len()].copy_from_slice(&fat);
+        }
+        image
+    }
+
+    /// A FAT32 volume of 24 MiB mounts, and what is written on it is read
+    /// back. It is what `mkfs.vfat -F 32` makes of a small volume -- 48352
+    /// clusters, below the 65525 the Microsoft note gives FAT32 -- and
+    /// `mount -t vfat` answered EINVAL to it: the FAT code read the type
+    /// off the cluster count, called it FAT16, and then its FAT16 checks
+    /// failed on a BPB that is FAT32's.
+    #[test]
+    fn una_fat32_pequena_se_monta_y_se_escribe() {
+        let image = mkfs_vfat_f32(24);
+        let len = image.len() as u64;
+        let mut vol = Volume::open(image, len).expect("una FAT32 de 24 MiB se monta");
+
+        // More than one cluster of 512 bytes, so the chain goes through
+        // the FAT, whose entries are four bytes on FAT32 and two on
+        // FAT16: a volume opened as the wrong type writes the wrong ones.
+        let blob: Vec<u8> = (0..5000usize).map(|i| (i * 7 + i / 251) as u8).collect();
+        vol.create("hola.txt", false).unwrap();
+        assert_eq!(vol.write("hola.txt", 0, &blob).unwrap(), blob.len());
+        vol.create("docs", true).unwrap();
+        vol.sync().unwrap();
+        assert_eq!(contents(&mut vol, "hola.txt"), blob);
+
+        // And read back by a mount of its own, off the device alone.
+        let disk = vol.disk.clone();
+        vol.close().unwrap();
+        let device = disk.borrow().blocks().clone();
+        let mut again = Volume::open(device, len).unwrap();
+        assert_eq!(contents(&mut again, "hola.txt"), blob);
+        let mut names: Vec<String> = again
+            .entries("")
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["docs", "hola.txt"]);
+
+        // The cluster count the mount reports is the volume's, and it is
+        // below what FAT32 is specified from.
+        let mut out = [0u8; STATFS_LEN];
+        again.statfs(&mut out).unwrap();
+        let number = |i: usize| u64::from_ne_bytes(out[i * 8..i * 8 + 8].try_into().unwrap());
+        assert_eq!(number(0), 512, "cluster size");
+        assert_eq!(number(1), 48_352, "clusters");
+        assert!(number(1) < 65_525);
+    }
+
     /// Where a FAT16 image keeps its FAT copies and its clusters, read off
     /// its boot sector.
     struct Fat16 {

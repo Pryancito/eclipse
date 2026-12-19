@@ -231,13 +231,19 @@ impl BiosParameterBlock {
     }
 
     fn validate_total_sectors<E: IoError>(&self) -> Result<(), Error<E>> {
-        let is_fat32 = self.is_fat32();
-        if is_fat32 && self.total_sectors_16 != 0 {
-            error!(
-                "Invalid total_sectors_16 value in FAT32 BPB: expected 0 but got {}",
+        if self.is_fat32() && self.total_sectors_16 != 0 {
+            // The Microsoft note has this field zero on FAT32, and
+            // `mkfs.vfat -F 32` writes it anyway whenever the count fits
+            // in 16 bits -- which is every volume up to 32 MiB. Linux
+            // takes whichever of the two is non-zero
+            // (`total_sectors`, as `fat_fill_super` does) and mounts it,
+            // so refusing it here left a FAT32 of 24 MiB unmountable.
+            // What cannot be is the two disagreeing, which is checked
+            // below.
+            warn!(
+                "fs compatibility: total_sectors_16 is {} on a FAT32 volume, where the specification has zero",
                 self.total_sectors_16
             );
-            return Err(Error::CorruptedFileSystem);
         }
         if self.total_sectors_16 == 0 && self.total_sectors_32 == 0 {
             error!("Invalid BPB: total_sectors_16 or total_sectors_32 should be non-zero");
@@ -277,10 +283,28 @@ impl BiosParameterBlock {
     fn validate_total_clusters<E: IoError>(&self) -> Result<(), Error<E>> {
         let is_fat32 = self.is_fat32();
         let total_clusters = self.total_clusters();
-        let fat_type = FatType::from_clusters(total_clusters);
-        if is_fat32 != (fat_type == FatType::Fat32) {
-            error!("Invalid BPB: result of FAT32 determination from total number of clusters and sectors_per_fat_16 field differs");
+        let fat_type = self.fat_type();
+        // What cannot be: a 16 bit FAT with more clusters than 16 bits
+        // name. Linux refuses exactly this one (`total_clusters` over
+        // `max_fat(sb)` in `fat_fill_super`) and nothing else about the
+        // cluster count.
+        if !is_fat32 && total_clusters >= FatType::Fat32.min_clusters() {
+            error!(
+                "Invalid BPB: {} clusters with a non-zero sectors_per_fat_16, which a 16 bit FAT cannot address",
+                total_clusters
+            );
             return Err(Error::CorruptedFileSystem);
+        }
+        // What CAN be, and what this used to refuse: a FAT32 volume
+        // below the 65525 clusters the Microsoft note gives FAT32 as its
+        // minimum. `mkfs.vfat -F 32` makes them, Linux mounts them, and
+        // so does this: the type comes from the BPB, not from here.
+        if is_fat32 && total_clusters < FatType::Fat32.min_clusters() {
+            warn!(
+                "fs compatibility: FAT32 volume with only {} clusters, fewer than the {} FAT32 is specified from; some implementations refuse it",
+                total_clusters,
+                FatType::Fat32.min_clusters()
+            );
         }
         if fat_type == FatType::Fat32 && total_clusters > 0x0FFF_FFFF {
             error!("Invalid BPB: too many clusters {}", total_clusters);
@@ -337,6 +361,29 @@ impl BiosParameterBlock {
         // because it must be non-zero on FAT12/FAT16,
         // this provides a simple way to detect FAT32
         self.sectors_per_fat_16 == 0
+    }
+
+    /// The FAT type this volume is, decided the way Linux's
+    /// `fat_fill_super` decides it: **FAT32 is what the BPB says** --
+    /// `sectors_per_fat_16` zero, which [`is_fat32`](Self::is_fat32)
+    /// reads -- and the number of clusters only tells FAT12 from FAT16.
+    ///
+    /// It is NOT `FatType::from_clusters` alone: a FAT32 volume below
+    /// 65525 clusters is still a FAT32 volume, with 32 bit FAT entries,
+    /// no root directory region and a root that is a cluster chain.
+    /// `mkfs.vfat -F 32` makes one out of any volume it is told to, and
+    /// of a small volume it makes nothing else, so reading its type from
+    /// the cluster count turns, for example, a FAT32 of 24 MiB into a
+    /// FAT16 that then fails every check a FAT16 has.
+    pub(crate) fn fat_type(&self) -> FatType {
+        if self.is_fat32() {
+            FatType::Fat32
+        } else {
+            // Below FAT32: `validate_total_clusters` has refused a
+            // 16 bit FAT that would need more clusters than it can
+            // address, so this is Fat12 or Fat16.
+            FatType::from_clusters(self.total_clusters())
+        }
     }
 
     pub(crate) fn sectors_per_fat(&self) -> u32 {
@@ -828,6 +875,127 @@ mod tests {
 
     fn init() {
         let _ = env_logger::builder().is_test(true).try_init();
+    }
+
+    /// The boot sector `mkfs.vfat -F 32` writes for a volume of
+    /// `total_sectors` sectors of 512 bytes, one sector to the cluster:
+    /// what dosfstools puts there, field by field.
+    fn mkfs_vfat_f32(total_sectors: u32) -> BootSector {
+        const RESERVED: u32 = 32;
+        const FATS: u32 = 2;
+        // The size of one FAT, resolved by iterating as dosfstools does.
+        let mut sectors_per_fat = 1;
+        loop {
+            let clusters = total_sectors - RESERVED - FATS * sectors_per_fat;
+            let need = ((clusters + 2) * 4).div_ceil(512);
+            if need <= sectors_per_fat {
+                break;
+            }
+            sectors_per_fat = need;
+        }
+        let mut boot = BootSector {
+            bootjmp: [0xEB, 0x58, 0x90],
+            oem_name: *b"mkfs.fat",
+            boot_sig: [0x55, 0xAA],
+            ..BootSector::default()
+        };
+        boot.bpb = BiosParameterBlock {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 1,
+            reserved_sectors: RESERVED as u16,
+            fats: FATS as u8,
+            // Zero on FAT32, both of them, whatever the volume holds.
+            root_entries: 0,
+            sectors_per_fat_16: 0,
+            media: 0xF8,
+            // And this one dosfstools writes whenever the count fits in
+            // 16 bits -- every volume up to 32 MiB -- although the
+            // specification has it zero on FAT32.
+            total_sectors_16: u16::try_from(total_sectors).unwrap_or(0),
+            total_sectors_32: if total_sectors > u32::from(u16::MAX) {
+                total_sectors
+            } else {
+                0
+            },
+            sectors_per_fat_32: sectors_per_fat,
+            fs_version: 0,
+            root_dir_first_cluster: 2,
+            fs_info_sector: 1,
+            backup_boot_sector: 6,
+            ..BiosParameterBlock::default()
+        };
+        boot
+    }
+
+    /// A FAT32 volume of 24 MiB -- 48352 clusters, well under the 65525
+    /// the Microsoft note gives FAT32 as its minimum -- is a FAT32 volume
+    /// and opens as one. `mkfs.vfat -F 32` makes exactly this, Linux
+    /// mounts it, and reading the type off the cluster count instead made
+    /// it a FAT16 whose every FAT16 check then failed: that was the
+    /// EINVAL of `mount -t vfat` on a small volume.
+    #[test]
+    fn fat32_pequena_es_fat32() {
+        init();
+
+        let boot = mkfs_vfat_f32(24 * 1024 * 1024 / 512);
+        assert_eq!(boot.bpb.total_clusters(), 48_352);
+        assert!(boot.bpb.total_clusters() < FatType::Fat32.min_clusters());
+        assert_eq!(FatType::from_clusters(boot.bpb.total_clusters()), FatType::Fat16);
+        // What the volume is comes from the BPB, as in Linux.
+        assert_eq!(boot.bpb.fat_type(), FatType::Fat32);
+        boot.validate::<()>(true).expect("una FAT32 de 24 MiB es valida");
+    }
+
+    /// The same, over the sizes `mkfs.vfat -F 32` is given in practice,
+    /// from a floppy to a volume above the 65525 clusters.
+    #[test]
+    fn fat32_de_cualquier_tamano_es_fat32() {
+        init();
+
+        for mib in [2, 4, 8, 16, 24, 32, 33, 40, 64, 128, 512, 1024] {
+            let boot = mkfs_vfat_f32(mib * 1024 * 1024 / 512);
+            assert_eq!(boot.bpb.fat_type(), FatType::Fat32, "{mib} MiB");
+            boot.validate::<()>(true).unwrap_or_else(|e| panic!("{mib} MiB: {e:?}"));
+        }
+    }
+
+    /// The second half of the same EINVAL: `mkfs.vfat -F 32` writes the
+    /// sector count in `total_sectors_16` whenever it fits there, which
+    /// is every volume up to 32 MiB, and the FAT32 specification has that
+    /// field zero. Linux takes whichever of the two is non-zero and
+    /// mounts the volume; refusing it made every FAT32 under 32 MiB
+    /// unmountable on its own, cluster count aside.
+    #[test]
+    fn una_fat32_con_total_sectors_16_se_acepta() {
+        init();
+
+        let boot = mkfs_vfat_f32(24 * 1024 * 1024 / 512);
+        assert_eq!(boot.bpb.total_sectors_16, 49_152, "como lo escribe dosfstools");
+        assert_eq!(boot.bpb.total_sectors_32, 0);
+        assert_eq!(boot.bpb.total_sectors(), 49_152);
+        boot.validate::<()>(true)
+            .expect("total_sectors_16 en FAT32 no es un volumen roto");
+
+        // The two disagreeing is still a broken boot sector.
+        let mut broken = boot;
+        broken.bpb.total_sectors_32 = 49_153;
+        assert!(matches!(broken.validate::<()>(true), Err(Error::CorruptedFileSystem)));
+    }
+
+    /// The other side, which is what Linux does refuse: a 16 bit FAT
+    /// (`sectors_per_fat_16` non-zero) with more clusters than 16 bits
+    /// name.
+    #[test]
+    fn una_fat16_con_demasiados_clusters_se_rechaza() {
+        init();
+
+        let mut boot = mkfs_vfat_f32(512 * 1024 * 1024 / 512);
+        // Say FAT16 on a volume of 1046496 clusters.
+        boot.bpb.sectors_per_fat_16 = boot.bpb.sectors_per_fat_32 as u16;
+        boot.bpb.sectors_per_fat_32 = 0;
+        boot.bpb.root_entries = 512;
+        assert!(boot.bpb.total_clusters() >= FatType::Fat32.min_clusters());
+        assert!(matches!(boot.validate::<()>(true), Err(Error::CorruptedFileSystem)));
     }
 
     #[test]
