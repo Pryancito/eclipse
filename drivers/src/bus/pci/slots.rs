@@ -565,6 +565,58 @@ mod tests {
                 prefetchable: true
             }
         );
+        // The type bits are 2:1 --- 00 anywhere in 32 bits, 10 anywhere in
+        // 64, 01 the pre-2.2 "below 1 MiB" window old devices still report
+        // --- and only 10 is a 64-bit BAR. Bit 3 above them is
+        // prefetchable. Read either in the other's place and a 32-bit BAR
+        // takes its neighbour's register for its own high half, or the
+        // bridge is told it may prefetch a window of registers.
+        assert_eq!(
+            decode_bar(0x2, 0xffff_c000, 0xffff_ffff),
+            Bar::Memory {
+                size: 0x4000,
+                wide: false,
+                prefetchable: false
+            },
+            "type 01 is a 32-bit BAR and the register above it is not its half"
+        );
+        assert_eq!(
+            decode_bar(0x8, 0xffff_c008, 0),
+            Bar::Memory {
+                size: 0x4000,
+                wide: false,
+                prefetchable: true
+            },
+            "prefetchable without being 64-bit"
+        );
+        assert_eq!(
+            decode_bar(0x4, 0xffff_c004, 0xffff_ffff),
+            Bar::Memory {
+                size: 0x4000,
+                wide: true,
+                prefetchable: false
+            },
+            "64-bit without being prefetchable"
+        );
+        // A 64-bit BAR the device will not place above 4 GiB reads back a
+        // zero high half, so its mask is not one clean run of ones: the
+        // size is the lowest bit the device kept, and `!mask + 1` over the
+        // pair comes out nonsense.
+        assert_eq!(
+            decode_bar(0xc, 0xf000_000c, 0),
+            Bar::Memory {
+                size: 0x1000_0000,
+                wide: true,
+                prefetchable: true
+            },
+            "sized from the lowest bit kept, not from !mask + 1"
+        );
+        // A 64-bit BAR that reads back nothing but its own type bits has no
+        // writable address bit at all: it is not implemented. A size of
+        // zero handed to the window allocator is an aperture of nothing at
+        // whatever address came next.
+        assert_eq!(decode_bar(0x4, 0x4, 0), Bar::None);
+        assert_eq!(decode_bar(0xc, 0xc, 0), Bar::None);
         // An I/O BAR, and one that is not there.
         assert_eq!(decode_bar(1, 0xffff_ffe1, 0), Bar::None);
         assert_eq!(decode_bar(0, 0, 0), Bar::None);
