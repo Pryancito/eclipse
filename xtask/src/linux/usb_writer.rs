@@ -163,8 +163,14 @@ mod tests {
             .nth(1)
             .expect("the entry is written here");
         let entry = &entry[..entry.find("\n}\n").expect("the end of the function")];
-        assert!(entry.contains("Exec=/usr/local/bin/eclipse-usb-writer"), "{entry}");
-        assert!(entry.contains("TryExec=/usr/local/bin/eclipse-usb-writer"), "{entry}");
+        assert!(
+            entry.contains("Exec=/usr/local/bin/eclipse-usb-writer"),
+            "{entry}"
+        );
+        assert!(
+            entry.contains("TryExec=/usr/local/bin/eclipse-usb-writer"),
+            "{entry}"
+        );
         assert!(entry.contains("Terminal=true"), "{entry}");
     }
 }
