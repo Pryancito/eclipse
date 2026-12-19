@@ -39,12 +39,12 @@ fn main() {
         }
         Err(NoDevice::Other(e)) => die(e),
     };
-    let (width, height) = g.mode().unwrap_or_else(|e| die(e));
+    let (scanout, width, height) = g.mode().unwrap_or_else(|e| die(e));
     let (memory, irq) = gpu::lend(width, height)
         .unwrap_or_else(|e| die(format_args!("eclipse_display_lend {width}x{height}: {e}")));
     let len = (width as usize * height as usize * 4).next_multiple_of(PAGE);
     let daddr = claim::pin_contiguous(g.bti, memory, len).unwrap_or_else(|e| die(e));
-    g.scan_out(width, height, daddr, len as u32)
+    g.scan_out(scanout, width, height, daddr, len as u32)
         .unwrap_or_else(|e| die(e));
     let place = format!("virtio-gpu@{index}");
     let mode = format!("{width}x{height}");
