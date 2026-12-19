@@ -2302,7 +2302,6 @@ pub use card_display::{
     spawn_hotplug_poll,
 };
 pub use panel_mode::{driver_modes, needs_modeset, panel_mode, set_mode, ModeRefused};
-use scanout_pin::ScanoutPin;
 mod panel_state;
 #[cfg(test)]
 pub(crate) use panel_state::panel_fb_for_test;

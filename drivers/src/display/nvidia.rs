@@ -6775,7 +6775,7 @@ impl DrmScheme for NvidiaGpu {
                     fb_id
                 );
             }
-            ok
+            return ok;
         }
     }
 
