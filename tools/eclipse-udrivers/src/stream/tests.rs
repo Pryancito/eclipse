@@ -10,6 +10,10 @@ pub struct Fake {
     pub pos: usize,
     /// Its clock, when the test gives it one ([`Output::now_ns`]).
     pub now: Option<u64>,
+    /// A stop the controller does not confirm (the engine may still fetch).
+    pub wedged: bool,
+    /// A resume the controller does not take.
+    pub resume_fails: bool,
 }
 
 impl Fake {
@@ -22,6 +26,8 @@ impl Fake {
             resumes: 0,
             pos: 0,
             now: None,
+            wedged: false,
+            resume_fails: false,
         }
     }
 }
@@ -40,12 +46,17 @@ impl Output for Fake {
         self.pos = 0;
         Ok(())
     }
-    fn stop(&mut self) {
+    fn stop(&mut self) -> bool {
         self.running = false;
+        !self.wedged
     }
-    fn resume(&mut self) {
+    fn resume(&mut self) -> Result<(), String> {
+        if self.resume_fails {
+            return Err("RUN not taken".into());
+        }
         self.running = true;
         self.resumes += 1;
+        Ok(())
     }
     fn position(&self) -> usize {
         self.pos
@@ -221,4 +232,45 @@ fn a_restart_does_not_count_the_time_it_was_stopped() {
     s.out.pos = bytes_in_ms(1);
     assert_eq!(s.follow(), bytes_in_ms(1));
     assert_eq!(s.laps, 0);
+}
+
+/// DEV-AUD-02: a stop the controller does not confirm leaves the ring
+/// alone (the engine may still be fetching from it), and the stream is not
+/// running either way.
+#[test]
+fn a_reset_over_an_unconfirmed_stop_does_not_wipe_the_ring() {
+    let mut s = Stream::new(Fake::new());
+    s.write(&frames(&[1000; 512]));
+    s.start().unwrap();
+    s.out.wedged = true;
+    s.reset();
+    assert!(!s.running());
+    assert!(
+        s.out.mem.iter().any(|&b| b != 0),
+        "the ring is not written under an engine that may still fetch"
+    );
+    // Once a stop is confirmed again, a reset does wipe it.
+    s.out.wedged = false;
+    s.write(&frames(&[1000; 512]));
+    s.start().unwrap();
+    s.reset();
+    assert!(s.out.mem.iter().all(|&b| b == 0));
+}
+
+/// A resume the controller does not take is an error to the caller, and
+/// the stream stays paused rather than counted as playing.
+#[test]
+fn a_resume_that_does_not_take_is_an_error_and_stays_paused() {
+    let mut s = Stream::new(Fake::new());
+    s.write(&frames(&[1000; 512]));
+    s.start().unwrap();
+    s.pause();
+    s.out.resume_fails = true;
+    assert_eq!(s.start(), Err(EIO));
+    assert!(s.paused());
+    assert!(!s.running());
+    s.out.resume_fails = false;
+    s.start().unwrap();
+    assert!(!s.paused());
+    assert!(s.running());
 }

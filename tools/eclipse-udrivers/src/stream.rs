@@ -17,10 +17,11 @@ pub trait Output {
     fn running(&self) -> bool;
     /// Start from the top of the ring at `rate`.
     fn run(&mut self, rate: u32) -> Result<(), String>;
-    /// Stop where it is.
-    fn stop(&mut self);
+    /// Stop where it is: whether the engine is known to have stopped
+    /// fetching, so that the ring may be written over.
+    fn stop(&mut self) -> bool;
     /// Go on from where it stopped.
-    fn resume(&mut self);
+    fn resume(&mut self) -> Result<(), String>;
     /// Where in the ring the stream is.
     fn position(&self) -> usize;
     /// The clock the position is checked against ([`sane_advance`]), in
@@ -125,11 +126,17 @@ impl<O: Output> Stream<O> {
 
     /// Stop, and forget what was queued.
     pub fn reset(&mut self) {
-        if self.out.running() || self.paused {
-            self.out.stop();
-        }
+        let halted = if self.out.running() || self.paused {
+            self.out.stop()
+        } else {
+            true
+        };
         self.paused = false;
-        self.out.ring().fill(0);
+        // Not under an engine that may still be fetching: the next start
+        // resets the stream and its ring is written over then.
+        if halted {
+            self.out.ring().fill(0);
+        }
         self.ring = Ring::default();
         self.idle_since = None;
         self.followed_at = None;
@@ -182,7 +189,7 @@ impl<O: Output> Stream<O> {
             self.followed_at = None;
         }
         if self.paused {
-            self.out.resume();
+            self.out.resume().map_err(|_| EIO)?;
             self.paused = false;
         } else if !self.out.running() {
             self.out.run(self.rate).map_err(|_| EIO)?;
@@ -303,10 +310,10 @@ impl Output for crate::hda::Controller {
         self.rate = rate;
         crate::hda::Controller::run(self)
     }
-    fn stop(&mut self) {
+    fn stop(&mut self) -> bool {
         crate::hda::Controller::stop(self)
     }
-    fn resume(&mut self) {
+    fn resume(&mut self) -> Result<(), String> {
         crate::hda::Controller::resume(self)
     }
     fn position(&self) -> usize {

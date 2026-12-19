@@ -978,6 +978,10 @@ pub struct Controller {
     ring: *mut u8,
     bdl: u64,
     pub running: bool,
+    /// A stream-descriptor handshake the controller did not confirm (see
+    /// [`SdFault`]): until a full reset handshake succeeds the stream is
+    /// not resumed where it was, and the ring is not taken as idle.
+    pub fault: Option<SdFault>,
     pub rate: u32,
     /// The codecs on the link (STATESTS), for a look again.
     codecs: u16,
@@ -1144,6 +1148,7 @@ impl Controller {
             ring: unsafe { dma.ptr.add(3 * PAGE) },
             bdl,
             running: false,
+            fault: None,
             rate: 48000,
             codecs,
             hdmi_only,
@@ -1197,25 +1202,18 @@ impl Controller {
         self.regs().r32(self.sd + SD_LPIB) as usize % RING_LEN
     }
 
-    fn reset_stream(&self) {
-        let r = self.regs();
-        // RUN clear, and seen clear, before SRST (HDA 1.0a §3.3.35).
-        stop_stream(r, self.sd);
-        for on in [true, false] {
-            r.w32(self.sd + SD_CTL, if on { SD_CTL_SRST } else { 0 });
-            let start = now_ns();
-            while (r.r32(self.sd + SD_CTL) & SD_CTL_SRST != 0) != on
-                && now_ns() - start < 100_000_000
-            {
-                std::thread::yield_now();
-            }
-        }
-    }
-
-    /// Start the stream from the top of the ring, at `rate`.
+    /// Start the stream from the top of the ring, at `rate`. The stream
+    /// descriptor's reset ([`reset_stream`]) and RUN ([`start_run`]) are
+    /// both confirmed by the controller, or this is an error and the stream
+    /// is not running: a timeout is never taken as done.
     pub fn run(&mut self) -> Result<(), String> {
         self.wake_display();
-        self.reset_stream();
+        if let Err(f) = reset_stream(self.regs(), self.sd) {
+            self.fault = Some(f);
+            return Err(format!("the stream did not confirm its reset: {f:?}"));
+        }
+        // Reset in both halves: whatever was wrong before is gone.
+        self.fault = None;
         let format = stream_format(self.rate, 2);
         let r = self.regs();
         r.w32(self.sd + SD_BDPL, self.bdl as u32);
@@ -1229,29 +1227,83 @@ impl Controller {
             .start(&path, TAG, format)
             .ok_or("the converter did not take the format")?;
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        self.regs().w32(self.sd + SD_CTL, TAG << 20 | SD_CTL_RUN);
+        self.set_run()
+    }
+
+    /// Set RUN, and count the stream as running only once it reads back.
+    fn set_run(&mut self) -> Result<(), String> {
+        if let Err(f) = start_run(self.regs(), self.sd) {
+            self.fault = Some(f);
+            return Err(format!("the stream did not take RUN: {f:?}"));
+        }
         self.running = true;
         Ok(())
     }
 
-    /// Stop the stream, where it is.
-    pub fn stop(&mut self) {
-        if !stop_stream(self.regs(), self.sd) {
-            println!("udrv-hda: the stream did not show RUN clear in {STOP_NS} ns");
-        }
+    /// Stop the stream, where it is: whether its DMA is known to have
+    /// stopped by itself, so that the ring may be written over. The stream
+    /// is not fed any more either way; an engine that would not stop is
+    /// reset ([`halt_stream`]), and one that will not confirm that either
+    /// is kept as a fault.
+    pub fn stop(&mut self) -> bool {
+        let outcome = halt_stream(self.regs(), self.sd);
         self.running = false;
+        match outcome {
+            SdStop::Stopped => true,
+            SdStop::Reset => {
+                println!("udrv-hda: the stream did not show RUN clear in {STOP_NS} ns: reset it");
+                false
+            }
+            SdStop::Wedged(f) => {
+                println!("udrv-hda: the stream would not stop, nor confirm a reset: {f:?}");
+                self.fault = Some(f);
+                false
+            }
+        }
     }
 
-    /// Go on from where [`Controller::stop`] left it.
-    pub fn resume(&mut self) {
-        let r = self.regs();
-        r.w32(self.sd + SD_CTL, TAG << 20 | SD_CTL_RUN);
-        self.running = true;
+    /// Go on from where [`Controller::stop`] left it. A stream that faulted,
+    /// or was reset to stop it, has lost its place: it starts over from the
+    /// top, through the full reset.
+    pub fn resume(&mut self) -> Result<(), String> {
+        if self.fault.is_some() || self.regs().r32(self.sd + SD_CTL) >> 20 & 0xf != TAG {
+            return self.run();
+        }
+        self.set_run()
     }
 }
 
 /// How long a stream gets to show RUN clear once it is cleared.
 pub const STOP_NS: u64 = 10_000_000;
+/// How long each half of a stream reset gets to show.
+pub const RESET_NS: u64 = 100_000_000;
+/// How long the emergency reset of an engine that would not stop gets.
+pub const FORCE_RESET_NS: u64 = 1_000_000;
+/// How long a RUN bit gets to read back set.
+pub const RUN_NS: u64 = 1_000_000;
+
+/// A stream-descriptor handshake the controller did not confirm in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdFault {
+    /// SRST written 1 never read back 1: the descriptor may not be in reset
+    /// and its DMA may still be running.
+    ResetNotEntered,
+    /// SRST written back to 0 kept reading 1: held in reset.
+    ResetNotLeft,
+    /// RUN written 1 never read back 1.
+    RunNotSet,
+}
+
+/// How a [`halt_stream`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdStop {
+    /// RUN showed clear in time.
+    Stopped,
+    /// RUN stayed set; a forced reset was confirmed in both halves.
+    Reset,
+    /// RUN stayed set and the forced reset was not confirmed.
+    Wedged(SdFault),
+}
 
 /// Clear the RUN bit of the stream descriptor at `sd` and wait, up to
 /// [`STOP_NS`], for the engine to show it stopped: whether it did. An
@@ -1262,6 +1314,75 @@ pub const STOP_NS: u64 = 10_000_000;
 pub fn stop_stream<R: Regs>(r: &R, sd: usize) -> bool {
     r.w32(sd + SD_CTL, r.r32(sd + SD_CTL) & !SD_CTL_RUN);
     wait_for(|| r.r32(sd + SD_CTL) & SD_CTL_RUN == 0, STOP_NS)
+}
+
+/// The SRST handshake (HDA 1.0a §3.3.35) on the descriptor at `sd`: SRST
+/// to 1 and seen 1, then to 0 and seen 0, `ns` for each half. Either half
+/// not seen is an error, and after a first half not seen SRST is left
+/// asked for, not withdrawn as if it had been taken.
+pub fn sd_reset<R: Regs>(r: &R, sd: usize, ns: u64) -> Result<(), SdFault> {
+    let ctl = r.r32(sd + SD_CTL);
+    r.w32(sd + SD_CTL, (ctl & !SD_CTL_RUN) | SD_CTL_SRST);
+    if !wait_yield(|| r.r32(sd + SD_CTL) & SD_CTL_SRST != 0, ns) {
+        return Err(SdFault::ResetNotEntered);
+    }
+    r.w32(sd + SD_CTL, 0);
+    if !wait_yield(|| r.r32(sd + SD_CTL) & SD_CTL_SRST == 0, ns) {
+        return Err(SdFault::ResetNotLeft);
+    }
+    Ok(())
+}
+
+/// Stop the descriptor's DMA and make sure of it: RUN cleared and seen
+/// clear ([`stop_stream`]), or else a forced stream reset, confirmed.
+pub fn halt_stream<R: Regs>(r: &R, sd: usize) -> SdStop {
+    if stop_stream(r, sd) {
+        return SdStop::Stopped;
+    }
+    match sd_reset(r, sd, FORCE_RESET_NS) {
+        Ok(()) => SdStop::Reset,
+        Err(f) => SdStop::Wedged(f),
+    }
+}
+
+/// Bring the descriptor at `sd` to a clean, reset state before it is
+/// programmed: RUN clear, and seen clear, before SRST (HDA 1.0a §3.3.35),
+/// then the full SRST handshake, every step confirmed.
+pub fn reset_stream<R: Regs>(r: &R, sd: usize) -> Result<(), SdFault> {
+    match halt_stream(r, sd) {
+        SdStop::Stopped => sd_reset(r, sd, RESET_NS),
+        SdStop::Reset => Ok(()),
+        SdStop::Wedged(f) => Err(f),
+    }
+}
+
+/// Set RUN (with the stream tag) on the descriptor at `sd` and wait for it
+/// to read back. If it does not, the request is taken back (cleared, and
+/// the engine halted as in [`halt_stream`]) and the fault returned.
+pub fn start_run<R: Regs>(r: &R, sd: usize) -> Result<(), SdFault> {
+    r.w32(sd + SD_CTL, TAG << 20 | SD_CTL_RUN);
+    if wait_for(|| r.r32(sd + SD_CTL) & SD_CTL_RUN != 0, RUN_NS) {
+        return Ok(());
+    }
+    match halt_stream(r, sd) {
+        SdStop::Wedged(f) => Err(f),
+        _ => Err(SdFault::RunNotSet),
+    }
+}
+
+/// Wait up to `ns` for `done`, giving the CPU away between looks (for the
+/// long waits of a reset).
+fn wait_yield(mut done: impl FnMut() -> bool, ns: u64) -> bool {
+    let start = now_ns();
+    loop {
+        if done() {
+            return true;
+        }
+        if now_ns() - start > ns {
+            return done();
+        }
+        std::thread::yield_now();
+    }
 }
 
 /// After the GPU's driver was asked for the display's audio: every codec

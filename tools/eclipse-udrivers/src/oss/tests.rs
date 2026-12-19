@@ -28,11 +28,13 @@ impl Output for Fake {
         self.pos = 0;
         Ok(())
     }
-    fn stop(&mut self) {
+    fn stop(&mut self) -> bool {
         self.running = false;
+        true
     }
-    fn resume(&mut self) {
+    fn resume(&mut self) -> Result<(), String> {
         self.running = true;
+        Ok(())
     }
     fn position(&self) -> usize {
         self.pos
