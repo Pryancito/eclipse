@@ -378,6 +378,121 @@ fn a_mapping_into_the_reserve_of_a_heap_that_cannot_grow_is_refused() {
     assert!(heap_admits(4096, 1000 << 20, total, || 2 * total));
 }
 
+/// Both edges are inclusive: a charge that reaches the quota exactly fits,
+/// and so does one that leaves the kernel's reserve exactly whole. Neither
+/// is the fast path's edge, which is the heap as it is now.
+#[test]
+fn the_last_byte_of_the_quota_and_of_the_reserve_still_fits() {
+    // A 64 MiB heap able to reach 2 GiB: the default share is 512 MiB.
+    let roomy = || heap(0, 64 * MIB, 2048 * MIB);
+    assert_eq!(admit(512 * MIB, MIB, 0, roomy()), Ok(()));
+    assert_eq!(
+        admit(512 * MIB + 1, MIB, 0, roomy()),
+        Err(Refusal::Quota),
+        "and the byte after it does not"
+    );
+    // The reserve starts at 2048 MiB less its eighth.
+    let floor = 2048 * MIB - 2048 * MIB / RESERVE_DIV;
+    assert_eq!(
+        admit(MIB, MIB, 0, heap(floor - MIB, 64 * MIB, 2048 * MIB)),
+        Ok(())
+    );
+    assert_eq!(
+        admit(MIB, MIB, 0, heap(floor - MIB + 1, 64 * MIB, 2048 * MIB)),
+        Err(Refusal::Reserve),
+        "and the byte after it does not"
+    );
+}
+
+/// `/proc/<pid>/status` tells the two refusals apart because they point at
+/// different culprits, and `/proc/meminfo` counts every one of them.
+#[test]
+fn each_refusal_is_counted_under_its_own_reason_and_in_the_machines_total() {
+    let before = refused_total();
+    let acct = KmemAccount::with_limit(2 * MIB);
+    let roomy = || heap(0, 64 * MIB, 64 * MIB);
+    assert_eq!(
+        acct.try_charge_on(3 * MIB, roomy(), || false),
+        Err(Refusal::Quota)
+    );
+    assert_eq!(
+        acct.try_charge_on(4 * MIB, roomy(), || false),
+        Err(Refusal::Quota)
+    );
+    assert_eq!(
+        acct.try_charge_on(MIB, heap(60 * MIB, 64 * MIB, 64 * MIB), || false),
+        Err(Refusal::Reserve)
+    );
+    assert_eq!(
+        acct.refused(),
+        (2, 1),
+        "two of its own limit, one of the kernel's reserve"
+    );
+    assert!(refused_total() > before, "and all three in the machine's");
+}
+
+/// Giving back exactly what a run holds takes the run away, its bookkeeping
+/// with it -- unless it is the queue's last one, which stays emptied for the
+/// next message.
+#[test]
+fn releasing_exactly_a_runs_bytes_takes_the_run_with_them() {
+    let first = KmemAccount::with_limit(MIB);
+    let second = KmemAccount::with_limit(MIB);
+    let mut q = ChargedBytes::new();
+    q.charge_to(Some(first.clone()), 100).unwrap();
+    q.charge_to(Some(second.clone()), 50).unwrap();
+    assert_eq!(first.charged(), 100 + RUN_COST);
+    q.release(100);
+    assert_eq!(first.charged(), 0, "the run went, bookkeeping and all");
+    assert_eq!(second.charged(), 50 + RUN_COST, "the one behind it stays");
+    q.release(50);
+    assert_eq!(second.charged(), RUN_COST, "the last run waits, emptied");
+    drop(q);
+    assert_eq!(second.charged(), 0);
+}
+
+/// Linux refuses the send that **starts** already over the limit
+/// (`unix_inflight > rlimit`), so a batch that starts exactly at it goes in
+/// whole and the count overshoots by up to one batch.
+#[test]
+fn a_batch_of_descriptors_that_starts_at_the_limit_still_goes() {
+    let acct = KmemAccount::with_limit(MIB);
+    let first = InFlight::try_to(Some(acct.clone()), 4, 4).unwrap();
+    assert_eq!(acct.inflight(), 4, "exactly at the limit");
+    let second = InFlight::try_to(Some(acct.clone()), 2, 4).unwrap();
+    assert_eq!(acct.inflight(), 6, "a send that starts at it goes whole");
+    assert_eq!(
+        InFlight::try_to(Some(acct.clone()), 1, 4).err(),
+        Some(crate::error::LxError::ETOOMANYREFS),
+        "the next one starts over it"
+    );
+    assert_eq!(acct.inflight(), 6, "and a refused batch counts nothing");
+    drop((first, second));
+    assert_eq!((acct.inflight(), acct.charged()), (0, 0));
+}
+
+/// What a mapping asks for is part of the answer: the heap is admitted or
+/// refused on where its bytes would leave it, not on where it is now.
+#[test]
+fn a_mapping_is_weighed_with_the_bytes_it_asks_for() {
+    // A 64 MiB heap that cannot grow: its reserve starts at 56 MiB.
+    assert!(heap_admits(MIB, 40 * MIB, 64 * MIB, || 64 * MIB));
+    assert!(
+        !heap_admits(32 * MIB, 40 * MIB, 64 * MIB, || 64 * MIB),
+        "40 MiB used and 32 more asked for is past the reserve"
+    );
+}
+
+/// What a descriptor in flight costs, which every test above uses by name: a
+/// unix socket end held only by a queue measured 760 bytes of heap, so a
+/// kibibyte covers the common open file descriptions, and the batch's own
+/// entry in the queue 64.
+#[test]
+fn a_descriptor_in_flight_costs_a_kibibyte() {
+    assert_eq!(INFLIGHT_FD_COST, 1024);
+    assert_eq!(INFLIGHT_BATCH_COST, 64);
+}
+
 mod queues {
     extern crate std;
 
@@ -751,6 +866,43 @@ mod queues {
             drop((a, b));
             assert_eq!(charged(acct), 0);
         });
+    }
+
+    /// `too_many_unix_fds` lets a sender past the bound with
+    /// `CAP_SYS_RESOURCE` **or** `CAP_SYS_ADMIN`, either one on its own.
+    #[test]
+    fn either_capability_lifts_the_bound_on_descriptors_in_flight() {
+        use crate::process::{RLimit, CAP_SYS_ADMIN, RLIMIT_NOFILE};
+        let proc = Process::create_with_fixed_id_ext(
+            &ROOT_JOB,
+            42_900,
+            "kmem",
+            LinuxProcess::new(RamFS::new(), 0),
+        )
+        .unwrap();
+        let thread = Thread::create_linux(&proc).unwrap();
+        let lp = proc.linux();
+        lp.rlimit(RLIMIT_NOFILE, Some(RLimit { cur: 4, max: 4096 }), true)
+            .unwrap();
+        lp.change_capabilities(|caps| {
+            caps.effective &= !(1u64 << CAP_SYS_ADMIN);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!lp.capable(CAP_SYS_ADMIN));
+        async_std::task::block_on(async {
+            kernel_hal::thread::set_current_thread(Some(thread.clone()));
+            let over = InFlight::try_new(8).unwrap();
+            assert_eq!(over.fds(), 8, "a first batch is never over the bound");
+            let another = InFlight::try_new(1).unwrap();
+            assert_eq!(
+                another.fds(),
+                1,
+                "CAP_SYS_RESOURCE on its own lifts the bound"
+            );
+            kernel_hal::thread::set_current_thread(None);
+        });
+        thread.terminate_abandoned();
     }
 }
 
