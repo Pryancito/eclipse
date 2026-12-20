@@ -831,8 +831,14 @@ mod scrollback_tests {
 
     impl FakeDisplay {
         pub(super) fn new(cols: usize, rows: usize) -> Arc<Self> {
-            let width = (cols * CHAR_WIDTH) as u32;
-            let height = (rows * CHAR_HEIGHT) as u32;
+            Self::new_px((cols * CHAR_WIDTH) as u32, (rows * CHAR_HEIGHT) as u32)
+        }
+
+        /// A panel of an arbitrary pixel size, so a test can give the console
+        /// a right/bottom margin: 1024 and 1366 are not multiples of 9, so on
+        /// a real screen the text area does not reach the edge and the pixels
+        /// outside it are nobody's cell.
+        pub(super) fn new_px(width: u32, height: u32) -> Arc<Self> {
             let pitch = width * 4;
             let size = (pitch * height) as usize;
             Arc::new(Self {
@@ -1028,6 +1034,16 @@ mod scrollback_tests {
         lsb.write(usize::MAX, usize::MAX, tagged(20));
         flush(&lsb);
         assert_eq!(screen(&d, 3), vec![blank_argb(); 3]);
+        // And it did not move the cursor. Dropping the cell but letting the
+        // position advance would park the cursor at a column the glyph
+        // renderer never reached, so the block would be drawn over a cell
+        // nothing wrote -- and `row == height` / `col == width` are the two
+        // values the deferred wrap actually produces, not far-fetched ones.
+        assert_eq!(
+            (lsb.cursor_row, lsb.cursor_col),
+            (0, 0),
+            "an out-of-range write moved the cursor"
+        );
         // And `read` answers blank rather than panicking, since it cannot
         // repair the way `write` can.
         assert_eq!(lsb.read(99, 99), Cell::default());
@@ -1302,12 +1318,29 @@ mod scrollback_tests {
         flush(&lsb);
         let before = screen(&d, 4);
 
+        // A sentinel on the panel, below the dirty region a `present` has
+        // just taken: nothing the console does from here may reach the device
+        // unless it dirtied the shadow. Comparing the SCREEN cannot see this
+        // -- a copy of a band onto itself leaves every pixel equal and still
+        // marks the band dirty, which on real hardware is a full bulk
+        // transfer to the GPU for a scroll of nothing, in a file whose whole
+        // point is to make those transfers rare.
+        let sentinel = 0x0055_AA55;
+        let sentinel_y = CHAR_HEIGHT + 8; // row 1, inside the (1, 2, 0) region
+        d.poke(3, sentinel_y, sentinel);
+
         for (top, bottom, n) in [(2usize, 1usize, 1usize), (0, 4, 1), (1, 2, 0), (0, 99, 1)] {
             lsb.scroll_region_up(top, bottom, n, tagged(30));
             lsb.scroll_region_down(top, bottom, n, tagged(30));
         }
         flush(&lsb);
+        assert_eq!(
+            d.px(3, sentinel_y),
+            sentinel,
+            "a degenerate scroll dirtied the shadow and cost a blit"
+        );
 
+        d.poke(3, sentinel_y, before[1]);
         assert_eq!(screen(&d, 4), before);
         assert_eq!(
             cached_rows(&lsb, 4),
@@ -1852,6 +1885,172 @@ mod scrollback_tests {
         assert_eq!(gc.cursor(), (1, 1));
         assert_eq!(last_cell_top(&d), blank_argb(), "the old cursor was left");
         assert_eq!(d.px(CHAR_WIDTH + 4, CHAR_HEIGHT), inverted);
+    }
+
+    /// The scrollback position follows the scroll so the view holds still --
+    /// but only as far as the history reaches. Normally the two move together
+    /// (the line leaving the screen is the line joining the history), so the
+    /// cap reads as dead weight. It is not: mid-panic `ensure_dims` stands
+    /// down, a short cache skips the push to history, and the offset would
+    /// then outrun it. `redraw` reads `history ++ buf` by that offset, and
+    /// past the end every row is background -- a blank screen in place of the
+    /// crash report.
+    #[test]
+    fn a_newline_over_a_lost_cache_cannot_push_the_view_past_the_history() {
+        let (mut lsb, _d) = console(4, 3);
+        for tag in 20u8..24 {
+            feed(&mut lsb, tag);
+        }
+        let history_len = lsb.history.len();
+        assert!(history_len > 0, "arrange: there is history");
+        lsb.scrollback_offset = Some(history_len);
+
+        let _panic = ForcedPanic::new();
+        lsb.buf.truncate(1);
+        lsb.new_line(Cell::default());
+        assert_eq!(
+            lsb.history.len(),
+            history_len,
+            "arrange: a short cache pushes nothing into history"
+        );
+        assert_eq!(
+            lsb.scrollback_offset,
+            Some(history_len),
+            "the view was pushed past the oldest line it can show"
+        );
+    }
+
+    /// Reading scrollback, the block cursor is not drawn: it marks where the
+    /// next character will land on the LIVE screen, and over a history page it
+    /// would sit on an unrelated line of old output. `present` is reached from
+    /// the timer tick at ~2 Hz, so the wrong answer here blinks a block onto
+    /// whatever the user is reading.
+    #[test]
+    fn the_cursor_is_not_drawn_over_a_page_of_history() {
+        let (mut lsb, d) = console(4, 3);
+        for tag in 20u8..26 {
+            feed(&mut lsb, tag);
+        }
+        lsb.present(true);
+        let inverted = blank_argb() ^ 0x00FF_FFFF;
+        let under_cursor = |d: &FakeDisplay| d.px(3, 2 * CHAR_HEIGHT + 8);
+        assert_eq!(
+            under_cursor(&d),
+            inverted,
+            "arrange: no cursor on the live screen"
+        );
+
+        lsb.scroll_history(1);
+        lsb.present(true);
+        assert_ne!(lsb.scrollback_offset, None, "arrange: scrolled back");
+        // Not "anything but the inverted blank": over history the cell under
+        // the cursor holds an OLD LINE, whose inversion is a third value
+        // again, so `assert_ne!(.., inverted)` would hold with the check and
+        // without it -- a measurement with two ways to the same answer. The
+        // cursor inverts ONE cell, and a tagged line is the same colour all
+        // the way across, so its neighbour is the witness.
+        let neighbour = d.px(CHAR_WIDTH + 3, 2 * CHAR_HEIGHT + 8);
+        assert_eq!(
+            under_cursor(&d),
+            neighbour,
+            "the cursor was drawn over the history"
+        );
+        assert_ne!(neighbour, 0, "arrange: the row shows a tagged history line");
+
+        // And back on the live screen it returns, so the test cannot pass by
+        // never drawing a cursor at all.
+        lsb.scroll_history(-1);
+        lsb.present(true);
+        assert_eq!(lsb.scrollback_offset, None);
+        assert_eq!(under_cursor(&d), inverted);
+    }
+
+    /// `scroll_history` steps by a page less two lines of overlap, and the
+    /// `.max(1)` under it is what keeps a very short console moving: on two
+    /// rows the step would be 0 (Shift+PgUp does nothing at all) and on one
+    /// row it would be **-1**, so paging BACK would page forward. Neither is
+    /// reachable on 24 rows, which is every other test here.
+    #[test]
+    fn a_console_too_short_for_a_page_still_steps_one_line() {
+        for rows in [1usize, 2] {
+            let (mut lsb, _d) = console(4, rows);
+            for tag in 20u8..26 {
+                feed(&mut lsb, tag);
+            }
+            assert_eq!(lsb.scrollback_offset, None, "arrange: live, {rows} rows");
+            lsb.scroll_history(1);
+            assert_eq!(
+                lsb.scrollback_offset,
+                Some(1),
+                "a {rows}-row console did not step back one line"
+            );
+            lsb.scroll_history(-1);
+            assert_eq!(
+                lsb.scrollback_offset, None,
+                "a {rows}-row console did not come back"
+            );
+        }
+    }
+
+    /// `redraw` repairs the cache before it replays it. Its OUTPUT cannot show
+    /// this -- a row the cache has lost reads as background, and a row
+    /// `ensure_dims` has just created is background too -- so what pins the
+    /// call is the cache itself afterwards. It matters because `read` (which
+    /// rcore-console asks on every scroll) answers from `buf`, not from the
+    /// pixels, and a short `buf` answers blank for a line that is on screen.
+    #[test]
+    fn a_redraw_repairs_the_cache_before_replaying_it() {
+        let (mut lsb, _d) = console(4, 4);
+        for (r, tag) in (20u8..24).enumerate() {
+            paint_row(&mut lsb, r, tag);
+        }
+        lsb.buf.truncate(2);
+        lsb.buf[1].truncate(1);
+        lsb.redraw();
+        assert_eq!(lsb.buf.len(), 4, "redraw left the cache short of rows");
+        assert!(
+            lsb.buf.iter().all(|r| r.len() == 4),
+            "redraw left a short row: {:?}",
+            lsb.buf.iter().map(|r| r.len()).collect::<Vec<_>>()
+        );
+
+        // Same again with the cache too LONG: an extra row must not survive
+        // to be shown as the first line of the live screen under a scrollback
+        // offset.
+        lsb.buf.push(vec![tagged(30); 4]);
+        lsb.redraw();
+        assert_eq!(lsb.buf.len(), 4, "redraw left the extra row");
+    }
+
+    /// A VT switch or a graphics client leaves pixels the console never owned.
+    /// `repaint_all` blacks the shadow out before replaying the cells, and the
+    /// pixels that proves it on are the ones no cell covers: 1024 and 1366 are
+    /// not multiples of 9, so a real panel has a right margin, and replaying
+    /// the cells alone never writes there.
+    #[test]
+    fn a_repaint_blacks_out_the_margin_no_cell_covers() {
+        let d = FakeDisplay::new_px((4 * CHAR_WIDTH + 5) as u32, (3 * CHAR_HEIGHT) as u32);
+        let mut lsb = LinearScrollbackBuffer::new(d.clone() as Arc<dyn DisplayScheme>);
+        assert_eq!(
+            (lsb.width(), lsb.height()),
+            (4, 3),
+            "arrange: 5px of margin"
+        );
+        paint_row(&mut lsb, 0, 20);
+        flush(&lsb);
+
+        // Somebody else's pixels, in the margin and inside the text area both.
+        let margin_x = 4 * CHAR_WIDTH + 2;
+        lsb.shadow
+            .fill_rect(0, 0, 4 * CHAR_WIDTH + 5, 3 * CHAR_HEIGHT, 0x00AB_CDEF);
+        lsb.repaint_all();
+        flush(&lsb);
+        assert_eq!(
+            d.px(margin_x, 8),
+            0,
+            "the repaint left a stranger's pixels in the margin"
+        );
+        assert_eq!(on_screen(&d, 0), tag_argb(20), "and the text came back");
     }
 
     /// The draw target every glyph goes through: pixels at negative

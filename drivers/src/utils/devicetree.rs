@@ -1041,6 +1041,141 @@ mod tests {
         );
         let v = gic_v2_virt_from(&[1, 1, 2, 2, 3, 3, 4, 4], 1, 1, None).unwrap();
         assert_eq!((v.gich, v.gicv, v.maint_intid), ((3, 3), (4, 4), 25));
+
+        // An address above 4 GiB, which is the only shape that says the two
+        // cells of an entry are joined 32 bits apart: every `reg` above has
+        // a zero high cell, and a join of any width gives the same answer
+        // for those. The Pi 4's GIC-400 sits at 0xff840000, but an SoC that
+        // puts it past 4 GiB (and the 0x1f_00000000 window of the Pi 5's
+        // PCIe is one) reads back as its low half otherwise.
+        let alto = [
+            0,
+            0x1000_0000,
+            0,
+            0x1_0000,
+            0,
+            0x1001_0000,
+            0,
+            0x1_0000,
+            0x1f,
+            0x0003_0000,
+            0,
+            0x1_0000,
+            0x1f,
+            0x0004_0000,
+            0,
+            0x1_0000,
+        ];
+        let v = gic_v2_virt_from(&alto, 2, 2, None).unwrap();
+        assert_eq!(v.gich, (0x1f_0003_0000, 0x1_0000));
+        assert_eq!(v.gicv, (0x1f_0004_0000, 0x1_0000));
+
+        // Three entries is a GIC without GICV: there is no fourth to read,
+        // and reading one anyway is a read past the end of the property.
+        assert_eq!(
+            gic_v2_virt_from(&reg[..12], 2, 2, None),
+            None,
+            "three entries are not four"
+        );
+        // And zero cells per entry is a node that said nothing: every entry
+        // would be the empty slice, i.e. address 0 length 0 for all four.
+        assert_eq!(gic_v2_virt_from(&reg, 0, 0, None), None, "no cells, no reg");
+    }
+
+    /// The maintenance interrupt the GIC node declares, and the default when
+    /// it declares none.
+    ///
+    /// `<1 9 4>` -- QEMU's `virt` and the Pi 4 -- is PPI 9, which is intid
+    /// 25, and 25 is ALSO the default: a test that only checks that pair
+    /// cannot tell the two paths apart, nor a wrong base from a right one.
+    /// So every case here answers something other than 25, or says why it is
+    /// 25.
+    #[test]
+    fn the_maintenance_interrupt_is_a_ppi_and_only_a_ppi() {
+        let reg = [1, 1, 2, 2, 3, 3, 4, 4];
+        let intid = |irq: Option<&[u32]>| gic_v2_virt_from(&reg, 1, 1, irq).unwrap().maint_intid;
+        // A PPI is numbered from 16, so PPI 9 is 25 and PPI 10 is 26.
+        assert_eq!(intid(Some(&[1, 9, 4])), 25);
+        assert_eq!(intid(Some(&[1, 10, 4])), 26);
+        assert_eq!(intid(Some(&[1, 0, 4])), 16, "PPI 0 is the first one");
+        assert_eq!(intid(Some(&[1, 15, 4])), 31, "and PPI 15 the last");
+        // There are only sixteen PPIs: a number past them is not one, so the
+        // default stands rather than a made-up intid.
+        assert_eq!(intid(Some(&[1, 16, 4])), 25);
+        assert_eq!(intid(Some(&[1, 20, 4])), 25);
+        // A `0` in the first cell is an SPI, not a PPI: its numbering starts
+        // 32 and its ids do not pass through `+ 16`. Taken for a PPI, SPI 3
+        // would read as intid 19, which belongs to another interrupt.
+        assert_eq!(intid(Some(&[0, 3, 4])), 25);
+        assert_eq!(intid(Some(&[0, 9, 4])), 25);
+        // And nothing declared at all.
+        assert_eq!(intid(None), 25);
+        assert_eq!(intid(Some(&[])), 25);
+        assert_eq!(intid(Some(&[1])), 25, "a type with no number is neither");
+    }
+
+    /// The version digits inside a single-letter segment, read through the
+    /// one letter that a version can be mistaken for.
+    ///
+    /// `isa_has_letter` is only ever asked for `v` and `h` today, and
+    /// neither can be confused with a version, so nothing measured the rule
+    /// the doc comment spends a paragraph on: the `p` of `1p0` is a version
+    /// separator and the P extension is a letter. Asked for `p`, the two
+    /// answers differ.
+    #[test]
+    fn the_p_of_a_version_is_not_the_p_extension() {
+        assert!(isa_has_letter("rv64imafdcp", 'p'), "P (packed SIMD)");
+        assert!(isa_has_letter("rv64imafdc_p", 'p'));
+        assert!(isa_has_letter("rv64imafdc_p1p0", 'p'), "P with a version");
+        assert!(
+            !isa_has_letter("rv64i2p1m2p0a2p1", 'p'),
+            "every p here separates a version from its major"
+        );
+        assert!(!isa_has_letter("rv64imafdc_v1p0", 'p'));
+        assert!(!isa_has_letter("rv64imafdcv1p0", 'p'));
+        // A `p` that follows a LETTER, with no digit between, is the
+        // extension even though a version went past earlier in the segment.
+        assert!(isa_has_letter("rv64i2p1mp", 'p'));
+    }
+
+    /// The base is `rv64` or `rv32`, and a string with space around it is
+    /// still that string.
+    ///
+    /// Every case in this file is a bare `rv64...`: a 32-bit hart's string
+    /// and a string a firmware padded both went unread. QEMU's `virt -M
+    /// rv32` writes `rv32imafdcv`, and a blob that keeps the property as a
+    /// padded cell hands it over with the padding attached.
+    #[test]
+    fn a_32_bit_base_and_a_padded_string_are_read_the_same() {
+        assert!(isa_has_vector("rv32imafdcv"));
+        assert!(isa_has_vector("rv32imafdc_v1p0"));
+        assert!(!isa_has_vector("rv32imafdc"));
+        assert!(isa_has_hypervisor("rv32imafdch"));
+        assert!(isa_has_vector("  rv64imafdcv  "));
+        assert!(isa_has_vector("rv32imafdcv\n"));
+        assert!(!isa_has_vector("  rv64imafdc  "));
+        assert!(isa_has_sstc("  rv64imafdch_sstc "));
+    }
+
+    /// `from_cells` refuses a value that does not fit in the `u64` every
+    /// caller wants, and it refuses it when ANY cell above the bottom two
+    /// carries something -- not only when they all do.
+    ///
+    /// A `#address-cells = <4>` is legal and a `ranges` of a 64-bit bus
+    /// under a 128-bit one would bring one. With four cells, the pair above
+    /// the bottom two is where this is decided, and a mask that only
+    /// complains when both are set lets `<1 0 x y>` through as `x y`: an
+    /// address that is a real address and gets mapped, somewhere else.
+    #[test]
+    fn a_value_wider_than_64_bits_is_refused_whichever_cell_carries_it() {
+        assert_eq!(from_cells(&[0, 0, 1, 2], 4).ok(), Some(0x1_0000_0002));
+        assert!(from_cells(&[1, 0, 2, 3], 4).is_err(), "the top cell alone");
+        assert!(from_cells(&[0, 1, 2, 3], 4).is_err(), "the next one alone");
+        assert!(from_cells(&[1, 1, 2, 3], 4).is_err(), "and both");
+        assert_eq!(from_cells(&[1, 2], 2).ok(), Some(0x1_0000_0002));
+        assert_eq!(from_cells(&[0, 1, 2], 3).ok(), Some(0x1_0000_0002));
+        assert!(from_cells(&[1, 1, 2], 3).is_err());
+        assert!(from_cells(&[1, 2], 3).is_err(), "more cells than there are");
     }
 
     #[test]
@@ -2343,6 +2478,91 @@ mod ranges_tests {
         // existe y dejaria la ventana sin casar.
         assert_eq!(pci_space(0x0600_0000), 2, "el bit 26 entro en el espacio");
         assert_eq!(pci_space(0x3f00_0000), 3, "los bits 26-29 entraron");
+    }
+
+    /// Como se parte una direccion en espacio y numero, segun el formato del
+    /// bus en el que esta.
+    ///
+    /// Esto se media solo por sus efectos, a traves del `ranges` de la Pi 5,
+    /// y ahi los dos formatos van cada uno con su numero de celdas: nada
+    /// decia que un bus **corriente** no saca espacio de su primera celda ni
+    /// que una direccion de PCI **de una sola celda** no se puede leer. Lo
+    /// primero pondria en el espacio 2 el `reg` de cualquier nodo cuya
+    /// direccion empiece por `0x02`, que son los 32 MiB de `0x0200_0000`
+    /// --- donde la `virt` de QEMU tiene su flash --- y esa ventana no
+    /// existe, asi que el nodo se queda sin mapear. Lo segundo lee el numero
+    /// de cero celdas y da la direccion 0 con cara de buena.
+    #[test]
+    fn una_direccion_se_parte_segun_el_formato_de_su_bus() {
+        // Un bus corriente: todas las celdas son el numero, y el espacio es
+        // 0 aunque la primera celda tenga puestos los bits que en PCI serian
+        // el codigo de espacio.
+        assert_eq!(
+            AddrFormat::Plain.split(&[0x0200_0000, 0x1234], 2),
+            Some((0, 0x0200_0000_0000_1234))
+        );
+        assert_eq!(
+            AddrFormat::Plain.split(&[0x0200_0000], 1),
+            Some((0, 0x0200_0000)),
+            "una celda sola tambien es solo numero"
+        );
+        // Y uno de PCI: la primera celda son las banderas y el resto el
+        // numero, asi que hacen falta dos como minimo.
+        assert_eq!(
+            AddrFormat::Pci.split(&[0x0200_0000, 0, 0x1234], 3),
+            Some((2, 0x1234))
+        );
+        assert_eq!(
+            AddrFormat::Pci.split(&[0x4300_0000, 4, 0], 3),
+            Some((3, 0x4_0000_0000))
+        );
+        assert_eq!(
+            AddrFormat::Pci.split(&[0x0200_0000], 1),
+            None,
+            "una celda de banderas sin numero detras no es una direccion"
+        );
+        assert_eq!(AddrFormat::Pci.split(&[], 0), None);
+        // Y en los dos formatos, menos celdas de las que el bus declara.
+        assert_eq!(AddrFormat::Plain.split(&[1], 2), None);
+        assert_eq!(AddrFormat::Pci.split(&[0x0200_0000, 0], 3), None);
+    }
+
+    /// El `reg` de un nodo se traduce **entero**, no por su primer byte.
+    ///
+    /// Que `translate` mire la region entera ya tiene test, pero lo que le
+    /// pasa `parse_reg` es el tamano del propio `reg`, y eso no lo medía
+    /// nada: pasandole un cero, una region que empieza dentro de una ventana
+    /// y se sale por arriba se traduce igual, y el mapeo que sale de ahi
+    /// funciona hasta la primera pagina de mas --- que es justo el fallo que
+    /// la comprobacion de `translate` viene a evitar.
+    #[test]
+    fn un_reg_que_se_sale_de_su_ventana_no_tiene_direccion_de_cpu() {
+        let mut bus = None;
+        arbol_de_la_pi5().walk(&mut |n, _comp, props| {
+            if n.name == "ethernet@100000" {
+                bus = Some(props.clone());
+            }
+        });
+        let props = bus.expect("el nodo ethernet esta en el arbol");
+        // La ventana del `rp1` es `0xc0_40000000` + `0x410000`. Un `reg` que
+        // cabe entero se traduce.
+        let cabe = node(
+            "dev",
+            vec![prop("reg", cells(&[0xc0, 0x4040_0000, 0, 0x1000]))],
+            vec![],
+        );
+        assert!(parse_reg(&cabe, &props).is_ok());
+        // Y uno que empieza dentro y acaba fuera, no.
+        let se_sale = node(
+            "dev",
+            vec![prop("reg", cells(&[0xc0, 0x4040_0000, 0, 0x40_0000]))],
+            vec![],
+        );
+        assert_eq!(
+            parse_reg(&se_sale, &props),
+            Err(DeviceError::InvalidParam),
+            "la region se sale de la ventana por arriba"
+        );
     }
 
     /// Y el espacio **se casa**: un bus de PCI tiene una direccion cero en
