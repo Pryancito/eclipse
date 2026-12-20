@@ -96,3 +96,13 @@ fn new_memfd_is_held_to_the_same_answers() {
         .flags()
         .contains(OpenFlags::RDWR));
 }
+
+/// `memfd_create(2)` sets `O_LARGEFILE` on the file itself, as `open` does:
+/// a 32-bit program that maps a shm pool past 2 GiB is told `EOVERFLOW`
+/// without it.
+#[test]
+fn a_memfd_is_opened_large_file() {
+    let f = new_memfd("pool", 0).unwrap();
+    assert!(f.flags().contains(OpenFlags::LARGEFILE));
+    assert!(f.flags().contains(OpenFlags::RDWR));
+}

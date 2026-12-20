@@ -202,13 +202,17 @@ fn a_socket_nobody_reads_keeps_the_newest_messages_and_no_more() {
     for i in 0..=QUEUE_MAX {
         broadcast(&ev(&path(i), &[("SUBSYSTEM", "test")]));
     }
-    let all = drain(&sock);
+    // The length of the queue itself, not of what a drain takes: another
+    // test's broadcast lands while this one drains, and then the count is
+    // of messages over time and not of a queue.
+    let queued = sock.inner.queue.lock().len();
     assert!(
-        all.len() <= QUEUE_MAX,
+        queued <= QUEUE_MAX,
         "{} messages queued, {} is the most",
-        all.len(),
+        queued,
         QUEUE_MAX
     );
+    let all = drain(&sock);
     let has = |i: usize| {
         let want = path(i);
         all.iter()

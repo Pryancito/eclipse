@@ -212,3 +212,178 @@ fn a_shared_map_under_way_holds_off_the_write_seal() {
     let none = memfd_shared_map(&not_a_memfd(), true, true).unwrap();
     assert!(!none.write_sealed);
 }
+
+/// A mapping that is INSTALLED, and no longer only under way, holds
+/// `F_SEAL_WRITE` off just the same: the pending count covers the window
+/// between the seal check and the mapping, and the VMO's own mapping list
+/// covers the rest of the mapping's life. Without the second half a sender
+/// could keep a writable view of a buffer it then seals, and change it
+/// under a receiver that trusts the seal.
+#[test]
+fn an_installed_writable_mapping_holds_off_the_write_seal() {
+    use zircon_object::vm::{MMUFlags, VmAddressRegion, PAGE_SIZE};
+    let file = new_memfd("mapped", MFD_ALLOW_SEALING).unwrap();
+    let inode = file.inode();
+    inode.resize(PAGE_SIZE).unwrap();
+    let (vmo, _) = FileLike::get_vmo_shared(&*file, 0, PAGE_SIZE).unwrap();
+    let root = VmAddressRegion::new_root();
+    // The root of a libos address space starts at 0, where the host refuses
+    // a mapping, and the mock HAL maps with `MAP_FIXED` -- so the page this
+    // asks for is one the host has nothing at.
+    let where_free = a_page_the_host_has_nothing_at();
+    let addr = root
+        .map(Some(where_free), vmo.clone(), 0, PAGE_SIZE, MMUFlags::READ)
+        .unwrap();
+    assert!(vmo.has_writable_mapping(), "the mapping is not counted");
+    assert_eq!(
+        memfd_add_seals(&inode, F_SEAL_WRITE),
+        Err(LxError::EBUSY),
+        "sealed under a writable mapping"
+    );
+    root.unmap(addr, PAGE_SIZE).unwrap();
+    assert_eq!(memfd_add_seals(&inode, F_SEAL_WRITE), Ok(()));
+}
+
+/// `F_SEAL_FUTURE_WRITE` stops a shared writable mapping as `F_SEAL_WRITE`
+/// does: it leaves the mappings that exist alone, not the ones that come
+/// after it (`seal_check_write`).
+#[test]
+fn a_future_write_seal_stops_a_new_writable_mapping_too() {
+    let inode = sealable();
+    memfd_add_seals(&inode, F_SEAL_FUTURE_WRITE).unwrap();
+    assert_eq!(
+        memfd_shared_map(&inode, true, true).err(),
+        Some(LxError::EPERM),
+        "a writable shared map of a future-write-sealed file"
+    );
+    assert!(memfd_shared_map(&inode, false, true).unwrap().write_sealed);
+}
+
+/// `F_SEAL_EXEC` refuses a change of the THREE execute bits and nothing
+/// else: a `chmod` that only moves the read and write bits goes through,
+/// and no other seal has a say over the mode.
+#[test]
+fn the_exec_seal_refuses_exactly_the_three_execute_bits() {
+    let inode = sealable();
+    let mode = inode.metadata().unwrap().mode;
+    assert_eq!(mode & 0o111, 0, "a memfd is born without execute bits");
+    memfd_add_seals(&inode, F_SEAL_EXEC).unwrap();
+    assert!(
+        memfd_mode_allowed(&inode, 0o666),
+        "F_SEAL_EXEC refused a change of the read and write bits"
+    );
+    for x in [0o100u16, 0o010, 0o001] {
+        assert!(
+            !memfd_mode_allowed(&inode, mode | x),
+            "{:o} got through F_SEAL_EXEC",
+            x
+        );
+    }
+
+    // And the mode is nobody else's business.
+    let grow = sealable();
+    grow.resize(4096).unwrap();
+    memfd_add_seals(&grow, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE).unwrap();
+    assert!(
+        memfd_mode_allowed(&grow, 0o777),
+        "a seal that is not F_SEAL_EXEC refused a mode change"
+    );
+    assert!(memfd_mode_allowed(&not_a_memfd(), 0o777));
+}
+
+/// `F_SEAL_GROW` refuses a write that ends PAST the file and takes one that
+/// ends exactly at it (`shmem_write_begin`), and it is the only seal that
+/// looks at where a write ends.
+#[test]
+fn the_grow_seal_refuses_a_write_that_ends_past_the_file() {
+    let inode = sealable();
+    inode.resize(4096).unwrap();
+    memfd_add_seals(&inode, F_SEAL_GROW).unwrap();
+    assert!(
+        memfd_grow_allowed(&inode, 4096),
+        "a write that ends exactly at the end of the file"
+    );
+    assert!(memfd_grow_allowed(&inode, 0));
+    assert!(!memfd_grow_allowed(&inode, 4097));
+
+    let shrink = sealable();
+    shrink.resize(4096).unwrap();
+    memfd_add_seals(&shrink, F_SEAL_SHRINK | F_SEAL_WRITE).unwrap();
+    assert!(
+        memfd_grow_allowed(&shrink, 8192),
+        "a seal that is not F_SEAL_GROW refused a write past the end"
+    );
+    assert!(memfd_grow_allowed(&not_a_memfd(), u64::MAX));
+}
+
+/// A `PROT_READ` view of a descriptor open for WRITING holds `F_SEAL_WRITE`
+/// off as a writable one does: the mapping's ceiling keeps `WRITE`, so an
+/// `mprotect` could raise it after the seal went on. What asks for write
+/// access NOW (`VM_WRITE`) is a different question from what may ever
+/// (`VM_MAYWRITE`), and only the second one is the seal's.
+#[test]
+fn a_read_only_view_of_a_writable_descriptor_holds_off_the_write_seal() {
+    let inode = sealable();
+    let under_way = memfd_shared_map(&inode, false, true).unwrap();
+    assert!(!under_way.write_sealed);
+    assert_eq!(
+        memfd_add_seals(&inode, F_SEAL_WRITE),
+        Err(LxError::EBUSY),
+        "a mapping that may be made writable later"
+    );
+    drop(under_way);
+    memfd_add_seals(&inode, F_SEAL_WRITE).unwrap();
+}
+
+/// The bytes the OOM report blames on memfds are the sizes of the files,
+/// not their number: the report that traced the desktop OOM to ~456 MiB of
+/// live ramfs blocks is only worth reading if it says how much.
+#[test]
+fn the_stats_count_the_bytes_a_memfd_pins() {
+    let inode = sealable();
+    inode.resize(1 << 20).unwrap();
+    // `memfd_stats` only `try_lock`s the registry -- it is called from the
+    // OOM handler -- so a test running beside this one can make it answer
+    // zeros; ask again until it answers.
+    let mut bytes = 0;
+    for _ in 0..1000 {
+        let (created, live, b) = memfd_stats();
+        assert!(created >= 1 && live >= 1);
+        bytes = b;
+        if bytes > 0 {
+            break;
+        }
+    }
+    assert!(
+        bytes >= (1 << 20),
+        "{} bytes for a megabyte of memfd",
+        bytes
+    );
+}
+
+/// An address of this very process that nothing is mapped at, for the test
+/// above: `/proc/self/maps` says what is taken.
+fn a_page_the_host_has_nothing_at() -> usize {
+    extern crate std;
+    const PAGE: usize = 4096;
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("/proc/self/maps");
+    let mut want = 0x4000_0000usize;
+    for _ in 0..4096 {
+        let taken = maps.lines().any(|line| {
+            let mut ends = line.split(['-', ' ']);
+            match (ends.next(), ends.next()) {
+                (Some(from), Some(to)) => {
+                    let from = usize::from_str_radix(from, 16).unwrap_or(0);
+                    let to = usize::from_str_radix(to, 16).unwrap_or(0);
+                    want < to && from < want + PAGE
+                }
+                _ => false,
+            }
+        });
+        if !taken {
+            return want;
+        }
+        want += 0x1000_0000;
+    }
+    panic!("no free page in the host address space");
+}
