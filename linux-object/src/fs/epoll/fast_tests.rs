@@ -204,3 +204,30 @@ fn an_empty_pipe_stays_quiet_after_a_full_look() {
     assert!(!armed.fired(), "fired at once");
     assert!(armed.quiet());
 }
+
+/// A full look that finds an entry ready has to REMEMBER that it is ready.
+/// The quick look passes what was quiet, and a ready entry is not quiet --
+/// whatever its file publishes. Forgetting it made the wait after a quick
+/// look answer "nothing" with the fd ready, and an event loop whose files
+/// publish nothing (the case the quick look exists for) sat out a whole
+/// `FULL_LOOK_NS` window on every other call.
+#[test]
+fn an_entry_a_full_look_found_ready_is_not_passed_by_the_next_quick_look() {
+    let file = probe();
+    let ep = watching(&file);
+    assert_eq!(wait_once(&ep, 0), Some(alloc::vec![]), "arms it");
+    // Ready without a word about it: the quick look cannot know.
+    file.ready.store(true, Ordering::Relaxed);
+    next_look_quick(&ep);
+    assert_eq!(
+        wait_once(&ep, -1),
+        Some(alloc::vec![(IN, 7)]),
+        "the full look a wait takes before it sleeps finds it"
+    );
+    next_look_quick(&ep);
+    assert_eq!(
+        wait_once(&ep, 0),
+        Some(alloc::vec![(IN, 7)]),
+        "and the quick look after it does not pass an entry known to be ready"
+    );
+}
