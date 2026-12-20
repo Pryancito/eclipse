@@ -1025,6 +1025,25 @@ pub fn hub_port_tries(tries: u8, connection_changed: bool) -> Option<u8> {
     (tries < PORT_INIT_TRIES).then_some(tries + 1)
 }
 
+/// Whether a root port whose device could not be driven is tried again:
+/// the count of what it has been tried so far, and whether a device is
+/// still there to try (connected, and nothing driven on it).
+///
+/// `Some(n)` to try it again, with `n` the new count; `None` to leave it
+/// alone. [`port_action`] attaches a root port only when its connection
+/// has just changed, which is right for a device the driver will never
+/// drive, but it also means that a device whose FIRST try failed is never
+/// tried again: nothing changes on its port afterwards, so the driver is
+/// quiet with a keyboard sitting there, and only unplugging it or
+/// restarting the driver gets it back. That is what a cold boot hits,
+/// where the controller, the firmware's handoff and the device all come
+/// up at once. The count gives it Linux's four tries and then stops, so a
+/// device that cannot be driven does not keep the controller resetting
+/// its port for ever.
+pub fn root_port_retry(tries: u8, there: bool) -> Option<u8> {
+    (there && tries < PORT_INIT_TRIES).then_some(tries + 1)
+}
+
 /// What one look at a port being debounced decides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Debounce {
