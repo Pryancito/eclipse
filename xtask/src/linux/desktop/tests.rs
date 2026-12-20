@@ -1768,8 +1768,8 @@ fn sdl_policy_is_consistent_across_wrapper_profile_and_environment() {
     for (key, val) in [
         ("SDL_VIDEODRIVER", "wayland,x11"),
         ("SDL_VIDEO_DRIVER", "wayland,x11"),
-        ("SDL_AUDIODRIVER", "pulseaudio,alsa"),
-        ("SDL_AUDIO_DRIVER", "pulseaudio,alsa"),
+        ("SDL_AUDIODRIVER", "pulseaudio"),
+        ("SDL_AUDIO_DRIVER", "pulseaudio"),
         ("ALSOFT_DRIVERS", "pulse,alsa"),
         ("PULSE_SERVER", "unix:/run/pulse/native"),
         ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/0/bus"),

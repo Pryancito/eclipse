@@ -2677,8 +2677,8 @@ fn write_labwc_environment(rootfs: &Path) {
           # file. See docs/README-desktop.md, \"SDL\".\n\
           SDL_VIDEODRIVER=wayland,x11\n\
           SDL_VIDEO_DRIVER=wayland,x11\n\
-          SDL_AUDIODRIVER=pulseaudio,alsa\n\
-          SDL_AUDIO_DRIVER=pulseaudio,alsa\n\
+          SDL_AUDIODRIVER=pulseaudio\n\
+          SDL_AUDIO_DRIVER=pulseaudio\n\
           # OpenAL: Pulse first (native libpulse), ALSA fallback. PI-futexes\n\
           # are implemented, so pa_mutex_new() no longer aborts. See \"Juegos\"\n\
           # in docs/README-desktop.md.\n\
@@ -2951,8 +2951,8 @@ fn write_labwc_wrapper(rootfs: &Path) {
           # every underrun, ~100/s, flooding /tmp/pulseaudio.log.\n\
           : \"${SDL_VIDEODRIVER:=wayland,x11}\"; export SDL_VIDEODRIVER\n\
           : \"${SDL_VIDEO_DRIVER:=wayland,x11}\"; export SDL_VIDEO_DRIVER\n\
-          : \"${SDL_AUDIODRIVER:=pulseaudio,alsa}\"; export SDL_AUDIODRIVER\n\
-          : \"${SDL_AUDIO_DRIVER:=pulseaudio,alsa}\"; export SDL_AUDIO_DRIVER\n\
+          : \"${SDL_AUDIODRIVER:=pulseaudio}\"; export SDL_AUDIODRIVER\n\
+          : \"${SDL_AUDIO_DRIVER:=pulseaudio}\"; export SDL_AUDIO_DRIVER\n\
           # OpenAL (openal-soft: supertux2, gzdoom, ...): Pulse first, ALSA\n\
           # fallback. PI-futexes are implemented, so loading libpulse no longer\n\
           # aborts in pa_mutex_new(). ALSA still works: asound.conf routes it\n\
