@@ -2046,6 +2046,110 @@ mod tests {
         let fake = BlockDev::new(0, FakeDisk::new(512, 8).into_scheme(), String::from("fake"));
         assert!(fake.write_at_partial_async(100, &buf).is_none());
     }
+    /// A disk that answers reads but will not say how big it is, which is
+    /// what a driver that does not know reports as `block_count() == 0`.
+    struct SizelessDisk {
+        data: Vec<u8>,
+    }
+
+    impl Scheme for SizelessDisk {
+        fn name(&self) -> &str {
+            "sizeless"
+        }
+    }
+
+    impl BlockScheme for SizelessDisk {
+        fn read_block(&self, block_id: usize, buf: &mut [u8]) -> DeviceResult {
+            let off = block_id * 512;
+            if off + buf.len() > self.data.len() {
+                return Err(DeviceError::InvalidParam);
+            }
+            buf.copy_from_slice(&self.data[off..off + buf.len()]);
+            Ok(())
+        }
+        fn write_block(&self, _block_id: usize, _buf: &[u8]) -> DeviceResult {
+            Err(DeviceError::NotSupported)
+        }
+        fn flush(&self) -> DeviceResult {
+            Ok(())
+        }
+        fn block_count(&self) -> usize {
+            0
+        }
+    }
+
+    /// A disk that does not say its size is read as asked: there is no end
+    /// to stop at, so clamping to one would read **nothing** from every disk
+    /// whose driver does not answer `block_count`.
+    #[test]
+    fn a_disk_that_does_not_say_its_size_is_read_as_asked() {
+        let disk = Arc::new(SizelessDisk {
+            data: (0..4 * 512).map(|i| (i % 251) as u8).collect(),
+        });
+        let dev = BlockDev::new(0, disk.clone(), String::from("sizeless"));
+        assert_eq!(dev.metadata().unwrap().size, 0, "it says nothing");
+        let mut buf = [0u8; 512];
+        assert_eq!(
+            dev.read_at(512, &mut buf).unwrap(),
+            512,
+            "and is read as asked anyway"
+        );
+        assert_eq!(&buf[..4], &disk.data[512..516]);
+        // And so is a request that crosses sector boundaries.
+        let mut buf = [0u8; 600];
+        assert_eq!(dev.read_at(100, &mut buf).unwrap(), 600);
+        assert_eq!(&buf[..], &disk.data[100..700]);
+    }
+
+    /// A request for no bytes reaches the disk not at all: it is how a
+    /// program asks whether the node is there. Asking the driver for the
+    /// sector around a zero-length read is an I/O a disk that cannot do
+    /// synchronous reads answers with an error, so a `read(fd, buf, 0)` on
+    /// a served disk would fail.
+    #[test]
+    fn a_request_for_no_bytes_does_not_reach_the_disk() {
+        let disk = Arc::new(AsyncDisk {
+            data: Mutex::new((0..8 * 512).map(|i| (i % 251) as u8).collect()),
+        });
+        let dev = BlockDev::new(0, disk.clone(), String::from("async"));
+        // `AsyncDisk` answers every synchronous call with an error, so these
+        // pass only if nothing was asked of it. The offsets are deliberately
+        // not sector-aligned: that is the path that reads a sector first.
+        let mut nothing: [u8; 0] = [];
+        assert_eq!(dev.read_at(100, &mut nothing), Ok(0));
+        assert_eq!(dev.write_at(100, &[]), Ok(0));
+        // And the awaited partial write declines an empty one rather than
+        // reading and writing back a sector that is not changing.
+        assert!(dev.write_at_partial_async(100, &[]).is_none());
+        assert_eq!(
+            disk.data.lock()[..8 * 512],
+            (0..8 * 512).map(|i| (i % 251) as u8).collect::<Vec<u8>>()[..],
+            "nothing on the disk changed"
+        );
+    }
+
+    /// The whole-sector middle of a partial write is measured from what the
+    /// **head** took, not from the length of the request: with a head of 412
+    /// bytes and 1100 to write, counting from the length writes 1024 bytes
+    /// of middle where 512 belong -- half a kilobyte of the caller's buffer
+    /// landing a sector further on than it should.
+    #[test]
+    fn the_middle_of_a_partial_write_is_measured_from_what_the_head_took() {
+        let disk = Arc::new(AsyncDisk {
+            data: Mutex::new((0..8 * 512).map(|i| (i % 251) as u8).collect()),
+        });
+        let dev = BlockDev::new(0, disk.clone(), String::from("async"));
+        let before = disk.data.lock().clone();
+        // 1100 is the length that tells the two apart: (1100 - 412) / 512 is
+        // one sector, 1100 / 512 is two.
+        let buf: Vec<u8> = (0..1100).map(|i| 0x40 | (i % 63) as u8).collect();
+        let n = async_std::task::block_on(dev.write_at_partial_async(100, &buf).unwrap());
+        assert_eq!(n.unwrap(), 1100);
+        let after = disk.data.lock().clone();
+        assert_eq!(&after[..100], &before[..100]);
+        assert_eq!(&after[100..1200], &buf[..], "exactly what was asked for");
+        assert_eq!(&after[1200..], &before[1200..], "and not a byte more");
+    }
 }
 
 /// El sufijo de letras de un disco por su posición: 0 -> `a`, 25 -> `z`,

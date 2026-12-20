@@ -295,6 +295,80 @@ mod tests {
         assert_eq!(Iov::decode(&wrap.encode()), None);
     }
 
+    /// The bounds themselves, on both counts and both totals.
+    ///
+    /// `IOV_MAX` ranges is allowed and one more is not; the test above only
+    /// had `IOV_MAX + 1`, so a check written one off (`>=`) refused the
+    /// largest legal `readv` and answered the same for every case there was.
+    #[test]
+    fn as_many_ranges_as_a_slot_carries_is_not_too_many() {
+        for n in [1usize, IOV_MAX - 1, IOV_MAX] {
+            let iov = Iov {
+                ins: alloc::vec![(0x1000, 8); n],
+                outs: alloc::vec![(0x2000, 8); n],
+            };
+            assert_eq!(
+                Iov::decode(&iov.encode()),
+                Some(iov),
+                "{} ranges each way is what a slot carries",
+                n
+            );
+        }
+        let too_many = Iov {
+            ins: alloc::vec![(0, 1); IOV_MAX],
+            outs: alloc::vec![(0, 1); IOV_MAX + 1],
+        };
+        assert_eq!(
+            Iov::decode(&too_many.encode()),
+            None,
+            "and the OUT count is bounded as well as the in one"
+        );
+    }
+
+    /// What the server WRITES BACK has to fit a slot too, and the bound is
+    /// its own: the ranges and what they read take their room out of the
+    /// same slot, so the two totals are measured apart.
+    ///
+    /// Nothing measured the out side at all -- dropping that half of the
+    /// check passed the whole suite -- and nothing sat on either bound
+    /// exactly, so a check written as `>=` answered the same for every case
+    /// there was.
+    #[test]
+    fn what_comes_back_fits_a_slot_and_the_bound_is_the_slot_itself() {
+        // Exactly a slot, out: room for every byte, and the ranges do not
+        // come out of it.
+        let full_out = Iov {
+            ins: alloc::vec![],
+            outs: alloc::vec![(0x1000, SLOT_LEN as u64)],
+        };
+        assert_eq!(Iov::decode(&full_out.encode()), Some(full_out));
+        // One byte more, out: refused.
+        let over_out = Iov {
+            ins: alloc::vec![],
+            outs: alloc::vec![(0x1000, SLOT_LEN as u64 + 1)],
+        };
+        assert_eq!(Iov::decode(&over_out.encode()), None);
+        // Split over two ranges, so it is the TOTAL that is bounded.
+        let split_out = Iov {
+            ins: alloc::vec![],
+            outs: alloc::vec![(0x1000, SLOT_LEN as u64 - 3), (0x2000, 4)],
+        };
+        assert_eq!(Iov::decode(&split_out.encode()), None);
+        // In: a slot less the room the ranges themselves take is the most
+        // that fits, and one byte more is refused.
+        let room = SLOT_LEN as u64 - Iov::len_of(1, 0) as u64;
+        let full_in = Iov {
+            ins: alloc::vec![(0x1000, room)],
+            outs: alloc::vec![],
+        };
+        assert_eq!(Iov::decode(&full_in.encode()), Some(full_in));
+        let over_in = Iov {
+            ins: alloc::vec![(0x1000, room + 1)],
+            outs: alloc::vec![],
+        };
+        assert_eq!(Iov::decode(&over_in.encode()), None);
+    }
+
     #[test]
     fn a_message_comes_back_as_it_went() {
         let m = Msg {
@@ -342,6 +416,23 @@ mod tests {
         assert_eq!(ioctl_carries(0x8178_5501), (0, 0x178));
     }
 
+    /// The size field is FOURTEEN bits (16-29), not thirteen. Every command
+    /// in the tests above carries less than `0x2000` bytes, so a mask one
+    /// bit short answered the same for all of them -- and then a big one
+    /// would be read as `size & 0x1fff`, which is to say the server would be
+    /// handed a window `0x2000` bytes short of what the caller asked about.
+    #[test]
+    fn the_size_a_command_carries_is_fourteen_bits_wide() {
+        // _IOR('U', 0x10, [u8; 0x2000]): the bit that a 13-bit mask drops.
+        assert_eq!(ioctl_carries(0xa000_5510), (0, 0x2000));
+        // _IOW with the field full.
+        assert_eq!(ioctl_carries(0x7fff_4500), (0x3fff, 0));
+        // _IOWR with the field full, both ways.
+        assert_eq!(ioctl_carries(0xffff_4500), (0x3fff, 0x3fff));
+        // And just below the bit, which a short mask also gets right.
+        assert_eq!(ioctl_carries(0x9fff_5510), (0, 0x1fff));
+    }
+
     #[test]
     fn a_server_errno_is_one_a_device_answers_or_eio() {
         assert_eq!(errno_of(-11), 11);
@@ -349,5 +440,38 @@ mod tests {
         assert_eq!(errno_of(-77), 77);
         assert_eq!(errno_of(-4), 5);
         assert_eq!(errno_of(-100_000), 5);
+        // Every errno of the list, so dropping one from it is not silent.
+        for e in [
+            1i64, 2, 5, 6, 11, 12, 13, 14, 16, 19, 22, 25, 28, 32, 38, 75, 77, 95, 110,
+        ] {
+            assert_eq!(errno_of(-e), e as usize, "errno {}", e);
+        }
+        // And one that is not on it, on either side of the list's edges.
+        for other in [3i64, 4, 76, 78, 94, 96, 109, 111] {
+            assert_eq!(errno_of(-other), 5, "{} is not one a device answers", other);
+        }
+    }
+
+    /// A `status` is sixty-four bits wide, and one that does not fit in
+    /// thirty-two is a server talking nonsense, not the errno of its low
+    /// half: cut to an `i32`, `-(2^32 + 1)` reads as `-1` and would come
+    /// back as `EPERM` -- an answer a caller acts on -- instead of the
+    /// `EIO` that says the device failed.
+    #[test]
+    fn a_status_too_wide_for_an_errno_is_the_device_failing() {
+        for wide in [
+            -(1i64 << 32) - 1,
+            -(1i64 << 32) - 11,
+            -(1i64 << 40),
+            i64::MIN + 1,
+        ] {
+            assert_eq!(errno_of(wide), 5, "status {:#x}", wide);
+        }
+        // The same number as a reply, the way a caller reads one.
+        let m = Msg {
+            b: (-(1i64 << 32) - 1) as u64,
+            ..Msg::default()
+        };
+        assert_eq!(errno_of(m.status()), 5);
     }
 }

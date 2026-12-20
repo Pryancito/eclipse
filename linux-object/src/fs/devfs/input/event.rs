@@ -1338,4 +1338,75 @@ mod frame_tests {
         assert_eq!(u16::from_ne_bytes([raw[18], raw[19]]), REL_X);
         assert_eq!(i32::from_ne_bytes(raw[20..24].try_into().unwrap()), -5);
     }
+
+    /// The clock the client asked for is the one that **stamps**, not just
+    /// the one the node remembers. The wall clock is seconds since 1970 and
+    /// the monotonic one is seconds since boot, so a frame stamped with the
+    /// wrong one is decades out -- and libinput reads the stamps to tell a
+    /// double click from two clicks.
+    #[test]
+    fn the_stamp_on_a_frame_comes_from_the_clock_that_was_asked_for() {
+        let wall = TimeVal::now().sec;
+        let since_boot = TimeVal::now_monotonic().sec;
+        assert!(
+            wall > since_boot + 60 * 60 * 24 * 365,
+            "this test needs the two clocks to be far apart: wall {} boot {}",
+            wall,
+            since_boot
+        );
+
+        let mut dev = inner();
+        dev.set_clock(1).unwrap();
+        dev.handle_input_event(&rel(0, 1));
+        dev.handle_input_event(&syn());
+        let stamp = dev.buf.front().expect("a frame is queued").time.sec;
+        assert!(
+            stamp < wall,
+            "a monotonic frame is stamped since boot, not since 1970: {}",
+            stamp
+        );
+
+        let mut dev = inner();
+        dev.set_clock(0).unwrap();
+        dev.handle_input_event(&rel(0, 1));
+        dev.handle_input_event(&syn());
+        let stamp = dev.buf.front().expect("a frame is queued").time.sec;
+        assert!(
+            stamp >= wall,
+            "a realtime frame is stamped since 1970: {}",
+            stamp
+        );
+    }
+
+    /// Neither the `SYN_DROPPED` nor the event behind it closes a packet, so
+    /// an overflow leaves **nothing** readable until the next `SYN_REPORT`.
+    /// Leaving the old count standing hands the client a frame made of the
+    /// marker and half of whatever came after it, which is the torn frame
+    /// `SYN_DROPPED` exists to avoid.
+    #[test]
+    fn an_overflow_leaves_nothing_readable_until_the_next_frame_closes() {
+        let mut dev = inner();
+        // One closed frame first, so there is a packet count to leave behind.
+        dev.handle_input_event(&rel(0, 1));
+        dev.handle_input_event(&syn());
+        assert!(dev.can_read(), "the first frame is readable");
+        // Then overflow the queue, exactly once, without ever closing
+        // another frame: two events are already in it, so the push that
+        // takes the queue past its capacity is the (BUF_CAPACITY - 1)th.
+        for i in 0..(BUF_CAPACITY - 1) {
+            dev.handle_input_event(&rel(0, i as i32));
+        }
+        assert_eq!(dev.buf.len(), 2, "the marker and the event that overflowed");
+        assert!(
+            !dev.can_read(),
+            "the marker and the event behind it are not a frame"
+        );
+        let mut buf = [0u8; 64 * 24];
+        assert_eq!(dev.read_at(&mut buf), Err(FsError::Again));
+        // And the next SYN_REPORT closes a frame of exactly those three.
+        dev.handle_input_event(&syn());
+        assert!(dev.can_read());
+        let n = dev.read_at(&mut buf).expect("the frame is readable");
+        assert_eq!(n, 3 * size_of::<TimedInputEvent>(), "dropped, event, syn");
+    }
 }

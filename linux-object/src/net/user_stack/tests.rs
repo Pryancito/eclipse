@@ -2458,3 +2458,244 @@ fn the_link_reads_so_many_messages_at_a_time() {
     drop(stack);
     let _next = stack_of(&link);
 }
+
+/// What a socket holds unread, which every test above uses by name: a
+/// quarter of a mebibyte, as Linux's default `net.core.rmem_default` is
+/// 208 KiB and its maximum 256.
+#[test]
+fn a_socket_holds_a_quarter_of_a_mebibyte_unread() {
+    assert_eq!(RX_QUEUE_BYTES, 256 * 1024);
+}
+
+/// The queue's limit is inclusive: a datagram that fills it to the byte,
+/// its entry counted, is taken, and one byte more is dropped.
+#[test]
+fn a_datagram_that_fills_the_queue_to_the_byte_is_taken() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let big = alloc::vec![7u8; 60_000];
+    let room = RX_QUEUE_BYTES - 4 * big.len() - 5 * DATAGRAM_COST;
+    let mut buf = alloc::vec![0u8; 65536];
+    for (size, taken) in [(room, true), (room + 1, false)] {
+        let a = stack.socket();
+        for _ in 0..4 {
+            stack.arrives(a.sock, HOST, 1, &big);
+        }
+        stack.arrives(a.sock, HOST, 2, &alloc::vec![9u8; size]);
+        for _ in 0..4 {
+            assert_eq!(recv(&a, &mut buf), (Ok(big.len()), at(HOST, 1)));
+        }
+        let last = recv(&a, &mut buf);
+        if taken {
+            assert_eq!(last, (Ok(size), at(HOST, 2)), "it fits to the byte");
+        } else {
+            assert_eq!(last.0, Err(LxError::EAGAIN), "one byte more does not");
+        }
+    }
+}
+
+/// What a connected socket drops because it is not its peer's gives its
+/// room back: otherwise a queue full of another's datagrams is a queue that
+/// never takes its peer's again.
+#[test]
+fn what_a_connected_socket_drops_gives_its_room_back() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let a = stack.socket();
+    async_std::task::block_on(Socket::connect(&a, Endpoint::Ip(at(HOST, 7)))).unwrap();
+    let big = alloc::vec![7u8; 60_000];
+    for _ in 0..4 {
+        stack.arrives(a.sock, HOST, 9, &big);
+    }
+    let mut buf = alloc::vec![0u8; 65536];
+    assert_eq!(
+        recv(&a, &mut buf).0,
+        Err(LxError::EAGAIN),
+        "none of that is its peer's"
+    );
+    for _ in 0..4 {
+        stack.arrives(a.sock, HOST, 7, &big);
+    }
+    for _ in 0..4 {
+        assert_eq!(
+            recv(&a, &mut buf),
+            (Ok(big.len()), at(HOST, 7)),
+            "and the room is there for its peer's"
+        );
+    }
+}
+
+/// A read that empties the queue of a socket whose reading side is shut
+/// leaves it readable: what is left to read there is the end.
+#[test]
+fn a_read_that_empties_a_shut_queue_leaves_the_end_to_read() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let a = stack.socket();
+    stack.arrives(a.sock, HOST, 1, b"queued");
+    assert_eq!(Socket::shutdown(&a, 0), Err(LxError::ENOTCONN));
+    let mut buf = [0u8; 16];
+    assert_eq!(recv(&a, &mut buf).0, Ok(6));
+    assert!(readable(&a), "the end is still there to read");
+    assert_eq!(recv(&a, &mut buf).0, Ok(0));
+}
+
+/// A read that waits is woken by an error to be told, not only by a
+/// datagram: `__udp4_lib_err` wakes whoever waits
+/// (`sk_error_report`), and without it a program that waits for an
+/// answer that will never come waits for ever.
+#[test]
+fn a_read_that_waits_is_woken_by_an_error() {
+    use core::task::{Context, Waker};
+    let _g = LOCK.lock();
+    let stack = stack();
+    let a = connected(&stack);
+    // Blocking, as a program's socket is unless it says otherwise.
+    FileLike::set_flags(&a, OpenFlags::RDWR).unwrap();
+    assert_eq!(Socket::write(&a, b"ping", None), Ok(4));
+    let mut buf = [0u8; 16];
+    let mut read = Socket::read(&a, &mut buf);
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        read.as_mut().poll(&mut cx).is_pending(),
+        "nothing to read and no error: it waits"
+    );
+    stack.undelivered(a.sock, HOST, 7, 3, 3);
+    let woken = read.as_mut().poll(&mut cx);
+    let core::task::Poll::Ready((answer, _)) = woken else {
+        panic!("the error did not wake it");
+    };
+    assert_eq!(answer, Err(LxError::ECONNREFUSED));
+}
+
+/// A port a connection left behind goes at its time, which the next socket
+/// to ask for the port finds out for itself; and a socket that asks for any
+/// port is given the next number, not the one before it over again.
+#[test]
+fn a_port_left_behind_goes_at_its_time_and_the_next_given_is_the_next_number() {
+    let mut ports = Ports::default();
+    let plain = Sharing::default();
+    let now = kernel_hal::timer::timer_now();
+    ports.take(5000, Takes::Four, None, 1, plain).unwrap();
+    ports.linger(5000, 1, now + TIME_WAIT);
+    assert_eq!(
+        ports.take(5000, Takes::Four, None, 2, plain),
+        Err(LxError::EADDRINUSE),
+        "what a connection left keeps the port"
+    );
+    ports.take(5001, Takes::Four, None, 3, plain).unwrap();
+    ports.linger(5001, 3, now);
+    assert_eq!(
+        ports.take(5001, Takes::Four, None, 4, plain),
+        Ok(5001),
+        "and a time already up is swept by the next to ask"
+    );
+    let mut ports = Ports::default();
+    let first = ports.take(0, Takes::Four, None, 1, plain).unwrap();
+    ports.free(first, 1);
+    assert_eq!(
+        ports.take(0, Takes::Four, None, 2, plain),
+        Ok(first + 1),
+        "the next number, not the same one again"
+    );
+}
+
+/// A socket may listen again -- a second `listen` only changes the backlog
+/// -- and two holds left behind that are not alike are two.
+#[test]
+fn a_socket_listens_again_and_two_unlike_holds_are_left_apart() {
+    let mut ports = Ports::default();
+    let plain = Sharing::default();
+    ports.take(5100, Takes::Four, None, 1, plain).unwrap();
+    assert_eq!(ports.listen(5100, 1), Ok(()));
+    assert_eq!(
+        ports.listen(5100, 1),
+        Ok(()),
+        "the socket that listens is not in its own way"
+    );
+    let mut ports = Ports::default();
+    let here = Some(IpAddress::Ipv4(Ipv4Address(HOST)));
+    let there = Some(IpAddress::Ipv4(Ipv4Address(STACK_ADDR)));
+    let now = kernel_hal::timer::timer_now();
+    ports.take(5200, Takes::Four, here, 1, plain).unwrap();
+    ports.take(5200, Takes::Four, there, 2, plain).unwrap();
+    ports.linger(5200, 1, now + TIME_WAIT);
+    ports.linger(5200, 2, now + TIME_WAIT);
+    assert_eq!(
+        ports.taken.get(&5200).map(Vec::len),
+        Some(2),
+        "one hold each: they are at different addresses"
+    );
+    for at in [here, there] {
+        assert_eq!(
+            ports.take(5200, Takes::Four, at, 3, plain),
+            Err(LxError::EADDRINUSE),
+            "each keeps its own address"
+        );
+    }
+}
+
+/// Of two sockets that share a port at one address, what arrives there is
+/// the one that took it last; and a socket bound to an address has what is
+/// sent there over one that took the port at every address.
+#[test]
+fn the_last_socket_at_an_address_has_the_port_and_an_address_beats_every_address() {
+    let mut bound = Holders::default();
+    let here = IpAddress::Ipv4(Ipv4Address(HOST));
+    let elsewhere = IpAddress::Ipv4(Ipv4Address(STACK_ADDR));
+    bound.insert(5300, 1, Takes::Four, None);
+    bound.insert(5300, 2, Takes::Four, Some(here));
+    bound.insert(5300, 3, Takes::Four, Some(here));
+    assert_eq!(
+        bound.get(5300, false, here),
+        Some(3),
+        "the one that took it last"
+    );
+    assert_eq!(
+        bound.get(5300, false, elsewhere),
+        Some(1),
+        "and anywhere else the one that has every address"
+    );
+    bound.remove(5300, 3);
+    assert_eq!(bound.get(5300, false, here), Some(2));
+}
+
+/// A datagram for a socket of this machine whose queue is full is lost, and
+/// the send answers that it went: a full receive buffer drops, it does not
+/// refuse, and the datagram was that socket's all the same (it is not for
+/// the stack to deliver).
+#[test]
+fn a_datagram_for_a_full_socket_of_this_machine_is_lost_and_not_refused() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let here = [127, 0, 0, 1];
+    let server = stack.socket();
+    assert_eq!(Socket::bind(&server, any(5354)), Ok(0));
+    let client = stack.socket();
+    let big = alloc::vec![7u8; 60_000];
+    for _ in 0..4 {
+        stack.arrives(server.sock, HOST, 1, &big);
+    }
+    // Full to the byte, so that what the client sends finds no room.
+    let room = RX_QUEUE_BYTES - 4 * big.len() - 5 * DATAGRAM_COST;
+    stack.arrives(server.sock, HOST, 1, &alloc::vec![9u8; room]);
+    while stack.told().is_some() {}
+    // Connected, so that it would hear of a datagram nobody took.
+    async_std::task::block_on(Socket::connect(&client, to(here, 5354).unwrap())).unwrap();
+    assert_eq!(
+        Socket::write(&client, b"lost", None),
+        Ok(4),
+        "the sender is told it went"
+    );
+    assert_eq!(
+        Socket::write(&client, b"again", None),
+        Ok(5),
+        "and a datagram there was no room for is no error of its"
+    );
+    assert_eq!(
+        stack.told(),
+        Some(bind_message(client.sock, port(&client), Takes::Four, None)),
+        "the sender's port is all the stack hears"
+    );
+    assert_eq!(stack.told(), None, "the datagram never leaves the machine");
+}

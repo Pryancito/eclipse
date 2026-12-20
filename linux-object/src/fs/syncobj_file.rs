@@ -1667,6 +1667,313 @@ mod sync_file_poll_tests {
         drop(fd);
         let _ = zcore_drivers::scheme::syncobj::destroy(handle);
     }
+
+    /// `dma_fence_timestamp`: when this kernel first SAW the fence signaled.
+    /// A fence that was already met at export is stamped then, and every
+    /// later look reports that same instant.
+    ///
+    /// The timestamp the one test here had compared two looks taken
+    /// back-to-back, and the clock does not always move between them: both
+    /// "latched" and "re-read each time" answer the same number, so neither
+    /// was measured. Wait for the clock before asking again.
+    #[test]
+    fn the_timestamp_of_a_fence_is_when_it_was_first_seen_and_never_moves() {
+        // Signalling a syncobj runs the process-wide point-advance hook, and
+        // that walk prunes the `sync_file` waiter registry on THIS thread --
+        // which is the contract the serial's own comment states. See it.
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        let a = zcore_drivers::scheme::syncobj::create(false);
+        assert!(zcore_drivers::scheme::syncobj::timeline_signal(a, 1));
+        assert!(zcore_drivers::scheme::syncobj::add_ref(a));
+        let fence = SyncobjHandle::new_sync_file(a, 1);
+        let exported_at = now_ns();
+        after_the_clock_moves(exported_at);
+
+        let mut entry = SyncFenceInfo {
+            obj_name: [0; 32],
+            driver_name: [0; 32],
+            status: 0,
+            flags: 0,
+            timestamp_ns: 0,
+        };
+        let mut info = SyncFileInfo {
+            name: [0; 32],
+            status: 0,
+            flags: 0,
+            num_fences: 1,
+            pad: 0,
+            sync_fence_info: &mut entry as *mut SyncFenceInfo as u64,
+        };
+        let arg = &mut info as *mut SyncFileInfo as usize;
+        assert_eq!(fence.ioctl(SYNC_IOC_FILE_INFO as usize, arg, 0, 0), Ok(0));
+        assert_eq!(entry.status, 1, "the point was met before the export");
+        let first = entry.timestamp_ns;
+        assert!(
+            first != 0 && first <= exported_at,
+            "a fence met at export is stamped at the export, not when it is \
+             first asked about: {} is past {}",
+            first,
+            exported_at
+        );
+
+        let asked_at = now_ns();
+        after_the_clock_moves(asked_at);
+        entry.timestamp_ns = 0;
+        assert_eq!(fence.ioctl(SYNC_IOC_FILE_INFO as usize, arg, 0, 0), Ok(0));
+        assert_eq!(
+            entry.timestamp_ns, first,
+            "the timestamp is latched on the first look, not taken again"
+        );
+        drop(fence);
+        assert!(zcore_drivers::scheme::syncobj::destroy(a));
+    }
+
+    /// Spin until the monotonic clock is past `from`, so that two things
+    /// that happen "at different times" carry different numbers. Bounded:
+    /// a test that waits for a clock must fail with a name, not hang.
+    fn after_the_clock_moves(from: u64) {
+        for _ in 0..200_000_000u64 {
+            if now_ns() > from {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        panic!("the monotonic clock did not move past {}", from);
+    }
+
+    /// A waker that counts, for the publishes that nothing else can observe:
+    /// `poll` answers from the fence itself, so only a subscriber can tell
+    /// whether READABLE ever reached the EventBus.
+    struct WakeCount(core::sync::atomic::AtomicUsize);
+
+    impl alloc::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counting_waker() -> (Arc<WakeCount>, core::task::Waker) {
+        let count = Arc::new(WakeCount(core::sync::atomic::AtomicUsize::new(0)));
+        (count.clone(), core::task::Waker::from(count))
+    }
+
+    /// Exporting a fence whose point has EXACTLY been reached takes neither
+    /// of the two things an in-flight fence needs: no waiter in the registry
+    /// (nothing can advance a point that is already past), and READABLE is
+    /// published up front, so a `sys_poll` that subscribes afterwards is
+    /// woken at once instead of parking on a bus nobody will set again.
+    #[test]
+    fn a_fence_already_met_at_export_needs_no_waiter_and_is_published() {
+        // Signalling a syncobj runs the process-wide point-advance hook, and
+        // that walk prunes the `sync_file` waiter registry on THIS thread --
+        // which is the contract the serial's own comment states. See it.
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        let a = zcore_drivers::scheme::syncobj::create(false);
+        assert!(zcore_drivers::scheme::syncobj::timeline_signal(a, 7));
+        assert!(zcore_drivers::scheme::syncobj::add_ref(a));
+        let waiting = pending_waiter_count();
+        // The point of the fence IS the point the syncobj is at: the border
+        // itself, which is what EXEC leaves behind before it returns.
+        let fence = SyncobjHandle::new_sync_file(a, 7);
+        assert_eq!(
+            pending_waiter_count(),
+            waiting,
+            "a point already reached is not something to wait for"
+        );
+        let (count, waker) = counting_waker();
+        let _sub = fence.subscribe_readiness(PollEvents::IN, &waker);
+        assert_eq!(
+            count.0.load(Ordering::SeqCst),
+            1,
+            "READABLE must already be on the bus of a fence met at export, or \
+             a poll that subscribes parks for ever on a fence that is ready"
+        );
+        drop(fence);
+        assert!(zcore_drivers::scheme::syncobj::destroy(a));
+    }
+
+    /// A fence signals once and stays signaled: `dma_fence_signal` is a one
+    /// way door, and the object the fence came from is not what is asked
+    /// afterwards. A client that exports a SYNC_FD and drops its syncobj
+    /// (`xcb_dri3_free_syncobj` right after the present) must not turn its
+    /// own completed fence back into one in flight.
+    #[test]
+    fn a_fence_that_signaled_stays_signaled_after_its_syncobj_is_gone() {
+        // Signalling a syncobj runs the process-wide point-advance hook, and
+        // that walk prunes the `sync_file` waiter registry on THIS thread --
+        // which is the contract the serial's own comment states. See it.
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        let a = zcore_drivers::scheme::syncobj::create(false);
+        assert!(zcore_drivers::scheme::syncobj::timeline_signal(a, 1));
+        assert!(zcore_drivers::scheme::syncobj::add_ref(a));
+        let fence = SyncobjHandle::new_sync_file(a, 1);
+        assert!(fence.poll(PollEvents::IN).expect("poll").read);
+        // Both references go: the creator's and the one the export took.
+        assert!(zcore_drivers::scheme::syncobj::destroy(a));
+        assert!(zcore_drivers::scheme::syncobj::destroy(a));
+        assert_eq!(
+            zcore_drivers::scheme::syncobj::query(a),
+            None,
+            "the object is gone"
+        );
+        assert!(
+            fence
+                .poll(PollEvents::IN)
+                .expect("poll after the object died")
+                .read,
+            "the fence latched signaled; asking the table again must not take \
+             that back"
+        );
+        drop(fence);
+    }
+
+    /// A syncobj that disappears while a sync_file waits on it can never
+    /// reach its point: the waiter is dropped and the fd stays in flight, so
+    /// Mesa times out the way it does on Linux. Calling it ready would hand
+    /// the compositor a fence the GPU never wrote.
+    #[test]
+    fn a_syncobj_that_disappears_drops_its_waiter_without_making_the_fd_ready() {
+        // The `sync_file` waiter registry this test puts an entry in is
+        // process-wide, and the test that asks whether anybody is waiting
+        // runs on another thread. See the serial's own comment.
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        let a = zcore_drivers::scheme::syncobj::create(false);
+        assert!(zcore_drivers::scheme::syncobj::add_ref(a));
+        let fence = SyncobjHandle::new_sync_file(a, 4);
+        let waiting = pending_waiter_count();
+        assert!(waiting > 0, "point 4 is in flight: somebody waits for it");
+        assert!(zcore_drivers::scheme::syncobj::destroy(a));
+        assert!(zcore_drivers::scheme::syncobj::destroy(a));
+        assert_eq!(zcore_drivers::scheme::syncobj::query(a), None);
+        wake_ready_waiters();
+        assert_eq!(
+            pending_waiter_count(),
+            waiting - 1,
+            "the waiter of an object that is gone is retired"
+        );
+        assert!(
+            !fence.poll(PollEvents::IN).expect("poll").read,
+            "a fence whose syncobj vanished never signaled"
+        );
+        drop(fence);
+    }
+
+    /// `dma_fence_unwrap_merge` folds two points of ONE syncobj (one fence
+    /// context) into the later of the two: a merge is ready when both are,
+    /// and the later point covers the earlier. The listing must say so --
+    /// one fence, pending until the LATER point lands.
+    #[test]
+    fn a_merge_folds_two_points_of_one_syncobj_into_the_later_one() {
+        // Signalling a syncobj runs the process-wide point-advance hook, and
+        // that walk prunes the `sync_file` waiter registry on THIS thread --
+        // which is the contract the serial's own comment states. See it.
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        let a = zcore_drivers::scheme::syncobj::create(true);
+        assert!(zcore_drivers::scheme::syncobj::add_ref(a));
+        let early = SyncobjHandle::new_sync_file(a, 5);
+        assert!(zcore_drivers::scheme::syncobj::add_ref(a));
+        let late = SyncobjHandle::new_sync_file(a, 9);
+        let merged = early.merge(&late, &[0; 32]).expect("two sync_files merge");
+
+        let mut entry = SyncFenceInfo {
+            obj_name: [0; 32],
+            driver_name: [0; 32],
+            status: 7,
+            flags: 7,
+            timestamp_ns: 7,
+        };
+        let mut info = SyncFileInfo {
+            name: [0; 32],
+            status: 0,
+            flags: 0,
+            num_fences: 1,
+            pad: 0,
+            sync_fence_info: &mut entry as *mut SyncFenceInfo as u64,
+        };
+        let arg = &mut info as *mut SyncFileInfo as usize;
+        assert_eq!(merged.ioctl(SYNC_IOC_FILE_INFO as usize, arg, 0, 0), Ok(0));
+        assert_eq!(
+            info.num_fences, 1,
+            "two points of one context are one fence"
+        );
+        assert_eq!(entry.status, 0, "neither point has landed");
+
+        assert!(zcore_drivers::scheme::syncobj::timeline_signal(a, 5));
+        wake_ready_waiters();
+        assert_eq!(merged.ioctl(SYNC_IOC_FILE_INFO as usize, arg, 0, 0), Ok(0));
+        assert_eq!(
+            entry.status, 0,
+            "the fence the merge kept is the LATER point, still in flight"
+        );
+
+        assert!(zcore_drivers::scheme::syncobj::timeline_signal(a, 9));
+        wake_ready_waiters();
+        assert_eq!(merged.ioctl(SYNC_IOC_FILE_INFO as usize, arg, 0, 0), Ok(0));
+        assert_eq!(entry.status, 1, "the later point landed");
+        drop(merged);
+        drop(early);
+        drop(late);
+        let _ = zcore_drivers::scheme::syncobj::destroy(a);
+    }
+
+    /// The summary of a LISTING is Linux's fold over the fences: 1 only once
+    /// every one of them is signaled. A signaled fence after a pending one
+    /// must not overwrite the pending answer -- the compositor would take a
+    /// merge as complete with one member still in flight.
+    #[test]
+    fn the_summary_of_a_listing_stays_pending_behind_a_signaled_fence() {
+        // Signalling a syncobj runs the process-wide point-advance hook, and
+        // that walk prunes the `sync_file` waiter registry on THIS thread --
+        // which is the contract the serial's own comment states. See it.
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        // Not `create(true)`: that is DRM_SYNCOBJ_CREATE_SIGNALED, and a
+        // merge drops the fences that were already met when it was made --
+        // two signaled inputs leave the private one-fence stub.
+        let one = zcore_drivers::scheme::syncobj::create(false);
+        let two = zcore_drivers::scheme::syncobj::create(false);
+        assert_ne!(one, two);
+        // The listing is ordered by syncobj, so the one that signals has to
+        // be the one that comes LAST in that order.
+        let (first, last) = if one < two { (one, two) } else { (two, one) };
+        assert!(zcore_drivers::scheme::syncobj::add_ref(first));
+        let pending = SyncobjHandle::new_sync_file(first, 1);
+        assert!(zcore_drivers::scheme::syncobj::add_ref(last));
+        let signaled = SyncobjHandle::new_sync_file(last, 1);
+        let merged = pending.merge(&signaled, &[0; 32]).expect("merge");
+        assert!(zcore_drivers::scheme::syncobj::timeline_signal(last, 1));
+        wake_ready_waiters();
+
+        let blank = SyncFenceInfo {
+            obj_name: [0; 32],
+            driver_name: [0; 32],
+            status: 7,
+            flags: 7,
+            timestamp_ns: 7,
+        };
+        let mut entries = [blank; 2];
+        let mut info = SyncFileInfo {
+            name: [0; 32],
+            status: 7,
+            flags: 0,
+            num_fences: 2,
+            pad: 0,
+            sync_fence_info: entries.as_mut_ptr() as u64,
+        };
+        let arg = &mut info as *mut SyncFileInfo as usize;
+        assert_eq!(merged.ioctl(SYNC_IOC_FILE_INFO as usize, arg, 0, 0), Ok(0));
+        assert_eq!(info.num_fences, 2, "two syncobjs, two fences");
+        assert_eq!(entries[0].status, 0, "the first fence is in flight");
+        assert_eq!(entries[1].status, 1, "the second one landed");
+        assert_eq!(
+            info.status, 0,
+            "a listing is signaled only once every fence of it is"
+        );
+        drop(merged);
+        drop(pending);
+        drop(signaled);
+        let _ = zcore_drivers::scheme::syncobj::destroy(first);
+        let _ = zcore_drivers::scheme::syncobj::destroy(last);
+    }
 }
 
 /// The `KERNEL STOP` this module earned on real hardware: one lock, one cpu,

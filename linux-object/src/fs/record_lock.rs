@@ -832,6 +832,199 @@ mod tests {
         assert!(conflicts(&h, &req(false, 1000, 1001, 2)));
         assert!(!conflicts(&h, &req(true, 0, 100, 2)));
     }
+
+    /// A live process, so a classic (process-owned) lock of `pid`'s is not
+    /// swept by [`prune_dead`] on the next visit to the table.
+    fn a_live_process(pid: u64) -> alloc::sync::Arc<zircon_object::task::Process> {
+        use crate::process::LinuxProcess;
+        use rcore_fs_ramfs::RamFS;
+        use zircon_object::task::Process;
+        Process::create_with_fixed_id_ext(
+            &ROOT_JOB,
+            pid,
+            "lock",
+            LinuxProcess::new(RamFS::new(), 0),
+        )
+        .unwrap()
+    }
+
+    /// What `F_GETLK` hands back describes the lock in the way: its type,
+    /// where it starts and **how long it is**, which is not where it ends.
+    /// A caller that takes the end for the length waits on, or reports,
+    /// bytes nobody holds.
+    #[test]
+    fn getlk_reports_the_type_and_the_length_of_the_lock_in_the_way() {
+        let key = (usize::MAX - 9, 1);
+        let other = |exclusive, start, end| LockRequest {
+            exclusive,
+            start,
+            end,
+            owner: 0xA5_0001,
+            ofd: true,
+        };
+        assert!(setlk(key, &other(true, 100, 150), false).unwrap());
+        let info = getlk(key, &req(false, 120, 130, 0xB5)).expect("the write lock is in the way");
+        assert_eq!(
+            (info.type_, info.start, info.len),
+            (F_WRLCK, 100, 50),
+            "a write lock of fifty bytes from 100"
+        );
+        assert!(setlk(key, &other(true, 100, 150), true).unwrap());
+
+        assert!(setlk(key, &other(false, 100, 150), false).unwrap());
+        let info = getlk(key, &req(true, 120, 130, 0xB5)).expect("a reader blocks a writer");
+        assert_eq!((info.type_, info.start, info.len), (F_RDLCK, 100, 50));
+        // A lock to the end of the file reports a length of zero, which is
+        // what `struct flock` spells "to the end".
+        assert!(setlk(key, &other(false, 100, 150), true).unwrap());
+        assert!(setlk(key, &other(true, 100, u64::MAX), false).unwrap());
+        let info = getlk(key, &req(true, 120, 130, 0xB5)).unwrap();
+        assert_eq!((info.type_, info.start, info.len), (F_WRLCK, 100, 0));
+        release_description(0xA5_0001);
+    }
+
+    /// An unlock is not an acquisition: it carves the caller's own locks out
+    /// of the range and cannot be in anyone's way, so another owner's lock
+    /// inside it neither refuses it nor is touched by it. Answering
+    /// `EAGAIN` to an `F_UNLCK` would leave a process unable to drop its own
+    /// lock because someone else holds a neighbouring byte.
+    #[test]
+    fn an_unlock_is_not_refused_by_another_owners_lock_in_the_range() {
+        let key = (usize::MAX - 9, 2);
+        let of = |owner: KoID, start, end| LockRequest {
+            exclusive: true,
+            start,
+            end,
+            owner,
+            ofd: true,
+        };
+        assert!(setlk(key, &of(0xA5_0002, 0, 10), false).unwrap());
+        assert!(setlk(key, &of(0xA5_0003, 20, 30), false).unwrap());
+        assert_eq!(
+            setlk(key, &of(0xA5_0003, 0, 100), true),
+            Ok(true),
+            "the other owner's lock does not refuse the unlock"
+        );
+        assert_eq!(
+            ranges(key),
+            alloc::vec![(true, 0, 10)],
+            "and is left exactly as it was"
+        );
+        release_description(0xA5_0002);
+        release_description(0xA5_0003);
+    }
+
+    /// The walk is bounded at [`MAX_DEADLK_ITERATIONS`] **links**, and a
+    /// cycle that closes on the last one is still a deadlock: one link of
+    /// slack and `F_SETLKW` sleeps for good where Linux answers `EDEADLK`.
+    #[test]
+    fn a_cycle_that_closes_on_the_last_link_is_still_a_deadlock() {
+        let chain = |n: KoID| -> Vec<Blocked> {
+            (2..=n)
+                .map(|w| Blocked {
+                    id: w as u64,
+                    waiter: w,
+                    blocker: if w == n { 1 } else { w + 1 },
+                })
+                .collect()
+        };
+        // `deadlocks(.., 1, 2)` reaches the cycle's close on its (n-1)th
+        // look, so n = MAX + 2 sits exactly on the bound.
+        let at = MAX_DEADLK_ITERATIONS as KoID + 2;
+        assert!(
+            deadlocks(&chain(at), 1, 2),
+            "a cycle of {} closes on the last link the walk follows",
+            at
+        );
+        assert!(
+            !deadlocks(&chain(at + 1), 1, 2),
+            "and one longer is past it"
+        );
+    }
+
+    /// A release takes off the deadlock graph everyone who was waiting **on
+    /// the owner that released**, which is what makes the graph say
+    /// "waiting now" rather than "waited once": the woken waiters are about
+    /// to try again and put themselves back if they must
+    /// (`__locks_wake_up_blocks`). Dropping the waiters' own entries
+    /// instead leaves the released owner in the graph as a blocker forever,
+    /// and the next waiter's walk follows a wait that is over.
+    #[test]
+    fn a_release_takes_off_the_graph_whoever_waited_on_the_owner_that_released() {
+        let key = (usize::MAX - 9, 3);
+        let holder = 45_301;
+        let waiter = 45_302;
+        let _live = (a_live_process(holder), a_live_process(waiter));
+        let of = |owner: KoID| LockRequest {
+            exclusive: true,
+            start: 0,
+            end: 10,
+            owner,
+            ofd: false,
+        };
+        assert!(setlk(key, &of(holder), false).unwrap());
+        let mut wait = LockWait::new(key, of(waiter));
+        assert!(!wait.attempt().unwrap(), "the holder is in the way");
+        assert!(
+            WAITS
+                .lock()
+                .blocked
+                .iter()
+                .any(|b| b.waiter == waiter && b.blocker == holder),
+            "the wait is on the graph"
+        );
+        released(Some(holder));
+        assert!(
+            !WAITS.lock().blocked.iter().any(|b| b.waiter == waiter),
+            "and the release took it off"
+        );
+        drop(wait);
+        setlk(key, &of(holder), true).unwrap();
+    }
+
+    /// A description's lock is no process's, so it is neither a blocker nor
+    /// a waiter in the deadlock graph: Linux looks for deadlocks among
+    /// classic locks only. Putting an `F_OFD_SETLKW` in the graph names a
+    /// *file description* where the graph holds pids, and the walk then
+    /// follows a wait between things that cannot deadlock in the first
+    /// place -- the answer is a spurious `EDEADLK`.
+    #[test]
+    fn a_description_lock_is_neither_blocker_nor_waiter_in_the_deadlock_graph() {
+        let key = (usize::MAX - 9, 4);
+        let classic = 45_303;
+        let _live = a_live_process(classic);
+        let description = 0xA5_0004;
+        let lock = |owner: KoID, ofd| LockRequest {
+            exclusive: true,
+            start: 0,
+            end: 10,
+            owner,
+            ofd,
+        };
+        // A description's lock in the way of a classic one: the classic
+        // waiter has no blocker to name.
+        assert!(setlk(key, &lock(description, true), false).unwrap());
+        let mut classic_wait = LockWait::new(key, lock(classic, false));
+        assert!(!classic_wait.attempt().unwrap());
+        assert!(
+            !WAITS.lock().blocked.iter().any(|b| b.waiter == classic),
+            "a description's lock is not a blocker on the graph"
+        );
+        drop(classic_wait);
+        release_description(description as usize);
+
+        // And the other way round: a classic lock in the way of an
+        // `F_OFD_SETLKW`, which does not wait on the graph at all.
+        assert!(setlk(key, &lock(classic, false), false).unwrap());
+        let mut ofd_wait = LockWait::new(key, lock(description, true));
+        assert!(!ofd_wait.attempt().unwrap());
+        assert!(
+            !WAITS.lock().blocked.iter().any(|b| b.waiter == description),
+            "a description does not wait on the graph"
+        );
+        drop(ofd_wait);
+        setlk(key, &lock(classic, false), true).unwrap();
+    }
 }
 
 #[cfg(test)]

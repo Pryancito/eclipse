@@ -598,7 +598,15 @@ pub(crate) mod hardware_fence_tests {
             Ok(0)
         }
         fn write(&self, buf: &[u8]) -> LxResult<usize> {
-            self.writes.fetch_add(1, Ordering::SeqCst);
+            // Counted the way an eventfd counts: by the VALUE written, not by
+            // the number of writes. A delivery that writes zero adds nothing
+            // to a real eventfd -- the compositor's `poll` never returns --
+            // and counting calls read that as a delivery.
+            assert_eq!(buf.len(), 8, "an eventfd is written a u64");
+            let mut n = [0u8; 8];
+            n.copy_from_slice(buf);
+            self.writes
+                .fetch_add(u64::from_ne_bytes(n) as u32, Ordering::SeqCst);
             Ok(buf.len())
         }
         async fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> LxResult<usize> {
@@ -1080,20 +1088,29 @@ pub(crate) mod hardware_fence_tests {
         reset();
         super::set_signal_hook_checked(probe_claim_during_poll);
         ARMED_DURING_POLL.store(false, Ordering::Release);
-        let handle = syncobj::create(false);
         let ev = CountingEventfd::new();
-        register(handle, 1, ev.clone(), false);
-
-        // Submitted, not landed: the poller has something to watch.
+        // A timer thread armed by an earlier test can resolve the fence
+        // before the tick below polls, and then the hook never runs: the
+        // reading is taken again with a fence of its own until the hook
+        // fires. Only the mutant never lets it fire at all.
         let landing_zone = AtomicU32::new(0);
-        syncobj::attach_hw_fence(handle, 1, landing_zone.as_ptr() as usize, 0, 1, 0, false);
-        POLLER_ARMED.store(true, Ordering::Release);
+        for _ in 0..32 {
+            let handle = syncobj::create(false);
+            register(handle, 1, ev.clone(), false);
 
-        // The GPU lands it, and the next tick resolves it: the hook fires
-        // from inside the poll and reads the claim.
-        landing_zone.store(1, Ordering::SeqCst);
-        super::tick();
+            // Submitted, not landed: the poller has something to watch.
+            landing_zone.store(0, Ordering::SeqCst);
+            syncobj::attach_hw_fence(handle, 1, landing_zone.as_ptr() as usize, 0, 1, 0, false);
+            POLLER_ARMED.store(true, Ordering::Release);
 
+            // The GPU lands it, and the next tick resolves it: the hook
+            // fires from inside the poll and reads the claim.
+            landing_zone.store(1, Ordering::SeqCst);
+            super::tick();
+            if ARMED_DURING_POLL.load(Ordering::Acquire) {
+                break;
+            }
+        }
         assert!(
             ARMED_DURING_POLL.load(Ordering::Acquire),
             "the claim must be held across the poll: a reader that finds it \
@@ -1244,5 +1261,210 @@ pub(crate) mod hardware_fence_tests {
             "and it ticks on its own, fence or no fence: the submit that will \
              signal it comes after the export, and only a tick sees it"
         );
+    }
+
+    /// A waiter whose point is ALREADY there is delivered at registration,
+    /// without waiting for a signal that has been and gone. A compositor
+    /// arming an acquire point the client reached before the ioctl got in
+    /// would otherwise sit in `poll()` on an eventfd nothing will ever
+    /// write, with the frame it is waiting for already complete.
+    #[test]
+    fn a_point_already_reached_is_delivered_at_registration() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        super::set_signal_hook_checked(on_syncobj_signaled);
+        let handle = syncobj::create(false);
+        assert!(syncobj::timeline_signal(handle, 4));
+        let ev = CountingEventfd::new();
+
+        register(handle, 4, ev.clone(), false);
+        assert_eq!(
+            ev.delivered(),
+            1,
+            "the point was there before the waiter: nothing else will ever \
+             announce it"
+        );
+        assert_eq!(WAITER_COUNT.load(Ordering::SeqCst), 0, "and it is retired");
+        let _ = syncobj::destroy(handle);
+        reset();
+    }
+
+    /// Point 0 is the binary fence: the NEXT signal, never "already true on
+    /// an unsignaled object". An unsignaled syncobj answers `query` with 0,
+    /// so taking the point as asked would deliver 0 >= 0 at once and the
+    /// compositor would render over a buffer the client has not finished.
+    #[test]
+    fn point_zero_is_the_next_signal_and_not_the_state_of_an_unsignaled_object() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        super::set_signal_hook_checked(on_syncobj_signaled);
+        let handle = syncobj::create(false);
+        let ev = CountingEventfd::new();
+
+        register(handle, 0, ev.clone(), false);
+        assert_eq!(
+            ev.delivered(),
+            0,
+            "an unsignaled binary syncobj has not reached its fence"
+        );
+        assert!(syncobj::signal(handle));
+        assert_eq!(
+            ev.delivered(),
+            1,
+            "its next signal is what point 0 asked for"
+        );
+        let _ = syncobj::destroy(handle);
+        reset();
+    }
+
+    /// A syncobj destroyed under a waiter can never reach its point: the
+    /// waiter is retired and the eventfd is NOT written, the way a sync_file
+    /// whose object went away never signals. Writing it would tell the
+    /// compositor a frame completed that nothing ever rendered.
+    #[test]
+    fn a_syncobj_destroyed_under_a_waiter_retires_it_without_delivering() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        super::set_signal_hook_checked(on_syncobj_signaled);
+        let handle = syncobj::create(false);
+        let ev = CountingEventfd::new();
+        register(handle, 5, ev.clone(), false);
+        assert_eq!(WAITER_COUNT.load(Ordering::SeqCst), 1);
+
+        assert!(syncobj::destroy(handle));
+        assert_eq!(syncobj::query(handle), None, "the object is gone");
+        deliver_ready_waiters();
+        assert_eq!(
+            ev.delivered(),
+            0,
+            "a point that can never be reached is not a frame that completed"
+        );
+        assert_eq!(
+            WAITER_COUNT.load(Ordering::SeqCst),
+            0,
+            "and the registry no longer holds it, so the fast gate goes cold \
+             and the 250 us poller stands down"
+        );
+        reset();
+    }
+
+    /// Two waiters on the SAME point, one `WAIT_AVAILABLE` and one plain: the
+    /// submit is what the first asked for and not what the second did, so
+    /// only the first is delivered and only the first is retired. Retiring
+    /// both would leave the plain one's eventfd unwritten for ever, with its
+    /// fence still in flight.
+    #[test]
+    fn a_submit_retires_only_the_waiters_that_asked_for_it() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        let _mode = WaitSignaled::set(false);
+        super::set_signal_hook_checked(on_syncobj_signaled);
+        let handle = syncobj::create(false);
+        let on_submit = CountingEventfd::new();
+        let on_signal = CountingEventfd::new();
+        register(handle, 1, on_submit.clone(), true /* WAIT_AVAILABLE */);
+        register(handle, 1, on_signal.clone(), false);
+        assert_eq!(WAITER_COUNT.load(Ordering::SeqCst), 2);
+
+        let landing = zone();
+        syncobj::attach_hw_fence(handle, 1, landing.as_ptr() as usize, 0, 1, 0, false);
+        assert_eq!(syncobj::query(handle), Some(0), "the fence is in flight");
+        assert_eq!(on_submit.delivered(), 1, "the submit is what it waited for");
+        assert_eq!(
+            on_signal.delivered(),
+            0,
+            "a plain waiter waits for the fence to land"
+        );
+        assert_eq!(
+            WAITER_COUNT.load(Ordering::SeqCst),
+            1,
+            "the plain waiter is still registered"
+        );
+
+        landing.store(1, Ordering::SeqCst);
+        syncobj::poll_pending();
+        assert_eq!(on_signal.delivered(), 1, "and the landing releases it");
+        assert_eq!(
+            on_submit.delivered(),
+            1,
+            "the other one is not written twice"
+        );
+        let _ = syncobj::destroy(handle);
+        reset();
+    }
+
+    /// With nobody waiting at all, arming is a no-op: no claim is taken and
+    /// no 250 us timer exists. The gate is `interested()`, and without it an
+    /// idle machine would tick for the life of the boot.
+    #[test]
+    fn arming_with_nobody_waiting_takes_no_claim() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        ensure_hw_fence_poller();
+        assert!(
+            !poller_is_armed(),
+            "nothing is waiting on a hardware fence: there is nothing to poll"
+        );
+        reset();
+    }
+
+    /// A publisher announces itself BEFORE it tries to arm, and the bump is
+    /// what a claim holder standing down reads. If the publish were not
+    /// counted, a waiter published while somebody held the claim would have
+    /// its own `arm_poller` swallowed by that claim and nobody would look
+    /// again -- the handoff `release_and_recheck` exists for.
+    #[test]
+    fn a_publish_is_counted_even_when_the_claim_swallows_its_arm() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        let seen = PUBLISH_GEN.load(Ordering::SeqCst);
+        // Somebody else holds the claim, so the arm below returns in silence.
+        POLLER_ARMED.store(true, Ordering::Release);
+
+        ensure_hw_fence_poller();
+
+        assert_ne!(
+            PUBLISH_GEN.load(Ordering::SeqCst),
+            seen,
+            "the publish must be visible to the holder's own recheck"
+        );
+        assert!(
+            release_and_recheck(seen),
+            "so the holder standing down owes that publisher another pass"
+        );
+        assert!(!poller_is_armed());
+        reset();
+    }
+
+    /// The signal hook wakes the `sync_file` waiters FIRST, before it looks
+    /// at the eventfd registry at all. Returning early on an empty eventfd
+    /// registry left a GLX `sync_wait` parked for ever after its hardware
+    /// fence landed: a sync_file parks on its EventBus with no tick of its
+    /// own, and this hook is what publishes it.
+    #[test]
+    fn the_signal_hook_wakes_the_sync_file_waiters_before_anything_else() {
+        let _serial = TEST_SERIAL.lock();
+        reset();
+        super::set_signal_hook_checked(on_syncobj_signaled);
+        let handle = syncobj::create(false);
+        assert!(syncobj::add_ref(handle));
+        // A GLX fence still in flight: nothing is registered in THIS module's
+        // registry, which is exactly the case the early return got wrong.
+        let fence = super::super::syncobj_file::SyncobjHandle::new_sync_file(handle, 2);
+        let waiting = super::super::syncobj_file::pending_waiter_count();
+        assert!(waiting > 0, "the sync_file is waiting for point 2");
+        assert_eq!(WAITER_COUNT.load(Ordering::SeqCst), 0, "and no eventfd is");
+
+        assert!(syncobj::timeline_signal(handle, 2));
+
+        assert_eq!(
+            super::super::syncobj_file::pending_waiter_count(),
+            waiting - 1,
+            "the hook retired the sync_file waiter: nothing else would, and \
+             the fd would never become readable"
+        );
+        drop(fence);
+        let _ = syncobj::destroy(handle);
+        reset();
     }
 }

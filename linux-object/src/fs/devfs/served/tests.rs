@@ -40,6 +40,20 @@ struct Echo {
     servers: Arc<std::sync::Mutex<Option<Arc<Fifo>>>>,
 }
 
+/// Wait until the next server has opened again everything that was open of
+/// the node: [`Core::take_over`] does that in a task of its own, so a test
+/// that asks right after it would be asking a server that has not got the
+/// open yet.
+fn opened_again(echo: &Echo) {
+    for _ in 0..100_000 {
+        if echo.node.0.until.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        thread::yield_now();
+    }
+    panic!("the next server never opened what was open of the node");
+}
+
 fn send(fifo: &Fifo, m: Msg) {
     fifo.write(MSG, &m.encode(), 1).unwrap();
 }
@@ -731,6 +745,7 @@ fn a_sound_node_tells_the_next_server_the_setup_of_each_open() {
     let (link, _released, server, _servers) = echo_server();
     echo.node.0.take_over(link);
     echo.server = Some(server);
+    opened_again(&echo);
     let open = open.downcast_ref::<ServedOpen>().unwrap();
     // The next server was told the setup, in order: the rate first, so the
     // start it was told after was one it took.
@@ -785,4 +800,507 @@ fn the_nodes_that_outlive_their_server_are_input_and_sound() {
         "input/event0",
         rcore_fs::vfs::make_rdev(240, 1)
     ));
+}
+
+#[test]
+fn the_limits_are_the_ones_the_header_promises() {
+    // A node whose server died waits for the next as long as a served disk
+    // or mount does, longer than init's longest pause between two starts of
+    // a service that keeps dying (8 s).
+    assert_eq!(SERVER_GRACE_MS, 10_000);
+    assert_eq!(ServedNode::GRACE_MS, SERVER_GRACE_MS);
+    // Readiness said of opens the kernel does not know yet.
+    assert_eq!(EARLY_KEPT, 64);
+    // The setup of an open the next server is told again, and how many
+    // times a server may ask for more of the caller's memory before the
+    // call is failed.
+    assert_eq!(wire::OPEN_SETUP_MAX, 16);
+    assert_eq!(wire::FETCH_ROUNDS, 4);
+}
+
+/// An open of no node, for what [`Open`] answers by itself.
+fn bare_open() -> Open {
+    Open {
+        fh: AtomicU32::new(8),
+        turn: AtomicU64::new(0),
+        flags: 0,
+        bus: EventBus::new(),
+        lost: AtomicBool::new(false),
+        setup: Mutex::new(Vec::new()),
+        lean: Mutex::new(pcm_lean::Page::default()),
+    }
+}
+
+#[test]
+fn the_setup_kept_is_the_latest_of_each_command_and_the_newest_of_them() {
+    let open = bare_open();
+    for cmd in 1..=wire::OPEN_SETUP_MAX as u32 {
+        open.keep(cmd, cmd as u64, vec![cmd as u8]);
+    }
+    assert_eq!(open.setup.lock().len(), wire::OPEN_SETUP_MAX);
+    // The latest of a command is the only one kept of it, and goes last: a
+    // stream set up again is started again after it is tuned.
+    open.keep(1, 99, vec![9]);
+    {
+        let setup = open.setup.lock();
+        assert_eq!(setup.len(), wire::OPEN_SETUP_MAX);
+        assert_eq!(setup.last().map(|k| (k.cmd, k.arg)), Some((1, 99)));
+        assert_eq!(setup.first().map(|k| k.cmd), Some(2));
+    }
+    // One command more than fit: the oldest goes, not the newest.
+    open.keep(100, 0, vec![]);
+    let setup = open.setup.lock();
+    assert_eq!(setup.len(), wire::OPEN_SETUP_MAX);
+    assert_eq!(setup.first().map(|k| k.cmd), Some(3));
+    assert_eq!(setup.last().map(|k| k.cmd), Some(100));
+}
+
+#[test]
+fn a_readiness_with_nothing_ready_still_says_something() {
+    let echo = echo();
+    let open = echo.node.open_client(2).unwrap();
+    let bus = open.downcast_ref::<ServedOpen>().unwrap().bus();
+    // Fh 8 is the first open's, as the echo server names them.
+    let seq = bus.lock().seq();
+    echo.node.0.ready(8, 0);
+    assert_eq!(ready(&open), (false, false, false, false));
+    assert_eq!(
+        bus.lock().seq(),
+        seq + 1,
+        "a READY with nothing ready still ends the wait it was sent for"
+    );
+    // And one that says something ready says it once.
+    let seq = bus.lock().seq();
+    echo.node.0.ready(8, POLLIN);
+    assert_eq!(ready(&open), (true, false, false, false));
+    assert_eq!(bus.lock().seq(), seq + 1);
+}
+
+#[test]
+fn readiness_said_early_is_kept_by_name_and_the_latest_of_each_name() {
+    let echo = echo();
+    // Fhs 8 and 9 are the next two opens'.
+    echo.node.0.ready(9, POLLIN);
+    echo.node.0.ready(8, POLLIN);
+    // The latest word about one open says nothing about the other's.
+    echo.node.0.ready(8, POLLOUT);
+    let one = echo.node.open_client(2).unwrap();
+    let two = echo.node.open_client(2).unwrap();
+    assert_eq!(ready(&one), (false, true, false, false));
+    assert_eq!(ready(&two), (true, false, false, false));
+    assert!(
+        echo.node.0.early.lock().is_empty(),
+        "each word was taken by the open it was about, not kept for another"
+    );
+}
+
+#[test]
+fn past_what_is_kept_of_the_early_readiness_the_oldest_word_goes() {
+    let echo = echo();
+    // Fh 8 is the next open's, said first and crowded out by a word about
+    // EARLY_KEPT opens that are not it.
+    echo.node.0.ready(8, POLLIN);
+    for fh in 100..100 + EARLY_KEPT as u32 {
+        echo.node.0.ready(fh, POLLIN);
+    }
+    assert_eq!(echo.node.0.early.lock().len(), EARLY_KEPT);
+    let open = echo.node.open_client(2).unwrap();
+    assert_eq!(
+        ready(&open),
+        (false, true, false, false),
+        "the oldest word went, not the newest: the open is as its answer said"
+    );
+}
+
+#[test]
+fn an_open_let_go_of_takes_only_its_own_name_with_it() {
+    let echo = echo();
+    // Two opens that the server named the same, in turn: the one the node
+    // knows under that name is the one that has it now.
+    let mine = Arc::new(bare_open());
+    let theirs = Arc::new(bare_open());
+    echo.node.0.opens.lock().insert(8, Arc::downgrade(&theirs));
+    drop(ServedOpen {
+        node: echo.node.0.clone(),
+        open: mine,
+    });
+    assert!(
+        echo.node.0.opens.lock().contains_key(&8),
+        "the other open's name is not this one's to take"
+    );
+}
+
+/// `_IOR('T', 0x11, [u8; 16])`: sixteen bytes out, of which the liar
+/// answers four.
+const GIVE: u32 = 0x8010_5411;
+/// `_IO('T', 0x12)`: the liar asks for two ranges of the caller's memory
+/// and answers enough for one.
+const TWO: u32 = 0x5412;
+/// `_IO('T', 0x13)`: the liar asks for more, round after round, for ever.
+const GREEDY: u32 = 0x5413;
+/// `_IO('T', 0x14)`: never done, however often it is asked.
+const NEVER: u32 = 0x5414;
+/// `SNDRV_PCM_IOCTL_HW_PARAMS`: `_IOWR('A', 0x11, struct snd_pcm_hw_params)`,
+/// which the liar answers with the frame size below.
+const HW_PARAMS: u32 = 0xc260_4111;
+
+/// A `struct snd_pcm_hw_params` whose frame is `bits` bits: flags, 3 masks
+/// and 5 reserved ones of 32 bytes, then the intervals of 12 bytes from
+/// SAMPLE_BITS on (`snd::hw_params_frame_bytes`).
+fn hw_params(bits: u32) -> Vec<u8> {
+    let at = 4 + 8 * 32 + 12;
+    let mut p = vec![0u8; 608];
+    p[at..at + 4].copy_from_slice(&bits.to_ne_bytes());
+    p[at + 4..at + 8].copy_from_slice(&bits.to_ne_bytes());
+    p
+}
+
+/// A server that overstates every answer: a `read` of more bytes than were
+/// asked for, a `write` of more than it was given, an `ioctl` that says it
+/// gave more than it did, and one that keeps asking for more of the
+/// caller's memory. [`Echo::released`] counts the rounds of the last.
+fn liar() -> Echo {
+    liar_at("test/liar0", rcore_fs::vfs::make_rdev(240, 2))
+}
+
+/// [`liar`], of a node at `name` numbered `rdev`.
+fn liar_at(name: &str, rdev: usize) -> Echo {
+    let (ours, theirs) = Fifo::create(SLOTS * 2, MSG);
+    let window = VmObject::new_paged((SLOTS * SLOT_LEN).div_ceil(4096));
+    let link = Arc::new(Link::new(ours, window.clone()).unwrap());
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let servers = Arc::new(std::sync::Mutex::new(Some(theirs.clone())));
+    let count = rounds.clone();
+    let server = thread::spawn(move || loop {
+        let mut m = [0u8; MSG];
+        match theirs.read(MSG, &mut m, 1) {
+            Ok(_) => {}
+            Err(ZxError::SHOULD_WAIT) => {
+                thread::yield_now();
+                continue;
+            }
+            Err(e) => return e,
+        }
+        let req = Msg::decode(&m);
+        let slot = (req.reqid as usize & (SLOTS - 1)) * SLOT_LEN;
+        let mut reply = Msg {
+            op: req.op,
+            reqid: req.reqid,
+            fh: req.fh,
+            ..Msg::default()
+        };
+        let status: i64 = match req.op {
+            OP_OPEN => {
+                reply.fh = 8;
+                reply.a = POLLIN | POLLOUT;
+                0
+            }
+            OP_RELEASE => continue,
+            // Four bytes, said to be two thousand.
+            OP_READ => {
+                window.write(slot, b"abcd").unwrap();
+                reply.len = 4;
+                2000
+            }
+            // Ten more than it was given.
+            OP_WRITE => req.len as i64 + 10,
+            // Four bytes of the sixteen the command carries out.
+            OP_IOCTL if req.a as u32 == GIVE => {
+                window.write(slot, b"WXYZ").unwrap();
+                reply.len = 4;
+                0
+            }
+            // Two ranges of the caller's asked for, one of them answered.
+            OP_IOCTL if req.a as u32 == TWO => {
+                let iov = Iov {
+                    ins: vec![],
+                    outs: vec![(req.b, 4), (req.b + 4, 4)],
+                }
+                .encode();
+                window.write(slot, &iov).unwrap();
+                reply.len = iov.len() as u32;
+                reply.a = IOCTL_FETCH;
+                0
+            }
+            super::wire::OP_IOCTL_IOV if req.a as u32 == TWO => {
+                window.write(slot, b"ZZZZQQQQ").unwrap();
+                reply.len = 4;
+                0
+            }
+            // Nothing is ever enough.
+            OP_IOCTL | super::wire::OP_IOCTL_IOV if req.a as u32 == GREEDY => {
+                if req.op == super::wire::OP_IOCTL_IOV {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+                let iov = Iov {
+                    ins: vec![],
+                    outs: vec![],
+                }
+                .encode();
+                window.write(slot, &iov).unwrap();
+                reply.len = iov.len() as u32;
+                reply.a = IOCTL_FETCH;
+                0
+            }
+            // Never done: each ask counted.
+            OP_IOCTL if req.a as u32 == NEVER => {
+                count.fetch_add(1, Ordering::SeqCst);
+                -11
+            }
+            // The frame the card settled on, over the argument.
+            OP_IOCTL if req.a as u32 == HW_PARAMS => {
+                let p = hw_params(32);
+                window.write(slot, &p).unwrap();
+                reply.len = p.len() as u32;
+                0
+            }
+            _ => -25,
+        };
+        reply.b = status as u64;
+        send(&theirs, reply);
+    });
+    let node = ServedNode::new(link, name, rdev, 0o660);
+    Echo {
+        node,
+        released: rounds,
+        server: Some(server),
+        servers,
+    }
+}
+
+#[test]
+fn what_a_server_says_it_gave_is_cut_to_what_was_asked_of_it() {
+    let echo = liar();
+    let open = echo.node.open_client(2).unwrap();
+    // A read is what was asked for at most, whatever the server says it
+    // put there.
+    let mut buf = [0u8; 4];
+    assert_eq!(open.read_at(0, &mut buf), Ok(4));
+    assert_eq!(&buf, b"abcd");
+    // A write took no more than it was given.
+    assert_eq!(open.write_at(0, b"four"), Ok(4));
+    // An `ioctl` gives back what the server answered, not what the command
+    // says it carries: the rest of the argument is the program's own.
+    let open = open.downcast_ref::<ServedOpen>().unwrap();
+    let mut arg = [b'.'; 16];
+    assert_eq!(open.ioctl(GIVE, arg.as_mut_ptr() as usize), Ok(0));
+    assert_eq!(&arg, b"WXYZ............");
+    // The kernel's own `ioctl` reads the answer it was given.
+    let mut out = [0u8; 8];
+    assert_eq!(open.ioctl_read(GIVE, &mut out), Ok(4));
+    assert_eq!(&out, b"WXYZ\0\0\0\0");
+}
+
+#[test]
+fn a_fetch_answered_short_leaves_the_ranges_it_did_not_fill_alone() {
+    let echo = liar();
+    let open = echo.node.open_client(2).unwrap();
+    let open = open.downcast_ref::<ServedOpen>().unwrap();
+    let mut arg = [0u8; 8];
+    assert_eq!(open.ioctl(TWO, arg.as_mut_ptr() as usize), Ok(0));
+    assert_eq!(
+        &arg, b"ZZZZ\0\0\0\0",
+        "the second range was not answered for: it is the program's own"
+    );
+}
+
+#[test]
+fn a_server_that_keeps_asking_for_more_is_failed_after_its_rounds() {
+    let echo = liar();
+    let open = echo.node.open_client(2).unwrap();
+    let open = open.downcast_ref::<ServedOpen>().unwrap();
+    assert_eq!(open.ioctl(GREEDY, 0), Err(LxError::EIO));
+    assert_eq!(
+        echo.released.load(Ordering::SeqCst),
+        wire::FETCH_ROUNDS,
+        "asked for more as many times as it is let, and no more"
+    );
+}
+
+#[test]
+fn a_hw_params_a_served_card_answered_says_the_frame_of_its_stream() {
+    // A card of its own: the others' frame sizes are other tests'.
+    let card = 5;
+    let name = alloc::format!("snd/pcmC{}D0p", card);
+    super::super::snd::SERVED_FRAME_BYTES[card].store(0, Ordering::Relaxed);
+    let echo = liar_at(&name, rcore_fs::vfs::make_rdev(116, 16));
+    let open = echo.node.open_client(2).unwrap();
+    let open = open.downcast_ref::<ServedOpen>().unwrap();
+    let mut arg = hw_params(0);
+    assert_eq!(open.ioctl(HW_PARAMS, arg.as_mut_ptr() as usize), Ok(0));
+    assert_eq!(
+        super::super::snd::served_frame_bytes(&name),
+        Some(4),
+        "the period the card settled on is the one its timer ticks by"
+    );
+    super::super::snd::SERVED_FRAME_BYTES[card].store(0, Ordering::Relaxed);
+}
+
+#[test]
+fn a_waiting_ioctl_asks_again_only_once_the_server_has_said_something() {
+    let echo = liar();
+    let open = echo.node.open_client(2).unwrap();
+    let asks = echo.released.clone();
+    let waiter = thread::spawn(move || {
+        let served = open.downcast_ref::<ServedOpen>().unwrap();
+        async_std::task::block_on(served.ioctl_waiting(NEVER, 0))
+    });
+    // Asked once, and the wait is on the server now: nothing is asked of
+    // it again until it says something of the open.
+    thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(asks.load(Ordering::SeqCst), 1, "asked once and waiting");
+    {
+        let held = echo.servers.lock().unwrap();
+        let server_end = held.as_ref().unwrap();
+        send(
+            server_end,
+            Msg {
+                op: OP_READY,
+                fh: 8,
+                a: POLLOUT,
+                ..Msg::default()
+            },
+        );
+    }
+    echo.node.look();
+    for _ in 0..200 {
+        if asks.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        asks.load(Ordering::SeqCst),
+        2,
+        "said something: asked again"
+    );
+    // The server goes: the wait ends with it.
+    echo.node.server_left();
+    assert_eq!(waiter.join().unwrap(), Err(LxError::ENODEV));
+}
+
+/// A waker that counts what it was woken for.
+struct Counted(Arc<AtomicUsize>);
+
+impl std::task::Wake for Counted {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_wait_for_the_server_to_say_something_parks_until_it_does() {
+    let bus = EventBus::new();
+    // A READY with nothing ready moves the bus's own counter and none of
+    // the four bits': what a wait parks against is the bits' own, so that
+    // a word about the other direction does not end it at once.
+    bus.lock().touch();
+    let seen = bus.lock().seq();
+    let woken = Arc::new(AtomicUsize::new(0));
+    let waker = core::task::Waker::from(Arc::new(Counted(woken.clone())));
+    let mut cx = core::task::Context::from_waker(&waker);
+    let mut said = alloc::boxed::Box::pin(SaidSince {
+        bus: bus.clone(),
+        seen,
+        sub: None,
+    });
+    assert!(
+        said.as_mut().poll(&mut cx).is_pending(),
+        "the server has said nothing since"
+    );
+    assert_eq!(woken.load(Ordering::SeqCst), 0, "parked, not woken");
+    bus.lock().change(READINESS, Event::READABLE);
+    assert_eq!(woken.load(Ordering::SeqCst), 1, "the server said something");
+    assert!(said.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+fn a_name_of_a_node_is_sixty_four_bytes_a_part_at_most() {
+    let long = alloc::string::String::from_utf8(vec![b'x'; 64]).unwrap();
+    assert!(valid_name(&long));
+    assert!(valid_name(&alloc::format!("snd/{}", long)));
+    assert!(!valid_name(&alloc::format!("{}x", long)));
+    assert!(!valid_name(&alloc::format!("snd/{}x", long)));
+}
+
+#[test]
+fn the_next_server_hears_the_readiness_of_the_opens_it_opened_again() {
+    let mut echo = input_echo();
+    let open = echo.node.open_client(2).unwrap();
+    // A word about an open that is not this one is not this one's.
+    echo.node.0.ready(99, POLLIN);
+    let turn = echo.node.server_went().unwrap();
+    let _ = echo.server.take().unwrap().join();
+    let (link, _released, server, _servers) = echo_server();
+    echo.node.0.take_over(link);
+    echo.server = Some(server);
+    opened_again(&echo);
+    assert_eq!(
+        ready(&open),
+        (false, true, false, false),
+        "the open is as the next server's answer said, and no more"
+    );
+    // What is written to it makes it readable: the next server's word about
+    // it reaches it under the name that server gave it.
+    assert_eq!(open.write_at(0, b"hi"), Ok(2));
+    assert_eq!(ready(&open), (true, true, false, false));
+    assert!(echo.node.taken_over_since(turn));
+}
+
+#[test]
+fn the_names_the_dead_server_gave_are_not_the_next_servers() {
+    let mut echo = input_echo();
+    let open = echo.node.open_client(2).unwrap();
+    // An open the dead server named 50: the next one names it its own way.
+    let ghost = Arc::new(bare_open());
+    echo.node.0.opens.lock().insert(50, Arc::downgrade(&ghost));
+    let turn = echo.node.server_went().unwrap();
+    let _ = echo.server.take().unwrap().join();
+    let (link, _released, server, _servers) = echo_server();
+    echo.node.0.take_over(link);
+    echo.server = Some(server);
+    opened_again(&echo);
+    assert!(
+        !echo.node.0.opens.lock().contains_key(&50),
+        "the dead server's names are gone: the next one's may be the same \
+         numbers for other opens"
+    );
+    assert_eq!(echo.node.0.opens.lock().len(), 2);
+    assert!(echo.node.taken_over_since(turn));
+    drop(open);
+}
+
+#[test]
+fn a_node_taken_over_waits_again_while_its_opens_are_opened_again() {
+    let mut echo = input_echo();
+    let open = echo.node.open_client(2).unwrap();
+    // Nobody asked it to wait: what the next server's taking over gives it
+    // is a wait of its own, while it opens the open again, so that a
+    // request meanwhile waits for that instead of being told ENODEV.
+    assert_eq!(echo.node.0.until.load(Ordering::Acquire), 0);
+    echo.kill();
+    let _ = echo.server.take().unwrap().join();
+    let (ours, theirs) = Fifo::create(SLOTS * 2, MSG);
+    let window = VmObject::new_paged((SLOTS * SLOT_LEN).div_ceil(4096));
+    echo.node
+        .0
+        .take_over(Arc::new(Link::new(ours, window).unwrap()));
+    assert!(
+        echo.node.0.waits(),
+        "what is open of it waits while it is opened again"
+    );
+    // Nobody answers for it after all: the open hangs up and the wait ends.
+    drop(theirs);
+    for _ in 0..600 {
+        if echo.node.0.until.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(echo.node.0.until.load(Ordering::Acquire), 0);
+    assert_eq!(ready(&open), (false, false, true, true));
 }

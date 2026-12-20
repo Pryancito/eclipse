@@ -573,6 +573,17 @@ mod record_tests {
         assert_eq!(word(&r, 40), 0, "no status on a kill");
     }
 
+    /// `ssi_errno` is a field of the uAPI and the record is the only thing
+    /// that writes it: nothing in this kernel stamps a `si_errno` yet, so
+    /// dropping it on the floor reads as "correct" everywhere else.
+    #[test]
+    fn the_errno_of_a_siginfo_reaches_the_record() {
+        let mut info = SigInfo::from_user(LinuxSignal::SIGTERM, 77, 1000, SignalCode::USER);
+        assert_eq!(word(&signalfd_record(&info), 4), 0, "none by default");
+        info.errno = 42;
+        assert_eq!(word(&signalfd_record(&info), 4), 42, "ssi_errno");
+    }
+
     fn dword(b: &[u8], at: usize) -> u64 {
         let mut w = [0u8; 8];
         w.copy_from_slice(&b[at..at + 8]);

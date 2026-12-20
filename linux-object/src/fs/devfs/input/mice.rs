@@ -722,6 +722,100 @@ mod mice_tests {
         d.handle_mouse_packet(&moved(0, 0, 0));
         assert_eq!(read(&mut d).unwrap()[0] & 0x07, 0);
     }
+
+    /// A sequence is complete when its **last** byte lands, not one byte
+    /// earlier: `f3 200 f3 200 f3` is the whole of the Explorer sequence but
+    /// the sample rate it ends with, 80, is what says which protocol was
+    /// asked for -- `f3 200 f3 200 f3 200` is not a protocol at all. Taking
+    /// the mode one byte early hands a client three-byte packets as
+    /// four-byte ones for the rest of the session.
+    #[test]
+    fn a_sequence_is_not_complete_until_its_last_byte() {
+        for seq in [&IMEX_SEQ, &IMPS_SEQ] {
+            let mut dev = inner();
+            write(&mut dev, &seq[..seq.len() - 1]);
+            assert_eq!(
+                dev.mode,
+                Ps2Mode::Ps2,
+                "{:?} short of its last byte is not a protocol",
+                seq
+            );
+            write(&mut dev, &seq[seq.len() - 1..]);
+            assert_ne!(dev.mode, Ps2Mode::Ps2, "and with it, it is");
+        }
+        // The common prefix of the two, followed by a rate that is neither.
+        let mut dev = inner();
+        write(&mut dev, &[0xf3, 200, 0xf3, 200, 0xf3, 200]);
+        assert_eq!(dev.mode, Ps2Mode::Ps2);
+    }
+
+    /// A reset is a reset: `ff` puts the node back to plain PS/2 **and**
+    /// forgets how much of either sequence had been matched. Leaving the
+    /// progress behind means the bytes before the reset count towards the
+    /// sequence after it, so a client that resets mid-negotiation and starts
+    /// over lands in a protocol it never finished asking for.
+    #[test]
+    fn a_reset_forgets_how_much_of_a_sequence_was_matched() {
+        for seq in [&IMEX_SEQ, &IMPS_SEQ] {
+            let mut dev = inner();
+            // All but the last byte, then a reset, then that last byte.
+            write(&mut dev, &seq[..seq.len() - 1]);
+            write(&mut dev, &[0xff]);
+            assert_eq!(read(&mut dev).unwrap(), alloc::vec![0xfa, 0xaa, 0x00]);
+            write(&mut dev, &seq[seq.len() - 1..]);
+            assert_eq!(
+                dev.mode,
+                Ps2Mode::Ps2,
+                "the bytes before the reset must not count towards {:?}",
+                seq
+            );
+            // And the whole sequence afterwards still works.
+            negotiate(&mut dev, seq);
+            assert_ne!(dev.mode, Ps2Mode::Ps2);
+        }
+    }
+
+    /// `eb` (poll) answers with the state the node is holding and **leaves it
+    /// there**: a poll is a question, not a read. Taking the packet off the
+    /// queue loses a movement for the client that reads next -- and a client
+    /// that polls is usually not the one reading.
+    #[test]
+    fn a_poll_does_not_take_the_packet_off_the_queue() {
+        let mut dev = inner();
+        dev.handle_mouse_packet(&moved(7, 0, 0));
+        write(&mut dev, &[0xeb]);
+        let polled = read(&mut dev).unwrap();
+        assert_eq!(polled[0], 0xfa, "the ack");
+        assert_eq!(polled.len(), 4, "and a whole three-byte packet behind it");
+        assert_eq!(dev.buf.len(), 1, "the movement is still queued");
+        // And the read that follows gets the same movement, once.
+        let after = read(&mut dev).unwrap();
+        assert_eq!(after, polled[1..].to_vec());
+        assert!(dev.buf.is_empty());
+        assert!(matches!(read(&mut dev), Err(FsError::Again)));
+    }
+
+    /// The queue holds `BUF_CAPACITY` states and not one more: the oldest
+    /// goes to make room. A queue one state over its cap is a queue that
+    /// grows by one for every report a client does not read, which on a
+    /// mouse nobody is reading is unbounded.
+    #[test]
+    fn the_queue_never_holds_more_than_its_capacity() {
+        let mut dev = inner();
+        for i in 1..=(BUF_CAPACITY + 10) {
+            dev.handle_mouse_packet(&moved(i as i32, 0, 0));
+            assert!(
+                dev.buf.len() <= BUF_CAPACITY,
+                "{} reports left {} in the queue",
+                i,
+                dev.buf.len()
+            );
+        }
+        assert_eq!(dev.buf.len(), BUF_CAPACITY);
+        // What was dropped is the oldest: the first state left is the
+        // eleventh report.
+        assert_eq!(dev.buf.front().unwrap().dx, 11);
+    }
 }
 
 #[cfg(test)]

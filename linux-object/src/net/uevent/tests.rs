@@ -146,3 +146,193 @@ fn a_function_left_to_userspace_is_said_as_linux_says_a_pci_device() {
     assert_eq!(devpath, "/devices/platform/eclipse-udevice/i8042@0");
     assert!(props.contains(&("ECLIPSE_UDEVICE", String::from("i8042@0"))));
 }
+
+extern crate std;
+
+/// Every message on `sock`, taken until there are none: what is actually
+/// queued, mine and anybody else's.
+fn drain(sock: &UeventSocket) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Some((n, _)) = sock.take(&mut buf, true) {
+        all.push(buf[..n].to_vec());
+    }
+    all
+}
+
+fn a_socket(groups: u32) -> UeventSocket {
+    let sock = UeventSocket::new(SocketType::SOCK_RAW);
+    sock.bind(Endpoint::Netlink(NetlinkEndpoint::new(0, groups)))
+        .unwrap();
+    sock
+}
+
+struct CountWaker(core::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for CountWaker {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// `header_size`, the first word libudev reads after the magic: it refuses
+/// a message whose header says it is shorter than the header it knows
+/// (`device_monitor_receive_device`), and the properties offset the test
+/// above checks is the word after it.
+#[test]
+fn the_header_says_how_long_a_header_is() {
+    let m = udev_message(
+        &ev("/devices/virtual/drm/card1", &[("SUBSYSTEM", "drm")]),
+        7,
+    );
+    assert_eq!(
+        u32::from_ne_bytes(m[12..16].try_into().unwrap()),
+        UDEV_HEADER_LEN as u32,
+        "header_size"
+    );
+}
+
+/// A socket nobody reads keeps the newest messages and no more than
+/// [`QUEUE_MAX`] of them: a hotplug that happened is worth more than one
+/// from a minute ago, which is the way a full receive buffer drops them.
+#[test]
+fn a_socket_nobody_reads_keeps_the_newest_messages_and_no_more() {
+    let sock = a_socket(1 << (GROUP_KERNEL - 1));
+    let path = |i: usize| alloc::format!("/devices/virtual/t-full/{}", i);
+    for i in 0..=QUEUE_MAX {
+        broadcast(&ev(&path(i), &[("SUBSYSTEM", "test")]));
+    }
+    // The length of the queue itself, not of what a drain takes: another
+    // test's broadcast lands while this one drains, and then the count is
+    // of messages over time and not of a queue.
+    let queued = sock.inner.queue.lock().len();
+    assert!(
+        queued <= QUEUE_MAX,
+        "{} messages queued, {} is the most",
+        queued,
+        QUEUE_MAX
+    );
+    let all = drain(&sock);
+    let has = |i: usize| {
+        let want = path(i);
+        all.iter()
+            .any(|m| m.windows(want.len()).any(|w| w == want.as_bytes()))
+    };
+    assert!(has(QUEUE_MAX), "the newest message was the one dropped");
+    assert!(!has(0), "the oldest message was kept");
+}
+
+/// A broadcast wakes whoever is waiting on the socket, and a reader that
+/// takes one of two messages leaves it readable: the bus is what a `poll`
+/// and the `NOHZ=1` read wait on, so a message that does not set it is a
+/// `udevadm monitor` that never wakes up.
+#[test]
+fn a_broadcast_wakes_a_reader_and_one_message_of_two_leaves_it_readable() {
+    let sock = a_socket(1 << (GROUP_KERNEL - 1));
+    let count = std::sync::Arc::new(CountWaker(core::sync::atomic::AtomicUsize::new(0)));
+    let waker = core::task::Waker::from(count.clone());
+    let _sub = FileLike::subscribe_readiness(&sock, PollEvents::IN, &waker);
+    broadcast(&ev("/devices/virtual/t-wake/0", &[("SUBSYSTEM", "test")]));
+    assert!(
+        count.0.load(Ordering::SeqCst) >= 1,
+        "nothing woke the reader"
+    );
+    broadcast(&ev("/devices/virtual/t-wake/1", &[("SUBSYSTEM", "test")]));
+    let mut buf = [0u8; 4096];
+    assert!(sock.take(&mut buf, true).is_some());
+    assert!(
+        sock.inner.bus.lock().events().contains(Event::READABLE),
+        "a message is still queued and the socket reads as empty"
+    );
+}
+
+/// A datagram that did not fit says `MSG_TRUNC` and one that fitted exactly
+/// says nothing: a reader is told what it lost, and not told it lost what
+/// it got.
+#[test]
+fn a_message_says_it_was_cut_exactly_when_it_was() {
+    let sock = a_socket(1 << (GROUP_KERNEL - 1));
+    broadcast(&ev("/devices/virtual/t-trunc/0", &[("SUBSYSTEM", "test")]));
+    let n = FileLike::readable_bytes(&sock).unwrap();
+    assert!(n > 8);
+    let mut exact = alloc::vec![0u8; n];
+    assert_eq!(sock.take(&mut exact, true).map(|(n, _)| n), Some(n));
+    assert_eq!(
+        sock.take_msg_flags(),
+        0,
+        "a message that fitted exactly, called cut short"
+    );
+    broadcast(&ev("/devices/virtual/t-trunc/1", &[("SUBSYSTEM", "test")]));
+    let mut small = [0u8; 8];
+    assert_eq!(sock.take(&mut small, true).map(|(n, _)| n), Some(8));
+    assert_eq!(sock.take_msg_flags(), 0x20, "MSG_TRUNC");
+    assert_eq!(sock.take_msg_flags(), 0, "and only for the one message");
+}
+
+/// A bind to a port takes that port, and a bind to port 0 keeps the one the
+/// kernel picked, which is never 0.
+#[test]
+fn binding_to_a_port_takes_it_and_binding_to_zero_keeps_the_kernels() {
+    let sock = UeventSocket::new(SocketType::SOCK_RAW);
+    let before = match sock.endpoint() {
+        Some(Endpoint::Netlink(nl)) => nl.port_id,
+        _ => panic!("a netlink endpoint"),
+    };
+    assert_ne!(before, 0, "the port the kernel picked");
+    sock.bind(Endpoint::Netlink(NetlinkEndpoint::new(4242, 2)))
+        .unwrap();
+    match sock.endpoint() {
+        Some(Endpoint::Netlink(nl)) => {
+            assert_eq!(nl.port_id, 4242);
+            assert_eq!(nl.multicast_groups_mask, 2);
+        }
+        _ => panic!("a netlink endpoint"),
+    }
+    sock.bind(Endpoint::Netlink(NetlinkEndpoint::new(0, 1)))
+        .unwrap();
+    match sock.endpoint() {
+        Some(Endpoint::Netlink(nl)) => assert_eq!(nl.port_id, 4242, "port 0 is 'keep mine'"),
+        _ => panic!("a netlink endpoint"),
+    }
+}
+
+/// The socket is always writable, whatever it then does with a write: a
+/// `poll` that says otherwise is a monitor that waits for a POLLOUT it will
+/// never get.
+#[test]
+fn a_uevent_socket_is_always_writable() {
+    let sock = a_socket(1 << (GROUP_KERNEL - 1));
+    assert_eq!(Socket::poll(&sock, PollEvents::OUT), (false, true, false));
+    broadcast(&ev("/devices/virtual/t-poll/0", &[("SUBSYSTEM", "test")]));
+    assert_eq!(Socket::poll(&sock, PollEvents::OUT), (true, true, false));
+    assert!(FileLike::poll(&sock, PollEvents::OUT).unwrap().write);
+}
+
+/// A card with no PCI function behind it is a virtual DRM minor, and every
+/// card is a `drm_minor`: `DEVTYPE` is what libudev's
+/// `udev_device_get_devtype` answers, and wlroots asks it apart.
+#[test]
+fn a_card_with_no_pci_function_is_a_virtual_drm_minor() {
+    let sock = a_socket(1 << (GROUP_UDEV - 1));
+    drm_hotplug(11, None);
+    let got = mine(&sock, "/devices/virtual/drm/card11");
+    assert_eq!(got.len(), 1);
+    let s = strings(&got[0].0[UDEV_HEADER_LEN..]);
+    for want in [
+        "DEVPATH=/devices/virtual/drm/card11",
+        "DEVTYPE=drm_minor",
+        "DEVNAME=/dev/dri/card11",
+    ] {
+        assert!(s.contains(&String::from(want)), "{} missing: {:?}", want, s);
+    }
+}
+
+/// `PCI_ID` and `PCI_CLASS` are upper case, as Linux writes them: the ids
+/// of the test above are all digits, where upper case changes nothing.
+#[test]
+fn a_pci_id_is_said_in_upper_case() {
+    let (_devpath, props) = udevice_event("gpu@0\tpci:0000:65:00.0\tid=10de:1f06 class=030000");
+    let get = |k: &str| props.iter().find(|(p, _)| *p == k).map(|(_, v)| v.as_str());
+    assert_eq!(get("PCI_ID"), Some("10DE:1F06"));
+    assert_eq!(get("PCI_CLASS"), Some("30000"));
+}
