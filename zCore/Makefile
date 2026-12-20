@@ -711,9 +711,22 @@ ifeq ($(ARCH), x86_64)
   # and otherwise fall back to `wav`, which needs nothing from the host and
   # still clocks the guest codec.
   audio_runtime := $(or $(XDG_RUNTIME_DIR),/run/user/$(shell id -u))
+  # Where PulseAudio listens: the per-user socket under XDG_RUNTIME_DIR, what
+  # PULSE_SERVER names, or the system instance. Looking only at the first is
+  # how this probe sent `make qemu` to the ALSA backend ON ECLIPSE ITSELF:
+  # Eclipse runs `pulseaudio --system` on /run/pulse/native (PULSE_SERVER
+  # points there) and never creates /run/user/0/pulse/native, so `pa` was
+  # judged unusable on the one host that always has it. QEMU then went out
+  # through the ALSA pulse plugin, which tears its stream down and builds a
+  # new one on every xrun -- ~60 a second, measured, each taking the sink and
+  # silencing Firefox and mpg123 for as long as the guest played.
+  # pa_system_sock is a variable so a test can point it at a temp dir.
+  pa_system_sock ?= /run/pulse/native
+  pa_env_sock := $(patsubst unix:%,%,$(filter unix:%,$(PULSE_SERVER)))
+  pa_sock := $(firstword $(wildcard $(audio_runtime)/pulse/native $(pa_env_sock) $(pa_system_sock)))
   audio_usable := $(strip \
     $(if $(wildcard $(audio_runtime)/pipewire-0),pipewire) \
-    $(if $(wildcard $(audio_runtime)/pulse/native),pa) \
+    $(if $(pa_sock),pa) \
     $(if $(wildcard /dev/snd/pcm*),alsa))
   # Preference order comes from the text argument, not the pattern list.
   audio_pick := $(firstword $(filter $(audio_usable),$(filter $(qemu_audiodevs),pipewire pa alsa)))
@@ -733,7 +746,10 @@ ifeq ($(ARCH), x86_64)
     # extra latency (see qemu-devel PipeWire backend threads).
     qemu_opts += -audiodev pipewire,id=snd0,out.latency=100000
   else ifeq ($(AUDIODEV),pa)
-    qemu_opts += -audiodev pa,id=snd0
+    # Name the socket we actually found: libpulse's own default is the
+    # per-user path, which on Eclipse does not exist.
+    pa_comma := ,
+    qemu_opts += -audiodev pa,id=snd0$(if $(pa_sock),$(pa_comma)server=unix:$(pa_sock))
   else
     qemu_opts += -audiodev $(AUDIODEV),id=snd0
   endif

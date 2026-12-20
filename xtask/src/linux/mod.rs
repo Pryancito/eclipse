@@ -3771,10 +3771,12 @@ impl LinuxRootfs {
     /// the Pulse sink itself and for diagnostics. Without the plugin, `default`
     /// stays direct `hw:0,0` (the old single-client path).
     ///
-    /// The pulse PCMs say `handle_underrun false`. The sink is a fixed 250 ms
-    /// (`tsched=0`, 4 x 62.5 ms fragments), and a new stream starts as soon as
-    /// it holds one period (the plugin's `prebuf`): the sink then rewinds and
-    /// mixes 250 ms of it at once, finds 23 ms, and tells the client it
+    /// The pulse PCMs say `handle_underrun false`. The sink is a fixed
+    /// buffer (`tsched=0`; 4 x 62.5 ms = 250 ms when this was written,
+    /// 4 x 15 ms = 60 ms since, see `write_pulse_conf`), and a new stream
+    /// starts as soon as it holds one period (the plugin's `prebuf`): the
+    /// sink then rewinds and mixes its whole buffer at once, finds one
+    /// period of it, and tells the client it
     /// underran. With the default `handle_underrun true` the plugin turns that
     /// into `EPIPE` on the next write, `snd_pcm_recover` makes a new stream,
     /// and the new stream underruns the same way: an SDL game (ET: Legacy,
@@ -3823,7 +3825,11 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
               # Direct kernel access: `aplay -D eclipse_hw` (fails while Pulse holds it).\n\
               # Format conversion: `aplay -D plug x.wav`.\n\
               # handle_underrun false: a new stream always underruns into the\n\
-              # 250 ms sink; reported, every write was EPIPE + a new stream.\n\
+              # sink's fixed buffer; reported, every write was EPIPE + a new\n\
+              # stream. It is only half the defence: see the fragment_size\n\
+              # note in write_pulse_conf for the other half, the inflated\n\
+              # tlength that made the plugin recreate its stream 60 times a\n\
+              # second for QEMU even with this off.\n\
               pcm.eclipse_hw {\n\
               \x20   type hw\n\
               \x20   card 0\n\
@@ -4040,8 +4046,25 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
               # one unknown key and pa_modargs rejects the WHOLE line -- that was\n\
               # mixer_device= and use_ucm= (module-alsa-card keys), which left the\n\
               # daemon with no sink at all. The mixer is found from the PCM's card.\n\
-              load-module module-alsa-sink device=hw:0,0 mmap=0 tsched=0 ignore_dB=1 fragments=4 fragment_size=12000 sink_properties=device.description=Eclipse\n\
-              load-module module-alsa-sink device=hw:1,0 mmap=0 tsched=0 ignore_dB=1 fragments=4 fragment_size=12000 sink_name=analog sink_properties=device.description=Analog\n\
+              # fragments x fragment_size IS the sink\'s latency with tsched=0,\n\
+              # and PulseAudio never hands a client a buffer shorter than it:\n\
+              # protocol-native\'s fix_playback_buffer_attr raises tlength to\n\
+              # sink_latency + 2*minreq. At 4 x 12000 B (4 x 62.5 ms = 250 ms)\n\
+              # every client asking for less was answered with 261 ms, and for\n\
+              # one coming through the ALSA pulse plugin that is fatal: the\n\
+              # plugin reports that whole 261 ms as writable space over an ALSA\n\
+              # buffer the app sized at 93 ms, alsa-lib reads avail > buffer as\n\
+              # an xrun, the app re-prepares, and pulse_prepare DISCONNECTS the\n\
+              # stream and makes a new one. `make qemu` (intel-hda -> audiodev\n\
+              # alsa) span that loop ~60 times a second, each turn taking the\n\
+              # sink and writing ~25 log lines: every other client -- Firefox,\n\
+              # mpg123 -- went silent, which is what it was reported as.\n\
+              # 4 x 2880 B is 4 x 15 ms = 60 ms, under what a client asks for,\n\
+              # so the inflation (and the loop) does not happen. The kernel PCM\n\
+              # polls at ~4 ms and its ring holds 341 ms, so a 15 ms period is\n\
+              # well inside both. Measured on Moebius\'s hardware.\n\
+              load-module module-alsa-sink device=hw:0,0 mmap=0 tsched=0 ignore_dB=1 fragments=4 fragment_size=2880 sink_properties=device.description=Eclipse\n\
+              load-module module-alsa-sink device=hw:1,0 mmap=0 tsched=0 ignore_dB=1 fragments=4 fragment_size=2880 sink_name=analog sink_properties=device.description=Analog\n\
               .fail\n\
               load-module module-always-sink\n\
               load-module module-intended-roles\n\

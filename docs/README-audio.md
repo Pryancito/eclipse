@@ -265,6 +265,20 @@ Pulse mixes in userspace.
   here is `pulseaudio,alsa`: through the plugin a game re-created its stream on
   every underrun, ~100 times a second, flooding `/tmp/pulseaudio.log`). Direct kernel access is
   `aplay -D eclipse_hw` (fails while Pulse holds the device).
+- **The sink's fixed buffer is 60 ms (`fragments=4 fragment_size=2880`), and
+  that ceiling is load-bearing.** With `tsched=0` that buffer is the sink's
+  latency, and PulseAudio never grants a client less: `fix_playback_buffer_attr`
+  raises `tlength` to `sink_latency + 2*minreq`. At the old 4 x 12000 B (250 ms)
+  a client asking for 93 ms was answered with 261 ms, and a client arriving
+  through the ALSA pulse plugin then saw more writable space than the ALSA
+  buffer it had sized itself: alsa-lib reads `avail > buffer_size` as an xrun,
+  the application re-prepares, and `pulse_prepare` disconnects the stream and
+  creates a new one. `make qemu` (`intel-hda` -> `audiodev alsa`) span that loop
+  **~60 times a second**; each turn takes the sink and writes ~25 log lines, so
+  Firefox, `mpg123` and everything else on the machine went silent while QEMU
+  played. Measured on Moebius's hardware: 1500 log lines a second before,
+  30 lines flat after. `system_pa_sink_buffer_stays_under_what_a_client_asks_for`
+  keeps the budget under 80 ms.
 - The ALSA sink is `mmap=0 tsched=0`: this kernel's PCM is RW-interleaved +
 `SYNC_PTR` only. Period wakeups come from the poll timer (~4 ms). After a
 track ends, a kernel watchdog keeps reading LPIB so the cyclic DMA ring
@@ -563,7 +577,7 @@ so you can hear the guest. Override with `AUDIODEV=wav` (PCM to
 - Volume is software PCM scaling (no analog AMP programming), ramped over
   32 ms of audio; already-queued ring contents are not retroactively gained
   — the new level applies from the next `write`, so with PulseAudio's
-  250 ms sink buffer it is heard a quarter of a second later. Pulse sink
+  60 ms sink buffer it is heard that much later. Pulse sink
   volume applies to mixed output.
 - A stream's PCM is mixed into the ring up to `FILL_DEPTH` (85 ms) plus
   the position lead ahead of the playhead, so a client's hardware pointer
