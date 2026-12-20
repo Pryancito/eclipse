@@ -675,6 +675,13 @@ fn adopting_helper(mut mount: Mount) -> thread::JoinHandle<(Mount, String, Strin
         window.read(slot, &mut path).unwrap();
         let mut data = vec![0u8; request.b as usize];
         window.read(slot + NAME_AREA, &mut data).unwrap();
+        // The request that asked for it waits for it as long as it would
+        // for any next server.
+        let waiting = mount.fs.adoption.lock().waiting_until;
+        assert!(
+            waiting > link::now_ms(),
+            "the requests wait for the server the helper is starting"
+        );
         // The server it starts takes the mount over before the answer.
         assert!(mount.next_server());
         m[24..32].copy_from_slice(&0i64.to_ne_bytes());
@@ -710,12 +717,20 @@ fn a_mount_whose_watcher_died_too_gets_its_next_server_from_the_helper() {
     let (mut mount, names, options) = helper.join().unwrap();
     assert_eq!(names, "/dev/vdb1\0/served-test/adopted\0vfat");
     assert_eq!(options, "utf8");
+    // The requests wait for the server asked for as long as for any next
+    // one.
 
     // Its server dies again at once: the helper is not asked again so soon,
     // and once the wait is over the request fails.
     fs.grace_ms.store(100, Ordering::Relaxed);
     mount.kill_server();
     assert!(readme.read_at(0, &mut buf).is_err());
+    assert_eq!(
+        fs.adoption.lock().turn,
+        1,
+        "one mount whose servers die as soon as they start does not keep \
+         the helper busy"
+    );
     MOUNTS.lock().retain(|(place, _)| place != at);
 }
 
@@ -1958,4 +1973,502 @@ fn an_open_that_comes_while_the_file_is_removed_is_of_a_removed_file() {
     node.gone.store(true, Ordering::SeqCst);
     drop(claim);
     assert!(opener.join().unwrap());
+}
+
+#[test]
+fn the_limits_are_the_ones_the_header_promises() {
+    // A mount whose server died waits for the next as long as a served
+    // disk does, longer than the longest pause init puts between two
+    // starts of a service that keeps dying (8 s); the helper is asked for
+    // one after a watcher would have started one, and no more often than
+    // this.
+    assert_eq!(SERVER_GRACE_MS, 10_000);
+    assert_eq!(ADOPT_AFTER_MS, 5_000);
+    assert_eq!(ADOPT_EVERY_MS, 30_000);
+    // The most entries of one directory the kernel takes, and the fewest
+    // nodes it sweeps at.
+    assert_eq!(MAX_ENTRIES, 1 << 20);
+    assert_eq!(NODES_SWEEP_MIN, 64);
+    // What is said of a filesystem that has not been asked.
+    assert_eq!(UNASKED.bsize, 4096);
+    assert_eq!(UNASKED.namemax, 255);
+    let mount = Mount::new();
+    assert_eq!(mount.fs.grace_ms.load(Ordering::Relaxed), SERVER_GRACE_MS);
+    assert_eq!(
+        mount.fs.adopt_after_ms.load(Ordering::Relaxed),
+        ADOPT_AFTER_MS
+    );
+}
+
+/// An entry as a server lists it: a file of `size` bytes, or a directory.
+fn entry_named(name: &str, is_dir: bool, size: u64) -> Entry {
+    Entry {
+        name: String::from(name),
+        is_dir,
+        size,
+        mtime: 1,
+        atime: 2,
+        ctime: 3,
+        mode: if is_dir { MODE_DIR | 0o755 } else { 0o100644 },
+        uid: 0,
+        gid: 0,
+        nlink: 1,
+        rdev: 0,
+    }
+}
+
+#[test]
+fn a_place_a_removed_entry_leaves_stays_unless_it_was_the_last() {
+    let mount = Mount::new();
+    let slot = |n: &str| Slot {
+        name: String::from(n),
+        node: mount.fs.root.clone(),
+    };
+    let mut listing: Listing = (0..4)
+        .map(|i| Some(slot(&alloc::format!("f{i}"))))
+        .collect();
+    // One in the middle: its place stays, empty, so that a directory being
+    // read while it is emptied goes on from where it was.
+    assert_eq!(
+        take_slot(&mut listing, 1).map(|s| s.name),
+        Some(String::from("f1"))
+    );
+    assert_eq!(listing.len(), 4);
+    assert!(listing[1].is_none());
+    // The last ones: every empty place at the end goes with them, so a
+    // directory is never longer than the most entries it had.
+    take_slot(&mut listing, 3);
+    take_slot(&mut listing, 2);
+    assert_eq!(listing.len(), 1);
+    // What is made takes the first empty place, or the end.
+    listing.push(None);
+    put_slot(&mut listing, slot("new"));
+    assert_eq!(
+        listing[1].as_ref().map(|s| s.name.clone()),
+        Some(String::from("new"))
+    );
+    put_slot(&mut listing, slot("last"));
+    assert_eq!(listing.len(), 3);
+}
+
+#[test]
+fn the_nodes_known_by_their_paths_are_swept_once_they_double() {
+    let mount = Mount::new();
+    let mut nodes = Nodes {
+        by_path: BTreeMap::new(),
+        sweep_at: NODES_SWEEP_MIN,
+    };
+    let live: Vec<Arc<Node>> = (0..NODES_SWEEP_MIN)
+        .map(|i| {
+            let path = alloc::format!("f{i}");
+            let node = mount
+                .fs
+                .new_node(path.clone(), &entry_named(&path, false, 0));
+            ServedFs::put_node(&mut nodes, path, &node);
+            node
+        })
+        .collect();
+    // The sweep is at the last of them, and keeps every node that is still
+    // somebody's.
+    assert_eq!(nodes.by_path.len(), NODES_SWEEP_MIN);
+    assert_eq!(
+        nodes.sweep_at,
+        NODES_SWEEP_MIN * 2,
+        "the next sweep is at twice what is known now"
+    );
+    // The ones nobody has any more go at the next sweep.
+    drop(live);
+    for i in 0..NODES_SWEEP_MIN {
+        let path = alloc::format!("g{i}");
+        let node = mount
+            .fs
+            .new_node(path.clone(), &entry_named(&path, false, 0));
+        ServedFs::put_node(&mut nodes, path, &node);
+    }
+    assert!(
+        nodes.by_path.len() < NODES_SWEEP_MIN,
+        "what is known is what is still somebody's"
+    );
+}
+
+#[test]
+fn a_node_known_by_a_path_it_no_longer_has_is_not_that_paths_file() {
+    let mount = Mount::new();
+    let root = mount.root();
+    let readme = root.find("Readme.TXT").unwrap();
+    let ino = readme.metadata().unwrap().inode;
+    // Renamed: it is known by its new path, and its old one is free for
+    // another file, which is a file of its own.
+    root.move_("Readme.TXT", &root, "renamed.txt").unwrap();
+    let made = root.create("Readme.TXT", FileType::File, 0o644).unwrap();
+    assert_ne!(
+        made.metadata().unwrap().inode,
+        ino,
+        "the renamed file is not the one made where it was"
+    );
+}
+
+#[test]
+fn a_directory_has_no_size_and_a_node_just_known_is_one_a_sync_has_yet_to_have() {
+    let mount = Mount::new();
+    let dir = mount
+        .fs
+        .new_node(String::from("docs"), &entry_named("docs", true, 4096));
+    assert_eq!(
+        dir.size.load(Ordering::Relaxed),
+        0,
+        "a directory's size is not the server's to say"
+    );
+    // Whatever was changed before a node was known as this node, by
+    // whichever node that was, is older than it: a sync has yet to have it.
+    mount
+        .root()
+        .find("Readme.TXT")
+        .unwrap()
+        .write_at(0, b"x")
+        .unwrap();
+    let stamp = mount.fs.stamp.load(Ordering::SeqCst);
+    assert!(stamp > 0);
+    let node = mount
+        .fs
+        .new_node(String::from("later"), &entry_named("later", false, 1));
+    assert_eq!(node.dirtied.load(Ordering::SeqCst), stamp);
+    assert!(!mount.fs.is_synced(&node));
+}
+
+#[test]
+fn a_cut_that_may_have_been_made_has_the_size_asked_of_the_server() {
+    let mount = Mount::new();
+    let node = mount
+        .fs
+        .new_node(String::from("one"), &entry_named("one", false, 10));
+    // A cut that failed may have been made, or not: the size is the
+    // server's to say.
+    {
+        let _cut = Changing::sizing(&node, true);
+        assert!(
+            node.end_sizing(true, true, |_| {}),
+            "a cut that failed leaves the size unsure"
+        );
+        // That ask is a change to the size of its own, and the last of
+        // them leaves nothing to ask.
+        assert!(!node.end_sizing(true, false, |_| {}));
+    }
+    // A cut that has been answered is not one still with the server: two
+    // writes after it leave the size no doubt.
+    let _a = Changing::sizing(&node, false);
+    let _b = Changing::sizing(&node, false);
+    assert!(!node.end_sizing(false, false, |_| {}));
+    assert!(
+        !node.end_sizing(false, false, |_| {}),
+        "no cut is with the server: the size is what the writes made of it"
+    );
+}
+
+/// [`serve`], of a server that says it read or wrote more than it did.
+fn says_more_than_it_gave(
+    tree: &mut Tree,
+    op: u32,
+    names: &str,
+    a: u64,
+    b: usize,
+    data: &[u8],
+) -> (i64, u64, Vec<u8>) {
+    let (n, next, bytes) = serve(tree, op, names, a, b, data);
+    match op {
+        // Half the bytes, said to be a thousand more than were asked for.
+        OP_READ => (n + 1000, next, bytes[..bytes.len() / 2].to_vec()),
+        OP_WRITE => (n + 1000, next, bytes),
+        _ => (n, next, bytes),
+    }
+}
+
+#[test]
+fn what_a_server_says_it_read_or_wrote_is_cut_to_what_it_gave() {
+    let mount = Mount::answering(says_more_than_it_gave);
+    let readme = mount.root().find("Readme.TXT").unwrap();
+    // Half the bytes each round, and said to be a thousand more than were
+    // asked for: what is read is what came, and the last round that came
+    // empty ends it.
+    let mut buf = [0u8; 16];
+    assert_eq!(
+        readme.read_at(0, &mut buf),
+        Ok(15),
+        "no more than the server put there"
+    );
+    assert_eq!(&buf[..15], &content(0, 15)[..]);
+    assert_eq!(
+        readme.write_at(0, b"four"),
+        Ok(4),
+        "no more than it was given"
+    );
+}
+
+/// [`serve`], of a server whose listing of `docs` never gets anywhere: a
+/// hundred entries and the same place to go on from.
+fn never_gets_anywhere(
+    tree: &mut Tree,
+    op: u32,
+    names: &str,
+    a: u64,
+    b: usize,
+    data: &[u8],
+) -> (i64, u64, Vec<u8>) {
+    let (n, next, bytes) = serve(tree, op, names, a, b, data);
+    match op {
+        OP_LIST if names == "docs" => (n, a, bytes),
+        _ => (n, next, bytes),
+    }
+}
+
+#[test]
+fn a_listing_that_never_gets_anywhere_is_asked_for_once() {
+    let mount = Mount::answering(never_gets_anywhere);
+    let docs = mount.root().find("docs").unwrap();
+    let before = mount.asked(OP_LIST);
+    assert_eq!(docs.find("file-000").err(), Some(FsError::DeviceError));
+    assert_eq!(
+        mount.asked(OP_LIST) - before,
+        1,
+        "an answer that goes nowhere would be asked for again for ever"
+    );
+}
+
+#[test]
+fn the_numbers_are_ones_a_program_can_live_with() {
+    let mount = Mount::answering(mad_numbers);
+    let info = mount.fs.info();
+    assert_eq!(info.bsize, 512, "a block size its readers can live with");
+    assert_eq!(info.frsize, 512);
+    assert_eq!(info.bfree, 10, "no more free blocks than there are blocks");
+    assert_eq!(info.bavail, 10);
+    assert_eq!(info.namemax, 1, "a name is at least one byte long");
+}
+
+/// [`serve`], of a server whose numbers are not ones a program could use.
+fn mad_numbers(
+    tree: &mut Tree,
+    op: u32,
+    names: &str,
+    a: u64,
+    b: usize,
+    data: &[u8],
+) -> (i64, u64, Vec<u8>) {
+    if op == OP_STATFS {
+        let numbers = [8u64, 10, 99, 0, 0x4d44];
+        return (0, 0, numbers.iter().flat_map(|n| n.to_ne_bytes()).collect());
+    }
+    serve(tree, op, names, a, b, data)
+}
+
+#[test]
+fn the_free_space_is_asked_for_once_after_a_change_and_not_again() {
+    let mount = Mount::new();
+    mount.fs.info();
+    let asked = mount.asked(OP_STATFS);
+    mount
+        .root()
+        .find("Readme.TXT")
+        .unwrap()
+        .write_at(0, b"x")
+        .unwrap();
+    mount.fs.info();
+    assert_eq!(
+        mount.asked(OP_STATFS),
+        asked + 1,
+        "something was written: the free space is another number"
+    );
+    mount.fs.info();
+    assert_eq!(
+        mount.asked(OP_STATFS),
+        asked + 1,
+        "and nothing since: the numbers are the ones it has"
+    );
+}
+
+#[test]
+fn a_read_is_no_change_for_a_sync_to_make() {
+    let mount = Mount::new();
+    let readme = mount.root().find("Readme.TXT").unwrap();
+    readme.write_at(0, b"x").unwrap();
+    mount.fs.sync().unwrap();
+    let synced = mount.asked(OP_SYNC);
+    let mut buf = [0u8; 4];
+    readme.read_at(0, &mut buf).unwrap();
+    readme.metadata().unwrap();
+    mount.root().find("docs").unwrap().get_entry(2).unwrap();
+    mount.fs.sync().unwrap();
+    assert_eq!(
+        mount.asked(OP_SYNC),
+        synced,
+        "nothing was changed since the last sync"
+    );
+}
+
+#[test]
+fn the_blocks_a_file_takes_count_the_part_of_a_unit_at_its_end() {
+    let mount = Mount::new();
+    let meta = mount.root().find("Readme.TXT").unwrap().metadata().unwrap();
+    assert_eq!(meta.size, 10_000);
+    assert_eq!(
+        meta.blocks, 20,
+        "units of 512 bytes, whatever the block size, and the last part is one"
+    );
+    assert_eq!(meta.blk_size, 1024, "which is the server's");
+}
+
+#[test]
+fn a_name_a_directory_cannot_have_is_refused_before_the_server() {
+    let mount = Mount::new();
+    let root = mount.root();
+    let asked = mount.asked(OP_CREATE);
+    for bad in ["", ".", "..", "a/b", "a\0b"] {
+        assert_eq!(
+            root.create(bad, FileType::File, 0o644).err(),
+            Some(FsError::InvalidParam),
+            "{bad}"
+        );
+    }
+    assert_eq!(mount.asked(OP_CREATE), asked, "the server was not asked");
+}
+
+#[test]
+fn only_the_server_of_that_turn_is_told_to_go() {
+    let mut mount = Mount::new();
+    let root = mount.root();
+    assert_eq!(mount.fs.server.lock().turns, 1);
+    mount.kill_server();
+    assert!(mount.next_server());
+    assert_eq!(
+        mount.fs.server.lock().turns,
+        2,
+        "one more server, one more turn"
+    );
+    // The dead server's turn is not the one serving now.
+    mount.fs.server_left(1);
+    assert!(
+        root.find("Readme.TXT").is_ok(),
+        "the server of the moment was not told to go"
+    );
+    mount.fs.server_left(2);
+    assert!(mount.fs.link().is_dead(), "and that one was");
+}
+
+/// [`serve`], of a server that makes every name in lower case, as one on a
+/// volume that folds case may.
+fn creates_in_lower_case(
+    tree: &mut Tree,
+    op: u32,
+    names: &str,
+    a: u64,
+    b: usize,
+    data: &[u8],
+) -> (i64, u64, Vec<u8>) {
+    let lower = names.to_ascii_lowercase();
+    let names = if op == OP_CREATE { &lower } else { names };
+    serve(tree, op, names, a, b, data)
+}
+
+impl Mount {
+    /// Another server of the same tree, answering with `answers`, takes the
+    /// mount over: whether it was let.
+    fn next_server_answering(&mut self, answers: Answers) -> bool {
+        let (link, server) = server_with(&self.tree, &self.asked, None, answers);
+        let taken = self.fs.take_over(link.clone()).is_some();
+        if !taken {
+            link.close();
+        }
+        self.servers.push(server);
+        taken
+    }
+
+    /// A mount answering with `answers`, whose first server goes on its
+    /// first request `op`, having done it first.
+    fn dying_on_answering(op: u32, answers: Answers) -> Self {
+        let tree = Arc::new(std::sync::Mutex::new(tree()));
+        let asked = Arc::new([const { AtomicUsize::new(0) }; 16]);
+        let dies_on = Some(DiesOn {
+            op,
+            done_first: true,
+            hangs: false,
+        });
+        let (link, server) = server_with(&tree, &asked, dies_on, answers);
+        let fs = ServedFs::new(link, true, false);
+        fs.mounted.store(true, Ordering::Release);
+        Mount {
+            fs,
+            tree,
+            asked,
+            servers: vec![server],
+        }
+    }
+}
+
+/// What the dead server made is looked for by the name the program asked
+/// for, which on a mount that folds case is whatever case the server gave
+/// it.
+#[test]
+fn a_file_the_dead_server_made_under_another_case_is_the_one_asked_for() {
+    let mut mount = Mount::dying_on_answering(OP_CREATE, creates_in_lower_case);
+    let root = mount.root();
+    let made = thread::scope(|s| {
+        let making = s.spawn(|| root.create("NEW.TXT", FileType::File, 0o644));
+        while !mount.next_server_answering(creates_in_lower_case) {
+            thread::yield_now();
+        }
+        making.join().unwrap()
+    });
+    let made = made.expect("the file the first server made is the one asked for");
+    assert_eq!(made.metadata().unwrap().size, 0);
+    assert_eq!(mount.on_server("new.txt"), Some(Vec::new()));
+    assert_eq!(
+        mount.on_server("NEW.TXT"),
+        None,
+        "one file, in the case the server gave it"
+    );
+    assert!(
+        mount.root().find("NEW.TXT").is_ok(),
+        "and it is in the listing"
+    );
+}
+
+/// [`serve_posix`], of a server that is not ready to say what the top of
+/// the mount is the first time it is asked.
+fn the_top_is_not_ready_at_first(
+    tree: &mut Tree,
+    op: u32,
+    names: &str,
+    a: u64,
+    b: usize,
+    data: &[u8],
+) -> (i64, u64, Vec<u8>) {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    if op == OP_STAT && names.is_empty() && ASKED.fetch_add(1, Ordering::SeqCst) == 0 {
+        return (-5, 0, Vec::new());
+    }
+    serve_posix(tree, op, names, a, b, data)
+}
+
+#[test]
+fn the_top_of_a_posix_mount_is_asked_for_again_when_the_server_would_not_say() {
+    let tree = Arc::new(std::sync::Mutex::new(Tree::new()));
+    let asked = Arc::new([const { AtomicUsize::new(0) }; 16]);
+    let (link, server) = server_with(&tree, &asked, None, the_top_is_not_ready_at_first);
+    let fs = ServedFs::with_flags(link, SERVE_POSIX);
+    fs.mounted.store(true, Ordering::Release);
+    let mount = Mount {
+        fs,
+        tree,
+        asked,
+        servers: vec![server],
+    };
+    // The server was on its way: what the top is stays to be asked.
+    let root = mount.root();
+    assert_eq!(root.metadata().unwrap().uid, 0);
+    assert_eq!(
+        (root.metadata().unwrap().mode, root.metadata().unwrap().uid),
+        (0o750, 7),
+        "asked again next time, and the top is the server's own"
+    );
+    assert_eq!(mount.asked(OP_STAT), 2, "and asked no more after that");
 }
