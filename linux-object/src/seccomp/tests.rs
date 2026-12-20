@@ -286,3 +286,194 @@ fn a_mode_is_never_left_for_a_looser_one() {
     assert!(!older.may_be_replaced_by(&Seccomp::Disabled));
     assert!(!Seccomp::Strict.may_be_replaced_by(&newer));
 }
+
+/// Both targets of a conditional jump are checked, not just the one taken
+/// when the comparison holds: `jf` runs off the end exactly as easily.
+#[test]
+fn a_jump_is_refused_for_either_of_its_targets() {
+    for code in [
+        op::JEQ_K,
+        op::JGT_K,
+        op::JGE_K,
+        op::JSET_K,
+        op::JEQ_X,
+        op::JGT_X,
+        op::JGE_X,
+        op::JSET_X,
+    ] {
+        assert_eq!(
+            check(&[jp(code, 0, 1, 0), ret(0)]),
+            Err(LxError::EINVAL),
+            "jt off the end of {:#x}",
+            code
+        );
+        assert_eq!(
+            check(&[jp(code, 0, 0, 1), ret(0)]),
+            Err(LxError::EINVAL),
+            "jf off the end of {:#x}",
+            code
+        );
+        assert_eq!(check(&[jp(code, 0, 0, 0), ret(0)]), Ok(()));
+    }
+}
+
+/// What reaches an instruction through a `ja` counts as one of its ways, so
+/// a scratch word that way did not write is not written there. Taking the
+/// union instead of the intersection would let a program read a word nobody
+/// wrote on the path that got there -- which is the whole of what
+/// `check_load_and_stores` is for.
+#[test]
+fn a_scratch_word_is_written_only_where_every_way_in_wrote_it() {
+    // pc 3 jumps to pc 5 with NOTHING written, and pc 5 is reached only by
+    // that jump (pc 4 answers). So the load at pc 5 reads a word that was
+    // written on another path and not on this one.
+    let through_a_jump = [
+        jp(op::JEQ_K, 0, 2, 0),
+        st(op::ST, 3),
+        ret(0),
+        st(op::JA, 1),
+        ret(0),
+        st(op::LD_MEM, 3),
+        ret(0),
+    ];
+    assert_eq!(check(&through_a_jump), Err(LxError::EINVAL));
+}
+
+/// And the other way round: a program Linux accepts is accepted. Nothing
+/// falls through a conditional jump whose two targets are the same
+/// instruction, so what the jump leaves in the scratch map says nothing
+/// about the instruction after it -- which is only ever reached by a jump
+/// that was counted.
+#[test]
+fn what_a_jump_wrote_does_not_bind_the_instruction_it_jumps_over() {
+    let over = [
+        st(op::ST, 3),
+        jp(op::JEQ_K, 0, 1, 1),
+        st(op::LD_MEM, 5),
+        ret(0),
+    ];
+    assert_eq!(check(&over), Ok(()));
+}
+
+/// Whether a jump is taken, at the border where `>` and `>=` differ and for
+/// the mask test, which no filter here had used.
+#[test]
+fn a_comparison_jumps_where_linux_jumps() {
+    fn jumps(code: u16, k: u32, a: u32, x: u32) -> bool {
+        let prog = [
+            st(op::LDX_IMM, x),
+            st(op::LD_IMM, a),
+            jp(code, k, 1, 0),
+            ret(0),
+            ret(1),
+        ];
+        check(&prog).unwrap();
+        execute(&prog, &a_call(0).words()) == 1
+    }
+    for (code_k, code_x) in [
+        (op::JEQ_K, op::JEQ_X),
+        (op::JGT_K, op::JGT_X),
+        (op::JGE_K, op::JGE_X),
+        (op::JSET_K, op::JSET_X),
+    ] {
+        // What each comparison means, stated here and not borrowed from the
+        // code: the border `5 ? 5` is where `>` and `>=` part company.
+        let holds = |a: u32, b: u32| match code_k {
+            op::JEQ_K => a == b,
+            op::JGT_K => a > b,
+            op::JGE_K => a >= b,
+            _ => a & b != 0,
+        };
+        for (a, b) in [
+            (5, 5),
+            (6, 5),
+            (4, 5),
+            (0b0010, 0b1010),
+            (0b0101, 0b1010),
+            (0, 0),
+        ] {
+            let want = holds(a, b);
+            assert_eq!(jumps(code_k, b, a, 0), want, "{:#x} {} ? {}", code_k, a, b);
+            assert_eq!(jumps(code_x, 0, a, b), want, "{:#x} {} ? {}", code_x, a, b);
+        }
+    }
+}
+
+/// A shift by a register takes its count modulo 32 in BOTH directions, as
+/// the eBPF a classic program is translated to does -- it does not answer 0
+/// for a count of 32 or more.
+#[test]
+fn a_shift_by_a_register_wraps_its_count_both_ways() {
+    let by =
+        |code: u16, a: u32, x: u32| value(&[st(op::LDX_IMM, x), st(op::LD_IMM, a), st(code, 0)]);
+    assert_eq!(by(op::RSH_X, 2, 33), 1, "33 is a shift by one");
+    assert_eq!(by(op::RSH_X, 2, 32), 2, "and 32 is a shift by none");
+    assert_eq!(by(op::LSH_X, 1, 33), 2);
+    assert_eq!(by(op::LSH_X, 1, 32), 1);
+}
+
+/// The machine answers the strictest answer, never `ALLOW` and never a
+/// panic, for a program `check` would not have let in. None of these can
+/// reach it through the install path; this is the promise the file makes
+/// about the half that runs on every system call.
+#[test]
+fn a_program_that_could_not_have_been_installed_is_killed_not_allowed() {
+    let data = a_call(0).words();
+    for (what, prog) in [
+        ("nothing at all", vec![]),
+        ("runs off the end", vec![st(op::LD_IMM, 0)]),
+        (
+            "an instruction seccomp has not",
+            vec![st(0x94, 1), ret(RET_ALLOW)],
+        ),
+        (
+            "a load past seccomp_data",
+            vec![st(op::LD_W_ABS, 64), ret(RET_ALLOW)],
+        ),
+    ] {
+        assert_eq!(
+            Verdict::of(execute(&prog, &data)),
+            Verdict::KillProcess,
+            "{}",
+            what
+        );
+    }
+}
+
+/// `MAX_INSNS_PER_PATH` is a limit, not a border to fall off: a chain whose
+/// cost is EXACTLY it still goes in. Eight filters, seven of 4092
+/// instructions and one of 4096, cost 32740 + 4 * 7 = 32768.
+#[test]
+fn a_chain_of_exactly_the_longest_path_is_allowed() {
+    let mut chain = alone(&vec![ret(RET_ALLOW); 4096]);
+    for _ in 0..7 {
+        chain = after(&vec![ret(RET_ALLOW); 4092], &chain);
+    }
+    assert_eq!(chain.insns, MAX_INSNS_PER_PATH, "exactly the longest path");
+    assert_eq!(
+        Filter::new(vec![ret(RET_ALLOW)], Some(chain.clone()), Charge::none()).map(|_| ()),
+        Err(LxError::ENOMEM),
+        "and one instruction more is not"
+    );
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(move || drop(chain))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// `struct sock_filter` as userspace writes it: the two jump offsets are
+/// one byte each, in that order, between the code and the constant.
+#[test]
+fn an_instruction_is_read_the_way_sock_filter_is_laid_out() {
+    assert_eq!(
+        Insn::from_bytes(&[0x15, 0x00, 0x03, 0x07, 0x78, 0x56, 0x34, 0x12]),
+        Insn {
+            code: op::JEQ_K,
+            jt: 3,
+            jf: 7,
+            k: 0x1234_5678,
+        }
+    );
+}
