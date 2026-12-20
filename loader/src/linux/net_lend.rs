@@ -979,7 +979,14 @@ mod tests {
         assert_eq!(card.next(true), None);
         assert!(!ready(&card));
         // A slot given back is where it goes.
-        card.given((OP_RX, 1, 0, 0), None);
+        //
+        // The window is named even where there is none: `given` is generic
+        // over it and three types implement `Window`, so a bare `None` is
+        // `E0283: type annotations needed`. It compiles with the default
+        // features, where this module is not built at all, and breaks the
+        // `Unit Test` job, where feature unification turns
+        // `zircon-gateway` on and with it this file.
+        card.given((OP_RX, 1, 0, 0), None::<&[u8]>);
         assert!(ready(&card));
         assert_eq!(card.next(true), Some(Answer::Frame(1, frame(3, 60))));
         assert!(!ready(&card));
@@ -990,16 +997,16 @@ mod tests {
         let wire = Wire::with_room(0);
         let card = lent(&wire, 2, 1);
         // Never held, and no such slot.
-        card.given((OP_RX, 0, 0, 0), None);
-        card.given((OP_RX, 9, 0, 0), None);
+        card.given((OP_RX, 0, 0, 0), None::<&[u8]>);
+        card.given((OP_RX, 9, 0, 0), None::<&[u8]>);
         card.arrived(frame(1, 60));
         card.arrived(frame(2, 60));
         card.arrived(frame(3, 60));
         assert_eq!(card.next(true), Some(Answer::Frame(0, frame(1, 60))));
         assert_eq!(card.next(true), Some(Answer::Frame(1, frame(2, 60))));
         // Given back twice: one frame goes there, not two.
-        card.given((OP_RX, 0, 0, 0), None);
-        card.given((OP_RX, 0, 0, 0), None);
+        card.given((OP_RX, 0, 0, 0), None::<&[u8]>);
+        card.given((OP_RX, 0, 0, 0), None::<&[u8]>);
         assert_eq!(card.next(true), Some(Answer::Frame(0, frame(3, 60))));
         card.arrived(frame(4, 60));
         assert_eq!(card.next(true), None);
@@ -1094,7 +1101,7 @@ mod tests {
         wire.sent.lock().clear();
         // A frame that cannot be read is not sent, and its slot comes back:
         // no window, or one too short for the slot.
-        card.given((OP_TX, 1, 60, 16), None);
+        card.given((OP_TX, 1, 60, 16), None::<&[u8]>);
         card.given((OP_TX, 0, 60, 16), Some(&window[..SLOT + 40]));
         card.flush();
         assert!(wire.sent.lock().is_empty());
