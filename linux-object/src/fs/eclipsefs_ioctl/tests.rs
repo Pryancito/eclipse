@@ -2738,3 +2738,739 @@ fn fiemap_through_user_memory_returns_the_header_even_on_failure() {
     );
     assert_eq!(get32(&m, 16), 0x40);
 }
+
+/// What `copy_in` takes out of user memory, arm by arm.
+///
+/// Every test above it reaches `Target::ioctl` with a buffer it built
+/// itself, so the copy in is measured only by the few that go through
+/// `sys`, and those pass a buffer as long as the kernel would read
+/// anyway: a length read short or long, or a descriptor byte-swapped,
+/// looks the same to them. Here the function answers on its own.
+#[test]
+fn the_argument_of_an_ioctl_is_copied_in_as_long_as_its_number_says() {
+    // btrfs-progs passes NULL: nothing is read at all, so a read of any
+    // length would be EFAULT.
+    assert_eq!(copy_in(BTRFS_IOC_DEFRAG, 0), Ok(Vec::new()));
+    // FICLONE's argument IS the descriptor, in the kernel's own byte
+    // order, and `shared::ioctl` reads it back as an `i32`.
+    assert_eq!(copy_in(FICLONE, 7), Ok(7i32.to_le_bytes().to_vec()));
+    assert_eq!(
+        copy_in(FICLONE, (-1i32) as u32 as usize),
+        Ok((-1i32).to_le_bytes().to_vec())
+    );
+    // The flags are an `int`: four bytes, whatever `long` the four
+    // numbers say in their size field.
+    let word = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    for cmd in [
+        FS_IOC_GETFLAGS,
+        FS_IOC_SETFLAGS,
+        FS_IOC32_GETFLAGS,
+        FS_IOC32_SETFLAGS,
+    ] {
+        assert_eq!(
+            copy_in(cmd, word.as_ptr() as usize),
+            Ok(word[..4].to_vec()),
+            "{:#x}",
+            cmd
+        );
+    }
+    // And everything else is as long as the number itself says.
+    let room = vec![0u8; 4096];
+    for cmd in [BTRFS_IOC_SUBVOL_CREATE, BTRFS_IOC_SEND, EFS_IOC_RECEIVE] {
+        assert_eq!(
+            copy_in(cmd, room.as_ptr() as usize).map(|v| v.len()),
+            Ok(arg_size(cmd)),
+            "{:#x}",
+            cmd
+        );
+    }
+}
+
+/// What `copy_out` puts back, and the raw key it wipes on the way.
+///
+/// `FS_IOC_ADD_ENCRYPTION_KEY` is the one call whose buffer is longer
+/// than what goes back to the caller: the raw key follows the struct, and
+/// the caller already has it -- writing it back would be harmless but
+/// writing it back is not what Linux does, and the kernel's copy has to
+/// be gone before the buffer is freed. Both halves are invisible from the
+/// syscall tests, which see only user memory that already held the key.
+#[test]
+fn what_an_add_key_puts_back_is_the_struct_and_its_key_is_wiped() {
+    let mut buf = vec![0xa5u8; FSCRYPT_ADD_KEY_ARG + 16];
+    let mut user = vec![0xeeu8; FSCRYPT_ADD_KEY_ARG + 16];
+    copy_out(
+        FS_IOC_ADD_ENCRYPTION_KEY,
+        user.as_mut_ptr() as usize,
+        &mut buf,
+    )
+    .unwrap();
+    assert_eq!(user[..FSCRYPT_ADD_KEY_ARG], [0xa5; FSCRYPT_ADD_KEY_ARG]);
+    assert_eq!(user[FSCRYPT_ADD_KEY_ARG..], [0xee; 16], "the key went back");
+    assert_eq!(
+        buf,
+        [0; FSCRYPT_ADD_KEY_ARG + 16],
+        "the key was left in RAM"
+    );
+    // Every other call that returns data puts back the whole buffer and
+    // keeps it as it was.
+    let mut flags = vec![0x5au8; 4];
+    let mut out = vec![0xeeu8; 4];
+    copy_out(FS_IOC_GETFLAGS, out.as_mut_ptr() as usize, &mut flags).unwrap();
+    assert_eq!(out, [0x5a; 4]);
+    assert_eq!(flags, [0x5a; 4]);
+    // And one that only reads its argument writes nothing back.
+    let mut arg = vec![0x5au8; 4];
+    let mut keep = vec![0xeeu8; 4];
+    copy_out(FICLONE, keep.as_mut_ptr() as usize, &mut arg).unwrap();
+    assert_eq!(keep, [0xee; 4]);
+}
+
+/// The kernel as the [`Caller`] an ioctl asks: who it is, which file it
+/// is on, and whether that file can be written.
+///
+/// `fiemap` and `copy_file_range` ask with no process behind them
+/// (`caller(None)`), and what that caller answers decides whether the
+/// filesystem thinks it is root. Nothing above measures it: the ioctls
+/// that look at credentials all come through a process.
+#[test]
+fn the_kernel_as_a_caller_says_who_it_is_and_which_file_it_is_on() {
+    let disk = formatted(16 << 20);
+    let fs = mount(&disk);
+    let inode = file_with(&fs.root_inode(), "f", b"x");
+    let ino = efs_of(&inode).unwrap().1;
+    let file = File::new(inode, OpenFlags::RDWR, String::from("/efs-test/f"));
+    let target = Target::of(&file).expect("an EclipseFS file");
+
+    // With no process: nobody, with no capability at all. Not root,
+    // which would make `fiemap` of a stranger's file a privileged read.
+    let nobody = target.caller(None);
+    assert_eq!(nobody.euid(), u32::MAX);
+    assert!(!nobody.capable(CAP_SYS_ADMIN));
+    assert!(!nobody.capable(CAP_FOWNER));
+    // With one: its own credentials, cap by cap.
+    let root = Ctx::root();
+    assert_eq!(target.caller(Some(&root)).euid(), 0);
+    assert!(target.caller(Some(&root)).capable(CAP_SYS_ADMIN));
+    let user = Ctx::as_user(1000);
+    assert_eq!(target.caller(Some(&user)).euid(), 1000);
+    assert!(!target.caller(Some(&user)).capable(CAP_SYS_ADMIN));
+
+    // The file the ioctl was called on, by its inode number: a reflink
+    // reads it to tell "this file" from the one named by a descriptor.
+    let this = Caller::this(&nobody);
+    assert_eq!(this.ino, Some(ino));
+    assert!(this.readable && this.writable && !this.append);
+    assert!(!nobody.read_only());
+
+    // A read-only mount says so, from the mount and not from the file.
+    fs.sync().unwrap();
+    let ro = mount_with(&disk, true, "");
+    let rinode = ro.root_inode().find("f").unwrap();
+    let rfile = File::new(rinode, OpenFlags::RDWR, String::from("/efs-test/f"));
+    let rtarget = Target::of(&rfile).expect("an EclipseFS file");
+    assert!(rtarget.caller(None).read_only());
+    assert_eq!(rtarget.want_write(), Err(LxError::EROFS));
+}
+
+/// A `FIEMAP` with no room counts the extents and writes back its header
+/// and nothing else.
+///
+/// `filefrag` asks twice: once with `fm_extent_count` zero to learn how
+/// many extents there are, then with room for that many. The first call
+/// is the dangerous one -- the room the kernel has is what the header
+/// asked for, and `fm_mapped_extents` comes back LARGER than it, so the
+/// slice that goes back to the caller has to be cut to the room the
+/// CALLER has and not to what was found. The test above asks through
+/// `Target::ioctl` with a buffer of its own, which is as long as the
+/// extents it expects, so neither cut is measured there.
+#[test]
+fn a_fiemap_with_no_room_writes_back_its_header_and_nothing_more() {
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let ctx = Ctx::root();
+    let f = sparse_file(&fs);
+    let fd = ctx.open(f, OpenFlags::RDONLY);
+    // Room for nothing, and bytes past the header the call must not
+    // touch -- in a buffer long enough that writing the extents found
+    // would land in it rather than past the test's own memory.
+    let mut m = vec![0xeeu8; FIEMAP_HEADER + 16 * FIEMAP_EXTENT];
+    m[..FIEMAP_HEADER].fill(0);
+    put64(&mut m, 8, u64::MAX);
+    put32(&mut m, 24, 0);
+    assert_eq!(
+        sys(&ctx, fd, FS_IOC_FIEMAP, m.as_mut_ptr() as usize),
+        Some(Ok(0))
+    );
+    let found = get32(&m, 20);
+    assert!(found >= 2, "the file has two data ranges: {}", found);
+    assert!(
+        m[FIEMAP_HEADER..].iter().all(|&b| b == 0xee),
+        "extents were written into room the caller did not have"
+    );
+    // And with room for exactly one, only that one is written back.
+    let mut m = vec![0xeeu8; FIEMAP_HEADER + 16 * FIEMAP_EXTENT];
+    m[..FIEMAP_HEADER].fill(0);
+    put64(&mut m, 8, u64::MAX);
+    put32(&mut m, 24, 1);
+    assert_eq!(
+        sys(&ctx, fd, FS_IOC_FIEMAP, m.as_mut_ptr() as usize),
+        Some(Ok(0))
+    );
+    assert_eq!(get32(&m, 20), 1);
+    assert!(m[FIEMAP_HEADER + FIEMAP_EXTENT..]
+        .iter()
+        .all(|&b| b == 0xee));
+}
+
+/// `FICLONE` names its source by the descriptor number itself, in the
+/// kernel's byte order.
+///
+/// The test that reflinks through `sys` names a source that happens to
+/// be descriptor 0, whose four bytes read the same either way round. A
+/// descriptor that is not zero is what tells the orders apart, and
+/// getting it wrong turns `cp --reflink` into EBADF.
+#[test]
+fn a_reflink_through_user_memory_names_its_source_by_its_descriptor() {
+    let disk = formatted(16 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let data = pattern(2 * BS, 5);
+    let ctx = Ctx::root();
+    // Descriptor 0 goes to a file nobody clones, so the source below is
+    // a number whose bytes are not a palindrome.
+    let _zero = ctx.open(file_with(&root, "zero", b""), OpenFlags::RDONLY);
+    let src = ctx.open(file_with(&root, "src", &data), OpenFlags::RDONLY);
+    assert_ne!(src, 0);
+    let dst_inode = file_with(&root, "dst", b"");
+    let dst = ctx.open(dst_inode.clone(), OpenFlags::RDWR);
+    assert_eq!(sys(&ctx, dst, FICLONE, src as usize), Some(Ok(0)));
+    assert_eq!(read_all(&dst_inode), data);
+}
+
+/// A reflink writes the SOURCE's page cache down before it shares the
+/// blocks, and refreshes the DESTINATION's after.
+///
+/// Both halves are the kernel's side of the ioctl -- the filesystem knows
+/// nothing of the page cache and simply asks the caller to flush an inode
+/// number and to reload another -- and nothing measured either. The
+/// defrag test writes through the descriptor, which goes to the
+/// filesystem itself, so a cache that was never written back looks the
+/// same; and no test reads a destination through its cache afterwards.
+/// Without the flush, `cp --reflink` of a file someone has mapped and
+/// written shares the bytes that were there BEFORE the write; without the
+/// reload, the destination's mapping keeps serving what it held, and the
+/// next eviction writes that back over the blocks just shared.
+///
+/// Which inode is flushed and which reloaded matters as much: the source
+/// is a descriptor the ioctl named, the destination is the file it was
+/// called on, and they are found in different ways.
+#[test]
+fn a_reflink_writes_the_sources_cache_down_and_the_destinations_back_up() {
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let was = pattern(2 * BS, 1);
+    let other = pattern(2 * BS, 2);
+    let now = pattern(2 * BS, 3);
+    let src_inode = file_with(&root, "src", &was);
+    let dst_inode = file_with(&root, "dst", &other);
+    let ctx = Ctx::root();
+    let src = ctx.open(src_inode.clone(), OpenFlags::RDWR);
+    let dst = ctx.open(dst_inode.clone(), OpenFlags::RDWR);
+
+    // The source, written through its mapping only: the cache holds the
+    // new bytes and the filesystem still holds the old ones.
+    let (svmo, _) = ctx.fd(src).get_vmo_shared(0, 2 * BS).unwrap();
+    let mut seen = vec![0u8; 2 * BS];
+    svmo.read(0, &mut seen).unwrap();
+    assert_eq!(seen, was, "the source's cache did not fill");
+    svmo.write(0, &now).unwrap();
+    assert_eq!(read_all(&src_inode), was, "the mapping wrote through");
+
+    // The destination, read through its mapping so that the cache holds
+    // what the reflink is about to replace.
+    let (dvmo, _) = ctx.fd(dst).get_vmo_shared(0, 2 * BS).unwrap();
+    dvmo.read(0, &mut seen).unwrap();
+    assert_eq!(seen, other, "the destination's cache did not fill");
+
+    let mut arg = src.to_le_bytes().to_vec();
+    ctx.ioctl(dst, FICLONE, &mut arg).unwrap();
+
+    assert_eq!(
+        read_all(&src_inode),
+        now,
+        "the source's cache was not written down before its blocks were shared"
+    );
+    assert_eq!(read_all(&dst_inode), now, "the blocks were not shared");
+    dvmo.read(0, &mut seen).unwrap();
+    assert_eq!(
+        seen, now,
+        "the destination's cache still holds what the reflink replaced"
+    );
+}
+
+/// A snapshot, and the bytes `BTRFS_IOC_SEND` makes of it.
+fn sent_snapshot(fs: &Arc<EclipseMountFs>, ctx: &Ctx, body: &[u8]) -> Vec<u8> {
+    let root = fs.root_inode();
+    let top = ctx.open(root.clone(), OpenFlags::RDONLY);
+    ctx.ioctl(top, BTRFS_IOC_SUBVOL_CREATE, &mut vol_args(0, "sent"))
+        .unwrap();
+    let sub = root.find("sent").unwrap();
+    file_with(&sub, "file", body);
+    let s = ctx.open(sub, OpenFlags::RDONLY);
+    ctx.ioctl(
+        top,
+        BTRFS_IOC_SNAP_CREATE_V2,
+        &mut vol_args_v2(s as i64, BTRFS_SUBVOL_RDONLY, "shot"),
+    )
+    .unwrap();
+    let snap = ctx.open(root.find("shot").unwrap(), OpenFlags::RDONLY);
+    let hold = file_with(&root, "hold", b"");
+    let out = ctx.open(hold.clone(), OpenFlags::RDWR);
+    let mut send = [0u8; 72];
+    send[0..8].copy_from_slice(&(out as i64).to_le_bytes());
+    ctx.ioctl(snap, BTRFS_IOC_SEND, &mut send).unwrap();
+    read_all(&hold)
+}
+
+/// `EFS_IOC_RECEIVE` reads the stream from where the file it is given is
+/// positioned, and leaves it just past what it read.
+///
+/// `btrfs receive` reads several streams out of one file in a row, so
+/// both ends of that matter, and nothing measured either: the test above
+/// receives from a file at position zero that holds one stream and
+/// nothing else, so reading from the start and reading from the position
+/// are the same thing, and so are "the whole file" and "what is left of
+/// it". Reading from zero makes the second stream of a file the first
+/// one again; taking the file's whole size as the length of what is left
+/// reads past its end.
+///
+/// The directory the subvolume lands in is invalidated too: a listing
+/// read before the receive would otherwise go on saying the directory is
+/// empty.
+#[test]
+fn a_receive_reads_the_stream_from_where_the_file_is_and_leaves_it_past_it() {
+    let disk = formatted(48 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let ctx = Ctx::root();
+    let body = pattern(200 << 10, 29);
+    let stream = sent_snapshot(&fs, &ctx, &body);
+    // The same stream after a prefix nothing is to read, in a file of
+    // this very filesystem (the branch that reads it all at once).
+    let junk = pattern(3 * BS, 77);
+    let mut held = junk.clone();
+    held.extend_from_slice(&stream);
+    let input = ctx.open(file_with(&root, "two", &held), OpenFlags::RDONLY);
+    ctx.fd(input)
+        .seek(SeekFrom::Start(junk.len() as u64))
+        .unwrap();
+
+    let back = root.create("back", FileType::Dir, 0o755).unwrap();
+    let b = ctx.open(back.clone(), OpenFlags::RDONLY);
+    // The listing read BEFORE the receive is the one that goes stale.
+    assert!(names(&back).is_empty());
+
+    ctx.ioctl(b, EFS_IOC_RECEIVE, &mut {
+        let mut recv = [0u8; 32];
+        recv[0..8].copy_from_slice(&(input as i64).to_le_bytes());
+        recv
+    })
+    .unwrap();
+
+    let got = names(&back);
+    assert_eq!(
+        got.len(),
+        1,
+        "the directory still reads as it was: {:?}",
+        got
+    );
+    let copy = back.find(&got[0]).unwrap();
+    assert_eq!(read_all(&copy.find("file").unwrap()), body);
+    assert_eq!(
+        ctx.fd(input).seek(SeekFrom::Current(0)).unwrap(),
+        (junk.len() + stream.len()) as u64,
+        "the file was not left just past the stream it read"
+    );
+}
+
+/// A stream in a file of ANOTHER filesystem is read piece by piece, and
+/// each piece from where the last one ended.
+///
+/// This is the other branch of the receive, and the only one that walks
+/// the file: the same-filesystem branch reads the whole stream into
+/// memory first and counts in its own copy. A position that does not
+/// advance by what was read turns the second piece into a re-read of the
+/// first.
+#[test]
+fn a_receive_from_another_filesystem_follows_the_stream_byte_by_byte() {
+    let disk = formatted(48 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let ctx = Ctx::root();
+    let body = pattern(200 << 10, 31);
+    let stream = sent_snapshot(&fs, &ctx, &body);
+    let ram = rcore_fs_ramfs::RamFS::new();
+    let elsewhere = ram.root_inode().create("s", FileType::File, 0o644).unwrap();
+    assert_eq!(elsewhere.write_at(0, &stream).unwrap(), stream.len());
+    let input = ctx.open(elsewhere, OpenFlags::RDONLY);
+    let back = root.create("back", FileType::Dir, 0o755).unwrap();
+    let b = ctx.open(back.clone(), OpenFlags::RDONLY);
+    let mut recv = [0u8; 32];
+    recv[0..8].copy_from_slice(&(input as i64).to_le_bytes());
+    ctx.ioctl(b, EFS_IOC_RECEIVE, &mut recv).unwrap();
+    let got = names(&back);
+    assert_eq!(got.len(), 1, "{:?}", got);
+    assert_eq!(
+        read_all(&back.find(&got[0]).unwrap().find("file").unwrap()),
+        body
+    );
+    assert_eq!(
+        ctx.fd(input).seek(SeekFrom::Current(0)).unwrap(),
+        stream.len() as u64
+    );
+}
+
+/// What an `EFS_IOC_RECEIVE` is judged against, in the order a judgement
+/// changes the answer.
+///
+/// The mount comes first, then the directory, then the stream, and each
+/// of the three is the only thing that gives its own answer: a read-only
+/// mount is EROFS even when what it was called on is not a directory at
+/// all, and a file that is not a directory is ENOTDIR before any
+/// descriptor is looked at. The reserved half of the argument is read
+/// first of all, because a program that put something there is speaking
+/// a language this kernel does not (`btrfs receive` of a newer stream
+/// format).
+///
+/// Nothing measured any of it: the one receive above is a root caller on
+/// a writable mount, onto a directory, with a reserved field of zeros,
+/// so every check it passes it passes silently.
+#[test]
+fn a_receive_is_judged_against_the_mount_and_the_directory_first() {
+    let disk = formatted(32 << 20);
+    let ctx = Ctx::root();
+    {
+        let fs = mount(&disk);
+        file_with(&fs.root_inode(), "f", b"x");
+        fs.root_inode().create("d", FileType::Dir, 0o755).unwrap();
+        fs.sync().unwrap();
+    }
+    // The reserved words after the descriptor: all twenty-four bytes of
+    // them, to the end of the struct.
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let dir = ctx.open(root.find("d").unwrap(), OpenFlags::RDONLY);
+    let input = ctx.open(root.find("f").unwrap(), OpenFlags::RDONLY);
+    for at in [8usize, 16, 24, 31] {
+        let mut recv = [0u8; 32];
+        recv[0..8].copy_from_slice(&(input as i64).to_le_bytes());
+        recv[at] = 1;
+        assert_eq!(
+            ctx.ioctl(dir, EFS_IOC_RECEIVE, &mut recv),
+            Err(LxError::EINVAL),
+            "a reserved byte at {} was not read",
+            at
+        );
+    }
+    // Onto something that is not a directory: ENOTDIR, with a stream
+    // file that is perfectly readable.
+    let file = ctx.open(root.find("f").unwrap(), OpenFlags::RDONLY);
+    let mut recv = [0u8; 32];
+    recv[0..8].copy_from_slice(&(input as i64).to_le_bytes());
+    assert_eq!(
+        ctx.ioctl(file, EFS_IOC_RECEIVE, &mut recv),
+        Err(LxError::ENOTDIR)
+    );
+    // And on a read-only mount the mount answers first, even for that
+    // same file: EROFS and not ENOTDIR.
+    let ro = mount_with(&disk, true, "");
+    let rfile = ctx.open(ro.root_inode().find("f").unwrap(), OpenFlags::RDONLY);
+    assert_eq!(
+        ctx.ioctl(rfile, EFS_IOC_RECEIVE, &mut recv),
+        Err(LxError::EROFS)
+    );
+}
+
+/// `BTRFS_IOC_SEND` reads the subvolume to send against from the field
+/// that holds it, and from no other.
+///
+/// `struct btrfs_ioctl_send_args` carries the clone sources (a count and
+/// a pointer this kernel does not follow) before `parent_root`, and an
+/// incremental `btrfs send -p` fills both halves. Reading the parent out
+/// of the pointer instead sends a full stream where an incremental one
+/// was asked for, or fails on a subvolume id that is really an address.
+#[test]
+fn a_send_reads_the_parent_subvolume_from_the_field_that_holds_it() {
+    let disk = formatted(48 << 20);
+    let fs = mount(&disk);
+    let ctx = Ctx::root();
+    let body = pattern(200 << 10, 37);
+    // A full send with the clone-source words filled in: they are not
+    // the parent, so it is still a full send and it still works.
+    let root = fs.root_inode();
+    sent_snapshot(&fs, &ctx, &body);
+    let hold = file_with(&root, "full", b"");
+    let out = ctx.open(hold.clone(), OpenFlags::RDWR);
+    let snap = ctx.open(root.find("shot").unwrap(), OpenFlags::RDONLY);
+    let mut send = [0u8; 72];
+    send[0..8].copy_from_slice(&(out as i64).to_le_bytes());
+    put64(&mut send, 8, 1);
+    put64(&mut send, 16, 0xdead_beef);
+    ctx.ioctl(snap, BTRFS_IOC_SEND, &mut send).unwrap();
+    assert!(read_all(&hold).len() > body.len(), "a full stream");
+    // And a parent that is no subvolume, in the field that IS the
+    // parent, is refused rather than ignored.
+    let mut bad = [0u8; 72];
+    bad[0..8].copy_from_slice(&(out as i64).to_le_bytes());
+    put64(&mut bad, 24, 0xdead_beef);
+    assert!(
+        ctx.ioctl(snap, BTRFS_IOC_SEND, &mut bad).is_err(),
+        "a parent that does not exist was taken for none"
+    );
+}
+
+/// A path that names something other than a block device is not a device
+/// to add to the volume.
+///
+/// `MountBackend::from_inode` takes a regular file too -- that is how a
+/// filesystem in a file is mounted -- so "it resolved" is not "it is a
+/// device", and the test above only ever names a real `BlockDev`.
+/// `btrfs device add /home/me/notes.txt` has to be ENOTBLK and not a
+/// volume with a text file in it.
+#[test]
+fn a_path_that_is_not_a_block_device_is_not_a_device_to_add() {
+    let disk = formatted(48 << 20);
+    let fs = mount(&disk);
+    let mut ctx = Ctx::root();
+    // A regular file, big enough that its size is not what refuses it.
+    let ram = rcore_fs_ramfs::RamFS::new();
+    let plain = ram
+        .root_inode()
+        .create("img", FileType::File, 0o644)
+        .unwrap();
+    plain.resize(64 << 20).unwrap();
+    ctx.devices.push((String::from("/dev/not-a-disk"), plain));
+    // And a directory, which resolves to no backend at all.
+    ctx.devices
+        .push((String::from("/dev/a-dir"), ram.root_inode()));
+    let top = ctx.open(fs.root_inode(), OpenFlags::RDONLY);
+    for path in ["/dev/not-a-disk", "/dev/a-dir"] {
+        assert_eq!(
+            ctx.ioctl(top, BTRFS_IOC_ADD_DEV, &mut vol_args(0, path)),
+            Err(LxError::ENOTBLK),
+            "{}",
+            path
+        );
+    }
+    assert_eq!(fs.inner.lock().devices().len(), 1, "a device was added");
+}
+
+/// A read-only mount refuses what changes a file before the filesystem is
+/// asked anything about it.
+///
+/// `fallocate` and `pwritev2(RWF_ATOMIC)` each ask their mount first, and
+/// what makes that an order and not a coincidence is the answer something
+/// the filesystem would refuse anyway gets: a directory. A read-only
+/// mount says EROFS about a directory; the filesystem would say it is a
+/// directory. Both answers are "no", and only one of them is Linux's.
+#[test]
+fn a_read_only_mount_refuses_a_change_before_the_filesystem_judges_it() {
+    let disk = formatted(16 << 20);
+    {
+        let fs = mount(&disk);
+        fs.root_inode().create("d", FileType::Dir, 0o755).unwrap();
+        file_with(&fs.root_inode(), "f", b"x");
+        fs.sync().unwrap();
+    }
+    let ro = mount_with(&disk, true, "");
+    let dir = ro.root_inode().find("d").unwrap();
+    let as_file = File::new(dir.clone(), OpenFlags::RDWR, String::from("/efs-test/d"));
+    assert_eq!(
+        eclipsefs_fallocate(&as_file, 0, 0, BLOCK),
+        Some(Err(LxError::EROFS))
+    );
+    // A length of zero, which the filesystem calls EINVAL before it has
+    // looked at the file at all: the mount still answers first.
+    assert_eq!(
+        eclipsefs_fallocate(&as_file, 0, 0, 0),
+        Some(Err(LxError::EROFS))
+    );
+    assert_eq!(
+        eclipsefs_write_atomic(&dir, "/efs-test/d", 0, b"x"),
+        Some(Err(LxError::EROFS))
+    );
+    // And on a writable mount the filesystem's own answer comes through,
+    // which is what makes the two above a verdict on the mount.
+    let rw = mount(&disk);
+    let wdir = rw.root_inode().find("d").unwrap();
+    let wfile = File::new(wdir.clone(), OpenFlags::RDWR, String::from("/efs-test/d"));
+    assert_ne!(
+        eclipsefs_fallocate(&wfile, 0, 0, BLOCK),
+        Some(Err(LxError::EROFS))
+    );
+    assert_eq!(
+        eclipsefs_fallocate(&wfile, 0, 0, 0),
+        Some(Err(LxError::EINVAL))
+    );
+    assert_ne!(
+        eclipsefs_write_atomic(&wdir, "/efs-test/d", 0, b"x"),
+        Some(Err(LxError::EROFS))
+    );
+}
+
+/// An extended attribute set on a read-only mount is EROFS before the
+/// name is judged.
+///
+/// The read-only test above sets a name the filesystem would take, on a
+/// filesystem that is itself read-only, so the EROFS it asserts could
+/// come from either end. A name no namespace takes is what tells them
+/// apart: the mount answers first, so it is still EROFS.
+#[test]
+fn an_xattr_on_a_read_only_mount_is_erofs_before_the_name_is_judged() {
+    let disk = formatted(16 << 20);
+    {
+        let fs = mount(&disk);
+        file_with(&fs.root_inode(), "f", b"x");
+        fs.sync().unwrap();
+    }
+    let ro = mount_with(&disk, true, "");
+    let inode = ro.root_inode().find("f").unwrap();
+    let set = |name: &str| {
+        eclipsefs_xattr(
+            &inode,
+            "/efs-test/f",
+            XattrRequest::Set {
+                name,
+                value: b"1",
+                flags: 0,
+            },
+            0,
+            true,
+        )
+    };
+    assert_eq!(set("user.a"), Some(Err(LxError::EROFS)));
+    assert_eq!(set("nosuch.a"), Some(Err(LxError::EROFS)));
+    // The same name on a writable mount is where the other answer comes
+    // from, so the one above is the mount's.
+    let rw = mount(&disk);
+    let w = rw.root_inode().find("f").unwrap();
+    let got = eclipsefs_xattr(
+        &w,
+        "/efs-test/f",
+        XattrRequest::Set {
+            name: "nosuch.a",
+            value: b"1",
+            flags: 0,
+        },
+        0,
+        true,
+    );
+    assert_ne!(got, Some(Err(LxError::EROFS)));
+    assert!(got.unwrap().is_err(), "a namespace that is not one");
+}
+
+/// An atomic write a file cannot do is EINVAL, not EOPNOTSUPP.
+///
+/// `RWF_ATOMIC` is a flag of the write, so a file that cannot do it is a
+/// wrong argument and not a filesystem that cannot: Linux answers EINVAL
+/// for it, and `EfsError::Unsupported` means EOPNOTSUPP everywhere else
+/// at this boundary, so this one arm has to turn it into the other. A
+/// program that reads EOPNOTSUPP stops asking this FILESYSTEM for atomic
+/// writes rather than this file.
+#[test]
+fn an_atomic_write_a_file_cannot_do_is_einval_and_not_eopnotsupp() {
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let inode = file_with(&root, "n", b"");
+    let ctx = Ctx::root();
+    let fd = ctx.open(inode.clone(), OpenFlags::RDWR);
+    // chattr +C: no copy-on-write, and so no untorn write either.
+    ctx.ioctl(
+        fd,
+        FS_IOC_SETFLAGS,
+        &mut eclipsefs::cowfmt::FL_NOCOW.to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(eclipsefs_atomic_write_unit(&inode), None);
+    assert_eq!(
+        eclipsefs_write_atomic(&inode, "/efs-test/n", 0, b"x"),
+        Some(Err(LxError::EINVAL))
+    );
+    // And the filesystem's other refusals keep their own errno, so the
+    // arm above is about this one error and not about all of them.
+    let gone = root.create("g", FileType::Dir, 0o755).unwrap();
+    root.unlink("g").unwrap();
+    assert_eq!(
+        eclipsefs_write_atomic(&gone, "/efs-test/g", 0, b"x"),
+        Some(Err(LxError::ENOENT))
+    );
+}
+
+/// `lseek(SEEK_DATA)` writes the page cache down before it asks where the
+/// data is.
+///
+/// A file someone has mapped and written to has bytes the filesystem does
+/// not know about yet, and the extents it would answer from are the ones
+/// on disk: without the flush, `SEEK_DATA` walks straight over a hole
+/// that is already full, which is how `cp --sparse=always` of a mapped
+/// file loses what was written into it. The test above writes through
+/// the inode, which the filesystem sees at once, so the flush changes
+/// nothing there.
+#[test]
+fn a_seek_for_data_writes_the_page_cache_down_first() {
+    const DATA: usize = 3;
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let f = sparse_file(&fs);
+    let file = File::new(f.clone(), OpenFlags::RDWR, String::from("/efs-test/f"));
+    // The hole runs from 256K to 512K: fill one page of it through the
+    // mapping, which leaves the filesystem's extents as they were.
+    let (vmo, _) = file.get_vmo_shared(0, 1 << 20).unwrap();
+    let mut seen = vec![0u8; BS];
+    vmo.read(300 << 10, &mut seen).unwrap();
+    assert!(seen.iter().all(|&b| b == 0), "the hole reads as zeros");
+    vmo.write(300 << 10, &pattern(BS, 61)).unwrap();
+    assert_eq!(
+        eclipsefs_seek(&file, DATA, 260 << 10),
+        Some(Ok((300 << 10) & !(BS as u64 - 1))),
+        "the data written through the mapping is not on the map"
+    );
+}
+
+/// A reflinked `copy_file_range` reads each offset at the end it belongs
+/// to.
+///
+/// Every reflink above copies from the start of one file to the start of
+/// another, where the two offsets are both zero and swapping them is
+/// invisible. `cp --reflink` of a range out of the middle of a file is
+/// what tells them apart, and getting it wrong shares the wrong blocks
+/// into the wrong place.
+#[test]
+fn a_reflinked_copy_reads_each_offset_at_the_end_it_belongs_to() {
+    let disk = formatted(32 << 20);
+    let fs = mount(&disk);
+    let root = fs.root_inode();
+    let data = pattern(8 * BS, 19);
+    let src = File::new(
+        file_with(&root, "s", &data),
+        OpenFlags::RDONLY,
+        String::from("/efs-test/s"),
+    );
+    let was = pattern(8 * BS, 23);
+    let dst_inode = file_with(&root, "d", &was);
+    let dst = File::new(
+        dst_inode.clone(),
+        OpenFlags::RDWR,
+        String::from("/efs-test/d"),
+    );
+    // The fourth block of the source into the second of the destination.
+    assert_eq!(
+        eclipsefs_copy_reflink(&src, 3 * BS as u64, &dst, BS as u64, BS as u64),
+        Some(Ok(BS as u64))
+    );
+    let mut want = was;
+    want[BS..2 * BS].copy_from_slice(&data[3 * BS..4 * BS]);
+    assert_eq!(read_all(&dst_inode), want);
+}
