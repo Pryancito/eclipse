@@ -345,12 +345,14 @@ fn the_stats_count_the_bytes_a_memfd_pins() {
     // `memfd_stats` only `try_lock`s the registry -- it is called from the
     // OOM handler -- so a test running beside this one can make it answer
     // zeros; ask again until it answers.
+    // A failed `try_lock` answers zeros for the live memfds as well, so
+    // nothing is asserted of an answer that has not got them.
     let mut bytes = 0;
     for _ in 0..1000 {
         let (created, live, b) = memfd_stats();
-        assert!(created >= 1 && live >= 1);
-        bytes = b;
-        if bytes > 0 {
+        if b > 0 {
+            assert!(created >= 1 && live >= 1);
+            bytes = b;
             break;
         }
     }

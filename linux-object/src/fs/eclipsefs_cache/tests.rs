@@ -14,6 +14,10 @@ struct Disk {
     /// Run before the first write that lands, then forgotten: what the
     /// rest of the system does while a write-back is on the disk.
     during_write: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
+    /// Run after the first read has taken its bytes, then forgotten: what
+    /// the rest of the system does while a read is on the disk, with the
+    /// cache's lock let go.
+    during_read: Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>>,
 }
 
 impl Disk {
@@ -25,6 +29,7 @@ impl Disk {
             syncs: Mutex::new(0),
             fail_writes: Mutex::new(false),
             during_write: Mutex::new(None),
+            during_read: Mutex::new(None),
         })
     }
 
@@ -40,6 +45,11 @@ impl BlockDevice for Disk {
         let o = offset as usize;
         let src = d.get(o..o + buf.len()).ok_or(eclipsefs::Error::Io)?;
         buf.copy_from_slice(src);
+        drop(d);
+        let hook = self.during_read.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(())
     }
 
@@ -700,4 +710,206 @@ fn a_bad_block_read_into_the_cache_fails_its_check_every_time() {
     // The good block alone reads, from memory and checked once.
     assert_eq!(fs.read(ino, 0, &mut back[..4096]).unwrap(), 4096);
     assert_eq!(back[..4096], [3u8; 4096]);
+}
+
+/// Every test above is written in terms of these, so their values
+/// themselves are measured nowhere else: the header promises 16 MiB of
+/// writes waiting, runs of 64 KiB written ahead of a commit, 1 MiB in one
+/// device command, and half the machine's memory kept for reads, never
+/// under 128 MiB.
+#[test]
+fn the_limits_are_the_ones_the_header_promises() {
+    assert_eq!(DIRTY_LIMIT, 16 * 1024 * 1024);
+    assert_eq!(EARLY_RUN * BLOCK as u64, 64 * 1024);
+    assert_eq!(RUN_MAX, 1024 * 1024);
+    assert_eq!(CLEAN_LIMIT, 128 * 1024 * 1024);
+    let (_, total) = kernel_hal::mem::memory_usage();
+    assert!(clean_limit() >= CLEAN_LIMIT, "never under the floor");
+    assert!(clean_limit() >= total / 2, "half the machine");
+}
+
+/// The two segments of the LRU: a block read a second time leaves
+/// probation, and the protected segment holds at most three quarters of the
+/// cache, the oldest of it going back to probation as its newest, so that
+/// one long read still passes through probation alone.
+#[test]
+fn a_block_read_twice_moves_to_the_protected_half_which_is_three_quarters_at_most() {
+    let disk = Disk::new(16 * 4096);
+    let wb = BufferCache::with_limit(disk.clone() as Arc<dyn BlockDevice>, 8 * 4096);
+    let mut back = vec![0u8; 8 * 4096];
+    wb.read_at(0, &mut back).unwrap();
+    let mut st = wb.state.lock();
+    assert_eq!(st.probation.len(), 8, "read once: probation");
+    assert!(st.protected.is_empty());
+    let mut one = [0u8; 16];
+    st.hit(0, 0, &mut one);
+    assert!(st.kept.get(&0).unwrap().protected, "read twice: protected");
+    assert_eq!((st.protected.len(), st.probation.len()), (1, 7));
+    for b in 1..7u64 {
+        st.hit(b, 0, &mut one);
+    }
+    assert_eq!(st.protected.len(), 8 / 4 * 3, "three quarters at most");
+    assert!(
+        !st.kept.get(&0).unwrap().protected,
+        "the oldest of the protected went back"
+    );
+    assert_eq!(st.probation.values().next_back(), Some(&0), "as its newest");
+    assert_eq!(
+        st.probation.values().next(),
+        Some(&7),
+        "the block read once is still the first to go"
+    );
+    // Keeping a block that is already kept replaces it, its LRU entry and
+    // all: one entry a block, whichever segment it was in.
+    let data = st.room_with(false).unwrap();
+    st.keep(1, data);
+    assert_eq!(st.probation.len() + st.protected.len(), st.kept.len());
+}
+
+/// What the shrinker tells the kernel, and what it takes when the kernel
+/// asks: the count is every mount's kept blocks, and a scan gives back what
+/// it was asked for and no more, however many mounts it walks.
+#[test]
+fn the_shrinker_counts_what_is_kept_and_frees_no_more_than_it_was_asked() {
+    let (_d1, wb1) = pair(4 << 20);
+    let (_d2, wb2) = pair(4 << 20);
+    let mut one = vec![0u8; 4096];
+    wb1.read_at(0, &mut one).unwrap();
+    let mut four = vec![0u8; 4 * 4096];
+    wb2.read_at(0, &mut four).unwrap();
+    let mine = CACHES
+        .lock()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|c| Arc::ptr_eq(c, &wb1.state) || Arc::ptr_eq(c, &wb2.state))
+        .count();
+    assert_eq!(mine, 2, "a new mount does not unregister the older");
+    let (_, total) = kernel_hal::mem::memory_usage();
+    assert!(
+        (SHRINKER.count)() >= 5 * 4096,
+        "the blocks these two keep are counted"
+    );
+    assert!(
+        (SHRINKER.count)() <= total,
+        "and it is bytes that exist: a count that only ever went down          wrapped round instead"
+    );
+    assert!(
+        (SHRINKER.scan)(2 * 4096) <= 2 * 4096,
+        "two blocks asked, two given back, not a cache's worth each"
+    );
+}
+
+/// Blocks about to be written are forgotten to the last one, and the
+/// generation moves, which is what makes a read that let go of the lock
+/// read again.
+#[test]
+fn forgetting_written_blocks_takes_the_last_one_and_moves_the_generation() {
+    let (_disk, wb) = pair(1 << 20);
+    let mut back = vec![0u8; 4 * 4096];
+    wb.read_at(0, &mut back).unwrap();
+    let mut st = wb.state.lock();
+    let gen = st.gen;
+    st.written(1, 3);
+    assert!(st.gen > gen, "the disk changed under whoever is reading");
+    assert_eq!(
+        st.kept.keys().copied().collect::<Vec<_>>(),
+        vec![0],
+        "block 3 is written too"
+    );
+    assert_eq!(st.probation.len(), 1, "and its LRU entry went with it");
+}
+
+/// A read lets go of the lock while the disk has it. A write that lands on
+/// the disk meanwhile (one long enough to go straight there) is not
+/// buffered, so there is nothing to lay over the bytes read: the read is
+/// done again, holding the lock this time.
+#[test]
+fn a_read_reads_again_when_the_disk_changed_while_it_let_go_of_the_lock() {
+    let disk = Disk::new(4 << 20);
+    let wb = Arc::new(BufferCache::new(disk.clone() as Arc<dyn BlockDevice>));
+    let during = Arc::downgrade(&wb);
+    *disk.during_read.lock() = Some(alloc::boxed::Box::new(move || {
+        let wb = during.upgrade().unwrap();
+        wb.write_at(0, &vec![6u8; RUN_MAX]).unwrap();
+    }));
+    let mut back = vec![0u8; RUN_MAX];
+    wb.read_at(0, &mut back).unwrap();
+    assert_eq!(back, vec![6u8; RUN_MAX], "what the disk holds now");
+}
+
+/// While a write-back is on the disk, a block written anew is the newest
+/// copy of it, over the one in flight; and a read the cache cannot answer
+/// out of memory finds the disk without what is in flight, which is laid
+/// over it.
+#[test]
+fn the_newest_copy_of_a_block_is_the_one_read_during_a_write_back() {
+    let disk = Disk::new(4 << 20);
+    let wb = Arc::new(BufferCache::new(disk.clone() as Arc<dyn BlockDevice>));
+    fill(&wb, 0, EARLY_RUN, 1);
+    let during = Arc::downgrade(&wb);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let saw = seen.clone();
+    *disk.during_write.lock() = Some(alloc::boxed::Box::new(move || {
+        let wb = during.upgrade().unwrap();
+        wb.write_at(0, &[5u8; 4096]).unwrap();
+        let mut b0 = vec![0u8; 4096];
+        wb.read_at(0, &mut b0).unwrap();
+        saw.lock().push(b0[0]);
+        // The last block of the run, with the one after it, which is
+        // nowhere in memory: this read goes to the disk.
+        let mut span = vec![0u8; 2 * 4096];
+        wb.read_at((EARLY_RUN - 1) * 4096, &mut span).unwrap();
+        saw.lock().push(span[0]);
+        saw.lock().push(span[4096]);
+    }));
+    wb.write_back(0).unwrap();
+    assert_eq!(*seen.lock(), vec![5, 1, 0]);
+    assert!(
+        !wb.state.lock().kept.contains_key(&0),
+        "the block written anew is not kept as the copy that landed"
+    );
+    assert_eq!(wb.dirty_bytes(), 4096);
+    wb.sync().unwrap();
+    assert_eq!(disk.at(0, 4096), vec![5u8; 4096], "the newer copy last");
+}
+
+/// A check vouches for the whole blocks inside it and for nothing else, and
+/// a read that is not whole blocks is never answered out of memory
+/// unchecked.
+#[test]
+fn a_check_vouches_for_the_whole_blocks_inside_it_alone() {
+    let (disk, wb) = pair(4 * 4096);
+    disk.bytes.lock().fill(5);
+    let mut back = vec![0u8; 4 * 4096];
+    assert!(!wb.read_verified(0, &mut back).unwrap(), "from the disk");
+    // From inside block 0 to the end of block 2: blocks 1 and 2 are whole
+    // in it, block 0 is not.
+    wb.mark_verified(100, &back[100..3 * 4096]);
+    assert!(
+        !wb.read_verified(0, &mut back[..4096]).unwrap(),
+        "block 0 was only part of the check"
+    );
+    assert!(wb.read_verified(4096, &mut back[..2 * 4096]).unwrap());
+    // The last whole block of the device is read as verified like any
+    // other.
+    wb.mark_verified(3 * 4096, &back[..4096]);
+    assert!(wb.read_verified(3 * 4096, &mut back[..4096]).unwrap());
+    // A length that is not whole blocks is read as it is, unchecked: the
+    // bytes past the last whole block of it are read too.
+    wb.mark_verified(0, &back[..4096]);
+    back.fill(0);
+    assert!(!wb.read_verified(0, &mut back[..4096 + 7]).unwrap());
+    assert_eq!(back[..4096 + 7], vec![5u8; 4096 + 7][..]);
+}
+
+/// A block that landed on the disk is kept as the newest in probation, and
+/// the cache holds no more than its limit while it keeps them.
+#[test]
+fn the_blocks_a_write_back_lands_are_kept_up_to_the_limit() {
+    let disk = Disk::new(4 << 20);
+    let wb = BufferCache::with_limit(disk.clone() as Arc<dyn BlockDevice>, 2 * 4096);
+    fill(&wb, 0, EARLY_RUN, 1);
+    wb.write_back(0).unwrap();
+    assert_eq!(wb.dirty_bytes(), 0, "the run landed");
+    assert_eq!(wb.kept_bytes(), 2 * 4096, "and no more than the limit");
 }
