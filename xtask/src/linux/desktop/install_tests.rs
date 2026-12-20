@@ -517,13 +517,16 @@ fn nothing_the_desktop_installs_is_executable_unless_it_is_a_script() {
 
 /// A keybind, a menu entry or a `.desktop` row naming a wrapper that nothing
 /// installs is a dead click. The desktop writes most of them itself; the rest
-/// come from `linux/mod.rs` (the panel's background and the service wrappers)
-/// and from `linux/portal.rs` (the portal), which is where this looks next.
+/// come from `linux/mod.rs` (the panel's background and the service
+/// wrappers), from `linux/portal.rs` (the portal) and from
+/// `linux/usb_writer.rs` (the USB image writer, which is installed in every
+/// variant and not only where there is a desktop), which is where this looks
+/// next.
 #[test]
 fn every_program_the_desktop_names_by_its_path_is_one_the_image_installs() {
     let d = installed();
     let mine = d.wrappers();
-    let elsewhere = source("xtask/src/linux/mod.rs") + &source("xtask/src/linux/portal.rs");
+    let elsewhere = installed_elsewhere();
     for (name, from) in d.paths_named() {
         if mine.contains(name.as_str()) {
             continue;
@@ -531,9 +534,23 @@ fn every_program_the_desktop_names_by_its_path_is_one_the_image_installs() {
         assert!(
             elsewhere.contains(&format!("\"{name}\"")),
             "{from:?} names /usr/local/bin/{name}, which neither the desktop \
-             nor mod.rs nor portal.rs installs"
+             nor mod.rs, portal.rs or usb_writer.rs installs"
         );
     }
+}
+
+/// The sources of every `/usr/local/bin` wrapper the image has that the
+/// desktop does not write itself.
+///
+/// A wrapper that belongs to no desktop goes in its own module -- the writer
+/// is in the minimal root too, where none of `desktop.rs` runs -- and the two
+/// tests that ask "does anything install this?" have to look there as well.
+/// Without `usb_writer.rs` in this list both of them called the writer's menu
+/// entry a dead click, which is how `Unit Test` went red on master.
+fn installed_elsewhere() -> String {
+    source("xtask/src/linux/mod.rs")
+        + &source("xtask/src/linux/portal.rs")
+        + &source("xtask/src/linux/usb_writer.rs")
 }
 
 /// And the other way round: a wrapper nothing names is dead weight in the
@@ -660,8 +677,9 @@ fn every_desktop_entry_runs_a_wrapper_and_carries_the_keys_a_launcher_reads() {
             .strip_prefix("/usr/local/bin/")
             .unwrap_or_else(|| panic!("{rel}: TryExec={try_exec} is not a wrapper"));
         assert!(
-            mine.contains(wrapper),
-            "{rel} runs {wrapper}, which the desktop does not install"
+            mine.contains(wrapper) || installed_elsewhere().contains(&format!("\"{wrapper}\"")),
+            "{rel} runs {wrapper}, which neither the desktop nor mod.rs, \
+             portal.rs or usb_writer.rs installs"
         );
     }
 }
