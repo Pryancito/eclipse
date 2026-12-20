@@ -73,6 +73,30 @@ fn a_sampled_table_says_its_times_are_estimated() {
             report
         );
     });
+    // Two is the smallest interval that is not exact mode, and it is the
+    // one that says whether the note is about sampling at all or only
+    // about sampling hard: at two, every other reading is missing and the
+    // time columns are already twice what was measured.
+    with_interval(2, || {
+        let proc = a_process(910_813);
+        record(proc.linux(), 39, 1_000, true);
+        let report = proc_report(proc.linux(), 910_813);
+        assert!(
+            report.contains("estimated from 1 call in 2 -- PERFSAMPLE=1"),
+            "{}",
+            report
+        );
+    });
+    // And exact mode says nothing, which is what makes the note mean
+    // something when it is there.
+    with_interval(1, || {
+        let proc = a_process(910_814);
+        record(proc.linux(), 39, 1_000, true);
+        assert!(
+            !proc_report(proc.linux(), 910_814).contains("estimated"),
+            "exact mode called its own figures estimates"
+        );
+    });
 }
 
 /// `/proc/perf` is the whole machine's: a call any process records is in
@@ -150,4 +174,163 @@ fn a_tick_is_a_sample_in_the_top_report() {
         report
     );
     assert!(!report.contains("no samples yet"), "{}", report);
+}
+
+/// The data rows of a rendered syscall table: the lines whose second column
+/// is a number, so the column header and the sampling note are left out.
+fn syscall_rows(report: &str) -> Vec<Vec<&str>> {
+    report
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .filter(|w| w.len() == 4 && w[1].parse::<u64>().is_ok())
+        .collect()
+}
+
+/// The tuning knobs these reports are built around, at the values their
+/// own documentation promises.
+///
+/// Every test here is written in terms of the constant rather than of its
+/// value -- `with_interval` takes the interval as an argument, the bucket
+/// tests fill `TOP_MAX` entries, the ktop tables are read with
+/// `KTOP_ROWS` -- so halving any one of them changes nothing anybody
+/// notices. They are all a contract with a reader: the default interval is
+/// what `/proc/perf`'s own note promises a reader who did not set
+/// `PERFSAMPLE`, and the two caps are what the WARNING line quotes back.
+#[test]
+fn the_knobs_are_the_ones_the_reports_promise() {
+    assert_eq!(DEFAULT_SAMPLE_INTERVAL, 16);
+    assert_eq!(PC_BUCKET, 64);
+    assert_eq!(TOP_MAX, 4096);
+    // Twice the entries, so the probe stops at a load factor of one half.
+    assert_eq!(TOP_SLOTS, 2 * TOP_MAX);
+    assert_eq!(KTOP_ROWS, 30);
+}
+
+/// A process's table counts only the syscall numbers it has room for, and
+/// a number past the end is nobody's call rather than everybody's.
+///
+/// `calls` is asked for every number from 0 to `PERF_NR` by `proc_report`,
+/// which never reaches past the end -- so what a number past the end
+/// answers is measured nowhere, and a shard that answered "one" for it
+/// would put a phantom row in every process's table the day the table
+/// shrank.
+#[test]
+fn a_syscall_number_past_the_table_is_no_calls_at_all() {
+    with_interval(1, || {
+        let proc = a_process(910_811);
+        let p = proc.linux();
+        record(p, 39, 1_000, true);
+        let perf = p.perf();
+        assert_eq!(perf.calls(39), 1);
+        assert_eq!(perf.calls(PERF_NR), 0);
+        assert_eq!(perf.calls(PERF_NR + 1_000), 0);
+        assert_eq!(perf.calls(usize::MAX), 0);
+    });
+}
+
+/// `/proc/perf`'s header adds up to its own table: the total is the sum of
+/// the CALLS column, and the rate is that total per second of uptime.
+///
+/// Both figures are read off a console by somebody judging whether a box
+/// is making syscalls at a sane rate, and the global tables are shared by
+/// the whole test binary, so no test can assert an absolute number for
+/// them. What a test can assert is that the three figures in the header
+/// and the table agree with each other, which is a property of one render
+/// and holds whatever else is recording meanwhile.
+#[test]
+fn the_global_header_adds_up_to_its_own_table() {
+    with_interval(1, || {
+        let num = (crate::syscall_stats::MAX_SYSCALL as u32).min(PERF_NR as u32 - 1);
+        let proc = a_process(910_812);
+        for _ in 0..7 {
+            record(proc.linux(), num, 1_000, true);
+        }
+        let report = global_report();
+        let header = report
+            .lines()
+            .find(|l| l.starts_with("syscalls total: "))
+            .expect("the totals line");
+        let mut w = header.split_whitespace();
+        let total: u64 = w.nth(2).unwrap().parse().unwrap();
+        let rate: f64 = w
+            .next()
+            .unwrap()
+            .trim_start_matches('(')
+            .trim_end_matches("/s")
+            .parse()
+            .unwrap();
+        let uptime: f64 = report
+            .lines()
+            .find(|l| l.starts_with("uptime:"))
+            .and_then(|l| l.split_whitespace().nth(1).map(String::from))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let rows = syscall_rows(&report);
+        // One row of seven calls is enough to tell a sum from a count of
+        // rows, and alone in the binary that is all there is.
+        assert!(
+            rows.iter().any(|r| r[1].parse::<u64>().unwrap() > 1),
+            "{}",
+            report
+        );
+        let summed: u64 = rows.iter().map(|r| r[1].parse::<u64>().unwrap()).sum();
+        assert_eq!(
+            total, summed,
+            "the total is not the sum of its rows: {}",
+            report
+        );
+        // The rate is rounded to whole calls per second by the format, so
+        // it is compared within one of them.
+        assert!(
+            (rate - total as f64 / uptime).abs() <= 1.0,
+            "rate {} is not {} over {} s: {}",
+            rate,
+            total,
+            uptime,
+            report
+        );
+    });
+}
+
+/// One sample dropped is already a profile with a hole in it, and the
+/// WARNING says so.
+///
+/// The table is never evicted from, so the first dropped sample is the
+/// moment the profile stops being of the machine and starts being of the
+/// addresses it saw first. There is no "a few are fine" threshold to
+/// cross: the test that fills the table drops thousands, and a guard that
+/// waited for the second one would read exactly the same.
+#[test]
+fn a_single_dropped_sample_is_already_warned_about() {
+    let out = render_top(10, 1, alloc::vec![(0x1000, 9)]);
+    assert!(out.contains("WARNING: the bucket table filled"), "{}", out);
+    assert!(out.contains("1 of 10 samples landed"), "{}", out);
+    // Shares are of the nine it holds, not of the ten offered.
+    assert!(out.contains("100.00%"), "{}", out);
+    // And with nothing dropped there is no warning at all.
+    let clean = render_top(10, 0, alloc::vec![(0x1000, 10)]);
+    assert!(!clean.contains("WARNING"), "{}", clean);
+}
+
+/// The profile prints its forty hottest buckets and stops.
+///
+/// It is read with `cat` on a console: the cap is what keeps a profile of
+/// four thousand buckets from scrolling the hot ones off the top of the
+/// screen. Nothing else measures it -- the test that fills the table
+/// looks the table up by key rather than reading the rendered rows.
+#[test]
+fn the_profile_prints_its_forty_hottest_buckets_and_stops() {
+    let rows: Vec<(u64, u64)> = (0..60)
+        .map(|i| ((i as u64 + 1) * PC_BUCKET, 100 - i as u64))
+        .collect();
+    let out = render_top(rows.iter().map(|r| r.1).sum(), 0, rows);
+    let printed: Vec<&str> = out
+        .lines()
+        .filter(|l| l.trim_start().starts_with(char::is_numeric) && l.contains('%'))
+        .collect();
+    assert_eq!(printed.len(), 40, "{}", out);
+    // Hottest first, so the forty printed are the forty hottest.
+    assert!(printed[0].contains(" 100  "), "{}", printed[0]);
+    assert!(printed[39].contains(" 61  "), "{}", printed[39]);
 }
