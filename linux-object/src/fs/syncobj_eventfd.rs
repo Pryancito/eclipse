@@ -1088,20 +1088,29 @@ pub(crate) mod hardware_fence_tests {
         reset();
         super::set_signal_hook_checked(probe_claim_during_poll);
         ARMED_DURING_POLL.store(false, Ordering::Release);
-        let handle = syncobj::create(false);
         let ev = CountingEventfd::new();
-        register(handle, 1, ev.clone(), false);
-
-        // Submitted, not landed: the poller has something to watch.
+        // A timer thread armed by an earlier test can resolve the fence
+        // before the tick below polls, and then the hook never runs: the
+        // reading is taken again with a fence of its own until the hook
+        // fires. Only the mutant never lets it fire at all.
         let landing_zone = AtomicU32::new(0);
-        syncobj::attach_hw_fence(handle, 1, landing_zone.as_ptr() as usize, 0, 1, 0, false);
-        POLLER_ARMED.store(true, Ordering::Release);
+        for _ in 0..32 {
+            let handle = syncobj::create(false);
+            register(handle, 1, ev.clone(), false);
 
-        // The GPU lands it, and the next tick resolves it: the hook fires
-        // from inside the poll and reads the claim.
-        landing_zone.store(1, Ordering::SeqCst);
-        super::tick();
+            // Submitted, not landed: the poller has something to watch.
+            landing_zone.store(0, Ordering::SeqCst);
+            syncobj::attach_hw_fence(handle, 1, landing_zone.as_ptr() as usize, 0, 1, 0, false);
+            POLLER_ARMED.store(true, Ordering::Release);
 
+            // The GPU lands it, and the next tick resolves it: the hook
+            // fires from inside the poll and reads the claim.
+            landing_zone.store(1, Ordering::SeqCst);
+            super::tick();
+            if ARMED_DURING_POLL.load(Ordering::Acquire) {
+                break;
+            }
+        }
         assert!(
             ARMED_DURING_POLL.load(Ordering::Acquire),
             "the claim must be held across the poll: a reader that finds it \

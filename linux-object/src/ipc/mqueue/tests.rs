@@ -676,3 +676,138 @@ fn a_realtime_deadline_is_moved_onto_the_monotonic_clock() {
     // Already past: now.
     assert_eq!(realtime_deadline(s(5), s(1_000_000), s(50)), s(50));
 }
+
+// ------------------------------------------------------- what else there is
+
+/// `RLIMIT_MSGQUEUE` counts one of Linux's tree nodes per PRIORITY once a
+/// queue has more slots than there are priorities: a queue of 65536 slots is
+/// not charged for 65536 nodes.
+#[test]
+fn a_queue_of_more_slots_than_priorities_is_charged_for_the_tree_linux_builds() {
+    assert_eq!(rlimit_bytes(1, 0), LINUX_MSG_MSG + LINUX_TREE_NODE);
+    assert_eq!(
+        rlimit_bytes(HARD_MSGMAX, 1),
+        HARD_MSGMAX * LINUX_MSG_MSG + MQ_PRIO_MAX * LINUX_TREE_NODE + HARD_MSGMAX
+    );
+}
+
+/// The permission bits of the owner are not the bits of the group, and a
+/// read-write open asks for both: a queue its owner may only write is not
+/// opened `O_RDWR`.
+#[test]
+fn the_bits_of_an_owner_are_not_the_bits_of_a_group() {
+    // 0o604: the owner reads and writes, the group nothing, others read.
+    let owner = user(5020);
+    mq_open("t-owner-bits", O_CREAT | O_RDWR, 0o604, None, &owner).unwrap();
+    assert!(mq_open("t-owner-bits", O_RDWR, 0, None, &owner).is_ok());
+    let mut member = user(5021);
+    member.groups.push(5020);
+    assert_eq!(
+        mq_open("t-owner-bits", O_RDONLY, 0, None, &member).err(),
+        Some(LxError::EACCES),
+        "the group bits of 0o604"
+    );
+    mq_unlink("t-owner-bits", &owner).unwrap();
+
+    let wonly = user(5022);
+    mq_open("t-wonly", O_CREAT | O_WRONLY, 0o200, None, &wonly).unwrap();
+    assert!(mq_open("t-wonly", O_WRONLY, 0, None, &wonly).is_ok());
+    assert_eq!(
+        mq_open("t-wonly", O_RDWR, 0, None, &wonly).err(),
+        Some(LxError::EACCES),
+        "read-write of a queue it may only write"
+    );
+    mq_unlink("t-wonly", &wonly).unwrap();
+}
+
+/// A setuid program is judged by the user it RUNS as: the queue it makes
+/// belongs to its effective user, and its own real user is a stranger to it.
+/// Its real user is the one `RLIMIT_MSGQUEUE` counts against, which is why
+/// the two are kept apart.
+#[test]
+fn a_setuid_program_makes_a_queue_of_the_user_it_runs_as() {
+    let mut setuid = user(5023);
+    setuid.euid = 5024;
+    setuid.egid = 5024;
+    let (q, _) = mq_open("t-setuid", O_CREAT | O_RDWR, 0o600, None, &setuid).unwrap();
+    assert_eq!(MqFile::new(q, O_RDWR).metadata().unwrap().uid, 5024);
+    assert!(mq_open("t-setuid", O_RDWR, 0, None, &setuid).is_ok());
+    assert_eq!(
+        mq_open("t-setuid", O_RDWR, 0, None, &user(5023)).err(),
+        Some(LxError::EACCES),
+        "the real user of the program that made it"
+    );
+    mq_unlink("t-setuid", &setuid).unwrap();
+}
+
+/// `O_EXCL` without `O_CREAT` is no `O_EXCL`: Linux only ever pairs the two.
+#[test]
+fn o_excl_without_o_creat_is_no_excl() {
+    let cred = root(5025);
+    let q = make("t-excl", 5025, 2, 8);
+    assert!(mq_open("t-excl", O_EXCL | O_RDWR, 0, None, &cred).is_ok());
+    assert_eq!(
+        mq_open("t-excl", O_CREAT | O_EXCL | O_RDWR, 0o600, None, &cred).err(),
+        Some(LxError::EEXIST)
+    );
+    drop(q);
+    mq_unlink("t-excl", &cred).unwrap();
+}
+
+/// A new queue keeps every mode bit there is, not only the nine permission
+/// bits: `mq_open` takes a `mode_t`.
+#[test]
+fn the_mode_of_a_new_queue_keeps_every_bit_of_it() {
+    let mut cred = user(5026);
+    cred.umask = 0;
+    let (q, _) = mq_open("t-mode", O_CREAT | O_RDWR, 0o1666, None, &cred).unwrap();
+    assert_eq!(MqFile::new(q, O_RDWR).metadata().unwrap().mode, 0o1666);
+    mq_unlink("t-mode", &cred).unwrap();
+}
+
+/// Forgetting a queue whose descriptor could not be had takes THAT queue's
+/// name away and not whatever queue has the name by then: a name unlinked
+/// and made again is another queue, and the first one's `EMFILE` must not
+/// take it.
+#[test]
+fn a_forgotten_queue_is_the_one_that_was_made_and_not_its_name() {
+    let cred = root(5027);
+    let first = make("t-forget-again", 5027, 1, 1);
+    mq_unlink("t-forget-again", &cred).unwrap();
+    let second = make("t-forget-again", 5027, 1, 1);
+    mq_forget_created(&first);
+    let (open, created) = mq_open("t-forget-again", O_RDWR, 0, None, &cred).unwrap();
+    assert!(!created);
+    assert!(Arc::ptr_eq(&open, &second), "the name of the second queue");
+    mq_unlink("t-forget-again", &cred).unwrap();
+    drop(first);
+}
+
+/// The mqueue root is a sticky directory owned by root, so root unlinks
+/// anybody's queue without `CAP_FOWNER` -- the owner of a sticky directory
+/// always may.
+#[test]
+fn root_unlinks_a_queue_of_anybody_without_cap_fowner() {
+    let owner = user(5028);
+    mq_open("t-root-unlink", O_CREAT | O_RDWR, 0o666, None, &owner).unwrap();
+    assert_eq!(mq_unlink("t-root-unlink", &user(0)), Ok(()));
+}
+
+/// A queue that costs EXACTLY what is left of `RLIMIT_MSGQUEUE` fits, and
+/// one byte more does not.
+#[test]
+fn a_queue_that_costs_exactly_the_limit_fits() {
+    let want = rlimit_bytes(2, 8);
+    let mut tight = root(6010);
+    tight.rlimit_msgqueue = want;
+    let (q, _) = mq_open("t-rlim-exact", O_CREAT | O_RDWR, 0o600, attr(2, 8), &tight).unwrap();
+    let mut short = root(6011);
+    short.rlimit_msgqueue = want - 1;
+    assert_eq!(
+        mq_open("t-rlim-short", O_CREAT | O_RDWR, 0o600, attr(2, 8), &short).err(),
+        Some(LxError::EMFILE),
+        "one byte over the limit"
+    );
+    drop(q);
+    mq_unlink("t-rlim-exact", &tight).unwrap();
+}
