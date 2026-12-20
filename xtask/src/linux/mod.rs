@@ -1367,9 +1367,13 @@ impl LinuxRootfs {
               # SDL (sdl12-compat / SDL2 / SDL3) backends, renderer-independent:\n\
               # native Wayland first, X11 fallback (Xwayland here, Xorg under\n\
               # desktop=xorg -- the list makes ONE policy serve both sessions),\n\
-              # and PulseAudio audio, ALSA (routed through Pulse) as fallback:\n\
-              # via the ALSA pulse plugin games re-created their stream on every\n\
-              # underrun, flooding /tmp/pulseaudio.log.\n\
+              # and PulseAudio audio, with NO ALSA fallback (asked for by\n\
+              # Moebius, 20-dic): through the ALSA pulse plugin a game recreates\n\
+              # its stream on every xrun -- ET: Legacy and `make qemu` did ~60 a\n\
+              # second on real hardware, each taking the sink, and every other\n\
+              # client on the machine went silent while they played. A fallback\n\
+              # that behaves like that is worse than no sound, which at least\n\
+              # says the daemon is down.\n\
               # Without the video pin SDL2 picks X11 whenever DISPLAY is set,\n\
               # i.e. always (DISPLAY=:0 pin), taking the Xwayland detour. The\n\
               # comma list needs SDL >= 2.24 (Alpine ships 2.30+); SDL3 reads the\n\
@@ -1377,8 +1381,8 @@ impl LinuxRootfs {
               # wrapper; the renderer half is in the block above.\n\
               export SDL_VIDEODRIVER=wayland,x11\n\
               export SDL_VIDEO_DRIVER=wayland,x11\n\
-              export SDL_AUDIODRIVER=pulseaudio,alsa\n\
-              export SDL_AUDIO_DRIVER=pulseaudio,alsa\n\
+              export SDL_AUDIODRIVER=pulseaudio\n\
+              export SDL_AUDIO_DRIVER=pulseaudio\n\
               # OpenAL: Pulse first (native libpulse), ALSA fallback (also\n\
               # routed through Pulse via asound.conf). PI-futexes are implemented,\n\
               # so pa_mutex_new() no longer aborts.\n\
