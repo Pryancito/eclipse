@@ -289,6 +289,61 @@ fn system_pa_alsa_sink_args_are_all_accepted() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The sink's fixed buffer (`fragments` x `fragment_size`, `tsched=0`) is
+/// also the shortest buffer PulseAudio can hand a client: protocol-native's
+/// `fix_playback_buffer_attr` raises `tlength` to `sink_latency + 2*minreq`,
+/// whatever the client asked for. A client arriving through the ALSA pulse
+/// plugin is then told it has more writable space than the ALSA buffer it
+/// sized itself, alsa-lib reads `avail > buffer_size` as an xrun, the app
+/// re-prepares, and `pulse_prepare` disconnects the stream and makes a new
+/// one -- `make qemu` (intel-hda -> audiodev alsa) span that loop ~60 times
+/// a second and silenced every other client on the machine. So the budget
+/// has a ceiling: keep it under the ~93 ms a QEMU/SDL client asks for, with
+/// room for `2*minreq`. Raising it is what regressed, so it is a test.
+#[test]
+fn system_pa_sink_buffer_stays_under_what_a_client_asks_for() {
+    // s16le stereo at the sink's 48 kHz: 4 bytes a frame.
+    const BYTES_PER_MS: usize = 48_000 * 4 / 1000;
+    const CEILING_MS: usize = 80;
+    let dir = std::env::temp_dir().join(format!("eclipse-pulsefrag-test-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    LinuxRootfs::write_pulse_conf(&dir);
+    let pa = fs::read_to_string(dir.join("etc/pulse/system.pa")).unwrap();
+    let mut sinks = 0;
+    for line in pa
+        .lines()
+        .filter(|l| l.contains("load-module module-alsa-sink"))
+    {
+        sinks += 1;
+        let arg = |key: &str| -> usize {
+            line.split_whitespace()
+                .find_map(|a| a.strip_prefix(key))
+                .unwrap_or_else(|| panic!("no {key} on: {line}"))
+                .parse()
+                .unwrap_or_else(|e| panic!("{key} on `{line}`: {e}"))
+        };
+        let fragments = arg("fragments=");
+        let size = arg("fragment_size=");
+        let ms = fragments * size / BYTES_PER_MS;
+        assert!(
+            ms <= CEILING_MS,
+            "the sink's fixed buffer is {ms} ms ({fragments} x {size} B); over \
+             {CEILING_MS} ms PulseAudio inflates every shorter client's tlength \
+             and an ALSA-plugin client (QEMU, SDL games) recreates its stream \
+             on every write: {line}"
+        );
+        assert!(
+            fragments >= 2,
+            "a single-fragment sink has nothing to play while it refills: {line}"
+        );
+    }
+    assert!(
+        sinks >= 1,
+        "system.pa must load at least one module-alsa-sink"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// `/var/run` must end up as the FHS symlink to `/run` even when an older
 /// build left it as a real directory holding `pulse/`; creating
 /// `var/run/pulse` afterwards must land in `run/pulse` (one directory

@@ -603,8 +603,8 @@ presente, host en silencio).
 - El volumen es escalado del PCM por software (sin programar el amplificador
   analógico), con una rampa de 32 ms de audio; lo que ya está en cola en el
   anillo no se reescala con efecto retroactivo: el nuevo nivel se aplica desde
-  el siguiente `write`, así que con el búfer de sink de 250 ms de PulseAudio
-  se oye un cuarto de segundo después. El volumen del sink de Pulse se aplica
+  el siguiente `write`, así que con el búfer de sink de 60 ms de PulseAudio
+  se oye ese tanto después. El volumen del sink de Pulse se aplica
   a la salida mezclada.
 - El PCM de un stream se mezcla en el anillo hasta `FILL_DEPTH` (85 ms) más la
   ventaja de posición por delante del cabezal, así que el puntero de hardware
