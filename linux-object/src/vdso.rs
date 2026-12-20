@@ -59,6 +59,15 @@ pub const AT_SYSINFO_EHDR: u8 = 33;
 /// faults instead of running quietly into executable pages.
 const STACK_GUARD: usize = zircon_object::vm::PAGE_SIZE;
 
+/// How the image is mapped into a process: read and execute, never write.
+/// A process that could write the data page could lie to itself about the
+/// time and to nothing else, but there is no reason to allow even that --
+/// and a writable mapping of a shared physical VMO would let it lie to every
+/// other process too.
+const MAPPING_FLAGS: MMUFlags = MMUFlags::from_bits_truncate(
+    MMUFlags::READ.bits() | MMUFlags::EXECUTE.bits() | MMUFlags::USER.bits(),
+);
+
 struct Vdso {
     /// The image, shared by every process that maps it.
     vmo: Arc<VmObject>,
@@ -212,31 +221,72 @@ unsafe fn publish_into(d: *mut VdsoData, mult: Option<u64>, wall_off_ns: u64, ts
     let wall = core::ptr::addr_of_mut!((*d).wall_off_ns);
     let base = core::ptr::addr_of_mut!((*d).tsc_base);
 
+    let (plan, fence_at) = publish_plan(mult, wall_off_ns, tsc_base);
+    for (i, (field, value)) in plan.iter().enumerate() {
+        if i == fence_at {
+            compiler_fence(Ordering::SeqCst);
+        }
+        match field {
+            VdsoField::Enabled => core::ptr::write_volatile(enabled, *value as u32),
+            VdsoField::TscMult => core::ptr::write_volatile(tsc_mult, *value),
+            VdsoField::WallOffNs => core::ptr::write_volatile(wall, *value),
+            VdsoField::TscBase => core::ptr::write_volatile(base, *value),
+        }
+    }
+}
+
+/// Which field of [`VdsoData`] one of a publish's writes lands in.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum VdsoField {
+    Enabled,
+    TscMult,
+    WallOffNs,
+    TscBase,
+}
+
+/// The four writes a publish makes, **in the order they must happen**, and
+/// the index of the first one the barrier must keep behind the ones before
+/// it.
+///
+/// The order is the only thing in a publish that can be wrong, and it is not
+/// observable after the fact: whatever order the writes went in, the struct
+/// ends up the same, so a test that reads the fields afterwards cannot tell
+/// a correct publish from one that enables a clock before its parameters are
+/// there. Naming the order is what makes it answerable.
+fn publish_plan(
+    mult: Option<u64>,
+    wall_off_ns: u64,
+    tsc_base: u64,
+) -> ([(VdsoField, u64); 4], usize) {
     match mult {
-        None => {
-            // Turning off: `enabled` goes first, so no reader can act on
-            // parameters already known to be wrong.
-            core::ptr::write_volatile(enabled, 0);
-            compiler_fence(Ordering::SeqCst);
-            core::ptr::write_volatile(tsc_mult, 0);
-            core::ptr::write_volatile(wall, wall_off_ns);
-            // The base goes too, and for the same reason the multiplier does: a
-            // stale base left standing is what a reader that forgets to check
-            // `enabled` would subtract, and subtracting last boot's base from
-            // this boot's counter is a wrong time rather than an absent one.
-            core::ptr::write_volatile(base, 0);
-        }
-        Some(mult) => {
-            // Turning on, or updating: the parameters land first, so a reader
-            // that sees `enabled` sees them too. The base belongs to that set:
-            // without it a reader would scale the absolute counter and answer a
-            // monotonic clock days ahead of the kernel's.
-            core::ptr::write_volatile(tsc_mult, mult);
-            core::ptr::write_volatile(wall, wall_off_ns);
-            core::ptr::write_volatile(base, tsc_base);
-            compiler_fence(Ordering::SeqCst);
-            core::ptr::write_volatile(enabled, 1);
-        }
+        // Turning off: `enabled` goes first, so no reader can act on
+        // parameters already known to be wrong. The base goes too, and for
+        // the same reason the multiplier does: a stale base left standing is
+        // what a reader that forgets to check `enabled` would subtract, and
+        // subtracting last boot's base from this boot's counter is a wrong
+        // time rather than an absent one.
+        None => (
+            [
+                (VdsoField::Enabled, 0),
+                (VdsoField::TscMult, 0),
+                (VdsoField::WallOffNs, wall_off_ns),
+                (VdsoField::TscBase, 0),
+            ],
+            1,
+        ),
+        // Turning on, or updating: the parameters land first, so a reader
+        // that sees `enabled` sees them too. The base belongs to that set:
+        // without it a reader would scale the absolute counter and answer a
+        // monotonic clock days ahead of the kernel's.
+        Some(mult) => (
+            [
+                (VdsoField::TscMult, mult),
+                (VdsoField::WallOffNs, wall_off_ns),
+                (VdsoField::TscBase, tsc_base),
+                (VdsoField::Enabled, 1),
+            ],
+            3,
+        ),
     }
 }
 
@@ -396,7 +446,7 @@ pub fn map_into(vmar: &Arc<VmAddressRegion>, stack_bottom: VirtAddr) -> Option<V
     // could lie to itself about the time and to nothing else, but there is no
     // reason to allow even that — and a writable mapping of a shared physical
     // VMO would let it lie to every other process too.
-    let flags = MMUFlags::READ | MMUFlags::EXECUTE | MMUFlags::USER;
+    let flags = MAPPING_FLAGS;
     // `map_range: true` — populate both PTEs now rather than taking two page
     // faults on the first clock read. The frames are already there; this is a
     // page-table write, and it makes the very first `clock_gettime` as cheap as
@@ -737,6 +787,54 @@ mod tests {
             map_into(&vmar, vmar.addr() + 0x10_0000),
             None,
             "an inactive clock must not be published as AT_SYSINFO_EHDR"
+        );
+    }
+
+    /// The order of a publish, which is the only thing in one that can be
+    /// wrong and the only thing reading the struct afterwards cannot tell.
+    /// Turning on, the flag goes **last**, behind the barrier; turning off,
+    /// it goes **first**, and the barrier is behind it.
+    #[test]
+    fn the_flag_is_published_last_when_turning_on_and_first_when_turning_off() {
+        let (on, fence_at) = publish_plan(Some(7), 11, 13);
+        assert_eq!(
+            on,
+            [
+                (VdsoField::TscMult, 7),
+                (VdsoField::WallOffNs, 11),
+                (VdsoField::TscBase, 13),
+                (VdsoField::Enabled, 1),
+            ],
+            "every parameter lands before the flag"
+        );
+        assert_eq!(fence_at, 3, "the barrier sits right in front of the flag");
+
+        let (off, fence_at) = publish_plan(None, 11, 13);
+        assert_eq!(
+            off,
+            [
+                (VdsoField::Enabled, 0),
+                (VdsoField::TscMult, 0),
+                (VdsoField::WallOffNs, 11),
+                (VdsoField::TscBase, 0),
+            ],
+            "the flag goes down first, and the base goes down with the \
+             multiplier rather than being left stale"
+        );
+        assert_eq!(fence_at, 1, "and the barrier sits right behind it");
+    }
+
+    /// The image is mapped read and execute. A writable mapping of a VMO
+    /// shared by every process would let one of them lie about the time to
+    /// all the others.
+    #[test]
+    fn the_image_is_mapped_without_write() {
+        assert!(!MAPPING_FLAGS.contains(MMUFlags::WRITE), "never writable");
+        assert!(MAPPING_FLAGS.contains(MMUFlags::READ));
+        assert!(MAPPING_FLAGS.contains(MMUFlags::EXECUTE));
+        assert!(
+            MAPPING_FLAGS.contains(MMUFlags::USER),
+            "and userspace is the only reader there is"
         );
     }
 
