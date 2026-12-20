@@ -911,4 +911,161 @@ mod mount_option_tests {
         );
         assert!(check_umount_flags(MNT_EXPIRE | UMOUNT_NOFOLLOW).is_ok());
     }
+
+    /// What a copy into a less privileged mount namespace locks
+    /// (`lock_mnt_tree`): the mount itself, its access-time mode, and every
+    /// one of the four flags **that is on**. A flag that is off is not
+    /// locked, because there is nothing a sandbox could loosen about it.
+    ///
+    /// This is the half of the mount state that exists for security --
+    /// without it a sandbox remounts read-write what the machine mounted
+    /// read-only -- and it had no test of its own at all.
+    #[test]
+    fn a_copy_into_a_sandbox_locks_the_mount_its_atime_and_what_is_on() {
+        let ro = MountState::from_options(MS_RDONLY | MS_NOSUID, "");
+        ro.lock();
+        let locks = ro.locks();
+        assert!(locks & LOCKED != 0, "the mount goes only with its parent");
+        assert!(locks & LOCK_ATIME != 0, "and its access-time mode is fixed");
+        assert!(locks & LOCK_READONLY != 0, "read-only is locked");
+        assert!(locks & LOCK_NOSUID != 0, "and so is nosuid");
+        assert_eq!(
+            locks & (LOCK_NODEV | LOCK_NOEXEC),
+            0,
+            "the two that are off are not"
+        );
+
+        let rw = MountState::from_options(0, "");
+        rw.lock();
+        assert_eq!(
+            rw.locks(),
+            LOCKED | LOCK_ATIME,
+            "a mount with none of the four on locks only itself and its atime"
+        );
+    }
+
+    /// A remount in the sandbox may change anything that is not locked, and
+    /// may not clear a locked flag (`can_change_locked_flags`). The
+    /// access-time mode counts: a locked one may be re-sent as it is, and
+    /// not as another mode -- unless the filesystem keeps no access times at
+    /// all, in which case there is nothing to change.
+    #[test]
+    fn a_remount_in_a_sandbox_cannot_loosen_a_locked_flag() {
+        let state = MountState::from_options(MS_RDONLY | MS_NODEV, "");
+        state.lock();
+        assert!(
+            state.remount_permitted(MS_RDONLY | MS_NODEV, ""),
+            "the same options again"
+        );
+        assert!(
+            state.remount_permitted(MS_RDONLY | MS_NODEV | MS_NOSUID, ""),
+            "and tightening one that is not locked"
+        );
+        assert!(
+            !state.remount_permitted(MS_NODEV, ""),
+            "ro cannot be dropped"
+        );
+        assert!(!state.remount_permitted(MS_RDONLY, ""), "nor nodev");
+        // The words are the same question as the bits.
+        assert!(state.remount_permitted(0, "ro,nodev"));
+
+        // The locked atime mode: relatime here, so another mode is refused.
+        assert!(
+            !state.remount_permitted(MS_RDONLY | MS_NODEV | MS_NOATIME, ""),
+            "a locked relatime cannot become noatime"
+        );
+        assert!(
+            !state.remount_permitted(MS_RDONLY | MS_NODEV | MS_STRICTATIME, ""),
+            "nor strictatime"
+        );
+        // Unless the filesystem has no access times to move.
+        let never = MountState::from_options(MS_RDONLY | MS_NODEV, "");
+        never.set_keeps_no_atime();
+        never.lock();
+        assert!(
+            never.remount_permitted(MS_RDONLY | MS_NODEV | MS_STRICTATIME, ""),
+            "a filesystem that keeps no access times has no mode to lock"
+        );
+    }
+
+    /// A bind takes the locks of what it binds (`clone_mnt`), and the caller
+    /// takes [`LOCKED`] off the bind's own top -- only that one, because the
+    /// rest are what the sandbox may not loosen.
+    #[test]
+    fn a_bind_takes_the_locks_of_what_it_binds_and_unlocks_only_its_own_top() {
+        let source = MountState::from_options(MS_RDONLY | MS_NOEXEC, "");
+        source.lock();
+        let bind = MountState::from_options(0, "");
+        bind.take_locks_from(&source);
+        assert_eq!(bind.locks(), source.locks(), "every lock travels");
+        assert!(bind.is_locked());
+        bind.unlock_mount();
+        assert!(!bind.is_locked(), "the top of a bind is not locked down");
+        assert_eq!(
+            bind.locks(),
+            source.locks() & !LOCKED,
+            "and nothing else was taken off with it"
+        );
+        assert!(bind.locks() & LOCK_READONLY != 0);
+        assert!(bind.locks() & LOCK_ATIME != 0);
+        // What it binds keeps its own.
+        assert!(source.is_locked());
+    }
+
+    /// A bind takes the whole access-time half of what it binds, and
+    /// `nodiratime` is part of it: through the line alone it would be read
+    /// back from words, and a bind is not built from a line.
+    #[test]
+    fn a_bind_takes_the_nodiratime_of_what_it_binds() {
+        let source = MountState::from_options(MS_NODIRATIME | MS_NOATIME, "");
+        assert!(source.is_nodiratime());
+        let bind = MountState::from_options(0, "");
+        assert!(!bind.is_nodiratime());
+        bind.take_atime_from(&source);
+        assert!(bind.is_nodiratime(), "nodiratime travels with the mode");
+        assert_eq!(bind.atime(), AtimeMode::Never);
+    }
+
+    /// `show_mnt_opts` prints the access-time words after `ro`/`rw` and the
+    /// superblock's words and **before** everything the filesystem added, so
+    /// where they go is a position in the line and not a count of the words
+    /// that may precede them: a line whose filesystem options happen to
+    /// repeat one of those words would otherwise push them further right
+    /// every time it is rebuilt.
+    #[test]
+    fn the_atime_words_go_after_the_mount_flags_and_before_the_rest() {
+        let state = MountState::from_options(MS_NOATIME, "");
+        assert_eq!(
+            state.line("rw,nosuid,nodev,errors=remount-ro"),
+            "rw,nosuid,nodev,noatime,errors=remount-ro"
+        );
+        // A filesystem option that is one of the words `show_mnt_opts` puts
+        // first does not move them: what comes before them stops at the
+        // first word that is not one.
+        assert_eq!(
+            state.line("rw,nosuid,subvol=/home,nodev"),
+            "rw,nosuid,noatime,subvol=/home,nodev",
+            "the words go in at the first option that is not a mount flag"
+        );
+    }
+
+    /// `-o key=value` is how a mount helper passes an option it was given as
+    /// a word, and `nosuid=1` or `ro=true` is the same request as the word
+    /// itself. Reading only `=1` leaves `ro=true` mounting read-write with a
+    /// line that says `ro`.
+    #[test]
+    fn an_option_written_as_a_key_and_a_value_is_the_option() {
+        for data in ["ro=1", "ro=true", "ro=TRUE", " ro = true "] {
+            assert!(flags_read_only(0, data), "{:?} read as read-write", data);
+        }
+        for data in ["ro=0", "ro=false", "ro=yes", "ro="] {
+            assert!(!flags_read_only(0, data), "{:?} read as read-only", data);
+        }
+        // And the key is the whole key, as the bare word is the whole word.
+        for data in ["xro=1", "ro2=1", "readonly=true"] {
+            assert!(!flags_read_only(0, data), "{:?} read as read-only", data);
+        }
+        assert!(flags_nosuid(0, "nosuid=true,nodev=0"));
+        assert!(!flags_nodev(0, "nosuid=true,nodev=0"));
+    }
 }
