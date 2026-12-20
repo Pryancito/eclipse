@@ -79,6 +79,13 @@ struct Shared {
     repeats: evdev::RepeatKick,
     /// Wakes the thread that resets halted endpoints: one stayed halted.
     stalls: evdev::RepeatKick,
+    /// Root ports whose device could not be driven, each with how many
+    /// times it has been tried: a device is only attached when its port
+    /// changes, so without this one that failed its first try is never
+    /// looked at again.
+    failed: Mutex<BTreeMap<u8, u8>>,
+    /// Wakes the thread that tries those ports again.
+    retries: evdev::RepeatKick,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -275,11 +282,18 @@ fn settled(shared: &'static Shared, port: u8) -> bool {
 fn attach(shared: &'static Shared, x: &mut Xhci, port: u8, out: &mut Vec<Added>) {
     match x.attach(port) {
         Ok(new) => {
+            lock(&shared.failed).remove(&port);
             for hid in new {
                 describe(shared, x, hid, out);
             }
         }
-        Err(e) => println!("{NAME}: port {port}: {e}"),
+        Err(e) => {
+            println!("{NAME}: port {port}: {e}");
+            // Nothing will change on that port again by itself, so the
+            // thread of [`retry_attach`] is what tries it once more.
+            lock(&shared.failed).entry(port).or_insert(0);
+            shared.retries.kick();
+        }
     }
 }
 
@@ -297,6 +311,12 @@ fn describe(shared: &'static Shared, x: &Xhci, hid: usize, out: &mut Vec<Added>)
     out.push((hid, info, place, keyboard));
 }
 
+/// Held from the taking of the reports to the giving of them, and by
+/// anything else that serves a device, so that what reaches a node
+/// reaches it in the order the controller gave it. Nothing that holds
+/// another lock takes it.
+static IN_ORDER: Mutex<()> = Mutex::new(());
+
 /// Take what the controller has, and give it to the nodes. The lock of the
 /// controller is let go before a node's is taken, since writing LEDs takes
 /// them the other way round. Whether events wait still, set aside while a
@@ -308,7 +328,6 @@ fn describe(shared: &'static Shared, x: &Xhci, hid: usize, out: &mut Vec<Added>)
 /// it a key's release could overtake its press, and the key stayed down.
 /// Nothing that holds another lock takes it.
 fn service(shared: &'static Shared) -> bool {
-    static IN_ORDER: Mutex<()> = Mutex::new(());
     let _in_order = lock(&IN_ORDER);
     let mut frames: Vec<Frame> = Vec::new();
     let mut added = Vec::new();
@@ -361,6 +380,9 @@ fn service(shared: &'static Shared) -> bool {
             xhci::port_action(x.connected(port), x.attached(port), csc)
         };
         if matches!(action, PortAction::Detach | PortAction::Reattach) {
+            // Its tries start over: this is another device, or the same
+            // one plugged in again.
+            lock(&shared.failed).remove(&port);
             let gone = lock(&shared.xhci).detach(port);
             gone_any = true;
             let mut served = lock(&shared.served);
@@ -464,6 +486,62 @@ fn stall_watch(shared: &'static Shared) -> ! {
 
 /// How often a halted endpoint is reset again, in nanoseconds.
 const STALL_RETRY: i64 = 100_000_000;
+
+/// How long after a port could not be driven it is tried again, in
+/// nanoseconds.
+const RETRY_WAIT: i64 = 300_000_000;
+
+/// Try again the root ports whose device could not be driven.
+///
+/// A root port is attached only when its connection changes
+/// ([`port_action`](xhci::port_action)), which leaves a device whose
+/// first try failed sitting there with nothing ever looking at it again:
+/// restarting the driver was the only way back, and that is what a cold
+/// boot hits, where the controller, the firmware's handoff and the device
+/// come up together. Up to [`PORT_INIT_TRIES`](xhci::PORT_INIT_TRIES)
+/// tries, [`RETRY_WAIT`] apart, and then the port is left alone, like
+/// Linux's hub thread.
+fn retry_attach(shared: &'static Shared) -> ! {
+    loop {
+        shared.retries.wait(None);
+        loop {
+            shared.retries.wait(Some(evdev::now()[0].ns() + RETRY_WAIT));
+            let ports: Vec<(u8, u8)> = lock(&shared.failed).iter().map(|(p, t)| (*p, *t)).collect();
+            if ports.is_empty() {
+                break;
+            }
+            let mut added = Vec::new();
+            {
+                let _in_order = lock(&IN_ORDER);
+                for (port, tries) in ports {
+                    let there = {
+                        let x = lock(&shared.xhci);
+                        x.connected(port) && !x.attached(port)
+                    };
+                    match xhci::root_port_retry(tries, there) {
+                        Some(n) => {
+                            println!(
+                                "{NAME}: port {port}: trying it again ({n} of {})",
+                                xhci::PORT_INIT_TRIES
+                            );
+                            lock(&shared.failed).insert(port, n);
+                            let mut x = lock(&shared.xhci);
+                            attach(shared, &mut x, port, &mut added);
+                        }
+                        None => {
+                            lock(&shared.failed).remove(&port);
+                        }
+                    }
+                }
+                for (hid, info, place, keyboard) in added {
+                    serve(shared, hid, info, &place, keyboard);
+                }
+                serve_new_disks(shared);
+            }
+            while service(shared) {}
+        }
+    }
+}
 
 /// Repeat the keys held on every keyboard served, each when it is due.
 fn repeat_keys(shared: &'static Shared) -> ! {
@@ -958,6 +1036,8 @@ fn main() {
         led_wanted: Condvar::new(),
         repeats: evdev::RepeatKick::new(),
         stalls: evdev::RepeatKick::new(),
+        failed: Mutex::new(BTreeMap::new()),
+        retries: evdev::RepeatKick::new(),
     }));
     // A device is seen on its port a moment after the port has power.
     std::thread::sleep(Duration::from_millis(50));
@@ -980,6 +1060,7 @@ fn main() {
 
     std::thread::spawn(move || repeat_keys(shared));
     std::thread::spawn(move || stall_watch(shared));
+    std::thread::spawn(move || retry_attach(shared));
     std::thread::spawn(move || loop {
         let want = {
             let mut leds = lock(&shared.leds);

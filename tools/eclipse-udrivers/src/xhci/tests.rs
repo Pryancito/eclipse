@@ -963,3 +963,18 @@ fn a_hub_just_plugged_in_is_handed_over_to_be_walked_port_by_port() {
         "handed over once, or the walk runs for ever"
     );
 }
+
+#[test]
+fn a_root_port_that_could_not_be_driven_is_tried_again_four_times() {
+    // What a cold boot leaves: a device sitting on the port, nothing
+    // driven on it, and no change of the port ever coming again.
+    let mut tries = 0;
+    for expected in 1..=PORT_INIT_TRIES {
+        tries = root_port_retry(tries, true).expect("owed a try");
+        assert_eq!(tries, expected);
+    }
+    assert_eq!(root_port_retry(tries, true), None, "left alone");
+    // Nothing there any more, or something driven there already: there is
+    // nothing to try, whatever the count says.
+    assert_eq!(root_port_retry(0, false), None);
+}
