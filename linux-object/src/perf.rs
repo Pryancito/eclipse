@@ -2153,6 +2153,19 @@ mod sampling_tests {
         with_interval(16, || {
             set_sample_interval(0);
             assert_eq!(sample_interval(), 1);
+            // The two guards cover each other, so asserting the reading
+            // alone measures neither: the store clamps, and so does the
+            // load. What is STORED says which of them did it.
+            assert_eq!(
+                SAMPLE_INTERVAL.load(Relaxed),
+                1,
+                "a zero was stored and only the reading hid it"
+            );
+            // And the other way round: a zero that reached the static --
+            // production never puts one there, which is exactly why the
+            // reading has to survive one -- still reads as one.
+            SAMPLE_INTERVAL.store(0, Relaxed);
+            assert_eq!(sample_interval(), 1);
             // And the arithmetic it feeds does not trap: `should_time` takes
             // `count % n`, which with a zero would be a division by zero in
             // the syscall entry path of every process.
@@ -2196,6 +2209,34 @@ mod sampling_tests {
             // Counts exact, time extrapolated: four readings of 100 ns, each
             // standing for four calls.
             assert_eq!(p.perf().totals(), (16, 16 * 100));
+        });
+        // Sixteen calls at interval 4 are also four at interval 5, so that
+        // count alone does not say which interval the sampler used. Twenty
+        // tells them apart, and it is the only thing that does: nothing else
+        // here notices a sampler that times one call in `n + 1`.
+        with_interval(4, || {
+            let proc = a_process(910_013);
+            let p = proc.linux();
+            let mut timed = 0;
+            for _ in 0..20 {
+                let t = p.perf().should_time();
+                timed += t as u32;
+                record(p, 0, 100, t);
+            }
+            assert_eq!(timed, 5, "20 calls at interval 4");
+        });
+        // And at interval 2, where the fast path for exact mode must NOT
+        // fire: every other call, not every one.
+        with_interval(2, || {
+            let proc = a_process(910_014);
+            let p = proc.linux();
+            let mut timed = 0;
+            for _ in 0..16 {
+                let t = p.perf().should_time();
+                timed += t as u32;
+                record(p, 0, 100, t);
+            }
+            assert_eq!(timed, 8, "16 calls at interval 2");
         });
     }
 
@@ -2803,6 +2844,42 @@ mod tests {
         assert!(pegged().attribution().starts_with("unclear"));
     }
 
+    /// And a figure that stops just short of its threshold names nothing.
+    ///
+    /// The ladder above is built from figures just PAST each threshold, so
+    /// every one of the four could be read at a tenth of its value and the
+    /// test would still pass -- and a threshold read too low names a healthy
+    /// box as a livelock, which is the one answer of this line nobody can
+    /// check against anything else.
+    #[test]
+    fn a_figure_short_of_its_threshold_names_nothing() {
+        for b in [
+            Busy {
+                cb_work_pct: 50.0,
+                ..pegged()
+            },
+            Busy {
+                weak_per_s: 100.0,
+                ..pegged()
+            },
+            Busy {
+                user_pct: 60.0,
+                ..pegged()
+            },
+            Busy {
+                polls_per_s: 5_000.0,
+                ..pegged()
+            },
+        ] {
+            assert!(
+                b.attribution().starts_with("unclear"),
+                "named a path at {:?}: {}",
+                b,
+                b.attribution()
+            );
+        }
+    }
+
     #[test]
     fn an_off_scheduler_wedge_needs_every_run_loop_counter_quiet() {
         let wedged = Busy {
@@ -2928,6 +3005,18 @@ mod tests {
         // a fork in flight can be counted in a phase but not yet in the total.
         let line = fork_phase_line((1, 1_000, 900, 900, 900, 0)).unwrap();
         assert!(line.contains("rest 0.0"), "{}", line);
+        // Each of the three subtractions has to hold on its own, and the
+        // first is the only one a total larger than the phase behind it
+        // never reaches: with 900 taken off 1000 there is nothing to wrap,
+        // whichever subtraction it is.
+        for stats in [
+            (1u64, 1_000u64, 1_500u64, 0u64, 0u64, 0u64),
+            (1, 1_000, 0, 1_500, 0, 0),
+            (1, 1_000, 0, 0, 1_500, 0),
+        ] {
+            let line = fork_phase_line(stats).unwrap();
+            assert!(line.contains("rest 0.0"), "{:?}: {}", stats, line);
+        }
     }
 
     #[test]
@@ -3203,6 +3292,18 @@ mod tests {
             out
         );
         assert!(total.iter().all(|r| r.0 == "100.00%"), "{}", out);
+        // Twice on ONE path is once; once on each of two paths is twice,
+        // which is what keeps the guard from being "count the leaf only".
+        let t = ktop_taken(&[
+            ([0x50, 0x30, 0x40, 0, 0, 0], 3),
+            ([0x60, 0x30, 0x40, 0, 0, 0], 1),
+        ]);
+        let out = render_ktop(&t, ktop_name);
+        assert!(
+            ktop_table(&out, "TOTAL").contains(&("100.00%".into(), "VmAddressRegion::fork".into())),
+            "{}",
+            out
+        );
     }
 
     #[test]
