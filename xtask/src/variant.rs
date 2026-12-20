@@ -332,6 +332,53 @@ mod build_wiring_tests {
         );
     }
 
+    /// `make qemu` elige el backend de audio de QEMU, y para saber si `pa`
+    /// sirve mira donde escucha PulseAudio. Mirando SOLO
+    /// `$XDG_RUNTIME_DIR/pulse/native` daba `pa` por inservible **en Eclipse**,
+    /// que es el anfitrion que siempre lo tiene: alli corre `pulseaudio
+    /// --system` sobre `/run/pulse/native` (a donde apunta `PULSE_SERVER`) y
+    /// nadie crea `/run/user/0/pulse/native`. QEMU se iba entonces por el
+    /// plug-in de ALSA, que recrea su stream en cada xrun (~60 por segundo,
+    /// medido) y deja mudo a todo lo demas mientras el invitado suena.
+    #[test]
+    fn el_socket_del_sistema_tambien_cuenta_como_pulseaudio_disponible() {
+        let tmp = std::env::temp_dir().join(format!("eclipse-pa-sock-{}", std::process::id()));
+        let runtime = tmp.join("xdg");
+        let system = tmp.join("run-pulse");
+        std::fs::create_dir_all(&runtime).unwrap();
+        std::fs::create_dir_all(&system).unwrap();
+        let sock = system.join("native");
+        std::fs::write(&sock, b"").unwrap();
+        // PULSE_SERVER= en la linea de ordenes gana sobre el entorno, para
+        // que el caso negativo no dependa de quien corra el test.
+        let args = |sock: &std::path::Path| {
+            [
+                "ARCH=x86_64".to_string(),
+                "AUDIO=on".to_string(),
+                "PULSE_SERVER=".to_string(),
+                format!("audio_runtime={}", runtime.display()),
+                format!("pa_system_sock={}", sock.display()),
+            ]
+        };
+        let with = args(&sock);
+        let with: Vec<&str> = with.iter().map(String::as_str).collect();
+        let usable = make_var("zCore", "audio_usable", &with);
+        assert!(
+            usable.split_whitespace().any(|w| w == "pa"),
+            "con el socket del sistema en su sitio, `pa` tiene que contar como \
+             disponible; audio_usable = {usable:?}"
+        );
+        let without = args(&tmp.join("no-hay"));
+        let without: Vec<&str> = without.iter().map(String::as_str).collect();
+        let usable = make_var("zCore", "audio_usable", &without);
+        assert!(
+            !usable.split_whitespace().any(|w| w == "pa"),
+            "sin ningun socket, `pa` no puede contar como disponible; \
+             audio_usable = {usable:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// El fallo que importa de los cuatro: `make qemu VARIANT=minimal`
     /// construía `zCore/x86_64-minimal.img` y acto seguido arrancaba
     /// `zCore/x86_64.img`, la de escritorio. Si `user_img` pierde el sufijo,
