@@ -106,6 +106,13 @@ fn portsc_writeback(sc: u32, set: u32) -> u32 {
 /// Reintentos consecutivos de enumeracion por puerto antes de rendirse hasta
 /// el siguiente CSC.
 const PORT_ENUM_MAX_RETRIES: u8 = 3;
+/// Veces que se intenta sacar un endpoint de Halted antes de darlo por muerto.
+///
+/// Un reintento sin tope es un bucle caliente en cada tick de sondeo; cero
+/// reintentos es un endpoint mudo para siempre, que es lo que habia. Cuatro es
+/// lo que usa `PORT_INIT_TRIES` del driver de userspace para la misma clase de
+/// reintento.
+const EP_RESET_MAX_TRIES: u8 = 4;
 const XHCI_MAX_XECP_TRAVERSAL: usize = 256;
 const XHCI_WAIT_SPIN_FACTOR: u64 = 50_000;
 
@@ -2005,7 +2012,9 @@ pub struct XhciInner {
     /// `(slot, dci, stalled)` for endpoints that errored during an event
     /// drain. `stalled` means the completion code was Stall Error, so the
     /// DEVICE also has to be told to clear its halt.
-    pending_ep_resets: Vec<(u8, u8, bool)>,
+    /// `(slot, dci, stalled, tries)`: endpoints that errored and have not
+    /// been recovered yet. See [`XhciInner::drain_pending_ep_resets`].
+    pending_ep_resets: Vec<(u8, u8, bool, u8)>,
     /// Todos los dispositivos enumerados, tengan driver o no.
     devs: Vec<UsbDev>,
     /// Unidades de almacenamiento masivo que respondieron.
@@ -2949,11 +2958,11 @@ impl XhciInner {
                     if let Some(e) = self
                         .pending_ep_resets
                         .iter_mut()
-                        .find(|(s, d, _)| *s == i as u8 && *d == dci)
+                        .find(|(s, d, _, _)| *s == i as u8 && *d == dci)
                     {
                         e.2 |= stalled;
                     } else {
-                        self.pending_ep_resets.push((i as u8, dci, stalled));
+                        self.pending_ep_resets.push((i as u8, dci, stalled, 0));
                     }
                 } else {
                     // Missed Service Error is the one a real xHCI actually
@@ -3156,6 +3165,21 @@ impl XhciInner {
         )
     }
 
+    /// Take `slot`'s endpoint `dci` out of Halted and point its TR dequeue at
+    /// where the ring really is: Reset Endpoint, then Set TR Dequeue Pointer
+    /// (xHCI 1.2 §4.6.8, §4.6.10).
+    ///
+    /// **Either both commands land or this is an error.** It used to log each
+    /// failure and return `Ok(())` regardless, and the caller then rang the
+    /// doorbell and said in the log that the endpoint had recovered. An
+    /// endpoint whose Reset Endpoint did not land is still Halted in hardware,
+    /// where the doorbell does nothing (§4.8.3) -- and a Halted endpoint does
+    /// not interrupt, so it goes mute with no error anywhere. That is the same
+    /// shape as the userspace driver's `unstall` bug, fixed in #3307.
+    ///
+    /// And Set TR Dequeue Pointer is not attempted at all when Reset Endpoint
+    /// failed: it answers Context State Error on an endpoint that is not in
+    /// Halted or Stopped, so it would only add a second failure to the log.
     fn reset_endpoint_and_dequeue(&mut self, slot: u8, dci: u8) -> DeviceResult<()> {
         info!(
             "[xhci] reset_endpoint_and_dequeue slot={} dci={}",
@@ -3164,7 +3188,12 @@ impl XhciInner {
         let p_reset = self.cmd.push(trb_reset_endpoint(slot, dci))?;
         self.mmio.ring_db(0, 0);
         if let Err(e) = self.wait_cmd_phys(p_reset) {
-            warn!("[xhci] reset endpoint command failed: {:?}", e);
+            warn!(
+                "[xhci] slot={} dci={} Reset Endpoint failed ({:?}); the endpoint stays \
+                 halted and is not re-armed",
+                slot, dci, e
+            );
+            return Err(e);
         }
 
         let ri = Self::ri(slot, dci);
@@ -3180,7 +3209,13 @@ impl XhciInner {
                 .push(trb_set_tr_dequeue_pointer(deq_phys, dcs, slot, dci))?;
             self.mmio.ring_db(0, 0);
             if let Err(e) = self.wait_cmd_phys(p_deq) {
-                warn!("[xhci] set tr dequeue pointer command failed: {:?}", e);
+                warn!(
+                    "[xhci] slot={} dci={} Set TR Dequeue Pointer failed ({:?}); the ring \
+                     head the controller believes in is not the one we have, so the \
+                     endpoint is not re-armed",
+                    slot, dci, e
+                );
+                return Err(e);
             }
         }
         Ok(())
@@ -4389,11 +4424,11 @@ impl XhciInner {
                 if let Some(e) = self
                     .pending_ep_resets
                     .iter_mut()
-                    .find(|(sl, d, _)| *sl == slot && *d == dci)
+                    .find(|(sl, d, _, _)| *sl == slot && *d == dci)
                 {
                     e.2 |= stalled;
                 } else {
-                    self.pending_ep_resets.push((slot, dci, stalled));
+                    self.pending_ep_resets.push((slot, dci, stalled, 0));
                 }
             } else {
                 warn!(
@@ -6147,17 +6182,39 @@ impl XhciInner {
     /// port is queued in `pending_port_changes` either way; `poll()` picks it
     /// up on the next tick, which is where the deferred boot enumeration
     /// already runs.
-    fn process_irq_events(&mut self, lis: Option<&EventListener<InputEvent>>, may_enumerate: bool) {
+    /// Drain the event ring, and --only when this is not interrupt context--
+    /// do the blocking work the events asked for.
+    ///
+    /// `may_block` is false from `handle_irq` and true from `poll`. What it
+    /// gates is everything that waits on the hardware: enumerating a port,
+    /// walking a hub, and (this is the finding) **recovering a halted
+    /// endpoint**. `drain_pending_ep_resets` used to run either way, and it
+    /// sends a CLEAR_FEATURE(ENDPOINT_HALT) over EP0, a Reset Endpoint and a
+    /// Set TR Dequeue Pointer, each one spinning on the event ring until it
+    /// completes or its deadline runs out -- and those deadlines reach
+    /// seconds. One USB interrupt could therefore hold a CPU with interrupts
+    /// off for seconds, which is a frozen machine, late timer ticks, and
+    /// exactly the "the mouse comes back and everything hangs for a moment"
+    /// shape.
+    ///
+    /// Nothing is lost by deferring: `pending_ep_resets` keeps the endpoint
+    /// written down across calls and the next `poll` tick picks it up, which
+    /// is what the audit asks for ("el IRQ registra la recuperación, el
+    /// polling recupera el endpoint").
+    fn process_irq_events(&mut self, lis: Option<&EventListener<InputEvent>>, may_block: bool) {
         for _ in 0..512 {
             if self.pop_ev(lis).is_none() {
                 break;
             }
         }
-        if may_enumerate {
-            self.drain_pending_port_changes();
-            self.drain_pending_hub_ports();
-            self.scan_hubs_if_due();
+        if !may_block {
+            // Interrupt context. The events are drained and the endpoints are
+            // written down; `poll` does the rest.
+            return;
         }
+        self.drain_pending_port_changes();
+        self.drain_pending_hub_ports();
+        self.scan_hubs_if_due();
         // Recover any HID endpoint that stalled during the drain above.
         self.drain_pending_ep_resets();
     }
@@ -6167,8 +6224,8 @@ impl XhciInner {
     /// Reset Endpoint / Set TR Dequeue commands (which spin on the event ring)
     /// don't recurse into the drain loop.
     fn drain_pending_ep_resets(&mut self) {
-        let resets: Vec<(u8, u8, bool)> = core::mem::take(&mut self.pending_ep_resets);
-        for (slot, dci, stalled) in resets {
+        let resets: Vec<(u8, u8, bool, u8)> = core::mem::take(&mut self.pending_ep_resets);
+        for (slot, dci, stalled, tries) in resets {
             // A STALL is the device's halt, not just the host's: clear it on
             // the device first, exactly as `usb_clear_halt()` does, or the
             // endpoint stalls again on the next transaction and we loop here
@@ -6184,6 +6241,26 @@ impl XhciInner {
             // TRB (already skipped via advance_dequeue), then re-arm one TRB and
             // ring the doorbell so interrupt transfers resume.
             if self.reset_endpoint_and_dequeue(slot, dci).is_err() {
+                // NOT recovered: the endpoint is still Halted in hardware, the
+                // doorbell below would do nothing, and a halted endpoint does
+                // not interrupt -- so nothing would ever bring us back here.
+                // It goes back on the list for the next poll tick instead of
+                // being dropped, which is what left an endpoint mute for good.
+                let next = tries.saturating_add(1);
+                if next < EP_RESET_MAX_TRIES {
+                    self.pending_ep_resets.push((slot, dci, stalled, next));
+                    warn!(
+                        "[xhci] slot={} dci={} not recovered (try {} of {}); it stays on the \
+                         list for the next poll",
+                        slot, dci, next, EP_RESET_MAX_TRIES
+                    );
+                } else {
+                    error!(
+                        "[xhci] slot={} dci={} stays HALTED after {} tries; this endpoint is \
+                         dead until the device is unplugged",
+                        slot, dci, EP_RESET_MAX_TRIES
+                    );
+                }
                 continue;
             }
             // The replacement TRBs went onto the ring as each failure was
@@ -7110,8 +7187,13 @@ pub fn poll() {
                 info!("[xhci] deferred boot enumeration starting");
                 xi.enumerate_root_hid();
             }
-            xi.mmio.ack_host_interrupt();
-            let sts = xi.mmio.read_op(4);
+            // READ first, acknowledge after. `ack_host_interrupt` writes to
+            // USBSTS and to IMAN, and until this order was fixed it did so
+            // before anybody had asked whether the controller was still
+            // answering -- two MMIO writes to a device in D3 or off the bus.
+            // It reads USBSTS itself now and says so.
+            let alive = xi.mmio.ack_host_interrupt();
+            let sts = if alive { xi.mmio.read_op(4) } else { u32::MAX };
             // `0xffffffff` is not a valid USBSTS (its high bits are reserved-0):
             // an all-ones read means the controller stopped responding to MMIO,
             // i.e. it powered down (D3) or fell off the bus — typical of an
@@ -7187,6 +7269,13 @@ impl XhciUsbHid {
         }
         fence(Ordering::Acquire);
         let usbsts = unsafe { read_volatile((op + 0x04) as *const u32) };
+        // Same guard as `XhciMmio::ack_host_interrupt`, and it has to be here
+        // too: this path exists precisely for the case where the mutex is
+        // busy, so it is the one that runs when something else is already
+        // struggling with a controller that may have gone away.
+        if usbsts == u32::MAX {
+            return;
+        }
         if (usbsts & 0x08) != 0 {
             fence(Ordering::Release);
             unsafe { write_volatile((op + 0x04) as *mut u32, 0x08) };
@@ -7194,6 +7283,9 @@ impl XhciUsbHid {
         }
         fence(Ordering::Acquire);
         let iman = unsafe { read_volatile((rt + 0x20) as *const u32) };
+        if iman == u32::MAX {
+            return;
+        }
         fence(Ordering::Release);
         unsafe { write_volatile((rt + 0x20) as *mut u32, (iman & 0x02) | 0x01) };
         fence(Ordering::Release);
@@ -7314,7 +7406,18 @@ impl Scheme for XhciUsbHid {
             return;
         };
         if let Some(ref mut xi) = *g {
-            xi.mmio.ack_host_interrupt();
+            if !xi.mmio.ack_host_interrupt() {
+                // The controller is not answering MMIO. Latch it dead rather
+                // than drain an event ring it is no longer writing, and stop
+                // `poll` from touching it again.
+                if !self.halted.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        "[xhci] MSI {} con el controlador sin responder a MMIO; se detiene",
+                        vector
+                    );
+                }
+                return;
+            }
             // No enumeration from interrupt context -- see `process_irq_events`.
             xi.process_irq_events(Some(&self.listener), false);
             self.refresh_role_flags(xi);

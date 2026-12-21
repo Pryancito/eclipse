@@ -214,7 +214,11 @@ fn un_stall_en_el_endpoint_lo_recupera_y_sigue_entregando() {
     let (lis, seen) = listener();
 
     hw.fail_in(1, dci, CC_STALL);
+    // La pasada de interrupción lo APUNTA (ver el test de abajo) y la de
+    // sondeo lo rescata: el rescate manda transferencias de control y espera
+    // comandos, y eso no puede pasar con las interrupciones apagadas.
     x.process_irq_events(Some(&lis), false);
+    x.drain_pending_ep_resets();
 
     let reqs = hw.requests(1);
     assert!(
@@ -240,6 +244,131 @@ fn un_stall_en_el_endpoint_lo_recupera_y_sigue_entregando() {
         motions(&seen),
         alloc::vec![(REL_X, 3)],
         "el endpoint no ha vuelto a entregar tras el rescate"
+    );
+}
+
+// ——— La recuperación no se hace dentro de una interrupción (XHCI-003) ———
+
+/// Lo que el contexto de interrupción puede hacer con un endpoint parado es
+/// **apuntarlo**, y nada más.
+///
+/// `drain_pending_ep_resets` manda un CLEAR_FEATURE(ENDPOINT_HALT) por EP0, un
+/// Reset Endpoint y un Set TR Dequeue Pointer, y cada uno gira sobre el anillo
+/// de eventos hasta que termina o se le acaba el plazo —plazos que llegan a
+/// segundos. Una sola interrupción de USB podía por tanto quedarse segundos
+/// dentro del manejador: la máquina congelada, los ticks del timer tarde, y el
+/// ratón «volviendo» con un parón.
+#[test]
+fn el_contexto_de_interrupcion_apunta_el_endpoint_pero_no_lo_rescata() {
+    let _abs = AbsPointerTurn::new();
+    let (hw, mut x) = with_mouse();
+    let dci = x.hids[0].ep_dci;
+    let (lis, _seen) = listener();
+    let antes = hw.requests(1).len();
+
+    hw.fail_in(1, dci, CC_STALL);
+    x.process_irq_events(Some(&lis), false);
+
+    assert_eq!(
+        x.pending_ep_resets,
+        alloc::vec![(x.hids[0].slot_id, dci, true, 0)],
+        "la interrupción no ha apuntado el endpoint parado"
+    );
+    assert_eq!(
+        hw.requests(1).len(),
+        antes,
+        "se ha mandado una transferencia de control dentro de la interrupción: {:?}",
+        hw.requests(1)
+    );
+    assert!(
+        !hw.commands().iter().any(|c| c.ty == 14),
+        "se ha mandado un Reset Endpoint dentro de la interrupción"
+    );
+}
+
+/// Y la pasada de sondeo —la que sí puede bloquear— lo recoge de la lista y lo
+/// rescata. Diferirlo no pierde nada porque la lista sobrevive entre llamadas.
+#[test]
+fn el_sondeo_recoge_de_la_lista_lo_que_la_interrupcion_apunto() {
+    let _abs = AbsPointerTurn::new();
+    let (hw, mut x) = with_mouse();
+    let dci = x.hids[0].ep_dci;
+    let (lis, _seen) = listener();
+
+    hw.fail_in(1, dci, CC_STALL);
+    x.process_irq_events(Some(&lis), false);
+    assert!(!x.pending_ep_resets.is_empty(), "no se apuntó nada");
+
+    // La misma función, con `may_block`: es lo que hace `poll()`.
+    x.process_irq_events(Some(&lis), true);
+
+    assert!(
+        hw.commands().iter().any(|c| c.ty == 14),
+        "el sondeo no ha reseteado el endpoint"
+    );
+    assert!(
+        x.pending_ep_resets.is_empty(),
+        "el apunte sigue en la lista tras el rescate: {:?}",
+        x.pending_ep_resets
+    );
+}
+
+// ——— Un rescate que falla no se da por bueno (XHCI-005) ———
+
+/// Un Reset Endpoint que el controlador RECHAZA deja el endpoint parado en
+/// hardware, donde el timbre no hace nada (xHCI 1.2 §4.8.3) y donde no
+/// interrumpe: mudo para siempre y sin un solo error. Antes el fallo se
+/// registraba, la función devolvía `Ok(())`, y quien llamaba tocaba el timbre
+/// y decía en el log que el endpoint se había recuperado.
+#[test]
+fn un_reset_endpoint_rechazado_no_cuenta_como_recuperado() {
+    let _abs = AbsPointerTurn::new();
+    let (hw, mut x) = with_mouse();
+    let dci = x.hids[0].ep_dci;
+    let slot = x.hids[0].slot_id;
+    let (lis, _seen) = listener();
+
+    hw.fail_in(1, dci, CC_STALL);
+    x.process_irq_events(Some(&lis), false);
+    // El controlador contesta todo comando con Context State Error.
+    hw.answer_commands_with(19);
+    let timbres = hw.doorbells().len();
+
+    x.drain_pending_ep_resets();
+
+    assert_eq!(
+        x.pending_ep_resets,
+        alloc::vec![(slot, dci, true, 1)],
+        "el endpoint no ha vuelto a la lista para el siguiente sondeo"
+    );
+    assert!(
+        !hw.doorbells()[timbres..].contains(&(slot, dci)),
+        "se ha tocado el timbre de un endpoint que sigue parado: {:?}",
+        &hw.doorbells()[timbres..]
+    );
+}
+
+/// Pero no se reintenta para siempre: a las [`EP_RESET_MAX_TRIES`] se deja de
+/// insistir, porque un reintento sin tope es un bucle caliente en cada tick.
+#[test]
+fn un_endpoint_que_no_vuelve_se_deja_de_reintentar() {
+    let _abs = AbsPointerTurn::new();
+    let (hw, mut x) = with_mouse();
+    let dci = x.hids[0].ep_dci;
+    let (lis, _seen) = listener();
+
+    hw.fail_in(1, dci, CC_STALL);
+    x.process_irq_events(Some(&lis), false);
+    hw.answer_commands_with(19);
+
+    for _ in 0..EP_RESET_MAX_TRIES {
+        x.drain_pending_ep_resets();
+    }
+
+    assert!(
+        x.pending_ep_resets.is_empty(),
+        "se sigue reintentando pasado el tope: {:?}",
+        x.pending_ep_resets
     );
 }
 
@@ -429,5 +558,83 @@ fn un_informe_vacio_no_suelta_las_teclas_pulsadas() {
         teclas,
         Vec::new(),
         "la tecla se ha vuelto a pulsar: la vacía la había soltado"
+    );
+}
+
+/// Y cuando el que falla es **solo** el Reset Endpoint, el Set TR Dequeue
+/// Pointer ni se intenta.
+///
+/// No es cosmético: Set TR Dequeue Pointer contesta Context State Error sobre
+/// un endpoint que no está en Halted ni en Stopped (xHCI 1.2 §4.6.10), así que
+/// mandarlo detrás de un Reset Endpoint que no cuajó solo añade un segundo
+/// fallo al log —y, sobre todo, el endpoint no se da por recuperado.
+#[test]
+fn si_el_reset_endpoint_falla_no_se_manda_el_set_tr_dequeue() {
+    let _abs = AbsPointerTurn::new();
+    let (hw, mut x) = with_mouse();
+    let dci = x.hids[0].ep_dci;
+    let slot = x.hids[0].slot_id;
+    let (lis, _seen) = listener();
+
+    hw.fail_in(1, dci, CC_STALL);
+    x.process_irq_events(Some(&lis), false);
+    // Reset Endpoint (tipo 14) rechazado; todo lo demás, incluido el Set TR
+    // Dequeue Pointer (tipo 16), se contestaría bien.
+    hw.answer_command_type_with(14, 19);
+    let vistos = hw.commands().len();
+
+    x.drain_pending_ep_resets();
+
+    let despues = &hw.commands()[vistos..];
+    assert!(
+        despues.iter().any(|c| c.ty == 14),
+        "no se ha intentado el Reset Endpoint: {:?}",
+        despues
+    );
+    assert!(
+        !despues.iter().any(|c| c.ty == 16),
+        "se ha mandado un Set TR Dequeue Pointer detrás de un Reset Endpoint \
+         rechazado: {:?}",
+        despues
+    );
+    assert_eq!(
+        x.pending_ep_resets,
+        alloc::vec![(slot, dci, true, 1)],
+        "el endpoint no ha vuelto a la lista"
+    );
+}
+
+/// Y al revés: un Reset Endpoint que sí cuaja y un Set TR Dequeue Pointer que
+/// no, tampoco es una recuperación. El anillo que el controlador cree que está
+/// leyendo no es el que tenemos, así que tocarle el timbre le dice que siga por
+/// donde no hay nada.
+#[test]
+fn un_set_tr_dequeue_rechazado_tampoco_cuenta_como_recuperado() {
+    let _abs = AbsPointerTurn::new();
+    let (hw, mut x) = with_mouse();
+    let dci = x.hids[0].ep_dci;
+    let slot = x.hids[0].slot_id;
+    let (lis, _seen) = listener();
+
+    hw.fail_in(1, dci, CC_STALL);
+    x.process_irq_events(Some(&lis), false);
+    hw.answer_command_type_with(16, 19);
+    let timbres = hw.doorbells().len();
+
+    x.drain_pending_ep_resets();
+
+    assert!(
+        hw.commands().iter().any(|c| c.ty == 16),
+        "no se ha intentado el Set TR Dequeue Pointer"
+    );
+    assert!(
+        !hw.doorbells()[timbres..].contains(&(slot, dci)),
+        "se ha tocado el timbre con el anillo desincronizado: {:?}",
+        &hw.doorbells()[timbres..]
+    );
+    assert_eq!(
+        x.pending_ep_resets,
+        alloc::vec![(slot, dci, true, 1)],
+        "el endpoint no ha vuelto a la lista"
     );
 }
