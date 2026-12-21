@@ -1200,6 +1200,18 @@ pub struct Changes {
     pub gone: Vec<usize>,
 }
 
+/// What went with a device [`Xhci::forget`] let go of.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    /// The HIDs that went, by the index [`Found`] gives.
+    pub hids: Vec<usize>,
+    /// The disks that went whose memory the controller may still reach:
+    /// its slot was not disabled, so the controller still holds its
+    /// contexts and its transfer rings, and what those name is still its
+    /// own. See [`Xhci::disk_quarantined`].
+    pub quarantined: Vec<usize>,
+}
+
 /// Why a hub's port was not looked at to the end: a request to the hub
 /// itself failed, or what is on the port could not be driven.
 #[derive(Debug, PartialEq, Eq)]
@@ -1271,6 +1283,9 @@ pub struct Xhci {
     fresh_hubs: Vec<(usize, Duration)>,
     /// Whether its interrupter interrupts.
     interrupts: bool,
+    /// The disks of [`Forgotten::quarantined`], which stay here for the
+    /// life of the process: a disk's index is never handed out twice.
+    quarantined: Vec<usize>,
 }
 
 // SAFETY: the pointers are to the BAR and the DMA block, this process's for
@@ -1445,6 +1460,7 @@ impl Xhci {
             fresh_disks: Vec::new(),
             fresh_hubs: Vec::new(),
             interrupts,
+            quarantined: Vec::new(),
         };
         for p in 1..=ports {
             let sc = x.portsc(p);
@@ -2591,16 +2607,30 @@ impl Xhci {
         Ok((scsi_text(&b[8..16]), scsi_text(&b[16..32])))
     }
 
-    /// Disk `k` could not be brought up: it goes, and its device with it
-    /// when the disk was all this driver drove of it, as one that has
-    /// nothing this driver drives.
-    pub fn disk_failed(&mut self, k: usize) {
-        let Some(slot) = self.disks.get_mut(k).and_then(|d| d.take()).map(|d| d.slot) else {
-            return;
+    /// Disk `k` could not be brought up or could not be published: it
+    /// goes, and its device with it when the disk was all this driver
+    /// drove of it, as one that has nothing this driver drives.
+    ///
+    /// `true` when the controller may still reach the memory handed to the
+    /// disk ([`Xhci::disk_quarantined`]): nobody may give those pages back.
+    pub fn disk_failed(&mut self, k: usize) -> bool {
+        let Some(slot) = self.disks.get(k).and_then(|d| d.as_ref()).map(|d| d.slot) else {
+            return self.disk_quarantined(k);
         };
-        if !self.hids.iter().flatten().any(|h| h.slot == slot) {
-            self.forget(slot);
+        if self.hids.iter().flatten().any(|h| h.slot == slot) {
+            // The device stays, because a keyboard or a pointer of it is
+            // still driven: the controller keeps the slot on purpose, and
+            // with it the disk's two bulk endpoint contexts and the rings
+            // they name. Nothing here has stopped those endpoints, so the
+            // disk's memory is still the controller's to reach.
+            self.disks[k] = None;
+            self.quarantined.push(k);
+            println!(
+                "udrv-xhci: disk {k} is quarantined: its device stays, and its endpoints were not stopped"
+            );
+            return true;
         }
+        !self.forget(slot).quarantined.is_empty()
     }
 
     /// Disks added since this was last asked.
@@ -2661,16 +2691,25 @@ impl Xhci {
             .collect();
         let mut gone = Vec::new();
         for slot in roots {
-            gone.extend(self.forget(slot));
+            gone.extend(self.forget(slot).hids);
         }
         gone
     }
 
+    /// Whether the controller may still reach the memory that was handed
+    /// to disk `k`: its device went while the controller held on to its
+    /// slot, so nothing proves it has stopped reading and writing the
+    /// disk's buffers. Nobody may unpin or unmap them after this answers
+    /// `true`; they stay this process's until it dies, when the kernel
+    /// resets the controller and takes them back itself.
+    pub fn disk_quarantined(&self, k: usize) -> bool {
+        self.quarantined.contains(&k)
+    }
+
     /// Device `slot` is gone, and whatever is behind it if it is a hub: its
-    /// slot is disabled, and its HIDs, disks and hubs go. The HIDs that
-    /// went.
-    fn forget(&mut self, slot: u8) -> Vec<usize> {
-        let mut gone = Vec::new();
+    /// slot is disabled, and its HIDs, disks and hubs go.
+    fn forget(&mut self, slot: u8) -> Forgotten {
+        let mut gone = Forgotten::default();
         let children: Vec<u8> = self
             .devices
             .iter()
@@ -2678,7 +2717,9 @@ impl Xhci {
             .map(|d| d.slot)
             .collect();
         for child in children {
-            gone.extend(self.forget(child));
+            let from_child = self.forget(child);
+            gone.hids.extend(from_child.hids);
+            gone.quarantined.extend(from_child.quarantined);
         }
         let disabled = matches!(
             self.command(
@@ -2706,9 +2747,20 @@ impl Xhci {
             println!("udrv-xhci: slot {slot} was not disabled: its memory is left to it");
         }
         self.devices.retain(|d| d.slot != slot);
-        for d in self.disks.iter_mut() {
-            if d.as_ref().is_some_and(|d| d.slot == slot) {
-                *d = None;
+        for k in 0..self.disks.len() {
+            if !self.disks[k].as_ref().is_some_and(|d| d.slot == slot) {
+                continue;
+            }
+            self.disks[k] = None;
+            if !disabled {
+                // Its window is the controller's for as long as the
+                // controller holds the slot that names it: the thread
+                // serving it must not give those pages back.
+                println!(
+                    "udrv-xhci: disk {k} of slot {slot} is quarantined: its memory is left to the controller"
+                );
+                gone.quarantined.push(k);
+                self.quarantined.push(k);
             }
         }
         for h in self.hubs.iter_mut() {
@@ -2719,7 +2771,7 @@ impl Xhci {
         for (i, h) in self.hids.iter_mut().enumerate() {
             if h.as_ref().is_some_and(|h| h.slot == slot) {
                 *h = None;
-                gone.push(i);
+                gone.hids.push(i);
             }
         }
         gone
@@ -2940,7 +2992,7 @@ impl Xhci {
             if connected && !came {
                 return Ok(out);
             }
-            out.gone.extend(self.forget(c));
+            out.gone.extend(self.forget(c).hids);
         }
         if !connected {
             self.hub_tries(h, p, Some(0));

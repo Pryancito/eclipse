@@ -821,6 +821,19 @@ fn serve_ready_disk(
     // (`Xhci::disk_io` returns with none on its rings).
     let (ptr, len, pmt) = (dma.ptr as usize, dma.len, dma.pmt);
     let release = move || {
+        // A disk whose device went while the controller kept its slot is
+        // quarantined: the controller still holds the contexts and the
+        // rings that name these pages, so nothing proves it has stopped
+        // reading and writing them. They stay pinned and mapped until this
+        // process dies, when the kernel resets the controller and takes
+        // them back itself.
+        if lock(&shared.xhci).disk_quarantined(k) {
+            println!(
+                "{NAME}: a disk's window of {} KiB is left to the controller: it was never disabled",
+                len / 1024
+            );
+            return;
+        }
         if let Err(e) = Dma::release(ptr as *mut u8, len, pmt) {
             println!("{NAME}: a disk's window: {e}");
         }
@@ -861,6 +874,9 @@ fn serve_ready_disk(
         )
     } {
         println!("{NAME}: disk on port {port}: block_serve: {e}");
+        // The kernel refused the call, so it took neither handle.
+        zx::close(window);
+        zx::close(kernels);
         release();
         return;
     }

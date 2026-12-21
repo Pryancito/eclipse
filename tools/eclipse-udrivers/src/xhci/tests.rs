@@ -349,6 +349,7 @@ fn fake(dma_len: usize) -> Fake {
         fresh_disks: Vec::new(),
         fresh_hubs: Vec::new(),
         interrupts: false,
+        quarantined: Vec::new(),
     };
     Fake {
         x,
@@ -416,6 +417,36 @@ impl Fake {
             mps0: 64,
             dma,
         });
+    }
+
+    /// A disk of device `slot`, as enumeration leaves it: its index.
+    fn disk(&mut self, slot: u8) -> usize {
+        let bulk_in = BulkEndpoint {
+            dci: 3,
+            ring: Ring::new(&mut self.x.mem, RING_LEN).unwrap(),
+        };
+        let bulk_out = BulkEndpoint {
+            dci: 4,
+            ring: Ring::new(&mut self.x.mem, RING_LEN).unwrap(),
+        };
+        let cbw = self.x.mem.take(64, 64).unwrap();
+        let csw = self.x.mem.take(64, 64).unwrap();
+        self.x.disks.push(Some(Disk {
+            port: 1,
+            path: "1".into(),
+            unit: 1,
+            slot,
+            iface: 0,
+            name: "a disk".into(),
+            sectors: 8,
+            command_max: 4096,
+            bulk_in,
+            bulk_out,
+            tag: 0,
+            cbw,
+            csw,
+        }));
+        self.x.disks.len() - 1
     }
 
     fn dcbaa(&self, slot: u8) -> u64 {
@@ -1065,4 +1096,108 @@ fn a_reset_endpoint_the_controller_refused_leaves_it_halted() {
     // nobody ever asked again: mute for good.
     assert_eq!(reset_endpoint_took(CC_STALL), Err(CC_STALL));
     assert_eq!(reset_endpoint_took(11), Err(11));
+}
+
+#[test]
+fn a_disk_whose_slot_was_disabled_is_not_quarantined() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 2);
+    let gone = f.x.forget(2);
+    assert_eq!(gone.quarantined, Vec::<usize>::new());
+    assert!(f.x.disks[k].is_none(), "the disk went all the same");
+    assert!(!f.x.disk_quarantined(k), "its window may go back");
+}
+
+#[test]
+fn a_disk_whose_slot_stayed_is_quarantined() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    // Disable Slot refused with a Context State Error: the controller may
+    // still hold the slot, its endpoint contexts and the rings they name.
+    let at = f.next_command();
+    f.answer(at, 19, 2);
+    let gone = f.x.forget(2);
+    assert_eq!(gone.quarantined, vec![k]);
+    assert!(f.x.disks[k].is_none());
+    assert!(
+        f.x.disk_quarantined(k),
+        "its window must not be unpinned or unmapped"
+    );
+}
+
+#[test]
+fn every_disk_of_a_slot_that_stayed_is_quarantined() {
+    let mut f = fake(512 * 1024);
+    f.device(2);
+    let a = f.disk(2);
+    let b = f.disk(2);
+    let at = f.next_command();
+    f.answer(at, 19, 2);
+    assert_eq!(f.x.forget(2).quarantined, vec![a, b]);
+    assert!(f.x.disk_quarantined(a) && f.x.disk_quarantined(b));
+}
+
+#[test]
+fn a_disk_behind_a_hub_whose_slot_stayed_is_quarantined() {
+    let mut f = fake(512 * 1024);
+    f.device(2);
+    f.device(3);
+    f.x.devices[1].parent = Some((2, 1));
+    let k = f.disk(3);
+    // The child's Disable Slot is refused, the hub's taken.
+    let at = f.next_command();
+    f.answer(at, 19, 3);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 2);
+    assert_eq!(
+        f.x.forget(2).quarantined,
+        vec![k],
+        "what the child left comes up through the hub"
+    );
+    assert!(f.x.disk_quarantined(k));
+}
+
+#[test]
+fn a_disk_that_failed_on_a_device_that_stays_is_quarantined() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    f.keyboard(2, 3);
+    // No Disable Slot is sent at all: the device stays for its keyboard,
+    // so nothing stopped the disk's two bulk endpoints.
+    let at = f.next_command();
+    assert!(f.x.disk_failed(k), "quarantined");
+    assert_eq!(f.next_command(), at, "no command was sent");
+    assert!(f.x.disk_quarantined(k));
+    assert!(f.x.hids[0].is_some(), "the keyboard is driven on");
+}
+
+#[test]
+fn a_disk_that_failed_on_a_device_of_its_own_takes_the_slot_with_it() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 2);
+    assert!(!f.x.disk_failed(k), "the slot went: nothing to quarantine");
+    assert!(f.x.devices.is_empty());
+    assert!(!f.x.disk_quarantined(k));
+}
+
+#[test]
+fn a_disk_that_failed_twice_answers_what_it_answered() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    let at = f.next_command();
+    f.answer(at, 19, 2);
+    assert!(f.x.disk_failed(k));
+    // Asked again with the disk already gone: still quarantined, and
+    // nothing is pushed onto the list a second time.
+    assert!(f.x.disk_failed(k));
+    assert_eq!(f.x.quarantined, vec![k]);
 }
