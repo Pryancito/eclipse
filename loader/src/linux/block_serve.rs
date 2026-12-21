@@ -1644,7 +1644,7 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     kernel_hal::thread::spawn(async move {
         let wire: Arc<dyn KernelObject> = fifo;
         let mut closed = core::pin::pin!(wire.wait_signal(Signal::PEER_CLOSED));
-        loop {
+        let hung = loop {
             let mut tick = core::pin::pin!(kernel_hal::thread::sleep_until(
                 kernel_hal::timer::timer_now() + WATCH_EVERY
             ));
@@ -1658,16 +1658,23 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
                 }
             })
             .await;
-            if gone || link.watch(now_ms()) {
-                break;
+            if gone {
+                break false;
+            }
+            if link.watch(now_ms()) {
+                // The driver is being killed for not answering: a driver
+                // problem, so the disk waits for the next one.
+                break true;
             }
             link.wake_sleepers();
-        }
+        };
         disk.undrive(&link);
         drop(link);
         // The driver still running is what tells a disk pulled out from a
-        // driver that died: only the second is worth waiting for.
-        let disk_went = server.upgrade().is_some_and(|proc| !proc.has_exited());
+        // driver that died: only the second is worth waiting for. A driver
+        // the kernel is killing as hung has not died yet, so it is asked
+        // about separately: `hung` is this watch's own doing.
+        let disk_went = !hung && server.upgrade().is_some_and(|proc| !proc.has_exited());
         let grace = grace_for(disk_went);
         if device.is_some() && !grace.is_zero() {
             warn!("served disk: the driver is gone; waiting for the next");

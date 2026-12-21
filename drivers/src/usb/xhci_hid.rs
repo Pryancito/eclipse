@@ -106,6 +106,13 @@ fn portsc_writeback(sc: u32, set: u32) -> u32 {
 /// Reintentos consecutivos de enumeracion por puerto antes de rendirse hasta
 /// el siguiente CSC.
 const PORT_ENUM_MAX_RETRIES: u8 = 3;
+/// Veces que se intenta sacar un endpoint de Halted antes de darlo por muerto.
+///
+/// Un reintento sin tope es un bucle caliente en cada tick de sondeo; cero
+/// reintentos es un endpoint mudo para siempre, que es lo que habia. Cuatro es
+/// lo que usa `PORT_INIT_TRIES` del driver de userspace para la misma clase de
+/// reintento.
+const EP_RESET_MAX_TRIES: u8 = 4;
 const XHCI_MAX_XECP_TRAVERSAL: usize = 256;
 const XHCI_WAIT_SPIN_FACTOR: u64 = 50_000;
 
@@ -248,143 +255,6 @@ pub fn pci_finish_msi_registrations() -> DeviceResult<()> {
     Ok(())
 }
 
-unsafe fn dma_alloc_pages(pages: usize) -> DeviceResult<(usize, usize)> {
-    let p = crate::bus::drivers_dma_alloc(pages);
-    if p == 0 {
-        return Err(DeviceError::DmaError);
-    }
-    Ok((phys_to_virt(p), p))
-}
-
-struct DmaBuf {
-    virt: usize,
-    phys: usize,
-    len: usize,
-}
-
-impl DmaBuf {
-    fn new(len: usize, align: usize) -> DeviceResult<Self> {
-        let pages = len.div_ceil(PAGE_SIZE);
-        let ap = align.div_ceil(PAGE_SIZE);
-        let pages = pages.max(ap);
-        let (virt, phys) = unsafe { dma_alloc_pages(pages)? };
-        unsafe {
-            core::ptr::write_bytes(virt as *mut u8, 0, pages * PAGE_SIZE);
-        }
-        Ok(Self {
-            virt,
-            phys,
-            len: pages * PAGE_SIZE,
-        })
-    }
-
-    fn write_u32(&self, off: usize, v: u32) {
-        unsafe {
-            ((self.virt + off) as *mut u32).write_volatile(v);
-        }
-    }
-
-    fn read_u32(&self, off: usize) -> u32 {
-        unsafe { ((self.virt + off) as *const u32).read_volatile() }
-    }
-
-    fn read_u64(&self, off: usize) -> u64 {
-        let lo = self.read_u32(off) as u64;
-        let hi = self.read_u32(off + 4) as u64;
-        lo | (hi << 32)
-    }
-
-    fn write_u64(&self, off: usize, v: u64) {
-        self.write_u32(off, v as u32);
-        self.write_u32(off + 4, (v >> 32) as u32);
-    }
-
-    fn read_into(&self, off: usize, dst: &mut [u8]) {
-        let n = dst.len().min(self.len.saturating_sub(off));
-        if n == 0 {
-            return;
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping((self.virt + off) as *const u8, dst.as_mut_ptr(), n);
-        }
-    }
-
-    /// Pareja de `read_into`: mete `src` en el bufer y devuelve cuantos bytes
-    /// entraron de verdad.
-    ///
-    /// Devuelve la cuenta en vez de `()` a proposito. Si el bufer se queda
-    /// corto, una escritura que no se enterase mandaria al disco un CBW que
-    /// dice «un sector» con medio sector de datos viejos detras, y el disco lo
-    /// escribiria sin protestar. Quien llama compara y aborta.
-    #[must_use]
-    fn write_from(&self, off: usize, src: &[u8]) -> usize {
-        let n = src.len().min(self.len.saturating_sub(off));
-        if n == 0 {
-            return 0;
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), (self.virt + off) as *mut u8, n);
-        }
-        n
-    }
-
-    fn sub_phys(&self, off: usize) -> u64 {
-        (self.phys + off) as u64
-    }
-
-    /// Give up ownership without freeing.
-    ///
-    /// Used on every error path where a command or a control transfer did not
-    /// complete: the controller may still be mid-DMA into this buffer, and
-    /// handing those pages back to the kernel allocator would let it scribble
-    /// over whatever is allocated there next. Leaking a few pages beats a
-    /// corruption that surfaces somewhere else entirely.
-    fn leak(self) {
-        core::mem::forget(self);
-    }
-
-    fn flush(&self, off: usize, len: usize) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let mut addr = self.virt + off;
-            let end = addr + len;
-            while addr < end {
-                unsafe {
-                    _mm_clflush(addr as *const u8);
-                }
-                addr += 64;
-            }
-            unsafe {
-                _mm_mfence();
-            }
-        }
-        let _ = (off, len);
-    }
-}
-
-impl Drop for DmaBuf {
-    /// Return the pages to the kernel.
-    ///
-    /// Until this existed the driver never freed a single DMA page: every
-    /// enumeration attempt leaked its input contexts and descriptor buffers
-    /// (a dozen pages a go, and a failed port is retried), and unplugging a
-    /// device leaked its whole device context, its transfer rings and its
-    /// report buffers. Plugging a mouse in and out was a slow memory leak with
-    /// no ceiling.
-    ///
-    /// Everything the controller can still be looking at is handed away with
-    /// [`DmaBuf::leak`] instead, so reaching here means the hardware is done
-    /// with these pages.
-    fn drop(&mut self) {
-        if self.phys == 0 || self.len == 0 {
-            return;
-        }
-        unsafe {
-            crate::bus::dma_dealloc(self.phys, self.len / PAGE_SIZE);
-        }
-    }
-}
-
 pub struct XhciMmio {
     cap_base: usize,
     cap_len: u64,
@@ -393,6 +263,10 @@ pub struct XhciMmio {
     db_base: usize,
     bar_size: usize,
 }
+
+/// La memoria DMA del controlador y su tope de direccion, en su propio fichero.
+mod dma;
+use dma::{xhci_dma32, xhci_dma_restrict, DmaBuf, XHCI_DMA32_LIMIT};
 
 /// La ventana de registros y el handoff del BIOS, en su propio fichero.
 mod mmio;
@@ -2138,7 +2012,9 @@ pub struct XhciInner {
     /// `(slot, dci, stalled)` for endpoints that errored during an event
     /// drain. `stalled` means the completion code was Stall Error, so the
     /// DEVICE also has to be told to clear its halt.
-    pending_ep_resets: Vec<(u8, u8, bool)>,
+    /// `(slot, dci, stalled, tries)`: endpoints that errored and have not
+    /// been recovered yet. See [`XhciInner::drain_pending_ep_resets`].
+    pending_ep_resets: Vec<(u8, u8, bool, u8)>,
     /// Todos los dispositivos enumerados, tengan driver o no.
     devs: Vec<UsbDev>,
     /// Unidades de almacenamiento masivo que respondieron.
@@ -2362,6 +2238,39 @@ fn config_interfaces(raw: &[u8]) -> (Vec<IfaceRecord>, u8) {
 /// `wMaxPacketSize` viene enmascarado a sus bits 10:0: los 12:11 son el campo
 /// de transacciones adicionales de alta velocidad y no pueden colarse en el
 /// Max Packet Size del contexto del endpoint.
+/// What a device's `bMaxPacketSize0` means in bytes, for a device at PORTSC
+/// speed code `speed`, or `None` when the byte says nothing this speed
+/// allows and the size EP0 was opened with has to stand.
+///
+/// **On SuperSpeed the byte is an exponent, not a count** (USB 3.2 §9.6.1):
+/// the only value a SuperSpeed device may report is 9, and it means 2^9 =
+/// 512 bytes. Read as a count, that 9 went into an Evaluate Context as a Max
+/// Packet Size of nine bytes -- over the 512 the context had been opened
+/// with correctly -- and every control transfer after it was being cut into
+/// nine-byte packets by a device sending 512. That is the enumeration of a
+/// USB 3.0 device failing at the configuration descriptor.
+///
+/// Below SuperSpeed the byte is a count, and USB 2.0 §9.6.1 allows exactly
+/// 8 for low speed, 64 for high speed, and 8, 16, 32 or 64 for full speed.
+/// Anything else is a device making something up, and a Max Packet Size the
+/// spec does not list is a Parameter Error on a strict controller.
+fn ep0_max_packet(speed: u8, raw: u8) -> Option<u32> {
+    match speed {
+        // Low speed: 8 bytes, and nothing else exists.
+        2 => (raw == 8).then_some(8),
+        // Full speed.
+        1 => matches!(raw, 8 | 16 | 32 | 64).then(|| raw as u32),
+        // High speed.
+        3 => (raw == 64).then_some(64),
+        // SuperSpeed and above: an exponent. 9 is the only legal one; a
+        // smaller one is still honoured as an exponent (it is what the field
+        // means at this speed) as long as it names at least one packet of 8
+        // bytes, which is the floor every speed shares.
+        4..=6 => (3..=9).contains(&raw).then(|| 1u32 << raw),
+        _ => None,
+    }
+}
+
 fn class_int_in_endpoint(raw: &[u8], class: u8) -> Option<(u8, u16, u8)> {
     let mut inside = false;
     for (dt, d) in config_descriptors(raw) {
@@ -3049,11 +2958,11 @@ impl XhciInner {
                     if let Some(e) = self
                         .pending_ep_resets
                         .iter_mut()
-                        .find(|(s, d, _)| *s == i as u8 && *d == dci)
+                        .find(|(s, d, _, _)| *s == i as u8 && *d == dci)
                     {
                         e.2 |= stalled;
                     } else {
-                        self.pending_ep_resets.push((i as u8, dci, stalled));
+                        self.pending_ep_resets.push((i as u8, dci, stalled, 0));
                     }
                 } else {
                     // Missed Service Error is the one a real xHCI actually
@@ -3256,6 +3165,21 @@ impl XhciInner {
         )
     }
 
+    /// Take `slot`'s endpoint `dci` out of Halted and point its TR dequeue at
+    /// where the ring really is: Reset Endpoint, then Set TR Dequeue Pointer
+    /// (xHCI 1.2 §4.6.8, §4.6.10).
+    ///
+    /// **Either both commands land or this is an error.** It used to log each
+    /// failure and return `Ok(())` regardless, and the caller then rang the
+    /// doorbell and said in the log that the endpoint had recovered. An
+    /// endpoint whose Reset Endpoint did not land is still Halted in hardware,
+    /// where the doorbell does nothing (§4.8.3) -- and a Halted endpoint does
+    /// not interrupt, so it goes mute with no error anywhere. That is the same
+    /// shape as the userspace driver's `unstall` bug, fixed in #3307.
+    ///
+    /// And Set TR Dequeue Pointer is not attempted at all when Reset Endpoint
+    /// failed: it answers Context State Error on an endpoint that is not in
+    /// Halted or Stopped, so it would only add a second failure to the log.
     fn reset_endpoint_and_dequeue(&mut self, slot: u8, dci: u8) -> DeviceResult<()> {
         info!(
             "[xhci] reset_endpoint_and_dequeue slot={} dci={}",
@@ -3264,7 +3188,12 @@ impl XhciInner {
         let p_reset = self.cmd.push(trb_reset_endpoint(slot, dci))?;
         self.mmio.ring_db(0, 0);
         if let Err(e) = self.wait_cmd_phys(p_reset) {
-            warn!("[xhci] reset endpoint command failed: {:?}", e);
+            warn!(
+                "[xhci] slot={} dci={} Reset Endpoint failed ({:?}); the endpoint stays \
+                 halted and is not re-armed",
+                slot, dci, e
+            );
+            return Err(e);
         }
 
         let ri = Self::ri(slot, dci);
@@ -3280,7 +3209,13 @@ impl XhciInner {
                 .push(trb_set_tr_dequeue_pointer(deq_phys, dcs, slot, dci))?;
             self.mmio.ring_db(0, 0);
             if let Err(e) = self.wait_cmd_phys(p_deq) {
-                warn!("[xhci] set tr dequeue pointer command failed: {:?}", e);
+                warn!(
+                    "[xhci] slot={} dci={} Set TR Dequeue Pointer failed ({:?}); the ring \
+                     head the controller believes in is not the one we have, so the \
+                     endpoint is not re-armed",
+                    slot, dci, e
+                );
+                return Err(e);
             }
         }
         Ok(())
@@ -4001,8 +3936,15 @@ impl XhciInner {
             port, vid, pid, raw_desc[4]
         );
 
-        let real_mps = raw_desc[7] as u32;
-        if real_mps != mps && real_mps >= 8 {
+        let said = ep0_max_packet(speed, raw_desc[7]);
+        if said.is_none() {
+            warn!(
+                "[xhci] slot={} speed={} bMaxPacketSize0={} is not a size this speed \
+                 allows; EP0 stays at {}",
+                slot, speed, raw_desc[7], mps
+            );
+        }
+        if let Some(real_mps) = said.filter(|m| *m != mps) {
             let ic_upd = DmaBuf::new(input_sz, 64)?;
             // Add EP0 (A1) only, like `xhci_check_maxpacket` in Linux: with A0
             // clear the Slot Context is not evaluated, so we cannot disturb
@@ -4482,11 +4424,11 @@ impl XhciInner {
                 if let Some(e) = self
                     .pending_ep_resets
                     .iter_mut()
-                    .find(|(sl, d, _)| *sl == slot && *d == dci)
+                    .find(|(sl, d, _, _)| *sl == slot && *d == dci)
                 {
                     e.2 |= stalled;
                 } else {
-                    self.pending_ep_resets.push((slot, dci, stalled));
+                    self.pending_ep_resets.push((slot, dci, stalled, 0));
                 }
             } else {
                 warn!(
@@ -6240,17 +6182,39 @@ impl XhciInner {
     /// port is queued in `pending_port_changes` either way; `poll()` picks it
     /// up on the next tick, which is where the deferred boot enumeration
     /// already runs.
-    fn process_irq_events(&mut self, lis: Option<&EventListener<InputEvent>>, may_enumerate: bool) {
+    /// Drain the event ring, and --only when this is not interrupt context--
+    /// do the blocking work the events asked for.
+    ///
+    /// `may_block` is false from `handle_irq` and true from `poll`. What it
+    /// gates is everything that waits on the hardware: enumerating a port,
+    /// walking a hub, and (this is the finding) **recovering a halted
+    /// endpoint**. `drain_pending_ep_resets` used to run either way, and it
+    /// sends a CLEAR_FEATURE(ENDPOINT_HALT) over EP0, a Reset Endpoint and a
+    /// Set TR Dequeue Pointer, each one spinning on the event ring until it
+    /// completes or its deadline runs out -- and those deadlines reach
+    /// seconds. One USB interrupt could therefore hold a CPU with interrupts
+    /// off for seconds, which is a frozen machine, late timer ticks, and
+    /// exactly the "the mouse comes back and everything hangs for a moment"
+    /// shape.
+    ///
+    /// Nothing is lost by deferring: `pending_ep_resets` keeps the endpoint
+    /// written down across calls and the next `poll` tick picks it up, which
+    /// is what the audit asks for ("el IRQ registra la recuperación, el
+    /// polling recupera el endpoint").
+    fn process_irq_events(&mut self, lis: Option<&EventListener<InputEvent>>, may_block: bool) {
         for _ in 0..512 {
             if self.pop_ev(lis).is_none() {
                 break;
             }
         }
-        if may_enumerate {
-            self.drain_pending_port_changes();
-            self.drain_pending_hub_ports();
-            self.scan_hubs_if_due();
+        if !may_block {
+            // Interrupt context. The events are drained and the endpoints are
+            // written down; `poll` does the rest.
+            return;
         }
+        self.drain_pending_port_changes();
+        self.drain_pending_hub_ports();
+        self.scan_hubs_if_due();
         // Recover any HID endpoint that stalled during the drain above.
         self.drain_pending_ep_resets();
     }
@@ -6260,8 +6224,8 @@ impl XhciInner {
     /// Reset Endpoint / Set TR Dequeue commands (which spin on the event ring)
     /// don't recurse into the drain loop.
     fn drain_pending_ep_resets(&mut self) {
-        let resets: Vec<(u8, u8, bool)> = core::mem::take(&mut self.pending_ep_resets);
-        for (slot, dci, stalled) in resets {
+        let resets: Vec<(u8, u8, bool, u8)> = core::mem::take(&mut self.pending_ep_resets);
+        for (slot, dci, stalled, tries) in resets {
             // A STALL is the device's halt, not just the host's: clear it on
             // the device first, exactly as `usb_clear_halt()` does, or the
             // endpoint stalls again on the next transaction and we loop here
@@ -6277,6 +6241,26 @@ impl XhciInner {
             // TRB (already skipped via advance_dequeue), then re-arm one TRB and
             // ring the doorbell so interrupt transfers resume.
             if self.reset_endpoint_and_dequeue(slot, dci).is_err() {
+                // NOT recovered: the endpoint is still Halted in hardware, the
+                // doorbell below would do nothing, and a halted endpoint does
+                // not interrupt -- so nothing would ever bring us back here.
+                // It goes back on the list for the next poll tick instead of
+                // being dropped, which is what left an endpoint mute for good.
+                let next = tries.saturating_add(1);
+                if next < EP_RESET_MAX_TRIES {
+                    self.pending_ep_resets.push((slot, dci, stalled, next));
+                    warn!(
+                        "[xhci] slot={} dci={} not recovered (try {} of {}); it stays on the \
+                         list for the next poll",
+                        slot, dci, next, EP_RESET_MAX_TRIES
+                    );
+                } else {
+                    error!(
+                        "[xhci] slot={} dci={} stays HALTED after {} tries; this endpoint is \
+                         dead until the device is unplugged",
+                        slot, dci, EP_RESET_MAX_TRIES
+                    );
+                }
                 continue;
             }
             // The replacement TRBs went onto the ring as each failure was
@@ -7203,8 +7187,13 @@ pub fn poll() {
                 info!("[xhci] deferred boot enumeration starting");
                 xi.enumerate_root_hid();
             }
-            xi.mmio.ack_host_interrupt();
-            let sts = xi.mmio.read_op(4);
+            // READ first, acknowledge after. `ack_host_interrupt` writes to
+            // USBSTS and to IMAN, and until this order was fixed it did so
+            // before anybody had asked whether the controller was still
+            // answering -- two MMIO writes to a device in D3 or off the bus.
+            // It reads USBSTS itself now and says so.
+            let alive = xi.mmio.ack_host_interrupt();
+            let sts = if alive { xi.mmio.read_op(4) } else { u32::MAX };
             // `0xffffffff` is not a valid USBSTS (its high bits are reserved-0):
             // an all-ones read means the controller stopped responding to MMIO,
             // i.e. it powered down (D3) or fell off the bus — typical of an
@@ -7280,6 +7269,13 @@ impl XhciUsbHid {
         }
         fence(Ordering::Acquire);
         let usbsts = unsafe { read_volatile((op + 0x04) as *const u32) };
+        // Same guard as `XhciMmio::ack_host_interrupt`, and it has to be here
+        // too: this path exists precisely for the case where the mutex is
+        // busy, so it is the one that runs when something else is already
+        // struggling with a controller that may have gone away.
+        if usbsts == u32::MAX {
+            return;
+        }
         if (usbsts & 0x08) != 0 {
             fence(Ordering::Release);
             unsafe { write_volatile((op + 0x04) as *mut u32, 0x08) };
@@ -7287,6 +7283,9 @@ impl XhciUsbHid {
         }
         fence(Ordering::Acquire);
         let iman = unsafe { read_volatile((rt + 0x20) as *const u32) };
+        if iman == u32::MAX {
+            return;
+        }
         fence(Ordering::Release);
         unsafe { write_volatile((rt + 0x20) as *mut u32, (iman & 0x02) | 0x01) };
         fence(Ordering::Release);
@@ -7298,8 +7297,19 @@ impl XhciUsbHid {
         bar_size: usize,
         msi_vector: usize,
     ) -> DeviceResult<Arc<Self>> {
-        let _ = dev;
         let mmio = XhciMmio::from_virt(mmio_vaddr, bar_size)?;
+        // Before the first allocation, not after: the DCBAA, the command ring,
+        // the event ring and the ERST are all taken inside `XhciInner::new`,
+        // and a controller with AC64 clear can reach none of them above 4 GiB.
+        let pci_id = (dev.id.vendor_id as u32) << 16 | dev.id.device_id as u32;
+        if xhci_dma32(mmio.read_cap(0x10), pci_id) {
+            warn!(
+                "[xhci] {:04x}:{:04x} reaches 32-bit addresses only; every DMA \
+                 structure is held at or below {:#x}",
+                dev.id.vendor_id, dev.id.device_id, XHCI_DMA32_LIMIT
+            );
+            xhci_dma_restrict(XHCI_DMA32_LIMIT);
+        }
         let hcsp = mmio.read_cap(4);
         let max_slots = (hcsp & 0xff) as u8;
         if max_slots == 0 {
@@ -7396,7 +7406,18 @@ impl Scheme for XhciUsbHid {
             return;
         };
         if let Some(ref mut xi) = *g {
-            xi.mmio.ack_host_interrupt();
+            if !xi.mmio.ack_host_interrupt() {
+                // The controller is not answering MMIO. Latch it dead rather
+                // than drain an event ring it is no longer writing, and stop
+                // `poll` from touching it again.
+                if !self.halted.swap(true, Ordering::Relaxed) {
+                    warn!(
+                        "[xhci] MSI {} con el controlador sin responder a MMIO; se detiene",
+                        vector
+                    );
+                }
+                return;
+            }
             // No enumeration from interrupt context -- see `process_irq_events`.
             xi.process_irq_events(Some(&self.listener), false);
             self.refresh_role_flags(xi);
@@ -7841,6 +7862,8 @@ impl PciDriver for XhciDriverPci {
     }
 }
 
+#[cfg(test)]
+mod dma_tests;
 #[cfg(test)]
 mod tests;
 
