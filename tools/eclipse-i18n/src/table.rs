@@ -216,6 +216,80 @@ strings! {
     net_state_dormant => { es: "en espera", en: "dormant" },
     net_state_down => { es: "sin conexión", en: "no link" },
     net_state_unknown => { es: "sin estado", en: "no state" },
+
+    // ── lunarburner: writing an image to a USB stick ─────────────────────
+    /// The window's title.
+    burner_title => { es: "GRABAR USB", en: "BURN USB" },
+    /// What it writes, beside the title. The same in both: file extensions.
+    burner_subtitle => { both: "ISO · IMG" },
+    /// The keys, in the head of the window.
+    burner_keys => {
+        es: "Tab mover · Espacio marcar · Intro grabar · Esc salir",
+        en: "Tab move · Space mark · Enter burn · Esc close",
+    },
+    /// The button that opens the file chooser.
+    burner_choose => { es: "Elegir…", en: "Choose…" },
+    /// What the field says while no image has been chosen.
+    burner_no_image => { es: "ninguna imagen elegida", en: "no image chosen" },
+    /// An image that is named but is not there (it was moved, or mistyped).
+    burner_image_missing => { es: "esa imagen no existe", en: "that image is not there" },
+    /// The section with the sticks that are plugged in.
+    burner_sticks => { es: "Pendrives", en: "USB sticks" },
+    /// Said when nothing is marked: the window has an image and a list, and
+    /// is waiting to be told where it goes.
+    burner_pick_sticks => {
+        es: "Marca el pendrive que se va a grabar",
+        en: "Mark the stick to write to",
+    },
+    /// Said when the image is bigger than the smallest marked stick.
+    burner_too_small => {
+        es: "La imagen no cabe en un pendrive marcado",
+        en: "The image does not fit on a marked stick",
+    },
+    /// Where the list says there is nothing to write to.
+    burner_none => {
+        es: "No hay ningún pendrive enchufado",
+        en: "No USB stick is plugged in",
+    },
+    /// Under that: how a disk says it is one.
+    burner_none_how => {
+        es: "ningún disco de /sys/block dice removable=1",
+        en: "no disk of /sys/block says removable=1",
+    },
+    /// Beside a stick that has something mounted: it is unmounted first.
+    burner_mounted => { es: "montado", en: "mounted" },
+    /// The button that looks at the list again.
+    burner_rescan => { es: "Actualizar", en: "Refresh" },
+    /// The button that starts writing, and the one that goes on from the
+    /// question.
+    burner_burn => { es: "Grabar", en: "Burn" },
+    /// The question before anything is written.
+    burner_confirm => {
+        es: "Se borrará todo lo que haya en:",
+        en: "Everything on these is lost:",
+    },
+    /// Its answers.
+    burner_confirm_yes => { es: "Sí, grabar", en: "Yes, burn" },
+    /// The phases of a disk, in its row.
+    burner_writing => { es: "Escribiendo", en: "Writing" },
+    burner_checking => { es: "Comprobando", en: "Checking" },
+    /// How a disk ends.
+    burner_ok => { es: "Grabado y comprobado", en: "Burnt and checked" },
+    burner_failed => { es: "Falló", en: "Failed" },
+    /// The button once it is done. While it writes, the one that stops it
+    /// is `file_btn_cancel`, the same word the rest of the desktop uses.
+    burner_close => { es: "Cerrar", en: "Close" },
+    /// Said once a stick is written: its partitions are the new ones.
+    burner_reread => {
+        es: "Tabla de particiones releída",
+        en: "Partition table read again",
+    },
+    /// And when that could not be done, which is why a stick may have to be
+    /// pulled out and put back before it can be mounted.
+    burner_reread_failed => {
+        es: "No se pudo releer la tabla: desenchúfalo y vuelve a enchufarlo",
+        en: "The partition table could not be read again: unplug it and plug it back",
+    },
     net_unapplied => { es: "sin aplicar", en: "not applied" },
     net_no_address => { es: "sin dirección", en: "no address" },
     /// ` · vía 192.168.1.1`, the gateway an address goes out through.

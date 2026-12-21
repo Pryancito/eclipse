@@ -8,6 +8,14 @@ Es lo que hay detras de `/usr/local/bin/eclipse-usb-writer` y de la entrada de
 menu «Grabar ISO en un USB». Lo instala `xtask/src/linux/usb_writer.rs` en
 `/bin/popsicle`, en todas las variantes.
 
+**Y de la ventana.** `lunarburner` (`tools/lunarbar/src/bin/lunarburner.rs`)
+enlaza esta biblioteca y graba con `popsicle::process`, el mismo motor que el
+CLI: escrituras `O_DIRECT` por trozos de 1 MiB, un hilo por pendrive y la
+relectura comparada. Lo que no es de aqui es la ventana, la lista de pendrives
+(`lunarbar::usb`, que pregunta a `/sys/block/<disco>/removable`), los textos y
+la relectura de la tabla de particiones. El envoltorio abre la ventana cuando
+hay `WAYLAND_DISPLAY` y cae al CLI cuando no.
+
 ## Que se quito
 
 - **`ui/`**: la ventana de upstream es una aplicacion

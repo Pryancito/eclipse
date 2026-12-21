@@ -2,18 +2,42 @@
 # Eclipse OS: grabar una imagen (ISO, IMG) en un pendrive.
 #
 # Es la cara amable de /bin/popsicle (tools/popsicle, un fork de
-# pop-os/popsicle): sin argumentos enseña los pendrives que hay enchufados y
+# pop-os/popsicle), y de lunarburner, su ventana: con un escritorio delante
+# abre la ventana; sin el, enseña los pendrives que hay enchufados y
 # pregunta; con argumentos se los pasa tal cual, de modo que
 #   eclipse-usb-writer eclipse.iso /dev/sda
 # es exactamente popsicle, y se le pueden dar sus opciones (-a, -y, -c, -u).
 #
-# Copiado a /usr/local/bin por xtask/src/linux/mod.rs (install_usb_writer).
+# Copiado a /usr/local/bin por xtask/src/linux/usb_writer.rs (install_usb_writer).
 set -u
 
+# Con un escritorio delante, la ventana: lunarburner
+# (tools/lunarbar/src/bin/lunarburner.rs) es ESTE MISMO motor de grabado
+# (popsicle::process) con la pregunta pulsada en vez de escrita, y la lista de
+# pendrives salida del mismo removable=1. Solo sin argumentos o con la imagen
+# sola, que es lo que mandan la entrada de menu y un "abrir con"; con opciones
+# de popsicle manda el CLI, que es quien las entiende.
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v lunarburner >/dev/null 2>&1; then
+    case "$#" in
+    0) exec lunarburner ;;
+    1) case "$1" in -*) ;; *) exec lunarburner "$1" ;; esac ;;
+    esac
+fi
+
+# De aqui en adelante todo es el CLI, asi que ahora si tiene que estar. La
+# ventana no lo necesita: lleva el motor dentro.
 WRITER=/bin/popsicle
 if [ ! -x "$WRITER" ]; then
     echo "eclipse-usb-writer: $WRITER no esta en esta imagen (su compilacion fallo: mira el log del build)" >&2
     exit 127
+fi
+
+# Sin ventana la pregunta se escribe, y para escribirla hace falta un terminal.
+# La entrada de menu ya no pide uno (Terminal=false, porque lo normal es la
+# ventana), asi que si no nos han dado ni teclado nos abrimos uno. Dentro de el
+# la entrada ya es un tty y esto no se repite.
+if [ "$#" -eq 0 ] && [ ! -t 0 ] && [ -x /usr/local/bin/eclipse-terminal ]; then
+    exec /usr/local/bin/eclipse-terminal "$0"
 fi
 
 # Con argumentos: popsicle y nada mas. -u desmonta lo que el pendrive tenga

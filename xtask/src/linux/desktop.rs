@@ -1004,10 +1004,10 @@ fn write_usb_writer_desktop_entry(rootfs: &Path) {
          Type=Application\n\
          Name=Grabar ISO en un USB\n\
          GenericName=USB Image Writer\n\
-         Comment=Graba una imagen ISO o IMG en un pendrive (popsicle)\n\
+         Comment=Graba una imagen ISO o IMG en un pendrive (lunarburner)\n\
          Exec=/usr/local/bin/eclipse-usb-writer\n\
          TryExec=/usr/local/bin/eclipse-usb-writer\n\
-         Terminal=true\n\
+         Terminal=false\n\
          Icon=drive-removable-media-usb\n\
          Categories=System;Utility;Filesystem;\n\
          Keywords=usb;iso;img;pendrive;grabar;flash;writer;imagen;image;\n\
