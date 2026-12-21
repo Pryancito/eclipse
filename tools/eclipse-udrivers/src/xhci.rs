@@ -1414,6 +1414,14 @@ pub struct Xhci {
     fresh_hubs: Vec<(usize, Duration)>,
     /// Whether its interrupter interrupts.
     interrupts: bool,
+    /// Every device enumerated on this controller, for
+    /// `/sys/bus/usb/devices` (`usbsys`). Taken as soon as the device
+    /// descriptor is read, so that a device this driver drives nothing on
+    /// -- a webcam, an LED controller -- is still listed by `lsusb`.
+    listed: Vec<crate::usbsys::Seen>,
+    /// How many times [`Xhci::listed`] has changed, so that the binary
+    /// announces it again only when there is something new to say.
+    listed_rev: u64,
     /// The disks of [`Forgotten::quarantined`], which stay here for the
     /// life of the process: a disk's index is never handed out twice.
     quarantined: Vec<usize>,
@@ -1626,6 +1634,8 @@ impl Xhci {
             fresh_disks: Vec::new(),
             fresh_hubs: Vec::new(),
             interrupts,
+            listed: Vec::new(),
+            listed_rev: 0,
             quarantined: Vec::new(),
         };
         for p in 1..=ports {
@@ -2168,10 +2178,13 @@ impl Xhci {
         let id = [word(8), word(10), word(12)];
         let maker = self.string(dev, desc[14]);
         let product = self.string(dev, desc[15]);
+        // Read here and not where it is used, so the three string
+        // descriptors are the three control transfers of one device setup.
+        let serial = self.string(dev, desc[16]);
         let name = match (maker.is_empty(), product.is_empty()) {
             (false, false) => format!("{maker} {product}"),
-            (true, false) => product,
-            (false, true) => maker,
+            (true, false) => product.clone(),
+            (false, true) => maker.clone(),
             (true, true) => format!("USB HID {:04x}:{:04x}", id[0], id[1]),
         };
         let head = self.control_in(dev, Setup::get_descriptor(DESC_CONFIG, 0, 0, 9))?;
@@ -2180,6 +2193,26 @@ impl Xhci {
         }
         let total = u16::from_le_bytes([head[2], head[3]]).min(4096);
         let config = self.control_in(dev, Setup::get_descriptor(DESC_CONFIG, 0, 0, total))?;
+        // Everything `/sys/bus/usb/devices` needs is in hand now, and this
+        // is before any decision about what to drive: a hub, a webcam or an
+        // LED controller is a device plugged into the machine, and `lsusb`
+        // is how anyone finds out it is there.
+        self.note(crate::usbsys::Seen {
+            slot,
+            path: path.clone(),
+            vendor: id[0],
+            product: id[1],
+            bcd_device: id[2],
+            version: word(2),
+            class: desc[4],
+            subclass: desc[5],
+            protocol: desc[6],
+            interfaces: config.get(4).copied().unwrap_or(1),
+            speed,
+            maker: maker.clone(),
+            name: product.clone(),
+            serial,
+        });
         if desc[4] == CLASS_HUB || class_interrupt_in(&config, CLASS_HUB).is_some() {
             return self.hub_start(dev, &config, &name);
         }
@@ -2968,6 +3001,34 @@ impl Xhci {
         gone
     }
 
+    /// Keep what `/sys/bus/usb/devices` says about a device, replacing what
+    /// its slot said before: a slot is handed out again once its device is
+    /// gone, and a device that is enumerated twice (a reattach) is one
+    /// device and not two.
+    fn note(&mut self, seen: crate::usbsys::Seen) {
+        if self.listed.contains(&seen) {
+            return;
+        }
+        self.listed.retain(|u| u.slot != seen.slot);
+        self.listed.push(seen);
+        self.listed_rev += 1;
+    }
+
+    /// What to tell the kernel about this controller's devices, and the
+    /// revision it is: `None` while nothing has changed since `was`.
+    ///
+    /// `lsusb` reads a tree and not a stream, so there is nothing to say
+    /// until a device comes or goes -- and announcing on every service pass
+    /// would be a system call per look.
+    pub fn usb_announcement(&self, bdf: &str, was: u64) -> Option<(String, u64)> {
+        (self.listed_rev != was).then(|| {
+            (
+                crate::usbsys::announcement(bdf, &self.listed),
+                self.listed_rev,
+            )
+        })
+    }
+
     /// Whether the controller may still reach the memory that was handed
     /// to disk `k`: its device went while the controller held on to its
     /// slot, so nothing proves it has stopped reading and writing the
@@ -3019,6 +3080,10 @@ impl Xhci {
             println!("udrv-xhci: slot {slot} was not disabled: its memory is left to it");
         }
         self.devices.retain(|d| d.slot != slot);
+        if self.listed.iter().any(|u| u.slot == slot) {
+            self.listed.retain(|u| u.slot != slot);
+            self.listed_rev += 1;
+        }
         for k in 0..self.disks.len() {
             if !self.disks[k].as_ref().is_some_and(|d| d.slot == slot) {
                 continue;

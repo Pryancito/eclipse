@@ -43,6 +43,7 @@ pub mod status;
 pub mod stream;
 pub mod sunxi;
 pub mod usbhid;
+pub mod usbsys;
 pub mod virtio;
 pub mod xhci;
 pub mod zx;

@@ -352,6 +352,8 @@ pub(super) fn fake(dma_len: usize) -> Fake {
         fresh_disks: Vec::new(),
         fresh_hubs: Vec::new(),
         interrupts: false,
+        listed: Vec::new(),
+        listed_rev: 0,
         quarantined: Vec::new(),
     };
     Fake {
@@ -1236,22 +1238,6 @@ impl Fake {
 }
 
 #[test]
-fn an_endpoint_brought_back_whichever_state_it_was_in_passes() {
-    // Running: it stops, and the reset finds it is not halted.
-    let mut f = fake(64 * 1024);
-    f.answer_restart(CC_SUCCESS, CC_CONTEXT_STATE, CC_SUCCESS);
-    assert_eq!(f.x.restart_endpoint(2, 3, 0x1000), Ok(()));
-    // Halted: the stop finds it is not running, and it is reset.
-    let mut f = fake(64 * 1024);
-    f.answer_restart(CC_CONTEXT_STATE, CC_SUCCESS, CC_SUCCESS);
-    assert_eq!(f.x.restart_endpoint(2, 3, 0x1000), Ok(()));
-    // Stopped already, which is where this takes it: both refused.
-    let mut f = fake(64 * 1024);
-    f.answer_restart(CC_CONTEXT_STATE, CC_CONTEXT_STATE, CC_SUCCESS);
-    assert_eq!(f.x.restart_endpoint(2, 3, 0x1000), Ok(()));
-}
-
-#[test]
 fn a_stop_endpoint_refused_leaves_the_endpoint_stuck_and_sends_nothing_more() {
     let mut f = fake(64 * 1024);
     let at = f.next_command();
@@ -1401,4 +1387,74 @@ fn a_reset_recovery_stops_at_the_endpoint_it_could_not_bring_back() {
     assert!(f.x.disks[k].is_none());
     // Its slot went, so the controller let the rings go with it.
     assert!(!f.x.disk_quarantined(k));
+}
+
+/// A device as `enumerate` records it for `/sys/bus/usb/devices`.
+fn seen(slot: u8, path: &str) -> crate::usbsys::Seen {
+    crate::usbsys::Seen {
+        slot,
+        path: String::from(path),
+        vendor: 0x1a2c,
+        product: 0x2d23,
+        bcd_device: 0x0110,
+        version: 0x0110,
+        interfaces: 2,
+        speed: 1,
+        maker: String::from("DaKai"),
+        name: String::from("USB Keyboard"),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn what_the_kernel_is_told_changes_only_when_the_devices_do() {
+    let mut f = fake(64 * 1024);
+    // Nothing to say at revision 0, and nothing new to say either.
+    assert!(f.x.usb_announcement("00:14.0", 0).is_none());
+    f.x.note(seen(3, "2"));
+    let (text, rev) = f.x.usb_announcement("00:14.0", 0).unwrap();
+    assert!(text.starts_with("00:14.0\n"));
+    assert_eq!(text.lines().count(), 2);
+    // Said once: a service pass that changed nothing is not a system call.
+    assert!(f.x.usb_announcement("00:14.0", rev).is_none());
+    // And the same device enumerated again is the same device.
+    f.x.note(seen(3, "2"));
+    assert!(f.x.usb_announcement("00:14.0", rev).is_none());
+    // A second device is news.
+    f.x.note(seen(4, "8"));
+    let (text, rev2) = f.x.usb_announcement("00:14.0", rev).unwrap();
+    assert_eq!(text.lines().count(), 3);
+    assert_ne!(rev2, rev);
+}
+
+#[test]
+fn a_slot_handed_out_again_is_one_device_and_not_two() {
+    let mut f = fake(64 * 1024);
+    f.x.note(seen(3, "2"));
+    // The device went and another came on the same slot: the record is
+    // replaced, not doubled. (`forget` drops it, but a reattach that
+    // never reached `forget` must not leave two devices at one address.)
+    f.x.note(crate::usbsys::Seen {
+        path: String::from("5"),
+        ..seen(3, "2")
+    });
+    let (text, _) = f.x.usb_announcement("00:14.0", 0).unwrap();
+    assert_eq!(text.lines().count(), 2);
+    assert!(text.lines().nth(1).unwrap().starts_with("3\t5\t"));
+}
+
+#[test]
+fn an_endpoint_brought_back_whichever_state_it_was_in_passes() {
+    // Running: it stops, and the reset finds it is not halted.
+    let mut f = fake(64 * 1024);
+    f.answer_restart(CC_SUCCESS, CC_CONTEXT_STATE, CC_SUCCESS);
+    assert_eq!(f.x.restart_endpoint(2, 3, 0x1000), Ok(()));
+    // Halted: the stop finds it is not running, and it is reset.
+    let mut f = fake(64 * 1024);
+    f.answer_restart(CC_CONTEXT_STATE, CC_SUCCESS, CC_SUCCESS);
+    assert_eq!(f.x.restart_endpoint(2, 3, 0x1000), Ok(()));
+    // Stopped already, which is where this takes it: both refused.
+    let mut f = fake(64 * 1024);
+    f.answer_restart(CC_CONTEXT_STATE, CC_CONTEXT_STATE, CC_SUCCESS);
+    assert_eq!(f.x.restart_endpoint(2, 3, 0x1000), Ok(()));
 }

@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::process::exit;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,15 @@ struct Shared {
     failed: Mutex<BTreeMap<u8, u8>>,
     /// Wakes the thread that tries those ports again.
     retries: evdev::RepeatKick,
+    /// Where the controller sits, `00:14.0`: the name its bus has in
+    /// `/sys/bus/usb/devices`, and the only thing that tells this
+    /// controller's devices from the other four's. Empty when the kernel
+    /// would not say, and then nothing is announced -- a bus with no
+    /// controller to hang off would be a dangling link in `/sys`.
+    bdf: String,
+    /// The revision of the device list last announced to the kernel
+    /// ([`Xhci::usb_announcement`]).
+    usb_rev: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -328,6 +337,12 @@ static IN_ORDER: Mutex<()> = Mutex::new(());
 /// it a key's release could overtake its press, and the key stayed down.
 /// Nothing that holds another lock takes it.
 fn service(shared: &'static Shared) -> bool {
+    let again = service_once(shared);
+    announce_usb(shared);
+    again
+}
+
+fn service_once(shared: &'static Shared) -> bool {
     let _in_order = lock(&IN_ORDER);
     let mut frames: Vec<Frame> = Vec::new();
     let mut added = Vec::new();
@@ -1007,6 +1022,49 @@ fn serve_turns(disk: &mut UsbDisk, fifo: &Fifo<Msg>) -> Status {
 }
 
 /// Serve every disk the controller added since the last look.
+/// Tell the kernel what is on this controller, for `/sys/bus/usb/devices`
+/// and so for `lsusb`, when it has changed since the last time.
+///
+/// Called wherever a device may have come or gone. The kernel keeps a tree
+/// and not a stream, so re-announcing the whole list is the whole of
+/// hot-plug on this side; the revision is what keeps it from being a system
+/// call per service pass.
+fn announce_usb(shared: &'static Shared) {
+    if shared.bdf.is_empty() {
+        return;
+    }
+    let was = shared.usb_rev.load(Ordering::Relaxed);
+    let Some((text, rev)) = lock(&shared.xhci).usb_announcement(&shared.bdf, was) else {
+        return;
+    };
+    // SAFETY: a pointer to `text` with its length, which the kernel reads
+    // before this returns, and nothing else of this process is named.
+    let said = unsafe {
+        zx::call(
+            nr::ECLIPSE_USB_ANNOUNCE,
+            [text.as_ptr() as usize, text.len(), 0, 0, 0, 0],
+        )
+    };
+    match said {
+        Ok(bus) => {
+            shared.usb_rev.store(rev, Ordering::Relaxed);
+            println!(
+                "{NAME}: bus {bus} of /sys/bus/usb: {} device(s)",
+                rev_count(&text)
+            );
+        }
+        // Not fatal: the controller works, `lsusb` does not. An older
+        // kernel has no such call at all.
+        Err(e) => println!("{NAME}: /sys/bus/usb: {e}"),
+    }
+}
+
+/// How many devices an announcement carries: its lines but the first,
+/// which is the controller.
+fn rev_count(text: &str) -> usize {
+    text.lines().count().saturating_sub(1)
+}
+
 fn serve_new_disks(shared: &'static Shared) {
     let fresh: Vec<_> = {
         let mut x = lock(&shared.xhci);
@@ -1090,6 +1148,14 @@ fn main() {
         stalls: evdev::RepeatKick::new(),
         failed: Mutex::new(BTreeMap::new()),
         retries: evdev::RepeatKick::new(),
+        bdf: match claim::PciFn::of(claim::KIND_XHCI, index).place() {
+            Ok((bus, dev, func)) => format!("{bus:02x}:{dev:02x}.{func}"),
+            Err(e) => {
+                println!("{NAME}: the kernel would not say where this controller sits ({e}): its devices are not published in /sys/bus/usb");
+                String::new()
+            }
+        },
+        usb_rev: AtomicU64::new(0),
     }));
     // A device is seen on its port a moment after the port has power.
     std::thread::sleep(Duration::from_millis(50));
@@ -1130,6 +1196,7 @@ fn main() {
         serve(shared, hid, info, &place, keyboard);
     }
     serve_new_disks(shared);
+    announce_usb(shared);
     if lock(&shared.served).is_empty() && lock(&shared.xhci).disks.is_empty() {
         println!("{NAME}: no keyboard, pointer or disk on the controller yet");
     }

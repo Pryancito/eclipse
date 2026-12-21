@@ -161,10 +161,21 @@ mod ino {
     /// Plus the disk's index: `/sys/block/<disk>/device`, the directory
     /// Linux hangs the disk's own identity off.
     pub const BLOCK_DEV_DEVICE: usize = 0xa000;
+    pub const BUS_USB: usize = 27;
+    pub const BUS_USB_DEVICES: usize = 28;
+    /// Plus `bus * 0x100`, plus the device's place on that bus and one (the
+    /// root hub is the bus's first). A bus holds at most
+    /// [`super::usb::MAX_DEVICES`] = 127 devices and there are at most
+    /// [`super::usb::MAX_BUSES`] = 64 buses, so the slices neither overlap
+    /// each other nor reach past this range into the next.
+    pub const USB_DEV: usize = 0x10000;
 }
 
 /// `/sys/module`, the `nvidia.*` boot parameters as Linux publishes them.
 mod module;
+
+/// `/sys/bus/usb/devices`, the USB devices a controller found.
+pub mod usb;
 
 /// Where an interface sits in the list `/sys/class/net` shows, which is all
 /// the identity it has: the node carries the name, not a number.
@@ -825,11 +836,12 @@ impl INode for SysBusDirINode {
             "." => Ok(Arc::new(SysBusDirINode)),
             ".." => Ok(Arc::new(SysRootINode)),
             "pci" => Ok(Arc::new(SysBusPciDirINode)),
+            "usb" => Ok(Arc::new(usb::SysBusUsbDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &["pci"])
+        nth_entry(id, &["pci", "usb"])
     }
 }
 
@@ -1281,7 +1293,13 @@ impl INode for SysPciDevDirINode {
                     pci_index: self.index,
                 }))
             }
-            _ => Err(FsError::EntryNotFound),
+            // `usb<N>`: the root hub of a bus this function's driver
+            // announced, and under it every device on that bus. Linux hangs
+            // them here, and `/sys/bus/usb/devices` is symlinks into it.
+            _ => match usb::root_hub_dir(&self.name, name) {
+                Some(hub) => Ok(hub),
+                None => Err(FsError::EntryNotFound),
+            },
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -1300,7 +1318,10 @@ impl INode for SysPciDevDirINode {
         if !drm_nodes_for_pci_index(self.index).is_empty() {
             entries.push("drm");
         }
-        nth_entry(id, &entries)
+        let hubs = usb::hubs_of(&self.name);
+        let mut names: Vec<String> = entries.iter().map(|e| String::from(*e)).collect();
+        names.extend(hubs);
+        nth_entry(id, &names)
     }
 }
 
@@ -3763,6 +3784,9 @@ mod attr_tests;
 
 #[cfg(test)]
 mod input_tests;
+
+#[cfg(test)]
+mod usb_tests;
 
 #[cfg(test)]
 mod cpu_list_tests {
