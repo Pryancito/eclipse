@@ -797,7 +797,13 @@ pub fn disk_interface(config: &[u8]) -> Option<DiskIface> {
 pub fn scsi_text(field: &[u8]) -> String {
     field
         .iter()
-        .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+        .map(|&b| {
+            if (0x20..0x7f).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
         .collect::<String>()
         .trim()
         .into()
@@ -1058,6 +1064,31 @@ pub fn hub_port_tries(tries: u8, connection_changed: bool) -> Option<u8> {
 /// its port for ever.
 pub fn root_port_retry(tries: u8, there: bool) -> Option<u8> {
     (there && tries < PORT_INIT_TRIES).then_some(tries + 1)
+}
+
+/// What a root port's PORTSC says, for the log: whether a device is on
+/// it, whether the port is enabled, its link state and its speed, and
+/// whether it even has power. The driver's log is the only thing there is
+/// to read when a keyboard does not come up on a machine nobody here can
+/// touch, and "no keyboard on the controller yet" did not say which of
+/// those it was.
+pub fn port_say(sc: u32) -> String {
+    format!(
+        "PORTSC {sc:#010x}: {}, {}, link {}, speed {}{}",
+        if sc & PORT_CCS != 0 {
+            "a device"
+        } else {
+            "nothing"
+        },
+        if sc & PORT_PED != 0 {
+            "enabled"
+        } else {
+            "not enabled"
+        },
+        sc >> 5 & 0xf,
+        sc >> 10 & 0xf,
+        if sc & PORT_PP != 0 { "" } else { ", NO POWER" },
+    )
 }
 
 /// What one look at a port being debounced decides.
@@ -1387,6 +1418,11 @@ impl Xhci {
     fn set_portsc(&self, port: u8, sc: u32, set: u32) {
         let at = self.op + PORTSC + 0x10 * (port as usize - 1);
         self.regs.w32(at, (sc & !PORT_KEEP_OFF) | set);
+    }
+
+    /// What `port`'s PORTSC reads, raw: for [`port_say`].
+    pub fn port_status(&self, port: u8) -> u32 {
+        self.portsc(port)
     }
 
     /// Whether a device is on `port`.
