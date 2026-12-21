@@ -994,3 +994,20 @@ fn el_nombre_de_un_inquiry_sale_sin_relleno_y_sin_control() {
     // Y el recorte es por los dos lados, que es como lo deja el nucleo.
     assert_eq!(scsi_text(b"  Generic  "), "Generic");
 }
+
+#[test]
+fn a_root_port_says_in_the_log_what_it_reads() {
+    // A keyboard on a USB 2 port: connected, enabled, link U0, speed 2.
+    let up = PORT_CCS | PORT_PED | PORT_PP | 2 << 10;
+    let said = port_say(up);
+    assert!(said.contains("a device"), "{said}");
+    assert!(said.contains("enabled"), "{said}");
+    assert!(said.contains("speed 2"), "{said}");
+    assert!(!said.contains("NO POWER"), "{said}");
+    // A port with nothing on it, and one the driver never gave power to:
+    // that is the difference the log could not tell before.
+    let empty = port_say(up & !(PORT_CCS | PORT_PED));
+    assert!(empty.contains("nothing"), "{empty}");
+    assert!(empty.contains("not enabled"), "{empty}");
+    assert!(port_say(up & !PORT_PP).contains("NO POWER"));
+}

@@ -1076,11 +1076,35 @@ fn main() {
     let mut added = Vec::new();
     let ports = lock(&shared.xhci).ports();
     for port in 1..=ports {
+        // What the port reads before anything is done about it: on a
+        // machine nobody here can touch, this log is the only account of
+        // a keyboard that did not come up.
+        let sc = lock(&shared.xhci).port_status(port);
+        println!("{NAME}: port {port}: {}", xhci::port_say(sc));
         if settled(shared, port) {
             let mut x = lock(&shared.xhci);
             attach(shared, &mut x, port, &mut added);
         }
     }
+    // Every root port that came up with nothing driven on it is looked at
+    // again a few times: a device plugged in before the machine booted
+    // does not have to be seen in the moment the ports are given power
+    // (the controller, the firmware's handoff and the device itself all
+    // come up at once), and nothing but this would look at that port
+    // again -- a port that reads nothing raises no change for the
+    // interrupt to carry. It is the four tries of `PORT_INIT_TRIES`
+    // again, so an empty port costs four reads of a register and then
+    // nothing.
+    {
+        let x = lock(&shared.xhci);
+        let mut failed = lock(&shared.failed);
+        for port in 1..=ports {
+            if !x.attached(port) {
+                failed.entry(port).or_insert(0);
+            }
+        }
+    }
+    shared.retries.kick();
     walk_new_hubs(shared, &mut added);
     for (hid, info, place, keyboard) in added {
         serve(shared, hid, info, &place, keyboard);
