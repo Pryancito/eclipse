@@ -15,6 +15,76 @@ const LEGCTLSTS_KEEP: u32 = (0x7 << 1) | (0xff << 5) | (0x7 << 17);
 /// `XHCI_LEGACY_SMI_EVENTS` de Linux.
 const LEGCTLSTS_SMI_EVENTS: u32 = 0x7 << 29;
 
+/// The bytes of the capability window this driver reads: CAPLENGTH/HCIVERSION
+/// (0x00), HCSPARAMS1 (0x04), HCCPARAMS1 (0x10), DBOFF (0x14) and RTSOFF
+/// (0x18). xHCI 1.2 §5.3 makes 0x20 the minimum anyway.
+pub(super) const CAP_WINDOW: usize = 0x20;
+
+/// The bytes of the runtime window this driver reads and writes: interrupter
+/// 0's IMAN (0x20), IMOD (0x24), ERSTSZ (0x28), ERSTBA (0x30) and ERDP
+/// (0x38, eight bytes).
+pub(super) const RT_WINDOW: usize = 0x40;
+
+/// Where the operational window's port register array starts (xHCI 1.2
+/// §5.4.8); each port has 0x10 bytes of it.
+pub(super) const OP_PORTSC_BASE: usize = 0x400;
+
+/// Whether every register window this driver actually touches fits inside a
+/// BAR of `bar_size` bytes.
+///
+/// `from_virt` only ever checked that each window's **base** had room for one
+/// four-byte register. That is not what the driver then does with those bases:
+/// it reads interrupter 0 up to offset 0x3c of the runtime window, it reads
+/// and writes PORTSC for every one of `max_ports` ports at `0x400 + n * 0x10`
+/// of the operational window, and it rings a doorbell per slot at `n * 4` of
+/// the doorbell array. A BAR with RTSOFF four bytes from its end passed the
+/// old check and then every ERDP write went outside it.
+///
+/// A free function with the five numbers spelled out, so the arithmetic can be
+/// tested without a BAR -- and so each window says in the error which one it
+/// was.
+pub(super) fn windows_fit(
+    caplength: usize,
+    rtsoff: usize,
+    dboff: usize,
+    max_slots: u8,
+    max_ports: u8,
+    bar_size: usize,
+) -> Result<(), &'static str> {
+    // The capability window is the only one whose base is zero; its *length*
+    // is CAPLENGTH, which is also where the operational window starts.
+    if caplength < CAP_WINDOW {
+        return Err("CAPLENGTH shorter than the capability registers");
+    }
+    if caplength > bar_size {
+        return Err("the capability window does not fit in the BAR");
+    }
+    // Operational: the port array is the far end of it.
+    let op_end = caplength
+        .checked_add(OP_PORTSC_BASE)
+        .and_then(|e| e.checked_add((max_ports as usize).checked_mul(0x10)?))
+        .ok_or("the operational window overflows")?;
+    if op_end > bar_size {
+        return Err("the port registers do not fit in the BAR");
+    }
+    // Runtime: interrupter 0, whole.
+    let rt_end = rtsoff
+        .checked_add(RT_WINDOW)
+        .ok_or("the runtime window overflows")?;
+    if rt_end > bar_size {
+        return Err("interrupter 0 does not fit in the BAR");
+    }
+    // Doorbells: one dword per slot, plus doorbell 0, which is the command
+    // ring's and is not a slot.
+    let db_end = dboff
+        .checked_add((max_slots as usize + 1) * 4)
+        .ok_or("the doorbell array overflows")?;
+    if db_end > bar_size {
+        return Err("the doorbell array does not fit in the BAR");
+    }
+    Ok(())
+}
+
 impl XhciMmio {
     pub fn from_virt(cap_base: usize, bar_size: usize) -> DeviceResult<Self> {
         if cap_base == 0 {
@@ -28,6 +98,10 @@ impl XhciMmio {
         // que tiene que caber es la base MAS un registro de 32 bits. Con
         // `> bar_size` una base podia quedarse justo en el final de la BAR --o
         // a cuatro bytes de el-- y cada acceso a traves de ella caia fuera.
+        //
+        // This is the part that can be checked before HCSPARAMS1 has been
+        // read; `check_windows` does the rest, once the slot and port counts
+        // are known, and that is where the real bound lives.
         if caplength as usize + 4 > bar_size
             || rtsoff as usize + 4 > bar_size
             || dboff as usize + 4 > bar_size
@@ -42,6 +116,35 @@ impl XhciMmio {
             db_base: cap + dboff as usize,
             bar_size,
         })
+    }
+
+    /// Every window this driver uses, against the BAR, now that `max_slots`
+    /// and `max_ports` are known. See [`windows_fit`].
+    pub(super) fn check_windows(&self, max_slots: u8, max_ports: u8) -> DeviceResult<()> {
+        match windows_fit(
+            self.cap_len as usize,
+            self.rt_base - self.cap_base,
+            self.db_base - self.cap_base,
+            max_slots,
+            max_ports,
+            self.bar_size,
+        ) {
+            Ok(()) => Ok(()),
+            Err(why) => {
+                error!(
+                    "[xhci] {}: CAPLENGTH={:#x} RTSOFF={:#x} DBOFF={:#x} slots={} ports={} \
+                     BAR={:#x}",
+                    why,
+                    self.cap_len,
+                    self.rt_base - self.cap_base,
+                    self.db_base - self.cap_base,
+                    max_slots,
+                    max_ports,
+                    self.bar_size
+                );
+                Err(DeviceError::InvalidParam)
+            }
+        }
     }
 
     pub(super) fn read_cap(&self, o: usize) -> u32 {

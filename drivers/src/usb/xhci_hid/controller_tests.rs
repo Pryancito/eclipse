@@ -653,3 +653,52 @@ fn post_port_event(x: &XhciInner, port: u8) {
     x.ev.seg
         .write_u32(off + 12, TRB_EVT_PORT_STATUS | x.ev.cycle as u32);
 }
+
+/// Y un puerto por ENCIMA del que el controlador dice tener se descarta
+/// igual que el cero.
+///
+/// `handle_port_status_change` convierte el número en una dirección —`0x400 +
+/// (port_id - 1) * 0x10` de la ventana operacional—, así que un evento que
+/// nombra el puerto 255 en un controlador de cuatro leía y **escribía** PORTSC
+/// en 0x19f0, fuera de la ventana de puertos y, en una BAR pequeña, fuera de
+/// la BAR. Solo el cero estaba rechazado.
+#[test]
+fn un_evento_de_puerto_por_encima_del_maximo_se_descarta() {
+    let hw = hw();
+    let mut x = hw.inner(SLOTS, PORTS, 0);
+    x.reset_and_run().expect("el controlador arranca");
+
+    for port in [PORTS + 1, 0xff, 0] {
+        post_port_event(&x, port);
+        assert!(x.pop_ev(None).is_some(), "el evento no se ha leído");
+    }
+
+    assert!(
+        x.pending_port_changes.is_empty(),
+        "un puerto fuera de rango ha quedado pendiente: {:?}",
+        x.pending_port_changes
+    );
+    // Y el último que sí existe sigue entrando: la guarda no puede cerrar el
+    // camino bueno.
+    post_port_event(&x, PORTS);
+    assert!(x.pop_ev(None).is_some());
+    assert_eq!(x.pending_port_changes, alloc::vec![PORTS]);
+}
+
+/// Y la propia función que calcula el offset lo comprueba también: se llega a
+/// ella desde tres sitios y es donde el número se vuelve una dirección.
+#[test]
+fn atender_un_puerto_fuera_de_rango_es_un_error_no_una_escritura() {
+    let hw = hw();
+    let mut x = hw.inner(SLOTS, PORTS, 0);
+    x.reset_and_run().expect("el controlador arranca");
+
+    assert_eq!(
+        x.handle_port_status_change(PORTS + 1),
+        Err(DeviceError::InvalidParam)
+    );
+    assert_eq!(
+        x.handle_port_status_change(0),
+        Err(DeviceError::InvalidParam)
+    );
+}

@@ -396,3 +396,109 @@ fn un_controlador_con_ac64_deja_el_tope_donde_estaba() {
 
     assert_eq!(super::dma::xhci_dma_limit(), u64::MAX);
 }
+
+/// **El tamaño mapeado no es el tamaño de la BAR.**
+///
+/// `init` redondea la longitud de la BAR a páginas y le pone un suelo de 128
+/// KiB, porque eso es lo que hay que mapear para que la ventana sirva. Ese
+/// número se le pasaba a `probe` como el tamaño de la BAR, así que toda
+/// comprobación de límites creía que una BAR de 4 KiB eran 128 KiB y aceptaba
+/// un acceso treinta páginas más allá del final del recurso PCI.
+///
+/// Aquí la BAR se declara más pequeña que las ventanas que el controlador
+/// falso anuncia (RTSOFF en 0x1000, DBOFF en 0x1800): con el tamaño mapeado
+/// esto pasaba, y con el real se rechaza.
+#[test]
+fn una_bar_mas_pequena_que_las_ventanas_del_controlador_se_rechaza() {
+    let _poll = PollTurn::new();
+    let _msi = MsiTurn::new();
+    let _abs = AbsPointerTurn::new();
+    let hw = Hw::new(SLOTS, PORTS);
+    hw.set_auto_advance(1_000);
+    // 4 KiB: el interruptor 0 está en 0x1000 y los timbres en 0x1800, o sea
+    // los dos fuera. `map_len` habría dicho 128 KiB.
+    let dev = device(
+        0x0c,
+        0x03,
+        0x30,
+        Some(BAR::Memory(
+            hw.base() as u64,
+            0x1000,
+            Prefetchable::No,
+            Type::Bits64,
+        )),
+    );
+
+    assert!(
+        XhciDriverPci.init(&dev, &None, Some(5)).is_err(),
+        "se ha arrancado un controlador cuyas ventanas no caben en su BAR"
+    );
+}
+
+/// Y la BAR del tamaño que de verdad tiene sí arranca: el arreglo no puede
+/// rechazar un controlador bueno por haber dejado de inflar el número.
+#[test]
+fn una_bar_del_tamano_que_dice_arranca() {
+    let _poll = PollTurn::new();
+    let _msi = MsiTurn::new();
+    let _abs = AbsPointerTurn::new();
+    let hw = Hw::new(SLOTS, PORTS);
+    hw.set_auto_advance(1_000);
+
+    XhciDriverPci
+        .init(&xhci_en(&hw), &None, Some(5))
+        .expect("el controlador arranca");
+}
+
+/// RTSOFF a cuatro bytes del final de la BAR: la base cabe para un registro y
+/// el interruptor 0 **no**, que es lo que la comprobación de antes no veía.
+/// El driver lee ERSTSZ, ERSTBA y ERDP hasta el offset 0x3c de esa ventana.
+#[test]
+fn un_rtsoff_junto_al_final_de_la_bar_se_rechaza() {
+    let _poll = PollTurn::new();
+    let _msi = MsiTurn::new();
+    let _abs = AbsPointerTurn::new();
+    let hw = Hw::new(SLOTS, PORTS);
+    hw.set_auto_advance(1_000);
+    hw.set_cap(0x18, 0x1ff0);
+
+    assert!(
+        XhciDriverPci.init(&xhci_en(&hw), &None, Some(5)).is_err(),
+        "se ha arrancado con el interruptor 0 fuera de la BAR"
+    );
+}
+
+/// Y DBOFF igual: el array de timbres son `max_slots + 1` dwords, no uno.
+#[test]
+fn un_dboff_junto_al_final_de_la_bar_se_rechaza() {
+    let _poll = PollTurn::new();
+    let _msi = MsiTurn::new();
+    let _abs = AbsPointerTurn::new();
+    let hw = Hw::new(SLOTS, PORTS);
+    hw.set_auto_advance(1_000);
+    hw.set_cap(0x14, 0x1ff0);
+
+    assert!(
+        XhciDriverPci.init(&xhci_en(&hw), &None, Some(5)).is_err(),
+        "se ha arrancado con el array de timbres fuera de la BAR"
+    );
+}
+
+/// Un CAPLENGTH más corto que los registros de capacidad que se leen tampoco
+/// sirve: no es una BAR pequeña, es un controlador que no se puede leer.
+#[test]
+fn un_caplength_imposible_se_rechaza() {
+    let _poll = PollTurn::new();
+    let _msi = MsiTurn::new();
+    let _abs = AbsPointerTurn::new();
+    let hw = Hw::new(SLOTS, PORTS);
+    hw.set_auto_advance(1_000);
+    // 0x10: por debajo de HCCPARAMS1, DBOFF y RTSOFF, que el driver ya ha
+    // leído para llegar aquí.
+    hw.set_cap(0x00, 0x10);
+
+    assert!(
+        XhciDriverPci.init(&xhci_en(&hw), &None, Some(5)).is_err(),
+        "se ha arrancado con un CAPLENGTH más corto que sus propios registros"
+    );
+}

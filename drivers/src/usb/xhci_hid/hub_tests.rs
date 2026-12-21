@@ -1,3 +1,4 @@
+use super::descriptors::IfaceRecord;
 use super::*;
 
 /// Un descriptor de configuración sintético: cabecera, luego los
@@ -80,7 +81,7 @@ fn the_hub_status_endpoint_is_the_interrupt_in_of_the_hub_interface() {
     ]);
     assert_eq!(
         class_int_in_endpoint(&raw, USB_CLASS_HUB),
-        Some((0x81, 2, 12))
+        Some((0x81, 2, 12, None))
     );
 }
 
@@ -97,11 +98,11 @@ fn an_endpoint_of_another_interface_is_not_the_hubs() {
     ]);
     assert_eq!(
         class_int_in_endpoint(&raw, USB_CLASS_HUB),
-        Some((0x82, 1, 12))
+        Some((0x82, 1, 12, None))
     );
     assert_eq!(
         class_int_in_endpoint(&raw, USB_CLASS_HID),
-        Some((0x81, 8, 10))
+        Some((0x81, 8, 10, None))
     );
     assert_eq!(class_int_in_endpoint(&raw, 0x08), None);
 }
@@ -118,19 +119,30 @@ fn an_out_or_bulk_endpoint_is_not_an_interrupt_in() {
     assert_eq!(class_int_in_endpoint(&raw, USB_CLASS_HUB), None);
 }
 
+/// Los bits 12:11 de `wMaxPacketSize` son las transacciones adicionales por
+/// microtrama, no parte del tamano. Esta funcion devuelve el campo ENTERO
+/// --quien llama necesita esos dos bits para el Max Burst Size del contexto--
+/// y es `periodic_burst_and_esit` quien los separa.
+///
+/// Antes se enmascaraban aqui y se tiraban, que es la mitad del hallazgo
+/// XHCI-008: el contexto salia con Max Burst Size 0 y Max ESIT Payload de un
+/// solo paquete para un endpoint que pide tres.
 #[test]
-fn the_high_speed_transaction_bits_never_leak_into_the_packet_size() {
-    // wMaxPacketSize = 0x1400: 1024 bytes y dos transacciones adicionales
-    // en los bits 12:11. Esos bits en el Max Packet Size del contexto son
-    // un tamano absurdo.
+fn the_high_speed_transaction_bits_come_out_whole_and_are_split_later() {
+    // wMaxPacketSize = 0x1400: 1024 bytes y dos transacciones adicionales.
     let raw = config(&[
         &iface(0, 0, USB_CLASS_HUB, 0, 0),
         &endpoint(0x81, 0x03, 0x1400, 4),
     ]);
-    assert_eq!(
-        class_int_in_endpoint(&raw, USB_CLASS_HUB).map(|e| e.1),
-        Some(0x400)
-    );
+    let w = class_int_in_endpoint(&raw, USB_CLASS_HUB)
+        .expect("hay endpoint")
+        .1;
+    assert_eq!(w, 0x1400, "el campo no sale entero");
+    // El tamano de paquete que va al contexto sigue siendo 1024: los dos bits
+    // ahi serian un tamano absurdo.
+    assert_eq!(w & 0x7ff, 0x400);
+    // Y las transacciones salen de ellos: tres paquetes por intervalo.
+    assert_eq!(periodic_burst_and_esit(3, w, None), (2, 3 * 0x400));
 }
 
 #[test]
