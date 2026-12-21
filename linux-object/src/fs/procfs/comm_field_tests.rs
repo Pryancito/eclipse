@@ -395,3 +395,51 @@ fn a_read_with_no_caller_behind_it_is_the_kernel_s_own() {
     let target = a_process(9243, "otro");
     assert!(may_read_innards_between(None, &target));
 }
+
+/// The cut STOPS at the first character that does not fit; it does not go
+/// on looking for a shorter one. A name of fifteen bytes' worth of ASCII
+/// followed by a multibyte character and more ASCII would otherwise come
+/// back with a hole in the middle -- "serviñdor" read as "servidor" -- and
+/// `__set_task_comm` copies a prefix, never a selection.
+///
+/// A name of all-`ñ` cannot show this: every character it drops is the same
+/// width as the one that did not fit.
+#[test]
+fn the_cut_is_a_prefix_and_not_the_characters_that_happen_to_fit() {
+    // Fourteen bytes used, then `ñ` (two) would make sixteen, and `z` after
+    // it would fit in the fifteenth.
+    let name = alloc::format!("{}ñz", "a".repeat(14));
+    assert_eq!(
+        set_comm(&name),
+        "a".repeat(14),
+        "the name came back with the character that did not fit skipped"
+    );
+    // The same at the very edge: a two-byte character starting at byte 14.
+    assert_eq!(set_comm("aaaaaaaaaaaaaañabc"), "a".repeat(14));
+}
+
+/// A thread that never named itself has no name to put in the `threads`
+/// listing, and the column carries `-`. An empty name would close the
+/// parentheses on nothing, so a reader splitting after the `)` would read
+/// the syscall column as the name's tail -- on the one file whose job is to
+/// say which syscall a thread is stuck in.
+#[test]
+fn a_thread_with_no_name_of_its_own_shows_a_dash_in_the_listing() {
+    let proc = a_process(9221, "sin-nombre");
+    let thread = Thread::create_linux(&proc).unwrap();
+    assert!(
+        thread.lock_linux().comm.is_empty(),
+        "the premise: a new thread carries no name"
+    );
+
+    let out = proc_pid_threads(&proc);
+    let line = out.lines().nth(1).expect("una linea por hilo");
+    assert_eq!(comm_of(line), "-", "{:?}", line);
+    // And the syscall column is still the last one.
+    assert_eq!(
+        line.split(')').next_back().map(str::trim),
+        Some("-"),
+        "{:?}",
+        line
+    );
+}
