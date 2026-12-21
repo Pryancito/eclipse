@@ -491,3 +491,200 @@ fn a_pointer_that_is_not_the_callers_is_efault() {
         );
     }
 }
+
+// ---- the gaps this tanda closed ----------------------------------------
+
+/// A process of this file's own, made the foreground group of [`VT`], so a
+/// signal the terminal sends to that group shows up on it.
+fn foreground() -> alloc::sync::Arc<zircon_object::task::Thread> {
+    use crate::process::LinuxProcess;
+    use crate::thread::ThreadExt;
+    use rcore_fs_ramfs::RamFS;
+    use zircon_object::task::{Process, Thread, ROOT_JOB};
+    static NEXT_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(98_200);
+    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let proc =
+        Process::create_with_fixed_id_ext(&ROOT_JOB, pid, "fg", LinuxProcess::new(RamFS::new(), 0))
+            .unwrap();
+    let thread = Thread::create_linux(&proc).unwrap();
+    tty_fg_pgrp(VT).store(pid as i32, Ordering::Relaxed);
+    thread
+}
+
+fn got_winch(thread: &alloc::sync::Arc<zircon_object::task::Thread>) -> bool {
+    use crate::thread::ThreadExt;
+    let mut lt = thread.lock_linux();
+    let got = lt.signals.contains(crate::signal::Signal::SIGWINCH);
+    if got {
+        lt.take_siginfo(crate::signal::Signal::SIGWINCH);
+    }
+    got
+}
+
+/// A resize in EITHER direction sends `SIGWINCH`, and a resize to the same
+/// size sends nothing.
+///
+/// `resize` over a serial line sets rows and columns together, but `stty
+/// cols 100` moves one of them, and a full-screen program that is not told
+/// goes on drawing to the width it last heard. Reading only the rows is a
+/// `nano` that never reflows on a window dragged sideways.
+#[test]
+fn a_resize_in_either_direction_tells_the_foreground_group() {
+    let _alone = SERIAL.lock();
+    let saved: ConsoleWinSize = out(TIOCGWINSZ);
+    let fg = foreground();
+    let base = ConsoleWinSize {
+        ws_row: 30,
+        ws_col: 90,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    assert_eq!(set(TIOCSWINSZ, &base), Ok(0));
+    let _ = got_winch(&fg);
+
+    // The same size again: nothing happened, so nobody is told.
+    assert_eq!(set(TIOCSWINSZ, &base), Ok(0));
+    assert!(!got_winch(&fg), "a resize to the same size was announced");
+
+    // Rows only.
+    let taller = ConsoleWinSize { ws_row: 31, ..base };
+    assert_eq!(set(TIOCSWINSZ, &taller), Ok(0));
+    assert!(got_winch(&fg), "a change of rows was not announced");
+
+    // Columns only -- the half that was not measured.
+    let wider = ConsoleWinSize {
+        ws_col: 100,
+        ..taller
+    };
+    assert_eq!(set(TIOCSWINSZ, &wider), Ok(0));
+    assert!(got_winch(&fg), "a change of columns was not announced");
+
+    assert_eq!(set(TIOCSWINSZ, &saved), Ok(0));
+    tty_fg_pgrp(VT).store(0, Ordering::Relaxed);
+}
+
+/// Handing the terminal to ANOTHER group disarms the double-Ctrl-C.
+///
+/// The arm is "this group has had one Ctrl-C already", so the second one
+/// escalates to `SIGKILL`. A job that finishes and gives the terminal back
+/// to the shell must not leave the next job one keystroke from being
+/// killed -- and handing it to the SAME group, which is what a shell does
+/// over and over, must not disarm what the user has just armed.
+#[test]
+fn giving_the_terminal_to_another_group_disarms_the_double_interrupt() {
+    let _alone = SERIAL.lock();
+    let saved = tty_fg_pgrp(VT).load(Ordering::Relaxed);
+    let armed = &TTY_STATES[vt_clamp(VT)].ctrl_c_armed_pgid;
+
+    assert_eq!(set(TIOCSPGRP, &5151i32), Ok(0));
+    armed.store(5151, Ordering::Relaxed);
+    // The same group again: the arm stands.
+    assert_eq!(set(TIOCSPGRP, &5151i32), Ok(0));
+    assert_eq!(
+        armed.load(Ordering::Relaxed),
+        5151,
+        "handing the terminal back to the same job disarmed it"
+    );
+    // Another group: disarmed.
+    assert_eq!(set(TIOCSPGRP, &5252i32), Ok(0));
+    assert_eq!(
+        armed.load(Ordering::Relaxed),
+        0,
+        "the next job started one keystroke from a SIGKILL"
+    );
+    tty_fg_pgrp(VT).store(saved, Ordering::Relaxed);
+    crate::process::clear_interrupt_arm(armed);
+}
+
+/// `tcgetpgrp` never answers 0.
+///
+/// 0 is not a process group, and a shell that reads it compares it with its
+/// own `getpgrp()`, decides it is a BACKGROUND job and sends itself
+/// `SIGTTIN` -- in a tight loop, because nothing ever changes. A terminal
+/// with no group and no caller to ask answers 1.
+#[test]
+fn a_terminal_with_no_group_does_not_answer_zero() {
+    let _alone = SERIAL.lock();
+    let saved = tty_fg_pgrp(VT).load(Ordering::Relaxed);
+    tty_fg_pgrp(VT).store(0, Ordering::Relaxed);
+    assert_eq!(
+        out::<i32>(TIOCGPGRP),
+        1,
+        "a terminal with no foreground group answered 0"
+    );
+    tty_fg_pgrp(VT).store(saved, Ordering::Relaxed);
+}
+
+/// `TCSETSF` throws away the pending end-of-file with the rest of the
+/// queue.
+///
+/// It is `tcsetattr(TCSAFLUSH)`, which every password prompt runs to turn
+/// the echo off: what was typed ahead is discarded, and a Ctrl-D typed ahead
+/// is part of what was typed. Left behind, the prompt's first `read`
+/// answers 0 and the program takes it for an end of input.
+#[test]
+fn a_flushing_tcsetattr_throws_away_a_pending_end_of_file() {
+    let _alone = SERIAL.lock();
+    let saved = tcgetattr();
+    let sin = vt_stdin(VT);
+    sin.buf.lock().clear();
+    sin.canon_buf.lock().clear();
+    sin.eof_pending.store(true, Ordering::Release);
+    sin.vtime_deadline_ns.store(12345, Ordering::Release);
+
+    assert_eq!(set(TCSETSF, &saved), Ok(0));
+
+    assert!(
+        !sin.eof_pending.load(Ordering::Acquire),
+        "the end of file typed ahead survived the flush"
+    );
+    assert_eq!(
+        sin.vtime_deadline_ns.load(Ordering::Acquire),
+        0,
+        "and so did the timer of the read that was thrown away"
+    );
+}
+
+/// `TCFLSH` throws away the input queue for `TCIFLUSH` and `TCIOFLUSH`, and
+/// leaves it alone for `TCOFLUSH`.
+///
+/// The selector is passed BY VALUE and `tcflush(3)` takes it as its own
+/// argument, which is how it gets passed wrong; `TCOFLUSH` is "the output",
+/// and a console draws synchronously, so there is nothing to throw away.
+/// Discarding the input for it is a `tcdrain`-style call eating what the
+/// user typed.
+#[test]
+fn a_flush_of_the_output_leaves_the_input_queue_alone() {
+    let _alone = SERIAL.lock();
+    let sin = vt_stdin(VT);
+    const TCIFLUSH: usize = 0;
+    const TCOFLUSH: usize = 1;
+    const TCIOFLUSH: usize = 2;
+
+    sin.buf.lock().clear();
+    sin.push_bytes(b"typed");
+    assert_eq!(tty_ioctl(VT, TCFLSH as u32, TCOFLUSH), Ok(0));
+    assert_eq!(
+        sin.buf.lock().len(),
+        5,
+        "a flush of the output threw the input away"
+    );
+
+    assert_eq!(tty_ioctl(VT, TCFLSH as u32, TCIOFLUSH), Ok(0));
+    assert!(
+        sin.buf.lock().is_empty(),
+        "TCIOFLUSH left the input queue behind"
+    );
+
+    sin.push_bytes(b"typed");
+    assert_eq!(tty_ioctl(VT, TCFLSH as u32, TCIFLUSH), Ok(0));
+    assert!(sin.buf.lock().is_empty());
+
+    // A fourth value is `EINVAL`: a caller that got the selector wrong
+    // otherwise believes the queue was thrown away.
+    assert_eq!(
+        tty_ioctl(VT, TCFLSH as u32, 3),
+        Err(FsError::InvalidParam),
+        "a selector that is not one of the three was accepted"
+    );
+}

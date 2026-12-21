@@ -11,18 +11,11 @@
 
 extern crate std;
 
+use super::vt_test_sync::vt_test_lock as test_lock;
 use super::*;
 use kernel_hal::console::{
     kd_mode_vt, set_kd_mode_vt, GRAPHICS_VT, KD_GRAPHICS, KD_TEXT, KD_TEXT0, KD_TEXT1,
 };
-use std::sync::{Mutex, MutexGuard, OnceLock};
-
-fn test_lock() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
 
 /// Put `vt` in the state a compositor leaves it in: taken with
 /// `VT_SETMODE(VT_PROCESS)` by `owner`, and in graphics mode.
