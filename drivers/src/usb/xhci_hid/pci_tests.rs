@@ -352,3 +352,47 @@ fn cuenta_alta(_dev: Device) {
 fn cuenta_baja(_dev: &Device) -> bool {
     false
 }
+
+/// Un controlador que dice no tener direcciones de 64 bits (HCCPARAMS1.AC64 a
+/// cero) baja el tope de la memoria DMA **antes de la primera asignación**:
+/// la DCBAA, el anillo de comandos, el de eventos y la ERST se piden dentro de
+/// `XhciInner::new`, así que mirar AC64 después de arrancar —que es lo único
+/// que se hacía, y solo para imprimir un diagnóstico de HCHalted— llega tarde.
+#[test]
+fn un_controlador_sin_ac64_baja_el_tope_de_la_dma_antes_de_pedir_nada() {
+    let _poll = PollTurn::new();
+    let _msi = MsiTurn::new();
+    let _abs = AbsPointerTurn::new();
+    let hw = Hw::new(SLOTS, PORTS);
+    hw.set_auto_advance(1_000);
+    // AC64 fuera, CSZ y la cadena xECP como estaban.
+    hw.set_cap(0x10, 0);
+    super::dma::xhci_dma_unrestrict();
+
+    let _ = XhciDriverPci.init(&xhci_en(&hw), &None, Some(5));
+
+    assert_eq!(
+        super::dma::xhci_dma_limit(),
+        super::dma::XHCI_DMA32_LIMIT,
+        "el tope sigue en «donde sea» con un controlador de 32 bits"
+    );
+    super::dma::xhci_dma_unrestrict();
+}
+
+/// Y uno que sí las tiene no toca el tope: retener la memoria baja de la
+/// máquina sin necesidad se la quita a quien sí la necesita.
+#[test]
+fn un_controlador_con_ac64_deja_el_tope_donde_estaba() {
+    let _poll = PollTurn::new();
+    let _msi = MsiTurn::new();
+    let _abs = AbsPointerTurn::new();
+    let hw = Hw::new(SLOTS, PORTS);
+    hw.set_auto_advance(1_000);
+    super::dma::xhci_dma_unrestrict();
+
+    XhciDriverPci
+        .init(&xhci_en(&hw), &None, Some(5))
+        .expect("el controlador arranca");
+
+    assert_eq!(super::dma::xhci_dma_limit(), u64::MAX);
+}

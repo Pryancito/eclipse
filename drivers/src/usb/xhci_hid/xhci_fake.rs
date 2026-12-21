@@ -2034,6 +2034,13 @@ impl Hw {
         poke(base + 0x04, slots as u32 | ((ports as u32) << 24)); // HCSPARAMS1
         poke(base + 0x14, DBOFF as u32); // DBOFF
         poke(base + 0x18, RTSOFF as u32); // RTSOFF
+
+        // HCCPARAMS1 con AC64 (bit 0): este controlador pone en el bus 64 bits
+        // de direccion, que es lo que dice todo lo que se fabrica desde hace
+        // quince anos y lo que dice el `qemu-xhci`. Sin el bit, el driver
+        // retiene toda su memoria DMA por debajo de 4 GiB -- correcto, pero el
+        // monton del anfitrion esta por encima y no hay ninguna que darle.
+        poke(base + 0x10, 1);
         FAKE.with(|cell| {
             *cell.borrow_mut() = Some(Fake {
                 base,
@@ -2102,7 +2109,12 @@ impl Hw {
     /// Una capacidad USB Legacy Support en `off`, con el BIOS como dueño del
     /// controlador: la cadena xECP de HCCPARAMS1 la apunta y no sigue a nadie.
     pub(super) fn set_legacy_cap(&self, off: usize) {
-        poke(self.base + 0x10, ((off >> 2) as u32) << 16);
+        // OR, no una escritura entera: lo que ya haya en HCCPARAMS1 (AC64,
+        // CSZ) sigue siendo verdad despues de apuntar la cadena xECP.
+        poke(
+            self.base + 0x10,
+            peek(self.base + 0x10) | (((off >> 2) as u32) << 16),
+        );
         poke(self.base + off, 1 | LEGSUP_BIOS_OWNED);
         self.with(|st| st.legsup = Some(off));
     }

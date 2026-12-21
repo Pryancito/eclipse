@@ -248,143 +248,6 @@ pub fn pci_finish_msi_registrations() -> DeviceResult<()> {
     Ok(())
 }
 
-unsafe fn dma_alloc_pages(pages: usize) -> DeviceResult<(usize, usize)> {
-    let p = crate::bus::drivers_dma_alloc(pages);
-    if p == 0 {
-        return Err(DeviceError::DmaError);
-    }
-    Ok((phys_to_virt(p), p))
-}
-
-struct DmaBuf {
-    virt: usize,
-    phys: usize,
-    len: usize,
-}
-
-impl DmaBuf {
-    fn new(len: usize, align: usize) -> DeviceResult<Self> {
-        let pages = len.div_ceil(PAGE_SIZE);
-        let ap = align.div_ceil(PAGE_SIZE);
-        let pages = pages.max(ap);
-        let (virt, phys) = unsafe { dma_alloc_pages(pages)? };
-        unsafe {
-            core::ptr::write_bytes(virt as *mut u8, 0, pages * PAGE_SIZE);
-        }
-        Ok(Self {
-            virt,
-            phys,
-            len: pages * PAGE_SIZE,
-        })
-    }
-
-    fn write_u32(&self, off: usize, v: u32) {
-        unsafe {
-            ((self.virt + off) as *mut u32).write_volatile(v);
-        }
-    }
-
-    fn read_u32(&self, off: usize) -> u32 {
-        unsafe { ((self.virt + off) as *const u32).read_volatile() }
-    }
-
-    fn read_u64(&self, off: usize) -> u64 {
-        let lo = self.read_u32(off) as u64;
-        let hi = self.read_u32(off + 4) as u64;
-        lo | (hi << 32)
-    }
-
-    fn write_u64(&self, off: usize, v: u64) {
-        self.write_u32(off, v as u32);
-        self.write_u32(off + 4, (v >> 32) as u32);
-    }
-
-    fn read_into(&self, off: usize, dst: &mut [u8]) {
-        let n = dst.len().min(self.len.saturating_sub(off));
-        if n == 0 {
-            return;
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping((self.virt + off) as *const u8, dst.as_mut_ptr(), n);
-        }
-    }
-
-    /// Pareja de `read_into`: mete `src` en el bufer y devuelve cuantos bytes
-    /// entraron de verdad.
-    ///
-    /// Devuelve la cuenta en vez de `()` a proposito. Si el bufer se queda
-    /// corto, una escritura que no se enterase mandaria al disco un CBW que
-    /// dice «un sector» con medio sector de datos viejos detras, y el disco lo
-    /// escribiria sin protestar. Quien llama compara y aborta.
-    #[must_use]
-    fn write_from(&self, off: usize, src: &[u8]) -> usize {
-        let n = src.len().min(self.len.saturating_sub(off));
-        if n == 0 {
-            return 0;
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), (self.virt + off) as *mut u8, n);
-        }
-        n
-    }
-
-    fn sub_phys(&self, off: usize) -> u64 {
-        (self.phys + off) as u64
-    }
-
-    /// Give up ownership without freeing.
-    ///
-    /// Used on every error path where a command or a control transfer did not
-    /// complete: the controller may still be mid-DMA into this buffer, and
-    /// handing those pages back to the kernel allocator would let it scribble
-    /// over whatever is allocated there next. Leaking a few pages beats a
-    /// corruption that surfaces somewhere else entirely.
-    fn leak(self) {
-        core::mem::forget(self);
-    }
-
-    fn flush(&self, off: usize, len: usize) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let mut addr = self.virt + off;
-            let end = addr + len;
-            while addr < end {
-                unsafe {
-                    _mm_clflush(addr as *const u8);
-                }
-                addr += 64;
-            }
-            unsafe {
-                _mm_mfence();
-            }
-        }
-        let _ = (off, len);
-    }
-}
-
-impl Drop for DmaBuf {
-    /// Return the pages to the kernel.
-    ///
-    /// Until this existed the driver never freed a single DMA page: every
-    /// enumeration attempt leaked its input contexts and descriptor buffers
-    /// (a dozen pages a go, and a failed port is retried), and unplugging a
-    /// device leaked its whole device context, its transfer rings and its
-    /// report buffers. Plugging a mouse in and out was a slow memory leak with
-    /// no ceiling.
-    ///
-    /// Everything the controller can still be looking at is handed away with
-    /// [`DmaBuf::leak`] instead, so reaching here means the hardware is done
-    /// with these pages.
-    fn drop(&mut self) {
-        if self.phys == 0 || self.len == 0 {
-            return;
-        }
-        unsafe {
-            crate::bus::dma_dealloc(self.phys, self.len / PAGE_SIZE);
-        }
-    }
-}
-
 pub struct XhciMmio {
     cap_base: usize,
     cap_len: u64,
@@ -393,6 +256,10 @@ pub struct XhciMmio {
     db_base: usize,
     bar_size: usize,
 }
+
+/// La memoria DMA del controlador y su tope de direccion, en su propio fichero.
+mod dma;
+use dma::{xhci_dma32, xhci_dma_restrict, DmaBuf, XHCI_DMA32_LIMIT};
 
 /// La ventana de registros y el handoff del BIOS, en su propio fichero.
 mod mmio;
@@ -2362,6 +2229,39 @@ fn config_interfaces(raw: &[u8]) -> (Vec<IfaceRecord>, u8) {
 /// `wMaxPacketSize` viene enmascarado a sus bits 10:0: los 12:11 son el campo
 /// de transacciones adicionales de alta velocidad y no pueden colarse en el
 /// Max Packet Size del contexto del endpoint.
+/// What a device's `bMaxPacketSize0` means in bytes, for a device at PORTSC
+/// speed code `speed`, or `None` when the byte says nothing this speed
+/// allows and the size EP0 was opened with has to stand.
+///
+/// **On SuperSpeed the byte is an exponent, not a count** (USB 3.2 §9.6.1):
+/// the only value a SuperSpeed device may report is 9, and it means 2^9 =
+/// 512 bytes. Read as a count, that 9 went into an Evaluate Context as a Max
+/// Packet Size of nine bytes -- over the 512 the context had been opened
+/// with correctly -- and every control transfer after it was being cut into
+/// nine-byte packets by a device sending 512. That is the enumeration of a
+/// USB 3.0 device failing at the configuration descriptor.
+///
+/// Below SuperSpeed the byte is a count, and USB 2.0 §9.6.1 allows exactly
+/// 8 for low speed, 64 for high speed, and 8, 16, 32 or 64 for full speed.
+/// Anything else is a device making something up, and a Max Packet Size the
+/// spec does not list is a Parameter Error on a strict controller.
+fn ep0_max_packet(speed: u8, raw: u8) -> Option<u32> {
+    match speed {
+        // Low speed: 8 bytes, and nothing else exists.
+        2 => (raw == 8).then_some(8),
+        // Full speed.
+        1 => matches!(raw, 8 | 16 | 32 | 64).then(|| raw as u32),
+        // High speed.
+        3 => (raw == 64).then_some(64),
+        // SuperSpeed and above: an exponent. 9 is the only legal one; a
+        // smaller one is still honoured as an exponent (it is what the field
+        // means at this speed) as long as it names at least one packet of 8
+        // bytes, which is the floor every speed shares.
+        4..=6 => (3..=9).contains(&raw).then(|| 1u32 << raw),
+        _ => None,
+    }
+}
+
 fn class_int_in_endpoint(raw: &[u8], class: u8) -> Option<(u8, u16, u8)> {
     let mut inside = false;
     for (dt, d) in config_descriptors(raw) {
@@ -4001,8 +3901,15 @@ impl XhciInner {
             port, vid, pid, raw_desc[4]
         );
 
-        let real_mps = raw_desc[7] as u32;
-        if real_mps != mps && real_mps >= 8 {
+        let said = ep0_max_packet(speed, raw_desc[7]);
+        if said.is_none() {
+            warn!(
+                "[xhci] slot={} speed={} bMaxPacketSize0={} is not a size this speed \
+                 allows; EP0 stays at {}",
+                slot, speed, raw_desc[7], mps
+            );
+        }
+        if let Some(real_mps) = said.filter(|m| *m != mps) {
             let ic_upd = DmaBuf::new(input_sz, 64)?;
             // Add EP0 (A1) only, like `xhci_check_maxpacket` in Linux: with A0
             // clear the Slot Context is not evaluated, so we cannot disturb
@@ -7298,8 +7205,19 @@ impl XhciUsbHid {
         bar_size: usize,
         msi_vector: usize,
     ) -> DeviceResult<Arc<Self>> {
-        let _ = dev;
         let mmio = XhciMmio::from_virt(mmio_vaddr, bar_size)?;
+        // Before the first allocation, not after: the DCBAA, the command ring,
+        // the event ring and the ERST are all taken inside `XhciInner::new`,
+        // and a controller with AC64 clear can reach none of them above 4 GiB.
+        let pci_id = (dev.id.vendor_id as u32) << 16 | dev.id.device_id as u32;
+        if xhci_dma32(mmio.read_cap(0x10), pci_id) {
+            warn!(
+                "[xhci] {:04x}:{:04x} reaches 32-bit addresses only; every DMA \
+                 structure is held at or below {:#x}",
+                dev.id.vendor_id, dev.id.device_id, XHCI_DMA32_LIMIT
+            );
+            xhci_dma_restrict(XHCI_DMA32_LIMIT);
+        }
         let hcsp = mmio.read_cap(4);
         let max_slots = (hcsp & 0xff) as u8;
         if max_slots == 0 {
@@ -7841,6 +7759,8 @@ impl PciDriver for XhciDriverPci {
     }
 }
 
+#[cfg(test)]
+mod dma_tests;
 #[cfg(test)]
 mod tests;
 

@@ -408,3 +408,91 @@ fn un_puerto_que_no_entrena_no_se_enumera() {
     );
     assert!(x.devs.is_empty(), "ha salido un dispositivo de la nada");
 }
+
+// ——— El tamaño de EP0 que dice el descriptor (XHCI-001) ———
+
+/// 4 = SuperSpeed Gen1 en el código de velocidad de PORTSC.
+const SS: u8 = 4;
+
+/// Lo que `bMaxPacketSize0` significa a cada velocidad, que no es lo mismo a
+/// todas: por encima de alta velocidad es un **exponente**.
+#[test]
+fn b_max_packet_size0_es_un_exponente_en_superspeed() {
+    // El único valor que un dispositivo SuperSpeed puede decir, y los 512
+    // bytes que significa. Leído como una cuenta eran nueve.
+    assert_eq!(ep0_max_packet(SS, 9), Some(512));
+    assert_eq!(ep0_max_packet(5, 9), Some(512));
+    assert_eq!(ep0_max_packet(6, 9), Some(512));
+    // Y por debajo, una cuenta de bytes: el mismo 9 no es ni un exponente ni
+    // un tamaño que ninguna velocidad permita.
+    assert_eq!(ep0_max_packet(FS, 9), None);
+    assert_eq!(ep0_max_packet(HS, 9), None);
+    assert_eq!(ep0_max_packet(2, 9), None);
+}
+
+/// Los tamaños que cada velocidad permite (USB 2.0 §9.6.1), y nada más.
+#[test]
+fn solo_se_acepta_un_tamano_de_ep0_que_la_velocidad_permita() {
+    // Baja velocidad: ocho, y no existe otro.
+    assert_eq!(ep0_max_packet(2, 8), Some(8));
+    assert_eq!(ep0_max_packet(2, 64), None);
+    // Plena velocidad: los cuatro.
+    for raw in [8u8, 16, 32, 64] {
+        assert_eq!(ep0_max_packet(FS, raw), Some(raw as u32));
+    }
+    assert_eq!(ep0_max_packet(FS, 7), None);
+    assert_eq!(ep0_max_packet(FS, 128), None);
+    assert_eq!(ep0_max_packet(FS, 0), None);
+    // Alta velocidad: 64 y solo 64.
+    assert_eq!(ep0_max_packet(HS, 64), Some(64));
+    assert_eq!(ep0_max_packet(HS, 8), None);
+    // Un código de velocidad que no es ninguna de las seis no dice nada.
+    assert_eq!(ep0_max_packet(0, 64), None);
+    assert_eq!(ep0_max_packet(7, 9), None);
+}
+
+/// Un SuperSpeed que dice 9 ya está configurado: EP0 se abrió a 512 y 2^9 son
+/// 512, así que no hay nada que evaluar. Lo que este test prohíbe es el
+/// Evaluate Context que ponía el contexto de EP0 a **nueve bytes** sobre los
+/// 512 buenos, que es la primera mitad del hallazgo.
+#[test]
+fn un_superspeed_que_dice_nueve_no_baja_ep0_a_nueve_bytes() {
+    let hw = Hw::new(SLOTS, PORTS);
+    let mut x = hw.inner(SLOTS, PORTS, 0);
+    x.reset_and_run().expect("el controlador arranca");
+    hw.plug(1, SS, FakeDev::mouse().with_mps0(9));
+
+    x.setup_device(DevTopo::root(1), SS)
+        .expect("el ratón SuperSpeed enumera");
+
+    assert!(
+        !hw.eval_mps().contains(&9),
+        "EP0 configurado a nueve bytes en SuperSpeed: {:?}",
+        hw.eval_mps()
+    );
+    assert!(
+        hw.eval_mps().is_empty(),
+        "2^9 son los 512 con los que EP0 se abrió; sobra el Evaluate Context: {:?}",
+        hw.eval_mps()
+    );
+}
+
+/// Y un descriptor que dice algo que su velocidad no permite deja EP0 como
+/// estaba, en vez de escribir el número en el contexto.
+#[test]
+fn un_tamano_de_ep0_imposible_deja_el_contexto_como_estaba() {
+    let hw = Hw::new(SLOTS, PORTS);
+    let mut x = hw.inner(SLOTS, PORTS, 0);
+    x.reset_and_run().expect("el controlador arranca");
+    // 9 a plena velocidad: ni uno de los cuatro tamaños, ni un exponente.
+    hw.plug(1, FS, FakeDev::mouse().with_mps0(9));
+
+    x.setup_device(DevTopo::root(1), FS)
+        .expect("el ratón enumera igual");
+
+    assert!(
+        hw.eval_mps().is_empty(),
+        "se ha evaluado un tamaño de EP0 que plena velocidad no permite: {:?}",
+        hw.eval_mps()
+    );
+}
