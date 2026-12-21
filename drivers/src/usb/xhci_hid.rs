@@ -34,11 +34,48 @@ fn timer_now_us() -> u64 {
     unsafe { drivers_timer_now_as_micros() }
 }
 
+/// Spins allowed per microsecond of the wait's deadline.
+///
+/// One turn of these loops is a `timer_now_us` (a TSC read and a divide, some
+/// tens of cycles) plus a `spin_loop`, so a microsecond of real time buys
+/// about a hundred turns on current hardware. A thousand is that with ten
+/// times the headroom: on a clock that moves, the deadline always wins and
+/// this bound is never what ends a wait.
+const XHCI_WAIT_SPINS_PER_US: u64 = 1_000;
+
+/// The fewest spins any wait gets, however short its deadline.
+///
+/// `xhci_spin_delay_us(1)` must not come out of the spin bound on a machine
+/// whose clock has a coarse tick: the bound is the stuck-clock guard, not the
+/// timer.
+const XHCI_WAIT_SPINS_MIN: u64 = 100_000;
+
+/// The most spins any wait gets, however long its deadline. **This is what
+/// bounds a stuck clock**, so it is a time budget in disguise: twenty million
+/// turns is a couple of hundred milliseconds of spinning, once, and then the
+/// wait gives up.
+const XHCI_WAIT_SPINS_MAX: u64 = 20_000_000;
+
+/// How many turns a wait with a `timeout_us` deadline may spin before it gives
+/// up on the clock.
+///
+/// Both bounds are real and the audit asked for both: a deadline in time, and
+/// a cap on iterations for when the clock does not move. What this used to be
+/// was `500_000_000.max(timeout_us * 500)` -- a **floor** of five hundred
+/// million, despite the comment above it saying it capped the iterations, and
+/// a slope on top of it. A five-second wait was allowed two and a half
+/// thousand million turns; a one-microsecond delay was allowed five hundred
+/// million. With a TSC that has not started moving yet -- which is what boot
+/// looks like on some firmware -- that is minutes of a core at a hundred
+/// percent, per wait.
+///
+/// Now it is a ceiling that grows with the deadline between a floor and a
+/// cap, saturating instead of overflowing.
 #[inline(always)]
 fn xhci_wait_spin_limit(timeout_us: u64) -> u64 {
-    // Cap spin iterations so a stuck TSC timer cannot block boot for minutes.
-    // (Previously timeout_us * 50_000 allowed billions of iterations at 80%.)
-    500_000_000u64.max(timeout_us.saturating_mul(500))
+    timeout_us
+        .saturating_mul(XHCI_WAIT_SPINS_PER_US)
+        .clamp(XHCI_WAIT_SPINS_MIN, XHCI_WAIT_SPINS_MAX)
 }
 
 #[inline(always)]
@@ -114,7 +151,6 @@ const PORT_ENUM_MAX_RETRIES: u8 = 3;
 /// reintento.
 const EP_RESET_MAX_TRIES: u8 = 4;
 const XHCI_MAX_XECP_TRAVERSAL: usize = 256;
-const XHCI_WAIT_SPIN_FACTOR: u64 = 50_000;
 
 // ——— USB legacy (EHCI/OHCI/UHCI) ———
 //
@@ -263,6 +299,13 @@ pub struct XhciMmio {
     db_base: usize,
     bar_size: usize,
 }
+
+/// Lo que dice un descriptor de configuracion de USB, en su propio fichero.
+mod descriptors;
+use descriptors::{
+    class_int_in_endpoint, config_descriptors, config_interfaces, ep0_max_packet,
+    periodic_burst_and_esit, ss_companion, usb_class_name, UsbDev,
+};
 
 /// La memoria DMA del controlador y su tope de direccion, en su propio fichero.
 mod dma;
@@ -2119,175 +2162,6 @@ struct HubDev {
 /// dos o tres; ocho cubre un receptor inalámbrico con todo lo que lleva.
 const MAX_IFACES_RECORDED: usize = 8;
 
-/// Una interfaz tal como la declara el descriptor de configuración.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct IfaceRecord {
-    num: u8,
-    class: u8,
-    subclass: u8,
-    proto: u8,
-}
-
-/// Un dispositivo USB enumerado, con driver o sin él.
-///
-/// Antes de esto el driver solo se acordaba de lo que podía usar: una interfaz
-/// HID en [`XhciInner::hids`], un hub en [`XhciInner::hubs`]. Todo lo demás se
-/// direccionaba, se configuraba y se olvidaba, así que a la pregunta «¿el
-/// sistema ve mi pendrive?» no se podía contestar ni que sí ni que no. Esta
-/// lista es lo que la contesta, y es el punto de partida de cualquier driver de
-/// clase que venga despues.
-struct UsbDev {
-    slot: u8,
-    topo: DevTopo,
-    speed: u8,
-    vid: u16,
-    pid: u16,
-    /// `bDeviceClass` / `bDeviceSubClass` / `bDeviceProtocol`.
-    class: u8,
-    subclass: u8,
-    proto: u8,
-    ifaces: Vec<IfaceRecord>,
-    /// Interfaces que el descriptor declaraba y no caben en `ifaces`.
-    ifaces_dropped: u8,
-}
-
-/// El nombre de una clase USB, para que un volcado se lea sin la tabla delante.
-///
-/// Son los códigos que `usb.org` asigna y que de verdad aparecen en una
-/// máquina; cualquier otro sale como su número en hexadecimal.
-fn usb_class_name(class: u8) -> &'static str {
-    match class {
-        0x00 => "por interfaz",
-        0x01 => "audio",
-        0x02 => "cdc",
-        USB_CLASS_HID => "hid",
-        0x05 => "fisico",
-        0x06 => "imagen",
-        0x07 => "impresora",
-        0x08 => "almacenamiento",
-        USB_CLASS_HUB => "hub",
-        0x0a => "datos-cdc",
-        0x0b => "tarjeta-chip",
-        0x0d => "seguridad",
-        0x0e => "video",
-        0x0f => "salud",
-        0x10 => "audio-video",
-        // USB-IF: 0x11 es Billboard Device (el que anuncia los modos
-        // alternativos de un USB-C), no una pantalla; 0x12 es USB Type-C
-        // Bridge. Linux: `USB_CLASS_BILLBOARD` 0x11 en usb/ch9.h.
-        0x11 => "billboard",
-        0x12 => "puente-usb-c",
-        0xdc => "diagnostico",
-        0xe0 => "inalambrico",
-        0xef => "varios",
-        0xfe => "especifico",
-        0xff => "del fabricante",
-        _ => "?",
-    }
-}
-
-/// Recorre un descriptor de configuración entregando cada descriptor suyo como
-/// `(bDescriptorType, cuerpo)`, y para en cuanto uno no cabe o miente sobre su
-/// longitud. Un `bLength` de 0 o 1 colgaría el recorrido.
-fn config_descriptors(raw: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    let mut o = 0usize;
-    core::iter::from_fn(move || {
-        if o + 2 > raw.len() {
-            return None;
-        }
-        let dl = raw[o] as usize;
-        if dl < 2 || o + dl > raw.len() {
-            return None;
-        }
-        let d = &raw[o..o + dl];
-        o += dl;
-        Some((d[1], d))
-    })
-}
-
-/// Las interfaces que declara un descriptor de configuración, en orden, y
-/// cuántas se quedaron fuera por el tope de [`MAX_IFACES_RECORDED`].
-///
-/// Solo el ajuste alternativo 0 de cada una: `bAlternateSetting` distinto de
-/// cero es otra cara de la MISMA interfaz, y contarlas por separado llena la
-/// lista de duplicados y desplaza a las interfaces de verdad.
-fn config_interfaces(raw: &[u8]) -> (Vec<IfaceRecord>, u8) {
-    let mut out: Vec<IfaceRecord> = Vec::new();
-    let mut dropped = 0u8;
-    for (dt, d) in config_descriptors(raw) {
-        if dt != USB_DESC_IFACE || d.len() < 9 || d[3] != 0 {
-            continue;
-        }
-        if out.len() < MAX_IFACES_RECORDED {
-            out.push(IfaceRecord {
-                num: d[2],
-                class: d[5],
-                subclass: d[6],
-                proto: d[7],
-            });
-        } else {
-            dropped = dropped.saturating_add(1);
-        }
-    }
-    (out, dropped)
-}
-
-/// El endpoint de interrupción IN de la primera interfaz de clase `class`:
-/// `(bEndpointAddress, wMaxPacketSize, bInterval)`.
-///
-/// `wMaxPacketSize` viene enmascarado a sus bits 10:0: los 12:11 son el campo
-/// de transacciones adicionales de alta velocidad y no pueden colarse en el
-/// Max Packet Size del contexto del endpoint.
-/// What a device's `bMaxPacketSize0` means in bytes, for a device at PORTSC
-/// speed code `speed`, or `None` when the byte says nothing this speed
-/// allows and the size EP0 was opened with has to stand.
-///
-/// **On SuperSpeed the byte is an exponent, not a count** (USB 3.2 §9.6.1):
-/// the only value a SuperSpeed device may report is 9, and it means 2^9 =
-/// 512 bytes. Read as a count, that 9 went into an Evaluate Context as a Max
-/// Packet Size of nine bytes -- over the 512 the context had been opened
-/// with correctly -- and every control transfer after it was being cut into
-/// nine-byte packets by a device sending 512. That is the enumeration of a
-/// USB 3.0 device failing at the configuration descriptor.
-///
-/// Below SuperSpeed the byte is a count, and USB 2.0 §9.6.1 allows exactly
-/// 8 for low speed, 64 for high speed, and 8, 16, 32 or 64 for full speed.
-/// Anything else is a device making something up, and a Max Packet Size the
-/// spec does not list is a Parameter Error on a strict controller.
-fn ep0_max_packet(speed: u8, raw: u8) -> Option<u32> {
-    match speed {
-        // Low speed: 8 bytes, and nothing else exists.
-        2 => (raw == 8).then_some(8),
-        // Full speed.
-        1 => matches!(raw, 8 | 16 | 32 | 64).then(|| raw as u32),
-        // High speed.
-        3 => (raw == 64).then_some(64),
-        // SuperSpeed and above: an exponent. 9 is the only legal one; a
-        // smaller one is still honoured as an exponent (it is what the field
-        // means at this speed) as long as it names at least one packet of 8
-        // bytes, which is the floor every speed shares.
-        4..=6 => (3..=9).contains(&raw).then(|| 1u32 << raw),
-        _ => None,
-    }
-}
-
-fn class_int_in_endpoint(raw: &[u8], class: u8) -> Option<(u8, u16, u8)> {
-    let mut inside = false;
-    for (dt, d) in config_descriptors(raw) {
-        if dt == USB_DESC_IFACE && d.len() >= 9 {
-            inside = d[5] == class;
-        }
-        if dt == USB_DESC_EP && d.len() >= 7 && inside {
-            let addr = d[2];
-            // Interrupción (bmAttributes bits 1:0 = 3) y dirección IN.
-            if (addr & 0x80) != 0 && (d[3] & 3) == 3 {
-                return Some((addr, u16::from_le_bytes([d[4], d[5]]) & 0x7ff, d[6]));
-            }
-        }
-    }
-    None
-}
-
 // ——— Almacenamiento masivo: Bulk-Only Transport y SCSI ———
 
 const USB_CLASS_MASS_STORAGE: u8 = 0x08;
@@ -2836,8 +2710,20 @@ impl XhciInner {
             } else if etype == 34 {
                 // TRB_EVT_PORT_STATUS: diferir para evitar re-entrada recursiva
                 // durante la enumeración (pop_ev -> try_port_hid -> pop_ev).
+                // Bounded at BOTH ends. Only zero was rejected, and
+                // `handle_port_status_change` turns this straight into an MMIO
+                // offset: `0x400 + (port_id - 1) * 0x10`. A controller (or a
+                // stale or replayed event) naming port 255 on a four-port
+                // controller therefore read and WROTE PORTSC at 0x19f0, which
+                // is past the operational window and, on a 128 KiB BAR, past
+                // whatever the register map ends with.
                 let port_id = ((trb.p >> 24) & 0xff) as u8;
-                if port_id >= 1 && !self.pending_port_changes.contains(&port_id) {
+                if !(1..=self.max_ports).contains(&port_id) {
+                    warn!(
+                        "[xhci] Port Status Change con puerto {} fuera de rango (max {})",
+                        port_id, self.max_ports
+                    );
+                } else if !self.pending_port_changes.contains(&port_id) {
                     self.pending_port_changes.push(port_id);
                 }
             }
@@ -4294,7 +4180,7 @@ impl XhciInner {
     /// Busca el endpoint de interrupción IN de la interfaz de clase hub en el
     /// descriptor de configuración. Un hub tiene exactamente uno (USB 2.0
     /// §11.12.1) y es por donde avisa de sus cambios de puerto.
-    fn hub_status_endpoint(&mut self, slot: u8) -> DeviceResult<(u8, u16, u8)> {
+    fn hub_status_endpoint(&mut self, slot: u8) -> DeviceResult<(u8, u16, u8, Option<Vec<u8>>)> {
         let sniff = DmaBuf::new(64, 64)?;
         sniff.flush(0, 64);
         if let Err(e) = self.ep0_control_in(slot, trb_setup(0x80, 0x06, 0x0200, 0, 9, 3), &sniff, 9)
@@ -4332,13 +4218,28 @@ impl XhciInner {
     /// Si falla, el hub se queda con el sondeo de [`Self::scan_hubs_if_due`]:
     /// más lento, pero un hub mudo sería peor.
     fn arm_hub_status_endpoint(&mut self, slot: u8, csz: usize, ports: u8) -> DeviceResult<()> {
-        let (ep_addr, mps, interval) = self.hub_status_endpoint(slot)?;
+        let (ep_addr, w_max_packet, interval, companion) = self.hub_status_endpoint(slot)?;
+        let mps = w_max_packet & 0x7ff;
+        let burst_esit = periodic_burst_and_esit(
+            self.slot_speed[slot as usize],
+            w_max_packet,
+            companion.as_deref(),
+        );
         // El mapa de bits nunca pasa de 16 bytes (15 puertos + el bit del hub),
         // pero se le deja el paquete entero del endpoint para que un hub que
         // mande más no desborde a Babble.
         let len = hub_change_bytes(ports).max(mps as usize).max(2);
-        let dci =
-            self.configure_endpoint(slot, csz, ep_addr, EP_TYPE_INT_IN, mps, interval, len, 16)?;
+        let dci = self.configure_endpoint(
+            slot,
+            csz,
+            ep_addr,
+            EP_TYPE_INT_IN,
+            mps,
+            interval,
+            len,
+            16,
+            burst_esit,
+        )?;
         let buf = DmaBuf::new(len, 64)?;
         // Evict the zeroing `DmaBuf::new` just did before the controller starts
         // DMA-ing into it, igual que los búferes de informe HID.
@@ -4959,6 +4860,9 @@ impl XhciInner {
             0,
             MAX_HID_TD,
             64,
+            // Un endpoint bulk no reserva ancho de banda: no tiene intervalo
+            // de servicio, asi que no tiene Max ESIT Payload.
+            (0, 0),
         )?;
         let dci_out = self.configure_endpoint(
             slot,
@@ -4969,6 +4873,7 @@ impl XhciInner {
             0,
             MAX_HID_TD,
             64,
+            (0, 0),
         )?;
         // GET_MAX_LUN es opcional: un STALL significa una sola unidad logica.
         let max_lun = self.msc_max_lun(slot, iface).unwrap_or(0);
@@ -5361,13 +5266,23 @@ impl XhciInner {
                     // wMaxPacketSize bits 10:0 are the size; bits 12:11 are
                     // the HS additional-transactions field and must not leak
                     // into the endpoint context's MPS field.
-                    let mps = u16::from_le_bytes([raw[o + 4], raw[o + 5]]) & 0x7ff;
+                    let w_max_packet = u16::from_le_bytes([raw[o + 4], raw[o + 5]]);
+                    let mps = w_max_packet & 0x7ff;
                     let interval = raw[o + 6];
                     if (addr & 0x80) != 0 && (attr & 3) == 3 {
-                        // Interrupt IN
+                        // Interrupt IN. The transactions per interval come
+                        // from the two bits just masked off the packet size on
+                        // high speed, and from the companion descriptor on
+                        // SuperSpeed; without them the controller reserves
+                        // bandwidth for one packet an interval.
+                        let burst_esit = periodic_burst_and_esit(
+                            self.slot_speed[slot as usize],
+                            w_max_packet,
+                            ss_companion(&raw, o),
+                        );
                         if let Err(_e) = self.init_single_hid(
                             slot, csz, port, iface, proto, subclass, rlen, addr, mps, interval,
-                            vid, pid,
+                            vid, pid, burst_esit,
                         ) {}
                     }
                 }
@@ -5507,6 +5422,10 @@ impl XhciInner {
     /// delicada --copiar el Slot Context entero cuando A0=1, subir Context
     /// Entries, el intervalo y el Max ESIT Payload-- es la misma y tener
     /// varias copias de ella es como se rompe una.
+    /// `burst_esit` is `(Max Burst Size, Max ESIT Payload)` from
+    /// [`periodic_burst_and_esit`]; `(0, 0)` for an endpoint that reserves no
+    /// bandwidth, which is every bulk endpoint.
+    #[allow(clippy::too_many_arguments)]
     fn configure_endpoint(
         &mut self,
         slot: u8,
@@ -5517,6 +5436,7 @@ impl XhciInner {
         interval: u8,
         avg_trb_len: usize,
         ring_trbs: usize,
+        burst_esit: (u32, u32),
     ) -> DeviceResult<u8> {
         let dci = dci_from_ep_addr(ep_addr).ok_or(DeviceError::InvalidParam)? as usize;
 
@@ -5559,22 +5479,30 @@ impl XhciInner {
         );
 
         // Endpoint Context DW1: Error Count field (bits 2:1) = 3 (value 3 << 1 = 0b110),
-        // EP Type, Max Packet Size.  Error Count = 3 allows up to 3 retries after failure.
-        let ep_ty = (3u32 << 1) | ep_type | ((mps as u32) << 16);
+        // EP Type, Max Burst Size (bits 15:8), Max Packet Size.  Error Count = 3
+        // allows up to 3 retries after failure.
+        //
+        // Max Burst Size used to be left at zero for every endpoint, which
+        // tells the controller "one packet per service interval" whatever the
+        // device said. See [`periodic_burst_and_esit`].
+        let (max_burst, max_esit) = burst_esit;
+        let ep_ty = (3u32 << 1) | ep_type | ((max_burst & 0xff) << 8) | ((mps as u32) << 16);
         cfg.write_u32(ep_off + 4, ep_ty);
         let ir = XferRing::new(ring_trbs)?;
         let irp = ir.ring_phys() | 1; // DCS = 1
         cfg.write_u64(ep_off + 8, irp);
         // Endpoint Context DW4: Max ESIT Payload Lo (bits 31:16) and Average
         // TRB Length (bits 15:0). DW4 exists for 32-byte contexts too (CSZ only
-        // changes the stride), and an interrupt endpoint's Max ESIT Payload is
-        // its max packet size; it used to be left at 0, which stricter xHCs
-        // may reject with Parameter Error or use to under-reserve bandwidth.
+        // changes the stride). It used to be the max packet size flat, which is
+        // the payload of a periodic endpoint that moves ONE packet per service
+        // interval; a high-speed endpoint with additional transactions, or a
+        // SuperSpeed one with a burst, moves several and the controller then
+        // reserves a fraction of the bandwidth it needs.
         // Un endpoint bulk no reserva ancho de banda, así que su Max ESIT
         // Payload es 0 y solo lleva la longitud media de TRB.
         cfg.write_u32(
             ep_off + 16,
-            (if bulk { 0 } else { (mps as u32) << 16 }) | ((avg_trb_len as u32) & 0xffff),
+            (if bulk { 0 } else { (max_esit & 0xffff) << 16 }) | ((avg_trb_len as u32) & 0xffff),
         );
         let ridx = Self::ri(slot, dci as u8);
         if let Some(old) = self.xfer_rings[ridx].replace(ir) {
@@ -5610,6 +5538,7 @@ impl XhciInner {
         interval: u8,
         vid: u16,
         pid: u16,
+        burst_esit: (u32, u32),
     ) -> DeviceResult<()> {
         let mut report_desc: ([u8; REPORT_DESC_SNAPSHOT], usize) = ([0; REPORT_DESC_SNAPSHOT], 0);
         let mut parsed = HidDescInfo::default();
@@ -5707,6 +5636,7 @@ impl XhciInner {
             interval,
             report_len,
             64,
+            burst_esit,
         )? as usize;
         let ridx = Self::ri(slot, dci as u8);
 
@@ -6350,6 +6280,16 @@ impl XhciInner {
     }
 
     fn handle_port_status_change(&mut self, port_id: u8) -> DeviceResult<()> {
+        // Belt and braces: `pop_ev` already rejects a port out of range, but
+        // this is where the number becomes an address and the function is
+        // reached from three places.
+        if !(1..=self.max_ports).contains(&port_id) {
+            error!(
+                "[xhci] handle_port_status_change con puerto {} fuera de rango (max {})",
+                port_id, self.max_ports
+            );
+            return Err(DeviceError::InvalidParam);
+        }
         let off = 0x400 + (port_id as usize - 1) * 0x10;
         let sc = self.mmio.read_op(off);
         // Acknowledge the change bits we are about to act on FIRST, and only
@@ -7316,6 +7256,9 @@ impl XhciUsbHid {
             return Err(DeviceError::InvalidParam);
         }
         let max_ports = ((hcsp >> 24) & 0xff) as u8;
+        // Now that the slot and port counts are known, the whole register map
+        // can be checked against the BAR -- not just the three window bases.
+        mmio.check_windows(max_slots, max_ports)?;
         let mut inner = XhciInner::new(mmio, max_slots, max_ports, msi_vector)?;
         inner.reset_and_run()?;
         // `make qemu` feeds labwc through QEMU's `usb-kbd` + `usb-tablet` on
@@ -7796,8 +7739,19 @@ impl PciDriver for XhciDriverPci {
 
         let base_addr = (addr as usize) & !0xfff;
         let offset = (addr as usize) & 0xfff;
-        let map_len =
-            ((len.min(usize::MAX as u64) as usize + offset + 0xfff) & !0xfff).max(128 * 1024);
+        let bar_len = len.min(usize::MAX as u64) as usize;
+        let map_len = ((bar_len + offset + 0xfff) & !0xfff).max(128 * 1024);
+        // **The mapped size is not the BAR size.** `map_len` rounds up to a
+        // page and then takes a floor of 128 KiB, because that is how much has
+        // to be mapped for the window to be usable at all; handing that to
+        // `probe` as the BAR's size told every bounds check that a 4 KiB BAR
+        // was 128 KiB, so an access thirty pages past the end of the PCI
+        // resource passed. What the bounds checks need is what the resource
+        // really has from where the window starts.
+        // `offset` is the BAR address's own sub-page bits, so the resource
+        // runs `bar_len` bytes from `vaddr`, which is where the window starts;
+        // the `min` only guards against a mapper that gave back less.
+        let bar_size = bar_len.min(map_len - offset);
 
         // Through the base the mapper returns, with the BAR's own low bits as
         // the offset: see `bus::resolve_window`.
@@ -7838,7 +7792,7 @@ impl PciDriver for XhciDriverPci {
 
         // Handle xHCI
         if dev.id.prog_if == 0x30 {
-            let input = XhciUsbHid::probe(dev, vaddr, map_len, vector)?;
+            let input = XhciUsbHid::probe(dev, vaddr, bar_size, vector)?;
             if vector != NO_MSI_VECTOR {
                 pci_note_pending_msi(vector, input.clone());
             }
@@ -7862,6 +7816,8 @@ impl PciDriver for XhciDriverPci {
     }
 }
 
+#[cfg(test)]
+mod bandwidth_tests;
 #[cfg(test)]
 mod dma_tests;
 #[cfg(test)]

@@ -904,6 +904,26 @@ impl FakeDev {
     }
 
     /// `bMaxPacketSize0` que anuncia el descriptor de dispositivo.
+    /// El `wMaxPacketSize` del **último** endpoint de la configuración, con
+    /// sus bits 12:11 incluidos: así se declara un endpoint de alta velocidad
+    /// que pide dos o tres transacciones por microtrama.
+    pub(super) fn with_endpoint_packet(mut self, w: u16) -> Self {
+        let n = self.config.len();
+        self.config[n - 3..n - 1].copy_from_slice(&w.to_le_bytes());
+        self
+    }
+
+    /// Un SuperSpeed Endpoint Companion Descriptor (USB 3.2 §9.6.7) detrás
+    /// del último endpoint: `bMaxBurst` y `wBytesPerInterval`.
+    pub(super) fn with_ss_companion(mut self, max_burst: u8, bytes_per_interval: u16) -> Self {
+        let b = bytes_per_interval.to_le_bytes();
+        self.config
+            .extend_from_slice(&[6, 0x30, max_burst, 0, b[0], b[1]]);
+        let total = self.config.len() as u16;
+        self.config[2..4].copy_from_slice(&total.to_le_bytes());
+        self
+    }
+
     pub(super) fn with_mps0(mut self, mps: u8) -> Self {
         self.device[7] = mps;
         self
@@ -2457,6 +2477,26 @@ impl Hw {
     }
 
     /// Los tamaños de paquete de EP0 que llevaron los Evaluate Context.
+    /// Los cinco dwords del Endpoint Context del dci `dci` del slot `slot`,
+    /// leídos del contexto de **salida** del dispositivo, que es donde el
+    /// controlador publica lo que el driver le mandó.
+    pub(super) fn ep_context(&self, slot: u8, dci: u8) -> Option<[u32; 5]> {
+        self.with(|st| {
+            let dev = device_context(st, slot);
+            if dev == 0 {
+                return None;
+            }
+            let at = dev + dci as usize * ctx_size(st);
+            Some([
+                peek(at),
+                peek(at + 4),
+                peek(at + 8),
+                peek(at + 12),
+                peek(at + 16),
+            ])
+        })
+    }
+
     pub(super) fn eval_mps(&self) -> Vec<u32> {
         self.with(|st| st.eval_mps.clone())
     }

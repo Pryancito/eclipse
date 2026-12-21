@@ -227,24 +227,62 @@ fn a_clock_that_wrapped_does_not_cut_the_wait_short() {
     crate::nvme::nvme_queue::test_clock::set(0);
 }
 
-/// The spin limit has a FLOOR, not just a slope: a short timeout still gets
-/// enough spins that a controller answering in microseconds is not cut off by
-/// the spin bound before its deadline.
+/// The spin bound is a **ceiling**, and a practical one.
+///
+/// It used to be `500_000_000.max(timeout_us * 500)` -- a floor of five
+/// hundred million, under a comment that said it capped the iterations. A
+/// five-second wait was allowed two and a half thousand million turns and a
+/// one-microsecond delay five hundred million, so a clock that had not
+/// started moving yet cost minutes of a core at a hundred percent per wait.
+/// What this test fixes is that the bound is a time budget in disguise, so it
+/// has to stay a number of turns a machine can actually get through.
 #[test]
-fn the_spin_limit_has_a_floor_and_then_grows_with_the_timeout() {
-    let floor = xhci_wait_spin_limit(0);
-    assert!(floor >= 500_000_000, "the floor is only {} spins", floor);
-    for timeout in [1u64, 1_000, 100_000, 1_000_000] {
-        assert_eq!(
-            xhci_wait_spin_limit(timeout),
-            floor,
-            "a timeout of {} us dropped below the floor",
-            timeout
+fn the_spin_bound_is_a_practical_ceiling_between_a_floor_and_a_cap() {
+    // The cap, which is what bounds a stuck clock: a couple of hundred
+    // milliseconds of spinning, not minutes.
+    assert_eq!(xhci_wait_spin_limit(u64::MAX), XHCI_WAIT_SPINS_MAX);
+    assert_eq!(xhci_wait_spin_limit(5_000_000), XHCI_WAIT_SPINS_MAX);
+    const {
+        assert!(
+            XHCI_WAIT_SPINS_MAX <= 50_000_000,
+            "the ceiling is not a practical number of turns"
+        )
+    };
+    // The floor: a one-microsecond delay still gets enough turns that a
+    // coarse clock tick does not end it on the spin bound.
+    assert_eq!(xhci_wait_spin_limit(0), XHCI_WAIT_SPINS_MIN);
+    assert_eq!(xhci_wait_spin_limit(1), XHCI_WAIT_SPINS_MIN);
+    // And in between it grows with the deadline, monotonically.
+    let mut last = xhci_wait_spin_limit(0);
+    for timeout in [100u64, 1_000, 10_000, 100_000, 1_000_000, 10_000_000] {
+        let now = xhci_wait_spin_limit(timeout);
+        assert!(
+            now >= last,
+            "a longer deadline got fewer turns: {} us -> {}",
+            timeout,
+            now
+        );
+        last = now;
+    }
+}
+
+/// Every deadline the driver actually waits on gets more turns than the
+/// deadline itself needs, so on a clock that moves the **time** bound is
+/// always the one that ends the wait. If that stopped being true, a healthy
+/// controller answering late would be cut off by the spin bound instead, which
+/// is a different bug wearing the same clothes.
+#[test]
+fn on_a_clock_that_moves_the_deadline_always_wins() {
+    // The deadlines in the file, in microseconds: `xhci_spin_delay_us` calls,
+    // the EP0 control transfer, the 5 s command wait, the BIOS handoff.
+    for timeout in [1u64, 1_000, 100_000, 200_000, 500_000, 2_000_000, 5_000_000] {
+        // One turn per microsecond is the slowest a clock can be read and
+        // still be moving; the bound has to be above that.
+        assert!(
+            xhci_wait_spin_limit(timeout) > timeout,
+            "a {} us wait gets only {} turns",
+            timeout,
+            xhci_wait_spin_limit(timeout)
         );
     }
-    // Past a second the slope takes over, so a genuinely long wait is not
-    // ended by the spin bound either.
-    assert!(xhci_wait_spin_limit(10_000_000) > floor);
-    // And it saturates rather than overflowing on an absurd timeout.
-    assert_eq!(xhci_wait_spin_limit(u64::MAX), u64::MAX);
 }
