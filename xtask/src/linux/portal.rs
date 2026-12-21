@@ -24,7 +24,7 @@ impl LinuxRootfs {
     /// Cross-compile `tools/eclipse-dbusd` (Rust) as a static, non-PIE musl
     /// binary and return its path. Best-effort, like every other tool here: a
     /// failed build just means the image relies on Alpine's `dbus-daemon`.
-    pub(super) fn eclipse_dbusd(&self) -> (PathBuf, PathBuf, PathBuf) {
+    pub(super) fn eclipse_dbusd(&self) -> DbusTools {
         let dir = PROJECT_DIR.join("tools").join("eclipse-dbusd");
         let triple = self.musl_rust_triple();
         let out = dir.join("target").join(triple).join("release");
@@ -36,6 +36,9 @@ impl LinuxRootfs {
         // The notification server is the third: `org.freedesktop.Notifications`,
         // shown as the bar's cards.
         let notifyd = out.join("eclipse-notifyd");
+        // And `org.freedesktop.login1` is the fourth: the inhibitor locks
+        // upowerd and a session manager ask the SYSTEM bus for.
+        let logind = out.join("eclipse-logind");
         let newest_src = [
             "src/main.rs",
             "src/lib.rs",
@@ -44,16 +47,18 @@ impl LinuxRootfs {
             "src/client.rs",
             "src/portal.rs",
             "src/notify.rs",
+            "src/login1.rs",
             "src/bin/eclipse-portald.rs",
             "src/bin/eclipse-notifyd.rs",
+            "src/bin/eclipse-logind.rs",
             "Cargo.toml",
         ]
         .iter()
         .filter_map(|rel| fs::metadata(dir.join(rel)).ok()?.modified().ok())
         .max();
-        // BOTH have to be newer than the newest source: one missing or stale
-        // is a rebuild, not a cache hit.
-        let oldest_bin = [&executable, &portald, &notifyd]
+        // EVERY one has to be newer than the newest source: one missing or
+        // stale is a rebuild, not a cache hit.
+        let oldest_bin = [&executable, &portald, &notifyd, &logind]
             .iter()
             .map(|b| fs::metadata(b).ok()?.modified().ok())
             .collect::<Option<Vec<_>>>()
@@ -63,8 +68,14 @@ impl LinuxRootfs {
                 && self.cached_for_target(&executable)
                 && self.cached_for_target(&portald)
                 && self.cached_for_target(&notifyd)
+                && self.cached_for_target(&logind)
             {
-                return (executable, portald, notifyd);
+                return DbusTools {
+                    dbusd: executable,
+                    portald,
+                    notifyd,
+                    logind,
+                };
             }
         }
 
@@ -89,32 +100,53 @@ impl LinuxRootfs {
         if !status.success() {
             eprintln!("warning: eclipse-dbusd build failed; only dbus-daemon can serve the bus");
         }
-        (executable, portald, notifyd)
+        DbusTools {
+            dbusd: executable,
+            portald,
+            notifyd,
+            logind,
+        }
     }
 }
 
+/// The four binaries one build of `tools/eclipse-dbusd` produces. A struct
+/// rather than a tuple because they are told apart only by position
+/// otherwise, and the day a fifth is added a swapped pair would install the
+/// portal as the notification server without a single compiler error.
+pub(super) struct DbusTools {
+    pub dbusd: PathBuf,
+    pub portald: PathBuf,
+    pub notifyd: PathBuf,
+    pub logind: PathBuf,
+}
+
 impl LinuxRootfs {
-    /// Build `tools/eclipse-dbusd` and copy its three binaries into `bin`:
-    /// the session bus, the file-chooser portal and the notification server.
-    /// A missing one is said and skipped: each has a fallback or a wrapper
-    /// that explains itself at boot.
+    /// Build `tools/eclipse-dbusd` and copy its four binaries into `bin`: the
+    /// session bus, the file-chooser portal, the notification server and the
+    /// login1 service. A missing one is said and skipped: each has a fallback
+    /// or a wrapper that explains itself at boot.
     pub(super) fn install_dbus_tools(&self, bin: &Path) {
-        let (dbusd, portald, notifyd) = self.eclipse_dbusd();
+        let tools = self.eclipse_dbusd();
         for (built, name, missing) in [
             (
-                dbusd,
+                tools.dbusd,
                 "eclipse-dbusd",
                 "the session bus needs the dbus package",
             ),
             (
-                portald,
+                tools.portald,
                 "eclipse-portald",
                 "there will be no file-chooser portal",
             ),
             (
-                notifyd,
+                tools.notifyd,
                 "eclipse-notifyd",
                 "programs' notifications go nowhere",
+            ),
+            (
+                tools.logind,
+                "eclipse-logind",
+                "org.freedesktop.login1 is unowned and upowerd warns at every boot",
             ),
         ] {
             if !built.is_file() {
@@ -220,6 +252,122 @@ pub fn write_notify_service(svc_dir: &Path) {
           log = /tmp/notify.log\n",
     )
     .unwrap();
+}
+
+/// `/usr/local/bin/eclipse-login1`.
+pub fn write_login1_wrapper(localbin: &Path) {
+    // The login1 service, in the foreground so eclipse-init supervises it. It
+    // is the SYSTEM bus this one talks to, not the session bus: that is where
+    // upowerd and polkitd live, and where the name has to appear for them to
+    // find it. The address is libdbus's compiled-in default, the same one
+    // `eclipse-dbus-system` binds.
+    //
+    // Nothing of Ubuntu's can take this name here (systemd-logind needs
+    // systemd and elogind is not installed), so unlike the portal there is no
+    // "prefer the distribution's" branch. `eclipse-logind` stands aside by
+    // itself if it ever loses the race.
+    fs::write(
+        localbin.join("eclipse-login1"),
+        b"#!/bin/sh\n\
+          # Eclipse OS: org.freedesktop.login1 for eclipse-init.\n\
+          BUS=/run/dbus/system_bus_socket\n\
+          : \"${DBUS_SYSTEM_BUS_ADDRESS:=unix:path=$BUS}\"\n\
+          export DBUS_SYSTEM_BUS_ADDRESS\n\
+          for d in /usr/local/bin /usr/bin /bin; do\n\
+          \x20 if [ -x \"$d/eclipse-logind\" ]; then\n\
+          \x20 \x20 echo \"eclipse-login1: $d/eclipse-logind on unix:path=$BUS\" > /dev/console 2>/dev/null\n\
+          \x20 \x20 exec \"$d/eclipse-logind\" --address=\"unix:path=$BUS\"\n\
+          \x20 fi\n\
+          done\n\
+          MSG='eclipse-login1: no eclipse-logind -- nobody owns\n\
+          org.freedesktop.login1, so upowerd cannot take an inhibitor lock and\n\
+          a session manager cannot ask whether the machine may power off.\n\
+          Rebuild the image so /usr/local/bin/eclipse-logind is installed.'\n\
+          echo \"$MSG\" > /dev/console 2>/dev/null || true\n\
+          echo \"$MSG\" >&2\n\
+          sleep 60\n\
+          exit 127\n",
+    )
+    .unwrap();
+}
+
+/// `/etc/eclipse/services/login1.service`.
+pub fn write_login1_service(svc_dir: &Path) {
+    // The SYSTEM bus, not the session one, so `requires = dbus-system` and
+    // the socket it waits on is that bus's. Without the wait the service is
+    // respawned in a loop for as long as the bus is still binding.
+    //
+    // Not desktop-restricted: `upowerd` is activated by anything that asks
+    // UPower a question, and on the minimal image that is still better
+    // answered than warned about.
+    fs::write(
+        svc_dir.join("login1.service"),
+        b"# org.freedesktop.login1 (inhibitor locks). See /usr/local/bin/eclipse-login1.
+          exec = /usr/local/bin/eclipse-login1
+          type = respawn
+          requires = dbus-system
+          wait_socket = /run/dbus/system_bus_socket
+          log = /tmp/login1.log
+",
+    )
+    .unwrap();
+}
+
+/// The two files `dbus-daemon --system` reads about this name: the policy
+/// that lets it be owned and called, and the activation entry.
+///
+/// The POLICY is not optional. `dbus-daemon`'s own `system.conf` carries
+/// `<deny own="*"/>` for every user, and a name is only ownable because some
+/// file under `system.d` says so -- systemd ships exactly this file for
+/// logind. Without it `eclipse-logind` connects, asks for the name, is
+/// refused, stands aside as if another daemon held it, and every caller keeps
+/// getting `ServiceUnknown` with the daemon running right there.
+///
+/// The ACTIVATION entry is the belt to that braces: should the service be
+/// stopped, the bus starts it on the first call instead of answering the
+/// error. It is also, literally, the "`.service` files" the error names.
+pub fn write_login1_policy(rootfs: &Path) {
+    let policy_dir = rootfs.join("usr/share/dbus-1/system.d");
+    if let Err(e) = fs::create_dir_all(&policy_dir) {
+        eprintln!("warning: {}: {e}", policy_dir.display());
+        return;
+    }
+    let policy = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <!-- Eclipse OS: org.freedesktop.login1, served by eclipse-logind. Only
+       root may own it; anyone may call it, which is what upowerd (uid 0 on
+       this image, but not everywhere) and a session manager need. -->
+  <policy user="root">
+    <allow own="org.freedesktop.login1"/>
+  </policy>
+  <policy context="default">
+    <allow send_destination="org.freedesktop.login1"/>
+    <allow receive_sender="org.freedesktop.login1"/>
+  </policy>
+</busconfig>
+"#;
+    let at = policy_dir.join("org.freedesktop.login1.conf");
+    if let Err(e) = fs::write(&at, policy) {
+        eprintln!("warning: {}: {e}", at.display());
+    }
+
+    let services_dir = rootfs.join("usr/share/dbus-1/system-services");
+    if let Err(e) = fs::create_dir_all(&services_dir) {
+        eprintln!("warning: {}: {e}", services_dir.display());
+        return;
+    }
+    // `Exec` is the wrapper, not the binary: it is the one place that knows
+    // where the binary ended up and which address to use. NOT `/bin/false`,
+    // which is what `prune_dummy_system_services` deletes a file for.
+    let activation = "[D-BUS Service]\n\
+         Name=org.freedesktop.login1\n\
+         Exec=/usr/local/bin/eclipse-login1\n\
+         User=root\n";
+    let at = services_dir.join("org.freedesktop.login1.service");
+    if let Err(e) = fs::write(&at, activation) {
+        eprintln!("warning: {}: {e}", at.display());
+    }
 }
 
 /// `/etc/eclipse/services/portal.service`.
@@ -356,6 +504,98 @@ mod tests {
         assert!(svc.contains("requires = dbus"), "{svc}");
         assert!(svc.contains("wait_socket = /run/user/0/bus"), "{svc}");
         assert!(svc.contains("type = respawn"), "{svc}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The login1 service goes on the SYSTEM bus. Putting it on the session
+    /// bus is the one mistake that looks like it works: the daemon starts,
+    /// owns the name, and `upowerd` -- which is on the system bus -- still
+    /// gets `ServiceUnknown` at every boot.
+    #[test]
+    fn login1_is_served_on_the_system_bus_and_waits_for_it() {
+        let dir = scratch("login1");
+        write_login1_wrapper(&dir);
+        write_login1_service(&dir);
+        let path = dir.join("eclipse-login1");
+        let src = fs::read_to_string(&path).unwrap();
+        assert!(src.starts_with("#!/bin/sh\n"), "shebang");
+        let st = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "sh -n rechazo eclipse-login1");
+        assert_eq!(src.matches("exec \"").count(), 1, "{src}");
+        assert!(!src.contains(" &\n"), "nada en segundo plano bajo init");
+        assert!(src.contains("> /dev/console"), "{src}");
+        // The system bus, by its path, and NOT the session one.
+        assert!(src.contains("/run/dbus/system_bus_socket"), "{src}");
+        assert!(!src.contains("/run/user/0/bus"), "{src}");
+        assert!(!src.contains("DBUS_SESSION_BUS_ADDRESS"), "{src}");
+
+        let svc = fs::read_to_string(dir.join("login1.service")).unwrap();
+        assert!(
+            svc.contains("exec = /usr/local/bin/eclipse-login1\n"),
+            "{svc}"
+        );
+        assert!(svc.contains("requires = dbus-system"), "{svc}");
+        assert!(
+            svc.contains("wait_socket = /run/dbus/system_bus_socket"),
+            "{svc}"
+        );
+        assert!(svc.contains("type = respawn"), "{svc}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The policy file is what makes the name ownable at all:
+    /// `dbus-daemon`'s `system.conf` denies owning every name, and only a
+    /// file under `system.d` takes the denial off one of them. Measured on a
+    /// real `dbus-daemon` with a system configuration (21-dic-2026): without
+    /// this file `RequestName` answers
+    /// `AccessDenied: ... not allowed to own the service`, with the daemon
+    /// running and every caller still getting `ServiceUnknown`.
+    #[test]
+    fn the_bus_is_told_who_may_own_login1_and_how_to_start_it() {
+        let dir = scratch("login1-policy");
+        write_login1_policy(&dir);
+
+        let policy =
+            fs::read_to_string(dir.join("usr/share/dbus-1/system.d/org.freedesktop.login1.conf"))
+                .expect("la politica no se escribio");
+        assert!(policy.starts_with("<!DOCTYPE busconfig"), "{policy}");
+        assert!(
+            policy.contains("<allow own=\"org.freedesktop.login1\"/>"),
+            "{policy}"
+        );
+        // Root owns it; anybody may call it. A policy that only let root
+        // call it would leave out every caller that is not root.
+        assert!(policy.contains("<policy user=\"root\">"), "{policy}");
+        assert!(
+            policy.contains("<allow send_destination=\"org.freedesktop.login1\"/>"),
+            "{policy}"
+        );
+        assert!(
+            policy.contains("<allow receive_sender=\"org.freedesktop.login1\"/>"),
+            "{policy}"
+        );
+
+        let activation = fs::read_to_string(
+            dir.join("usr/share/dbus-1/system-services/org.freedesktop.login1.service"),
+        )
+        .expect("el fichero de activacion no se escribio");
+        assert!(activation.starts_with("[D-BUS Service]\n"), "{activation}");
+        assert!(
+            activation.contains("Name=org.freedesktop.login1\n"),
+            "{activation}"
+        );
+        // The wrapper, not the binary: it is what knows where the binary is.
+        assert!(
+            activation.contains("Exec=/usr/local/bin/eclipse-login1\n"),
+            "{activation}"
+        );
+        // `/bin/false` is exactly what `prune_dummy_system_services` deletes
+        // a file for, which would undo this one on every apt rootfs.
+        assert!(!activation.contains("/bin/false"), "{activation}");
         let _ = fs::remove_dir_all(&dir);
     }
 
