@@ -309,6 +309,8 @@ fn una_unidad_sin_dar_de_alta_sale_con_guion_y_con_disco_con_su_nombre() {
         name: alloc::string::String::from("usbdisk7"),
         dev_blocks: 64,
         dev_block_size: 512,
+        maker: alloc::string::String::new(),
+        model: alloc::string::String::new(),
     });
     dev.inner.lock().as_mut().expect("el controlador").mscs[0].disk = Some(disco);
 

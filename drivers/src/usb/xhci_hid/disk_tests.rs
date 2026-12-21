@@ -12,6 +12,8 @@ fn fake_disk(dev_blocks: u64, dev_block_size: u32) -> UsbDisk {
         name: alloc::string::String::from("usbdisk-test"),
         dev_blocks,
         dev_block_size,
+        maker: alloc::string::String::new(),
+        model: alloc::string::String::new(),
     }
 }
 
