@@ -1343,8 +1343,18 @@ pub enum PortAction {
 }
 
 /// What to do about a root port that changed: whether a device is on it
-/// now (CCS), whether one is driven there, and whether its connection
-/// changed (CSC).
+/// now (CCS), whether one is driven there, whether its connection changed
+/// (CSC), and whether its link is in a state only a warm reset comes out
+/// of ([`Xhci::port_dead`]).
+///
+/// A dead link outranks everything else the port says. A device driven on
+/// one is let go of and taken again, because nothing on that port will
+/// report anything until its link is reset and taking it again is what
+/// resets it; and a port with a dead link is taken whatever CCS and CSC
+/// read, because both of them lie there: a cold attach reads no device at
+/// all, and a link that dies under a device raises no connection change.
+/// What keeps that from being a loop is the bound on the resets
+/// themselves, not this: see [`warm::WARM_TRIES`].
 ///
 /// A device that is not driven is attached only when it has just come
 /// (CSC): one that could not be driven (a webcam, a device that did not
@@ -1353,8 +1363,10 @@ pub enum PortAction {
 /// the port again, that went on for as long as the device was there,
 /// holding the controller in a loop that left the HIDs and the disks
 /// waiting on it.
-pub fn port_action(connected: bool, attached: bool, csc: bool) -> PortAction {
+pub fn port_action(connected: bool, attached: bool, csc: bool, dead: bool) -> PortAction {
     match (connected, attached) {
+        (_, true) if dead => PortAction::Reattach,
+        (_, false) if dead => PortAction::Attach,
         (true, false) if csc => PortAction::Attach,
         (false, true) => PortAction::Detach,
         (true, true) if csc => PortAction::Reattach,
@@ -1540,6 +1552,9 @@ pub struct Xhci {
     ctx: usize,
     ports: u8,
     usb3: Vec<bool>,
+    /// How many warm resets each root port has been given for the device
+    /// on it now: see [`warm::WARM_TRIES`].
+    warm: Vec<u8>,
     mem: Mem,
     dcbaa: *mut u64,
     cmd: Ring,
@@ -1763,6 +1778,7 @@ impl Xhci {
             ctx,
             ports,
             usb3,
+            warm: vec![0; ports as usize + 1],
             mem,
             dcbaa,
             cmd,
@@ -2171,11 +2187,14 @@ impl Xhci {
         if self.attached(port) {
             return Ok(Vec::new());
         }
+        // A USB 3 link that gave up training, before anything else: the
+        // port reads what it reads only once its link is back.
+        self.warm_reset(port)?;
         let sc = self.portsc(port);
-        if sc & PORT_CCS == 0 {
+        if sc & PORT_CCS == 0 || warm::dead(sc, self.is_usb3(port)) {
             return Ok(Vec::new());
         }
-        if !self.usb3.get(port as usize).copied().unwrap_or(false) {
+        if !self.is_usb3(port) {
             self.set_portsc(port, sc, PORT_PR);
             wait("reset the port", || self.portsc(port) & PORT_PRC != 0)?;
             // The device gets 10 ms to recover from its reset before it is
@@ -3923,6 +3942,9 @@ fn queue_in(ep: &mut InEndpoint, buf: *mut u8, daddr: u64) {
     ep.pending.push((at, buf, daddr));
 }
 
+mod warm;
+pub use warm::{dead, link_state, warm_reset_needed, WARM_TRIES};
+
 #[cfg(test)]
 mod tests;
 
@@ -3935,3 +3957,6 @@ mod window_tests;
 /// of their own: `xhci.rs` is near the ceiling on lines.
 #[cfg(test)]
 mod periodic_tests;
+
+#[cfg(test)]
+mod warm_tests;
