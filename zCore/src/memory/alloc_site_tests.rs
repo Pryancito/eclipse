@@ -207,14 +207,16 @@ fn el_muestreo_coge_uno_de_cada_mil_veinticuatro() {
 /// handful of blocks.
 #[test]
 fn los_bloques_alineados_usan_toda_la_tabla() {
-    for align in [512usize, 1024, 4096, 65536] {
-        let mut vistos = alloc::vec::Vec::new();
+    for align in [512usize, 1024, 4096, 65536, 1 << 20] {
+        // A set, not a `Vec::contains`: with 16 Ki slots the linear scan was
+        // ~130 M comparisons per alignment and the test took seconds.
+        let mut vistos = alloc::collections::BTreeSet::new();
         for i in 0..SAMPLES {
-            let s = slot_of(0x40_0000 + i * align);
-            if !vistos.contains(&s) {
-                vistos.push(s);
-            }
+            vistos.insert(slot_of(0x40_0000 + i * align));
         }
+        // 63 % is what an index drawn at random gives for `SAMPLES` draws
+        // into `SAMPLES` slots (1 - 1/e); the bar is half, so the failure
+        // this catches is clustering, not the birthday problem.
         assert!(
             vistos.len() > SAMPLES / 2,
             "bloques de {} B alcanzan solo {} de {} huecos",

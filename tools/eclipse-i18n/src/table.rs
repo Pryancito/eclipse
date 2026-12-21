@@ -1090,6 +1090,7 @@ strings! {
     mon_heap_free_by_size => { es: "LIBRES POR TAMAÑO", en: "FREE BY SIZE" },
     mon_heap_live_by_size => { es: "VIVOS POR TAMAÑO", en: "LIVE BY SIZE" },
     mon_heap_regions => { es: "REGIONES", en: "REGIONS" },
+    mon_heap_holders => { es: "QUIEN LO TIENE", en: "WHO HOLDS IT" },
     mon_heap_arena => { both: "arena" },
     mon_heap_none => {
         es: "sin /proc/kheap: este núcleo no da cifras del heap",
