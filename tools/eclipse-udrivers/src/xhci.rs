@@ -951,15 +951,6 @@ pub fn one_per_endpoint(ifaces: Vec<HidIface>) -> (Vec<HidIface>, Vec<HidIface>)
     (driven, left)
 }
 
-/// A disk's interface in a configuration descriptor: bulk-only SCSI, with
-/// a bulk IN and a bulk OUT endpoint (address and largest packet each).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DiskIface {
-    pub number: u8,
-    pub bulk_in: (u8, u16),
-    pub bulk_out: (u8, u16),
-}
-
 /// The first interrupt IN endpoint of an interface of `class`: address,
 /// largest packet and `bInterval`.
 pub fn class_interrupt_in(config: &[u8], class: u8) -> Option<(u8, u16, u8, Burst)> {
@@ -1062,47 +1053,6 @@ pub fn changed_ports(bitmap: &[u8], ports: u8) -> Vec<u8> {
                 .is_some_and(|b| b >> (p % 8) & 1 != 0)
         })
         .collect()
-}
-
-/// The first disk interface of a configuration.
-pub fn disk_interface(config: &[u8]) -> Option<DiskIface> {
-    let mut cur: Option<DiskIface> = None;
-    let mut i = 0;
-    while i + 2 <= config.len() {
-        let len = config[i] as usize;
-        if len < 2 || i + len > config.len() {
-            break;
-        }
-        let d = &config[i..i + len];
-        match d[1] {
-            DESC_INTERFACE if len >= 9 => {
-                if let Some(c) = cur.filter(|c| c.bulk_in.0 != 0 && c.bulk_out.0 != 0) {
-                    return Some(c);
-                }
-                cur = (d[5] == CLASS_STORAGE && d[6] == STORAGE_SCSI && d[7] == STORAGE_BULK_ONLY)
-                    .then_some(DiskIface {
-                        number: d[2],
-                        bulk_in: (0, 0),
-                        bulk_out: (0, 0),
-                    });
-            }
-            DESC_ENDPOINT if len >= 7 => {
-                if let Some(c) = cur.as_mut() {
-                    let mps = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
-                    if d[3] & 3 == 2 {
-                        if d[2] & 0x80 != 0 && c.bulk_in.0 == 0 {
-                            c.bulk_in = (d[2], mps);
-                        } else if d[2] & 0x80 == 0 && c.bulk_out.0 == 0 {
-                            c.bulk_out = (d[2], mps);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += len;
-    }
-    cur.filter(|c| c.bulk_in.0 != 0 && c.bulk_out.0 != 0)
 }
 
 /// A text field of a SCSI INQUIRY, as a person reads it.
@@ -2505,12 +2455,12 @@ impl Xhci {
         // A disk's two bulk endpoints.
         let mut bulk = Vec::new();
         if let Some(f) = disk {
-            for ((addr, mps), kind) in [(f.bulk_in, 6u32), (f.bulk_out, 2u32)] {
+            for ((addr, mps, burst), device_in) in [(f.bulk_in, true), (f.bulk_out, false)] {
                 let dci = (addr & 0xf) * 2 + (addr >> 7);
                 let ring = self.ring_for(dev)?;
                 let deq = ring.dequeue();
                 let c = self.input(dev, dci as usize + 1);
-                self.set(c, 1, 3 << 1 | kind << 3 | (mps.max(8) as u32) << 16);
+                self.set(c, 1, bulk_context_word(device_in, mps, burst, speed));
                 self.set(c, 2, deq as u32);
                 self.set(c, 3, (deq >> 32) as u32);
                 self.set(c, 4, 4096);
@@ -3942,6 +3892,9 @@ fn queue_in(ep: &mut InEndpoint, buf: *mut u8, daddr: u64) {
     ep.pending.push((at, buf, daddr));
 }
 
+mod bulk;
+pub use bulk::{bulk_burst, bulk_context_word, disk_interface, DiskIface};
+
 mod warm;
 pub use warm::{dead, link_state, warm_reset_needed, WARM_TRIES};
 
@@ -3960,3 +3913,6 @@ mod periodic_tests;
 
 #[cfg(test)]
 mod warm_tests;
+
+#[cfg(test)]
+mod bulk_tests;

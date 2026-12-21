@@ -110,8 +110,8 @@ fn a_configuration_says_its_disk() {
         disk_interface(&DISK_CONFIG),
         Some(DiskIface {
             number: 0,
-            bulk_in: (0x81, 512),
-            bulk_out: (0x02, 512),
+            bulk_in: (0x81, 512, Burst::of(0)),
+            bulk_out: (0x02, 512, Burst::of(0)),
         })
     );
     assert_eq!(hid_interfaces(&DISK_CONFIG).1, []);
