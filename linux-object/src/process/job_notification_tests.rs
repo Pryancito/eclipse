@@ -202,3 +202,47 @@ fn a_kill_wakes_the_threads_parked_in_the_stop() {
         "the kill woke it, and it leaves the park to die"
     );
 }
+
+/// `si_uid` of the `SIGCHLD` a stop raises is the child's REAL uid
+/// (`wait_task_zombie`'s `task_uid(p)`), which is the one a `setuid` binary
+/// has left where its caller put it. Reporting the effective one tells the
+/// parent's handler that root stopped when a user's program did.
+#[test]
+fn the_stop_notification_carries_the_childs_real_uid() {
+    let parent = a_process(93_848);
+    let child = a_process(93_849);
+    // The parent must keep the signal pending to be asked about it, and it
+    // has to be the child's parent for the notification to go anywhere.
+    parent
+        .threads()
+        .first()
+        .unwrap()
+        .lock_linux()
+        .set_signal_mask(Sigset::new(1 << (LinuxSignal::SIGCHLD as u64 - 1)));
+    {
+        let mut inner = parent.linux().inner.lock();
+        inner.children.insert(child.id(), child.clone());
+    }
+    child.linux().set_parent(&parent);
+    // Real and effective pulled apart, the way a `setuid` program runs.
+    {
+        let mut inner = child.linux().inner.lock();
+        inner.credentials.ruid = 4242;
+        inner.credentials.euid = 0;
+    }
+
+    child.linux().job_stop(&child, SIGTSTP);
+
+    let info = {
+        let mut guard = parent.linux().inner.lock();
+        let inner = &mut *guard;
+        assert!(
+            inner.shared_pending.contains(LinuxSignal::SIGCHLD),
+            "the parent was told"
+        );
+        (inner.shared_queue).take(&mut inner.shared_pending, LinuxSignal::SIGCHLD)
+    };
+    let bytes = info.as_bytes();
+    let si_uid = u32::from_ne_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    assert_eq!(si_uid, 4242, "the child's real uid, not its effective one");
+}

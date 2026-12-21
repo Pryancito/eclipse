@@ -194,3 +194,30 @@ fn the_same_parent_is_the_same_inode_on_the_same_device() {
         Err(LxError::EACCES)
     );
 }
+
+/// `__check_sticky()` opens with `kuid_t fsuid = current_fsuid();` and
+/// compares that one id against both inodes. A process that moved its
+/// filesystem uid with `setfsuid(2)` is judged in a sticky `/tmp` as the id
+/// it moved TO: that is the whole point of the call -- a program doing file
+/// work as `nobody` must not be able to replace entries that `nobody` does
+/// not own. Reading the effective uid here gives it back the privilege it
+/// just put down.
+#[test]
+fn the_sticky_bit_is_judged_on_the_filesystem_uid() {
+    let tmp = sticky_tmp();
+    let alices_file = file(2, ALICE);
+    let mut moved_on = creds(ALICE);
+    moved_on.fsuid = BOB;
+    assert_eq!(
+        LinuxProcess::rename_verdict(&moved_on, &tmp, &alices_file, &tmp, None),
+        Err(LxError::EPERM),
+        "acting as Bob, Alice's own file in a sticky directory is out of reach"
+    );
+    let mut bob_as_alice = creds(BOB);
+    bob_as_alice.fsuid = ALICE;
+    assert_eq!(
+        LinuxProcess::rename_verdict(&bob_as_alice, &tmp, &alices_file, &tmp, None),
+        Ok(()),
+        "and acting as Alice it is in reach"
+    );
+}

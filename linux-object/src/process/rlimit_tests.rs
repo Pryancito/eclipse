@@ -66,6 +66,37 @@ fn a_soft_limit_equal_to_the_hard_one_is_fine() {
     );
 }
 
+/// The ceiling is on the HARD limit, and the soft one may sit anywhere
+/// below it: a `prlimit64` that asks for a modest soft limit under a hard
+/// limit above `sysctl_nr_open` is refused all the same. Reading the soft
+/// number here looks right in every call a program actually makes -- the two
+/// are usually equal, and a soft limit over the ceiling drags the hard one
+/// over it too -- and lets exactly this one through, which is the call that
+/// raises the ceiling itself.
+#[test]
+fn the_ceiling_is_on_the_hard_limit_and_not_on_the_soft_one() {
+    assert_eq!(
+        check(
+            RLIMIT_NOFILE,
+            limit(0, RLIM_INFINITY),
+            limit(1024, NR_OPEN + 1),
+            true
+        ),
+        Err(LxError::EPERM),
+        "the soft limit is ordinary and the hard one is over the ceiling"
+    );
+    assert_eq!(
+        check(
+            RLIMIT_NOFILE,
+            limit(0, RLIM_INFINITY),
+            limit(1024, NR_OPEN),
+            true
+        ),
+        Ok(()),
+        "and the ceiling itself is allowed"
+    );
+}
+
 #[test]
 fn the_descriptor_ceiling_is_eperm_and_applies_to_that_resource_alone() {
     // `if (resource == RLIMIT_NOFILE && new_rlim->rlim_max >

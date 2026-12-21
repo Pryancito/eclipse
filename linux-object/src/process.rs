@@ -6669,3 +6669,15 @@ mod fd_limit_tests;
 
 #[cfg(test)]
 mod job_notification_tests;
+
+#[cfg(test)]
+mod pgrp_fanout_tests;
+
+#[cfg(test)]
+mod exe_link_tests;
+
+#[cfg(test)]
+mod pending_scan_tests;
+
+#[cfg(test)]
+mod setid_apply_tests;
