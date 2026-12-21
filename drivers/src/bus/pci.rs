@@ -933,6 +933,29 @@ pub fn init(mapper: Option<Arc<dyn IoMapper>>) -> DeviceResult<Vec<Device>> {
             dev.interrupt_pin,
         );
         crate::user::record_pci_function(place_of(&dev));
+        // A USB4 or Thunderbolt host: no driver of ours takes it, and until
+        // now it went past without a word, which reads exactly like not
+        // being there. `klog_info!` and not `info!`: the default maximum
+        // level is `Warn`, so an `info!` here would be thrown away on the
+        // only machine where the answer matters. See `bus::usb4`.
+        if let Some(host) = crate::bus::usb4::host_function(
+            dev.id.class,
+            dev.id.subclass,
+            dev.id.prog_if,
+            dev.id.vendor_id,
+            dev.id.device_id,
+        ) {
+            crate::klog_info!(
+                "usb4: {:02x}:{:02x}.{} {:04x}:{:04x} is {}; nothing here drives it, {}\n",
+                dev.loc.bus,
+                dev.loc.device,
+                dev.loc.function,
+                dev.id.vendor_id,
+                dev.id.device_id,
+                host.what,
+                crate::bus::usb4::what_it_means(host.cm),
+            );
+        }
         if matches!(dev.kind, DeviceKind::PciBridge(_)) {
             bridges.push(dev.loc);
         }
