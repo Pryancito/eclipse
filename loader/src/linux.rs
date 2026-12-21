@@ -1027,7 +1027,11 @@ fn copy_client_memory(
 fn gateway_call_is_admins(num: u32) -> bool {
     matches!(
         num,
-        ECLIPSE_DEVICE_CLAIM | ECLIPSE_BLOCK_SERVE | ECLIPSE_NETSTACK_SERVE | ECLIPSE_NET_BORROW
+        ECLIPSE_DEVICE_CLAIM
+            | ECLIPSE_BLOCK_SERVE
+            | ECLIPSE_NETSTACK_SERVE
+            | ECLIPSE_NET_BORROW
+            | usb_announce::ECLIPSE_USB_ANNOUNCE
     )
 }
 
@@ -1184,6 +1188,10 @@ fn eclipse_gateway_call(proc: &Arc<Process>, num: u32, args: &[usize; 6]) -> isi
         },
         ECLIPSE_BLOCK_SERVE => match block_serve::block_serve(proc, args) {
             Ok(()) => 0,
+            Err(e) => status(e),
+        },
+        usb_announce::ECLIPSE_USB_ANNOUNCE => match usb_announce::usb_announce(proc, args) {
+            Ok(bus) => bus as isize,
             Err(e) => status(e),
         },
         fs_serve::ECLIPSE_FS_SERVE => fs_serve::fs_serve(proc, args),
@@ -3657,6 +3665,8 @@ mod net_lend;
 mod net_wire;
 #[cfg(feature = "zircon-gateway")]
 mod syncobj_serve;
+#[cfg(feature = "zircon-gateway")]
+mod usb_announce;
 
 #[cfg(test)]
 mod user_trap_tests;

@@ -92,6 +92,14 @@ pub mod served;
 pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
+/// `/sys/bus/usb/devices`: the USB devices a controller found, which is
+/// where `lsusb` looks. Published by whoever drives the controller, which by
+/// default is a userspace driver (`loader/src/linux/usb_announce.rs`).
+///
+/// The one part of `sysfs` that anything outside this crate writes to: the
+/// rest of that tree answers from the kernel's own registries and stays
+/// private.
+pub use sysfs::usb as sysfs_usb;
 mod syncobj_eventfd;
 mod syncobj_file;
 mod sysfs;

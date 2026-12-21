@@ -61,6 +61,12 @@ pub mod nr {
     pub const ECLIPSE_INTERRUPT_WAIT_FOR: i64 = 0x401e;
     pub const ECLIPSE_HDMI_KICK: i64 = 0x401f;
     pub const ECLIPSE_DISPLAY_LEND: i64 = 0x4020;
+    /// The USB devices this driver's controller found, for
+    /// `/sys/bus/usb/devices` and so for `lsusb`: the controller's PCI
+    /// address on the first line and one device per line after it, tab
+    /// separated (`linux-object/src/fs/sysfs/usb.rs`). Answers the bus's
+    /// number.
+    pub const ECLIPSE_USB_ANNOUNCE: i64 = 0x4021;
 }
 
 /// A `zx_status_t` that is not `ZX_OK`.
