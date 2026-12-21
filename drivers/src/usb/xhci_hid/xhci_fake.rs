@@ -1208,6 +1208,9 @@ struct Fake {
     next_slot: u8,
     /// Código de terminación con el que se contestan los comandos.
     cmd_cc: u32,
+    /// Codigo de terminacion por TIPO de comando, que gana sobre `cmd_cc`:
+    /// para separar un Reset Endpoint que falla de un Set TR Dequeue que no.
+    cmd_cc_by_type: Vec<(u32, u32)>,
     /// Un controlador que no contesta: el timbre no hace nada.
     deaf: bool,
     /// Los bits pegajosos de USBSTS, como los guarda el aparato.
@@ -1222,6 +1225,9 @@ struct Fake {
     /// El controlador no contesta a MMIO: todo lectura sale a unos, que es lo
     /// que se lee de un aparato apagado (D3) o que se cayó del bus.
     dead: bool,
+    /// Escrituras que el driver hizo mientras el controlador no contestaba:
+    /// en PCI de verdad, cada una es un aborto o un machine check.
+    dead_writes: Vec<(usize, u32)>,
 
     /// Anillo de eventos tal y como lo publicó el driver.
     ev_seg: u64,
@@ -1348,6 +1354,13 @@ pub(super) fn on_read(base: usize, off: usize) {
 /// en memoria.
 pub(super) fn on_write(base: usize, off: usize, v: u32) {
     with_state(base, |st| {
+        if st.dead {
+            // Escribir a un aparato que se cayó del bus no cambia nada aquí,
+            // pero en PCI de verdad es un aborto o un machine check: se apunta
+            // para que un test pueda exigir que no haya ninguna.
+            st.dead_writes.push((off, v));
+            return;
+        }
         if st.legsup == Some(off) {
             // El BIOS suelta el controlador en cuanto la OS pide el semáforo,
             // y lo que la OS ve de eso es su propio bit de dueño apagándose.
@@ -1502,7 +1515,11 @@ fn run_command_ring(st: &mut Fake) {
         // el controlador necesita para servirle peticiones de control. Un
         // contexto al que le falte algo de eso no se puede servir, y eso es un
         // Parameter Error, no un comando que sale bien.
-        let mut cc = st.cmd_cc;
+        let mut cc = st
+            .cmd_cc_by_type
+            .iter()
+            .find(|(t, _)| *t == ty)
+            .map_or(st.cmd_cc, |(_, c)| *c);
         // Address Device y Configure Endpoint publican el contexto que les
         // llega: el controlador lo copia del contexto de entrada al de salida
         // del dispositivo, que es de donde el driver lo vuelve a leer para el
@@ -1525,7 +1542,7 @@ fn run_command_ring(st: &mut Fake) {
         // aquí se deja pasar sobre Running, que es como el driver sale de un
         // plazo agotado sin Stop Endpoint y no es lo que se está midiendo.)
         if ty == 14 || ty == 16 {
-            cc = endpoint_command(st, ty, cmd);
+            cc = endpoint_command(st, ty, cmd, cc);
         }
         // Evaluate Context (§6.4.3.6): aquí sólo se mira lo que el driver lo
         // usa para cambiar, que es el tamaño de paquete de EP0.
@@ -1557,7 +1574,11 @@ fn run_command_ring(st: &mut Fake) {
 
 /// Reset Endpoint (14) o Set TR Dequeue Pointer (16) sobre el endpoint que
 /// nombra el comando: el código de terminación que contesta el controlador.
-fn endpoint_command(st: &mut Fake, ty: u32, cmd: SeenCmd) -> u32 {
+///
+/// `cc` es el que ya tocaba por `answer_commands_with` /
+/// `answer_command_type_with`, y es el que sale cuando el comando es legal
+/// para el estado del endpoint.
+fn endpoint_command(st: &mut Fake, ty: u32, cmd: SeenCmd, cc: u32) -> u32 {
     const CONTEXT_STATE_ERROR: u32 = 19;
     let (halted, deq, cycle): (&mut bool, &mut u64, &mut bool) = if cmd.dci == 1 {
         match st.ep0.get_mut(cmd.slot as usize).and_then(|e| e.as_mut()) {
@@ -1571,7 +1592,7 @@ fn endpoint_command(st: &mut Fake, ty: u32, cmd: SeenCmd) -> u32 {
             // Running y no tiene nada que resetear; su anillo se lee del
             // contexto al primer timbre.
             None if ty == 14 => return CONTEXT_STATE_ERROR,
-            None => return st.cmd_cc,
+            None => return cc,
         }
     };
     if ty == 14 {
@@ -1586,7 +1607,7 @@ fn endpoint_command(st: &mut Fake, ty: u32, cmd: SeenCmd) -> u32 {
         *deq = cmd.param & !0xf;
         *cycle = (cmd.param & 1) != 0;
     }
-    st.cmd_cc
+    cc
 }
 
 /// Apunta el anillo de EP0 de un slot, leyendo su contexto de entrada igual
@@ -2034,6 +2055,13 @@ impl Hw {
         poke(base + 0x04, slots as u32 | ((ports as u32) << 24)); // HCSPARAMS1
         poke(base + 0x14, DBOFF as u32); // DBOFF
         poke(base + 0x18, RTSOFF as u32); // RTSOFF
+
+        // HCCPARAMS1 con AC64 (bit 0): este controlador pone en el bus 64 bits
+        // de direccion, que es lo que dice todo lo que se fabrica desde hace
+        // quince anos y lo que dice el `qemu-xhci`. Sin el bit, el driver
+        // retiene toda su memoria DMA por debajo de 4 GiB -- correcto, pero el
+        // monton del anfitrion esta por encima y no hay ninguna que darle.
+        poke(base + 0x10, 1);
         FAKE.with(|cell| {
             *cell.borrow_mut() = Some(Fake {
                 base,
@@ -2060,9 +2088,11 @@ impl Hw {
                 cmds: Vec::new(),
                 next_slot: 1,
                 cmd_cc: TRB_CC_SUCCESS,
+                cmd_cc_by_type: Vec::new(),
                 deaf: false,
                 usbsts: 0,
                 dead: false,
+                dead_writes: Vec::new(),
                 ev_seg: 0,
                 ev_trbs: 0,
                 ev_enq: 0,
@@ -2102,7 +2132,12 @@ impl Hw {
     /// Una capacidad USB Legacy Support en `off`, con el BIOS como dueño del
     /// controlador: la cadena xECP de HCCPARAMS1 la apunta y no sigue a nadie.
     pub(super) fn set_legacy_cap(&self, off: usize) {
-        poke(self.base + 0x10, ((off >> 2) as u32) << 16);
+        // OR, no una escritura entera: lo que ya haya en HCCPARAMS1 (AC64,
+        // CSZ) sigue siendo verdad despues de apuntar la cadena xECP.
+        poke(
+            self.base + 0x10,
+            peek(self.base + 0x10) | (((off >> 2) as u32) << 16),
+        );
         poke(self.base + off, 1 | LEGSUP_BIOS_OWNED);
         self.with(|st| st.legsup = Some(off));
     }
@@ -2475,6 +2510,12 @@ impl Hw {
         self.with(|st| st.cmd_cc = cc);
     }
 
+    /// Los comandos del tipo `ty` se contestan con `cc`, los demas como
+    /// siempre.
+    pub(super) fn answer_command_type_with(&self, ty: u32, cc: u32) {
+        self.with(|st| st.cmd_cc_by_type.push((ty, cc)));
+    }
+
     /// Deja de contestar: el timbre no hace nada.
     pub(super) fn go_deaf(&self) {
         self.with(|st| st.deaf = true);
@@ -2522,6 +2563,11 @@ impl Hw {
 
     /// Y vuelve a contestar, para ver que el que ya se dejó por muerto no se
     /// vuelve a mirar.
+    /// Las escrituras MMIO que el driver hizo con el controlador muerto.
+    pub(super) fn dead_writes(&self) -> Vec<(usize, u32)> {
+        self.with(|st| st.dead_writes.clone())
+    }
+
     pub(super) fn revive(&self) {
         self.with(|st| {
             st.dead = false;
