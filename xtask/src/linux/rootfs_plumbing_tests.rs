@@ -679,6 +679,8 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "/usr/local/bin/labwc",
             "seatd gtk-caches dbus",
         ),
+        // No `after`: `requires = dbus-system` implies it, as with the portal.
+        ("login1", "respawn", "/usr/local/bin/eclipse-login1", ""),
         (
             "lunarbar",
             "respawn",
@@ -829,6 +831,9 @@ fn a_service_that_waits_for_a_socket_is_ordered_after_whatever_binds_it() {
         ("/run/seatd.sock", "seatd"),
         ("/run/user/0/wayland-0", "labwc"),
         ("/run/user/0/bus", "dbus"),
+        // The SYSTEM bus, which is a second bus with a second binder:
+        // `login1` has to wait for THIS one, not for the session's.
+        ("/run/dbus/system_bus_socket", "dbus-system"),
     ];
     /// Everything a service is ordered after, directly or through another:
     /// init's start order is a topological sort of `after`, so the chime
@@ -1657,6 +1662,9 @@ fn the_two_sessions_never_start_each_others_clients() {
         "dbus",
         "dbus-selftest",
         "dbus-system",
+        // `org.freedesktop.login1` on the system bus: upowerd is woken by
+        // anything that asks UPower a question, under either session.
+        "login1",
         // Keeps hunter's events and learned programs; no session needed.
         "hunterd",
         "ntpd",

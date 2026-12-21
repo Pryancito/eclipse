@@ -55,6 +55,7 @@
 
 pub mod bus;
 pub mod client;
+pub mod login1;
 pub mod message;
 pub mod notify;
 pub mod portal;
@@ -755,7 +756,7 @@ fn flush(peer: &mut Peer) -> bool {
     true
 }
 
-fn sendmsg_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> isize {
+pub(crate) fn sendmsg_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> isize {
     let mut iov = libc::iovec {
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: data.len(),

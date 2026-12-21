@@ -337,6 +337,24 @@ pub enum Arg {
     /// namespace -> (key -> value). Written only; a reader meets it as
     /// [`Arg::Other`].
     DictSDictSV(Vec<(String, Vec<(String, Arg)>)>),
+    /// `t` — a UINT64. `login1` answers `InhibitDelayMaxUSec` with one, and a
+    /// caller reads the signature before the value: a `u` there is a parse
+    /// error on its side, not a smaller number.
+    U64(u64),
+    /// `h` — a UNIX_FD: on the wire a `u`, an index into the message's own
+    /// array of descriptors. It is a type of its own and not an [`Arg::U32`]
+    /// because the signature decides whether the bus moves a descriptor with
+    /// the message at all: `login1`'s `Inhibit` answers `h`, and answering `u`
+    /// hands the caller a number where it expects a lock.
+    UnixFd(u32),
+    /// `(...)` — a struct: the members in order, 8-aligned as a whole. What
+    /// `login1` lists an inhibitor, a session or a seat with.
+    Struct(Vec<Arg>),
+    /// `a<sig>` — an array whose element signature is carried explicitly,
+    /// because an EMPTY array still has to put its element type in the
+    /// message's signature and there is no element to ask. `ListInhibitors`
+    /// with nothing held is exactly that case.
+    Array(String, Vec<Arg>),
     /// A variant wrapping one of the above.
     Variant(Box<Arg>),
     /// Anything the reader met but does not model. The signature is kept so a
@@ -358,6 +376,19 @@ impl Arg {
             Arg::DictSS(_) => out.push_str("a{ss}"),
             Arg::DictSV(_) => out.push_str("a{sv}"),
             Arg::DictSDictSV(_) => out.push_str("a{sa{sv}}"),
+            Arg::U64(_) => out.push('t'),
+            Arg::UnixFd(_) => out.push('h'),
+            Arg::Struct(members) => {
+                out.push('(');
+                for m in members {
+                    m.signature(out);
+                }
+                out.push(')');
+            }
+            Arg::Array(elem, _) => {
+                out.push('a');
+                out.push_str(elem);
+            }
             Arg::Variant(_) => out.push('v'),
             Arg::Other(s) => out.push_str(s),
         }
@@ -432,6 +463,27 @@ impl Arg {
                 let n = w.len() - start;
                 w.patch_u32(len_at, n as u32);
             }
+            Arg::U64(v) => w.put_u64(*v),
+            Arg::UnixFd(v) => w.put_u32(*v),
+            Arg::Struct(members) => {
+                w.align(8);
+                for m in members {
+                    m.write(w);
+                }
+            }
+            Arg::Array(elem, items) => {
+                w.align(4);
+                let len_at = w.reserve_u32();
+                w.align(alignment_of(
+                    elem.as_bytes().first().copied().unwrap_or(b'y'),
+                ));
+                let start = w.len();
+                for it in items {
+                    it.write(w);
+                }
+                let n = w.len() - start;
+                w.patch_u32(len_at, n as u32);
+            }
             Arg::Variant(inner) => inner.write_variant(w),
             Arg::Other(_) => {}
         }
@@ -480,7 +532,8 @@ fn read_one(r: &mut Reader, sig: &[u8], i: &mut usize) -> Option<Arg> {
             r.skip(2);
             Some(Arg::Other("q".into()))
         }
-        b'x' | b't' | b'd' => {
+        b't' => r.u64().map(Arg::U64),
+        b'x' | b'd' => {
             r.align(8);
             r.skip(8);
             Some(Arg::Other("t".into()))
@@ -550,6 +603,20 @@ fn read_one(r: &mut Reader, sig: &[u8], i: &mut usize) -> Option<Arg> {
                 *i += 4; // `{sv}`
                 return Some(Arg::DictSV(items));
             }
+            if elem == b'(' {
+                // `a(...)`: what every `List*` of `login1` answers. Each
+                // element is read with the SAME element signature, so the
+                // index is taken from a copy and advanced once at the end.
+                let mut items = Vec::new();
+                while r.pos() < end {
+                    let mut j = *i;
+                    items.push(read_one(r, sig, &mut j)?);
+                }
+                let elem_start = *i;
+                skip_type(sig, i);
+                let elem_sig = String::from_utf8_lossy(&sig[elem_start..*i]).into_owned();
+                return Some(Arg::Array(elem_sig, items));
+            }
             // Not a string array nor a{sv}: skip it whole, and the element type.
             r.seek(end);
             skip_type(sig, i);
@@ -560,11 +627,12 @@ fn read_one(r: &mut Reader, sig: &[u8], i: &mut usize) -> Option<Arg> {
         b'(' => {
             // STRUCT: align, then walk members until the closing paren.
             r.align(8);
+            let mut members = Vec::new();
             while *i < sig.len() && sig[*i] != b')' {
-                read_one(r, sig, i)?;
+                members.push(read_one(r, sig, i)?);
             }
             *i += 1; // ')'
-            Some(Arg::Other("(...)".into()))
+            Some(Arg::Struct(members))
         }
         _ => None,
     }
@@ -662,6 +730,14 @@ impl Writer {
             self.buf.extend_from_slice(&v.to_be_bytes());
         }
     }
+    pub fn put_u64(&mut self, v: u64) {
+        self.align(8);
+        if self.endian == b'l' {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        } else {
+            self.buf.extend_from_slice(&v.to_be_bytes());
+        }
+    }
     /// Write a placeholder `UINT32` and return its offset for [`patch_u32`].
     fn reserve_u32(&mut self) -> usize {
         self.align(4);
@@ -735,6 +811,18 @@ impl<'a> Reader<'a> {
             u32::from_le_bytes(a)
         } else {
             u32::from_be_bytes(a)
+        })
+    }
+    pub fn u64(&mut self) -> Option<u64> {
+        self.align(8);
+        let b = self.buf.get(self.pos..self.pos + 8)?;
+        self.pos += 8;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(b);
+        Some(if self.endian == b'l' {
+            u64::from_le_bytes(a)
+        } else {
+            u64::from_be_bytes(a)
         })
     }
     /// The bytes from the current position up to `end`, which must not be
@@ -1371,7 +1459,11 @@ mod tests {
         m.signature = Some("yty".to_string());
         assert_eq!(
             m.args(),
-            vec![Arg::Byte(0x11), Arg::Other("t".into()), Arg::Byte(0x5A)],
+            vec![
+                Arg::Byte(0x11),
+                Arg::U64(u64::from_ne_bytes([0xAB; 8])),
+                Arg::Byte(0x5A)
+            ],
             "un t detras de un y no se alineo a 8"
         );
     }
@@ -1472,7 +1564,7 @@ mod tests {
             ("n", vec![0u8; 2], Some(Arg::Other("q".into()))),
             ("q", vec![0u8; 2], Some(Arg::Other("q".into()))),
             ("x", eight.clone(), Some(Arg::Other("t".into()))),
-            ("t", eight.clone(), Some(Arg::Other("t".into()))),
+            ("t", eight.clone(), Some(Arg::U64(0))),
             ("d", eight.clone(), Some(Arg::Other("t".into()))),
             // Unknown codes are refused rather than guessed at.
             ("Z", vec![0u8; 8], None),
@@ -1570,7 +1662,7 @@ mod tests {
         assert_eq!(r.pos(), 1);
         assert_eq!(
             read_one(&mut r, b"y(u)", &mut i),
-            Some(Arg::Other("(...)".into()))
+            Some(Arg::Struct(vec![Arg::U32(0xdead_beef)]))
         );
         assert_eq!(r.pos(), 12, "the struct's word was read from byte 8");
         assert_eq!(i, 4, "the index is past the closing paren");

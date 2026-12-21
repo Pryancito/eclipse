@@ -6,7 +6,7 @@
 //! would break — `connect`, `SO_PEERCRED`-backed EXTERNAL auth, and reading a
 //! stream of framed messages back.
 
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
@@ -26,6 +26,11 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Client {
     sock: UnixStream,
     buf: Vec<u8>,
+    /// Descriptors received with `SCM_RIGHTS` and not yet claimed. They
+    /// arrive out of band, alongside the bytes of the message that carries
+    /// them, so they are collected as the socket is read and handed over by
+    /// [`Client::take_fds`] once that message has been decoded.
+    fds: Vec<RawFd>,
     serial: u32,
     pub unique: String,
 }
@@ -47,6 +52,7 @@ impl Client {
         let mut client = Client {
             sock,
             buf: Vec::new(),
+            fds: Vec::new(),
             serial: 0,
             unique: String::new(),
         };
@@ -106,15 +112,10 @@ impl Client {
         if !readable(self.sock.as_raw_fd(), left).map_err(|e| format!("poll: {e}"))? {
             return Err("timed out waiting for the bus".into());
         }
-        let mut chunk = [0u8; 4096];
-        let n = self
-            .sock
-            .read(&mut chunk)
-            .map_err(|e| format!("read: {e}"))?;
+        let n = self.read_chunk().map_err(|e| format!("read: {e}"))?;
         if n == 0 {
             return Err("the bus closed the connection".into());
         }
-        self.buf.extend_from_slice(&chunk[..n]);
         Ok(())
     }
 
@@ -158,12 +159,10 @@ impl Client {
         if !readable(self.sock.as_raw_fd(), within).map_err(|e| format!("poll: {e}"))? {
             return Ok(None);
         }
-        let mut chunk = [0u8; 4096];
-        let got = self.sock.read(&mut chunk);
+        let got = self.read_chunk();
         match got {
             Ok(0) => Err("the bus closed the connection".into()),
-            Ok(n) => {
-                self.buf.extend_from_slice(&chunk[..n]);
+            Ok(_) => {
                 match Message::decode(&self.buf)? {
                     Some((m, used)) => {
                         self.buf.drain(..used);
@@ -183,6 +182,65 @@ impl Client {
             }
             Err(e) => Err(format!("read: {e}")),
         }
+    }
+
+    /// Read once into the buffer with `recvmsg`, keeping any descriptors that
+    /// came with the bytes. Returns how many BYTES were read.
+    ///
+    /// A plain `read` would take the bytes and let the kernel drop the
+    /// descriptors on the floor, so a reply of type `h` -- `login1`'s
+    /// `Inhibit` is one -- would arrive as an index into an array that was
+    /// never there.
+    fn read_chunk(&mut self) -> io::Result<usize> {
+        let mut chunk = [0u8; 4096];
+        let mut iov = libc::iovec {
+            iov_base: chunk.as_mut_ptr() as *mut libc::c_void,
+            iov_len: chunk.len(),
+        };
+        // Room for sixteen descriptors, which is more than any one message of
+        // this bus carries.
+        let mut cmsg = [0u8; 256];
+        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+        hdr.msg_iov = &mut iov;
+        hdr.msg_iovlen = 1;
+        hdr.msg_control = cmsg.as_mut_ptr() as *mut libc::c_void;
+        hdr.msg_controllen = cmsg.len() as _;
+        // SAFETY: one buffer and one control buffer this function owns, both
+        // described truthfully to the kernel for the length of the call.
+        let n = unsafe { libc::recvmsg(self.sock.as_raw_fd(), &mut hdr, 0) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        // SAFETY: the header the call above filled in; every pointer walked
+        // here comes from the kernel's own `cmsghdr` chain inside `cmsg`.
+        unsafe {
+            let mut c = libc::CMSG_FIRSTHDR(&hdr);
+            while !c.is_null() {
+                if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                    let len = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                    let data = libc::CMSG_DATA(c);
+                    for i in 0..len / std::mem::size_of::<RawFd>() {
+                        let mut fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            data.add(i * std::mem::size_of::<RawFd>()),
+                            &mut fd as *mut RawFd as *mut u8,
+                            std::mem::size_of::<RawFd>(),
+                        );
+                        self.fds.push(fd);
+                    }
+                }
+                c = libc::CMSG_NXTHDR(&hdr, c);
+            }
+        }
+        self.buf.extend_from_slice(&chunk[..n]);
+        Ok(n)
+    }
+
+    /// Take the descriptors received so far. The caller owns them and must
+    /// close them; this client keeps none.
+    pub fn take_fds(&mut self) -> Vec<RawFd> {
+        std::mem::take(&mut self.fds)
     }
 
     /// Take a well-known name, refusing to queue behind an existing owner.
@@ -211,6 +269,45 @@ impl Client {
         self.sock
             .write_all(&msg.encode())
             .map_err(|e| format!("write: {e}"))?;
+        Ok(self.serial)
+    }
+
+    /// Send one message with `fds` attached out of band, assigning it the next
+    /// serial. Returns that serial.
+    ///
+    /// This is what an answer of type `h` needs: on the wire the argument is
+    /// only an INDEX into the message's descriptor array, and the descriptors
+    /// themselves travel in the `SCM_RIGHTS` control message of the very
+    /// `sendmsg` that carries the bytes. Writing the body with `write` and the
+    /// descriptors separately is not the same thing and the bus would see a
+    /// message promising a descriptor it never received -- so the first chunk
+    /// goes out with `sendmsg` and only the REMAINDER, if the socket took a
+    /// short write, follows as plain bytes.
+    ///
+    /// The caller keeps its own copy of each descriptor and closes it: a
+    /// `SCM_RIGHTS` transfer gives the peer a new reference, it does not move
+    /// this one.
+    pub fn send_with_fds(&mut self, mut msg: Message, fds: &[RawFd]) -> Result<u32, String> {
+        self.serial += 1;
+        msg.serial = self.serial;
+        msg.unix_fds = fds.len() as u32;
+        let bytes = msg.encode();
+        if fds.is_empty() {
+            self.sock
+                .write_all(&bytes)
+                .map_err(|e| format!("write: {e}"))?;
+            return Ok(self.serial);
+        }
+        let n = crate::sendmsg_with_fds(self.sock.as_raw_fd(), &bytes, fds);
+        if n < 0 {
+            return Err(format!("sendmsg: {}", io::Error::last_os_error()));
+        }
+        let n = n as usize;
+        if n < bytes.len() {
+            self.sock
+                .write_all(&bytes[n..])
+                .map_err(|e| format!("write: {e}"))?;
+        }
         Ok(self.serial)
     }
 
@@ -336,7 +433,11 @@ fn split_line(buf: &[u8]) -> Option<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The daemon reads with `recvmsg` (see `read_chunk`), so `Read` is no
+    // longer imported at the top of the file; the stand-in peers below still
+    // read their sockets the plain way.
     use crate::message::MSG_SIGNAL;
+    use std::io::Read;
 
     /// Start a real daemon on its own socket and hand back the path.
     fn daemon() -> String {

@@ -30,6 +30,12 @@ path = "src/bin/eclipse-portald.rs"
 name = "eclipse-notifyd"
 path = "src/bin/eclipse-notifyd.rs"
 
+# `org.freedesktop.login1` on the SYSTEM bus: inhibitor locks and the `Can...`
+# questions. Fourth binary of this package for the same reason as the portal.
+[[bin]]
+name = "eclipse-logind"
+path = "src/bin/eclipse-logind.rs"
+
 [dependencies]
 libc = "0.2"
 

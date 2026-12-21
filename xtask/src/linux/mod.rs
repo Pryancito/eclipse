@@ -3366,6 +3366,7 @@ impl LinuxRootfs {
         .unwrap();
         portal::write_wrapper(localbin);
         portal::write_notify_wrapper(localbin);
+        portal::write_login1_wrapper(localbin);
 
         // D-Bus SYSTEM bus. PulseAudio runs `--system` (user-mode pulse
         // refuses uid 0), and in that mode its main.c connects to the system
@@ -4344,6 +4345,10 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
         let desktop = desktop_lands_in_image(self.0.name(), self.1);
         Self::write_init_services(&svc_dir, desktop);
 
+        // What `dbus-daemon --system` has to read before login1.service's
+        // daemon can own its name at all.
+        portal::write_login1_policy(rootfs);
+
         // The startup chime's asset, which a oneshot below plays.
         let share = rootfs.join("usr").join("share").join("eclipse");
         let _ = fs::create_dir_all(&share);
@@ -4520,6 +4525,7 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
 
         portal::write_service(svc_dir);
         portal::write_notify_service(svc_dir);
+        portal::write_login1_service(svc_dir);
 
         // D-Bus system bus, on libdbus's compiled-in default address. A second
         // bus, independent of the session one above; see eclipse-dbus-system
