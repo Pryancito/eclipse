@@ -170,3 +170,42 @@ fn a_signal_aimed_at_the_waiting_thread_interrupts_a_wait_for_one_child() {
         Ok(Err(LxError::EINTR))
     );
 }
+
+/// A death counts an event at the reaper even when the reaper asked for NO
+/// notification: a parent that ignores `SIGCHLD` gets no signal and keeps no
+/// zombie, and the zircon pulse is the only thing left that can end its
+/// blocked `wait*` -- which then comes back `ECHILD`, the way POSIX says a
+/// `wait` ends when `SIGCHLD` is ignored. Without the pulse that wait never
+/// returns at all.
+///
+/// The ordinary path pulses twice (this one, and the parent notification),
+/// so only a reaper that is told nothing measures this one.
+#[test]
+fn a_death_nobody_is_notified_of_still_wakes_a_blocked_wait() {
+    use crate::signal::{SignalAction, SIG_IGN};
+    let parent = a_parent(44_905);
+    parent.linux().set_signal_action(
+        LinuxSignal::SIGCHLD,
+        SignalAction {
+            handler: SIG_IGN,
+            flags: Default::default(),
+            restorer: 0,
+            mask: Default::default(),
+        },
+    );
+    let child = Process::fork_from(&parent).unwrap();
+    let wait = wait_child_any(&parent, false, true);
+    futures::pin_mut!(wait);
+    assert!(poll_once(wait.as_mut()).is_pending(), "the child is alive");
+    let before = child_events_seen(&parent);
+    child.exit(0);
+    assert_ne!(
+        child_events_seen(&parent),
+        before,
+        "the autoreaped death counted an event all the same"
+    );
+    assert!(
+        matches!(poll_once(wait.as_mut()), Poll::Ready(Err(LxError::ECHILD))),
+        "and the wait ends, with nothing left to collect"
+    );
+}

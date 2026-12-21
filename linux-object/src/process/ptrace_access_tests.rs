@@ -419,3 +419,22 @@ fn the_test_is_against_suid_dump_user_and_not_against_zero() {
     ));
     assert!(LinuxProcess::may_attach_to(&me, &me, false, SUID_DUMP_USER));
 }
+
+/// The six comparisons are against the TARGET's real, effective and saved
+/// ids -- never against its filesystem pair. A target that called
+/// `setfsuid`/`setfsgid` has moved that pair off its effective one and is
+/// still, by every id that counts, the same user's process: reading
+/// `tcred->fsuid` where `tcred->euid` belongs locks its owner out of a
+/// process they own, and `prlimit64` out of its limits.
+#[test]
+fn a_target_that_moved_its_filesystem_ids_is_still_its_owners() {
+    let target = with_fs(plain(USER, GROUP), OTHER, OTHER_GROUP);
+    let owner = plain(USER, GROUP);
+    assert!(attach_allowed(&owner, &target, false));
+    assert!(read_allowed(&owner, &target, false));
+    assert!(LinuxProcess::may_touch_limits_of(&owner, &target));
+    // And the pair it moved to is not a way in for the user it points at.
+    let pointed_at = plain(OTHER, OTHER_GROUP);
+    assert!(!attach_allowed(&pointed_at, &target, false));
+    assert!(!LinuxProcess::may_touch_limits_of(&pointed_at, &target));
+}

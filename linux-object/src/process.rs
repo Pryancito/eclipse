@@ -6654,3 +6654,18 @@ mod wait_decision_tests;
 
 #[cfg(test)]
 mod rlimit_layout_tests;
+
+#[cfg(test)]
+mod fork_child_fields_tests;
+
+#[cfg(test)]
+mod process_birth_tests;
+
+#[cfg(test)]
+mod wait_by_pid_tests;
+
+#[cfg(test)]
+mod fd_limit_tests;
+
+#[cfg(test)]
+mod job_notification_tests;
