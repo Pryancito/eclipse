@@ -978,3 +978,19 @@ fn a_root_port_that_could_not_be_driven_is_tried_again_four_times() {
     // nothing to try, whatever the count says.
     assert_eq!(root_port_retry(0, false), None);
 }
+
+/// SCSI rellena a la derecha con ESPACIOS, y un aparato malo mete control
+/// donde deberia haber texto: lo que llega a `/sys` tiene que ser legible.
+#[test]
+fn el_nombre_de_un_inquiry_sale_sin_relleno_y_sin_control() {
+    assert_eq!(scsi_text(b"SanDisk "), "SanDisk");
+    assert_eq!(scsi_text(b"Ultra           "), "Ultra");
+    // Vacio del todo: un aparato que no dice nada.
+    assert_eq!(scsi_text(b"        "), "");
+    assert_eq!(scsi_text(b""), "");
+    // Control dentro: se ve, y no rompe la linea de quien lo imprima.
+    assert_eq!(scsi_text(b"Kings\x00ton"), "Kings.ton");
+    assert_eq!(scsi_text(b"a\nb\tc"), "a.b.c");
+    // Y el recorte es por los dos lados, que es como lo deja el nucleo.
+    assert_eq!(scsi_text(b"  Generic  "), "Generic");
+}

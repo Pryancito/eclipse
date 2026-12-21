@@ -40,6 +40,7 @@
 
 use super::net_wire::Seat;
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::convert::TryInto;
@@ -1051,6 +1052,12 @@ struct Driven {
 /// acknowledged in between, because the first never was. Only when no driver
 /// comes within [`DRIVER_GRACE`] do requests fail, as they did at once
 /// before -- and a driver that comes later still finds the disk.
+/// The longest `maker\0model` a driver can hand over, in bytes. Eight and
+/// sixteen characters is what a SCSI INQUIRY carries, and an ATA or NVMe
+/// IDENTIFY is not much longer; the cap is there so that a driver cannot ask
+/// the kernel to copy in a megabyte.
+const MAKER_MODEL_MAX: usize = 128;
+
 pub(super) struct ServedDisk {
     sectors: u64,
     /// What the node is called after: `virtio-blk-served` (a `vdX`) or
@@ -1063,10 +1070,18 @@ pub(super) struct ServedDisk {
     /// A request has already been reported for waiting with kernel locks
     /// held (see [`ServedDisk::note_held_locks`]): once is enough.
     held_told: AtomicBool,
+    /// What the driver said the disk is (its maker and its model), for
+    /// `/sys/block/<disk>/device/{vendor,model}`. The kernel never asked the
+    /// device: the driver that holds it did, and said so when it served it.
+    maker_model: lock::Mutex<Option<(String, String)>>,
 }
 
 impl ServedDisk {
-    fn new(link: Arc<Link>, name: &'static str) -> (Self, usize) {
+    fn new(
+        link: Arc<Link>,
+        name: &'static str,
+        maker_model: Option<(String, String)>,
+    ) -> (Self, usize) {
         let mut seat = Seat::new();
         let turn = seat.sit(link.clone()).unwrap_or(0);
         let disk = Self {
@@ -1076,8 +1091,18 @@ impl ServedDisk {
             gone: AtomicBool::new(false),
             stats: IoStats::new(),
             held_told: AtomicBool::new(false),
+            maker_model: lock::Mutex::new(maker_model),
         };
         (disk, turn)
+    }
+
+    /// What a driver that took the disk over says it is. A driver that says
+    /// nothing leaves what the one before it said: the disk did not change,
+    /// and a name is better than no name.
+    fn say_what_it_is(&self, what: Option<(String, String)>) {
+        if let Some(what) = what {
+            *self.maker_model.lock() = Some(what);
+        }
     }
 
     fn link(&self) -> Arc<Link> {
@@ -1266,6 +1291,10 @@ impl Scheme for ServedDisk {
 }
 
 impl BlockScheme for ServedDisk {
+    fn maker_model(&self) -> Option<(String, String)> {
+        self.maker_model.lock().clone()
+    }
+
     fn read_block(&self, block_id: usize, buf: &mut [u8]) -> DeviceResult {
         let len = buf.len();
         let r = self.retried(|link| link.read(block_id, buf));
@@ -1388,6 +1417,39 @@ const DISK_KINDS: [(&str, &str); 4] = [
     (kernel_hal::drivers::user::XHCI, "usbdisk-served"),
 ];
 
+/// `maker\0model` as the driver wrote it, or `None` when it said nothing.
+///
+/// Read with [`UserInPtr`](kernel_hal::user::UserInPtr) and never
+/// dereferenced: an address of a process that is not mapped takes the
+/// machine down here, where userspace only meant to pass a bad pointer.
+fn read_maker_model(at: usize, len: usize) -> ZxResult<Option<(String, String)>> {
+    if at == 0 || len == 0 {
+        return Ok(None);
+    }
+    if len > MAKER_MODEL_MAX {
+        return Err(ZxError::INVALID_ARGS);
+    }
+    let raw = kernel_hal::user::UserInPtr::<u8>::from(at)
+        .read_array(len)
+        .map_err(|_| ZxError::INVALID_ARGS)?;
+    let text = core::str::from_utf8(&raw).map_err(|_| ZxError::INVALID_ARGS)?;
+    parse_maker_model(text)
+}
+
+/// The two halves of what [`read_maker_model`] copied in, which is the part
+/// of it that does not need a process to read from.
+fn parse_maker_model(text: &str) -> ZxResult<Option<(String, String)>> {
+    let mut parts = text.split('\0');
+    let (Some(maker), Some(model), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(ZxError::INVALID_ARGS);
+    };
+    let (maker, model) = (maker.trim(), model.trim());
+    if maker.is_empty() && model.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((maker.into(), model.into())))
+}
+
 /// [`ECLIPSE_BLOCK_SERVE`](super::ECLIPSE_BLOCK_SERVE): `args[0]` the FIFO end
 /// the kernel keeps, `args[1]` the data window, `args[2]` the disk's size in
 /// sectors, `args[3]` which of the device's disks it is (an AHCI port; 0
@@ -1417,6 +1479,11 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
             warn!("served disk: the hung driver {pid} was not killed: {e:?}");
         }
     }));
+    // `args[4]`/`args[5]`: what the driver says the disk is, as
+    // `maker\0model` in UTF-8, and how long it is. Zero is a driver that
+    // does not say (every driver did until this existed), and the disk is
+    // served all the same: it has a name, not an identity.
+    let maker_model = read_maker_model(args[4], args[5])?;
     let unit = args[3];
     let device = DISK_KINDS.iter().find_map(|(kind, _)| {
         super::device_claim::held_by(proc, kind).map(|index| (*kind, index, unit))
@@ -1434,11 +1501,12 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let (disk, turn) = match known {
         Some(disk) => {
             let turn = disk.drive(link.clone())?;
+            disk.say_what_it_is(maker_model);
             info!("served disk: it has a driver again");
             (disk, turn)
         }
         None => {
-            let (disk, turn) = ServedDisk::new(link.clone(), name);
+            let (disk, turn) = ServedDisk::new(link.clone(), name, maker_model);
             let disk = Arc::new(disk);
             if !kernel_hal::drivers::hotplug::add(Device::Block(disk.clone())) {
                 return Err(ZxError::NOT_SUPPORTED);
@@ -1493,6 +1561,59 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn el_nombre_que_da_el_driver_son_dos_mitades_y_nada_mas() {
+        let got = parse_maker_model("SanDisk\0Ultra").unwrap().unwrap();
+        assert_eq!(got, ("SanDisk".into(), "Ultra".into()));
+        // El relleno de SCSI ya viene quitado, pero no se fia.
+        let got = parse_maker_model("  SanDisk \0 Ultra  ").unwrap().unwrap();
+        assert_eq!(got, ("SanDisk".into(), "Ultra".into()));
+        // Un aparato que no dice marca si dice modelo, y al reves.
+        assert_eq!(
+            parse_maker_model("\0Ultra").unwrap(),
+            Some(("".into(), "Ultra".into()))
+        );
+        // Dos vacias no son un nombre: el disco se sirve sin el.
+        assert_eq!(parse_maker_model("\0").unwrap(), None);
+        // Y lo que no son dos mitades no se acepta a medias: una sola, o
+        // tres, es un driver que no habla este protocolo.
+        assert!(parse_maker_model("SanDisk").is_err());
+        assert!(parse_maker_model("a\0b\0c").is_err());
+    }
+
+    #[test]
+    fn un_driver_que_no_dice_nada_sirve_el_disco_igual() {
+        assert_eq!(read_maker_model(0, 16).unwrap(), None);
+        assert_eq!(read_maker_model(0x1000, 0).unwrap(), None);
+        // Y uno que pide copiar mas de lo que cabe un nombre, no.
+        assert!(read_maker_model(0x1000, MAKER_MODEL_MAX + 1).is_err());
+    }
+
+    /// Lo que dijo el driver de antes se queda cuando el siguiente no dice
+    /// nada: el disco es el mismo, y un nombre es mejor que ninguno.
+    #[test]
+    fn el_nombre_sobrevive_al_relevo_del_driver() {
+        let (first, _d1) = link(64);
+        let (disk, _) = ServedDisk::new(
+            first,
+            DISK_KINDS[0].1,
+            Some(("SanDisk".into(), "Ultra".into())),
+        );
+        assert_eq!(disk.maker_model(), Some(("SanDisk".into(), "Ultra".into())));
+        disk.say_what_it_is(None);
+        assert_eq!(
+            disk.maker_model(),
+            Some(("SanDisk".into(), "Ultra".into())),
+            "el relevo callado borro el nombre"
+        );
+        // Y el que si lo dice, manda: puede ser otro pendrive en el puerto.
+        disk.say_what_it_is(Some(("Kingston".into(), "DataTraveler".into())));
+        assert_eq!(
+            disk.maker_model(),
+            Some(("Kingston".into(), "DataTraveler".into()))
+        );
+    }
+
     /// A link with its driver's end of the FIFO, for a disk of `sectors`.
     fn link(sectors: u64) -> (Arc<Link>, Arc<Fifo>) {
         let (ours, drivers) = Fifo::create(SLOTS, BLOCK_MSG);
@@ -1505,14 +1626,14 @@ mod tests {
         // What DevAdapter cuts a long transfer into: one request on every
         // slot, not two slots' worth waiting for each other.
         let (first, _end) = link(64);
-        let (disk, _) = ServedDisk::new(first, DISK_KINDS[0].1);
+        let (disk, _) = ServedDisk::new(first, DISK_KINDS[0].1, None);
         assert_eq!(disk.max_transfer(), Some(SLOTS * 4096));
     }
 
     #[test]
     fn a_disk_has_one_driver_at_a_time_and_the_next_takes_it_over() {
         let (first, first_end) = link(64);
-        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         assert_eq!(turn, 1);
         // While the first driver lives, nobody else gets the disk, and a
         // request has nowhere else to go.
@@ -1561,7 +1682,7 @@ mod tests {
     fn a_hung_driver_is_killed_and_what_waits_goes_to_the_next() {
         use core::sync::atomic::AtomicUsize;
         let (first, first_end) = link(64);
-        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         let disk = Arc::new(disk);
         let killed = Arc::new(AtomicUsize::new(0));
         let k = killed.clone();
@@ -1684,7 +1805,7 @@ mod tests {
     #[test]
     fn another_disk_is_not_let_in() {
         let (first, first_end) = link(64);
-        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         drop(first_end);
         disk.undrive(&first);
         let (other, _end) = link(128);
@@ -1694,7 +1815,7 @@ mod tests {
     #[test]
     fn requests_wait_for_the_next_driver_only_until_the_disk_gives_up() {
         let (first, first_end) = link(64);
-        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         drop(first_end);
         disk.undrive(&first);
         // Within the grace: not known yet.
@@ -1719,7 +1840,7 @@ mod tests {
     #[test]
     fn a_driver_that_came_in_time_is_not_given_up_on() {
         let (first, first_end) = link(64);
-        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         drop(first_end);
         disk.undrive(&first);
         let (second, _second_end) = link(64);
@@ -1731,7 +1852,7 @@ mod tests {
     #[test]
     fn a_request_the_driver_died_under_is_made_again_with_the_next() {
         let (first, first_end) = link(64);
-        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         let disk = Arc::new(disk);
         // The read reaches the driver, and the driver dies with it: its end
         // of the FIFO closes, which the waiting read sees for itself.
@@ -1747,7 +1868,7 @@ mod tests {
     #[test]
     fn a_read_asleep_on_a_hung_driver_goes_to_the_next() {
         let (first, first_end) = link(64);
-        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         let disk = Arc::new(disk);
         first.killed_with(Box::new(|| {}));
         let reader = {
@@ -1896,7 +2017,7 @@ mod tests {
     #[async_std::test]
     async fn a_write_asleep_goes_through_the_window_in_slots() {
         let (first, end) = link(64);
-        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         let served = driver(first.window.clone(), end, 64);
         // Two slots and a sector more, from sector 5.
         let data: Vec<u8> = (0..2 * 4096 + SECTOR).map(|i| (i % 251) as u8).collect();
@@ -1922,7 +2043,7 @@ mod tests {
     #[async_std::test]
     async fn a_write_asleep_past_the_end_is_refused_and_asks_nothing() {
         let (first, end) = link(64);
-        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         let write = disk.write_block_async(64, &[0u8; SECTOR]).unwrap();
         assert_eq!(write.await, Err(DeviceError::InvalidParam));
         let mut m = [0u8; BLOCK_MSG];
@@ -1932,7 +2053,7 @@ mod tests {
     #[async_std::test]
     async fn a_write_and_a_flush_asleep_fail_when_no_driver_is_left() {
         let (first, end) = link(64);
-        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[0].1);
+        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         drop(end);
         disk.undrive(&first);
         disk.give_up(turn);

@@ -144,6 +144,22 @@ pub trait BlockScheme: Scheme {
     fn io_stats(&self) -> Option<IoSnapshot> {
         None
     }
+    /// What the disk says it is: its maker and its model, as the device
+    /// itself spells them (a SCSI INQUIRY's `vendor` and `product`, an ATA
+    /// or NVMe IDENTIFY's model), trimmed and without the padding.
+    ///
+    /// `None`, the default, is a disk that does not say or whose driver does
+    /// not ask. **It is a name, never an identity**: two sticks of the same
+    /// model answer the same thing, so nothing picks a disk by this. What it
+    /// is for is the line a person reads before erasing one, where `sdb` and
+    /// `sdc` are not an answer to "which one is mine" and
+    /// `SanDisk Ultra` is.
+    ///
+    /// This is what `/sys/block/<disk>/device/{vendor,model}` answers, which
+    /// is where `lsblk -o VENDOR,MODEL` and the image writer's list look.
+    fn maker_model(&self) -> Option<(alloc::string::String, alloc::string::String)> {
+        None
+    }
     /// The largest transfer this disk takes in one go without cutting it
     /// into requests that wait on each other, in bytes, when it knows.
     /// A disk served by a process puts a request longer than one slot of

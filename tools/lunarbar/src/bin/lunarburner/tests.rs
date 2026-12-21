@@ -323,16 +323,16 @@ fn volver_a_mirar_conserva_las_marcas_de_los_pendrives_que_siguen() {
     // Se enchufa uno que entra EL PRIMERO por orden, y el marcado baja una
     // fila: la marca va con el nombre del pendrive, no con la fila.
     b.take_sticks(vec![
-        Stick { name: "sda".into(), dev: "/dev/sda".into(), sectors: 100, mounted: Vec::new() },
-        Stick { name: "sdb".into(), dev: "/dev/sdb".into(), sectors: 100, mounted: Vec::new() },
-        Stick { name: "sdc".into(), dev: "/dev/sdc".into(), sectors: 100, mounted: Vec::new() },
+        Stick { name: "sda".into(), dev: "/dev/sda".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
+        Stick { name: "sdb".into(), dev: "/dev/sdb".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
+        Stick { name: "sdc".into(), dev: "/dev/sdc".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
     ]);
     assert_eq!(b.marked, vec![false, false, true]);
 
     // Y el marcado se va: su marca no se queda en el vecino.
     b.take_sticks(vec![
-        Stick { name: "sda".into(), dev: "/dev/sda".into(), sectors: 100, mounted: Vec::new() },
-        Stick { name: "sdb".into(), dev: "/dev/sdb".into(), sectors: 100, mounted: Vec::new() },
+        Stick { name: "sda".into(), dev: "/dev/sda".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
+        Stick { name: "sdb".into(), dev: "/dev/sdb".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
     ]);
     assert_eq!(b.marked, vec![false, false]);
     assert!(b.sel < b.sticks.len(), "la fila elegida se sale de la lista");
@@ -352,6 +352,7 @@ fn la_lista_larga_siempre_ensena_el_pendrive_elegido() {
             dev: PathBuf::from(format!("/dev/sd{}", (b'b' + k) as char)),
             sectors: 100,
             mounted: Vec::new(),
+            ..Stick::default()
         })
         .collect();
     b.marked = vec![false; 9];

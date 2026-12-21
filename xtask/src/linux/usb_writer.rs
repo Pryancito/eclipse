@@ -186,5 +186,14 @@ mod tests {
             wrapper.contains("[ ! -t 0 ] && [ -x /usr/local/bin/eclipse-terminal ]"),
             "the text path has no terminal to ask in: {wrapper}"
         );
+        // The list says WHICH stick each row is, from the two files the
+        // kernel answers for a disk. Without them the choice is between
+        // `sdb` and `sdc`, which is not a choice a person can make.
+        for file in ["device/vendor", "device/model"] {
+            assert!(
+                wrapper.contains(file),
+                "the text list never names the stick ({file}): {wrapper}"
+            );
+        }
     }
 }

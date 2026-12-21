@@ -255,3 +255,50 @@ fn a_disk_says_its_size_in_sectors() {
         }
     });
 }
+
+/// `/sys/block/<disk>/device/{vendor,model}` is what the disk says it is,
+/// which is the only thing in this system that tells one stick from
+/// another: `sdb` and `sdc` do not answer "which one is mine" and
+/// `SanDisk Ultra` does. `lsblk -o VENDOR,MODEL` and the image writer's
+/// list read exactly these two files.
+#[test]
+fn a_disk_says_what_it_is_where_linux_says_it() {
+    let _drm_table = crate::fs::devfs::drm::test_globals::lock();
+    let bus = test_bus::with(test_bus::a_real_machine());
+    let _disks = test_bus::named_disks(
+        &bus,
+        &[
+            ("nvme0", Some(("", "Samsung SSD 980"))),
+            ("usbdisk-served", Some(("SanDisk", "Ultra"))),
+            // A disk whose driver never asked, or one that would not say.
+            ("ahci", None),
+        ],
+        2048,
+    );
+    let block = SYS_ROOT.lookup_follow("block", 4).unwrap();
+    let field = |disk: &str, name: &str| {
+        let d = block.find(disk).unwrap();
+        let dev = d.find("device").unwrap();
+        String::from_utf8(contents(&dev.find(name).unwrap())).unwrap()
+    };
+    assert_eq!(field("sda", "vendor"), "SanDisk\n");
+    assert_eq!(field("sda", "model"), "Ultra\n");
+    // An NVMe names no vendor of its own, and the file is EMPTY rather than
+    // missing: the two mean different things to whoever reads them.
+    assert_eq!(field("nvme0n1", "vendor"), "\n");
+    assert_eq!(field("nvme0n1", "model"), "Samsung SSD 980\n");
+    // And a disk that says nothing has both files, both empty.
+    assert_eq!(field("sdb", "vendor"), "\n");
+    assert_eq!(field("sdb", "model"), "\n");
+
+    // The directory is a directory, lists its two files, and has no third.
+    let dev = block.find("sda").unwrap().find("device").unwrap();
+    assert_eq!(dev.metadata().unwrap().type_, FileType::Dir);
+    let names: Vec<String> = listing(&dev).into_iter().skip(2).collect();
+    assert_eq!(names, ["vendor", "model"]);
+    assert_eq!(dev.find("serial").err(), Some(FsError::EntryNotFound));
+    // `..` from it is the disk, so walking up lands where it should.
+    assert!(dev.find("..").unwrap().find("removable").is_ok());
+    // And a disk that is not there has no `device` either.
+    assert_eq!(block.find("sdz").err(), Some(FsError::EntryNotFound));
+}

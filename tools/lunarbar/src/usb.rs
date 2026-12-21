@@ -12,6 +12,10 @@
 //! - `/proc/mounts`, so a stick with something mounted says so before it is
 //!   written (the writer unmounts it; a disk is not quietly pulled out from
 //!   under a filesystem).
+//! - `/sys/block/<disk>/device/{vendor,model}`, what the disk says it is,
+//!   which is the only thing that tells one stick from another: `sdb` and
+//!   `sdc` do not answer "which one is mine". Empty for a disk that does
+//!   not say, and then its node is all there is to show.
 //!
 //! A disk with no size is left out: that is an empty card reader, with
 //! nothing to write to.
@@ -27,7 +31,7 @@ use std::path::{Path, PathBuf};
 pub const SECTOR: u64 = 512;
 
 /// A disk that can be written to, as the list shows it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stick {
     /// Its name in `/sys/block`, which is its node's in `/dev` (`sdb`).
     pub name: String,
@@ -39,6 +43,11 @@ pub struct Stick {
     /// Where its partitions are mounted now, in the order `/proc/mounts`
     /// lists them. Empty for a stick nothing uses.
     pub mounted: Vec<String>,
+    /// What the disk says it is, from
+    /// `/sys/block/<disk>/device/{vendor,model}`: `SanDisk` and `Ultra`.
+    /// Empty when the disk does not say or the driver never asked.
+    pub maker: String,
+    pub model: String,
 }
 
 impl Stick {
@@ -50,6 +59,22 @@ impl Stick {
     /// Whether an image of `bytes` fits on it.
     pub fn fits(&self, bytes: u64) -> bool {
         bytes <= self.bytes()
+    }
+
+    /// What to call it to a person: `SanDisk Ultra`, or just the model, or
+    /// just the maker. Empty when the disk says neither, and then the only
+    /// thing to show is its node.
+    ///
+    /// **It is a name and not an identity**: two sticks of the same model
+    /// say the same thing, which is why the row keeps `sdb` and `/dev/sdb`
+    /// beside it.
+    pub fn label(&self) -> String {
+        match (self.maker.is_empty(), self.model.is_empty()) {
+            (false, false) => format!("{} {}", self.maker, self.model),
+            (true, false) => self.model.clone(),
+            (false, true) => self.maker.clone(),
+            (true, true) => String::new(),
+        }
     }
 }
 
@@ -86,6 +111,8 @@ pub fn sticks_in(sys_block: &Path, mounts: &Path) -> Vec<Stick> {
             name,
             sectors,
             mounted: at_mount,
+            maker: attr(&at, "device/vendor").unwrap_or_default(),
+            model: attr(&at, "device/model").unwrap_or_default(),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));

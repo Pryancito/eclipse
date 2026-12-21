@@ -180,8 +180,7 @@ fn cabe_lo_que_no_pasa_del_tamano_del_pendrive() {
         name: "sdb".into(),
         dev: "/dev/sdb".into(),
         sectors: 2048,
-        mounted: Vec::new(),
-    };
+        mounted: Vec::new(), ..Stick::default() };
     assert_eq!(stick.bytes(), 1024 * 1024);
     assert!(stick.fits(1024 * 1024));
     assert!(stick.fits(0));
@@ -194,8 +193,7 @@ fn un_tamano_absurdo_no_desborda() {
         name: "sdb".into(),
         dev: "/dev/sdb".into(),
         sectors: u64::MAX,
-        mounted: Vec::new(),
-    };
+        mounted: Vec::new(), ..Stick::default() };
     assert_eq!(stick.bytes(), u64::MAX);
 }
 
@@ -211,4 +209,38 @@ fn el_tamano_se_dice_en_potencias_de_1024() {
     assert_eq!(human_size(2 * 1024_u64.pow(4)), "2.0 TiB");
     // Mas alla de TiB no hay unidad: se sigue contando en TiB.
     assert_eq!(human_size(4096 * 1024_u64.pow(4)), "4096 TiB");
+}
+
+#[test]
+fn el_nombre_del_pendrive_sale_del_sysfs_y_falta_sin_romper_nada() {
+    let dir = maquina("nombre");
+    disco(&dir, "sdb", "1", "15138816");
+    disco(&dir, "sdc", "1", "15138816");
+    let at = dir.join("sys/block/sdb/device");
+    std::fs::create_dir_all(&at).unwrap();
+    std::fs::write(at.join("vendor"), "SanDisk\n").unwrap();
+    std::fs::write(at.join("model"), "Ultra\n").unwrap();
+    let mounts = montajes(&dir, "");
+
+    let sticks = sticks_de(&dir, &mounts);
+    assert_eq!((sticks[0].maker.as_str(), sticks[0].model.as_str()), ("SanDisk", "Ultra"));
+    assert_eq!(sticks[0].label(), "SanDisk Ultra");
+    // Un disco sin `device/` sigue saliendo en la lista: lo que falta es el
+    // nombre, no el pendrive.
+    assert_eq!(sticks[1].label(), "");
+    assert_eq!(sticks[1].name, "sdc");
+}
+
+#[test]
+fn con_media_respuesta_el_nombre_es_esa_mitad() {
+    let medio = |maker: &str, model: &str| Stick {
+        maker: maker.into(),
+        model: model.into(),
+        ..Stick::default()
+    };
+    // Un NVMe no dice marca; un pendrive raro no dice modelo.
+    assert_eq!(medio("", "Samsung SSD 980").label(), "Samsung SSD 980");
+    assert_eq!(medio("Kingston", "").label(), "Kingston");
+    assert_eq!(medio("", "").label(), "");
+    assert_eq!(medio("Kingston", "DataTraveler").label(), "Kingston DataTraveler");
 }
