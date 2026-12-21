@@ -5234,6 +5234,10 @@ impl XhciInner {
 
         let mut o = 0usize;
         let mut cur_iface: Option<(u8, u8, u8, u16)> = None; // num, proto, subclass, report_desc_len
+                                                             // El controlador tiene UN contexto por endpoint, asi que dos interfaces
+                                                             // que nombren la misma direccion son el mismo endpoint: ver
+                                                             // `driven_dci` mas abajo.
+        let mut driven_dci: Vec<u8> = Vec::new();
         while o + 2 <= total {
             let dl = raw[o] as usize;
             let dt = raw[o + 1];
@@ -5245,9 +5249,23 @@ impl XhciInner {
                 let iclass = raw[o + 5];
                 let isub = raw[o + 6];
                 let iproto = raw[o + 7];
-                if iclass == USB_CLASS_HID {
+                // Solo el alternate setting en el que esta el aparato. Este
+                // driver no manda SET_INTERFACE nunca, asi que un aparato esta
+                // en el setting 0 y los endpoints de los demas no estan vivos;
+                // tomados como interfaces propias son una segunda entrada con
+                // el mismo numero y, casi siempre, la misma direccion de
+                // endpoint que la primera.
+                let alt = raw[o + 3];
+                if iclass == USB_CLASS_HID && alt == 0 {
                     cur_iface = Some((iface_num, iproto, isub, 0));
                 } else {
+                    if iclass == USB_CLASS_HID {
+                        warn!(
+                            "[xhci] slot={} iface={}: alternate setting {} no se \
+                             conduce; el driver nunca manda SET_INTERFACE",
+                            slot, iface_num, alt
+                        );
+                    }
                     cur_iface = None;
                 }
             }
@@ -5280,10 +5298,37 @@ impl XhciInner {
                             w_max_packet,
                             ss_companion(&raw, o),
                         );
-                        if let Err(_e) = self.init_single_hid(
-                            slot, csz, port, iface, proto, subclass, rlen, addr, mps, interval,
-                            vid, pid, burst_esit,
-                        ) {}
+                        // Un aparato puede nombrar un endpoint desde dos
+                        // interfaces, y el controlador tiene UN contexto por
+                        // endpoint: configurar las dos lo escribia dos veces y
+                        // el aparato enmudecia para siempre sin un solo error
+                        // en el log. Ver `shared_ep_tests` y el #3307.
+                        match dci_from_ep_addr(addr) {
+                            Some(dci) if driven_dci.contains(&dci) => {
+                                warn!(
+                                    "[xhci] slot={} iface={} ep={:#04x} (dci={}): ese endpoint ya \
+                                     lo conduce otra interfaz; esta interfaz NO se lee",
+                                    slot, iface, addr, dci
+                                );
+                            }
+                            Some(dci) => {
+                                driven_dci.push(dci);
+                                info!(
+                                    "[xhci] slot={} iface={} conducida: ep={:#04x} dci={} mps={} \
+                                     interval={}",
+                                    slot, iface, addr, dci, mps, interval
+                                );
+                                if let Err(_e) = self.init_single_hid(
+                                    slot, csz, port, iface, proto, subclass, rlen, addr, mps,
+                                    interval, vid, pid, burst_esit,
+                                ) {}
+                            }
+                            None => warn!(
+                                "[xhci] slot={} iface={}: direccion de endpoint {:#04x} que no \
+                                 cabe en un slot",
+                                slot, iface, addr
+                            ),
+                        }
                     }
                 }
             }
@@ -7836,6 +7881,12 @@ mod msi_tests;
 
 #[cfg(test)]
 mod portsc_tests;
+
+/// Dos interfaces HID que nombran el mismo endpoint, y los alternate settings
+/// que se hacían pasar por interfaces de más: el gemelo en el núcleo del fallo
+/// que el #3307 arregló en userspace.
+#[cfg(test)]
+mod shared_ep_tests;
 
 #[cfg(test)]
 mod ring_tests;
