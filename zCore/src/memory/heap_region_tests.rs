@@ -447,3 +447,32 @@ fn the_heap_keeps_half_of_itself_free_after_a_release() {
     assert_eq!(room(512 * MIB, 256 * MIB), 0);
     assert_eq!(room(0, 0), 0);
 }
+
+/// The pressure report is the only thing that arms the table of holders
+/// (`ALLOC_SITES`), and on the hardware capture of 2026-12-21 that table was
+/// empty with 1.1 GiB of kernel heap live: 3.7 M small blocks and no name on
+/// any of them. The reason is arithmetic, not luck.
+#[test]
+fn an_elastic_heap_can_still_reach_its_first_watermark() {
+    use super::{heap_pressure_pct as pct, HEAP_GROW_AT_PCT, HEAP_PRESSURE_LEVELS};
+    const MIB: usize = 1024 * 1024;
+
+    // Growth takes more frames the moment the buddy's blocks pass 70 % of
+    // the total, so a heap that can still grow sits just about there. The
+    // first watermark has to be at or under that line or it is unreachable.
+    assert!(HEAP_PRESSURE_LEVELS[0] <= HEAP_GROW_AT_PCT);
+    assert!(pct(1720 * MIB, 2456 * MIB) >= HEAP_PRESSURE_LEVELS[0]);
+
+    // The figures off that capture. Judged on the bytes ASKED FOR (1.1 GiB)
+    // the same heap reads 45 %: under every watermark, for ever, because the
+    // 32 % the buddy's rounding adds is exactly what growth already counted
+    // when it raised the total to 2.4 GiB.
+    assert_eq!(pct(1126 * MIB, 2456 * MIB), 45);
+    assert!(pct(1126 * MIB, 2456 * MIB) < HEAP_PRESSURE_LEVELS[0]);
+
+    // The levels still mean something above the growth line: that is where
+    // growth has stopped keeping up (refused, or at the ceiling).
+    assert!(pct(2340 * MIB, 2456 * MIB) >= HEAP_PRESSURE_LEVELS[3]);
+    // A heap of zero does not divide by zero.
+    assert_eq!(pct(0, 0), 0);
+}

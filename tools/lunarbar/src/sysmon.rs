@@ -555,6 +555,10 @@ pub struct Kheap {
     pub free_by_size: Vec<(u64, u64)>,
     /// `(class bytes, live blocks)`, smallest first.
     pub live_by_size: Vec<(u64, u64)>,
+    /// Who is holding the small blocks: `(call site, KiB, blocks)`, heaviest
+    /// first, as the kernel ordered them. Empty while the kernel's sampling
+    /// is not armed, which is most of a quiet boot.
+    pub holders: Vec<(String, u64, u64)>,
 }
 
 impl Kheap {
@@ -582,6 +586,7 @@ pub fn parse_kheap(text: &str) -> Kheap {
         Regions,
         Free,
         Live,
+        Holders,
     }
     let mut sect = Sect::None;
     let num = |v: &str| v.split_whitespace().next().and_then(|x| x.parse::<u64>().ok());
@@ -600,6 +605,10 @@ pub fn parse_kheap(text: &str) -> Kheap {
         }
         if l.starts_with("live by size class:") {
             sect = Sect::Live;
+            continue;
+        }
+        if l.starts_with("live blocks by allocating call site") {
+            sect = Sect::Holders;
             continue;
         }
         let t = l.trim();
@@ -622,6 +631,21 @@ pub fn parse_kheap(text: &str) -> Kheap {
                     if let (Ok(size), Some(n)) = (size.trim().parse::<u64>(), num(rest)) {
                         let list = if sect == Sect::Free { &mut k.free_by_size } else { &mut k.live_by_size };
                         list.push((size, n));
+                    }
+                }
+                continue;
+            }
+            Sect::Holders => {
+                // "  ~  1234 KiB in ~5120 blocks <- sym+0x1 sym2+0x2"
+                // The tail "(N samples found no slot)" has no "<-" and falls
+                // through to nothing, which is what it is worth here.
+                if let Some((head, site)) = t.split_once("<-") {
+                    if let Some((kib, blocks)) = head.trim_start_matches('~').split_once("in") {
+                        if let (Some(kib), Some(blocks)) =
+                            (num(kib.trim_start_matches('~')), num(blocks.trim().trim_start_matches('~')))
+                        {
+                            k.holders.push((site.trim().to_string(), kib, blocks));
+                        }
                     }
                 }
                 continue;
@@ -649,6 +673,32 @@ pub fn parse_kheap(text: &str) -> Kheap {
 #[cfg(test)]
 mod kheap_tests {
     use super::*;
+
+    /// The section the HEAP tab's middle column reads, copied from a
+    /// `/proc/kheap` of the hardware (2026-12-21).
+    #[test]
+    fn the_holders_are_read_with_their_blocks_and_their_site() {
+        let k = parse_kheap(
+            "KernelHeapUsed: 8 kB\n\
+             live blocks by allocating call site (1 in 1024 sampled, so x1024):\n\
+            \x20 ~ 69632 KiB in ~139264 blocks <- 0xffffff000081593c <a::b::present+0xbcc>\n\
+            \x20 ~  4098 KiB in ~1024 blocks <- 0xffffff000081485a <a::b::new+0x9a>\n\
+            \x20 (37 samples found no slot)\n\
+             hot exact sizes:\n\
+            \x20 1024B x 67 (0 MiB)\n",
+        );
+        assert_eq!(
+            k.holders,
+            vec![
+                ("0xffffff000081593c <a::b::present+0xbcc>".to_string(), 69632, 139264),
+                ("0xffffff000081485a <a::b::new+0x9a>".to_string(), 4098, 1024),
+            ]
+        );
+        // "(37 samples found no slot)" has no site and is not a holder, and
+        // the section ends where the next unindented line begins: the hot
+        // sizes below it must not be read as one.
+        assert_eq!(k.used, 8);
+    }
 
     const SAMPLE: &str = "KernelHeapUsed:       40960 kB
 KernelHeapTotal:     557056 kB

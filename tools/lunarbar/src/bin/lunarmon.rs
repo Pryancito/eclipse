@@ -946,20 +946,74 @@ fn draw_heap(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
         .map(|&(size, n)| (fmt_block(size), format!("{n} · {}", kib(size * n / 1024))))
         .collect();
     list(cv, PAD, l.s(Key::mon_heap_free_by_size), free);
-    let regions: Vec<_> = k
-        .regions
-        .iter()
-        .enumerate()
-        .map(|(i, &(s, e))| {
-            let name = if i == 0 { l.s(Key::mon_heap_arena).to_string() } else { format!("#{i} {s:#x}") };
-            (name, kib((e - s) / 1024))
-        })
-        .collect();
-    list(cv, PAD + cw + gap, l.s(Key::mon_heap_regions), regions);
+    // The middle column answers the question the other two raise. A heap
+    // with millions of live blocks is a heap someone is holding, and the
+    // addresses of its regions cannot say who; the kernel's sampled
+    // call-site table can, so show that whenever it has anything. The
+    // regions are what is left when it does not -- they are only evidence
+    // for a `[heap-wild]` verdict, which is a rarer read than a leak.
+    if k.holders.is_empty() {
+        let regions: Vec<_> = k
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, e))| {
+                let name = if i == 0 { l.s(Key::mon_heap_arena).to_string() } else { format!("#{i} {s:#x}") };
+                (name, kib((e - s) / 1024))
+            })
+            .collect();
+        list(cv, PAD + cw + gap, l.s(Key::mon_heap_regions), regions);
+    } else {
+        let holders: Vec<_> = k
+            .holders
+            .iter()
+            .map(|(site, kib_, blocks)| (holder_name(site), format!("{blocks} · {}", kib(*kib_))))
+            .collect();
+        list(cv, PAD + cw + gap, l.s(Key::mon_heap_holders), holders);
+    }
     let mut live: Vec<_> = k.live_by_size.clone();
     live.sort_by_key(|&(size, n)| std::cmp::Reverse(size * n));
     let live: Vec<_> = live.iter().map(|&(size, n)| (format!("≤ {}", fmt_block(size)), format!("{n} · {}", kib(size * n / 1024)))).collect();
     list(cv, PAD + 2 * (cw + gap), l.s(Key::mon_heap_live_by_size), live);
+}
+
+/// One column's worth of a call site: the innermost frame that is not the
+/// allocator's own plumbing, without its address and without its module
+/// path. `0xffff.. <<alloc::raw_vec::RawVecInner>::finish_grow+0x69>
+/// 0xffff.. <..::LinearScrollbackBuffer>::present+0xbcc>` becomes
+/// `present+0xbcc`.
+///
+/// `alloc::` and `core::` frames are skipped, not shortened: every `Vec`
+/// that grows goes through `finish_grow`, so a column of them names nothing.
+/// The offset stays, because it is what tells two call sites in one function
+/// apart; the address goes, because it only means anything against the build
+/// that printed it.
+fn holder_name(site: &str) -> String {
+    // Frames are separated by " 0x" -- the offsets inside one ("+0x9a") have
+    // no space before them.
+    for frame in site.split(" 0x") {
+        let (Some(a), Some(b)) = (frame.find('<'), frame.rfind('>')) else {
+            continue;
+        };
+        if b <= a {
+            continue;
+        }
+        let sym = &frame[a + 1..b];
+        let bare = sym.trim_start_matches('<');
+        if bare.is_empty() {
+            continue;
+        }
+        if bare.starts_with("alloc::") || bare.starts_with("core::") {
+            continue;
+        }
+        let sym = sym.trim_end_matches("::{{closure}}");
+        return match sym.rsplit_once("::") {
+            Some((_, tail)) if !tail.is_empty() => tail.to_string(),
+            _ => sym.to_string(),
+        };
+    }
+    // No symbol in the chain: all the kernel could print were addresses.
+    site.split_whitespace().next().unwrap_or("?").to_string()
 }
 
 fn plate_head(cv: &mut Canvas, x: i32, y: i32, w: i32, title: &str, value: &str) {
@@ -2005,6 +2059,33 @@ mod tests {
 
     fn nothing(_: &Pending) -> std::io::Result<()> {
         Ok(())
+    }
+
+    /// Lines copied from a `/proc/kheap` of the hardware (2026-12-21).
+    #[test]
+    fn a_holder_is_named_by_the_frame_that_is_not_the_allocator() {
+        // The allocator's own plumbing is skipped: `finish_grow` is where
+        // every `Vec` that grows ends up and names nothing.
+        assert_eq!(
+            holder_name(
+                "0xffffff000072e3f9 <<alloc::raw_vec::RawVecInner>::finish_grow+0x69> \
+                 0xffffff00007335d2 <<alloc::raw_vec::RawVecInner<_>>::reserve::\
+                 do_reserve_and_handle::<alloc::alloc::Global>+0x52> \
+                 0xffffff000081593c <<zcore_drivers::utils::graphic_console::\
+                 LinearScrollbackBuffer>::present+0xbcc>"
+            ),
+            "present+0xbcc"
+        );
+        // A plain function, with its module path dropped and its offset kept.
+        assert_eq!(
+            holder_name("0xffffff0000254135 <kernel_hal::common::console::vt_write_str_impl+0x175>"),
+            "vt_write_str_impl+0x175"
+        );
+        // Nothing the kernel could symbolise: show the address rather than
+        // an empty row, and never panic on it.
+        assert_eq!(holder_name("0xffffff0000254135 0xffffff0000254140"), "0xffffff0000254135");
+        assert_eq!(holder_name(""), "?");
+        assert_eq!(holder_name("<>"), "<>");
     }
 
     #[test]
