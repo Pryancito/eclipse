@@ -25,6 +25,7 @@
 //! with an X nor a disk.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::ptr;
 use std::sync::atomic::{fence, Ordering};
 use std::time::Duration;
@@ -684,6 +685,62 @@ pub fn reset_endpoint_took(cc: u32) -> Result<bool, u32> {
         CC_SUCCESS => Ok(true),
         CC_CONTEXT_STATE => Ok(false),
         refused => Err(refused),
+    }
+}
+
+/// What a Stop Endpoint's or a Reset Endpoint's completion code says
+/// about an endpoint being brought back: `Ok(true)` the command did its
+/// work, `Ok(false)` the endpoint was in the other state already (xHCI 1.2
+/// §4.6.9 and §4.6.8: a halted endpoint refuses the stop and a running one
+/// refuses the reset, each with a Context State Error, and a stopped one
+/// refuses both), and `Err(cc)` the controller refusing for another
+/// reason, which leaves the endpoint where it was with whatever it had
+/// queued.
+///
+/// The two commands are sent one after the other for that reason, and one
+/// of them answering Context State Error is no failure. What is a failure,
+/// and used to be read as "the endpoint is stopped", is any other code:
+/// see [`Xhci::restart_endpoint`].
+pub fn stop_or_reset_took(cc: u32) -> Result<bool, u32> {
+    match cc {
+        CC_SUCCESS => Ok(true),
+        CC_CONTEXT_STATE => Ok(false),
+        refused => Err(refused),
+    }
+}
+
+/// An endpoint that could not be proven to have stopped: which command of
+/// the recovery it was, and what the controller said of it.
+///
+/// What the controller still holds differs by case, and the driver may not
+/// touch the endpoint's buffers in any of them: a refused command leaves
+/// the endpoint where it was, with its ring and everything the ring names
+/// still the controller's; a command that never answered may still be
+/// running, which is worse, because what it names can change at any
+/// moment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stuck {
+    /// The command: "stop endpoint", "reset endpoint", "set dequeue".
+    pub what: &'static str,
+    /// The completion code it answered, `None` when it never answered and
+    /// the controller is not known to have finished with it.
+    pub cc: Option<u32>,
+}
+
+impl fmt::Display for Stuck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.cc {
+            Some(cc) => write!(
+                f,
+                "{}: completion code {cc}; the endpoint is where it was",
+                self.what
+            ),
+            None => write!(
+                f,
+                "{}: the controller never answered; it may still be running it",
+                self.what
+            ),
+        }
     }
 }
 
@@ -1695,7 +1752,16 @@ impl Xhci {
                     // one behind it (an LED, a hub's port status), each
                     // timing out in turn with the controller held.
                     let deq = self.devices[dev].ep0.dequeue();
-                    self.restart_endpoint(slot, 1, deq);
+                    if let Err(stuck) = self.restart_endpoint(slot, 1, deq) {
+                        // The device's page and its ring are its own until
+                        // its slot is disabled, so nothing here is handed
+                        // back under the controller; what the request was
+                        // after is lost all the same, and so is every
+                        // later one on this endpoint.
+                        println!(
+                            "udrv-xhci: slot {slot}: its control endpoint was not brought back: {stuck}"
+                        );
+                    }
                     return Err(e);
                 }
             };
@@ -2264,7 +2330,14 @@ impl Xhci {
                     && (e[3] >> 24) as u8 == slot
                     && (e[3] >> 16 & 0x1f) as u8 == dci
             }) else {
-                self.bulk_restart(k, device_in);
+                // Its endpoint stopped and its ring started past the
+                // transfer is what keeps the controller from moving data
+                // into `daddr` once that is someone else's. Where that
+                // cannot be proven, `bulk_restart` drops the disk and
+                // leaves its memory to the controller.
+                if let Err(stuck) = self.bulk_restart(k, device_in) {
+                    println!("udrv-xhci: disk {k}: {stuck}");
+                }
                 return Err(0);
             };
             let ptr = ev[0] as u64 | (ev[1] as u64) << 32;
@@ -2283,10 +2356,13 @@ impl Xhci {
         }
     }
 
-    /// A stalled bulk endpoint of disk `k` running again.
-    fn bulk_unstall(&mut self, k: usize, device_in: bool) {
-        let Some((slot, dci)) = self.bulk_restart(k, device_in) else {
-            return;
+    /// A stalled bulk endpoint of disk `k` running again. `Err` is the
+    /// endpoint not brought back: the disk is then gone and its memory
+    /// stays the controller's, see [`Xhci::bulk_restart`].
+    fn bulk_unstall(&mut self, k: usize, device_in: bool) -> Result<(), Stuck> {
+        let (slot, dci) = match self.bulk_restart(k, device_in)? {
+            Some(it) => it,
+            None => return Ok(()),
         };
         if let Some(dev) = self.device(slot) {
             // CLEAR_FEATURE(ENDPOINT_HALT) on the device's side too.
@@ -2303,42 +2379,107 @@ impl Xhci {
                 &[],
             );
         }
+        Ok(())
     }
 
     /// Disk `k`'s bulk IN or OUT endpoint stopped, with nothing left on its
     /// ring (the kernel's `reset_endpoint_and_dequeue` after a bulk
-    /// timeout): its slot and endpoint.
-    fn bulk_restart(&mut self, k: usize, device_in: bool) -> Option<(u8, u8)> {
-        let d = self.disks.get(k)?.as_ref()?;
+    /// timeout): its slot and endpoint, or `Ok(None)` when the disk is
+    /// gone already.
+    ///
+    /// `Err` is the endpoint not brought back, and then the disk GOES: the
+    /// controller still holds the endpoint and its ring, and what that
+    /// ring names is the window the kernel reads and writes through, so
+    /// nobody may hand those pages back ([`Xhci::disk_quarantined`]). It
+    /// used to answer success here whatever the controller said, and the
+    /// driver went on reading and writing buffers the controller could
+    /// still be reading and writing itself.
+    fn bulk_restart(&mut self, k: usize, device_in: bool) -> Result<Option<(u8, u8)>, Stuck> {
+        let Some(d) = self.disks.get(k).and_then(|d| d.as_ref()) else {
+            return Ok(None);
+        };
         let (slot, ep) = (d.slot, if device_in { &d.bulk_in } else { &d.bulk_out });
         let (dci, deq) = (ep.dci, ep.ring.dequeue());
-        self.restart_endpoint(slot, dci, deq);
-        Some((slot, dci))
+        match self.restart_endpoint(slot, dci, deq) {
+            Ok(()) => Ok(Some((slot, dci))),
+            Err(stuck) => {
+                let way = if device_in { "IN" } else { "OUT" };
+                println!(
+                    "udrv-xhci: disk {k}: its bulk {way} endpoint was not brought back: {stuck}"
+                );
+                self.disk_failed(k);
+                Err(stuck)
+            }
+        }
     }
 
     /// Endpoint `dci` of device `slot` stopped, or reset if it halted,
     /// and started again at `deq`, past whatever it still had queued; what
     /// it said of those is no news of what is queued next.
-    fn restart_endpoint(&mut self, slot: u8, dci: u8, deq: u64) {
+    ///
+    /// The three commands are each checked ([`stop_or_reset_took`]). A
+    /// halted endpoint refuses the stop and a running one refuses the
+    /// reset, with a Context State Error, and a stopped one refuses both:
+    /// those are no failure. Any other code, or a command the controller
+    /// never answers, is: the endpoint is then NOT stopped, and the driver
+    /// may not reuse a byte of what its ring names.
+    ///
+    /// Until this checked them, all three results were thrown away and the
+    /// caller went on as if the endpoint had stopped. A refused Set TR
+    /// Dequeue left the ring behind the TRB that halted it, so what the
+    /// driver queued next was never reached and the endpoint was mute for
+    /// good; a refused stop left the controller moving data into and out
+    /// of buffers the driver was about to hand back.
+    fn restart_endpoint(&mut self, slot: u8, dci: u8, deq: u64) -> Result<(), Stuck> {
         let at = (slot as u32) << 24 | (dci as u32) << 16;
         // A halted endpoint is reset; a running one, with transfers left on
         // its ring, is stopped. Whichever it was refuses the other.
-        let _ = self.command("stop endpoint", [0, 0, 0, TRB_STOP_EP << 10 | at]);
-        let _ = self.command("reset endpoint", [0, 0, 0, TRB_RESET_EP << 10 | at]);
-        let _ = self.command(
-            "set dequeue",
+        for (what, trb) in [
+            ("stop endpoint", TRB_STOP_EP),
+            ("reset endpoint", TRB_RESET_EP),
+        ] {
+            match self.command(what, [0, 0, 0, trb << 10 | at]) {
+                // Both answering Context State Error is the endpoint
+                // stopped already, which is where this is taking it.
+                Ok((cc, _)) => stop_or_reset_took(cc)
+                    .map_err(|cc| Stuck { what, cc: Some(cc) })
+                    .map(|_| ())?,
+                Err(e) => {
+                    println!("udrv-xhci: {what}: {e}");
+                    return Err(Stuck { what, cc: None });
+                }
+            }
+        }
+        let what = "set dequeue";
+        let cc = match self.command(
+            what,
             [
                 deq as u32,
                 (deq >> 32) as u32,
                 0,
                 TRB_SET_TR_DEQUEUE << 10 | at,
             ],
-        );
+        ) {
+            Ok((cc, _)) => cc,
+            Err(e) => {
+                println!("udrv-xhci: {what}: {e}");
+                return Err(Stuck { what, cc: None });
+            }
+        };
+        if cc != CC_SUCCESS {
+            // Its ring is where it was, behind whatever stopped it: what
+            // the driver queues now would never be reached.
+            return Err(Stuck { what, cc: Some(cc) });
+        }
+        // Only now: the controller is through with the endpoint's ring, so
+        // the transfer events it left behind name nothing that is still
+        // coming, and what is queued next is the driver's own news.
         self.stash.retain(|e| {
             !(trb_type(e) == EV_TRANSFER
                 && (e[3] >> 24) as u8 == slot
                 && (e[3] >> 16 & 0x1f) as u8 == dci)
         });
+        Ok(())
     }
 
     /// SCSI command `cdb` on disk `k`, with `len` bytes of data at
@@ -2362,24 +2503,25 @@ impl Xhci {
         match self.bulk(k, false, cbw_daddr, CBW_LEN) {
             Ok(_) => {}
             Err(CC_STALL) => {
-                self.disk_reset(k);
-                return Err("the disk refused a command block".into());
+                return Err(self.after_reset(k, "the disk refused a command block".into()));
             }
             Err(cc) => {
                 // Whatever it was (a transaction error, no answer), the
                 // disk and both endpoints start again from nothing.
-                self.disk_reset(k);
-                return Err(format!("command block: completion code {cc}"));
+                return Err(self.after_reset(k, format!("command block: completion code {cc}")));
             }
         }
         let mut moved = 0;
         if len > 0 {
             match self.bulk(k, device_in, daddr, len) {
                 Ok(n) => moved = n,
-                Err(CC_STALL) => self.bulk_unstall(k, device_in),
+                Err(CC_STALL) => {
+                    if let Err(stuck) = self.bulk_unstall(k, device_in) {
+                        return Err(format!("data: it stalled, and {stuck}"));
+                    }
+                }
                 Err(cc) => {
-                    self.disk_reset(k);
-                    return Err(format!("data: completion code {cc}"));
+                    return Err(self.after_reset(k, format!("data: completion code {cc}")));
                 }
             }
         }
@@ -2390,22 +2532,20 @@ impl Xhci {
             match self.bulk(k, true, csw_daddr, CSW_LEN) {
                 Ok(_) => break,
                 Err(CC_STALL) if tries == 0 => {
-                    self.bulk_unstall(k, true);
+                    if let Err(stuck) = self.bulk_unstall(k, true) {
+                        return Err(format!("status: it stalled, and {stuck}"));
+                    }
                     tries += 1;
                 }
                 Err(cc) => {
-                    self.disk_reset(k);
-                    return Err(format!("status: completion code {cc}"));
+                    return Err(self.after_reset(k, format!("status: completion code {cc}")));
                 }
             }
         }
         // SAFETY: as above; the controller wrote it.
         let got = unsafe { std::slice::from_raw_parts(csw, CSW_LEN) };
         match csw_status(got, tag) {
-            Some(2) | None => {
-                self.disk_reset(k);
-                Err("a phase error".into())
-            }
+            Some(2) | None => Err(self.after_reset(k, "a phase error".into())),
             Some(status) => Ok((status, moved)),
         }
     }
@@ -2481,14 +2621,18 @@ impl Xhci {
             }
         };
         if !ok {
-            self.disk_reset(k);
+            if let Err(stuck) = self.disk_reset(k) {
+                println!("udrv-xhci: disk {k}: {stuck}");
+            }
             return None;
         }
         // SAFETY: as above; the controller wrote it.
         let got = unsafe { std::slice::from_raw_parts(csw, CSW_LEN) };
         match csw_status(got, tag) {
             Some(2) | None => {
-                self.disk_reset(k);
+                if let Err(stuck) = self.disk_reset(k) {
+                    println!("udrv-xhci: disk {k}: a phase error, and {stuck}");
+                }
                 None
             }
             Some(status) => Some((status, moved)),
@@ -2496,10 +2640,12 @@ impl Xhci {
     }
 
     /// The reset recovery of bulk-only transport: the class reset, and
-    /// both endpoints running again.
-    fn disk_reset(&mut self, k: usize) {
+    /// both endpoints running again. `Err` is an endpoint not brought
+    /// back, and then the disk is gone with its memory left to the
+    /// controller: see [`Xhci::bulk_restart`].
+    fn disk_reset(&mut self, k: usize) -> Result<(), Stuck> {
         let Some(d) = self.disks[k].as_ref() else {
-            return;
+            return Ok(());
         };
         let (slot, iface) = (d.slot, d.iface);
         if let Some(dev) = self.device(slot) {
@@ -2515,8 +2661,18 @@ impl Xhci {
                 &[],
             );
         }
-        self.bulk_unstall(k, true);
-        self.bulk_unstall(k, false);
+        self.bulk_unstall(k, true)?;
+        self.bulk_unstall(k, false)
+    }
+
+    /// [`Xhci::disk_reset`] after something went wrong, with what to say
+    /// about it: the reset failing has the last word, because the disk is
+    /// then gone and its memory left to the controller.
+    fn after_reset(&mut self, k: usize, why: String) -> String {
+        match self.disk_reset(k) {
+            Ok(()) => why,
+            Err(stuck) => format!("{why}; and its endpoint was not brought back: {stuck}"),
+        }
     }
 
     /// One look at whether disk `k` is ready (TEST UNIT READY); when it is
