@@ -1011,3 +1011,46 @@ fn a_root_port_says_in_the_log_what_it_reads() {
     assert!(empty.contains("not enabled"), "{empty}");
     assert!(port_say(up & !PORT_PP).contains("NO POWER"));
 }
+
+#[test]
+fn two_interfaces_on_one_endpoint_leave_the_second_out() {
+    let at = |number, addr| HidIface {
+        number,
+        subclass: 1,
+        protocol: 1,
+        endpoint: (addr, 8, 10),
+        report_len: 0,
+    };
+    // The controller has one context per endpoint: a device that names
+    // 0x81 from two interfaces gets ONE driven, and the other is left
+    // out rather than writing the same context a second time.
+    let (driven, left) = one_per_endpoint(vec![at(0, 0x81), at(1, 0x81)]);
+    assert_eq!(driven, vec![at(0, 0x81)]);
+    assert_eq!(left, vec![at(1, 0x81)]);
+    // Two interfaces with endpoints of their own: both driven, in order.
+    let (driven, left) = one_per_endpoint(vec![at(0, 0x81), at(1, 0x82)]);
+    assert_eq!(driven, vec![at(0, 0x81), at(1, 0x82)]);
+    assert!(left.is_empty());
+    // The direction bit is not part of the number: 0x81 and 0x01 are the
+    // same endpoint, and an IN one is odd (xHCI 1.2 §4.5.1).
+    assert_eq!(endpoint_dci(0x81), 3);
+    assert_eq!(endpoint_dci(0x01), 3);
+    assert_eq!(endpoint_dci(0x82), 5);
+}
+
+#[test]
+fn only_the_alternate_setting_the_device_is_on_is_an_interface() {
+    // A configuration with one HID interface in two alternate settings,
+    // both naming endpoint 0x81. Taken as two interfaces, the second
+    // wrote the first's endpoint context a second time and the keyboard
+    // went mute. Config header, then alt 0, then alt 1.
+    let mut config = vec![9, DESC_CONFIG as u8, 0, 0, 1, 1, 0, 0x80, 50];
+    for alt in [0u8, 1] {
+        config.extend_from_slice(&[9, DESC_INTERFACE, 0, alt, 1, CLASS_HID, 1, 1, 0]);
+        config.extend_from_slice(&[9, DESC_HID, 0x11, 1, 0, 1, DESC_REPORT as u8, 65, 0]);
+        config.extend_from_slice(&[7, DESC_ENDPOINT, 0x81, 3, 8, 0, 10]);
+    }
+    let (_, ifaces) = hid_interfaces(&config);
+    assert_eq!(ifaces.len(), 1, "only alt 0: {ifaces:?}");
+    assert_eq!(ifaces[0].endpoint.0, 0x81);
+}

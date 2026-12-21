@@ -618,7 +618,13 @@ pub fn hid_interfaces(config: &[u8]) -> (u8, Vec<HidIface>) {
         match d[1] {
             DESC_INTERFACE if len >= 9 => {
                 out.extend(cur.take().filter(|c| c.endpoint.0 != 0));
-                if d[5] == CLASS_HID {
+                // Only the alternate setting the device is on. This
+                // driver never sends SET_INTERFACE, so a device is on
+                // setting 0 and the endpoints of the others are not
+                // live; taken as interfaces of their own they are a
+                // second entry with the same number and, usually, the
+                // same endpoint address as the first.
+                if d[5] == CLASS_HID && d[3] == 0 {
                     cur = Some(HidIface {
                         number: d[2],
                         subclass: d[6],
@@ -651,6 +657,43 @@ pub fn hid_interfaces(config: &[u8]) -> (u8, Vec<HidIface>) {
     }
     out.extend(cur.take().filter(|c| c.endpoint.0 != 0));
     (value, out)
+}
+
+/// The number of an endpoint's context in a device, its Device Context
+/// Index: xHCI 1.2 §4.5.1, `(address & 0xf) * 2 + direction`, where an
+/// IN endpoint's direction is one. The controller has ONE context per
+/// endpoint, so two interfaces that name the same endpoint address are
+/// the same endpoint.
+pub fn endpoint_dci(addr: u8) -> u8 {
+    (addr & 0xf) * 2 + 1
+}
+
+/// The HID interfaces to drive, one per interrupt IN endpoint, and the
+/// ones left out because an earlier interface already drives their
+/// endpoint.
+///
+/// A device may name one endpoint from two interfaces (a cheap keyboard
+/// whose second interface repeats the first's address). Configuring both
+/// wrote the endpoint's one context twice, so the controller ran the
+/// SECOND interface's ring while the first kept its own buffers; every
+/// transfer event then found the FIRST interface by `(slot, dci)`, failed
+/// to match the buffer it carried, and was dropped without requeueing it.
+/// After eight of those the endpoint had nothing queued and the device
+/// went mute for good -- fully enumerated, both nodes served, not one key.
+pub fn one_per_endpoint(ifaces: Vec<HidIface>) -> (Vec<HidIface>, Vec<HidIface>) {
+    let mut taken: Vec<u8> = Vec::new();
+    let mut driven = Vec::new();
+    let mut left = Vec::new();
+    for f in ifaces {
+        let dci = endpoint_dci(f.endpoint.0);
+        if taken.contains(&dci) {
+            left.push(f);
+        } else {
+            taken.push(dci);
+            driven.push(f);
+        }
+    }
+    (driven, left)
 }
 
 /// A disk's interface in a configuration descriptor: bulk-only SCSI, with
@@ -1909,6 +1952,14 @@ impl Xhci {
             return self.hub_start(dev, &config, &name);
         }
         let (value, ifaces) = hid_interfaces(&config);
+        let (ifaces, shared_endpoint) = one_per_endpoint(ifaces);
+        for f in &shared_endpoint {
+            println!(
+                "udrv-xhci: \"{name}\" interface {}: its endpoint {:#04x} is already driven by \
+                 another interface of this device; its keys are not read",
+                f.number, f.endpoint.0
+            );
+        }
         let disk = disk_interface(&config);
         if ifaces.is_empty() && disk.is_none() {
             return Err(format!(
@@ -1998,7 +2049,11 @@ impl Xhci {
         let mut eps = Vec::new();
         for (f, _, boot_protocol) in &roles {
             let (addr, mps, b_interval) = f.endpoint;
-            let dci = (addr & 0xf) * 2 + 1;
+            let dci = endpoint_dci(addr);
+            println!(
+                "udrv-xhci: \"{name}\" interface {}: endpoint {addr:#04x} (dci {dci}),                  packets of {mps} bytes every {b_interval}",
+                f.number
+            );
             let ring = self.ring_for(dev)?;
             let deq = ring.dequeue();
             let c = self.input(dev, dci as usize + 1);
