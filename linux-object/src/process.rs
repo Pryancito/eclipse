@@ -6669,3 +6669,6 @@ mod fd_limit_tests;
 
 #[cfg(test)]
 mod job_notification_tests;
+
+#[cfg(test)]
+mod setid_apply_tests;

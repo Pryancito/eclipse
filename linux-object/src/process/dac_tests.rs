@@ -230,6 +230,40 @@ fn setreuid_with_nothing_to_do_leaves_the_saved_id_alone() {
     );
 }
 
+/// `allowed_uid`/`allowed_gid` are the three ids of the CALLER, saved one
+/// included: that is what `setresuid(2)` is for -- a daemon that dropped
+/// root into its saved slot comes back to it by naming it, and a process
+/// that could only name its real and effective ids could never come back at
+/// all. Measured with the saved id apart from the other two, which is the
+/// only arrangement that tells the three slots apart.
+#[test]
+fn an_id_switch_may_name_the_saved_id_as_well_as_the_other_two() {
+    let mut creds = user(1000, GROUP);
+    creds.suid = 3000;
+    creds.sgid = 3000;
+    assert!(LinuxProcess::allowed_uid(&creds, 3000), "the saved uid");
+    assert!(LinuxProcess::allowed_uid(&creds, 1000), "the real one");
+    assert!(!LinuxProcess::allowed_uid(&creds, 2000), "and no other");
+    assert!(LinuxProcess::allowed_gid(&creds, 3000), "the saved gid");
+    assert!(LinuxProcess::allowed_gid(&creds, GROUP), "the real one");
+    assert!(!LinuxProcess::allowed_gid(&creds, OTHER_GROUP), "no other");
+}
+
+/// A `chmod` lands the twelve permission bits of its argument and keeps
+/// everything else of the file's mode -- its TYPE above all. Letting the
+/// argument through unmasked writes whatever high bits the caller passed
+/// over the type field, and a regular file becomes a directory or a device
+/// as far as every later `stat` is concerned.
+#[test]
+fn a_chmod_lands_the_permission_bits_and_keeps_the_file_type() {
+    let owner = user(OWNER, GROUP);
+    // `S_IFREG | 0o644` in, the same type out with the new bits.
+    assert_eq!(chmod(&owner, 0o100_644, 0o600), Ok(0o100_600));
+    // And a mode argument carrying bits above the permission mask does not
+    // take the type with it.
+    assert_eq!(chmod(&owner, 0o100_644, 0o170_600), Ok(0o100_600));
+}
+
 /// The creation mask: which of the bits a program asks for when it creates
 /// something actually land.
 ///
@@ -364,6 +398,37 @@ mod the_right_to_change_a_directory {
             proc.check_directory_write(&dir),
             Err(LxError::EACCES),
             "a directory whose names cannot be resolved was reported writable"
+        );
+    }
+
+    /// And the ids it is judged on are the FILESYSTEM ones, which is what
+    /// every normal path through the kernel uses: a process that moved its
+    /// `fsuid` with `setfsuid(2)` writes directories as the id it moved TO,
+    /// not as the one it kept for everything else. Asking the real ids here
+    /// is `access(2)`'s question, and `mkdir` is not `access`.
+    #[test]
+    fn the_directory_is_judged_on_the_filesystem_ids() {
+        let dir: Arc<dyn INode> = RamFS::new()
+            .root_inode()
+            .create("d", FileType::Dir, 0o300)
+            .unwrap();
+        let mut meta = dir.metadata().unwrap();
+        meta.uid = 1000;
+        meta.mode = 0o300;
+        dir.set_metadata(&meta).unwrap();
+        // Uid 1000 with 4242 kept in the saved slot, which is what makes
+        // `setfsuid(4242)` a move this unprivileged process may make -- and
+        // it moves that one id and no other.
+        let proc = super::super::dup_fd_tests::a_process();
+        proc.set_resuid(1000, 1000, 4242).unwrap();
+        assert_eq!(proc.check_directory_write(&dir), Ok(()), "it is the owner");
+        assert_eq!(proc.set_fsuid(4242), 1000, "it answers with the old one");
+        let creds = proc.credentials();
+        assert_eq!((creds.ruid, creds.euid, creds.fsuid), (1000, 1000, 4242));
+        assert_eq!(
+            proc.check_directory_write(&dir),
+            Err(LxError::EACCES),
+            "and as uid 4242 it owns nothing in here"
         );
     }
 
