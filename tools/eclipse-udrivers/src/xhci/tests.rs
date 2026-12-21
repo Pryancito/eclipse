@@ -299,8 +299,8 @@ fn every_halting_completion_code_halts_and_the_routine_ones_do_not() {
 /// A controller made of memory: registers that read back what was written,
 /// DMA memory the test owns, and nothing that answers on its own. What it
 /// would answer is put on its event ring by the test.
-struct Fake {
-    x: Xhci,
+pub(super) struct Fake {
+    pub(super) x: Xhci,
     _regs: Vec<u64>,
     _dma: Vec<u64>,
     posted: usize,
@@ -308,7 +308,7 @@ struct Fake {
 
 const FAKE_OP: usize = 0x20;
 
-fn fake(dma_len: usize) -> Fake {
+pub(super) fn fake(dma_len: usize) -> Fake {
     let mut regs = vec![0u64; 0x2000 / 8];
     // Page-aligned, as the kernel's DMA memory is.
     let mut dma = vec![0u64; (dma_len + 4096) / 8];
@@ -324,7 +324,10 @@ fn fake(dma_len: usize) -> Fake {
     let cmd = Ring::new(&mut mem, RING_LEN).unwrap();
     let (events, events_daddr) = mem.take(EVENT_LEN * 16, 64).unwrap();
     let x = Xhci {
-        regs: Regs(regs.as_mut_ptr().cast()),
+        regs: Regs {
+            at: regs.as_mut_ptr().cast(),
+            size: 0x2000,
+        },
         op: FAKE_OP,
         rt: 0x1000,
         db: 0x1800,
@@ -351,6 +354,7 @@ fn fake(dma_len: usize) -> Fake {
         interrupts: false,
         listed: Vec::new(),
         listed_rev: 0,
+        quarantined: Vec::new(),
     };
     Fake {
         x,
@@ -362,7 +366,7 @@ fn fake(dma_len: usize) -> Fake {
 
 impl Fake {
     /// Where the next command goes.
-    fn next_command(&self) -> u64 {
+    pub(super) fn next_command(&self) -> u64 {
         self.x.cmd.daddr + self.x.cmd.at.enq as u64 * 16
     }
 
@@ -376,7 +380,7 @@ impl Fake {
     }
 
     /// The answer to the command that goes at `at`.
-    fn answer(&mut self, at: u64, cc: u32, slot: u8) {
+    pub(super) fn answer(&mut self, at: u64, cc: u32, slot: u8) {
         self.post([
             at as u32,
             (at >> 32) as u32,
@@ -418,6 +422,36 @@ impl Fake {
             mps0: 64,
             dma,
         });
+    }
+
+    /// A disk of device `slot`, as enumeration leaves it: its index.
+    fn disk(&mut self, slot: u8) -> usize {
+        let bulk_in = BulkEndpoint {
+            dci: 3,
+            ring: Ring::new(&mut self.x.mem, RING_LEN).unwrap(),
+        };
+        let bulk_out = BulkEndpoint {
+            dci: 4,
+            ring: Ring::new(&mut self.x.mem, RING_LEN).unwrap(),
+        };
+        let cbw = self.x.mem.take(64, 64).unwrap();
+        let csw = self.x.mem.take(64, 64).unwrap();
+        self.x.disks.push(Some(Disk {
+            port: 1,
+            path: "1".into(),
+            unit: 1,
+            slot,
+            iface: 0,
+            name: "a disk".into(),
+            sectors: 8,
+            command_max: 4096,
+            bulk_in,
+            bulk_out,
+            tag: 0,
+            cbw,
+            csw,
+        }));
+        self.x.disks.len() - 1
     }
 
     fn dcbaa(&self, slot: u8) -> u64 {
@@ -1069,6 +1103,292 @@ fn a_reset_endpoint_the_controller_refused_leaves_it_halted() {
     assert_eq!(reset_endpoint_took(11), Err(11));
 }
 
+#[test]
+fn a_disk_whose_slot_was_disabled_is_not_quarantined() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 2);
+    let gone = f.x.forget(2);
+    assert_eq!(gone.quarantined, Vec::<usize>::new());
+    assert!(f.x.disks[k].is_none(), "the disk went all the same");
+    assert!(!f.x.disk_quarantined(k), "its window may go back");
+}
+
+#[test]
+fn a_disk_whose_slot_stayed_is_quarantined() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    // Disable Slot refused with a Context State Error: the controller may
+    // still hold the slot, its endpoint contexts and the rings they name.
+    let at = f.next_command();
+    f.answer(at, 19, 2);
+    let gone = f.x.forget(2);
+    assert_eq!(gone.quarantined, vec![k]);
+    assert!(f.x.disks[k].is_none());
+    assert!(
+        f.x.disk_quarantined(k),
+        "its window must not be unpinned or unmapped"
+    );
+}
+
+#[test]
+fn every_disk_of_a_slot_that_stayed_is_quarantined() {
+    let mut f = fake(512 * 1024);
+    f.device(2);
+    let a = f.disk(2);
+    let b = f.disk(2);
+    let at = f.next_command();
+    f.answer(at, 19, 2);
+    assert_eq!(f.x.forget(2).quarantined, vec![a, b]);
+    assert!(f.x.disk_quarantined(a) && f.x.disk_quarantined(b));
+}
+
+#[test]
+fn a_disk_behind_a_hub_whose_slot_stayed_is_quarantined() {
+    let mut f = fake(512 * 1024);
+    f.device(2);
+    f.device(3);
+    f.x.devices[1].parent = Some((2, 1));
+    let k = f.disk(3);
+    // The child's Disable Slot is refused, the hub's taken.
+    let at = f.next_command();
+    f.answer(at, 19, 3);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 2);
+    assert_eq!(
+        f.x.forget(2).quarantined,
+        vec![k],
+        "what the child left comes up through the hub"
+    );
+    assert!(f.x.disk_quarantined(k));
+}
+
+#[test]
+fn a_disk_that_failed_on_a_device_that_stays_is_quarantined() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    f.keyboard(2, 3);
+    // No Disable Slot is sent at all: the device stays for its keyboard,
+    // so nothing stopped the disk's two bulk endpoints.
+    let at = f.next_command();
+    assert!(f.x.disk_failed(k), "quarantined");
+    assert_eq!(f.next_command(), at, "no command was sent");
+    assert!(f.x.disk_quarantined(k));
+    assert!(f.x.hids[0].is_some(), "the keyboard is driven on");
+}
+
+#[test]
+fn a_disk_that_failed_on_a_device_of_its_own_takes_the_slot_with_it() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 2);
+    assert!(!f.x.disk_failed(k), "the slot went: nothing to quarantine");
+    assert!(f.x.devices.is_empty());
+    assert!(!f.x.disk_quarantined(k));
+}
+
+#[test]
+fn a_disk_that_failed_twice_answers_what_it_answered() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    let at = f.next_command();
+    f.answer(at, 19, 2);
+    assert!(f.x.disk_failed(k));
+    // Asked again with the disk already gone: still quarantined, and
+    // nothing is pushed onto the list a second time.
+    assert!(f.x.disk_failed(k));
+    assert_eq!(f.x.quarantined, vec![k]);
+}
+
+#[test]
+fn a_stop_or_a_reset_the_endpoint_was_not_in_the_state_for_is_no_failure() {
+    assert_eq!(stop_or_reset_took(CC_SUCCESS), Ok(true));
+    // A halted endpoint refuses the stop, a running one the reset, and a
+    // stopped one both: the other command of the pair did the work.
+    assert_eq!(stop_or_reset_took(CC_CONTEXT_STATE), Ok(false));
+    // Everything else leaves the endpoint where it was.
+    for cc in [0, 5, CC_STALL, 11, 17, 20, 21, 22] {
+        assert_eq!(stop_or_reset_took(cc), Err(cc), "{cc}");
+    }
+}
+
+impl Fake {
+    /// The three answers of one endpoint recovery, in order, queued ahead
+    /// of the commands they answer.
+    fn answer_restart(&mut self, stop: u32, reset: u32, dequeue: u32) {
+        let at = self.next_command();
+        for (i, cc) in [stop, reset, dequeue].into_iter().enumerate() {
+            self.answer(at + i as u64 * 16, cc, 2);
+        }
+    }
+
+    /// A stale transfer event of endpoint `dci` of slot 2 in the stash.
+    fn stash_transfer(&mut self, dci: u8) {
+        self.x
+            .stash
+            .push_back([0, 0, 0, EV_TRANSFER << 10 | 2 << 24 | (dci as u32) << 16]);
+    }
+}
+
+#[test]
+fn a_stop_endpoint_refused_leaves_the_endpoint_stuck_and_sends_nothing_more() {
+    let mut f = fake(64 * 1024);
+    let at = f.next_command();
+    // 11 is a TRB Error: nothing to do with the endpoint's state.
+    f.answer(at, 11, 2);
+    assert_eq!(
+        f.x.restart_endpoint(2, 3, 0x1000),
+        Err(Stuck {
+            what: "stop endpoint",
+            cc: Some(11)
+        })
+    );
+    assert_eq!(
+        f.next_command(),
+        at + 16,
+        "only the stop went: the reset and the dequeue are not sent"
+    );
+}
+
+#[test]
+fn a_reset_endpoint_refused_leaves_the_endpoint_stuck() {
+    let mut f = fake(64 * 1024);
+    let at = f.next_command();
+    f.answer(at, CC_SUCCESS, 2);
+    f.answer(at + 16, 11, 2);
+    assert_eq!(
+        f.x.restart_endpoint(2, 3, 0x1000),
+        Err(Stuck {
+            what: "reset endpoint",
+            cc: Some(11)
+        })
+    );
+    assert_eq!(f.next_command(), at + 32, "the dequeue is not sent");
+}
+
+#[test]
+fn a_set_dequeue_refused_leaves_the_endpoint_stuck() {
+    let mut f = fake(64 * 1024);
+    f.answer_restart(CC_SUCCESS, CC_CONTEXT_STATE, CC_CONTEXT_STATE);
+    assert_eq!(
+        f.x.restart_endpoint(2, 3, 0x1000),
+        Err(Stuck {
+            what: "set dequeue",
+            cc: Some(CC_CONTEXT_STATE)
+        }),
+        "its ring is where it was, behind whatever stopped it"
+    );
+}
+
+#[test]
+fn an_endpoint_recovery_the_controller_never_answers_is_stuck_without_a_code() {
+    let mut f = fake(64 * 1024);
+    // Nothing is put on the event ring at all.
+    let stuck = f.x.restart_endpoint(2, 3, 0x1000).unwrap_err();
+    assert_eq!(stuck.what, "stop endpoint");
+    assert_eq!(stuck.cc, None, "it may still be running the command");
+    assert!(
+        format!("{stuck}").contains("may still be running"),
+        "{stuck}"
+    );
+}
+
+#[test]
+fn only_an_endpoint_proven_stopped_has_its_stale_events_dropped() {
+    // Stuck: the controller is not through with the ring, so what it said
+    // of it stays where it is.
+    let mut f = fake(64 * 1024);
+    f.stash_transfer(3);
+    f.answer_restart(CC_SUCCESS, CC_CONTEXT_STATE, CC_CONTEXT_STATE);
+    assert!(f.x.restart_endpoint(2, 3, 0x1000).is_err());
+    assert_eq!(f.x.stash.len(), 1, "nothing is dropped");
+    // Stopped: they name nothing that is still coming.
+    let mut f = fake(64 * 1024);
+    f.stash_transfer(3);
+    f.stash_transfer(5);
+    f.answer_restart(CC_SUCCESS, CC_CONTEXT_STATE, CC_SUCCESS);
+    assert!(f.x.restart_endpoint(2, 3, 0x1000).is_ok());
+    assert_eq!(f.x.stash.len(), 1, "only the other endpoint's is left");
+    assert_eq!(f.x.stash[0][3] >> 16 & 0x1f, 5);
+}
+
+#[test]
+fn a_disk_whose_bulk_endpoint_is_stuck_goes_with_its_memory_left_to_the_controller() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    f.answer_restart(11, 0, 0);
+    let stuck = f.x.bulk_restart(k, true).unwrap_err();
+    assert_eq!(stuck.what, "stop endpoint");
+    assert!(f.x.disks[k].is_none(), "the disk goes");
+    assert!(
+        f.x.disk_quarantined(k),
+        "nobody may unpin or unmap its window"
+    );
+}
+
+#[test]
+fn a_disk_whose_bulk_endpoint_came_back_keeps_its_memory() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    f.answer_restart(CC_SUCCESS, CC_CONTEXT_STATE, CC_SUCCESS);
+    assert_eq!(f.x.bulk_restart(k, true).unwrap(), Some((2, 3)));
+    assert!(f.x.disks[k].is_some());
+    assert!(!f.x.disk_quarantined(k));
+}
+
+#[test]
+fn a_disk_already_gone_has_no_endpoint_to_bring_back() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    f.x.disks[k] = None;
+    let at = f.next_command();
+    assert_eq!(f.x.bulk_restart(k, true), Ok(None));
+    assert_eq!(f.next_command(), at, "no command was sent");
+}
+
+#[test]
+fn a_reset_recovery_stops_at_the_endpoint_it_could_not_bring_back() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let k = f.disk(2);
+    // Its device is gone from the list, so no class reset is sent and
+    // the recovery starts at the endpoints.
+    f.x.disks[k].as_mut().unwrap().slot = 9;
+    let at = f.next_command();
+    // The IN endpoint's stop is refused; the OUT endpoint is not tried,
+    // and the disk goes with a Disable Slot that the controller takes.
+    f.answer(at, 11, 9);
+    f.answer(at + 16, CC_SUCCESS, 9);
+    let stuck = f.x.disk_reset(k).unwrap_err();
+    assert_eq!(stuck.what, "stop endpoint");
+    let n = (f.next_command() - at) / 16;
+    let cmds: Vec<u32> = (0..n)
+        .map(|j| {
+            let i = ((at - f.x.cmd.daddr) / 16) as usize + j as usize;
+            // SAFETY: entry of the command ring, which the test owns.
+            trb_type(&unsafe { f.x.cmd.ptr.add(i).read() })
+        })
+        .collect();
+    assert_eq!(
+        cmds,
+        vec![TRB_STOP_EP, TRB_DISABLE_SLOT],
+        "no reset, no dequeue, and no second endpoint"
+    );
+    assert!(f.x.disks[k].is_none());
+    // Its slot went, so the controller let the rings go with it.
+    assert!(!f.x.disk_quarantined(k));
+}
+
 /// A device as `enumerate` records it for `/sys/bus/usb/devices`.
 fn seen(slot: u8, path: &str) -> crate::usbsys::Seen {
     crate::usbsys::Seen {
@@ -1121,4 +1441,20 @@ fn a_slot_handed_out_again_is_one_device_and_not_two() {
     let (text, _) = f.x.usb_announcement("00:14.0", 0).unwrap();
     assert_eq!(text.lines().count(), 2);
     assert!(text.lines().nth(1).unwrap().starts_with("3\t5\t"));
+}
+
+#[test]
+fn an_endpoint_brought_back_whichever_state_it_was_in_passes() {
+    // Running: it stops, and the reset finds it is not halted.
+    let mut f = fake(64 * 1024);
+    f.answer_restart(CC_SUCCESS, CC_CONTEXT_STATE, CC_SUCCESS);
+    assert_eq!(f.x.restart_endpoint(2, 3, 0x1000), Ok(()));
+    // Halted: the stop finds it is not running, and it is reset.
+    let mut f = fake(64 * 1024);
+    f.answer_restart(CC_CONTEXT_STATE, CC_SUCCESS, CC_SUCCESS);
+    assert_eq!(f.x.restart_endpoint(2, 3, 0x1000), Ok(()));
+    // Stopped already, which is where this takes it: both refused.
+    let mut f = fake(64 * 1024);
+    f.answer_restart(CC_CONTEXT_STATE, CC_CONTEXT_STATE, CC_SUCCESS);
+    assert_eq!(f.x.restart_endpoint(2, 3, 0x1000), Ok(()));
 }

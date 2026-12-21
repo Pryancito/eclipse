@@ -270,9 +270,19 @@ pub fn duplicate(handle: Handle, rights: u32) -> Result<Handle, Status> {
 /// the descriptor the mapping is made from. The mapping is never taken
 /// down: a driver's registers and DMA memory last as long as the process.
 pub fn map(vmo: Handle, len: usize) -> Result<*mut u8, String> {
+    map_or_keep(vmo, len).map_err(|(e, _)| e)
+}
+
+/// [`map`] for a caller that has to clean up when it fails: `Err((why,
+/// Some(vmo)))` is the handle still the caller's, to close, and
+/// `Err((why, None))` the handle already moved into the descriptor the
+/// mapping was made from, so there is nothing left to close. Telling the
+/// two apart is what keeps a failed mapping from being a leaked handle on
+/// one side and a double close on the other.
+pub fn map_or_keep(vmo: Handle, len: usize) -> Result<*mut u8, (String, Option<Handle>)> {
     // SAFETY: no pointers; the call answers a descriptor or a status.
     let fd = unsafe { call(nr::ECLIPSE_HANDLE_TO_FD, [vmo as usize, 0, 0, 0, 0, 0]) }
-        .map_err(|e| format!("handle_to_fd: {e}"))? as libc::c_int;
+        .map_err(|e| (format!("handle_to_fd: {e}"), Some(vmo)))? as libc::c_int;
     // SAFETY: a fresh mapping of a descriptor this process owns.
     let p = unsafe {
         libc::mmap(
@@ -289,7 +299,8 @@ pub fn map(vmo: Handle, len: usize) -> Result<*mut u8, String> {
     // SAFETY: `fd` is this function's own.
     unsafe { libc::close(fd) };
     if failed {
-        return Err(format!("mmap: {why}"));
+        // The handle went into `fd`, which is closed: nothing is left of it.
+        return Err((format!("mmap: {why}"), None));
     }
     Ok(p as *mut u8)
 }

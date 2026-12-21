@@ -334,3 +334,107 @@ fn el_sondeo_no_espera_a_quien_tenga_el_cerrojo() {
         "ha drenado sin el cerrojo, o se ha quedado esperándolo"
     );
 }
+
+// ——— Nada de MMIO sobre un controlador que se fue (XHCI-004) ———
+
+/// El sondeo **lee USBSTS antes de reconocer nada**.
+///
+/// El propio driver sabía que un USBSTS a `0xffffffff` significa que el
+/// controlador se apagó o se cayó del bus, pero `poll()` llamaba primero a
+/// `ack_host_interrupt` —que escribe en USBSTS **y en IMAN**— y miraba USBSTS
+/// después. O sea: dos escrituras MMIO a un aparato que no está, que según la
+/// plataforma PCI son un aborto de bus o un machine check. El orden ahora es
+/// leer, decidir, y escribir solo si contesta.
+#[test]
+fn un_controlador_que_se_fue_no_recibe_ni_una_escritura() {
+    let _alone = PollTurn::new();
+    let (hw, dev) = with_mouse();
+    hw.go_dead();
+    set_poll_instance(Some(dev.clone()));
+
+    poll();
+
+    assert!(
+        dev.halted.load(Ordering::Relaxed),
+        "no se ha dejado por muerto"
+    );
+    assert!(
+        hw.dead_writes().is_empty(),
+        "se ha escrito en MMIO a un aparato que no contesta: {:?}",
+        hw.dead_writes()
+    );
+}
+
+/// Y el camino del MSI igual: ahí el reconocimiento era lo primero que se
+/// hacía, antes de mirar nada.
+#[test]
+fn el_manejador_de_msi_no_escribe_en_un_controlador_que_se_fue() {
+    let _alone = PollTurn::new();
+    let (hw, dev) = with_mouse();
+    hw.go_dead();
+
+    dev.handle_irq(0);
+
+    assert!(
+        hw.dead_writes().is_empty(),
+        "el manejador de MSI ha escrito en un aparato ausente: {:?}",
+        hw.dead_writes()
+    );
+    assert!(
+        dev.halted.load(Ordering::Relaxed),
+        "el MSI no ha latchado un controlador que no contesta"
+    );
+}
+
+/// El camino sin cerrojo —el que corre cuando el mutex está ocupado, o sea
+/// justo cuando algo más ya está peleándose con el controlador— lleva la
+/// misma guarda.
+#[test]
+fn el_reconocimiento_sin_cerrojo_tambien_mira_antes_de_escribir() {
+    let _alone = PollTurn::new();
+    let (hw, dev) = with_mouse();
+    // Las bases que usa el camino sin cerrojo, que `probe` publica.
+    {
+        let g = dev.inner.lock();
+        let xi = g.as_ref().expect("el controlador");
+        dev.ack_op_base.store(xi.mmio.op_base, Ordering::Relaxed);
+        dev.ack_rt_base.store(xi.mmio.rt_base, Ordering::Relaxed);
+    }
+    hw.go_dead();
+
+    dev.ack_host_interrupt_unlocked();
+
+    assert!(
+        hw.dead_writes().is_empty(),
+        "el camino sin cerrojo ha escrito en un aparato ausente: {:?}",
+        hw.dead_writes()
+    );
+}
+
+/// Y con el controlador vivo sí se reconoce: la guarda no puede apagar el
+/// reconocimiento normal, que es lo que vuelve a abrir un MSI de flanco.
+#[test]
+fn con_el_controlador_vivo_el_reconocimiento_se_hace() {
+    let (hw, dev) = with_mouse();
+    // EINT puesto, que es lo que deja una interrupción entregada.
+    hw.set_usbsts(1 << 3);
+
+    let vivo = dev
+        .inner
+        .lock()
+        .as_ref()
+        .expect("el controlador")
+        .mmio
+        .ack_host_interrupt();
+
+    assert!(vivo, "ha dado por muerto un controlador que contesta");
+    assert_eq!(
+        hw.usbsts() & (1 << 3),
+        0,
+        "no se ha limpiado EINT: {:#x}",
+        hw.usbsts()
+    );
+    // IMAN.IP es de borrar-escribiendo-uno; el fake guarda el valor tal cual,
+    // asi que lo que se ve es el 1 escrito, que es la peticion de borrado.
+    assert_eq!(hw.rt(0x20) & 1, 1, "no se ha pedido el borrado de IMAN.IP");
+}

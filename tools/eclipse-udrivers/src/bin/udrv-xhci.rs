@@ -836,6 +836,19 @@ fn serve_ready_disk(
     // (`Xhci::disk_io` returns with none on its rings).
     let (ptr, len, pmt) = (dma.ptr as usize, dma.len, dma.pmt);
     let release = move || {
+        // A disk whose device went while the controller kept its slot is
+        // quarantined: the controller still holds the contexts and the
+        // rings that name these pages, so nothing proves it has stopped
+        // reading and writing them. They stay pinned and mapped until this
+        // process dies, when the kernel resets the controller and takes
+        // them back itself.
+        if lock(&shared.xhci).disk_quarantined(k) {
+            println!(
+                "{NAME}: a disk's window of {} KiB is left to the controller: it was never disabled",
+                len / 1024
+            );
+            return;
+        }
         if let Err(e) = Dma::release(ptr as *mut u8, len, pmt) {
             println!("{NAME}: a disk's window: {e}");
         }
@@ -876,6 +889,9 @@ fn serve_ready_disk(
         )
     } {
         println!("{NAME}: disk on port {port}: block_serve: {e}");
+        // The kernel refused the call, so it took neither handle.
+        zx::close(window);
+        zx::close(kernels);
         release();
         return;
     }
@@ -1102,8 +1118,11 @@ fn main() {
     }
     take_kicks();
     let regs = claim.map_regs().unwrap_or_else(|e| die(e));
-    // SAFETY: the claimed BAR, just mapped.
-    let dma32 = unsafe { xhci::needs_dma32(regs, claim.pci_id) };
+    // How much of the BAR was claimed: every register offset the
+    // controller names is proved to be inside it before it is read.
+    let bar = claim.size as usize;
+    // SAFETY: the claimed BAR, just mapped, of `bar` bytes.
+    let dma32 = unsafe { xhci::needs_dma32(regs, bar, claim.pci_id) };
     if dma32 {
         println!("{NAME}: the controller reaches 32-bit addresses only");
     }
@@ -1111,10 +1130,11 @@ fn main() {
     if claim.interrupt.is_none() {
         println!("{NAME}: no interrupt; polling");
     }
-    // SAFETY: `regs` is the claimed BAR, mapped for good; `dma` is
-    // DMA_SIZE zeroed bytes the controller sees at `daddr`, mapped for
-    // good, touched by no one else.
-    let x = unsafe { Xhci::new(regs, &dma, claim.interrupt.is_some()) }.unwrap_or_else(|e| die(e));
+    // SAFETY: `regs` is the claimed BAR, mapped for good, of `bar` bytes;
+    // `dma` is DMA_SIZE zeroed bytes the controller sees at `daddr`,
+    // mapped for good, touched by no one else.
+    let x =
+        unsafe { Xhci::new(regs, bar, &dma, claim.interrupt.is_some()) }.unwrap_or_else(|e| die(e));
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         index,
         bti: claim.bti,

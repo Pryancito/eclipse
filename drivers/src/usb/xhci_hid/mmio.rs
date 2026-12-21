@@ -156,13 +156,38 @@ impl XhciMmio {
         }
     }
 
-    pub(super) fn ack_host_interrupt(&self) {
+    /// Clear USBSTS.EINT and IMAN.IP. Answers **whether the controller is
+    /// still there**, and writes nothing when it is not.
+    ///
+    /// `0xffffffff` is not a valid USBSTS: its high bits are reserved and read
+    /// zero, so an all-ones read means nothing answered the read at all -- the
+    /// controller powered down into D3 or fell off the bus, which is what an
+    /// unused USB-C/VirtualLink xHCI on a GPU does. `poll()` already knew
+    /// that, but it asked for the acknowledgement FIRST and looked at USBSTS
+    /// afterwards, so by the time it found out it had already written to
+    /// USBSTS and to IMAN on a device that is not there. On some PCI
+    /// platforms that is a bus error or a machine check, i.e. the recovery
+    /// path taking the machine down.
+    ///
+    /// Now the read comes first and decides. `false` means: do not touch this
+    /// controller again.
+    #[must_use]
+    pub(super) fn ack_host_interrupt(&self) -> bool {
         let usbsts = self.read_op(0x04);
+        if usbsts == u32::MAX {
+            return false;
+        }
         if (usbsts & 0x08) != 0 {
             self.write_op(0x04, 0x08);
         }
         let iman = self.read_rt(0x20);
+        // IMAN reads all-ones for the same reason, and `(iman & 2) | 1` would
+        // then write Interrupt Enable back on a register nobody is driving.
+        if iman == u32::MAX {
+            return false;
+        }
         self.write_rt(0x20, (iman & 0x02) | 0x01);
+        true
     }
 
     /// The offset within the BAR of an access through one of the windows
