@@ -162,3 +162,43 @@ fn a_port_with_a_dead_link_has_nothing_taken_on_it() {
         "the port is not reset, so it raises no change and goes quiet"
     );
 }
+
+#[test]
+fn a_superspeed_hubs_port_with_a_dead_link_is_given_the_warm_reset() {
+    use super::warm::{hub_link_state, hub_port_reset_feature, hub_reset_over, HUB_PORT_BH_RESET};
+    // A SuperSpeed hub's port, a device on it, its link Inactive: the hot
+    // reset is the one a port in that state refuses, so it is the warm one
+    // it is given. Without this the device behind the hub was in exactly
+    // the state a root port's was, and four tries later left alone.
+    let inactive = 1 | 6 << 5;
+    assert_eq!(hub_link_state(inactive), 6);
+    // 28 is the feature selector USB 3.2 gives PORT_BH_PORT_RESET, and it
+    // has to be a different one from the hot reset's 4 or the hub does the
+    // same thing it always did.
+    assert_eq!(HUB_PORT_BH_RESET, 28);
+    assert_ne!(HUB_PORT_BH_RESET, super::HUB_PORT_RESET);
+    assert_eq!(hub_port_reset_feature(inactive, true), HUB_PORT_BH_RESET);
+    // The same bits on a USB 2 hub are the port's speed and its power, so
+    // they are not read as a link state at all.
+    assert_eq!(
+        hub_port_reset_feature(inactive, false),
+        super::HUB_PORT_RESET
+    );
+    // And a SuperSpeed port whose link is anywhere else takes the hot one.
+    for pls in [0, 1, 2, 3, 5, 7, 8, 15] {
+        let status = 1 | pls << 5;
+        assert_eq!(
+            hub_port_reset_feature(status, true),
+            super::HUB_PORT_RESET,
+            "link {pls}"
+        );
+    }
+    // A hot reset is over on C_PORT_RESET; a warm one on either, because a
+    // hub may raise C_BH_PORT_RESET alone and then nothing would ever say
+    // the reset had finished.
+    assert!(hub_reset_over(1 << 4, false));
+    assert!(!hub_reset_over(1 << 5, false), "not a hot reset's change");
+    assert!(hub_reset_over(1 << 5, true));
+    assert!(hub_reset_over(1 << 4, true));
+    assert!(!hub_reset_over(1, true), "a connection change is neither");
+}

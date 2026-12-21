@@ -29,7 +29,8 @@
 //! driver stops resetting, so nothing raises a change, so the port goes
 //! quiet -- and the count starts over for whatever is plugged in next.
 
-use super::{wait, Xhci, PORT_CCS, PORT_CHANGES, PORT_PP, PORT_PRC};
+use super::{wait, Xhci, HUB_CHANGE_RESET, HUB_PORT_RESET};
+use super::{PORT_CCS, PORT_CHANGES, PORT_PP, PORT_PRC};
 use std::time::Duration;
 
 /// Warm Port Reset: write-1, USB 3 ports only (PORTSC bit 31).
@@ -55,6 +56,49 @@ pub const WARM_TRIES: u8 = 2;
 /// more tries than Linux gives a port of everything, and at least one, or
 /// nothing is ever reset.
 const _: () = assert!(WARM_TRIES >= 1 && WARM_TRIES <= super::PORT_INIT_TRIES);
+
+/// A SuperSpeed hub's port reset that resets the link itself, not the
+/// device behind it (USB 3.2 §10.14.2.6, PORT_BH_PORT_RESET). Feature 4,
+/// the hot reset, is what a hub port is normally given, and a port whose
+/// link is Inactive refuses it: this is the same Warm Port Reset a root
+/// port gets through PORTSC, asked of the hub instead.
+pub const HUB_PORT_BH_RESET: u16 = 28;
+
+/// C_BH_PORT_RESET, which a warm reset of a hub port raises in place of
+/// (or as well as) C_PORT_RESET.
+const HUB_CHANGE_BH_RESET: u16 = 1 << 5;
+
+/// The link state of a SuperSpeed hub's port (`wPortStatus` bits 8:5).
+///
+/// Only a SuperSpeed hub's: on a USB 2 hub those bits are the port's
+/// speed and its power, which is why nothing reads them without asking
+/// first what kind of hub it is.
+pub fn hub_link_state(status: u16) -> u16 {
+    status >> 5 & 0xf
+}
+
+/// Which reset a hub's port is owed: the warm one when a SuperSpeed hub's
+/// port has a link that gave up training, and the hot one otherwise.
+///
+/// Without this a USB 3 device behind a hub was in exactly the state a
+/// root port's was: its link Inactive, the hub still reporting a device
+/// on the port, and the only reset the driver knew how to ask for one the
+/// port refuses. Four tries of it ([`hub_port_tries`](super::hub_port_tries))
+/// and the port was left alone for good.
+pub fn hub_port_reset_feature(status: u16, super_speed: bool) -> u16 {
+    if super_speed && u32::from(hub_link_state(status)) == LINK_INACTIVE {
+        HUB_PORT_BH_RESET
+    } else {
+        HUB_PORT_RESET
+    }
+}
+
+/// Whether a hub port's reset is over, from its change bits: a hot reset
+/// raises C_PORT_RESET, a warm one C_BH_PORT_RESET, and a hub is allowed
+/// to raise both for a warm one.
+pub fn hub_reset_over(change: u16, warm: bool) -> bool {
+    change & HUB_CHANGE_RESET != 0 || (warm && change & HUB_CHANGE_BH_RESET != 0)
+}
 
 /// A port's link state (PLS, PORTSC bits 8:5).
 pub fn link_state(sc: u32) -> u32 {

@@ -3489,12 +3489,20 @@ impl Xhci {
         if !self.hub_debounced(dev, p, super_speed).map_err(Hub)? {
             return Ok(out);
         }
-        self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_RESET, p)
+        // Which reset: a SuperSpeed hub's port whose link gave up training
+        // refuses the hot one, and only the warm one resets the link.
+        let (status, _) = self.hub_port_status(dev, p).map_err(Hub)?;
+        let feature = hub_port_reset_feature(status, super_speed);
+        let warm = feature == warm::HUB_PORT_BH_RESET;
+        if warm {
+            println!("udrv-xhci: {path}: its link is Inactive; warm resetting it");
+        }
+        self.hub_request(dev, REQ_SET_FEATURE, feature, p)
             .map_err(Hub)?;
         let start = now_ns();
         let status = loop {
             let (status, change) = self.hub_port_status(dev, p).map_err(Hub)?;
-            if change & HUB_CHANGE_RESET != 0 {
+            if hub_reset_over(change, warm) {
                 for f in hub_change_features(change & !HUB_CHANGE_CONNECTION, super_speed) {
                     self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)
                         .map_err(Hub)?;
@@ -3896,7 +3904,8 @@ mod bulk;
 pub use bulk::{bulk_burst, bulk_context_word, disk_interface, DiskIface};
 
 mod warm;
-pub use warm::{dead, link_state, warm_reset_needed, WARM_TRIES};
+pub use warm::{dead, hub_link_state, hub_port_reset_feature, hub_reset_over};
+pub use warm::{link_state, warm_reset_needed, WARM_TRIES};
 
 #[cfg(test)]
 mod tests;
