@@ -352,3 +352,140 @@ fn the_page_size_proc_reports_in_is_the_kernels_own() {
     assert_eq!(PROC_PAGE_SIZE as usize, PAGE_SIZE);
     assert_eq!(PROC_PAGE_SIZE, 4096);
 }
+
+/// A process with no thread yet -- created and not started, which is what a
+/// `/proc` reader finds in the window between `fork` and the child's first
+/// instruction -- has no task to ask for its scheduling attributes, and
+/// field 18 is the `20 + nice` of a default `SCHED_OTHER` task. Zero there
+/// is a priority no fair task can have (it would be nice -20), and `top`
+/// prints the field raw in its PR column.
+#[test]
+fn a_process_with_no_thread_reports_a_default_priority() {
+    let proc = a_process(9_314);
+    assert!(proc.threads().is_empty(), "the premise: no thread yet");
+    let line = proc_pid_stat(&proc);
+    assert_eq!(field(&line, 18), 20, "20 + nice 0: {:?}", line);
+    assert_eq!(field(&line, 19), 0, "nice: {:?}", line);
+    assert_eq!(field(&line, 40), 0, "rt_priority: {:?}", line);
+    assert_eq!(field(&line, 41), 0, "SCHED_NORMAL: {:?}", line);
+}
+
+/// A process the census can find: `Job::root()` mints a NEW job on every
+/// call, so a process made under one is outside the census and
+/// `get_process_pgid` answers `ESRCH` for it -- which is the "0 means its
+/// own pid" fallback, and makes the group and the session read alike
+/// whatever either of them is.
+fn a_listed_process(pid: u64) -> Arc<Process> {
+    Process::create_with_fixed_id_ext(&ROOT_JOB, pid, "stat", LinuxProcess::new(RamFS::new(), 0))
+        .unwrap()
+}
+
+/// Fields 5 and 6 are the group and the SESSION, which are two different
+/// ids: a shell that puts a pipeline in its own group is the session leader
+/// of neither. Reading the group twice makes every process look like its
+/// own group's session leader, and `ps -o sid` is what tells a terminal's
+/// session from the jobs inside it.
+#[test]
+fn the_session_field_is_the_session_and_not_the_group_again() {
+    let proc = a_listed_process(4_331);
+    proc.linux().become_session_leader(4_331);
+    // A job of its own inside that session, as `setpgid` makes one.
+    proc.linux().set_pgid_raw(4_777);
+
+    let line = proc_pid_stat(&proc);
+    assert_eq!(field(&line, 5), 4_777, "the group: {:?}", line);
+    assert_eq!(field(&line, 6), 4_331, "the session: {:?}", line);
+}
+
+/// A process whose Linux half is already gone -- one a `/proc` reader
+/// looked up by pid and that finished tearing down under it -- still
+/// answers a `stat` line, and the fields it cannot know take the values
+/// `do_task_stat` gives a task with no terminal and no parent: `tty_nr` 0
+/// and `tpgid` **-1**. Zero there is a real foreground group, the
+/// swapper's, and `ps` prints `+` for the process whose group matches it.
+#[test]
+fn a_process_past_teardown_still_reads_as_having_no_terminal() {
+    // No Linux extension at all: every `try_linux()` in the file misses.
+    let bare = Process::create(&Job::root(), "ida").unwrap();
+    assert!(bare.try_linux().is_none(), "the premise: no Linux half");
+
+    let line = proc_pid_stat(&bare);
+    assert_eq!(field(&line, 7), 0, "tty_nr: {:?}", line);
+    assert_eq!(field(&line, 8), -1, "tpgid: {:?}", line);
+    assert_eq!(field(&line, 4), 0, "ppid: {:?}", line);
+}
+
+/// A thread's own `stat` carries the PROCESS's group and session: a thread
+/// has neither of its own, and `pid` in that line is a tid. Keyed by the
+/// tid they resolve through the "0 means its own pid" convention to the
+/// tid itself, so every worker thread would report a group that no process
+/// leads.
+#[test]
+fn a_thread_stat_carries_its_process_group_and_session() {
+    let proc = a_listed_process(4_332);
+    let leader = Thread::create_linux(&proc).unwrap();
+    let worker = Thread::create_linux(&proc).unwrap();
+    assert_ne!(
+        worker.id(),
+        proc.id(),
+        "the premise: a worker, not the leader"
+    );
+    proc.linux().become_session_leader(4_332);
+    proc.linux().set_pgid_raw(4_778);
+
+    let line = proc_task_stat(&proc, Some(&worker));
+    assert_eq!(
+        line.split(' ').next().and_then(|n| n.parse::<u64>().ok()),
+        Some(worker.id()),
+        "field 1 is the tid: {:?}",
+        line
+    );
+    assert_eq!(field(&line, 5), 4_778, "the process's group: {:?}", line);
+    assert_eq!(field(&line, 6), 4_332, "the process's session: {:?}", line);
+    drop(leader);
+}
+
+/// Fields 14 and 15 of a thread's own `stat` are ITS user and kernel time,
+/// in that order. Swapped, a thread burning user CPU reads as kernel time:
+/// `top -H` colours by the split, and it is the one thing a per-thread
+/// `stat` is opened to see.
+#[test]
+fn a_thread_stat_reports_its_own_user_and_kernel_time_in_order() {
+    let proc = a_process(4_333);
+    let thread = Thread::create_linux(&proc).unwrap();
+    // 2,5 s of user and 30 ms of kernel: two numbers that cannot be
+    // mistaken for each other.
+    thread.time_add(2_500_000_000);
+    thread.sys_time_add(30_000_000);
+
+    let line = proc_task_stat(&proc, Some(&thread));
+    assert_eq!(
+        (field(&line, 14), field(&line, 15)),
+        (250, 3),
+        "user then kernel: {:?}",
+        line
+    );
+}
+
+/// A thread's own `stat` carries ITS name. A thread inherits `comm` from
+/// its creator and renames itself with `pthread_setname_np`, which is the
+/// name `top -H` and `ps -L` show in their COMMAND column: falling back to
+/// the executable's basename makes every thread of a process read alike,
+/// and the per-thread file exists to tell them apart.
+#[test]
+fn a_thread_stat_carries_the_name_that_thread_gave_itself() {
+    let proc = a_process(4_335);
+    proc.linux().set_execute_path("/usr/bin/servidor");
+    let worker = Thread::create_linux(&proc).unwrap();
+    worker.lock_linux().comm = alloc::string::String::from("IPC I/O Child");
+
+    let line = proc_task_stat(&proc, Some(&worker));
+    let comm = &line[line.find('(').unwrap() + 1..line.rfind(')').unwrap()];
+    assert_eq!(comm, "IPC I/O Child", "{:?}", line);
+
+    // And one that never named itself falls back to the basename.
+    let unnamed = Thread::create_linux(&proc).unwrap();
+    let line = proc_task_stat(&proc, Some(&unnamed));
+    let comm = &line[line.find('(').unwrap() + 1..line.rfind(')').unwrap()];
+    assert_eq!(comm, "servidor", "{:?}", line);
+}
