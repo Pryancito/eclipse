@@ -423,6 +423,40 @@ enum Caches {
     Synced,
 }
 
+/// One call of giving a half-made [`Dma`] back: see [`undo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undo {
+    /// `zx_handle_close`.
+    Close(Handle),
+    /// `zx_pmt_unpin`, which takes the device's IOMMU grant first.
+    Unpin(Handle),
+}
+
+/// Every call that gives back what [`Dma::made`] had taken when a later
+/// step fails, in the order they have to be made: the handles it opened of
+/// its own, then each pin -- a pin holds the pages the VMO names, and the
+/// device reaches them until the pin goes -- and last the VMO's own
+/// handle, and only where the mapping has not taken it.
+///
+/// Apart from the calls so that the order and the count can be checked
+/// without a kernel. Before this, the three steps after the pinning used
+/// `?` and left behind, for the life of the process, physically
+/// contiguous memory, a grant of each device's IOMMU and the handles.
+pub fn undo(
+    window: Option<Handle>,
+    kept: Option<Handle>,
+    pins: &[Handle],
+    vmo: Option<Handle>,
+) -> Vec<Undo> {
+    window
+        .into_iter()
+        .chain(kept)
+        .map(Undo::Close)
+        .chain(pins.iter().copied().map(Undo::Unpin))
+        .chain(vmo.map(Undo::Close))
+        .collect()
+}
+
 impl Dma {
     /// `len` zeroed bytes (whole pages) of DMA memory through `bti`. It is
     /// the driver's for the life of the process: the kernel unpins it when
@@ -589,25 +623,59 @@ impl Dma {
             zx::close(vmo);
             return Err(refused);
         }
-        let window = match window {
-            Some((offset, part)) => {
-                assert!(offset + part <= len);
-                Some(slice(vmo, offset, part)?)
-            }
-            None => None,
-        };
-        let kept = match caches {
-            Caches::Synced => Some(
-                zx::duplicate(vmo, zx::RIGHT_READ | zx::RIGHT_WRITE)
-                    .map_err(|e| format!("handle_duplicate: {e}"))?,
-            ),
-            _ => None,
-        };
+        // From here on the memory is pinned and the handles are open, and
+        // a `?` of its own would leave them that way for the life of the
+        // process: physical contiguous memory, a grant of each device's
+        // IOMMU and the handles. So the rest is done where its failure can
+        // give every one of them back.
+        //
         // Zeroed already: the kernel zeroes every page of a contiguous VMO
         // as it makes it (`zx_vmo_create_contiguous`), so it is not written
         // a second time here -- every byte of every buffer, at each
         // allocation, and through an uncached mapping for `Caches::Off`.
-        let ptr = zx::map(vmo, len)?;
+        type Half = (String, Option<Handle>, Option<Handle>, Option<Handle>);
+        let rest = || -> Result<(Option<Handle>, Option<Handle>, *mut u8), Half> {
+            let window = match window {
+                Some((offset, part)) => {
+                    assert!(offset + part <= len);
+                    match slice(vmo, offset, part) {
+                        Ok(h) => Some(h),
+                        Err(e) => return Err((e, None, None, Some(vmo))),
+                    }
+                }
+                None => None,
+            };
+            let kept = match caches {
+                Caches::Synced => match zx::duplicate(vmo, zx::RIGHT_READ | zx::RIGHT_WRITE) {
+                    Ok(h) => Some(h),
+                    Err(e) => {
+                        return Err((format!("handle_duplicate: {e}"), window, None, Some(vmo)))
+                    }
+                },
+                _ => None,
+            };
+            match zx::map_or_keep(vmo, len) {
+                Ok(ptr) => Ok((window, kept, ptr)),
+                // `map_or_keep` says whether the VMO's handle is still
+                // here or has moved into the descriptor it mapped: closing
+                // one that moved would be a double close.
+                Err((e, left)) => Err((e, window, kept, left)),
+            }
+        };
+        let (window, kept, ptr) = match rest() {
+            Ok(got) => got,
+            Err((e, window, kept, left)) => {
+                let mut pins = also;
+                pins.push(pmt);
+                for call in undo(window, kept, &pins, left) {
+                    match call {
+                        Undo::Close(h) => zx::close(h),
+                        Undo::Unpin(pmt) => unpin(pmt),
+                    }
+                }
+                return Err(e);
+            }
+        };
         Ok(Dma {
             ptr,
             len,
@@ -784,6 +852,62 @@ mod tests {
         );
         assert!(!fits_below(DMA32_LIMIT, 4096, DMA32_LIMIT));
         assert!(!fits_below(u64::MAX - 10, 4096, u64::MAX), "no wrap");
+    }
+
+    #[test]
+    fn a_half_made_dma_gives_back_every_handle_and_pin_exactly_once() {
+        // The window cut, the duplicate for the caches and three pins (one
+        // device of its own and two more of `new_on`), with the VMO's
+        // handle still here: `zx::map` has not taken it.
+        let calls = undo(Some(11), Some(12), &[20, 21, 22], Some(10));
+        assert_eq!(
+            calls,
+            vec![
+                Undo::Close(11),
+                Undo::Close(12),
+                Undo::Unpin(20),
+                Undo::Unpin(21),
+                Undo::Unpin(22),
+                Undo::Close(10),
+            ],
+            "every pin is unpinned before the VMO's handle goes"
+        );
+        let mut seen: Vec<Handle> = calls
+            .iter()
+            .map(|c| match c {
+                Undo::Close(h) | Undo::Unpin(h) => *h,
+            })
+            .collect();
+        let n = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), n, "nothing is closed or unpinned twice");
+    }
+
+    #[test]
+    fn a_vmo_the_mapping_took_is_not_closed_a_second_time() {
+        // `zx::map` moved the handle into the descriptor it mapped and
+        // closed that: there is nothing left of it here.
+        let calls = undo(None, None, &[20], None);
+        assert_eq!(calls, vec![Undo::Unpin(20)]);
+        // And the pin still goes back, which is what keeps the memory from
+        // staying pinned for the life of the process.
+        assert_eq!(undo(None, None, &[], None), Vec::new());
+    }
+
+    #[test]
+    fn the_first_step_that_fails_gives_back_only_what_was_taken() {
+        // The window cut failed: no duplicate was made, and the VMO's
+        // handle is still here.
+        assert_eq!(
+            undo(None, None, &[20, 21], Some(10)),
+            vec![Undo::Unpin(20), Undo::Unpin(21), Undo::Close(10)]
+        );
+        // The duplicate failed, with a window already cut.
+        assert_eq!(
+            undo(Some(11), None, &[20], Some(10)),
+            vec![Undo::Close(11), Undo::Unpin(20), Undo::Close(10)]
+        );
     }
 
     #[test]

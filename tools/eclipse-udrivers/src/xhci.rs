@@ -247,29 +247,103 @@ pub fn dma32(hcc1: u32, pci_id: u32) -> bool {
 ///
 /// # Safety
 /// `regs` is the claimed BAR, mapped.
-pub unsafe fn needs_dma32(regs: *mut u8, pci_id: u32) -> bool {
-    dma32(Regs(regs).r32(HCCPARAMS1), pci_id)
+pub unsafe fn needs_dma32(regs: *mut u8, size: usize, pci_id: u32) -> bool {
+    if !inside(HCCPARAMS1, 4, size) {
+        // A BAR too small to hold HCCPARAMS1 is no xHCI controller:
+        // `Xhci::new` says so, with the size, a moment later.
+        return false;
+    }
+    dma32(Regs { at: regs, size }.r32(HCCPARAMS1), pci_id)
 }
 
-/// The registers, from the start of the claimed BAR.
-struct Regs(*mut u8);
+/// Whether `bytes` bytes at offset `at` are inside a window of `size`
+/// bytes. Every offset the controller itself names (CAPLENGTH, DBOFF,
+/// RTSOFF, the extended capabilities) goes through this, with checked
+/// arithmetic: a register that reads as rubbish, a BAR smaller than its
+/// datasheet says or a capability chain the firmware left half written
+/// would otherwise have the driver read and write outside the mapping.
+pub fn inside(at: usize, bytes: usize, size: usize) -> bool {
+    at.checked_add(bytes).is_some_and(|end| end <= size)
+}
+
+/// The registers, from the start of the claimed BAR, and how many bytes of
+/// it were claimed. Every offset reached through this is one
+/// [`Xhci::new`] proved [`inside`] before the controller was started, so
+/// the accessors need no check of their own; the debug assertions are
+/// there to catch a window that a later change forgets to prove.
+struct Regs {
+    at: *mut u8,
+    size: usize,
+}
 
 impl Regs {
     fn r8(&self, at: usize) -> u8 {
+        debug_assert!(inside(at, 1, self.size), "{at:#x} is outside the BAR");
         // SAFETY: a register inside the claimed BAR, mapped for good.
-        unsafe { ptr::read_volatile(self.0.add(at)) }
+        unsafe { ptr::read_volatile(self.at.add(at)) }
     }
     fn r32(&self, at: usize) -> u32 {
+        debug_assert!(inside(at, 4, self.size), "{at:#x} is outside the BAR");
         // SAFETY: as above.
-        unsafe { ptr::read_volatile(self.0.add(at).cast::<u32>()) }
+        unsafe { ptr::read_volatile(self.at.add(at).cast::<u32>()) }
     }
     fn w32(&self, at: usize, v: u32) {
+        debug_assert!(inside(at, 4, self.size), "{at:#x} is outside the BAR");
         // SAFETY: as above.
-        unsafe { ptr::write_volatile(self.0.add(at).cast::<u32>(), v) }
+        unsafe { ptr::write_volatile(self.at.add(at).cast::<u32>(), v) }
     }
     fn w64(&self, at: usize, v: u64) {
         self.w32(at, v as u32);
         self.w32(at + 4, (v >> 32) as u32);
+    }
+}
+
+/// The capability registers, which every offset below is read out of:
+/// through HCCPARAMS1 at 0x10, and RTSOFF at 0x18, is 0x1c bytes.
+const CAP_REGS: usize = 0x1c;
+/// The operational registers through the port registers of `ports` ports
+/// (xHCI 1.2 §5.4): PORTSC at 0x400 and 0x10 bytes a port.
+fn op_regs(ports: u8) -> usize {
+    PORTSC + 0x10 * ports as usize
+}
+/// The doorbells: one of four bytes for the controller and one a slot.
+const DOORBELLS: usize = 4 * (MAX_SLOTS as usize + 1);
+/// The runtime registers through interrupter 0, the only one used.
+const RUNTIME_REGS: usize = IR0 + 0x20;
+
+/// How many extended capabilities are walked at most. Each one's `next`
+/// is a positive offset from the one before, so the walk only ever moves
+/// forward and the window ends it; this is the belt to that brace, for a
+/// chain whose `next` is somehow zero-extended into a loop.
+const MOST_CAPS: u32 = 64;
+
+/// USB Legacy Support and Supported Protocol, the two extended
+/// capabilities this driver acts on (xHCI 1.2 table 7-1).
+const CAP_LEGACY: u32 = 1;
+const CAP_PROTOCOL: u32 = 2;
+
+/// How many bytes of an extended capability of id `id` the walk touches:
+/// four for the header, and more for the two it acts on -- USB Legacy
+/// Support reads and writes USBLEGCTLSTS at +4, and Supported Protocol
+/// reads its third word at +8. Nothing past what is counted here is ever
+/// read, so this is what has to be [`inside`] the BAR.
+pub fn cap_bytes(id: u32) -> usize {
+    match id {
+        CAP_LEGACY => 8,
+        CAP_PROTOCOL => 12,
+        _ => 4,
+    }
+}
+
+/// Where the extended capability after the one at `at`, whose header is
+/// `cap`, begins: `None` ends the chain. `next` is counted in dwords from
+/// the capability itself, so a chain can only ever run forward and the end
+/// of the BAR stops it -- there is no offset that takes the walk back to
+/// one it has already read, and so no cycle.
+pub fn next_cap(at: usize, cap: u32) -> Option<usize> {
+    match (cap >> 8 & 0xff) as usize {
+        0 => None,
+        next => at.checked_add(next << 2),
     }
 }
 
@@ -1393,11 +1467,31 @@ impl Xhci {
     /// its interrupter's interrupt on when `interrupts`.
     ///
     /// # Safety
-    /// `regs` is the claimed BAR, mapped for good; `dma` is [`DMA_SIZE`]
-    /// bytes the controller sees at `dma.daddr`, mapped for good and
-    /// touched by no one else.
-    pub unsafe fn new(regs: *mut u8, dma: &Dma, interrupts: bool) -> Result<Xhci, String> {
-        let regs = Regs(regs);
+    /// `regs` is the claimed BAR, mapped for good, of which `size` bytes
+    /// are claimed; `dma` is [`DMA_SIZE`] bytes the controller sees at
+    /// `dma.daddr`, mapped for good and touched by no one else.
+    pub unsafe fn new(
+        regs: *mut u8,
+        size: usize,
+        dma: &Dma,
+        interrupts: bool,
+    ) -> Result<Xhci, String> {
+        let regs = Regs { at: regs, size };
+        // Every window below is proved inside the BAR before anything in
+        // it is read or written, and all of them before the controller is
+        // started: an offset the controller names (CAPLENGTH, DBOFF,
+        // RTSOFF) is a register's contents, which a part with a different
+        // BAR, a firmware that left them half written or a window mapped
+        // shorter than the datasheet says can make nonsense of.
+        let within = |what: &str, at: usize, bytes: usize| -> Result<(), String> {
+            match inside(at, bytes, size) {
+                true => Ok(()),
+                false => Err(format!(
+                    "{what} wants {bytes} bytes at {at:#x}, past the {size:#x} bytes of the BAR"
+                )),
+            }
+        };
+        within("the capability registers", 0, CAP_REGS)?;
         let op = regs.r8(CAPLENGTH) as usize;
         let hcs1 = regs.r32(HCSPARAMS1);
         let hcs2 = regs.r32(HCSPARAMS2);
@@ -1407,16 +1501,32 @@ impl Xhci {
         let ports = (hcs1 >> 24) as u8;
         let slots = (hcs1 & 0xff).min(MAX_SLOTS);
         let ctx = if hcc1 & (1 << 2) != 0 { 64 } else { 32 };
+        within("the operational registers", op, op_regs(ports))?;
+        within("the doorbells", db, DOORBELLS)?;
+        within("the runtime registers", rt, RUNTIME_REGS)?;
         let mut usb3 = vec![false; ports as usize + 1];
         // The extended capabilities: the firmware's hold on the controller
         // to take, and which ports are USB 3's.
         let mut at = ((hcc1 >> 16) << 2) as usize;
         let mut walked = 0;
-        while at != 0 && walked < 64 {
+        while at != 0 && walked < MOST_CAPS {
             walked += 1;
+            // Each capability is read for its header, and the two kinds
+            // below for more: a chain that runs off the end of the window
+            // ends the walk, with what was found so far, instead of
+            // reading outside the mapping.
+            if !inside(at, 4, size) {
+                println!("udrv-xhci: an extended capability at {at:#x} is past the {size:#x} bytes of the BAR: the chain stops here");
+                break;
+            }
             let cap = regs.r32(at);
+            let wants = cap_bytes(cap & 0xff);
+            if !inside(at, wants, size) {
+                println!("udrv-xhci: the extended capability at {at:#x} wants {wants} bytes, past the {size:#x} bytes of the BAR: the chain stops here");
+                break;
+            }
             match cap & 0xff {
-                1 => {
+                CAP_LEGACY => {
                     // USB legacy support: OS-owned, and wait for the BIOS
                     // to let go; taken from it if it does not; with its SMIs
                     // off whatever it does.
@@ -1429,7 +1539,7 @@ impl Xhci {
                     }
                     regs.w32(at + 4, smis_off(regs.r32(at + 4)));
                 }
-                2 => {
+                CAP_PROTOCOL => {
                     let w2 = regs.r32(at + 8);
                     let (first, count) = ((w2 & 0xff) as usize, (w2 >> 8 & 0xff) as usize);
                     if cap >> 24 == 3 {
@@ -1440,8 +1550,7 @@ impl Xhci {
                 }
                 _ => {}
             }
-            let next = (cap >> 8 & 0xff) as usize;
-            at = if next == 0 { 0 } else { at + (next << 2) };
+            at = next_cap(at, cap).unwrap_or(0);
         }
 
         regs.w32(op + USBCMD, regs.r32(op + USBCMD) & !(CMD_RUN | CMD_INTE));
@@ -1940,6 +2049,13 @@ impl Xhci {
         speed: u32,
     ) -> Result<Vec<usize>, String> {
         let slot = self.command_ok("enable slot", [0, 0, 0, TRB_ENABLE_SLOT << 10])?;
+        if slot == 0 || u32::from(slot) > MAX_SLOTS {
+            // The slot indexes the DCBAA and the doorbells, which are both
+            // sized for MAX_SLOTS: one out of range would write past them.
+            return Err(format!(
+                "enable slot answered slot {slot}, which this driver does not keep room for"
+            ));
+        }
 
         let mut dma = Vec::new();
         let mut got = Vec::new();
@@ -3565,3 +3681,8 @@ fn queue_in(ep: &mut InEndpoint, buf: *mut u8, daddr: u64) {
 
 #[cfg(test)]
 mod tests;
+
+/// The tests of the register window and the extended capability chain, in
+/// a file of their own: `xhci.rs` is near the ceiling on lines.
+#[cfg(test)]
+mod window_tests;

@@ -299,8 +299,8 @@ fn every_halting_completion_code_halts_and_the_routine_ones_do_not() {
 /// A controller made of memory: registers that read back what was written,
 /// DMA memory the test owns, and nothing that answers on its own. What it
 /// would answer is put on its event ring by the test.
-struct Fake {
-    x: Xhci,
+pub(super) struct Fake {
+    pub(super) x: Xhci,
     _regs: Vec<u64>,
     _dma: Vec<u64>,
     posted: usize,
@@ -308,7 +308,7 @@ struct Fake {
 
 const FAKE_OP: usize = 0x20;
 
-fn fake(dma_len: usize) -> Fake {
+pub(super) fn fake(dma_len: usize) -> Fake {
     let mut regs = vec![0u64; 0x2000 / 8];
     // Page-aligned, as the kernel's DMA memory is.
     let mut dma = vec![0u64; (dma_len + 4096) / 8];
@@ -324,7 +324,10 @@ fn fake(dma_len: usize) -> Fake {
     let cmd = Ring::new(&mut mem, RING_LEN).unwrap();
     let (events, events_daddr) = mem.take(EVENT_LEN * 16, 64).unwrap();
     let x = Xhci {
-        regs: Regs(regs.as_mut_ptr().cast()),
+        regs: Regs {
+            at: regs.as_mut_ptr().cast(),
+            size: 0x2000,
+        },
         op: FAKE_OP,
         rt: 0x1000,
         db: 0x1800,
@@ -361,7 +364,7 @@ fn fake(dma_len: usize) -> Fake {
 
 impl Fake {
     /// Where the next command goes.
-    fn next_command(&self) -> u64 {
+    pub(super) fn next_command(&self) -> u64 {
         self.x.cmd.daddr + self.x.cmd.at.enq as u64 * 16
     }
 
@@ -375,7 +378,7 @@ impl Fake {
     }
 
     /// The answer to the command that goes at `at`.
-    fn answer(&mut self, at: u64, cc: u32, slot: u8) {
+    pub(super) fn answer(&mut self, at: u64, cc: u32, slot: u8) {
         self.post([
             at as u32,
             (at >> 32) as u32,

@@ -1060,8 +1060,11 @@ fn main() {
     }
     take_kicks();
     let regs = claim.map_regs().unwrap_or_else(|e| die(e));
-    // SAFETY: the claimed BAR, just mapped.
-    let dma32 = unsafe { xhci::needs_dma32(regs, claim.pci_id) };
+    // How much of the BAR was claimed: every register offset the
+    // controller names is proved to be inside it before it is read.
+    let bar = claim.size as usize;
+    // SAFETY: the claimed BAR, just mapped, of `bar` bytes.
+    let dma32 = unsafe { xhci::needs_dma32(regs, bar, claim.pci_id) };
     if dma32 {
         println!("{NAME}: the controller reaches 32-bit addresses only");
     }
@@ -1069,10 +1072,11 @@ fn main() {
     if claim.interrupt.is_none() {
         println!("{NAME}: no interrupt; polling");
     }
-    // SAFETY: `regs` is the claimed BAR, mapped for good; `dma` is
-    // DMA_SIZE zeroed bytes the controller sees at `daddr`, mapped for
-    // good, touched by no one else.
-    let x = unsafe { Xhci::new(regs, &dma, claim.interrupt.is_some()) }.unwrap_or_else(|e| die(e));
+    // SAFETY: `regs` is the claimed BAR, mapped for good, of `bar` bytes;
+    // `dma` is DMA_SIZE zeroed bytes the controller sees at `daddr`,
+    // mapped for good, touched by no one else.
+    let x =
+        unsafe { Xhci::new(regs, bar, &dma, claim.interrupt.is_some()) }.unwrap_or_else(|e| die(e));
     let shared: &'static Shared = Box::leak(Box::new(Shared {
         index,
         bti: claim.bti,
