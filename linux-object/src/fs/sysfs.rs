@@ -158,6 +158,9 @@ mod ino {
     pub const DRM_DIR_COMPUTE_ALIAS: usize = 0x8001;
     /// Plus twice the module's index (its `parameters/` is one more).
     pub const MODULE_DIR: usize = 0x9000;
+    /// Plus the disk's index: `/sys/block/<disk>/device`, the directory
+    /// Linux hangs the disk's own identity off.
+    pub const BLOCK_DEV_DEVICE: usize = 0xa000;
 }
 
 /// `/sys/module`, the `nvidia.*` boot parameters as Linux publishes them.
@@ -579,9 +582,90 @@ struct SysBlockDevINode {
 }
 
 impl SysBlockDevINode {
-    fn entries() -> [&'static str; 2] {
-        ["size", "removable"]
+    fn entries() -> [&'static str; 3] {
+        ["size", "removable", "device"]
     }
+}
+
+/// `/sys/block/<disk>/device`, where Linux hangs what the disk says it is:
+/// `vendor` and `model`, as the device itself spells them. In Linux it is a
+/// symlink into `/sys/devices/...`, which is a tree this kernel does not
+/// build for disks; it is a real directory here, with the two files
+/// everything actually reads.
+///
+/// **A name, never an identity**: two sticks of the same model answer the
+/// same thing. What it is for is the line a person reads before erasing one
+/// (`lsblk -o VENDOR,MODEL`, the window of the image writer), where `sdb`
+/// and `sdc` do not answer "which one is mine" and `SanDisk Ultra` does.
+struct SysBlockDeviceINode {
+    index: usize,
+}
+
+impl SysBlockDeviceINode {
+    fn entries() -> [&'static str; 2] {
+        ["vendor", "model"]
+    }
+}
+
+impl INode for SysBlockDeviceINode {
+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
+        Err(FsError::NotSupported)
+    }
+
+    fn poll(&self) -> Result<PollStatus> {
+        Ok(PollStatus {
+            read: true,
+            write: false,
+            error: false,
+            hangup: false,
+        })
+    }
+
+    fn metadata(&self) -> Result<Metadata> {
+        Ok(dir_metadata(ino::BLOCK_DEV_DEVICE + self.index))
+    }
+
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        Arc::new(SysFS)
+    }
+
+    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
+        match name {
+            "." => Ok(Arc::new(SysBlockDeviceINode { index: self.index })),
+            ".." => Ok(Arc::new(SysBlockDevINode { index: self.index })),
+            // A disk whose driver does not ask the device, or one that does
+            // not say: the file is there and empty, as it is in Linux for a
+            // disk with no vendor string, and not missing. A missing file
+            // and an empty one mean different things to whoever reads it.
+            "vendor" | "model" => {
+                let what = block_maker_model(self.index).ok_or(FsError::EntryNotFound)?;
+                let text = if name == "vendor" { what.0 } else { what.1 };
+                Ok(Arc::new(Pseudo::new(&format!("{text}\n"), FileType::File)))
+            }
+            _ => Err(FsError::EntryNotFound),
+        }
+    }
+
+    fn get_entry(&self, id: usize) -> Result<String> {
+        nth_entry(id, &Self::entries())
+    }
+}
+
+/// What the disk says it is, from the driver that drives it; `("", "")` for
+/// a disk that says nothing, and `None` when there is no such disk.
+fn block_maker_model(index: usize) -> Option<(String, String)> {
+    drivers::all_block()
+        .as_vec()
+        .get(index)
+        .map(|b| b.maker_model().unwrap_or_default())
 }
 
 impl INode for SysBlockDevINode {
@@ -631,6 +715,12 @@ impl INode for SysBlockDevINode {
                     if removable { "1\n" } else { "0\n" },
                     FileType::File,
                 )))
+            }
+            "device" => {
+                // Only for a disk that is there: the directory of a disk
+                // that is not would answer its own two files happily.
+                block_removable(self.index).ok_or(FsError::EntryNotFound)?;
+                Ok(Arc::new(SysBlockDeviceINode { index: self.index }))
             }
             _ => Err(FsError::EntryNotFound),
         }
@@ -3389,6 +3479,8 @@ pub(crate) mod test_bus {
     struct FakeDisk {
         name: String,
         sectors: usize,
+        /// What it says it is, as a driver that asked the device would.
+        what: Option<(String, String)>,
     }
 
     impl zcore_drivers::scheme::Scheme for FakeDisk {
@@ -3409,6 +3501,9 @@ pub(crate) mod test_bus {
         }
         fn block_count(&self) -> usize {
             self.sectors
+        }
+        fn maker_model(&self) -> Option<(String, String)> {
+            self.what.clone()
         }
     }
 
@@ -3440,12 +3535,27 @@ pub(crate) mod test_bus {
     /// in front of whatever another test is walking. That is exactly the shape
     /// of flaky suite this kernel has shipped five of, and `--test-threads=1`
     /// in the CI hides every one of them.
-    pub(super) fn disks(_bus: &Bus, names: &[&str], sectors: usize) -> Disks {
+    pub(super) fn disks(bus: &Bus, names: &[&str], sectors: usize) -> Disks {
+        named_disks(
+            bus,
+            &names.iter().map(|n| (*n, None)).collect::<Vec<_>>(),
+            sectors,
+        )
+    }
+
+    /// [`disks`], with what each one says it is (`vendor`, `model`) when it
+    /// says anything.
+    pub(super) fn named_disks(
+        _bus: &Bus,
+        names: &[(&str, Option<(&str, &str)>)],
+        sectors: usize,
+    ) -> Disks {
         let mut devs = Vec::new();
-        for name in names {
+        for (name, what) in names {
             let disk = alloc::sync::Arc::new(FakeDisk {
                 name: String::from(*name),
                 sectors,
+                what: what.map(|(v, m)| (String::from(v), String::from(m))),
             });
             let dev = zcore_drivers::Device::Block(disk);
             kernel_hal::drivers::add_device_hosted(dev.clone());

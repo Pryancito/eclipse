@@ -726,8 +726,29 @@ fn serve_disk(
                 return;
             }
         };
-        serve_ready_disk(shared, k, name, sectors, &port, unit, iface);
+        // What the stick says it is, which is what a person reads before
+        // erasing it. A disk that will not answer an INQUIRY is served all
+        // the same: this is a name, not a part of driving it.
+        let what = ask_name(shared, k).unwrap_or_default();
+        serve_ready_disk(shared, k, name, sectors, &port, unit, iface, what);
     });
+}
+
+/// Disk `k`'s maker and model, or nothing when it does not say. Taken and
+/// released like every other command here, so a keyboard is not frozen
+/// while it is asked.
+fn ask_name(shared: &'static Shared, k: usize) -> Option<(String, String)> {
+    let (what, pending) = {
+        let mut x = lock(&shared.xhci);
+        x.quiet(true);
+        let what = x.disk_name(k);
+        x.quiet(false);
+        (what, x.pending())
+    };
+    if pending {
+        while service(shared) {}
+    }
+    what.ok()
 }
 
 /// How long a disk may take to become ready.
@@ -779,6 +800,7 @@ fn serve_ready_disk(
     port: &str,
     unit: usize,
     iface: u8,
+    what: (String, String),
 ) {
     let dma = match new_dma(
         shared.dma32,
@@ -812,9 +834,19 @@ fn serve_ready_disk(
             return;
         }
     };
-    // SAFETY: no pointers: two handles, which go to the kernel, a count
-    // and which of the controller's disks it is (its root port and route,
-    // which a driver started again finds it on).
+    // `maker\0model`, which the kernel copies in and keeps for
+    // `/sys/block/<disk>/device/{vendor,model}`. It lives until the call
+    // returns, which is what the kernel reads it inside.
+    let said = format!("{}\0{}", what.0, what.1);
+    let (said_at, said_len) = if what.0.is_empty() && what.1.is_empty() {
+        (0, 0)
+    } else {
+        (said.as_ptr() as usize, said.len())
+    };
+    // SAFETY: two handles, which go to the kernel, a count, which of the
+    // controller's disks it is (its root port and route, which a driver
+    // started again finds it on), and a pointer to `said` with its length,
+    // which the kernel reads before this returns.
     if let Err(e) = unsafe {
         zx::call(
             nr::ECLIPSE_BLOCK_SERVE,
@@ -823,8 +855,8 @@ fn serve_ready_disk(
                 window as usize,
                 sectors as usize,
                 unit,
-                0,
-                0,
+                said_at,
+                said_len,
             ],
         )
     } {

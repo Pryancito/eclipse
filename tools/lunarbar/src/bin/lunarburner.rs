@@ -565,11 +565,17 @@ impl Burner {
         let mut jobs = Vec::new();
         let mut targets = Vec::new();
         for stick in self.marked_sticks() {
+            let head = match stick.label() {
+                // The same line the question showed, so that what is being
+                // written is named as what was agreed to.
+                l if l.is_empty() => stick.name.clone(),
+                l => format!("{l} ({})", stick.name),
+            };
             match open(stick) {
                 Ok(f) => {
                     targets.push((f, Sink { which: jobs.len(), tx: tx.clone() }));
                     jobs.push(Job {
-                        name: stick.name.clone(),
+                        name: head.clone(),
                         dev: stick.dev.clone(),
                         done: 0,
                         step: Step::Writing,
@@ -581,7 +587,7 @@ impl Burner {
                     // and the rest are still written: one bad stick of three
                     // is not a reason to write none.
                     jobs.push(Job {
-                        name: stick.name.clone(),
+                        name: head,
                         dev: stick.dev.clone(),
                         done: 0,
                         step: Step::Failed,
@@ -885,7 +891,17 @@ impl Burner {
         }
         let x = box_.0 + MARK + 12;
         let y1 = r.1 + 8;
-        let name = cv.text_bold(&s.name, x, y1, if on { ink().text } else { ink().muted });
+        // What the disk SAYS it is goes first, because `sdb` and `sdc` do
+        // not answer "which one is mine" and `SanDisk Ultra` does; its node
+        // stays underneath, because that is what gets written.
+        let label = s.label();
+        let head = if label.is_empty() { s.name.clone() } else { label };
+        let name = cv.text_bold(
+            &fit(&head, r.2 - (x - r.0) - 120),
+            x,
+            y1,
+            if on { ink().text } else { ink().muted },
+        );
         let size = usb::human_size(s.bytes());
         cv.text(&size, x + name + 16, y1, ink().muted);
         let dev = s.dev.display().to_string();
@@ -912,7 +928,7 @@ impl Burner {
         };
         let y1 = r.1 + 6;
         let x = r.0 + 8;
-        let nw = cv.text_bold(&j.name, x, y1, ink().text);
+        let nw = cv.text_bold(&fit(&j.name, r.2 / 2), x, y1, ink().text);
         cv.text(word, x + nw + 16, y1, col);
         let frac = j.frac(self.image_size);
         let pct = format!("{}%", (frac * 100.0).round() as u32);
@@ -946,7 +962,9 @@ impl Burner {
         cv.text_bold(self.lang.s(Key::burner_confirm), qx + PAD, y, ink().warn);
         y += GLYPH_H + 10;
         for s in &marked {
-            let t = format!("{}  {}  {}", s.name, s.dev.display(), usb::human_size(s.bytes()));
+            let label = s.label();
+            let head = if label.is_empty() { s.name.clone() } else { label };
+            let t = format!("{head}  {}  {}", s.dev.display(), usb::human_size(s.bytes()));
             cv.text(&fit(&t, qw - 2 * PAD), qx + PAD, y, ink().text);
             y += GLYPH_H + 8;
         }
@@ -1261,8 +1279,10 @@ fn sample() -> Burner {
                 dev: "/dev/sdb".into(),
                 sectors: 30_720_000,
                 mounted: vec!["/media/usb".into()],
+                maker: "SanDisk".into(),
+                model: "Ultra".into(),
             },
-            Stick { name: "sdc".into(), dev: "/dev/sdc".into(), sectors: 15_138_816, mounted: Vec::new() },
+            Stick { name: "sdc".into(), dev: "/dev/sdc".into(), sectors: 15_138_816, mounted: Vec::new(), ..Stick::default() },
         ],
         marked: vec![true, false],
         sel: 0,

@@ -787,6 +787,22 @@ pub fn disk_interface(config: &[u8]) -> Option<DiskIface> {
     cur.filter(|c| c.bulk_in.0 != 0 && c.bulk_out.0 != 0)
 }
 
+/// A text field of a SCSI INQUIRY, as a person reads it.
+///
+/// SCSI pads these to the right with SPACES and not with zeros, so dumping
+/// one as it comes leaves a column of holes; and a bad device puts control
+/// bytes in there, which wreck the line they are printed on. Same rule as
+/// the kernel's own `scsi_text` (`drivers/src/usb/xhci_hid.rs`), so the two
+/// paths spell one stick the same way.
+pub fn scsi_text(field: &[u8]) -> String {
+    field
+        .iter()
+        .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
+        .collect::<String>()
+        .trim()
+        .into()
+}
+
 /// A command block wrapper: `tag`, how much data, which way, and the SCSI
 /// command (LUN 0).
 pub fn cbw(tag: u32, len: u32, device_in: bool, cdb: &[u8]) -> [u8; CBW_LEN] {
@@ -2425,6 +2441,29 @@ impl Xhci {
             d.sectors = last + 1;
         }
         Ok(last + 1)
+    }
+
+    /// What disk `k` says it is: its maker and its model, from a SCSI
+    /// INQUIRY (SPC-4 §6.4), with the spaces SCSI pads them with taken off
+    /// and anything unprintable dropped.
+    ///
+    /// The kernel cannot ask: the device is this driver's. It asks once,
+    /// when the disk comes up, and hands the answer over with the disk
+    /// (`ECLIPSE_BLOCK_SERVE`), which is how
+    /// `/sys/block/<disk>/device/{vendor,model}` has anything to say about a
+    /// disk a process serves. A disk that will not answer is served all the
+    /// same: this is a name, not a part of driving it.
+    pub fn disk_name(&mut self, k: usize) -> Result<(String, String), String> {
+        let (buf, daddr) = self.disk_page(k)?;
+        // 36 bytes is the standard INQUIRY every device answers; the vendor
+        // is bytes 8..16 and the product 16..32.
+        let (status, n) = self.scsi(k, &[0x12, 0, 0, 0, 36, 0], true, daddr, 36)?;
+        if status != 0 || n < 32 {
+            return Err("INQUIRY failed".into());
+        }
+        // SAFETY: the device's page, which the command wrote.
+        let b = unsafe { std::slice::from_raw_parts(buf, n) };
+        Ok((scsi_text(&b[8..16]), scsi_text(&b[16..32])))
     }
 
     /// Disk `k` could not be brought up: it goes, and its device with it

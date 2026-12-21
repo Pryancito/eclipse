@@ -6877,6 +6877,10 @@ pub struct UsbDisk {
     /// Bloques del dispositivo y su tamano, tal cual los dio READ CAPACITY.
     dev_blocks: u64,
     dev_block_size: u32,
+    /// Lo que el INQUIRY dijo que es: `SanDisk` y `Ultra`, ya sin el relleno
+    /// de espacios de SCSI. Vacio si el aparato no lo dijo.
+    maker: alloc::string::String,
+    model: alloc::string::String,
 }
 
 impl UsbDisk {
@@ -6966,6 +6970,13 @@ impl UsbDisk {
 }
 
 impl BlockScheme for UsbDisk {
+    fn maker_model(&self) -> Option<(alloc::string::String, alloc::string::String)> {
+        if self.maker.is_empty() && self.model.is_empty() {
+            return None;
+        }
+        Some((self.maker.clone(), self.model.clone()))
+    }
+
     fn read_block(&self, block_id: usize, buf: &mut [u8]) -> DeviceResult {
         let r = self.read_uncounted(block_id, buf);
         self.io.note_read(&r, buf.len());
@@ -7057,7 +7068,18 @@ pub fn set_poll_instance(dev: Option<Arc<XhciUsbHid>>) {
 /// ciclo. Por eso las colas existen en vez de llamar a `hotplug` desde dentro
 /// de `msc_identify`.
 fn drain_disk_changes(dev: &Arc<XhciUsbHid>) {
-    let mut to_add: Vec<(u64, u64, u32, alloc::string::String)> = Vec::new();
+    /// Lo que hace falta para dar de alta un disco, fuera del cerrojo del
+    /// controlador: su id, su tamano, su nombre y lo que el INQUIRY dijo que
+    /// es, que es lo que lee quien va a borrarlo.
+    struct NewDisk {
+        id: u64,
+        dev_blocks: u64,
+        dev_block_size: u32,
+        name: alloc::string::String,
+        maker: alloc::string::String,
+        model: alloc::string::String,
+    }
+    let mut to_add: Vec<NewDisk> = Vec::new();
     let mut to_remove: Vec<Arc<UsbDisk>> = Vec::new();
     {
         let Some(mut g) = dev.inner.try_lock() else {
@@ -7077,7 +7099,14 @@ fn drain_disk_changes(dev: &Arc<XhciUsbHid>) {
                 continue;
             };
             let name = alloc::format!("usbdisk{}", id);
-            to_add.push((id, cap.last_lba.saturating_add(1), cap.block_size, name));
+            to_add.push(NewDisk {
+                id,
+                dev_blocks: cap.last_lba.saturating_add(1),
+                dev_block_size: cap.block_size,
+                name,
+                maker: scsi_text(&m.inquiry.vendor),
+                model: scsi_text(&m.inquiry.product),
+            });
         }
     }
 
@@ -7087,7 +7116,15 @@ fn drain_disk_changes(dev: &Arc<XhciUsbHid>) {
             info!("[xhci] disco {} dado de baja", name);
         }
     }
-    for (id, dev_blocks, dev_block_size, name) in to_add {
+    for NewDisk {
+        id,
+        dev_blocks,
+        dev_block_size,
+        name,
+        maker,
+        model,
+    } in to_add
+    {
         let disk = Arc::new(UsbDisk {
             io: crate::scheme::IoStats::new(),
             ctrl: Arc::downgrade(dev),
@@ -7095,6 +7132,8 @@ fn drain_disk_changes(dev: &Arc<XhciUsbHid>) {
             name: name.clone(),
             dev_blocks,
             dev_block_size,
+            maker,
+            model,
         });
         // Se guarda la MISMA `Arc` que se da de alta: la baja es por identidad,
         // asi que una copia equivalente no serviria para retirarla.

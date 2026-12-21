@@ -60,7 +60,12 @@ list_sticks() {
         sectors=$(cat "$at/size" 2>/dev/null) || continue
         case "$sectors" in '' | 0 | *[!0-9]*) continue ;; esac
         mib=$((sectors / 2048))
-        echo "/dev/$name $mib"
+        # Lo que el disco dice que es, que es lo unico que distingue un
+        # pendrive de otro: `sdb` y `sdc` no contestan "cual es el mio".
+        # Vacio en un disco que no lo dice o cuyo driver no lo pregunto.
+        vendor=$(cat "$at/device/vendor" 2>/dev/null || true)
+        model=$(cat "$at/device/model" 2>/dev/null || true)
+        echo "/dev/$name $mib $vendor $model"
     done
 }
 
@@ -74,12 +79,17 @@ fi
 
 echo "Pendrives enchufados:"
 i=0
-echo "$sticks" | while read -r dev mib; do
+echo "$sticks" | while read -r dev mib what; do
     i=$((i + 1))
     if [ "$mib" -ge 1024 ]; then
-        echo "  $i) $dev	$((mib / 1024)) GiB"
+        size="$((mib / 1024)) GiB"
     else
-        echo "  $i) $dev	$mib MiB"
+        size="$mib MiB"
+    fi
+    if [ -n "$what" ]; then
+        echo "  $i) $dev	$size	$what"
+    else
+        echo "  $i) $dev	$size"
     fi
 done
 
@@ -106,7 +116,9 @@ else
 fi
 
 # popsicle pregunta el ultimo "seguro?" y es el que borra el disco.
-echo "Se va a grabar '$image' en $target. Todo lo que haya en $target se pierde."
+what=$(echo "$sticks" | grep "^$target " | cut -d' ' -f3-)
+[ -n "$what" ] && what=" ($what)"
+echo "Se va a grabar '$image' en $target$what. Todo lo que haya en $target se pierde."
 "$WRITER" -u -c "$image" "$target"
 rc=$?
 
