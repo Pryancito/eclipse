@@ -247,3 +247,102 @@ fn a_lock_word_outside_the_address_space_is_skipped() {
         "the real word is untouched"
     );
 }
+
+/// The tid the word is compared against is the DYING THREAD's, not its
+/// process's. Every test above uses a process's first thread, whose tid is
+/// the pid -- that is how a thread-group leader is made -- so none of them
+/// can tell the two apart. A worker thread can: its lock must be released
+/// when IT dies, and a comparison against the pid would leave every lock a
+/// `pthread_create`d thread held marked as somebody else's and its waiters
+/// asleep for the life of the process.
+#[test]
+fn a_worker_thread_releases_its_own_locks_and_not_its_leaders() {
+    let owner = a_linux_process("robust-worker");
+    let leader = Thread::create_linux(&owner).unwrap();
+    let worker = Thread::create_linux(&owner).unwrap();
+    assert_ne!(
+        worker.id(),
+        leader.id(),
+        "the premise: a worker's tid is not the pid"
+    );
+
+    let base = Box::leak(Box::new([0usize; 16])).as_ptr() as usize;
+    unsafe { hold_one_robust_lock(&worker, base, base, worker.id() as u32) };
+    release_robust_locks_of(&worker);
+    assert_eq!(
+        lock_word(base),
+        FUTEX_WAITERS | FUTEX_OWNER_DIED,
+        "the worker's own lock was left for dead with its waiter on it"
+    );
+
+    // And the leader's lock is not the worker's to release.
+    let other = Box::leak(Box::new([0usize; 16])).as_ptr() as usize;
+    unsafe { hold_one_robust_lock(&worker, other, other, leader.id() as u32) };
+    release_robust_locks_of(&worker);
+    assert_eq!(
+        lock_word(other),
+        leader.id() as u32 | FUTEX_WAITERS,
+        "a word naming another thread as the owner is left alone"
+    );
+}
+
+/// A list head at an address that is not aligned for the width its length
+/// declared is not walked: the reads would be unaligned ones of the thread's
+/// own memory, and on a native list a four-byte-aligned head makes every
+/// word of the walk straddle two of the thread's.
+#[test]
+fn a_list_head_misaligned_for_its_width_is_not_walked() {
+    let owner = a_linux_process("robust-misaligned");
+    let dying = Thread::create_linux(&owner).unwrap();
+    let tid = dying.id() as u32;
+    let block = Box::leak(Box::new([0usize; 32])).as_ptr() as usize;
+    // Four past an eight-aligned block: an address a 32-bit list may have
+    // and a native one may not.
+    let base = block + 4;
+    assert_ne!(base % core::mem::size_of::<usize>(), 0);
+    // Written unaligned, because that is the only way this list exists: the
+    // walk is what must refuse to read it, and a test that wrote it through
+    // an aligned pointer could not lay it out at all.
+    unsafe {
+        let put = |off: usize, v: usize| ((base + off) as *mut usize).write_unaligned(v);
+        put(0, base + NODE);
+        put(8, FUTEX_OFFSET);
+        put(16, 0);
+        put(NODE, base);
+        ((base + WORD) as *mut u32).write_unaligned(tid | FUTEX_WAITERS);
+    }
+    dying.set_robust_list(base.into(), core::mem::size_of::<RobustList>());
+
+    release_robust_locks_of(&dying);
+    assert_eq!(
+        unsafe { ((base + WORD) as *const u32).read_unaligned() },
+        tid | FUTEX_WAITERS,
+        "the word is untouched: the head could not be read at that width"
+    );
+}
+
+/// `get_robust_list(2)` answers the head and the size of the structure it
+/// was registered with, which is what a debugger and `CRIU` read back. It
+/// used to answer a length of zero -- a length no `set_robust_list` accepts
+/// and which, handed back to one, says "no list at all".
+#[test]
+fn the_registered_list_reads_back_with_the_length_of_its_head() {
+    let owner = a_linux_process("robust-get");
+    let thread = Thread::create_linux(&owner).unwrap();
+    let block = Box::leak(Box::new([0usize; 8]));
+    let head = block.as_ptr() as usize;
+    thread.set_robust_list(head.into(), core::mem::size_of::<RobustList>());
+
+    let out = Box::leak(Box::new([0usize; 2]));
+    let (head_out, len_out) = (out.as_ptr() as usize, out.as_ptr() as usize + 8);
+    assert_eq!(
+        thread.get_robust_list(head_out.into(), len_out.into()),
+        Ok(0)
+    );
+    assert_eq!(out[0], head, "the head it registered");
+    assert_eq!(
+        out[1],
+        core::mem::size_of::<RobustList>(),
+        "and the size of the head, which is what `set_robust_list` takes"
+    );
+}
