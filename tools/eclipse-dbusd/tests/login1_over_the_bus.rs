@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use eclipse_dbusd::client::Client;
 use eclipse_dbusd::login1::{IFACE, NAME, PATH};
-use eclipse_dbusd::message::Arg;
+use eclipse_dbusd::message::{Arg, MSG_SIGNAL};
 
 /// A bus and a logind, torn down together.
 struct World {
@@ -356,4 +356,225 @@ fn getall_answers_the_manager_properties_with_their_own_types() {
     assert_eq!(get("PreparingForSleep"), Some(Arg::Bool(false)));
     assert_eq!(get("InhibitDelayMaxUSec"), Some(Arg::U64(5_000_000)));
     assert_eq!(get("CanSuspend"), Some(Arg::Str("na".into())));
+}
+
+/// The three `List…` methods and the lookups, end to end. A client asks
+/// `GetSessionByPID` for its own pid and then reads that object's
+/// properties; that is the whole sequence a session-aware program makes.
+#[test]
+fn a_client_finds_its_own_session_and_reads_it() {
+    let w = start("");
+    let mut c = connect(&w);
+
+    let path = match manager(&mut c, "GetSessionByPID", &[Arg::U32(std::process::id())]).first() {
+        Some(Arg::Path(p)) => p.clone(),
+        other => panic!("GetSessionByPID no devolvio una ruta: {other:?}"),
+    };
+    // The escaping matters: `.../session/1` is not an object, `_31` is.
+    assert_eq!(path, "/org/freedesktop/login1/session/_31");
+
+    let r = c
+        .call(
+            NAME,
+            &path,
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            &[Arg::Str("org.freedesktop.login1.Session".to_string())],
+        )
+        .expect("GetAll de la sesion");
+    let Some(Arg::DictSV(props)) = r.args().first().cloned() else {
+        panic!("GetAll de la sesion no devolvio a{{sv}}: {:?}", r.args());
+    };
+    let get = |k: &str| props.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    assert_eq!(get("Id"), Some(Arg::Str("1".into())));
+    assert_eq!(get("Active"), Some(Arg::Bool(true)));
+    assert_eq!(get("State"), Some(Arg::Str("active".into())));
+    assert_eq!(get("Class"), Some(Arg::Str("user".into())));
+    // `User` and `Seat` are references: a struct of a name and a PATH.
+    assert_eq!(
+        get("Seat"),
+        Some(Arg::Struct(vec![
+            Arg::Str("seat0".into()),
+            Arg::Path("/org/freedesktop/login1/seat/seat0".into()),
+        ]))
+    );
+
+    // And the three listings carry one row each, with their own types.
+    for (member, sig) in [
+        ("ListSessions", "(susso)"),
+        ("ListSeats", "(so)"),
+        ("ListUsers", "(uso)"),
+    ] {
+        match manager(&mut c, member, &[]).first() {
+            Some(Arg::Array(elem, items)) => {
+                assert_eq!(elem, sig, "{member}");
+                assert_eq!(items.len(), 1, "{member}");
+            }
+            other => panic!("{member}: {other:?}"),
+        }
+    }
+}
+
+/// A session, seat or user that does not exist is `NoSuchX`, not a generic
+/// failure and not the one that does exist: a caller asking about a session
+/// that ended has to be able to tell.
+#[test]
+fn asking_for_something_that_is_not_there_says_so() {
+    let w = start("");
+    let mut c = connect(&w);
+    for (member, arg, want) in [
+        ("GetSession", Arg::Str("7".into()), "NoSuchSession"),
+        ("GetUser", Arg::U32(1000), "NoSuchUser"),
+        ("GetSeat", Arg::Str("seat1".into()), "NoSuchSeat"),
+    ] {
+        let e = c.call(NAME, PATH, IFACE, member, &[arg]).expect_err(member);
+        assert!(e.contains(want), "{member}: {e}");
+    }
+    // A path under this service that names nothing is UnknownObject.
+    let e = c
+        .call(
+            NAME,
+            "/org/freedesktop/login1/session/_37",
+            "org.freedesktop.DBus.Properties",
+            "GetAll",
+            &[Arg::Str("org.freedesktop.login1.Session".to_string())],
+        )
+        .expect_err("una sesion inexistente contesto propiedades");
+    assert!(e.contains("UnknownObject"), "{e}");
+}
+
+/// `LockSession` is a pure signal: logind locks nothing itself, it tells
+/// whoever is listening to. A screen locker's whole contract is this signal
+/// on this object, so if it does not arrive the screen never locks.
+#[test]
+fn locking_the_session_reaches_a_listener_as_a_signal() {
+    let w = start("");
+    let mut listener = connect(&w);
+    listener
+        .call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "AddMatch",
+            &[Arg::Str(
+                "type='signal',interface='org.freedesktop.login1.Session'".to_string(),
+            )],
+        )
+        .expect("AddMatch");
+
+    let mut caller = connect(&w);
+    manager(&mut caller, "LockSession", &[Arg::Str("1".into())]);
+
+    let m = listener
+        .wait_for(|m| m.kind == MSG_SIGNAL && m.member.as_deref() == Some("Lock"))
+        .expect("no llego el Lock");
+    assert_eq!(
+        m.path.as_deref(),
+        Some("/org/freedesktop/login1/session/_31"),
+        "la señal no salio del objeto de la sesion"
+    );
+
+    // And locking a session that does not exist does NOT lock the one that
+    // does: it is an error, and no signal follows.
+    let e = caller
+        .call(NAME, PATH, IFACE, "LockSession", &[Arg::Str("7".into())])
+        .expect_err("LockSession de una sesion inexistente fue aceptado");
+    assert!(e.contains("NoSuchSession"), "{e}");
+}
+
+/// The tree can be walked, which is how `busctl tree`, `d-feet` and GLib's
+/// object manager find anything: the manager names its branches, each branch
+/// names its object, and that object answers.
+#[test]
+fn the_tree_walks_from_the_manager_to_every_object() {
+    let w = start("");
+    let mut c = connect(&w);
+    let introspect = |c: &mut Client, path: &str| -> String {
+        let r = c
+            .call(
+                NAME,
+                path,
+                "org.freedesktop.DBus.Introspectable",
+                "Introspect",
+                &[],
+            )
+            .unwrap_or_else(|e| panic!("Introspect {path}: {e}"));
+        match r.args().first() {
+            Some(Arg::Str(s)) => s.clone(),
+            other => panic!("Introspect {path}: {other:?}"),
+        }
+    };
+    let root = introspect(&mut c, PATH);
+    for (branch, leaf, iface) in [
+        ("seat", "seat0", "org.freedesktop.login1.Seat"),
+        ("session", "_31", "org.freedesktop.login1.Session"),
+        ("user", "_30", "org.freedesktop.login1.User"),
+    ] {
+        assert!(
+            root.contains(&format!("<node name=\"{branch}\"/>")),
+            "{root}"
+        );
+        let mid = introspect(&mut c, &format!("{PATH}/{branch}"));
+        assert!(mid.contains(&format!("<node name=\"{leaf}\"/>")), "{mid}");
+        let node = introspect(&mut c, &format!("{PATH}/{branch}/{leaf}"));
+        assert!(
+            node.contains(&format!("<interface name=\"{iface}\">")),
+            "{node}"
+        );
+    }
+}
+
+/// `SetIdleHint` is the one piece of session state nothing on the machine
+/// can be asked about, so it has to be REMEMBERED between calls: a hint that
+/// reset itself would have a screen saver start over every time it looked.
+#[test]
+fn the_idle_hint_is_remembered_between_calls() {
+    let w = start("");
+    let mut c = connect(&w);
+    let session = format!("{PATH}/session/_31");
+    let idle = |c: &mut Client| -> bool {
+        let r = c
+            .call(
+                NAME,
+                &session,
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                &[
+                    Arg::Str("org.freedesktop.login1.Session".to_string()),
+                    Arg::Str("IdleHint".to_string()),
+                ],
+            )
+            .expect("Get IdleHint");
+        match r.args().first() {
+            Some(Arg::Variant(v)) => matches!(**v, Arg::Bool(true)),
+            other => panic!("IdleHint: {other:?}"),
+        }
+    };
+    assert!(!idle(&mut c));
+    c.call(
+        NAME,
+        &session,
+        "org.freedesktop.login1.Session",
+        "SetIdleHint",
+        &[Arg::Bool(true)],
+    )
+    .expect("SetIdleHint");
+    assert!(idle(&mut c), "el hint no se recordo");
+    // And it reaches the seat and the user too, which read the same session.
+    let r = c
+        .call(
+            NAME,
+            &format!("{PATH}/seat/seat0"),
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            &[
+                Arg::Str("org.freedesktop.login1.Seat".to_string()),
+                Arg::Str("IdleHint".to_string()),
+            ],
+        )
+        .expect("Get IdleHint del asiento");
+    assert_eq!(
+        r.args().first(),
+        Some(&Arg::Variant(Box::new(Arg::Bool(true))))
+    );
 }

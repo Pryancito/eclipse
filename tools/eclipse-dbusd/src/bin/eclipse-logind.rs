@@ -25,7 +25,7 @@ use std::os::unix::io::RawFd;
 use std::time::Duration;
 
 use eclipse_dbusd::client::Client;
-use eclipse_dbusd::login1::{self, Call, Failure, Inhibitor};
+use eclipse_dbusd::login1::{self, Call, Failure, Inhibitor, Session, SessionAction, SessionType};
 use eclipse_dbusd::message::{Arg, Message, MSG_METHOD_CALL};
 
 /// How long one turn of the loop waits on the socket before looking at the
@@ -133,6 +133,9 @@ fn main() {
 
     let mut held: Vec<Held> = Vec::new();
     let mut backlog: Vec<Message> = Vec::new();
+    // The only piece of session state nothing on the machine can be asked
+    // about: whoever called `SetIdleHint` last said it.
+    let mut idle = false;
     loop {
         let msg = match backlog.pop() {
             Some(m) => Some(m),
@@ -147,10 +150,22 @@ fn main() {
         // BEFORE serving, not after: a caller that closed its descriptor and
         // then asked `BlockInhibited` would otherwise be told its own lock is
         // still held, because the sweep had not run since the close.
-        reap(&mut bus, &mut held, &states_path);
+        reap(&mut bus, &mut held);
         if let Some(msg) = msg {
             if msg.kind == MSG_METHOD_CALL {
-                serve(&mut bus, &msg, &mut held, &mut backlog, &states_path);
+                // The session is re-read for every call, and the idle hint
+                // is the one thing that does not come from the machine, so
+                // it is carried across.
+                let mut session = read_session(idle);
+                serve(
+                    &mut bus,
+                    &msg,
+                    &mut held,
+                    &mut backlog,
+                    &states_path,
+                    &mut session,
+                );
+                idle = session.idle;
             }
         }
     }
@@ -165,7 +180,7 @@ fn states(path: &str) -> String {
 
 /// Drop every lock whose holder has closed its end, and say so on the bus if
 /// that changed what is inhibited.
-fn reap(bus: &mut Client, held: &mut Vec<Held>, states_path: &str) {
+fn reap(bus: &mut Client, held: &mut Vec<Held>) {
     let before = snapshot(held);
     held.retain(|h| {
         if gone(h.fd) {
@@ -250,6 +265,7 @@ fn serve(
     held: &mut Vec<Held>,
     backlog: &mut Vec<Message>,
     states_path: &str,
+    session: &mut Session,
 ) {
     let call = login1::classify(
         msg.path.as_deref().unwrap_or(""),
@@ -261,15 +277,28 @@ fn serve(
     let mut reply = Message::method_return(msg);
     match call {
         Call::Ping => {}
-        Call::Introspect => reply.set_body(&[Arg::Str(login1::introspection())]),
+        Call::Introspect(object) => {
+            reply.set_body(&[Arg::Str(login1::introspection(&object, session))])
+        }
         Call::ListInhibitors => reply.set_body(&[login1::inhibitor_rows(&locks)]),
         Call::Can(what) => reply.set_body(&[Arg::Str(what.answer(&st).to_string())]),
-        Call::PropertiesGet => {
+        Call::ListSessions => reply.set_body(&[login1::session_rows(session)]),
+        Call::ListSeats => reply.set_body(&[login1::seat_rows(session)]),
+        Call::ListUsers => reply.set_body(&[login1::user_rows(session)]),
+        Call::Get(which) => match login1::lookup(&which, &msg.args(), session) {
+            Ok(path) => reply.set_body(&[path]),
+            Err(f) => reply = Message::error(msg, &f.name, &f.text),
+        },
+        Call::Session(action) => match act(bus, msg, action, session) {
+            Ok(()) => {}
+            Err(f) => reply = Message::error(msg, &f.name, &f.text),
+        },
+        Call::PropertiesGet(object) => {
             let name = match msg.args().get(1) {
                 Some(Arg::Str(s)) => s.clone(),
                 _ => String::new(),
             };
-            match login1::property(&name, &locks, &st) {
+            match login1::property(&object, &name, &locks, &st, session) {
                 Some(v) => reply.set_body(&[Arg::Variant(Box::new(v))]),
                 None => {
                     reply = Message::error(
@@ -280,9 +309,19 @@ fn serve(
                 }
             }
         }
-        Call::PropertiesGetAll => {
-            reply.set_body(&[Arg::DictSV(login1::properties(&locks, &st))]);
-        }
+        Call::PropertiesGetAll(object) => match login1::properties(&object, &locks, &st, session) {
+            Some(p) => reply.set_body(&[Arg::DictSV(p)]),
+            None => {
+                reply = Message::error(
+                    msg,
+                    "org.freedesktop.DBus.Error.UnknownObject",
+                    &format!(
+                        "No such object {}",
+                        msg.path.as_deref().unwrap_or("(sin ruta)")
+                    ),
+                );
+            }
+        },
         Call::Action(what) => {
             // Batch 3 wires these to `eclipse-init`'s own halt path. Until
             // then the honest answer is that it is not implemented: a silent
@@ -357,6 +396,97 @@ fn serve(
     if let Err(e) = bus.send(reply) {
         eprintln!("eclipse-logind: {e}");
     }
+}
+
+/// Do what was asked of the session, or say why not.
+///
+/// `Lock` and `Unlock` are the two that matter and they are PURE SIGNALS:
+/// logind does not lock anything itself, it tells whoever is listening to.
+/// On Eclipse that listener is whatever screen locker the session runs, and
+/// the contract is exactly this signal on this object.
+fn act(
+    bus: &mut Client,
+    msg: &Message,
+    action: SessionAction,
+    session: &mut Session,
+) -> Result<(), Failure> {
+    // Through the manager the session id is the first argument, and a call
+    // naming a session that does not exist has to fail rather than act on
+    // the one that does. Through the session object there is no argument and
+    // the path already said which session it is.
+    if let Some(Arg::Str(_)) = msg.args().first() {
+        login1::lookup(&login1::Lookup::Session, &msg.args(), session)?;
+    }
+    match action {
+        SessionAction::Lock | SessionAction::Unlock => {
+            let member = if action == SessionAction::Lock {
+                "Lock"
+            } else {
+                "Unlock"
+            };
+            let m = Message::signal(
+                &login1::session_path(&session.id),
+                login1::IFACE_SESSION,
+                member,
+            );
+            if let Err(e) = bus.send(m) {
+                eprintln!("eclipse-logind: {member}: {e}");
+            }
+            log(&format!("{member} de la sesion {}", session.id));
+            Ok(())
+        }
+        // Already the session in front, so this succeeds and changes
+        // nothing. An error here would have a caller believe the machine
+        // refused to switch to a session it is already showing.
+        SessionAction::Activate => Ok(()),
+        SessionAction::SetIdleHint => {
+            // Through the manager the bool is the SECOND argument (the id is
+            // first); on the session object it is the only one.
+            let args = msg.args();
+            let idle = args.iter().find_map(|a| match a {
+                Arg::Bool(b) => Some(*b),
+                _ => None,
+            });
+            match idle {
+                Some(b) => {
+                    session.idle = b;
+                    Ok(())
+                }
+                None => Err(Failure {
+                    name: "org.freedesktop.DBus.Error.InvalidArgs".to_string(),
+                    text: "SetIdleHint takes a boolean".to_string(),
+                }),
+            }
+        }
+        // Nothing here owns the session's processes: Eclipse has no login
+        // manager and `eclipse-init` is what started everything. Killing the
+        // session would mean killing the desktop, and saying so is better
+        // than a success that does nothing.
+        SessionAction::Terminate => Err(Failure {
+            name: "org.freedesktop.DBus.Error.NotSupported".to_string(),
+            text: "Eclipse has one session and nothing to hand it back to".to_string(),
+        }),
+    }
+}
+
+/// The session as it stands, read from the machine.
+///
+/// Read afresh rather than remembered, for the same reason as the sleep
+/// states: the compositor's socket appears SECONDS after this daemon starts
+/// (it waits for the GPU), so a session type decided at startup would say
+/// `tty` for the rest of the boot and a program that asked would never open
+/// a window.
+fn read_session(idle: bool) -> Session {
+    let vtnr = std::fs::read_to_string(login1::ACTIVE_TTY)
+        .map(|l| login1::parse_active_tty(&l))
+        .unwrap_or(0);
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/0".to_string());
+    let wayland = std::path::Path::new(&format!("{runtime}/wayland-0")).exists();
+    // The X server's socket, which is where `DISPLAY=:0` resolves to.
+    let x11 = std::path::Path::new("/tmp/.X11-unix/X0").exists();
+    let mut s = Session::console(SessionType::of(wayland, x11), vtnr);
+    s.idle = idle;
+    s
 }
 
 /// Validate an `Inhibit`, find out who is asking, and make the pipe.
