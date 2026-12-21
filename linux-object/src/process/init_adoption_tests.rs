@@ -132,6 +132,20 @@ fn init_reaps_what_nobody_else_will_and_hands_over_nothing_itself() {
             !thread.lock_linux().signals.contains(LinuxSignal::SIGSTOP),
             "the stop was left pending in init"
         );
+
+        // And neither is a DEATH pending for init: `SIGNAL_UNKILLABLE`
+        // keeps every `SIG_DFL` signal away from pid 1, so a
+        // `TASK_KILLABLE` wait of init's -- which is the wait every reap
+        // of an orphan goes through -- must not end as if init were
+        // about to die. For any other process the same pending SIGTERM
+        // is exactly that, so this is the one place the init half of
+        // `kills_when_pending` can be asked at all.
+        thread.lock_linux().queue_signal(LinuxSignal::SIGTERM, None);
+        assert!(
+            !fatal_signal_pending(&thread),
+            "a default-action death is not fatal to init"
+        );
+        thread.lock_linux().discard_signal(LinuxSignal::SIGTERM);
     }
 
     // 6. Clean up, and on the way out the last question: with init exited,

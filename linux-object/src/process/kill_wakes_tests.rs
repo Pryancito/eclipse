@@ -200,3 +200,22 @@ fn a_thread_with_no_linux_side_is_left_alone() {
     assert!(!proc_obj.signal().contains(Signal::SIGCHLD));
     assert!(!proc_obj.signal().contains(JOB_CONTINUE_SIGNAL));
 }
+
+/// The kill wakes the three waits a thread of a Linux process can be in, and
+/// they park on three DIFFERENT bits: the thread's [`SIGNAL_WAKE`], the
+/// process's `SIGCHLD` (a `waitpid` of a thread of the same process) and the
+/// process's continue bit (a thread parked in the job-control stop). The
+/// tests above measure the first and the third through a wait each; this one
+/// measures the second where it is written, because a `waitpid` of a SIBLING
+/// is woken by the child-event counter and by nothing else.
+#[test]
+fn a_kill_counts_a_child_event_for_the_waits_of_its_own_process() {
+    let (proc, threads) = a_process(49_511, 2);
+    let before = child_event::child_events_seen(&proc);
+    threads[0].kill();
+    assert!(
+        child_event::child_events_seen(&proc) > before,
+        "a thread that starts dying is an event its process's waits must see"
+    );
+    proc.exit(0);
+}
