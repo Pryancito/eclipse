@@ -7,6 +7,7 @@ pub mod klog;
 ))]
 pub mod pci;
 pub mod pci_drivers;
+pub mod usb4;
 
 pub fn phys_to_virt(paddr: PhysAddr) -> VirtAddr {
     unsafe { drivers_phys_to_virt(paddr) }
