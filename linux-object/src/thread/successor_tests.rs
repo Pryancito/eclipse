@@ -130,3 +130,27 @@ fn not_while_the_old_leader_is_still_there() {
         "a refusal moved the thread's state anyway"
     );
 }
+
+/// The one thread left has to be THIS one. A worker that was taken out of
+/// the list while the leader stayed -- an `execve` racing the worker's own
+/// exit -- leaves a process with exactly one thread that is somebody else,
+/// and a successor made there would be a second thread holding the pid
+/// while the leader still holds it: `tgkill(pid, pid)` reaches one of two,
+/// and taking either out by id takes out both.
+#[test]
+fn not_for_a_thread_the_process_no_longer_lists() {
+    let (proc, leader, worker) = leader_and_worker(48_105);
+    worker.terminate_abandoned();
+    assert_eq!(
+        proc.thread_ids(),
+        alloc::vec![leader.id()],
+        "the premise: one thread left, and it is not the caller"
+    );
+
+    assert_eq!(worker.successor_as_leader().err(), Some(ZxError::BAD_STATE));
+    assert_eq!(
+        proc.thread_ids(),
+        alloc::vec![leader.id()],
+        "no successor was made: the leader still holds the pid"
+    );
+}

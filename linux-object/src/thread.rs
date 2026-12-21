@@ -2033,15 +2033,23 @@ impl LinuxThread {
 }
 
 #[cfg(test)]
+mod child_fresh_tests;
+#[cfg(test)]
 mod deliverable_mirror_tests;
 #[cfg(test)]
 mod robust_exit_tests;
+#[cfg(test)]
+mod robust_width_tests;
 #[cfg(test)]
 mod successor_tests;
 #[cfg(test)]
 mod taken_siginfo_tests;
 #[cfg(test)]
 mod task_slot_tests;
+#[cfg(test)]
+mod thread_pid_ns_tests;
+#[cfg(test)]
+mod waiter_tests;
 
 #[cfg(test)]
 mod signal_delivery_tests {

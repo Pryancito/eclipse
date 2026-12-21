@@ -3582,6 +3582,8 @@ mod interp_tests;
 mod sched_validate_tests;
 
 #[cfg(test)]
+mod exit_release_tests;
+#[cfg(test)]
 mod pdeathsig_tests;
 
 #[cfg(test)]
