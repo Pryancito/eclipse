@@ -2472,3 +2472,86 @@ fn the_top_of_a_posix_mount_is_asked_for_again_when_the_server_would_not_say() {
     );
     assert_eq!(mount.asked(OP_STAT), 2, "and asked no more after that");
 }
+
+/// A read of a served file fetches WHOLE windows, and keeps only the pages
+/// the file has. Two facts about the fetch were unmeasured, and both are
+/// bytes a program reads:
+///
+/// - a window where SOME pages are already kept still has to fetch the
+///   rest. Asking whether they are ALL missing instead skips the fetch as
+///   soon as one page of the window is there, and the read comes back with
+///   zeros for the pages that were not;
+/// - a read that starts exactly AT the end of the file is `Ok(0)`, with
+///   nothing asked of the server. Past-the-end is the common case for a
+///   reader that loops until it reads nothing.
+#[test]
+fn a_partly_kept_window_still_fetches_the_pages_that_are_missing() {
+    use crate::fs::{File, FileLike, OpenFlags};
+    use async_std::task::block_on;
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let inode = mount.root().find("big.bin").unwrap();
+    let file = File::new(inode.clone(), OpenFlags::RDWR, String::from("/mnt/big.bin"));
+    let read = |at: usize, len: usize| {
+        let mut buf = vec![0u8; len];
+        let n = block_on(FileLike::read_at(&*file, at as u64, &mut buf)).unwrap();
+        buf.truncate(n);
+        buf
+    };
+
+    // One page of the first window, which fetches that window.
+    assert_eq!(read(0, 100), content(0, 100));
+    let asked = mount.asked(OP_READ);
+    // A page of the SECOND window, with the first still kept: the window
+    // this read needs is the one that has to be fetched.
+    let second = crate::fs::served::wire::DATA_AREA;
+    assert_eq!(
+        read(second + 10, 100),
+        content(second + 10, 100),
+        "the bytes of a window fetched after another one"
+    );
+    assert!(mount.asked(OP_READ) > asked, "and the server was asked");
+
+    // And the case that tells "are any of these pages missing?" from "are
+    // they all missing?": a write puts ONE page of a window that was never
+    // fetched into the cache. A read across that page and its neighbours
+    // has to fetch the rest of the window; skipping it because one page is
+    // there hands the reader zeros for the others.
+    let far = 2 * crate::fs::served::wire::DATA_AREA + 4096;
+    assert_eq!(FileLike::write_at(&*file, far as u64, &[7; 16]), Ok(16));
+    let back = read(far - 64, 128);
+    assert_eq!(
+        back[..64],
+        content(far - 64, 64)[..],
+        "the page before the written one came from the server"
+    );
+    assert_eq!(back[64..80], [7; 16]);
+    assert_eq!(
+        back[80..],
+        content(far + 16, 48)[..],
+        "and so did the bytes after it"
+    );
+}
+
+#[test]
+fn a_read_that_starts_at_the_end_of_the_file_asks_nothing() {
+    use crate::fs::{File, FileLike, OpenFlags};
+    use async_std::task::block_on;
+    let _registry = crate::fs::file::REGISTRY_TEST_LOCK.lock();
+    let mount = Mount::new();
+    let inode = mount.root().find("big.bin").unwrap();
+    let size = inode.metadata().unwrap().size;
+    let file = File::new(inode, OpenFlags::RDONLY, String::from("/mnt/big.bin"));
+    let mut buf = [0u8; 64];
+    assert_eq!(
+        block_on(FileLike::read_at(&*file, size as u64, &mut buf)),
+        Ok(0),
+        "at the end there is nothing to read"
+    );
+    assert_eq!(
+        block_on(FileLike::read_at(&*file, size as u64 + 4096, &mut buf)),
+        Ok(0),
+        "and past it neither"
+    );
+    assert_eq!(mount.asked(OP_READ), 0, "the server was not asked");
+}

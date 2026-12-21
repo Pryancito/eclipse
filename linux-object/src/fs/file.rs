@@ -2792,6 +2792,12 @@ mod readdir_unlink_tests;
 mod seek_tests;
 
 #[cfg(test)]
+mod access_tests;
+
+#[cfg(test)]
+mod cache_tests;
+
+#[cfg(test)]
 mod setfl_tests {
     //! `fcntl(F_SETFL)` used to hand its whole argument to `set_flags`, and
     //! `set_flags` took the bits it knew from it. What Linux's `setfl` does is
