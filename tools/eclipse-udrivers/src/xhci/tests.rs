@@ -110,8 +110,8 @@ fn a_configuration_says_its_disk() {
         disk_interface(&DISK_CONFIG),
         Some(DiskIface {
             number: 0,
-            bulk_in: (0x81, 512),
-            bulk_out: (0x02, 512),
+            bulk_in: (0x81, 512, Burst::of(0)),
+            bulk_out: (0x02, 512, Burst::of(0)),
         })
     );
     assert_eq!(hid_interfaces(&DISK_CONFIG).1, []);
@@ -307,7 +307,7 @@ pub(super) struct Fake {
     posted: usize,
 }
 
-const FAKE_OP: usize = 0x20;
+pub(super) const FAKE_OP: usize = 0x20;
 
 pub(super) fn fake(dma_len: usize) -> Fake {
     let mut regs = vec![0u64; 0x2000 / 8];
@@ -355,6 +355,7 @@ pub(super) fn fake(dma_len: usize) -> Fake {
         interrupts: false,
         listed: Vec::new(),
         listed_rev: 0,
+        warm: vec![0; 5],
         quarantined: Vec::new(),
     };
     Fake {
@@ -514,23 +515,23 @@ fn the_ring_stopped_event_is_no_answer_to_a_command() {
 #[test]
 fn a_device_that_went_and_came_back_is_driven_again() {
     use PortAction::*;
-    assert_eq!(port_action(true, false, true), Attach);
-    assert_eq!(port_action(false, true, true), Detach);
+    assert_eq!(port_action(true, false, true, false), Attach);
+    assert_eq!(port_action(false, true, true, false), Detach);
     // Still connected, but the connection changed since it was driven: its
     // slot is a dead one.
-    assert_eq!(port_action(true, true, true), Reattach);
+    assert_eq!(port_action(true, true, true, false), Reattach);
     // Only another change (a reset's, an enable's) on a driven port.
-    assert_eq!(port_action(true, true, false), Nothing);
-    assert_eq!(port_action(false, false, true), Nothing);
+    assert_eq!(port_action(true, true, false, false), Nothing);
+    assert_eq!(port_action(false, false, true, false), Nothing);
 }
 
 #[test]
 fn a_device_not_driven_is_tried_again_only_when_it_comes_again() {
     use PortAction::*;
     // The reset that trying it caused (PRC, no CSC): not again.
-    assert_eq!(port_action(true, false, false), Nothing);
+    assert_eq!(port_action(true, false, false, false), Nothing);
     // Plugged in again.
-    assert_eq!(port_action(true, false, true), Attach);
+    assert_eq!(port_action(true, false, true, false), Attach);
 }
 
 #[test]

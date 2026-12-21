@@ -426,7 +426,7 @@ fn service_once(shared: &'static Shared) -> bool {
     for (port, csc) in ports {
         let action = {
             let x = lock(&shared.xhci);
-            xhci::port_action(x.connected(port), x.attached(port), csc)
+            xhci::port_action(x.connected(port), x.attached(port), csc, x.port_dead(port))
         };
         if matches!(action, PortAction::Detach | PortAction::Reattach) {
             // Its tries start over: this is another device, or the same

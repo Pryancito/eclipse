@@ -951,15 +951,6 @@ pub fn one_per_endpoint(ifaces: Vec<HidIface>) -> (Vec<HidIface>, Vec<HidIface>)
     (driven, left)
 }
 
-/// A disk's interface in a configuration descriptor: bulk-only SCSI, with
-/// a bulk IN and a bulk OUT endpoint (address and largest packet each).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DiskIface {
-    pub number: u8,
-    pub bulk_in: (u8, u16),
-    pub bulk_out: (u8, u16),
-}
-
 /// The first interrupt IN endpoint of an interface of `class`: address,
 /// largest packet and `bInterval`.
 pub fn class_interrupt_in(config: &[u8], class: u8) -> Option<(u8, u16, u8, Burst)> {
@@ -1062,47 +1053,6 @@ pub fn changed_ports(bitmap: &[u8], ports: u8) -> Vec<u8> {
                 .is_some_and(|b| b >> (p % 8) & 1 != 0)
         })
         .collect()
-}
-
-/// The first disk interface of a configuration.
-pub fn disk_interface(config: &[u8]) -> Option<DiskIface> {
-    let mut cur: Option<DiskIface> = None;
-    let mut i = 0;
-    while i + 2 <= config.len() {
-        let len = config[i] as usize;
-        if len < 2 || i + len > config.len() {
-            break;
-        }
-        let d = &config[i..i + len];
-        match d[1] {
-            DESC_INTERFACE if len >= 9 => {
-                if let Some(c) = cur.filter(|c| c.bulk_in.0 != 0 && c.bulk_out.0 != 0) {
-                    return Some(c);
-                }
-                cur = (d[5] == CLASS_STORAGE && d[6] == STORAGE_SCSI && d[7] == STORAGE_BULK_ONLY)
-                    .then_some(DiskIface {
-                        number: d[2],
-                        bulk_in: (0, 0),
-                        bulk_out: (0, 0),
-                    });
-            }
-            DESC_ENDPOINT if len >= 7 => {
-                if let Some(c) = cur.as_mut() {
-                    let mps = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
-                    if d[3] & 3 == 2 {
-                        if d[2] & 0x80 != 0 && c.bulk_in.0 == 0 {
-                            c.bulk_in = (d[2], mps);
-                        } else if d[2] & 0x80 == 0 && c.bulk_out.0 == 0 {
-                            c.bulk_out = (d[2], mps);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += len;
-    }
-    cur.filter(|c| c.bulk_in.0 != 0 && c.bulk_out.0 != 0)
 }
 
 /// A text field of a SCSI INQUIRY, as a person reads it.
@@ -1343,8 +1293,18 @@ pub enum PortAction {
 }
 
 /// What to do about a root port that changed: whether a device is on it
-/// now (CCS), whether one is driven there, and whether its connection
-/// changed (CSC).
+/// now (CCS), whether one is driven there, whether its connection changed
+/// (CSC), and whether its link is in a state only a warm reset comes out
+/// of ([`Xhci::port_dead`]).
+///
+/// A dead link outranks everything else the port says. A device driven on
+/// one is let go of and taken again, because nothing on that port will
+/// report anything until its link is reset and taking it again is what
+/// resets it; and a port with a dead link is taken whatever CCS and CSC
+/// read, because both of them lie there: a cold attach reads no device at
+/// all, and a link that dies under a device raises no connection change.
+/// What keeps that from being a loop is the bound on the resets
+/// themselves, not this: see [`warm::WARM_TRIES`].
 ///
 /// A device that is not driven is attached only when it has just come
 /// (CSC): one that could not be driven (a webcam, a device that did not
@@ -1353,8 +1313,10 @@ pub enum PortAction {
 /// the port again, that went on for as long as the device was there,
 /// holding the controller in a loop that left the HIDs and the disks
 /// waiting on it.
-pub fn port_action(connected: bool, attached: bool, csc: bool) -> PortAction {
+pub fn port_action(connected: bool, attached: bool, csc: bool, dead: bool) -> PortAction {
     match (connected, attached) {
+        (_, true) if dead => PortAction::Reattach,
+        (_, false) if dead => PortAction::Attach,
         (true, false) if csc => PortAction::Attach,
         (false, true) => PortAction::Detach,
         (true, true) if csc => PortAction::Reattach,
@@ -1540,6 +1502,9 @@ pub struct Xhci {
     ctx: usize,
     ports: u8,
     usb3: Vec<bool>,
+    /// How many warm resets each root port has been given for the device
+    /// on it now: see [`warm::WARM_TRIES`].
+    warm: Vec<u8>,
     mem: Mem,
     dcbaa: *mut u64,
     cmd: Ring,
@@ -1763,6 +1728,7 @@ impl Xhci {
             ctx,
             ports,
             usb3,
+            warm: vec![0; ports as usize + 1],
             mem,
             dcbaa,
             cmd,
@@ -2171,11 +2137,14 @@ impl Xhci {
         if self.attached(port) {
             return Ok(Vec::new());
         }
+        // A USB 3 link that gave up training, before anything else: the
+        // port reads what it reads only once its link is back.
+        self.warm_reset(port)?;
         let sc = self.portsc(port);
-        if sc & PORT_CCS == 0 {
+        if sc & PORT_CCS == 0 || warm::dead(sc, self.is_usb3(port)) {
             return Ok(Vec::new());
         }
-        if !self.usb3.get(port as usize).copied().unwrap_or(false) {
+        if !self.is_usb3(port) {
             self.set_portsc(port, sc, PORT_PR);
             wait("reset the port", || self.portsc(port) & PORT_PRC != 0)?;
             // The device gets 10 ms to recover from its reset before it is
@@ -2486,12 +2455,12 @@ impl Xhci {
         // A disk's two bulk endpoints.
         let mut bulk = Vec::new();
         if let Some(f) = disk {
-            for ((addr, mps), kind) in [(f.bulk_in, 6u32), (f.bulk_out, 2u32)] {
+            for ((addr, mps, burst), device_in) in [(f.bulk_in, true), (f.bulk_out, false)] {
                 let dci = (addr & 0xf) * 2 + (addr >> 7);
                 let ring = self.ring_for(dev)?;
                 let deq = ring.dequeue();
                 let c = self.input(dev, dci as usize + 1);
-                self.set(c, 1, 3 << 1 | kind << 3 | (mps.max(8) as u32) << 16);
+                self.set(c, 1, bulk_context_word(device_in, mps, burst, speed));
                 self.set(c, 2, deq as u32);
                 self.set(c, 3, (deq >> 32) as u32);
                 self.set(c, 4, 4096);
@@ -3520,12 +3489,20 @@ impl Xhci {
         if !self.hub_debounced(dev, p, super_speed).map_err(Hub)? {
             return Ok(out);
         }
-        self.hub_request(dev, REQ_SET_FEATURE, HUB_PORT_RESET, p)
+        // Which reset: a SuperSpeed hub's port whose link gave up training
+        // refuses the hot one, and only the warm one resets the link.
+        let (status, _) = self.hub_port_status(dev, p).map_err(Hub)?;
+        let feature = hub_port_reset_feature(status, super_speed);
+        let warm = feature == warm::HUB_PORT_BH_RESET;
+        if warm {
+            println!("udrv-xhci: {path}: its link is Inactive; warm resetting it");
+        }
+        self.hub_request(dev, REQ_SET_FEATURE, feature, p)
             .map_err(Hub)?;
         let start = now_ns();
         let status = loop {
             let (status, change) = self.hub_port_status(dev, p).map_err(Hub)?;
-            if change & HUB_CHANGE_RESET != 0 {
+            if hub_reset_over(change, warm) {
                 for f in hub_change_features(change & !HUB_CHANGE_CONNECTION, super_speed) {
                     self.hub_request(dev, REQ_CLEAR_FEATURE, f, p)
                         .map_err(Hub)?;
@@ -3923,6 +3900,13 @@ fn queue_in(ep: &mut InEndpoint, buf: *mut u8, daddr: u64) {
     ep.pending.push((at, buf, daddr));
 }
 
+mod bulk;
+pub use bulk::{bulk_burst, bulk_context_word, disk_interface, DiskIface};
+
+mod warm;
+pub use warm::{dead, hub_link_state, hub_port_reset_feature, hub_reset_over};
+pub use warm::{link_state, warm_reset_needed, WARM_TRIES};
+
 #[cfg(test)]
 mod tests;
 
@@ -3935,3 +3919,9 @@ mod window_tests;
 /// of their own: `xhci.rs` is near the ceiling on lines.
 #[cfg(test)]
 mod periodic_tests;
+
+#[cfg(test)]
+mod warm_tests;
+
+#[cfg(test)]
+mod bulk_tests;
