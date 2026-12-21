@@ -1054,3 +1054,15 @@ fn only_the_alternate_setting_the_device_is_on_is_an_interface() {
     assert_eq!(ifaces.len(), 1, "only alt 0: {ifaces:?}");
     assert_eq!(ifaces[0].endpoint.0, 0x81);
 }
+
+#[test]
+fn a_reset_endpoint_the_controller_refused_leaves_it_halted() {
+    assert_eq!(reset_endpoint_took(CC_SUCCESS), Ok(true));
+    // Not halted after all: it runs on, nothing to requeue.
+    assert_eq!(reset_endpoint_took(CC_CONTEXT_STATE), Ok(false));
+    // Refused. Read as "reset done", this marked a halted endpoint
+    // healthy, and a halted endpoint raises no interrupt of its own, so
+    // nobody ever asked again: mute for good.
+    assert_eq!(reset_endpoint_took(CC_STALL), Err(CC_STALL));
+    assert_eq!(reset_endpoint_took(11), Err(11));
+}

@@ -668,6 +668,25 @@ pub fn endpoint_dci(addr: u8) -> u8 {
     (addr & 0xf) * 2 + 1
 }
 
+/// What a Reset Endpoint's completion code says: `Ok(true)` the endpoint
+/// was reset, `Ok(false)` it was not halted after all (Context State
+/// Error: a code that halts most endpoints did not halt this one), and
+/// `Err(cc)` the controller refused the command, so the endpoint is
+/// STILL halted.
+///
+/// That last case used to be read as "reset done": a halted endpoint was
+/// then marked healthy, and a halted endpoint transfers nothing, so no
+/// interrupt of its own ever comes to try it again. The device went mute
+/// for good with nothing said anywhere. Now it is an error, the endpoint
+/// keeps its `stalled` mark, and `stall_watch` asks again every 100 ms.
+pub fn reset_endpoint_took(cc: u32) -> Result<bool, u32> {
+    match cc {
+        CC_SUCCESS => Ok(true),
+        CC_CONTEXT_STATE => Ok(false),
+        refused => Err(refused),
+    }
+}
+
 /// The HID interfaces to drive, one per interrupt IN endpoint, and the
 /// ones left out because an earlier interface already drives their
 /// endpoint.
@@ -1702,13 +1721,21 @@ impl Xhci {
     ///
     /// `false` when the endpoint was not halted after all (Reset Endpoint
     /// answers Context State Error: a code that halts most endpoints did
-    /// not halt this one): it runs on, its TRBs where they were.
+    /// not halt this one): it runs on, its TRBs where they were. `Err`
+    /// when either command was refused, which leaves the endpoint halted:
+    /// see [`reset_endpoint_took`].
     fn unstall(&mut self, dev: usize, dci: u8) -> Result<bool, String> {
         let slot = self.devices[dev].slot;
         let at = (slot as u32) << 24 | (dci as u32) << 16;
         let (cc, _) = self.command("reset endpoint", [0, 0, 0, TRB_RESET_EP << 10 | at])?;
-        if cc == CC_CONTEXT_STATE {
-            return Ok(false);
+        match reset_endpoint_took(cc) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(cc) => {
+                return Err(format!(
+                    "reset endpoint: completion code {cc}; the endpoint is still halted"
+                ))
+            }
         }
         let deq = if dci == 1 {
             self.devices[dev].ep0.dequeue()
@@ -1718,7 +1745,7 @@ impl Xhci {
                 None => return Ok(true),
             }
         };
-        self.command(
+        let (cc, _) = self.command(
             "set dequeue",
             [
                 deq as u32,
@@ -1727,6 +1754,13 @@ impl Xhci {
                 TRB_SET_TR_DEQUEUE << 10 | at,
             ],
         )?;
+        if cc != CC_SUCCESS {
+            // Its ring is where it was, behind the TRB that halted it:
+            // what the driver queues now would never be reached.
+            return Err(format!(
+                "set dequeue: completion code {cc}; the endpoint is still halted"
+            ));
+        }
         Ok(true)
     }
 
