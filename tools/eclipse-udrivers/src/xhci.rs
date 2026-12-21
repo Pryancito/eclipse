@@ -618,7 +618,13 @@ pub fn hid_interfaces(config: &[u8]) -> (u8, Vec<HidIface>) {
         match d[1] {
             DESC_INTERFACE if len >= 9 => {
                 out.extend(cur.take().filter(|c| c.endpoint.0 != 0));
-                if d[5] == CLASS_HID {
+                // Only the alternate setting the device is on. This
+                // driver never sends SET_INTERFACE, so a device is on
+                // setting 0 and the endpoints of the others are not
+                // live; taken as interfaces of their own they are a
+                // second entry with the same number and, usually, the
+                // same endpoint address as the first.
+                if d[5] == CLASS_HID && d[3] == 0 {
                     cur = Some(HidIface {
                         number: d[2],
                         subclass: d[6],
@@ -651,6 +657,62 @@ pub fn hid_interfaces(config: &[u8]) -> (u8, Vec<HidIface>) {
     }
     out.extend(cur.take().filter(|c| c.endpoint.0 != 0));
     (value, out)
+}
+
+/// The number of an endpoint's context in a device, its Device Context
+/// Index: xHCI 1.2 §4.5.1, `(address & 0xf) * 2 + direction`, where an
+/// IN endpoint's direction is one. The controller has ONE context per
+/// endpoint, so two interfaces that name the same endpoint address are
+/// the same endpoint.
+pub fn endpoint_dci(addr: u8) -> u8 {
+    (addr & 0xf) * 2 + 1
+}
+
+/// What a Reset Endpoint's completion code says: `Ok(true)` the endpoint
+/// was reset, `Ok(false)` it was not halted after all (Context State
+/// Error: a code that halts most endpoints did not halt this one), and
+/// `Err(cc)` the controller refused the command, so the endpoint is
+/// STILL halted.
+///
+/// That last case used to be read as "reset done": a halted endpoint was
+/// then marked healthy, and a halted endpoint transfers nothing, so no
+/// interrupt of its own ever comes to try it again. The device went mute
+/// for good with nothing said anywhere. Now it is an error, the endpoint
+/// keeps its `stalled` mark, and `stall_watch` asks again every 100 ms.
+pub fn reset_endpoint_took(cc: u32) -> Result<bool, u32> {
+    match cc {
+        CC_SUCCESS => Ok(true),
+        CC_CONTEXT_STATE => Ok(false),
+        refused => Err(refused),
+    }
+}
+
+/// The HID interfaces to drive, one per interrupt IN endpoint, and the
+/// ones left out because an earlier interface already drives their
+/// endpoint.
+///
+/// A device may name one endpoint from two interfaces (a cheap keyboard
+/// whose second interface repeats the first's address). Configuring both
+/// wrote the endpoint's one context twice, so the controller ran the
+/// SECOND interface's ring while the first kept its own buffers; every
+/// transfer event then found the FIRST interface by `(slot, dci)`, failed
+/// to match the buffer it carried, and was dropped without requeueing it.
+/// After eight of those the endpoint had nothing queued and the device
+/// went mute for good -- fully enumerated, both nodes served, not one key.
+pub fn one_per_endpoint(ifaces: Vec<HidIface>) -> (Vec<HidIface>, Vec<HidIface>) {
+    let mut taken: Vec<u8> = Vec::new();
+    let mut driven = Vec::new();
+    let mut left = Vec::new();
+    for f in ifaces {
+        let dci = endpoint_dci(f.endpoint.0);
+        if taken.contains(&dci) {
+            left.push(f);
+        } else {
+            taken.push(dci);
+            driven.push(f);
+        }
+    }
+    (driven, left)
 }
 
 /// A disk's interface in a configuration descriptor: bulk-only SCSI, with
@@ -1659,13 +1721,21 @@ impl Xhci {
     ///
     /// `false` when the endpoint was not halted after all (Reset Endpoint
     /// answers Context State Error: a code that halts most endpoints did
-    /// not halt this one): it runs on, its TRBs where they were.
+    /// not halt this one): it runs on, its TRBs where they were. `Err`
+    /// when either command was refused, which leaves the endpoint halted:
+    /// see [`reset_endpoint_took`].
     fn unstall(&mut self, dev: usize, dci: u8) -> Result<bool, String> {
         let slot = self.devices[dev].slot;
         let at = (slot as u32) << 24 | (dci as u32) << 16;
         let (cc, _) = self.command("reset endpoint", [0, 0, 0, TRB_RESET_EP << 10 | at])?;
-        if cc == CC_CONTEXT_STATE {
-            return Ok(false);
+        match reset_endpoint_took(cc) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(cc) => {
+                return Err(format!(
+                    "reset endpoint: completion code {cc}; the endpoint is still halted"
+                ))
+            }
         }
         let deq = if dci == 1 {
             self.devices[dev].ep0.dequeue()
@@ -1675,7 +1745,7 @@ impl Xhci {
                 None => return Ok(true),
             }
         };
-        self.command(
+        let (cc, _) = self.command(
             "set dequeue",
             [
                 deq as u32,
@@ -1684,6 +1754,13 @@ impl Xhci {
                 TRB_SET_TR_DEQUEUE << 10 | at,
             ],
         )?;
+        if cc != CC_SUCCESS {
+            // Its ring is where it was, behind the TRB that halted it:
+            // what the driver queues now would never be reached.
+            return Err(format!(
+                "set dequeue: completion code {cc}; the endpoint is still halted"
+            ));
+        }
         Ok(true)
     }
 
@@ -1909,6 +1986,14 @@ impl Xhci {
             return self.hub_start(dev, &config, &name);
         }
         let (value, ifaces) = hid_interfaces(&config);
+        let (ifaces, shared_endpoint) = one_per_endpoint(ifaces);
+        for f in &shared_endpoint {
+            println!(
+                "udrv-xhci: \"{name}\" interface {}: its endpoint {:#04x} is already driven by \
+                 another interface of this device; its keys are not read",
+                f.number, f.endpoint.0
+            );
+        }
         let disk = disk_interface(&config);
         if ifaces.is_empty() && disk.is_none() {
             return Err(format!(
@@ -1998,7 +2083,11 @@ impl Xhci {
         let mut eps = Vec::new();
         for (f, _, boot_protocol) in &roles {
             let (addr, mps, b_interval) = f.endpoint;
-            let dci = (addr & 0xf) * 2 + 1;
+            let dci = endpoint_dci(addr);
+            println!(
+                "udrv-xhci: \"{name}\" interface {}: endpoint {addr:#04x} (dci {dci}),                  packets of {mps} bytes every {b_interval}",
+                f.number
+            );
             let ring = self.ring_for(dev)?;
             let deq = ring.dequeue();
             let c = self.input(dev, dci as usize + 1);
