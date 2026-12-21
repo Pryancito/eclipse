@@ -3394,6 +3394,16 @@ impl Xhci {
         self.hub_port(h, p)
     }
 
+    /// Hub `h`'s own changes cleared, when bit 0 of its bitmap says it has
+    /// any: see [`Xhci::hub_own_changes`]. One request to the hub, so that
+    /// the caller can take the controller for this and let it go again.
+    pub fn hub_own_look(&mut self, h: usize) -> Result<(), String> {
+        let Some(slot) = self.hubs.get(h).and_then(|h| h.as_ref()).map(|h| h.slot) else {
+            return Ok(());
+        };
+        self.hub_own_changes(slot)
+    }
+
     /// Port `p` of hub `h` may have changed: what is on it now is
     /// enumerated, what left it is forgotten.
     fn hub_port(&mut self, h: usize, p: u8) -> Result<Changes, PortError> {
@@ -3571,6 +3581,15 @@ impl Xhci {
     }
 
     /// Hub `h` said ports in `bitmap` changed: each one looked at again.
+    ///
+    /// This holds the controller for the whole walk, and one port of it is
+    /// a reset, a debounce and a whole enumeration: hundreds of
+    /// milliseconds, during which no key of any other device on the
+    /// controller gets out. The driver does not use it for that reason:
+    /// see [`Xhci::hub_ports`], [`changed_ports`], [`Xhci::hub_own_look`]
+    /// and [`Xhci::hub_port_look`], which are the same walk with the
+    /// controller taken for one port at a time.
+    #[cfg(test)]
     pub fn hub_changed(&mut self, h: usize, bitmap: &[u8]) -> Changes {
         let mut out = Changes::default();
         let Some((ports, slot)) = self

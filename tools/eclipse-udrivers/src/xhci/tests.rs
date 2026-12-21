@@ -392,7 +392,7 @@ impl Fake {
 impl Fake {
     /// A device on root port 1 in `slot`, its memory taken as enumeration
     /// takes it, and the DCBAA naming its output context.
-    fn device(&mut self, slot: u8) {
+    pub(super) fn device(&mut self, slot: u8) {
         let ep0 = Ring::new(&mut self.x.mem, RING_LEN).unwrap();
         let buf = self.x.mem.take(4096, 4096).unwrap();
         let input_ctx = self.x.mem.take(33 * 32, 64).unwrap();
@@ -424,7 +424,7 @@ impl Fake {
     }
 
     /// A disk of device `slot`, as enumeration leaves it: its index.
-    fn disk(&mut self, slot: u8) -> usize {
+    pub(super) fn disk(&mut self, slot: u8) -> usize {
         let bulk_in = BulkEndpoint {
             dci: 3,
             ring: Ring::new(&mut self.x.mem, RING_LEN).unwrap(),
@@ -672,7 +672,7 @@ impl Fake {
 
     /// A hub of device `slot` (made with [`Fake::device`]) with `ports`
     /// ports, as `hub_start` leaves one.
-    fn hub(&mut self, slot: u8, ports: u8) -> usize {
+    pub(super) fn hub(&mut self, slot: u8, ports: u8) -> usize {
         let d = self.x.device(slot).unwrap();
         let ep = InEndpoint {
             dci: 3,

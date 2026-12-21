@@ -35,7 +35,7 @@ use udrivers::fifo::Fifo;
 use udrivers::served::Node;
 use udrivers::status;
 use udrivers::usbhid;
-use udrivers::xhci::{self, PortAction, Role, Xhci};
+use udrivers::xhci::{self, PortAction, PortError, Role, Xhci};
 use udrivers::zx::{self, nr, Handle, Status};
 
 const NAME: &str = "udrv-xhci";
@@ -334,6 +334,7 @@ fn service(shared: &'static Shared) -> bool {
     let pending;
     let stalled;
     let ports;
+    let hubs;
     let mut gone_any = false;
     // The nodes of HIDs that went, whose keys still down go up.
     let mut quiet: Vec<&'static Served> = Vec::new();
@@ -350,12 +351,47 @@ fn service(shared: &'static Shared) -> bool {
             };
             frames.push((hid, events));
         }
-        for (hub, bitmap) in found.hubs {
-            let changes = x.hub_changed(hub, &bitmap);
-            // A disk behind it may have gone: its thread looks.
-            gone_any = true;
-            for hid in changes.added {
-                describe(shared, &x, hid, &mut added);
+        hubs = found.hubs;
+        ports = found.ports;
+    }
+    // Outside the controller's lock, like the root ports below: a port of
+    // a hub that changed is reset, debounced and enumerated whole, which
+    // is hundreds of milliseconds, and a hub with several ports changing
+    // at once is several of those one after another. The controller is
+    // taken for the hub's own status, then for each port, and let go
+    // between them, so a keyboard already on it keeps handing its keys out
+    // and a disk's thread is not left waiting through the lot.
+    for (hub, bitmap) in hubs {
+        // A disk behind it may have gone: its thread looks.
+        gone_any = true;
+        if bitmap.first().is_some_and(|b| b & 1 != 0) {
+            if let Err(e) = lock(&shared.xhci).hub_own_look(hub) {
+                println!("{NAME}: hub: {e}");
+            }
+        }
+        // The ports it named, in the order it named them. A hub that went
+        // while this ran has none, and `hub_port_look` says the same of a
+        // port of a hub that is no longer there.
+        let ports = lock(&shared.xhci).hub_ports(hub);
+        for p in xhci::changed_ports(&bitmap, ports) {
+            let changes = match lock(&shared.xhci).hub_port_look(hub, p) {
+                Ok(c) => c,
+                Err(PortError::Hub(e)) => {
+                    // The hub itself: the rest of its ports are not worth
+                    // looking at.
+                    println!("{NAME}: hub port {p}: {e}");
+                    break;
+                }
+                Err(PortError::Port(e)) => {
+                    println!("{NAME}: hub port {p}: {e}");
+                    continue;
+                }
+            };
+            {
+                let x = lock(&shared.xhci);
+                for hid in changes.added {
+                    describe(shared, &x, hid, &mut added);
+                }
             }
             let mut served = lock(&shared.served);
             for hid in changes.gone {
@@ -368,12 +404,10 @@ fn service(shared: &'static Shared) -> bool {
                 }
             }
         }
-        ports = found.ports;
     }
-    // Outside the controller's lock: a port that changed is waited on
-    // until its connection settles, and that wait is a tenth of a second
-    // at least. Holding the controller through it is holding every key of
-    // every other device on it.
+    // The root ports, the same way: a port that changed is waited on until
+    // its connection settles, and that wait is a tenth of a second at
+    // least.
     for (port, csc) in ports {
         let action = {
             let x = lock(&shared.xhci);
@@ -730,8 +764,80 @@ fn serve_disk(
         // erasing it. A disk that will not answer an INQUIRY is served all
         // the same: this is a name, not a part of driving it.
         let what = ask_name(shared, k).unwrap_or_default();
-        serve_ready_disk(shared, k, name, sectors, &port, unit, iface, what);
+        // Publishing it to the kernel wants memory for its window and a
+        // FIFO, and either can be had a moment later: a disk that is up and
+        // answering is not thrown away over that, because getting it back
+        // would mean pulling the stick out and plugging it in again.
+        for left in (0..PUBLISH_TRIES).rev() {
+            match serve_ready_disk(shared, k, &name, sectors, &port, unit, iface, &what) {
+                // It served until it went, which is the ordinary end.
+                Ok(()) => return,
+                Err(ref why) if try_again(left, why) => {
+                    println!(
+                        "{NAME}: disk on port {port} \"{name}\": {}; trying again in {} ms ({left} left)",
+                        why.why(),
+                        PUBLISH_WAIT.as_millis()
+                    );
+                    // Without the controller: it is a keyboard's as much
+                    // as this disk's.
+                    std::thread::sleep(PUBLISH_WAIT);
+                    if lock(&shared.xhci).disks.get(k).is_none_or(|d| d.is_none()) {
+                        println!("{NAME}: disk on port {port} \"{name}\": it is gone");
+                        return;
+                    }
+                }
+                Err(why) => {
+                    println!(
+                        "{NAME}: disk on port {port} \"{name}\": {}; it is given up on",
+                        why.why()
+                    );
+                    // It goes, and its memory stays the controller's where
+                    // its slot was never disabled.
+                    lock(&shared.xhci).disk_failed(k);
+                    return;
+                }
+            }
+        }
     });
+}
+
+/// How many times a disk's publishing is tried, and how long between
+/// tries: see [`serve_disk`].
+const PUBLISH_TRIES: u32 = 5;
+const PUBLISH_WAIT: Duration = Duration::from_millis(500);
+
+/// Why a disk that is up and answering could not be published to the
+/// kernel.
+enum Unpublished {
+    /// Worth trying again: no memory for its window, no FIFO, or a kernel
+    /// that had none to give either. The disk is still there and still
+    /// answering.
+    Again(String),
+    /// Not worth trying again: the kernel refused the disk itself.
+    Final(String),
+}
+
+impl Unpublished {
+    fn why(&self) -> &str {
+        match self {
+            Unpublished::Again(w) | Unpublished::Final(w) => w,
+        }
+    }
+}
+
+/// Whether a disk whose publishing failed is tried again: there are tries
+/// left, and what failed is something that a moment later may not fail.
+fn try_again(left: u32, why: &Unpublished) -> bool {
+    left > 0 && matches!(why, Unpublished::Again(_))
+}
+
+/// Whether a status the kernel answered is one that a moment later may not
+/// be: it ran out of something, or it asked to be asked again.
+fn worth_another_go(e: Status) -> bool {
+    matches!(
+        e,
+        Status::NO_MEMORY | Status::NO_RESOURCES | Status::SHOULD_WAIT | Status::TIMED_OUT
+    )
 }
 
 /// Disk `k`'s maker and model, or nothing when it does not say. Taken and
@@ -791,29 +897,33 @@ fn bring_up(shared: &'static Shared, k: usize) -> Result<u64, String> {
     size
 }
 
-/// Serve disk `k`, ready, of `sectors` sectors.
+/// Serve disk `k`, ready, of `sectors` sectors, until it goes.
+///
+/// Every handle and every page taken on the way is given back on every
+/// path out, and nothing is left half published: a disk that could not be
+/// published is one the caller may try again, and one it gives up on is
+/// retired with `disk_failed`. Before this, a failure here just logged and
+/// returned, and the disk stayed in the controller with no one left to
+/// publish it: enumerated, driven, and invisible to the kernel until the
+/// stick was pulled out.
+#[allow(clippy::too_many_arguments)]
 fn serve_ready_disk(
     shared: &'static Shared,
     k: usize,
-    name: String,
+    name: &str,
     sectors: u64,
     port: &str,
     unit: usize,
     iface: u8,
-    what: (String, String),
-) {
-    let dma = match new_dma(
+    what: &(String, String),
+) -> Result<(), Unpublished> {
+    let dma = new_dma(
         shared.dma32,
         shared.bti,
         blk::DATA_MAX,
         Some((0, blk::DATA_MAX)),
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            println!("{NAME}: disk on port {port}: {e}");
-            return;
-        }
-    };
+    )
+    .map_err(Unpublished::Again)?;
     let window = dma.window.expect("asked for above");
     // The window's memory back to the kernel: the controller's pin on it
     // and this process's mapping. Only once nothing can be moving data in
@@ -841,10 +951,13 @@ fn serve_ready_disk(
     let (fifo, kernels) = match Fifo::<Msg>::create(blk::FIFO_DEPTH) {
         Ok(f) => f,
         Err(e) => {
-            println!("{NAME}: disk on port {port}: fifo_create: {e}");
             zx::close(window);
             release();
-            return;
+            let why = format!("fifo_create: {e}");
+            return Err(match worth_another_go(e) {
+                true => Unpublished::Again(why),
+                false => Unpublished::Final(why),
+            });
         }
     };
     // `maker\0model`, which the kernel copies in and keeps for
@@ -873,12 +986,16 @@ fn serve_ready_disk(
             ],
         )
     } {
-        println!("{NAME}: disk on port {port}: block_serve: {e}");
         // The kernel refused the call, so it took neither handle.
         zx::close(window);
         zx::close(kernels);
+        drop(fifo);
         release();
-        return;
+        let why = format!("block_serve: {e}");
+        return Err(match worth_another_go(e) {
+            true => Unpublished::Again(why),
+            false => Unpublished::Final(why),
+        });
     }
     let place = format!("xhci@{}-{port}.{iface}", shared.index);
     status::publish(
@@ -888,7 +1005,7 @@ fn serve_ready_disk(
             ("device", &place),
             ("serves", "kernel"),
             ("sectors", &sectors.to_string()),
-            ("name", &name),
+            ("name", name),
         ],
     );
     println!("{NAME}: {place} \"{name}\" is a disk of {sectors} sectors");
@@ -914,6 +1031,7 @@ fn serve_ready_disk(
     // mapping go, or every plug of a disk kept 1 MiB.
     drop(fifo);
     release();
+    Ok(())
 }
 
 /// The threads serving disks, to wake with [`KICK`] when a disk may have
@@ -1253,5 +1371,47 @@ mod tests {
         });
         assert!(!gone);
         assert_eq!(done, [false, true]);
+    }
+
+    #[test]
+    fn a_kernel_that_ran_out_of_something_is_asked_again_and_a_refusal_is_not() {
+        // The disk is up and answering: what failed is this side of it.
+        for e in [
+            Status::NO_MEMORY,
+            Status::NO_RESOURCES,
+            Status::SHOULD_WAIT,
+            Status::TIMED_OUT,
+        ] {
+            assert!(worth_another_go(e), "{e}");
+        }
+        // The kernel refused the disk itself: trying again gets the same
+        // answer, and the stick is not served by waiting.
+        for e in [
+            Status::INVALID_ARGS,
+            Status::ALREADY_EXISTS,
+            Status::NOT_SUPPORTED,
+            Status::ACCESS_DENIED,
+            Status::NOT_FOUND,
+        ] {
+            assert!(!worth_another_go(e), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_disk_is_tried_again_while_there_are_tries_left_and_the_failure_may_pass() {
+        let again = || Unpublished::Again("no memory for its window".into());
+        let refused = || Unpublished::Final("block_serve: INVALID_ARGS".into());
+        // Losing a disk that is up and answering over a moment's worth of
+        // memory means pulling the stick out and plugging it in again to
+        // get it back, so the first try is not the only one.
+        assert!(try_again(PUBLISH_TRIES - 1, &again()), "more than one try");
+        assert!(try_again(1, &again()));
+        assert!(!try_again(0, &again()), "and the last try is the last");
+        // The kernel refusing the disk itself is not tried again, whatever
+        // is left: the answer would be the same and the thread would sit
+        // there for it.
+        for left in 0..=PUBLISH_TRIES {
+            assert!(!try_again(left, &refused()), "{left}");
+        }
     }
 }

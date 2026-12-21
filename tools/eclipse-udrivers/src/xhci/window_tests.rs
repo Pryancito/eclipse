@@ -211,3 +211,54 @@ fn a_slot_this_driver_keeps_no_room_for_is_refused() {
             .unwrap_err();
     assert!(!why.contains("room for"), "{why}");
 }
+
+#[test]
+fn the_hub_walk_without_the_lock_asks_the_same_hub_for_the_same_ports() {
+    // The driver no longer calls `hub_changed`, which holds the controller
+    // through the whole walk: it asks the hub how many ports it has, works
+    // out which of them changed, and takes the controller for one port at
+    // a time. `hub_changed` worked the same two things out from the same
+    // hub, so what must hold is that `hub_ports` answers exactly the count
+    // it read, for every hub and for one that is not there.
+    for ports in [0u8, 1, 4, 8, ROUTE_PORTS] {
+        let mut f = fake(256 * 1024);
+        f.device(2);
+        let h = f.hub(2, ports);
+        assert_eq!(f.x.hub_ports(h), ports);
+        assert_eq!(f.x.hub_ports(h + 1), 0, "a hub that is not there");
+    }
+    // And the ports walked are the ones the hub named, in the order it
+    // named them, with bit 0 (the hub itself) never among them.
+    for bitmap in [
+        vec![0b0000_0110],
+        vec![0b0000_0001],
+        vec![0b1010_1011],
+        vec![0xff],
+        vec![0, 0b0000_0011],
+        vec![0xff, 0xff],
+        vec![],
+    ] {
+        for ports in [0u8, 1, 4, 8, ROUTE_PORTS] {
+            let walked = changed_ports(&bitmap, ports);
+            assert!(!walked.contains(&0), "{bitmap:?}: bit 0 is the hub");
+            assert!(walked.iter().all(|&p| p >= 1 && p <= ports));
+            assert!(
+                walked.windows(2).all(|w| w[0] < w[1]),
+                "{bitmap:?}: in the order the hub named them"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_hub_that_is_not_there_has_no_own_changes_to_clear() {
+    let mut f = fake(256 * 1024);
+    f.device(2);
+    let h = f.hub(2, 4);
+    let at = f.next_command();
+    // One that was never there, and one whose device is gone.
+    assert_eq!(f.x.hub_own_look(h + 1), Ok(()));
+    f.x.hubs[h] = None;
+    assert_eq!(f.x.hub_own_look(h), Ok(()));
+    assert_eq!(f.next_command(), at, "no request went out");
+}
