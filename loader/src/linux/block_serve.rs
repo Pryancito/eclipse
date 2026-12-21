@@ -1074,6 +1074,12 @@ pub(super) struct ServedDisk {
     /// `/sys/block/<disk>/device/{vendor,model}`. The kernel never asked the
     /// device: the driver that holds it did, and said so when it served it.
     maker_model: lock::Mutex<Option<(String, String)>>,
+    /// The disk itself is gone, not just its driver: no later driver takes
+    /// this node over, because there is nothing behind it to take over.
+    /// Written and read under `driven`, so that a driver cannot sit down in
+    /// the moment between the decision to retire the disk and the node
+    /// going away.
+    retired: AtomicBool,
 }
 
 impl ServedDisk {
@@ -1092,6 +1098,7 @@ impl ServedDisk {
             stats: IoStats::new(),
             held_told: AtomicBool::new(false),
             maker_model: lock::Mutex::new(maker_model),
+            retired: AtomicBool::new(false),
         };
         (disk, turn)
     }
@@ -1112,10 +1119,16 @@ impl ServedDisk {
     /// The next driver's link takes over. Its turn, or why not: the disk
     /// has a driver, or this is another disk.
     fn drive(&self, link: Arc<Link>) -> ZxResult<usize> {
+        let mut driven = self.driven.lock();
+        // Its node is on its way off the kernel's list: whoever comes now
+        // comes for the disk plugged in after it, which is a disk of its
+        // own.
+        if self.retired.load(Ordering::Acquire) {
+            return Err(ZxError::BAD_STATE);
+        }
         if link.sectors != self.sectors {
             return Err(ZxError::INVALID_ARGS);
         }
-        let mut driven = self.driven.lock();
         // Its end of the FIFO may have closed a moment ago, with nothing
         // on this side having looked yet.
         driven.link.pump();
@@ -1140,11 +1153,40 @@ impl ServedDisk {
 
     /// Nobody took the disk since the driver of turn `turn` went: stop
     /// making requests wait.
-    fn give_up(&self, turn: usize) {
+    ///
+    /// `disk_went` says that what ended is the disk and not its driver, and
+    /// then the disk is retired too: there is nothing behind the node, so no
+    /// later driver can take it over. With `false` the node stays, which is
+    /// what a driver that died and is being restarted finds when it comes
+    /// back, late or not.
+    ///
+    /// Whether this call is the one that retired it, which is what says who
+    /// takes the node off the kernel's list (see [`forget`]).
+    fn give_up(&self, turn: usize, disk_went: bool) -> bool {
         let driven = self.driven.lock();
-        if driven.seat.empty_since(turn) {
-            self.gone.store(true, Ordering::Release);
+        if !driven.seat.empty_since(turn) {
+            return false;
         }
+        self.gone.store(true, Ordering::Release);
+        disk_went && !self.retired.swap(true, Ordering::AcqRel)
+    }
+
+    /// Retire the disk if no driver holds it, for a disk that is in the way
+    /// of another: a different disk plugged into the same place.
+    ///
+    /// Whether this call retired it. A disk with a live driver is not
+    /// retired: two drivers of one place at once is a mistake of theirs,
+    /// and the one already serving keeps it.
+    fn retire_if_idle(&self) -> bool {
+        let driven = self.driven.lock();
+        // Its end of the FIFO may have closed a moment ago, with nothing on
+        // this side having looked yet.
+        driven.link.pump();
+        if !driven.link.is_dead() {
+            return false;
+        }
+        self.gone.store(true, Ordering::Release);
+        !self.retired.swap(true, Ordering::AcqRel)
     }
 
     /// The link that took over from `old`, if one has; `Err` when none
@@ -1417,6 +1459,62 @@ const DISK_KINDS: [(&str, &str); 4] = [
     (kernel_hal::drivers::user::XHCI, "usbdisk-served"),
 ];
 
+/// Take a retired disk off the kernel: its node goes, and the place it held
+/// is free for the next disk plugged into it.
+///
+/// Only whoever retired the disk comes here (the one call of
+/// [`ServedDisk::give_up`] or [`ServedDisk::retire_if_idle`] that returned
+/// `true`), so a node is taken away once.
+///
+/// Nothing did this before, and a pendrive pulled out stayed in
+/// `/sys/block` and `/dev` for as long as the machine was up: whoever
+/// listed the disks (`lsblk`, a window that grabs images to sticks) was
+/// shown one that is not there, and the place stayed taken, so the next
+/// stick in that port could not be served at all unless it happened to
+/// measure the same.
+fn forget(key: Option<ReservedPlace>, disk: &Arc<ServedDisk>) {
+    if let Some(key) = key {
+        let mut disks = DISKS.lock();
+        if let Some(at) = disks
+            .iter()
+            .position(|(k, d)| *k == key && Arc::ptr_eq(d, disk))
+        {
+            disks.remove(at);
+        }
+    }
+    if kernel_hal::drivers::hotplug::remove(&Device::Block(disk.clone())) {
+        warn!("served disk: it is gone; its node goes with it");
+    }
+}
+
+/// `disk` takes the place `key`, and any retired disk of that place leaves
+/// it.
+///
+/// Whoever retires a disk takes it off the list itself ([`forget`]), but it
+/// is on its way there and the stick for the place may already be plugged
+/// in: a stale entry left in front of this one would hide it from the next
+/// driver, because a place is looked up by its key and nothing else.
+fn take_place(key: ReservedPlace, disk: &Arc<ServedDisk>) {
+    let mut disks = DISKS.lock();
+    disks.retain(|(k, d)| *k != key || !d.retired.load(Ordering::Acquire));
+    disks.push((key, disk.clone()));
+}
+
+/// How long a disk whose FIFO just closed waits for another driver, given
+/// whether what ended is the disk itself (its driver is still running).
+///
+/// A driver that is still there did not die: what closed is the disk, which
+/// on a USB controller is a stick pulled out of it. Waiting
+/// [`DRIVER_GRACE`] for a driver that is already running only keeps a node
+/// nobody can read around for ten seconds longer.
+fn grace_for(disk_went: bool) -> Duration {
+    if disk_went {
+        Duration::ZERO
+    } else {
+        DRIVER_GRACE
+    }
+}
+
 /// `maker\0model` as the driver wrote it, or `None` when it said nothing.
 ///
 /// Read with [`UserInPtr`](kernel_hal::user::UserInPtr) and never
@@ -1473,6 +1571,10 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let _ = proc.remove_handle(args[1] as u32);
     let (fifo, window) = (fifo?, window?);
     let link = Arc::new(Link::new(fifo.clone(), window, args[2] as u64)?);
+    // Who serves it, to tell a disk pulled out from a driver that died: the
+    // first leaves the driver running, and then nothing is coming back for
+    // this disk.
+    let server = Arc::downgrade(proc);
     let pid = proc.id() as usize;
     link.killed_with(Box::new(move || {
         if let Err(e) = linux_object::process::kill_hung(pid, "served disk") {
@@ -1498,9 +1600,26 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
             .find(|(k, _)| *k == key)
             .map(|(_, d)| d.clone())
     });
+    // A disk that is known at this place but is not this disk -- another
+    // stick in the same port, of another size -- gives the place up, if
+    // nothing is driving it any more: what is plugged in now is a disk of
+    // its own, with its own node. Before this it was an `INVALID_ARGS` and
+    // the stick was simply not served.
+    let known = match known {
+        Some(disk) => match disk.drive(link.clone()) {
+            Ok(turn) => Some((disk, turn)),
+            // Its node is already on its way out: this is the next disk.
+            Err(ZxError::BAD_STATE) => None,
+            Err(ZxError::INVALID_ARGS) if disk.retire_if_idle() => {
+                forget(device, &disk);
+                None
+            }
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
     let (disk, turn) = match known {
-        Some(disk) => {
-            let turn = disk.drive(link.clone())?;
+        Some((disk, turn)) => {
             disk.say_what_it_is(maker_model);
             info!("served disk: it has a driver again");
             (disk, turn)
@@ -1512,7 +1631,7 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
                 return Err(ZxError::NOT_SUPPORTED);
             }
             if let Some(key) = device {
-                DISKS.lock().push((key, disk.clone()));
+                take_place(key, &disk);
             }
             (disk, turn)
         }
@@ -1546,11 +1665,17 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         }
         disk.undrive(&link);
         drop(link);
-        if device.is_some() {
+        // The driver still running is what tells a disk pulled out from a
+        // driver that died: only the second is worth waiting for.
+        let disk_went = server.upgrade().is_some_and(|proc| !proc.has_exited());
+        let grace = grace_for(disk_went);
+        if device.is_some() && !grace.is_zero() {
             warn!("served disk: the driver is gone; waiting for the next");
-            kernel_hal::thread::sleep_until(kernel_hal::timer::timer_now() + DRIVER_GRACE).await;
+            kernel_hal::thread::sleep_until(kernel_hal::timer::timer_now() + grace).await;
         }
-        disk.give_up(turn);
+        if disk.give_up(turn, disk_went) {
+            forget(device, &disk);
+        }
     });
     Ok(())
 }
@@ -1802,6 +1927,113 @@ mod tests {
         assert!(!first.waiting());
     }
 
+    /// Un pendrive desenchufado: su FIFO se cierra, pero el driver (que
+    /// lleva el controlador entero) sigue vivo, asi que no hay siguiente
+    /// driver que esperar y el nodo se retira.
+    #[test]
+    fn un_pendrive_desenchufado_retira_su_nodo() {
+        let (first, first_end) = link(64);
+        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[3].1, None);
+        drop(first_end);
+        disk.undrive(&first);
+        // Lo retira quien lo da por ido, y una sola vez.
+        assert!(disk.give_up(turn, true));
+        assert!(disk.gone.load(Ordering::Acquire));
+        assert!(!disk.give_up(turn, true), "el nodo se quita una vez");
+        // Y nadie lo toma de relevo: lo que se enchufe ahora es otro disco.
+        let (late, _late_end) = link(64);
+        assert_eq!(disk.drive(late).err(), Some(ZxError::BAD_STATE));
+    }
+
+    /// El mismo cierre de FIFO cuando el que se murio es el DRIVER deja el
+    /// nodo donde estaba: el disco sigue ahi y el driver que lo releva, por
+    /// tarde que llegue, se lo encuentra.
+    #[test]
+    fn un_driver_muerto_no_se_lleva_el_nodo() {
+        let (first, first_end) = link(64);
+        let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[3].1, None);
+        drop(first_end);
+        disk.undrive(&first);
+        assert!(!disk.give_up(turn, false), "nada que retirar");
+        assert!(disk.gone.load(Ordering::Acquire), "pero deja de esperar");
+        let (late, _late_end) = link(64);
+        assert_eq!(disk.drive(late), Ok(2));
+    }
+
+    /// Y por eso la espera depende de cual de los dos se fue.
+    #[test]
+    fn solo_se_espera_al_driver() {
+        assert_eq!(grace_for(true), Duration::ZERO);
+        assert_eq!(grace_for(false), DRIVER_GRACE);
+    }
+
+    /// Otro pendrive en el mismo puerto, de otro tamano: antes el
+    /// `block_serve` entero fallaba con `INVALID_ARGS` y el pendrive no se
+    /// servia. Ahora el viejo, que ya no tiene driver, suelta la plaza.
+    #[test]
+    fn otro_pendrive_en_el_mismo_puerto_suelta_la_plaza() {
+        let (first, first_end) = link(64);
+        let (disk, _) = ServedDisk::new(first.clone(), DISK_KINDS[3].1, None);
+        // Con driver vivo no se retira nada: dos drivers de una plaza a la
+        // vez es un error suyo, y manda el que ya sirve.
+        assert!(!disk.retire_if_idle());
+        drop(first_end);
+        disk.undrive(&first);
+        assert!(disk.retire_if_idle());
+        assert!(!disk.retire_if_idle(), "la plaza se suelta una vez");
+        let (other, _end) = link(128);
+        assert_eq!(disk.drive(other).err(), Some(ZxError::BAD_STATE));
+    }
+
+    /// Y el disco retirado que todavia no ha salido de la lista no tapa al
+    /// que ocupa su plaza ahora.
+    #[test]
+    fn el_disco_nuevo_de_una_plaza_echa_al_retirado() {
+        let place: ReservedPlace = ("prueba-de-plazas", 7, 4);
+        let (old_link, old_end) = link(64);
+        let (old, turn) = ServedDisk::new(old_link.clone(), DISK_KINDS[3].1, None);
+        let old = Arc::new(old);
+        take_place(place, &old);
+        drop(old_end);
+        old.undrive(&old_link);
+        assert!(old.give_up(turn, true));
+        // Sin haber llamado a `forget` todavia: llega el pendrive siguiente.
+        let (new_link, _new_end) = link(128);
+        let (new, _) = ServedDisk::new(new_link, DISK_KINDS[3].1, None);
+        let new = Arc::new(new);
+        take_place(place, &new);
+        let disks = DISKS.lock();
+        let found: Vec<_> = disks.iter().filter(|(k, _)| *k == place).collect();
+        assert_eq!(found.len(), 1, "una plaza, un disco");
+        assert!(Arc::ptr_eq(&found[0].1, &new));
+        drop(disks);
+        // Y la limpieza, que llega tarde, no se lleva al nuevo por delante.
+        forget(Some(place), &old);
+        assert!(DISKS
+            .lock()
+            .iter()
+            .any(|(k, d)| *k == place && Arc::ptr_eq(d, &new)));
+        forget(Some(place), &new);
+    }
+
+    /// `forget` saca el disco de la lista de plazas, que es lo que deja
+    /// sitio al siguiente pendrive de ese puerto.
+    #[test]
+    fn el_disco_retirado_sale_de_la_lista_de_plazas() {
+        let (first, _end) = link(64);
+        let (disk, _) = ServedDisk::new(first, DISK_KINDS[3].1, None);
+        let disk = Arc::new(disk);
+        let place: ReservedPlace = ("prueba-de-plazas", 7, 3);
+        DISKS.lock().push((place, disk.clone()));
+        forget(Some(place), &disk);
+        assert!(
+            !DISKS.lock().iter().any(|(k, _)| *k == place),
+            "la plaza queda libre"
+        );
+        // Y una segunda vez no se lleva por delante nada de nadie.
+        forget(Some(place), &disk);
+    }
+
     #[test]
     fn another_disk_is_not_let_in() {
         let (first, first_end) = link(64);
@@ -1821,7 +2053,7 @@ mod tests {
         // Within the grace: not known yet.
         assert!(matches!(disk.after(&first), Ok(None)));
         // Nobody came: requests fail from here on.
-        disk.give_up(turn);
+        disk.give_up(turn, false);
         assert!(disk.after(&first).is_err());
         assert_eq!(
             disk.retried(|link| link.read(0, &mut [0u8; SECTOR])),
@@ -1833,7 +2065,7 @@ mod tests {
         assert!(Arc::ptr_eq(&disk.after(&first).unwrap().unwrap(), &late));
         // And the wait that ended for the first driver does not end it for
         // this one.
-        disk.give_up(turn);
+        disk.give_up(turn, false);
         assert!(matches!(disk.after(&late), Ok(None)));
     }
 
@@ -1845,7 +2077,7 @@ mod tests {
         disk.undrive(&first);
         let (second, _second_end) = link(64);
         disk.drive(second).unwrap();
-        disk.give_up(turn);
+        disk.give_up(turn, false);
         assert!(!disk.gone.load(Ordering::Acquire));
     }
 
@@ -2056,7 +2288,7 @@ mod tests {
         let (disk, turn) = ServedDisk::new(first.clone(), DISK_KINDS[0].1, None);
         drop(end);
         disk.undrive(&first);
-        disk.give_up(turn);
+        disk.give_up(turn, false);
         let write = disk.write_block_async(0, &[0u8; SECTOR]).unwrap();
         assert_eq!(write.await, Err(DeviceError::IoError));
         assert_eq!(disk.flush_async().unwrap().await, Err(DeviceError::IoError));
