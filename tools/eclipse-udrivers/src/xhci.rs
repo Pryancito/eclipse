@@ -1673,12 +1673,9 @@ impl Xhci {
             at = next_cap(at, cap).unwrap_or(0);
         }
 
-        regs.w32(op + USBCMD, regs.r32(op + USBCMD) & !(CMD_RUN | CMD_INTE));
-        wait("halted", || regs.r32(op + USBSTS) & STS_HALTED != 0)?;
-        regs.w32(op + USBCMD, CMD_RESET);
-        wait("came out of reset", || {
-            regs.r32(op + USBCMD) & CMD_RESET == 0 && regs.r32(op + USBSTS) & STS_CNR == 0
-        })?;
+        // SAFETY: `regs` is the claimed BAR and `op` its operational
+        // registers, measured above.
+        unsafe { reset::halt_and_reset(&regs, op) }?;
 
         let mut mem = Mem {
             ptr: dma.ptr,
@@ -3903,6 +3900,9 @@ fn queue_in(ep: &mut InEndpoint, buf: *mut u8, daddr: u64) {
 mod bulk;
 pub use bulk::{bulk_burst, bulk_context_word, disk_interface, DiskIface};
 
+mod reset;
+pub use reset::{reset_left_defaults, RESET_TRIES};
+
 mod warm;
 pub use warm::{dead, hub_link_state, hub_port_reset_feature, hub_reset_over};
 pub use warm::{link_state, warm_reset_needed, WARM_TRIES};
@@ -3922,6 +3922,11 @@ mod periodic_tests;
 
 #[cfg(test)]
 mod warm_tests;
+
+/// The tests of the controller's reset, in a file of their own:
+/// `xhci.rs` is near the ceiling on lines.
+#[cfg(test)]
+mod reset_tests;
 
 #[cfg(test)]
 mod bulk_tests;
