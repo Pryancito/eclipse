@@ -165,6 +165,9 @@ const DESC_INTERFACE: u8 = 4;
 const DESC_ENDPOINT: u8 = 5;
 const DESC_HID: u8 = 0x21;
 const DESC_REPORT: u16 = 0x22;
+/// SuperSpeed Endpoint Companion (USB 3.2 §9.6.7), six bytes, which
+/// follows the endpoint descriptor it belongs to.
+const DESC_SS_COMPANION: u8 = 0x30;
 const REQ_GET_DESCRIPTOR: u8 = 6;
 const REQ_SET_CONFIGURATION: u8 = 9;
 const HID_SET_REPORT: u8 = 0x09;
@@ -644,6 +647,95 @@ pub fn interval(speed: u32, b_interval: u8) -> u32 {
     }
 }
 
+/// What a periodic endpoint's descriptors say beyond its largest packet.
+///
+/// A High-Speed interrupt or isochronous endpoint may move more than one
+/// transaction a microframe, and says so in bits 12:11 of
+/// `wMaxPacketSize`, which used to be masked off and thrown away. A
+/// SuperSpeed one says it in a SuperSpeed Endpoint Companion Descriptor
+/// of its own, which was not read at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Burst {
+    /// `wMaxPacketSize` bits 12:11: the extra transactions a microframe of
+    /// a High-Speed endpoint. 3 is reserved.
+    pub extra: u8,
+    /// `bMaxBurst` and `wBytesPerInterval` of its SuperSpeed companion,
+    /// when it has one.
+    pub companion: Option<(u8, u16)>,
+}
+
+impl Burst {
+    /// What an endpoint descriptor's `wMaxPacketSize` says, with no
+    /// companion yet.
+    fn of(w_max_packet: u16) -> Burst {
+        Burst {
+            extra: (w_max_packet >> 11 & 3) as u8,
+            companion: None,
+        }
+    }
+}
+
+/// The Max Burst Size and Max ESIT Payload of a periodic endpoint's
+/// context (xHCI 1.2 §4.8.2, §6.2.3.4 and §6.2.3.8), from its largest
+/// packet `mps`, what its descriptors said past that, and the device's
+/// speed. Both come back zero and `mps` for the simple case, which is what
+/// the driver wrote for every endpoint before.
+///
+/// Max ESIT Payload is the bytes one service interval moves: the packet
+/// times the transactions of the interval, or what the SuperSpeed
+/// companion says outright. A controller told one packet where the
+/// endpoint moves three leaves the other two unscheduled, and the device
+/// enumerates and reports nothing, or reports a third of what it has.
+///
+/// The payload always fits the sixteen bits the context has for it, so the
+/// Hi half of word 0, which is for Large ESIT Payload only, stays zero:
+/// the largest packet is eleven bits (0x7ff) and a burst sixteen packets,
+/// which is 32752, and `wBytesPerInterval` is itself sixteen bits.
+pub fn periodic_burst(mps: u16, burst: Burst, speed: u32) -> (u32, u32) {
+    let mps = mps as u32;
+    if speed > SPEED_HIGH {
+        let Some((max_burst, per_interval)) = burst.companion else {
+            // SuperSpeed without a companion: against the spec, and then
+            // one packet an interval is all that can be said of it.
+            return (0, mps);
+        };
+        // `bMaxBurst` is the packets of a burst less one, 15 at most.
+        let max_burst = u32::from(max_burst).min(15);
+        let esit = match u32::from(per_interval) {
+            0 => mps * (max_burst + 1),
+            said => said,
+        };
+        (max_burst, esit)
+    } else if speed == SPEED_HIGH {
+        // 3 is reserved: taken as the two the field can mean.
+        let extra = u32::from(burst.extra).min(2);
+        (extra, mps * (extra + 1))
+    } else {
+        // Low and full speed: one transaction a frame, always.
+        (0, mps)
+    }
+}
+
+/// Words 0, 1 and 4 of an interrupt IN endpoint's context (xHCI 1.2
+/// §6.2.3), for an endpoint of `mps` bytes every `b_interval` on a device
+/// at `speed`, whose descriptors said [`Burst`].
+///
+/// Word 0 is the Interval; word 1 the error count, the endpoint type, the
+/// **Max Burst Size** and the largest packet; word 4 the Average TRB
+/// Length, which is one buffer and so one packet, and the **Max ESIT
+/// Payload Lo**, which is the whole interval. The two in bold were written
+/// as zero and as the packet: a controller told one packet where the
+/// endpoint moves three leaves the other two unscheduled.
+pub fn interrupt_in_context(speed: u32, b_interval: u8, mps: u16, burst: Burst) -> [u32; 3] {
+    let (max_burst, esit) = periodic_burst(mps.max(1), burst, speed);
+    let mps = u32::from(mps.max(1));
+    [
+        interval(speed, b_interval) << 16,
+        3 << 1 | 7 << 3 | max_burst << 8 | mps << 16,
+        mps | esit << 16,
+    ]
+}
+
 /// The largest packet endpoint 0 takes before its descriptor says.
 fn first_ep0_packet(speed: u32) -> u32 {
     match speed {
@@ -673,6 +765,8 @@ pub struct HidIface {
     pub protocol: u8,
     /// Its interrupt IN endpoint: address, largest packet, `bInterval`.
     pub endpoint: (u8, u16, u8),
+    /// What its descriptors say past the largest packet: see [`Burst`].
+    pub burst: Burst,
     /// How long its report descriptor is.
     pub report_len: u16,
 }
@@ -705,6 +799,7 @@ pub fn hid_interfaces(config: &[u8]) -> (u8, Vec<HidIface>) {
                         subclass: d[6],
                         protocol: d[7],
                         endpoint: (0, 0, 0),
+                        burst: Burst::default(),
                         report_len: 0,
                     });
                 }
@@ -721,8 +816,18 @@ pub fn hid_interfaces(config: &[u8]) -> (u8, Vec<HidIface>) {
                 if let Some(c) = cur.as_mut() {
                     let interrupt_in = d[3] & 3 == 3 && d[2] & 0x80 != 0;
                     if interrupt_in && c.endpoint.0 == 0 {
-                        let mps = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
-                        c.endpoint = (d[2], mps, d[6]);
+                        let w = u16::from_le_bytes([d[4], d[5]]);
+                        c.endpoint = (d[2], w & 0x7ff, d[6]);
+                        c.burst = Burst::of(w);
+                    }
+                }
+            }
+            // The companion belongs to the endpoint before it, so it only
+            // counts while that endpoint is the one being driven.
+            DESC_SS_COMPANION if len >= 6 => {
+                if let Some(c) = cur.as_mut() {
+                    if c.endpoint.0 != 0 && c.burst.companion.is_none() {
+                        c.burst.companion = Some((d[2], u16::from_le_bytes([d[4], d[5]])));
                     }
                 }
             }
@@ -857,8 +962,9 @@ pub struct DiskIface {
 
 /// The first interrupt IN endpoint of an interface of `class`: address,
 /// largest packet and `bInterval`.
-pub fn class_interrupt_in(config: &[u8], class: u8) -> Option<(u8, u16, u8)> {
+pub fn class_interrupt_in(config: &[u8], class: u8) -> Option<(u8, u16, u8, Burst)> {
     let mut inside = false;
+    let mut found: Option<(u8, u16, u8, Burst)> = None;
     let mut i = 0;
     while i + 2 <= config.len() {
         let len = config[i] as usize;
@@ -869,13 +975,27 @@ pub fn class_interrupt_in(config: &[u8], class: u8) -> Option<(u8, u16, u8)> {
         match d[1] {
             DESC_INTERFACE if len >= 9 => inside = d[5] == class,
             DESC_ENDPOINT if len >= 7 && inside && d[3] & 3 == 3 && d[2] & 0x80 != 0 => {
-                return Some((d[2], u16::from_le_bytes([d[4], d[5]]) & 0x7ff, d[6]));
+                if found.is_none() {
+                    let w = u16::from_le_bytes([d[4], d[5]]);
+                    found = Some((d[2], w & 0x7ff, d[6], Burst::of(w)));
+                }
+            }
+            // The companion that follows the endpoint taken, which a
+            // SuperSpeed hub has: read before the walk ends, because
+            // without it its interrupt IN moves one packet an interval.
+            DESC_SS_COMPANION if len >= 6 => {
+                if let Some((_, _, _, burst)) = found.as_mut() {
+                    if burst.companion.is_none() {
+                        burst.companion = Some((d[2], u16::from_le_bytes([d[4], d[5]])));
+                    }
+                    return found;
+                }
             }
             _ => {}
         }
         i += len;
     }
-    None
+    found
 }
 
 /// The speed of what is on a hub's port, from the port's status, on a hub
@@ -896,8 +1016,13 @@ pub fn hub_port_speed(status: u16, hub_speed: u32) -> u32 {
 /// The route string of port `port` of a hub whose own route is `route`,
 /// `tier` hubs from the root: four bits a tier. `None` past the last tier.
 pub fn child_route(route: u32, tier: u32, port: u8) -> Option<u32> {
-    (tier < MAX_TIERS).then(|| route | (port.min(15) as u32) << (4 * tier))
+    (tier < MAX_TIERS).then(|| route | (port.min(ROUTE_PORTS) as u32) << (4 * tier))
 }
+
+/// The highest port a route string can name in one tier: four bits, and 0
+/// is "not through a hub" (xHCI 1.2 §8.9). A hub with more ports than this
+/// is driven as far as this and says so: [`Xhci::hub_start`].
+pub const ROUTE_PORTS: u8 = 15;
 
 /// The features to clear for the changes `change` of a hub's port: a USB 2
 /// hub's as in USB 2.0 §11.24.2.7.2, a SuperSpeed hub's as in USB 3.2
@@ -1027,10 +1152,32 @@ pub fn csw_status(b: &[u8], tag: u32) -> Option<u8> {
     Some(b[12])
 }
 
+/// How many sectors a disk has, from the last LBA and the block size its
+/// READ CAPACITY answered. Both come from the device, so both are what it
+/// says and not what it is: a last LBA of `u64::MAX` used to come out as
+/// `last + 1` == 0, and a disk of no sectors is served as though it were
+/// empty, which is what someone about to write an image to it sees.
+pub fn disk_sectors(last: u64, block: u32) -> Result<u64, String> {
+    if block as usize != SECTOR {
+        return Err(format!(
+            "its blocks are {block} bytes; this driver serves {SECTOR}"
+        ));
+    }
+    last.checked_add(1)
+        .ok_or_else(|| "its last block is the largest there is: no size can be made of that".into())
+}
+
 /// The SCSI command that reads or writes `blocks` blocks from `lba`: the
 /// 10-byte one while the LBA fits it, else the 16-byte one.
 pub fn scsi_rw(write: bool, lba: u64, blocks: u32) -> Vec<u8> {
-    if lba + blocks as u64 <= u32::MAX as u64 && blocks <= u16::MAX as u32 {
+    // Checked: the LBA comes from the kernel's request and the count from
+    // the disk's own answer to READ CAPACITY, and a sum that wrapped
+    // would pick the 10-byte command for a range it cannot name. The
+    // 16-byte one names anything.
+    let within_ten = lba
+        .checked_add(blocks as u64)
+        .is_some_and(|end| end <= u32::MAX as u64);
+    if within_ten && blocks <= u16::MAX as u32 {
         let mut c = vec![if write { 0x2a } else { 0x28 }, 0];
         c.extend((lba as u32).to_be_bytes());
         c.push(0);
@@ -2282,19 +2429,23 @@ impl Xhci {
         for (f, _, boot_protocol) in &roles {
             let (addr, mps, b_interval) = f.endpoint;
             let dci = endpoint_dci(addr);
+            let mps = mps.max(1);
+            let words = interrupt_in_context(speed, b_interval, mps, f.burst);
             println!(
-                "udrv-xhci: \"{name}\" interface {}: endpoint {addr:#04x} (dci {dci}),                  packets of {mps} bytes every {b_interval}",
-                f.number
+                "udrv-xhci: \"{name}\" interface {}: endpoint {addr:#04x} (dci {dci}),                  packets of {mps} bytes every {b_interval}, burst {}, {} bytes an interval",
+                f.number,
+                words[1] >> 8 & 0xff,
+                words[2] >> 16
             );
             let ring = self.ring_for(dev)?;
             let deq = ring.dequeue();
             let c = self.input(dev, dci as usize + 1);
-            let mps = mps.max(1) as u32;
-            self.set(c, 0, interval(speed, b_interval) << 16);
-            self.set(c, 1, 3 << 1 | 7 << 3 | mps << 16);
+            self.set(c, 0, words[0]);
+            self.set(c, 1, words[1]);
             self.set(c, 2, deq as u32);
             self.set(c, 3, (deq >> 32) as u32);
-            self.set(c, 4, mps | mps << 16);
+            self.set(c, 4, words[2]);
+            let mps = u32::from(mps);
             add |= 1 << dci;
             last = last.max(dci);
             eps.push((dci, ring, report_buffer(mps as usize, *boot_protocol)));
@@ -2845,15 +2996,11 @@ impl Xhci {
         if last == u32::MAX as u64 {
             (last, block) = read_capacity(self, true)?;
         }
-        if block as usize != SECTOR {
-            return Err(format!(
-                "its blocks are {block} bytes; this driver serves 512"
-            ));
-        }
+        let sectors = disk_sectors(last, block)?;
         if let Some(d) = self.disks[k].as_mut() {
-            d.sectors = last + 1;
+            d.sectors = sectors;
         }
-        Ok(last + 1)
+        Ok(sectors)
     }
 
     /// What disk `k` says it is: its maker and its model, from a SCSI
@@ -3092,7 +3239,7 @@ impl Xhci {
         let d = &self.devices[dev];
         let (slot, port, speed, route, tt, tier) = (d.slot, d.port, d.speed, d.route, d.tt, d.tier);
         let super_speed = speed > SPEED_HIGH;
-        let (addr, mps, b_interval) =
+        let (addr, mps, b_interval, bursts) =
             class_interrupt_in(config, CLASS_HUB).ok_or("a hub with no status change endpoint")?;
         let value = config.get(5).copied().unwrap_or(1);
         self.control(
@@ -3136,7 +3283,19 @@ impl Xhci {
         if hub.len() < 7 {
             return Err("a hub descriptor cut short".into());
         }
-        let ports = hub[2].min(15);
+        // A port past 15 cannot be named in a route string tier (xHCI 1.2
+        // §8.9), so this driver drives the first 15 and says plainly that
+        // it is not driving the rest, rather than passing a part of the
+        // hub off as the whole of it.
+        let ports = hub[2].min(ROUTE_PORTS);
+        if hub[2] > ROUTE_PORTS {
+            println!(
+                "udrv-xhci: \"{name}\" has {} ports, and this driver reaches {ROUTE_PORTS} of them: nothing on ports {}..={} is driven",
+                hub[2],
+                ROUTE_PORTS + 1,
+                hub[2]
+            );
+        }
         let characteristics = u16::from_le_bytes([hub[3], hub[4]]);
         let power_good = Duration::from_millis(hub[5] as u64 * 2 + 20);
 
@@ -3147,12 +3306,13 @@ impl Xhci {
         let ring = self.ring_for(dev)?;
         let deq = ring.dequeue();
         let c = self.input(dev, dci as usize + 1);
+        let words = interrupt_in_context(speed, b_interval, mps, bursts);
         let mps = mps.max(1) as u32;
-        self.set(c, 0, interval(speed, b_interval) << 16);
-        self.set(c, 1, 3 << 1 | 7 << 3 | mps << 16);
+        self.set(c, 0, words[0]);
+        self.set(c, 1, words[1]);
         self.set(c, 2, deq as u32);
         self.set(c, 3, (deq >> 32) as u32);
-        self.set(c, 4, mps | mps << 16);
+        self.set(c, 4, words[2]);
         self.set(self.input(dev, 0), 1, 1 | 1 << dci);
         let slot_ctx = self.input(dev, 1);
         self.set(
@@ -3686,3 +3846,8 @@ mod tests;
 /// a file of their own: `xhci.rs` is near the ceiling on lines.
 #[cfg(test)]
 mod window_tests;
+
+/// The tests of periodic endpoints and of a disk's arithmetic, in a file
+/// of their own: `xhci.rs` is near the ceiling on lines.
+#[cfg(test)]
+mod periodic_tests;
