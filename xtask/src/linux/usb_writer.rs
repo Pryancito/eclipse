@@ -152,11 +152,14 @@ mod tests {
         ));
     }
 
-    /// The desktop entry names the wrapper and asks for a terminal: the
-    /// writer asks which disk and then asks for a confirmation, and with
-    /// `Terminal=false` both questions would go nowhere.
+    /// The desktop entry names the wrapper and does NOT ask for a terminal:
+    /// what it opens on a desktop is `lunarburner`'s window. The questions
+    /// the text path asks still need a keyboard, so the wrapper opens a
+    /// terminal itself when it has none --- which is the line checked here
+    /// too, because without it `Terminal=false` would send both questions
+    /// nowhere.
     #[test]
-    fn la_entrada_de_menu_pide_terminal() {
+    fn la_entrada_de_menu_abre_la_ventana_y_el_texto_se_busca_terminal() {
         let source = fs::read_to_string(PROJECT_DIR.join("xtask/src/linux/desktop.rs")).unwrap();
         let entry = source
             .split("fn write_usb_writer_desktop_entry")
@@ -171,6 +174,17 @@ mod tests {
             entry.contains("TryExec=/usr/local/bin/eclipse-usb-writer"),
             "{entry}"
         );
-        assert!(entry.contains("Terminal=true"), "{entry}");
+        assert!(entry.contains("Terminal=false"), "{entry}");
+
+        let wrapper =
+            fs::read_to_string(PROJECT_DIR.join("tools/popsicle/eclipse-usb-writer")).unwrap();
+        assert!(
+            wrapper.contains("exec lunarburner"),
+            "the wrapper never opens the window: {wrapper}"
+        );
+        assert!(
+            wrapper.contains("[ ! -t 0 ] && [ -x /usr/local/bin/eclipse-terminal ]"),
+            "the text path has no terminal to ask in: {wrapper}"
+        );
     }
 }

@@ -17,6 +17,8 @@
 //!   Super+V history picker.
 //! - `lunarhunter` — hunter's window, opened from the bar's shield menu:
 //!   configuration, the event ring, scans, quarantine and signatures.
+//! - `lunarburner` — «Grabar ISO en un USB»: an image, the sticks that are
+//!   plugged in, and pop-os/popsicle's engine writing and checking them.
 //!
 //! All of them are single static musl binaries with their own text renderer and
 //! /proc readers — the first three over wlr-layer-shell + wl_shm, lunarclip
@@ -68,5 +70,6 @@ pub mod proc;
 pub mod runhist;
 pub mod servers;
 pub mod sysinfo;
+pub mod usb;
 pub mod vtext;
 pub mod wl;

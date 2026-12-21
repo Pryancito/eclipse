@@ -21,6 +21,9 @@ pub const KEY_PGUP_WL: u32 = 104;
 pub const KEY_PGDN_WL: u32 = 109;
 pub const KEY_HOME_WL: u32 = 102;
 pub const KEY_INSERT_WL: u32 = 110;
+/// The space bar, which marks a row in a list (`lunarfile --pick --multiple`,
+/// `lunarburner`) and is a character everywhere else.
+pub const KEY_SPACE_WL: u32 = 57;
 
 /// `wl_pointer.button` codes (`BTN_*`).
 pub const BTN_LEFT: u32 = 0x110;

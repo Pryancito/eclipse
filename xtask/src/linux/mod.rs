@@ -96,6 +96,8 @@ struct LunarTools {
     mon: PathBuf,
     /// The control panel (Super+I), built from the blocks in claves.d.
     panel: PathBuf,
+    /// The USB image writer ("Grabar ISO en un USB"), over popsicle's engine.
+    burner: PathBuf,
 }
 
 impl LinuxRootfs {
@@ -3523,6 +3525,7 @@ impl LinuxRootfs {
             net: lunarnet,
             mon: lunarmon,
             panel: lunarpanel,
+            burner: lunarburner,
         } = self.lunar_tools();
         if lunarbar.is_file() {
             let _ = dir::rm(bin.join("lunarbar"));
@@ -3638,6 +3641,16 @@ impl LinuxRootfs {
         } else {
             eprintln!("warning: lunarpanel not built; Super+I does nothing");
         }
+
+        // lunarburner: the window of "Grabar ISO en un USB". Without it the
+        // wrapper falls back to the `popsicle` CLI in a terminal, which is
+        // the same engine with a question typed instead of clicked.
+        if lunarburner.is_file() {
+            let _ = dir::rm(bin.join("lunarburner"));
+            fs::copy(&lunarburner, bin.join("lunarburner")).unwrap();
+        } else {
+            eprintln!("warning: lunarburner not built; the USB writer falls back to a terminal");
+        }
     }
 
     /// Cross-compile the `tools/lunarbar` package (Rust) as static musl
@@ -3667,6 +3680,7 @@ impl LinuxRootfs {
         let net = out.join("lunarnet");
         let mon = out.join("lunarmon");
         let panel = out.join("lunarpanel");
+        let burner = out.join("lunarburner");
         // Rebuild when any source file is newer than the binaries. The whole
         // `src/` tree is walked rather than listed: the list this replaced
         // missed `hunter.rs` and `hunter_menu.rs` the day they arrived, and a
@@ -3707,6 +3721,7 @@ impl LinuxRootfs {
             &net,
             &mon,
             &panel,
+            &burner,
         ]
         .iter()
         .map(|p| fs::metadata(p).ok()?.modified().ok())
@@ -3726,6 +3741,7 @@ impl LinuxRootfs {
                     net,
                     mon,
                     panel,
+                    burner,
                 };
             }
         }
@@ -3766,6 +3782,7 @@ impl LinuxRootfs {
             net,
             mon,
             panel,
+            burner,
         }
     }
 
