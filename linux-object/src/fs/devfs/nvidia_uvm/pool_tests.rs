@@ -444,3 +444,52 @@ fn a_closed_ctl_open_makes_no_pool() {
     // Nor managed memory, which needs that client as much.
     assert_eq!(cpu_map(&process).map(|_| ()), Err(LxError::ENOMEM));
 }
+
+/// The pool is ONE contiguous block of exactly its length. The RM is handed
+/// the physical address of the first page and the length, and the GPU's MMU
+/// maps from there, so a pool made of scattered pages would have the GPU
+/// read whatever follows that first page -- and one page longer than asked
+/// for is a page of pinned memory nobody ever frees.
+#[test]
+fn a_pool_is_one_contiguous_block_of_exactly_its_length() {
+    let process = with_both();
+    assert_eq!(alloc(&process, &[]), NV_OK);
+    let vmo = cpu_map(&process).unwrap();
+    let phys = vmo.commit_page(0, MMUFlags::READ).unwrap() as u64;
+    for page in 1..(LENGTH / PAGE_4K) {
+        assert_eq!(
+            vmo.commit_page(page as usize, MMUFlags::READ).unwrap() as u64,
+            phys + page * PAGE_4K,
+            "page {} of the pool",
+            page
+        );
+    }
+    assert_eq!(vmo.len(), LENGTH as usize, "no page beyond the length");
+}
+
+/// A pool may name every GPU the ABI has room for: `perGpuAttributes` is
+/// `UVM_MAX_GPUS` entries long and a count of exactly that many is the
+/// biggest legal request, not the first illegal one. The entries beyond the
+/// ones filled in name no GPU, which is a refusal of its own.
+#[test]
+fn a_pool_may_name_as_many_gpus_as_the_abi_has_room_for() {
+    // `UVM_MAX_GPUS` itself, which sizes `perGpuAttributes` in both the map
+    // and the pool structs.
+    assert_eq!(MAX_GPUS, 256);
+    assert_eq!(
+        POOL_SIZE,
+        POOL_ATTRIBUTES + ATTRIBUTES_SIZE * MAX_GPUS as usize + 16
+    );
+    // `NvU64 gpuAttributesCount` and then `NV_STATUS rmStatus`.
+    assert_eq!(POOL_STATUS, POOL_COUNT + 8);
+    let process = with_both();
+    let full = alloc_with(&process, POOL, LENGTH, &[(GPU0, 0, FORCE_CACHED)], MAX_GPUS);
+    assert_ne!(
+        full, NV_ERR_INVALID_ARGUMENT,
+        "a count of UVM_MAX_GPUS is legal"
+    );
+    assert_eq!(
+        alloc_with(&process, POOL, LENGTH, &[], MAX_GPUS + 1),
+        NV_ERR_INVALID_ARGUMENT
+    );
+}

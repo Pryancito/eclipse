@@ -585,3 +585,27 @@ fn the_node_is_a_character_device_anyone_can_open() {
     assert!(!Arc::ptr_eq(&a, &b));
     assert!(a.downcast_ref::<UvmOpen>().is_some());
 }
+
+/// The status codes, as numbers. libcuda reads these off the `rmStatus`
+/// field and decides what to do next by their value, so they are the ABI of
+/// `nvstatuscodes.h` and not names of ours: answering `NV_ERR_INVALID_ADDRESS`
+/// where the module answers `NV_ERR_OUT_OF_RANGE` sends `cuCtxCreate` down
+/// another path, which is how a refusal turns into a hang or a retry loop
+/// instead of a clean failure.
+#[test]
+fn the_status_codes_are_the_numbers_nvstatuscodes_gives_them() {
+    assert_eq!(NV_OK, 0);
+    assert_eq!(NV_ERR_GPU_UUID_NOT_FOUND, 0x12);
+    assert_eq!(NV_ERR_ILLEGAL_ACTION, 0x16);
+    assert_eq!(NV_ERR_INVALID_ADDRESS, 0x1E);
+    assert_eq!(NV_ERR_INVALID_ARGUMENT, 0x1F);
+    assert_eq!(NV_ERR_INVALID_CHANNEL, 0x21);
+    assert_eq!(NV_ERR_INVALID_DEVICE, 0x26);
+    assert_eq!(NV_ERR_NO_MEMORY, 0x51);
+    assert_eq!(NV_ERR_NOT_SUPPORTED, 0x56);
+    assert_eq!(NV_ERR_OBJECT_NOT_FOUND, 0x57);
+    assert_eq!(NV_ERR_OUT_OF_RANGE, 0x5B);
+    assert_eq!(NV_ERR_UVM_ADDRESS_IN_USE, 0x68);
+    // A warning, not an error: the top half of the word is the severity.
+    assert_eq!(NV_WARN_NOTHING_TO_DO, 0x0001_0006);
+}
