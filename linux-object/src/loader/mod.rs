@@ -1596,6 +1596,51 @@ mod elf_bounds_tests {
         (EHDR_SIZE + phdrs * PHDR_SIZE) as u64
     }
 
+    /// A FreeBSD binary that does not say so in its `EI_OSABI` byte says so
+    /// in a `PT_NOTE` segment, and that is the only place it counts: the
+    /// vendor name is looked for inside the note's OWN bytes, in a segment
+    /// whose type is `PT_NOTE`. Reading past the note would make any file
+    /// with the word in it FreeBSD, and reading another kind of segment
+    /// would make one with it in its data FreeBSD too -- a Linux program
+    /// that mentions the name in a string would then get FreeBSD syscall
+    /// numbers.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_vendor_name_counts_in_a_note_segment_and_within_its_own_bytes() {
+        const PT_LOAD: u32 = 1;
+        const PT_NOTE: u32 = 4;
+        // The four bytes before the name stand for a note's `n_namesz`, so
+        // a segment can be pointed at them alone.
+        let payload: &[u8] = b"\0\0\0\0FreeBSD\0";
+
+        let abi_of = |p_type: u32, file_size: u64| {
+            let mut elf = Elf::new();
+            let at = elf.blob(payload);
+            let data = elf
+                .phdr(Phdr {
+                    p_type,
+                    offset: payload_at(1) + at,
+                    file_size,
+                    ..Default::default()
+                })
+                .build();
+            let parsed = ElfFile::new(&data).expect("the image parses");
+            detect_abi(&data, &parsed)
+        };
+
+        assert_eq!(abi_of(PT_NOTE, payload.len() as u64), Abi::Freebsd);
+        assert_eq!(
+            abi_of(PT_NOTE, 4),
+            Abi::Linux,
+            "the name is past the end of the note"
+        );
+        assert_eq!(
+            abi_of(PT_LOAD, payload.len() as u64),
+            Abi::Linux,
+            "the name is in a segment that is not a note"
+        );
+    }
+
     /// The whole point: `execve` hands the parser a file the calling process
     /// chose, and `xmas_elf` slices `data[16..64]` out of it the moment the
     /// first sixteen bytes look like an ELF. A twenty-byte file used to be
@@ -3127,6 +3172,26 @@ mod stack_tests {
     use super::*;
     use crate::process::USER_STACK_SIZE;
 
+    /// The stack of a 32-bit process stops at ITS top, not at the top of the
+    /// window the process was given: in a 64-bit window the stack would
+    /// otherwise land at an address its four-byte pointers cannot say.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_32_bit_stack_stops_at_the_top_a_32_bit_pointer_can_say() {
+        let pages = USER_STACK_PAGES;
+        let (bottom, top) = stack_placement(STACK_TOP, pages, Abi::Linux32);
+        assert_eq!(top, TASK_SIZE_32);
+        assert_eq!(bottom, TASK_SIZE_32 - pages * PAGE_SIZE);
+        assert!(top <= u32::MAX as usize);
+
+        // A window of its own that is lower still wins over both.
+        let narrow = TASK_SIZE_32 - 0x10_0000;
+        assert_eq!(stack_placement(narrow, pages, Abi::Linux32).1, narrow);
+
+        // A 64-bit process is not held down to it.
+        assert_eq!(stack_placement(STACK_TOP, pages, Abi::Linux).1, STACK_TOP);
+    }
+
     /// What the dmesg of 2026-10-01 recorded, as distances below the top of the
     /// stack rather than the absolute addresses of that boot (which are
     /// `STACK_TOP`-relative and so differ per architecture).
@@ -3211,6 +3276,131 @@ mod abi_and_limits_tests {
     //! and the load base to 1 MiB.
 
     use super::*;
+
+    /// A whole ELF32 header (52 bytes) for `EM_386`, with `EI_OSABI` as the
+    /// caller asks and no tables of its own, so `ElfFile` parses it.
+    #[cfg(target_arch = "x86_64")]
+    fn elf32_image(osabi: u8) -> Vec<u8> {
+        let mut v = vec![0u8; 52];
+        v[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', ELFCLASS32, 1, 1, osabi]);
+        v[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        v[E_MACHINE..E_MACHINE + 2].copy_from_slice(&EM_386.to_le_bytes());
+        v[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        v[40..42].copy_from_slice(&52u16.to_le_bytes()); // e_ehsize
+        v[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        v[46..48].copy_from_slice(&40u16.to_le_bytes()); // e_shentsize
+        v
+    }
+
+    /// A 32-bit image is a 32-bit image whatever else its header says: the
+    /// class decides how the CPU decodes its instructions, so it outranks
+    /// the `EI_OSABI` byte. The other way round, a FreeBSD-stamped i386
+    /// binary would be given 64-bit FreeBSD personality.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_32_bit_class_outranks_the_osabi_byte() {
+        for osabi in [0u8, 3, 9] {
+            let data = elf32_image(osabi);
+            let elf = ElfFile::new(&data).expect("a whole ELF32 header parses");
+            assert_eq!(detect_abi(&data, &elf), Abi::Linux32, "osabi {}", osabi);
+        }
+    }
+
+    /// The twenty bytes of header that say which machine an image is for:
+    /// the eight identification bytes, with `EI_CLASS` as asked, and
+    /// `e_machine`.
+    #[cfg(target_arch = "x86_64")]
+    fn machine_header(class: u8, machine: u16) -> [u8; 20] {
+        let mut h = [0u8; 20];
+        h[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', class, 1, 1, 0]);
+        h[E_MACHINE..E_MACHINE + 2].copy_from_slice(&machine.to_le_bytes());
+        h
+    }
+
+    /// An i386 image is the 32-bit CLASS and `EM_386` TOGETHER, each read at
+    /// the offset the header puts it at. Either one alone names something
+    /// else -- a 32-bit image for another machine, or a 64-bit x86 one --
+    /// and loading one of those as i386 would decode its instructions in the
+    /// wrong mode.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_i386_image_is_the_32_bit_class_and_em_386_together() {
+        // The offsets and the values, which nothing else names: `EI_CLASS` is
+        // the fifth byte and `e_machine` a little-endian `u16` at 18.
+        assert_eq!(EI_CLASS, 4);
+        assert_eq!(ELFCLASS32, 1);
+        assert_eq!(E_MACHINE, 18);
+        assert_eq!(EM_386, 3);
+
+        assert!(header_is_i386(&machine_header(ELFCLASS32, EM_386)));
+        assert!(
+            !header_is_i386(&machine_header(2, EM_386)),
+            "the 64-bit class"
+        );
+        assert!(
+            !header_is_i386(&machine_header(ELFCLASS32, 0x3e)),
+            "EM_X86_64"
+        );
+        assert!(
+            !header_is_i386(&machine_header(ELFCLASS32, 0x0300)),
+            "EM_386 with its bytes the other way round"
+        );
+
+        // `execve` hands over whatever file it was given: a header too short
+        // to hold either field names no machine, and reading it must not
+        // panic the kernel.
+        let whole = machine_header(ELFCLASS32, EM_386);
+        for len in 0..whole.len() {
+            assert!(!header_is_i386(&whole[..len]), "{} bytes", len);
+        }
+    }
+
+    /// The top of the address space a process may name: the whole user half
+    /// for a 64-bit one, and `TASK_SIZE_32` for a 32-bit one -- which leaves
+    /// the top TWO pages out, so that no valid address can land in the errno
+    /// band a libc reads as a failure.
+    #[test]
+    fn a_32_bit_process_tops_out_two_pages_below_four_gibibytes() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(TASK_SIZE_32, 0x1_0000_0000 - 2 * PAGE_SIZE);
+            assert_eq!(task_top_for(Abi::Linux32), TASK_SIZE_32);
+            assert_eq!(task_top_for(Abi::Freebsd), STACK_TOP);
+        }
+        assert_eq!(task_top_for(Abi::Linux), STACK_TOP);
+    }
+
+    /// The heap starts a quarter of the way up the space the process may
+    /// name, rounded up to a power of two, so the mmap arena has the whole
+    /// bottom and neither can reach the other. For a 32-bit process that is
+    /// a quarter of `TASK_SIZE_32`, not a quarter of the 64-bit space: a
+    /// heap above 4 GiB would come back from `brk` truncated.
+    #[test]
+    fn the_heap_of_a_32_bit_process_is_a_quarter_of_its_own_space() {
+        let vmar = VmAddressRegion::new_root();
+        let base = vmar.addr();
+        let top = vmar.end_addr();
+
+        let quarter = |top: usize| base + (top - base).next_power_of_two() / 4;
+        assert_eq!(heap_base_for(&vmar, Abi::Linux), quarter(top));
+        assert_eq!(heap_base(&vmar), heap_base_for(&vmar, Abi::Linux));
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let top32 = top.min(TASK_SIZE_32);
+            assert_eq!(heap_base_for(&vmar, Abi::Linux32), quarter(top32));
+            if top > TASK_SIZE_32 {
+                assert!(
+                    heap_base_for(&vmar, Abi::Linux32) < TASK_SIZE_32,
+                    "a 32-bit heap must be an address a 32-bit brk can say"
+                );
+                assert_ne!(
+                    heap_base_for(&vmar, Abi::Linux32),
+                    heap_base_for(&vmar, Abi::Linux)
+                );
+            }
+        }
+    }
 
     /// Eight identification bytes, with `EI_OSABI` as the caller asks.
     #[cfg(target_arch = "x86_64")]
