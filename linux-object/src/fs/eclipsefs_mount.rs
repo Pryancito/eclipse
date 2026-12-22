@@ -1394,6 +1394,10 @@ pub(crate) mod testdisk {
 }
 
 #[cfg(test)]
+#[path = "eclipsefs_mount/cache_tests.rs"]
+mod cache_tests;
+
+#[cfg(test)]
 mod tests {
     //! The adapter end to end on a RAM disk: format, mount through the same
     //! `MountBackend` the kernel uses, and drive it through `INode`.
