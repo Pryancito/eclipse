@@ -3132,6 +3132,9 @@ mod hw_params_tests;
 mod ctl_tests;
 
 #[cfg(test)]
+mod ring_tests;
+
+#[cfg(test)]
 pub(super) mod sleeping_tests;
 
 // ── Control device node ─────────────────────────────────────────────────────
