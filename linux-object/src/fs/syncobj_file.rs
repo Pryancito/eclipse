@@ -1974,6 +1974,158 @@ mod sync_file_poll_tests {
         let _ = zcore_drivers::scheme::syncobj::destroy(first);
         let _ = zcore_drivers::scheme::syncobj::destroy(last);
     }
+
+    /// `strscpy` stops at the NUL: the name a merge carries is the C string
+    /// in `sync_merge_data.name`, not the 32 bytes the caller's buffer
+    /// happened to hold. Mesa fills that field with
+    /// `strncpy(name, "...", sizeof(name))` off a stack struct it never
+    /// cleared, so everything past the NUL is whatever was on that stack --
+    /// and `SYNC_IOC_FILE_INFO` hands it straight back to a debugger reading
+    /// `/sys/kernel/debug/sync`. Copying the whole buffer leaks that stack
+    /// and prints a name nobody recognises.
+    #[test]
+    fn the_name_of_a_merge_stops_at_its_nul() {
+        // Signalling a syncobj runs the process-wide point-advance hook, and
+        // that walk prunes the `sync_file` waiter registry on THIS thread --
+        // which is the contract the serial's own comment states. See it.
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        use zcore_drivers::scheme::syncobj as so;
+        let a = so::create(true);
+        let b = so::create(true);
+        for h in [a, b] {
+            assert!(so::add_ref(h));
+        }
+        let fa = SyncobjHandle::new_sync_file(a, 1);
+        let fb = SyncobjHandle::new_sync_file(b, 1);
+        // "acquire", its NUL, and then the uncleared stack behind it.
+        let mut name = [b'Z'; 32];
+        name[..7].copy_from_slice(b"acquire");
+        name[7] = 0;
+        let m = fa.merge(&fb, &name).expect("merge");
+        let mut info = SyncFileInfo {
+            name: [b'Q'; 32],
+            status: 7,
+            flags: 0,
+            num_fences: 0,
+            pad: 0,
+            sync_fence_info: 0,
+        };
+        let arg = &mut info as *mut SyncFileInfo as usize;
+        assert_eq!(m.ioctl(SYNC_IOC_FILE_INFO as usize, arg, 0, 0), Ok(0));
+        let mut want = [0u8; 32];
+        want[..7].copy_from_slice(b"acquire");
+        assert_eq!(
+            info.name, want,
+            "the name is the C string and the rest is zeroed, not the \
+             caller's stack"
+        );
+        drop(m);
+        drop(fb);
+        drop(fa);
+        for h in [a, b] {
+            assert!(so::destroy(h));
+        }
+    }
+
+    /// `SYNCOBJ_FD_TO_HANDLE` of an fd whose object is gone must fail, and
+    /// the failure is the reference the import asks for: a syncobj that no
+    /// longer exists hands out no reference, so there is nothing to give the
+    /// importer. Answering with the handle number anyway hands the importer a
+    /// number it never owns a reference on, and its later `SYNCOBJ_DESTROY`
+    /// gives back a reference that is not its own -- the free-under-the-feet
+    /// this whole refcount exists to stop.
+    #[test]
+    fn a_handle_that_no_longer_exists_imports_nothing() {
+        // The `sync_file` waiter registry this test puts an entry in is
+        // process-wide, and the test that asks whether anybody is waiting
+        // runs on another thread. See the serial's own comment.
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        use zcore_drivers::scheme::syncobj as so;
+        let handle = so::create(false);
+        assert!(so::add_ref(handle));
+        let fd = SyncobjHandle::new(handle);
+        assert_eq!(fd.import_opaque(0), Some(handle), "a live syncobj imports");
+        // Give back every reference there is: the creator's, the fd's and the
+        // one the import just took. The fd is left holding a handle number
+        // whose object is gone, which is what a client that closed its
+        // syncobj and kept the fd has.
+        for _ in 0..3 {
+            assert!(so::destroy(handle));
+        }
+        assert_eq!(so::query(handle), None, "the object is gone");
+        assert_eq!(
+            fd.import_opaque(0),
+            None,
+            "an import that takes no reference must not answer with a handle"
+        );
+        drop(fd);
+    }
+
+    /// The fold `SYNC_IOC_FILE_INFO` does over a listing is Linux's, which
+    /// keeps the FIRST status that is not 1 and stops there -- not the
+    /// smallest of them. A fence still in flight ahead of a failed one leaves
+    /// the listing pending (0), because that is the one the caller is waiting
+    /// on; the error belongs to a member it has not reached yet. Reporting
+    /// the error instead tells a compositor its acquire has failed while the
+    /// fence it is actually waiting for is still coming, and Mesa answers a
+    /// failed acquire by tearing the swapchain down.
+    #[test]
+    fn the_listing_of_a_merge_stays_pending_ahead_of_a_failed_fence() {
+        // Signalling a syncobj runs the process-wide point-advance hook, and
+        // that walk prunes the `sync_file` waiter registry on THIS thread --
+        // which is the contract the serial's own comment states. See it.
+        let _serial = crate::fs::syncobj_eventfd::hardware_fence_tests::TEST_SERIAL.lock();
+        use zcore_drivers::scheme::syncobj as so;
+        let one = so::create(false);
+        let two = so::create(false);
+        assert_ne!(one, two);
+        // The listing is ordered by syncobj, so the one that FAILS has to be
+        // the one that comes last in that order.
+        let (first, last) = if one < two { (one, two) } else { (two, one) };
+        for h in [first, last] {
+            assert!(so::add_ref(h));
+        }
+        let pending = SyncobjHandle::new_sync_file(first, 1);
+        let failing = SyncobjHandle::new_sync_file(last, 1);
+        let m = pending.merge(&failing, &[0; 32]).expect("merge");
+        assert!(so::fail_point(last, 1, false));
+        wake_ready_waiters();
+
+        let blank = SyncFenceInfo {
+            obj_name: [0; 32],
+            driver_name: [0; 32],
+            status: 7,
+            flags: 7,
+            timestamp_ns: 7,
+        };
+        let mut entries = [blank; 2];
+        let mut info = SyncFileInfo {
+            name: [0; 32],
+            status: 7,
+            flags: 0,
+            num_fences: 2,
+            pad: 0,
+            sync_fence_info: entries.as_mut_ptr() as u64,
+        };
+        let arg = &mut info as *mut SyncFileInfo as usize;
+        assert_eq!(m.ioctl(SYNC_IOC_FILE_INFO as usize, arg, 0, 0), Ok(0));
+        assert_eq!(entries[0].status, 0, "the first fence is in flight");
+        assert_eq!(
+            entries[1].status,
+            -(LxError::ENODEV as i32),
+            "the second one was given up on"
+        );
+        assert_eq!(
+            info.status, 0,
+            "the fold keeps the first status that is not 1, not the smallest"
+        );
+        drop(m);
+        drop(failing);
+        drop(pending);
+        for h in [first, last] {
+            let _ = so::destroy(h);
+        }
+    }
 }
 
 /// The `KERNEL STOP` this module earned on real hardware: one lock, one cpu,
