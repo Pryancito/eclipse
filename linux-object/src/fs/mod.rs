@@ -502,9 +502,16 @@ mod first_card_tests {
         // The NVIDIA HDMI pin with a monitor: present + HDMI + ELD = 7.
         assert_eq!(first(&served, Some(7)), 0);
         assert_eq!(first(&served, Some(6)), 0);
-        // No display on it: the board's codec is card 0.
+        // No display on it: the board's codec is card 0. A pin that is HDMI
+        // and present but that no display answers on scores 4, which is not
+        // the default the user wants either.
+        assert_eq!(first(&served, Some(5)), 1);
+        assert_eq!(first(&served, Some(4)), 1);
         assert_eq!(first(&served, Some(1)), 1);
         assert_eq!(first(&served, None), 1);
+        // What counts is the HD Audio bus itself, named at the front, and not
+        // a driver whose name merely carries those letters.
+        assert_eq!(first(&["udrv-hda@1"], Some(1)), 0);
         // Nothing served: the kernel's cards start at 0 whatever they are.
         assert_eq!(first(&["e1000e@0", "ahci@0"], Some(0)), 0);
         assert_eq!(first::<&str>(&[], None), 0);
@@ -3487,6 +3494,9 @@ mod user_argument_tests;
 
 #[cfg(test)]
 mod root_probe_tests;
+
+#[cfg(test)]
+mod boot_dirs_tests;
 
 #[cfg(test)]
 mod unmount_tests;
