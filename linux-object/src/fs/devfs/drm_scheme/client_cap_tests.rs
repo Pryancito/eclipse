@@ -170,3 +170,43 @@ fn set_client_cap_atomic_grants_the_aspect_ratio_codes_too() {
     assert!(state.aspect_ratio());
     assert_eq!(aspect_bits_read_back(), code);
 }
+
+/// The caps a compositor sizes its buffers and its cursor from. Each one is
+/// a promise about what the present path can actually do: the depth is the
+/// XRGB8888 the blit scans out, the shadow advises a client to render into
+/// its own buffer because the dumb one lives behind a CPU copy over PCIe,
+/// and the cursor size is what a plane here accepts. A test written in terms
+/// of the constants would pass with any of them.
+#[test]
+fn the_caps_a_compositor_sizes_its_buffers_and_cursor_from() {
+    let _serialised = drm::test_globals::lock();
+    let c = Client::open(0);
+    assert_eq!(get_cap(&c, 0x3), Ok(24), "DUMB_PREFERRED_DEPTH: XRGB8888");
+    assert_eq!(get_cap(&c, 0x4), Ok(1), "DUMB_PREFER_SHADOW");
+    assert_eq!(get_cap(&c, 0x8), Ok(64), "CURSOR_WIDTH");
+    assert_eq!(get_cap(&c, 0x9), Ok(64), "CURSOR_HEIGHT");
+    assert_eq!(get_cap(&c, 0x5), Ok(3), "PRIME: import and export");
+}
+
+/// The two syncobj caps say what the nouveau-uAPI flag says, and nothing
+/// else: NVK reads them before it will back a timeline `VkSemaphore` with a
+/// kernel syncobj, so answering 1 with the uAPI off promises a driver that
+/// is not there, and answering 0 with it on hides the one that is.
+#[test]
+fn the_syncobj_caps_follow_the_nouveau_uapi_flag() {
+    let _serialised = drm::test_globals::lock();
+    let was = zcore_drivers::display::nouveau_uapi_enabled();
+    let c = Client::open(0);
+    for on in [false, true] {
+        zcore_drivers::display::set_nouveau_uapi_enabled(on);
+        let want = u64::from(on);
+        assert_eq!(get_cap(&c, 0x13), Ok(want), "SYNCOBJ with uapi {}", on);
+        assert_eq!(
+            get_cap(&c, 0x14),
+            Ok(want),
+            "SYNCOBJ_TIMELINE with uapi {}",
+            on
+        );
+    }
+    zcore_drivers::display::set_nouveau_uapi_enabled(was);
+}

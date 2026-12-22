@@ -207,3 +207,15 @@ fn an_expired_deadline_ends_the_wait_instead_of_sleeping() {
 fn a_zero_tick_ends_the_wait_rather_than_spinning() {
     assert_eq!(next_poll_wake(ms(10), ms(110), Duration::ZERO), None);
 }
+
+/// The bound the wait is capped at, as a number and not as its own name: a
+/// hundred milliseconds is about six frames at 60 Hz, which is long enough
+/// that a frame the GPU merely took its time over still lands and is counted
+/// as landed, and short enough that a fence that never signals costs a tenth
+/// of a second rather than the session. Cut it to a frame and the counters
+/// would report timeouts for a wait that works; raise it and a stuck fence
+/// takes the compositor with it.
+#[test]
+fn the_fence_wait_is_capped_at_a_tenth_of_a_second() {
+    assert_eq!(PRESENT_FENCE_TIMEOUT_US, 100_000);
+}

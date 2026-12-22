@@ -319,3 +319,41 @@ fn a_prime_export_is_told_by_its_number_not_by_what_the_fd_field_holds() {
         "not a PRIME number"
     );
 }
+
+/// The size floor of each pre-dispatch helper: a command encoding FEWER
+/// bytes than the helper parses must not be recognised as that ioctl, or the
+/// helper reads its argument struct past the end of what the caller sent.
+/// A command encoding MORE must still be recognised, which is the whole
+/// reason these match on the number and not on the 32-bit command.
+#[test]
+fn a_command_shorter_than_what_a_helper_parses_is_not_that_ioctl() {
+    for (name, (number, min)) in [
+        ("WAIT_VBLANK", nr::WAIT_VBLANK),
+        ("MODE_ATOMIC", nr::MODE_ATOMIC),
+        ("PRIME_HANDLE_TO_FD", nr::PRIME_HANDLE_TO_FD),
+        ("PRIME_FD_TO_HANDLE", nr::PRIME_FD_TO_HANDLE),
+        ("MODE_CREATE_LEASE", nr::MODE_CREATE_LEASE),
+        ("SYNCOBJ_EVENTFD", nr::SYNCOBJ_EVENTFD),
+        ("MODE_SETCRTC", nr::MODE_SETCRTC),
+        ("MODE_PAGE_FLIP", nr::MODE_PAGE_FLIP),
+    ] {
+        let at = |size: usize| 0xc000_0000 | ((size as u32) << 16) | (0x64 << 8) | number;
+        assert!(is_drm_ioctl_nr(at(min), number, min), "{}", name);
+        assert!(
+            is_drm_ioctl_nr(at(min + 8), number, min),
+            "{}: a struct that grew is still it",
+            name
+        );
+        assert!(
+            !is_drm_ioctl_nr(at(min - 1), number, min),
+            "{}: one byte short of the struct",
+            name
+        );
+    }
+    // The floors themselves, against the commands a current libdrm encodes:
+    // the number alone says nothing about how much there is to read.
+    assert_eq!(ioc_size(DRM_IOCTL_MODE_ATOMIC), nr::MODE_ATOMIC.1);
+    assert_eq!(ioc_size(DRM_IOCTL_MODE_SETCRTC), nr::MODE_SETCRTC.1);
+    assert_eq!(ioc_size(DRM_IOCTL_MODE_PAGE_FLIP), nr::MODE_PAGE_FLIP.1);
+    assert_eq!(ioc_size(DRM_IOCTL_WAIT_VBLANK), nr::WAIT_VBLANK.1);
+}
