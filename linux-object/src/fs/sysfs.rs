@@ -298,6 +298,42 @@ fn block_size_sectors(index: usize) -> Option<usize> {
         .map(|b| b.block_count())
 }
 
+/// `/sys/devices/system/node/node0/cpulist`: the CPUs of the node as a
+/// range, which is how `cpulist_parse` reads one. A machine with one CPU
+/// says `0` rather than `0-0`, as Linux's `%*pbl` prints a single bit.
+fn cpulist_text(cpu_count: usize) -> String {
+    if cpu_count <= 1 {
+        String::from("0\n")
+    } else {
+        format!("0-{}\n", cpu_count - 1)
+    }
+}
+
+/// `/sys/devices/system/node/node0/cpumap`: the same set as a mask, the way
+/// `%*pb` prints one -- groups of 32 bits, eight hex digits each, HIGHEST
+/// group first and commas between, so CPU 0 is the lowest bit of the LAST
+/// group. A reader (`hwloc`, `numactl`, a runtime sizing its thread pool)
+/// splits on the commas and counts from the right.
+fn cpumap_text(cpu_count: usize) -> String {
+    let mut cpumap = String::new();
+    let num_groups = cpu_count.div_ceil(32);
+    for g in (0..num_groups).rev() {
+        let mut group_val = 0u32;
+        for i in 0..32 {
+            let cpu_idx = g * 32 + i;
+            if cpu_idx < cpu_count {
+                group_val |= 1 << i;
+            }
+        }
+        if !cpumap.is_empty() {
+            cpumap.push(',');
+        }
+        cpumap.push_str(&format!("{:08x}", group_val));
+    }
+    cpumap.push('\n');
+    cpumap
+}
+
 struct SysRootINode;
 
 impl SysRootINode {
@@ -1040,32 +1076,11 @@ impl INode for SysDevicesSystemNode0DirINode {
             "." => Ok(Arc::new(SysDevicesSystemNode0DirINode)),
             ".." => Ok(Arc::new(SysDevicesSystemNodeDirINode)),
             "cpulist" => {
-                let cpu_count = kernel_hal::cpu::cpu_count() as usize;
-                let cpulist = if cpu_count <= 1 {
-                    String::from("0\n")
-                } else {
-                    format!("0-{}\n", cpu_count - 1)
-                };
+                let cpulist = cpulist_text(kernel_hal::cpu::cpu_count() as usize);
                 Ok(Arc::new(Pseudo::new(&cpulist, FileType::File)))
             }
             "cpumap" => {
-                let cpu_count = kernel_hal::cpu::cpu_count() as usize;
-                let mut cpumap = String::new();
-                let num_groups = cpu_count.div_ceil(32);
-                for g in (0..num_groups).rev() {
-                    let mut group_val = 0u32;
-                    for i in 0..32 {
-                        let cpu_idx = g * 32 + i;
-                        if cpu_idx < cpu_count {
-                            group_val |= 1 << i;
-                        }
-                    }
-                    if !cpumap.is_empty() {
-                        cpumap.push(',');
-                    }
-                    cpumap.push_str(&format!("{:08x}", group_val));
-                }
-                cpumap.push('\n');
+                let cpumap = cpumap_text(kernel_hal::cpu::cpu_count() as usize);
                 Ok(Arc::new(Pseudo::new(&cpumap, FileType::File)))
             }
             _ => Err(FsError::EntryNotFound),
@@ -3785,6 +3800,8 @@ mod attr_tests;
 #[cfg(test)]
 mod input_tests;
 
+#[cfg(test)]
+mod node_tests;
 #[cfg(test)]
 mod usb_tests;
 

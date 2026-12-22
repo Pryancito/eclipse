@@ -1013,6 +1013,26 @@ mod termios_tests {
         t
     }
 
+    /// `BOTHER` has no number of its own: the speed lives in `c_ospeed`,
+    /// which a plain `struct termios` does not carry, so the number is not
+    /// there to be read. A `struct termios` says it as the console's
+    /// `B38400`, and `B0` (hang up) stays a zero.
+    #[test]
+    fn bother_has_no_number_of_its_own_and_b0_is_a_zero() {
+        assert_eq!(baud_of(CBAUDEX), None, "BOTHER names no number");
+        assert_eq!(baud_or_38400(CBAUDEX), 38400);
+
+        assert_eq!(baud_of(0), None, "B0 hangs up");
+        assert_eq!(baud_or_38400(0), 0, "and is not 38400");
+
+        // The two ends of the table, so the shift of the extended half is
+        // the one `tty_termios_baud_rate` uses.
+        assert_eq!(baud_of(0o15), Some(9600));
+        assert_eq!(baud_of(0o17), Some(38400));
+        assert_eq!(baud_of(CBAUDEX | 0o1), Some(57600));
+        assert_eq!(baud_of(CBAUDEX | 0o17), Some(4_000_000));
+    }
+
     #[test]
     fn the_signal_characters_are_the_ones_termbits_h_names() {
         // Indices into `c_cc` and the bytes a cooked terminal starts with.
