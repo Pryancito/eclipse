@@ -136,7 +136,7 @@ impl Process {
         self.map_of(CLIENT, base, length, offset, gpus, gpus.len() as u64)
     }
 
-    fn map_of(
+    pub(super) fn map_of(
         &self,
         h_client: u32,
         base: u64,
@@ -731,4 +731,173 @@ fn without_the_hatch_a_va_space_is_left_alone() {
     let payload = alloc_payload(32, FERMI_VASPACE_A, params.as_mut_ptr() as usize);
     assert!(rm_owned_va_space(&payload).is_none());
     assert_eq!(u32_at(&params, VASPACE_FLAGS), 0x48);
+}
+
+/// UVM_MAP_EXTERNAL_ALLOCATION of MEMORY on GPU0 with the whole
+/// `UvmGpuMappingAttributes` written out: mapping, caching, format,
+/// element bits and compression.
+fn map_with_kind(
+    process: &Process,
+    mapping: u32,
+    caching: u32,
+    format: u32,
+    element_bits: u32,
+    compression: u32,
+) -> u32 {
+    let mut params = vec![0u8; MAP_SIZE];
+    params[..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let at = MAP_ATTRIBUTES;
+    params[at..at + 16].copy_from_slice(&GPU0);
+    for (off, value) in [
+        (16, mapping),
+        (20, caching),
+        (24, format),
+        (28, element_bits),
+        (32, compression),
+    ] {
+        params[at + off..at + off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    params[MAP_COUNT..][..8].copy_from_slice(&1u64.to_le_bytes());
+    params[MAP_CLIENT..][..4].copy_from_slice(&CLIENT.to_le_bytes());
+    params[MAP_MEMORY..][..4].copy_from_slice(&MEMORY.to_le_bytes());
+    process.call(cmd::MAP_EXTERNAL_ALLOCATION, &mut params)
+}
+
+/// Every field of `UvmGpuMappingAttributes` is checked, and each is checked
+/// at its own last value: `uvm_api_caching_type_invalid`,
+/// `uvm_api_kind_type_invalid`. A kind the module accepts but the RM has
+/// never heard of is a surface the GPU reads with the wrong swizzle, which
+/// is garbage on screen and not an error anywhere.
+#[test]
+fn every_field_of_a_mapping_kind_is_checked_at_its_own_last_value() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(process.create_external_range(0x10_0000, 0x1000), NV_OK);
+    // Default kind: Default format with Default element bits, any known
+    // mapping and caching type.
+    assert_eq!(map_with_kind(&process, 1, 2, 0, 0, 0), NV_OK);
+    assert_eq!(map_with_kind(&process, 3, 1, 0, 0, 0), NV_OK);
+    // BlockLinear with each width the module knows (8, 16, 32, 64, 128 bits).
+    for bits in [1u32, 2, 4, 5, 6] {
+        assert_eq!(
+            map_with_kind(&process, 1, 0, 1, bits, 1),
+            NV_OK,
+            "element bits {}",
+            bits
+        );
+    }
+    // One past the last value of each field.
+    for (name, args) in [
+        ("caching", (1u32, 3u32, 0u32, 0u32, 0u32)),
+        ("format", (1, 0, 2, 1, 0)),
+        ("element bits", (1, 0, 1, 7, 0)),
+        ("compression", (1, 0, 0, 0, 2)),
+    ] {
+        let (m, c, f, e, z) = args;
+        assert_eq!(
+            map_with_kind(&process, m, c, f, e, z),
+            NV_ERR_INVALID_ARGUMENT,
+            "{} one past its last value",
+            name
+        );
+    }
+    // Element bits 3 is no width at all: the widths are a power-of-two list
+    // with a hole where 24 bits would be.
+    assert_eq!(
+        map_with_kind(&process, 1, 0, 1, 3, 0),
+        NV_ERR_INVALID_ARGUMENT
+    );
+    // Format and element bits are a default only together: BlockLinear with
+    // no width, and a width with no format, are both refused.
+    assert_eq!(
+        map_with_kind(&process, 1, 0, 1, 0, 0),
+        NV_ERR_INVALID_ARGUMENT,
+        "BlockLinear with Default element bits"
+    );
+    assert_eq!(
+        map_with_kind(&process, 1, 0, 0, 2, 0),
+        NV_ERR_INVALID_ARGUMENT,
+        "a width with Default format"
+    );
+}
+
+/// A mapping may name every GPU the ABI has room for, and the layouts of the
+/// commands that carry a GPU are the ones with a uuid in them.
+#[test]
+fn a_mapping_may_name_as_many_gpus_as_the_abi_has_room_for() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(process.create_external_range(0x10_0000, 0x1000), NV_OK);
+    let rw = [(GPU0, READ_WRITE_ATOMIC)];
+    // A count of exactly UVM_MAX_GPUS is the biggest legal one; the entries
+    // past the first name no GPU, which is why this is a device error and
+    // not an argument one.
+    assert_eq!(
+        process.map_of(CLIENT, 0x10_0000, 0x1000, 0, &rw, MAX_GPUS),
+        NV_ERR_INVALID_DEVICE
+    );
+    assert_eq!(
+        MAP_SIZE,
+        MAP_ATTRIBUTES + ATTRIBUTES_SIZE * MAX_GPUS as usize + 24
+    );
+    // `NvHandle hMemory` and then `NV_STATUS rmStatus`, last of the struct:
+    // the status of a map written anywhere else lands in a field libcuda
+    // reads as something of its own.
+    assert_eq!(MAP_STATUS, MAP_MEMORY + 4);
+    assert_eq!(MAP_SIZE, MAP_STATUS + 4);
+    // `UVM_SET_ACCESSED_BY` and `UVM_UNMAP_EXTERNAL` carry a GPU uuid after
+    // the range, so their params are the longer, gpu-range shape; the plain
+    // range commands have none.
+    for cmd in [
+        cmd::SET_ACCESSED_BY,
+        cmd::UNSET_ACCESSED_BY,
+        cmd::UNMAP_EXTERNAL,
+    ] {
+        assert_eq!(layout(cmd), Some((GPU_RANGE_SIZE, GPU_RANGE_STATUS)));
+    }
+    for cmd in [
+        cmd::FREE,
+        cmd::VALIDATE_VA_RANGE,
+        cmd::CREATE_EXTERNAL_RANGE,
+    ] {
+        assert_eq!(layout(cmd), Some((RANGE_SIZE, RANGE_STATUS)));
+    }
+    assert_eq!(GPU_RANGE_SIZE, GPU_RANGE_GPU + 16 + 8);
+}
+
+/// A refusal is written in `rmStatus`, which is the LAST field of
+/// `UVM_MAP_EXTERNAL_ALLOCATION_PARAMS`, and nowhere else. Asked through
+/// the same table the handler writes by, every offset agrees with itself;
+/// read at the offset the struct puts it at, a status written over
+/// `gpuAttributesCount` is a refusal libcuda never sees -- and a count it
+/// never sent.
+#[test]
+fn a_refused_map_says_so_in_the_last_field_of_its_params() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(process.create_external_range(0x10_0000, 0x1000), NV_OK);
+    let mut params = vec![0u8; MAP_SIZE];
+    params[..8].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    params[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    params[MAP_ATTRIBUTES..MAP_ATTRIBUTES + 16].copy_from_slice(&GPU0);
+    // A mapping type the module does not know, so the call is refused.
+    params[MAP_ATTRIBUTES + 16..MAP_ATTRIBUTES + 20].copy_from_slice(&4u32.to_le_bytes());
+    params[MAP_COUNT..][..8].copy_from_slice(&1u64.to_le_bytes());
+    params[MAP_CLIENT..][..4].copy_from_slice(&CLIENT.to_le_bytes());
+    params[MAP_MEMORY..][..4].copy_from_slice(&MEMORY.to_le_bytes());
+    assert_eq!(
+        process.call(cmd::MAP_EXTERNAL_ALLOCATION, &mut params),
+        NV_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        u32_at(&params, MAP_STATUS),
+        NV_ERR_INVALID_ARGUMENT,
+        "at the struct's own offset"
+    );
+    assert_eq!(
+        u64_at(&params, MAP_COUNT),
+        1,
+        "the count the caller sent is still there"
+    );
 }
