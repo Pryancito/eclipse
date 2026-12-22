@@ -794,3 +794,60 @@ async fn a_dump_is_read_one_message_at_a_time() {
     let done: u16 = NetlinkMessageType::Done.into();
     assert_eq!(kinds, [link, link, done]);
 }
+
+/// The bound of the queue of messages nobody asked for, which `recv` drains:
+/// sixty-four, like the `netlink_sendskb` of Linux keeps under its `rcvbuf`.
+/// A test in terms of the constant measures no value, so here is the number,
+/// and what the number has to be good for: a machine with sixteen cards
+/// dumping its addresses must fit whole, or `ip addr` would see a dump cut in
+/// the middle and ask again for ever.
+#[test]
+fn the_queue_of_unasked_messages_holds_sixty_four() {
+    assert_eq!(NETLINK_RX_QUEUE_MAX, 64);
+    const _: () = assert!(NETLINK_RX_QUEUE_MAX >= 16 * 2);
+}
+
+/// `RTA_OIF` is four bytes, and the process on the other end says how many it
+/// sends. Two bytes used to go into `copy_from_slice` of a four-byte array,
+/// which is a panic in the kernel for a message any program can write.
+#[test]
+fn a_card_number_of_the_wrong_size_is_no_panic() {
+    let _m = a_machine();
+    let nl = NetlinkSocketState::default();
+    let mut a = Vec::new();
+    push_rtattr_bytes(&mut a, RTA_DST, &[192, 168, 50, 0]);
+    push_rtattr_bytes(&mut a, RTA_OIF, &[1, 0]);
+    let req = request(NetlinkMessageType::NewRoute, 0, &rtmsg(AF_INET, 24), &a);
+    // No card said, so there is no card: `ENODEV`, not a dead machine.
+    assert_eq!(acked(&nl, &req), -(errno::ENODEV));
+}
+
+/// With no `RTA_DST`, the prefix still comes from `rtm_dst_len` of the header,
+/// for both families: `ip -6 route add` says a network of `::/N` that way.
+#[test]
+fn a_route_with_no_destination_takes_the_prefix_of_its_header() {
+    let six = request(NetlinkMessageType::NewRoute, 0, &rtmsg(AF_INET6, 64), &[]);
+    let (_, dst, _, _) = parse_route_request(&six).expect("parsed");
+    assert_eq!(dst.prefix_len(), 64);
+    assert!(matches!(dst, IpCidr::Ipv6(_)), "{:?}", dst);
+    let four = request(NetlinkMessageType::NewRoute, 0, &rtmsg(AF_INET, 8), &[]);
+    let (_, dst4, _, _) = parse_route_request(&four).expect("parsed");
+    assert_eq!(dst4.prefix_len(), 8);
+    assert!(matches!(dst4, IpCidr::Ipv4(_)), "{:?}", dst4);
+}
+
+/// A request with no family of its own and no destination (`AF_UNSPEC`, which
+/// is what `ip route add default via ...` leaves when it lets the gateway
+/// speak) takes the family OF THE GATEWAY: an IPv4 gateway is the way to
+/// `0.0.0.0/0`, never to `::/0`, or the route would be filed where no IPv4
+/// packet ever looks.
+#[test]
+fn a_gateway_alone_says_which_default_route_it_is() {
+    let mut a = Vec::new();
+    push_rtattr_bytes(&mut a, RTA_GATEWAY, &[192, 168, 1, 1]);
+    let req = request(NetlinkMessageType::NewRoute, 0, &rtmsg(0, 0), &a);
+    let (_, dst, gw, _) = parse_route_request(&req).expect("parsed");
+    assert!(matches!(dst, IpCidr::Ipv4(_)), "{:?}", dst);
+    assert_eq!(dst.prefix_len(), 0);
+    assert_eq!(gw, Some(IpAddress::v4(192, 168, 1, 1)));
+}
