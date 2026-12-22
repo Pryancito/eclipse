@@ -85,3 +85,29 @@ fn a_message_too_big_ever_is_emsgsize_on_a_full_queue_too() {
         assert_eq!(b.inner.lock().msg_room_need, 0, "no need recorded");
     }
 }
+
+/// `struct ucred` on the wire: `pid`, then `uid`, then `gid`, each four
+/// bytes in the machine's own order. The three are all `u32` on the wire,
+/// so a swapped pair or the other byte order reads as somebody else: a
+/// program that checks `SO_PEERCRED` against its own uid would let the
+/// wrong end through.
+#[test]
+fn the_credential_record_is_pid_then_uid_then_gid() {
+    let rec = ucred_bytes((0x0102_0304, 0x1112_1314, 0x2122_2324));
+    #[cfg(target_endian = "little")]
+    assert_eq!(
+        rec,
+        [
+            0x04, 0x03, 0x02, 0x01, // pid
+            0x14, 0x13, 0x12, 0x11, // uid
+            0x24, 0x23, 0x22, 0x21, // gid
+        ]
+    );
+    // What the other end reads back out of it.
+    let field =
+        |i: usize| u32::from_ne_bytes([rec[i * 4], rec[i * 4 + 1], rec[i * 4 + 2], rec[i * 4 + 3]]);
+    assert_eq!(
+        (field(0), field(1), field(2)),
+        (0x0102_0304, 0x1112_1314, 0x2122_2324)
+    );
+}

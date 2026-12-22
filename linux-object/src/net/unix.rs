@@ -2454,6 +2454,8 @@ mod dgram_address_tests;
 /// anyway (`waiting_room`, a park on a `WRITABLE` only that drain pulses)
 /// and never send again.
 #[cfg(test)]
+mod room_gate_tests;
+#[cfg(test)]
 mod room_waiter_cap_tests;
 
 #[cfg(test)]

@@ -1757,6 +1757,13 @@ impl FileLike for ServedTcpSocket {
 }
 
 #[cfg(test)]
+mod listen_tests;
+#[cfg(test)]
+mod loss_tests;
+#[cfg(test)]
+mod poll_tests;
+
+#[cfg(test)]
 mod tests {
     //! The stream socket against a stack that is the test, as the datagram
     //! socket's tests are.
