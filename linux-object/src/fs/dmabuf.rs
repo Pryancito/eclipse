@@ -537,6 +537,11 @@ mod prime_flags_tests {
     /// close-on-exec, and the two do not bleed into each other.
     #[test]
     fn the_word_maps_to_the_access_mode_and_the_cloexec_bit() {
+        // The two bits as libdrm writes them, which is where the word comes
+        // from: `DRM_CLOEXEC` IS `O_CLOEXEC` and `DRM_RDWR` IS `O_RDWR`, so
+        // the numbers are the ABI and not a naming of our own.
+        assert_eq!(DRM_CLOEXEC, 0o2000000);
+        assert_eq!(DRM_RDWR, 0o2);
         assert_eq!(prime_open_flags(0), OpenFlags::RDONLY);
         assert_eq!(prime_open_flags(DRM_RDWR), OpenFlags::RDWR);
         assert_eq!(

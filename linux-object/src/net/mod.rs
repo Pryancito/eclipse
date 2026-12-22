@@ -994,11 +994,17 @@ pub(crate) fn shutdown_sides(howto: usize) -> LxResult<(bool, bool)> {
 #[cfg(test)]
 pub(crate) static NET_TEST_LOCK: lock::Mutex<()> = lock::Mutex::new(());
 
+#[cfg(test)]
+mod addr_tests;
 /// A signal ends a blocking netlink or uevent read; see the module notes.
 #[cfg(test)]
 mod blocking_read_signal_tests;
 #[cfg(test)]
+mod call_tests;
+#[cfg(test)]
 mod ioctl_tests;
+#[cfg(test)]
+mod loopback_tx_tests;
 /// A card the tests plug in, and the `SIOC*` requests asked of it.
 #[cfg(test)]
 pub(crate) mod test_card;

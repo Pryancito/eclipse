@@ -325,6 +325,12 @@ fn the_bringup_pause_outlasts_a_served_cards_patience() {
     let served = pause_for(2);
     assert!(served > core::time::Duration::from_millis(BRINGUP_PATIENCE_MS));
     assert!(served >= SCANOUT_PAUSE_MAX);
+    // And the kernel's own, as a number: ninety seconds is the window a
+    // deferred console bring-up may hold the panel for. It is a watchdog, so
+    // what matters is that it ends -- a quarter of an hour of black screen is
+    // indistinguishable to the user from the permanent freeze this bound
+    // exists to make impossible.
+    assert_eq!(SCANOUT_PAUSE_MAX, core::time::Duration::from_secs(90));
 }
 
 /// `nvidia.nvkms` reaches the card's driver over the link, and what

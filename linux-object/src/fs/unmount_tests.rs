@@ -90,3 +90,109 @@ fn a_move_leaves_what_hangs_from_the_mount_it_covered() {
     move_entry(&mut t, "/a", "/m").unwrap();
     assert_eq!(targets(&t), ["/", "/a", "/a/b", "/m"]);
 }
+
+#[test]
+fn a_stack_on_the_root_gives_up_its_top_one_alone() {
+    // `pivot_root(".", ".")` leaves the old root stacked on `/`, and that top
+    // one can go; `/` with a single mount on it is every process's root and
+    // Linux answers `EBUSY` ([`unmount_in`] itself refuses it outright).
+    let t = table(&[("rootfs", "/"), ("a", "/a"), ("old", "/")]);
+    let plan = unmount_in_stacked(&t, "/", false).unwrap();
+    assert_eq!(
+        plan.ids,
+        [t[2].id],
+        "the top one at the point, not the first"
+    );
+    let one = table(&[("rootfs", "/"), ("a", "/a")]);
+    assert_eq!(
+        unmount_in_stacked(&one, "/", false).err(),
+        Some(LxError::EBUSY),
+        "a root with nothing stacked on it stays"
+    );
+    assert_eq!(
+        unmount_in_stacked(&[], "/", true).err(),
+        Some(LxError::EBUSY)
+    );
+    let alone = table(&[("rootfs", "/")]);
+    assert_eq!(
+        unmount_in_stacked(&alone, "/", true).err(),
+        Some(LxError::EBUSY),
+        "nothing hangs off it, and it is still the root"
+    );
+}
+
+#[test]
+fn a_lock_is_read_off_the_top_mount_at_the_point() {
+    // Init mounts over the kernel's own, so the mount a path leads to is the
+    // top one there: a lock read off the one underneath refuses a `umount`
+    // that Linux allows, and missing one allows a `umount` that hands a
+    // less privileged namespace what its parent locked.
+    let t = table(&[("rootfs", "/"), ("kernel", "/a"), ("init", "/a")]);
+    t[1].state.lock();
+    assert!(!top_locked(&t, "/a"), "the one underneath is not the one");
+    t[2].state.lock();
+    assert!(top_locked(&t, "/a"));
+    assert!(!top_locked(&t, "/b"));
+}
+
+#[test]
+fn a_lock_below_a_path_is_under_it_and_not_at_it_nor_beside_it() {
+    // `MS_REC` off: what the move may not take along is a locked mount
+    // *under* the path. The mount at the path itself is the one being moved,
+    // and `/ab` is a different directory whose name merely starts the same.
+    let t = table(&[("rootfs", "/"), ("a", "/a"), ("b", "/a/b"), ("ab", "/ab")]);
+    t[1].state.lock();
+    assert!(!has_locked_below(&t, "/a"), "the mount at the path itself");
+    t[3].state.lock();
+    assert!(!has_locked_below(&t, "/a"), "/ab is not under /a");
+    t[2].state.lock();
+    assert!(has_locked_below(&t, "/a"));
+    assert!(has_locked_below(&t, "/"), "everything is under the root");
+    // The root is the one case where the path is a prefix of itself: the
+    // mount AT `/` is the one being moved, not one under it.
+    let r = table(&[("rootfs", "/")]);
+    r[0].state.lock();
+    assert!(!has_locked_below(&r, "/"));
+}
+
+#[test]
+fn a_remount_bind_may_say_rw_over_a_volume_opened_read_only() {
+    // `do_reconfigure_mnt`: a `remount,bind` changes the mount's own flags,
+    // which Linux allows over a filesystem opened read-only -- the write is
+    // still refused by the filesystem. Without the exemption, bubblewrap's
+    // `--ro-bind` followed by a `remount,bind,ro` got `EROFS` and the sandbox
+    // never started.
+    let mut t = table(&[("rootfs", "/"), ("img", "/a")]);
+    t[1].state.set_opened_read_only();
+    assert_eq!(
+        remount_entry(&mut t, "/a", 0, "rw").err(),
+        Some(LxError::EROFS),
+        "rw over a volume that refuses every write"
+    );
+    assert!(remount_entry(&mut t, "/a", mount_state::MS_BIND, "rw").is_ok());
+    assert!(
+        remount_entry(&mut t, "/a", 0, "ro").is_ok(),
+        "ro is no change"
+    );
+}
+
+#[test]
+fn a_move_onto_the_root_does_not_double_its_slash() {
+    // The only target that keeps a trailing slash once normalized is `/`
+    // itself, so a mount moved there used to name what hung under it
+    // `//d`, a path no lookup and no `/proc/mounts` reader ever matches.
+    let mut t = table(&[("rootfs", "/old"), ("b", "/run/b"), ("d", "/run/b/d")]);
+    move_entry(&mut t, "/run/b", "/").unwrap();
+    assert_eq!(targets(&t), ["/old", "/", "/d"]);
+}
+
+#[test]
+fn every_recorded_mount_counts_as_a_change() {
+    // `ns->event`: a reader polling `/proc/<pid>/mountinfo` wakes when this
+    // moves, so a mount that does not count it is a change the reader never
+    // hears about.
+    let before = mount_events();
+    let mut t = Vec::new();
+    record_mount(&mut t, new_mount_entry("tmpfs", "/t", "tmpfs", "rw", None));
+    assert!(mount_events() > before, "{} -> {}", before, mount_events());
+}

@@ -109,3 +109,13 @@ fn the_console_trace_is_bounded_however_long_the_storm_runs() {
         "the budget is spent exactly once, not per call",
     );
 }
+
+/// The size of that budget, as a number: eight covers both buffers of a
+/// double-buffered swapchain several times over -- enough to tell a one-off
+/// from a steady state -- and stays far short of a line a frame. One would
+/// make every storm look like a one-off; a per-frame line on a slow serial
+/// console has wedged spinlocks on this path before.
+#[test]
+fn the_trace_budget_is_eight_lines() {
+    assert_eq!(PRESENT_FAIL_TRACE_BUDGET, 8);
+}
