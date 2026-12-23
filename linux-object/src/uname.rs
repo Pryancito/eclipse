@@ -41,12 +41,12 @@ pub const OS_TYPE: &str = "Eclipse";
 /// containers (pressure-vessel runs everything on the runtime's glibc 2.31)
 /// died at once with "FATAL: kernel too old". Newer host glibcs (2.36+) no
 /// longer check, which is why it went unseen.
-pub const ECLIPSE_VERSION: &str = "0.9.0";
+pub const ECLIPSE_VERSION: &str = "0.9.0-rc1";
 #[cfg(target_os = "none")]
-pub const OS_RELEASE: &str = "0.9.0";
+pub const OS_RELEASE: &str = "0.9.0-rc1";
 /// LibOS builds keep their distinguishing suffix, still in parseable form.
 #[cfg(not(target_os = "none"))]
-pub const OS_RELEASE: &str = "0.9.0-libos";
+pub const OS_RELEASE: &str = "0.9.0-rc1-libos";
 
 /// Maximum length of a host or domain name, per POSIX HOST_NAME_MAX on Linux
 /// (`sethostname(2)` answers EINVAL above this).
