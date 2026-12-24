@@ -751,6 +751,128 @@ mod tests {
         );
     }
 
+    /// What a write would take off the user's buffer, asked at each of the
+    /// three lines that answer it: the largest count there is, the socket's
+    /// own size, and the room left in the peer. A stream takes what fits and
+    /// says so; a datagram is all or nothing, and its two refusals are not
+    /// the same answer to a caller -- `OUT_OF_RANGE` is a buffer that will
+    /// never fit, `SHOULD_WAIT` is one that would fit in an empty socket.
+    #[test]
+    fn what_a_write_would_take_is_measured_at_each_of_its_three_lines() {
+        let (end0, _end1) = Socket::create(0).unwrap();
+        // The count is a `u32` to the caller: the largest one there is still
+        // names a write -- of as much of it as fits -- and one more names
+        // nothing at all.
+        assert_eq!(end0.write_size(u32::MAX as usize), Ok(SOCKET_SIZE));
+        assert_eq!(
+            end0.write_size(u32::MAX as usize + 1),
+            Err(ZxError::INVALID_ARGS)
+        );
+        assert_eq!(end0.write(&[7u8; 1024]), Ok(1024));
+        let rest = SOCKET_SIZE - 1024;
+        assert_eq!(end0.write_size(rest), Ok(rest), "exactly the room left");
+        assert_eq!(
+            end0.write_size(rest + 1),
+            Ok(rest),
+            "a stream takes the room there is and leaves the rest"
+        );
+
+        let (end0, _end1) = Socket::create(1).unwrap();
+        assert_eq!(end0.write_size(SOCKET_SIZE), Ok(SOCKET_SIZE));
+        assert_eq!(
+            end0.write_size(SOCKET_SIZE + 1),
+            Err(ZxError::OUT_OF_RANGE),
+            "a datagram longer than the socket will never fit"
+        );
+        assert_eq!(end0.write(&[7u8; 1024]), Ok(1024));
+        let rest = SOCKET_SIZE - 1024;
+        assert_eq!(end0.write_size(rest), Ok(rest), "exactly the room left");
+        assert_eq!(
+            end0.write_size(rest + 1),
+            Err(ZxError::SHOULD_WAIT),
+            "a datagram is all or nothing"
+        );
+    }
+
+    /// A write takes the room there is: a stream fills it and says how much
+    /// it took, a datagram that does not fit takes nothing at all and leaves
+    /// the socket exactly as it was. Both are measured with room left over --
+    /// a FULL socket is refused one line earlier, where the clamp and the
+    /// refusal cannot be told apart.
+    #[test]
+    fn a_write_takes_the_room_there_is_and_a_datagram_that_does_not_fit_takes_none() {
+        let (end0, end1) = Socket::create(0).unwrap();
+        end0.write(&[1u8; SOCKET_SIZE - 1024]).unwrap();
+        assert_eq!(
+            end0.write(&[2u8; 2048]),
+            Ok(1024),
+            "a stream takes the room there is"
+        );
+        assert_eq!(end1.get_info().rx_buf_size as usize, SOCKET_SIZE);
+        assert_eq!(end1.get_info().rx_buf_available as usize, SOCKET_SIZE);
+
+        let (end0, end1) = Socket::create(1).unwrap();
+        end0.write(&[1u8; SOCKET_SIZE - 1024]).unwrap();
+        assert_eq!(
+            end0.write(&[2u8; 2048]),
+            Err(ZxError::SHOULD_WAIT),
+            "a datagram that does not fit must wait, not be cut short"
+        );
+        assert_eq!(
+            end1.get_info().rx_buf_size as usize,
+            SOCKET_SIZE - 1024,
+            "a refused datagram left bytes behind"
+        );
+        // And the one that fits exactly goes in.
+        assert_eq!(end0.write(&[3u8; 1024]), Ok(1024));
+        assert_eq!(end1.get_info().rx_buf_size as usize, SOCKET_SIZE);
+    }
+
+    /// A threshold signal says "at least this much": it goes away when the
+    /// count falls BELOW the threshold, not when it reaches it. The tests
+    /// above cross each threshold in one step from above to below, where
+    /// reaching it and passing it are the same write and the same read.
+    #[test]
+    fn a_threshold_signal_stands_while_the_count_is_still_at_the_threshold() {
+        let (end0, _end1) = Socket::create(0).unwrap();
+        end0.set_write_threshold(10).unwrap();
+        assert!(end0.signal().contains(Signal::SOCKET_WRITE_THRESHOLD));
+        // Room of exactly ten is still room for ten.
+        end0.write(&[0; SOCKET_SIZE - 10]).unwrap();
+        assert!(
+            end0.signal().contains(Signal::SOCKET_WRITE_THRESHOLD),
+            "ten bytes of room stopped being room for ten"
+        );
+        end0.write(&[0; 1]).unwrap();
+        assert!(!end0.signal().contains(Signal::SOCKET_WRITE_THRESHOLD));
+
+        let (end0, end1) = Socket::create(0).unwrap();
+        end1.set_read_threshold(10).unwrap();
+        end0.write(&[0; 11]).unwrap();
+        assert!(end1.signal().contains(Signal::SOCKET_READ_THRESHOLD));
+        // Ten bytes left to read are still ten bytes to read.
+        assert_eq!(end1.read(false, &mut [0; 1]), Ok(1));
+        assert!(
+            end1.signal().contains(Signal::SOCKET_READ_THRESHOLD),
+            "ten bytes to read stopped being ten to read"
+        );
+        assert_eq!(end1.read(false, &mut [0; 1]), Ok(1));
+        assert!(!end1.signal().contains(Signal::SOCKET_READ_THRESHOLD));
+
+        // And a threshold SET to exactly the room there is asserts at once:
+        // "equal to or greater than this value" is what the property says.
+        let (end0, _end1) = Socket::create(0).unwrap();
+        end0.write(&[0; SOCKET_SIZE - 10]).unwrap();
+        end0.set_write_threshold(10).unwrap();
+        assert!(
+            end0.signal().contains(Signal::SOCKET_WRITE_THRESHOLD),
+            "room for exactly ten is room for ten"
+        );
+        end0.write(&[0; 1]).unwrap();
+        end0.set_write_threshold(10).unwrap();
+        assert!(!end0.signal().contains(Signal::SOCKET_WRITE_THRESHOLD));
+    }
+
     #[test]
     fn test_basics() {
         assert_eq!(Socket::create(1 << 10).unwrap_err(), ZxError::INVALID_ARGS);
