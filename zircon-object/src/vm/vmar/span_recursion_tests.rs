@@ -301,3 +301,52 @@ fn dontneed_adjacent_to_a_child_vmar_does_not_reach_it() {
     assert_eq!(far_vmo.test_read(0), 1, "the far child was reached");
     assert_eq!(far_vmo.test_read(1), 2, "the far child was reached");
 }
+
+/// A child VMAR of `pages` pages at `at_page`, with one mapping of its own
+/// filling it.
+fn child_at(root: &Arc<VmAddressRegion>, at_page: usize, pages: usize) -> Arc<VmAddressRegion> {
+    let child = root
+        .allocate_at(
+            at_page * PAGE_SIZE,
+            pages * PAGE_SIZE,
+            VmarFlags::CAN_MAP_RXW,
+            PAGE_SIZE,
+        )
+        .expect("child VMAR");
+    child
+        .map_at(0, anon_vmo(pages), 0, pages * PAGE_SIZE, rw())
+        .expect("mapping inside the child");
+    child
+}
+
+/// An `mprotect` that begins inside one sub-region and ends inside the next
+/// (a PIE's segments and the vDSO land exactly like this) is covered by the
+/// two of them: each one covers the part of the range it reaches, and a
+/// sub-region the range does not touch covers nothing at all.
+///
+/// Counting a whole sub-region for a range that only dips into it says the
+/// range is covered twice over, and the call that would have changed the
+/// permissions answers `NOT_FOUND` instead. Counting a sub-region the range
+/// never reaches subtracts an address below the range from one above it.
+#[test]
+fn a_protect_counts_each_sub_region_for_the_part_of_the_range_it_reaches() {
+    let root = VmAddressRegion::new_root();
+    let base = root.addr();
+    // One that ends where the range begins, the two the range dips into, and
+    // one well above it.
+    child_at(&root, 0, 2);
+    child_at(&root, 2, 2);
+    child_at(&root, 4, 2);
+    child_at(&root, 7, 2);
+    // From the middle of the second sub-region to the middle of the third.
+    root.protect(base + 3 * PAGE_SIZE, 2 * PAGE_SIZE, rw())
+        .expect("the range is covered by the two sub-regions it reaches");
+    // And the range that reaches past every sub-region is not covered: the
+    // sum is the whole check, so it answers for itself.
+    assert_eq!(
+        root.protect(base + 5 * PAGE_SIZE, 3 * PAGE_SIZE, rw())
+            .err(),
+        Some(ZxError::NOT_FOUND),
+        "the page between the sub-regions was counted as covered"
+    );
+}

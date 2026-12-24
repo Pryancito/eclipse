@@ -966,3 +966,117 @@ fn an_unaligned_child_offset_is_refused() {
     );
     assert!(vmo.create_child(false, PAGE_SIZE, PAGE_SIZE).is_ok());
 }
+
+/// What a snapshot inherits when the leaf it was split from dies: the hidden
+/// node hands over the pages its WINDOW reaches and no others. The page just
+/// past the window belongs to nobody -- handing it over puts a frame at an
+/// index past the end of a two-page object, where nothing ever looks for it
+/// again and no `decommit` or `Drop` of the snapshot can reach it; the page
+/// below the window is not even an index this snapshot can name (the merge
+/// subtracts the window's start from it).
+#[test]
+fn a_snapshot_inherits_the_pages_its_window_reaches_and_no_others() {
+    let vmo = VmObject::new_paged(4);
+    for page in 0..4 {
+        vmo.test_write(page, page as u8 + 1);
+    }
+    // A window over the middle two pages, so there is a page of the parent on
+    // each side of it.
+    let snap = vmo
+        .create_child(false, PAGE_SIZE, 2 * PAGE_SIZE)
+        .expect("snapshot");
+    // The leaf the snapshot was split from dies: the hidden node collapses
+    // into the snapshot.
+    drop(vmo);
+    assert_eq!(
+        snap.test_read(0),
+        2,
+        "the first page of the window was lost"
+    );
+    assert_eq!(
+        snap.test_read(1),
+        3,
+        "the second page of the window was lost"
+    );
+    assert!(
+        snap.committed_paddr(2).is_none(),
+        "a page past the window came over, at an index the object does not have"
+    );
+}
+
+/// A leaf that zeroes a whole page gives the frame up, and the hidden node
+/// hands it to the SIBLING only where the sibling's window reaches: the page
+/// just past the window is nobody's, and the page below it is not an index
+/// the sibling can name at all.
+#[test]
+fn a_page_given_up_goes_to_the_sibling_only_inside_the_siblings_window() {
+    let vmo = VmObject::new_paged(4);
+    for page in 0..4 {
+        vmo.test_write(page, page as u8 + 1);
+    }
+    let snap = vmo
+        .create_child(false, PAGE_SIZE, 2 * PAGE_SIZE)
+        .expect("snapshot");
+    // The leaf writes the page just above the window and the one just below
+    // it, so that it owns a copy of each and the hidden node still holds the
+    // frame underneath, and then gives both of them up.
+    vmo.zero(3 * PAGE_SIZE, PAGE_SIZE).unwrap();
+    vmo.zero(0, PAGE_SIZE).unwrap();
+    assert!(
+        snap.committed_paddr(2).is_none(),
+        "the page above the window came over, past the end of the object"
+    );
+    // The window itself is untouched, and still reads through the parent.
+    assert_eq!(snap.test_read(0), 2);
+    assert_eq!(snap.test_read(1), 3);
+    // The pages the original gave up read back as zero for it alone.
+    assert_eq!(vmo.test_read(0), 0);
+    assert_eq!(vmo.test_read(3), 0);
+}
+
+/// A snapshot that wrote a page of its own keeps what it wrote when the leaf
+/// it was split from dies. The hidden node hands its frames to the survivor,
+/// and the survivor's own copy is the newer one: handing a frame over on top
+/// of it puts the bytes from before the snapshot's write back in place, which
+/// is a silent data loss no read can tell from a correct one.
+#[test]
+fn a_snapshot_keeps_its_own_copy_when_the_tree_collapses_onto_it() {
+    let vmo = VmObject::new_paged(4);
+    for page in 0..4 {
+        vmo.test_write(page, page as u8 + 1);
+    }
+    let snap = vmo
+        .create_child(false, PAGE_SIZE, 2 * PAGE_SIZE)
+        .expect("snapshot");
+    snap.test_write(0, 0xee);
+    drop(vmo);
+    assert_eq!(snap.test_read(0), 0xee, "the collapse undid the write");
+    // The page it never wrote still comes over from the hidden node.
+    assert_eq!(snap.test_read(1), 3);
+}
+
+/// The same rule on the other path: a page the OTHER leaf gives up is handed
+/// to this one only if this one has no copy of its own at that index.
+#[test]
+fn a_page_the_other_leaf_gives_up_does_not_land_on_a_copy_of_our_own() {
+    let vmo = VmObject::new_paged(4);
+    for page in 0..4 {
+        vmo.test_write(page, page as u8 + 1);
+    }
+    let snap = vmo
+        .create_child(false, PAGE_SIZE, 2 * PAGE_SIZE)
+        .expect("snapshot");
+    // Both leaves write the same page of the hidden node, so each owns a copy
+    // of it and the node still holds the frame they were split from.
+    snap.test_write(0, 0xee);
+    vmo.test_write(1, 0x11);
+    // Now the other leaf gives its page up: the frame underneath is nobody's,
+    // because the only leaf whose window reaches it has its own.
+    vmo.zero(PAGE_SIZE, PAGE_SIZE).unwrap();
+    assert_eq!(
+        snap.test_read(0),
+        0xee,
+        "the page given up landed on our copy"
+    );
+    assert_eq!(vmo.test_read(1), 0);
+}
