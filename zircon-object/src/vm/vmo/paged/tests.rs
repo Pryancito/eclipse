@@ -966,3 +966,121 @@ fn an_unaligned_child_offset_is_refused() {
     );
     assert!(vmo.create_child(false, PAGE_SIZE, PAGE_SIZE).is_ok());
 }
+
+/// What a window of a snapshot has committed in it: the pages of its own,
+/// plus the ones it still reads through its parent -- and only those
+/// INSIDE the window asked about. A count is asked for a window and has
+/// to answer for that window and not for everything the object can reach:
+/// `/proc/<pid>/statm` asks once per mapping, and a mapping's window is
+/// mostly holes.
+#[test]
+fn counting_a_window_of_a_snapshot_answers_for_that_window_only() {
+    let vmo = VmObject::new_paged(4);
+    for i in 0..4 {
+        vmo.test_write(i, 1);
+    }
+    let snap = vmo.create_child(true, 0, 4 * PAGE_SIZE).unwrap();
+    // Nothing of its own yet: those four pages are the original's.
+    assert_eq!(snap.committed_pages_in_range(0, 4), 0);
+    // The original writes two of them, which splits those two: the
+    // snapshot reads the frames they were and is charged for them.
+    vmo.test_write(0, 2);
+    vmo.test_write(1, 2);
+    assert_eq!(snap.committed_pages_in_range(0, 4), 2);
+    assert_eq!(
+        snap.committed_pages_in_range(0, 1),
+        1,
+        "the count of one page counted every page the snapshot can reach"
+    );
+    assert_eq!(snap.committed_pages_in_range(1, 2), 1);
+    assert_eq!(snap.committed_pages_in_range(2, 4), 0);
+    assert_eq!(snap.committed_pages_in_range(1, 1), 0);
+    assert_eq!(
+        snap.test_read(0),
+        1,
+        "the snapshot still reads the old page"
+    );
+}
+
+/// A copying fork is refused for each of its reasons ON ITS OWN. They are
+/// four conditions in one `if`, and a test that trips several at once
+/// cannot tell which one answered -- nor notice when one stops being
+/// asked at all.
+#[test]
+fn a_copying_fork_is_refused_for_each_reason_on_its_own() {
+    // A child of someone: its pages are not all its own to copy.
+    let vmo = VmObject::new_paged(2);
+    let child = vmo.create_child(false, 0, 2 * PAGE_SIZE).unwrap();
+    assert_eq!(child.fork_copy().err(), Some(ZxError::NOT_SUPPORTED));
+
+    // A pinned page: a device holds that address.
+    let vmo = VmObject::new_paged(2);
+    vmo.commit_page(0, MMUFlags::READ).unwrap();
+    vmo.pin(0, PAGE_SIZE).unwrap();
+    assert_eq!(vmo.fork_copy().err(), Some(ZxError::NOT_SUPPORTED));
+
+    // A cache policy that is not the ordinary one.
+    let vmo = VmObject::new_paged(2);
+    vmo.set_cache_policy(CachePolicy::Uncached).unwrap();
+    assert_eq!(vmo.fork_copy().err(), Some(ZxError::NOT_SUPPORTED));
+
+    // Contiguous pages: the copy would not be contiguous.
+    let vmo = VmObject::new_contiguous(2, 12).unwrap();
+    assert_eq!(vmo.fork_copy().err(), Some(ZxError::NOT_SUPPORTED));
+
+    // And one with none of the four reasons is copied, bytes and all.
+    let vmo = VmObject::new_paged(2);
+    vmo.test_write(1, 7);
+    let copy = vmo.fork_copy().unwrap();
+    assert_eq!(copy.test_read(1), 7);
+}
+
+/// A cache policy may be set while pages are already committed only when
+/// the policy it is leaving is the ordinary one: that is the transition
+/// the device drivers do (commit, then turn the cache off for the
+/// buffer). Leaving any other policy with pages still there is refused,
+/// because those pages are already mapped as that policy says.
+#[test]
+fn a_cache_policy_is_set_over_committed_pages_only_on_the_way_out_of_cached() {
+    let vmo = VmObject::new_paged(2);
+    vmo.commit_page(0, MMUFlags::WRITE).unwrap();
+    assert_eq!(
+        vmo.set_cache_policy(CachePolicy::Uncached),
+        Ok(()),
+        "turning the cache off for pages already committed is the point"
+    );
+    assert_eq!(
+        vmo.set_cache_policy(CachePolicy::WriteCombining),
+        Err(ZxError::BAD_STATE),
+        "those pages are already mapped uncached"
+    );
+    // With nothing committed there is nothing already mapped, so any
+    // policy still goes.
+    let vmo = VmObject::new_paged(2);
+    vmo.set_cache_policy(CachePolicy::Uncached).unwrap();
+    assert_eq!(vmo.set_cache_policy(CachePolicy::WriteCombining), Ok(()));
+}
+
+/// Neither a policy other than the ordinary one nor a pinned page lets an
+/// object be cloned, and each refuses on its own: a clone would read the
+/// same frames through a hidden parent that knows nothing of either.
+#[test]
+fn an_uncached_or_pinned_object_refuses_a_clone_for_its_own_reason() {
+    let vmo = VmObject::new_paged(2);
+    vmo.set_cache_policy(CachePolicy::Uncached).unwrap();
+    assert_eq!(
+        vmo.create_child(false, 0, 2 * PAGE_SIZE).err(),
+        Some(ZxError::BAD_STATE)
+    );
+
+    let vmo = VmObject::new_paged(2);
+    vmo.commit_page(0, MMUFlags::READ).unwrap();
+    vmo.pin(0, PAGE_SIZE).unwrap();
+    assert_eq!(
+        vmo.create_child(false, 0, 2 * PAGE_SIZE).err(),
+        Some(ZxError::BAD_STATE)
+    );
+    // And once it is unpinned it clones like any other.
+    vmo.unpin(0, PAGE_SIZE).unwrap();
+    assert!(vmo.create_child(false, 0, 2 * PAGE_SIZE).is_ok());
+}
