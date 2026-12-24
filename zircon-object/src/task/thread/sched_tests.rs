@@ -1004,3 +1004,38 @@ fn idle_and_fifo_threads_are_outside_the_wake_floor() {
     assert!(t.sched_may_preempt_on_wake());
     assert_eq!(t.sched_wake_preempt_floor_end(), None);
 }
+
+/// A clock near the end of what a `u64` of nanoseconds can name -- 584
+/// years of uptime, or an hour after a boot that set the clock from a
+/// battery that was flat -- must not send a deadline round to the past.
+/// Every sum on this path saturates, so `u64::MAX` is a deadline that
+/// never comes and not one that already went. The tests above all work
+/// with a clock around a second, where no sum is near the end of anything.
+#[test]
+fn a_deadline_near_the_end_of_the_clock_saturates_instead_of_wrapping() {
+    // The remainder a resumption gets back: five nanoseconds in hand, and
+    // a clock with nowhere left to put them.
+    assert_eq!(resume_slice_end(u64::MAX, 5, 0, 10), u64::MAX);
+    // Whether a wake may take the CPU: the horizon a whole slice away
+    // cannot be a horizon that went round, or every slice looks like the
+    // backwards-clock case and every wake gets the CPU.
+    assert!(!wake_preempt_allowed(u64::MAX - 1, u64::MAX, 10, 100));
+    // Where the RUN_TO_PARITY floor ends: never past the slice, and never
+    // a floor that is already behind us.
+    assert_eq!(
+        wake_preempt_floor_end(u64::MAX - 10, u64::MAX, 20, 1_000),
+        Some(u64::MAX)
+    );
+}
+
+/// A deadline that is exactly now is a slice that is over, and a wake takes
+/// the CPU: what is left of an expired slice is not a run length, and
+/// measuring the floor against it says this thread ran a whole slice when
+/// it ran none of it.
+#[test]
+fn a_deadline_that_is_exactly_now_lets_a_wake_through() {
+    assert!(wake_preempt_allowed(1_000, 1_000, 10, 100));
+    // And one nanosecond of slice later, with a floor it has not reached,
+    // the same wake is denied: the two answers are one nanosecond apart.
+    assert!(!wake_preempt_allowed(1_000, 1_001, 10, 100));
+}
