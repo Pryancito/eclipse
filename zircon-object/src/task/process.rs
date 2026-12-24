@@ -3311,6 +3311,68 @@ mod threads_walk_tests {
             "the list taken before is still whole and still usable"
         );
     }
+
+    /// The three numbers of a `Vec` header, at each of their limits. Every
+    /// one of them is a bound a smash has to cross, and a bound that answers
+    /// one value too soon throws away a list that was never smashed: the
+    /// whole thread list of a process, at the moment it is exiting, on the
+    /// word of a check that was meant to be free.
+    #[test]
+    fn a_vec_header_is_plausible_right_up_to_each_of_its_limits() {
+        let align = arc_alloc_align::<Thread>();
+        let addr = MIN_OBJECT_ADDR.next_multiple_of(align);
+        // A capacity of exactly the largest plausible one is still plausible;
+        // one more is not.
+        assert!(
+            vec_header_looks_live(addr, 0, MAX_PLAUSIBLE_THREADS, align),
+            "a capacity of exactly the largest plausible one"
+        );
+        assert!(
+            !vec_header_looks_live(addr, 0, MAX_PLAUSIBLE_THREADS + 1, align),
+            "a capacity past the largest plausible one"
+        );
+        // A buffer at exactly the lowest address an object can have is still
+        // an object; a page below it is not.
+        assert!(
+            vec_header_looks_live(MIN_OBJECT_ADDR, 1, 1, 1),
+            "a buffer at exactly the lowest object address"
+        );
+        assert!(
+            !vec_header_looks_live(MIN_OBJECT_ADDR - 1, 1, 1, 1),
+            "a buffer below the lowest object address"
+        );
+        // And the other three answers, so the boundaries above are not the
+        // only thing holding the check up: as many entries as the capacity is
+        // fine, one more is not, and an empty header owns no buffer at all.
+        assert!(vec_header_looks_live(addr, 4, 4, align));
+        assert!(!vec_header_looks_live(addr, 5, 4, align));
+        assert!(vec_header_looks_live(0x71, 0, 0, align), "an empty header");
+        assert!(!vec_header_looks_live(0x71, 1, 0, align));
+        assert!(
+            !vec_header_looks_live(addr + 1, 1, 1, align),
+            "a buffer that is not aligned for what it holds"
+        );
+    }
+
+    /// A process's CPU time is user plus system, and the two halves together
+    /// can reach the end of the clock: a machine that has been up for
+    /// hundreds of years, or one whose clock started at a number a dead
+    /// battery chose. A sum that wraps there reports a process that has
+    /// barely run, and `ZX_INFO_TASK_RUNTIME` is what a scheduler and
+    /// `getrusage` read.
+    #[test]
+    fn the_cpu_time_of_a_process_saturates_instead_of_wrapping() {
+        let (proc, threads) = a_process_with(1);
+        let half = 1u64 << 63;
+        threads[0].time_add(u128::from(half));
+        threads[0].sys_time_add(half);
+        assert_eq!(
+            proc.get_runtime_info().cpu_time,
+            u64::MAX,
+            "user and system time together ran past the end of the clock"
+        );
+        release(&proc);
+    }
 }
 
 #[cfg(test)]
