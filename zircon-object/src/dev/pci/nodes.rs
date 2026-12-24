@@ -3534,3 +3534,6 @@ mod legacy_irq_tests {
 
 #[cfg(test)]
 mod allocation_tests;
+
+#[cfg(test)]
+mod probe_and_pin_tests;
