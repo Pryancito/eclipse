@@ -4312,6 +4312,10 @@ mod mapping_lookup_tests;
 #[cfg(test)]
 mod span_recursion_tests;
 
+/// Neighbours that only touch a range, and a lookup on a first byte.
+#[cfg(test)]
+mod neighbour_tests;
+
 /// Which refusal a user pointer range gets, and for which of its pages.
 #[cfg(test)]
 mod check_user_range_tests;
