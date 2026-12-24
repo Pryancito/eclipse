@@ -356,3 +356,36 @@ fn the_irq_modes_a_device_offers_follow_its_pin_and_its_capabilities() {
         Some(ZxError::BAD_STATE)
     );
 }
+
+/// Which free space a window firmware already placed comes out of is
+/// decided by where the window ENDS, not where it starts: one that ends
+/// on the last byte below four gigabytes is still a low window, and is
+/// kept where it is. (The one above the line is
+/// `a_64_bit_window_goes_high_when_there_is_high_space`; the one that
+/// straddles it belongs to neither and is moved, which is
+/// `a_window_outside_the_bridges_space_is_moved_into_it`.)
+#[test]
+fn a_window_that_ends_on_the_last_byte_below_four_gigabytes_is_a_low_window() {
+    let bus = PCIeBusDriver::new();
+    let mut space = ConfigSpace::new();
+    space.poke32(BAR0, 0xffff_f000);
+    space.poke16(PciReg16::Command as usize, PCI_COMMAND_MEM_EN);
+    let dev = a_device(space.config());
+    // Free space well below the window too, so that a window taken as
+    // out of place would be given a different address and say so.
+    let _root = under_a_root(&bus, &dev, Some((0xf000_0000, 0x1000_0000)), None, None);
+    bar(&dev, 0, true, false, 0x1000, 0xffff_f000);
+    assert_eq!(dev.allocate_bars(), Ok(()));
+    assert_eq!(dev.get_bar(0).unwrap().bus_addr, 0xffff_f000);
+    assert_eq!(
+        dev.get_bar(0).unwrap().allocation,
+        Some((0xffff_f000, 0x1000))
+    );
+    assert_eq!(space.peek32(BAR0), 0xffff_f000, "the BAR was rewritten");
+    assert_eq!(
+        space.peek16(PciReg16::Command as usize),
+        PCI_COMMAND_MEM_EN,
+        "a device left where it was keeps decoding"
+    );
+    assert!(!bus.mmio_lo.lock().allocate_by_addr(0xffff_f000, 0x1000));
+}
