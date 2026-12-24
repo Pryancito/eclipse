@@ -1432,3 +1432,110 @@ mod pcie_device_info_layout_tests {
         assert_eq!(&bytes[8..12], &[0x01, 0x00, 0x00, 0x00]);
     }
 }
+
+#[cfg(test)]
+mod ecam_translate_tests {
+    //! Which bus numbers an ECAM region answers for.
+    //!
+    //! The lookup finds the region with the greatest `bus_start` at or below
+    //! the bus asked for, so the only thing left to check is the region's
+    //! upper end -- and the bound is INCLUSIVE at both ends. The tests the
+    //! suite had all asked for a bus in the middle of a region, where every
+    //! bound is the same answer.
+    use super::*;
+
+    const PHYS: u64 = 0xe000_0000;
+    const VADDR: u64 = 0xffff_8000_0000_0000;
+
+    /// A provider holding one region, built without mapping anything: the
+    /// translation is arithmetic on the numbers the region carries.
+    fn provider(bus_start: u8, bus_end: u8) -> MmioPcieAddressProvider {
+        let provider = MmioPcieAddressProvider::default();
+        provider.ecam_regions.lock().insert(
+            bus_start,
+            MappedEcamRegion {
+                ecam: PciEcamRegion {
+                    phys_base: PHYS,
+                    size: (bus_end as usize - bus_start as usize + 1) << 20,
+                    bus_start,
+                    bus_end,
+                },
+                vaddr: VADDR,
+            },
+        );
+        provider
+    }
+
+    #[test]
+    fn the_first_and_last_bus_of_a_region_are_inside_it() {
+        let provider = provider(0x10, 0x20);
+        // The first bus of the region is at the very start of the window.
+        assert_eq!(
+            provider.translate(0x10, 0, 0),
+            Ok((PHYS as PhysAddr, VADDR as VirtAddr)),
+            "the first bus of the region"
+        );
+        // The last one is inside it too, and so is its last function.
+        let last = ecam_offset(0x10, 31, 7).unwrap();
+        assert_eq!(
+            provider.translate(0x20, 31, 7),
+            Ok((PHYS as PhysAddr + last, VADDR as VirtAddr + last)),
+            "the last function of the last bus of the region"
+        );
+    }
+
+    #[test]
+    fn a_bus_outside_every_region_has_no_config_space_at_all() {
+        let provider = provider(0x10, 0x20);
+        // One past the end of the region, and far above it.
+        for bus in [0x21, 0xff] {
+            assert_eq!(
+                provider.translate(bus, 0, 0).err(),
+                Some(ZxError::NOT_FOUND),
+                "bus {:#x} is past the end of the only region",
+                bus
+            );
+        }
+        // And below every region there is nothing to find either.
+        assert_eq!(
+            provider.translate(0x0f, 0, 0).err(),
+            Some(ZxError::NOT_FOUND),
+            "a bus below the first region"
+        );
+    }
+
+    /// Two regions: the one that answers is the one the bus falls in, and the
+    /// gap between them answers nothing. A lookup that stops at the first
+    /// region, or that takes the nearest one whatever its end, hands back an
+    /// address inside the wrong window -- which is somebody else's device.
+    #[test]
+    fn the_region_that_answers_is_the_one_the_bus_falls_in() {
+        let provider = provider(0x10, 0x20);
+        provider.ecam_regions.lock().insert(
+            0x40,
+            MappedEcamRegion {
+                ecam: PciEcamRegion {
+                    phys_base: PHYS + 0x1000_0000,
+                    size: 1 << 20,
+                    bus_start: 0x40,
+                    bus_end: 0x40,
+                },
+                vaddr: VADDR + 0x1000_0000,
+            },
+        );
+        assert_eq!(
+            provider.translate(0x40, 0, 0),
+            Ok((
+                (PHYS + 0x1000_0000) as PhysAddr,
+                (VADDR + 0x1000_0000) as VirtAddr
+            )),
+            "the second region's only bus"
+        );
+        // The gap between the two regions belongs to neither.
+        assert_eq!(
+            provider.translate(0x30, 0, 0).err(),
+            Some(ZxError::NOT_FOUND),
+            "a bus in the gap between the regions"
+        );
+    }
+}

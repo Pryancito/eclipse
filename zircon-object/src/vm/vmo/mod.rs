@@ -1772,3 +1772,6 @@ pub(crate) fn unseen_runs(
 
 #[cfg(test)]
 mod size_tests;
+
+#[cfg(test)]
+mod slice_tests;
