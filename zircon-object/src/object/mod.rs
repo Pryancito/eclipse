@@ -1940,6 +1940,49 @@ mod tests {
             format!("DummyObject({}, \"test\")", dummy.id())
         );
     }
+
+    /// The pool hands out ids round a circle, and the number one past the top
+    /// of the circle is not one of them: a pid outside the pool is a pid the
+    /// pool will never take back, and `/proc/sys/kernel/pid_max` says it
+    /// cannot exist.
+    #[test]
+    fn the_id_pool_comes_round_instead_of_handing_out_the_number_past_its_top() {
+        let mut pool = pid_pool::Pool::new(10, 14);
+        for want in 10..14 {
+            assert_eq!(pool.alloc(), Some(want), "ids are handed out in order");
+        }
+        assert_eq!(pool.alloc(), None, "every id in the pool is worn");
+        // Let the lowest go and take it again, so the search starts just past
+        // it with the whole top of the circle worn.
+        pool.release(10);
+        assert_eq!(pool.alloc(), Some(10), "the freed id comes back");
+        pool.release(10);
+        assert_eq!(
+            pool.alloc(),
+            Some(10),
+            "the search walked to the top of the circle and had to come round"
+        );
+    }
+
+    /// A name SHORTER than the prefix asked for cannot start with it, and
+    /// there is nothing to compare: comparing anyway reads past the end of
+    /// the name, on the object-naming path, for a diagnostic nobody armed.
+    #[test]
+    fn a_name_shorter_than_the_prefix_asked_for_is_not_compared_with_it() {
+        // "qzqz", packed little-endian and NUL-padded: a four-byte prefix no
+        // object in this binary is named after.
+        let packed = u64::from_le_bytes(*b"qzqz\0\0\0\0");
+        WATCH_NAME.store(packed, Ordering::Relaxed);
+        watch_name_if_requested("qz");
+        watch_name_if_requested("");
+        watch_name_if_requested("qzq");
+        assert_eq!(
+            WATCH_NAME.load(Ordering::Relaxed),
+            packed,
+            "a name that cannot match consumed the request"
+        );
+        WATCH_NAME.store(0, Ordering::Relaxed);
+    }
 }
 
 // ── [diag] Wild-write hunt: watch a process name's buffer ────────────────────

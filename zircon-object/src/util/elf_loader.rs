@@ -3236,6 +3236,79 @@ mod tests {
         assert_eq!(word_at(&vmar, 0x40), vmar.addr() + 0x11);
         assert_eq!(word_at(&vmar, 0x48), vmar.addr() + 0x22);
     }
+
+    /// A header whose numbers do not fit in an address: `p_filesz` one page
+    /// short of the whole address space, and a `p_offset` so high that the
+    /// first byte past the segment has no address at all. Saturating is what
+    /// turns both into "past the end of the image", which falls back to the
+    /// copy path and is refused there; an add that wraps turns them into a
+    /// small window that passes every bound and hands the process a borrower
+    /// over bytes the file never had.
+    ///
+    /// A file says these numbers, so a file can say these numbers.
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[test]
+    fn a_segment_whose_numbers_do_not_fit_in_an_address_is_refused() {
+        // `p_filesz` wraps when the page offset is added to it. The page
+        // offset must not be zero, or there is nothing to add.
+        let mut img = Image::elf64();
+        img.phoff(64);
+        img.phnum(1);
+        img.program_header(64, PT_LOAD, 0x2040, 0x2040, (u64::MAX, 0x1000));
+        img.shown(120);
+        let elf = ElfFile::new(img.bytes()).unwrap();
+        let file = image_of(3, &[]);
+        let ph = elf.program_iter().next().unwrap();
+        assert_eq!(
+            make_vmo_from_image(&elf, &file, ph).err(),
+            Some(ZxError::INVALID_ARGS),
+            "a file size that wraps when the page offset is added to it"
+        );
+
+        // And `p_offset` so high that the end of the segment wraps.
+        let mut img = Image::elf64();
+        img.phoff(64);
+        img.phnum(1);
+        img.program_header(64, PT_LOAD, 0xffff_ffff_ffff_f000, 0, (0x2000, 0x2000));
+        img.shown(120);
+        let elf = ElfFile::new(img.bytes()).unwrap();
+        let ph = elf.program_iter().next().unwrap();
+        assert_eq!(
+            make_vmo_from_image(&elf, &file, ph).err(),
+            Some(ZxError::INVALID_ARGS),
+            "an offset whose segment ends past the end of the address space"
+        );
+    }
+
+    /// The zeroing of the last file page (Linux `padzero`) stops at the end
+    /// of the OBJECT, not at the end of the file page: a segment whose
+    /// `p_filesz` reaches past its `p_memsz` has nowhere to put those bytes,
+    /// and zeroing where they would have been is a write past the end of a
+    /// one-page object -- which fails the whole `execve`, for a tail that is
+    /// not mapped in the first place.
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[test]
+    fn the_tail_of_a_borrowed_page_is_zeroed_only_as_far_as_the_object_reaches() {
+        let mut img = Image::elf64();
+        img.phoff(64);
+        img.phnum(1);
+        // One page of memory, a page and a half of file bytes behind it.
+        img.program_header(64, PT_LOAD, 0x1000, 0x1000, (0x1800, 0x1000));
+        img.shown(120);
+        let elf = ElfFile::new(img.bytes()).unwrap();
+        let file = image_of(3, &[0x1000, 0x1fff]);
+        let ph = elf.program_iter().next().unwrap();
+
+        let (vmo, borrowed) = make_vmo_from_image(&elf, &file, ph).expect("borrowed");
+        assert!(borrowed, "the segment lines up, so it borrows the image");
+        assert_eq!(vmo.len(), PAGE_SIZE, "one page of memory is one page");
+        // And what it does show is the file's own bytes.
+        let mut got = [0u8; 1];
+        vmo.read(0, &mut got).unwrap();
+        assert_eq!(got[0], 0x00, "the first byte of the segment");
+        vmo.read(0xfff, &mut got).unwrap();
+        assert_eq!(got[0], 0xff, "the last byte the object reaches");
+    }
 }
 
 #[cfg(test)]
