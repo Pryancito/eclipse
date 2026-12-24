@@ -130,9 +130,16 @@ fn supplied_pages_are_resident_and_the_source_is_not_read() {
     assert_eq!(page_byte(&vmo, 1), 1, "the resident page is kept");
     assert_eq!(page_byte(&vmo, 2), 0xAA);
     assert_eq!((src.range_reads(), src.page_reads()), reads);
-    // Past the end of the object nothing is taken.
+    // Past the end of the object nothing is taken. The counter clamps to
+    // the object, so it cannot see a page supplied past the end: only a
+    // lookup of that page answers for it.
     vmo.supply(31, &vec![0xBBu8; 2 * PAGE_SIZE]);
     assert_eq!(vmo.committed_pages_in_range(0, 32), 4);
+    assert_eq!(page_byte(&vmo, 31), 0xBB);
+    assert!(
+        vmo.committed_paddr(32).is_none(),
+        "a page past the end of the object was supplied"
+    );
 }
 
 /// Pages already resident are neither re-read nor replaced: the read
@@ -201,10 +208,15 @@ fn a_borrower_prefills_the_page_cache_it_borrows_from() {
     assert_eq!(Some(paddr), cache.committed_paddr(4));
     assert_eq!(page_byte(&borrower, 0), 4);
     assert_eq!((src.range_reads(), src.page_reads()), (1, 0));
-    // Past the cache: nothing.
+    // Past the cache: nothing. Two pages of this borrower are inside the
+    // cache and the rest are not, so a run that starts at page 2 begins
+    // exactly at its end, and one that starts at page 3 begins beyond it
+    // -- which is a length that has gone round, not a short read.
     let long = VmObject::new_paged_borrowing(8, cache.clone(), 30 * PAGE_SIZE);
     long.prefill(2, 16);
+    long.prefill(3, 16);
     assert_eq!(src.range_reads(), 1);
+    assert_eq!(cache.committed_pages_in_range(20, 32), 0);
 }
 
 /// After a fork the source lives in the hidden parent and the leaf
@@ -965,4 +977,182 @@ fn an_unaligned_child_offset_is_refused() {
         Err(ZxError::INVALID_ARGS)
     );
     assert!(vmo.create_child(false, PAGE_SIZE, PAGE_SIZE).is_ok());
+}
+
+/// Two pages is what a batched read is for, and the threshold sits on
+/// that line: a window of exactly two, and a window of three where
+/// exactly two pages are missing, are each read in one go. A window one
+/// page shorter than that is left to the commit that follows, which the
+/// test above covers; this one holds the line from the other side.
+#[test]
+fn a_window_of_exactly_two_missing_pages_is_read_in_one_go() {
+    let src = CountingSource::new(32, false);
+    let vmo = VmObject::new_paged_cache(32, src.clone());
+    vmo.prefill(0, 2);
+    assert_eq!(src.ranges(), vec![(0, 2 * PAGE_SIZE)]);
+    assert_eq!(vmo.committed_pages_in_range(0, 2), 2);
+    assert_eq!(page_byte(&vmo, 1), 1);
+    // Three pages with the middle one already resident: still two
+    // missing, still one read, and it spans both ends.
+    vmo.commit_page(5, MMUFlags::READ).unwrap();
+    vmo.prefill(4, 3);
+    assert_eq!(
+        src.ranges(),
+        vec![(0, 2 * PAGE_SIZE), (4 * PAGE_SIZE, 3 * PAGE_SIZE)]
+    );
+    assert_eq!(vmo.committed_pages_in_range(4, 7), 3);
+    assert_eq!(page_byte(&vmo, 6), 6);
+}
+
+/// `committed_paddrs` answers with how many pages it reported and where
+/// the next question starts. That second answer is a cursor a caller
+/// walks with, so it can never land below the range it asked about --
+/// not when there is no room to report into, and not when the range is
+/// empty -- or the walk goes round again on the same pages.
+#[test]
+fn the_cursor_of_committed_paddrs_never_lands_below_the_range_asked_for() {
+    let vmo = VmObject::new_paged(8);
+    vmo.commit_page(5, MMUFlags::WRITE).unwrap();
+    let mut out = [(0usize, 0usize, false); 4];
+    assert_eq!(vmo.committed_paddrs(0, 8, &mut out), (1, 8));
+    assert_eq!(out[0].0, 5);
+    // No room to report into: nothing is reported, and the cursor is the
+    // end of the range asked for, not the first page that was found.
+    assert_eq!(vmo.committed_paddrs(0, 8, &mut []), (0, 8));
+    // An empty range: the cursor is the higher of its two ends.
+    assert_eq!(vmo.committed_paddrs(5, 3, &mut out), (0, 5));
+}
+
+/// A source whose read uses the object it is read for: a write that
+/// lands on a page of the window, and a truncation that puts the rest of
+/// the window past the end. Neither reports a changed source, so the
+/// pages the read brought back still go in -- which is the point.
+struct MeddlingSource {
+    pages: usize,
+    meddle: Mutex<Option<alloc::sync::Weak<VmObject>>>,
+}
+
+impl MeddlingSource {
+    fn new(pages: usize) -> Arc<Self> {
+        Arc::new(Self {
+            pages,
+            meddle: Mutex::new(None),
+        })
+    }
+}
+
+impl FrameFiller for MeddlingSource {
+    fn source_len(&self) -> usize {
+        self.pages * PAGE_SIZE
+    }
+    fn fill_page(&self, offset: usize, buf: &mut [u8]) {
+        if offset < self.source_len() {
+            buf.fill((offset / PAGE_SIZE) as u8);
+        }
+    }
+    fn fill_range(&self, offset: usize, buf: &mut [u8]) {
+        // Once, and with no lock of this source held: the two calls below
+        // take the object's family lock and read this source again.
+        let meddle = self.meddle.lock().take();
+        if let Some(vmo) = meddle.and_then(|w| w.upgrade()) {
+            vmo.write(PAGE_SIZE, &[0xCC]).unwrap();
+            vmo.set_len(2 * PAGE_SIZE).unwrap();
+        }
+        for (i, chunk) in buf.chunks_mut(PAGE_SIZE).enumerate() {
+            let off = offset + i * PAGE_SIZE;
+            if off < self.source_len() {
+                chunk.fill((off / PAGE_SIZE) as u8);
+            }
+        }
+    }
+}
+
+/// The pages a prefill read go into the object AS IT IS when the read
+/// comes back, not as it was when the window was planned: a page that
+/// became resident meanwhile keeps what was put there, and a page that
+/// the object no longer has is dropped. The counter cannot witness the
+/// second one -- it clamps to the object -- so the page is looked up.
+#[test]
+fn a_prefill_puts_its_pages_in_the_object_the_read_came_back_to() {
+    let src = MeddlingSource::new(32);
+    let vmo = VmObject::new_paged_cache(4, src.clone());
+    *src.meddle.lock() = Some(Arc::downgrade(&vmo));
+    vmo.prefill(0, 4);
+    assert_eq!(vmo.len(), 2 * PAGE_SIZE, "the source did not truncate");
+    assert_eq!(
+        page_byte(&vmo, 1),
+        0xCC,
+        "the page a write had landed on was filled over"
+    );
+    assert_eq!(page_byte(&vmo, 0), 0);
+    assert!(
+        vmo.committed_paddr(2).is_none() && vmo.committed_paddr(3).is_none(),
+        "a page past the end the object now has was filled in"
+    );
+}
+
+/// What a snapshot reads through its parent stops at the window that
+/// parent lends it, and so does what it is charged for. The pages a
+/// resizable snapshot grows past that window are its own demand-zero
+/// tail, read by nobody else -- and so are the pages a snapshot OF that
+/// snapshot can reach through its own window but no ancestor lends.
+/// Charging them as shared is what `VmoClone2TestCase.OffsetTest2`
+/// polls on for ever.
+#[test]
+fn the_pages_past_the_window_an_ancestor_lends_are_read_by_nobody() {
+    let scaled = |vmo: &Arc<VmObject>| vmo.get_info().populated_scaled_bytes as usize;
+    let vmo = VmObject::new_paged(4);
+    for i in 0..4 {
+        vmo.test_write(i, 1);
+    }
+    // Two of the four pages are lent to the snapshot, each read by two.
+    let snap = vmo.create_child(true, 0, 2 * PAGE_SIZE).unwrap();
+    assert_eq!(scaled(&snap), PAGE_SIZE);
+    assert_eq!(scaled(&vmo), 3 * PAGE_SIZE);
+    // Growing the snapshot does not grow what its parent lends it.
+    snap.set_len(4 * PAGE_SIZE).unwrap();
+    assert_eq!(snap.len(), 4 * PAGE_SIZE);
+    assert_eq!(
+        scaled(&snap),
+        PAGE_SIZE,
+        "the tail it grew itself is nobody else's"
+    );
+    // A snapshot of that snapshot reaches four pages of its own parent,
+    // and the window between the two of them is still two pages: the
+    // pages above it are read through nothing, however far up a walk
+    // that did not stop could go.
+    let snap2 = snap.create_child(true, 0, 4 * PAGE_SIZE).unwrap();
+    let third = 2 * (PAGE_SIZE / 3);
+    assert_eq!(scaled(&snap2), third);
+    assert_eq!(scaled(&snap), third);
+    assert_eq!(scaled(&vmo), third + 2 * PAGE_SIZE);
+}
+
+/// Shrinking a snapshot drops its own pages and tells its parent which of
+/// them it no longer reads -- the ones its window reaches, and only
+/// those. A page its window never covered is not its parent's to release
+/// on its word: the sibling that reads it is still reading it.
+#[test]
+fn shrinking_a_snapshot_gives_back_only_the_pages_its_window_reaches() {
+    let vmo = VmObject::new_paged(4);
+    for i in 0..4 {
+        vmo.test_write(i, 1);
+    }
+    let snap = vmo.create_child(true, 0, 2 * PAGE_SIZE).unwrap();
+    // Grown past the two pages it is lent, then cut back below them: the
+    // page at the far end of the window is the one on the line.
+    snap.set_len(4 * PAGE_SIZE).unwrap();
+    snap.set_len(PAGE_SIZE).unwrap();
+    assert_eq!(snap.len(), PAGE_SIZE);
+    for i in 0..4 {
+        assert_eq!(
+            vmo.test_read(i),
+            1,
+            "page {i} of the original was given away with the snapshot's tail"
+        );
+    }
+    assert_eq!(snap.test_read(0), 1, "the page it kept");
+    let scaled = |vmo: &Arc<VmObject>| vmo.get_info().populated_scaled_bytes as usize;
+    assert_eq!(scaled(&snap), PAGE_SIZE / 2);
+    assert_eq!(scaled(&vmo), 7 * PAGE_SIZE / 2);
 }
