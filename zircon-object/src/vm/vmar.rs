@@ -4311,3 +4311,7 @@ mod mapping_lookup_tests;
 /// reaches into a child VMAR.
 #[cfg(test)]
 mod span_recursion_tests;
+
+/// Neighbours that only touch a range, and a lookup on a first byte.
+#[cfg(test)]
+mod neighbour_tests;
