@@ -477,3 +477,74 @@ fn a_threads_flags_are_what_was_last_written_into_them() {
     t.update_flags(|f| f.remove(ThreadFlag::VCPU));
     assert_eq!(t.flags(), ThreadFlag::empty());
 }
+
+/// The sum of two runtime samples saturates FIELD BY FIELD. A job adds up
+/// its processes and a process its threads, so these sums are as wide as
+/// the machine's uptime times its thread count; a field that wraps there
+/// reports a job that has used almost no CPU at all, and `zx_object_get_
+/// info(ZX_INFO_TASK_RUNTIME_V1)` is what a monitor reads.
+#[test]
+fn the_sum_of_two_runtime_samples_saturates_field_by_field() {
+    let nearly_full = TaskRuntimeInfo {
+        cpu_time: u64::MAX,
+        queue_time: u64::MAX - 1,
+        page_fault_time: u64::MAX - 2,
+        lock_contention_time: u64::MAX - 3,
+    };
+    let bit_more = TaskRuntimeInfo {
+        cpu_time: 1,
+        queue_time: 2,
+        page_fault_time: 3,
+        lock_contention_time: 4,
+    };
+    let sum = nearly_full.saturating_add(bit_more);
+    assert_eq!(
+        (
+            sum.cpu_time,
+            sum.queue_time,
+            sum.page_fault_time,
+            sum.lock_contention_time
+        ),
+        (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+        "a field of the sum went round"
+    );
+    // And an ordinary sum is still a sum, field by field.
+    let sum = TaskRuntimeInfo {
+        cpu_time: 1,
+        queue_time: 20,
+        page_fault_time: 300,
+        lock_contention_time: 4_000,
+    }
+    .saturating_add(TaskRuntimeInfo {
+        cpu_time: 5,
+        queue_time: 60,
+        page_fault_time: 700,
+        lock_contention_time: 8_000,
+    });
+    assert_eq!(
+        (
+            sum.cpu_time,
+            sum.queue_time,
+            sum.page_fault_time,
+            sum.lock_contention_time
+        ),
+        (6, 80, 1_000, 12_000)
+    );
+}
+
+/// "More than half" is more than half: a thread whose last window came out
+/// at exactly half has not had more than its share, and is not put behind
+/// the threads it woke. The window it is in says nothing yet (it has not
+/// started), so what answers is the figure from the window before.
+#[test]
+fn a_share_of_exactly_half_is_not_more_than_half() {
+    let thread = a_thread();
+    assert!(!thread.sched_took_more_than_half());
+    thread.sched.share_last_pm.store(500, Ordering::Relaxed);
+    assert!(
+        !thread.sched_took_more_than_half(),
+        "half of the CPU was taken for more than half"
+    );
+    thread.sched.share_last_pm.store(501, Ordering::Relaxed);
+    assert!(thread.sched_took_more_than_half());
+}

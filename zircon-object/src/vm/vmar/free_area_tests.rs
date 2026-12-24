@@ -297,3 +297,218 @@ fn a_hole_joined_to_one_below_it_is_found_whole() {
         "the joined hole was measured from its middle"
     );
 }
+
+/// What the hint holds right now: the invariant the whole file keeps.
+fn hint_of(vmar: &Arc<VmAddressRegion>) -> FreeHint {
+    vmar.inner.lock().as_ref().unwrap().free_hint.get()
+}
+
+/// The fast path goes above the highest child as well as the highest mapping,
+/// takes the last byte under the ceiling, and a child that ends exactly where
+/// the candidate begins does not overlap it. Getting any of that wrong does
+/// not overlap anything: it falls back to first-fit and lands in the packed
+/// low space, which is what the fast path exists to stay out of.
+#[test]
+fn the_fast_path_goes_above_the_highest_child_and_may_end_on_the_ceiling() {
+    let root = VmAddressRegion::new_root();
+    // A mapping low down, a hole above it, and two sub-regions, the higher of
+    // which ends where the candidate begins.
+    map(&root, Some(0), PAGE_SIZE);
+    for at in [3, 7] {
+        root.allocate_at(
+            at * PAGE_SIZE,
+            2 * PAGE_SIZE,
+            VmarFlags::CAN_MAP_RXW,
+            PAGE_SIZE,
+        )
+        .expect("child");
+    }
+    let at = root
+        .map_ext_within(
+            None,
+            VmObject::new_paged(1),
+            0,
+            PAGE_SIZE,
+            MMUFlags::RXW | MMUFlags::USER,
+            MMUFlags::READ | MMUFlags::USER,
+            false,
+            false,
+            false,
+            0,
+            // Room for the candidate and not a byte more.
+            10 * PAGE_SIZE,
+        )
+        .expect("mapped");
+    assert_eq!(
+        at,
+        root.addr() + 9 * PAGE_SIZE,
+        "not above the highest child, or the ceiling turned it away"
+    );
+}
+
+/// Where a search may start, hint by hint. The invariant is the only reason
+/// starting above a floor is sound, so each of its three conditions answers
+/// for itself.
+#[test]
+fn a_search_starts_at_the_hint_only_when_the_hint_rules_out_everything_below() {
+    let hint = FreeHint {
+        floor: 0x1000,
+        from: 0x9000,
+        hole_below: 2 * PAGE_SIZE,
+    };
+    // The invariant covers this floor and no hole below `from` fits.
+    assert_eq!(
+        hint.start(0x1000, 3 * PAGE_SIZE),
+        0x9000,
+        "the hint was not used"
+    );
+    // A floor below the one the invariant was measured from says nothing
+    // about the space between the two.
+    assert_eq!(
+        hint.start(0, 3 * PAGE_SIZE),
+        0,
+        "a floor the hint does not cover"
+    );
+    // A hole walked past is large enough for this one.
+    assert_eq!(
+        hint.start(0x1000, 2 * PAGE_SIZE),
+        0x1000,
+        "a hole that fits was skipped"
+    );
+    // A floor above where the last search ended: a search never begins below
+    // the floor it was given.
+    assert_eq!(
+        hint.start(0x20000, 3 * PAGE_SIZE),
+        0x20000,
+        "started below the floor"
+    );
+    // An empty hint holds nothing at all.
+    assert_eq!(FreeHint::default().start(0x1000, PAGE_SIZE), 0x1000);
+}
+
+/// A first-fit search leaves the hint where it ended and remembers the largest
+/// hole it walked past: without both, the next search either walks the packed
+/// space again or skips a hole that fits.
+#[test]
+fn a_search_that_walks_past_a_hole_records_it_and_where_it_ended() {
+    let root = space();
+    let first = one(&root);
+    for _ in 1..8 {
+        one(&root);
+    }
+    // A two-page hole in the middle of the packed run.
+    root.unmap(first + 2 * PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+    let at = root
+        .map_ext_within(
+            None,
+            VmObject::new_paged(3),
+            0,
+            3 * PAGE_SIZE,
+            MMUFlags::RXW | MMUFlags::USER,
+            MMUFlags::READ | MMUFlags::USER,
+            false,
+            false,
+            false,
+            FLOOR,
+            usize::MAX,
+        )
+        .expect("mapped");
+    assert_eq!(
+        at,
+        first + 8 * PAGE_SIZE,
+        "the hole was taken by a search too big for it"
+    );
+    assert_eq!(
+        hint_of(&root),
+        FreeHint {
+            floor: root.addr() + FLOOR,
+            from: first + 11 * PAGE_SIZE,
+            hole_below: 2 * PAGE_SIZE,
+        },
+        "the search did not leave the hint where it ended"
+    );
+}
+
+/// A hole opens where a mapping ended, with a sub-region further down: the
+/// start goes to the end of the nearest occupied range below the hole, not to
+/// the farthest one. Going further down than the hole needs is the walk of
+/// the packed low space this file exists to avoid.
+#[test]
+fn an_unmap_moves_the_start_to_the_nearest_occupied_end_below_the_hole() {
+    let root = space();
+    let floor = root.addr() + FLOOR;
+    root.allocate_at(FLOOR, 2 * PAGE_SIZE, VmarFlags::CAN_MAP_RXW, PAGE_SIZE)
+        .expect("child");
+    map(&root, Some(FLOOR + 3 * PAGE_SIZE), PAGE_SIZE);
+    map(&root, Some(FLOOR + 6 * PAGE_SIZE), PAGE_SIZE);
+    let at = root
+        .map_ext_within(
+            None,
+            VmObject::new_paged(4),
+            0,
+            4 * PAGE_SIZE,
+            MMUFlags::RXW | MMUFlags::USER,
+            MMUFlags::READ | MMUFlags::USER,
+            false,
+            false,
+            false,
+            FLOOR,
+            usize::MAX,
+        )
+        .expect("mapped");
+    assert_eq!(
+        at,
+        floor + 7 * PAGE_SIZE,
+        "not the first hole that fits four pages"
+    );
+    root.unmap(at, 4 * PAGE_SIZE).unwrap();
+    assert_eq!(
+        hint_of(&root),
+        FreeHint {
+            floor,
+            // The mapping just below the hole ends here; the sub-region ends
+            // five pages lower, and nothing asks a search to start there.
+            from: floor + 7 * PAGE_SIZE,
+            hole_below: 2 * PAGE_SIZE,
+        },
+        "the hole did not move the start to its own beginning"
+    );
+}
+
+/// A floor inside a sub-region (Linux passes the caller's hint address as
+/// one): the search begins there, the sub-region it begins inside blocks it,
+/// and the hole that jump walks past is no hole at all — the space between
+/// the floor and the sub-region's start is BELOW the floor. Measuring it as
+/// if it were above leaves the hint claiming a hole no search can use.
+#[test]
+fn a_search_whose_floor_is_inside_a_sub_region_walks_past_no_hole() {
+    let root = space();
+    let floor = root.addr() + FLOOR;
+    root.allocate_at(FLOOR, 3 * PAGE_SIZE, VmarFlags::CAN_MAP_RXW, PAGE_SIZE)
+        .expect("child");
+    let at = root
+        .map_ext_within(
+            None,
+            VmObject::new_paged(1),
+            0,
+            PAGE_SIZE,
+            MMUFlags::RXW | MMUFlags::USER,
+            MMUFlags::READ | MMUFlags::USER,
+            false,
+            false,
+            false,
+            FLOOR + PAGE_SIZE,
+            usize::MAX,
+        )
+        .expect("mapped");
+    assert_eq!(at, floor + 3 * PAGE_SIZE, "not just above the sub-region");
+    assert_eq!(
+        hint_of(&root),
+        FreeHint {
+            floor: floor + PAGE_SIZE,
+            from: floor + 4 * PAGE_SIZE,
+            hole_below: 0,
+        },
+        "the hint claims a hole below the floor it was measured from"
+    );
+}
