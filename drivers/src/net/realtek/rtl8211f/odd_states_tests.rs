@@ -460,31 +460,33 @@ fn every_bit_of_the_receive_filter_word_lands_where_the_gmac_reads_it() {
     }
 }
 
-/// The first term of that shuffle, `flags >> 31`, carries NO mask, and
-/// `set_filter` takes a `u64`.
+/// A flag bit above the bottom word reaches the register through no term at
+/// all.
 ///
-/// So every flag bit above 31 is shifted down into the bottom of the register
-/// instead of being dropped: bit 32 lands on bit 1 -- which is exactly where
-/// flag bit 10 goes, so the two collide -- bit 33 on bit 2, and so on up. Every
-/// other term of the shuffle is masked; this one is not.
+/// `set_filter` takes a `u64` and the first term of the shuffle is a right
+/// shift of 31, so without a mask every flag bit above 31 slid down into the
+/// bottom of the register instead of being dropped: bit 32 landed on bit 1 --
+/// which is exactly where flag bit 10 goes, so the two collided -- bit 33 on
+/// bit 2, and so on up. Every other term is masked, and the last one is a left
+/// shift whose overflow the `as u32` cuts off, so this was the only way in.
 ///
 /// Nothing reaches it today, because `set_rx_mode` passes four small
-/// constants, so this is latent rather than broken. It is pinned here so that
-/// it is a decision rather than a surprise: if the mask is added, this test
-/// fails and says so.
+/// constants, so it was latent rather than broken; the mask is on it now and
+/// this test is what holds it there.
 #[test]
-fn a_flag_above_the_bottom_word_falls_into_the_register_unmasked() {
+fn a_flag_above_the_bottom_word_reaches_the_register_through_no_term_at_all() {
     let _dev = fake::with_phy(Phy::gigabit_partner());
     let mut nic = driver();
 
-    nic.set_filter(1u64 << 32);
-    assert_eq!(
-        fake::read(GMAC_BASE + GETH_RX_FRM_FLT),
-        0x0000_0002,
-        "bit 32 lands on the bit flag 10 owns: the first term has no mask"
-    );
-    nic.set_filter(1u64 << 33);
-    assert_eq!(fake::read(GMAC_BASE + GETH_RX_FRM_FLT), 0x0000_0004);
+    for bit in 32..64u32 {
+        nic.set_filter(1u64 << bit);
+        assert_eq!(
+            fake::read(GMAC_BASE + GETH_RX_FRM_FLT),
+            0x0000_0000,
+            "flag bit {} is not one of the register's, so it writes nothing",
+            bit
+        );
+    }
 }
 
 /// A gigabit link clears BOTH of the speed bits, not just the one that says

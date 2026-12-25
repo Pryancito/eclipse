@@ -1481,7 +1481,7 @@ where
     pub fn set_filter(&mut self, flags: u64) {
         let mut tmp_flags: u32 = 0;
 
-        tmp_flags |= ((flags >> 31)
+        tmp_flags |= (((flags >> 31) & 0x00000001)
             | ((flags >> 9) & 0x00000002)
             | ((flags << 1) & 0x00000010)
             | ((flags >> 3) & 0x00000060)
