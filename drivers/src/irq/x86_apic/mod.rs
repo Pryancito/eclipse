@@ -216,6 +216,43 @@ impl Apic {
         unsafe { LocalApic::get() }
     }
 
+    /// COSTURA DE TEST. Is there a local APIC to write the end of interrupt
+    /// to, and the write itself.
+    ///
+    /// `handle_irq` decides three things about the end of interrupt -- a level
+    /// line gets it after its handler, everything else before, and the
+    /// spurious vector never gets one -- and NONE of them could be measured,
+    /// because in the test build there is no local APIC:
+    /// `LocalApic::is_initialized()` is `APIC_BASE != 0` and nothing sets
+    /// `APIC_BASE`, so every one of those branches was dead code and six
+    /// mutations of them survived the whole suite. `APIC_BASE` cannot simply
+    /// be set either: `eoi()` writes to MMIO, so a made-up base writes over
+    /// whatever is at that address.
+    ///
+    /// So the two steps go through here. Outside `cfg(test)` this is exactly
+    /// the code it replaces, inlined, and the kernel builds the same
+    /// instructions; under `cfg(test)` the presence is a flag a test sets and
+    /// the write is a count a test reads.
+    #[cfg(not(test))]
+    fn apic_present() -> bool {
+        LocalApic::is_initialized()
+    }
+
+    #[cfg(not(test))]
+    fn ack_interrupt() {
+        Self::local_apic().eoi();
+    }
+
+    #[cfg(test)]
+    fn apic_present() -> bool {
+        tests::TEST_APIC_PRESENT.with(|f| f.get())
+    }
+
+    #[cfg(test)]
+    fn ack_interrupt() {
+        tests::TEST_EOIS.with(|n| n.set(n.get() + 1));
+    }
+
     pub fn register_local_apic_handler(&self, vector: usize, handler: IrqHandler) -> DeviceResult {
         // The spurious vector is the base itself, so its slot number is zero --
         // and zero is how `IrqManager::register_handler` is told to *allocate*
@@ -259,8 +296,8 @@ impl Scheme for Apic {
         // A level triggered line gets its end of interrupt after the handler
         // (see `Bits`); everything else gets it here.
         let late = self.late_eoi.get(vector);
-        if !late && vector != self::consts::X86_INT_APIC_SPURIOUS && LocalApic::is_initialized() {
-            Self::local_apic().eoi();
+        if !late && vector != self::consts::X86_INT_APIC_SPURIOUS && Self::apic_present() {
+            Self::ack_interrupt();
         }
         // CRITICAL: look the handler up under the manager lock, then RELEASE the
         // lock before invoking it. `manager_lapic`/`manager_ioapic` are single
@@ -280,8 +317,8 @@ impl Scheme for Apic {
         if vector >= X86_INT_LOCAL_APIC_BASE {
             if let Some(f) = self.lapic_fast.get(vector - X86_INT_LOCAL_APIC_BASE) {
                 let _ = run_irq_handler_ref(vector, f);
-                if late && LocalApic::is_initialized() {
-                    Self::local_apic().eoi();
+                if late && Self::apic_present() {
+                    Self::ack_interrupt();
                 }
                 return;
             }
@@ -313,8 +350,8 @@ impl Scheme for Apic {
                 );
             }
         }
-        if late && LocalApic::is_initialized() {
-            Self::local_apic().eoi();
+        if late && Self::apic_present() {
+            Self::ack_interrupt();
         }
     }
 }
@@ -548,6 +585,36 @@ mod tests {
     use alloc::{boxed::Box, sync::Arc};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    // COSTURA DE TEST (see `Apic::apic_present`). There is no local APIC in
+    // this build, so a test says whether to pretend there is one, and the end
+    // of interrupt is counted here instead of written to MMIO.
+    //
+    // PER THREAD, not process-global, which is the convention this crate
+    // already keeps for instrumentation (see the note on `extern crate std`
+    // in `lib.rs`). A global pair is not honest under a parallel harness: the
+    // presence flag is read by `handle_irq`, which half the tests in this file
+    // call WITHOUT the crate lock, so while one test had the flag up another
+    // thread's dispatch would acknowledge too and inflate the count. The
+    // harness runs one test per thread, so a thread-local flag is seen only by
+    // the dispatches this test itself makes.
+    std::thread_local! {
+        pub(super) static TEST_APIC_PRESENT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        pub(super) static TEST_EOIS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    /// Runs `body` with a pretend local APIC, and hands back how many ends of
+    /// interrupt were written. Takes the crate lock, because both are global
+    /// and every other test in this file expects no APIC at all.
+    fn counting_eois<R>(body: impl FnOnce(&Apic) -> R) -> (R, usize) {
+        let _g = crate::test_globals::LOCK.lock();
+        let a = apic();
+        TEST_EOIS.with(|n| n.set(0));
+        TEST_APIC_PRESENT.with(|f| f.set(true));
+        let out = body(&a);
+        TEST_APIC_PRESENT.with(|f| f.set(false));
+        (out, TEST_EOIS.with(|n| n.get()))
+    }
+
     /// The first vector `msi_alloc_block` can hand out.
     const FIRST: usize = X86_INT_BASE;
 
@@ -663,6 +730,171 @@ mod tests {
         // ...and unregistering it still frees it, as before.
         a.unregister(0x60).unwrap();
         a.register_handler(0x60, nop()).unwrap();
+    }
+
+    /// Releasing a reserved vector has to CLEAR its reserved bit, and nothing
+    /// measured that it did.
+    ///
+    /// `a_reserved_vector_is_nobody_else_s_until_it_is_released` looks like it
+    /// does -- it releases and then asserts the second release is refused and
+    /// the vector can be reserved again -- but **both of those pass by another
+    /// route** when the bit is left set: the second release reaches
+    /// `unregister_handler`, which answers `InvalidParam` on its own for a
+    /// vector with no handler, and the re-reservation comes from the
+    /// allocator, which never consults this bitmap. The bit is shadow
+    /// bookkeeping, so it has to be read where it is the ONLY thing that
+    /// decides.
+    ///
+    /// It decides two things, and this walks both.
+    ///
+    /// [`IrqScheme::unregister`] asks it whether the device still has the
+    /// vector armed: reserved means `clear_handler`, which keeps the vector
+    /// allocated, and not reserved means `unregister_handler`, which gives it
+    /// back to the pool. A bit left set after a release therefore **leaks the
+    /// vector on every teardown** -- the pool shrinks by one for each device
+    /// that comes and goes, and `msi_reserve_vector` runs out with vectors
+    /// nothing is using.
+    ///
+    /// And the guard on `msi_release_vector` itself is what stops a driver
+    /// that has already let go from releasing again. Left set, a stale second
+    /// release reaches `unregister_handler` and **takes out whatever handler
+    /// the vector carries by then**, which is a different device's.
+    #[test]
+    fn releasing_a_vector_gives_its_reservation_back_and_not_just_its_handler() {
+        let a = apic();
+        let v = a.msi_reserve_vector().unwrap();
+        a.msi_release_vector(v).unwrap();
+
+        // Clear: so the vector is an ordinary free one, and taking it and
+        // giving it back returns it to the pool instead of keeping it held.
+        a.register_handler(v, nop()).unwrap();
+        a.unregister(v).unwrap();
+        assert_eq!(
+            a.msi_reserve_vector(),
+            Ok(v),
+            "a released vector that is then unregistered goes back to the pool"
+        );
+        a.msi_release_vector(v).unwrap();
+
+        // And a stale release cannot reach the handler of whoever holds the
+        // vector now.
+        let (h, hits) = counter();
+        a.register_handler(v, h).unwrap();
+        assert_eq!(
+            a.msi_release_vector(v),
+            Err(DeviceError::InvalidParam),
+            "the previous owner already let go"
+        );
+        a.handle_irq(v);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a stale release must not take out the new owner's handler"
+        );
+    }
+
+    /// A handler that records how many ends of interrupt had been written by
+    /// the time it ran: that count is the ORDER, which is the whole of what
+    /// this file decides about the EOI.
+    fn eoi_witness() -> (IrqHandler, &'static AtomicUsize) {
+        let seen: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(usize::MAX)));
+        (
+            Arc::new(move || {
+                seen.store(TEST_EOIS.with(|n| n.get()), Ordering::SeqCst);
+            }),
+            seen,
+        )
+    }
+
+    /// An ordinary vector is acknowledged exactly once, and BEFORE its handler
+    /// runs.
+    ///
+    /// Nothing measured this, and nothing could: see `Apic::apic_present`. The
+    /// order is the point -- an edge or an MSI must be acknowledged on the way
+    /// in, because the device has already stopped asserting and a late
+    /// acknowledgement only delays the next one.
+    #[test]
+    fn an_ordinary_vector_is_acknowledged_once_and_before_its_handler() {
+        let v = FIRST + 3;
+        let ((), eois) = counting_eois(|a| {
+            let (h, seen) = eoi_witness();
+            a.register_handler(v, h).unwrap();
+            a.handle_irq(v);
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                1,
+                "the end of interrupt is written before the handler, not after"
+            );
+            a.unregister(v).unwrap();
+        });
+        assert_eq!(eois, 1, "once, not twice");
+    }
+
+    /// The spurious vector is never acknowledged. Intel requires it, and it is
+    /// the one rule here that costs nothing to break by accident: the write
+    /// would simply acknowledge whatever interrupt is genuinely in service,
+    /// retiring somebody else's.
+    #[test]
+    fn the_spurious_vector_is_never_acknowledged() {
+        let ((), eois) = counting_eois(|a| {
+            a.handle_irq(consts::X86_INT_APIC_SPURIOUS);
+        });
+        assert_eq!(eois, 0, "the spurious vector takes no end of interrupt");
+    }
+
+    /// The fast path acknowledges once too, and not again on the way out.
+    ///
+    /// `handle_irq` writes the acknowledgement up front for anything that is
+    /// not a level line, and the fast path then writes it again only if the
+    /// vector IS one. Dropping that condition sends a second end of interrupt
+    /// for every timer tick -- on this machine 250 a second on every CPU, each
+    /// retiring an interrupt that was never in service.
+    #[test]
+    fn the_fast_path_does_not_acknowledge_a_second_time() {
+        let ((), eois) = counting_eois(|a| {
+            let (h, seen) = eoi_witness();
+            a.register_local_apic_handler(consts::X86_INT_APIC_TIMER, h)
+                .unwrap();
+            a.handle_irq(consts::X86_INT_APIC_TIMER);
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                1,
+                "the timer is acknowledged before its handler"
+            );
+        });
+        assert_eq!(eois, 1, "and not again after it");
+    }
+
+    /// A number outside the vector space is not an MSI, and nothing asked.
+    ///
+    /// `is_msi_vector` is two halves -- no I/O APIC claims the number, AND the
+    /// number is in the vector space -- and with no I/O APIC in this build the
+    /// first half is true of everything, so only the second half is live and
+    /// it was never read. Without it every number this machine cannot deliver
+    /// at all, zero and the exception vectors below `X86_INT_BASE` included,
+    /// would be taken for a device's own vector by `unregister` and by
+    /// `mask`.
+    #[test]
+    fn a_number_outside_the_vector_space_is_not_an_msi() {
+        let a = apic();
+        assert!(
+            a.is_msi_vector(X86_INT_BASE),
+            "the first vector of the space is one"
+        );
+        assert!(
+            a.is_msi_vector(X86_INT_LOCAL_APIC_BASE - 1),
+            "and so is the last"
+        );
+        assert!(!a.is_msi_vector(0), "zero is not a vector at all");
+        assert!(
+            !a.is_msi_vector(X86_INT_BASE - 1),
+            "nor is an exception vector below the space"
+        );
+        assert!(
+            !a.is_msi_vector(X86_INT_LOCAL_APIC_BASE),
+            "nor the local APIC's own vectors"
+        );
+        assert!(!a.is_msi_vector(0x200), "nor a number past the table");
     }
 
     // ---- taking a vector and giving it back -------------------------------
@@ -944,6 +1176,60 @@ mod tests {
     }
 
     // ---- dispatch ---------------------------------------------------------
+
+    /// Two local-APIC vectors at once, because the fast path's slot
+    /// arithmetic cannot be wrong with only one.
+    ///
+    /// `LapicSlots` is a lock-free cache in front of `manager_lapic`, and
+    /// `handle_irq` falls back to the manager whenever the cache answers
+    /// `None`. That fallback is what hides a wrong slot: publish a handler one
+    /// slot over, or read one slot over, and with a single handler registered
+    /// the cache simply MISSES and the authoritative table answers correctly,
+    /// so the interrupt is still delivered and no test can tell. Every test
+    /// here registered exactly one local-APIC vector (the timer), so both
+    /// off-by-ones survived.
+    ///
+    /// With two of them published the miss stops being a miss: reading the
+    /// neighbouring slot finds the NEIGHBOUR'S handler and runs it, which on
+    /// this machine means the timer tick arriving at the APIC error handler,
+    /// or the reverse, at 250 Hz on every CPU.
+    #[test]
+    fn two_local_apic_vectors_each_answer_their_own_and_not_the_neighbours() {
+        let a = apic();
+        let (timer, timer_hits) = counter();
+        let (err, err_hits) = counter();
+        a.register_local_apic_handler(consts::X86_INT_APIC_TIMER, timer)
+            .unwrap();
+        a.register_local_apic_handler(consts::X86_INT_APIC_ERROR, err)
+            .unwrap();
+        // Adjacent slots: the timer is the first after the spurious vector and
+        // the error the second, so an off-by-one in either direction lands on
+        // the other.
+        assert_eq!(
+            consts::X86_INT_APIC_ERROR - consts::X86_INT_APIC_TIMER,
+            1,
+            "the two are neighbours, which is what makes this measure"
+        );
+
+        a.handle_irq(consts::X86_INT_APIC_TIMER);
+        assert_eq!(
+            (
+                timer_hits.load(Ordering::SeqCst),
+                err_hits.load(Ordering::SeqCst)
+            ),
+            (1, 0),
+            "the timer's interrupt is the timer's"
+        );
+        a.handle_irq(consts::X86_INT_APIC_ERROR);
+        assert_eq!(
+            (
+                timer_hits.load(Ordering::SeqCst),
+                err_hits.load(Ordering::SeqCst)
+            ),
+            (1, 1),
+            "and the error's is the error's"
+        );
+    }
 
     #[test]
     fn a_device_vector_and_a_local_apic_vector_do_not_share_a_slot() {

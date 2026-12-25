@@ -450,6 +450,114 @@ mod tests {
         b[o + 5..o + 18].copy_from_slice(b"MOEBIUS-32TV\n");
     }
 
+    /// The last byte of the header is part of the header.
+    ///
+    /// The eight-byte header is what says "these bytes are an EDID", and the
+    /// last of them is a zero. Checking only the first seven lets a block
+    /// through on the strength of its checksum alone -- and a checksum proves
+    /// only that the bytes are self-consistent, not that they are an EDID. A
+    /// client then believes a make, a model and a size that came from
+    /// somewhere else entirely.
+    #[test]
+    fn the_last_byte_of_the_header_is_part_of_the_header() {
+        let mut b = edid(|b| timing(b, 0, 1920, 1080, 885, 497));
+        assert!(block_valid(&b), "and it starts out valid");
+
+        // Break only the eighth byte of the header, and fix the checksum so
+        // the block is still self-consistent: this is exactly the block that
+        // passes when the eighth byte is not read.
+        b[7] = 0x42;
+        let sum = b[..BLOCK_LEN - 1]
+            .iter()
+            .fold(0u8, |s, x| s.wrapping_add(*x));
+        b[BLOCK_LEN - 1] = sum.wrapping_neg();
+
+        assert!(
+            !block_valid(&b),
+            "a good checksum does not make a block an EDID"
+        );
+    }
+
+    /// A descriptor is never read out of the extension block.
+    ///
+    /// A basic block has exactly four descriptor slots and the fourth ends at
+    /// byte 125, so a fifth would start at 126 -- the extension count and the
+    /// checksum. On a 128-byte slice reading one more is harmless, because the
+    /// slice simply ends; but a caller holding a monitor's whole EDID hands
+    /// over the base block AND its extensions in one slice, and `block_valid`
+    /// accepts that (it bounds and sums only the first 128 bytes). Then the
+    /// fifth "descriptor" is the start of the CEA extension, read as a timing.
+    #[test]
+    fn a_descriptor_is_never_read_out_of_the_extension_block() {
+        let base = edid(|b| {
+            // Three timings and a name: every slot of the base block used, and
+            // no size stated anywhere in it.
+            dmt_1080p60(b, 0);
+            dmt_1080p60(b, 1);
+            dmt_1080p60(b, 2);
+            name_descriptor(b, 3);
+            b[21] = 0;
+            b[22] = 0;
+        });
+
+        let mut whole = alloc::vec![0u8; BLOCK_LEN * 2];
+        whole[..BLOCK_LEN].copy_from_slice(&base);
+        // A CEA-861 extension header, then bytes that read as a timing with a
+        // size in them if anybody is foolish enough to look there.
+        whole[BLOCK_LEN] = 0x02;
+        whole[BLOCK_LEN + 1] = 0x03;
+        whole[BLOCK_LEN + 12] = 0x58;
+        whole[BLOCK_LEN + 13] = 0x32;
+        whole[BLOCK_LEN + 14] = 0x11;
+
+        assert!(block_valid(&whole), "the base block is what is checked");
+        assert_eq!(
+            physical_size_mm(&whole),
+            None,
+            "the size came from past the base block"
+        );
+    }
+
+    /// A pixel clock whose low byte is zero is still a pixel clock.
+    ///
+    /// The clock is the two bytes read little-endian, and it is zero that
+    /// marks a slot as a display descriptor rather than a timing. Judging by
+    /// the low byte alone throws away every timing whose clock is a whole
+    /// multiple of 2560 kHz -- 148480 kHz, a hair off 1080p60's own clock, is
+    /// one -- and the panel loses its native mode and its stated size with it.
+    #[test]
+    fn a_pixel_clock_whose_low_byte_is_zero_is_still_a_timing() {
+        let b = edid(|b| {
+            full_timing(
+                b,
+                0,
+                148_480,
+                (1920, 280, 88, 44),
+                (1080, 45, 4, 5),
+                SEPARATE_NH_PV,
+            );
+            // And the size lives in that same descriptor.
+            b[54 + 12] = 885u32 as u8;
+            b[54 + 13] = (497u32 & 0xFF) as u8;
+            b[54 + 14] = (((885 >> 4) & 0xF0) | ((497 >> 8) & 0x0F)) as u8;
+        });
+        assert_eq!(
+            u16::from_le_bytes([b[54], b[55]]) & 0xFF,
+            0,
+            "the low byte of this clock really is zero"
+        );
+
+        let t = preferred_timing(&b).expect("a clock of 148480 kHz is a clock");
+
+        assert_eq!(t.clock_khz, 148_480);
+        assert_eq!((t.hdisplay, t.vdisplay), (1920, 1080));
+        assert_eq!(
+            physical_size_mm(&b),
+            Some((885, 497)),
+            "and its size is read as well"
+        );
+    }
+
     #[test]
     fn a_well_formed_block_is_accepted() {
         let b = edid(|b| timing(b, 0, 1920, 1080, 885, 497));

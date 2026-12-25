@@ -119,6 +119,88 @@ mod tests {
         assert_eq!(looks.get(), 1);
     }
 
+    /// A port that has room a moment later still gets its byte.
+    ///
+    /// `a_full_transmitter_is_given_up_on_after_its_time` bounds the wait
+    /// from ABOVE and nothing bounds it from below, so a gate that gave up
+    /// after two looks passed it just as well -- and that gate drops nearly
+    /// every byte on a port that is merely busy, which a port shifting out
+    /// the previous character always is. At 115200 baud a character takes
+    /// about 87 us, which is thousands of polls.
+    #[test]
+    fn a_port_that_has_room_a_moment_later_still_gets_its_byte() {
+        test_clock::set(0);
+        // The clock stands still: this is about the count, not the deadline.
+        test_clock::set_auto_advance(0);
+        let gate = TxGate::new();
+        let looks = Cell::new(0u32);
+
+        let sent = gate.wait(|| {
+            looks.set(looks.get() + 1);
+            looks.get() >= 1_000
+        });
+
+        assert!(
+            sent,
+            "gave up after {} looks on a port that had room at 1000",
+            looks.get()
+        );
+        assert_eq!(looks.get(), 1_000);
+    }
+
+    /// A clock that does not move does not make the wait unbounded.
+    ///
+    /// The deadline is the bound that matters on a running machine, and the
+    /// million-poll ceiling looks redundant next to it -- until the clock is
+    /// the thing that is not ready. On the bring-up box the console prints
+    /// before the timer is up, and `timer_now_as_micros` answers the same
+    /// number every time; then the deadline never arrives and the only thing
+    /// standing between a wedged port and a CPU spinning with interrupts off
+    /// is the count. Both bounds are load-bearing, each for a different
+    /// machine.
+    #[test]
+    fn a_frozen_clock_does_not_make_the_wait_unbounded() {
+        test_clock::set(1_000);
+        test_clock::set_auto_advance(0);
+        let gate = TxGate::new();
+        let looks = Cell::new(0u32);
+
+        let sent = gate.wait(|| {
+            looks.set(looks.get() + 1);
+            false
+        });
+
+        assert!(!sent, "a byte was sent to a port that never had room");
+        assert!(
+            looks.get() <= TX_MAX_POLLS,
+            "{} looks with a clock that never moves: only the count bounds this",
+            looks.get()
+        );
+    }
+
+    /// Giving up is counted, because the count is the only trace it leaves.
+    ///
+    /// A dropped console byte is invisible by construction: the machine goes
+    /// on and the line is simply missing. `tx_dropped` is what says it
+    /// happened at all, and a timeout that does not raise it makes a wedged
+    /// port look like a quiet one.
+    #[test]
+    fn giving_up_on_a_byte_is_counted() {
+        test_clock::set(0);
+        test_clock::set_auto_advance(1_000);
+        let (timeouts_before, _) = tx_dropped();
+        let gate = TxGate::new();
+
+        assert!(!gate.wait(|| false));
+        test_clock::set_auto_advance(0);
+
+        let (timeouts_after, _) = tx_dropped();
+        assert!(
+            timeouts_after > timeouts_before,
+            "the port ran out of time and nothing recorded it"
+        );
+    }
+
     /// The bound is a time and not only a count: with a clock that moves,
     /// a port that never has room is given up on once `TX_WAIT_US` have
     /// passed, long before a million polls. Under a hypervisor each poll is
@@ -137,12 +219,24 @@ mod tests {
         });
         test_clock::set_auto_advance(0);
         assert!(!sent, "a byte was sent to a port that never had room");
-        // About TX_WAIT_US / 1 ms clock looks, TX_POLLS_PER_CLOCK polls each.
-        let bound = (TX_WAIT_US / 1_000 + 2) as u32 * TX_POLLS_PER_CLOCK;
-        assert!(
-            looks.get() <= bound,
-            "{} polls for one byte: the wait is not bounded by time",
-            looks.get()
+        // The clock is read once before the loop and then every
+        // TX_POLLS_PER_CLOCK polls, and each read moves it 1 ms, so the
+        // TX_WAIT_US budget is spent on the reading that makes the elapsed
+        // time reach it -- not one period later, which is a deadline missed
+        // by a clock tick, and not on a different poll of the sixty-four,
+        // which is the gate reading the clock out of step with its own
+        // period. The count is written out rather than bounded: an upper
+        // bound alone is passed just as well by a gate that gives up after
+        // two looks, and that gate drops the output of a port that is merely
+        // busy.
+        // Plus the one look before the loop, which is the fast path.
+        let expected = (TX_WAIT_US / 1_000) as u32 * TX_POLLS_PER_CLOCK + 1;
+        assert_eq!(
+            looks.get(),
+            expected,
+            "the port was given up on after {} polls, not {}",
+            looks.get(),
+            expected
         );
     }
 

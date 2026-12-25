@@ -783,6 +783,31 @@ pub fn lookup_by_phys_within(phys_addr: u64) -> Option<u32> {
         .map(|e| e.handle)
 }
 
+/// Drops every reference to `handle`, for a test tidying up after itself.
+///
+/// Bounded ON PURPOSE. This was five copies of
+/// `while !matches!(dec_ref(handle, 0), NotTracked | Freed) {}`, which spins
+/// forever unless BOTH of the things it assumes hold: that pid 0 drops any
+/// one reference, and that the entry goes when its last holder does. Break
+/// either in [`dec_ref`] and the suite HANGS instead of failing -- a job that
+/// burns its whole timeout with no test named, which is strictly worse than a
+/// red test. (Measured: two mutants of `dec_ref` hung here rather than dying.)
+/// The bound is far above any holder count a test builds, so it only ever
+/// trips on that regression, and then it says which one.
+#[cfg(test)]
+fn drop_every_reference(handle: u32) {
+    for _ in 0..1024 {
+        if matches!(dec_ref(handle, 0), DecRef::NotTracked | DecRef::Freed) {
+            return;
+        }
+    }
+    panic!(
+        "dec_ref({:#x}, 0) never finished: pid 0 must drop any one reference, and the last \
+         reference going must remove the entry",
+        handle
+    );
+}
+
 #[cfg(test)]
 mod handle_slice_tests {
     use super::*;
@@ -913,6 +938,97 @@ mod bookkeeping_edge_tests {
     /// A VRAM object behind BAR1 is a range like any other to the lookups,
     /// and the one thing that differs -- it is device memory -- is said by
     /// the handle, for every address inside it.
+    /// A driver-private handle NOBODY registered must be refused, and that
+    /// refusal is the one `holds` makes that nothing above ever asked for.
+    ///
+    /// It went unmeasured because the caller that would show it cannot: a
+    /// refusal and a miss are the SAME answer through [`lookup_for`], which
+    /// returns `None` for an unregistered handle whatever it decides about
+    /// ownership. So the decision has to be asked of `holds` directly.
+    ///
+    /// What it guards is a guess. The driver-private half is handed out by
+    /// [`alloc_handle_slice`] and `linux-object`'s own table owns the low
+    /// half, so a handle at or above `DRIVER_HANDLE_BASE` that this table
+    /// does not know is nobody's: answering `true` there would let a process
+    /// name a number it never got and have `mmap`/`ADDFB`/`GEM_CLOSE`
+    /// proceed on it. The low range answers the other way on purpose --
+    /// `CREATE_DUMB`/PRIME handles live in `linux-object`'s table, which is
+    /// authoritative there, and this one must not refuse what it cannot see.
+    #[test]
+    fn an_unregistered_private_handle_is_nobodys_and_a_low_one_is_not_ours() {
+        let _g = crate::test_globals::LOCK.lock();
+        // Never registered, in the driver-private half.
+        assert!(
+            !holds(DRIVER_HANDLE_BASE + 0x20_0009, OWNER),
+            "a private handle this table does not know belongs to nobody"
+        );
+        // The first id of that half, which `alloc_handle_slice` skips and so
+        // no GPU ever hands out: the border is private too.
+        assert!(
+            !holds(DRIVER_HANDLE_BASE, OWNER),
+            "the first driver-private id is private, not generic"
+        );
+        // One below it is `linux-object`'s to answer for.
+        assert!(
+            holds(DRIVER_HANDLE_BASE - 1, OWNER),
+            "the last generic handle is not this table's to refuse"
+        );
+        assert!(
+            holds(0x42, OWNER),
+            "a low handle is not this table's either"
+        );
+        // And a registered private handle still answers by its holders, so
+        // the arm above is not the whole function.
+        let mine = DRIVER_HANDLE_BASE + 0x20_000a;
+        register(mine, 0x7_0000_0000, 0x1000, OWNER);
+        assert!(holds(mine, OWNER), "its creator holds it");
+        assert!(!holds(mine, OTHER), "a stranger does not");
+        drop_every_reference(mine);
+    }
+
+    /// The two reverse lookups differ in exactly one thing -- whether an
+    /// address INSIDE an object resolves to it -- and nothing asked either
+    /// of them at the point where they differ.
+    ///
+    /// [`lookup_by_phys_within`] was asked at the last byte inside and at the
+    /// first byte outside, but never at offset 0; [`lookup_by_phys`] was
+    /// never asked for an address that is inside an object without being its
+    /// start. So `within` could have refused a buffer's own first byte, and
+    /// the exact one could have accepted any address within -- which is what
+    /// PRIME self-import depends on: `FD_TO_HANDLE` resolves the dma-buf's
+    /// START back to the original handle, and an exact lookup that answered
+    /// for the middle of a buffer would hand back a neighbour's handle for a
+    /// base address that merely falls inside it.
+    #[test]
+    fn the_exact_reverse_lookup_is_not_the_containing_one() {
+        let _g = crate::test_globals::LOCK.lock();
+        let handle = DRIVER_HANDLE_BASE + 0x20_000b;
+        let base = 0xe0_0200_0000u64;
+        let size = 0x10_0000u64;
+        register(handle, base, size, OWNER);
+
+        // `within` holds at offset 0: a buffer contains its own first byte.
+        assert_eq!(
+            lookup_by_phys_within(base),
+            Some(handle),
+            "an object contains the address it starts at"
+        );
+        // ... and nothing below it, which is a different object's or host
+        // RAM, however close.
+        assert_eq!(lookup_by_phys_within(base - 1), None, "one byte short");
+
+        // The exact lookup answers for the start and ONLY for the start.
+        assert_eq!(lookup_by_phys(base), Some((handle, size)));
+        assert_eq!(
+            lookup_by_phys(base + 0x1000),
+            None,
+            "an address inside is not the start a dma-buf import resolves"
+        );
+        assert_eq!(lookup_by_phys(base + size - 1), None, "nor the last byte");
+
+        drop_every_reference(handle);
+    }
+
     #[test]
     fn device_memory_is_known_by_handle_and_by_any_address_inside_it() {
         let _g = crate::test_globals::LOCK.lock();
@@ -1120,7 +1236,7 @@ mod one_pass_lookup_tests {
         assert_eq!(lookup_for(untracked_lo, OWNER), None, "nothing registered");
         assert!(holds(untracked_lo, OWNER), "low handles stay permissive");
 
-        while !matches!(dec_ref(tracked_hi, 0), DecRef::NotTracked | DecRef::Freed) {}
+        drop_every_reference(tracked_hi);
     }
 }
 
@@ -1137,7 +1253,7 @@ mod xwayland_chain_tests {
     const STRANGER: u64 = 88_004;
 
     fn drop_handle(handle: u32) {
-        while !matches!(dec_ref(handle, 0), DecRef::NotTracked | DecRef::Freed) {}
+        drop_every_reference(handle);
     }
 
     /// Client allocates and exports, Xwayland imports and re-exports, the
@@ -1367,7 +1483,7 @@ mod benches {
 
     fn depopulate(count: u32) {
         for i in 0..count {
-            while !matches!(dec_ref(BASE + i, 0), DecRef::NotTracked | DecRef::Freed) {}
+            drop_every_reference(BASE + i);
         }
     }
 
@@ -1605,7 +1721,7 @@ mod benches {
         });
         // The holders now carry whatever pid the last iteration moved them to.
         for i in 0..256u32 {
-            while !matches!(dec_ref(BASE + i, 0), DecRef::NotTracked | DecRef::Freed) {}
+            drop_every_reference(BASE + i);
         }
     }
 }
@@ -1658,7 +1774,7 @@ mod host_pa_counter_tests {
     const CLIENT: u64 = 91_001;
 
     fn drop_handle(handle: u32) {
-        while !matches!(dec_ref(handle, 0), DecRef::NotTracked | DecRef::Freed) {}
+        drop_every_reference(handle);
     }
 
     /// Every test here reads the running totals, does something, and reads

@@ -1491,6 +1491,40 @@ mod mmio_tests {
     /// Receiving is the half the escape declines, so the scheme's own path is
     /// the only one there is: with nothing waiting it answers nothing, and with
     /// a byte waiting it answers that byte.
+    /// A wide port is read a byte at a time, whatever its upper bits hold.
+    ///
+    /// A 16550 register is eight bits; a 32-bit MMIO port is the same eight
+    /// bits in the bottom of a word whose upper 24 are reserved, and reserved
+    /// means the bus leaves whatever it likes there. Several boards read them
+    /// back as ones. Without the mask the conversion to a byte FAILS and
+    /// `unwrap_or(0)` answers zero, so the status register reads as "no room,
+    /// no input" forever: the console takes no keys and, because
+    /// `OUTPUT_EMPTY` never shows, every byte it prints waits out the gate and
+    /// is dropped. A mute console on a board that works.
+    #[test]
+    fn a_wide_port_is_read_a_byte_at_a_time_whatever_its_upper_bits_hold() {
+        let base = a_block(0u32);
+        const RESERVED: u32 = 0xFFFF_FF00;
+        set_reg(base, LINE_STS, RESERVED | u32::from(READY | HAS_INPUT));
+        set_reg(base, DATA, RESERVED | u32::from(b'k'));
+        // SAFETY: as above.
+        let uart = unsafe { Uart16550Mmio::<u32>::new(base) };
+
+        assert_eq!(
+            uart.try_recv().unwrap(),
+            Some(b'k'),
+            "the byte is in the bottom of the word"
+        );
+        // And the status says there is room, so a byte goes out rather than
+        // waiting out the gate.
+        assert_eq!(uart.send(b'z'), Ok(()));
+        assert_eq!(
+            reg::<u32>(base, DATA) & 0xFF,
+            u32::from(b'z'),
+            "the port was taken for full"
+        );
+    }
+
     #[test]
     fn a_byte_waiting_at_the_port_is_received_through_the_scheme() {
         let base = a_block(0u32);

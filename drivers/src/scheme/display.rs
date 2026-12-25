@@ -2176,6 +2176,87 @@ mod blit_tests {
         assert!(!scanout_mirror_x(), "the override outlived its guard");
     }
 
+    /// The last pixel of the aperture is inside it.
+    ///
+    /// The mirrored path checks each pixel against the end of the mapping
+    /// before writing it, and that bound has to be the one `pixel_fits` uses:
+    /// a pixel whose last byte is the aperture's last byte fits. Off by one
+    /// the other way and the bottom-right pixel of an unpadded mode is never
+    /// painted -- the one pixel a full-screen present ends on, so it holds
+    /// whatever the mode set left there.
+    #[test]
+    fn a_mirrored_blit_fills_the_very_last_pixel_of_the_aperture() {
+        let _m = Mirrored::on();
+        // Unpadded, so the visible right edge IS the end of each row and the
+        // last row's right edge is the end of the aperture.
+        let d = FakeDisplay::new(8, 2, 8);
+        let src = numbered(1, 1);
+
+        // Logical column 0 of the last row mirrors to physical column 7: the
+        // final four bytes of the buffer.
+        d.blit_from(0, 1, &src, 1, 1, 1);
+
+        assert_eq!(
+            d.px(7, 1),
+            0x1000,
+            "the pixel that ends exactly at the end of the aperture fits in it"
+        );
+    }
+
+    /// A copy whose destination runs past the aperture moves neither side.
+    ///
+    /// The row copy checks both ends, and it has to be both: the source of a
+    /// scroll can sit inside an aperture that its destination runs off, and on
+    /// an aperture shorter than `pitch * height` -- the case `pixel_fits`
+    /// exists for -- `copy_within` with a destination past the end is a panic,
+    /// not a clipped write. Every other copy test keeps both ends inside.
+    #[test]
+    fn a_copy_whose_destination_runs_past_the_aperture_moves_nothing() {
+        // Four rows reported, one pixel of the last one missing.
+        let d = truncated(4, 4, 4, 4);
+        let src = numbered(4, 1);
+        d.blit_from(0, 0, &src, 4, 4, 1);
+        let before = d.snapshot();
+
+        // Scroll row 0 down to row 3: the source is inside the aperture, the
+        // destination is not.
+        d.copy_rect(0, 0, 0, 3, 4, 1);
+
+        assert_eq!(
+            d.snapshot(),
+            before,
+            "a row that does not fit the destination is not copied at all"
+        );
+    }
+
+    /// A window one pixel bigger than the buffer it is read into is refused.
+    ///
+    /// `read_into` checks the destination before it copies anything, so that a
+    /// refusal never leaves half a window behind. The bound is the last pixel
+    /// it will write, `(h - 1) * dst_stride + w`, and one too lax accepts a
+    /// buffer the row copies then run off the end of -- a caller's `Vec`,
+    /// which is cached RAM and gives no fault.
+    #[test]
+    fn a_window_one_pixel_bigger_than_its_destination_is_refused() {
+        let d = FakeDisplay::new(4, 4, 4);
+        let src = numbered(4, 2);
+        d.blit_from(0, 0, &src, 4, 4, 2);
+
+        // Two rows of four, read with a stride of four, needs eight pixels.
+        let mut dst = alloc::vec![0u32; 7];
+        assert!(
+            !d.read_into(0, 0, &mut dst, 4, 4, 2),
+            "seven pixels cannot hold a two-by-four window"
+        );
+        assert_eq!(dst, alloc::vec![0u32; 7], "and nothing was written");
+
+        // Eight is exactly enough, so the refusal above is the size and not
+        // something else about this window.
+        let mut dst = alloc::vec![0u32; 8];
+        assert!(d.read_into(0, 0, &mut dst, 4, 4, 2));
+        assert_eq!(dst[0], 0x1000);
+    }
+
     #[test]
     fn a_mirrored_blit_lands_each_column_at_its_distance_from_the_right_edge() {
         let _m = Mirrored::on();

@@ -77,7 +77,11 @@ struct State {
     /// Palabras de la EEPROM, indexadas por offset.
     eeprom: BTreeMap<u16, u16>,
     /// El desplazamiento con el que esta EEPROM codifica el offset en `EERD`.
+    page_selects: Vec<u32>,
     eerd_shift: u32,
+    /// El bit con el que esta EEPROM avisa de HECHO (4 en las nuevas, 1 en
+    /// las viejas).
+    eerd_done: u32,
     /// Lo que el driver ha escrito en el PHY, en orden: (direccion, pagina,
     /// registro, valor).
     phy_writes: Vec<(u8, u32, u32, u16)>,
@@ -112,7 +116,9 @@ impl Hw {
             page: 0,
             kmrn: BTreeMap::new(),
             eeprom: BTreeMap::new(),
+            page_selects: Vec::new(),
             eerd_shift: 2,
+            eerd_done: EERD_DONE_BIT4,
             phy_writes: Vec::new(),
             swflag_takes: 0,
             lanphypc_forced: false,
@@ -187,6 +193,11 @@ impl Hw {
         self.with(|st| st.phy.get(&(addr, 0, reg)).copied())
     }
 
+    /// Las paginas que el driver llego a seleccionar, en orden.
+    pub(super) fn page_selects(&self) -> Vec<u32> {
+        self.with(|st| st.page_selects.clone())
+    }
+
     pub(super) fn phy_writes(&self) -> Vec<(u8, u32, u32, u16)> {
         self.with(|st| st.phy_writes.clone())
     }
@@ -210,6 +221,16 @@ impl Hw {
                 st.eeprom.insert(*off, *w);
             }
         });
+    }
+
+    /// El bit con el que ESTA EEPROM avisa de que el ciclo acabo.
+    ///
+    /// No todas usan el mismo: las partes nuevas lo ponen en el bit 4 y las
+    /// viejas en el bit 1, y por eso el driver mira los dos. Por omision
+    /// este `fake` contesta por el 4, asi que sin esto la mitad de la
+    /// comprobacion del driver no la mide nadie.
+    pub(super) fn set_eerd_done_bit(&self, bit: u32) {
+        self.with(|st| st.eerd_done = bit);
     }
 
     /// Pone `bytes` en la flash a partir del byte `off`.
@@ -343,7 +364,12 @@ impl State {
             let data = (val & 0xFFFF) as u16;
             if reg == PHY_PAGE_SELECT_REG {
                 // La seleccion de pagina no es un registro del PHY: es el
-                // estado con el que se leen los siguientes.
+                // estado con el que se leen los siguientes. Se apunta aparte
+                // de `phy_writes` porque no es una escritura a un registro,
+                // pero SI es una transaccion MDIO de verdad y hay que poder
+                // contarlas: una de mas deja al PHY en otra pagina para quien
+                // venga detras.
+                self.page_selects.push(data as u32);
                 self.page = data as u32;
             } else {
                 let page = self.page_of(reg);
@@ -407,7 +433,7 @@ impl State {
         let Some(w) = self.eeprom.get(&offset).copied() else {
             return;
         };
-        self.regs[E1000E_EERD] = val | EERD_DONE_BIT4 | ((w as u32) << EERD_DATA_SHIFT);
+        self.regs[E1000E_EERD] = val | self.eerd_done | ((w as u32) << EERD_DATA_SHIFT);
     }
 
     fn ctrl(&mut self, val: u32) {

@@ -294,3 +294,287 @@ fn the_first_pcnet_is_left_with_the_first_e1000e_and_taken_back_on_its_own() {
         );
     }
 }
+
+/// A kind is matched whole. `virtio-blk`, `virtio-net`, `virtio-input`,
+/// `virtio-console` and `virtio-gpu` all begin alike, so a parser that took
+/// a prefix would hand `virtio@0` to the first of them -- the boot disk --
+/// and the kernel would leave a disk it was never told to leave.
+#[test]
+fn a_kind_is_matched_whole_and_not_by_its_first_letters() {
+    for spec in ["virtio@0", "virtio-@0", "v@0", "e1000@0", "xhc@0", "hd@0"] {
+        assert_eq!(parse_spec(spec), None, "{spec} is not a kind");
+    }
+    // And the whole name still parses, including the ones that are a
+    // prefix of no other.
+    assert_eq!(parse_spec("virtio-blk@0"), Some((VIRTIO_BLK, 0)));
+    assert_eq!(parse_spec("xhci@0"), Some((XHCI, 0)));
+}
+
+/// What stands in front of a PCI identity and what the four digits may be.
+/// `u32::from_str_radix` takes a leading `+`, so the digits are checked for
+/// being hex digits as well as for being four: without that, `+616` is a
+/// device number, and the name no longer says what it names.
+#[test]
+fn a_pci_identity_carries_its_prefix_and_four_plain_hex_digits() {
+    assert_eq!(
+        parse_pci_spec("14c3-0616@0"),
+        None,
+        "the pci- prefix is part of the name"
+    );
+    assert_eq!(parse_pci_spec("xpci-14c3-0616@0"), None);
+    for spec in [
+        "pci-14c3-+616@0",
+        "pci-+4c3-0616@0",
+        "pci-14c3--616@0",
+        "pci-14c3- 616@0",
+    ] {
+        assert_eq!(parse_pci_spec(spec), None, "{spec} is four hex digits");
+    }
+    assert_eq!(parse_pci_spec("pci-14c3-0616@0"), Some((0x14c3_0616, 0)));
+}
+
+/// The root device as the command line really hands it over: a value the
+/// installer has not finished substituting is not a disk, a stray space
+/// around it does not hide the disk, and a path that merely *contains* a
+/// kind's name is not a disk of that kind -- `/dev/disk/by-id` is full of
+/// names with `nvme` in the middle.
+#[test]
+fn the_roots_kind_is_read_off_the_device_node_and_nothing_else() {
+    // Half-substituted: the installer writes the real partition over its
+    // placeholder, and a value still carrying one names no device.
+    assert!(root_kinds(Some("/dev/nvme0n1p__ECLIPSE_PARTNUM")).is_empty());
+    assert!(root_kinds(Some("/dev/sda__ECLIPSE_PARTNUM")).is_empty());
+    // A space around the value is the command line's, not the disk's. The
+    // node need not be a path: `ROOT=nvme0n1p2` is as valid as `/dev/...`.
+    assert_eq!(root_kinds(Some(" nvme0n1p2 ")), &[NVME]);
+    assert_eq!(root_kinds(Some("\tsda1 ")), &[AHCI, XHCI]);
+    assert_eq!(root_kinds(Some(" /dev/nvme0n1p2")), &[NVME]);
+    // The kind is the start of the node's own name, not something found
+    // anywhere in the path.
+    assert!(root_kinds(Some("/dev/disk/by-id/wwn-nvme-0x1234")).is_empty());
+    assert!(root_kinds(Some("/dev/mynvme0")).is_empty());
+    assert!(root_kinds(Some("/nvme/dev/vda1")).is_empty());
+}
+
+/// `uconsole=kernel`, `uvgpu=kernel`, `umacb=kernel` and `uxhci=kernel`
+/// keep a device with the kernel, and that is the whole of what those
+/// options do -- each of these functions is one `if` over one flag, and
+/// not one of them had a test. The flags are process-wide and one-way (a
+/// boot sets them once, before the buses are probed), so each is put back
+/// as it was found.
+#[test]
+fn a_device_the_boot_keeps_in_the_kernel_is_not_left_to_userspace() {
+    let _g = crate::test_globals::LOCK.lock();
+    let flags = [
+        &CONSOLE_UNASKED,
+        &GPU_UNASKED,
+        &MACB_UNASKED,
+        &GENET_UNASKED,
+        &SUNXI_GMAC_UNASKED,
+        &XHCI_UNASKED,
+        &INPUT_UNASKED,
+        &I8042_UNASKED,
+    ];
+    let before: Vec<bool> = flags.iter().map(|f| f.load(Ordering::Acquire)).collect();
+
+    let cases: [(&str, &dyn Fn(bool), &core::sync::atomic::AtomicBool); 5] = [
+        ("uconsole", &|u| leave_console(u), &CONSOLE_UNASKED),
+        ("uvgpu", &|u| leave_virtio_gpu(u), &GPU_UNASKED),
+        ("umacb", &|u| leave_macb(u), &MACB_UNASKED),
+        ("ugenet", &|u| leave_genet(u), &GENET_UNASKED),
+        ("ugmac", &|u| leave_sunxi_gmac(u), &SUNXI_GMAC_UNASKED),
+    ];
+    for (name, leave, flag) in cases {
+        flag.store(false, Ordering::Release);
+        leave(false);
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "{}=kernel left the device to userspace anyway",
+            name
+        );
+        leave(true);
+        assert!(flag.load(Ordering::Acquire), "{} did not leave it", name);
+    }
+
+    // The xHCI takes both an option and the boot's own `xhci@N`: either one
+    // keeps the controllers with the kernel.
+    for (spec, user) in [
+        (None, false),
+        (Some("xhci@0"), true),
+        (Some("xhci@3"), true),
+        (Some("virtio-blk@0,xhci@1"), true),
+        (Some("xhci@0"), false),
+    ] {
+        XHCI_UNASKED.store(false, Ordering::Release);
+        leave_xhci(spec, user);
+        assert!(
+            !XHCI_UNASKED.load(Ordering::Acquire),
+            "leave_xhci({:?}, {}) left them to userspace",
+            spec,
+            user
+        );
+    }
+    XHCI_UNASKED.store(false, Ordering::Release);
+    leave_xhci(Some("virtio-blk@0"), true);
+    assert!(XHCI_UNASKED.load(Ordering::Acquire), "they were not left");
+
+    // The input devices and the i8042 go together, and only with a gateway
+    // to claim them through: the kernel has a driver for neither, so
+    // leaving them without one would lose the keyboard.
+    for flag in [&INPUT_UNASKED, &I8042_UNASKED] {
+        flag.store(false, Ordering::Release);
+    }
+    leave_input(false);
+    assert_eq!(
+        (
+            INPUT_UNASKED.load(Ordering::Acquire),
+            I8042_UNASKED.load(Ordering::Acquire)
+        ),
+        (false, false),
+        "no gateway, and the devices were left to nobody"
+    );
+    leave_input(true);
+    assert_eq!(
+        (
+            INPUT_UNASKED.load(Ordering::Acquire),
+            I8042_UNASKED.load(Ordering::Acquire)
+        ),
+        (true, true),
+        "the i8042 goes with the virtio input devices"
+    );
+
+    for (flag, was) in flags.iter().zip(before) {
+        flag.store(was, Ordering::Release);
+    }
+}
+
+/// The first virtio disk is the kernel's only where the root is on it and
+/// nothing else can mount it: an aarch64 machine with no initrd. Everywhere
+/// else every disk is userspace's, so a flag stuck the wrong way either
+/// loses the root or hands the kernel a disk it has no driver for.
+#[test]
+fn only_a_machine_without_an_initrd_keeps_its_boot_disk() {
+    let _g = crate::test_globals::LOCK.lock();
+    let before = KEEP_BOOT_DISK.load(Ordering::Acquire);
+    keep_boot_disk(true);
+    assert!(KEEP_BOOT_DISK.load(Ordering::Acquire));
+    keep_boot_disk(false);
+    assert!(
+        !KEEP_BOOT_DISK.load(Ordering::Acquire),
+        "the boot disk stayed with the kernel on a machine with an initrd"
+    );
+    keep_boot_disk(before);
+}
+
+/// Init starts a driver for each of four `hda@` (`uhda` to `uhda4`), one of
+/// them the GPU's, so three board controllers go unasked and a fourth would
+/// have no driver at all -- the kernel leaves it, and nobody serves it.
+/// `uhdmi=kernel` keeps the GPU's audio with the kernel, and only the first
+/// GPU's is offered: the bus does not reach the others.
+#[test]
+fn the_board_audio_goes_to_userspace_only_as_far_as_init_serves_it() {
+    let _g = crate::test_globals::LOCK.lock();
+    let (was_unasked, was_gpu, was_left) = (
+        HDA_UNASKED.load(Ordering::Acquire),
+        GPU_HDA_UNASKED.load(Ordering::Acquire),
+        HDA_LEFT.load(Ordering::Acquire),
+    );
+
+    // `uhdmi=kernel`: the board's controllers go, the GPU's does not.
+    HDA_UNASKED.store(false, Ordering::Release);
+    GPU_HDA_UNASKED.store(false, Ordering::Release);
+    leave_first_hda(None, false);
+    assert!(HDA_UNASKED.load(Ordering::Acquire));
+    assert!(
+        !GPU_HDA_UNASKED.load(Ordering::Acquire),
+        "uhdmi=kernel sent the GPU's audio to userspace anyway"
+    );
+    leave_first_hda(None, true);
+    assert!(GPU_HDA_UNASKED.load(Ordering::Acquire));
+
+    // A boot that names an `hda@N` means that one: none goes unasked.
+    HDA_UNASKED.store(false, Ordering::Release);
+    leave_first_hda(Some("hda@1"), true);
+    assert!(
+        !HDA_UNASKED.load(Ordering::Acquire),
+        "the boot named hda@1 and the rest went unasked"
+    );
+
+    // The count. Three board controllers, then nothing; the GPU's is one
+    // more and only once, whatever the board's count has reached.
+    HDA_UNASKED.store(true, Ordering::Release);
+    GPU_HDA_UNASKED.store(true, Ordering::Release);
+    HDA_LEFT.store(0, Ordering::Release);
+    let wiring = || Wiring {
+        irq: None,
+        vaddr: None,
+    };
+    let left = |gpu| reserve_hda(gpu, Transport::Pci, 0x1000, 0x1000, wiring);
+    // Three, written out: `HDA_UNASKED_MAX` here would move with the
+    // mutation and leave the count unmeasured. It is `uhda` to `uhda4`
+    // minus the one that is the GPU's.
+    assert_eq!(HDA_UNASKED_MAX, 3);
+    let board: Vec<bool> = (0..5).map(|_| left(false)).collect();
+    assert_eq!(
+        board,
+        [true, true, true, false, false],
+        "init serves three board controllers, no more and no fewer"
+    );
+    assert!(left(true), "the first GPU's HDMI audio is offered");
+    assert!(!left(true), "and only the first");
+
+    HDA_UNASKED.store(was_unasked, Ordering::Release);
+    GPU_HDA_UNASKED.store(was_gpu, Ordering::Release);
+    HDA_LEFT.store(was_left, Ordering::Release);
+}
+
+/// How many controllers of a kind go unasked is how many drivers init
+/// starts for them: eight xHCI (`uxhci` to `uxhci8`) and four e1000e, as
+/// many as the stack process has stacks for. One more than that is left to
+/// userspace with nothing there to take it, and the kernel has stood down
+/// -- so the ninth keyboard controller, or the fifth card, is nobody's.
+///
+/// The count comes off `SEEN`, which no boot ever rewinds, so the test
+/// sets it where it needs it and puts it back: the alternative is a test
+/// that only measures anything when it happens to run first, which is what
+/// `every_disk_and_only_the_wanted_card_are_reserved` settles for.
+#[test]
+fn a_kind_goes_to_userspace_only_as_many_times_as_init_has_drivers() {
+    let _g = crate::test_globals::LOCK.lock();
+    let slot = |kind| KINDS.iter().position(|k| *k == kind).unwrap();
+    let wiring = || Wiring {
+        irq: None,
+        vaddr: None,
+    };
+
+    // The numbers themselves, not the constants the production code reads
+    // them from: a test that says `XHCI_UNASKED_MAX` moves with the
+    // mutation and measures nothing. Eight is `uxhci` to `uxhci8` in
+    // init's services, four is the stack process's stacks.
+    assert_eq!((XHCI_UNASKED_MAX, E1000E_UNASKED_MAX), (8, 4));
+    for (kind, max) in [(XHCI, 8usize), (E1000E, 4)] {
+        let s = slot(kind);
+        let (was_seen, was_xhci, was_e1000e, was_root) = (
+            SEEN[s].load(Ordering::Acquire),
+            XHCI_UNASKED.load(Ordering::Acquire),
+            E1000E_UNASKED.load(Ordering::Acquire),
+            ROOT_ON_XHCI.load(Ordering::Acquire),
+        );
+        SEEN[s].store(0, Ordering::Release);
+        XHCI_UNASKED.store(true, Ordering::Release);
+        E1000E_UNASKED.store(true, Ordering::Release);
+        ROOT_ON_XHCI.store(false, Ordering::Release);
+
+        let left: Vec<bool> = (0..max + 2)
+            .map(|_| reserve_pci_if(kind, true, 0x8086_0001, 0x1000, 0x1000, wiring))
+            .collect();
+        let mut want = alloc::vec![true; max];
+        want.extend([false, false]);
+        assert_eq!(left, want, "{} goes unasked {} times", kind, max);
+
+        SEEN[s].store(was_seen, Ordering::Release);
+        XHCI_UNASKED.store(was_xhci, Ordering::Release);
+        E1000E_UNASKED.store(was_e1000e, Ordering::Release);
+        ROOT_ON_XHCI.store(was_root, Ordering::Release);
+    }
+}
