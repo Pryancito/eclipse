@@ -157,14 +157,30 @@ fn the_default_style_is_the_card_the_bar_already_drew() {
     assert_eq!(s.width, 360, "el ancho de la tarjeta de hunter_toast");
     assert_eq!(s.max_visible, 3, "las tres que la barra ya mostraba");
     assert_eq!(s.padding, Edges::all(12));
+    assert_eq!(
+        s.height, 0,
+        "cero es «las tres líneas de cuerpo de la barra»"
+    );
     assert_eq!(s.layer, Layer::Overlay);
-    assert_eq!(s.anchor, Anchor::TopRight);
+    assert_eq!(
+        s.outer_margin,
+        Edges::all(4),
+        "los 4 px al borde de la pantalla"
+    );
+    assert_eq!(s.anchor, Anchor::BottomRight, "la barra está abajo");
+    assert_eq!(gap_of(&s), 8, "los 8 px entre dos tarjetas");
     // No colour of its own: the look's palette is what paints it.
     assert_eq!(
         (s.background, s.text, s.border, s.progress),
         (None, None, None, None)
     );
     assert!(s.group_by.is_empty(), "sin agrupar, como mako");
+}
+
+/// What two cards leave between them: the bottom margin of one and the top
+/// margin of the next.
+fn gap_of(s: &Style) -> i32 {
+    s.margin.top + s.margin.bottom
 }
 
 #[test]
@@ -191,9 +207,17 @@ fn an_anchor_and_a_layer_read_both_ways() {
 
 #[test]
 fn a_bottom_anchor_stacks_the_newest_nearest_the_edge() {
-    assert!(Anchor::TopRight.newest_last());
-    assert!(!Anchor::BottomRight.newest_last());
-    assert!(Anchor::Center.newest_last());
+    assert!(!Anchor::TopRight.from_bottom());
+    assert!(Anchor::BottomRight.from_bottom());
+    assert!(!Anchor::Center.from_bottom());
+    // Which edges the surface is pinned to, which is what the layer
+    // surface is told.
+    assert_eq!(Anchor::TopLeft.sides(), (true, false));
+    assert_eq!(Anchor::BottomRight.sides(), (false, true));
+    assert_eq!(Anchor::TopCenter.sides(), (false, false));
+    assert_eq!(Anchor::TopCenter.ends(), (true, false));
+    assert_eq!(Anchor::BottomCenter.ends(), (false, true));
+    assert_eq!(Anchor::CenterLeft.ends(), (false, false));
 }
 
 #[test]

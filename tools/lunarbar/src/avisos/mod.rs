@@ -46,7 +46,14 @@
 //!   does not link one (see `crate::vtext`).
 //! - **`max-visible` defaults to 3**, which is what the bar's stack already
 //!   showed, not mako's 5.
+//! - **The anchor defaults to `bottom-right`**, not mako's `top-right`: the
+//!   bar is at the bottom of the screen and the cards have always come up
+//!   over it, beside the chip that counts them.
+//! - **`margin` defaults to `4,0`** — the 8 px the bar already left between
+//!   two cards, and nothing on the sides — and `height` to `0`, which is the
+//!   three lines of body it already drew.
 
+pub mod alerta;
 pub mod config;
 pub mod criteria;
 pub mod format;
@@ -271,14 +278,35 @@ impl Anchor {
         }
     }
 
-    /// Whether new cards go under the ones already up. They do at the top
-    /// anchors; at the bottom the newest is nearest the edge, which is where
-    /// the eye is.
-    pub fn newest_last(self) -> bool {
-        !matches!(
+    /// Whether the stack grows upwards from the bottom of the screen. It
+    /// decides which end of the sorted list is drawn first: the first card
+    /// is always the one nearest the anchor, so at a bottom anchor the list
+    /// is drawn from the bottom up.
+    pub fn from_bottom(self) -> bool {
+        matches!(
             self,
             Anchor::BottomLeft | Anchor::BottomCenter | Anchor::BottomRight
         )
+    }
+
+    /// Whether the stack is pinned to the left edge, to the right edge, or
+    /// to neither (centred).
+    pub fn sides(self) -> (bool, bool) {
+        match self {
+            Anchor::TopLeft | Anchor::BottomLeft | Anchor::CenterLeft => (true, false),
+            Anchor::TopRight | Anchor::BottomRight | Anchor::CenterRight => (false, true),
+            _ => (false, false),
+        }
+    }
+
+    /// Whether the stack is pinned to the top edge, the bottom edge, or
+    /// neither.
+    pub fn ends(self) -> (bool, bool) {
+        match self {
+            Anchor::TopLeft | Anchor::TopCenter | Anchor::TopRight => (true, false),
+            Anchor::BottomLeft | Anchor::BottomCenter | Anchor::BottomRight => (false, true),
+            _ => (false, false),
+        }
     }
 }
 
@@ -548,6 +576,8 @@ pub struct Style {
     pub progress: Option<Color>,
     pub progress_mode: ProgressMode,
     pub width: i32,
+    /// The tallest a card may be, not counting the line that names the
+    /// program; `0` is the bar's own three lines of body.
     pub height: i32,
     pub outer_margin: Edges,
     pub margin: Edges,
@@ -593,9 +623,14 @@ impl Default for Style {
             progress: None,
             progress_mode: ProgressMode::Over,
             width: 360,
-            height: 160,
-            outer_margin: Edges::all(0),
-            margin: Edges::all(8),
+            height: 0,
+            outer_margin: Edges::all(4),
+            margin: Edges {
+                top: 4,
+                right: 0,
+                bottom: 4,
+                left: 0,
+            },
             padding: Edges::all(12),
             border_size: 1,
             border_radius: Edges::all(10),
@@ -615,7 +650,7 @@ impl Default for Style {
             max_visible: 3,
             output: String::new(),
             layer: Layer::Overlay,
-            anchor: Anchor::TopRight,
+            anchor: Anchor::BottomRight,
             invisible: false,
             on_button_left: Act::InvokeDefaultAction,
             on_button_middle: Act::None,

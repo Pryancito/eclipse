@@ -3,10 +3,14 @@
 **Español** · English: pendiente
 
 > **Estado**: el motor (configuración, criterios, formato, agrupación y
-> recorte) está en el árbol y probado desde la primera tanda. La pila de
-> tarjetas de la barra lo consulta a partir de la segunda, y `avisosctl`
-> (`dismiss`, `restore`, `invoke`, `list`, `mode`, `reload`) llega en la
-> tercera. Lo que esta página describe es el contrato completo.
+> recorte) y la pila de tarjetas que lo consulta ya están en el árbol. Lo
+> que todavía no: `avisosctl` (`dismiss`, `restore`, `invoke`, `list`,
+> `mode`, `reload`) y el historial de `max-history` llegan en la tercera
+> tanda, y en la cuarta el transporte empieza a traer la urgencia de verdad,
+> la categoría, el `desktop-entry`, el icono y el progreso — hasta entonces
+> la urgencia sale de la severidad de la alerta (`info`→`low`,
+> `warn`→`normal`, `crit`→`critical`) y `icons`, `icon-path` y
+> `progress-color` se leen pero no pintan nada.
 
 AVISOS es el notificador del escritorio de Eclipse: lo que sale cuando un
 programa llama a `org.freedesktop.Notifications.Notify` (es decir

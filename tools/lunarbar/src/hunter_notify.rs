@@ -382,6 +382,8 @@ pub struct Text {
     pub net_failed: &'static str,
     pub net_sealed: &'static str,
     pub net_unsaved: &'static str,
+    /// The card AVISOS raises about its own configuration file.
+    pub config_problem: &'static str,
 }
 
 const ES: Text = Text {
@@ -409,6 +411,7 @@ const ES: Text = Text {
     net_failed: "hunter no aceptó la respuesta",
     net_sealed: "Sellado: no se puede permitir",
     net_unsaved: "Aplicado, pero no se guardó en /etc/hunter/firewall",
+    config_problem: "La configuración de avisos tiene errores",
 };
 
 const EN: Text = Text {
@@ -436,6 +439,7 @@ const EN: Text = Text {
     net_failed: "hunter did not take the answer",
     net_sealed: "Sealed: cannot allow",
     net_unsaved: "Applied, but not saved to /etc/hunter/firewall",
+    config_problem: "The notification configuration has errors",
 };
 
 pub fn text(lang: Lang) -> &'static Text {
