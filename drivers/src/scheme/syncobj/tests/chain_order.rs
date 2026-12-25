@@ -198,3 +198,46 @@ fn a_binary_replace_by_a_failed_or_cpu_signal_leaves_dependents_their_fence() {
         destroy(up);
     }
 }
+
+/// Two links promising the SAME point: the walk stops at the first one still
+/// waiting, and the point is not reached because a later one is ready.
+///
+/// `push_link` keeps the links sorted by their destination point and puts a
+/// new one with an equal point AFTER the ones already there, so a timeline
+/// can hold two links that both promise point 10 -- two transfers of two
+/// different fences onto the same point, which is what a compositor does when
+/// it moves both halves of a frame onto one release point. Neither is below
+/// the other, so `node_below_waiting` has nothing to say about them and each
+/// stands on its own sources: this is the one shape in which the walk's
+/// `break` is not the same as skipping. If the ready one were allowed to
+/// carry the point, the ioctl would answer "reached" for work the first
+/// source has not even started, and the client would read a buffer the GPU is
+/// still writing.
+#[test]
+fn a_ready_link_does_not_carry_a_point_another_link_is_still_waiting_for() {
+    let _g = test_lock();
+    arm_hooks();
+    let waiting = create(false);
+    let ready = create(false);
+    let tl = create(false);
+
+    // Both onto point 10 of the same timeline, the waiting one first.
+    assert!(transfer(tl, 10, waiting, 5));
+    assert!(transfer(tl, 10, ready, 7));
+    // The second source arrives; the first has not.
+    assert!(timeline_signal(ready, 7));
+
+    assert_eq!(
+        query(tl),
+        Some(0),
+        "point 10 was handed out with one of its two fences still waiting"
+    );
+
+    // And once the first one arrives too, the point is reached.
+    assert!(timeline_signal(waiting, 5));
+    assert_eq!(
+        query(tl),
+        Some(10),
+        "both sources are in: the point is reached"
+    );
+}

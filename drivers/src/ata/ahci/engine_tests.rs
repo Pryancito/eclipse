@@ -39,6 +39,7 @@ fn con_disco(sectors: usize) -> (Hw, Vec<AhciInterface>) {
 /// kernel va a creer que mide el disco.
 #[test]
 fn un_puerto_con_disco_sale_enumerado_con_su_capacidad() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (_hw, disks) = con_disco(2048);
 
     assert_eq!(disks.len(), 1, "no ha salido exactamente un disco");
@@ -51,6 +52,7 @@ fn un_puerto_con_disco_sale_enumerado_con_su_capacidad() {
 /// recorrer los 32 a ciegas programaría registros que no existen.
 #[test]
 fn solo_se_miran_los_puertos_que_el_hba_implementa() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     // Implementados el 0 y el 3, con disco en los dos (el fake pone el mismo).
     let hw = Hw::new(0b1001, Some(Disk::of_512(1024)), true);
@@ -63,6 +65,7 @@ fn solo_se_miran_los_puertos_que_el_hba_implementa() {
 /// Un puerto deshabilitado a propósito (DET=4) se salta sin tocarlo.
 #[test]
 fn un_puerto_deshabilitado_se_salta() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let hw = Hw::new(1, Some(Disk::of_512(1024)), true);
     hw.poke_port(0, PORT_SSTS, 0x0000_0134);
@@ -86,6 +89,7 @@ fn un_puerto_deshabilitado_se_salta() {
 /// lector óptico (ATAPI), que no habla este protocolo.
 #[test]
 fn una_firma_que_no_es_de_ata_no_se_enumera() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let hw = Hw::new(1, Some(Disk::of_512(1024)), true);
     hw.poke_port(0, PORT_SIG, 0xEB14_0101); // ATAPI
@@ -101,6 +105,7 @@ fn una_firma_que_no_es_de_ata_no_se_enumera() {
 /// dispositivo de bloques de capacidad cero que el resto del kernel aceptaría.
 #[test]
 fn un_disco_de_cero_sectores_se_descarta() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let mut d = Disk::of_512(1024);
     d.lba28_sectors = Some(0);
@@ -119,6 +124,7 @@ fn un_disco_de_cero_sectores_se_descarta() {
 /// el controlador haría DMA donde le quedara el reset.
 #[test]
 fn el_puerto_queda_programado_antes_del_primer_comando() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, _disks) = con_disco(1024);
 
     assert_ne!(
@@ -150,6 +156,7 @@ fn el_puerto_queda_programado_antes_del_primer_comando() {
 /// somete.
 #[test]
 fn la_enumeracion_empieza_por_un_identify() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, _disks) = con_disco(1024);
 
     assert_eq!(hw.opcodes().first().copied(), Some(ATA_CMD_IDENTIFY));
@@ -161,6 +168,7 @@ fn la_enumeracion_empieza_por_un_identify() {
 /// octavos del disco.
 #[test]
 fn un_disco_de_4kn_declara_ocho_veces_mas_bloques_de_512() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let hw = Hw::new(1, Some(Disk::of_4kn(512)), true);
     let disks = AhciInterface::new_all(hw.base(), 0).expect("enumera");
@@ -173,6 +181,7 @@ fn un_disco_de_4kn_declara_ocho_veces_mas_bloques_de_512() {
 /// puede expresar más de 128 GiB y en un disco grande viene recortada.
 #[test]
 fn con_las_dos_cuentas_manda_la_de_48_bits() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let mut d = Disk::of_512(1024);
     d.lba28_sectors = Some(0x0FFF_FFFF);
@@ -187,6 +196,7 @@ fn con_las_dos_cuentas_manda_la_de_48_bits() {
 /// palabras de la otra traigan basura.
 #[test]
 fn sin_lba_de_48_bits_manda_la_cuenta_de_28() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let mut d = Disk::of_512(1024);
     d.lba48 = false;
@@ -202,6 +212,7 @@ fn sin_lba_de_48_bits_manda_la_cuenta_de_28() {
 /// capacidad inventada.
 #[test]
 fn un_identify_que_no_vuelve_no_enumera_el_puerto() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let hw = Hw::new(1, Some(Disk::of_512(1024)), true);
     hw.faults(Faults {
@@ -223,6 +234,7 @@ fn un_identify_que_no_vuelve_no_enumera_el_puerto() {
 /// solo sector en la aritmética del LBA sale aquí.
 #[test]
 fn una_lectura_trae_el_sector_que_se_pidio() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     for s in 0..64u8 {
         hw.fill_disk(s as usize * 512, &[s; 512]);
@@ -237,6 +249,7 @@ fn una_lectura_trae_el_sector_que_se_pidio() {
 /// Y una escritura deja los bytes en ese sector y no en el de al lado.
 #[test]
 fn una_escritura_deja_los_bytes_en_su_sector() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
 
     disks[0]
@@ -259,6 +272,7 @@ fn una_escritura_deja_los_bytes_en_su_sector() {
 /// Una transferencia de varios sectores va en un solo comando y llega entera.
 #[test]
 fn varios_sectores_van_en_un_comando_y_llegan_enteros() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     for s in 0..64u8 {
         hw.fill_disk(s as usize * 512, &[s; 512]);
@@ -283,6 +297,7 @@ fn varios_sectores_van_en_un_comando_y_llegan_enteros() {
 /// aparato antiguo no entiende el otro y contestaría con error.
 #[test]
 fn cada_modo_de_direccionamiento_somete_su_opcode() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     disks[0].read_block(0, &mut [0u8; 512]).expect("lee");
     assert!(
@@ -309,6 +324,7 @@ fn cada_modo_de_direccionamiento_somete_su_opcode() {
 /// un apagado se lleva por delante lo que el disco tenga en su caché.
 #[test]
 fn un_flush_somete_el_vaciado_de_cache() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
 
     disks[0].flush().expect("el flush va");
@@ -324,6 +340,7 @@ fn un_flush_somete_el_vaciado_de_cache() {
 /// lectura buena con basura dentro.
 #[test]
 fn un_error_de_task_file_sale_como_error_de_entrada_salida() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     hw.faults(Faults {
         tfes_commands: 64,
@@ -341,6 +358,7 @@ fn un_error_de_task_file_sale_como_error_de_entrada_salida() {
 /// se le escapaba al driver, porque miraba sólo los bits de `PxIS`.
 #[test]
 fn un_err_de_tfd_sin_latch_en_is_tambien_falla() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     hw.faults(Faults {
         tfd_err_commands: 64,
@@ -358,6 +376,7 @@ fn un_err_de_tfd_sin_latch_en_is_tambien_falla() {
 /// para siempre: acaba devolviendo error.
 #[test]
 fn un_comando_que_no_vuelve_se_reintenta_y_acaba_en_error() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     let antes = hw.commands();
     hw.faults(Faults {
@@ -381,6 +400,7 @@ fn un_comando_que_no_vuelve_se_reintenta_y_acaba_en_error() {
 /// sistema de ficheros raíz.
 #[test]
 fn un_fallo_transitorio_se_recupera_en_el_reintento() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     hw.fill_disk(0, &[0x5a; 512]);
     hw.faults(Faults {
@@ -408,6 +428,7 @@ fn un_fallo_transitorio_se_recupera_en_el_reintento() {
 /// del llamante.
 #[test]
 fn una_peticion_pasado_el_final_no_somete_nada() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     let antes = hw.commands();
 
@@ -427,6 +448,7 @@ fn una_peticion_pasado_el_final_no_somete_nada() {
 /// recibirlo.
 #[test]
 fn un_task_file_que_no_se_desocupa_no_enumera_el_puerto() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let hw = Hw::new(1, Some(Disk::of_512(1024)), true);
     hw.faults(Faults {
@@ -451,6 +473,7 @@ fn un_task_file_que_no_se_desocupa_no_enumera_el_puerto() {
 /// varios puertos se suman al arranque uno detrás de otro.
 #[test]
 fn un_error_latchado_corta_la_espera_en_vez_de_comerse_el_plazo() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let hw = Hw::new(1, Some(Disk::of_512(1024)), true);
     hw.faults(Faults {
@@ -474,6 +497,7 @@ fn un_error_latchado_corta_la_espera_en_vez_de_comerse_el_plazo() {
 /// libre la espera acaba igual, así que éste es el caso que lo demuestra.
 #[test]
 fn un_error_latchado_con_el_hueco_ocupado_tambien_corta_la_espera() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let hw = Hw::new(1, Some(Disk::of_512(1024)), true);
     hw.faults(Faults {
@@ -498,6 +522,7 @@ fn un_error_latchado_con_el_hueco_ocupado_tambien_corta_la_espera() {
 /// cifra que el aparato acaba de desdecir.
 #[test]
 fn un_identify_que_acaba_en_error_no_se_cree() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let hw = Hw::new(1, Some(Disk::of_512(1024)), true);
     // El fake rellena el buffer y DESPUÉS levanta TFES: los datos están ahí.
@@ -518,6 +543,7 @@ fn un_identify_que_acaba_en_error_no_se_cree() {
 /// disco que falla en la primera lectura.
 #[test]
 fn un_puerto_cuyo_enlace_no_se_establece_no_se_enumera() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let hw = Hw::new(1, Some(Disk::of_512(1024)), true);
     hw.poke_port(0, PORT_SSTS, 0x0000_0131); // DET=1
@@ -556,6 +582,7 @@ fn patron_por_trozos(hw: &Hw, trozos: usize) {
 /// los dos devuelve `Ok(())` con los bytes de al lado.
 #[test]
 fn una_lectura_de_512_de_un_disco_4kn_sale_de_dentro_de_su_sector() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco_4kn(4);
     patron_por_trozos(&hw, 32);
     let antes = hw.commands();
@@ -582,6 +609,7 @@ fn una_lectura_de_512_de_un_disco_4kn_sale_de_dentro_de_su_sector() {
 /// alineada produce en cada acceso.
 #[test]
 fn una_lectura_a_caballo_de_dos_sectores_4kn_trae_las_dos_mitades() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco_4kn(4);
     patron_por_trozos(&hw, 32);
     let antes = hw.commands();
@@ -612,8 +640,41 @@ fn una_lectura_a_caballo_de_dos_sectores_4kn_trae_las_dos_mitades() {
 /// un disco 4Kn **no puede** someter el sector sin haberlo leído antes, o se
 /// lleva por delante los otros 3.584 bytes. Un sistema de ficheros que
 /// actualiza un inodo escribe así todo el rato.
+/// Una escritura de 512 bytes AL PRINCIPIO de un sector 4Kn tambien pasa por
+/// el rebote: empieza en el borde del sector, pero no lo llena.
+///
+/// El otro test de 512 en 4Kn escribe en el bloque 2, que cae DENTRO del
+/// sector, asi que lo encamina el «empieza desviada» y la otra mitad de la
+/// decision -- «y la que no llega a un sector entero» -- no la mide nadie.
+/// Sin ella esta escritura se va por el camino directo, donde redondear a
+/// sectores enteros da cero, y lo que sale es un comando de longitud cero: la
+/// escritura falla, y el primer medio kilobyte de un sector 4Kn es justo donde
+/// viven el superbloque y la tabla de particiones.
+#[test]
+fn una_escritura_de_512_al_principio_de_un_sector_4kn_no_pisa_el_resto() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
+    let (hw, disks) = con_disco_4kn(4);
+    hw.fill_disk(0, &[0xee; 4096]);
+
+    disks[0]
+        .write_block(0, &[0xab; 512])
+        .expect("la escritura va");
+
+    assert_eq!(
+        hw.disk_bytes(0, 512),
+        alloc::vec![0xab; 512],
+        "los bytes no han llegado al principio del sector"
+    );
+    assert_eq!(
+        hw.disk_bytes(512, 7 * 512),
+        alloc::vec![0xee; 7 * 512],
+        "ha pisado el resto del sector"
+    );
+}
+
 #[test]
 fn una_escritura_de_512_en_un_disco_4kn_no_pisa_el_resto_del_sector() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco_4kn(4);
     hw.fill_disk(0, &[0xee; 4096]);
 
@@ -643,6 +704,7 @@ fn una_escritura_de_512_en_un_disco_4kn_no_pisa_el_resto_del_sector() {
 /// demás, que es un estropicio que ningún `Err` anuncia.
 #[test]
 fn una_escritura_parcial_lee_el_sector_antes_de_pisarlo() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco_4kn(4);
     let antes = hw.opcodes().len();
 
@@ -662,6 +724,7 @@ fn una_escritura_parcial_lee_el_sector_antes_de_pisarlo() {
 /// comandos, y es la condición del camino parcial la que lo decide.
 #[test]
 fn una_escritura_de_un_sector_4kn_entero_y_alineado_no_lo_lee_antes() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco_4kn(4);
     let antes = hw.opcodes().len();
 
@@ -686,6 +749,7 @@ fn una_escritura_de_un_sector_4kn_entero_y_alineado_no_lo_lee_antes() {
 /// cada fichero.
 #[test]
 fn un_disco_sin_lba48_vacia_la_cache_con_el_opcode_antiguo() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let mut d = Disk::of_512(64);
     d.lba48 = false;
@@ -710,6 +774,7 @@ fn un_disco_sin_lba48_vacia_la_cache_con_el_opcode_antiguo() {
 /// EIO mientras los paquetes pequeños entraban todos.
 #[test]
 fn un_vaciado_que_no_vuelve_una_vez_se_reintenta_y_acaba_pasando() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     let antes = hw.commands();
     hw.faults(Faults {
@@ -738,6 +803,7 @@ fn un_vaciado_que_no_vuelve_una_vez_se_reintenta_y_acaba_pasando() {
 /// con 0.
 #[test]
 fn un_vaciado_que_el_aparato_falla_es_eio_y_no_se_reintenta() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     for faults in [
         Faults {
             tfes_commands: 1,
@@ -765,6 +831,7 @@ fn un_vaciado_que_el_aparato_falla_es_eio_y_no_se_reintenta() {
 /// para siempre: un `fsync` que no vuelve cuelga al proceso que lo pidió.
 #[test]
 fn un_vaciado_que_no_deja_de_fallar_se_rinde_con_error() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     let antes = hw.commands();
     hw.faults(Faults {
@@ -796,6 +863,7 @@ fn un_vaciado_que_no_deja_de_fallar_se_rinde_con_error() {
 /// debe, y la alternativa sería no montar el disco.
 #[test]
 fn un_identify_que_declara_un_sector_imposible_se_queda_en_512() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     reloj();
     let mut d = Disk::of_512(64);
     // Bit 14 «válido» y bit 12 «pasa de 256 palabras», y luego 1.500 palabras
@@ -823,6 +891,7 @@ fn un_identify_que_declara_un_sector_imposible_se_queda_en_512() {
 /// de leer. Lo que se afirma es que no toca el puerto.
 #[test]
 fn una_interrupcion_en_el_puerto_no_se_lleva_el_aviso_que_el_comando_espera() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let (hw, disks) = con_disco(64);
     hw.poke_port(0, PORT_IS, 0x1);
     let comandos = hw.commands();
@@ -846,6 +915,7 @@ fn una_interrupcion_en_el_puerto_no_se_lleva_el_aviso_que_el_comando_espera() {
 /// partiera por otra unidad saldrían dos, y si la traducción fallara, `None`.
 #[test]
 fn el_prdt_de_un_buffer_del_anfitrion_sale_de_la_traduccion_de_verdad() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let buf = alloc::vec![0u8; 3 * 4096];
     // Alineado a página dentro del trozo, para que el primer rango empiece en
     // un borde y los dos siguientes se puedan coalescer.
@@ -872,6 +942,7 @@ fn el_prdt_de_un_buffer_del_anfitrion_sale_de_la_traduccion_de_verdad() {
 /// debajo sigue siendo un AHCI—.
 #[test]
 fn el_driver_reconoce_los_controladores_en_modo_ahci() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
     let drv = AhciDriverPci;
 
     assert_eq!(drv.name(), "ahci");

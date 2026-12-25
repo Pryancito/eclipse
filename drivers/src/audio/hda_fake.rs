@@ -979,6 +979,109 @@ mod engine_tests {
     }
 
     #[test]
+    fn the_silence_band_never_reaches_into_the_guard_behind_the_playhead() {
+        // The band of zeros kept ahead of the fill is clipped to the same
+        // window the fill itself works in: the ring less the guard behind the
+        // play position. A band that is not clipped writes zeros over PCM the
+        // link has not played yet, and a gap in the middle of a note is what
+        // the whole guard exists to prevent. It only shows when the fill has
+        // reached the far end of the window, which is where a controller
+        // reporting a long lead puts it.
+        let (hw, mut inner) = engine();
+        let id = inner.add_stream(HdaInner::new_stream());
+        let mut ramp = Ramp::new();
+        ramp.feed(&mut inner, id);
+        inner.ensure_engine().unwrap();
+        // The lead has to land in a narrow band to put the fill where the
+        // clamp is the only thing holding the silence: far enough ahead that
+        // the target is the end of the window (`lead + FILL_DEPTH` past it),
+        // but under `DRIFT_TRIGGER`, because above that the clock is rebased
+        // to the report and the window travels up with it -- which keeps the
+        // fill comfortably mid-ring and measures nothing.
+        let top = DRIFT_TRIGGER - 4096;
+        assert!(top + FILL_DEPTH > hw.ring_len() - RING_GUARD);
+        // And it has to be GROWN: a reported position that jumps further than
+        // the time elapsed allows is rejected as impossible, and a lead set in
+        // one go is rejected on every poll for ever after -- the stream never
+        // moves and the test measures nothing at all.
+        let mut lead = 0;
+        let mut checked = 0;
+        for _ in 0..200 {
+            lead = (lead + 4096).min(top);
+            hw.set_lead(lead);
+            ramp.feed(&mut inner, id);
+            tick(&hw, &mut inner);
+            // Until the fill has been pulled right up to the end of its window
+            // the clamp is not the thing holding the band, so there is nothing
+            // to see; and `silence_ring` puts `zero_end` a full lap ahead
+            // before the stream starts, which is the one time the band
+            // legitimately covers everything.
+            if inner.fill_pos < inner.consumed + (hw.ring_len() - RING_GUARD) as u64 {
+                continue;
+            }
+            let window = inner.consumed + (hw.ring_len() - RING_GUARD) as u64;
+            assert!(
+                inner.zero_end <= window,
+                "the silence band is {} B into the guard, over PCM still to play",
+                inner.zero_end - window
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "the stream never got going: nothing was measured"
+        );
+        assert!(
+            !inner.clock_drifting,
+            "the clock was rebased, so the window travelled and the clamp was never asked"
+        );
+    }
+
+    #[test]
+    fn a_fill_that_skips_to_the_engine_lands_on_a_frame_boundary() {
+        // When the engine gets past the fill point the fill skips forward to
+        // it -- the PCM is late, not lost. The place it skips to comes from
+        // the controller's reported position, which is a byte count and owes
+        // nobody a whole frame: QEMU reports odd numbers. A skip that lands
+        // mid-frame puts every sample afterwards one byte out of place, which
+        // on a stereo stream is the left channel playing the right channel's
+        // low byte -- noise, for the rest of the stream, with the ring and the
+        // counters all looking healthy.
+        let (hw, mut inner) = engine();
+        let id = inner.add_stream(HdaInner::new_stream());
+        let mut ramp = Ramp::new();
+        ramp.feed(&mut inner, id);
+        inner.ensure_engine().unwrap();
+        tick(&hw, &mut inner);
+        let frame = (inner.channels as u64).max(1) * 2;
+        // The engine gets past the fill when nobody polls for a while -- the
+        // writer descheduled, a long interrupt, a VM exit storm -- and the
+        // link plays its way through the band and into a lap-old ring. Half a
+        // second with no poll is more than a lap of this ring. The lead of
+        // 4097 B is what makes the position the fill skips to an odd number:
+        // the controller reports bytes and owes nobody a whole frame.
+        hw.set_lead(4097);
+        hw.run_for_us(500_000);
+        inner.poll_progress();
+        assert!(
+            inner.stat_late_fills > 0,
+            "the skip never happened, so this test measured nothing"
+        );
+        assert_eq!(
+            inner.fill_pos % frame,
+            0,
+            "the fill sits {} B into a frame",
+            inner.fill_pos % frame
+        );
+        // And it keeps landing on frames as the stream carries on.
+        for _ in 0..20 {
+            ramp.feed(&mut inner, id);
+            tick(&hw, &mut inner);
+            assert_eq!(inner.fill_pos % frame, 0, "the fill came off the frames");
+        }
+    }
+
+    #[test]
     fn the_silence_band_is_kept_incrementally_past_the_fill_point() {
         let (hw, mut inner) = engine();
         let id = inner.add_stream(HdaInner::new_stream());
