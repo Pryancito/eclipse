@@ -229,6 +229,7 @@ fn announce(path: &Path, w: u32, h: u32, lang: Lang) {
         }],
         timeout: None,
         reply: false,
+        ..Alert::default()
     };
     let _ = hunter_notify::post(Path::new(hunter_notify::SPOOL), &alert);
 }

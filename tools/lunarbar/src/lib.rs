@@ -27,6 +27,7 @@
 
 pub mod acento;
 pub mod apps;
+pub mod avisos;
 pub mod barra;
 pub mod clip;
 pub mod calc;

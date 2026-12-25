@@ -105,19 +105,60 @@ pub fn load(path: &Path) -> Vec<Entry> {
         .unwrap_or_default()
 }
 
-/// Add `e` to the history, keeping the newest [`MAX_ENTRIES`]. The file is
-/// rewritten through a temporary beside it, so a reader never sees half.
+/// Add `e` to the history, keeping the newest [`MAX_ENTRIES`].
 pub fn record(path: &Path, e: &Entry) -> std::io::Result<()> {
+    record_max(path, e, MAX_ENTRIES)
+}
+
+/// Add `e` to the history, keeping the newest `max` — which is AVISOS'
+/// `max-history`, and `0` is a history the user turned off. The file is
+/// rewritten through a temporary beside it, so a reader never sees half.
+pub fn record_max(path: &Path, e: &Entry, max: usize) -> std::io::Result<()> {
+    if max == 0 {
+        return Ok(());
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut all = load(path);
     all.insert(0, e.clone());
-    all.truncate(MAX_ENTRIES);
+    all.truncate(max.min(MAX_ENTRIES));
+    write_all(path, &all)
+}
+
+/// Drop the newest entry that says the same thing as `e`, which is what
+/// `avisosctl dismiss --no-history` leaves behind: nothing.
+///
+/// By what it says and not by an id, because the history is a file of lines
+/// written to be read and has never carried one.
+pub fn forget(path: &Path, e: &Entry) -> std::io::Result<()> {
+    let mut all = load(path);
+    let same = |x: &Entry| x.app == e.app && x.title == e.title && x.body == e.body;
+    let Some(i) = all.iter().position(same) else {
+        return Ok(());
+    };
+    all.remove(i);
+    write_all(path, &all)
+}
+
+/// Rewrite the whole file, newest first in `all`.
+fn write_all(path: &Path, all: &[Entry]) -> std::io::Result<()> {
     let text: String = all.iter().rev().map(encode).collect();
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
+}
+
+/// Take the newest entry out of the history and give it back, which is what
+/// `avisosctl restore` puts on the screen again.
+pub fn take_newest(path: &Path) -> Option<Entry> {
+    let mut all = load(path);
+    if all.is_empty() {
+        return None;
+    }
+    let newest = all.remove(0);
+    write_all(path, &all).ok()?;
+    Some(newest)
 }
 
 /// The newest entry the user has seen, as its time; 0 when never.
@@ -270,5 +311,51 @@ mod tests {
         assert_eq!(paths(Some("/r")).0, PathBuf::from("/r/lunar/notes"));
         assert_eq!(paths(Some("")).0, PathBuf::from("/run/user/0/lunar/notes"));
         assert_eq!(paths(None).1, PathBuf::from("/run/user/0/lunar/notes.seen"));
+    }
+
+    #[test]
+    fn max_history_is_what_the_configuration_says() {
+        let dir = scratch("maxhist");
+        let path = dir.join("notes");
+        for i in 1..=5 {
+            record_max(&path, &e(i, &format!("t{i}")), 3).unwrap();
+        }
+        let all = load(&path);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].title, "t5", "se quedan las más nuevas");
+        // Zero is a history the user turned off: nothing is written at all.
+        let path = dir.join("apagado");
+        record_max(&path, &e(1, "t"), 0).unwrap();
+        assert!(load(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forgetting_drops_the_newest_one_that_says_the_same() {
+        let dir = scratch("forget");
+        let path = dir.join("notes");
+        record(&path, &e(1, "uno")).unwrap();
+        record(&path, &e(2, "dos")).unwrap();
+        record(&path, &e(3, "uno")).unwrap();
+        forget(&path, &e(9, "uno")).unwrap();
+        let titles: Vec<String> = load(&path).iter().map(|x| x.title.clone()).collect();
+        assert_eq!(titles, ["dos", "uno"], "se va la más nueva de las iguales");
+        // One that is not there is not an error.
+        forget(&path, &e(9, "tres")).unwrap();
+        assert_eq!(load(&path).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restoring_takes_the_newest_out_of_the_history() {
+        let dir = scratch("restore");
+        let path = dir.join("notes");
+        assert_eq!(take_newest(&path), None, "una historia vacía no devuelve nada");
+        record(&path, &e(1, "uno")).unwrap();
+        record(&path, &e(2, "dos")).unwrap();
+        assert_eq!(take_newest(&path).unwrap().title, "dos");
+        assert_eq!(take_newest(&path).unwrap().title, "uno");
+        assert_eq!(take_newest(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

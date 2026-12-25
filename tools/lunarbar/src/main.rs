@@ -3566,9 +3566,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.tooltip = None;
                 state.tip_pending = None;
                 if state.toasts.pointer_in {
-                    if button == BTN_LEFT {
-                        state.toast_click(qh, x, y);
-                    }
+                    // Every button: which one did what is the
+                    // configuration's `on-button-left` and its neighbours.
+                    state.toast_click(qh, x, y, button);
                     return;
                 }
                 if state.ptr_on_popup {
