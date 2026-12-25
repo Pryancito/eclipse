@@ -397,3 +397,166 @@ fn a_management_bus_left_busy_is_waited_out_before_a_write_is_posted() {
 //   oversize guard: `len > MAX_BUF_SZ` returns an error before the loop, so
 //   the loop cannot iterate twice. The guard's own comment says the split
 //   never fills the extra descriptors' buffers anyway.
+
+// ------------------------------------------ the whole receive-filter mapping
+
+/// `set_filter` translates a word of netdev flags into the GMAC's frame-filter
+/// register, and only three of its eight terms were ever driven.
+///
+/// `the_four_receive_filter_modes_the_driver_uses_land_each_on_its_own_bit`
+/// passes exactly the four values `set_rx_mode` itself passes -- `0x0`, `0x4`,
+/// `0x10`, `0x1` -- which between them set three flag bits. The other five
+/// terms of the shuffle translate bits no caller sets today, so **five of the
+/// eight could be rewired and the suite stayed green**: measured, with five
+/// mutants alive out of five tried.
+///
+/// A translation table is not something to leave half-measured just because
+/// its caller is currently narrow: the next flag the netdev layer starts
+/// passing goes through these same shifts, and a wrong one lands on a
+/// neighbouring control bit of a live register -- the register that decides
+/// whether the card is promiscuous.
+///
+/// So this drives EVERY bit, one at a time, and the expected values are
+/// written out. Deriving them from the same shifts would be moved by the same
+/// mutation it has to catch.
+#[test]
+fn every_bit_of_the_receive_filter_word_lands_where_the_gmac_reads_it() {
+    let _dev = fake::with_phy(Phy::gigabit_partner());
+    let mut nic = driver();
+
+    // (flag bit, the register value it alone produces)
+    let mapping: &[(u32, u32)] = &[
+        (0, 0x8000_0000),
+        (1, 0x0000_0100),
+        (2, 0x0000_0200),
+        (3, 0x0000_0010),
+        (4, 0x0001_0000),
+        (5, 0x0002_0000),
+        (6, 0x0000_1000),
+        (7, 0x0000_2000),
+        (8, 0x0000_0020),
+        (9, 0x0000_0040),
+        (10, 0x0000_0002),
+        (31, 0x0000_0001),
+    ];
+    for &(bit, want) in mapping {
+        nic.set_filter(1u64 << bit);
+        assert_eq!(
+            fake::read(GMAC_BASE + GETH_RX_FRM_FLT),
+            want,
+            "flag bit {bit} alone"
+        );
+    }
+
+    // And the twenty bits in between carry nothing: a flag the table has no
+    // place for must leave the register alone, not land on a bit next door.
+    for bit in 11..=30 {
+        nic.set_filter(1u64 << bit);
+        assert_eq!(
+            fake::read(GMAC_BASE + GETH_RX_FRM_FLT),
+            0,
+            "flag bit {bit} has no place in this register"
+        );
+    }
+}
+
+/// The first term of that shuffle, `flags >> 31`, carries NO mask, and
+/// `set_filter` takes a `u64`.
+///
+/// So every flag bit above 31 is shifted down into the bottom of the register
+/// instead of being dropped: bit 32 lands on bit 1 -- which is exactly where
+/// flag bit 10 goes, so the two collide -- bit 33 on bit 2, and so on up. Every
+/// other term of the shuffle is masked; this one is not.
+///
+/// Nothing reaches it today, because `set_rx_mode` passes four small
+/// constants, so this is latent rather than broken. It is pinned here so that
+/// it is a decision rather than a surprise: if the mask is added, this test
+/// fails and says so.
+#[test]
+fn a_flag_above_the_bottom_word_falls_into_the_register_unmasked() {
+    let _dev = fake::with_phy(Phy::gigabit_partner());
+    let mut nic = driver();
+
+    nic.set_filter(1u64 << 32);
+    assert_eq!(
+        fake::read(GMAC_BASE + GETH_RX_FRM_FLT),
+        0x0000_0002,
+        "bit 32 lands on the bit flag 10 owns: the first term has no mask"
+    );
+    nic.set_filter(1u64 << 33);
+    assert_eq!(fake::read(GMAC_BASE + GETH_RX_FRM_FLT), 0x0000_0004);
+}
+
+/// A gigabit link clears BOTH of the speed bits, not just the one that says
+/// "not gigabit".
+///
+/// `set_link_mode` writes the pair `0x0C` as a unit: `0x08` says the link is
+/// one of the slow speeds and `0x04` picks 100 over 10 among them. Gigabit is
+/// the absence of both. `a_gigabit_partner_is_programmed_as_a_gigabit_link`
+/// reads the register and was satisfied with `0x08` gone, so clearing only
+/// that bit survived -- and it leaves `0x04` set from whatever the link was
+/// before, which on a renegotiation from 100 Mbit is exactly what it would be.
+#[test]
+fn a_gigabit_link_clears_both_speed_bits_and_not_just_one() {
+    let _dev = fake::with_phy(Phy::gigabit_partner());
+    let mut nic = driver();
+
+    // Come from 100 Mbit, so both bits are set before gigabit is programmed:
+    // clearing only one of them cannot hide behind a register that was
+    // already zero there.
+    nic.set_link_mode(1, 100);
+    let hundred = fake::read(GMAC_BASE + GETH_BASIC_CTL0);
+    assert_eq!(hundred & 0x0C, 0x0C, "100 Mbit sets both");
+
+    nic.set_link_mode(1, 1000);
+    assert_eq!(
+        fake::read(GMAC_BASE + GETH_BASIC_CTL0) & 0x0C,
+        0,
+        "gigabit is the absence of both speed bits, not of one"
+    );
+
+    // And 10 Mbit is the slow bit without the 100 bit, from the same start.
+    nic.set_link_mode(1, 10);
+    assert_eq!(fake::read(GMAC_BASE + GETH_BASIC_CTL0) & 0x0C, 0x08);
+}
+
+/// `phy_modify` does not write when the bits are already what it wants.
+///
+/// It is a read-modify-write over the management bus, and whether it wrote is
+/// invisible in the register afterwards: the value is the same either way. So
+/// nothing measured the shortcut, and removing it survived the whole suite.
+/// What it costs is a full MDIO transaction -- a posted write plus the spin
+/// that waits for the bus to go idle -- on every call that had nothing to do,
+/// and `adjust_link` calls it on every link change.
+///
+/// The only way to see it is to count the transactions, which the fake does.
+#[test]
+fn modifying_a_phy_register_to_what_it_already_holds_writes_nothing() {
+    let _dev = fake::with_phy(Phy::gigabit_partner());
+    let mut nic = driver();
+
+    // Put a bit on, from whatever it was: that one must write.
+    fake::forget_mdio_writes();
+    nic.phy_modify(MII_BMCR, BMCR_ISOLATE, BMCR_ISOLATE)
+        .unwrap();
+    assert_eq!(
+        fake::mdio_writes(),
+        1,
+        "a bit that was off has to be written"
+    );
+
+    // Ask for exactly the same thing again: nothing to do, so nothing sent.
+    fake::forget_mdio_writes();
+    nic.phy_modify(MII_BMCR, BMCR_ISOLATE, BMCR_ISOLATE)
+        .unwrap();
+    assert_eq!(
+        fake::mdio_writes(),
+        0,
+        "the register already holds it: no transaction"
+    );
+
+    // And clearing it is a change again, so it does go out.
+    fake::forget_mdio_writes();
+    nic.phy_modify(MII_BMCR, BMCR_ISOLATE, 0).unwrap();
+    assert_eq!(fake::mdio_writes(), 1, "clearing it is a change");
+}

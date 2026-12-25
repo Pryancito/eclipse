@@ -2119,6 +2119,23 @@ pub(crate) mod fake {
     ///
     /// Called right after a register store, so the value is read back out of the
     /// window rather than threaded through the generic `write_volatile`.
+    /// How many register WRITES have gone out over the management bus.
+    ///
+    /// `phy_modify` is a read-modify-write that is supposed to skip the write
+    /// when the value would not change, and whether it wrote is not visible in
+    /// the register afterwards -- the value is the same either way. Counting
+    /// the transactions is the only way to see it.
+    static MDIO_WRITES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+    /// The count since the last [`forget_mdio_writes`].
+    pub(crate) fn mdio_writes() -> usize {
+        MDIO_WRITES.load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn forget_mdio_writes() {
+        MDIO_WRITES.store(0, core::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(super) fn posted(phys: usize) {
         use core::sync::atomic::Ordering;
 
@@ -2165,6 +2182,7 @@ pub(crate) mod fake {
             let mut guard = PHY.lock();
             if let Some(phy) = guard.as_mut() {
                 if cmd & MII_WRITE != 0 {
+                    MDIO_WRITES.fetch_add(1, Ordering::SeqCst);
                     phy.regs[reg] = read(GMAC_BASE + GETH_MDIO_DATA) & 0xffff;
                     if reg == MII_BMCR as usize && !PHY_RESET_STICKS.load(Ordering::SeqCst) {
                         // A real PHY finishes its reset and clears the bit itself.
