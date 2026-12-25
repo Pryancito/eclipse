@@ -2689,6 +2689,12 @@ mod inflight_tests {
     /// whichever got there second.
     #[test]
     fn the_record_of_the_command_in_flight() {
+        // The record and the ring are globals, and the engine tests next door
+        // run commands through `exec_cmd`, which writes to both. Without the
+        // crate's test lock the counter deltas and the ring slots this test
+        // asserts on came back with another module's commands mixed in, and
+        // which run it happened on depended on the thread interleaving.
+        let _lock = crate::test_globals::LOCK.lock();
         // Everything is packed into one word, so the three fields have to come
         // back out as they went in -- a port read off a wedged machine's
         // screen is only useful if it is the right port.
