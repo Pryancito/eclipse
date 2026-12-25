@@ -538,3 +538,494 @@ fn the_supported_tile_kinds_are_exactly_the_uncompressed_turing_set() {
         "no kind bits set is plain linear, whatever else is on",
     );
 }
+
+/// Every field of every request struct, at the byte the ABI puts it.
+///
+/// `every_request_struct_matches_the_real_uapi_layout` above checks each
+/// struct's SIZE, and a size cannot see the one mistake this file is most
+/// exposed to: **two neighbouring fields of the same width swapped**. The
+/// struct is still the right length, every test still passes, and the kernel
+/// reads the right names off the wrong bytes. Across these 22 structs there
+/// are 54 adjacent same-width pairs, and before this test a swap of ANY of
+/// them survived the whole suite -- measured, not guessed.
+///
+/// What that costs is not subtle. `drm_nouveau_gem_info` is what `GEM_INFO`
+/// hands back to Mesa: swap `offset` with `map_handle` and every buffer's GPU
+/// address and its mmap offset are exchanged. Swap `channel_hint` with
+/// `align` in `GEM_NEW` and the alignment NVK asked for becomes a channel id.
+/// Swap `flags` with `handle` in `drm_nouveau_sync` and a syncobj handle is
+/// read as a type.
+///
+/// The numbers are written out ON PURPOSE. A helper that derived them from
+/// the field widths would be moved by the same mutation it is supposed to
+/// catch, and measure nothing -- the trap `offset_of` exists to avoid.
+#[test]
+fn every_field_sits_at_the_byte_the_abi_puts_it_at() {
+    use core::mem::offset_of;
+    assert_eq!(
+        offset_of!(DrmNouveauGetparam, param),
+        0,
+        "DrmNouveauGetparam.param"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGetparam, value),
+        8,
+        "DrmNouveauGetparam.value"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelAllocSubchan, handle),
+        0,
+        "DrmNouveauChannelAllocSubchan.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelAllocSubchan, grclass),
+        4,
+        "DrmNouveauChannelAllocSubchan.grclass"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelFree, channel),
+        0,
+        "DrmNouveauChannelFree.channel"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGrobjAlloc, channel),
+        0,
+        "DrmNouveauGrobjAlloc.channel"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGrobjAlloc, handle),
+        4,
+        "DrmNouveauGrobjAlloc.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGrobjAlloc, class),
+        8,
+        "DrmNouveauGrobjAlloc.class"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauNotifierobjAlloc, channel),
+        0,
+        "DrmNouveauNotifierobjAlloc.channel"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauNotifierobjAlloc, handle),
+        4,
+        "DrmNouveauNotifierobjAlloc.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauNotifierobjAlloc, size),
+        8,
+        "DrmNouveauNotifierobjAlloc.size"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauNotifierobjAlloc, offset),
+        12,
+        "DrmNouveauNotifierobjAlloc.offset"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGpuobjFree, channel),
+        0,
+        "DrmNouveauGpuobjFree.channel"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGpuobjFree, handle),
+        4,
+        "DrmNouveauGpuobjFree.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemInfo, handle),
+        0,
+        "DrmNouveauGemInfo.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemInfo, domain),
+        4,
+        "DrmNouveauGemInfo.domain"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemInfo, size),
+        8,
+        "DrmNouveauGemInfo.size"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemInfo, offset),
+        16,
+        "DrmNouveauGemInfo.offset"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemInfo, map_handle),
+        24,
+        "DrmNouveauGemInfo.map_handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemInfo, tile_mode),
+        32,
+        "DrmNouveauGemInfo.tile_mode"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemInfo, tile_flags),
+        36,
+        "DrmNouveauGemInfo.tile_flags"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemCpuPrep, handle),
+        0,
+        "DrmNouveauGemCpuPrep.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemCpuPrep, flags),
+        4,
+        "DrmNouveauGemCpuPrep.flags"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemCpuFini, handle),
+        0,
+        "DrmNouveauGemCpuFini.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmInit, kernel_managed_addr),
+        0,
+        "DrmNouveauVmInit.kernel_managed_addr"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmInit, kernel_managed_size),
+        8,
+        "DrmNouveauVmInit.kernel_managed_size"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBindOp, op),
+        0,
+        "DrmNouveauVmBindOp.op"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBindOp, flags),
+        4,
+        "DrmNouveauVmBindOp.flags"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBindOp, handle),
+        8,
+        "DrmNouveauVmBindOp.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBindOp, pad),
+        12,
+        "DrmNouveauVmBindOp.pad"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBindOp, addr),
+        16,
+        "DrmNouveauVmBindOp.addr"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBindOp, bo_offset),
+        24,
+        "DrmNouveauVmBindOp.bo_offset"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBindOp, range),
+        32,
+        "DrmNouveauVmBindOp.range"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBind, op_count),
+        0,
+        "DrmNouveauVmBind.op_count"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBind, flags),
+        4,
+        "DrmNouveauVmBind.flags"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBind, wait_count),
+        8,
+        "DrmNouveauVmBind.wait_count"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBind, sig_count),
+        12,
+        "DrmNouveauVmBind.sig_count"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBind, wait_ptr),
+        16,
+        "DrmNouveauVmBind.wait_ptr"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBind, sig_ptr),
+        24,
+        "DrmNouveauVmBind.sig_ptr"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauVmBind, op_ptr),
+        32,
+        "DrmNouveauVmBind.op_ptr"
+    );
+    assert_eq!(offset_of!(DrmNouveauSync, flags), 0, "DrmNouveauSync.flags");
+    assert_eq!(
+        offset_of!(DrmNouveauSync, handle),
+        4,
+        "DrmNouveauSync.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauSync, timeline_value),
+        8,
+        "DrmNouveauSync.timeline_value"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExecPush, va),
+        0,
+        "DrmNouveauExecPush.va"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExecPush, va_len),
+        8,
+        "DrmNouveauExecPush.va_len"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExecPush, flags),
+        12,
+        "DrmNouveauExecPush.flags"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExec, channel),
+        0,
+        "DrmNouveauExec.channel"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExec, push_count),
+        4,
+        "DrmNouveauExec.push_count"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExec, wait_count),
+        8,
+        "DrmNouveauExec.wait_count"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExec, sig_count),
+        12,
+        "DrmNouveauExec.sig_count"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExec, wait_ptr),
+        16,
+        "DrmNouveauExec.wait_ptr"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExec, sig_ptr),
+        24,
+        "DrmNouveauExec.sig_ptr"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauExec, push_ptr),
+        32,
+        "DrmNouveauExec.push_ptr"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufBoPresumed, valid),
+        0,
+        "DrmNouveauGemPushbufBoPresumed.valid"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufBoPresumed, domain),
+        4,
+        "DrmNouveauGemPushbufBoPresumed.domain"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufBoPresumed, offset),
+        8,
+        "DrmNouveauGemPushbufBoPresumed.offset"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufReloc, reloc_bo_index),
+        0,
+        "DrmNouveauGemPushbufReloc.reloc_bo_index"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufReloc, reloc_bo_offset),
+        4,
+        "DrmNouveauGemPushbufReloc.reloc_bo_offset"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufReloc, bo_index),
+        8,
+        "DrmNouveauGemPushbufReloc.bo_index"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufReloc, flags),
+        12,
+        "DrmNouveauGemPushbufReloc.flags"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufReloc, data),
+        16,
+        "DrmNouveauGemPushbufReloc.data"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufReloc, vor),
+        20,
+        "DrmNouveauGemPushbufReloc.vor"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufReloc, tor),
+        24,
+        "DrmNouveauGemPushbufReloc.tor"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufPush, bo_index),
+        0,
+        "DrmNouveauGemPushbufPush.bo_index"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufPush, pad),
+        4,
+        "DrmNouveauGemPushbufPush.pad"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufPush, offset),
+        8,
+        "DrmNouveauGemPushbufPush.offset"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufPush, length),
+        16,
+        "DrmNouveauGemPushbufPush.length"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, channel),
+        0,
+        "DrmNouveauGemPushbuf.channel"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, nr_buffers),
+        4,
+        "DrmNouveauGemPushbuf.nr_buffers"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, buffers),
+        8,
+        "DrmNouveauGemPushbuf.buffers"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, nr_relocs),
+        16,
+        "DrmNouveauGemPushbuf.nr_relocs"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, nr_push),
+        20,
+        "DrmNouveauGemPushbuf.nr_push"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, relocs),
+        24,
+        "DrmNouveauGemPushbuf.relocs"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, push),
+        32,
+        "DrmNouveauGemPushbuf.push"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, suffix0),
+        40,
+        "DrmNouveauGemPushbuf.suffix0"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, suffix1),
+        44,
+        "DrmNouveauGemPushbuf.suffix1"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, vram_available),
+        48,
+        "DrmNouveauGemPushbuf.vram_available"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbuf, gart_available),
+        56,
+        "DrmNouveauGemPushbuf.gart_available"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelAlloc, fb_ctxdma_handle),
+        0,
+        "DrmNouveauChannelAlloc.fb_ctxdma_handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelAlloc, tt_ctxdma_handle),
+        4,
+        "DrmNouveauChannelAlloc.tt_ctxdma_handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelAlloc, channel),
+        8,
+        "DrmNouveauChannelAlloc.channel"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelAlloc, pushbuf_domains),
+        12,
+        "DrmNouveauChannelAlloc.pushbuf_domains"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelAlloc, notifier_handle),
+        16,
+        "DrmNouveauChannelAlloc.notifier_handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelAlloc, subchan),
+        20,
+        "DrmNouveauChannelAlloc.subchan"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauChannelAlloc, nr_subchan),
+        84,
+        "DrmNouveauChannelAlloc.nr_subchan"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemNew, info),
+        0,
+        "DrmNouveauGemNew.info"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemNew, channel_hint),
+        40,
+        "DrmNouveauGemNew.channel_hint"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemNew, align),
+        44,
+        "DrmNouveauGemNew.align"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufBo, user_priv),
+        0,
+        "DrmNouveauGemPushbufBo.user_priv"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufBo, handle),
+        8,
+        "DrmNouveauGemPushbufBo.handle"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufBo, read_domains),
+        12,
+        "DrmNouveauGemPushbufBo.read_domains"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufBo, write_domains),
+        16,
+        "DrmNouveauGemPushbufBo.write_domains"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufBo, valid_domains),
+        20,
+        "DrmNouveauGemPushbufBo.valid_domains"
+    );
+    assert_eq!(
+        offset_of!(DrmNouveauGemPushbufBo, presumed),
+        24,
+        "DrmNouveauGemPushbufBo.presumed"
+    );
+}

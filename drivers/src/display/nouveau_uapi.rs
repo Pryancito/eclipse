@@ -2915,6 +2915,11 @@ mod gpudbg_tests;
 #[cfg(test)]
 mod remote_layout_tests;
 
+/// The range check in front of every client pointer, and the one-shot
+/// reporting of a wedged EXEC: two guards whose edges nothing reached.
+#[cfg(test)]
+mod guard_tests;
+
 #[cfg(test)]
 mod errno_reporter_tests {
     use super::*;
