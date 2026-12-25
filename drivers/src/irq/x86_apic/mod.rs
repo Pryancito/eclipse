@@ -216,6 +216,43 @@ impl Apic {
         unsafe { LocalApic::get() }
     }
 
+    /// COSTURA DE TEST. Is there a local APIC to write the end of interrupt
+    /// to, and the write itself.
+    ///
+    /// `handle_irq` decides three things about the end of interrupt -- a level
+    /// line gets it after its handler, everything else before, and the
+    /// spurious vector never gets one -- and NONE of them could be measured,
+    /// because in the test build there is no local APIC:
+    /// `LocalApic::is_initialized()` is `APIC_BASE != 0` and nothing sets
+    /// `APIC_BASE`, so every one of those branches was dead code and six
+    /// mutations of them survived the whole suite. `APIC_BASE` cannot simply
+    /// be set either: `eoi()` writes to MMIO, so a made-up base writes over
+    /// whatever is at that address.
+    ///
+    /// So the two steps go through here. Outside `cfg(test)` this is exactly
+    /// the code it replaces, inlined, and the kernel builds the same
+    /// instructions; under `cfg(test)` the presence is a flag a test sets and
+    /// the write is a count a test reads.
+    #[cfg(not(test))]
+    fn apic_present() -> bool {
+        LocalApic::is_initialized()
+    }
+
+    #[cfg(not(test))]
+    fn ack_interrupt() {
+        Self::local_apic().eoi();
+    }
+
+    #[cfg(test)]
+    fn apic_present() -> bool {
+        tests::TEST_APIC_PRESENT.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn ack_interrupt() {
+        tests::TEST_EOIS.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn register_local_apic_handler(&self, vector: usize, handler: IrqHandler) -> DeviceResult {
         // The spurious vector is the base itself, so its slot number is zero --
         // and zero is how `IrqManager::register_handler` is told to *allocate*
@@ -259,8 +296,8 @@ impl Scheme for Apic {
         // A level triggered line gets its end of interrupt after the handler
         // (see `Bits`); everything else gets it here.
         let late = self.late_eoi.get(vector);
-        if !late && vector != self::consts::X86_INT_APIC_SPURIOUS && LocalApic::is_initialized() {
-            Self::local_apic().eoi();
+        if !late && vector != self::consts::X86_INT_APIC_SPURIOUS && Self::apic_present() {
+            Self::ack_interrupt();
         }
         // CRITICAL: look the handler up under the manager lock, then RELEASE the
         // lock before invoking it. `manager_lapic`/`manager_ioapic` are single
@@ -280,8 +317,8 @@ impl Scheme for Apic {
         if vector >= X86_INT_LOCAL_APIC_BASE {
             if let Some(f) = self.lapic_fast.get(vector - X86_INT_LOCAL_APIC_BASE) {
                 let _ = run_irq_handler_ref(vector, f);
-                if late && LocalApic::is_initialized() {
-                    Self::local_apic().eoi();
+                if late && Self::apic_present() {
+                    Self::ack_interrupt();
                 }
                 return;
             }
@@ -313,8 +350,8 @@ impl Scheme for Apic {
                 );
             }
         }
-        if late && LocalApic::is_initialized() {
-            Self::local_apic().eoi();
+        if late && Self::apic_present() {
+            Self::ack_interrupt();
         }
     }
 }
@@ -548,6 +585,26 @@ mod tests {
     use alloc::{boxed::Box, sync::Arc};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
+    /// COSTURA DE TEST (see `Apic::apic_present`). There is no local APIC in
+    /// this build, so a test says whether to pretend there is one, and the end
+    /// of interrupt is counted here instead of written to MMIO.
+    pub(super) static TEST_APIC_PRESENT: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    pub(super) static TEST_EOIS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Runs `body` with a pretend local APIC, and hands back how many ends of
+    /// interrupt were written. Takes the crate lock, because both are global
+    /// and every other test in this file expects no APIC at all.
+    fn counting_eois<R>(body: impl FnOnce(&Apic) -> R) -> (R, usize) {
+        let _g = crate::test_globals::LOCK.lock();
+        let a = apic();
+        TEST_EOIS.store(0, Ordering::SeqCst);
+        TEST_APIC_PRESENT.store(true, Ordering::Release);
+        let out = body(&a);
+        TEST_APIC_PRESENT.store(false, Ordering::Release);
+        (out, TEST_EOIS.load(Ordering::SeqCst))
+    }
+
     /// The first vector `msi_alloc_block` can hand out.
     const FIRST: usize = X86_INT_BASE;
 
@@ -724,6 +781,78 @@ mod tests {
             1,
             "a stale release must not take out the new owner's handler"
         );
+    }
+
+    /// A handler that records how many ends of interrupt had been written by
+    /// the time it ran: that count is the ORDER, which is the whole of what
+    /// this file decides about the EOI.
+    fn eoi_witness() -> (IrqHandler, &'static AtomicUsize) {
+        let seen: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(usize::MAX)));
+        (
+            Arc::new(move || {
+                seen.store(TEST_EOIS.load(Ordering::SeqCst), Ordering::SeqCst);
+            }),
+            seen,
+        )
+    }
+
+    /// An ordinary vector is acknowledged exactly once, and BEFORE its handler
+    /// runs.
+    ///
+    /// Nothing measured this, and nothing could: see `Apic::apic_present`. The
+    /// order is the point -- an edge or an MSI must be acknowledged on the way
+    /// in, because the device has already stopped asserting and a late
+    /// acknowledgement only delays the next one.
+    #[test]
+    fn an_ordinary_vector_is_acknowledged_once_and_before_its_handler() {
+        let v = FIRST + 3;
+        let ((), eois) = counting_eois(|a| {
+            let (h, seen) = eoi_witness();
+            a.register_handler(v, h).unwrap();
+            a.handle_irq(v);
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                1,
+                "the end of interrupt is written before the handler, not after"
+            );
+            a.unregister(v).unwrap();
+        });
+        assert_eq!(eois, 1, "once, not twice");
+    }
+
+    /// The spurious vector is never acknowledged. Intel requires it, and it is
+    /// the one rule here that costs nothing to break by accident: the write
+    /// would simply acknowledge whatever interrupt is genuinely in service,
+    /// retiring somebody else's.
+    #[test]
+    fn the_spurious_vector_is_never_acknowledged() {
+        let ((), eois) = counting_eois(|a| {
+            a.handle_irq(consts::X86_INT_APIC_SPURIOUS);
+        });
+        assert_eq!(eois, 0, "the spurious vector takes no end of interrupt");
+    }
+
+    /// The fast path acknowledges once too, and not again on the way out.
+    ///
+    /// `handle_irq` writes the acknowledgement up front for anything that is
+    /// not a level line, and the fast path then writes it again only if the
+    /// vector IS one. Dropping that condition sends a second end of interrupt
+    /// for every timer tick -- on this machine 250 a second on every CPU, each
+    /// retiring an interrupt that was never in service.
+    #[test]
+    fn the_fast_path_does_not_acknowledge_a_second_time() {
+        let ((), eois) = counting_eois(|a| {
+            let (h, seen) = eoi_witness();
+            a.register_local_apic_handler(consts::X86_INT_APIC_TIMER, h)
+                .unwrap();
+            a.handle_irq(consts::X86_INT_APIC_TIMER);
+            assert_eq!(
+                seen.load(Ordering::SeqCst),
+                1,
+                "the timer is acknowledged before its handler"
+            );
+        });
+        assert_eq!(eois, 1, "and not again after it");
     }
 
     /// A number outside the vector space is not an MSI, and nothing asked.
