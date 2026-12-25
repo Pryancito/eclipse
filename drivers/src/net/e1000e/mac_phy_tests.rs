@@ -1276,3 +1276,154 @@ fn con_el_enlace_ya_arriba_no_se_repite_la_transicion() {
         "rehizo la transicion de subida con el enlace ya arriba"
     );
 }
+
+/// Un RAH marcado como valido pero sin direccion dentro no es un MAC.
+///
+/// Solo los 16 bits de abajo de RAH son los dos ultimos bytes del MAC; los de
+/// arriba son banderas, y la de mas arriba es AV, "esta entrada vale". Una
+/// tarjeta que llega con AV puesto y la direccion a ceros -- un RAR que el
+/// firmware dejo habilitado y sin rellenar -- tiene que irse al respaldo igual
+/// que una vacia. Mirando RAH entero, la bandera pasa por direccion y el
+/// driver se queda con `00:00:00:00:00:00` y sin respaldo.
+#[test]
+fn un_rah_marcado_como_valido_pero_sin_direccion_se_va_al_respaldo() {
+    let (hw, mut dev) = tarjeta(DISCRETA);
+    hw.poke(E1000E_RAL0, 0);
+    hw.poke(E1000E_RAH0, 0x8000_0000);
+    hw.set_eeprom(2, &[(0, 0x5452), (1, 0x1200), (2, 0x3456)]);
+    dev.mac = [0; 6];
+
+    unsafe { dev.read_mac_from_hw() };
+
+    assert_eq!(
+        dev.mac,
+        [0x52, 0x54, 0x00, 0x12, 0x56, 0x34],
+        "AV puesto no es una direccion: el MAC sale de la EEPROM"
+    );
+}
+
+/// Con media direccion en los registros, los registros mandan.
+///
+/// El respaldo es para la tarjeta que no trae NADA en RAL/RAH. Basta con que
+/// una de las dos mitades traiga algo para que esa sea la direccion de la
+/// tarjeta, y sobrescribirla con la EEPROM le cambia el MAC a una maquina que
+/// ya lo tenia. Una direccion cuyos cuatro primeros bytes son cero es rara,
+/// pero es la que el hardware dice.
+#[test]
+fn con_media_direccion_en_los_registros_no_se_mira_la_eeprom() {
+    let (hw, mut dev) = tarjeta(DISCRETA);
+    hw.poke(E1000E_RAL0, 0);
+    hw.poke(E1000E_RAH0, 0x8000_0088);
+    // Una EEPROM que contesta algo distinto, para que se vea cual gano.
+    hw.set_eeprom(2, &[(0, 0x5452), (1, 0x1200), (2, 0x3456)]);
+    dev.mac = [0xEE; 6];
+
+    unsafe { dev.read_mac_from_hw() };
+
+    assert_eq!(
+        dev.mac,
+        [0, 0, 0, 0, 0x88, 0x00],
+        "la mitad alta traia direccion: no es una tarjeta vacia"
+    );
+}
+
+/// Una palabra de EEPROM sin grabar no entra en el MAC.
+///
+/// La EEPROM se lee palabra a palabra y cada una son dos bytes del MAC. Una
+/// que no esta grabada contesta `0xFFFF`, y una que no contesta se lee como
+/// cero: ninguna de las dos es direccion, y meterla deja un MAC con
+/// `ff:ff` o `00:00` en medio -- uno que parece valido, porque ni es todo
+/// ceros ni es todo unos, y que la tarjeta usa. `una_eeprom_que_no_contesta`
+/// cubre que fallen las tres; estas son las que fallan a medias.
+#[test]
+fn una_palabra_de_eeprom_sin_grabar_no_entra_en_el_mac() {
+    for (palabra, que) in [(0xFFFFu16, "sin grabar"), (0x0000, "que no contesta")] {
+        let (hw, mut dev) = tarjeta(DISCRETA);
+        hw.set_eeprom(2, &[(0, 0x5452), (1, palabra), (2, 0x3456)]);
+        dev.mac = [0xEE; 6];
+
+        unsafe { dev.read_mac_from_hw() };
+
+        assert_eq!(
+            [dev.mac[2], dev.mac[3]],
+            [0xEE, 0xEE],
+            "la palabra de en medio {} se metio en el MAC",
+            que
+        );
+        assert_eq!(
+            [dev.mac[0], dev.mac[1], dev.mac[4], dev.mac[5]],
+            [0x52, 0x54, 0x56, 0x34],
+            "y las que si estaban grabadas tienen que entrar"
+        );
+    }
+}
+
+/// Una EEPROM que avisa por el bit 1 tambien se lee.
+///
+/// El registro EERD no usa el mismo bit de HECHO en todas las partes: las
+/// nuevas lo ponen en el bit 4 y las viejas en el bit 1, y por eso el driver
+/// mira los dos. Reconocer solo el 4 deja a las que avisan por el 1 dando
+/// vueltas hasta agotar los 2000 intentos de cada desplazamiento, y la
+/// tarjeta arranca sin MAC.
+#[test]
+fn una_eeprom_que_avisa_por_el_bit_1_tambien_se_lee() {
+    let (hw, mut dev) = tarjeta(DISCRETA);
+    hw.set_eerd_done_bit(1 << 1);
+    hw.set_eeprom(2, &[(0, 0x5452), (1, 0x1200), (2, 0x3456)]);
+    dev.mac = [0; 6];
+
+    unsafe { dev.read_mac_from_hw() };
+
+    assert_eq!(
+        dev.mac,
+        [0x52, 0x54, 0x00, 0x12, 0x56, 0x34],
+        "el ciclo acabo, solo que lo dijo por el otro bit"
+    );
+}
+
+/// El ultimo registro comun del PHY no cambia de pagina.
+///
+/// Los registros hasta `MAX_PHY_MULTI_PAGE_REG` son los mismos en todas las
+/// paginas, asi que llegar a ellos no cuesta una seleccion de pagina. Pedir
+/// una de mas no es gratis: es una escritura al PHY por MDIC en un camino que
+/// corre en el arranque y en cada subida de enlace, y deja el PHY apuntando a
+/// otra pagina para quien venga detras.
+#[test]
+fn el_ultimo_registro_comun_del_phy_no_cambia_de_pagina() {
+    let (hw, dev) = tarjeta(I219_SPT);
+    phy_sano(&hw, HV_PHY_ADDR);
+    // Despues de `phy_sano`, que escribe en registros comunes el tambien: el
+    // valor vive en la pagina en la que el PHY ya esta, no en la pedida.
+    hw.set_mii(HV_PHY_ADDR, MAX_PHY_MULTI_PAGE_REG, 0xA5A5);
+    let antes = hw.page_selects().len();
+
+    let v = unsafe { dev.phy_read_hv(769, MAX_PHY_MULTI_PAGE_REG) };
+
+    assert_eq!(v, Some(0xA5A5), "se leyo de la pagina en la que ya estaba");
+    assert_eq!(
+        hw.page_selects().len(),
+        antes,
+        "un registro comun no cuesta una seleccion de pagina"
+    );
+}
+
+/// Un registro por encima de su pagina se recorta a los cinco bits de MDIC.
+///
+/// Dentro de una pagina el registro son cinco bits: el numero que el llamante
+/// trae lleva la pagina en los de arriba, y lo que va a MDIC es solo la parte
+/// de abajo. Sin recortarlo, MDIC recibe un numero que no es el registro y la
+/// lectura contesta otra cosa o nada.
+#[test]
+fn un_registro_por_encima_de_su_pagina_se_recorta() {
+    let (hw, dev) = tarjeta(I219_SPT);
+    phy_sano(&hw, HV_PHY_ADDR);
+    hw.set_phy_hv(769, 0x10, 0x1234);
+
+    let v = unsafe { dev.phy_read_hv(769, 0x30) };
+
+    assert_eq!(
+        v,
+        Some(0x1234),
+        "0x30 dentro de la pagina es el registro 0x10"
+    );
+}
