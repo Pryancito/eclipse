@@ -26,7 +26,7 @@
 //! glyph grid and the two buttons the bar draws itself.
 
 use super::*;
-use lunarbar::avisos::{self, alerta, format as avfmt, place, Act, Style};
+use lunarbar::avisos::{self, alerta, ctl, format as avfmt, place, Act, Style};
 use lunarbar::hunter_notify::{self as notify, Alert, Severity};
 use std::collections::HashSet;
 use std::path::Path;
@@ -60,6 +60,10 @@ enum Source {
 
 #[derive(Clone, Debug)]
 pub(super) struct Toast {
+    /// Its number for the whole session, which is what `avisosctl` names and
+    /// what `%i` prints. Never reused, so an order that names one cannot
+    /// land on the card that took its place.
+    id: u32,
     alert: Alert,
     source: Source,
     /// The same kernel event again while its card was up: one card, counted.
@@ -75,6 +79,7 @@ pub(super) struct Toast {
 impl Default for Toast {
     fn default() -> Toast {
         Toast {
+            id: 0,
             alert: Alert::default(),
             source: Source::Kernel { key: String::new() },
             count: 1,
@@ -142,6 +147,11 @@ pub(super) struct Toasts {
     pub(super) modes: Vec<String>,
     /// False until the configuration has been read off the disk.
     loaded: bool,
+    /// The last number handed out to a card.
+    last_id: u32,
+    /// The state file as it was last written, so a tick that changed
+    /// nothing writes nothing.
+    state: String,
     /// Oldest first; the newest [`VISIBLE`] are on screen, newest at the
     /// bottom, nearest the bar.
     list: Vec<Toast>,
@@ -228,6 +238,8 @@ pub(super) struct Card {
     body: String,
     /// The buttons, as `(index into the alert's actions, label)`.
     actions: Vec<(usize, String)>,
+    /// How many notifications its group holds, 1 when it is alone.
+    group: usize,
     life: Option<Duration>,
 }
 
@@ -498,18 +510,19 @@ pub(super) fn draw_notes_badge(
     hit
 }
 
-/// Write `a` into the notification history, for `lunarnotes` and the chip.
-/// Best effort: a history that cannot be written must not stop the card.
-fn remember(a: &Alert) {
-    let (path, _) = lunarbar::notes::session_paths();
-    let entry = lunarbar::notes::Entry {
+/// What an alert looks like in the history file.
+fn entry_of(a: &Alert) -> lunarbar::notes::Entry {
+    lunarbar::notes::Entry {
         when: lunarbar::notes::now(),
         severity: a.severity.as_str().to_string(),
-        app: if a.app.is_empty() { "hunter".to_string() } else { a.app.clone() },
+        app: if a.app.is_empty() {
+            "hunter".to_string()
+        } else {
+            a.app.clone()
+        },
         title: a.title.clone(),
         body: a.body.clone(),
-    };
-    let _ = lunarbar::notes::record(&path, &entry);
+    }
 }
 
 impl Toasts {
@@ -557,8 +570,7 @@ impl Toasts {
         let notes: Vec<avisos::Notification> = self
             .list
             .iter()
-            .enumerate()
-            .map(|(i, t)| alerta::notification(i as u32, &t.alert, t.when_ms))
+            .map(|t| alerta::notification(t.id, &t.alert, t.when_ms))
             .collect();
         let laid = place::lay_out(&self.cfg, &notes, &self.modes);
         let mut cards = Vec::new();
@@ -589,6 +601,7 @@ impl Toasts {
             };
             cards.push(Card {
                 idx: item.index,
+                group: item.group_len,
                 severity: toast.alert.severity,
                 app: toast.alert.app.clone(),
                 title,
@@ -609,16 +622,136 @@ impl Toasts {
         }
     }
 
+    /// Write `a` into the notification history, for `lunarnotes` and the
+    /// chip, unless the style that matches it says `history=0`. Best
+    /// effort: a history that cannot be written must not stop the card.
+    fn remember(&self, a: &Alert) {
+        let (path, _) = lunarbar::notes::session_paths();
+        self.remember_in(&path, a);
+    }
+
+    /// The same, against a named history file, which is what the tests use.
+    fn remember_in(&self, path: &Path, a: &Alert) {
+        let n = alerta::notification(0, a, 0);
+        let style = avisos::criteria::resolve(&self.cfg, &n, &self.modes, None);
+        if !style.history {
+            return;
+        }
+        let _ = lunarbar::notes::record_max(path, &entry_of(a), self.cfg.max_history);
+    }
+
+    /// The orders `avisosctl` left, oldest first, taken out of the
+    /// directory as they are read.
+    ///
+    /// A file that is not an order is skipped and left alone: the directory
+    /// is the user's own, and what we did not write is not ours to remove.
+    fn take_commands(&self) -> Vec<ctl::Cmd> {
+        let (dir, _) = ctl::session_dirs();
+        take_commands_in(&dir)
+    }
+
+    /// Leave the picture of the stack where `avisosctl list` reads it.
+    /// Written only when it changed: this runs on every tick.
+    fn write_state(&mut self) {
+        let (_, path) = ctl::session_dirs();
+        self.write_state_to(&path);
+    }
+
+    /// The position in the list of the card `avisosctl` named, or of the
+    /// first one on screen when it named none — which is what mako's "the
+    /// first notification" means.
+    fn find(&self, id: Option<u32>) -> Option<usize> {
+        match id {
+            Some(id) => self.list.iter().position(|t| t.id == id),
+            None => self.plan().in_draw_order().last().map(|c| c.idx),
+        }
+    }
+
+    /// The next card number.
+    fn mint(&mut self) -> u32 {
+        self.last_id += 1;
+        self.last_id
+    }
+}
+
+/// The orders waiting in `dir`, oldest first, taken out of it as they are
+/// read. A file that is not an order is skipped and left alone: the
+/// directory is the user's own, and what we did not write is not ours to
+/// remove.
+fn take_commands_in(dir: &Path) -> Vec<ctl::Cmd> {
+    {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<std::path::PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
+        files.sort();
+        let mut out = Vec::new();
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(cmd) = ctl::decode(&text) else {
+                continue;
+            };
+            let _ = std::fs::remove_file(&path);
+            out.push(cmd);
+        }
+        out
+    }
+}
+
+impl Toasts {
+    /// The picture of the stack, written to `path` only when it changed.
+    fn write_state_to(&mut self, path: &Path) {
+        let plan = self.plan();
+        let visible: std::collections::HashSet<usize> =
+            plan.cards.iter().map(|c| c.idx).collect();
+        let snapshot = ctl::Snapshot {
+            modes: self.modes.clone(),
+            notes: self
+                .list
+                .iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let n = alerta::notification(t.id, &t.alert, t.when_ms);
+                    let group = plan
+                        .cards
+                        .iter()
+                        .find(|c| c.idx == i)
+                        .map(|c| c.group)
+                        .unwrap_or(1);
+                    ctl::Shown::of(&n, visible.contains(&i), group)
+                })
+                .collect(),
+        };
+        let text = ctl::encode_state(&snapshot);
+        if text == self.state {
+            return;
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            self.state = text;
+        }
+    }
+
     /// Add a card, or count it on the one already showing the same event.
-    fn push(&mut self, t: Toast) {
+    fn push(&mut self, mut t: Toast) {
         if let Some(pos) = self.list.iter().position(|x| x.source == t.source) {
             let mut old = self.list.remove(pos);
             old.count += 1;
             old.deadline = None;
             self.list.push(old);
         } else {
+            t.id = self.mint();
             // Once per card, not per repeat: the card counts its repeats.
-            remember(&t.alert);
+            self.remember(&t.alert);
             self.list.push(t);
         }
         self.dirty = true;
@@ -681,8 +814,10 @@ impl Toasts {
             if self.list.iter().any(|t| t.source == source) {
                 continue;
             }
-            remember(&alert);
+            self.remember(&alert);
+            let id = self.mint();
             self.list.push(Toast {
+                id,
                 alert,
                 source,
                 ..Toast::default()
@@ -738,11 +873,103 @@ impl State {
         }
     }
 
+    /// An order from `avisosctl`.
+    fn toast_command(&mut self, cmd: ctl::Cmd) {
+        match cmd {
+            ctl::Cmd::Dismiss {
+                all,
+                group,
+                no_history,
+                id,
+            } => {
+                let act = if all {
+                    Act::DismissAll
+                } else if group {
+                    Act::DismissGroup
+                } else {
+                    Act::Dismiss { no_history }
+                };
+                // `--no-history` takes back what the card wrote when it
+                // appeared; the rest of the history is untouched.
+                if no_history {
+                    let (path, _) = lunarbar::notes::session_paths();
+                    let targets: Vec<Alert> = match (all, self.toasts.find(id)) {
+                        (true, _) => self.toasts.list.iter().map(|t| t.alert.clone()).collect(),
+                        (false, Some(i)) => {
+                            self.toasts.list.get(i).map(|t| t.alert.clone()).into_iter().collect()
+                        }
+                        (false, None) => Vec::new(),
+                    };
+                    for a in targets {
+                        let _ = lunarbar::notes::forget(&path, &entry_of(&a));
+                    }
+                }
+                match (all, self.toasts.find(id)) {
+                    (true, _) => self.toast_binding(0, &act),
+                    (false, Some(i)) => self.toast_binding(i, &act),
+                    (false, None) => {}
+                }
+            }
+            ctl::Cmd::Invoke { id, action } => {
+                let Some(i) = self.toasts.find(id) else {
+                    return;
+                };
+                let act = match action {
+                    Some(key) => Act::InvokeAction(key),
+                    None => Act::InvokeDefaultAction,
+                };
+                self.toast_binding(i, &act);
+            }
+            ctl::Cmd::Restore => {
+                let (path, _) = lunarbar::notes::session_paths();
+                let Some(e) = lunarbar::notes::take_newest(&path) else {
+                    return;
+                };
+                let alert = Alert {
+                    severity: Severity::parse(&e.severity).unwrap_or_default(),
+                    app: if e.app == "hunter" { String::new() } else { e.app },
+                    title: e.title,
+                    body: e.body,
+                    ..Alert::default()
+                };
+                // It goes back on screen as a card of its own, and not into
+                // the history again: it is the entry that just came out of
+                // it.
+                let id = self.toasts.mint();
+                self.toasts.list.push(Toast {
+                    id,
+                    alert,
+                    source: Source::Kernel {
+                        key: format!("restore {id}"),
+                    },
+                    ..Toast::default()
+                });
+                self.toasts.dirty = true;
+            }
+            ctl::Cmd::Mode(op) => {
+                let mut modes = self.toasts.modes.clone();
+                op.apply(&mut modes);
+                if modes != self.toasts.modes {
+                    self.toasts.modes = modes;
+                    self.toasts.dirty = true;
+                }
+            }
+            ctl::Cmd::Reload => {
+                self.toasts.loaded = false;
+                self.toasts.load_config();
+                self.toasts.dirty = true;
+            }
+        }
+    }
+
     /// Once a tick: the spool, the clocks, and a repaint when anything moved.
     pub(super) fn toast_tick(&mut self, qh: &QueueHandle<State>) {
         // The first tick is where the configuration is read: by then the
         // session's environment is the one the user logged in with.
         self.toasts.load_config();
+        for cmd in self.toasts.take_commands() {
+            self.toast_command(cmd);
+        }
         self.toasts
             .ingest_spool(notify::pending(Path::new(notify::SPOOL)));
         self.toasts.expire(Instant::now());
@@ -750,6 +977,7 @@ impl State {
         let unseen = lunarbar::notes::unseen(&lunarbar::notes::load(&path), lunarbar::notes::seen(&stamp));
         // The bar's chip reads this when it next draws, within the tick.
         self.toasts.unseen = unseen;
+        self.toasts.write_state();
         if self.toasts.dirty {
             self.toasts.dirty = false;
             self.toast_sync(qh);
@@ -1119,8 +1347,7 @@ impl State {
                             .toasts
                             .list
                             .iter()
-                            .enumerate()
-                            .map(|(k, t)| alerta::notification(k as u32, &t.alert, t.when_ms))
+                            .map(|t| alerta::notification(t.id, &t.alert, t.when_ms))
                             .collect();
                         let laid = place::lay_out(&self.toasts.cfg, &notes, &self.toasts.modes);
                         let mine = laid.items.iter().find(|it| it.index == i).map(|it| it.group);
@@ -1391,7 +1618,9 @@ mod tests {
         t.list = list.to_vec();
         for (i, toast) in t.list.iter_mut().enumerate() {
             toast.when_ms = 1_000 + i as u64;
+            toast.id = 1 + i as u32;
         }
+        t.last_id = t.list.len() as u32;
         t
     }
 
@@ -1640,7 +1869,7 @@ mod tests {
         let plan = stack(&[spool("1", a)], "format=%a: %s\\n%b · %i").plan();
         let card = &plan.cards[0];
         assert_eq!(card.title, "firefox: titular");
-        assert_eq!(card.body, "cuerpo · 0");
+        assert_eq!(card.body, "cuerpo · 1", "%i es el número de la tarjeta");
     }
 
     #[test]
@@ -1758,5 +1987,115 @@ mod tests {
         let plan = stack(&list, "sort=+time").plan();
         let order: Vec<usize> = plan.in_draw_order().iter().map(|c| c.idx).collect();
         assert_eq!(order, [2, 1, 0], "y abajo, la más vieja pegada a la barra");
+    }
+
+    // ── las órdenes de avisosctl ─────────────────────────────────────────
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("avisos-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn an_order_is_read_once_and_a_file_that_is_not_one_is_left_alone() {
+        let dir = scratch("cmd");
+        std::fs::write(dir.join("002"), "restore\n").unwrap();
+        std::fs::write(dir.join("001"), ctl::encode(&ctl::Cmd::Reload)).unwrap();
+        std::fs::write(dir.join("003"), "cualquier cosa\n").unwrap();
+        let cmds = take_commands_in(&dir);
+        assert_eq!(cmds, [ctl::Cmd::Reload, ctl::Cmd::Restore], "en orden de nombre");
+        // Las nuestras se consumen; la ajena sigue ahí.
+        assert!(take_commands_in(&dir).is_empty());
+        assert!(dir.join("003").exists(), "lo que no escribimos no se borra");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_state_file_says_what_is_on_screen_and_what_is_waiting() {
+        let dir = scratch("state");
+        let path = dir.join("avisos.state");
+        let list: Vec<Toast> = (0..4).map(|i| kernel(&format!("EXEC {i}"))).collect();
+        let mut t = stack(&list, "max-visible=2");
+        t.modes.push("no-molestar".into());
+        t.write_state_to(&path);
+        let s = ctl::decode_state(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(s.modes, ["no-molestar"]);
+        assert_eq!(s.notes.len(), 4, "las cuatro, no solo las visibles");
+        let visibles: Vec<u32> = s.notes.iter().filter(|n| n.visible).map(|n| n.id).collect();
+        assert_eq!(visibles, [3, 4], "las dos que caben, por su número de tarjeta");
+        assert!(s.notes[0].actions.iter().any(|(k, _)| k == "a0"));
+        // Un tick que no cambia nada no reescribe el fichero.
+        let before = std::fs::metadata(&path).unwrap().len();
+        t.write_state_to(&path);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_card_is_named_by_a_number_that_no_other_card_reuses() {
+        let mut t = Toasts {
+            loaded: true,
+            ..Toasts::default()
+        };
+        t.push(kernel("EXEC a"));
+        t.push(kernel("EXEC b"));
+        let ids: Vec<u32> = t.list.iter().map(|x| x.id).collect();
+        assert_eq!(ids, [1, 2]);
+        // Se va la primera y entra otra: el número NO se reutiliza, o una
+        // orden que nombre el 1 caería sobre la tarjeta que ocupó su sitio.
+        t.close(0, notify::DISMISS);
+        t.push(kernel("EXEC c"));
+        let ids: Vec<u32> = t.list.iter().map(|x| x.id).collect();
+        assert_eq!(ids, [2, 3]);
+        // Y «la primera», sin número, es la que está pegada a la barra.
+        assert_eq!(t.find(None), Some(1));
+        assert_eq!(t.find(Some(2)), Some(0));
+        assert_eq!(t.find(Some(99)), None, "un número que no existe no es nadie");
+    }
+
+    #[test]
+    fn a_mode_is_what_the_criteria_see() {
+        let list = [kernel("EXEC a")];
+        let mut t = stack(&list, "[mode=no-molestar]\ninvisible=1");
+        ctl::ModeOp {
+            add: vec!["no-molestar".into()],
+            ..ctl::ModeOp::default()
+        }
+        .apply(&mut t.modes);
+        assert!(t.plan().cards.is_empty());
+        ctl::ModeOp {
+            toggle: vec!["no-molestar".into()],
+            ..ctl::ModeOp::default()
+        }
+        .apply(&mut t.modes);
+        assert_eq!(t.plan().cards.len(), 1);
+    }
+
+    #[test]
+    fn history_zero_keeps_a_card_out_of_the_history() {
+        let dir = scratch("hist");
+        let path = dir.join("notes");
+        let mut a = alert(Severity::Info, "cuerpo", 0);
+        a.app = "firefox".into();
+        // Un criterio que apaga el historial solo para ese programa.
+        let t = stack(&[], "[app-name=firefox]\nhistory=0");
+        t.remember_in(&path, &a);
+        assert!(lunarbar::notes::load(&path).is_empty());
+        // Y el de al lado sí se guarda.
+        let mut otra = a.clone();
+        otra.app = "foot".into();
+        t.remember_in(&path, &otra);
+        assert_eq!(lunarbar::notes::load(&path).len(), 1);
+        // max-history manda sobre cuántas se quedan.
+        let t = stack(&[], "max-history=2");
+        for i in 0..5 {
+            let mut x = a.clone();
+            x.title = format!("t{i}");
+            t.remember_in(&path, &x);
+        }
+        assert_eq!(lunarbar::notes::load(&path).len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

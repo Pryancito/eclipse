@@ -195,7 +195,10 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         Config {
-            max_history: 20,
+            // What `crate::notes::MAX_ENTRIES` has always kept, not mako's
+            // five: the history is a window of its own here (Super+N), not
+            // just a buffer to restore the last card from.
+            max_history: 100,
             sort: Sort::default(),
             sections: implicit_sections(),
             problems: Vec::new(),

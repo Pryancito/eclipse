@@ -2,15 +2,12 @@
 
 **Español** · English: pendiente
 
-> **Estado**: el motor (configuración, criterios, formato, agrupación y
-> recorte) y la pila de tarjetas que lo consulta ya están en el árbol. Lo
-> que todavía no: `avisosctl` (`dismiss`, `restore`, `invoke`, `list`,
-> `mode`, `reload`) y el historial de `max-history` llegan en la tercera
-> tanda, y en la cuarta el transporte empieza a traer la urgencia de verdad,
-> la categoría, el `desktop-entry`, el icono y el progreso — hasta entonces
-> la urgencia sale de la severidad de la alerta (`info`→`low`,
-> `warn`→`normal`, `crit`→`critical`) y `icons`, `icon-path` y
-> `progress-color` se leen pero no pintan nada.
+> **Estado**: el motor, la pila de tarjetas que lo consulta, el historial y
+> `avisosctl` ya están en el árbol. Lo que falta es la cuarta tanda: que el
+> transporte traiga la urgencia de verdad, la categoría, el `desktop-entry`,
+> el icono y el progreso. Hasta entonces la urgencia sale de la severidad de
+> la alerta (`info`→`low`, `warn`→`normal`, `crit`→`critical`) y `icons`,
+> `icon-path` y `progress-color` se leen pero no pintan nada.
 
 AVISOS es el notificador del escritorio de Eclipse: lo que sale cuando un
 programa llama a `org.freedesktop.Notifications.Notify` (es decir
@@ -162,6 +159,48 @@ y `\n` un salto de línea. De serie es `%s\n%b`.
   mismo para todo lo que hace un criterio (clases, anclas, alternativas,
   repeticiones), sin referencias hacia atrás ni *look-around*.
 
+## `avisosctl`
+
+Lo que `makoctl(1)` es a mako:
+
+```
+avisosctl dismiss [-a|--all] [-g|--group] [-h|--no-history] [-n <id>]
+avisosctl restore
+avisosctl invoke [-n <id>] [acción]
+avisosctl list [-j]
+avisosctl history [-j]
+avisosctl mode [-s <modo>...] [-a <modo>]... [-r <modo>]... [-t <modo>]...
+avisosctl reload
+```
+
+Sin `-n`, la orden va a **la primera** notificación, que es la que está
+pegada a la barra. Los números de `-n` son los de `avisosctl list`, y **no se
+reutilizan**: una orden que nombre uno viejo no puede caer sobre la tarjeta
+que ocupó su sitio.
+
+El «no molestar» de toda la vida son dos líneas de configuración y una tecla:
+
+```ini
+[mode=no-molestar]
+invisible=1
+```
+```
+avisosctl mode -t no-molestar
+```
+
+Sale 0 cuando la orden se dejó o la pregunta se contestó, 1 cuando la orden
+no se entiende y **2 cuando lunarbar no está escuchando**, para que un guion
+pueda distinguirlo.
+
+### Cómo habla con la barra
+
+Por ficheros bajo `$XDG_RUNTIME_DIR/lunar`, no por un bus: una orden es un
+fichero en `avisos.cmd/` que la barra lee en su tic siguiente, y `list`,
+`history` y `mode` se leen directamente de la foto que la barra deja en
+`avisos.state`. La razón es la de siempre en lunarbar: no hay bucle de
+eventos más que Wayland y un tic por segundo, y un bus de sesión es una cosa
+más que tendría que estar levantada para poder quitar un aviso.
+
 ## Dónde está el código
 
 | Pieza | Fichero |
@@ -174,4 +213,6 @@ y `\n` un salto de línea. De serie es `%s\n%b`.
 | La pila de tarjetas en pantalla | `tools/lunarbar/src/hunter_toast.rs` |
 | Qué es una alerta, y el spool | `tools/lunarbar/src/hunter_notify.rs` |
 | El historial (Super+N) | `tools/lunarbar/src/bin/lunarnotes.rs` |
+| Las órdenes y el fichero de estado | `tools/lunarbar/src/avisos/ctl.rs` |
+| El cliente de control | `tools/lunarbar/src/bin/avisosctl.rs` |
 | El servidor del bus | `tools/eclipse-dbusd/src/notify.rs` |

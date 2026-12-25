@@ -24,6 +24,11 @@ path = "src/main.rs"
 name = "lunarrun"
 path = "src/bin/lunarrun.rs"
 
+# avisosctl: the control client of AVISOS, the notifier (makoctl's job).
+[[bin]]
+name = "avisosctl"
+path = "src/bin/avisosctl.rs"
+
 [dependencies]
 libc = "0.2"
 # Drawing stack, both pure Rust with zero system dependencies:

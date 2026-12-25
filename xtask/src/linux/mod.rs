@@ -98,6 +98,8 @@ struct LunarTools {
     panel: PathBuf,
     /// The USB image writer ("Grabar ISO en un USB"), over popsicle's engine.
     burner: PathBuf,
+    /// `avisosctl`: the notifier's control client (makoctl's job).
+    avisosctl: PathBuf,
 }
 
 impl LinuxRootfs {
@@ -3527,6 +3529,7 @@ impl LinuxRootfs {
             mon: lunarmon,
             panel: lunarpanel,
             burner: lunarburner,
+            avisosctl,
         } = self.lunar_tools();
         if lunarbar.is_file() {
             let _ = dir::rm(bin.join("lunarbar"));
@@ -3652,6 +3655,16 @@ impl LinuxRootfs {
         } else {
             eprintln!("warning: lunarburner not built; the USB writer falls back to a terminal");
         }
+
+        // avisosctl: the notifier's control client. Without it the cards
+        // still work, but nothing outside the bar can dismiss one, turn «no
+        // molestar» on or make the bar read its configuration again.
+        if avisosctl.is_file() {
+            let _ = dir::rm(bin.join("avisosctl"));
+            fs::copy(&avisosctl, bin.join("avisosctl")).unwrap();
+        } else {
+            eprintln!("warning: avisosctl not built; the notifier has no control client");
+        }
     }
 
     /// Cross-compile the `tools/lunarbar` package (Rust) as static musl
@@ -3682,6 +3695,7 @@ impl LinuxRootfs {
         let mon = out.join("lunarmon");
         let panel = out.join("lunarpanel");
         let burner = out.join("lunarburner");
+        let avisosctl = out.join("avisosctl");
         // Rebuild when any source file is newer than the binaries. The whole
         // `src/` tree is walked rather than listed: the list this replaced
         // missed `hunter.rs` and `hunter_menu.rs` the day they arrived, and a
@@ -3723,6 +3737,7 @@ impl LinuxRootfs {
             &mon,
             &panel,
             &burner,
+            &avisosctl,
         ]
         .iter()
         .map(|p| fs::metadata(p).ok()?.modified().ok())
@@ -3743,6 +3758,7 @@ impl LinuxRootfs {
                     mon,
                     panel,
                     burner,
+                    avisosctl,
                 };
             }
         }
@@ -3784,6 +3800,7 @@ impl LinuxRootfs {
             mon,
             panel,
             burner,
+            avisosctl,
         }
     }
 

@@ -44,6 +44,8 @@
 //! - **No Pango.** `font` is a face name for the bar's own renderer and
 //!   `markup` strips tags rather than drawing them: the bar has no Pango and
 //!   does not link one (see `crate::vtext`).
+//! - **`max-history` defaults to 100**, which is what the bar's history file
+//!   has always kept, not mako's 5.
 //! - **`max-visible` defaults to 3**, which is what the bar's stack already
 //!   showed, not mako's 5.
 //! - **The anchor defaults to `bottom-right`**, not mako's `top-right`: the
@@ -56,6 +58,7 @@
 pub mod alerta;
 pub mod config;
 pub mod criteria;
+pub mod ctl;
 pub mod format;
 pub mod place;
 
