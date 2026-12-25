@@ -1005,6 +1005,211 @@ mod tests {
         TAPPED.lock().push(frame.to_vec());
     }
 
+    /// A good frame behind a bad one is not left sitting on the ring.
+    ///
+    /// `geth_recv` spends its budget on a frame the GMAC marked bad -- a CRC
+    /// error, a runt, an MII error, all routine on the marginal cable this
+    /// board boots with -- and hands back an empty `Vec`. If the look stops
+    /// there, the good frame behind it stays on the ring until ANOTHER frame
+    /// arrives to fetch it, which on a quiet link is never: one bad frame
+    /// stalls reception until the next packet, and on a link where every other
+    /// frame is bad nothing is ever received at all.
+    #[test]
+    fn a_good_frame_behind_a_bad_one_is_not_left_on_the_ring() {
+        let _dev = fake::with_phy(Phy::gigabit_partner());
+        crate::net::tests::alone_with_the_statics(|| {
+            TAPPED.lock().clear();
+            let iface = interface(7);
+            let good = [0x11u8, 0x22, 0x33, 0x44];
+            stage_bad(&iface, &[0xffu8; 4]);
+            fake::stage_rx_frame(&mut iface.driver.0.lock(), 1, &good);
+            crate::net::set_packet_callback(tap);
+
+            iface.poll().expect("a bad frame is not a poll error");
+
+            assert_eq!(
+                TAPPED.lock().clone(),
+                alloc::vec![good.to_vec()],
+                "the good frame behind the bad one never came off the ring"
+            );
+        })
+    }
+
+    /// Two frames on the ring both arrive, whole and in order.
+    ///
+    /// `geth_recv` does not APPEND: each descriptor it walks overwrites the
+    /// buffer it is about to return, so a budget of more than one frame hands
+    /// back only the last and the ones before it are gone without a trace.
+    /// The budget of one is what makes the loop in `take_frame` safe, and
+    /// nothing said so.
+    #[test]
+    fn two_frames_on_the_ring_both_arrive_and_in_order() {
+        let _dev = fake::with_phy(Phy::gigabit_partner());
+        crate::net::tests::alone_with_the_statics(|| {
+            TAPPED.lock().clear();
+            let iface = interface(7);
+            let first = [0xa1u8, 0xa2, 0xa3, 0xa4];
+            let second = [0xb1u8, 0xb2, 0xb3, 0xb4];
+            {
+                let mut nic = iface.driver.0.lock();
+                fake::stage_rx_frame(&mut nic, 0, &first);
+                fake::stage_rx_frame(&mut nic, 1, &second);
+            }
+            crate::net::set_packet_callback(tap);
+
+            iface.poll().expect("two frames are not a poll error");
+
+            assert_eq!(
+                TAPPED.lock().clone(),
+                alloc::vec![first.to_vec(), second.to_vec()],
+                "a frame was swallowed or the two came out of order"
+            );
+        })
+    }
+
+    /// A receive interrupt wakes whoever is blocked on a frame.
+    ///
+    /// The handler is the only thing that knows a frame arrived. Without the
+    /// wake a blocked reader sits until the fallback park timer, which is the
+    /// shape the DHCP client on this board already failed in once.
+    #[test]
+    fn a_receive_interrupt_wakes_whoever_waits_for_a_frame() {
+        let _dev = fake::with_phy(Phy::gigabit_partner());
+        crate::net::tests::alone_with_the_statics(|| {
+            crate::utils::host_hooks::reset();
+            let iface = interface(7);
+            stage(&iface, &[0x5au8; 8]);
+            fake::raise_rx_interrupt();
+
+            iface.handle_irq(7);
+
+            assert_ne!(
+                crate::utils::host_hooks::WAKE_CALLS.load(core::sync::atomic::Ordering::SeqCst),
+                0,
+                "a frame arrived and nobody waiting for one was woken"
+            );
+        })
+    }
+
+    // ------------------------------------------------------- the lent card
+
+    /// An interrupt from a lent card leaves it masked and wakes its borrower.
+    ///
+    /// The whole point of lending is that the borrower looks at the card
+    /// itself, in its own time and not inside this interrupt. So the handler
+    /// masks the card, tells the borrower, and stops: it must not read the
+    /// ring, must not hand the frames to the kernel's tap, and must not arm
+    /// the card again -- the borrower's own look is what unmasks it. A handler
+    /// that falls through into the kernel's branch takes the borrower's frames
+    /// AND leaves it looking at an empty ring.
+    #[test]
+    fn an_interrupt_from_a_lent_card_leaves_it_masked_and_wakes_its_borrower() {
+        let _dev = fake::with_phy(Phy::gigabit_partner());
+        crate::net::tests::alone_with_the_statics(|| {
+            TAPPED.lock().clear();
+            let iface = interface(7);
+            let payload = [0xc0u8, 0xff, 0xee, 0x00];
+            stage(&iface, &payload);
+            crate::net::set_packet_callback(tap);
+            let borrower = Arc::new(crate::net::lent::tests::Kept::default());
+            iface
+                .lend(Some(borrower.clone()))
+                .expect("a card that is not lent can be lent");
+            fake::raise_rx_interrupt();
+
+            iface.handle_irq(7);
+
+            assert_eq!(
+                *borrower.interrupts.lock(),
+                1,
+                "the borrower was not told its card interrupted"
+            );
+            assert_eq!(
+                fake::interrupts_armed(),
+                0,
+                "the card was armed again behind the borrower's back"
+            );
+            assert!(
+                TAPPED.lock().is_empty(),
+                "the kernel's tap took a frame off a card it does not own"
+            );
+            assert!(
+                borrower.frames.lock().is_empty(),
+                "the interrupt read the ring instead of leaving it to the borrower"
+            );
+        })
+    }
+
+    /// The borrower's own look reclaims the transmit slots and arms the card.
+    ///
+    /// `poll` on a lent card is where everything the interrupt did not do
+    /// happens. Two things hang off it. The transmit slots are reclaimed
+    /// BEFORE the borrower is told it can send again -- `tx_complete` is the
+    /// only thing that advances `tx_clean`, and the borrower sends through
+    /// `send`, which asks `can_send` -- so a look that skips it hands back a
+    /// ring that is full for good. And the card is armed again on the way out,
+    /// because the interrupt left it masked on purpose: a look that does not
+    /// arm it takes the card's last interrupt with it.
+    #[test]
+    fn a_look_at_a_lent_card_reclaims_its_transmit_slots_and_arms_it_again() {
+        let _dev = fake::with_phy(Phy::gigabit_partner());
+        crate::net::tests::alone_with_the_statics(|| {
+            let iface = interface(7);
+            let borrower = Arc::new(crate::net::lent::tests::Kept::default());
+            iface
+                .lend(Some(borrower.clone()))
+                .expect("a card that is not lent can be lent");
+            // Every slot handed over and every one finished: only a
+            // `tx_complete` stands between this ring and a free slot.
+            full_but_finished_tx_ring(&iface);
+            assert!(
+                !iface.driver.0.lock().can_send(),
+                "the ring must start with no room"
+            );
+            // The interrupt masked it; the look is what arms it again.
+            iface.driver.0.lock().int_disable();
+            assert_eq!(fake::interrupts_armed(), 0, "masked to begin with");
+
+            iface.poll().expect("a look at a lent card is not an error");
+
+            assert!(
+                iface.driver.0.lock().can_send(),
+                "the borrower was handed a transmit ring that is full for good"
+            );
+            assert_ne!(
+                fake::interrupts_armed(),
+                0,
+                "the look left the card with no interrupts at all"
+            );
+            assert_eq!(
+                *borrower.dones.lock(),
+                1,
+                "the borrower was not told the look had ended"
+            );
+        })
+    }
+
+    /// This card is lent when a stack asks for it, and never unasked.
+    ///
+    /// Both answers are read by the registry that hands cards to the stack
+    /// that runs as a process. `can_lend` saying no shuts `ugmac=kernel` out
+    /// of its own card; `lends_unasked` saying yes hands the D1's only
+    /// interface away at boot, and the kernel's stack -- which is what brings
+    /// the address up on this board -- never sees a frame.
+    #[test]
+    fn this_card_is_lent_when_asked_and_never_unasked() {
+        let _dev = fake::with_phy(Phy::gigabit_partner());
+        let iface = interface(7);
+        assert!(
+            iface.can_lend(),
+            "the GMAC can be lent to a userspace stack"
+        );
+        assert!(
+            !iface.lends_unasked(),
+            "the D1's only interface must not be handed away unasked"
+        );
+    }
+
     /// A received frame reaches an AF_PACKET tap, and no reader is woken for a
     /// frame no socket wanted.
     ///
