@@ -2998,6 +2998,147 @@ mod controller_tests {
         })
     }
 
+    // The write path decides for itself whether a chunk is a whole-block write
+    // or a read-modify-write: it re-tests `off == 0 && remaining >= lba_bytes`
+    // and works out its own `take`, instead of using the ones `io_chunk`
+    // already returned. The two tests above drive it with a payload of two
+    // whole blocks and with a sector inside a bigger block, and neither sits
+    // at an edge of that condition, so the four tests below pin the edges.
+    // Every one of them is a silent wrong write, not a refusal.
+
+    #[test]
+    fn a_write_of_exactly_one_block_is_one_command_and_not_a_read_modify_write() {
+        alone_with_the_allocator(|| {
+            let base = a_window();
+            a_quick_clock();
+            let drive = a_drive(base);
+            let io = drive.io_queues[0].clone();
+            the_controller_answers(&io, &[OK, OK]);
+            let payload: Vec<u8> = (0..512u32).map(|i| (i % 251) as u8).collect();
+
+            assert_eq!(drive.write_block(8, &payload), Ok(()));
+
+            // One block exactly is the smallest whole-block write there is.
+            // Taking the partial path instead would read the block the caller
+            // is about to overwrite whole: the bytes end up right, so nothing
+            // else here can see it, and every such write costs an extra
+            // round trip to the drive.
+            assert_eq!(submitted(&io), 1, "one command, not a read and a write");
+            let cmd = as_rw(sq_entry(&io, 0));
+            assert_eq!((cmd.opcode, cmd.slba, cmd.length), (0x01, 8, 0));
+            assert_eq!(the_bounce(&io, 0, 512), payload);
+        })
+    }
+
+    #[test]
+    fn a_write_that_starts_inside_a_block_never_lands_at_the_start_of_it() {
+        alone_with_the_allocator(|| {
+            let base = a_window();
+            a_quick_clock();
+            let mut drive = a_drive(base);
+            drive.lba_shift = 12;
+            let io = drive.io_queues[0].clone();
+            the_controller_answers(&io, &[OK, OK, OK, OK]);
+
+            // One sector in, and long enough to cover a whole block: this is
+            // the one case where "starts inside a block" and "has a block's
+            // worth left" are true at once, and the only thing that keeps the
+            // bytes off the start of the block is the `off == 0` half.
+            assert_eq!(drive.write_block(1, &[0xAB; 4096]), Ok(()));
+
+            // Four commands: block 0 read and written back, then block 1.
+            // Without that half the first command is a bare write of block 0,
+            // which puts the caller's bytes 512 bytes early, destroys the
+            // sector in front of them, and drops the tail.
+            assert_eq!(submitted(&io), 4);
+            let ops: Vec<(u8, u64, u16)> = (0..4)
+                .map(|i| {
+                    let c = as_rw(sq_entry(&io, i));
+                    (c.opcode, c.slba, c.length)
+                })
+                .collect();
+            assert_eq!(
+                ops,
+                alloc::vec![(0x02, 0, 0), (0x01, 0, 0), (0x02, 1, 0), (0x01, 1, 0)],
+                "read block, write it back, then the next one"
+            );
+        })
+    }
+
+    #[test]
+    fn a_write_shorter_than_a_block_does_not_hand_the_controller_a_whole_block() {
+        alone_with_the_allocator(|| {
+            let base = a_window();
+            a_quick_clock();
+            let mut drive = a_drive(base);
+            drive.lba_shift = 12;
+            let io = drive.io_queues[0].clone();
+            the_controller_answers(&io, &[OK, OK]);
+            let on_the_drive: Vec<u8> = (0..4096u32).map(|i| (i % 229) as u8).collect();
+            the_controller_leaves(&io, 0, &on_the_drive);
+
+            // Aligned, but only one sector of an eight-sector block. The
+            // `remaining >= lba_bytes` half is the only thing that keeps this
+            // off the whole-block path, where the driver would send a whole
+            // block built from 512 bytes of caller and 3584 of whatever the
+            // bounce held.
+            assert_eq!(drive.write_block(0, &[0xCD; 512]), Ok(()));
+
+            assert_eq!(submitted(&io), 2, "read the block, write it back");
+            assert_eq!(the_bounce(&io, 0, 512), alloc::vec![0xCDu8; 512]);
+            assert_eq!(
+                the_bounce(&io, 512, 3584),
+                on_the_drive[512..].to_vec(),
+                "the rest of the block came back as it was"
+            );
+        })
+    }
+
+    #[test]
+    fn a_write_across_a_block_boundary_stops_at_the_boundary() {
+        alone_with_the_allocator(|| {
+            let base = a_window();
+            a_quick_clock();
+            let mut drive = a_drive(base);
+            drive.lba_shift = 12;
+            let io = drive.io_queues[0].clone();
+            the_controller_answers(&io, &[OK, OK, OK, OK]);
+            let on_the_drive: Vec<u8> = (0..4096u32).map(|i| (i % 227) as u8).collect();
+            the_controller_leaves(&io, 0, &on_the_drive);
+
+            // Seven sectors in, three sectors long: the first chunk may only
+            // take what is left of block 0, which is one sector. Taking a
+            // whole block from `off` would run off the end of the block and
+            // write the next block's bytes into this one.
+            assert_eq!(drive.write_block(7, &[0xEF; 1536]), Ok(()));
+
+            assert_eq!(submitted(&io), 4);
+            let ops: Vec<(u8, u64)> = (0..4)
+                .map(|i| {
+                    let c = as_rw(sq_entry(&io, i));
+                    (c.opcode, c.slba)
+                })
+                .collect();
+            assert_eq!(
+                ops,
+                alloc::vec![(0x02, 0), (0x01, 0), (0x02, 1), (0x01, 1)],
+                "the tail of block 0, then the head of block 1"
+            );
+            // Block 1 got the remaining two sectors at its head, and the
+            // middle of the bounce is still what the drive handed back, so
+            // the second cycle wrote those two sectors and nothing after
+            // them. (The last sector of the bounce is the one this write
+            // put into block 0 a moment ago: only one canned answer is
+            // seeded, so the second read leaves the buffer as it was.)
+            assert_eq!(the_bounce(&io, 0, 1024), alloc::vec![0xEFu8; 1024]);
+            assert_eq!(
+                the_bounce(&io, 1024, 2560),
+                on_the_drive[1024..3584].to_vec(),
+                "the write ran past the two sectors it was given"
+            );
+        })
+    }
+
     #[test]
     fn a_request_the_namespace_cannot_hold_is_refused_before_any_command() {
         alone_with_the_allocator(|| {
