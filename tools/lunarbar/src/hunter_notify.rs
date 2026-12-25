@@ -28,6 +28,7 @@
 //! belong to one of them and be writable by nobody else ([`pending`]).
 //! Anything else is skipped, not deleted — it is not ours to remove.
 
+use crate::avisos::Urgency;
 use crate::hunter::Event;
 use crate::hunter_firewall::{self as fw, Dir};
 use crate::i18n::Lang;
@@ -110,6 +111,25 @@ pub struct Action {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Alert {
     pub severity: Severity,
+    /// What the sender said about how urgent it is, when it said anything:
+    /// `eclipse-notifyd` writes the `urgency` hint here straight off the bus.
+    /// `None` leaves it to [`Severity`], which is what hunter's own alerts
+    /// and every older producer say. The two are not one field because they
+    /// are not one thing: the severity paints the card (it is hunter's
+    /// security scale) and the urgency times it (it is the notification
+    /// specification's), and `super::avisos::alerta` is where they meet.
+    pub urgency: Option<Urgency>,
+    /// The `category` hint, `transfer.complete` and its like: nothing draws
+    /// it, the user's criteria match on it.
+    pub category: String,
+    /// The basename of the sender's `.desktop` file, from the
+    /// `desktop-entry` hint.
+    pub desktop_entry: String,
+    /// The icon to draw beside the text: a name for the icon theme or an
+    /// absolute path to a PNG.
+    pub icon: String,
+    /// A transfer's progress, 0..=100, from the `value` hint.
+    pub progress: Option<u8>,
     /// The program that sent it, when it came from another program through
     /// `eclipse-notifyd`; empty for hunter's own alerts.
     pub app: String,
@@ -130,7 +150,13 @@ impl Alert {
         match self.timeout {
             Some(0) => None,
             Some(s) => Some(s),
-            None => self.severity.default_timeout(),
+            // What the sender said wins over what the severity implies: a
+            // `normal` download stays the 12 s its urgency asks for, not the
+            // 6 s an `info` severity would give it.
+            None => match self.urgency {
+                Some(u) => u.default_timeout_ms().map(|ms| ms / 1_000),
+                None => self.severity.default_timeout(),
+            },
         }
     }
 }
@@ -179,6 +205,11 @@ pub fn parse(text: &str) -> Option<Alert> {
         };
         match key.trim() {
             "severity" => a.severity = Severity::parse(val.trim()).unwrap_or_default(),
+            "urgency" => a.urgency = Urgency::parse(val.trim()),
+            "category" => a.category = clean(val),
+            "desktop-entry" => a.desktop_entry = clean(val),
+            "icon" => a.icon = clean(val),
+            "value" => a.progress = val.trim().parse().ok().filter(|v| *v <= 100),
             "title" => a.title = clean(val),
             "app" => a.app = clean(val),
             "body" => a.body = clean(val),
@@ -210,8 +241,23 @@ pub fn render(a: &Alert) -> String {
         a.severity.as_str(),
         clean(&a.title)
     );
+    if let Some(u) = a.urgency {
+        s += &format!("urgency={}\n", u.as_str());
+    }
     if !a.app.is_empty() {
         s += &format!("app={}\n", clean(&a.app));
+    }
+    if !a.category.is_empty() {
+        s += &format!("category={}\n", clean(&a.category));
+    }
+    if !a.desktop_entry.is_empty() {
+        s += &format!("desktop-entry={}\n", clean(&a.desktop_entry));
+    }
+    if !a.icon.is_empty() {
+        s += &format!("icon={}\n", clean(&a.icon));
+    }
+    if let Some(v) = a.progress {
+        s += &format!("value={v}\n");
     }
     if !a.body.is_empty() {
         s += &format!("body={}\n", clean(&a.body));
@@ -591,6 +637,7 @@ pub fn from_event(e: &Event, sealed: bool, lang: Lang) -> Alert {
             ],
             timeout: Some(0),
             reply: false,
+            ..Alert::default()
         };
     }
     let blocked = verb.contains("BLOCKED");
@@ -660,6 +707,7 @@ pub fn from_event(e: &Event, sealed: bool, lang: Lang) -> Alert {
         actions,
         timeout: None,
         reply: false,
+        ..Alert::default()
     }
 }
 
@@ -685,11 +733,12 @@ mod tests {
         // Firefox download with two buttons (its own test pins the same
         // lines): the two crates do not share code, so the format is what
         // they share, and this is where the bar's side of it is held.
-        let file = "severity=info\ntitle=Descarga completada\napp=Firefox\n\
+        let file = "severity=info\nurgency=normal\ntitle=Descarga completada\napp=Firefox\n\
                     body=informe.pdf (2,1 MiB)\ntimeout=8\nreply=1\n\
                     action=a0\tAbrir\naction=a1\tAbrir carpeta\n";
         let a = parse(file).unwrap();
         assert_eq!(a.app, "Firefox");
+        assert_eq!(a.urgency, Some(Urgency::Normal));
         assert_eq!(a.title, "Descarga completada");
         assert_eq!(a.timeout, Some(8));
         assert!(a.reply);
@@ -719,6 +768,7 @@ mod tests {
             ],
             timeout: Some(30),
             reply: true,
+            ..Alert::default()
         };
         assert_eq!(parse(&render(&a)), Some(a));
     }
@@ -762,6 +812,32 @@ mod tests {
     }
 
     #[test]
+    fn what_the_bus_carries_reaches_the_card_through_the_file() {
+        // The keys `eclipse-notifyd` writes for a download at 40%: the
+        // urgency off the hint, the category, the .desktop file the icon is
+        // looked up through, the icon itself and the progress.
+        let a = parse(
+            "severity=info\nurgency=low\ntitle=Descargando\napp=Firefox\n\
+             category=transfer\ndesktop-entry=firefox\nicon=folder-download\n\
+             value=40\nbody=informe.pdf\n",
+        )
+        .unwrap();
+        assert_eq!(a.urgency, Some(Urgency::Low));
+        assert_eq!(a.category, "transfer");
+        assert_eq!(a.desktop_entry, "firefox");
+        assert_eq!(a.icon, "folder-download");
+        assert_eq!(a.progress, Some(40));
+        assert_eq!(parse(&render(&a)), Some(a));
+        // Neither an urgency nor a progress the format does not name is
+        // taken: an unknown urgency leaves the severity to decide, and a
+        // value over 100 is no bar at all.
+        let a = parse("title=t\nurgency=urgent\nvalue=101\n").unwrap();
+        assert_eq!(a.urgency, None);
+        assert_eq!(a.progress, None);
+        assert_eq!(parse("title=t\nvalue=100\n").unwrap().progress, Some(100));
+    }
+
+    #[test]
     fn lifetimes_follow_the_severity_unless_the_alert_says() {
         let mut a = Alert::default();
         assert_eq!(a.lifetime(), Some(6));
@@ -771,6 +847,17 @@ mod tests {
         assert_eq!(a.lifetime(), Some(20));
         a.timeout = Some(0);
         assert_eq!(a.lifetime(), None);
+        // And an urgency the sender named wins over the severity: a `normal`
+        // download gets its 12 s where an `info` severity gave it 6.
+        let mut a = Alert {
+            urgency: Some(Urgency::Normal),
+            ..Alert::default()
+        };
+        assert_eq!(a.lifetime(), Some(12));
+        a.urgency = Some(Urgency::Critical);
+        assert_eq!(a.lifetime(), None);
+        a.timeout = Some(5);
+        assert_eq!(a.lifetime(), Some(5));
     }
 
     #[test]

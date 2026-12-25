@@ -49,6 +49,38 @@ pub const MAX_ACTIONS: usize = 3;
 /// again to what fits; this is a wall against a client sending a megabyte.
 const MAX_TEXT: usize = 512;
 
+/// How urgent a notification is, as the `urgency` hint numbers it. The
+/// specification's default is `Normal`, and that is what a client that sends
+/// no hint at all means.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Urgency {
+    Low,
+    #[default]
+    Normal,
+    Critical,
+}
+
+impl Urgency {
+    /// The hint's byte. Anything the specification does not name is the
+    /// default, not an error: a client is not refused for a bad hint.
+    pub fn from_byte(b: u8) -> Urgency {
+        match b {
+            0 => Urgency::Low,
+            2 => Urgency::Critical,
+            _ => Urgency::Normal,
+        }
+    }
+
+    /// What the alert file says, which is what `avisos` reads back.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Urgency::Low => "low",
+            Urgency::Normal => "normal",
+            Urgency::Critical => "critical",
+        }
+    }
+}
+
 /// One notification as the bar will show it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Note {
@@ -57,13 +89,38 @@ pub struct Note {
     pub body: String,
     /// `(key the client gave, label)`, at most [`MAX_ACTIONS`].
     pub actions: Vec<(String, String)>,
-    /// `info` or `crit`, from the `urgency` hint.
-    pub critical: bool,
+    /// From the `urgency` hint, straight through to the alert file's
+    /// `urgency=`: the card's clock and the user's criteria are both written
+    /// in terms of it.
+    pub urgency: Urgency,
+    /// The `category` hint (`device.added`, `transfer.complete`, ...), for
+    /// the user's criteria to match on. Empty when the client sent none.
+    pub category: String,
+    /// The `desktop-entry` hint: the basename of the sender's `.desktop`
+    /// file, which is how a card finds the program's icon when `app_name` is
+    /// a title rather than a name.
+    pub desktop_entry: String,
+    /// The icon to show: the call's `app_icon` argument, or the `image-path`
+    /// hint when the client sent one instead. A name for the icon theme or
+    /// an absolute path; raw pixel data (`image-data`) is not taken.
+    pub icon: String,
+    /// The `value` hint, 0..=100: a transfer's or a volume's progress, which
+    /// the card draws as a bar.
+    pub value: Option<u8>,
     /// Seconds on screen: `None` for the bar's default, `Some(0)` for until
     /// the user closes it.
     pub timeout: Option<u32>,
     /// The id of the notification this one replaces, 0 for none.
     pub replaces: u32,
+}
+
+impl Note {
+    /// Whether this is the one urgency that stays until it is dealt with.
+    /// The alert file's `severity=` is written from it, so an older bar that
+    /// knows nothing of `urgency=` still colours the card right.
+    pub fn critical(&self) -> bool {
+        self.urgency == Urgency::Critical
+    }
 }
 
 /// Text off the bus, made safe for one line of an alert file: no markup, no
@@ -152,9 +209,37 @@ pub fn note_from(args: &[Arg]) -> Option<Note> {
         }
         _ => None,
     };
-    let critical = hints
-        .iter()
-        .any(|(k, v)| k == "urgency" && matches!(v, Arg::Byte(2) | Arg::U32(2)));
+    // A hint's value, by name. The reader unwraps the `v` of each entry, so
+    // what is here is the value itself.
+    let hint = |name: &str| hints.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    let hint_str = |name: &str| match hint(name) {
+        Some(Arg::Str(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let hint_num = |name: &str| match hint(name) {
+        Some(Arg::Byte(b)) => Some(u32::from(*b)),
+        Some(Arg::U32(v)) => Some(*v),
+        _ => None,
+    };
+    let urgency = match hint_num("urgency") {
+        // The hint is a `y`, but clients send it as a `u` too.
+        Some(v) if v <= u32::from(u8::MAX) => Urgency::from_byte(v as u8),
+        _ => Urgency::default(),
+    };
+    let critical = urgency == Urgency::Critical;
+    // `image-path` is the current name and `image_path` the one from before
+    // version 1.2 of the specification; clients still send both.
+    let icon = hint_str("image-path")
+        .or_else(|| hint_str("image_path"))
+        .filter(|p| !p.is_empty())
+        .or_else(|| s(2))
+        .unwrap_or("");
+    // A progress of more than 100 is not a bar, and the hint is signed on
+    // the wire: both are taken as "no progress" rather than clamped, because
+    // a card that shows a full bar for a nonsense value lies.
+    let value = hint_num("value")
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|v| *v <= 100);
     let mut pairs = Vec::new();
     for pair in actions.chunks(2) {
         if let [key, label] = pair {
@@ -186,7 +271,11 @@ pub fn note_from(args: &[Arg]) -> Option<Note> {
         app,
         body: clean(body),
         actions: pairs,
-        critical,
+        urgency,
+        category: clean(hint_str("category").unwrap_or("")),
+        desktop_entry: clean(hint_str("desktop-entry").unwrap_or("")),
+        icon: clean(icon),
+        value,
         // A critical notification stays until it is dealt with, as the
         // specification asks, unless the client said how long.
         timeout: if critical && timeout.is_none() {
@@ -223,10 +312,26 @@ pub fn closed_reason(answer: &str) -> u32 {
 /// reads. `reply=1` always: this server has to tell the client how the card
 /// went, buttons or not.
 pub fn render(note: &Note) -> String {
-    let severity = if note.critical { "crit" } else { "info" };
-    let mut s = format!("severity={severity}\ntitle={}\n", note.summary);
+    let severity = if note.critical() { "crit" } else { "info" };
+    let mut s = format!(
+        "severity={severity}\nurgency={}\ntitle={}\n",
+        note.urgency.as_str(),
+        note.summary
+    );
     if !note.app.is_empty() {
         s += &format!("app={}\n", note.app);
+    }
+    if !note.category.is_empty() {
+        s += &format!("category={}\n", note.category);
+    }
+    if !note.desktop_entry.is_empty() {
+        s += &format!("desktop-entry={}\n", note.desktop_entry);
+    }
+    if !note.icon.is_empty() {
+        s += &format!("icon={}\n", note.icon);
+    }
+    if let Some(v) = note.value {
+        s += &format!("value={v}\n");
     }
     if !note.body.is_empty() {
         s += &format!("body={}\n", note.body);
@@ -252,10 +357,12 @@ pub fn server_information() -> [Arg; 4] {
 }
 
 /// What `GetCapabilities` answers: buttons and a plain body. Not
-/// `body-markup` (the markup is dropped, see [`clean`]), not `icon-static`
-/// (the card has no icon slot), not `persistence` (the cards go when closed).
+/// `body-markup` (the markup is dropped, see [`clean`]), not `persistence`
+/// (the cards go when closed). `icon-static` because the bar draws the
+/// `app_icon`/`image-path` icon beside the card's text, and `body-images`
+/// not: `image-data`, raw pixels in the message, is not taken.
 pub fn capabilities() -> Arg {
-    Arg::StrArray(vec!["actions".into(), "body".into()])
+    Arg::StrArray(vec!["actions".into(), "body".into(), "icon-static".into()])
 }
 
 /// The introspection XML of the one object.
@@ -360,10 +467,10 @@ mod tests {
         assert_eq!(n.app, "Firefox");
         assert_eq!(n.summary, "Descarga completada");
         assert_eq!(n.timeout, None);
-        assert!(!n.critical);
+        assert!(!n.critical());
         let file = render(&n);
         assert!(
-            file.starts_with("severity=info\ntitle=Descarga completada\n"),
+            file.starts_with("severity=info\nurgency=normal\ntitle=Descarga completada\n"),
             "{file}"
         );
         assert!(file.contains("app=Firefox\n"));
@@ -387,7 +494,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             render(&n),
-            "severity=info\ntitle=Descarga completada\napp=Firefox\n\
+            "severity=info\nurgency=normal\ntitle=Descarga completada\napp=Firefox\n\
              body=informe.pdf (2,1 MiB)\ntimeout=8\nreply=1\n\
              action=a0\tAbrir\naction=a1\tAbrir carpeta\n"
         );
@@ -412,16 +519,107 @@ mod tests {
     fn critical_urgency_stays_until_closed_unless_the_client_says_otherwise() {
         let crit = vec![("urgency".to_string(), Arg::Byte(2))];
         let n = note_from(&notify_args("a", "s", "", &[], crit.clone(), -1)).unwrap();
-        assert!(n.critical);
+        assert!(n.critical());
         assert_eq!(n.timeout, Some(0));
         assert!(render(&n).starts_with("severity=crit\n"));
         let n = note_from(&notify_args("a", "s", "", &[], crit, 3000)).unwrap();
         assert_eq!(n.timeout, Some(3));
         let low = vec![("urgency".to_string(), Arg::Byte(0))];
-        assert!(
-            !note_from(&notify_args("a", "s", "", &[], low, -1))
+        assert!(!note_from(&notify_args("a", "s", "", &[], low, -1))
+            .unwrap()
+            .critical());
+    }
+
+    #[test]
+    fn the_hints_the_card_needs_reach_the_alert_file() {
+        let hints = vec![
+            ("urgency".to_string(), Arg::Byte(0)),
+            ("category".to_string(), Arg::Str("transfer.complete".into())),
+            ("desktop-entry".to_string(), Arg::Str("firefox".into())),
+            ("value".to_string(), Arg::U32(40)),
+        ];
+        let mut args = notify_args("Firefox", "Descarga", "", &[], hints, -1);
+        args[2] = Arg::Str("folder-download".into());
+        let n = note_from(&args).unwrap();
+        assert_eq!(n.urgency, Urgency::Low);
+        assert_eq!(n.category, "transfer.complete");
+        assert_eq!(n.desktop_entry, "firefox");
+        assert_eq!(n.icon, "folder-download");
+        assert_eq!(n.value, Some(40));
+        let file = render(&n);
+        assert!(file.contains("urgency=low\n"), "{file}");
+        assert!(file.contains("category=transfer.complete\n"), "{file}");
+        assert!(file.contains("desktop-entry=firefox\n"), "{file}");
+        assert!(file.contains("icon=folder-download\n"), "{file}");
+        assert!(file.contains("value=40\n"), "{file}");
+        // A low urgency is not a critical one: the severity line, which is
+        // all an older bar reads, stays `info`.
+        assert!(file.starts_with("severity=info\n"), "{file}");
+    }
+
+    #[test]
+    fn an_image_path_hint_stands_in_for_the_icon_argument() {
+        let hints = vec![(
+            "image-path".to_string(),
+            Arg::Str("/usr/share/pixmaps/x.png".into()),
+        )];
+        let mut args = notify_args("a", "s", "", &[], hints, -1);
+        args[2] = Arg::Str("ignored".into());
+        assert_eq!(note_from(&args).unwrap().icon, "/usr/share/pixmaps/x.png");
+        // The older spelling, for clients from before version 1.2.
+        let hints = vec![("image_path".to_string(), Arg::Str("/tmp/y.png".into()))];
+        let args = notify_args("a", "s", "", &[], hints, -1);
+        assert_eq!(note_from(&args).unwrap().icon, "/tmp/y.png");
+    }
+
+    #[test]
+    fn a_progress_that_is_not_a_percentage_is_no_progress_at_all() {
+        let v = |arg: Arg| {
+            note_from(&notify_args(
+                "a",
+                "s",
+                "",
+                &[],
+                vec![("value".to_string(), arg)],
+                -1,
+            ))
+            .unwrap()
+            .value
+        };
+        assert_eq!(v(Arg::U32(0)), Some(0));
+        assert_eq!(v(Arg::U32(100)), Some(100));
+        assert_eq!(v(Arg::U32(101)), None);
+        // `i` on the wire comes back as its bits: -1 is not 4294967295 % 101.
+        assert_eq!(v(Arg::U32(-1i32 as u32)), None);
+        assert_eq!(v(Arg::Str("40".into())), None);
+    }
+
+    #[test]
+    fn an_urgency_the_specification_does_not_name_is_the_default_one() {
+        let u = |arg: Arg| {
+            note_from(&notify_args(
+                "a",
+                "s",
+                "",
+                &[],
+                vec![("urgency".to_string(), arg)],
+                -1,
+            ))
+            .unwrap()
+            .urgency
+        };
+        assert_eq!(u(Arg::Byte(0)), Urgency::Low);
+        assert_eq!(u(Arg::Byte(1)), Urgency::Normal);
+        assert_eq!(u(Arg::U32(2)), Urgency::Critical);
+        assert_eq!(u(Arg::Byte(7)), Urgency::Normal);
+        assert_eq!(u(Arg::Str("critical".into())), Urgency::Normal);
+        // No hint at all is `normal`, which is what the specification says a
+        // client that sends none means.
+        assert_eq!(
+            note_from(&notify_args("a", "s", "", &[], vec![], -1))
                 .unwrap()
-                .critical
+                .urgency,
+            Urgency::Normal
         );
     }
 

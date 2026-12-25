@@ -2,12 +2,9 @@
 
 **Español** · English: pendiente
 
-> **Estado**: el motor, la pila de tarjetas que lo consulta, el historial y
-> `avisosctl` ya están en el árbol. Lo que falta es la cuarta tanda: que el
-> transporte traiga la urgencia de verdad, la categoría, el `desktop-entry`,
-> el icono y el progreso. Hasta entonces la urgencia sale de la severidad de
-> la alerta (`info`→`low`, `warn`→`normal`, `crit`→`critical`) y `icons`,
-> `icon-path` y `progress-color` se leen pero no pintan nada.
+> **Estado**: completo. El motor, la pila de tarjetas que lo consulta, el
+> historial, `avisosctl` y el transporte (la urgencia de verdad, la
+> categoría, el `desktop-entry`, el icono y el progreso) están en el árbol.
 
 AVISOS es el notificador del escritorio de Eclipse: lo que sale cuando un
 programa llama a `org.freedesktop.Notifications.Notify` (es decir
@@ -158,6 +155,50 @@ y `\n` un salto de línea. De serie es `%s\n%b`.
 - **Las expresiones regulares son las de `regex-lite`** y no ERE de POSIX: lo
   mismo para todo lo que hace un criterio (clases, anclas, alternativas,
   repeticiones), sin referencias hacia atrás ni *look-around*.
+
+## Lo que trae el transporte
+
+`eclipse-notifyd` (el dueño de `org.freedesktop.Notifications`) escribe un
+fichero `clave=valor` en el spool `/run/hunter/notify` y la barra lo lee. Las
+claves que llevan lo que los criterios y el dibujo necesitan:
+
+| clave | de dónde sale | para qué |
+|---|---|---|
+| `urgency=low\|normal\|critical` | la pista `urgency` | el reloj de la tarjeta y el criterio `urgency=` |
+| `category=` | la pista `category` | el criterio `category=` |
+| `desktop-entry=` | la pista `desktop-entry` | el criterio, y encontrar el icono |
+| `icon=` | el argumento `app_icon`, o la pista `image-path` (y `image_path`) | el icono que se pinta |
+| `value=` | la pista `value`, 0..=100 | la barra de progreso |
+
+`severity=` se sigue escribiendo (es la escala de hunter y es lo que pinta la
+tarjeta), así que **una barra vieja que no sepa de `urgency=` sigue
+coloreando bien**. Un productor que no mande urgencia —hunter y todo lo que
+escriba por `hunterctl notify`— la saca de la severidad, como antes
+(`info`→`low`, `warn`→`normal`, `crit`→`critical`).
+
+### El icono
+
+Con `icons=1` (de serie) la tarjeta busca un PNG probando tres nombres, del
+más cercano al más lejano: el que mandó el programa (`icon=`), el de su
+fichero `.desktop` (`desktop-entry=`) y el nombre del propio programa
+(`app=`) —la misma escalera que sube un botón de la barra de tareas, y la
+razón de que un programa que no manda icono tenga uno igual—. Si hay
+`icon-path`, sus directorios se miran antes que el tema, buscando
+`NOMBRE.png` tal cual y en minúsculas. Se escala a `max-icon-size` (48 de
+serie) y se coloca donde diga `icon-location`.
+
+**No se decodifican SVG ni `image-data`** (los píxeles crudos dentro del
+mensaje): sólo PNG, que es lo que `tools/lunarbar/src/icons.rs` sabe leer sin
+enlazar librsvg ni gdk-pixbuf. Por eso `GetCapabilities` anuncia
+`icon-static` y no `body-images`. `icon-border-radius` se lee y no se usa:
+redondear un PNG pide una máscara y no parecía pagar lo que cuesta.
+
+### El progreso
+
+`value=` se pinta como una banda desde el borde izquierdo hasta su
+porcentaje. Sin `progress-color`, es el color de la severidad al 25 %, para
+que el texto se siga leyendo encima; con color puesto, `over` lo mezcla con
+el fondo (es lo que hace mako) y `source` lo pinta opaco.
 
 ## `avisosctl`
 

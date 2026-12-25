@@ -26,10 +26,13 @@
 //! glyph grid and the two buttons the bar draws itself.
 
 use super::*;
-use lunarbar::avisos::{self, alerta, ctl, format as avfmt, place, Act, Style};
+use lunarbar::avisos::{self, alerta, ctl, format as avfmt, place, Act, IconLocation, Style};
 use lunarbar::hunter_notify::{self as notify, Alert, Severity};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
+use std::rc::Rc;
+use tiny_skia::Pixmap;
 
 /// Udata marker for the notification surface and its buffers.
 #[derive(Clone, Copy)]
@@ -48,6 +51,8 @@ const LINE: i32 = GLYPH_H + 4;
 const BTN_H: i32 = 24;
 const MORE_H: i32 = 24;
 const CLOSE: i32 = 20;
+/// The gap between a card's icon and its text.
+const ICON_GAP: i32 = 8;
 
 /// Where a card came from, which is what its buttons have to answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +174,12 @@ pub(super) struct Toasts {
     dirty: bool,
     /// History entries the user has not looked at yet, for the bar's chip.
     pub(super) unseen: usize,
+    /// The icons the cards draw, decoded and scaled once. Its own cache and
+    /// not the taskbar's: the bar's belongs to the event loop's own
+    /// `IconCache` in `main.rs`, this file only has `&self` at the point the
+    /// plan is made, and a stack of cards asks for a handful of names where
+    /// the taskbar asks for one per window.
+    icons: RefCell<IconCache>,
 }
 
 /// The color of a severity: the stripe, the shield and the first button.
@@ -241,6 +252,11 @@ pub(super) struct Card {
     /// How many notifications its group holds, 1 when it is alone.
     group: usize,
     life: Option<Duration>,
+    /// The sender's icon, already scaled to `max-icon-size`; `None` when the
+    /// style says `icons=0` or no PNG was found for any of its names.
+    icon: Option<Rc<Pixmap>>,
+    /// A transfer's progress, 0..=100, drawn as a bar across the card.
+    progress: Option<u8>,
 }
 
 /// The whole stack for one repaint.
@@ -279,10 +295,32 @@ fn body_lines(style: &Style, buttons: bool) -> usize {
     (((style.height - fixed) / LINE).max(1)) as usize
 }
 
+/// What the icon takes out of the card: its width plus the gap when it sits
+/// beside the text, its height plus the gap when it sits over or under it.
+/// `(0, 0)` when there is no icon.
+fn icon_box(c: &Card) -> (i32, i32) {
+    let Some(pm) = c.icon.as_ref() else {
+        return (0, 0);
+    };
+    match c.style.icon_location {
+        IconLocation::Left | IconLocation::Right => (pm.width() as i32 + ICON_GAP, 0),
+        IconLocation::Top | IconLocation::Bottom => (0, pm.height() as i32 + ICON_GAP),
+    }
+}
+
+/// The width the card's text has: its own, less its padding and less
+/// whatever an icon beside it took.
+fn inner_w(c: &Card) -> i32 {
+    (c.style.width - c.style.padding.horizontal() - icon_box(c).0).max(1)
+}
+
 /// The lines of a card's body, cut to what fits.
 fn body_of(c: &Card) -> Vec<String> {
-    let inner = c.style.width - c.style.padding.horizontal();
-    wrap(&c.body, inner, body_lines(&c.style, !c.actions.is_empty()))
+    wrap(
+        &c.body,
+        inner_w(c),
+        body_lines(&c.style, !c.actions.is_empty()),
+    )
 }
 
 fn card_h(c: &Card) -> i32 {
@@ -291,7 +329,18 @@ fn card_h(c: &Card) -> i32 {
     // A program's notification says whose it is on a line of its own.
     let app = i32::from(!c.app.is_empty()) * LINE;
     let btns = if c.actions.is_empty() { 0 } else { 8 + BTN_H };
-    st.padding.top + app + LINE + body * LINE + btns + st.padding.bottom - 4
+    let text = st.padding.top + app + LINE + body * LINE + btns + st.padding.bottom - 4;
+    // An icon over or under the text adds its own band; one beside it only
+    // makes the card taller when the text is shorter than the icon.
+    let beside = matches!(
+        st.icon_location,
+        IconLocation::Left | IconLocation::Right
+    );
+    let icon = match (beside, c.icon.as_ref()) {
+        (true, Some(pm)) => st.padding.vertical() + pm.height() as i32,
+        _ => 0,
+    };
+    (text + icon_box(c).1).max(icon)
 }
 
 /// The gap between two cards: the bottom margin of one and the top margin of
@@ -392,28 +441,73 @@ fn draw(cv: &mut Canvas, origin: (i32, i32), plan: &Plan, hover: Option<Hit>) ->
             bg,
             bga,
         );
+        // A transfer's progress, filled from the left edge across the card.
+        // `progress-color` without a colour is the severity's, faint enough
+        // to read the text through; `source` paints it opaque, which is what
+        // mako's two operators come to here.
+        if let Some(v) = card.progress {
+            let (pc, pa) = match st.progress {
+                Some(c) => (c.as_rgb(), c.alpha()),
+                None => (col, 0.25),
+            };
+            let pa = match st.progress_mode {
+                avisos::ProgressMode::Source => 1.0,
+                avisos::ProgressMode::Over => pa,
+            };
+            let full = w - 2 * b;
+            let pw = (i64::from(full) * i64::from(v) / 100) as i32;
+            if pw > 0 {
+                plate_a(cv, x0 + b, y + b, pw, h - 2 * b, (radius - b).max(0), pc, pa);
+            }
+        }
         // The severity as a stripe down the left edge.
         cv.round_rect(x0 + b, y + 8, 3, h - 16, 1, col);
+        // The sender's icon, where `icon-location` puts it. Beside the text
+        // it is centred on the card; on the right that is under the close
+        // cross, so it starts below it.
+        let (slot_w, slot_h) = icon_box(card);
+        if let Some(pm) = card.icon.as_ref() {
+            let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+            let ix = match st.icon_location {
+                IconLocation::Left => x0 + pad.left,
+                IconLocation::Right => x0 + w - pad.right - pw,
+                IconLocation::Top | IconLocation::Bottom => x0 + (w - pw) / 2,
+            };
+            let iy = match st.icon_location {
+                IconLocation::Top => y + pad.top,
+                IconLocation::Bottom => y + h - pad.bottom - ph,
+                loc => {
+                    let top = y + pad.top + i32::from(loc == IconLocation::Right) * CLOSE;
+                    let room = (y + h - pad.bottom - ph - top).max(0);
+                    top + room / 2
+                }
+            };
+            cv.pixmap(ix, iy, pm);
+        }
 
-        let ty = y + pad.top;
+        // The text block: pushed right by an icon on the left, down by one
+        // over it.
+        let tx = x0 + pad.left + i32::from(st.icon_location == IconLocation::Left) * slot_w;
+        let text_w = inner_w(card);
+        let ty = y + pad.top + slot_h * i32::from(st.icon_location == IconLocation::Top);
         let title = card.title.clone();
-        let room = w - pad.horizontal() - 22 - CLOSE - 6;
+        let room = text_w - 22 - CLOSE - 6;
         // A program's card: who sent it on the first line, beside a mark in
         // the severity's colour, and the title under it at full width. The
         // shield is hunter's, and a download is not a security event.
         let title_y = if card.app.is_empty() {
-            cv.shield_icon(x0 + pad.left, ty, 14, col, true);
+            cv.shield_icon(tx, ty, 14, col, true);
             let title = wrap(&title, room, 1).pop().unwrap_or_default();
-            cv.text_bold(&title, x0 + pad.left + 22, ty, title_col);
+            cv.text_bold(&title, tx + 22, ty, title_col);
             ty
         } else {
-            cv.round_rect(x0 + pad.left + 3, ty + (GLYPH_H - 8) / 2, 8, 8, 1, col);
+            cv.round_rect(tx + 3, ty + (GLYPH_H - 8) / 2, 8, 8, 1, col);
             let who = wrap(&card.app.to_uppercase(), room, 1)
                 .pop()
                 .unwrap_or_default();
-            cv.text(&who, x0 + pad.left + 22, ty, pal().muted);
-            let title = wrap(&title, w - pad.horizontal(), 1).pop().unwrap_or_default();
-            cv.text_bold(&title, x0 + pad.left, ty + LINE, title_col);
+            cv.text(&who, tx + 22, ty, pal().muted);
+            let title = wrap(&title, text_w, 1).pop().unwrap_or_default();
+            cv.text_bold(&title, tx, ty + LINE, title_col);
             ty + LINE
         };
         // The close cross.
@@ -431,7 +525,7 @@ fn draw(cv: &mut Canvas, origin: (i32, i32), plan: &Plan, hover: Option<Hit>) ->
 
         let mut ly = title_y + LINE;
         for line in body_of(card) {
-            cv.text(&line, x0 + pad.left, ly, body_col);
+            cv.text(&line, tx, ly, body_col);
             ly += LINE;
         }
 
@@ -439,7 +533,8 @@ fn draw(cv: &mut Canvas, origin: (i32, i32), plan: &Plan, hover: Option<Hit>) ->
         // answer) filled in the severity's color.
         if !card.actions.is_empty() {
             let by = ly + 8 - 4;
-            let mut bx = x0 + w - pad.right;
+            let mut bx = x0 + w - pad.right
+                - i32::from(st.icon_location == IconLocation::Right) * slot_w;
             for (j, label) in card.actions.iter().rev() {
                 let label = wrap(label, 120, 1).pop().unwrap_or_default();
                 let bw = Canvas::text_width(&label) + 20;
@@ -602,6 +697,8 @@ impl Toasts {
             cards.push(Card {
                 idx: item.index,
                 group: item.group_len,
+                icon: self.icon_of(&toast.alert, &item.style),
+                progress: toast.alert.progress,
                 severity: toast.alert.severity,
                 app: toast.alert.app.clone(),
                 title,
@@ -620,6 +717,49 @@ impl Toasts {
             placeholder: laid.placeholder,
             base: self.cfg.base_style(),
         }
+    }
+
+    /// The icon a card draws, scaled to `max-icon-size`, or `None` when the
+    /// style says `icons=0` or nothing on disk answers to any of its names.
+    ///
+    /// Three names are tried, nearest first: the one the sender gave (the
+    /// `app_icon` argument or the `image-path` hint), the basename of its
+    /// `.desktop` file (`desktop-entry`), and the program's own name — which
+    /// is the same ladder a taskbar button climbs, and the reason a client
+    /// that sends no icon at all still gets one.
+    ///
+    /// `icon-path` is looked in before the icon theme, as mako does: a
+    /// directory there holds `NAME.png`.
+    fn icon_of(&self, a: &Alert, style: &Style) -> Option<Rc<Pixmap>> {
+        if !style.icons {
+            return None;
+        }
+        let size = style.max_icon_size.clamp(1, 256) as u32;
+        let mut cache = self.icons.borrow_mut();
+        let names = [
+            a.icon.as_str(),
+            a.desktop_entry.as_str(),
+            a.app.as_str(),
+        ];
+        for name in names.into_iter().filter(|n| !n.is_empty()) {
+            // A program's name is a title (`Firefox`) and a file's is not,
+            // so both spellings are tried; the theme lookup lowercases on
+            // its own.
+            let lower = name.to_lowercase();
+            for dir in style.icon_path.split(':').filter(|d| !d.is_empty()) {
+                let dir = dir.trim_end_matches('/');
+                for spelling in [name, lower.as_str()] {
+                    let path = format!("{dir}/{spelling}.png");
+                    if let Some(pm) = cache.get(&path, size) {
+                        return Some(pm);
+                    }
+                }
+            }
+            if let Some(pm) = cache.get(name, size) {
+                return Some(pm);
+            }
+        }
+        None
     }
 
     /// Write `a` into the notification history, for `lunarnotes` and the
@@ -2071,6 +2211,98 @@ mod tests {
         }
         .apply(&mut t.modes);
         assert_eq!(t.plan().cards.len(), 1);
+    }
+
+    /// A square PNG of `size` pixels in `dir`, named `name.png`: what the
+    /// icon lookup finds through `icon-path`.
+    fn icon_file(dir: &Path, name: &str, size: u32) -> () {
+        let mut pm = Pixmap::new(size, size).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(0x40, 0x80, 0xc0, 0xff));
+        std::fs::write(dir.join(format!("{name}.png")), pm.encode_png().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_senders_icon_is_found_by_any_of_its_three_names() {
+        let dir = scratch("iconos");
+        icon_file(&dir, "firefox", 32);
+        let cfg = format!("icon-path={}\nmax-icon-size=32\n", dir.display());
+        // The name the sender gave, its .desktop file's, and its own: the
+        // three rungs of the ladder, one card each.
+        let names = [("firefox", "", ""), ("", "firefox", ""), ("", "", "Firefox")];
+        for (icon, entry, app) in names {
+            let a = Alert {
+                icon: icon.into(),
+                desktop_entry: entry.into(),
+                app: app.into(),
+                ..alert(Severity::Info, "b", 0)
+            };
+            let plan = stack(&[spool("1", a)], &cfg).plan();
+            let card = &plan.cards[0];
+            assert!(card.icon.is_some(), "{icon}/{entry}/{app}");
+            assert_eq!(icon_box(card), (32 + ICON_GAP, 0));
+            // The text gives the icon its room and keeps the rest.
+            assert_eq!(
+                inner_w(card),
+                card.style.width - card.style.padding.horizontal() - 32 - ICON_GAP
+            );
+        }
+        // A name nothing on disk answers to leaves the card as it was, and
+        // so does `icons=0` with an icon that is right there.
+        let a = Alert {
+            icon: "no-such-icon".into(),
+            ..alert(Severity::Info, "b", 0)
+        };
+        assert!(stack(&[spool("1", a)], &cfg).plan().cards[0].icon.is_none());
+        let a = Alert {
+            icon: "firefox".into(),
+            ..alert(Severity::Info, "b", 0)
+        };
+        let off = format!("{cfg}icons=0\n");
+        assert!(stack(&[spool("1", a)], &off).plan().cards[0].icon.is_none());
+    }
+
+    #[test]
+    fn an_icon_over_the_text_makes_the_card_taller_and_one_beside_it_does_not() {
+        let dir = scratch("iconos-sitio");
+        icon_file(&dir, "firefox", 24);
+        let at = |loc: &str| {
+            let cfg = format!(
+                "icon-path={}\nmax-icon-size=24\nicon-location={loc}\n",
+                dir.display()
+            );
+            let a = Alert {
+                icon: "firefox".into(),
+                ..alert(Severity::Info, "b", 0)
+            };
+            let plan = stack(&[spool("1", a)], &cfg).plan();
+            let card = &plan.cards[0];
+            (card_h(card), inner_w(card))
+        };
+        let bare = {
+            let plan = stack(&[spool("1", alert(Severity::Info, "b", 0))], "").plan();
+            let card = &plan.cards[0];
+            (card_h(card), inner_w(card))
+        };
+        // Beside the text: the same height, less width.
+        assert_eq!(at("left").0, bare.0);
+        assert_eq!(at("left").1, bare.1 - 24 - ICON_GAP);
+        assert_eq!(at("right"), at("left"));
+        // Over or under it: the full width, and a band of its own.
+        assert_eq!(at("top").1, bare.1);
+        assert_eq!(at("top").0, bare.0 + 24 + ICON_GAP);
+        assert_eq!(at("bottom"), at("top"));
+    }
+
+    #[test]
+    fn a_progress_reaches_the_card_and_nothing_else_draws_one() {
+        let a = Alert {
+            progress: Some(40),
+            ..alert(Severity::Info, "b", 0)
+        };
+        let plan = stack(&[spool("1", a)], "").plan();
+        assert_eq!(plan.cards[0].progress, Some(40));
+        let plan = stack(&[spool("1", alert(Severity::Info, "b", 0))], "").plan();
+        assert_eq!(plan.cards[0].progress, None);
     }
 
     #[test]

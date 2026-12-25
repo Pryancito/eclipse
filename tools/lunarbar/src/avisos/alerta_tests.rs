@@ -41,6 +41,7 @@ fn an_alert_becomes_the_notification_a_criteria_matches_on() {
         ],
         timeout: Some(30),
         reply: true,
+        ..Alert::default()
     };
     let n = notification(7, &a, 1_700_000_000_000);
     assert_eq!(n.id, 7);

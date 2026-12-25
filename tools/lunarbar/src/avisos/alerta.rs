@@ -7,8 +7,10 @@
 //! talks about. This module is the one place that turns one into the other,
 //! so neither side has to know about the other.
 //!
-//! Until the transport carries it (the fourth batch), the urgency comes from
-//! the alert's severity, which maps one to one by how long each stays up:
+//! The urgency is the sender's own when it sent one (`eclipse-notifyd` writes
+//! the `urgency` hint into the alert file); hunter's own alerts and every
+//! older producer send none, and for them it comes from the severity, which
+//! maps one to one by how long each stays up:
 //!
 //! | severity | urgency | on screen |
 //! |---|---|---|
@@ -19,6 +21,11 @@
 use crate::hunter_notify::{Alert, Severity};
 
 use super::{Button, Notification, Urgency};
+
+/// The urgency of an alert: the one it carries, or its severity's.
+pub fn urgency(a: &Alert) -> Urgency {
+    a.urgency.unwrap_or_else(|| urgency_of(a.severity))
+}
 
 /// The urgency of an alert's severity.
 pub fn urgency_of(s: Severity) -> Urgency {
@@ -45,12 +52,12 @@ pub fn notification(id: u32, a: &Alert, when_ms: u64) -> Notification {
     Notification {
         id,
         app_name: a.app.clone(),
-        app_icon: String::new(),
+        app_icon: a.icon.clone(),
         summary: a.title.clone(),
         body: a.body.clone(),
-        category: String::new(),
-        desktop_entry: String::new(),
-        urgency: urgency_of(a.severity),
+        category: a.category.clone(),
+        desktop_entry: a.desktop_entry.clone(),
+        urgency: urgency(a),
         actions: a
             .actions
             .iter()
@@ -59,7 +66,7 @@ pub fn notification(id: u32, a: &Alert, when_ms: u64) -> Notification {
                 label: act.label.clone(),
             })
             .collect(),
-        progress: None,
+        progress: a.progress,
         // The alert speaks in seconds and the engine in milliseconds; the
         // alert's `0` ("until it is closed") stays a zero either way.
         timeout_ms: a.timeout.map(|s| s.saturating_mul(1_000)),
