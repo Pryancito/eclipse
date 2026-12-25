@@ -930,6 +930,10 @@ mod tests {
     struct Mem {
         tables: BTreeMap<PhysAddr, [u64; 512]>,
         next: PhysAddr,
+        /// Writes asked for, to tell «wrote a zero over a zero» from
+        /// «wrote nothing»: every write of an entry costs a flush when the
+        /// unit's walks do not snoop, so the two are not the same thing.
+        writes: usize,
     }
 
     impl TableMem for Mem {
@@ -942,8 +946,391 @@ mod tests {
             self.tables[&table][index]
         }
         fn write(&mut self, table: PhysAddr, index: usize, value: u64) {
+            self.writes += 1;
             self.tables.get_mut(&table).unwrap()[index] = value;
         }
+    }
+
+    /// Every number below is written out, never taken from the constant
+    /// it measures: a test that reads its own constant moves with the
+    /// mutant and measures nothing.
+    #[test]
+    fn the_register_offsets_are_where_the_spec_puts_them() {
+        assert_eq!(reg::CAP, 0x08);
+        assert_eq!(reg::ECAP, 0x10);
+        assert_eq!(reg::GCMD, 0x18);
+        assert_eq!(reg::GSTS, 0x1c);
+        assert_eq!(reg::RTADDR, 0x20);
+        assert_eq!(reg::CCMD, 0x28);
+        assert_eq!(reg::FSTS, 0x34);
+        assert_eq!(reg::FECTL, 0x38);
+        assert_eq!(reg::IQH, 0x80);
+        assert_eq!(reg::IQT, 0x88);
+        assert_eq!(reg::IQA, 0x90);
+        assert_eq!(reg::ICS, 0x9c);
+        assert_eq!(reg::IRTA, 0xb8);
+    }
+
+    /// The command bits, and the invalidations written as registers: a
+    /// drain bit lost here is a device still reading a page the kernel has
+    /// already given back.
+    #[test]
+    fn the_command_and_invalidation_words_are_what_the_spec_says() {
+        assert_eq!(gcmd::TE, 0x8000_0000);
+        assert_eq!(gcmd::SRTP, 0x4000_0000);
+        assert_eq!(gcmd::WBF, 0x0800_0000);
+        assert_eq!(gcmd::QIE, 0x0400_0000);
+        assert_eq!(gcmd::IRE, 0x0200_0000);
+        assert_eq!(gcmd::SIRTP, 0x0100_0000);
+        assert_eq!(gcmd::CFI, 0x0080_0000);
+        assert_eq!(CCMD_GLOBAL, 0xa000_0000_0000_0000);
+        assert_eq!(ccmd_domain(7), 0xc000_0000_0000_0007);
+        // Bits 49 and 48 are the read and write drains.
+        assert_eq!(IOTLB_GLOBAL, 0x9003_0000_0000_0000);
+        assert_eq!(iotlb_domain(5), 0xa003_0005_0000_0000);
+        // One 4 KiB page of 256 descriptors, each 16 bytes.
+        assert_eq!(qi::ENTRIES, 256);
+        assert_eq!(qi::queue_register(0x1_2345_6abc), 0x1_2345_6000);
+        assert_eq!(ir::ENTRIES, 256);
+        assert_eq!(SL_READ, 1);
+        assert_eq!(SL_WRITE, 2);
+        assert_eq!(TT_TRANSLATE, 0);
+        assert_eq!(TT_PASS_THROUGH, 2);
+    }
+
+    /// Clear-on-write interrupt filtering is a state, not a one-shot
+    /// command: a GCMD write that drops it turns compatibility-format
+    /// interrupts back on behind the kernel's back.
+    #[test]
+    fn a_gcmd_write_carries_the_interrupt_filtering_state_too() {
+        let gsts = gcmd::CFI | gcmd::IRE;
+        assert_eq!(
+            gcmd_value(gsts, gcmd::SIRTP, true),
+            gcmd::CFI | gcmd::IRE | gcmd::SIRTP
+        );
+        // And a one-shot bit that was reported in GSTS is not carried.
+        assert_eq!(
+            gcmd_value(gcmd::SRTP | gcmd::TE, gcmd::WBF, true),
+            gcmd::TE | gcmd::WBF
+        );
+    }
+
+    /// Each capability field from its own bits, with the neighbour bit
+    /// clear: a field read one bit over looks right until the neighbour is
+    /// set.
+    #[test]
+    fn each_capability_field_is_read_from_its_own_bits() {
+        // RWBF bit 4 set, bit 5 clear; caching mode bit 7 set, bit 6 clear;
+        // SAGAW's top bit (12) set; FRO's top bit (33) set.
+        let c = Caps {
+            cap: 1 << 4 | 1 << 7 | 1 << 12 | 1 << 33,
+            ecap: 0,
+        };
+        assert!(c.rwbf(), "the write buffer has to be flushed");
+        assert!(c.caching_mode(), "a non-present entry may be cached");
+        assert_eq!(c.sagaw(), 0b10000, "SAGAW is 5 bits wide");
+        assert_eq!(c.fault_offset(), 0x2000, "FRO is 10 bits wide");
+        let none = Caps { cap: 0, ecap: 0 };
+        assert!(!none.rwbf() && !none.caching_mode());
+        // The neighbours, so neither is read one bit over.
+        let neighbours = Caps {
+            cap: 1 << 5 | 1 << 6,
+            ecap: 0,
+        };
+        assert!(!neighbours.rwbf() && !neighbours.caching_mode());
+    }
+
+    /// A root entry names a 4 KiB-aligned table, and the address width
+    /// field of a context entry is three bits wide.
+    #[test]
+    fn the_entries_hold_only_the_bits_that_are_theirs() {
+        assert_eq!(root_entry(0x1234_5abc), 0x1234_5001);
+        assert_eq!(context_entry(TT_TRANSLATE, 0, 4, 1)[1] & 7, 4);
+        assert_eq!(
+            context_entry(TT_TRANSLATE, 0x6789_0abc, 2, 3)[0],
+            0x6789_0001
+        );
+    }
+
+    /// The DMAR's own flags byte: bit 0 is «interrupt remapping is
+    /// supported», and the whole of interrupt remapping hangs off it.
+    #[test]
+    fn the_dmar_flags_come_from_the_byte_after_the_address_width() {
+        let d = parse_dmar(&sample()).unwrap();
+        assert_eq!(d.flags, 1);
+    }
+
+    /// A structure too short for the fields this code reads out of it is
+    /// passed over, not read: reading past it gives `None` for the whole
+    /// table, which loses the units that were fine.
+    #[test]
+    fn a_structure_too_short_for_its_own_fields_is_passed_over() {
+        for (kind, short, full) in [(0u8, 12u8, 16u8), (1, 20, 24)] {
+            let mut t = alloc::vec![0u8; 48];
+            t[..4].copy_from_slice(b"DMAR");
+            // A good include-all unit first, so there is something to lose.
+            let mut all = alloc::vec![0u8, 0, 16, 0, 1, 0, 0, 0];
+            all.extend_from_slice(&0xfed9_1000u64.to_le_bytes());
+            t.extend_from_slice(&all);
+            let mut s = alloc::vec![0u8; short as usize];
+            s[0] = kind;
+            s[2] = short;
+            t.extend_from_slice(&s);
+            let len = t.len() as u32;
+            t[4..8].copy_from_slice(&len.to_le_bytes());
+            seal(&mut t);
+            let d = parse_dmar(&t).expect("the short structure lost the table");
+            assert_eq!(d.units.len(), 1, "kind {kind}");
+            assert_eq!(d.rmrrs.len(), 0, "kind {kind}");
+            assert!(short < full);
+        }
+    }
+
+    /// A scope list walks by each scope's own length, and a scope shorter
+    /// than its own header ends the list instead of being read.
+    #[test]
+    fn a_scope_list_walks_by_each_scopes_own_length() {
+        // A ten-byte endpoint (path 1c.0, 00.0) then an eight-byte one
+        // (path 02.0): walking by a fixed six would read the second from
+        // inside the first.
+        let parsed = scopes(&[1, 10, 0, 0, 0, 0, 0x1c, 0, 0, 0, 1, 8, 0, 0, 0, 0, 2, 0]);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].path, alloc::vec![(0x1c, 0), (0, 0)]);
+        assert_eq!(parsed[1].path, alloc::vec![(2, 0)]);
+        // A length below the six-byte header ends the list, and is not
+        // read as a scope with a path of negative length.
+        let parsed = scopes(&[1, 8, 0, 0, 0, 0, 2, 0, 1, 4, 0, 0, 0, 0]);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].path, alloc::vec![(2, 0)]);
+    }
+
+    /// A bridge on the way that answers a bus number not above the one it
+    /// hangs off has not been numbered: the walk stops, instead of
+    /// claiming a function that belongs to somebody else.
+    #[test]
+    fn a_bridge_that_does_not_move_the_bus_number_stops_the_walk() {
+        // 00:1c.0 numbers bus 2; 02:00.0 answers bus 2 again.
+        let cfg = |bus: u8, dev: u8, _f: u8, off: u16| match (bus, dev, off) {
+            (0, 0x1c, SECONDARY_BUS) => 2,
+            (2, 0, SECONDARY_BUS) => 2,
+            _ => 0,
+        };
+        let through_both = Scope {
+            kind: ScopeKind::Endpoint,
+            start_bus: 0,
+            path: alloc::vec![(0x1c, 0), (0, 0), (3, 0)],
+        };
+        assert_eq!(through_both.resolve(cfg), None, "bus 2 does not move on");
+        // And a bridge that answers zero, below a bus that is not zero.
+        let unnumbered = |bus: u8, dev: u8, _f: u8, off: u16| match (bus, dev, off) {
+            (0, 0x1c, SECONDARY_BUS) => 2,
+            _ => 0,
+        };
+        assert_eq!(
+            through_both.resolve(unnumbered),
+            None,
+            "bus 0 is not behind 2"
+        );
+    }
+
+    /// A bridge scope covers the last of its buses too, and a bridge whose
+    /// numbers are unset or back to front covers nothing.
+    #[test]
+    fn a_bridge_scope_covers_its_last_bus_and_no_broken_range() {
+        let br = Scope {
+            kind: ScopeKind::Bridge,
+            start_bus: 0,
+            path: alloc::vec![(0x1c, 0)],
+        };
+        let cfg = |_b: u8, dev: u8, _f: u8, off: u16| match (dev, off) {
+            (0x1c, SECONDARY_BUS) => 2,
+            (0x1c, SUBORDINATE_BUS) => 4,
+            _ => 0,
+        };
+        assert!(br.covers(4, 0, 0, cfg), "the subordinate bus is covered");
+        // Nothing numbered at all: not a range of one, nothing.
+        assert_eq!(br.resolve(no_bridges), None);
+        // Subordinate below secondary: not a range.
+        let back_to_front = |_b: u8, dev: u8, _f: u8, off: u16| match (dev, off) {
+            (0x1c, SECONDARY_BUS) => 4,
+            (0x1c, SUBORDINATE_BUS) => 2,
+            _ => 0,
+        };
+        assert_eq!(br.resolve(back_to_front), None);
+    }
+
+    /// A unit that names the function wins over the segment's include-all
+    /// unit, even when the include-all unit names it too and comes first:
+    /// «include all» means every function no other unit lists.
+    #[test]
+    fn a_unit_that_names_the_function_wins_over_the_include_all_one() {
+        let gpu = Scope {
+            kind: ScopeKind::Endpoint,
+            start_bus: 0,
+            path: alloc::vec![(2, 0)],
+        };
+        let d = Dmar {
+            units: alloc::vec![
+                Drhd {
+                    segment: 0,
+                    base: 0xfed9_1000,
+                    include_all: true,
+                    scopes: alloc::vec![gpu.clone()],
+                },
+                Drhd {
+                    segment: 0,
+                    base: 0xfed9_0000,
+                    include_all: false,
+                    scopes: alloc::vec![gpu],
+                },
+            ],
+            ..Dmar::default()
+        };
+        assert_eq!(d.unit_for(0, 0, 2, 0, no_bridges), Some(1));
+        assert_eq!(d.unit_for(0, 0, 0x14, 0, no_bridges), Some(0));
+    }
+
+    /// A reserved region is whole pages around what the table says, and a
+    /// region whose limit is below its base is not a region: rounding it
+    /// out would hand the device a page it was never promised, and the
+    /// length would wrap.
+    #[test]
+    fn a_reserved_region_is_whole_pages_and_never_back_to_front() {
+        let xhci = Scope {
+            kind: ScopeKind::Endpoint,
+            start_bus: 0,
+            path: alloc::vec![(0x14, 0)],
+        };
+        let d = Dmar {
+            rmrrs: alloc::vec![
+                // Neither end on a page boundary: 0x7c000abc..=0x7c011234
+                // is pages 0x7c000000..0x7c012000, 0x12000 bytes.
+                Rmrr {
+                    segment: 0,
+                    base: 0x7c00_0abc,
+                    limit: 0x7c01_1234,
+                    scopes: alloc::vec![xhci.clone()],
+                },
+                Rmrr {
+                    segment: 0,
+                    base: 0x8000_0000,
+                    limit: 0x7fff_ffff,
+                    scopes: alloc::vec![xhci],
+                },
+            ],
+            ..Dmar::default()
+        };
+        assert_eq!(
+            d.reserved_for(0, 0, 0x14, 0, no_bridges),
+            [(0x7c00_0000, 0x1_2000)]
+        );
+        // And a region of another segment is not this function's, however
+        // its scopes read: a bus number means nothing across segments.
+        assert!(d.reserved_for(1, 0, 0x14, 0, no_bridges).is_empty());
+    }
+
+    /// A structure that declares no length at all does not advance the
+    /// walk: without the guard the parse never returns, which is the one
+    /// fault a table from firmware can inflict on boot that no later check
+    /// can undo.
+    #[test]
+    fn a_structure_with_no_length_ends_the_walk_instead_of_spinning() {
+        let mut t = alloc::vec![0u8; 48];
+        t[..4].copy_from_slice(b"DMAR");
+        let mut all = alloc::vec![0u8, 0, 16, 0, 1, 0, 0, 0];
+        all.extend_from_slice(&0xfed9_1000u64.to_le_bytes());
+        t.extend_from_slice(&all);
+        // Type 2 (ATSR), length 0.
+        t.extend_from_slice(&[2, 0, 0, 0]);
+        let len = t.len() as u32;
+        t[4..8].copy_from_slice(&len.to_le_bytes());
+        seal(&mut t);
+        let d = parse_dmar(&t).unwrap();
+        assert_eq!(d.units.len(), 1);
+    }
+
+    /// Two addresses that differ only in bit 8 of a table index are two
+    /// slots, not one: a mask of 8 bits instead of 9 aliases them, and the
+    /// second mapping silently takes the first one's place.
+    #[test]
+    fn two_addresses_an_index_bit_apart_are_two_slots() {
+        let mut mem = Mem::default();
+        let root = mem.alloc().unwrap();
+        map_page(&mut mem, root, 3, 0x1000, 0xaaaa_1000, SL_READ).unwrap();
+        map_page(&mut mem, root, 3, 0x101000, 0xbbbb_b000, SL_READ).unwrap();
+        assert_eq!(
+            translate(&mem, root, 3, 0x1000),
+            Some((0xaaaa_1000, SL_READ))
+        );
+        assert_eq!(
+            translate(&mem, root, 3, 0x101000),
+            Some((0xbbbb_b000, SL_READ))
+        );
+    }
+
+    /// A leaf holds the page frame and the permissions, and nothing of
+    /// what the caller passed below bit 12: a physical address with
+    /// rubbish in its low bits would otherwise turn into permissions the
+    /// domain never asked for.
+    #[test]
+    fn a_leaf_keeps_the_frame_and_the_permissions_and_nothing_else() {
+        let mut mem = Mem::default();
+        let root = mem.alloc().unwrap();
+        map_page(&mut mem, root, 3, 0x1000, 0x7_1234_5102, SL_READ).unwrap();
+        assert_eq!(
+            translate(&mem, root, 3, 0x1000),
+            Some((0x7_1234_5000, SL_READ))
+        );
+    }
+
+    /// The tables on the way are readable and writable: a device whose
+    /// domain writes through a read-only table entry takes a fault the
+    /// kernel cannot explain.
+    #[test]
+    fn the_tables_on_the_way_are_both_readable_and_writable() {
+        let mut mem = Mem::default();
+        let root = mem.alloc().unwrap();
+        map_page(&mut mem, root, 3, 0x1000, 0x1000, SL_READ).unwrap();
+        assert_eq!(mem.read(root, 0) & 3, 3, "the root's entry");
+    }
+
+    /// An entry on the way is a way down whichever of the two bits it
+    /// carries: taking only one of them for a table would orphan the
+    /// subtree under it and leave the pages mapped under it unreachable,
+    /// while the unit still walks into them.
+    #[test]
+    fn an_entry_on_the_way_is_walked_whichever_bit_it_carries() {
+        let mut mem = Mem::default();
+        let root = mem.alloc().unwrap();
+        map_page(&mut mem, root, 3, 0x1000, 0xaaaa_1000, SL_READ).unwrap();
+        // Leave the root's entry write-only, as a unit that only ever
+        // writes would have it.
+        let kept = mem.read(root, 0);
+        mem.write(root, 0, (kept & SL_ADDR) | SL_WRITE);
+        map_page(&mut mem, root, 3, 0x2000, 0xbbbb_b000, SL_READ).unwrap();
+        assert_eq!(
+            translate(&mem, root, 3, 0x1000),
+            Some((0xaaaa_1000, SL_READ)),
+            "the subtree under the write-only entry was orphaned"
+        );
+    }
+
+    /// Unmapping what is not mapped writes nothing: every write of an
+    /// entry costs a flush when the unit's walks do not snoop, and a frame
+    /// that is not a table is not this domain's to read.
+    #[test]
+    fn unmapping_what_is_not_mapped_writes_nothing() {
+        let mut mem = Mem::default();
+        let root = mem.alloc().unwrap();
+        map_page(&mut mem, root, 3, 0x1000, 0x1000, SL_READ).unwrap();
+        let writes = mem.writes;
+        // Same leaf table, empty slot.
+        unmap_page(&mut mem, root, 3, 0x2000);
+        assert_eq!(mem.writes, writes, "wrote a zero over a zero");
+        // No table at all on the way down.
+        unmap_page(&mut mem, root, 3, 0x40_0000_0000);
+        assert_eq!(mem.writes, writes);
+        assert_eq!(translate(&mem, root, 3, 0x1000), Some((0x1000, SL_READ)));
     }
 
     #[test]
