@@ -245,12 +245,12 @@ impl Apic {
 
     #[cfg(test)]
     fn apic_present() -> bool {
-        tests::TEST_APIC_PRESENT.load(Ordering::Acquire)
+        tests::TEST_APIC_PRESENT.with(|f| f.get())
     }
 
     #[cfg(test)]
     fn ack_interrupt() {
-        tests::TEST_EOIS.fetch_add(1, Ordering::Relaxed);
+        tests::TEST_EOIS.with(|n| n.set(n.get() + 1));
     }
 
     pub fn register_local_apic_handler(&self, vector: usize, handler: IrqHandler) -> DeviceResult {
@@ -585,12 +585,22 @@ mod tests {
     use alloc::{boxed::Box, sync::Arc};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    /// COSTURA DE TEST (see `Apic::apic_present`). There is no local APIC in
-    /// this build, so a test says whether to pretend there is one, and the end
-    /// of interrupt is counted here instead of written to MMIO.
-    pub(super) static TEST_APIC_PRESENT: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
-    pub(super) static TEST_EOIS: AtomicUsize = AtomicUsize::new(0);
+    // COSTURA DE TEST (see `Apic::apic_present`). There is no local APIC in
+    // this build, so a test says whether to pretend there is one, and the end
+    // of interrupt is counted here instead of written to MMIO.
+    //
+    // PER THREAD, not process-global, which is the convention this crate
+    // already keeps for instrumentation (see the note on `extern crate std`
+    // in `lib.rs`). A global pair is not honest under a parallel harness: the
+    // presence flag is read by `handle_irq`, which half the tests in this file
+    // call WITHOUT the crate lock, so while one test had the flag up another
+    // thread's dispatch would acknowledge too and inflate the count. The
+    // harness runs one test per thread, so a thread-local flag is seen only by
+    // the dispatches this test itself makes.
+    std::thread_local! {
+        pub(super) static TEST_APIC_PRESENT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+        pub(super) static TEST_EOIS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
 
     /// Runs `body` with a pretend local APIC, and hands back how many ends of
     /// interrupt were written. Takes the crate lock, because both are global
@@ -598,11 +608,11 @@ mod tests {
     fn counting_eois<R>(body: impl FnOnce(&Apic) -> R) -> (R, usize) {
         let _g = crate::test_globals::LOCK.lock();
         let a = apic();
-        TEST_EOIS.store(0, Ordering::SeqCst);
-        TEST_APIC_PRESENT.store(true, Ordering::Release);
+        TEST_EOIS.with(|n| n.set(0));
+        TEST_APIC_PRESENT.with(|f| f.set(true));
         let out = body(&a);
-        TEST_APIC_PRESENT.store(false, Ordering::Release);
-        (out, TEST_EOIS.load(Ordering::SeqCst))
+        TEST_APIC_PRESENT.with(|f| f.set(false));
+        (out, TEST_EOIS.with(|n| n.get()))
     }
 
     /// The first vector `msi_alloc_block` can hand out.
@@ -790,7 +800,7 @@ mod tests {
         let seen: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(usize::MAX)));
         (
             Arc::new(move || {
-                seen.store(TEST_EOIS.load(Ordering::SeqCst), Ordering::SeqCst);
+                seen.store(TEST_EOIS.with(|n| n.get()), Ordering::SeqCst);
             }),
             seen,
         )
