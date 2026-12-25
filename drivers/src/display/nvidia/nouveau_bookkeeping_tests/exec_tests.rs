@@ -559,12 +559,52 @@ fn an_exec_with_more_acquires_than_the_ring_holds_waits_for_the_rest_on_the_cpu_
     let mut fetched = std::thread::scope(|s| {
         let t = s.spawn(|| {
             test_clock::set(now);
+            // A watchdog, and only that. Neither loop below has a trip of its
+            // own to run out of: both wait on the other thread, and that
+            // thread is parked in the EXEC's CPU wait, bounded by a
+            // WALL-CLOCK budget that a one-microsecond auto-advance cannot
+            // reach in any useful time. So anything that stops those 38 waits
+            // from EVER resolving -- a wrong fence compare, a chain node that
+            // waits for itself -- parks this test with both threads live,
+            // spinning until the job is killed, naming no test. And because
+            // the tests run in order, that hang arrives BEFORE the test that
+            // would have named the fault, so the suite reports nothing at
+            // all. (Measured: two such mutations each fail 47 tests of
+            // `scheme::syncobj` in two seconds, and the full suite reports
+            // neither.) The test clock is `thread_local!`, so winding it
+            // from here cannot time that wait out.
+            //
+            // What CAN be done from here is satisfy the waits by the other
+            // route: signalling the semaphores from the CPU does not go
+            // through the fence word at all. The EXEC then returns, and the
+            // assertions below -- the fetch count, the ACQUIRE count -- fail
+            // on their own, because the GPU did not do the work. So the test
+            // FAILS WITH ITS OWN NAME instead of hanging.
+            //
+            // On a healthy run the EXEC parks within a handful of yields and
+            // returns long before sixty seconds, so this never fires and
+            // nothing about the timing above changes.
+            let started = std::time::Instant::now();
+            let out_of_patience = || started.elapsed() > core::time::Duration::from_secs(60);
+            let rescue = || {
+                for &s in &sems {
+                    syncobj::signal(s);
+                }
+            };
             while syncobj::wait_table_probes() == probes {
+                if out_of_patience() {
+                    rescue();
+                    return Vec::new();
+                }
                 std::thread::yield_now();
             }
             let mut got = Vec::new();
             while !submitted.load(Ordering::Acquire) {
                 got.extend(run_gpu(1));
+                if out_of_patience() {
+                    rescue();
+                    return got;
+                }
                 std::thread::yield_now();
             }
             got
