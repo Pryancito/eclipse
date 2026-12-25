@@ -665,6 +665,99 @@ mod tests {
         a.register_handler(0x60, nop()).unwrap();
     }
 
+    /// Releasing a reserved vector has to CLEAR its reserved bit, and nothing
+    /// measured that it did.
+    ///
+    /// `a_reserved_vector_is_nobody_else_s_until_it_is_released` looks like it
+    /// does -- it releases and then asserts the second release is refused and
+    /// the vector can be reserved again -- but **both of those pass by another
+    /// route** when the bit is left set: the second release reaches
+    /// `unregister_handler`, which answers `InvalidParam` on its own for a
+    /// vector with no handler, and the re-reservation comes from the
+    /// allocator, which never consults this bitmap. The bit is shadow
+    /// bookkeeping, so it has to be read where it is the ONLY thing that
+    /// decides.
+    ///
+    /// It decides two things, and this walks both.
+    ///
+    /// [`IrqScheme::unregister`] asks it whether the device still has the
+    /// vector armed: reserved means `clear_handler`, which keeps the vector
+    /// allocated, and not reserved means `unregister_handler`, which gives it
+    /// back to the pool. A bit left set after a release therefore **leaks the
+    /// vector on every teardown** -- the pool shrinks by one for each device
+    /// that comes and goes, and `msi_reserve_vector` runs out with vectors
+    /// nothing is using.
+    ///
+    /// And the guard on `msi_release_vector` itself is what stops a driver
+    /// that has already let go from releasing again. Left set, a stale second
+    /// release reaches `unregister_handler` and **takes out whatever handler
+    /// the vector carries by then**, which is a different device's.
+    #[test]
+    fn releasing_a_vector_gives_its_reservation_back_and_not_just_its_handler() {
+        let a = apic();
+        let v = a.msi_reserve_vector().unwrap();
+        a.msi_release_vector(v).unwrap();
+
+        // Clear: so the vector is an ordinary free one, and taking it and
+        // giving it back returns it to the pool instead of keeping it held.
+        a.register_handler(v, nop()).unwrap();
+        a.unregister(v).unwrap();
+        assert_eq!(
+            a.msi_reserve_vector(),
+            Ok(v),
+            "a released vector that is then unregistered goes back to the pool"
+        );
+        a.msi_release_vector(v).unwrap();
+
+        // And a stale release cannot reach the handler of whoever holds the
+        // vector now.
+        let (h, hits) = counter();
+        a.register_handler(v, h).unwrap();
+        assert_eq!(
+            a.msi_release_vector(v),
+            Err(DeviceError::InvalidParam),
+            "the previous owner already let go"
+        );
+        a.handle_irq(v);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "a stale release must not take out the new owner's handler"
+        );
+    }
+
+    /// A number outside the vector space is not an MSI, and nothing asked.
+    ///
+    /// `is_msi_vector` is two halves -- no I/O APIC claims the number, AND the
+    /// number is in the vector space -- and with no I/O APIC in this build the
+    /// first half is true of everything, so only the second half is live and
+    /// it was never read. Without it every number this machine cannot deliver
+    /// at all, zero and the exception vectors below `X86_INT_BASE` included,
+    /// would be taken for a device's own vector by `unregister` and by
+    /// `mask`.
+    #[test]
+    fn a_number_outside_the_vector_space_is_not_an_msi() {
+        let a = apic();
+        assert!(
+            a.is_msi_vector(X86_INT_BASE),
+            "the first vector of the space is one"
+        );
+        assert!(
+            a.is_msi_vector(X86_INT_LOCAL_APIC_BASE - 1),
+            "and so is the last"
+        );
+        assert!(!a.is_msi_vector(0), "zero is not a vector at all");
+        assert!(
+            !a.is_msi_vector(X86_INT_BASE - 1),
+            "nor is an exception vector below the space"
+        );
+        assert!(
+            !a.is_msi_vector(X86_INT_LOCAL_APIC_BASE),
+            "nor the local APIC's own vectors"
+        );
+        assert!(!a.is_msi_vector(0x200), "nor a number past the table");
+    }
+
     // ---- taking a vector and giving it back -------------------------------
 
     #[test]
@@ -944,6 +1037,60 @@ mod tests {
     }
 
     // ---- dispatch ---------------------------------------------------------
+
+    /// Two local-APIC vectors at once, because the fast path's slot
+    /// arithmetic cannot be wrong with only one.
+    ///
+    /// `LapicSlots` is a lock-free cache in front of `manager_lapic`, and
+    /// `handle_irq` falls back to the manager whenever the cache answers
+    /// `None`. That fallback is what hides a wrong slot: publish a handler one
+    /// slot over, or read one slot over, and with a single handler registered
+    /// the cache simply MISSES and the authoritative table answers correctly,
+    /// so the interrupt is still delivered and no test can tell. Every test
+    /// here registered exactly one local-APIC vector (the timer), so both
+    /// off-by-ones survived.
+    ///
+    /// With two of them published the miss stops being a miss: reading the
+    /// neighbouring slot finds the NEIGHBOUR'S handler and runs it, which on
+    /// this machine means the timer tick arriving at the APIC error handler,
+    /// or the reverse, at 250 Hz on every CPU.
+    #[test]
+    fn two_local_apic_vectors_each_answer_their_own_and_not_the_neighbours() {
+        let a = apic();
+        let (timer, timer_hits) = counter();
+        let (err, err_hits) = counter();
+        a.register_local_apic_handler(consts::X86_INT_APIC_TIMER, timer)
+            .unwrap();
+        a.register_local_apic_handler(consts::X86_INT_APIC_ERROR, err)
+            .unwrap();
+        // Adjacent slots: the timer is the first after the spurious vector and
+        // the error the second, so an off-by-one in either direction lands on
+        // the other.
+        assert_eq!(
+            consts::X86_INT_APIC_ERROR - consts::X86_INT_APIC_TIMER,
+            1,
+            "the two are neighbours, which is what makes this measure"
+        );
+
+        a.handle_irq(consts::X86_INT_APIC_TIMER);
+        assert_eq!(
+            (
+                timer_hits.load(Ordering::SeqCst),
+                err_hits.load(Ordering::SeqCst)
+            ),
+            (1, 0),
+            "the timer's interrupt is the timer's"
+        );
+        a.handle_irq(consts::X86_INT_APIC_ERROR);
+        assert_eq!(
+            (
+                timer_hits.load(Ordering::SeqCst),
+                err_hits.load(Ordering::SeqCst)
+            ),
+            (1, 1),
+            "and the error's is the error's"
+        );
+    }
 
     #[test]
     fn a_device_vector_and_a_local_apic_vector_do_not_share_a_slot() {
