@@ -2188,6 +2188,22 @@ mod command_tests {
         assert!(validate_rw(&[(0x1000, too28)], too28, 512, 0, false).is_err());
         // The same byte count is fine in 48-bit mode.
         assert!(validate_rw(&[(0x1000, too28)], too28, 512, 0, true).is_ok());
+
+        // And 48-bit mode has a cap of its own: the sector count field is 16
+        // bits with zero meaning 65536, so that is the most one command can
+        // carry. One sector more wraps the field, and the drive transfers
+        // either nothing or 65536 sectors' worth over the caller's buffer --
+        // 32 MiB of it, from a command that looked accepted.
+        let whole = 65_536 * 512;
+        let prd = PRD_MAX_BYTES;
+        let full: alloc::vec::Vec<(u64, usize)> = (0..whole / prd)
+            .map(|i| (0x1000 + (i * prd) as u64, prd))
+            .collect();
+        assert_eq!(full.iter().map(|&(_, n)| n).sum::<usize>(), whole);
+        assert!(validate_rw(&full, whole, 512, 0, true).is_ok());
+        let mut over = full.clone();
+        over.push((0x1000 + whole as u64, 512));
+        assert!(validate_rw(&over, whole + 512, 512, 0, true).is_err());
     }
 
     #[test]
@@ -2364,6 +2380,15 @@ mod command_tests {
         assert_eq!(identify_sector_bytes(0x0000, 2048, 0), None);
         assert_eq!(
             identify_sector_bytes(W106_LONG_SECTOR | (1 << 15), 2048, 0),
+            None
+        );
+        // And bit 14 CLEAR on its own, with everything else saying there is a
+        // long sector. All-zeroes and all-ones are each caught twice over, so
+        // on their own they do not say that bit 14 is looked at at all -- and
+        // this is the shape a drive that merely does not fill the word in
+        // comes back with.
+        assert_eq!(
+            identify_sector_bytes(W106_LONG_SECTOR & !(1 << 14), 2048, 0),
             None
         );
     }

@@ -640,6 +640,38 @@ fn una_lectura_a_caballo_de_dos_sectores_4kn_trae_las_dos_mitades() {
 /// un disco 4Kn **no puede** someter el sector sin haberlo leído antes, o se
 /// lleva por delante los otros 3.584 bytes. Un sistema de ficheros que
 /// actualiza un inodo escribe así todo el rato.
+/// Una escritura de 512 bytes AL PRINCIPIO de un sector 4Kn tambien pasa por
+/// el rebote: empieza en el borde del sector, pero no lo llena.
+///
+/// El otro test de 512 en 4Kn escribe en el bloque 2, que cae DENTRO del
+/// sector, asi que lo encamina el «empieza desviada» y la otra mitad de la
+/// decision -- «y la que no llega a un sector entero» -- no la mide nadie.
+/// Sin ella esta escritura se va por el camino directo, donde redondear a
+/// sectores enteros da cero, y lo que sale es un comando de longitud cero: la
+/// escritura falla, y el primer medio kilobyte de un sector 4Kn es justo donde
+/// viven el superbloque y la tabla de particiones.
+#[test]
+fn una_escritura_de_512_al_principio_de_un_sector_4kn_no_pisa_el_resto() {
+    let _cerrojo = crate::test_globals::LOCK.lock();
+    let (hw, disks) = con_disco_4kn(4);
+    hw.fill_disk(0, &[0xee; 4096]);
+
+    disks[0]
+        .write_block(0, &[0xab; 512])
+        .expect("la escritura va");
+
+    assert_eq!(
+        hw.disk_bytes(0, 512),
+        alloc::vec![0xab; 512],
+        "los bytes no han llegado al principio del sector"
+    );
+    assert_eq!(
+        hw.disk_bytes(512, 7 * 512),
+        alloc::vec![0xee; 7 * 512],
+        "ha pisado el resto del sector"
+    );
+}
+
 #[test]
 fn una_escritura_de_512_en_un_disco_4kn_no_pisa_el_resto_del_sector() {
     let _cerrojo = crate::test_globals::LOCK.lock();
