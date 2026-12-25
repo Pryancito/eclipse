@@ -1,6 +1,6 @@
 # AVISOS: el notificador de lunarbar
 
-**Español** · English: pendiente
+**Español** · [English](README-avisos.en.md)
 
 > **Estado**: completo. El motor, la pila de tarjetas que lo consulta, el
 > historial, `avisosctl` y el transporte (la urgencia de verdad, la
@@ -73,7 +73,7 @@ Los criterios se prueban **en el orden en que están escritos** y **gana el
 
 | Opción | Qué hace | De serie |
 |---|---|---|
-| `max-history=N` | Avisos cerrados que se recuerdan; `0` apaga el historial | `20` |
+| `max-history=N` | Avisos cerrados que se recuerdan; `0` apaga el historial | `100` |
 | `sort=±time\|±priority` | Por hora o por urgencia, `-` de más a menos | `-time` |
 | `include=ruta` | Lee otra configuración ahí mismo (absoluta o `~/…`) | — |
 
