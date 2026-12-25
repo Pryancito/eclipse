@@ -1,0 +1,173 @@
+# AVISOS: el notificador de lunarbar
+
+**Español** · English: pendiente
+
+> **Estado**: el motor (configuración, criterios, formato, agrupación y
+> recorte) está en el árbol y probado desde la primera tanda. La pila de
+> tarjetas de la barra lo consulta a partir de la segunda, y `avisosctl`
+> (`dismiss`, `restore`, `invoke`, `list`, `mode`, `reload`) llega en la
+> tercera. Lo que esta página describe es el contrato completo.
+
+AVISOS es el notificador del escritorio de Eclipse: lo que sale cuando un
+programa llama a `org.freedesktop.Notifications.Notify` (es decir
+`notify-send`, libnotify, `GNotification`, Firefox, Qt…) o cuando hunter
+levanta una alerta. Hasta ahora era una tarjeta fija: un tamaño, un color, un
+tiempo en pantalla y tres botones, sin nada que el usuario pudiera tocar.
+Desde esta tanda tiene **la gramática de [mako](https://github.com/emersion/mako)**:
+un fichero de configuración con `clave=valor` y **secciones de criterios** que
+dicen qué aviso se ve de qué manera, cuánto dura, con cuál se agrupa, qué hace
+un clic y cuáles no se ven en absoluto.
+
+La gramática es la de `mako(5)` opción por opción, así que **un
+`~/.config/mako/config` escrito para mako vale aquí tal cual**.
+
+## Dónde vive la configuración
+
+Se lee el primero que exista:
+
+1. `$XDG_CONFIG_HOME/lunar/avisos` (o `~/.config/lunar/avisos`)
+2. `~/.config/lunar/avisos.conf`
+3. `~/.config/mako/config`
+4. `/etc/lunar/avisos`
+
+Con `LUNAR_AVISOS_CONFIG=/ruta` se lee solo esa. Sin ninguna configuración el
+escritorio funciona igual que antes: los valores de serie **son** la tarjeta
+que la barra ya dibujaba.
+
+Una línea mala no deja el escritorio sin avisos: se salta, se guarda con su
+fichero y su número de línea, y el resto de la configuración se aplica.
+
+## Un ejemplo
+
+```ini
+# Lo global vale para todos los avisos.
+max-visible=5
+default-timeout=8000
+sort=-time
+on-button-right=dismiss
+group-by=app-name
+
+# Y un criterio solo para los suyos.
+[urgency=critical]
+border-color=#ff5555
+default-timeout=0
+
+[app-name=firefox actionable]
+on-button-left=invoke-action default
+
+[summary~=^Copia de seguridad]
+history=0
+
+# «No molestar»: avisosctl mode -a no-molestar
+[mode=no-molestar]
+invisible=1
+[mode=no-molestar urgency=critical]
+invisible=0
+```
+
+Los criterios se prueban **en el orden en que están escritos** y **gana el
+último** que toque una opción, opción por opción: un criterio que solo pone
+`border-color` deja todo lo demás como estaba.
+
+## Opciones
+
+### De toda la configuración (solo fuera de un criterio)
+
+| Opción | Qué hace | De serie |
+|---|---|---|
+| `max-history=N` | Avisos cerrados que se recuerdan; `0` apaga el historial | `20` |
+| `sort=±time\|±priority` | Por hora o por urgencia, `-` de más a menos | `-time` |
+| `include=ruta` | Lee otra configuración ahí mismo (absoluta o `~/…`) | — |
+
+### De estilo
+
+`font`, `background-color`, `text-color`, `border-color`,
+`progress-color=[over\|source] #RRGGBBAA`, `width`, `height`, `outer-margin`,
+`margin`, `padding`, `border-size`, `border-radius`, `icons`,
+`max-icon-size`, `icon-path`, `icon-location`, `icon-border-radius`,
+`markup`, `actions`, `history`, `format`, `text-alignment`,
+`default-timeout`, `ignore-timeout`, `group-by`, `max-visible`, `output`,
+`layer`, `anchor`, e `invisible` (solo dentro de un criterio).
+
+Los colores son `#RRGGBB` o `#RRGGBBAA`. Las medidas de los cuatro bordes
+(`margin`, `padding`, `border-radius`, `outer-margin`) admiten **una** medida
+para los cuatro lados, **dos** (vertical, horizontal), **tres** (arriba,
+lados, abajo) o **cuatro** (arriba, derecha, abajo, izquierda), separadas por
+comas: `margin = 10,20,5`.
+
+### De los clics
+
+`on-button-left` (de serie `invoke-default-action`), `on-button-middle`
+(`none`), `on-button-right` (`dismiss`), `on-touch` (`dismiss`) y `on-notify`
+(`none`, se ejecuta al llegar el aviso: ahí va el sonido).
+
+Las acciones son `none`, `dismiss [--no-history]`, `dismiss-all`,
+`dismiss-group`, `invoke-action <acción>`, `invoke-default-action` y
+`exec <orden>`.
+
+## Criterios
+
+```
+[campo=valor campo2="valor con espacios" !actionable]
+```
+
+De la primera pasada (del aviso en sí): `app-name`, `app-icon`, `summary`,
+`summary~` (expresión regular), `body`, `body~`, `urgency`
+(`low`/`normal`/`critical`), `category`, `desktop-entry`, `actionable`,
+`expiring` y `mode`.
+
+De la segunda pasada (de dónde acabó el aviso): `grouped`, `group-index`,
+`hidden`, `output` y `anchor`. Un criterio de la segunda pasada **no puede
+mover el aviso**: si intenta cambiar `anchor`, `output` o `group-by` se
+descarta esa línea con su aviso, porque la colocación ya estaba decidida.
+
+Los campos de sí o no se pueden escribir `[actionable]`, `[actionable=1]`,
+`[actionable=true]` y al revés `[!actionable]` o `[actionable=0]`. Un valor
+con espacios va entre comillas o con la barra invertida: `[app-name="Google
+Chrome"]`, `[app-name=Google\ Chrome]`.
+
+Al frente de la lista van siempre tres criterios implícitos, como en mako: el
+vacío (los valores de serie más lo global), `[grouped]` (que da el formato
+`(%g) %s` y esconde a los miembros de un grupo) y `[group-index=0]` (que
+vuelve a enseñar al primero de cada grupo).
+
+## Formato
+
+`format=` admite `%a` (programa), `%s` (título), `%b` (cuerpo), `%g` (cuántos
+hay en el grupo), `%i` (el id), y en la tarjeta del resto `%h` (cuántos
+quedan escondidos) y `%t` (cuántos hay en total). `%%` es un tanto por ciento
+y `\n` un salto de línea. De serie es `%s\n%b`.
+
+## En qué se aparta de mako
+
+- **Los colores son de la paleta, no una constante.** Un color sin poner es el
+  del aspecto del escritorio (`eclipse`, `kde`, `win11`, `tecno`), así que
+  AVISOS sigue al escritorio en vez de salir azul. Un color puesto manda, como
+  en mako.
+- **`default-timeout` sin poner no es «para siempre».** En mako el valor de
+  serie es 0, que significa sin tiempo; aquí, sin ponerlo, manda el de la
+  urgencia (6 s una baja, 12 s una normal, y una crítica espera a que la
+  cierren), que es lo que la barra hacía antes. `default-timeout=0` sigue
+  siendo «hasta que la cierren».
+- **No hay Pango.** `font` es una cara del dibujante de la propia barra, y
+  `markup` **quita** las etiquetas en vez de pintarlas: lunarbar no enlaza
+  ninguna Pango (ver `tools/lunarbar/src/vtext.rs`).
+- **`max-visible` es 3 de serie**, que es lo que la pila de tarjetas ya
+  enseñaba, no el 5 de mako.
+- **Las expresiones regulares son las de `regex-lite`** y no ERE de POSIX: lo
+  mismo para todo lo que hace un criterio (clases, anclas, alternativas,
+  repeticiones), sin referencias hacia atrás ni *look-around*.
+
+## Dónde está el código
+
+| Pieza | Fichero |
+|---|---|
+| Tipos, estilos y valores de serie | `tools/lunarbar/src/avisos/mod.rs` |
+| El fichero de configuración | `tools/lunarbar/src/avisos/config.rs` |
+| Los criterios y las dos pasadas | `tools/lunarbar/src/avisos/criteria.rs` |
+| Los especificadores de formato | `tools/lunarbar/src/avisos/format.rs` |
+| Agrupar, ordenar y recortar | `tools/lunarbar/src/avisos/place.rs` |
+| La pila de tarjetas en pantalla | `tools/lunarbar/src/hunter_toast.rs` |
+| Qué es una alerta, y el spool | `tools/lunarbar/src/hunter_notify.rs` |
+| El historial (Super+N) | `tools/lunarbar/src/bin/lunarnotes.rs` |
+| El servidor del bus | `tools/eclipse-dbusd/src/notify.rs` |

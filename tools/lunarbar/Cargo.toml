@@ -41,6 +41,11 @@ lunartext = { path = "../lunartext" }
 # (separate crates, so a module inside lunarbar could not serve them). Zero
 # dependencies of its own; see its Cargo.toml for why it is not gettext.
 eclipse-i18n = { path = "../eclipse-i18n" }
+# AVISOS' criteria take `summary~=` and `body~=` regular expressions (mako
+# takes POSIX ERE there). regex-lite and not regex: it is pure Rust with no
+# dependencies of its own and a tenth of the code size, and a notification
+# criteria needs none of what the big engine adds.
+regex-lite = "0.1"
 # The flashing engine of `lunarburner`: pop-os/popsicle's `process()`, the
 # same code the CLI runs (chunked O_DIRECT writes, one thread per stick, and
 # the read-back comparison). Our fork lives in `tools/popsicle`; see its
