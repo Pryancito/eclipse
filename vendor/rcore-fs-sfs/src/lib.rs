@@ -39,6 +39,8 @@ compile_error!(
 #[cfg(all(test, feature = "std"))]
 mod crash_tests;
 #[cfg(all(test, feature = "std"))]
+mod device_tests;
+#[cfg(all(test, feature = "std"))]
 mod dot_tests;
 #[cfg(all(test, feature = "std"))]
 mod space_tests;
