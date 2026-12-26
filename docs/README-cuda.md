@@ -137,13 +137,14 @@ dependientes por «ficha», la misma cadena **replicada desde un grafo CUDA**
 (lo que hace ollama con `USE_GRAPHS=1`) y un kernel largo. La aritmética es
 entera y exacta, así que un solo bit mal se ve y se dice en qué ronda, en qué
 byte y de qué ronda anterior venía. También reserva, usa y libera memoria una
-y otra vez (`reuse`: las mismas direcciones con otra memoria detrás), y carga
+y otra vez (`reuse`: las mismas direcciones con otra memoria detrás), y hace crecer un
+pool como el de llama.cpp mientras hay kernels trabajando en él (`pool`), y carga
 como llama.cpp sin mmap, con cuatro buffers fijados y eventos de CUDA (`ring`);
 con un tercer argumento, el fichero del modelo, compara la GPU con el fichero.
 
 **`ollama-diag.sh`** (en la misma carpeta) hace las dos cosas de una vez: pasa
 `cuda-stress` con el fichero del modelo y luego le hace la misma pregunta al
-modelo cambiando un solo sospechoso cada vez (flash attention, grafos, la otra
+modelo cambiando un solo sospechoso cada vez (flash attention, grafos, el pool, el tamaño del lote, la otra
 tarjeta, la mitad de las capas, contexto, mmap, CUDA 12...). La línea en la que
 la respuesta pasa a ser buena dice qué falla. Todo queda en
 `/tmp/ollama-diag/report.txt`.

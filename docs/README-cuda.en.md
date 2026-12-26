@@ -137,13 +137,13 @@ same chain **replayed from a CUDA graph** (what ollama does with
 `USE_GRAPHS=1`) and one long kernel. The arithmetic is integer and exact, so a
 single wrong bit shows, with the round, the byte and which earlier round it
 came from. It also allocates, uses and frees memory over and over (`reuse`: the
-same addresses with other memory behind them) and loads as llama.cpp does without
-mmap, through four pinned buffers and CUDA events (`ring`); with a third argument,
+same addresses with other memory behind them), grows a pool like llama.cpp's while
+kernels work in it (`pool`), and loads as llama.cpp does without mmap, through four pinned buffers and CUDA events (`ring`); with a third argument,
 the model's file, what the GPU holds is compared with the file.
 
 **`ollama-diag.sh`** (same directory) does both at once: `cuda-stress` with the
 model's file, then the same question to the model with one suspect changed at a
-time (flash attention, graphs, the other card, half the layers, context, mmap,
+time (flash attention, graphs, the pool, prompt batch, the other card, context, mmap,
 CUDA 12...). The line where the answer turns good says what is broken. All of it
 goes in `/tmp/ollama-diag/report.txt`.
 

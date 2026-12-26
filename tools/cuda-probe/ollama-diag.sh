@@ -101,7 +101,7 @@ if [ -z "${SKIP_STRESS:-}" ]; then
   say "== cuda-stress"
   src=$(dirname "$0")/cuda-stress.c
   # An older one beside this script has not the steps this needs.
-  if ! grep -q 'static int ring(' "$src" 2>/dev/null; then
+  if ! grep -q 'static int pool(' "$src" 2>/dev/null; then
     src=$OUT/cuda-stress.c
     curl -fsSL -o "$src" "$RAW/cuda-stress.c" || src=
   fi
@@ -115,6 +115,9 @@ fi
 # --- the model -------------------------------------------------------------
 good=
 wrong=
+QUESTION='What is the capital of France? Answer with one word.'
+ASKED=$MODEL
+PROMPT=$QUESTION
 
 # ask NAME OPTIONS [VAR=VALUE ...]
 ask() {
@@ -138,8 +141,8 @@ ask() {
     fi
     sleep 1
   done
-  answer=$(curl -s -m "$WAIT" http://127.0.0.1:"$PORT"/api/generate -d "{\"model\":\"$MODEL\",
-    \"prompt\":\"What is the capital of France? Answer with one word.\",\"stream\":false,
+  answer=$(curl -s -m "$WAIT" http://127.0.0.1:"$PORT"/api/generate -d "{\"model\":\"$ASKED\",
+    \"prompt\":\"$PROMPT\",\"stream\":false,
     \"options\":{\"temperature\":0,\"seed\":1,\"num_predict\":40$options}}" 2>&1)
   # Only the text: the context at the end is hundreds of numbers.
   text=$(printf '%s' "$answer" | sed -n 's/.*"response":"\(\([^"\\]\|\\.\)*\)".*/\1/p;s/.*"error":"\(\([^"\\]\|\\.\)*\)".*/ERROR \1/p' |
@@ -152,11 +155,33 @@ ask() {
   esac
   layers=$(grep -o 'offloaded [0-9]*/[0-9]* layers' "$log" | tail -1)
   say "$(printf '%-12s %-9s [%s] %s' "$what" "$verdict" "$text" "$layers")"
+  # llama.cpp says which call failed, and where, only in its log.
+  if [ "$verdict" = ERROR ] || [ "$verdict" = "NO ANSWER" ]; then
+    grep -iE 'error|abort|assert|fail|\.cu:|\.cpp:' "$log" | grep -v 'level=DEBUG' | cut -c1-300 | tail -15 |
+      sed 's/^/    | /' | tee -a "$REPORT"
+  fi
   stop_server
+}
+
+# Whether this ollama's CUDA backend reads the switch a variant turns: one it
+# does not know changes nothing, and its line says nothing either.
+known() {
+  for so in /usr/local/lib/ollama/cuda_v13 /usr/lib/ollama/cuda_v13; do
+    [ -f "$so/libggml-cuda.so" ] || continue
+    if grep -q "$1" "$so/libggml-cuda.so"; then
+      say "$1: this ollama reads it"
+    else
+      say "$1: NOT in this ollama, so the variant is the same as as-is"
+    fi
+    return 0
+  done
+  say "$1: no libggml-cuda.so found to look in"
 }
 
 say ""
 say "== $MODEL, one change at a time"
+known GGML_CUDA_POOL_DEBUG
+known GGML_CUDA_DISABLE_FUSION
 ask as-is ''
 ask cpu ',"num_gpu":0'
 ask gpu-1 '' CUDA_VISIBLE_DEVICES=1
@@ -165,9 +190,32 @@ ask no-flash '' OLLAMA_FLASH_ATTENTION=0
 ask no-graphs '' GGML_CUDA_DISABLE_GRAPHS=1
 ask blocking '' CUDA_LAUNCH_BLOCKING=1
 ask small-ctx ',"num_ctx":512'
+# The prompt in pieces of so many tokens. Up to 8 they go through other kernels
+# (mmvq) and need little working memory; from there on through mmq, whose
+# working memory grows with the piece.
 ask small-batch ',"num_batch":8'
+ask batch-12 ',"num_batch":12'
+ask batch-16 ',"num_batch":16'
+ask batch-24 ',"num_batch":24'
+ask batch-32 ',"num_batch":32'
+# The working memory from cudaMalloc, one allocation each, instead of the pool
+# that grows by mapping memory while the GPU runs.
+ask no-pool '' GGML_CUDA_POOL_DEBUG=1
+ask no-fusion '' GGML_CUDA_DISABLE_FUSION=1
 ask no-mmap ',"use_mmap":false'
 ask cuda-v12 '' OLLAMA_LLM_LIBRARY=cuda_v12
+# The small model, which answers well, with a prompt long enough to need as
+# much working memory as the large one does.
+if [ "$MODEL" = qwen2.5-coder:7b ] && [ -f "$MODELS/manifests/registry.ollama.ai/library/qwen2.5-coder/1.5b" ]; then
+  ASKED=qwen2.5-coder:1.5b
+  ask 1.5b-short ''
+  PROMPT=
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    PROMPT="$PROMPT Paris is a large city in Europe, number $i of this list."
+  done
+  PROMPT="$PROMPT $QUESTION"
+  ask 1.5b-long ''
+fi
 
 say ""
 say "good: ${good:- none}"
