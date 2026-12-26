@@ -120,7 +120,10 @@ tools/cuda-probe/cuda-stress.c -ldl`) es para cuando un modelo responde basura
 cada cosa una vez, éste usa los mismos buffers una y otra vez como hace
 llama.cpp: copias fijadas, write-combined, registradas, escritas por la GPU y
 paginables; una carga del tamaño de un modelo (4 GiB por defecto, en reservas
-de 512 MiB); y lo que de verdad hace generar — una cadena de lanzamientos
+de 512 MiB, y **una sola reserva de más de 4 GiB**, que es la forma que ggml
+le da a los pesos: escrita entera, releída entera y luego trabajada por
+kernels al principio, a los dos lados de la marca de los 4 GiB y al final);
+y lo que de verdad hace generar — una cadena de lanzamientos
 dependientes por «ficha», la misma cadena **replicada desde un grafo CUDA**
 (lo que hace ollama con `USE_GRAPHS=1`) y un kernel largo. La aritmética es
 entera y exacta, así que un solo bit mal se ve y se dice en qué ronda, en qué
