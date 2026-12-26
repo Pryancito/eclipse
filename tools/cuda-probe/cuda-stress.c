@@ -497,6 +497,40 @@ static int left_by_the_big_write(unsigned got, unsigned long long at_byte)
     return got == was || got == lcg_expect(was, CHAIN, 1);
 }
 
+// Where a value belongs in this window, or -1: the expected answers put in a
+// table so that a word that came back wrong can be looked up in it. If the
+// bytes that come back are the RIGHT answers in the WRONG places, the memory
+// is being read with a different layout (a pitch mapping read as block
+// linear, say), which is a mapping that disagrees with the one the copies
+// used -- not arithmetic that came out wrong.
+enum { TABLE_BITS = 19, TABLE_SIZE = 1 << TABLE_BITS };
+
+static unsigned *expected_table(unsigned seed)
+{
+    unsigned *t = calloc(TABLE_SIZE, sizeof *t);
+    if (!t)
+        return NULL;
+    for (size_t i = 0; i < K_WORDS; i++) {
+        unsigned v = lcg_expect(word(seed, i), CHAIN, 1);
+        size_t h = (v * 2654435761u) >> (32 - TABLE_BITS);
+        while (t[h])
+            h = (h + 1) & (TABLE_SIZE - 1);
+        t[h] = (unsigned)i + 1; // 0 is "empty", so indices are stored +1
+    }
+    return t;
+}
+
+static long table_find(const unsigned *t, unsigned seed, unsigned got)
+{
+    size_t h = (got * 2654435761u) >> (32 - TABLE_BITS);
+    for (size_t n = 0; n < TABLE_SIZE && t[h]; n++, h = (h + 1) & (TABLE_SIZE - 1)) {
+        size_t i = t[h] - 1;
+        if (lcg_expect(word(seed, i), CHAIN, 1) == got)
+            return (long)i;
+    }
+    return -1;
+}
+
 // A 1 MiB window of a buffer, taken through the same dependent chain as the
 // `chain` step: what a kernel sees at this offset, as opposed to what a copy
 // sees. `in_big` tells the diagnosis that the window is inside the big
@@ -542,6 +576,27 @@ static int window(CUfunction f, CUdeviceptr at, unsigned *host, CUstream s, cons
             }
     printf("  %-10s %-26s (byte %#llx) WRONG: %zu of %d words, from word %zu (byte %#llx) = %#x: %s\n", step,
            where, off, bad, K_WORDS, first, off + (unsigned long long)first * 4, got, what);
+    // And the question that tells a bad mapping from bad arithmetic: are
+    // these the right answers, in the wrong places?
+    unsigned *t = expected_table(seed);
+    if (t) {
+        size_t moved = 0, looked = 0;
+        long shown = table_find(t, seed, got);
+        for (size_t i = first; i < K_WORDS && looked < 4096; i++)
+            if (host[i] != lcg_expect(word(seed, i), CHAIN, 1)) {
+                looked++;
+                moved += table_find(t, seed, host[i]) >= 0;
+            }
+        if (shown >= 0)
+            printf("  %-10s   that word belongs at word %ld, %+ld bytes from where it was read\n", step,
+                   shown, ((long)shown - (long)first) * 4);
+        printf("  %-10s   %zu of the first %zu wrong words hold an answer that belongs ELSEWHERE in this "
+               "window: %s\n",
+               step, moved, looked,
+               moved * 4 >= looked * 3 ? "the memory is read with a DIFFERENT LAYOUT, not miscomputed"
+                                       : "so most of them are not just displaced");
+        free(t);
+    }
     return 0;
 }
 
