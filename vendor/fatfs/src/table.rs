@@ -1181,6 +1181,221 @@ mod tests {
         assert_eq!(fat.entry32(0x0FFF_FFF6), 0);
     }
 
+    /// A FAT12 entry is twelve bits, so half of them straddle a byte and
+    /// the two walks of the table -- `find_free` and `count_free` -- read
+    /// the stream a byte at a time and reassemble each entry by hand,
+    /// with a different shift for an odd cluster than for an even one.
+    /// The cluster map of the existing test has its free clusters all at
+    /// even numbers, so the odd half of both walks was unmeasured, and a
+    /// wrong shift there reads a busy cluster as free and hands it out
+    /// twice.
+    #[test]
+    fn las_dos_paridades_de_un_recorrido_de_fat12() {
+        // Values picked so that a shift off by four reads zero where
+        // there is none: `0x800` lives in the top nibble alone and
+        // `0x001` in the bottom one.
+        let entries: [u32; 12] = [0x800, 0x001, 0, 0, 0x800, 0x800, 0x001, 0x001, 0, 0x123, 0xF00, 0];
+        let mut fat = SparseFat::default();
+        for (i, &raw) in entries.iter().enumerate() {
+            Fat12::set_raw::<_, ()>(&mut fat, 2 + i as u32, raw).unwrap();
+        }
+        // Free: clusters 4, 5, 10 and 13 -- two even and two odd.
+        assert_eq!(count_free_clusters::<_, ()>(&mut fat, FatType::Fat12, 12).unwrap(), 4);
+
+        for (from, expected) in [(2_u32, 4_u32), (4, 4), (5, 5), (6, 10), (10, 10), (11, 13), (13, 13)] {
+            assert_eq!(
+                find_free_cluster::<_, ()>(&mut fat, FatType::Fat12, from, 14).unwrap(),
+                expected,
+                "buscando libre desde el cluster {from}"
+            );
+        }
+        // And the busy ones are busy, read one at a time.
+        for (i, &raw) in entries.iter().enumerate() {
+            let cluster = 2 + i as u32;
+            assert_eq!(
+                Fat12::get_raw::<_, ()>(&mut fat, cluster).unwrap(),
+                raw,
+                "la entrada del cluster {cluster}"
+            );
+        }
+    }
+
+    /// The clusters of a volume are numbered from 2, so a volume of
+    /// `total_clusters` clusters has its last one at `total_clusters + 1`
+    /// and allocation runs up to `total_clusters + 2`. Dropping those two
+    /// reserved entries from the bound loses the last two clusters of
+    /// every volume: they are never handed out, and a full disk reports
+    /// "no space" with two clusters still free.
+    #[test]
+    fn el_ultimo_cluster_de_un_volumen_se_puede_asignar() {
+        let mut fat = SparseFat::default();
+        // A volume of 4 clusters: 2, 3, 4 and 5. The first three taken.
+        Fat16::set_raw::<_, ()>(&mut fat, 2, 0xFFFF).unwrap();
+        Fat16::set_raw::<_, ()>(&mut fat, 3, 0xFFFF).unwrap();
+        Fat16::set_raw::<_, ()>(&mut fat, 4, 0xFFFF).unwrap();
+        assert_eq!(
+            alloc_cluster::<_, ()>(&mut fat, FatType::Fat16, None, None, 4).unwrap(),
+            5,
+            "el cluster 5 es el ultimo de un volumen de 4 clusters"
+        );
+        assert_eq!(fat.entry16(5), 0xFFFF, "y queda como fin de cadena");
+
+        // With it taken too, there is nothing left.
+        assert!(matches!(
+            alloc_cluster::<_, ()>(&mut fat, FatType::Fat16, None, None, 4),
+            Err(Error::NotEnoughSpace)
+        ));
+    }
+
+    /// The hint says where to start looking, and it is taken only while it
+    /// is **inside** the volume: `total_clusters + 2` is the first number
+    /// that is not a cluster, so a hint of exactly that has to fall back
+    /// to the start of the table rather than begin a search past the end.
+    #[test]
+    fn una_pista_de_asignacion_fuera_del_volumen_se_ignora() {
+        let mut fat = SparseFat::default();
+        // A volume of 4 clusters (2..=5), all free.
+        for cluster in 2..=5 {
+            Fat16::set_raw::<_, ()>(&mut fat, cluster, 0).unwrap();
+        }
+        // A hint of 6 is one past the last cluster: start from 2 instead.
+        assert_eq!(
+            alloc_cluster::<_, ()>(&mut fat, FatType::Fat16, None, Some(6), 4).unwrap(),
+            2,
+            "la pista 6 no es un cluster de un volumen de 4"
+        );
+        // And a hint of 5, which is the last cluster, is honoured.
+        assert_eq!(
+            alloc_cluster::<_, ()>(&mut fat, FatType::Fat16, None, Some(5), 4).unwrap(),
+            5,
+            "la pista 5 si es un cluster"
+        );
+    }
+
+    /// The hint is taken only while it is inside the volume, and on a
+    /// FAT12 that guard is the only thing holding the line: `find_free`
+    /// there reads its first entry **before** checking the bound, so
+    /// handed a start that is already the end it answers that start --
+    /// a number that is not a cluster of the volume -- instead of saying
+    /// there is no space. On FAT16 and FAT32 the loop checks first and
+    /// the wrap-around search covers for it, so FAT12 is where the
+    /// mutant shows.
+    #[test]
+    fn una_pista_fuera_del_volumen_en_fat12_no_asigna_un_cluster_que_no_existe() {
+        let mut fat = SparseFat::default();
+        // A volume of 4 clusters (2..=5), every one of them taken.
+        for cluster in 2..=5 {
+            Fat12::set_raw::<_, ()>(&mut fat, cluster, 0xFFF).unwrap();
+        }
+        // A hint of 6 is one past the last cluster.
+        assert!(
+            matches!(
+                alloc_cluster::<_, ()>(&mut fat, FatType::Fat12, None, Some(6), 4),
+                Err(Error::NotEnoughSpace)
+            ),
+            "un volumen lleno no tiene sitio, venga la pista que venga"
+        );
+        assert_eq!(fat.get(9), 0, "y no se ha escrito nada en la entrada 6");
+    }
+
+    /// A FAT that cannot be read reports **that**, and not "no space":
+    /// the retry from the start of the table is for a search that ran off
+    /// the end of the volume, not for a disk that has gone away. Telling
+    /// the two apart matters because "no space" is what a caller answers
+    /// to the program writing the file, and it would be a lie.
+    #[test]
+    fn un_error_de_lectura_al_asignar_no_se_cuenta_como_falta_de_sitio() {
+        let mut fat = FailingFat {
+            inner: SparseFat::default(),
+            reads_left: 0,
+        };
+        assert!(
+            matches!(
+                alloc_cluster::<_, ()>(&mut fat, FatType::Fat16, None, None, 4),
+                Err(Error::Io(()))
+            ),
+            "el disco no contesta: eso no es que falte sitio"
+        );
+    }
+
+    /// A chain that points at a bad cluster **ends there**: a bad cluster
+    /// is not a link, so the walk stops instead of carrying on through the
+    /// table. Treating it as a link follows a number that was never a
+    /// cluster number, which on a FAT32 is how a walk ends up inside the
+    /// table's own sentinels.
+    #[test]
+    fn una_cadena_que_apunta_a_un_cluster_malo_acaba_ahi() {
+        let mut fat = SparseFat::default();
+        // 2 -> 3, and 3 is a bad cluster.
+        Fat16::set_raw::<_, ()>(&mut fat, 2, 3).unwrap();
+        Fat16::set_raw::<_, ()>(&mut fat, 3, 0xFFF7).unwrap();
+        let walked: Vec<_> = ClusterIterator::<&mut SparseFat, (), SparseFat>::new(&mut fat, FatType::Fat16, 2)
+            .take(10)
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(walked, [3], "el 3 se visita, y de el no se sigue a ningun sitio");
+    }
+
+    /// A FAT whose reads fail: the walk reports the error **once** and
+    /// then ends. Without remembering that it failed it would seek to the
+    /// same entry again on the next step and report the same error for
+    /// ever, which to a caller that walks to the end of a chain is a loop
+    /// with no way out.
+    #[test]
+    fn un_error_de_lectura_de_la_fat_se_cuenta_una_sola_vez() {
+        let mut fat = FailingFat {
+            inner: SparseFat::default(),
+            reads_left: 1,
+        };
+        // 2 -> 3 -> 4: the first read answers, the second fails.
+        Fat16::set_raw::<_, ()>(&mut fat.inner, 2, 3).unwrap();
+        Fat16::set_raw::<_, ()>(&mut fat.inner, 3, 4).unwrap();
+
+        let got: Vec<_> = ClusterIterator::<&mut FailingFat, (), FailingFat>::new(&mut fat, FatType::Fat16, 2)
+            .take(10)
+            .collect();
+        assert_eq!(got.len(), 2, "un cluster, un error, y se acabo");
+        assert_eq!(got[0].as_ref().ok().copied(), Some(3));
+        assert!(got[1].is_err());
+    }
+
+    /// A [`SparseFat`] whose reads stop answering after `reads_left` of
+    /// them: a disk that has gone away, which is a thing a disk does.
+    struct FailingFat {
+        inner: SparseFat,
+        reads_left: u32,
+    }
+
+    impl IoBase for FailingFat {
+        type Error = ();
+    }
+
+    impl Read for FailingFat {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            if self.reads_left == 0 {
+                return Err(());
+            }
+            self.reads_left -= 1;
+            self.inner.read(buf)
+        }
+    }
+
+    impl Write for FailingFat {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> Result<(), ()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for FailingFat {
+        fn seek(&mut self, pos: io::SeekFrom) -> Result<u64, ()> {
+            self.inner.seek(pos)
+        }
+    }
+
     #[test]
     fn test_fat12() {
         let fat: Vec<u8> = vec![
