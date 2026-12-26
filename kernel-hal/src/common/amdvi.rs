@@ -626,6 +626,10 @@ mod tests {
     struct Mem {
         tables: BTreeMap<PhysAddr, [u64; 512]>,
         next: PhysAddr,
+        /// Writes asked for, to tell «wrote a zero over a zero» from
+        /// «wrote nothing»: a write of an entry costs a flush when the
+        /// unit's walks are not coherent, so the two are not the same.
+        writes: usize,
     }
 
     impl TableMem for Mem {
@@ -638,8 +642,368 @@ mod tests {
             self.tables[&table][index]
         }
         fn write(&mut self, table: PhysAddr, index: usize, value: u64) {
+            self.writes += 1;
             self.tables.get_mut(&table).unwrap()[index] = value;
         }
+    }
+
+    /// Every number below is written out, never taken from the constant
+    /// it measures.
+    #[test]
+    fn the_register_offsets_and_control_bits_are_where_the_spec_puts_them() {
+        assert_eq!(reg::DEVTAB, 0x0000);
+        assert_eq!(reg::CMDBUF, 0x0008);
+        assert_eq!(reg::EVTLOG, 0x0010);
+        assert_eq!(reg::CONTROL, 0x0018);
+        assert_eq!(reg::EXT_FEATURES, 0x0030);
+        assert_eq!(reg::CMD_HEAD, 0x2000);
+        assert_eq!(reg::CMD_TAIL, 0x2008);
+        assert_eq!(reg::EVT_HEAD, 0x2010);
+        assert_eq!(reg::EVT_TAIL, 0x2018);
+        assert_eq!(reg::STATUS, 0x2020);
+        assert_eq!(ctl::IOMMU_EN, 1);
+        assert_eq!(ctl::EVENT_LOG_EN, 0x4);
+        assert_eq!(ctl::COHERENT, 0x400);
+        assert_eq!(ctl::CMD_BUF_EN, 0x1000);
+        // Four levels of 48-bit device addresses, and an interrupt table
+        // of every index an MSI's data can carry.
+        assert_eq!(LEVELS, 4);
+        assert_eq!(ADDR_BITS, 48);
+        assert_eq!(IRT_ENTRIES, 2048);
+        assert_eq!(IRT_FRAMES, 2, "2048 four-byte entries");
+        assert_eq!(READ, 1 << 61, "IR");
+        assert_eq!(WRITE, 1 << 62, "IW");
+        // A ring base register holds no bits below the page it names.
+        assert_eq!(ring_register(0x5100, 8), 0x0800_0000_0000_5000);
+    }
+
+    /// Each command, as the ring takes it: a drain or a size bit lost here
+    /// leaves the unit answering out of a cache the kernel believes it has
+    /// already emptied.
+    #[test]
+    fn the_commands_say_what_they_invalidate() {
+        // The store address is eight-byte aligned, and its high half is
+        // twenty bits wide.
+        assert_eq!(
+            cmd_completion_wait(0xa_bcde_f012_345f, 0x1122_3344_5566_7788),
+            [0xf012_3459, 0xa_bcde | 1 << 28, 0x5566_7788, 0x1122_3344]
+        );
+        assert_eq!(cmd_invalidate_dte(0x00a0), [0xa0, 0x2000_0000, 0, 0]);
+        // Every address of the domain: S set, address all ones.
+        assert_eq!(
+            cmd_invalidate_domain(5),
+            [0, 5 | 0x3000_0000, 0xffff_f003, 0x7fff_ffff]
+        );
+        assert_eq!(cmd_invalidate_all(), [0, 0x8000_0000, 0, 0]);
+        assert_eq!(
+            cmd_invalidate_interrupts(0x0108),
+            [0x0108, 0x5000_0000, 0, 0]
+        );
+        // The flags of an event are twelve bits wide.
+        let e = decode_event([0x0038, 2 << 28 | 0xabc << 16, 0x7654_3000, 0x9]);
+        assert_eq!((e.code, e.device, e.flags), (2, 0x38, 0xabc));
+        assert_eq!(e.address, 0x9_7654_3000);
+    }
+
+    /// A device table entry is read back by its *valid* bit, not by the
+    /// translation bit next to it: a pass-through entry and a blocked one
+    /// both belong to their domain, and neither is translated through a
+    /// table.
+    #[test]
+    fn an_entry_is_read_back_by_its_valid_bit() {
+        assert_eq!(dte_domain([1 << 1, 7]), None, "translated but not valid");
+        assert_eq!(dte_domain([1, 7]), Some(7), "valid, nothing else");
+        // The root of the table holds no bits below the page it names, and
+        // the device may both read and write through it.
+        let t = dte_translate(0xabc_d100, 7);
+        assert_eq!(t[0] & 0x000f_ffff_ffff_f000, 0xabc_d000);
+        assert_eq!(t[0] & 1 << 8, 0, "bit 8 is not part of the root");
+        assert_ne!(t[0] & 1 << 61, 0, "IR");
+        assert_ne!(t[0] & 1 << 62, 0, "IW");
+        // A blocked device reads and writes nothing at all.
+        assert_eq!(dte_blocked(7)[0] & (1 << 61 | 1 << 62), 0);
+    }
+
+    /// Each block type keeps its device entries at its own offset, and its
+    /// segment in bytes 16 and 17: a block read at the other type's offset
+    /// loses every device it names, and the unit translates nothing.
+    #[test]
+    fn each_block_type_keeps_its_entries_and_its_segment_where_they_belong() {
+        let mut t = vec![0u8; 48];
+        t[..4].copy_from_slice(b"IVRS");
+        // A type 0x10 unit on segment 0, naming 0x0100 only.
+        let mut a = ivhd(0x10, 0xfeb8_0000, &[2, 0x00, 0x01, 0]);
+        a[16..18].copy_from_slice(&0u16.to_le_bytes());
+        t.extend(a);
+        // A type 0x11 unit on segment 2, naming 0x0200 only. Its bytes
+        // 24..40 are the unit's extended feature register and reserved
+        // words, not device entries: read as entries, this EFR's first
+        // byte is a «select all» and the unit would claim every requester
+        // id on the segment.
+        let mut b = ivhd(0x11, 0xfeb9_0000, &[2, 0x00, 0x02, 0]);
+        b[16..18].copy_from_slice(&2u16.to_le_bytes());
+        b[24..32].copy_from_slice(&1u64.to_le_bytes());
+        t.extend(b);
+        // A type 0x11 block too short to hold even its own fixed part.
+        t.extend([0x11, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let len = t.len() as u32;
+        t[4..8].copy_from_slice(&len.to_le_bytes());
+        seal(&mut t);
+        let r = parse_ivrs(&t).unwrap();
+        assert_eq!(r.units.len(), 2, "the short block is not a unit");
+        assert_eq!(r.units[0].devices, [(0x100, 0x100)]);
+        assert_eq!(r.units[1].devices, [(0x200, 0x200)]);
+        assert_eq!((r.units[0].segment, r.units[1].segment), (0, 2));
+        assert_eq!(r.unit_for(0, 0x0100), Some(0));
+        assert_eq!(r.unit_for(2, 0x0200), Some(1));
+        assert_eq!(r.unit_for(0, 0x0200), None, "segment 2 is not segment 0");
+    }
+
+    /// Of the blocks describing one unit the newest type wins, up to 0x11:
+    /// an older block arriving later does not take the newer one's place,
+    /// and a type 0x40 block never does. Whichever wins, an IOAPIC named
+    /// in any of them is named for the unit.
+    #[test]
+    fn the_newest_block_of_a_unit_wins_and_keeps_its_ioapic() {
+        for (second, keeps) in [(0x10u8, [(0x200u16, 0x200u16)]), (0x40, [(0x200, 0x200)])] {
+            let mut t = vec![0u8; 48];
+            t[..4].copy_from_slice(b"IVRS");
+            // The winning 0x11 block, with an IOAPIC among its entries.
+            t.extend(ivhd(
+                0x11,
+                0xfeb8_0000,
+                &[2, 0x00, 0x02, 0, 72, 0, 0, 0, 0, 0, 0, 1],
+            ));
+            // An older (or newer-but-0x40) block of the same unit, with
+            // other devices and no IOAPIC.
+            t.extend(ivhd(second, 0xfeb8_0000, &[2, 0x00, 0x09, 0]));
+            let len = t.len() as u32;
+            t[4..8].copy_from_slice(&len.to_le_bytes());
+            seal(&mut t);
+            let r = parse_ivrs(&t).unwrap();
+            assert_eq!(r.units.len(), 1, "one unit, {second:#x}");
+            assert_eq!(r.units[0].kind, 0x11, "{second:#x}");
+            assert_eq!(r.units[0].devices, keeps, "{second:#x}");
+            assert!(r.units[0].ioapic, "ioapic, {:#x}", second);
+        }
+        // And the other way round: the IOAPIC named in the older block
+        // survives the newer one taking its place.
+        let mut t = vec![0u8; 48];
+        t[..4].copy_from_slice(b"IVRS");
+        t.extend(ivhd(
+            0x10,
+            0xfeb8_0000,
+            &[2, 0x00, 0x09, 0, 72, 0, 0, 0, 0, 0, 0, 1],
+        ));
+        t.extend(ivhd(0x11, 0xfeb8_0000, &[2, 0x00, 0x02, 0]));
+        let len = t.len() as u32;
+        t[4..8].copy_from_slice(&len.to_le_bytes());
+        seal(&mut t);
+        let r = parse_ivrs(&t).unwrap();
+        assert_eq!(r.units[0].kind, 0x11);
+        assert_eq!(r.units[0].devices, [(0x200, 0x200)]);
+        assert!(r.units[0].ioapic, "named in the block that lost the place");
+    }
+
+    /// An IVMD without the unity bit is not a region a device keeps
+    /// reaching: taking it for one leaves a hole in every domain of it.
+    /// Nor is one of no length.
+    #[test]
+    fn an_ivmd_is_a_unity_region_only_with_the_unity_bit_and_a_length() {
+        fn ivmd(flags: u8, start: u64, len: u64) -> Vec<u8> {
+            let mut m = vec![0u8; 32];
+            m[0] = 0x21;
+            m[1] = flags;
+            m[2] = 32;
+            m[4..6].copy_from_slice(&0x00a0u16.to_le_bytes());
+            m[16..24].copy_from_slice(&start.to_le_bytes());
+            m[24..32].copy_from_slice(&len.to_le_bytes());
+            m
+        }
+        let mut t = vec![0u8; 48];
+        t[..4].copy_from_slice(b"IVRS");
+        // Unity bit clear: not a region.
+        t.extend(ivmd(0, 0x8000_0000, 0x1000));
+        // Unity bit set but no length: not a region either.
+        t.extend(ivmd(1, 0x9000_0000, 0));
+        // And one that straddles two pages by its own start, not by the
+        // page its start falls in: 0x9c000f00 + 0x200 reaches into the
+        // second page.
+        t.extend(ivmd(1, 0x9c00_0f00, 0x200));
+        let len = t.len() as u32;
+        t[4..8].copy_from_slice(&len.to_le_bytes());
+        seal(&mut t);
+        let r = parse_ivrs(&t).unwrap();
+        assert_eq!(r.unity.len(), 2, "the one with no unity bit is not one");
+        assert_eq!(r.reserved_for(0x00a0), [(0x9c00_0000, 0x2000)]);
+    }
+
+    /// A device entry is as long as its kind says: four bytes below 64 and
+    /// eight from 64 up. Walking by the wrong length desynchronises the
+    /// list, and every entry after it names a device at random.
+    #[test]
+    fn a_device_entry_is_as_long_as_its_kind_says() {
+        let mut t = vec![0u8; 48];
+        t[..4].copy_from_slice(b"IVRS");
+        let e = [
+            // Alias select (66), eight bytes: names 0x0100.
+            66, 0x00, 0x01, 0, 0, 0, 0, 0, //
+            // Extended select (70), eight bytes: names 0x0200.
+            70, 0x00, 0x02, 0, 0, 0, 0, 0, //
+            // Extended range start (71) and its end: 0x0300..=0x03ff.
+            71, 0x00, 0x03, 0, 0, 0, 0, 0, //
+            4, 0xff, 0x03, 0, //
+            // A four-byte select at the end: 0x0400.
+            2, 0x00, 0x04, 0,
+        ];
+        t.extend(ivhd(0x11, 0xfeb8_0000, &e));
+        let len = t.len() as u32;
+        t[4..8].copy_from_slice(&len.to_le_bytes());
+        seal(&mut t);
+        let r = parse_ivrs(&t).unwrap();
+        assert_eq!(
+            r.units[0].devices,
+            [
+                (0x100, 0x100),
+                (0x200, 0x200),
+                (0x300, 0x3ff),
+                (0x400, 0x400)
+            ]
+        );
+    }
+
+    /// An entry the list is too short to hold is dropped, not read past
+    /// the end; a range end below its start is not a range; and a range
+    /// start is spent by the first end that follows it, so a second end
+    /// does not open the range again.
+    #[test]
+    fn a_half_entry_a_backwards_range_and_a_spent_range_start() {
+        fn devices_of(e: &[u8]) -> Vec<(u16, u16)> {
+            let mut t = vec![0u8; 48];
+            t[..4].copy_from_slice(b"IVRS");
+            t.extend(ivhd(0x11, 0xfeb8_0000, e));
+            let len = t.len() as u32;
+            t[4..8].copy_from_slice(&len.to_le_bytes());
+            seal(&mut t);
+            parse_ivrs(&t).unwrap().units[0].devices.clone()
+        }
+        // A select for 0x0100, then four bytes of an eight-byte entry.
+        assert_eq!(
+            devices_of(&[2, 0x00, 0x01, 0, 66, 0x00, 0x02, 0]),
+            [(0x100, 0x100)]
+        );
+        // A range whose end is below its start is no range.
+        assert_eq!(
+            devices_of(&[3, 0x00, 0x03, 0, 4, 0xff, 0x02, 0, 2, 0x00, 0x01, 0]),
+            [(0x100, 0x100)]
+        );
+        // One start, two ends: only the first closes a range.
+        assert_eq!(
+            devices_of(&[3, 0x00, 0x03, 0, 4, 0xff, 0x03, 0, 4, 0xff, 0x04, 0]),
+            [(0x300, 0x3ff)]
+        );
+        // An entry of an unknown kind whose length byte is below its own
+        // header ends the list, instead of walking the list out of step.
+        assert!(devices_of(&[200, 1, 0, 0, 1, 0, 0, 0]).is_empty());
+    }
+
+    /// Two addresses that differ only in bit 8 of a table index are two
+    /// slots, not one.
+    #[test]
+    fn two_addresses_an_index_bit_apart_are_two_slots() {
+        let mut mem = Mem::default();
+        let root = mem.alloc().unwrap();
+        map_page(&mut mem, root, 0x1000, 0xaaaa_1000, READ).unwrap();
+        map_page(&mut mem, root, 0x101000, 0xbbbb_b000, READ).unwrap();
+        assert_eq!(translate(&mem, root, 0x1000), Some((0xaaaa_1000, READ)));
+        assert_eq!(translate(&mem, root, 0x101000), Some((0xbbbb_b000, READ)));
+    }
+
+    /// A leaf holds the frame and the permissions and nothing of what the
+    /// caller passed below bit 12; the tables on the way let the device
+    /// both read and write through them.
+    #[test]
+    fn a_leaf_keeps_the_frame_and_the_tables_on_the_way_allow_both() {
+        let mut mem = Mem::default();
+        let root = mem.alloc().unwrap();
+        map_page(&mut mem, root, 0x1000, 0x7_1234_5e02, READ).unwrap();
+        assert_eq!(translate(&mem, root, 0x1000), Some((0x7_1234_5000, READ)));
+        // The leaf's own level count is zero and nothing of the frame's
+        // low bits is in it: the last table allocated is the leaf's.
+        let leaf = mem.next;
+        assert_eq!(mem.read(leaf, index(0x1000, 1)) & 0xffe, 0);
+        assert_ne!(
+            mem.read(root, 0) & 1 << 62,
+            0,
+            "the root's entry allows writes"
+        );
+    }
+
+    /// A table entry on the way says how many levels are left under it,
+    /// and the walk checks it: an entry whose count does not match where
+    /// it was found is not a table of this walk, and following it reads
+    /// somebody else's frame as a page table.
+    #[test]
+    fn an_entry_whose_level_count_is_wrong_is_not_followed() {
+        let mut mem = Mem::default();
+        let root = mem.alloc().unwrap();
+        map_page(&mut mem, root, 0x1000, 0xaaaa_1000, READ).unwrap();
+        let good = mem.read(root, 0);
+        assert_eq!((good >> 9) & 7, 3, "three levels left under the root");
+        // Another subtree, with a different page under the same address,
+        // so that following the bad entry answers something else instead
+        // of the same thing.
+        let other_root = mem.alloc().unwrap();
+        map_page(&mut mem, other_root, 0x1000, 0xcccc_c000, READ).unwrap();
+        let other = mem.read(other_root, 0);
+        // A count one short: not this walk's table.
+        mem.write(root, 0, (other & !(7 << 9)) | 2 << 9);
+        assert_eq!(translate(&mem, root, 0x1000), None, "a count one short");
+        // And a count of seven, which a three-bit field holds and a
+        // two-bit one would read as the three this level wants.
+        mem.write(root, 0, (other & !(7 << 9)) | 7 << 9);
+        assert_eq!(translate(&mem, root, 0x1000), None, "a count of seven");
+        // And an entry that is not present is not a table either, however
+        // well its bits read as a count: a frame nobody has mapped can
+        // hold anything.
+        mem.write(root, 0, other & !1);
+        assert_eq!(translate(&mem, root, 0x1000), None, "not present");
+        // With the count the level wants, it is followed.
+        mem.write(root, 0, other);
+        assert_eq!(translate(&mem, root, 0x1000), Some((0xcccc_c000, READ)));
+        mem.write(root, 0, good);
+        assert_eq!(translate(&mem, root, 0x1000), Some((0xaaaa_1000, READ)));
+    }
+
+    /// Unmapping what is not mapped writes nothing: a write of an entry
+    /// costs a flush when the unit's walks are not coherent, and a frame
+    /// that is not a table of this domain is not its to read.
+    #[test]
+    fn unmapping_what_is_not_mapped_writes_nothing() {
+        let mut mem = Mem::default();
+        let root = mem.alloc().unwrap();
+        map_page(&mut mem, root, 0x1000, 0x1000, READ).unwrap();
+        let writes = mem.writes;
+        unmap_page(&mut mem, root, 0x2000);
+        assert_eq!(mem.writes, writes, "wrote a zero over a zero");
+        unmap_page(&mut mem, root, 0x40_0000_0000);
+        assert_eq!(mem.writes, writes);
+        assert_eq!(translate(&mem, root, 0x1000), Some((0x1000, READ)));
+    }
+
+    /// A block that declares no length at all does not advance the walk:
+    /// without the guard the parse never returns, which is the one fault a
+    /// table from firmware can inflict on boot that no later check undoes.
+    #[test]
+    fn a_block_with_no_length_ends_the_walk_instead_of_spinning() {
+        let mut t = vec![0u8; 48];
+        t[..4].copy_from_slice(b"IVRS");
+        t.extend(ivhd(0x11, 0xfeb8_0000, &[2, 0x00, 0x02, 0]));
+        t.extend([0x40, 0, 0, 0]);
+        let len = t.len() as u32;
+        t[4..8].copy_from_slice(&len.to_le_bytes());
+        seal(&mut t);
+        assert_eq!(parse_ivrs(&t).unwrap().units.len(), 1);
     }
 
     #[test]
