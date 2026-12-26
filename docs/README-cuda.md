@@ -155,7 +155,8 @@ tensores; sin él, solo lo que cada capa pasa a la siguiente.
 `cuda-stress` con el fichero del modelo y luego le hace la misma pregunta al
 modelo cambiando un solo sospechoso cada vez (flash attention, grafos, el pool, el tamaño del lote, la otra
 tarjeta, la mitad de las capas, contexto, mmap, CUDA 12...). La línea en la que
-la respuesta pasa a ser buena dice qué falla. También suma el fichero del modelo
+la respuesta pasa a ser buena dice qué falla. `direct-0` y `direct-1` arrancan el
+`llama-server` de ollama sin ollama, en cada tarjeta. También suma el fichero del modelo
 antes y después (su nombre es su suma) y recoge los mensajes del disco. Todo queda en
 `/tmp/ollama-diag/report.txt`.
 

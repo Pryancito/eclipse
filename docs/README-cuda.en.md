@@ -153,7 +153,8 @@ every tensor; without it, only what each layer hands to the next.
 **`ollama-diag.sh`** (same directory) does both at once: `cuda-stress` with the
 model's file, then the same question to the model with one suspect changed at a
 time (flash attention, graphs, the pool, prompt batch, the other card, context, mmap,
-CUDA 12...). The line where the answer turns good says what is broken. It also
+CUDA 12...). The line where the answer turns good says what is broken. `direct-0` and
+`direct-1` start ollama's `llama-server` without ollama, on each card. It also
 sums the model's file before and after (its name is its sum) and collects the disk's messages. All of it
 goes in `/tmp/ollama-diag/report.txt`.
 

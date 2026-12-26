@@ -185,6 +185,8 @@ if [ -z "${SKIP_OPS:-}" ]; then
     # as llama.cpp runs them.
     ops model 0 GGML_CUDA_DISABLE_FUSION=1
     ops model 0
+    ops model 1 GGML_CUDA_DISABLE_FUSION=1
+    ops model 1
     # Once more with every call into the driver written down, for the last ones
     # before an error.
     trace=$(fetch nvtrace.c)
@@ -242,12 +244,58 @@ ask() {
     *) verdict=WRONG wrong="$wrong $what" ;;
   esac
   layers=$(grep -o 'offloaded [0-9]*/[0-9]* layers' "$log" | tail -1)
-  say "$(printf '%-12s %-9s [%s] %s' "$what" "$verdict" "$text" "$layers")"
+  card=$(sed -n 's/.*selecting single GPU.* id=\([0-9]*\).*/GPU \1/p' "$log" | tail -1)
+  say "$(printf '%-12s %-9s [%s] %s %s' "$what" "$verdict" "$text" "$layers" "$card")"
   # llama.cpp says which call failed, and where, only in its log.
   if [ "$verdict" = ERROR ] || [ "$verdict" = "NO ANSWER" ]; then
     grep -iE 'error|abort|assert|fail|cublas|\.cu:|\.cpp:' "$log" | grep -v 'level=DEBUG' | cut -c1-300 | tail -15 |
       sed 's/^/    | /' | tee -a "$REPORT"
   fi
+  stop_server
+}
+
+# direct NAME DEVICE: ollama's llama-server by itself. Before each model ollama
+# starts others that only list the cards, and kills them when they take long;
+# here nobody else opens the card.
+direct() {
+  if [ -n "$ONLY" ]; then
+    case " $ONLY " in *" $1 "*) ;; *) return 0 ;; esac
+  fi
+  lib=
+  for dir in /usr/local/lib/ollama /usr/lib/ollama; do
+    [ -x "$dir/llama-server" ] && lib=$dir && break
+  done
+  if [ -z "$lib" ]; then
+    say "$(printf '%-12s no llama-server of ollama found' "$1")"
+    return 0
+  fi
+  log=$OUT/$1.log
+  env LD_LIBRARY_PATH="$lib:$lib/cuda_v13" GGML_BACKEND_PATH="$lib/cuda_v13/libggml-cuda.so" \
+    CUDA_VISIBLE_DEVICES="$2" CUDA_LOG_FILE=stderr \
+    "$lib/llama-server" --model "$BLOB" -ngl 99 -c 4096 --host 127.0.0.1 --port "$PORT" >"$log" 2>&1 &
+  SERVER=$!
+  n=0
+  until curl -s -m 2 http://127.0.0.1:"$PORT"/health 2>/dev/null | grep -q '"ok"'; do
+    n=$((n + 1))
+    if [ $n -gt 180 ] || ! kill -0 "$SERVER" 2>/dev/null; then
+      say "$(printf '%-12s NO SERVER' "$1")"
+      tail -15 "$log" | cut -c1-300 | sed 's/^/    | /' | tee -a "$REPORT"
+      stop_server
+      return 0
+    fi
+    sleep 1
+  done
+  answer=$(curl -s -m "$WAIT" http://127.0.0.1:"$PORT"/completion -d "{\"n_predict\":20,\"temperature\":0,
+    \"prompt\":\"<|im_start|>system\\nYou are a helpful assistant.<|im_end|>\\n<|im_start|>user\\n$QUESTION<|im_end|>\\n<|im_start|>assistant\\n\"}" 2>&1)
+  text=$(printf '%s' "$answer" | sed -n 's/.*"content":"\(\([^"\\]\|\\.\)*\)".*/\1/p' | head -1 | cut -c1-60)
+  case $text in
+    *[Pp]aris*) verdict=good good="$good $1" ;;
+    "") verdict="NO ANSWER" ;;
+    *) verdict=WRONG wrong="$wrong $1" ;;
+  esac
+  say "$(printf '%-12s %-9s [%s] %s GPU %s' "$1" "$verdict" "$text" \
+    "$(grep -o 'offloaded [0-9]*/[0-9]* layers' "$log" | tail -1)" "$2")"
+  grep -E 'INVALID|error|abort' "$log" | grep -v 'cuCtxGetDevice' | cut -c1-300 | head -8 | sed 's/^/    | /' | tee -a "$REPORT"
   stop_server
 }
 
@@ -270,8 +318,13 @@ say ""
 say "== $MODEL, one change at a time"
 known GGML_CUDA_POOL_DEBUG
 known GGML_CUDA_DISABLE_FUSION
+direct direct-0 0
+direct direct-1 1
 ask as-is ''
 ask cpu ',"num_gpu":0'
+# ollama takes the card with most memory free, so as-is alone does not say
+# whether the other one answers well.
+ask gpu-0 '' CUDA_VISIBLE_DEVICES=0
 ask gpu-1 '' CUDA_VISIBLE_DEVICES=1
 ask half ',"num_gpu":14'
 ask no-flash '' OLLAMA_FLASH_ATTENTION=0
@@ -327,6 +380,7 @@ say "wrong:${wrong:- none}"
   cat /proc/gpudbg 2>/dev/null
   echo ""
   echo "== how it was loaded (as-is.log)"
+  grep -h 'starting llama-server' "$OUT/as-is.log" "$OUT/gpu-1.log" 2>/dev/null | tail -1
   grep -iE 'flash|buffer size|offload|USE_GRAPHS|mmap|library=|error' "$OUT/as-is.log" 2>/dev/null | cut -c1-240 | tail -60
 } >>"$REPORT"
 echo "The whole report: $REPORT"
