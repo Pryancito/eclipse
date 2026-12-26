@@ -190,7 +190,13 @@ impl FsInfoSector {
     }
 
     fn validate_and_fix(&mut self, total_clusters: u32) {
-        let max_valid_cluster_number = total_clusters + RESERVED_FAT_ENTRIES;
+        // Clusters are numbered from 2, so a volume of `total_clusters`
+        // clusters has its last one at `total_clusters + 1`: the `- 1` was
+        // missing, and a hint of one past the last cluster was believed.
+        // Nothing follows it off the end today -- `alloc_cluster` checks
+        // the hint against the same bound again before using it -- so this
+        // is the bound being wrong, not a read going astray.
+        let max_valid_cluster_number = total_clusters + RESERVED_FAT_ENTRIES - 1;
         if let Some(n) = self.free_cluster_count {
             if n > total_clusters {
                 warn!(
@@ -1236,4 +1242,270 @@ pub fn format_volume<S: ReadWriteSeek>(storage: &mut S, options: FormatVolumeOpt
     storage.seek(SeekFrom::Start(0))?;
     trace!("format_volume end");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::StdIoWrapper;
+    use std::io::Cursor;
+
+    /// The 512 bytes of a valid `FSInfo` sector, field by field, so that a
+    /// test can break exactly one of them.
+    fn fs_info_bytes(free_cluster_count: u32, next_free_cluster: u32) -> Vec<u8> {
+        // The three signatures written out, not read from the constants
+        // they measure: taken from the constants, a test passes just as
+        // well with the wrong number in both places. These are the bytes
+        // `mkfs.vfat` puts there -- "RRaA", "rrAa" and 0x55 0xAA at the
+        // end of the sector.
+        let mut raw = vec![0_u8; 512];
+        raw[0..4].copy_from_slice(b"RRaA");
+        raw[484..488].copy_from_slice(b"rrAa");
+        raw[488..492].copy_from_slice(&free_cluster_count.to_le_bytes());
+        raw[492..496].copy_from_slice(&next_free_cluster.to_le_bytes());
+        raw[510] = 0x55;
+        raw[511] = 0xAA;
+        raw
+    }
+
+    fn read_fs_info(raw: &[u8]) -> Result<FsInfoSector, Error<()>> {
+        FsInfoSector::deserialize(&mut StdIoWrapper::new(Cursor::new(raw.to_vec())))
+            .map_err(|_| Error::CorruptedFileSystem)
+    }
+
+    /// Which FAT a cluster count makes, on the cluster: 4085 and 65525 are
+    /// the **first** count of the next type, not the last of the one
+    /// before. These two numbers are the whole definition of FAT12 and
+    /// FAT16, and nothing in this file measured either of them, nor the
+    /// bounds derived from them.
+    #[test]
+    fn los_dos_cortes_entre_fat12_fat16_y_fat32_van_al_cluster() {
+        assert_eq!(FatType::from_clusters(0), FatType::Fat12);
+        assert_eq!(FatType::from_clusters(4084), FatType::Fat12, "el ultimo FAT12");
+        assert_eq!(FatType::from_clusters(4085), FatType::Fat16, "el primer FAT16");
+        assert_eq!(FatType::from_clusters(65_524), FatType::Fat16, "el ultimo FAT16");
+        assert_eq!(FatType::from_clusters(65_525), FatType::Fat32, "el primer FAT32");
+
+        // And the bounds each type reports, written out: the maximum of
+        // one type is one below the minimum of the next.
+        assert_eq!(FatType::Fat12.min_clusters(), 0);
+        assert_eq!(FatType::Fat12.max_clusters(), 4084);
+        assert_eq!(FatType::Fat16.min_clusters(), 4085);
+        assert_eq!(FatType::Fat16.max_clusters(), 65_524);
+        assert_eq!(FatType::Fat32.min_clusters(), 65_525);
+        assert_eq!(FatType::Fat32.max_clusters(), 0x0FFF_FFF4);
+
+        // The width of one entry, which is where the name of each comes
+        // from. A FAT32 entry is a 32 bit field of which 28 are used, and
+        // this is the field, not the value.
+        assert_eq!(FatType::Fat12.bits_per_fat_entry(), 12);
+        assert_eq!(FatType::Fat16.bits_per_fat_entry(), 16);
+        assert_eq!(FatType::Fat32.bits_per_fat_entry(), 32);
+    }
+
+    /// The two status bits of a volume, as they are packed into the byte
+    /// the boot sector carries: bit 0 is dirty and bit 1 is the I/O
+    /// error. Nothing read or wrote them here, so both the bits and the
+    /// sense of them were free to be anything.
+    #[test]
+    fn las_dos_banderas_de_estado_se_empaquetan_en_dos_bits() {
+        for (dirty, io_error, byte) in [
+            (false, false, 0_u8),
+            (true, false, 1),
+            (false, true, 2),
+            (true, true, 3),
+        ] {
+            let flags = FsStatusFlags { dirty, io_error };
+            assert_eq!(flags.encode(), byte, "{dirty} {io_error}");
+            let decoded = FsStatusFlags::decode(byte);
+            assert_eq!(decoded.dirty(), dirty, "byte {byte}");
+            assert_eq!(decoded.io_error(), io_error, "byte {byte}");
+            assert_eq!(decoded, flags);
+        }
+        // The bits above the two are not status, and are ignored.
+        let decoded = FsStatusFlags::decode(0xFC);
+        assert!(
+            !decoded.dirty() && !decoded.io_error(),
+            "los bits de arriba no dicen nada"
+        );
+    }
+
+    /// The `FSInfo` sector is recognised by **three** signatures, at the
+    /// start, before the counters and at the very end of the sector, and
+    /// all three have to be there: they are the only thing between the
+    /// counters this code trusts and whatever else happens to be in that
+    /// sector. Nothing checked a single one of them.
+    #[test]
+    fn las_tres_firmas_del_sector_fsinfo_se_comprueban_las_tres() {
+        let good = fs_info_bytes(100, 7);
+        assert!(read_fs_info(&good).is_ok(), "un FSInfo entero se lee");
+
+        for (at, what) in [(0_usize, "lead"), (484, "struc"), (508, "trail")] {
+            let mut broken = good.clone();
+            broken[at] ^= 0xFF;
+            assert!(
+                matches!(read_fs_info(&broken), Err(Error::CorruptedFileSystem)),
+                "con la firma {what} rota el FSInfo no vale"
+            );
+        }
+
+        // And they are at those offsets, which is what the two blocks of
+        // reserved bytes -- 480 of them and then 12 -- put them at.
+        assert_eq!(
+            &good[484..488],
+            b"rrAa",
+            "la segunda firma va detras de 480 bytes reservados"
+        );
+        assert_eq!(
+            &good[508..512],
+            &[0x00, 0x00, 0x55, 0xAA],
+            "y la tercera detras de otros 12"
+        );
+    }
+
+    /// `0xFFFF_FFFF` in either counter means "unknown", which is not the
+    /// same as zero: zero free clusters is a full volume, and unknown is a
+    /// volume whose count has to be recomputed. And clusters 0 and 1 are
+    /// the two reserved entries, so a hint of either is not a cluster and
+    /// is dropped too -- but 2 **is** the first real cluster and has to be
+    /// kept.
+    #[test]
+    fn lo_desconocido_del_fsinfo_no_es_lo_mismo_que_cero() {
+        let info = read_fs_info(&fs_info_bytes(0xFFFF_FFFF, 0xFFFF_FFFF)).unwrap();
+        assert_eq!(info.free_cluster_count, None, "desconocido, no cero");
+        assert_eq!(info.next_free_cluster, None);
+
+        let info = read_fs_info(&fs_info_bytes(0, 7)).unwrap();
+        assert_eq!(info.free_cluster_count, Some(0), "cero clusters libres es un dato");
+        assert_eq!(info.next_free_cluster, Some(7));
+
+        for reserved in [0_u32, 1] {
+            let info = read_fs_info(&fs_info_bytes(100, reserved)).unwrap();
+            assert_eq!(
+                info.next_free_cluster, None,
+                "el cluster {reserved} es una entrada reservada, no una pista"
+            );
+            assert_eq!(info.free_cluster_count, Some(100), "y la otra cuenta no se toca");
+        }
+        let info = read_fs_info(&fs_info_bytes(100, 2)).unwrap();
+        assert_eq!(
+            info.next_free_cluster,
+            Some(2),
+            "el 2 si es el primer cluster de verdad"
+        );
+    }
+
+    /// Written back, each counter goes to its own place and "unknown" goes
+    /// out as `0xFFFF_FFFF` again: swapping the two, or writing a zero for
+    /// unknown, hands the next mount a free-cluster count that is really
+    /// a cluster number.
+    #[test]
+    fn los_dos_contadores_del_fsinfo_vuelven_cada_uno_a_su_sitio() {
+        let mut out = StdIoWrapper::new(Cursor::new(Vec::<u8>::new()));
+        FsInfoSector {
+            free_cluster_count: Some(0x1111_1111),
+            next_free_cluster: Some(0x2222_2222),
+            dirty: false,
+        }
+        .serialize(&mut out)
+        .unwrap();
+        let raw = out.into_inner().into_inner();
+        assert_eq!(raw.len(), 512, "el sector entero");
+        assert_eq!(
+            raw[488..492],
+            0x1111_1111_u32.to_le_bytes(),
+            "primero la cuenta de libres"
+        );
+        assert_eq!(raw[492..496], 0x2222_2222_u32.to_le_bytes(), "y luego la pista");
+
+        let mut out = StdIoWrapper::new(Cursor::new(Vec::<u8>::new()));
+        FsInfoSector {
+            free_cluster_count: None,
+            next_free_cluster: None,
+            dirty: false,
+        }
+        .serialize(&mut out)
+        .unwrap();
+        let raw = out.into_inner().into_inner();
+        assert_eq!(raw[488..492], 0xFFFF_FFFF_u32.to_le_bytes(), "desconocido, no cero");
+        assert_eq!(raw[492..496], 0xFFFF_FFFF_u32.to_le_bytes());
+
+        // And what goes out comes back.
+        let back = read_fs_info(&raw).unwrap();
+        assert_eq!(back.free_cluster_count, None);
+        assert_eq!(back.next_free_cluster, None);
+    }
+
+    /// The `FSInfo` counters come off the disk, so they are checked against
+    /// the boot sector before they are believed, and each against its own
+    /// bound: a **count** of free clusters cannot exceed the number of
+    /// clusters, while a **cluster number** runs two higher, because
+    /// clusters are numbered from 2. A counter that fails goes to
+    /// "unknown", which is recomputed, rather than to a number somebody
+    /// made up.
+    #[test]
+    fn cada_contador_del_fsinfo_se_mide_contra_su_propio_tope() {
+        // 10 clusters: numbered 2 to 11, so 11 is the largest number and
+        // 10 the largest count.
+        let check = |free: u32, next: u32| {
+            let mut info = FsInfoSector {
+                free_cluster_count: Some(free),
+                next_free_cluster: Some(next),
+                dirty: false,
+            };
+            info.validate_and_fix(10);
+            (info.free_cluster_count, info.next_free_cluster)
+        };
+
+        assert_eq!(check(10, 11), (Some(10), Some(11)), "los dos topes son validos");
+        assert_eq!(check(11, 11), (None, Some(11)), "once libres de diez clusters, no");
+        assert_eq!(check(10, 12), (Some(10), None), "el cluster 12 no existe");
+        assert_eq!(check(11, 12), (None, None));
+        assert_eq!(check(0, 2), (Some(0), Some(2)), "el suelo de los dos");
+    }
+
+    /// Every change to the counters marks the sector dirty, because that
+    /// flag is the only thing that makes it reach the disk on unmount: a
+    /// change that does not set it is a count that is right in memory and
+    /// stale on the volume, which the next mount believes.
+    #[test]
+    fn tocar_un_contador_del_fsinfo_lo_marca_para_escribir() {
+        let mut info = FsInfoSector {
+            free_cluster_count: Some(5),
+            next_free_cluster: Some(3),
+            dirty: false,
+        };
+        info.map_free_clusters(|n| n - 1);
+        assert_eq!(info.free_cluster_count, Some(4));
+        assert!(info.dirty, "cambiar la cuenta de libres lo ensucia");
+
+        let mut info = FsInfoSector {
+            free_cluster_count: Some(5),
+            next_free_cluster: Some(3),
+            dirty: false,
+        };
+        info.set_next_free_cluster(9);
+        assert_eq!(info.next_free_cluster, Some(9));
+        assert!(info.dirty, "cambiar la pista lo ensucia");
+
+        let mut info = FsInfoSector {
+            free_cluster_count: Some(5),
+            next_free_cluster: Some(3),
+            dirty: false,
+        };
+        info.set_free_cluster_count(7);
+        assert_eq!(info.free_cluster_count, Some(7));
+        assert!(info.dirty, "fijar la cuenta de libres lo ensucia");
+
+        // An unknown count has nothing to map, so nothing changes and the
+        // sector stays as it was.
+        let mut info = FsInfoSector {
+            free_cluster_count: None,
+            next_free_cluster: Some(3),
+            dirty: false,
+        };
+        info.map_free_clusters(|n| n - 1);
+        assert_eq!(info.free_cluster_count, None);
+        assert!(!info.dirty, "sin cuenta que cambiar no hay nada que escribir");
+    }
 }
