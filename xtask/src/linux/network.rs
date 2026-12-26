@@ -29,6 +29,20 @@ pub(super) fn write_network_wrapper(localbin: &Path) {
           # Eclipse OS: the network at boot, in the foreground for eclipse-init.\n\
           # lunarnet --service applies /etc/eclipse/network and supervises the\n\
           # DHCP clients; SIGHUP (lunarnet's Aplicar) makes it read it again.\n\
+          #\n\
+          # First, though: /etc/resolv.conf has to name an IPv4 server. The\n\
+          # kernel's own resolver adds 8.8.8.8 and 1.1.1.1 behind whatever the\n\
+          # file says (linux-object/src/net/dns.rs, fallback_nameservers), and\n\
+          # every program here resolves through it, so a file that names none\n\
+          # -- or only IPv6 ones, which is what a router that advertises them\n\
+          # leaves -- keeps the machine resolving while it lies. A program\n\
+          # that reads the file ITSELF then gets nothing: QEMU's SLIRP\n\
+          # forwards a guest's DNS to the first IPv4 nameserver of the file,\n\
+          # and with none it forwards nothing and says nothing, which left a\n\
+          # guest asking for ever next to a host that looked perfectly well.\n\
+          # Appended, not written over: the IPv6 servers stay.\n\
+          grep -qE '^[ \\t]*nameserver[ \\t]+[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+' /etc/resolv.conf 2>/dev/null ||\n\
+          \x20 printf 'nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n' >> /etc/resolv.conf 2>/dev/null\n\
           for d in /usr/local/bin /usr/bin /bin; do\n\
           \x20 [ -x \"$d/lunarnet\" ] && exec \"$d/lunarnet\" --service\n\
           done\n\
