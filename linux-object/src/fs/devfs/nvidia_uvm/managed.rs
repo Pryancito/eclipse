@@ -174,9 +174,16 @@ impl VaSpace {
         Some(found)
     }
 
+    /// The pages of the managed range that holds `addr`, and where `addr` is
+    /// in them.
+    pub(super) fn managed_memory_at(&self, addr: u64) -> Option<(Arc<VmObject>, usize)> {
+        let (&base, range) = self.managed.range(..=addr).next_back()?;
+        (range.end > addr).then(|| (range.memory.clone(), (addr - base) as usize))
+    }
+
     /// `uvm_api_range_invalid` and then every byte managed: the check of
     /// every policy call.
-    fn managed_in(&self, base: u64, length: u64) -> core::result::Result<Vec<u64>, u32> {
+    pub(super) fn managed_in(&self, base: u64, length: u64) -> core::result::Result<Vec<u64>, u32> {
         let end = range_end(base, length).ok_or(NV_ERR_INVALID_ADDRESS)?;
         self.managed_covering(base, end)
             .ok_or(NV_ERR_INVALID_ADDRESS)

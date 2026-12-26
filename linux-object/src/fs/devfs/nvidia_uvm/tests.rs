@@ -533,7 +533,7 @@ fn mm_initialize_leaves_its_own_open_alone() {
 
 /// Neither touches user memory: UVM_DEINITIALIZE is a no-op, a command the
 /// module has but this kernel does not serve yet is ENOSYS before anything
-/// is copied, and a command the module does not have at all is EINVAL, as
+/// is copied, and a command the module does not route is EINVAL, as
 /// there: `uvm_ioctl` falls through to `uvm_test_ioctl`, which answers
 /// `-EINVAL` when `uvm_enable_builtin_tests` is off and `-EINVAL` from its
 /// own default.
@@ -541,7 +541,7 @@ fn mm_initialize_leaves_its_own_open_alone() {
 fn deinitialize_succeeds_and_the_rest_is_enosys() {
     let open = uvm();
     assert_eq!(open.ioctl(cmd::DEINITIALIZE, 0, &plain()), Ok(0));
-    let unserved: Vec<u32> = vec![35, 69, 71, 74];
+    let unserved: Vec<u32> = vec![cmd::MAP_EXTERNAL_SPARSE];
     for cmd in unserved {
         assert_eq!(
             open.ioctl(cmd, 0, &plain()),
@@ -550,7 +550,7 @@ fn deinitialize_succeeds_and_the_rest_is_enosys() {
             cmd
         );
     }
-    for cmd in [2047, 0x3000_0003] {
+    for cmd in [1, 7, 35, 76, 2047, 0x3000_0003] {
         assert_eq!(
             open.ioctl(cmd, 0, &plain()),
             Err(LxError::EINVAL),

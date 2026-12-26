@@ -25,7 +25,7 @@ máquinas sin GPU NVIDIA de cómputo.
 |------|-------|-----|
 | `/dev/nvidiactl` | 195:255 | Control RM: versión, CARD_INFO, Alloc/Free/Control, MAP, eventos |
 | `/dev/nvidiaN` | 195:N | Una por GPU con `attach_gpu` OK |
-| `/dev/nvidia-uvm` | 510 | UVM: `cuInit` + `cuCtxCreate` (resto → `ENOSYS` + log) |
+| `/dev/nvidia-uvm` | 510 | UVM: `cuInit` + `cuCtxCreate` + memoria managed (ver abajo) |
 
 Versión fijada: **580.178.04** (`open-gpu-kernel-modules` + `gsp.bin`). Tiene
 que coincidir con el `libcuda.so` del rootfs.
@@ -53,7 +53,14 @@ OS events, `RM_ALLOC`/`FREE`/`CONTROL`/`DUP`/`SHARE`, `RM_MAP_MEMORY` + mmap,
 
 **nvidia-uvm (servidos):** `INITIALIZE`, `MM_INITIALIZE`, `PAGEABLE_MEM_ACCESS`,
 `REGISTER`/`UNREGISTER_GPU`, range groups, GPU VA space, channels, external
-map/unmap/free, semaphore pool (+ mmap CPU), SKED reflected, `VALIDATE_VA_RANGE`.
+map/unmap/free, semaphore pool (+ mmap CPU), SKED reflected, `VALIDATE_VA_RANGE`,
+`PAGEABLE_MEM_ACCESS_ON_GPU`, `POPULATE_PAGEABLE`, `DISCARD`,
+`CLEAN_UP_ZOMBIE_RESOURCES`, `CLEAR_ALL_ACCESS_COUNTERS`, `ALLOC_DEVICE_P2P`
+(responde `NOT_SUPPORTED`, como en Linux una GPU sin device P2P) y los
+`UVM_TOOLS_*` de `/dev/nvidia-uvm` (leer y escribir memoria managed, tabla de
+UUID, vaciar eventos). Desmapear, o volver a mapear, solo una parte de un
+mapeo externo conserva el resto, como en Linux; aquí el RM lo rehace, así que
+la GPU no debe estar usando ese resto en ese instante.
 
 **Memoria managed (`cudaMallocManaged`, `cuMemAllocManaged`):** el mmap de la
 UVM crea páginas de sistema fijadas (pinned) que la CPU y cada GPU con GPU VA
@@ -99,8 +106,10 @@ cmdline, no hacen nada. `libvdpau_nvidia` no se incluye porque necesita X11.
 Es lo que usan `ffmpeg -hwaccel cuda` y `-c:v h264_nvenc`/`hevc_nvenc`
 (`apt-get install ffmpeg`).
 
-**Aún no:** page tables UVM propias / GPU page faults / HMM; el resto de ioctls
-UVM → `ENOSYS` (una línea en dmesg la primera vez).
+**Aún no:** page tables UVM propias / GPU page faults / HMM, y
+`UVM_MAP_EXTERNAL_SPARSE`, el único ioctl de `/dev/nvidia-uvm` que queda en
+`ENOSYS` (una línea en dmesg la primera vez). Tampoco hay
+`/dev/nvidia-uvm-tools`, el nodo de eventos y contadores para profilers.
 
 ## Prueba en la máquina
 

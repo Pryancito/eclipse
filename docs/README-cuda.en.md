@@ -25,7 +25,7 @@ machines without an NVIDIA compute GPU.
 |------|-------|-----|
 | `/dev/nvidiactl` | 195:255 | RM control: version, CARD_INFO, Alloc/Free/Control, MAP, events |
 | `/dev/nvidiaN` | 195:N | One per GPU whose `attach_gpu` succeeded |
-| `/dev/nvidia-uvm` | 510 | UVM: `cuInit` + `cuCtxCreate` (everything else → `ENOSYS` + log) |
+| `/dev/nvidia-uvm` | 510 | UVM: `cuInit` + `cuCtxCreate` + managed memory (see below) |
 
 Pinned version: **580.178.04** (`open-gpu-kernel-modules` + `gsp.bin`). It must
 match the `libcuda.so` in the rootfs.
@@ -53,7 +53,16 @@ OS-descriptor `RM_ALLOC_MEMORY`, etc.
 
 **nvidia-uvm (served):** `INITIALIZE`, `MM_INITIALIZE`, `PAGEABLE_MEM_ACCESS`,
 `REGISTER`/`UNREGISTER_GPU`, range groups, GPU VA space, channels, external
-map/unmap/free, semaphore pool (+ CPU mmap), reflected SKED, `VALIDATE_VA_RANGE`.
+map/unmap/free, semaphore pool (+ CPU mmap), reflected SKED, `VALIDATE_VA_RANGE`,
+peer access, managed memory (`cudaMallocManaged`: pinned system memory every
+GPU maps, never migrated) with its policy and prefetch calls,
+`PAGEABLE_MEM_ACCESS_ON_GPU`, `POPULATE_PAGEABLE`, `DISCARD`,
+`CLEAN_UP_ZOMBIE_RESOURCES`, `CLEAR_ALL_ACCESS_COUNTERS`, `ALLOC_DEVICE_P2P`
+(answers `NOT_SUPPORTED`, as Linux does for a GPU without device P2P) and the
+`UVM_TOOLS_*` of `/dev/nvidia-uvm` (reading and writing managed memory, the UUID
+table, flushing events). Unmapping, or mapping over, only part of an external
+mapping keeps the rest, as on Linux; here the RM makes the rest again, so the GPU
+must not be using it at that moment.
 
 **Sleeping waits** (`CU_EVENT_BLOCKING_SYNC`, `CU_CTX_SCHED_BLOCKING_SYNC`):
 libcuda puts a NON_STALL_INTERRUPT after the work and sleeps on an OS event's
@@ -76,9 +85,10 @@ and opens an NVENC session on the GPU's CUDA context. They are what
 `ffmpeg -hwaccel cuda` and `-c:v h264_nvenc`/`hevc_nvenc` load
 (`apt-get install ffmpeg`).
 
-**Not yet:** UVM's own page tables / GPU page faults / HMM;
-`cudaMallocManaged` (managed mmap → `ENODEV`); the remaining UVM ioctls →
-`ENOSYS` (one line in dmesg the first time).
+**Not yet:** UVM's own page tables / GPU page faults / HMM, and
+`UVM_MAP_EXTERNAL_SPARSE`, the only ioctl of `/dev/nvidia-uvm` still `ENOSYS`
+(one line in dmesg the first time). Nor is there a `/dev/nvidia-uvm-tools`, the
+node profilers read events and counters from.
 
 ## Testing on the machine
 
