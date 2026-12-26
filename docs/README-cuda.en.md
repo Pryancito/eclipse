@@ -112,6 +112,19 @@ named after 60 s instead of hanging. The kernels are in
 copies of 6 to 12 GB/s, about 3-5 µs to launch and about 10-20 µs to launch
 and wait.
 
+**`cuda-stress`** (`tools/cuda-probe/cuda-stress.c`, **not shipped in the
+image**: build it on the machine with `cc -O2 -o /tmp/cuda-stress
+tools/cuda-probe/cuda-stress.c -ldl`) is for a model that answers garbage
+(`????`, `prediction aborted`) with CUDA reporting nothing. Where the probe
+tries each thing once, this one reuses the same buffers over and over the way
+llama.cpp does: pinned, write-combined, registered, GPU-written and pageable
+copies; a model-sized load (4 GiB by default, in 512 MiB allocations); and
+what generating really does — a chain of dependent launches per "token", the
+same chain **replayed from a CUDA graph** (what ollama does with
+`USE_GRAPHS=1`) and one long kernel. The arithmetic is integer and exact, so a
+single wrong bit shows, with the round, the byte and which earlier round it
+came from.
+
 ## Ollama (optional)
 
 It is **not** in the default image. For those who want it:

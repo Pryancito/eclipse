@@ -27,6 +27,26 @@
 //              allocations, filled from ordinary memory in 16 MiB copies and
 //              then read back whole.
 //
+// Copies are only half of what a model does. The other half is RUNNING: a
+// token is a long chain of kernels, each reading what the one before it
+// wrote, and llama.cpp built with USE_GRAPHS captures that chain into a CUDA
+// graph once and REPLAYS it for every token. A missed dependency, a replay
+// that starts before the host's new bytes are there, or a launch that reads
+// what the previous one left gives no CUDA error at all: it gives wrong
+// numbers, which is what `????` and `prediction aborted` are. These three
+// steps run that shape with arithmetic whose answer is known exactly (an LCG
+// over every word, integers, so a single wrong bit is caught):
+//
+//   chain      CHAIN kernels on a stream, each reading the words the one
+//              before it wrote, with the host putting a new seed in first:
+//              one "token" per round, launched one by one;
+//   graph      the same chain captured into a CUDA graph once and replayed
+//              every round with new bytes underneath -- what ollama does for
+//              every token it writes;
+//   long       one kernel that runs for tens of milliseconds, to see whether
+//              a kernel that outlives a display blit or a timer still ends
+//              with the right answer.
+//
 // Usage: cuda-stress [ROUNDS [LOAD_MiB]]   (200 rounds; load = 4096 MiB,
 // clipped to what the GPU has free). Every GPU in turn; CUDA_VISIBLE_DEVICES
 // picks them as usual.
@@ -45,6 +65,10 @@ typedef int CUresult;
 typedef int CUdevice;
 typedef void *CUcontext;
 typedef void *CUstream;
+typedef void *CUmodule;
+typedef void *CUfunction;
+typedef void *CUgraph;
+typedef void *CUgraphExec;
 typedef unsigned long long CUdeviceptr;
 
 static void *cuda;
@@ -71,6 +95,19 @@ static CUresult (*c_stream_create)(CUstream *, unsigned);
 static CUresult (*c_stream_destroy)(CUstream);
 static CUresult (*c_stream_sync)(CUstream);
 static CUresult (*c_err_name)(CUresult, const char **);
+// The kernel and graph half: every one of these is optional, so a libcuda
+// without them still runs the copy steps.
+static CUresult (*c_module_load)(CUmodule *, const void *);
+static CUresult (*c_module_get)(CUfunction *, CUmodule, const char *);
+static CUresult (*c_module_unload)(CUmodule);
+static CUresult (*c_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
+                            CUstream, void **, void **);
+static CUresult (*c_capture_begin)(CUstream, unsigned);
+static CUresult (*c_capture_end)(CUstream, CUgraph *);
+static CUresult (*c_graph_inst)(CUgraphExec *, CUgraph, unsigned long long);
+static CUresult (*c_graph_launch)(CUgraphExec, CUstream);
+static CUresult (*c_graph_exec_destroy)(CUgraphExec);
+static CUresult (*c_graph_destroy)(CUgraph);
 
 static const char *volatile step = "";
 
@@ -279,6 +316,208 @@ static int load(size_t mib)
     return ok && !bad;
 }
 
+// The kernel both running steps launch, as PTX so that nothing but libcuda
+// (and its PTX JIT, which the image carries) is needed to build this file.
+//
+//   lcg(unsigned *b, unsigned k, unsigned n, unsigned iters)
+//
+// walks `iters` rounds of an LCG over word `i` of `b`, mixing `k` in, and
+// writes it back. Integer arithmetic only: the answer after any number of
+// launches is exactly reproducible on the host, so a wrong bit is a wrong
+// bit and not a rounding difference.
+static const char lcg_ptx[] =
+    ".version 6.0\n"
+    ".target sm_50\n"
+    ".address_size 64\n"
+    ".visible .entry lcg(\n"
+    "  .param .u64 lcg_b,\n"
+    "  .param .u32 lcg_k,\n"
+    "  .param .u32 lcg_n,\n"
+    "  .param .u32 lcg_iters\n"
+    ")\n"
+    "{\n"
+    "  .reg .pred %p<4>;\n"
+    "  .reg .b32 %r<16>;\n"
+    "  .reg .b64 %rd<6>;\n"
+    "  ld.param.u64 %rd1, [lcg_b];\n"
+    "  ld.param.u32 %r1, [lcg_k];\n"
+    "  ld.param.u32 %r2, [lcg_n];\n"
+    "  ld.param.u32 %r3, [lcg_iters];\n"
+    "  cvta.to.global.u64 %rd2, %rd1;\n"
+    "  mov.u32 %r4, %ctaid.x;\n"
+    "  mov.u32 %r5, %ntid.x;\n"
+    "  mov.u32 %r6, %tid.x;\n"
+    "  mad.lo.s32 %r7, %r4, %r5, %r6;\n"
+    "  setp.ge.u32 %p1, %r7, %r2;\n"
+    "  @%p1 bra $Ldone;\n"
+    "  mul.wide.u32 %rd3, %r7, 4;\n"
+    "  add.s64 %rd4, %rd2, %rd3;\n"
+    "  ld.global.u32 %r8, [%rd4];\n"
+    "  mov.u32 %r9, 0;\n"
+    "  setp.ge.u32 %p2, %r9, %r3;\n"
+    "  @%p2 bra $Lstore;\n"
+    "$Lloop:\n"
+    "  mul.lo.s32 %r10, %r8, 1664525;\n"
+    "  add.s32 %r11, %r10, 1013904223;\n"
+    "  add.s32 %r8, %r11, %r1;\n"
+    "  add.s32 %r9, %r9, 1;\n"
+    "  setp.lt.u32 %p3, %r9, %r3;\n"
+    "  @%p3 bra $Lloop;\n"
+    "$Lstore:\n"
+    "  st.global.u32 [%rd4], %r8;\n"
+    "$Ldone:\n"
+    "  ret;\n"
+    "}\n";
+
+enum {
+    K_WORDS = 256 << 10, // 1 MiB: the chain is about order, not bandwidth
+    K_BYTES = K_WORDS * 4,
+    K_THREADS = 256,
+    CHAIN = 16,          // kernels per "token"
+    L_WORDS = 256,       // the long kernel: one block, so it lasts
+    L_ITERS = 2000000,
+};
+
+// What word `v` holds after `steps` launches of `iters` rounds each, launch
+// `j` mixing in `j`: the host's copy of what the GPU is asked to do.
+static unsigned lcg_expect(unsigned v, int steps, unsigned iters)
+{
+    for (int j = 0; j < steps; j++)
+        for (unsigned t = 0; t < iters; t++)
+            v = v * 1664525u + 1013904223u + (unsigned)j;
+    return v;
+}
+
+static int lcg_launch(CUfunction f, CUdeviceptr d, unsigned k, unsigned n, unsigned iters, CUstream s)
+{
+    void *args[] = {&d, &k, &n, &iters};
+    return call("cuLaunchKernel", c_launch(f, (n + K_THREADS - 1) / K_THREADS, 1, 1, K_THREADS, 1, 1, 0, s,
+                                           args, NULL));
+}
+
+// Whether `p` holds what the chain should have left, from a buffer the host
+// filled with `seed`.
+static int chain_check(const unsigned *p, size_t n, unsigned seed, int steps, unsigned iters, int round)
+{
+    size_t bad = 0, first = 0;
+    for (size_t i = 0; i < n; i++)
+        if (p[i] != lcg_expect(word(seed, i), steps, iters) && bad++ == 0)
+            first = i;
+    if (!bad)
+        return 1;
+    unsigned got = p[first], want = lcg_expect(word(seed, first), steps, iters);
+    const char *what = "garbage";
+    if (got == word(seed, first))
+        what = "THE INPUT UNTOUCHED (no launch ran, or the copy back raced it)";
+    else if (got == 0)
+        what = "zero";
+    else
+        for (int j = 1; j < steps; j++)
+            if (got == lcg_expect(word(seed, first), j, iters)) {
+                what = "the answer of a SHORTER CHAIN (a launch was lost)";
+                break;
+            }
+    printf("  %-10s round %d: %zu of %zu words wrong, first at byte %#zx = %#x (want %#x): %s\n", step, round,
+           bad, n, first * 4, got, want, what);
+    return 0;
+}
+
+// One "token" per round: a chain of dependent launches over a buffer the
+// host has just refilled. With `ge`, the chain is replayed from a captured
+// graph instead of launched kernel by kernel.
+static int chain_rounds(const char *name, CUfunction f, CUgraphExec ge, CUdeviceptr d, unsigned *host,
+                        CUstream s, int rounds)
+{
+    step = name;
+    int bad = 0;
+    double t0 = now();
+    for (int r = 0; r < rounds && bad < 5; r++) {
+        alarm(120);
+        unsigned seed = 7000 + r;
+        fill(host, K_WORDS, seed);
+        if (!call("HtoDAsync", c_htod_async(d, host, K_BYTES, s)))
+            return 0;
+        if (ge) {
+            if (!call("cuGraphLaunch", c_graph_launch(ge, s)))
+                return 0;
+        } else {
+            for (int j = 0; j < CHAIN; j++)
+                if (!lcg_launch(f, d, (unsigned)j, K_WORDS, 1, s))
+                    return 0;
+        }
+        if (!call("DtoHAsync", c_dtoh_async(host, d, K_BYTES, s)) || !call("sync", c_stream_sync(s)))
+            return 0;
+        bad += !chain_check(host, K_WORDS, seed, CHAIN, 1, r);
+    }
+    alarm(0);
+    printf("  %-10s %d rounds of %d dependent launches over 1 MiB: %s (%.1f s)\n", name, rounds, CHAIN,
+           bad ? "WRONG" : "ok", now() - t0);
+    return !bad;
+}
+
+// One kernel long enough to outlive whatever else the machine does to the
+// card meanwhile.
+static int long_kernel(CUfunction f, CUdeviceptr d, unsigned *host, CUstream s)
+{
+    step = "long";
+    alarm(120);
+    fill(host, L_WORDS, 9000);
+    double t0 = now();
+    if (!call("HtoDAsync", c_htod_async(d, host, L_WORDS * 4, s)) ||
+        !lcg_launch(f, d, 0, L_WORDS, L_ITERS, s) ||
+        !call("DtoHAsync", c_dtoh_async(host, d, L_WORDS * 4, s)) || !call("sync", c_stream_sync(s)))
+        return 0;
+    double t1 = now();
+    int ok = chain_check(host, L_WORDS, 9000, 1, L_ITERS, 0);
+    alarm(0);
+    printf("  %-10s one kernel of %d rounds over %d words, %.0f ms: %s\n", step, L_ITERS, L_WORDS,
+           (t1 - t0) * 1000, ok ? "ok" : "WRONG");
+    return ok;
+}
+
+// The chain, launched and then replayed from a graph. Everything here is
+// skipped (and said so) when libcuda is missing a piece.
+static int running(CUdeviceptr d, unsigned *host, CUstream s, int rounds)
+{
+    step = "kernels";
+    if (!c_module_load || !c_module_get || !c_launch)
+        return printf("  kernels    libcuda has no module or launch calls: skipped\n"), 1;
+    CUmodule m;
+    CUfunction f;
+    if (!call("cuModuleLoadData", c_module_load(&m, lcg_ptx)) ||
+        !call("cuModuleGetFunction", c_module_get(&f, m, "lcg")))
+        return 0;
+    int all = chain_rounds("chain", f, NULL, d, host, s, rounds);
+    if (c_capture_begin && c_capture_end && c_graph_inst && c_graph_launch) {
+        step = "graph";
+        CUgraph g = NULL;
+        CUgraphExec ge = NULL;
+        // CU_STREAM_CAPTURE_MODE_RELAXED, as llama.cpp captures.
+        if (call("cuStreamBeginCapture", c_capture_begin(s, 2))) {
+            int built = 1;
+            for (int j = 0; j < CHAIN && built; j++)
+                built = lcg_launch(f, d, (unsigned)j, K_WORDS, 1, s);
+            if (call("cuStreamEndCapture", c_capture_end(s, &g)) && built &&
+                call("cuGraphInstantiate", c_graph_inst(&ge, g, 0)))
+                all &= chain_rounds("graph", f, ge, d, host, s, rounds);
+            else
+                all = 0;
+        } else {
+            all = 0;
+        }
+        if (ge && c_graph_exec_destroy)
+            c_graph_exec_destroy(ge);
+        if (g && c_graph_destroy)
+            c_graph_destroy(g);
+    } else {
+        printf("  graph      libcuda has no stream capture: skipped\n");
+    }
+    all &= long_kernel(f, d, host, s);
+    if (c_module_unload)
+        c_module_unload(m);
+    return all;
+}
+
 #define SYM(var, name) ((var = (__typeof__(var))dlsym(cuda, name)) || (printf("libcuda has no %s\n", name), 0))
 
 int main(int argc, char **argv)
@@ -302,6 +541,17 @@ int main(int argc, char **argv)
           SYM(c_unregister, "cuMemHostUnregister") && SYM(c_stream_create, "cuStreamCreate") &&
           SYM(c_stream_destroy, "cuStreamDestroy_v2") && SYM(c_stream_sync, "cuStreamSynchronize")))
         return 2;
+    // Optional: a libcuda without these runs the copy steps and says so.
+    c_module_load = (__typeof__(c_module_load))dlsym(cuda, "cuModuleLoadData");
+    c_module_get = (__typeof__(c_module_get))dlsym(cuda, "cuModuleGetFunction");
+    c_module_unload = (__typeof__(c_module_unload))dlsym(cuda, "cuModuleUnload");
+    c_launch = (__typeof__(c_launch))dlsym(cuda, "cuLaunchKernel");
+    c_capture_begin = (__typeof__(c_capture_begin))dlsym(cuda, "cuStreamBeginCapture_v2");
+    c_capture_end = (__typeof__(c_capture_end))dlsym(cuda, "cuStreamEndCapture");
+    c_graph_inst = (__typeof__(c_graph_inst))dlsym(cuda, "cuGraphInstantiateWithFlags");
+    c_graph_launch = (__typeof__(c_graph_launch))dlsym(cuda, "cuGraphLaunch");
+    c_graph_exec_destroy = (__typeof__(c_graph_exec_destroy))dlsym(cuda, "cuGraphExecDestroy");
+    c_graph_destroy = (__typeof__(c_graph_destroy))dlsym(cuda, "cuGraphDestroy");
     step = "init";
     int n = 0;
     if (!call("cuInit", c_init(0)) || !call("cuDeviceGetCount", c_count(&n)))
@@ -341,6 +591,7 @@ int main(int argc, char **argv)
         }
         all &= gpu_writes(q, d, s, rounds);
         all &= pageable(d, rounds);
+        all &= running(d, q, s, rounds);
         c_free_host(p);
         c_free_host(q);
         c_free_host(w);
