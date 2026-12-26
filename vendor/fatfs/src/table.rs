@@ -990,6 +990,197 @@ mod tests {
         assert_eq!(read_fat(&mut cur, fat_type, 0x16).ok(), Some(FatValue::Free));
     }
 
+    /// The four values a FAT entry can mean, on the number: below
+    /// `0xFF7` it is the next cluster of the chain, `0xFF7` alone is a bad
+    /// cluster, and `0xFF8` up to `0xFF7`'s own width is end of chain.
+    /// The map of the existing test lands on some of them but on no
+    /// boundary, so nothing said where Data stops being Data: one step
+    /// either way and a bad cluster is followed as a link, or the last
+    /// cluster of every file is read as the end of the chain.
+    #[test]
+    fn los_bordes_de_un_valor_de_la_fat_van_al_numero() {
+        // FAT12, FAT16 and FAT32 with its 28 bits, each with the last
+        // Data, the bad one, the first end of chain and the last.
+        let cases: &[(FatType, u32, u32)] = &[
+            (FatType::Fat12, 0xFF7, 0xFFF),
+            (FatType::Fat16, 0xFFF7, 0xFFFF),
+            (FatType::Fat32, 0x0FFF_FFF7, 0x0FFF_FFFF),
+        ];
+        for &(fat_type, bad, last) in cases {
+            let mut fat = SparseFat::default();
+            // A cluster well away from the special range at the end of a
+            // FAT32, so that only the value is being measured.
+            let cluster = 3;
+            for (raw, expected) in [
+                (0, FatValue::Free),
+                (1, FatValue::Data(1)),
+                (bad - 1, FatValue::Data(bad - 1)),
+                (bad, FatValue::Bad),
+                (bad + 1, FatValue::EndOfChain),
+                (last, FatValue::EndOfChain),
+            ] {
+                match fat_type {
+                    FatType::Fat12 => Fat12::set_raw::<_, ()>(&mut fat, cluster, raw).unwrap(),
+                    FatType::Fat16 => Fat16::set_raw::<_, ()>(&mut fat, cluster, raw).unwrap(),
+                    FatType::Fat32 => Fat32::set_raw::<_, ()>(&mut fat, cluster, raw).unwrap(),
+                }
+                assert_eq!(
+                    read_fat::<_, ()>(&mut fat, fat_type, cluster).unwrap(),
+                    expected,
+                    "{fat_type:?} con la entrada {raw:#x}"
+                );
+            }
+        }
+    }
+
+    /// And the same three values written back: the number that goes on the
+    /// disk for a bad cluster is `0xFF7` and for the end of a chain is all
+    /// ones, in each width. Writing the end-of-chain value where the bad
+    /// one goes loses the cluster quietly -- `chkdsk` would call it bad,
+    /// and the chain would be followed through it instead.
+    #[test]
+    fn el_numero_que_se_escribe_por_cada_valor_de_la_fat() {
+        let mut fat = SparseFat::default();
+        Fat12::set::<_, ()>(&mut fat, 3, FatValue::Bad).unwrap();
+        assert_eq!(Fat12::get_raw::<_, ()>(&mut fat, 3).unwrap(), 0xFF7);
+        Fat12::set::<_, ()>(&mut fat, 3, FatValue::EndOfChain).unwrap();
+        assert_eq!(Fat12::get_raw::<_, ()>(&mut fat, 3).unwrap(), 0xFFF);
+        Fat12::set::<_, ()>(&mut fat, 3, FatValue::Free).unwrap();
+        assert_eq!(Fat12::get_raw::<_, ()>(&mut fat, 3).unwrap(), 0);
+
+        let mut fat = SparseFat::default();
+        Fat16::set::<_, ()>(&mut fat, 3, FatValue::Bad).unwrap();
+        assert_eq!(fat.entry16(3), 0xFFF7);
+        Fat16::set::<_, ()>(&mut fat, 3, FatValue::EndOfChain).unwrap();
+        assert_eq!(fat.entry16(3), 0xFFFF);
+        Fat16::set::<_, ()>(&mut fat, 3, FatValue::Free).unwrap();
+        assert_eq!(fat.entry16(3), 0);
+
+        let mut fat = SparseFat::default();
+        Fat32::set::<_, ()>(&mut fat, 3, FatValue::Bad).unwrap();
+        assert_eq!(fat.entry32(3), 0x0FFF_FFF7);
+        Fat32::set::<_, ()>(&mut fat, 3, FatValue::EndOfChain).unwrap();
+        assert_eq!(fat.entry32(3), 0x0FFF_FFFF);
+        Fat32::set::<_, ()>(&mut fat, 3, FatValue::Free).unwrap();
+        assert_eq!(fat.entry32(3), 0);
+    }
+
+    /// A FAT32 entry is **28 bits**: the four above them are reserved and
+    /// belong to whoever wrote them. Reading has to mask them off, and
+    /// writing has to put them back, or every write to the table quietly
+    /// clears four bits of somebody else's -- which is the kind of damage
+    /// that only `chkdsk` on another machine ever notices.
+    #[test]
+    fn los_cuatro_bits_reservados_de_una_entrada_de_fat32_ni_se_leen_ni_se_pierden() {
+        let mut fat = SparseFat::default();
+
+        // Read: the top nibble is not part of the value.
+        Fat32::set_raw::<_, ()>(&mut fat, 3, 0xF000_0005).unwrap();
+        assert_eq!(
+            read_fat::<_, ()>(&mut fat, FatType::Fat32, 3).unwrap(),
+            FatValue::Data(5),
+            "los cuatro bits de arriba no son parte del numero de cluster"
+        );
+        Fat32::set_raw::<_, ()>(&mut fat, 3, 0xA0FF_FFFF).unwrap();
+        assert_eq!(
+            read_fat::<_, ()>(&mut fat, FatType::Fat32, 3).unwrap(),
+            FatValue::Data(0x0FF_FFFF)
+        );
+
+        // Write: they come back untouched, whatever is written over them.
+        for value in [FatValue::Free, FatValue::Bad, FatValue::EndOfChain, FatValue::Data(7)] {
+            Fat32::set_raw::<_, ()>(&mut fat, 3, 0xD000_0000).unwrap();
+            Fat32::set::<_, ()>(&mut fat, 3, value).unwrap();
+            assert_eq!(
+                fat.entry32(3) & 0xF000_0000,
+                0xD000_0000,
+                "los bits reservados sobreviven a escribir {value:?}"
+            );
+        }
+    }
+
+    /// And the same mask on the two walks of the table: an entry whose
+    /// 28 bits are zero is **free**, however the reserved nibble above
+    /// them is set. Without the mask, a volume whose reserved bits are not
+    /// zero reports no free cluster at all and allocation fails on a disk
+    /// that is almost empty.
+    #[test]
+    fn un_cluster_libre_lo_es_aunque_sus_bits_reservados_no_lo_esten() {
+        let mut fat = SparseFat::default();
+        // Clusters 2 and 4 taken, 3 and 5 free but with reserved bits set.
+        Fat32::set_raw::<_, ()>(&mut fat, 2, 0x0000_0004).unwrap();
+        Fat32::set_raw::<_, ()>(&mut fat, 3, 0xF000_0000).unwrap();
+        Fat32::set_raw::<_, ()>(&mut fat, 4, 0x0FFF_FFFF).unwrap();
+        Fat32::set_raw::<_, ()>(&mut fat, 5, 0x9000_0000).unwrap();
+
+        assert_eq!(
+            find_free_cluster::<_, ()>(&mut fat, FatType::Fat32, 2, 6).unwrap(),
+            3,
+            "el 3 esta libre aunque lleve el nibble de arriba puesto"
+        );
+        assert_eq!(
+            count_free_clusters::<_, ()>(&mut fat, FatType::Fat32, 4).unwrap(),
+            2,
+            "el 3 y el 5"
+        );
+    }
+
+    /// The sixteen cluster **numbers** at the end of a FAT32 are the
+    /// specification's special values, so whatever their entry holds they
+    /// are reported bad and never handed out: a chain that pointed at one
+    /// would be followed into the table's own sentinels. It is the number
+    /// of the cluster that decides, not the value, which is why it takes a
+    /// table a gigabyte long to say it.
+    #[test]
+    fn los_dieciseis_clusters_del_final_de_una_fat32_nunca_son_usables() {
+        let mut fat = SparseFat::default();
+        for cluster in 0x0FFF_FFF7..=0x0FFF_FFFF_u32 {
+            // Free, and a chain link: both come back as a bad cluster.
+            Fat32::set_raw::<_, ()>(&mut fat, cluster, 0).unwrap();
+            assert_eq!(
+                read_fat::<_, ()>(&mut fat, FatType::Fat32, cluster).unwrap(),
+                FatValue::Bad,
+                "el cluster {cluster:#010x} con la entrada a cero"
+            );
+            Fat32::set_raw::<_, ()>(&mut fat, cluster, 4).unwrap();
+            assert_eq!(
+                read_fat::<_, ()>(&mut fat, FatType::Fat32, cluster).unwrap(),
+                FatValue::Bad,
+                "el cluster {cluster:#010x} apuntando al 4"
+            );
+        }
+        // And the one just below them is an ordinary cluster.
+        Fat32::set_raw::<_, ()>(&mut fat, 0x0FFF_FFF6, 4).unwrap();
+        assert_eq!(
+            read_fat::<_, ()>(&mut fat, FatType::Fat32, 0x0FFF_FFF6).unwrap(),
+            FatValue::Data(4),
+            "el 0x0FFF_FFF6 no es especial"
+        );
+    }
+
+    /// Marking one of those sixteen free is a bug in the caller, not a
+    /// state the table can be left in, and it panics rather than write it:
+    /// the entry is what a chain walk reads as its end, so zeroing it
+    /// turns every chain that ends there into one that runs off into the
+    /// data region.
+    #[test]
+    #[should_panic(expected = "should never be set as free")]
+    fn marcar_libre_un_cluster_especial_de_fat32_es_un_panico() {
+        let mut fat = SparseFat::default();
+        Fat32::set::<_, ()>(&mut fat, 0x0FFF_FFF7, FatValue::Free).unwrap();
+    }
+
+    /// And the one below the range is not special, so it can be freed like
+    /// any other: the bound is `0x0FFF_FFF7`, the bad-cluster value
+    /// itself, and not one cluster lower.
+    #[test]
+    fn el_cluster_de_debajo_del_rango_especial_si_se_puede_liberar() {
+        let mut fat = SparseFat::default();
+        Fat32::set_raw::<_, ()>(&mut fat, 0x0FFF_FFF6, 4).unwrap();
+        Fat32::set::<_, ()>(&mut fat, 0x0FFF_FFF6, FatValue::Free).unwrap();
+        assert_eq!(fat.entry32(0x0FFF_FFF6), 0);
+    }
+
     #[test]
     fn test_fat12() {
         let fat: Vec<u8> = vec![
