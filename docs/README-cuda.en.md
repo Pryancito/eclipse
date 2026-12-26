@@ -141,6 +141,11 @@ same addresses with other memory behind them), grows a pool like llama.cpp's whi
 kernels work in it (`pool`), and loads as llama.cpp does without mmap, through four pinned buffers and CUDA events (`ring`); with a third argument,
 the model's file, what the GPU holds is compared with the file.
 
+**`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) loads the libraries ollama
+installs and asks the GPU for one operation at a time (quantized matrix times N
+columns, cuBLAS, flash attention), with the CPU's answer beside it: it says which
+rows and columns are wrong and whether they change between runs.
+
 **`ollama-diag.sh`** (same directory) does both at once: `cuda-stress` with the
 model's file, then the same question to the model with one suspect changed at a
 time (flash attention, graphs, the pool, prompt batch, the other card, context, mmap,

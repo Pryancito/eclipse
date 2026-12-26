@@ -142,6 +142,11 @@ pool como el de llama.cpp mientras hay kernels trabajando en él (`pool`), y car
 como llama.cpp sin mmap, con cuatro buffers fijados y eventos de CUDA (`ring`);
 con un tercer argumento, el fichero del modelo, compara la GPU con el fichero.
 
+**`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) carga las bibliotecas que instala
+ollama y le pide a la GPU una operación cada vez (matriz cuantizada por N
+columnas, cuBLAS, flash attention), con la respuesta de la CPU al lado: dice qué
+filas y columnas salen mal y si cambian de una pasada a otra.
+
 **`ollama-diag.sh`** (en la misma carpeta) hace las dos cosas de una vez: pasa
 `cuda-stress` con el fichero del modelo y luego le hace la misma pregunta al
 modelo cambiando un solo sospechoso cada vez (flash attention, grafos, el pool, el tamaño del lote, la otra

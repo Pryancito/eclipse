@@ -4,7 +4,8 @@
 # One run, one report. First the bytes: cuda-stress with the model's own file.
 # Then the model itself, asked the same question by an `ollama serve` of its
 # own, once per suspect with only that suspect changed. The line where the
-# answer turns good names what is broken.
+# answer turns good names what is broken. In between, ggml-ops: ollama's own
+# kernels, one operation at a time, against the CPU's answer.
 #
 #   ollama-diag.sh [MODEL]        (qwen2.5-coder:7b)
 #
@@ -16,7 +17,9 @@
 #   PORT            of our own server (11499)
 #   WAIT            seconds one answer may take (300)
 #   ONLY            only the variants named, e.g. ONLY="as-is no-flash"
-#   SKIP_STRESS=1   only the model
+#                   (ONLY=none: no model at all)
+#   SKIP_STRESS=1   without cuda-stress
+#   SKIP_OPS=1      without ggml-ops
 set -u
 
 MODEL=${1:-qwen2.5-coder:7b}
@@ -109,6 +112,68 @@ if [ -z "${SKIP_STRESS:-}" ]; then
     "$OUT/cuda-stress" 30 4096 "$BLOB" 2>&1 | tee -a "$REPORT"
   else
     say "not built (see $OUT/cc.txt): skipped"
+  fi
+fi
+
+# --- each operation --------------------------------------------------------
+# fetch FILE: beside this script, or from the repository into $OUT.
+fetch() {
+  if [ -f "$(dirname "$0")/$1" ]; then
+    echo "$(dirname "$0")/$1"
+  else
+    curl -fsSL -o "$OUT/$1" "$RAW/$1" && echo "$OUT/$1"
+  fi
+}
+
+# ops GROUP DEVICE [VAR=VALUE ...]
+ops() {
+  group=$1
+  device=$2
+  shift 2
+  say "-- $group, GPU $device"
+  # The driver and cuBLAS say why a call failed only when asked to.
+  env LD_LIBRARY_PATH="$OLLAMA_LIB:$CUDA_LIB" CUDA_LOG_FILE=stderr \
+    CUBLAS_LOGERROR_DBG=1 CUBLAS_LOGWARN_DBG=1 CUBLAS_LOGDEST_DBG=stderr "$@" \
+    "$OUT/ggml-ops" "$OLLAMA_LIB" "$CUDA_LIB/libggml-cuda.so" "$group" "$device" >"$OUT/ops-$group-$device.txt" 2>&1
+  status=$?
+  cut -c1-300 "$OUT/ops-$group-$device.txt" | head -250 | tee -a "$REPORT"
+  [ $status -le 1 ] || say "ended with status $status"
+}
+
+if [ -z "${SKIP_OPS:-}" ]; then
+  say ""
+  say "== ggml-ops"
+  OLLAMA_LIB=
+  for dir in /usr/local/lib/ollama /usr/lib/ollama; do
+    [ -f "$dir/cuda_v13/libggml-cuda.so" ] && OLLAMA_LIB=$dir && break
+  done
+  CUDA_LIB=$OLLAMA_LIB/cuda_v13
+  src=$(fetch ggml-ops.c)
+  if [ -z "$OLLAMA_LIB" ]; then
+    say "no cuda_v13/libggml-cuda.so of ollama's found: skipped"
+  elif [ -z "$src" ] || ! cc -O2 -o "$OUT/ggml-ops" "$src" -ldl -lm 2>"$OUT/cc-ops.txt"; then
+    say "not built (see $OUT/cc-ops.txt): skipped"
+  else
+    ops mmq 0
+    ops mmq 1
+    ops flash 0
+    # Apart, as the first error ends the program.
+    failed=
+    for group in blas-f32 blas-f16 attention; do
+      ops "$group" 0
+      [ $status -le 1 ] || [ -n "$failed" ] || failed=$group
+    done
+    # Once more with every call into the driver written down, for the last ones
+    # before an error.
+    trace=$(fetch nvtrace.c)
+    if [ -n "$failed" ] && [ -n "$trace" ] &&
+      cc -O2 -shared -fPIC -o "$OUT/nvtrace.so" "$trace" -ldl 2>>"$OUT/cc-ops.txt"; then
+      ops "$failed" 0 NVTRACE="$OUT/nvtrace.txt" LD_PRELOAD="$OUT/nvtrace.so"
+      say "-- driver calls that did not answer 0"
+      grep -E '^[^<]*< ioctl' "$OUT/nvtrace.txt" | grep -vE ' = 0( status 0(x0)?)?$' | tail -30 | tee -a "$REPORT"
+      say "-- the last driver calls"
+      grep -v 'sched_yield' "$OUT/nvtrace.txt" | tail -60 >>"$REPORT"
+    fi
   fi
 fi
 
@@ -224,7 +289,9 @@ say "wrong:${wrong:- none}"
 {
   echo ""
   echo "== kernel log"
-  dmesg 2>/dev/null | grep -iE 'nvidia|uvm|cuda|xid|gsp' | tail -80
+  # Without the programs started and the asserts that repeat: they would push
+  # out the lines that say something.
+  dmesg 2>/dev/null | grep -iE 'nvidia|uvm|cuda|xid|gsp' | grep -vE 'EXECVE|identical repeats' | tail -100
   echo ""
   echo "== /proc/gpudbg"
   cat /proc/gpudbg 2>/dev/null
