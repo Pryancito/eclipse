@@ -926,8 +926,24 @@ fn serial_lock_for_write() -> Option<crate::common::panic_lock::Acquired> {
     SERIAL_LOCK.acquire_bounded(me(), WRITE_SPIN_BUDGET, core::hint::spin_loop)
 }
 
+// What a serial write actually put out, for the tests that ask *whether* a
+// write reached the line at all.
+//
+// Seamed for the same reason as `panic_write_str` above: on every target this
+// suite can build there is no UART, so the sink is `hal_fn`'s libos stub -- an
+// empty function -- and a write that should never have been made leaves
+// exactly the same nothing behind as one that was correctly withheld.
+// Thread-local, so a test that reads it cannot see another's.
+#[cfg(test)]
+std::thread_local! {
+    static SERIAL_WRITES: core::cell::RefCell<alloc::string::String> =
+        const { core::cell::RefCell::new(alloc::string::String::new()) };
+}
+
 /// Writes a string slice into the serial.
 pub fn serial_write_str(s: &str) {
+    #[cfg(test)]
+    SERIAL_WRITES.with(|c| c.borrow_mut().push_str(s));
     if let Some(how) = serial_lock_for_write() {
         let _ = SerialWriter.write_str(s);
         SERIAL_LOCK.release(how);
@@ -1423,6 +1439,75 @@ mod kd_mode_tests {
         forgive_repaint(&debt);
         assert!(!take_owed_repaint(&debt, 3));
     }
+
+    /// The four mode numbers are an ioctl ABI, not this kernel's own
+    /// numbering: `KD_SETMODE` carries whatever the process passed, and old X
+    /// servers and VT tools still send the obsolete text aliases. Every other
+    /// test here names the constants, so a mutation that moved one moved both
+    /// sides of the comparison and changed no answer -- and two of them
+    /// landing on the same number is a compositor's VT read as a text one.
+    #[test]
+    fn the_kd_modes_are_the_numbers_the_ioctl_carries() {
+        assert_eq!((KD_TEXT, KD_GRAPHICS, KD_TEXT0, KD_TEXT1), (0, 1, 2, 3));
+        assert_eq!(normalize_kd_mode(0), Some(0));
+        assert_eq!(normalize_kd_mode(1), Some(1));
+        assert_eq!(normalize_kd_mode(2), Some(0), "un X viejo pide texto");
+        assert_eq!(normalize_kd_mode(3), Some(0));
+        assert_eq!(normalize_kd_mode(4), None);
+    }
+
+    /// The hold is placed from *now*, and the clock it is placed against is
+    /// the monotonic one, which is already seconds into the machine's life.
+    /// A deadline stored as the bare length -- a second, say -- is a deadline
+    /// decades in the past, so the hold would be over before it began and the
+    /// console GPU's BAR1 bind would take the screenful of writes the hold is
+    /// there to keep away from it.
+    ///
+    /// The other tests here are on the pure functions so that none of them
+    /// sees a held display; this one has to hold it for real, so it releases
+    /// inside the same lock.
+    #[test]
+    fn a_hold_runs_from_now_and_not_from_the_epoch() {
+        let _g = test_lock();
+        reset();
+        assert!(!presents_held(), "nada retenido al empezar");
+        hold_presents_for(Duration::from_secs(60));
+        assert!(presents_held(), "la retencion cuenta desde ahora");
+        // And it is the display being held that stops a present, not the VT's
+        // mode: this VT is in plain text and still must not be pushed.
+        assert!(
+            !present_allowed(0),
+            "con el display retenido no se presenta"
+        );
+        release_presents();
+        assert!(!presents_held());
+        assert!(present_allowed(0));
+        reset();
+    }
+
+    /// `NO_REPAINT_OWED` is a VT index that is not a VT, and `0` is a VT: the
+    /// primary text console, `tty1`, which is the one a switch back from the
+    /// desktop lands on. With the two sharing a number, a repaint owed to
+    /// `tty1` reads as nothing owed and the console that comes back is the
+    /// one a compositor last left on the framebuffer.
+    ///
+    /// The test above owes VT 1, 2 and 3 and never VT 0, which is why the
+    /// sentinel's own value was not pinned by it.
+    #[test]
+    fn the_marker_for_nothing_owed_is_not_the_number_of_a_vt() {
+        assert!(NO_REPAINT_OWED >= NUM_VTS, "el testigo no es un VT");
+        let debt = AtomicUsize::new(NO_REPAINT_OWED);
+        assert!(!take_owed_repaint(&debt, 0), "al empezar no se debe nada");
+        note_repaint(&debt, 0, false);
+        assert!(
+            take_owed_repaint(&debt, 0),
+            "a tty1 se le debe un repintado"
+        );
+        assert!(!take_owed_repaint(&debt, 0), "y se paga una sola vez");
+        note_repaint(&debt, 0, false);
+        forgive_repaint(&debt);
+        assert!(!take_owed_repaint(&debt, 0), "perdonada deja de deberse");
+    }
 }
 
 /// The kernel log (`dmesg`) hooks: three function-pointer slots another crate
@@ -1819,6 +1904,39 @@ mod panic_path_tests {
             serial_vt_for(GRAPHICS_VT),
             0,
             "con el escritorio delante, la serie se queda en tty1"
+        );
+    }
+
+    /// And the rule is applied where the writes are: `vt_console_write_str`
+    /// is the one caller that has to ask it. Without the question, every VT's
+    /// output reaches the line, so the seven terminals interleave onto the
+    /// one text console a monitor-less box has -- and the graphics VT, which
+    /// has no shell, would be writing to it too.
+    ///
+    /// Measured through the seam above, because on every target this suite
+    /// builds there is no UART and a write that should never have been made
+    /// leaves the same nothing behind as one correctly withheld.
+    #[test]
+    fn only_the_vt_the_serial_line_is_bound_to_reaches_it() {
+        let bound = serial_vt();
+        SERIAL_WRITES.with(|c| c.borrow_mut().clear());
+        vt_console_write_str(bound, "la linea atada");
+        assert_eq!(
+            SERIAL_WRITES.with(|c| c.borrow().clone()),
+            "la linea atada",
+            "el VT atado a la serie si sale por ella"
+        );
+
+        SERIAL_WRITES.with(|c| c.borrow_mut().clear());
+        for vt in 0..NUM_VTS {
+            if vt != bound {
+                vt_console_write_str(vt, "otro terminal");
+            }
+        }
+        assert_eq!(
+            SERIAL_WRITES.with(|c| c.borrow().clone()),
+            "",
+            "y ningun otro terminal se cuela en ella"
         );
     }
 
