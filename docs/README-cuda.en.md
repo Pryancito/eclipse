@@ -144,12 +144,17 @@ the model's file, what the GPU holds is compared with the file.
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) loads the libraries ollama
 installs and asks the GPU for one operation at a time (quantized matrix times N
 columns, cuBLAS, flash attention), with the CPU's answer beside it: it says which
-rows and columns are wrong and whether they change between runs.
+rows and columns are wrong and whether they change between runs. The `model`
+group runs a whole model of the Qwen2 family (its file goes after the card) on
+the CPU and on the GPU and compares them layer by layer: the first wrong line
+names the operation that breaks. With `GGML_CUDA_DISABLE_FUSION=1` it compares
+every tensor; without it, only what each layer hands to the next.
 
 **`ollama-diag.sh`** (same directory) does both at once: `cuda-stress` with the
 model's file, then the same question to the model with one suspect changed at a
 time (flash attention, graphs, the pool, prompt batch, the other card, context, mmap,
-CUDA 12...). The line where the answer turns good says what is broken. All of it
+CUDA 12...). The line where the answer turns good says what is broken. It also
+sums the model's file before and after (its name is its sum) and collects the disk's messages. All of it
 goes in `/tmp/ollama-diag/report.txt`.
 
 ## Ollama (optional)

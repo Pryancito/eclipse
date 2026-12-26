@@ -145,13 +145,18 @@ con un tercer argumento, el fichero del modelo, compara la GPU con el fichero.
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) carga las bibliotecas que instala
 ollama y le pide a la GPU una operación cada vez (matriz cuantizada por N
 columnas, cuBLAS, flash attention), con la respuesta de la CPU al lado: dice qué
-filas y columnas salen mal y si cambian de una pasada a otra.
+filas y columnas salen mal y si cambian de una pasada a otra. El grupo `model`
+ejecuta un modelo entero de la familia Qwen2 (el fichero va detrás de la
+tarjeta) en la CPU y en la GPU y los compara capa a capa: la primera línea mala
+dice qué operación se rompe. Con `GGML_CUDA_DISABLE_FUSION=1` compara todos los
+tensores; sin él, solo lo que cada capa pasa a la siguiente.
 
 **`ollama-diag.sh`** (en la misma carpeta) hace las dos cosas de una vez: pasa
 `cuda-stress` con el fichero del modelo y luego le hace la misma pregunta al
 modelo cambiando un solo sospechoso cada vez (flash attention, grafos, el pool, el tamaño del lote, la otra
 tarjeta, la mitad de las capas, contexto, mmap, CUDA 12...). La línea en la que
-la respuesta pasa a ser buena dice qué falla. Todo queda en
+la respuesta pasa a ser buena dice qué falla. También suma el fichero del modelo
+antes y después (su nombre es su suma) y recoge los mensajes del disco. Todo queda en
 `/tmp/ollama-diag/report.txt`.
 
 Con `BOOTTRACE=cuda-probe` en cmdline, `/proc/bootprofile` lista syscalls

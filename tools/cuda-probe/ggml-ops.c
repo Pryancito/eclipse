@@ -17,11 +17,20 @@
 //           the batched product attention does without flash attention, which
 //           goes to cuBLAS too.
 //
+//   model   a whole model of the Qwen2 family, FILE, on a real prompt cut at 8,
+//           12, 16 and 41 tokens: the graph llama.cpp builds, its weights in
+//           one buffer, on the CPU and then on the GPU. The tensors of each
+//           layer are compared in the order they are made, so the first line
+//           that is wrong names the operation that breaks. ggml joins some
+//           operations into one and leaves what is between them unwritten:
+//           with GGML_CUDA_DISABLE_FUSION=1 every tensor is compared, without
+//           it only what each layer hands to the next.
+//
 // Each case is run twice: a wrong answer that changes from one run to the
 // next is a race, one that does not is a wrong calculation. When an answer is
 // wrong it says which rows and columns are.
 //
-// Usage: ggml-ops OLLAMA_LIB_DIR BACKEND_SO GROUP [DEVICE]
+// Usage: ggml-ops OLLAMA_LIB_DIR BACKEND_SO GROUP [DEVICE [FILE]]
 //   ggml-ops /usr/local/lib/ollama /usr/local/lib/ollama/cuda_v13/libggml-cuda.so mmq 1
 // One group per process: ggml ends the process when CUDA returns an error.
 // LD_LIBRARY_PATH has to name both directories.
@@ -32,6 +41,7 @@
 #include <math.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,6 +83,35 @@ static void (*b_set)(ggml_tensor *, const void *, size_t, size_t);
 static void (*b_get)(const ggml_tensor *, void *, size_t, size_t);
 static int (*b_compute)(backend_t, ggml_cgraph *);
 static size_t (*b_reg_count)(reg_t);
+// What only the model asks for.
+struct gguf_init_params {
+    bool no_alloc;
+    ggml_context **ctx;
+};
+typedef struct gguf_context gguf_context;
+static gguf_context *(*f_open)(const char *, struct gguf_init_params);
+static int64_t (*f_key)(const gguf_context *, const char *);
+static uint32_t (*f_u32)(const gguf_context *, int64_t);
+static float (*f_f32)(const gguf_context *, int64_t);
+static size_t (*f_arr_n)(const gguf_context *, int64_t);
+static int64_t (*f_tensor)(const gguf_context *, const char *);
+static size_t (*f_offset)(const gguf_context *, int64_t);
+static size_t (*f_data)(const gguf_context *);
+static int (*f_type)(const gguf_context *, int64_t);
+static ggml_tensor *(*g_rows)(ggml_context *, ggml_tensor *, ggml_tensor *);
+static ggml_tensor *(*g_norm)(ggml_context *, ggml_tensor *, float);
+static ggml_tensor *(*g_mul)(ggml_context *, ggml_tensor *, ggml_tensor *);
+static ggml_tensor *(*g_add)(ggml_context *, ggml_tensor *, ggml_tensor *);
+static ggml_tensor *(*g_swiglu)(ggml_context *, ggml_tensor *, ggml_tensor *);
+static ggml_tensor *(*g_cpy)(ggml_context *, ggml_tensor *, ggml_tensor *);
+static ggml_tensor *(*g_shape2)(ggml_context *, ggml_tensor *, int64_t, int64_t);
+static ggml_tensor *(*g_shape3)(ggml_context *, ggml_tensor *, int64_t, int64_t, int64_t);
+static ggml_tensor *(*g_view2)(ggml_context *, ggml_tensor *, int64_t, int64_t, size_t, size_t);
+static ggml_tensor *(*g_view3)(ggml_context *, ggml_tensor *, int64_t, int64_t, int64_t, size_t, size_t, size_t);
+static ggml_tensor *(*g_permute)(ggml_context *, ggml_tensor *, int, int, int, int);
+static ggml_tensor *(*g_rope)(ggml_context *, ggml_tensor *, ggml_tensor *, ggml_tensor *, int, int, int, float,
+                              float, float, float, float, float);
+static ggml_cgraph *(*g_graph_of)(ggml_context *, size_t, bool);
 static device_t (*b_reg_get)(reg_t, size_t);
 static backend_t (*b_dev_init)(device_t, const char *);
 static const char *(*b_dev_desc)(device_t);
@@ -83,7 +122,7 @@ static int failures, cases;
 static void hung(int sig)
 {
     (void)sig;
-    static const char m[] = "  HUNG: nothing for 120 s\n";
+    static const char m[] = "  HUNG: it took too long\n";
     _exit(write(1, m, sizeof m - 1) < 0 ? 4 : 3);
 }
 
@@ -334,6 +373,374 @@ static void flash(int heads, int kv_heads, int queries)
     free(m);
 }
 
+// --- a whole model ---------------------------------------------------------
+
+enum { LAYERS = 80, KEPT = 24, NODES = 8192, CELLS_OF = 256, I32 = 26 };
+
+struct made {
+    const char *name;
+    ggml_tensor *t;
+    int whole; // what the next layer reads: there with or without fusion
+};
+
+struct model {
+    gguf_context *file;
+    FILE *data;
+    int64_t embd, heads, kv_heads, ff, layers, vocab;
+    float base, eps;
+};
+
+struct running {
+    ggml_context *weights_ctx, *ctx;
+    buffer_t weights, buffer;
+    ggml_tensor *input, *positions, *mask, *out_id;
+    ggml_tensor *norm1[LAYERS], *norm2[LAYERS], *q[LAYERS], *k[LAYERS], *v[LAYERS], *qb[LAYERS], *kb[LAYERS],
+        *vb[LAYERS], *o[LAYERS], *up[LAYERS], *gate[LAYERS], *down[LAYERS], *cache_k, *cache_v, *norm, *output;
+    struct made made[LAYERS * KEPT];
+    int count;
+    ggml_cgraph *graph;
+};
+
+static uint32_t number_of(struct model *m, const char *key)
+{
+    int64_t id = f_key(m->file, key);
+    if (id < 0) {
+        printf("no %s in the file: not a model of the Qwen2 family\n", key);
+        exit(2);
+    }
+    return f_u32(m->file, id);
+}
+
+static ggml_tensor *weight(struct model *m, ggml_context *ctx, const char *name, int64_t w, int64_t h)
+{
+    int64_t id = f_tensor(m->file, name);
+    if (id < 0) {
+        printf("no tensor %s\n", name);
+        exit(2);
+    }
+    int64_t ne[4] = {w, h, 1, 1};
+    return g_new(ctx, f_type(m->file, id), 4, ne);
+}
+
+static void read_weight(struct model *m, const char *name, ggml_tensor *t)
+{
+    size_t bytes = g_nbytes(t);
+    void *p = malloc(bytes);
+    long at = (long)(f_data(m->file) + f_offset(m->file, f_tensor(m->file, name)));
+    if (!p || fseek(m->data, at, SEEK_SET) != 0 || fread(p, 1, bytes, m->data) != bytes) {
+        printf("cannot read %s\n", name);
+        exit(2);
+    }
+    b_set(t, p, 0, bytes);
+    free(p);
+}
+
+// Every weight, once to declare it and once more to read it.
+static void weights(struct model *m, struct running *r, int read)
+{
+    static const struct {
+        const char *name;
+        size_t at;
+    } per_layer[] = {
+        {"attn_norm.weight", offsetof(struct running, norm1)}, {"ffn_norm.weight", offsetof(struct running, norm2)},
+        {"attn_q.weight", offsetof(struct running, q)},        {"attn_k.weight", offsetof(struct running, k)},
+        {"attn_v.weight", offsetof(struct running, v)},        {"attn_q.bias", offsetof(struct running, qb)},
+        {"attn_k.bias", offsetof(struct running, kb)},         {"attn_v.bias", offsetof(struct running, vb)},
+        {"attn_output.weight", offsetof(struct running, o)},   {"ffn_up.weight", offsetof(struct running, up)},
+        {"ffn_gate.weight", offsetof(struct running, gate)},   {"ffn_down.weight", offsetof(struct running, down)},
+    };
+    int64_t e = m->embd, kv = e / m->heads * m->kv_heads;
+    const int64_t shape[][2] = {{e, 1}, {e, 1}, {e, e}, {e, kv}, {e, kv}, {e, 1},
+                                {kv, 1}, {kv, 1}, {e, e}, {e, m->ff}, {e, m->ff}, {m->ff, e}};
+    char name[64];
+    for (int l = 0; l < m->layers; l++)
+        for (size_t i = 0; i < sizeof per_layer / sizeof *per_layer; i++) {
+            ggml_tensor **t = (ggml_tensor **)((char *)r + per_layer[i].at) + l;
+            snprintf(name, sizeof name, "blk.%d.%s", l, per_layer[i].name);
+            if (read)
+                read_weight(m, name, *t);
+            else
+                *t = weight(m, r->weights_ctx, name, shape[i][0], shape[i][1]);
+        }
+    const char *out = f_tensor(m->file, "output.weight") >= 0 ? "output.weight" : "token_embd.weight";
+    if (read) {
+        read_weight(m, "output_norm.weight", r->norm);
+        read_weight(m, out, r->output);
+    } else {
+        r->norm = weight(m, r->weights_ctx, "output_norm.weight", e, 1);
+        r->output = weight(m, r->weights_ctx, out, e, m->vocab);
+    }
+}
+
+static ggml_tensor *keep(struct running *r, const char *name, ggml_tensor *t, int is_whole)
+{
+    r->made[r->count++] = (struct made){name, t, is_whole};
+    return t;
+}
+
+// llama.cpp's graph for Qwen2 with flash attention, for `n` tokens at once
+// into an empty cache of CELLS_OF cells.
+static void build(struct model *m, struct running *r, int n)
+{
+    struct ggml_init_params params = {64 << 20, NULL, true};
+    ggml_context *c = r->ctx = g_init(params);
+    int64_t e = m->embd, head = e / m->heads, kv = head * m->kv_heads, layers = m->layers;
+    r->input = g_new(c, F32, 2, (int64_t[]){e, n});
+    r->positions = g_new(c, I32, 1, (int64_t[]){n});
+    r->mask = g_new(c, F16, 2, (int64_t[]){CELLS_OF, n});
+    r->out_id = g_new(c, I32, 1, (int64_t[]){1});
+    r->cache_k = g_new(c, F16, 2, (int64_t[]){kv * CELLS_OF, layers});
+    r->cache_v = g_new(c, F16, 2, (int64_t[]){kv * CELLS_OF, layers});
+    r->graph = g_graph_of(c, NODES, false);
+    r->count = 0;
+    size_t row = g_row_size(F16, kv), layer = row * CELLS_OF;
+    ggml_tensor *in = r->input;
+    for (int l = 0; l < layers; l++) {
+        ggml_tensor *x = keep(r, "attention norm", g_mul(c, g_norm(c, in, m->eps), r->norm1[l]), 0);
+        ggml_tensor *q = keep(r, "q", g_add(c, g_mul_mat(c, r->q[l], x), r->qb[l]), 0);
+        ggml_tensor *k = keep(r, "k", g_add(c, g_mul_mat(c, r->k[l], x), r->kb[l]), 0);
+        ggml_tensor *v = keep(r, "v", g_add(c, g_mul_mat(c, r->v[l], x), r->vb[l]), 0);
+        // GGML_ROPE_TYPE_NEOX
+        q = keep(r, "q turned (rope)", g_rope(c, g_shape3(c, q, head, m->heads, n), r->positions, NULL, (int)head, 2,
+                                              32768, m->base, 1, 0, 1, 32, 1), 0);
+        k = keep(r, "k turned (rope)", g_rope(c, g_shape3(c, k, head, m->kv_heads, n), r->positions, NULL,
+                                              (int)head, 2, 32768, m->base, 1, 0, 1, 32, 1), 0);
+        ggml_tensor *to_k = g_view2(c, r->cache_k, kv, n, row, layer * (size_t)l);
+        ggml_tensor *to_v = g_view2(c, r->cache_v, kv, n, row, layer * (size_t)l);
+        g_expand(r->graph, q);
+        g_expand(r->graph, g_cpy(c, g_shape2(c, k, kv, n), to_k));
+        g_expand(r->graph, g_cpy(c, v, to_v));
+        size_t one = g_row_size(F16, head);
+        k = g_permute(c, g_view3(c, r->cache_k, head, m->kv_heads, CELLS_OF, one, row, layer * (size_t)l), 0, 2, 1, 3);
+        v = g_permute(c, g_view3(c, r->cache_v, head, m->kv_heads, CELLS_OF, one, row, layer * (size_t)l), 0, 2, 1, 3);
+        x = g_flash(c, g_permute(c, q, 0, 2, 1, 3), k, v, r->mask, 1.0f / sqrtf((float)head), 0, 0);
+        g_prec(x, 10); // GGML_PREC_F32
+        keep(r, "flash attention", x, 0);
+        x = keep(r, "attention out", g_mul_mat(c, r->o[l], g_shape2(c, x, e, n)), 0);
+        if (l == layers - 1) { // only the last token goes on
+            x = g_rows(c, x, r->out_id);
+            in = g_rows(c, in, r->out_id);
+        }
+        ggml_tensor *mid = keep(r, "plus the input", g_add(c, x, in), 1);
+        x = keep(r, "feed-forward norm", g_mul(c, g_norm(c, mid, m->eps), r->norm2[l]), 0);
+        ggml_tensor *up = keep(r, "up", g_mul_mat(c, r->up[l], x), 0);
+        ggml_tensor *gate = keep(r, "gate", g_mul_mat(c, r->gate[l], x), 0);
+        x = keep(r, "up by gate (swiglu)", g_swiglu(c, gate, up), 0);
+        x = keep(r, "down", g_mul_mat(c, r->down[l], x), 0);
+        in = keep(r, "LAYER OUT", g_add(c, x, mid), 1);
+    }
+    ggml_tensor *x = keep(r, "final norm", g_mul(c, g_norm(c, in, m->eps), r->norm), 0);
+    g_expand(r->graph, keep(r, "logits", g_mul_mat(c, r->output, x), 1));
+}
+
+static int start_model(struct model *m, struct running *r, backend_t on)
+{
+    struct ggml_init_params params = {16 << 20, NULL, true};
+    r->weights_ctx = g_init(params);
+    weights(m, r, 0);
+    r->weights = b_alloc(r->weights_ctx, on);
+    if (!r->weights)
+        return 0;
+    weights(m, r, 1);
+    return 1;
+}
+
+static int compute(struct model *m, struct running *r, backend_t on, const float *input, int n)
+{
+    build(m, r, n);
+    r->buffer = b_alloc(r->ctx, on);
+    if (!r->buffer)
+        return 0;
+    size_t cells = (size_t)n * CELLS_OF;
+    float *f = malloc(cells * 4);
+    uint16_t *h = malloc(cells * 2);
+    void *zero = calloc(1, g_nbytes(r->cache_k));
+    int32_t *at = malloc((size_t)n * 4), last = n - 1;
+    if (!f || !h || !zero || !at)
+        exit(2);
+    for (int i = 0; i < n; i++) {
+        at[i] = i;
+        for (int c = 0; c < CELLS_OF; c++)
+            f[i * CELLS_OF + c] = c <= i ? 0.0f : -INFINITY;
+    }
+    g_to_f16(f, h, (int64_t)cells);
+    b_set(r->input, input, 0, g_nbytes(r->input));
+    b_set(r->positions, at, 0, g_nbytes(r->positions));
+    b_set(r->mask, h, 0, g_nbytes(r->mask));
+    b_set(r->out_id, &last, 0, 4);
+    b_set(r->cache_k, zero, 0, g_nbytes(r->cache_k));
+    b_set(r->cache_v, zero, 0, g_nbytes(r->cache_v));
+    free(f);
+    free(h);
+    free(zero);
+    free(at);
+    return b_compute(on, r->graph) == 0;
+}
+
+static void done(struct running *r)
+{
+    if (r->buffer)
+        b_buffer_free(r->buffer);
+    r->buffer = NULL;
+    g_free(r->ctx);
+}
+
+static int most_likely(const float *p, size_t n)
+{
+    size_t best = 0;
+    for (size_t i = 1; i < n; i++)
+        if (!(p[i] <= p[best]))
+            best = i;
+    return (int)best;
+}
+
+// "What is the capital of France? Answer with one word." as Qwen2.5's own
+// chat template writes it.
+static const int32_t prompt[] = {151644, 8948,  198,   2610,  525, 1207, 16948, 11,   3465,   553,    54364,
+                                 14817,  13,    1446,  525,   264, 10950, 17847, 13,  151645, 198,    151644,
+                                 872,    198,   3838,  374,   279, 6722, 315,   9625, 30,     21806,  448,
+                                 825,    3409,  13,    151645, 198, 151644, 77091, 198};
+
+static void model(const char *path)
+{
+    static struct running on_cpu, on_gpu;
+    struct model m;
+    memset(&m, 0, sizeof m);
+    m.file = f_open(path, (struct gguf_init_params){true, NULL});
+    m.data = fopen(path, "rb");
+    if (!m.file || !m.data) {
+        printf("cannot open %s\n", path);
+        exit(2);
+    }
+    m.embd = number_of(&m, "qwen2.embedding_length");
+    m.heads = number_of(&m, "qwen2.attention.head_count");
+    m.kv_heads = number_of(&m, "qwen2.attention.head_count_kv");
+    m.ff = number_of(&m, "qwen2.feed_forward_length");
+    m.layers = number_of(&m, "qwen2.block_count");
+    int64_t id = f_key(m.file, "qwen2.rope.freq_base");
+    m.base = id >= 0 ? f_f32(m.file, id) : 1000000.0f;
+    id = f_key(m.file, "qwen2.attention.layer_norm_rms_epsilon");
+    m.eps = id >= 0 ? f_f32(m.file, id) : 1e-6f;
+    id = f_key(m.file, "tokenizer.ggml.tokens");
+    m.vocab = id >= 0 ? (int64_t)f_arr_n(m.file, id) : 0;
+    if (m.layers > LAYERS || m.vocab < 1) {
+        printf("%d layers and %d tokens: not a model this knows\n", (int)m.layers, (int)m.vocab);
+        exit(2);
+    }
+    const char *off = getenv("GGML_CUDA_DISABLE_FUSION");
+    int all = off && *off && strcmp(off, "0");
+    printf("%d layers of %d, %d heads over %d, %s\n", (int)m.layers, (int)m.embd, (int)m.heads, (int)m.kv_heads,
+           all ? "nothing fused: every tensor compared" : "as llama.cpp runs it: what each layer hands on");
+
+    // The embeddings are looked up on the CPU, as ollama leaves them there.
+    enum { MOST = sizeof prompt / sizeof *prompt };
+    float *input = malloc((size_t)m.embd * MOST * 4);
+    ggml_context *ctx = g_init((struct ggml_init_params){4 << 20, NULL, true});
+    ggml_tensor *table = weight(&m, ctx, "token_embd.weight", m.embd, m.vocab);
+    ggml_tensor *tokens = g_new(ctx, I32, 1, (int64_t[]){MOST});
+    ggml_tensor *looked = g_rows(ctx, table, tokens);
+    ggml_cgraph *graph = g_graph(ctx);
+    g_expand(graph, looked);
+    buffer_t buffer = b_alloc(ctx, cpu);
+    if (!input || !buffer)
+        exit(2);
+    read_weight(&m, "token_embd.weight", table);
+    int32_t ids[MOST];
+    for (int i = 0; i < MOST; i++)
+        ids[i] = prompt[i] % (int32_t)m.vocab;
+    b_set(tokens, ids, 0, sizeof ids);
+    b_compute(cpu, graph);
+    b_get(looked, input, 0, (size_t)m.embd * MOST * 4);
+    b_buffer_free(buffer);
+    g_free(ctx);
+
+    alarm(300);
+    if (!start_model(&m, &on_cpu, cpu) || !start_model(&m, &on_gpu, gpu)) {
+        printf("no memory for the weights\n");
+        exit(2);
+    }
+    static const int lengths[] = {8, 12, 16, MOST};
+    for (int i = 0; i < 4; i++) {
+        int n = lengths[i], first = 1, wrong = 0, lines = 0;
+        alarm(300);
+        cases++;
+        printf("  %2d tokens: ", n);
+        fflush(stdout);
+        if (!compute(&m, &on_cpu, cpu, input, n) || !compute(&m, &on_gpu, gpu, input, n)) {
+            printf("NOT RUN\n");
+            failures++;
+            done(&on_cpu);
+            done(&on_gpu);
+            continue;
+        }
+        int token[2] = {0, 0};
+        double most = 0;
+        for (int t = 0; t < on_cpu.count; t++) {
+            struct made *a = &on_cpu.made[t], *b = &on_gpu.made[t];
+            if (!all && !a->whole)
+                continue;
+            size_t bytes = g_nbytes(a->t), count = bytes / 4, nan = 0, at = 0;
+            float *want = malloc(bytes), *got = malloc(bytes);
+            if (!want || !got)
+                exit(2);
+            b_get(a->t, want, 0, bytes);
+            b_get(b->t, got, 0, bytes);
+            // By token: the first one's activations are hundreds of times the
+            // others', and would hide an error in those.
+            int layer = t / 15, one = t >= on_cpu.count - 2 || (layer == m.layers - 1 && t % 15 >= 8);
+            size_t width = count / (size_t)(one ? 1 : n);
+            double err = 0, sum = 0, nmse = 0, worst = -1, big = 0;
+            for (size_t k = 0; k < count; k++) {
+                double d = isfinite(got[k]) ? fabs((double)got[k] - want[k]) : INFINITY;
+                nan += !isfinite(got[k]);
+                err += isfinite(got[k]) ? d * d : 0;
+                sum += (double)want[k] * want[k];
+                big = fabs(want[k]) > big ? fabs(want[k]) : big;
+                if (d > worst) {
+                    worst = d;
+                    at = k;
+                }
+                if ((k + 1) % width == 0) {
+                    double row = err / (sum > 0 ? sum : 1);
+                    nmse = row > nmse ? row : nmse;
+                    err = sum = 0;
+                }
+            }
+            int bad = nan || nmse > 0.1;
+            wrong += bad;
+            most = nmse > most ? nmse : most;
+            // From the first wrong one, a few in a row show how it spreads.
+            if (bad && lines < 12) {
+                if (first)
+                    printf("WRONG\n");
+                first = 0;
+                lines++;
+                if (t < on_cpu.count - 2)
+                    printf("      layer %2d %-20s", layer, a->name);
+                else
+                    printf("      %-29s", a->name);
+                printf(" error %.1e, %zu NaN of %zu; worst at token %zu, number %zu: %g, not %g (largest %g)\n", nmse,
+                       nan, count, at / width, at % width, got[at], want[at], big);
+            }
+            if (t == on_cpu.count - 1) {
+                token[0] = most_likely(want, count);
+                token[1] = most_likely(got, count);
+            }
+            free(want);
+            free(got);
+        }
+        if (!wrong)
+            printf("ok, largest error %.1e, ", most);
+        else
+            printf("      %d tensors wrong, ", wrong);
+        printf("next token %d on the CPU, %d on the GPU\n", token[0], token[1]);
+        failures += wrong != 0;
+        done(&on_cpu);
+        done(&on_gpu);
+    }
+    alarm(0);
+}
+
 static void *base;
 static void *need(void *lib, const char *name)
 {
@@ -413,7 +820,8 @@ static backend_t start(void *lib, size_t device, int say)
 int main(int argc, char **argv)
 {
     if (argc < 4) {
-        printf("usage: ggml-ops OLLAMA_LIB_DIR BACKEND_SO mmq|flash|blas-f32|blas-f16|attention [DEVICE]\n");
+        printf("usage: ggml-ops OLLAMA_LIB_DIR BACKEND_SO mmq|flash|blas-f32|blas-f16|attention [DEVICE]\n"
+               "       ggml-ops OLLAMA_LIB_DIR BACKEND_SO model DEVICE FILE\n");
         return 2;
     }
     const char *group = argv[3];
@@ -441,6 +849,30 @@ int main(int argc, char **argv)
     GET(b_reg_get, "ggml_backend_reg_dev_get");
     GET(b_dev_init, "ggml_backend_dev_init");
     GET(b_dev_desc, "ggml_backend_dev_description");
+    if (!strcmp(group, "model")) {
+        GET(f_open, "gguf_init_from_file");
+        GET(f_key, "gguf_find_key");
+        GET(f_u32, "gguf_get_val_u32");
+        GET(f_f32, "gguf_get_val_f32");
+        GET(f_arr_n, "gguf_get_arr_n");
+        GET(f_tensor, "gguf_find_tensor");
+        GET(f_offset, "gguf_get_tensor_offset");
+        GET(f_data, "gguf_get_data_offset");
+        GET(f_type, "gguf_get_tensor_type");
+        GET(g_rows, "ggml_get_rows");
+        GET(g_norm, "ggml_rms_norm");
+        GET(g_mul, "ggml_mul");
+        GET(g_add, "ggml_add");
+        GET(g_swiglu, "ggml_swiglu_split");
+        GET(g_cpy, "ggml_cpy");
+        GET(g_shape2, "ggml_reshape_2d");
+        GET(g_shape3, "ggml_reshape_3d");
+        GET(g_view2, "ggml_view_2d");
+        GET(g_view3, "ggml_view_3d");
+        GET(g_permute, "ggml_permute");
+        GET(g_rope, "ggml_rope_ext");
+        GET(g_graph_of, "ggml_new_graph_custom");
+    }
     cpu = start(best_cpu(argv[1]), 0, 0);
     void *lib = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
@@ -473,6 +905,8 @@ int main(int argc, char **argv)
             flash(12, 2, queries[i]); // the 1.5B model's heads
         for (int i = 0; i < 10; i++)
             flash(28, 4, queries[i]); // the 7B model's
+    } else if (!strcmp(group, "model") && argc > 5) {
+        model(argv[5]);
     } else {
         printf("ggml-ops: no group %s\n", group);
         return 2;

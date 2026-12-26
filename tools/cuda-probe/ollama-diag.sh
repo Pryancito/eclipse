@@ -20,6 +20,7 @@
 #                   (ONLY=none: no model at all)
 #   SKIP_STRESS=1   without cuda-stress
 #   SKIP_OPS=1      without ggml-ops
+#   OPS             only the groups named, e.g. OPS=model
 set -u
 
 MODEL=${1:-qwen2.5-coder:7b}
@@ -98,6 +99,21 @@ for loaded in $(curl -s -m 10 http://127.0.0.1:11434/api/ps 2>/dev/null |
     -d "{\"model\":\"$loaded\",\"keep_alive\":0}" >/dev/null
 done
 
+# --- the file --------------------------------------------------------------
+# Its name is its sum. Before and after the GPU has worked: a read that comes
+# out wrong only afterwards is memory somebody else wrote over.
+sum_file() {
+  got=$(sha256sum "$BLOB" 2>&1 | cut -d' ' -f1)
+  if [ "$got" = "$digest" ]; then
+    say "the model's file, $1: as its name says"
+  else
+    say "the model's file, $1: WRONG, reads as $got"
+  fi
+}
+say ""
+say "== the file"
+sum_file before
+
 # --- the bytes -------------------------------------------------------------
 if [ -z "${SKIP_STRESS:-}" ]; then
   say ""
@@ -130,11 +146,13 @@ ops() {
   group=$1
   device=$2
   shift 2
-  say "-- $group, GPU $device"
+  status=0
+  case " ${OPS:-$group} " in *" $group "*) ;; *) return 0 ;; esac
+  say "-- $group, GPU $device $*"
   # The driver and cuBLAS say why a call failed only when asked to.
   env LD_LIBRARY_PATH="$OLLAMA_LIB:$CUDA_LIB" CUDA_LOG_FILE=stderr \
     CUBLAS_LOGERROR_DBG=1 CUBLAS_LOGWARN_DBG=1 CUBLAS_LOGDEST_DBG=stderr "$@" \
-    "$OUT/ggml-ops" "$OLLAMA_LIB" "$CUDA_LIB/libggml-cuda.so" "$group" "$device" >"$OUT/ops-$group-$device.txt" 2>&1
+    "$OUT/ggml-ops" "$OLLAMA_LIB" "$CUDA_LIB/libggml-cuda.so" "$group" "$device" "$BLOB" >"$OUT/ops-$group-$device.txt" 2>&1
   status=$?
   cut -c1-300 "$OUT/ops-$group-$device.txt" | head -250 | tee -a "$REPORT"
   [ $status -le 1 ] || say "ended with status $status"
@@ -163,6 +181,10 @@ if [ -z "${SKIP_OPS:-}" ]; then
       ops "$group" 0
       [ $status -le 1 ] || [ -n "$failed" ] || failed=$group
     done
+    # The model itself, layer by layer: each operation apart, and then joined
+    # as llama.cpp runs them.
+    ops model 0 GGML_CUDA_DISABLE_FUSION=1
+    ops model 0
     # Once more with every call into the driver written down, for the last ones
     # before an error.
     trace=$(fetch nvtrace.c)
@@ -193,7 +215,8 @@ ask() {
     case " $ONLY " in *" $what "*) ;; *) return 0 ;; esac
   fi
   log=$OUT/$what.log
-  env OLLAMA_HOST=127.0.0.1:"$PORT" OLLAMA_MODELS="$MODELS" HOME="${HOME:-/root}" \
+  env CUDA_LOG_FILE=stderr CUBLAS_LOGERROR_DBG=1 CUBLAS_LOGWARN_DBG=1 CUBLAS_LOGDEST_DBG=stderr \
+    OLLAMA_HOST=127.0.0.1:"$PORT" OLLAMA_MODELS="$MODELS" HOME="${HOME:-/root}" \
     OLLAMA_DEBUG=1 "$@" ollama serve >"$log" 2>&1 &
   SERVER=$!
   n=0
@@ -222,7 +245,7 @@ ask() {
   say "$(printf '%-12s %-9s [%s] %s' "$what" "$verdict" "$text" "$layers")"
   # llama.cpp says which call failed, and where, only in its log.
   if [ "$verdict" = ERROR ] || [ "$verdict" = "NO ANSWER" ]; then
-    grep -iE 'error|abort|assert|fail|\.cu:|\.cpp:' "$log" | grep -v 'level=DEBUG' | cut -c1-300 | tail -15 |
+    grep -iE 'error|abort|assert|fail|cublas|\.cu:|\.cpp:' "$log" | grep -v 'level=DEBUG' | cut -c1-300 | tail -15 |
       sed 's/^/    | /' | tee -a "$REPORT"
   fi
   stop_server
@@ -283,6 +306,9 @@ if [ "$MODEL" = qwen2.5-coder:7b ] && [ -f "$MODELS/manifests/registry.ollama.ai
 fi
 
 say ""
+sum_file after
+
+say ""
 say "good: ${good:- none}"
 say "wrong:${wrong:- none}"
 
@@ -292,6 +318,10 @@ say "wrong:${wrong:- none}"
   # Without the programs started and the asserts that repeat: they would push
   # out the lines that say something.
   dmesg 2>/dev/null | grep -iE 'nvidia|uvm|cuda|xid|gsp' | grep -vE 'EXECVE|identical repeats' | tail -100
+  echo ""
+  echo "== kernel log, the disk"
+  dmesg 2>/dev/null | grep -iE 'nvme|ahci|sata|btrfs|ext4|eclipsefs|page.?cache|i/o|csum|checksum|corrupt|iommu|dmar|panic' |
+    grep -v EXECVE | tail -60
   echo ""
   echo "== /proc/gpudbg"
   cat /proc/gpudbg 2>/dev/null
