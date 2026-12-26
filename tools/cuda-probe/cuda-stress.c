@@ -482,11 +482,61 @@ static int long_kernel(CUfunction f, CUdeviceptr d, unsigned *host, CUstream s)
     return ok;
 }
 
+// Whether a wrong word is what the whole-allocation write left at that byte:
+// then this window's own copy never landed there, or the kernel worked
+// somewhere else -- which is a mapping that does not agree with itself, not
+// arithmetic that came out wrong.
+static int left_by_the_big_write(unsigned got, unsigned long long at_byte)
+{
+    enum { CHUNK = 16 << 20 };
+    unsigned chunk = (unsigned)(at_byte / CHUNK);
+    size_t i = (size_t)((at_byte % CHUNK) / 4);
+    unsigned was = word(0x20000 + chunk, i);
+    // Raw, or taken through the chain: the launches run on whatever is there,
+    // so both say the same thing about the copy.
+    return got == was || got == lcg_expect(was, CHAIN, 1);
+}
+
+// Where a value belongs in this window, or -1: the expected answers put in a
+// table so that a word that came back wrong can be looked up in it. If the
+// bytes that come back are the RIGHT answers in the WRONG places, the memory
+// is being read with a different layout (a pitch mapping read as block
+// linear, say), which is a mapping that disagrees with the one the copies
+// used -- not arithmetic that came out wrong.
+enum { TABLE_BITS = 19, TABLE_SIZE = 1 << TABLE_BITS };
+
+static unsigned *expected_table(unsigned seed)
+{
+    unsigned *t = calloc(TABLE_SIZE, sizeof *t);
+    if (!t)
+        return NULL;
+    for (size_t i = 0; i < K_WORDS; i++) {
+        unsigned v = lcg_expect(word(seed, i), CHAIN, 1);
+        size_t h = (v * 2654435761u) >> (32 - TABLE_BITS);
+        while (t[h])
+            h = (h + 1) & (TABLE_SIZE - 1);
+        t[h] = (unsigned)i + 1; // 0 is "empty", so indices are stored +1
+    }
+    return t;
+}
+
+static long table_find(const unsigned *t, unsigned seed, unsigned got)
+{
+    size_t h = (got * 2654435761u) >> (32 - TABLE_BITS);
+    for (size_t n = 0; n < TABLE_SIZE && t[h]; n++, h = (h + 1) & (TABLE_SIZE - 1)) {
+        size_t i = t[h] - 1;
+        if (lcg_expect(word(seed, i), CHAIN, 1) == got)
+            return (long)i;
+    }
+    return -1;
+}
+
 // A 1 MiB window of a buffer, taken through the same dependent chain as the
 // `chain` step: what a kernel sees at this offset, as opposed to what a copy
-// sees.
+// sees. `in_big` tells the diagnosis that the window is inside the big
+// allocation, so a word can be compared with what the big write put there.
 static int window(CUfunction f, CUdeviceptr at, unsigned *host, CUstream s, const char *where,
-                  unsigned long long off)
+                  unsigned long long off, int in_big)
 {
     unsigned seed = 8000 + (unsigned)(off >> 20);
     fill(host, K_WORDS, seed);
@@ -498,12 +548,56 @@ static int window(CUfunction f, CUdeviceptr at, unsigned *host, CUstream s, cons
             return 0;
     if (!call("sync", c_stream_sync(s)) || !call("DtoH", c_dtoh(host, at, K_BYTES)))
         return 0;
-    if (!chain_check(host, K_WORDS, seed, CHAIN, 1, (int)(off >> 20))) {
-        printf("  %-10s that window is %s, at byte %#llx of the allocation\n", step, where, off);
-        return 0;
+    size_t bad = 0, first = K_WORDS;
+    for (size_t i = 0; i < K_WORDS; i++)
+        if (host[i] != lcg_expect(word(seed, i), CHAIN, 1)) {
+            if (first == K_WORDS)
+                first = i;
+            bad++;
+        }
+    alarm(0);
+    if (!bad) {
+        printf("  %-10s %-26s (byte %#llx) ok\n", step, where, off);
+        return 1;
     }
-    printf("  %-10s %-28s (byte %#llx) ok\n", step, where, off);
-    return 1;
+    unsigned got = host[first];
+    const char *what = "garbage";
+    if (got == word(seed, first))
+        what = "the input untouched: no launch reached it";
+    else if (got == 0)
+        what = "zero";
+    else if (in_big && left_by_the_big_write(got, off + (unsigned long long)first * 4))
+        what = "what the WHOLE-ALLOCATION WRITE left here: this window's copy never landed";
+    else
+        for (int j = 1; j < CHAIN; j++)
+            if (got == lcg_expect(word(seed, first), j, 1)) {
+                what = "the answer of a SHORTER CHAIN: a launch was lost";
+                break;
+            }
+    printf("  %-10s %-26s (byte %#llx) WRONG: %zu of %d words, from word %zu (byte %#llx) = %#x: %s\n", step,
+           where, off, bad, K_WORDS, first, off + (unsigned long long)first * 4, got, what);
+    // And the question that tells a bad mapping from bad arithmetic: are
+    // these the right answers, in the wrong places?
+    unsigned *t = expected_table(seed);
+    if (t) {
+        size_t moved = 0, looked = 0;
+        long shown = table_find(t, seed, got);
+        for (size_t i = first; i < K_WORDS && looked < 4096; i++)
+            if (host[i] != lcg_expect(word(seed, i), CHAIN, 1)) {
+                looked++;
+                moved += table_find(t, seed, host[i]) >= 0;
+            }
+        if (shown >= 0)
+            printf("  %-10s   that word belongs at word %ld, %+ld bytes from where it was read\n", step,
+                   shown, ((long)shown - (long)first) * 4);
+        printf("  %-10s   %zu of the first %zu wrong words hold an answer that belongs ELSEWHERE in this "
+               "window: %s\n",
+               step, moved, looked,
+               moved * 4 >= looked * 3 ? "the memory is read with a DIFFERENT LAYOUT, not miscomputed"
+                                       : "so most of them are not just displaced");
+        free(t);
+    }
+    return 0;
 }
 
 // ONE allocation bigger than 4 GiB, the shape ggml gives a model's weights.
@@ -565,11 +659,39 @@ static int big(CUfunction f, CUstream s)
     // And what the kernels see there, which is a different path from the copy
     // engine's: the start, both sides of the 4 GiB mark, and the far end.
     if (ok && !bad && f) {
+        // The control first, and it is the one that matters: the very same
+        // window code on a small allocation of its own. Wrong here too and
+        // the probe is what is broken; right here and wrong inside the big
+        // allocation, and it is the big allocation.
+        CUdeviceptr own = 0;
+        if (call("cuMemAlloc", c_alloc(&own, (size_t)K_BYTES * 4))) {
+            ok &= window(f, own, buf, s, "control: its own 4 MiB", 0, 0);
+            c_free(own);
+        }
+        // Then where inside the allocation it starts going wrong, which is
+        // the number that names the bug.
         const unsigned long long g4 = 4ull << 30;
-        ok &= window(f, d, buf, s, "the start", 0);
-        ok &= window(f, d + (g4 - K_BYTES), buf, s, "just below the 4 GiB mark", g4 - K_BYTES);
-        ok &= window(f, d + g4, buf, s, "just above the 4 GiB mark", g4);
-        ok &= window(f, d + (bytes - K_BYTES), buf, s, "the far end", bytes - K_BYTES);
+        unsigned long long marks[16];
+        int nm = 0;
+        marks[nm++] = 0;
+        for (unsigned long long m = 64ull << 20; m <= 3ull << 30 && nm < 12; m *= 2)
+            marks[nm++] = m;
+        if (bytes > g4 + K_BYTES) {
+            marks[nm++] = g4 - K_BYTES;
+            marks[nm++] = g4;
+        }
+        marks[nm++] = bytes - K_BYTES;
+        for (int k = 0; k < nm; k++) {
+            if (marks[k] + K_BYTES > bytes)
+                continue;
+            char name[48];
+            snprintf(name, sizeof name, "%llu MiB in%s", marks[k] >> 20,
+                     marks[k] == g4            ? ", just over 4 GiB"
+                     : marks[k] == g4 - K_BYTES ? ", just under 4 GiB"
+                     : marks[k] == 0            ? " (the start)"
+                                                : "");
+            ok &= window(f, d + marks[k], buf, s, name, marks[k], 1);
+        }
     }
     c_free(d);
     free(buf);
