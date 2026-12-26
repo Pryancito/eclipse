@@ -677,8 +677,252 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use io::StdIoWrapper;
+    use io::{IoBase, StdIoWrapper};
+    use std::collections::BTreeMap;
     use std::io::Cursor;
+
+    /// A FAT laid out sparsely: the bytes that were written, and zeros
+    /// everywhere else. It is what a disk looks like, not what the table
+    /// code decides, so it measures the code rather than repeating it --
+    /// and it is the only way to reach the far end of a FAT32 table,
+    /// whose last entries live a gigabyte into the stream and cannot be
+    /// held in a `Vec`.
+    #[derive(Default)]
+    struct SparseFat {
+        bytes: BTreeMap<u64, u8>,
+        pos: u64,
+    }
+
+    impl SparseFat {
+        fn get(&self, at: u64) -> u8 {
+            self.bytes.get(&at).copied().unwrap_or(0)
+        }
+
+        fn entry32(&self, cluster: u32) -> u32 {
+            let at = u64::from(cluster) * 4;
+            u32::from_le_bytes([self.get(at), self.get(at + 1), self.get(at + 2), self.get(at + 3)])
+        }
+
+        fn entry16(&self, cluster: u32) -> u16 {
+            let at = u64::from(cluster) * 2;
+            u16::from_le_bytes([self.get(at), self.get(at + 1)])
+        }
+    }
+
+    impl IoBase for SparseFat {
+        type Error = ();
+    }
+
+    impl Read for SparseFat {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ()> {
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = self.get(self.pos + i as u64);
+            }
+            self.pos += buf.len() as u64;
+            Ok(buf.len())
+        }
+    }
+
+    impl Write for SparseFat {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, ()> {
+            for (i, b) in buf.iter().enumerate() {
+                self.bytes.insert(self.pos + i as u64, *b);
+            }
+            self.pos += buf.len() as u64;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> Result<(), ()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for SparseFat {
+        fn seek(&mut self, pos: io::SeekFrom) -> Result<u64, ()> {
+            self.pos = match pos {
+                io::SeekFrom::Start(n) => n,
+                io::SeekFrom::Current(n) => self.pos.wrapping_add_signed(n),
+                io::SeekFrom::End(_) => return Err(()),
+            };
+            Ok(self.pos)
+        }
+    }
+
+    /// The dirty and the I/O-error flag of the volume live in the second
+    /// FAT entry, in two bits that are **clear when the flag is set**, and
+    /// nothing in this file read them. They are what tells a mount that
+    /// the volume was pulled out without being unmounted, so reading the
+    /// wrong bit -- or reading the bit the right way round, which is the
+    /// easy mistake -- makes a dirty volume look clean.
+    #[test]
+    fn las_dos_banderas_de_estado_salen_de_la_segunda_entrada_de_la_fat() {
+        // FAT16: bit 15 is the dirty flag and bit 14 the I/O error, in
+        // entry 1, which is the word at offset 2.
+        for (entry, dirty, io_error) in [
+            (0xFFFF_u16, false, false),
+            (0x7FFF, true, false),
+            (0xBFFF, false, true),
+            (0x3FFF, true, true),
+        ] {
+            let mut fat = SparseFat::default();
+            Fat16::set_raw::<_, ()>(&mut fat, 1, u32::from(entry)).unwrap();
+            let flags = read_fat_flags::<_, ()>(&mut fat, FatType::Fat16).unwrap();
+            assert_eq!(flags.dirty(), dirty, "FAT16 entry 1 = {entry:#06x}");
+            assert_eq!(flags.io_error(), io_error, "FAT16 entry 1 = {entry:#06x}");
+        }
+
+        // FAT32: bits 27 and 26 of the same entry, which is the double
+        // word at offset 4. The four bits above them are reserved and say
+        // nothing about the state.
+        for (entry, dirty, io_error) in [
+            (0x0FFF_FFFF_u32, false, false),
+            (0x07FF_FFFF, true, false),
+            (0x0BFF_FFFF, false, true),
+            (0x03FF_FFFF, true, true),
+            (0xF7FF_FFFF, true, false),
+        ] {
+            let mut fat = SparseFat::default();
+            Fat32::set_raw::<_, ()>(&mut fat, 1, entry).unwrap();
+            let flags = read_fat_flags::<_, ()>(&mut fat, FatType::Fat32).unwrap();
+            assert_eq!(flags.dirty(), dirty, "FAT32 entry 1 = {entry:#010x}");
+            assert_eq!(flags.io_error(), io_error, "FAT32 entry 1 = {entry:#010x}");
+        }
+
+        // FAT12 has no such bits and is always reported clean, whatever
+        // the table holds.
+        let mut fat = SparseFat::default();
+        Fat12::set_raw::<_, ()>(&mut fat, 1, 0x000).unwrap();
+        let flags = read_fat_flags::<_, ()>(&mut fat, FatType::Fat12).unwrap();
+        assert!(!flags.dirty() && !flags.io_error(), "FAT12 no lleva esas banderas");
+    }
+
+    /// Reading the flags must come from entry **1**, not entry 0: entry 0
+    /// is the FAT ID, whose top byte is `0xFF` on every volume there is,
+    /// so an off-by-one there reports a clean volume no matter what.
+    #[test]
+    fn las_banderas_de_estado_salen_de_la_entrada_1_y_no_de_la_0() {
+        let mut fat = SparseFat::default();
+        // Entry 0: the FAT ID of a hard disk, with both flag bits set to
+        // "clean". Entry 1: both bits clear, which is dirty and in error.
+        Fat16::set_raw::<_, ()>(&mut fat, 0, 0xFFF8).unwrap();
+        Fat16::set_raw::<_, ()>(&mut fat, 1, 0x3FFF).unwrap();
+        let flags = read_fat_flags::<_, ()>(&mut fat, FatType::Fat16).unwrap();
+        assert!(
+            flags.dirty() && flags.io_error(),
+            "la entrada 0 no dice nada del estado"
+        );
+
+        let mut fat = SparseFat::default();
+        Fat32::set_raw::<_, ()>(&mut fat, 0, 0x0FFF_FFF8).unwrap();
+        Fat32::set_raw::<_, ()>(&mut fat, 1, 0x03FF_FFFF).unwrap();
+        let flags = read_fat_flags::<_, ()>(&mut fat, FatType::Fat32).unwrap();
+        assert!(
+            flags.dirty() && flags.io_error(),
+            "la entrada 0 no dice nada del estado"
+        );
+    }
+
+    /// What `format_fat` leaves on a fresh table, which nothing measured:
+    /// the two reserved entries carry the media byte with its high bits
+    /// set, and every entry past the volume's last cluster -- the tail of
+    /// the last FAT sector, which no cluster answers for -- is marked as
+    /// end of chain, so that nothing is ever allocated there.
+    #[test]
+    fn una_fat_recien_formateada_lleva_su_id_y_la_cola_marcada() {
+        // 4 clusters of data in a FAT32 of one sector: 128 entries, of
+        // which 2 are reserved and 4 are clusters, so 122 of tail.
+        let mut fat = SparseFat::default();
+        format_fat::<_, ()>(&mut fat, FatType::Fat32, 0xF8, 512, 4).unwrap();
+        assert_eq!(fat.entry32(0), 0x0FFF_FFF8, "el FAT ID de un disco duro");
+        assert_eq!(fat.entry32(1), 0xFFFF_FFFF);
+        for cluster in 2..6 {
+            assert_eq!(fat.entry32(cluster), 0, "el cluster {cluster} queda libre");
+        }
+        for cluster in 6..128 {
+            assert_eq!(
+                fat.entry32(cluster),
+                0x0FFF_FFFF,
+                "la entrada {cluster} esta detras del ultimo cluster"
+            );
+        }
+        assert_eq!(fat.entry32(128), 0, "y la cola no se sale de la FAT");
+
+        // The same on FAT16: 256 entries to the sector.
+        let mut fat = SparseFat::default();
+        format_fat::<_, ()>(&mut fat, FatType::Fat16, 0xF8, 512, 4).unwrap();
+        assert_eq!(fat.entry16(0), 0xFFF8, "el media byte con el byte alto a 0xFF");
+        assert_eq!(fat.entry16(1), 0xFFFF);
+        for cluster in 2..6 {
+            assert_eq!(fat.entry16(cluster), 0, "el cluster {cluster} queda libre");
+        }
+        for cluster in 6..256 {
+            assert_eq!(
+                fat.entry16(cluster),
+                0xFFFF,
+                "la entrada {cluster} esta detras del final"
+            );
+        }
+        assert_eq!(fat.entry16(256), 0, "y la cola no se sale de la FAT");
+
+        // And on FAT12, where the ID is a byte followed by a word.
+        let mut fat = SparseFat::default();
+        format_fat::<_, ()>(&mut fat, FatType::Fat12, 0xF0, 6, 1).unwrap();
+        assert_eq!(fat.get(0), 0xF0, "el media byte, tal cual");
+        // Entry 0 of a FAT12 is the media byte plus the low nibble of the
+        // byte after it, which the word of entry 1 shares with it: the two
+        // reserved entries of a FAT12 are three bytes, not four.
+        assert_eq!(Fat12::get_raw::<_, ()>(&mut fat, 0).unwrap(), 0xFF0);
+        assert_eq!(Fat12::get_raw::<_, ()>(&mut fat, 1).unwrap(), 0xFFF);
+        assert_eq!(
+            Fat12::get_raw::<_, ()>(&mut fat, 2).unwrap(),
+            0,
+            "el unico cluster, libre"
+        );
+        assert_eq!(Fat12::get_raw::<_, ()>(&mut fat, 3).unwrap(), 0xFFF, "la cola");
+    }
+
+    /// The last sixteen entries of a FAT32 are the special values the
+    /// specification reserves -- `0x0FFF_FFF7` is `BAD_CLUSTER` and the
+    /// fifteen above it mean end of chain -- so a table long enough to
+    /// have them has them marked BAD, and nothing allocates into them.
+    /// They live past the gigabyte mark of the table, which is why no
+    /// test had ever reached them.
+    #[test]
+    fn la_cola_especial_de_una_fat32_enorme_queda_marcada_como_mala() {
+        // A FAT of 0x1000_0000 entries: exactly the 0x0FFF_FFF0 that the
+        // check names, plus the sixteen special ones.
+        const ENTRIES: u64 = 0x1000_0000;
+        let mut fat = SparseFat::default();
+        // All but the last eighteen are clusters, so the loop over the
+        // tail is short and only the special range is left to mark.
+        format_fat::<_, ()>(&mut fat, FatType::Fat32, 0xF8, ENTRIES * 4, 0x0FFF_FFEC).unwrap();
+
+        assert_eq!(fat.entry32(0x0FFF_FFED), 0, "el ultimo cluster de datos, libre");
+        assert_eq!(
+            fat.entry32(0x0FFF_FFEE),
+            0x0FFF_FFFF,
+            "la primera entrada de la cola, fin de cadena"
+        );
+        for cluster in 0x0FFF_FFF0..0x1000_0000_u32 {
+            assert_eq!(
+                fat.entry32(cluster),
+                0x0FFF_FFF7,
+                "la entrada especial {cluster:#010x} va marcada como mala"
+            );
+        }
+    }
+
+    /// And the check that decides it is `> 0x0FFF_FFF0`, not `>=`: a table
+    /// that stops exactly at `0x0FFF_FFF0` entries has no special entry in
+    /// it, because the last entry it holds is `0x0FFF_FFEF`.
+    #[test]
+    fn una_fat32_que_acaba_justo_antes_de_la_cola_especial_no_la_marca() {
+        const ENTRIES: u64 = 0x0FFF_FFF0;
+        let mut fat = SparseFat::default();
+        format_fat::<_, ()>(&mut fat, FatType::Fat32, 0xF8, ENTRIES * 4, 0x0FFF_FFEC).unwrap();
+        assert_eq!(fat.entry32(0x0FFF_FFEF), 0x0FFF_FFFF, "la ultima entrada es de la cola");
+        assert_eq!(fat.entry32(0x0FFF_FFF0), 0, "y no hay ninguna entrada mas");
+    }
 
     fn test_fat<S: Read + Write + Seek>(fat_type: FatType, mut cur: S) {
         // based on cluster maps from Wikipedia:
