@@ -141,6 +141,12 @@ same addresses with other memory behind them), grows a pool like llama.cpp's whi
 kernels work in it (`pool`), and loads as llama.cpp does without mmap, through four pinned buffers and CUDA events (`ring`); with a third argument,
 the model's file, what the GPU holds is compared with the file.
 
+**`cuda-sm`** (`tools/cuda-probe/cuda-sm.c`) checks that every processor (SM) of
+each GPU computes the same: integers, floats, tensor cores, shared memory, local
+memory and calls. When a block is wrong it says which SM it ran on. Always the
+same SM, without touching memory, points at the card; wrong only in `local` or
+`calls` points at the memory the kernel maps.
+
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) loads the libraries ollama
 installs and asks the GPU for one operation at a time (quantized matrix times N
 columns, cuBLAS, flash attention), with the CPU's answer beside it: it says which

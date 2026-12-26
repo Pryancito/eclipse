@@ -19,6 +19,7 @@
 #   ONLY            only the variants named, e.g. ONLY="as-is no-flash"
 #                   (ONLY=none: no model at all)
 #   SKIP_STRESS=1   without cuda-stress
+#   SKIP_SM=1       without cuda-sm
 #   SKIP_OPS=1      without ggml-ops
 #   OPS             only the groups named, e.g. OPS=model
 set -u
@@ -114,6 +115,15 @@ say ""
 say "== the file"
 sum_file before
 
+# fetch FILE: beside this script, or from the repository into $OUT.
+fetch() {
+  if [ -f "$(dirname "$0")/$1" ]; then
+    echo "$(dirname "$0")/$1"
+  else
+    curl -fsSL -o "$OUT/$1" "$RAW/$1" && echo "$OUT/$1"
+  fi
+}
+
 # --- the bytes -------------------------------------------------------------
 if [ -z "${SKIP_STRESS:-}" ]; then
   say ""
@@ -131,16 +141,19 @@ if [ -z "${SKIP_STRESS:-}" ]; then
   fi
 fi
 
-# --- each operation --------------------------------------------------------
-# fetch FILE: beside this script, or from the repository into $OUT.
-fetch() {
-  if [ -f "$(dirname "$0")/$1" ]; then
-    echo "$(dirname "$0")/$1"
+# --- each SM ---------------------------------------------------------------
+if [ -z "${SKIP_SM:-}" ]; then
+  say ""
+  say "== cuda-sm"
+  src=$(fetch cuda-sm.c)
+  if [ -n "$src" ] && cc -O2 -o "$OUT/cuda-sm" "$src" -ldl 2>"$OUT/cc-sm.txt"; then
+    CUDA_LOG_FILE=stderr "$OUT/cuda-sm" 5 2>&1 | tee -a "$REPORT"
   else
-    curl -fsSL -o "$OUT/$1" "$RAW/$1" && echo "$OUT/$1"
+    say "not built (see $OUT/cc-sm.txt): skipped"
   fi
-}
+fi
 
+# --- each operation --------------------------------------------------------
 # ops GROUP DEVICE [VAR=VALUE ...]
 ops() {
   group=$1
@@ -175,11 +188,15 @@ if [ -z "${SKIP_OPS:-}" ]; then
     ops mmq 0
     ops mmq 1
     ops flash 0
+    ops flash 1
     # Apart, as the first error ends the program.
     failed=
     for group in blas-f32 blas-f16 attention; do
       ops "$group" 0
       [ $status -le 1 ] || [ -n "$failed" ] || failed=$group
+    done
+    for group in blas-f32 blas-f16 attention; do
+      ops "$group" 1
     done
     # The model itself, layer by layer: each operation apart, and then joined
     # as llama.cpp runs them.

@@ -142,6 +142,12 @@ pool como el de llama.cpp mientras hay kernels trabajando en él (`pool`), y car
 como llama.cpp sin mmap, con cuatro buffers fijados y eventos de CUDA (`ring`);
 con un tercer argumento, el fichero del modelo, compara la GPU con el fichero.
 
+**`cuda-sm`** (`tools/cuda-probe/cuda-sm.c`) comprueba que todos los
+procesadores (SM) de cada GPU calculan lo mismo: enteros, coma flotante, tensor
+cores, memoria compartida, memoria local y llamadas. Si un bloque sale mal, dice
+en qué SM se ejecutó. Mal siempre en el mismo SM y sin tocar memoria apunta a
+la tarjeta; mal solo en `local` o `calls`, a la memoria que mapea el kernel.
+
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) carga las bibliotecas que instala
 ollama y le pide a la GPU una operación cada vez (matriz cuantizada por N
 columnas, cuBLAS, flash attention), con la respuesta de la CPU al lado: dice qué
