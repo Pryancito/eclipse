@@ -910,6 +910,11 @@ mod tests {
         /// knob every id in a test comes from one global counter and no test can
         /// tell an id apart from the node it belongs to.
         renumber: RwLock<Option<(usize, usize)>>,
+        /// `(real id, dev to report)`. Two filesystems number their inodes
+        /// from one, and what tells their nodes apart is `dev`; a ramfs
+        /// reports the same `dev` for all of its, so without this knob no
+        /// test can ask what happens when only `dev` differs.
+        redevice: RwLock<Option<(usize, usize)>>,
         syncs: AtomicUsize,
         self_ref: RwLock<Weak<FlakyFS>>,
     }
@@ -920,6 +925,7 @@ mod tests {
                 inner,
                 fail: AtomicBool::new(false),
                 renumber: RwLock::new(None),
+                redevice: RwLock::new(None),
                 syncs: AtomicUsize::new(0),
                 self_ref: RwLock::new(Weak::default()),
             });
@@ -933,6 +939,10 @@ mod tests {
 
         fn report_as(&self, real: usize, reported: usize) {
             *self.renumber.write() = Some((real, reported));
+        }
+
+        fn report_dev(&self, real: usize, dev: usize) {
+            *self.redevice.write() = Some((real, dev));
         }
     }
 
@@ -971,6 +981,10 @@ mod tests {
         fn renumber(&self) -> Option<(usize, usize)> {
             self.fs.upgrade().and_then(|f| *f.renumber.read())
         }
+
+        fn redevice(&self) -> Option<(usize, usize)> {
+            self.fs.upgrade().and_then(|f| *f.redevice.read())
+        }
     }
 
     impl INode for Flaky {
@@ -988,6 +1002,11 @@ mod tests {
                 return Err(FsError::DeviceError);
             }
             let mut metadata = self.inner.metadata()?;
+            if let Some((real, dev)) = self.redevice() {
+                if metadata.inode == real {
+                    metadata.dev = dev;
+                }
+            }
             if let Some((real, reported)) = self.renumber() {
                 if metadata.inode == real {
                     metadata.inode = reported;
@@ -2026,5 +2045,229 @@ mod tests {
         let other = dir_at(&root, "other");
         assert_eq!(plain.move_mount(&other), Err(FsError::InvalidParam));
         assert!(!other.is_mountpoint());
+    }
+
+    /// `same_node` and `is_same_node` are the same question asked twice,
+    /// and they differ in two points: this one short-circuits on the inode
+    /// itself and compares `dev`. Both points are what makes it the one a
+    /// caller holding the nodes should ask.
+    #[test]
+    fn same_node_mira_el_propio_inodo_y_tambien_el_dispositivo() {
+        let (_top, root) = tree();
+        let x = dir_at(&root, "x");
+        let y = dir_at(&root, "y");
+        assert!(x.same_node(&x), "un nodo es el mismo que el mismo");
+        assert!(
+            !x.same_node(&y),
+            "dos nodos del mismo montaje no son el mismo nodo"
+        );
+
+        // The same inode reached twice, by two different `MNode`s.
+        let otra_vez = root.find(false, "x").unwrap();
+        assert!(x.same_node(&otra_vez), "el mismo inodo por otro camino");
+
+        // A disk that cannot answer `metadata()` is not a reason to say two
+        // nodes are different: the inode itself is the same one.
+        let roto = FlakyFS::new(RamFS::new());
+        let top_roto = MountFS::new(roto.clone());
+        let raiz = top_roto.mountpoint_root_inode();
+        let z = dir_at(&raiz, "z");
+        roto.break_the_disk();
+        assert!(
+            z.same_node(&z),
+            "con el disco roto, el propio inodo sigue siendo el propio inodo"
+        );
+        assert!(!z.same_node(&raiz), "y uno distinto sigue siendo distinto");
+    }
+
+    /// Two filesystems number their inodes from one, so an inode number
+    /// alone names a node only within its filesystem: what tells them apart
+    /// is `dev`, and dropping it from the comparison makes two nodes of two
+    /// devices the same node.
+    #[test]
+    fn same_node_no_confunde_dos_dispositivos_con_el_mismo_numero() {
+        let fs = FlakyFS::new(RamFS::new());
+        let top = MountFS::new(fs.clone());
+        let root = top.mountpoint_root_inode();
+        let x = dir_at(&root, "x");
+        let y = dir_at(&root, "y");
+        // `y` now answers `x`'s inode number, but from another device.
+        fs.report_as(ino(&y), ino(&x));
+        fs.report_dev(ino(&y), 99);
+        assert_eq!(ino(&y), ino(&x), "el mismo numero");
+        assert!(
+            !x.same_node(&y),
+            "mismo numero y distinto dispositivo no es el mismo nodo"
+        );
+
+        // And two nodes of two mounts are not one node either, however
+        // their numbers fall.
+        let (_otro, root_b) = tree();
+        assert!(
+            !root.same_node(&root_b),
+            "las raices de dos montajes son las dos el inodo 1"
+        );
+    }
+
+    /// `mount_id` names the **mount** a node was reached through, which is
+    /// not its inode number: the roots of two mounts are both inode 1.
+    #[test]
+    fn el_identificador_de_montaje_nombra_el_montaje_y_no_el_inodo() {
+        let (top, root) = tree();
+        let x = dir_at(&root, "x");
+        assert_eq!(
+            root.mount_id(),
+            x.mount_id(),
+            "dos nodos del mismo montaje comparten identificador"
+        );
+        let otra_vez = root.find(false, "x").unwrap();
+        assert_eq!(x.mount_id(), otra_vez.mount_id());
+
+        // What is mounted on a node is another mount, and its root can
+        // perfectly well carry the same inode number as this one's: that
+        // number is what does NOT tell them apart.
+        let mnt = dir_at(&root, "mnt");
+        let fs = FlakyFS::new(RamFS::new());
+        mnt.mount(fs.clone()).unwrap();
+        let invitado = root.find(false, "mnt").unwrap();
+        fs.report_as(ino(&invitado), ino(&root));
+        assert_eq!(ino(&invitado), ino(&root), "el mismo numero de inodo");
+        assert_ne!(
+            invitado.mount_id(),
+            mnt.mount_id(),
+            "la raiz de lo montado no es del montaje de su punto"
+        );
+        assert_ne!(invitado.mount_id(), root.mount_id());
+        assert_eq!(
+            invitado.mount_id(),
+            invitado.vfs().mountpoint_root_inode().mount_id(),
+            "y es el del montaje, se llegue a el como se llegue"
+        );
+        let _ = &top;
+    }
+
+    /// `copy_tree_with` is `copy_tree` with each copied mount's filesystem
+    /// what `each` makes of the original's -- a mount's flags live in that
+    /// wrapper -- and it has to reach **every** mount of the tree, however
+    /// deep, not just the one on top.
+    #[test]
+    fn copiar_un_arbol_pasa_cada_sistema_de_ficheros_por_la_funcion() {
+        let (top, root) = tree();
+        let fs_de_arriba = top.inner_fs();
+        let mnt = dir_at(&root, "mnt");
+        let dentro = guest_root(&mnt, RamFS::new());
+        let hondo = dir_at(&dentro, "hondo");
+        hondo.mount(RamFS::new()).unwrap();
+
+        let mut vistos: Vec<usize> = Vec::new();
+        let (copia, mapa) = top.copy_tree_with(&mut |fs| {
+            vistos.push(Arc::as_ptr(fs) as *const u8 as usize);
+            Arc::new(Unsyncable(fs.clone())) as Arc<dyn FileSystem>
+        });
+        assert_eq!(vistos.len(), 3, "el de arriba y los dos de dentro");
+
+        // Every copied mount holds what the function gave back, and the
+        // originals hold what they always held.
+        let croot = copia.mountpoint_root_inode();
+        let cdentro = croot.find(false, "mnt").unwrap();
+        assert!(
+            Arc::ptr_eq(&top.inner_fs(), &fs_de_arriba),
+            "el original se queda con el suyo"
+        );
+        for (original, copiado) in [(&top, &copia), (&dentro.vfs(), &cdentro.vfs())] {
+            assert!(
+                !Arc::ptr_eq(&copiado.inner_fs(), &original.inner_fs()),
+                "la copia lleva el sistema de ficheros que devolvio la funcion"
+            );
+        }
+        // The copy answers the same names, through the new wrappers.
+        assert!(cdentro.find(false, "hondo").is_ok());
+
+        // A node of a mount **inside** the tree translates to the copy of
+        // that mount, not to the copy of the one on top.
+        let t = mapa.translate(&hondo).unwrap();
+        assert!(
+            Arc::ptr_eq(&t.vfs(), &cdentro.vfs()),
+            "la copia de un nodo cuelga de la copia de SU montaje"
+        );
+        assert!(!Arc::ptr_eq(&t.vfs(), &copia));
+    }
+
+    /// The copy of a node hangs off the copy of **its own** mount, even
+    /// when another mount is stacked on that mount's root: a lookup climbs
+    /// that stack, but a node that was reached through the mount below it
+    /// belongs to the mount below it.
+    #[test]
+    fn la_copia_de_un_nodo_cuelga_de_su_montaje_aunque_encima_haya_otro() {
+        let (top, root) = tree();
+        let mnt = dir_at(&root, "mnt");
+        let dentro = guest_root(&mnt, RamFS::new());
+        let hondo = dir_at(&dentro, "hondo");
+        // A second mount, on the root of the first: what a lookup of "mnt"
+        // answers from now on is this one.
+        dentro.mount(RamFS::new()).unwrap();
+
+        let (_copia, mapa) = top.copy_tree();
+        let copia_del_invitado = mapa.copy_of(&dentro.vfs()).expect("estaba en el arbol");
+        let t = mapa.translate(&hondo).unwrap();
+        assert!(
+            Arc::ptr_eq(&t.vfs(), &copia_del_invitado),
+            "cuelga del montaje por el que se llego al nodo, no del de encima"
+        );
+        assert_eq!(ino(&t), ino(&hondo));
+    }
+
+    /// `copy_of` answers which copy a mount of the tree became, and nothing
+    /// for a mount that was not in it.
+    #[test]
+    fn la_copia_de_un_arbol_dice_en_que_se_convirtio_cada_montaje() {
+        let (top, root) = tree();
+        let mnt = dir_at(&root, "mnt");
+        let dentro = guest_root(&mnt, RamFS::new());
+        let (copia, mapa) = top.copy_tree();
+
+        let de_arriba = mapa.copy_of(&top).expect("el de arriba estaba en el arbol");
+        assert!(Arc::ptr_eq(&de_arriba, &copia));
+
+        let de_dentro = mapa
+            .copy_of(&dentro.vfs())
+            .expect("el de dentro tambien estaba");
+        assert!(
+            !Arc::ptr_eq(&de_dentro, &copia),
+            "cada montaje tiene su propia copia"
+        );
+        let croot = copia.mountpoint_root_inode();
+        assert!(Arc::ptr_eq(
+            &de_dentro,
+            &croot.find(false, "mnt").unwrap().vfs()
+        ));
+
+        // A mount of another tree is in no copy of this one.
+        let (ajeno, _) = tree();
+        assert!(mapa.copy_of(&ajeno).is_none());
+        // And neither is a copy itself.
+        assert!(mapa.copy_of(&copia).is_none());
+    }
+
+    /// The copy of a tree is mounted **nowhere**, even when what was copied
+    /// was itself mounted somewhere: a namespace's copy starts loose, and
+    /// whoever asked for it decides where it goes.
+    #[test]
+    fn la_copia_de_un_arbol_no_esta_montada_en_ninguna_parte() {
+        let (_top, root) = tree();
+        let mnt = dir_at(&root, "mnt");
+        let dentro = guest_root(&mnt, RamFS::new());
+        let invitado = dentro.vfs();
+        assert!(invitado.is_attached(), "el original si esta montado");
+
+        let (copia, _mapa) = invitado.copy_tree();
+        assert!(
+            !copia.is_attached(),
+            "la copia no, y montarla es decision de quien la pidio"
+        );
+        assert!(
+            invitado.is_attached(),
+            "y el original se queda donde estaba"
+        );
     }
 }

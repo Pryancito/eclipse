@@ -481,3 +481,528 @@ where
         Ok(Seek::seek(self, pos.into())?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::{format_volume, FatType, FileSystem, FormatVolumeOptions, FsOptions};
+    use crate::io::StdIoWrapper;
+    use core::cell::RefCell;
+    use std::io::Cursor;
+    use std::rc::Rc;
+
+    type Volume = StdIoWrapper<Cursor<Vec<u8>>>;
+
+    /// A volume of `mib` mebibytes of the given FAT, formatted in memory:
+    /// nothing in this file could be reached without one, which is why
+    /// none of it had a test.
+    fn volume(fat_type: FatType, mib: usize) -> Volume {
+        let mut storage = StdIoWrapper::new(Cursor::new(vec![0_u8; mib * 1024 * 1024]));
+        format_volume(
+            &mut storage,
+            FormatVolumeOptions::new().fat_type(fat_type).bytes_per_sector(512),
+        )
+        .expect("formatear el volumen");
+        storage
+    }
+
+    /// A disk whose bytes the test can still read after unmounting: it
+    /// behaves like **hardware** -- a flat array of sectors and a head --
+    /// so what it measures is this file and not itself. It is the only
+    /// way to mount the same volume twice, which is what a flag written
+    /// into the boot sector needs, and the only way to hand the code a
+    /// volume that no formatter would have written.
+    #[derive(Clone)]
+    struct Disco {
+        datos: Rc<RefCell<Vec<u8>>>,
+        pos: u64,
+    }
+
+    impl Disco {
+        /// The same platters, with the head back at the start: mounting
+        /// again, as after pulling the stick out.
+        fn otra_vez(&self) -> Self {
+            Disco {
+                datos: Rc::clone(&self.datos),
+                pos: 0,
+            }
+        }
+    }
+
+    impl IoBase for Disco {
+        type Error = std::io::Error;
+    }
+
+    impl Read for Disco {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+            let datos = self.datos.borrow();
+            let desde = usize::try_from(self.pos).unwrap().min(datos.len());
+            let n = buf.len().min(datos.len() - desde);
+            buf[..n].copy_from_slice(&datos[desde..desde + n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Write for Disco {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            let mut datos = self.datos.borrow_mut();
+            let desde = usize::try_from(self.pos).unwrap().min(datos.len());
+            let n = buf.len().min(datos.len() - desde);
+            datos[desde..desde + n].copy_from_slice(&buf[..n]);
+            self.pos += n as u64;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Disco {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64, Self::Error> {
+            let largo = self.datos.borrow().len() as u64;
+            self.pos = match pos {
+                SeekFrom::Start(n) => n,
+                SeekFrom::End(n) => largo.wrapping_add_signed(n),
+                SeekFrom::Current(n) => self.pos.wrapping_add_signed(n),
+            };
+            Ok(self.pos)
+        }
+    }
+
+    /// A formatted volume of `mib` mebibytes on one of those disks.
+    fn disco(fat_type: FatType, mib: usize) -> Disco {
+        let mut disco = Disco {
+            datos: Rc::new(RefCell::new(vec![0_u8; mib * 1024 * 1024])),
+            pos: 0,
+        };
+        format_volume(
+            &mut disco,
+            FormatVolumeOptions::new().fat_type(fat_type).bytes_per_sector(512),
+        )
+        .expect("formatear el volumen");
+        disco.otra_vez()
+    }
+
+    #[test]
+    fn un_fichero_se_escribe_se_lee_y_se_recorta() {
+        for fat_type in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
+            let storage = volume(fat_type, 64);
+            let fs = FileSystem::new(storage, FsOptions::new()).unwrap();
+            assert_eq!(fs.fat_type(), fat_type);
+            let root = fs.root_dir();
+
+            // Two clusters' worth and a bit, so the write crosses a
+            // cluster boundary and the chain has to grow.
+            let cluster_size = fs.cluster_size() as usize;
+            let payload: Vec<u8> = (0..cluster_size * 2 + 7).map(|i| (i % 251) as u8).collect();
+
+            let mut file = root.create_file("datos.bin").unwrap();
+            file.write_all(&payload).unwrap();
+            file.flush().unwrap();
+            assert_eq!(file.seek(SeekFrom::Current(0)).unwrap(), payload.len() as u64);
+
+            // Read it back from the start, in one go.
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut back = vec![0_u8; payload.len()];
+            file.read_exact(&mut back).unwrap();
+            assert_eq!(back, payload, "{fat_type:?}");
+            // And there is nothing after it.
+            assert_eq!(file.read(&mut [0_u8; 16]).unwrap(), 0, "{fat_type:?}: el fichero acaba");
+
+            // Seeking from the end lands on the last byte.
+            assert_eq!(file.seek(SeekFrom::End(-1)).unwrap(), payload.len() as u64 - 1);
+            let mut last = [0_u8; 1];
+            file.read_exact(&mut last).unwrap();
+            assert_eq!(last[0], payload[payload.len() - 1]);
+
+            // Truncating at a cluster boundary gives back the rest of the
+            // chain and leaves the length exactly there.
+            file.seek(SeekFrom::Start(cluster_size as u64)).unwrap();
+            file.truncate().unwrap();
+            file.flush().unwrap();
+            drop(file);
+            let entry = root.iter().next().unwrap().unwrap();
+            assert_eq!(entry.len(), cluster_size as u64, "{fat_type:?}: recortado al cluster");
+
+            let mut file = root.open_file("datos.bin").unwrap();
+            let mut back = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut back).unwrap();
+            assert_eq!(back, payload[..cluster_size], "{fat_type:?}");
+        }
+    }
+
+    /// Where a file's bytes are on the disk: one extent per cluster of
+    /// the chain, in order, and they add up to the file's length -- the
+    /// last one is cut at the last byte, not rounded up to the cluster.
+    /// It is what a caller asks when it wants to read the file without
+    /// going through this code at all.
+    #[test]
+    fn los_extents_de_un_fichero_cubren_sus_bytes_en_orden() {
+        let storage = volume(FatType::Fat16, 64);
+        let fs = FileSystem::new(storage, FsOptions::new()).unwrap();
+        let root = fs.root_dir();
+        let cluster_size = u64::from(fs.cluster_size());
+
+        let mut file = root.create_file("trozos.bin").unwrap();
+        // Three clusters and one byte, so the chain has four and the last
+        // one holds a single byte.
+        let payload = vec![7_u8; cluster_size as usize * 3 + 1];
+        file.write_all(&payload).unwrap();
+        file.flush().unwrap();
+
+        let extents: Vec<Extent> = file.extents().map(Result::unwrap).collect();
+        assert_eq!(extents.len(), 4, "cuatro clusters para tres clusters y un byte");
+        let covered: u64 = extents.iter().map(|e| u64::from(e.size)).sum();
+        assert_eq!(covered, payload.len() as u64, "los extents suman el tamano del fichero");
+        let (last, full) = extents.split_last().unwrap();
+        assert!(
+            full.iter().all(|e| u64::from(e.size) == cluster_size),
+            "todos menos el ultimo son un cluster entero"
+        );
+        assert_eq!(u64::from(last.size), 1, "y el ultimo se corta en el ultimo byte");
+        assert!(
+            extents.windows(2).all(|w| w[0].offset != w[1].offset),
+            "y ninguno empieza donde otro"
+        );
+
+        // An empty file covers nothing at all.
+        let mut empty = root.create_file("vacio.bin").unwrap();
+        assert_eq!(empty.extents().count(), 0, "un fichero vacio no ocupa nada");
+    }
+
+    /// Seeking past the end of a file **does not** make it longer: the
+    /// cursor is clamped to the last byte, so the file grows when
+    /// something is written and never when the cursor is moved. Without
+    /// the clamp a seek past the end followed by a write would leave a
+    /// hole the file never had.
+    #[test]
+    fn buscar_mas_alla_del_final_no_alarga_el_fichero() {
+        let storage = volume(FatType::Fat16, 64);
+        let fs = FileSystem::new(storage, FsOptions::new()).unwrap();
+        let root = fs.root_dir();
+
+        let mut file = root.create_file("corto.bin").unwrap();
+        file.write_all(b"doce bytes!!").unwrap();
+        file.flush().unwrap();
+
+        // Clamped to the end, and the end itself is reachable without
+        // being clamped away from.
+        assert_eq!(
+            file.seek(SeekFrom::Start(1000)).unwrap(),
+            12,
+            "el cursor se pega al final"
+        );
+        assert_eq!(file.read(&mut [0_u8; 16]).unwrap(), 0, "ahi no hay nada que leer");
+        assert_eq!(
+            file.seek(SeekFrom::Start(12)).unwrap(),
+            12,
+            "el propio final no se mueve"
+        );
+        assert_eq!(file.seek(SeekFrom::Start(11)).unwrap(), 11);
+        file.flush().unwrap();
+        drop(file);
+        let entry = root.iter().next().unwrap().unwrap();
+        assert_eq!(entry.len(), 12, "mover el cursor no alarga el fichero");
+
+        // And a seek to before the start is refused, not clamped.
+        let mut file = root.open_file("corto.bin").unwrap();
+        assert!(file.seek(SeekFrom::End(-13)).is_err(), "no hay byte antes del primero");
+        assert_eq!(file.seek(SeekFrom::End(-12)).unwrap(), 0);
+        assert!(file.seek(SeekFrom::Current(-1)).is_err(), "ni contando desde el cursor");
+        // Counting from the end of a file lands on the end of that file,
+        // not on the end of its last cluster.
+        assert_eq!(file.seek(SeekFrom::End(0)).unwrap(), 12);
+        assert_eq!(file.seek(SeekFrom::Current(-4)).unwrap(), 8);
+    }
+
+    /// Truncating to nothing gives the whole chain back and leaves the
+    /// entry with no first cluster at all -- not with a cluster holding
+    /// zero bytes, which would leak one cluster per emptied file.
+    #[test]
+    fn recortar_a_cero_devuelve_la_cadena_entera() {
+        let storage = volume(FatType::Fat16, 64);
+        let fs = FileSystem::new(storage, FsOptions::new()).unwrap();
+        let root = fs.root_dir();
+        let free_before = fs.stats().unwrap().free_clusters();
+
+        let mut file = root.create_file("lleno.bin").unwrap();
+        file.write_all(&vec![1_u8; fs.cluster_size() as usize * 3]).unwrap();
+        file.flush().unwrap();
+        assert!(fs.stats().unwrap().free_clusters() < free_before, "ocupa clusters");
+        assert!(file.first_cluster().is_some());
+
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.truncate().unwrap();
+        file.flush().unwrap();
+        assert_eq!(file.first_cluster(), None, "sin un solo cluster");
+        drop(file);
+
+        assert_eq!(
+            fs.stats().unwrap().free_clusters(),
+            free_before,
+            "y los clusters vuelven todos"
+        );
+        let entry = root.iter().next().unwrap().unwrap();
+        assert_eq!(entry.len(), 0);
+    }
+
+    /// Truncating at the **first** byte leaves the file one byte long,
+    /// so it still needs its first cluster: giving the cluster back here
+    /// would leave an entry that claims a byte and points nowhere.
+    #[test]
+    fn recortar_en_el_primer_byte_no_le_quita_el_cluster() {
+        let storage = volume(FatType::Fat16, 64);
+        let fs = FileSystem::new(storage, FsOptions::new()).unwrap();
+        let root = fs.root_dir();
+
+        let mut file = root.create_file("uno.bin").unwrap();
+        file.write_all(b"abcdef").unwrap();
+        file.seek(SeekFrom::Start(1)).unwrap();
+        file.truncate().unwrap();
+        file.flush().unwrap();
+        assert!(file.first_cluster().is_some(), "un byte sigue necesitando su cluster");
+        drop(file);
+
+        let entry = root.iter().next().unwrap().unwrap();
+        assert_eq!(entry.len(), 1);
+        let mut file = root.open_file("uno.bin").unwrap();
+        let mut back = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut back).unwrap();
+        assert_eq!(back, b"a", "y el byte se lee");
+    }
+
+    /// One `read` never crosses the end of its cluster, because the next
+    /// cluster of the chain is not necessarily the next one on the disk.
+    /// The file here is fragmented on purpose, so reading past the
+    /// boundary would answer another file's bytes.
+    #[test]
+    fn una_lectura_no_pasa_del_final_de_su_cluster() {
+        let storage = volume(FatType::Fat16, 64);
+        let fs = FileSystem::new(storage, FsOptions::new()).unwrap();
+        let root = fs.root_dir();
+        let cluster_size = fs.cluster_size() as usize;
+
+        // Interleave two files so that the first one's chain is not
+        // contiguous: a gets a cluster, b gets the next one, and then a
+        // grows into the one after that.
+        let mut a = root.create_file("a.bin").unwrap();
+        a.write_all(&vec![0xAA_u8; cluster_size]).unwrap();
+        a.flush().unwrap();
+        let mut b = root.create_file("b.bin").unwrap();
+        b.write_all(&vec![0xBB_u8; cluster_size]).unwrap();
+        b.flush().unwrap();
+        a.write_all(&vec![0xCC_u8; cluster_size]).unwrap();
+        a.flush().unwrap();
+        let extents: Vec<Extent> = a.extents().map(Result::unwrap).collect();
+        assert_eq!(extents.len(), 2);
+        assert_ne!(
+            extents[0].offset + u64::from(extents[0].size),
+            extents[1].offset,
+            "los dos clusters de a.bin no son vecinos"
+        );
+
+        // Halfway into the first cluster, asking for a whole cluster's
+        // worth: what comes back is the rest of this cluster and nothing
+        // more.
+        a.seek(SeekFrom::Start(cluster_size as u64 / 2)).unwrap();
+        let mut buf = vec![0_u8; cluster_size];
+        let n = Read::read(&mut a, &mut buf).unwrap();
+        assert_eq!(n, cluster_size / 2, "la lectura para en el borde del cluster");
+        assert!(buf[..n].iter().all(|&b| b == 0xAA), "y son los bytes de a.bin");
+        // The next read picks up the second cluster, which is elsewhere.
+        let n = Read::read(&mut a, &mut buf).unwrap();
+        assert_eq!(n, cluster_size);
+        assert!(buf[..n].iter().all(|&b| b == 0xCC));
+    }
+
+    /// Seeking **forward** past the current cluster has to walk the chain
+    /// to the cluster the new position falls in: staying on the old one
+    /// reads the wrong part of the disk at the right offset, which is the
+    /// quietest way to hand back someone else's bytes.
+    #[test]
+    fn buscar_hacia_delante_cambia_de_cluster() {
+        let storage = volume(FatType::Fat16, 64);
+        let fs = FileSystem::new(storage, FsOptions::new()).unwrap();
+        let root = fs.root_dir();
+        let cluster_size = u64::from(fs.cluster_size());
+
+        let mut file = root.create_file("largo.bin").unwrap();
+        // One distinct byte per cluster, four clusters.
+        for marca in [0x11_u8, 0x22, 0x33, 0x44] {
+            file.write_all(&vec![marca; cluster_size as usize]).unwrap();
+        }
+        file.flush().unwrap();
+
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut uno = [0_u8; 1];
+        file.read_exact(&mut uno).unwrap();
+        assert_eq!(uno[0], 0x11);
+
+        // Forward over two whole clusters in one seek.
+        file.seek(SeekFrom::Start(cluster_size * 3)).unwrap();
+        file.read_exact(&mut uno).unwrap();
+        assert_eq!(uno[0], 0x44, "el cuarto cluster");
+        // And backwards again, which is the direction that already worked.
+        file.seek(SeekFrom::Start(cluster_size)).unwrap();
+        file.read_exact(&mut uno).unwrap();
+        assert_eq!(uno[0], 0x22, "el segundo cluster");
+    }
+
+    /// Writing marks the volume dirty **before** touching it, which is
+    /// what tells the next mount that it was pulled out mid-write. The
+    /// mark lives in the boot sector and is read on the *next* mount, so
+    /// while this one is alive only the disk itself can see it -- and a
+    /// clean unmount takes it back off.
+    #[test]
+    fn escribir_marca_el_volumen_como_sucio() {
+        let disco = disco(FatType::Fat16, 64);
+        // Byte 0x25 of a FAT12/16 boot sector, bit 0: the dirty mark.
+        let sucio = || disco.datos.borrow()[0x25] & 1 != 0;
+
+        let fs = FileSystem::new(disco.otra_vez(), FsOptions::new()).unwrap();
+        let mut file = fs.root_dir().create_file("sucio.bin").unwrap();
+        file.write_all(b"algo").unwrap();
+        file.flush().unwrap();
+        drop(file);
+        fs.unmount().unwrap();
+        assert!(!sucio(), "un volumen desmontado a derechas queda limpio");
+
+        // An overwrite in place: it allocates nothing, so it goes through
+        // neither the FAT nor the directory, and the mark can only come
+        // from the write itself.
+        let fs = FileSystem::new(disco.otra_vez(), FsOptions::new()).unwrap();
+        let mut file = fs.root_dir().open_file("sucio.bin").unwrap();
+        assert!(!sucio(), "abrir no lo ensucia");
+        file.write_all(b"OTRO").unwrap();
+        assert!(sucio(), "escribir si, y antes de tocar el dato");
+        file.flush().unwrap();
+        drop(file);
+        fs.unmount().unwrap();
+        assert!(!sucio(), "y desmontar bien lo vuelve a dejar limpio");
+    }
+
+    /// An entry that claims **more bytes than its chain holds** -- which
+    /// is what a volume with a torn write looks like -- does not walk off
+    /// the end of the chain: the seek stops at the end of the last cluster
+    /// the file really has, and counts that cluster in.
+    #[test]
+    fn un_tamano_mayor_que_su_cadena_para_en_el_ultimo_cluster() {
+        let disco = disco(FatType::Fat16, 64);
+        let cluster_size = {
+            let fs = FileSystem::new(disco.otra_vez(), FsOptions::new()).unwrap();
+            let mut file = fs.root_dir().create_file("TORCIDO.BIN").unwrap();
+            let cs = fs.cluster_size();
+            file.write_all(&vec![3_u8; cs as usize * 2]).unwrap();
+            file.flush().unwrap();
+            drop(file);
+            fs.unmount().unwrap();
+            cs
+        };
+
+        // Ten clusters' worth of size over a chain of two, written
+        // straight into the entry's size field (bytes 28..32 of it).
+        let falso = cluster_size * 10;
+        {
+            let mut datos = disco.datos.borrow_mut();
+            let en = datos
+                .windows(11)
+                .position(|w| w == b"TORCIDO BIN")
+                .expect("la entrada esta en el disco");
+            datos[en + 28..en + 32].copy_from_slice(&falso.to_le_bytes());
+        }
+
+        let fs = FileSystem::new(disco.otra_vez(), FsOptions::new()).unwrap();
+        let root = fs.root_dir();
+        let entry = root.iter().next().unwrap().unwrap();
+        assert_eq!(entry.len(), u64::from(falso), "la entrada miente, y se lee como es");
+
+        let mut file = root.open_file("TORCIDO.BIN").unwrap();
+        assert_eq!(
+            file.seek(SeekFrom::End(0)).unwrap(),
+            u64::from(cluster_size) * 2,
+            "el final esta donde acaba la cadena, con su ultimo cluster dentro"
+        );
+        assert_eq!(file.read(&mut [0_u8; 16]).unwrap(), 0, "y ahi no hay nada que leer");
+    }
+
+    /// A directory that grows gets its new cluster **zeroed**: anything
+    /// left there by whoever had the cluster before would be read back as
+    /// directory entries. A file's new cluster is not zeroed, because its
+    /// size says where its bytes end.
+    #[test]
+    fn un_directorio_que_crece_estrena_el_cluster_a_cero() {
+        // A disk full of `A`, so a cluster that nobody zeroed shows: a
+        // slot of 0x41s is neither the end-of-directory marker nor a
+        // deleted entry, so it reads back as a file called AAAAAAAA.AAA.
+        // (0xFF would not do: that one counts as a free slot and the
+        // walk skips over it.)
+        let mut disco = Disco {
+            datos: Rc::new(RefCell::new(vec![b'A'; 64 * 1024 * 1024])),
+            pos: 0,
+        };
+        format_volume(
+            &mut disco,
+            FormatVolumeOptions::new()
+                .fat_type(FatType::Fat32)
+                .bytes_per_sector(512),
+        )
+        .expect("formatear el volumen");
+        let fs = FileSystem::new(disco.otra_vez(), FsOptions::new()).unwrap();
+        let root = fs.root_dir();
+
+        // Enough 8.3 names to spill the root directory into a second
+        // cluster: a FAT32 root is a chain like any other directory.
+        let por_cluster = fs.cluster_size() / 32;
+        let cuantos = por_cluster + 5;
+        for i in 0..cuantos {
+            root.create_file(&format!("F{i:05}.BIN")).unwrap();
+        }
+        let leidos = root.iter().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(leidos.len(), cuantos as usize, "se leen todos y nada mas");
+    }
+
+    /// An entry that sits at the very **end** of a cluster is written
+    /// back to the end of that cluster, not to the 32 bytes before it:
+    /// the position of an entry comes from this file's `abs_pos`, which
+    /// at a cluster boundary has to answer for the cluster it has just
+    /// finished and not for the one it is about to start. Get it wrong
+    /// and rewriting one entry quietly overwrites another, one cluster
+    /// back.
+    #[test]
+    fn la_entrada_del_final_de_un_cluster_se_reescribe_en_su_sitio() {
+        let storage = volume(FatType::Fat32, 64);
+        let fs = FileSystem::new(storage, FsOptions::new()).unwrap();
+        let root = fs.root_dir();
+        // Each name takes two slots (a long one and a short one), so this
+        // many files span several clusters whatever the cluster size.
+        let cuantos = (fs.cluster_size() as usize / 32) + 2;
+        let nombre = |i: usize| format!("F{i:05}.BIN");
+
+        for i in 0..cuantos {
+            root.create_file(&nombre(i)).unwrap();
+        }
+        // The one whose short entry falls on a cluster boundary: with
+        // two slots per name, that is the file at `slots_per_cluster / 2
+        // - 1`, whose short entry is the last slot of its cluster.
+        let cual = (fs.cluster_size() as usize / 32 / 2) - 1;
+        let ultima = nombre(cual);
+        let mut file = root.open_file(&ultima).unwrap();
+        file.write_all(b"siete!!").unwrap();
+        file.flush().unwrap();
+        drop(file);
+
+        // The whole directory, name by name: a misplaced write shows up
+        // as a name that went missing and another that came twice.
+        let leidos: Vec<(String, u64)> = root
+            .iter()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name(), e.len()))
+            .collect();
+        let esperados: Vec<(String, u64)> = (0..cuantos)
+            .map(|i| (nombre(i), if i == cual { 7 } else { 0 }))
+            .collect();
+        assert_eq!(leidos, esperados, "el directorio entero, en orden y con sus tamanos");
+    }
+}
