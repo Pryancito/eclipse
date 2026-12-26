@@ -272,6 +272,72 @@ mod tests {
         assert_eq!(MOVED.load(Relaxed), moved + 1, "too old to be found");
     }
 
+    /// The ring is eight entries and the two marks live above the byte the
+    /// vector and the mode occupy, with the numbers written out: a test
+    /// that reads `RING` or `DISPATCHED` moves with the mutant.
+    #[test]
+    fn the_ring_is_eight_entries_and_the_marks_sit_above_the_mode_bit() {
+        assert_eq!(RING, 8);
+        assert_eq!(DISPATCHED, 1 << 9);
+        assert_eq!(DONE, 1 << 10);
+        // Eight taken, and the eighth back is gone.
+        note_taken(0x60, false, 0);
+        for i in 0..8u64 {
+            note_taken(0x61, false, 700 + i);
+        }
+        let r = ring();
+        assert_eq!(r.len(), 8);
+        assert!(r.iter().all(|e| e.0 == 0x61));
+        assert_eq!(r[0].4, 707, "the newest");
+        assert_eq!(r[7].4, 700, "the oldest still here");
+    }
+
+    /// A mark lands on the *newest* entry of its vector, and on no other:
+    /// looking one slot too far back marks the entry about to be written
+    /// over, and the dispatch that really is in flight stays unmarked.
+    #[test]
+    fn a_mark_lands_on_the_newest_entry_of_its_vector_and_on_no_other() {
+        // Fill the whole ring with one vector and distinct RIPs.
+        for i in 0..8u64 {
+            note_taken(0x62, false, 800 + i);
+        }
+        note_dispatched(0x62);
+        let r = ring();
+        assert_eq!(r[0].4, 807, "the newest is first");
+        assert!(r[0].2, "the newest is the one dispatched");
+        assert!(
+            r[1..].iter().all(|e| !e.2),
+            "no other entry of the vector was marked"
+        );
+        // The next dispatch takes the next one down, newest first.
+        note_dispatched(0x62);
+        let r = ring();
+        assert!(r[0].2 && r[1].2);
+        assert!(r[2..].iter().all(|e| !e.2));
+    }
+
+    /// The vector is the low byte of the word and the mode is bit 8: a
+    /// mark written one bit lower would be read back as «came in from
+    /// user», and the handler's return would look like a mode.
+    #[test]
+    fn the_word_keeps_the_vector_the_mode_and_the_marks_apart() {
+        note_taken(0x63, false, 900);
+        note_dispatched(0x63);
+        note_done(0x63);
+        let c = cpu().unwrap();
+        let n = ENTERED[c].load(Relaxed) as usize;
+        let v = TAKEN[c][(n - 1) % RING].load(Relaxed);
+        assert_eq!(v & 0xff, 0x63, "the vector");
+        assert_eq!(v & 1 << 8, 0, "came in from the kernel");
+        assert_ne!(v & 1 << 9, 0, "dispatched");
+        assert_ne!(v & 1 << 10, 0, "returned");
+        // And from user mode, bit 8 and nothing else of the vector.
+        note_taken(0x64, true, 901);
+        let n = ENTERED[c].load(Relaxed) as usize;
+        let v = TAKEN[c][(n - 1) % RING].load(Relaxed);
+        assert_eq!(v, 0x64 | 1 << 8);
+    }
+
     #[test]
     fn off_bare_x86_64_there_is_nothing_to_repair() {
         let before = repairs();

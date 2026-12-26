@@ -232,8 +232,10 @@ pub fn quiet_translation(cfg: &mut impl Config) -> Quieted {
 mod tests {
     use super::*;
 
-    /// A function's configuration space as plain bytes.
-    struct Fake([u8; 4096]);
+    /// A function's configuration space as plain bytes, and the writes
+    /// asked for: a write to configuration space is a bus transaction, so
+    /// «wrote back what was there» and «wrote nothing» are not the same.
+    struct Fake([u8; 4096], usize);
 
     impl Config for Fake {
         fn read32(&self, o: u16) -> u32 {
@@ -242,6 +244,7 @@ mod tests {
         }
         fn write16(&mut self, o: u16, v: u16) {
             let o = o as usize;
+            self.1 += 1;
             self.0[o..o + 2].copy_from_slice(&v.to_le_bytes());
         }
     }
@@ -258,7 +261,7 @@ mod tests {
     }
 
     fn device() -> Fake {
-        let mut f = Fake([0; 4096]);
+        let mut f = Fake([0; 4096], 0);
         f.cap(0x100, 0x01, 0x150); // AER
         f.cap(0x150, CAP_ATS, 0x160);
         f.w16(0x156, ATS_ENABLE | 0x1f);
@@ -276,11 +279,11 @@ mod tests {
         let f = device();
         let ids: Vec<u16> = ext_caps(&f).iter().map(|c| c.0).collect();
         assert_eq!(ids, [0x01, CAP_ATS, CAP_PRI, CAP_PASID, CAP_ACS]);
-        let mut looped = Fake([0; 4096]);
+        let mut looped = Fake([0; 4096], 0);
         looped.cap(0x100, 0x01, 0x140);
         looped.cap(0x140, CAP_ACS, 0x100);
         assert_eq!(ext_caps(&looped).len(), 2);
-        assert!(ext_caps(&Fake([0xff; 4096])).is_empty());
+        assert!(ext_caps(&Fake([0xff; 4096], 0)).is_empty());
     }
 
     #[test]
@@ -309,7 +312,7 @@ mod tests {
             Some(acs::SV | acs::RR | acs::CR | acs::UF)
         );
         assert_eq!(f.read16(0x1a6), acs::SV | acs::RR | acs::CR | acs::UF);
-        assert_eq!(enable_acs(&mut Fake([0; 4096])), None);
+        assert_eq!(enable_acs(&mut Fake([0; 4096], 0)), None);
     }
 
     fn seal(t: &mut [u8]) {
@@ -380,6 +383,182 @@ mod tests {
             two_roots(r, 0x41)
         });
         assert_eq!(walked, [0x00, 0x01, 0x40, 0x41]);
+    }
+
+    /// Every number below is written out, never taken from the constant
+    /// it measures: both the capability ids and the enable bits, because a
+    /// fake that writes the same constant the code reads cannot tell a
+    /// mutant of it apart.
+    #[test]
+    fn the_capability_ids_and_the_enable_bits_are_what_the_spec_says() {
+        assert_eq!(CAP_ACS, 0x0d);
+        assert_eq!(CAP_ATS, 0x0f);
+        assert_eq!(CAP_PRI, 0x13);
+        assert_eq!(CAP_PASID, 0x1b);
+        assert_eq!(ATS_ENABLE, 0x8000, "ATS enable is bit 15 of its control");
+        assert_eq!(PRI_ENABLE, 1);
+        assert_eq!(PASID_ENABLE, 1);
+        // ACS, bit by bit, and translation blocking among what is wanted:
+        // ATS is off, so a request marked translated is never legitimate.
+        assert_eq!(acs::SV, 0x01);
+        assert_eq!(acs::TB, 0x02);
+        assert_eq!(acs::RR, 0x04);
+        assert_eq!(acs::CR, 0x08);
+        assert_eq!(acs::UF, 0x10);
+        assert_eq!(acs::WANTED, 0x1f, "all five, translation blocking too");
+    }
+
+    /// A port that implements translation blocking gets it; a control bit
+    /// already on that is none of the kernel's business is kept; a bit the
+    /// port does not implement is not asked for; and nothing outside what
+    /// is wanted is reported back.
+    #[test]
+    fn acs_keeps_what_it_found_and_asks_for_nothing_the_port_lacks() {
+        let mut f = Fake([0; 4096], 0);
+        f.cap(0x100, 0x0d, 0);
+        // Implements all five wanted bits and one more; control already
+        // has a bit of its own, outside what is wanted.
+        f.w16(0x104, 0x1f | 1 << 6);
+        f.w16(0x106, 1 << 6);
+        f.1 = 0;
+        assert_eq!(enable_acs(&mut f), Some(0x1f));
+        assert_eq!(f.read16(0x106), 0x1f | 1 << 6, "its own bit was kept");
+        // A port that implements none of them is written nothing and
+        // reports nothing.
+        let mut none = Fake([0; 4096], 0);
+        none.cap(0x100, 0x0d, 0);
+        none.1 = 0;
+        assert_eq!(enable_acs(&mut none), Some(0));
+        assert_eq!(none.1, 0, "nothing to turn on, nothing written");
+        // And a port that already has everything is not written either.
+        let mut done = Fake([0; 4096], 0);
+        done.cap(0x100, 0x0d, 0);
+        done.w16(0x104, 0x1f);
+        done.w16(0x106, 0x1f);
+        done.1 = 0;
+        assert_eq!(enable_acs(&mut done), Some(0x1f));
+        assert_eq!(done.1, 0, "already on, nothing written");
+    }
+
+    /// Each of the three features is read and cleared at its own offset and
+    /// its own bit, and a feature already off is not written.
+    #[test]
+    fn each_translation_feature_has_its_own_offset_and_bit() {
+        let mut f = Fake([0; 4096], 0);
+        f.cap(0x100, 0x0f, 0x120); // ATS
+        f.cap(0x120, 0x13, 0x140); // PRI
+        f.cap(0x140, 0x1b, 0); // PASID
+                               // ATS enable is bit 15 of the control at +6; the rest of that word
+                               // is the smallest translation unit and stays.
+        f.w16(0x106, 0x8000 | 0x1f);
+        // PRI enable is bit 0 of the control at +4.
+        f.w16(0x124, 1 | 1 << 1);
+        // PASID enable is bit 0 of the control at +6.
+        f.w16(0x146, 1 | 1 << 2);
+        f.1 = 0;
+        let q = quiet_translation(&mut f);
+        assert!(q.ats && q.pri && q.pasid);
+        assert_eq!(f.read16(0x106), 0x1f);
+        assert_eq!(f.read16(0x124), 1 << 1);
+        assert_eq!(f.read16(0x146), 1 << 2);
+        assert_eq!(f.1, 3, "one write each, and nothing else");
+        // A second pass finds nothing on and writes nothing.
+        f.1 = 0;
+        assert_eq!(quiet_translation(&mut f), Quieted::default());
+        assert_eq!(f.1, 0, "already off, nothing written");
+    }
+
+    /// The next-capability field's low two bits are reserved and are not
+    /// part of the offset; a header of all zeroes ends the list, as a
+    /// capability that points at itself does.
+    #[test]
+    fn the_list_stops_at_a_zero_header_and_at_a_capability_pointing_at_itself() {
+        let mut f = Fake([0; 4096], 0);
+        // The next field carries its two reserved bits set.
+        let h = 0x01u32 | 1 << 16 | (0x142u32) << 20;
+        f.0[0x100..0x104].copy_from_slice(&h.to_le_bytes());
+        f.cap(0x140, 0x0d, 0);
+        assert_eq!(ext_caps(&f), [(0x01, 0x100), (0x0d, 0x140)]);
+        // A header of zeroes in the middle of the list ends it.
+        let mut zeroed = Fake([0; 4096], 0);
+        zeroed.cap(0x100, 0x01, 0x140);
+        assert_eq!(ext_caps(&zeroed), [(0x01, 0x100)]);
+        // A capability whose next is its own offset ends it too, instead
+        // of being counted again and again up to the list's ceiling.
+        let mut itself = Fake([0; 4096], 0);
+        itself.cap(0x100, 0x01, 0x100);
+        assert_eq!(ext_caps(&itself), [(0x01, 0x100)]);
+    }
+
+    /// The bounds of a configuration page: a bus above the window's last, a
+    /// device above 31 or a function above 7 is no function of it. Device
+    /// 31 and function 7 are, and they are the last page of a bus.
+    #[test]
+    fn a_window_covers_its_last_bus_device_and_function_and_no_more() {
+        let w = Ecam {
+            base: 0xb000_0000,
+            segment: 0,
+            start_bus: 2,
+            end_bus: 4,
+        };
+        assert_eq!(
+            w.function(0, 4, 31, 7),
+            Some(0xb000_0000 + (4 << 20) + (31 << 15) + (7 << 12))
+        );
+        assert_eq!(w.function(0, 2, 0, 0), Some(0xb000_0000 + (2 << 20)));
+        assert_eq!(w.function(0, 5, 0, 0), None, "above its last bus");
+        assert_eq!(w.function(0, 3, 32, 0), None, "no device 32");
+        assert_eq!(w.function(0, 3, 0, 8), None, "no function 8");
+    }
+
+    /// An MCFG entry is sixteen bytes: its base, then the segment in two,
+    /// then the first and last bus. A window of one bus is a window.
+    #[test]
+    fn an_mcfg_entry_is_sixteen_bytes_and_a_window_of_one_bus_counts() {
+        let mut t = alloc::vec![0u8; MCFG_ENTRIES + 3 * MCFG_ENTRY_LEN + 8];
+        t[..4].copy_from_slice(b"MCFG");
+        // First entry: segment 0x0102, buses 0x10..=0x10.
+        t[44..52].copy_from_slice(&0xb000_0000u64.to_le_bytes());
+        t[52] = 0x02;
+        t[53] = 0x01;
+        t[54] = 0x10;
+        t[55] = 0x10;
+        // Second entry: segment 0, buses 0x20..=0x2f.
+        t[60..68].copy_from_slice(&0xc000_0000u64.to_le_bytes());
+        t[70] = 0x20;
+        t[71] = 0x2f;
+        // Third entry: a base, but its last bus below its first. Not a
+        // window: `window_for` would never find it, and a walk of it would
+        // run from a bus it does not hold to one below that.
+        t[76..84].copy_from_slice(&0xd000_0000u64.to_le_bytes());
+        t[86] = 0x40;
+        t[87] = 0x30;
+        // And eight trailing bytes that are not a whole entry.
+        let len = t.len() as u32;
+        t[4..8].copy_from_slice(&len.to_le_bytes());
+        seal(&mut t);
+        let w = parse_mcfg(&t).unwrap();
+        assert_eq!(w.len(), 2, "the half entry at the end is not one");
+        assert_eq!(w[0].segment, 0x0102);
+        assert_eq!((w[0].start_bus, w[0].end_bus), (0x10, 0x10));
+        assert_eq!(w[1].base, 0xc000_0000);
+        assert_eq!(window_for(&w, 0x0102, 0x10), Some(&w[0]));
+        assert_eq!(window_for(&w, 0, 0x10), None, "another segment");
+        assert_eq!(window_for(&w, 0, 0x2f), Some(&w[1]), "its last bus");
+        assert_eq!(window_for(&w, 0, 0x30), None);
+    }
+
+    /// The longest path wins however the candidate buses are ordered: a
+    /// walk from a bus partway down the real path arrives too, with the
+    /// bridges above it missing, and taking the first that arrives leaves
+    /// a claimed function with ports above it that never got ACS.
+    #[test]
+    fn the_longest_path_wins_even_when_a_short_one_arrives_first() {
+        // 0x42 is partway down 0x43's path and is listed before its root.
+        assert_eq!(
+            path_from_roots(&[0x42, 0x40], 0x43, |r| two_roots(r, 0x43)),
+            [0x40, 0x41, 0x42]
+        );
     }
 
     #[test]
