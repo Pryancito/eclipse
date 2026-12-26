@@ -1631,6 +1631,134 @@ mod tests {
         // a heap armed at time zero would be dropped.
         assert_eq!(armed_mask(&[0]), 0b1);
     }
+
+    // ── lo que la tanda 5 no medía ──────────────────────────────────────────
+
+    #[test]
+    fn a_span_past_what_a_u64_of_nanoseconds_holds_saturates_rather_than_wrapping() {
+        // `Duration::MAX` is already named above, but it is not the case that
+        // separates a saturation from a cast: a span one nanosecond past the
+        // counter's reach casts to *zero*, which is the nearest possible
+        // deadline rather than the furthest. A wait of 584 years would then
+        // be served on the next tick, and a `nanosleep` of it would return at
+        // once.
+        let just_over = Duration::from_nanos(u64::MAX) + Duration::from_nanos(1);
+        assert_eq!(just_over.as_nanos() as u64, 0, "ese es el caso, no otro");
+        assert_eq!(duration_to_ns(just_over), NO_DEADLINE);
+        // And a round span well past it, which a cast lands somewhere in the
+        // middle of the range instead.
+        assert_eq!(
+            duration_to_ns(Duration::from_secs(600 * 365 * 86_400)),
+            NO_DEADLINE
+        );
+    }
+
+    #[test]
+    fn a_wall_clock_set_past_the_counters_reach_stops_at_its_last_nanosecond() {
+        // The clamp's upper bound and a bare `max(0)` only part company at the
+        // top of the range, and there the difference is not a late clock but
+        // an early one: the sum wraps and the wall clock reads five centuries
+        // *behind* the epoch it was set past.
+        let off = wall_clock_offset_for(Duration::from_nanos(u64::MAX), 0);
+        assert_eq!(off, i64::MAX as u64, "el desfase se recorta a un i64");
+        assert_eq!(
+            wall_clock_at(u64::MAX, off),
+            Duration::from_nanos(u64::MAX),
+            "la suma pasa de un u64 de nanosegundos"
+        );
+    }
+
+    #[test]
+    fn a_count_nobody_recorded_is_written_even_when_it_is_the_count_wanted() {
+        // `0` is the marker for "this CPU has not written a count", and it is
+        // a count like any other: the two live in the same space, so the
+        // unknown case has to be decided before the comparison. Otherwise the
+        // one CPU whose wanted count is zero is the one that never writes it.
+        assert!(tick_count_write_needed(0, 0), "lo desconocido se escribe");
+    }
+
+    #[test]
+    fn the_timekeeper_is_the_boot_cpu_by_number_and_not_by_name() {
+        // Every other test here names the constant, so a mutation that moved
+        // it moved both sides of the comparison and changed no answer. The id
+        // is written: the boot CPU is the only one guaranteed to exist and be
+        // online, and the HID poll and the cursor blink ride on its tick.
+        assert_eq!(TIMEKEEPER_CPU, 0);
+        assert!(!may_stretch_tick(0, true, true), "la cpu 0 no estira");
+        assert!(may_stretch_tick(1, true, true));
+        assert!(may_stretch_tick(63, true, true));
+    }
+
+    #[test]
+    fn the_mask_covers_every_cpu_slot_the_kernel_was_built_for() {
+        // `MAX_CORE_NUM` is 64 and the mask is a `u64`, so the last slot is
+        // bit 63. A sweep that stopped short of it would hold the highest
+        // cores' callbacks for ever, which is the very failure the sweep is
+        // there to undo -- and on a 64-core machine it is the quietest kind,
+        // because every test with a handful of CPUs still passes.
+        let mut next = alloc::vec![NO_DEADLINE; 64];
+        next[32] = NOW;
+        next[63] = NOW;
+        assert_eq!(armed_mask(&next), 1u64 << 63 | 1u64 << 32);
+        // And nothing past the mask's own width is read: a 65th slot has no
+        // bit to be named by.
+        let mut long = alloc::vec![NO_DEADLINE; 65];
+        long[64] = NOW;
+        assert_eq!(armed_mask(&long), 0);
+    }
+
+    #[test]
+    fn the_caller_is_skipped_even_when_it_is_the_last_cpu_slot() {
+        // CPU 63 drains its own heap through its own tick like every other
+        // CPU; adopting it here would run its callbacks from another core
+        // while it is still ticking.
+        let found = stray_deadline_cpu_armed(NOW, 63, 1u64 << 63, LAG, |_| 0);
+        assert_eq!(found, None, "la cpu 63 no se adopta a si misma");
+        // A caller with no bit of its own clears nothing, which is the other
+        // half of the bound.
+        assert_eq!(
+            stray_deadline_cpu_armed(NOW, 64, 1u64 << 63, LAG, |_| 0),
+            Some(63)
+        );
+    }
+
+    #[test]
+    fn a_cpu_the_mask_names_with_nothing_pending_is_skipped_at_every_cutoff() {
+        // `NO_DEADLINE` is `u64::MAX`, so for any ordinary cutoff the overdue
+        // test rejects it on its own -- except at the one cutoff that is
+        // itself `u64::MAX`, where "nothing pending" reads as a deadline five
+        // centuries overdue. The mask is published alongside the deadlines
+        // and not atomically with them, so a bit set over an emptied heap is
+        // the expected case, not a corrupt one.
+        let found = stray_deadline_cpu_armed(u64::MAX, 0, 0b10, 0, |_| NO_DEADLINE);
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn the_first_timer_set_for_an_instant_is_the_first_one_back() {
+        // A timer may not be pushed behind one set later for the same
+        // instant: with a stream of timers all due together -- which is what
+        // a crowd of waits sharing one timeout gives -- a heap that lets the
+        // newest arrival take the front serves the newest first every time,
+        // and the first waiter is the one left waiting.
+        //
+        // Only the head is arrival-ordered: the rest come out in heap order,
+        // which is not the order they went in and does not claim to be.
+        let bits = Arc::new(AtomicU64::new(0));
+        let mut h = TimerHeap::default();
+        for bit in 0..5 {
+            h.add(Duration::from_millis(10), marker(&bits, bit));
+        }
+        let due = h.drain_expired(Duration::from_millis(10));
+        assert_eq!(due.len(), 5);
+        let mut order = alloc::vec::Vec::new();
+        for cb in due {
+            let before = bits.load(Ordering::Relaxed);
+            cb(Duration::ZERO);
+            order.push(bits.load(Ordering::Relaxed) ^ before);
+        }
+        assert_eq!(order[0], 1, "el primero en ponerse sale el primero");
+    }
 }
 
 #[cfg(test)]
