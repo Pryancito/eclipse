@@ -45,7 +45,14 @@
 //              every token it writes;
 //   long       one kernel that runs for tens of milliseconds, to see whether
 //              a kernel that outlives a display blit or a timer still ends
-//              with the right answer.
+//              with the right answer;
+//   big        ONE allocation bigger than 4 GiB -- what ggml makes for the
+//              weights of a 7B model (4168 MiB in one buffer, from ollama's
+//              own log) -- written whole, read back whole, and then worked on
+//              by kernels at the start, on both sides of the 4 GiB mark and
+//              at the far end. `load` never did this: it asks for 512 MiB at
+//              a time, so anything that counts pages or offsets of a single
+//              huge allocation in 32 bits goes unseen there.
 //
 // Usage: cuda-stress [ROUNDS [LOAD_MiB]]   (200 rounds; load = 4096 MiB,
 // clipped to what the GPU has free). Every GPU in turn; CUDA_VISIBLE_DEVICES
@@ -475,13 +482,109 @@ static int long_kernel(CUfunction f, CUdeviceptr d, unsigned *host, CUstream s)
     return ok;
 }
 
+// A 1 MiB window of a buffer, taken through the same dependent chain as the
+// `chain` step: what a kernel sees at this offset, as opposed to what a copy
+// sees.
+static int window(CUfunction f, CUdeviceptr at, unsigned *host, CUstream s, const char *where,
+                  unsigned long long off)
+{
+    unsigned seed = 8000 + (unsigned)(off >> 20);
+    fill(host, K_WORDS, seed);
+    alarm(120);
+    if (!call("HtoD", c_htod(at, host, K_BYTES)))
+        return 0;
+    for (int j = 0; j < CHAIN; j++)
+        if (!lcg_launch(f, at, (unsigned)j, K_WORDS, 1, s))
+            return 0;
+    if (!call("sync", c_stream_sync(s)) || !call("DtoH", c_dtoh(host, at, K_BYTES)))
+        return 0;
+    if (!chain_check(host, K_WORDS, seed, CHAIN, 1, (int)(off >> 20))) {
+        printf("  %-10s that window is %s, at byte %#llx of the allocation\n", step, where, off);
+        return 0;
+    }
+    printf("  %-10s %-28s (byte %#llx) ok\n", step, where, off);
+    return 1;
+}
+
+// ONE allocation bigger than 4 GiB, the shape ggml gives a model's weights.
+static int big(CUfunction f, CUstream s)
+{
+    step = "big";
+    size_t freeb = 0, total = 0;
+    if (!call("cuMemGetInfo", c_mem_info(&freeb, &total)))
+        return 0;
+    size_t mib = freeb > (768u << 20) ? (freeb - (768u << 20)) >> 20 : 0;
+    if (mib > 8192)
+        mib = 8192;
+    if (mib < 4352) {
+        printf("  big        %zu MiB free is not enough to cross 4 GiB: skipped\n", mib);
+        return 1;
+    }
+    enum { CHUNK = 16 << 20 };
+    mib &= ~15ull; // whole 16 MiB chunks
+    size_t bytes = (size_t)mib << 20, chunks = bytes / CHUNK;
+    step = "big";
+    CUdeviceptr d = 0;
+    unsigned *buf = malloc(CHUNK);
+    if (!buf)
+        return printf("  big        no host memory\n"), 0;
+    double t0 = now();
+    // What is free is not always what one allocation can have, so come down
+    // to just over 4 GiB rather than call a refusal a failure: crossing the
+    // mark is the whole point, the rest is extra.
+    while (c_alloc(&d, bytes) != 0) {
+        printf("  big        one allocation of %zu MiB refused\n", mib);
+        if (mib <= 4352) {
+            free(buf);
+            return 0;
+        }
+        mib = mib / 2 > 4352 ? mib / 2 : 4352;
+        mib &= ~15ull;
+        bytes = (size_t)mib << 20;
+        chunks = bytes / CHUNK;
+    }
+    int ok = 1, bad = 0;
+    for (size_t c = 0; ok && c < chunks; c++) {
+        alarm(120);
+        fill(buf, CHUNK / 4, 0x20000 + (unsigned)c);
+        ok = call("HtoD", c_htod(d + (CUdeviceptr)c * CHUNK, buf, CHUNK));
+    }
+    double t1 = now();
+    for (size_t c = 0; ok && c < chunks && bad < 3; c++) {
+        alarm(120);
+        ok = call("DtoH", c_dtoh(buf, d + (CUdeviceptr)c * CHUNK, CHUNK));
+        if (ok && !check(buf, CHUNK / 4, 0x20000 + (unsigned)c, 0x20000, (int)c)) {
+            printf("  big        (that is byte %#llx of the allocation, %zu MiB in)\n",
+                   (unsigned long long)c * CHUNK, c * 16);
+            bad++;
+        }
+    }
+    alarm(0);
+    printf("  big        one allocation of %zu MiB written in %.1f s, read back in %.1f s: %s\n", mib,
+           t1 - t0, now() - t1, !ok ? "FAILED" : bad ? "WRONG" : "ok");
+    // And what the kernels see there, which is a different path from the copy
+    // engine's: the start, both sides of the 4 GiB mark, and the far end.
+    if (ok && !bad && f) {
+        const unsigned long long g4 = 4ull << 30;
+        ok &= window(f, d, buf, s, "the start", 0);
+        ok &= window(f, d + (g4 - K_BYTES), buf, s, "just below the 4 GiB mark", g4 - K_BYTES);
+        ok &= window(f, d + g4, buf, s, "just above the 4 GiB mark", g4);
+        ok &= window(f, d + (bytes - K_BYTES), buf, s, "the far end", bytes - K_BYTES);
+    }
+    c_free(d);
+    free(buf);
+    return ok && !bad;
+}
+
 // The chain, launched and then replayed from a graph. Everything here is
 // skipped (and said so) when libcuda is missing a piece.
 static int running(CUdeviceptr d, unsigned *host, CUstream s, int rounds)
 {
     step = "kernels";
-    if (!c_module_load || !c_module_get || !c_launch)
-        return printf("  kernels    libcuda has no module or launch calls: skipped\n"), 1;
+    if (!c_module_load || !c_module_get || !c_launch) {
+        printf("  kernels    libcuda has no module or launch calls: skipped\n");
+        return big(NULL, s); // the big allocation needs no kernel of ours
+    }
     CUmodule m;
     CUfunction f;
     if (!call("cuModuleLoadData", c_module_load(&m, lcg_ptx)) ||
@@ -513,6 +616,7 @@ static int running(CUdeviceptr d, unsigned *host, CUstream s, int rounds)
         printf("  graph      libcuda has no stream capture: skipped\n");
     }
     all &= long_kernel(f, d, host, s);
+    all &= big(f, s);
     if (c_module_unload)
         c_module_unload(m);
     return all;

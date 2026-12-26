@@ -118,7 +118,10 @@ tools/cuda-probe/cuda-stress.c -ldl`) is for a model that answers garbage
 (`????`, `prediction aborted`) with CUDA reporting nothing. Where the probe
 tries each thing once, this one reuses the same buffers over and over the way
 llama.cpp does: pinned, write-combined, registered, GPU-written and pageable
-copies; a model-sized load (4 GiB by default, in 512 MiB allocations); and
+copies; a model-sized load (4 GiB by default, in 512 MiB allocations, plus **one
+single allocation over 4 GiB**, the shape ggml gives the weights: written
+whole, read back whole and then worked on by kernels at the start, on both
+sides of the 4 GiB mark and at the far end); and
 what generating really does — a chain of dependent launches per "token", the
 same chain **replayed from a CUDA graph** (what ollama does with
 `USE_GRAPHS=1`) and one long kernel. The arithmetic is integer and exact, so a
