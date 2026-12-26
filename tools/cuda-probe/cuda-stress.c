@@ -541,12 +541,17 @@ static int window(CUfunction f, CUdeviceptr at, unsigned *host, CUstream s, cons
     unsigned seed = 8000 + (unsigned)(off >> 20);
     fill(host, K_WORDS, seed);
     alarm(120);
-    if (!call("HtoD", c_htod(at, host, K_BYTES)))
+    // Everything on the one stream. The stream is NON_BLOCKING, so a copy on
+    // the legacy stream is NOT ordered against launches here, and a plain
+    // cuMemcpyHtoD from pageable memory may return with its DMA still in
+    // flight: the kernels would then race the copy and read whatever had not
+    // landed yet, which is a question about this program, not about the card.
+    if (!call("HtoDAsync", c_htod_async(at, host, K_BYTES, s)))
         return 0;
     for (int j = 0; j < CHAIN; j++)
         if (!lcg_launch(f, at, (unsigned)j, K_WORDS, 1, s))
             return 0;
-    if (!call("sync", c_stream_sync(s)) || !call("DtoH", c_dtoh(host, at, K_BYTES)))
+    if (!call("DtoHAsync", c_dtoh_async(host, at, K_BYTES, s)) || !call("sync", c_stream_sync(s)))
         return 0;
     size_t bad = 0, first = K_WORDS;
     for (size_t i = 0; i < K_WORDS; i++)
