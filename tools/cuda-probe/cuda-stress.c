@@ -52,19 +52,42 @@
 //              by kernels at the start, on both sides of the 4 GiB mark and
 //              at the far end. `load` never did this: it asks for 512 MiB at
 //              a time, so anything that counts pages or offsets of a single
-//              huge allocation in 32 bits goes unseen there.
+//              huge allocation in 32 bits goes unseen there. Then it is
+//              written again, one kernel is launched over EVERY 16 MiB of it,
+//              and all of it is read back: the windows alone are a few MiB;
+//   reuse      device memory allocated, worked on by kernels and freed, over
+//              and over in different sizes, as ollama does while it tries how
+//              many layers fit. The same addresses come back with other
+//              memory behind them, and a kernel that still reached the old
+//              memory (a stale translation, which the copy engine need not
+//              share) would give wrong numbers and no error;
+//   pool       llama.cpp's buffer pool, which holds what a prompt needs while
+//              it runs: a 32 GiB reservation with memory mapped onto its end
+//              piece by piece (cuMemCreate, cuMemMap, cuMemSetAccess) WHILE
+//              kernels work on the pieces already there. After each growth a
+//              kernel goes over the whole pool, seams included. A 7B model
+//              outgrows its first 2 MiB piece on a short prompt;
+//   ring       a load as llama.cpp does it without mmap: four pinned buffers
+//              in turn, each copied asynchronously and used again once its
+//              CUDA EVENT is done. No other step waits on an event. With FILE
+//              (the model's own blob) the bytes come from read() straight
+//              into the pinned buffers, and what the GPU holds at the end is
+//              compared with the file.
 //
-// Usage: cuda-stress [ROUNDS [LOAD_MiB]]   (200 rounds; load = 4096 MiB,
-// clipped to what the GPU has free). Every GPU in turn; CUDA_VISIBLE_DEVICES
+// Usage: cuda-stress [ROUNDS [LOAD_MiB [FILE]]]   (200 rounds; load = 4096
+// MiB, clipped to what the GPU has free). Every GPU in turn; CUDA_VISIBLE_DEVICES
 // picks them as usual.
 //
 // Build on Eclipse OS itself: cc -O2 -o /tmp/cuda-stress tools/cuda-probe/cuda-stress.c -ldl
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -75,8 +98,29 @@ typedef void *CUstream;
 typedef void *CUmodule;
 typedef void *CUfunction;
 typedef void *CUgraph;
+typedef void *CUevent;
 typedef void *CUgraphExec;
 typedef unsigned long long CUdeviceptr;
+typedef unsigned long long CUmemHandle;
+// cuda.h's CUmemLocation, CUmemAllocationProp and CUmemAccessDesc.
+typedef struct {
+    int type;
+    int id;
+} CUmemLocation;
+typedef struct {
+    int type;
+    int requestedHandleTypes;
+    CUmemLocation location;
+    void *win32HandleMetaData;
+    unsigned char compressionType;
+    unsigned char gpuDirectRDMACapable;
+    unsigned short usage;
+    unsigned char reserved[4];
+} CUmemAllocationProp;
+typedef struct {
+    CUmemLocation location;
+    int flags;
+} CUmemAccessDesc;
 
 static void *cuda;
 static CUresult (*c_init)(unsigned);
@@ -115,6 +159,18 @@ static CUresult (*c_graph_inst)(CUgraphExec *, CUgraph, unsigned long long);
 static CUresult (*c_graph_launch)(CUgraphExec, CUstream);
 static CUresult (*c_graph_exec_destroy)(CUgraphExec);
 static CUresult (*c_graph_destroy)(CUgraph);
+static CUresult (*c_event_create)(CUevent *, unsigned);
+static CUresult (*c_event_record)(CUevent, CUstream);
+static CUresult (*c_event_sync)(CUevent);
+static CUresult (*c_event_destroy)(CUevent);
+static CUresult (*c_granularity)(size_t *, const CUmemAllocationProp *, int);
+static CUresult (*c_reserve)(CUdeviceptr *, size_t, size_t, CUdeviceptr, unsigned long long);
+static CUresult (*c_address_free)(CUdeviceptr, size_t);
+static CUresult (*c_mem_create)(CUmemHandle *, size_t, const CUmemAllocationProp *, unsigned long long);
+static CUresult (*c_mem_release)(CUmemHandle);
+static CUresult (*c_mem_map)(CUdeviceptr, size_t, size_t, CUmemHandle, unsigned long long);
+static CUresult (*c_mem_unmap)(CUdeviceptr, size_t);
+static CUresult (*c_set_access)(CUdeviceptr, size_t, const CUmemAccessDesc *, size_t);
 
 static const char *volatile step = "";
 
@@ -605,6 +661,39 @@ static int window(CUfunction f, CUdeviceptr at, unsigned *host, CUstream s, cons
     return 0;
 }
 
+// Every byte of the allocation read and written by a kernel, not only by the
+// copy engine: filled again (the windows above left their answers in it), one
+// launch over each 16 MiB, all of it read back.
+static int whole(CUfunction f, CUdeviceptr d, size_t bytes, unsigned *buf, CUstream s)
+{
+    enum { CHUNK = 16 << 20, WORDS = CHUNK / 4 };
+    size_t chunks = bytes / CHUNK;
+    double t0 = now();
+    for (size_t c = 0; c < chunks; c++) {
+        alarm(120);
+        fill(buf, WORDS, 0x40000 + (unsigned)c);
+        if (!call("HtoDAsync", c_htod_async(d + c * CHUNK, buf, CHUNK, s)) || !call("sync", c_stream_sync(s)))
+            return 0;
+    }
+    for (size_t c = 0; c < chunks; c++)
+        if (!lcg_launch(f, d + c * CHUNK, 0, WORDS, 1, s))
+            return 0;
+    int bad = 0;
+    for (size_t c = 0; c < chunks && bad < 5; c++) {
+        alarm(120);
+        if (!call("DtoHAsync", c_dtoh_async(buf, d + c * CHUNK, CHUNK, s)) || !call("sync", c_stream_sync(s)))
+            return 0;
+        if (!chain_check(buf, WORDS, 0x40000 + (unsigned)c, 1, 1, (int)c)) {
+            printf("  %-10s (that is %zu MiB into the allocation)\n", step, c * 16);
+            bad++;
+        }
+    }
+    alarm(0);
+    printf("  %-10s a kernel over every byte of the %zu MiB: %s (%.1f s)\n", step, bytes >> 20,
+           bad ? "WRONG" : "ok", now() - t0);
+    return !bad;
+}
+
 // ONE allocation bigger than 4 GiB, the shape ggml gives a model's weights.
 static int big(CUfunction f, CUstream s)
 {
@@ -698,14 +787,261 @@ static int big(CUfunction f, CUstream s)
             ok &= window(f, d + marks[k], buf, s, name, marks[k], 1);
         }
     }
+    if (ok && !bad && f)
+        ok &= whole(f, d, bytes, buf, s);
     c_free(d);
     free(buf);
     return ok && !bad;
 }
 
+// Device memory made, used by kernels and freed, in sizes that change from
+// one round to the next so that an address comes back with other memory
+// behind it. The far end of each allocation is worked on too.
+static int reuse(CUfunction f, unsigned *host, CUstream s, int rounds)
+{
+    static const int sizes[] = {2, 64, 600, 34, 8, 1100, 2, 300, 130};
+    enum { SIZES = sizeof sizes / sizeof *sizes };
+    step = "reuse";
+    int bad = 0, seen = 0;
+    CUdeviceptr was[SIZES] = {0};
+    double t0 = now();
+    for (int r = 0; r < rounds && bad < 5; r++) {
+        CUdeviceptr d;
+        size_t bytes = (size_t)sizes[r % SIZES] << 20;
+        if (!call("cuMemAlloc", c_alloc(&d, bytes)))
+            return 0;
+        for (int k = 0; k < SIZES; k++)
+            if (was[k] == d) {
+                seen++;
+                break;
+            }
+        was[r % SIZES] = d;
+        const size_t at[2] = {0, bytes - K_BYTES};
+        for (int e = 0; e < 2; e++) {
+            unsigned seed = 11000 + 2 * r + e;
+            alarm(120);
+            fill(host, K_WORDS, seed);
+            if (!call("HtoDAsync", c_htod_async(d + at[e], host, K_BYTES, s)))
+                return 0;
+            for (int j = 0; j < CHAIN; j++)
+                if (!lcg_launch(f, d + at[e], (unsigned)j, K_WORDS, 1, s))
+                    return 0;
+            if (!call("DtoHAsync", c_dtoh_async(host, d + at[e], K_BYTES, s)) || !call("sync", c_stream_sync(s)))
+                return 0;
+            if (!chain_check(host, K_WORDS, seed, CHAIN, 1, r)) {
+                printf("  %-10s (at %#llx, %zu MiB, %s)\n", step, d, bytes >> 20, e ? "its end" : "its start");
+                bad++;
+            }
+        }
+        if (!call("cuMemFree", c_free(d)))
+            return 0;
+    }
+    alarm(0);
+    printf("  %-10s %d rounds of memory made, used and freed, %d at an address used before: %s (%.1f s)\n", step,
+           rounds, seen, bad ? "WRONG" : "ok", now() - t0);
+    return !bad;
+}
+
+// llama.cpp's pool (ggml_cuda_pool_vmm), growing while the GPU works on it.
+// `host` holds BUF_BYTES, which is as far as the pool grows.
+static int pool(CUfunction f, unsigned *host, CUstream s, CUdevice dev)
+{
+    static const int grow[] = {1, 1, 2, 1, 4, 1, 6}; // in granules: 16 in all
+    enum { GROWTHS = sizeof grow / sizeof *grow, ROUNDS = 8 };
+    step = "pool";
+    if (!c_granularity || !c_reserve || !c_address_free || !c_mem_create || !c_mem_release || !c_mem_map ||
+        !c_mem_unmap || !c_set_access) {
+        printf("  pool       libcuda has no virtual memory calls: skipped\n");
+        return 1;
+    }
+    CUmemAllocationProp prop;
+    memset(&prop, 0, sizeof prop);
+    prop.type = 1;          // CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = 1; // CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = dev;
+    CUmemAccessDesc access = {{1, dev}, 3}; // CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+    const size_t reserved = (size_t)32 << 30;
+    size_t granule = 0;
+    if (!call("cuMemGetAllocationGranularity", c_granularity(&granule, &prop, 1)))
+        return 0;
+    int bad = 0, ok = 1, checked = 0;
+    double t0 = now();
+    for (int r = 0; ok && r < ROUNDS && bad < 5; r++) {
+        CUdeviceptr base = 0;
+        size_t size = 0;
+        if (!call("cuMemAddressReserve", c_reserve(&base, reserved, 0, 0, 0)))
+            return 0;
+        for (int g = 0; ok && g < GROWTHS && bad < 5; g++) {
+            size_t more = grow[g] * granule;
+            if (size + more > BUF_BYTES)
+                break;
+            alarm(120);
+            // The GPU is busy in the pool while it grows.
+            if (size && !lcg_launch(f, base, 0, L_WORDS, L_ITERS / 4, s)) {
+                ok = 0;
+                break;
+            }
+            CUmemHandle h;
+            if (!call("cuMemCreate", c_mem_create(&h, more, &prop, 0))) {
+                ok = 0;
+                break;
+            }
+            int mapped = call("cuMemMap", c_mem_map(base + size, more, 0, h, 0));
+            ok = call("cuMemRelease", c_mem_release(h)) && mapped;
+            if (!mapped)
+                break;
+            size_t was = size;
+            size += more;
+            ok = ok && call("cuMemSetAccess", c_set_access(base + was, more, &access, 1));
+            // Kernels first, with no copy in between: a copy and a wait could
+            // hide a translation that is only late.
+            unsigned seed = 0x50000 + (unsigned)(r * GROWTHS + g);
+            unsigned words = (unsigned)(size / 4);
+            ok = ok && call("memset", c_memset32_async(base, seed, words, s)) &&
+                 lcg_launch(f, base, 1, words, 1, s) &&
+                 call("DtoHAsync", c_dtoh_async(host, base, size, s)) && call("sync", c_stream_sync(s));
+            if (!ok)
+                break;
+            unsigned want = seed * 1664525u + 1013904223u + 1u;
+            size_t wrong = 0, first = 0;
+            for (size_t i = 0; i < words; i++)
+                if (host[i] != want && wrong++ == 0)
+                    first = i;
+            // Then every word different, so that two addresses that reach the
+            // same memory do not pass for two.
+            if (!wrong) {
+                fill(host, words, seed);
+                ok = call("HtoDAsync", c_htod_async(base, host, size, s)) && lcg_launch(f, base, 0, words, 1, s) &&
+                     call("DtoHAsync", c_dtoh_async(host, base, size, s)) && call("sync", c_stream_sync(s));
+                if (!ok)
+                    break;
+                bad += !chain_check(host, words, seed, 1, 1, r);
+            } else {
+                printf("  %-10s round %d: %zu of %u words wrong, first at byte %#zx = %#x (want %#x); the pool had just "
+                       "grown from %zu to %zu KiB\n",
+                       step, r, wrong, words, first * 4, host[first], want, was >> 10, size >> 10);
+                bad++;
+            }
+            checked++;
+        }
+        c_stream_sync(s);
+        if (size)
+            ok &= call("cuMemUnmap", c_mem_unmap(base, size));
+        ok &= call("cuMemAddressFree", c_address_free(base, reserved));
+    }
+    alarm(0);
+    printf("  %-10s grown %d times by pieces of %zu KiB and up under running kernels: %s (%.1f s)\n", step, checked,
+           granule >> 10, !ok ? "FAILED" : bad ? "WRONG" : "ok", now() - t0);
+    return ok && !bad;
+}
+
+// `n` bytes of the source at `off`: the file's, or the seed's of that chunk.
+static int source(int fd, unsigned *to, size_t n, unsigned long long off, unsigned seed)
+{
+    if (fd < 0) {
+        fill(to, n / 4, seed);
+        return 1;
+    }
+    for (size_t got = 0; got < n;) {
+        ssize_t k = pread(fd, (char *)to + got, n - got, (off_t)(off + got));
+        if (k < 0 && errno == EINTR)
+            continue;
+        if (k <= 0)
+            return printf("  %-10s read at byte %#llx: %s\n", step, off + got, k ? strerror(errno) : "end of file"),
+                   0;
+        got += (size_t)k;
+    }
+    return 1;
+}
+
+// The model loader of llama.cpp without mmap: RING pinned buffers used in
+// turn, each waited for by the event recorded after its last copy.
+static int ring(CUstream s, size_t mib, const char *file)
+{
+    enum { RING = 4, CHUNK = 16 << 20 };
+    step = "ring";
+    if (!c_event_create || !c_event_record || !c_event_sync || !c_event_destroy) {
+        printf("  ring       libcuda has no events: skipped\n");
+        return 1;
+    }
+    int fd = -1;
+    size_t bytes = mib << 20, freeb = 0, total = 0;
+    if (file) {
+        struct stat st;
+        fd = open(file, O_RDONLY);
+        if (fd < 0 || fstat(fd, &st) != 0) {
+            printf("  ring       %s: %s\n", file, strerror(errno));
+            if (fd >= 0)
+                close(fd);
+            return 0;
+        }
+        bytes = (size_t)st.st_size;
+    }
+    int ok = call("cuMemGetInfo", c_mem_info(&freeb, &total));
+    size_t room = freeb > (768u << 20) ? freeb - (768u << 20) : 0;
+    if (bytes > room)
+        bytes = room;
+    bytes &= ~(size_t)4095;
+    CUdeviceptr d = 0;
+    void *buf[RING] = {0};
+    CUevent ev[RING] = {0};
+    unsigned *want = malloc(CHUNK), *got = malloc(CHUNK);
+    ok = ok && want && got && bytes && call("cuMemAlloc", c_alloc(&d, bytes));
+    for (int k = 0; ok && k < RING; k++)
+        ok = call("cuMemAllocHost", c_alloc_host(&buf[k], CHUNK)) && call("cuEventCreate", c_event_create(&ev[k], 0));
+    double t0 = now();
+    int k = 0;
+    for (size_t at = 0; ok && at < bytes; at += CHUNK, k = (k + 1) % RING) {
+        size_t n = bytes - at < CHUNK ? bytes - at : CHUNK;
+        alarm(120);
+        ok = call("cuEventSynchronize", c_event_sync(ev[k])) &&
+             source(fd, buf[k], n, at, 0x30000 + (unsigned)(at / CHUNK)) &&
+             call("HtoDAsync", c_htod_async(d + at, buf[k], n, s)) && call("cuEventRecord", c_event_record(ev[k], s));
+    }
+    ok = ok && call("sync", c_stream_sync(s));
+    double t1 = now();
+    int bad = 0;
+    for (size_t at = 0; ok && at < bytes && bad < 5; at += CHUNK) {
+        size_t n = bytes - at < CHUNK ? bytes - at : CHUNK;
+        alarm(120);
+        ok = source(fd, want, n, at, 0x30000 + (unsigned)(at / CHUNK)) && call("DtoH", c_dtoh(got, d + at, n));
+        if (!ok || memcmp(want, got, n) == 0)
+            continue;
+        size_t wrong = 0, first = 0;
+        for (size_t i = 0; i < n / 4; i++)
+            if (want[i] != got[i] && wrong++ == 0)
+                first = i;
+        printf("  %-10s %zu of %zu words wrong in the 16 MiB at byte %#zx, first at byte %#zx = %#x (want %#x)\n",
+               step, wrong, n / 4, at, at + first * 4, got[first], want[first]);
+        // A buffer used again too soon shows the chunk RING later.
+        size_t later = at + (size_t)RING * CHUNK;
+        if (later + n <= bytes && source(fd, want, n, later, 0x30000 + (unsigned)(later / CHUNK)) &&
+            want[first] == got[first])
+            printf("  %-10s   that is what the buffer held NEXT: its event was done before the copy was\n", step);
+        bad++;
+    }
+    alarm(0);
+    printf("  %-10s %zu MiB %s through %d pinned buffers and events in %.1f s, checked in %.1f s: %s\n", step,
+           bytes >> 20, file ? "of the file" : "made up", RING, t1 - t0, now() - t1,
+           !ok ? "FAILED" : bad ? "WRONG" : "ok");
+    for (k = 0; k < RING; k++) {
+        if (ev[k])
+            c_event_destroy(ev[k]);
+        if (buf[k])
+            c_free_host(buf[k]);
+    }
+    if (d)
+        c_free(d);
+    if (fd >= 0)
+        close(fd);
+    free(want);
+    free(got);
+    return ok && !bad;
+}
+
 // The chain, launched and then replayed from a graph. Everything here is
 // skipped (and said so) when libcuda is missing a piece.
-static int running(CUdeviceptr d, unsigned *host, CUstream s, int rounds)
+static int running(CUdeviceptr d, unsigned *host, CUstream s, CUdevice dev, int rounds)
 {
     step = "kernels";
     if (!c_module_load || !c_module_get || !c_launch) {
@@ -743,6 +1079,8 @@ static int running(CUdeviceptr d, unsigned *host, CUstream s, int rounds)
         printf("  graph      libcuda has no stream capture: skipped\n");
     }
     all &= long_kernel(f, d, host, s);
+    all &= reuse(f, host, s, rounds);
+    all &= pool(f, host, s, dev);
     all &= big(f, s);
     if (c_module_unload)
         c_module_unload(m);
@@ -754,6 +1092,7 @@ static int running(CUdeviceptr d, unsigned *host, CUstream s, int rounds)
 int main(int argc, char **argv)
 {
     int rounds = argc > 1 ? atoi(argv[1]) : 200;
+    const char *file = argc > 3 ? argv[3] : NULL;
     size_t load_mib = argc > 2 ? strtoul(argv[2], NULL, 0) : 4096;
     setvbuf(stdout, NULL, _IOLBF, 0);
     signal(SIGALRM, hung);
@@ -783,6 +1122,18 @@ int main(int argc, char **argv)
     c_graph_launch = (__typeof__(c_graph_launch))dlsym(cuda, "cuGraphLaunch");
     c_graph_exec_destroy = (__typeof__(c_graph_exec_destroy))dlsym(cuda, "cuGraphExecDestroy");
     c_graph_destroy = (__typeof__(c_graph_destroy))dlsym(cuda, "cuGraphDestroy");
+    c_event_create = (__typeof__(c_event_create))dlsym(cuda, "cuEventCreate");
+    c_event_record = (__typeof__(c_event_record))dlsym(cuda, "cuEventRecord");
+    c_event_sync = (__typeof__(c_event_sync))dlsym(cuda, "cuEventSynchronize");
+    c_event_destroy = (__typeof__(c_event_destroy))dlsym(cuda, "cuEventDestroy_v2");
+    c_granularity = (__typeof__(c_granularity))dlsym(cuda, "cuMemGetAllocationGranularity");
+    c_reserve = (__typeof__(c_reserve))dlsym(cuda, "cuMemAddressReserve");
+    c_address_free = (__typeof__(c_address_free))dlsym(cuda, "cuMemAddressFree");
+    c_mem_create = (__typeof__(c_mem_create))dlsym(cuda, "cuMemCreate");
+    c_mem_release = (__typeof__(c_mem_release))dlsym(cuda, "cuMemRelease");
+    c_mem_map = (__typeof__(c_mem_map))dlsym(cuda, "cuMemMap");
+    c_mem_unmap = (__typeof__(c_mem_unmap))dlsym(cuda, "cuMemUnmap");
+    c_set_access = (__typeof__(c_set_access))dlsym(cuda, "cuMemSetAccess");
     step = "init";
     int n = 0;
     if (!call("cuInit", c_init(0)) || !call("cuDeviceGetCount", c_count(&n)))
@@ -822,12 +1173,13 @@ int main(int argc, char **argv)
         }
         all &= gpu_writes(q, d, s, rounds);
         all &= pageable(d, rounds);
-        all &= running(d, q, s, rounds);
+        all &= running(d, q, s, dev, rounds);
         c_free_host(p);
         c_free_host(q);
         c_free_host(w);
         free(r);
         c_free(d);
+        all &= ring(s, load_mib, file);
         c_stream_destroy(s);
         all &= load(load_mib);
         c_ctx_destroy(ctx);

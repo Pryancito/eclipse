@@ -433,7 +433,7 @@ fn the_caching_type_asked_for_reaches_the_rm() {
 }
 
 /// `uvm_map_external_allocation` unmaps what overlaps on the GPU first, and
-/// only there.
+/// only there: the page of the first mapping it does not cover stays.
 #[test]
 fn mapping_again_unmaps_what_was_there_on_that_gpu() {
     let process = Process::new();
@@ -448,7 +448,10 @@ fn mapping_again_unmaps_what_was_there_on_that_gpu() {
         process.map(0x10_1000, 0x2000, 0, &[(GPU0, READ_WRITE_ATOMIC)]),
         NV_OK
     );
-    assert_eq!(process.mapped_on(VA_SPACE0), vec![0x10_1000, 0x10_4000]);
+    assert_eq!(
+        process.mapped_on(VA_SPACE0),
+        vec![0x10_0000, 0x10_1000, 0x10_4000]
+    );
     assert_eq!(process.mapped_on(VA_SPACE1), vec![0x10_0000, 0x10_4000]);
     let state = process.rm.state();
     assert_eq!(state.frees.len(), 1);
@@ -485,7 +488,7 @@ fn unmap_external_unmaps_one_gpu() {
     let both = [(GPU0, READ_WRITE_ATOMIC), (GPU1, READ_WRITE_ATOMIC)];
     assert_eq!(process.map(0x10_0000, 0x2000, 0, &both), NV_OK);
     assert_eq!(process.map(0x10_4000, 0x2000, 0, &both), NV_OK);
-    assert_eq!(process.unmap(0x10_1000, 0x1000, &GPU1), NV_OK);
+    assert_eq!(process.unmap(0x10_0000, 0x2000, &GPU1), NV_OK);
     assert_eq!(process.mapped_on(VA_SPACE0), vec![0x10_0000, 0x10_4000]);
     assert_eq!(process.mapped_on(VA_SPACE1), vec![0x10_4000]);
     // Nothing mapped there is fine, and the mappings just next to it stay;
@@ -503,6 +506,99 @@ fn unmap_external_unmaps_one_gpu() {
         NV_ERR_INVALID_DEVICE
     );
     assert_eq!(process.rm.state().frees.len(), 1);
+}
+
+/// What GPU0 has mapped, by address: (base, length, offset in the memory,
+/// read-only).
+fn parts(process: &Process) -> Vec<(u64, u64, u64, bool)> {
+    let mut parts: Vec<_> = process
+        .rm
+        .mapped()
+        .iter()
+        .filter(|m| m.h_va_space == VA_SPACE0)
+        .map(|m| (m.base, m.length, m.offset, m.read_only))
+        .collect();
+    parts.sort_unstable();
+    parts
+}
+
+/// `uvm_unmap_external_in_range`'s four cases: a mapping only partly
+/// unmapped keeps the rest, still of the same bytes of the memory and mapped
+/// the same way, and each part can be unmapped or split again.
+#[test]
+fn unmapping_part_of_a_mapping_keeps_the_rest() {
+    // (unmapped base, length, what stays of [0x10_0000, +0x8000) at 0x3000).
+    type Case = (u64, u64, Vec<(u64, u64, u64, bool)>);
+    let cases: [Case; 4] = [
+        (0x10_0000, 0x8000, vec![]),
+        (0xf_e000, 0x4000, vec![(0x10_2000, 0x6000, 0x5000, true)]),
+        (0x10_6000, 0x4000, vec![(0x10_0000, 0x6000, 0x3000, true)]),
+        (
+            0x10_2000,
+            0x1000,
+            vec![
+                (0x10_0000, 0x2000, 0x3000, true),
+                (0x10_3000, 0x5000, 0x6000, true),
+            ],
+        ),
+    ];
+    for (base, length, stays) in cases {
+        let process = Process::new();
+        assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+        assert_eq!(process.create_external_range(0xf_0000, 0x2_0000), NV_OK);
+        let read_only = [(GPU0, READ_ONLY)];
+        assert_eq!(process.map(0x10_0000, 0x8000, 0x3000, &read_only), NV_OK);
+        assert_eq!(process.unmap(base, length, &GPU0), NV_OK);
+        assert_eq!(parts(&process), stays, "{:#x}+{:#x}", base, length);
+        // The parts are mappings like any other.
+        assert_eq!(process.unmap(0x10_4000, 0x1000, &GPU0), NV_OK);
+        assert!(parts(&process)
+            .iter()
+            .all(|&(at, len, _, _)| at + len <= 0x10_4000 || at >= 0x10_5000));
+        assert_eq!(process.free(0xf_0000, 0x2_0000), NV_OK);
+        assert!(process.rm.mapped().is_empty());
+    }
+}
+
+/// One unmap over several mappings splits the first and the last and takes
+/// the one between whole.
+#[test]
+fn unmapping_across_mappings_splits_only_the_ends() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(process.create_external_range(0x10_0000, 0x6000), NV_OK);
+    let gpu0 = [(GPU0, READ_WRITE_ATOMIC)];
+    for (i, &offset) in [0x1_0000, 0x2_0000, 0x3_0000].iter().enumerate() {
+        let base = 0x10_0000 + i as u64 * 0x2000;
+        assert_eq!(process.map(base, 0x2000, offset, &gpu0), NV_OK);
+    }
+    assert_eq!(process.unmap(0x10_1000, 0x4000, &GPU0), NV_OK);
+    assert_eq!(
+        parts(&process),
+        vec![
+            (0x10_0000, 0x1000, 0x1_0000, false),
+            (0x10_5000, 0x1000, 0x3_1000, false),
+        ]
+    );
+}
+
+/// The RM refusing to map again what should stay is the call's status, and
+/// nothing is left recorded that the RM does not have.
+#[test]
+fn a_part_the_rm_will_not_map_again_is_the_answer() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(process.create_external_range(0x10_0000, 0x4000), NV_OK);
+    let gpu0 = [(GPU0, READ_WRITE_ATOMIC)];
+    assert_eq!(process.map(0x10_0000, 0x4000, 0, &gpu0), NV_OK);
+    process.rm.state().refuse.insert(VA_SPACE0, 0x51);
+    assert_eq!(process.unmap(0x10_1000, 0x1000, &GPU0), 0x51);
+    assert!(process.rm.mapped().is_empty());
+    process.rm.state().refuse.clear();
+    let frees = process.rm.state().frees.len();
+    assert_eq!(process.unmap(0x10_0000, 0x4000, &GPU0), NV_OK);
+    assert_eq!(process.rm.state().frees.len(), frees);
+    assert_eq!(process.map(0x10_0000, 0x4000, 0, &gpu0), NV_OK);
 }
 
 /// UVM_FREE takes only a whole external range, with every mapping in it on

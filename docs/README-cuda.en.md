@@ -25,7 +25,7 @@ machines without an NVIDIA compute GPU.
 |------|-------|-----|
 | `/dev/nvidiactl` | 195:255 | RM control: version, CARD_INFO, Alloc/Free/Control, MAP, events |
 | `/dev/nvidiaN` | 195:N | One per GPU whose `attach_gpu` succeeded |
-| `/dev/nvidia-uvm` | 510 | UVM: `cuInit` + `cuCtxCreate` (everything else → `ENOSYS` + log) |
+| `/dev/nvidia-uvm` | 510 | UVM: `cuInit` + `cuCtxCreate` + managed memory (see below) |
 
 Pinned version: **580.178.04** (`open-gpu-kernel-modules` + `gsp.bin`). It must
 match the `libcuda.so` in the rootfs.
@@ -53,7 +53,16 @@ OS-descriptor `RM_ALLOC_MEMORY`, etc.
 
 **nvidia-uvm (served):** `INITIALIZE`, `MM_INITIALIZE`, `PAGEABLE_MEM_ACCESS`,
 `REGISTER`/`UNREGISTER_GPU`, range groups, GPU VA space, channels, external
-map/unmap/free, semaphore pool (+ CPU mmap), reflected SKED, `VALIDATE_VA_RANGE`.
+map/unmap/free, semaphore pool (+ CPU mmap), reflected SKED, `VALIDATE_VA_RANGE`,
+peer access, managed memory (`cudaMallocManaged`: pinned system memory every
+GPU maps, never migrated) with its policy and prefetch calls,
+`PAGEABLE_MEM_ACCESS_ON_GPU`, `POPULATE_PAGEABLE`, `DISCARD`,
+`CLEAN_UP_ZOMBIE_RESOURCES`, `CLEAR_ALL_ACCESS_COUNTERS`, `ALLOC_DEVICE_P2P`
+(answers `NOT_SUPPORTED`, as Linux does for a GPU without device P2P) and the
+`UVM_TOOLS_*` of `/dev/nvidia-uvm` (reading and writing managed memory, the UUID
+table, flushing events). Unmapping, or mapping over, only part of an external
+mapping keeps the rest, as on Linux; here the RM makes the rest again, so the GPU
+must not be using it at that moment.
 
 **Sleeping waits** (`CU_EVENT_BLOCKING_SYNC`, `CU_CTX_SCHED_BLOCKING_SYNC`):
 libcuda puts a NON_STALL_INTERRUPT after the work and sleeps on an OS event's
@@ -76,9 +85,10 @@ and opens an NVENC session on the GPU's CUDA context. They are what
 `ffmpeg -hwaccel cuda` and `-c:v h264_nvenc`/`hevc_nvenc` load
 (`apt-get install ffmpeg`).
 
-**Not yet:** UVM's own page tables / GPU page faults / HMM;
-`cudaMallocManaged` (managed mmap → `ENODEV`); the remaining UVM ioctls →
-`ENOSYS` (one line in dmesg the first time).
+**Not yet:** UVM's own page tables / GPU page faults / HMM, and
+`UVM_MAP_EXTERNAL_SPARSE`, the only ioctl of `/dev/nvidia-uvm` still `ENOSYS`
+(one line in dmesg the first time). Nor is there a `/dev/nvidia-uvm-tools`, the
+node profilers read events and counters from.
 
 ## Testing on the machine
 
@@ -126,7 +136,33 @@ what generating really does — a chain of dependent launches per "token", the
 same chain **replayed from a CUDA graph** (what ollama does with
 `USE_GRAPHS=1`) and one long kernel. The arithmetic is integer and exact, so a
 single wrong bit shows, with the round, the byte and which earlier round it
-came from.
+came from. It also allocates, uses and frees memory over and over (`reuse`: the
+same addresses with other memory behind them), grows a pool like llama.cpp's while
+kernels work in it (`pool`), and loads as llama.cpp does without mmap, through four pinned buffers and CUDA events (`ring`); with a third argument,
+the model's file, what the GPU holds is compared with the file.
+
+**`cuda-sm`** (`tools/cuda-probe/cuda-sm.c`) checks that every processor (SM) of
+each GPU computes the same: integers, floats, tensor cores, shared memory, local
+memory and calls. When a block is wrong it says which SM it ran on. Always the
+same SM, without touching memory, points at the card; wrong only in `local` or
+`calls` points at the memory the kernel maps.
+
+**`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) loads the libraries ollama
+installs and asks the GPU for one operation at a time (quantized matrix times N
+columns, cuBLAS, flash attention), with the CPU's answer beside it: it says which
+rows and columns are wrong and whether they change between runs. The `model`
+group runs a whole model of the Qwen2 family (its file goes after the card) on
+the CPU and on the GPU and compares them layer by layer: the first wrong line
+names the operation that breaks. With `GGML_CUDA_DISABLE_FUSION=1` it compares
+every tensor; without it, only what each layer hands to the next.
+
+**`ollama-diag.sh`** (same directory) does both at once: `cuda-stress` with the
+model's file, then the same question to the model with one suspect changed at a
+time (flash attention, graphs, the pool, prompt batch, the other card, context, mmap,
+CUDA 12...). The line where the answer turns good says what is broken. `direct-0` and
+`direct-1` start ollama's `llama-server` without ollama, on each card. It also
+sums the model's file before and after (its name is its sum) and collects the disk's messages. All of it
+goes in `/tmp/ollama-diag/report.txt`.
 
 ## Ollama (optional)
 
