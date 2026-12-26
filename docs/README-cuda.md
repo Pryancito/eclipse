@@ -113,6 +113,19 @@ nvidia-smi -L
 dmesg | grep -E 'nvidia-uvm|nvidiactl|mmap'
 ```
 
+**`cuda-stress`** (`tools/cuda-probe/cuda-stress.c`, **no viaja en la imagen**:
+se compila en la máquina con `cc -O2 -o /tmp/cuda-stress
+tools/cuda-probe/cuda-stress.c -ldl`) es para cuando un modelo responde basura
+(`????`, `prediction aborted`) sin que CUDA diga nada. Donde el probe prueba
+cada cosa una vez, éste usa los mismos buffers una y otra vez como hace
+llama.cpp: copias fijadas, write-combined, registradas, escritas por la GPU y
+paginables; una carga del tamaño de un modelo (4 GiB por defecto, en reservas
+de 512 MiB); y lo que de verdad hace generar — una cadena de lanzamientos
+dependientes por «ficha», la misma cadena **replicada desde un grafo CUDA**
+(lo que hace ollama con `USE_GRAPHS=1`) y un kernel largo. La aritmética es
+entera y exacta, así que un solo bit mal se ve y se dice en qué ronda, en qué
+byte y de qué ronda anterior venía.
+
 Con `BOOTTRACE=cuda-probe` en cmdline, `/proc/bootprofile` lista syscalls
 fallidas del probe (p.ej. detrás de `CUDA_ERROR_OPERATING_SYSTEM` 304).
 
