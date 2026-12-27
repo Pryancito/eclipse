@@ -129,7 +129,7 @@ extern "C" fn eclipse_rm_ce_release_inflight() -> u32 {
     NV_ERR_NOT_SUPPORTED
 }
 #[no_mangle]
-extern "C" fn eclipse_rm_ce_wait(_a0: u32, _a1: u64) -> u32 {
+extern "C" fn eclipse_rm_ce_poll(_a0: u32, _a1: u64, _a2: *mut u32) -> u32 {
     NV_ERR_NOT_SUPPORTED
 }
 /// The singleton channel's error notifier (`NvNotification`, 16 bytes).

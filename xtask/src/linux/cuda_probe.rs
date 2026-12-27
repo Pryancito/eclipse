@@ -94,3 +94,79 @@ fn install_shell(rootfs: &Path, src_name: &str, dest: &str) {
         let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// `eclipse-ollama serve` with an ollama that says which GPUs it got and
+    /// a cuda-sm whose answers are, in turn, the lines of `checks`: a status
+    /// and the GPUs. What ollama got, and how many times cuda-sm was asked.
+    fn serve(dir: &Path, checks: &str) -> (String, usize) {
+        let script = |name: &str, text: &str| {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, format!("#!/bin/sh\n{text}")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let ollama = script("bin/ollama", "echo \"${CUDA_VISIBLE_DEVICES-all}\"\n");
+        fs::create_dir_all(dir.join("lib/ollama/cuda_v12")).unwrap();
+        fs::write(dir.join("lib/ollama/cuda_v12/libggml-cuda.so"), "").unwrap();
+        fs::write(dir.join("checks"), checks).unwrap();
+        let _ = fs::remove_file(dir.join("asked"));
+        let sm = script(
+            "cuda-sm",
+            &format!(
+                "cd '{}'\necho >>asked\nset -- $(sed -n \"$(wc -l <asked)p\" checks)\n\
+                 printf %s \"${{2-}}\"\nexit \"$1\"\n",
+                dir.display()
+            ),
+        );
+        // The wrapper takes /usr/local/bin/ollama first; the one here is meant.
+        let source = PROJECT_DIR.join("tools/cuda-probe/eclipse-ollama.sh");
+        let text = fs::read_to_string(source).unwrap();
+        let wrapper = dir.join("eclipse-ollama");
+        fs::write(
+            &wrapper,
+            text.replace("/usr/local/bin/ollama", ollama.to_str().unwrap()),
+        )
+        .unwrap();
+        let out = Command::new("sh")
+            .arg(&wrapper)
+            .arg("serve")
+            .env_remove("CUDA_VISIBLE_DEVICES")
+            .env_remove("OLLAMA_LLM_LIBRARY")
+            .env_remove("ECLIPSE_GPU_CHECK")
+            .env("CUDA_SM", sm)
+            .env("ECLIPSE_GPUS", dir.join("state/gpus"))
+            .env("ECLIPSE_GPU_CHECK_WAIT", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let asked = fs::read_to_string(dir.join("asked")).map_or(0, |s| s.lines().count());
+        let got = String::from_utf8(out.stdout).unwrap();
+        (got.trim().to_string(), asked)
+    }
+
+    #[test]
+    fn ollama_is_kept_off_a_gpu_that_computes_wrong() {
+        let dir = std::env::temp_dir().join(format!("eclipse-ollama-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let got = |s: &str, n| (s.to_string(), n);
+        assert_eq!(serve(&dir, "0 A,B\n"), got("all", 1));
+        // Never told: all of them, there being nothing known against any.
+        assert_eq!(serve(&dir, "4\n4\n4\n4\n"), got("all", 4));
+        // Not ready at first, as may be at boot.
+        assert_eq!(serve(&dir, "4\n2 A,B\n1 A\n"), got("A", 3));
+        // The one known to be bad stays out when nothing can be told.
+        assert_eq!(serve(&dir, "2 A,B\n4\n4\n2 A,B\n"), got("A", 4));
+        assert_eq!(serve(&dir, "1\n"), got("-1", 1));
+        // Every one right again: what was known is forgotten.
+        assert_eq!(serve(&dir, "0 A,B\n"), got("all", 1));
+        assert_eq!(serve(&dir, "4\n4\n4\n4\n"), got("all", 4));
+        assert_eq!(serve(&dir, "3 A\n3 A\n3 A\n3 A\n"), got("A", 4));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -540,7 +540,7 @@ fn the_hardware_ladder_says_not_supported_and_never_ok() {
         ("ce_fill_fb", eclipse_rm_ce_fill_fb(0, 0, 0, 0)),
         ("ce_fill_fb_p2p", eclipse_rm_ce_fill_fb_p2p(0, 0, 0, 0)),
         ("ce_release_inflight", eclipse_rm_ce_release_inflight()),
-        ("ce_wait", eclipse_rm_ce_wait(0, 0)),
+        ("ce_poll", eclipse_rm_ce_poll(0, 0, p.cast())),
         ("edid", eclipse_rm_edid(0, p)),
         ("get_gsp_info", eclipse_rm_get_gsp_info(0, p.cast())),
         ("hdmi_audio", eclipse_rm_hdmi_audio(0, 0, 0, 0, p)),

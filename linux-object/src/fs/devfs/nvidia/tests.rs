@@ -1,4 +1,5 @@
 use super::*;
+use crate::fs::devfs::drm::test_globals;
 use alloc::vec;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -6,7 +7,7 @@ fn u16_at(b: &[u8], at: usize) -> u16 {
 }
 
 /// `_IOWR('F', nr, size)`, the way libnvidia-ml builds its commands.
-fn iowr(nr: u32, size: usize) -> u32 {
+pub(super) fn iowr(nr: u32, size: usize) -> u32 {
     0xC000_0000 | ((size as u32) << 16) | (u32::from(b'F') << 8) | nr
 }
 
@@ -35,7 +36,7 @@ fn ctl() -> NvidiaOpen {
     NvidiaOpen::new(Node::Ctl, 1)
 }
 
-fn gpu(minor: u32) -> NvidiaOpen {
+pub(super) fn gpu(minor: u32) -> NvidiaOpen {
     NvidiaOpen::new(Node::Gpu(minor), 2)
 }
 
@@ -358,6 +359,7 @@ fn a_payload_nobody_can_read_is_efault() {
 /// reads the failure, it does not take the fd for something else.
 #[test]
 fn escapes_not_served_are_einval() {
+    let _no_rm_served = test_globals::lock();
     for nr in [213 /* SET_NUMA_STATUS (not served) */, 0x99] {
         let mut p = [0u8; 16];
         assert_eq!(
@@ -411,7 +413,9 @@ fn gpus_are_attached_once_and_only_known_ones() {
     assert_eq!(open.attach_gpus(&[0; 4]), Err(LxError::EINVAL), "once");
 }
 
-fn caller_with_fd<'a>(fd_table: &'a dyn Fn(i32) -> Option<Arc<dyn INode>>) -> NvCaller<'a> {
+pub(super) fn caller_with_fd<'a>(
+    fd_table: &'a dyn Fn(i32) -> Option<Arc<dyn INode>>,
+) -> NvCaller<'a> {
     NvCaller {
         admin: false,
         gpu_mask: &no_gpus,
@@ -586,6 +590,7 @@ fn no_gpu_is_accessible_without_a_gpu_node_of_a_listed_gpu() {
 
 #[test]
 fn a_gpu_node_with_no_gpu_behind_it_is_enodev() {
+    let _no_rm_served = test_globals::lock();
     assert_eq!(
         NvidiaDev::new(Node::Gpu(0)).open_client().err(),
         Some(FsError::NoDevice)
@@ -625,7 +630,7 @@ fn system() -> nvctl::MmapContext {
     mapping(nvctl::MmapMemory::System, u32::MAX)
 }
 
-fn registers(gpu_instance: u32) -> nvctl::MmapContext {
+pub(super) fn registers(gpu_instance: u32) -> nvctl::MmapContext {
     mapping(nvctl::MmapMemory::Registers, gpu_instance)
 }
 
@@ -714,6 +719,7 @@ fn an_open_holds_one_mapping() {
 /// With no RM, RM_MAP_MEMORY is refused before the fd it names is looked up.
 #[test]
 fn a_map_with_no_rm_looks_nothing_up() {
+    let _no_rm_served = test_globals::lock();
     let asked = core::cell::Cell::new(0);
     let lookup = |_fd: i32| {
         asked.set(asked.get() + 1);
@@ -889,6 +895,7 @@ fn readable(events: &OpenEvents) -> bool {
 /// they are refused as finding none rather than logged as not served.
 #[test]
 fn the_os_event_escapes_need_an_rm_core() {
+    let _no_rm_served = test_globals::lock();
     for nr in [
         esc::ALLOC_OS_EVENT,
         esc::FREE_OS_EVENT,
@@ -920,6 +927,7 @@ fn an_os_event_payload_of_another_size_is_einval() {
 /// `Status`, and the ioctl itself succeeds.
 #[test]
 fn alloc_and_free_answer_in_the_payload() {
+    let _no_rm_served = test_globals::lock();
     const CLIENT: u32 = 0xc1e0_0001;
     for open in [ctl(), gpu(0)] {
         let fd = if open.is_ctl() { 7 } else { 8 };
@@ -943,6 +951,7 @@ fn alloc_and_free_answer_in_the_payload() {
 /// it and what RM_GET_EVENT_DATA hands back, byte for byte.
 #[test]
 fn an_event_posted_to_an_open_is_read_back_from_it() {
+    let _no_rm_served = test_globals::lock();
     const CLIENT: u32 = 0xc1e0_0002;
     let open = ctl();
     let mut p = os_event_payload(CLIENT, 7);
@@ -969,6 +978,7 @@ fn an_event_posted_to_an_open_is_read_back_from_it() {
 /// and only from it.
 #[test]
 fn an_event_reaches_only_its_own_open() {
+    let _no_rm_served = test_globals::lock();
     const CLIENT: u32 = 0xc1e0_0004;
     let first = Arc::new(ctl());
     let second = Arc::new(ctl());
@@ -1002,6 +1012,7 @@ fn an_open_that_registered_nothing_takes_no_event() {
 /// address, and `drop(open)` of a bare value would move it first.
 #[test]
 fn a_closed_open_is_out_of_reach() {
+    let _no_rm_served = test_globals::lock();
     const CLIENT: u32 = 0xc1e0_0003;
     let open = Arc::new(ctl());
     let mut p = os_event_payload(CLIENT, 7);
@@ -1120,6 +1131,7 @@ fn the_queue_stops_at_its_most() {
 /// parks while an event is waiting does not sleep through it.
 #[test]
 fn a_parked_poller_wakes_on_a_post() {
+    let _no_rm_served = test_globals::lock();
     let open = gpu(0);
     let (count, waker) = counting_waker();
     let sub = open.subscribe_readiness(PollEvents::IN, &waker);
@@ -1137,6 +1149,7 @@ fn a_parked_poller_wakes_on_a_post() {
 /// off.
 #[test]
 fn nothing_left_to_report_lets_a_poller_park() {
+    let _no_rm_served = test_globals::lock();
     let open = gpu(0);
     open.events.post(Some(unix_event(1)));
     let (status, _, _) = read_event(&open.events);
@@ -1153,6 +1166,7 @@ fn nothing_left_to_report_lets_a_poller_park() {
 /// re-poll a node with none gets.
 #[test]
 fn poll_through_the_file_reaches_the_open() {
+    let _no_rm_served = test_globals::lock();
     use crate::fs::{File, FileLike, OpenFlags};
     let open = Arc::new(gpu(0));
     let file = File::new(open.clone(), OpenFlags::RDWR, "/dev/nvidia0".into());
@@ -1166,7 +1180,12 @@ fn poll_through_the_file_reaches_the_open() {
 }
 
 /// An RM_ALLOC_MEMORY payload: `hClass`, `flags`, `pMemory` and `limit`.
-fn alloc_memory(class: u32, flags: u32, address: u64, limit: u64) -> [u8; ALLOC_MEMORY_SIZE] {
+pub(super) fn alloc_memory(
+    class: u32,
+    flags: u32,
+    address: u64,
+    limit: u64,
+) -> [u8; ALLOC_MEMORY_SIZE] {
     let mut p = [0u8; ALLOC_MEMORY_SIZE];
     put_u32(&mut p, ALLOC_MEMORY_CLASS, class);
     put_u32(&mut p, ALLOC_MEMORY_FLAGS, flags);
@@ -1281,6 +1300,7 @@ fn an_os_descriptor_is_pinned_as_the_payload_asks() {
 
 #[test]
 fn nothing_is_pinned_while_there_is_no_rm() {
+    let _no_rm_served = test_globals::lock();
     let asked = core::cell::Cell::new(false);
     let pin = |_: usize, _: usize, _: bool| {
         asked.set(true);
@@ -1345,6 +1365,7 @@ fn the_roster_names_the_node_whose_rm_never_came_up() {
 /// starts nothing.
 #[test]
 fn a_wait_on_an_os_event_runs_the_nonstall_poll_until_it_ends() {
+    let _no_rm_served = test_globals::lock();
     extern crate std;
     const CLIENT: u32 = 0xc1e0_0009;
     let plain = gpu(0);

@@ -174,7 +174,8 @@ same SM, without touching memory, points at the card; wrong only in `local` or
 It is in the image (`/usr/bin/cuda-sm`): `eclipse-ollama serve` first runs
 `cuda-sm --healthy`, a few seconds for each GPU, and keeps the ones that compute
 wrong away from ollama (`/tmp/ollama.log` says so; with none left it uses the
-CPU). `CUDA_VISIBLE_DEVICES` or `ECLIPSE_GPU_CHECK=0` skip the check.
+CPU). When they cannot be checked it tries a few times more, and then goes by the
+last check that found a bad one (`/var/lib/eclipse/ollama-gpus`). `CUDA_VISIBLE_DEVICES` or `ECLIPSE_GPU_CHECK=0` skip the check.
 
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) loads the libraries ollama
 installs and asks the GPU for one operation at a time (quantized matrix times N

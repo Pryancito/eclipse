@@ -1651,4 +1651,6 @@ mod refused;
 pub use pin::{pin_user_pages, runs_of, PinnedObject};
 
 #[cfg(test)]
+mod escape_tests;
+#[cfg(test)]
 mod tests;

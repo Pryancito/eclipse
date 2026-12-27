@@ -179,7 +179,9 @@ qué SM ocurre (`cuda-sm 3 calls hold` pasa solo esos pasos). Mal siempre en el 
 la tarjeta; mal solo en `local` o `calls`, a la memoria que mapea el kernel.
 Va en la imagen (`/usr/bin/cuda-sm`): `eclipse-ollama serve` pasa antes
 `cuda-sm --healthy`, unos segundos por GPU, y no le da a ollama las que calculan
-mal (lo dice en `/tmp/ollama.log`; sin ninguna buena, usa la CPU).
+mal (lo dice en `/tmp/ollama.log`; sin ninguna buena, usa la CPU). Si no puede
+comprobarlas lo repite unas veces, y al final se queda con lo que dijo la última
+prueba que encontró una mala (`/var/lib/eclipse/ollama-gpus`).
 `CUDA_VISIBLE_DEVICES` o `ECLIPSE_GPU_CHECK=0` se saltan la prueba.
 
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) carga las bibliotecas que instala

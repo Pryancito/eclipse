@@ -74,6 +74,10 @@ const HEADER_PAD: usize = ALLOC_ALIGN; // one aligned slot is plenty for a usize
 /// ceiling is one the heap could otherwise have served.
 const MAX_SANE_TOTAL: usize = 256 * 1024 * 1024;
 
+/// The header's second word while the block is the RM's. Cleared on free, so a
+/// second free is refused even when the first word still reads like a size.
+const LIVE: usize = 0x4543_4c49_5053_4521;
+
 #[no_mangle]
 pub extern "C" fn os_alloc_mem(p_address: *mut *mut c_void, size: NvU64) -> NV_STATUS {
     if p_address.is_null() {
@@ -107,6 +111,7 @@ pub extern "C" fn os_alloc_mem(p_address: *mut *mut c_void, size: NvU64) -> NV_S
     }
     unsafe {
         (raw as *mut usize).write(total);
+        (raw as *mut usize).add(1).write(LIVE);
         *p_address = raw.add(HEADER_PAD) as *mut c_void;
     }
     NV_OK
@@ -120,6 +125,7 @@ pub extern "C" fn os_free_mem(p_address: *mut c_void) {
     unsafe {
         let raw = (p_address as *mut u8).sub(HEADER_PAD);
         let total = (raw as *const usize).read();
+        let mark = (raw as *const usize).add(1).read();
         // Sanity-gate the size recovered from the header before handing it to
         // the buddy allocator. os_alloc_mem always stores `HEADER_PAD + size`,
         // so a legitimate `total` is >= HEADER_PAD and comfortably bounded. A
@@ -135,18 +141,20 @@ pub extern "C" fn os_free_mem(p_address: *mut c_void) {
         // Refuse the free: leak this one block (bounded, recoverable, and now
         // DIAGNOSED) rather than let a single bad free corrupt the whole heap.
         const MIN_SANE: usize = HEADER_PAD;
-        if !(MIN_SANE..=MAX_SANE_TOTAL).contains(&total) {
+        if mark != LIVE || !(MIN_SANE..=MAX_SANE_TOTAL).contains(&total) {
             log::error!(
                 "[nvidia-rm] os_free_mem: REFUSING free of {:p} — header size \
-                 {:#x} is insane (raw {:p}); double-free or header corruption. \
+                 {:#x}, mark {:#x} (raw {:p}); double-free or header corruption. \
                  Leaking the block to protect the kernel heap (prevents the \
                  [null-exec]/heap_smash stack+pagetable corruption).",
                 p_address,
                 total,
+                mark,
                 raw,
             );
             return;
         }
+        (raw as *mut usize).add(1).write(0);
         let layout = Layout::from_size_align_unchecked(total, ALLOC_ALIGN);
         dealloc(raw, layout);
     }
