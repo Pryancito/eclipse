@@ -85,6 +85,12 @@ use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_handle_v1::{
+    self as c_asa, ZwlrForeignToplevelHandleV1,
+};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::{
+    self as c_gestor, ZwlrForeignToplevelManagerV1,
+};
 
 /// The client of the test: binds what it needs and remembers what it was told.
 #[derive(Default)]
@@ -111,10 +117,18 @@ struct Visita {
     popup: Option<(i32, i32, i32, i32)>,
     /// Every global Helios offers, by name.
     globales: Vec<String>,
+    /// Lo que la barra (quien lista las ventanas) ha oido: por asa, su
+    /// titulo, su app_id y si esta activa, y si le dijeron que se cerro.
+    listadas: Vec<(String, String, bool, bool)>,
+    /// Las asas, en el orden en que llegaron: `listadas[n]` es la de
+    /// `asas[n]`.
+    asas: Vec<ZwlrForeignToplevelHandleV1>,
     /// The registry, and the name of the decoration manager in it, so that a
     /// test can bind it without binding everything.
     reg: Option<cp::wl_registry::WlRegistry>,
     deco_name: Option<u32>,
+    /// Y el de la lista de ventanas, para apuntarse a ella mas tarde.
+    lista_name: Option<u32>,
     /// What the server said about who draws the decorations.
     decoracion:
         Option<wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode>,
@@ -152,6 +166,9 @@ impl Dispatch<cp::wl_registry::WlRegistry, ()> for Visita {
             if interface == "zxdg_decoration_manager_v1" {
                 st.deco_name = Some(name);
             }
+            if interface == "zwlr_foreign_toplevel_manager_v1" {
+                st.lista_name = Some(name);
+            }
             match interface.as_str() {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_output" => {
@@ -160,6 +177,9 @@ impl Dispatch<cp::wl_registry::WlRegistry, ()> for Visita {
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => st.wm = Some(reg.bind(name, version.min(2), qh, ())),
                 "wl_seat" => st.asiento = Some(reg.bind(name, version.min(5), qh, ())),
+                "zwlr_foreign_toplevel_manager_v1" => {
+                    let _: ZwlrForeignToplevelManagerV1 = reg.bind(name, version.min(3), qh, ());
+                }
                 _ => {}
             }
         }
@@ -446,6 +466,61 @@ impl Banco {
     }
 }
 
+/// La mitad cliente de wlr-foreign-toplevel, que es lo que hace `lunarbar`.
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Visita {
+    fn event(
+        st: &mut Self,
+        _: &ZwlrForeignToplevelManagerV1,
+        ev: c_gestor::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Visita>,
+    ) {
+        let _ = qh;
+        if let c_gestor::Event::Toplevel { toplevel } = ev {
+            st.listadas
+                .push((String::new(), String::new(), false, false));
+            st.asas.push(toplevel);
+        }
+    }
+
+    wayland_client::event_created_child!(Visita, ZwlrForeignToplevelManagerV1, [
+        c_gestor::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Visita {
+    fn event(
+        st: &mut Self,
+        asa: &ZwlrForeignToplevelHandleV1,
+        ev: c_asa::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Visita>,
+    ) {
+        let Some(n) = st.asas.iter().position(|a| a == asa) else {
+            return;
+        };
+        let Some(e) = st.listadas.get_mut(n) else {
+            return;
+        };
+        match ev {
+            c_asa::Event::Title { title } => e.0 = title,
+            c_asa::Event::AppId { app_id } => e.1 = app_id,
+            c_asa::Event::State { state } => {
+                // 2 es `activated` en el protocolo.
+                e.2 = state
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|c| u32::from_ne_bytes(*c) == 2)
+            }
+            c_asa::Event::Closed => e.3 = true,
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn un_cliente_de_verdad_recibe_ventana_y_se_le_pintan_los_pixeles() {
     let mut b = Banco::nuevo();
@@ -500,7 +575,7 @@ fn un_cliente_de_verdad_recibe_ventana_y_se_le_pintan_los_pixeles() {
     b.bombea();
 
     assert!(b.servidor.queja.is_none(), "{:?}", b.servidor.queja);
-    let c = b.servidor.cuadro.clone().expect("no frame arrived");
+    let c = b.servidor.cuadro().cloned().expect("no frame arrived");
     assert_eq!((c.ancho, c.alto), (w, h));
     assert_eq!(
         c.pixeles.len(),
@@ -527,7 +602,7 @@ fn un_cliente_de_verdad_recibe_ventana_y_se_le_pintan_los_pixeles() {
     sup.destroy();
     b.bombea();
     assert!(b.servidor.ventanas.is_empty(), "the window did not go");
-    assert!(b.servidor.cuadro.is_none(), "its last frame stayed");
+    assert!(b.servidor.cuadro().is_none(), "its last frame stayed");
 }
 
 #[test]
@@ -595,7 +670,7 @@ fn un_buffer_sin_alfa_sale_opaco() {
     b.bombea();
 
     assert!(b.servidor.queja.is_none(), "{:?}", b.servidor.queja);
-    let c = b.servidor.cuadro.clone().expect("no frame arrived");
+    let c = b.servidor.cuadro().cloned().expect("no frame arrived");
     for (i, p) in c.pixeles.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(*p, [0x11, 0x22, 0x33, 0xff], "pixel {i} is not opaque");
     }
@@ -1220,4 +1295,240 @@ fn si_la_lectura_falla_se_dice_una_vez_y_se_retira_el_dmabuf() {
     // Retirarlo dos veces no puede explotar: llega un cuadro en vuelo del
     // cliente que ya estaba dibujando.
     let _ = b.servidor.retira_el_dmabuf("otra vez");
+}
+
+/// Un cliente que esconde el puntero (un video, un juego) tiene que poder
+/// esconderlo: como sesion no hay nadie detras que dibuje el raton, asi que
+/// el unico que puede hacerle caso es Helios.
+#[test]
+fn el_cliente_puede_esconder_el_puntero_y_volver_a_pedirlo() {
+    use smithay::input::pointer::CursorImageStatus;
+    let mut b = Banco::nuevo();
+    let dh = b.display.handle();
+    let seat: Seat<Anidado> = b.servidor.seat.new_wl_seat(&dh, "prueba");
+    assert!(!b.servidor.cursor_oculto, "de salida se ve");
+    SeatHandler::cursor_image(&mut b.servidor, &seat, CursorImageStatus::Hidden);
+    assert!(b.servidor.cursor_oculto, "lo pidio escondido");
+    SeatHandler::cursor_image(&mut b.servidor, &seat, CursorImageStatus::default_named());
+    assert!(!b.servidor.cursor_oculto, "y vuelve a verse");
+}
+
+/// Pinta una ventana de un color en el banco, y devuelve sus objetos para
+/// que el test los pueda cerrar.
+fn ventana_de_color(b: &mut Banco, color: [u8; 4], w: u32, h: u32) {
+    let qh = b.queue.handle();
+    let comp = b.visita.compositor.clone().expect("no wl_compositor");
+    let shm = b.visita.shm.clone().expect("no wl_shm");
+    let wm = b.visita.wm.clone().expect("no xdg_wm_base");
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let _top = xs.get_toplevel(&qh, ());
+    sup.commit();
+    b.bombea();
+    let paso = w * 4;
+    let bytes = (paso * h) as usize;
+    let (mapa, fd) = lunarbar::proc::map_shm_pool(bytes, "prueba").expect("no shm");
+    // SAFETY: `bytes` acaban de mapearse para esta prueba.
+    let datos = unsafe { std::slice::from_raw_parts_mut(mapa, bytes) };
+    for p in datos.as_chunks_mut::<4>().0.iter_mut() {
+        p.copy_from_slice(&color);
+    }
+    let pool = shm.create_pool(fd.as_fd(), bytes as i32, &qh, ());
+    let buf = pool.create_buffer(
+        0,
+        w as i32,
+        h as i32,
+        paso as i32,
+        cp::wl_shm::Format::Argb8888,
+        &qh,
+        (),
+    );
+    pool.destroy();
+    sup.attach(Some(&buf), 0, 0);
+    sup.damage_buffer(0, 0, w as i32, h as i32);
+    sup.commit();
+    b.bombea();
+    std::mem::forget(sup);
+    std::mem::forget(xs);
+    std::mem::forget(_top);
+}
+
+/// Dos ventanas a la vez, que es lo que le falta a la sesion: antes Helios
+/// guardaba UN cuadro, el de la de arriba, y el `commit` de cualquier otra se
+/// tiraba.
+#[test]
+fn dos_ventanas_se_ven_las_dos_y_cada_una_en_su_sitio() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    // Como sesion: Helios coloca, en cascada.
+    b.servidor.escritorio = true;
+
+    let roja = [0x11, 0x22, 0x33, 0xff];
+    let verde = [0x44, 0x55, 0x66, 0xff];
+    ventana_de_color(&mut b, roja, 4, 4);
+    let (ax, ay) = {
+        let m = b.servidor.ventanas.last().expect("sin la primera");
+        (m.x, m.y)
+    };
+    ventana_de_color(&mut b, verde, 4, 4);
+    assert_eq!(b.servidor.ventanas.len(), 2, "no entraron las dos");
+    assert!(
+        b.servidor.ventanas[0].cuadro.is_some(),
+        "la de abajo perdio su cuadro: eso es una ventana en negro"
+    );
+    let (bx, by) = {
+        let m = b.servidor.ventanas.last().expect("sin la segunda");
+        (m.x, m.y)
+    };
+    assert_ne!(
+        (ax, ay),
+        (bx, by),
+        "una ventana nueva justo encima de la anterior no se ve como nueva"
+    );
+
+    let (w, h) = (200u32, 200u32);
+    let mut lienzo = vec![0u8; (w * h * 4) as usize];
+    b.servidor.compon(&mut lienzo, w, h);
+    let en = |x: i32, y: i32| {
+        let p = ((y as u32 * w + x as u32) * 4) as usize;
+        [lienzo[p], lienzo[p + 1], lienzo[p + 2], lienzo[p + 3]]
+    };
+    assert_eq!(en(ax, ay), roja, "la de abajo no se ve");
+    assert_eq!(en(bx, by), verde, "la de arriba no se ve");
+}
+
+/// Pulsar en una ventana la levanta: sin esto, con dos abiertas solo se puede
+/// escribir en la ultima que se abrio, para siempre.
+#[test]
+fn el_clic_levanta_la_ventana_de_debajo() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+
+    let roja = [0x11, 0x22, 0x33, 0xff];
+    let verde = [0x44, 0x55, 0x66, 0xff];
+    ventana_de_color(&mut b, roja, 4, 4);
+    let (ax, ay) = {
+        let m = b.servidor.ventanas.last().expect("sin la primera");
+        (m.x as f64, m.y as f64)
+    };
+    ventana_de_color(&mut b, verde, 4, 4);
+    assert_eq!(
+        b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec()),
+        Some(verde.to_vec()),
+        "arriba esta la ultima que se abrio"
+    );
+
+    b.servidor.raton_en(200, 200, ax + 1.0, ay + 1.0, 1);
+    b.servidor.raton_boton(0x110, true, 2);
+    b.bombea();
+    assert_eq!(
+        b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec()),
+        Some(roja.to_vec()),
+        "el clic no levanto la de debajo"
+    );
+    // Y soltar no la vuelve a levantar ni levanta otra.
+    b.servidor.raton_boton(0x110, false, 3);
+    assert_eq!(
+        b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec()),
+        Some(roja.to_vec()),
+        "soltar cambio el orden"
+    );
+}
+
+/// La barra: `lunarbar` dibuja un boton por ventana y los saca de
+/// wlr-foreign-toplevel. Sin este protocolo la barra sale sin ventanas, que
+/// es casi toda la barra.
+#[test]
+fn las_ventanas_se_le_cuentan_a_quien_las_lista() {
+    let mut b = Banco::nuevo();
+    let dh = b.display.handle();
+    b.servidor.abre_la_lista_de_ventanas(&dh);
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    assert!(
+        b.visita
+            .globales
+            .iter()
+            .any(|g| g == "zwlr_foreign_toplevel_manager_v1"),
+        "no se ofrece la lista de ventanas: {:?}",
+        b.visita.globales
+    );
+
+    // Una ventana, con nombre.
+    let comp = b.visita.compositor.clone().expect("no wl_compositor");
+    let wm = b.visita.wm.clone().expect("no xdg_wm_base");
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let top = xs.get_toplevel(&qh, ());
+    top.set_title("un terminal".into());
+    top.set_app_id("foot".into());
+    sup.commit();
+    b.bombea();
+    b.servidor.repasa_las_ventanas();
+    b.bombea();
+
+    assert_eq!(b.visita.listadas.len(), 1, "no llego la ventana");
+    let (t, a, activa, cerrada) = b.visita.listadas[0].clone();
+    assert_eq!(t, "un terminal", "sin titulo no hay boton que dibujar");
+    assert_eq!(a, "foot");
+    assert!(activa, "la unica ventana es la activa");
+    assert!(!cerrada);
+
+    // Y al cerrarla se dice, o su boton se queda en la barra para siempre.
+    top.destroy();
+    xs.destroy();
+    sup.destroy();
+    b.bombea();
+    assert!(b.visita.listadas[0].3, "no se dijo que la ventana se fue");
+}
+
+/// Pulsar el boton de una ventana en la barra la trae, y una barra que se
+/// lanza con el escritorio ya lleno tiene que recibir las que YA estan.
+#[test]
+fn la_barra_recibe_lo_que_ya_habia_y_puede_traer_una_ventana() {
+    let mut b = Banco::nuevo();
+    let dh = b.display.handle();
+    b.servidor.abre_la_lista_de_ventanas(&dh);
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+
+    // Dos ventanas ANTES de que nadie pida la lista: es lo que pasa cuando la
+    // barra arranca despues que las aplicaciones.
+    let roja = [0x11, 0x22, 0x33, 0xff];
+    let verde = [0x44, 0x55, 0x66, 0xff];
+    b.visita.listadas.clear();
+    b.visita.asas.clear();
+    ventana_de_color(&mut b, roja, 4, 4);
+    ventana_de_color(&mut b, verde, 4, 4);
+    let habia = b.visita.listadas.len();
+
+    // Y ahora se apunta otro: tiene que recibir las dos.
+    let reg = b.visita.reg.clone().expect("sin registro");
+    let nombre = b.visita.lista_name.expect("no se ofrece la lista");
+    let _g: ZwlrForeignToplevelManagerV1 = reg.bind(nombre, 3, &qh, ());
+    b.bombea();
+    assert!(
+        b.visita.listadas.len() >= habia + 2,
+        "quien se apunta tarde no recibio las ventanas que ya habia: {:?}",
+        b.visita.listadas
+    );
+
+    // La roja es la primera de las dos ultimas: traerla con el boton.
+    let asa = b.visita.asas[b.visita.asas.len() - 2].clone();
+    let asiento = b.visita.asiento.clone().expect("sin asiento");
+    asa.activate(&asiento);
+    b.bombea();
+    assert_eq!(
+        b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec()),
+        Some(roja.to_vec()),
+        "el boton de la barra no trajo su ventana"
+    );
 }

@@ -145,7 +145,11 @@ wayland-protocols = { version = "0.32", features = [
     "staging",
     "unstable",
 ] }
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# Las dos mitades: `client` para la barra y el fondo que Helios usa, y
+# `server` para servir wlr-foreign-toplevel desde `heliosc`, que es lo que
+# lunarbar pide para listar las ventanas. Son bindings generados: ni C ni una
+# biblioteca mas en la imagen.
+wayland-protocols-wlr = { version = "0.3", features = ["client", "server"] }
 # The server half, behind the `compositor` feature. **Only
 # `wayland_frontend`**: no `backend_drm`, no `backend_session_libseat`, no
 # `backend_winit`, no renderer. A NESTED compositor runs inside labwc, so it

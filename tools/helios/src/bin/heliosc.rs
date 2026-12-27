@@ -170,6 +170,7 @@ fn main() {
     let mut servidor = Anidado::nuevo(&dh);
     servidor.abre_el_seat(&dh);
     servidor.abre_la_pantalla(&dh, ancho, alto);
+    servidor.abre_la_lista_de_ventanas(&dh);
     dice_lo_de_la_tarjeta(servidor.abre_la_tarjeta(&dh));
     let socket = match ListeningSocket::bind_auto("helios", 1..32) {
         Ok(s) => s,
@@ -711,8 +712,12 @@ fn en_la_maquina(_ancho: u32, _alto: u32) {
     };
     let mut dh = display.handle();
     let mut servidor = Anidado::nuevo(&dh);
+    // Aqui no hay labwc delante: Helios coloca sus ventanas y las apila, en
+    // vez de enseñar una sola a pantalla completa.
+    servidor.escritorio = true;
     servidor.abre_el_seat(&dh);
     servidor.abre_la_pantalla(&dh, ancho, alto);
+    servidor.abre_la_lista_de_ventanas(&dh);
     dice_lo_de_la_tarjeta(servidor.abre_la_tarjeta(&dh));
     let socket = match ListeningSocket::bind_auto("helios", 1..32) {
         Ok(s) => s,
@@ -793,6 +798,12 @@ fn en_la_maquina(_ancho: u32, _alto: u32) {
         }
         cuadro.fill(0);
         servidor.compon(&mut cuadro, ancho, alto);
+        // El puntero, lo ultimo y por encima de todo: aqui no hay un labwc
+        // detras que lo pinte, y un raton invisible mueve el foco y pulsa
+        // botones sin que se vea donde.
+        if !servidor.cursor_oculto {
+            helios::cursor::pinta(&mut cuadro, ancho, alto, donde.0, donde.1);
+        }
         match pantalla.presenta(&cuadro) {
             Ok(Some(q)) => eprintln!("heliosc: {q}"),
             Ok(None) => {}

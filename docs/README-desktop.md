@@ -531,6 +531,38 @@ menú, y labwc las contesta antes de que lleguen. Por eso `heliosc` le pide
 compositor de fuera no lo trae, lo dice al arrancar en vez de dejar dos teclas
 que no hacen nada.
 
+**El puntero y las ventanas, cuando Helios es la sesión.** Dentro de labwc
+nada de esto hace falta: labwc pinta el ratón sobre la ventana de Helios y la
+coloca él. **Como sesión no hay nadie detrás**, así que `heliosc --sesion`
+dibuja **su propia flecha** (`src/cursor.rs`, a mano, sin tema de cursores que
+instalar; con contorno, porque un cursor blanco sobre una escena clara no se
+ve, y el color de la escena lo elige el modelo), y un cliente que pide
+esconder el puntero —un vídeo, un juego— es obedecido.
+
+Y **las ventanas son varias**: cada una guarda **su** último cuadro (antes
+había uno solo, el de la de arriba, y el `commit` de cualquier otra se tiraba,
+así que al volver a ella salía en negro), salen al tamaño que piden y Helios
+las coloca **en cascada**, bajando y hacia la derecha. **Pulsar en una la
+levanta y le da el teclado**, y sólo la de arriba se dibuja como activa.
+Anidado sigue como estaba: una ventana llenando la de Helios, porque ahí la
+ventana **es** la ventana de Helios.
+
+**La barra ya tiene sus ventanas** (`zwlr_foreign_toplevel_manager_v1`, en
+`src/exteriores.rs`). `lunarbar` dibuja un botón por ventana abierta y los
+saca de ese protocolo; smithay no lo trae (sólo el `ext-foreign-toplevel-list`,
+que es otro), así que está escrito a mano sobre `wayland-protocols-wlr`. Helios
+cuenta qué ventanas hay, cómo se llaman y cuál está activa, y atiende las dos
+peticiones que sabe cumplir: **traer una ventana** (el botón de la barra) y
+**pedirle que se cierre** (a ella, que es quien puede preguntar si se guarda lo
+que haya sin guardar). Minimizar, maximizar y pantalla completa se aceptan y
+no hacen nada, porque Helios no tiene todavía esos estados y **decir que sí a
+algo que no se hace es peor que no ofrecerlo**: la barra dibujaría minimizada
+una ventana que sigue en pantalla.
+
+**Comprobado en este contenedor, con `lunarbar` de verdad**: contra un Helios
+sin pantalla, la barra arranca, pone sus dos capas y, al abrir `foot` dentro,
+dibuja su botón con el nombre («foot · mi t.»).
+
 **Helios dentro de Helios.** `heliosc` sirve también
 `zwlr_layer_shell_v1`, que es como el propio `helios` dibuja su cajetín: sin
 eso moría con «the compositor has no wlr-layer-shell». Las capas se colocan

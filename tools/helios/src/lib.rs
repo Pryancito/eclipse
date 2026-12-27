@@ -48,8 +48,14 @@ pub mod cache;
 /// Reading ollama's answer while it is still arriving, which is what a
 /// percentage needs.
 pub mod corriente;
+/// El puntero dibujado por Helios, que en la sesion no lo pinta nadie mas.
+pub mod cursor;
 pub mod escena;
 pub mod estado;
+/// Las ventanas contadas a quien las lista (wlr-foreign-toplevel), que es lo
+/// que la barra pide. Solo con la bandera `compositor`.
+#[cfg(feature = "compositor")]
+pub mod exteriores;
 /// The GPU painter's half of the question: which card, if any. Only with the
 /// `gpu` feature, which the image turns on for `helios` alone.
 #[cfg(feature = "gpu")]
