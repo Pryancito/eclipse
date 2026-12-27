@@ -20,8 +20,9 @@
 //! - UVM_ALLOC_DEVICE_P2P is NV_ERR_NOT_SUPPORTED, the module's answer for a
 //!   GPU whose memory it could not make `struct page`s of
 //!   (`device_p2p_initialised`).
-//! - UVM_TOOLS_FLUSH_EVENTS waits for the events queued for a profiler, and
-//!   none ever are: there is no `/dev/nvidia-uvm-tools`.
+//! - UVM_TOOLS_FLUSH_EVENTS waits for the events not yet in a profiler's
+//!   queue, and none ever are: a move is over, and told, before the call or
+//!   the fault that made it returns (the `events` module).
 
 use super::*;
 use core::convert::TryFrom;
@@ -70,7 +71,7 @@ pub(super) const PROCESS_MEMORY_DONE: usize = 24;
 pub(super) const PROCESSORS_V1: usize = 33;
 pub(super) const PROCESSORS_V2: usize = 257;
 /// `UVM_PARENT_ID_MAX_SUB_PROCESSORS`: the ids of one GPU in the second.
-const IDS_PER_GPU: usize = 8;
+pub(super) const IDS_PER_GPU: usize = 8;
 
 /// How many pages UVM_POPULATE_PAGEABLE pins at a time, so that the list of
 /// them stays small whatever the length asked for.

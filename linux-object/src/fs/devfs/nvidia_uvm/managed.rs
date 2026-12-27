@@ -40,6 +40,7 @@
 //! ([`UvmOpen::reap_managed`]).
 
 use super::blocks::{Blocks, OnGpu};
+use super::events::{Cause, Gpu, Listeners};
 use super::*;
 use alloc::boxed::Box;
 use core::convert::TryFrom;
@@ -89,7 +90,7 @@ pub(super) const GPU_ONLY_SIZE: usize = 20;
 pub(super) const GPU_ONLY_STATUS: usize = 16;
 
 /// `UVM_RANGE_GROUP_ID_NONE`.
-const RANGE_GROUP_NONE: u64 = 0;
+pub(super) const RANGE_GROUP_NONE: u64 = 0;
 
 /// The CPU's `NvProcessorUuid` (`NV_PROCESSOR_UUID_CPU_DEFAULT`): all zeros.
 const CPU: Uuid = [0; nvctl::GPU_UUID_LEN];
@@ -129,7 +130,12 @@ pub(super) struct Policy {
 impl ManagedRange {
     /// `[base, end)` of zeroed, pinned system memory. ENOMEM when there is
     /// not that much memory to pin.
-    fn new(rm: &Arc<dyn Rm>, base: u64, end: u64) -> LxResult<ManagedRange> {
+    fn new(
+        rm: &Arc<dyn Rm>,
+        listeners: &Arc<Listeners>,
+        base: u64,
+        end: u64,
+    ) -> LxResult<ManagedRange> {
         let len = usize::try_from(end - base).map_err(|_| LxError::ENOMEM)?;
         let pages = len / PAGE_4K as usize;
         let memory = VmObject::new_paged(pages);
@@ -140,7 +146,7 @@ impl ManagedRange {
             .map(|i| memory.committed_paddr(i).map(|p| p as u64))
             .collect::<Option<Vec<u64>>>()
             .ok_or(LxError::ENOMEM)?;
-        let blocks = Blocks::new(rm.clone(), base, end);
+        let blocks = Blocks::new(rm.clone(), listeners.clone(), base, end);
         let (cpu, watched) = VmObject::new_watched(memory, blocks.clone());
         Ok(ManagedRange {
             end,
@@ -172,13 +178,14 @@ impl ManagedRange {
         self.blocks.forget();
     }
 
-    /// Its blocks in `[from, to)` to the video memory of `uuid`, when that is
+    /// Its blocks in `[from, to)` to the video memory of `name`, when that is
     /// the only GPU that maps the range.
-    fn send(&self, gpu: &GpuVaSpace, uuid: &Uuid, from: u64, to: u64, who: Who) {
-        let (Some(&map), 1) = (self.maps.get(uuid), self.maps.len()) else {
+    fn send(&self, gpu: &GpuVaSpace, name: Gpu, from: u64, to: u64, who: Who) {
+        let (Some(&map), 1) = (self.maps.get(&name.uuid), self.maps.len()) else {
             return;
         };
         let gpu = OnGpu {
+            gpu: name,
             ctl: gpu.ctl.clone(),
             who,
             h_client: gpu.h_client,
@@ -230,6 +237,14 @@ impl VaSpace {
         (range.end > addr).then(|| (range.cpu.clone(), (addr - base) as usize))
     }
 
+    /// Whether `object` is what the CPU maps of something here: a managed
+    /// range or a semaphore pool.
+    pub(super) fn maps_for_the_cpu(&self, object: &Arc<VmObject>) -> bool {
+        let mut managed = self.managed.values().map(|range| &range.cpu);
+        let mut pools = self.pools.values().map(|pool| &pool.memory);
+        managed.any(|cpu| Arc::ptr_eq(cpu, object)) || pools.any(|cpu| Arc::ptr_eq(cpu, object))
+    }
+
     /// `uvm_api_range_invalid` and then every byte managed: the check of
     /// every policy call.
     pub(super) fn managed_in(&self, base: u64, length: u64) -> core::result::Result<Vec<u64>, u32> {
@@ -255,6 +270,10 @@ impl VaSpace {
                 for first in ranges {
                     if let Some(range) = self.managed.get_mut(&first) {
                         set(&mut range.policy);
+                        let policy = &range.policy;
+                        range
+                            .blocks
+                            .set_policy(policy.range_group, policy.preferred);
                     }
                 }
                 NV_OK
@@ -278,7 +297,7 @@ impl UvmOpen {
         if range_end(base, end - base).is_none() || !gpu_can_address(base, end) {
             return Err(LxError::EINVAL);
         }
-        let mut range = ManagedRange::new(&self.rm, base, end)?;
+        let mut range = ManagedRange::new(&self.rm, &self.listeners, base, end)?;
         let who = va_space.who.unwrap_or(Who::NOBODY);
         for (uuid, gpu_va_space) in &va_space.gpu_va_spaces {
             if let Err(status) = self.map_managed(gpu_va_space, uuid, base, &mut range, who) {
@@ -536,6 +555,7 @@ impl UvmOpen {
         let destination = uuid_at(params, MIGRATE_DESTINATION);
         let (base, length) = (u64_at(params, 0), u64_at(params, 8));
         {
+            let known = self.rm.gpus();
             let va_space = self.va_space.lock();
             if destination != CPU && !va_space.gpu_va_spaces.contains_key(&destination) {
                 return NV_ERR_INVALID_DEVICE;
@@ -548,11 +568,18 @@ impl UvmOpen {
                 let range = &va_space.managed[&first];
                 let (from, to) = (base.max(first), (base + length).min(range.end));
                 match va_space.gpu_va_spaces.get(&destination) {
-                    Some(gpu) => range.send(gpu, &destination, from, to, who),
+                    Some(gpu) => {
+                        let found = known.iter().find(|(uuid, _)| *uuid == destination);
+                        let name = Gpu {
+                            uuid: destination,
+                            instance: found.map_or(0, |(_, instance)| *instance),
+                        };
+                        range.send(gpu, name, from, to, who)
+                    }
                     // The CPU. What does not come stays where it is, and the
                     // CPU's touch says so.
                     None => {
-                        let _ = range.blocks.bring(from, to);
+                        let _ = range.blocks.bring(from, to, Cause::User);
                     }
                 }
             }

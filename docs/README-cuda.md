@@ -122,10 +122,19 @@ cmdline, no hacen nada. `libvdpau_nvidia` no se incluye porque necesita X11.
 Es lo que usan `ffmpeg -hwaccel cuda` y `-c:v h264_nvenc`/`hevc_nvenc`
 (`apt-get install ffmpeg`).
 
-**Aún no:** page tables UVM propias / GPU page faults / HMM, y
-`UVM_MAP_EXTERNAL_SPARSE`, el único ioctl de `/dev/nvidia-uvm` que queda en
-`ENOSYS` (una línea en dmesg la primera vez). Tampoco hay
-`/dev/nvidia-uvm-tools`, el nodo de eventos y contadores para profilers.
+**Reservas dispersas** (`UVM_MAP_EXTERNAL_SPARSE`, los arrays con
+`CUDA_ARRAY3D_SPARSE`): donde el programa no ha puesto memoria la GPU lee ceros
+y lo que escribe se pierde, sin fallar. El RM lo hace con una reserva virtual
+`NVOS32_ALLOC_FLAGS_SPARSE`.
+
+**Profilers** (`/dev/nvidia-uvm-tools`, minor 1): las colas de eventos y los
+contadores que abren CUPTI y Nsight para la memoria managed, con las dos
+versiones de `UvmEventEntry`. Llegan los movimientos de bloques en los dos
+sentidos y los faults de la CPU que traen uno de vuelta (sin `pc` ni marcas de
+tiempo de la GPU). Los demás eventos se pueden pedir y no llegan nunca, porque
+aquí no ocurren: faults de la GPU, thrashing, eviction, read duplication.
+
+**Aún no:** page tables UVM propias / GPU page faults / HMM.
 
 ## Prueba en la máquina
 

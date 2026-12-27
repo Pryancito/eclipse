@@ -25,7 +25,7 @@ pub use nvidia_rm_sys::frontend::events::{set_event_sink, UnixEvent, NV_ERR_INVA
 pub use nvidia_rm_sys::frontend::user_pages::UserPages;
 pub use nvidia_rm_sys::frontend::uvm::{
     BlockMove, ExternalMapping, GpuCaching, MapFailure, Moved, P2pCaps, Pages, SkedRange,
-    NV_ERR_INVALID_CLIENT,
+    NV_ERR_INVALID_CLIENT, SPARSE,
 };
 pub use nvidia_rm_sys::frontend::{
     caching, copy_version, layout_mismatch, rm_version, set_user_copy, set_user_range_validator,

@@ -337,7 +337,7 @@ pub struct ExternalMapping {
     /// The device the VA space hangs from ([`va_space_device`]).
     pub h_device: u32,
     pub h_va_space: u32,
-    /// The memory mapped, of `h_client`.
+    /// The memory mapped, of `h_client`; [`SPARSE`] for none.
     pub h_memory: u32,
     /// Where in the memory the mapping starts.
     pub offset: u64,
@@ -348,6 +348,10 @@ pub struct ExternalMapping {
     /// Whether the GPU caches what it reads and writes through the mapping.
     pub gpu_caching: GpuCaching,
 }
+
+/// The `h_memory` of an [`ExternalMapping`] with nothing behind it: the GPU
+/// reads zeroes there, and what it writes goes nowhere.
+pub const SPARSE: u32 = 0;
 
 /// `UvmGpuCachingType`: what a UVM external mapping asks of the GPU's cache.
 ///

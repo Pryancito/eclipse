@@ -87,6 +87,10 @@ fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32) -> LxResult<Arc<dyn INo
     if let Some(uvm) = inode.downcast_ref::<linux_object::fs::devfs::nvidia_uvm::UvmDev>() {
         return Ok(uvm.open_client());
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(tools) = inode.downcast_ref::<linux_object::fs::devfs::nvidia_uvm::UvmToolsDev>() {
+        return Ok(tools.open_client());
+    }
     Ok(
         if inode
             .downcast_ref::<linux_object::fs::pty::PtmxINode>()
