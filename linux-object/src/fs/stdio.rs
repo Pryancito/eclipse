@@ -2754,6 +2754,9 @@ mod terminal_read_tests;
 mod vt_ownership_tests;
 
 #[cfg(test)]
+mod vt_node_tests;
+
+#[cfg(test)]
 mod stdout_node_tests {
     //! The write side of a virtual terminal, as an inode.
 

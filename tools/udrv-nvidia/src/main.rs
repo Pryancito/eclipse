@@ -1357,6 +1357,41 @@ mod tests {
         assert!(has_flag(line, "nvidia.cuda"));
         assert!(!has_flag(line, "nvidia.noauto"));
         assert!(!has_flag("nvidia.noautobootx", "nvidia.noautoboot"));
+        assert!(has_flag("nvidia.cuda", "nvidia.cuda"), "the whole line");
+        assert!(
+            has_flag("a\tnvidia.cuda\n", "nvidia.cuda"),
+            "tabs split too"
+        );
+        assert!(!has_flag("", "nvidia.cuda"));
+        assert!(
+            !has_flag("nvidia.cuda=0", "nvidia.cuda"),
+            "a value is another word"
+        );
+    }
+
+    /// The line the driver logs of what the boot knew of the display.
+    #[test]
+    fn the_boot_display_reads_as_one_line_with_each_part_or_its_absence() {
+        use super::{describe, BootDisplay};
+        let none = BootDisplay {
+            fb: None,
+            requested: None,
+            edid: None,
+        };
+        assert_eq!(
+            describe(&none),
+            "no boot framebuffer, no EDID, no resolution asked for"
+        );
+        let all = BootDisplay {
+            fb: Some((0xe000_0000, 1920, 1080, 7680)),
+            requested: Some((1366, 768)),
+            edid: Some(([0; 128], 128)),
+        };
+        assert_eq!(
+            describe(&all),
+            "boot framebuffer 1920x1080 at 0xe0000000 (pitch 7680), \
+             an EDID of 128 bytes, 1366x768 asked for"
+        );
     }
 
     /// Every member of kapi's function table the driver calls is there in

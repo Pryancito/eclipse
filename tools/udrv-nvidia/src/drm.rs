@@ -449,4 +449,148 @@ mod tests {
             assert!(!waits(&ioctl(ioc(nr, 16))), "nr {nr:#x}");
         }
     }
+
+    /// A console card whose flags change once the boot brings it up and
+    /// builds its GR ladder.
+    fn console_card() -> check::Card {
+        check::Card {
+            console: true,
+            ..check::Card::default()
+        }
+    }
+
+    const BRINGUP_FLAGS: u64 =
+        drm_remote::Flags::DRIVES_OWN_DISPLAY | drm_remote::Flags::CONSOLE_GPU;
+
+    /// Every reply but an EXEC's asks the card again, so a change shows at
+    /// once.
+    #[test]
+    fn a_reply_that_is_not_an_exec_asks_the_card_every_time() {
+        let card = console_card();
+        assert_eq!(flags_of(&card, false), BRINGUP_FLAGS);
+        assert!(!card.deferred_console_bringup().is_empty());
+        assert!(!card.build_console_gr_ladder().is_empty());
+        assert_eq!(
+            flags_of(&card, false),
+            BRINGUP_FLAGS | drm_remote::Flags::CONSOLE_READY
+        );
+    }
+
+    /// An EXEC takes the flags last asked, and asks again only every
+    /// `FLAGS_EVERY` EXECs: a frame's submit is not where the flags change.
+    #[test]
+    fn an_exec_takes_the_last_flags_until_its_turn_to_ask_again() {
+        let card = console_card();
+        assert_eq!(flags_of(&card, true), BRINGUP_FLAGS, "first: asked");
+        card.deferred_console_bringup();
+        card.build_console_gr_ladder();
+        for n in 1..FLAGS_EVERY {
+            assert_eq!(flags_of(&card, true), BRINGUP_FLAGS, "exec {n}: cached");
+        }
+        let ready = BRINGUP_FLAGS | drm_remote::Flags::CONSOLE_READY;
+        assert_eq!(flags_of(&card, true), ready, "the 64th asks again");
+        assert_eq!(flags_of(&card, true), ready);
+    }
+
+    /// A reply that is not an EXEC refreshes what the EXECs after it take.
+    #[test]
+    fn a_reply_that_asks_refreshes_what_the_next_execs_take() {
+        let card = console_card();
+        assert_eq!(flags_of(&card, true), BRINGUP_FLAGS);
+        card.deferred_console_bringup();
+        card.build_console_gr_ladder();
+        assert_eq!(flags_of(&card, true), BRINGUP_FLAGS, "still cached");
+        let ready = BRINGUP_FLAGS | drm_remote::Flags::CONSOLE_READY;
+        assert_eq!(flags_of(&card, false), ready);
+        assert_eq!(flags_of(&card, true), ready, "the EXEC takes the new ones");
+    }
+
+    /// Each card has its own: one card's EXECs do not hand out another's
+    /// flags, whatever the number of cards.
+    #[test]
+    fn every_card_keeps_its_own_flags() {
+        let cards: Vec<check::Card> = (0..3)
+            .map(|i| check::Card {
+                console: i == 1,
+                ..check::Card::default()
+            })
+            .collect();
+        for _ in 0..3 {
+            for (i, card) in cards.iter().enumerate() {
+                let want = if i == 1 {
+                    BRINGUP_FLAGS
+                } else {
+                    drm_remote::Flags::DRIVES_OWN_DISPLAY
+                };
+                assert_eq!(flags_of(card, true), want, "card {i}");
+            }
+        }
+    }
+
+    /// The check card a `drm-check` serves: an EXEC sums its pushes' `va`
+    /// into `channel`, read through the struct's pointers, and every other
+    /// ioctl is ENOSYS.
+    #[test]
+    fn the_check_card_reads_an_exec_through_its_pointers() {
+        let card = check::Card::default();
+        let pushes: [[u64; 2]; 3] = [[5, 0], [7, 0], [30, 0]];
+        let mut e = check::Exec {
+            push_count: 3,
+            push_ptr: pushes.as_ptr() as u64,
+            ..check::Exec::default()
+        };
+        let arg = |e: &mut check::Exec| e as *mut check::Exec as usize;
+        assert_eq!(card.ioctl_file(check::EXEC, arg(&mut e), 0, 0), Ok(0));
+        assert_eq!(e.channel, 42);
+        e.push_count = 0;
+        assert_eq!(card.ioctl_file(check::EXEC, arg(&mut e), 0, 0), Ok(0));
+        assert_eq!(e.channel, 0, "no pushes, nothing summed");
+        assert_eq!(card.ioctl_file(0xc010_6440, arg(&mut e), 0, 0), Err(38));
+    }
+
+    #[test]
+    fn the_check_card_says_every_wait_of_an_exec_is_the_cpus() {
+        let card = check::Card::default();
+        let waits: [[u32; 4]; 2] = [[0, 11, 0, 0], [0, 12, 0, 0]];
+        let mut e = check::Exec {
+            wait_count: 2,
+            wait_ptr: waits.as_ptr() as u64,
+            ..check::Exec::default()
+        };
+        let arg = |e: &mut check::Exec| e as *mut check::Exec as usize;
+        assert_eq!(
+            card.exec_cpu_waits(arg(&mut e), 0),
+            Some((vec![11, 12], vec![1, 1]))
+        );
+        e.wait_count = 0;
+        assert_eq!(card.exec_cpu_waits(arg(&mut e), 0), None);
+        assert_eq!(
+            card.waits_asked.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+    }
+
+    /// Its one CRTC and connector, by numbers no other card uses, and
+    /// nothing else.
+    #[test]
+    fn the_check_card_lists_one_crtc_and_one_connector() {
+        let card = check::Card::default();
+        assert_eq!(
+            card.get_resources(),
+            (vec![], vec![check::CRTC], vec![check::CONNECTOR])
+        );
+        assert!(card.get_connector(check::CONNECTOR).unwrap().connected);
+        assert!(card.get_connector(check::CRTC).is_none());
+        assert_eq!(card.get_crtc(check::CRTC).unwrap().id, check::CRTC);
+        assert!(card.get_crtc(check::CONNECTOR).is_none());
+        assert!(card.wait_vblank(check::CRTC));
+        assert!(!card.wait_vblank(check::CRTC + 1));
+        assert_eq!(card.create_fb(3, 1, 1, 4), Some(0x5a_0003));
+        assert!(card.page_flip(1));
+        assert_eq!(card.flips.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // Not a console card: asked to bring it up, it does nothing.
+        assert!(card.deferred_console_bringup().is_empty());
+        assert!(card.build_console_gr_ladder().is_empty());
+        assert_eq!(card.console_gpu_ready(), None);
+    }
 }
