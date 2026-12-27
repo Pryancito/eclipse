@@ -471,17 +471,46 @@ espera para dibujar el siguiente. Y **les reenvía el teclado y el ratón**: lo
 que labwc manda a esa ventana sale hacia el cliente, con el puntero traducido
 al sistema de coordenadas de su cuadro y el teclado con **la distribución de
 la sesión** (`XKB_DEFAULT_LAYOUT`, o `/etc/eclipse/keyboard`), que si no cada
-«ñ» saldría cambiada. **Ninguna tecla es de `heliosc`**: todas son del
-cliente, porque un terminal necesita hasta el `Esc`; la ventana se cierra como
-cualquier otra, desde labwc.
+«ñ» saldría cambiada. Del teclado, `heliosc` **sólo se queda dos
+combinaciones**, que pidió Moebius el 27-dic: **`Super+Enter` abre un terminal
+dentro de Helios** (por `/usr/local/bin/eclipse-terminal`, o lo que diga
+`HELIOSC_TERMINAL`) y **`Super+espacio` abre el cajetín de Helios**, los dos
+con `WAYLAND_DISPLAY` apuntando al socket anidado, para que salgan dentro y no
+fuera. Todo lo demás es del cliente, porque un terminal necesita hasta el
+`Esc`, y lo que Helios se queda **no le llega al cliente ni pulsado ni
+soltado** (media pulsación deja una tecla hundida para siempre). La ventana se
+cierra como cualquier otra, desde labwc.
+
+Esas dos teclas **ya son de labwc**: `W-Return` es su terminal y `W-space` su
+menú, y labwc las contesta antes de que lleguen. Por eso `heliosc` le pide
+`keyboard-shortcuts-inhibit` mientras su ventana tiene el foco; si el
+compositor de fuera no lo trae, lo dice al arrancar en vez de dejar dos teclas
+que no hacen nada.
+
+**Helios dentro de Helios.** `heliosc` sirve también
+`zwlr_layer_shell_v1`, que es como el propio `helios` dibuja su cajetín: sin
+eso moría con «the compositor has no wlr-layer-shell». Las capas se colocan
+con las reglas del protocolo (anclada a un lado, pegada a él por su margen;
+anclada a los dos lados y sin tamaño, estirada; a ninguno, centrada), nunca
+salen de la ventana, se pintan por su orden (fondo y `bottom` debajo de las
+ventanas, `top` y `overlay` encima) y **la que pide teclado se lo lleva**, que
+es lo que hace que se pueda escribir en el cajetín. Comprobado de punta a
+punta en este contenedor: tecleada una palabra en el cajetín de dentro, la
+ventana con su escena sale dentro también.
+
+Lo que **no** se puede ahí dentro es pintar con la tarjeta: una tarjeta
+entrega su cuadro por **dmabuf**, `heliosc` todavía no lo sirve, y `helios`
+mira si el compositor anuncia `zwp_linux_dmabuf_v1`; si no está, **cae solo al
+pintor de CPU y lo dice** con esa razón, en vez de dejar una ventana en
+blanco.
 
 Los **popups** (menús, tooltips) se dibujan **donde los pide el positioner del
 propio cliente**, sobre su ventana, y el puntero va al de más arriba que esté
 bajo él, con las coordenadas de ese popup. Helios **no los mueve** para que
 quepan: aquí no hay borde de pantalla del que apartarlos, y un menú movido de
 debajo del puntero es peor que uno recortado por la ventana. El teclado sigue
-yendo a la ventana, no al popup. Lo que **no** hace todavía: servir dmabuf (se
-dice en el log en vez de pintar basura).
+yendo a la ventana, no al popup (una capa que lo pida sí). Lo que **no** hace
+todavía: servir dmabuf (se dice en el log en vez de pintar basura).
 
 Un cliente pide varias cosas **antes de dibujar nada**, así que sin ellas no
 es que la ventana salga vacía: es que el programa no arranca. `heliosc` ofrece

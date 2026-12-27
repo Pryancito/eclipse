@@ -97,6 +97,10 @@ struct Visita {
     keymap: bool,
     /// The surface the keys were handed to.
     foco: bool,
+    /// Which surface it was, so a test can tell the box from the window.
+    foco_de: Option<wayland_client::backend::ObjectId>,
+    /// What the layer surface was told: its size, and that it was configured.
+    capa: Option<(u32, u32)>,
     /// Every key as it reached the client: code and whether it is pressed.
     teclas: Vec<(u32, bool)>,
     /// Where the pointer was put, in the client's OWN coordinates.
@@ -325,7 +329,10 @@ impl Dispatch<cp::wl_keyboard::WlKeyboard, ()> for Visita {
     ) {
         match ev {
             cp::wl_keyboard::Event::Keymap { .. } => st.keymap = true,
-            cp::wl_keyboard::Event::Enter { .. } => st.foco = true,
+            cp::wl_keyboard::Event::Enter { surface, .. } => {
+                st.foco = true;
+                st.foco_de = Some(surface.id());
+            }
             cp::wl_keyboard::Event::Leave { .. } => st.foco = false,
             cp::wl_keyboard::Event::Key { key, state, .. } => st.teclas.push((
                 key,
@@ -916,5 +923,251 @@ fn una_ventana_no_dibuja_sus_propios_adornos() {
         b.visita.decoracion,
         Some(zd::Mode::ServerSide),
         "the client was not told to leave its decorations alone"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// wlr-layer-shell: Helios' own box inside Helios.
+//
+// `helios` draws its box as a layer surface, so without this the first thing
+// Moebius tried -- Helios inside Helios -- died with «the compositor has no
+// wlr-layer-shell» before anything was drawn.
+// ---------------------------------------------------------------------------
+
+use wayland_client::Proxy;
+use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+
+wayland_client::delegate_noop!(Visita: ignore zwlr_layer_shell_v1::ZwlrLayerShellV1);
+
+impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Visita {
+    fn event(
+        st: &mut Self,
+        capa: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
+        ev: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Visita>,
+    ) {
+        if let zwlr_layer_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = ev
+        {
+            capa.ack_configure(serial);
+            st.capa = Some((width, height));
+        }
+    }
+}
+
+/// The cached state a layer surface would have after asking for `anchor`,
+/// `size` and `margin`. Built by hand, because the real one comes from a
+/// client and this is the arithmetic on its own.
+fn pedido(anchor: Anchor, w: u32, h: u32, m: (i32, i32, i32, i32)) -> LayerSurfaceCachedState {
+    LayerSurfaceCachedState {
+        anchor,
+        size: (w as i32, h as i32).into(),
+        margin: smithay::wayland::shell::wlr_layer::Margins {
+            top: m.0,
+            right: m.1,
+            bottom: m.2,
+            left: m.3,
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn una_capa_anclada_a_un_lado_se_pega_a_ese_lado() {
+    // Anchored to the bottom, 300x100, ten pixels of margin: against the
+    // bottom edge, centred across, and its own size.
+    let st = pedido(Anchor::BOTTOM, 300, 100, (0, 0, 10, 0));
+    assert_eq!(coloca(&st, 800, 600), (250, 490, 300, 100));
+    // The same at the top is the mirror image.
+    let st = pedido(Anchor::TOP, 300, 100, (10, 0, 0, 0));
+    assert_eq!(coloca(&st, 800, 600), (250, 10, 300, 100));
+}
+
+#[test]
+fn una_capa_anclada_a_los_dos_lados_sin_tamaño_se_estira() {
+    // Width zero anchored left AND right means «as wide as there is», less
+    // the margins. A box that asked for that and got zero would be invisible.
+    let st = pedido(
+        Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM,
+        0,
+        100,
+        (0, 20, 5, 20),
+    );
+    assert_eq!(coloca(&st, 800, 600), (20, 495, 760, 100));
+}
+
+#[test]
+fn una_capa_sin_anclaje_va_centrada() {
+    let st = pedido(Anchor::empty(), 400, 200, (0, 0, 0, 0));
+    assert_eq!(coloca(&st, 800, 600), (200, 200, 400, 200));
+}
+
+#[test]
+fn una_capa_nunca_sale_de_la_ventana() {
+    // A client that asks for more than there is gets what there is: writing
+    // past the window is a crash on his desktop, not a glitch.
+    let st = pedido(Anchor::empty(), 4000, 4000, (0, 0, 0, 0));
+    let (x, y, w, h) = coloca(&st, 800, 600);
+    assert_eq!((x, y, w, h), (0, 0, 800, 600));
+}
+
+#[test]
+fn la_caja_de_helios_se_pinta_encima_y_se_lleva_las_teclas() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    assert!(
+        b.visita.globales.iter().any(|g| g == "zwlr_layer_shell_v1"),
+        "no layer shell: {:?}",
+        b.visita.globales
+    );
+    let comp = b.visita.compositor.clone().unwrap();
+    let shm = b.visita.shm.clone().unwrap();
+    let wm = b.visita.wm.clone().unwrap();
+    let asiento = b.visita.asiento.clone().unwrap();
+    let _kbd = asiento.get_keyboard(&qh, ());
+
+    // An ordinary window first, so that the box has something to be above and
+    // something to take the keyboard from.
+    let fondo = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&fondo, &qh, ());
+    let _top = xs.get_toplevel(&qh, ());
+    fondo.commit();
+    b.bombea();
+    pinta(&mut b, &qh, &shm, &fondo, 800, 600, 0x11);
+    assert!(b.visita.foco, "the window never got the keyboard");
+    let de_la_ventana = b.visita.foco_de.clone();
+
+    // And now the box, as `helios` asks for it: anchored to no side, its own
+    // size, and the keyboard.
+    let nombre = b
+        .visita
+        .globales
+        .iter()
+        .position(|g| g == "zwlr_layer_shell_v1")
+        .unwrap();
+    let shell: zwlr_layer_shell_v1::ZwlrLayerShellV1 =
+        b.visita
+            .reg
+            .clone()
+            .unwrap()
+            .bind(nombre as u32 + 1, 1, &qh, ());
+    let caja = comp.create_surface(&qh, ());
+    let capa = shell.get_layer_surface(
+        &caja,
+        None,
+        zwlr_layer_shell_v1::Layer::Overlay,
+        "helios".into(),
+        &qh,
+        (),
+    );
+    capa.set_size(400, 200);
+    capa.set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+    caja.commit();
+    b.bombea();
+    assert_eq!(
+        b.visita.capa,
+        Some((400, 200)),
+        "the box was not told how big to be"
+    );
+    pinta(&mut b, &qh, &shm, &caja, 400, 200, 0x99);
+
+    // It is drawn where it was put, on top of the window.
+    let mut d = vec![0u8; 800 * 600 * 4];
+    b.servidor.compon(&mut d, 800, 600);
+    let px = |x: usize, y: usize| d[(y * 800 + x) * 4];
+    assert_eq!(px(400, 300), 0x99, "the box is not in the middle");
+    assert_eq!(px(10, 10), 0x11, "the window is not behind it");
+
+    // And it has the keyboard: a box that cannot be typed into is not a box.
+    assert!(b.visita.foco, "the box has no keyboard");
+    assert_ne!(
+        b.visita.foco_de, de_la_ventana,
+        "the keys still go to the window behind"
+    );
+
+    // When it goes, the window gets the keyboard back.
+    capa.destroy();
+    caja.destroy();
+    b.bombea();
+    assert_eq!(
+        b.visita.foco_de, de_la_ventana,
+        "the window did not get the keyboard back"
+    );
+}
+
+#[test]
+fn las_dos_teclas_de_helios_no_llegan_al_cliente() {
+    // evdev codes: left Super, Enter, space, and the letter next to them.
+    const SUPER: u32 = 125;
+    const ENTRADA: u32 = 28;
+    const ESPACIO: u32 = 57;
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    let comp = b.visita.compositor.clone().unwrap();
+    let shm = b.visita.shm.clone().unwrap();
+    let wm = b.visita.wm.clone().unwrap();
+    let asiento = b.visita.asiento.clone().unwrap();
+    let _kbd = asiento.get_keyboard(&qh, ());
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let _top = xs.get_toplevel(&qh, ());
+    sup.commit();
+    b.bombea();
+    pinta(&mut b, &qh, &shm, &sup, 800, 600, 0x11);
+    assert!(b.visita.foco, "the window has no keyboard");
+
+    // Plain Enter is the client's, and nothing of Helios'.
+    assert_eq!(b.servidor.tecla(ENTRADA, true, 1), None);
+    b.servidor.tecla(ENTRADA, false, 2);
+    b.bombea();
+    assert!(
+        b.visita.teclas.contains(&(ENTRADA, true)),
+        "a plain Enter did not reach the client: {:?}",
+        b.visita.teclas
+    );
+    b.visita.teclas.clear();
+
+    // With Super down, the two keys are Helios' own.
+    assert_eq!(b.servidor.tecla(SUPER, true, 3), None);
+    assert_eq!(
+        b.servidor.tecla(ENTRADA, true, 4),
+        Some(Orden::Terminal),
+        "Super+Enter is not the terminal"
+    );
+    b.servidor.tecla(ENTRADA, false, 5);
+    assert_eq!(
+        b.servidor.tecla(ESPACIO, true, 6),
+        Some(Orden::Cajetin),
+        "Super+space is not the box"
+    );
+    b.servidor.tecla(ESPACIO, false, 7);
+    b.servidor.tecla(SUPER, false, 8);
+    b.bombea();
+    // What Helios kept NEVER reaches the client: a terminal inside that saw
+    // the Enter would run the line twice.
+    assert!(
+        !b.visita.teclas.iter().any(|(c, _)| *c == ENTRADA),
+        "Super+Enter reached the client too: {:?}",
+        b.visita.teclas
+    );
+    assert!(
+        !b.visita.teclas.iter().any(|(c, _)| *c == ESPACIO),
+        "Super+space reached the client too: {:?}",
+        b.visita.teclas
+    );
+    // And the Super itself is the client's: it is a modifier, not a shortcut.
+    assert!(
+        b.visita.teclas.contains(&(SUPER, true)),
+        "the Super key was swallowed: {:?}",
+        b.visita.teclas
     );
 }

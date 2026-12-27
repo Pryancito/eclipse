@@ -119,7 +119,17 @@ impl Grafico {
     /// Every step that can fail answers `None` with a line saying what it
     /// was: a person whose scenes went back to being drawn by the CPU has to
     /// be able to find out why without rebuilding anything.
-    pub fn nuevo(conn: &Connection, sup: &WlSurface, w: u32, h: u32) -> Option<Self> {
+    pub fn nuevo(conn: &Connection, sup: &WlSurface, w: u32, h: u32, dmabuf: bool) -> Option<Self> {
+        if !dmabuf {
+            // Say which global is missing, not just «no card»: this is the
+            // one line that tells a person why the same binary draws on the
+            // GPU under labwc and by CPU under nested Helios.
+            eprintln!(
+                "helios: this compositor offers no zwp_linux_dmabuf_v1, which is how a\n\
+                 card hands over a frame, so the CPU painter draws this"
+            );
+            return None;
+        }
         if !lunarbar::vtext::available() {
             // Without the vector face there are no glyph outlines to
             // rasterise, and the CPU painter has a bitmap fallback that this

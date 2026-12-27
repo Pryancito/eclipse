@@ -49,6 +49,10 @@ use smithay::wayland::selection::primary_selection::{
     PrimarySelectionHandler, PrimarySelectionState,
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
+use smithay::wayland::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState,
+    WlrLayerShellHandler, WlrLayerShellState,
+};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -156,6 +160,76 @@ pub struct Ventanuca {
     pub cuadro: Option<Cuadro>,
 }
 
+/// A layer-shell surface: a panel, a bar, Helios' own box.
+///
+/// It is the protocol the desktop's furniture uses, and the one Helios' box
+/// (`Super+H`) opens with -- so without it, Helios inside Helios dies with
+/// «the compositor has no wlr-layer-shell» before it draws anything.
+pub struct Capa {
+    pub surface: LayerSurface,
+    /// Where it was put and how big it was told to be, in window coordinates.
+    pub x: i32,
+    pub y: i32,
+    pub ancho: u32,
+    pub alto: u32,
+    pub cuadro: Option<Cuadro>,
+}
+
+/// Where a layer surface goes and how big it is, from what it asked for.
+///
+/// The rules are the protocol's: a side it is anchored to is a side it is
+/// stuck to by its margin; anchored to both sides of an axis with a size of
+/// zero on that axis, it is stretched to the whole width (or height) minus
+/// the margins; anchored to neither, it is centred.
+pub fn coloca(st: &LayerSurfaceCachedState, w: u32, h: u32) -> (i32, i32, u32, u32) {
+    let (iz, de) = (
+        st.anchor.contains(Anchor::LEFT),
+        st.anchor.contains(Anchor::RIGHT),
+    );
+    let (ar, ab) = (
+        st.anchor.contains(Anchor::TOP),
+        st.anchor.contains(Anchor::BOTTOM),
+    );
+    let m = st.margin;
+    let ancho = if st.size.w > 0 {
+        st.size.w as u32
+    } else if iz && de {
+        (w as i32 - m.left - m.right).max(1) as u32
+    } else {
+        w.max(1)
+    };
+    let alto = if st.size.h > 0 {
+        st.size.h as u32
+    } else if ar && ab {
+        (h as i32 - m.top - m.bottom).max(1) as u32
+    } else {
+        h.max(1)
+    };
+    // Nothing bigger than the window: a client that asks for more gets what
+    // there is, and a layer wider than the window would be drawn from a
+    // negative corner, which is a box half off the screen.
+    let ancho = ancho.min(w.max(1));
+    let alto = alto.min(h.max(1));
+    let x = match (iz, de) {
+        (true, false) => m.left,
+        (false, true) => w as i32 - ancho as i32 - m.right,
+        // Centred, and the margins still pull it: that is what a bar with a
+        // left margin and no anchor means.
+        _ => (w as i32 - ancho as i32) / 2 + (m.left - m.right) / 2,
+    };
+    let y = match (ar, ab) {
+        (true, false) => m.top,
+        (false, true) => h as i32 - alto as i32 - m.bottom,
+        _ => (h as i32 - alto as i32) / 2 + (m.top - m.bottom) / 2,
+    };
+    (
+        x.clamp(0, (w as i32 - ancho as i32).max(0)),
+        y.clamp(0, (h as i32 - alto as i32).max(0)),
+        ancho,
+        alto,
+    )
+}
+
 /// Per-client state. smithay keeps one of these for every program that
 /// connects, and drops it with the client.
 #[derive(Default)]
@@ -171,6 +245,7 @@ pub struct Anidado {
     compositor: CompositorState,
     shm: ShmState,
     xdg: XdgShellState,
+    capa: WlrLayerShellState,
     /// Announced only so that it can be refused: see `XdgDecorationHandler`.
     _decoracion: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
     /// Who is at the keyboard. Nothing is forwarded to the nested client
@@ -200,6 +275,15 @@ pub struct Anidado {
     pub cuadro: Option<Cuadro>,
     /// The popups that window has open, oldest first.
     pub popups: Vec<Ventanuca>,
+    /// The layer-shell surfaces, in the order they were created.
+    pub capas: Vec<Capa>,
+    /// The keys Helios kept while they are down, so their release is kept
+    /// too. At most two at a time.
+    nuestras: Vec<u32>,
+    /// How big Helios' own window is, which is what a layer surface is
+    /// placed against.
+    pub vw: u32,
+    pub vh: u32,
     /// Set when something changed that the screen has not got yet.
     pub cambio: bool,
     /// What a client that offers a buffer Helios cannot read is told, once.
@@ -222,6 +306,7 @@ impl Anidado {
             // always had to offer, and the two Helios itself draws in.
             shm: ShmState::new::<Anidado>(dh, Vec::new()),
             xdg: XdgShellState::new::<Anidado>(dh),
+            capa: WlrLayerShellState::new::<Anidado>(dh),
             _decoracion: smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Anidado>(
                 dh,
             ),
@@ -242,6 +327,10 @@ impl Anidado {
             ventanas: Vec::new(),
             cuadro: None,
             popups: Vec::new(),
+            capas: Vec::new(),
+            nuestras: Vec::new(),
+            vw: ANCHO,
+            vh: ALTO,
             cambio: false,
             queja: None,
             teclado: None,
@@ -263,6 +352,9 @@ impl Anidado {
 
     /// The window changed size, so the «monitor» did.
     pub fn mide_la_pantalla(&mut self, ancho: u32, alto: u32) {
+        self.vw = ancho.max(1);
+        self.vh = alto.max(1);
+        self.recoloca_las_capas();
         let modo = Mode {
             size: (ancho.max(1) as i32, alto.max(1) as i32).into(),
             refresh: 60_000,
@@ -274,6 +366,37 @@ impl Anidado {
             Some((0, 0).into()),
         );
         self.pantalla.set_preferred(modo);
+    }
+
+    /// Work out where every layer surface goes and tell each one how big it
+    /// may be. Called when one appears and when the window changes size.
+    pub fn recoloca_las_capas(&mut self) {
+        let (w, h) = (self.vw, self.vh);
+        for c in &mut self.capas {
+            let estado = with_states(c.surface.wl_surface(), |states| {
+                *states
+                    .cached_state
+                    .get::<LayerSurfaceCachedState>()
+                    .current()
+            });
+            let (x, y, ancho, alto) = coloca(&estado, w, h);
+            c.x = x;
+            c.y = y;
+            c.ancho = ancho;
+            c.alto = alto;
+            c.surface.with_pending_state(|st| {
+                st.size = Some((ancho as i32, alto as i32).into());
+            });
+            c.surface.send_configure();
+        }
+    }
+
+    /// The layers in the order they are drawn: background first, overlay
+    /// last, and the client's own window in between.
+    fn orden(&self) -> Vec<usize> {
+        let mut i: Vec<usize> = (0..self.capas.len()).collect();
+        i.sort_by_key(|&n| rango(capa_de(&self.capas[n])));
+        i
     }
 
     /// Tell a surface it is on Helios' screen, which is how a client learns
@@ -316,23 +439,59 @@ impl Anidado {
     /// than that. smithay keeps the xkb state, so what is forwarded is the
     /// key, never a character: the client applies its own keymap, as it does
     /// when it talks to a real compositor.
-    pub fn tecla(&mut self, code: u32, pulsada: bool, tiempo: u32) {
-        let Some(k) = self.teclado.clone() else {
-            return;
-        };
+    pub fn tecla(&mut self, code: u32, pulsada: bool, tiempo: u32) -> Option<Orden> {
+        let k = self.teclado.clone()?;
+        let nuestra = self.nuestras.contains(&code);
         let estado = if pulsada {
             smithay::backend::input::KeyState::Pressed
         } else {
             smithay::backend::input::KeyState::Released
         };
-        k.input::<(), _>(
+        // The two keys Helios keeps for itself, and nothing else: whatever is
+        // intercepted here NEVER reaches the client, so a terminal inside
+        // would lose it. The modifiers come from smithay's own xkb state,
+        // which is the one that has been counting the Supers.
+        let orden = k.input(
             self,
             Keycode::new(code + 8),
             estado,
             SERIAL_COUNTER.next_serial(),
             tiempo,
-            |_, _, _| smithay::input::keyboard::FilterResult::Forward,
+            |_, mods, sim| {
+                use smithay::input::keyboard::FilterResult;
+                if !pulsada {
+                    // The release of a key Helios kept is Helios' too: a
+                    // client that saw a release it never saw pressed would
+                    // have a key stuck down for ever.
+                    return if nuestra {
+                        FilterResult::Intercept(Orden::Soltada)
+                    } else {
+                        FilterResult::Forward
+                    };
+                }
+                if !mods.logo {
+                    return FilterResult::Forward;
+                }
+                match sim.modified_sym().raw() {
+                    // Return and the numeric pad's Enter: a person who pressed
+                    // the one by the digits meant the same thing.
+                    0xff0d | 0xff8d => FilterResult::Intercept(Orden::Terminal),
+                    0x0020 => FilterResult::Intercept(Orden::Cajetin),
+                    _ => FilterResult::Forward,
+                }
+            },
         );
+        match orden {
+            Some(Orden::Soltada) => {
+                self.nuestras.retain(|&c| c != code);
+                None
+            }
+            Some(o) => {
+                self.nuestras.push(code);
+                Some(o)
+            }
+            None => None,
+        }
     }
 
     /// Who the keys go to: the window on show.
@@ -340,7 +499,17 @@ impl Anidado {
         let Some(k) = self.teclado.clone() else {
             return;
         };
-        let sup = self.arriba().map(|t| t.wl_surface().clone());
+        // A layer surface that asked for the keyboard gets it: that is what
+        // Helios' own box is, and a box that cannot be typed into is not a
+        // box. The topmost one wins.
+        let capa = self
+            .orden()
+            .iter()
+            .rev()
+            .map(|n| &self.capas[*n])
+            .find(|c| quiere_teclas(c))
+            .map(|c| c.surface.wl_surface().clone());
+        let sup = capa.or_else(|| self.arriba().map(|t| t.wl_surface().clone()));
         k.set_focus(self, sup, SERIAL_COUNTER.next_serial());
     }
 
@@ -427,6 +596,7 @@ impl Anidado {
             .iter()
             .map(|t| t.wl_surface().clone())
             .chain(self.popups.iter().map(|p| p.surface.wl_surface().clone()))
+            .chain(self.capas.iter().map(|c| c.surface.wl_surface().clone()))
             .collect();
         for s in suyas {
             with_states(&s, |states| {
@@ -441,22 +611,41 @@ impl Anidado {
     /// Draw everything Helios has into a window `w` x `h`: the client's own
     /// frame, and then each popup over it, in the order they were opened.
     pub fn compon(&self, destino: &mut [u8], w: u32, h: u32) {
-        let Some(c) = self.cuadro.as_ref() else {
-            return;
-        };
-        c.vuelca(destino, w, h);
-        let Some((ox, oy)) = c.origen(w, h) else {
-            return;
-        };
-        for p in &self.popups {
-            if let Some(pc) = p.cuadro.as_ref() {
-                pc.vuelca_en(
-                    destino,
-                    w,
-                    h,
-                    ox as i64 + p.x as i64,
-                    oy as i64 + p.y as i64,
-                );
+        let orden = self.orden();
+        // Background and bottom first, then the window and its popups, then
+        // top and overlay: that is what the layers mean.
+        for n in orden.iter() {
+            let c = &self.capas[*n];
+            if rango(capa_de(c)) >= rango(Layer::Top) {
+                continue;
+            }
+            if let Some(cc) = c.cuadro.as_ref() {
+                cc.vuelca_en(destino, w, h, c.x as i64, c.y as i64);
+            }
+        }
+        if let Some(c) = self.cuadro.as_ref() {
+            c.vuelca(destino, w, h);
+            if let Some((ox, oy)) = c.origen(w, h) {
+                for p in &self.popups {
+                    if let Some(pc) = p.cuadro.as_ref() {
+                        pc.vuelca_en(
+                            destino,
+                            w,
+                            h,
+                            ox as i64 + p.x as i64,
+                            oy as i64 + p.y as i64,
+                        );
+                    }
+                }
+            }
+        }
+        for n in orden.iter() {
+            let c = &self.capas[*n];
+            if rango(capa_de(c)) < rango(Layer::Top) {
+                continue;
+            }
+            if let Some(cc) = c.cuadro.as_ref() {
+                cc.vuelca_en(destino, w, h, c.x as i64, c.y as i64);
             }
         }
     }
@@ -465,6 +654,21 @@ impl Anidado {
     /// it, else the client's own frame. The surface and the point in ITS
     /// coordinates, and the surface's own corner for the pointer.
     fn bajo(&self, w: u32, h: u32, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
+        // The layers above the window come first: a panel over a window takes
+        // the click, as it does anywhere.
+        for n in self.orden().iter().rev() {
+            let c = &self.capas[*n];
+            if rango(capa_de(c)) < rango(Layer::Top) || c.cuadro.is_none() {
+                continue;
+            }
+            if x >= c.x as f64
+                && y >= c.y as f64
+                && x < (c.x + c.ancho as i32) as f64
+                && y < (c.y + c.alto as i32) as f64
+            {
+                return Some((c.surface.wl_surface().clone(), (c.x as f64, c.y as f64)));
+            }
+        }
         let c = self.cuadro.as_ref()?;
         let (ox, oy) = c.origen(w, h)?;
         // Newest first: a menu opened over another is the one being used.
@@ -506,6 +710,19 @@ impl CompositorHandler for Anidado {
             .position(|p| p.surface.wl_surface() == surface)
         {
             Cual::Popup(i)
+        } else if let Some(i) = self
+            .capas
+            .iter()
+            .position(|c| c.surface.wl_surface() == surface)
+        {
+            // A layer surface says what size it wants on its first commit,
+            // so where it goes is only known once it has committed. The
+            // keyboard is handed over here too and not only when the surface
+            // appears: a client creates its `wl_keyboard` after the surface,
+            // and a focus given before that one exists reaches nobody.
+            self.recoloca_las_capas();
+            self.da_el_foco();
+            Cual::Capa(i)
         } else {
             return;
         };
@@ -522,6 +739,7 @@ impl CompositorHandler for Anidado {
                 match cual {
                     Cual::Ventana => self.cuadro = Some(c),
                     Cual::Popup(i) => self.popups[i].cuadro = Some(c),
+                    Cual::Capa(i) => self.capas[i].cuadro = Some(c),
                 }
                 self.cambio = true;
             }
@@ -550,6 +768,39 @@ impl SeatHandler for Anidado {
     /// too, and labwc draws the pointer over this window. Setting one here
     /// would be a second cursor that nobody sees.
     fn cursor_image(&mut self, _: &Seat<Anidado>, _: CursorImageStatus) {}
+}
+
+impl WlrLayerShellHandler for Anidado {
+    fn shell_state(&mut self) -> &mut WlrLayerShellState {
+        &mut self.capa
+    }
+
+    fn new_layer_surface(
+        &mut self,
+        surface: LayerSurface,
+        _: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+        _: Layer,
+        _: String,
+    ) {
+        self.mete_en_la_pantalla(surface.wl_surface());
+        self.capas.push(Capa {
+            surface,
+            x: 0,
+            y: 0,
+            ancho: 0,
+            alto: 0,
+            cuadro: None,
+        });
+        self.recoloca_las_capas();
+        self.da_el_foco();
+        self.cambio = true;
+    }
+
+    fn layer_destroyed(&mut self, surface: LayerSurface) {
+        self.capas.retain(|c| c.surface != surface);
+        self.cambio = true;
+        self.da_el_foco();
+    }
 }
 
 impl smithay::wayland::output::OutputHandler for Anidado {}
@@ -745,6 +996,56 @@ fn copia(buffer: &WlBuffer) -> Result<Cuadro, String> {
 enum Cual {
     Ventana,
     Popup(usize),
+    Capa(usize),
+}
+
+/// How high a layer sits: Background lowest, Overlay highest. smithay's
+/// `Layer` does not order itself, and what the protocol means by a layer is
+/// precisely an order.
+fn rango(l: Layer) -> u8 {
+    match l {
+        Layer::Background => 0,
+        Layer::Bottom => 1,
+        Layer::Top => 2,
+        Layer::Overlay => 3,
+    }
+}
+
+/// What a key kept by Helios asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orden {
+    /// Super+Enter: a terminal.
+    Terminal,
+    /// Super+space: Helios' own box.
+    Cajetin,
+    /// Not an order: the release of a key Helios already kept, swallowed so
+    /// that the client never sees half a keystroke.
+    Soltada,
+}
+
+/// Which layer a surface asked to be on.
+fn capa_de(c: &Capa) -> Layer {
+    with_states(c.surface.wl_surface(), |states| {
+        states
+            .cached_state
+            .get::<LayerSurfaceCachedState>()
+            .current()
+            .layer
+    })
+}
+
+/// Whether a layer surface wants the keys.
+fn quiere_teclas(c: &Capa) -> bool {
+    with_states(c.surface.wl_surface(), |states| {
+        !matches!(
+            states
+                .cached_state
+                .get::<LayerSurfaceCachedState>()
+                .current()
+                .keyboard_interactivity,
+            KeyboardInteractivity::None
+        )
+    })
 }
 
 /// The keyboard layout of the session: what labwc was started with, then
@@ -783,6 +1084,7 @@ smithay::delegate_data_device!(Anidado);
 smithay::delegate_output!(Anidado);
 smithay::delegate_primary_selection!(Anidado);
 smithay::delegate_xdg_decoration!(Anidado);
+smithay::delegate_layer_shell!(Anidado);
 smithay::delegate_shm!(Anidado);
 smithay::delegate_xdg_shell!(Anidado);
 

@@ -40,6 +40,7 @@ use wayland_client::{
     },
     Connection, Dispatch, QueueHandle, WEnum,
 };
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client as inhibit;
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 /// What is behind the client's window, and around it when it is smaller than
@@ -66,6 +67,40 @@ enum Entrada {
 
 const MIN_W: i32 = 160;
 const MIN_H: i32 = 120;
+
+/// Start what a key of Helios' own asks for, inside Helios: the child is
+/// pointed at the nested socket and not at labwc's, or it would open outside
+/// the window that asked for it.
+///
+/// `Command` and not a shell: nothing here comes from a client.
+fn lanza(o: helios::anidado::Orden, socket: &str) {
+    let orden = match o {
+        // Nothing to start: the key was already answered when it went down.
+        helios::anidado::Orden::Soltada => return,
+        // The desktop's own wrapper, which is what every other path to a
+        // terminal in Eclipse goes through (it finds foot, fixes the locale
+        // and keeps a log). `HELIOSC_TERMINAL` for anyone who wants another.
+        helios::anidado::Orden::Terminal => std::env::var("HELIOSC_TERMINAL")
+            .ok()
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "/usr/local/bin/eclipse-terminal".into()),
+        // The `helios` next to this binary first: whoever is trying a build
+        // by hand wants the one they just built, not the installed one.
+        helios::anidado::Orden::Cajetin => std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("helios")))
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/usr/local/bin/helios".into()),
+    };
+    match std::process::Command::new(&orden)
+        .env("WAYLAND_DISPLAY", socket)
+        .spawn()
+    {
+        Ok(_) => eprintln!("heliosc: lanzado «{orden}» dentro de Helios"),
+        Err(e) => eprintln!("heliosc: no se pudo lanzar «{orden}»: {e}"),
+    }
+}
 
 fn main() {
     let (mut ancho, mut alto) = (helios::anidado::ANCHO, helios::anidado::ALTO);
@@ -146,6 +181,7 @@ fn main() {
         hecho: false,
         pinta: true,
         entrada: Vec::new(),
+        inhibidor: None,
     };
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
@@ -163,6 +199,20 @@ fn main() {
     top.set_title(format!("Helios ({nombre})"));
     top.set_app_id("heliosc".into());
     top.set_min_size(MIN_W, MIN_H);
+    // Ask the outer compositor to stop answering its own shortcuts while this
+    // window has the keyboard. Super+Enter is already labwc's terminal and
+    // Super+space its menu, so without this the two keys Helios keeps never
+    // arrive. A compositor that does not offer it keeps its shortcuts, and
+    // that is said once rather than left as a key that silently does nothing.
+    match (st.inhibidor.as_ref(), st.seat.as_ref()) {
+        (Some(m), Some(seat)) => {
+            m.inhibit_shortcuts(&sup, seat, &qh, ());
+        }
+        _ => eprintln!(
+            "heliosc: el compositor de fuera no deja inhibir sus atajos, asi que\n\
+             Super+Enter y Super+espacio se los queda el y no llegan aqui"
+        ),
+    }
     sup.commit();
     st.superficie = Some(sup);
     st.xdg = Some(xs);
@@ -230,7 +280,11 @@ fn main() {
         // What labwc sent to this window goes to the client, in order.
         for e in st.entrada.drain(..) {
             match e {
-                Entrada::Tecla(code, pulsada, t) => servidor.tecla(code, pulsada, t),
+                Entrada::Tecla(code, pulsada, t) => {
+                    if let Some(o) = servidor.tecla(code, pulsada, t) {
+                        lanza(o, &nombre);
+                    }
+                }
                 Entrada::Donde(x, y, t) => servidor.raton_en(st.w, st.h, x, y, t),
                 Entrada::Boton(b, pulsado, t) => servidor.raton_boton(b, pulsado, t),
                 Entrada::Rueda(eje, v, t) => {
@@ -293,6 +347,12 @@ struct Marco {
     hecho: bool,
     pinta: bool,
     entrada: Vec<Entrada>,
+    /// The outer compositor's shortcut inhibitor, if it has one. Without it
+    /// labwc answers Super+Enter and Super+space itself and the keys never
+    /// reach this window, so Helios' own two keys would do nothing inside.
+    inhibidor: Option<
+        inhibit::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1,
+    >,
 }
 
 impl Marco {
@@ -381,6 +441,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Marco {
                 "xdg_wm_base" => st.wm = Some(reg.bind(name, version.min(2), qh, ())),
                 "wl_seat" if st.seat.is_none() => {
                     st.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
+                "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
+                    st.inhibidor = Some(reg.bind(name, 1, qh, ()))
                 }
                 _ => {}
             }
@@ -556,3 +619,6 @@ mod tests {
         assert_eq!(partir_tam("10x10"), None);
     }
 }
+
+wayland_client::delegate_noop!(Marco: ignore inhibit::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
+wayland_client::delegate_noop!(Marco: ignore inhibit::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
