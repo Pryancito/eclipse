@@ -73,6 +73,21 @@ const MIN_H: i32 = 120;
 /// the window that asked for it.
 ///
 /// `Command` and not a shell: nothing here comes from a client.
+/// Say whether Helios can take a frame straight from the card.
+///
+/// Out loud either way, and this is the point of it: a client that cannot
+/// hand over a dmabuf falls back to its CPU painter and SAYS SO -- that line
+/// is what Moebius photographed. Having Helios answer the same question from
+/// its own side turns «no dmabuf» from a mystery into one of two sentences.
+fn dice_lo_de_la_tarjeta(r: Result<(), String>) {
+    match r {
+        Ok(()) => {
+            eprintln!("heliosc: sirviendo dmabuf; lo que se pinte en la tarjeta entra tal cual")
+        }
+        Err(e) => eprintln!("heliosc: sin dmabuf ({e}); lo de dentro se pintara en la CPU"),
+    }
+}
+
 fn lanza(o: helios::anidado::Orden, socket: &str) {
     let orden = match o {
         // Nothing to start: the key was already answered when it went down.
@@ -155,6 +170,7 @@ fn main() {
     let mut servidor = Anidado::nuevo(&dh);
     servidor.abre_el_seat(&dh);
     servidor.abre_la_pantalla(&dh, ancho, alto);
+    dice_lo_de_la_tarjeta(servidor.abre_la_tarjeta(&dh));
     let socket = match ListeningSocket::bind_auto("helios", 1..32) {
         Ok(s) => s,
         Err(e) => {
@@ -697,6 +713,7 @@ fn en_la_maquina(_ancho: u32, _alto: u32) {
     let mut servidor = Anidado::nuevo(&dh);
     servidor.abre_el_seat(&dh);
     servidor.abre_la_pantalla(&dh, ancho, alto);
+    dice_lo_de_la_tarjeta(servidor.abre_la_tarjeta(&dh));
     let socket = match ListeningSocket::bind_auto("helios", 1..32) {
         Ok(s) => s,
         Err(e) => {

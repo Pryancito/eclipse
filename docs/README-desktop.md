@@ -459,10 +459,38 @@ cd tools/helios && cargo build --release --bin heliosc --features compositor
 WAYLAND_DISPLAY=helios-1 foot       # o cualquier otro programa de Wayland
 ```
 
-`--tam ANCHOxALTO` fija el tamaño. **Para compilarlo hace falta
-`libxkbcommon-dev`** (`sudo apt install -y libxkbcommon-dev`), que es lo único
-de C que trae smithay; la biblioteca en sí ya viaja en la imagen porque labwc
-la necesita, así que para **ejecutarlo** no hay nada que añadir.
+`--tam ANCHOxALTO` fija el tamaño. **Para compilarlo hacen falta
+`libxkbcommon-dev`, `libgbm-dev` y `libdrm-dev`**
+(`sudo apt install -y libxkbcommon-dev libgbm-dev libdrm-dev`): lo primero es
+el teclado de smithay y los otros dos, desde que `heliosc` sirve dmabuf, su
+`backend_gbm`, que pasa por `pkg-config` al compilar. **EGL y GL se cargan en
+ejecución**, así que no añaden ningún `-dev`, y las bibliotecas en sí ya
+viajan en la imagen porque labwc y Mesa las necesitan: para **ejecutarlo** no
+hay nada que añadir.
+
+### La tarjeta dentro de Helios (`zwp_linux_dmabuf_v1`)
+
+Un programa que pinta con la gráfica **no entrega píxeles**: entrega un
+*dmabuf*, un descriptor que nombra memoria de la tarjeta. Por eso un `helios`
+lanzado dentro de `heliosc` decía «this compositor offers no
+zwp_linux_dmabuf_v1» y se caía a su pintor de CPU (foto de Moebius, 27-dic).
+
+`heliosc` abre ahora un **nodo de render** (`/dev/dri/renderD128`, o lo que
+diga `HELIOSC_RENDER`), monta GBM, EGL y el renderizador GLES de smithay
+encima, y **anuncia el dmabuf con los formatos que ese renderizador puede
+importar y ni uno más**: ofrecer uno que luego no se pueda leer sería un
+cliente dibujando en un buffer que Helios rechaza, o sea una ventana negra y
+nada dicho. En el `commit`, un buffer dmabuf se importa como textura y se lee
+de vuelta a ARGB8888; de ahí en adelante, capas, popups, composición y
+sesión, nada sabe de qué clase era el buffer.
+
+Al arrancar dice una de dos: `sirviendo dmabuf` o `sin dmabuf (la razón)`. Sin
+renderizador **el global no se anuncia** y todo pinta por CPU, exactamente
+como antes.
+
+**La copia de vuelta es a propósito y no es gratis**: el cuadro viaja tarjeta
+→ memoria una vez por cuadro. Dejarlo en la tarjeta hasta labwc es la cadena
+entera por GPU, y ésa es otra tanda.
 
 Qué hace: acepta clientes, les dice de qué tamaño es su ventana y que está
 activa, copia sus píxeles cuadro a cuadro (`wl_shm`, `Argb8888` y `Xrgb8888`),
