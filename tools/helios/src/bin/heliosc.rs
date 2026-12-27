@@ -807,9 +807,7 @@ fn en_la_maquina(_ancho: u32, _alto: u32) {
         // El puntero, lo ultimo y por encima de todo: aqui no hay un labwc
         // detras que lo pinte, y un raton invisible mueve el foco y pulsa
         // botones sin que se vea donde.
-        if !servidor.cursor_oculto {
-            helios::cursor::pinta(&mut cuadro, ancho, alto, donde.0, donde.1);
-        }
+        servidor.pinta_el_cursor(&mut cuadro, ancho, alto, donde.0, donde.1);
         match pantalla.presenta(&cuadro) {
             Ok(Some(q)) => eprintln!("heliosc: {q}"),
             Ok(None) => {}

@@ -1168,6 +1168,11 @@ struct Ventana {
     /// then only when the window changes, so without this the calculator
     /// would work perfectly and show nothing.
     repinta: bool,
+    /// La pantalla, una sola: con dos monitores la ventana sale en uno.
+    salida: Option<wl_output::WlOutput>,
+    /// El tamaño de la pantalla, cuando el compositor lo dice. Una escena
+    /// puede pedir hasta 4096 px de lado y un monitor no los tiene.
+    pantalla: Option<(i32, i32)>,
     /// When the machine's CPU and memory were last read.
     maquina: Instant,
     hecho: bool,
@@ -1264,8 +1269,9 @@ impl Ventana {
     fn configurar(&mut self, qh: &QueueHandle<Ventana>) {
         let Some(shm) = self.shm.clone() else { return };
         let (pw, ph) = self.pendiente;
-        let w = if pw > 0 { pw as u32 } else { self.es.ancho };
-        let h = if ph > 0 { ph as u32 } else { self.es.alto };
+        let (iw, ih) = cabe_en_la_pantalla(self.es.ancho, self.es.alto, self.pantalla);
+        let w = if pw > 0 { pw as u32 } else { iw };
+        let h = if ph > 0 { ph as u32 } else { ih };
         if fill_guard::check_buffer(w as usize, h as usize).is_err() {
             return;
         }
@@ -1304,6 +1310,32 @@ impl Ventana {
         }
         self.pintar();
     }
+}
+
+/// El tamaño con el que abrir la ventana de una escena de `ancho` x `alto`.
+///
+/// Si no cabe en la pantalla se encoge **guardando la proporcion**, que es la
+/// misma cuenta que hace [`escalada`] despues: encogerla en un solo eje
+/// dejaria la escena centrada entre dos bandas de fondo.
+///
+/// Se deja un margen: una ventana del tamaño exacto de la pantalla queda
+/// debajo de las barras del escritorio.
+pub fn cabe_en_la_pantalla(ancho: u32, alto: u32, pantalla: Option<(i32, i32)>) -> (u32, u32) {
+    let Some((pw, ph)) = pantalla else {
+        return (ancho, alto);
+    };
+    if pw <= 0 || ph <= 0 {
+        return (ancho, alto);
+    }
+    let (cw, ch) = ((pw as f32 * 0.9), (ph as f32 * 0.9));
+    let k = (cw / ancho as f32).min(ch / alto as f32).min(1.0);
+    if k >= 1.0 {
+        return (ancho, alto);
+    }
+    (
+        ((ancho as f32 * k).round() as u32).max(helios::escena::MIN_LADO),
+        ((alto as f32 * k).round() as u32).max(helios::escena::MIN_LADO),
+    )
 }
 
 /// The same scene in a window of another size.
@@ -1398,6 +1430,8 @@ fn ventana(es: Escena) {
         compositor: None,
         shm: None,
         wm: None,
+        salida: None,
+        pantalla: None,
         seat: None,
         teclado: None,
         superficie: None,
@@ -1526,6 +1560,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Ventana {
                 "xdg_wm_base" => st.wm = Some(reg.bind(name, version.min(2), qh, ())),
                 "wl_seat" if st.seat.is_none() => {
                     st.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
+                // La pantalla, para no pedir una ventana que no cabe en ella.
+                // Solo la PRIMERA: con dos monitores, la ventana sale en uno,
+                // y el compositor manda de todas formas con su `configure`.
+                "wl_output" if st.salida.is_none() => {
+                    st.salida = Some(reg.bind(name, version.min(2), qh, ()));
                 }
                 // Not bound, only noted: Vulkan is the one that uses it, and
                 // it does so through libwayland on its own. What Helios needs
@@ -1693,7 +1733,32 @@ wayland_client::delegate_noop!(Ventana: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(Ventana: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(Ventana: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(Ventana: ignore wl_surface::WlSurface);
-wayland_client::delegate_noop!(Ventana: ignore wl_output::WlOutput);
+/// **La ventana no puede ser mas grande que la pantalla.** Desde que el modelo
+/// mide la escena, su tamaño es el de lo que dibujo, y una escena grande
+/// pedia una ventana que no cabe en el monitor: el compositor la recorta y lo
+/// que se pierde es justo el borde de abajo.
+impl Dispatch<wl_output::WlOutput, ()> for Ventana {
+    fn event(
+        st: &mut Self,
+        _: &wl_output::WlOutput,
+        ev: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Ventana>,
+    ) {
+        if let wl_output::Event::Mode {
+            flags,
+            width,
+            height,
+            ..
+        } = ev
+        {
+            if flags == wayland_client::WEnum::Value(wl_output::Mode::Current) {
+                st.pantalla = Some((width, height));
+            }
+        }
+    }
+}
 wayland_client::delegate_noop!(Ventana: ignore wl_buffer::WlBuffer);
 
 /// Keeps `color_de` reachable: the box uses the scene's own colour parser for

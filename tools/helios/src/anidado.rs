@@ -96,6 +96,16 @@ impl Cuadro {
     /// `w` x `h`. A popup is drawn this way, beside its parent rather than in
     /// the middle of the window.
     pub fn vuelca_en(&self, destino: &mut [u8], w: u32, h: u32, ox: i64, oy: i64) {
+        self.vuelca_a(destino, w, h, ox, oy, false)
+    }
+
+    /// Lo mismo, pero dejando ver lo que hay debajo por donde este cuadro es
+    /// transparente. Es como se pinta un cursor.
+    pub fn vuelca_mezclando(&self, destino: &mut [u8], w: u32, h: u32, ox: i64, oy: i64) {
+        self.vuelca_a(destino, w, h, ox, oy, true)
+    }
+
+    fn vuelca_a(&self, destino: &mut [u8], w: u32, h: u32, ox: i64, oy: i64, mezclando: bool) {
         if self.ancho == 0 || self.alto == 0 {
             return;
         }
@@ -112,7 +122,24 @@ impl Cuadro {
                 let o = ((y * self.ancho as i64 + x) * 4) as usize;
                 let d = ((dy * w as i64 + dx) * 4) as usize;
                 if o + 4 <= self.pixeles.len() && d + 4 <= destino.len() {
-                    destino[d..d + 4].copy_from_slice(&self.pixeles[o..o + 4]);
+                    if mezclando {
+                        // **ARGB de Wayland viene PREMULTIPLICADO**: el color
+                        // ya lleva su alfa dentro, asi que lo de debajo entra
+                        // con lo que queda. Sin esto un cursor, que es casi
+                        // todo transparente, se pinta como un CUADRADO NEGRO
+                        // con la flecha dentro.
+                        let a = self.pixeles[o + 3] as u32;
+                        if a == 0 {
+                            continue;
+                        }
+                        for c in 0..4 {
+                            let s = self.pixeles[o + c] as u32;
+                            let t = destino[d + c] as u32;
+                            destino[d + c] = (s + t * (255 - a) / 255).min(255) as u8;
+                        }
+                    } else {
+                        destino[d..d + 4].copy_from_slice(&self.pixeles[o..o + 4]);
+                    }
                 }
             }
         }
@@ -491,6 +518,18 @@ pub struct Anidado {
     /// what Helios did before any of this and still works.
     /// Si el cliente con el foco pidio que no se vea el puntero.
     pub cursor_oculto: bool,
+    /// El cursor que el cliente dibuja el mismo: su superficie, su ultimo
+    /// cuadro y su punto caliente.
+    ///
+    /// **La barra de un terminal es la I de texto, no una flecha**: dibujar
+    /// siempre la flecha de Helios hace que seleccionar texto parezca que no
+    /// se puede.
+    pub cursor_sup: Option<WlSurface>,
+    pub cursor_cuadro: Option<Cuadro>,
+    /// El punto de ESE dibujo que esta donde esta el raton. En una I es el
+    /// centro, no la esquina: con la esquina, el cursor sale desplazado media
+    /// letra y el texto se selecciona donde no es.
+    pub cursor_punto: (i32, i32),
     pub importador: Option<crate::importa::Importador>,
     dma: Option<smithay::wayland::dmabuf::DmabufState>,
     /// The global itself, kept so that it can be TAKEN AWAY: a renderer that
@@ -544,6 +583,9 @@ impl Anidado {
             logo: false,
             raton_pantalla: (0.0, 0.0),
             cursor_oculto: false,
+            cursor_sup: None,
+            cursor_cuadro: None,
+            cursor_punto: (0, 0),
             importador: None,
             dma: None,
             dma_global: None,
@@ -1154,6 +1196,28 @@ impl Anidado {
         }
     }
 
+    /// Pintar el puntero donde esta, sea el del cliente o el de Helios.
+    ///
+    /// **Lo ultimo de todo y por encima de todo**: en la sesion no hay un
+    /// labwc detras que lo dibuje, y un raton invisible mueve el foco y pulsa
+    /// botones sin que se vea donde.
+    pub fn pinta_el_cursor(&self, destino: &mut [u8], w: u32, h: u32, x: f64, y: f64) {
+        if self.cursor_oculto {
+            return;
+        }
+        if let Some(c) = self.cursor_cuadro.as_ref() {
+            c.vuelca_mezclando(
+                destino,
+                w,
+                h,
+                x.round() as i64 - self.cursor_punto.0 as i64,
+                y.round() as i64 - self.cursor_punto.1 as i64,
+            );
+            return;
+        }
+        crate::cursor::pinta(destino, w, h, x, y);
+    }
+
     /// Pasar a la siguiente ventana (Alt+Tab): la de mas abajo sube.
     ///
     /// Con dos ventanas es ir y volver, que es lo que hace todo el mundo con
@@ -1536,6 +1600,20 @@ impl CompositorHandler for Anidado {
     /// copy the rows out of its `wl_shm` pool, and release it. The copy is
     /// what lets the buffer go straight back -- a compositor that held onto
     /// it would stall a client that only has two.
+    /// Un cliente que se va se lleva su cursor.
+    ///
+    /// Si no, el dibujo del ultimo programa se queda pintado sobre el
+    /// escritorio y ya no lo cambia nadie: su superficie esta muerta y no va
+    /// a haber mas commits.
+    fn destroyed(&mut self, surface: &WlSurface) {
+        if self.cursor_sup.as_ref() == Some(surface) {
+            self.cursor_sup = None;
+            self.cursor_cuadro = None;
+            self.cursor_oculto = false;
+            self.cambio = true;
+        }
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         let cual = if let Some(i) = self
             .ventanas
@@ -1549,6 +1627,8 @@ impl CompositorHandler for Anidado {
             .position(|p| p.surface.wl_surface() == surface)
         {
             Cual::Popup(i)
+        } else if self.cursor_sup.as_ref() == Some(surface) {
+            Cual::Cursor
         } else if let Some(i) = self
             .capas
             .iter()
@@ -1590,6 +1670,21 @@ impl CompositorHandler for Anidado {
                     }
                     Cual::Popup(i) => self.popups[i].cuadro = Some(c),
                     Cual::Capa(i) => self.capas[i].cuadro = Some(c),
+                    Cual::Cursor => {
+                        // El punto caliente lo apunta smithay en la propia
+                        // superficie, y cambia con cada `set_cursor`.
+                        let p = with_states(surface, |st| {
+                            st.data_map
+                                .get::<smithay::input::pointer::CursorImageSurfaceData>()
+                                .map(|d| {
+                                    let a = d.lock().unwrap();
+                                    (a.hotspot.x, a.hotspot.y)
+                                })
+                                .unwrap_or((0, 0))
+                        });
+                        self.cursor_punto = p;
+                        self.cursor_cuadro = Some(c);
+                    }
                 }
                 self.cambio = true;
             }
@@ -1631,6 +1726,29 @@ impl SeatHandler for Anidado {
     /// is worth less than that, and it is another surface to compose.
     fn cursor_image(&mut self, _: &Seat<Anidado>, imagen: CursorImageStatus) {
         self.cursor_oculto = matches!(imagen, CursorImageStatus::Hidden);
+        match imagen {
+            CursorImageStatus::Surface(s) => {
+                // Su cuadro llega en el commit de esa superficie, como el de
+                // cualquier otra: un camino de imagen, no dos.
+                self.cursor_sup = Some(s.clone());
+                self.cursor_cuadro = None;
+                // **Y puede que ya haya hecho ese commit**: hasta este
+                // momento la superficie no tenia rol, asi que el commit se
+                // ignoro con su buffer dentro. Sin esto, el primer cursor que
+                // pide un cliente que dibuja ANTES de pedirlo no se ve hasta
+                // que lo cambia.
+                CompositorHandler::commit(self, &s);
+            }
+            // Un cursor CON NOMBRE (la flecha, la mano, el reloj) hoy sale
+            // como la flecha de Helios: dibujar un tema de cursores es meter
+            // ficheros en la imagen, y el nombre dice la forma, no los
+            // pixeles.
+            _ => {
+                self.cursor_sup = None;
+                self.cursor_cuadro = None;
+            }
+        }
+        self.cambio = true;
     }
 }
 
@@ -1949,6 +2067,8 @@ enum Cual {
     Ventana(usize),
     Popup(usize),
     Capa(usize),
+    /// El dibujo del cursor que el cliente se pinta el mismo.
+    Cursor,
 }
 
 /// How high a layer sits: Background lowest, Overlay highest. smithay's

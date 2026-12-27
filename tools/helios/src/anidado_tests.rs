@@ -111,6 +111,8 @@ struct Visita {
     teclas: Vec<(u32, bool)>,
     /// Where the pointer was put, in the client's OWN coordinates.
     puntero: Vec<(f64, f64)>,
+    /// El serial del `enter` del puntero: sin el, `set_cursor` se ignora.
+    serial_puntero: Option<u32>,
     botones: Vec<(u32, bool)>,
     ruedas: Vec<f64>,
     /// Where the popup was told to be and how big, as Helios configured it.
@@ -374,11 +376,15 @@ impl Dispatch<cp::wl_pointer::WlPointer, ()> for Visita {
     ) {
         match ev {
             cp::wl_pointer::Event::Enter {
+                serial,
                 surface_x,
                 surface_y,
                 ..
+            } => {
+                st.serial_puntero = Some(serial);
+                st.puntero.push((surface_x, surface_y));
             }
-            | cp::wl_pointer::Event::Motion {
+            cp::wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
                 ..
@@ -464,6 +470,36 @@ impl Banco {
             let _ = self.queue.dispatch_pending(&mut self.visita);
         }
     }
+}
+
+/// Un buffer shm de un color, que es lo minimo para que una superficie tenga
+/// pixeles y por tanto tamaño.
+fn buffer_de(
+    qh: &QueueHandle<Visita>,
+    shm: &cp::wl_shm::WlShm,
+    w: u32,
+    h: u32,
+    color: [u8; 4],
+) -> cp::wl_buffer::WlBuffer {
+    let bytes = (w * h * 4) as usize;
+    let (mapa, fd) = lunarbar::proc::map_shm_pool(bytes, "cursor").expect("no shm");
+    // SAFETY: `bytes` were just mapped for this test.
+    let datos = unsafe { std::slice::from_raw_parts_mut(mapa, bytes) };
+    for p in datos.as_chunks_mut::<4>().0.iter_mut() {
+        p.copy_from_slice(&color);
+    }
+    let pool = shm.create_pool(fd.as_fd(), bytes as i32, qh, ());
+    let buf = pool.create_buffer(
+        0,
+        w as i32,
+        h as i32,
+        (w * 4) as i32,
+        cp::wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    pool.destroy();
+    buf
 }
 
 /// Lo que la barra de prueba sabe de una ventana: titulo, app_id, si esta
@@ -1832,4 +1868,220 @@ fn el_hueco_de_la_pantalla_respeta_las_barras() {
     let gorda = (Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, 900, 800, 900);
     let (_, _, _, alto) = hueco(&[gorda], 800, 600);
     assert!(alto >= MINIMO, "{alto} no es un alto que se pueda usar");
+}
+
+/// El cursor lo elige el PROGRAMA, no Helios: un terminal pide la I de texto y
+/// un enlace la mano. Pintar siempre la flecha hace que seleccionar texto
+/// parezca que no se puede.
+///
+/// Esto recorre el camino entero con un cliente de verdad: `set_cursor` con su
+/// superficie y su punto caliente, el commit que trae los pixeles, y donde
+/// acaban esos pixeles en la pantalla.
+#[test]
+fn el_cursor_que_pide_el_cliente_se_pinta_donde_el_dice() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+
+    let comp = b.visita.compositor.clone().expect("no wl_compositor");
+    let shm = b.visita.shm.clone().expect("no wl_shm");
+    let wm = b.visita.wm.clone().expect("no xdg_wm_base");
+    let asiento = b.visita.asiento.clone().expect("no wl_seat");
+    let puntero = asiento.get_pointer(&qh, ());
+
+    // Una ventana con pixeles, para que haya algo bajo el raton.
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let _top = xs.get_toplevel(&qh, ());
+    sup.commit();
+    b.bombea();
+    let buf = buffer_de(&qh, &shm, 40, 40, [0x10, 0x20, 0x30, 0xff]);
+    sup.attach(Some(&buf), 0, 0);
+    sup.commit();
+    b.bombea();
+
+    // La ventana del cliente va centrada en la de Helios, asi que (40,40) cae
+    // dentro de ella y (5,5) fuera.
+    b.servidor.raton_en(80, 80, 40.0, 40.0, 1);
+    b.bombea();
+    let serial = b.visita.serial_puntero.expect("el puntero no entro");
+
+    // El cliente pide SU cursor: cuatro por cuatro, con el punto caliente en
+    // el centro.
+    let cursor = comp.create_surface(&qh, ());
+    let cbuf = buffer_de(&qh, &shm, 4, 4, [0x77, 0x88, 0x99, 0xff]);
+    cursor.attach(Some(&cbuf), 0, 0);
+    cursor.damage_buffer(0, 0, 4, 4);
+    cursor.commit();
+    puntero.set_cursor(serial, Some(&cursor), 2, 2);
+    b.bombea();
+
+    let c = b
+        .servidor
+        .cursor_cuadro
+        .as_ref()
+        .expect("no llego su cursor");
+    assert_eq!((c.ancho, c.alto), (4, 4));
+    assert_eq!(
+        b.servidor.cursor_punto,
+        (2, 2),
+        "el punto caliente se perdio"
+    );
+
+    // Y en la pantalla: el punto caliente cae EN el raton, no en la esquina.
+    let (w, h) = (40u32, 40u32);
+    let mut pantalla = vec![0u8; (w * h * 4) as usize];
+    b.servidor.pinta_el_cursor(&mut pantalla, w, h, 10.0, 10.0);
+    let px = |d: &[u8], x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        [d[i], d[i + 1], d[i + 2], d[i + 3]]
+    };
+    assert_eq!(px(&pantalla, 10, 10), [0x77, 0x88, 0x99, 0xff], "el raton");
+    assert_eq!(px(&pantalla, 8, 8), [0x77, 0x88, 0x99, 0xff], "la esquina");
+    assert_eq!(px(&pantalla, 7, 7), [0, 0, 0, 0], "pinto de mas");
+    assert_eq!(px(&pantalla, 12, 12), [0, 0, 0, 0], "pinto de mas");
+
+    // Y si pide que no se vea, no se pinta NADA: ni el suyo ni la flecha.
+    puntero.set_cursor(serial, None, 0, 0);
+    b.bombea();
+    assert!(b.servidor.cursor_oculto);
+    let mut pantalla = vec![0u8; (w * h * 4) as usize];
+    b.servidor.pinta_el_cursor(&mut pantalla, w, h, 10.0, 10.0);
+    assert!(
+        pantalla.iter().all(|&v| v == 0),
+        "se pinto un cursor oculto"
+    );
+}
+
+/// Y si el programa se va con el raton encima, su cursor se va con el: una
+/// superficie muerta no vuelve a hacer commit, asi que ese dibujo se quedaria
+/// en la pantalla para siempre.
+#[test]
+fn un_cliente_que_se_va_se_lleva_su_cursor() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+
+    let comp = b.visita.compositor.clone().expect("no wl_compositor");
+    let shm = b.visita.shm.clone().expect("no wl_shm");
+    let wm = b.visita.wm.clone().expect("no xdg_wm_base");
+    let asiento = b.visita.asiento.clone().expect("no wl_seat");
+    let puntero = asiento.get_pointer(&qh, ());
+
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let _top = xs.get_toplevel(&qh, ());
+    sup.commit();
+    b.bombea();
+    sup.attach(Some(&buffer_de(&qh, &shm, 40, 40, [1, 2, 3, 0xff])), 0, 0);
+    sup.commit();
+    b.bombea();
+
+    b.servidor.raton_en(80, 80, 40.0, 40.0, 1);
+    b.bombea();
+    let serial = b.visita.serial_puntero.expect("el puntero no entro");
+    let cursor = comp.create_surface(&qh, ());
+    puntero.set_cursor(serial, Some(&cursor), 1, 1);
+    b.bombea();
+    cursor.attach(
+        Some(&buffer_de(&qh, &shm, 4, 4, [0x77, 0x88, 0x99, 0xff])),
+        0,
+        0,
+    );
+    cursor.commit();
+    b.bombea();
+    assert!(b.servidor.cursor_cuadro.is_some(), "no llego su cursor");
+
+    cursor.destroy();
+    b.bombea();
+    assert!(
+        b.servidor.cursor_cuadro.is_none(),
+        "el cursor de un programa que ya no esta se quedo en la pantalla"
+    );
+}
+
+/// Al salir de la ventana el cursor vuelve a ser el de Helios: el de un
+/// programa sobre el escritorio de otro seria el cursor equivocado, y el
+/// escritorio no tiene a quien pedirselo.
+#[test]
+fn al_salir_de_la_ventana_vuelve_la_flecha_de_helios() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+
+    let comp = b.visita.compositor.clone().expect("no wl_compositor");
+    let shm = b.visita.shm.clone().expect("no wl_shm");
+    let wm = b.visita.wm.clone().expect("no xdg_wm_base");
+    let asiento = b.visita.asiento.clone().expect("no wl_seat");
+    let puntero = asiento.get_pointer(&qh, ());
+
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let _top = xs.get_toplevel(&qh, ());
+    sup.commit();
+    b.bombea();
+    let buf = buffer_de(&qh, &shm, 40, 40, [0x10, 0x20, 0x30, 0xff]);
+    sup.attach(Some(&buf), 0, 0);
+    sup.commit();
+    b.bombea();
+
+    b.servidor.raton_en(80, 80, 40.0, 40.0, 1);
+    b.bombea();
+    let serial = b.visita.serial_puntero.expect("el puntero no entro");
+    let cursor = comp.create_surface(&qh, ());
+    let cbuf = buffer_de(&qh, &shm, 4, 4, [0x77, 0x88, 0x99, 0xff]);
+    cursor.attach(Some(&cbuf), 0, 0);
+    cursor.commit();
+    puntero.set_cursor(serial, Some(&cursor), 2, 2);
+    b.bombea();
+    assert!(b.servidor.cursor_cuadro.is_some(), "no llego su cursor");
+
+    // Y ahora fuera de la ventana, que esta centrada: la esquina no la cubre.
+    b.servidor.raton_en(80, 80, 5.0, 5.0, 2);
+    b.bombea();
+
+    assert!(
+        b.servidor.cursor_cuadro.is_none(),
+        "el cursor del programa se quedo fuera de su ventana"
+    );
+    let (w, h) = (40u32, 40u32);
+    let mut pantalla = vec![0u8; (w * h * 4) as usize];
+    b.servidor.pinta_el_cursor(&mut pantalla, w, h, 10.0, 10.0);
+    assert!(
+        pantalla.iter().any(|&v| v != 0),
+        "al salir no se pinto ningun cursor"
+    );
+}
+
+/// Un cursor es casi todo transparente: la flecha ocupa una esquina de su
+/// cuadro y el resto deja ver lo de debajo. Volcado tal cual, lo que se pinta
+/// es un CUADRADO NEGRO con la flecha dentro.
+#[test]
+fn el_cursor_deja_ver_lo_que_hay_debajo() {
+    // Cuatro por cuatro, con un solo pixel opaco en (1,1).
+    let mut c = cuadro(4, 4, 0);
+    let i = (4 + 1) * 4;
+    c.pixeles[i..i + 4].copy_from_slice(&[0x40, 0x50, 0x60, 0xff]);
+
+    let (w, h) = (8u32, 8u32);
+    let mut d = vec![0x22u8; (w * h * 4) as usize];
+    c.vuelca_mezclando(&mut d, w, h, 2, 2);
+    let px = |x: u32, y: u32| {
+        let o = ((y * w + x) * 4) as usize;
+        [d[o], d[o + 1], d[o + 2], d[o + 3]]
+    };
+    assert_eq!(px(3, 3), [0x40, 0x50, 0x60, 0xff], "el pixel del cursor");
+    assert_eq!(px(2, 2), [0x22; 4], "se pinto el hueco transparente");
+    assert_eq!(px(5, 5), [0x22; 4], "se pinto el hueco transparente");
+
+    // Y a medias: el color de Wayland viene premultiplicado, asi que la mitad
+    // de lo de debajo se suma a lo que el cursor ya trae puesto.
+    let mut c = cuadro(1, 1, 0);
+    c.pixeles.copy_from_slice(&[0x40, 0x40, 0x40, 0x80]);
+    let mut d = vec![0x20u8; 4];
+    c.vuelca_mezclando(&mut d, 1, 1, 0, 0);
+    assert_eq!(d[0] as u32, 0x40 + 0x20 * (255 - 0x80) / 255);
 }
