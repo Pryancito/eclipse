@@ -23,12 +23,16 @@
 //   regs       200 registers for each thread, so the whole register file
 //   diverge    the threads of a warp each going round a different number of
 //              times, registers only
+//   wide       `hold`, written and read 16 bytes at a time, as the compiler
+//              saves registers
+//   jump       a call and its return, nothing kept in memory
 //   level      a function that calls itself, all threads to the same depth:
 //              return addresses, which live in local memory
 //   calls      the same, each thread to a different depth
 //
 // A step that ends in an error says nothing of where, so it is run again on
-// one SM at a time, with a new context after each error.
+// half of the SMs, and on half of those, down to the ones that fail. Each time
+// in another process: CUDA gives the same error for ever in one that got it.
 //
 // Wrong always on one SM in the steps that use only registers: that SM, or
 // how it is powered. Wrong only in `local` or `calls`: the memory behind it,
@@ -44,6 +48,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -54,6 +59,7 @@ static int (*c_count)(int *);
 static int (*c_get)(int *, int);
 static int (*c_name)(char *, int, int);
 static int (*c_pci)(char *, int, int);
+static int (*c_attribute)(int *, int, int);
 static int (*c_ctx_create)(void **, unsigned, int);
 static int (*c_ctx_destroy)(void *);
 static int (*c_alloc)(u64 *, size_t);
@@ -68,18 +74,19 @@ static int (*c_err_name)(int, const char **);
 
 enum { BLOCKS = 8192, THREADS = 256, SMS = 512 };
 
-// Every kernel is (out, turns, only): out[2 * block] is the sum of what its threads
+// Every kernel is (out, turns, low, high): out[2 * block] is the sum of what its threads
 // got and out[2 * block + 1] the SM.
-// With `only` not -1, blocks on any other SM do nothing and add 65536 to
-// it. %r1 is the thread, %r2 the block, %r3
+// Blocks on an SM below `low` or not below `high` do nothing and add 65536
+// to it. %r1 is the thread, %r2 the block, %r3
 // the turns, %r9 the thread's result.
 #define HEAD(name)                                                                                                     \
-    ".visible .entry " name "(.param .u64 out, .param .u32 turns, .param .u32 only)\n{\n"                                                \
+    ".visible .entry " name "(.param .u64 out, .param .u32 turns, .param .u32 low, .param .u32 high)\n{\n"                                                \
     ".reg .b32 %r<40>;\n.reg .u64 %d<12>;\n.reg .f32 %f<16>;\n.reg .f16 %h<8>;\n.reg .pred %p<8>;\n"
 #define START                                                                                                          \
     "mov.u32 %r1, %tid.x;\nmov.u32 %r2, %ctaid.x;\nld.param.u32 %r3, [turns];\nmov.u32 %r9, 0;\nmov.u32 %r4, 0;\n"         \
-    "mov.u32 %r33, 0;\nmov.u32 %r31, %smid;\nld.param.u32 %r32, [only];\nsetp.ne.s32 %p4, %r32, -1;\n"                    \
-    "setp.ne.u32 %p5, %r32, %r31;\nand.pred %p4, %p4, %p5;\n@%p4 mov.u32 %r33, 65536;\n@%p4 bra done;\n"
+    "mov.u32 %r33, 0;\nmov.u32 %r31, %smid;\nld.param.u32 %r32, [low];\nld.param.u32 %r34, [high];\n"                   \
+    "setp.lt.u32 %p4, %r31, %r32;\nsetp.ge.u32 %p5, %r31, %r34;\nor.pred %p4, %p4, %p5;\n"                             \
+    "@%p4 mov.u32 %r33, 65536;\n@%p4 bra done;\n"
 #define FINISH                                                                                                         \
     "done:\nld.param.u64 %d1, [out];\ncvta.to.global.u64 %d1, %d1;\nmul.wide.u32 %d2, %r2, 8;\nadd.s64 %d1, %d1, %d2;\n"      \
     "atom.global.add.u32 %r30, [%d1], %r9;\nadd.u32 %r31, %r31, %r33;\nst.global.u32 [%d1+4], %r31;\nret;\n}\n"
@@ -98,6 +105,11 @@ enum { BLOCKS = 8192, THREADS = 256, SMS = 512 };
     "mov.u32 %r10, 0;\n" OWN("get", at)                                                                                \
     "ld.local.u32 %r15, [%r13];\nsetp.ne.u32 %p3, %r15, %r12;\nselp.u32 %r16, 1, 0, %p3;\n"                            \
     "add.u32 %r9, %r9, %r16;\nadd.u32 %r10, %r10, 1;\nsetp.lt.u32 %p2, %r10, 256;\n@%p2 bra get;\n"
+#define WIDE(what)                                                                                                     \
+    "mov.u32 %r10, 0;\n" what ":\n"                                                                                     \
+    "mad.lo.u32 %r11, %r2, 256, %r1;\nmad.lo.u32 %r12, %r11, 256, %r10;\nmul.lo.u32 %r12, %r12, -1640531527;\n"         \
+    "xor.b32 %r22, %r12, 1431655765;\nadd.u32 %r23, %r12, 7919;\nnot.b32 %r24, %r12;\n"                               \
+    "shl.b32 %r13, %r10, 4;\nmov.u32 %r14, own;\nadd.u32 %r13, %r13, %r14;\n"
 #define CALL(depth)                                                                                                    \
     START "turn:\n" depth "add.u32 %r11, %r9, %r1;\n"                                                                  \
     "{\n.param .b32 n1;\n.param .b32 x1;\n.param .b32 b1;\nst.param.b32 [n1], %r10;\nst.param.b32 [x1], %r11;\n"     \
@@ -180,6 +192,21 @@ static const char ptx[] =
     "setp.eq.u32 %p2, %r20, %r4;\nsetp.eq.u32 %p3, %r3, 0;\nand.pred %p2, %p2, %p3;\n@%p2 add.u32 %r9, %r9, 1;\n"
     FINISH
 
+    HEAD("wide") ".local .align 16 .b8 own[1024];\n" START
+    WIDE("put") "st.local.v4.b32 [%r13], {%r12, %r22, %r23, %r24};\n"
+    "add.u32 %r10, %r10, 1;\nsetp.lt.u32 %p2, %r10, 64;\n@%p2 bra put;\n"
+    "mov.u32 %r20, %r1;\n"
+    "turn:\n"
+    "mad.lo.u32 %r20, %r20, 1664525, 1013904223;\nshr.u32 %r21, %r20, 13;\nxor.b32 %r20, %r20, %r21;\n"
+    AGAIN
+    WIDE("get") "ld.local.v4.b32 {%r15, %r16, %r17, %r18}, [%r13];\n"
+    "xor.b32 %r15, %r15, %r12;\nxor.b32 %r16, %r16, %r22;\nxor.b32 %r17, %r17, %r23;\nxor.b32 %r18, %r18, %r24;\n"
+    "or.b32 %r15, %r15, %r16;\nor.b32 %r17, %r17, %r18;\nor.b32 %r15, %r15, %r17;\n"
+    "setp.ne.u32 %p3, %r15, 0;\nselp.u32 %r16, 1, 0, %p3;\nadd.u32 %r9, %r9, %r16;\n"
+    "add.u32 %r10, %r10, 1;\nsetp.lt.u32 %p2, %r10, 64;\n@%p2 bra get;\n"
+    "setp.eq.u32 %p2, %r20, %r4;\nsetp.eq.u32 %p3, %r3, 0;\nand.pred %p2, %p2, %p3;\n@%p2 add.u32 %r9, %r9, 1;\n"
+    FINISH
+
     // Two ways through each turn, and as many turns as the thread's place in
     // its warp says.
     HEAD("diverge") START
@@ -204,6 +231,15 @@ static const char ptx[] =
     "call.uni (b1), f, (n1, x1);\nld.param.b32 %r5, [b1];\n}\n"
     "mad.lo.u32 %r2, %r5, 3, %r2;\n"
     "end:\nst.param.b32 [back], %r2;\nret;\n}\n"
+    ".visible .func (.param .b32 back) leaf(.param .b32 x)\n{\n"
+    ".reg .u32 %r<4>;\nld.param.u32 %r1, [x];\nmad.lo.u32 %r1, %r1, 1664525, 1013904223;\nshr.u32 %r2, %r1, 13;\n"
+    "xor.b32 %r1, %r1, %r2;\nst.param.b32 [back], %r1;\nret;\n}\n"
+    HEAD("jump") START
+    "add.u32 %r9, %r1, 12345;\n"
+    "turn:\n"
+    "{\n.param .b32 x1;\n.param .b32 b1;\nst.param.b32 [x1], %r9;\n"
+    "call.uni (b1), leaf, (x1);\nld.param.b32 %r9, [b1];\n}\n"
+    AGAIN FINISH
     HEAD("level") CALL("mov.u32 %r10, 11;\n")
     HEAD("calls") CALL("and.b32 %r10, %r1, 7;\nadd.u32 %r10, %r10, 4;\n");
 
@@ -237,7 +273,7 @@ static const struct {
     unsigned turns;
 } steps[] = {{"int", 20000}, {"fp32", 20000}, {"fp16", 20000}, {"tensor", 10000},
              {"shared", 100}, {"local", 20},  {"hold", 200000}, {"regs", 200},
-             {"diverge", 1000}, {"level", 300}, {"calls", 300}};
+             {"diverge", 1000}, {"wide", 200000}, {"jump", 3000}, {"level", 300}, {"calls", 300}};
 enum { STEPS = sizeof steps / sizeof *steps };
 
 static const char *volatile step = "";
@@ -310,12 +346,13 @@ static int enter(struct place *p, int dev)
 static unsigned got[2 * BLOCKS];
 
 // One launch, its results in `got`: 0, or the error and the call it came from.
-static int launch(struct place *p, int s, int only, const char **from)
+static int launch(struct place *p, int s, const int sms[2], const char **from)
 {
     void *f;
     int e;
     unsigned turns = steps[s].turns;
-    void *args[] = {&p->out, &turns, &only};
+    int low = sms[0], high = sms[1];
+    void *args[] = {&p->out, &turns, &low, &high};
     alarm(60);
     memset(got, 0, sizeof got);
     *from = "cuModuleGetFunction";
@@ -339,56 +376,27 @@ static int launch(struct place *p, int s, int only, const char **from)
     return e;
 }
 
-// The step again on each SM by itself, up to 5 times.
-static void one_by_one(int s, int dev, int sms)
-{
-    printf("          on one SM at a time:");
-    int bad = 0;
-    for (int sm = 0; sm < sms; sm++) {
-        struct place p;
-        const char *from, *name = NULL;
-        int e = 0, turn = 0;
-        if (!enter(&p, dev))
-            return;
-        while (turn < 5 && !e) {
-            e = launch(&p, s, sm, &from);
-            turn++;
-        }
-        c_ctx_destroy(p.ctx);
-        if (e) {
-            c_err_name(e, &name);
-            printf("\n          SM %3d: %d %s, at try %d", sm, e, name ? name : "?", turn);
-            bad++;
-        }
-        fflush(stdout);
-    }
-    printf("%s\n          %d of %d SMs end in an error\n", bad ? "" : " no error", bad, sms);
-}
+enum { RIGHT, WRONG, ENDED = 3, CANNOT = 4 };
 
-// Whether every block of every round was right.
 static int run(int s, int dev, double seconds)
 {
     static unsigned wrong[SMS], ran[SMS];
-    static int sms_of_gpu = 34;
     struct place p;
     step = steps[s].name;
     memset(wrong, 0, sizeof wrong);
     memset(ran, 0, sizeof ran);
     if (!enter(&p, dev))
-        exit(2);
+        return CANNOT;
     unsigned want = 0;
     int rounds = 0, bad_rounds = 0;
     double t0 = now();
     do {
         const char *from;
-        int e = launch(&p, s, -1, &from);
+        int e = launch(&p, s, (int[]){0, SMS}, &from);
         if (e) {
             ok(from, e);
             printf("          in round %d\n", rounds + 1);
-            c_ctx_destroy(p.ctx);
-            one_by_one(s, dev, sms_of_gpu);
-            alarm(0);
-            return 0;
+            return ENDED;
         }
         if (!rounds)
             want = agreed(got);
@@ -411,7 +419,6 @@ static int run(int s, int dev, double seconds)
         sms += ran[i] != 0;
         all += (int)wrong[i];
     }
-    sms_of_gpu = sms;
     printf("  %-7s %4d rounds of %d blocks on %d SMs: %s\n", step, rounds, BLOCKS, sms, all ? "WRONG" : "ok");
     if (all) {
         printf("          %d blocks wrong, in %d rounds:\n", all, bad_rounds);
@@ -420,7 +427,7 @@ static int run(int s, int dev, double seconds)
                 printf("          SM %3d: %u of its %u blocks\n", i, wrong[i], ran[i]);
     }
     fflush(stdout);
-    return !all;
+    return all ? WRONG : RIGHT;
 }
 
 static int named(const char *name)
@@ -432,9 +439,68 @@ static int named(const char *name)
     exit(2);
 }
 
+// This program again with `args`, to its end: its status.
+static int again(char *self, char **args)
+{
+    int status;
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        execv(self, args);
+        _exit(CANNOT);
+    }
+    if (child < 0 || waitpid(child, &status, 0) < 0)
+        return CANNOT;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : CANNOT;
+}
+
+// Prints each SM from `low` to `high` on which the step ends in an error, and
+// says how many.
+static int find(char *self, int g, int s, int low, int high)
+{
+    char gpu[16], from[16], to[16];
+    snprintf(gpu, sizeof gpu, "%d", g);
+    snprintf(from, sizeof from, "%d", low);
+    snprintf(to, sizeof to, "%d", high);
+    int e = again(self, (char *[]){self, "--sms", gpu, (char *)steps[s].name, from, to, NULL});
+    if (e == RIGHT)
+        return 0;
+    if (e != ENDED) {
+        printf("          SMs %d to %d: not run (status %d)\n", low, high - 1, e);
+        return 0;
+    }
+    if (high - low == 1) {
+        printf("          SM %3d ends in the error\n", low);
+        return 1;
+    }
+    int half = (low + high) / 2;
+    int bad = find(self, g, s, low, half);
+    bad += find(self, g, s, half, high);
+    if (!bad)
+        printf("          SMs %d to %d: only together\n", low, high - 1);
+    return bad ? bad : high - low;
+}
+
+// Three times on some SMs only, without a word.
+static int some(int s, int dev, const int sms[2])
+{
+    struct place p;
+    const char *from;
+    if (!enter(&p, dev))
+        return CANNOT;
+    for (int i = 0; i < 3; i++)
+        if (launch(&p, s, sms, &from))
+            return ENDED;
+    return RIGHT;
+}
+
+// Usage: see the top. By itself this program also runs
+//   --step GPU STEP SECONDS     one step
+//   --sms GPU STEP LOW HIGH     one step on some SMs
 int main(int argc, char **argv)
 {
-    double seconds = argc > 1 ? atof(argv[1]) : 3;
+    int inner = argc > 4 && !strncmp(argv[1], "--", 2);
+    double seconds = argc > 1 && !inner ? atof(argv[1]) : 3;
     void *lib = dlopen("libcuda.so.1", RTLD_NOW);
     if (!lib)
         return fprintf(stderr, "cuda-sm: %s\n", dlerror()), 2;
@@ -446,6 +512,7 @@ int main(int argc, char **argv)
     GET(c_get, "cuDeviceGet");
     GET(c_name, "cuDeviceGetName");
     GET(c_pci, "cuDeviceGetPCIBusId");
+    GET(c_attribute, "cuDeviceGetAttribute");
     GET(c_ctx_create, "cuCtxCreate_v2");
     GET(c_ctx_destroy, "cuCtxDestroy_v2");
     GET(c_alloc, "cuMemAlloc_v2");
@@ -460,18 +527,38 @@ int main(int argc, char **argv)
     int count = 0, failed = 0;
     step = "start";
     if (!ok("cuInit", c_init(0)) || !ok("cuDeviceGetCount", c_count(&count)))
-        return 2;
+        return CANNOT;
+    if (inner) {
+        int dev, s = named(argv[3]);
+        if (!ok("cuDeviceGet", c_get(&dev, atoi(argv[2]))))
+            return CANNOT;
+        if (!strcmp(argv[1], "--step"))
+            return run(s, dev, atof(argv[4]));
+        return argc > 5 ? some(s, dev, (int[]){atoi(argv[4]), atoi(argv[5])}) : CANNOT;
+    }
     for (int g = 0; g < count; g++) {
-        int dev;
+        int dev, sms = 0;
         char name[128] = "?", pci[32] = "?";
         if (!ok("cuDeviceGet", c_get(&dev, g)))
             return 2;
         c_name(name, sizeof name, dev);
         c_pci(pci, sizeof pci, dev);
+        c_attribute(&sms, 16, dev); // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
         printf("GPU %d: %s, %s\n", g, name, pci);
         int asked = argc > 2 ? argc - 2 : STEPS;
         for (int i = 0; i < asked; i++)
-            failed |= !run(argc > 2 ? named(argv[2 + i]) : i, dev, seconds);
+        {
+            char gpu[16], time[32];
+            int s = argc > 2 ? named(argv[2 + i]) : i;
+            snprintf(gpu, sizeof gpu, "%d", g);
+            snprintf(time, sizeof time, "%g", seconds);
+            int e = again(argv[0], (char *[]){argv[0], "--step", gpu, (char *)steps[s].name, time, NULL});
+            failed |= e != RIGHT;
+            if (e == ENDED && sms > 0)
+                printf("          %d of %d SMs\n", find(argv[0], g, s, 0, sms), sms);
+            else if (e > WRONG)
+                printf("          %s: status %d\n", steps[s].name, e);
+        }
     }
     printf("%s\n", failed ? "SOME BLOCKS WRONG" : "all SMs agree");
     return failed;

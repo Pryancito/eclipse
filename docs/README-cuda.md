@@ -145,8 +145,8 @@ con un tercer argumento, el fichero del modelo, compara la GPU con el fichero.
 **`cuda-sm`** (`tools/cuda-probe/cuda-sm.c`) comprueba que todos los
 procesadores (SM) de cada GPU calculan lo mismo: enteros, coma flotante, tensor
 cores, memoria compartida, memoria local y llamadas. Si un bloque sale mal, dice
-en qué SM se ejecutó, y si un paso acaba en error lo repite en cada SM por
-separado (`cuda-sm 3 calls hold` pasa solo esos pasos). Mal siempre en el mismo SM y sin tocar memoria apunta a
+en qué SM se ejecutó, y si un paso acaba en error busca en
+qué SM ocurre (`cuda-sm 3 calls hold` pasa solo esos pasos). Mal siempre en el mismo SM y sin tocar memoria apunta a
 la tarjeta; mal solo en `local` o `calls`, a la memoria que mapea el kernel.
 
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) carga las bibliotecas que instala
