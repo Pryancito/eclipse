@@ -1138,3 +1138,104 @@ fn sin_nada_que_medir_el_tamaño_solo_se_acota() {
     let dicho = es.ajusta_el_lienzo();
     assert_eq!((es.ancho, es.alto), (MAX_LADO, MIN_LADO), "{dicho:?}");
 }
+
+/// **La foto de Moebius del 27-dic**: «calculadora» compuso una cientifica de
+/// cien y pico elementos que se quedo en `{"tipo": "boton", "x": 685, "y` y no
+/// se dibujo nada. Lo que llego hasta el ultimo elemento ENTERO es una escena
+/// buena a la que le faltan formas, y eso se puede enseñar.
+#[test]
+fn una_escena_cortada_a_mitad_se_rescata_hasta_el_ultimo_elemento_entero() {
+    let cortada = r##"{"titulo": "CALC", "fondo": "#282c34", "frente": "#3e4452", "elementos": [{"tipo": "campo", "x": 10, "y": 10, "ancho": 200, "alto": 40, "nombre": "pantalla", "texto": ""}, {"tipo": "boton", "x": 10, "y": 60, "ancho": 40, "alto": 40, "texto": "7", "accion": "escribe", "destino": "pantalla", "valor": "7"}, {"tipo": "boton", "x": 685, "y"##;
+    let salvada = recorta_truncada(cortada).expect("no se rescato nada");
+    let (es, _) = Escena::leer_tolerante(&salvada).expect("lo rescatado no se lee");
+    assert_eq!(es.elementos.len(), 2, "se perdio un elemento entero");
+    assert_eq!(es.titulo, "CALC");
+    // El tamaño es lo PRIMERO que falta, porque va el ultimo: lo mide el
+    // saneado a partir de lo que quedo dibujado.
+    assert!(
+        es.ancho >= MIN_LADO && es.alto >= MIN_LADO,
+        "{}x{}",
+        es.ancho,
+        es.alto
+    );
+    // Y la tecla sigue siendo una tecla: lo rescatado funciona, no solo se lee.
+    assert_eq!(es.elementos[1].destino, "pantalla");
+
+    // Una llave dentro de una cadena no cuenta como elemento cerrado, o el
+    // corte caeria en medio del texto de un rotulo.
+    let con_llave = r##"{"titulo": "x", "fondo": "#000000", "frente": "#ffffff", "elementos": [{"tipo": "texto", "x": 1, "y": 20, "texto": "} no soy el final", "tam": 14}, {"tipo": "texto", "x"##;
+    let salvada = recorta_truncada(con_llave).expect("no se rescato nada");
+    let (es, _) = Escena::leer_tolerante(&salvada).expect("lo rescatado no se lee");
+    assert_eq!(es.elementos.len(), 1);
+    assert_eq!(es.elementos[0].texto, "} no soy el final");
+
+    // Sin ni un elemento entero no hay escena que rescatar: eso es un
+    // principio, no una escena a la que le falten formas.
+    assert_eq!(
+        recorta_truncada(r#"{"titulo": "x", "elementos": [{"tipo": "bot"#),
+        None
+    );
+    assert_eq!(recorta_truncada(""), None);
+}
+
+/// **Un `boton` ya pinta su rotulo dentro**, y el modelo escribe ademas un
+/// «texto» encima con la misma palabra, como se hace con un rectangulo pelado.
+/// En la foto del 27-dic era casi cada tecla: el doble de elementos y el doble
+/// de fichas para la misma escena, que es lo que la hizo pasarse de la
+/// ventana.
+#[test]
+fn un_rotulo_que_repite_el_del_boton_de_debajo_se_quita() {
+    let json = r##"{"titulo": "calc", "fondo": "#282c34", "frente": "#ffffff", "ancho": 200, "alto": 200,
+      "elementos": [
+        {"tipo": "texto", "x": 30, "y": 45, "texto": "7", "tam": 14},
+        {"tipo": "boton", "x": 20, "y": 20, "ancho": 40, "alto": 40, "texto": "7", "accion": "escribe", "destino": "p", "valor": "7"},
+        {"tipo": "texto", "x": 90, "y": 45, "texto": "memoria", "tam": 14},
+        {"tipo": "boton", "x": 80, "y": 20, "ancho": 40, "alto": 40, "texto": "M", "accion": "escribe", "destino": "p", "valor": "M"},
+        {"tipo": "campo", "x": 20, "y": 100, "ancho": 160, "alto": 30, "nombre": "p", "texto": ""}
+      ]}"##;
+    let (es, dicho) = Escena::leer_tolerante(json).expect("no se lee");
+    // El «7» repetido se va; «memoria», que dice otra cosa, se queda.
+    let textos: Vec<&str> = es
+        .elementos
+        .iter()
+        .filter(|e| e.clase() == Some(Tipo::Texto))
+        .map(|e| e.texto.as_str())
+        .collect();
+    assert_eq!(textos, vec!["memoria"], "se quito lo que no se repetia");
+    assert_eq!(es.elementos.len(), 4);
+    assert!(
+        dicho.iter().any(|d| d.contains("labels repeated")),
+        "no lo dijo: {dicho:?}"
+    );
+
+    // Un rotulo SUELTO, sin ningun boton debajo, no se toca: pintar de menos
+    // es peor que pintar dos veces.
+    let suelto = r##"{"titulo": "x", "fondo": "#000000", "frente": "#ffffff", "ancho": 200, "alto": 200,
+      "elementos": [{"tipo": "texto", "x": 10, "y": 30, "texto": "7", "tam": 14}]}"##;
+    let (es, _) = Escena::leer_tolerante(suelto).expect("no se lee");
+    assert_eq!(es.elementos.len(), 1);
+}
+
+/// El tope de elementos del esquema es el que CABE en la ventana, y el esquema
+/// es la gramatica: al llegar al tope el modelo tiene que cerrar el array y
+/// escribir el tamaño, o sea **una escena completa en vez de una cortada**.
+#[test]
+fn el_esquema_acota_los_elementos_a_los_que_caben() {
+    let e = esquema_de(40);
+    assert_eq!(e["properties"]["elementos"]["maxItems"], 40);
+    // Nunca por encima de lo que el formato admite, ni por debajo de uno.
+    assert_eq!(
+        esquema_de(100_000)["properties"]["elementos"]["maxItems"],
+        MAX_ELEMENTOS
+    );
+    assert_eq!(esquema_de(0)["properties"]["elementos"]["maxItems"], 1);
+    // Y lo demas del esquema no cambia por el tope: el orden de las claves es
+    // la gramatica, y eso no depende de cuantas formas quepan.
+    let a = esquema_de(10);
+    let b = esquema_de(20);
+    assert_eq!(a["required"], b["required"]);
+    assert_eq!(
+        a["properties"]["elementos"]["items"],
+        b["properties"]["elementos"]["items"]
+    );
+}

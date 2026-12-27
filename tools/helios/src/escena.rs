@@ -555,7 +555,13 @@ pub struct Escena {
     /// The window's title. The word that was typed is NOT assumed to be it:
     /// the model names its own scene.
     pub titulo: String,
+    /// El tamaño del lienzo. **Con `default`** porque el modelo los escribe
+    /// los ULTIMOS (son el resumen de lo que dibujo), asi que son lo primero
+    /// que falta cuando una respuesta se corta: sin esto, una escena rescatada
+    /// no se podria ni leer. `sanear` los mide a partir de lo dibujado.
+    #[serde(default)]
     pub ancho: u32,
+    #[serde(default)]
     pub alto: u32,
     /// `#rrggbb` behind everything.
     #[serde(default = "fondo_por_defecto")]
@@ -601,6 +607,51 @@ impl Escena {
         Ok((e, arreglos))
     }
 
+    /// Quitar los «texto» que repiten el rotulo de un boton que esta debajo.
+    ///
+    /// **Un `boton` YA PINTA su rotulo dentro.** El modelo escribe de todas
+    /// formas un «texto» delante de cada tecla con la misma palabra y en el
+    /// mismo sitio, porque asi se hace con un rectangulo pelado: en la foto de
+    /// Moebius del 27-dic, casi cada tecla de la calculadora cientifica iba
+    /// por duplicado. **Son el doble de elementos y el doble de fichas por la
+    /// misma escena**, y es lo que la hizo pasarse de la ventana.
+    ///
+    /// Se quita solo lo que es seguro: mismo texto, y el punto del texto
+    /// dentro del boton. Un rotulo que dice otra cosa, o que esta al lado y no
+    /// encima, se queda: pintar de menos es peor que pintar dos veces.
+    fn quita_los_rotulos_repetidos(&mut self) -> Vec<String> {
+        let botones: Vec<(f32, f32, f32, f32, String)> = self
+            .elementos
+            .iter()
+            .filter(|e| e.clase() == Some(Tipo::Boton))
+            .map(|e| (e.x, e.y, e.ancho, e.alto, e.texto.trim().to_string()))
+            .collect();
+        if botones.is_empty() {
+            return Vec::new();
+        }
+        let antes = self.elementos.len();
+        self.elementos.retain(|e| {
+            if e.clase() != Some(Tipo::Texto) || !e.nombre.is_empty() {
+                return true;
+            }
+            let suyo = e.texto.trim();
+            !botones.iter().any(|(bx, by, bw, bh, bt)| {
+                bt == suyo
+                    && e.x >= *bx
+                    && e.x <= bx + bw
+                    && e.y >= *by
+                    && e.y <= by + bh + e.tam.max(0.0)
+            })
+        });
+        let fuera = antes - self.elementos.len();
+        if fuera == 0 {
+            return Vec::new();
+        }
+        vec![format!(
+            "{fuera} labels repeated what a «boton» under them already draws"
+        )]
+    }
+
     /// Make the scene drawable, and say what that took.
     pub fn sanear(&mut self) -> Vec<String> {
         let mut dicho = Vec::new();
@@ -628,6 +679,7 @@ impl Escena {
             ));
             self.elementos.truncate(MAX_ELEMENTOS);
         }
+        dicho.extend(self.quita_los_rotulos_repetidos());
         // The controls, before anything is dropped: an action that aims at no
         // field is the one mistake a model makes here that costs the whole
         // calculator, and when the scene has ONE field there is nothing to
@@ -1266,7 +1318,65 @@ fn campo(nombre: &str) -> serde_json::Value {
 ///
 /// Hence also `serde_json`'s `preserve_order` in `Cargo.toml`. Without it
 /// this function's insertions are sorted again behind its back.
-pub fn esquema() -> serde_json::Value {
+/// Lo que se pueda salvar de una escena que se corto a mitad.
+///
+/// **Lo que se corta es siempre el final**, porque el modelo escribe de
+/// principio a fin: lo que hay hasta el ultimo elemento ENTERO es una escena
+/// buena a la que le faltan formas. Se cierra el array y el objeto, y el
+/// tamaño lo mide `sanear`, que ya sabe hacerlo.
+///
+/// Devuelve `None` si no hay ni un elemento completo: ahi no hay escena que
+/// rescatar, solo un principio.
+///
+/// Lo cazo la foto de Moebius del 27-dic: una calculadora cientifica entera
+/// que acababa en `{"tipo": "boton", "x": 685, "y` y de la que no se dibujo
+/// nada.
+pub fn recorta_truncada(bruto: &str) -> Option<String> {
+    let mut hondo = 0i32;
+    let mut en_cadena = false;
+    let mut escapado = false;
+    // El final del ultimo elemento entero: donde un objeto DENTRO del array
+    // de elementos se cerro. El raiz es 1, el array 2, cada elemento 3.
+    let mut ultimo = None;
+    for (i, c) in bruto.char_indices() {
+        if en_cadena {
+            if escapado {
+                escapado = false;
+            } else if c == '\\' {
+                escapado = true;
+            } else if c == '"' {
+                en_cadena = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => en_cadena = true,
+            '{' | '[' => hondo += 1,
+            '}' | ']' => {
+                if c == '}' && hondo == 3 {
+                    ultimo = Some(i + c.len_utf8());
+                }
+                hondo -= 1;
+            }
+            _ => {}
+        }
+    }
+    let corte = ultimo?;
+    Some(format!("{}]}}", &bruto[..corte]))
+}
+
+/// El esquema con el tope de elementos que QUEPA en la ventana del modelo.
+///
+/// **El esquema es la gramatica de decodificacion**, asi que `maxItems` no es
+/// un consejo: al llegar al tope el modelo no puede escribir otro elemento y
+/// tiene que cerrar el array y poner `ancho` y `alto`. Es decir, **una escena
+/// completa en vez de una cortada a mitad**.
+///
+/// Lo cazo una foto de Moebius del 27-dic: «calculadora» le salio una
+/// cientifica de 100 y pico elementos que se quedo en
+/// `{"tipo": "boton", "x": 685, "y` y no se pudo leer. El tope de siempre eran
+/// [`MAX_ELEMENTOS`], que caben en el formato pero no en la ventana.
+pub fn esquema_de(tope: usize) -> serde_json::Value {
     use serde_json::{json, Map, Value};
 
     let forma = |t: Tipo| -> Value {
@@ -1313,7 +1423,7 @@ pub fn esquema() -> serde_json::Value {
         json!({
             "type": "array",
             "minItems": 1,
-            "maxItems": MAX_ELEMENTOS,
+            "maxItems": tope.clamp(1, MAX_ELEMENTOS),
             "items": { "anyOf": formas }
         }),
     );
@@ -1325,6 +1435,11 @@ pub fn esquema() -> serde_json::Value {
         "additionalProperties": false,
         "properties": Value::Object(raiz)
     })
+}
+
+/// El esquema con el tope del formato, para quien no sabe de ventanas.
+pub fn esquema() -> serde_json::Value {
+    esquema_de(MAX_ELEMENTOS)
 }
 
 #[cfg(test)]

@@ -514,6 +514,24 @@ escribe cada imagen copiada en su carpeta; `Ctrl+V` lee ese historial. Se coge
 la imagen más reciente que se copió, no «lo que hay en el portapapeles ahora»:
 haber copiado un trozo de texto por medio no debería perder la captura.
 
+**Una escena no se corta a mitad.** El esquema que se le da a ollama es la
+gramática de decodificación, así que el tope de elementos (`maxItems`) no es un
+consejo: al llegar a él el modelo no puede escribir otra forma y tiene que
+cerrar la lista y poner `ancho` y `alto`. Ese tope es **el que cabe en la
+ventana** —lo que queda de ella después de la instrucción, a unas 60 fichas por
+elemento—, no el que admite el formato, y la instrucción se lo dice para que
+reparta lo que dibuja. Si aun así llega cortada, Helios **rescata lo que hay
+hasta el último elemento entero**, cierra el JSON y lo dibuja diciendo que está
+recortada, pero no lo guarda en la caché: no es la escena que el modelo
+compuso. Y cuando no hay ni un elemento entero, el cajetín dice que *se quedó
+sin sitio*, con las fichas que gastó, en vez del error de lectura del JSON, que
+no dice nada que se pueda hacer.
+
+De paso, un `boton` **ya pinta su rótulo dentro**: un `texto` encima de uno con
+la misma palabra son dos elementos para una tecla, y Helios lo quita (solo
+cuando el texto coincide y cae dentro del botón; un rótulo que dice otra cosa
+se queda).
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro
