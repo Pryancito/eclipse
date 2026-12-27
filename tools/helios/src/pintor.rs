@@ -172,7 +172,7 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
         let (cx, cy) = centro(el, clase);
         let (cx, cy) = (cx + dx, cy + dy);
         match clase {
-            Tipo::Texto => {
+            Tipo::Texto | Tipo::Campo => {
                 let px = if el.tam == 0.0 {
                     TAM
                 } else {

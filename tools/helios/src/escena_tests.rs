@@ -713,7 +713,12 @@ fn una_barra_no_es_un_boton() {
         let puede = !t.control().is_empty();
         assert_eq!(
             puede,
-            !matches!(t, Tipo::Barra | Tipo::Grafica | Tipo::Linea),
+            !matches!(
+                t,
+                // A reading, a reading, a line too thin to aim at, and a
+                // display, which is read and not pressed.
+                Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo
+            ),
             "«{}»",
             t.nombre()
         );
@@ -852,4 +857,123 @@ fn un_boton_no_puede_salir_en_blanco() {
     )
     .unwrap_err();
     assert!(e.contains("«texto» is empty"), "{e}");
+}
+
+/// **La escena de su segunda foto del 27-dic**: diecisiete «boton» con su
+/// rótulo —la tanda 9 funcionó— y la pantalla escrita como un «texto» suelto
+/// con un hueco y SIN «nombre».
+///
+/// Sin «nombre» no hay campo, así que los diecisiete botones «perdieron su
+/// accion» uno detrás de otro, y el texto, vaciado al quitarle el hueco que
+/// no lo era, se descartó por vacío. Misma cadena, otra puerta.
+fn la_calculadora_sin_pantalla() -> String {
+    let mut els =
+        vec![r#"{"tipo":"texto","x":20,"y":60,"texto":"{destino}","tam":28}"#.to_string()];
+    for i in 0..17 {
+        let (x, y) = (20 + (i % 4) * 70, 100 + (i / 4) * 70);
+        els.push(format!(
+            r#"{{"tipo":"boton","x":{x},"y":{y},"ancho":60,"alto":60,"texto":"{}",
+               "accion":"escribe","destino":"pantalla","valor":"{}"}}"#,
+            i % 10,
+            i % 10
+        ));
+    }
+    format!(
+        r##"{{"titulo":"Calculadora","ancho":320,"alto":440,"fondo":"#101010",
+        "frente":"#e0e0e0","elementos":[{}]}}"##,
+        els.join(",")
+    )
+}
+
+#[test]
+fn el_texto_que_era_la_pantalla_se_vuelve_el_campo() {
+    let (es, dicho) = Escena::leer_tolerante(&la_calculadora_sin_pantalla()).unwrap();
+    assert_eq!(es.elementos.len(), 18, "no se tira nada: {dicho:?}");
+    assert_eq!(es.campos(), vec![("pantalla".to_string(), String::new())]);
+    assert_eq!(
+        es.elementos
+            .iter()
+            .filter(|el| el.accion().is_some())
+            .count(),
+        17,
+        "una tecla perdio su accion: {dicho:?}"
+    );
+    assert!(
+        dicho
+            .iter()
+            .any(|d| d.contains("is the display the keys aim at")),
+        "{dicho:?}"
+    );
+    // Y funciona.
+    let mut est = crate::estado::Estado::nueva(&es);
+    assert!(est.pulsa(&es.elementos[1]));
+    assert_eq!(est.valor("pantalla"), Some("0"));
+}
+
+#[test]
+fn una_etiqueta_con_palabras_no_se_vuelve_la_pantalla() {
+    // La red de seguridad solo coge un «texto» que no dice nada por si mismo.
+    // Un rotulo con palabras es un rotulo, y la tecla pierde su accion como
+    // antes: adivinar ahi seria borrar lo que el modelo escribio.
+    let bruto =
+        la_calculadora_sin_pantalla().replace(r#""texto":"{destino}""#, r#""texto":"Calculadora""#);
+    let (es, dicho) = Escena::leer_tolerante(&bruto).unwrap();
+    assert_eq!(es.elementos[0].texto, "Calculadora");
+    assert!(es.campos().is_empty());
+    assert!(
+        dicho.iter().any(|d| d.contains("lost its «accion»")),
+        "{dicho:?}"
+    );
+}
+
+#[test]
+fn una_pantalla_es_una_forma_con_su_nombre_obligatorio() {
+    let (_, campo) = formas_del_esquema()
+        .into_iter()
+        .find(|(n, _)| n == "campo")
+        .unwrap();
+    let req: Vec<&str> = campo["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for c in ["tipo", "x", "y", "nombre", "texto"] {
+        assert!(req.contains(&c), "un «campo» puede dejarse «{c}»");
+    }
+    // Se lee, no se pulsa, y no se mueve.
+    assert!(campo["properties"]["accion"].is_null());
+    assert!(campo["properties"]["giro"].is_null());
+    // Y un «campo» sin nombre no es un campo.
+    let e = Escena::leer(
+        r##"{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
+        "elementos":[{"tipo":"campo","x":10,"y":40,"nombre":" ","texto":"0"}]}"##,
+    )
+    .unwrap_err();
+    assert!(e.contains("«nombre» is only spaces"), "{e}");
+    // Y vacio del todo, lo mismo por el otro camino.
+    let e = Escena::leer(
+        r##"{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
+        "elementos":[{"tipo":"campo","x":10,"y":40,"nombre":"","texto":"0"}]}"##,
+    )
+    .unwrap_err();
+    assert!(e.contains("needs a «nombre»"), "{e}");
+}
+
+#[test]
+fn una_pantalla_de_verdad_enseña_lo_que_guarda() {
+    let es = Escena::leer(
+        r##"{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
+        "elementos":[
+          {"tipo":"campo","x":10,"y":40,"nombre":"pantalla","texto":"0","tam":20},
+          {"tipo":"boton","x":10,"y":60,"ancho":40,"alto":40,"texto":"7",
+           "accion":"escribe","destino":"pantalla","valor":"7"}
+        ]}"##,
+    )
+    .unwrap();
+    assert_eq!(es.campos(), vec![("pantalla".to_string(), "0".to_string())]);
+    let mut est = crate::estado::Estado::nueva(&es);
+    assert_eq!(est.muestra(&es.elementos[0]), Some("0"));
+    est.pulsa(&es.elementos[1]);
+    assert_eq!(est.muestra(&es.elementos[0]), Some("7"));
 }

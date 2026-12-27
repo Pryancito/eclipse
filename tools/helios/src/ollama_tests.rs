@@ -270,8 +270,8 @@ fn the_prompt_says_what_a_press_can_do() {
         );
     }
     // And the three things the model has to be told to get a key right.
-    assert!(p.contains("becomes a FIELD"), "{p}");
-    assert!(p.contains("Use a «boton» for"), "{p}");
+    assert!(p.contains("A «campo» is a DISPLAY"), "{p}");
+    assert!(p.contains("every key a «boton»"), "{p}");
     assert!(
         p.contains("never write it, or any other field name, as «{...}»"),
         "«destino» is a name, not a hole: {p}"
@@ -287,6 +287,13 @@ fn the_prompt_says_what_a_press_can_do() {
         .find(|l| l.starts_with("- «boton»:"))
         .expect("the prompt names «boton»");
     assert!(boton.contains("texto"), "{boton}");
+    // And a «campo» cannot be written without the name that makes it a field.
+    let campo = p
+        .lines()
+        .find(|l| l.starts_with("- «campo»:"))
+        .expect("the prompt names «campo»");
+    assert!(campo.contains("nombre"), "{campo}");
+    assert!(campo.contains("texto"), "{campo}");
     assert!(!boton.contains("giro"), "a key does not move: {boton}");
     // The per-shape lines end with them, after everything about how it looks.
     let linea = p
