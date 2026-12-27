@@ -26,9 +26,7 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
 use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
-use smithay::backend::renderer::{
-    Bind, ExportMem, Frame, ImportDma, Offscreen, Renderer, Texture, TextureMapping,
-};
+use smithay::backend::renderer::{Bind, ExportMem, Frame, ImportDma, Offscreen, Renderer, Texture};
 use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
 
 /// The node to render on, which is **not** the card that scans out.
@@ -156,7 +154,6 @@ impl Importador {
             .gles
             .copy_framebuffer(&fb, Rectangle::from_size(tam), Fourcc::Argb8888)
             .map_err(|e| format!("the card's frame could not be read back ({e})"))?;
-        let volteado = mapa.flipped();
         let bytes = self
             .gles
             .map_texture(&mapa)
@@ -164,7 +161,7 @@ impl Importador {
         Ok(Cuadro {
             ancho,
             alto,
-            pixeles: endereza(bytes, ancho, alto, volteado),
+            pixeles: endereza(bytes, ancho, alto, LA_LECTURA_SALE_VOLTEADA),
         })
     }
 }
@@ -172,6 +169,19 @@ impl Importador {
 /// GL counts rows from the BOTTOM. A frame copied as it comes out would be
 /// the client's window upside down -- which looks like a bug in the client,
 /// not in Helios, and is the first thing anyone would misread.
+/// Si la lectura de vuelta de ESTE camino sale con las filas del reves.
+///
+/// **MEDIDO, no supuesto** (sonda con EGL por software, un cuadro con la fila
+/// de arriba roja y la de abajo azul): **no sale del reves**. El `render` de
+/// smithay dibuja en el destino con un `flip180`, y `glReadPixels` cuenta las
+/// filas desde abajo; los dos se cancelan y los bytes salen ya derechos.
+///
+/// **`TextureMapping::flipped()` NO sirve para decidirlo**: el de smithay
+/// devuelve `true` siempre, sea cual sea el destino, asi que aqui MIENTE.
+/// Hacerle caso es lo que puso la escena boca abajo en la pantalla de Moebius
+/// (foto del 27-dic) mientras el cajetin, que va por `wl_shm`, salia derecho.
+const LA_LECTURA_SALE_VOLTEADA: bool = false;
+
 pub fn endereza(bytes: &[u8], ancho: u32, alto: u32, volteado: bool) -> Vec<u8> {
     let paso = ancho as usize * 4;
     let alto = alto as usize;

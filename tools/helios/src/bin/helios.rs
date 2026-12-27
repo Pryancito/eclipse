@@ -457,6 +457,23 @@ pub fn partir_volcado(arg: &str, w0: usize, h0: usize) -> (String, usize, usize)
 /// It exists because the first version drew the failure as ONE line and the
 /// box clipped it at its right edge -- so the part that says what went wrong
 /// ran off the screen, which is the part worth reading.
+/// Donde va el cursor del cajetin.
+///
+/// **`text_px` devuelve el ANCHO de lo pintado, no la x del final.** Usarlo
+/// como x dejaba el cursor metido dentro del texto, corrido hacia atras
+/// justo el margen del campo: en su foto del 27-dic, «palab|ra».
+///
+/// Y con el campo vacio lo pintado es el texto de AYUDA, que no es lo
+/// escrito: ahi el cursor va al principio, que es donde va a caer la primera
+/// letra.
+pub fn caret_x(texto_x: i32, ancho: i32, vacio: bool) -> i32 {
+    if vacio {
+        texto_x
+    } else {
+        texto_x + ancho
+    }
+}
+
 pub fn en_lineas(texto: &str, celdas: usize, max: usize) -> Vec<String> {
     let celdas = celdas.max(1);
     let mut lineas: Vec<String> = Vec::new();
@@ -682,10 +699,12 @@ impl Caja {
         } else {
             p.texto
         };
-        let x = cv.text_px(&linea, pad + 10 * s, campo_y + 12 * s, 17 * s, col);
+        let texto_x = pad + 10 * s;
+        let ancho = cv.text_px(&linea, texto_x, campo_y + 12 * s, 17 * s, col);
         if self.fase == Fase::Escribiendo {
             // A caret that does not blink: a box that is open for four seconds
             // does not need one more thing moving on it.
+            let x = caret_x(texto_x, ancho, self.texto.is_empty());
             cv.fill_rect_a(x + 2 * s, campo_y + 10 * s, 2 * s, 20 * s, p.acento, 1.0);
         }
     }

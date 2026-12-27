@@ -257,3 +257,17 @@ fn el_cajetin_dice_el_porcentaje_mientras_compone() {
     let cien = caja_de_prueba(Fase::Componiendo(Instant::now(), Some(100)));
     assert!(cien.pista().contains("100 %"), "«{}»", cien.pista());
 }
+
+/// El cursor del cajetin, de su foto del 27-dic: salia DENTRO del texto de
+/// ayuda («palab|ra») en vez de al principio del campo vacio.
+#[test]
+fn el_cursor_del_cajetin_no_se_mete_en_el_texto() {
+    // Con el campo vacio lo pintado es la ayuda, no lo escrito: el cursor va
+    // donde caera la primera letra, no detras de una palabra que nadie
+    // escribio.
+    assert_eq!(super::caret_x(36, 190, true), 36);
+    // Y con texto, detras de el: `text_px` da el ANCHO, asi que hay que
+    // sumarle donde empieza el texto. Sin eso el cursor se corria hacia atras
+    // justo el margen del campo.
+    assert_eq!(super::caret_x(36, 190, false), 226);
+}
