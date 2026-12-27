@@ -199,3 +199,49 @@ fn the_card_chosen_is_named_with_its_number() {
     let (_, por_defecto) = elegir(&dos_tarjetas());
     assert!(por_defecto.unwrap().starts_with("card 0, "));
 }
+
+/// A card that is there can still refuse to open: on 27-dic his card 0
+/// answered «Not enough memory left.» on a machine where it had been painting
+/// hours earlier. **Helios still does not move to the other one.** His two
+/// 2060 SUPERs are not interchangeable -- one computes wrong in the SM 26 --
+/// so a refusal with nothing asked for is the CPU painter and a message that
+/// names the other card, never a silent swap.
+#[test]
+fn una_tarjeta_que_rechaza_no_se_cambia_por_la_otra() {
+    let _g = UNO_A_LA_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("HELIOS_GPU");
+    std::env::remove_var("HELIOS_TARJETA");
+    let orden = orden_a_probar(&dos_tarjetas());
+    assert_eq!(orden.len(), 1, "the second card was a candidate: {orden:?}");
+    assert_eq!(orden[0].0, 0);
+    // It carries its number, which is the only thing that tells his two
+    // identically named 2060 SUPERs apart.
+    assert!(orden[0].1.starts_with("card 0,"), "{:?}", orden[0].1);
+}
+
+/// And the rule that does NOT move: a card asked for by name or number is
+/// the only candidate, refusing or not. A silent swap would draw on the
+/// other 2060 -- the one that computes wrong in the SM 26 -- and look right.
+#[test]
+fn una_tarjeta_pedida_es_la_unica_candidata_aunque_rechace() {
+    let _g = UNO_A_LA_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("HELIOS_GPU");
+    std::env::set_var("HELIOS_TARJETA", "1");
+    let orden = orden_a_probar(&dos_tarjetas());
+    assert_eq!(orden.len(), 1, "{orden:?}");
+    assert_eq!(orden[0].0, 1);
+    // Asked for and not here: nothing to try, never the other one.
+    std::env::set_var("HELIOS_TARJETA", "7");
+    assert!(orden_a_probar(&dos_tarjetas()).is_empty());
+    std::env::remove_var("HELIOS_TARJETA");
+}
+
+/// Off by hand is off: no candidate, however many cards there are.
+#[test]
+fn apagada_a_mano_no_se_prueba_ninguna() {
+    let _g = UNO_A_LA_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("HELIOS_TARJETA");
+    std::env::set_var("HELIOS_GPU", "0");
+    assert!(orden_a_probar(&dos_tarjetas()).is_empty());
+    std::env::remove_var("HELIOS_GPU");
+}
