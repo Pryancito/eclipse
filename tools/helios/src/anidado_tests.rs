@@ -1193,3 +1193,31 @@ fn sin_renderizador_no_se_anuncia_el_dmabuf() {
     // el que no tiene tarjeta.
     assert!(b.visita.globales.iter().any(|g| g == "wl_shm"));
 }
+
+/// Un renderizador que no puede leer lo que dijo que podia es PEOR que no
+/// tener renderizador: el cliente pinta en la tarjeta, entrega el cuadro y
+/// Helios lo tira, asi que la ventana se queda congelada en el ultimo cuadro
+/// bueno. Su foto del 27-dic: «Failed to bind Framebuffer», una linea POR
+/// CUADRO, sin parar.
+#[test]
+fn si_la_lectura_falla_se_dice_una_vez_y_se_retira_el_dmabuf() {
+    let mut b = Banco::nuevo();
+    // Como si `abre_la_tarjeta` hubiera funcionado y luego la lectura no.
+    let m = b.servidor.retira_el_dmabuf("la razon de la tarjeta");
+    assert!(
+        m.contains("la razon de la tarjeta"),
+        "la razon, dentro: {m}"
+    );
+    assert!(m.contains("CPU"), "y con que se sigue: {m}");
+    assert!(
+        m.contains("relanzarlo"),
+        "y lo unico que arregla al que ya corria: {m}"
+    );
+    assert!(
+        b.servidor.importador.is_none(),
+        "no se vuelve a intentar leer con el que no sabe"
+    );
+    // Retirarlo dos veces no puede explotar: llega un cuadro en vuelo del
+    // cliente que ya estaba dibujando.
+    let _ = b.servidor.retira_el_dmabuf("otra vez");
+}
