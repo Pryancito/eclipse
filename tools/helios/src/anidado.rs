@@ -52,7 +52,7 @@ use smithay::wayland::selection::primary_selection::{
 };
 use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
 use smithay::wayland::shell::wlr_layer::{
-    Anchor, KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState,
+    Anchor, ExclusiveZone, KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState,
     WlrLayerShellHandler, WlrLayerShellState,
 };
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
@@ -262,11 +262,18 @@ pub struct Marco {
     pub asas: Vec<ZwlrForeignToplevelHandleV1>,
     /// Lo ultimo que se conto, para no repetirlo en cada commit: un `done`
     /// por cuadro es una barra redibujandose sesenta veces por segundo.
-    pub dicho: (String, String, bool),
+    pub dicho: (String, String, crate::exteriores::Estados),
     /// Su esquina de arriba a la izquierda, cuando Helios coloca (la sesion).
     /// Anidado dentro de labwc no se usa: ahi la ventana va centrada.
     pub x: i32,
     pub y: i32,
+    /// Donde estaba y cuanto media antes de maximizarla, para poder
+    /// devolverla ahi. Sin esto, restaurar deja la ventana a pantalla
+    /// completa en otro sitio, que no es restaurar.
+    pub antes: Option<(i32, i32, i32, i32)>,
+    /// Minimizada: no se pinta ni recibe el raton, pero sigue viva y en la
+    /// barra, que es de donde vuelve.
+    pub escondida: bool,
 }
 
 /// A popup: a menu, a tooltip, the thing that opens beside a window.
@@ -295,6 +302,45 @@ pub struct Capa {
     pub ancho: u32,
     pub alto: u32,
     pub cuadro: Option<Cuadro>,
+}
+
+/// Lo que queda de pantalla despues de las barras.
+///
+/// **Una ventana maximizada no puede taparlas**: `lunarbar` pone una arriba y
+/// otra abajo y pide ZONA EXCLUSIVA, que es justamente decir «esto es mio, no
+/// pongas nada debajo». Con la pantalla entera, el terminal queda con sus dos
+/// primeras lineas y su barra de estado debajo de la barra de Eclipse.
+///
+/// Solo cuentan las ancladas a un lado y con zona exclusiva pedida; una capa
+/// que no la pide (un fondo, un aviso flotante) no quita sitio a nadie.
+pub fn hueco(capas: &[(Anchor, i32, u32, u32)], w: u32, h: u32) -> (i32, i32, i32, i32) {
+    let (mut x, mut y) = (0i32, 0i32);
+    let (mut ancho, mut alto) = (w as i32, h as i32);
+    for (anchor, zona, cw, ch) in capas.iter() {
+        if *zona <= 0 {
+            continue;
+        }
+        let arriba = anchor.contains(Anchor::TOP);
+        let abajo = anchor.contains(Anchor::BOTTOM);
+        let izq = anchor.contains(Anchor::LEFT);
+        let der = anchor.contains(Anchor::RIGHT);
+        // Una barra anclada ARRIBA Y ABAJO a la vez no deja hueco por ningun
+        // lado: es una columna, y entonces manda su lado horizontal.
+        if arriba && !abajo {
+            y += *ch as i32;
+            alto -= *ch as i32;
+        } else if abajo && !arriba {
+            alto -= *ch as i32;
+        } else if izq && !der {
+            x += *cw as i32;
+            ancho -= *cw as i32;
+        } else if der && !izq {
+            ancho -= *cw as i32;
+        }
+    }
+    // Y si las barras se comieran la pantalla, mejor una ventana pequeña que
+    // una de tamaño negativo.
+    (x, y, ancho.max(MINIMO), alto.max(MINIMO))
 }
 
 /// Where a layer surface goes and how big it is, from what it asked for.
@@ -677,6 +723,11 @@ impl Anidado {
                     // the one by the digits meant the same thing.
                     0xff0d | 0xff8d => FilterResult::Intercept(Orden::Terminal),
                     0x0020 => FilterResult::Intercept(Orden::Cajetin),
+                    // Super+Q cierra la ventana de arriba; se le PIDE a ella,
+                    // que es quien puede preguntar si se guarda algo.
+                    0x0071 | 0x0051 => FilterResult::Intercept(Orden::Cierra),
+                    // Super+arriba la maximiza, y otra vez la devuelve.
+                    0xff52 | 0xff97 => FilterResult::Intercept(Orden::Maximiza),
                     _ => FilterResult::Forward,
                 }
             },
@@ -686,11 +737,29 @@ impl Anidado {
                 self.nuestras.retain(|&c| c != code);
                 None
             }
-            // Cambiar de ventana lo hace Helios mismo: no hay nada que
-            // lanzar, asi que el binario no se entera.
+            // Lo que Helios hace el mismo: no hay nada que lanzar, asi que
+            // el binario no se entera.
             Some(Orden::Siguiente) => {
                 self.nuestras.push(code);
                 self.rota();
+                None
+            }
+            Some(Orden::Cierra) => {
+                self.nuestras.push(code);
+                if let Some(s) = self.arriba().map(|t| t.wl_surface().clone()) {
+                    self.pide_que_cierre(&s);
+                }
+                None
+            }
+            Some(Orden::Maximiza) => {
+                self.nuestras.push(code);
+                if let Some(s) = self.arriba().map(|t| t.wl_surface().clone()) {
+                    if self.esta_maximizada(&s) {
+                        self.restaura(&s);
+                    } else {
+                        self.maximiza(&s);
+                    }
+                }
                 None
             }
             Some(o) => {
@@ -811,13 +880,21 @@ impl Anidado {
 
     /// The window on top: the most recent one, or the last one raised.
     pub fn arriba(&self) -> Option<&ToplevelSurface> {
-        self.ventanas.last().map(|m| &m.surface)
+        self.ventanas
+            .iter()
+            .rev()
+            .find(|m| !m.escondida)
+            .map(|m| &m.surface)
     }
 
     /// The frame of the window on top, which is the whole picture when there
     /// is only one of them.
     pub fn cuadro(&self) -> Option<&Cuadro> {
-        self.ventanas.last().and_then(|m| m.cuadro.as_ref())
+        self.ventanas
+            .iter()
+            .rev()
+            .find(|m| !m.escondida)
+            .and_then(|m| m.cuadro.as_ref())
     }
 
     /// Where a window's corner goes.
@@ -825,6 +902,12 @@ impl Anidado {
     /// Nested, centred in Helios' window, which is what it has always done.
     /// As a session, where Helios put it.
     fn sitio_de(&self, m: &Marco, w: u32, h: u32) -> Option<(f64, f64)> {
+        if m.escondida {
+            // Minimizada: no esta en ningun sitio, asi que ni se pinta ni se
+            // pulsa. Un solo sitio que decida las dos cosas, o acabaria
+            // habiendo una ventana invisible que se traga los clics.
+            return None;
+        }
         let c = m.cuadro.as_ref()?;
         if self.escritorio {
             Some((m.x as f64, m.y as f64))
@@ -839,7 +922,10 @@ impl Anidado {
     /// at all. It wraps round rather than walking off the screen.
     pub fn siguiente_sitio(&self) -> (i32, i32) {
         let n = (self.ventanas.len() % 8) as i32;
-        (40 + n * 40, 40 + n * 40)
+        // Desde el hueco, no desde la esquina: la primera ventana no tiene
+        // por que nacer debajo de la barra de arriba.
+        let (hx, hy, _, _) = self.hueco_de_la_pantalla();
+        (hx + 20 + n * 40, hy + 20 + n * 40)
     }
 
     /// Empezar a mover o estirar una ventana.
@@ -935,6 +1021,139 @@ impl Anidado {
         true
     }
 
+    /// Maximizar: la ventana ocupa la pantalla y se apunta lo que ocupaba.
+    ///
+    /// Lo pide el cliente (su boton) o `Super+arriba`. El tamaño lo pone
+    /// EL, como siempre: Helios dice cuanto cabe y manda el estado, y la
+    /// ventana cambia cuando conteste con su cuadro.
+    pub fn maximiza(&mut self, s: &WlSurface) {
+        if !self.escritorio {
+            return;
+        }
+        let (hx, hy, w, h) = self.hueco_de_la_pantalla();
+        let Some(m) = self
+            .ventanas
+            .iter_mut()
+            .find(|m| m.surface.wl_surface() == s)
+        else {
+            return;
+        };
+        if m.antes.is_none() {
+            let tam = m
+                .cuadro
+                .as_ref()
+                .map(|c| (c.ancho as i32, c.alto as i32))
+                .unwrap_or((MINIMO, MINIMO));
+            m.antes = Some((m.x, m.y, tam.0, tam.1));
+        }
+        m.x = hx;
+        m.y = hy;
+        m.surface.with_pending_state(|st| {
+            st.size = Some((w, h).into());
+            st.states.set(xdg_toplevel::State::Maximized);
+        });
+        m.surface.send_configure();
+        self.cambio = true;
+        self.repasa_las_ventanas();
+    }
+
+    /// Lo que queda de pantalla descontando las barras.
+    pub fn hueco_de_la_pantalla(&self) -> (i32, i32, i32, i32) {
+        let capas: Vec<(Anchor, i32, u32, u32)> = self
+            .capas
+            .iter()
+            .map(|c| {
+                let st = with_states(c.surface.wl_surface(), |states| {
+                    *states
+                        .cached_state
+                        .get::<LayerSurfaceCachedState>()
+                        .current()
+                });
+                // Solo `Exclusive(n)` reserva sitio: `Neutral` dice que no
+                // le importa que la tapen, y `Ignore` que se pone encima.
+                let zona = match st.exclusive_zone {
+                    ExclusiveZone::Exclusive(n) => n as i32,
+                    _ => 0,
+                };
+                (st.anchor, zona, c.ancho, c.alto)
+            })
+            .collect();
+        hueco(&capas, self.vw, self.vh)
+    }
+
+    /// Y devolverla a donde estaba.
+    pub fn restaura(&mut self, s: &WlSurface) {
+        let Some(m) = self
+            .ventanas
+            .iter_mut()
+            .find(|m| m.surface.wl_surface() == s)
+        else {
+            return;
+        };
+        let Some((x, y, w, h)) = m.antes.take() else {
+            return;
+        };
+        m.x = x;
+        m.y = y;
+        m.surface.with_pending_state(|st| {
+            st.size = Some((w, h).into());
+            st.states.unset(xdg_toplevel::State::Maximized);
+        });
+        m.surface.send_configure();
+        self.cambio = true;
+        self.repasa_las_ventanas();
+    }
+
+    /// Si esa ventana esta maximizada ahora mismo.
+    pub fn esta_maximizada(&self, s: &WlSurface) -> bool {
+        self.ventanas
+            .iter()
+            .any(|m| m.surface.wl_surface() == s && m.antes.is_some())
+    }
+
+    /// Minimizar: se quita de la pantalla y se queda en la barra.
+    ///
+    /// **No se cierra ni se le quita el cuadro**: vuelve exactamente como
+    /// estaba, y mientras tanto sigue dibujando si quiere.
+    pub fn esconde(&mut self, s: &WlSurface) {
+        if let Some(m) = self
+            .ventanas
+            .iter_mut()
+            .find(|m| m.surface.wl_surface() == s)
+        {
+            m.escondida = true;
+        }
+        self.cambio = true;
+        // El teclado se va con ella: escribir en una ventana que no se ve es
+        // perder lo que se escribe.
+        self.da_el_foco();
+        self.repasa_las_ventanas();
+    }
+
+    /// Y traerla de vuelta, que es lo que hace su boton en la barra.
+    pub fn saca(&mut self, s: &WlSurface) {
+        if let Some(m) = self
+            .ventanas
+            .iter_mut()
+            .find(|m| m.surface.wl_surface() == s)
+        {
+            m.escondida = false;
+        }
+        self.levanta(s);
+        self.repasa_las_ventanas();
+    }
+
+    /// Pedirle a una ventana que se cierre.
+    ///
+    /// Se le pide A ELLA: es la unica que puede preguntar si se guarda lo que
+    /// haya sin guardar. Un compositor que la mata se lleva por delante lo
+    /// que estuviera escrito.
+    pub fn pide_que_cierre(&mut self, s: &WlSurface) {
+        if let Some(m) = self.ventanas.iter().find(|m| m.surface.wl_surface() == s) {
+            m.surface.send_close();
+        }
+    }
+
     /// Pasar a la siguiente ventana (Alt+Tab): la de mas abajo sube.
     ///
     /// Con dos ventanas es ir y volver, que es lo que hace todo el mundo con
@@ -993,15 +1212,33 @@ impl Anidado {
 
     /// Contarle a uno que acaba de apuntarse todas las ventanas que ya hay.
     pub fn cuenta_las_ventanas_a(&mut self, dh: &DisplayHandle, g: &ZwlrForeignToplevelManagerV1) {
-        let ultima = self.ventanas.len().saturating_sub(1);
         for n in 0..self.ventanas.len() {
             let Some(asa) = self.nueva_asa(dh, g, n) else {
                 continue;
             };
             let (t, a) = Self::nombre_de(self.ventanas[n].surface.wl_surface());
-            crate::exteriores::cuenta(&asa, &t, &a, n == ultima);
-            self.ventanas[n].dicho = (t, a, n == ultima);
+            let e = self.como_esta(n);
+            crate::exteriores::cuenta(&asa, &t, &a, e);
+            self.ventanas[n].dicho = (t, a, e);
             self.ventanas[n].asas.push(asa);
+        }
+    }
+
+    /// Como esta la ventana `n`, en lo que la barra entiende.
+    fn como_esta(&self, n: usize) -> crate::exteriores::Estados {
+        let m = &self.ventanas[n];
+        crate::exteriores::Estados {
+            // La activa es la de mas arriba QUE SE VEA: minimizar la de
+            // arriba no deja el escritorio sin ventana activa.
+            activa: !m.escondida
+                && self
+                    .ventanas
+                    .iter()
+                    .rev()
+                    .find(|v| !v.escondida)
+                    .is_some_and(|v| v.surface == m.surface),
+            maximizada: m.antes.is_some(),
+            minimizada: m.escondida,
         }
     }
 
@@ -1026,14 +1263,15 @@ impl Anidado {
         let dh = self.dh.clone();
         let gestores = self.gestores.clone();
         let (t, a) = Self::nombre_de(self.ventanas[n].surface.wl_surface());
+        let e = self.como_esta(n);
         for g in gestores.iter() {
             let Some(asa) = self.nueva_asa(&dh, g, n) else {
                 continue;
             };
-            crate::exteriores::cuenta(&asa, &t, &a, true);
+            crate::exteriores::cuenta(&asa, &t, &a, e);
             self.ventanas[n].asas.push(asa);
         }
-        self.ventanas[n].dicho = (t, a, true);
+        self.ventanas[n].dicho = (t, a, e);
     }
 
     /// Volver a contar lo que haya cambiado: el titulo, o cual esta activa.
@@ -1041,18 +1279,17 @@ impl Anidado {
     /// **Solo cuando cambia de verdad**: un `done` por cuadro es una barra
     /// redibujandose con cada parpadeo del cursor del terminal.
     pub fn repasa_las_ventanas(&mut self) {
-        let ultima = self.ventanas.len().saturating_sub(1);
         for n in 0..self.ventanas.len() {
             let (t, a) = Self::nombre_de(self.ventanas[n].surface.wl_surface());
-            let activa = n == ultima;
+            let e = self.como_esta(n);
             let d = &self.ventanas[n].dicho;
-            if d.0 == t && d.1 == a && d.2 == activa {
+            if d.0 == t && d.1 == a && d.2 == e {
                 continue;
             }
             for asa in self.ventanas[n].asas.iter() {
-                crate::exteriores::cuenta(asa, &t, &a, activa);
+                crate::exteriores::cuenta(asa, &t, &a, e);
             }
-            self.ventanas[n].dicho = (t, a, activa);
+            self.ventanas[n].dicho = (t, a, e);
         }
     }
 
@@ -1077,7 +1314,13 @@ impl Anidado {
     /// both told they are active both draw a live cursor: with one window it
     /// never came up.
     fn activa_solo_la_de_arriba(&mut self) {
-        let ultima = self.ventanas.len().saturating_sub(1);
+        // La de arriba QUE SE VEA: minimizar la primera no puede dejar el
+        // escritorio sin ninguna ventana activa.
+        let ultima = self
+            .ventanas
+            .iter()
+            .rposition(|m| !m.escondida)
+            .unwrap_or(usize::MAX);
         for (n, m) in self.ventanas.iter().enumerate() {
             m.surface.with_pending_state(|st| {
                 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
@@ -1523,9 +1766,15 @@ impl XdgShellHandler for Anidado {
             surface,
             cuadro: None,
             asas: Vec::new(),
-            dicho: (String::new(), String::new(), false),
+            dicho: (
+                String::new(),
+                String::new(),
+                crate::exteriores::Estados::default(),
+            ),
             x,
             y,
+            antes: None,
+            escondida: false,
         });
         self.cuenta_la_ultima_ventana();
         self.activa_solo_la_de_arriba();
@@ -1575,6 +1824,39 @@ impl XdgShellHandler for Anidado {
     fn popup_destroyed(&mut self, surface: PopupSurface) {
         self.popups.retain(|p| p.surface != surface);
         self.cambio = true;
+    }
+
+    /// El boton de maximizar del cliente, o su menu de ventana.
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        let s = surface.wl_surface().clone();
+        self.maximiza(&s);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        let s = surface.wl_surface().clone();
+        self.restaura(&s);
+    }
+
+    /// Minimizar: se va de la pantalla, no se cierra.
+    fn minimize_request(&mut self, surface: ToplevelSurface) {
+        let s = surface.wl_surface().clone();
+        self.esconde(&s);
+    }
+
+    /// Pantalla completa: aqui es lo mismo que maximizada, porque Helios no
+    /// pone nada alrededor de una ventana que pudiera quitarse.
+    fn fullscreen_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
+    ) {
+        let s = surface.wl_surface().clone();
+        self.maximiza(&s);
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        let s = surface.wl_surface().clone();
+        self.restaura(&s);
     }
 
     /// El cliente pide que le muevan la ventana: lo hace una barra de titulo
@@ -1690,6 +1972,10 @@ pub enum Orden {
     Cajetin,
     /// Alt+Tab: la siguiente ventana. No sale del compositor.
     Siguiente,
+    /// Super+Q: pedirle a la de arriba que se cierre.
+    Cierra,
+    /// Super+flecha arriba: maximizar, o devolverla a donde estaba.
+    Maximiza,
     /// Not an order: the release of a key Helios already kept, swallowed so
     /// that the client never sees half a keystroke.
     Soltada,

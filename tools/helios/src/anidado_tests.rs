@@ -119,7 +119,7 @@ struct Visita {
     globales: Vec<String>,
     /// Lo que la barra (quien lista las ventanas) ha oido: por asa, su
     /// titulo, su app_id y si esta activa, y si le dijeron que se cerro.
-    listadas: Vec<(String, String, bool, bool)>,
+    listadas: Vec<Listada>,
     /// Las asas, en el orden en que llegaron: `listadas[n]` es la de
     /// `asas[n]`.
     asas: Vec<ZwlrForeignToplevelHandleV1>,
@@ -466,6 +466,10 @@ impl Banco {
     }
 }
 
+/// Lo que la barra de prueba sabe de una ventana: titulo, app_id, si esta
+/// activa, si le dijeron que se cerro, y si esta maximizada o minimizada.
+type Listada = (String, String, bool, bool, (bool, bool));
+
 /// La mitad cliente de wlr-foreign-toplevel, que es lo que hace `lunarbar`.
 impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Visita {
     fn event(
@@ -479,7 +483,7 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Visita {
         let _ = qh;
         if let c_gestor::Event::Toplevel { toplevel } = ev {
             st.listadas
-                .push((String::new(), String::new(), false, false));
+                .push((String::new(), String::new(), false, false, (false, false)));
             st.asas.push(toplevel);
         }
     }
@@ -508,12 +512,16 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Visita {
             c_asa::Event::Title { title } => e.0 = title,
             c_asa::Event::AppId { app_id } => e.1 = app_id,
             c_asa::Event::State { state } => {
-                // 2 es `activated` en el protocolo.
-                e.2 = state
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .any(|c| u32::from_ne_bytes(*c) == 2)
+                // En el protocolo: 0 maximizada, 1 minimizada, 2 activa.
+                let tiene = |v: u32| {
+                    state
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|c| u32::from_ne_bytes(*c) == v)
+                };
+                e.2 = tiene(2);
+                e.4 = (tiene(0), tiene(1));
             }
             c_asa::Event::Closed => e.3 = true,
             _ => {}
@@ -1474,7 +1482,7 @@ fn las_ventanas_se_le_cuentan_a_quien_las_lista() {
     b.bombea();
 
     assert_eq!(b.visita.listadas.len(), 1, "no llego la ventana");
-    let (t, a, activa, cerrada) = b.visita.listadas[0].clone();
+    let (t, a, activa, cerrada, _) = b.visita.listadas[0].clone();
     assert_eq!(t, "un terminal", "sin titulo no hay boton que dibujar");
     assert_eq!(a, "foot");
     assert!(activa, "la unica ventana es la activa");
@@ -1653,4 +1661,175 @@ fn alt_tab_cambia_de_ventana() {
     }
     b.servidor.rota();
     assert_eq!(b.servidor.ventanas.len(), 1);
+}
+
+/// Maximizar y volver: la ventana tiene que ir a la pantalla entera y
+/// regresar a donde estaba, que es lo que significa restaurar.
+#[test]
+fn maximizar_y_restaurar_devuelve_la_ventana_a_su_sitio() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+    ventana_de_color(&mut b, [1, 2, 3, 0xff], 120, 90);
+    let sup = b
+        .servidor
+        .ventanas
+        .last()
+        .unwrap()
+        .surface
+        .wl_surface()
+        .clone();
+    let (x0, y0) = {
+        let m = b.servidor.ventanas.last().unwrap();
+        (m.x, m.y)
+    };
+    assert!(!b.servidor.esta_maximizada(&sup));
+
+    b.servidor.maximiza(&sup);
+    b.bombea();
+    let m = b.servidor.ventanas.last().unwrap();
+    assert_eq!((m.x, m.y), (0, 0), "maximizada va a la esquina");
+    assert!(b.servidor.esta_maximizada(&sup));
+    assert_eq!(
+        b.visita.dicho,
+        Some((800, 600)),
+        "no se le dijo que ocupa la pantalla"
+    );
+
+    // Maximizar dos veces no puede perder lo que ocupaba antes.
+    b.servidor.maximiza(&sup);
+    b.servidor.restaura(&sup);
+    b.bombea();
+    let m = b.servidor.ventanas.last().unwrap();
+    assert_eq!((m.x, m.y), (x0, y0), "no volvio a su sitio");
+    assert_eq!(b.visita.dicho, Some((120, 90)), "no volvio a su tamaño");
+    assert!(!b.servidor.esta_maximizada(&sup));
+}
+
+/// Minimizar saca la ventana de la pantalla sin cerrarla, y su botón en la
+/// barra la trae de vuelta tal cual estaba.
+#[test]
+fn minimizar_la_quita_de_la_pantalla_y_la_barra_la_devuelve() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+    let roja = [0x11, 0x22, 0x33, 0xff];
+    let verde = [0x44, 0x55, 0x66, 0xff];
+    ventana_de_color(&mut b, roja, 4, 4);
+    ventana_de_color(&mut b, verde, 4, 4);
+    let verde_sup = b
+        .servidor
+        .ventanas
+        .last()
+        .unwrap()
+        .surface
+        .wl_surface()
+        .clone();
+
+    b.servidor.esconde(&verde_sup);
+    // Sigue viva, pero ni se ve ni es la activa.
+    assert_eq!(b.servidor.ventanas.len(), 2, "minimizar no cierra");
+    assert_eq!(
+        b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec()),
+        Some(roja.to_vec()),
+        "la minimizada sigue tapando"
+    );
+    let (w, h) = (200u32, 200u32);
+    let mut lienzo = vec![0u8; (w * h * 4) as usize];
+    b.servidor.compon(&mut lienzo, w, h);
+    assert!(
+        !lienzo.as_chunks::<4>().0.contains(&verde),
+        "la ventana minimizada se sigue pintando"
+    );
+
+    // Y vuelve entera, encima y con el teclado.
+    b.servidor.saca(&verde_sup);
+    assert_eq!(
+        b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec()),
+        Some(verde.to_vec()),
+        "no volvio arriba"
+    );
+}
+
+/// Y la barra se entera de como esta cada ventana, que es lo que dibuja en su
+/// boton; y sus botones de maximizar y minimizar hacen lo que dicen.
+#[test]
+fn la_barra_ve_y_cambia_el_estado_de_una_ventana() {
+    let mut b = Banco::nuevo();
+    let dh = b.display.handle();
+    b.servidor.abre_la_lista_de_ventanas(&dh);
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+    b.visita.listadas.clear();
+    b.visita.asas.clear();
+    ventana_de_color(&mut b, [1, 2, 3, 0xff], 50, 40);
+    assert_eq!(b.visita.listadas.len(), 1, "no llego la ventana");
+    assert_eq!(b.visita.listadas[0].4, (false, false), "ni max ni min");
+
+    // Lo que hace el boton de maximizar de la barra.
+    let asa = b.visita.asas[0].clone();
+    asa.set_maximized();
+    b.bombea();
+    assert_eq!(
+        b.visita.listadas[0].4,
+        (true, false),
+        "no se dijo que quedo maximizada"
+    );
+    assert_eq!(b.servidor.ventanas[0].x, 0);
+
+    asa.unset_maximized();
+    b.bombea();
+    assert_eq!(b.visita.listadas[0].4, (false, false), "no se restauro");
+
+    // Y el de minimizar, con su vuelta.
+    asa.set_minimized();
+    b.bombea();
+    assert_eq!(
+        b.visita.listadas[0].4,
+        (false, true),
+        "no se dijo que quedo minimizada"
+    );
+    assert!(b.servidor.ventanas[0].escondida);
+    assert!(
+        !b.visita.listadas[0].2,
+        "una ventana que no se ve no es la activa"
+    );
+
+    let asiento = b.visita.asiento.clone().expect("sin asiento");
+    asa.activate(&asiento);
+    b.bombea();
+    assert!(!b.servidor.ventanas[0].escondida, "el boton no la devolvio");
+    assert_eq!(b.visita.listadas[0].4, (false, false));
+}
+
+/// Una ventana maximizada no puede taparse con las barras: lunarbar pone una
+/// arriba y otra abajo con zona exclusiva, y sin esto el terminal pierde sus
+/// dos primeras lineas y su barra de estado debajo de las de Eclipse.
+#[test]
+fn el_hueco_de_la_pantalla_respeta_las_barras() {
+    use super::hueco;
+    let arriba = (Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, 34, 800, 34);
+    let abajo = (Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT, 34, 800, 34);
+    assert_eq!(hueco(&[arriba, abajo], 800, 600), (0, 34, 800, 532));
+
+    // Una capa SIN zona exclusiva no le quita sitio a nadie: un fondo de
+    // pantalla o un aviso flotante no son una barra.
+    let fondo = (Anchor::TOP | Anchor::BOTTOM, 0, 800, 600);
+    assert_eq!(hueco(&[fondo], 800, 600), (0, 0, 800, 600));
+
+    // Una barra lateral quita ancho, no alto.
+    let lado = (Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM, 48, 48, 600);
+    assert_eq!(hueco(&[lado], 800, 600), (48, 0, 752, 600));
+
+    // Y unas barras imposibles dejan una ventana pequeña, nunca una de
+    // tamaño negativo.
+    let gorda = (Anchor::TOP | Anchor::LEFT | Anchor::RIGHT, 900, 800, 900);
+    let (_, _, _, alto) = hueco(&[gorda], 800, 600);
+    assert!(alto >= MINIMO, "{alto} no es un alto que se pueda usar");
 }

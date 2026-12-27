@@ -8,10 +8,11 @@
 //! smithay **no** lo trae (sólo el `ext-foreign-toplevel-list-v1`, que es
 //! otro y sólo enumera), así que aquí está escrito a mano sobre los bindings
 //! de `wayland-protocols-wlr`. De lo que el protocolo ofrece, Helios sirve lo
-//! que SABE hacer: decir qué ventanas hay, cómo se llaman, cuál está activa,
-//! activar una y cerrarla. Minimizar, maximizar y pantalla completa se
-//! aceptan y no hacen nada, porque Helios no tiene todavía esos estados y
-//! **contestar que sí a algo que no se hace es peor que no ofrecerlo**: la
+//! que SABE hacer: decir qué ventanas hay, cómo se llaman, cómo están,
+//! activarlas, maximizarlas, minimizarlas y cerrarlas. Pantalla completa y
+//! `set_rectangle` (dónde está el botón, para animar el minimizado) se
+//! aceptan y no hacen nada, porque Helios ni tiene ese estado ni anima nada,
+//! y **contestar que sí a algo que no se hace es peor que no ofrecerlo**: la
 //! barra dibujaría una ventana minimizada que sigue en pantalla.
 
 use crate::anidado::Anidado;
@@ -85,8 +86,13 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Anidado {
             return;
         };
         match peticion {
-            // Lo que la barra hace al pulsar un botón: traer esa ventana.
-            asa::Request::Activate { .. } => estado.levanta(&sup),
+            // Lo que la barra hace al pulsar un botón: traer esa ventana, y
+            // sacarla si estaba minimizada, que es de donde vuelve.
+            asa::Request::Activate { .. } => estado.saca(&sup),
+            asa::Request::SetMaximized => estado.maximiza(&sup),
+            asa::Request::UnsetMaximized => estado.restaura(&sup),
+            asa::Request::SetMinimized => estado.esconde(&sup),
+            asa::Request::UnsetMinimized => estado.saca(&sup),
             // Cerrar de verdad se la pide AL CLIENTE, que es quien puede
             // preguntar si se guarda lo que haya sin guardar.
             asa::Request::Close => {
@@ -99,7 +105,8 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Anidado {
                 }
             }
             asa::Request::Destroy => estado.quita_el_asa(asa),
-            // Lo demás se acepta y no se hace: ver la cabecera.
+            // Pantalla completa y `set_rectangle` se aceptan y no se hacen:
+            // ver la cabecera.
             _ => {}
         }
     }
@@ -109,18 +116,33 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Anidado {
     }
 }
 
+/// Como esta una ventana, que es lo que la barra dibuja en su boton.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Estados {
+    pub activa: bool,
+    pub maximizada: bool,
+    pub minimizada: bool,
+}
+
 /// Lo que se le cuenta de una ventana, y el orden importa: los datos, y
 /// `done` al final.
 ///
 /// **Sin `done` no se ha dicho nada**: el protocolo junta todo lo que llega
 /// hasta ese evento en un solo cambio, así que una barra que no lo recibe no
 /// dibuja el botón por mucho título que se le haya mandado.
-pub fn cuenta(asa: &ZwlrForeignToplevelHandleV1, titulo: &str, app: &str, activa: bool) {
+pub fn cuenta(asa: &ZwlrForeignToplevelHandleV1, titulo: &str, app: &str, e: Estados) {
     asa.title(titulo.to_string());
     asa.app_id(app.to_string());
     let mut estados = Vec::new();
-    if activa {
-        estados.extend_from_slice(&(asa::State::Activated as u32).to_ne_bytes());
+    let mut mete = |v: asa::State| estados.extend_from_slice(&(v as u32).to_ne_bytes());
+    if e.activa {
+        mete(asa::State::Activated);
+    }
+    if e.maximizada {
+        mete(asa::State::Maximized);
+    }
+    if e.minimizada {
+        mete(asa::State::Minimized);
     }
     asa.state(estados);
     asa.done();
