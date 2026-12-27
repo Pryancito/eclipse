@@ -312,8 +312,17 @@ impl BiosParameterBlock {
         }
 
         let bits_per_fat_entry = fat_type.bits_per_fat_entry();
-        let total_fat_entries = self.sectors_per_fat() * u32::from(self.bytes_per_sector) * 8 / bits_per_fat_entry;
-        let usable_fat_entries = total_fat_entries - RESERVED_FAT_ENTRIES;
+        // In 64 bits: the number of bits one FAT holds overflows a `u32`
+        // as soon as the FAT passes 512 MiB, which is a FAT32 of about
+        // 134 million clusters -- well inside the 0x0FFF_FFFF the check
+        // above allows. In 32 bits this multiplication panicked in a
+        // debug build and wrapped in a release one, turning the warning
+        // below into "FAT is too small" on the largest volumes there are.
+        let fat_bits = self.bytes_from_sectors(self.sectors_per_fat()) * u64::from(BITS_PER_BYTE);
+        let total_fat_entries = u32::try_from(fat_bits / u64::from(bits_per_fat_entry)).unwrap_or(u32::MAX);
+        // And a FAT too small to hold even its two reserved entries
+        // allows nothing, rather than wrapping round to four billion.
+        let usable_fat_entries = total_fat_entries.saturating_sub(RESERVED_FAT_ENTRIES);
         if usable_fat_entries < total_clusters {
             warn!(
                 "FAT is too small (allows allocation of {} clusters) compared to the total number of clusters ({})",
@@ -412,19 +421,30 @@ impl BiosParameterBlock {
     }
 
     pub(crate) fn sectors_per_all_fats(&self) -> u32 {
-        u32::from(self.fats) * self.sectors_per_fat()
+        // Saturating: these come straight off the disk, and `fats` times
+        // `sectors_per_fat_32` overflows a `u32` long before either field
+        // runs out of range. A boot sector that overflows it is refused
+        // by `validate_total_sectors`, which cannot run until this has
+        // answered something.
+        u32::from(self.fats).saturating_mul(self.sectors_per_fat())
     }
 
     pub(crate) fn first_data_sector(&self) -> u32 {
         let root_dir_sectors = self.root_dir_sectors();
         let fat_sectors = self.sectors_per_all_fats();
-        self.reserved_sectors() + fat_sectors + root_dir_sectors
+        self.reserved_sectors()
+            .saturating_add(fat_sectors)
+            .saturating_add(root_dir_sectors)
     }
 
     pub(crate) fn total_clusters(&self) -> u32 {
         let total_sectors = self.total_sectors();
         let first_data_sector = self.first_data_sector();
-        let data_sectors = total_sectors - first_data_sector;
+        // Saturating for the same reason: a volume whose data region
+        // starts past its last sector has no clusters, and saying so is
+        // what lets `validate_total_sectors` refuse it instead of
+        // panicking here first.
+        let data_sectors = total_sectors.saturating_sub(first_data_sector);
         data_sectors / u32::from(self.sectors_per_cluster)
     }
 
@@ -998,12 +1018,374 @@ mod tests {
         assert!(matches!(boot.validate::<()>(true), Err(Error::CorruptedFileSystem)));
     }
 
+    /// A FAT16 boot sector as `mkfs.vfat -F 16` writes one: a 16 bit FAT
+    /// (`sectors_per_fat_16` non-zero), a root directory region of
+    /// `root_entries` entries and one reserved sector. Every other test in
+    /// this file builds a FAT32, where `root_entries` is zero, so the whole
+    /// root directory region -- `root_dir_sectors` and the term it
+    /// contributes to `first_data_sector` -- had nothing measuring it.
+    fn mkfs_vfat_f16(total_sectors: u32, root_entries: u16, sectors_per_fat_16: u16) -> BootSector {
+        let mut boot = BootSector {
+            bootjmp: [0xEB, 0x3C, 0x90],
+            oem_name: *b"mkfs.fat",
+            boot_sig: [0x55, 0xAA],
+            ..BootSector::default()
+        };
+        boot.bpb = BiosParameterBlock {
+            bytes_per_sector: 512,
+            sectors_per_cluster: 1,
+            // "fat12 and fat16 code exists that presume this value is 1"
+            reserved_sectors: 1,
+            fats: 2,
+            root_entries,
+            sectors_per_fat_16,
+            media: 0xF8,
+            total_sectors_16: u16::try_from(total_sectors).unwrap_or(0),
+            total_sectors_32: if total_sectors > u32::from(u16::MAX) {
+                total_sectors
+            } else {
+                0
+            },
+            sectors_per_fat_32: 0,
+            fs_version: 0,
+            ..BiosParameterBlock::default()
+        };
+        boot
+    }
+
+    /// `bytes_per_sector` is accepted in `[512, 4096]`, and the test has to
+    /// attack each end on its own: 256 and 8192 are both powers of two, so
+    /// the power-of-two guard lets them through and only this range has
+    /// anything to say about them. With one end dropped, a sector size of
+    /// 8192 -- or of 256, which is what a 2048-byte-sector volume read as
+    /// 512 becomes -- walks straight into the cluster arithmetic.
+    #[test]
+    fn el_rango_de_bytes_por_sector_tiene_dos_extremos() {
+        init();
+
+        let mut bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        for accepted in [512_u16, 1024, 2048, 4096] {
+            bpb.bytes_per_sector = accepted;
+            bpb.validate_bytes_per_sector::<()>()
+                .unwrap_or_else(|_| panic!("{accepted} bytes por sector esta dentro del rango"));
+        }
+        for refused in [256_u16, 8192, 16384] {
+            assert!(refused.is_power_of_two(), "{refused} pasa la guarda de potencia de dos");
+            bpb.bytes_per_sector = refused;
+            assert!(
+                matches!(bpb.validate_bytes_per_sector::<()>(), Err(Error::CorruptedFileSystem)),
+                "{refused} bytes por sector esta fuera del rango"
+            );
+        }
+    }
+
+    /// On FAT32 the backup boot sector and the `FSInfo` sector have to be
+    /// inside the reserved region, and that region is `sector <
+    /// reserved_sectors`: sector `reserved_sectors` itself is already the
+    /// first FAT. With `>` in place of `>=` the backup boot sector lands on
+    /// top of the FAT, and nothing here noticed, because `mkfs.vfat` puts
+    /// them at 6 and 1 of 32.
+    #[test]
+    fn el_respaldo_y_el_fsinfo_van_dentro_de_la_region_reservada() {
+        init();
+
+        let mut bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        assert_eq!(bpb.reserved_sectors, 32, "como lo escribe dosfstools");
+        assert!(bpb.is_fat32());
+
+        // Sector 31 is the last one inside a region of 32.
+        bpb.backup_boot_sector = 31;
+        bpb.validate_reserved_sectors::<()>()
+            .expect("el sector 31 de 32 reservados esta dentro");
+        bpb.backup_boot_sector = 32;
+        assert!(
+            matches!(bpb.validate_reserved_sectors::<()>(), Err(Error::CorruptedFileSystem)),
+            "el sector 32 de 32 reservados ya es la primera FAT"
+        );
+
+        let mut bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        bpb.fs_info_sector = 31;
+        bpb.validate_reserved_sectors::<()>()
+            .expect("el FSInfo en el sector 31 de 32 reservados esta dentro");
+        bpb.fs_info_sector = 32;
+        assert!(
+            matches!(bpb.validate_reserved_sectors::<()>(), Err(Error::CorruptedFileSystem)),
+            "el FSInfo en el sector 32 de 32 reservados ya es la primera FAT"
+        );
+    }
+
+    /// Zero FATs is a broken boot sector and one FAT is not. The test says
+    /// both halves, because only the count of zero is refused here:
+    /// refusing one breaks every volume made with `mkfs.vfat -f 1`, and
+    /// accepting zero makes `sectors_per_all_fats` zero and puts the data
+    /// region on top of the reserved one.
+    #[test]
+    fn cero_fats_no_es_un_volumen_y_una_sola_si_lo_es() {
+        init();
+
+        let mut bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        bpb.fats = 0;
+        assert!(
+            matches!(bpb.validate_fats::<()>(), Err(Error::CorruptedFileSystem)),
+            "un volumen sin ninguna FAT esta roto"
+        );
+        for accepted in [1_u8, 2, 4] {
+            bpb.fats = accepted;
+            bpb.validate_fats::<()>()
+                .unwrap_or_else(|_| panic!("{accepted} FATs es un volumen valido"));
+        }
+    }
+
+    /// The data region begins at `first_data_sector`, so a volume whose
+    /// sector count stops exactly there holds no cluster at all: the bound
+    /// is `<=`, and with `<` that volume walks on into `total_clusters`
+    /// with zero clusters to allocate from.
+    #[test]
+    fn un_volumen_que_acaba_donde_empiezan_los_datos_se_rechaza() {
+        init();
+
+        let mut bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        let first_data_sector = bpb.first_data_sector();
+        assert_eq!(first_data_sector, 800, "32 reservados y dos FAT de 384");
+        bpb.total_sectors_16 = 0;
+
+        bpb.total_sectors_32 = first_data_sector;
+        assert_eq!(bpb.total_sectors(), first_data_sector);
+        assert!(
+            matches!(bpb.validate_total_sectors::<()>(), Err(Error::CorruptedFileSystem)),
+            "un volumen de {first_data_sector} sectores no tiene ni un cluster"
+        );
+
+        bpb.total_sectors_32 = first_data_sector + 1;
+        bpb.validate_total_sectors::<()>()
+            .expect("un sector mas ya es un sector de datos");
+    }
+
+    /// What Linux refuses, and the only thing it refuses about the cluster
+    /// count, is a 16 bit FAT with more clusters than 16 bits name, and
+    /// that bound is `>= 65525`: 65525 clusters is already a FAT32 volume's
+    /// count and a 16 bit FAT cannot address it, while 65524 is the largest
+    /// a FAT16 holds. The existing test comes in with a million clusters,
+    /// so it says nothing about which side of 65525 the cut falls on.
+    #[test]
+    fn el_tope_de_una_fat_de_16_bits_cae_justo_en_65525() {
+        init();
+
+        // 1 reserved + 2 FATs of 256 + 32 sectors of root directory.
+        let first_data_sector = 1 + 2 * 256 + 32;
+        for (clusters, refused) in [(65_524_u32, false), (65_525, true), (65_526, true)] {
+            let boot = mkfs_vfat_f16(clusters + first_data_sector, 512, 256);
+            let bpb = &boot.bpb;
+            assert!(!bpb.is_fat32());
+            assert_eq!(bpb.first_data_sector(), first_data_sector);
+            assert_eq!(bpb.total_clusters(), clusters);
+            assert_eq!(
+                matches!(bpb.validate_total_clusters::<()>(), Err(Error::CorruptedFileSystem)),
+                refused,
+                "{clusters} clusters en una FAT de 16 bits"
+            );
+        }
+    }
+
+    /// And the other end of the same count: a FAT32 holds up to
+    /// `0x0FFF_FFFF` clusters, which is the largest accepted and not the
+    /// first refused. 28 bits is what a FAT32 entry has, the top four being
+    /// reserved, so an off-by-one here cuts the last cluster off the
+    /// largest volume there is.
+    #[test]
+    fn el_tope_de_una_fat32_es_el_propio_0x0fffffff() {
+        const SECTORS_PER_FAT: u32 = 2_097_152;
+        const FIRST_DATA_SECTOR: u32 = 32 + SECTORS_PER_FAT;
+
+        init();
+        for (clusters, refused) in [(0x0FFF_FFFE_u32, false), (0x0FFF_FFFF, false), (0x1000_0000, true)] {
+            let mut bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+            bpb.fats = 1;
+            bpb.sectors_per_fat_32 = SECTORS_PER_FAT;
+            bpb.total_sectors_16 = 0;
+            bpb.total_sectors_32 = clusters + FIRST_DATA_SECTOR;
+            assert_eq!(bpb.first_data_sector(), FIRST_DATA_SECTOR);
+            assert_eq!(bpb.total_clusters(), clusters);
+            assert_eq!(bpb.fat_type(), FatType::Fat32);
+            assert_eq!(
+                matches!(bpb.validate_total_clusters::<()>(), Err(Error::CorruptedFileSystem)),
+                refused,
+                "{clusters} clusters en una FAT32"
+            );
+        }
+    }
+
+    /// The root directory region is measured in whole sectors, so its size
+    /// rounds **up**: 500 entries of 32 bytes are 16000 bytes, which is
+    /// 31.25 sectors of 512 and therefore 32. Losing that rounding loses
+    /// the last sector of the root directory and shifts
+    /// `first_data_sector`, and with it every cluster of the volume, by
+    /// one. The numbers are written out, not derived from the fields.
+    #[test]
+    fn la_region_del_directorio_raiz_se_redondea_hacia_arriba() {
+        init();
+
+        // 500 * 32 = 16000 bytes = 31.25 sectors of 512.
+        let bpb = mkfs_vfat_f16(65_536, 500, 256).bpb;
+        assert_eq!(bpb.root_dir_sectors(), 32, "16000 bytes son 32 sectores, no 31");
+        // 1 reserved + 2 FATs of 256 + those 32.
+        assert_eq!(bpb.first_data_sector(), 545);
+
+        // And one that does fill its sectors exactly, so the rounding is
+        // measured on both sides of its boundary.
+        let bpb = mkfs_vfat_f16(65_536, 512, 256).bpb;
+        assert_eq!(bpb.root_dir_sectors(), 32, "16384 bytes son 32 sectores justos");
+        assert_eq!(bpb.first_data_sector(), 545);
+
+        // A FAT32 has no root directory region at all.
+        let bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        assert_eq!(bpb.root_entries, 0);
+        assert_eq!(bpb.root_dir_sectors(), 0);
+    }
+
+    /// `clusters_from_bytes` answers how many clusters a size needs, so it
+    /// rounds **up** too: one byte needs one cluster. It is what sizes
+    /// every file allocation, and rounding down hands back a chain one
+    /// cluster short of what was asked for.
+    #[test]
+    fn el_numero_de_clusters_de_un_tamano_se_redondea_hacia_arriba() {
+        init();
+
+        let bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        assert_eq!(bpb.cluster_size(), 512, "un sector de 512 por cluster");
+        assert_eq!(bpb.clusters_from_bytes(0), 0);
+        assert_eq!(bpb.clusters_from_bytes(1), 1);
+        assert_eq!(bpb.clusters_from_bytes(511), 1);
+        assert_eq!(bpb.clusters_from_bytes(512), 1);
+        assert_eq!(bpb.clusters_from_bytes(513), 2);
+        assert_eq!(bpb.clusters_from_bytes(1024), 2);
+    }
+
+    /// Which FAT the volume is really using: mirroring is off when bit 7 of
+    /// `extended_flags` is set, and only then do the low four bits name the
+    /// active FAT. Reading the wrong bit sends every FAT write to the
+    /// wrong copy, which is the kind of damage that only shows up on the
+    /// next mount.
+    #[test]
+    fn la_fat_activa_sale_del_bit_7_y_de_los_cuatro_de_abajo() {
+        init();
+
+        let mut bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        for (flags, mirroring, active) in [
+            (0x0000_u16, true, 0_u16),
+            (0x0003, true, 0),
+            (0x0040, true, 0),
+            (0x0080, false, 0),
+            (0x0083, false, 3),
+            (0x008F, false, 15),
+            (0x00C3, false, 3),
+        ] {
+            bpb.extended_flags = flags;
+            assert_eq!(bpb.mirroring_enabled(), mirroring, "flags {flags:#06x}");
+            assert_eq!(bpb.active_fat(), active, "flags {flags:#06x}");
+        }
+    }
+
+    /// A boot sector read off a disk can say anything, and `fats` times
+    /// `sectors_per_fat_32` is two fields of the disk multiplied
+    /// together: at `0xFFFF_FFF0` sectors to the FAT the sum that gives
+    /// `first_data_sector` leaves a `u32` behind. It used to panic there
+    /// in a debug build -- before any check had a chance to refuse the
+    /// volume -- and in a release build it wrapped round to a small
+    /// number, so the boot sector passed validation and every read
+    /// afterwards went to the wrong sector. Now it saturates and the
+    /// volume is refused, which is the answer.
+    #[test]
+    fn un_sector_de_arranque_con_una_fat_imposible_se_rechaza_sin_desbordar() {
+        init();
+
+        let mut bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        bpb.fats = 2;
+        bpb.sectors_per_fat_32 = 0xFFFF_FFF0;
+        bpb.total_sectors_16 = 0;
+        // Strictly fewer sectors than the data region starts at, so the
+        // subtraction in `total_clusters` goes the wrong way too.
+        bpb.total_sectors_32 = 0xFFFF_FF00;
+
+        assert_eq!(bpb.sectors_per_all_fats(), u32::MAX, "dos FAT de 0xFFFF_FFF0 no caben");
+        assert_eq!(bpb.first_data_sector(), u32::MAX);
+        assert!(bpb.first_data_sector() > bpb.total_sectors());
+        assert_eq!(bpb.total_clusters(), 0, "no queda un solo sector de datos");
+        assert!(
+            matches!(bpb.validate_total_sectors::<()>(), Err(Error::CorruptedFileSystem)),
+            "un volumen cuyos datos empiezan despues de su ultimo sector esta roto"
+        );
+        assert!(matches!(bpb.validate::<()>(), Err(Error::CorruptedFileSystem)));
+    }
+
+    /// And the FAT that is merely very large rather than impossible: one
+    /// of 512 MiB has 134217728 entries of 32 bits, and the count of its
+    /// *bits* -- 4294967296 -- is the first number that does not fit in a
+    /// `u32`. Counted in 32 bits this panicked in a debug build and
+    /// wrapped to zero in a release one, which turned the warning into
+    /// "this FAT allows zero clusters" on the largest FAT32 volumes
+    /// there are.
+    #[test]
+    fn una_fat_de_512_mib_se_cuenta_en_64_bits() {
+        const SECTORS_PER_FAT: u32 = 512 * 1024 * 1024 / 512;
+
+        init();
+        let mut bpb = mkfs_vfat_f32(24 * 1024 * 1024 / 512).bpb;
+        bpb.fats = 1;
+        bpb.sectors_per_fat_32 = SECTORS_PER_FAT;
+        bpb.total_sectors_16 = 0;
+        // One cluster of data past the end of the FAT.
+        bpb.total_sectors_32 = 32 + SECTORS_PER_FAT + 1;
+
+        assert_eq!(
+            u64::from(SECTORS_PER_FAT) * 512 * 8,
+            4_294_967_296,
+            "un bit mas de lo que cabe"
+        );
+        assert_eq!(bpb.total_clusters(), 1);
+        bpb.validate_total_clusters::<()>()
+            .expect("una FAT de 512 MiB es grande, no invalida");
+    }
+
+    /// The `0x55 0xAA` signature is checked only in strict mode: that is
+    /// what the flag is for, and a volume without it still opens when the
+    /// caller asked not to be strict. Both halves have to be said, because
+    /// the guard reads the flag and the signature in one line.
+    #[test]
+    fn la_firma_del_sector_de_arranque_solo_se_exige_en_estricto() {
+        init();
+
+        let mut boot = mkfs_vfat_f32(24 * 1024 * 1024 / 512);
+        boot.validate::<()>(true).expect("con firma y en estricto");
+
+        boot.boot_sig = [0x00, 0x00];
+        assert!(
+            matches!(boot.validate::<()>(true), Err(Error::CorruptedFileSystem)),
+            "sin firma y en estricto se rechaza"
+        );
+        boot.validate::<()>(false).expect("sin firma y sin estricto se acepta");
+    }
+
     #[test]
     fn test_estimate_fat_type() {
         assert_eq!(estimate_fat_type(4 * MB_64), FatType::Fat12);
         assert_eq!(estimate_fat_type(5 * MB_64), FatType::Fat16);
         assert_eq!(estimate_fat_type(511 * MB_64), FatType::Fat16);
         assert_eq!(estimate_fat_type(512 * MB_64), FatType::Fat32);
+    }
+
+    /// The two cuts of `estimate_fat_type`, on the byte: 4200 KiB and
+    /// 512 MiB are the first size of the *next* type, not the last of the
+    /// one before. The sizes above are megabytes apart from either cut and
+    /// say nothing about which side it falls on, and this is what picks
+    /// the cluster size of every volume formatted without an explicit FAT
+    /// type. The numbers are written out.
+    #[test]
+    fn los_dos_cortes_de_estimate_fat_type_van_al_byte() {
+        assert_eq!(estimate_fat_type(4_300_799), FatType::Fat12, "4200 KiB menos un byte");
+        assert_eq!(estimate_fat_type(4_300_800), FatType::Fat16, "4200 KiB justos");
+        assert_eq!(estimate_fat_type(536_870_911), FatType::Fat16, "512 MiB menos un byte");
+        assert_eq!(estimate_fat_type(536_870_912), FatType::Fat32, "512 MiB justos");
     }
 
     #[test]

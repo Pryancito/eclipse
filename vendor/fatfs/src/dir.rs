@@ -1277,6 +1277,253 @@ impl ShortNameGenerator {
 mod tests {
     use super::*;
 
+    /// One entry of a long name, as it would come off the disk.
+    fn lfn_entry(order: u8, chksum: u8, units: &[u16; LFN_PART_LEN]) -> DirLfnEntryData {
+        let mut entry = DirLfnEntryData::new(order, chksum);
+        entry.copy_name_from_slice(units);
+        entry
+    }
+
+    /// A long name is put together from a **run** of entries that the
+    /// disk holds in reverse: the one flagged last comes first and says
+    /// how many there are, and the rest count down to 1. Nothing
+    /// measured that reassembly, which is what turns the entries of a
+    /// directory back into the name a program asked for.
+    #[test]
+    fn un_nombre_largo_se_rearma_de_sus_entradas_al_reves() {
+        // Twenty-six units over two entries: "ABCDEFGHIJKLM" then
+        // "NOPQRSTUVWXYZ", padded as the specification pads them.
+        let first: [u16; LFN_PART_LEN] = core::array::from_fn(|i| 0x0041 + i as u16);
+        let second: [u16; LFN_PART_LEN] = core::array::from_fn(|i| 0x004E + i as u16);
+
+        // 0xA4 is the checksum of the short name the run belongs to; the
+        // entries carry it and it is checked against the name itself.
+        let mut builder = LongNameBuilder::new();
+        // The entry flagged last is the one that comes first on the disk.
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG | 2, 0xA4, &second));
+        builder.process(&lfn_entry(1, 0xA4, &first));
+        builder.validate_chksum(b"ABCDEFGHIJK");
+        let buf = builder.into_buf();
+        let expected: Vec<u16> = first.iter().chain(second.iter()).copied().collect();
+        assert_eq!(buf.as_ucs2_units(), &expected[..], "las dos partes, en orden");
+
+        // And a run whose checksum does not match the short name it sits
+        // next to belongs to another file: it is thrown away.
+        let mut builder = LongNameBuilder::new();
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG | 2, 0xA4, &second));
+        builder.process(&lfn_entry(1, 0xA4, &first));
+        builder.validate_chksum(b"ABCDEFGHIJX");
+        assert_eq!(builder.into_buf().len(), 0, "la suma no es la de ese nombre corto");
+
+        // The padding at the end of the last part is cut off, and only
+        // there: a 0xFFFF or a 0 in the middle of a name stays.
+        let mut tail = second;
+        tail[3..].fill(0xFFFF);
+        let mut builder = LongNameBuilder::new();
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG | 2, 0xA4, &tail));
+        builder.process(&lfn_entry(1, 0xA4, &first));
+        let buf = builder.into_buf();
+        assert_eq!(buf.len(), 16, "trece de la primera parte y tres de la segunda");
+
+        // The padding is written as 0xFFFF after a NUL terminator, and
+        // some implementations write only NULs: both are padding and both
+        // are cut, or a name comes back with trailing nothings in it.
+        let mut zero_tail = second;
+        zero_tail[3..].fill(0);
+        let mut builder = LongNameBuilder::new();
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG | 2, 0xA4, &zero_tail));
+        builder.process(&lfn_entry(1, 0xA4, &first));
+        assert_eq!(builder.into_buf().len(), 16, "el relleno de ceros tambien se corta");
+    }
+
+    /// A run of entries whose checksums disagree, or whose numbers do not
+    /// count down by one, is a corrupt run and the whole name is thrown
+    /// away: those two fields are the only thing tying the entries of one
+    /// name together, so without them a name could be assembled out of
+    /// the entries of two different files.
+    #[test]
+    fn una_tirada_de_entradas_que_no_cuadra_se_tira_entera() {
+        let part: [u16; LFN_PART_LEN] = core::array::from_fn(|i| 0x0041 + i as u16);
+
+        // A checksum that does not match the first entry's.
+        let mut builder = LongNameBuilder::new();
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG | 2, 0x5A, &part));
+        builder.process(&lfn_entry(1, 0x5B, &part));
+        assert_eq!(builder.into_buf().len(), 0, "sumas distintas, nombre tirado");
+
+        // A number that skips one.
+        let mut builder = LongNameBuilder::new();
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG | 3, 0x5A, &part));
+        builder.process(&lfn_entry(1, 0x5A, &part));
+        assert_eq!(builder.into_buf().len(), 0, "del 3 no se salta al 1");
+
+        // And a run that never reaches 1 is unfinished.
+        let mut builder = LongNameBuilder::new();
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG | 2, 0x5A, &part));
+        assert_eq!(builder.into_buf().len(), 0, "una tirada sin acabar no es un nombre");
+    }
+
+    /// How many entries one name may have: 255 characters in parts of 13
+    /// is **20** entries, because the last one is only part full. An
+    /// entry numbered 20 is the largest a name can hold and is accepted;
+    /// 21 is not a number any name has and the run is thrown away. Taking
+    /// the rounding off that count makes it 19 and refuses the last entry
+    /// of every name past 247 characters.
+    #[test]
+    fn una_tirada_de_nombre_largo_llega_a_veinte_entradas() {
+        assert_eq!(MAX_LONG_DIR_ENTRIES, 20, "255 caracteres en partes de 13");
+
+        let part: [u16; LFN_PART_LEN] = core::array::from_fn(|i| 0x0041 + i as u16);
+        let mut builder = LongNameBuilder::new();
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG | 0x14, 0x5A, &part));
+        assert!(!builder.is_empty(), "la entrada 20 es buena");
+
+        let mut builder = LongNameBuilder::new();
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG | 0x15, 0x5A, &part));
+        assert!(builder.is_empty(), "la 21 no es el numero de ninguna entrada");
+
+        // And zero is not an entry number either.
+        let mut builder = LongNameBuilder::new();
+        builder.process(&lfn_entry(LFN_ENTRY_LAST_FLAG, 0x5A, &part));
+        assert!(builder.is_empty(), "la entrada 0 tampoco existe");
+    }
+
+    /// A path separator is trimmed from **both** ends, so `/foo/` and
+    /// `foo` are the same path: a trailing one left in place makes the
+    /// last component of every path ending in a slash an empty name, and
+    /// an empty name is not a file.
+    #[test]
+    fn una_barra_al_final_de_un_camino_no_cuenta() {
+        assert_eq!(split_path("/aaa/bbb/"), ("aaa", Some("bbb")));
+        assert_eq!(split_path("aaa/"), ("aaa", None), "una barra al final no es un nombre");
+        assert_eq!(split_path("/aaa"), ("aaa", None));
+        assert_eq!(split_path("///aaa///"), ("aaa", None));
+        assert_eq!(split_path("/"), ("", None));
+        assert_eq!(split_path(""), ("", None));
+    }
+
+    /// Which names are allowed, which was measured by nothing at all: a
+    /// name is 1 to 255 characters and may not hold a character the
+    /// specification forbids. This is the guard between a path handed in
+    /// by a program and what gets written into a directory: with the
+    /// character set wrong, a name holding a path separator becomes one
+    /// entry naming what looks like two, and a `*` or a `?` becomes a
+    /// name no other FAT implementation can address.
+    #[test]
+    fn que_nombres_largos_se_aceptan_y_cuales_no() {
+        assert!(
+            matches!(validate_long_name::<()>(""), Err(Error::InvalidFileNameLength)),
+            "un nombre vacio no es un nombre"
+        );
+        // The bound is 255 characters: 255 is the last accepted one.
+        assert!(
+            validate_long_name::<()>(&"a".repeat(255)).is_ok(),
+            "255 caracteres caben"
+        );
+        assert!(
+            matches!(
+                validate_long_name::<()>(&"a".repeat(256)),
+                Err(Error::InvalidFileNameLength)
+            ),
+            "256 ya no"
+        );
+
+        // The whole allowed set, in one name, plus the non-ASCII range.
+        assert!(validate_long_name::<()>("aZ09$%'-_@~`!(){}. +,;=[]^#&").is_ok());
+        assert!(
+            validate_long_name::<()>("\u{80}\u{FFFF}").is_ok(),
+            "de 0x80 arriba se acepta"
+        );
+
+        // And every character the specification forbids, one by one: each
+        // of these is refused by this guard alone.
+        for c in ['/', '\\', '*', '?', ':', '"', '<', '>', '|', '\u{7F}', '\u{1}'] {
+            assert!(
+                matches!(
+                    validate_long_name::<()>(&format!("a{c}b")),
+                    Err(Error::UnsupportedFileNameCharacter)
+                ),
+                "el caracter {c:?} no vale en un nombre"
+            );
+        }
+    }
+
+    /// The checksum that ties a run of long-name entries to the short
+    /// name they belong to: get it wrong and every long name on the
+    /// volume is an orphan, because that byte is what each long entry
+    /// carries to say which short entry it names. The two tests that were
+    /// here call the two checksums and **assert nothing** -- they prove
+    /// no panic on overflow and no more -- so the algorithm itself had
+    /// nothing measuring it. The numbers below are written out, worked
+    /// out from the specification's rotate-right-and-add, not read back
+    /// from the code.
+    #[test]
+    fn la_suma_de_comprobacion_de_un_nombre_largo_sale_de_la_especificacion() {
+        assert_eq!(lfn_checksum(b"FILENAMETXT"), 0x3A);
+        assert_eq!(lfn_checksum(b"FOO        "), 0x88);
+        assert_eq!(lfn_checksum(b"FOO     BAR"), 0x53);
+        assert_eq!(lfn_checksum(b"           "), 0xF7, "once espacios no suman cero");
+        assert_eq!(lfn_checksum(&[0xFF; SFN_SIZE]), 0xFE);
+    }
+
+    /// And the other checksum, the 16 bit one that goes into a generated
+    /// short name when the long prefix has run out of suffixes
+    /// (`TE021F~1.TXT`): it has to be the same number on every mount, or
+    /// two runs over the same directory generate two different names for
+    /// the same file. Written out as well.
+    #[test]
+    fn la_suma_de_16_bits_del_nombre_corto_generado() {
+        assert_eq!(ShortNameGenerator::checksum("Foo"), 0x00B8);
+        assert_eq!(ShortNameGenerator::checksum("FileName.Txt"), 0x56D7);
+        assert_eq!(ShortNameGenerator::checksum("ver +1.2.text"), 0xB65D);
+    }
+
+    /// The basename of a short name is **eight** characters, not seven:
+    /// the ninth is already the first of the extension. A name of exactly
+    /// eight fits as it is, with no `~1` suffix, and nothing said so --
+    /// every test name here is shorter.
+    #[test]
+    fn un_nombre_base_de_ocho_caracteres_cabe_entero() {
+        assert_eq!(
+            ShortNameGenerator::new("FILENAME").generate().ok(),
+            Some(*b"FILENAME   "),
+            "ocho caracteres son el nombre base entero"
+        );
+        assert_eq!(
+            ShortNameGenerator::new("FILENAME.TXT").generate().ok(),
+            Some(*b"FILENAMETXT")
+        );
+        // Nine do not, so the name is generated with a suffix.
+        assert_eq!(
+            ShortNameGenerator::new("FILENAMES.TXT").generate().ok(),
+            Some(*b"FILENA~1TXT")
+        );
+    }
+
+    /// A collision is a collision only when the **extension** matches
+    /// too: `FILENA~1.TXT` and `FILENA~1.DAT` are two different names, so
+    /// seeing one of them must not take the suffix away from the other.
+    /// Without that half of the test, the second name made in a directory
+    /// skips to `~2` for no reason, and after nine of them the generator
+    /// gives up on a directory that has room.
+    #[test]
+    fn una_colision_de_nombre_corto_lo_es_solo_si_coincide_la_extension() {
+        // A name that does not fit in 8.3, so a suffix is generated.
+        let mut generator = ShortNameGenerator::new("FileNameLong.Txt");
+        // An existing name with the same prefix but another extension.
+        generator.add_existing(b"FILENA~1DAT");
+        assert_eq!(
+            generator.generate().ok(),
+            Some(*b"FILENA~1TXT"),
+            "otra extension no es la misma entrada"
+        );
+
+        // The same prefix and the same extension is the collision.
+        let mut generator = ShortNameGenerator::new("FileNameLong.Txt");
+        generator.add_existing(b"FILENA~1TXT");
+        assert_eq!(generator.generate().ok(), Some(*b"FILENA~2TXT"));
+    }
+
     #[test]
     fn test_split_path() {
         assert_eq!(split_path("aaa/bbb/ccc"), ("aaa", Some("bbb/ccc")));
