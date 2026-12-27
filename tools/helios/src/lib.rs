@@ -26,7 +26,8 @@
 //!
 //! Configuration, all of it the machine's business and not this source's:
 //! `HELIOS_OLLAMA` (default `127.0.0.1:11434`), `HELIOS_MODELO` (default
-//! `qwen3-coder`), `HELIOS_ESPERA` in seconds, `HELIOS_SOCKET`,
+//! `gemma4`), `HELIOS_CTX` (the context window, 8192), `HELIOS_ESPERA` in
+//! seconds, `HELIOS_SOCKET`,
 //! `HELIOS_CACHE`, `HELIOS_GPU` (`0` draws on the CPU) and `HELIOS_TARJETA`
 //! (which card, by the number `helios --gpu` prints or by a piece of its
 //! name). **Nothing tells a «compute» card from a «console» one, here or

@@ -447,6 +447,11 @@ impreso, Intro es el «=» y Retroceso borra una. La lista de acciones es
 cerrada, como la de formas: el modelo no escribe código, y nada de lo que
 escribe puede tocar ficheros, procesos ni red.
 
+**Qué modelo compone.** Por defecto **`gemma4`**, que es lo que pidió Moebius
+el 27-dic; antes era `qwen3-coder`, y se vuelve a él —o a cualquier otro— con
+`HELIOS_MODELO`, sin recompilar nada. Si el modelo no está bajado, el cajetín
+lo dice y da la orden: `ollama pull <modelo>`.
+
 **La ventana de contexto se le dice a ollama.** Sin decírsela, ollama usa su
 defecto de 4096 fichas, y ahí no cabe una escena: la instrucción sola ocupa
 unas 1700, y a un modelo que razona antes de contestar se le acaba la ventana
