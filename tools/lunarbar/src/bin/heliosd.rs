@@ -361,15 +361,23 @@ fn servir(st: &Estado, pet: &Peticion) -> Respuesta {
                 };
             }
             Err(e) => {
-                eprintln!("heliosd: «{palabra}» came back unusable: {e}");
+                // The same rule as for a scene that worked: WHOLE in the log.
+                // What the box shows is cut to fit five lines, and the cut is
+                // where the answer stops being guessable, so the log is the
+                // only place the next failure can be read from.
+                eprintln!("heliosd: «{palabra}» came back unusable: {}", e.queja);
+                if !e.bruto.is_empty() {
+                    eprintln!("heliosd: «{palabra}» got, in full:\n{}", e.bruto);
+                }
                 // Only a scene the model got wrong is worth asking again for.
                 // No ollama, no model, no GPU: asking twice just doubles the
                 // wait before the same sentence.
-                let del_modelo = !e.starts_with("no ollama") && !e.starts_with("ollama answered");
+                let del_modelo =
+                    !e.queja.starts_with("no ollama") && !e.queja.starts_with("ollama answered");
                 if !del_modelo || intento + 1 == INTENTOS {
-                    return Respuesta::Error { error: e };
+                    return Respuesta::Error { error: e.queja };
                 }
-                correccion = Some(e);
+                correccion = Some(e.queja);
             }
         }
     }

@@ -186,21 +186,38 @@ fn no_server_is_a_sentence_and_not_a_hang() {
         espera: std::time::Duration::from_millis(200),
     };
     let e = generar(&cfg, "x", "", "", None).unwrap_err();
-    assert!(e.starts_with("no ollama"), "{e}");
-    assert!(e.contains("ollama serve"), "{e}");
+    assert!(e.queja.starts_with("no ollama"), "{e}");
+    assert!(e.queja.contains("ollama serve"), "{e}");
     assert!(!modelo_cargado(&cfg));
 }
 
-/// The «calculadora» was a rectangle with no width, which is the model not
-/// knowing that a field left out is a zero. The prompt says so now, shape by
-/// shape -- and the schema cannot, because per-shape requirements mean a
-/// `oneOf` of nine object types, which is the big decoding grammar this
-/// deliberately does not have.
+/// The «calculadora» was a rectangle with no width. The schema refuses that
+/// now, but the model writes better when it is told the same thing in words,
+/// and the words are generated from the very tables the schema is built from,
+/// so the two cannot drift apart.
+///
+/// (An earlier version of this test said a per-shape schema was too big a
+/// grammar to be worth it. That was a guess, and it was the bug.)
 #[test]
 fn the_prompt_says_which_fields_each_shape_cannot_do_without() {
     let p = instruccion("x", "", "");
-    for campo in ["ancho", "alto", "diametro", "puntos", "x2"] {
-        assert!(p.contains(campo), "the prompt never mentions «{campo}»");
+    for t in Tipo::ALL {
+        let linea = p
+            .lines()
+            .find(|l| l.starts_with(&format!("- «{}»:", t.nombre())))
+            .unwrap_or_else(|| panic!("the prompt never names «{}»", t.nombre()));
+        for campo in t.obligatorios() {
+            assert!(linea.contains(campo), "«{linea}» leaves out «{campo}»");
+        }
+        // What must be there comes before what may be there, which is the
+        // order the grammar imposes anyway.
+        if let Some(opc) = t.opcionales().first() {
+            let corte = linea.find("; then").unwrap_or(linea.len());
+            assert!(
+                linea[corte..].contains(opc),
+                "«{linea}» mixes the optional fields in with the needed ones"
+            );
+        }
     }
-    assert!(p.contains("A field left out is zero"));
+    assert!(p.contains("in the order they are listed below"));
 }

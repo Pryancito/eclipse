@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::helios::escena::{self, Escena};
+use crate::helios::escena::{self, Escena, Tipo};
 
 /// Where ollama listens, as ollama itself defaults.
 pub const SERVIDOR: &str = "127.0.0.1:11434";
@@ -107,12 +107,26 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          - Movement: «giro» is degrees per second about «centro», and «vaiven» with \
          «amplitud» and «periodo» sways along one axis. Use them when the subject moves.\n\
          - Make it legible: a title, labels on what the numbers are, enough contrast.\n\
-         - EVERY shape needs the fields that give it a size, or it draws nothing and is \
-         dropped: «rect», «marco», «barra» and «grafica» need «ancho» and «alto»; \
-         «disco» and «anillo» need «diametro»; «linea» needs «x2» and «y2» away from \
-         «x» and «y»; «poligono» needs three or more «puntos»; «texto» needs «texto». \
-         A field left out is zero.\n\n",
+         - Write each shape's fields in the order they are listed below. The schema \
+         is enforced as you write, key by key: a field written out of turn is a field \
+         you have already lost.\n\n\
+         Shapes, with the fields each one must have first:\n",
     );
+    // Straight from the painter's own tables, so the instruction cannot drift
+    // from the schema the model is actually decoded under.
+    for t in Tipo::ALL {
+        p.push_str(&format!(
+            "- «{}»: {}",
+            t.nombre(),
+            t.obligatorios().join(", ")
+        ));
+        let opc = t.opcionales();
+        if !opc.is_empty() {
+            p.push_str(&format!("; then, if you want them: {}", opc.join(", ")));
+        }
+        p.push('\n');
+    }
+    p.push('\n');
     if !foco_titulo.is_empty() || !foco_app.is_empty() {
         p.push_str("The window that had the focus when this was asked for is ");
         if !foco_app.is_empty() {
@@ -132,6 +146,42 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
     p.push_str("Compose the scene for: ");
     p.push_str(palabra);
     p
+}
+
+/// Why a request for a scene failed, in two sizes.
+///
+/// The box on screen has five lines, so what it shows has to be short. The
+/// log has no such limit, and the whole answer is what tells you whether the
+/// model misunderstood, the schema is wrong, or ollama never got there. The
+/// 27-dic photos cost a round trip each because only the short one existed.
+#[derive(Debug, Default)]
+pub struct Fallo {
+    /// What the person sees: one sentence, with a peek at the answer.
+    pub queja: String,
+    /// Everything the model sent, whole and unabridged. Empty when the
+    /// failure happened before there was an answer to keep.
+    pub bruto: String,
+}
+
+impl std::fmt::Display for Fallo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.queja)
+    }
+}
+
+impl From<String> for Fallo {
+    fn from(queja: String) -> Self {
+        Fallo {
+            queja,
+            bruto: String::new(),
+        }
+    }
+}
+
+impl From<&str> for Fallo {
+    fn from(queja: &str) -> Self {
+        Fallo::from(queja.to_string())
+    }
 }
 
 /// One scene, as the model produced it.
@@ -161,7 +211,7 @@ pub fn generar(
     foco_titulo: &str,
     foco_app: &str,
     correccion: Option<&str>,
-) -> Result<Generacion, String> {
+) -> Result<Generacion, Fallo> {
     let mut prompt = instruccion(palabra, foco_titulo, foco_app);
     if let Some(c) = correccion {
         prompt.push_str(&format!(
@@ -187,24 +237,33 @@ pub fn generar(
     let t0 = Instant::now();
     let texto = post(cfg, "/api/generate", &cuerpo.to_string())?;
     let ms = t0.elapsed().as_millis() as u64;
-    let g: Generada = serde_json::from_str(&texto).map_err(|e| {
-        format!(
+    let g: Generada = serde_json::from_str(&texto).map_err(|e| Fallo {
+        queja: format!(
             "ollama answered something that is not JSON: {e}. It said: «{}»",
             asomo(&texto, 160)
-        )
+        ),
+        bruto: texto.clone(),
     })?;
     if !g.error.is_empty() {
-        return Err(format!("ollama: {}", g.error));
+        return Err(Fallo {
+            queja: format!("ollama: {}", g.error),
+            bruto: texto,
+        });
     }
     if g.response.trim().is_empty() {
-        return Err("the model answered nothing".into());
+        return Err(Fallo {
+            queja: "the model answered nothing".into(),
+            bruto: texto,
+        });
     }
     // A model that wraps its answer in ```json fences has still composed the
     // scene; `format` makes that impossible with ollama, but a scene is kept
     // on disk and read back, and this costs one `trim`.
     let bruto = sin_vallas(&g.response);
-    let (es, arreglos) = Escena::leer_tolerante(&bruto)
-        .map_err(|e| format!("{e}. The scene it sent: «{}»", asomo(&bruto, 160)))?;
+    let (es, arreglos) = Escena::leer_tolerante(&bruto).map_err(|e| Fallo {
+        queja: format!("{e}. The scene it sent: «{}»", asomo(&bruto, 160)),
+        bruto: bruto.clone(),
+    })?;
     Ok(Generacion {
         json: bruto,
         ms,
