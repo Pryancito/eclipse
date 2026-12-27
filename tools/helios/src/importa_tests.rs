@@ -59,3 +59,22 @@ fn una_lectura_corta_no_entra_en_panico() {
     assert_eq!(v.len(), 4 * 4 * 4, "del tamaño que dice el cuadro");
     assert_eq!(&v[0..4], &corto, "y con lo que hubiera");
 }
+
+/// El volteo de su foto del 27-dic: la escena salia boca abajo dentro de
+/// `heliosc` mientras el cajetin, que va por `wl_shm`, salia derecha.
+///
+/// Lo que se midio con una sonda de EGL por software: el `render` de smithay
+/// dibuja con un `flip180` y `glReadPixels` lee desde abajo, asi que **los
+/// bytes del destino propio salen ya derechos**. `TextureMapping::flipped()`
+/// no lo dice: el de smithay devuelve `true` siempre.
+#[test]
+fn la_lectura_del_destino_propio_no_se_endereza() {
+    // Un cuadro de dos filas tiene que salir tal cual, con la constante que
+    // usa `lee`: enderezarlo otra vez es ponerlo boca abajo.
+    let arriba = [1u8, 1, 1, 255];
+    let abajo = [9u8, 9, 9, 255];
+    let bytes: Vec<u8> = arriba.iter().chain(abajo.iter()).copied().collect();
+    let sale = super::endereza(&bytes, 1, 2, super::LA_LECTURA_SALE_VOLTEADA);
+    assert_eq!(&sale[..4], &arriba, "la fila de arriba sigue arriba");
+    assert_eq!(&sale[4..], &abajo, "y la de abajo abajo");
+}
