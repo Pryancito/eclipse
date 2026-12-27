@@ -1,4 +1,5 @@
-//! Helios in the image: its two binaries, its wrapper and its service.
+//! Helios in the image: its crate, its two binaries, its wrapper and its
+//! service.
 //!
 //! A module of its own and not three more blocks in `mod.rs`, which is at its
 //! line ceiling (`cargo test -p xtask tamano`) and where everything about one
@@ -9,7 +10,7 @@
 //! window that shows it. Two programs, because the expensive half is shared:
 //! `heliosd` holds the model, the queue in front of the card and the cache of
 //! scenes, and `helios` is the Wayland client. See
-//! `tools/lunarbar/src/helios/mod.rs`.
+//! `tools/helios/src/lib.rs`.
 //!
 //! Nothing here is needed to have a desktop. Without the binaries the key does
 //! nothing and the rest of the session is exactly as it was, which is why the
@@ -19,11 +20,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use os_xtask_utils::dir;
+use os_xtask_utils::{dir, CommandExt, Ext};
 
 use crate::PROJECT_DIR;
 
-/// The names `tools/lunarbar` builds Helios under.
+/// Where Helios' crate lives.
+fn crate_dir() -> PathBuf {
+    PROJECT_DIR.join("tools").join("helios")
+}
+
+/// The names `tools/helios` builds.
 const BINARIOS: [&str; 2] = ["helios", "heliosd"];
 
 /// Where `cargo build --release --target <triple>` leaves them.
@@ -33,13 +39,135 @@ const BINARIOS: [&str; 2] = ["helios", "heliosd"];
 /// fields threaded through a struct, two literals and a destructuring is
 /// twelve lines of plumbing for two paths that are a `join` away.
 pub fn binarios(triple: &str) -> [PathBuf; 2] {
-    let out = PROJECT_DIR
-        .join("tools")
-        .join("lunarbar")
-        .join("target")
-        .join(triple)
-        .join("release");
+    let out = salida(triple);
     BINARIOS.map(|n| out.join(n))
+}
+
+/// The newest source Helios is built from.
+///
+/// Its own crate AND lunarbar's `src/`, because the drawing stack, the
+/// Wayland client and the fonts come from there: a change to `draw.rs` is a
+/// change to how a scene looks, and without this line the image would ship
+/// the old painter against the new bar.
+pub fn fuente_mtime() -> Option<SystemTime> {
+    [
+        super::newest_mtime_under(&crate_dir().join("src")),
+        fs::metadata(crate_dir().join("Cargo.toml"))
+            .ok()
+            .and_then(|m| m.modified().ok()),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+/// Where the DYNAMIC client is built, and when there is one.
+///
+/// `helios` is the only tool in `tools/` that is not a static musl binary,
+/// and that is not a packaging preference: **wgpu reaches Vulkan through
+/// `dlopen("libvulkan.so.1")`, and a static musl binary has no dlopen** --
+/// measured, it answers «Dynamic loading not supported» and that is the end
+/// of it. So the client that paints is built for the gnu triple and linked
+/// dynamically, against the glibc the image already carries
+/// (`xorg.rs` copies `lib64` and `lib/x86_64-linux-gnu` into the live root).
+/// `heliosd` draws nothing and stays static musl.
+///
+/// Only for the architecture this machine IS. Linking a dynamic glibc binary
+/// for another one needs a glibc cross toolchain, and the musl cross the tree
+/// downloads is not it. For any other architecture the static musl client
+/// ships instead and paints on the CPU with tiny-skia, exactly as it did
+/// before wgpu: the key keeps working, the scenes keep appearing.
+pub fn triple_cliente(arch: &str) -> Option<&'static str> {
+    if arch != std::env::consts::ARCH {
+        return None;
+    }
+    match arch {
+        "x86_64" => Some("x86_64-unknown-linux-gnu"),
+        "aarch64" => Some("aarch64-unknown-linux-gnu"),
+        _ => None,
+    }
+}
+
+/// The dynamic client's path under that triple.
+pub fn cliente(triple: &str) -> PathBuf {
+    salida(triple).join("helios")
+}
+
+/// `tools/helios/target/<triple>/release`.
+fn salida(triple: &str) -> PathBuf {
+    crate_dir().join("target").join(triple).join("release")
+}
+
+/// Build Helios: the server static, the client dynamic and with wgpu.
+///
+/// TWO `cargo build`s, which is the whole reason Helios is a crate of its own
+/// and not two more binaries of `lunarbar`: they do not share a triple, and
+/// the `gpu` feature cannot be on in the static one. Best-effort, like every
+/// other build here -- what is missing becomes a warning and a desktop whose
+/// Super+H does less, never a build that fails.
+///
+/// `env` is the caller's `cross_build_env`: static, non-PIE and the cross
+/// linker. It goes to the MUSL build only. The client must not see it, since
+/// those flags link exactly the one way wgpu cannot work.
+pub fn construye(arch: &str, triple: &str, env: &[(String, String)]) {
+    println!("Compiling heliosd (Rust, {triple})...");
+    let mut cargo = Ext::new("cargo");
+    cargo
+        .current_dir(crate_dir())
+        .arg("build")
+        .arg("--release")
+        .arg("--bin")
+        .arg("heliosd")
+        .arg("--target")
+        .arg(triple);
+    for (k, v) in env {
+        cargo.env(k, v);
+    }
+    if !cargo.status().success() {
+        eprintln!("warning: heliosd failed to build; Super+H will have nobody to ask");
+    }
+
+    let Some(gnu) = triple_cliente(arch) else {
+        // Another architecture: the static client ships and paints on the
+        // CPU, which is what it did before wgpu.
+        construye_estatico(triple, env);
+        return;
+    };
+    println!("Compiling helios with the GPU painter (Rust, {gnu})...");
+    let status = Ext::new("cargo")
+        .current_dir(crate_dir())
+        .arg("build")
+        .arg("--release")
+        .arg("--bin")
+        .arg("helios")
+        .arg("--features")
+        .arg("gpu")
+        .arg("--target")
+        .arg(gnu)
+        .status();
+    if !status.success() {
+        eprintln!("warning: helios with wgpu failed to build; falling back to the static client");
+        construye_estatico(triple, env);
+    }
+}
+
+/// The client as every other tool is built: static, musl, CPU painter.
+fn construye_estatico(triple: &str, env: &[(String, String)]) {
+    let mut cargo = Ext::new("cargo");
+    cargo
+        .current_dir(crate_dir())
+        .arg("build")
+        .arg("--release")
+        .arg("--bin")
+        .arg("helios")
+        .arg("--target")
+        .arg(triple);
+    for (k, v) in env {
+        cargo.env(k, v);
+    }
+    if !cargo.status().success() {
+        eprintln!("warning: helios not built; Super+H will do nothing");
+    }
 }
 
 /// Whether both are built and newer than the sources.
@@ -48,22 +176,54 @@ pub fn binarios(triple: &str) -> [PathBuf; 2] {
 /// has an up-to-date lunarbar and no Helios at all, and without this that
 /// counts as current and the image ships without it -- which is exactly what
 /// happened the day lunarfile arrived.
-pub fn al_dia(triple: &str, src_mtime: SystemTime) -> bool {
-    binarios(triple).iter().all(|p| {
+pub fn al_dia(triple: &str, arch: &str, src_mtime: SystemTime) -> bool {
+    // Helios' own sources count as well as the caller's: `src_mtime` is
+    // lunarbar's, and a scene format changed here would otherwise never be
+    // rebuilt.
+    let src_mtime = fuente_mtime().map_or(src_mtime, |m| m.max(src_mtime));
+    // The dynamic client counts too where there is one: with only the musl
+    // pair checked, a tree whose GPU client is a day old looks current and
+    // the image ships the old painter.
+    let mut esperados = binarios(triple).to_vec();
+    if let Some(t) = triple_cliente(arch) {
+        esperados.push(cliente(t));
+    }
+    esperados.iter().all(|p| {
         fs::metadata(p)
             .and_then(|m| m.modified())
             .is_ok_and(|m| m >= src_mtime)
     })
 }
 
+/// Which two files are copied: the dynamic client over the static one when
+/// it was built, and `heliosd` from musl whatever happens.
+///
+/// Apart from [`install`] because this is the decision, and a decision that
+/// is wrong in the quiet direction -- the server taken from the gnu triple --
+/// would put a second dynamic binary in the image for no reason at all.
+fn elige(musl: [PathBuf; 2], gnu: Option<PathBuf>) -> [PathBuf; 2] {
+    let [cliente_musl, servidor] = musl;
+    [gnu.unwrap_or(cliente_musl), servidor]
+}
+
 /// Copy `helios` and `heliosd` into the image.
-pub fn install(bin: &Path, triple: &str) {
-    for (origen, nombre) in binarios(triple).iter().zip(BINARIOS) {
+pub fn install(bin: &Path, triple: &str, arch: &str) {
+    // The GPU client when there is one built, the static one when there is
+    // not: an image whose wgpu build failed still gets a Helios that paints.
+    let gnu = triple_cliente(arch).map(cliente).filter(|p| p.is_file());
+    copia(bin, elige(binarios(triple), gnu));
+}
+
+/// The copy itself, over paths the caller chose.
+fn copia(bin: &Path, origenes: [PathBuf; 2]) {
+    for (origen, nombre) in origenes.iter().zip(BINARIOS) {
         if origen.is_file() {
             let _ = dir::rm(bin.join(nombre));
             fs::copy(origen, bin.join(nombre)).unwrap();
         } else {
-            eprintln!("warning: {nombre} not built; Super+H will do nothing");
+            // Half a Helios is still better than a build that fails: the key
+            // does less and the rest of the desktop is exactly as it was.
+            eprintln!("warning: {nombre} not built; Super+H will do less");
         }
     }
 }
@@ -114,3 +274,7 @@ pub fn write_service(svc_dir: &Path) {
     )
     .unwrap();
 }
+
+#[cfg(test)]
+#[path = "helios_tests.rs"]
+mod tests;

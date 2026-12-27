@@ -33,13 +33,13 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use helios::escena::{color as color_de, Escena};
+use helios::medidas::Medidas;
+use helios::pintor;
+use helios::protocolo::{escribir, leer_linea, ruta_socket, Peticion, Respuesta};
+use helios::{cache, escena};
 use lunarbar::draw::{Canvas, Rgb};
 use lunarbar::fill_guard;
-use lunarbar::helios::escena::{color as color_de, Escena};
-use lunarbar::helios::medidas::Medidas;
-use lunarbar::helios::pintor;
-use lunarbar::helios::protocolo::{escribir, leer_linea, ruta_socket, Peticion, Respuesta};
-use lunarbar::helios::{cache, escena};
 use lunarbar::i18n::{Key, Lang};
 use lunarbar::keys::{key_char, KEY_BACKSPACE_WL, KEY_ENTER_WL, KEY_ESC_WL, KEY_KPENTER_WL};
 use lunarbar::look::Look;
@@ -185,9 +185,33 @@ fn ayuda() {
     eprintln!(
         "usage: helios [--palabra PALABRA | --ventana FICHERO]\n\
                        [--dump SALIDA[:WxH]] [--instante SEGUNDOS]\n\
-                       [--estado | --cache | --olvidar PALABRA]\n\
+                       [--estado | --cache | --olvidar PALABRA | --gpu]\n\
          \n\
          With no argument it opens the box: type a word and its window appears."
+    );
+}
+
+/// `--gpu`: what wgpu can see on this machine, and what Helios would do with
+/// it.
+///
+/// It is a question only the machine with the card can answer, and asking for
+/// a photograph of `vulkaninfo` is a round trip. This is one command on the
+/// machine that matters.
+#[cfg(feature = "gpu")]
+fn gpu() {
+    print!("{}", helios::gpu::informe());
+}
+
+/// The same, in a build without the GPU painter.
+#[cfg(not(feature = "gpu"))]
+fn gpu() {
+    println!(
+        "This helios was built without the GPU painter, so it draws with\n\
+         tiny-skia on the CPU and asks nothing of Vulkan.\n\
+         The image builds the one it installs with it; a hand build gets it\n\
+         with «cargo build --release --bin helios --features gpu», and WITHOUT\n\
+         «--target x86_64-unknown-linux-musl», because a static musl binary\n\
+         cannot load Vulkan at all."
     );
 }
 
@@ -213,6 +237,7 @@ fn main() {
             "--de-nuevo" => de_nuevo = true,
             "--estado" => return estado(),
             "--cache" => return listar_cache(),
+            "--gpu" => return gpu(),
             "--olvidar" => {
                 let p = valor();
                 let ok = cache::olvidar(&p);
@@ -692,7 +717,7 @@ impl Caja {
             }
             c => {
                 if let Some(ch) = key_char(c) {
-                    if self.texto.chars().count() < lunarbar::helios::protocolo::MAX_PALABRA {
+                    if self.texto.chars().count() < helios::protocolo::MAX_PALABRA {
                         self.texto.push(ch);
                     }
                 }
@@ -1131,7 +1156,33 @@ pub fn escalada(es: &Escena, w: u32, h: u32) -> Escena {
     out
 }
 
+/// The line Helios says when a window opens about the card it found.
+///
+/// Moebius asked to be told which adapter was chosen, and this is the moment:
+/// one line, at the only place a scene is drawn. Looking costs a Vulkan
+/// instance and no device, so nothing is taken from the card that is holding
+/// the model.
+#[cfg(feature = "gpu")]
+fn dice_la_tarjeta() {
+    let v = helios::gpu::mirar();
+    match v.elegido {
+        // The GPU painter is not written yet: this says what was found, not
+        // what is being used, because saying otherwise would be a lie that
+        // outlives the one batch it was true in.
+        Some(e) => eprintln!("helios: wgpu finds {e}; the scene is still painted on the CPU"),
+        None => eprintln!(
+            "helios: wgpu finds no card here, so the CPU painter is the one there is \
+             («helios --gpu» says why)"
+        ),
+    }
+}
+
+/// Nothing to say in a build without the GPU painter.
+#[cfg(not(feature = "gpu"))]
+fn dice_la_tarjeta() {}
+
 fn ventana(es: Escena) {
+    dice_la_tarjeta();
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
         std::process::exit(1);
@@ -1379,5 +1430,5 @@ wayland_client::delegate_noop!(Ventana: ignore wl_buffer::WlBuffer);
 use color_de as _color_de;
 
 #[cfg(test)]
-#[path = "../helios/cliente_tests.rs"]
+#[path = "../cliente_tests.rs"]
 mod tests;

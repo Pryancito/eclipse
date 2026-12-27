@@ -16,7 +16,7 @@
 
 use std::time::Instant;
 
-use crate::helios::escena::{Lectura, Serie};
+use crate::escena::{Lectura, Serie};
 
 /// A ring of the last `n` samples of one series.
 #[derive(Clone, Debug)]

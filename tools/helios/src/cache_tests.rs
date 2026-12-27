@@ -165,7 +165,7 @@ fn a_scene_composed_under_another_format_is_not_served() {
     // The same entry with another format's stamp, which is what a cache
     // written by yesterday's Helios is.
     let crudo = std::fs::read_to_string(fichero("medidor de fps")).unwrap();
-    let huella = crate::helios::ollama::huella_del_formato();
+    let huella = crate::ollama::huella_del_formato();
     assert!(crudo.contains(&huella), "the stamp is not on the entry");
     std::fs::write(
         fichero("medidor de fps"),
@@ -187,7 +187,7 @@ fn a_scene_composed_under_another_format_is_not_served() {
 /// different stamps, or nothing would ever be served from the cache.
 #[test]
 fn the_stamp_is_the_formats_and_not_one_requests() {
-    let h = crate::helios::ollama::huella_del_formato();
-    assert_eq!(h, crate::helios::ollama::huella_del_formato());
+    let h = crate::ollama::huella_del_formato();
+    assert_eq!(h, crate::ollama::huella_del_formato());
     assert_eq!(h.len(), 16);
 }

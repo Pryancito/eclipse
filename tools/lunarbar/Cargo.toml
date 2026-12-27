@@ -24,17 +24,6 @@ path = "src/main.rs"
 name = "lunarrun"
 path = "src/bin/lunarrun.rs"
 
-# helios: the box a word is typed into, and the window its scene is drawn in.
-[[bin]]
-name = "helios"
-path = "src/bin/helios.rs"
-
-# heliosd: Helios' server -- the model, the queue in front of the card, and the
-# cache of scenes. Separate from the client on purpose; see src/helios/mod.rs.
-[[bin]]
-name = "heliosd"
-path = "src/bin/heliosd.rs"
-
 # avisosctl: the control client of AVISOS, the notifier (makoctl's job).
 [[bin]]
 name = "avisosctl"
@@ -62,16 +51,6 @@ eclipse-i18n = { path = "../eclipse-i18n" }
 # dependencies of its own and a tenth of the code size, and a notification
 # criteria needs none of what the big engine adds.
 regex-lite = "0.1"
-# Helios' scenes, in and out: what the model answers and what the cache keeps.
-# Hand-rolling a JSON parser for a format a model writes would be the worst
-# place in the tree to have one, and serde is already in Eclipse (rayboot,
-# z-config, popsicle).
-serde = { version = "1.0", features = ["derive"] }
-# `preserve_order` is not a nicety: the schema in `helios::escena::esquema()`
-# is turned into a decoding grammar that demands the keys IN THE ORDER THE
-# SCHEMA LISTS THEM, and a plain `serde_json::Map` is a `BTreeMap` that sorts
-# them behind our back. See the comment on `esquema()`.
-serde_json = { version = "1.0", features = ["preserve_order"] }
 # The flashing engine of `lunarburner`: pop-os/popsicle's `process()`, the
 # same code the CLI runs (chunked O_DIRECT writes, one thread per stick, and
 # the read-back comparison). Our fork lives in `tools/popsicle`; see its

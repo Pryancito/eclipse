@@ -29,7 +29,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::draw::Rgb;
+use lunarbar::draw::Rgb;
 
 /// A scene cannot be larger than this on either side (4K-ish), and no smaller
 /// than a window anybody can see.

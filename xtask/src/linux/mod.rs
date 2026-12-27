@@ -3563,7 +3563,7 @@ impl LinuxRootfs {
         } else {
             eprintln!("warning: lunarrun not built; Alt+Space will do nothing");
         }
-        helios::install(bin, self.musl_rust_triple());
+        helios::install(bin, self.musl_rust_triple(), self.0.name());
 
         // lunarfile: the file browser behind Super+E, and -- through
         // `--pick` -- the file chooser the rest of the system has never had.
@@ -3761,7 +3761,9 @@ impl LinuxRootfs {
             // Helios' two are checked by `linux::helios`, which owns their
             // paths; a tree built before they existed is otherwise "current"
             // and ships a desktop with no Helios in it.
-            if bins.iter().all(|m| *m >= src_mtime) && helios::al_dia(triple, src_mtime) {
+            if bins.iter().all(|m| *m >= src_mtime)
+                && helios::al_dia(triple, self.0.name(), src_mtime)
+            {
                 return LunarTools {
                     bar: executable,
                     run: runner,
@@ -3804,6 +3806,8 @@ impl LinuxRootfs {
                 "warning: lunarbar/lunarrun/lunarfile/lunarclip/lunarhunter build failed; waybar fallback remains"
             );
         }
+        // Helios, apart: its own crate, two triples. See `helios.rs`.
+        helios::construye(self.0.name(), triple, &self.cross_build_env());
         LunarTools {
             bar: executable,
             run: runner,

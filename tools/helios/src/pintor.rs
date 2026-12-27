@@ -12,11 +12,11 @@
 //! same picture — which is what lets `--dump` render frame 37 of an animation
 //! on a machine with no compositor and get exactly what the screen would show.
 
-use crate::draw::Canvas;
-use crate::helios::escena::{
+use crate::escena::{
     color, Elemento, Escena, Lectura, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM,
 };
-use crate::helios::medidas::Medidas;
+use crate::medidas::Medidas;
+use lunarbar::draw::Canvas;
 
 /// Default stroke width where a scene names none.
 const GROSOR: f32 = 2.0;
@@ -112,7 +112,7 @@ pub fn pintar(cv: &mut Canvas, es: &Escena, m: &Medidas) {
                 // Taking it as the top is what put every key's label on the
                 // bottom edge of its key in the calculator of 27-dic: the
                 // label was drawn a whole «tam» lower than the model meant.
-                let arriba = (el.y + dy) - px * crate::draw::TEXT_BASELINE;
+                let arriba = (el.y + dy) - px * lunarbar::draw::TEXT_BASELINE;
                 cv.text_px(&s, (el.x + dx) as i32, arriba as i32, px as i32, c);
             }
             Tipo::Rect => {
