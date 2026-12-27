@@ -82,7 +82,9 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use wayland_client::protocol as cp;
 use wayland_client::{Connection, Dispatch, QueueHandle};
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 
 /// The client of the test: binds what it needs and remembers what it was told.
 #[derive(Default)]
@@ -101,6 +103,8 @@ struct Visita {
     puntero: Vec<(f64, f64)>,
     botones: Vec<(u32, bool)>,
     ruedas: Vec<f64>,
+    /// Where the popup was told to be and how big, as Helios configured it.
+    popup: Option<(i32, i32, i32, i32)>,
     shm: Option<cp::wl_shm::WlShm>,
     wm: Option<xdg_wm_base::XdgWmBase>,
     /// The size Helios asked this window to be.
@@ -208,6 +212,29 @@ impl Dispatch<cp::wl_callback::WlCallback, ()> for Visita {
     ) {
     }
 }
+
+impl Dispatch<xdg_popup::XdgPopup, ()> for Visita {
+    fn event(
+        st: &mut Self,
+        _: &xdg_popup::XdgPopup,
+        ev: xdg_popup::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Visita>,
+    ) {
+        if let xdg_popup::Event::Configure {
+            x,
+            y,
+            width,
+            height,
+        } = ev
+        {
+            st.popup = Some((x, y, width, height));
+        }
+    }
+}
+
+wayland_client::delegate_noop!(Visita: ignore xdg_positioner::XdgPositioner);
 
 impl Dispatch<cp::wl_seat::WlSeat, ()> for Visita {
     fn event(
@@ -631,4 +658,119 @@ fn el_teclado_del_cliente_usa_la_distribucion_de_la_sesion() {
         XkbConfig::default().layout
     );
     assert_eq!(distribucion_de(None, None), XkbConfig::default().layout);
+}
+
+/// A frame of `c`, attached and committed to `sup`. The map is leaked with
+/// the test, which is what a test wants: the server reads the pool.
+fn pinta(
+    b: &mut Banco,
+    qh: &QueueHandle<Visita>,
+    shm: &cp::wl_shm::WlShm,
+    sup: &cp::wl_surface::WlSurface,
+    w: u32,
+    h: u32,
+    c: u8,
+) {
+    let bytes = (w * h * 4) as usize;
+    let (mapa, fd) = lunarbar::proc::map_shm_pool(bytes, "prueba").expect("no shm");
+    // SAFETY: `bytes` were just mapped for this test.
+    unsafe { std::slice::from_raw_parts_mut(mapa, bytes) }.fill(c);
+    let pool = shm.create_pool(fd.as_fd(), bytes as i32, qh, ());
+    let buf = pool.create_buffer(
+        0,
+        w as i32,
+        h as i32,
+        (w * 4) as i32,
+        cp::wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    pool.destroy();
+    sup.attach(Some(&buf), 0, 0);
+    sup.commit();
+    b.bombea();
+}
+
+#[test]
+fn un_popup_se_dibuja_donde_pide_y_se_lleva_el_puntero() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    let comp = b.visita.compositor.clone().unwrap();
+    let shm = b.visita.shm.clone().unwrap();
+    let wm = b.visita.wm.clone().unwrap();
+    let asiento = b.visita.asiento.clone().unwrap();
+    let _ptr = asiento.get_pointer(&qh, ());
+
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let _top = xs.get_toplevel(&qh, ());
+    sup.commit();
+    b.bombea();
+    // The window's own frame: 4x3 in a 10x10 window, so it sits at (3,3).
+    pinta(&mut b, &qh, &shm, &sup, 4, 3, 0x11);
+
+    // And a menu beside it.
+    let pos = wm.create_positioner(&qh, ());
+    pos.set_size(2, 2);
+    pos.set_anchor_rect(1, 1, 1, 1);
+    // Away from the window's own corner, so that «the popup is drawn» and
+    // «the popup is drawn in the right place» are two different assertions.
+    pos.set_offset(2, 1);
+    let psup = comp.create_surface(&qh, ());
+    let pxs = wm.get_xdg_surface(&psup, &qh, ());
+    let popup = pxs.get_popup(Some(&xs), &pos, &qh, ());
+    psup.commit();
+    b.bombea();
+
+    let (px, py, pw, ph) = b.visita.popup.expect("the popup was not configured");
+    assert_eq!((pw, ph), (2, 2), "the popup was given another size");
+    assert_eq!(b.servidor.popups.len(), 1, "the popup was not taken in");
+    pinta(&mut b, &qh, &shm, &psup, 2, 2, 0x77);
+    assert!(b.servidor.queja.is_none(), "{:?}", b.servidor.queja);
+
+    // Composed: the window's frame at (3,3) and the menu over it, at the
+    // place the client's own positioner asked for.
+    fn en(d: &[u8], x: i64, y: i64) -> u8 {
+        d[((y * 10 + x) * 4) as usize]
+    }
+    assert_ne!((px, py), (0, 0), "the test is not proving a position");
+    let mut d = vec![0u8; 10 * 10 * 4];
+    b.servidor.compon(&mut d, 10, 10);
+    assert_eq!(
+        en(&d, 3, 3),
+        0x11,
+        "the window's frame is not at its corner"
+    );
+    assert_eq!(
+        en(&d, 3 + px as i64, 3 + py as i64),
+        0x77,
+        "the popup is not where it asked to be"
+    );
+    assert_eq!(en(&d, 0, 0), 0, "something was drawn on the background");
+
+    // And the pointer goes to the popup when it is over it, with the point in
+    // the POPUP's coordinates, not the window's: a menu whose highlight
+    // followed the wrong corner would be unusable.
+    b.servidor
+        .raton_en(10, 10, 3.0 + px as f64, 3.0 + py as f64, 20);
+    b.bombea();
+    assert_eq!(
+        b.visita.puntero.last().copied(),
+        Some((0.0, 0.0)),
+        "the pointer did not land on the popup's own corner"
+    );
+
+    // When the menu closes, nothing of it is left on screen.
+    popup.destroy();
+    b.bombea();
+    assert!(b.servidor.popups.is_empty(), "the popup did not go");
+    let mut d = vec![0u8; 10 * 10 * 4];
+    b.servidor.compon(&mut d, 10, 10);
+    assert_ne!(
+        en(&d, 3 + px as i64, 3 + py as i64),
+        0x77,
+        "the popup stayed drawn after it closed"
+    );
 }

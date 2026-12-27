@@ -473,8 +473,15 @@ al sistema de coordenadas de su cuadro y el teclado con **la distribución de
 la sesión** (`XKB_DEFAULT_LAYOUT`, o `/etc/eclipse/keyboard`), que si no cada
 «ñ» saldría cambiada. **Ninguna tecla es de `heliosc`**: todas son del
 cliente, porque un terminal necesita hasta el `Esc`; la ventana se cierra como
-cualquier otra, desde labwc. Lo que **no** hace todavía: colocar los popups y
-servir dmabuf (se dice en el log en vez de pintar basura).
+cualquier otra, desde labwc.
+
+Los **popups** (menús, tooltips) se dibujan **donde los pide el positioner del
+propio cliente**, sobre su ventana, y el puntero va al de más arriba que esté
+bajo él, con las coordenadas de ese popup. Helios **no los mueve** para que
+quepan: aquí no hay borde de pantalla del que apartarlos, y un menú movido de
+debajo del puntero es peor que uno recortado por la ventana. El teclado sigue
+yendo a la ventana, no al popup. Lo que **no** hace todavía: servir dmabuf (se
+dice en el log en vez de pintar basura).
 
 Como es **anidado** no toca DRM, ni sesión, ni dispositivos de entrada: por
 eso smithay entra aquí sin libseat ni libinput.

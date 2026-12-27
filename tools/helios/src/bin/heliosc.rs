@@ -15,7 +15,7 @@
 //! frame callbacks are answered so that it goes on drawing, and **the keyboard
 //! and the pointer reach it**: what labwc sends to this window is forwarded
 //! on, with the pointer translated into the client's own frame. What is NOT
-//! here yet is placing popups, which are accepted and not drawn.
+//! here yet is dmabuf: a client that offers only that is told so.
 //!
 //! Note that no key closes this window: every key belongs to the client, and
 //! a terminal needs Esc. It is closed the way any window is, from labwc.
@@ -247,7 +247,7 @@ fn main() {
         if servidor.cambio || st.pinta {
             servidor.cambio = false;
             st.pinta = false;
-            st.pintar(servidor.cuadro.as_ref());
+            st.pintar(|d, w, h| servidor.compon(d, w, h));
             // Only once the frame is on its way to labwc: that is what the
             // client is waiting to hear before it draws the next one.
             servidor.listo(arranque.elapsed().as_millis() as u32);
@@ -296,7 +296,7 @@ struct Marco {
 
 impl Marco {
     /// Paint the frame: the background, and the client's window on top of it.
-    fn pintar(&mut self, cuadro: Option<&helios::anidado::Cuadro>) {
+    fn pintar<F: FnOnce(&mut [u8], u32, u32)>(&mut self, pinta: F) {
         let (Some(sup), Some(buf)) = (self.superficie.clone(), self.buffer.clone()) else {
             return;
         };
@@ -312,9 +312,7 @@ impl Marco {
             p[2] = r;
             p[3] = 0xff;
         }
-        if let Some(c) = cuadro {
-            c.vuelca(datos, self.w, self.h);
-        }
+        pinta(datos, self.w, self.h);
         sup.attach(Some(&buf), 0, 0);
         sup.damage_buffer(0, 0, self.w as i32, self.h as i32);
         sup.commit();

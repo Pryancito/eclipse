@@ -68,11 +68,19 @@ impl Cuadro {
     /// the window it is cropped; inside it, it is centred on the background
     /// already in `destino`.
     pub fn vuelca(&self, destino: &mut [u8], w: u32, h: u32) {
+        let Some((ox, oy)) = self.origen(w, h) else {
+            return;
+        };
+        self.vuelca_en(destino, w, h, ox as i64, oy as i64);
+    }
+
+    /// Draw this frame with its top-left corner at `(ox, oy)` of a window
+    /// `w` x `h`. A popup is drawn this way, beside its parent rather than in
+    /// the middle of the window.
+    pub fn vuelca_en(&self, destino: &mut [u8], w: u32, h: u32, ox: i64, oy: i64) {
         if self.ancho == 0 || self.alto == 0 {
             return;
         }
-        let ox = (w as i64 - self.ancho as i64) / 2;
-        let oy = (h as i64 - self.alto as i64) / 2;
         for y in 0..self.alto as i64 {
             let dy = y + oy;
             if dy < 0 || dy >= h as i64 {
@@ -126,6 +134,19 @@ impl Cuadro {
     }
 }
 
+/// A popup: a menu, a tooltip, the thing that opens beside a window.
+///
+/// It is kept beside the toplevel rather than inside a tree of surfaces,
+/// because that is all the shape Helios needs: a popup is drawn after its
+/// parent, at the place the client's positioner asked for.
+pub struct Ventanuca {
+    pub surface: PopupSurface,
+    /// Where it goes, relative to the parent window's own corner.
+    pub x: i32,
+    pub y: i32,
+    pub cuadro: Option<Cuadro>,
+}
+
 /// Per-client state. smithay keeps one of these for every program that
 /// connects, and drops it with the client.
 #[derive(Default)]
@@ -152,6 +173,8 @@ pub struct Anidado {
     pub ventanas: Vec<ToplevelSurface>,
     /// The last frame of the window on show.
     pub cuadro: Option<Cuadro>,
+    /// The popups that window has open, oldest first.
+    pub popups: Vec<Ventanuca>,
     /// Set when something changed that the screen has not got yet.
     pub cambio: bool,
     /// What a client that offers a buffer Helios cannot read is told, once.
@@ -177,6 +200,7 @@ impl Anidado {
             seat: SeatState::new(),
             ventanas: Vec::new(),
             cuadro: None,
+            popups: Vec::new(),
             cambio: false,
             queja: None,
             teclado: None,
@@ -250,15 +274,9 @@ impl Anidado {
     /// The pointer at a point of Helios' window.
     pub fn raton_en(&mut self, w: u32, h: u32, x: f64, y: f64, tiempo: u32) {
         let Some(p) = self.raton.clone() else { return };
-        let c = self.cuadro.clone();
-        let dentro = c
-            .as_ref()
-            .and_then(|c| c.donde(w, h, x, y))
-            .filter(|_| self.arriba().is_some());
-        self.donde = dentro;
-        let foco = dentro
-            .and_then(|_| c.as_ref().and_then(|c| c.origen(w, h)))
-            .and_then(|o| self.arriba().map(|t| (t.wl_surface().clone(), o.into())));
+        let bajo = self.bajo(w, h, x, y);
+        self.donde = bajo.as_ref().map(|(_, (sx, sy))| (x - sx, y - sy));
+        let foco = bajo.map(|(s, o)| (s, o.into()));
         p.motion(
             self,
             foco,
@@ -330,14 +348,63 @@ impl Anidado {
     /// ever: `wl_surface.frame` is how it asks «was that shown?», and a
     /// compositor that never answers is a window that never moves again.
     pub fn listo(&mut self, tiempo: u32) {
-        for t in &self.ventanas {
-            with_states(t.wl_surface(), |states| {
+        let suyas: Vec<WlSurface> = self
+            .ventanas
+            .iter()
+            .map(|t| t.wl_surface().clone())
+            .chain(self.popups.iter().map(|p| p.surface.wl_surface().clone()))
+            .collect();
+        for s in suyas {
+            with_states(&s, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 for cb in attrs.current().frame_callbacks.drain(..) {
                     cb.done(tiempo);
                 }
             });
         }
+    }
+
+    /// Draw everything Helios has into a window `w` x `h`: the client's own
+    /// frame, and then each popup over it, in the order they were opened.
+    pub fn compon(&self, destino: &mut [u8], w: u32, h: u32) {
+        let Some(c) = self.cuadro.as_ref() else {
+            return;
+        };
+        c.vuelca(destino, w, h);
+        let Some((ox, oy)) = c.origen(w, h) else {
+            return;
+        };
+        for p in &self.popups {
+            if let Some(pc) = p.cuadro.as_ref() {
+                pc.vuelca_en(
+                    destino,
+                    w,
+                    h,
+                    ox as i64 + p.x as i64,
+                    oy as i64 + p.y as i64,
+                );
+            }
+        }
+    }
+
+    /// What is under a point of Helios' window: the topmost popup that covers
+    /// it, else the client's own frame. The surface and the point in ITS
+    /// coordinates, and the surface's own corner for the pointer.
+    fn bajo(&self, w: u32, h: u32, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
+        let c = self.cuadro.as_ref()?;
+        let (ox, oy) = c.origen(w, h)?;
+        // Newest first: a menu opened over another is the one being used.
+        for p in self.popups.iter().rev() {
+            let Some(pc) = p.cuadro.as_ref() else {
+                continue;
+            };
+            let (px, py) = (ox + p.x as f64, oy + p.y as f64);
+            if x >= px && y >= py && x < px + pc.ancho as f64 && y < py + pc.alto as f64 {
+                return Some((p.surface.wl_surface().clone(), (px, py)));
+            }
+        }
+        c.donde(w, h, x, y)?;
+        Some((self.arriba()?.wl_surface().clone(), (ox, oy)))
     }
 }
 
@@ -357,9 +424,17 @@ impl CompositorHandler for Anidado {
     /// what lets the buffer go straight back -- a compositor that held onto
     /// it would stall a client that only has two.
     fn commit(&mut self, surface: &WlSurface) {
-        if !self.es_la_de_arriba(surface) {
+        let cual = if self.es_la_de_arriba(surface) {
+            Cual::Ventana
+        } else if let Some(i) = self
+            .popups
+            .iter()
+            .position(|p| p.surface.wl_surface() == surface)
+        {
+            Cual::Popup(i)
+        } else {
             return;
-        }
+        };
         let buffer = with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             match attrs.current().buffer.take() {
@@ -370,7 +445,10 @@ impl CompositorHandler for Anidado {
         let Some(buffer) = buffer else { return };
         match copia(&buffer) {
             Ok(c) => {
-                self.cuadro = Some(c);
+                match cual {
+                    Cual::Ventana => self.cuadro = Some(c),
+                    Cual::Popup(i) => self.popups[i].cuadro = Some(c),
+                }
                 self.cambio = true;
             }
             Err(e) => {
@@ -436,9 +514,31 @@ impl XdgShellHandler for Anidado {
         self.da_el_foco();
     }
 
-    /// Popups are not shown yet, and saying so is better than drawing a menu
-    /// that is not where the client thinks it is.
-    fn new_popup(&mut self, _: PopupSurface, _: PositionerState) {}
+    /// A menu, a tooltip: it is drawn where its own positioner asks, beside
+    /// its parent. Helios does not move it to fit the window -- there is no
+    /// screen edge here to keep it away from, and a popup moved out from
+    /// under the pointer is worse than one clipped by the window.
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let caja = positioner.get_geometry();
+        surface.with_pending_state(|st| {
+            st.geometry = caja;
+        });
+        if surface.send_configure().is_err() {
+            return;
+        }
+        self.popups.push(Ventanuca {
+            surface,
+            x: caja.loc.x,
+            y: caja.loc.y,
+            cuadro: None,
+        });
+        self.cambio = true;
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.popups.retain(|p| p.surface != surface);
+        self.cambio = true;
+    }
 
     fn grab(
         &mut self,
@@ -498,6 +598,12 @@ fn copia(buffer: &WlBuffer) -> Result<Cuadro, String> {
         })
     })
     .map_err(|e| format!("the buffer could not be read: {e}"))?
+}
+
+/// Which of Helios' surfaces a commit is about.
+enum Cual {
+    Ventana,
+    Popup(usize),
 }
 
 /// The keyboard layout of the session: what labwc was started with, then
