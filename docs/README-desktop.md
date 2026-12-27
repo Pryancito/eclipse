@@ -432,8 +432,8 @@ Helios vive en `tools/helios`, crate propia, y usa `lunarbar` como biblioteca
 para el pintor, las fuentes y el cliente Wayland.
 
 **Una escena se puede usar, no solo mirar.** Un `campo` es la **pantalla**:
-enseña lo que guarda el campo que lleva por `nombre`, y su `texto` es con lo
-que empieza (un `texto` con `nombre` vale también, que es como se hacía antes). Un `boton` es una tecla, **con su rótulo dentro**, y lleva una `accion`
+una caja que enseña lo que guarda el campo que lleva por `nombre`, tan grande
+como quepa y pegado a su borde derecho, y su `texto` es con lo que empieza (un `texto` con `nombre` vale también, que es como se hacía antes). Un `boton` es una tecla, **con su rótulo dentro**, y lleva una `accion`
 —`escribe`, `borra`, `retrocede` o `calcula`— sobre el campo que nombra en
 `destino`; cualquier otra forma puede llevarla también. El nombre de un campo
 es además un hueco: `{pantalla}` en cualquier texto es lo que ese campo

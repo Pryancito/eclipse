@@ -240,9 +240,16 @@ impl Tipo {
     pub fn obligatorios(self) -> &'static [&'static str] {
         match self {
             Tipo::Texto => &["x", "y", "texto"],
+            // A display has a SIZE, and it is required for the same reason
+            // «texto» is required on a «boton»: on 27-dic the model wrote one
+            // without a «tam» and Helios drew the value in the default size,
+            // sixteen pixels in the top-left corner of a window 400 across.
+            // With a box, the value is drawn as large as fits it, so a
+            // display is the size the model drew, not the size it forgot.
+            //
             // «texto» is what it STARTS as, which is why it comes after the
             // name: first what the field is called, then what is in it.
-            Tipo::Campo => &["x", "y", "nombre", "texto"],
+            Tipo::Campo => &["x", "y", "ancho", "alto", "nombre", "texto"],
             Tipo::Boton => &["x", "y", "ancho", "alto", "texto"],
             Tipo::Rect | Tipo::Marco => &["x", "y", "ancho", "alto"],
             Tipo::Disco | Tipo::Anillo => &["x", "y", "diametro"],
@@ -905,7 +912,7 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
                 return Err(format!("«tam» is {}, outside {MIN_TAM}..{MAX_TAM}", el.tam));
             }
             huecos_conocidos(&el.texto, campos)?;
-            if t == Tipo::Boton {
+            if t == Tipo::Campo || t == Tipo::Boton {
                 positivo("ancho", el.ancho)?;
                 positivo("alto", el.alto)?;
                 finito("radio", el.radio)?;

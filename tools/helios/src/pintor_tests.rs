@@ -722,3 +722,68 @@ fn un_hueco_con_nombre_de_campo_se_rellena() {
     pintar(&mut cv2, &otra, &m, &est);
     assert_ne!(marcados(&cv2), con);
 }
+
+/// A display fills its box: the value is drawn as large as fits, against the
+/// right edge.
+///
+/// What it is for is Moebius' photo of 27-dic: the model wrote a display with
+/// no «tam» and Helios drew the value sixteen pixels high in the top-left
+/// corner of a window four hundred wide. A box cannot be forgotten -- the
+/// schema requires it -- and the size now comes from the box.
+#[test]
+fn un_campo_llena_su_caja_y_va_a_la_derecha() {
+    let es = Escena {
+        titulo: "c".into(),
+        ancho: 200,
+        alto: 100,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![Elemento {
+            tipo: "campo".into(),
+            x: 0.0,
+            y: 0.0,
+            ancho: 200.0,
+            alto: 100.0,
+            nombre: "p".into(),
+            texto: "7".into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    };
+    let m = Medidas::new(16);
+    let mut cv = Canvas::try_new(200, 100).unwrap();
+    pintar(&mut cv, &es, &m, &Estado::nueva(&es));
+    let mut buf = vec![0u8; 200 * 100 * 4];
+    assert!(cv.blit_argb(&mut buf));
+    let tinta: Vec<(usize, usize)> = (0..100)
+        .flat_map(|y| (0..200).map(move |x| (x, y)))
+        .filter(|(x, y)| buf[(y * 200 + x) * 4] > 64)
+        .collect();
+    assert!(!tinta.is_empty(), "the display drew nothing");
+    // Tall: a value with no «tam» used to come out at the default size, which
+    // is what made it a speck in the corner.
+    let alto =
+        tinta.iter().map(|(_, y)| *y).max().unwrap() - tinta.iter().map(|(_, y)| *y).min().unwrap();
+    assert!(alto > 25, "the value is {alto} pixels tall in a box of 100");
+    // And against the right edge, not the left.
+    let x0 = tinta.iter().map(|(x, _)| *x).min().unwrap();
+    assert!(
+        x0 > 100,
+        "the value starts at {x0} of 200: it is not right-aligned"
+    );
+    // A longer value is drawn smaller rather than running off the box.
+    let mut est = Estado::nueva(&es);
+    est.pulsa(&Elemento {
+        tipo: "boton".into(),
+        accion: "escribe".into(),
+        valor: "123456789012".into(),
+        destino: "p".into(),
+        ..Default::default()
+    });
+    let mut cv2 = Canvas::try_new(200, 100).unwrap();
+    pintar(&mut cv2, &es, &m, &est);
+    let mut buf2 = vec![0u8; 200 * 100 * 4];
+    assert!(cv2.blit_argb(&mut buf2));
+    let fuera = (0..100).any(|y| buf2[(y * 200 + 199) * 4] > 64);
+    assert!(!fuera, "the value runs to the very edge of its box");
+}

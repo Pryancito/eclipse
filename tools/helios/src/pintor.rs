@@ -134,15 +134,20 @@ fn girar(pts: &mut [(f32, f32)], cx: f32, cy: f32, grados: f32) {
 /// middle of the writing.
 const ALTURA_MAYUSCULA: f32 = 0.7;
 
-/// The size a key's label is drawn at: what the scene asked for, or the
-/// largest that fits the key with a margin.
+/// The size text inside a box is drawn at: the largest that fits it with a
+/// margin, and never more than the scene asked for.
+///
+/// The size that FITS always wins, even against a size the model wrote: a
+/// label that spills out of its key, or a display that runs off its own box,
+/// is worse than one drawn a little smaller than asked.
 fn tam_que_cabe(pedido: f32, ancho: f32, alto: f32, letras: f32) -> f32 {
-    if pedido != 0.0 {
-        return pedido.clamp(MIN_TAM, MAX_TAM);
-    }
     let por_alto = alto * 0.5;
     let por_ancho = (ancho * 0.8) / (letras * lunarbar::draw::TEXT_ADVANCE);
-    por_alto.min(por_ancho).clamp(MIN_TAM, MAX_TAM)
+    let cabe = por_alto.min(por_ancho).clamp(MIN_TAM, MAX_TAM);
+    if pedido != 0.0 {
+        return pedido.clamp(MIN_TAM, MAX_TAM).min(cabe);
+    }
+    cabe
 }
 
 /// The four corners of a rectangle, as a polygon — so a turning rectangle is
@@ -172,7 +177,26 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
         let (cx, cy) = centro(el, clase);
         let (cx, cy) = (cx + dx, cy + dy);
         match clase {
-            Tipo::Texto | Tipo::Campo => {
+            Tipo::Campo => {
+                // A display: the value, as large as its box allows and
+                // AGAINST ITS RIGHT EDGE, which is where a number is read
+                // from in anything that counts.
+                let s = m.rellena(&est.rellena(est.muestra(el).unwrap_or(&el.texto)));
+                let n = s.chars().count().max(1) as f32;
+                let px = tam_que_cabe(el.tam, el.ancho, el.alto, n);
+                let ancho = px * lunarbar::draw::TEXT_ADVANCE * n;
+                let margen = el.ancho * 0.05;
+                let x = el.x + dx + (el.ancho - margen - ancho).max(0.0);
+                let base = el.y + dy + el.alto / 2.0 + px * ALTURA_MAYUSCULA / 2.0;
+                cv.text_px(
+                    &s,
+                    x as i32,
+                    (base - px * lunarbar::draw::TEXT_BASELINE) as i32,
+                    px as i32,
+                    c,
+                );
+            }
+            Tipo::Texto => {
                 let px = if el.tam == 0.0 {
                     TAM
                 } else {
