@@ -547,6 +547,18 @@ levanta y le da el teclado**, y sólo la de arriba se dibuja como activa.
 Anidado sigue como estaba: una ventana llenando la de Helios, porque ahí la
 ventana **es** la ventana de Helios.
 
+**Mover, estirar y cambiar de ventana.** Con decoraciones del servidor la
+ventana no trae barra de título que arrastrar, así que **la tecla Super hace
+de barra**: `Super` + botón izquierdo mueve la ventana, `Super` + botón
+derecho la estira por la esquina de abajo a la derecha, y mientras dura el
+arrastre el ratón es de Helios (si no, un terminal se pondría a seleccionar
+texto mientras se mueve su propia ventana). Un cliente que pide él mismo que
+le muevan o le estiren la ventana (`xdg_toplevel.move` / `.resize`, que es lo
+que hace su propia barra de título o su menú de ventana) entra por el mismo
+sitio, con los bordes que diga. Ninguna ventana baja de 80 píxeles de lado:
+una ventana de dos píxeles no se puede volver a coger por ningún borde. Y
+**`Alt+Tab` trae la siguiente**, que con dos es ir y volver.
+
 **La barra ya tiene sus ventanas** (`zwlr_foreign_toplevel_manager_v1`, en
 `src/exteriores.rs`). `lunarbar` dibuja un botón por ventana abierta y los
 saca de ese protocolo; smithay no lo trae (sólo el `ext-foreign-toplevel-list`,

@@ -91,7 +91,10 @@ fn dice_lo_de_la_tarjeta(r: Result<(), String>) {
 fn lanza(o: helios::anidado::Orden, socket: &str) {
     let orden = match o {
         // Nothing to start: the key was already answered when it went down.
-        helios::anidado::Orden::Soltada => return,
+        // `Siguiente` (Alt+Tab) tampoco llega aqui, porque Helios lo hace el
+        // mismo; esta en el match para que añadir una orden nueva no se
+        // cuele sin pasar por este sitio.
+        helios::anidado::Orden::Soltada | helios::anidado::Orden::Siguiente => return,
         // The desktop's own wrapper, which is what every other path to a
         // terminal in Eclipse goes through (it finds foot, fixes the locale
         // and keeps a log). `HELIOSC_TERMINAL` for anyone who wants another.
