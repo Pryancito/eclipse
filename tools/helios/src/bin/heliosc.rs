@@ -104,6 +104,7 @@ fn lanza(o: helios::anidado::Orden, socket: &str) {
 
 fn main() {
     let (mut ancho, mut alto) = (helios::anidado::ANCHO, helios::anidado::ALTO);
+    let mut sesion = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -113,22 +114,32 @@ fn main() {
                     alto = h;
                 }
             }
+            // Helios as Eclipse's OWN session, on the hardware: no window
+            // and nobody underneath. `eclipse-helios-sesion` passes it.
+            "--sesion" | "--session" => sesion = true,
             "--ayuda" | "--help" | "-h" => {
                 eprintln!(
                     "heliosc: Helios como compositor anidado.\n\
                      \n\
-                     Uso: heliosc [--tam ANCHOxALTO]\n\
+                     Uso: heliosc [--tam ANCHOxALTO] [--sesion]\n\
                      \n\
                      Abre una ventana y sirve un socket de Wayland propio. Lo que\n\
                      se lance contra ese socket se pinta dentro de la ventana:\n\
                      \n\
                      \x20   heliosc &\n\
-                     \x20   WAYLAND_DISPLAY=helios-1 foot"
+                     \x20   WAYLAND_DISPLAY=helios-1 foot\n\
+                     \n\
+                     Con --sesion no abre ventana: toma la pantalla, el teclado y\n\
+                     el raton de la maquina. Es lo que arranca «desktop=helios»."
                 );
                 return;
             }
             otro => eprintln!("heliosc: «{otro}» no es una opcion; prueba --ayuda"),
         }
+    }
+
+    if sesion {
+        return en_la_maquina(ancho, alto);
     }
 
     // The server first: if the socket cannot be opened there is no point in
@@ -622,3 +633,179 @@ mod tests {
 
 wayland_client::delegate_noop!(Marco: ignore inhibit::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
 wayland_client::delegate_noop!(Marco: ignore inhibit::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
+
+// -- Helios as Eclipse's own session ----------------------------------------
+
+/// Helios on the hardware: no window, nobody underneath.
+///
+/// The same `Anidado` that serves clients inside labwc, with the machine's
+/// own screen, keyboard and mouse under it instead of a `wl_surface`. The
+/// loop is the nested one with two descriptors swapped: libinput in place of
+/// labwc's connection, and the frame copied into the card's scanout buffer
+/// in place of a `wl_buffer`.
+///
+/// **It writes `/run/helios-vivo` after its first frame**, and that is not a
+/// detail: `eclipse-helios-sesion` waits for exactly that and falls back to
+/// labwc without it. A Helios that comes up and never draws must not be
+/// allowed to keep the screen.
+#[cfg(feature = "sesion")]
+fn en_la_maquina(_ancho: u32, _alto: u32) {
+    use helios::pantalla::{Hecho, Pantalla, Teclas};
+    use smithay::backend::session::libseat::LibSeatSession;
+
+    let (mut sesion, _aviso) = match LibSeatSession::new() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "heliosc: no hay asiento que tomar ({e}).\n\
+                 Hace falta seatd corriendo y un sitio en el; es lo mismo que\n\
+                 espera labwc, y el servicio lo pide con «requires = seatd»."
+            );
+            std::process::exit(1);
+        }
+    };
+    let ruta = helios::pantalla::ruta_de_la_tarjeta();
+    let mut pantalla = match Pantalla::abre(&mut sesion, &ruta) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("heliosc: no se pudo tomar la pantalla: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (ancho, alto) = (pantalla.ancho, pantalla.alto);
+    eprintln!(
+        "heliosc: pantalla {ancho}x{alto} en {} (conector {:?})",
+        ruta.display(),
+        pantalla.conector
+    );
+    // Not fatal: a screen with no keyboard is still better than no session,
+    // and this says so instead of dying at the one moment nobody can read a
+    // log.
+    let (mut teclas, queja) = Teclas::abre(&sesion);
+    if let Some(q) = queja {
+        eprintln!("heliosc: sin teclado ni raton ({q}); la sesion sigue");
+    }
+
+    let mut display: Display<Anidado> = match Display::new() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("heliosc: no se pudo crear el display de Wayland: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut dh = display.handle();
+    let mut servidor = Anidado::nuevo(&dh);
+    servidor.abre_el_seat(&dh);
+    servidor.abre_la_pantalla(&dh, ancho, alto);
+    let socket = match ListeningSocket::bind_auto("helios", 1..32) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("heliosc: no se pudo abrir el socket: {e}");
+            std::process::exit(1);
+        }
+    };
+    let nombre = socket
+        .socket_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    eprintln!("heliosc: sirviendo en «{nombre}»");
+    // The session's own clients find it the way every Wayland client does.
+    std::env::set_var("WAYLAND_DISPLAY", &nombre);
+
+    let t0 = std::time::Instant::now();
+    let mut cuadro = vec![0u8; (ancho as usize) * (alto as usize) * 4];
+    let mut donde = (ancho as f64 / 2.0, alto as f64 / 2.0);
+    let mut vivo = false;
+    loop {
+        let _ = display.flush_clients();
+        let mut fds = [
+            libc::pollfd {
+                fd: socket.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: display.backend().poll_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: teclas.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // Sixteen milliseconds, not forever: Moebius does not want Helios
+        // paced by the monitor, and a scene that moves has to be repainted
+        // even when nobody touches anything.
+        unsafe { libc::poll(fds.as_mut_ptr(), 3, 16) };
+        if fds[0].revents & libc::POLLIN != 0 {
+            if let Ok(Some(f)) = socket.accept() {
+                let _ = dh.insert_client(f, Arc::new(Cliente::default()));
+            }
+        }
+        if display.dispatch_clients(&mut servidor).is_err() {
+            eprintln!("heliosc: el display de Wayland se cayo");
+            return;
+        }
+        let t = t0.elapsed().as_millis() as u32;
+        for h in teclas.lee() {
+            match h {
+                Hecho::Tecla(code, pulsada) => {
+                    if let Some(o) = servidor.tecla(code, pulsada, t) {
+                        lanza(o, &nombre);
+                    }
+                }
+                Hecho::Mueve(dx, dy) => {
+                    donde = helios::pantalla::mueve_el_puntero(donde, (dx, dy), ancho, alto);
+                    servidor.raton_en(ancho, alto, donde.0, donde.1, t);
+                }
+                Hecho::Boton(b, pulsado) => servidor.raton_boton(b, pulsado, t),
+                Hecho::Rueda(vertical, v) => {
+                    let eje = if vertical {
+                        smithay::backend::input::Axis::Vertical
+                    } else {
+                        smithay::backend::input::Axis::Horizontal
+                    };
+                    servidor.rueda(AxisFrame::new(t).value(eje, v));
+                }
+            }
+        }
+        if let Some(q) = servidor.queja.take() {
+            eprintln!("heliosc: {q}");
+        }
+        cuadro.fill(0);
+        servidor.compon(&mut cuadro, ancho, alto);
+        if let Err(e) = pantalla.presenta(&cuadro) {
+            eprintln!("heliosc: no se pudo pintar: {e}");
+            return;
+        }
+        servidor.listo(t);
+        if !vivo {
+            // Said once, after the FIRST frame is on the screen: the wrapper
+            // is waiting for this and gives the session back to labwc
+            // without it.
+            vivo = true;
+            let marca = helios::pantalla::marca_de_vivo();
+            match std::fs::write(&marca, b"helios\n") {
+                Ok(()) => eprintln!("heliosc: primer cuadro pintado"),
+                Err(e) => eprintln!(
+                    "heliosc: pintado, pero no se pudo escribir «{}» ({e}); \
+                     el envoltorio va a devolverle la sesion a labwc",
+                    marca.display()
+                ),
+            }
+        }
+    }
+}
+
+/// Without the `sesion` feature there is no back end to take the machine
+/// with, and saying so is better than an option that quietly does nothing.
+#[cfg(not(feature = "sesion"))]
+fn en_la_maquina(_ancho: u32, _alto: u32) {
+    eprintln!(
+        "heliosc: este binario no trae la sesion de Helios.\n\
+         Se construye con «--features sesion» (DRM, libinput y libseat)."
+    );
+    std::process::exit(1);
+}

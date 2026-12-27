@@ -898,6 +898,42 @@ espacio). Así `heliosd` contesta a Super+H en las dos sin duplicar el fichero.
 Bajo Helios **todavía no** arrancan `lunarbg` ni `lunarbar`: les falta
 `wlr-foreign-toplevel`.
 
+#### Qué hace `heliosc --sesion`
+
+El mismo servidor Wayland del compositor anidado, con la pantalla, el teclado
+y el ratón de la máquina debajo en vez de una ventana:
+
+- **El asiento, por libseat** (`seatd`, el mismo que usa labwc; por eso el
+  servicio lleva `requires = seatd` y espera a `/run/seatd.sock`). Es libseat
+  quien le da la tarjeta, así que no hace falta ser root para el DRM.
+- **La pantalla, por DRM/KMS**: `/dev/dri/card0` (`HELIOSC_TARJETA_DRM` la
+  cambia), el primer conector **con algo enchufado**, el modo que el monitor
+  prefiere y, si no declara ninguno, el mayor por área y refresco. El cuadro
+  se vuelca a un *dumb buffer* fila a fila **al `pitch` de la tarjeta**, que
+  no es el ancho por cuatro.
+- **Teclado y ratón, por libinput**. Si libinput no abre, lo dice y **la
+  sesión sigue**: una pantalla sin teclado se arregla por ssh; una máquina sin
+  pantalla, no. El puntero lo mueve Helios y nunca se sale del modo.
+- **Las dos teclas suyas valen igual**: Super+Enter abre un terminal y
+  Super+espacio el cajetín, aquí sin necesidad de pedirle nada a nadie, porque
+  debajo no hay otro compositor que las conteste antes.
+- **Tras el primer cuadro escribe `/run/helios-vivo`** (`HELIOS_VIVO` lo
+  mueve). Es lo único que distingue «Helios pinta» de «Helios arrancó», y es
+  lo que mira el envoltorio.
+- No va al ritmo del monitor (decisión suya): el bucle espera como mucho 16 ms
+  y repinta, pase algo o no.
+
+**El arranque de verdad no se ha podido probar ni aquí ni en la CI**: no hay
+`/dev/dri` en un contenedor. Lo que sí está probado es cada decisión (qué
+conector, qué modo, dónde cae una fila de píxeles, el nombre de la marca) y
+que sin Helios la sesión vuelve a labwc.
+
+`heliosc` se instala en la imagen construido con `--features sesion`, para el
+mismo triple gnu que `helios`: con `sesion` enlaza DRM, libinput, libseat y
+udev, que son C, así que tampoco puede ser el musl estático. Si su compilación
+falla, el xtask avisa e instala el resto: `desktop=helios` cae entonces a labwc
+en la primera cuenta atrás.
+
 `make vbox` arranca la **misma** sesión live que `make qemu` (`desktop=labwc`,
 initramfs con Mesa/labwc). El ISO (`make iso` / `./scripts/vbox-eclipse.sh --iso`)
 es el instalador: cmdline `desktop=none` y SFS sin escritorio, así que

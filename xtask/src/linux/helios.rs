@@ -93,6 +93,15 @@ pub fn cliente(triple: &str) -> PathBuf {
     salida(triple).join("helios")
 }
 
+/// Where the compositor is left, for the same gnu triple as the client.
+///
+/// `heliosc` cannot be the static musl binary either, and for the same kind
+/// of reason: with `--features sesion` it links libseat, libinput, libdrm
+/// and libudev, which are C.
+pub fn compositor(triple: &str) -> PathBuf {
+    salida(triple).join("heliosc")
+}
+
 /// `tools/helios/target/<triple>/release`.
 fn salida(triple: &str) -> PathBuf {
     crate_dir().join("target").join(triple).join("release")
@@ -133,6 +142,27 @@ pub fn construye(arch: &str, triple: &str, env: &[(String, String)]) {
         construye_estatico(triple, env);
         return;
     };
+    // `heliosc`: the nested compositor AND Helios' own session. Best-effort
+    // like the rest: an image without it is an image whose `desktop=helios`
+    // falls back to labwc on its own, which is exactly what the wrapper is
+    // there for.
+    println!("Compiling heliosc (Rust, {gnu})...");
+    let compositor_ok = Ext::new("cargo")
+        .current_dir(crate_dir())
+        .arg("build")
+        .arg("--release")
+        .arg("--bin")
+        .arg("heliosc")
+        .arg("--features")
+        .arg("sesion")
+        .arg("--target")
+        .arg(gnu)
+        .status()
+        .success();
+    if !compositor_ok {
+        eprintln!("warning: heliosc failed to build; «desktop=helios» will fall back to labwc");
+    }
+
     println!("Compiling helios with the GPU painter (Rust, {gnu})...");
     let status = Ext::new("cargo")
         .current_dir(crate_dir())
@@ -212,6 +242,29 @@ pub fn install(bin: &Path, triple: &str, arch: &str) {
     // not: an image whose wgpu build failed still gets a Helios that paints.
     let gnu = triple_cliente(arch).map(cliente).filter(|p| p.is_file());
     copia(bin, elige(binarios(triple), gnu));
+    // The compositor, when it was built.
+    copia_el_compositor(bin, triple_cliente(arch).map(compositor));
+}
+
+/// Copy `heliosc` into the image, if it was built.
+///
+/// Apart from [`copia`] because it is NOT one of [`BINARIOS`]: it has no
+/// static half to fall back to, and an image without it is a working image
+/// whose `desktop=helios` hands the screen back to labwc by itself. So a
+/// missing one is a line, never a failure.
+///
+/// Returns whether it copied, for the test.
+fn copia_el_compositor(bin: &Path, origen: Option<PathBuf>) -> bool {
+    match origen.filter(|p| p.is_file()) {
+        Some(c) => {
+            let _ = dir::rm(bin.join("heliosc"));
+            fs::copy(&c, bin.join("heliosc")).is_ok()
+        }
+        None => {
+            eprintln!("warning: heliosc not built; «desktop=helios» will fall back to labwc");
+            false
+        }
+    }
 }
 
 /// The copy itself, over paths the caller chose.
