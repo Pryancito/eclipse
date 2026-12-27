@@ -88,6 +88,19 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 #[derive(Default)]
 struct Visita {
     compositor: Option<cp::wl_compositor::WlCompositor>,
+    asiento: Option<cp::wl_seat::WlSeat>,
+    /// What the seat said it has.
+    capacidades: Option<cp::wl_seat::Capability>,
+    /// Whether a keymap arrived, which is a client's first requirement.
+    keymap: bool,
+    /// The surface the keys were handed to.
+    foco: bool,
+    /// Every key as it reached the client: code and whether it is pressed.
+    teclas: Vec<(u32, bool)>,
+    /// Where the pointer was put, in the client's OWN coordinates.
+    puntero: Vec<(f64, f64)>,
+    botones: Vec<(u32, bool)>,
+    ruedas: Vec<f64>,
     shm: Option<cp::wl_shm::WlShm>,
     wm: Option<xdg_wm_base::XdgWmBase>,
     /// The size Helios asked this window to be.
@@ -119,6 +132,7 @@ impl Dispatch<cp::wl_registry::WlRegistry, ()> for Visita {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => st.wm = Some(reg.bind(name, version.min(2), qh, ())),
+                "wl_seat" => st.asiento = Some(reg.bind(name, version.min(5), qh, ())),
                 _ => {}
             }
         }
@@ -195,6 +209,76 @@ impl Dispatch<cp::wl_callback::WlCallback, ()> for Visita {
     }
 }
 
+impl Dispatch<cp::wl_seat::WlSeat, ()> for Visita {
+    fn event(
+        st: &mut Self,
+        _: &cp::wl_seat::WlSeat,
+        ev: cp::wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Visita>,
+    ) {
+        if let cp::wl_seat::Event::Capabilities {
+            capabilities: wayland_client::WEnum::Value(c),
+        } = ev
+        {
+            st.capacidades = Some(c);
+        }
+    }
+}
+
+impl Dispatch<cp::wl_keyboard::WlKeyboard, ()> for Visita {
+    fn event(
+        st: &mut Self,
+        _: &cp::wl_keyboard::WlKeyboard,
+        ev: cp::wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Visita>,
+    ) {
+        match ev {
+            cp::wl_keyboard::Event::Keymap { .. } => st.keymap = true,
+            cp::wl_keyboard::Event::Enter { .. } => st.foco = true,
+            cp::wl_keyboard::Event::Leave { .. } => st.foco = false,
+            cp::wl_keyboard::Event::Key { key, state, .. } => st.teclas.push((
+                key,
+                state == wayland_client::WEnum::Value(cp::wl_keyboard::KeyState::Pressed),
+            )),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<cp::wl_pointer::WlPointer, ()> for Visita {
+    fn event(
+        st: &mut Self,
+        _: &cp::wl_pointer::WlPointer,
+        ev: cp::wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Visita>,
+    ) {
+        match ev {
+            cp::wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | cp::wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => st.puntero.push((surface_x, surface_y)),
+            cp::wl_pointer::Event::Button { button, state, .. } => st.botones.push((
+                button,
+                state == wayland_client::WEnum::Value(cp::wl_pointer::ButtonState::Pressed),
+            )),
+            cp::wl_pointer::Event::Axis { value, .. } => st.ruedas.push(value),
+            _ => {}
+        }
+    }
+}
+
 wayland_client::delegate_noop!(Visita: ignore cp::wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(Visita: ignore cp::wl_shm::WlShm);
 wayland_client::delegate_noop!(Visita: ignore cp::wl_shm_pool::WlShmPool);
@@ -227,7 +311,8 @@ impl Banco {
     fn nuevo() -> Banco {
         let display: Display<Anidado> = Display::new().expect("the server could not be created");
         let dh = display.handle();
-        let servidor = Anidado::nuevo(&dh);
+        let mut servidor = Anidado::nuevo(&dh);
+        servidor.abre_el_seat(&dh);
         let (del_cliente, del_servidor) = UnixStream::pair().expect("no socket pair");
         display
             .handle()
@@ -419,4 +504,131 @@ fn un_buffer_sin_alfa_sale_opaco() {
     for (i, p) in c.pixeles.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(*p, [0x11, 0x22, 0x33, 0xff], "pixel {i} is not opaque");
     }
+}
+
+#[test]
+fn el_punto_de_la_ventana_se_traduce_al_cuadro_del_cliente() {
+    // A 4x3 frame in a 10x10 window sits at (3,3), so a click at (5,4) of the
+    // window is (2,1) of the client. Getting this wrong puts every click in
+    // the client's top-left corner, which looks like it works.
+    let c = cuadro(4, 3, 0);
+    assert_eq!(c.donde(10, 10, 5.0, 4.0), Some((2.0, 1.0)));
+    assert_eq!(c.donde(10, 10, 3.0, 3.0), Some((0.0, 0.0)));
+    // The background around it is not the client's.
+    assert_eq!(c.donde(10, 10, 2.9, 4.0), None);
+    assert_eq!(c.donde(10, 10, 7.0, 4.0), None);
+    assert_eq!(c.donde(10, 10, 5.0, 6.0), None);
+    // The pointer having left is sent as a point outside everything.
+    assert_eq!(c.donde(10, 10, -1.0, -1.0), None);
+    // And a window with nothing in it swallows nothing.
+    assert_eq!(Cuadro::default().donde(10, 10, 5.0, 5.0), None);
+}
+
+#[test]
+fn al_cliente_le_llegan_las_teclas_y_el_raton() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    let comp = b.visita.compositor.clone().unwrap();
+    let shm = b.visita.shm.clone().unwrap();
+    let wm = b.visita.wm.clone().unwrap();
+    let asiento = b.visita.asiento.clone().expect("no wl_seat");
+    b.bombea();
+
+    // A seat with both capabilities, or a client will not even ask for them.
+    let caps = b.visita.capacidades.expect("the seat said nothing");
+    assert!(caps.contains(cp::wl_seat::Capability::Keyboard), "{caps:?}");
+    assert!(caps.contains(cp::wl_seat::Capability::Pointer), "{caps:?}");
+    let _kbd = asiento.get_keyboard(&qh, ());
+    let _ptr = asiento.get_pointer(&qh, ());
+
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let _top = xs.get_toplevel(&qh, ());
+    sup.commit();
+    b.bombea();
+
+    // A keymap and the focus: the two things a client needs before a key
+    // means anything to it.
+    assert!(b.visita.keymap, "no keymap arrived");
+    assert!(b.visita.foco, "the keys were not handed to the window");
+
+    // A frame, so that there is something to point at.
+    let (w, h) = (4u32, 3u32);
+    let bytes = (w * h * 4) as usize;
+    let (_mapa, fd) = lunarbar::proc::map_shm_pool(bytes, "prueba").expect("no shm");
+    let pool = shm.create_pool(fd.as_fd(), bytes as i32, &qh, ());
+    let buf = pool.create_buffer(
+        0,
+        w as i32,
+        h as i32,
+        (w * 4) as i32,
+        cp::wl_shm::Format::Argb8888,
+        &qh,
+        (),
+    );
+    pool.destroy();
+    sup.attach(Some(&buf), 0, 0);
+    sup.commit();
+    b.bombea();
+
+    // A key, as labwc would send it: the Wayland keycode, not a character.
+    // The client applies its own keymap, as it does with a real compositor.
+    b.servidor.tecla(lunarbar::keys::KEY_ENTER_WL, true, 11);
+    b.servidor.tecla(lunarbar::keys::KEY_ENTER_WL, false, 12);
+    b.bombea();
+    assert_eq!(
+        b.visita.teclas,
+        vec![
+            (lunarbar::keys::KEY_ENTER_WL, true),
+            (lunarbar::keys::KEY_ENTER_WL, false)
+        ],
+        "the key did not reach the client as it came"
+    );
+
+    // And the pointer, translated into the client's own frame: the window is
+    // 10x10, the frame 4x3, so it sits at (3,3).
+    b.servidor.raton_en(10, 10, 5.0, 4.0, 13);
+    b.bombea();
+    assert_eq!(
+        b.visita.puntero.last().copied(),
+        Some((2.0, 1.0)),
+        "the pointer did not land where it was clicked"
+    );
+    b.servidor.raton_boton(lunarbar::keys::BTN_LEFT, true, 14);
+    b.servidor.rueda(
+        smithay::input::pointer::AxisFrame::new(15)
+            .value(smithay::backend::input::Axis::Vertical, 10.0),
+    );
+    b.bombea();
+    assert_eq!(b.visita.botones, vec![(lunarbar::keys::BTN_LEFT, true)]);
+    assert_eq!(b.visita.ruedas, vec![10.0]);
+
+    // A click on the background around the frame is not the client's, and is
+    // not sent as a click at its edge.
+    let antes = b.visita.botones.len();
+    b.servidor.raton_en(10, 10, 0.0, 0.0, 16);
+    b.servidor.raton_boton(lunarbar::keys::BTN_LEFT, true, 17);
+    b.bombea();
+    assert_eq!(b.visita.botones.len(), antes, "a click outside got through");
+}
+
+#[test]
+fn el_teclado_del_cliente_usa_la_distribucion_de_la_sesion() {
+    // labwc is started with `XKB_DEFAULT_LAYOUT=es` in Eclipse, and a nested
+    // compositor that handed its clients a US keymap would turn every «ñ» and
+    // every accent into another character -- and look like a bug in the
+    // client, not here.
+    assert_eq!(distribucion_de(Some("es"), None), "es");
+    assert_eq!(distribucion_de(Some(" es \n"), Some("us")), "es");
+    // Then what `eclipse-kbd` persisted.
+    assert_eq!(distribucion_de(None, Some("us\n")), "us");
+    assert_eq!(distribucion_de(Some(""), Some("es")), "es");
+    // A file with anything but a bare word on its first line is not a layout.
+    assert_eq!(
+        distribucion_de(None, Some("language=no\nes\n")),
+        XkbConfig::default().layout
+    );
+    assert_eq!(distribucion_de(None, None), XkbConfig::default().layout);
 }

@@ -11,12 +11,14 @@
 //! WAYLAND_DISPLAY=helios-1 foot   # or any other Wayland program
 //! ```
 //!
-//! This is the first half of the nested compositor: the window of the program
-//! that connects is shown and kept up to date, and its frame callbacks are
-//! answered so that it goes on drawing. What is NOT here yet is input --
-//! nothing is forwarded to the client, so a terminal shows but does not
-//! type-- and popups, which are accepted and not placed. Both are the next
-//! batch, and neither can be checked anywhere but on a desktop.
+//! The window of the program that connects is shown and kept up to date, its
+//! frame callbacks are answered so that it goes on drawing, and **the keyboard
+//! and the pointer reach it**: what labwc sends to this window is forwarded
+//! on, with the pointer translated into the client's own frame. What is NOT
+//! here yet is placing popups, which are accepted and not drawn.
+//!
+//! Note that no key closes this window: every key belongs to the client, and
+//! a terminal needs Esc. It is closed the way any window is, from labwc.
 //!
 //! The server half lives in `helios::anidado`; this file is the window and
 //! the loop that drives both halves.
@@ -28,13 +30,13 @@ use std::time::Instant;
 use helios::anidado::{Anidado, Cliente};
 use lunarbar::draw::Rgb;
 use lunarbar::fill_guard;
-use lunarbar::keys::KEY_ESC_WL;
 use lunarbar::proc::{map_shm_pool, pool_geometry};
+use smithay::input::pointer::AxisFrame;
 use smithay::reexports::wayland_server::{Display, ListeningSocket};
 use wayland_client::{
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, QueueHandle, WEnum,
 };
@@ -44,6 +46,23 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 /// this one: the same near-black the scenes use, so a nested window does not
 /// look like a hole.
 const FONDO: Rgb = (0x08, 0x0e, 0x1a);
+
+/// What labwc sent to this window, waiting to be handed to the client.
+///
+/// A queue rather than a call straight through, because the two halves are two
+/// different borrows: the client's events arrive with only `Marco` in hand and
+/// the server is the one that needs them. Draining it in the loop keeps that
+/// plain instead of threading the server through every handler.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Entrada {
+    /// A key: Wayland keycode, pressed, and when.
+    Tecla(u32, bool, u32),
+    /// Where the pointer is, in this window's own coordinates. Negative is
+    /// the pointer having left.
+    Donde(f64, f64, u32),
+    Boton(u32, bool, u32),
+    Rueda(wl_pointer::Axis, f64, u32),
+}
 
 const MIN_W: i32 = 160;
 const MIN_H: i32 = 120;
@@ -88,6 +107,7 @@ fn main() {
     };
     let mut dh = display.handle();
     let mut servidor = Anidado::nuevo(&dh);
+    servidor.abre_el_seat(&dh);
     let socket = match ListeningSocket::bind_auto("helios", 1..32) {
         Ok(s) => s,
         Err(e) => {
@@ -112,6 +132,7 @@ fn main() {
         wm: None,
         seat: None,
         teclado: None,
+        raton: None,
         superficie: None,
         xdg: None,
         toplevel: None,
@@ -123,6 +144,7 @@ fn main() {
         h: 0,
         hecho: false,
         pinta: true,
+        entrada: Vec::new(),
     };
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
@@ -193,9 +215,6 @@ fn main() {
             eprintln!("heliosc: el servidor Wayland se ha caido");
             break;
         }
-        if let Some(q) = servidor.queja.take() {
-            eprintln!("heliosc: {q}");
-        }
         if queue.dispatch_pending(&mut st).is_err() {
             break;
         }
@@ -206,6 +225,24 @@ fn main() {
             if queue.dispatch_pending(&mut st).is_err() {
                 break;
             }
+        }
+        // What labwc sent to this window goes to the client, in order.
+        for e in st.entrada.drain(..) {
+            match e {
+                Entrada::Tecla(code, pulsada, t) => servidor.tecla(code, pulsada, t),
+                Entrada::Donde(x, y, t) => servidor.raton_en(st.w, st.h, x, y, t),
+                Entrada::Boton(b, pulsado, t) => servidor.raton_boton(b, pulsado, t),
+                Entrada::Rueda(eje, v, t) => {
+                    let eje = match eje {
+                        wl_pointer::Axis::VerticalScroll => smithay::backend::input::Axis::Vertical,
+                        _ => smithay::backend::input::Axis::Horizontal,
+                    };
+                    servidor.rueda(AxisFrame::new(t).value(eje, v));
+                }
+            }
+        }
+        if let Some(q) = servidor.queja.take() {
+            eprintln!("heliosc: {q}");
         }
         if servidor.cambio || st.pinta {
             servidor.cambio = false;
@@ -242,6 +279,7 @@ struct Marco {
     wm: Option<xdg_wm_base::XdgWmBase>,
     seat: Option<wl_seat::WlSeat>,
     teclado: Option<wl_keyboard::WlKeyboard>,
+    raton: Option<wl_pointer::WlPointer>,
     superficie: Option<wl_surface::WlSurface>,
     xdg: Option<xdg_surface::XdgSurface>,
     toplevel: Option<xdg_toplevel::XdgToplevel>,
@@ -253,6 +291,7 @@ struct Marco {
     h: u32,
     hecho: bool,
     pinta: bool,
+    entrada: Vec<Entrada>,
 }
 
 impl Marco {
@@ -418,6 +457,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for Marco {
             if caps.contains(wl_seat::Capability::Keyboard) && st.teclado.is_none() {
                 st.teclado = Some(seat.get_keyboard(qh, ()));
             }
+            if caps.contains(wl_seat::Capability::Pointer) && st.raton.is_none() {
+                st.raton = Some(seat.get_pointer(qh, ()));
+            }
         }
     }
 }
@@ -431,17 +473,65 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Marco {
         _: &Connection,
         _: &QueueHandle<Marco>,
     ) {
-        // Nothing is forwarded to the nested client yet, so the only key this
-        // window answers is the one that closes it.
+        // Every key belongs to the nested client, this window keeps none for
+        // itself, and the modifiers are not forwarded: smithay keeps the xkb
+        // state from the keys themselves, so sending labwc's modifier state
+        // on top would count every Shift twice.
         if let wl_keyboard::Event::Key {
             key,
-            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            state: WEnum::Value(estado),
+            time,
             ..
         } = ev
         {
-            if key == KEY_ESC_WL {
-                st.hecho = true;
-            }
+            st.entrada.push(Entrada::Tecla(
+                key,
+                estado == wl_keyboard::KeyState::Pressed,
+                time,
+            ));
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Marco {
+    fn event(
+        st: &mut Self,
+        _: &wl_pointer::WlPointer,
+        ev: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Marco>,
+    ) {
+        match ev {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            } => st.entrada.push(Entrada::Donde(surface_x, surface_y, 0)),
+            wl_pointer::Event::Motion {
+                time,
+                surface_x,
+                surface_y,
+            } => st.entrada.push(Entrada::Donde(surface_x, surface_y, time)),
+            // The pointer leaving is sent as a move to nowhere, which is what
+            // makes a client's hover stop when it should.
+            wl_pointer::Event::Leave { .. } => st.entrada.push(Entrada::Donde(-1.0, -1.0, 0)),
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(estado),
+                time,
+                ..
+            } => st.entrada.push(Entrada::Boton(
+                button,
+                estado == wl_pointer::ButtonState::Pressed,
+                time,
+            )),
+            wl_pointer::Event::Axis {
+                time,
+                axis: WEnum::Value(eje),
+                value,
+            } => st.entrada.push(Entrada::Rueda(eje, value, time)),
+            _ => {}
         }
     }
 }

@@ -26,10 +26,16 @@
 //! rows is twenty lines and no dependency. A client that offers only dmabuf
 //! is not served -- it is told so -- and that is the honest state of it.
 
-use smithay::input::{SeatHandler, SeatState};
+use smithay::backend::input::ButtonState;
+use smithay::input::keyboard::{KeyboardHandle, Keycode, XkbConfig};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle,
+};
+use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
+use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     with_states, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
@@ -87,6 +93,39 @@ impl Cuadro {
     }
 }
 
+impl Cuadro {
+    /// Where a point of Helios' window falls inside the client's frame, or
+    /// `None` if it falls on the background around it.
+    ///
+    /// The frame is centred and not scaled, so this is the offset of
+    /// `vuelca` read backwards. Without it every click would land in the
+    /// client's top-left corner, which is the kind of wrong that looks like
+    /// it works.
+    pub fn donde(&self, w: u32, h: u32, x: f64, y: f64) -> Option<(f64, f64)> {
+        let (ox, oy) = self.origen(w, h)?;
+        let (cx, cy) = (x - ox, y - oy);
+        (cx >= 0.0 && cy >= 0.0 && cx < self.ancho as f64 && cy < self.alto as f64)
+            .then_some((cx, cy))
+    }
+
+    /// The top-left corner of the client's frame inside Helios' window.
+    ///
+    /// This is what the pointer is given as the surface's position: smithay
+    /// subtracts it from the pointer's own place to get the coordinate the
+    /// client is told. Handing it the already-translated point instead
+    /// subtracts twice, and the client sees the pointer drift away from where
+    /// it really is -- which is how this was got wrong the first time.
+    pub fn origen(&self, w: u32, h: u32) -> Option<(f64, f64)> {
+        if self.ancho == 0 || self.alto == 0 {
+            return None;
+        }
+        Some((
+            ((w as f64 - self.ancho as f64) / 2.0).floor(),
+            ((h as f64 - self.alto as f64) / 2.0).floor(),
+        ))
+    }
+}
+
 /// Per-client state. smithay keeps one of these for every program that
 /// connects, and drops it with the client.
 #[derive(Default)]
@@ -117,6 +156,13 @@ pub struct Anidado {
     pub cambio: bool,
     /// What a client that offers a buffer Helios cannot read is told, once.
     pub queja: Option<String>,
+    /// The keyboard Helios hands out, if xkb could build a keymap.
+    pub teclado: Option<KeyboardHandle<Anidado>>,
+    /// The pointer Helios hands out.
+    pub raton: Option<PointerHandle<Anidado>>,
+    /// Where the pointer was last seen inside the client's frame, so that a
+    /// click can be sent with a position even if nothing moved since.
+    pub donde: Option<(f64, f64)>,
 }
 
 impl Anidado {
@@ -133,7 +179,128 @@ impl Anidado {
             cuadro: None,
             cambio: false,
             queja: None,
+            teclado: None,
+            raton: None,
+            donde: None,
         }
+    }
+
+    /// Give the clients a keyboard and a pointer.
+    ///
+    /// Apart on purpose: a `Seat` needs the state it hangs off to be in its
+    /// final place, and a keyboard can fail (xkb builds the keymap by reading
+    /// files that a trimmed-down root may not carry). When it fails the
+    /// pointer still works, which is better than no input at all.
+    pub fn abre_el_seat(&mut self, dh: &DisplayHandle) {
+        let mut seat: Seat<Anidado> = self.seat.new_wl_seat(dh, "helios");
+        self.raton = Some(seat.add_pointer());
+        // The same layout the session uses. labwc is started with
+        // `XKB_DEFAULT_LAYOUT` (`es` in Eclipse), and a nested compositor
+        // that handed its clients a US keymap would turn every accented key
+        // into the wrong character -- and look like a bug in the client.
+        let distribucion = distribucion();
+        let xkb = XkbConfig {
+            layout: &distribucion,
+            ..XkbConfig::default()
+        };
+        match seat.add_keyboard(xkb, 200, 25) {
+            Ok(k) => self.teclado = Some(k),
+            Err(e) => {
+                self.queja = Some(format!(
+                    "no keyboard: xkb could not build a «{distribucion}» keymap ({e})"
+                ))
+            }
+        }
+    }
+
+    /// A key, as it arrived from labwc.
+    ///
+    /// The code is a Wayland keycode (evdev), and xkb counts from eight more
+    /// than that. smithay keeps the xkb state, so what is forwarded is the
+    /// key, never a character: the client applies its own keymap, as it does
+    /// when it talks to a real compositor.
+    pub fn tecla(&mut self, code: u32, pulsada: bool, tiempo: u32) {
+        let Some(k) = self.teclado.clone() else {
+            return;
+        };
+        let estado = if pulsada {
+            smithay::backend::input::KeyState::Pressed
+        } else {
+            smithay::backend::input::KeyState::Released
+        };
+        k.input::<(), _>(
+            self,
+            Keycode::new(code + 8),
+            estado,
+            SERIAL_COUNTER.next_serial(),
+            tiempo,
+            |_, _, _| smithay::input::keyboard::FilterResult::Forward,
+        );
+    }
+
+    /// Who the keys go to: the window on show.
+    pub fn da_el_foco(&mut self) {
+        let Some(k) = self.teclado.clone() else {
+            return;
+        };
+        let sup = self.arriba().map(|t| t.wl_surface().clone());
+        k.set_focus(self, sup, SERIAL_COUNTER.next_serial());
+    }
+
+    /// The pointer at a point of Helios' window.
+    pub fn raton_en(&mut self, w: u32, h: u32, x: f64, y: f64, tiempo: u32) {
+        let Some(p) = self.raton.clone() else { return };
+        let c = self.cuadro.clone();
+        let dentro = c
+            .as_ref()
+            .and_then(|c| c.donde(w, h, x, y))
+            .filter(|_| self.arriba().is_some());
+        self.donde = dentro;
+        let foco = dentro
+            .and_then(|_| c.as_ref().and_then(|c| c.origen(w, h)))
+            .and_then(|o| self.arriba().map(|t| (t.wl_surface().clone(), o.into())));
+        p.motion(
+            self,
+            foco,
+            &MotionEvent {
+                location: (x, y).into(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: tiempo,
+            },
+        );
+        p.frame(self);
+    }
+
+    /// A pointer button, with the position the pointer was last at.
+    pub fn raton_boton(&mut self, boton: u32, pulsado: bool, tiempo: u32) {
+        let Some(p) = self.raton.clone() else { return };
+        if self.donde.is_none() {
+            return;
+        }
+        p.button(
+            self,
+            &ButtonEvent {
+                button: boton,
+                state: if pulsado {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+                serial: SERIAL_COUNTER.next_serial(),
+                time: tiempo,
+            },
+        );
+        p.frame(self);
+    }
+
+    /// A scroll, forwarded as it came.
+    pub fn rueda(&mut self, cuadro: AxisFrame) {
+        let Some(p) = self.raton.clone() else { return };
+        if self.donde.is_none() {
+            return;
+        }
+        p.axis(self, cuadro);
+        p.frame(self);
     }
 
     /// The window on show: the most recent one.
@@ -224,6 +391,13 @@ impl SeatHandler for Anidado {
     fn seat_state(&mut self) -> &mut SeatState<Anidado> {
         &mut self.seat
     }
+
+    fn focus_changed(&mut self, _: &Seat<Anidado>, _: Option<&WlSurface>) {}
+
+    /// The cursor the client asks for is ignored: Helios is a client of labwc
+    /// too, and labwc draws the pointer over this window. Setting one here
+    /// would be a second cursor that nobody sees.
+    fn cursor_image(&mut self, _: &Seat<Anidado>, _: CursorImageStatus) {}
 }
 
 impl BufferHandler for Anidado {
@@ -251,12 +425,15 @@ impl XdgShellHandler for Anidado {
         surface.send_configure();
         self.ventanas.push(surface);
         self.cambio = true;
+        self.da_el_foco();
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.ventanas.retain(|t| t != &surface);
         self.cuadro = None;
         self.cambio = true;
+        self.donde = None;
+        self.da_el_foco();
     }
 
     /// Popups are not shown yet, and saying so is better than drawing a menu
@@ -323,7 +500,38 @@ fn copia(buffer: &WlBuffer) -> Result<Cuadro, String> {
     .map_err(|e| format!("the buffer could not be read: {e}"))?
 }
 
+/// The keyboard layout of the session: what labwc was started with, then
+/// what `eclipse-kbd` persisted, and failing both whatever xkb defaults to.
+fn distribucion() -> String {
+    distribucion_de(
+        std::env::var("XKB_DEFAULT_LAYOUT").ok().as_deref(),
+        std::fs::read_to_string("/etc/eclipse/keyboard")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The choice itself, apart from where the two answers come from, so that it
+/// can be checked without touching the environment of the whole test run.
+fn distribucion_de(env: Option<&str>, fichero: Option<&str>) -> String {
+    if let Some(l) = env.map(str::trim).filter(|l| !l.is_empty()) {
+        return l.to_string();
+    }
+    // `/etc/eclipse/keyboard` is written by `eclipse-kbd` and can hold other
+    // preferences besides the layout, so only a bare word on the first line
+    // is believed.
+    if let Some(l) = fichero
+        .and_then(|c| c.lines().next())
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return l.to_string();
+    }
+    XkbConfig::default().layout.to_string()
+}
+
 smithay::delegate_compositor!(Anidado);
+smithay::delegate_seat!(Anidado);
 smithay::delegate_shm!(Anidado);
 smithay::delegate_xdg_shell!(Anidado);
 
