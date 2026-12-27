@@ -18,14 +18,24 @@
 //   local      1 KiB of local memory for each thread: video memory the driver
 //              hands out by SM, where a kernel keeps what does not fit in
 //              registers
-//   calls      a function that calls itself: return addresses, which live in
-//              local memory
+//   hold       the same, kept there for a while before it is read: what
+//              something else writes over it, or a context switch loses, shows
+//   regs       200 registers for each thread, so the whole register file
+//   diverge    the threads of a warp each going round a different number of
+//              times, registers only
+//   level      a function that calls itself, all threads to the same depth:
+//              return addresses, which live in local memory
+//   calls      the same, each thread to a different depth
+//
+// A step that ends in an error says nothing of where, so it is run again on
+// one SM at a time, with a new context after each error.
 //
 // Wrong always on one SM in the steps that use only registers: that SM, or
 // how it is powered. Wrong only in `local` or `calls`: the memory behind it,
 // which is the kernel's to map.
 //
-// Usage: cuda-sm [SECONDS]   for each step (3). Every GPU in turn;
+// Usage: cuda-sm [SECONDS [STEP...]]   for each step (3), only the steps
+// named and in that order. Every GPU in turn;
 // CUDA_VISIBLE_DEVICES picks them as usual. Status 1 when a block was wrong.
 //
 // Build on Eclipse OS itself: cc -O2 -o /tmp/cuda-sm tools/cuda-probe/cuda-sm.c -ldl
@@ -58,18 +68,40 @@ static int (*c_err_name)(int, const char **);
 
 enum { BLOCKS = 8192, THREADS = 256, SMS = 512 };
 
-// Every kernel is (out, turns): out[2 * block] is the sum of what its threads
-// got and out[2 * block + 1] the SM. %r1 is the thread, %r2 the block, %r3
+// Every kernel is (out, turns, only): out[2 * block] is the sum of what its threads
+// got and out[2 * block + 1] the SM.
+// With `only` not -1, blocks on any other SM do nothing and add 65536 to
+// it. %r1 is the thread, %r2 the block, %r3
 // the turns, %r9 the thread's result.
 #define HEAD(name)                                                                                                     \
-    ".visible .entry " name "(.param .u64 out, .param .u32 turns)\n{\n"                                                \
-    ".reg .b32 %r<40>;\n.reg .u64 %d<12>;\n.reg .f32 %f<16>;\n.reg .f16 %h<8>;\n.reg .pred %p<4>;\n"
+    ".visible .entry " name "(.param .u64 out, .param .u32 turns, .param .u32 only)\n{\n"                                                \
+    ".reg .b32 %r<40>;\n.reg .u64 %d<12>;\n.reg .f32 %f<16>;\n.reg .f16 %h<8>;\n.reg .pred %p<8>;\n"
 #define START                                                                                                          \
-    "mov.u32 %r1, %tid.x;\nmov.u32 %r2, %ctaid.x;\nld.param.u32 %r3, [turns];\nmov.u32 %r9, 0;\nmov.u32 %r4, 0;\n"
+    "mov.u32 %r1, %tid.x;\nmov.u32 %r2, %ctaid.x;\nld.param.u32 %r3, [turns];\nmov.u32 %r9, 0;\nmov.u32 %r4, 0;\n"         \
+    "mov.u32 %r33, 0;\nmov.u32 %r31, %smid;\nld.param.u32 %r32, [only];\nsetp.ne.s32 %p4, %r32, -1;\n"                    \
+    "setp.ne.u32 %p5, %r32, %r31;\nand.pred %p4, %p4, %p5;\n@%p4 mov.u32 %r33, 65536;\n@%p4 bra done;\n"
 #define FINISH                                                                                                         \
-    "ld.param.u64 %d1, [out];\ncvta.to.global.u64 %d1, %d1;\nmul.wide.u32 %d2, %r2, 8;\nadd.s64 %d1, %d1, %d2;\n"      \
-    "atom.global.add.u32 %r30, [%d1], %r9;\nmov.u32 %r31, %smid;\nst.global.u32 [%d1+4], %r31;\nret;\n}\n"
+    "done:\nld.param.u64 %d1, [out];\ncvta.to.global.u64 %d1, %d1;\nmul.wide.u32 %d2, %r2, 8;\nadd.s64 %d1, %d1, %d2;\n"      \
+    "atom.global.add.u32 %r30, [%d1], %r9;\nadd.u32 %r31, %r31, %r33;\nst.global.u32 [%d1+4], %r31;\nret;\n}\n"
 #define AGAIN "add.u32 %r4, %r4, 1;\nsetp.lt.u32 %p1, %r4, %r3;\n@%p1 bra turn;\n"
+
+// Every thread writes 1 KiB of its own local memory, and then counts the words
+// that are not what it wrote.
+#define OWN(what, at)                                                                                                  \
+    what ":\n"                                                                                                         \
+    "mad.lo.u32 %r11, %r2, 256, %r1;\nmad.lo.u32 %r12, %r11, 256, %r10;\nadd.u32 %r12, %r12, " at ";\n"                  \
+    "mul.lo.u32 %r12, %r12, -1640531527;\nshl.b32 %r13, %r10, 2;\nmov.u32 %r14, own;\nadd.u32 %r13, %r13, %r14;\n"
+#define PUT(at)                                                                                                        \
+    "mov.u32 %r10, 0;\n" OWN("put", at)                                                                                \
+    "st.local.u32 [%r13], %r12;\nadd.u32 %r10, %r10, 1;\nsetp.lt.u32 %p2, %r10, 256;\n@%p2 bra put;\n"
+#define TAKE(at)                                                                                                       \
+    "mov.u32 %r10, 0;\n" OWN("get", at)                                                                                \
+    "ld.local.u32 %r15, [%r13];\nsetp.ne.u32 %p3, %r15, %r12;\nselp.u32 %r16, 1, 0, %p3;\n"                            \
+    "add.u32 %r9, %r9, %r16;\nadd.u32 %r10, %r10, 1;\nsetp.lt.u32 %p2, %r10, 256;\n@%p2 bra get;\n"
+#define CALL(depth)                                                                                                    \
+    START "turn:\n" depth "add.u32 %r11, %r9, %r1;\n"                                                                  \
+    "{\n.param .b32 n1;\n.param .b32 x1;\n.param .b32 b1;\nst.param.b32 [n1], %r10;\nst.param.b32 [x1], %r11;\n"     \
+    "call.uni (b1), f, (n1, x1);\nld.param.b32 %r9, [b1];\n}\n" AGAIN FINISH
 
 static const char ptx[] =
     ".version 6.5\n.target sm_75\n.address_size 64\n"
@@ -136,18 +168,30 @@ static const char ptx[] =
     AGAIN FINISH
 
     HEAD("local") ".local .align 4 .b8 own[1024];\n" START
-    "turn:\nmov.u32 %r10, 0;\n"
-    "put:\n"
-    "mad.lo.u32 %r11, %r2, 256, %r1;\nmad.lo.u32 %r12, %r11, 256, %r10;\nadd.u32 %r12, %r12, %r4;\n"
-    "mul.lo.u32 %r12, %r12, -1640531527;\nshl.b32 %r13, %r10, 2;\nmov.u32 %r14, own;\nadd.u32 %r13, %r13, %r14;\n"
-    "st.local.u32 [%r13], %r12;\n"
-    "add.u32 %r10, %r10, 1;\nsetp.lt.u32 %p2, %r10, 256;\n@%p2 bra put;\n"
-    "bar.sync 0;\nmov.u32 %r10, 0;\n"
-    "get:\n"
-    "mad.lo.u32 %r11, %r2, 256, %r1;\nmad.lo.u32 %r12, %r11, 256, %r10;\nadd.u32 %r12, %r12, %r4;\n"
-    "mul.lo.u32 %r12, %r12, -1640531527;\nshl.b32 %r13, %r10, 2;\nmov.u32 %r14, own;\nadd.u32 %r13, %r13, %r14;\n"
-    "ld.local.u32 %r15, [%r13];\nsetp.ne.u32 %p3, %r15, %r12;\nselp.u32 %r16, 1, 0, %p3;\nadd.u32 %r9, %r9, %r16;\n"
-    "add.u32 %r10, %r10, 1;\nsetp.lt.u32 %p2, %r10, 256;\n@%p2 bra get;\n"
+    "turn:\n" PUT("%r4") "bar.sync 0;\n" TAKE("%r4") AGAIN FINISH
+
+    HEAD("hold") ".local .align 4 .b8 own[1024];\n" START
+    PUT("0") "mov.u32 %r20, %r1;\n"
+    "turn:\n"
+    "mad.lo.u32 %r20, %r20, 1664525, 1013904223;\nshr.u32 %r21, %r20, 13;\nxor.b32 %r20, %r20, %r21;\n"
+    AGAIN
+    TAKE("0")
+    // Never true, but the compiler cannot know: the wait stays.
+    "setp.eq.u32 %p2, %r20, %r4;\nsetp.eq.u32 %p3, %r3, 0;\nand.pred %p2, %p2, %p3;\n@%p2 add.u32 %r9, %r9, 1;\n"
+    FINISH
+
+    // Two ways through each turn, and as many turns as the thread's place in
+    // its warp says.
+    HEAD("diverge") START
+    "turn:\n"
+    "and.b32 %r10, %r1, 31;\nadd.u32 %r11, %r9, %r1;\n"
+    "more:\n"
+    "and.b32 %r12, %r11, 1;\nsetp.eq.u32 %p2, %r12, 0;\n@%p2 bra even;\n"
+    "mad.lo.u32 %r11, %r11, 1664525, 1013904223;\nbra next;\n"
+    "even:\nshr.u32 %r12, %r11, 7;\nxor.b32 %r11, %r11, %r12;\nadd.u32 %r11, %r11, 1640531527;\n"
+    "next:\n"
+    "setp.eq.u32 %p3, %r10, 0;\nsub.u32 %r10, %r10, 1;\n@!%p3 bra more;\n"
+    "mov.u32 %r9, %r11;\n"
     AGAIN FINISH
 
     // f(n, x) = n ? f(n - 1, x * a + n) * 3 + x : x
@@ -160,18 +204,41 @@ static const char ptx[] =
     "call.uni (b1), f, (n1, x1);\nld.param.b32 %r5, [b1];\n}\n"
     "mad.lo.u32 %r2, %r5, 3, %r2;\n"
     "end:\nst.param.b32 [back], %r2;\nret;\n}\n"
-    HEAD("calls") START
-    "turn:\n"
-    "and.b32 %r10, %r1, 7;\nadd.u32 %r10, %r10, 4;\nadd.u32 %r11, %r9, %r1;\n"
-    "{\n.param .b32 n1;\n.param .b32 x1;\n.param .b32 b1;\nst.param.b32 [n1], %r10;\nst.param.b32 [x1], %r11;\n"
-    "call.uni (b1), f, (n1, x1);\nld.param.b32 %r9, [b1];\n}\n"
-    AGAIN FINISH;
+    HEAD("level") CALL("mov.u32 %r10, 11;\n")
+    HEAD("calls") CALL("and.b32 %r10, %r1, 7;\nadd.u32 %r10, %r10, 4;\n");
+
+enum { REGS = 200 };
+
+// `ptx` and the kernel `regs`, which is written here: each register takes in
+// the next one, round and round.
+static char *program(void)
+{
+    size_t room = sizeof ptx + 65536, at = sizeof ptx - 1;
+    char *p = malloc(room);
+    if (!p)
+        exit(2);
+    memcpy(p, ptx, sizeof ptx);
+#define ADD(...) at += (size_t)snprintf(p + at, room - at, __VA_ARGS__)
+    ADD("%s", HEAD("regs") ".reg .b32 %v<200>;\n" START);
+    for (int i = 0; i < REGS; i++)
+        ADD("mad.lo.u32 %%v%d, %%r1, %d, %d;\n", i, 2 * i + 40503, i * 7919);
+    ADD("turn:\n");
+    for (int i = 0; i < REGS; i++)
+        ADD("mad.lo.u32 %%v%d, %%v%d, 1664525, %%v%d;\n", i, i, (i + 1) % REGS);
+    ADD("%s", AGAIN);
+    for (int i = 0; i < REGS; i++)
+        ADD("mad.lo.u32 %%r9, %%r9, 16777619, %%v%d;\n", i);
+    ADD("%s", FINISH);
+    return p;
+}
 
 static const struct {
     const char *name;
     unsigned turns;
 } steps[] = {{"int", 20000}, {"fp32", 20000}, {"fp16", 20000}, {"tensor", 10000},
-             {"shared", 100}, {"local", 20},  {"calls", 300}};
+             {"shared", 100}, {"local", 20},  {"hold", 200000}, {"regs", 200},
+             {"diverge", 1000}, {"level", 300}, {"calls", 300}};
+enum { STEPS = sizeof steps / sizeof *steps };
 
 static const char *volatile step = "";
 
@@ -217,28 +284,112 @@ static unsigned agreed(const unsigned *out)
     return sorted[BLOCKS / 2];
 }
 
-// 1: right, 0: some block wrong, -1: a call failed, and the context with it.
-static int run(void *module, int s, u64 out, double seconds)
+// A context with `program` in it and room for the results.
+struct place {
+    void *ctx, *module;
+    u64 out;
+};
+
+static int enter(struct place *p, int dev)
 {
-    static unsigned got[2 * BLOCKS];
-    static unsigned wrong[SMS], ran[SMS];
+    static char *text;
+    char log[2048] = "";
+    int what[] = {5, 6}; // CU_JIT_ERROR_LOG_BUFFER and its size
+    void *with[] = {log, (void *)sizeof log};
+    if (!text)
+        text = program();
+    alarm(60);
+    if (ok("cuCtxCreate", c_ctx_create(&p->ctx, 0, dev)) &&
+        ok("cuModuleLoadDataEx", c_load(&p->module, text, 2, what, with)) &&
+        ok("cuMemAlloc", c_alloc(&p->out, 2 * BLOCKS * 4)))
+        return 1;
+    printf("%s\n", log);
+    return 0;
+}
+
+static unsigned got[2 * BLOCKS];
+
+// One launch, its results in `got`: 0, or the error and the call it came from.
+static int launch(struct place *p, int s, int only, const char **from)
+{
     void *f;
+    int e;
+    unsigned turns = steps[s].turns;
+    void *args[] = {&p->out, &turns, &only};
+    alarm(60);
+    memset(got, 0, sizeof got);
+    *from = "cuModuleGetFunction";
+    e = c_function(&f, p->module, steps[s].name);
+    if (!e) {
+        *from = "cuMemcpyHtoD";
+        e = c_htod(p->out, got, sizeof got);
+    }
+    if (!e) {
+        *from = "cuLaunchKernel";
+        e = c_launch(f, BLOCKS, 1, 1, THREADS, 1, 1, 0, NULL, args, NULL);
+    }
+    if (!e) {
+        *from = "cuCtxSynchronize";
+        e = c_sync();
+    }
+    if (!e) {
+        *from = "cuMemcpyDtoH";
+        e = c_dtoh(got, p->out, sizeof got);
+    }
+    return e;
+}
+
+// The step again on each SM by itself, up to 5 times.
+static void one_by_one(int s, int dev, int sms)
+{
+    printf("          on one SM at a time:");
+    int bad = 0;
+    for (int sm = 0; sm < sms; sm++) {
+        struct place p;
+        const char *from, *name = NULL;
+        int e = 0, turn = 0;
+        if (!enter(&p, dev))
+            return;
+        while (turn < 5 && !e) {
+            e = launch(&p, s, sm, &from);
+            turn++;
+        }
+        c_ctx_destroy(p.ctx);
+        if (e) {
+            c_err_name(e, &name);
+            printf("\n          SM %3d: %d %s, at try %d", sm, e, name ? name : "?", turn);
+            bad++;
+        }
+        fflush(stdout);
+    }
+    printf("%s\n          %d of %d SMs end in an error\n", bad ? "" : " no error", bad, sms);
+}
+
+// Whether every block of every round was right.
+static int run(int s, int dev, double seconds)
+{
+    static unsigned wrong[SMS], ran[SMS];
+    static int sms_of_gpu = 34;
+    struct place p;
     step = steps[s].name;
     memset(wrong, 0, sizeof wrong);
     memset(ran, 0, sizeof ran);
-    if (!ok("cuModuleGetFunction", c_function(&f, module, steps[s].name)))
-        return -1;
-    unsigned turns = steps[s].turns, want = 0;
+    if (!enter(&p, dev))
+        exit(2);
+    unsigned want = 0;
     int rounds = 0, bad_rounds = 0;
     double t0 = now();
     do {
-        alarm(60);
-        memset(got, 0, sizeof got);
-        void *args[] = {&out, &turns};
-        if (!ok("cuMemcpyHtoD", c_htod(out, got, sizeof got)) ||
-            !ok("cuLaunchKernel", c_launch(f, BLOCKS, 1, 1, THREADS, 1, 1, 0, NULL, args, NULL)) ||
-            !ok("cuCtxSynchronize", c_sync()) || !ok("cuMemcpyDtoH", c_dtoh(got, out, sizeof got)))
-            return -1;
+        const char *from;
+        int e = launch(&p, s, -1, &from);
+        if (e) {
+            ok(from, e);
+            printf("          in round %d\n", rounds + 1);
+            c_ctx_destroy(p.ctx);
+            one_by_one(s, dev, sms_of_gpu);
+            alarm(0);
+            return 0;
+        }
         if (!rounds)
             want = agreed(got);
         int bad = 0;
@@ -254,11 +405,13 @@ static int run(void *module, int s, u64 out, double seconds)
         rounds++;
     } while (now() - t0 < seconds);
     alarm(0);
+    c_ctx_destroy(p.ctx);
     int sms = 0, all = 0;
     for (int i = 0; i < SMS; i++) {
         sms += ran[i] != 0;
         all += (int)wrong[i];
     }
+    sms_of_gpu = sms;
     printf("  %-7s %4d rounds of %d blocks on %d SMs: %s\n", step, rounds, BLOCKS, sms, all ? "WRONG" : "ok");
     if (all) {
         printf("          %d blocks wrong, in %d rounds:\n", all, bad_rounds);
@@ -268,6 +421,15 @@ static int run(void *module, int s, u64 out, double seconds)
     }
     fflush(stdout);
     return !all;
+}
+
+static int named(const char *name)
+{
+    for (int s = 0; s < STEPS; s++)
+        if (!strcmp(steps[s].name, name))
+            return s;
+    fprintf(stderr, "cuda-sm: no step %s\n", name);
+    exit(2);
 }
 
 int main(int argc, char **argv)
@@ -302,32 +464,14 @@ int main(int argc, char **argv)
     for (int g = 0; g < count; g++) {
         int dev;
         char name[128] = "?", pci[32] = "?";
-        void *ctx = NULL, *module;
         if (!ok("cuDeviceGet", c_get(&dev, g)))
             return 2;
         c_name(name, sizeof name, dev);
         c_pci(pci, sizeof pci, dev);
         printf("GPU %d: %s, %s\n", g, name, pci);
-        for (size_t s = 0; s < sizeof steps / sizeof *steps; s++) {
-            u64 out;
-            step = steps[s].name;
-            if (!ctx) {
-                char log[2048] = "";
-                int what[] = {5, 6}; // CU_JIT_ERROR_LOG_BUFFER and its size
-                void *with[] = {log, (void *)sizeof log};
-                if (!ok("cuCtxCreate", c_ctx_create(&ctx, 0, dev)))
-                    return 2;
-                if (!ok("cuModuleLoadDataEx", c_load(&module, ptx, 2, what, with)))
-                    return printf("%s\n", log), 2;
-                if (!ok("cuMemAlloc", c_alloc(&out, 2 * BLOCKS * 4)))
-                    return 2;
-            }
-            int r = run(module, (int)s, out, seconds);
-            failed |= r != 1;
-            // An error stays with its context: the next step needs another.
-            c_ctx_destroy(ctx);
-            ctx = NULL;
-        }
+        int asked = argc > 2 ? argc - 2 : STEPS;
+        for (int i = 0; i < asked; i++)
+            failed |= !run(argc > 2 ? named(argv[2 + i]) : i, dev, seconds);
     }
     printf("%s\n", failed ? "SOME BLOCKS WRONG" : "all SMs agree");
     return failed;

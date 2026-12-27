@@ -143,7 +143,8 @@ the model's file, what the GPU holds is compared with the file.
 
 **`cuda-sm`** (`tools/cuda-probe/cuda-sm.c`) checks that every processor (SM) of
 each GPU computes the same: integers, floats, tensor cores, shared memory, local
-memory and calls. When a block is wrong it says which SM it ran on. Always the
+memory and calls. When a block is wrong it says which SM it ran on, and a
+step that ends in an error is run again on each SM alone (`cuda-sm 3 calls hold` runs only those steps). Always the
 same SM, without touching memory, points at the card; wrong only in `local` or
 `calls` points at the memory the kernel maps.
 
