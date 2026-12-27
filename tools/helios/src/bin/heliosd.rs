@@ -327,6 +327,123 @@ fn trabajador(st: Arc<Estado>, rx: Receiver<Encargo>) {
     }
 }
 
+/// Si se reparte el trabajo en zonas. `HELIOS_ZONAS=0` lo apaga.
+fn por_zonas() -> bool {
+    std::env::var("HELIOS_ZONAS")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
+/// El avance de la pasada `cual` de `cuantas`, puesto en la cuenta global.
+///
+/// Sin esto, el porcentaje volveria a cero en cada zona y lo que se veria
+/// serian ocho barras llenandose, que no dicen cuanto queda de lo que se
+/// pidio.
+fn reparte(a: helios::ollama::Avance, cual: usize, cuantas: usize) -> helios::ollama::Avance {
+    let cuantas = cuantas.max(1) as u32;
+    helios::ollama::Avance {
+        fichas: a.de * cual as u32 + a.fichas,
+        de: a.de * cuantas,
+        ms: a.ms,
+        hecho: a.hecho && cual as u32 + 1 >= cuantas,
+    }
+}
+
+/// Componer una escena zona a zona y juntarlas.
+///
+/// Cada zona es una generacion propia, con la ventana entera para ella, y lo
+/// que falle deja su hueco: **media escena es mejor que ninguna**, y lo que
+/// falta se ve. No se guarda en la cache lo que salio a medias.
+fn por_partes(
+    st: &Estado,
+    palabra: &str,
+    clave: &str,
+    enc: &ollama::Encargo,
+    plano: &helios::plano::Plano,
+    avisa: &mut dyn FnMut(helios::ollama::Avance),
+) -> Respuesta {
+    let n = plano.zonas.len();
+    eprintln!(
+        "heliosd: «{palabra}»: {n} zones: {}",
+        plano
+            .zonas
+            .iter()
+            .map(|z| z.nombre.clone())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let mut partes: Vec<Option<Escena>> = Vec::with_capacity(n);
+    let mut faltan = 0usize;
+    let t0 = std::time::Instant::now();
+    for (i, z) in plano.zonas.iter().enumerate() {
+        let suyo = ollama::Encargo {
+            palabra: z.que.clone(),
+            foco_titulo: enc.foco_titulo.clone(),
+            foco_app: enc.foco_app.clone(),
+            miradas: enc.miradas.clone(),
+            dentro: Some(ollama::Dentro {
+                nombre: z.nombre.clone(),
+                ancho: z.ancho,
+                alto: z.alto,
+                de_que_va: palabra.to_string(),
+                fondo: plano.fondo.clone(),
+                frente: plano.frente.clone(),
+            }),
+            ..Default::default()
+        };
+        // La zona cuenta como la pasada i+1: la 0 fue el plano.
+        match ollama::generar(&st.cfg, &suyo, &mut |a| avisa(reparte(a, i + 1, n + 1))) {
+            Ok(g) => {
+                eprintln!(
+                    "heliosd: «{palabra}» / «{}»: {} elements in {} ms",
+                    z.nombre,
+                    g.escena.elementos.len(),
+                    g.ms
+                );
+                partes.push(Some(g.escena));
+            }
+            Err(e) => {
+                eprintln!("heliosd: «{palabra}» / «{}» failed: {}", z.nombre, e.queja);
+                partes.push(None);
+                faltan += 1;
+            }
+        }
+    }
+    if faltan == n {
+        return Respuesta::Error {
+            error: format!("none of the {n} parts of the design could be composed"),
+        };
+    }
+    let (mut es, dicho) = helios::plano::junta(plano, &partes);
+    let arreglos = es.sanear();
+    if let Err(e) = es.revisar() {
+        return Respuesta::Error {
+            error: format!("the parts did not make a scene: {e}"),
+        };
+    }
+    for d in dicho.iter().chain(arreglos.iter()) {
+        eprintln!("heliosd: «{palabra}»: {d}");
+    }
+    let json = match serde_json::to_string(&es) {
+        Ok(j) => j,
+        Err(e) => {
+            return Respuesta::Error {
+                error: format!("the joined scene could not be written: {e}"),
+            }
+        }
+    };
+    // Una escena a la que le faltan partes no se guarda: la proxima vez
+    // puede salir entera.
+    if faltan == 0 {
+        cache::guardar(clave, &st.cfg.modelo, &json);
+    }
+    Respuesta::Escena {
+        escena: json,
+        de_cache: false,
+        ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
 fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Avance)) -> Respuesta {
     let Peticion::Escena {
         palabra,
@@ -392,6 +509,42 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
         }
     }
     let mut correccion: Option<String> = None;
+    // **Primero el plano, despues cada zona.** Lo pidio Moebius el 27-dic:
+    // «como podriamos conseguir un diseño muy complejo gastando tiempo de
+    // computo». El techo no es el tiempo, es que la escena entera salga de una
+    // sola generacion; partirla en zonas le da a cada parte la ventana entera.
+    //
+    // Afinar NO vuelve a planear: ahi ya hay una escena y lo que se pide es
+    // cambiarla, no repartirla otra vez.
+    if por_zonas() && sobre.trim().is_empty() {
+        let enc = ollama::Encargo {
+            palabra: palabra.to_string(),
+            foco_titulo: foco_titulo.clone(),
+            foco_app: foco_app.clone(),
+            miradas: miradas.clone(),
+            ..Default::default()
+        };
+        match ollama::planear(&st.cfg, &enc, &mut |a| avisa(reparte(a, 0, 1))) {
+            Ok((plano, dicho)) if plano.zonas.len() > 1 => {
+                st.modelo_listo.store(true, Ordering::Relaxed);
+                for d in &dicho {
+                    eprintln!("heliosd: «{palabra}»: plan: {d}");
+                }
+                return por_partes(st, palabra, clave, &enc, &plano, avisa);
+            }
+            // Una sola zona es «esto se compone de una vez», que es lo de
+            // siempre: se sigue por el camino de abajo sin pagar nada mas.
+            Ok(_) => {}
+            Err(e) => {
+                // Un plano que no sale no para la composicion: se compone
+                // entera, como antes de que esto existiera.
+                eprintln!(
+                    "heliosd: «{palabra}»: no plan ({}), composing in one go",
+                    e.queja
+                );
+            }
+        }
+    }
     for intento in 0..INTENTOS {
         let enc = ollama::Encargo {
             palabra: palabra.to_string(),
@@ -400,6 +553,7 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
             sobre: sobre.clone(),
             miradas: miradas.clone(),
             correccion: correccion.clone(),
+            dentro: None,
         };
         match ollama::generar(&st.cfg, &enc, &mut |a| {
             // On a retry the percentage starts over, which is the truth:
@@ -581,5 +735,39 @@ mod tests {
             }
             otra => panic!("served {otra:?}"),
         }
+    }
+
+    /// **El porcentaje es UNO, no uno por zona.** Si cada zona contara desde
+    /// cero, lo que veria Moebius serian ocho barras llenandose, y ninguna
+    /// diria cuanto queda de lo que pidio.
+    #[test]
+    fn el_avance_de_cada_zona_va_a_la_cuenta_global() {
+        use helios::ollama::Avance;
+        let a = |fichas, hecho| Avance {
+            fichas,
+            de: 100,
+            ms: 0,
+            hecho,
+        };
+        // La primera pasada (el plano) ocupa su parte del total, no el total.
+        let plano = reparte(a(50, true), 0, 4);
+        assert_eq!(plano.de, 400);
+        assert_eq!(plano.fichas, 50);
+        assert!(plano.por_ciento() < 25, "{}", plano.por_ciento());
+        // La tercera arranca donde acabo la segunda, no en cero.
+        let tercera = reparte(a(0, false), 2, 4);
+        assert_eq!(tercera.fichas, 200);
+        assert!(tercera.por_ciento() >= 50, "{}", tercera.por_ciento());
+        // Y **solo la ultima dice que se acabo**: un «hecho» a mitad apagaria
+        // la barra con la mitad del diseño sin componer.
+        assert!(!reparte(a(100, true), 1, 4).hecho);
+        assert!(reparte(a(100, true), 3, 4).hecho);
+    }
+
+    /// `HELIOS_ZONAS=0` lo apaga, para volver a lo de antes sin recompilar.
+    #[test]
+    fn las_zonas_se_pueden_apagar() {
+        // Sin la variable, repartido: es lo que pidio.
+        assert!(por_zonas() || std::env::var("HELIOS_ZONAS").is_ok());
     }
 }

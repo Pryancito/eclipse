@@ -1142,3 +1142,110 @@ fn el_tope_de_elementos_sale_de_la_ventana() {
     cfg.ctx = MAX_CTX;
     assert!(elementos_que_caben(&cfg, "") <= crate::escena::MAX_ELEMENTOS);
 }
+
+// ── el reparto en zonas ─────────────────────────────────────────────────────
+
+/// **Lo que pidió Moebius el 27-dic**: «cómo podríamos conseguir un diseño muy
+/// complejo gastando tiempo de cómputo». La respuesta es una pasada corta que
+/// REPARTE y luego una generación por parte, así que lo primero que hay que
+/// sujetar es que esa pasada se le pide con la gramática del plano y no con la
+/// de la escena: un plano compuesto con el esquema de la escena sería una
+/// escena, y no habría reparto ninguno.
+#[test]
+fn el_plano_se_pide_con_la_gramatica_del_plano() {
+    let plano = r##"{"titulo":"calculadora","fondo":"#101010","frente":"#e8e8e8",
+      "zonas":[{"nombre":"pantalla","x":0,"y":0,"ancho":320,"alto":80,"que":"the display"},
+               {"nombre":"teclas","x":0,"y":80,"ancho":320,"alto":400,"que":"the keys"}],
+      "ancho":320,"alto":480}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": plano })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-del-plano".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    let (p, _) = planear(&cfg, &Encargo::de("calculadora"), &mut |_| {}).expect("sin plano");
+    let _ = h.join();
+    assert_eq!(p.zonas.len(), 2);
+    assert_eq!(p.zonas[1].nombre, "teclas");
+
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
+    // La gramática es la del plano: «zonas», no «elementos».
+    assert!(
+        cuerpo["format"]["properties"]["zonas"].is_object(),
+        "no se le dio el esquema del plano: {}",
+        cuerpo["format"]
+    );
+    assert!(cuerpo["format"]["properties"]["elementos"].is_null());
+    // Y se le pide POCO: repartir son unos cientos de fichas, y lo caro viene
+    // después. Pedirle 8192 aquí es pagar dos veces por lo mismo.
+    let predict = cuerpo["options"]["num_predict"].as_u64().unwrap();
+    assert!(predict <= 2048, "{predict} fichas para un plano");
+    // Y la palabra que pidió el usuario tiene que llegar, o reparte otra cosa.
+    assert!(cuerpo["prompt"].as_str().unwrap().contains("calculadora"));
+}
+
+/// Una zona se compone **en sus propias coordenadas, desde (0,0)**, y Helios la
+/// traslada después. Si no se le dijera, el modelo tendría que acordarse de que
+/// su esquina está en (520, 360) en cada número que escribe, y lo que gastara
+/// en esa cuenta lo quitaría del dibujo.
+#[test]
+fn a_la_zona_se_le_dice_que_dibuje_desde_el_origen() {
+    let enc = Encargo {
+        palabra: "the keys".into(),
+        dentro: Some(Dentro {
+            nombre: "teclas".into(),
+            ancho: 320.0,
+            alto: 400.0,
+            de_que_va: "calculadora".into(),
+            fondo: "#101010".into(),
+            frente: "#e8e8e8".into(),
+        }),
+        ..Default::default()
+    };
+    let escena = r##"{"titulo":"t","fondo":"#101010","frente":"#e8e8e8","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":320,"alto":400}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": escena })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-de-la-zona".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    generar(&cfg, &enc, &mut |_| {}).expect("sin escena");
+    let _ = h.join();
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
+    let p = cuerpo["prompt"].as_str().unwrap().to_string();
+    assert!(p.contains("0,0"), "no se le dijo desde donde: {p}");
+    assert!(
+        p.contains("320") && p.contains("400"),
+        "no se le dijo cuanto mide"
+    );
+    // De que va el diseño entero, o las teclas no pegan con la pantalla.
+    assert!(p.contains("calculadora"));
+    assert!(p.contains("teclas"));
+    // Los colores son los del plano: dos zonas con fondos distintos serian dos
+    // ventanas pegadas, no una.
+    assert!(p.contains("#101010") && p.contains("#e8e8e8"));
+    // Y una escena de siempre NO lleva nada de esto.
+    assert!(!instruccion("calculadora", "", "").contains("ONE PART"));
+}

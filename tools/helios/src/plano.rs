@@ -1,0 +1,224 @@
+//! El PLANO de una escena: en que zonas se parte y que va en cada una.
+//!
+//! **Lo pidio Moebius el 27-dic**: «estoy intentando hacer una cosa muy
+//! compleja para la IA. Como podriamos conseguir un diseño muy complejo
+//! gastando tiempo de computo», y antes «un tope o que diseñe el programa por
+//! fases». Eligio las dos, zonas primero.
+//!
+//! El techo de una escena no es el tiempo: es que **entera tiene que salir de
+//! una sola generacion**, y en la ventana del modelo caben unas noventa
+//! formas. Esperar mas no da mas formas. Lo que las da es partir el trabajo:
+//!
+//! 1. Una pasada corta en la que el modelo escribe **solo el plano**: el
+//!    lienzo, los colores y ocho o diez rectangulos con nombre y encargo. Son
+//!    unos cientos de fichas.
+//! 2. **Una generacion por zona**, cada una con su rectangulo y su encargo y
+//!    sin ver las demas: cada una tiene la ventana entera para ella sola.
+//! 3. Helios las traslada a su sitio y las junta.
+//!
+//! Son N+1 generaciones cortas en vez de una imposible. Cuesta tiempo, que es
+//! justo lo que el ofrecio gastar, y a cambio el numero de formas deja de
+//! estar atado a una sola ventana.
+//!
+//! Una zona se compone **en coordenadas propias, desde (0, 0)**: un modelo que
+//! dibuja un teclado no tiene que acordarse de que su esquina esta en (520,
+//! 360), y en lo que ahorra de cuenta mental gana en lo que de verdad importa.
+
+use serde::{Deserialize, Serialize};
+
+use crate::escena::{Elemento, Escena, MAX_LADO, MIN_LADO};
+
+/// Cuantas zonas puede tener un plano.
+///
+/// Doce ya son doce generaciones, o sea minuto y pico en su tarjeta. Mas que
+/// eso no es un diseño mas rico: es un diseño que nadie espera a ver.
+pub const MAX_ZONAS: usize = 12;
+
+/// El lado mas pequeño que tiene sentido pedirle a una zona.
+pub const MIN_ZONA: f32 = 24.0;
+
+/// Una parte del diseño, con su sitio y su encargo.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Zona {
+    /// Como se llama, para decirlo en el avance y en el log.
+    pub nombre: String,
+    /// Su esquina y su tamaño, en pixeles del lienzo.
+    pub x: f32,
+    pub y: f32,
+    pub ancho: f32,
+    pub alto: f32,
+    /// Que va dentro, en las palabras del modelo. Es lo que se le vuelve a
+    /// dar cuando le toque componer esta zona.
+    pub que: String,
+}
+
+/// El reparto de una escena en zonas.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plano {
+    pub titulo: String,
+    #[serde(default)]
+    pub fondo: String,
+    #[serde(default)]
+    pub frente: String,
+    pub zonas: Vec<Zona>,
+    /// El lienzo entero. Va DETRAS de las zonas, como en la escena: es el
+    /// resumen de lo que hay, y pedirlo antes es pedir un numero adivinado.
+    #[serde(default)]
+    pub ancho: u32,
+    #[serde(default)]
+    pub alto: u32,
+}
+
+impl Plano {
+    /// Leer un plano y dejarlo utilizable, diciendo que hizo falta cambiar.
+    pub fn leer_tolerante(json: &str) -> Result<(Plano, Vec<String>), String> {
+        let mut p: Plano = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let dicho = p.sanear();
+        if p.zonas.is_empty() {
+            return Err("the plan has no zones".into());
+        }
+        Ok((p, dicho))
+    }
+
+    /// Dejar el plano utilizable: lo que no cabe se recorta, lo que no mide
+    /// nada se va.
+    pub fn sanear(&mut self) -> Vec<String> {
+        let mut dicho = Vec::new();
+        if self.titulo.trim().is_empty() {
+            self.titulo = "Helios".into();
+        }
+        if self.zonas.len() > MAX_ZONAS {
+            dicho.push(format!(
+                "the plan had {} zones and keeps the first {MAX_ZONAS}",
+                self.zonas.len()
+            ));
+            self.zonas.truncate(MAX_ZONAS);
+        }
+        let antes = self.zonas.len();
+        self.zonas
+            .retain(|z| z.ancho >= MIN_ZONA && z.alto >= MIN_ZONA);
+        if self.zonas.len() < antes {
+            dicho.push(format!(
+                "{} zones were too small to draw anything in",
+                antes - self.zonas.len()
+            ));
+        }
+        for (i, z) in self.zonas.iter_mut().enumerate() {
+            if z.nombre.trim().is_empty() {
+                z.nombre = format!("zona {}", i + 1);
+            }
+            z.x = z.x.max(0.0);
+            z.y = z.y.max(0.0);
+            z.ancho = z.ancho.min(MAX_LADO as f32);
+            z.alto = z.alto.min(MAX_LADO as f32);
+        }
+        // El lienzo, si no lo dijo o se quedo corto, es el que cubre todas las
+        // zonas: el plano manda sobre su propio tamaño, pero una zona fuera
+        // del lienzo seria una parte del diseño que no se ve.
+        let (w, h) = self.cubre();
+        if self.ancho < w || !(MIN_LADO..=MAX_LADO).contains(&self.ancho) {
+            self.ancho = w;
+        }
+        if self.alto < h || !(MIN_LADO..=MAX_LADO).contains(&self.alto) {
+            self.alto = h;
+        }
+        dicho
+    }
+
+    /// El lienzo mas pequeño en el que caben todas las zonas.
+    pub fn cubre(&self) -> (u32, u32) {
+        let mut w = MIN_LADO as f32;
+        let mut h = MIN_LADO as f32;
+        for z in &self.zonas {
+            w = w.max(z.x + z.ancho);
+            h = h.max(z.y + z.alto);
+        }
+        (
+            (w.ceil() as u32).clamp(MIN_LADO, MAX_LADO),
+            (h.ceil() as u32).clamp(MIN_LADO, MAX_LADO),
+        )
+    }
+}
+
+/// Las escenas de cada zona, juntas en una.
+///
+/// Cada zona se compuso **en coordenadas propias**, asi que lo suyo se mueve a
+/// su esquina. Lo que sobresalga NO se recorta: un trazo que asoma un pixel es
+/// un dibujo, y recortar por un borde que el modelo no vio dejaria la escena a
+/// medias sin decirlo. `ajusta_el_lienzo` ya ensancha el lienzo por lo que
+/// haya.
+///
+/// `partes` va en el orden del plano, y una zona que no se pudo componer entra
+/// vacia: **media escena es mejor que ninguna**, y la que falta se ve.
+pub fn junta(plano: &Plano, partes: &[Option<Escena>]) -> (Escena, Vec<String>) {
+    let mut dicho = Vec::new();
+    let mut elementos: Vec<Elemento> = Vec::new();
+    for (z, parte) in plano.zonas.iter().zip(partes.iter()) {
+        let Some(es) = parte else {
+            dicho.push(format!("«{}» could not be composed", z.nombre));
+            continue;
+        };
+        for el in &es.elementos {
+            let mut el = el.clone();
+            el.mueve(z.x, z.y);
+            elementos.push(el);
+        }
+    }
+    let es = Escena {
+        titulo: plano.titulo.clone(),
+        ancho: plano.ancho,
+        alto: plano.alto,
+        fondo: plano.fondo.clone(),
+        frente: plano.frente.clone(),
+        elementos,
+    };
+    (es, dicho)
+}
+
+/// El esquema del plano, que es su gramatica.
+///
+/// Mismas reglas que el de la escena: **el orden de `properties` es el orden
+/// en que el modelo tiene que escribir**, y lo que resume a lo demas va
+/// detras. Por eso `ancho` y `alto` van los ultimos: son lo que ocupan las
+/// zonas, y pedirlos antes es pedir un numero adivinado.
+pub fn esquema(tope: usize) -> serde_json::Value {
+    use serde_json::json;
+    let col = || json!({ "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" });
+    let lado = || json!({ "type": "integer", "minimum": MIN_LADO, "maximum": MAX_LADO });
+    json!({
+        "type": "object",
+        "required": ["titulo", "fondo", "frente", "zonas", "ancho", "alto"],
+        "additionalProperties": false,
+        "properties": {
+            "titulo": { "type": "string" },
+            "fondo": col(),
+            "frente": col(),
+            "zonas": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": tope.clamp(1, MAX_ZONAS),
+                "items": {
+                    "type": "object",
+                    "required": ["nombre", "x", "y", "ancho", "alto", "que"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "nombre": { "type": "string" },
+                        "x": { "type": "number", "minimum": 0 },
+                        "y": { "type": "number", "minimum": 0 },
+                        "ancho": { "type": "number", "minimum": MIN_ZONA },
+                        "alto": { "type": "number", "minimum": MIN_ZONA },
+                        "que": { "type": "string" }
+                    }
+                }
+            },
+            "ancho": lado(),
+            "alto": lado()
+        }
+    })
+}
+
+#[cfg(test)]
+#[path = "plano_tests.rs"]
+mod tests;

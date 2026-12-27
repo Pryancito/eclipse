@@ -76,6 +76,8 @@ pub mod pintor;
 /// The scene recorded as instances for the card. Only with the `gpu` feature.
 #[cfg(feature = "gpu")]
 pub mod pintor_gpu;
+/// El reparto de una escena compleja en zonas, para componerla por partes.
+pub mod plano;
 pub mod protocolo;
 /// The device, the surface and the pipelines. Only with the `gpu` feature.
 #[cfg(feature = "gpu")]
