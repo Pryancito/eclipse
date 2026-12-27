@@ -1929,6 +1929,103 @@ fn the_dhcp_wrapper_always_passes_the_script_that_applies_the_lease() {
     );
 }
 
+/// `/etc/resolv.conf` has to name an IPv4 server, and the three writers of
+/// it say so.
+///
+/// The kernel's own resolver adds 8.8.8.8 and 1.1.1.1 behind whatever the
+/// file says (`linux-object/src/net/dns.rs`, `fallback_nameservers`) and
+/// every program here resolves through it, so a file that names none --
+/// or only IPv6 ones, which is what a router that advertises them (RFC
+/// 8106) leaves when the lease names none -- keeps this machine resolving
+/// while it lies. A program that reads the file ITSELF then gets nothing:
+/// QEMU's SLIRP forwards a guest's DNS to the first IPv4 `nameserver` of
+/// the file and, finding none, forwards nothing and says nothing. That is
+/// a guest asking for ever next to a host that looks perfectly well.
+///
+/// The guard is run here as `sh` runs it, over a file of each kind.
+#[test]
+fn every_writer_of_resolv_conf_leaves_an_ipv4_nameserver_in_it() {
+    let rootfs = init_rootfs("resolv-guard");
+    let network_up = wrapper(&rootfs, "eclipse-network-up");
+    let v4 = String::from_utf8(LinuxRootfs::UDHCPC_SCRIPT.to_vec()).unwrap();
+    let v6 = String::from_utf8(LinuxRootfs::UDHCPC6_SCRIPT.to_vec()).unwrap();
+
+    // The guard, verbatim, from each of the three.
+    let guard_of = |body: &str, who: &str| -> String {
+        let lines: Vec<&str> = body.lines().map(str::trim).collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("grep -qE '^[ \\t]*nameserver"))
+            .unwrap_or_else(|| {
+                panic!("{who} leaves the file able to name no IPv4 server:\n{body}")
+            });
+        assert!(
+            lines[at + 1].contains("printf 'nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n' >>"),
+            "{who} does not add the kernel's own fallback, or writes over the file: {}",
+            lines[at + 1]
+        );
+        format!("{}\n{}", lines[at], lines[at + 1])
+    };
+    let guard = guard_of(&network_up, "eclipse-network-up");
+    guard_of(&v4, "the udhcpc lease script");
+    guard_of(&v6, "the udhcpc6 lease script");
+
+    // Whole, each of the three is still a script `sh` reads: a guard
+    // that only parses on its own is a boot that stops at the network.
+    let top = scratch("resolv-guard");
+    for (name, body) in [
+        ("eclipse-network-up", &network_up),
+        ("default.script", &v4),
+        ("default6.script", &v6),
+    ] {
+        let path = top.join(name);
+        fs::write(&path, body).unwrap();
+        let st = std::process::Command::new("sh")
+            .arg("-n")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "sh -n rejected {name}");
+    }
+
+    // And it does what it says. `$RESOLV_CONF` is the lease scripts'
+    // name for the file; `/etc/resolv.conf` is spelled out in the
+    // wrapper, so the one run here is pointed at a file of our own.
+    let top = scratch("resolv-guard-run2");
+    let conf = top.join("resolv.conf");
+    let run = |text: &str| {
+        fs::write(&conf, text).unwrap();
+        // Quoted: this scratch path has brackets in it, which the file
+        // the guard really names does not.
+        let script = guard.replace("/etc/resolv.conf", &format!("'{}'", conf.display()));
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "the guard is not a line sh runs: {script}"
+        );
+        fs::read_to_string(&conf).unwrap()
+    };
+
+    // A file that names an IPv4 server is true as it is.
+    assert_eq!(run("nameserver 192.168.1.1\n"), "nameserver 192.168.1.1\n");
+    // One that names none, and one that names only IPv6 servers, get the
+    // fallback -- appended, so what they did name stays.
+    assert_eq!(run(""), "nameserver 8.8.8.8\nnameserver 1.1.1.1\n");
+    assert_eq!(
+        run("nameserver fe80::1%eth0\n"),
+        "nameserver fe80::1%eth0\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+    );
+    // A commented-out one does not count as naming it.
+    assert_eq!(
+        run("#nameserver 192.168.1.1\n"),
+        "#nameserver 192.168.1.1\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+    );
+}
+
 /// The settings window's service goes first: with `lunarnet` in the image the
 /// `network` service applies `/etc/eclipse/network` (static, off, DHCPv6) and
 /// not bare DHCPv4 on the first interface. And it is `exec`ed with

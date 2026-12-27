@@ -99,6 +99,34 @@ impl Named {
     }
 }
 
+/// The servers the kernel's own resolver falls back on, and adds behind
+/// whatever the file says (`linux-object/src/net/dns.rs`,
+/// `fallback_nameservers`). Written down because a program that reads
+/// `/etc/resolv.conf` itself has no such thing behind it: QEMU's SLIRP
+/// forwards the guest's DNS to the first IPv4 `nameserver` of the file
+/// and, finding none, forwards nothing and says nothing. The file that
+/// said less than the machine resolves with left that guest deaf while
+/// the machine looked perfectly well.
+pub const FALLBACK: [&str; 2] = ["8.8.8.8", "1.1.1.1"];
+
+/// Whether `server`, as it is written in the file, is an IPv4 address:
+/// four numbers and three dots, which is all that tells it from the IPv6
+/// ones and from a link-local with its card behind a `%`.
+fn is_v4(server: &str) -> bool {
+    server.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+/// The lines [`FALLBACK`] adds behind `servers`: none while they already
+/// name an IPv4 server of their own, since the file is then true as it
+/// is, and the ones `servers` does not name otherwise.
+fn fallback_lines(servers: &[String]) -> impl Iterator<Item = String> + '_ {
+    let enough = servers.iter().any(|s| is_v4(s));
+    FALLBACK
+        .iter()
+        .filter(move |f| !enough && !servers.iter().any(|s| s == *f))
+        .map(|f| format!("nameserver {f}\n"))
+}
+
 /// Make `conf` name the servers `named`, on the machine whose interface
 /// is called `card`, unless `fixed` is there.
 pub fn apply(named: &Named, card: &str, conf: &Path, fixed: &Path) -> io::Result<Applied> {
@@ -118,6 +146,7 @@ pub fn apply_lines(servers: &[String], conf: &Path, fixed: &Path) -> io::Result<
     let text: String = servers
         .iter()
         .map(|d| format!("nameserver {d}\n"))
+        .chain(fallback_lines(servers))
         .collect();
     if std::fs::read_to_string(conf).is_ok_and(|now| now == text) {
         return Ok(Applied::Unchanged);
@@ -225,7 +254,13 @@ mod tests {
             apply(&named, "eth0", &conf, &fixed).unwrap(),
             Applied::Written
         );
-        assert_eq!(read(), "nameserver fe80::99%eth0\n");
+        // Routers alone name IPv6 servers, and a file that names only
+        // those is a file QEMU's SLIRP finds nothing in: the fallback
+        // the kernel resolves with anyway is written down behind them.
+        assert_eq!(
+            read(),
+            "nameserver fe80::99%eth0\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+        );
 
         // With nobody left to name one, the file stays; and fixed by
         // hand it is not the routers' to change either.
@@ -235,14 +270,69 @@ mod tests {
             apply(&named, "eth0", &conf, &fixed).unwrap(),
             Applied::Nothing
         );
-        assert_eq!(read(), "nameserver fe80::99%eth0\n");
+        assert_eq!(
+            read(),
+            "nameserver fe80::99%eth0\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+        );
         named.routers.push(far);
         std::fs::write(&fixed, "").unwrap();
         assert_eq!(
             apply(&named, "eth0", &conf, &fixed).unwrap(),
             Applied::Fixed
         );
-        assert_eq!(read(), "nameserver fe80::99%eth0\n");
+        assert_eq!(
+            read(),
+            "nameserver fe80::99%eth0\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+        );
+        let _ = std::fs::remove_dir_all(&top);
+    }
+
+    /// The file has to name a server that a program reading it itself
+    /// can use, which means an IPv4 one: that program has no
+    /// `fallback_nameservers` behind it the way the kernel's resolver
+    /// has. QEMU's SLIRP is the one that showed it -- it forwards a
+    /// guest's DNS to the first IPv4 `nameserver` of the file, and with
+    /// none it forwards nothing, so the guest asks for ever and the
+    /// machine around it looks perfectly well.
+    #[test]
+    fn a_file_that_names_no_ipv4_server_gets_the_kernels_fallback() {
+        let top = std::env::temp_dir().join(format!("netstack-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        std::fs::create_dir_all(&top).unwrap();
+        let (conf, fixed) = (top.join("resolv.conf"), top.join("dns"));
+        let read = || std::fs::read_to_string(&conf).unwrap();
+        let line = |s: &str| s.to_string();
+
+        // An IPv4 server of its own: the file is true, nothing is added.
+        assert_eq!(
+            apply_lines(&[line("192.168.1.1")], &conf, &fixed).unwrap(),
+            Applied::Written
+        );
+        assert_eq!(read(), "nameserver 192.168.1.1\n");
+
+        // Only IPv6 ones, which is what a router that advertises them
+        // leaves (RFC 8106) when the lease names none.
+        assert_eq!(
+            apply_lines(
+                &[line("fe80::1%eth0"), line("2001:4860:4860::8888")],
+                &conf,
+                &fixed
+            )
+            .unwrap(),
+            Applied::Written
+        );
+        assert_eq!(
+            read(),
+            "nameserver fe80::1%eth0\nnameserver 2001:4860:4860::8888\n\
+             nameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+        );
+
+        // One that is already a fallback is not written twice.
+        assert_eq!(
+            apply_lines(&[line("fe80::1%eth0"), line("1.1.1.1")], &conf, &fixed).unwrap(),
+            Applied::Written
+        );
+        assert_eq!(read(), "nameserver fe80::1%eth0\nnameserver 1.1.1.1\n");
         let _ = std::fs::remove_dir_all(&top);
     }
 

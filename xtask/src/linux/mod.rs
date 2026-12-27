@@ -155,6 +155,103 @@ impl LinuxRootfs {
             .join("zCore")
             .join(format!("{}{}.img", self.0.name(), self.1.suffix()))
     }
+    /// The `udhcpc` (DHCPv4) lease script: what applies a lease.
+    /// Named here so that the tests can read the very text the
+    /// image gets.
+    const UDHCPC_SCRIPT: &'static [u8] = b"#!/bin/sh\n\
+              # udhcpc (DHCPv4) script for Eclipse OS\n\
+              RESOLV_CONF=/etc/resolv.conf\n\
+              mask_to_prefix() {\n\
+                case \"$1\" in\n\
+                  255.255.255.255) echo 32 ;;\n\
+                  255.255.255.254) echo 31 ;;\n\
+                  255.255.255.252) echo 30 ;;\n\
+                  255.255.255.248) echo 29 ;;\n\
+                  255.255.255.240) echo 28 ;;\n\
+                  255.255.255.224) echo 27 ;;\n\
+                  255.255.255.192) echo 26 ;;\n\
+                  255.255.255.128) echo 25 ;;\n\
+                  255.255.255.0)   echo 24 ;;\n\
+                  255.255.0.0)     echo 16 ;;\n\
+                  255.0.0.0)       echo 8 ;;\n\
+                  *)               echo 24 ;;\n\
+                esac\n\
+              }\n\
+              case \"$1\" in\n\
+                deconfig)\n\
+                  ip link set dev \"$interface\" up 2>/dev/null\n\
+                  ip -4 addr flush dev \"$interface\" 2>/dev/null\n\
+                  ip -4 route del default dev \"$interface\" 2>/dev/null\n\
+                  ;;\n\
+                bound|renew)\n\
+                  ip link set dev \"$interface\" up 2>/dev/null\n\
+                  prefix=$(mask_to_prefix \"${subnet:-255.255.255.0}\")\n\
+                  ip -4 addr flush dev \"$interface\" 2>/dev/null\n\
+                  ip -4 addr add \"$ip/$prefix\" dev \"$interface\" 2>/dev/null\n\
+                  if [ -n \"$router\" ]; then\n\
+                    for r in $router; do\n\
+                      ip -4 route del default 2>/dev/null\n\
+                      ip -4 route add default via \"$r\" dev \"$interface\" 2>/dev/null\n\
+                      break\n\
+                    done\n\
+                  fi\n\
+                  if [ -n \"$dns\" ] && [ ! -e /run/lunarnet/dns ]; then\n\
+                    : > \"$RESOLV_CONF\"\n\
+                    for d in $dns; do\n\
+                      echo \"nameserver $d\" >> \"$RESOLV_CONF\"\n\
+                    done\n\
+                  fi\n\
+                  # The file has to name an IPv4 server. The kernel's resolver\n\
+                  # adds 8.8.8.8 and 1.1.1.1 behind whatever it says, so a file\n\
+                  # that names none keeps this machine resolving while a program\n\
+                  # that reads the file itself gets nothing -- QEMU's SLIRP\n\
+                  # forwards a guest's DNS to the first IPv4 nameserver there.\n\
+                  grep -qE '^[ \\t]*nameserver[ \\t]+[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+' \"$RESOLV_CONF\" 2>/dev/null ||\n\
+                    printf 'nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n' >> \"$RESOLV_CONF\" 2>/dev/null\n\
+                  ;;\n\
+                leasefail|nak)\n\
+                  ;;\n\
+              esac\n\
+              exit 0\n";
+
+    /// The `udhcpc6` (DHCPv6) one.
+    const UDHCPC6_SCRIPT: &'static [u8] = b"#!/bin/sh\n\
+              # udhcpc6 (DHCPv6) script for Eclipse OS\n\
+              RESOLV_CONF=/etc/resolv.conf\n\
+              case \"$1\" in\n\
+                deconfig)\n\
+                  ip link set dev \"$interface\" up 2>/dev/null\n\
+                  ;;\n\
+                bound|renew)\n\
+                  ip link set dev \"$interface\" up 2>/dev/null\n\
+                  if [ -n \"$ipv6\" ]; then\n\
+                    ip -6 addr del \"$ipv6/128\" dev \"$interface\" 2>/dev/null\n\
+                    ip -6 addr add \"$ipv6/128\" dev \"$interface\" 2>/dev/null\n\
+                  fi\n\
+                  if [ -n \"$ipv6prefix\" ]; then\n\
+                    ip -6 addr add \"$ipv6prefix\" dev \"$interface\" 2>/dev/null\n\
+                  fi\n\
+                  # Append IPv6 nameservers without truncating -> a full rewrite\n\
+                  # would wipe DHCPv4 nameservers already written by udhcpc.\n\
+                  if [ -n \"$dns\" ] && [ ! -e /run/lunarnet/dns ]; then\n\
+                    touch \"$RESOLV_CONF\"\n\
+                    for d in $dns; do\n\
+                      grep -q \"^nameserver $d\\$\" \"$RESOLV_CONF\" 2>/dev/null \\\n\
+                        || echo \"nameserver $d\" >> \"$RESOLV_CONF\"\n\
+                    done\n\
+                  fi\n\
+                  # A file that names only these IPv6 servers is a file with\n\
+                  # nothing in it for a program that reads it itself: QEMU's\n\
+                  # SLIRP wants an IPv4 nameserver and forwards nothing\n\
+                  # without one, while this machine keeps resolving on the\n\
+                  # kernel resolver's own fallback.\n\
+                  grep -qE '^[ \\t]*nameserver[ \\t]+[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+' \"$RESOLV_CONF\" 2>/dev/null ||\n\
+                    printf 'nameserver 8.8.8.8\\nnameserver 1.1.1.1\\n' >> \"$RESOLV_CONF\" 2>/dev/null\n\
+                  ;;\n\
+                leasefail|nak)\n\
+                  ;;\n\
+              esac\n\
+              exit 0\n";
 
     /// 构造启动内存文件系统 rootfs。
     /// 对于 x86_64，这个文件系统可用于 libos 启动。
@@ -485,93 +582,9 @@ impl LinuxRootfs {
         let udhcpc_dir = dir.join("usr/share/udhcpc");
         fs::create_dir_all(&udhcpc_dir).unwrap();
         let udhcpc_script = udhcpc_dir.join("default.script");
-        fs::write(
-            &udhcpc_script,
-            b"#!/bin/sh\n\
-              # udhcpc (DHCPv4) script for Eclipse OS\n\
-              RESOLV_CONF=/etc/resolv.conf\n\
-              mask_to_prefix() {\n\
-                case \"$1\" in\n\
-                  255.255.255.255) echo 32 ;;\n\
-                  255.255.255.254) echo 31 ;;\n\
-                  255.255.255.252) echo 30 ;;\n\
-                  255.255.255.248) echo 29 ;;\n\
-                  255.255.255.240) echo 28 ;;\n\
-                  255.255.255.224) echo 27 ;;\n\
-                  255.255.255.192) echo 26 ;;\n\
-                  255.255.255.128) echo 25 ;;\n\
-                  255.255.255.0)   echo 24 ;;\n\
-                  255.255.0.0)     echo 16 ;;\n\
-                  255.0.0.0)       echo 8 ;;\n\
-                  *)               echo 24 ;;\n\
-                esac\n\
-              }\n\
-              case \"$1\" in\n\
-                deconfig)\n\
-                  ip link set dev \"$interface\" up 2>/dev/null\n\
-                  ip -4 addr flush dev \"$interface\" 2>/dev/null\n\
-                  ip -4 route del default dev \"$interface\" 2>/dev/null\n\
-                  ;;\n\
-                bound|renew)\n\
-                  ip link set dev \"$interface\" up 2>/dev/null\n\
-                  prefix=$(mask_to_prefix \"${subnet:-255.255.255.0}\")\n\
-                  ip -4 addr flush dev \"$interface\" 2>/dev/null\n\
-                  ip -4 addr add \"$ip/$prefix\" dev \"$interface\" 2>/dev/null\n\
-                  if [ -n \"$router\" ]; then\n\
-                    for r in $router; do\n\
-                      ip -4 route del default 2>/dev/null\n\
-                      ip -4 route add default via \"$r\" dev \"$interface\" 2>/dev/null\n\
-                      break\n\
-                    done\n\
-                  fi\n\
-                  if [ -n \"$dns\" ] && [ ! -e /run/lunarnet/dns ]; then\n\
-                    : > \"$RESOLV_CONF\"\n\
-                    for d in $dns; do\n\
-                      echo \"nameserver $d\" >> \"$RESOLV_CONF\"\n\
-                    done\n\
-                  fi\n\
-                  ;;\n\
-                leasefail|nak)\n\
-                  ;;\n\
-              esac\n\
-              exit 0\n",
-        )
-        .unwrap();
+        fs::write(&udhcpc_script, Self::UDHCPC_SCRIPT).unwrap();
         let udhcpc6_script = udhcpc_dir.join("default6.script");
-        fs::write(
-            &udhcpc6_script,
-            b"#!/bin/sh\n\
-              # udhcpc6 (DHCPv6) script for Eclipse OS\n\
-              RESOLV_CONF=/etc/resolv.conf\n\
-              case \"$1\" in\n\
-                deconfig)\n\
-                  ip link set dev \"$interface\" up 2>/dev/null\n\
-                  ;;\n\
-                bound|renew)\n\
-                  ip link set dev \"$interface\" up 2>/dev/null\n\
-                  if [ -n \"$ipv6\" ]; then\n\
-                    ip -6 addr del \"$ipv6/128\" dev \"$interface\" 2>/dev/null\n\
-                    ip -6 addr add \"$ipv6/128\" dev \"$interface\" 2>/dev/null\n\
-                  fi\n\
-                  if [ -n \"$ipv6prefix\" ]; then\n\
-                    ip -6 addr add \"$ipv6prefix\" dev \"$interface\" 2>/dev/null\n\
-                  fi\n\
-                  # Append IPv6 nameservers without truncating -> a full rewrite\n\
-                  # would wipe DHCPv4 nameservers already written by udhcpc.\n\
-                  if [ -n \"$dns\" ] && [ ! -e /run/lunarnet/dns ]; then\n\
-                    touch \"$RESOLV_CONF\"\n\
-                    for d in $dns; do\n\
-                      grep -q \"^nameserver $d\\$\" \"$RESOLV_CONF\" 2>/dev/null \\\n\
-                        || echo \"nameserver $d\" >> \"$RESOLV_CONF\"\n\
-                    done\n\
-                  fi\n\
-                  ;;\n\
-                leasefail|nak)\n\
-                  ;;\n\
-              esac\n\
-              exit 0\n",
-        )
-        .unwrap();
+        fs::write(&udhcpc6_script, Self::UDHCPC6_SCRIPT).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

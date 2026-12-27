@@ -374,13 +374,35 @@ pub fn plan(i: &Iface) -> Plan {
     p
 }
 
+/// The servers the kernel's own resolver adds behind whatever the file
+/// says (`linux-object/src/net/dns.rs`, `fallback_nameservers`). They are
+/// written down because a program that reads `/etc/resolv.conf` itself
+/// has nothing like that behind it: QEMU's SLIRP forwards a guest's DNS
+/// to the first IPv4 `nameserver` of the file and, finding none,
+/// forwards nothing and says nothing.
+pub const FALLBACK: [&str; 2] = ["8.8.8.8", "1.1.1.1"];
+
+/// The `nameserver` lines [`FALLBACK`] adds behind `dns`: none while
+/// `dns` has an IPv4 server of its own, since the file is then true as
+/// it is.
+fn fallback_lines(dns: &[IpAddr]) -> String {
+    if dns.iter().any(|d| d.is_ipv4()) {
+        return String::new();
+    }
+    FALLBACK
+        .iter()
+        .filter(|f| !dns.iter().any(|d| d.to_string() == **f))
+        .map(|f| format!("nameserver {f}\n"))
+        .collect()
+}
+
 /// `resolv.conf` for these servers.
 pub fn resolv_conf(dns: &[IpAddr]) -> String {
     let mut s = String::from("# written by lunarnet from /etc/eclipse/network\n");
     for d in dns {
         s += &format!("nameserver {d}\n");
     }
-    s
+    s + &fallback_lines(dns)
 }
 
 // ── what the interfaces have now ─────────────────────────────────────────────
@@ -636,7 +658,8 @@ pub fn stack_dns(sys: &Path, servers: &Path) -> Vec<IpAddr> {
 /// `resolv.conf` for the servers of a lease, as whoever holds one writes
 /// it: the lease script of `udhcpc`, and a stack that runs as a process.
 pub fn lease_resolv_conf(dns: &[IpAddr]) -> String {
-    dns.iter().map(|d| format!("nameserver {d}\n")).collect()
+    let named: String = dns.iter().map(|d| format!("nameserver {d}\n")).collect();
+    named + &fallback_lines(dns)
 }
 
 /// Put it together: sysfs for the link, `ip` output for the addresses.
@@ -761,6 +784,28 @@ mod tests {
         );
         assert!(!p.dhcp4 && !p.dhcp6);
         assert_eq!(resolv_conf(&p.dns), "# written by lunarnet from /etc/eclipse/network\nnameserver 9.9.9.9\n");
+        // Servers that are all IPv6 leave the file with nothing in it
+        // for a program that reads it itself and has no
+        // `fallback_nameservers` behind it the way the kernel's
+        // resolver has -- QEMU's SLIRP wants an IPv4 `nameserver` and
+        // forwards nothing without one. So the kernel's fallback is
+        // written down behind them, and left out where there already is
+        // an IPv4 one.
+        let v6: Vec<IpAddr> = vec!["2001:4860:4860::8888".parse().unwrap()];
+        assert_eq!(
+            resolv_conf(&v6),
+            "# written by lunarnet from /etc/eclipse/network\n\
+             nameserver 2001:4860:4860::8888\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+        );
+        assert_eq!(
+            lease_resolv_conf(&v6),
+            "nameserver 2001:4860:4860::8888\nnameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+        );
+        let both: Vec<IpAddr> = vec![v6[0], "192.168.1.1".parse().unwrap()];
+        assert_eq!(
+            lease_resolv_conf(&both),
+            "nameserver 2001:4860:4860::8888\nnameserver 192.168.1.1\n"
+        );
         // The default is DHCP for v4 and the kernel's own SLAAC for v6.
         let d = plan(&Iface::new("eth0"));
         assert!(d.dhcp4 && !d.dhcp6);
