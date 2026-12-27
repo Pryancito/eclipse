@@ -405,6 +405,28 @@ jobs:
           # thermal and battery files, the byte-rate formatter, and the
           # calendar the clock pill opens.
           cargo test --manifest-path tools/lunarbar/Cargo.toml
+          # helios, the client that paints what the model composes, and
+          # heliosd, the server that asks it: a standalone package since
+          # 27-dic, and so another one no cargo line reached. Its two binaries
+          # do not even share a triple -- `helios` is gnu and dynamic because
+          # wgpu reaches Vulkan through dlopen -- so the bare form, which runs
+          # the lib AND both `[[bin]]`s, is the only one that covers it: the
+          # client's tests hang off `src/bin/helios.rs` and `--lib` would skip
+          # them without saying so.
+          #
+          # `--features gpu` is on purpose and is not about having a card.
+          # Nothing here needs one: the GPU painter is checked by RECORDING
+          # the frame it would draw and comparing it with what the scene asks
+          # for, and `escena.wgsl` is parsed and validated by wgpu's own
+          # compiler (the `naga-ir` feature). Without that, a typo in the
+          # shader is a blank window on a desktop no CI can see.
+          #
+          # What the tests cover: the scene format and the JSON Schema it is
+          # decoded under (which IS a grammar -- the field order in it is what
+          # the model is allowed to write, and getting that wrong cost four
+          # rounds), the painter on both back ends, the state a pressed scene
+          # keeps, the HTTP framing ollama answers with, and the cache.
+          cargo test --manifest-path tools/helios/Cargo.toml --features gpu -- --test-threads=1
           # eclipse-dbusd, the session message bus: another standalone package
           # in `tools/` that no cargo line named, and the one where it cost the
           # most -- it already had 34 tests and not one of them had ever run in
