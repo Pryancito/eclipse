@@ -116,9 +116,6 @@ pub(super) const GPU_ONLY_STATUS: usize = 16;
 /// `UVM_RANGE_GROUP_ID_NONE`.
 pub(super) const RANGE_GROUP_NONE: u64 = 0;
 
-/// The CPU's `NvProcessorUuid` (`NV_PROCESSOR_UUID_CPU_DEFAULT`): all zeros.
-const CPU: Uuid = [0; nvctl::GPU_UUID_LEN];
-
 /// A range of managed memory (`uvm_va_range_managed_t`).
 pub(super) struct ManagedRange {
     /// One past its last byte.

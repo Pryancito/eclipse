@@ -94,7 +94,6 @@ const CPU_INDEX: u16 = 0;
 const NO_NODE: i32 = -1;
 
 const NV_ERR_INSUFFICIENT_PERMISSIONS: u32 = 0x1B;
-const CPU: Uuid = [0; nvctl::GPU_UUID_LEN];
 
 /// A GPU, as events and counters name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -298,7 +298,7 @@ fn the_policy_calls_are_checked_and_recorded() {
     assert_eq!(policy(&process, BASE + LENGTH).preferred, Some(GPU1));
 
     // The CPU is a processor too; a GPU not registered is not.
-    assert_eq!(set_preferred(&process, BASE, LENGTH, &[0; 16]), NV_OK);
+    assert_eq!(set_preferred(&process, BASE, LENGTH, &CPU), NV_OK);
     assert_eq!(
         set_preferred(&process, BASE, LENGTH, &[0x30; 16]),
         NV_ERR_INVALID_DEVICE
@@ -392,7 +392,7 @@ fn a_prefetch_completes_at_once_and_releases_its_semaphore() {
     assert_eq!(*semaphore, 0x77);
     assert_eq!(u64_at(&params, 56), 0);
     assert_eq!(u64_at(&params, 64), 0);
-    assert_eq!(migrate(&process, BASE, LENGTH, &[0; 16], 0, 0, 0).0, NV_OK);
+    assert_eq!(migrate(&process, BASE, LENGTH, &CPU, 0, 0, 0).0, NV_OK);
     // A semaphore with a synchronous migration, an unknown flag.
     assert_eq!(
         migrate(&process, BASE, LENGTH, &GPU0, 0, at, 1).0,
@@ -419,7 +419,6 @@ fn a_prefetch_completes_at_once_and_releases_its_semaphore() {
 const WIDE: u64 = 0x7f00_0010_0000;
 const WIDE_LENGTH: u64 = 0x31_0000;
 const WIDE_BLOCKS: [u64; 3] = [WIDE, 0x7f00_0020_0000, 0x7f00_0040_0000];
-const CPU: Uuid = [0; 16];
 
 /// A [`Process`] with a GPU VA space on GPU 0 only, and [`WIDE`] mapped, each
 /// page holding its number.

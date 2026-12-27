@@ -16,7 +16,6 @@ use core::sync::atomic::AtomicU64;
 use std::println;
 
 const BLOCK: u64 = 2 << 20;
-const CPU: Uuid = [0; 16];
 /// Where the managed ranges, the external one and the pool are.
 const MANAGED: u64 = 0x7f00_0000_0000;
 const SLOT: u64 = 16 << 20;

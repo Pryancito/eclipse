@@ -284,6 +284,11 @@ const SKED_PAGE_SIZES: [u64; 3] = [0x1000, 0x1_0000, 0x20_0000];
 const CANONICAL_LOW_END: u64 = 1 << 47;
 const CANONICAL_HIGH_START: u64 = 0xffff_8000_0000_0000;
 
+/// The CPU's `NvProcessorUuid` (`NV_PROCESSOR_UUID_CPU_DEFAULT`, nvCpuUuid.c).
+const CPU: Uuid = [
+    0xa6, 0x5e, 0x0f, 0x4e, 0xd7, 0xd4, 0x7b, 0xa2, 0x50, 0x47, 0x41, 0x2c, 0x14, 0x2a, 0x77, 0x73,
+];
+
 const NV_OK: u32 = 0;
 const NV_ERR_GPU_UUID_NOT_FOUND: u32 = 0x12;
 const NV_ERR_ILLEGAL_ACTION: u32 = 0x16;

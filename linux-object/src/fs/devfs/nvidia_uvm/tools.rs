@@ -161,8 +161,8 @@ impl UvmOpen {
         } else {
             IDS_PER_GPU
         };
-        // The CPU's UUID is all zeros, as the entries of no processor.
         let mut table = alloc::vec![0u8; processors * nvctl::GPU_UUID_LEN];
+        table[..nvctl::GPU_UUID_LEN].copy_from_slice(&CPU);
         let known = self.rm.gpus();
         {
             let va_space = self.va_space.lock();

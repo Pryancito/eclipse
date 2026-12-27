@@ -160,6 +160,7 @@ fn the_uuid_tables_name_the_registered_gpus() {
         assert_eq!(process.call(cmd, &mut params), NV_OK);
         for (id, uuid) in table.iter().enumerate() {
             let want = match id {
+                0 => CPU,
                 1 => GPU0,
                 _ if id == gpu1 => GPU1,
                 _ if id == processors => [0xAA; 16],
