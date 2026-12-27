@@ -65,6 +65,12 @@
 // named and in that order. Every GPU in turn;
 // CUDA_VISIBLE_DEVICES picks them as usual. Status 1 when a block was wrong.
 //
+//        cuda-sm --healthy   a few seconds for each GPU. Prints the GPUs that
+// compute right, as CUDA_VISIBLE_DEVICES takes them, and says why the others
+// do not on stderr. Status 0 when all do, 1 when some do not, anything else
+// when that could not be told. A GPU that could not be tested (no memory left)
+// is not taken for a bad one. eclipse-ollama asks this before it starts ollama.
+//
 // Build on Eclipse OS itself: cc -O2 -o /tmp/cuda-sm tools/cuda-probe/cuda-sm.c -ldl
 #include <dlfcn.h>
 #include <signal.h>
@@ -83,6 +89,7 @@ static int (*c_get)(int *, int);
 static int (*c_name)(char *, int, int);
 static int (*c_pci)(char *, int, int);
 static int (*c_attribute)(int *, int, int);
+static int (*c_uuid)(unsigned char *, int);
 static int (*c_ctx_create)(void **, unsigned, int);
 static int (*c_ctx_destroy)(void *);
 static int (*c_alloc)(u64 *, size_t);
@@ -494,6 +501,13 @@ static int launch(struct place *p, int s, const int sms[2], const char **from)
 
 enum { RIGHT, WRONG, ENDED = 3, CANNOT = 4 };
 
+// Whether an error says that the GPU went wrong (CUDA has those from 700 to
+// 719), and not that something was missing to run at all.
+static int of_the_gpu(int e)
+{
+    return e >= 700 && e < 720;
+}
+
 static int run(int s, int dev, double seconds)
 {
     static unsigned wrong[SMS], ran[SMS];
@@ -513,7 +527,7 @@ static int run(int s, int dev, double seconds)
         if (e) {
             ok(from, e);
             printf("          in round %d\n", rounds + 1);
-            return ENDED;
+            return of_the_gpu(e) ? ENDED : CANNOT;
         }
         if (!rounds)
             want = agreed(got);
@@ -616,12 +630,44 @@ static int some(int s, int dev, const int sms[2])
     return RIGHT;
 }
 
+// The steps of --healthy, the ones that have found something first.
+static const char *const quick[] = {"apart", "savebar", "tensor", "fp16", "fp32", "int", "shared", "local", "regs"};
+
+// Each of them three times, in one context, up to the first that fails.
+static int healthy(int dev)
+{
+    struct place p;
+    const char *from;
+    if (!enter(&p, dev))
+        return CANNOT;
+    for (size_t i = 0; i < sizeof quick / sizeof *quick; i++) {
+        int s = named(quick[i]);
+        step = quick[i];
+        for (int round = 0; round < 3; round++) {
+            int e = launch(&p, s, (int[]){0, SMS}, &from);
+            if (e) {
+                ok(from, e);
+                return of_the_gpu(e) ? ENDED : CANNOT;
+            }
+            unsigned want = agreed(got);
+            for (int b = 0; b < BLOCKS; b++)
+                if (got[2 * b] != want) {
+                    printf("  %-7s block %d WRONG on SM %u\n", step, b, got[2 * b + 1]);
+                    return WRONG;
+                }
+        }
+    }
+    return RIGHT;
+}
+
 // Usage: see the top. By itself this program also runs
 //   --step GPU STEP SECONDS     one step
 //   --sms GPU STEP LOW HIGH     one step on some SMs
+//   --healthy GPU               the steps of --healthy on one GPU
 int main(int argc, char **argv)
 {
     int inner = argc > 4 && !strncmp(argv[1], "--", 2);
+    int check = argc > 1 && !strcmp(argv[1], "--healthy");
     double seconds = argc > 1 && !inner ? atof(argv[1]) : 3;
     void *lib = dlopen("libcuda.so.1", RTLD_NOW);
     if (!lib)
@@ -635,6 +681,7 @@ int main(int argc, char **argv)
     GET(c_name, "cuDeviceGetName");
     GET(c_pci, "cuDeviceGetPCIBusId");
     GET(c_attribute, "cuDeviceGetAttribute");
+    GET(c_uuid, "cuDeviceGetUuid");
     GET(c_ctx_create, "cuCtxCreate_v2");
     GET(c_ctx_destroy, "cuCtxDestroy_v2");
     GET(c_alloc, "cuMemAlloc_v2");
@@ -648,6 +695,10 @@ int main(int argc, char **argv)
     signal(SIGALRM, hung);
     int count = 0, failed = 0;
     step = "start";
+    // Only the GPUs go to the output of --healthy.
+    int answer = check ? dup(1) : -1;
+    if (check && (answer < 0 || dup2(2, 1) < 0))
+        return CANNOT;
     if (!ok("cuInit", c_init(0)) || !ok("cuDeviceGetCount", c_count(&count)))
         return CANNOT;
     if (inner) {
@@ -658,6 +709,29 @@ int main(int argc, char **argv)
             return run(s, dev, atof(argv[4]));
         return argc > 5 ? some(s, dev, (int[]){atoi(argv[4]), atoi(argv[5])}) : CANNOT;
     }
+    if (check && argc > 2) {
+        int dev;
+        return ok("cuDeviceGet", c_get(&dev, atoi(argv[2]))) ? healthy(dev) : CANNOT;
+    }
+    for (int g = 0, good = 0; check && g < count; g++) {
+        int dev;
+        char gpu[16];
+        unsigned char id[16];
+        if (!ok("cuDeviceGet", c_get(&dev, g)) || !ok("cuDeviceGetUuid", c_uuid(id, dev)))
+            return CANNOT;
+        snprintf(gpu, sizeof gpu, "%d", g);
+        int e = again(argv[0], (char *[]){argv[0], "--healthy", gpu, NULL});
+        int bad = e == WRONG || e == ENDED;
+        printf("cuda-sm: GPU %d %s\n", g, bad ? "computes WRONG" : e ? "could not be tested" : "ok");
+        failed |= bad;
+        if (bad)
+            continue;
+        dprintf(answer, "%sGPU-", good++ ? "," : "");
+        for (int i = 0; i < 16; i++)
+            dprintf(answer, "%s%02x", i == 4 || i == 6 || i == 8 || i == 10 ? "-" : "", id[i]);
+    }
+    if (check)
+        return fflush(stdout), failed;
     for (int g = 0; g < count; g++) {
         int dev, sms = 0;
         char name[128] = "?", pci[32] = "?";

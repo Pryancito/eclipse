@@ -23,6 +23,10 @@ pub(super) const INSTALL_OLLAMA_PATH: &str = "usr/bin/install-ollama-cuda";
 /// Wrapper that prefers `cuda_v*` when `cuda-status` is green.
 pub(super) const ECLIPSE_OLLAMA_PATH: &str = "usr/bin/eclipse-ollama";
 
+/// Checks that every processor of each GPU computes right; `eclipse-ollama`
+/// runs it before `ollama serve`.
+pub(super) const SM_PATH: &str = "usr/bin/cuda-sm";
+
 /// Builds the probe and puts it in `rootfs`. Best-effort, like the rest of
 /// NVIDIA's userspace: a build machine that cannot make an x86_64 glibc
 /// program leaves the image without it.
@@ -40,23 +44,29 @@ pub(super) fn install(rootfs: &Path) {
         );
         return;
     }
+    install_program(rootfs, "cuda-probe", PATH);
+    install_program(rootfs, "cuda-sm", SM_PATH);
+}
+
+/// Builds `tools/cuda-probe/<name>.c` and puts it in `rootfs` at `dest`.
+fn install_program(rootfs: &Path, name: &str, dest: &str) {
     let dir = PROJECT_DIR.join("tools").join("cuda-probe");
-    let executable = dir.join("cuda-probe");
+    let executable = dir.join(name);
     let built = Command::new("cc")
         .args(["-O2", "-s", "-o"])
         .arg(&executable)
-        .arg(dir.join("cuda-probe.c"))
+        .arg(dir.join(format!("{name}.c")))
         .arg("-ldl")
         .status()
         .is_ok_and(|status| status.success());
     if !built {
-        eprintln!("warning: cuda-probe not built (cc); no CUDA probe in the image");
+        eprintln!("warning: {name} not built (cc); not in the image");
         return;
     }
-    let dst = rootfs.join(PATH);
+    let dst = rootfs.join(dest);
     let _ = fs::remove_file(&dst);
     if let Err(e) = fs::copy(&executable, &dst) {
-        eprintln!("warning: cuda-probe: {}: {e}", dst.display());
+        eprintln!("warning: {name}: {}: {e}", dst.display());
         return;
     }
     #[cfg(unix)]

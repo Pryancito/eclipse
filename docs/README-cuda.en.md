@@ -147,6 +147,10 @@ memory and calls. When a block is wrong it says which SM it ran on, and a
 step that ends in an error is narrowed down to the SMs that cause it (`cuda-sm 3 calls hold` runs only those steps). Always the
 same SM, without touching memory, points at the card; wrong only in `local` or
 `calls` points at the memory the kernel maps.
+It is in the image (`/usr/bin/cuda-sm`): `eclipse-ollama serve` first runs
+`cuda-sm --healthy`, a few seconds for each GPU, and keeps the ones that compute
+wrong away from ollama (`/tmp/ollama.log` says so; with none left it uses the
+CPU). `CUDA_VISIBLE_DEVICES` or `ECLIPSE_GPU_CHECK=0` skip the check.
 
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) loads the libraries ollama
 installs and asks the GPU for one operation at a time (quantized matrix times N

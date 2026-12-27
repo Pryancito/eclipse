@@ -148,6 +148,10 @@ cores, memoria compartida, memoria local y llamadas. Si un bloque sale mal, dice
 en qué SM se ejecutó, y si un paso acaba en error busca en
 qué SM ocurre (`cuda-sm 3 calls hold` pasa solo esos pasos). Mal siempre en el mismo SM y sin tocar memoria apunta a
 la tarjeta; mal solo en `local` o `calls`, a la memoria que mapea el kernel.
+Va en la imagen (`/usr/bin/cuda-sm`): `eclipse-ollama serve` pasa antes
+`cuda-sm --healthy`, unos segundos por GPU, y no le da a ollama las que calculan
+mal (lo dice en `/tmp/ollama.log`; sin ninguna buena, usa la CPU).
+`CUDA_VISIBLE_DEVICES` o `ECLIPSE_GPU_CHECK=0` se saltan la prueba.
 
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) carga las bibliotecas que instala
 ollama y le pide a la GPU una operación cada vez (matriz cuantizada por N
