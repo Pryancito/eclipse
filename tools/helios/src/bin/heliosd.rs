@@ -423,7 +423,14 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
                 // What is cached is what the MODEL wrote, not what was
                 // salvaged from it: a later Helios that draws more shapes
                 // should see the original, and the salvaging is deterministic.
-                cache::guardar(clave, &st.cfg.modelo, &g.json);
+                // Una escena RESCATADA de una respuesta cortada no se
+                // guarda: no es la que el modelo compuso, y la de la proxima
+                // vez puede estar entera. Se enseña, que es lo que importa.
+                if g.recortada {
+                    eprintln!("heliosd: «{palabra}»: cut short, not cached");
+                } else {
+                    cache::guardar(clave, &st.cfg.modelo, &g.json);
+                }
                 return Respuesta::Escena {
                     escena: g.json,
                     de_cache: false,

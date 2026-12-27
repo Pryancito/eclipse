@@ -415,6 +415,12 @@ pub struct Generacion {
     /// What `sanear` had to change to make it drawable. Empty when the model
     /// got it right; the server logs it and sends it back on a retry.
     pub arreglos: Vec<String>,
+    /// Si lo que hay es lo RESCATADO de una respuesta cortada a mitad.
+    ///
+    /// Se dibuja, porque media calculadora es mejor que un mensaje de error,
+    /// **pero no se guarda en la cache**: no es la escena que el modelo
+    /// compuso, y la de la proxima vez puede estar entera.
+    pub recortada: bool,
 }
 
 /// Lo que se le pide al modelo en una composicion.
@@ -491,6 +497,10 @@ pub fn generar(
     if !miradas.is_empty() {
         prompt.push_str(&mirando(miradas.len()));
     }
+    // Cuanto sitio hay. **El esquema ya lo impide**, pero un modelo que sabe
+    // el tope reparte lo que dibuja en vez de empezar grande y que la
+    // gramatica le corte el array a media calculadora.
+    prompt.push_str(&caben(elementos_que_caben(cfg, &prompt)));
     if let Some(c) = correccion {
         prompt.push_str(&format!(
             "\n\nYour previous scene was refused: {c}. Compose it again, fixed."
@@ -506,7 +516,10 @@ pub fn generar(
         // answer arrives one token at a time and the count of them is the
         // only thing about a composition that moves.
         "stream": true,
-        "format": escena::esquema(),
+        // El tope de elementos es el que CABE, no el del formato: el esquema
+        // es la gramatica, asi que esto es lo que impide que la escena se
+        // corte a mitad en vez de pedirle que no se pase.
+        "format": escena::esquema_de(elementos_que_caben(cfg, &prompt)),
         "options": {
             // The scene is a drawing, not a sampling exercise: a little
             // variety is good (the same word twice should not always give the
@@ -622,22 +635,97 @@ pub fn generar(
     // scene; `format` makes that impossible with ollama, but a scene is kept
     // on disk and read back, and this costs one `trim`.
     let bruto = sin_vallas(&g.response);
-    let (es, arreglos) = Escena::leer_tolerante(&bruto).map_err(|e| Fallo {
-        queja: format!("{e}. The scene it sent: «{}»", asomo(&bruto, 160)),
-        bruto: bruto.clone(),
-    })?;
+    let (es, mut arreglos, recortada) = match Escena::leer_tolerante(&bruto) {
+        Ok((es, arreglos)) => (es, arreglos, false),
+        Err(e) => {
+            // **Lo que se corta es el final**, asi que lo que llego hasta el
+            // ultimo elemento entero es una escena buena a la que le faltan
+            // formas: se enseña, en vez de perder la composicion entera. No se
+            // guarda en la cache: no es la escena que el modelo compuso.
+            let salvada = escena::recorta_truncada(&bruto)
+                .and_then(|j| Escena::leer_tolerante(&j).ok().map(|(es, ar)| (j, es, ar)));
+            match salvada {
+                Some((_, es, ar)) => (es, ar, true),
+                None => {
+                    return Err(Fallo {
+                        queja: format!(
+                            "{}. The scene it sent: «{}»",
+                            por_que_se_corto(&e, &corte, gasto, cfg),
+                            asomo(&bruto, 160)
+                        ),
+                        bruto: bruto.clone(),
+                    })
+                }
+            }
+        }
+    };
+    if recortada {
+        let (p, e) = gasto;
+        arreglos.push(format!(
+            "the answer was cut short ({p} tokens of instruction and {e} of answer, \
+             window {}): this is what had been drawn by then, and Super++ can go on \
+             from it",
+            cfg.ctx
+        ));
+    }
     Ok(Generacion {
         json: bruto,
         ms,
         escena: es,
         arreglos,
+        recortada,
     })
+}
+
+/// Por que no se pudo leer la escena, dicho de la forma que se pueda arreglar.
+///
+/// **Un «EOF while parsing a string» no dice nada que se pueda hacer.** Lo vio
+/// Moebius el 27-dic: su calculadora cientifica se quedo a mitad y lo que puso
+/// el cajetin fue el error de serde. Si el modelo se quedo sin sitio, eso es lo
+/// que hay que decir, porque la cura es otra.
+pub fn por_que_se_corto(e: &str, corte: &str, gasto: (u32, u32), cfg: &Config) -> String {
+    let (p, g) = gasto;
+    if corte == "length" || (p + g > 0 && p + g >= cfg.ctx) {
+        return format!(
+            "the answer was cut short for lack of room: {p} tokens of instruction and \
+             {g} of answer against a window of {}. Ask for something simpler, or raise \
+             HELIOS_CTX",
+            cfg.ctx
+        );
+    }
+    e.to_string()
 }
 
 /// Fichas que ocupa un texto, por lo alto.
 ///
 /// No hay tokenizador aqui ni falta: lo que se necesita es **no quedarse
 /// corto**, y tres caracteres por ficha lo cumple de sobra en ingles y en JSON.
+/// Lo que ocupa un elemento de la escena, en fichas, por lo alto.
+///
+/// Medido sobre la calculadora cientifica de la foto del 27-dic: unos 120
+/// caracteres por elemento, que en JSON van a unas 45 fichas. Se cuenta 60
+/// para que un poligono con sus puntos o un rotulo largo no se salgan de la
+/// cuenta: **quedarse corto aqui es una escena cortada a mitad**, y pasarse
+/// solo es una escena con menos formas de las que cabrian.
+pub const POR_ELEMENTO: u32 = 60;
+
+/// Lo que hay que reservar para el resto de la escena: titulo, los dos
+/// colores, el tamaño y las llaves.
+const PARA_EL_RESTO: u32 = 300;
+
+/// Cuantos elementos caben en lo que el modelo puede escribir.
+///
+/// Va al esquema, que es la gramatica, asi que **es un tope que el modelo no
+/// puede pasar**: al llegar cierra el array y escribe el tamaño. Una escena
+/// con menos formas de las que uno queria se ve y se puede afinar con
+/// Super++; una cortada a mitad no se puede leer.
+pub fn elementos_que_caben(cfg: &Config, prompt: &str) -> usize {
+    let sitio = ventana_para(cfg, prompt)
+        .saturating_sub(fichas_de(prompt).max(PARA_LA_INSTRUCCION))
+        .saturating_sub(PARA_EL_RESTO);
+    ((sitio / POR_ELEMENTO) as usize).clamp(8, escena::MAX_ELEMENTOS)
+}
+
 pub fn fichas_de(texto: &str) -> u32 {
     (texto.chars().count() / 3) as u32
 }
@@ -677,6 +765,16 @@ pub fn mirando(cuantas: usize) -> String {
 /// **Afinar mete la escena entera en la instruccion**, asi que la ventana de
 /// siempre se queda corta justo cuando mas hace falta: la instruccion pasa de
 /// ~1700 fichas a ~1700 mas la escena. Crece con ella, hasta [`MAX_CTX`].
+/// Lo que se le dice al modelo sobre cuanto sitio tiene.
+pub fn caben(tope: usize) -> String {
+    format!(
+        "\n\nThe scene may have at most {tope} elements, so spend them: a «boton» \
+         ALREADY DRAWS ITS OWN LABEL inside it, and a «texto» on top of one repeating \
+         the same word is two elements for one key. Write what a person will use, not \
+         every key a thing could have."
+    )
+}
+
 pub fn ventana_para(cfg: &Config, prompt: &str) -> u32 {
     let quiere = fichas_de(prompt).saturating_mul(2).saturating_add(2048);
     cfg.ctx.max(quiere).min(MAX_CTX)

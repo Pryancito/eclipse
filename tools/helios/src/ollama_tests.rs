@@ -953,6 +953,22 @@ fn una_imagen_viaja_en_base64_y_la_ventana_le_deja_sitio() {
     // La instruccion nombra la imagen: sin eso, el modelo decide si cuenta.
     let prompt = cuerpo["prompt"].as_str().expect("sin prompt");
     assert!(prompt.contains("picture"), "{prompt}");
+
+    // Y el esquema que viaja lleva el tope de elementos que CABE, no el del
+    // formato: es la gramatica, asi que es lo que impide que la escena se
+    // corte a mitad.
+    let tope = cuerpo["format"]["properties"]["elementos"]["maxItems"]
+        .as_u64()
+        .expect("el esquema no acota los elementos");
+    assert!(
+        (tope as usize) < crate::escena::MAX_ELEMENTOS,
+        "el tope es el del formato ({tope}), no el que cabe"
+    );
+    assert_eq!(
+        tope as usize,
+        elementos_que_caben(&cfg, prompt),
+        "el tope no es el que cabe en esta ventana"
+    );
 }
 
 /// **Un modelo que no ve se traga la imagen sin decir nada**: `images` es un
@@ -1010,4 +1026,119 @@ fn lo_que_sabe_hacer_el_modelo_se_pregunta_una_vez() {
     assert!(razona(&cfg), "no vio la de razonar");
     let _ = h.join();
     assert_eq!(visto.lock().unwrap().len(), 1, "preguntó más de una vez");
+}
+
+/// **La foto de Moebius del 27-dic**: la escena llego cortada y el cajetin
+/// enseño el «EOF while parsing a string» de serde, que no dice nada que se
+/// pueda hacer. Ahora lo que llego se rescata y se dibuja.
+#[test]
+fn una_respuesta_cortada_se_rescata_y_se_dice_que_lo_esta() {
+    let mitad = r##"{"titulo": "CALC", "fondo": "#282c34", "frente": "#3e4452", "elementos": [{"tipo": "boton", "x": 10, "y": 10, "ancho": 40, "alto": 40, "texto": "7", "accion": "escribe", "destino": "p", "valor": "7"}, {"tipo": "campo", "x": 10, "y": 60, "ancho": 100, "alto": 30, "nombre": "p", "texto": ""}, {"tipo": "boton", "x": 685, "y"##;
+    let (dir, h, _) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": mitad })),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "done": true,
+                    "done_reason": "length",
+                    "prompt_eval_count": 1700,
+                    "eval_count": 6400
+                })
+            ),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-que-se-corta".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    let g = generar(&cfg, &Encargo::de("calculadora"), &mut |_| {}).expect("no se rescato");
+    let _ = h.join();
+    // Los dos elementos enteros estan, y la tecla sigue apuntando al campo.
+    assert_eq!(g.escena.elementos.len(), 2);
+    assert_eq!(g.escena.elementos[0].destino, "p");
+    // Y se dice que esta recortada, con los numeros y por donde seguir.
+    assert!(g.recortada, "no se marco como recortada");
+    let dicho = g.arreglos.join(" | ");
+    assert!(dicho.contains("cut short"), "{dicho}");
+    assert!(dicho.contains("6400"), "{dicho}");
+    assert!(dicho.contains("Super++"), "{dicho}");
+}
+
+/// Y cuando no hay ni un elemento entero que rescatar, lo que se dice es que
+/// **se quedo sin sitio**, no el error de serde: la cura es otra.
+#[test]
+fn sin_nada_que_rescatar_se_dice_que_falto_sitio_y_no_el_eof() {
+    let (dir, h, _) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!(
+                "{}\n",
+                serde_json::json!({ "response": "{\"titulo\": \"CALC\", \"elementos\": [{\"tipo\": \"bot" })
+            ),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "done": true,
+                    "done_reason": "length",
+                    "prompt_eval_count": 1700,
+                    "eval_count": 6400
+                })
+            ),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-sin-nada-que-salvar".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    let e = generar(&cfg, &Encargo::de("calculadora"), &mut |_| {}).unwrap_err();
+    let _ = h.join();
+    assert!(e.queja.contains("cut short for lack of room"), "{e}");
+    assert!(e.queja.contains("6400"), "{e}");
+    assert!(!e.queja.contains("EOF while parsing"), "{e}");
+
+    // Un JSON que no se lee por otra cosa sigue diciendo lo suyo: no todo
+    // fallo de lectura es falta de sitio.
+    let roto = por_que_se_corto("«alto» is 0, which draws nothing", "stop", (10, 20), &cfg);
+    assert_eq!(roto, "«alto» is 0, which draws nothing");
+}
+
+/// El tope de elementos sale de lo que cabe en la ventana, no del formato: con
+/// una ventana mas grande caben mas, y nunca menos de unos pocos.
+#[test]
+fn el_tope_de_elementos_sale_de_la_ventana() {
+    let mut cfg = Config {
+        servidor: "127.0.0.1:1".into(),
+        modelo: "m".into(),
+        espera: std::time::Duration::from_millis(100),
+        ctx: 8192,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    let instruccion = "x".repeat(5000);
+    let con_8192 = elementos_que_caben(&cfg, &instruccion);
+    cfg.ctx = 16384;
+    let con_16384 = elementos_que_caben(&cfg, &instruccion);
+    assert!(
+        con_16384 > con_8192,
+        "{con_8192} con 8192 y {con_16384} con 16384"
+    );
+    // Siempre caben unos cuantos, aunque la instruccion se coma la ventana:
+    // un tope de cero seria una escena vacia por gramatica.
+    cfg.ctx = 2048;
+    assert!(elementos_que_caben(&cfg, &"x".repeat(200_000)) >= 8);
+    // Y nunca mas de los que el formato admite.
+    cfg.ctx = MAX_CTX;
+    assert!(elementos_que_caben(&cfg, "") <= crate::escena::MAX_ELEMENTOS);
 }
