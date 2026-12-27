@@ -1941,7 +1941,7 @@ fn handle_signal(
                 .map_or_else(|| String::from("gone"), |process| process.name());
             alloc::format!(" sent by pid={pid} ({name})")
         });
-        error!(
+        info!(
             "[exit] pid={} ({}) killed by signal {:?} ({}, shells print {}){} at pc={:#x} \
              [{}] (default disposition)",
             thread.proc().id(),
