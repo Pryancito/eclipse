@@ -274,23 +274,37 @@ fn a_scene_is_animated_when_and_only_when_something_in_it_moves() {
     assert!(barra.animada());
 }
 
+/// Every shape in the schema, by name, with its object.
+fn formas_del_esquema() -> Vec<(String, serde_json::Value)> {
+    let e = esquema();
+    e["properties"]["elementos"]["items"]["anyOf"]
+        .as_array()
+        .expect("the schema offers no shapes at all")
+        .iter()
+        .map(|f| {
+            let n = f["properties"]["tipo"]["enum"][0].as_str().unwrap();
+            (n.to_string(), f.clone())
+        })
+        .collect()
+}
+
 /// The schema is what the model is actually constrained by, so a shape or a
 /// series the painter knows and the schema does not is a shape the model is
 /// never allowed to use.
 #[test]
 fn the_schema_offers_every_shape_and_every_series_there_is() {
-    let e = esquema();
-    let props = &e["properties"]["elementos"]["items"]["properties"];
-    let tipos = props["tipo"]["enum"].as_array().unwrap();
-    assert_eq!(tipos.len(), Tipo::ALL.len());
+    let formas = formas_del_esquema();
+    assert_eq!(formas.len(), Tipo::ALL.len());
     for t in Tipo::ALL {
         assert!(
-            tipos.iter().any(|v| v == t.nombre()),
+            formas.iter().any(|(n, _)| n == t.nombre()),
             "«{}» is not in the schema",
             t.nombre()
         );
     }
-    let series = props["serie"]["enum"].as_array().unwrap();
+    // A series is only reachable through the shapes that take one.
+    let (_, barra) = formas.iter().find(|(n, _)| n == "barra").unwrap();
+    let series = barra["properties"]["serie"]["enum"].as_array().unwrap();
     assert_eq!(series.len(), Serie::ALL.len());
     for s in Serie::ALL {
         assert!(
@@ -301,32 +315,104 @@ fn the_schema_offers_every_shape_and_every_series_there_is() {
     }
 }
 
-/// Every field of `Elemento` has to be in the schema, or the model cannot use
-/// it; and every field in the schema has to be on `Elemento`, or
-/// `deny_unknown_fields` refuses what the schema told the model to write.
+/// Every field of `Elemento` has to be reachable from some shape, or the
+/// model can never use it; and no shape may offer a field `Elemento` does not
+/// have, or `deny_unknown_fields` refuses what the schema told it to write.
 ///
 /// This is the test that catches the mistake nobody notices: a field added to
 /// the type and forgotten in the schema still deserialises, so everything
 /// looks fine until you ask why the model never spins anything.
 #[test]
 fn the_schema_and_the_element_type_hold_exactly_the_same_fields() {
-    let e = esquema();
-    let props = e["properties"]["elementos"]["items"]["properties"]
-        .as_object()
-        .unwrap();
-    let del_esquema: std::collections::BTreeSet<&str> = props.keys().map(|k| k.as_str()).collect();
+    let mut del_esquema: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (_, f) in formas_del_esquema() {
+        for k in f["properties"].as_object().unwrap().keys() {
+            del_esquema.insert(k.clone());
+        }
+    }
     let json = serde_json::to_value(Elemento {
         tipo: "rect".into(),
         ..Default::default()
     })
     .unwrap();
-    let del_tipo: std::collections::BTreeSet<&str> = json
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(|k| k.as_str())
-        .collect();
+    let del_tipo: std::collections::BTreeSet<String> =
+        json.as_object().unwrap().keys().cloned().collect();
     assert_eq!(del_tipo, del_esquema);
+}
+
+/// **The bug of 27-dic, pinned.** llama.cpp turns the schema into a grammar
+/// that demands the keys in the order the schema lists them, so a shape whose
+/// size fields come after the ones a model writes first can never be given a
+/// size: by the time it has written «x» and «y», «ancho» and «alto» are
+/// behind it. Moebius got `{"tipo":"rect","x":0,"y":0,"y2":400}` and an empty
+/// window.
+#[test]
+fn every_shape_can_still_be_given_a_size_after_its_position() {
+    for (nombre, f) in formas_del_esquema() {
+        let t = Tipo::de(&nombre).unwrap();
+        let claves: Vec<&str> = f["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(claves, t.campos(), "«{nombre}» is not in its own order");
+        assert_eq!(claves[0], "tipo", "«{nombre}» does not start with «tipo»");
+        let req: Vec<&str> = f["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        for c in std::iter::once("tipo").chain(t.obligatorios().iter().copied()) {
+            assert!(req.contains(&c), "«{nombre}» may leave «{c}» out");
+        }
+        // Required keys must also come first, which is the order the grammar
+        // puts them in; anything else and the two orders disagree.
+        assert_eq!(&claves[..req.len()], &req[..], "«{nombre}»");
+    }
+}
+
+/// A `rect` with a «y2» in it is a `rect` that was offered the field: in the
+/// photo the model used it to park the height it was not allowed to write.
+/// No shape may be offered a field it cannot draw with.
+#[test]
+fn no_shape_is_offered_a_field_it_cannot_use() {
+    for (nombre, f) in formas_del_esquema() {
+        let t = Tipo::de(&nombre).unwrap();
+        let suyos = t.campos();
+        for k in f["properties"].as_object().unwrap().keys() {
+            assert!(suyos.contains(&k.as_str()), "«{nombre}» is offered «{k}»");
+        }
+        assert_eq!(f["additionalProperties"], serde_json::json!(false));
+    }
+    let (_, rect) = formas_del_esquema()
+        .into_iter()
+        .find(|(n, _)| n == "rect")
+        .unwrap();
+    for ajeno in ["y2", "x2", "diametro", "puntos", "serie", "texto"] {
+        assert!(
+            rect["properties"][ajeno].is_null(),
+            "a «rect» is still offered «{ajeno}»"
+        );
+    }
+}
+
+/// The schema is written key by key into a `serde_json::Map`, and without
+/// `preserve_order` that is a `BTreeMap`: the order this whole batch is about
+/// would be silently sorted away again. One test is cheaper than finding out
+/// from a photograph.
+#[test]
+fn the_json_objects_keep_the_order_they_were_written_in() {
+    let mut m = serde_json::Map::new();
+    for k in ["zeta", "alfa", "mu"] {
+        m.insert(k.into(), serde_json::json!(1));
+    }
+    let claves: Vec<&str> = m.keys().map(|k| k.as_str()).collect();
+    assert_eq!(claves, ["zeta", "alfa", "mu"]);
+    // And through a round trip to text, which is how ollama gets it.
+    let texto = serde_json::to_string(&serde_json::Value::Object(m)).unwrap();
+    assert_eq!(texto, r#"{"zeta":1,"alfa":1,"mu":1}"#);
 }
 
 #[test]

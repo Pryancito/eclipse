@@ -145,6 +145,67 @@ impl Tipo {
     pub fn de(nombre: &str) -> Option<Tipo> {
         Tipo::ALL.iter().copied().find(|t| t.nombre() == nombre)
     }
+
+    /// The fields this shape cannot be drawn without -- the ones
+    /// `revisar_elemento` refuses it for -- in the order a person writes them.
+    ///
+    /// **The order is part of the contract**: see `esquema()`.
+    pub fn obligatorios(self) -> &'static [&'static str] {
+        match self {
+            Tipo::Texto => &["x", "y", "texto"],
+            Tipo::Rect | Tipo::Marco => &["x", "y", "ancho", "alto"],
+            Tipo::Disco | Tipo::Anillo => &["x", "y", "diametro"],
+            Tipo::Linea => &["x", "y", "x2", "y2"],
+            Tipo::Poligono => &["puntos"],
+            Tipo::Barra | Tipo::Grafica => &["x", "y", "ancho", "alto", "serie"],
+        }
+    }
+
+    /// The fields this shape may also use, in the order it may write them.
+    /// Each has a sane default, so leaving one out costs nothing.
+    pub fn opcionales(self) -> &'static [&'static str] {
+        // Every shape ends with the same tail: colour, then the two ways of
+        // moving. Putting it last everywhere means the model never has to
+        // guess where the common fields went.
+        const COLA: &[&str] = &[
+            "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
+        ];
+        // `concat` would be nicer, but these are `const` slices and this runs
+        // once per request; a static table per shape is simpler to read.
+        match self {
+            Tipo::Texto => &[
+                "tam", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
+            ],
+            Tipo::Rect => &[
+                "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
+            ],
+            Tipo::Marco => &[
+                "grosor", "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud",
+                "periodo",
+            ],
+            Tipo::Disco | Tipo::Poligono => COLA,
+            Tipo::Anillo | Tipo::Linea => &[
+                "grosor", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
+            ],
+            Tipo::Barra => &[
+                "maximo", "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud",
+                "periodo",
+            ],
+            Tipo::Grafica => &[
+                "maximo", "muestras", "grosor", "radio", "color", "alfa", "giro", "centro",
+                "vaiven", "amplitud", "periodo",
+            ],
+        }
+    }
+
+    /// Every field this shape may write, `tipo` first: exactly what its own
+    /// object in the schema holds, in its own order.
+    pub fn campos(self) -> Vec<&'static str> {
+        let mut v = vec!["tipo"];
+        v.extend_from_slice(self.obligatorios());
+        v.extend_from_slice(self.opcionales());
+        v
+    }
 }
 
 fn uno() -> f32 {
@@ -587,52 +648,90 @@ pub fn color(s: &str) -> Option<Rgb> {
 /// string: a shape added to the painter and forgotten in the schema is a shape
 /// the model is never told about, and the test below is what keeps the two in
 /// step.
-pub fn esquema() -> serde_json::Value {
-    use serde_json::{json, Map, Value};
-    let tipos: Vec<&str> = Tipo::ALL.iter().map(|t| t.nombre()).collect();
-    let series: Vec<&str> = Serie::ALL.iter().map(|s| s.nombre()).collect();
+/// The leaf schema of one element field, by name.
+///
+/// One table, so the schema of a field cannot differ between the shapes that
+/// share it.
+fn campo(nombre: &str) -> serde_json::Value {
+    use serde_json::json;
     let num = || json!({ "type": "number" });
     let col = || json!({ "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" });
     let par = || json!({ "type": "array", "minItems": 2, "maxItems": 2, "items": num() });
-
-    // Built field by field rather than as one literal: `serde_json::json!` is
-    // recursive at compile time and a schema this nested blows the macro's
-    // recursion limit, which is a build error and not something a reader of
-    // the schema would ever guess at.
-    let mut el: Map<String, Value> = Map::new();
-    el.insert("tipo".into(), json!({ "type": "string", "enum": tipos }));
-    for campo in [
-        "x", "y", "x2", "y2", "ancho", "alto", "diametro", "grosor", "radio", "tam", "maximo",
-        "amplitud", "periodo",
-    ] {
-        el.insert(campo.into(), num());
+    let series: Vec<&str> = Serie::ALL.iter().map(|s| s.nombre()).collect();
+    match nombre {
+        "texto" => json!({ "type": "string" }),
+        "tam" => json!({ "type": "number", "minimum": MIN_TAM, "maximum": MAX_TAM }),
+        "color" => col(),
+        "alfa" => json!({ "type": "number", "minimum": 0, "maximum": 1 }),
+        "puntos" => {
+            json!({ "type": "array", "minItems": 3, "maxItems": MAX_PUNTOS, "items": par() })
+        }
+        "serie" => json!({ "type": "string", "enum": series }),
+        "muestras" => json!({ "type": "integer", "minimum": 0, "maximum": MAX_MUESTRAS }),
+        "giro" => json!({ "type": "number", "minimum": -MAX_GIRO, "maximum": MAX_GIRO }),
+        "centro" => par(),
+        "vaiven" => json!({ "type": "string", "enum": ["x", "y"] }),
+        // x, y, x2, y2, ancho, alto, diametro, grosor, radio, maximo,
+        // amplitud, periodo.
+        _ => num(),
     }
-    el.insert(
-        "alfa".into(),
-        json!({ "type": "number", "minimum": 0, "maximum": 1 }),
-    );
-    el.insert("texto".into(), json!({ "type": "string" }));
-    el.insert("color".into(), col());
-    el.insert(
-        "puntos".into(),
-        json!({ "type": "array", "maxItems": MAX_PUNTOS, "items": par() }),
-    );
-    el.insert("serie".into(), json!({ "type": "string", "enum": series }));
-    el.insert(
-        "muestras".into(),
-        json!({ "type": "integer", "minimum": 0, "maximum": MAX_MUESTRAS }),
-    );
-    el.insert(
-        "giro".into(),
-        json!({ "type": "number", "minimum": -MAX_GIRO, "maximum": MAX_GIRO }),
-    );
-    el.insert("centro".into(), par());
-    el.insert(
-        "vaiven".into(),
-        json!({ "type": "string", "enum": ["x", "y"] }),
-    );
+}
+
+/// The JSON Schema ollama is given as `format`, which is to say the grammar
+/// the model is decoded under: it cannot write anything this does not allow.
+///
+/// **One object per shape, `tipo` first, and every field a shape needs
+/// `required`.** That is not tidiness, it is the whole point, and it was
+/// bought dearly on 27-dic:
+///
+/// ollama hands the schema to llama-server, whose `json-schema-to-grammar`
+/// (`_build_object_rule`) writes the required properties first, in the order
+/// the schema lists them, then the optional ones, also in that order, each
+/// skippable but **never reorderable**. So the order of `properties` is the
+/// order the model must write its keys in.
+///
+/// The first schema had every field optional on one shared object, and built
+/// it in a `serde_json::Map`, which is a `BTreeMap`: the keys came out
+/// alphabetical. After `"tipo": "rect"` the model's next legal keys were
+/// `alfa, alto, amplitud, ancho, ... x, x2, y, y2`. It wrote `x` and `y`
+/// first, the order anyone writes them in, and by then `alto` and `ancho`
+/// were behind it and unreachable. Moebius' scene came back as
+/// `{"tipo":"rect","x":0,"y":0,"y2":400}` -- the 400 was the height, parked
+/// in the only slot the grammar had left. Every element was undrawable, and
+/// no amount of telling the model what to write could have helped: it was not
+/// allowed to.
+///
+/// Hence also `serde_json`'s `preserve_order` in `Cargo.toml`. Without it
+/// this function's insertions are sorted again behind its back.
+pub fn esquema() -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+
+    let forma = |t: Tipo| -> Value {
+        let mut props: Map<String, Value> = Map::new();
+        // One value, so the grammar settles which shape this is on the very
+        // first key and the rest of the object is that shape's alone.
+        props.insert(
+            "tipo".into(),
+            json!({ "type": "string", "enum": [t.nombre()] }),
+        );
+        for c in t.obligatorios().iter().chain(t.opcionales()) {
+            props.insert((*c).into(), campo(c));
+        }
+        let mut req: Vec<&str> = vec!["tipo"];
+        req.extend_from_slice(t.obligatorios());
+        json!({
+            "type": "object",
+            "required": req,
+            "additionalProperties": false,
+            "properties": Value::Object(props)
+        })
+    };
+    let formas: Vec<Value> = Tipo::ALL.iter().map(|t| forma(*t)).collect();
 
     let lado = || json!({ "type": "integer", "minimum": MIN_LADO, "maximum": MAX_LADO });
+    let col = || json!({ "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" });
+    // The canvas first and its contents last, which is the order the scene is
+    // decided in and so the order the model is best at writing.
     let mut raiz: Map<String, Value> = Map::new();
     raiz.insert("titulo".into(), json!({ "type": "string" }));
     raiz.insert("ancho".into(), lado());
@@ -645,17 +744,12 @@ pub fn esquema() -> serde_json::Value {
             "type": "array",
             "minItems": 1,
             "maxItems": MAX_ELEMENTOS,
-            "items": {
-                "type": "object",
-                "required": ["tipo"],
-                "additionalProperties": false,
-                "properties": Value::Object(el)
-            }
+            "items": { "anyOf": formas }
         }),
     );
     json!({
         "type": "object",
-        "required": ["titulo", "ancho", "alto", "elementos"],
+        "required": ["titulo", "ancho", "alto", "fondo", "frente", "elementos"],
         "additionalProperties": false,
         "properties": Value::Object(raiz)
     })
