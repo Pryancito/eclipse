@@ -375,3 +375,101 @@ fn a_refusal_names_which_element_it_is_about() {
     let e = es.revisar().unwrap_err();
     assert!(e.starts_with("element 1:"), "{e}");
 }
+
+// ── keeping what can be drawn ───────────────────────────────────────────────
+
+/// THE «CALCULADORA». The model composed a scene of a dozen shapes, got ONE
+/// of them wrong -- a rectangle with no width -- and Helios refused the lot
+/// and drew nothing. A window missing one rectangle is a window; no window at
+/// all is a failure.
+#[test]
+fn one_shape_the_model_got_wrong_no_longer_costs_the_whole_window() {
+    let json = r#"{"titulo":"calculadora","ancho":300,"alto":400,"elementos":[
+        {"tipo":"rect","x":0,"y":0,"alto":40},
+        {"tipo":"texto","x":10,"y":10,"texto":"7","tam":20},
+        {"tipo":"rect","x":0,"y":50,"ancho":60,"alto":40}
+    ]}"#;
+    // Strictly, this is no scene at all.
+    assert!(Escena::leer(json).is_err());
+    // Tolerantly, it is a scene with two shapes and a note about the third.
+    let (es, arreglos) = Escena::leer_tolerante(json).unwrap();
+    assert_eq!(es.elementos.len(), 2);
+    assert_eq!(arreglos.len(), 1);
+    assert!(
+        arreglos[0].starts_with("element 0 («rect») was dropped"),
+        "{:?}",
+        arreglos
+    );
+    assert!(arreglos[0].contains("ancho"), "{:?}", arreglos);
+    // And what is left really is drawable.
+    assert_eq!(es.revisar(), Ok(()));
+}
+
+/// A scene nothing can be salvaged from is still refused: an empty window
+/// would be worse than a sentence saying why.
+#[test]
+fn a_scene_with_nothing_drawable_in_it_is_still_refused() {
+    let json = r#"{"titulo":"x","ancho":300,"alto":400,"elementos":[
+        {"tipo":"rect"},{"tipo":"disco"}
+    ]}"#;
+    assert!(Escena::leer_tolerante(json).is_err());
+}
+
+/// The scene's own numbers are repaired rather than refused: a size out of
+/// range is a window at the nearest size it can be, not no window.
+#[test]
+fn the_scenes_own_size_and_colours_are_repaired() {
+    let mut es = minima();
+    es.ancho = 10;
+    es.alto = 99_999;
+    es.fondo = "rojo".into();
+    es.frente = String::new();
+    let dicho = es.sanear();
+    assert_eq!(es.ancho, MIN_LADO);
+    assert_eq!(es.alto, MAX_LADO);
+    assert_eq!(es.fondo, fondo_por_defecto());
+    assert_eq!(es.frente, frente_por_defecto());
+    assert_eq!(es.revisar(), Ok(()));
+    assert_eq!(dicho.len(), 4, "{dicho:?}");
+}
+
+#[test]
+fn a_scene_with_no_title_gets_one_rather_than_being_refused() {
+    let mut es = minima();
+    es.titulo = "  ".into();
+    let dicho = es.sanear();
+    assert!(!es.titulo.trim().is_empty());
+    assert_eq!(dicho.len(), 1);
+    assert_eq!(es.revisar(), Ok(()));
+}
+
+/// A scene the model got right is passed through untouched and says nothing.
+#[test]
+fn a_scene_that_needed_nothing_doing_to_it_says_nothing() {
+    let es = minima();
+    let json = serde_json::to_string(&es).unwrap();
+    let (salida, arreglos) = Escena::leer_tolerante(&json).unwrap();
+    assert_eq!(salida, es);
+    assert!(arreglos.is_empty(), "{arreglos:?}");
+}
+
+/// Too many elements is a scene cut down, not a scene refused.
+#[test]
+fn a_scene_with_too_many_elements_keeps_the_first_of_them() {
+    let mut es = minima();
+    es.elementos = vec![es.elementos[0].clone(); MAX_ELEMENTOS + 10];
+    let dicho = es.sanear();
+    assert_eq!(es.elementos.len(), MAX_ELEMENTOS);
+    assert!(
+        dicho.iter().any(|d| d.contains("keeps the first")),
+        "{dicho:?}"
+    );
+}
+
+/// Something that is not a scene at all is still an error: salvaging is for
+/// scenes, not for prose.
+#[test]
+fn what_is_not_a_scene_is_not_salvaged_into_one() {
+    assert!(Escena::leer_tolerante("hola").is_err());
+    assert!(Escena::leer_tolerante("{}").is_err());
+}

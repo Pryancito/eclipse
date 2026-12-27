@@ -190,3 +190,17 @@ fn no_server_is_a_sentence_and_not_a_hang() {
     assert!(e.contains("ollama serve"), "{e}");
     assert!(!modelo_cargado(&cfg));
 }
+
+/// The «calculadora» was a rectangle with no width, which is the model not
+/// knowing that a field left out is a zero. The prompt says so now, shape by
+/// shape -- and the schema cannot, because per-shape requirements mean a
+/// `oneOf` of nine object types, which is the big decoding grammar this
+/// deliberately does not have.
+#[test]
+fn the_prompt_says_which_fields_each_shape_cannot_do_without() {
+    let p = instruccion("x", "", "");
+    for campo in ["ancho", "alto", "diametro", "puntos", "x2"] {
+        assert!(p.contains(campo), "the prompt never mentions «{campo}»");
+    }
+    assert!(p.contains("A field left out is zero"));
+}

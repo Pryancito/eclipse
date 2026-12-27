@@ -106,7 +106,12 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          inside «ancho» x «alto».\n\
          - Movement: «giro» is degrees per second about «centro», and «vaiven» with \
          «amplitud» and «periodo» sways along one axis. Use them when the subject moves.\n\
-         - Make it legible: a title, labels on what the numbers are, enough contrast.\n\n",
+         - Make it legible: a title, labels on what the numbers are, enough contrast.\n\
+         - EVERY shape needs the fields that give it a size, or it draws nothing and is \
+         dropped: «rect», «marco», «barra» and «grafica» need «ancho» and «alto»; \
+         «disco» and «anillo» need «diametro»; «linea» needs «x2» and «y2» away from \
+         «x» and «y»; «poligono» needs three or more «puntos»; «texto» needs «texto». \
+         A field left out is zero.\n\n",
     );
     if !foco_titulo.is_empty() || !foco_app.is_empty() {
         p.push_str("The window that had the focus when this was asked for is ");
@@ -129,6 +134,20 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
     p
 }
 
+/// One scene, as the model produced it.
+#[derive(Debug)]
+pub struct Generacion {
+    /// Exactly what the model wrote, which is what the cache keeps.
+    pub json: String,
+    /// How long the model took, in milliseconds.
+    pub ms: u64,
+    /// The scene, parsed and made drawable.
+    pub escena: Escena,
+    /// What `sanear` had to change to make it drawable. Empty when the model
+    /// got it right; the server logs it and sends it back on a retry.
+    pub arreglos: Vec<String>,
+}
+
 /// Ask the model for a scene. Returns the raw JSON it produced and how long it
 /// took, so the caller can cache exactly those bytes.
 ///
@@ -142,7 +161,7 @@ pub fn generar(
     foco_titulo: &str,
     foco_app: &str,
     correccion: Option<&str>,
-) -> Result<(String, u64, Escena), String> {
+) -> Result<Generacion, String> {
     let mut prompt = instruccion(palabra, foco_titulo, foco_app);
     if let Some(c) = correccion {
         prompt.push_str(&format!(
@@ -184,9 +203,14 @@ pub fn generar(
     // scene; `format` makes that impossible with ollama, but a scene is kept
     // on disk and read back, and this costs one `trim`.
     let bruto = sin_vallas(&g.response);
-    let es = Escena::leer(&bruto)
+    let (es, arreglos) = Escena::leer_tolerante(&bruto)
         .map_err(|e| format!("{e}. The scene it sent: «{}»", asomo(&bruto, 160)))?;
-    Ok((bruto, ms, es))
+    Ok(Generacion {
+        json: bruto,
+        ms,
+        escena: es,
+        arreglos,
+    })
 }
 
 /// A scene with markdown fences around it, unwrapped.

@@ -106,3 +106,66 @@ fn a_scaled_scene_is_still_within_the_bounds() {
         assert_eq!(out.revisar(), Ok(()), "{w}x{h} came out invalid");
     }
 }
+
+// ── the message under the field ─────────────────────────────────────────────
+
+/// The box drew the failure as ONE line and clipped it at its right edge, so
+/// the part that says what went wrong ran off the screen. Moebius' photos are
+/// that: «...expected struct Generada at line 1» and nothing after it.
+#[test]
+fn a_message_too_long_for_the_box_is_cut_into_lines_and_not_off_the_edge() {
+    let largo = "ollama answered something that is not JSON: invalid type: integer `165`, \
+                 expected struct Generada at line 1 column 2";
+    let lineas = en_lineas(largo, 40, 5);
+    assert!(lineas.len() > 1, "{lineas:?}");
+    for l in &lineas {
+        assert!(
+            l.chars().count() <= 40,
+            "«{l}» is {} wide",
+            l.chars().count()
+        );
+    }
+    // Nothing is lost: every word is still there, in order.
+    let rearmado = lineas.join(" ");
+    let palabras: Vec<&str> = largo.split_whitespace().collect();
+    assert_eq!(rearmado.split_whitespace().collect::<Vec<_>>(), palabras);
+}
+
+#[test]
+fn a_message_that_fits_is_left_as_one_line() {
+    assert_eq!(
+        en_lineas("escribe una palabra", 40, 5),
+        vec!["escribe una palabra"]
+    );
+    assert!(en_lineas("", 40, 5).is_empty());
+}
+
+/// Failures from ollama carry paths, JSON and model names with no spaces in
+/// them at all; a word longer than the box has to break somewhere or it is
+/// simply not shown.
+#[test]
+fn a_word_longer_than_the_box_is_broken_rather_than_dropped() {
+    let lineas = en_lineas(&"a".repeat(25), 10, 5);
+    assert_eq!(lineas, vec!["aaaaaaaaaa", "aaaaaaaaaa", "aaaaa"]);
+    // And it still breaks when there is already something on the line.
+    let lineas = en_lineas("hola aaaaaaaaaaaaaaa", 10, 5);
+    assert_eq!(lineas, vec!["hola", "aaaaaaaaaa", "aaaaa"]);
+}
+
+/// A box that grew to half the screen for one failure would hide the desktop
+/// it is telling you about.
+#[test]
+fn past_its_last_line_the_message_is_cut_with_an_ellipsis() {
+    let lineas = en_lineas(&"palabra ".repeat(100), 20, 3);
+    assert_eq!(lineas.len(), 3);
+    assert!(lineas[2].ends_with("..."), "«{}»", lineas[2]);
+    assert!(lineas[2].chars().count() <= 20);
+}
+
+/// A box one character wide is not a box, but it must not divide by zero or
+/// loop for ever either.
+#[test]
+fn an_absurdly_narrow_box_still_terminates() {
+    assert_eq!(en_lineas("ab", 1, 9), vec!["a", "b"]);
+    assert_eq!(en_lineas("ab", 0, 9), vec!["a", "b"]);
+}
