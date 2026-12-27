@@ -168,16 +168,36 @@ pub fn generar(
     let t0 = Instant::now();
     let texto = post(cfg, "/api/generate", &cuerpo.to_string())?;
     let ms = t0.elapsed().as_millis() as u64;
-    let g: Generada = serde_json::from_str(&texto)
-        .map_err(|e| format!("ollama answered something that is not JSON: {e}"))?;
+    let g: Generada = serde_json::from_str(&texto).map_err(|e| {
+        format!(
+            "ollama answered something that is not JSON: {e}. It said: «{}»",
+            asomo(&texto, 160)
+        )
+    })?;
     if !g.error.is_empty() {
         return Err(format!("ollama: {}", g.error));
     }
     if g.response.trim().is_empty() {
         return Err("the model answered nothing".into());
     }
-    let es = Escena::leer(&g.response)?;
-    Ok((g.response, ms, es))
+    // A model that wraps its answer in ```json fences has still composed the
+    // scene; `format` makes that impossible with ollama, but a scene is kept
+    // on disk and read back, and this costs one `trim`.
+    let bruto = sin_vallas(&g.response);
+    let es = Escena::leer(&bruto)
+        .map_err(|e| format!("{e}. The scene it sent: «{}»", asomo(&bruto, 160)))?;
+    Ok((bruto, ms, es))
+}
+
+/// A scene with markdown fences around it, unwrapped.
+pub fn sin_vallas(s: &str) -> String {
+    let t = s.trim();
+    let Some(sin) = t.strip_prefix("```") else {
+        return t.to_string();
+    };
+    // ```json / ```JSON / ``` -- whatever is left of that first line.
+    let cuerpo = sin.split_once('\n').map(|(_, r)| r).unwrap_or("");
+    cuerpo.trim().trim_end_matches("```").trim().to_string()
 }
 
 /// Whether the model is loaded on the card right now.
@@ -250,9 +270,9 @@ fn post(cfg: &Config, ruta: &str, cuerpo: &str) -> Result<String, String> {
         .flush()
         .map_err(|e| format!("could not write to ollama at {dir}: {e}"))?;
     let mut crudo = Vec::new();
-    // `Connection: close` is what ends the body, so the whole answer is read
-    // to end-of-stream and no chunked decoder is needed. The cap is what stops
-    // a peer that is not ollama from filling memory.
+    // Read to end of stream: `Connection: close` is what ends the answer,
+    // whichever way its body is framed. The cap is what stops a peer that is
+    // not ollama from filling memory.
     let mut trozo = [0u8; 16 << 10];
     loop {
         match flujo.read(&mut trozo) {
@@ -266,29 +286,129 @@ fn post(cfg: &Config, ruta: &str, cuerpo: &str) -> Result<String, String> {
             Err(e) => return Err(format!("could not read from ollama at {dir}: {e}")),
         }
     }
-    let texto = String::from_utf8_lossy(&crudo).into_owned();
-    separar(&texto)
+    separar(&crudo)
 }
 
 /// The response body, once the status line says the request worked.
-pub fn separar(respuesta: &str) -> Result<String, String> {
-    let (cabeceras, cuerpo) = respuesta
-        .split_once("\r\n\r\n")
+///
+/// Framing is read properly instead of taking everything after the blank line,
+/// which is what the first version did -- and ollama is a Go server whose
+/// handler streams JSON without a `Content-Length`, so **Go frames it
+/// `Transfer-Encoding: chunked`**: the body really starts `1f4\r\n{...`, and
+/// handing that to a JSON parser gives «expected value at line 1 column 1».
+/// That is exactly what Moebius got the first time he pressed the key, and the
+/// reason it was not caught here is that the stand-in ollama these tests run
+/// against sent a `Content-Length`. It sends both now.
+pub fn separar(respuesta: &[u8]) -> Result<String, String> {
+    let corte = ventana(respuesta, b"\r\n\r\n")
         .ok_or_else(|| "ollama's answer has no headers".to_string())?;
+    let cabeceras = String::from_utf8_lossy(&respuesta[..corte]).into_owned();
+    let resto = &respuesta[corte + 4..];
     let estado = cabeceras.lines().next().unwrap_or("");
     let codigo = estado.split_whitespace().nth(1).unwrap_or("");
+    let cuerpo = enmarcado(&cabeceras, resto)?;
+    let cuerpo = String::from_utf8_lossy(&cuerpo).into_owned();
     if codigo != "200" {
         // ollama puts a readable reason in the body of its 4xx answers (an
         // unknown model, above all), and that sentence is far more use on
         // screen than the number.
-        let motivo = serde_json::from_str::<Generada>(cuerpo)
+        let motivo = serde_json::from_str::<Generada>(&cuerpo)
             .ok()
             .map(|g| g.error)
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| estado.to_string());
         return Err(format!("ollama answered {codigo}: {motivo}"));
     }
-    Ok(cuerpo.to_string())
+    Ok(cuerpo)
+}
+
+/// The value of a header, by name, case ignored (HTTP header names are
+/// case-insensitive, and Go does not spell them the way this file does).
+fn cabecera<'a>(cabeceras: &'a str, nombre: &str) -> Option<&'a str> {
+    cabeceras.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(nombre).then(|| v.trim())
+    })
+}
+
+/// The bytes of the body, however the answer framed it: chunked, counted by
+/// `Content-Length`, or ended by the close.
+fn enmarcado(cabeceras: &str, resto: &[u8]) -> Result<Vec<u8>, String> {
+    if cabecera(cabeceras, "transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        return desatrocear(resto);
+    }
+    if let Some(n) = cabecera(cabeceras, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+        if n > resto.len() {
+            return Err(format!(
+                "ollama said {n} bytes and sent {}; the connection was cut",
+                resto.len()
+            ));
+        }
+        return Ok(resto[..n].to_vec());
+    }
+    Ok(resto.to_vec())
+}
+
+/// Undo `Transfer-Encoding: chunked` (RFC 9112 §7.1).
+///
+/// Each piece is its length in hex, optionally `;extension`, CRLF, that many
+/// bytes, CRLF; a length of zero ends the body, and whatever follows it is the
+/// trailer, which ollama does not use and which is ignored here.
+pub fn desatrocear(mut datos: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let fin = ventana(datos, b"\r\n")
+            .ok_or_else(|| "a piece of ollama's answer has no length".to_string())?;
+        let linea = String::from_utf8_lossy(&datos[..fin]).into_owned();
+        // `;` starts a chunk extension, which is part of the line and not of
+        // the number.
+        let hex = linea.split(';').next().unwrap_or("").trim();
+        let n = usize::from_str_radix(hex, 16)
+            .map_err(|_| format!("«{hex}» is not the length of a piece of ollama's answer"))?;
+        datos = &datos[fin + 2..];
+        if n == 0 {
+            return Ok(out);
+        }
+        if n > datos.len() {
+            return Err(format!(
+                "a piece of ollama's answer says {n} bytes and only {} arrived",
+                datos.len()
+            ));
+        }
+        out.extend_from_slice(&datos[..n]);
+        // The CRLF after the piece. A body that ends exactly here (no trailing
+        // CRLF) is malformed, but there is nothing left to read anyway.
+        datos = datos.get(n + 2..).unwrap_or(&[]);
+        if out.len() > MAX_CUERPO {
+            return Err("ollama's answer is longer than Helios accepts".into());
+        }
+    }
+}
+
+/// Where `aguja` first occurs in `pajar`.
+fn ventana(pajar: &[u8], aguja: &[u8]) -> Option<usize> {
+    pajar.windows(aguja.len()).position(|w| w == aguja)
+}
+
+/// The first `n` characters of what arrived, for an error message.
+///
+/// Without this, «ollama answered something that is not JSON» says nothing
+/// about whether the envelope or the scene is at fault, which is a round trip
+/// to the one person with the hardware every time something goes wrong.
+pub fn asomo(s: &str, n: usize) -> String {
+    let limpio: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(n)
+        .collect();
+    let limpio = limpio.trim().to_string();
+    if s.chars().count() > n {
+        format!("{limpio}...")
+    } else {
+        limpio
+    }
 }
 
 /// Connect with a timeout on every stage.

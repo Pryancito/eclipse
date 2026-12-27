@@ -53,15 +53,92 @@ fn a_correction_goes_back_with_the_scene_that_was_refused() {
 #[test]
 fn a_two_hundred_answer_gives_its_body_and_anything_else_gives_its_reason() {
     let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"response\":\"x\"}";
-    assert_eq!(separar(ok).unwrap(), "{\"response\":\"x\"}");
+    assert_eq!(separar(ok.as_bytes()).unwrap(), "{\"response\":\"x\"}");
     let malo = "HTTP/1.1 404 Not Found\r\n\r\n{\"error\":\"model \\\"nada\\\" not found\"}";
-    let e = separar(malo).unwrap_err();
+    let e = separar(malo.as_bytes()).unwrap_err();
     assert!(e.contains("404") && e.contains("not found"), "{e}");
     // A 4xx with no JSON in it still says what happened.
     let escueto = "HTTP/1.1 500 Internal Server Error\r\n\r\nboom";
-    assert!(separar(escueto).unwrap_err().contains("500"));
+    assert!(separar(escueto.as_bytes()).unwrap_err().contains("500"));
     // Something that is not an HTTP answer at all.
-    assert!(separar("hola").is_err());
+    assert!(separar(b"hola").is_err());
+}
+
+/// THE ONE THAT BIT HIM. ollama is a Go server whose handler streams JSON
+/// without a `Content-Length`, so Go frames the answer `chunked`: the body
+/// really begins `1f4\r\n{...`, and handing that to a JSON parser gives
+/// «expected value at line 1 column 1», which is what his screen said the
+/// first time he pressed the key. The stand-in these tests ran against sent a
+/// `Content-Length`, which is why nothing here saw it.
+#[test]
+fn an_answer_cut_into_pieces_is_put_back_together() {
+    let escena = r#"{"response":"{\"titulo\":\"x\"}"}"#;
+    let mut crudo = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    );
+    for trozo in escena.as_bytes().chunks(7) {
+        crudo.push_str(&format!("{:x}\r\n", trozo.len()));
+        crudo.push_str(std::str::from_utf8(trozo).unwrap());
+        crudo.push_str("\r\n");
+    }
+    crudo.push_str("0\r\n\r\n");
+    assert_eq!(separar(crudo.as_bytes()).unwrap(), escena);
+}
+
+#[test]
+fn the_pieces_are_read_the_way_the_standard_writes_them() {
+    // A length in hex, upper or lower case, and a chunk extension that is not
+    // part of the number.
+    let datos = b"A\r\n0123456789\r\n3;ext=1\r\nabc\r\n0\r\n\r\n";
+    assert_eq!(desatrocear(datos).unwrap(), b"0123456789abc");
+    // Zero straight away is an empty body, not an error.
+    assert_eq!(desatrocear(b"0\r\n\r\n").unwrap(), Vec::<u8>::new());
+    // A length that is not a number, and a piece shorter than it claims: both
+    // are a cut connection, and both have to be an error rather than a body
+    // that is quietly half there.
+    assert!(desatrocear(b"zz\r\nabc\r\n0\r\n\r\n").is_err());
+    assert!(desatrocear(b"ff\r\nabc\r\n").is_err());
+    assert!(desatrocear(b"no newline").is_err());
+}
+
+/// A `Content-Length` is believed over what arrived, and an answer that was
+/// cut short is an error rather than half a scene.
+#[test]
+fn a_counted_body_is_taken_at_its_count() {
+    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}trailing rubbish";
+    assert_eq!(separar(ok.as_bytes()).unwrap(), "{}");
+    let corto = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{}";
+    assert!(separar(corto.as_bytes()).unwrap_err().contains("cut"));
+}
+
+/// Header names are case-insensitive, and Go does not spell them the way this
+/// file does.
+#[test]
+fn a_header_is_found_however_it_is_spelled() {
+    let crudo = "HTTP/1.1 200 OK\r\nTRANSFER-ENCODING: Chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n";
+    assert_eq!(separar(crudo.as_bytes()).unwrap(), "hi");
+}
+
+/// The first version's message said only that something was not JSON, which
+/// does not say whether the envelope or the scene is at fault -- a round trip
+/// to the one person with the hardware every time.
+#[test]
+fn an_error_shows_the_beginning_of_what_really_arrived() {
+    assert_eq!(asomo("corto", 160), "corto");
+    let largo = "a".repeat(500);
+    let a = asomo(&largo, 160);
+    assert!(a.ends_with("...") && a.chars().count() == 163);
+    // Control characters would break the line it is printed on.
+    assert_eq!(asomo("uno\ndos\t\u{0}", 160), "uno dos");
+}
+
+#[test]
+fn a_scene_wrapped_in_markdown_fences_is_still_a_scene() {
+    assert_eq!(sin_vallas("```json\n{\"a\":1}\n```"), "{\"a\":1}");
+    assert_eq!(sin_vallas("```\n{\"a\":1}```"), "{\"a\":1}");
+    // What is already a scene is handed back untouched.
+    assert_eq!(sin_vallas("  {\"a\":1}  "), "{\"a\":1}");
 }
 
 /// ollama answers `qwen3-coder:latest` for a model asked for as
