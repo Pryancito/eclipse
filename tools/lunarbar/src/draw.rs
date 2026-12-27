@@ -751,6 +751,76 @@ impl Canvas {
         }
     }
 
+    /// A filled disc of diameter `d`, inscribed in the `d`x`d` box at (x,y).
+    ///
+    /// `disc_half` draws the ring plus a semicircle (it is the one-of-two
+    /// battery/brightness glyph); nothing drew a plain disc, which is the
+    /// shape a scene asks for most after a rectangle.
+    pub fn disc(&mut self, x: f32, y: f32, d: f32, c: Rgb, a: f32) {
+        let r = d / 2.0;
+        if let Some(p) = PathBuilder::from_circle(x + r, y + r, r) {
+            self.fill(&p, c, a);
+        }
+    }
+
+    /// The outline of that same disc, `t` pixels wide.
+    pub fn ring(&mut self, x: f32, y: f32, d: f32, t: f32, c: Rgb, a: f32) {
+        let r = d / 2.0;
+        if t <= 0.0 {
+            return;
+        }
+        if let Some(p) = PathBuilder::from_circle(x + r, y + r, (r - t / 2.0).max(0.1)) {
+            self.pix.stroke_path(
+                &p,
+                &Self::paint(c, a),
+                &Stroke { width: t, ..Stroke::default() },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    /// A filled polygon through `pts`, closed.
+    ///
+    /// Fewer than three points draw nothing: a path with one or two points has
+    /// no area, and `fill_path` on it is a no-op that costs a path build.
+    pub fn poly(&mut self, pts: &[(f32, f32)], c: Rgb, a: f32) {
+        if pts.len() < 3 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].0, pts[0].1);
+        for p in &pts[1..] {
+            pb.line_to(p.0, p.1);
+        }
+        pb.close();
+        if let Some(p) = pb.finish() {
+            self.fill(&p, c, a);
+        }
+    }
+
+    /// The open polyline through `pts`, `t` pixels wide -- a graph's trace, or
+    /// a line segment given as its two ends.
+    pub fn polyline(&mut self, pts: &[(f32, f32)], t: f32, c: Rgb, a: f32) {
+        if pts.len() < 2 || t <= 0.0 {
+            return;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(pts[0].0, pts[0].1);
+        for p in &pts[1..] {
+            pb.line_to(p.0, p.1);
+        }
+        if let Some(p) = pb.finish() {
+            self.pix.stroke_path(
+                &p,
+                &Self::paint(c, a),
+                &Stroke { width: t, ..Stroke::default() },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
     /// A 1px outline of a rounded rectangle, inside `x, y, w, h`.
     pub fn round_frame(&mut self, x: i32, y: i32, w: i32, h: i32, rad: i32, c: Rgb) {
         let Some(p) = rounded_rect_path(x as f32 + 0.5, y as f32 + 0.5, (w - 1).max(1) as f32, (h - 1).max(1) as f32, rad as f32) else {

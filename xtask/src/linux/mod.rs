@@ -5,6 +5,7 @@ mod cuda_probe;
 mod desktop;
 mod eclipsefs_image;
 mod fp_probe;
+mod helios;
 mod hunterd;
 mod i386;
 mod image;
@@ -3562,6 +3563,7 @@ impl LinuxRootfs {
         } else {
             eprintln!("warning: lunarrun not built; Alt+Space will do nothing");
         }
+        helios::install(bin, self.musl_rust_triple());
 
         // lunarfile: the file browser behind Super+E, and -- through
         // `--pick` -- the file chooser the rest of the system has never had.
@@ -3756,7 +3758,10 @@ impl LinuxRootfs {
         .map(|p| fs::metadata(p).ok()?.modified().ok())
         .collect();
         if let (Some(bins), Some(src_mtime)) = (mtimes, newest_src) {
-            if bins.iter().all(|m| *m >= src_mtime) {
+            // Helios' two are checked by `linux::helios`, which owns their
+            // paths; a tree built before they existed is otherwise "current"
+            // and ships a desktop with no Helios in it.
+            if bins.iter().all(|m| *m >= src_mtime) && helios::al_dia(triple, src_mtime) {
                 return LunarTools {
                     bar: executable,
                     run: runner,
@@ -4675,6 +4680,8 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
         )
         .unwrap();
 
+        helios::write_service(svc_dir);
+
         // Load the X keymap into Xwayland once the compositor is up. Wayland
         // clients compile their own keymap; the X server does not, so without
         // this X11 clients (xterm) type nothing. `oneshot`: apply once and
@@ -4938,6 +4945,7 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
         )
         .unwrap();
 
+        helios::write_wrapper(localbin);
         fs::write(
             localbin.join("eclipse-lunarclip"),
             format!(

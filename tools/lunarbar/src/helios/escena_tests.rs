@@ -1,0 +1,377 @@
+//! What a scene may and may not be.
+//!
+//! These are the tests that matter most in Helios, because the thing being
+//! checked is the only place a model's output touches the program. Every
+//! "refuses" test below is one way a scene could have reached the painter and
+//! drawn nothing, hung, or taken the window down with it.
+
+use super::*;
+
+fn minima() -> Escena {
+    Escena {
+        titulo: "t".into(),
+        ancho: 320,
+        alto: 240,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![Elemento {
+            tipo: "rect".into(),
+            ancho: 10.0,
+            alto: 10.0,
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    }
+}
+
+#[test]
+fn a_hex_colour_is_the_only_colour() {
+    assert_eq!(color("#ff8000"), Some((0xff, 0x80, 0x00)));
+    assert_eq!(color("#FF8000"), Some((0xff, 0x80, 0x00)));
+    for malo in [
+        "ff8000",
+        "#ff80",
+        "#ff80000",
+        "#gg0000",
+        "red",
+        "",
+        "#",
+        "rgb(1,2,3)",
+    ] {
+        assert_eq!(color(malo), None, "«{malo}» parsed as a colour");
+    }
+}
+
+#[test]
+fn the_smallest_scene_there_is_loads() {
+    let es = minima();
+    assert_eq!(es.revisar(), Ok(()));
+    let json = serde_json::to_string(&es).unwrap();
+    assert_eq!(Escena::leer(&json).unwrap(), es);
+}
+
+/// A field Helios does not know means the model invented a shape or a
+/// property, and drawing the rest would be drawing a scene it did not
+/// describe.
+#[test]
+fn a_field_helios_does_not_know_refuses_the_whole_scene() {
+    let json = r#"{"titulo":"t","ancho":320,"alto":240,"elementos":[{"tipo":"rect","ancho":1,"alto":1,"sombra":true}]}"#;
+    let e = Escena::leer(json).unwrap_err();
+    assert!(e.contains("sombra"), "{e}");
+}
+
+/// The defaults are what let the model write six fields instead of twenty.
+#[test]
+fn everything_but_the_four_required_fields_has_a_default() {
+    let json =
+        r#"{"titulo":"t","ancho":320,"alto":240,"elementos":[{"tipo":"disco","diametro":10}]}"#;
+    let es = Escena::leer(json).unwrap();
+    assert_eq!(es.fondo, fondo_por_defecto());
+    assert_eq!(es.frente, frente_por_defecto());
+    assert_eq!(
+        es.elementos[0].alfa, 1.0,
+        "alpha defaults to opaque, not to invisible"
+    );
+    assert_eq!(es.elementos[0].color, "");
+}
+
+#[test]
+fn a_scene_with_no_elements_or_too_many_is_refused() {
+    let mut es = minima();
+    es.elementos.clear();
+    assert!(es.revisar().unwrap_err().contains("no elements"));
+    let uno = minima().elementos[0].clone();
+    es.elementos = vec![uno; MAX_ELEMENTOS + 1];
+    assert!(es.revisar().unwrap_err().contains("more than"));
+}
+
+#[test]
+fn a_scene_larger_or_smaller_than_a_window_can_be_is_refused() {
+    for (w, h) in [
+        (0, 240),
+        (320, 0),
+        (MAX_LADO + 1, 240),
+        (320, MAX_LADO + 1),
+        (1, 1),
+    ] {
+        let mut es = minima();
+        es.ancho = w;
+        es.alto = h;
+        assert!(es.revisar().is_err(), "{w}x{h} was accepted");
+    }
+}
+
+/// The three numbers that would reach the painter as a NaN, an infinity or a
+/// distance with no meaning. A NaN coordinate is the one that matters: every
+/// comparison with it is false, which is exactly the shape of a loop that does
+/// not end.
+#[test]
+fn a_number_that_is_not_a_number_is_refused() {
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0e9] {
+        let mut es = minima();
+        es.elementos[0].x = v;
+        assert!(es.revisar().is_err(), "x = {v} was accepted");
+    }
+}
+
+#[test]
+fn alpha_outside_zero_to_one_is_refused() {
+    for a in [-0.1, 1.1, 2.0] {
+        let mut es = minima();
+        es.elementos[0].alfa = a;
+        assert!(
+            es.revisar().unwrap_err().contains("alfa"),
+            "alfa = {a} was accepted"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_shape_names_the_shapes_there_are() {
+    let mut es = minima();
+    es.elementos[0].tipo = "engranaje".into();
+    let e = es.revisar().unwrap_err();
+    assert!(e.contains("engranaje"), "{e}");
+    // The message is what goes back to the model, so it has to carry the list.
+    for t in Tipo::ALL {
+        assert!(
+            e.contains(t.nombre()),
+            "«{}» is missing from «{e}»",
+            t.nombre()
+        );
+    }
+}
+
+/// A polygon of fewer than three points draws nothing at all, which on screen
+/// is indistinguishable from Helios having lost the element.
+#[test]
+fn a_polygon_needs_three_points_and_not_more_than_the_ceiling() {
+    let mut es = minima();
+    es.elementos[0] = Elemento {
+        tipo: "poligono".into(),
+        alfa: 1.0,
+        puntos: vec![[0.0, 0.0], [1.0, 1.0]],
+        ..Default::default()
+    };
+    assert!(es.revisar().unwrap_err().contains("3 or more"));
+    es.elementos[0].puntos = vec![[0.0, 0.0]; MAX_PUNTOS + 1];
+    assert!(es.revisar().unwrap_err().contains("more than"));
+    es.elementos[0].puntos = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]];
+    assert_eq!(es.revisar(), Ok(()));
+}
+
+#[test]
+fn a_line_whose_two_ends_are_one_point_is_refused() {
+    let mut es = minima();
+    es.elementos[0] = Elemento {
+        tipo: "linea".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    assert!(es.revisar().unwrap_err().contains("same point"));
+    es.elementos[0].x2 = 10.0;
+    assert_eq!(es.revisar(), Ok(()));
+}
+
+/// The rule the whole design rests on: a meter names a series Helios takes,
+/// and a series Helios does not take is a scene that is sent back rather than
+/// a meter that reads zero for ever.
+#[test]
+fn a_meter_has_to_name_a_measurement_helios_actually_takes() {
+    let mut es = minima();
+    es.elementos[0] = Elemento {
+        tipo: "barra".into(),
+        ancho: 100.0,
+        alto: 10.0,
+        alfa: 1.0,
+        serie: "temperatura".into(),
+        ..Default::default()
+    };
+    let e = es.revisar().unwrap_err();
+    assert!(e.contains("temperatura"), "{e}");
+    for s in Serie::ALL {
+        assert!(
+            e.contains(s.nombre()),
+            "«{}» is missing from «{e}»",
+            s.nombre()
+        );
+    }
+    es.elementos[0].serie = "fps".into();
+    assert_eq!(es.revisar(), Ok(()));
+}
+
+#[test]
+fn a_hole_in_a_text_has_to_be_a_measurement_too() {
+    let mut es = minima();
+    es.elementos[0] = Elemento {
+        tipo: "texto".into(),
+        texto: "{fsp} FPS".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    assert!(es.revisar().unwrap_err().contains("fsp"));
+    es.elementos[0].texto = "{fps} FPS at {ms} ms".into();
+    assert_eq!(es.revisar(), Ok(()));
+    es.elementos[0].texto = "{fps".into();
+    assert!(es.revisar().unwrap_err().contains("never closed"));
+    // A brace with nothing a scene can bind is still not a brace to draw.
+    es.elementos[0].texto = "{}".into();
+    assert!(es.revisar().is_err());
+}
+
+#[test]
+fn a_sway_without_a_distance_or_a_period_is_refused() {
+    let mut es = minima();
+    es.elementos[0].vaiven = "x".into();
+    assert!(es.revisar().is_err(), "a sway of zero pixels was accepted");
+    es.elementos[0].amplitud = 10.0;
+    assert!(es.revisar().is_err(), "a sway with no period was accepted");
+    es.elementos[0].periodo = 2.0;
+    assert_eq!(es.revisar(), Ok(()));
+    es.elementos[0].vaiven = "diagonal".into();
+    assert!(es.revisar().unwrap_err().contains("diagonal"));
+}
+
+#[test]
+fn a_spin_faster_than_the_eye_can_follow_is_refused() {
+    let mut es = minima();
+    es.elementos[0].giro = MAX_GIRO + 1.0;
+    assert!(es.revisar().unwrap_err().contains("giro"));
+    es.elementos[0].giro = -MAX_GIRO;
+    assert_eq!(es.revisar(), Ok(()));
+}
+
+/// A still scene is drawn once; an animated one is drawn sixty times a second.
+/// Getting this wrong in the quiet direction is a dial frozen at its first
+/// reading, and in the loud direction is a core burnt to show a fixed picture.
+#[test]
+fn a_scene_is_animated_when_and_only_when_something_in_it_moves() {
+    let quieta = minima();
+    assert!(!quieta.animada());
+    let mut gira = minima();
+    gira.elementos[0].giro = 90.0;
+    assert!(gira.animada());
+    let mut mide = minima();
+    mide.elementos[0] = Elemento {
+        tipo: "texto".into(),
+        texto: "{fps}".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    assert!(
+        mide.animada(),
+        "a scene that shows a measurement has to be redrawn"
+    );
+    let mut barra = minima();
+    barra.elementos[0] = Elemento {
+        tipo: "barra".into(),
+        ancho: 10.0,
+        alto: 10.0,
+        alfa: 1.0,
+        serie: "cpu".into(),
+        ..Default::default()
+    };
+    assert!(barra.animada());
+}
+
+/// The schema is what the model is actually constrained by, so a shape or a
+/// series the painter knows and the schema does not is a shape the model is
+/// never allowed to use.
+#[test]
+fn the_schema_offers_every_shape_and_every_series_there_is() {
+    let e = esquema();
+    let props = &e["properties"]["elementos"]["items"]["properties"];
+    let tipos = props["tipo"]["enum"].as_array().unwrap();
+    assert_eq!(tipos.len(), Tipo::ALL.len());
+    for t in Tipo::ALL {
+        assert!(
+            tipos.iter().any(|v| v == t.nombre()),
+            "«{}» is not in the schema",
+            t.nombre()
+        );
+    }
+    let series = props["serie"]["enum"].as_array().unwrap();
+    assert_eq!(series.len(), Serie::ALL.len());
+    for s in Serie::ALL {
+        assert!(
+            series.iter().any(|v| v == s.nombre()),
+            "«{}» is not in the schema",
+            s.nombre()
+        );
+    }
+}
+
+/// Every field of `Elemento` has to be in the schema, or the model cannot use
+/// it; and every field in the schema has to be on `Elemento`, or
+/// `deny_unknown_fields` refuses what the schema told the model to write.
+///
+/// This is the test that catches the mistake nobody notices: a field added to
+/// the type and forgotten in the schema still deserialises, so everything
+/// looks fine until you ask why the model never spins anything.
+#[test]
+fn the_schema_and_the_element_type_hold_exactly_the_same_fields() {
+    let e = esquema();
+    let props = e["properties"]["elementos"]["items"]["properties"]
+        .as_object()
+        .unwrap();
+    let del_esquema: std::collections::BTreeSet<&str> = props.keys().map(|k| k.as_str()).collect();
+    let json = serde_json::to_value(Elemento {
+        tipo: "rect".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let del_tipo: std::collections::BTreeSet<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    assert_eq!(del_tipo, del_esquema);
+}
+
+#[test]
+fn the_scene_type_and_its_schema_agree_too() {
+    let e = esquema();
+    let props = e["properties"].as_object().unwrap();
+    let del_esquema: std::collections::BTreeSet<&str> = props.keys().map(|k| k.as_str()).collect();
+    let json = serde_json::to_value(minima()).unwrap();
+    let del_tipo: std::collections::BTreeSet<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    assert_eq!(del_tipo, del_esquema);
+}
+
+#[test]
+fn a_series_is_found_by_its_own_name_and_by_nothing_else() {
+    for s in Serie::ALL {
+        assert_eq!(Serie::de(s.nombre()), Some(*s));
+    }
+    for malo in ["FPS", "fp", "", "fps "] {
+        assert_eq!(Serie::de(malo), None, "«{malo}» matched a series");
+    }
+}
+
+#[test]
+fn every_shape_is_found_by_its_own_name() {
+    for t in Tipo::ALL {
+        assert_eq!(Tipo::de(t.nombre()), Some(*t));
+    }
+    assert_eq!(Tipo::de("rectangulo"), None);
+}
+
+/// Every error message is a sentence sent back to the model, so it has to name
+/// the element it is about.
+#[test]
+fn a_refusal_names_which_element_it_is_about() {
+    let mut es = minima();
+    es.elementos.push(Elemento {
+        tipo: "nada".into(),
+        alfa: 1.0,
+        ..Default::default()
+    });
+    let e = es.revisar().unwrap_err();
+    assert!(e.starts_with("element 1:"), "{e}");
+}

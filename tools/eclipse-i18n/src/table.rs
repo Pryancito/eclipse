@@ -1515,4 +1515,16 @@ strings! {
         es: "Solo se ofrecen los programas que trae la imagen.",
         en: "Only the programs the image has are offered.",
     },
+    // Helios' box (tools/lunarbar/src/bin/helios.rs). No row here names a
+    // word to type: Helios composes whatever is written and knows none of it.
+    helios_prompt => { es: "escribe una palabra", en: "type a word" },
+    helios_hint => {
+        es: "INTRO la compone, ESC cierra",
+        en: "ENTER composes it, ESC closes",
+    },
+    helios_composing => { es: "componiendo...", en: "composing..." },
+    helios_no_server => {
+        es: "no hay servidor de Helios; arrancalo con «heliosd»",
+        en: "no Helios server; start it with “heliosd”",
+    },
 }

@@ -1,0 +1,243 @@
+//! Drawing a scene. This is the whole interpreter: a `match` over nine shapes.
+//!
+//! It is written to be total. Every number in a scene has already been bounded
+//! by `Escena::revisar`, and everything here still clamps, so no scene can
+//! make this panic, allocate without bound or loop. That is deliberate:
+//! `panic = "abort"` is on in release, so a panic in here is not a bad frame,
+//! it is the window disappearing — and the scene came from a model, which is
+//! to say from nobody who can be asked to test it.
+//!
+//! Motion is a function of `t` alone. Nothing accumulates between frames, so a
+//! dropped frame moves nothing out of step and the same `t` always draws the
+//! same picture — which is what lets `--dump` render frame 37 of an animation
+//! on a machine with no compositor and get exactly what the screen would show.
+
+use crate::draw::Canvas;
+use crate::helios::escena::{color, Elemento, Escena, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM};
+use crate::helios::medidas::Medidas;
+
+/// Default stroke width where a scene names none.
+const GROSOR: f32 = 2.0;
+/// Default text height where a scene names none.
+const TAM: f32 = 16.0;
+/// Default samples in a graph where a scene names none.
+const MUESTRAS: u32 = 120;
+
+/// Where an element sits this frame: its own position plus its sway.
+fn desplazamiento(el: &Elemento, t: f32) -> (f32, f32) {
+    if el.vaiven.is_empty() || el.amplitud == 0.0 || el.periodo <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let fase = (t / el.periodo) * std::f32::consts::TAU;
+    let d = el.amplitud * fase.sin();
+    if el.vaiven == "x" {
+        (d, 0.0)
+    } else {
+        (0.0, d)
+    }
+}
+
+/// The point a shape turns about: what the scene said, or the middle of the
+/// shape's own box.
+fn centro(el: &Elemento, t: Tipo) -> (f32, f32) {
+    if let Some(c) = el.centro {
+        return (c[0], c[1]);
+    }
+    match t {
+        Tipo::Disco | Tipo::Anillo => (el.x + el.diametro / 2.0, el.y + el.diametro / 2.0),
+        Tipo::Linea => ((el.x + el.x2) / 2.0, (el.y + el.y2) / 2.0),
+        Tipo::Poligono => {
+            if el.puntos.is_empty() {
+                (el.x, el.y)
+            } else {
+                let n = el.puntos.len() as f32;
+                let sx: f32 = el.puntos.iter().map(|p| p[0]).sum();
+                let sy: f32 = el.puntos.iter().map(|p| p[1]).sum();
+                (sx / n, sy / n)
+            }
+        }
+        _ => (el.x + el.ancho / 2.0, el.y + el.alto / 2.0),
+    }
+}
+
+/// Turn `pts` about `(cx, cy)` by `grados`.
+fn girar(pts: &mut [(f32, f32)], cx: f32, cy: f32, grados: f32) {
+    if grados == 0.0 {
+        return;
+    }
+    let (s, c) = grados.to_radians().sin_cos();
+    for p in pts.iter_mut() {
+        let (dx, dy) = (p.0 - cx, p.1 - cy);
+        *p = (cx + dx * c - dy * s, cy + dx * s + dy * c);
+    }
+}
+
+/// The four corners of a rectangle, as a polygon — so a turning rectangle is
+/// the same code path as a turning polygon instead of a second one.
+fn esquinas(x: f32, y: f32, w: f32, h: f32) -> Vec<(f32, f32)> {
+    vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+}
+
+/// Draw one whole frame of `es` at time `t`, with `m` supplying every number.
+pub fn pintar(cv: &mut Canvas, es: &Escena, m: &Medidas) {
+    let fondo = color(&es.fondo).unwrap_or((0x08, 0x0e, 0x1a));
+    let frente = color(&es.frente).unwrap_or((0xe6, 0xed, 0xf7));
+    cv.clear(fondo);
+    let t = m.t();
+    for el in &es.elementos {
+        let Some(clase) = el.clase() else { continue };
+        let c = color(&el.color).unwrap_or(frente);
+        let a = el.alfa.clamp(0.0, 1.0);
+        let (dx, dy) = desplazamiento(el, t);
+        let giro = el.giro * t;
+        let (cx, cy) = centro(el, clase);
+        let (cx, cy) = (cx + dx, cy + dy);
+        match clase {
+            Tipo::Texto => {
+                let px = if el.tam == 0.0 {
+                    TAM
+                } else {
+                    el.tam.clamp(MIN_TAM, MAX_TAM)
+                };
+                let s = m.rellena(&el.texto);
+                cv.text_px(&s, (el.x + dx) as i32, (el.y + dy) as i32, px as i32, c);
+            }
+            Tipo::Rect => {
+                if giro == 0.0 && el.radio > 0.0 {
+                    // The rounded case keeps the rounded-rect path: turning it
+                    // would mean rotating four arcs, and a rounded plate is
+                    // never what a scene spins.
+                    cv.round_rect_a(
+                        (el.x + dx) as i32,
+                        (el.y + dy) as i32,
+                        el.ancho as i32,
+                        el.alto as i32,
+                        el.radio as i32,
+                        c,
+                        a,
+                    );
+                } else {
+                    let mut p = esquinas(el.x + dx, el.y + dy, el.ancho, el.alto);
+                    girar(&mut p, cx, cy, giro);
+                    cv.poly(&p, c, a);
+                }
+            }
+            Tipo::Marco => {
+                let g = if el.grosor == 0.0 { GROSOR } else { el.grosor };
+                let mut p = esquinas(el.x + dx, el.y + dy, el.ancho, el.alto);
+                girar(&mut p, cx, cy, giro);
+                p.push(p[0]);
+                cv.polyline(&p, g, c, a);
+            }
+            Tipo::Disco => cv.disc(el.x + dx, el.y + dy, el.diametro, c, a),
+            Tipo::Anillo => {
+                let g = if el.grosor == 0.0 { GROSOR } else { el.grosor };
+                cv.ring(el.x + dx, el.y + dy, el.diametro, g, c, a);
+            }
+            Tipo::Linea => {
+                let g = if el.grosor == 0.0 { GROSOR } else { el.grosor };
+                let mut p = vec![(el.x + dx, el.y + dy), (el.x2 + dx, el.y2 + dy)];
+                girar(&mut p, cx, cy, giro);
+                cv.polyline(&p, g, c, a);
+            }
+            Tipo::Poligono => {
+                let mut p: Vec<(f32, f32)> =
+                    el.puntos.iter().map(|q| (q[0] + dx, q[1] + dy)).collect();
+                girar(&mut p, cx, cy, giro);
+                cv.poly(&p, c, a);
+            }
+            Tipo::Barra => barra(cv, el, m, &Tinta { c, a, d: (dx, dy) }, fondo),
+            Tipo::Grafica => grafica(cv, el, m, &Tinta { c, a, d: (dx, dy) }),
+        }
+    }
+}
+
+/// How full a bar is: the series over its full scale, clamped.
+fn fraccion(el: &Elemento, m: &Medidas, s: Serie) -> f32 {
+    let max = if el.maximo > 0.0 {
+        el.maximo
+    } else {
+        s.escala()
+    };
+    (m.valor(s) / max).clamp(0.0, 1.0)
+}
+
+/// What a shape is drawn with this frame: its colour, its alpha, and where it
+/// has swayed to. Together rather than as four arguments: `barra` wanted eight
+/// and the pair is what the other shapes pass around anyway.
+struct Tinta {
+    c: (u8, u8, u8),
+    a: f32,
+    d: (f32, f32),
+}
+
+fn barra(cv: &mut Canvas, el: &Elemento, m: &Medidas, t: &Tinta, fondo: (u8, u8, u8)) {
+    let (c, a, (dx, dy)) = (t.c, t.a, t.d);
+    let Some(s) = el.serie() else { return };
+    let (x, y) = ((el.x + dx) as i32, (el.y + dy) as i32);
+    let (w, h) = (el.ancho as i32, el.alto as i32);
+    let f = fraccion(el, m, s);
+    // The well is the background lifted a little, so the empty part of the bar
+    // reads as part of the bar and not as a hole in the scene.
+    let well = (
+        fondo.0.saturating_add(0x12),
+        fondo.1.saturating_add(0x14),
+        fondo.2.saturating_add(0x1c),
+    );
+    cv.round_rect_a(x, y, w, h, el.radio as i32, well, a);
+    // Horizontal or vertical by shape, not by a field: a bar taller than it is
+    // wide is a column, and asking the model to also say so is one more thing
+    // for it to get wrong.
+    if w >= h {
+        let lleno = ((w as f32) * f) as i32;
+        if lleno > 0 {
+            cv.round_rect_a(x, y, lleno, h, el.radio as i32, c, a);
+        }
+    } else {
+        let lleno = ((h as f32) * f) as i32;
+        if lleno > 0 {
+            cv.round_rect_a(x, y + (h - lleno), w, lleno, el.radio as i32, c, a);
+        }
+    }
+}
+
+fn grafica(cv: &mut Canvas, el: &Elemento, m: &Medidas, t: &Tinta) {
+    let (c, a, (dx, dy)) = (t.c, t.a, t.d);
+    let Some(s) = el.serie() else { return };
+    let n = if el.muestras == 0 {
+        MUESTRAS
+    } else {
+        el.muestras.min(MAX_MUESTRAS)
+    } as usize;
+    let datos = m.historia(s, n);
+    if datos.len() < 2 {
+        return;
+    }
+    let (x, y) = (el.x + dx, el.y + dy);
+    let (w, h) = (el.ancho.max(1.0), el.alto.max(1.0));
+    // The trace is scaled to the biggest sample on screen, with the series'
+    // own full scale as the floor, so a quiet graph does not amplify noise
+    // into a mountain range and a busy one is not clipped.
+    let techo = datos
+        .iter()
+        .copied()
+        .fold(0.0f32, f32::max)
+        .max(if el.maximo > 0.0 {
+            el.maximo
+        } else {
+            s.escala()
+        })
+        .max(1.0e-3);
+    let paso = w / (datos.len() - 1).max(1) as f32;
+    let pts: Vec<(f32, f32)> = datos
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (x + paso * i as f32, y + h - (v / techo).clamp(0.0, 1.0) * h))
+        .collect();
+    let g = if el.grosor == 0.0 { GROSOR } else { el.grosor };
+    cv.polyline(&pts, g, c, a);
+}
+
+#[cfg(test)]
+#[path = "pintor_tests.rs"]
+mod tests;

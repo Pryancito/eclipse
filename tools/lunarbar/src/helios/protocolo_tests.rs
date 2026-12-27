@@ -1,0 +1,93 @@
+//! The wire between the client and the server.
+
+use super::*;
+
+#[test]
+fn every_request_and_answer_survives_the_round_trip() {
+    let pets = [
+        Peticion::Estado,
+        Peticion::Escena {
+            palabra: "una palabra".into(),
+            foco_titulo: "t".into(),
+            foco_app: "a".into(),
+            de_nuevo: true,
+        },
+    ];
+    for p in pets {
+        let s = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Peticion>(&s).unwrap(), p);
+    }
+    let resps = [
+        Respuesta::Escena {
+            escena: "{}".into(),
+            de_cache: true,
+            ms: 7,
+        },
+        Respuesta::Estado {
+            modelo: "m".into(),
+            modelo_listo: false,
+            cola: 2,
+            en_cache: 9,
+        },
+        Respuesta::Error { error: "e".into() },
+    ];
+    for r in resps {
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<Respuesta>(&s).unwrap(), r);
+    }
+}
+
+/// The context fields are what the desktop fills in, and a client that sends
+/// none still gets a scene.
+#[test]
+fn a_request_with_only_a_word_in_it_is_a_valid_request() {
+    let p: Peticion = serde_json::from_str(r#"{"peticion":"escena","palabra":"x"}"#).unwrap();
+    match p {
+        Peticion::Escena {
+            palabra,
+            foco_titulo,
+            foco_app,
+            de_nuevo,
+        } => {
+            assert_eq!(palabra, "x");
+            assert!(foco_titulo.is_empty() && foco_app.is_empty() && !de_nuevo);
+        }
+        otra => panic!("parsed as {otra:?}"),
+    }
+}
+
+#[test]
+fn a_line_is_read_up_to_its_newline_and_no_further() {
+    let mut datos = &b"primera\nsegunda\n"[..];
+    assert_eq!(leer_linea(&mut datos).unwrap(), "primera");
+    assert_eq!(leer_linea(&mut datos).unwrap(), "segunda");
+    assert_eq!(leer_linea(&mut datos).unwrap(), "");
+}
+
+/// A peer that never sends a newline must not be able to make the other end
+/// allocate without bound -- on the server that is any client at all.
+#[test]
+fn a_line_longer_than_the_protocol_allows_is_an_error_and_not_a_memory_leak() {
+    let largo = vec![b'a'; MAX_LINEA + 2];
+    let mut datos = &largo[..];
+    let e = leer_linea(&mut datos).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn what_is_written_is_one_line_with_a_newline_at_its_end() {
+    let mut out = Vec::new();
+    escribir(&mut out, &Peticion::Estado).unwrap();
+    let s = String::from_utf8(out).unwrap();
+    assert!(s.ends_with('\n'));
+    assert_eq!(s.matches('\n').count(), 1);
+    assert!(s.contains("estado"));
+}
+
+#[test]
+fn the_socket_is_the_sessions_own_and_can_be_moved() {
+    // SAFETY: single-threaded test; nothing else reads the environment here.
+    unsafe { std::env::set_var("HELIOS_SOCKET", "/tmp/helios-test.sock") };
+    assert_eq!(ruta_socket(), std::path::Path::new("/tmp/helios-test.sock"));
+    unsafe { std::env::remove_var("HELIOS_SOCKET") };
+}

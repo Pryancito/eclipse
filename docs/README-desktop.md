@@ -397,6 +397,7 @@ resueltas:
 | `Super+Espacio` | Menú de escritorio |
 | `Super+K` | Ciclar layout de teclado (`es` / `us`) |
 | `Super+I` | Panel de control (`lunarpanel`) |
+| `Super+H` | Helios: escribes una palabra y un modelo de esta misma máquina compone la ventana que la muestra (`helios`) |
 | `Alt+Tab` | Cambiar de ventana |
 | `Alt+F4` | Cerrar ventana |
 | `Super+↑` | Maximizar / restaurar |

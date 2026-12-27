@@ -1,0 +1,1259 @@
+//! helios — Helios' Wayland client: the box you type a word into, and the
+//! window the scene is drawn in.
+//!
+//! Bound to a key in labwc. It opens a box over the desktop, takes the
+//! keyboard, and sends what is typed to `heliosd`, which composes a scene for
+//! it. The scene then opens as a window of its own — a separate process, so a
+//! scene can be closed or killed without touching the box, the server or any
+//! other scene.
+//!
+//! Which window had the focus goes along with the word, as context for the
+//! model. Nothing is read out of that window: only its title and its app id,
+//! which is what wlr-foreign-toplevel-management already tells every panel on
+//! the desktop.
+//!
+//! Usage:
+//!   helios                     the box (what the key is bound to)
+//!   helios --palabra PALABRA   compose that word and open its window
+//!   helios --ventana FICHERO   draw a scene that is already in a file
+//!   helios --dump SALIDA:WxH   render one frame to an ARGB8888 file and exit,
+//!                              with --ventana or --palabra. No compositor
+//!                              needed, which is how a scene is checked on a
+//!                              machine with no screen.
+//!   helios --instante SEGUNDOS which frame of the animation --dump renders
+//!   helios --estado            what the server says
+//!   helios --cache             the words the cache holds
+//!   helios --olvidar PALABRA   forget one word, so the next ask composes anew
+//!
+//! Env: HELIOS_SOCKET, and the box also reads ECLIPSE_LOOK for its colours.
+
+use std::io::Write;
+use std::os::fd::AsFd;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+use lunarbar::draw::{Canvas, Rgb};
+use lunarbar::fill_guard;
+use lunarbar::helios::escena::{color as color_de, Escena};
+use lunarbar::helios::medidas::Medidas;
+use lunarbar::helios::pintor;
+use lunarbar::helios::protocolo::{escribir, leer_linea, ruta_socket, Peticion, Respuesta};
+use lunarbar::helios::{cache, escena};
+use lunarbar::i18n::{Key, Lang};
+use lunarbar::keys::{key_char, KEY_BACKSPACE_WL, KEY_ENTER_WL, KEY_ESC_WL, KEY_KPENTER_WL};
+use lunarbar::look::Look;
+use lunarbar::proc::{map_shm_pool, pool_geometry};
+use wayland_client::{
+    protocol::{
+        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
+    },
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols_wlr::foreign_toplevel::v1::client::{
+    zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
+    zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
+};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{self, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
+
+/// wlr-foreign-toplevel's `activated`: the window that has the focus.
+const TOPLEVEL_STATE_ACTIVATED: u32 = 2;
+
+/// The box: wide enough for a sentence, two rows tall.
+const CAJA_W: u32 = 760;
+const CAJA_H: u32 = 150;
+/// What a scene's window opens at when the scene asks for something absurd.
+const VENTANA_MIN_W: i32 = 160;
+const VENTANA_MIN_H: i32 = 120;
+/// Floors for `--dump`, so a tiny ask still renders something to look at.
+const MIN_DUMP_W: usize = 160;
+const MIN_DUMP_H: usize = 120;
+
+// ── colours ──────────────────────────────────────────────────────────────────
+
+struct Paleta {
+    scrim: Rgb,
+    scrim_a: f32,
+    panel: Rgb,
+    campo: Rgb,
+    texto: Rgb,
+    tenue: Rgb,
+    acento: Rgb,
+    borde: Rgb,
+}
+
+/// Eclipse's own violet, the same the panel's menu uses.
+const PAL_ECLIPSE: Paleta = Paleta {
+    scrim: (0x04, 0x07, 0x0e),
+    scrim_a: 0.45,
+    panel: (0x0b, 0x12, 0x20),
+    campo: (0x12, 0x21, 0x38),
+    texto: (0xff, 0xff, 0xff),
+    tenue: (0x6d, 0x7f, 0xa3),
+    acento: (0x6e, 0xa8, 0xff),
+    borde: (0x27, 0x5a, 0x9e),
+};
+
+/// `tecno`, the instrument-panel look: nearly black, signal cyan.
+const PAL_TECNO: Paleta = Paleta {
+    scrim: (0x03, 0x06, 0x0a),
+    scrim_a: 0.45,
+    panel: (0x08, 0x0e, 0x1a),
+    campo: (0x0a, 0x14, 0x23),
+    texto: (0xe6, 0xed, 0xf7),
+    tenue: (0x5a, 0x74, 0x92),
+    acento: (0x35, 0xd6, 0xe0),
+    borde: (0x1d, 0x4a, 0x5e),
+};
+
+/// KDE Breeze Dark.
+const PAL_KDE: Paleta = Paleta {
+    scrim: (0x0d, 0x0f, 0x11),
+    scrim_a: 0.45,
+    panel: (0x2a, 0x2e, 0x32),
+    campo: (0x1b, 0x1e, 0x20),
+    texto: (0xfc, 0xfc, 0xfc),
+    tenue: (0x7f, 0x8c, 0x8d),
+    acento: (0x3d, 0xae, 0xe9),
+    borde: (0x4d, 0x4d, 0x4d),
+};
+
+fn paleta() -> &'static Paleta {
+    match Look::current() {
+        Look::Kde => &PAL_KDE,
+        Look::Tecno => &PAL_TECNO,
+        _ => &PAL_ECLIPSE,
+    }
+}
+
+// ── talking to the server ────────────────────────────────────────────────────
+
+/// Ask `heliosd` for a scene. Blocking: it is seconds the first time a word is
+/// asked for, and nothing on the ones after.
+fn pedir(pet: &Peticion) -> Result<Respuesta, String> {
+    let ruta = ruta_socket();
+    let mut c = UnixStream::connect(&ruta).map_err(|e| {
+        format!(
+            "no Helios server on {} ({e}). Start it with «heliosd».",
+            ruta.display()
+        )
+    })?;
+    escribir(&mut c, pet).map_err(|e| format!("could not ask the server: {e}"))?;
+    let linea = leer_linea(&mut c).map_err(|e| format!("the server went quiet: {e}"))?;
+    if linea.trim().is_empty() {
+        return Err("the server closed without answering".into());
+    }
+    serde_json::from_str(&linea).map_err(|e| format!("the server answered something odd: {e}"))
+}
+
+/// The scene for a word, from the server.
+fn escena_de_palabra(
+    palabra: &str,
+    titulo: &str,
+    app: &str,
+    de_nuevo: bool,
+) -> Result<String, String> {
+    let pet = Peticion::Escena {
+        palabra: palabra.to_string(),
+        foco_titulo: titulo.to_string(),
+        foco_app: app.to_string(),
+        de_nuevo,
+    };
+    match pedir(&pet)? {
+        Respuesta::Escena { escena, .. } => Ok(escena),
+        Respuesta::Error { error } => Err(error),
+        Respuesta::Estado { .. } => Err("the server answered a status to a scene request".into()),
+    }
+}
+
+// ── the command line ─────────────────────────────────────────────────────────
+
+fn ayuda() {
+    eprintln!(
+        "usage: helios [--palabra PALABRA | --ventana FICHERO]\n\
+                       [--dump SALIDA[:WxH]] [--instante SEGUNDOS]\n\
+                       [--estado | --cache | --olvidar PALABRA]\n\
+         \n\
+         With no argument it opens the box: type a word and its window appears."
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut palabra: Option<String> = None;
+    let mut fichero: Option<String> = None;
+    let mut volcado: Option<String> = None;
+    let mut instante = 0.0f32;
+    let mut de_nuevo = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let mut valor = || {
+            i += 1;
+            args.get(i).cloned().unwrap_or_default()
+        };
+        match a {
+            "--palabra" => palabra = Some(valor()),
+            "--ventana" => fichero = Some(valor()),
+            "--dump" => volcado = Some(valor()),
+            "--instante" => instante = valor().parse().unwrap_or(0.0),
+            "--de-nuevo" => de_nuevo = true,
+            "--estado" => return estado(),
+            "--cache" => return listar_cache(),
+            "--olvidar" => {
+                let p = valor();
+                let ok = cache::olvidar(&p);
+                println!("{}", if ok { "forgotten" } else { "it was not cached" });
+                return;
+            }
+            "--help" | "-h" => return ayuda(),
+            otro => {
+                eprintln!("helios: I do not know «{otro}»");
+                ayuda();
+                std::process::exit(2);
+            }
+        }
+        i += 1;
+    }
+
+    // Where the scene comes from: a file, a word, or the box.
+    let json = match (&fichero, &palabra) {
+        (Some(f), _) => match std::fs::read_to_string(f) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("helios: cannot read {f}: {e}");
+                std::process::exit(1);
+            }
+        },
+        (None, Some(p)) => match escena_de_palabra(p, "", "", de_nuevo) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("helios: {e}");
+                std::process::exit(1);
+            }
+        },
+        (None, None) => None,
+    };
+
+    if let Some(j) = json {
+        let es = match Escena::leer(&j) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("helios: that is not a scene Helios can draw: {e}");
+                std::process::exit(1);
+            }
+        };
+        if let Some(v) = volcado {
+            return volcar(&es, &v, instante);
+        }
+        return ventana(es);
+    }
+    if volcado.is_some() {
+        eprintln!("helios: --dump needs --ventana or --palabra");
+        std::process::exit(2);
+    }
+    caja();
+}
+
+fn estado() {
+    match pedir(&Peticion::Estado) {
+        Ok(Respuesta::Estado {
+            modelo,
+            modelo_listo,
+            cola,
+            en_cache,
+        }) => {
+            println!("model: {modelo}");
+            println!("loaded: {}", if modelo_listo { "yes" } else { "not yet" });
+            println!("queue: {cola}");
+            println!("words cached: {en_cache}");
+        }
+        Ok(Respuesta::Error { error }) => {
+            eprintln!("helios: {error}");
+            std::process::exit(1);
+        }
+        Ok(_) => eprintln!("helios: the server answered something unexpected"),
+        Err(e) => {
+            eprintln!("helios: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn listar_cache() {
+    let p = cache::palabras();
+    if p.is_empty() {
+        println!("nothing cached yet");
+    }
+    for w in p {
+        println!("{w}");
+    }
+}
+
+/// `--dump SALIDA[:WxH]`: one frame, to a raw ARGB8888 file.
+///
+/// The scene's own size by default, because a scene checked at another size is
+/// not the scene that was composed.
+fn volcar(es: &Escena, arg: &str, instante: f32) {
+    let (ruta, w, h) = partir_volcado(arg, es.ancho as usize, es.alto as usize);
+    if fill_guard::check_buffer(w, h).is_err() {
+        eprintln!("helios: {w}x{h} is more than one frame may be");
+        std::process::exit(1);
+    }
+    let Some(mut cv) = Canvas::try_new(w, h) else {
+        eprintln!("helios: cannot allocate {w}x{h}");
+        std::process::exit(1);
+    };
+    let mut m = Medidas::new(600);
+    // `--instante` is which frame of the animation to look at. The scene is
+    // run forward to there at 60 Hz, so the clock every animation is a
+    // function of is where it was asked for and a graph has the history the
+    // window would have had — rather than a flat line at frame zero.
+    m.simular(instante, 60.0);
+    pintor::pintar(&mut cv, es, &m);
+    let mut buf = vec![0u8; w * h * 4];
+    if !cv.blit_argb(&mut buf) {
+        eprintln!("helios: the frame did not fit its buffer");
+        std::process::exit(1);
+    }
+    match std::fs::File::create(&ruta).and_then(|mut f| f.write_all(&buf)) {
+        Ok(()) => eprintln!("helios: {w}x{h} ARGB8888 written to {ruta}"),
+        Err(e) => {
+            eprintln!("helios: cannot write {ruta}: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Split `--dump PATH[:WxH]`, defaulting to the scene's own size.
+///
+/// The size is the last `:` segment ONLY when it is digits, `x`, digits — so a
+/// path with a colon in it is still a path.
+pub fn partir_volcado(arg: &str, w0: usize, h0: usize) -> (String, usize, usize) {
+    if let Some((ruta, tam)) = arg.rsplit_once(':') {
+        if let Some((a, b)) = tam.split_once('x') {
+            if !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_digit())
+                && b.bytes().all(|c| c.is_ascii_digit())
+            {
+                let w = a.parse::<usize>().unwrap_or(w0).max(MIN_DUMP_W);
+                let h = b.parse::<usize>().unwrap_or(h0).max(MIN_DUMP_H);
+                return (ruta.to_string(), w, h);
+            }
+        }
+    }
+    (arg.to_string(), w0.max(MIN_DUMP_W), h0.max(MIN_DUMP_H))
+}
+
+// ── the box ──────────────────────────────────────────────────────────────────
+
+/// What the box is doing.
+#[derive(PartialEq)]
+enum Fase {
+    /// Waiting for a word.
+    Escribiendo,
+    /// Sent, and waiting for the server.
+    Componiendo(Instant),
+    /// It came back with this, and the box says so until Esc.
+    Fallo(String),
+}
+
+struct Caja {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    capa: Option<ZwlrLayerShellV1>,
+    seat: Option<wl_seat::WlSeat>,
+    teclado: Option<wl_keyboard::WlKeyboard>,
+    gestor_top: Option<ZwlrForeignToplevelManagerV1>,
+    superficie: Option<wl_surface::WlSurface>,
+    capa_sup: Option<ZwlrLayerSurfaceV1>,
+    buffer: Option<wl_buffer::WlBuffer>,
+    map: *mut u8,
+    len: usize,
+    w: u32,
+    h: u32,
+    escala: u32,
+    /// The windows the compositor knows about: handle, title, app id, focused.
+    tops: Vec<(ZwlrForeignToplevelHandleV1, String, String, bool)>,
+    texto: String,
+    fase: Fase,
+    /// Where the answer arrives, while the box keeps drawing.
+    respuesta: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    lang: Lang,
+    hecho: bool,
+}
+
+impl Caja {
+    /// The title and app id of the window that had the focus. Empty when
+    /// nothing is focused or the compositor does not offer the protocol, which
+    /// is a word asked for with no context and not an error.
+    fn foco(&self) -> (String, String) {
+        self.tops
+            .iter()
+            .find(|(_, _, _, act)| *act)
+            .map(|(_, t, a, _)| (t.clone(), a.clone()))
+            .unwrap_or_default()
+    }
+
+    fn pintar(&mut self) {
+        let (Some(sup), Some(buf)) = (self.superficie.clone(), self.buffer.clone()) else {
+            return;
+        };
+        if self.map.is_null() {
+            return;
+        }
+        let (w, h) = (
+            (self.w * self.escala) as usize,
+            (self.h * self.escala) as usize,
+        );
+        let Some(mut cv) = Canvas::try_new(w, h) else {
+            return;
+        };
+        let p = paleta();
+        cv.set_square(matches!(Look::current(), Look::Tecno));
+        self.dibujar(&mut cv, p);
+        // SAFETY: `map` is the `len` bytes mapped for this surface's buffer.
+        let datos = unsafe { std::slice::from_raw_parts_mut(self.map, self.len) };
+        if cv.blit_argb(datos) {
+            sup.attach(Some(&buf), 0, 0);
+            sup.damage_buffer(0, 0, w as i32, h as i32);
+            sup.commit();
+        }
+    }
+
+    fn dibujar(&self, cv: &mut Canvas, p: &Paleta) {
+        let s = self.escala as i32;
+        let (w, h) = ((self.w as i32) * s, (self.h as i32) * s);
+        cv.clear(p.scrim);
+        cv.fill_rect_a(0, 0, w, h, p.scrim, p.scrim_a);
+        let pad = 12 * s;
+        cv.round_rect(0, 0, w, h, 10 * s, p.panel);
+        cv.round_frame(0, 0, w, h, 10 * s, p.borde);
+        // The title names the program, not a word: Helios composes whatever is
+        // typed and promises nothing about what.
+        cv.text_px("HELIOS", pad, pad, 13 * s, p.acento);
+        let pista = match &self.fase {
+            Fase::Escribiendo => self.lang.s(Key::helios_hint).to_string(),
+            Fase::Componiendo(t) => format!(
+                "{} {:.0} s",
+                self.lang.s(Key::helios_composing),
+                t.elapsed().as_secs_f32()
+            ),
+            Fase::Fallo(e) => e.clone(),
+        };
+        let tinte = if matches!(self.fase, Fase::Fallo(_)) {
+            p.texto
+        } else {
+            p.tenue
+        };
+        cv.text_px(&pista, pad, h - pad - 14 * s, 12 * s, tinte);
+        // The field.
+        let campo_y = pad + 26 * s;
+        let campo_h = 40 * s;
+        cv.round_rect(pad, campo_y, w - 2 * pad, campo_h, 6 * s, p.campo);
+        let linea = if self.texto.is_empty() {
+            self.lang.s(Key::helios_prompt).to_string()
+        } else {
+            self.texto.clone()
+        };
+        let col = if self.texto.is_empty() {
+            p.tenue
+        } else {
+            p.texto
+        };
+        let x = cv.text_px(&linea, pad + 10 * s, campo_y + 12 * s, 17 * s, col);
+        if self.fase == Fase::Escribiendo {
+            // A caret that does not blink: a box that is open for four seconds
+            // does not need one more thing moving on it.
+            cv.fill_rect_a(x + 2 * s, campo_y + 10 * s, 2 * s, 20 * s, p.acento, 1.0);
+        }
+    }
+
+    fn configurar(&mut self, qh: &QueueHandle<Caja>) {
+        let Some(shm) = self.shm.clone() else { return };
+        let (w, h) = (self.w * self.escala, self.h * self.escala);
+        if fill_guard::check_buffer(w as usize, h as usize).is_err() {
+            return;
+        }
+        let Some(geom) = pool_geometry(w, h) else {
+            return;
+        };
+        let Some((map, fd)) = map_shm_pool(geom.frame_size, "helios") else {
+            return;
+        };
+        if let Some(b) = self.buffer.take() {
+            b.destroy();
+        }
+        if !self.map.is_null() {
+            unsafe { libc::munmap(self.map as *mut libc::c_void, self.len) };
+        }
+        let pool = shm.create_pool(fd.as_fd(), geom.frame_size as i32, qh, ());
+        self.buffer = Some(pool.create_buffer(
+            0,
+            w as i32,
+            h as i32,
+            geom.stride as i32,
+            wl_shm::Format::Argb8888,
+            qh,
+            (),
+        ));
+        pool.destroy();
+        self.map = map;
+        self.len = geom.frame_size;
+        self.pintar();
+    }
+
+    /// Enter: hand the word to the server, on a thread, so the box can go on
+    /// drawing how long it is taking.
+    fn enviar(&mut self) {
+        let palabra = self.texto.trim().to_string();
+        if palabra.is_empty() {
+            return;
+        }
+        let (titulo, app) = self.foco();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(escena_de_palabra(&palabra, &titulo, &app, false));
+        });
+        self.respuesta = Some(rx);
+        self.fase = Fase::Componiendo(Instant::now());
+    }
+
+    /// The scene arrived: write it where the window can read it and start the
+    /// window as a process of its own.
+    fn abrir(&mut self, json: &str) {
+        let destino = std::env::temp_dir().join(format!("helios-{}.json", std::process::id()));
+        if let Err(e) = std::fs::write(&destino, json) {
+            self.fase = Fase::Fallo(format!("cannot write the scene: {e}"));
+            return;
+        }
+        // `Command` and not a shell: the word is the person's and goes nowhere
+        // near `/bin/sh`. The scene is handed over as a path, by argument.
+        let propio = std::env::current_exe().unwrap_or_else(|_| "/usr/local/bin/helios".into());
+        match std::process::Command::new(propio)
+            .arg("--ventana")
+            .arg(&destino)
+            .spawn()
+        {
+            Ok(_) => self.hecho = true,
+            Err(e) => self.fase = Fase::Fallo(format!("cannot open the window: {e}")),
+        }
+    }
+
+    fn tecla(&mut self, code: u32) {
+        match &self.fase {
+            // While it is composing, only Esc does anything: the word has gone
+            // and editing it would change nothing.
+            Fase::Componiendo(_) => {
+                if code == KEY_ESC_WL {
+                    self.hecho = true;
+                }
+                return;
+            }
+            Fase::Fallo(_) => {
+                if code == KEY_ESC_WL {
+                    self.hecho = true;
+                    return;
+                }
+                // Any other key goes back to editing the word that failed.
+                self.fase = Fase::Escribiendo;
+            }
+            Fase::Escribiendo => {}
+        }
+        match code {
+            KEY_ESC_WL => self.hecho = true,
+            KEY_ENTER_WL | KEY_KPENTER_WL => self.enviar(),
+            KEY_BACKSPACE_WL => {
+                self.texto.pop();
+            }
+            c => {
+                if let Some(ch) = key_char(c) {
+                    if self.texto.chars().count() < lunarbar::helios::protocolo::MAX_PALABRA {
+                        self.texto.push(ch);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn caja() {
+    let Ok(conn) = lunarbar::wl::connect() else {
+        eprintln!("helios: no Wayland compositor found");
+        std::process::exit(1);
+    };
+    let mut st = Caja {
+        compositor: None,
+        shm: None,
+        capa: None,
+        seat: None,
+        teclado: None,
+        gestor_top: None,
+        superficie: None,
+        capa_sup: None,
+        buffer: None,
+        map: std::ptr::null_mut(),
+        len: 0,
+        w: CAJA_W,
+        h: CAJA_H,
+        escala: 1,
+        tops: Vec::new(),
+        texto: String::new(),
+        fase: Fase::Escribiendo,
+        respuesta: None,
+        lang: Lang::current(),
+        hecho: false,
+    };
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    if queue.roundtrip(&mut st).is_err() {
+        std::process::exit(1);
+    }
+    // A second roundtrip: the toplevel list arrives in answer to binding the
+    // manager, so the focused window is only known after it.
+    let _ = queue.roundtrip(&mut st);
+    let (Some(comp), Some(capa)) = (st.compositor.clone(), st.capa.clone()) else {
+        eprintln!("helios: the compositor has no wlr-layer-shell");
+        std::process::exit(1);
+    };
+    let sup = comp.create_surface(&qh, ());
+    let cs = capa.get_layer_surface(
+        &sup,
+        None,
+        zwlr_layer_shell_v1::Layer::Overlay,
+        "helios".into(),
+        &qh,
+        (),
+    );
+    cs.set_size(st.w, st.h);
+    cs.set_anchor(Anchor::empty());
+    cs.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    sup.commit();
+    st.superficie = Some(sup);
+    st.capa_sup = Some(cs);
+    if queue.roundtrip(&mut st).is_err() {
+        std::process::exit(1);
+    }
+
+    while !st.hecho {
+        let _ = conn.flush();
+        if let Some(guard) = queue.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // 100 ms, so the «composing, 3 s» line keeps counting while
+            // nothing at all arrives from the compositor.
+            let n = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if n > 0 && pfd.revents & libc::POLLIN != 0 {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
+        if queue.dispatch_pending(&mut st).is_err() {
+            break;
+        }
+        if let Some(rx) = &st.respuesta {
+            match rx.try_recv() {
+                Ok(Ok(json)) => {
+                    st.respuesta = None;
+                    st.abrir(&json);
+                }
+                Ok(Err(e)) => {
+                    st.respuesta = None;
+                    st.fase = Fase::Fallo(e);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    st.respuesta = None;
+                    st.fase = Fase::Fallo("the request was lost".into());
+                }
+            }
+        }
+        st.pintar();
+    }
+    if let Some(c) = st.capa_sup.take() {
+        c.destroy();
+    }
+    if let Some(s) = st.superficie.take() {
+        s.destroy();
+    }
+    let _ = conn.flush();
+}
+
+// ── the box's wayland plumbing ───────────────────────────────────────────────
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Caja {
+    fn event(
+        st: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Caja>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+        {
+            match interface.as_str() {
+                "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
+                "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
+                "zwlr_layer_shell_v1" => st.capa = Some(reg.bind(name, version.min(4), qh, ())),
+                "zwlr_foreign_toplevel_manager_v1" => {
+                    st.gestor_top = Some(reg.bind(name, version.min(3), qh, ()))
+                }
+                "wl_seat" if st.seat.is_none() => {
+                    st.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for Caja {
+    fn event(
+        st: &mut Self,
+        cs: &ZwlrLayerSurfaceV1,
+        ev: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Caja>,
+    ) {
+        match ev {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                cs.ack_configure(serial);
+                if width > 0 {
+                    st.w = width;
+                }
+                if height > 0 {
+                    st.h = height;
+                }
+                st.configurar(qh);
+            }
+            zwlr_layer_surface_v1::Event::Closed => st.hecho = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for Caja {
+    fn event(
+        st: &mut Self,
+        seat: &wl_seat::WlSeat,
+        ev: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Caja>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = ev
+        {
+            if caps.contains(wl_seat::Capability::Keyboard) && st.teclado.is_none() {
+                st.teclado = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Caja {
+    fn event(
+        st: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Caja>,
+    ) {
+        if let wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(s),
+            ..
+        } = ev
+        {
+            if s == wl_keyboard::KeyState::Pressed {
+                st.tecla(key);
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Caja {
+    fn event(
+        st: &mut Self,
+        _: &ZwlrForeignToplevelManagerV1,
+        ev: zwlr_foreign_toplevel_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Caja>,
+    ) {
+        if let zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } = ev {
+            fill_guard::try_push_bounded(
+                &mut st.tops,
+                (toplevel, String::new(), String::new(), false),
+                fill_guard::MAX_TRACKED_TOPLEVELS,
+            );
+        }
+    }
+
+    wayland_client::event_created_child!(Caja, ZwlrForeignToplevelManagerV1, [
+        zwlr_foreign_toplevel_manager_v1::EVT_TOPLEVEL_OPCODE => (ZwlrForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Caja {
+    fn event(
+        st: &mut Self,
+        handle: &ZwlrForeignToplevelHandleV1,
+        ev: zwlr_foreign_toplevel_handle_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Caja>,
+    ) {
+        let id = handle.id().protocol_id();
+        let slot = st
+            .tops
+            .iter_mut()
+            .find(|(h, ..)| h.id().protocol_id() == id);
+        match ev {
+            zwlr_foreign_toplevel_handle_v1::Event::Title { title } => {
+                if let Some(s) = slot {
+                    s.1 = title;
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
+                if let Some(s) = slot {
+                    s.2 = app_id;
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::State { state } => {
+                if let Some(s) = slot {
+                    s.3 = estado_tiene(&state, TOPLEVEL_STATE_ACTIVATED);
+                }
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                st.tops.retain(|(h, ..)| h.id().protocol_id() != id);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Is `want` in a wlr-foreign-toplevel `state` array?
+///
+/// The array is a packed list of u32 in the host's byte order (the Wayland
+/// wire format is native-endian, same machine both sides). A trailing partial
+/// value is ignored rather than read past.
+pub fn estado_tiene(bytes: &[u8], want: u32) -> bool {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|c| u32::from_ne_bytes(*c) == want)
+}
+
+wayland_client::delegate_noop!(Caja: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(Caja: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(Caja: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(Caja: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(Caja: ignore wl_output::WlOutput);
+wayland_client::delegate_noop!(Caja: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(Caja: ignore ZwlrLayerShellV1);
+
+// ── the scene's window ───────────────────────────────────────────────────────
+
+struct Ventana {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    teclado: Option<wl_keyboard::WlKeyboard>,
+    superficie: Option<wl_surface::WlSurface>,
+    xdg: Option<xdg_surface::XdgSurface>,
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
+    buffer: Option<wl_buffer::WlBuffer>,
+    map: *mut u8,
+    len: usize,
+    pendiente: (i32, i32),
+    w: u32,
+    h: u32,
+    es: Escena,
+    m: Medidas,
+    /// When the machine's CPU and memory were last read.
+    maquina: Instant,
+    hecho: bool,
+}
+
+impl Ventana {
+    fn pintar(&mut self) {
+        let (Some(sup), Some(buf)) = (self.superficie.clone(), self.buffer.clone()) else {
+            return;
+        };
+        if self.map.is_null() {
+            return;
+        }
+        let lee = self.maquina.elapsed() >= Duration::from_secs(1);
+        if lee {
+            self.maquina = Instant::now();
+        }
+        self.m.cuadro(lee);
+        let Some(mut cv) = Canvas::try_new(self.w as usize, self.h as usize) else {
+            return;
+        };
+        // The scene is composed for its own size and drawn at the window's, so
+        // a resized window shows the whole scene rather than a corner of it.
+        // Done by drawing a scene whose coordinates are scaled, not by
+        // scaling pixels: the text stays sharp.
+        let es = escalada(&self.es, self.w, self.h);
+        pintor::pintar(&mut cv, &es, &self.m);
+        // SAFETY: `map` is the `len` bytes mapped for this surface's buffer.
+        let datos = unsafe { std::slice::from_raw_parts_mut(self.map, self.len) };
+        if cv.blit_argb(datos) {
+            sup.attach(Some(&buf), 0, 0);
+            sup.damage_buffer(0, 0, self.w as i32, self.h as i32);
+            sup.commit();
+        }
+    }
+
+    fn configurar(&mut self, qh: &QueueHandle<Ventana>) {
+        let Some(shm) = self.shm.clone() else { return };
+        let (pw, ph) = self.pendiente;
+        let w = if pw > 0 { pw as u32 } else { self.es.ancho };
+        let h = if ph > 0 { ph as u32 } else { self.es.alto };
+        if fill_guard::check_buffer(w as usize, h as usize).is_err() {
+            return;
+        }
+        if self.w != w || self.h != h || self.buffer.is_none() {
+            let Some(geom) = pool_geometry(w, h) else {
+                return;
+            };
+            let Some((map, fd)) = map_shm_pool(geom.frame_size, "helios") else {
+                return;
+            };
+            if let Some(b) = self.buffer.take() {
+                b.destroy();
+            }
+            if !self.map.is_null() {
+                unsafe { libc::munmap(self.map as *mut libc::c_void, self.len) };
+            }
+            let pool = shm.create_pool(fd.as_fd(), geom.frame_size as i32, qh, ());
+            self.buffer = Some(pool.create_buffer(
+                0,
+                w as i32,
+                h as i32,
+                geom.stride as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                (),
+            ));
+            pool.destroy();
+            self.map = map;
+            self.len = geom.frame_size;
+            self.w = w;
+            self.h = h;
+        }
+        self.pintar();
+    }
+}
+
+/// The same scene in a window of another size.
+///
+/// Every coordinate is multiplied by the smaller of the two ratios and the
+/// result centred, so a scene composed for 640x360 in a window of 1280x400
+/// keeps its proportions instead of being stretched into a smear.
+pub fn escalada(es: &Escena, w: u32, h: u32) -> Escena {
+    if es.ancho == w && es.alto == h {
+        return es.clone();
+    }
+    let k = (w as f32 / es.ancho as f32).min(h as f32 / es.alto as f32);
+    let ox = (w as f32 - es.ancho as f32 * k) / 2.0;
+    let oy = (h as f32 - es.alto as f32 * k) / 2.0;
+    let mut out = es.clone();
+    out.ancho = w;
+    out.alto = h;
+    for el in out.elementos.iter_mut() {
+        el.x = el.x * k + ox;
+        el.y = el.y * k + oy;
+        el.x2 = el.x2 * k + ox;
+        el.y2 = el.y2 * k + oy;
+        el.ancho *= k;
+        el.alto *= k;
+        el.diametro *= k;
+        el.grosor *= k;
+        el.radio *= k;
+        el.tam *= k;
+        el.amplitud *= k;
+        for p in el.puntos.iter_mut() {
+            p[0] = p[0] * k + ox;
+            p[1] = p[1] * k + oy;
+        }
+        if let Some(c) = el.centro.as_mut() {
+            c[0] = c[0] * k + ox;
+            c[1] = c[1] * k + oy;
+        }
+    }
+    out
+}
+
+fn ventana(es: Escena) {
+    let Ok(conn) = lunarbar::wl::connect() else {
+        eprintln!("helios: no Wayland compositor found");
+        std::process::exit(1);
+    };
+    let animada = es.animada();
+    // The history a graph keeps is the longest any element asked for, so one
+    // ring serves them all.
+    let muestras = es
+        .elementos
+        .iter()
+        .filter(|e| e.clase() == Some(escena::Tipo::Grafica))
+        .map(|e| if e.muestras == 0 { 120 } else { e.muestras })
+        .max()
+        .unwrap_or(120) as usize;
+    let titulo = es.titulo.clone();
+    let (w0, h0) = (es.ancho, es.alto);
+    let mut st = Ventana {
+        compositor: None,
+        shm: None,
+        wm: None,
+        seat: None,
+        teclado: None,
+        superficie: None,
+        xdg: None,
+        toplevel: None,
+        buffer: None,
+        map: std::ptr::null_mut(),
+        len: 0,
+        pendiente: (0, 0),
+        w: 0,
+        h: 0,
+        es,
+        m: Medidas::new(muestras),
+        maquina: Instant::now() - Duration::from_secs(2),
+        hecho: false,
+    };
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    if queue.roundtrip(&mut st).is_err() {
+        std::process::exit(1);
+    }
+    let (Some(comp), Some(wm)) = (st.compositor.clone(), st.wm.clone()) else {
+        eprintln!("helios: the compositor has no xdg-shell");
+        std::process::exit(1);
+    };
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let top = xs.get_toplevel(&qh, ());
+    top.set_title(titulo);
+    top.set_app_id("helios".into());
+    top.set_min_size(VENTANA_MIN_W, VENTANA_MIN_H);
+    sup.commit();
+    st.superficie = Some(sup);
+    st.xdg = Some(xs);
+    st.toplevel = Some(top);
+    st.pendiente = (w0 as i32, h0 as i32);
+    if queue.roundtrip(&mut st).is_err() {
+        std::process::exit(1);
+    }
+
+    // A still scene is drawn once and then only when the window changes: a
+    // dial that does not move must not cost a core to show.
+    let espera = if animada { 16 } else { 1000 };
+    while !st.hecho {
+        let _ = conn.flush();
+        if let Some(guard) = queue.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let n = unsafe { libc::poll(&mut pfd, 1, espera) };
+            if n > 0 && pfd.revents & libc::POLLIN != 0 {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+            }
+        }
+        if queue.dispatch_pending(&mut st).is_err() {
+            break;
+        }
+        if animada {
+            st.pintar();
+        }
+    }
+    if let Some(t) = st.toplevel.take() {
+        t.destroy();
+    }
+    if let Some(x) = st.xdg.take() {
+        x.destroy();
+    }
+    if let Some(s) = st.superficie.take() {
+        s.destroy();
+    }
+    let _ = conn.flush();
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Ventana {
+    fn event(
+        st: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Ventana>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+        {
+            match interface.as_str() {
+                "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
+                "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
+                "xdg_wm_base" => st.wm = Some(reg.bind(name, version.min(2), qh, ())),
+                "wl_seat" if st.seat.is_none() => {
+                    st.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Ventana {
+    fn event(
+        _: &mut Self,
+        wm: &xdg_wm_base::XdgWmBase,
+        ev: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Ventana>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = ev {
+            wm.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for Ventana {
+    fn event(
+        st: &mut Self,
+        xs: &xdg_surface::XdgSurface,
+        ev: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Ventana>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = ev {
+            xs.ack_configure(serial);
+            st.configurar(qh);
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Ventana {
+    fn event(
+        st: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        ev: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Ventana>,
+    ) {
+        match ev {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                st.pendiente = (
+                    if width > 0 {
+                        width.max(VENTANA_MIN_W)
+                    } else {
+                        0
+                    },
+                    if height > 0 {
+                        height.max(VENTANA_MIN_H)
+                    } else {
+                        0
+                    },
+                );
+            }
+            xdg_toplevel::Event::Close => st.hecho = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for Ventana {
+    fn event(
+        st: &mut Self,
+        seat: &wl_seat::WlSeat,
+        ev: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Ventana>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = ev
+        {
+            if caps.contains(wl_seat::Capability::Keyboard) && st.teclado.is_none() {
+                st.teclado = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
+    fn event(
+        st: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Ventana>,
+    ) {
+        if let wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(s),
+            ..
+        } = ev
+        {
+            if s == wl_keyboard::KeyState::Pressed && key == KEY_ESC_WL {
+                st.hecho = true;
+            }
+        }
+    }
+}
+
+wayland_client::delegate_noop!(Ventana: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(Ventana: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(Ventana: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(Ventana: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(Ventana: ignore wl_output::WlOutput);
+wayland_client::delegate_noop!(Ventana: ignore wl_buffer::WlBuffer);
+
+/// Keeps `color_de` reachable: the box uses the scene's own colour parser for
+/// nothing yet, and the tests below check they agree.
+#[allow(unused_imports)]
+use color_de as _color_de;
+
+#[cfg(test)]
+#[path = "../helios/cliente_tests.rs"]
+mod tests;

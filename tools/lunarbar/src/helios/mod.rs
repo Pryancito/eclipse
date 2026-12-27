@@ -1,0 +1,42 @@
+//! Helios — the desktop that composes what you ask it for.
+//!
+//! You type a word with a window focused, and a window appears showing that.
+//! The word is not looked up in a table: a model on the machine's own GPU
+//! composes a **scene** for it, Helios draws the scene, and the scene is kept
+//! so the same word opens instantly ever after.
+//!
+//! Two programs, because the expensive part is shared and the fragile part is
+//! not:
+//!
+//! - **`heliosd`** — the server. It holds the connection to ollama, the queue
+//!   in front of a card that generates one answer at a time, and the cache of
+//!   scenes. Over a Unix socket; see [`protocolo`].
+//! - **`helios`** — the Wayland client. The box the word is typed into
+//!   (wlr-layer-shell, like `lunarrun`'s) and one window per scene
+//!   (xdg-shell + wl_shm, like `lunarmon`'s), drawn with the panel's own
+//!   `Canvas`.
+//!
+//! What the model emits is **not code**. It is a scene: a background and a
+//! list of shapes with numbers and colours, bounded by [`escena`] and drawn by
+//! [`pintor`]. It is never compiled, interpreted or executed, so there is
+//! nothing in it that can open a file, a socket or a process however it is
+//! worded. And the numbers on screen are Helios' own ([`medidas`]): a scene
+//! binds a measurement by name and can never write a value into one, because a
+//! meter whose reading came from the model would measure nothing.
+//!
+//! Configuration, all of it the machine's business and not this source's:
+//! `HELIOS_OLLAMA` (default `127.0.0.1:11434`), `HELIOS_MODELO` (default
+//! `qwen3-coder`), `HELIOS_ESPERA` in seconds, `HELIOS_SOCKET`,
+//! `HELIOS_CACHE`.
+//!
+//! **There are no words in here.** Moebius' examples — «benchmark»,
+//! «medidor-de-fps», «glxgears» — are examples, and he said so: nothing in
+//! Helios knows any word, there is no catalogue and no special case. The cache
+//! fills with what its owner writes.
+
+pub mod cache;
+pub mod escena;
+pub mod medidas;
+pub mod ollama;
+pub mod pintor;
+pub mod protocolo;

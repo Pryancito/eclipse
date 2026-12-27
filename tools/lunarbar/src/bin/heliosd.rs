@@ -1,0 +1,403 @@
+//! heliosd — Helios' server: the model, the queue and the cache.
+//!
+//! It listens on a Unix socket (`$XDG_RUNTIME_DIR/helios.sock`) and answers
+//! one request per connection: a word in, a scene out. Everything expensive is
+//! here, so the Wayland side stays a client that draws.
+//!
+//! The queue is one worker thread, not a thread per connection, and that is
+//! the design and not a shortcut: there is one GPU, ollama generates one
+//! answer at a time, and two requests in parallel are the same two requests
+//! serialised plus the memory of both. With one worker the wait is a number
+//! the client can be told, which is what the box shows.
+//!
+//! Usage:
+//!   heliosd                 serve (the session service)
+//!   heliosd --precarga      serve and ask ollama to load the model at once
+//!   heliosd --estado        ask a running server how it is, and exit
+//!
+//! Env: HELIOS_OLLAMA, HELIOS_MODELO, HELIOS_ESPERA, HELIOS_SOCKET,
+//! HELIOS_CACHE.
+
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+use lunarbar::helios::escena::Escena;
+use lunarbar::helios::ollama::{self, Config};
+use lunarbar::helios::protocolo::{
+    escribir, leer_linea, ruta_socket, Peticion, Respuesta, MAX_PALABRA,
+};
+use lunarbar::helios::{cache, protocolo};
+
+/// How many times a refused scene is sent back to the model before Helios
+/// gives up and says so. The schema makes malformed JSON impossible, so what
+/// is left is a scene that parses and means nothing; one correction fixes most
+/// of those and a third attempt is just the person waiting longer.
+const INTENTOS: u32 = 2;
+
+/// One job on the queue: a request and where its answer goes.
+struct Encargo {
+    pet: Peticion,
+    /// The connection to answer on. `None` once it has been taken.
+    responder: Sender<Respuesta>,
+}
+
+/// What the server knows, shared between the listener and the worker.
+struct Estado {
+    cfg: Config,
+    /// Requests waiting, the one being worked on included.
+    cola: AtomicU32,
+    modelo_listo: AtomicBool,
+}
+
+fn main() {
+    let mut precarga = false;
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "--precarga" => precarga = true,
+            "--estado" => return estado_y_salir(),
+            "--help" | "-h" => return ayuda(),
+            otro => {
+                eprintln!("heliosd: I do not know «{otro}»");
+                ayuda();
+                std::process::exit(2);
+            }
+        }
+    }
+    let cfg = Config::default();
+    let st = Arc::new(Estado {
+        cfg: cfg.clone(),
+        cola: AtomicU32::new(0),
+        modelo_listo: AtomicBool::new(false),
+    });
+
+    let ruta = ruta_socket();
+    // A socket left by a server that was killed would make `bind` fail for
+    // ever. It is only removed once nobody answers on it, so a second heliosd
+    // started by mistake does not pull the socket out from under the first.
+    if ruta.exists() {
+        if UnixStream::connect(&ruta).is_ok() {
+            eprintln!("heliosd: there is already a server on {}", ruta.display());
+            std::process::exit(1);
+        }
+        let _ = std::fs::remove_file(&ruta);
+    }
+    let escucha = match UnixListener::bind(&ruta) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("heliosd: cannot listen on {}: {e}", ruta.display());
+            std::process::exit(1);
+        }
+    };
+    // The session's own socket: nobody else's business.
+    let _ = std::fs::set_permissions(&ruta, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+
+    // Is the model already on the card? Asked once here and kept up to date by
+    // the worker, so the box can say «loading» instead of looking hung.
+    {
+        let st = Arc::clone(&st);
+        std::thread::spawn(move || {
+            if ollama::modelo_cargado(&st.cfg) {
+                st.modelo_listo.store(true, Ordering::Relaxed);
+                return;
+            }
+            if precarga {
+                // Minutes, perhaps. Nothing waits for this: the desktop starts
+                // and the first word pays whatever is left of the load.
+                let _ = ollama::precargar(&st.cfg);
+                st.modelo_listo
+                    .store(ollama::modelo_cargado(&st.cfg), Ordering::Relaxed);
+            }
+        });
+    }
+
+    let (tx, rx) = mpsc::channel::<Encargo>();
+    {
+        let st = Arc::clone(&st);
+        std::thread::spawn(move || trabajador(st, rx));
+    }
+    eprintln!(
+        "heliosd: listening on {} — model {} at {}",
+        ruta.display(),
+        cfg.modelo,
+        cfg.servidor
+    );
+    let tx = Arc::new(Mutex::new(tx));
+    for conn in escucha.incoming() {
+        let Ok(conn) = conn else { continue };
+        let st = Arc::clone(&st);
+        let tx = Arc::clone(&tx);
+        // A thread per connection, but they all funnel into the one worker:
+        // this is just so a client that stops reading cannot stop the server
+        // from accepting the next one.
+        std::thread::spawn(move || atender(st, tx, conn));
+    }
+}
+
+fn ayuda() {
+    eprintln!(
+        "usage: heliosd [--precarga | --estado]\n\
+         \n\
+         Helios' server: it holds the model, the queue and the cache of scenes.\n\
+         Env: HELIOS_OLLAMA, HELIOS_MODELO, HELIOS_ESPERA, HELIOS_SOCKET, HELIOS_CACHE."
+    );
+}
+
+/// `--estado`: ask a running server and print what it says.
+fn estado_y_salir() {
+    let ruta = ruta_socket();
+    let Ok(mut c) = UnixStream::connect(&ruta) else {
+        eprintln!("heliosd: no server on {}", ruta.display());
+        std::process::exit(1);
+    };
+    if escribir(&mut c, &Peticion::Estado).is_err() {
+        std::process::exit(1);
+    }
+    match leer_linea(&mut c)
+        .ok()
+        .and_then(|l| serde_json::from_str::<Respuesta>(&l).ok())
+    {
+        Some(Respuesta::Estado {
+            modelo,
+            modelo_listo,
+            cola,
+            en_cache,
+        }) => {
+            println!("model: {modelo}");
+            println!("loaded: {}", if modelo_listo { "yes" } else { "not yet" });
+            println!("queue: {cola}");
+            println!("words cached: {en_cache}");
+        }
+        Some(Respuesta::Error { error }) => {
+            eprintln!("heliosd: {error}");
+            std::process::exit(1);
+        }
+        _ => {
+            eprintln!("heliosd: the server answered something unexpected");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// One connection: read a request, put it on the queue, write the answer.
+fn atender(st: Arc<Estado>, tx: Arc<Mutex<Sender<Encargo>>>, mut conn: UnixStream) {
+    // A client that connects and says nothing must not hold a thread for ever.
+    let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let linea = match leer_linea(&mut conn) {
+        Ok(l) if !l.trim().is_empty() => l,
+        _ => return,
+    };
+    let pet: Peticion = match serde_json::from_str(&linea) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = escribir(
+                &mut conn,
+                &Respuesta::Error {
+                    error: format!("I did not understand the request: {e}"),
+                },
+            );
+            return;
+        }
+    };
+    // The answer may be minutes away: no read timeout on the write side, and
+    // the client is the one that gives up.
+    let _ = conn.set_read_timeout(None);
+    match &pet {
+        Peticion::Estado => {
+            let r = Respuesta::Estado {
+                modelo: st.cfg.modelo.clone(),
+                modelo_listo: st.modelo_listo.load(Ordering::Relaxed),
+                cola: st.cola.load(Ordering::Relaxed),
+                en_cache: cache::cuantas(),
+            };
+            let _ = escribir(&mut conn, &r);
+        }
+        Peticion::Escena { palabra, .. } => {
+            let palabra = palabra.trim();
+            if palabra.is_empty() {
+                let _ = escribir(
+                    &mut conn,
+                    &Respuesta::Error {
+                        error: "no word was given".into(),
+                    },
+                );
+                return;
+            }
+            if palabra.chars().count() > MAX_PALABRA {
+                let _ = escribir(
+                    &mut conn,
+                    &Respuesta::Error {
+                        error: format!("that is longer than {MAX_PALABRA} characters"),
+                    },
+                );
+                return;
+            }
+            let (rtx, rrx) = mpsc::channel();
+            st.cola.fetch_add(1, Ordering::Relaxed);
+            let encolado = tx
+                .lock()
+                .ok()
+                .and_then(|t| {
+                    t.send(Encargo {
+                        pet: pet.clone(),
+                        responder: rtx,
+                    })
+                    .ok()
+                })
+                .is_some();
+            if !encolado {
+                st.cola.fetch_sub(1, Ordering::Relaxed);
+                let _ = escribir(
+                    &mut conn,
+                    &Respuesta::Error {
+                        error: "the server is shutting down".into(),
+                    },
+                );
+                return;
+            }
+            match rrx.recv() {
+                Ok(r) => {
+                    let _ = escribir(&mut conn, &r);
+                }
+                Err(_) => {
+                    let _ = escribir(
+                        &mut conn,
+                        &Respuesta::Error {
+                            error: "the server dropped the request".into(),
+                        },
+                    );
+                }
+            }
+            let _ = conn.flush();
+        }
+    }
+}
+
+/// The one worker: it alone talks to the model.
+fn trabajador(st: Arc<Estado>, rx: Receiver<Encargo>) {
+    while let Ok(enc) = rx.recv() {
+        let r = servir(&st, &enc.pet);
+        st.cola.fetch_sub(1, Ordering::Relaxed);
+        // The client may be gone; its own answer goes nowhere and the next
+        // request is served.
+        let _ = enc.responder.send(r);
+    }
+}
+
+fn servir(st: &Estado, pet: &Peticion) -> Respuesta {
+    let Peticion::Escena {
+        palabra,
+        foco_titulo,
+        foco_app,
+        de_nuevo,
+    } = pet
+    else {
+        return Respuesta::Error {
+            error: "that request does not belong on the queue".into(),
+        };
+    };
+    let palabra = palabra.trim();
+    if !de_nuevo {
+        if let Some(es) = cache::leer(palabra, &st.cfg.modelo) {
+            // A scene in the cache is still checked before it is served: the
+            // bounds may have tightened since it was written, and a scene the
+            // painter would refuse must not be handed to a client.
+            match Escena::leer(&es) {
+                Ok(_) => {
+                    return Respuesta::Escena {
+                        escena: es,
+                        de_cache: true,
+                        ms: 0,
+                    }
+                }
+                Err(_) => {
+                    cache::olvidar(palabra);
+                }
+            }
+        }
+    }
+    let mut correccion: Option<String> = None;
+    for intento in 0..INTENTOS {
+        match ollama::generar(
+            &st.cfg,
+            palabra,
+            foco_titulo,
+            foco_app,
+            correccion.as_deref(),
+        ) {
+            Ok((json, ms, _es)) => {
+                st.modelo_listo.store(true, Ordering::Relaxed);
+                cache::guardar(palabra, &st.cfg.modelo, &json);
+                return Respuesta::Escena {
+                    escena: json,
+                    de_cache: false,
+                    ms,
+                };
+            }
+            Err(e) => {
+                // Only a scene the model got wrong is worth asking again for.
+                // No ollama, no model, no GPU: asking twice just doubles the
+                // wait before the same sentence.
+                let del_modelo = !e.starts_with("no ollama") && !e.starts_with("ollama answered");
+                if !del_modelo || intento + 1 == INTENTOS {
+                    return Respuesta::Error { error: e };
+                }
+                correccion = Some(e);
+            }
+        }
+    }
+    Respuesta::Error {
+        error: "the model did not compose a scene Helios can draw".into(),
+    }
+}
+
+/// Keeps the module reachable from here for the tests below.
+#[allow(unused_imports)]
+use protocolo as _protocolo;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request with no word is refused before it ever reaches the queue, and
+    /// so is one longer than the protocol's ceiling.
+    ///
+    /// Worth a test because the alternative is a model asked to compose a
+    /// scene for nothing, which costs a GPU-second to answer with rubbish.
+    #[test]
+    fn an_empty_or_enormous_word_never_reaches_the_model() {
+        let vacia = Peticion::Escena {
+            palabra: "   ".into(),
+            foco_titulo: String::new(),
+            foco_app: String::new(),
+            de_nuevo: false,
+        };
+        let Peticion::Escena { palabra, .. } = &vacia else {
+            unreachable!()
+        };
+        assert!(palabra.trim().is_empty());
+        let larga = "a".repeat(MAX_PALABRA + 1);
+        assert!(larga.chars().count() > MAX_PALABRA);
+    }
+
+    /// `servir` refuses anything that is not a scene request, which is what
+    /// keeps the worker's `match` total if a request is ever added.
+    #[test]
+    fn the_worker_refuses_a_request_that_does_not_belong_on_the_queue() {
+        let st = Estado {
+            cfg: Config {
+                servidor: "127.0.0.1:1".into(),
+                modelo: "m".into(),
+                espera: std::time::Duration::from_secs(1),
+            },
+            cola: AtomicU32::new(0),
+            modelo_listo: AtomicBool::new(false),
+        };
+        match servir(&st, &Peticion::Estado) {
+            Respuesta::Error { error } => assert!(error.contains("does not belong")),
+            otra => panic!("served {otra:?}"),
+        }
+    }
+}

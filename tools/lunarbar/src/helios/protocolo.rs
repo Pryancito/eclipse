@@ -1,0 +1,143 @@
+//! What the client and the server say to each other.
+//!
+//! Helios is two programs. `heliosd` holds the one thing that is expensive and
+//! must be shared — the connection to the model, the cache of scenes and the
+//! queue in front of a GPU that can only generate one answer at a time. The
+//! `helios` client is a Wayland client: a box to type a word into and a window
+//! per scene. They talk over a Unix socket in `$XDG_RUNTIME_DIR`, one request
+//! per connection.
+//!
+//! Why a socket and not a library call inside one process:
+//!
+//! - **The model must not be loaded per window.** qwen3-coder is gigabytes of
+//!   video memory and seconds of load; a window that pays that on open is a
+//!   window nobody opens twice. The server loads it once, in the background,
+//!   and the desktop never waits for it.
+//! - **A scene must be killable.** One process per window means a scene that
+//!   hangs the compositor's client side is one `kill` away, and the server and
+//!   every other scene live through it.
+//! - **One queue, visibly.** Two windows asking at once on one GPU is a queue
+//!   whatever the shape of the code; having it in a server makes it a queue
+//!   with a length the client can be told about instead of two requests
+//!   quietly fighting over the card.
+//!
+//! The format is one JSON object per line, in each direction. Line-delimited
+//! so a half-written answer is detectable from the client without framing of
+//! its own, and JSON because both ends already link serde for the scene.
+
+use serde::{Deserialize, Serialize};
+
+/// Nobody's word is a novel. Also the ceiling on what a client can make the
+/// server generate from.
+pub const MAX_PALABRA: usize = 200;
+/// A whole answer, including the scene. A scene of 256 elements is around
+/// 40 KB; this leaves room and still bounds what one connection can cost.
+pub const MAX_LINEA: usize = 1 << 20;
+
+/// What the client asks for.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "peticion", rename_all = "lowercase")]
+pub enum Peticion {
+    /// A scene for this word.
+    Escena {
+        /// What was typed. The server does not interpret it; it is the model's
+        /// subject and the cache's key.
+        palabra: String,
+        /// The window that had the focus when the box opened, as context for
+        /// the model: its title and its app id. The desktop supplies this, not
+        /// the person, so it is advisory — a scene is still asked for when it
+        /// is empty.
+        #[serde(default)]
+        foco_titulo: String,
+        #[serde(default)]
+        foco_app: String,
+        /// Skip the cache and generate again. What the client sends when the
+        /// person asks for another try at the same word.
+        #[serde(default)]
+        de_nuevo: bool,
+    },
+    /// Is the server up, and is the model loaded yet?
+    Estado,
+}
+
+/// What the server answers.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "respuesta", rename_all = "lowercase")]
+pub enum Respuesta {
+    /// A scene, as the JSON the client parses into `Escena`.
+    ///
+    /// Sent as a string and not as a nested object on purpose: the client
+    /// stores exactly what the model produced, byte for byte, which is what
+    /// makes a cached scene and a fresh one the same thing.
+    Escena {
+        escena: String,
+        /// Where it came from, which is the difference between an instant
+        /// window and a four-second one, and is worth saying on screen.
+        de_cache: bool,
+        /// How long the model took, in milliseconds. 0 from the cache.
+        ms: u64,
+    },
+    /// The server is there. `modelo_listo` is false while it is still loading.
+    Estado {
+        modelo: String,
+        modelo_listo: bool,
+        /// Requests waiting, this one included.
+        cola: u32,
+        /// Words the cache holds.
+        en_cache: u32,
+    },
+    /// Nothing was drawn, and this is why — in a sentence meant for the
+    /// person, since it is what the box shows.
+    Error { error: String },
+}
+
+/// Where the socket lives: `$XDG_RUNTIME_DIR/helios.sock`, or `/tmp` when
+/// there is no runtime directory (a session started by hand, which is how
+/// Helios gets tried before it is a service).
+pub fn ruta_socket() -> std::path::PathBuf {
+    if let Ok(d) = std::env::var("HELIOS_SOCKET") {
+        return d.into();
+    }
+    let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+    std::path::Path::new(&base).join("helios.sock")
+}
+
+/// Read one line, bounded.
+///
+/// `BufRead::read_line` would grow without limit on a peer that never sends a
+/// newline, which on the server side is a client that can exhaust its memory
+/// by connecting. This stops at [`MAX_LINEA`].
+pub fn leer_linea(r: &mut impl std::io::Read) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        match r.read(&mut b)? {
+            0 => break,
+            _ => {
+                if b[0] == b'\n' {
+                    break;
+                }
+                buf.push(b[0]);
+                if buf.len() > MAX_LINEA {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "line longer than the protocol allows",
+                    ));
+                }
+            }
+        }
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Write one object as a line.
+pub fn escribir<T: Serialize>(w: &mut impl std::io::Write, v: &T) -> std::io::Result<()> {
+    let s = serde_json::to_string(v)?;
+    w.write_all(s.as_bytes())?;
+    w.write_all(b"\n")?;
+    w.flush()
+}
+
+#[cfg(test)]
+#[path = "protocolo_tests.rs"]
+mod tests;
