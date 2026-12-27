@@ -48,8 +48,9 @@
 //! Everything the device files ask of the RM is carried.
 
 use super::{
-    Caller, Card, ExternalMapping, GpuCaching, MapFailure, MmapContext, MmapMemory, NonstallPoll,
-    P2pCaps, Pages, RawMmapContext, SkedRange, UserPages, CALLER_NAME_LEN, GPU_UUID_LEN,
+    BlockMove, Caller, Card, ExternalMapping, GpuCaching, MapFailure, MmapContext, MmapMemory,
+    Moved, NonstallPoll, P2pCaps, Pages, RawMmapContext, SkedRange, UserPages, CALLER_NAME_LEN,
+    GPU_UUID_LEN,
 };
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -130,6 +131,14 @@ pub mod op {
     /// (`u64` each), in order. The answer's `a` is 0. The loan that follows
     /// says how many went ahead ([`super::LOAN_LEN`]).
     pub const LOAN_PAGES: u32 = 145;
+    /// Video memory for a block of managed memory: the [`Caller`], then the
+    /// client, the device (`u32` each) and the length (`u64`); a result, the
+    /// memory's handle.
+    pub const UVM_VIDEO_MEMORY: u32 = 146;
+    /// A block of managed memory moved: the [`Caller`], then the move
+    /// ([`super::MOVE_LEN`] bytes). The answer's `a` is the status, with
+    /// where the block is (`Moved`) in the high half.
+    pub const UVM_MOVE_BLOCK: u32 = 147;
 }
 
 /// The most bytes a message carries: a slot of the link.
@@ -573,6 +582,26 @@ impl Served {
         }
     }
 
+    pub(super) fn uvm_video_memory(
+        &self,
+        caller: &Caller,
+        h_client: u32,
+        h_device: u32,
+        length: u64,
+    ) -> Result<u32, NV_STATUS> {
+        let mut msg = words(&[h_client, h_device]);
+        msg.extend_from_slice(&length.to_le_bytes());
+        self.uvm_result(op::UVM_VIDEO_MEMORY, caller, &msg)
+    }
+
+    /// With no answer nobody knows how far it got: the block is lost.
+    pub(super) fn uvm_move_block(&self, caller: &Caller, m: &BlockMove) -> (Moved, NV_STATUS) {
+        match self.uvm_call(op::UVM_MOVE_BLOCK, 0, Some(caller), &encode_move(m)) {
+            Ok((word, _)) => (Moved::from_raw((word >> 32) as u32), word as NV_STATUS),
+            Err(status) => (Moved::Lost, status),
+        }
+    }
+
     pub(super) fn uvm_p2p_caps(&self, a: u32, b: u32) -> Result<P2pCaps, NV_STATUS> {
         let pair = u64::from(a) << 32 | u64::from(b);
         let (status, back) = self.uvm_call(op::UVM_P2P_CAPS, pair, None, &[])?;
@@ -824,6 +853,44 @@ fn decode_sked(b: &[u8]) -> Option<SkedRange> {
         h_va_space: u32_at(b, 8),
         base: u64_at(b, 16),
         length: u64_at(b, 24),
+    })
+}
+
+/// `BlockMove` on the link: its handles, in the order of its fields, and its
+/// addresses, likewise.
+pub const MOVE_LEN: usize = 6 * 4 + 5 * 8;
+
+fn encode_move(m: &BlockMove) -> Vec<u8> {
+    let mut b = words(&[
+        m.h_client,
+        m.h_device,
+        m.h_va_space,
+        m.h_virtual,
+        m.h_from,
+        m.h_to,
+    ]);
+    for v in [m.virtual_base, m.base, m.length, m.from_offset, m.to_offset] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b
+}
+
+fn decode_move(b: &[u8]) -> Option<BlockMove> {
+    if b.len() != MOVE_LEN {
+        return None;
+    }
+    Some(BlockMove {
+        h_client: u32_at(b, 0),
+        h_device: u32_at(b, 4),
+        h_va_space: u32_at(b, 8),
+        h_virtual: u32_at(b, 12),
+        h_from: u32_at(b, 16),
+        h_to: u32_at(b, 20),
+        virtual_base: u64_at(b, 24),
+        base: u64_at(b, 32),
+        length: u64_at(b, 40),
+        from_offset: u64_at(b, 48),
+        to_offset: u64_at(b, 56),
     })
 }
 
@@ -1106,6 +1173,18 @@ pub trait Rm {
     ) -> Result<(u32, u32), NV_STATUS> {
         Err(NV_ERR_NOT_SUPPORTED)
     }
+    fn uvm_video_memory(
+        &self,
+        _caller: &Caller,
+        _h_client: u32,
+        _h_device: u32,
+        _length: u64,
+    ) -> Result<u32, NV_STATUS> {
+        Err(NV_ERR_NOT_SUPPORTED)
+    }
+    fn uvm_move_block(&self, _caller: &Caller, _m: &BlockMove) -> (Moved, NV_STATUS) {
+        (Moved::Not, NV_ERR_NOT_SUPPORTED)
+    }
     fn uvm_p2p_caps(&self, _a: u32, _b: u32) -> Result<P2pCaps, NV_STATUS> {
         Err(NV_ERR_NOT_SUPPORTED)
     }
@@ -1212,6 +1291,20 @@ impl Rm for ThisRm {
 
     fn uvm_sked_reflected(&self, caller: &Caller, r: &SkedRange) -> Result<(u32, u32), NV_STATUS> {
         super::uvm_sked_reflected(caller, r)
+    }
+
+    fn uvm_video_memory(
+        &self,
+        caller: &Caller,
+        h_client: u32,
+        h_device: u32,
+        length: u64,
+    ) -> Result<u32, NV_STATUS> {
+        super::uvm_video_memory(caller, h_client, h_device, length)
+    }
+
+    fn uvm_move_block(&self, caller: &Caller, m: &BlockMove) -> (Moved, NV_STATUS) {
+        super::uvm_move_block(caller, m)
     }
 
     fn uvm_p2p_caps(&self, a: u32, b: u32) -> Result<P2pCaps, NV_STATUS> {
@@ -1330,6 +1423,8 @@ pub fn answer(rm: &dyn Rm, op: u32, a: u64, data: &[u8], out: &mut Vec<u8>) -> R
         | op::UVM_MAP_EXTERNAL
         | op::UVM_FREE
         | op::UVM_SKED_REFLECTED
+        | op::UVM_VIDEO_MEMORY
+        | op::UVM_MOVE_BLOCK
         | op::UVM_PAGES
         | op::UVM_USER_PAGES => {
             let caller = data
@@ -1375,6 +1470,19 @@ fn answer_uvm(
                 return Err(EINVAL);
             }
             Ok(rm.uvm_free(caller, u32_at(msg, 0), u32_at(msg, 4)) as u64)
+        }
+        op::UVM_VIDEO_MEMORY => {
+            if msg.len() != 16 {
+                return Err(EINVAL);
+            }
+            let (h_client, h_device) = (u32_at(msg, 0), u32_at(msg, 4));
+            let r = rm.uvm_video_memory(caller, h_client, h_device, u64_at(msg, 8));
+            Ok(encode_result(r))
+        }
+        op::UVM_MOVE_BLOCK => {
+            let m = decode_move(msg).ok_or(EINVAL)?;
+            let (moved, status) = rm.uvm_move_block(caller, &m);
+            Ok(u64::from(moved.to_raw()) << 32 | u64::from(status))
         }
         op::UVM_SKED_REFLECTED => {
             let r = decode_sked(msg).ok_or(EINVAL)?;

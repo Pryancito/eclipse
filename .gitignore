@@ -48,5 +48,6 @@ tools/gfx-probe/gfx-probe
 tools/nvctl-probe/nvctl-probe
 tools/cuda-probe/cuda-probe
 tools/cuda-probe/cuda-sm
+tools/cuda-probe/cuda-managed
 tools/abiprobe/abiprobe
 crash-servers-qemu.log

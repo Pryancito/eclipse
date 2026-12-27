@@ -24,7 +24,8 @@ pub mod remote;
 pub use nvidia_rm_sys::frontend::events::{set_event_sink, UnixEvent, NV_ERR_INVALID_EVENT};
 pub use nvidia_rm_sys::frontend::user_pages::UserPages;
 pub use nvidia_rm_sys::frontend::uvm::{
-    ExternalMapping, GpuCaching, MapFailure, P2pCaps, Pages, SkedRange, NV_ERR_INVALID_CLIENT,
+    BlockMove, ExternalMapping, GpuCaching, MapFailure, Moved, P2pCaps, Pages, SkedRange,
+    NV_ERR_INVALID_CLIENT,
 };
 pub use nvidia_rm_sys::frontend::{
     caching, copy_version, layout_mismatch, rm_version, set_user_copy, set_user_range_validator,
@@ -313,6 +314,41 @@ pub fn uvm_sked_reflected(caller: &Caller, r: &SkedRange) -> Result<(u32, u32), 
         return Err(NV_ERR_NOT_READY);
     }
     nvidia_rm_sys::frontend::uvm::sked_reflected(caller, r)
+}
+
+/// `nvidia_rm_sys::frontend::uvm::video_memory`, refused with
+/// `NV_ERR_NOT_READY` while there is no RM core to allocate it.
+pub fn uvm_video_memory(
+    caller: &Caller,
+    h_client: u32,
+    h_device: u32,
+    length: u64,
+) -> Result<u32, NV_STATUS> {
+    if let Some(served) = remote::served() {
+        if !served.rm_up() {
+            return Err(NV_ERR_NOT_READY);
+        }
+        return served.uvm_video_memory(caller, h_client, h_device, length);
+    }
+    if !rm_up() {
+        return Err(NV_ERR_NOT_READY);
+    }
+    nvidia_rm_sys::frontend::uvm::video_memory(caller, h_client, h_device, length)
+}
+
+/// `nvidia_rm_sys::frontend::uvm::move_block`: nothing moves, with
+/// `NV_ERR_NOT_READY`, while there is no RM core.
+pub fn uvm_move_block(caller: &Caller, m: &BlockMove) -> (Moved, NV_STATUS) {
+    if let Some(served) = remote::served() {
+        if !served.rm_up() {
+            return (Moved::Not, NV_ERR_NOT_READY);
+        }
+        return served.uvm_move_block(caller, m);
+    }
+    if !rm_up() {
+        return (Moved::Not, NV_ERR_NOT_READY);
+    }
+    nvidia_rm_sys::frontend::uvm::move_block(caller, m)
 }
 
 /// `nvidia_rm_sys::frontend::uvm::free`. With no RM core nothing was ever

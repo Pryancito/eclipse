@@ -90,6 +90,10 @@
 #include "gpu/mem_mgr/rm_page_size.h"
 #include "gpu/mem_mgr/vaspace_api.h"
 #include "mem_mgr/gpu_vaspace.h"   /* OBJGVASPACE: the ranges a failed map reports */
+#include "gpu/mem_mgr/ce_utils.h"  /* ceutilsMemcopy: a block of managed memory moved */
+#include "gpu/fifo/kernel_channel.h" /* kchannelGetIter: the channels of a VA space */
+#include "ctrl/ctrl2080/ctrl2080fifo.h" /* NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS */
+#include "ctrl/ctrl0050.h"         /* NV0050_CTRL_MEMCOPY_FLAGS_ASYNC */
 #include "class/cl0040.h"      /* NV01_MEMORY_LOCAL_USER */
 #include "class/cl003e.h"      /* NV01_MEMORY_SYSTEM */
 #include "class/cl0071.h"      /* NV01_MEMORY_SYSTEM_OS_DESCRIPTOR */
@@ -2536,6 +2540,482 @@ NV_STATUS eclipse_rm_frontend_uvm_sked(
     {
         *phMemory = hMemory;
         *phVirtual = hVirtual;
+    }
+    return status;
+}
+
+/*
+ * `length` bytes of video memory of `hClient` under `hDevice`, for a block of
+ * managed memory to move to (eclipse_rm_frontend_uvm_move): contiguous, in
+ * 64 KiB pages, which is what a 64 KiB aligned block of a managed range's
+ * virtual allocation can map. Its handle goes to `phMemory`. What it holds is
+ * whatever was there: the move writes all of it before it maps it.
+ */
+NV_STATUS eclipse_rm_frontend_uvm_vidmem(
+    void     *pOsInfo,
+    NvU32     bAdmin,
+    NvHandle  hClient,
+    NvHandle  hDevice,
+    NvU64     length,
+    NvHandle *phMemory)
+{
+    THREAD_STATE_NODE threadState;
+    API_SECURITY_INFO secInfo;
+    NV_MEMORY_ALLOCATION_PARAMS allocParams;
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL);
+    NvHandle hMemory = NV01_NULL_OBJECT;
+    NV_STATUS status;
+
+    if ((pOsInfo == NULL) || (phMemory == NULL) || (length == 0) ||
+        !NV_IS_ALIGNED64(length, RM_PAGE_SIZE_64K))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    secInfo = _eclipse_rm_frontend_uvm_sec_info(pOsInfo, bAdmin);
+
+    portMemSet(&allocParams, 0, sizeof(allocParams));
+    allocParams.owner = hClient;
+    allocParams.type = NVOS32_TYPE_IMAGE;
+    allocParams.attr = DRF_DEF(OS32, _ATTR, _LOCATION, _VIDMEM) |
+                       DRF_DEF(OS32, _ATTR, _COHERENCY, _UNCACHED) |
+                       DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS) |
+                       DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
+    allocParams.size = length;
+
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    status = gpumgrThreadEnableExpandedGpuVisibility();
+    if (status == NV_OK)
+    {
+        status = pRmApi->AllocWithSecInfo(pRmApi, hClient, hDevice, &hMemory,
+                                          NV01_MEMORY_LOCAL_USER,
+                                          NV_PTR_TO_NvP64(&allocParams),
+                                          sizeof(allocParams),
+                                          RMAPI_ALLOC_FLAGS_NONE, NvP64_NULL,
+                                          &secInfo);
+        gpumgrThreadDisableExpandedGpuVisibility();
+    }
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+
+    if (status == NV_OK)
+    {
+        *phMemory = hMemory;
+    }
+    return status;
+}
+
+/*
+ * Moving a block of managed memory between system and video memory.
+ *
+ * nvidia-uvm.ko moves a page by making the GPU fault on it: it unmaps the
+ * page, copies it, maps the copy, and replays what faulted meanwhile. The
+ * GPU's replayable faults are not serviced here, and an access to an unmapped
+ * page would end the channel, so nothing may run on the VA space while one of
+ * its blocks is between two places. The move stops the VA space's channels
+ * the way nvGpuOpsDisableVaSpaceChannels does (nv_gpu_ops.c, for a VA space
+ * whose faults cannot be serviced either), copies the block with the RM's own
+ * copy engine channel, which is no channel of the client's, rewrites the
+ * PTEs, and lets the channels go on where they were.
+ */
+
+/* What eclipse_rm_frontend_uvm_move answers in `pOutcome`; a mirror of
+ * `Moved` (frontend/uvm.rs). */
+#define ECLIPSE_UVM_MOVED_NOTHING 0 /* the block is where it was, both memories are free of it */
+#define ECLIPSE_UVM_MOVED         1 /* the block is in the destination */
+#define ECLIPSE_UVM_MOVE_BUSY     2 /* where it was; the copy engine may still write the destination */
+#define ECLIPSE_UVM_MOVE_LOST     3 /* the block is mapped nowhere */
+
+/* eclipse_rm_init.c: waits for a copy, with no RM lock held. */
+extern NV_STATUS eclipse_rm_ce_wait(NvU32 gpuInstance, NvU64 submittedWorkId);
+
+/* One control of `pParams` on GSP-RM, by its handles in the RM's own client. */
+static NV_STATUS _eclipse_uvm_disable_channels(
+    OBJGPU *pGpu,
+    NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS *pParams)
+{
+    RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
+
+    return pRmApi->Control(pRmApi, pGpu->hInternalClient, pGpu->hInternalSubdevice,
+                           NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS,
+                           pParams, sizeof(*pParams));
+}
+
+/*
+ * Every channel of `hClient` on `hVaSpace` stopped and preempted, or let run
+ * again, under the API lock and the GPU's. The control takes 64 at a time. A
+ * stop that fails lets go again of the ones it had stopped.
+ */
+static NV_STATUS _eclipse_uvm_run_channels_locked(
+    RsClient *pClient,
+    Device   *pDevice,
+    OBJGPU   *pGpu,
+    NvHandle  hVaSpace,
+    NvBool    bRun)
+{
+    NV2080_CTRL_FIFO_DISABLE_CHANNELS_PARAMS *pParams;
+    OBJVASPACE *pVAS = NULL;
+    RS_ORDERED_ITERATOR it;
+    NvBool bMore;
+    NV_STATUS status;
+
+    status = vaspaceGetByHandleOrDeviceDefault(pClient, RES_GET_HANDLE(pDevice),
+                                               hVaSpace, &pVAS);
+    if ((status != NV_OK) || (pVAS == NULL))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    pParams = portMemAllocNonPaged(sizeof(*pParams));
+    if (pParams == NULL)
+    {
+        return NV_ERR_NO_MEMORY;
+    }
+    portMemSet(pParams, 0, sizeof(*pParams));
+    pParams->bDisable = !bRun;
+
+    it = kchannelGetIter(pClient, RES_GET_REF(pDevice));
+    do
+    {
+        bMore = clientRefOrderedIterNext(pClient, &it);
+        if (bMore)
+        {
+            KernelChannel *pKernelChannel =
+                dynamicCast(it.pResourceRef->pResource, KernelChannel);
+
+            if ((pKernelChannel != NULL) && (pKernelChannel->pVAS == pVAS))
+            {
+                pParams->hClientList[pParams->numChannels] = RES_GET_CLIENT_HANDLE(pKernelChannel);
+                pParams->hChannelList[pParams->numChannels] = RES_GET_HANDLE(pKernelChannel);
+                pParams->numChannels++;
+            }
+        }
+        if ((pParams->numChannels == NV2080_CTRL_FIFO_DISABLE_CHANNELS_MAX_ENTRIES) ||
+            (!bMore && (pParams->numChannels != 0)))
+        {
+            NV_STATUS one = _eclipse_uvm_disable_channels(pGpu, pParams);
+
+            if (status == NV_OK)
+            {
+                status = one;
+            }
+            pParams->numChannels = 0;
+            /* What can be let run is, whatever else fails. */
+            if ((one != NV_OK) && !bRun)
+            {
+                break;
+            }
+        }
+    } while (bMore);
+
+    portMemFree(pParams);
+    if ((status != NV_OK) && !bRun)
+    {
+        _eclipse_uvm_run_channels_locked(pClient, pDevice, pGpu, hVaSpace, NV_TRUE);
+    }
+    return status;
+}
+
+/* The memory `hMemory` of `pClient`, NULL when it is not one. */
+static MEMORY_DESCRIPTOR *_eclipse_uvm_memdesc(RsClient *pClient, NvHandle hMemory)
+{
+    RsResourceRef *pResourceRef;
+    Memory *pMemory;
+
+    if (clientGetResourceRef(pClient, hMemory, &pResourceRef) != NV_OK)
+    {
+        return NULL;
+    }
+    pMemory = dynamicCast(pResourceRef->pResource, Memory);
+    return (pMemory != NULL) ? pMemory->pMemDesc : NULL;
+}
+
+/* What of a move is done under the API lock and the GPU's. */
+typedef enum
+{
+    ECLIPSE_UVM_STOP_AND_COPY, /* the channels stopped, and the copy submitted */
+    ECLIPSE_UVM_LET_RUN,       /* the channels let run */
+} ECLIPSE_UVM_LOCKED_STEP;
+
+typedef struct
+{
+    void    *pOsInfo;
+    NvHandle hClient;
+    NvHandle hDevice;
+    NvHandle hVaSpace;
+    NvHandle hFrom;
+    NvU64    fromOffset;
+    NvHandle hTo;
+    NvU64    toOffset;
+    NvU64    length;
+    NvU32    gpuInstance; /* out */
+    NvU64    workId;      /* out: the copy, for eclipse_rm_ce_wait */
+    NvBool   bStopped;    /* out: the channels are stopped */
+    NvBool   bSubmitted;  /* out: the copy engine may be writing `hTo` */
+} ECLIPSE_UVM_MOVE;
+
+static NV_STATUS _eclipse_uvm_move_step_locked(
+    ECLIPSE_UVM_MOVE       *pMove,
+    RsClient               *pClient,
+    Device                 *pDevice,
+    OBJGPU                 *pGpu,
+    ECLIPSE_UVM_LOCKED_STEP step)
+{
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    CEUTILS_MEMCOPY_PARAMS copy;
+    NV_STATUS status;
+
+    if (step == ECLIPSE_UVM_LET_RUN)
+    {
+        return _eclipse_uvm_run_channels_locked(pClient, pDevice, pGpu,
+                                                pMove->hVaSpace, NV_TRUE);
+    }
+
+    /* Everything the copy needs, before anything is stopped. */
+    portMemSet(&copy, 0, sizeof(copy));
+    copy.pSrcMemDesc = _eclipse_uvm_memdesc(pClient, pMove->hFrom);
+    copy.pDstMemDesc = _eclipse_uvm_memdesc(pClient, pMove->hTo);
+    copy.srcOffset = pMove->fromOffset;
+    copy.dstOffset = pMove->toOffset;
+    copy.length = pMove->length;
+    copy.flags = NV0050_CTRL_MEMCOPY_FLAGS_ASYNC;
+    if ((copy.pSrcMemDesc == NULL) || (copy.pDstMemDesc == NULL))
+    {
+        return NV_ERR_INVALID_OBJECT_HANDLE;
+    }
+    if ((pMemoryManager == NULL) || (pMemoryManager->pCeUtils == NULL))
+    {
+        return NV_ERR_NOT_SUPPORTED;
+    }
+
+    status = _eclipse_uvm_run_channels_locked(pClient, pDevice, pGpu,
+                                              pMove->hVaSpace, NV_FALSE);
+    if (status != NV_OK)
+    {
+        return status;
+    }
+    pMove->bStopped = NV_TRUE;
+
+    /* A copy whose submission fails may be submitted in part. */
+    pMove->bSubmitted = NV_TRUE;
+    status = ceutilsMemcopy(pMemoryManager->pCeUtils, &copy);
+    pMove->workId = copy.submittedWorkId;
+    return status;
+}
+
+/* `step` of `pMove` under the locks it needs. */
+static NV_STATUS _eclipse_uvm_move_step(ECLIPSE_UVM_MOVE *pMove, ECLIPSE_UVM_LOCKED_STEP step)
+{
+    THREAD_STATE_NODE threadState;
+    CLIENT_ENTRY *pClientEntry;
+    RmClient *pRmClient;
+    NV_STATUS status;
+
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    status = gpumgrThreadEnableExpandedGpuVisibility();
+    if (status == NV_OK)
+    {
+        status = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI);
+        if (status == NV_OK)
+        {
+            status = serverutilAcquireClient(pMove->hClient, LOCK_ACCESS_READ,
+                                             &pClientEntry, &pRmClient);
+            if (status == NV_OK)
+            {
+                RsClient *pClient = staticCast(pRmClient, RsClient);
+                Device *pDevice = NULL;
+
+                /* Only a client made through the caller's own open. */
+                status = (pRmClient->pOSInfo == pMove->pOsInfo)
+                             ? deviceGetByHandle(pClient, pMove->hDevice, &pDevice)
+                             : NV_ERR_INVALID_CLIENT;
+                if (status == NV_OK)
+                {
+                    OBJGPU *pGpu = GPU_RES_GET_GPU(pDevice);
+                    GPU_MASK gpusLockedMask = 0;
+
+                    pMove->gpuInstance = pGpu->gpuInstance;
+                    GPU_RES_SET_THREAD_BC_STATE(pDevice);
+                    status = rmGpuGroupLockAcquire(pGpu->gpuInstance,
+                                                   GPU_LOCK_GRP_SUBDEVICE,
+                                                   GPUS_LOCK_FLAGS_NONE,
+                                                   RM_LOCK_MODULES_OSAPI,
+                                                   &gpusLockedMask);
+                    if (status == NV_OK)
+                    {
+                        status = _eclipse_uvm_move_step_locked(pMove, pClient, pDevice,
+                                                               pGpu, step);
+                        rmGpuGroupLockRelease(gpusLockedMask, GPUS_LOCK_FLAGS_NONE);
+                    }
+                }
+                serverutilReleaseClient(LOCK_ACCESS_READ, pClientEntry);
+            }
+            rmapiLockRelease();
+        }
+        gpumgrThreadDisableExpandedGpuVisibility();
+    }
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    return status;
+}
+
+/*
+ * The PTEs of `[base, base + length)`, a part of the virtual allocation
+ * `hVirtual` whose first byte is `virtualBase`: taken from what is mapped
+ * there and given to `hTo`. `*pOutcome` says which of the two is mapped.
+ */
+static NV_STATUS _eclipse_uvm_remap(
+    ECLIPSE_UVM_MOVE  *pMove,
+    API_SECURITY_INFO *pSecInfo,
+    NvHandle           hVirtual,
+    NvU64              virtualBase,
+    NvU64              base,
+    NvU32             *pOutcome)
+{
+    THREAD_STATE_NODE threadState;
+    RM_API *pRmApi = rmapiGetInterface(RMAPI_EXTERNAL);
+    NVOS47_PARAMETERS unmap;
+    NV_STATUS status;
+    NvBool bUnmapped;
+    NvU32 attempt;
+
+    portMemSet(&unmap, 0, sizeof(unmap));
+    unmap.hClient = pMove->hClient;
+    unmap.hDevice = pMove->hDevice;
+    unmap.hDma = hVirtual;
+    unmap.hMemory = NV01_NULL_OBJECT;
+    unmap.flags = DRF_DEF(OS47, _FLAGS, _DEFER_TLB_INVALIDATION, _FALSE);
+    unmap.dmaOffset = base;
+    unmap.size = pMove->length;
+
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    status = gpumgrThreadEnableExpandedGpuVisibility();
+    if (status != NV_OK)
+    {
+        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+        return status;
+    }
+
+    /*
+     * An unmap that fails is one the RM refused before it wrote a PTE: the
+     * source is still mapped. Otherwise the destination is mapped, or the
+     * source again if it cannot be.
+     */
+    status = pRmApi->UnmapWithSecInfo(pRmApi, &unmap, pSecInfo);
+    bUnmapped = (status == NV_OK);
+    for (attempt = 0; bUnmapped && (attempt < 2); attempt++)
+    {
+        NVOS46_PARAMETERS map;
+        NV_STATUS mapStatus;
+
+        portMemSet(&map, 0, sizeof(map));
+        map.hClient = pMove->hClient;
+        map.hDevice = pMove->hDevice;
+        map.hDma = hVirtual;
+        map.hMemory = (attempt == 0) ? pMove->hTo : pMove->hFrom;
+        map.offset = (attempt == 0) ? pMove->toOffset : pMove->fromOffset;
+        map.length = pMove->length;
+        /* As eclipse_rm_frontend_uvm_map maps a managed range. */
+        map.flags = DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE) |
+                    DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE) |
+                    DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _DEFAULT);
+        /* Relative to the virtual allocation (dmaAllocMap). */
+        map.dmaOffset = base - virtualBase;
+        mapStatus = pRmApi->MapWithSecInfo(pRmApi, &map, pSecInfo);
+        if (mapStatus == NV_OK)
+        {
+            *pOutcome = (attempt == 0) ? ECLIPSE_UVM_MOVED : ECLIPSE_UVM_MOVED_NOTHING;
+            break;
+        }
+        if (status == NV_OK)
+        {
+            status = mapStatus;
+        }
+        *pOutcome = ECLIPSE_UVM_MOVE_LOST;
+    }
+    gpumgrThreadDisableExpandedGpuVisibility();
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    return status;
+}
+
+/*
+ * The bytes of `[base, base + length)`, a 64 KiB aligned part of a managed
+ * range mapped by eclipse_rm_frontend_uvm_map in `hVirtual` (whose first byte
+ * is `virtualBase`), moved from `hFrom` at `fromOffset`, which is what is
+ * mapped there, to `hTo` at `toOffset`, which is mapped there from then on.
+ * All of them are of `hClient` under `hDevice`; `hVaSpace` is the GPU VA
+ * space, whose channels stand still meanwhile. `*pOutcome` says where the
+ * bytes are, whatever the status.
+ */
+NV_STATUS eclipse_rm_frontend_uvm_move(
+    void     *pOsInfo,
+    NvU32     bAdmin,
+    NvHandle  hClient,
+    NvHandle  hDevice,
+    NvHandle  hVaSpace,
+    NvHandle  hVirtual,
+    NvU64     virtualBase,
+    NvU64     base,
+    NvU64     length,
+    NvHandle  hFrom,
+    NvU64     fromOffset,
+    NvHandle  hTo,
+    NvU64     toOffset,
+    NvU32    *pOutcome)
+{
+    API_SECURITY_INFO secInfo;
+    ECLIPSE_UVM_MOVE move;
+    NV_STATUS status;
+    NV_STATUS runStatus;
+
+    if (pOutcome == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    *pOutcome = ECLIPSE_UVM_MOVED_NOTHING;
+    if ((pOsInfo == NULL) || (length == 0) || (base < virtualBase) ||
+        !NV_IS_ALIGNED64(base, RM_PAGE_SIZE_64K) ||
+        !NV_IS_ALIGNED64(length, RM_PAGE_SIZE_64K))
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+
+    secInfo = _eclipse_rm_frontend_uvm_sec_info(pOsInfo, bAdmin);
+    portMemSet(&move, 0, sizeof(move));
+    move.pOsInfo = pOsInfo;
+    move.hClient = hClient;
+    move.hDevice = hDevice;
+    move.hVaSpace = hVaSpace;
+    move.hFrom = hFrom;
+    move.fromOffset = fromOffset;
+    move.hTo = hTo;
+    move.toOffset = toOffset;
+    move.length = length;
+
+    status = _eclipse_uvm_move_step(&move, ECLIPSE_UVM_STOP_AND_COPY);
+    if (status == NV_OK)
+    {
+        /* With no RM lock held, as it asks. */
+        status = eclipse_rm_ce_wait(move.gpuInstance, move.workId);
+    }
+    if (status == NV_OK)
+    {
+        status = _eclipse_uvm_remap(&move, &secInfo, hVirtual, virtualBase, base, pOutcome);
+    }
+    else if (move.bSubmitted)
+    {
+        *pOutcome = ECLIPSE_UVM_MOVE_BUSY;
+    }
+
+    if (move.bStopped)
+    {
+        runStatus = _eclipse_uvm_move_step(&move, ECLIPSE_UVM_LET_RUN);
+        if (runStatus != NV_OK)
+        {
+            nv_printf(0, "[eclipse-rm-trace] uvm_move: channels not let run again -> 0x%x\n",
+                      runStatus);
+            if (status == NV_OK)
+            {
+                status = runStatus;
+            }
+        }
     }
     return status;
 }

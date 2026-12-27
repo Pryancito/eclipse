@@ -532,6 +532,7 @@ pub(super) fn remove(root: &Path, why: &str) {
     };
     let probe = fs::remove_file(root.join(super::cuda_probe::PATH)).is_ok() as usize
         + fs::remove_file(root.join(super::cuda_probe::SM_PATH)).is_ok() as usize
+        + fs::remove_file(root.join(super::cuda_probe::MANAGED_PATH)).is_ok() as usize
         + fs::remove_file(root.join(super::cuda_probe::STATUS_PATH)).is_ok() as usize
         + fs::remove_file(root.join(super::cuda_probe::INSTALL_OLLAMA_PATH)).is_ok() as usize
         + fs::remove_file(root.join(super::cuda_probe::ECLIPSE_OLLAMA_PATH)).is_ok() as usize;

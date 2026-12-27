@@ -27,6 +27,9 @@ pub(super) const ECLIPSE_OLLAMA_PATH: &str = "usr/bin/eclipse-ollama";
 /// runs it before `ollama serve`.
 pub(super) const SM_PATH: &str = "usr/bin/cuda-sm";
 
+/// Checks that managed memory goes to video memory and comes back whole.
+pub(super) const MANAGED_PATH: &str = "usr/bin/cuda-managed";
+
 /// Builds the probe and puts it in `rootfs`. Best-effort, like the rest of
 /// NVIDIA's userspace: a build machine that cannot make an x86_64 glibc
 /// program leaves the image without it.
@@ -46,6 +49,7 @@ pub(super) fn install(rootfs: &Path) {
     }
     install_program(rootfs, "cuda-probe", PATH);
     install_program(rootfs, "cuda-sm", SM_PATH);
+    install_program(rootfs, "cuda-managed", MANAGED_PATH);
 }
 
 /// Builds `tools/cuda-probe/<name>.c` and puts it in `rootfs` at `dest`.

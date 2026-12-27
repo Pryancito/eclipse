@@ -1,7 +1,8 @@
 use super::super::{
     alloc_os_event, cards, free_os_event, map_unrecorded, release, rm_escape, rm_escape_lending,
-    rm_map_memory, rm_up, service_nonstall, uvm_free, uvm_map_external, uvm_p2p_caps, uvm_pages,
-    uvm_sked_reflected, uvm_user_pages, uvm_va_space_device,
+    rm_map_memory, rm_up, service_nonstall, uvm_free, uvm_map_external, uvm_move_block,
+    uvm_p2p_caps, uvm_pages, uvm_sked_reflected, uvm_user_pages, uvm_va_space_device,
+    uvm_video_memory,
 };
 use super::*;
 use alloc::vec;
@@ -116,6 +117,7 @@ struct Mirror {
     mapped: lock::Mutex<Option<ExternalMapping>>,
     uvm_freed: lock::Mutex<Option<(u32, u32)>>,
     held: lock::Mutex<Option<(u64, u64, Arc<dyn core::any::Any + Send + Sync>)>>,
+    uvm_moved: lock::Mutex<Option<BlockMove>>,
     uvm_lent: lock::Mutex<Option<(usize, Vec<u64>, u32, bool)>>,
     /// How many times it was asked to enable HDMI audio.
     kicked: AtomicUsize,
@@ -222,6 +224,24 @@ impl Rm for Mirror {
 
     fn uvm_sked_reflected(&self, _caller: &Caller, r: &SkedRange) -> Result<(u32, u32), NV_STATUS> {
         Ok((r.h_client + 1, r.h_device + 1))
+    }
+
+    fn uvm_video_memory(
+        &self,
+        _caller: &Caller,
+        h_client: u32,
+        h_device: u32,
+        length: u64,
+    ) -> Result<u32, NV_STATUS> {
+        if length == 0 {
+            return Err(NV_ERR_INVALID_STATE);
+        }
+        Ok(h_client + h_device + (length >> 32) as u32)
+    }
+
+    fn uvm_move_block(&self, _caller: &Caller, m: &BlockMove) -> (Moved, NV_STATUS) {
+        *self.uvm_moved.lock() = Some(*m);
+        (Moved::from_raw(m.h_to), m.h_from)
     }
 
     fn uvm_p2p_caps(&self, a: u32, b: u32) -> Result<P2pCaps, NV_STATUS> {
@@ -802,6 +822,31 @@ fn uvm_reaches_a_served_rm() {
         })
     );
     assert_eq!(uvm_p2p_caps(1, 1), Err(0x44));
+
+    // A block of managed memory: its video memory, and every field of its
+    // move, with where it ended and the status told apart.
+    assert_eq!(uvm_video_memory(&c, 1, 2, 5 << 32), Ok(8));
+    assert_eq!(uvm_video_memory(&c, 1, 2, 0), Err(NV_ERR_INVALID_STATE));
+    for (raw, moved) in [Moved::Not, Moved::Done, Moved::Busy, Moved::Lost]
+        .iter()
+        .enumerate()
+    {
+        let m = BlockMove {
+            h_client: 1,
+            h_device: 2,
+            h_va_space: 3,
+            h_virtual: 4,
+            virtual_base: 0x7f00_0000_0000,
+            base: 0x7f00_0020_0000,
+            length: 0x20_0000,
+            h_from: 5,
+            from_offset: 0x20_0000,
+            h_to: raw as u32,
+            to_offset: 0x1_0000,
+        };
+        assert_eq!(uvm_move_block(&c, &m), (*moved, 5));
+        assert_eq!(*direct.0.uvm_moved.lock(), Some(m));
+    }
 
     // A managed range's pages: lent, and back when the RM lets them go.
     let before = given();

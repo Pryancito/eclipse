@@ -1530,6 +1530,7 @@ fn rm_user_copy(to_user: bool, user: usize, ours: *mut u8, len: usize) -> bool {
     if !kernel_hal::user::user_range_ok(user, len) {
         return false;
     }
+    let _copying = super::nvidia_uvm::RmCopy::begin();
     // SAFETY: `ours` is the RM's own buffer of `len` bytes (the RM's
     // `os_memcpy_*_user` contract), and never the user range.
     unsafe {

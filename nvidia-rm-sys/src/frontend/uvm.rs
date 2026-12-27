@@ -18,6 +18,9 @@
 //!
 //! A SKED reflected range is video memory of the user's client mapped with
 //! the kind of a message to SKED ([`sked_reflected`]).
+//!
+//! A block of managed memory goes to video memory and back with
+//! [`move_block`].
 use super::{CallScope, Caller};
 use crate::types::*;
 use alloc::boxed::Box;
@@ -88,6 +91,30 @@ extern "C" {
         length: NvU64,
         h_memory: *mut NvU32,
         h_virtual: *mut NvU32,
+    ) -> NV_STATUS;
+    fn eclipse_rm_frontend_uvm_vidmem(
+        os_info: *mut c_void,
+        admin: NvU32,
+        h_client: NvU32,
+        h_device: NvU32,
+        length: NvU64,
+        h_memory: *mut NvU32,
+    ) -> NV_STATUS;
+    fn eclipse_rm_frontend_uvm_move(
+        os_info: *mut c_void,
+        admin: NvU32,
+        h_client: NvU32,
+        h_device: NvU32,
+        h_va_space: NvU32,
+        h_virtual: NvU32,
+        virtual_base: NvU64,
+        base: NvU64,
+        length: NvU64,
+        h_from: NvU32,
+        from_offset: NvU64,
+        h_to: NvU32,
+        to_offset: NvU64,
+        outcome: *mut NvU32,
     ) -> NV_STATUS;
     fn eclipse_rm_frontend_uvm_p2p_caps(
         gpu_instance_a: NvU32,
@@ -182,6 +209,37 @@ unsafe fn eclipse_rm_frontend_uvm_sked(
     NV_ERR_INVALID_CLIENT
 }
 
+#[cfg(not(nvrm_real))]
+unsafe fn eclipse_rm_frontend_uvm_vidmem(
+    _os_info: *mut c_void,
+    _admin: NvU32,
+    _h_client: NvU32,
+    _h_device: NvU32,
+    _length: NvU64,
+    _h_memory: *mut NvU32,
+) -> NV_STATUS {
+    NV_ERR_INVALID_CLIENT
+}
+#[cfg(not(nvrm_real))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eclipse_rm_frontend_uvm_move(
+    _os_info: *mut c_void,
+    _admin: NvU32,
+    _h_client: NvU32,
+    _h_device: NvU32,
+    _h_va_space: NvU32,
+    _h_virtual: NvU32,
+    _virtual_base: NvU64,
+    _base: NvU64,
+    _length: NvU64,
+    _h_from: NvU32,
+    _from_offset: NvU64,
+    _h_to: NvU32,
+    _to_offset: NvU64,
+    _outcome: *mut NvU32,
+) -> NV_STATUS {
+    NV_ERR_INVALID_CLIENT
+}
 #[cfg(not(nvrm_real))]
 unsafe fn eclipse_rm_frontend_uvm_p2p_caps(
     _gpu_instance_a: NvU32,
@@ -454,6 +512,127 @@ pub fn sked_reflected(caller: &Caller, r: &SkedRange) -> Result<(u32, u32), NV_S
     } else {
         Err(status)
     }
+}
+
+/// `length` bytes of video memory of `h_client` under `h_device`, contiguous
+/// and in 64 KiB pages, which `length` must be whole: what a block of managed
+/// memory moves to ([`move_block`]). Its handle, which [`free`] frees. It
+/// holds whatever was there.
+pub fn video_memory(
+    caller: &Caller,
+    h_client: u32,
+    h_device: u32,
+    length: u64,
+) -> Result<u32, NV_STATUS> {
+    if caller.os_info == 0 {
+        return Err(NV_ERR_INVALID_ARGUMENT);
+    }
+    let mut h_memory = 0;
+    let _scope = CallScope::enter(caller);
+    let status = unsafe {
+        eclipse_rm_frontend_uvm_vidmem(
+            caller.os_info as *mut c_void,
+            caller.admin as NvU32,
+            h_client,
+            h_device,
+            length,
+            &mut h_memory,
+        )
+    };
+    if status == NV_OK {
+        Ok(h_memory)
+    } else {
+        Err(status)
+    }
+}
+
+/// A block of managed memory to move from one memory to another, both of
+/// `h_client` under `h_device`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockMove {
+    pub h_client: u32,
+    pub h_device: u32,
+    /// The GPU VA space, whose channels stand still meanwhile.
+    pub h_va_space: u32,
+    /// What [`map_external`] gave for the range the block is in, and the
+    /// range's first byte.
+    pub h_virtual: u32,
+    pub virtual_base: u64,
+    /// The block: 64 KiB aligned, and whole 64 KiB pages.
+    pub base: u64,
+    pub length: u64,
+    /// The memory mapped there now, and where in it the block starts.
+    pub h_from: u32,
+    pub from_offset: u64,
+    /// The memory to map there, and where in it the block goes.
+    pub h_to: u32,
+    pub to_offset: u64,
+}
+
+/// Where a block is after [`move_block`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// Where it was; the destination is nobody's to write.
+    Not,
+    /// In the destination, which the GPU maps.
+    Done,
+    /// Where it was, and the copy engine may still be writing the
+    /// destination, which must not be freed.
+    Busy,
+    /// Mapped nowhere: the GPU faults on it.
+    Lost,
+}
+
+impl Moved {
+    /// `ECLIPSE_UVM_MOVE*` (eclipse_rm_frontend.c).
+    pub fn from_raw(raw: u32) -> Moved {
+        match raw {
+            0 => Moved::Not,
+            1 => Moved::Done,
+            2 => Moved::Busy,
+            _ => Moved::Lost,
+        }
+    }
+
+    pub fn to_raw(self) -> u32 {
+        match self {
+            Moved::Not => 0,
+            Moved::Done => 1,
+            Moved::Busy => 2,
+            Moved::Lost => 3,
+        }
+    }
+}
+
+/// Move a block of managed memory on its GPU: its VA space's channels
+/// stopped, the bytes copied, the PTEs rewritten, the channels let go on.
+/// Where the block is, and the RM's status, which may say something failed
+/// even when the block moved (the channels were not let go on).
+pub fn move_block(caller: &Caller, m: &BlockMove) -> (Moved, NV_STATUS) {
+    if caller.os_info == 0 {
+        return (Moved::Not, NV_ERR_INVALID_ARGUMENT);
+    }
+    let mut outcome = 0;
+    let _scope = CallScope::enter(caller);
+    let status = unsafe {
+        eclipse_rm_frontend_uvm_move(
+            caller.os_info as *mut c_void,
+            caller.admin as NvU32,
+            m.h_client,
+            m.h_device,
+            m.h_va_space,
+            m.h_virtual,
+            m.virtual_base,
+            m.base,
+            m.length,
+            m.h_from,
+            m.from_offset,
+            m.h_to,
+            m.to_offset,
+            &mut outcome,
+        )
+    };
+    (Moved::from_raw(outcome), status)
 }
 
 /// Pages of the kernel's: `size` bytes from physical `phys`, one contiguous
