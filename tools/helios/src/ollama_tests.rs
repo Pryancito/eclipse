@@ -235,3 +235,18 @@ fn the_prompt_says_where_the_y_of_a_text_is() {
     // which reads as an order to bind something, anything.
     assert!(p.contains("needs no measurement"), "{p}");
 }
+
+#[test]
+fn the_prompt_says_what_each_measurement_is_in() {
+    let p = instruccion("x", "", "");
+    // The one that caught it: «mem» is a percentage, and the model labelled
+    // it «MB» because nothing said otherwise (27-dic, his machine).
+    assert!(p.contains("NOT megabytes"), "{p}");
+    for s in crate::escena::Serie::ALL {
+        assert!(
+            p.contains(s.unidad()),
+            "«{}» has no unit in the prompt",
+            s.nombre()
+        );
+    }
+}

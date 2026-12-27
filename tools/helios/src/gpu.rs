@@ -82,6 +82,23 @@ fn sirve(info: &wgpu::AdapterInfo) -> bool {
 }
 
 /// How an adapter is written for a person reading a log.
+///
+/// `n` is the number `helios --gpu` prints beside it, which is also what
+/// `HELIOS_TARJETA` takes. **It is said everywhere the card is named**: his
+/// two 2060 SUPERs answer with the SAME name, so a line without the number
+/// cannot tell you which of them is drawing -- and one of the two computes
+/// wrong in the SM 26, which makes that an answer he needs.
+///
+/// wgpu does not hand out the PCI address (Vulkan has it behind
+/// `VK_EXT_pci_bus_info` and wgpu's `AdapterInfo` carries only the vendor and
+/// device IDs), so the number is what there is. It is the order Vulkan
+/// enumerates in, which is the order `vulkaninfo` prints as GPU0, GPU1: card
+/// 0 here is the GPU0 of that listing.
+pub fn con_numero(n: usize, descripcion: &str) -> String {
+    format!("card {n}, {descripcion}")
+}
+
+/// The same without the number, for the list that already prints it.
 pub fn describe(info: &wgpu::AdapterInfo) -> String {
     let clase = match info.device_type {
         wgpu::DeviceType::DiscreteGpu => "a card",
@@ -145,9 +162,31 @@ fn elegir(tarjetas: &[(usize, String)]) -> (Option<usize>, Option<String>) {
         None => tarjetas.first(),
     };
     match elegida {
-        Some((i, d)) => (Some(*i), Some(d.clone())),
+        Some((i, d)) => (Some(*i), Some(con_numero(*i, d))),
         None => (None, None),
     }
+}
+
+/// The card to draw on, opened, and how to name it in a log.
+///
+/// The same choice `helios --gpu` reports, made once more here rather than
+/// carried from there: the window is opened by a process that may never have
+/// run that command.
+pub fn elige_adaptador(inst: &wgpu::Instance) -> Option<(wgpu::Adapter, String)> {
+    let todos: Vec<wgpu::Adapter> = inst.enumerate_adapters(wgpu::Backends::VULKAN);
+    let tarjetas: Vec<(usize, String)> = todos
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| sirve(&a.get_info()))
+        .map(|(i, a)| (i, describe(&a.get_info())))
+        .collect();
+    let (cual, nombre) = elegir(&tarjetas);
+    let (cual, nombre) = (cual?, nombre?);
+    let mut todos = todos;
+    if cual >= todos.len() {
+        return None;
+    }
+    Some((todos.swap_remove(cual), nombre))
 }
 
 /// What `helios --gpu` prints: what there is, and what would be done with it.

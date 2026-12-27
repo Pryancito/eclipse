@@ -21,7 +21,13 @@ description = "Eclipse OS: the desktop that composes what you ask it for (Waylan
 # a message. The image turns it on for the `helios` binary alone.
 [features]
 default = []
-gpu = ["dep:wgpu", "dep:pollster"]
+gpu = [
+    "dep:wgpu",
+    "dep:pollster",
+    "dep:bytemuck",
+    "dep:raw-window-handle",
+    "wayland-backend/client_system",
+]
 
 # The scene format, the painter, the measurements, the protocol, the cache and
 # the model client. Both binaries link it, and the tests live against it.
@@ -48,6 +54,11 @@ libc = "0.2"
 # `wl_shm` buffer. Moving them into a crate of their own would be a batch that
 # does not paint a single pixel.
 lunarbar = { path = "../lunarbar" }
+# The font itself, for the GPU painter's glyph atlas: `coverage()` hands back
+# the very mask tiny-skia would have filled, which is what makes the letters
+# on the card the SAME letters as on the CPU. lunarbar wraps it for its own
+# two cell sizes only, and a scene names any size.
+lunartext = { path = "../lunartext" }
 # Scenes in and out: what the model answers and what the cache keeps.
 serde = { version = "1.0", features = ["derive"] }
 # `preserve_order` is not a nicety: the schema in `escena::esquema()` is turned
@@ -65,11 +76,30 @@ sha2 = { version = "0.10", default-features = false }
 wgpu = { version = "27", default-features = false, features = [
     "vulkan",
     "wgsl",
+    # `naga-ir` is here for the TESTS: it exposes the shader compiler wgpu
+    # uses, so `escena.wgsl` is parsed and validated on a machine with no
+    # card. Without it a typo in the shader is a blank window on his desk and
+    # a round trip to find out.
+    "naga-ir",
 ], optional = true }
 pollster = { version = "0.4", optional = true }
+# Turning the instance structs into bytes for the card. Already in the tree
+# under wgpu, so it adds nothing, and it is what keeps that cast out of an
+# `unsafe` block written by hand.
+bytemuck = { version = "1", features = ["derive"], optional = true }
+# The two C pointers Vulkan wants for a Wayland window.
+raw-window-handle = { version = "0.6", optional = true }
 # The Wayland protocols the client speaks: xdg-shell for the window,
 # wlr-layer-shell for the box, and foreign-toplevel to know what is focused.
 wayland-client = "0.31"
+# With the `gpu` feature this switches Helios' Wayland stack from the pure
+# Rust backend to **libwayland, loaded with dlopen**. Not a preference:
+# `VK_KHR_wayland_surface` wants a real `struct wl_display *` and a real
+# `struct wl_surface *`, and the Rust backend has no such pointers to give.
+# `dlopen` rather than linking, so nothing needs pkg-config or a `-dev`
+# package to build, and the library is found at run time -- which a dynamic
+# gnu binary can do and the static musl one could not.
+wayland-backend = { version = "0.3", features = ["dlopen"] }
 wayland-protocols = { version = "0.32", features = [
     "client",
     "staging",

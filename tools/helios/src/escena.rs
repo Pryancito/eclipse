@@ -99,6 +99,23 @@ impl Serie {
 
     /// What a bar's `maximo` defaults to when the scene leaves it out: the
     /// natural full scale of the series, not a guess.
+    /// What one of its numbers MEANS, for the instruction given to the model.
+    ///
+    /// Without this the model writes the hole into a label of its own
+    /// invention: on 27-dic it composed «MEM: {mem} MB» and Helios filled it
+    /// with a percentage, so the window said «MEM: 38 MB» on a machine using
+    /// 38 % of its RAM. The number was right and the scene lied, which is
+    /// worse than a wrong number because nothing about it looks wrong.
+    pub fn unidad(self) -> &'static str {
+        match self {
+            Serie::Fps => "frames per second",
+            Serie::Ms => "milliseconds, how long a frame took",
+            Serie::T => "seconds since the window opened",
+            Serie::Cpu => "PER CENT of the processor in use, 0 to 100",
+            Serie::Mem => "PER CENT of the memory in use, 0 to 100 -- NOT megabytes",
+        }
+    }
+
     pub fn escala(self) -> f32 {
         match self {
             // 240 Hz covers every monitor Eclipse has run on.

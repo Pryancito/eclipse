@@ -16,7 +16,61 @@ use crate::escena::{
     color, Elemento, Escena, Lectura, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM,
 };
 use crate::medidas::Medidas;
-use lunarbar::draw::Canvas;
+use lunarbar::draw::{Canvas, Rgb};
+
+/// What a scene is painted onto.
+///
+/// Seven calls: everything in this file goes through them, and that is not an
+/// accident of the CPU painter but the whole surface Helios needs. It is a
+/// trait so that **the same interpreter draws on the card and on the CPU**:
+/// one `match` over nine shapes, one set of rules about baselines, sway and
+/// rotation, and two things underneath it. A second copy of this file for
+/// wgpu would be two interpreters drifting apart, and the one that drifts is
+/// the one nobody can check here, where there is no GPU.
+///
+/// The names and the argument order are [`Canvas`]', so its implementation is
+/// seven forwarding lines and no translation layer to get wrong.
+pub trait Lienzo {
+    /// Fill the whole thing with one colour.
+    fn clear(&mut self, c: Rgb);
+    /// A string at `px` pixels, `y` being the TOP of the line.
+    fn text_px(&mut self, s: &str, x: i32, y: i32, px: i32, c: Rgb);
+    /// A rectangle with corners of radius `rad` (0 is a plain one).
+    #[allow(clippy::too_many_arguments)]
+    fn round_rect_a(&mut self, x: i32, y: i32, w: i32, h: i32, rad: i32, c: Rgb, a: f32);
+    /// A filled polygon, closed.
+    fn poly(&mut self, pts: &[(f32, f32)], c: Rgb, a: f32);
+    /// An open polyline `t` pixels wide.
+    fn polyline(&mut self, pts: &[(f32, f32)], t: f32, c: Rgb, a: f32);
+    /// A filled circle; `x`,`y` is the top-left of its box, not its centre.
+    fn disc(&mut self, x: f32, y: f32, d: f32, c: Rgb, a: f32);
+    /// That circle's outline, `t` pixels wide.
+    fn anillo(&mut self, x: f32, y: f32, d: f32, t: f32, c: Rgb, a: f32);
+}
+
+impl Lienzo for Canvas {
+    fn clear(&mut self, c: Rgb) {
+        Canvas::clear(self, c);
+    }
+    fn text_px(&mut self, s: &str, x: i32, y: i32, px: i32, c: Rgb) {
+        Canvas::text_px(self, s, x, y, px, c);
+    }
+    fn round_rect_a(&mut self, x: i32, y: i32, w: i32, h: i32, rad: i32, c: Rgb, a: f32) {
+        Canvas::round_rect_a(self, x, y, w, h, rad, c, a);
+    }
+    fn poly(&mut self, pts: &[(f32, f32)], c: Rgb, a: f32) {
+        Canvas::poly(self, pts, c, a);
+    }
+    fn polyline(&mut self, pts: &[(f32, f32)], t: f32, c: Rgb, a: f32) {
+        Canvas::polyline(self, pts, t, c, a);
+    }
+    fn disc(&mut self, x: f32, y: f32, d: f32, c: Rgb, a: f32) {
+        Canvas::disc(self, x, y, d, c, a);
+    }
+    fn anillo(&mut self, x: f32, y: f32, d: f32, t: f32, c: Rgb, a: f32) {
+        Canvas::ring(self, x, y, d, t, c, a);
+    }
+}
 
 /// Default stroke width where a scene names none.
 const GROSOR: f32 = 2.0;
@@ -81,7 +135,7 @@ fn esquinas(x: f32, y: f32, w: f32, h: f32) -> Vec<(f32, f32)> {
 }
 
 /// Draw one whole frame of `es` at time `t`, with `m` supplying every number.
-pub fn pintar(cv: &mut Canvas, es: &Escena, m: &Medidas) {
+pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas) {
     let fondo = color(&es.fondo).unwrap_or((0x08, 0x0e, 0x1a));
     let frente = color(&es.frente).unwrap_or((0xe6, 0xed, 0xf7));
     cv.clear(fondo);
@@ -145,7 +199,7 @@ pub fn pintar(cv: &mut Canvas, es: &Escena, m: &Medidas) {
             Tipo::Disco => cv.disc(el.x + dx, el.y + dy, el.diametro, c, a),
             Tipo::Anillo => {
                 let g = if el.grosor == 0.0 { GROSOR } else { el.grosor };
-                cv.ring(el.x + dx, el.y + dy, el.diametro, g, c, a);
+                cv.anillo(el.x + dx, el.y + dy, el.diametro, g, c, a);
             }
             Tipo::Linea => {
                 let g = if el.grosor == 0.0 { GROSOR } else { el.grosor };
@@ -195,7 +249,13 @@ struct Tinta {
     d: (f32, f32),
 }
 
-fn barra(cv: &mut Canvas, el: &Elemento, m: &Medidas, t: &Tinta, fondo: (u8, u8, u8)) {
+fn barra<L: Lienzo + ?Sized>(
+    cv: &mut L,
+    el: &Elemento,
+    m: &Medidas,
+    t: &Tinta,
+    fondo: (u8, u8, u8),
+) {
     let (c, a, (dx, dy)) = (t.c, t.a, t.d);
     let Some(s) = el.serie() else { return };
     let (x, y) = ((el.x + dx) as i32, (el.y + dy) as i32);
@@ -225,7 +285,7 @@ fn barra(cv: &mut Canvas, el: &Elemento, m: &Medidas, t: &Tinta, fondo: (u8, u8,
     }
 }
 
-fn grafica(cv: &mut Canvas, el: &Elemento, m: &Medidas, t: &Tinta) {
+fn grafica<L: Lienzo + ?Sized>(cv: &mut L, el: &Elemento, m: &Medidas, t: &Tinta) {
     let (c, a, (dx, dy)) = (t.c, t.a, t.d);
     let Some(s) = el.serie() else { return };
     let n = if el.muestras == 0 {
