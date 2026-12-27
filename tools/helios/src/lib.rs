@@ -42,6 +42,7 @@
 pub mod atlas;
 pub mod cache;
 pub mod escena;
+pub mod estado;
 /// The GPU painter's half of the question: which card, if any. Only with the
 /// `gpu` feature, which the image turns on for `helios` alone.
 #[cfg(feature = "gpu")]

@@ -32,7 +32,7 @@ fn marcados(cv: &Canvas) -> usize {
 fn pintada(es: &Escena) -> Canvas {
     let mut cv = Canvas::try_new(es.ancho as usize, es.alto as usize).unwrap();
     let m = Medidas::new(16);
-    pintar(&mut cv, es, &m);
+    pintar(&mut cv, es, &m, &Estado::default());
     cv
 }
 
@@ -172,7 +172,7 @@ fn a_graph_with_not_enough_history_draws_nothing_and_does_not_divide_by_zero() {
     }]);
     let mut cv = Canvas::try_new(200, 100).unwrap();
     let m = Medidas::new(60);
-    pintar(&mut cv, &es, &m);
+    pintar(&mut cv, &es, &m, &Estado::default());
     assert_eq!(marcados(&cv), 0);
     // With history, it draws.
     let mut m = Medidas::new(60);
@@ -180,7 +180,7 @@ fn a_graph_with_not_enough_history_draws_nothing_and_does_not_divide_by_zero() {
         m.cuadro(false);
     }
     let mut cv = Canvas::try_new(200, 100).unwrap();
-    pintar(&mut cv, &es, &m);
+    pintar(&mut cv, &es, &m, &Estado::default());
     assert!(marcados(&cv) > 0, "a graph with ten samples drew nothing");
 }
 
@@ -559,4 +559,51 @@ fn a_bar_with_no_scale_of_its_own_grows_to_what_it_has_measured() {
         ..el.clone()
     };
     assert_eq!(tope(&suyo, &m, Serie::Fps), 90.0);
+}
+
+/// A field shows what it HOLDS, not what the scene wrote in it: the whole of
+/// what the painter has to know about a scene that can be pressed.
+#[test]
+fn un_campo_pinta_su_valor_y_no_su_texto() {
+    let es = Escena {
+        titulo: "c".into(),
+        ancho: 200,
+        alto: 60,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![Elemento {
+            tipo: "texto".into(),
+            x: 10.0,
+            y: 40.0,
+            tam: 24.0,
+            texto: "0".into(),
+            nombre: "pantalla".into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    };
+    let m = Medidas::new(16);
+    // As the scene wrote it.
+    let mut quieto = Canvas::try_new(200, 60).unwrap();
+    pintar(&mut quieto, &es, &m, &Estado::nueva(&es));
+    let uno = marcados(&quieto);
+    // With something typed into it: more ink, because it is more characters.
+    let mut est = Estado::nueva(&es);
+    est.pulsa(&Elemento {
+        tipo: "rect".into(),
+        accion: "escribe".into(),
+        valor: "12+30".into(),
+        destino: "pantalla".into(),
+        ..Default::default()
+    });
+    let mut escrito = Canvas::try_new(200, 60).unwrap();
+    pintar(&mut escrito, &es, &m, &est);
+    assert!(marcados(&escrito) > uno, "the field is still showing «0»");
+    // And an element with no name is drawn from its own text, whatever the
+    // state holds: every scene composed before today still paints the same.
+    let mut suelto = es.clone();
+    suelto.elementos[0].nombre.clear();
+    let mut cv = Canvas::try_new(200, 60).unwrap();
+    pintar(&mut cv, &suelto, &m, &est);
+    assert_eq!(marcados(&cv), uno);
 }

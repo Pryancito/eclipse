@@ -431,6 +431,19 @@ imagen ya lleva, y `heliosd`, que no pinta nada, sigue siendo musl estático.
 Helios vive en `tools/helios`, crate propia, y usa `lunarbar` como biblioteca
 para el pintor, las fuentes y el cliente Wayland.
 
+**Una escena se puede usar, no solo mirar.** Un `texto` con `nombre` es un
+**campo**: enseña lo que el campo guarda, y su propio `texto` es con lo que
+empieza. Cualquier otra forma puede llevar una `accion` —`escribe`, `borra`,
+`retrocede` o `calcula`— sobre el campo que nombra en `destino`. Así la
+calculadora que compone el modelo **calcula**: cada tecla es un `escribe` con
+su carácter en `valor`, el «=» es un `calcula`, y la cuenta la resuelve
+`lunarbar::calc`, el mismo evaluador que contesta lunarrun mientras escribes.
+Se pulsa con el ratón y también con el teclado, que **acciona las teclas que
+la escena dibujó** y ninguna más: el teclado numérico escribe lo que lleva
+impreso, Intro es el «=» y Retroceso borra una. La lista de acciones es
+cerrada, como la de formas: el modelo no escribe código, y nada de lo que
+escribe puede tocar ficheros, procesos ni red.
+
 El layout empieza en `es` (consola, labwc y Xwayland). Se cambia en caliente
 con `eclipse-kbd toggle` (o `es`/`us`), el atajo `Super+K`, la píldora **ES/US**
 del panel, o `echo us > /proc/kbd` más `eclipse-kbd us` para el escritorio.

@@ -10,13 +10,13 @@
 //!
 //! Two consequences shape the types below:
 //!
-//! - **One flat element, not an enum per shape.** `tipo` is a string and every
-//!   other field is optional with a default. An internally tagged enum would
-//!   be prettier Rust and a far worse JSON Schema: ollama turns `format` into
-//!   a decoding grammar, and a `oneOf` of eight object shapes makes that
-//!   grammar big and the first token slow. One object with optional fields is
-//!   a grammar the model walks straight through, and [`Escena::revisar`] does
-//!   the per-`tipo` checking an enum would have done at parse time.
+//! - **One flat element in Rust, one object per shape in the schema.** `tipo`
+//!   is a string and every other field has a default, so [`Elemento`] holds
+//!   any shape; the schema, on the other hand, is an `anyOf` of one object per
+//!   shape, because ollama turns `format` into a decoding grammar and a shared
+//!   object with everything optional let the model lose its own fields. See
+//!   [`esquema`]. [`Escena::revisar`] does the per-`tipo` checking an enum
+//!   would have done at parse time.
 //! - **Numbers the model writes are never trusted.** Every one of them is
 //!   bounded here and clamped again in the painter: a width of 1e9 or a NaN
 //!   coordinate is a scene that fails to load, not a frame that allocates a
@@ -48,6 +48,13 @@ pub const MAX_TAM: f32 = 256.0;
 /// Degrees per second. Ten turns a second is already a blur; more is a scene
 /// that only wastes frames.
 pub const MAX_GIRO: f32 = 3600.0;
+
+/// How long a field's name, or what it holds, may be.
+pub const MAX_NOMBRE: usize = 32;
+/// How much a field can hold at once. Wide enough for any sum a person types
+/// into the calculator the model composes, short enough that no press can grow
+/// a scene without bound.
+pub const MAX_CAMPO: usize = 64;
 
 /// The series a scene may bind to. Helios fills them in; the model picks one
 /// by name and never writes a number into one.
@@ -256,13 +263,82 @@ impl Tipo {
         }
     }
 
+    /// The fields that make a shape a control, last of all because they are
+    /// the last thing decided about it: what it is called and what pressing it
+    /// does.
+    ///
+    /// A `barra` or a `grafica` is a reading, not a button, and a `linea` is
+    /// too thin to hit, so none of the three carries them.
+    pub fn control(self) -> &'static [&'static str] {
+        const CONTROL: &[&str] = &["nombre", "accion", "destino", "valor"];
+        match self {
+            Tipo::Barra | Tipo::Grafica | Tipo::Linea => &[],
+            _ => CONTROL,
+        }
+    }
+
     /// Every field this shape may write, `tipo` first: exactly what its own
     /// object in the schema holds, in its own order.
     pub fn campos(self) -> Vec<&'static str> {
         let mut v = vec!["tipo"];
         v.extend_from_slice(self.obligatorios());
         v.extend_from_slice(self.opcionales());
+        v.extend_from_slice(self.control());
         v
+    }
+}
+
+/// What pressing an element does.
+///
+/// A CLOSED list, like the shapes: the model names one of these and Helios
+/// runs it. Nothing the model writes is ever compiled, interpreted or
+/// executed -- a scene that can be pressed is still only data, and this is the
+/// whole of what a press can do.
+///
+/// Every action works on one named field, `destino`, which is the `nombre` of
+/// a `texto` in the same scene. That `texto` shows what the field holds
+/// instead of its own `texto`, which is the field's starting value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Accion {
+    /// Append `valor` to the field.
+    Escribe,
+    /// Put the field back to the value the scene gave it.
+    Borra,
+    /// Drop the field's last character; emptied, it goes back to its start.
+    Retrocede,
+    /// Read the field as arithmetic and replace it with the result.
+    Calcula,
+}
+
+impl Accion {
+    pub const ALL: [Accion; 4] = [
+        Accion::Escribe,
+        Accion::Borra,
+        Accion::Retrocede,
+        Accion::Calcula,
+    ];
+
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Accion::Escribe => "escribe",
+            Accion::Borra => "borra",
+            Accion::Retrocede => "retrocede",
+            Accion::Calcula => "calcula",
+        }
+    }
+
+    pub fn de(nombre: &str) -> Option<Accion> {
+        Accion::ALL.into_iter().find(|a| a.nombre() == nombre)
+    }
+
+    /// What it does, for the instruction the model is given.
+    pub fn que_hace(self) -> &'static str {
+        match self {
+            Accion::Escribe => "adds «valor» to the end of «destino»",
+            Accion::Borra => "puts «destino» back to what it started as",
+            Accion::Retrocede => "takes one character off the end of «destino»",
+            Accion::Calcula => "works out the sum in «destino» and leaves the result there",
+        }
     }
 }
 
@@ -326,6 +402,16 @@ pub struct Elemento {
     pub amplitud: f32,
     /// How long one sway takes, in seconds.
     pub periodo: f32,
+    /// Names this element, so an «accion» can aim at it. On a `texto` it also
+    /// makes it a FIELD: it shows what the field holds, and its own `texto` is
+    /// what the field starts out as.
+    pub nombre: String,
+    /// One of [`Accion`]. Empty for a shape that does nothing when pressed.
+    pub accion: String,
+    /// The `nombre` of the field the action works on.
+    pub destino: String,
+    /// What `escribe` adds.
+    pub valor: String,
 }
 
 impl Elemento {
@@ -337,6 +423,17 @@ impl Elemento {
     /// Which series this element reads, if any.
     pub fn serie(&self) -> Option<Serie> {
         Serie::de(&self.serie)
+    }
+
+    /// What pressing this element does, if anything.
+    pub fn accion(&self) -> Option<Accion> {
+        Accion::de(&self.accion)
+    }
+
+    /// Whether this element is a field: a named `texto`, which shows what the
+    /// field holds instead of its own text.
+    pub fn es_campo(&self) -> bool {
+        !self.nombre.is_empty() && self.clase() == Some(Tipo::Texto)
     }
 }
 
@@ -435,6 +532,44 @@ impl Escena {
             ));
             self.elementos.truncate(MAX_ELEMENTOS);
         }
+        // The controls, before anything is dropped: an action that aims at no
+        // field is the one mistake a model makes here that costs the whole
+        // calculator, and when the scene has ONE field there is nothing to
+        // guess -- so it is filled in rather than thrown away.
+        let suyos: Vec<String> = self
+            .elementos
+            .iter()
+            .filter(|el| el.es_campo())
+            .map(|el| el.nombre.clone())
+            .collect();
+        for (n, el) in self.elementos.iter_mut().enumerate() {
+            if el.accion.is_empty() {
+                continue;
+            }
+            if el.giro != 0.0 || !el.vaiven.is_empty() {
+                dicho.push(format!(
+                    "element {n} («{}») is a control, so it stopped moving",
+                    el.tipo
+                ));
+                el.giro = 0.0;
+                el.vaiven.clear();
+            }
+            if el.destino.trim().is_empty() || !suyos.contains(&el.destino) {
+                if suyos.len() == 1 {
+                    dicho.push(format!(
+                        "element {n} aimed its «accion» at «{}» and now aims at «{}»",
+                        el.destino, suyos[0]
+                    ));
+                    el.destino = suyos[0].clone();
+                } else {
+                    dicho.push(format!(
+                        "element {n} («{}») lost its «accion»: «{}» is not a field of this scene",
+                        el.tipo, el.destino
+                    ));
+                    el.accion.clear();
+                }
+            }
+        }
         let mut i = 0;
         self.elementos.retain(|el| {
             let n = i;
@@ -482,7 +617,39 @@ impl Escena {
         for (i, el) in self.elementos.iter().enumerate() {
             revisar_elemento(el).map_err(|e| format!("element {i}: {e}"))?;
         }
+        // The half of the control checks that one element cannot see: a
+        // «destino» has to be a field this scene actually has, and two fields
+        // cannot share a name, or a press would write to whichever came first.
+        let suyos = self.campos();
+        for (i, (n, _)) in suyos.iter().enumerate() {
+            if suyos[..i].iter().any(|(otro, _)| otro == n) {
+                return Err(format!("two fields are called «{n}»"));
+            }
+        }
+        for (i, el) in self.elementos.iter().enumerate() {
+            if el.accion().is_some() && !suyos.iter().any(|(n, _)| *n == el.destino) {
+                return Err(format!(
+                    "element {i}: «{}» is not a field of this scene",
+                    el.destino
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// The fields of this scene: the named `texto`s, in the order they are
+    /// drawn, each with what it starts out holding.
+    pub fn campos(&self) -> Vec<(String, String)> {
+        self.elementos
+            .iter()
+            .filter(|el| el.es_campo())
+            .map(|el| (el.nombre.clone(), el.texto.clone()))
+            .collect()
+    }
+
+    /// Whether anything in this scene answers a press.
+    pub fn se_puede_pulsar(&self) -> bool {
+        self.elementos.iter().any(|el| el.accion().is_some())
     }
 
     /// Whether anything in the scene moves. A still scene is drawn once and
@@ -554,6 +721,45 @@ fn revisar_elemento(el: &Elemento) -> Result<(), String> {
     }
     if !el.color.is_empty() && color(&el.color).is_none() {
         return Err(format!("«color» «{}» is not #rrggbb", el.color));
+    }
+    for (campo, v, tope) in [
+        ("nombre", &el.nombre, MAX_NOMBRE),
+        ("destino", &el.destino, MAX_NOMBRE),
+        ("valor", &el.valor, MAX_CAMPO),
+    ] {
+        if v.chars().count() > tope {
+            return Err(format!("«{campo}» is longer than {tope} characters"));
+        }
+    }
+    if !el.nombre.is_empty() && el.nombre.trim().is_empty() {
+        return Err("«nombre» is only spaces".into());
+    }
+    if !el.accion.is_empty() {
+        let Some(a) = el.accion() else {
+            let lista: Vec<&str> = Accion::ALL.iter().map(|a| a.nombre()).collect();
+            return Err(format!(
+                "unknown «accion» «{}»; it has to be one of {}",
+                el.accion,
+                lista.join(", ")
+            ));
+        };
+        if t.control().is_empty() {
+            return Err(format!(
+                "a «{}» cannot be pressed, so it takes no «accion»",
+                t.nombre()
+            ));
+        }
+        if el.destino.trim().is_empty() {
+            return Err("an «accion» needs the «destino» it works on".into());
+        }
+        if a == Accion::Escribe && el.valor.is_empty() {
+            return Err("«escribe» with no «valor» would add nothing".into());
+        }
+        // A press is aimed at where the shape is DRAWN, and nothing follows a
+        // shape that is moving: see `estado::caja`.
+        if el.giro != 0.0 || !el.vaiven.is_empty() {
+            return Err("a control cannot carry «giro» or «vaiven»".into());
+        }
     }
     if !el.vaiven.is_empty() {
         if el.vaiven != "x" && el.vaiven != "y" {
@@ -728,6 +934,11 @@ fn campo(nombre: &str) -> serde_json::Value {
         "giro" => json!({ "type": "number", "minimum": -MAX_GIRO, "maximum": MAX_GIRO }),
         "centro" => par(),
         "vaiven" => json!({ "type": "string", "enum": ["x", "y"] }),
+        "nombre" | "destino" | "valor" => json!({ "type": "string" }),
+        "accion" => {
+            let acciones: Vec<&str> = Accion::ALL.iter().map(|a| a.nombre()).collect();
+            json!({ "type": "string", "enum": acciones })
+        }
         // x, y, x2, y2, ancho, alto, diametro, grosor, radio, maximo,
         // amplitud, periodo.
         _ => num(),
@@ -771,7 +982,12 @@ pub fn esquema() -> serde_json::Value {
             "tipo".into(),
             json!({ "type": "string", "enum": [t.nombre()] }),
         );
-        for c in t.obligatorios().iter().chain(t.opcionales()) {
+        for c in t
+            .obligatorios()
+            .iter()
+            .chain(t.opcionales())
+            .chain(t.control())
+        {
             props.insert((*c).into(), campo(c));
         }
         let mut req: Vec<&str> = vec!["tipo"];

@@ -34,6 +34,7 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use helios::escena::{color as color_de, Escena};
+use helios::estado::Estado;
 use helios::medidas::Medidas;
 use helios::pintor;
 use helios::protocolo::{escribir, leer_linea, ruta_socket, Peticion, Respuesta};
@@ -41,12 +42,14 @@ use helios::{cache, escena};
 use lunarbar::draw::{Canvas, Rgb};
 use lunarbar::fill_guard;
 use lunarbar::i18n::{Key, Lang};
-use lunarbar::keys::{key_char, KEY_BACKSPACE_WL, KEY_ENTER_WL, KEY_ESC_WL, KEY_KPENTER_WL};
+use lunarbar::keys::{
+    key_char, BTN_LEFT, KEY_BACKSPACE_WL, KEY_ENTER_WL, KEY_ESC_WL, KEY_KPENTER_WL,
+};
 use lunarbar::look::Look;
 use lunarbar::proc::{map_shm_pool, pool_geometry};
 use wayland_client::{
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_registry, wl_seat, wl_shm,
+        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
         wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
@@ -381,7 +384,7 @@ fn volcar(es: &Escena, arg: &str, instante: f32) {
     // function of is where it was asked for and a graph has the history the
     // window would have had — rather than a flat line at frame zero.
     m.simular(instante, 60.0);
-    pintor::pintar(&mut cv, es, &m);
+    pintor::pintar(&mut cv, es, &m, &Estado::nueva(es));
     let mut buf = vec![0u8; w * h * 4];
     if !cv.blit_argb(&mut buf) {
         eprintln!("helios: the frame did not fit its buffer");
@@ -1065,6 +1068,17 @@ struct Ventana {
     h: u32,
     es: Escena,
     m: Medidas,
+    /// What the scene's fields hold now: empty for a scene with none, which is
+    /// every scene Helios drew before today.
+    estado: Estado,
+    /// The pointer, bound only for a scene that has something to press.
+    raton: Option<wl_pointer::WlPointer>,
+    /// Where the pointer is, in this window's pixels.
+    donde: (f32, f32),
+    /// Set by a press that changed something. A still scene is drawn once and
+    /// then only when the window changes, so without this the calculator
+    /// would work perfectly and show nothing.
+    repinta: bool,
     /// When the machine's CPU and memory were last read.
     maquina: Instant,
     hecho: bool,
@@ -1089,7 +1103,7 @@ impl Ventana {
             self.m.cuadro(lee);
             let es = escalada(&self.es, self.w, self.h);
             let vivo = match self.gpu.as_mut() {
-                Some(g) => g.pinta(&es, &self.m),
+                Some(g) => g.pinta(&es, &self.m, &self.estado),
                 None => false,
             };
             if vivo {
@@ -1118,13 +1132,38 @@ impl Ventana {
         // Done by drawing a scene whose coordinates are scaled, not by
         // scaling pixels: the text stays sharp.
         let es = escalada(&self.es, self.w, self.h);
-        pintor::pintar(&mut cv, &es, &self.m);
+        pintor::pintar(&mut cv, &es, &self.m, &self.estado);
         // SAFETY: `map` is the `len` bytes mapped for this surface's buffer.
         let datos = unsafe { std::slice::from_raw_parts_mut(self.map, self.len) };
         if cv.blit_argb(datos) {
             sup.attach(Some(&buf), 0, 0);
             sup.damage_buffer(0, 0, self.w as i32, self.h as i32);
             sup.commit();
+        }
+    }
+
+    /// Press whatever is under `(x, y)`, in this window's pixels.
+    ///
+    /// Hit-tested against the SCALED scene, which is the one on screen: the
+    /// scene is composed for its own size and drawn at the window's, so a
+    /// press has to be matched where the shape was actually painted.
+    fn pulsa_en(&mut self, x: f32, y: f32) {
+        let es = escalada(&self.es, self.w, self.h);
+        let Some(el) = helios::estado::pulsado(&es, &self.estado, x, y).cloned() else {
+            return;
+        };
+        if self.estado.pulsa(&el) {
+            self.repinta = true;
+        }
+    }
+
+    /// Work the control a key stands for, if the scene drew one.
+    fn pulsa_tecla(&mut self, code: u32) {
+        let Some(el) = helios::estado::tecla_a_control(&self.es, code).cloned() else {
+            return;
+        };
+        if self.estado.pulsa(&el) {
+            self.repinta = true;
         }
     }
 
@@ -1266,8 +1305,12 @@ fn ventana(es: Escena) {
         pendiente: (0, 0),
         w: 0,
         h: 0,
+        estado: Estado::nueva(&es),
         es,
         m: Medidas::new(muestras),
+        raton: None,
+        donde: (-1.0, -1.0),
+        repinta: false,
         maquina: Instant::now() - Duration::from_secs(2),
         hecho: false,
         #[cfg(feature = "gpu")]
@@ -1334,7 +1377,8 @@ fn ventana(es: Escena) {
         if queue.dispatch_pending(&mut st).is_err() {
             break;
         }
-        if animada {
+        if animada || st.repinta {
+            st.repinta = false;
             st.pintar();
         }
     }
@@ -1455,6 +1499,51 @@ impl Dispatch<wl_seat::WlSeat, ()> for Ventana {
             if caps.contains(wl_seat::Capability::Keyboard) && st.teclado.is_none() {
                 st.teclado = Some(seat.get_keyboard(qh, ()));
             }
+            // Only for a scene that has something to press: a picture does not
+            // need the pointer, and binding it would have every mouse move
+            // wake this process up for nothing.
+            if caps.contains(wl_seat::Capability::Pointer)
+                && st.raton.is_none()
+                && st.es.se_puede_pulsar()
+            {
+                st.raton = Some(seat.get_pointer(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for Ventana {
+    fn event(
+        st: &mut Self,
+        _: &wl_pointer::WlPointer,
+        ev: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Ventana>,
+    ) {
+        match ev {
+            // Enter carries the position too, so a click on a window that was
+            // not under the pointer a moment ago still lands where it was
+            // aimed.
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => st.donde = (surface_x as f32, surface_y as f32),
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } if button == BTN_LEFT => {
+                let (x, y) = st.donde;
+                st.pulsa_en(x, y);
+            }
+            _ => {}
         }
     }
 }
@@ -1474,8 +1563,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
             ..
         } = ev
         {
-            if s == wl_keyboard::KeyState::Pressed && key == KEY_ESC_WL {
-                st.hecho = true;
+            if s == wl_keyboard::KeyState::Pressed {
+                if key == KEY_ESC_WL {
+                    st.hecho = true;
+                } else {
+                    st.pulsa_tecla(key);
+                }
             }
         }
     }
