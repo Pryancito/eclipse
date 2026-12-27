@@ -333,6 +333,7 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
         foco_titulo,
         foco_app,
         de_nuevo,
+        sobre,
     } = pet
     else {
         return Respuesta::Error {
@@ -366,6 +367,7 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
             palabra,
             foco_titulo,
             foco_app,
+            sobre,
             correccion.as_deref(),
             &mut |a| {
                 // On a retry the percentage starts over, which is the truth:
@@ -443,6 +445,7 @@ mod tests {
             foco_titulo: String::new(),
             foco_app: String::new(),
             de_nuevo: false,
+            sobre: String::new(),
         };
         let Peticion::Escena { palabra, .. } = &vacia else {
             unreachable!()
