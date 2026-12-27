@@ -186,6 +186,7 @@ fn escena_de_palabra(
     app: &str,
     de_nuevo: bool,
     sobre: &str,
+    imagenes: &[String],
     avance: &mut dyn FnMut(u8, u32, u32),
 ) -> Result<String, String> {
     let pet = Peticion::Escena {
@@ -194,6 +195,7 @@ fn escena_de_palabra(
         foco_app: app.to_string(),
         de_nuevo,
         sobre: sobre.to_string(),
+        imagenes: imagenes.to_vec(),
     };
     match pedir(&pet, avance)? {
         Respuesta::Escena { escena, .. } => Ok(escena),
@@ -284,6 +286,14 @@ pub const SEPARADOR: &str = " | ";
 /// Caps 2, Control 4, Alt 8, **Mod4 (el logo) 64**.
 pub const MOD_LOGO: u32 = 64;
 
+/// El bit del Control en esa misma mascara.
+pub const MOD_CTRL: u32 = 4;
+
+/// La `V`, que en US y en ES esta en la misma tecla fisica, asi que Ctrl+V es
+/// Ctrl+V en las dos. (Lo que cambia de una distribucion a otra son los signos
+/// y los acentos, no las letras de la fila de abajo.)
+pub const KEY_V_WL: u32 = 47;
+
 /// Los pasos dados mas lo que se acaba de escribir, como UNA palabra.
 ///
 /// Es lo que viaja al servidor y lo que da la clave de la cache, asi que el
@@ -332,6 +342,7 @@ fn main() {
     let mut sobre: Option<String> = None;
     let mut salida: Option<String> = None;
     let mut pasos: Vec<String> = Vec::new();
+    let mut imagenes: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -347,6 +358,8 @@ fn main() {
             "--de-nuevo" => de_nuevo = true,
             // Afinar: la escena de partida, donde dejar la nueva, y los pasos
             // que ya se dieron (que son la clave de la cache).
+            // Imagenes que el modelo tiene que mirar, una por bandera.
+            "--imagen" => imagenes.push(valor()),
             "--sobre" => sobre = Some(valor()),
             "--salida" => salida = Some(valor()),
             "--pasos" => {
@@ -384,17 +397,19 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        (None, Some(p)) => match escena_de_palabra(p, "", "", de_nuevo, "", &mut |pc, f, de| {
-            // On the command line there is no box to draw in, so the
-            // percentage goes where everything else does.
-            eprintln!("helios: composing {pc}% ({f} of about {de} tokens)");
-        }) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("helios: {e}");
-                std::process::exit(1);
+        (None, Some(p)) => {
+            match escena_de_palabra(p, "", "", de_nuevo, "", &imagenes, &mut |pc, f, de| {
+                // On the command line there is no box to draw in, so the
+                // percentage goes where everything else does.
+                eprintln!("helios: composing {pc}% ({f} of about {de} tokens)");
+            }) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("helios: {e}");
+                    std::process::exit(1);
+                }
             }
-        },
+        }
         (None, None) => None,
     };
 
@@ -442,7 +457,7 @@ fn main() {
         },
         None => String::new(),
     };
-    caja(base, pasos, salida);
+    caja(base, pasos, salida, imagenes);
 }
 
 fn estado() {
@@ -661,6 +676,12 @@ struct Caja {
     sobre: String,
     /// Las palabras que ya se le dijeron, en orden.
     pasos: Vec<String>,
+    /// Las imagenes que el modelo va a mirar, por su ruta. **Lo pidio Moebius
+    /// el 27-dic**: «que se puedan enviar imagenes a helios».
+    imagenes: Vec<String>,
+    /// Si el Control esta pulsado, que es lo que hace de Ctrl+V una pegada y
+    /// no una «v» escrita.
+    control: bool,
     /// Donde dejar la escena en vez de abrir una ventana: asi la ventana que
     /// pidio afinarse recoge la suya y no aparece una segunda.
     salida: Option<String>,
@@ -687,8 +708,17 @@ impl Caja {
     /// nothing was drawn.
     fn pista(&self) -> String {
         match &self.fase {
-            Fase::Escribiendo if self.afinando() => self.lang.s(Key::helios_tune_hint).to_string(),
-            Fase::Escribiendo => self.lang.s(Key::helios_hint).to_string(),
+            Fase::Escribiendo => {
+                let que = if self.afinando() {
+                    Key::helios_tune_hint
+                } else {
+                    Key::helios_hint
+                };
+                match self.dice_las_imagenes() {
+                    Some(i) => format!("{i} · {}", self.lang.s(que)),
+                    None => self.lang.s(que).to_string(),
+                }
+            }
             Fase::Componiendo(t, pc) => match pc {
                 // The percentage is what Moebius asked for; the seconds stay
                 // beside it, because a percentage alone does not say whether
@@ -705,6 +735,42 @@ impl Caja {
                 ),
             },
             Fase::Fallo(e) => e.clone(),
+        }
+    }
+
+    /// **Ctrl+V: la ultima imagen copiada se adjunta.**
+    ///
+    /// Lo que se pega es el FICHERO, no los pixeles: la ruta viaja al servidor
+    /// y es el quien la lee. Si no hay ninguna copiada se dice, porque una
+    /// tecla que no hace nada visible parece una tecla rota.
+    fn pega(&mut self) {
+        self.adjunta(helios::imagen::del_portapapeles());
+    }
+
+    /// Adjuntar esa imagen, o decir que no hay ninguna.
+    ///
+    /// Aparte de `pega` para que se pueda comprobar sin un portapapeles: lo que
+    /// hay copiado es del escritorio, y un test que lo cambiara estaria
+    /// tocando el entorno de los demas.
+    fn adjunta(&mut self, cual: Option<std::path::PathBuf>) {
+        if self.imagenes.len() >= helios::protocolo::MAX_IMAGENES {
+            return;
+        }
+        match cual {
+            Some(p) => {
+                self.imagenes.push(p.display().to_string());
+                self.fase = Fase::Escribiendo;
+            }
+            None => self.fase = Fase::Fallo(self.lang.s(Key::helios_no_pic).to_string()),
+        }
+    }
+
+    /// Lo que el cajetin dice de las imagenes que lleva, delante de la pista.
+    fn dice_las_imagenes(&self) -> Option<String> {
+        match self.imagenes.len() {
+            0 => None,
+            1 => Some(self.lang.s(Key::helios_one_pic).to_string()),
+            n => Some(self.lang.s(Key::helios_pics).replace("{}", &n.to_string())),
         }
     }
 
@@ -864,13 +930,22 @@ impl Caja {
         // clave de la cache, y por eso deshacer un paso es leer la de antes.
         let palabra = self.cadena();
         let sobre = self.sobre.clone();
+        let imagenes = self.imagenes.clone();
         let (titulo, app) = self.foco();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let avisa = tx.clone();
-            let r = escena_de_palabra(&palabra, &titulo, &app, false, &sobre, &mut |pc, _, _| {
-                let _ = avisa.send(Noticia::Avance(pc));
-            });
+            let r = escena_de_palabra(
+                &palabra,
+                &titulo,
+                &app,
+                false,
+                &sobre,
+                &imagenes,
+                &mut |pc, _, _| {
+                    let _ = avisa.send(Noticia::Avance(pc));
+                },
+            );
             let _ = tx.send(Noticia::Fin(r));
         });
         self.respuesta = Some(rx);
@@ -936,6 +1011,12 @@ impl Caja {
             }
             Fase::Escribiendo => {}
         }
+        // Ctrl+V trae la ultima imagen copiada. Sin el Control, la «v» es una
+        // letra de la palabra como cualquier otra.
+        if self.control && code == KEY_V_WL {
+            self.pega();
+            return;
+        }
         match code {
             KEY_ESC_WL => self.hecho = true,
             KEY_ENTER_WL | KEY_KPENTER_WL => self.enviar(),
@@ -953,7 +1034,7 @@ impl Caja {
     }
 }
 
-fn caja(base: String, pasos: Vec<String>, salida: Option<String>) {
+fn caja(base: String, pasos: Vec<String>, salida: Option<String>, imagenes: Vec<String>) {
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
         std::process::exit(1);
@@ -978,6 +1059,8 @@ fn caja(base: String, pasos: Vec<String>, salida: Option<String>) {
         sobre: base,
         pasos,
         salida,
+        imagenes,
+        control: false,
         fase: Fase::Escribiendo,
         respuesta: None,
         lang: Lang::current(),
@@ -1178,6 +1261,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Caja {
         _: &Connection,
         _: &QueueHandle<Caja>,
     ) {
+        // El Control llega aparte de las teclas, y sin el una «v» es una letra
+        // de la palabra: el cajetin tiene que saber si esta pulsado.
+        if let wl_keyboard::Event::Modifiers { mods_depressed, .. } = ev {
+            st.control = mods_depressed & MOD_CTRL != 0;
+            return;
+        }
         if let wl_keyboard::Event::Key {
             key,
             state: WEnum::Value(s),

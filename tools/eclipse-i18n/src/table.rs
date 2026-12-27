@@ -1526,6 +1526,14 @@ strings! {
     // Afinando una escena que ya esta pintada (Super++). La fila no nombra
     // ningun cambio: lo que se le pida es cosa suya, igual que la palabra.
     helios_tune_prompt => { es: "que le cambio", en: "what do I change" },
+    // Imagenes adjuntas al cajetin (Ctrl+V o --imagen). Dos filas y no una con
+    // un numero dentro: «1 imagenes» no se dice.
+    helios_one_pic => { es: "con 1 imagen", en: "with 1 picture" },
+    helios_pics => { es: "con {} imagenes", en: "with {} pictures" },
+    helios_no_pic => {
+        es: "no hay ninguna imagen copiada",
+        en: "no picture has been copied",
+    },
     helios_tune_hint => {
         es: "INTRO la rehace, ESC la deja como esta",
         en: "ENTER redoes it, ESC leaves it as it is",
