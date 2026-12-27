@@ -67,9 +67,10 @@
 //
 //        cuda-sm --healthy   a few seconds for each GPU. Prints the GPUs that
 // compute right, as CUDA_VISIBLE_DEVICES takes them, and says why the others
-// do not on stderr. Status 0 when all do, 1 when some do not, anything else
-// when that could not be told. A GPU that could not be tested (no memory left)
-// is not taken for a bad one. eclipse-ollama asks this before it starts ollama.
+// do not on stderr. Status 0 when all do, 1 when some do not, 2 or 3 the same
+// with some that could not be tested (no memory left), which are printed too,
+// and anything else when nothing could be told. eclipse-ollama asks this before
+// it starts ollama.
 //
 // Build on Eclipse OS itself: cc -O2 -o /tmp/cuda-sm tools/cuda-probe/cuda-sm.c -ldl
 #include <dlfcn.h>
@@ -723,7 +724,7 @@ int main(int argc, char **argv)
         int e = again(argv[0], (char *[]){argv[0], "--healthy", gpu, NULL});
         int bad = e == WRONG || e == ENDED;
         printf("cuda-sm: GPU %d %s\n", g, bad ? "computes WRONG" : e ? "could not be tested" : "ok");
-        failed |= bad;
+        failed |= bad ? 1 : e ? 2 : 0;
         if (bad)
             continue;
         dprintf(answer, "%sGPU-", good++ ? "," : "");

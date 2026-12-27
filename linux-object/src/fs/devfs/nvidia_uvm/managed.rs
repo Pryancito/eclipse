@@ -39,9 +39,9 @@
 //! nothing maps any more and frees them, with their GPU mappings
 //! ([`UvmOpen::reap_managed`]).
 //!
-//! Nothing moves unless `/sys/module/nvidia/parameters/uvm_migrate` says `Y`,
-//! as it does at boot, when the range is made and when the prefetch is asked
-//! for.
+//! Nothing moves unless `/sys/module/nvidia/parameters/uvm_migrate` says `Y`
+//! when the range is made and when the prefetch is asked for; at boot it says
+//! `N`.
 
 use super::blocks::{Blocks, OnGpu, BLOCK};
 use super::events::{Cause, Gpu, Listeners};

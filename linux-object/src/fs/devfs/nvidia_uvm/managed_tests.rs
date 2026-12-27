@@ -738,3 +738,55 @@ fn a_long_prefetch_is_cut_in_pieces() {
     params[8..16].copy_from_slice(&0u64.to_le_bytes());
     assert!(migrate_piece(&params, 0).is_none());
 }
+
+/// A long prefetch as the ioctl makes it, its params in the caller's memory:
+/// a piece at a time and then the call, which finds nothing left to move.
+/// Every byte is the program's afterwards, and nothing goes ahead of a call
+/// that is not a long prefetch, or with `uvm_migrate` at `N`.
+#[test]
+fn a_long_prefetch_goes_ahead_of_its_ioctl_in_pieces() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    let base = 0x7f00_0020_0000u64;
+    const BLOCK: u64 = 2 << 20;
+    let length = 2 * MIGRATE_PIECE + BLOCK;
+    let vmo = mmap(&process, base, length).unwrap();
+    for block in 0..length / BLOCK {
+        let word = (block + 1).to_le_bytes();
+        vmo.write((block * BLOCK) as usize + 0x1000, &word).unwrap();
+    }
+    let mut params = vec![0u8; MIGRATE_SIZE];
+    params[..8].copy_from_slice(&base.to_le_bytes());
+    params[8..16].copy_from_slice(&length.to_le_bytes());
+    params[16..32].copy_from_slice(&GPU0);
+    let at = params.as_mut_ptr() as usize;
+    let ahead = |cmd, at, done| process.uvm.migrate_ahead(cmd, at, done, &plain());
+
+    process.rm.state().no_migration = true;
+    assert_eq!(ahead(cmd::MIGRATE, at, 0), None);
+    process.rm.state().no_migration = false;
+    assert_eq!(ahead(cmd::VALIDATE_VA_RANGE, at, 0), None);
+    assert_eq!(ahead(cmd::MIGRATE, 0, 0), None, "params nobody can read");
+    assert!(process.rm.state().moves.is_empty());
+
+    let (mut done, mut pieces) = (0, 0);
+    while let Some(next) = ahead(cmd::MIGRATE, at, done) {
+        assert!(next > done);
+        done = next;
+        pieces += 1;
+    }
+    assert_eq!(pieces, 3);
+    let blocks = (length / BLOCK) as usize;
+    assert_eq!(process.rm.state().moves.len(), blocks);
+    assert_eq!(process.uvm.ioctl(cmd::MIGRATE, at, &plain()), Ok(0));
+    assert_eq!(u32_at(&params, MIGRATE_STATUS), NV_OK);
+    assert_eq!(process.rm.state().moves.len(), blocks);
+
+    for block in 0..length / BLOCK {
+        let mut word = [0u8; 8];
+        vmo.read((block * BLOCK) as usize + 0x1000, &mut word)
+            .unwrap();
+        assert_eq!(u64::from_le_bytes(word), block + 1);
+    }
+    assert!(process.rm.state().video.is_empty());
+}

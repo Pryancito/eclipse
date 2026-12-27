@@ -76,10 +76,11 @@ de 2 MiB que toca. Cada uno vuelve a la memoria del sistema cuando la CPU lo
 toca (un fault, o el kernel al leerlo en una syscall) o con un prefetch a la
 CPU. El RM copia con el copy engine y rehace el mapeo con los canales de ese GPU
 VA space parados un momento, porque aquí no se atienden los faults de la GPU.
-Está encendido de serie, probado en la máquina real hasta 1 GiB (2026-12-27). Lo
-apaga `echo N > /sys/module/nvidia/parameters/uvm_migrate`: el prefetch acaba bien
-y no mueve nada. Al volver a encenderlo (`Y`) vale para la memoria que se reserve
-desde entonces.
+Está apagado de serie: el prefetch acaba bien y no mueve nada. Lo enciende
+`echo Y > /sys/module/nvidia/parameters/uvm_migrate`, para la memoria que se reserve
+desde entonces. Por sí solo está probado en la máquina real hasta 1 GiB, pero con él
+encendido de serie los modelos de ollama contestaban `????` y con él apagado no
+(2026-12-27); la causa no se conoce todavía.
 `dmesg | grep UVM_MIGRATE` dice el primer bloque que se movió, o por qué no.
 `cuda-managed` (en la imagen, `tools/cuda-probe/cuda-managed.c`) lo prueba en la
 máquina real: velocidad por PCIe y en VRAM, contenido a la ida y a la vuelta, y
@@ -179,7 +180,9 @@ qué SM ocurre (`cuda-sm 3 calls hold` pasa solo esos pasos). Mal siempre en el 
 la tarjeta; mal solo en `local` o `calls`, a la memoria que mapea el kernel.
 Va en la imagen (`/usr/bin/cuda-sm`): `eclipse-ollama serve` pasa antes
 `cuda-sm --healthy`, unos segundos por GPU, y no le da a ollama las que calculan
-mal (lo dice en `/tmp/ollama.log`; sin ninguna buena, usa la CPU).
+mal (lo dice en `/tmp/ollama.log`; sin ninguna buena, usa la CPU). Si no puede
+comprobarlas lo repite unas veces, y al final se queda con lo que dijo la última
+prueba que encontró una mala (`/var/lib/eclipse/ollama-gpus`).
 `CUDA_VISIBLE_DEVICES` o `ECLIPSE_GPU_CHECK=0` se saltan la prueba.
 
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) carga las bibliotecas que instala

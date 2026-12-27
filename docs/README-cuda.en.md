@@ -69,10 +69,11 @@ GPU moves the 2 MiB blocks it touches to that GPU's video memory. Each comes bac
 when the CPU touches it (a fault, or the kernel reading it for a syscall) or with
 a prefetch to the CPU. The RM copies with the copy engine and makes the mapping
 again with that GPU VA space's channels stopped for a moment, as GPU faults are
-not served here. On by default, checked on the real machine up to 1 GiB
-(2026-12-27). `echo N > /sys/module/nvidia/parameters/uvm_migrate` turns it off: a
-prefetch succeeds and moves nothing. Turned on again (`Y`), it applies to memory
-allocated from then on. `dmesg | grep UVM_MIGRATE` names the first block moved, or why
+not served here. Off by default: a prefetch succeeds and moves nothing.
+`echo Y > /sys/module/nvidia/parameters/uvm_migrate` turns it on, for memory
+allocated from then on. By itself it is checked on the real machine up to 1 GiB,
+but with it on by default ollama's models answered `????`, and not with it off
+(2026-12-27); why is not known yet. `dmesg | grep UVM_MIGRATE` names the first block moved, or why
 none was. `cuda-managed` (in the image, `tools/cuda-probe/cuda-managed.c`) checks
 it on the real machine. Limits against Linux: only what a prefetch asks for
 moves; only a range a single GPU maps moves (with contexts on two GPUs in one
@@ -174,7 +175,8 @@ same SM, without touching memory, points at the card; wrong only in `local` or
 It is in the image (`/usr/bin/cuda-sm`): `eclipse-ollama serve` first runs
 `cuda-sm --healthy`, a few seconds for each GPU, and keeps the ones that compute
 wrong away from ollama (`/tmp/ollama.log` says so; with none left it uses the
-CPU). `CUDA_VISIBLE_DEVICES` or `ECLIPSE_GPU_CHECK=0` skip the check.
+CPU). When they cannot be checked it tries a few times more, and then goes by the
+last check that found a bad one (`/var/lib/eclipse/ollama-gpus`). `CUDA_VISIBLE_DEVICES` or `ECLIPSE_GPU_CHECK=0` skip the check.
 
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) loads the libraries ollama
 installs and asks the GPU for one operation at a time (quantized matrix times N

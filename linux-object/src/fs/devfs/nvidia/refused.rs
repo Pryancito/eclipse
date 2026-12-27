@@ -158,6 +158,35 @@ mod tests {
         assert_eq!((r.extra, r.status), (64 << 20, 0x1a));
     }
 
+    /// Where each of the others has its status and what it was of (nvos.h).
+    #[test]
+    fn every_escape_is_read_where_its_struct_has_it() {
+        for (nr, len, name, key, status) in [
+            (esc::RM_CONTROL, 32, "RM_CONTROL", Some(8), 28),
+            (esc::RM_ALLOC_MEMORY, 56, "RM_ALLOC_MEMORY", Some(12), 40),
+            (
+                esc::RM_VID_HEAP_CONTROL,
+                184,
+                "RM_VID_HEAP_CONTROL",
+                Some(8),
+                20,
+            ),
+            (esc::RM_FREE, 16, "RM_FREE", None, 12),
+            (esc::RM_UNMAP_MEMORY, 32, "RM_UNMAP_MEMORY", None, 24),
+            (esc::RM_DUP_OBJECT, 28, "RM_DUP_OBJECT", None, 24),
+        ] {
+            let mut p = alloc::vec![0u8; len];
+            if let Some(key) = key {
+                put(&mut p, key, 0xabcd);
+            }
+            assert_eq!(refusal(nr, &p), None, "{name} said NV_OK");
+            put(&mut p, status, 0x51);
+            let r = refusal(nr, &p).expect(name);
+            assert_eq!((r.name, r.status), (name, 0x51));
+            assert_eq!(r.key, key.map_or(0, |_| 0xabcd), "{name}");
+        }
+    }
+
     #[test]
     fn a_payload_of_another_size_is_not_read() {
         assert_eq!(refusal(esc::RM_CONTROL, &[0xffu8; 31]), None);
