@@ -213,3 +213,65 @@ fn another_cards_vram_buffer_is_not_this_cards_copy_source() {
     assert!(crate::scheme::gem_mmap::unregister(vram));
     assert!(crate::scheme::gem_mmap::unregister(host));
 }
+
+/// 27-dic: «the card refused a device (Not enough memory left.)» with 6662 of
+/// 8192 MiB owned on that card. Mesa prints that for refusals that have
+/// nothing to do with memory, so the refusal line has to carry the card's own
+/// free figure next to the size that was asked for, or there is no telling a
+/// full card from a ceiling inside this port.
+#[test]
+fn la_linea_del_rechazo_lleva_lo_que_dice_la_tarjeta() {
+    let _g = LOCK.lock();
+    reset_fake_rm();
+    // 8192 MiB total, 1483 MiB free, in KiB, as FB_GET_INFO_V2 reports them.
+    FAKE_RM.lock().fb_heap = Some((8 * 1024 * 1024, 1483 * 1024));
+    let note = heap_note(0, false);
+    assert_eq!(
+        note,
+        " -- the RM says 1483 MiB free of 8192 MiB on this card"
+    );
+}
+
+/// A sysmem object's heap is the host's RAM, not the card's: asking the card
+/// about it would print a figure that has nothing to do with the refusal.
+#[test]
+fn un_objeto_de_sysmem_no_le_pregunta_nada_a_la_tarjeta() {
+    let _g = LOCK.lock();
+    reset_fake_rm();
+    FAKE_RM.lock().fb_heap = Some((8 * 1024 * 1024, 1483 * 1024));
+    assert_eq!(heap_note(0, true), "");
+    assert!(
+        !FAKE_RM.lock().calls.contains(&"fb_heap"),
+        "the card was asked about a buffer that is not hers"
+    );
+}
+
+/// A card that cannot answer adds nothing: a failure to explain a failure is
+/// not worth a line, and half a line reads as a figure.
+#[test]
+fn una_tarjeta_que_no_contesta_no_anade_nada() {
+    let _g = LOCK.lock();
+    reset_fake_rm();
+    FAKE_RM.lock().fb_heap = None;
+    assert_eq!(heap_note(0, false), "");
+}
+
+/// And it is the REFUSAL that asks, not every allocation: the question costs
+/// an RPC to the GSP and is only worth it when something already went wrong.
+#[test]
+fn solo_el_rechazo_pregunta_por_el_monton() {
+    let _g = LOCK.lock();
+    reset_fake_rm();
+    FAKE_RM.lock().fb_heap = Some((8 * 1024 * 1024, 1483 * 1024));
+    place(&target(MIB), Placement::Vram, |_, _| unreachable!()).unwrap();
+    assert!(
+        !FAKE_RM.lock().calls.contains(&"fb_heap"),
+        "an allocation that worked asked the card about its heap"
+    );
+    FAKE_RM.lock().fail_gem_alloc = true;
+    assert_eq!(
+        place(&target(MIB), Placement::Vram, |_, _| unreachable!()).err(),
+        Some(nv::ENOMEM)
+    );
+    assert!(FAKE_RM.lock().calls.contains(&"fb_heap"));
+}

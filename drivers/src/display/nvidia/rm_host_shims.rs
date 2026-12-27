@@ -1316,6 +1316,10 @@ pub(super) struct FakeRm {
     /// `gem_map_cpu` fails as a CALL: the `Err` shape, as against the
     /// `lookup_status` refusal `fail_map_cpu` answers inside an `Ok`.
     pub fail_map_cpu_call: bool,
+    /// `fb_heap` answers `(total KiB, free KiB)` instead of
+    /// `NV_ERR_NOT_SUPPORTED`: what the card says about its own heap, which
+    /// a refused VRAM `GEM_NEW` puts next to the size it asked for.
+    pub fb_heap: Option<(u32, u32)>,
     /// `step15` answers a GR probe of `(num_gpc, total_tpc)` instead of
     /// `NV_ERR_NOT_SUPPORTED`: the floorswept truth GRAPH_UNITS reports.
     pub gr_probe: Option<(u32, u32)>,
@@ -1450,6 +1454,7 @@ const EMPTY_RM: FakeRm = FakeRm {
     releases: Vec::new(),
     fail_gem_alloc_call: false,
     fail_map_cpu_call: false,
+    fb_heap: None,
     gr_probe: None,
     fail_ctx0_reset: false,
     intr_table: None,
@@ -1733,6 +1738,24 @@ extern "C" fn eclipse_rm_gem_alloc(
         };
     }
     NV_OK
+}
+/// The card's own heap figures, for the line a refused VRAM `GEM_NEW`
+/// leaves. `None` is a card that cannot answer, which is the default: the
+/// refusal then says nothing about the heap, as the real one does.
+#[no_mangle]
+extern "C" fn eclipse_rm_fb_heap(_inst: u32, total_kb: *mut u32, free_kb: *mut u32) -> u32 {
+    let mut f = FAKE_RM.lock();
+    f.calls.push("fb_heap");
+    match f.fb_heap {
+        Some((total, free)) => {
+            unsafe {
+                *total_kb = total;
+                *free_kb = free;
+            }
+            NV_OK
+        }
+        None => NV_ERR_NOT_SUPPORTED,
+    }
 }
 #[no_mangle]
 extern "C" fn eclipse_rm_gem_map_cpu(
