@@ -1457,4 +1457,118 @@ mod tests {
         assert_eq!(gem_new_handle(0xC030_6481, &back), None, "not GEM_NEW");
         assert_eq!(gem_new_handle(GEM_NEW, &back[..10]), None, "short");
     }
+
+    /// The questions the DRM core asks a card only on NVIDIA's paths (the
+    /// `EXEC` queue, nvkms, the console bring-up, the output poll): a card
+    /// that answers none of them must read as "not this card's business"
+    /// everywhere. A default that said yes would hold a virtio-gpu client
+    /// for a bring-up that never comes, or send its ioctls down a message
+    /// path it has no server for.
+    #[test]
+    fn every_nvidia_only_question_has_a_harmless_default() {
+        let dev = BareDrm::new();
+        assert!(dev.exec_cpu_waits(0x1000, 100).is_none());
+        assert!(!dev.takes_ioctl_messages());
+        assert_eq!(dev.ioctl_message(0xC028_6452, &[0u8; 40], 100), Err(38));
+        assert!(dev.exec_cpu_waits_message(&[0u8; 40], 100).is_none());
+        assert!(dev.job_pids(7, true).is_empty());
+        assert!(dev.job_pids(7, false).is_empty());
+        assert!(dev.build_console_gr_ladder().is_empty());
+        assert!(dev.nvkms_load().is_empty());
+        assert!(dev.hw_frame_count().is_none(), "the vblank stays synthetic");
+        assert!(dev.display_modes().is_empty(), "the firmware mode stays");
+        assert!(!dev.poll_connectors(), "no hotplug without a probe");
+        assert!(!dev.drives_own_display());
+        assert!(!dev.scans_out_block_linear());
+        assert!(dev.set_display_mode(1920, 1080, 60, 1, true).is_none());
+        assert!(dev.set_display_mode(1920, 1080, 60, 1, false).is_none());
+        assert!(!dev.reap_service());
+        assert!(dev.scanout_liveness("test").is_empty());
+        assert!(
+            dev.console_gpu_ready().is_none(),
+            "nobody waits for a console bring-up on this card"
+        );
+        assert!(!dev.scanout_flip_pending());
+        dev.nouveau_file_closed(0x1234);
+    }
+
+    /// A tiled framebuffer is the driver's to take: without an override, a
+    /// linear one goes to `create_fb` and a block-linear one is refused, so
+    /// the compositor falls back to linear.
+    #[test]
+    fn a_driver_without_tiled_scanout_takes_only_linear_framebuffers() {
+        struct Linear(Mutex<Vec<(u32, u32, u32, u32)>>);
+        impl Scheme for Linear {
+            fn name(&self) -> &str {
+                "linear-only"
+            }
+        }
+        impl DrmScheme for Linear {
+            fn get_caps(&self) -> DrmCaps {
+                BareDrm::new().get_caps()
+            }
+            fn create_fb(&self, handle_id: u32, w: u32, h: u32, pitch: u32) -> Option<u32> {
+                self.0.lock().push((handle_id, w, h, pitch));
+                Some(42)
+            }
+            fn page_flip(&self, _fb_id: u32) -> bool {
+                false
+            }
+            fn set_cursor(&self, _crtc: u32, _x: i32, _y: i32, _handle: u32, _flags: u32) -> bool {
+                false
+            }
+            fn wait_vblank(&self, _crtc_id: u32) -> bool {
+                false
+            }
+            fn get_resources(&self) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+            fn get_connector(&self, _id: u32) -> Option<DrmConnector> {
+                None
+            }
+            fn get_crtc(&self, _id: u32) -> Option<DrmCrtc> {
+                None
+            }
+            fn get_plane(&self, _id: u32) -> Option<DrmPlane> {
+                None
+            }
+            fn get_planes(&self) -> Vec<u32> {
+                Vec::new()
+            }
+            #[allow(clippy::too_many_arguments)]
+            fn set_plane(
+                &self,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: i32,
+                _: i32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+                _: u32,
+            ) -> bool {
+                false
+            }
+        }
+        let dev = Linear(Mutex::new(Vec::new()));
+        assert_eq!(dev.create_fb_tiled(5, 640, 480, 2560, None), Some(42));
+        assert_eq!(&*dev.0.lock(), &[(5, 640, 480, 2560)]);
+        for h in [0u8, 4, 5] {
+            assert_eq!(dev.create_fb_tiled(5, 640, 480, 2560, Some(h)), None);
+        }
+        assert_eq!(dev.0.lock().len(), 1, "a tiled fb never reached create_fb");
+    }
+
+    /// The per-file ioctl entry of a driver that keeps nothing per file is
+    /// the per-process one, request and argument unchanged.
+    #[test]
+    fn the_per_file_ioctl_defaults_to_the_owned_one() {
+        let dev = BareDrm::new();
+        assert_eq!(dev.ioctl_file(0xc1, 0xfeed, 4242, 0x99), Ok(0xc1));
+        assert_eq!(&*dev.ioctls.lock(), &[(0xc1, 0xfeed)]);
+        assert_eq!(NoIoctlDrm.ioctl_file(0xc1, 0, 4242, 0x99), Err(38));
+    }
 }

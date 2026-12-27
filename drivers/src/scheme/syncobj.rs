@@ -62,6 +62,10 @@ mod fence_irq;
 pub use fence_irq::{
     fence_irq, fence_irq_gen, fence_irq_live, fence_irq_stats_line, fence_irq_wake, FenceIrqWake,
 };
+#[cfg(all(test, not(feature = "process")))]
+pub(crate) use fence_irq::{
+    reset_for_test as fence_irq_reset_for_test, vetoed_for_test as fence_irq_vetoed_for_test,
+};
 
 struct Syncobj {
     handle: u32,

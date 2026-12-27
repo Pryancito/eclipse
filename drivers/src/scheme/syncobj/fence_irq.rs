@@ -153,6 +153,21 @@ pub fn fence_irq_stats_line() -> alloc::string::String {
     )
 }
 
+/// Put the interrupt state back as a fresh boot has it: no interrupt seen,
+/// none given up. A test that drives a driver into giving its interrupt up
+/// sets [`VETO`] for the rest of the binary otherwise.
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    VETO.store(false, Ordering::Release);
+    LIVE.store(false, Ordering::Release);
+}
+
+/// Whether a driver gave its interrupt up ([`fence_irq`] with `false`).
+#[cfg(test)]
+pub(crate) fn vetoed_for_test() -> bool {
+    VETO.load(Ordering::Acquire)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

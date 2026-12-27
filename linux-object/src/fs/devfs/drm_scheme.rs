@@ -7186,3 +7186,8 @@ mod zero_copy_scanout_tests;
 /// hold, EPERM for a `NO_SHARE` object.
 #[cfg(test)]
 mod prime_export_tests;
+
+/// The holds `sys_ioctl` runs ahead of a nouveau ioctl
+/// (`console_bringup_sleep`, `exec_wait_sleep`), driven with a fake card.
+#[cfg(test)]
+mod cold_card_and_exec_wait_tests;
