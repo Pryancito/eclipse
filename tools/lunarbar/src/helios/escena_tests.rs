@@ -559,3 +559,37 @@ fn what_is_not_a_scene_is_not_salvaged_into_one() {
     assert!(Escena::leer_tolerante("hola").is_err());
     assert!(Escena::leer_tolerante("{}").is_err());
 }
+
+/// A hole names a series and which of its three readings it wants. Anything
+/// else is a scene Helios refuses, which is what stops a misspelt series from
+/// showing a flat zero for ever.
+#[test]
+fn a_hole_names_a_series_and_one_of_its_three_readings() {
+    assert_eq!(hueco("fps"), Some((Serie::Fps, Lectura::Ahora)));
+    assert_eq!(hueco("fps_max"), Some((Serie::Fps, Lectura::Maximo)));
+    assert_eq!(hueco("cpu_min"), Some((Serie::Cpu, Lectura::Minimo)));
+    for malo in [
+        "",
+        "fps_",
+        "_max",
+        "max",
+        "fps_medio",
+        "FPS",
+        "fpsmax",
+        "fps_max_min",
+    ] {
+        assert!(hueco(malo).is_none(), "«{malo}» was taken for a hole");
+    }
+    // Every series has its three, and the text check accepts exactly those.
+    assert_eq!(huecos_todos().len(), Serie::ALL.len() * 3);
+    for h in huecos_todos() {
+        let el = Elemento {
+            tipo: "texto".into(),
+            x: 1.0,
+            y: 1.0,
+            texto: format!("{{{h}}}"),
+            ..Default::default()
+        };
+        assert_eq!(revisar_elemento(&el), Ok(()), "«{h}»");
+    }
+}

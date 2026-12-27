@@ -522,3 +522,41 @@ fn a_label_centred_on_its_key_lands_inside_the_key() {
         arriba_tecla + alto_tecla
     );
 }
+
+/// Helios draws as fast as it can, so on his machine the meter reads over a
+/// thousand frames a second where the natural scale is 240. A bar pinned at
+/// full is not a measurement, so the scale grows to the highest reading.
+#[test]
+fn a_bar_with_no_scale_of_its_own_grows_to_what_it_has_measured() {
+    let el = Elemento {
+        tipo: "barra".into(),
+        x: 0.0,
+        y: 0.0,
+        ancho: 100.0,
+        alto: 10.0,
+        serie: "fps".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    let mut m = Medidas::new(16);
+    m.muestrear(0.0, 1.0, Some(1120.0), false);
+    // Not pinned at full: the scale is the reading itself, so the bar is full
+    // of a scale that means something, and a slower frame is visibly shorter.
+    assert_eq!(tope(&el, &m, Serie::Fps), 1120.0);
+    m.muestrear(1.0, 2.0, Some(560.0), false);
+    assert_eq!(tope(&el, &m, Serie::Fps), 1120.0);
+    assert!((fraccion(&el, &m, Serie::Fps) - 0.5).abs() < 0.01);
+
+    // Below the natural scale it does NOT shrink: a meter that redrew its own
+    // axis every frame would make a steady machine look like a wild one.
+    let mut lenta = Medidas::new(16);
+    lenta.muestrear(0.0, 16.0, Some(60.0), false);
+    assert_eq!(tope(&el, &lenta, Serie::Fps), Serie::Fps.escala());
+
+    // And a scene that asked for a scale gets exactly that one.
+    let suyo = Elemento {
+        maximo: 90.0,
+        ..el.clone()
+    };
+    assert_eq!(tope(&suyo, &m, Serie::Fps), 90.0);
+}

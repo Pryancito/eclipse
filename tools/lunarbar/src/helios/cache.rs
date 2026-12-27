@@ -70,6 +70,11 @@ struct Entrada {
     /// served: a better model is a reason to compose again, and a word whose
     /// cached scene was made by the 1.5B should not pin that for ever.
     modelo: String,
+    /// The format it was composed under: `ollama::huella_del_formato()`. An
+    /// entry from another format is kept but not served. Missing on an entry
+    /// written before this existed, which is exactly the case it is for.
+    #[serde(default)]
+    formato: String,
     /// The scene, exactly as the model wrote it.
     escena: String,
 }
@@ -79,6 +84,9 @@ pub fn leer(palabra: &str, modelo: &str) -> Option<String> {
     let s = std::fs::read_to_string(fichero(palabra)).ok()?;
     let e: Entrada = serde_json::from_str(&s).ok()?;
     if !crate::helios::ollama::coincide(&e.modelo, modelo) {
+        return None;
+    }
+    if e.formato != crate::helios::ollama::huella_del_formato() {
         return None;
     }
     Some(e.escena)
@@ -94,6 +102,7 @@ pub fn guardar(palabra: &str, modelo: &str, escena: &str) {
     let e = Entrada {
         palabra: palabra.trim().to_string(),
         modelo: modelo.to_string(),
+        formato: crate::helios::ollama::huella_del_formato(),
         escena: escena.to_string(),
     };
     let Ok(s) = serde_json::to_string(&e) else {

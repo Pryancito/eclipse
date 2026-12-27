@@ -146,3 +146,48 @@ fn a_missing_cache_directory_is_not_an_error() {
     guardar("p", "m", "{}");
     assert_eq!(cuantas(), 1);
 }
+
+// ── la huella del formato ───────────────────────────────────────────────────
+
+/// A scene composed under the old format is still drawable, so nothing
+/// complains: it just goes on missing whatever was added. The fps meter
+/// cached before `{fps_max}` existed would have written `{fps}` three times
+/// for ever, on the one machine where it had already been seen.
+#[test]
+fn a_scene_composed_under_another_format_is_not_served() {
+    let _d = Dir::nueva("formato");
+    guardar("medidor de fps", "qwen3-coder", r#"{"ancho":1}"#);
+    assert_eq!(
+        leer("medidor de fps", "qwen3-coder").as_deref(),
+        Some(r#"{"ancho":1}"#)
+    );
+
+    // The same entry with another format's stamp, which is what a cache
+    // written by yesterday's Helios is.
+    let crudo = std::fs::read_to_string(fichero("medidor de fps")).unwrap();
+    let huella = crate::helios::ollama::huella_del_formato();
+    assert!(crudo.contains(&huella), "the stamp is not on the entry");
+    std::fs::write(
+        fichero("medidor de fps"),
+        crudo.replace(&huella, "0000000000000000"),
+    )
+    .unwrap();
+    assert_eq!(leer("medidor de fps", "qwen3-coder"), None);
+
+    // And an entry from before there was a stamp at all.
+    std::fs::write(
+        fichero("medidor de fps"),
+        r#"{"palabra":"medidor de fps","modelo":"qwen3-coder","escena":"{}"}"#,
+    )
+    .unwrap();
+    assert_eq!(leer("medidor de fps", "qwen3-coder"), None);
+}
+
+/// The stamp is of the format, not of one request: two words must not get
+/// different stamps, or nothing would ever be served from the cache.
+#[test]
+fn the_stamp_is_the_formats_and_not_one_requests() {
+    let h = crate::helios::ollama::huella_del_formato();
+    assert_eq!(h, crate::helios::ollama::huella_del_formato());
+    assert_eq!(h.len(), 16);
+}

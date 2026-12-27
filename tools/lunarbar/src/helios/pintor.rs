@@ -13,7 +13,9 @@
 //! on a machine with no compositor and get exactly what the screen would show.
 
 use crate::draw::Canvas;
-use crate::helios::escena::{color, Elemento, Escena, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM};
+use crate::helios::escena::{
+    color, Elemento, Escena, Lectura, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM,
+};
 use crate::helios::medidas::Medidas;
 
 /// Default stroke width where a scene names none.
@@ -165,12 +167,23 @@ pub fn pintar(cv: &mut Canvas, es: &Escena, m: &Medidas) {
 
 /// How full a bar is: the series over its full scale, clamped.
 fn fraccion(el: &Elemento, m: &Medidas, s: Serie) -> f32 {
-    let max = if el.maximo > 0.0 {
-        el.maximo
-    } else {
-        s.escala()
-    };
-    (m.valor(s) / max).clamp(0.0, 1.0)
+    (m.valor(s) / tope(el, m, s)).clamp(0.0, 1.0)
+}
+
+/// The full scale of a bar or a graph.
+///
+/// The scene's own `maximo` when it gave one. Otherwise the series' natural
+/// scale, RAISED to the highest reading of the run if that is higher: Helios
+/// draws as fast as it can and asks nothing of the monitor (Moebius asked for
+/// it that way), so a window on his machine reads 1120 fps where the natural
+/// scale is 240, and a bar pinned at full tells nobody anything. Growing to
+/// fit keeps it a measurement instead of an ornament.
+pub fn tope(el: &Elemento, m: &Medidas, s: Serie) -> f32 {
+    if el.maximo > 0.0 {
+        return el.maximo;
+    }
+    let visto = m.extremo(s, Lectura::Maximo);
+    s.escala().max(visto)
 }
 
 /// What a shape is drawn with this frame: its colour, its alpha, and where it

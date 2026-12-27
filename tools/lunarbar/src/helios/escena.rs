@@ -87,6 +87,16 @@ impl Serie {
         Serie::ALL.iter().copied().find(|s| s.nombre() == nombre)
     }
 
+    /// The three names a scene may write for this series: the reading now,
+    /// and the highest and lowest of the window Helios keeps.
+    pub fn huecos(self) -> [String; 3] {
+        [
+            self.nombre().to_string(),
+            format!("{}_max", self.nombre()),
+            format!("{}_min", self.nombre()),
+        ]
+    }
+
     /// What a bar's `maximo` defaults to when the scene leaves it out: the
     /// natural full scale of the series, not a guess.
     pub fn escala(self) -> f32 {
@@ -99,6 +109,37 @@ impl Serie {
             Serie::Cpu | Serie::Mem => 100.0,
         }
     }
+}
+
+/// Which of a series' three readings a hole asks for.
+///
+/// An fps meter wants the highest and the lowest of the run as much as the
+/// one of this instant; with only `{fps}` to name, the model wrote it three
+/// times and the window said the same number under «Maximo» and «Minimo».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lectura {
+    Ahora,
+    Maximo,
+    Minimo,
+}
+
+/// The series and the reading a `{...}` hole names, or `None` if it names no
+/// measurement Helios takes.
+pub fn hueco(nombre: &str) -> Option<(Serie, Lectura)> {
+    if let Some(s) = Serie::de(nombre) {
+        return Some((s, Lectura::Ahora));
+    }
+    let (raiz, cual) = match nombre.rsplit_once('_') {
+        Some((r, "max")) => (r, Lectura::Maximo),
+        Some((r, "min")) => (r, Lectura::Minimo),
+        _ => return None,
+    };
+    Serie::de(raiz).map(|s| (s, cual))
+}
+
+/// Every hole a scene may write, for the schema and for the instruction.
+pub fn huecos_todos() -> Vec<String> {
+    Serie::ALL.iter().flat_map(|s| s.huecos()).collect()
 }
 
 /// The shapes a scene is built from.
@@ -610,11 +651,10 @@ fn huecos_conocidos(s: &str) -> Result<(), String> {
                 return Err("«texto» has a «{» that is never closed".into());
             };
             let nombre = &s[i + 1..i + 1 + fin];
-            if Serie::de(nombre).is_none() {
-                let lista: Vec<&str> = Serie::ALL.iter().map(|s| s.nombre()).collect();
+            if hueco(nombre).is_none() {
                 return Err(format!(
                     "«texto» asks for «{{{nombre}}}», which Helios does not measure; it has {}",
-                    lista.join(", ")
+                    huecos_todos().join(", ")
                 ));
             }
             i += fin + 2;
