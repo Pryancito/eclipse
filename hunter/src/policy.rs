@@ -524,7 +524,7 @@ pub fn is_syscall_allowed(pid: u64, syscall_num: u32) -> Result<(), bool> {
 pub fn add_untrusted_exec_prefix(prefix: String) {
     let canon = canonicalize_prefix(&prefix);
     let mut list = UNTRUSTED_EXEC_PREFIXES.lock();
-    if !list.iter().any(|p| *p == canon) {
+    if !list.contains(&canon) {
         list.push(canon);
     }
 }
@@ -625,7 +625,7 @@ pub fn add_trusted_exec_path(path: String) {
     }
     let canon = canonicalize(&path);
     let mut list = TRUSTED_EXEC_PATHS.lock();
-    if !list.iter().any(|p| *p == canon) {
+    if !list.contains(&canon) {
         record(
             0,
             Severity::Notice,
@@ -644,7 +644,7 @@ pub fn add_trusted_exec_prefix(prefix: String) {
     }
     let canon = canonicalize_prefix(&prefix);
     let mut list = TRUSTED_EXEC_PREFIXES.lock();
-    if !list.iter().any(|p| *p == canon) {
+    if !list.contains(&canon) {
         record(
             0,
             Severity::Notice,
@@ -703,12 +703,12 @@ pub fn exec_allowlist_active() -> bool {
 /// canonicalized first so a traversal cannot masquerade as a trusted program.
 pub fn is_exec_listed(path: &str) -> bool {
     let canon = canonicalize(path);
-    TRUSTED_EXEC_PATHS.lock().iter().any(|p| *p == canon)
+    TRUSTED_EXEC_PATHS.lock().contains(&canon)
         || TRUSTED_EXEC_PREFIXES
             .lock()
             .iter()
             .any(|p| canon.starts_with(p.as_str()))
-        || LEARNED_EXEC_PATHS.lock().iter().any(|p| *p == canon)
+        || LEARNED_EXEC_PATHS.lock().contains(&canon)
 }
 
 /// Returns `true` if `path` is trusted, or the allowlist is inactive.
@@ -788,7 +788,7 @@ pub fn learn_exec_path(path: &str) -> bool {
     // not: that check released the list lock before this one took it, so two
     // CPUs exec'ing the same new program both got past it. Without this line
     // they both push, and the allowlist grows a duplicate entry per race.
-    if learned.len() >= MAX_LEARNED_EXEC || learned.iter().any(|p| *p == canon) {
+    if learned.len() >= MAX_LEARNED_EXEC || learned.contains(&canon) {
         return false;
     }
     learned.push(canon);
@@ -818,7 +818,7 @@ pub fn restore_learned_exec_path(path: &str) -> bool {
 pub fn add_blacklisted_exec_path(path: String) {
     let canon = canonicalize(&path);
     let mut list = BLACKLISTED_EXEC_PATHS.lock();
-    if !list.iter().any(|p| *p == canon) {
+    if !list.contains(&canon) {
         record(
             0,
             Severity::Notice,
@@ -834,7 +834,7 @@ pub fn add_blacklisted_exec_path(path: String) {
 pub fn add_blacklisted_exec_prefix(prefix: String) {
     let canon = canonicalize_prefix(&prefix);
     let mut list = BLACKLISTED_EXEC_PREFIXES.lock();
-    if !list.iter().any(|p| *p == canon) {
+    if !list.contains(&canon) {
         record(
             0,
             Severity::Notice,
@@ -854,7 +854,7 @@ pub fn blacklisted_exec_count() -> usize {
 /// Returns `true` if `path` is on the exec blacklist (canonicalized first).
 pub fn is_exec_blacklisted(path: &str) -> bool {
     let canon = canonicalize(path);
-    BLACKLISTED_EXEC_PATHS.lock().iter().any(|p| *p == canon)
+    BLACKLISTED_EXEC_PATHS.lock().contains(&canon)
         || BLACKLISTED_EXEC_PREFIXES
             .lock()
             .iter()
