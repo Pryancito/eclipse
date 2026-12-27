@@ -395,3 +395,28 @@ pub mod check {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(op: u32, reqid: u32) -> Msg {
+        Msg {
+            op,
+            reqid,
+            ..Msg::default()
+        }
+    }
+
+    /// The escapes go to the pool, lending or not; a close (no answer
+    /// waited on) and every other request stay on the FIFO's thread, in
+    /// order.
+    #[test]
+    fn only_an_escape_that_is_answered_goes_to_the_pool() {
+        assert!(escape(&req(remote::op::RM_ESCAPE, 1)));
+        assert!(escape(&req(remote::op::RM_ESCAPE_LENDING, 2)));
+        assert!(!escape(&req(remote::op::RM_ESCAPE, NO_REPLY)));
+        assert!(!escape(&req(remote::op::RM_ESCAPE_LENDING, NO_REPLY)));
+        assert!(!escape(&req(remote::op::RM_ESCAPE + 0x1000, 1)));
+    }
+}

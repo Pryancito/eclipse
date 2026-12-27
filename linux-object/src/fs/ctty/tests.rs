@@ -506,3 +506,94 @@ fn the_group_zero_of_tiocspgrp_is_no_group_and_not_einval() {
     assert_eq!(tiocspgrp_verdict(&leader, &tty, leader.id() as i32), Ok(()));
     on_exit(&leader);
 }
+
+/// What a log line names a terminal by: the name its device node has.
+#[test]
+fn a_terminal_reads_in_a_log_as_its_device_name() {
+    assert_eq!(alloc::format!("{:?}", Ctty::Vt(0)), "tty1");
+    assert_eq!(alloc::format!("{:?}", Ctty::Vt(6)), "tty7");
+    let (_m, _file, pair) = a_pts();
+    let id = pair.id();
+    let tty = Ctty::Pty(pair);
+    assert_eq!(alloc::format!("{:?}", tty), alloc::format!("pts/{}", id));
+    assert_eq!(tty.tty_nr(), new_encode_dev(PTS_MAJOR, id as u64));
+}
+
+/// Either end of a VT names the VT: a shell's stdout (`Stdout`) is a
+/// terminal as much as its stdin is, which is what `isatty(1)` and a
+/// `TIOCGPGRP` on fd 1 ask.
+#[test]
+fn both_ends_of_a_vt_are_that_vt() {
+    let vt = 6usize;
+    let input: Arc<dyn INode> = stdio::vt_stdin(vt);
+    let output: Arc<dyn INode> = stdio::vt_stdout(vt);
+    assert_eq!(of_inode(&input), Some((Ctty::Vt(vt as u8), false)));
+    assert_eq!(of_inode(&output), Some((Ctty::Vt(vt as u8), false)));
+    let not_a_tty: Arc<dyn INode> = dev_tty_node();
+    assert_eq!(of_inode(&not_a_tty), None, "/dev/tty itself is no terminal");
+}
+
+/// `/dev/tty` as a node: told apart from every terminal by its type, and
+/// stats as 5:0 (`TTYAUX_MAJOR`), as Linux's does.
+#[test]
+fn dev_tty_is_known_by_its_type_and_stats_as_5_0() {
+    let node = dev_tty_node();
+    assert!(is_dev_tty(&*node));
+    assert!(!is_dev_tty(&*stdio::vt_stdin(0)));
+    assert!(!is_dev_tty(&*stdio::current_vt_tty()));
+    let m = node.metadata().unwrap();
+    assert_eq!(m.type_, FileType::CharDevice);
+    assert_eq!(m.rdev, make_rdev(5, 0));
+    assert_eq!(m.mode, 0o666);
+    assert!(node.poll().unwrap().write, "its I/O is VT 0's");
+}
+
+/// An open of `/dev/tty` is the opener's controlling terminal, and ENXIO
+/// for a process that has none, as `tty_open_current_tty` answers.
+#[test]
+fn opening_dev_tty_reaches_the_callers_own_terminal_or_is_enxio() {
+    // VT 6's session and foreground group: shared with stdio's VT node
+    // tests, so both take the VT lock.
+    const VT: usize = 6;
+    let _g = stdio::vt_test_sync::vt_test_lock();
+    let nobody = a_process(42_850);
+    assert_eq!(
+        controlling_inode(nobody.linux()).err(),
+        Some(LxError::ENXIO),
+        "no controlling terminal"
+    );
+
+    let shell = a_process(42_851);
+    attach_console(&shell, VT);
+    let node = controlling_inode(shell.linux()).unwrap();
+    let stdin = node.downcast_ref::<Stdin>().expect("the VT's own node");
+    assert_eq!(stdin.vt(), VT);
+    on_exit(&shell);
+
+    let leader = a_process(42_852);
+    let (_m, file, pair) = a_pts();
+    on_open(&leader, &*file, OpenFlags::RDWR, "");
+    let node = controlling_inode(leader.linux()).unwrap();
+    let slave = node.downcast_ref::<PtySlave>().expect("the pty's slave");
+    assert!(Arc::ptr_eq(slave.pair(), &pair));
+    on_exit(&leader);
+}
+
+/// `TIOCGPGRP` carried out on the VT the checks were made on reads that
+/// VT's foreground group, whichever VT is on screen.
+#[test]
+fn a_vt_ioctl_reads_the_named_vt() {
+    const VT: usize = 6;
+    let _g = stdio::vt_test_sync::vt_test_lock();
+    let before = stdio::vt_foreground_pgrp(VT);
+    stdio::set_vt_foreground_pgrp(VT, 4321);
+    let mut pgrp: i32 = 0;
+    let got = vt_ioctl(
+        VT as u8,
+        crate::fs::ioctl::TIOCGPGRP as u32,
+        &mut pgrp as *mut i32 as usize,
+    );
+    stdio::set_vt_foreground_pgrp(VT, before);
+    assert_eq!(got, Ok(0));
+    assert_eq!(pgrp, 4321);
+}

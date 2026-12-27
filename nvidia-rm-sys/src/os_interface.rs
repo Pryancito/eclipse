@@ -1168,7 +1168,10 @@ pub extern "C" fn os_release_spinlock(handle: *mut c_void, _old_irql: NvU64) {
 
 // Mutex: same busy-wait primitive as the spinlock above (no sleeping
 // available at this layer yet); `os_cond_acquire_mutex` is the one
-// non-blocking variant, using try-lock semantics.
+// non-blocking variant, using try-lock semantics. Every `os_cond_acquire_*`
+// that finds its lock taken answers NV_ERR_TIMEOUT_RETRY, as os-interface.c
+// does: nvport and the RM compare with NV_OK, but a "busy, try again" that
+// says "timed out" sends anyone reading a status log the wrong way.
 #[no_mangle]
 pub extern "C" fn os_alloc_mutex(handle: *mut *mut c_void) -> NV_STATUS {
     os_alloc_spinlock(handle)
@@ -1187,7 +1190,7 @@ pub extern "C" fn os_cond_acquire_mutex(handle: *mut c_void) -> NV_STATUS {
     let lock = unsafe { &*(handle as *const AtomicBool) };
     match lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
         Ok(_) => NV_OK,
-        Err(_) => NV_ERR_TIMEOUT,
+        Err(_) => NV_ERR_TIMEOUT_RETRY,
     }
 }
 #[no_mangle]
@@ -1246,7 +1249,7 @@ pub extern "C" fn os_cond_acquire_semaphore(handle: *mut c_void) -> NV_STATUS {
     {
         NV_OK
     } else {
-        NV_ERR_TIMEOUT
+        NV_ERR_TIMEOUT_RETRY
     }
 }
 #[no_mangle]
@@ -1320,7 +1323,7 @@ pub extern "C" fn os_cond_acquire_rwlock_read(handle: *mut c_void) -> NV_STATUS 
     {
         NV_OK
     } else {
-        NV_ERR_TIMEOUT
+        NV_ERR_TIMEOUT_RETRY
     }
 }
 #[no_mangle]
@@ -1332,7 +1335,7 @@ pub extern "C" fn os_cond_acquire_rwlock_write(handle: *mut c_void) -> NV_STATUS
     {
         NV_OK
     } else {
-        NV_ERR_TIMEOUT
+        NV_ERR_TIMEOUT_RETRY
     }
 }
 #[no_mangle]
@@ -2305,3 +2308,8 @@ mod escape_suffix_tests {
         assert_eq!(escape_suffix(true, 0x27, 7), " in escape 0x27");
     }
 }
+
+/// The freestanding string, memory, lock, PCI-config and port primitives
+/// above, against what os-interface.c does with the same calls.
+#[cfg(test)]
+mod primitive_tests;

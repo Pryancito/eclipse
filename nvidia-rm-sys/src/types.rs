@@ -34,6 +34,9 @@ pub const NV_ERR_NOT_READY: NV_STATUS = 0x00000055;
 pub const NV_ERR_NOT_SUPPORTED: NV_STATUS = 0x00000056;
 pub const NV_ERR_OPERATING_SYSTEM: NV_STATUS = 0x00000059;
 pub const NV_ERR_TIMEOUT: NV_STATUS = 0x00000065;
+/// What a try-lock that found the lock taken answers (os-interface.c's
+/// `os_cond_acquire_*`), as opposed to a wait that ran out of time.
+pub const NV_ERR_TIMEOUT_RETRY: NV_STATUS = 0x00000066;
 
 pub type c_void = core::ffi::c_void;
 pub type c_char = core::ffi::c_char;
