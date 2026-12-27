@@ -172,7 +172,18 @@ fn elegir(tarjetas: &[(usize, String)]) -> (Option<usize>, Option<String>) {
 /// The same choice `helios --gpu` reports, made once more here rather than
 /// carried from there: the window is opened by a process that may never have
 /// run that command.
-pub fn elige_adaptador(inst: &wgpu::Instance) -> Option<(wgpu::Adapter, String)> {
+///
+/// A list, but a list of ONE unless a card was asked for.
+///
+/// It was nearly made to try the next card when one refuses -- on 27-dic his
+/// card 0 answered «Not enough memory left.» on a machine where it had been
+/// painting hours earlier -- and that would have been wrong. **His two 2060
+/// SUPERs are not interchangeable**: one of them computes wrong in the SM 26,
+/// and a Helios that quietly moved to it would draw a scene that looks right
+/// and is not. A refusal with nothing asked for stays on the CPU painter,
+/// which is slower and honest, and the message says the other card is there
+/// and how to ask for it.
+pub fn candidatos(inst: &wgpu::Instance) -> Vec<(wgpu::Adapter, String)> {
     let todos: Vec<wgpu::Adapter> = inst.enumerate_adapters(wgpu::Backends::VULKAN);
     let tarjetas: Vec<(usize, String)> = todos
         .iter()
@@ -180,13 +191,40 @@ pub fn elige_adaptador(inst: &wgpu::Instance) -> Option<(wgpu::Adapter, String)>
         .filter(|(_, a)| sirve(&a.get_info()))
         .map(|(i, a)| (i, describe(&a.get_info())))
         .collect();
-    let (cual, nombre) = elegir(&tarjetas);
-    let (cual, nombre) = (cual?, nombre?);
-    let mut todos = todos;
-    if cual >= todos.len() {
-        return None;
+    let orden = orden_a_probar(&tarjetas);
+    let mut por_numero: Vec<Option<wgpu::Adapter>> = todos.into_iter().map(Some).collect();
+    orden
+        .into_iter()
+        .filter_map(|(i, nombre)| {
+            por_numero
+                .get_mut(i)
+                .and_then(|a| a.take())
+                .map(|a| (a, nombre))
+        })
+        .collect()
+}
+
+/// Which cards to try and in what order, over the cards and nothing else.
+///
+/// Apart from [`candidatos`] so that it can be tested without a card.
+fn orden_a_probar(tarjetas: &[(usize, String)]) -> Vec<(usize, String)> {
+    if apagado_a_mano() {
+        return Vec::new();
     }
-    Some((todos.swap_remove(cual), nombre))
+    match pedida() {
+        Some(p) => tarjetas
+            .iter()
+            .filter(|(i, d)| es_la_pedida(&p, *i, d))
+            .map(|(i, d)| (*i, con_numero(*i, d)))
+            .collect(),
+        // The first card and no other. See the note above: the second is
+        // named in the message, never taken.
+        None => tarjetas
+            .first()
+            .map(|(i, d)| (*i, con_numero(*i, d)))
+            .into_iter()
+            .collect(),
+    }
 }
 
 /// What `helios --gpu` prints: what there is, and what would be done with it.
@@ -202,6 +240,28 @@ pub fn informe() -> String {
         s.push_str("wgpu sees:\n");
         for (i, l) in v.lineas.iter().enumerate() {
             s.push_str(&format!("  {i} - {l}\n"));
+        }
+    }
+    // Ask each card for a device, which is the thing that was failing: on
+    // 27-dic his card 0 was LISTED and then answered «Not enough memory
+    // left.», and the message sent him here, where listing was all that
+    // happened. A device is opened and dropped at once; it costs the card a
+    // moment and tells him which one refuses and with what words.
+    let intentos = prueba_cada_tarjeta();
+    if !intentos.is_empty() {
+        s.push_str("Asking each card for a device, which is what drawing needs:\n");
+        for (n, r) in &intentos {
+            match r {
+                Ok(()) => s.push_str(&format!("  {n}: it opens.\n")),
+                Err(e) => s.push_str(&format!("  {n}: REFUSED, {e}\n")),
+            }
+        }
+        if intentos.iter().all(|(_, r)| r.is_err()) {
+            s.push_str(
+                "Every card refused, so Helios draws on the CPU. «Not enough memory\n\
+                 left» is the card's memory, not the machine's: something else on it\n\
+                 is holding the card (a model loaded in it, for one).\n",
+            );
         }
     }
     if v.lineas.len() > 1 {
@@ -233,3 +293,46 @@ pub fn informe() -> String {
 #[cfg(test)]
 #[path = "gpu_tests.rs"]
 mod tests;
+
+/// Open and drop a device on every card, and say what each answered.
+///
+/// This is `helios --gpu`'s doing, not the window's: a card that LISTS and
+/// then refuses to open is exactly the failure Moebius hit, and a report that
+/// only enumerates cannot show it.
+fn prueba_cada_tarjeta() -> Vec<(String, Result<(), String>)> {
+    let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    inst.enumerate_adapters(wgpu::Backends::VULKAN)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, a)| sirve(&a.get_info()))
+        .map(|(i, a)| {
+            let nombre = con_numero(i, &describe(&a.get_info()));
+            let r = pollster::block_on(a.request_device(&wgpu::DeviceDescriptor {
+                label: Some("helios --gpu"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                trace: wgpu::Trace::Off,
+            }))
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+            (nombre, r)
+        })
+        .collect()
+}
+
+/// The cards that are NOT the one Helios would use, named for the message it
+/// prints when that one refuses.
+///
+/// Said rather than taken, on purpose: see [`orden_a_probar`].
+pub fn las_demas() -> Vec<String> {
+    let v = mirar();
+    let inst = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+    inst.enumerate_adapters(wgpu::Backends::VULKAN)
+        .into_iter()
+        .enumerate()
+        .filter(|(i, a)| sirve(&a.get_info()) && Some(*i) != v.cual)
+        .map(|(i, a)| con_numero(i, &describe(&a.get_info())))
+        .collect()
+}

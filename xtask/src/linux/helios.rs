@@ -257,6 +257,72 @@ pub fn write_wrapper(localbin: &Path) {
     .unwrap();
 }
 
+/// The session wrapper: Helios as Eclipse's compositor, with labwc underneath
+/// as a net.
+///
+/// **This wrapper is the whole safety of the feature.** A compositor that
+/// does not come up leaves Moebius' everyday machine with no screen, and he
+/// is the only one who can test it. So it does not merely start Helios: it
+/// waits for Helios to say it has PAINTED (`/run/helios-vivo`, written by the
+/// session itself after its first frame), and if that has not happened within
+/// a few seconds -- Helios died, Helios hung, or Helios came up and never
+/// drew -- it kills it and `exec`s labwc in its place. Dying is the easy
+/// case; hanging is the one that would have cost him a reboot into a black
+/// screen.
+pub fn write_session_wrapper(localbin: &Path) {
+    fs::write(
+        localbin.join("eclipse-helios-sesion"),
+        "#!/bin/sh\n\
+         # Eclipse OS: the Helios session (desktop=helios), with labwc as the\n\
+         # net underneath. See xtask/src/linux/helios.rs.\n\
+         #\n\
+         # HELIOS_RAIZ and HELIOS_VIVO are not settings for anybody to use:\n\
+         # they are what lets the xtask RUN this script in a test box with a\n\
+         # fake heliosc and a fake labwc. A net nobody exercises is not a net.\n\
+         RAIZ=\"${HELIOS_RAIZ:-}\"\n\
+         LOG=\"$RAIZ/tmp/helios-sesion.log\"\n\
+         VIVO=\"${HELIOS_VIVO:-$RAIZ/run/helios-vivo}\"\n\
+         export HELIOS_VIVO=\"$VIVO\"\n\
+         : > \"$LOG\" 2>/dev/null || LOG=/dev/null\n\
+         rm -f \"$VIVO\" 2>/dev/null || true\n\
+         # Fall back to labwc, saying why. `exec`: labwc BECOMES this service,\n\
+         # so init's respawn watches the compositor that is actually running.\n\
+         caer() {\n\
+         \x20 echo \"eclipse-helios-sesion: $1; arranco labwc en su lugar\" >>\"$LOG\"\n\
+         \x20 if [ -n \"${HELIOS_PID:-}\" ]; then kill -9 \"$HELIOS_PID\" 2>/dev/null; fi\n\
+         \x20 if [ -x \"$RAIZ/usr/local/bin/labwc\" ]; then exec \"$RAIZ/usr/local/bin/labwc\"; fi\n\
+         \x20 if command -v labwc >/dev/null 2>&1; then exec labwc; fi\n\
+         \x20 echo 'eclipse-helios-sesion: tampoco hay labwc' >>\"$LOG\"\n\
+         \x20 sleep 5\n\
+         \x20 exit 127\n\
+         }\n\
+         command -v heliosc >/dev/null 2>&1 || caer 'no hay heliosc en esta imagen'\n\
+         heliosc --sesion >>\"$LOG\" 2>&1 &\n\
+         HELIOS_PID=$!\n\
+         # Ten seconds, looked at twice a second: enough for a cold modeset on\n\
+         # his two 2060, short enough that a black screen is not a wait he has\n\
+         # to sit through wondering whether it is coming back. The mark is\n\
+         # written by Helios AFTER its first frame, so this covers the three\n\
+         # ways it can fail: it died, it hung, or it came up and never drew.\n\
+         n=0\n\
+         while [ \"$n\" -lt 20 ]; do\n\
+         \x20 if [ -e \"$VIVO\" ]; then break; fi\n\
+         \x20 kill -0 \"$HELIOS_PID\" 2>/dev/null || caer 'Helios murio antes de pintar'\n\
+         \x20 sleep 0.5\n\
+         \x20 n=$((n + 1))\n\
+         done\n\
+         [ -e \"$VIVO\" ] || caer 'Helios no llego a pintar en 10 s'\n\
+         echo 'eclipse-helios-sesion: Helios pinta; la sesion es suya' >>\"$LOG\"\n\
+         # From here the service IS Helios: init respawns what this waits on.\n\
+         wait \"$HELIOS_PID\"\n\
+         rc=$?\n\
+         rm -f \"$VIVO\" 2>/dev/null || true\n\
+         exit \"$rc\"\n"
+            .as_bytes(),
+    )
+    .unwrap();
+}
+
 /// `heliosd.service`.
 ///
 /// `respawn`, so a model that takes the server down with it is a server that
@@ -270,7 +336,26 @@ pub fn write_service(svc_dir: &Path) {
           exec = /usr/local/bin/eclipse-helios\n\
           type = respawn\n\
           after = labwc\n\
-          desktop = labwc\n",
+          desktop = labwc,helios\n",
+    )
+    .unwrap();
+
+    // The Helios session itself. `after`/`requires`/`wait_*` are labwc's,
+    // because what they wait for is the hardware, not the compositor: seatd
+    // open, /dev/input settled (without udev, libinput scans the input nodes
+    // exactly once, so starting between the keyboard and the mouse leaves the
+    // late one dead for the whole session).
+    fs::write(
+        svc_dir.join("helios-sesion.service"),
+        b"# Helios as Eclipse's compositor (desktop=helios), with labwc as the net.\n\
+          exec = /usr/local/bin/eclipse-helios-sesion\n\
+          type = respawn\n\
+          after = seatd dbus\n\
+          requires = seatd\n\
+          wait_socket = /run/seatd.sock\n\
+          wait_path = /dev/input\n\
+          desktop = helios\n\
+          log = /tmp/helios-sesion.log\n",
     )
     .unwrap();
 }

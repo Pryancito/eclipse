@@ -604,7 +604,7 @@ fn a_service_file_parses_every_key_it_documents() {
     );
     assert_eq!(svc.kind, Kind::Respawn);
     assert_eq!(svc.after, vec!["seatd", "gtk-caches", "dbus"]);
-    assert_eq!(svc.desktop.as_deref(), Some("labwc"));
+    assert_eq!(svc.desktop, ["labwc"]);
     assert_eq!(svc.log.as_deref(), Some("/tmp/labwc.log"));
     assert_eq!(svc.wait_socket.as_deref(), Some("/run/seatd.sock"));
     assert_eq!(svc.wait_path.as_deref(), Some("/dev/input"));
@@ -2846,7 +2846,7 @@ wait_path = /dev/input/event0
     );
     assert_eq!(svc.kind, Kind::Respawn);
     assert_eq!(svc.after, ["seatd", "dbus"]);
-    assert_eq!(svc.desktop.as_deref(), Some("labwc"));
+    assert_eq!(svc.desktop, ["labwc"]);
     assert_eq!(
         svc.cmdline.as_deref(),
         Some("dbus.selftest"),
@@ -2864,7 +2864,7 @@ wait_path = /dev/input/event0
     assert_eq!(typo.wait_path, None);
     assert_eq!(typo.cmdline, None);
     assert_eq!(typo.udriver, None);
-    assert_eq!(typo.desktop, None);
+    assert!(typo.desktop.is_empty());
     assert_eq!(typo.log, None);
 }
 
@@ -3372,4 +3372,44 @@ fn oom_score_adj_protects_drivers_and_follows_the_file() {
     assert_eq!(mountd.oom_score_adj, Some(-1000));
     let wrong = parse_service("x", "exec = /bin/x\noom_score_adj = -2000\n").unwrap();
     assert_eq!(wrong.oom_score_adj, None);
+}
+
+/// A service can belong to more than one session.
+///
+/// `heliosd` answers Super+H under labwc AND under Helios' own session, and
+/// one tag per service would have meant two copies of the same service file
+/// drifting apart.
+#[test]
+fn un_servicio_puede_ser_de_dos_sesiones() {
+    let dos = parse_service(
+        "heliosd",
+        "exec = /usr/local/bin/eclipse-helios\ndesktop = labwc,helios\n",
+    )
+    .expect("parsea");
+    assert_eq!(dos.desktop, ["labwc", "helios"]);
+    let una = parse_service("solo", "exec = /bin/true\ndesktop = labwc\n").expect("parsea");
+    let ninguna = parse_service("siempre", "exec = /bin/true\n").expect("parsea");
+
+    // What `main` does with the tag: untagged always, tagged only under one
+    // of its own sessions.
+    let arranca =
+        |s: &Service, sesion: &str| s.desktop.is_empty() || s.desktop.iter().any(|d| d == sesion);
+    assert!(arranca(&dos, "helios") && arranca(&dos, "labwc"));
+    assert!(!arranca(&dos, "xorg"));
+    assert!(arranca(&una, "labwc") && !arranca(&una, "helios"));
+    assert!(arranca(&ninguna, "helios") && arranca(&ninguna, "xorg"));
+}
+
+/// Spaces work as well as commas: a file that reads either way is a file
+/// nobody has to remember.
+#[test]
+fn las_sesiones_se_separan_por_coma_o_por_espacio() {
+    for texto in [
+        "exec = /bin/true\ndesktop = labwc helios\n",
+        "exec = /bin/true\ndesktop = labwc, helios\n",
+        "exec = /bin/true\ndesktop = labwc,helios\n",
+    ] {
+        let s = parse_service("a", texto).expect("parsea");
+        assert_eq!(s.desktop, ["labwc", "helios"], "{texto:?}");
+    }
 }

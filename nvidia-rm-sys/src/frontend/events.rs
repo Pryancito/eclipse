@@ -128,7 +128,23 @@ impl Registrations {
     /// `os_info`. One registration per (client, fd); every failure answers
     /// `NV_ERR_INSUFFICIENT_RESOURCES`, as Linux maps them.
     fn alloc(&mut self, client: u32, os_info: usize, fd: u32) -> NV_STATUS {
-        if self.active_by_fd(client, fd).is_some() || self.list.len() >= MAX_REGISTRATIONS {
+        if self.active_by_fd(client, fd).is_some() {
+            return NV_ERR_INSUFFICIENT_RESOURCES;
+        }
+        if self.list.len() >= MAX_REGISTRATIONS {
+            // SAY IT, and at `warn!`, the kernel's default maximum. This
+            // ceiling is over EVERY open at once, so it is reached by how
+            // many clients are holding registrations, not by anything this
+            // one did -- and what the person sees is a card refusing to open
+            // for no reason they can see. The count is the whole diagnosis.
+            log::warn!(
+                "[nvrm] allocate_os_event refuses client {:#x} fd {}: {} registrations \
+                 held across every open, the ceiling. This is a per-machine limit \
+                 reached by all clients together, NOT the card running out of memory.",
+                client,
+                fd,
+                self.list.len()
+            );
             return NV_ERR_INSUFFICIENT_RESOURCES;
         }
         let id = self.next_id;

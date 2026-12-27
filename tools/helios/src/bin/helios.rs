@@ -873,7 +873,13 @@ fn caja() {
             // nothing at all arrives from the compositor.
             let n = unsafe { libc::poll(&mut pfd, 1, 100) };
             if n > 0 && pfd.revents & libc::POLLIN != 0 {
-                let _ = guard.read();
+                // A compositor that went away reads as «there is something»
+                // for ever. Without this, Helios spins on a dead socket
+                // printing one line per turn: measured here, a seven gigabyte
+                // log from one closed window.
+                if guard.read().is_err() {
+                    break;
+                }
             } else {
                 drop(guard);
             }
@@ -1154,6 +1160,11 @@ struct Ventana {
     /// and then tiny-skia, not a window that stops.
     #[cfg(feature = "gpu")]
     gpu: Option<helios::tarjeta::Grafico>,
+    /// Whether this compositor offers `zwp_linux_dmabuf_v1`. A card presents
+    /// on a Wayland surface by handing the compositor a buffer that lives in
+    /// the card's own memory, and that is what dmabuf is for. Nested Helios
+    /// does not offer it yet, and the honest answer there is the CPU painter.
+    dmabuf: bool,
 }
 
 impl Ventana {
@@ -1379,6 +1390,7 @@ fn ventana(es: Escena) {
         hecho: false,
         #[cfg(feature = "gpu")]
         gpu: None,
+        dmabuf: false,
     };
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
@@ -1402,7 +1414,7 @@ fn ventana(es: Escena) {
     // leaves `None`, which is the CPU painter.
     #[cfg(feature = "gpu")]
     {
-        st.gpu = helios::tarjeta::Grafico::nuevo(&conn, &sup, w0, h0);
+        st.gpu = helios::tarjeta::Grafico::nuevo(&conn, &sup, w0, h0, st.dmabuf);
         dice_la_tarjeta(st.gpu.as_ref().map(|g| g.nombre.as_str()));
     }
     #[cfg(not(feature = "gpu"))]
@@ -1433,7 +1445,13 @@ fn ventana(es: Escena) {
             };
             let n = unsafe { libc::poll(&mut pfd, 1, espera) };
             if n > 0 && pfd.revents & libc::POLLIN != 0 {
-                let _ = guard.read();
+                // A compositor that went away reads as «there is something»
+                // for ever. Without this, Helios spins on a dead socket
+                // printing one line per turn: measured here, a seven gigabyte
+                // log from one closed window.
+                if guard.read().is_err() {
+                    break;
+                }
             } else {
                 drop(guard);
             }
@@ -1480,6 +1498,10 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Ventana {
                 "wl_seat" if st.seat.is_none() => {
                     st.seat = Some(reg.bind(name, version.min(5), qh, ()))
                 }
+                // Not bound, only noted: Vulkan is the one that uses it, and
+                // it does so through libwayland on its own. What Helios needs
+                // to know is whether it is there at all.
+                "zwp_linux_dmabuf_v1" => st.dmabuf = true,
                 _ => {}
             }
         }

@@ -672,6 +672,16 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "/usr/local/bin/eclipse-gtk-caches",
             "",
         ),
+        // Helios as Eclipse's own compositor, under `desktop=helios`. What
+        // it waits for is the hardware, as labwc does: seatd open and
+        // /dev/input settled. The wrapper falls back to labwc if Helios does
+        // not paint, which is the whole safety of the session.
+        (
+            "helios-sesion",
+            "respawn",
+            "/usr/local/bin/eclipse-helios-sesion",
+            "seatd dbus",
+        ),
         // Helios' server. `after = labwc` is when somebody might press the
         // key, not a dependency: it talks to ollama and to a Unix socket and
         // has no surface at all.
@@ -1542,7 +1552,12 @@ fn nothing_on_the_boot_path_waits_for_a_sound_card() {
         .collect();
     assert_eq!(
         waits,
-        [("labwc".to_string(), "/dev/input".to_string())],
+        [
+            // Both compositors, for the same reason: without udev, libinput
+            // scans the input nodes exactly once.
+            ("helios-sesion".to_string(), "/dev/input".to_string()),
+            ("labwc".to_string(), "/dev/input".to_string()),
+        ],
         "a service waits for a path that is not the compositor's input directory"
     );
 }
@@ -1655,7 +1670,6 @@ fn the_ollama_service_install_ollama_cuda_writes_follows_the_table_rules() {
 fn the_two_sessions_never_start_each_others_clients() {
     const LABWC: &[&str] = &[
         "gtk-caches",
-        "heliosd",
         "labwc",
         "lunarbar",
         "lunarbg",
@@ -1664,6 +1678,12 @@ fn the_two_sessions_never_start_each_others_clients() {
         "xkbmap",
     ];
     const XORG: &[&str] = &["xorg"];
+    /// Helios' own session (`desktop=helios`): the compositor itself.
+    const HELIOS: &[&str] = &["helios-sesion"];
+    /// Services of MORE than one session. `heliosd` answers Super+H under
+    /// labwc and under Helios' own session, and the key would do nothing
+    /// under Helios if it were tagged for labwc alone.
+    const VARIAS: &[(&str, &str)] = &[("heliosd", "labwc,helios")];
     const EITHER: &[&str] = &[
         // The chime belongs to the boot, not to a session: tagged
         // `labwc`/`xorg` it was dropped on an image whose default session
@@ -1702,10 +1722,14 @@ fn the_two_sessions_never_start_each_others_clients() {
     ];
     let rootfs = init_rootfs("desktops");
     for (name, body) in services(&rootfs) {
-        let want = if LABWC.contains(&name.as_str()) {
+        let want = if let Some((_, d)) = VARIAS.iter().find(|(n, _)| *n == name) {
+            Some(*d)
+        } else if LABWC.contains(&name.as_str()) {
             Some("labwc")
         } else if XORG.contains(&name.as_str()) {
             Some("xorg")
+        } else if HELIOS.contains(&name.as_str()) {
+            Some("helios")
         } else {
             assert!(
                 EITHER.contains(&name.as_str()),

@@ -119,7 +119,17 @@ impl Grafico {
     /// Every step that can fail answers `None` with a line saying what it
     /// was: a person whose scenes went back to being drawn by the CPU has to
     /// be able to find out why without rebuilding anything.
-    pub fn nuevo(conn: &Connection, sup: &WlSurface, w: u32, h: u32) -> Option<Self> {
+    pub fn nuevo(conn: &Connection, sup: &WlSurface, w: u32, h: u32, dmabuf: bool) -> Option<Self> {
+        if !dmabuf {
+            // Say which global is missing, not just «no card»: this is the
+            // one line that tells a person why the same binary draws on the
+            // GPU under labwc and by CPU under nested Helios.
+            eprintln!(
+                "helios: this compositor offers no zwp_linux_dmabuf_v1, which is how a\n\
+                 card hands over a frame, so the CPU painter draws this"
+            );
+            return None;
+        }
         if !lunarbar::vtext::available() {
             // Without the vector face there are no glyph outlines to
             // rasterise, and the CPU painter has a bitmap fallback that this
@@ -128,12 +138,56 @@ impl Grafico {
             return None;
         }
         let instancia = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let (adaptador, nombre) = crate::gpu::elige_adaptador(&instancia)?;
-        let superficie = Self::superficie(&instancia, conn, sup)?;
+        // One card, the one `gpu::candidatos` chose. A card that is there
+        // can still REFUSE to open -- his card 0 answered «Not enough memory
+        // left.» on a machine where it had been painting hours before -- and
+        // Helios does NOT then move to the next one on its own: his two 2060
+        // SUPERs are not interchangeable, one of them computes wrong in the
+        // SM 26, and a scene drawn there would look right and be wrong. The
+        // CPU painter is slower and honest. What the message does is name
+        // the other card, so the choice is his.
+        let mut ultimo = String::new();
+        for (adaptador, nombre) in crate::gpu::candidatos(&instancia) {
+            match Self::abre(&instancia, conn, sup, adaptador, &nombre, w, h) {
+                Ok(g) => return Some(g),
+                Err(e) => {
+                    eprintln!("helios: {nombre} is no good ({e})");
+                    ultimo = e;
+                }
+            }
+        }
+        if !ultimo.is_empty() {
+            eprintln!("helios: no card took this window ({ultimo}); CPU painter");
+            for otra in crate::gpu::las_demas() {
+                eprintln!(
+                    "helios: there is also {otra}; «HELIOS_TARJETA=...» draws on it.\n\
+                     Helios does not change cards on its own: they are not the same card."
+                );
+            }
+        }
+        None
+    }
+
+    /// Open one card for this window, or say what it refused with.
+    #[allow(clippy::too_many_arguments)]
+    fn abre(
+        instancia: &wgpu::Instance,
+        conn: &Connection,
+        sup: &WlSurface,
+        adaptador: wgpu::Adapter,
+        nombre: &str,
+        w: u32,
+        h: u32,
+    ) -> Result<Self, String> {
+        let nombre = nombre.to_string();
+        // One surface per attempt: it costs no device and no card memory, and
+        // a surface already handed to a device that then refused is not one
+        // to reuse.
+        let superficie = Self::superficie(instancia, conn, sup)
+            .ok_or_else(|| "this window has no Vulkan surface".to_string())?;
         let caps = superficie.get_capabilities(&adaptador);
         if caps.formats.is_empty() {
-            eprintln!("helios: the card cannot draw on this window; CPU painter");
-            return None;
+            return Err("it cannot draw on this window".into());
         }
         // A plain 8-bit format, never an sRGB one: the scene's colours are
         // the bytes the model wrote, and tiny-skia puts them on screen
@@ -154,8 +208,7 @@ impl Grafico {
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 trace: wgpu::Trace::Off,
             }))
-            .map_err(|e| eprintln!("helios: the card refused a device ({e}); CPU painter"))
-            .ok()?;
+            .map_err(|e| format!("it refused a device ({e})"))?;
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -393,7 +446,7 @@ impl Grafico {
         };
         g.multimuestra = Some(g.crea_multimuestra());
         g.blanco();
-        Some(g)
+        Ok(g)
     }
 
     /// Reserve and clear the atlas' blank texel.

@@ -96,6 +96,19 @@ pub extern "C" fn os_alloc_mem(p_address: *mut *mut c_void, size: NvU64) -> NV_S
         None => return NV_ERR_INVALID_ARGUMENT,
     };
     if total > MAX_SANE_TOTAL {
+        // SAY IT, and at `warn!`, which is the kernel's default maximum
+        // (`info!` is thrown away): this answers NV_ERR_NO_MEMORY, Mesa turns
+        // that into VK_ERROR_OUT_OF_DEVICE_MEMORY, and what reaches the
+        // person is «Not enough memory left.» on a card with gigabytes free.
+        // Moebius hit exactly that on 27-dic and the only way to tell this
+        // ceiling from a real shortage is the size being asked for.
+        log::warn!(
+            "[nvrm] os_alloc_mem refuses {} bytes: over the {} byte ceiling, \
+             so NV_ERR_NO_MEMORY. This is the allocator's limit, NOT the card \
+             running out of memory.",
+            total,
+            MAX_SANE_TOTAL
+        );
         // Not INVALID_ARGUMENT: the size is well-formed, we just will not be
         // able to hand it back. NV_ERR_NO_MEMORY is what every caller already
         // handles for "this allocator cannot serve that".
