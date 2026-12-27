@@ -447,6 +447,29 @@ impreso, Intro es el «=» y Retroceso borra una. La lista de acciones es
 cerrada, como la de formas: el modelo no escribe código, y nada de lo que
 escribe puede tocar ficheros, procesos ni red.
 
+**`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
+cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
+socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro
+de esa ventana. Dos compositores en fila —el programa habla con Helios, y
+Helios con labwc—. Se lanza a mano:
+
+```sh
+cd tools/helios && cargo build --release --bin heliosc --features compositor
+./target/release/heliosc &          # dice en qué socket sirve
+WAYLAND_DISPLAY=helios-1 foot       # o cualquier otro programa de Wayland
+```
+
+`--tam ANCHOxALTO` fija el tamaño; `Esc` cierra. Lo que **sí** hace esta
+primera entrega: acepta clientes, les dice de qué tamaño es su ventana y que
+está activa, copia sus píxeles cuadro a cuadro (`wl_shm`, `Argb8888` y
+`Xrgb8888`), les devuelve el buffer y les contesta al `frame`, que es lo que
+un programa espera para dibujar el siguiente. Lo que **no** hace todavía:
+**no reenvía la entrada** —un terminal se ve pero no escribe—, no coloca los
+popups y no sirve dmabuf (se dice en el log en vez de pintar basura). Como es
+**anidado** no toca DRM, ni sesión, ni dispositivos de entrada: por eso
+smithay entra aquí sin libseat ni libinput, y su única biblioteca de C es
+libxkbcommon, que labwc ya necesita.
+
 El layout empieza en `es` (consola, labwc y Xwayland). Se cambia en caliente
 con `eclipse-kbd toggle` (o `es`/`us`), el atajo `Super+K`, la píldora **ES/US**
 del panel, o `echo us > /proc/kbd` más `eclipse-kbd us` para el escritorio.

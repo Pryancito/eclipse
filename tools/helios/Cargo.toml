@@ -28,6 +28,12 @@ gpu = [
     "dep:raw-window-handle",
     "wayland-backend/client_system",
 ]
+# Helios as a Wayland SERVER: the nested compositor, the other half of what
+# Moebius asked for («cliente/servidor de Wayland»). Off by default and in a
+# binary of its own, so the three do not drag each other's dependencies:
+# `heliosc` wants smithay, `heliosd` wants neither smithay nor wgpu, and
+# `helios` wants wgpu.
+compositor = ["dep:smithay"]
 
 # The scene format, the painter, the measurements, the protocol, the cache and
 # the model client. Both binaries link it, and the tests live against it.
@@ -39,6 +45,13 @@ path = "src/lib.rs"
 [[bin]]
 name = "helios"
 path = "src/bin/helios.rs"
+
+# heliosc: Helios as a compositor. Runs INSIDE labwc, serves a Wayland socket
+# of its own, and paints the clients that connect to it into its own window.
+[[bin]]
+name = "heliosc"
+path = "src/bin/heliosc.rs"
+required-features = ["compositor"]
 
 # heliosd: the model, the queue in front of the card and the cache of scenes.
 # Separate from the client on purpose; see src/lib.rs.
@@ -106,6 +119,16 @@ wayland-protocols = { version = "0.32", features = [
     "unstable",
 ] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# The server half, behind the `compositor` feature. **Only
+# `wayland_frontend`**: no `backend_drm`, no `backend_session_libseat`, no
+# `backend_winit`, no renderer. A NESTED compositor runs inside labwc, so it
+# touches no card, no session and no input device -- which is also what takes
+# `libseat` and `libinput` out of the picture, and they were the wall that
+# kept smithay out of `tools/` while everything here was static musl. Its one
+# C dependency is libxkbcommon, which the image already has for labwc.
+smithay = { version = "0.7", default-features = false, features = [
+    "wayland_frontend",
+], optional = true }
 
 [profile.release]
 opt-level = 3

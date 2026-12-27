@@ -39,6 +39,10 @@
 //! fills with what its owner writes.
 
 /// Where a letter lives on the card: the glyph atlas and its packing.
+/// Helios as a Wayland SERVER: the nested compositor. Only with the
+/// `compositor` feature, which only `heliosc` is built with.
+#[cfg(feature = "compositor")]
+pub mod anidado;
 pub mod atlas;
 pub mod cache;
 pub mod escena;
