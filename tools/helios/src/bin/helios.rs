@@ -146,7 +146,10 @@ fn paleta() -> &'static Paleta {
 
 /// Ask `heliosd` for a scene. Blocking: it is seconds the first time a word is
 /// asked for, and nothing on the ones after.
-fn pedir(pet: &Peticion) -> Result<Respuesta, String> {
+///
+/// `avance` is called for every piece of news the server sends before its
+/// answer, which is how the box knows what percentage to show.
+fn pedir(pet: &Peticion, avance: &mut dyn FnMut(u8, u32, u32)) -> Result<Respuesta, String> {
     let ruta = ruta_socket();
     let mut c = UnixStream::connect(&ruta).map_err(|e| {
         format!(
@@ -155,11 +158,25 @@ fn pedir(pet: &Peticion) -> Result<Respuesta, String> {
         )
     })?;
     escribir(&mut c, pet).map_err(|e| format!("could not ask the server: {e}"))?;
-    let linea = leer_linea(&mut c).map_err(|e| format!("the server went quiet: {e}"))?;
-    if linea.trim().is_empty() {
-        return Err("the server closed without answering".into());
+    loop {
+        let linea = leer_linea(&mut c).map_err(|e| format!("the server went quiet: {e}"))?;
+        if linea.trim().is_empty() {
+            return Err("the server closed without answering".into());
+        }
+        let r: Respuesta = serde_json::from_str(&linea)
+            .map_err(|e| format!("the server answered something odd: {e}"))?;
+        if let Respuesta::Avance {
+            por_ciento,
+            fichas,
+            de,
+            ..
+        } = r
+        {
+            avance(por_ciento, fichas, de);
+            continue;
+        }
+        return Ok(r);
     }
-    serde_json::from_str(&linea).map_err(|e| format!("the server answered something odd: {e}"))
 }
 
 /// The scene for a word, from the server.
@@ -168,6 +185,7 @@ fn escena_de_palabra(
     titulo: &str,
     app: &str,
     de_nuevo: bool,
+    avance: &mut dyn FnMut(u8, u32, u32),
 ) -> Result<String, String> {
     let pet = Peticion::Escena {
         palabra: palabra.to_string(),
@@ -175,10 +193,11 @@ fn escena_de_palabra(
         foco_app: app.to_string(),
         de_nuevo,
     };
-    match pedir(&pet)? {
+    match pedir(&pet, avance)? {
         Respuesta::Escena { escena, .. } => Ok(escena),
         Respuesta::Error { error } => Err(error),
         Respuesta::Estado { .. } => Err("the server answered a status to a scene request".into()),
+        Respuesta::Avance { .. } => unreachable!("news is not an answer"),
     }
 }
 
@@ -291,7 +310,11 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        (None, Some(p)) => match escena_de_palabra(p, "", "", de_nuevo) {
+        (None, Some(p)) => match escena_de_palabra(p, "", "", de_nuevo, &mut |pc, f, de| {
+            // On the command line there is no box to draw in, so the
+            // percentage goes where everything else does.
+            eprintln!("helios: composing {pc}% ({f} of about {de} tokens)");
+        }) {
             Ok(s) => Some(s),
             Err(e) => {
                 eprintln!("helios: {e}");
@@ -330,7 +353,7 @@ fn main() {
 }
 
 fn estado() {
-    match pedir(&Peticion::Estado) {
+    match pedir(&Peticion::Estado, &mut |_, _, _| {}) {
         Ok(Respuesta::Estado {
             modelo,
             modelo_listo,
@@ -484,13 +507,24 @@ pub fn en_lineas(texto: &str, celdas: usize, max: usize) -> Vec<String> {
     lineas
 }
 
+/// What the thread that asks the server sends back: how it is going, and then
+/// how it ended.
+enum Noticia {
+    /// The percentage to show.
+    Avance(u8),
+    Fin(Result<String, String>),
+}
+
 /// What the box is doing.
 #[derive(PartialEq)]
 enum Fase {
     /// Waiting for a word.
     Escribiendo,
     /// Sent, and waiting for the server.
-    Componiendo(Instant),
+    /// Composing: when it started, and the last percentage the server sent
+    /// (`None` until the first one arrives, which is a moment of its own --
+    /// the model may still be loading).
+    Componiendo(Instant, Option<u8>),
     /// It came back with this, and the box says so until Esc.
     Fallo(String),
 }
@@ -515,7 +549,7 @@ struct Caja {
     texto: String,
     fase: Fase,
     /// Where the answer arrives, while the box keeps drawing.
-    respuesta: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    respuesta: Option<std::sync::mpsc::Receiver<Noticia>>,
     lang: Lang,
     hecho: bool,
 }
@@ -537,11 +571,21 @@ impl Caja {
     fn pista(&self) -> String {
         match &self.fase {
             Fase::Escribiendo => self.lang.s(Key::helios_hint).to_string(),
-            Fase::Componiendo(t) => format!(
-                "{} {:.0} s",
-                self.lang.s(Key::helios_composing),
-                t.elapsed().as_secs_f32()
-            ),
+            Fase::Componiendo(t, pc) => match pc {
+                // The percentage is what Moebius asked for; the seconds stay
+                // beside it, because a percentage alone does not say whether
+                // anything is moving.
+                Some(pc) => format!(
+                    "{} {pc} % · {:.0} s",
+                    self.lang.s(Key::helios_composing),
+                    t.elapsed().as_secs_f32()
+                ),
+                None => format!(
+                    "{} {:.0} s",
+                    self.lang.s(Key::helios_composing),
+                    t.elapsed().as_secs_f32()
+                ),
+            },
             Fase::Fallo(e) => e.clone(),
         }
     }
@@ -690,10 +734,14 @@ impl Caja {
         let (titulo, app) = self.foco();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(escena_de_palabra(&palabra, &titulo, &app, false));
+            let avisa = tx.clone();
+            let r = escena_de_palabra(&palabra, &titulo, &app, false, &mut |pc, _, _| {
+                let _ = avisa.send(Noticia::Avance(pc));
+            });
+            let _ = tx.send(Noticia::Fin(r));
         });
         self.respuesta = Some(rx);
-        self.fase = Fase::Componiendo(Instant::now());
+        self.fase = Fase::Componiendo(Instant::now(), None);
     }
 
     /// The scene arrived: write it where the window can read it and start the
@@ -721,7 +769,7 @@ impl Caja {
         match &self.fase {
             // While it is composing, only Esc does anything: the word has gone
             // and editing it would change nothing.
-            Fase::Componiendo(_) => {
+            Fase::Componiendo(..) => {
                 if code == KEY_ESC_WL {
                     self.hecho = true;
                 }
@@ -833,20 +881,36 @@ fn caja() {
         if queue.dispatch_pending(&mut st).is_err() {
             break;
         }
-        if let Some(rx) = &st.respuesta {
-            match rx.try_recv() {
-                Ok(Ok(json)) => {
-                    st.respuesta = None;
-                    st.abrir(&json);
-                }
-                Ok(Err(e)) => {
-                    st.respuesta = None;
-                    st.fase = Fase::Fallo(e);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    st.respuesta = None;
-                    st.fase = Fase::Fallo("the request was lost".into());
+        // Every piece of news that is waiting, not just the first: the model
+        // produces tokens faster than this loop repaints, and the percentage
+        // to show is the newest one. The receiver is taken out while it is
+        // read and put back if the answer has not come, because reading it
+        // can be what ends it.
+        if let Some(rx) = st.respuesta.take() {
+            let mut sigue = true;
+            while sigue {
+                match rx.try_recv() {
+                    Ok(Noticia::Avance(pc)) => {
+                        if let Fase::Componiendo(t, _) = st.fase {
+                            st.fase = Fase::Componiendo(t, Some(pc));
+                        }
+                    }
+                    Ok(Noticia::Fin(Ok(json))) => {
+                        sigue = false;
+                        st.abrir(&json);
+                    }
+                    Ok(Noticia::Fin(Err(e))) => {
+                        sigue = false;
+                        st.fase = Fase::Fallo(e);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        st.respuesta = Some(rx);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        sigue = false;
+                        st.fase = Fase::Fallo("the request was lost".into());
+                    }
                 }
             }
         }

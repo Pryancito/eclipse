@@ -30,6 +30,12 @@ fn every_request_and_answer_survives_the_round_trip() {
             en_cache: 9,
         },
         Respuesta::Error { error: "e".into() },
+        Respuesta::Avance {
+            fichas: 300,
+            de: 1200,
+            por_ciento: 25,
+            ms: 4000,
+        },
     ];
     for r in resps {
         let s = serde_json::to_string(&r).unwrap();
@@ -90,4 +96,32 @@ fn the_socket_is_the_sessions_own_and_can_be_moved() {
     unsafe { std::env::set_var("HELIOS_SOCKET", "/tmp/helios-test.sock") };
     assert_eq!(ruta_socket(), std::path::Path::new("/tmp/helios-test.sock"));
     unsafe { std::env::remove_var("HELIOS_SOCKET") };
+}
+
+/// A client reads lines until the answer, so «which of these is the answer» is
+/// not a detail: get it wrong and the box either stops at the first percentage
+/// or waits for ever after the last one.
+#[test]
+fn solo_la_respuesta_es_final_y_el_avance_no() {
+    assert!(!Respuesta::Avance {
+        fichas: 1,
+        de: 2,
+        por_ciento: 50,
+        ms: 3,
+    }
+    .es_final());
+    assert!(Respuesta::Error { error: "e".into() }.es_final());
+    assert!(Respuesta::Escena {
+        escena: "{}".into(),
+        de_cache: false,
+        ms: 0,
+    }
+    .es_final());
+    assert!(Respuesta::Estado {
+        modelo: "m".into(),
+        modelo_listo: true,
+        cola: 0,
+        en_cache: 0,
+    }
+    .es_final());
 }

@@ -206,3 +206,54 @@ fn una_tecla_se_pulsa_donde_se_dibuja_sea_cual_sea_el_tamaño_de_la_ventana() {
     assert_eq!(doble.elementos[1].destino, "p");
     assert_eq!(doble.elementos[0].nombre, "p");
 }
+
+/// A box with nothing connected: enough to ask it what it would say.
+fn caja_de_prueba(fase: Fase) -> Caja {
+    Caja {
+        compositor: None,
+        shm: None,
+        capa: None,
+        seat: None,
+        teclado: None,
+        gestor_top: None,
+        superficie: None,
+        capa_sup: None,
+        buffer: None,
+        map: std::ptr::null_mut(),
+        len: 0,
+        w: 420,
+        h: 0,
+        escala: 1,
+        tops: Vec::new(),
+        texto: String::new(),
+        fase,
+        respuesta: None,
+        lang: Lang::current(),
+        hecho: false,
+    }
+}
+
+#[test]
+fn el_cajetin_dice_el_porcentaje_mientras_compone() {
+    // What Moebius asked for on the 27th: a percentage while the model builds
+    // the composition.
+    let con = caja_de_prueba(Fase::Componiendo(Instant::now(), Some(42)));
+    let dice = con.pista();
+    assert!(dice.contains("42 %"), "«{dice}» says no percentage");
+
+    // And before the first one arrives there is nothing to claim -- the model
+    // may still be loading -- so the box says how long it has been and no
+    // more, rather than a 0 % that looks stuck.
+    let sin = caja_de_prueba(Fase::Componiendo(Instant::now(), None));
+    assert!(!sin.pista().contains('%'), "«{}»", sin.pista());
+
+    // The seconds stay in both: a percentage alone does not say whether
+    // anything is moving.
+    assert!(dice.contains(" s"), "«{dice}»");
+    assert!(sin.pista().contains(" s"), "«{}»", sin.pista());
+
+    // 100 % is only ever the end, and the end opens the window, so the box
+    // never shows it: the hint is the same sentence either way.
+    let cien = caja_de_prueba(Fase::Componiendo(Instant::now(), Some(100)));
+    assert!(cien.pista().contains("100 %"), "«{}»", cien.pista());
+}

@@ -264,18 +264,31 @@ fn atender(st: Arc<Estado>, tx: Arc<Mutex<Sender<Encargo>>>, mut conn: UnixStrea
                 );
                 return;
             }
-            match rrx.recv() {
-                Ok(r) => {
-                    let _ = escribir(&mut conn, &r);
+            // News first, the answer last: everything up to the first final
+            // response is progress, and a client that does not care about it
+            // reads one line more.
+            let mut contestado = false;
+            while let Ok(r) = rrx.recv() {
+                let final_ = r.es_final();
+                if escribir(&mut conn, &r).is_err() {
+                    // The box is gone (Esc, or the person gave up). The
+                    // composition goes on: it ends up in the cache, which is
+                    // what makes the next try instant.
+                    break;
                 }
-                Err(_) => {
-                    let _ = escribir(
-                        &mut conn,
-                        &Respuesta::Error {
-                            error: "the server dropped the request".into(),
-                        },
-                    );
+                let _ = conn.flush();
+                if final_ {
+                    contestado = true;
+                    break;
                 }
+            }
+            if !contestado {
+                let _ = escribir(
+                    &mut conn,
+                    &Respuesta::Error {
+                        error: "the server dropped the request".into(),
+                    },
+                );
             }
             let _ = conn.flush();
         }
@@ -285,7 +298,28 @@ fn atender(st: Arc<Estado>, tx: Arc<Mutex<Sender<Encargo>>>, mut conn: UnixStrea
 /// The one worker: it alone talks to the model.
 fn trabajador(st: Arc<Estado>, rx: Receiver<Encargo>) {
     while let Ok(enc) = rx.recv() {
-        let r = servir(&st, &enc.pet);
+        // Every step of the composition goes down the same channel as its
+        // answer, so the client gets it in order and nothing else has to be
+        // wired up for it.
+        let canal = enc.responder.clone();
+        // One line per CHANGE of the figure, not one per token. A scene is
+        // thousands of tokens and the box can only show a hundred different
+        // percentages, so the rest would be a socket write that changes
+        // nothing on screen.
+        let mut ultimo: Option<u8> = None;
+        let r = servir(&st, &enc.pet, &mut |a: helios::ollama::Avance| {
+            let pc = a.por_ciento();
+            if ultimo == Some(pc) && !a.hecho {
+                return;
+            }
+            ultimo = Some(pc);
+            let _ = canal.send(Respuesta::Avance {
+                fichas: a.fichas,
+                de: a.de,
+                por_ciento: pc,
+                ms: a.ms,
+            });
+        });
         st.cola.fetch_sub(1, Ordering::Relaxed);
         // The client may be gone; its own answer goes nowhere and the next
         // request is served.
@@ -293,7 +327,7 @@ fn trabajador(st: Arc<Estado>, rx: Receiver<Encargo>) {
     }
 }
 
-fn servir(st: &Estado, pet: &Peticion) -> Respuesta {
+fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Avance)) -> Respuesta {
     let Peticion::Escena {
         palabra,
         foco_titulo,
@@ -333,6 +367,11 @@ fn servir(st: &Estado, pet: &Peticion) -> Respuesta {
             foco_titulo,
             foco_app,
             correccion.as_deref(),
+            &mut |a| {
+                // On a retry the percentage starts over, which is the truth:
+                // the model is composing the scene again from the top.
+                avisa(a)
+            },
         ) {
             Ok(g) => {
                 st.modelo_listo.store(true, Ordering::Relaxed);
@@ -426,7 +465,7 @@ mod tests {
             cola: AtomicU32::new(0),
             modelo_listo: AtomicBool::new(false),
         };
-        match servir(&st, &Peticion::Estado) {
+        match servir(&st, &Peticion::Estado, &mut |_| {}) {
             Respuesta::Error { error } => assert!(error.contains("does not belong")),
             otra => panic!("served {otra:?}"),
         }

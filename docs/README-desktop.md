@@ -486,6 +486,17 @@ dice en el log en vez de pintar basura).
 Como es **anidado** no toca DRM, ni sesión, ni dispositivos de entrada: por
 eso smithay entra aquí sin libseat ni libinput.
 
+**El cajetín dice el porcentaje mientras compone.** Lo pidió Moebius el
+27-dic. No hay ningún total honesto en lo que manda ollama —un modelo no sabe
+de antemano cuánto va a escribir, y `/api/generate` no informa de progreso
+(eso es `/api/pull`)—, así que lo único que se mueve son las **fichas**: la
+petición va ahora en *streaming*, se cuentan las que llegan, y el porcentaje
+es **esas fichas sobre lo que costó la última composición de esta máquina**
+(guardado junto a la caché). La primera vez de todas se parte de una
+estimación, y a partir de la segunda es una medida. Nunca dice 100 % hasta que
+de verdad acaba, y mientras no hay con qué medir no dice porcentaje ninguno:
+el modelo puede estar todavía cargándose.
+
 El layout empieza en `es` (consola, labwc y Xwayland). Se cambia en caliente
 con `eclipse-kbd toggle` (o `es`/`us`), el atajo `Super+K`, la píldora **ES/US**
 del panel, o `echo us > /proc/kbd` más `eclipse-kbd us` para el escritorio.

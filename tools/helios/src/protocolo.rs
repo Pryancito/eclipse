@@ -86,6 +86,26 @@ pub enum Respuesta {
         /// Words the cache holds.
         en_cache: u32,
     },
+    /// How the composition is going, sent while it is going.
+    ///
+    /// Non-terminal: a client reads lines until one of the others arrives.
+    /// It exists because Moebius asked for a percentage, and the only way to
+    /// have one is for the server to say something before it is finished.
+    /// There is no honest total in what ollama reports, so the figure is the
+    /// tokens so far against what the last composition on this machine cost
+    /// (`ollama::estimacion`) -- which is why `fichas` and `de` travel too,
+    /// and not only the percentage: a client that wants to say «1200 of about
+    /// 1400» can, and the number nobody shows costs nothing to send.
+    Avance {
+        /// Tokens the model has produced.
+        fichas: u32,
+        /// What it is expected to take.
+        de: u32,
+        /// The percentage to show, 0 to 100.
+        por_ciento: u8,
+        /// Milliseconds since the request reached the model.
+        ms: u64,
+    },
     /// Nothing was drawn, and this is why — in a sentence meant for the
     /// person, since it is what the box shows.
     Error { error: String },
@@ -141,3 +161,11 @@ pub fn escribir<T: Serialize>(w: &mut impl std::io::Write, v: &T) -> std::io::Re
 #[cfg(test)]
 #[path = "protocolo_tests.rs"]
 mod tests;
+
+impl Respuesta {
+    /// Whether this is the answer, as opposed to news about it. A client reads
+    /// lines until one of these, and only then stops.
+    pub fn es_final(&self) -> bool {
+        !matches!(self, Respuesta::Avance { .. })
+    }
+}
