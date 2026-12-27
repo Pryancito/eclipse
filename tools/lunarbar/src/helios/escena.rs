@@ -260,6 +260,77 @@ impl Escena {
         Ok(e)
     }
 
+    /// Parse one scene, keeping whatever of it can be drawn.
+    ///
+    /// This is what the server uses, and `leer` is what the strict path and
+    /// the tests use. The difference is the whole lesson of the «calculadora»
+    /// that Moebius typed: the model composed a scene of a dozen shapes, got
+    /// ONE of them wrong -- a rectangle with no width -- and Helios refused
+    /// the lot and drew nothing. A window missing one rectangle is a window;
+    /// no window at all is a failure.
+    ///
+    /// So: the scene's own size is clamped rather than refused, a colour that
+    /// is not a colour falls back to the default, and an element that cannot
+    /// be drawn is dropped. Only a scene with nothing left is refused. What
+    /// was changed comes back as a list, which the server logs and sends to
+    /// the model when it asks again -- so being forgiving on screen does not
+    /// mean being quiet about it.
+    pub fn leer_tolerante(json: &str) -> Result<(Escena, Vec<String>), String> {
+        let mut e: Escena = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let arreglos = e.sanear();
+        e.revisar()?;
+        Ok((e, arreglos))
+    }
+
+    /// Make the scene drawable, and say what that took.
+    pub fn sanear(&mut self) -> Vec<String> {
+        let mut dicho = Vec::new();
+        if self.titulo.trim().is_empty() {
+            self.titulo = "Helios".into();
+            dicho.push("it had no «titulo»".into());
+        }
+        if self.titulo.chars().count() > 120 {
+            self.titulo = self.titulo.chars().take(120).collect();
+            dicho.push("its «titulo» was cut to 120 characters".into());
+        }
+        for (campo, v) in [("ancho", &mut self.ancho), ("alto", &mut self.alto)] {
+            if !(MIN_LADO..=MAX_LADO).contains(v) {
+                let antes = *v;
+                *v = (*v).clamp(MIN_LADO, MAX_LADO);
+                dicho.push(format!("«{campo}» was {antes} and is now {}", *v));
+            }
+        }
+        for (campo, v, def) in [
+            ("fondo", &mut self.fondo, fondo_por_defecto()),
+            ("frente", &mut self.frente, frente_por_defecto()),
+        ] {
+            if color(v).is_none() {
+                dicho.push(format!("«{campo}» «{v}» is not #rrggbb"));
+                *v = def;
+            }
+        }
+        if self.elementos.len() > MAX_ELEMENTOS {
+            dicho.push(format!(
+                "it had {} elements and keeps the first {MAX_ELEMENTOS}",
+                self.elementos.len()
+            ));
+            self.elementos.truncate(MAX_ELEMENTOS);
+        }
+        let mut i = 0;
+        self.elementos.retain(|el| {
+            let n = i;
+            i += 1;
+            match revisar_elemento(el) {
+                Ok(()) => true,
+                Err(e) => {
+                    dicho.push(format!("element {n} («{}») was dropped: {e}", el.tipo));
+                    false
+                }
+            }
+        });
+        dicho
+    }
+
     /// Every bound this type's fields cannot express.
     ///
     /// Returns the FIRST problem, named with the element's index, because that

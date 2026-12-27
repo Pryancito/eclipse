@@ -79,7 +79,16 @@ fn main() {
     // started by mistake does not pull the socket out from under the first.
     if ruta.exists() {
         if UnixStream::connect(&ruta).is_ok() {
-            eprintln!("heliosd: there is already a server on {}", ruta.display());
+            // Said in full because this is what an upgrade looks like: the
+            // new binary is built, started, and quietly does nothing while
+            // the old one keeps answering -- which is how Moebius got the
+            // old error message out of a new build.
+            eprintln!(
+                "heliosd: there is already a server on {}, and it keeps answering.\n\
+                 heliosd: stop it first («pkill heliosd») and start this one again;\n\
+                 heliosd: a new server does NOT replace a running one.",
+                ruta.display()
+            );
             std::process::exit(1);
         }
         let _ = std::fs::remove_file(&ruta);
@@ -304,7 +313,7 @@ fn servir(st: &Estado, pet: &Peticion) -> Respuesta {
             // A scene in the cache is still checked before it is served: the
             // bounds may have tightened since it was written, and a scene the
             // painter would refuse must not be handed to a client.
-            match Escena::leer(&es) {
+            match Escena::leer_tolerante(&es) {
                 Ok(_) => {
                     return Respuesta::Escena {
                         escena: es,
@@ -327,16 +336,32 @@ fn servir(st: &Estado, pet: &Peticion) -> Respuesta {
             foco_app,
             correccion.as_deref(),
         ) {
-            Ok((json, ms, _es)) => {
+            Ok(g) => {
                 st.modelo_listo.store(true, Ordering::Relaxed);
-                cache::guardar(palabra, &st.cfg.modelo, &json);
+                // The whole answer, in the log, every time. A photograph of
+                // the box was what there was to debug with before this, and
+                // the box only ever shows the first line of a scene.
+                eprintln!(
+                    "heliosd: «{palabra}» composed in {} ms, {} elements:\n{}",
+                    g.ms,
+                    g.escena.elementos.len(),
+                    g.json
+                );
+                for a in &g.arreglos {
+                    eprintln!("heliosd: «{palabra}»: {a}");
+                }
+                // What is cached is what the MODEL wrote, not what was
+                // salvaged from it: a later Helios that draws more shapes
+                // should see the original, and the salvaging is deterministic.
+                cache::guardar(palabra, &st.cfg.modelo, &g.json);
                 return Respuesta::Escena {
-                    escena: json,
+                    escena: g.json,
                     de_cache: false,
-                    ms,
+                    ms: g.ms,
                 };
             }
             Err(e) => {
+                eprintln!("heliosd: «{palabra}» came back unusable: {e}");
                 // Only a scene the model got wrong is worth asking again for.
                 // No ollama, no model, no GPU: asking twice just doubles the
                 // wait before the same sentence.

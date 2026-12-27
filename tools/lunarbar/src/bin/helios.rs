@@ -67,6 +67,14 @@ const TOPLEVEL_STATE_ACTIVATED: u32 = 2;
 /// The box: wide enough for a sentence, two rows tall.
 const CAJA_W: u32 = 760;
 const CAJA_H: u32 = 150;
+/// The message under the field, in pixels of cap height, and how far apart its
+/// lines sit.
+const PISTA_PX: i32 = 12;
+const PISTA_SALTO: i32 = 16;
+/// Lines the message may take. Past this it is cut with an ellipsis: a box
+/// that grew to half the screen for one failure would hide the desktop it is
+/// telling you about.
+const PISTA_LINEAS: usize = 5;
 /// What a scene's window opens at when the scene asks for something absurd.
 const VENTANA_MIN_W: i32 = 160;
 const VENTANA_MIN_H: i32 = 120;
@@ -241,8 +249,16 @@ fn main() {
     };
 
     if let Some(j) = json {
-        let es = match Escena::leer(&j) {
-            Ok(e) => e,
+        // Tolerant here too: the client reads scenes straight from a file
+        // (`--ventana`, and what the box writes), and a scene the server
+        // salvaged must draw the same in the window as it did in a dump.
+        let es = match Escena::leer_tolerante(&j) {
+            Ok((e, arreglos)) => {
+                for a in &arreglos {
+                    eprintln!("helios: {a}");
+                }
+                e
+            }
             Err(e) => {
                 eprintln!("helios: that is not a scene Helios can draw: {e}");
                 std::process::exit(1);
@@ -353,6 +369,68 @@ pub fn partir_volcado(arg: &str, w0: usize, h0: usize) -> (String, usize, usize)
 
 // ── the box ──────────────────────────────────────────────────────────────────
 
+/// `texto` cut into lines of at most `celdas` characters, at most `max` of
+/// them.
+///
+/// The face is monospaced, so a line fits if it has few enough characters and
+/// there is no measuring to do. Breaking is on whitespace where there is any
+/// and mid-word where there is not: what this wraps are failures from ollama,
+/// which carry paths, JSON and model names with no spaces in them at all, and
+/// a word longer than the box has to break somewhere or it is not shown.
+///
+/// It exists because the first version drew the failure as ONE line and the
+/// box clipped it at its right edge -- so the part that says what went wrong
+/// ran off the screen, which is the part worth reading.
+pub fn en_lineas(texto: &str, celdas: usize, max: usize) -> Vec<String> {
+    let celdas = celdas.max(1);
+    let mut lineas: Vec<String> = Vec::new();
+    let mut actual = String::new();
+    for palabra in texto.split_whitespace() {
+        let mut palabra = palabra;
+        loop {
+            let libre = celdas - actual.chars().count();
+            let hueco = usize::from(!actual.is_empty());
+            if palabra.chars().count() + hueco <= libre {
+                if hueco == 1 {
+                    actual.push(' ');
+                }
+                actual.push_str(palabra);
+                break;
+            }
+            if !actual.is_empty() {
+                lineas.push(std::mem::take(&mut actual));
+                continue;
+            }
+            // A single word longer than the line: cut it where the line ends.
+            let corte = palabra
+                .char_indices()
+                .nth(celdas)
+                .map(|(i, _)| i)
+                .unwrap_or(palabra.len());
+            lineas.push(palabra[..corte].to_string());
+            palabra = &palabra[corte..];
+            if palabra.is_empty() {
+                break;
+            }
+        }
+    }
+    if !actual.is_empty() {
+        lineas.push(actual);
+    }
+    if lineas.len() > max {
+        lineas.truncate(max);
+        if let Some(ultima) = lineas.last_mut() {
+            // The ellipsis replaces the end of the line rather than being
+            // added to it, which would be three characters past the box.
+            while ultima.chars().count() + 3 > celdas {
+                ultima.pop();
+            }
+            ultima.push_str("...");
+        }
+    }
+    lineas
+}
+
 /// What the box is doing.
 #[derive(PartialEq)]
 enum Fase {
@@ -401,6 +479,51 @@ impl Caja {
             .unwrap_or_default()
     }
 
+    /// The line under the field: what to do, how long it is taking, or why
+    /// nothing was drawn.
+    fn pista(&self) -> String {
+        match &self.fase {
+            Fase::Escribiendo => self.lang.s(Key::helios_hint).to_string(),
+            Fase::Componiendo(t) => format!(
+                "{} {:.0} s",
+                self.lang.s(Key::helios_composing),
+                t.elapsed().as_secs_f32()
+            ),
+            Fase::Fallo(e) => e.clone(),
+        }
+    }
+
+    /// Characters of the message that fit across the box, at `PISTA_PX`.
+    fn celdas(&self) -> usize {
+        let util = (self.w as i32 - 24).max(1);
+        (util / Canvas::px_advance(PISTA_PX).max(1)).max(8) as usize
+    }
+
+    /// How tall the box has to be for the message it is showing.
+    ///
+    /// A failure from ollama is a paragraph, not a word: the box grows to fit
+    /// it and shrinks back when the next word is typed, rather than clipping
+    /// it at one line.
+    fn alto_que_quiere(&self) -> u32 {
+        let lineas = en_lineas(&self.pista(), self.celdas(), PISTA_LINEAS)
+            .len()
+            .max(1);
+        CAJA_H + (lineas.saturating_sub(1) as u32) * PISTA_SALTO as u32
+    }
+
+    /// Ask the compositor for the height the message needs, if it changed.
+    fn ajusta_alto(&mut self) {
+        let quiere = self.alto_que_quiere();
+        if quiere == self.h {
+            return;
+        }
+        let (Some(cs), Some(sup)) = (self.capa_sup.clone(), self.superficie.clone()) else {
+            return;
+        };
+        cs.set_size(self.w, quiere);
+        sup.commit();
+    }
+
     fn pintar(&mut self) {
         let (Some(sup), Some(buf)) = (self.superficie.clone(), self.buffer.clone()) else {
             return;
@@ -438,21 +561,16 @@ impl Caja {
         // The title names the program, not a word: Helios composes whatever is
         // typed and promises nothing about what.
         cv.text_px("HELIOS", pad, pad, 13 * s, p.acento);
-        let pista = match &self.fase {
-            Fase::Escribiendo => self.lang.s(Key::helios_hint).to_string(),
-            Fase::Componiendo(t) => format!(
-                "{} {:.0} s",
-                self.lang.s(Key::helios_composing),
-                t.elapsed().as_secs_f32()
-            ),
-            Fase::Fallo(e) => e.clone(),
-        };
         let tinte = if matches!(self.fase, Fase::Fallo(_)) {
             p.texto
         } else {
             p.tenue
         };
-        cv.text_px(&pista, pad, h - pad - 14 * s, 12 * s, tinte);
+        let lineas = en_lineas(&self.pista(), self.celdas(), PISTA_LINEAS);
+        let y0 = h - pad - lineas.len().max(1) as i32 * PISTA_SALTO * s;
+        for (i, l) in lineas.iter().enumerate() {
+            cv.text_px(l, pad, y0 + i as i32 * PISTA_SALTO * s, PISTA_PX * s, tinte);
+        }
         // The field.
         let campo_y = pad + 26 * s;
         let campo_h = 40 * s;
@@ -679,6 +797,7 @@ fn caja() {
                 }
             }
         }
+        st.ajusta_alto();
         st.pintar();
     }
     if let Some(c) = st.capa_sup.take() {
