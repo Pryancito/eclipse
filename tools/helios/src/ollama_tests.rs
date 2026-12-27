@@ -185,7 +185,7 @@ fn no_server_is_a_sentence_and_not_a_hang() {
         modelo: "m".into(),
         espera: std::time::Duration::from_millis(200),
     };
-    let e = generar(&cfg, "x", "", "", None).unwrap_err();
+    let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
     assert!(e.queja.starts_with("no ollama"), "{e}");
     assert!(e.queja.contains("ollama serve"), "{e}");
     assert!(!modelo_cargado(&cfg));
@@ -308,4 +308,195 @@ fn the_prompt_says_what_a_press_can_do() {
     // A shape that cannot be pressed says nothing about pressing.
     let barra = p.lines().find(|l| l.starts_with("- «barra»:")).unwrap();
     assert!(!barra.contains("accion"), "{barra}");
+}
+
+// ── a stand-in ollama, answering the way Go does ─────────────────────────────
+//
+// The bug that cost a whole round on the 27th was framing: ollama is a Go
+// server and frames a streamed answer `Transfer-Encoding: chunked`, and the
+// stand-in used while that was written sent a `Content-Length`, so the real
+// failure could not happen here. Now that the answer is read WHILE it arrives,
+// the framing is not a detail any more -- it is the thing being read -- so the
+// stand-in lives in the tree, answers chunked, and splits its pieces where a
+// real one would: in the middle of the JSON.
+
+/// Serve one answer, chunked, a piece per element of `trozos`, and hand back
+/// the address to ask.
+fn ollama_de_mentira(trozos: Vec<String>) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("no port");
+    let dir = l.local_addr().unwrap().to_string();
+    let h = std::thread::spawn(move || {
+        let Ok((mut c, _)) = l.accept() else { return };
+        // Read the request's headers, enough to know it arrived.
+        let mut pet = Vec::new();
+        let mut b = [0u8; 4096];
+        let corte = loop {
+            if let Some(i) = ventana(&pet, b"\r\n\r\n") {
+                break i;
+            }
+            match c.read(&mut b) {
+                Ok(0) => return,
+                Ok(n) => pet.extend_from_slice(&b[..n]),
+                Err(_) => return,
+            }
+        };
+        // The WHOLE request, body included. A server that answers and closes
+        // with the prompt still unread makes the kernel send an RST, and the
+        // client loses the answer it was being given -- which is what this
+        // stand-in did the first time and cost a run of the test.
+        let cab = String::from_utf8_lossy(&pet[..corte]).to_ascii_lowercase();
+        let largo = cab
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while pet.len() < corte + 4 + largo {
+            match c.read(&mut b) {
+                Ok(0) => break,
+                Ok(n) => pet.extend_from_slice(&b[..n]),
+                Err(_) => return,
+            }
+        }
+        let _ = c.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\
+              Transfer-Encoding: chunked\r\n\r\n",
+        );
+        for t in trozos {
+            let _ = c.write_all(format!("{:x}\r\n", t.len()).as_bytes());
+            let _ = c.write_all(t.as_bytes());
+            let _ = c.write_all(b"\r\n");
+            let _ = c.flush();
+        }
+        let _ = c.write_all(b"0\r\n\r\n");
+        let _ = c.flush();
+    });
+    (dir, h)
+}
+
+/// One streamed token, as ollama sends it.
+fn ficha(s: &str) -> String {
+    format!("{}\n", serde_json::json!({ "response": s, "done": false }))
+}
+
+#[test]
+fn una_escena_llega_troceada_y_el_porcentaje_sube() {
+    let escena = "{\"titulo\":\"x\",\"ancho\":100,\"alto\":100,\"fondo\":\"#000000\",\
+                  \"elementos\":[{\"tipo\":\"disco\",\"x\":50,\"y\":50,\"diametro\":10}]}";
+    // Split where a reader that waited for whole JSON would come apart: the
+    // pieces are not objects, they are letters of one.
+    let mut trozos: Vec<String> = escena.chars().map(|c| ficha(&c.to_string())).collect();
+    trozos.push(format!(
+        "{}\n",
+        serde_json::json!({ "response": "", "done": true })
+    ));
+    // Two tokens in one TCP write, and one JSON object split across two: both
+    // happen on a real connection.
+    let pegados = trozos.remove(0) + &trozos.remove(0);
+    let partido = trozos.remove(0);
+    let (a, b) = partido.split_at(partido.len() / 2);
+    let mut envio = vec![pegados, a.to_string(), b.to_string()];
+    envio.extend(trozos);
+
+    let (dir, h) = ollama_de_mentira(envio);
+    let cache = std::env::temp_dir().join(format!("helios-fichas-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    // SAFETY: the gate runs these single-threaded.
+    unsafe { std::env::set_var("HELIOS_CACHE", &cache) };
+
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m".into(),
+        espera: std::time::Duration::from_secs(5),
+    };
+    let mut avances: Vec<Avance> = Vec::new();
+    let g = generar(&cfg, "x", "", "", None, &mut |a| avances.push(a)).expect("no scene");
+    let _ = h.join();
+
+    // The scene came out whole, out of letters.
+    assert_eq!(g.json, escena);
+    assert_eq!(g.escena.elementos.len(), 1);
+
+    // And it was reported as it went: one piece of news per token, the count
+    // never going backwards, and the last one done at 100 %.
+    assert!(avances.len() > 10, "only {} pieces of news", avances.len());
+    assert!(
+        avances.windows(2).all(|w| w[1].fichas >= w[0].fichas),
+        "the count went backwards"
+    );
+    assert_eq!(avances[0].fichas, 1, "the first token was not counted");
+    let ultimo = avances.last().unwrap();
+    assert!(ultimo.hecho, "the end was not reported");
+    assert_eq!(ultimo.por_ciento(), 100);
+    assert_eq!(
+        ultimo.fichas,
+        escena.chars().count() as u32,
+        "a token was lost"
+    );
+    // Nothing before the end ever says 100: a bar that sits full while the
+    // thing still runs says the wrong thing rather than nothing.
+    assert!(
+        avances[..avances.len() - 1]
+            .iter()
+            .all(|a| a.por_ciento() < 100),
+        "something said 100 % before it was done"
+    );
+
+    // What it cost was remembered, so the next percentage is measured.
+    assert_eq!(estimacion(), escena.chars().count() as u32);
+    unsafe { std::env::remove_var("HELIOS_CACHE") };
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn un_error_de_ollama_en_la_corriente_sale_como_frase() {
+    let (dir, h) = ollama_de_mentira(vec![format!(
+        "{}\n",
+        serde_json::json!({ "error": "model \"m\" not found" })
+    )]);
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m".into(),
+        espera: std::time::Duration::from_secs(5),
+    };
+    let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
+    let _ = h.join();
+    assert!(e.queja.contains("not found"), "{e}");
+}
+
+#[test]
+fn el_porcentaje_no_miente_cuando_no_hay_con_que_medirlo() {
+    // No estimate yet: nothing to divide by, so nothing is claimed.
+    assert_eq!(
+        Avance {
+            fichas: 40,
+            de: 0,
+            ms: 1,
+            hecho: false
+        }
+        .por_ciento(),
+        0
+    );
+    // Past the estimate it stops at 99 rather than going over.
+    assert_eq!(
+        Avance {
+            fichas: 4000,
+            de: 100,
+            ms: 1,
+            hecho: false
+        }
+        .por_ciento(),
+        99
+    );
+    // And done is done, even if the estimate was far out.
+    assert_eq!(
+        Avance {
+            fichas: 3,
+            de: 1000,
+            ms: 1,
+            hecho: true
+        }
+        .por_ciento(),
+        100
+    );
 }

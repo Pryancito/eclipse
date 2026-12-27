@@ -60,13 +60,94 @@ impl Default for Config {
     }
 }
 
-/// What ollama answers to `/api/generate` with `stream: false`.
+/// One line of what ollama answers to `/api/generate`.
+///
+/// With `"stream": true` this arrives once per token, each with its piece of
+/// the answer in `response`, and a last one with `done`. With `stream: false`
+/// the same shape arrives once, whole, which is how `/api/show` and the
+/// preload still read it.
 #[derive(Deserialize)]
 struct Generada {
     #[serde(default)]
     response: String,
     #[serde(default)]
     error: String,
+    #[serde(default)]
+    done: bool,
+}
+
+/// How a composition is going, for the box to show.
+///
+/// There is no honest total in what ollama sends: a model does not know how
+/// long its answer will be, and `/api/generate` reports no progress of its own
+/// (that is `/api/pull`, which does have `completed`/`total`). What moves is
+/// the count of tokens, so **the percentage is the tokens so far against what
+/// the last composition on this machine cost** -- a measurement, not a guess,
+/// from the second composition on; before that, [`FICHAS_TIPICAS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Avance {
+    /// Tokens the model has produced.
+    pub fichas: u32,
+    /// What it is expected to take, from the last one that worked.
+    pub de: u32,
+    /// Milliseconds since the request went out.
+    pub ms: u64,
+    /// The model has finished.
+    pub hecho: bool,
+}
+
+impl Avance {
+    /// The percentage to show. Never 100 until it is actually done: a bar
+    /// that sits at 100 while the thing is still running is worse than one
+    /// that sits at 99, because it says the wrong thing rather than nothing.
+    pub fn por_ciento(&self) -> u8 {
+        if self.hecho {
+            return 100;
+        }
+        if self.de == 0 {
+            return 0;
+        }
+        ((self.fichas as u64 * 100 / self.de as u64) as u8).min(99)
+    }
+}
+
+/// What a composition is assumed to cost before one has ever been measured
+/// here, in tokens. Replaced by the real figure as soon as one finishes.
+///
+/// It is on the generous side on purpose: a percentage that crawls and then
+/// jumps is better than one that reaches 99 in a second and stays there, and
+/// the scenes measured while this was written (a calculator, an FPS meter)
+/// came to around a thousand tokens.
+pub const FICHAS_TIPICAS: u32 = 1200;
+
+/// Where the measurement is kept: beside the cached scenes, since it is the
+/// same kind of thing (something learnt on this machine that may be thrown
+/// away without breaking anything).
+fn fichero_fichas() -> std::path::PathBuf {
+    crate::cache::directorio().join("fichas")
+}
+
+/// What the last composition cost, or [`FICHAS_TIPICAS`].
+pub fn estimacion() -> u32 {
+    std::fs::read_to_string(fichero_fichas())
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(FICHAS_TIPICAS)
+}
+
+/// Remember what this one cost, so the next percentage is measured and not
+/// assumed. A failure to write is not worth a word on screen: the only thing
+/// lost is the accuracy of a progress figure.
+pub fn recordar_fichas(n: u32) {
+    if n == 0 {
+        return;
+    }
+    let f = fichero_fichas();
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(f, n.to_string());
 }
 
 /// What ollama answers to `/api/ps`: the models it has loaded right now.
@@ -303,6 +384,7 @@ pub fn generar(
     foco_titulo: &str,
     foco_app: &str,
     correccion: Option<&str>,
+    avisa: &mut dyn FnMut(Avance),
 ) -> Result<Generacion, Fallo> {
     let mut prompt = instruccion(palabra, foco_titulo, foco_app);
     if let Some(c) = correccion {
@@ -313,7 +395,10 @@ pub fn generar(
     let cuerpo = serde_json::json!({
         "model": cfg.modelo,
         "prompt": prompt,
-        "stream": false,
+        // Streamed since 27-dic, so that the box can show a percentage: the
+        // answer arrives one token at a time and the count of them is the
+        // only thing about a composition that moves.
+        "stream": true,
         "format": escena::esquema(),
         "options": {
             // The scene is a drawing, not a sampling exercise: a little
@@ -327,27 +412,56 @@ pub fn generar(
         }
     });
     let t0 = Instant::now();
-    let texto = post(cfg, "/api/generate", &cuerpo.to_string())?;
-    let ms = t0.elapsed().as_millis() as u64;
-    let g: Generada = serde_json::from_str(&texto).map_err(|e| Fallo {
-        queja: format!(
-            "ollama answered something that is not JSON: {e}. It said: «{}»",
-            asomo(&texto, 160)
-        ),
-        bruto: texto.clone(),
+    let de = estimacion();
+    let mut fichas = 0u32;
+    let mut respuesta = String::new();
+    let mut error = String::new();
+    let mut hecho = false;
+    // `post_corriente` hands over each line of the stream as it completes.
+    // Counting them is counting tokens: ollama sends one object per token.
+    let texto = post_corriente(cfg, "/api/generate", &cuerpo.to_string(), &mut |linea| {
+        let Ok(g) = serde_json::from_str::<Generada>(linea) else {
+            return;
+        };
+        if !g.error.is_empty() {
+            error = g.error;
+            return;
+        }
+        if !g.response.is_empty() {
+            respuesta.push_str(&g.response);
+            fichas += 1;
+        }
+        if g.done {
+            hecho = true;
+        }
+        avisa(Avance {
+            fichas,
+            de,
+            ms: t0.elapsed().as_millis() as u64,
+            hecho,
+        });
     })?;
-    if !g.error.is_empty() {
+    let ms = t0.elapsed().as_millis() as u64;
+    if !error.is_empty() {
         return Err(Fallo {
-            queja: format!("ollama: {}", g.error),
+            queja: format!("ollama: {error}"),
             bruto: texto,
         });
     }
-    if g.response.trim().is_empty() {
+    if respuesta.trim().is_empty() {
         return Err(Fallo {
             queja: "the model answered nothing".into(),
             bruto: texto,
         });
     }
+    // What this one cost, so that the next percentage is measured rather than
+    // assumed. Only a composition that produced something counts.
+    recordar_fichas(fichas);
+    let g = Generada {
+        response: respuesta,
+        error: String::new(),
+        done: hecho,
+    };
     // A model that wraps its answer in ```json fences has still composed the
     // scene; `format` makes that impossible with ollama, but a scene is kept
     // on disk and read back, and this costs one `trim`.
@@ -423,9 +537,64 @@ pub fn precargar(cfg: &Config) -> Result<(), String> {
 ///
 /// An empty `cuerpo` is a GET; anything else is a POST with
 /// `Content-Type: application/json`.
-fn post(cfg: &Config, ruta: &str, cuerpo: &str) -> Result<String, String> {
+/// Ask, and read the answer **while it arrives**, handing each line of the
+/// body to `linea` as soon as it is whole. Returns everything the body said,
+/// which is what goes in the log when something goes wrong.
+///
+/// Apart from `post` and not instead of it: a request whose answer is one
+/// object (`/api/ps`, the preload) is simpler read whole, and the framing code
+/// that does that is already there and tested.
+fn post_corriente(
+    cfg: &Config,
+    ruta: &str,
+    cuerpo: &str,
+    linea: &mut dyn FnMut(&str),
+) -> Result<String, String> {
     let dir = &cfg.servidor;
     let mut flujo = conectar(dir, cfg.espera)?;
+    pedir_http(&mut flujo, dir, ruta, cuerpo)?;
+    let mut c = crate::corriente::Corriente::nueva();
+    let mut todo = String::new();
+    let mut trozo = [0u8; 16 << 10];
+    loop {
+        let n = match flujo.read(&mut trozo) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => return Err(format!("could not read from ollama at {dir}: {e}")),
+        };
+        for l in c.alimenta(&trozo[..n])? {
+            todo.push_str(&l);
+            todo.push('\n');
+            linea(&l);
+        }
+        if c.acabada() {
+            break;
+        }
+    }
+    if let Some(l) = c.cola() {
+        todo.push_str(&l);
+        linea(&l);
+    }
+    if c.cabeceras().is_none() {
+        return Err(format!("ollama at {dir} answered nothing at all"));
+    }
+    if c.codigo() != 200 {
+        // ollama puts a readable reason in the body of its 4xx answers (an
+        // unknown model above all), and that sentence is far more use on
+        // screen than the number.
+        let motivo = todo
+            .lines()
+            .find_map(|l| serde_json::from_str::<Generada>(l).ok())
+            .map(|g| g.error)
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| asomo(&todo, 160));
+        return Err(format!("ollama answered {}: {motivo}", c.codigo()));
+    }
+    Ok(todo)
+}
+
+/// The request itself, which both ways of reading an answer send the same.
+fn pedir_http(flujo: &mut TcpStream, dir: &str, ruta: &str, cuerpo: &str) -> Result<(), String> {
     let metodo = if cuerpo.is_empty() { "GET" } else { "POST" };
     let mut pet = format!(
         "{metodo} {ruta} HTTP/1.1\r\nHost: {dir}\r\nConnection: close\r\nAccept: application/json\r\n"
@@ -443,7 +612,13 @@ fn post(cfg: &Config, ruta: &str, cuerpo: &str) -> Result<String, String> {
         .map_err(|e| format!("could not write to ollama at {dir}: {e}"))?;
     flujo
         .flush()
-        .map_err(|e| format!("could not write to ollama at {dir}: {e}"))?;
+        .map_err(|e| format!("could not write to ollama at {dir}: {e}"))
+}
+
+fn post(cfg: &Config, ruta: &str, cuerpo: &str) -> Result<String, String> {
+    let dir = &cfg.servidor;
+    let mut flujo = conectar(dir, cfg.espera)?;
+    pedir_http(&mut flujo, dir, ruta, cuerpo)?;
     let mut crudo = Vec::new();
     // Read to end of stream: `Connection: close` is what ends the answer,
     // whichever way its body is framed. The cap is what stops a peer that is
