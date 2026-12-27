@@ -2782,6 +2782,34 @@ typedef struct
     NvBool   bSubmitted;  /* out: the copy engine may be writing `hTo` */
 } ECLIPSE_UVM_MOVE;
 
+/*
+ * The copy of a move, submitted with the video memory named by its physical
+ * address, as nvidia-uvm names it on these GPUs. The caller holds the GPU's
+ * lock, which every submission to `pCeUtils` is made under.
+ *
+ * With one comptag line per page the RM makes its CeUtils read and write video
+ * memory through an alias of a compressible kind (memmgrInitCeUtils). A block
+ * that held a compressed surface before keeps its comptags, and a read through
+ * that alias expands the plain bytes the program has there as if they were
+ * compressed: the same words over and over, or a clear colour.
+ */
+static NV_STATUS _eclipse_uvm_submit_copy_locked(
+    MemoryManager          *pMemoryManager,
+    CEUTILS_MEMCOPY_PARAMS *pCopy)
+{
+    OBJCHANNEL *pChannel = pMemoryManager->pCeUtils->pChannel;
+    NvBool bAlias = pChannel->bUseVasForCeCopy;
+    NV_STATUS status;
+
+    if (!pMemoryManager->bCePhysicalVidmemAccessNotSupported)
+    {
+        pChannel->bUseVasForCeCopy = NV_FALSE;
+    }
+    status = ceutilsMemcopy(pMemoryManager->pCeUtils, pCopy);
+    pChannel->bUseVasForCeCopy = bAlias;
+    return status;
+}
+
 static NV_STATUS _eclipse_uvm_move_step_locked(
     ECLIPSE_UVM_MOVE       *pMove,
     RsClient               *pClient,
@@ -2811,7 +2839,8 @@ static NV_STATUS _eclipse_uvm_move_step_locked(
     {
         return NV_ERR_INVALID_OBJECT_HANDLE;
     }
-    if ((pMemoryManager == NULL) || (pMemoryManager->pCeUtils == NULL))
+    if ((pMemoryManager == NULL) || (pMemoryManager->pCeUtils == NULL) ||
+        (pMemoryManager->pCeUtils->pChannel == NULL))
     {
         return NV_ERR_NOT_SUPPORTED;
     }
@@ -2826,7 +2855,7 @@ static NV_STATUS _eclipse_uvm_move_step_locked(
 
     /* A copy whose submission fails may be submitted in part. */
     pMove->bSubmitted = NV_TRUE;
-    status = ceutilsMemcopy(pMemoryManager->pCeUtils, &copy);
+    status = _eclipse_uvm_submit_copy_locked(pMemoryManager, &copy);
     pMove->workId = copy.submittedWorkId;
     return status;
 }
