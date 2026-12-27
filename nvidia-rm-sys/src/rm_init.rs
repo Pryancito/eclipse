@@ -1719,9 +1719,10 @@ pub fn bar1_recover(device_instance: u32) -> Result<Bar1Fault, NV_STATUS> {
 // `build.rs` compiles NVIDIA's C, and what is behind them talks to hardware.
 // The CE family is the one that runs every single frame -- it is the present
 // path -- and the Rust around it carries two rules that cost real debugging to
-// find: the gate is held across the SUBMIT and dropped BEFORE the wait (holding
-// it across a 100 ms CE wait starved TLB shootdowns and blocked NVK
-// `GEM_NEW`), and `ce_finish` decides which of three statuses the caller sees.
+// find: the gate is held across the SUBMIT and across each look at how the copy
+// is doing, but open between looks (holding it across a 100 ms CE wait starved
+// TLB shootdowns and blocked NVK `GEM_NEW`), and `ce_finish` decides which of
+// three statuses the caller sees.
 //
 // So the calls go through this module instead of straight through the FFI. On
 // the kernel side it is the same `unsafe` call it always was, inlined to
@@ -1813,7 +1814,11 @@ mod ce_rm {
             work_id: *mut NvU64,
         ) -> NV_STATUS;
 
-        fn eclipse_rm_ce_wait(gpu_instance: NvU32, submitted_work_id: NvU64) -> NV_STATUS;
+        fn eclipse_rm_ce_poll(
+            gpu_instance: NvU32,
+            submitted_work_id: NvU64,
+            done: *mut NvU32,
+        ) -> NV_STATUS;
 
         fn eclipse_rm_ce_release_inflight() -> NV_STATUS;
     }
@@ -1883,8 +1888,10 @@ mod ce_rm {
     }
 
     #[inline]
-    pub unsafe fn wait(gpu: u32, work_id: u64) -> NV_STATUS {
-        unsafe { eclipse_rm_ce_wait(gpu, work_id) }
+    pub unsafe fn poll(gpu: u32, work_id: u64) -> (NV_STATUS, bool) {
+        let mut done = 0;
+        let status = unsafe { eclipse_rm_ce_poll(gpu, work_id, &mut done) };
+        (status, done != 0)
     }
 
     #[inline]
@@ -1895,8 +1902,8 @@ mod ce_rm {
 
 /// The test double for [`ce_rm`]. It answers whatever the test programmed and
 /// records every call with **whether [`RM_CALL_GATE`] was held at the time**,
-/// which is the only way to check from outside that submit runs under the gate
-/// and the wait does not.
+/// which is the only way to check from outside that every call runs under it.
+/// That it is open in between shows by itself: taking it twice never returns.
 ///
 /// The recording is thread-local, so two tests running at once never see each
 /// other's calls; the gate itself is a process-global, so anything *asserting*
@@ -1924,6 +1931,7 @@ mod ce_rm {
         static WAIT_STATUS: Cell<NV_STATUS> = const { Cell::new(NV_OK) };
         static RELEASE_STATUS: Cell<NV_STATUS> = const { Cell::new(NV_OK) };
         static WORK_ID: Cell<u64> = const { Cell::new(0) };
+        static POLLS_LEFT: Cell<u64> = const { Cell::new(0) };
     }
 
     fn record(what: &'static str, args: Vec<u64>) {
@@ -1945,6 +1953,7 @@ mod ce_rm {
         WAIT_STATUS.with(|c| c.set(wait));
         RELEASE_STATUS.with(|c| c.set(release));
         WORK_ID.with(|c| c.set(work_id));
+        takes(0);
     }
 
     pub fn calls() -> Vec<Call> {
@@ -2027,9 +2036,15 @@ mod ce_rm {
         )
     }
 
-    pub unsafe fn wait(gpu: u32, work_id: u64) -> NV_STATUS {
-        record("wait", alloc::vec![gpu as u64, work_id]);
-        WAIT_STATUS.with(|c| c.get())
+    pub unsafe fn poll(gpu: u32, work_id: u64) -> (NV_STATUS, bool) {
+        record("poll", alloc::vec![gpu as u64, work_id]);
+        let left = POLLS_LEFT.with(|c| c.replace(c.get().saturating_sub(1)));
+        (WAIT_STATUS.with(|c| c.get()), left == 0)
+    }
+
+    /// The copy is over after `polls` looks that say it is not.
+    pub fn takes(polls: u64) {
+        POLLS_LEFT.with(|c| c.set(polls));
     }
 
     pub unsafe fn release_inflight() -> NV_STATUS {
@@ -2112,9 +2127,9 @@ pub fn step10(device_instance: u32) -> Result<Step10Result, NV_STATUS> {
 /// On TU10x, BAR1 is a linear window onto VRAM from offset 0, so:
 /// `dst_fb_vram_offset = boot_fb_phys_cpu - bar1_phys`.
 ///
-/// Submit is under [`RmGate`]; the completion poll is not. Holding the gate
-/// (and the RM GPU lock) across a 100 ms CE wait starved TLB shootdowns and
-/// blocked NVK `GEM_NEW`. The caller should flush any CPU write-combining
+/// Submit and each look at the copy are under [`RmGate`]; the time between
+/// looks is not. Holding the gate (and the RM GPU lock) across a 100 ms CE wait
+/// starved TLB shootdowns and blocked NVK `GEM_NEW`. The caller should flush any CPU write-combining
 /// writes to the dumb buffer first (the C implementation also calls
 /// `osFlushCpuWriteCombineBuffer` internally as a belt-and-suspenders measure).
 ///
@@ -2146,19 +2161,51 @@ pub fn ce_blit(
     ce_finish(gpu_instance, submit, work_id)
 }
 
-/// Wait for an ASYNC CE submit without `RmGate`, then free stashed memdescs
-/// under the gate (short). `CE_PRESENT_WEDGED` in the display driver still
-/// latches off on any non-`NV_OK` return.
+/// How long a copy may take: a healthy full frame is a few milliseconds.
+const CE_DEADLINE_NS: u64 = 100_000_000;
+/// Below this, look again soon; above it, a copy is worth waiting for.
+const CE_SOON_NS: u64 = 500_000;
+
+/// Wait for an ASYNC CE submit, with the gate open between looks.
+///
+/// Each look takes the gate, short as it is. The whole wait used to run
+/// without it, "only reading a semaphore", but the RM files its thread state
+/// and TLS under a thread id that is the same for everyone here: with another
+/// thread inside, both dropped the last reference to one TLS entry and both
+/// freed it.
+fn ce_wait(gpu_instance: u32, work_id: u64) -> NV_STATUS {
+    let start = crate::hooks::clock_ns();
+    loop {
+        let (status, done) = {
+            let _gate = RmGate::lock();
+            // Safety: `work_id` came from a submit on this same `gpu_instance`
+            // that returned NV_OK, and that is all this needs -- no caller
+            // address is involved.
+            unsafe { ce_rm::poll(gpu_instance, work_id) }
+        };
+        if status != NV_OK || done {
+            return status;
+        }
+        // After the look: the time may have gone waiting for the gate, with
+        // the copy long done.
+        let waited = crate::hooks::clock_ns().saturating_sub(start);
+        if waited >= CE_DEADLINE_NS {
+            return NV_ERR_TIMEOUT;
+        }
+        crate::hooks::delay_us_or_spin(if waited < CE_SOON_NS { 10 } else { 50 });
+    }
+}
+
+/// Wait for an ASYNC CE submit, then free stashed memdescs. `CE_PRESENT_WEDGED`
+/// in the display driver still latches off on any non-`NV_OK` return.
 fn ce_finish(gpu_instance: u32, submit: NV_STATUS, work_id: u64) -> NV_STATUS {
     if submit != NV_OK {
         return submit;
     }
-    // Safety: discharged here, unlike the submits above: `work_id` came from
-    // a submit on this same `gpu_instance` that returned NV_OK, and that is
-    // all the wait and the release need -- no caller address is involved.
-    let wait = unsafe { ce_rm::wait(gpu_instance, work_id) };
+    let wait = ce_wait(gpu_instance, work_id);
     let release = {
         let _gate = RmGate::lock();
+        // Safety: no address; it frees what the submit stashed.
         unsafe { ce_rm::release_inflight() }
     };
     if wait != NV_OK {
@@ -3167,37 +3214,31 @@ mod ce_path_tests {
     use super::*;
     use core::sync::atomic::Ordering;
 
-    /// The present path as the compositor drives it: submit under the gate,
-    /// wait with the gate DROPPED, then free the stashed memdescs under it
-    /// again.
+    /// The present path as the compositor drives it: every entry into the RM
+    /// under the gate, the looks at the copy included, and the gate open
+    /// between them.
     ///
-    /// The middle one is the whole point. Holding the gate across a CE wait --
-    /// up to 100 ms -- starved TLB shootdowns and blocked NVK's `GEM_NEW` on
-    /// another thread, which on real hardware is a frozen desktop while the
-    /// GPU has nothing to do. Nothing but this check stands between that bug
-    /// and a one-line edit that moves the wait back inside the bracket.
+    /// Both halves cost a debugging. Holding the gate across a CE wait -- up to
+    /// 100 ms -- starved TLB shootdowns and blocked NVK's `GEM_NEW` on another
+    /// thread. Waiting without it put two threads in the RM at once, and the
+    /// RM freed the same block twice. A gate kept between looks hangs here:
+    /// the next look takes it again.
     #[test]
-    fn the_present_path_submits_under_the_gate_and_waits_outside_it() {
+    fn the_present_path_enters_the_rm_under_the_gate_and_waits_outside_it() {
         let _turnstile = gate_test_turnstile();
         ce_rm::arm(NV_OK, NV_OK, NV_OK, 0x1234);
+        ce_rm::takes(3);
 
         assert_eq!(ce_blit(0, 0x10_0000, 0xBEEF_0000, 0x4000), NV_OK);
 
         let calls = ce_rm::calls();
         assert_eq!(
             calls.iter().map(|c| c.what).collect::<alloc::vec::Vec<_>>(),
-            alloc::vec!["blit", "wait", "release"]
+            alloc::vec!["blit", "poll", "poll", "poll", "poll", "release"]
         );
-        assert!(calls[0].gate_held, "the submit must run under the gate");
-        assert!(
-            !calls[1].gate_held,
-            "the wait must NOT hold the gate: a 100 ms CE wait under it starves \
-             TLB shootdowns and blocks NVK allocation on other threads"
-        );
-        assert!(
-            calls[2].gate_held,
-            "freeing the in-flight memdescs is an RM entry and belongs under the gate"
-        );
+        for call in &calls {
+            assert!(call.gate_held, "{} entered the RM ungated", call.what);
+        }
         assert!(
             !RM_CALL_GATE.load(Ordering::SeqCst),
             "the present path left the RM gated"
@@ -3224,11 +3265,11 @@ mod ce_path_tests {
             ce_rm::arm(NV_OK, NV_OK, NV_OK, 7);
             assert_eq!(call(), NV_OK, "{}", name);
             let calls = ce_rm::calls();
-            assert_eq!(calls.len(), 3, "{} did not submit, wait and release", name);
-            assert!(calls[0].gate_held, "{}: submit outside the gate", name);
-            assert_eq!(calls[1].what, "wait", "{}", name);
-            assert!(!calls[1].gate_held, "{}: waited holding the gate", name);
-            assert!(calls[2].gate_held, "{}: released outside the gate", name);
+            assert_eq!(calls.len(), 3, "{} did not submit, look and release", name);
+            assert_eq!(calls[1].what, "poll", "{}", name);
+            for one in &calls {
+                assert!(one.gate_held, "{}: {} outside the gate", name, one.what);
+            }
         }
     }
 
@@ -3295,7 +3336,20 @@ mod ce_path_tests {
         ce_rm::arm(NV_OK, NV_ERR_TIMEOUT, NV_OK, 5);
 
         assert_eq!(ce_blit(0, 0x1000, 0x2000, 0x40), NV_ERR_TIMEOUT);
-        assert_eq!(ce_rm::sequence(), alloc::vec!["blit", "wait", "release"]);
+        assert_eq!(ce_rm::sequence(), alloc::vec!["blit", "poll", "release"]);
+    }
+
+    /// A copy that never ends is given up on, and what it stashed is freed.
+    #[test]
+    fn a_copy_that_never_ends_times_out() {
+        let _turnstile = gate_test_turnstile();
+        ce_rm::arm(NV_OK, NV_OK, NV_OK, 5);
+        ce_rm::takes(u64::MAX);
+
+        assert_eq!(ce_blit(0, 0x1000, 0x2000, 0x40), NV_ERR_TIMEOUT);
+        let calls = ce_rm::sequence();
+        assert!(calls.len() > 3, "gave up after {} calls", calls.len());
+        assert_eq!(calls.last(), Some(&"release"));
     }
 
     /// With a clean wait, a failing release is the only bad news there is, so

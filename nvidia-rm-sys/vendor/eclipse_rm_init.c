@@ -6490,7 +6490,7 @@ unlock:
  *      (PCIe peer-DMA), no explicit BAR1/BAR2 mapping required.
  *
  * The copy is submitted ASYNC. Completion is polled with a 100ms deadline
- * by eclipse_rm_ce_wait (see eclipse_ce_wait_bounded) AFTER this function
+ * by eclipse_rm_ce_poll (see ce_finish in rm_init.rs) AFTER this function
  * has dropped the RM API and GPU locks -- holding those locks across the
  * poll starved TLB shootdowns and froze the desktop.  No additional fence
  * is needed for scanout visibility: PCIe write-combine ordering guarantees
@@ -6570,7 +6570,7 @@ static NV_STATUS eclipse_ce_wait_bounded(MemoryManager *pMemoryManager, NvU64 su
  * One in-flight CE blit. Present is a single thread, so one slot is enough.
  * Memdescs are described (they do not own pages) and must stay live until
  * the CE finishes DMA -- they are freed by eclipse_rm_ce_release_inflight
- * after eclipse_rm_ce_wait, not by the submit path.
+ * after the wait, not by the submit path.
  */
 typedef struct
 {
@@ -7270,7 +7270,7 @@ static NV_STATUS eclipse_ce_submit_pitched_2d(
  * When the console GPU runs it on itself, the destination is its own BAR1
  * and is written as LOCAL_FB at the console's VRAM instead (see below).
  *
- * One ASYNC CE launch. Caller waits with eclipse_rm_ce_wait (100 ms
+ * One ASYNC CE launch. Caller polls with eclipse_rm_ce_poll (100 ms
  * deadline) after dropping RM locks -- never a synchronous RM wait, never
  * a per-row ceutilsMemcopy loop. No memdescs to stash: the 2D path pushes
  * physical addresses directly.
@@ -7428,11 +7428,18 @@ unlock:
 }
 
 /*
- * Poll a submitted ASYNC CE copy. NO RM API lock, NO GPU lock -- see
- * eclipse_ce_wait_bounded. The Rust RmGate must also be dropped around this
- * call so NVK GEM_NEW can enter the RM while present waits for DMA.
+ * How a submitted ASYNC CE copy is doing: waited for with bWait, else looked
+ * at once, with *pbDone set when it is over. NO RM API lock, NO GPU lock --
+ * see eclipse_ce_wait_bounded -- but always under the Rust RmGate. This is an
+ * RM entry like any other: its thread state and TLS entries are filed under
+ * the current thread, every thread has the same id here, and two of them in
+ * at once count the same references and free the same entry twice.
  */
-NV_STATUS eclipse_rm_ce_wait(NvU32 gpuInstance, NvU64 submittedWorkId)
+static NV_STATUS eclipse_ce_progress(
+    NvU32   gpuInstance,
+    NvU64   submittedWorkId,
+    NvBool  bWait,
+    NvBool *pbDone)
 {
     OBJGPU        *pGpu;
     MemoryManager *pMemoryManager;
@@ -7463,16 +7470,45 @@ NV_STATUS eclipse_rm_ce_wait(NvU32 gpuInstance, NvU64 submittedWorkId)
         return NV_ERR_OBJECT_NOT_FOUND;
     }
 
-    status = eclipse_ce_wait_bounded(pMemoryManager, submittedWorkId);
+    if (bWait)
+    {
+        status = eclipse_ce_wait_bounded(pMemoryManager, submittedWorkId);
+        *pbDone = (status == NV_OK);
+    }
+    else
+    {
+        *pbDone = (ceutilsUpdateProgress(pMemoryManager->pCeUtils) >= submittedWorkId);
+    }
 
     gpumgrThreadDisableExpandedGpuVisibility();
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
     return status;
 }
 
+/* Wait for a copy, at most 100 ms, for a caller already inside the RM. */
+NV_STATUS eclipse_rm_ce_wait(NvU32 gpuInstance, NvU64 submittedWorkId)
+{
+    NvBool bDone = NV_FALSE;
+
+    return eclipse_ce_progress(gpuInstance, submittedWorkId, NV_TRUE, &bDone);
+}
+
+/*
+ * Whether a copy is over. The present path polls with it, entering and leaving
+ * the RM each time, so NVK's GEM_NEW gets in while the copy runs.
+ */
+NV_STATUS eclipse_rm_ce_poll(NvU32 gpuInstance, NvU64 submittedWorkId, NvU32 *pDone)
+{
+    NvBool bDone = NV_FALSE;
+    NV_STATUS status = eclipse_ce_progress(gpuInstance, submittedWorkId, NV_FALSE, &bDone);
+
+    *pDone = bDone;
+    return status;
+}
+
 /*
  * Free memdescs stashed by a successful eclipse_rm_ce_blit / _p2p submit.
- * Call AFTER eclipse_rm_ce_wait. Takes RM locks (short). No-op if nothing
+ * Call AFTER the wait for the copy. Takes RM locks (short). No-op if nothing
  * is in flight (the 2D path has no memdescs).
  */
 NV_STATUS eclipse_rm_ce_release_inflight(void)

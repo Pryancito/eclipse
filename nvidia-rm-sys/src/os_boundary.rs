@@ -3671,6 +3671,23 @@ mod boundary_tests {
         crate::os_interface::os_free_mem(p);
     }
 
+    /// A block whose header is not a live one is left alone: the heap never
+    /// hears of it, so the block can still be read, and freed once put right.
+    #[test]
+    fn a_block_with_no_live_header_is_not_freed() {
+        let mut p: *mut c_void = core::ptr::null_mut();
+        assert_eq!(crate::os_interface::os_alloc_mem(&mut p, 64), NV_OK);
+        let mark = unsafe { (p as *mut usize).sub(1) };
+        let live = unsafe { mark.read() };
+        unsafe { mark.write(!live) };
+        crate::os_interface::os_free_mem(p);
+        unsafe {
+            assert_eq!(mark.read(), !live);
+            mark.write(live);
+        }
+        crate::os_interface::os_free_mem(p);
+    }
+
     /// Every refusal leaves a null pointer behind, on all three paths, which
     /// is what the real `os_alloc_mem` guarantees by clearing on entry -- and
     /// `_portMemAllocNonPagedUntracked` reads the pointer and never the status.
