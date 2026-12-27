@@ -447,6 +447,22 @@ impreso, Intro es el «=» y Retroceso borra una. La lista de acciones es
 cerrada, como la de formas: el modelo no escribe código, y nada de lo que
 escribe puede tocar ficheros, procesos ni red.
 
+**La ventana de contexto se le dice a ollama.** Sin decírsela, ollama usa su
+defecto de 4096 fichas, y ahí no cabe una escena: la instrucción sola ocupa
+unas 1700, y a un modelo que razona antes de contestar se le acaba la ventana
+a mitad, con lo que llega una respuesta **vacía**. Se vio con `gemma4` el
+27-dic: 1662 fichas de instrucción más 2434 generadas eran 4096 clavadas. Así
+que Helios pide `num_ctx` (8192 por defecto, `HELIOS_CTX` lo cambia) y el tope
+de generación va **dentro** de esa ventana, descontando lo que ocupa la
+instrucción; pedir más fichas de las que caben es pedir que se corte. Además,
+a un modelo que sabe razonar se le dice que **no** lo haga (`think: false`),
+porque ese razonamiento no es la escena y se come el sitio; se le pregunta
+antes a `/api/show` si sabe, porque mandárselo a uno que no razona es un error
+400 y ninguna escena. Y si aun así la respuesta llega vacía, el mensaje
+distingue «se quedó sin sitio, N fichas de instrucción y M de respuesta» de
+«el modelo no contestó nada»: la cura de la primera es subir `HELIOS_CTX` y la
+de la segunda cambiar de modelo.
+
 **El tamaño de la ventana lo mide la escena.** `ancho` y `alto` son los dos
 últimos campos que el modelo escribe, **después de los elementos**: el esquema
 que se le da a ollama es la gramática de decodificación y ordena las claves,

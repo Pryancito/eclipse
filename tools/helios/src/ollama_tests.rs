@@ -184,6 +184,8 @@ fn no_server_is_a_sentence_and_not_a_hang() {
         servidor: "127.0.0.1:1".into(),
         modelo: "m".into(),
         espera: std::time::Duration::from_millis(200),
+        ctx: CTX,
+        razona: Some(false),
     };
     let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
     assert!(e.queja.starts_with("no ollama"), "{e}");
@@ -408,6 +410,8 @@ fn una_escena_llega_troceada_y_el_porcentaje_sube() {
         servidor: dir,
         modelo: "m".into(),
         espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
     };
     let mut avances: Vec<Avance> = Vec::new();
     let g = generar(&cfg, "x", "", "", None, &mut |a| avances.push(a)).expect("no scene");
@@ -458,6 +462,8 @@ fn un_error_de_ollama_en_la_corriente_sale_como_frase() {
         servidor: dir,
         modelo: "m".into(),
         espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
     };
     let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
     let _ = h.join();
@@ -499,4 +505,245 @@ fn el_porcentaje_no_miente_cuando_no_hay_con_que_medirlo() {
         .por_ciento(),
         100
     );
+}
+
+// ── la ventana de contexto ──────────────────────────────────────────────────
+
+/// Un ollama de mentira que **apunta lo que le piden** y contesta por ruta.
+/// Atiende dos peticiones: la de `/api/show` y la de `/api/generate`.
+fn ollama_que_apunta(
+    capacidades: &str,
+    conexiones: usize,
+    trozos: Vec<String>,
+) -> (
+    String,
+    std::thread::JoinHandle<()>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("no port");
+    let dir = l.local_addr().unwrap().to_string();
+    let visto = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mio = visto.clone();
+    let caps = capacidades.to_string();
+    let h = std::thread::spawn(move || {
+        for _ in 0..conexiones {
+            let Ok((mut c, _)) = l.accept() else { return };
+            let mut pet = Vec::new();
+            let mut b = [0u8; 4096];
+            let corte = loop {
+                if let Some(i) = ventana(&pet, b"\r\n\r\n") {
+                    break i;
+                }
+                match c.read(&mut b) {
+                    Ok(0) => return,
+                    Ok(n) => pet.extend_from_slice(&b[..n]),
+                    Err(_) => return,
+                }
+            };
+            let cab = String::from_utf8_lossy(&pet[..corte]).to_string();
+            let largo = cab
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while pet.len() < corte + 4 + largo {
+                match c.read(&mut b) {
+                    Ok(0) => break,
+                    Ok(n) => pet.extend_from_slice(&b[..n]),
+                    Err(_) => return,
+                }
+            }
+            let cuerpo = String::from_utf8_lossy(&pet[corte + 4..]).to_string();
+            if let Ok(mut v) = mio.lock() {
+                v.push(format!("{cab}\n--\n{cuerpo}"));
+            }
+            if cab.contains("/api/show") {
+                let r = format!("{{\"capabilities\":[{caps}]}}");
+                let _ = c.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\n\r\n{r}",
+                        r.len()
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n",
+                );
+                for t in trozos.iter() {
+                    let _ = c.write_all(format!("{:x}\r\n{t}\r\n", t.len()).as_bytes());
+                }
+                let _ = c.write_all(b"0\r\n\r\n");
+            }
+            let _ = c.flush();
+        }
+    });
+    (dir, h, visto)
+}
+
+/// **EL FALLO QUE VIO MOEBIUS CON gemma4.** Sin decir `num_ctx`, ollama usa su
+/// defecto de 4096, y ahí no cabe: la instrucción sola son ~1700 fichas. Su
+/// foto: 1662 de prompt + 2434 generadas = 4096 clavadas, y lo que llegó fue
+/// vacío. Y pedir más fichas de las que caben en la ventana es pedir que se
+/// corte, así que el tope de generación va DENTRO.
+#[test]
+fn la_ventana_se_le_dice_y_el_tope_cabe_dentro() {
+    let escena = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\"",
+        2,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": escena })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-sin-pensar".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: None,
+    };
+    generar(&cfg, "x", "", "", None, &mut |_| {}).expect("no scene");
+    let _ = h.join();
+
+    let peticiones = visto.lock().unwrap().clone();
+    assert_eq!(
+        peticiones.len(),
+        2,
+        "no se pregunto que sabe hacer el modelo"
+    );
+    let gen = peticiones
+        .iter()
+        .find(|p| p.contains("/api/generate"))
+        .expect("no se pidio una escena");
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(gen.split("\n--\n").nth(1).unwrap()).unwrap();
+    assert_eq!(cuerpo["options"]["num_ctx"], CTX, "no se dijo la ventana");
+    let predict = cuerpo["options"]["num_predict"].as_u64().unwrap() as u32;
+    assert!(
+        predict + PARA_LA_INSTRUCCION <= CTX,
+        "{predict} fichas no caben en {CTX} con la instruccion delante"
+    );
+    // Y a un modelo que NO sabe razonar no se le manda «think»: eso es un 400,
+    // o sea ninguna escena.
+    assert!(
+        cuerpo.get("think").is_none(),
+        "se le mando «think» a un modelo que no razona"
+    );
+}
+
+/// A uno que sí razona hay que decirle que no lo haga, o se gasta la ventana
+/// pensando antes de escribir la escena, que es lo que le pasó a gemma4.
+#[test]
+fn a_un_modelo_que_razona_se_le_dice_que_no_razone() {
+    let escena = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\",\"thinking\"",
+        2,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": escena })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-pensador".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: None,
+    };
+    generar(&cfg, "x", "", "", None, &mut |_| {}).expect("no scene");
+    let _ = h.join();
+
+    let peticiones = visto.lock().unwrap().clone();
+    assert!(
+        peticiones.iter().any(|p| p.contains("/api/show")),
+        "no se pregunto que sabe hacer el modelo"
+    );
+    let gen = peticiones
+        .iter()
+        .find(|p| p.contains("/api/generate"))
+        .expect("no se pidio una escena");
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(gen.split("\n--\n").nth(1).unwrap()).unwrap();
+    assert_eq!(cuerpo["think"], serde_json::json!(false), "{cuerpo}");
+}
+
+/// «El modelo no contestó nada» y «se quedó sin sitio» tienen curas distintas:
+/// la primera es cambiar de modelo y la segunda subir `HELIOS_CTX`. Decir la
+/// primera cuando pasa la segunda es mandar a Moebius por el camino que no es.
+#[test]
+fn quedarse_sin_ventana_se_dice_con_sus_numeros() {
+    let (dir, h, _) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![format!(
+            "{}\n",
+            serde_json::json!({
+                "response": "",
+                "done": true,
+                "done_reason": "length",
+                "prompt_eval_count": 1662,
+                "eval_count": 2434
+            })
+        )],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+    };
+    let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
+    let _ = h.join();
+    assert!(e.queja.contains("ran out of room"), "{e}");
+    assert!(e.queja.contains("1662"), "{e}");
+    assert!(e.queja.contains("2434"), "{e}");
+    assert!(e.queja.contains("HELIOS_CTX"), "{e}");
+}
+
+/// Y un modelo que de verdad se calla sigue diciéndolo así.
+#[test]
+fn un_modelo_que_se_calla_sin_mas_lo_dice_como_antes() {
+    let (dir, h, _) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![format!(
+            "{}\n",
+            serde_json::json!({ "response": "", "done": true, "done_reason": "stop" })
+        )],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+    };
+    let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
+    let _ = h.join();
+    assert!(e.queja.contains("answered nothing"), "{e}");
+}
+
+/// El array `context` de la respuesta son miles de números que Helios no usa.
+/// Volcado al log cuando algo falla, tapa el error: la terminal de Moebius era
+/// eso de arriba abajo.
+#[test]
+fn el_array_context_no_se_vuelca_entero() {
+    let v = "{\"response\":\"x\",\"context\":[1,2,3,4,5],\"done\":true}";
+    let corto = sin_el_contexto(v);
+    assert_eq!(corto, "{\"response\":\"x\",\"context\":[…],\"done\":true}");
+    // Lo de alrededor se queda entero: el error vive ahí.
+    assert!(corto.contains("\"done\":true"));
+    // Y lo que no lo lleva no se toca.
+    let sin = "{\"response\":\"x\"}";
+    assert_eq!(sin_el_contexto(sin), sin);
+    // Un array sin cerrar no deja media línea rara: se corta y ya.
+    assert_eq!(sin_el_contexto("{\"context\":[1,2"), "{");
 }

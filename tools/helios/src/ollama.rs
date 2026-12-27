@@ -37,6 +37,17 @@ pub const MODELO: &str = "qwen3-coder";
 pub const ESPERA: Duration = Duration::from_secs(300);
 /// A model's answer, bounded. A scene is tens of kilobytes.
 pub const MAX_CUERPO: usize = 4 << 20;
+/// **Cuantas fichas caben entre la instruccion y la escena.**
+///
+/// Sin decirlo, ollama usa su propio defecto -- 4096 -- y ahi NO CABE una
+/// escena: la instruccion sola son ~1700 fichas, y a un modelo que razona
+/// antes de contestar se le acaba la ventana a mitad. Lo vio Moebius el
+/// 27-dic con gemma4: 1662 de prompt + 2434 generadas = 4096 CLAVADAS, y lo
+/// que llego fue vacio. `HELIOS_CTX` lo cambia.
+pub const CTX: u32 = 8192;
+/// Lo que se le reserva a la instruccion dentro de esa ventana, para que el
+/// tope de generacion no se la coma.
+pub const PARA_LA_INSTRUCCION: u32 = 2048;
 
 /// What the server was configured with.
 #[derive(Clone, Debug)]
@@ -44,6 +55,11 @@ pub struct Config {
     pub servidor: String,
     pub modelo: String,
     pub espera: Duration,
+    /// La ventana de contexto, en fichas.
+    pub ctx: u32,
+    /// Si este modelo razona antes de contestar. `None` es «preguntaselo a
+    /// ollama»; puesto a mano, se ahorra la pregunta.
+    pub razona: Option<bool>,
 }
 
 impl Default for Config {
@@ -56,6 +72,12 @@ impl Default for Config {
                 .and_then(|s| s.parse().ok())
                 .map(Duration::from_secs)
                 .unwrap_or(ESPERA),
+            razona: None,
+            ctx: std::env::var("HELIOS_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|v| *v >= 2048)
+                .unwrap_or(CTX),
         }
     }
 }
@@ -66,7 +88,7 @@ impl Default for Config {
 /// the answer in `response`, and a last one with `done`. With `stream: false`
 /// the same shape arrives once, whole, which is how `/api/show` and the
 /// preload still read it.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Generada {
     #[serde(default)]
     response: String,
@@ -74,6 +96,14 @@ struct Generada {
     error: String,
     #[serde(default)]
     done: bool,
+    /// Por que paro. **`"length"` es «se quedo sin sitio»**, y es lo unico que
+    /// distingue eso de un modelo que de verdad no contesto nada.
+    #[serde(default)]
+    done_reason: String,
+    #[serde(default)]
+    prompt_eval_count: u32,
+    #[serde(default)]
+    eval_count: u32,
 }
 
 /// How a composition is going, for the box to show.
@@ -397,6 +427,9 @@ pub fn generar(
             "\n\nYour previous scene was refused: {c}. Compose it again, fixed."
         ));
     }
+    // **Un modelo que razona gasta la ventana pensando.** Apagarlo es un campo
+    // de primer nivel, no una opcion, y mandarselo a un modelo que NO razona
+    // es un 400: por eso se pregunta antes que sabe hacer.
     let cuerpo = serde_json::json!({
         "model": cfg.modelo,
         "prompt": prompt,
@@ -411,17 +444,29 @@ pub fn generar(
             // identical picture), a lot is a dial with its needle off the
             // face.
             "temperature": 0.4,
-            // A scene of 256 elements is a few thousand tokens; this is the
-            // ceiling that stops a runaway from holding the GPU for ever.
-            "num_predict": 8192
+            // **La ventana, dicha a proposito.** El defecto de ollama son 4096
+            // y la instruccion sola ocupa ~1700: la escena se cortaba a mitad
+            // y llegaba vacia.
+            "num_ctx": cfg.ctx,
+            // Y el tope de generacion DENTRO de esa ventana, o se contradicen:
+            // pedir mas fichas de las que caben es pedir que se corte.
+            "num_predict": cfg.ctx.saturating_sub(PARA_LA_INSTRUCCION).max(1024)
         }
     });
+    // Y la clave se AÑADE, en vez de ir puesta a nulo: ollama lee «esta o no
+    // esta», y un `"think": null` es mandarla.
+    let mut cuerpo = cuerpo;
+    if razona(cfg) {
+        cuerpo["think"] = serde_json::json!(false);
+    }
     let t0 = Instant::now();
     let de = estimacion();
     let mut fichas = 0u32;
     let mut respuesta = String::new();
     let mut error = String::new();
     let mut hecho = false;
+    let mut corte = String::new();
+    let mut gasto = (0u32, 0u32);
     // `post_corriente` hands over each line of the stream as it completes.
     // Counting them is counting tokens: ollama sends one object per token.
     let texto = post_corriente(cfg, "/api/generate", &cuerpo.to_string(), &mut |linea| {
@@ -438,6 +483,8 @@ pub fn generar(
         }
         if g.done {
             hecho = true;
+            corte = g.done_reason;
+            gasto = (g.prompt_eval_count, g.eval_count);
         }
         avisa(Avance {
             fichas,
@@ -450,13 +497,25 @@ pub fn generar(
     if !error.is_empty() {
         return Err(Fallo {
             queja: format!("ollama: {error}"),
-            bruto: texto,
+            bruto: sin_el_contexto(&texto),
         });
     }
     if respuesta.trim().is_empty() {
+        // Decir CUAL de las dos cosas pasa, porque la cura es distinta: sin
+        // sitio se sube `HELIOS_CTX`, y callado se cambia de modelo.
+        let (p, e) = gasto;
+        let queja = if corte == "length" || (p + e > 0 && p + e >= cfg.ctx) {
+            format!(
+                "the model ran out of room: {p} tokens of instruction and {e} of answer fill \
+                 its {} ({corte}). Raise it with HELIOS_CTX",
+                cfg.ctx
+            )
+        } else {
+            "the model answered nothing".into()
+        };
         return Err(Fallo {
-            queja: "the model answered nothing".into(),
-            bruto: texto,
+            queja,
+            bruto: sin_el_contexto(&texto),
         });
     }
     // What this one cost, so that the next percentage is measured rather than
@@ -464,8 +523,8 @@ pub fn generar(
     recordar_fichas(fichas);
     let g = Generada {
         response: respuesta,
-        error: String::new(),
         done: hecho,
+        ..Default::default()
     };
     // A model that wraps its answer in ```json fences has still composed the
     // scene; `format` makes that impossible with ollama, but a scene is kept
@@ -481,6 +540,59 @@ pub fn generar(
         escena: es,
         arreglos,
     })
+}
+
+/// Si este modelo razona antes de contestar.
+///
+/// Se pregunta a `/api/show`, **una vez por modelo**: mandar `think` a un
+/// modelo que no sabe razonar es un 400, y preguntarlo en cada composicion es
+/// un viaje de ida y vuelta por escena.
+pub fn razona(cfg: &Config) -> bool {
+    if let Some(r) = cfg.razona {
+        return r;
+    }
+    static SABIDO: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+    if let Ok(g) = SABIDO.lock() {
+        if let Some((m, r)) = g.as_ref() {
+            if *m == cfg.modelo {
+                return *r;
+            }
+        }
+    }
+    let cuerpo = serde_json::json!({ "model": cfg.modelo }).to_string();
+    // Si no se puede saber, NO se manda nada: un `think` de mas rompe la
+    // composicion entera, y no mandarlo solo cuesta las fichas de pensar.
+    let r = post(cfg, "/api/show", &cuerpo)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .map(|v| {
+            v["capabilities"]
+                .as_array()
+                .map(|c| c.iter().any(|x| x.as_str() == Some("thinking")))
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if let Ok(mut g) = SABIDO.lock() {
+        *g = Some((cfg.modelo.clone(), r));
+    }
+    r
+}
+
+/// Lo que ollama contesta, sin el array `context`.
+///
+/// Ese campo son **miles de numeros** -- las fichas de la conversacion -- que
+/// Helios no usa para nada y que, cuando una composicion falla y se vuelca la
+/// respuesta entera al log, llenan la pantalla y tapan el error. Lo vio
+/// Moebius el 27-dic: su terminal entera de numeros.
+pub fn sin_el_contexto(s: &str) -> String {
+    let Some(i) = s.find("\"context\":[") else {
+        return s.to_string();
+    };
+    let desde = i + "\"context\":[".len();
+    match s[desde..].find(']') {
+        Some(j) => format!("{}\"context\":[…]{}", &s[..i], &s[desde + j + 1..]),
+        None => s[..i].to_string(),
+    }
 }
 
 /// A scene with markdown fences around it, unwrapped.
