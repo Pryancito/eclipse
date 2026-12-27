@@ -33,6 +33,7 @@ use smithay::input::pointer::{
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::Resource;
@@ -150,6 +151,102 @@ impl Cuadro {
         ))
     }
 }
+
+/// Que se esta haciendo con una ventana mientras se arrastra el raton.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Que {
+    Mueve,
+    /// Estirar por los bordes que diga: `(izquierda, arriba, derecha, abajo)`.
+    Estira(Bordes),
+}
+
+/// Por que lados se estira una ventana.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Bordes {
+    pub izq: bool,
+    pub arriba: bool,
+    pub der: bool,
+    pub abajo: bool,
+}
+
+impl Bordes {
+    /// Los que trae el protocolo, que los numera en vez de nombrarlos.
+    pub fn de_xdg(e: xdg_toplevel::ResizeEdge) -> Bordes {
+        use xdg_toplevel::ResizeEdge as E;
+        match e {
+            E::Top => Bordes {
+                arriba: true,
+                ..Bordes::default()
+            },
+            E::Bottom => Bordes {
+                abajo: true,
+                ..Bordes::default()
+            },
+            E::Left => Bordes {
+                izq: true,
+                ..Bordes::default()
+            },
+            E::Right => Bordes {
+                der: true,
+                ..Bordes::default()
+            },
+            E::TopLeft => Bordes {
+                arriba: true,
+                izq: true,
+                ..Bordes::default()
+            },
+            E::BottomLeft => Bordes {
+                abajo: true,
+                izq: true,
+                ..Bordes::default()
+            },
+            E::TopRight => Bordes {
+                arriba: true,
+                der: true,
+                ..Bordes::default()
+            },
+            E::BottomRight => Bordes {
+                abajo: true,
+                der: true,
+                ..Bordes::default()
+            },
+            // `None` y lo que venga de un cliente al dia que Helios no
+            // conozca: estirar por abajo y la derecha, que es lo que hace
+            // cualquiera arrastrando una esquina.
+            _ => Bordes {
+                abajo: true,
+                der: true,
+                ..Bordes::default()
+            },
+        }
+    }
+}
+
+/// Un arrastre en marcha.
+///
+/// Se guarda **desde donde** empezo, no cuanto se ha movido: sumar
+/// incrementos acumula el error de cada paso y la ventana se despega del
+/// puntero segun se arrastra.
+#[derive(Debug)]
+pub struct Arrastre {
+    pub surface: WlSurface,
+    pub que: Que,
+    /// El raton al empezar, en la pantalla.
+    pub raton0: (f64, f64),
+    /// La esquina de la ventana al empezar.
+    pub sitio0: (i32, i32),
+    /// Y su tamaño.
+    pub tam0: (i32, i32),
+}
+
+/// El boton derecho, que es con el que se estira.
+pub const BOTON_DERECHO: u32 = 0x111;
+
+/// Lo menos que puede medir una ventana estirada.
+///
+/// Una ventana de dos pixeles es una ventana perdida: no se puede volver a
+/// coger por ningun borde.
+pub const MINIMO: i32 = 80;
 
 /// Una ventana: su toplevel, su ultimo cuadro y donde esta puesta.
 ///
@@ -332,6 +429,14 @@ pub struct Anidado {
     pub bajo_el_raton: Option<WlSurface>,
     /// Quien ha pedido que le cuenten las ventanas (la barra).
     pub gestores: Vec<ZwlrForeignToplevelManagerV1>,
+    /// La ventana que se esta moviendo o estirando ahora mismo.
+    pub arrastre: Option<Arrastre>,
+    /// Si la tecla Super esta pulsada, que es con lo que se coge una ventana
+    /// sin barra de titulo que arrastrar.
+    pub logo: bool,
+    /// Donde esta el raton en la PANTALLA (lo otro, `donde`, es dentro de la
+    /// superficie).
+    pub raton_pantalla: (f64, f64),
     /// The card's own frames: the renderer that reads a dmabuf, and the
     /// global that lets a client offer one.
     ///
@@ -389,6 +494,9 @@ impl Anidado {
             donde: None,
             bajo_el_raton: None,
             gestores: Vec::new(),
+            arrastre: None,
+            logo: false,
+            raton_pantalla: (0.0, 0.0),
             cursor_oculto: false,
             importador: None,
             dma: None,
@@ -539,8 +647,12 @@ impl Anidado {
             estado,
             SERIAL_COUNTER.next_serial(),
             tiempo,
-            |_, mods, sim| {
+            |st, mods, sim| {
                 use smithay::input::keyboard::FilterResult;
+                // Quien lleva la cuenta de los Supers es el estado xkb de
+                // smithay; aqui solo se apunta, para que un arrastre sepa si
+                // la tecla esta puesta.
+                st.logo = mods.logo;
                 if !pulsada {
                     // The release of a key Helios kept is Helios' too: a
                     // client that saw a release it never saw pressed would
@@ -550,6 +662,12 @@ impl Anidado {
                     } else {
                         FilterResult::Forward
                     };
+                }
+                // Alt+Tab cambia de ventana, que es lo que hace en todas
+                // partes. Se la queda Helios: dentro, un programa que
+                // quisiera el Tab lo tiene sin Alt.
+                if mods.alt && matches!(sim.modified_sym().raw(), 0xff09 | 0xfe20) {
+                    return FilterResult::Intercept(Orden::Siguiente);
                 }
                 if !mods.logo {
                     return FilterResult::Forward;
@@ -566,6 +684,13 @@ impl Anidado {
         match orden {
             Some(Orden::Soltada) => {
                 self.nuestras.retain(|&c| c != code);
+                None
+            }
+            // Cambiar de ventana lo hace Helios mismo: no hay nada que
+            // lanzar, asi que el binario no se entera.
+            Some(Orden::Siguiente) => {
+                self.nuestras.push(code);
+                self.rota();
                 None
             }
             Some(o) => {
@@ -597,6 +722,11 @@ impl Anidado {
 
     /// The pointer at a point of Helios' window.
     pub fn raton_en(&mut self, w: u32, h: u32, x: f64, y: f64, tiempo: u32) {
+        self.raton_pantalla = (x, y);
+        // Mientras se arrastra, el raton es de Helios.
+        if self.arrastra(x, y) {
+            return;
+        }
         let Some(p) = self.raton.clone() else { return };
         let bajo = self.bajo(w, h, x, y);
         self.donde = bajo.as_ref().map(|(_, (sx, sy))| (x - sx, y - sy));
@@ -618,6 +748,31 @@ impl Anidado {
     pub fn raton_boton(&mut self, boton: u32, pulsado: bool, tiempo: u32) {
         let Some(p) = self.raton.clone() else { return };
         if self.donde.is_none() {
+            return;
+        }
+        // Super y arrastrar: con decoraciones del servidor la ventana no
+        // trae barra de titulo que coger, asi que la tecla hace de barra.
+        // Izquierdo mueve, derecho estira, como en cualquier escritorio que
+        // lo ofrece.
+        if pulsado && self.logo && self.escritorio {
+            if let Some(s) = self.bajo_el_raton.clone() {
+                let que = if boton == BOTON_DERECHO {
+                    Que::Estira(Bordes {
+                        der: true,
+                        abajo: true,
+                        ..Bordes::default()
+                    })
+                } else {
+                    Que::Mueve
+                };
+                self.coge(&s, que);
+                // Y no le llega al cliente: seria un clic suyo en medio de un
+                // arrastre que no es suyo.
+                return;
+            }
+        }
+        if !pulsado && self.arrastre.is_some() {
+            self.suelta();
             return;
         }
         // Pulsar en una ventana la levanta y le da el teclado, que es lo que
@@ -685,6 +840,114 @@ impl Anidado {
     pub fn siguiente_sitio(&self) -> (i32, i32) {
         let n = (self.ventanas.len() % 8) as i32;
         (40 + n * 40, 40 + n * 40)
+    }
+
+    /// Empezar a mover o estirar una ventana.
+    ///
+    /// **Solo como sesion**: anidado la ventana va centrada y llena la de
+    /// Helios, asi que moverla seria dejar un hueco dentro de un marco que
+    /// labwc ya coloca.
+    pub fn coge(&mut self, s: &WlSurface, que: Que) {
+        if !self.escritorio {
+            return;
+        }
+        let Some(m) = self.ventanas.iter().find(|m| m.surface.wl_surface() == s) else {
+            return;
+        };
+        let tam = m
+            .cuadro
+            .as_ref()
+            .map(|c| (c.ancho as i32, c.alto as i32))
+            .unwrap_or((MINIMO, MINIMO));
+        self.arrastre = Some(Arrastre {
+            surface: s.clone(),
+            que,
+            raton0: self.raton_pantalla,
+            sitio0: (m.x, m.y),
+            tam0: tam,
+        });
+        self.levanta(s);
+    }
+
+    /// Soltar lo que se estuviera arrastrando.
+    pub fn suelta(&mut self) {
+        self.arrastre = None;
+    }
+
+    /// Llevar el arrastre a donde esta ahora el raton.
+    ///
+    /// Devuelve si habia algo que arrastrar, porque entonces el movimiento es
+    /// de Helios y **no se le manda al cliente**: un terminal al que le
+    /// llegan los movimientos mientras se mueve su ventana se pone a
+    /// seleccionar texto.
+    pub fn arrastra(&mut self, x: f64, y: f64) -> bool {
+        let Some(a) = self.arrastre.as_ref() else {
+            return false;
+        };
+        let (dx, dy) = ((x - a.raton0.0) as i32, (y - a.raton0.1) as i32);
+        let (que, sitio0, tam0) = (a.que, a.sitio0, a.tam0);
+        let sup = a.surface.clone();
+        let Some(i) = self
+            .ventanas
+            .iter()
+            .position(|m| m.surface.wl_surface() == &sup)
+        else {
+            // La ventana se cerro mientras se arrastraba.
+            self.arrastre = None;
+            return false;
+        };
+        match que {
+            Que::Mueve => {
+                self.ventanas[i].x = sitio0.0 + dx;
+                self.ventanas[i].y = sitio0.1 + dy;
+            }
+            Que::Estira(b) => {
+                let (mut x0, mut y0) = (sitio0.0, sitio0.1);
+                let (mut w, mut h) = (tam0.0, tam0.1);
+                if b.der {
+                    w = (tam0.0 + dx).max(MINIMO);
+                }
+                if b.izq {
+                    w = (tam0.0 - dx).max(MINIMO);
+                    // Al estirar por la izquierda la esquina se mueve, pero
+                    // solo lo que el tamaño ha cambiado de verdad: pasado el
+                    // minimo, el borde se queda donde esta.
+                    x0 = sitio0.0 + (tam0.0 - w);
+                }
+                if b.abajo {
+                    h = (tam0.1 + dy).max(MINIMO);
+                }
+                if b.arriba {
+                    h = (tam0.1 - dy).max(MINIMO);
+                    y0 = sitio0.1 + (tam0.1 - h);
+                }
+                self.ventanas[i].x = x0;
+                self.ventanas[i].y = y0;
+                // El tamaño lo pone el CLIENTE: Helios solo dice cuanto cabe,
+                // y la ventana cambia cuando el conteste con su cuadro.
+                self.ventanas[i].surface.with_pending_state(|st| {
+                    st.size = Some((w, h).into());
+                });
+                self.ventanas[i].surface.send_configure();
+            }
+        }
+        self.cambio = true;
+        true
+    }
+
+    /// Pasar a la siguiente ventana (Alt+Tab): la de mas abajo sube.
+    ///
+    /// Con dos ventanas es ir y volver, que es lo que hace todo el mundo con
+    /// Alt+Tab; con mas, un ciclo.
+    pub fn rota(&mut self) {
+        if self.ventanas.len() < 2 {
+            return;
+        }
+        let m = self.ventanas.remove(0);
+        self.ventanas.push(m);
+        self.cambio = true;
+        self.activa_solo_la_de_arriba();
+        self.da_el_foco();
     }
 
     /// Raise a window to the top and give it the keyboard.
@@ -1314,6 +1577,31 @@ impl XdgShellHandler for Anidado {
         self.cambio = true;
     }
 
+    /// El cliente pide que le muevan la ventana: lo hace una barra de titulo
+    /// suya (CSD) o un menu de ventana. Helios lo atiende con el mismo
+    /// arrastre que el de Super.
+    fn move_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
+        _: smithay::utils::Serial,
+    ) {
+        let s = surface.wl_surface().clone();
+        self.coge(&s, Que::Mueve);
+    }
+
+    /// Y que se la estiren, por los bordes que diga.
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _: smithay::reexports::wayland_server::protocol::wl_seat::WlSeat,
+        _: smithay::utils::Serial,
+        bordes: xdg_toplevel::ResizeEdge,
+    ) {
+        let s = surface.wl_surface().clone();
+        self.coge(&s, Que::Estira(Bordes::de_xdg(bordes)));
+    }
+
     fn grab(
         &mut self,
         _: PopupSurface,
@@ -1400,6 +1688,8 @@ pub enum Orden {
     Terminal,
     /// Super+space: Helios' own box.
     Cajetin,
+    /// Alt+Tab: la siguiente ventana. No sale del compositor.
+    Siguiente,
     /// Not an order: the release of a key Helios already kept, swallowed so
     /// that the client never sees half a keystroke.
     Soltada,

@@ -1532,3 +1532,125 @@ fn la_barra_recibe_lo_que_ya_habia_y_puede_traer_una_ventana() {
         "el boton de la barra no trajo su ventana"
     );
 }
+
+/// Arrastrar una ventana con Super: con decoraciones del servidor no hay
+/// barra de titulo que coger, asi que la tecla hace de barra.
+#[test]
+fn con_super_pulsado_el_raton_mueve_la_ventana() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+    ventana_de_color(&mut b, [1, 2, 3, 0xff], 40, 30);
+    let (x0, y0) = {
+        let m = b.servidor.ventanas.last().expect("sin ventana");
+        (m.x, m.y)
+    };
+
+    // Sin Super, pulsar solo levanta: el clic es del programa.
+    b.servidor
+        .raton_en(400, 400, x0 as f64 + 5.0, y0 as f64 + 5.0, 1);
+    b.servidor.raton_boton(0x110, true, 2);
+    assert!(
+        b.servidor.arrastre.is_none(),
+        "un clic normal no puede llevarse la ventana"
+    );
+    b.servidor.raton_boton(0x110, false, 3);
+
+    // Con Super, se coge y se mueve con el raton.
+    b.servidor.logo = true;
+    b.servidor
+        .raton_en(400, 400, x0 as f64 + 5.0, y0 as f64 + 5.0, 4);
+    b.servidor.raton_boton(0x110, true, 5);
+    assert!(b.servidor.arrastre.is_some(), "no se cogio la ventana");
+    b.servidor
+        .raton_en(400, 400, x0 as f64 + 35.0, y0 as f64 + 25.0, 6);
+    let m = b.servidor.ventanas.last().expect("sin ventana");
+    assert_eq!(
+        (m.x, m.y),
+        (x0 + 30, y0 + 20),
+        "la ventana no siguio al raton"
+    );
+
+    // Y al soltar se queda donde esta, sin seguir moviendose.
+    b.servidor.raton_boton(0x110, false, 7);
+    assert!(b.servidor.arrastre.is_none(), "siguio cogida");
+    b.servidor.raton_en(400, 400, 10.0, 10.0, 8);
+    let m = b.servidor.ventanas.last().expect("sin ventana");
+    assert_eq!((m.x, m.y), (x0 + 30, y0 + 20), "se movio despues de soltar");
+}
+
+/// Estirar por la izquierda mueve la esquina, y ninguna ventana puede
+/// quedarse tan pequeña que no se pueda volver a coger.
+#[test]
+fn estirar_respeta_el_minimo_y_mueve_la_esquina_que_toca() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+    ventana_de_color(&mut b, [1, 2, 3, 0xff], 200, 150);
+    let sup = b
+        .servidor
+        .ventanas
+        .last()
+        .expect("sin ventana")
+        .surface
+        .wl_surface()
+        .clone();
+    let (x0, _y0) = {
+        let m = b.servidor.ventanas.last().unwrap();
+        (m.x, m.y)
+    };
+
+    b.servidor.raton_en(800, 600, 300.0, 300.0, 1);
+    b.servidor.coge(
+        &sup,
+        Que::Estira(Bordes {
+            izq: true,
+            ..Bordes::default()
+        }),
+    );
+    // Hacia la derecha por el borde IZQUIERDO: la ventana encoge y su esquina
+    // avanza lo mismo.
+    b.servidor.raton_en(800, 600, 340.0, 300.0, 2);
+    let m = b.servidor.ventanas.last().unwrap();
+    assert_eq!(m.x, x0 + 40, "la esquina izquierda no acompaño al borde");
+
+    // Y pasado el minimo, el borde se planta: ni ventana invisible ni esquina
+    // que se escapa.
+    b.servidor.raton_en(800, 600, 900.0, 300.0, 3);
+    let m = b.servidor.ventanas.last().unwrap();
+    assert_eq!(
+        m.x,
+        x0 + (200 - MINIMO),
+        "la esquina se paso del minimo de la ventana"
+    );
+}
+
+/// Alt+Tab trae la siguiente ventana, y con dos es ir y volver.
+#[test]
+fn alt_tab_cambia_de_ventana() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+    let roja = [0x11, 0x22, 0x33, 0xff];
+    let verde = [0x44, 0x55, 0x66, 0xff];
+    ventana_de_color(&mut b, roja, 4, 4);
+    ventana_de_color(&mut b, verde, 4, 4);
+    let de_arriba = |b: &Banco| b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec());
+    assert_eq!(de_arriba(&b), Some(verde.to_vec()));
+    b.servidor.rota();
+    assert_eq!(de_arriba(&b), Some(roja.to_vec()), "no cambio de ventana");
+    b.servidor.rota();
+    assert_eq!(de_arriba(&b), Some(verde.to_vec()), "no volvio");
+    // Con una sola ventana no hay a donde ir, y no puede explotar.
+    while b.servidor.ventanas.len() > 1 {
+        b.servidor.ventanas.remove(0);
+    }
+    b.servidor.rota();
+    assert_eq!(b.servidor.ventanas.len(), 1);
+}
