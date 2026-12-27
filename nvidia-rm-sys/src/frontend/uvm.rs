@@ -54,6 +54,7 @@ extern "C" {
         length: NvU64,
         read_only: NvU32,
         gpu_caching: NvU32,
+        piece: NvU64,
         h_virtual: *mut NvU32,
     ) -> NV_STATUS;
     fn eclipse_rm_frontend_uvm_map_failure(out: *mut MapFailure) -> NvU32;
@@ -152,6 +153,7 @@ unsafe fn eclipse_rm_frontend_uvm_map(
     _length: NvU64,
     _read_only: NvU32,
     _gpu_caching: NvU32,
+    _piece: NvU64,
     _h_virtual: *mut NvU32,
 ) -> NV_STATUS {
     NV_ERR_INVALID_CLIENT
@@ -347,6 +349,9 @@ pub struct ExternalMapping {
     pub read_only: bool,
     /// Whether the GPU caches what it reads and writes through the mapping.
     pub gpu_caching: GpuCaching,
+    /// Mapped as one piece for each part of the range between multiples of
+    /// this, for [`move_block`] to take one at a time; 0 for a single piece.
+    pub piece: u64,
 }
 
 /// The `h_memory` of an [`ExternalMapping`] with nothing behind it: the GPU
@@ -445,6 +450,7 @@ pub fn map_external(caller: &Caller, m: &ExternalMapping) -> Result<u32, NV_STAT
             m.length,
             m.read_only as NvU32,
             m.gpu_caching.to_raw(),
+            m.piece,
             &mut h_virtual,
         )
     };

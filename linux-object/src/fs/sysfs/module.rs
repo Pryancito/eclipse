@@ -13,7 +13,8 @@
 //! module parameters, so they get the same files. The spelling of the values
 //! is Linux's too: a `bool` reads `Y` or `N` (`param_get_bool`) and a string
 //! that was never set reads `(null)` (`param_get_charp`). They are read-only,
-//! as a `0444` parameter is: everything here is decided once at boot.
+//! as a `0444` parameter is: everything here is decided once at boot. All but
+//! `uvm_migrate` ([`uvm_migrate`]), which root may write at any time.
 //!
 //! Each value is what the kernel *applied*, not only what was written:
 //! `nouveau_uapi` reads `N` on a machine with no card that can serve it even
@@ -21,7 +22,66 @@
 //! a value.
 
 use super::*;
+use core::sync::atomic::{AtomicBool, Ordering};
 use kernel_hal::cmdline::NvidiaParams;
+
+static UVM_MIGRATE: AtomicBool = AtomicBool::new(false);
+
+/// Whether `cudaMemPrefetchAsync` moves managed memory to video memory. Off
+/// at boot: with it on, a prefetch of a GiB took a real machine down.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn uvm_migrate() -> bool {
+    UVM_MIGRATE.load(Ordering::Relaxed)
+}
+
+/// `param_set_bool`.
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim() {
+        "1" | "y" | "Y" => Some(true),
+        "0" | "n" | "N" => Some(false),
+        _ => None,
+    }
+}
+
+/// `/sys/module/nvidia/parameters/uvm_migrate`.
+struct UvmMigrateFile;
+
+impl INode for UvmMigrateFile {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        Pseudo::new(&yn(uvm_migrate()), FileType::File).read_at(offset, buf)
+    }
+    fn write_at(&self, _offset: usize, buf: &[u8]) -> Result<usize> {
+        let on = core::str::from_utf8(buf).ok().and_then(parse_bool);
+        UVM_MIGRATE.store(on.ok_or(FsError::InvalidParam)?, Ordering::Relaxed);
+        Ok(buf.len())
+    }
+    fn poll(&self) -> Result<PollStatus> {
+        Ok(PollStatus {
+            read: true,
+            write: true,
+            error: false,
+            hangup: false,
+        })
+    }
+    fn metadata(&self) -> Result<Metadata> {
+        let mut metadata = Pseudo::new("", FileType::File).metadata()?;
+        metadata.mode = 0o644;
+        Ok(metadata)
+    }
+    fn set_metadata(&self, _metadata: &Metadata) -> Result<()> {
+        // The truncation of `echo Y > uvm_migrate`.
+        Ok(())
+    }
+    fn resize(&self, _len: usize) -> Result<()> {
+        Ok(())
+    }
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        Arc::new(SysFS)
+    }
+}
 
 /// The modules this tree has a directory for.
 const MODULES: &[&str] = &["nvidia"];
@@ -35,6 +95,7 @@ const NVIDIA_PARAMS: &[&str] = &[
     "multigpu",
     "nouveau_uapi",
     "nvkms",
+    "uvm_migrate",
     "wlr_gles2",
     "wlr_pixman",
     "wlr_vulkan",
@@ -80,6 +141,7 @@ impl NvidiaParamFiles {
             // What was asked. Whether nvkms took a card is in the boot log,
             // one `[nvkms]` block per GPU.
             "nvkms" => yn(a.nvkms),
+            "uvm_migrate" => yn(uvm_migrate()),
             "wlr_gles2" => yn(a.wlr_gles2),
             "wlr_pixman" => yn(a.wlr_pixman),
             "wlr_vulkan" => yn(a.wlr_vulkan),
@@ -173,6 +235,7 @@ impl INode for ModuleDirINode {
                 Ok(Arc::new(ModuleDirINode(ModuleDir::Parameters(i))))
             }
             (ModuleDir::Module(_), _) => Err(FsError::EntryNotFound),
+            (ModuleDir::Parameters(_), "uvm_migrate") => Ok(Arc::new(UvmMigrateFile)),
             (ModuleDir::Parameters(_), p) => read_nvidia_param(p)
                 .map(|v| Arc::new(Pseudo::new(&v, FileType::File)) as Arc<dyn INode>)
                 .ok_or(FsError::EntryNotFound),
@@ -250,6 +313,25 @@ mod tests {
             assert!(p.read(name).is_some(), "{} listed but has no value", name);
         }
         assert!(p.read("modeset").is_none());
+    }
+
+    #[test]
+    fn uvm_migrate_is_off_until_root_writes_it() {
+        let f = SYS_ROOT
+            .lookup_follow("module/nvidia/parameters/uvm_migrate", 4)
+            .unwrap();
+        assert_eq!(f.metadata().unwrap().mode, 0o644);
+        let read = || {
+            let mut b = [0u8; 8];
+            let n = f.read_at(0, &mut b).unwrap();
+            String::from(core::str::from_utf8(&b[..n]).unwrap())
+        };
+        assert_eq!(read(), "N\n");
+        f.write_at(0, b"Y\n").unwrap();
+        assert_eq!(read(), "Y\n");
+        assert!(f.write_at(0, b"perhaps\n").is_err());
+        f.write_at(0, b"0").unwrap();
+        assert_eq!(read(), "N\n");
     }
 
     #[test]

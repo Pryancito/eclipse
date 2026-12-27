@@ -749,8 +749,8 @@ pub fn decode_result(word: u64) -> Option<Result<u32, NV_STATUS>> {
 }
 
 /// An `ExternalMapping` on the link: the four handles, offset, base,
-/// length, then `read_only` (`u32`) and 4 bytes at zero.
-pub const EXTERNAL_LEN: usize = 48;
+/// length, then `read_only` and the caching (`u32` each), and the piece.
+pub const EXTERNAL_LEN: usize = 56;
 
 fn encode_external(m: &ExternalMapping) -> Vec<u8> {
     let mut b = words(&[m.h_client, m.h_device, m.h_va_space, m.h_memory]);
@@ -758,6 +758,7 @@ fn encode_external(m: &ExternalMapping) -> Vec<u8> {
         b.extend_from_slice(&w.to_le_bytes());
     }
     b.extend_from_slice(&words(&[m.read_only as u32, m.gpu_caching.to_raw()]));
+    b.extend_from_slice(&m.piece.to_le_bytes());
     b
 }
 
@@ -775,6 +776,7 @@ fn decode_external(b: &[u8]) -> Option<ExternalMapping> {
         length: u64_at(b, 32),
         read_only: flag(u32_at(b, 40))?,
         gpu_caching: GpuCaching::from_raw(u32_at(b, 44))?,
+        piece: u64_at(b, 48),
     })
 }
 

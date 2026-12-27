@@ -2029,6 +2029,13 @@ NvU32 eclipse_rm_frontend_uvm_map_failure(EclipseUvmMapFailure *pOut)
  * allocation alone, which the RM makes sparse as it is made
  * (gvaspaceAlloc), so a read there is zeroes and a write goes nowhere.
  * Either way freeing `*phVirtual` undoes it.
+ *
+ * With `piece`, one mapping for each part of the range between multiples of
+ * it, for eclipse_rm_frontend_uvm_move to take one at a time. Taking a part
+ * of a mapping makes the RM describe what is left of it with a new list of
+ * its pages (virtmemUnmapFrom), a child of the old one, which stays until the
+ * last child goes: a GiB moved a block at a time from a single mapping held
+ * hundreds of MiB of such lists in the kernel's heap.
  */
 NV_STATUS eclipse_rm_frontend_uvm_map(
     void     *pOsInfo,
@@ -2042,6 +2049,7 @@ NV_STATUS eclipse_rm_frontend_uvm_map(
     NvU64     length,
     NvU32     bReadOnly,
     NvU32     gpuCaching,
+    NvU64     piece,
     NvHandle *phVirtual)
 {
     THREAD_STATE_NODE threadState;
@@ -2093,8 +2101,6 @@ NV_STATUS eclipse_rm_frontend_uvm_map(
     mapParams.hClient = hClient;
     mapParams.hDevice = hDevice;
     mapParams.hMemory = hMemory;
-    mapParams.offset = offset;
-    mapParams.length = length;
     mapParams.flags = (bReadOnly ? DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_ONLY)
                                  : DRF_DEF(OS46, _FLAGS, _ACCESS, _READ_WRITE)) |
                       DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE) |
@@ -2111,8 +2117,6 @@ NV_STATUS eclipse_rm_frontend_uvm_map(
         mapParams.flags |= DRF_DEF(OS46, _FLAGS, _GPU_CACHEABLE, _NO);
     else if (gpuCaching == 2)
         mapParams.flags |= DRF_DEF(OS46, _FLAGS, _GPU_CACHEABLE, _YES);
-    /* Not _DMA_OFFSET_FIXED: relative to the virtual allocation, so its start. */
-    mapParams.dmaOffset = 0;
 
     threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
     status = gpumgrThreadEnableExpandedGpuVisibility();
@@ -2133,13 +2137,28 @@ NV_STATUS eclipse_rm_frontend_uvm_map(
 
         if ((status == NV_OK) && (hMemory != NV01_NULL_OBJECT))
         {
+            NvU64 done = 0;
+
             mapParams.hDma = hVirtual;
-            status = pRmApi->MapWithSecInfo(pRmApi, &mapParams, &secInfo);
-            stage = (status != NV_OK) ? 2 : 0;
-            if ((status == NV_OK) && (mapParams.dmaOffset != base))
+            while ((status == NV_OK) && (done < length))
             {
-                status = NV_ERR_INVALID_STATE;
-                stage = 3;
+                mapParams.length = length - done;
+                if (piece != 0)
+                {
+                    mapParams.length = NV_MIN(mapParams.length,
+                                              piece - (base + done) % piece);
+                }
+                mapParams.offset = offset + done;
+                /* Not _DMA_OFFSET_FIXED: relative to the virtual allocation. */
+                mapParams.dmaOffset = done;
+                status = pRmApi->MapWithSecInfo(pRmApi, &mapParams, &secInfo);
+                stage = (status != NV_OK) ? 2 : 0;
+                if ((status == NV_OK) && (mapParams.dmaOffset != base + done))
+                {
+                    status = NV_ERR_INVALID_STATE;
+                    stage = 3;
+                }
+                done += mapParams.length;
             }
         }
 

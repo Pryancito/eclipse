@@ -22,7 +22,7 @@ fn with_both() -> Process {
 }
 
 /// The CPU's mmap of `[base, base + length)`.
-fn mmap(process: &Process, base: u64, length: u64) -> LxResult<Arc<VmObject>> {
+pub(super) fn mmap(process: &Process, base: u64, length: u64) -> LxResult<Arc<VmObject>> {
     process.uvm.get_vmo(base as usize, length as usize)
 }
 
@@ -134,6 +134,7 @@ fn an_mmap_is_managed_memory_mapped_on_every_gpu() {
                 length: LENGTH,
                 read_only: false,
                 gpu_caching: nvctl::GpuCaching::Default,
+                piece: 2 << 20,
             }
         );
     }
@@ -444,7 +445,7 @@ fn away(process: &Process) -> Vec<u64> {
     process.uvm.va_space.lock().managed[&WIDE].away_blocks()
 }
 
-fn prefetch(process: &Process, base: u64, length: u64, to: &Uuid) -> u32 {
+pub(super) fn prefetch(process: &Process, base: u64, length: u64, to: &Uuid) -> u32 {
     migrate(process, base, length, to, 0, 0, 0).0
 }
 
@@ -665,4 +666,76 @@ fn what_is_away_ends_with_its_gpu_its_range_and_its_file() {
     drop(process);
     assert!(rm.state().video.is_empty());
     assert_eq!(number_at(&vmo, WIDE_BLOCKS[1]), Ok(0x101));
+}
+
+/// A program that ends with memory in the GPU, whose files are closed with
+/// that memory still mapped, does not have it copied back for nobody.
+#[test]
+fn a_program_that_ends_copies_nothing_back() {
+    let (process, vmo) = wide();
+    let rm = process.rm.clone();
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    let moves = rm.state().moves.len();
+    rm.state().over = true;
+    drop(process);
+    let state = rm.state();
+    assert_eq!(state.moves.len(), moves);
+    assert!(state.video.is_empty() && state.maps.is_empty());
+    drop(state);
+    drop(vmo);
+    assert!(rm.state().user_pages.is_empty());
+}
+
+/// With the moves turned off a prefetch succeeds and moves nothing, and a
+/// range made then, which is a single mapping, does not move later either.
+#[test]
+fn nothing_moves_while_the_moves_are_off() {
+    let (process, vmo) = wide();
+    process.rm.state().no_migration = true;
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    assert!(process.rm.state().moves.is_empty());
+    assert_eq!(number_at(&vmo, WIDE), Ok(1));
+    let _whole = mmap(&process, BASE + (1 << 30), 2 << 20).unwrap();
+    process.rm.state().no_migration = false;
+    assert_eq!(prefetch(&process, BASE + (1 << 30), 2 << 20, &GPU0), NV_OK);
+    assert!(process.rm.state().moves.is_empty());
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    assert_eq!(away(&process), WIDE_BLOCKS);
+    let state = process.rm.state();
+    let mut pieces: Vec<u64> = state.maps.values().map(|(_, m)| m.piece).collect();
+    pieces.sort_unstable();
+    assert_eq!(pieces, vec![0, 2 << 20]);
+}
+
+/// A long prefetch goes a piece at a time before the call, each byte in one
+/// piece; a short one, or one that asks for nothing, goes whole in the call.
+#[test]
+fn a_long_prefetch_is_cut_in_pieces() {
+    let mut params = vec![0u8; MIGRATE_SIZE];
+    let length = 2 * MIGRATE_PIECE + 0x1_0000;
+    params[..8].copy_from_slice(&WIDE.to_le_bytes());
+    params[8..16].copy_from_slice(&length.to_le_bytes());
+    params[16..32].copy_from_slice(&GPU0);
+    params[32..36].copy_from_slice(&1u32.to_le_bytes());
+    params[40..48].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut at = Vec::new();
+    let mut done = 0;
+    while let Some(piece) = migrate_piece(&params, done) {
+        at.push((u64_at(&piece, 0), u64_at(&piece, 8)));
+        assert_eq!(piece[16..32], GPU0);
+        assert_eq!((u32_at(&piece, 32), u64_at(&piece, 40)), (0, 0));
+        done += MIGRATE_PIECE;
+    }
+    assert_eq!(
+        at,
+        vec![
+            (WIDE, MIGRATE_PIECE),
+            (WIDE + MIGRATE_PIECE, MIGRATE_PIECE),
+            (WIDE + 2 * MIGRATE_PIECE, 0x1_0000),
+        ]
+    );
+    params[8..16].copy_from_slice(&MIGRATE_PIECE.to_le_bytes());
+    assert!(migrate_piece(&params, 0).is_none());
+    params[8..16].copy_from_slice(&0u64.to_le_bytes());
+    assert!(migrate_piece(&params, 0).is_none());
 }

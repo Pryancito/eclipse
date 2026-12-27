@@ -2344,8 +2344,18 @@ impl Syscall<'_> {
         // `/dev/nvidiactl` and `/dev/nvidia<N>`: the fd table and the caller's
         // credentials are part of the escape (see `nvidia.rs`).
         #[cfg(target_arch = "x86_64")]
-        if let Some(ret) = self.sys_nvidia_ioctl(&file_like, request, arg1) {
-            return ret;
+        {
+            // A prefetch of managed memory, a piece at a time.
+            let mut done = Some(0);
+            while let Some(from) = done {
+                done = self.nvidia_migrate_ahead(&file_like, request, arg1, from);
+                if done.is_some() {
+                    kernel_hal::thread::yield_now().await;
+                }
+            }
+            if let Some(ret) = self.sys_nvidia_ioctl(&file_like, request, arg1) {
+                return ret;
+            }
         }
         // `/dev/kvm` and its VM and vCPU fds: new fds, and `KVM_RUN`, which
         // has to be able to yield and stop for a signal (see `kvm.rs`).

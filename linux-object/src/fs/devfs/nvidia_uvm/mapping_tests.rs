@@ -19,7 +19,7 @@ const GPU_NODE_FD: i32 = 6;
 const MEMORY: u32 = 0x5c00_0014;
 
 /// UvmGpuMappingType: ReadWriteAtomic and ReadOnly.
-const READ_WRITE_ATOMIC: u32 = 1;
+pub(super) const READ_WRITE_ATOMIC: u32 = 1;
 pub(super) const READ_ONLY: u32 = 3;
 
 /// A process with a `/dev/nvidiactl` open, a VA space of `/dev/nvidia-uvm`
@@ -132,7 +132,7 @@ impl Process {
 
     /// UVM_MAP_EXTERNAL_ALLOCATION of MEMORY of CLIENT from `offset`, on
     /// each of `gpus` with its mapping type and default kind.
-    fn map(&self, base: u64, length: u64, offset: u64, gpus: &[(Uuid, u32)]) -> u32 {
+    pub(super) fn map(&self, base: u64, length: u64, offset: u64, gpus: &[(Uuid, u32)]) -> u32 {
         self.map_of(CLIENT, base, length, offset, gpus, gpus.len() as u64)
     }
 
@@ -160,7 +160,7 @@ impl Process {
         self.call(cmd::MAP_EXTERNAL_ALLOCATION, &mut params)
     }
 
-    fn unmap(&self, base: u64, length: u64, uuid: &Uuid) -> u32 {
+    pub(super) fn unmap(&self, base: u64, length: u64, uuid: &Uuid) -> u32 {
         let mut params = vec![0u8; GPU_RANGE_SIZE];
         params[..8].copy_from_slice(&base.to_le_bytes());
         params[8..16].copy_from_slice(&length.to_le_bytes());
@@ -243,6 +243,7 @@ fn cuctxcreate_gets_the_answers_it_goes_on_with() {
                 length,
                 read_only: false,
                 gpu_caching: nvctl::GpuCaching::Default,
+                piece: 0,
             }
         );
     }
@@ -602,7 +603,7 @@ fn a_part_the_rm_will_not_map_again_is_the_answer() {
 }
 
 /// A sparse mapping of `[base, base + length)` on GPU `uuid`.
-fn sparse(process: &Process, base: u64, length: u64, uuid: &Uuid) -> u32 {
+pub(super) fn sparse(process: &Process, base: u64, length: u64, uuid: &Uuid) -> u32 {
     let mut params = [0u8; GPU_RANGE_SIZE];
     params[..8].copy_from_slice(&base.to_le_bytes());
     params[8..16].copy_from_slice(&length.to_le_bytes());

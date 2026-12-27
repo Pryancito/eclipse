@@ -33,6 +33,10 @@ pub(super) const BLOCK: u64 = 2 << 20;
 /// pages only.
 const VIDEO_PAGE: u64 = 64 << 10;
 
+/// The kernel heap a block needs free to leave: far more than its move takes,
+/// so that a prefetch stops long before the heap is short for everybody.
+const HEAP_ROOM: usize = 64 << 20;
+
 /// The range on the one GPU its blocks go to and come from.
 #[derive(Clone)]
 pub(super) struct OnGpu {
@@ -147,6 +151,9 @@ impl Blocks {
             // Let go of between blocks, for a CPU that waits for one.
             let mut state = self.lock();
             if state.settled || self.pins.load(Ordering::SeqCst) != 0 {
+                return;
+            }
+            if !self.rm.may_migrate() || !crate::kmem::heap_has_room(HEAP_ROOM) {
                 return;
             }
             if state.away.contains_key(&n) {

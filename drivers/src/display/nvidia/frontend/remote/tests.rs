@@ -792,6 +792,7 @@ fn uvm_reaches_a_served_rm() {
         length: 0x20_0000,
         read_only: true,
         gpu_caching: GpuCaching::ForceUncached,
+        piece: 2 << 20,
     };
     assert_eq!(uvm_map_external(&c, &m), Ok(0x7171));
     assert_eq!(*direct.0.mapped.lock(), Some(m));
@@ -917,6 +918,7 @@ fn uvm_calls_go_whole() {
         length: 0,
         read_only: false,
         gpu_caching: GpuCaching::Default,
+        piece: 2 << 20,
     });
     let mut no_such_caching = bad.clone();
     m[44] = 3;
@@ -1039,7 +1041,7 @@ fn a_word_of_a_message_is_read_little_endian_and_its_low_half_first() {
     assert_eq!(u32_at(&b, 5), 0xff89_abcd);
 }
 
-/// The forty-eight bytes of an `ExternalMapping` on the link, handle by
+/// The fifty-six bytes of an `ExternalMapping` on the link, handle by
 /// handle: the process's RM passes them to `nvUvmInterfaceMapExternal`,
 /// and a client, a device and a VA space are all `u32` -- two of them
 /// swapped would be a mapping the RM refuses for no reason the kernel can
@@ -1056,6 +1058,7 @@ fn the_bytes_of_an_external_mapping_say_which_handle_is_which() {
         length: 0xdead_beef,
         read_only: true,
         gpu_caching: GpuCaching::ForceCached,
+        piece: 2 << 20,
     };
     let b = encode_external(&m);
     assert_eq!(b.len(), EXTERNAL_LEN);
@@ -1071,6 +1074,7 @@ fn the_bytes_of_an_external_mapping_say_which_handle_is_which() {
             0xef, 0xbe, 0xad, 0xde, 0x00, 0x00, 0x00, 0x00, // length
             0x01, 0x00, 0x00, 0x00, // read_only
             0x02, 0x00, 0x00, 0x00, // gpu_caching
+            0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, // piece
         ]
     );
     assert_eq!(decode_external(&b), Some(m));

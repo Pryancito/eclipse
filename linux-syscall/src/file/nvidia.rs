@@ -32,6 +32,33 @@ impl Syscall<'_> {
         request: usize,
         arg: usize,
     ) -> Option<SysResult> {
+        self.nvidia_ioctl(file_like, request, arg, None)
+    }
+
+    /// `UvmOpen::migrate_ahead`, `None` at once for any other ioctl and file.
+    pub(super) fn nvidia_migrate_ahead(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        request: usize,
+        arg: usize,
+        done: u64,
+    ) -> Option<u64> {
+        file_like
+            .downcast_ref::<File>()?
+            .inode()
+            .downcast_ref::<UvmOpen>()?;
+        let next = self.nvidia_ioctl(file_like, request, arg, Some(done))?;
+        Some(next.ok()? as u64)
+    }
+
+    /// The ioctl, or with `ahead` a piece of a migration before it.
+    fn nvidia_ioctl(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        request: usize,
+        arg: usize,
+        ahead: Option<u64>,
+    ) -> Option<SysResult> {
         let inode = file_like.downcast_ref::<File>()?.inode();
         let uvm = inode.downcast_ref::<UvmOpen>();
         let open = inode.downcast_ref::<NvidiaOpen>();
@@ -70,6 +97,10 @@ impl Syscall<'_> {
         }
         match (uvm, open) {
             (Some(uvm), _) => {
+                if let Some(done) = ahead {
+                    let next = uvm.migrate_ahead(request as u32, arg, done, &caller)?;
+                    return Some(Ok(next as usize));
+                }
                 // A CUDA program: its failing calls go to dmesg from now on,
                 // and its mmaps are placed top-down, as Linux places them,
                 // clear of the low GPU VA the RM keeps: the GPU maps host

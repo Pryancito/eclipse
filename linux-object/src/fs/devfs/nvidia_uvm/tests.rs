@@ -47,6 +47,8 @@ pub(super) struct FakeState {
     pub refuse: BTreeMap<u32, u32>,
     /// Every free, as (by, hClient, hObject).
     pub frees: Vec<(By, u32, u32)>,
+    /// The objects freed that were not there: freed twice, or never made.
+    pub strange_frees: Vec<u32>,
     /// The pages lent to it and not freed, by the handle of their memory.
     pub lent: BTreeMap<u32, LentPages>,
     pub last_memory: u32,
@@ -65,6 +67,10 @@ pub(super) struct FakeState {
     /// The video memory made for blocks of managed memory and not freed, by
     /// handle: whose, and what is in it.
     pub video: BTreeMap<u32, (By, u32, u32, Vec<u8>)>,
+    /// Every process is over.
+    pub over: bool,
+    /// `uvm_migrate` says `N`.
+    pub no_migration: bool,
     /// The status video memory is refused with, when it is.
     pub refuse_video: Option<u32>,
     /// The blocks a GPU maps in video memory, by first byte.
@@ -120,6 +126,14 @@ impl Rm for FakeRm {
     ) -> RmResult {
         let key = (by.os_info, h_client, h_va_space, instance);
         self.state().va_spaces.get(&key).copied().ok_or(0x31)
+    }
+
+    fn may_migrate(&self) -> bool {
+        !self.state().no_migration
+    }
+
+    fn is_over(&self, _pid: u32) -> bool {
+        self.state().over
     }
 
     fn map(&self, by: &nvctl::Caller, m: &nvctl::ExternalMapping) -> RmResult {
@@ -233,6 +247,15 @@ impl Rm for FakeRm {
         );
         assert!(m.base >= mapping.base);
         assert!(m.base + m.length <= mapping.base + mapping.length);
+        // A block is mapped on its own: taking part of a mapping makes the RM
+        // keep a list of the pages left, for each part taken.
+        assert_ne!(mapping.piece, 0);
+        assert_eq!(
+            m.base,
+            mapping.base.max(m.base / mapping.piece * mapping.piece)
+        );
+        let end = m.base + m.length;
+        assert!(end.is_multiple_of(mapping.piece) || end == mapping.base + mapping.length);
         assert_eq!(m.base % 0x1_0000, 0);
         assert_eq!(m.length % 0x1_0000, 0);
         let mapped = state.in_video.get(&m.base).copied();
@@ -293,6 +316,18 @@ impl Rm for FakeRm {
 
     fn free(&self, by: &nvctl::Caller, h_client: u32, h_object: u32) {
         let mut state = self.state();
+        let known = state.maps.contains_key(&h_object)
+            || state.skeds.contains_key(&h_object)
+            || state
+                .skeds
+                .values()
+                .any(|(_, _, memory)| *memory == h_object)
+            || state.lent.contains_key(&h_object)
+            || state.user_pages.contains_key(&h_object)
+            || state.video.contains_key(&h_object);
+        if !known {
+            state.strange_frees.push(h_object);
+        }
         state.maps.remove(&h_object);
         state.skeds.remove(&h_object);
         let hold = state.lent.remove(&h_object);
