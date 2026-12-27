@@ -531,6 +531,22 @@ menú, y labwc las contesta antes de que lleguen. Por eso `heliosc` le pide
 compositor de fuera no lo trae, lo dice al arrancar en vez de dejar dos teclas
 que no hacen nada.
 
+**El puntero y las ventanas, cuando Helios es la sesión.** Dentro de labwc
+nada de esto hace falta: labwc pinta el ratón sobre la ventana de Helios y la
+coloca él. **Como sesión no hay nadie detrás**, así que `heliosc --sesion`
+dibuja **su propia flecha** (`src/cursor.rs`, a mano, sin tema de cursores que
+instalar; con contorno, porque un cursor blanco sobre una escena clara no se
+ve, y el color de la escena lo elige el modelo), y un cliente que pide
+esconder el puntero —un vídeo, un juego— es obedecido.
+
+Y **las ventanas son varias**: cada una guarda **su** último cuadro (antes
+había uno solo, el de la de arriba, y el `commit` de cualquier otra se tiraba,
+así que al volver a ella salía en negro), salen al tamaño que piden y Helios
+las coloca **en cascada**, bajando y hacia la derecha. **Pulsar en una la
+levanta y le da el teclado**, y sólo la de arriba se dibuja como activa.
+Anidado sigue como estaba: una ventana llenando la de Helios, porque ahí la
+ventana **es** la ventana de Helios.
+
 **Helios dentro de Helios.** `heliosc` sirve también
 `zwlr_layer_shell_v1`, que es como el propio `helios` dibuja su cajetín: sin
 eso moría con «the compositor has no wlr-layer-shell». Las capas se colocan

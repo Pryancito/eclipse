@@ -48,6 +48,8 @@ pub mod cache;
 /// Reading ollama's answer while it is still arriving, which is what a
 /// percentage needs.
 pub mod corriente;
+/// El puntero dibujado por Helios, que en la sesion no lo pinta nadie mas.
+pub mod cursor;
 pub mod escena;
 pub mod estado;
 /// The GPU painter's half of the question: which card, if any. Only with the

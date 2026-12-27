@@ -147,6 +147,21 @@ impl Cuadro {
     }
 }
 
+/// Una ventana: su toplevel, su ultimo cuadro y donde esta puesta.
+///
+/// **Cada ventana lleva SU cuadro.** Mientras Helios solo enseñaba la de
+/// arriba bastaba uno suelto, y el commit de cualquier otra se tiraba: al
+/// volver a ella salia en negro hasta que volviera a dibujar.
+#[derive(Debug)]
+pub struct Marco {
+    pub surface: ToplevelSurface,
+    pub cuadro: Option<Cuadro>,
+    /// Su esquina de arriba a la izquierda, cuando Helios coloca (la sesion).
+    /// Anidado dentro de labwc no se usa: ahi la ventana va centrada.
+    pub x: i32,
+    pub y: i32,
+}
+
 /// A popup: a menu, a tooltip, the thing that opens beside a window.
 ///
 /// It is kept beside the toplevel rather than inside a tree of surfaces,
@@ -267,12 +282,19 @@ pub struct Anidado {
     pantalla: Output,
     /// The middle-click paste, which in a terminal is not a nicety.
     primaria: PrimarySelectionState,
-    /// The windows that have asked to be on screen, oldest first. Helios
-    /// shows the LAST one, which is the one most recently opened: a nested
-    /// compositor that showed the first would hide every window after it.
-    pub ventanas: Vec<ToplevelSurface>,
-    /// The last frame of the window on show.
-    pub cuadro: Option<Cuadro>,
+    /// The windows that have asked to be on screen, bottom first: the LAST
+    /// one is the one on top, and the one that gets the keyboard.
+    pub ventanas: Vec<Marco>,
+    /// Whether Helios places the windows itself, which it does as Eclipse'
+    /// session and does not do nested.
+    ///
+    /// **Nested the right answer is one window filling Helios' own window**:
+    /// labwc already frames and places it, and a second placement inside
+    /// would be a window in a corner of a window. **As a session there is no
+    /// labwc**, so the windows come out at the size they ask for, stacked
+    /// down and to the right, which is where every desktop has put them since
+    /// there were two of them.
+    pub escritorio: bool,
     /// The popups that window has open, oldest first.
     pub popups: Vec<Ventanuca>,
     /// The layer-shell surfaces, in the order they were created.
@@ -295,12 +317,17 @@ pub struct Anidado {
     /// Where the pointer was last seen inside the client's frame, so that a
     /// click can be sent with a position even if nothing moved since.
     pub donde: Option<(f64, f64)>,
+    /// La superficie que el puntero tiene debajo, para saber que ventana
+    /// levanta un clic sin volver a buscarla.
+    pub bajo_el_raton: Option<WlSurface>,
     /// The card's own frames: the renderer that reads a dmabuf, and the
     /// global that lets a client offer one.
     ///
     /// `None` when there is no render node, no EGL or no GLES. Then the
     /// global is NOT announced and every client paints on the CPU, which is
     /// what Helios did before any of this and still works.
+    /// Si el cliente con el foco pidio que no se vea el puntero.
+    pub cursor_oculto: bool,
     pub importador: Option<crate::importa::Importador>,
     dma: Option<smithay::wayland::dmabuf::DmabufState>,
     /// The global itself, kept so that it can be TAKEN AWAY: a renderer that
@@ -337,7 +364,7 @@ impl Anidado {
                 },
             ),
             ventanas: Vec::new(),
-            cuadro: None,
+            escritorio: false,
             popups: Vec::new(),
             capas: Vec::new(),
             nuestras: Vec::new(),
@@ -348,6 +375,8 @@ impl Anidado {
             teclado: None,
             raton: None,
             donde: None,
+            bajo_el_raton: None,
+            cursor_oculto: false,
             importador: None,
             dma: None,
             dma_global: None,
@@ -558,6 +587,7 @@ impl Anidado {
         let Some(p) = self.raton.clone() else { return };
         let bajo = self.bajo(w, h, x, y);
         self.donde = bajo.as_ref().map(|(_, (sx, sy))| (x - sx, y - sy));
+        self.bajo_el_raton = bajo.as_ref().map(|(s, _)| s.clone());
         let foco = bajo.map(|(s, o)| (s, o.into()));
         p.motion(
             self,
@@ -576,6 +606,14 @@ impl Anidado {
         let Some(p) = self.raton.clone() else { return };
         if self.donde.is_none() {
             return;
+        }
+        // Pulsar en una ventana la levanta y le da el teclado, que es lo que
+        // hace que se pueda escribir en la que se esta mirando. Al soltar no:
+        // seria levantarla dos veces por clic.
+        if pulsado {
+            if let Some(s) = self.bajo_el_raton.clone() {
+                self.levanta(&s);
+            }
         }
         p.button(
             self,
@@ -603,24 +641,91 @@ impl Anidado {
         p.frame(self);
     }
 
-    /// The window on show: the most recent one.
+    /// The window on top: the most recent one, or the last one raised.
     pub fn arriba(&self) -> Option<&ToplevelSurface> {
-        self.ventanas.last()
+        self.ventanas.last().map(|m| &m.surface)
     }
 
-    /// Whether this surface is the one being shown.
-    fn es_la_de_arriba(&self, s: &WlSurface) -> bool {
-        self.arriba().is_some_and(|t| t.wl_surface() == s)
+    /// The frame of the window on top, which is the whole picture when there
+    /// is only one of them.
+    pub fn cuadro(&self) -> Option<&Cuadro> {
+        self.ventanas.last().and_then(|m| m.cuadro.as_ref())
+    }
+
+    /// Where a window's corner goes.
+    ///
+    /// Nested, centred in Helios' window, which is what it has always done.
+    /// As a session, where Helios put it.
+    fn sitio_de(&self, m: &Marco, w: u32, h: u32) -> Option<(f64, f64)> {
+        let c = m.cuadro.as_ref()?;
+        if self.escritorio {
+            Some((m.x as f64, m.y as f64))
+        } else {
+            c.origen(w, h)
+        }
+    }
+
+    /// The corner for the NEXT window, stepped down and to the right.
+    ///
+    /// A new window exactly on top of the last one looks like no new window
+    /// at all. It wraps round rather than walking off the screen.
+    pub fn siguiente_sitio(&self) -> (i32, i32) {
+        let n = (self.ventanas.len() % 8) as i32;
+        (40 + n * 40, 40 + n * 40)
+    }
+
+    /// Raise a window to the top and give it the keyboard.
+    pub fn levanta(&mut self, s: &WlSurface) {
+        let Some(i) = self
+            .ventanas
+            .iter()
+            .position(|m| m.surface.wl_surface() == s)
+        else {
+            return;
+        };
+        if i + 1 != self.ventanas.len() {
+            let m = self.ventanas.remove(i);
+            self.ventanas.push(m);
+            self.cambio = true;
+        }
+        self.activa_solo_la_de_arriba();
+        self.da_el_foco();
+    }
+
+    /// Tell each window whether it is the active one.
+    ///
+    /// A client that is not told draws itself greyed out, and TWO clients
+    /// both told they are active both draw a live cursor: with one window it
+    /// never came up.
+    fn activa_solo_la_de_arriba(&mut self) {
+        let ultima = self.ventanas.len().saturating_sub(1);
+        for (n, m) in self.ventanas.iter().enumerate() {
+            m.surface.with_pending_state(|st| {
+                use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+                if n == ultima {
+                    st.states.set(State::Activated);
+                } else {
+                    st.states.unset(State::Activated);
+                }
+            });
+            m.surface.send_configure();
+        }
     }
 
     /// Tell every window how big it may be, and that it is active.
+    ///
+    /// **As a session no size is imposed**: a window told it is as big as the
+    /// screen fills the screen, and then there is no point in having two.
+    /// Nested it still is, because there the window IS Helios' window.
     pub fn configura(&mut self, ancho: u32, alto: u32) {
         self.mide_la_pantalla(ancho, alto);
-        for t in &self.ventanas {
-            t.with_pending_state(|st| {
-                st.size = Some((ancho as i32, alto as i32).into());
-            });
-            t.send_configure();
+        for m in &self.ventanas {
+            if !self.escritorio {
+                m.surface.with_pending_state(|st| {
+                    st.size = Some((ancho as i32, alto as i32).into());
+                });
+            }
+            m.surface.send_configure();
         }
     }
 
@@ -634,7 +739,7 @@ impl Anidado {
         let suyas: Vec<WlSurface> = self
             .ventanas
             .iter()
-            .map(|t| t.wl_surface().clone())
+            .map(|m| m.surface.wl_surface().clone())
             .chain(self.popups.iter().map(|p| p.surface.wl_surface().clone()))
             .chain(self.capas.iter().map(|c| c.surface.wl_surface().clone()))
             .collect();
@@ -707,9 +812,17 @@ impl Anidado {
                 cc.vuelca_en(destino, w, h, c.x as i64, c.y as i64);
             }
         }
-        if let Some(c) = self.cuadro.as_ref() {
-            c.vuelca(destino, w, h);
-            if let Some((ox, oy)) = c.origen(w, h) {
+        // Las ventanas, de abajo arriba: la ultima tapa a las de antes, que
+        // es lo que quiere decir estar encima.
+        for m in self.ventanas.iter() {
+            let (Some(c), Some((ox, oy))) = (m.cuadro.as_ref(), self.sitio_de(m, w, h)) else {
+                continue;
+            };
+            c.vuelca_en(destino, w, h, ox as i64, oy as i64);
+        }
+        // Los popups son de la de arriba, y van sobre ella.
+        if let Some(m) = self.ventanas.last() {
+            if let Some((ox, oy)) = self.sitio_de(m, w, h) {
                 for p in &self.popups {
                     if let Some(pc) = p.cuadro.as_ref() {
                         pc.vuelca_en(
@@ -753,20 +866,32 @@ impl Anidado {
                 return Some((c.surface.wl_surface().clone(), (c.x as f64, c.y as f64)));
             }
         }
-        let c = self.cuadro.as_ref()?;
-        let (ox, oy) = c.origen(w, h)?;
-        // Newest first: a menu opened over another is the one being used.
-        for p in self.popups.iter().rev() {
-            let Some(pc) = p.cuadro.as_ref() else {
-                continue;
-            };
-            let (px, py) = (ox + p.x as f64, oy + p.y as f64);
-            if x >= px && y >= py && x < px + pc.ancho as f64 && y < py + pc.alto as f64 {
-                return Some((p.surface.wl_surface().clone(), (px, py)));
+        // Los popups, de la ventana de arriba y el mas nuevo primero: un menu
+        // abierto sobre otro es el que se esta usando.
+        if let Some(m) = self.ventanas.last() {
+            if let Some((ox, oy)) = self.sitio_de(m, w, h) {
+                for p in self.popups.iter().rev() {
+                    let Some(pc) = p.cuadro.as_ref() else {
+                        continue;
+                    };
+                    let (px, py) = (ox + p.x as f64, oy + p.y as f64);
+                    if x >= px && y >= py && x < px + pc.ancho as f64 && y < py + pc.alto as f64 {
+                        return Some((p.surface.wl_surface().clone(), (px, py)));
+                    }
+                }
             }
         }
-        c.donde(w, h, x, y)?;
-        Some((self.arriba()?.wl_surface().clone(), (ox, oy)))
+        // Y las ventanas, de arriba abajo: el clic es de la que se ve en ese
+        // punto, no siempre de la ultima abierta.
+        for m in self.ventanas.iter().rev() {
+            let (Some(c), Some((ox, oy))) = (m.cuadro.as_ref(), self.sitio_de(m, w, h)) else {
+                continue;
+            };
+            if x >= ox && y >= oy && x < ox + c.ancho as f64 && y < oy + c.alto as f64 {
+                return Some((m.surface.wl_surface().clone(), (ox, oy)));
+            }
+        }
+        None
     }
 }
 
@@ -786,8 +911,12 @@ impl CompositorHandler for Anidado {
     /// what lets the buffer go straight back -- a compositor that held onto
     /// it would stall a client that only has two.
     fn commit(&mut self, surface: &WlSurface) {
-        let cual = if self.es_la_de_arriba(surface) {
-            Cual::Ventana
+        let cual = if let Some(i) = self
+            .ventanas
+            .iter()
+            .position(|m| m.surface.wl_surface() == surface)
+        {
+            Cual::Ventana(i)
         } else if let Some(i) = self
             .popups
             .iter()
@@ -826,7 +955,7 @@ impl CompositorHandler for Anidado {
         match self.toma(&buffer) {
             Ok(c) => {
                 match cual {
-                    Cual::Ventana => self.cuadro = Some(c),
+                    Cual::Ventana(i) => self.ventanas[i].cuadro = Some(c),
                     Cual::Popup(i) => self.popups[i].cuadro = Some(c),
                     Cual::Capa(i) => self.capas[i].cuadro = Some(c),
                 }
@@ -855,10 +984,22 @@ impl SeatHandler for Anidado {
 
     fn focus_changed(&mut self, _: &Seat<Anidado>, _: Option<&WlSurface>) {}
 
-    /// The cursor the client asks for is ignored: Helios is a client of labwc
-    /// too, and labwc draws the pointer over this window. Setting one here
-    /// would be a second cursor that nobody sees.
-    fn cursor_image(&mut self, _: &Seat<Anidado>, _: CursorImageStatus) {}
+    /// A client asking for **no** pointer is obeyed; anything else is not.
+    ///
+    /// Nested, none of this matters: labwc draws the pointer over Helios'
+    /// window and a second one would be a cursor nobody asked for. **As a
+    /// session there is nobody behind**, so Helios draws its own arrow
+    /// (`crate::cursor`), and a client that hides the pointer -- a video
+    /// player, a game -- has to be able to hide it, or it is the one thing on
+    /// the screen that it cannot control.
+    ///
+    /// A client's OWN cursor surface still gets Helios' arrow, which is a
+    /// difference it can see (a terminal's I-beam comes out an arrow). The
+    /// arrow is the shape that says where the pointer IS; the shape it means
+    /// is worth less than that, and it is another surface to compose.
+    fn cursor_image(&mut self, _: &Seat<Anidado>, imagen: CursorImageStatus) {
+        self.cursor_oculto = matches!(imagen, CursorImageStatus::Hidden);
+    }
 }
 
 impl WlrLayerShellHandler for Anidado {
@@ -975,22 +1116,36 @@ impl XdgShellHandler for Anidado {
     }
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        let escritorio = self.escritorio;
         surface.with_pending_state(|st| {
-            st.size = Some((ANCHO as i32, ALTO as i32).into());
+            // Como sesion el tamaño lo elige el cliente: una ventana a la que
+            // se le dice que mide lo que la pantalla tapa a las demas.
+            if !escritorio {
+                st.size = Some((ANCHO as i32, ALTO as i32).into());
+            }
             st.states.set(
                 smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Activated,
             );
         });
         surface.send_configure();
         self.mete_en_la_pantalla(surface.wl_surface());
-        self.ventanas.push(surface);
+        let (x, y) = self.siguiente_sitio();
+        self.ventanas.push(Marco {
+            surface,
+            cuadro: None,
+            x,
+            y,
+        });
+        self.activa_solo_la_de_arriba();
         self.cambio = true;
         self.da_el_foco();
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        self.ventanas.retain(|t| t != &surface);
-        self.cuadro = None;
+        // Solo se va SU marco: con el cuadro suelto de antes, cerrar una
+        // ventana dejaba en negro a la que quedaba debajo.
+        self.ventanas.retain(|m| m.surface != surface);
+        self.activa_solo_la_de_arriba();
         self.cambio = true;
         self.donde = None;
         self.da_el_foco();
@@ -1085,7 +1240,7 @@ fn copia(buffer: &WlBuffer) -> Result<Cuadro, String> {
 
 /// Which of Helios' surfaces a commit is about.
 enum Cual {
-    Ventana,
+    Ventana(usize),
     Popup(usize),
     Capa(usize),
 }

@@ -500,7 +500,7 @@ fn un_cliente_de_verdad_recibe_ventana_y_se_le_pintan_los_pixeles() {
     b.bombea();
 
     assert!(b.servidor.queja.is_none(), "{:?}", b.servidor.queja);
-    let c = b.servidor.cuadro.clone().expect("no frame arrived");
+    let c = b.servidor.cuadro().cloned().expect("no frame arrived");
     assert_eq!((c.ancho, c.alto), (w, h));
     assert_eq!(
         c.pixeles.len(),
@@ -527,7 +527,7 @@ fn un_cliente_de_verdad_recibe_ventana_y_se_le_pintan_los_pixeles() {
     sup.destroy();
     b.bombea();
     assert!(b.servidor.ventanas.is_empty(), "the window did not go");
-    assert!(b.servidor.cuadro.is_none(), "its last frame stayed");
+    assert!(b.servidor.cuadro().is_none(), "its last frame stayed");
 }
 
 #[test]
@@ -595,7 +595,7 @@ fn un_buffer_sin_alfa_sale_opaco() {
     b.bombea();
 
     assert!(b.servidor.queja.is_none(), "{:?}", b.servidor.queja);
-    let c = b.servidor.cuadro.clone().expect("no frame arrived");
+    let c = b.servidor.cuadro().cloned().expect("no frame arrived");
     for (i, p) in c.pixeles.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(*p, [0x11, 0x22, 0x33, 0xff], "pixel {i} is not opaque");
     }
@@ -1220,4 +1220,147 @@ fn si_la_lectura_falla_se_dice_una_vez_y_se_retira_el_dmabuf() {
     // Retirarlo dos veces no puede explotar: llega un cuadro en vuelo del
     // cliente que ya estaba dibujando.
     let _ = b.servidor.retira_el_dmabuf("otra vez");
+}
+
+/// Un cliente que esconde el puntero (un video, un juego) tiene que poder
+/// esconderlo: como sesion no hay nadie detras que dibuje el raton, asi que
+/// el unico que puede hacerle caso es Helios.
+#[test]
+fn el_cliente_puede_esconder_el_puntero_y_volver_a_pedirlo() {
+    use smithay::input::pointer::CursorImageStatus;
+    let mut b = Banco::nuevo();
+    let dh = b.display.handle();
+    let seat: Seat<Anidado> = b.servidor.seat.new_wl_seat(&dh, "prueba");
+    assert!(!b.servidor.cursor_oculto, "de salida se ve");
+    SeatHandler::cursor_image(&mut b.servidor, &seat, CursorImageStatus::Hidden);
+    assert!(b.servidor.cursor_oculto, "lo pidio escondido");
+    SeatHandler::cursor_image(&mut b.servidor, &seat, CursorImageStatus::default_named());
+    assert!(!b.servidor.cursor_oculto, "y vuelve a verse");
+}
+
+/// Pinta una ventana de un color en el banco, y devuelve sus objetos para
+/// que el test los pueda cerrar.
+fn ventana_de_color(b: &mut Banco, color: [u8; 4], w: u32, h: u32) {
+    let qh = b.queue.handle();
+    let comp = b.visita.compositor.clone().expect("no wl_compositor");
+    let shm = b.visita.shm.clone().expect("no wl_shm");
+    let wm = b.visita.wm.clone().expect("no xdg_wm_base");
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let _top = xs.get_toplevel(&qh, ());
+    sup.commit();
+    b.bombea();
+    let paso = w * 4;
+    let bytes = (paso * h) as usize;
+    let (mapa, fd) = lunarbar::proc::map_shm_pool(bytes, "prueba").expect("no shm");
+    // SAFETY: `bytes` acaban de mapearse para esta prueba.
+    let datos = unsafe { std::slice::from_raw_parts_mut(mapa, bytes) };
+    for p in datos.as_chunks_mut::<4>().0.iter_mut() {
+        p.copy_from_slice(&color);
+    }
+    let pool = shm.create_pool(fd.as_fd(), bytes as i32, &qh, ());
+    let buf = pool.create_buffer(
+        0,
+        w as i32,
+        h as i32,
+        paso as i32,
+        cp::wl_shm::Format::Argb8888,
+        &qh,
+        (),
+    );
+    pool.destroy();
+    sup.attach(Some(&buf), 0, 0);
+    sup.damage_buffer(0, 0, w as i32, h as i32);
+    sup.commit();
+    b.bombea();
+    std::mem::forget(sup);
+    std::mem::forget(xs);
+    std::mem::forget(_top);
+}
+
+/// Dos ventanas a la vez, que es lo que le falta a la sesion: antes Helios
+/// guardaba UN cuadro, el de la de arriba, y el `commit` de cualquier otra se
+/// tiraba.
+#[test]
+fn dos_ventanas_se_ven_las_dos_y_cada_una_en_su_sitio() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    // Como sesion: Helios coloca, en cascada.
+    b.servidor.escritorio = true;
+
+    let roja = [0x11, 0x22, 0x33, 0xff];
+    let verde = [0x44, 0x55, 0x66, 0xff];
+    ventana_de_color(&mut b, roja, 4, 4);
+    let (ax, ay) = {
+        let m = b.servidor.ventanas.last().expect("sin la primera");
+        (m.x, m.y)
+    };
+    ventana_de_color(&mut b, verde, 4, 4);
+    assert_eq!(b.servidor.ventanas.len(), 2, "no entraron las dos");
+    assert!(
+        b.servidor.ventanas[0].cuadro.is_some(),
+        "la de abajo perdio su cuadro: eso es una ventana en negro"
+    );
+    let (bx, by) = {
+        let m = b.servidor.ventanas.last().expect("sin la segunda");
+        (m.x, m.y)
+    };
+    assert_ne!(
+        (ax, ay),
+        (bx, by),
+        "una ventana nueva justo encima de la anterior no se ve como nueva"
+    );
+
+    let (w, h) = (200u32, 200u32);
+    let mut lienzo = vec![0u8; (w * h * 4) as usize];
+    b.servidor.compon(&mut lienzo, w, h);
+    let en = |x: i32, y: i32| {
+        let p = ((y as u32 * w + x as u32) * 4) as usize;
+        [lienzo[p], lienzo[p + 1], lienzo[p + 2], lienzo[p + 3]]
+    };
+    assert_eq!(en(ax, ay), roja, "la de abajo no se ve");
+    assert_eq!(en(bx, by), verde, "la de arriba no se ve");
+}
+
+/// Pulsar en una ventana la levanta: sin esto, con dos abiertas solo se puede
+/// escribir en la ultima que se abrio, para siempre.
+#[test]
+fn el_clic_levanta_la_ventana_de_debajo() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+
+    let roja = [0x11, 0x22, 0x33, 0xff];
+    let verde = [0x44, 0x55, 0x66, 0xff];
+    ventana_de_color(&mut b, roja, 4, 4);
+    let (ax, ay) = {
+        let m = b.servidor.ventanas.last().expect("sin la primera");
+        (m.x as f64, m.y as f64)
+    };
+    ventana_de_color(&mut b, verde, 4, 4);
+    assert_eq!(
+        b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec()),
+        Some(verde.to_vec()),
+        "arriba esta la ultima que se abrio"
+    );
+
+    b.servidor.raton_en(200, 200, ax + 1.0, ay + 1.0, 1);
+    b.servidor.raton_boton(0x110, true, 2);
+    b.bombea();
+    assert_eq!(
+        b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec()),
+        Some(roja.to_vec()),
+        "el clic no levanto la de debajo"
+    );
+    // Y soltar no la vuelve a levantar ni levanta otra.
+    b.servidor.raton_boton(0x110, false, 3);
+    assert_eq!(
+        b.servidor.cuadro().map(|c| c.pixeles[..4].to_vec()),
+        Some(roja.to_vec()),
+        "soltar cambio el orden"
+    );
 }
