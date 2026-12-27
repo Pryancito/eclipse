@@ -1,0 +1,469 @@
+//! `heliosc`: Helios as a compositor, inside labwc.
+//!
+//! It opens an ordinary window —an xdg-shell surface with a `wl_shm` buffer,
+//! the same kind the rest of Helios draws into— and at the same time it
+//! SERVES a Wayland socket of its own. A program started against that socket
+//! gets its window painted inside this one. Two compositors deep: the client
+//! talks to Helios, Helios talks to labwc.
+//!
+//! ```sh
+//! heliosc &                       # says which socket it opened
+//! WAYLAND_DISPLAY=helios-1 foot   # or any other Wayland program
+//! ```
+//!
+//! This is the first half of the nested compositor: the window of the program
+//! that connects is shown and kept up to date, and its frame callbacks are
+//! answered so that it goes on drawing. What is NOT here yet is input --
+//! nothing is forwarded to the client, so a terminal shows but does not
+//! type-- and popups, which are accepted and not placed. Both are the next
+//! batch, and neither can be checked anywhere but on a desktop.
+//!
+//! The server half lives in `helios::anidado`; this file is the window and
+//! the loop that drives both halves.
+
+use std::os::fd::{AsFd, AsRawFd};
+use std::sync::Arc;
+use std::time::Instant;
+
+use helios::anidado::{Anidado, Cliente};
+use lunarbar::draw::Rgb;
+use lunarbar::fill_guard;
+use lunarbar::keys::KEY_ESC_WL;
+use lunarbar::proc::{map_shm_pool, pool_geometry};
+use smithay::reexports::wayland_server::{Display, ListeningSocket};
+use wayland_client::{
+    protocol::{
+        wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_surface,
+    },
+    Connection, Dispatch, QueueHandle, WEnum,
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+/// What is behind the client's window, and around it when it is smaller than
+/// this one: the same near-black the scenes use, so a nested window does not
+/// look like a hole.
+const FONDO: Rgb = (0x08, 0x0e, 0x1a);
+
+const MIN_W: i32 = 160;
+const MIN_H: i32 = 120;
+
+fn main() {
+    let (mut ancho, mut alto) = (helios::anidado::ANCHO, helios::anidado::ALTO);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--tam" => {
+                if let Some((w, h)) = args.next().and_then(|v| partir_tam(&v)) {
+                    ancho = w;
+                    alto = h;
+                }
+            }
+            "--ayuda" | "--help" | "-h" => {
+                eprintln!(
+                    "heliosc: Helios como compositor anidado.\n\
+                     \n\
+                     Uso: heliosc [--tam ANCHOxALTO]\n\
+                     \n\
+                     Abre una ventana y sirve un socket de Wayland propio. Lo que\n\
+                     se lance contra ese socket se pinta dentro de la ventana:\n\
+                     \n\
+                     \x20   heliosc &\n\
+                     \x20   WAYLAND_DISPLAY=helios-1 foot"
+                );
+                return;
+            }
+            otro => eprintln!("heliosc: «{otro}» no es una opcion; prueba --ayuda"),
+        }
+    }
+
+    // The server first: if the socket cannot be opened there is no point in
+    // drawing a window to show nothing in.
+    let mut display: Display<Anidado> = match Display::new() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("heliosc: no se pudo crear el servidor Wayland: {e}");
+            std::process::exit(1);
+        }
+    };
+    let mut dh = display.handle();
+    let mut servidor = Anidado::nuevo(&dh);
+    let socket = match ListeningSocket::bind_auto("helios", 1..32) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("heliosc: no se pudo abrir el socket: {e}");
+            std::process::exit(1);
+        }
+    };
+    let nombre = socket
+        .socket_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    eprintln!("heliosc: sirviendo en «{nombre}»; lanza algo con WAYLAND_DISPLAY={nombre}");
+
+    // And now the window, as a client of labwc.
+    let Ok(conn) = lunarbar::wl::connect() else {
+        eprintln!("heliosc: no hay compositor Wayland donde abrir la ventana");
+        std::process::exit(1);
+    };
+    let mut st = Marco {
+        compositor: None,
+        shm: None,
+        wm: None,
+        seat: None,
+        teclado: None,
+        superficie: None,
+        xdg: None,
+        toplevel: None,
+        buffer: None,
+        map: std::ptr::null_mut(),
+        len: 0,
+        pendiente: (0, 0),
+        w: 0,
+        h: 0,
+        hecho: false,
+        pinta: true,
+    };
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    if queue.roundtrip(&mut st).is_err() {
+        std::process::exit(1);
+    }
+    let (Some(comp), Some(wm)) = (st.compositor.clone(), st.wm.clone()) else {
+        eprintln!("heliosc: el compositor no trae xdg-shell");
+        std::process::exit(1);
+    };
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let top = xs.get_toplevel(&qh, ());
+    top.set_title(format!("Helios ({nombre})"));
+    top.set_app_id("heliosc".into());
+    top.set_min_size(MIN_W, MIN_H);
+    sup.commit();
+    st.superficie = Some(sup);
+    st.xdg = Some(xs);
+    st.toplevel = Some(top);
+    st.pendiente = (ancho as i32, alto as i32);
+    if queue.roundtrip(&mut st).is_err() {
+        std::process::exit(1);
+    }
+
+    let arranque = Instant::now();
+    while !st.hecho {
+        let _ = conn.flush();
+        let _ = display.flush_clients();
+        // Three things can wake this up: labwc, a program that wants to
+        // connect, and a program that is already connected.
+        let mut fds = [
+            libc::pollfd {
+                fd: conn.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: socket.as_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: display.backend().poll_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: three descriptors this process owns, with a timeout.
+        unsafe { libc::poll(fds.as_mut_ptr(), 3, 32) };
+
+        if fds[1].revents & libc::POLLIN != 0 {
+            match socket.accept() {
+                Ok(Some(flujo)) => {
+                    if let Err(e) = dh.insert_client(flujo, Arc::new(Cliente::default())) {
+                        eprintln!("heliosc: no se pudo aceptar el cliente: {e}");
+                    } else {
+                        eprintln!("heliosc: un cliente se ha conectado");
+                        servidor.configura(st.w.max(1), st.h.max(1));
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("heliosc: el socket fallo: {e}"),
+            }
+        }
+        if display.dispatch_clients(&mut servidor).is_err() {
+            eprintln!("heliosc: el servidor Wayland se ha caido");
+            break;
+        }
+        if let Some(q) = servidor.queja.take() {
+            eprintln!("heliosc: {q}");
+        }
+        if queue.dispatch_pending(&mut st).is_err() {
+            break;
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            if let Some(g) = queue.prepare_read() {
+                let _ = g.read();
+            }
+            if queue.dispatch_pending(&mut st).is_err() {
+                break;
+            }
+        }
+        if servidor.cambio || st.pinta {
+            servidor.cambio = false;
+            st.pinta = false;
+            st.pintar(servidor.cuadro.as_ref());
+            // Only once the frame is on its way to labwc: that is what the
+            // client is waiting to hear before it draws the next one.
+            servidor.listo(arranque.elapsed().as_millis() as u32);
+        }
+    }
+    if let Some(t) = st.toplevel.take() {
+        t.destroy();
+    }
+    if let Some(x) = st.xdg.take() {
+        x.destroy();
+    }
+    if let Some(s) = st.superficie.take() {
+        s.destroy();
+    }
+    let _ = conn.flush();
+}
+
+/// `800x600` as a pair, or `None`.
+fn partir_tam(s: &str) -> Option<(u32, u32)> {
+    let (a, b) = s.split_once(['x', 'X'])?;
+    let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+    (a >= MIN_W as u32 && b >= MIN_H as u32).then_some((a, b))
+}
+
+/// Helios' own window: the frame the nested client is drawn inside.
+struct Marco {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    teclado: Option<wl_keyboard::WlKeyboard>,
+    superficie: Option<wl_surface::WlSurface>,
+    xdg: Option<xdg_surface::XdgSurface>,
+    toplevel: Option<xdg_toplevel::XdgToplevel>,
+    buffer: Option<wl_buffer::WlBuffer>,
+    map: *mut u8,
+    len: usize,
+    pendiente: (i32, i32),
+    w: u32,
+    h: u32,
+    hecho: bool,
+    pinta: bool,
+}
+
+impl Marco {
+    /// Paint the frame: the background, and the client's window on top of it.
+    fn pintar(&mut self, cuadro: Option<&helios::anidado::Cuadro>) {
+        let (Some(sup), Some(buf)) = (self.superficie.clone(), self.buffer.clone()) else {
+            return;
+        };
+        if self.map.is_null() {
+            return;
+        }
+        // SAFETY: `map` is the `len` bytes mapped for this surface's buffer.
+        let datos = unsafe { std::slice::from_raw_parts_mut(self.map, self.len) };
+        let (b, g, r) = (FONDO.2, FONDO.1, FONDO.0);
+        for p in datos.as_chunks_mut::<4>().0 {
+            p[0] = b;
+            p[1] = g;
+            p[2] = r;
+            p[3] = 0xff;
+        }
+        if let Some(c) = cuadro {
+            c.vuelca(datos, self.w, self.h);
+        }
+        sup.attach(Some(&buf), 0, 0);
+        sup.damage_buffer(0, 0, self.w as i32, self.h as i32);
+        sup.commit();
+    }
+
+    fn configurar(&mut self, qh: &QueueHandle<Marco>) {
+        let Some(shm) = self.shm.clone() else { return };
+        let (pw, ph) = self.pendiente;
+        let w = if pw > 0 { pw as u32 } else { MIN_W as u32 };
+        let h = if ph > 0 { ph as u32 } else { MIN_H as u32 };
+        if fill_guard::check_buffer(w as usize, h as usize).is_err() {
+            return;
+        }
+        if self.w != w || self.h != h || self.buffer.is_none() {
+            let Some(geom) = pool_geometry(w, h) else {
+                return;
+            };
+            let Some((map, fd)) = map_shm_pool(geom.frame_size, "heliosc") else {
+                return;
+            };
+            if let Some(b) = self.buffer.take() {
+                b.destroy();
+            }
+            if !self.map.is_null() {
+                unsafe { libc::munmap(self.map as *mut libc::c_void, self.len) };
+            }
+            let pool = shm.create_pool(fd.as_fd(), geom.frame_size as i32, qh, ());
+            self.buffer = Some(pool.create_buffer(
+                0,
+                w as i32,
+                h as i32,
+                geom.stride as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                (),
+            ));
+            pool.destroy();
+            self.map = map;
+            self.len = geom.frame_size;
+            self.w = w;
+            self.h = h;
+        }
+        self.pinta = true;
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Marco {
+    fn event(
+        st: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Marco>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+        {
+            match interface.as_str() {
+                "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
+                "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
+                "xdg_wm_base" => st.wm = Some(reg.bind(name, version.min(2), qh, ())),
+                "wl_seat" if st.seat.is_none() => {
+                    st.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Marco {
+    fn event(
+        _: &mut Self,
+        wm: &xdg_wm_base::XdgWmBase,
+        ev: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Marco>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = ev {
+            wm.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, ()> for Marco {
+    fn event(
+        st: &mut Self,
+        xs: &xdg_surface::XdgSurface,
+        ev: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Marco>,
+    ) {
+        if let xdg_surface::Event::Configure { serial } = ev {
+            xs.ack_configure(serial);
+            st.configurar(qh);
+        }
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Marco {
+    fn event(
+        st: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        ev: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Marco>,
+    ) {
+        match ev {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                if width > 0 && height > 0 {
+                    st.pendiente = (width, height);
+                }
+            }
+            xdg_toplevel::Event::Close => st.hecho = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for Marco {
+    fn event(
+        st: &mut Self,
+        seat: &wl_seat::WlSeat,
+        ev: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Marco>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = ev
+        {
+            if caps.contains(wl_seat::Capability::Keyboard) && st.teclado.is_none() {
+                st.teclado = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for Marco {
+    fn event(
+        st: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Marco>,
+    ) {
+        // Nothing is forwarded to the nested client yet, so the only key this
+        // window answers is the one that closes it.
+        if let wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            ..
+        } = ev
+        {
+            if key == KEY_ESC_WL {
+                st.hecho = true;
+            }
+        }
+    }
+}
+
+wayland_client::delegate_noop!(Marco: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(Marco: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(Marco: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(Marco: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(Marco: ignore wl_buffer::WlBuffer);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn el_tamaño_se_lee_o_se_rechaza() {
+        assert_eq!(partir_tam("800x600"), Some((800, 600)));
+        assert_eq!(partir_tam("1024X768"), Some((1024, 768)));
+        assert_eq!(partir_tam("800"), None);
+        assert_eq!(partir_tam("axb"), None);
+        // Too small to hold anything: refused rather than clamped, so the
+        // window is the size that was asked for or the default.
+        assert_eq!(partir_tam("10x10"), None);
+    }
+}

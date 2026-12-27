@@ -426,7 +426,19 @@ jobs:
           # the model is allowed to write, and getting that wrong cost four
           # rounds), the painter on both back ends, the state a pressed scene
           # keeps, the HTTP framing ollama answers with, and the cache.
-          cargo test --manifest-path tools/helios/Cargo.toml --features gpu -- --test-threads=1
+          # `compositor` goes with it since the nested compositor (27-dic):
+          # that is what `heliosc` is built with, and its tests are the only
+          # place where Helios' SERVER half runs against a real Wayland
+          # client, over a socket pair, with no compositor and no screen. The
+          # one C library smithay needs is libxkbcommon, which the runner has
+          # the shared object of but not the `-dev` symlink that `-lxkbcommon`
+          # wants, so it is installed here; if the install fails the job goes
+          # red, which is the honest outcome -- a test nobody runs is worse
+          # than no test, and that is exactly how these tests got missed.
+          sudo apt-get install -y libxkbcommon-dev \
+            || (sudo apt-get update && sudo apt-get install -y libxkbcommon-dev)
+          cargo test --manifest-path tools/helios/Cargo.toml \
+            --features gpu,compositor -- --test-threads=1
           # eclipse-dbusd, the session message bus: another standalone package
           # in `tools/` that no cargo line named, and the one where it cost the
           # most -- it already had 34 tests and not one of them had ever run in
