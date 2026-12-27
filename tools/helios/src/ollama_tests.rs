@@ -1249,3 +1249,56 @@ fn a_la_zona_se_le_dice_que_dibuje_desde_el_origen() {
     // Y una escena de siempre NO lleva nada de esto.
     assert!(!instruccion("calculadora", "", "").contains("ONE PART"));
 }
+
+/// **Mirar el propio dibujo**: la escena va en el prompt y el PNG en `images`,
+/// y lo que se le pide es corregir, no afinar. Si se le mandara la instruccion
+/// de afinar, lo que entenderia es que hay un cambio nuevo que hacer, y se
+/// pondria a añadir cosas en vez de a arreglar lo que se ve mal.
+#[test]
+fn al_revisar_se_le_mandan_el_dibujo_y_la_escena() {
+    let escena = r##"{"titulo":"t","fondo":"#101010","frente":"#e8e8e8","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":320,"alto":240}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\",\"vision\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": escena })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-que-revisa".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(true),
+    };
+    let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+    let enc = Encargo {
+        palabra: "calculadora".into(),
+        sobre: escena.into(),
+        miradas: vec![crate::imagen::Mirada {
+            bytes: png.clone(),
+            clase: "png",
+            reescalada: None,
+        }],
+        revisando: true,
+        ..Default::default()
+    };
+    generar(&cfg, &enc, &mut |_| {}).expect("sin escena revisada");
+    let _ = h.join();
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
+    // El dibujo va como imagen, en base64, igual que cualquier otra.
+    assert_eq!(
+        cuerpo["images"][0].as_str().unwrap(),
+        lunarbar::identidad::base64(&png)
+    );
+    let p = cuerpo["prompt"].as_str().unwrap();
+    // La escena entera, porque lo que hay que devolver son los numeros.
+    assert!(p.contains("\"ancho\":320"), "{p}");
+    // Y lo que se le pide es mirar y corregir, no afinar: nada de «CHANGE IT
+    // so that it also is».
+    assert!(p.contains("PNG of the window"), "{p}");
+    assert!(!p.contains("CHANGE IT so that it also is"), "{p}");
+}

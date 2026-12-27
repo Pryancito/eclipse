@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use helios::escena::Escena;
 use helios::ollama::{self, Config};
 use helios::protocolo::{escribir, leer_linea, ruta_socket, Peticion, Respuesta, MAX_PALABRA};
-use helios::{cache, protocolo};
+use helios::{cache, protocolo, revision};
 
 /// How many times a refused scene is sent back to the model before Helios
 /// gives up and says so. The schema makes malformed JSON impossible, so what
@@ -363,6 +363,10 @@ fn por_partes(
     avisa: &mut dyn FnMut(helios::ollama::Avance),
 ) -> Respuesta {
     let n = plano.zonas.len();
+    // El plano ya se pago (es la pasada 0) y, si detras viene una revision, es
+    // una pasada mas: el porcentaje tiene que contarlas todas desde el
+    // principio o retrocederia al llegar a ella.
+    let total = n + 1 + usize::from(revisara(st));
     eprintln!(
         "heliosd: «{palabra}»: {n} zones: {}",
         plano
@@ -392,7 +396,7 @@ fn por_partes(
             ..Default::default()
         };
         // La zona cuenta como la pasada i+1: la 0 fue el plano.
-        match ollama::generar(&st.cfg, &suyo, &mut |a| avisa(reparte(a, i + 1, n + 1))) {
+        match ollama::generar(&st.cfg, &suyo, &mut |a| avisa(reparte(a, i + 1, total))) {
             Ok(g) => {
                 eprintln!(
                     "heliosd: «{palabra}» / «{}»: {} elements in {} ms",
@@ -424,7 +428,7 @@ fn por_partes(
     for d in dicho.iter().chain(arreglos.iter()) {
         eprintln!("heliosd: «{palabra}»: {d}");
     }
-    let json = match serde_json::to_string(&es) {
+    let mut json = match serde_json::to_string(&es) {
         Ok(j) => j,
         Err(e) => {
             return Respuesta::Error {
@@ -432,6 +436,15 @@ fn por_partes(
             }
         }
     };
+    // Y una ultima pasada mirando el dibujo: con las zonas juntas es cuando se
+    // puede ver si dos partes se pisan en la costura.
+    // Lo que se manda y se guarda es lo que escribio el modelo, como siempre:
+    // la escena ya saneada sirvio para dibujar el PNG que miro.
+    if let Some((_, suyo)) = revisa(st, palabra, &es, &json, &mut |a| {
+        avisa(reparte(a, n + 1, total))
+    }) {
+        json = suyo;
+    }
     // Una escena a la que le faltan partes no se guarda: la proxima vez
     // puede salir entera.
     if faltan == 0 {
@@ -441,6 +454,102 @@ fn por_partes(
         escena: json,
         de_cache: false,
         ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+/// **Que el modelo mire su propio dibujo y lo corrija.**
+///
+/// Lo eligio Moebius en la misma tarjeta que las zonas. El modelo compone a
+/// ciegas, y hay cosas que saltan a la vista y no se deducen del JSON: dos
+/// rotulos encima, un texto que no se lee sobre lo que tiene detras. Se le
+/// pinta la escena, se le enseña y se le pide que arregle lo que se vea mal.
+///
+/// **Lo que vuelve solo se acepta si se lee**: una revision que no se entiende
+/// deja la escena como estaba, que es lo peor que puede pasar.
+/// Si esta composicion va a acabar en una pasada de revision.
+///
+/// Hay que saberlo ANTES de empezar, o el porcentaje llegaria al 100 % y
+/// despues volveria a la mitad: una barra que retrocede es peor que una barra
+/// lenta.
+fn revisara(st: &Estado) -> bool {
+    revision::se_revisa() && ollama::ve(&st.cfg)
+}
+
+fn revisa(
+    st: &Estado,
+    palabra: &str,
+    es: &Escena,
+    json: &str,
+    avisa: &mut dyn FnMut(helios::ollama::Avance),
+) -> Option<(Escena, String)> {
+    if !revisara(st) {
+        return None;
+    }
+    let mirada = match revision::mirada_de(es) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("heliosd: «{palabra}»: not reviewed ({e})");
+            return None;
+        }
+    };
+    let enc = ollama::Encargo {
+        palabra: palabra.to_string(),
+        sobre: json.to_string(),
+        miradas: vec![mirada],
+        revisando: true,
+        ..Default::default()
+    };
+    match ollama::generar(&st.cfg, &enc, avisa) {
+        // Una revision RESCATADA de una respuesta cortada no vale: lo que se
+        // perdio del final es diseño que ya estaba bien.
+        Ok(g) if g.recortada => {
+            eprintln!("heliosd: «{palabra}»: the review came cut short, keeping the scene");
+            None
+        }
+        Ok(g) => {
+            for a in &g.arreglos {
+                eprintln!("heliosd: «{palabra}»: review: {a}");
+            }
+            eprintln!(
+                "heliosd: «{palabra}» reviewed in {} ms, {} elements (were {})",
+                g.ms,
+                g.escena.elementos.len(),
+                es.elementos.len()
+            );
+            Some((g.escena, g.json))
+        }
+        Err(e) => {
+            eprintln!(
+                "heliosd: «{palabra}»: the review failed ({}), keeping the scene",
+                e.queja
+            );
+            None
+        }
+    }
+}
+
+/// **Un porcentaje no retrocede nunca.**
+///
+/// El plano no sabe todavia cuantas zonas saldran de el, asi que lo que cuenta
+/// mientras se compone es una estimacion, y una estimacion corregida haria
+/// bajar la cifra. Bajar es lo unico que una barra no puede hacer: quien la
+/// mira entiende que algo se ha desecho. Asi que se guarda la mas alta dicha y
+/// nunca se dice una menor.
+fn no_va_atras(a: helios::ollama::Avance, suelo: &mut u8) -> helios::ollama::Avance {
+    let suyo = a.por_ciento();
+    if suyo >= *suelo {
+        *suelo = suyo;
+        return a;
+    }
+    // Reescribir las fichas es la unica forma de sostener la cifra: el cliente
+    // la saca de ellas, y los milisegundos y el «hecho» son verdad.
+    helios::ollama::Avance {
+        // Con cuenta ancha: `de` puede ser pequeño, y dividir primero por cien
+        // dejaria la cifra en cero justo en las composiciones mas baratas.
+        fichas: (u64::from(a.de) * u64::from(*suelo) / 100) as u32,
+        de: a.de,
+        ms: a.ms,
+        hecho: a.hecho,
     }
 }
 
@@ -458,6 +567,8 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
             error: "that request does not belong on the queue".into(),
         };
     };
+    let mut suelo = 0u8;
+    let avisa = &mut |a| avisa(no_va_atras(a, &mut suelo));
     let palabra = palabra.trim();
     // Las imagenes llegan por su ruta y las lee el servidor, que es quien
     // habla con el modelo. Una que no se puede leer para la peticion entera:
@@ -524,7 +635,10 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
             miradas: miradas.clone(),
             ..Default::default()
         };
-        match ollama::planear(&st.cfg, &enc, &mut |a| avisa(reparte(a, 0, 1))) {
+        // Cuantas zonas saldran no se sabe hasta tener el plano: se cuenta
+        // como la primera de cuatro, que es un diseño corriente, y las zonas
+        // corrigen la cuenta en cuanto se sabe. `no_va_atras` sujeta la cifra.
+        match ollama::planear(&st.cfg, &enc, &mut |a| avisa(reparte(a, 0, 4))) {
             Ok((plano, dicho)) if plano.zonas.len() > 1 => {
                 st.modelo_listo.store(true, Ordering::Relaxed);
                 for d in &dicho {
@@ -554,11 +668,14 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
             miradas: miradas.clone(),
             correccion: correccion.clone(),
             dentro: None,
+            revisando: false,
         };
+        // Si detras viene una revision, esta generacion es la primera de dos.
+        let pasadas = if revisara(st) { 2 } else { 1 };
         match ollama::generar(&st.cfg, &enc, &mut |a| {
             // On a retry the percentage starts over, which is the truth:
             // the model is composing the scene again from the top.
-            avisa(a)
+            avisa(reparte(a, 0, pasadas))
         }) {
             Ok(g) => {
                 st.modelo_listo.store(true, Ordering::Relaxed);
@@ -580,13 +697,23 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
                 // Una escena RESCATADA de una respuesta cortada no se
                 // guarda: no es la que el modelo compuso, y la de la proxima
                 // vez puede estar entera. Se enseña, que es lo que importa.
+                // Y la vuelta que da un humano: mirar lo que salio. Una
+                // escena rescatada NO se revisa, que ya esta a medias.
+                let mut json = g.json;
+                if !g.recortada {
+                    if let Some((_, suyo)) = revisa(st, palabra, &g.escena, &json, &mut |a| {
+                        avisa(reparte(a, 1, pasadas))
+                    }) {
+                        json = suyo;
+                    }
+                }
                 if g.recortada {
                     eprintln!("heliosd: «{palabra}»: cut short, not cached");
                 } else {
-                    cache::guardar(clave, &st.cfg.modelo, &g.json);
+                    cache::guardar(clave, &st.cfg.modelo, &json);
                 }
                 return Respuesta::Escena {
-                    escena: g.json,
+                    escena: json,
                     de_cache: false,
                     ms: g.ms,
                 };
@@ -769,5 +896,32 @@ mod tests {
     fn las_zonas_se_pueden_apagar() {
         // Sin la variable, repartido: es lo que pidio.
         assert!(por_zonas() || std::env::var("HELIOS_ZONAS").is_ok());
+    }
+
+    /// **Una barra no baja.** El plano no sabe cuantas zonas saldran de el, asi
+    /// que lo que cuenta mientras se compone es una estimacion; corregirla a la
+    /// baja haria entender a quien mira que algo se ha desecho.
+    #[test]
+    fn el_porcentaje_no_retrocede_cuando_se_corrige_la_cuenta() {
+        use helios::ollama::Avance;
+        let mut suelo = 0u8;
+        let a = |fichas, de| Avance {
+            fichas,
+            de,
+            ms: 0,
+            hecho: false,
+        };
+        // El plano llega al 20 % de lo que se creia que era el trabajo.
+        assert_eq!(no_va_atras(a(20, 100), &mut suelo).por_ciento(), 20);
+        // Y entonces se sabe que eran ocho zonas: la cuenta real dice 2 %.
+        let corregido = no_va_atras(a(2, 100), &mut suelo);
+        assert_eq!(corregido.por_ciento(), 20, "la barra bajo");
+        // Lo que pasa de ahi sube, y el suelo sube con ello.
+        assert_eq!(no_va_atras(a(60, 100), &mut suelo).por_ciento(), 60);
+        assert_eq!(no_va_atras(a(10, 100), &mut suelo).por_ciento(), 60);
+        // Y con un total pequeño la cifra sigue siendo la del suelo: dividir
+        // por cien antes de multiplicar la habria dejado en cero.
+        let flaco = no_va_atras(a(1, 20), &mut suelo);
+        assert!(flaco.por_ciento() >= 55, "{}", flaco.por_ciento());
     }
 }

@@ -79,6 +79,7 @@ pub mod pintor_gpu;
 /// El reparto de una escena compleja en zonas, para componerla por partes.
 pub mod plano;
 pub mod protocolo;
+pub mod revision;
 /// The device, the surface and the pipelines. Only with the `gpu` feature.
 #[cfg(feature = "gpu")]
 pub mod tarjeta;

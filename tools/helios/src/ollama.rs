@@ -445,6 +445,11 @@ pub struct Encargo {
     pub correccion: Option<String>,
     /// Cuando lo que se compone es UNA ZONA de un plano, no la escena entera.
     pub dentro: Option<Dentro>,
+    /// Cuando lo que se le pide es **mirar su propio dibujo y corregirlo**.
+    ///
+    /// La escena va en `sobre`, como al afinar, y el PNG en `miradas`; lo que
+    /// cambia es lo que se le pide hacer con ella.
+    pub revisando: bool,
 }
 
 /// La zona que se esta componiendo, y de que diseño forma parte.
@@ -497,6 +502,7 @@ pub fn generar(
         miradas,
         correccion,
         dentro,
+        revisando,
     } = enc;
     let correccion = correccion.as_deref();
     let miradas = miradas.as_slice();
@@ -516,7 +522,11 @@ pub fn generar(
     }
     let mut prompt = instruccion(palabra, foco_titulo, foco_app);
     if !sobre.trim().is_empty() {
-        prompt.push_str(&afinado(palabra, sobre));
+        if *revisando {
+            prompt.push_str(&crate::revision::mirando_esto(sobre, palabra));
+        } else {
+            prompt.push_str(&afinado(palabra, sobre));
+        }
     }
     if !miradas.is_empty() {
         prompt.push_str(&mirando(miradas.len()));
