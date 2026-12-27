@@ -82,10 +82,11 @@
 //! every mapping is fatal to its channel instead of a fault UVM serves, which
 //! nothing served here relies on.
 //!
-//! UVM_DEINITIALIZE succeeds and does nothing, as there. A command the
-//! module has that is not served here yet is ENOSYS, and is logged by name
-//! the first time it is asked for: that line says what the next batch
-//! needs. A command the module does not have at all is EINVAL, the module's
+//! UVM_DEINITIALIZE succeeds and does nothing, as there. Every command the
+//! module routes is served but UVM_MAP_EXTERNAL_SPARSE, which is ENOSYS and
+//! is logged by name the first time it is asked for. The ones that neither
+//! make nor map a range are in the `tools` module. A command the
+//! module does not route is EINVAL, the module's
 //! own answer: `uvm_ioctl` falls through to `uvm_test_ioctl`, which returns
 //! `-EINVAL` when `uvm_enable_builtin_tests` is off and from its default. A served call that fails is logged too, with its status, the
 //! first time each command fails with each status.
@@ -154,10 +155,23 @@ pub mod cmd {
     pub const DISABLE_SYSTEM_WIDE_ATOMICS: u32 = 55;
     pub const ENABLE_PEER_ACCESS: u32 = 29;
     pub const DISABLE_PEER_ACCESS: u32 = 30;
+    pub const TOOLS_READ_PROCESS_MEMORY: u32 = 62;
+    pub const TOOLS_WRITE_PROCESS_MEMORY: u32 = 63;
+    pub const TOOLS_GET_PROCESSOR_UUID_TABLE: u32 = 64;
+    pub const TOOLS_FLUSH_EVENTS: u32 = 67;
+    pub const CLEAN_UP_ZOMBIE_RESOURCES: u32 = 69;
+    pub const PAGEABLE_MEM_ACCESS_ON_GPU: u32 = 70;
+    pub const POPULATE_PAGEABLE: u32 = 71;
+    pub const MAP_EXTERNAL_SPARSE: u32 = 74;
+    pub const TOOLS_GET_PROCESSOR_UUID_TABLE_V2: u32 = 77;
+    pub const ALLOC_DEVICE_P2P: u32 = 78;
+    pub const CLEAR_ALL_ACCESS_COUNTERS: u32 = 79;
+    pub const DISCARD: u32 = 80;
 }
 
 mod managed;
 mod peer;
+mod tools;
 use managed::ManagedRange;
 
 /// `UVM_INITIALIZE_PARAMS`: `NvU64 flags`, `NV_STATUS rmStatus`.
@@ -326,6 +340,21 @@ fn layout(cmd: u32) -> Option<(usize, usize)> {
             (managed::GPU_ONLY_SIZE, managed::GPU_ONLY_STATUS)
         }
         cmd::ENABLE_PEER_ACCESS | cmd::DISABLE_PEER_ACCESS => (peer::PEER_SIZE, peer::PEER_STATUS),
+        cmd::PAGEABLE_MEM_ACCESS_ON_GPU => {
+            (tools::PAGEABLE_ON_GPU_SIZE, tools::PAGEABLE_ON_GPU_STATUS)
+        }
+        cmd::POPULATE_PAGEABLE => (tools::POPULATE_SIZE, tools::POPULATE_STATUS),
+        cmd::CLEAN_UP_ZOMBIE_RESOURCES
+        | cmd::CLEAR_ALL_ACCESS_COUNTERS
+        | cmd::TOOLS_FLUSH_EVENTS => (tools::STATUS_ONLY_SIZE, 0),
+        cmd::DISCARD => (tools::DISCARD_SIZE, tools::DISCARD_STATUS),
+        cmd::ALLOC_DEVICE_P2P => (tools::DEVICE_P2P_SIZE, tools::DEVICE_P2P_STATUS),
+        cmd::TOOLS_GET_PROCESSOR_UUID_TABLE | cmd::TOOLS_GET_PROCESSOR_UUID_TABLE_V2 => {
+            (tools::UUID_TABLE_SIZE, tools::UUID_TABLE_STATUS)
+        }
+        cmd::TOOLS_READ_PROCESS_MEMORY | cmd::TOOLS_WRITE_PROCESS_MEMORY => {
+            (tools::PROCESS_MEMORY_SIZE, tools::PROCESS_MEMORY_STATUS)
+        }
         _ => return None,
     })
 }
@@ -580,6 +609,9 @@ struct Mapping {
     /// The NV50_MEMORY_VIRTUAL that holds it, in the GPU VA space's client:
     /// freeing it unmaps it.
     h_virtual: u32,
+    /// What the RM was asked for, to ask again for the part of it that stays
+    /// when only some is unmapped.
+    made: nvctl::ExternalMapping,
 }
 
 /// The `/dev/nvidiactl` open a GPU VA space's client was made through,
@@ -900,6 +932,23 @@ impl UvmOpen {
                 u32_at(params, UNREGISTER_CHANNEL_CLIENT),
                 u32_at(params, UNREGISTER_CHANNEL_CHANNEL),
             ),
+            cmd::PAGEABLE_MEM_ACCESS_ON_GPU => self.pageable_mem_access_on_gpu(params),
+            cmd::POPULATE_PAGEABLE => self.populate_pageable(params, caller),
+            // The first was done above, and the others have nothing to do
+            // (see the `tools` module).
+            cmd::CLEAN_UP_ZOMBIE_RESOURCES
+            | cmd::CLEAR_ALL_ACCESS_COUNTERS
+            | cmd::TOOLS_FLUSH_EVENTS => NV_OK,
+            cmd::DISCARD => self.discard(params),
+            cmd::ALLOC_DEVICE_P2P => self.alloc_device_p2p(params),
+            cmd::TOOLS_GET_PROCESSOR_UUID_TABLE => {
+                self.processor_uuid_table(params, tools::PROCESSORS_V1)
+            }
+            cmd::TOOLS_GET_PROCESSOR_UUID_TABLE_V2 => {
+                self.processor_uuid_table(params, tools::PROCESSORS_V2)
+            }
+            cmd::TOOLS_READ_PROCESS_MEMORY => self.process_memory(params, false),
+            cmd::TOOLS_WRITE_PROCESS_MEMORY => self.process_memory(params, true),
             _ => unreachable!("only served commands get here"),
         };
         if status != NV_OK && status != NV_WARN_NOTHING_TO_DO {
@@ -1289,6 +1338,7 @@ impl UvmOpen {
         }
         if status != NV_OK {
             for uuid in mapped {
+                // What this call mapped is there whole, so nothing is split.
                 self.unmap_in(&mut va_space, range_base, &uuid, (base, end), who);
             }
             return status;
@@ -1332,7 +1382,10 @@ impl UvmOpen {
                 "UVM_MAP_EXTERNAL_ALLOCATION: a format or compression asked for is left to the RM",
             );
         }
-        self.unmap_in(va_space, range_base, &uuid, (base, end), who);
+        let status = self.unmap_in(va_space, range_base, &uuid, (base, end), who);
+        if status != NV_OK {
+            return status;
+        }
         let gpu_va_space = &va_space.gpu_va_spaces[&uuid];
         let Some((_open, by)) = gpu_va_space.ctl.caller(who) else {
             return nvctl::NV_ERR_INVALID_CLIENT;
@@ -1359,14 +1412,26 @@ impl UvmOpen {
             .maps
             .entry(uuid)
             .or_default()
-            .insert(base, Mapping { end, h_virtual });
+            .insert(
+                base,
+                Mapping {
+                    end,
+                    h_virtual,
+                    made: mapping,
+                },
+            );
         NV_OK
     }
 
-    /// `uvm_unmap_external_in_range`: every mapping on GPU `uuid` in the
-    /// range at `range_base` that overlaps `[base, end)`. Linux splits one
-    /// that only partly does and keeps the rest mapped; here it goes whole,
-    /// as the RM's mapping is one object.
+    /// `uvm_unmap_external_in_range`: what is mapped of `[base, end)` on GPU
+    /// `uuid`, in the range at `range_base`. A mapping that only partly
+    /// overlaps it keeps the rest (`uvm_ext_gpu_map_split`).
+    ///
+    /// Linux splits the PTEs in place. The RM's mapping is one object, so
+    /// here it is freed whole and what stays is mapped again at once, at the
+    /// same addresses: work the GPU is doing on the part that stays, at that
+    /// very moment, faults. When the RM refuses to map a part again its
+    /// status is the answer, and that part is no longer mapped.
     fn unmap_in(
         &self,
         va_space: &mut VaSpace,
@@ -1374,13 +1439,12 @@ impl UvmOpen {
         uuid: &Uuid,
         (base, end): (u64, u64),
         who: Who,
-    ) {
-        let Some(maps) = va_space
-            .ranges
-            .get_mut(&range_base)
-            .and_then(|range| range.maps.get_mut(uuid))
-        else {
-            return;
+    ) -> u32 {
+        let Some(range) = va_space.ranges.get_mut(&range_base) else {
+            return NV_OK;
+        };
+        let Some(maps) = range.maps.get_mut(uuid) else {
+            return NV_OK;
         };
         let overlapping: Vec<u64> = maps
             .range(..end)
@@ -1391,17 +1455,44 @@ impl UvmOpen {
             .iter()
             .map(|at| maps.remove(at).expect("just found"))
             .collect();
-        if maps.is_empty() {
-            va_space
-                .ranges
-                .get_mut(&range_base)
-                .expect("just found")
-                .maps
-                .remove(uuid);
-        }
+        let mut status = NV_OK;
         if let Some(gpu_va_space) = va_space.gpu_va_spaces.get(uuid) {
-            self.unmap(gpu_va_space, gone.into_iter(), who);
+            self.unmap(gpu_va_space, gone.iter().copied(), who);
+            for part in gone.iter().flat_map(|map| kept(&map.made, base, end)) {
+                match self.map_again(gpu_va_space, &part, who) {
+                    Ok(map) => {
+                        maps.insert(part.base, map);
+                    }
+                    Err(refused) => {
+                        split_refused(&part, refused);
+                        status = refused;
+                    }
+                }
+            }
         }
+        if maps.is_empty() {
+            range.maps.remove(uuid);
+        }
+        status
+    }
+
+    /// A part of a mapping just freed, mapped as the whole was.
+    fn map_again(
+        &self,
+        gpu_va_space: &GpuVaSpace,
+        part: &nvctl::ExternalMapping,
+        who: Who,
+    ) -> core::result::Result<Mapping, u32> {
+        let (_open, by) = gpu_va_space
+            .ctl
+            .caller(who)
+            .ok_or(nvctl::NV_ERR_INVALID_CLIENT)?;
+        let h_virtual = self.rm.map(&by, part)?;
+        Ok(Mapping {
+            end: part.base + part.length,
+            h_virtual,
+            made: *part,
+        })
     }
 
     /// `uvm_unmap_external`: `[base, base + length)` must lie in one
@@ -1419,8 +1510,7 @@ impl UvmOpen {
         if !va_space.gpus.contains(&uuid) {
             return NV_ERR_INVALID_DEVICE;
         }
-        self.unmap_in(&mut va_space, range_base, &uuid, (base, end), who);
-        NV_OK
+        self.unmap_in(&mut va_space, range_base, &uuid, (base, end), who)
     }
 
     /// `uvm_api_alloc_semaphore_pool`: `length` bytes of zeroed system
@@ -1700,6 +1790,27 @@ fn range_holding(ranges: &BTreeMap<u64, ExternalRange>, base: u64, end: u64) -> 
     (range.end >= end).then_some(at)
 }
 
+/// What is left of the mapping `made` without `[base, end)`: the part below
+/// it and the part above, each still of the same bytes of the memory.
+fn kept(
+    made: &nvctl::ExternalMapping,
+    base: u64,
+    end: u64,
+) -> impl Iterator<Item = nvctl::ExternalMapping> {
+    let made_end = made.base + made.length;
+    let below = (made.base < base).then(|| nvctl::ExternalMapping {
+        length: base - made.base,
+        ..*made
+    });
+    let above = (made_end > end).then(|| nvctl::ExternalMapping {
+        offset: made.offset + (end - made.base),
+        base: end,
+        length: made_end - end,
+        ..*made
+    });
+    below.into_iter().chain(above)
+}
+
 /// Whether a mapping with these `UvmGpuMappingAttributes` is read-only, or
 /// `None` when the module refuses them (`uvm_api_mapping_type_invalid`,
 /// `uvm_api_caching_type_invalid`, `uvm_api_kind_type_invalid`).
@@ -1909,25 +2020,45 @@ static NOT_SERVED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 /// `warn!`: a real machine boots at `LOG=error`, which filters `warn!` out,
 /// and this line is what says what the next batch needs.
 ///
-/// Returns the errno: ENOSYS for a command the module has, EINVAL for one it
-/// does not (see the module docs).
+/// Returns the errno: ENOSYS for the one command `uvm_ioctl` routes that is
+/// not served, EINVAL for any other. That includes those uvm_ioctl.h only
+/// has a number for (UVM_RESERVE_VA to UVM_SET_STREAM_STOPPED,
+/// UVM_MEM_MAP), which the module no longer routes.
 fn not_served(cmd: u32) -> LxError {
-    let known = name(cmd) != "unknown";
+    let routed = cmd == cmd::MAP_EXTERNAL_SPARSE;
     if NOT_SERVED.lock().insert(cmd) {
-        if known {
+        if routed {
             zcore_drivers::klog_warn!(
                 "[nvidia-uvm] {} ({}) is not served yet: ENOSYS",
                 name(cmd),
                 cmd
             );
         } else {
-            zcore_drivers::klog_warn!("[nvidia-uvm] command {} is not the module's: EINVAL", cmd);
+            zcore_drivers::klog_warn!(
+                "[nvidia-uvm] command {} ({}) is not one the module takes: EINVAL",
+                cmd,
+                name(cmd)
+            );
         }
     }
-    if known {
+    if routed {
         LxError::ENOSYS
     } else {
         LxError::EINVAL
+    }
+}
+
+/// One log line the first time the RM refuses to map again what stays of a
+/// mapping partly unmapped: the GPU faults on it from then on.
+fn split_refused(part: &nvctl::ExternalMapping, status: u32) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        zcore_drivers::klog_warn!(
+            "[nvidia-uvm] part of a mapping, [{:#x}, +{:#x}), could not be kept when the rest was unmapped: {:#x}",
+            part.base,
+            part.length,
+            status
+        );
     }
 }
 
@@ -2240,3 +2371,5 @@ mod pool_tests;
 mod sked_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tools_tests;
