@@ -76,6 +76,10 @@ de 2 MiB que toca. Cada uno vuelve a la memoria del sistema cuando la CPU lo
 toca (un fault, o el kernel al leerlo en una syscall) o con un prefetch a la
 CPU. El RM copia con el copy engine y rehace el mapeo con los canales de ese GPU
 VA space parados un momento, porque aquí no se atienden los faults de la GPU.
+**Está apagado de serie**: un prefetch de 1 GiB tumbó la máquina real
+(2026-12-27). Lo enciende
+`echo Y > /sys/module/nvidia/parameters/uvm_migrate`, para la memoria que se
+reserve desde entonces; apagado, el prefetch acaba bien y no mueve nada.
 `dmesg | grep UVM_MIGRATE` dice el primer bloque que se movió, o por qué no.
 `cuda-managed` (en la imagen, `tools/cuda-probe/cuda-managed.c`) lo prueba en la
 máquina real: velocidad por PCIe y en VRAM, contenido a la ida y a la vuelta, y

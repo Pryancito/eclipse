@@ -173,6 +173,8 @@ mod ino {
 
 /// `/sys/module`, the `nvidia.*` boot parameters as Linux publishes them.
 mod module;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use module::uvm_migrate;
 
 /// `/sys/bus/usb/devices`, the USB devices a controller found.
 pub mod usb;

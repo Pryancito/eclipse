@@ -243,6 +243,7 @@ fn cuctxcreate_gets_the_answers_it_goes_on_with() {
                 length,
                 read_only: false,
                 gpu_caching: nvctl::GpuCaching::Default,
+                piece: 0,
             }
         );
     }

@@ -738,6 +738,8 @@ trait Rm: Send + Sync {
         by: &nvctl::Caller,
         r: &nvctl::SkedRange,
     ) -> core::result::Result<(u32, u32), u32>;
+    /// Whether managed memory may move to video memory now.
+    fn may_migrate(&self) -> bool;
     /// `nvctl::uvm_video_memory`.
     fn video_memory(
         &self,
@@ -757,6 +759,9 @@ trait Rm: Send + Sync {
 struct KernelRm;
 
 impl Rm for KernelRm {
+    fn may_migrate(&self) -> bool {
+        crate::fs::sysfs::uvm_migrate()
+    }
     fn gpus(&self) -> Vec<(Uuid, u32)> {
         nvctl::cards()
             .iter()
@@ -889,6 +894,24 @@ impl UvmOpen {
             .write_array(&params)
             .map_err(|_| LxError::EFAULT)?;
         Ok(0)
+    }
+
+    /// A piece of what a UVM_MIGRATE asks for, done before the call itself so
+    /// that its thread can let others run in between: a GiB in one go held a
+    /// CPU for seconds. `done` bytes were done already; how many are now, or
+    /// `None` when the call has nothing left to go ahead of it. Only a head
+    /// start: the call then checks everything and moves what is still to move.
+    pub fn migrate_ahead(&self, cmd: u32, arg: usize, done: u64, caller: &NvCaller) -> Option<u64> {
+        if cmd != cmd::MIGRATE || !self.rm.may_migrate() {
+            return None;
+        }
+        let params = UserInPtr::<u8>::from(arg)
+            .read_array(managed::MIGRATE_SIZE)
+            .ok()?;
+        let mut piece = managed::migrate_piece(&params, done)?;
+        self.call(cmd, &mut piece, caller);
+        let next = done + managed::MIGRATE_PIECE;
+        (u32_at(&piece, managed::MIGRATE_STATUS) == NV_OK).then_some(next)
     }
 
     /// A served command on the kernel copy of its params: its answer goes in
@@ -1216,6 +1239,7 @@ impl UvmOpen {
             length: pool.end - base,
             read_only: attrs.read_only,
             gpu_caching: nvctl::GpuCaching::Default,
+            piece: 0,
         };
         match self.rm.map(&by, &mapping) {
             Ok(h_virtual) => {
@@ -1433,6 +1457,7 @@ impl UvmOpen {
             length: end - base,
             read_only,
             gpu_caching,
+            piece: 0,
         };
         self.map_in(va_space, range_base, &uuid, &mapping, who)
     }
@@ -1497,6 +1522,7 @@ impl UvmOpen {
             length: end - base,
             read_only: false,
             gpu_caching: nvctl::GpuCaching::Default,
+            piece: 0,
         };
         let status = self.map_in(&mut va_space, range_base, &uuid, &mapping, who);
         if status == NV_OK {

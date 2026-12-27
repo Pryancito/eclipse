@@ -65,6 +65,8 @@ pub(super) struct FakeState {
     /// The video memory made for blocks of managed memory and not freed, by
     /// handle: whose, and what is in it.
     pub video: BTreeMap<u32, (By, u32, u32, Vec<u8>)>,
+    /// `uvm_migrate` says `N`.
+    pub no_migration: bool,
     /// The status video memory is refused with, when it is.
     pub refuse_video: Option<u32>,
     /// The blocks a GPU maps in video memory, by first byte.
@@ -120,6 +122,10 @@ impl Rm for FakeRm {
     ) -> RmResult {
         let key = (by.os_info, h_client, h_va_space, instance);
         self.state().va_spaces.get(&key).copied().ok_or(0x31)
+    }
+
+    fn may_migrate(&self) -> bool {
+        !self.state().no_migration
     }
 
     fn map(&self, by: &nvctl::Caller, m: &nvctl::ExternalMapping) -> RmResult {

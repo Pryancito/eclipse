@@ -509,6 +509,7 @@ mod tests {
             length: 0x20_0000,
             read_only: false,
             gpu_caching: GpuCaching::Default,
+            piece: 0,
         };
         assert_eq!(uvm_map_external(&caller, &mapping), Err(NV_ERR_NOT_READY));
         let sked = SkedRange {

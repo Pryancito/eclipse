@@ -38,8 +38,12 @@
 //! no such hook here, so each call on the VA space first looks for ranges
 //! nothing maps any more and frees them, with their GPU mappings
 //! ([`UvmOpen::reap_managed`]).
+//!
+//! The moves are off unless `/sys/module/nvidia/parameters/uvm_migrate` says
+//! `Y` when the range is made and when the prefetch is asked for: the first
+//! real machine they ran on ran out of kernel heap (2026-12-27).
 
-use super::blocks::{Blocks, OnGpu};
+use super::blocks::{Blocks, OnGpu, BLOCK};
 use super::events::{Cause, Gpu, Listeners};
 use super::*;
 use alloc::boxed::Box;
@@ -64,6 +68,26 @@ const MIGRATE_USER_LENGTH: usize = 64;
 /// (`UVM_MIGRATE_FLAGS_ALL`).
 const MIGRATE_FLAG_ASYNC: u32 = 0x1;
 const MIGRATE_FLAGS_ALL: u32 = 0x7;
+/// What [`UvmOpen::migrate_ahead`] moves at a time: some ten milliseconds.
+pub(super) const MIGRATE_PIECE: u64 = 4 * BLOCK;
+
+/// The params of the piece of the migration in `params` that comes after its
+/// first `done` bytes, synchronous; `None` past its end, and for one that is
+/// a single piece.
+pub(super) fn migrate_piece(params: &[u8], done: u64) -> Option<Vec<u8>> {
+    let (base, length) = (u64_at(params, 0), u64_at(params, 8));
+    let left = length.checked_sub(done).filter(|&left| left != 0)?;
+    if length <= MIGRATE_PIECE {
+        return None;
+    }
+    let mut piece = params.to_vec();
+    piece[..8].copy_from_slice(&base.checked_add(done)?.to_le_bytes());
+    piece[8..16].copy_from_slice(&left.min(MIGRATE_PIECE).to_le_bytes());
+    piece[MIGRATE_FLAGS..MIGRATE_FLAGS + 4].fill(0);
+    piece[MIGRATE_SEMAPHORE..MIGRATE_SEMAPHORE + 8].fill(0);
+    Some(piece)
+}
+
 /// `UVM_SET_PREFERRED_LOCATION_PARAMS`: `NvU64 requestedBase`, `NvU64
 /// length`, `NvProcessorUuid preferredLocation`, `NvS32
 /// preferredCpuNumaNode`, `NV_STATUS rmStatus`.
@@ -114,6 +138,8 @@ pub(super) struct ManagedRange {
     maps: BTreeMap<Uuid, MemoryMapping>,
     /// `uvm_va_policy_t`, recorded.
     policy: Policy,
+    /// Mapped a block at a time, as only a range that may move is.
+    in_blocks: bool,
 }
 
 /// What `cudaMemAdvise` and range groups set on a managed range.
@@ -157,6 +183,7 @@ impl ManagedRange {
             phys,
             maps: BTreeMap::new(),
             policy: Policy::default(),
+            in_blocks: rm.may_migrate(),
         })
     }
 
@@ -181,6 +208,9 @@ impl ManagedRange {
     /// Its blocks in `[from, to)` to the video memory of `name`, when that is
     /// the only GPU that maps the range.
     fn send(&self, gpu: &GpuVaSpace, name: Gpu, from: u64, to: u64, who: Who) {
+        if !self.in_blocks {
+            return;
+        }
         let (Some(&map), 1) = (self.maps.get(&name.uuid), self.maps.len()) else {
             return;
         };
@@ -351,6 +381,7 @@ impl UvmOpen {
             length: range.end - base,
             read_only: false,
             gpu_caching: nvctl::GpuCaching::Default,
+            piece: if range.in_blocks { BLOCK } else { 0 },
         };
         match self.rm.map(&by, &mapping) {
             Ok(h_virtual) => {
