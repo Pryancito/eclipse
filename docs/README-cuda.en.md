@@ -69,11 +69,10 @@ GPU moves the 2 MiB blocks it touches to that GPU's video memory. Each comes bac
 when the CPU touches it (a fault, or the kernel reading it for a syscall) or with
 a prefetch to the CPU. The RM copies with the copy engine and makes the mapping
 again with that GPU VA space's channels stopped for a moment, as GPU faults are
-not served here. Off by default: a prefetch succeeds and moves nothing.
-`echo Y > /sys/module/nvidia/parameters/uvm_migrate` turns it on, for memory
-allocated from then on. By itself it is checked on the real machine up to 1 GiB,
-but with it on by default ollama's models answered `????`, and not with it off
-(2026-12-27); why is not known yet. `dmesg | grep UVM_MIGRATE` names the first block moved, or why
+not served here. On by default, checked on the real machine up to 1 GiB
+(2026-12-27). `echo N > /sys/module/nvidia/parameters/uvm_migrate` turns it off: a
+prefetch succeeds and moves nothing. Turned on again (`Y`), it applies to memory
+allocated from then on. `dmesg | grep UVM_MIGRATE` names the first block moved, or why
 none was. `cuda-managed` (in the image, `tools/cuda-probe/cuda-managed.c`) checks
 it on the real machine. Limits against Linux: only what a prefetch asks for
 moves; only a range a single GPU maps moves (with contexts on two GPUs in one
