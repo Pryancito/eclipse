@@ -418,8 +418,8 @@ impl Listeners {
 
 /// `values`, one after another from the start of `at`.
 fn longs(at: &mut [u8], values: &[u64]) {
-    for (at, value) in at.chunks_exact_mut(8).zip(values) {
-        at.copy_from_slice(&value.to_le_bytes());
+    for (at, value) in at.as_chunks_mut::<8>().0.iter_mut().zip(values) {
+        *at = value.to_le_bytes();
     }
 }
 
@@ -479,12 +479,15 @@ impl INode for UvmToolsDev {
     }
 }
 
+/// What an open listens with, and the `/dev/nvidia-uvm` open it listens to.
+type Tracker = (Arc<Listener>, Arc<dyn INode>);
+
 /// One open of `/dev/nvidia-uvm-tools`.
 pub struct ToolsOpen {
     inode_id: usize,
     /// What it listens with, and the open it listens to, which it keeps from
     /// closing (`uvm_file`). Set once.
-    tracker: Mutex<Option<(Arc<Listener>, Arc<dyn INode>)>>,
+    tracker: Mutex<Option<Tracker>>,
 }
 
 impl ToolsOpen {
