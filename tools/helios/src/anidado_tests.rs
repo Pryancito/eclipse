@@ -1171,3 +1171,25 @@ fn las_dos_teclas_de_helios_no_llegan_al_cliente() {
         b.visita.teclas
     );
 }
+
+/// Sin renderizador, el dmabuf NO se anuncia.
+///
+/// Es la mitad segura de la promesa: anunciar un formato que luego no se
+/// puede leer es un cliente dibujando en un buffer que Helios rechaza, o sea
+/// una ventana negra y nada dicho. Aqui no hay `/dev/dri`, asi que
+/// `abre_la_tarjeta` no se llama y el global no puede estar.
+#[test]
+fn sin_renderizador_no_se_anuncia_el_dmabuf() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    assert!(
+        !b.visita.globales.iter().any(|g| g == "zwp_linux_dmabuf_v1"),
+        "sin tarjeta que lo lea, el dmabuf no se ofrece; ofrece {:?}",
+        b.visita.globales
+    );
+    // Y lo que sí tiene que seguir estando es el shm, que es por donde pinta
+    // el que no tiene tarjeta.
+    assert!(b.visita.globales.iter().any(|g| g == "wl_shm"));
+}

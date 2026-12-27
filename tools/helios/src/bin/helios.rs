@@ -1333,9 +1333,19 @@ pub fn escalada(es: &Escena, w: u32, h: u32) -> Escena {
 /// because his two answer with the same name and one of the two computes
 /// wrong in the SM 26.
 #[cfg(feature = "gpu")]
-fn dice_la_tarjeta(nombre: Option<&str>) {
+fn dice_la_tarjeta(nombre: Option<&str>, habia_dmabuf: bool) {
     match nombre {
         Some(n) => eprintln!("helios: drawing on {n}"),
+        // `--gpu` enumerates cards and asks each one for a device. It knows
+        // NOTHING about the compositor, so sending him there when the reason
+        // is a compositor without dmabuf sends him to a command that will
+        // say every card is fine -- which is true, and not the reason. The
+        // reason was already printed, one line above, by the painter.
+        None if !habia_dmabuf => eprintln!(
+            "helios: tiny-skia draws it on the CPU, for the reason above; it is \
+             the compositor, not the card («helios --gpu» would say the cards \
+             are fine, and they are)"
+        ),
         None => eprintln!(
             "helios: no card took this window, so tiny-skia draws it on the CPU \
              («helios --gpu» says why)"
@@ -1346,7 +1356,7 @@ fn dice_la_tarjeta(nombre: Option<&str>) {
 /// Nothing to say in a build without the GPU painter: there was never a card
 /// in it to choose.
 #[cfg(not(feature = "gpu"))]
-fn dice_la_tarjeta(_: Option<&str>) {}
+fn dice_la_tarjeta(_: Option<&str>, _: bool) {}
 
 fn ventana(es: Escena) {
     let Ok(conn) = lunarbar::wl::connect() else {
@@ -1415,10 +1425,10 @@ fn ventana(es: Escena) {
     #[cfg(feature = "gpu")]
     {
         st.gpu = helios::tarjeta::Grafico::nuevo(&conn, &sup, w0, h0, st.dmabuf);
-        dice_la_tarjeta(st.gpu.as_ref().map(|g| g.nombre.as_str()));
+        dice_la_tarjeta(st.gpu.as_ref().map(|g| g.nombre.as_str()), st.dmabuf);
     }
     #[cfg(not(feature = "gpu"))]
-    dice_la_tarjeta(None);
+    dice_la_tarjeta(None, st.dmabuf);
     st.superficie = Some(sup);
     st.xdg = Some(xs);
     st.toplevel = Some(top);

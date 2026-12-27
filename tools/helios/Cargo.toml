@@ -33,7 +33,22 @@ gpu = [
 # binary of its own, so the three do not drag each other's dependencies:
 # `heliosc` wants smithay, `heliosd` wants neither smithay nor wgpu, and
 # `helios` wants wgpu.
-compositor = ["dep:smithay"]
+compositor = [
+    "dep:smithay",
+    # The card's own frames. A client that paints with wgpu hands over its
+    # frame as a **dmabuf**, never as shm, so without these Helios can only
+    # offer `wl_shm` and every client inside it falls back to its CPU painter
+    # -- which is exactly what Moebius saw: «this compositor offers no
+    # zwp_linux_dmabuf_v1». Importing one needs a renderer, and that is what
+    # `backend_egl` + `renderer_gl` are; `backend_gbm` is how the render node
+    # becomes an EGL display. The three load EGL and GL at RUN TIME
+    # (libloading), so they add no `-dev` to the build and nothing new to the
+    # image: Mesa is already there for labwc.
+    "dep:gbm",
+    "smithay/backend_egl",
+    "smithay/renderer_gl",
+    "smithay/backend_gbm",
+]
 # Helios as Eclipse's OWN session (`desktop=helios`), on the hardware: DRM/KMS
 # for the screen, libinput for the keyboard and the mouse, libseat to be given
 # the card and the device nodes, and udev to find them. Everything the NESTED
@@ -140,6 +155,14 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # C dependency is libxkbcommon, which the image already has for labwc.
 smithay = { version = "0.7", default-features = false, features = [
     "wayland_frontend",
+], optional = true }
+# `default-features = false` and `drm-support` ON PURPOSE, which is what
+# smithay itself asks for: gbm's default features include `import-wayland`,
+# and that one drags `wayland-sys` with libwayland-server through
+# pkg-config -- a `-dev` package in the build and a link Helios does not
+# need, because importing a dmabuf never touches `wl_drm`.
+gbm = { version = "0.18", default-features = false, features = [
+    "drm-support",
 ], optional = true }
 
 [profile.release]

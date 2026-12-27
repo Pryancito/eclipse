@@ -435,8 +435,13 @@ jobs:
           # wants, so it is installed here; if the install fails the job goes
           # red, which is the honest outcome -- a test nobody runs is worse
           # than no test, and that is exactly how these tests got missed.
-          sudo apt-get install -y libxkbcommon-dev \
-            || (sudo apt-get update && sudo apt-get install -y libxkbcommon-dev)
+          # Since the nested compositor serves `zwp_linux_dmabuf_v1` (27-dic)
+          # the `compositor` feature also needs GBM and DRM at BUILD time:
+          # smithay's `backend_gbm` runs `cc` and `pkg-config`. EGL and GL
+          # themselves are loaded at run time and need no `-dev`.
+          sudo apt-get install -y libxkbcommon-dev libgbm-dev libdrm-dev \
+            || (sudo apt-get update \
+                && sudo apt-get install -y libxkbcommon-dev libgbm-dev libdrm-dev)
           cargo test --manifest-path tools/helios/Cargo.toml \
             --features gpu,compositor -- --test-threads=1
           # And `sesion`, the session back end (27-dic): the half of Helios

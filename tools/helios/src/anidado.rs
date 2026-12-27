@@ -295,6 +295,14 @@ pub struct Anidado {
     /// Where the pointer was last seen inside the client's frame, so that a
     /// click can be sent with a position even if nothing moved since.
     pub donde: Option<(f64, f64)>,
+    /// The card's own frames: the renderer that reads a dmabuf, and the
+    /// global that lets a client offer one.
+    ///
+    /// `None` when there is no render node, no EGL or no GLES. Then the
+    /// global is NOT announced and every client paints on the CPU, which is
+    /// what Helios did before any of this and still works.
+    pub importador: Option<crate::importa::Importador>,
+    dma: Option<smithay::wayland::dmabuf::DmabufState>,
 }
 
 impl Anidado {
@@ -336,7 +344,33 @@ impl Anidado {
             teclado: None,
             raton: None,
             donde: None,
+            importador: None,
+            dma: None,
         }
+    }
+
+    /// Offer `zwp_linux_dmabuf_v1`, so a client that paints with the card can
+    /// hand its frame over as the card made it.
+    ///
+    /// Without this a client asks, is told no and falls back to its CPU
+    /// painter -- which is what `helios` inside `heliosc` did, out loud, in
+    /// Moebius' photo of 27-dic. The formats offered are the renderer's own:
+    /// offering one it cannot import would be a client drawing into a buffer
+    /// Helios then refuses, i.e. a black window and nothing said.
+    ///
+    /// Returns what went wrong, for the caller to say once. A Helios with no
+    /// renderer is not a broken Helios: it is the one from before.
+    pub fn abre_la_tarjeta(&mut self, dh: &DisplayHandle) -> Result<(), String> {
+        let importador = crate::importa::Importador::abre()?;
+        let formatos = importador.formatos();
+        if formatos.is_empty() {
+            return Err("the renderer imports no format at all".into());
+        }
+        let mut estado = smithay::wayland::dmabuf::DmabufState::new();
+        estado.create_global::<Anidado>(dh, formatos);
+        self.importador = Some(importador);
+        self.dma = Some(estado);
+        Ok(())
     }
 
     /// Announce the screen, and say how big it is.
@@ -608,6 +642,25 @@ impl Anidado {
         }
     }
 
+    /// The frame a client just committed, whichever way it painted it.
+    ///
+    /// Apart from [`copia`] because it needs the renderer, which belongs to
+    /// the server and not to a free function; and the dmabuf branch is tried
+    /// FIRST because a dmabuf buffer has no shm pool to read and `copia`
+    /// would only be able to say so.
+    fn toma(&mut self, buffer: &WlBuffer) -> Result<Cuadro, String> {
+        if let Ok(dma) = smithay::wayland::dmabuf::get_dmabuf(buffer) {
+            let dma = dma.clone();
+            return match self.importador.as_mut() {
+                Some(i) => i.lee(&dma),
+                // The global is not announced without a renderer, so a client
+                // can only get here by asking for one Helios never offered.
+                None => Err("a card's frame, and Helios has no renderer".into()),
+            };
+        }
+        copia(buffer)
+    }
+
     /// Draw everything Helios has into a window `w` x `h`: the client's own
     /// frame, and then each popup over it, in the order they were opened.
     pub fn compon(&self, destino: &mut [u8], w: u32, h: u32) {
@@ -734,7 +787,12 @@ impl CompositorHandler for Anidado {
             }
         });
         let Some(buffer) = buffer else { return };
-        match copia(&buffer) {
+        // Two kinds of buffer, one picture path. A client that paints on the
+        // CPU attaches `wl_shm` and its rows are copied; a client that paints
+        // on the CARD attaches a dmabuf, and that one is read back through
+        // the renderer. Everything after this point -- layers, popups,
+        // composing, the session -- never learns which it was.
+        match self.toma(&buffer) {
             Ok(c) => {
                 match cual {
                     Cual::Ventana => self.cuadro = Some(c),
@@ -1085,6 +1143,37 @@ smithay::delegate_output!(Anidado);
 smithay::delegate_primary_selection!(Anidado);
 smithay::delegate_xdg_decoration!(Anidado);
 smithay::delegate_layer_shell!(Anidado);
+smithay::delegate_dmabuf!(Anidado);
+
+/// The card's own frames.
+///
+/// `dmabuf_imported` is where Helios says yes or no to a buffer the client
+/// has just built. Saying yes to one that cannot be read would be a window
+/// that stays black with nothing said, so the answer is the renderer's: it
+/// is asked to import the thing, and the client is told what came of it.
+impl smithay::wayland::dmabuf::DmabufHandler for Anidado {
+    fn dmabuf_state(&mut self) -> &mut smithay::wayland::dmabuf::DmabufState {
+        // Only reachable through the global, and the global only exists
+        // where `abre_la_tarjeta` put the state here.
+        self.dma
+            .as_mut()
+            .expect("the dmabuf global exists only with its state")
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &smithay::wayland::dmabuf::DmabufGlobal,
+        dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        notificador: smithay::wayland::dmabuf::ImportNotifier,
+    ) {
+        let vale = self.importador.as_mut().is_some_and(|i| i.vale(&dmabuf));
+        if vale {
+            let _ = notificador.successful::<Anidado>();
+        } else {
+            notificador.failed();
+        }
+    }
+}
 smithay::delegate_shm!(Anidado);
 smithay::delegate_xdg_shell!(Anidado);
 
