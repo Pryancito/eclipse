@@ -38,6 +38,8 @@
 //! Helios knows any word, there is no catalogue and no special case. The cache
 //! fills with what its owner writes.
 
+/// Where a letter lives on the card: the glyph atlas and its packing.
+pub mod atlas;
 pub mod cache;
 pub mod escena;
 /// The GPU painter's half of the question: which card, if any. Only with the
@@ -47,4 +49,10 @@ pub mod gpu;
 pub mod medidas;
 pub mod ollama;
 pub mod pintor;
+/// The scene recorded as instances for the card. Only with the `gpu` feature.
+#[cfg(feature = "gpu")]
+pub mod pintor_gpu;
 pub mod protocolo;
+/// The device, the surface and the pipelines. Only with the `gpu` feature.
+#[cfg(feature = "gpu")]
+pub mod tarjeta;

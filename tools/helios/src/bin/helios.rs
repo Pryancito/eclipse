@@ -215,7 +215,32 @@ fn gpu() {
     );
 }
 
+/// With the GPU painter in, Helios' Wayland stack is libwayland, loaded at
+/// run time. Say so plainly if it is not there.
+///
+/// `wayland-sys` loads it on first use and PANICS if it cannot, and
+/// `panic = "abort"` turns that into a dead window with a one-line message
+/// nobody can act on. One `dlopen` here turns it into a sentence that says
+/// what to install -- and it costs nothing, because the library is about to
+/// be loaded anyway.
+#[cfg(feature = "gpu")]
+fn hay_libwayland() -> bool {
+    // SAFETY: a literal, NUL-terminated name and a flag dlopen defines.
+    let h = unsafe { libc::dlopen(c"libwayland-client.so.0".as_ptr(), libc::RTLD_LAZY) };
+    !h.is_null()
+}
+
 fn main() {
+    #[cfg(feature = "gpu")]
+    if !hay_libwayland() {
+        eprintln!(
+            "helios: libwayland-client.so.0 is not on this machine, and the build with the\n\
+             GPU painter needs it (Vulkan wants the real wl_display that only libwayland\n\
+             hands out). Install it, or use a helios built without «--features gpu»,\n\
+             which talks Wayland in pure Rust and paints on the CPU."
+        );
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut palabra: Option<String> = None;
     let mut fichero: Option<String> = None;
@@ -1043,10 +1068,37 @@ struct Ventana {
     /// When the machine's CPU and memory were last read.
     maquina: Instant,
     hecho: bool,
+    /// The card, when there is one and it took the window.
+    ///
+    /// `None` is not a failure: it is the CPU painter, which is what Helios
+    /// did before wgpu and still does on a machine with no card. The shm
+    /// buffer is made either way, so losing the card mid-run is one frame
+    /// and then tiny-skia, not a window that stops.
+    #[cfg(feature = "gpu")]
+    gpu: Option<helios::tarjeta::Grafico>,
 }
 
 impl Ventana {
     fn pintar(&mut self) {
+        #[cfg(feature = "gpu")]
+        if self.gpu.is_some() {
+            let lee = self.maquina.elapsed() >= Duration::from_secs(1);
+            if lee {
+                self.maquina = Instant::now();
+            }
+            self.m.cuadro(lee);
+            let es = escalada(&self.es, self.w, self.h);
+            let vivo = match self.gpu.as_mut() {
+                Some(g) => g.pinta(&es, &self.m),
+                None => false,
+            };
+            if vivo {
+                return;
+            }
+            // The surface is gone for good. Everything the CPU painter needs
+            // is already here, so the next frame is simply drawn by it.
+            self.gpu = None;
+        }
         let (Some(sup), Some(buf)) = (self.superficie.clone(), self.buffer.clone()) else {
             return;
         };
@@ -1112,6 +1164,10 @@ impl Ventana {
             self.len = geom.frame_size;
             self.w = w;
             self.h = h;
+            #[cfg(feature = "gpu")]
+            if let Some(g) = self.gpu.as_mut() {
+                g.redimensiona(w, h);
+            }
         }
         self.pintar();
     }
@@ -1156,33 +1212,29 @@ pub fn escalada(es: &Escena, w: u32, h: u32) -> Escena {
     out
 }
 
-/// The line Helios says when a window opens about the card it found.
+/// The line Helios says when a window opens about the card it is drawing on.
 ///
-/// Moebius asked to be told which adapter was chosen, and this is the moment:
-/// one line, at the only place a scene is drawn. Looking costs a Vulkan
-/// instance and no device, so nothing is taken from the card that is holding
-/// the model.
+/// Moebius asked to be told which card was chosen, and this is the moment and
+/// the only one: one line, where the scene is. It carries the card's NUMBER,
+/// because his two answer with the same name and one of the two computes
+/// wrong in the SM 26.
 #[cfg(feature = "gpu")]
-fn dice_la_tarjeta() {
-    let v = helios::gpu::mirar();
-    match v.elegido {
-        // The GPU painter is not written yet: this says what was found, not
-        // what is being used, because saying otherwise would be a lie that
-        // outlives the one batch it was true in.
-        Some(e) => eprintln!("helios: wgpu finds {e}; the scene is still painted on the CPU"),
+fn dice_la_tarjeta(nombre: Option<&str>) {
+    match nombre {
+        Some(n) => eprintln!("helios: drawing on {n}"),
         None => eprintln!(
-            "helios: wgpu finds no card here, so the CPU painter is the one there is \
+            "helios: no card took this window, so tiny-skia draws it on the CPU \
              («helios --gpu» says why)"
         ),
     }
 }
 
-/// Nothing to say in a build without the GPU painter.
+/// Nothing to say in a build without the GPU painter: there was never a card
+/// in it to choose.
 #[cfg(not(feature = "gpu"))]
-fn dice_la_tarjeta() {}
+fn dice_la_tarjeta(_: Option<&str>) {}
 
 fn ventana(es: Escena) {
-    dice_la_tarjeta();
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
         std::process::exit(1);
@@ -1218,6 +1270,8 @@ fn ventana(es: Escena) {
         m: Medidas::new(muestras),
         maquina: Instant::now() - Duration::from_secs(2),
         hecho: false,
+        #[cfg(feature = "gpu")]
+        gpu: None,
     };
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
@@ -1236,6 +1290,16 @@ fn ventana(es: Escena) {
     top.set_app_id("helios".into());
     top.set_min_size(VENTANA_MIN_W, VENTANA_MIN_H);
     sup.commit();
+    // The card takes the window here, before the first configure, so that the
+    // very first frame is already drawn on it. Everything this can fail at
+    // leaves `None`, which is the CPU painter.
+    #[cfg(feature = "gpu")]
+    {
+        st.gpu = helios::tarjeta::Grafico::nuevo(&conn, &sup, w0, h0);
+        dice_la_tarjeta(st.gpu.as_ref().map(|g| g.nombre.as_str()));
+    }
+    #[cfg(not(feature = "gpu"))]
+    dice_la_tarjeta(None);
     st.superficie = Some(sup);
     st.xdg = Some(xs);
     st.toplevel = Some(top);
