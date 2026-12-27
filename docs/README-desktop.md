@@ -481,6 +481,17 @@ una escena pequeña no abre una ventana medio vacía. Y la ventana **nunca pasa
 del tamaño de la pantalla**: si no cabe se encoge guardando la proporción, que
 es la misma cuenta que hace el escalado.
 
+**Una escena se afina sin empezar de cero.** Con la ventana en el foco,
+`Super` y `+` abren otra vez el cajetín, que esta vez pregunta qué cambiar: lo
+que se escriba se le manda al modelo **con la escena que hay en pantalla**, y
+lo que conteste es esa misma escena cambiada, midiéndola otra vez. La ventana
+no se cierra ni se vuelve a abrir, se repinta. `Super` y `-` deshacen el
+último paso. Una palabra compuesta así es en realidad la cadena de sus pasos
+(«calculadora | con teclas grandes»), que es la clave de la caché, así que cada
+paso deja su propia entrada y **volver atrás es una lectura, no una
+composición**. Los dos atajos van también con el `+` y el `-` del teclado
+numérico, que son los mismos en todas las distribuciones.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro

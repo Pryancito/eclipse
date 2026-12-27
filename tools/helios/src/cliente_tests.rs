@@ -226,6 +226,9 @@ fn caja_de_prueba(fase: Fase) -> Caja {
         escala: 1,
         tops: Vec::new(),
         texto: String::new(),
+        sobre: String::new(),
+        pasos: Vec::new(),
+        salida: None,
         fase,
         respuesta: None,
         lang: Lang::current(),
@@ -307,4 +310,74 @@ fn una_ventana_nunca_es_mas_grande_que_la_pantalla() {
     // Y nunca por debajo de lo que la escena puede medir.
     let (w, h) = cabe_en_la_pantalla(4096, 4096, Some((100, 100)));
     assert!(w >= helios::escena::MIN_LADO && h >= helios::escena::MIN_LADO);
+}
+
+/// **Super++ y Super+− los pidio Moebius el 27-dic**, y donde esta el `+` lo
+/// decide la distribucion: aqui no hay keymap, solo codigos de evdev. Los del
+/// teclado numerico valen en todas; los otros son la comodidad de cada una.
+#[test]
+fn el_mas_y_el_menos_se_reconocen_en_las_dos_distribuciones() {
+    // Teclado numerico: iguales en US y en ES.
+    assert_eq!(afina_o_deshace(78), Some(1));
+    assert_eq!(afina_o_deshace(74), Some(-1));
+    // US: `+` es shift sobre KEY_EQUAL, `-` es KEY_MINUS.
+    assert_eq!(afina_o_deshace(13), Some(1));
+    assert_eq!(afina_o_deshace(12), Some(-1));
+    // ES: `+` a la derecha de la P, `-` donde US tiene la barra.
+    assert_eq!(afina_o_deshace(27), Some(1));
+    assert_eq!(afina_o_deshace(53), Some(-1));
+    // Y una tecla cualquiera no es ninguna de las dos: lo que no se reconoce
+    // sigue su camino al control de la escena.
+    for t in [1, 28, 57, 30, 2] {
+        assert_eq!(afina_o_deshace(t), None, "la tecla {t} no es mas ni menos");
+    }
+}
+
+/// Lo que viaja al servidor es la CADENA ENTERA, no la ultima palabra: es la
+/// clave de la cache, y por eso deshacer un paso es una lectura y no otra
+/// composicion.
+#[test]
+fn los_pasos_viajan_como_una_sola_palabra() {
+    let pasos = vec!["calculadora".to_string()];
+    assert_eq!(
+        cadena_de(&pasos, " con teclas grandes "),
+        format!("calculadora{SEPARADOR}con teclas grandes")
+    );
+    // Sin nada escrito, la cadena es la de los pasos dados.
+    assert_eq!(cadena_de(&pasos, "   "), "calculadora");
+    // Y un paso vacio no abre un hueco en la clave, que daria una entrada de
+    // cache distinta para el mismo diseño.
+    assert_eq!(
+        cadena_de(&["".to_string(), "a".into()], "b"),
+        format!("a{SEPARADOR}b")
+    );
+    assert_eq!(cadena_de(&[], ""), "");
+}
+
+/// Deshacer vuelve a la cadena de antes; con un solo paso no hay nada atras.
+#[test]
+fn deshacer_devuelve_la_cadena_del_paso_anterior() {
+    let pasos: Vec<String> = vec!["a".into(), "b".into(), "c".into()];
+    assert_eq!(un_paso_menos(&pasos), Some(format!("a{SEPARADOR}b")));
+    assert_eq!(un_paso_menos(&pasos[..2]), Some("a".to_string()));
+    // Un solo paso: lo de antes era ninguna escena, y eso no es volver atras.
+    assert_eq!(un_paso_menos(&pasos[..1]), None);
+    assert_eq!(un_paso_menos(&[]), None);
+}
+
+/// Afinando, el cajetin NO dice «escribe una palabra»: la escena ya esta
+/// hecha y lo que se le pide es un cambio. Si dijera lo mismo que al
+/// componer, lo escrito parecería que empieza de cero.
+#[test]
+fn el_cajetin_que_afina_pide_un_cambio_y_no_una_palabra() {
+    let nueva = caja_de_prueba(Fase::Escribiendo);
+    let mut afina = caja_de_prueba(Fase::Escribiendo);
+    afina.sobre = "{\"titulo\":\"x\"}".into();
+    assert!(!nueva.afinando());
+    assert!(afina.afinando());
+    assert_ne!(nueva.pista(), afina.pista());
+    // Y un fallo se dice igual en los dos: es el mismo fallo.
+    let mut a = caja_de_prueba(Fase::Fallo("vaya".into()));
+    a.sobre = "{}".into();
+    assert_eq!(a.pista(), "vaya");
 }

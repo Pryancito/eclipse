@@ -1523,6 +1523,13 @@ strings! {
         en: "ENTER composes it, ESC closes",
     },
     helios_composing => { es: "componiendo...", en: "composing..." },
+    // Afinando una escena que ya esta pintada (Super++). La fila no nombra
+    // ningun cambio: lo que se le pida es cosa suya, igual que la palabra.
+    helios_tune_prompt => { es: "que le cambio", en: "what do I change" },
+    helios_tune_hint => {
+        es: "INTRO la rehace, ESC la deja como esta",
+        en: "ENTER redoes it, ESC leaves it as it is",
+    },
     helios_no_server => {
         es: "no hay servidor de Helios; arrancalo con «heliosd»",
         en: "no Helios server; start it with “heliosd”",
