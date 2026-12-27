@@ -82,6 +82,26 @@ impl Estado {
         el.es_campo().then(|| self.valor(&el.nombre)).flatten()
     }
 
+    /// `s` with every `{campo}` replaced by what that field holds.
+    ///
+    /// A field's name is a hole, like a measurement's: that is what the model
+    /// plainly expected on 27-dic, when it wrote the display as `{destino}`
+    /// and Helios dropped it. A hole that names no field of this scene is
+    /// left exactly as it is, for `Medidas::rellena` to answer or to leave.
+    pub fn rellena(&self, s: &str) -> String {
+        if self.campos.is_empty() || !s.contains('{') {
+            return s.to_string();
+        }
+        let mut out = s.to_string();
+        for c in &self.campos {
+            let hueco = format!("{{{}}}", c.nombre);
+            if out.contains(&hueco) {
+                out = out.replace(&hueco, &c.ahora);
+            }
+        }
+        out
+    }
+
     /// Press this element, and say whether anything changed.
     ///
     /// `false` means the frame on screen is still the right one, which is what
@@ -164,7 +184,9 @@ impl Estado {
 pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
     let t = el.clase()?;
     Some(match t {
-        Tipo::Rect | Tipo::Marco | Tipo::Barra | Tipo::Grafica => (el.x, el.y, el.ancho, el.alto),
+        Tipo::Boton | Tipo::Rect | Tipo::Marco | Tipo::Barra | Tipo::Grafica => {
+            (el.x, el.y, el.ancho, el.alto)
+        }
         Tipo::Disco | Tipo::Anillo => (el.x, el.y, el.diametro, el.diametro),
         Tipo::Linea => return None,
         Tipo::Poligono => {

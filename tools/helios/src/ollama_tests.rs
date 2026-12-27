@@ -271,8 +271,23 @@ fn the_prompt_says_what_a_press_can_do() {
     }
     // And the three things the model has to be told to get a key right.
     assert!(p.contains("becomes a FIELD"), "{p}");
-    assert!(p.contains("Put the «accion» on the KEY"), "{p}");
-    assert!(p.contains("no «giro»"), "{p}");
+    assert!(p.contains("Use a «boton» for"), "{p}");
+    assert!(
+        p.contains("never write it, or any other field name, as «{...}»"),
+        "«destino» is a name, not a hole: {p}"
+    );
+    assert!(
+        p.contains("«{pantalla}» anywhere in a text"),
+        "a field's name is a hole too"
+    );
+    // The «boton» is a shape of its own, with its label required: the model
+    // cannot write a key and leave it blank, which is what it did on 27-dic.
+    let boton = p
+        .lines()
+        .find(|l| l.starts_with("- «boton»:"))
+        .expect("the prompt names «boton»");
+    assert!(boton.contains("texto"), "{boton}");
+    assert!(!boton.contains("giro"), "a key does not move: {boton}");
     // The per-shape lines end with them, after everything about how it looks.
     let linea = p
         .lines()

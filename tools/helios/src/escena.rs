@@ -170,6 +170,15 @@ pub fn huecos_todos() -> Vec<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tipo {
     Texto,
+    /// A key: a filled box with its label inside it, as one shape.
+    ///
+    /// Everything it does could be done with a `rect` and a `texto` on top,
+    /// and on 27-dic the model did exactly that -- for the box, and then it
+    /// did not write the labels at all, so Moebius got sixteen blank keys. A
+    /// key whose label is part of it CANNOT come out blank: the schema makes
+    /// «texto» required, so the grammar will not let the model leave it out.
+    /// It is also half the elements for the same calculator.
+    Boton,
     Rect,
     Marco,
     Disco,
@@ -183,6 +192,7 @@ pub enum Tipo {
 impl Tipo {
     pub const ALL: &'static [Tipo] = &[
         Tipo::Texto,
+        Tipo::Boton,
         Tipo::Rect,
         Tipo::Marco,
         Tipo::Disco,
@@ -196,6 +206,7 @@ impl Tipo {
     pub fn nombre(self) -> &'static str {
         match self {
             Tipo::Texto => "texto",
+            Tipo::Boton => "boton",
             Tipo::Rect => "rect",
             Tipo::Marco => "marco",
             Tipo::Disco => "disco",
@@ -218,6 +229,7 @@ impl Tipo {
     pub fn obligatorios(self) -> &'static [&'static str] {
         match self {
             Tipo::Texto => &["x", "y", "texto"],
+            Tipo::Boton => &["x", "y", "ancho", "alto", "texto"],
             Tipo::Rect | Tipo::Marco => &["x", "y", "ancho", "alto"],
             Tipo::Disco | Tipo::Anillo => &["x", "y", "diametro"],
             Tipo::Linea => &["x", "y", "x2", "y2"],
@@ -241,6 +253,9 @@ impl Tipo {
             Tipo::Texto => &[
                 "tam", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
             ],
+            // No movement at all: a key is to be pressed, and a press lands
+            // where the key is drawn.
+            Tipo::Boton => &["tam", "radio", "color", "alfa"],
             Tipo::Rect => &[
                 "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
             ],
@@ -273,6 +288,9 @@ impl Tipo {
         const CONTROL: &[&str] = &["nombre", "accion", "destino", "valor"];
         match self {
             Tipo::Barra | Tipo::Grafica | Tipo::Linea => &[],
+            // A key is never a field -- a field is a «texto» -- so it is not
+            // offered a «nombre» it could do nothing with.
+            Tipo::Boton => &CONTROL[1..],
             _ => CONTROL,
         }
     }
@@ -542,6 +560,25 @@ impl Escena {
             .filter(|el| el.es_campo())
             .map(|el| el.nombre.clone())
             .collect();
+        // A hole that is neither a measurement nor a field used to drop the
+        // whole element, and on 27-dic that cost Moebius the entire
+        // calculator in one go: the model wrote «{destino}» into the display,
+        // the display was dropped, and with it went the field -- so all
+        // sixteen keys then «lost their accion» and the window came up blank
+        // and dead. ONE bad hole must not do that. The hole is taken out and
+        // the rest of the text kept.
+        for (n, el) in self.elementos.iter_mut().enumerate() {
+            if !matches!(el.clase(), Some(Tipo::Texto) | Some(Tipo::Boton)) {
+                continue;
+            }
+            let limpio = sin_huecos_desconocidos(&el.texto, &suyos);
+            if limpio != el.texto {
+                dicho.push(format!(
+                    "element {n} asked for a hole that is not one, and now reads «{limpio}»"
+                ));
+                el.texto = limpio;
+            }
+        }
         for (n, el) in self.elementos.iter_mut().enumerate() {
             if el.accion.is_empty() {
                 continue;
@@ -574,7 +611,7 @@ impl Escena {
         self.elementos.retain(|el| {
             let n = i;
             i += 1;
-            match revisar_elemento(el) {
+            match revisar_elemento(el, &suyos) {
                 Ok(()) => true,
                 Err(e) => {
                     dicho.push(format!("element {n} («{}») was dropped: {e}", el.tipo));
@@ -614,8 +651,9 @@ impl Escena {
                 self.elementos.len()
             ));
         }
+        let nombres: Vec<String> = self.campos().into_iter().map(|(n, _)| n).collect();
         for (i, el) in self.elementos.iter().enumerate() {
-            revisar_elemento(el).map_err(|e| format!("element {i}: {e}"))?;
+            revisar_elemento(el, &nombres).map_err(|e| format!("element {i}: {e}"))?;
         }
         // The half of the control checks that one element cannot see: a
         // «destino» has to be a field this scene actually has, and two fields
@@ -692,7 +730,7 @@ fn positivo(campo: &str, v: f32) -> Result<(), String> {
     Ok(())
 }
 
-fn revisar_elemento(el: &Elemento) -> Result<(), String> {
+fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
     let Some(t) = el.clase() else {
         let lista: Vec<&str> = Tipo::ALL.iter().map(|t| t.nombre()).collect();
         return Err(format!(
@@ -782,8 +820,11 @@ fn revisar_elemento(el: &Elemento) -> Result<(), String> {
         finito("centro[1]", c[1])?;
     }
     match t {
-        Tipo::Texto => {
-            if el.texto.is_empty() {
+        Tipo::Texto | Tipo::Boton => {
+            // A FIELD may start empty -- a display with nothing in it yet is
+            // a display -- but a plain «texto» with no text draws nothing and
+            // a key with no label is a blank square.
+            if el.texto.is_empty() && !el.es_campo() {
                 return Err("«texto» is empty".into());
             }
             if el.texto.chars().count() > 240 {
@@ -792,7 +833,15 @@ fn revisar_elemento(el: &Elemento) -> Result<(), String> {
             if el.tam != 0.0 && !(MIN_TAM..=MAX_TAM).contains(&el.tam) {
                 return Err(format!("«tam» is {}, outside {MIN_TAM}..{MAX_TAM}", el.tam));
             }
-            huecos_conocidos(&el.texto)?;
+            huecos_conocidos(&el.texto, campos)?;
+            if t == Tipo::Boton {
+                positivo("ancho", el.ancho)?;
+                positivo("alto", el.alto)?;
+                finito("radio", el.radio)?;
+                if el.radio < 0.0 {
+                    return Err(format!("«radio» is {}", el.radio));
+                }
+            }
         }
         Tipo::Rect | Tipo::Marco | Tipo::Barra | Tipo::Grafica => {
             positivo("ancho", el.ancho)?;
@@ -865,7 +914,39 @@ fn revisar_elemento(el: &Elemento) -> Result<(), String> {
 ///
 /// A `{fsp}` typo would otherwise be drawn literally and read as a rendering
 /// bug for ever; this makes it a scene the model is asked to fix.
-fn huecos_conocidos(s: &str) -> Result<(), String> {
+/// Every `{hueco}` in `s` is either a measurement or the name of a field of
+/// this scene.
+///
+/// **A field's name is a hole.** `{pantalla}` in any text is what the field
+/// called «pantalla» holds, which is what the model of 27-dic plainly
+/// expected when it wrote `{destino}` into the display and lost the whole
+/// calculator with it.
+/// `s` with every hole that is neither a measurement nor a field taken out,
+/// braces and all.
+///
+/// Taking it out rather than leaving it written is deliberate: a display
+/// reading «{destino}» is a window that looks broken, and the text around it
+/// is usually the part the model meant.
+fn sin_huecos_desconocidos(s: &str, campos: &[String]) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut resto = s;
+    while let Some(i) = resto.find('{') {
+        let Some(fin) = resto[i + 1..].find('}') else {
+            // Never closed: nothing after it is a hole.
+            break;
+        };
+        let nombre = &resto[i + 1..i + 1 + fin];
+        out.push_str(&resto[..i]);
+        if hueco(nombre).is_some() || campos.iter().any(|c| c == nombre) {
+            out.push_str(&resto[i..i + fin + 2]);
+        }
+        resto = &resto[i + fin + 2..];
+    }
+    out.push_str(resto);
+    out
+}
+
+fn huecos_conocidos(s: &str, campos: &[String]) -> Result<(), String> {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -874,9 +955,10 @@ fn huecos_conocidos(s: &str) -> Result<(), String> {
                 return Err("«texto» has a «{» that is never closed".into());
             };
             let nombre = &s[i + 1..i + 1 + fin];
-            if hueco(nombre).is_none() {
+            if hueco(nombre).is_none() && !campos.iter().any(|c| c == nombre) {
                 return Err(format!(
-                    "«texto» asks for «{{{nombre}}}», which Helios does not measure; it has {}",
+                    "«texto» asks for «{{{nombre}}}», which is neither a field of this scene \
+                     nor something Helios measures; it has {}",
                     huecos_todos().join(", ")
                 ));
             }

@@ -590,7 +590,7 @@ fn a_hole_names_a_series_and_one_of_its_three_readings() {
             texto: format!("{{{h}}}"),
             ..Default::default()
         };
-        assert_eq!(revisar_elemento(&el), Ok(()), "«{h}»");
+        assert_eq!(revisar_elemento(&el, &[]), Ok(()), "«{h}»");
     }
 }
 
@@ -751,4 +751,105 @@ fn el_esquema_solo_deja_escribir_las_acciones_que_hay() {
         &claves[claves.len() - 4..],
         &["nombre", "accion", "destino", "valor"]
     );
+}
+
+/// **La escena de su foto del 27-dic, tal cual**: the display written as
+/// `{destino}` and sixteen keys aimed at it.
+///
+/// One bad hole took the display with it, and with the display went the field,
+/// so all sixteen keys then «lost their accion» and Moebius got a black
+/// screen and sixteen dead squares. The whole calculator, lost to one brace.
+fn la_calculadora_de_la_foto() -> String {
+    let mut els = vec![
+        r#"{"tipo":"texto","x":20,"y":60,"texto":"{destino}","tam":28,"nombre":"pantalla"}"#
+            .to_string(),
+    ];
+    for i in 0..16 {
+        let (x, y) = (20 + (i % 4) * 70, 100 + (i / 4) * 70);
+        els.push(format!(
+            r#"{{"tipo":"rect","x":{x},"y":{y},"ancho":60,"alto":60,
+               "accion":"escribe","destino":"pantalla","valor":"{}"}}"#,
+            i % 10
+        ));
+    }
+    format!(
+        r##"{{"titulo":"Calculadora","ancho":320,"alto":420,"fondo":"#101010",
+        "frente":"#e0e0e0","elementos":[{}]}}"##,
+        els.join(",")
+    )
+}
+
+#[test]
+fn un_hueco_que_no_lo_es_ya_no_se_lleva_la_calculadora_entera() {
+    let (es, dicho) = Escena::leer_tolerante(&la_calculadora_de_la_foto()).unwrap();
+    // Nothing was dropped: seventeen elements in, seventeen out.
+    assert_eq!(es.elementos.len(), 17);
+    // The field is still there, and the keys still aim at it.
+    assert_eq!(es.campos().len(), 1);
+    assert_eq!(es.campos()[0].0, "pantalla");
+    assert_eq!(
+        es.elementos
+            .iter()
+            .filter(|el| el.accion().is_some())
+            .count(),
+        16,
+        "a key lost its «accion»: {dicho:?}"
+    );
+    // The hole that was not one is gone from the text, braces and all.
+    assert_eq!(es.elementos[0].texto, "");
+    assert!(
+        dicho.iter().any(|d| d.contains("a hole that is not one")),
+        "{dicho:?}"
+    );
+    // And it works: that is the whole point of not dropping it.
+    let mut est = crate::estado::Estado::nueva(&es);
+    assert!(est.pulsa(&es.elementos[1]));
+    assert_eq!(est.valor("pantalla"), Some("0"));
+}
+
+#[test]
+fn el_nombre_de_un_campo_es_un_hueco() {
+    let bruto = con_control("escribe", "pantalla", "7").replace(
+        r#""texto":"0","tam":20,"nombre":"pantalla""#,
+        r#""texto":"0","tam":20,"nombre":"pantalla"},
+           {"tipo":"texto","x":10,"y":100,"tam":20,"texto":"total: {pantalla}""#,
+    );
+    // Strict reads it: a field's name is as good a hole as a measurement.
+    let es = Escena::leer(&bruto).unwrap();
+    assert_eq!(es.elementos[1].texto, "total: {pantalla}");
+    // And one that names nothing still says what there is.
+    let malo = bruto.replace("{pantalla}", "{otra}");
+    let e = Escena::leer(&malo).unwrap_err();
+    assert!(e.contains("neither a field of this scene"), "{e}");
+}
+
+#[test]
+fn un_boton_no_puede_salir_en_blanco() {
+    // The schema will not let the model write a key with no label: that is
+    // what sixteen blank squares on his desktop bought.
+    let (_, boton) = formas_del_esquema()
+        .into_iter()
+        .find(|(n, _)| n == "boton")
+        .unwrap();
+    let req: Vec<&str> = boton["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(req.contains(&"texto"), "{req:?}");
+    for c in ["x", "y", "ancho", "alto"] {
+        assert!(req.contains(&c), "«boton» may leave «{c}» out");
+    }
+    // It presses, but it is not a field and it does not move.
+    assert!(boton["properties"]["accion"].is_object());
+    assert!(boton["properties"]["nombre"].is_null());
+    assert!(boton["properties"]["giro"].is_null());
+    assert!(boton["properties"]["vaiven"].is_null());
+    let e = Escena::leer(
+        r##"{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
+        "elementos":[{"tipo":"boton","x":0,"y":0,"ancho":40,"alto":40,"texto":""}]}"##,
+    )
+    .unwrap_err();
+    assert!(e.contains("«texto» is empty"), "{e}");
 }
