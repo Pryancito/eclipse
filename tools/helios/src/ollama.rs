@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::escena::{self, Escena, Tipo};
+use crate::plano::{self, Plano};
 
 /// Where ollama listens, as ollama itself defaults.
 pub const SERVIDOR: &str = "127.0.0.1:11434";
@@ -442,6 +443,33 @@ pub struct Encargo {
     pub miradas: Vec<crate::imagen::Mirada>,
     /// Por que se rechazo la escena anterior, en un reintento.
     pub correccion: Option<String>,
+    /// Cuando lo que se compone es UNA ZONA de un plano, no la escena entera.
+    pub dentro: Option<Dentro>,
+    /// Cuando lo que se le pide es **mirar su propio dibujo y corregirlo**.
+    ///
+    /// La escena va en `sobre`, como al afinar, y el PNG en `miradas`; lo que
+    /// cambia es lo que se le pide hacer con ella.
+    pub revisando: bool,
+}
+
+/// La zona que se esta componiendo, y de que diseño forma parte.
+///
+/// Una zona se compone **en coordenadas propias, desde (0, 0)**: el modelo que
+/// dibuja un teclado no tiene que acordarse de que su esquina esta en (520,
+/// 360), y lo que ahorra de cuenta mental lo gana en el dibujo. Helios la
+/// traslada despues (`plano::junta`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dentro {
+    /// Como se llama esta zona, para el log y el avance.
+    pub nombre: String,
+    /// Lo que mide, que es el lienzo que el modelo tiene para ella.
+    pub ancho: f32,
+    pub alto: f32,
+    /// De que va el diseño entero, para que la zona pegue con las demas.
+    pub de_que_va: String,
+    /// Los colores del plano, los mismos para todas las zonas.
+    pub fondo: String,
+    pub frente: String,
 }
 
 impl Encargo {
@@ -473,6 +501,8 @@ pub fn generar(
         sobre,
         miradas,
         correccion,
+        dentro,
+        revisando,
     } = enc;
     let correccion = correccion.as_deref();
     let miradas = miradas.as_slice();
@@ -492,10 +522,17 @@ pub fn generar(
     }
     let mut prompt = instruccion(palabra, foco_titulo, foco_app);
     if !sobre.trim().is_empty() {
-        prompt.push_str(&afinado(palabra, sobre));
+        if *revisando {
+            prompt.push_str(&crate::revision::mirando_esto(sobre, palabra));
+        } else {
+            prompt.push_str(&afinado(palabra, sobre));
+        }
     }
     if !miradas.is_empty() {
         prompt.push_str(&mirando(miradas.len()));
+    }
+    if let Some(d) = dentro {
+        prompt.push_str(&de_la_zona(d));
     }
     // Cuanto sitio hay. **El esquema ya lo impide**, pero un modelo que sabe
     // el tope reparte lo que dibuja en vez de empezar grande y que la
@@ -556,6 +593,91 @@ pub fn generar(
     if razona(cfg) {
         cuerpo["think"] = serde_json::json!(false);
     }
+    let Corrida {
+        respuesta,
+        ms,
+        corte,
+        gasto,
+        hecho,
+        ..
+    } = corriendo(cfg, &cuerpo, avisa)?;
+    let g = Generada {
+        response: respuesta,
+        done: hecho,
+        ..Default::default()
+    };
+    // A model that wraps its answer in ```json fences has still composed the
+    // scene; `format` makes that impossible with ollama, but a scene is kept
+    // on disk and read back, and this costs one `trim`.
+    let bruto = sin_vallas(&g.response);
+    let (es, mut arreglos, recortada) = match Escena::leer_tolerante(&bruto) {
+        Ok((es, arreglos)) => (es, arreglos, false),
+        Err(e) => {
+            // **Lo que se corta es el final**, asi que lo que llego hasta el
+            // ultimo elemento entero es una escena buena a la que le faltan
+            // formas: se enseña, en vez de perder la composicion entera. No se
+            // guarda en la cache: no es la escena que el modelo compuso.
+            let salvada = escena::recorta_truncada(&bruto)
+                .and_then(|j| Escena::leer_tolerante(&j).ok().map(|(es, ar)| (j, es, ar)));
+            match salvada {
+                Some((_, es, ar)) => (es, ar, true),
+                None => {
+                    return Err(Fallo {
+                        queja: format!(
+                            "{}. The scene it sent: «{}»",
+                            por_que_se_corto(&e, &corte, gasto, cfg),
+                            asomo(&bruto, 160)
+                        ),
+                        bruto: bruto.clone(),
+                    })
+                }
+            }
+        }
+    };
+    if recortada {
+        let (p, e) = gasto;
+        arreglos.push(format!(
+            "the answer was cut short ({p} tokens of instruction and {e} of answer, \
+             window {}): this is what had been drawn by then, and Super++ can go on \
+             from it",
+            cfg.ctx
+        ));
+    }
+    Ok(Generacion {
+        json: bruto,
+        ms,
+        escena: es,
+        arreglos,
+        recortada,
+    })
+}
+
+/// Lo que sale de una peticion a ollama leida mientras llega.
+pub struct Corrida {
+    /// Lo que escribio el modelo, junto.
+    pub respuesta: String,
+    /// Cuanto tardo, en milisegundos.
+    pub ms: u64,
+    /// Por que paro: «length» es que se quedo sin sitio.
+    pub corte: String,
+    /// Fichas de instruccion y de respuesta, como las cuenta ollama.
+    pub gasto: (u32, u32),
+    /// Si llego el objeto final.
+    pub hecho: bool,
+    /// Fichas contadas aqui, una por objeto del stream.
+    pub fichas: u32,
+}
+
+/// Mandar la peticion y leer la respuesta mientras llega, contando fichas.
+///
+/// Es el tronco comun de las dos pasadas, la del plano y la de la escena: la
+/// diferencia entre ellas es el cuerpo que se manda y lo que se hace con lo
+/// que vuelve, no como se habla con ollama.
+pub fn corriendo(
+    cfg: &Config,
+    cuerpo: &serde_json::Value,
+    avisa: &mut dyn FnMut(Avance),
+) -> Result<Corrida, Fallo> {
     let t0 = Instant::now();
     let de = estimacion();
     let mut fichas = 0u32;
@@ -626,54 +748,76 @@ pub fn generar(
     // What this one cost, so that the next percentage is measured rather than
     // assumed. Only a composition that produced something counts.
     recordar_fichas(fichas);
-    let g = Generada {
-        response: respuesta,
-        done: hecho,
-        ..Default::default()
-    };
-    // A model that wraps its answer in ```json fences has still composed the
-    // scene; `format` makes that impossible with ollama, but a scene is kept
-    // on disk and read back, and this costs one `trim`.
-    let bruto = sin_vallas(&g.response);
-    let (es, mut arreglos, recortada) = match Escena::leer_tolerante(&bruto) {
-        Ok((es, arreglos)) => (es, arreglos, false),
-        Err(e) => {
-            // **Lo que se corta es el final**, asi que lo que llego hasta el
-            // ultimo elemento entero es una escena buena a la que le faltan
-            // formas: se enseña, en vez de perder la composicion entera. No se
-            // guarda en la cache: no es la escena que el modelo compuso.
-            let salvada = escena::recorta_truncada(&bruto)
-                .and_then(|j| Escena::leer_tolerante(&j).ok().map(|(es, ar)| (j, es, ar)));
-            match salvada {
-                Some((_, es, ar)) => (es, ar, true),
-                None => {
-                    return Err(Fallo {
-                        queja: format!(
-                            "{}. The scene it sent: «{}»",
-                            por_que_se_corto(&e, &corte, gasto, cfg),
-                            asomo(&bruto, 160)
-                        ),
-                        bruto: bruto.clone(),
-                    })
-                }
-            }
-        }
-    };
-    if recortada {
-        let (p, e) = gasto;
-        arreglos.push(format!(
-            "the answer was cut short ({p} tokens of instruction and {e} of answer, \
-             window {}): this is what had been drawn by then, and Super++ can go on \
-             from it",
-            cfg.ctx
+    Ok(Corrida {
+        respuesta,
+        ms,
+        corte,
+        gasto,
+        hecho,
+        fichas,
+    })
+}
+
+/// La instruccion de la PRIMERA pasada: el reparto en zonas.
+///
+/// Corta a proposito. Lo que se le pide aqui no es dibujar, es decidir **de
+/// que partes consta el diseño y donde va cada una**, y eso son unos cientos
+/// de fichas. Lo caro viene despues, una zona cada vez.
+pub fn instruccion_del_plano(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
+    let mut p = String::from(
+        "You lay out WINDOWS for Helios, a Wayland client on Eclipse OS. You are not \
+         drawing yet: you are deciding what parts the window has and where each one \
+         goes, so that each part can be drawn on its own afterwards.\n\n\
+         Rules:\n\
+         - Answer with the plan object alone, matching the schema. No prose.\n\
+         - A zone is a rectangle of the window with a name and a sentence saying what \
+         goes in it. Whoever draws that zone will read ONLY that sentence, so say what \
+         is in it, not what is around it.\n\
+         - Zones must not overlap, and together they are the window.\n\
+         - **Give as few zones as the design needs.** Something simple is ONE zone: a \
+         clock, a dial, a label. Split only what is really several parts, like a \
+         display and its keys, a sidebar and its canvas, a chart and its legend.\n\
+         - «ancho» and «alto» come last and are the window the zones add up to.\n\n",
+    );
+    p.push_str(&format!("The window asked for: «{palabra}»."));
+    if !foco_titulo.trim().is_empty() || !foco_app.trim().is_empty() {
+        p.push_str(&format!(
+            " What had the focus: «{foco_titulo}» ({foco_app}), as context only."
         ));
     }
-    Ok(Generacion {
-        json: bruto,
-        ms,
-        escena: es,
-        arreglos,
-        recortada,
+    p
+}
+
+/// La primera pasada: pedirle el reparto en zonas.
+///
+/// Devuelve el plano y lo que hizo falta arreglar. **Un plano de una zona es
+/// lo normal**, y quiere decir «esto se compone de una vez», como siempre.
+pub fn planear(
+    cfg: &Config,
+    enc: &Encargo,
+    avisa: &mut dyn FnMut(Avance),
+) -> Result<(Plano, Vec<String>), Fallo> {
+    let prompt = instruccion_del_plano(&enc.palabra, &enc.foco_titulo, &enc.foco_app);
+    let mut cuerpo = serde_json::json!({
+        "model": cfg.modelo,
+        "prompt": prompt,
+        "stream": true,
+        "format": plano::esquema(plano::MAX_ZONAS),
+        "options": {
+            "temperature": 0.4,
+            "num_ctx": ventana_para(cfg, &prompt),
+            // Un plano son unos cientos de fichas: pedir mas es dejar sitio
+            // para que se enrolle, no para que reparta mejor.
+            "num_predict": 1024
+        }
+    });
+    if razona(cfg) {
+        cuerpo["think"] = serde_json::json!(false);
+    }
+    let c = corriendo(cfg, &cuerpo, avisa)?;
+    Plano::leer_tolerante(&sin_vallas(&c.respuesta)).map_err(|e| Fallo {
+        queja: format!("the plan could not be read: {e}"),
+        bruto: c.respuesta,
     })
 }
 
@@ -765,6 +909,26 @@ pub fn mirando(cuantas: usize) -> String {
 /// **Afinar mete la escena entera en la instruccion**, asi que la ventana de
 /// siempre se queda corta justo cuando mas hace falta: la instruccion pasa de
 /// ~1700 fichas a ~1700 mas la escena. Crece con ella, hasta [`MAX_CTX`].
+/// Lo que se le añade a la instruccion cuando lo que se compone es una zona.
+pub fn de_la_zona(d: &Dentro) -> String {
+    format!(
+        "\n\nYou are drawing ONE PART of «{}», the part called «{}», and nothing else. \
+         Your canvas is {} by {} pixels and it starts at 0,0: draw as if this part were \
+         the whole window, and Helios will put it in its place. Do not draw the other \
+         parts, do not draw a frame around this one, and do not repeat the title of the \
+         window. Use «ancho» {} and «alto» {} for the scene, «fondo» «{}» and «frente» \
+         «{}», which are the ones the rest of the design uses.",
+        d.de_que_va,
+        d.nombre,
+        d.ancho as i64,
+        d.alto as i64,
+        d.ancho as i64,
+        d.alto as i64,
+        d.fondo,
+        d.frente
+    )
+}
+
 /// Lo que se le dice al modelo sobre cuanto sitio tiene.
 pub fn caben(tope: usize) -> String {
     format!(

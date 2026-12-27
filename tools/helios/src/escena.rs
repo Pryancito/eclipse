@@ -35,9 +35,13 @@ use lunarbar::draw::Rgb;
 /// than a window anybody can see.
 pub const MAX_LADO: u32 = 4096;
 pub const MIN_LADO: u32 = 64;
-/// At 60 Hz every element is redrawn 60 times a second; 256 vector shapes is
-/// already more than a dial, a graph and a legend ever need.
-pub const MAX_ELEMENTOS: usize = 256;
+/// At 60 Hz every element is redrawn 60 times a second. Eran 256, que es mas
+/// de lo que un dial, una grafica y su leyenda necesitan jamas; **una escena
+/// COMPUESTA POR ZONAS las suma**, y doce zonas de noventa y cinco elementos
+/// se habrian quedado en un cuarto del diseño con una linea en el log. Lo que
+/// acota una generacion suelta no es esto, es `maxItems` del esquema, que sale
+/// de lo que cabe en la ventana (`ollama::elementos_que_caben`).
+pub const MAX_ELEMENTOS: usize = 1024;
 /// Points in one polygon. A 40-tooth gear is 160 points, so this is generous.
 pub const MAX_PUNTOS: usize = 256;
 /// Samples a graph keeps. One per frame at 60 Hz is ten seconds of history.
@@ -469,6 +473,31 @@ impl Elemento {
     /// What pressing this element does, if anything.
     pub fn accion(&self) -> Option<Accion> {
         Accion::de(&self.accion)
+    }
+
+    /// Mover este elemento `dx`, `dy` pixeles.
+    ///
+    /// **Todo lo que es una coordenada se mueve, y nada mas.** Un `ancho`, un
+    /// `grosor` o un `radio` son medidas, no sitios: moverlos estiraria la
+    /// forma en vez de llevarla. `centro` tambien es un sitio, y un giro
+    /// alrededor de un punto que no se movio sacaria la forma de su zona.
+    pub fn mueve(&mut self, dx: f32, dy: f32) {
+        self.x += dx;
+        self.y += dy;
+        // `x2`/`y2` solo son un sitio en una linea; en lo demas son cero y
+        // moverlos los convertiria en un punto que nadie puso.
+        if self.clase() == Some(Tipo::Linea) {
+            self.x2 += dx;
+            self.y2 += dy;
+        }
+        for p in &mut self.puntos {
+            p[0] += dx;
+            p[1] += dy;
+        }
+        if let Some(c) = &mut self.centro {
+            c[0] += dx;
+            c[1] += dy;
+        }
     }
 
     /// El rectangulo que ocupa este elemento quieto, o `None` si no dibuja

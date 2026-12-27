@@ -1,0 +1,183 @@
+//! El reparto en zonas y la vuelta: juntarlas.
+
+use super::*;
+
+fn zona(nombre: &str, x: f32, y: f32, ancho: f32, alto: f32) -> Zona {
+    Zona {
+        nombre: nombre.into(),
+        x,
+        y,
+        ancho,
+        alto,
+        que: "lo que sea".into(),
+    }
+}
+
+/// Una zona se compone **en coordenadas propias, desde (0, 0)**, y es Helios
+/// quien la lleva a su esquina: un modelo que dibuja un teclado no tiene que
+/// acordarse de que empieza en (520, 360).
+#[test]
+fn lo_de_cada_zona_se_mueve_a_la_esquina_de_su_zona() {
+    let plano = Plano {
+        titulo: "calc".into(),
+        fondo: "#101010".into(),
+        frente: "#eeeeee".into(),
+        zonas: vec![
+            zona("pantalla", 0.0, 0.0, 200.0, 60.0),
+            zona("teclas", 20.0, 80.0, 200.0, 200.0),
+        ],
+        ancho: 240,
+        alto: 300,
+    };
+    let una = r##"{"titulo":"x","fondo":"#000000","frente":"#ffffff","ancho":200,"alto":60,
+      "elementos":[{"tipo":"campo","x":4,"y":4,"ancho":190,"alto":50,"nombre":"p","texto":""}]}"##;
+    let otra = r##"{"titulo":"y","fondo":"#000000","frente":"#ffffff","ancho":200,"alto":200,
+      "elementos":[{"tipo":"boton","x":0,"y":0,"ancho":40,"alto":40,"texto":"7","accion":"escribe","destino":"p","valor":"7"},
+                   {"tipo":"linea","x":0,"y":50,"x2":100,"y2":50,"grosor":2}]}"##;
+    let (a, _) = Escena::leer_tolerante(una).expect("zona 1");
+    let (b, _) = Escena::leer_tolerante(otra).expect("zona 2");
+    let (es, dicho) = junta(&plano, &[Some(a), Some(b)]);
+    assert!(dicho.is_empty(), "{dicho:?}");
+    assert_eq!(es.elementos.len(), 3);
+    // La primera zona esta en el origen: su campo no se mueve.
+    assert_eq!((es.elementos[0].x, es.elementos[0].y), (4.0, 4.0));
+    // La segunda se va entera a (20, 80).
+    assert_eq!((es.elementos[1].x, es.elementos[1].y), (20.0, 80.0));
+    // Y la linea mueve SUS DOS PUNTAS, o se estiraria en vez de moverse.
+    let l = &es.elementos[2];
+    assert_eq!((l.x, l.y), (20.0, 130.0));
+    assert_eq!((l.x2, l.y2), (120.0, 130.0));
+    // El grosor es una medida, no un sitio.
+    assert_eq!(l.grosor, 2.0);
+    // Y la tecla sigue apuntando al campo de la otra zona: juntar no rompe lo
+    // que hace funcionar la escena.
+    assert_eq!(es.elementos[1].destino, "p");
+    assert_eq!(es.titulo, "calc");
+}
+
+/// Una zona que no se pudo componer deja su hueco y se dice: **media escena es
+/// mejor que ninguna**, y lo que falta se ve.
+#[test]
+fn una_zona_que_fallo_deja_su_hueco_y_se_dice() {
+    let plano = Plano {
+        titulo: "x".into(),
+        zonas: vec![
+            zona("arriba", 0.0, 0.0, 100.0, 100.0),
+            zona("abajo", 0.0, 100.0, 100.0, 100.0),
+        ],
+        ancho: 100,
+        alto: 200,
+        ..Plano::default()
+    };
+    let buena = r##"{"titulo":"x","fondo":"#000000","frente":"#ffffff","ancho":100,"alto":100,
+      "elementos":[{"tipo":"rect","x":0,"y":0,"ancho":50,"alto":50}]}"##;
+    let (b, _) = Escena::leer_tolerante(buena).expect("zona buena");
+    let (es, dicho) = junta(&plano, &[Some(b), None]);
+    assert_eq!(es.elementos.len(), 1);
+    assert_eq!(dicho.len(), 1);
+    assert!(dicho[0].contains("abajo"), "{dicho:?}");
+}
+
+/// El plano se sanea antes de usarse: una zona que no mide nada no es una zona,
+/// y un lienzo que no cubre lo que hay esconderia parte del diseño.
+#[test]
+fn un_plano_se_sanea_antes_de_repartir_el_trabajo() {
+    let json = r##"{"titulo":"","fondo":"#101010","frente":"#eeeeee",
+      "zonas":[{"nombre":"","x":0,"y":0,"ancho":300,"alto":100,"que":"la pantalla"},
+               {"nombre":"nada","x":0,"y":0,"ancho":2,"alto":2,"que":"nada"},
+               {"nombre":"teclas","x":-50,"y":120,"ancho":300,"alto":400,"que":"las teclas"}],
+      "ancho":64,"alto":64}"##;
+    let (p, dicho) = Plano::leer_tolerante(json).expect("no se lee");
+    // La zona de 2x2 se va, y se dice.
+    assert_eq!(p.zonas.len(), 2);
+    assert!(dicho.iter().any(|d| d.contains("too small")), "{dicho:?}");
+    // Una zona sin nombre recibe uno: el avance dice en cual va.
+    assert!(!p.zonas[0].nombre.trim().is_empty());
+    // Nada empieza en negativo, que seria fuera del lienzo por arriba.
+    assert_eq!(p.zonas[1].x, 0.0);
+    // Y el lienzo cubre lo que hay: el plano decia 64x64 con zonas de 520 de
+    // alto, que habria escondido las teclas.
+    assert!(p.ancho >= 300 && p.alto >= 520, "{}x{}", p.ancho, p.alto);
+
+    // Un plano sin zonas no es un plano.
+    assert!(Plano::leer_tolerante(r#"{"titulo":"x","zonas":[],"ancho":100,"alto":100}"#).is_err());
+}
+
+/// El esquema del plano es su gramatica, con las mismas reglas que el de la
+/// escena: el tamaño del lienzo va DETRAS de las zonas, porque es lo que
+/// ocupan.
+#[test]
+fn el_esquema_del_plano_pide_el_tamaño_detras_de_las_zonas() {
+    let e = esquema(8);
+    let claves: Vec<&str> = e["properties"]
+        .as_object()
+        .expect("sin properties")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        claves,
+        vec!["titulo", "fondo", "frente", "zonas", "ancho", "alto"]
+    );
+    assert_eq!(e["properties"]["zonas"]["maxItems"], 8);
+    assert_eq!(esquema(100)["properties"]["zonas"]["maxItems"], MAX_ZONAS);
+    // Y lo que sale del esquema se lee como un plano: si no, el modelo
+    // compondria algo que Helios no entiende.
+    let json = r##"{"titulo":"t","fondo":"#101010","frente":"#eeeeee",
+      "zonas":[{"nombre":"a","x":0,"y":0,"ancho":100,"alto":100,"que":"algo"}],
+      "ancho":100,"alto":100}"##;
+    let (p, _) = Plano::leer_tolerante(json).expect("lo que el esquema permite no se lee");
+    assert_eq!(p.zonas[0].que, "algo");
+}
+
+/// **El techo de la escena tiene que dar para la SUMA de las zonas.** Doce
+/// zonas de noventa y cinco elementos son mil ciento cuarenta, y con el tope
+/// de 256 que valia para una generacion suelta, `sanear` se habria quedado con
+/// el primer cuarto del diseño diciendolo en una linea del log: justo lo
+/// contrario de lo que se pedia al partirlo en zonas.
+#[test]
+fn una_escena_juntada_de_muchas_zonas_cabe_entera() {
+    let lleno = |n: usize| crate::escena::Escena {
+        titulo: "z".into(),
+        fondo: "#101010".into(),
+        frente: "#e8e8e8".into(),
+        elementos: (0..n)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "tipo": "rect", "x": 0, "y": i as f32, "ancho": 10, "alto": 1
+                }))
+                .expect("un rect se lee")
+            })
+            .collect(),
+        ancho: 100,
+        alto: 100,
+    };
+    let zonas: Vec<Zona> = (0..8)
+        .map(|i| Zona {
+            nombre: format!("z{i}"),
+            x: 0.0,
+            y: i as f32 * 100.0,
+            ancho: 100.0,
+            alto: 100.0,
+            que: "algo".into(),
+        })
+        .collect();
+    let plano = Plano {
+        titulo: "muchas partes".into(),
+        fondo: "#101010".into(),
+        frente: "#e8e8e8".into(),
+        zonas,
+        ancho: 100,
+        alto: 800,
+    };
+    let partes: Vec<Option<crate::escena::Escena>> = (0..8).map(|_| Some(lleno(95))).collect();
+    let (mut es, _) = junta(&plano, &partes);
+    assert_eq!(es.elementos.len(), 760);
+    let arreglos = es.sanear();
+    assert!(
+        es.elementos.len() == 760,
+        "se perdieron {} elementos: {arreglos:?}",
+        760 - es.elementos.len()
+    );
+    es.revisar().expect("una escena de ocho zonas no se admite");
+}

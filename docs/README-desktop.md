@@ -532,6 +532,40 @@ la misma palabra son dos elementos para una tecla, y Helios lo quita (solo
 cuando el texto coincide y cae dentro del botón; un rótulo que dice otra cosa
 se queda).
 
+**Un diseño complejo se compone por zonas.** El techo no es el tiempo, es que
+la escena entera tenía que salir de **una** generación: en 8192 fichas caben
+unos noventa y cinco elementos, y lo que pasa de ahí no sale peor, no sale. Así
+que Helios pide primero un **plano** —de qué partes consta la ventana y dónde
+va cada una, unos cientos de fichas— y después compone **una zona cada vez,
+con la ventana entera para ella**. Ocho zonas de noventa y cinco elementos son
+setecientos sesenta.
+
+Una zona se dibuja **en coordenadas suyas, desde (0,0)**, y Helios la traslada
+a su esquina al juntarlas: acordarse en cada número de que su esquina está en
+(520, 360) es cuenta mental que se le quita al dibujo. Lo simple sigue
+costando una generación, porque la instrucción del plano pide **una sola zona**
+si el diseño cabe de una vez, y afinar con `Super` y `+` no vuelve a planear:
+ahí ya hay una escena y lo que se pide es cambiarla. Si una zona falla, deja su
+hueco y se dice —media escena es mejor que ninguna—, y lo que salió incompleto
+no se guarda en la caché. `HELIOS_ZONAS=0` lo apaga.
+
+**Y el modelo mira su propio dibujo.** Compone a ciegas: escribe números y
+colores sin ver un píxel, y hay cosas que saltan a la vista y no se deducen del
+JSON —dos rótulos uno encima de otro, un texto que no se lee sobre lo que tiene
+detrás—. Cuando el modelo mira imágenes, Helios **pinta la escena, le manda el
+PNG** y le pide que arregle solo lo que la imagen enseñe que está mal,
+diciéndole que si se ve bien conteste con la misma escena. Si lo que vuelve no
+se lee, o llega cortado, **se queda la de antes**: una revisión que no se
+entiende no puede costar el diseño. Sin fuentes en la máquina no se revisa nada
+y se dice por qué, porque un dibujo sin letras le haría «arreglar» unos rótulos
+que están bien. `HELIOS_REVISA=0` lo apaga.
+
+Con todo esto la composición son varias pasadas, y el porcentaje sigue siendo
+**uno solo**: cada pasada ocupa su parte de la cuenta, solo la última dice que
+se acabó, y **la cifra nunca baja** —mientras no hay plano no se sabe cuántas
+zonas habrá, así que lo que cuenta es una estimación, y una barra que retrocede
+se entiende como que algo se ha deshecho—.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro
