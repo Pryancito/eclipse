@@ -60,6 +60,24 @@ pub fn clave(palabra: &str) -> String {
     d[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// La palabra con la que se guarda una escena compuesta MIRANDO imagenes.
+///
+/// La cache es por palabra, y **la misma palabra con dos imagenes distintas no
+/// es la misma peticion**: pedir «esto» con una captura y luego con otra daria
+/// la escena de la primera. La huella de lo que se miro va en la palabra, asi
+/// que cada par palabra-imagenes tiene su entrada, y una peticion sin imagenes
+/// sigue cayendo en la clave de siempre (toda la cache que ya hay en disco
+/// sigue valiendo).
+///
+/// Se ve en `helios --cache`, y eso es bueno: dice que esa escena salio de
+/// mirar algo.
+pub fn con_imagenes(palabra: &str, huella: &str) -> String {
+    if huella.is_empty() {
+        return palabra.to_string();
+    }
+    format!("{palabra} ⟨{huella}⟩")
+}
+
 /// What a cache file holds.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Entrada {

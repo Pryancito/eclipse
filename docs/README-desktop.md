@@ -492,6 +492,28 @@ paso deja su propia entrada y **volver atrás es una lectura, no una
 composición**. Los dos atajos van también con el `+` y el `-` del teclado
 numérico, que son los mismos en todas las distribuciones.
 
+**Se le pueden mandar imágenes.** `Ctrl+V` en el cajetín adjunta la última
+imagen que se copió, y `helios --imagen FICHERO` hace lo mismo desde la línea
+de órdenes; el cajetín dice cuántas lleva. Lo que viaja por el socket son las
+**rutas**, no los píxeles: una captura de pantalla en base64 son megabytes y no
+cabrían en una línea del protocolo, así que quien lee el fichero es `heliosd`,
+que es quien habla con el modelo. Antes de mandarla comprueba por la **firma**
+que es un PNG o un JPEG (la extensión la pone quien guarda el fichero), y un
+PNG de más de 896 píxeles de lado se **encoge a 896**, que es el tamaño con el
+que trabajan estos modelos: más píxeles no le dicen más y sí gastan ventana de
+contexto y memoria de la tarjeta donde está cargado el modelo. La caché guarda
+la huella de lo que se miró junto a la palabra, así que la misma palabra con
+dos imágenes distintas son dos entradas. Y si el modelo **no mira imágenes**,
+el cajetín lo dice en vez de componer: `/api/generate` acepta el campo
+`images` sea cual sea el modelo y no se queja, así que una imagen mandada a un
+modelo que no ve se pierde sin que lo parezca.
+
+El portapapeles de Wayland no guarda nada —la selección la sirve el programa
+que copió, y se va con él—, así que quien se acuerda es `lunarclip`, que
+escribe cada imagen copiada en su carpeta; `Ctrl+V` lee ese historial. Se coge
+la imagen más reciente que se copió, no «lo que hay en el portapapeles ahora»:
+haber copiado un trozo de texto por medio no debería perder la captura.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro

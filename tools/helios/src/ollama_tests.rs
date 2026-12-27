@@ -186,8 +186,9 @@ fn no_server_is_a_sentence_and_not_a_hang() {
         espera: std::time::Duration::from_millis(200),
         ctx: CTX,
         razona: Some(false),
+        ve: Some(false),
     };
-    let e = generar(&cfg, "x", "", "", "", None, &mut |_| {}).unwrap_err();
+    let e = generar(&cfg, &Encargo::de("x"), &mut |_| {}).unwrap_err();
     assert!(e.queja.starts_with("no ollama"), "{e}");
     assert!(e.queja.contains("ollama serve"), "{e}");
     assert!(!modelo_cargado(&cfg));
@@ -412,9 +413,10 @@ fn una_escena_llega_troceada_y_el_porcentaje_sube() {
         espera: std::time::Duration::from_secs(5),
         ctx: CTX,
         razona: Some(false),
+        ve: Some(false),
     };
     let mut avances: Vec<Avance> = Vec::new();
-    let g = generar(&cfg, "x", "", "", "", None, &mut |a| avances.push(a)).expect("no scene");
+    let g = generar(&cfg, &Encargo::de("x"), &mut |a| avances.push(a)).expect("no scene");
     let _ = h.join();
 
     // The scene came out whole, out of letters.
@@ -464,8 +466,9 @@ fn un_error_de_ollama_en_la_corriente_sale_como_frase() {
         espera: std::time::Duration::from_secs(5),
         ctx: CTX,
         razona: Some(false),
+        ve: Some(false),
     };
-    let e = generar(&cfg, "x", "", "", "", None, &mut |_| {}).unwrap_err();
+    let e = generar(&cfg, &Encargo::de("x"), &mut |_| {}).unwrap_err();
     let _ = h.join();
     assert!(e.queja.contains("not found"), "{e}");
     // Y con la orden que lo arregla: cambiar de modelo empieza casi siempre
@@ -610,8 +613,9 @@ fn la_ventana_se_le_dice_y_el_tope_cabe_dentro() {
         espera: std::time::Duration::from_secs(5),
         ctx: CTX,
         razona: None,
+        ve: Some(false),
     };
-    generar(&cfg, "x", "", "", "", None, &mut |_| {}).expect("no scene");
+    generar(&cfg, &Encargo::de("x"), &mut |_| {}).expect("no scene");
     let _ = h.join();
 
     let peticiones = visto.lock().unwrap().clone();
@@ -659,8 +663,9 @@ fn a_un_modelo_que_razona_se_le_dice_que_no_razone() {
         espera: std::time::Duration::from_secs(5),
         ctx: CTX,
         razona: None,
+        ve: Some(false),
     };
-    generar(&cfg, "x", "", "", "", None, &mut |_| {}).expect("no scene");
+    generar(&cfg, &Encargo::de("x"), &mut |_| {}).expect("no scene");
     let _ = h.join();
 
     let peticiones = visto.lock().unwrap().clone();
@@ -702,8 +707,9 @@ fn quedarse_sin_ventana_se_dice_con_sus_numeros() {
         espera: std::time::Duration::from_secs(5),
         ctx: CTX,
         razona: Some(false),
+        ve: Some(false),
     };
-    let e = generar(&cfg, "x", "", "", "", None, &mut |_| {}).unwrap_err();
+    let e = generar(&cfg, &Encargo::de("x"), &mut |_| {}).unwrap_err();
     let _ = h.join();
     assert!(e.queja.contains("ran out of room"), "{e}");
     assert!(e.queja.contains("1662"), "{e}");
@@ -728,8 +734,9 @@ fn un_modelo_que_se_calla_sin_mas_lo_dice_como_antes() {
         espera: std::time::Duration::from_secs(5),
         ctx: CTX,
         razona: Some(false),
+        ve: Some(false),
     };
-    let e = generar(&cfg, "x", "", "", "", None, &mut |_| {}).unwrap_err();
+    let e = generar(&cfg, &Encargo::de("x"), &mut |_| {}).unwrap_err();
     let _ = h.join();
     assert!(e.queja.contains("answered nothing"), "{e}");
 }
@@ -787,6 +794,7 @@ fn la_ventana_crece_con_la_escena_que_se_le_manda() {
         espera: std::time::Duration::from_millis(200),
         ctx: 8192,
         razona: Some(false),
+        ve: Some(false),
     };
     // Una peticion corta no cambia nada: la ventana es la de siempre.
     assert_eq!(ventana_para(&cfg, "una palabra"), 8192);
@@ -830,14 +838,15 @@ fn lo_que_se_manda_al_afinar_lleva_la_escena_de_partida() {
         espera: std::time::Duration::from_secs(5),
         ctx: 4096,
         razona: Some(false),
+        ve: Some(false),
     };
     generar(
         &cfg,
-        "calculadora | con teclas grandes",
-        "",
-        "",
-        base,
-        None,
+        &Encargo {
+            palabra: "calculadora | con teclas grandes".into(),
+            sobre: base.into(),
+            ..Encargo::de("")
+        },
         &mut |_| {},
     )
     .expect("no scene");
@@ -863,4 +872,142 @@ fn lo_que_se_manda_al_afinar_lleva_la_escena_de_partida() {
         .as_u64()
         .expect("sin num_predict");
     assert!(tope < ctx, "el tope {tope} no cabe en la ventana {ctx}");
+}
+
+/// **Lo pidio Moebius el 27-dic: «que se puedan enviar imagenes a helios».**
+/// Se mira la peticion que LLEGA: la imagen va en `images`, en base64, y la
+/// ventana deja sitio para mirarla.
+#[test]
+fn una_imagen_viaja_en_base64_y_la_ventana_le_deja_sitio() {
+    let escena = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\",\"vision\"",
+        2,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": escena })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-que-mira".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: 4096,
+        razona: Some(false),
+        ve: Some(true),
+    };
+    let mirada = crate::imagen::Mirada {
+        bytes: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5],
+        clase: "png",
+        reescalada: None,
+    };
+    // La misma palabra dos veces, sin imagen y con ella: lo que se compara es
+    // la diferencia entre las dos peticiones, no un numero absoluto.
+    generar(&cfg, &Encargo::de("esto"), &mut |_| {}).expect("no scene");
+    generar(
+        &cfg,
+        &Encargo {
+            miradas: vec![mirada.clone()],
+            ..Encargo::de("esto")
+        },
+        &mut |_| {},
+    )
+    .expect("no scene");
+    let _ = h.join();
+
+    let peticiones = visto.lock().unwrap().clone();
+    let cuerpo_de = |n: usize| -> serde_json::Value {
+        let (_, c) = peticiones[n].split_once("\n--\n").expect("sin cuerpo");
+        serde_json::from_str(c).expect("no es JSON")
+    };
+    let sin = cuerpo_de(0);
+    let cuerpo = cuerpo_de(1);
+    // Sin imagenes la peticion es la de siempre: la clave ni aparece, que es
+    // lo que hace que esto no cambie nada de lo que ya funcionaba.
+    assert!(sin.get("images").is_none(), "{sin}");
+    let imgs = cuerpo["images"].as_array().expect("sin images");
+    assert_eq!(imgs.len(), 1);
+    // Base64 de los BYTES, sin prefijo `data:` y sin la ruta: `api.ImageData`
+    // de ollama es `[]byte`, y Go lo lee de un base64 estandar con relleno.
+    assert_eq!(
+        imgs[0].as_str().unwrap(),
+        lunarbar::identidad::base64(&mirada.bytes)
+    );
+    // Y la ventana crece para que quepa lo que ocupa mirarla, que son fichas
+    // de vision y no caracteres del prompt.
+    let ventana = |v: &serde_json::Value| v["options"]["num_ctx"].as_u64().expect("sin num_ctx");
+    assert!(
+        ventana(&cuerpo) >= ventana(&sin) + por_mirar(1) as u64,
+        "la ventana pasó de {} a {} y mirar cuesta {}",
+        ventana(&sin),
+        ventana(&cuerpo),
+        por_mirar(1)
+    );
+    // El tope de GENERACION no sube por mirar: una imagen es entrada, y la
+    // escena que se escribe mide lo mismo.
+    let tope = |v: &serde_json::Value| v["options"]["num_predict"].as_u64().unwrap_or(0);
+    assert!(
+        tope(&cuerpo) < ventana(&cuerpo),
+        "el tope no cabe en la ventana"
+    );
+    // La instruccion nombra la imagen: sin eso, el modelo decide si cuenta.
+    let prompt = cuerpo["prompt"].as_str().expect("sin prompt");
+    assert!(prompt.contains("picture"), "{prompt}");
+}
+
+/// **Un modelo que no ve se traga la imagen sin decir nada**: `images` es un
+/// campo que `/api/generate` acepta sea cual sea el modelo. Se para antes de
+/// pedir nada, porque la escena de la palabra sola se pareceria lo bastante a
+/// una buena como para que nadie supiera que la imagen se perdio.
+#[test]
+fn a_un_modelo_que_no_ve_no_se_le_manda_la_imagen() {
+    let cfg = Config {
+        servidor: "127.0.0.1:1".into(),
+        modelo: "m-ciego".into(),
+        espera: std::time::Duration::from_millis(200),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    let mirada = crate::imagen::Mirada {
+        bytes: vec![0x89, b'P', b'N', b'G'],
+        clase: "png",
+        reescalada: None,
+    };
+    let e = generar(
+        &cfg,
+        &Encargo {
+            miradas: vec![mirada],
+            ..Encargo::de("esto")
+        },
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(e.queja.contains("does not look at pictures"), "{e}");
+    // Y dice QUE modelo es: con dos maquinas y dos modelos, «un modelo» no
+    // dice cual hay que cambiar.
+    assert!(e.queja.contains("m-ciego"), "{e}");
+    // Sin imagenes, el mismo modelo compone como siempre (aqui no hay
+    // servidor, asi que el fallo es de conexion y no de capacidad).
+    let e = generar(&cfg, &Encargo::de("esto"), &mut |_| {}).unwrap_err();
+    assert!(e.queja.starts_with("no ollama"), "{e}");
+}
+
+/// Las dos capacidades salen de UNA sola pregunta a `/api/show`: dos serian dos
+/// viajes de ida y vuelta por composicion, y la respuesta las trae juntas.
+#[test]
+fn lo_que_sabe_hacer_el_modelo_se_pregunta_una_vez() {
+    let (dir, h, visto) = ollama_que_apunta("\"vision\",\"thinking\"", 1, vec![]);
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-que-mira-y-piensa".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: None,
+        ve: None,
+    };
+    assert!(ve(&cfg), "no vio la capacidad de vision");
+    assert!(razona(&cfg), "no vio la de razonar");
+    let _ = h.join();
+    assert_eq!(visto.lock().unwrap().len(), 1, "preguntó más de una vez");
 }

@@ -33,6 +33,13 @@ pub const MAX_PALABRA: usize = 200;
 /// A whole answer, including the scene. A scene of 256 elements is around
 /// 40 KB; this leaves room and still bounds what one connection can cost.
 pub const MAX_LINEA: usize = 1 << 20;
+/// Cuantas imagenes se miran de una vez.
+///
+/// No es una limitacion del formato sino del modelo: cada imagen ocupa su
+/// parte de la ventana de contexto, y cuatro capturas de pantalla no dejan
+/// sitio para la escena. Un modelo de una sola imagen (los `mllama`) rechaza
+/// la segunda, y eso lo dice el servidor.
+pub const MAX_IMAGENES: usize = 4;
 
 /// What the client asks for.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -65,6 +72,17 @@ pub enum Peticion {
         /// ultimo es leerla, no volver a componer.
         #[serde(default)]
         sobre: String,
+        /// **Imagenes que el modelo tiene que MIRAR**, por su ruta en disco.
+        ///
+        /// Lo pidio Moebius el 27-dic: «que se puedan enviar imagenes a
+        /// helios». Viajan como RUTAS y no como bytes porque el cliente y el
+        /// servidor son dos procesos de la misma maquina y una captura de
+        /// pantalla en base64 son megabytes: no caben en [`MAX_LINEA`], y
+        /// ensancharlo convertiria cada peticion en una copia de la pantalla.
+        /// Quien las lee es el servidor, que es tambien quien habla con el
+        /// modelo. Como mucho [`MAX_IMAGENES`].
+        #[serde(default)]
+        imagenes: Vec<String>,
     },
     /// Is the server up, and is the model loaded yet?
     Estado,

@@ -229,6 +229,8 @@ fn caja_de_prueba(fase: Fase) -> Caja {
         sobre: String::new(),
         pasos: Vec::new(),
         salida: None,
+        imagenes: Vec::new(),
+        control: false,
         fase,
         respuesta: None,
         lang: Lang::current(),
@@ -380,4 +382,56 @@ fn el_cajetin_que_afina_pide_un_cambio_y_no_una_palabra() {
     let mut a = caja_de_prueba(Fase::Fallo("vaya".into()));
     a.sobre = "{}".into();
     assert_eq!(a.pista(), "vaya");
+}
+
+/// El cajetin dice cuantas imagenes lleva, porque una imagen adjunta que no se
+/// ve en ninguna parte es una imagen que se manda por sorpresa.
+#[test]
+fn el_cajetin_dice_las_imagenes_que_lleva() {
+    let mut c = caja_de_prueba(Fase::Escribiendo);
+    assert_eq!(c.dice_las_imagenes(), None);
+    let sin = c.pista();
+
+    c.imagenes.push("/tmp/una.png".into());
+    let una = c.dice_las_imagenes().expect("no dijo la imagen");
+    assert!(c.pista().contains(&una), "la pista no la nombra");
+    assert_ne!(c.pista(), sin);
+
+    // Con dos, el texto es otro: «1 imagenes» no se dice.
+    c.imagenes.push("/tmp/otra.png".into());
+    let dos = c.dice_las_imagenes().expect("no dijo las imagenes");
+    assert_ne!(dos, una);
+    assert!(dos.contains('2'), "{dos}");
+}
+
+/// Ctrl+V con nada copiado lo dice: una tecla que no hace nada visible parece
+/// una tecla rota. Y sin Control, la «v» es una letra de la palabra.
+#[test]
+fn pegar_sin_nada_copiado_lo_dice_y_la_v_sola_escribe() {
+    let mut c = caja_de_prueba(Fase::Escribiendo);
+    // Sin Control: la tecla escribe su letra, no pega.
+    c.tecla(KEY_V_WL);
+    assert_eq!(c.texto, "v");
+    assert!(c.imagenes.is_empty());
+
+    // Nada copiado: se dice, y no se adjunta nada.
+    c.adjunta(None);
+    assert!(c.imagenes.is_empty(), "adjunto algo que no hay");
+    assert!(
+        matches!(c.fase, Fase::Fallo(_)),
+        "no dijo que no hay ninguna"
+    );
+
+    // Una copiada: se adjunta y el cajetin vuelve a estar escribiendo, porque
+    // pegar no es un fallo del que haya que salir.
+    c.adjunta(Some("/tmp/una.png".into()));
+    assert_eq!(c.imagenes, vec!["/tmp/una.png".to_string()]);
+    assert!(matches!(c.fase, Fase::Escribiendo));
+
+    // Y no se pasa del tope: cada imagen ocupa su parte de la ventana del
+    // modelo, y la quinta no deja sitio para la escena.
+    for i in 0..10 {
+        c.adjunta(Some(format!("/tmp/{i}.png").into()));
+    }
+    assert_eq!(c.imagenes.len(), helios::protocolo::MAX_IMAGENES);
 }

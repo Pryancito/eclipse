@@ -207,3 +207,21 @@ fn cada_paso_de_una_escena_deja_su_propia_entrada() {
     // separador: lo que cambia un paso no es como se tecleo.
     assert_eq!(b, clave("  Calculadora |  con teclas grandes "));
 }
+
+/// **La misma palabra con dos imagenes distintas no es la misma peticion.** Sin
+/// esto, pedir «esto» con una captura y luego con otra daria la escena de la
+/// primera, y nadie sabria por que.
+#[test]
+fn lo_que_se_miro_va_en_la_clave_de_la_entrada() {
+    let sola = con_imagenes("esto", "");
+    assert_eq!(sola, "esto", "una peticion sin imagenes cambia de clave");
+    assert_eq!(clave(&sola), clave("esto"), "la cache de siempre se perdio");
+    let una = con_imagenes("esto", "a1b2c3d4");
+    let otra = con_imagenes("esto", "99887766");
+    assert_ne!(clave(&una), clave(&otra));
+    assert_ne!(clave(&una), clave("esto"));
+    // La etiqueta se ve en `helios --cache`, y eso dice que esa escena salio
+    // de mirar algo.
+    assert!(una.starts_with("esto"), "{una}");
+    assert!(una.contains("a1b2c3d4"), "{una}");
+}
