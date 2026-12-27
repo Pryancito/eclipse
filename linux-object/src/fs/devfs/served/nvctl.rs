@@ -268,3 +268,7 @@ mod tests {
         assert_eq!(both.bits, told().bits & !(HWFLIP | CONSOLE_GSP));
     }
 }
+
+/// [`serve_rm`] and the RM it leaves behind, over a real link.
+#[cfg(test)]
+mod serve_tests;

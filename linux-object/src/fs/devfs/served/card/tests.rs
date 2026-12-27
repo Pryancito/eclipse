@@ -27,6 +27,10 @@ struct Card {
     /// driver was told, not asked.
     pointer: AtomicU32,
     told: AtomicU32,
+    /// A GPU nouveau clients can use (`nouveau_uapi_capable`).
+    nouveau: bool,
+    /// Its console GPU can take a client (`console_gpu_ready`).
+    ready: core::sync::atomic::AtomicBool,
 }
 
 impl Scheme for Card {
@@ -52,6 +56,13 @@ impl DrmScheme for Card {
     }
     fn is_console_gpu(&self) -> bool {
         self.console
+    }
+    fn nouveau_uapi_capable(&self) -> bool {
+        self.nouveau
+    }
+    fn console_gpu_ready(&self) -> Option<(bool, String)> {
+        self.console
+            .then(|| (self.ready.load(Ordering::SeqCst), String::from("ready?")))
     }
     /// Doubles the u32 its struct holds, for the caller `pid`.
     fn ioctl_file(&self, _cmd: u32, arg: usize, pid: u64, _file: usize) -> Result<usize, i32> {
@@ -155,8 +166,20 @@ fn served_as(card: Card) -> Served {
     let hello = drm_remote::hello(&*card);
     let remote = Remote::with_hello(OverLink::new(link.clone(), None), &hello).unwrap();
     let remote = Arc::new(remote);
-    let (gpu, server) = (card.clone(), theirs);
-    let answering = thread::spawn(move || loop {
+    let answering = answer_on(theirs, window, card.clone());
+    Served {
+        remote,
+        link,
+        card,
+        _answering: answering,
+    }
+}
+
+/// The driver's end: each message on `server` answered with
+/// `drm_remote::answer` on `gpu`, its data in `window`, until that end of
+/// the FIFO is closed.
+fn answer_on(server: Arc<Fifo>, window: Arc<VmObject>, gpu: Arc<Card>) -> thread::JoinHandle<()> {
+    thread::spawn(move || loop {
         let mut m = [0u8; MSG];
         match server.read(MSG, &mut m, 1) {
             Ok(_) => {}
@@ -197,13 +220,7 @@ fn served_as(card: Card) -> Served {
         if !told {
             server.write(MSG, &reply.encode(), 1).unwrap();
         }
-    });
-    Served {
-        remote,
-        link,
-        card,
-        _answering: answering,
-    }
+    })
 }
 
 #[test]
@@ -645,4 +662,224 @@ fn a_console_gpu_of_a_process_is_waited_for_until_a_client_can_use_it() {
         );
         assert_eq!(waited_for(coming, true, true, line), Some((true, said(""))));
     }
+}
+
+/// What a driver's process hands `serve_card`: its end of the link, the
+/// window, and its hello; and the thread that answers as the driver.
+struct Asking {
+    fifo: Arc<Fifo>,
+    window: Arc<VmObject>,
+    hello: Vec<u8>,
+    card: Arc<Card>,
+    answering: thread::JoinHandle<()>,
+}
+
+fn asking(card: Card) -> Asking {
+    let (ours, theirs) = Fifo::create(SLOTS * 2, MSG);
+    let window = VmObject::new_paged((SLOTS * SLOT_LEN).div_ceil(4096));
+    let card = Arc::new(card);
+    let hello = drm_remote::hello(&*card);
+    let answering = answer_on(theirs, window.clone(), card.clone());
+    Asking {
+        fifo: ours,
+        window,
+        hello,
+        card,
+        answering,
+    }
+}
+
+/// A process as `udrv-nvidia` runs: root, with every capability.
+fn driver_process() -> LinuxProcess {
+    LinuxProcess::new(rcore_fs_ramfs::RamFS::new(), 0)
+}
+
+fn no_fences() -> FenceCheck {
+    Arc::new(|_: &Fence| None)
+}
+
+fn is_served(card: &Arc<dyn DrmScheme>) -> bool {
+    served_cards().iter().any(|c| Arc::ptr_eq(c, card))
+}
+
+/// The whole life of a served card: `serve_card` puts it in the DRM core
+/// (its list of cards, the served ones, the count `/proc/gpuready` waits
+/// for), calls cross to the driver, and `gone` takes it all out again.
+#[test]
+fn a_served_card_joins_the_drm_core_and_leaves_it_when_its_driver_goes() {
+    let _globals = drm::test_globals::lock();
+    let a = asking(Card {
+        nouveau: true,
+        ..Card::default()
+    });
+    let gpus = served_gpus();
+    let served = serve_card(&driver_process(), a.fifo, a.window, &a.hello, no_fences())
+        .expect("a root process may serve a card");
+    let card = served.card.clone();
+    assert!(is_served(&card));
+    assert!(drm::every_card().iter().any(|c| Arc::ptr_eq(c, &card)));
+    assert_eq!(
+        served_gpus(),
+        gpus + 1,
+        "a nouveau GPU is one more to wait for"
+    );
+    assert!(served.look(), "its driver is there");
+    // A call reaches the driver and its answer comes back.
+    assert_eq!(card.create_fb(7, 640, 480, 2560), Some(507));
+    assert!(card.page_flip(507));
+    assert_eq!(a.card.flipped.load(Ordering::SeqCst), 507);
+
+    served.gone();
+    assert!(!is_served(&card));
+    assert!(!drm::every_card().iter().any(|c| Arc::ptr_eq(c, &card)));
+    assert_eq!(served_gpus(), gpus);
+    assert!(!served.look(), "the link is closed");
+    // The driver's end sees the close and its thread ends.
+    a.answering.join().unwrap();
+}
+
+/// A card that is not a GPU nouveau clients can use (a display-only card)
+/// is served but nobody waits for it.
+#[test]
+fn a_card_without_the_nouveau_uapi_is_not_a_gpu_to_wait_for() {
+    let _globals = drm::test_globals::lock();
+    let a = asking(Card::default());
+    let gpus = served_gpus();
+    let served =
+        serve_card(&driver_process(), a.fifo, a.window, &a.hello, no_fences()).expect("served");
+    assert_eq!(served_gpus(), gpus);
+    served.gone();
+    assert_eq!(served_gpus(), gpus, "and its going takes none away");
+    a.answering.join().unwrap();
+}
+
+#[test]
+fn only_a_process_with_cap_sys_admin_may_serve_a_card() {
+    let _globals = drm::test_globals::lock();
+    let a = asking(Card::default());
+    let proc = driver_process();
+    proc.change_capabilities(|caps| {
+        caps.effective &= !(1u64 << crate::process::CAP_SYS_ADMIN);
+        Ok(())
+    })
+    .unwrap();
+    let before = served_cards().len();
+    let refused = serve_card(&proc, a.fifo.clone(), a.window, &a.hello, no_fences());
+    assert_eq!(refused.err().map(|e| e as i32), Some(LxError::EPERM as i32));
+    assert_eq!(served_cards().len(), before, "no card for it");
+    // Its end goes: the answering thread ends with it.
+    drop(a.fifo);
+    a.answering.join().unwrap();
+}
+
+#[test]
+fn a_hello_that_does_not_parse_serves_nothing() {
+    let _globals = drm::test_globals::lock();
+    let a = asking(Card::default());
+    let before = served_cards().len();
+    let refused = serve_card(
+        &driver_process(),
+        a.fifo.clone(),
+        a.window,
+        b"no",
+        no_fences(),
+    );
+    assert_eq!(
+        refused.err().map(|e| e as i32),
+        Some(LxError::EINVAL as i32)
+    );
+    assert_eq!(served_cards().len(), before);
+    drop(a.fifo);
+    a.answering.join().unwrap();
+}
+
+/// The link carries the card's flags in every answer, and the DRM core
+/// reads them without a call: none before the first answer.
+#[test]
+fn the_cards_flags_come_with_its_answers() {
+    let link = link();
+    let over = OverLink::new(link, None);
+    assert!(over.flags().is_none(), "no answer yet");
+    let s = served_as(Card {
+        console: true,
+        nouveau: true,
+        ..Card::default()
+    });
+    // `with_hello` asked nothing; the first call brings the flags.
+    let _ = s.remote.create_fb(1, 1, 1, 4);
+    assert!(s.remote.is_console_gpu());
+    assert!(s.remote.nouveau_uapi_capable());
+    // No fence check given: the kernel reads no fence of the driver's.
+    let f = Fence {
+        phys: 0x1000,
+        gpu_va: 0x2000,
+        payload: 2,
+        ctx: 1,
+    };
+    assert!(over.fence(&f).is_none());
+}
+
+/// `/proc/gpuready` for a console GPU a process drives: held while the
+/// driver says a client cannot use it yet, released once it can.
+#[test]
+fn gpuready_holds_a_served_console_gpu_until_its_driver_says_it_is_ready() {
+    let _globals = drm::test_globals::lock();
+    let a = asking(Card {
+        console: true,
+        nouveau: true,
+        ..Card::default()
+    });
+    drm::set_console_bringup_expected(true);
+    drm::reset_console_bringup_for_test();
+    let served =
+        serve_card(&driver_process(), a.fifo, a.window, &a.hello, no_fences()).expect("served");
+    // The hello said: console GPU, not ready.
+    let lines = console_gpus_ready();
+    assert_eq!(lines.len(), 1, "{:?}", lines);
+    assert!(!lines[0].0, "held: {:?}", lines);
+    assert!(lines[0].1.contains(IN_A_PROCESS), "{:?}", lines);
+    // The driver's next answer says ready: the line lets the session go.
+    a.card.ready.store(true, Ordering::SeqCst);
+    let _ = served.card.create_fb(1, 1, 1, 4);
+    let lines = console_gpus_ready();
+    assert!(lines[0].0, "released: {:?}", lines);
+    // `gpuready_lines` carries it beside the GPUs left to udrv-nvidia.
+    assert!(gpuready_lines(0)
+        .iter()
+        .any(|(ok, l)| *ok && l.contains(IN_A_PROCESS)));
+    served.gone();
+    drm::set_console_bringup_expected(false);
+    drm::reset_console_bringup_for_test();
+    a.answering.join().unwrap();
+}
+
+/// Of the served cards, the present path offers the copy of a frame to
+/// every one while no GPU is behind an IOMMU.
+#[test]
+fn every_served_card_is_offered_the_copy_without_an_iommu() {
+    let _globals = drm::test_globals::lock();
+    if !ce_presents_allowed() {
+        // Another test of this binary marked a GPU isolated: the latch is
+        // for the boot, and `copy_offered` is tested on its own above.
+        return;
+    }
+    let card: Arc<dyn DrmScheme> = Arc::new(Card::default());
+    note_served(&card);
+    for in_vram in [false, true] {
+        let snap = ce_snapshot(in_vram);
+        assert!(snap.iter().flatten().any(|c| Arc::ptr_eq(c, &card)));
+    }
+    forget_served(&card);
+    assert!(!served_snapshot()
+        .iter()
+        .flatten()
+        .any(|c| Arc::ptr_eq(c, &card)));
+}
+
+#[test]
+fn the_console_gate_says_whether_the_bring_up_opened_it() {
+    // A boot latch, set once by the deferred bring-up: this only checks
+    // that setting it reads back, which every later caller relies on.
+    console_gate_opened_for_its_window();
+    assert!(console_gate_is_the_windows());
 }
