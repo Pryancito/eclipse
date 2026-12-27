@@ -35,6 +35,7 @@ use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::buffer::BufferHandler;
@@ -56,8 +57,11 @@ use smithay::wayland::shell::wlr_layer::{
 use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+    XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{with_buffer_contents, ShmHandler, ShmState};
+use wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1;
+use wayland_protocols_wlr::foreign_toplevel::v1::server::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
 
 /// How big a window Helios offers the programs that connect to it, until it
 /// knows its own size.
@@ -156,6 +160,12 @@ impl Cuadro {
 pub struct Marco {
     pub surface: ToplevelSurface,
     pub cuadro: Option<Cuadro>,
+    /// Lo que de esta ventana se le ha contado a quien las lista (la barra),
+    /// un asa por cada uno que se haya apuntado.
+    pub asas: Vec<ZwlrForeignToplevelHandleV1>,
+    /// Lo ultimo que se conto, para no repetirlo en cada commit: un `done`
+    /// por cuadro es una barra redibujandose sesenta veces por segundo.
+    pub dicho: (String, String, bool),
     /// Su esquina de arriba a la izquierda, cuando Helios coloca (la sesion).
     /// Anidado dentro de labwc no se usa: ahi la ventana va centrada.
     pub x: i32,
@@ -320,6 +330,8 @@ pub struct Anidado {
     /// La superficie que el puntero tiene debajo, para saber que ventana
     /// levanta un clic sin volver a buscarla.
     pub bajo_el_raton: Option<WlSurface>,
+    /// Quien ha pedido que le cuenten las ventanas (la barra).
+    pub gestores: Vec<ZwlrForeignToplevelManagerV1>,
     /// The card's own frames: the renderer that reads a dmabuf, and the
     /// global that lets a client offer one.
     ///
@@ -376,6 +388,7 @@ impl Anidado {
             raton: None,
             donde: None,
             bajo_el_raton: None,
+            gestores: Vec::new(),
             cursor_oculto: false,
             importador: None,
             dma: None,
@@ -692,6 +705,109 @@ impl Anidado {
         self.da_el_foco();
     }
 
+    /// Como se llama una ventana, segun ella misma.
+    fn nombre_de(s: &WlSurface) -> (String, String) {
+        with_states(s, |states| {
+            let Some(d) = states.data_map.get::<XdgToplevelSurfaceData>() else {
+                return (String::new(), String::new());
+            };
+            let d = d.lock().unwrap();
+            (
+                d.title.clone().unwrap_or_default(),
+                d.app_id.clone().unwrap_or_default(),
+            )
+        })
+    }
+
+    /// Abrir el global de wlr-foreign-toplevel, que es de donde la barra saca
+    /// sus botones.
+    pub fn abre_la_lista_de_ventanas(&mut self, dh: &DisplayHandle) {
+        dh.create_global::<Anidado, ZwlrForeignToplevelManagerV1, _>(
+            crate::exteriores::VERSION,
+            (),
+        );
+    }
+
+    /// Contarle a uno que acaba de apuntarse todas las ventanas que ya hay.
+    pub fn cuenta_las_ventanas_a(&mut self, dh: &DisplayHandle, g: &ZwlrForeignToplevelManagerV1) {
+        let ultima = self.ventanas.len().saturating_sub(1);
+        for n in 0..self.ventanas.len() {
+            let Some(asa) = self.nueva_asa(dh, g, n) else {
+                continue;
+            };
+            let (t, a) = Self::nombre_de(self.ventanas[n].surface.wl_surface());
+            crate::exteriores::cuenta(&asa, &t, &a, n == ultima);
+            self.ventanas[n].dicho = (t, a, n == ultima);
+            self.ventanas[n].asas.push(asa);
+        }
+    }
+
+    /// Un asa nueva de la ventana `n` para quien la pide.
+    fn nueva_asa(
+        &self,
+        dh: &DisplayHandle,
+        g: &ZwlrForeignToplevelManagerV1,
+        _n: usize,
+    ) -> Option<ZwlrForeignToplevelHandleV1> {
+        let cliente = g.client()?;
+        let asa = cliente
+            .create_resource::<ZwlrForeignToplevelHandleV1, (), Anidado>(dh, g.version(), ())
+            .ok()?;
+        g.toplevel(&asa);
+        Some(asa)
+    }
+
+    /// Contar la ventana recien abierta a todos los que escuchan.
+    pub fn cuenta_la_ultima_ventana(&mut self) {
+        let n = self.ventanas.len().saturating_sub(1);
+        let dh = self.dh.clone();
+        let gestores = self.gestores.clone();
+        let (t, a) = Self::nombre_de(self.ventanas[n].surface.wl_surface());
+        for g in gestores.iter() {
+            let Some(asa) = self.nueva_asa(&dh, g, n) else {
+                continue;
+            };
+            crate::exteriores::cuenta(&asa, &t, &a, true);
+            self.ventanas[n].asas.push(asa);
+        }
+        self.ventanas[n].dicho = (t, a, true);
+    }
+
+    /// Volver a contar lo que haya cambiado: el titulo, o cual esta activa.
+    ///
+    /// **Solo cuando cambia de verdad**: un `done` por cuadro es una barra
+    /// redibujandose con cada parpadeo del cursor del terminal.
+    pub fn repasa_las_ventanas(&mut self) {
+        let ultima = self.ventanas.len().saturating_sub(1);
+        for n in 0..self.ventanas.len() {
+            let (t, a) = Self::nombre_de(self.ventanas[n].surface.wl_surface());
+            let activa = n == ultima;
+            let d = &self.ventanas[n].dicho;
+            if d.0 == t && d.1 == a && d.2 == activa {
+                continue;
+            }
+            for asa in self.ventanas[n].asas.iter() {
+                crate::exteriores::cuenta(asa, &t, &a, activa);
+            }
+            self.ventanas[n].dicho = (t, a, activa);
+        }
+    }
+
+    /// La ventana de la que es esta asa.
+    pub fn ventana_del_asa(&self, asa: &ZwlrForeignToplevelHandleV1) -> Option<WlSurface> {
+        self.ventanas
+            .iter()
+            .find(|m| m.asas.contains(asa))
+            .map(|m| m.surface.wl_surface().clone())
+    }
+
+    /// Quitar un asa que el cliente ha soltado.
+    pub fn quita_el_asa(&mut self, asa: &ZwlrForeignToplevelHandleV1) {
+        for m in self.ventanas.iter_mut() {
+            m.asas.retain(|a| a != asa);
+        }
+    }
+
     /// Tell each window whether it is the active one.
     ///
     /// A client that is not told draws itself greyed out, and TWO clients
@@ -710,6 +826,10 @@ impl Anidado {
             });
             m.surface.send_configure();
         }
+        // Quien lista las ventanas tiene que enterarse de cual esta activa:
+        // una barra con dos botones hundidos, o con ninguno, miente sobre
+        // donde va lo que se escribe.
+        self.repasa_las_ventanas();
     }
 
     /// Tell every window how big it may be, and that it is active.
@@ -955,7 +1075,13 @@ impl CompositorHandler for Anidado {
         match self.toma(&buffer) {
             Ok(c) => {
                 match cual {
-                    Cual::Ventana(i) => self.ventanas[i].cuadro = Some(c),
+                    Cual::Ventana(i) => {
+                        self.ventanas[i].cuadro = Some(c);
+                        // El titulo se sabe en el commit (un terminal escribe
+                        // ahi su directorio), y solo se vuelve a contar si de
+                        // verdad cambio.
+                        self.repasa_las_ventanas();
+                    }
                     Cual::Popup(i) => self.popups[i].cuadro = Some(c),
                     Cual::Capa(i) => self.capas[i].cuadro = Some(c),
                 }
@@ -1133,9 +1259,12 @@ impl XdgShellHandler for Anidado {
         self.ventanas.push(Marco {
             surface,
             cuadro: None,
+            asas: Vec::new(),
+            dicho: (String::new(), String::new(), false),
             x,
             y,
         });
+        self.cuenta_la_ultima_ventana();
         self.activa_solo_la_de_arriba();
         self.cambio = true;
         self.da_el_foco();
@@ -1144,6 +1273,13 @@ impl XdgShellHandler for Anidado {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         // Solo se va SU marco: con el cuadro suelto de antes, cerrar una
         // ventana dejaba en negro a la que quedaba debajo.
+        if let Some(m) = self.ventanas.iter().find(|m| m.surface == surface) {
+            // Y quien la listaba se entera: el boton de una ventana que ya no
+            // existe se quedaria en la barra para siempre.
+            for asa in m.asas.iter() {
+                asa.closed();
+            }
+        }
         self.ventanas.retain(|m| m.surface != surface);
         self.activa_solo_la_de_arriba();
         self.cambio = true;

@@ -52,6 +52,10 @@ pub mod corriente;
 pub mod cursor;
 pub mod escena;
 pub mod estado;
+/// Las ventanas contadas a quien las lista (wlr-foreign-toplevel), que es lo
+/// que la barra pide. Solo con la bandera `compositor`.
+#[cfg(feature = "compositor")]
+pub mod exteriores;
 /// The GPU painter's half of the question: which card, if any. Only with the
 /// `gpu` feature, which the image turns on for `helios` alone.
 #[cfg(feature = "gpu")]

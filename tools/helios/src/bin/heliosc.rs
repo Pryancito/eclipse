@@ -170,6 +170,7 @@ fn main() {
     let mut servidor = Anidado::nuevo(&dh);
     servidor.abre_el_seat(&dh);
     servidor.abre_la_pantalla(&dh, ancho, alto);
+    servidor.abre_la_lista_de_ventanas(&dh);
     dice_lo_de_la_tarjeta(servidor.abre_la_tarjeta(&dh));
     let socket = match ListeningSocket::bind_auto("helios", 1..32) {
         Ok(s) => s,
@@ -716,6 +717,7 @@ fn en_la_maquina(_ancho: u32, _alto: u32) {
     servidor.escritorio = true;
     servidor.abre_el_seat(&dh);
     servidor.abre_la_pantalla(&dh, ancho, alto);
+    servidor.abre_la_lista_de_ventanas(&dh);
     dice_lo_de_la_tarjeta(servidor.abre_la_tarjeta(&dh));
     let socket = match ListeningSocket::bind_auto("helios", 1..32) {
         Ok(s) => s,
