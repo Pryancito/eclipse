@@ -170,6 +170,15 @@ pub fn huecos_todos() -> Vec<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tipo {
     Texto,
+    /// A display: the text that shows what a field holds.
+    ///
+    /// Same reason as [`Tipo::Boton`], and the same lesson twice in one day.
+    /// A field used to be «a `texto` that happens to carry a `nombre`», and
+    /// on 27-dic the model wrote the display of its calculator without one --
+    /// so the scene had no field, and all seventeen keys «lost their accion»
+    /// in a row. With a shape of its own the schema makes «nombre» required,
+    /// and the grammar will not let it be forgotten.
+    Campo,
     /// A key: a filled box with its label inside it, as one shape.
     ///
     /// Everything it does could be done with a `rect` and a `texto` on top,
@@ -192,6 +201,7 @@ pub enum Tipo {
 impl Tipo {
     pub const ALL: &'static [Tipo] = &[
         Tipo::Texto,
+        Tipo::Campo,
         Tipo::Boton,
         Tipo::Rect,
         Tipo::Marco,
@@ -206,6 +216,7 @@ impl Tipo {
     pub fn nombre(self) -> &'static str {
         match self {
             Tipo::Texto => "texto",
+            Tipo::Campo => "campo",
             Tipo::Boton => "boton",
             Tipo::Rect => "rect",
             Tipo::Marco => "marco",
@@ -229,6 +240,9 @@ impl Tipo {
     pub fn obligatorios(self) -> &'static [&'static str] {
         match self {
             Tipo::Texto => &["x", "y", "texto"],
+            // «texto» is what it STARTS as, which is why it comes after the
+            // name: first what the field is called, then what is in it.
+            Tipo::Campo => &["x", "y", "nombre", "texto"],
             Tipo::Boton => &["x", "y", "ancho", "alto", "texto"],
             Tipo::Rect | Tipo::Marco => &["x", "y", "ancho", "alto"],
             Tipo::Disco | Tipo::Anillo => &["x", "y", "diametro"],
@@ -256,6 +270,7 @@ impl Tipo {
             // No movement at all: a key is to be pressed, and a press lands
             // where the key is drawn.
             Tipo::Boton => &["tam", "radio", "color", "alfa"],
+            Tipo::Campo => &["tam", "color", "alfa"],
             Tipo::Rect => &[
                 "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
             ],
@@ -287,7 +302,8 @@ impl Tipo {
     pub fn control(self) -> &'static [&'static str] {
         const CONTROL: &[&str] = &["nombre", "accion", "destino", "valor"];
         match self {
-            Tipo::Barra | Tipo::Grafica | Tipo::Linea => &[],
+            // A «campo» already has its «nombre», and it is read, not pressed.
+            Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo => &[],
             // A key is never a field -- a field is a «texto» -- so it is not
             // offered a «nombre» it could do nothing with.
             Tipo::Boton => &CONTROL[1..],
@@ -448,10 +464,15 @@ impl Elemento {
         Accion::de(&self.accion)
     }
 
-    /// Whether this element is a field: a named `texto`, which shows what the
-    /// field holds instead of its own text.
+    /// Whether this element is a field: a `campo`, or a `texto` that carries a
+    /// `nombre`, which is what a field was before `campo` existed and what
+    /// every scene already in the cache still uses.
     pub fn es_campo(&self) -> bool {
-        !self.nombre.is_empty() && self.clase() == Some(Tipo::Texto)
+        match self.clase() {
+            Some(Tipo::Campo) => true,
+            Some(Tipo::Texto) => !self.nombre.is_empty(),
+            _ => false,
+        }
     }
 }
 
@@ -560,6 +581,53 @@ impl Escena {
             .filter(|el| el.es_campo())
             .map(|el| el.nombre.clone())
             .collect();
+        // **The display that forgot to say it was one.** A key that aims at a
+        // field this scene has not got is usually not a wrong key: it is a
+        // scene whose display was written as a plain «texto», with the hole
+        // it meant to show and no «nombre». That is what the model did on
+        // 27-dic with the whole calculator, twice. `campo` is the real fix --
+        // its «nombre» is required, so it cannot be left out -- and this is
+        // the net under it, for the scenes that still come the old way.
+        //
+        // The candidate has to be a «texto» that is saying nothing on its
+        // own: empty, or nothing but one hole that names neither a
+        // measurement nor a field. A label with words in it is a label.
+        let mut suyos = suyos;
+        let destinos: Vec<String> = self
+            .elementos
+            .iter()
+            .filter(|el| el.accion().is_some())
+            .map(|el| el.destino.trim().to_string())
+            .filter(|d| !d.is_empty() && !suyos.contains(d))
+            .fold(Vec::new(), |mut v, d| {
+                if !v.contains(&d) {
+                    v.push(d);
+                }
+                v
+            });
+        for d in destinos {
+            let hueco_suelto = |t: &str| {
+                let t = t.trim();
+                t.is_empty()
+                    || (t.starts_with('{')
+                        && t.ends_with('}')
+                        && t.matches('{').count() == 1
+                        && sin_huecos_desconocidos(t, &suyos).trim().is_empty())
+            };
+            let Some((n, el)) = self.elementos.iter_mut().enumerate().find(|(_, el)| {
+                el.clase() == Some(Tipo::Texto) && el.nombre.is_empty() && hueco_suelto(&el.texto)
+            }) else {
+                continue;
+            };
+            dicho.push(format!(
+                "element {n} («texto») is the display the keys aim at, so it is now the \
+                 field «{d}»"
+            ));
+            el.nombre = d.clone();
+            el.texto.clear();
+            suyos.push(d);
+        }
+
         // A hole that is neither a measurement nor a field used to drop the
         // whole element, and on 27-dic that cost Moebius the entire
         // calculator in one go: the model wrote «{destino}» into the display,
@@ -820,7 +888,10 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
         finito("centro[1]", c[1])?;
     }
     match t {
-        Tipo::Texto | Tipo::Boton => {
+        Tipo::Texto | Tipo::Campo | Tipo::Boton => {
+            if t == Tipo::Campo && el.nombre.trim().is_empty() {
+                return Err("a «campo» is a field, so it needs a «nombre»".into());
+            }
             // A FIELD may start empty -- a display with nothing in it yet is
             // a display -- but a plain «texto» with no text draws nothing and
             // a key with no label is a blank square.
