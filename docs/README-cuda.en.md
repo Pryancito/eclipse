@@ -98,9 +98,12 @@ and opens an NVENC session on the GPU's CUDA context. They are what
 `ffmpeg -hwaccel cuda` and `-c:v h264_nvenc`/`hevc_nvenc` load
 (`apt-get install ffmpeg`).
 
-**Not yet:** UVM's own page tables / GPU page faults / HMM, and
-`UVM_MAP_EXTERNAL_SPARSE`, the only ioctl of `/dev/nvidia-uvm` still `ENOSYS`
-(one line in dmesg the first time). Nor is there a `/dev/nvidia-uvm-tools`, the
+**Sparse mappings** (`UVM_MAP_EXTERNAL_SPARSE`, arrays with
+`CUDA_ARRAY3D_SPARSE`): where the program put no memory the GPU reads zeroes and
+its writes are lost, without failing. The RM does it with an
+`NVOS32_ALLOC_FLAGS_SPARSE` virtual allocation.
+
+**Not yet:** UVM's own page tables / GPU page faults / HMM. Nor is there a `/dev/nvidia-uvm-tools`, the
 node profilers read events and counters from.
 
 ## Testing on the machine

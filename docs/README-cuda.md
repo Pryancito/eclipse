@@ -122,9 +122,12 @@ cmdline, no hacen nada. `libvdpau_nvidia` no se incluye porque necesita X11.
 Es lo que usan `ffmpeg -hwaccel cuda` y `-c:v h264_nvenc`/`hevc_nvenc`
 (`apt-get install ffmpeg`).
 
-**Aún no:** page tables UVM propias / GPU page faults / HMM, y
-`UVM_MAP_EXTERNAL_SPARSE`, el único ioctl de `/dev/nvidia-uvm` que queda en
-`ENOSYS` (una línea en dmesg la primera vez). Tampoco hay
+**Reservas dispersas** (`UVM_MAP_EXTERNAL_SPARSE`, los arrays con
+`CUDA_ARRAY3D_SPARSE`): donde el programa no ha puesto memoria la GPU lee ceros
+y lo que escribe se pierde, sin fallar. El RM lo hace con una reserva virtual
+`NVOS32_ALLOC_FLAGS_SPARSE`.
+
+**Aún no:** page tables UVM propias / GPU page faults / HMM. Tampoco hay
 `/dev/nvidia-uvm-tools`, el nodo de eventos y contadores para profilers.
 
 ## Prueba en la máquina

@@ -84,8 +84,7 @@
 //! nothing served here relies on.
 //!
 //! UVM_DEINITIALIZE succeeds and does nothing, as there. Every command the
-//! module routes is served but UVM_MAP_EXTERNAL_SPARSE, which is ENOSYS and
-//! is logged by name the first time it is asked for. The ones that neither
+//! module routes is served. The ones that neither
 //! make nor map a range are in the `tools` module. A command the
 //! module does not route is EINVAL, the module's
 //! own answer: `uvm_ioctl` falls through to `uvm_test_ioctl`, which returns
@@ -268,6 +267,7 @@ const INIT_FLAGS_MASK: u64 = 0x3;
 
 /// `UVM_PAGE_SIZE_4K`, the alignment every range is checked for.
 const PAGE_4K: u64 = 0x1000;
+const PAGE_64K: u64 = 0x1_0000;
 
 /// The page sizes of a Turing GPU's MMU (`page_sizes_pascal`), the only ones
 /// a SKED reflected range comes in there: 4 KiB, 64 KiB and 2 MiB. Ampere
@@ -287,6 +287,7 @@ const NV_ERR_INVALID_ADDRESS: u32 = 0x1E;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1F;
 const NV_ERR_INVALID_CHANNEL: u32 = 0x21;
 const NV_ERR_INVALID_DEVICE: u32 = 0x26;
+const NV_ERR_INVALID_OBJECT_HANDLE: u32 = 0x33;
 const NV_ERR_INVALID_STATE: u32 = 0x40;
 const NV_ERR_NO_MEMORY: u32 = 0x51;
 const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
@@ -318,7 +319,7 @@ fn layout(cmd: u32) -> Option<(usize, usize)> {
         cmd::FREE | cmd::VALIDATE_VA_RANGE | cmd::CREATE_EXTERNAL_RANGE => {
             (RANGE_SIZE, RANGE_STATUS)
         }
-        cmd::UNMAP_EXTERNAL | cmd::MAP_DYNAMIC_PARALLELISM_REGION => {
+        cmd::UNMAP_EXTERNAL | cmd::MAP_DYNAMIC_PARALLELISM_REGION | cmd::MAP_EXTERNAL_SPARSE => {
             (GPU_RANGE_SIZE, GPU_RANGE_STATUS)
         }
         cmd::ALLOC_SEMAPHORE_POOL => (POOL_SIZE, POOL_STATUS),
@@ -922,6 +923,7 @@ impl UvmOpen {
                 self.create_external_range(u64_at(params, 0), u64_at(params, 8))
             }
             cmd::MAP_EXTERNAL_ALLOCATION => self.map_external(params, Who::of(caller)),
+            cmd::MAP_EXTERNAL_SPARSE => self.map_external_sparse(params, Who::of(caller)),
             cmd::UNMAP_EXTERNAL => self.unmap_external(params, Who::of(caller)),
             cmd::FREE => self.free(u64_at(params, 0), u64_at(params, 8), Who::of(caller)),
             cmd::ALLOC_SEMAPHORE_POOL => self.alloc_semaphore_pool(params, Who::of(caller)),
@@ -1402,6 +1404,10 @@ impl UvmOpen {
             other_client(h_client, gpu_va_space.h_client);
             return NV_ERR_NOT_SUPPORTED;
         }
+        // No object, and not for the RM to take as a sparse range.
+        if h_memory == nvctl::SPARSE {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
+        }
         // `read_only` refused any caching type but 0, 1 and 2.
         let gpu_caching = nvctl::GpuCaching::from_raw(u32_at(attributes, 20)).unwrap_or_default();
         if attributes[24..ATTRIBUTES_SIZE].iter().any(|&b| b != 0) {
@@ -1410,14 +1416,6 @@ impl UvmOpen {
                 "UVM_MAP_EXTERNAL_ALLOCATION: a format or compression asked for is left to the RM",
             );
         }
-        let status = self.unmap_in(va_space, range_base, &uuid, (base, end), who);
-        if status != NV_OK {
-            return status;
-        }
-        let gpu_va_space = &va_space.gpu_va_spaces[&uuid];
-        let Some((_open, by)) = gpu_va_space.ctl.caller(who) else {
-            return nvctl::NV_ERR_INVALID_CLIENT;
-        };
         let mapping = nvctl::ExternalMapping {
             h_client,
             h_device: gpu_va_space.h_device,
@@ -1429,26 +1427,78 @@ impl UvmOpen {
             read_only,
             gpu_caching,
         };
-        let h_virtual = match self.rm.map(&by, &mapping) {
-            Ok(h_virtual) => h_virtual,
+        self.map_in(va_space, range_base, &uuid, &mapping, who)
+    }
+
+    /// `m` made on GPU `uuid`, which has a GPU VA space, in the external
+    /// range at `range_base`, in place of what was mapped there.
+    fn map_in(
+        &self,
+        va_space: &mut VaSpace,
+        range_base: u64,
+        uuid: &Uuid,
+        m: &nvctl::ExternalMapping,
+        who: Who,
+    ) -> u32 {
+        let at = (m.base, m.base + m.length);
+        let status = self.unmap_in(va_space, range_base, uuid, at, who);
+        if status != NV_OK {
+            return status;
+        }
+        let map = match self.map_one(&va_space.gpu_va_spaces[uuid], m, who) {
+            Ok(map) => map,
             Err(status) => return status,
         };
-        va_space
-            .ranges
-            .get_mut(&range_base)
-            .expect("the range is held")
-            .maps
-            .entry(uuid)
-            .or_default()
-            .insert(
-                base,
-                Mapping {
-                    end,
-                    h_virtual,
-                    made: mapping,
-                },
-            );
+        let range = va_space.ranges.get_mut(&range_base);
+        let maps = &mut range.expect("the range is held").maps;
+        maps.entry(*uuid).or_default().insert(m.base, map);
         NV_OK
+    }
+
+    /// `uvm_map_external_sparse`: `[base, base + length)`, whole 64 KiB pages
+    /// of one external range, made sparse on a GPU with a GPU VA space here,
+    /// in place of what was mapped there. The GPU reads zeroes and what it
+    /// writes is lost, until memory is mapped over it or it is unmapped. It
+    /// is how CUDA backs a sparse array (`CUDA_ARRAY3D_SPARSE`) where the
+    /// program gave it no memory.
+    ///
+    /// Linux refuses GPUs before Pascal; the RM here drives none.
+    fn map_external_sparse(&self, params: &[u8], who: Who) -> u32 {
+        let base = u64_at(params, 0);
+        let end = match range_end(base, u64_at(params, 8)) {
+            Some(end) if base.is_multiple_of(PAGE_64K) && end.is_multiple_of(PAGE_64K) => end,
+            _ => return NV_ERR_INVALID_ADDRESS,
+        };
+        let uuid = uuid_at(params, GPU_RANGE_GPU);
+        let mut va_space = self.va_space.lock();
+        let Some(range_base) = range_holding(&va_space.ranges, base, end) else {
+            return NV_ERR_INVALID_ADDRESS;
+        };
+        let Some(gpu_va_space) = va_space.gpu_va_spaces.get(&uuid) else {
+            return NV_ERR_INVALID_DEVICE;
+        };
+        if !gpu_can_address(base, end) {
+            return NV_ERR_OUT_OF_RANGE;
+        }
+        let mapping = nvctl::ExternalMapping {
+            h_client: gpu_va_space.h_client,
+            h_device: gpu_va_space.h_device,
+            h_va_space: gpu_va_space.h_va_space,
+            h_memory: nvctl::SPARSE,
+            offset: 0,
+            base,
+            length: end - base,
+            read_only: false,
+            gpu_caching: nvctl::GpuCaching::Default,
+        };
+        let status = self.map_in(&mut va_space, range_base, &uuid, &mapping, who);
+        if status == NV_OK {
+            first_time(
+                &FIRST_SPARSE,
+                "UVM_MAP_EXTERNAL_SPARSE: the first sparse mapping; the GPU reads zeroes there",
+            );
+        }
+        status
     }
 
     /// `uvm_unmap_external_in_range`: what is mapped of `[base, end)` on GPU
@@ -1487,7 +1537,7 @@ impl UvmOpen {
         if let Some(gpu_va_space) = va_space.gpu_va_spaces.get(uuid) {
             self.unmap(gpu_va_space, gone.iter().copied(), who);
             for part in gone.iter().flat_map(|map| kept(&map.made, base, end)) {
-                match self.map_again(gpu_va_space, &part, who) {
+                match self.map_one(gpu_va_space, &part, who) {
                     Ok(map) => {
                         maps.insert(part.base, map);
                     }
@@ -1504,8 +1554,8 @@ impl UvmOpen {
         status
     }
 
-    /// A part of a mapping just freed, mapped as the whole was.
-    fn map_again(
+    /// `part` mapped: a mapping, or what stays of one just freed.
+    fn map_one(
         &self,
         gpu_va_space: &GpuVaSpace,
         part: &nvctl::ExternalMapping,
@@ -2051,32 +2101,19 @@ static NOT_SERVED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 /// `warn!`: a real machine boots at `LOG=error`, which filters `warn!` out,
 /// and this line is what says what the next batch needs.
 ///
-/// Returns the errno: ENOSYS for the one command `uvm_ioctl` routes that is
-/// not served, EINVAL for any other. That includes those uvm_ioctl.h only
-/// has a number for (UVM_RESERVE_VA to UVM_SET_STREAM_STOPPED,
-/// UVM_MEM_MAP), which the module no longer routes.
+/// Returns the errno, EINVAL: every command `uvm_ioctl` routes is served, and
+/// the rest include those uvm_ioctl.h only has a number for (UVM_RESERVE_VA
+/// to UVM_SET_STREAM_STOPPED, UVM_MEM_MAP), which the module no longer
+/// routes.
 fn not_served(cmd: u32) -> LxError {
-    let routed = cmd == cmd::MAP_EXTERNAL_SPARSE;
     if NOT_SERVED.lock().insert(cmd) {
-        if routed {
-            zcore_drivers::klog_warn!(
-                "[nvidia-uvm] {} ({}) is not served yet: ENOSYS",
-                name(cmd),
-                cmd
-            );
-        } else {
-            zcore_drivers::klog_warn!(
-                "[nvidia-uvm] command {} ({}) is not one the module takes: EINVAL",
-                cmd,
-                name(cmd)
-            );
-        }
+        zcore_drivers::klog_warn!(
+            "[nvidia-uvm] command {} ({}) is not one the module takes: EINVAL",
+            cmd,
+            name(cmd)
+        );
     }
-    if routed {
-        LxError::ENOSYS
-    } else {
-        LxError::EINVAL
-    }
+    LxError::EINVAL
 }
 
 /// One log line the first time the RM refuses to map again what stays of a
@@ -2180,6 +2217,7 @@ static FIRST_RM_OWNED: AtomicBool = AtomicBool::new(false);
 static FIRST_GPU_VA_SPACE: AtomicBool = AtomicBool::new(false);
 static FIRST_MAPPING: AtomicBool = AtomicBool::new(false);
 static FIRST_KIND: AtomicBool = AtomicBool::new(false);
+static FIRST_SPARSE: AtomicBool = AtomicBool::new(false);
 static FIRST_CHANNEL: AtomicBool = AtomicBool::new(false);
 static FIRST_POOL: AtomicBool = AtomicBool::new(false);
 static FIRST_POOL_CPU: AtomicBool = AtomicBool::new(false);

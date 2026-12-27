@@ -2023,6 +2023,13 @@ NvU32 eclipse_rm_frontend_uvm_map_failure(EclipseUvmMapFailure *pOut)
     return NV_TRUE;
 }
 
+/*
+ * `length` bytes of `hMemory` from `offset` mapped at `base`; with no memory
+ * (NV01_NULL_OBJECT), a sparse range (UVM_MAP_EXTERNAL_SPARSE): the virtual
+ * allocation alone, which the RM makes sparse as it is made
+ * (gvaspaceAlloc), so a read there is zeroes and a write goes nowhere.
+ * Either way freeing `*phVirtual` undoes it.
+ */
 NV_STATUS eclipse_rm_frontend_uvm_map(
     void     *pOsInfo,
     NvU32     bAdmin,
@@ -2074,6 +2081,10 @@ NV_STATUS eclipse_rm_frontend_uvm_map(
         allocParams.flags |= NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
         allocParams.alignment = RM_PAGE_SIZE;
     }
+    if (hMemory == NV01_NULL_OBJECT)
+    {
+        allocParams.flags |= NVOS32_ALLOC_FLAGS_SPARSE;
+    }
     allocParams.offset = base;
     allocParams.size = length;
     allocParams.hVASpace = hVaSpace;
@@ -2120,7 +2131,7 @@ NV_STATUS eclipse_rm_frontend_uvm_map(
             stage = 3;
         }
 
-        if (status == NV_OK)
+        if ((status == NV_OK) && (hMemory != NV01_NULL_OBJECT))
         {
             mapParams.hDma = hVirtual;
             status = pRmApi->MapWithSecInfo(pRmApi, &mapParams, &secInfo);

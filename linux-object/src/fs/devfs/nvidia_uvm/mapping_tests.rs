@@ -601,6 +601,95 @@ fn a_part_the_rm_will_not_map_again_is_the_answer() {
     assert_eq!(process.map(0x10_0000, 0x4000, 0, &gpu0), NV_OK);
 }
 
+/// A sparse mapping of `[base, base + length)` on GPU `uuid`.
+fn sparse(process: &Process, base: u64, length: u64, uuid: &Uuid) -> u32 {
+    let mut params = [0u8; GPU_RANGE_SIZE];
+    params[..8].copy_from_slice(&base.to_le_bytes());
+    params[8..16].copy_from_slice(&length.to_le_bytes());
+    params[GPU_RANGE_GPU..][..16].copy_from_slice(uuid);
+    process.call(cmd::MAP_EXTERNAL_SPARSE, &mut params)
+}
+
+/// What GPU0 has mapped, by address: (base, length, the memory).
+fn behind(process: &Process) -> Vec<(u64, u64, u32)> {
+    let mut maps: Vec<_> = process
+        .rm
+        .mapped()
+        .iter()
+        .filter(|m| m.h_va_space == VA_SPACE0)
+        .map(|m| (m.base, m.length, m.h_memory))
+        .collect();
+    maps.sort_unstable();
+    maps
+}
+
+/// UVM_MAP_EXTERNAL_SPARSE puts a range with nothing behind it in place of
+/// what was mapped, memory mapped over it takes its part and leaves the rest
+/// sparse, and UVM_UNMAP_EXTERNAL and UVM_FREE undo it like any mapping.
+#[test]
+fn a_sparse_mapping_is_one_with_nothing_behind() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(process.create_external_range(0x10_0000, 0x10_0000), NV_OK);
+    let gpu0 = [(GPU0, READ_WRITE_ATOMIC)];
+    assert_eq!(process.map(0x10_0000, 0x2_0000, 0, &gpu0), NV_OK);
+    let memory = behind(&process)[0].2;
+    assert_ne!(memory, nvctl::SPARSE);
+
+    assert_eq!(sparse(&process, 0x11_0000, 0xf_0000, &GPU0), NV_OK);
+    assert_eq!(
+        behind(&process),
+        vec![
+            (0x10_0000, 0x1_0000, memory),
+            (0x11_0000, 0xf_0000, nvctl::SPARSE),
+        ]
+    );
+    assert_eq!(process.map(0x14_0000, 0x2_0000, 0, &gpu0), NV_OK);
+    assert_eq!(process.unmap(0x18_0000, 0x1_0000, &GPU0), NV_OK);
+    assert_eq!(
+        behind(&process),
+        vec![
+            (0x10_0000, 0x1_0000, memory),
+            (0x11_0000, 0x3_0000, nvctl::SPARSE),
+            (0x14_0000, 0x2_0000, memory),
+            (0x16_0000, 0x2_0000, nvctl::SPARSE),
+            (0x19_0000, 0x7_0000, nvctl::SPARSE),
+        ]
+    );
+    assert_eq!(process.free(0x10_0000, 0x10_0000), NV_OK);
+    assert!(process.rm.mapped().is_empty());
+}
+
+/// What the module refuses, and with what; nothing is mapped or unmapped by
+/// a call refused before the RM is asked, and the RM's refusal is the answer.
+#[test]
+fn a_sparse_mapping_is_refused_as_the_module_does() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(process.create_external_range(0x10_0000, 0x4_0000), NV_OK);
+    // Not whole 64 KiB pages, nothing, and past the end of the addresses.
+    for (base, length) in [
+        (0x10_1000, 0x1_0000),
+        (0x10_0000, 0x1000),
+        (0x10_0000, 0),
+        (0xffff_ffff_ffff_0000, 0x2_0000),
+        // Whole pages, but not in one external range.
+        (0x20_0000, 0x1_0000),
+        (0x13_0000, 0x2_0000),
+    ] {
+        let status = sparse(&process, base, length, &GPU0);
+        assert_eq!(status, NV_ERR_INVALID_ADDRESS, "{:#x}+{:#x}", base, length);
+    }
+    // Registered, with no GPU VA space.
+    let status = sparse(&process, 0x10_0000, 0x1_0000, &GPU1);
+    assert_eq!(status, NV_ERR_INVALID_DEVICE);
+    assert!(process.rm.mapped().is_empty());
+    process.rm.state().refuse.insert(VA_SPACE0, 0x51);
+    assert_eq!(sparse(&process, 0x10_0000, 0x1_0000, &GPU0), 0x51);
+    process.rm.state().refuse.clear();
+    assert_eq!(sparse(&process, 0x10_0000, 0x1_0000, &GPU0), NV_OK);
+}
+
 /// UVM_FREE takes only a whole external range, with every mapping in it on
 /// every GPU; the addresses can be reserved again after.
 #[test]
