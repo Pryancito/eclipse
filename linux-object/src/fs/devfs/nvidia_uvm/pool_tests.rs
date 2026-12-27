@@ -18,7 +18,7 @@ const GPU2: Uuid = [0x30; 16];
 /// UVM_ALLOC_SEMAPHORE_POOL of `length` bytes at `base`, with `count`
 /// entries of `perGpuAttributes`, the first of them `attrs` as (GPU, mapping
 /// type, caching type).
-fn alloc_with(
+pub(super) fn alloc_with(
     process: &Process,
     base: u64,
     length: u64,

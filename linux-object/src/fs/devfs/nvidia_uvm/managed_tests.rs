@@ -22,7 +22,7 @@ fn with_both() -> Process {
 }
 
 /// The CPU's mmap of `[base, base + length)`.
-fn mmap(process: &Process, base: u64, length: u64) -> LxResult<Arc<VmObject>> {
+pub(super) fn mmap(process: &Process, base: u64, length: u64) -> LxResult<Arc<VmObject>> {
     process.uvm.get_vmo(base as usize, length as usize)
 }
 
@@ -445,7 +445,7 @@ fn away(process: &Process) -> Vec<u64> {
     process.uvm.va_space.lock().managed[&WIDE].away_blocks()
 }
 
-fn prefetch(process: &Process, base: u64, length: u64, to: &Uuid) -> u32 {
+pub(super) fn prefetch(process: &Process, base: u64, length: u64, to: &Uuid) -> u32 {
     migrate(process, base, length, to, 0, 0, 0).0
 }
 
@@ -666,6 +666,24 @@ fn what_is_away_ends_with_its_gpu_its_range_and_its_file() {
     drop(process);
     assert!(rm.state().video.is_empty());
     assert_eq!(number_at(&vmo, WIDE_BLOCKS[1]), Ok(0x101));
+}
+
+/// A program that ends with memory in the GPU, whose files are closed with
+/// that memory still mapped, does not have it copied back for nobody.
+#[test]
+fn a_program_that_ends_copies_nothing_back() {
+    let (process, vmo) = wide();
+    let rm = process.rm.clone();
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    let moves = rm.state().moves.len();
+    rm.state().over = true;
+    drop(process);
+    let state = rm.state();
+    assert_eq!(state.moves.len(), moves);
+    assert!(state.video.is_empty() && state.maps.is_empty());
+    drop(state);
+    drop(vmo);
+    assert!(rm.state().user_pages.is_empty());
 }
 
 /// With the moves turned off a prefetch succeeds and moves nothing, and a

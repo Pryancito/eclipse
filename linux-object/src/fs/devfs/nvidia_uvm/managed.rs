@@ -48,7 +48,7 @@ use super::events::{Cause, Gpu, Listeners};
 use super::*;
 use alloc::boxed::Box;
 use core::convert::TryFrom;
-use zircon_object::vm::Watched;
+use zircon_object::vm::{Keeper, Watched};
 
 use crate::fs::devfs::nvidia::PinnedObject;
 
@@ -191,6 +191,11 @@ impl ManagedRange {
     /// the object it maps.
     fn mapped_on_cpu(&self) -> bool {
         Arc::strong_count(&self.cpu) > 1
+    }
+
+    /// Whether some of it is in video memory.
+    pub(super) fn is_away(&self) -> bool {
+        self.blocks.any_away()
     }
 
     /// Before the mapping on the GPU its blocks may be on goes: they come

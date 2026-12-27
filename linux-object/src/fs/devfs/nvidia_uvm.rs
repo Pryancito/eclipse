@@ -740,6 +740,9 @@ trait Rm: Send + Sync {
     ) -> core::result::Result<(u32, u32), u32>;
     /// Whether managed memory may move to video memory now.
     fn may_migrate(&self) -> bool;
+    /// Whether process `pid` is over, or on its way: nobody will read its
+    /// memory again.
+    fn is_over(&self, pid: u32) -> bool;
     /// `nvctl::uvm_video_memory`.
     fn video_memory(
         &self,
@@ -761,6 +764,9 @@ struct KernelRm;
 impl Rm for KernelRm {
     fn may_migrate(&self) -> bool {
         crate::fs::sysfs::uvm_migrate()
+    }
+    fn is_over(&self, pid: u32) -> bool {
+        crate::process::find_process(pid.into()).is_none_or(|process| process.has_exited())
     }
     fn gpus(&self) -> Vec<(Uuid, u32)> {
         nvctl::cards()
@@ -1874,8 +1880,13 @@ impl Drop for UvmOpen {
         }
         for range in va_space.managed.into_values() {
             // A program can go on using what it mapped, as on Linux, where
-            // the mapping keeps the VA space.
-            range.leave_the_gpu();
+            // the mapping keeps the VA space. One that is ending cannot, and
+            // its files go before its mappings do: bringing back gigabytes
+            // that nobody will read held a CPU for seconds.
+            let over = |who: Who| self.rm.is_over(who.pid);
+            if !range.is_away() || !va_space.who.is_some_and(over) {
+                range.leave_the_gpu();
+            }
             self.unmap_managed_everywhere(&va_space.gpu_va_spaces, range, Who::NOBODY);
         }
     }
@@ -2479,6 +2490,8 @@ mod peer_tests;
 mod pool_tests;
 #[cfg(test)]
 mod sked_tests;
+#[cfg(test)]
+mod stress_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
