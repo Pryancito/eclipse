@@ -412,3 +412,257 @@ fn a_prefetch_completes_at_once_and_releases_its_semaphore() {
     );
     assert_eq!(*semaphore, 0x77);
 }
+
+/// A 64 KiB aligned range over three blocks: the end of one, one whole, and
+/// the start of the next.
+const WIDE: u64 = 0x7f00_0010_0000;
+const WIDE_LENGTH: u64 = 0x31_0000;
+const WIDE_BLOCKS: [u64; 3] = [WIDE, 0x7f00_0020_0000, 0x7f00_0040_0000];
+const CPU: Uuid = [0; 16];
+
+/// A [`Process`] with a GPU VA space on GPU 0 only, and [`WIDE`] mapped, each
+/// page holding its number.
+fn wide() -> (Process, Arc<VmObject>) {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    let vmo = mmap(&process, WIDE, WIDE_LENGTH).unwrap();
+    for page in 0..WIDE_LENGTH / PAGE_4K {
+        vmo.write((page * PAGE_4K) as usize, &(page + 1).to_le_bytes())
+            .unwrap();
+    }
+    (process, vmo)
+}
+
+/// What the CPU reads at `addr` of [`WIDE`].
+fn number_at(vmo: &VmObject, addr: u64) -> zircon_object::ZxResult<u64> {
+    let mut bytes = [0u8; 8];
+    vmo.read((addr - WIDE) as usize, &mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn away(process: &Process) -> Vec<u64> {
+    process.uvm.va_space.lock().managed[&WIDE].away_blocks()
+}
+
+fn prefetch(process: &Process, base: u64, length: u64, to: &Uuid) -> u32 {
+    migrate(process, base, length, to, 0, 0, 0).0
+}
+
+/// A prefetch to the GPU moves the blocks it touches and no other, each to
+/// video memory of its own; the CPU's touch of one brings that one back with
+/// what it held, and its video memory is free again. A prefetch to the CPU
+/// brings the rest.
+#[test]
+fn a_prefetch_moves_blocks_and_a_touch_brings_them_back() {
+    let (process, vmo) = wide();
+    assert_eq!(prefetch(&process, WIDE_BLOCKS[1], PAGE_4K, &GPU0), NV_OK);
+    assert_eq!(away(&process), vec![WIDE_BLOCKS[1]]);
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    assert_eq!(away(&process), WIDE_BLOCKS);
+    {
+        let state = process.rm.state();
+        let moves: Vec<(u64, u64, u64)> = state
+            .moves
+            .iter()
+            .map(|m| (m.base, m.length, m.from_offset))
+            .collect();
+        assert_eq!(
+            moves,
+            vec![
+                (WIDE_BLOCKS[1], 0x20_0000, 0x10_0000),
+                (WIDE_BLOCKS[0], 0x10_0000, 0),
+                (WIDE_BLOCKS[2], 0x1_0000, 0x30_0000),
+            ]
+        );
+        assert_eq!(state.video.len(), 3);
+        for (by, h_client, h_device, _) in state.video.values() {
+            assert_eq!((*by, *h_client, *h_device), (process.by(), CLIENT, DEVICE0));
+        }
+    }
+
+    // The last page of the whole block: that block, and no other.
+    let last = WIDE_BLOCKS[2] - PAGE_4K;
+    assert_eq!(number_at(&vmo, last), Ok((last - WIDE) / PAGE_4K + 1));
+    assert_eq!(away(&process), vec![WIDE_BLOCKS[0], WIDE_BLOCKS[2]]);
+    assert_eq!(process.rm.state().video.len(), 2);
+
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &CPU), NV_OK);
+    assert!(away(&process).is_empty());
+    assert!(process.rm.state().video.is_empty());
+    for page in 0..WIDE_LENGTH / PAGE_4K {
+        assert_eq!(number_at(&vmo, WIDE + page * PAGE_4K), Ok(page + 1));
+    }
+}
+
+/// What the GPU writes while a block is away is what the CPU then reads, by
+/// a fault of its mapping too; and what the CPU writes goes out next time.
+#[test]
+fn what_the_gpu_wrote_is_what_comes_back() {
+    let (process, vmo) = wide();
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    {
+        let mut state = process.rm.state();
+        let h_video = state.in_video[&WIDE_BLOCKS[1]];
+        state.video.get_mut(&h_video).unwrap().3[..8].copy_from_slice(&77u64.to_le_bytes());
+    }
+    // `commit_page` is what a fault asks for the page to map.
+    let page = ((WIDE_BLOCKS[1] - WIDE) / PAGE_4K) as usize;
+    let paddr = vmo.commit_page(page, kernel_hal::MMUFlags::WRITE).unwrap();
+    let mut bytes = [0u8; 8];
+    kernel_hal::mem::pmem_read(paddr, &mut bytes);
+    assert_eq!(u64::from_le_bytes(bytes), 77);
+    assert_eq!(away(&process), vec![WIDE_BLOCKS[0], WIDE_BLOCKS[2]]);
+
+    vmo.write((WIDE_BLOCKS[1] - WIDE) as usize, &78u64.to_le_bytes())
+        .unwrap();
+    assert_eq!(prefetch(&process, WIDE_BLOCKS[1], PAGE_4K, &GPU0), NV_OK);
+    let state = process.rm.state();
+    let h_video = state.in_video[&WIDE_BLOCKS[1]];
+    assert_eq!(state.video[&h_video].3[..8], 78u64.to_le_bytes());
+}
+
+/// What two GPUs map stays where both reach it: a prefetch moves nothing,
+/// and a GPU VA space that comes later brings back what had moved.
+#[test]
+fn a_range_of_two_gpus_stays_in_system_memory() {
+    let (process, vmo) = wide();
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    assert_eq!(away(&process).len(), 3);
+    assert_eq!(process.register_gpu_va_space(&GPU1), NV_OK);
+    assert!(away(&process).is_empty());
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU1), NV_OK);
+    assert!(away(&process).is_empty());
+    assert_eq!(process.rm.state().moves.len(), 6);
+    assert_eq!(number_at(&vmo, WIDE), Ok(1));
+    // With one of them gone it moves again.
+    assert_eq!(process.unregister_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(prefetch(&process, WIDE, 1 << 16, &GPU1), NV_OK);
+    assert_eq!(away(&process), vec![WIDE]);
+}
+
+/// A range that is not whole 64 KiB pages stays: the GPU maps it in 4 KiB
+/// ones, which video memory is not made of.
+#[test]
+fn a_range_of_small_pages_stays_in_system_memory() {
+    let process = Process::new();
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    let _vmo = mmap(&process, BASE, LENGTH).unwrap();
+    assert_eq!(prefetch(&process, BASE, LENGTH, &GPU0), NV_OK);
+    assert!(process.rm.state().moves.is_empty());
+    assert!(process.rm.state().video.is_empty());
+}
+
+/// With no video memory left the prefetch succeeds and the range is where
+/// it was, as it is for Linux's when it cannot evict.
+#[test]
+fn a_full_gpu_leaves_the_range_where_it_is() {
+    let (process, vmo) = wide();
+    process.rm.state().refuse_video = Some(NV_ERR_NO_MEMORY);
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    assert!(away(&process).is_empty());
+    assert!(process.rm.state().moves.is_empty());
+    assert_eq!(number_at(&vmo, WIDE), Ok(1));
+    // Room again, and it goes.
+    process.rm.state().refuse_video = None;
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    assert_eq!(away(&process), WIDE_BLOCKS);
+}
+
+/// However a move to video memory fails, the CPU reads what was there, the
+/// video memory is given back unless the copy engine may still write it, and
+/// the range does not try again.
+#[test]
+fn a_move_that_fails_leaves_the_bytes_where_they_were() {
+    for (moved, kept) in [
+        (nvctl::Moved::Not, 0),
+        (nvctl::Moved::Busy, 1),
+        (nvctl::Moved::Lost, 0),
+    ]
+    .iter()
+    .copied()
+    {
+        let (process, vmo) = wide();
+        process.rm.state().move_ends = vec![(moved, 0x65)];
+        assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+        assert!(away(&process).is_empty(), "{:?}", moved);
+        assert_eq!(process.rm.state().video.len(), kept, "{:?}", moved);
+        assert_eq!(number_at(&vmo, WIDE), Ok(1), "{:?}", moved);
+        assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+        assert_eq!(process.rm.state().moves.len(), 1, "{:?}", moved);
+    }
+}
+
+/// A block that cannot be brought back is an error for whoever touched it,
+/// never the bytes it had before it left, and it can be asked for again.
+#[test]
+fn a_block_that_does_not_come_back_is_an_error() {
+    let (process, vmo) = wide();
+    assert_eq!(prefetch(&process, WIDE, PAGE_4K, &GPU0), NV_OK);
+    process.rm.state().move_ends = vec![(nvctl::Moved::Not, 0x65)];
+    assert_eq!(number_at(&vmo, WIDE), Err(zircon_object::ZxError::IO));
+    assert_eq!(away(&process), vec![WIDE]);
+    assert_eq!(number_at(&vmo, WIDE), Ok(1));
+    assert!(away(&process).is_empty());
+}
+
+/// A touch while this CPU copies for the RM is refused, not waited for: the
+/// RM waits for the copy. Memory that is home is no matter.
+#[test]
+fn a_copy_for_the_rm_never_asks_the_rm() {
+    let (process, vmo) = wide();
+    let copying = RmCopy::begin();
+    assert_eq!(number_at(&vmo, WIDE), Ok(1));
+    drop(copying);
+    assert_eq!(prefetch(&process, WIDE, PAGE_4K, &GPU0), NV_OK);
+    let copying = RmCopy::begin();
+    assert_eq!(
+        number_at(&vmo, WIDE),
+        Err(zircon_object::ZxError::BAD_STATE)
+    );
+    drop(copying);
+    assert_eq!(number_at(&vmo, WIDE), Ok(1));
+}
+
+/// Memory somebody pinned, to reach it by its physical address, does not
+/// leave until it is let go.
+#[test]
+fn pinned_memory_does_not_leave() {
+    let (process, vmo) = wide();
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    vmo.pin(0, PAGE_4K as usize).unwrap();
+    assert_eq!(away(&process), WIDE_BLOCKS[1..]);
+    assert_eq!(prefetch(&process, WIDE, PAGE_4K, &GPU0), NV_OK);
+    assert_eq!(away(&process), WIDE_BLOCKS[1..]);
+    vmo.unpin(0, PAGE_4K as usize).unwrap();
+    assert_eq!(prefetch(&process, WIDE, PAGE_4K, &GPU0), NV_OK);
+    assert_eq!(away(&process), WIDE_BLOCKS);
+}
+
+/// A GPU VA space that goes gives back what it had; a range that goes gives
+/// its video memory back without copying what nobody can read; and closing
+/// the file brings home what is still mapped.
+#[test]
+fn what_is_away_ends_with_its_gpu_its_range_and_its_file() {
+    let (process, vmo) = wide();
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    assert_eq!(process.unregister_gpu_va_space(&GPU0), NV_OK);
+    assert!(process.rm.state().video.is_empty());
+    assert_eq!(number_at(&vmo, WIDE_BLOCKS[2]), Ok(0x301));
+
+    assert_eq!(process.register_gpu_va_space(&GPU0), NV_OK);
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    let moves = process.rm.state().moves.len();
+    drop(vmo);
+    let gone = range_call(&process, cmd::ENABLE_READ_DUPLICATION, WIDE, WIDE_LENGTH);
+    assert_eq!(gone, NV_ERR_INVALID_ADDRESS);
+    assert_eq!(process.rm.state().moves.len(), moves);
+    assert!(process.rm.state().video.is_empty());
+    assert!(process.rm.state().user_pages.is_empty());
+
+    let (process, vmo) = wide();
+    let rm = process.rm.clone();
+    assert_eq!(prefetch(&process, WIDE, WIDE_LENGTH, &GPU0), NV_OK);
+    drop(process);
+    assert!(rm.state().video.is_empty());
+    assert_eq!(number_at(&vmo, WIDE_BLOCKS[1]), Ok(0x101));
+}

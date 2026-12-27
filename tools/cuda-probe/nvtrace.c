@@ -13,6 +13,11 @@
 // call is logged twice, on entry ("> ") and on return ("< " with the
 // result), so a call that never returns shows as an entry alone. cuda-probe's
 // steps show as "step ..." lines.
+//
+// With NVTRACE_DATA=1 the parameters of every RM_CONTROL and RM_ALLOC follow
+// the entry and the return, in hexadecimal ("data" lines, up to 4 KiB), and
+// the first 64 bytes of a nvidia-uvm ioctl's: what the driver was asked and
+// what it said, to set beside the same program's on Linux.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -115,6 +120,45 @@ static void mem_attr(unsigned nr, void *arg, const char *when)
         m[2], m[6], (m[6] >> 25) & 3, m[6] >> 29, m[7]);
 }
 
+// `size` bytes at `at` as "data" lines of 64, those all zero left out.
+static void data(const char *when, const void *at, size_t size)
+{
+    const uint32_t *p = at;
+    if (!at)
+        return;
+    if (size > 4096)
+        size = 4096;
+    for (size_t i = 0; i + 4 <= size; i += 64) {
+        char hex[16 * 9 + 1];
+        int n = 0;
+        uint32_t any = 0;
+        for (size_t k = i; k < i + 64 && k + 4 <= size; k += 4) {
+            n += snprintf(hex + n, sizeof hex - n, " %08x", p[k / 4]);
+            any |= p[k / 4];
+        }
+        if (any)
+            say("%s data %#zx:%s", when, i, hex);
+    }
+}
+
+static void all_data(const char *when, unsigned type, unsigned nr, unsigned size, void *arg)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("NVTRACE_DATA") != NULL;
+    if (!on || !arg)
+        return;
+    const uint32_t *p = arg;
+    // NVOS54, NVOS21 and NVOS64 keep the pointer at byte 16. The size is at
+    // 24 in the first two and at 32 in NVOS64.
+    if (type == 'F' && nr == 0x2a)
+        data(when, *(void *const *)(p + 4), p[6]);
+    else if (type == 'F' && nr == 0x2b)
+        data(when, *(void *const *)(p + 4), size >= 48 ? p[8] : p[6]);
+    else if (type == 0 && nr > 1)
+        data(when, arg, 64);
+}
+
 int ioctl(int fd, unsigned long req, ...)
 {
     va_list ap;
@@ -132,10 +176,12 @@ int ioctl(int fd, unsigned long req, ...)
         say("> ioctl fd %d req %#lx", fd, req);
     if (type == 'F')
         mem_attr(nr, arg, ">");
+    all_data(">", type, nr, (req >> 16) & 0x3fff, arg);
     int r = real_ioctl(fd, req, arg);
     int e = errno;
     if (type == 'F')
         mem_attr(nr, arg, "<");
+    all_data("<", type, nr, (req >> 16) & 0x3fff, arg);
     // RM_CONTROL/ALLOC/FREE carry their RM status in the parameters.
     if (type == 'F' && arg && (nr == 0x2a || nr == 0x2b || nr == 0x29)) {
         const uint32_t *p = arg;

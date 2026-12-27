@@ -55,7 +55,7 @@ OS-descriptor `RM_ALLOC_MEMORY`, etc.
 `REGISTER`/`UNREGISTER_GPU`, range groups, GPU VA space, channels, external
 map/unmap/free, semaphore pool (+ CPU mmap), reflected SKED, `VALIDATE_VA_RANGE`,
 peer access, managed memory (`cudaMallocManaged`: pinned system memory every
-GPU maps, never migrated) with its policy and prefetch calls,
+GPU maps, moved to video memory by a prefetch, see below) with its policy calls,
 `PAGEABLE_MEM_ACCESS_ON_GPU`, `POPULATE_PAGEABLE`, `DISCARD`,
 `CLEAN_UP_ZOMBIE_RESOURCES`, `CLEAR_ALL_ACCESS_COUNTERS`, `ALLOC_DEVICE_P2P`
 (answers `NOT_SUPPORTED`, as Linux does for a GPU without device P2P) and the
@@ -63,6 +63,19 @@ GPU maps, never migrated) with its policy and prefetch calls,
 table, flushing events). Unmapping, or mapping over, only part of an external
 mapping keeps the rest, as on Linux; here the RM makes the rest again, so the GPU
 must not be using it at that moment.
+
+**Managed memory in video memory:** `cudaMemPrefetchAsync` (`UVM_MIGRATE`) to a
+GPU moves the 2 MiB blocks it touches to that GPU's video memory. Each comes back
+when the CPU touches it (a fault, or the kernel reading it for a syscall) or with
+a prefetch to the CPU. The RM copies with the copy engine and makes the mapping
+again with that GPU VA space's channels stopped for a moment, as GPU faults are
+not served here. `dmesg | grep UVM_MIGRATE` names the first block moved, or why
+none was. `cuda-managed` (in the image, `tools/cuda-probe/cuda-managed.c`) checks
+it on the real machine. Limits against Linux: only what a prefetch asks for
+moves; only a range a single GPU maps moves (with contexts on two GPUs in one
+process it stays in system memory); the system pages stay reserved and pinned
+meanwhile, so there is no oversubscription, and with no video memory free the
+prefetch succeeds and the memory stays where it was.
 
 **Sleeping waits** (`CU_EVENT_BLOCKING_SYNC`, `CU_CTX_SCHED_BLOCKING_SYNC`):
 libcuda puts a NON_STALL_INTERRUPT after the work and sleeps on an OS event's
@@ -143,9 +156,14 @@ the model's file, what the GPU holds is compared with the file.
 
 **`cuda-sm`** (`tools/cuda-probe/cuda-sm.c`) checks that every processor (SM) of
 each GPU computes the same: integers, floats, tensor cores, shared memory, local
-memory and calls. When a block is wrong it says which SM it ran on. Always the
+memory and calls. When a block is wrong it says which SM it ran on, and a
+step that ends in an error is narrowed down to the SMs that cause it (`cuda-sm 3 calls hold` runs only those steps). Always the
 same SM, without touching memory, points at the card; wrong only in `local` or
 `calls` points at the memory the kernel maps.
+It is in the image (`/usr/bin/cuda-sm`): `eclipse-ollama serve` first runs
+`cuda-sm --healthy`, a few seconds for each GPU, and keeps the ones that compute
+wrong away from ollama (`/tmp/ollama.log` says so; with none left it uses the
+CPU). `CUDA_VISIBLE_DEVICES` or `ECLIPSE_GPU_CHECK=0` skip the check.
 
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) loads the libraries ollama
 installs and asks the GPU for one operation at a time (quantized matrix times N

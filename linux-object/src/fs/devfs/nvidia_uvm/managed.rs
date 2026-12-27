@@ -11,7 +11,8 @@
 //!
 //! This port has no GPU fault handling and no UVM page tables (the RM keeps
 //! those, see the module's own doc), so a managed range lives where every
-//! processor can reach it all the time: in system memory. Its pages are
+//! processor can reach it all the time, in system memory, until a program
+//! asks for it to be in a GPU's. Its pages are
 //! made, zeroed and pinned at the mmap, the CPU maps them as that mmap, and
 //! each GPU with a GPU VA space maps them at the same address, now or when
 //! its GPU VA space comes later, as RM memory of the process's own pages
@@ -24,9 +25,13 @@
 //! The policy calls (`cudaMemAdvise`: preferred location, accessed-by, read
 //! duplication; `cudaStreamAttachMemAsync`: range groups) are checked as
 //! uvm.c checks them and recorded; with the memory already mapped
-//! everywhere there is nothing for them to move. `cudaMemPrefetchAsync`
-//! (UVM_MIGRATE) is checked the same way and completes at once, its
-//! semaphore released before it returns.
+//! everywhere there is nothing for them to move.
+//!
+//! `cudaMemPrefetchAsync` (UVM_MIGRATE) is what moves it. The 2 MiB blocks
+//! it touches go to the GPU's video memory, when that GPU is the only one
+//! that maps the range, and each comes back when the CPU touches it, or
+//! when a prefetch to the CPU says so; see [`super::blocks`]. The move is
+//! over before the call returns, and its semaphore released.
 //!
 //! The range goes when the CPU no longer maps any of it: libcuda frees
 //! managed memory with munmap, which UVM sees as the VMA's close. There is
@@ -34,9 +39,11 @@
 //! nothing maps any more and frees them, with their GPU mappings
 //! ([`UvmOpen::reap_managed`]).
 
+use super::blocks::{Blocks, OnGpu};
 use super::*;
 use alloc::boxed::Box;
 use core::convert::TryFrom;
+use zircon_object::vm::Watched;
 
 use crate::fs::devfs::nvidia::PinnedObject;
 
@@ -91,8 +98,12 @@ const CPU: Uuid = [0; nvctl::GPU_UUID_LEN];
 pub(super) struct ManagedRange {
     /// One past its last byte.
     pub(super) end: u64,
-    /// Its pages, which the CPU maps.
-    memory: Arc<VmObject>,
+    /// What the CPU maps: its pages, wherever their bytes are.
+    cpu: Arc<VmObject>,
+    /// The way to take them from the CPU's page tables.
+    watched: Arc<Watched>,
+    /// Where the bytes are.
+    blocks: Arc<Blocks>,
     /// What keeps them pinned, which every GPU's RM memory of them holds a
     /// clone of.
     pinned: Arc<PinnedObject>,
@@ -118,7 +129,7 @@ pub(super) struct Policy {
 impl ManagedRange {
     /// `[base, end)` of zeroed, pinned system memory. ENOMEM when there is
     /// not that much memory to pin.
-    fn new(base: u64, end: u64) -> LxResult<ManagedRange> {
+    fn new(rm: &Arc<dyn Rm>, base: u64, end: u64) -> LxResult<ManagedRange> {
         let len = usize::try_from(end - base).map_err(|_| LxError::ENOMEM)?;
         let pages = len / PAGE_4K as usize;
         let memory = VmObject::new_paged(pages);
@@ -129,9 +140,13 @@ impl ManagedRange {
             .map(|i| memory.committed_paddr(i).map(|p| p as u64))
             .collect::<Option<Vec<u64>>>()
             .ok_or(LxError::ENOMEM)?;
+        let blocks = Blocks::new(rm.clone(), base, end);
+        let (cpu, watched) = VmObject::new_watched(memory, blocks.clone());
         Ok(ManagedRange {
             end,
-            memory,
+            cpu,
+            watched,
+            blocks,
             pinned,
             phys,
             maps: BTreeMap::new(),
@@ -139,10 +154,44 @@ impl ManagedRange {
         })
     }
 
-    /// Whether the CPU still maps any of it: anything holds its pages but
-    /// the range and its pin.
+    /// Whether the CPU still maps any of it: anything but the range holds
+    /// the object it maps.
     fn mapped_on_cpu(&self) -> bool {
-        Arc::strong_count(&self.memory) > 2
+        Arc::strong_count(&self.cpu) > 1
+    }
+
+    /// Before the mapping on the GPU its blocks may be on goes: they come
+    /// back, if the CPU can still ask for them. What does not come is lost
+    /// with the video memory it is in.
+    pub(super) fn leave_the_gpu(&self) {
+        if self.mapped_on_cpu() && self.blocks.bring_all().is_err() {
+            zcore_drivers::klog_warn!(
+                "[nvidia-uvm] a range of managed memory lost what it had in video memory with its GPU VA space"
+            );
+        }
+        self.blocks.forget();
+    }
+
+    /// Its blocks in `[from, to)` to the video memory of `uuid`, when that is
+    /// the only GPU that maps the range.
+    fn send(&self, gpu: &GpuVaSpace, uuid: &Uuid, from: u64, to: u64, who: Who) {
+        let (Some(&map), 1) = (self.maps.get(uuid), self.maps.len()) else {
+            return;
+        };
+        let gpu = OnGpu {
+            ctl: gpu.ctl.clone(),
+            who,
+            h_client: gpu.h_client,
+            h_device: gpu.h_device,
+            h_va_space: gpu.h_va_space,
+            map,
+        };
+        self.blocks.send(&self.watched, &gpu, from, to);
+    }
+
+    #[cfg(test)]
+    pub(super) fn away_blocks(&self) -> Vec<u64> {
+        self.blocks.away_blocks()
     }
 
     #[cfg(test)]
@@ -178,7 +227,7 @@ impl VaSpace {
     /// in them.
     pub(super) fn managed_memory_at(&self, addr: u64) -> Option<(Arc<VmObject>, usize)> {
         let (&base, range) = self.managed.range(..=addr).next_back()?;
-        (range.end > addr).then(|| (range.memory.clone(), (addr - base) as usize))
+        (range.end > addr).then(|| (range.cpu.clone(), (addr - base) as usize))
     }
 
     /// `uvm_api_range_invalid` and then every byte managed: the check of
@@ -229,7 +278,7 @@ impl UvmOpen {
         if range_end(base, end - base).is_none() || !gpu_can_address(base, end) {
             return Err(LxError::EINVAL);
         }
-        let mut range = ManagedRange::new(base, end)?;
+        let mut range = ManagedRange::new(&self.rm, base, end)?;
         let who = va_space.who.unwrap_or(Who::NOBODY);
         for (uuid, gpu_va_space) in &va_space.gpu_va_spaces {
             if let Err(status) = self.map_managed(gpu_va_space, uuid, base, &mut range, who) {
@@ -238,11 +287,11 @@ impl UvmOpen {
                 return Err(LxError::ENOMEM);
             }
         }
-        let memory = range.memory.clone();
+        let memory = range.cpu.clone();
         va_space.managed.insert(base, range);
         first_time(
             &FIRST_MANAGED,
-            "mmap: the first range of managed memory (cudaMallocManaged); its pages are system memory, pinned, mapped on the CPU and on every GPU at the same address",
+            "mmap: the first range of managed memory (cudaMallocManaged); its pages are system memory, pinned, mapped on the CPU and on every GPU at the same address, until a prefetch",
         );
         Ok(memory)
     }
@@ -261,6 +310,8 @@ impl UvmOpen {
         let Some((_open, by)) = gpu_va_space.ctl.caller(who) else {
             return Err(nvctl::NV_ERR_INVALID_CLIENT);
         };
+        // This GPU reaches system memory only.
+        range.blocks.bring_all().map_err(|_| NV_ERR_INVALID_STATE)?;
         let pages = nvctl::UserPages {
             va: base as usize,
             phys: range.phys.clone(),
@@ -325,6 +376,7 @@ impl UvmOpen {
     ) {
         for range in va_space.managed.values_mut() {
             if let Some(map) = range.maps.remove(uuid) {
+                range.leave_the_gpu();
                 self.unmap_memory(gpu, map, who);
             }
         }
@@ -338,6 +390,7 @@ impl UvmOpen {
         range: ManagedRange,
         who: Who,
     ) {
+        range.blocks.forget();
         for (uuid, map) in range.maps {
             if let Some(gpu_va_space) = gpu_va_spaces.get(&uuid) {
                 self.unmap_memory(gpu_va_space, map, who);
@@ -418,8 +471,8 @@ impl UvmOpen {
     }
 
     /// `uvm_api_prevent_migration_range_groups` and its ALLOW twin: each
-    /// group named must be one here. Nothing ever migrates, so preventing
-    /// it changes nothing else.
+    /// group named must be one here. Nothing migrates but by a
+    /// prefetch, which this does not stop: there is no thrashing to prevent.
     pub(super) fn migration_range_groups(&self, params: &[u8]) -> u32 {
         let count = u64_at(params, MIGRATION_GROUPS_COUNT);
         if count == 0 || count > MAX_RANGE_GROUPS_PER_CALL {
@@ -448,8 +501,8 @@ impl UvmOpen {
     }
 
     /// `uvm_api_enable_system_wide_atomics` and its DISABLE twin: a GPU
-    /// registered here. The memory is system memory, which the GPU's
-    /// atomics reach across PCIe as they are, so there is nothing to turn on.
+    /// registered here. The GPU's atomics reach system memory across PCIe as
+    /// they are, and its own memory of course, so there is nothing to turn on.
     pub(super) fn system_wide_atomics(&self, uuid: &Uuid) -> u32 {
         if self.va_space.lock().gpus.contains(uuid) {
             NV_OK
@@ -459,12 +512,19 @@ impl UvmOpen {
     }
 
     /// `uvm_api_migrate` (`cudaMemPrefetchAsync`): managed memory only, to
-    /// the CPU or a GPU with a GPU VA space here. It is where every
-    /// processor reaches it already, so the migration is done when it is
-    /// asked for: an asynchronous one releases its semaphore (writes the
-    /// payload at `semaphoreAddress`, which the caller maps) before it
-    /// returns, and a synchronous one must not name a semaphore.
-    pub(super) fn migrate(&self, params: &mut [u8], write_u32: &dyn Fn(u64, u32) -> bool) -> u32 {
+    /// the CPU or a GPU with a GPU VA space here. The blocks `[base, base +
+    /// length)` touches are moved before it returns ([`Blocks`]), those that
+    /// can be: a range every processor reaches where it is stays there. So
+    /// the migration is done when it is asked for: an asynchronous one
+    /// releases its semaphore (writes the payload at `semaphoreAddress`,
+    /// which the caller maps) before it returns, and a synchronous one must
+    /// not name a semaphore.
+    pub(super) fn migrate(
+        &self,
+        params: &mut [u8],
+        who: Who,
+        write_u32: &dyn Fn(u64, u32) -> bool,
+    ) -> u32 {
         let flags = u32_at(params, MIGRATE_FLAGS);
         let semaphore = u64_at(params, MIGRATE_SEMAPHORE);
         if flags & !MIGRATE_FLAGS_ALL != 0 {
@@ -474,13 +534,27 @@ impl UvmOpen {
             return NV_ERR_INVALID_ARGUMENT;
         }
         let destination = uuid_at(params, MIGRATE_DESTINATION);
+        let (base, length) = (u64_at(params, 0), u64_at(params, 8));
         {
             let va_space = self.va_space.lock();
             if destination != CPU && !va_space.gpu_va_spaces.contains_key(&destination) {
                 return NV_ERR_INVALID_DEVICE;
             }
-            if let Err(status) = va_space.managed_in(u64_at(params, 0), u64_at(params, 8)) {
-                return status;
+            let ranges = match va_space.managed_in(base, length) {
+                Ok(ranges) => ranges,
+                Err(status) => return status,
+            };
+            for first in ranges {
+                let range = &va_space.managed[&first];
+                let (from, to) = (base.max(first), (base + length).min(range.end));
+                match va_space.gpu_va_spaces.get(&destination) {
+                    Some(gpu) => range.send(gpu, &destination, from, to, who),
+                    // The CPU. What does not come stays where it is, and the
+                    // CPU's touch says so.
+                    None => {
+                        let _ = range.blocks.bring(from, to);
+                    }
+                }
             }
         }
         params[MIGRATE_USER_START..MIGRATE_USER_START + 8].copy_from_slice(&0u64.to_le_bytes());
@@ -488,15 +562,9 @@ impl UvmOpen {
         if semaphore != 0 && !write_u32(semaphore, u32_at(params, MIGRATE_PAYLOAD)) {
             return NV_ERR_INVALID_ADDRESS;
         }
-        first_time(
-            &FIRST_MIGRATE,
-            "UVM_MIGRATE: the first prefetch of managed memory; it stays in system memory, where every processor reaches it",
-        );
         NV_OK
     }
 }
-
-static FIRST_MIGRATE: AtomicBool = AtomicBool::new(false);
 
 /// One log line for each managed range a GPU refused to map: the mmap then
 /// fails with ENOMEM, and `cudaMallocManaged` with it.

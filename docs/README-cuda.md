@@ -68,13 +68,29 @@ space mapean en la misma dirección (memoria del RM con OS descriptor, como
 `cuMemHostRegister`), también en las GPU que registran su VA space después.
 La GPU las lee por PCIe (snooped), sin copias ni faults. `cudaMemAdvise`
 (preferred location, accessed-by, read duplication), range groups y
-system-wide atomics se validan como en uvm.c y se guardan; `cudaMemPrefetchAsync`
-(`UVM_MIGRATE`) se completa al momento y libera su semáforo. El rango se libera
+system-wide atomics se validan como en uvm.c y se guardan. El rango se libera
 cuando la CPU lo desmapea (en la siguiente llamada a la UVM).
 
-Límites frente a Linux: la memoria nunca migra a VRAM (velocidad de PCIe desde
-la GPU), se reserva y fija entera en el mmap (no bajo demanda) y no hay
-oversubscription.
+`cudaMemPrefetchAsync` (`UVM_MIGRATE`) hacia una GPU mueve a su VRAM los bloques
+de 2 MiB que toca. Cada uno vuelve a la memoria del sistema cuando la CPU lo
+toca (un fault, o el kernel al leerlo en una syscall) o con un prefetch a la
+CPU. El RM copia con el copy engine y rehace el mapeo con los canales de ese GPU
+VA space parados un momento, porque aquí no se atienden los faults de la GPU.
+`dmesg | grep UVM_MIGRATE` dice el primer bloque que se movió, o por qué no.
+`cuda-managed` (en la imagen, `tools/cuda-probe/cuda-managed.c`) lo prueba en la
+máquina real: velocidad por PCIe y en VRAM, contenido a la ida y a la vuelta, y
+kernels trabajando mientras los bloques se mueven.
+
+Límites frente a Linux:
+
+- Solo se mueve lo que un prefetch pide; un kernel que lee memoria managed sin
+  prefetch la lee por PCIe.
+- Solo se mueve un rango que mapea una única GPU. Con dos GPU con contexto en
+  el mismo proceso se queda en la memoria del sistema (`CUDA_VISIBLE_DEVICES`
+  con una sola lo evita).
+- Se reserva y fija entera en el mmap (no bajo demanda) y esas páginas siguen
+  reservadas mientras los datos están en VRAM: no hay oversubscription. Sin VRAM
+  libre, el prefetch acaba bien y la memoria se queda donde estaba.
 
 **P2P entre GPUs:** `cuDeviceCanAccessPeer` es la respuesta del RM
 (`p2pGetCapsStatus`), y la primera vez que dos GPUs se registran en la UVM el
@@ -145,8 +161,13 @@ con un tercer argumento, el fichero del modelo, compara la GPU con el fichero.
 **`cuda-sm`** (`tools/cuda-probe/cuda-sm.c`) comprueba que todos los
 procesadores (SM) de cada GPU calculan lo mismo: enteros, coma flotante, tensor
 cores, memoria compartida, memoria local y llamadas. Si un bloque sale mal, dice
-en qué SM se ejecutó. Mal siempre en el mismo SM y sin tocar memoria apunta a
+en qué SM se ejecutó, y si un paso acaba en error busca en
+qué SM ocurre (`cuda-sm 3 calls hold` pasa solo esos pasos). Mal siempre en el mismo SM y sin tocar memoria apunta a
 la tarjeta; mal solo en `local` o `calls`, a la memoria que mapea el kernel.
+Va en la imagen (`/usr/bin/cuda-sm`): `eclipse-ollama serve` pasa antes
+`cuda-sm --healthy`, unos segundos por GPU, y no le da a ollama las que calculan
+mal (lo dice en `/tmp/ollama.log`; sin ninguna buena, usa la CPU).
+`CUDA_VISIBLE_DEVICES` o `ECLIPSE_GPU_CHECK=0` se saltan la prueba.
 
 **`ggml-ops`** (`tools/cuda-probe/ggml-ops.c`) carga las bibliotecas que instala
 ollama y le pide a la GPU una operación cada vez (matriz cuantizada por N

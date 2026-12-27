@@ -62,6 +62,17 @@ pub(super) struct FakeState {
     /// A managed range's pages made RM memory and not freed, by the handle
     /// of their memory: (by, hClient, hDevice, the pages).
     pub user_pages: BTreeMap<u32, (By, u32, u32, nvctl::UserPages)>,
+    /// The video memory made for blocks of managed memory and not freed, by
+    /// handle: whose, and what is in it.
+    pub video: BTreeMap<u32, (By, u32, u32, Vec<u8>)>,
+    /// The status video memory is refused with, when it is.
+    pub refuse_video: Option<u32>,
+    /// The blocks a GPU maps in video memory, by first byte.
+    pub in_video: BTreeMap<u64, u32>,
+    /// Every move asked for.
+    pub moves: Vec<nvctl::BlockMove>,
+    /// How the next moves end, in order; one not here is done.
+    pub move_ends: Vec<(nvctl::Moved, u32)>,
     /// What the RM says of peer access between two instances, lower first;
     /// a pair not here has none (NOT_SUPPORTED both ways).
     pub p2p: BTreeMap<(u32, u32), core::result::Result<nvctl::P2pCaps, u32>>,
@@ -185,6 +196,89 @@ impl Rm for FakeRm {
         Ok((h_memory, h_virtual))
     }
 
+    fn video_memory(
+        &self,
+        by: &nvctl::Caller,
+        h_client: u32,
+        h_device: u32,
+        length: u64,
+    ) -> RmResult {
+        let mut state = self.state();
+        if let Some(status) = state.refuse_video {
+            return Err(status);
+        }
+        state.last_memory += 1;
+        let h_memory = 0xbee0_0000 + state.last_memory;
+        let bytes = vec![0xDDu8; length as usize];
+        let made = (By::of(by), h_client, h_device, bytes);
+        state.video.insert(h_memory, made);
+        Ok(h_memory)
+    }
+
+    /// The bytes really move: what is left behind is spoiled, so nobody can
+    /// take it for them.
+    fn move_block(&self, by: &nvctl::Caller, m: &nvctl::BlockMove) -> (nvctl::Moved, u32) {
+        use kernel_hal::mem::{pmem_read, pmem_write};
+        let mut state = self.state();
+        state.moves.push(*m);
+        let (whose, mapping) = state.maps[&m.h_virtual];
+        assert_eq!(whose, By::of(by));
+        assert_eq!(
+            (mapping.base, mapping.h_client),
+            (m.virtual_base, m.h_client)
+        );
+        assert_eq!(
+            (mapping.h_device, mapping.h_va_space),
+            (m.h_device, m.h_va_space)
+        );
+        assert!(m.base >= mapping.base);
+        assert!(m.base + m.length <= mapping.base + mapping.length);
+        assert_eq!(m.base % 0x1_0000, 0);
+        assert_eq!(m.length % 0x1_0000, 0);
+        let mapped = state.in_video.get(&m.base).copied();
+        assert_eq!(
+            m.h_from,
+            mapped.unwrap_or(mapping.h_memory),
+            "what is mapped"
+        );
+        let (moved, status) = if state.move_ends.is_empty() {
+            (nvctl::Moved::Done, 0)
+        } else {
+            state.move_ends.remove(0)
+        };
+        if matches!(moved, nvctl::Moved::Not | nvctl::Moved::Busy) {
+            return (moved, status);
+        }
+        let system = if mapped.is_some() { m.h_to } else { m.h_from };
+        let offset = if mapped.is_some() {
+            m.to_offset
+        } else {
+            m.from_offset
+        };
+        let first = (offset / PAGE_4K) as usize;
+        let count = (m.length / PAGE_4K) as usize;
+        let phys = state.user_pages[&system].3.phys[first..first + count].to_vec();
+        let h_video = if mapped.is_some() { m.h_from } else { m.h_to };
+        let video = &mut state.video.get_mut(&h_video).expect("video memory").3;
+        assert_eq!(video.len() as u64, m.length);
+        for (page, bytes) in phys.iter().zip(video.chunks_mut(PAGE_4K as usize)) {
+            if mapped.is_some() {
+                pmem_write(*page as usize, bytes);
+            } else {
+                pmem_read(*page as usize, bytes);
+                if moved == nvctl::Moved::Done {
+                    pmem_write(*page as usize, &[0xEE; PAGE_4K as usize]);
+                }
+            }
+        }
+        if mapped.is_some() {
+            state.in_video.remove(&m.base);
+        } else if moved == nvctl::Moved::Done {
+            state.in_video.insert(m.base, h_video);
+        }
+        (moved, status)
+    }
+
     fn p2p_caps(&self, a: u32, b: u32) -> core::result::Result<nvctl::P2pCaps, u32> {
         let mut state = self.state();
         state.p2p_asked.push((a, b));
@@ -203,6 +297,8 @@ impl Rm for FakeRm {
         state.skeds.remove(&h_object);
         let hold = state.lent.remove(&h_object);
         let pages = state.user_pages.remove(&h_object);
+        state.video.remove(&h_object);
+        state.in_video.retain(|_, &mut h_video| h_video != h_object);
         state.frees.push((By::of(by), h_client, h_object));
         drop(state);
         drop(hold);

@@ -14,8 +14,9 @@
 //!   more, which every call on a VA space does first
 //!   ([`UvmOpen::reap_managed`]).
 //! - UVM_DISCARD says the contents of managed memory are no longer wanted,
-//!   so that UVM need not copy them when it moves the pages. Nothing moves
-//!   here, and leaving them as they are is one of the results it allows.
+//!   so that UVM need not copy them when it moves the pages. Here a block
+//!   that moves is copied all the same: leaving the contents as they are is
+//!   one of the results it allows.
 //! - UVM_ALLOC_DEVICE_P2P is NV_ERR_NOT_SUPPORTED, the module's answer for a
 //!   GPU whose memory it could not make `struct page`s of
 //!   (`device_p2p_initialised`).

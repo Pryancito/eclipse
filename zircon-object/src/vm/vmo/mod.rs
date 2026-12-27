@@ -20,6 +20,9 @@ pub use paged::{
 };
 mod physical;
 mod slice;
+mod watched;
+
+pub use watched::{Keeper, Watched};
 
 kcounter!(VMO_PAGE_ALLOC, "vmo.page_alloc");
 kcounter!(VMO_PAGE_DEALLOC, "vmo.page_dealloc");
@@ -741,6 +744,28 @@ impl VmObject {
         });
         self.add_child(&child);
         Ok(child)
+    }
+
+    /// `pages` as memory whose bytes `keeper` may have somewhere else
+    /// ([`Watched`]): the object to map, and the way to take its pages from
+    /// the page tables before the bytes leave.
+    pub fn new_watched(pages: Arc<VmObject>, keeper: Arc<dyn Keeper>) -> (Arc<Self>, Arc<Watched>) {
+        let len = pages.len();
+        let watched = Watched::new(pages, keeper);
+        let object = Arc::new(VmObject {
+            base: KObjectBase::with_signal(Signal::VMO_ZERO_CHILDREN),
+            resizable: false,
+            unbounded: false,
+            _counter: CountHelper::new(),
+            kind: account_new(VmoKind::Child, len),
+            accounted_bytes: len,
+            share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
+            file_offset: core::sync::atomic::AtomicUsize::new(0),
+            trait_: watched.clone(),
+            inner: Mutex::new(VmObjectInner::default()),
+        });
+        (object, watched)
     }
 
     /// Create a child slice as an VMO

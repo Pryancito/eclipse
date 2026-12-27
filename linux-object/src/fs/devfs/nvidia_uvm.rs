@@ -51,9 +51,10 @@
 //! - An mmap of any other range of the VA space is managed memory
 //!   (`cudaMallocManaged`): pinned system memory that the CPU and every GPU
 //!   with a GPU VA space map at the same address, until the CPU unmaps it.
-//!   The `cudaMemAdvise` calls, range groups and UVM_MIGRATE
-//!   (`cudaMemPrefetchAsync`) are checked and recorded, and a prefetch is
-//!   done at once; see the `managed` module.
+//!   The `cudaMemAdvise` calls and range groups are checked and recorded.
+//!   UVM_MIGRATE (`cudaMemPrefetchAsync`) moves the memory to a GPU's video
+//!   memory, and the CPU's next touch brings it back; see the `managed` and
+//!   `blocks` modules.
 //! - UVM_ENABLE_PEER_ACCESS gives two registered GPUs peer access when the
 //!   RM's P2P caps say they have it over PCIe, and UVM_DISABLE_PEER_ACCESS
 //!   takes it back; the caps of each GPU pair are logged the first time
@@ -169,9 +170,11 @@ pub mod cmd {
     pub const DISCARD: u32 = 80;
 }
 
+mod blocks;
 mod managed;
 mod peer;
 mod tools;
+pub use blocks::RmCopy;
 use managed::ManagedRange;
 
 /// `UVM_INITIALIZE_PARAMS`: `NvU64 flags`, `NV_STATUS rmStatus`.
@@ -284,6 +287,7 @@ const NV_ERR_INVALID_ADDRESS: u32 = 0x1E;
 const NV_ERR_INVALID_ARGUMENT: u32 = 0x1F;
 const NV_ERR_INVALID_CHANNEL: u32 = 0x21;
 const NV_ERR_INVALID_DEVICE: u32 = 0x26;
+const NV_ERR_INVALID_STATE: u32 = 0x40;
 const NV_ERR_NO_MEMORY: u32 = 0x51;
 const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
 const NV_ERR_OBJECT_NOT_FOUND: u32 = 0x57;
@@ -729,6 +733,16 @@ trait Rm: Send + Sync {
         by: &nvctl::Caller,
         r: &nvctl::SkedRange,
     ) -> core::result::Result<(u32, u32), u32>;
+    /// `nvctl::uvm_video_memory`.
+    fn video_memory(
+        &self,
+        by: &nvctl::Caller,
+        h_client: u32,
+        h_device: u32,
+        length: u64,
+    ) -> RmResult;
+    /// `nvctl::uvm_move_block`.
+    fn move_block(&self, by: &nvctl::Caller, m: &nvctl::BlockMove) -> (nvctl::Moved, u32);
     /// `nvctl::uvm_free`.
     fn free(&self, by: &nvctl::Caller, h_client: u32, h_object: u32);
     /// `nvctl::uvm_p2p_caps` between two RM GPU instances.
@@ -792,6 +806,20 @@ impl Rm for KernelRm {
         r: &nvctl::SkedRange,
     ) -> core::result::Result<(u32, u32), u32> {
         nvctl::uvm_sked_reflected(by, r)
+    }
+
+    fn video_memory(
+        &self,
+        by: &nvctl::Caller,
+        h_client: u32,
+        h_device: u32,
+        length: u64,
+    ) -> RmResult {
+        nvctl::uvm_video_memory(by, h_client, h_device, length)
+    }
+
+    fn move_block(&self, by: &nvctl::Caller, m: &nvctl::BlockMove) -> (nvctl::Moved, u32) {
+        nvctl::uvm_move_block(by, m)
     }
 
     fn free(&self, by: &nvctl::Caller, h_client: u32, h_object: u32) {
@@ -924,7 +952,7 @@ impl UvmOpen {
             cmd::ENABLE_SYSTEM_WIDE_ATOMICS | cmd::DISABLE_SYSTEM_WIDE_ATOMICS => {
                 self.system_wide_atomics(&uuid_at(params, 0))
             }
-            cmd::MIGRATE => self.migrate(params, &|at, value| {
+            cmd::MIGRATE => self.migrate(params, Who::of(caller), &|at, value| {
                 UserOutPtr::<u32>::from(at as usize).write(value).is_ok()
             }),
             cmd::REGISTER_CHANNEL => self.register_channel(params),
@@ -1762,6 +1790,9 @@ impl Drop for UvmOpen {
             self.unmap_sked(&va_space.gpu_va_spaces, sked, Who::NOBODY);
         }
         for range in va_space.managed.into_values() {
+            // A program can go on using what it mapped, as on Linux, where
+            // the mapping keeps the VA space.
+            range.leave_the_gpu();
             self.unmap_managed_everywhere(&va_space.gpu_va_spaces, range, Who::NOBODY);
         }
     }
