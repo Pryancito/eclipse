@@ -358,3 +358,6 @@ pub(in crate::display) fn lines() -> alloc::string::String {
     }
     s
 }
+
+#[cfg(test)]
+mod tests;

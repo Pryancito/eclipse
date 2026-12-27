@@ -547,6 +547,17 @@ pub(crate) fn bringup_still_coming(expected: bool, done: bool) -> bool {
     expected && !done
 }
 
+/// Put the console bring-up latches back as a boot that has not run it yet
+/// has them: not done, no client parked. Under [`test_globals::lock`], like
+/// [`set_console_bringup_expected`]: the latches are boot-wide, and a test
+/// that drives them owns them only while it holds the lock.
+#[cfg(test)]
+pub(crate) fn reset_console_bringup_for_test() {
+    test_globals::assert_held("drm::CONSOLE_BRINGUP_DONE");
+    CONSOLE_BRINGUP_DONE.store(false, Ordering::Relaxed);
+    COLD_CLIENT_WAITING.store(false, Ordering::Relaxed);
+}
+
 /// Pause/resume software+CE scanout. Used by deferred console-GPU GSP bring-up
 /// so labwc's frame loop does not write BAR1 during SEC2 STARTCPU.
 ///

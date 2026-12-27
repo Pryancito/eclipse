@@ -1375,3 +1375,66 @@ fn a_wait_on_an_os_event_runs_the_nonstall_poll_until_it_ends() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
+
+#[test]
+fn a_caller_name_is_cut_to_task_comm_len_and_always_nul_terminated() {
+    let short = caller_name("nvidia-smi");
+    assert_eq!(&short[..10], b"nvidia-smi");
+    assert!(short[10..].iter().all(|b| *b == 0));
+
+    // Linux keeps 15 bytes of `comm` and the NUL: the RM's `%s` must find it.
+    let long = caller_name("a-process-name-far-longer-than-comm");
+    assert_eq!(long.len(), CALLER_NAME_LEN);
+    assert_eq!(&long[..CALLER_NAME_LEN - 1], b"a-process-name-");
+    assert_eq!(long[CALLER_NAME_LEN - 1], 0);
+
+    assert_eq!(caller_name(""), [0u8; CALLER_NAME_LEN]);
+}
+
+#[test]
+fn an_escape_is_einval_for_any_rm_status_but_ok() {
+    // `nvidia_ioctl`: the RM's status goes back in the payload, and the
+    // syscall itself fails only as EINVAL. 0xf3 is no escape of nv-ioctl.h,
+    // so marking it here leaves every other test's escape alone.
+    const NR: u32 = 0xf3;
+    assert_eq!(escape_result(NR, NV_OK), Ok(()));
+    assert_eq!(
+        escape_result(NR, NV_ERR_INVALID_ARGUMENT),
+        Err(LxError::EINVAL)
+    );
+    assert_eq!(escape_result(NR, 0xffff_ffff), Err(LxError::EINVAL));
+    assert!(!logged_not_served(NR), "a refusal is not a missing escape");
+    // NOT_SUPPORTED is: noted once, by its number.
+    assert_eq!(
+        escape_result(NR, NV_ERR_NOT_SUPPORTED),
+        Err(LxError::EINVAL)
+    );
+    assert!(logged_not_served(NR));
+}
+
+#[test]
+fn system_memory_of_a_served_rm_maps_only_write_back_and_only_while_pinned() {
+    assert_eq!(
+        served_system(None, CachePolicy::Cached).err(),
+        Some(LxError::EINVAL),
+        "memory the process no longer has pinned"
+    );
+    let vmo = VmObject::new_paged(1);
+    let back = served_system(Some(vmo.clone()), CachePolicy::Cached).expect("write-back maps");
+    assert!(
+        Arc::ptr_eq(&back, &vmo),
+        "the process's own memory, not a copy"
+    );
+    for policy in [
+        CachePolicy::Uncached,
+        CachePolicy::UncachedDevice,
+        CachePolicy::WriteCombining,
+    ] {
+        assert_eq!(
+            served_system(Some(vmo.clone()), policy).err(),
+            Some(LxError::ENXIO),
+            "{:?}",
+            policy
+        );
+    }
+}
