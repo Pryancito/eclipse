@@ -334,6 +334,7 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
         foco_app,
         de_nuevo,
         sobre,
+        imagenes,
     } = pet
     else {
         return Respuesta::Error {
@@ -341,8 +342,38 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
         };
     };
     let palabra = palabra.trim();
+    // Las imagenes llegan por su ruta y las lee el servidor, que es quien
+    // habla con el modelo. Una que no se puede leer para la peticion entera:
+    // componer sin ella daria una escena de la palabra sola, que se parece lo
+    // bastante a una buena como para que nadie note que la imagen se perdio.
+    let mut miradas = Vec::new();
+    if imagenes.len() > protocolo::MAX_IMAGENES {
+        return Respuesta::Error {
+            error: format!(
+                "{} pictures is more than the {} a request may carry",
+                imagenes.len(),
+                protocolo::MAX_IMAGENES
+            ),
+        };
+    }
+    for ruta in imagenes {
+        match helios::imagen::lee(std::path::Path::new(ruta)) {
+            Ok(m) => miradas.push(m),
+            Err(e) => return Respuesta::Error { error: e },
+        }
+    }
+    for m in &miradas {
+        if let Some((w, h)) = m.reescalada {
+            eprintln!("heliosd: «{palabra}»: a picture was taken down to {w}x{h}");
+        }
+    }
+    // La clave de la cache lleva lo que se MIRO, no la ruta: la misma captura
+    // guardada en dos sitios es la misma peticion, y dos capturas distintas en
+    // la misma ruta no lo son.
+    let clave = cache::con_imagenes(palabra, &helios::imagen::huella(&miradas));
+    let clave = clave.as_str();
     if !de_nuevo {
-        if let Some(es) = cache::leer(palabra, &st.cfg.modelo) {
+        if let Some(es) = cache::leer(clave, &st.cfg.modelo) {
             // A scene in the cache is still checked before it is served: the
             // bounds may have tightened since it was written, and a scene the
             // painter would refuse must not be handed to a client.
@@ -355,26 +386,26 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
                     }
                 }
                 Err(_) => {
-                    cache::olvidar(palabra);
+                    cache::olvidar(clave);
                 }
             }
         }
     }
     let mut correccion: Option<String> = None;
     for intento in 0..INTENTOS {
-        match ollama::generar(
-            &st.cfg,
-            palabra,
-            foco_titulo,
-            foco_app,
-            sobre,
-            correccion.as_deref(),
-            &mut |a| {
-                // On a retry the percentage starts over, which is the truth:
-                // the model is composing the scene again from the top.
-                avisa(a)
-            },
-        ) {
+        let enc = ollama::Encargo {
+            palabra: palabra.to_string(),
+            foco_titulo: foco_titulo.clone(),
+            foco_app: foco_app.clone(),
+            sobre: sobre.clone(),
+            miradas: miradas.clone(),
+            correccion: correccion.clone(),
+        };
+        match ollama::generar(&st.cfg, &enc, &mut |a| {
+            // On a retry the percentage starts over, which is the truth:
+            // the model is composing the scene again from the top.
+            avisa(a)
+        }) {
             Ok(g) => {
                 st.modelo_listo.store(true, Ordering::Relaxed);
                 // The whole answer, in the log, every time. A photograph of
@@ -392,7 +423,7 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
                 // What is cached is what the MODEL wrote, not what was
                 // salvaged from it: a later Helios that draws more shapes
                 // should see the original, and the salvaging is deterministic.
-                cache::guardar(palabra, &st.cfg.modelo, &g.json);
+                cache::guardar(clave, &st.cfg.modelo, &g.json);
                 return Respuesta::Escena {
                     escena: g.json,
                     de_cache: false,
@@ -441,6 +472,7 @@ mod tests {
     #[test]
     fn an_empty_or_enormous_word_never_reaches_the_model() {
         let vacia = Peticion::Escena {
+            imagenes: Vec::new(),
             palabra: "   ".into(),
             foco_titulo: String::new(),
             foco_app: String::new(),
@@ -461,6 +493,7 @@ mod tests {
     fn the_worker_refuses_a_request_that_does_not_belong_on_the_queue() {
         let st = Estado {
             cfg: Config {
+                ve: Some(false),
                 servidor: "127.0.0.1:1".into(),
                 modelo: "m".into(),
                 espera: std::time::Duration::from_secs(1),
@@ -472,6 +505,73 @@ mod tests {
         };
         match servir(&st, &Peticion::Estado, &mut |_| {}) {
             Respuesta::Error { error } => assert!(error.contains("does not belong")),
+            otra => panic!("served {otra:?}"),
+        }
+    }
+
+    /// Un `Estado` sin nada conectado, para preguntarle a `servir` que haria.
+    fn estado_de_prueba() -> Estado {
+        Estado {
+            cfg: Config {
+                ve: Some(true),
+                servidor: "127.0.0.1:1".into(),
+                modelo: "m".into(),
+                espera: std::time::Duration::from_millis(100),
+                ctx: helios::ollama::CTX,
+                razona: Some(false),
+            },
+            cola: AtomicU32::new(0),
+            modelo_listo: AtomicBool::new(false),
+        }
+    }
+
+    fn con_imagenes(imagenes: Vec<String>) -> Peticion {
+        Peticion::Escena {
+            palabra: "esto".into(),
+            foco_titulo: String::new(),
+            foco_app: String::new(),
+            de_nuevo: true,
+            sobre: String::new(),
+            imagenes,
+        }
+    }
+
+    /// **Una imagen que no se puede leer para la peticion entera.** Componer
+    /// sin ella daria una escena de la palabra sola, que se parece lo bastante
+    /// a una buena como para que nadie note que la imagen se perdio por el
+    /// camino. Y el fallo dice el fichero, que es lo unico que se puede
+    /// arreglar.
+    #[test]
+    fn una_imagen_que_no_se_puede_leer_para_la_peticion() {
+        let st = estado_de_prueba();
+        let pet = con_imagenes(vec!["/tmp/helios-esta-ruta-no-existe.png".into()]);
+        match servir(&st, &pet, &mut |_| {}) {
+            Respuesta::Error { error } => {
+                assert!(error.contains("cannot read"), "{error}");
+                assert!(error.contains("helios-esta-ruta-no-existe.png"), "{error}");
+            }
+            otra => panic!("served {otra:?}"),
+        }
+    }
+
+    /// Mas imagenes de las que caben se dicen antes de leer ninguna: cada una
+    /// ocupa su parte de la ventana del modelo, y cuatro capturas no dejan
+    /// sitio para la escena.
+    #[test]
+    fn mas_imagenes_de_las_que_caben_se_rechazan_diciendo_cuantas() {
+        let st = estado_de_prueba();
+        let muchas = (0..protocolo::MAX_IMAGENES + 1)
+            .map(|i| format!("/tmp/no-existe-{i}.png"))
+            .collect();
+        match servir(&st, &con_imagenes(muchas), &mut |_| {}) {
+            Respuesta::Error { error } => {
+                assert!(
+                    error.contains(&protocolo::MAX_IMAGENES.to_string()),
+                    "{error}"
+                );
+                // Y no se queja del primer fichero: se para ANTES de leer.
+                assert!(!error.contains("cannot read"), "{error}");
+            }
             otra => panic!("served {otra:?}"),
         }
     }

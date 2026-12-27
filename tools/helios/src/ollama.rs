@@ -16,6 +16,7 @@
 //! `escena::esquema()` is that schema, built from the painter's own shape
 //! list, so the two cannot drift.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -67,6 +68,8 @@ pub struct Config {
     /// Si este modelo razona antes de contestar. `None` es «preguntaselo a
     /// ollama»; puesto a mano, se ahorra la pregunta.
     pub razona: Option<bool>,
+    /// Si este modelo mira imagenes. `None` es «preguntaselo a ollama».
+    pub ve: Option<bool>,
 }
 
 impl Default for Config {
@@ -80,6 +83,7 @@ impl Default for Config {
                 .map(Duration::from_secs)
                 .unwrap_or(ESPERA),
             razona: None,
+            ve: None,
             ctx: std::env::var("HELIOS_CTX")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -413,6 +417,37 @@ pub struct Generacion {
     pub arreglos: Vec<String>,
 }
 
+/// Lo que se le pide al modelo en una composicion.
+///
+/// Un struct y no seis parametros sueltos: la lista crecio con el contexto de
+/// la ventana enfocada, luego con la escena que se afina y luego con las
+/// imagenes, y seis cadenas seguidas en una llamada son seis sitios donde
+/// poner una en el hueco de otra sin que el compilador diga nada.
+#[derive(Clone, Debug, Default)]
+pub struct Encargo {
+    /// Lo que se tecleo. Con varios pasos, la cadena entera.
+    pub palabra: String,
+    /// La ventana que tenia el foco: su titulo y su app id, como contexto.
+    pub foco_titulo: String,
+    pub foco_app: String,
+    /// La escena que hay que CAMBIAR, o vacio para componer de cero.
+    pub sobre: String,
+    /// Las imagenes que hay que MIRAR.
+    pub miradas: Vec<crate::imagen::Mirada>,
+    /// Por que se rechazo la escena anterior, en un reintento.
+    pub correccion: Option<String>,
+}
+
+impl Encargo {
+    /// Un encargo de una palabra y nada mas, que es el caso de siempre.
+    pub fn de(palabra: &str) -> Encargo {
+        Encargo {
+            palabra: palabra.to_string(),
+            ..Encargo::default()
+        }
+    }
+}
+
 /// Ask the model for a scene. Returns the raw JSON it produced and how long it
 /// took, so the caller can cache exactly those bytes.
 ///
@@ -422,16 +457,39 @@ pub struct Generacion {
 /// back to the model as the sentence it produced.
 pub fn generar(
     cfg: &Config,
-    palabra: &str,
-    foco_titulo: &str,
-    foco_app: &str,
-    sobre: &str,
-    correccion: Option<&str>,
+    enc: &Encargo,
     avisa: &mut dyn FnMut(Avance),
 ) -> Result<Generacion, Fallo> {
+    let Encargo {
+        palabra,
+        foco_titulo,
+        foco_app,
+        sobre,
+        miradas,
+        correccion,
+    } = enc;
+    let correccion = correccion.as_deref();
+    let miradas = miradas.as_slice();
+    // **Un modelo que no ve se traga la imagen sin decir nada**: `images` es
+    // un campo que `/api/generate` acepta siempre. Se para aqui, porque la
+    // escena que saldria de la palabra sola se pareceria lo bastante a una
+    // buena como para que nadie supiera que la imagen se perdio.
+    if !miradas.is_empty() && !ve(cfg) {
+        return Err(Fallo {
+            queja: format!(
+                "«{}» does not look at pictures. Compose without it, or point \
+                 HELIOS_MODELO at a model that does",
+                cfg.modelo
+            ),
+            bruto: String::new(),
+        });
+    }
     let mut prompt = instruccion(palabra, foco_titulo, foco_app);
     if !sobre.trim().is_empty() {
         prompt.push_str(&afinado(palabra, sobre));
+    }
+    if !miradas.is_empty() {
+        prompt.push_str(&mirando(miradas.len()));
     }
     if let Some(c) = correccion {
         prompt.push_str(&format!(
@@ -458,9 +516,12 @@ pub fn generar(
             // **La ventana, dicha a proposito.** El defecto de ollama son 4096
             // y la instruccion sola ocupa ~1700: la escena se cortaba a mitad
             // y llegaba vacia.
-            "num_ctx": ventana_para(cfg, &prompt),
+            "num_ctx": ventana_para(cfg, &prompt) + por_mirar(miradas.len()),
             // Y el tope de generacion DENTRO de esa ventana, o se contradicen:
             // pedir mas fichas de las que caben es pedir que se corte.
+            // El tope de GENERACION no cambia por mirar: lo que ocupa una
+            // imagen es entrada, y la escena que se escribe mide lo mismo se
+            // haya mirado algo o no.
             "num_predict": ventana_para(cfg, &prompt)
                 .saturating_sub(fichas_de(&prompt).max(PARA_LA_INSTRUCCION))
                 .max(1024)
@@ -469,6 +530,16 @@ pub fn generar(
     // Y la clave se AÑADE, en vez de ir puesta a nulo: ollama lee «esta o no
     // esta», y un `"think": null` es mandarla.
     let mut cuerpo = cuerpo;
+    // Los bytes de cada imagen en base64, que es como los pide ollama
+    // (`api.ImageData` es `[]byte`, y Go serializa eso en base64 estandar con
+    // relleno). Ni la ruta ni un prefijo `data:`. La clave se añade solo si
+    // hay alguna, para que una peticion sin imagenes sea la de siempre.
+    if !miradas.is_empty() {
+        cuerpo["images"] = serde_json::json!(miradas
+            .iter()
+            .map(|m| lunarbar::identidad::base64(&m.bytes))
+            .collect::<Vec<_>>());
+    }
     if razona(cfg) {
         cuerpo["think"] = serde_json::json!(false);
     }
@@ -571,6 +642,36 @@ pub fn fichas_de(texto: &str) -> u32 {
     (texto.chars().count() / 3) as u32
 }
 
+/// Las fichas que hay que dejar libres por cada imagen que se mira.
+///
+/// Una imagen no ocupa caracteres, ocupa **fichas de vision**: los modelos de
+/// esta familia trocean cada una en cuadros y cada cuadro son cientos de
+/// fichas, y con el troceado fino de una captura alargada son mas. Mil por
+/// imagen se queda corto pocas veces y sobra barato; quedarse corto es la
+/// escena vacia que vio Moebius el 27-dic.
+pub fn por_mirar(cuantas: usize) -> u32 {
+    (cuantas as u32).saturating_mul(1024)
+}
+
+/// Lo que se le añade a la instruccion cuando hay imagenes que mirar.
+///
+/// No dice QUE hay en ellas ni que hacer con ellas: eso es la palabra. Dice
+/// que estan y que son parte de lo que se pide, porque una instruccion que no
+/// las nombra deja al modelo decidir si cuentan.
+pub fn mirando(cuantas: usize) -> String {
+    let unas = if cuantas == 1 {
+        "A picture comes with this request".to_string()
+    } else {
+        format!("{cuantas} pictures come with this request")
+    };
+    format!(
+        "\n\n{unas}. LOOK AT IT: what is asked for is about what you see there. \
+         Lay the scene out as the picture is laid out, with the same parts in the \
+         same places and colours taken from it, and measure «ancho» and «alto» to \
+         what you draw."
+    )
+}
+
 /// La ventana que hace falta para esta peticion.
 ///
 /// **Afinar mete la escena entera en la instruccion**, asi que la ventana de
@@ -617,29 +718,57 @@ pub fn razona(cfg: &Config) -> bool {
     if let Some(r) = cfg.razona {
         return r;
     }
-    static SABIDO: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+    // Si no se puede saber, NO se manda nada: un `think` de mas rompe la
+    // composicion entera, y no mandarlo solo cuesta las fichas de pensar.
+    sabe(cfg, "thinking")
+}
+
+/// Si este modelo MIRA imagenes.
+///
+/// La misma pregunta y la misma cache que [`razona`], otra capacidad. **Y hace
+/// falta preguntarla**: `/api/generate` acepta el campo `images` sea cual sea
+/// el modelo y no se queja, asi que mandarle una imagen a un modelo que no ve
+/// es que la imagen se pierda por el camino y la escena salga de la palabra
+/// sola. Eso, sin esta pregunta, no se distingue de que el modelo mirara la
+/// imagen y no le hiciera caso.
+pub fn ve(cfg: &Config) -> bool {
+    if let Some(v) = cfg.ve {
+        return v;
+    }
+    sabe(cfg, "vision")
+}
+
+/// Si `/api/show` dice que el modelo sabe hacer esto.
+///
+/// Se pregunta **una vez por modelo** y se guardan TODAS sus capacidades: dos
+/// preguntas al mismo modelo son dos viajes de ida y vuelta por composicion, y
+/// la respuesta las trae todas de una vez.
+fn sabe(cfg: &Config, que: &str) -> bool {
+    // Un mapa y no una sola entrada: **con una, dos modelos se pisan y el
+    // segundo vuelve a preguntar cada vez**, que es un viaje de ida y vuelta
+    // de mas por composicion cuando `HELIOS_MODELO` cambia en caliente, y en
+    // los tests una carrera entre dos que usan modelos distintos.
+    static SABIDO: std::sync::Mutex<BTreeMap<String, Vec<String>>> =
+        std::sync::Mutex::new(BTreeMap::new());
     if let Ok(g) = SABIDO.lock() {
-        if let Some((m, r)) = g.as_ref() {
-            if *m == cfg.modelo {
-                return *r;
-            }
+        if let Some(caps) = g.get(&cfg.modelo) {
+            return caps.iter().any(|c| c == que);
         }
     }
     let cuerpo = serde_json::json!({ "model": cfg.modelo }).to_string();
-    // Si no se puede saber, NO se manda nada: un `think` de mas rompe la
-    // composicion entera, y no mandarlo solo cuesta las fichas de pensar.
-    let r = post(cfg, "/api/show", &cuerpo)
+    let caps: Vec<String> = post(cfg, "/api/show", &cuerpo)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .map(|v| {
-            v["capabilities"]
-                .as_array()
-                .map(|c| c.iter().any(|x| x.as_str() == Some("thinking")))
-                .unwrap_or(false)
+        .and_then(|v| v["capabilities"].as_array().cloned())
+        .map(|c| {
+            c.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
         })
-        .unwrap_or(false);
+        .unwrap_or_default();
+    let r = caps.iter().any(|c| c == que);
     if let Ok(mut g) = SABIDO.lock() {
-        *g = Some((cfg.modelo.clone(), r));
+        g.insert(cfg.modelo.clone(), caps);
     }
     r
 }
