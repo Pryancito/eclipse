@@ -187,7 +187,7 @@ fn no_server_is_a_sentence_and_not_a_hang() {
         ctx: CTX,
         razona: Some(false),
     };
-    let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
+    let e = generar(&cfg, "x", "", "", "", None, &mut |_| {}).unwrap_err();
     assert!(e.queja.starts_with("no ollama"), "{e}");
     assert!(e.queja.contains("ollama serve"), "{e}");
     assert!(!modelo_cargado(&cfg));
@@ -414,7 +414,7 @@ fn una_escena_llega_troceada_y_el_porcentaje_sube() {
         razona: Some(false),
     };
     let mut avances: Vec<Avance> = Vec::new();
-    let g = generar(&cfg, "x", "", "", None, &mut |a| avances.push(a)).expect("no scene");
+    let g = generar(&cfg, "x", "", "", "", None, &mut |a| avances.push(a)).expect("no scene");
     let _ = h.join();
 
     // The scene came out whole, out of letters.
@@ -465,7 +465,7 @@ fn un_error_de_ollama_en_la_corriente_sale_como_frase() {
         ctx: CTX,
         razona: Some(false),
     };
-    let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
+    let e = generar(&cfg, "x", "", "", "", None, &mut |_| {}).unwrap_err();
     let _ = h.join();
     assert!(e.queja.contains("not found"), "{e}");
     // Y con la orden que lo arregla: cambiar de modelo empieza casi siempre
@@ -611,7 +611,7 @@ fn la_ventana_se_le_dice_y_el_tope_cabe_dentro() {
         ctx: CTX,
         razona: None,
     };
-    generar(&cfg, "x", "", "", None, &mut |_| {}).expect("no scene");
+    generar(&cfg, "x", "", "", "", None, &mut |_| {}).expect("no scene");
     let _ = h.join();
 
     let peticiones = visto.lock().unwrap().clone();
@@ -660,7 +660,7 @@ fn a_un_modelo_que_razona_se_le_dice_que_no_razone() {
         ctx: CTX,
         razona: None,
     };
-    generar(&cfg, "x", "", "", None, &mut |_| {}).expect("no scene");
+    generar(&cfg, "x", "", "", "", None, &mut |_| {}).expect("no scene");
     let _ = h.join();
 
     let peticiones = visto.lock().unwrap().clone();
@@ -703,7 +703,7 @@ fn quedarse_sin_ventana_se_dice_con_sus_numeros() {
         ctx: CTX,
         razona: Some(false),
     };
-    let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
+    let e = generar(&cfg, "x", "", "", "", None, &mut |_| {}).unwrap_err();
     let _ = h.join();
     assert!(e.queja.contains("ran out of room"), "{e}");
     assert!(e.queja.contains("1662"), "{e}");
@@ -729,7 +729,7 @@ fn un_modelo_que_se_calla_sin_mas_lo_dice_como_antes() {
         ctx: CTX,
         razona: Some(false),
     };
-    let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
+    let e = generar(&cfg, "x", "", "", "", None, &mut |_| {}).unwrap_err();
     let _ = h.join();
     assert!(e.queja.contains("answered nothing"), "{e}");
 }
@@ -758,4 +758,109 @@ fn el_array_context_no_se_vuelca_entero() {
 #[test]
 fn el_modelo_por_defecto_es_el_que_el_pidio() {
     assert_eq!(MODELO, "gemma4");
+}
+
+/// Afinar una escena: lo que se le manda al modelo lleva la escena de ahora y
+/// **solo el ultimo paso**. Los pasos de antes ya estan dibujados en esa
+/// escena; repetirselos le haria rehacerlos en vez de conservarlos.
+#[test]
+fn al_afinar_se_le_da_la_escena_y_solo_el_ultimo_paso() {
+    let a = afinado("calculadora | con teclas grandes", r#"{"titulo":"calc"}"#);
+    assert!(a.contains("con teclas grandes"), "{a}");
+    assert!(!a.contains("calculadora |"), "{a}");
+    assert!(a.contains(r#"{"titulo":"calc"}"#), "{a}");
+    // Y que vuelva a medir, o una escena que crece se queda en la ventana de
+    // antes, que es justo lo que el pidio arreglar.
+    assert!(a.contains("ancho") && a.contains("alto"), "{a}");
+    // Un solo paso tambien vale: no hay nada que recortar.
+    assert!(afinado("calculadora", "{}").contains("calculadora"));
+}
+
+/// La escena entera va DENTRO de la instruccion al afinar, asi que la ventana
+/// de siempre se queda corta justo cuando mas hace falta. Crece con lo que se
+/// le manda, y nunca por debajo de lo configurado ni por encima del tope.
+#[test]
+fn la_ventana_crece_con_la_escena_que_se_le_manda() {
+    let mut cfg = Config {
+        servidor: "127.0.0.1:1".into(),
+        modelo: "m".into(),
+        espera: std::time::Duration::from_millis(200),
+        ctx: 8192,
+        razona: Some(false),
+    };
+    // Una peticion corta no cambia nada: la ventana es la de siempre.
+    assert_eq!(ventana_para(&cfg, "una palabra"), 8192);
+    // Una escena grande la estira.
+    let gorda = "x".repeat(12_000);
+    let v = ventana_para(&cfg, &gorda);
+    assert!(v > 8192, "{v} no crecio con una escena de 12 KB");
+    // Y deja sitio para CONTESTAR otra escena igual de grande: la respuesta es
+    // la escena entera otra vez, no el cambio suelto.
+    assert!(
+        v >= fichas_de(&gorda) * 2,
+        "{v} no deja sitio para contestar"
+    );
+    // Pero nunca por encima del tope: una ventana enorme es VRAM de la misma
+    // tarjeta que tiene el modelo cargado.
+    assert_eq!(ventana_para(&cfg, &"x".repeat(900_000)), MAX_CTX);
+    // Y una configurada por encima del tope manda ella: lo pone a mano quien
+    // sabe lo que tiene.
+    cfg.ctx = MAX_CTX * 2;
+    assert_eq!(ventana_para(&cfg, "x"), MAX_CTX);
+}
+
+/// Afinar de punta a punta: lo que SALE de Helios lleva la escena de partida y
+/// una ventana mas grande que la de siempre, porque esa escena va dentro de la
+/// instruccion. Se mira la peticion que llego, no una simulacion de ella.
+#[test]
+fn lo_que_se_manda_al_afinar_lleva_la_escena_de_partida() {
+    let escena = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
+    let base = r##"{"titulo":"calculadora","fondo":"#101010","frente":"#eeeeee","elementos":[{"tipo":"texto","x":4,"y":20,"texto":"7","nombre":"siete"}],"ancho":200,"alto":300}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": escena })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-que-afina".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: 4096,
+        razona: Some(false),
+    };
+    generar(
+        &cfg,
+        "calculadora | con teclas grandes",
+        "",
+        "",
+        base,
+        None,
+        &mut |_| {},
+    )
+    .expect("no scene");
+    let _ = h.join();
+
+    let peticiones = visto.lock().unwrap().clone();
+    assert_eq!(peticiones.len(), 1, "{peticiones:?}");
+    let cuerpo: serde_json::Value = {
+        let p = &peticiones[0];
+        let (_, c) = p.split_once("\n--\n").expect("sin cuerpo");
+        serde_json::from_str(c).expect("cuerpo no es JSON")
+    };
+    let prompt = cuerpo["prompt"].as_str().expect("sin prompt");
+    // La escena que hay en pantalla viaja entera: sin ella el modelo no puede
+    // conservar lo que ya habia, que es la mitad de lo que se le pide.
+    assert!(prompt.contains("siete"), "la escena de partida no viajo");
+    assert!(prompt.contains("con teclas grandes"), "{prompt}");
+    // Y la ventana crece con lo que se le manda: con la de los 4096 de antes,
+    // la instruccion mas la escena no dejarian sitio para contestar.
+    let ctx = cuerpo["options"]["num_ctx"].as_u64().expect("sin num_ctx");
+    assert!(ctx > 4096, "la ventana se quedo en {ctx}");
+    let tope = cuerpo["options"]["num_predict"]
+        .as_u64()
+        .expect("sin num_predict");
+    assert!(tope < ctx, "el tope {tope} no cabe en la ventana {ctx}");
 }

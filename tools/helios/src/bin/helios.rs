@@ -185,6 +185,7 @@ fn escena_de_palabra(
     titulo: &str,
     app: &str,
     de_nuevo: bool,
+    sobre: &str,
     avance: &mut dyn FnMut(u8, u32, u32),
 ) -> Result<String, String> {
     let pet = Peticion::Escena {
@@ -192,6 +193,7 @@ fn escena_de_palabra(
         foco_titulo: titulo.to_string(),
         foco_app: app.to_string(),
         de_nuevo,
+        sobre: sobre.to_string(),
     };
     match pedir(&pet, avance)? {
         Respuesta::Escena { escena, .. } => Ok(escena),
@@ -252,6 +254,64 @@ fn hay_libwayland() -> bool {
     !h.is_null()
 }
 
+/// Si esta tecla es el «+» o el «−» de afinar la escena.
+///
+/// **La distribucion decide donde esta el `+`**, y aqui no hay keymap: el
+/// cliente recibe codigos de evdev crudos. En US el `+` es shift sobre
+/// `KEY_EQUAL` (13) y en ES es `KEY_RIGHTBRACE` (27), a la derecha de la `P`;
+/// el `-` es `KEY_MINUS` (12) en US y `KEY_SLASH` (53) en ES. **Los del
+/// teclado numerico (78 y 74) son los mismos en todas**, asi que son el camino
+/// seguro y los otros, la comodidad.
+///
+/// Se aceptan todos a la vez: en la distribucion en la que un codigo no es el
+/// `+`, la tecla que lo lleva es un corchete o una comilla, y Super con ella no
+/// significa nada en Helios.
+pub fn afina_o_deshace(code: u32) -> Option<i8> {
+    match code {
+        78 | 13 | 27 => Some(1),
+        74 | 12 | 53 => Some(-1),
+        _ => None,
+    }
+}
+
+/// Los pasos de una escena, como viajan: «calculadora | con teclas grandes».
+///
+/// Es la clave de la cache, asi que **deshacer el ultimo paso es leer la
+/// entrada de la cadena de antes**, no volver a componer.
+pub const SEPARADOR: &str = " | ";
+
+/// El bit del Super en `mods_depressed`, que es la mascara de xkb: Shift 1,
+/// Caps 2, Control 4, Alt 8, **Mod4 (el logo) 64**.
+pub const MOD_LOGO: u32 = 64;
+
+/// Los pasos dados mas lo que se acaba de escribir, como UNA palabra.
+///
+/// Es lo que viaja al servidor y lo que da la clave de la cache, asi que el
+/// mismo diseño pedido en los mismos pasos cae siempre en la misma entrada.
+pub fn cadena_de(pasos: &[String], ahora: &str) -> String {
+    let mut todo: Vec<String> = pasos
+        .iter()
+        .filter(|p| !p.trim().is_empty())
+        .cloned()
+        .collect();
+    let ahora = ahora.trim();
+    if !ahora.is_empty() {
+        todo.push(ahora.to_string());
+    }
+    todo.join(SEPARADOR)
+}
+
+/// Lo que queda al deshacer el ultimo paso, si queda algo.
+///
+/// Con un solo paso no hay nada que deshacer: lo de antes era ninguna escena,
+/// y una ventana vacia no es volver atras.
+pub fn un_paso_menos(pasos: &[String]) -> Option<String> {
+    if pasos.len() < 2 {
+        return None;
+    }
+    Some(pasos[..pasos.len() - 1].join(SEPARADOR))
+}
+
 fn main() {
     #[cfg(feature = "gpu")]
     if !hay_libwayland() {
@@ -269,6 +329,9 @@ fn main() {
     let mut volcado: Option<String> = None;
     let mut instante = 0.0f32;
     let mut de_nuevo = false;
+    let mut sobre: Option<String> = None;
+    let mut salida: Option<String> = None;
+    let mut pasos: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -282,6 +345,17 @@ fn main() {
             "--dump" => volcado = Some(valor()),
             "--instante" => instante = valor().parse().unwrap_or(0.0),
             "--de-nuevo" => de_nuevo = true,
+            // Afinar: la escena de partida, donde dejar la nueva, y los pasos
+            // que ya se dieron (que son la clave de la cache).
+            "--sobre" => sobre = Some(valor()),
+            "--salida" => salida = Some(valor()),
+            "--pasos" => {
+                pasos = valor()
+                    .split('|')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            }
             "--estado" => return estado(),
             "--cache" => return listar_cache(),
             "--gpu" => return gpu(),
@@ -310,7 +384,7 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        (None, Some(p)) => match escena_de_palabra(p, "", "", de_nuevo, &mut |pc, f, de| {
+        (None, Some(p)) => match escena_de_palabra(p, "", "", de_nuevo, "", &mut |pc, f, de| {
             // On the command line there is no box to draw in, so the
             // percentage goes where everything else does.
             eprintln!("helios: composing {pc}% ({f} of about {de} tokens)");
@@ -343,13 +417,32 @@ fn main() {
         if let Some(v) = volcado {
             return volcar(&es, &v, instante);
         }
-        return ventana(es);
+        // `--salida` es «dame la escena y no abras nada»: es como una ventana
+        // pide la suya afinada, sin que aparezca una segunda ventana.
+        if let Some(f) = salida {
+            if let Err(e) = std::fs::write(&f, &j) {
+                eprintln!("helios: cannot write {f}: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        return ventana(es, pasos, j);
     }
     if volcado.is_some() {
         eprintln!("helios: --dump needs --ventana or --palabra");
         std::process::exit(2);
     }
-    caja();
+    let base = match sobre {
+        Some(f) => match std::fs::read_to_string(&f) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("helios: cannot read {f}: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => String::new(),
+    };
+    caja(base, pasos, salida);
 }
 
 fn estado() {
@@ -564,6 +657,13 @@ struct Caja {
     /// The windows the compositor knows about: handle, title, app id, focused.
     tops: Vec<(ZwlrForeignToplevelHandleV1, String, String, bool)>,
     texto: String,
+    /// La escena que hay que cambiar, cuando se esta AFINANDO una que ya hay.
+    sobre: String,
+    /// Las palabras que ya se le dijeron, en orden.
+    pasos: Vec<String>,
+    /// Donde dejar la escena en vez de abrir una ventana: asi la ventana que
+    /// pidio afinarse recoge la suya y no aparece una segunda.
+    salida: Option<String>,
     fase: Fase,
     /// Where the answer arrives, while the box keeps drawing.
     respuesta: Option<std::sync::mpsc::Receiver<Noticia>>,
@@ -587,6 +687,7 @@ impl Caja {
     /// nothing was drawn.
     fn pista(&self) -> String {
         match &self.fase {
+            Fase::Escribiendo if self.afinando() => self.lang.s(Key::helios_tune_hint).to_string(),
             Fase::Escribiendo => self.lang.s(Key::helios_hint).to_string(),
             Fase::Componiendo(t, pc) => match pc {
                 // The percentage is what Moebius asked for; the seconds stay
@@ -605,6 +706,11 @@ impl Caja {
             },
             Fase::Fallo(e) => e.clone(),
         }
+    }
+
+    /// Si este cajetin esta cambiando una escena que ya hay, no haciendo una.
+    fn afinando(&self) -> bool {
+        !self.sobre.trim().is_empty()
     }
 
     /// Characters of the message that fit across the box, at `PISTA_PX`.
@@ -690,7 +796,12 @@ impl Caja {
         let campo_h = 40 * s;
         cv.round_rect(pad, campo_y, w - 2 * pad, campo_h, 6 * s, p.campo);
         let linea = if self.texto.is_empty() {
-            self.lang.s(Key::helios_prompt).to_string()
+            let k = if self.afinando() {
+                Key::helios_tune_prompt
+            } else {
+                Key::helios_prompt
+            };
+            self.lang.s(k).to_string()
         } else {
             self.texto.clone()
         };
@@ -746,15 +857,18 @@ impl Caja {
     /// Enter: hand the word to the server, on a thread, so the box can go on
     /// drawing how long it is taking.
     fn enviar(&mut self) {
-        let palabra = self.texto.trim().to_string();
-        if palabra.is_empty() {
+        if self.texto.trim().is_empty() {
             return;
         }
+        // **Lo que viaja es la cadena entera**, no la ultima palabra: es la
+        // clave de la cache, y por eso deshacer un paso es leer la de antes.
+        let palabra = self.cadena();
+        let sobre = self.sobre.clone();
         let (titulo, app) = self.foco();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let avisa = tx.clone();
-            let r = escena_de_palabra(&palabra, &titulo, &app, false, &mut |pc, _, _| {
+            let r = escena_de_palabra(&palabra, &titulo, &app, false, &sobre, &mut |pc, _, _| {
                 let _ = avisa.send(Noticia::Avance(pc));
             });
             let _ = tx.send(Noticia::Fin(r));
@@ -763,9 +877,23 @@ impl Caja {
         self.fase = Fase::Componiendo(Instant::now(), None);
     }
 
+    /// Los pasos dados mas lo que hay escrito ahora, como una sola palabra.
+    fn cadena(&self) -> String {
+        cadena_de(&self.pasos, &self.texto)
+    }
+
     /// The scene arrived: write it where the window can read it and start the
     /// window as a process of its own.
     fn abrir(&mut self, json: &str) {
+        // Afinando: la escena va al fichero que la ventana esta esperando, y
+        // aqui no se abre nada. Una ventana afinada es la MISMA ventana.
+        if let Some(f) = self.salida.clone() {
+            match std::fs::write(&f, json) {
+                Ok(()) => self.hecho = true,
+                Err(e) => self.fase = Fase::Fallo(format!("cannot write the scene: {e}")),
+            }
+            return;
+        }
         let destino = std::env::temp_dir().join(format!("helios-{}.json", std::process::id()));
         if let Err(e) = std::fs::write(&destino, json) {
             self.fase = Fase::Fallo(format!("cannot write the scene: {e}"));
@@ -777,6 +905,10 @@ impl Caja {
         match std::process::Command::new(propio)
             .arg("--ventana")
             .arg(&destino)
+            // La ventana se lleva los pasos: son los que afinarla volvera a
+            // mandar, y la clave con la que deshacer encuentra la de antes.
+            .arg("--pasos")
+            .arg(self.cadena())
             .spawn()
         {
             Ok(_) => self.hecho = true,
@@ -821,7 +953,7 @@ impl Caja {
     }
 }
 
-fn caja() {
+fn caja(base: String, pasos: Vec<String>, salida: Option<String>) {
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
         std::process::exit(1);
@@ -843,6 +975,9 @@ fn caja() {
         escala: 1,
         tops: Vec::new(),
         texto: String::new(),
+        sobre: base,
+        pasos,
+        salida,
         fase: Fase::Escribiendo,
         respuesta: None,
         lang: Lang::current(),
@@ -1170,6 +1305,20 @@ struct Ventana {
     repinta: bool,
     /// La pantalla, una sola: con dos monitores la ventana sale en uno.
     salida: Option<wl_output::WlOutput>,
+    /// Las palabras que han hecho esta escena, en orden. **Afinar añade una y
+    /// deshacer quita la ultima**, y la cadena entera es la clave de la cache,
+    /// asi que volver atras no vuelve a componer nada.
+    pasos: Vec<String>,
+    /// La escena tal cual la escribio el modelo, que es lo que se le da de
+    /// partida cuando se le pide cambiarla.
+    json: String,
+    /// Si el Super esta pulsado: sin el, un «+» es un «+» para la escena.
+    logo: bool,
+    /// El `helios` que esta componiendo la escena siguiente, y el fichero
+    /// donde la va a dejar. **Es un proceso aparte a proposito**: asi la
+    /// ventana sigue viva y dibujando mientras el modelo trabaja, y lo que el
+    /// usuario ve entretanto es el cajetin de siempre.
+    hijo: Option<(std::process::Child, std::path::PathBuf)>,
     /// El tamaño de la pantalla, cuando el compositor lo dice. Una escena
     /// puede pedir hasta 4096 px de lado y un monitor no los tiene.
     pantalla: Option<(i32, i32)>,
@@ -1257,6 +1406,108 @@ impl Ventana {
     }
 
     /// Work the control a key stands for, if the scene drew one.
+    /// **Afinar la escena: Super++.** Lo pidio Moebius el 27-dic, «para asi
+    /// hacer diseños mas completos».
+    ///
+    /// Se lanza el cajetin de siempre como proceso aparte, con la escena de
+    /// ahora como punto de partida y un fichero donde dejar la nueva. La
+    /// ventana no se bloquea ni se cierra: el cajetin enseña su porcentaje, y
+    /// cuando acaba, esta MISMA ventana se repinta con lo que compuso.
+    fn afina(&mut self) {
+        if self.hijo.is_some() {
+            return;
+        }
+        let pid = std::process::id();
+        let base = std::env::temp_dir().join(format!("helios-base-{pid}.json"));
+        let nueva = std::env::temp_dir().join(format!("helios-afin-{pid}.json"));
+        let _ = std::fs::remove_file(&nueva);
+        if std::fs::write(&base, &self.json).is_err() {
+            return;
+        }
+        let propio = std::env::current_exe().unwrap_or_else(|_| "/usr/local/bin/helios".into());
+        let mut orden = std::process::Command::new(propio);
+        orden
+            .arg("--sobre")
+            .arg(&base)
+            .arg("--salida")
+            .arg(&nueva)
+            .arg("--pasos")
+            .arg(self.pasos.join(SEPARADOR));
+        if let Ok(c) = orden.spawn() {
+            self.hijo = Some((c, nueva));
+        }
+    }
+
+    /// **Deshacer el ultimo paso: Super+−.**
+    ///
+    /// No es componer al reves: la escena de la cadena de antes **esta en la
+    /// cache**, porque se compuso al pasar por ella, asi que esto es una
+    /// lectura. Con un solo paso no hay nada que deshacer: lo que quedaria es
+    /// ninguna escena, y una ventana vacia no es volver atras.
+    fn deshace(&mut self) {
+        if self.hijo.is_some() {
+            return;
+        }
+        let Some(antes) = un_paso_menos(&self.pasos) else {
+            return;
+        };
+        let pid = std::process::id();
+        let nueva = std::env::temp_dir().join(format!("helios-afin-{pid}.json"));
+        let _ = std::fs::remove_file(&nueva);
+        let propio = std::env::current_exe().unwrap_or_else(|_| "/usr/local/bin/helios".into());
+        if let Ok(c) = std::process::Command::new(propio)
+            .arg("--palabra")
+            .arg(&antes)
+            .arg("--salida")
+            .arg(&nueva)
+            .spawn()
+        {
+            self.hijo = Some((c, nueva));
+        }
+    }
+
+    /// Si el proceso de afinar ya acabo, quedarse con su escena.
+    fn recoge_lo_afinado(&mut self) {
+        let Some((c, _)) = self.hijo.as_mut() else {
+            return;
+        };
+        match c.try_wait() {
+            Ok(Some(_)) => {}
+            // Sigue trabajando, o no se puede saber: lo segundo tambien es
+            // «ahora no», porque la escena solo se lee cuando el fichero esta
+            // entero.
+            _ => return,
+        }
+        let Some((_, fichero)) = self.hijo.take() else {
+            return;
+        };
+        let Ok(j) = std::fs::read_to_string(&fichero) else {
+            // El cajetin se cerro con Esc, o fallo y lo dijo el: la ventana se
+            // queda como estaba, que es lo que habia antes de pedir nada.
+            return;
+        };
+        let _ = std::fs::remove_file(&fichero);
+        let Ok((es, arreglos)) = Escena::leer_tolerante(&j) else {
+            return;
+        };
+        for a in &arreglos {
+            eprintln!("helios: {a}");
+        }
+        self.cambia_de_escena(es, j);
+    }
+
+    /// Ponerse otra escena: la de afinar, o la de deshacer.
+    fn cambia_de_escena(&mut self, es: Escena, json: String) {
+        if let Some(t) = self.toplevel.as_ref() {
+            t.set_title(es.titulo.clone());
+        }
+        self.estado = Estado::nueva(&es);
+        self.pendiente = (es.ancho as i32, es.alto as i32);
+        self.es = es;
+        self.json = json;
+        self.repinta = true;
+    }
+
     fn pulsa_tecla(&mut self, code: u32) {
         let Some(el) = helios::estado::tecla_a_control(&self.es, code).cloned() else {
             return;
@@ -1409,7 +1660,7 @@ fn dice_la_tarjeta(nombre: Option<&str>, habia_dmabuf: bool) {
 #[cfg(not(feature = "gpu"))]
 fn dice_la_tarjeta(_: Option<&str>, _: bool) {}
 
-fn ventana(es: Escena) {
+fn ventana(es: Escena, pasos: Vec<String>, json: String) {
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
         std::process::exit(1);
@@ -1431,6 +1682,10 @@ fn ventana(es: Escena) {
         shm: None,
         wm: None,
         salida: None,
+        pasos,
+        json,
+        logo: false,
+        hijo: None,
         pantalla: None,
         seat: None,
         teclado: None,
@@ -1522,6 +1777,7 @@ fn ventana(es: Escena) {
         if queue.dispatch_pending(&mut st).is_err() {
             break;
         }
+        st.recoge_lo_afinado();
         if animada || st.repinta {
             st.repinta = false;
             st.pintar();
@@ -1712,6 +1968,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
         _: &Connection,
         _: &QueueHandle<Ventana>,
     ) {
+        // El Super no es una tecla mas: la ventana tiene que SABER si esta
+        // pulsado, y eso lo dice `modifiers`, que llega aparte de las teclas.
+        if let wl_keyboard::Event::Modifiers { mods_depressed, .. } = ev {
+            st.logo = mods_depressed & MOD_LOGO != 0;
+            return;
+        }
         if let wl_keyboard::Event::Key {
             key,
             state: WEnum::Value(s),
@@ -1719,10 +1981,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
         } = ev
         {
             if s == wl_keyboard::KeyState::Pressed {
-                if key == KEY_ESC_WL {
-                    st.hecho = true;
-                } else {
-                    st.pulsa_tecla(key);
+                match (st.logo, afina_o_deshace(key)) {
+                    (true, Some(1)) => st.afina(),
+                    (true, Some(_)) => st.deshace(),
+                    _ if key == KEY_ESC_WL => st.hecho = true,
+                    _ => st.pulsa_tecla(key),
                 }
             }
         }

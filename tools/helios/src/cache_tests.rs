@@ -191,3 +191,19 @@ fn the_stamp_is_the_formats_and_not_one_requests() {
     assert_eq!(h, crate::ollama::huella_del_formato());
     assert_eq!(h.len(), 16);
 }
+
+/// **Por que deshacer es instantaneo.** La clave es la cadena ENTERA de pasos,
+/// asi que cada paso deja su propia entrada y volver atras es leer la de
+/// antes, no componer al reves. Si la clave fuera el ultimo paso, «calculadora
+/// | con teclas grandes» y «agenda | con teclas grandes» serian la misma.
+#[test]
+fn cada_paso_de_una_escena_deja_su_propia_entrada() {
+    let a = clave("calculadora");
+    let b = clave("calculadora | con teclas grandes");
+    let c = clave("agenda | con teclas grandes");
+    assert_ne!(a, b);
+    assert_ne!(b, c);
+    // Y la cadena es la misma escriba como escriba los espacios alrededor del
+    // separador: lo que cambia un paso no es como se tecleo.
+    assert_eq!(b, clave("  Calculadora |  con teclas grandes "));
+}

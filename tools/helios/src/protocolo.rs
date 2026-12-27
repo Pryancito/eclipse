@@ -55,6 +55,16 @@ pub enum Peticion {
         /// person asks for another try at the same word.
         #[serde(default)]
         de_nuevo: bool,
+        /// **La escena que hay que MODIFICAR**, tal cual el modelo la
+        /// escribio, o vacio para componer una de cero.
+        ///
+        /// Lo pidio Moebius el 27-dic: afinar lo que ya hay con otra palabra,
+        /// «para asi hacer diseños mas completos». La `palabra` de una escena
+        /// afinada es **toda la cadena** («calculadora | con teclas grandes»),
+        /// asi que cada paso tiene su propia entrada en la cache y deshacer el
+        /// ultimo es leerla, no volver a componer.
+        #[serde(default)]
+        sobre: String,
     },
     /// Is the server up, and is the model loaded yet?
     Estado,

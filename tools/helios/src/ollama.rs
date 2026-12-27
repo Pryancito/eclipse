@@ -52,6 +52,9 @@ pub const CTX: u32 = 8192;
 /// Lo que se le reserva a la instruccion dentro de esa ventana, para que el
 /// tope de generacion no se la coma.
 pub const PARA_LA_INSTRUCCION: u32 = 2048;
+/// Y el techo de esa ventana: mas contexto es mas memoria de la tarjeta, y la
+/// suya la comparte con el modelo cargado.
+pub const MAX_CTX: u32 = 16384;
 
 /// What the server was configured with.
 #[derive(Clone, Debug)]
@@ -422,10 +425,14 @@ pub fn generar(
     palabra: &str,
     foco_titulo: &str,
     foco_app: &str,
+    sobre: &str,
     correccion: Option<&str>,
     avisa: &mut dyn FnMut(Avance),
 ) -> Result<Generacion, Fallo> {
     let mut prompt = instruccion(palabra, foco_titulo, foco_app);
+    if !sobre.trim().is_empty() {
+        prompt.push_str(&afinado(palabra, sobre));
+    }
     if let Some(c) = correccion {
         prompt.push_str(&format!(
             "\n\nYour previous scene was refused: {c}. Compose it again, fixed."
@@ -451,10 +458,12 @@ pub fn generar(
             // **La ventana, dicha a proposito.** El defecto de ollama son 4096
             // y la instruccion sola ocupa ~1700: la escena se cortaba a mitad
             // y llegaba vacia.
-            "num_ctx": cfg.ctx,
+            "num_ctx": ventana_para(cfg, &prompt),
             // Y el tope de generacion DENTRO de esa ventana, o se contradicen:
             // pedir mas fichas de las que caben es pedir que se corte.
-            "num_predict": cfg.ctx.saturating_sub(PARA_LA_INSTRUCCION).max(1024)
+            "num_predict": ventana_para(cfg, &prompt)
+                .saturating_sub(fichas_de(&prompt).max(PARA_LA_INSTRUCCION))
+                .max(1024)
         }
     });
     // Y la clave se AÑADE, en vez de ir puesta a nulo: ollama lee «esta o no
@@ -552,6 +561,51 @@ pub fn generar(
         escena: es,
         arreglos,
     })
+}
+
+/// Fichas que ocupa un texto, por lo alto.
+///
+/// No hay tokenizador aqui ni falta: lo que se necesita es **no quedarse
+/// corto**, y tres caracteres por ficha lo cumple de sobra en ingles y en JSON.
+pub fn fichas_de(texto: &str) -> u32 {
+    (texto.chars().count() / 3) as u32
+}
+
+/// La ventana que hace falta para esta peticion.
+///
+/// **Afinar mete la escena entera en la instruccion**, asi que la ventana de
+/// siempre se queda corta justo cuando mas hace falta: la instruccion pasa de
+/// ~1700 fichas a ~1700 mas la escena. Crece con ella, hasta [`MAX_CTX`].
+pub fn ventana_para(cfg: &Config, prompt: &str) -> u32 {
+    let quiere = fichas_de(prompt).saturating_mul(2).saturating_add(2048);
+    cfg.ctx.max(quiere).min(MAX_CTX)
+}
+
+/// Lo que se le anade a la instruccion para **afinar una escena que ya hay**.
+///
+/// Lo pidio Moebius el 27-dic: «que SUPER+'+' modifique el programa actual
+/// usando un nuevo prompt, para asi hacer disenos mas completos».
+///
+/// Dos decisiones:
+///
+/// - **La escena de partida va ENTERA**, tal cual el modelo la escribio. Un
+///   resumen («una calculadora con 18 botones») le haria componerla otra vez
+///   de cero, y lo que se pide es que la CAMBIE: los botones que ya estaban
+///   tienen que seguir donde estaban.
+/// - **Lo que se le pide es solo el ultimo paso.** La `palabra` que viaja es
+///   toda la cadena, porque es la clave de la cache, pero pedirle «calculadora
+///   | con teclas grandes» a la vez que se le da la calculadora hecha es
+///   pedirle dos cosas, y una de ellas ya esta.
+pub fn afinado(palabra: &str, sobre: &str) -> String {
+    let paso = palabra.rsplit('|').next().unwrap_or(palabra).trim();
+    format!(
+        "\n\nThis scene already exists and is what is on screen:\n\n{sobre}\n\n\
+         CHANGE IT so that it also is: «{paso}». Everything the scene \
+         already has stays unless the change is about it -- same shapes, same names, \
+         same places -- and what you write is the WHOLE scene again, changed, not the \
+         change on its own. Measure «ancho» and «alto» \
+         again at the end: a scene that grew needs a bigger window."
+    )
 }
 
 /// Si este modelo razona antes de contestar.
