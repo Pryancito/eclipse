@@ -483,6 +483,15 @@ debajo del puntero es peor que uno recortado por la ventana. El teclado sigue
 yendo a la ventana, no al popup. Lo que **no** hace todavía: servir dmabuf (se
 dice en el log en vez de pintar basura).
 
+Un cliente pide varias cosas **antes de dibujar nada**, así que sin ellas no
+es que la ventana salga vacía: es que el programa no arranca. `heliosc` ofrece
+el portapapeles (`wl_data_device_manager`), la selección primaria (el pegado
+con el botón central, que en un terminal no es un adorno), una **pantalla**
+(`wl_output`, que es la propia ventana y cambia de tamaño con ella) y el
+gestor de adornos, por el que dice que **los dibuja el servidor**: si no, foot
+pone su barra de título en una subsuperficie y el cuadro llegaría partido, y
+además labwc ya pone su marco alrededor.
+
 Como es **anidado** no toca DRM, ni sesión, ni dispositivos de entrada: por
 eso smithay entra aquí sin libseat ni libinput.
 
