@@ -559,6 +559,17 @@ sitio, con los bordes que diga. Ninguna ventana baja de 80 píxeles de lado:
 una ventana de dos píxeles no se puede volver a coger por ningún borde. Y
 **`Alt+Tab` trae la siguiente**, que con dos es ir y volver.
 
+**Maximizar, minimizar y cerrar.** `Super+flecha arriba` maximiza la ventana
+de arriba y vuelve a dejarla donde estaba (se apunta dónde y cuánto ocupaba
+antes, que es lo que significa restaurar), y `Super+Q` **le pide a ella** que
+se cierre, que es quien puede preguntar si se guarda lo que haya sin guardar.
+Lo mismo cuando lo pide el programa por protocolo o la barra por su botón.
+**Una ventana maximizada no tapa las barras**: ocupa lo que queda de pantalla
+descontando las capas que piden zona exclusiva, que es justo lo que `lunarbar`
+hace arriba y abajo; sin eso el terminal pierde sus dos primeras líneas y su
+barra de estado. **Minimizar no cierra nada**: la ventana sale de la pantalla
+y de los clics, sigue viva y vuelve entera desde su botón en la barra.
+
 **La barra ya tiene sus ventanas** (`zwlr_foreign_toplevel_manager_v1`, en
 `src/exteriores.rs`). `lunarbar` dibuja un botón por ventana abierta y los
 saca de ese protocolo; smithay no lo trae (sólo el `ext-foreign-toplevel-list`,
