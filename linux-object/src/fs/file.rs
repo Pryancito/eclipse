@@ -2312,6 +2312,11 @@ impl FileLike for File {
         if let Some(nvidia) = inode.downcast_ref::<super::devfs::NvidiaOpen>() {
             return Some(nvidia.subscribe_readiness(events, waker));
         }
+        // A profiler waiting for its queue of UVM events to fill up.
+        #[cfg(target_arch = "x86_64")]
+        if let Some(tools) = inode.downcast_ref::<super::devfs::nvidia_uvm::ToolsOpen>() {
+            return Some(tools.subscribe_readiness(events, waker));
+        }
         if let Some(master) = inode.downcast_ref::<super::pty::PtyMaster>() {
             return Some(master.subscribe_readiness(events, waker));
         }

@@ -127,8 +127,14 @@ Es lo que usan `ffmpeg -hwaccel cuda` y `-c:v h264_nvenc`/`hevc_nvenc`
 y lo que escribe se pierde, sin fallar. El RM lo hace con una reserva virtual
 `NVOS32_ALLOC_FLAGS_SPARSE`.
 
-**Aún no:** page tables UVM propias / GPU page faults / HMM. Tampoco hay
-`/dev/nvidia-uvm-tools`, el nodo de eventos y contadores para profilers.
+**Profilers** (`/dev/nvidia-uvm-tools`, minor 1): las colas de eventos y los
+contadores que abren CUPTI y Nsight para la memoria managed, con las dos
+versiones de `UvmEventEntry`. Llegan los movimientos de bloques en los dos
+sentidos y los faults de la CPU que traen uno de vuelta (sin `pc` ni marcas de
+tiempo de la GPU). Los demás eventos se pueden pedir y no llegan nunca, porque
+aquí no ocurren: faults de la GPU, thrashing, eviction, read duplication.
+
+**Aún no:** page tables UVM propias / GPU page faults / HMM.
 
 ## Prueba en la máquina
 

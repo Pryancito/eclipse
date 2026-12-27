@@ -1,4 +1,5 @@
-//! The ioctls of `/dev/nvidiactl`, `/dev/nvidia<N>` and `/dev/nvidia-uvm`.
+//! The ioctls of `/dev/nvidiactl`, `/dev/nvidia<N>`, `/dev/nvidia-uvm` and
+//! `/dev/nvidia-uvm-tools`.
 //!
 //! They are not dispatched through the inode's `io_control`, which sees
 //! neither the fd table nor the caller, and runs under the `File`'s lock:
@@ -16,7 +17,7 @@
 
 use super::*;
 use linux_object::fs::devfs::nvidia::{caller_name, gpu_mask, pin_user_pages, NvCaller};
-use linux_object::fs::devfs::nvidia_uvm::UvmOpen;
+use linux_object::fs::devfs::nvidia_uvm::{ToolsOpen, UvmOpen};
 use linux_object::fs::devfs::NvidiaOpen;
 use linux_object::thread::ThreadExt;
 
@@ -34,7 +35,8 @@ impl Syscall<'_> {
         let inode = file_like.downcast_ref::<File>()?.inode();
         let uvm = inode.downcast_ref::<UvmOpen>();
         let open = inode.downcast_ref::<NvidiaOpen>();
-        if uvm.is_none() && open.is_none() {
+        let tools = inode.downcast_ref::<ToolsOpen>();
+        if uvm.is_none() && open.is_none() && tools.is_none() {
             return None;
         }
         let proc = self.linux_process();
@@ -63,6 +65,9 @@ impl Syscall<'_> {
             pid: zircon.id() as u32,
             name: caller_name(&name),
         };
+        if let Some(tools) = tools {
+            return Some(tools.ioctl(request as u32, arg, &caller));
+        }
         match (uvm, open) {
             (Some(uvm), _) => {
                 // A CUDA program: its failing calls go to dmesg from now on,

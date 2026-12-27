@@ -103,8 +103,13 @@ and opens an NVENC session on the GPU's CUDA context. They are what
 its writes are lost, without failing. The RM does it with an
 `NVOS32_ALLOC_FLAGS_SPARSE` virtual allocation.
 
-**Not yet:** UVM's own page tables / GPU page faults / HMM. Nor is there a `/dev/nvidia-uvm-tools`, the
-node profilers read events and counters from.
+**Profilers** (`/dev/nvidia-uvm-tools`, minor 1): the event queues and counters
+CUPTI and Nsight open for managed memory, with both versions of `UvmEventEntry`.
+Blocks moving either way are told, and the CPU faults that bring one back (with
+no `pc` and no GPU time stamps). The other events can be asked for and never come,
+as they do not happen here: GPU faults, thrashing, eviction, read duplication.
+
+**Not yet:** UVM's own page tables / GPU page faults / HMM.
 
 ## Testing on the machine
 

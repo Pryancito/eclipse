@@ -20,6 +20,7 @@
 //! A fault takes the lock here and then the RM's gate, never the VA space's
 //! lock, whose holder may be waiting for either.
 
+use super::events::{now, Cause, Gpu, Listeners, Migration};
 use super::*;
 use core::sync::atomic::{AtomicU64, AtomicUsize};
 use zircon_object::vm::{Keeper, Watched};
@@ -42,6 +43,8 @@ pub(super) struct OnGpu {
     pub(super) h_va_space: u32,
     /// The range's system pages there, and its virtual object.
     pub(super) map: MemoryMapping,
+    /// The GPU's name for a profiler.
+    pub(super) gpu: Gpu,
 }
 
 #[derive(Default)]
@@ -66,10 +69,19 @@ pub(super) struct Blocks {
     /// is taken with the state locked, so no block leaves meanwhile.
     pins: AtomicUsize,
     state: spin::Mutex<State>,
+    listeners: Arc<Listeners>,
+    /// What a profiler is told of the range beside its moves: its range
+    /// group and its preferred location. A leaf.
+    policy: Mutex<(u64, Option<Uuid>)>,
 }
 
 impl Blocks {
-    pub(super) fn new(rm: Arc<dyn Rm>, base: u64, end: u64) -> Arc<Blocks> {
+    pub(super) fn new(
+        rm: Arc<dyn Rm>,
+        listeners: Arc<Listeners>,
+        base: u64,
+        end: u64,
+    ) -> Arc<Blocks> {
         Arc::new(Blocks {
             rm,
             base,
@@ -77,7 +89,28 @@ impl Blocks {
             away: AtomicUsize::new(0),
             pins: AtomicUsize::new(0),
             state: spin::Mutex::new(State::default()),
+            listeners,
+            policy: Mutex::new((managed::RANGE_GROUP_NONE, None)),
         })
+    }
+
+    /// The range's group and preferred location from now on.
+    pub(super) fn set_policy(&self, range_group: u64, preferred: Option<Uuid>) {
+        *self.policy.lock() = (range_group, preferred);
+    }
+
+    /// A block that moved, told to who listens.
+    fn tell(&self, gpu: Gpu, to_gpu: bool, cause: Cause, (address, bytes): (u64, u64), began: u64) {
+        let range_group = self.policy.lock().0;
+        self.listeners.migrated(&Migration {
+            gpu,
+            to_gpu,
+            cause,
+            address,
+            bytes,
+            began,
+            range_group,
+        });
     }
 
     /// The state, waited for while answering the other CPUs: its holder may
@@ -127,6 +160,7 @@ impl Blocks {
                 Ok(h_video) => h_video,
                 Err(status) => return no_video_memory(start, length, status),
             };
+            let began = now();
             self.away.fetch_add(1, Ordering::SeqCst);
             watched.hide(
                 ((start - self.base) / PAGE_4K) as usize,
@@ -140,6 +174,7 @@ impl Blocks {
                 nvctl::Moved::Done => {
                     state.gpu = Some(gpu.clone());
                     state.away.insert(n, h_video);
+                    self.tell(gpu.gpu, true, Cause::User, (start, length), began);
                     first_time(
                         &FIRST_AWAY,
                         "UVM_MIGRATE: the first block of managed memory moved to video memory; the CPU's next touch brings it back",
@@ -166,12 +201,18 @@ impl Blocks {
 
     /// Bring back every block `[from, to)` touches. The first that does not
     /// come stops it.
-    pub(super) fn bring(&self, from: u64, to: u64) -> ZxResult {
-        self.bring_with(from, to, &mut || Ok(()))
+    pub(super) fn bring(&self, from: u64, to: u64, cause: Cause) -> ZxResult {
+        self.bring_with(from, to, cause, &mut || Ok(()))
     }
 
     /// [`Blocks::bring`], and `then` before any of them can leave.
-    fn bring_with(&self, from: u64, to: u64, then: &mut dyn FnMut() -> ZxResult) -> ZxResult {
+    fn bring_with(
+        &self,
+        from: u64,
+        to: u64,
+        cause: Cause,
+        then: &mut dyn FnMut() -> ZxResult,
+    ) -> ZxResult {
         if rm_is_copying_here() {
             // The RM is waiting for this very copy, and a move is a call to
             // it; and whoever holds the state may be waiting for the RM.
@@ -191,6 +232,7 @@ impl Blocks {
             // With its client gone the video memory is too.
             let (_open, by) = gpu.ctl.caller(gpu.who).ok_or(ZxError::IO)?;
             for (n, h_video) in blocks {
+                let began = now();
                 let (moved, status) = self
                     .rm
                     .move_block(&by, &backwards(self.to_video(&gpu, n, h_video)));
@@ -206,6 +248,7 @@ impl Blocks {
                 self.rm.free(&by, gpu.h_client, h_video);
                 state.away.remove(&n);
                 self.away.fetch_sub(1, Ordering::SeqCst);
+                self.tell(gpu.gpu, false, cause, self.block(n), began);
             }
         }
         then()
@@ -216,7 +259,7 @@ impl Blocks {
         if !self.any_away() {
             return Ok(());
         }
-        self.bring(self.base, self.end)
+        self.bring(self.base, self.end, Cause::Coherence)
     }
 
     /// Give back the video memory of the blocks away with what is in it: the
@@ -282,7 +325,19 @@ impl Keeper for Blocks {
             self.base
                 .saturating_add((page as u64).saturating_mul(PAGE_4K))
         };
-        self.bring_with(at(first), at(end), then)
+        self.bring_with(at(first), at(end), Cause::Coherence, then)
+    }
+
+    fn touched(&self, page: usize, write: bool) {
+        // As in `bring_with`: whoever holds the state may wait for the RM.
+        if !self.listeners.any() || rm_is_copying_here() {
+            return;
+        }
+        let address = self.base + page as u64 * PAGE_4K;
+        if self.lock().away.contains_key(&(address / BLOCK)) {
+            let preferred = self.policy.lock().1;
+            self.listeners.cpu_faulted(address, write, preferred);
+        }
     }
 
     fn pinned(&self) {

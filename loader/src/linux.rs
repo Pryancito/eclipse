@@ -1242,6 +1242,7 @@ fn eclipse_gateway_call(proc: &Arc<Process>, num: u32, args: &[usize; 6]) -> isi
         dev_serve::ECLIPSE_DEV_MEMORY => {
             let to_client = args[5] & ECLIPSE_MEMORY_TO_CLIENT != 0;
             // The RM may be what the program waits in (`udrv-nvidia`).
+            #[cfg(target_arch = "x86_64")]
             let _copying = linux_object::fs::devfs::nvidia_uvm::RmCopy::begin();
             match dev_serve::asker(proc, args) {
                 Ok(vmar) => match copy_client_memory(&vmar, args[2], args[3], args[4], to_client) {

@@ -27,6 +27,11 @@ pub trait Keeper: Send + Sync {
     /// and then `then` is not run.
     fn at_home(&self, first: usize, end: usize, then: &mut dyn FnMut() -> ZxResult) -> ZxResult;
 
+    /// A fault, or whoever maps the page as one does, asks for `page`, for
+    /// writing when `write`; [`Keeper::at_home`] comes right after. Only
+    /// while [`Keeper::any_away`].
+    fn touched(&self, _page: usize, _write: bool) {}
+
     /// Some of the pages were pinned by somebody who reads and writes them
     /// by their physical address: they must not leave until [`Keeper::unpinned`].
     fn pinned(&self);
@@ -116,6 +121,10 @@ impl VMObjectTrait for Watched {
     fn commit_page(&self, page_idx: usize, flags: MMUFlags) -> ZxResult<PhysAddr> {
         // What leaves after this is `hide`'s to take back: the caller maps
         // the page only if `decommit_seq` stands still.
+        if self.keeper.any_away() {
+            self.keeper
+                .touched(page_idx, flags.contains(MMUFlags::WRITE));
+        }
         self.page_home(page_idx)?;
         self.pages.commit_page(page_idx, flags)
     }

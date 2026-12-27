@@ -84,12 +84,13 @@
 //! nothing served here relies on.
 //!
 //! UVM_DEINITIALIZE succeeds and does nothing, as there. Every command the
-//! module routes is served. The ones that neither
-//! make nor map a range are in the `tools` module. A command the
-//! module does not route is EINVAL, the module's
+//! module routes is served. The ones that neither make nor map a range are in
+//! the `tools` module, and a profiler's file, `/dev/nvidia-uvm-tools`, in the
+//! `events` one. A command the module does not route is EINVAL, the module's
 //! own answer: `uvm_ioctl` falls through to `uvm_test_ioctl`, which returns
-//! `-EINVAL` when `uvm_enable_builtin_tests` is off and from its default. A served call that fails is logged too, with its status, the
-//! first time each command fails with each status.
+//! `-EINVAL` when `uvm_enable_builtin_tests` is off and from its default. A
+//! served call that fails is logged too, with its status, the first time each
+//! command fails with each status.
 //!
 //! A command is a plain number (`UVM_IOCTL_BASE(i)` is `i` on Linux), not an
 //! `_IOC` encoding. A served one answers through its params' `rmStatus`, and
@@ -170,10 +171,13 @@ pub mod cmd {
 }
 
 mod blocks;
+mod events;
 mod managed;
 mod peer;
 mod tools;
 pub use blocks::RmCopy;
+use events::Listeners;
+pub use events::{ToolsOpen, UvmToolsDev};
 use managed::ManagedRange;
 
 /// `UVM_INITIALIZE_PARAMS`: `NvU64 flags`, `NV_STATUS rmStatus`.
@@ -844,6 +848,8 @@ pub struct UvmOpen {
     /// for the whole call.
     va_space: spin::Mutex<VaSpace>,
     rm: Arc<dyn Rm>,
+    /// The profilers told what its managed memory does.
+    listeners: Arc<Listeners>,
 }
 
 impl UvmOpen {
@@ -857,6 +863,7 @@ impl UvmOpen {
             fd_type: Mutex::new(FdType::Uninitialized),
             va_space: spin::Mutex::new(VaSpace::default()),
             rm,
+            listeners: Arc::default(),
         }
     }
 
@@ -2423,11 +2430,19 @@ pub fn create_node(root: &Arc<DevINode>) {
         zcore_drivers::klog_warn!("[nvidia-uvm] failed to mknod /dev/nvidia-uvm: {:?}", e);
         return;
     }
+    if let Err(e) = root.add("nvidia-uvm-tools", Arc::new(UvmToolsDev::new())) {
+        zcore_drivers::klog_warn!(
+            "[nvidia-uvm] failed to mknod /dev/nvidia-uvm-tools: {:?}",
+            e
+        );
+    }
     zcore_drivers::klog_warn!(
         "[nvidia-uvm] /dev/nvidia-uvm: cuInit's and cuCtxCreate's calls served, the rest logged"
     );
 }
 
+#[cfg(test)]
+mod events_tests;
 #[cfg(test)]
 mod managed_tests;
 #[cfg(test)]
