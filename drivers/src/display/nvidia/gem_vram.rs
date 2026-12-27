@@ -157,6 +157,31 @@ pub(super) struct Placed {
     pub device_memory: bool,
 }
 
+/// What the card itself says about its heap, for the refusal line above.
+///
+/// An ENOMEM out of `GEM_NEW` reaches the person as wgpu's «Not enough memory
+/// left.», and Mesa prints that for refusals that have nothing to do with
+/// memory. The card's own free figure, beside the size that was asked for, is
+/// what tells a full card from a ceiling inside this port -- Moebius hit
+/// exactly that on 27-dic, with 6662 of 8192 MiB owned by llama-server and no
+/// way to tell which it was. Empty for a sysmem object (the heap is host RAM,
+/// not the card's), and empty if the RM cannot answer: a failure to explain a
+/// failure says nothing worth a line.
+fn heap_note(device_instance: u32, sysmem: bool) -> alloc::string::String {
+    use alloc::string::String;
+    if sysmem {
+        return String::new();
+    }
+    match rm_init::fb_heap(device_instance) {
+        Ok((total_kb, free_kb)) => alloc::format!(
+            " -- the RM says {} MiB free of {} MiB on this card",
+            free_kb / 1024,
+            total_kb / 1024
+        ),
+        Err(_) => String::new(),
+    }
+}
+
 /// Allocate the object where `placement` says, and resolve its addresses.
 ///
 /// `window` makes sure the kernel's `phys_to_virt` alias of a BAR1 range is
@@ -179,18 +204,20 @@ pub(super) fn place(
         Ok(a) if a.alloc_status == 0 => a,
         Ok(a) => {
             crate::klog_warn!(
-                "[nouveau-uapi] GEM_NEW: RM alloc failed ({}), size={} status={:#x}",
+                "[nouveau-uapi] GEM_NEW: RM alloc failed ({}), size={} status={:#x}{}",
                 what,
                 t.size,
-                a.alloc_status
+                a.alloc_status,
+                heap_note(t.device_instance, sysmem)
             );
             return Err(nv::ENOMEM);
         }
         Err(status) => {
             crate::klog_warn!(
-                "[nouveau-uapi] GEM_NEW: gem_alloc ({}) failed, NV_STATUS={:#x}",
+                "[nouveau-uapi] GEM_NEW: gem_alloc ({}) failed, NV_STATUS={:#x}{}",
                 what,
-                status
+                status,
+                heap_note(t.device_instance, sysmem)
             );
             return Err(nv::ENOMEM);
         }

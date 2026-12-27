@@ -8793,6 +8793,10 @@ NV_STATUS eclipse_rm_gem_alloc(NvU32 gpuInstance, NvU32 ctxIdx, NvU64 size, NvU3
     NV_STATUS status;
     THREAD_STATE_NODE threadState;
     RsClient *pRsClient = NULL;
+    /* VRAM and sysmem take the RM's locks differently -- see the long note
+     * at the acquire below. */
+    const NvBool bVidmem = ((bSysmem & ECLIPSE_GEM_ALLOC_SYSMEM) == 0);
+    NvBool bGpuLocked = NV_FALSE;
 
     if (pOut == NULL)
     {
@@ -8828,24 +8832,58 @@ NV_STATUS eclipse_rm_gem_alloc(NvU32 gpuInstance, NvU32 ctxIdx, NvU64 size, NvU3
         return status;
     }
 
-    /* RMAPI_GPU_LOCK_INTERNAL (rmapi.c: bGpuLockInternal=NV_TRUE) assumes the
-     * caller already owns the GPU device lock and acquires neither the API nor
-     * the GPU lock itself. With only the API lock held, rmDeviceGpuLockIsOwner()
-     * is false, so any control RPC to GSP trips the rpc.c:9834 assert and RM then
-     * performs a mid-RPC SAFE_LOCK_UPGRADE -- acquiring the GPU lock out of order
-     * against the kernel VMAR spinlock, which deadlocks under SMP. Take the GPU
-     * lock up front (as eclipse_rm_exec_submit does) so the order is always
-     * API lock -> GPU lock -> VMAR, and the assert never fires. */
-    status = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_INIT);
-    if (status != NV_OK)
+    /* The GPU lock, and ONLY for the sysmem path.
+     *
+     * Sysmem (NV01_MEMORY_SYSTEM): RMAPI_GPU_LOCK_INTERNAL (rmapi.c:
+     * bGpuLockInternal=NV_TRUE) assumes the caller already owns the GPU
+     * device lock and acquires neither the API nor the GPU lock itself.
+     * With only the API lock held, rmDeviceGpuLockIsOwner() is false, so any
+     * control RPC to GSP trips the rpc.c:9834 assert and RM then performs a
+     * mid-RPC SAFE_LOCK_UPGRADE -- acquiring the GPU lock out of order
+     * against the kernel VMAR spinlock, which deadlocks under SMP. Take the
+     * GPU lock up front (as eclipse_rm_exec_submit does) so the order is
+     * always API lock -> GPU lock -> VMAR.
+     *
+     * VRAM (NV01_MEMORY_LOCAL_USER) is the opposite, and the RM says so
+     * itself. vidmemAllocResources allocates from PMA FIRST and only then
+     * takes the device GPU lock (video_mem.c:699), with the comment "Can't
+     * move locking up as PMA locks need to be taken first. Acquire the lock
+     * *only after* PMA is done allocating." If the lock is ALREADY held it
+     * takes the other branch and asserts:
+     *
+     *     Assertion failed: 0 @ video_mem.c:705
+     *
+     * which is what Moebius' dmesg of 27-dic is full of -- one of those per
+     * VRAM GEM_NEW that NVK makes. Holding it meant PMA ran under the GPU
+     * lock, the reverse of the order the RM states, so the recovery PMA
+     * leans on when VRAM is tight (scrub-wait, eviction, both of which
+     * deschedule and need other RM work to make progress) ran with every
+     * other RM user shut out. A card that still had free-but-unscrubbed
+     * pages then answered NV_ERR_NO_MEMORY, which Mesa turns into
+     * VK_ERROR_OUT_OF_DEVICE_MEMORY and wgpu prints as «Not enough memory
+     * left.» -- on a card with gigabytes free.
+     *
+     * So for VRAM, do what Linux's own userspace path does
+     * (rmapiAllocWithSecInfo through RMAPI_EXTERNAL): hold the API lock and
+     * let the RM take the GPU lock where it means to. The interface for
+     * "the caller holds the API lock, you take the GPU lock" is
+     * RMAPI_API_LOCK_INTERNAL (bApiLockInternal=NV_TRUE,
+     * bGpuLockInternal=NV_FALSE, rmapi.c:117). */
+    if (!bVidmem)
     {
-        rmapiLockRelease();
-        gpumgrThreadDisableExpandedGpuVisibility();
-        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
-        return status;
+        status = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_INIT);
+        if (status != NV_OK)
+        {
+            rmapiLockRelease();
+            gpumgrThreadDisableExpandedGpuVisibility();
+            threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+            return status;
+        }
+        bGpuLocked = NV_TRUE;
     }
 
-    pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+    pRmApi = rmapiGetInterface(bVidmem ? RMAPI_API_LOCK_INTERNAL
+                                       : RMAPI_GPU_LOCK_INTERNAL);
     _eclipse_rm_ctx_handles(gpuInstance, ctxIdx, &hOwnerClient, &hOwnerDevice);
     status = serverGetClientUnderLock(&g_resServ, hOwnerClient, &pRsClient);
     if (status != NV_OK)
@@ -8892,7 +8930,93 @@ NV_STATUS eclipse_rm_gem_alloc(NvU32 gpuInstance, NvU32 ctxIdx, NvU64 size, NvU3
     status = NV_OK; /* per-stage status carries the failure */
 
 unlock:
-    rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+    if (bGpuLocked)
+    {
+        rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+    }
+    rmapiLockRelease();
+    gpumgrThreadDisableExpandedGpuVisibility();
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    return status;
+}
+
+/*
+ * How much of this GPU's framebuffer heap the RM itself says is free, in KiB.
+ *
+ * This exists for ONE caller: the line a refused VRAM GEM_NEW leaves in the
+ * dmesg. «Not enough memory left.» is what Mesa and wgpu print for a whole
+ * family of unrelated refusals, so a person reading it cannot tell a card
+ * that is genuinely full from a ceiling somewhere in this port. The RM's own
+ * HEAP_FREE, next to the size that was asked for, is the whole difference.
+ *
+ * Read-only: NV2080_CTRL_CMD_FB_GET_INFO_V2, the same control step-8 runs,
+ * with the same locks (the RPC to GSP asserts rmDeviceGpuLockIsOwner).
+ * Answers NV_ERR_* and leaves the outputs alone if the GPU is not up.
+ */
+NV_STATUS eclipse_rm_fb_heap(NvU32 gpuInstance, NvU32 *pTotalKb, NvU32 *pFreeKb)
+{
+    OBJGPU *pGpu;
+    RM_API *pRmApi;
+    NV_STATUS status;
+    THREAD_STATE_NODE threadState;
+    GPU_MASK gpusLockedMask = 0;
+    NV2080_CTRL_FB_GET_INFO_V2_PARAMS fbParams;
+
+    if (pTotalKb == NULL || pFreeKb == NULL)
+    {
+        return NV_ERR_INVALID_ARGUMENT;
+    }
+    *pTotalKb = 0;
+    *pFreeKb = 0;
+
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+    status = gpumgrThreadEnableExpandedGpuVisibility();
+    if (status != NV_OK)
+    {
+        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+        return status;
+    }
+    pGpu = gpumgrGetGpu(gpuInstance);
+    if (pGpu == NULL || !pGpu->gspRmInitialized || pGpu->hInternalClient == 0)
+    {
+        gpumgrThreadDisableExpandedGpuVisibility();
+        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+        return (pGpu == NULL) ? NV_ERR_INVALID_ARGUMENT : NV_ERR_INVALID_STATE;
+    }
+    status = rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_INIT);
+    if (status != NV_OK)
+    {
+        gpumgrThreadDisableExpandedGpuVisibility();
+        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+        return status;
+    }
+    status = rmGpuGroupLockAcquire(pGpu->gpuInstance, GPU_LOCK_GRP_SUBDEVICE,
+                                   GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_INIT,
+                                   &gpusLockedMask);
+    if (status != NV_OK)
+    {
+        rmapiLockRelease();
+        gpumgrThreadDisableExpandedGpuVisibility();
+        threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+        return status;
+    }
+
+    pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
+    portMemSet(&fbParams, 0, sizeof(fbParams));
+    fbParams.fbInfoListSize = 2;
+    fbParams.fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE;
+    fbParams.fbInfoList[1].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE;
+    status = pRmApi->Control(pRmApi, pGpu->hInternalClient,
+                             pGpu->hInternalSubdevice,
+                             NV2080_CTRL_CMD_FB_GET_INFO_V2,
+                             &fbParams, sizeof(fbParams));
+    if (status == NV_OK)
+    {
+        *pTotalKb = fbParams.fbInfoList[0].data;
+        *pFreeKb = fbParams.fbInfoList[1].data;
+    }
+
+    rmGpuGroupLockRelease(gpusLockedMask, GPUS_LOCK_FLAGS_NONE);
     rmapiLockRelease();
     gpumgrThreadDisableExpandedGpuVisibility();
     threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);

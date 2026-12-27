@@ -2375,6 +2375,35 @@ pub fn gem_alloc(
     gem_alloc_with(device_instance, ctx_idx, size, flags)
 }
 
+/// What the RM itself says about this GPU's framebuffer heap, in KiB:
+/// `(total, free)`.
+///
+/// For ONE caller: the line a refused VRAM `GEM_NEW` leaves in the dmesg.
+/// «Not enough memory left.» is what Mesa and wgpu print for a whole family
+/// of refusals that have nothing to do with memory, so without the card's own
+/// free figure beside the size that was asked for, a person reading that line
+/// cannot tell a full card from a ceiling inside this port. Read-only
+/// (`NV2080_CTRL_CMD_FB_GET_INFO_V2`), and on the cold failure path only.
+pub fn fb_heap(device_instance: u32) -> Result<(u32, u32), NV_STATUS> {
+    let _gate = RmGate::lock();
+    let mut total: NvU32 = 0;
+    let mut free: NvU32 = 0;
+    let status = unsafe { eclipse_rm_fb_heap(device_instance, &mut total, &mut free) };
+    if status == NV_OK {
+        Ok((total, free))
+    } else {
+        Err(status)
+    }
+}
+
+extern "C" {
+    fn eclipse_rm_fb_heap(
+        device_instance: NvU32,
+        out_total_kb: *mut NvU32,
+        out_free_kb: *mut NvU32,
+    ) -> NV_STATUS;
+}
+
 /// [`gem_alloc`]'s `sysmem` as the flag the C takes it as.
 pub const GEM_ALLOC_SYSMEM: u32 = 1;
 /// VRAM in one physical run: what [`gem_map_bar1`] maps, and what the display

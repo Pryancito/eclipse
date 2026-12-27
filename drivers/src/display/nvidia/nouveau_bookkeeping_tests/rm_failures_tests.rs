@@ -356,7 +356,12 @@ fn a_gem_alloc_that_fails_as_a_call_is_enomem_and_counts_nothing() {
         Err(nv::ENOMEM)
     );
     FAKE_RM.lock().fail_gem_alloc_call = false;
-    assert_eq!(rm_calls_since(before), ["gem_alloc", "gem_alloc"]);
+    assert_eq!(
+        rm_calls_since(before),
+        // The VRAM one asks the card what it has left, for the refusal line;
+        // the GART one does not, because its heap is the host's RAM.
+        ["gem_alloc", "gem_alloc", "fb_heap"]
+    );
     assert_eq!(live.delta(), 0, "nothing counted");
     assert!(
         gpu.nouveau_gem.lock().iter().all(|o| o.owner_pid != A),
