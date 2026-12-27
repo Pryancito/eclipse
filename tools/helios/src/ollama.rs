@@ -113,6 +113,18 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
     );
     p.push_str(
         ".\n\
+         - What each measurement IS, so that a label does not promise \
+         something else: ",
+    );
+    p.push_str(
+        &escena::Serie::ALL
+            .iter()
+            .map(|s| format!("«{}» is {}", s.nombre(), s.unidad()))
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    p.push_str(
+        ". Write the unit in the label only if it is the one named here.\n\
          Bind one only where the scene is about measuring: a scene that is not needs no \
          measurement, and plain numbers in it are fine. What you must never do is invent a \
          number and show it as a reading of this machine.\n\

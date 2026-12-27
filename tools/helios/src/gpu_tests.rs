@@ -184,3 +184,18 @@ fn the_hand_switch_beats_the_card_asked_for() {
     std::env::remove_var("HELIOS_GPU");
     std::env::remove_var("HELIOS_TARJETA");
 }
+
+#[test]
+fn the_card_chosen_is_named_with_its_number() {
+    // Both of his cards answer «NVIDIA GeForce RTX 2060 SUPER (NVK TU1xx)»,
+    // so the number is the only thing in that line that says WHICH.
+    let _g = UNO_A_LA_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::remove_var("HELIOS_GPU");
+    std::env::set_var("HELIOS_TARJETA", "1");
+    let (cual, nombre) = elegir(&dos_tarjetas());
+    assert_eq!(cual, Some(1));
+    assert!(nombre.unwrap().starts_with("card 1, "));
+    std::env::remove_var("HELIOS_TARJETA");
+    let (_, por_defecto) = elegir(&dos_tarjetas());
+    assert!(por_defecto.unwrap().starts_with("card 0, "));
+}
