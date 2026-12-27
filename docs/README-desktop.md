@@ -447,6 +447,19 @@ impreso, Intro es el «=» y Retroceso borra una. La lista de acciones es
 cerrada, como la de formas: el modelo no escribe código, y nada de lo que
 escribe puede tocar ficheros, procesos ni red.
 
+**El tamaño de la ventana lo mide la escena.** `ancho` y `alto` son los dos
+últimos campos que el modelo escribe, **después de los elementos**: el esquema
+que se le da a ollama es la gramática de decodificación y ordena las claves,
+así que con el tamaño delante tenía que decir cuánto mide la ventana antes de
+haber escrito lo que va dentro, y era un número adivinado. Debajo hay una red:
+Helios calcula el rectángulo que ocupa todo lo que la escena dibuja —el ancho
+real de cada texto, y por dónde pasa lo que gira o va y viene— y deja el lienzo
+de ese tamaño, conservando como margen el aire que el modelo dejó arriba y a la
+izquierda. Así una escena grande abre una ventana grande en vez de salirse, y
+una escena pequeña no abre una ventana medio vacía. Y la ventana **nunca pasa
+del tamaño de la pantalla**: si no cabe se encoge guardando la proporción, que
+es la misma cuenta que hace el escalado.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro

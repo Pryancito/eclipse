@@ -212,6 +212,11 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          - Coordinates are pixels from the top-left of the scene, and everything must fit \
          inside «ancho» x «alto». «x» and «y» are a shape's top-left corner, except in a \
          «texto», where «y» is the BASELINE the letters sit on, as in SVG.\n\
+         - **«ancho» and «alto» come LAST, after the elements, so lay the scene out first \
+         and then MEASURE it.** They are the size of the window this scene opens, so they \
+         have to cover everything you drew, edges and labels included, plus the same \
+         margin you left at the top and on the left. Do not guess a round number up front: \
+         a window too small cuts the scene off, and one too large is mostly empty.\n\
          - The letters are monospaced and each one is ",
     );
     p.push_str(&format!("{:.2}", lunarbar::draw::TEXT_ADVANCE));

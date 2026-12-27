@@ -14,10 +14,12 @@ fn minima() -> Escena {
         alto: 240,
         fondo: "#000000".into(),
         frente: "#ffffff".into(),
+        // Llena el lienzo: una escena bien medida es la que no hace falta
+        // reencuadrar, y eso es lo que estos tests dan por hecho.
         elementos: vec![Elemento {
             tipo: "rect".into(),
-            ancho: 10.0,
-            alto: 10.0,
+            ancho: 320.0,
+            alto: 240.0,
             alfa: 1.0,
             ..Default::default()
         }],
@@ -480,7 +482,14 @@ fn one_shape_the_model_got_wrong_no_longer_costs_the_whole_window() {
     // Tolerantly, it is a scene with two shapes and a note about the third.
     let (es, arreglos) = Escena::leer_tolerante(json).unwrap();
     assert_eq!(es.elementos.len(), 2);
-    assert_eq!(arreglos.len(), 1);
+    assert_eq!(
+        arreglos
+            .iter()
+            .filter(|a| a.starts_with("element "))
+            .count(),
+        1,
+        "{arreglos:?}"
+    );
     assert!(
         arreglos[0].starts_with("element 0 («rect») was dropped"),
         "{:?}",
@@ -511,8 +520,10 @@ fn the_scenes_own_size_and_colours_are_repaired() {
     es.fondo = "rojo".into();
     es.frente = String::new();
     let dicho = es.sanear();
-    assert_eq!(es.ancho, MIN_LADO);
-    assert_eq!(es.alto, MAX_LADO);
+    // Y un tamaño imposible acaba siendo el de lo que la escena dibuja, que
+    // es mas util que el extremo del rango: lo pidio Moebius el 27-dic.
+    assert_eq!(es.ancho, 320);
+    assert_eq!(es.alto, 240);
     assert_eq!(es.fondo, fondo_por_defecto());
     assert_eq!(es.frente, frente_por_defecto());
     assert_eq!(es.revisar(), Ok(()));
@@ -978,4 +989,152 @@ fn una_pantalla_de_verdad_enseña_lo_que_guarda() {
     assert_eq!(est.muestra(&es.elementos[0]), Some("0"));
     est.pulsa(&es.elementos[1]);
     assert_eq!(est.muestra(&es.elementos[0]), Some("7"));
+}
+
+// ── el tamaño de la ventana ─────────────────────────────────────────────────
+
+/// **EL TAMAÑO SE ESCRIBE AL FINAL.** El esquema es la gramatica de
+/// decodificacion y ordena las claves: con «ancho» y «alto» delante, el modelo
+/// tenia que decir cuanto mide la ventana antes de haber escrito lo que va
+/// dentro. Lo pidio Moebius el 27-dic.
+#[test]
+fn el_tamaño_se_pide_despues_de_los_elementos() {
+    let e = esquema();
+    let claves: Vec<&str> = e["properties"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    let sitio = |k: &str| claves.iter().position(|c| *c == k).unwrap();
+    assert!(sitio("elementos") < sitio("ancho"), "{claves:?}");
+    assert!(sitio("elementos") < sitio("alto"), "{claves:?}");
+    // Y el titulo sigue el primero: nombrar la escena no exige haberla
+    // dibujado, y es lo que va en la barra de la ventana.
+    assert_eq!(claves[0], "titulo", "{claves:?}");
+}
+
+/// Lo que no cabe en la ventana hace la ventana mas grande. Es el sintoma que
+/// describio: «al hacer programas mas complejos no caben dentro de la
+/// ventana».
+#[test]
+fn una_escena_que_no_cabe_agranda_la_ventana() {
+    let mut es = minima();
+    es.ancho = 200;
+    es.alto = 200;
+    es.elementos = vec![Elemento {
+        tipo: "rect".into(),
+        x: 20.0,
+        y: 10.0,
+        ancho: 400.0,
+        alto: 300.0,
+        alfa: 1.0,
+        ..Default::default()
+    }];
+    let dicho = es.sanear();
+    // 20 + 400 de ancho, mas los 20 de margen que el mismo dejo a la
+    // izquierda; y 10 + 300 + 10 de alto.
+    assert_eq!((es.ancho, es.alto), (440, 320), "{dicho:?}");
+    assert_eq!(dicho.len(), 2, "{dicho:?}");
+    assert_eq!(es.revisar(), Ok(()));
+}
+
+/// Y una ventana con la escena en una esquina se encoge: «o el tamaño de la
+/// misma es incorrecto».
+#[test]
+fn una_ventana_casi_vacia_se_encoge_a_lo_que_hay() {
+    let mut es = minima();
+    es.ancho = 1200;
+    es.alto = 900;
+    es.elementos = vec![Elemento {
+        tipo: "boton".into(),
+        x: 10.0,
+        y: 10.0,
+        ancho: 180.0,
+        alto: 80.0,
+        texto: "7".into(),
+        tam: 20.0,
+        alfa: 1.0,
+        ..Default::default()
+    }];
+    es.sanear();
+    assert_eq!((es.ancho, es.alto), (200, 100));
+}
+
+/// El ancho de un texto es el de sus LETRAS, que son mas anchas de lo que el
+/// modelo cree: una etiqueta larga en el borde derecho es lo que se sale.
+#[test]
+fn un_texto_cuenta_lo_que_miden_sus_letras() {
+    let mut es = minima();
+    es.ancho = 100;
+    es.alto = 100;
+    es.elementos = vec![Elemento {
+        tipo: "texto".into(),
+        x: 0.0,
+        y: 40.0,
+        texto: "doce letras".into(),
+        tam: 20.0,
+        alfa: 1.0,
+        ..Default::default()
+    }];
+    es.sanear();
+    let ancho = (11.0 * 20.0 * lunarbar::draw::TEXT_ADVANCE).ceil() as u32;
+    assert_eq!(es.ancho, ancho, "no se conto el ancho de las letras");
+    // Y de alto: la «y» de un texto es su linea base, asi que sube «tam» y
+    // baja lo que cuelga una «g».
+    assert!(es.alto >= 45, "{} no cubre el texto", es.alto);
+}
+
+/// Lo que se mueve tiene que caber TAMBIEN cuando se ha movido: la ventana no
+/// cambia de tamaño a mitad de la animacion.
+#[test]
+fn lo_que_se_mueve_cuenta_por_donde_pasa() {
+    let mut es = minima();
+    es.ancho = 64;
+    es.alto = 64;
+    es.elementos = vec![Elemento {
+        tipo: "rect".into(),
+        x: 100.0,
+        y: 100.0,
+        ancho: 20.0,
+        alto: 20.0,
+        vaiven: "x".into(),
+        amplitud: 50.0,
+        periodo: 2.0,
+        alfa: 1.0,
+        ..Default::default()
+    }];
+    es.sanear();
+    // Llega hasta 100 + 20 + 50, y el margen de la izquierda es el suyo ya
+    // movido: 100 - 50.
+    assert_eq!(es.ancho, 220, "el vaiven se sale de la ventana");
+
+    let mut es = minima();
+    es.elementos = vec![Elemento {
+        tipo: "rect".into(),
+        x: 100.0,
+        y: 100.0,
+        ancho: 100.0,
+        alto: 20.0,
+        giro: 90.0,
+        alfa: 1.0,
+        ..Default::default()
+    }];
+    es.sanear();
+    // Girando sobre su centro barre el circulo de su diagonal: de 150 - r a
+    // 150 + r, con r la mitad de la diagonal.
+    let r = (100.0f32.powi(2) + 20.0f32.powi(2)).sqrt() / 2.0;
+    assert_eq!(es.ancho, (150.0 + r + (150.0 - r)).ceil() as u32);
+}
+
+/// Una escena de la que no se puede medir nada no deja de tener tamaño: lo que
+/// se puede hacer con el es que sea uno posible.
+#[test]
+fn sin_nada_que_medir_el_tamaño_solo_se_acota() {
+    let mut es = minima();
+    es.elementos.clear();
+    es.ancho = 99_999;
+    es.alto = 1;
+    let dicho = es.ajusta_el_lienzo();
+    assert_eq!((es.ancho, es.alto), (MAX_LADO, MIN_LADO), "{dicho:?}");
 }

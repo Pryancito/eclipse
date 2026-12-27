@@ -271,3 +271,40 @@ fn el_cursor_del_cajetin_no_se_mete_en_el_texto() {
     // justo el margen del campo.
     assert_eq!(super::caret_x(36, 190, false), 226);
 }
+
+/// Desde que el modelo mide la escena, su tamaño es el de lo que dibujo, y eso
+/// puede ser mas grande que el monitor: 4096 px de lado es un tamaño valido y
+/// no hay pantalla que los tenga. Una ventana asi la recorta el compositor, y
+/// lo que se pierde es el borde de abajo, que es justo donde acaba la escena.
+#[test]
+fn una_ventana_nunca_es_mas_grande_que_la_pantalla() {
+    // Sin pantalla conocida, el tamaño es el que pidio la escena.
+    assert_eq!(cabe_en_la_pantalla(2000, 1500, None), (2000, 1500));
+    assert_eq!(cabe_en_la_pantalla(2000, 1500, Some((0, 0))), (2000, 1500));
+
+    // Lo que cabe, se queda como esta: nada de encoger una ventana pequeña.
+    assert_eq!(
+        cabe_en_la_pantalla(640, 360, Some((1920, 1080))),
+        (640, 360)
+    );
+
+    // Y lo que no cabe se encoge GUARDANDO LA PROPORCION, que es la misma
+    // cuenta que hace luego el escalado: encogerla en un solo eje dejaria la
+    // escena entre dos bandas de fondo.
+    let (w, h) = cabe_en_la_pantalla(4096, 2048, Some((1920, 1080)));
+    assert!(w <= 1920 && h <= 1080, "{w}x{h} no cabe");
+    assert!(
+        ((w as f32 / h as f32) - 2.0).abs() < 0.01,
+        "{w}x{h} no guarda la proporcion"
+    );
+    // Con margen, para que no quede debajo de las barras del escritorio.
+    assert!(w < 1920, "{w} es toda la pantalla de ancho");
+
+    // Un monitor vertical acota por el otro lado.
+    let (w, h) = cabe_en_la_pantalla(2000, 2000, Some((1080, 1920)));
+    assert!(w <= 972 && h <= 972, "{w}x{h} no cabe de ancho");
+
+    // Y nunca por debajo de lo que la escena puede medir.
+    let (w, h) = cabe_en_la_pantalla(4096, 4096, Some((100, 100)));
+    assert!(w >= helios::escena::MIN_LADO && h >= helios::escena::MIN_LADO);
+}

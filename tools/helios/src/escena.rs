@@ -471,6 +471,63 @@ impl Elemento {
         Accion::de(&self.accion)
     }
 
+    /// El rectangulo que ocupa este elemento quieto, o `None` si no dibuja
+    /// nada que tenga sitio.
+    pub fn caja(&self) -> Option<(f32, f32, f32, f32)> {
+        let medio = self.grosor.max(0.0) / 2.0;
+        match self.clase()? {
+            // La «y» de un texto es su LINEA BASE, como en SVG: sube `tam` y
+            // baja lo que cuelgan la «g» y la «p».
+            Tipo::Texto => {
+                let ancho =
+                    self.texto.chars().count() as f32 * self.tam * lunarbar::draw::TEXT_ADVANCE;
+                Some((
+                    self.x,
+                    self.y - self.tam,
+                    self.x + ancho,
+                    self.y + self.tam * 0.25,
+                ))
+            }
+            Tipo::Campo | Tipo::Boton | Tipo::Rect | Tipo::Barra | Tipo::Grafica => {
+                Some((self.x, self.y, self.x + self.ancho, self.y + self.alto))
+            }
+            // Un trazo se pinta CENTRADO en su linea, asi que asoma medio
+            // grosor por fuera.
+            Tipo::Marco => Some((
+                self.x - medio,
+                self.y - medio,
+                self.x + self.ancho + medio,
+                self.y + self.alto + medio,
+            )),
+            Tipo::Disco => Some((
+                self.x,
+                self.y,
+                self.x + self.diametro,
+                self.y + self.diametro,
+            )),
+            Tipo::Anillo => Some((
+                self.x - medio,
+                self.y - medio,
+                self.x + self.diametro + medio,
+                self.y + self.diametro + medio,
+            )),
+            Tipo::Linea => Some((
+                self.x.min(self.x2) - medio,
+                self.y.min(self.y2) - medio,
+                self.x.max(self.x2) + medio,
+                self.y.max(self.y2) + medio,
+            )),
+            Tipo::Poligono => {
+                let p = self.puntos.first()?;
+                let mut c = (p[0], p[1], p[0], p[1]);
+                for q in &self.puntos {
+                    c = (c.0.min(q[0]), c.1.min(q[1]), c.2.max(q[0]), c.3.max(q[1]));
+                }
+                Some(c)
+            }
+        }
+    }
+
     /// Whether this element is a field: a `campo`, or a `texto` that carries a
     /// `nombre`, which is what a field was before `campo` existed and what
     /// every scene already in the cache still uses.
@@ -554,13 +611,6 @@ impl Escena {
         if self.titulo.chars().count() > 120 {
             self.titulo = self.titulo.chars().take(120).collect();
             dicho.push("its «titulo» was cut to 120 characters".into());
-        }
-        for (campo, v) in [("ancho", &mut self.ancho), ("alto", &mut self.alto)] {
-            if !(MIN_LADO..=MAX_LADO).contains(v) {
-                let antes = *v;
-                *v = (*v).clamp(MIN_LADO, MAX_LADO);
-                dicho.push(format!("«{campo}» was {antes} and is now {}", *v));
-            }
         }
         for (campo, v, def) in [
             ("fondo", &mut self.fondo, fondo_por_defecto()),
@@ -694,6 +744,91 @@ impl Escena {
                 }
             }
         });
+        // Y lo ultimo, con los elementos ya saneados: el lienzo es del tamaño
+        // de lo que hay dentro.
+        dicho.extend(self.ajusta_el_lienzo());
+        dicho
+    }
+
+    /// El rectangulo que ocupa todo lo que la escena dibuja, en pixeles de
+    /// escena: `(x0, y0, x1, y1)`.
+    ///
+    /// Incluye por donde PASA lo que se mueve, no solo donde esta quieto: una
+    /// forma con `vaiven` o `giro` que cabe en su sitio puede no caber medio
+    /// segundo despues, y la ventana ya no cambia de tamaño.
+    pub fn caja(&self) -> Option<(f32, f32, f32, f32)> {
+        let mut caja: Option<(f32, f32, f32, f32)> = None;
+        for el in &self.elementos {
+            let Some((mut x0, mut y0, mut x1, mut y1)) = el.caja() else {
+                continue;
+            };
+            if el.vaiven == "x" {
+                x0 -= el.amplitud.abs();
+                x1 += el.amplitud.abs();
+            } else if el.vaiven == "y" {
+                y0 -= el.amplitud.abs();
+                y1 += el.amplitud.abs();
+            }
+            if el.giro != 0.0 {
+                // Lo que gira barre el circulo que pasa por su esquina mas
+                // lejana del centro de giro.
+                let (cx, cy) = match el.centro {
+                    Some([cx, cy]) => (cx, cy),
+                    None => ((x0 + x1) / 2.0, (y0 + y1) / 2.0),
+                };
+                let r = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+                    .iter()
+                    .map(|(x, y)| ((x - cx).powi(2) + (y - cy).powi(2)).sqrt())
+                    .fold(0.0f32, f32::max);
+                x0 = cx - r;
+                x1 = cx + r;
+                y0 = cy - r;
+                y1 = cy + r;
+            }
+            caja = Some(match caja {
+                None => (x0, y0, x1, y1),
+                Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+            });
+        }
+        caja
+    }
+
+    /// Dejar el lienzo del tamaño de lo que hay dentro.
+    ///
+    /// **Lo pidio Moebius el 27-dic**: «al hacer programas mas complejos no
+    /// caben dentro de la ventana o el tamaño de la misma es incorrecto». El
+    /// modelo escribe `ancho` y `alto` DESPUES de los elementos (el esquema es
+    /// una gramatica y ordena las claves), asi que ya puede contarlos; esto es
+    /// la red de debajo, por si no los cuenta bien.
+    ///
+    /// El aire que el modelo dejo arriba y a la izquierda se CONSERVA como
+    /// margen: una escena que empieza en (20,20) sigue teniendo sus 20 px al
+    /// otro lado. Lo que se sale por la izquierda o por arriba no mueve nada,
+    /// porque mover los elementos cambiaria los clics y las acciones.
+    pub fn ajusta_el_lienzo(&mut self) -> Vec<String> {
+        let caja = self.caja();
+        let mut dicho = Vec::new();
+        for (campo, lados, v) in [
+            ("ancho", caja.map(|c| (c.2, c.0)), &mut self.ancho),
+            ("alto", caja.map(|c| (c.3, c.1)), &mut self.alto),
+        ] {
+            // Sin nada dibujable que medir, lo unico que se puede hacer con el
+            // tamaño es que este dentro de lo posible.
+            let quiere = match lados {
+                Some((borde, margen)) if (borde + margen.max(0.0)).is_finite() => {
+                    (borde + margen.max(0.0)).ceil() as i64
+                }
+                _ => *v as i64,
+            };
+            let quiere = quiere.clamp(MIN_LADO as i64, MAX_LADO as i64) as u32;
+            // Dos pixeles no son una ventana mal medida, y cada nota de estas
+            // va al log y vuelve al modelo.
+            if quiere == *v || (lados.is_some() && quiere.abs_diff(*v) <= 2) {
+                continue;
+            }
+            dicho.push(format!("«{campo}» was {} and is now {quiere}", *v));
+            *v = quiere;
+        }
         dicho
     }
 
@@ -1163,12 +1298,14 @@ pub fn esquema() -> serde_json::Value {
 
     let lado = || json!({ "type": "integer", "minimum": MIN_LADO, "maximum": MAX_LADO });
     let col = || json!({ "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" });
-    // The canvas first and its contents last, which is the order the scene is
-    // decided in and so the order the model is best at writing.
+    // **EL TAMAÑO VA AL FINAL, DESPUES DE LOS ELEMENTOS.** El esquema es la
+    // gramatica de decodificacion y ordena las claves, asi que con el tamaño
+    // delante el modelo tenia que decir cuanto mide la ventana ANTES de haber
+    // escrito lo que va dentro: un numero adivinado. Lo pidio Moebius el
+    // 27-dic -- «no caben dentro de la ventana o el tamaño de la misma es
+    // incorrecto» -- y esto es lo que le deja CONTARLO.
     let mut raiz: Map<String, Value> = Map::new();
     raiz.insert("titulo".into(), json!({ "type": "string" }));
-    raiz.insert("ancho".into(), lado());
-    raiz.insert("alto".into(), lado());
     raiz.insert("fondo".into(), col());
     raiz.insert("frente".into(), col());
     raiz.insert(
@@ -1180,9 +1317,11 @@ pub fn esquema() -> serde_json::Value {
             "items": { "anyOf": formas }
         }),
     );
+    raiz.insert("ancho".into(), lado());
+    raiz.insert("alto".into(), lado());
     json!({
         "type": "object",
-        "required": ["titulo", "ancho", "alto", "fondo", "frente", "elementos"],
+        "required": ["titulo", "fondo", "frente", "elementos", "ancho", "alto"],
         "additionalProperties": false,
         "properties": Value::Object(raiz)
     })
