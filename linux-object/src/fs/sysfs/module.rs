@@ -25,10 +25,10 @@ use super::*;
 use core::sync::atomic::{AtomicBool, Ordering};
 use kernel_hal::cmdline::NvidiaParams;
 
-static UVM_MIGRATE: AtomicBool = AtomicBool::new(false);
+static UVM_MIGRATE: AtomicBool = AtomicBool::new(true);
 
-/// Whether `cudaMemPrefetchAsync` moves managed memory to video memory. Off
-/// at boot: with it on, a prefetch of a GiB took a real machine down.
+/// Whether `cudaMemPrefetchAsync` moves managed memory to video memory, as it
+/// does on Linux. Off, a prefetch succeeds and moves nothing.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn uvm_migrate() -> bool {
     UVM_MIGRATE.load(Ordering::Relaxed)
@@ -316,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn uvm_migrate_is_off_until_root_writes_it() {
+    fn uvm_migrate_is_on_until_root_turns_it_off() {
         let f = SYS_ROOT
             .lookup_follow("module/nvidia/parameters/uvm_migrate", 4)
             .unwrap();
@@ -326,12 +326,13 @@ mod tests {
             let n = f.read_at(0, &mut b).unwrap();
             String::from(core::str::from_utf8(&b[..n]).unwrap())
         };
-        assert_eq!(read(), "N\n");
-        f.write_at(0, b"Y\n").unwrap();
         assert_eq!(read(), "Y\n");
-        assert!(f.write_at(0, b"perhaps\n").is_err());
-        f.write_at(0, b"0").unwrap();
+        f.write_at(0, b"N\n").unwrap();
         assert_eq!(read(), "N\n");
+        assert!(f.write_at(0, b"perhaps\n").is_err());
+        assert_eq!(read(), "N\n");
+        f.write_at(0, b"1").unwrap();
+        assert_eq!(read(), "Y\n");
     }
 
     #[test]
