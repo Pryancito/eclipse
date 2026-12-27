@@ -105,6 +105,17 @@ struct Visita {
     ruedas: Vec<f64>,
     /// Where the popup was told to be and how big, as Helios configured it.
     popup: Option<(i32, i32, i32, i32)>,
+    /// Every global Helios offers, by name.
+    globales: Vec<String>,
+    /// The registry, and the name of the decoration manager in it, so that a
+    /// test can bind it without binding everything.
+    reg: Option<cp::wl_registry::WlRegistry>,
+    deco_name: Option<u32>,
+    /// What the server said about who draws the decorations.
+    decoracion:
+        Option<wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Mode>,
+    /// The size the screen said it is.
+    modo: Option<(i32, i32)>,
     shm: Option<cp::wl_shm::WlShm>,
     wm: Option<xdg_wm_base::XdgWmBase>,
     /// The size Helios asked this window to be.
@@ -132,8 +143,16 @@ impl Dispatch<cp::wl_registry::WlRegistry, ()> for Visita {
             version,
         } = ev
         {
+            st.globales.push(interface.clone());
+            st.reg = Some(reg.clone());
+            if interface == "zxdg_decoration_manager_v1" {
+                st.deco_name = Some(name);
+            }
             match interface.as_str() {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
+                "wl_output" => {
+                    let _: cp::wl_output::WlOutput = reg.bind(name, version.min(2), qh, ());
+                }
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => st.wm = Some(reg.bind(name, version.min(2), qh, ())),
                 "wl_seat" => st.asiento = Some(reg.bind(name, version.min(5), qh, ())),
@@ -210,6 +229,47 @@ impl Dispatch<cp::wl_callback::WlCallback, ()> for Visita {
         _: &Connection,
         _: &QueueHandle<Visita>,
     ) {
+    }
+}
+
+impl
+    Dispatch<
+        wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        (),
+    > for Visita
+{
+    fn event(
+        st: &mut Self,
+        _: &wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1,
+        ev: wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Visita>,
+    ) {
+        use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1 as zd;
+        if let zd::Event::Configure {
+            mode: wayland_client::WEnum::Value(m),
+        } = ev
+        {
+            st.decoracion = Some(m);
+        }
+    }
+}
+
+wayland_client::delegate_noop!(Visita: ignore wayland_protocols::xdg::decoration::zv1::client::zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+
+impl Dispatch<cp::wl_output::WlOutput, ()> for Visita {
+    fn event(
+        st: &mut Self,
+        _: &cp::wl_output::WlOutput,
+        ev: cp::wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Visita>,
+    ) {
+        if let cp::wl_output::Event::Mode { width, height, .. } = ev {
+            st.modo = Some((width, height));
+        }
     }
 }
 
@@ -340,6 +400,7 @@ impl Banco {
         let dh = display.handle();
         let mut servidor = Anidado::nuevo(&dh);
         servidor.abre_el_seat(&dh);
+        servidor.abre_la_pantalla(&dh, 800, 600);
         let (del_cliente, del_servidor) = UnixStream::pair().expect("no socket pair");
         display
             .handle()
@@ -772,5 +833,88 @@ fn un_popup_se_dibuja_donde_pide_y_se_lleva_el_puntero() {
         en(&d, 3 + px as i64, 3 + py as i64),
         0x77,
         "the popup stayed drawn after it closed"
+    );
+}
+
+#[test]
+fn estan_los_globales_sin_los_que_un_terminal_no_arranca() {
+    // Found the hard way, and then the easy way. Moebius pointed foot at
+    // Helios and it died on the first one; the rest came out of running foot
+    // here against this very server, one refusal at a time:
+    //
+    //   err: wayland.c: no clipboard available (wl_data_device_manager ...)
+    //   err: wayland.c: no monitors available
+    //
+    // A client asks for these BEFORE it draws anything, so a compositor
+    // without them is not a compositor that looks empty -- it is one that
+    // nothing will start on.
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    for g in [
+        "wl_compositor",
+        "wl_shm",
+        "wl_seat",
+        "wl_output",
+        "xdg_wm_base",
+        "wl_data_device_manager",
+        "zwp_primary_selection_device_manager_v1",
+        "zxdg_decoration_manager_v1",
+    ] {
+        assert!(
+            b.visita.globales.iter().any(|x| x == g),
+            "Helios does not offer «{g}»; it offers {:?}",
+            b.visita.globales
+        );
+    }
+}
+
+#[test]
+fn la_pantalla_que_se_ofrece_es_la_propia_ventana() {
+    // A nested compositor has no monitor of its own, and a client that is
+    // told none refuses to start. The honest answer is the window.
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    assert_eq!(b.visita.modo, Some((800, 600)));
+    // And when labwc resizes Helios' window, the «monitor» changes with it.
+    b.servidor.configura(640, 480);
+    b.bombea();
+    assert_eq!(b.visita.modo, Some((640, 480)));
+}
+
+#[test]
+fn una_ventana_no_dibuja_sus_propios_adornos() {
+    // foot with CSDs puts its title bar in a SUBSURFACE, so its window would
+    // arrive in two pieces of which Helios composes one, and the frame would
+    // come up short by the height of a title bar. Saying «server side» is
+    // also the truth: labwc's decorations are already around this window.
+    use wayland_protocols::xdg::decoration::zv1::client::{
+        zxdg_decoration_manager_v1 as zm, zxdg_toplevel_decoration_v1 as zd,
+    };
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    let comp = b.visita.compositor.clone().unwrap();
+    let wm = b.visita.wm.clone().unwrap();
+    let gestor: zm::ZxdgDecorationManagerV1 = b.visita.reg.clone().expect("no registry").bind(
+        b.visita.deco_name.expect("no decoration manager"),
+        1,
+        &qh,
+        (),
+    );
+    let sup = comp.create_surface(&qh, ());
+    let xs = wm.get_xdg_surface(&sup, &qh, ());
+    let top = xs.get_toplevel(&qh, ());
+    let _deco = gestor.get_toplevel_decoration(&top, &qh, ());
+    sup.commit();
+    b.bombea();
+    assert_eq!(
+        b.visita.decoracion,
+        Some(zd::Mode::ServerSide),
+        "the client was not told to leave its decorations alone"
     );
 }

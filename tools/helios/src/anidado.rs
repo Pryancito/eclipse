@@ -32,6 +32,7 @@ use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
@@ -41,6 +42,14 @@ use smithay::wayland::compositor::{
     with_states, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
     SurfaceAttributes,
 };
+use smithay::wayland::selection::data_device::{
+    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+};
+use smithay::wayland::selection::primary_selection::{
+    PrimarySelectionHandler, PrimarySelectionState,
+};
+use smithay::wayland::selection::{SelectionHandler, SelectionTarget};
+use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
 };
@@ -162,11 +171,27 @@ pub struct Anidado {
     compositor: CompositorState,
     shm: ShmState,
     xdg: XdgShellState,
+    /// Announced only so that it can be refused: see `XdgDecorationHandler`.
+    _decoracion: smithay::wayland::shell::xdg::decoration::XdgDecorationState,
     /// Who is at the keyboard. Nothing is forwarded to the nested client
     /// yet, so this is empty; it is here because the xdg-shell of smithay
     /// does not compile without it (a popup grab is a seat grab), and it is
     /// where the input of the next batch goes.
     seat: SeatState<Anidado>,
+    /// The clipboard. Helios does not carry anything between the nested
+    /// client and labwc yet, but the global has to BE there: foot refuses to
+    /// start without it («no clipboard available»), which is the first thing
+    /// Moebius saw when he pointed a terminal at Helios.
+    datos: DataDeviceState,
+    /// The screen Helios offers: its own window, described as a monitor.
+    ///
+    /// A nested compositor has no monitor of its own, but a client asks for
+    /// one before it draws anything -- foot refuses to start with «no
+    /// monitors available» -- and for a window inside a window the honest
+    /// answer is the window.
+    pantalla: Output,
+    /// The middle-click paste, which in a terminal is not a nicety.
+    primaria: PrimarySelectionState,
     /// The windows that have asked to be on screen, oldest first. Helios
     /// shows the LAST one, which is the one most recently opened: a nested
     /// compositor that showed the first would hide every window after it.
@@ -197,7 +222,23 @@ impl Anidado {
             // always had to offer, and the two Helios itself draws in.
             shm: ShmState::new::<Anidado>(dh, Vec::new()),
             xdg: XdgShellState::new::<Anidado>(dh),
+            _decoracion: smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Anidado>(
+                dh,
+            ),
             seat: SeatState::new(),
+            datos: DataDeviceState::new::<Anidado>(dh),
+            primaria: PrimarySelectionState::new::<Anidado>(dh),
+            pantalla: Output::new(
+                "helios".into(),
+                PhysicalProperties {
+                    // No millimetres to give: there is no glass. Zero is what
+                    // a client reads as «unknown», which is the truth.
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Helios".into(),
+                    model: "nested".into(),
+                },
+            ),
             ventanas: Vec::new(),
             cuadro: None,
             popups: Vec::new(),
@@ -207,6 +248,38 @@ impl Anidado {
             raton: None,
             donde: None,
         }
+    }
+
+    /// Announce the screen, and say how big it is.
+    ///
+    /// The refresh rate is the one number here that is a polite fiction: a
+    /// client wants one and Helios does not go at the rhythm of the monitor,
+    /// by Moebius' own decision, so what is offered is the ordinary sixty
+    /// rather than a zero that some clients divide by.
+    pub fn abre_la_pantalla(&mut self, dh: &DisplayHandle, ancho: u32, alto: u32) {
+        self.pantalla.create_global::<Anidado>(dh);
+        self.mide_la_pantalla(ancho, alto);
+    }
+
+    /// The window changed size, so the «monitor» did.
+    pub fn mide_la_pantalla(&mut self, ancho: u32, alto: u32) {
+        let modo = Mode {
+            size: (ancho.max(1) as i32, alto.max(1) as i32).into(),
+            refresh: 60_000,
+        };
+        self.pantalla.change_current_state(
+            Some(modo),
+            Some(smithay::utils::Transform::Normal),
+            Some(Scale::Integer(1)),
+            Some((0, 0).into()),
+        );
+        self.pantalla.set_preferred(modo);
+    }
+
+    /// Tell a surface it is on Helios' screen, which is how a client learns
+    /// its scale and stops waiting to be told.
+    fn mete_en_la_pantalla(&self, s: &WlSurface) {
+        self.pantalla.enter(s);
     }
 
     /// Give the clients a keyboard and a pointer.
@@ -332,7 +405,8 @@ impl Anidado {
     }
 
     /// Tell every window how big it may be, and that it is active.
-    pub fn configura(&self, ancho: u32, alto: u32) {
+    pub fn configura(&mut self, ancho: u32, alto: u32) {
+        self.mide_la_pantalla(ancho, alto);
         for t in &self.ventanas {
             t.with_pending_state(|st| {
                 st.size = Some((ancho as i32, alto as i32).into());
@@ -478,6 +552,71 @@ impl SeatHandler for Anidado {
     fn cursor_image(&mut self, _: &Seat<Anidado>, _: CursorImageStatus) {}
 }
 
+impl smithay::wayland::output::OutputHandler for Anidado {}
+
+impl SelectionHandler for Anidado {
+    type SelectionUserData = ();
+
+    /// Helios is a client of labwc as well as a server, so a selection could
+    /// be carried between the two. It is not yet: a copy inside the nested
+    /// client reaches its own windows and no further.
+    fn new_selection(
+        &mut self,
+        _: SelectionTarget,
+        _: Option<smithay::wayland::selection::SelectionSource>,
+        _: Seat<Anidado>,
+    ) {
+    }
+}
+
+impl DataDeviceHandler for Anidado {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.datos
+    }
+}
+
+impl PrimarySelectionHandler for Anidado {
+    fn primary_selection_state(&self) -> &PrimarySelectionState {
+        &self.primaria
+    }
+}
+
+/// **Helios draws no decorations, and says so.**
+///
+/// Without this a client falls back to drawing its own, and foot's title bar
+/// is a SUBSURFACE -- so its window would arrive in two pieces, of which
+/// Helios composes one, and the frame would come up short by the height of a
+/// title bar. Saying «server side» is also the truth of the situation: this
+/// window already has labwc's decorations around it, and a second title bar
+/// inside the first is one too many.
+impl XdgDecorationHandler for Anidado {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        usa_las_nuestras(&toplevel);
+    }
+
+    fn request_mode(
+        &mut self,
+        toplevel: ToplevelSurface,
+        _: smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode,
+    ) {
+        usa_las_nuestras(&toplevel);
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        usa_las_nuestras(&toplevel);
+    }
+}
+
+/// Tell a window that its decorations are not its to draw.
+fn usa_las_nuestras(t: &ToplevelSurface) {
+    use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
+    t.with_pending_state(|st| st.decoration_mode = Some(Mode::ServerSide));
+    t.send_configure();
+}
+
+impl ClientDndGrabHandler for Anidado {}
+impl ServerDndGrabHandler for Anidado {}
+
 impl BufferHandler for Anidado {
     fn buffer_destroyed(&mut self, _: &WlBuffer) {}
 }
@@ -501,6 +640,7 @@ impl XdgShellHandler for Anidado {
             );
         });
         surface.send_configure();
+        self.mete_en_la_pantalla(surface.wl_surface());
         self.ventanas.push(surface);
         self.cambio = true;
         self.da_el_foco();
@@ -526,6 +666,7 @@ impl XdgShellHandler for Anidado {
         if surface.send_configure().is_err() {
             return;
         }
+        self.mete_en_la_pantalla(surface.wl_surface());
         self.popups.push(Ventanuca {
             surface,
             x: caja.loc.x,
@@ -638,6 +779,10 @@ fn distribucion_de(env: Option<&str>, fichero: Option<&str>) -> String {
 
 smithay::delegate_compositor!(Anidado);
 smithay::delegate_seat!(Anidado);
+smithay::delegate_data_device!(Anidado);
+smithay::delegate_output!(Anidado);
+smithay::delegate_primary_selection!(Anidado);
+smithay::delegate_xdg_decoration!(Anidado);
 smithay::delegate_shm!(Anidado);
 smithay::delegate_xdg_shell!(Anidado);
 

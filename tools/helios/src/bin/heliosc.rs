@@ -108,6 +108,7 @@ fn main() {
     let mut dh = display.handle();
     let mut servidor = Anidado::nuevo(&dh);
     servidor.abre_el_seat(&dh);
+    servidor.abre_la_pantalla(&dh, ancho, alto);
     let socket = match ListeningSocket::bind_auto("helios", 1..32) {
         Ok(s) => s,
         Err(e) => {
