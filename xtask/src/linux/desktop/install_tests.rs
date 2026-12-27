@@ -551,6 +551,9 @@ fn installed_elsewhere() -> String {
     source("xtask/src/linux/mod.rs")
         + &source("xtask/src/linux/portal.rs")
         + &source("xtask/src/linux/usb_writer.rs")
+        // Helios: `helios` is named by Super+H and installed from
+        // `linux/helios.rs`, which is where everything about it lives.
+        + &source("xtask/src/linux/helios.rs")
 }
 
 /// And the other way round: a wrapper nothing names is dead weight in the

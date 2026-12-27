@@ -672,6 +672,15 @@ fn every_boot_service_names_its_program_and_how_it_is_supervised() {
             "/usr/local/bin/eclipse-gtk-caches",
             "",
         ),
+        // Helios' server. `after = labwc` is when somebody might press the
+        // key, not a dependency: it talks to ollama and to a Unix socket and
+        // has no surface at all.
+        (
+            "heliosd",
+            "respawn",
+            "/usr/local/bin/eclipse-helios",
+            "labwc",
+        ),
         ("hunterd", "respawn", "/usr/local/bin/eclipse-hunterd", ""),
         (
             "labwc",
@@ -1646,6 +1655,7 @@ fn the_ollama_service_install_ollama_cuda_writes_follows_the_table_rules() {
 fn the_two_sessions_never_start_each_others_clients() {
     const LABWC: &[&str] = &[
         "gtk-caches",
+        "heliosd",
         "labwc",
         "lunarbar",
         "lunarbg",

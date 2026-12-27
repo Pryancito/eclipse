@@ -2459,6 +2459,11 @@ fn write_labwc_rc(rootfs: &Path) {
     <!-- Super+I: the control panel (lunarpanel), built from claves.d; pressed
          again, it closes. -->
     <keybind key="W-I"><action name="Execute"><command>/usr/local/bin/eclipse-panel</command></action></keybind>
+    <!-- Super+H: Helios. A box opens, you write a word, and a model on this
+         machine's own card composes the window that shows it. Super+Space
+         would have been the obvious key and is taken by the desktop menu
+         (above), so H, for Helios. Does nothing without `heliosd`. -->
+    <keybind key="W-H"><action name="Execute"><command>/usr/local/bin/helios</command></action></keybind>
     <!-- Ctrl+Shift+Esc: the system monitor (lunarmon), as on other desktops. -->
     <keybind key="C-S-Escape"><action name="Execute"><command>/usr/local/bin/eclipse-monitor</command></action></keybind>
     <keybind key="A-Tab"><action name="NextWindow"/></keybind>

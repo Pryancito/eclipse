@@ -1,0 +1,460 @@
+//! Drawing a scene: that it is total, and that motion is a function of time.
+//!
+//! A frame is checked by looking at the pixels, because what a drawing routine
+//! does is leave marks on a buffer and there is nothing else to assert on.
+
+use super::*;
+use crate::helios::escena::Elemento;
+
+fn escena(elementos: Vec<Elemento>) -> Escena {
+    Escena {
+        titulo: "t".into(),
+        ancho: 200,
+        alto: 100,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos,
+    }
+}
+
+/// How many pixels are not the background.
+fn marcados(cv: &Canvas) -> usize {
+    let (w, h) = (cv.width() as usize, cv.height() as usize);
+    let mut buf = vec![0u8; w * h * 4];
+    assert!(cv.blit_argb(&mut buf));
+    buf.as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+        .count()
+}
+
+fn pintada(es: &Escena) -> Canvas {
+    let mut cv = Canvas::try_new(es.ancho as usize, es.alto as usize).unwrap();
+    let m = Medidas::new(16);
+    pintar(&mut cv, es, &m);
+    cv
+}
+
+#[test]
+fn every_shape_there_is_leaves_marks_on_the_frame() {
+    let casos: Vec<(&str, Elemento)> = vec![
+        (
+            "texto",
+            Elemento {
+                tipo: "texto".into(),
+                x: 10.0,
+                y: 10.0,
+                tam: 20.0,
+                texto: "A".into(),
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "rect",
+            Elemento {
+                tipo: "rect".into(),
+                x: 10.0,
+                y: 10.0,
+                ancho: 50.0,
+                alto: 20.0,
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "rect redondeado",
+            Elemento {
+                tipo: "rect".into(),
+                x: 10.0,
+                y: 10.0,
+                ancho: 50.0,
+                alto: 20.0,
+                radio: 4.0,
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "marco",
+            Elemento {
+                tipo: "marco".into(),
+                x: 10.0,
+                y: 10.0,
+                ancho: 50.0,
+                alto: 20.0,
+                grosor: 2.0,
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "disco",
+            Elemento {
+                tipo: "disco".into(),
+                x: 10.0,
+                y: 10.0,
+                diametro: 30.0,
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "anillo",
+            Elemento {
+                tipo: "anillo".into(),
+                x: 10.0,
+                y: 10.0,
+                diametro: 30.0,
+                grosor: 3.0,
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "linea",
+            Elemento {
+                tipo: "linea".into(),
+                x: 5.0,
+                y: 5.0,
+                x2: 90.0,
+                y2: 80.0,
+                grosor: 2.0,
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "poligono",
+            Elemento {
+                tipo: "poligono".into(),
+                puntos: vec![[10.0, 10.0], [60.0, 10.0], [35.0, 50.0]],
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ),
+        (
+            "barra",
+            Elemento {
+                tipo: "barra".into(),
+                x: 10.0,
+                y: 10.0,
+                ancho: 100.0,
+                alto: 12.0,
+                serie: "cpu".into(),
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ),
+    ];
+    for (nombre, el) in casos {
+        let es = escena(vec![el]);
+        assert_eq!(es.revisar(), Ok(()), "{nombre} is not even a valid scene");
+        assert!(marcados(&pintada(&es)) > 0, "«{nombre}» drew nothing");
+    }
+}
+
+/// A graph with one sample has no line to draw, and must not try: the step
+/// between samples is a division by the gaps between them.
+#[test]
+fn a_graph_with_not_enough_history_draws_nothing_and_does_not_divide_by_zero() {
+    let es = escena(vec![Elemento {
+        tipo: "grafica".into(),
+        x: 0.0,
+        y: 0.0,
+        ancho: 100.0,
+        alto: 50.0,
+        serie: "t".into(),
+        muestras: 60,
+        alfa: 1.0,
+        ..Default::default()
+    }]);
+    let mut cv = Canvas::try_new(200, 100).unwrap();
+    let m = Medidas::new(60);
+    pintar(&mut cv, &es, &m);
+    assert_eq!(marcados(&cv), 0);
+    // With history, it draws.
+    let mut m = Medidas::new(60);
+    for _ in 0..10 {
+        m.cuadro(false);
+    }
+    let mut cv = Canvas::try_new(200, 100).unwrap();
+    pintar(&mut cv, &es, &m);
+    assert!(marcados(&cv) > 0, "a graph with ten samples drew nothing");
+}
+
+/// The painter must survive every scene `revisar` lets through, and the
+/// extremes are where it would not: zero sizes, points far off the canvas,
+/// alpha at both ends.
+#[test]
+fn the_painter_survives_the_worst_scene_the_bounds_allow() {
+    let es = escena(vec![
+        Elemento {
+            tipo: "rect".into(),
+            x: -5000.0,
+            y: -5000.0,
+            ancho: 1.0,
+            alto: 1.0,
+            alfa: 0.0,
+            ..Default::default()
+        },
+        Elemento {
+            tipo: "disco".into(),
+            x: 1.0e5,
+            y: 1.0e5,
+            diametro: 0.001,
+            alfa: 1.0,
+            ..Default::default()
+        },
+        Elemento {
+            tipo: "poligono".into(),
+            puntos: vec![[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+            alfa: 1.0,
+            ..Default::default()
+        },
+        Elemento {
+            tipo: "linea".into(),
+            x: 0.0,
+            y: 0.0,
+            x2: 1.0e6,
+            y2: -1.0e6,
+            grosor: 0.001,
+            alfa: 1.0,
+            ..Default::default()
+        },
+        Elemento {
+            tipo: "texto".into(),
+            texto: "{fps}{ms}{t}{cpu}{mem}".into(),
+            tam: 6.0,
+            alfa: 1.0,
+            ..Default::default()
+        },
+    ]);
+    assert_eq!(es.revisar(), Ok(()));
+    let _ = pintada(&es);
+}
+
+/// Motion is a function of `t` alone. This is what lets `--dump` show frame 37
+/// of an animation on a machine with no compositor and get the screen's frame.
+#[test]
+fn a_shape_sways_to_the_same_place_at_the_same_time() {
+    let el = Elemento {
+        tipo: "rect".into(),
+        x: 50.0,
+        y: 50.0,
+        ancho: 10.0,
+        alto: 10.0,
+        vaiven: "x".into(),
+        amplitud: 20.0,
+        periodo: 4.0,
+        alfa: 1.0,
+        ..Default::default()
+    };
+    // A quarter of the way through the period is the far end of the sway.
+    let (dx, dy) = desplazamiento(&el, 1.0);
+    assert!((dx - 20.0).abs() < 0.01, "dx was {dx}");
+    assert_eq!(dy, 0.0);
+    // Half way is back at the middle, and the same time gives the same place.
+    let (dx2, _) = desplazamiento(&el, 2.0);
+    assert!(dx2.abs() < 0.01, "dx was {dx2}");
+    assert_eq!(desplazamiento(&el, 1.0), (dx, dy));
+    // The other axis.
+    let mut ely = el.clone();
+    ely.vaiven = "y".into();
+    let (dx3, dy3) = desplazamiento(&ely, 1.0);
+    assert_eq!(dx3, 0.0);
+    assert!((dy3 - 20.0).abs() < 0.01);
+}
+
+#[test]
+fn a_shape_with_no_sway_or_no_period_does_not_move() {
+    let quieto = Elemento {
+        tipo: "rect".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    assert_eq!(desplazamiento(&quieto, 3.7), (0.0, 0.0));
+    let sin_periodo = Elemento {
+        vaiven: "x".into(),
+        amplitud: 10.0,
+        ..quieto.clone()
+    };
+    assert_eq!(desplazamiento(&sin_periodo, 3.7), (0.0, 0.0));
+}
+
+/// Turning by a whole number of turns is the identity, and turning by nothing
+/// touches nothing.
+#[test]
+fn a_full_turn_puts_every_point_back_where_it_was() {
+    let base = [(0.0f32, 0.0f32), (10.0, 0.0), (10.0, 10.0)];
+    let mut p = base;
+    girar(&mut p, 5.0, 5.0, 360.0);
+    for (a, b) in p.iter().zip(base.iter()) {
+        assert!(
+            (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01,
+            "{a:?} != {b:?}"
+        );
+    }
+    let mut q = base;
+    girar(&mut q, 5.0, 5.0, 0.0);
+    assert_eq!(q, base);
+}
+
+#[test]
+fn a_quarter_turn_moves_a_point_a_quarter_of_the_way_round() {
+    let mut p = [(10.0f32, 0.0f32)];
+    girar(&mut p, 0.0, 0.0, 90.0);
+    assert!(
+        p[0].0.abs() < 0.01 && (p[0].1 - 10.0).abs() < 0.01,
+        "{:?}",
+        p[0]
+    );
+}
+
+/// A bar reads the series over its full scale, and never outside the bar.
+#[test]
+fn a_bar_is_never_more_than_full_or_less_than_empty() {
+    let mut m = Medidas::new(8);
+    for _ in 0..4 {
+        m.cuadro(false);
+    }
+    let el = Elemento {
+        tipo: "barra".into(),
+        ancho: 100.0,
+        alto: 10.0,
+        serie: "t".into(),
+        maximo: 1.0e-9,
+        alfa: 1.0,
+        ..Default::default()
+    };
+    // The clock is already past a nanosecond, so this is over full scale.
+    assert_eq!(fraccion(&el, &m, Serie::T), 1.0);
+    let vacia = Elemento {
+        maximo: 1.0e6,
+        ..el.clone()
+    };
+    assert!(fraccion(&vacia, &m, Serie::T) < 0.001);
+}
+
+/// A bar with no `maximo` takes the series' own full scale, which is why a
+/// scene need not know that frames per second top out around 240.
+#[test]
+fn a_bar_without_a_full_scale_takes_the_series_own() {
+    let m = Medidas::new(4);
+    let el = Elemento {
+        tipo: "barra".into(),
+        ancho: 10.0,
+        alto: 10.0,
+        serie: "cpu".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    // CPU is a percentage, so an idle machine is near empty and not near full.
+    assert!(fraccion(&el, &m, Serie::Cpu) < 1.0);
+    assert_eq!(Serie::Cpu.escala(), 100.0);
+}
+
+/// Which way a bar fills is its shape's business, not a field the model has to
+/// get right.
+#[test]
+fn a_bar_wider_than_it_is_tall_fills_sideways_and_a_tall_one_fills_up() {
+    let ancha = escena(vec![Elemento {
+        tipo: "barra".into(),
+        x: 0.0,
+        y: 0.0,
+        ancho: 100.0,
+        alto: 10.0,
+        serie: "cpu".into(),
+        maximo: 100.0,
+        alfa: 1.0,
+        ..Default::default()
+    }]);
+    let alta = escena(vec![Elemento {
+        tipo: "barra".into(),
+        x: 0.0,
+        y: 0.0,
+        ancho: 10.0,
+        alto: 80.0,
+        serie: "cpu".into(),
+        maximo: 100.0,
+        alfa: 1.0,
+        ..Default::default()
+    }]);
+    // Both draw their well whatever the reading, which is the point: an empty
+    // bar is still a bar and not a hole in the scene.
+    assert!(marcados(&pintada(&ancha)) > 0);
+    assert!(marcados(&pintada(&alta)) > 0);
+}
+
+/// The centre a shape turns about, when the scene does not say.
+#[test]
+fn a_shape_turns_about_its_own_middle_unless_the_scene_says_otherwise() {
+    let r = Elemento {
+        tipo: "rect".into(),
+        x: 10.0,
+        y: 20.0,
+        ancho: 40.0,
+        alto: 20.0,
+        ..Default::default()
+    };
+    assert_eq!(centro(&r, Tipo::Rect), (30.0, 30.0));
+    let d = Elemento {
+        tipo: "disco".into(),
+        x: 0.0,
+        y: 0.0,
+        diametro: 10.0,
+        ..Default::default()
+    };
+    assert_eq!(centro(&d, Tipo::Disco), (5.0, 5.0));
+    let l = Elemento {
+        tipo: "linea".into(),
+        x: 0.0,
+        y: 0.0,
+        x2: 10.0,
+        y2: 20.0,
+        ..Default::default()
+    };
+    assert_eq!(centro(&l, Tipo::Linea), (5.0, 10.0));
+    let p = Elemento {
+        tipo: "poligono".into(),
+        puntos: vec![[0.0, 0.0], [6.0, 0.0], [0.0, 6.0]],
+        ..Default::default()
+    };
+    assert_eq!(centro(&p, Tipo::Poligono), (2.0, 2.0));
+    let dicho = Elemento {
+        centro: Some([1.0, 2.0]),
+        ..r
+    };
+    assert_eq!(centro(&dicho, Tipo::Rect), (1.0, 2.0));
+}
+
+/// An element whose colour the scene left out takes the scene's foreground,
+/// not black on black.
+#[test]
+fn an_element_with_no_colour_of_its_own_is_still_visible() {
+    let es = escena(vec![Elemento {
+        tipo: "rect".into(),
+        x: 0.0,
+        y: 0.0,
+        ancho: 50.0,
+        alto: 50.0,
+        alfa: 1.0,
+        ..Default::default()
+    }]);
+    assert!(es.elementos[0].color.is_empty());
+    assert!(marcados(&pintada(&es)) > 0);
+}
+
+/// An element the painter cannot classify is skipped, not drawn as something
+/// else. It cannot arrive through `Escena::leer`, but `pintar` is public and
+/// the frame must survive one.
+#[test]
+fn an_element_the_painter_does_not_know_is_skipped() {
+    let es = escena(vec![Elemento {
+        tipo: "nada".into(),
+        alfa: 1.0,
+        ..Default::default()
+    }]);
+    assert_eq!(marcados(&pintada(&es)), 0);
+}

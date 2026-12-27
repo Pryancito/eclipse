@@ -40,6 +40,7 @@ pub mod draw;
 pub mod faro;
 pub mod files;
 pub mod fileops;
+pub mod helios;
 pub mod hunter;
 pub mod identidad;
 pub mod llaves;
