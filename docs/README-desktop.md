@@ -459,16 +459,32 @@ cd tools/helios && cargo build --release --bin heliosc --features compositor
 WAYLAND_DISPLAY=helios-1 foot       # o cualquier otro programa de Wayland
 ```
 
-`--tam ANCHOxALTO` fija el tamaño; `Esc` cierra. Lo que **sí** hace esta
-primera entrega: acepta clientes, les dice de qué tamaño es su ventana y que
-está activa, copia sus píxeles cuadro a cuadro (`wl_shm`, `Argb8888` y
-`Xrgb8888`), les devuelve el buffer y les contesta al `frame`, que es lo que
-un programa espera para dibujar el siguiente. Lo que **no** hace todavía:
-**no reenvía la entrada** —un terminal se ve pero no escribe—, no coloca los
-popups y no sirve dmabuf (se dice en el log en vez de pintar basura). Como es
-**anidado** no toca DRM, ni sesión, ni dispositivos de entrada: por eso
-smithay entra aquí sin libseat ni libinput, y su única biblioteca de C es
-libxkbcommon, que labwc ya necesita.
+`--tam ANCHOxALTO` fija el tamaño. **Para compilarlo hace falta
+`libxkbcommon-dev`** (`sudo apt install -y libxkbcommon-dev`), que es lo único
+de C que trae smithay; la biblioteca en sí ya viaja en la imagen porque labwc
+la necesita, así que para **ejecutarlo** no hay nada que añadir.
+
+Qué hace: acepta clientes, les dice de qué tamaño es su ventana y que está
+activa, copia sus píxeles cuadro a cuadro (`wl_shm`, `Argb8888` y `Xrgb8888`),
+les devuelve el buffer y les contesta al `frame`, que es lo que un programa
+espera para dibujar el siguiente. Y **les reenvía el teclado y el ratón**: lo
+que labwc manda a esa ventana sale hacia el cliente, con el puntero traducido
+al sistema de coordenadas de su cuadro y el teclado con **la distribución de
+la sesión** (`XKB_DEFAULT_LAYOUT`, o `/etc/eclipse/keyboard`), que si no cada
+«ñ» saldría cambiada. **Ninguna tecla es de `heliosc`**: todas son del
+cliente, porque un terminal necesita hasta el `Esc`; la ventana se cierra como
+cualquier otra, desde labwc.
+
+Los **popups** (menús, tooltips) se dibujan **donde los pide el positioner del
+propio cliente**, sobre su ventana, y el puntero va al de más arriba que esté
+bajo él, con las coordenadas de ese popup. Helios **no los mueve** para que
+quepan: aquí no hay borde de pantalla del que apartarlos, y un menú movido de
+debajo del puntero es peor que uno recortado por la ventana. El teclado sigue
+yendo a la ventana, no al popup. Lo que **no** hace todavía: servir dmabuf (se
+dice en el log en vez de pintar basura).
+
+Como es **anidado** no toca DRM, ni sesión, ni dispositivos de entrada: por
+eso smithay entra aquí sin libseat ni libinput.
 
 El layout empieza en `es` (consola, labwc y Xwayland). Se cambia en caliente
 con `eclipse-kbd toggle` (o `es`/`us`), el atajo `Super+K`, la píldora **ES/US**

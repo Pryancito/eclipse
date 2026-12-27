@@ -26,10 +26,16 @@
 //! rows is twenty lines and no dependency. A client that offers only dmabuf
 //! is not served -- it is told so -- and that is the honest state of it.
 
-use smithay::input::{SeatHandler, SeatState};
+use smithay::backend::input::ButtonState;
+use smithay::input::keyboard::{KeyboardHandle, Keycode, XkbConfig};
+use smithay::input::pointer::{
+    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle,
+};
+use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, DisplayHandle};
+use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     with_states, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
@@ -62,11 +68,19 @@ impl Cuadro {
     /// the window it is cropped; inside it, it is centred on the background
     /// already in `destino`.
     pub fn vuelca(&self, destino: &mut [u8], w: u32, h: u32) {
+        let Some((ox, oy)) = self.origen(w, h) else {
+            return;
+        };
+        self.vuelca_en(destino, w, h, ox as i64, oy as i64);
+    }
+
+    /// Draw this frame with its top-left corner at `(ox, oy)` of a window
+    /// `w` x `h`. A popup is drawn this way, beside its parent rather than in
+    /// the middle of the window.
+    pub fn vuelca_en(&self, destino: &mut [u8], w: u32, h: u32, ox: i64, oy: i64) {
         if self.ancho == 0 || self.alto == 0 {
             return;
         }
-        let ox = (w as i64 - self.ancho as i64) / 2;
-        let oy = (h as i64 - self.alto as i64) / 2;
         for y in 0..self.alto as i64 {
             let dy = y + oy;
             if dy < 0 || dy >= h as i64 {
@@ -85,6 +99,52 @@ impl Cuadro {
             }
         }
     }
+}
+
+impl Cuadro {
+    /// Where a point of Helios' window falls inside the client's frame, or
+    /// `None` if it falls on the background around it.
+    ///
+    /// The frame is centred and not scaled, so this is the offset of
+    /// `vuelca` read backwards. Without it every click would land in the
+    /// client's top-left corner, which is the kind of wrong that looks like
+    /// it works.
+    pub fn donde(&self, w: u32, h: u32, x: f64, y: f64) -> Option<(f64, f64)> {
+        let (ox, oy) = self.origen(w, h)?;
+        let (cx, cy) = (x - ox, y - oy);
+        (cx >= 0.0 && cy >= 0.0 && cx < self.ancho as f64 && cy < self.alto as f64)
+            .then_some((cx, cy))
+    }
+
+    /// The top-left corner of the client's frame inside Helios' window.
+    ///
+    /// This is what the pointer is given as the surface's position: smithay
+    /// subtracts it from the pointer's own place to get the coordinate the
+    /// client is told. Handing it the already-translated point instead
+    /// subtracts twice, and the client sees the pointer drift away from where
+    /// it really is -- which is how this was got wrong the first time.
+    pub fn origen(&self, w: u32, h: u32) -> Option<(f64, f64)> {
+        if self.ancho == 0 || self.alto == 0 {
+            return None;
+        }
+        Some((
+            ((w as f64 - self.ancho as f64) / 2.0).floor(),
+            ((h as f64 - self.alto as f64) / 2.0).floor(),
+        ))
+    }
+}
+
+/// A popup: a menu, a tooltip, the thing that opens beside a window.
+///
+/// It is kept beside the toplevel rather than inside a tree of surfaces,
+/// because that is all the shape Helios needs: a popup is drawn after its
+/// parent, at the place the client's positioner asked for.
+pub struct Ventanuca {
+    pub surface: PopupSurface,
+    /// Where it goes, relative to the parent window's own corner.
+    pub x: i32,
+    pub y: i32,
+    pub cuadro: Option<Cuadro>,
 }
 
 /// Per-client state. smithay keeps one of these for every program that
@@ -113,10 +173,19 @@ pub struct Anidado {
     pub ventanas: Vec<ToplevelSurface>,
     /// The last frame of the window on show.
     pub cuadro: Option<Cuadro>,
+    /// The popups that window has open, oldest first.
+    pub popups: Vec<Ventanuca>,
     /// Set when something changed that the screen has not got yet.
     pub cambio: bool,
     /// What a client that offers a buffer Helios cannot read is told, once.
     pub queja: Option<String>,
+    /// The keyboard Helios hands out, if xkb could build a keymap.
+    pub teclado: Option<KeyboardHandle<Anidado>>,
+    /// The pointer Helios hands out.
+    pub raton: Option<PointerHandle<Anidado>>,
+    /// Where the pointer was last seen inside the client's frame, so that a
+    /// click can be sent with a position even if nothing moved since.
+    pub donde: Option<(f64, f64)>,
 }
 
 impl Anidado {
@@ -131,9 +200,125 @@ impl Anidado {
             seat: SeatState::new(),
             ventanas: Vec::new(),
             cuadro: None,
+            popups: Vec::new(),
             cambio: false,
             queja: None,
+            teclado: None,
+            raton: None,
+            donde: None,
         }
+    }
+
+    /// Give the clients a keyboard and a pointer.
+    ///
+    /// Apart on purpose: a `Seat` needs the state it hangs off to be in its
+    /// final place, and a keyboard can fail (xkb builds the keymap by reading
+    /// files that a trimmed-down root may not carry). When it fails the
+    /// pointer still works, which is better than no input at all.
+    pub fn abre_el_seat(&mut self, dh: &DisplayHandle) {
+        let mut seat: Seat<Anidado> = self.seat.new_wl_seat(dh, "helios");
+        self.raton = Some(seat.add_pointer());
+        // The same layout the session uses. labwc is started with
+        // `XKB_DEFAULT_LAYOUT` (`es` in Eclipse), and a nested compositor
+        // that handed its clients a US keymap would turn every accented key
+        // into the wrong character -- and look like a bug in the client.
+        let distribucion = distribucion();
+        let xkb = XkbConfig {
+            layout: &distribucion,
+            ..XkbConfig::default()
+        };
+        match seat.add_keyboard(xkb, 200, 25) {
+            Ok(k) => self.teclado = Some(k),
+            Err(e) => {
+                self.queja = Some(format!(
+                    "no keyboard: xkb could not build a «{distribucion}» keymap ({e})"
+                ))
+            }
+        }
+    }
+
+    /// A key, as it arrived from labwc.
+    ///
+    /// The code is a Wayland keycode (evdev), and xkb counts from eight more
+    /// than that. smithay keeps the xkb state, so what is forwarded is the
+    /// key, never a character: the client applies its own keymap, as it does
+    /// when it talks to a real compositor.
+    pub fn tecla(&mut self, code: u32, pulsada: bool, tiempo: u32) {
+        let Some(k) = self.teclado.clone() else {
+            return;
+        };
+        let estado = if pulsada {
+            smithay::backend::input::KeyState::Pressed
+        } else {
+            smithay::backend::input::KeyState::Released
+        };
+        k.input::<(), _>(
+            self,
+            Keycode::new(code + 8),
+            estado,
+            SERIAL_COUNTER.next_serial(),
+            tiempo,
+            |_, _, _| smithay::input::keyboard::FilterResult::Forward,
+        );
+    }
+
+    /// Who the keys go to: the window on show.
+    pub fn da_el_foco(&mut self) {
+        let Some(k) = self.teclado.clone() else {
+            return;
+        };
+        let sup = self.arriba().map(|t| t.wl_surface().clone());
+        k.set_focus(self, sup, SERIAL_COUNTER.next_serial());
+    }
+
+    /// The pointer at a point of Helios' window.
+    pub fn raton_en(&mut self, w: u32, h: u32, x: f64, y: f64, tiempo: u32) {
+        let Some(p) = self.raton.clone() else { return };
+        let bajo = self.bajo(w, h, x, y);
+        self.donde = bajo.as_ref().map(|(_, (sx, sy))| (x - sx, y - sy));
+        let foco = bajo.map(|(s, o)| (s, o.into()));
+        p.motion(
+            self,
+            foco,
+            &MotionEvent {
+                location: (x, y).into(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: tiempo,
+            },
+        );
+        p.frame(self);
+    }
+
+    /// A pointer button, with the position the pointer was last at.
+    pub fn raton_boton(&mut self, boton: u32, pulsado: bool, tiempo: u32) {
+        let Some(p) = self.raton.clone() else { return };
+        if self.donde.is_none() {
+            return;
+        }
+        p.button(
+            self,
+            &ButtonEvent {
+                button: boton,
+                state: if pulsado {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+                serial: SERIAL_COUNTER.next_serial(),
+                time: tiempo,
+            },
+        );
+        p.frame(self);
+    }
+
+    /// A scroll, forwarded as it came.
+    pub fn rueda(&mut self, cuadro: AxisFrame) {
+        let Some(p) = self.raton.clone() else { return };
+        if self.donde.is_none() {
+            return;
+        }
+        p.axis(self, cuadro);
+        p.frame(self);
     }
 
     /// The window on show: the most recent one.
@@ -163,14 +348,63 @@ impl Anidado {
     /// ever: `wl_surface.frame` is how it asks «was that shown?», and a
     /// compositor that never answers is a window that never moves again.
     pub fn listo(&mut self, tiempo: u32) {
-        for t in &self.ventanas {
-            with_states(t.wl_surface(), |states| {
+        let suyas: Vec<WlSurface> = self
+            .ventanas
+            .iter()
+            .map(|t| t.wl_surface().clone())
+            .chain(self.popups.iter().map(|p| p.surface.wl_surface().clone()))
+            .collect();
+        for s in suyas {
+            with_states(&s, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 for cb in attrs.current().frame_callbacks.drain(..) {
                     cb.done(tiempo);
                 }
             });
         }
+    }
+
+    /// Draw everything Helios has into a window `w` x `h`: the client's own
+    /// frame, and then each popup over it, in the order they were opened.
+    pub fn compon(&self, destino: &mut [u8], w: u32, h: u32) {
+        let Some(c) = self.cuadro.as_ref() else {
+            return;
+        };
+        c.vuelca(destino, w, h);
+        let Some((ox, oy)) = c.origen(w, h) else {
+            return;
+        };
+        for p in &self.popups {
+            if let Some(pc) = p.cuadro.as_ref() {
+                pc.vuelca_en(
+                    destino,
+                    w,
+                    h,
+                    ox as i64 + p.x as i64,
+                    oy as i64 + p.y as i64,
+                );
+            }
+        }
+    }
+
+    /// What is under a point of Helios' window: the topmost popup that covers
+    /// it, else the client's own frame. The surface and the point in ITS
+    /// coordinates, and the surface's own corner for the pointer.
+    fn bajo(&self, w: u32, h: u32, x: f64, y: f64) -> Option<(WlSurface, (f64, f64))> {
+        let c = self.cuadro.as_ref()?;
+        let (ox, oy) = c.origen(w, h)?;
+        // Newest first: a menu opened over another is the one being used.
+        for p in self.popups.iter().rev() {
+            let Some(pc) = p.cuadro.as_ref() else {
+                continue;
+            };
+            let (px, py) = (ox + p.x as f64, oy + p.y as f64);
+            if x >= px && y >= py && x < px + pc.ancho as f64 && y < py + pc.alto as f64 {
+                return Some((p.surface.wl_surface().clone(), (px, py)));
+            }
+        }
+        c.donde(w, h, x, y)?;
+        Some((self.arriba()?.wl_surface().clone(), (ox, oy)))
     }
 }
 
@@ -190,9 +424,17 @@ impl CompositorHandler for Anidado {
     /// what lets the buffer go straight back -- a compositor that held onto
     /// it would stall a client that only has two.
     fn commit(&mut self, surface: &WlSurface) {
-        if !self.es_la_de_arriba(surface) {
+        let cual = if self.es_la_de_arriba(surface) {
+            Cual::Ventana
+        } else if let Some(i) = self
+            .popups
+            .iter()
+            .position(|p| p.surface.wl_surface() == surface)
+        {
+            Cual::Popup(i)
+        } else {
             return;
-        }
+        };
         let buffer = with_states(surface, |states| {
             let mut attrs = states.cached_state.get::<SurfaceAttributes>();
             match attrs.current().buffer.take() {
@@ -203,7 +445,10 @@ impl CompositorHandler for Anidado {
         let Some(buffer) = buffer else { return };
         match copia(&buffer) {
             Ok(c) => {
-                self.cuadro = Some(c);
+                match cual {
+                    Cual::Ventana => self.cuadro = Some(c),
+                    Cual::Popup(i) => self.popups[i].cuadro = Some(c),
+                }
                 self.cambio = true;
             }
             Err(e) => {
@@ -224,6 +469,13 @@ impl SeatHandler for Anidado {
     fn seat_state(&mut self) -> &mut SeatState<Anidado> {
         &mut self.seat
     }
+
+    fn focus_changed(&mut self, _: &Seat<Anidado>, _: Option<&WlSurface>) {}
+
+    /// The cursor the client asks for is ignored: Helios is a client of labwc
+    /// too, and labwc draws the pointer over this window. Setting one here
+    /// would be a second cursor that nobody sees.
+    fn cursor_image(&mut self, _: &Seat<Anidado>, _: CursorImageStatus) {}
 }
 
 impl BufferHandler for Anidado {
@@ -251,17 +503,42 @@ impl XdgShellHandler for Anidado {
         surface.send_configure();
         self.ventanas.push(surface);
         self.cambio = true;
+        self.da_el_foco();
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.ventanas.retain(|t| t != &surface);
         self.cuadro = None;
         self.cambio = true;
+        self.donde = None;
+        self.da_el_foco();
     }
 
-    /// Popups are not shown yet, and saying so is better than drawing a menu
-    /// that is not where the client thinks it is.
-    fn new_popup(&mut self, _: PopupSurface, _: PositionerState) {}
+    /// A menu, a tooltip: it is drawn where its own positioner asks, beside
+    /// its parent. Helios does not move it to fit the window -- there is no
+    /// screen edge here to keep it away from, and a popup moved out from
+    /// under the pointer is worse than one clipped by the window.
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let caja = positioner.get_geometry();
+        surface.with_pending_state(|st| {
+            st.geometry = caja;
+        });
+        if surface.send_configure().is_err() {
+            return;
+        }
+        self.popups.push(Ventanuca {
+            surface,
+            x: caja.loc.x,
+            y: caja.loc.y,
+            cuadro: None,
+        });
+        self.cambio = true;
+    }
+
+    fn popup_destroyed(&mut self, surface: PopupSurface) {
+        self.popups.retain(|p| p.surface != surface);
+        self.cambio = true;
+    }
 
     fn grab(
         &mut self,
@@ -323,7 +600,44 @@ fn copia(buffer: &WlBuffer) -> Result<Cuadro, String> {
     .map_err(|e| format!("the buffer could not be read: {e}"))?
 }
 
+/// Which of Helios' surfaces a commit is about.
+enum Cual {
+    Ventana,
+    Popup(usize),
+}
+
+/// The keyboard layout of the session: what labwc was started with, then
+/// what `eclipse-kbd` persisted, and failing both whatever xkb defaults to.
+fn distribucion() -> String {
+    distribucion_de(
+        std::env::var("XKB_DEFAULT_LAYOUT").ok().as_deref(),
+        std::fs::read_to_string("/etc/eclipse/keyboard")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// The choice itself, apart from where the two answers come from, so that it
+/// can be checked without touching the environment of the whole test run.
+fn distribucion_de(env: Option<&str>, fichero: Option<&str>) -> String {
+    if let Some(l) = env.map(str::trim).filter(|l| !l.is_empty()) {
+        return l.to_string();
+    }
+    // `/etc/eclipse/keyboard` is written by `eclipse-kbd` and can hold other
+    // preferences besides the layout, so only a bare word on the first line
+    // is believed.
+    if let Some(l) = fichero
+        .and_then(|c| c.lines().next())
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
+        return l.to_string();
+    }
+    XkbConfig::default().layout.to_string()
+}
+
 smithay::delegate_compositor!(Anidado);
+smithay::delegate_seat!(Anidado);
 smithay::delegate_shm!(Anidado);
 smithay::delegate_xdg_shell!(Anidado);
 
