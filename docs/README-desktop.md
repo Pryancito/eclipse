@@ -917,16 +917,27 @@ y el ratón de la máquina debajo en vez de una ventana:
 - **Las dos teclas suyas valen igual**: Super+Enter abre un terminal y
   Super+espacio el cajetín, aquí sin necesidad de pedirle nada a nadie, porque
   debajo no hay otro compositor que las conteste antes.
+- **Cada cuadro pide un pase de página** (`page_flip`), y si la tarjeta lo
+  rechaza, un modeset por cuadro, diciéndolo una vez. No es un adorno:
+  **escribir el buffer mapeado no pinta nada**, porque el KMS de Eclipse
+  presenta en `SETCRTC` y en `PAGE_FLIP` y copia el framebuffer entonces.
+  Medido en QEMU: sin esto la pantalla se quedaba en el primer cuadro (negro)
+  mientras Helios decía que pintaba.
 - **Tras el primer cuadro escribe `/run/helios-vivo`** (`HELIOS_VIVO` lo
   mueve). Es lo único que distingue «Helios pinta» de «Helios arrancó», y es
   lo que mira el envoltorio.
 - No va al ritmo del monitor (decisión suya): el bucle espera como mucho 16 ms
   y repinta, pase algo o no.
 
-**El arranque de verdad no se ha podido probar ni aquí ni en la CI**: no hay
-`/dev/dri` en un contenedor. Lo que sí está probado es cada decisión (qué
-conector, qué modo, dónde cae una fila de píxeles, el nombre de la marca) y
-que sin Helios la sesión vuelve a labwc.
+**Probado en QEMU, sobre el KMS emulado** (27-dic): `heliosc --sesion` abre
+`/dev/dri/card0`, elige el conector y el modo (1920x1080), hace el modeset y
+dice «primer cuadro pintado»; el kernel registra su scanout; **`lunarbg` se
+conecta a Helios como compositor de la sesión** (layer-shell, un output) y
+**su fondo sale en la pantalla del invitado**. Lo que ahí no se puede probar
+es la vuelta a labwc, porque labwc no viaja en la imagen `minimal`; eso lo
+prueba el xtask ejecutando el envoltorio de verdad. En este contenedor, sin
+QEMU, no hay `/dev/dri` ninguno, así que los tests cubren cada decisión (qué
+conector, qué modo, dónde cae una fila de píxeles, el nombre de la marca).
 
 `heliosc` se instala en la imagen construido con `--features sesion`, para el
 mismo triple gnu que `helios`: con `sesion` enlaza DRM, libinput, libseat y

@@ -776,9 +776,13 @@ fn en_la_maquina(_ancho: u32, _alto: u32) {
         }
         cuadro.fill(0);
         servidor.compon(&mut cuadro, ancho, alto);
-        if let Err(e) = pantalla.presenta(&cuadro) {
-            eprintln!("heliosc: no se pudo pintar: {e}");
-            return;
+        match pantalla.presenta(&cuadro) {
+            Ok(Some(q)) => eprintln!("heliosc: {q}"),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("heliosc: no se pudo pintar: {e}");
+                return;
+            }
         }
         servidor.listo(t);
         if !vivo {

@@ -154,6 +154,43 @@ pub struct Pantalla {
     buffer: smithay::reexports::drm::control::dumbbuffer::DumbBuffer,
     pub ancho: u32,
     pub alto: u32,
+    /// How this card is asked to show what was just written.
+    como: Como,
+}
+
+/// How a frame already written into the scanout buffer is PUT ON THE SCREEN.
+///
+/// Writing the mapped dumb buffer is not enough, and this was measured, not
+/// guessed: Eclipse's own KMS presents on `SETCRTC` and on `PAGE_FLIP` and
+/// copies the framebuffer then (see `linux-object`'s drm scheme), so a
+/// session that only writes the mapping sets the mode once and then paints a
+/// screen nobody ever reads. In QEMU that was a black screen that stayed
+/// black while Helios said it had painted every frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Como {
+    /// Ask for a page flip, which is what a compositor does.
+    Flip,
+    /// Set the mode again: what is left when the card refuses a flip.
+    Modeset,
+}
+
+/// What to do next after asking for a flip.
+///
+/// A card that refuses the flip is not a card that cannot present: every KMS
+/// driver takes a modeset, and a session that gave up at the first `EINVAL`
+/// would leave the screen on its first frame forever. So one refusal moves
+/// this session to modesets for good, rather than trying a flip per frame and
+/// paying for it 60 times a second.
+pub fn tras_el_flip(r: Result<(), String>) -> (Como, Option<String>) {
+    match r {
+        Ok(()) => (Como::Flip, None),
+        Err(e) => (
+            Como::Modeset,
+            Some(format!(
+                "the card refused a page flip ({e}); presenting with a modeset per frame"
+            )),
+        ),
+    }
 }
 
 impl Pantalla {
@@ -220,6 +257,7 @@ impl Pantalla {
             buffer,
             ancho,
             alto,
+            como: Como::Flip,
         })
     }
 
@@ -253,18 +291,44 @@ impl Pantalla {
     /// the monitor**, which is Moebius' standing decision for Helios, and no
     /// second buffer to flip to. The cost is tearing on a moving scene; the
     /// gain is that this path has nothing in it that can wedge.
-    pub fn presenta(&mut self, cuadro: &[u8]) -> Result<(), String> {
+    pub fn presenta(&mut self, cuadro: &[u8]) -> Result<Option<String>, String> {
         let (ancho, alto) = (self.ancho, self.alto);
         let pitch = {
             use smithay::reexports::drm::buffer::Buffer;
             self.buffer.pitch() as usize
         };
-        let mut mapa = self
-            .tarjeta
-            .map_dumb_buffer(&mut self.buffer)
-            .map_err(|e| format!("the scanout buffer cannot be mapped ({e})"))?;
-        vuelca_con_pitch(mapa.as_mut(), pitch, cuadro, ancho, alto);
-        Ok(())
+        {
+            let mut mapa = self
+                .tarjeta
+                .map_dumb_buffer(&mut self.buffer)
+                .map_err(|e| format!("the scanout buffer cannot be mapped ({e})"))?;
+            vuelca_con_pitch(mapa.as_mut(), pitch, cuadro, ancho, alto);
+        }
+        // And now ASK FOR IT TO BE SHOWN. Without this the mode is set once
+        // and the screen never changes again: see [`Como`].
+        let mut queja = None;
+        if self.como == Como::Flip {
+            use smithay::reexports::drm::control::PageFlipFlags;
+            let r = self
+                .tarjeta
+                .page_flip(self.crtc, self.fb, PageFlipFlags::empty(), None)
+                .map_err(|e| e.to_string());
+            let (como, q) = tras_el_flip(r);
+            self.como = como;
+            queja = q;
+        }
+        if self.como == Como::Modeset {
+            self.tarjeta
+                .set_crtc(
+                    self.crtc,
+                    Some(self.fb),
+                    (0, 0),
+                    &[self.conector],
+                    Some(self.modo),
+                )
+                .map_err(|e| format!("the card took neither a flip nor a modeset ({e})"))?;
+        }
+        Ok(queja)
     }
 }
 

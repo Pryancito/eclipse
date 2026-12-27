@@ -159,3 +159,25 @@ fn la_marca_de_vivo_es_la_que_espera_el_envoltorio() {
     assert_eq!(marca_de_vivo(), Path::new("/run/helios-vivo"));
     std::env::remove_var("HELIOS_VIVO");
 }
+
+/// Escribir el buffer mapeado NO pinta: el KMS de Eclipse presenta en
+/// `SETCRTC` y en `PAGE_FLIP` y copia el framebuffer entonces. Medido en
+/// QEMU: sin pedir el pase, la pantalla se quedaba en el primer cuadro
+/// (negro) mientras Helios decia que pintaba. Y una tarjeta que rechaza el
+/// flip no es una tarjeta que no pueda presentar: se pasa a modeset por
+/// cuadro y se dice UNA vez, en vez de pagar un rechazo 60 veces por segundo.
+#[test]
+fn un_flip_rechazado_pasa_a_modeset_y_lo_dice_una_vez() {
+    let (como, queja) = tras_el_flip(Ok(()));
+    assert_eq!(como, Como::Flip);
+    assert!(queja.is_none(), "un flip que vale no tiene nada que decir");
+
+    let (como, queja) = tras_el_flip(Err("EINVAL".into()));
+    assert_eq!(como, Como::Modeset, "el rechazo no deja la pantalla quieta");
+    let q = queja.expect("un rechazo se dice");
+    assert!(
+        q.contains("EINVAL"),
+        "la razon de la tarjeta, en el mensaje"
+    );
+    assert!(q.contains("modeset"), "y con que se sigue: {q}");
+}
