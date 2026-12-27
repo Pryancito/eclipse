@@ -20,5 +20,6 @@
   "frame-pointer": "always",
   "features": "-mmx,-sse,-sse2,+soft-float",
   "panic-strategy": "abort",
+  "llvm-args": ["-inline-threshold=325"],
   "stack-probes": { "kind": "inline" }
 }
