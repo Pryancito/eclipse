@@ -99,6 +99,10 @@ lunarbar = { path = "../lunarbar" }
 # on the card the SAME letters as on the CPU. lunarbar wraps it for its own
 # two cell sizes only, and a scene names any size.
 lunartext = { path = "../lunartext" }
+# El mismo tiny-skia que ya trae lunarbar, nombrado aqui para reescalar las
+# imagenes que se le mandan al modelo (decode_png/encode_png): no es una
+# dependencia nueva en el arbol, es la que ya esta.
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
 # Scenes in and out: what the model answers and what the cache keeps.
 serde = { version = "1.0", features = ["derive"] }
 # `preserve_order` is not a nicety: the schema in `escena::esquema()` is turned

@@ -61,6 +61,8 @@ pub mod exteriores;
 /// `gpu` feature, which the image turns on for `helios` alone.
 #[cfg(feature = "gpu")]
 pub mod gpu;
+/// Las imagenes que el modelo mira: del fichero a los bytes que se le mandan.
+pub mod imagen;
 /// The hardware under Helios when it is Eclipse's own session: libseat, DRM
 /// and libinput. Only with the `sesion` feature, which only the `heliosc` of
 /// the image is built with.

@@ -12,6 +12,7 @@ fn every_request_and_answer_survives_the_round_trip() {
             foco_app: "a".into(),
             de_nuevo: true,
             sobre: r#"{"titulo":"lo de antes"}"#.into(),
+            imagenes: vec!["/tmp/una.png".into()],
         },
     ];
     for p in pets {
@@ -56,12 +57,16 @@ fn a_request_with_only_a_word_in_it_is_a_valid_request() {
             foco_app,
             de_nuevo,
             sobre,
+            imagenes,
         } => {
             assert_eq!(palabra, "x");
             assert!(foco_titulo.is_empty() && foco_app.is_empty() && !de_nuevo);
             // Un cliente viejo no manda «sobre», y eso es «haz una escena
             // nueva»: el servidor no puede quedarse sin contestarle.
             assert!(sobre.is_empty());
+            // Y tampoco manda imagenes: el campo es nuevo y lo que habia
+            // antes sigue siendo una peticion valida.
+            assert!(imagenes.is_empty());
         }
         otra => panic!("parsed as {otra:?}"),
     }
