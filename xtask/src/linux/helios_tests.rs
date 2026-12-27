@@ -96,3 +96,92 @@ fn a_stale_gpu_client_makes_the_tree_stale_too() {
     let luego = SystemTime::now() + std::time::Duration::from_secs(60);
     assert!(!al_dia(musl, arch, luego));
 }
+
+// -- The session wrapper, run for real --------------------------------------
+//
+// This is the net that keeps a Helios that does not come up from leaving
+// Moebius' everyday machine with no screen, and it is a shell script: reading
+// it proves nothing. So these tests WRITE it, put a fake `heliosc` and a fake
+// `labwc` on the PATH, RUN it, and look at what happened.
+
+/// Run the session wrapper with `heliosc` and `labwc` replaced by the given
+/// scripts, and answer what the fake labwc left behind (`Some`) or not.
+fn corre_el_envoltorio(nombre: &str, heliosc: Option<&str>) -> (bool, String) {
+    let caja = caja(nombre);
+    write_session_wrapper(&caja);
+    let envoltorio = caja.join("eclipse-helios-sesion");
+    let _ = fs::set_permissions(
+        &envoltorio,
+        <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    );
+    // The fake labwc writes a file and ends: the wrapper `exec`s it, so its
+    // mark existing IS the fallback having happened.
+    let marca = caja.join("labwc-arranco");
+    let bin = caja.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(caja.join("tmp")).unwrap();
+    // The wrapper execs labwc by its full path, so the fake goes there and
+    // the whole run is pinned to a root of its own.
+    let local = caja.join("usr/local/bin");
+    fs::create_dir_all(&local).unwrap();
+    for sitio in [local.join("labwc"), bin.join("labwc")] {
+        fs::write(&sitio, format!("#!/bin/sh\ntouch {}\n", marca.display())).unwrap();
+        let _ = fs::set_permissions(
+            &sitio,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        );
+    }
+    if let Some(cuerpo) = heliosc {
+        fs::write(bin.join("heliosc"), format!("#!/bin/sh\n{cuerpo}\n")).unwrap();
+        let _ = fs::set_permissions(
+            bin.join("heliosc"),
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        );
+    }
+    let salida = std::process::Command::new("sh")
+        .arg(&envoltorio)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        // The wrapper's two absolute paths, pointed at this test's own box.
+        .env("HELIOS_RAIZ", caja.display().to_string())
+        .env("HELIOS_VIVO", caja.join("vivo").display().to_string())
+        .output()
+        .expect("el envoltorio no corrio");
+    let log = String::from_utf8_lossy(&salida.stdout).into_owned()
+        + &String::from_utf8_lossy(&salida.stderr);
+    let cayo = marca.exists();
+    let _ = fs::remove_dir_all(&caja);
+    (cayo, log)
+}
+
+#[test]
+fn sin_heliosc_la_sesion_cae_a_labwc() {
+    // An image built without the compositor feature: the session must not be
+    // a black screen, it must be labwc.
+    let (cayo, _) = corre_el_envoltorio("sin-heliosc", None);
+    assert!(cayo, "no arranco labwc cuando no hay heliosc");
+}
+
+#[test]
+fn si_helios_muere_antes_de_pintar_la_sesion_cae_a_labwc() {
+    let (cayo, _) = corre_el_envoltorio("muere", Some("exit 1"));
+    assert!(cayo, "no arranco labwc cuando Helios murio");
+}
+
+#[test]
+fn si_helios_se_cuelga_sin_pintar_la_sesion_cae_a_labwc() {
+    // The case that would have cost him a reboot into a black screen: the
+    // process is alive and well and never draws. Dying is the easy one.
+    let (cayo, _) = corre_el_envoltorio("cuelga", Some("sleep 600"));
+    assert!(cayo, "no arranco labwc cuando Helios se colgo sin pintar");
+}
+
+#[test]
+fn si_helios_pinta_la_sesion_es_suya() {
+    // It says it painted, then ends: labwc must NOT take over, or every
+    // Helios session would end up being labwc.
+    let (cayo, _) = corre_el_envoltorio(
+        "pinta",
+        Some("touch \"${HELIOS_VIVO:-/run/helios-vivo}\"; sleep 1"),
+    );
+    assert!(!cayo, "labwc se quedo con una sesion que Helios si pintaba");
+}

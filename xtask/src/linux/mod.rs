@@ -4950,6 +4950,7 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
         .unwrap();
 
         helios::write_wrapper(localbin);
+        helios::write_session_wrapper(localbin);
         fs::write(
             localbin.join("eclipse-lunarclip"),
             format!(

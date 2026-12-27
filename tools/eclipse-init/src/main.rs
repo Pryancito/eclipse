@@ -427,12 +427,17 @@ struct Service {
     /// produced the event nodes yet, keyboard and mouse stay dead for the
     /// whole session. Bounded so a genuinely input-less machine still boots.
     wait_path: Option<String>,
-    /// Desktop session this service belongs to (`labwc` or `xorg`). `None` means
-    /// session-agnostic (always started). A tagged service starts only when the
-    /// selected desktop (see [`selected_desktop`]) matches, so the same image
-    /// boots labwc on hardware and Xorg under `make qemu` purely from a
-    /// `desktop=` boot argument.
-    desktop: Option<String>,
+    /// Desktop sessions this service belongs to (`labwc`, `xorg`, `helios`).
+    /// Empty means session-agnostic (always started). A tagged service starts
+    /// only when the selected desktop (see [`selected_desktop`]) is one of
+    /// them, so the same image boots labwc on hardware and Xorg under
+    /// `make qemu` purely from a `desktop=` boot argument.
+    ///
+    /// A LIST and not one name because a client can belong to more than one
+    /// session: `heliosd` answers Super+H under labwc and under Helios'own
+    /// session, and one tag would have meant two copies of the same service
+    /// file drifting apart.
+    desktop: Vec<String>,
     /// If set, the service starts only when this token is present on the
     /// kernel command line. It is how a diagnostic can ship in every image and
     /// still cost a normal boot nothing: `cmdline = dbus.selftest` runs the
@@ -838,7 +843,7 @@ fn main() {
     if desktop == "none" {
         log("console/installer session: compositor services skipped");
     }
-    services.retain(|_, s| s.desktop.as_deref().is_none_or(|d| d == desktop));
+    services.retain(|_, s| s.desktop.is_empty() || s.desktop.contains(&desktop));
     // `cmdline = <token>`: opt-in services (diagnostics) stay out of a normal
     // boot entirely.
     services.retain(|name, s| match s.cmdline.as_deref() {
@@ -1668,7 +1673,8 @@ fn set_own_oom_score_adj(text: &str) {
 ///   after   = bar baz                 (optional; space-separated dep names.
 ///                                      `after = *` is every other service:
 ///                                      see `AFTER_EVERYTHING`)
-///   desktop = labwc | xorg            (optional; only start under that session)
+///   desktop = labwc,helios            (optional; only start under one of
+///                                      those sessions; comma or space)
 ///   cmdline = dbus.selftest           (optional; only start when the kernel
 ///                                      command line carries this token)
 ///   udriver = virtio-net@0            (optional; only start when the kernel
@@ -1686,7 +1692,7 @@ fn parse_service(name: &str, text: &str) -> Option<Service> {
     let mut kind = Kind::Oneshot;
     let mut after: Vec<String> = Vec::new();
     let mut requires: Vec<String> = Vec::new();
-    let mut desktop: Option<String> = None;
+    let mut desktop: Vec<String> = Vec::new();
     let mut cmdline: Option<String> = None;
     let mut udriver: Option<String> = None;
     let mut log_path: Option<String> = None;
@@ -1728,7 +1734,16 @@ fn parse_service(name: &str, text: &str) -> Option<Service> {
             }
             "after" => after = value.split_whitespace().map(String::from).collect(),
             "requires" => requires = value.split_whitespace().map(String::from).collect(),
-            "desktop" => desktop = Some(value.to_string()),
+            // Comma or whitespace: `desktop = labwc,helios` and
+            // `desktop = labwc helios` mean the same, because a file that
+            // reads either way is a file nobody has to remember.
+            "desktop" => {
+                desktop = value
+                    .split([',', ' ', '\t'])
+                    .filter(|t| !t.is_empty())
+                    .map(String::from)
+                    .collect()
+            }
             "cmdline" => cmdline = Some(value.to_string()),
             "udriver" => udriver = Some(value.to_string()),
             "log" => log_path = Some(value.to_string()),

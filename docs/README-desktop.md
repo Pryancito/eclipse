@@ -855,9 +855,9 @@ Ten en cuenta que los archivos bajo `/root/.config` y `/usr/share` los
 escribe `xtask` al construir el rootfs: los cambios persistentes deben
 hacerse en `xtask/src/linux/desktop.rs`.
 
-## Elegir la sesión: labwc o Xorg
+## Elegir la sesión: labwc, Xorg o Helios
 
-Eclipse trae dos sesiones de escritorio y `eclipse-init` (PID 1) arranca solo
+Eclipse trae tres sesiones de escritorio y `eclipse-init` (PID 1) arranca solo
 una, según este orden (gana el primero que aparezca):
 
 1. **Argumento de arranque** `desktop=<labwc|xorg>` en la cmdline del kernel
@@ -875,6 +875,28 @@ servicios de cada sesión llevan una etiqueta `desktop =` en su
 `*.service` (`/etc/eclipse/services/`): `seatd`/`labwc` son `desktop = labwc`,
 `xorg` es `desktop = xorg`, y los servicios sin etiqueta (p. ej. `network`)
 arrancan siempre.
+
+### La sesión de Helios (`desktop=helios`), y la red que la sujeta
+
+**Helios es la tercera sesión**, a elegir junto a labwc y X11; lo pidió
+Moebius el 27-dic. **labwc sigue siendo la de por defecto.** Se prueba con
+`desktop=helios` en la cmdline, que **se deshace reiniciando** sin tocar el
+disco; `/etc/eclipse/desktop` la haría persistente.
+
+Un compositor que no arranca deja la máquina **sin pantalla**, así que la
+sesión no lanza Helios a secas: `/usr/local/bin/eclipse-helios-sesion` arranca
+`heliosc --sesion` y **espera a que Helios diga que ha PINTADO** (el fichero
+`/run/helios-vivo`, que escribe él mismo tras su primer cuadro). Si en diez
+segundos no está —Helios murió, se colgó, o arrancó y nunca dibujó—, lo mata y
+**`exec`uta labwc en su lugar**, dejando dicho por qué en
+`/tmp/helios-sesion.log`. Morir es el caso fácil; **colgarse es el que
+costaría un reinicio a oscuras**, y los cuatro casos se prueban en el xtask
+corriendo el envoltorio de verdad contra un `heliosc` de mentira.
+
+Un servicio puede ser **de varias sesiones**: `desktop = labwc,helios` (coma o
+espacio). Así `heliosd` contesta a Super+H en las dos sin duplicar el fichero.
+Bajo Helios **todavía no** arrancan `lunarbg` ni `lunarbar`: les falta
+`wlr-foreign-toplevel`.
 
 `make vbox` arranca la **misma** sesión live que `make qemu` (`desktop=labwc`,
 initramfs con Mesa/labwc). El ISO (`make iso` / `./scripts/vbox-eclipse.sh --iso`)
