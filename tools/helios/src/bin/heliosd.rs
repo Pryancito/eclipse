@@ -461,6 +461,8 @@ mod tests {
                 servidor: "127.0.0.1:1".into(),
                 modelo: "m".into(),
                 espera: std::time::Duration::from_secs(1),
+                ctx: helios::ollama::CTX,
+                razona: Some(false),
             },
             cola: AtomicU32::new(0),
             modelo_listo: AtomicBool::new(false),
