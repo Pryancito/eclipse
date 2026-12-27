@@ -439,6 +439,25 @@ jobs:
             || (sudo apt-get update && sudo apt-get install -y libxkbcommon-dev)
           cargo test --manifest-path tools/helios/Cargo.toml \
             --features gpu,compositor -- --test-threads=1
+          # And `sesion`, the session back end (27-dic): the half of Helios
+          # that takes the machine's own screen, keyboard and mouse instead of
+          # a window inside labwc. It is a SECOND line and not another feature
+          # on the one above because it needs four more C libraries -- DRM,
+          # libinput, libseat and udev -- and `libudev-sys` PANICS in its
+          # build.rs without `libudev.pc`, so a missing `-dev` here has to be
+          # a red job and not a feature that quietly stops being compiled.
+          # There is no `/dev/dri` on a runner any more than in a container,
+          # so what these tests cover is every DECISION the back end makes:
+          # which connector (a disconnected one is not a screen to fall back
+          # to), which mode, where a row of pixels lands when the card's pitch
+          # is not the width times four, and the name of the mark the wrapper
+          # waits for before it hands the screen back to labwc.
+          sudo apt-get install -y libudev-dev libinput-dev libseat-dev \
+            libdrm-dev libgbm-dev libpixman-1-dev \
+            || (sudo apt-get update && sudo apt-get install -y libudev-dev \
+                libinput-dev libseat-dev libdrm-dev libgbm-dev libpixman-1-dev)
+          cargo test --manifest-path tools/helios/Cargo.toml \
+            --features sesion -- --test-threads=1
           # eclipse-dbusd, the session message bus: another standalone package
           # in `tools/` that no cargo line named, and the one where it cost the
           # most -- it already had 34 tests and not one of them had ever run in

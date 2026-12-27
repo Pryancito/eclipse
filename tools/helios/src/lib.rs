@@ -56,6 +56,11 @@ pub mod estado;
 pub mod gpu;
 pub mod medidas;
 pub mod ollama;
+/// The hardware under Helios when it is Eclipse's own session: libseat, DRM
+/// and libinput. Only with the `sesion` feature, which only the `heliosc` of
+/// the image is built with.
+#[cfg(feature = "sesion")]
+pub mod pantalla;
 pub mod pintor;
 /// The scene recorded as instances for the card. Only with the `gpu` feature.
 #[cfg(feature = "gpu")]

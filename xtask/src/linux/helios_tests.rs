@@ -185,3 +185,28 @@ fn si_helios_pinta_la_sesion_es_suya() {
     );
     assert!(!cayo, "labwc se quedo con una sesion que Helios si pintaba");
 }
+
+/// `heliosc` is not one of the two in [`BINARIOS`]: it is copied when it is
+/// there and only talked about when it is not, because a session that cannot
+/// start is one that gives the screen back to labwc, not a broken image.
+#[test]
+fn the_compositor_is_copied_when_built_and_only_talked_about_when_not() {
+    let t = caja("compositor");
+    let bin = t.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+
+    assert!(!copia_el_compositor(&bin, None), "nothing to copy");
+    assert!(!bin.join("heliosc").exists());
+
+    let nunca = t.join("no-esta").join("heliosc");
+    assert!(
+        !copia_el_compositor(&bin, Some(nunca)),
+        "a path that is not a file is the same as none"
+    );
+    assert!(!bin.join("heliosc").exists());
+
+    let hecho = t.join("heliosc");
+    fs::write(&hecho, b"\x7fELF").unwrap();
+    assert!(copia_el_compositor(&bin, Some(hecho)), "built, so copied");
+    assert_eq!(fs::read(bin.join("heliosc")).unwrap(), b"\x7fELF");
+}

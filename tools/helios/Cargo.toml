@@ -34,6 +34,18 @@ gpu = [
 # `heliosc` wants smithay, `heliosd` wants neither smithay nor wgpu, and
 # `helios` wants wgpu.
 compositor = ["dep:smithay"]
+# Helios as Eclipse's OWN session (`desktop=helios`), on the hardware: DRM/KMS
+# for the screen, libinput for the keyboard and the mouse, libseat to be given
+# the card and the device nodes, and udev to find them. Everything the NESTED
+# compositor was spared. On top of `compositor`, never instead of it: it is
+# the same server with another back end under it.
+sesion = [
+    "compositor",
+    "smithay/backend_drm",
+    "smithay/backend_libinput",
+    "smithay/backend_session_libseat",
+    "smithay/backend_udev",
+]
 
 # The scene format, the painter, the measurements, the protocol, the cache and
 # the model client. Both binaries link it, and the tests live against it.
