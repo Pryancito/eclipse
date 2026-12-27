@@ -41,6 +41,18 @@
 //   depth1, depth2, depth4, depth7
 //              `level`, to that depth
 //
+// The parts `level` is made of, each by itself:
+//
+//   apart      threads part ways inside a function, and meet again
+//   nested     a function calls another: two returns, nothing in memory
+//   twocalls   a function calls another twice, and keeps values meanwhile
+//   ifcall     half of the threads make a call, the others wait for them
+//   table      a jump to an address looked up in a table
+//   saveret    a function that calls itself and never parts its threads: the
+//              return address goes to local memory and comes back
+//   savebar    the same with threads that could part: the register that says
+//              who waits for whom goes to local memory too
+//
 // A step that ends in an error says nothing of where, so it is run again on
 // half of the SMs, and on half of those, down to the ones that fail. Each time
 // in another process: CUDA gives the same error for ever in one that got it.
@@ -269,6 +281,52 @@ struct note {
 static const unsigned stacks[] = {256, 1024, 2048, 4096, 16384};
 static const unsigned depths[] = {1, 2, 4, 7};
 
+#define FUNCTION(name, body)                                                                                           \
+    ".visible .func (.param .b32 back) " name "(.param .b32 n, .param .b32 x);\n"                                       \
+    ".visible .func (.param .b32 back) " name "(.param .b32 n, .param .b32 x)\n{\n"                                     \
+    ".reg .b32 %r<10>;\n.reg .pred %p<4>;\nld.param.u32 %r1, [n];\nld.param.u32 %r2, [x];\n" body                      \
+    "st.param.b32 [back], %r2;\nret;\n}\n"
+#define TO(name, n, x, back)                                                                                           \
+    "{\n.param .b32 n1;\n.param .b32 x1;\n.param .b32 b1;\nst.param.b32 [n1], " n ";\nst.param.b32 [x1], " x ";\n"      \
+    "call.uni (b1), " name ", (n1, x1);\nld.param.b32 " back ", [b1];\n}\n"
+#define MIX "mad.lo.u32 %r2, %r2, 1664525, %r1;\nshr.u32 %r3, %r2, 13;\nxor.b32 %r2, %r2, %r3;\n"
+#define RECURSE(branch)                                                                                                \
+    "mov.u32 %r5, %r2;\nsetp.eq.u32 %p1, %r1, 0;\n@%p1 " branch " end;\n" MIX "sub.u32 %r4, %r1, 1;\n"
+#define PART(name, function, n)                                                                                        \
+    HEAD(name) START "turn:\n" n "add.u32 %r11, %r9, %r1;\n" TO(function, "%r10", "%r11", "%r9") AGAIN FINISH
+
+static const char parts[] =
+    FUNCTION("part_leaf", MIX)
+    FUNCTION("part_apart", "and.b32 %r4, %r1, 1;\nsetp.eq.u32 %p1, %r4, 0;\n@%p1 bra even;\n"
+                           "more:\n" MIX "sub.u32 %r1, %r1, 1;\nsetp.gt.s32 %p2, %r1, 0;\n@%p2 bra more;\nbra end;\n"
+                           "even:\nmul.lo.u32 %r2, %r2, 77;\nadd.u32 %r2, %r2, %r1;\nend:\n")
+    FUNCTION("part_nested", "mov.u32 %r5, %r2;\n" TO("part_leaf", "%r1", "%r2", "%r6") "mad.lo.u32 %r2, %r6, 3, %r5;\n")
+    FUNCTION("part_two", "mov.u32 %r5, %r2;\n" TO("part_leaf", "%r1", "%r2", "%r6")
+                         TO("part_leaf", "%r5", "%r6", "%r7")
+                         "mad.lo.u32 %r2, %r6, 3, %r5;\nadd.u32 %r2, %r2, %r7;\n")
+    FUNCTION("part_ret", RECURSE("bra.uni") TO("part_ret", "%r4", "%r2", "%r6") "mad.lo.u32 %r2, %r6, 3, %r5;\nend:\n")
+    FUNCTION("part_bar", RECURSE("bra") TO("part_bar", "%r4", "%r2", "%r6") "mad.lo.u32 %r2, %r6, 3, %r5;\nend:\n")
+    PART("apart", "part_apart", "and.b32 %r10, %r1, 7;\n")
+    PART("nested", "part_nested", "and.b32 %r10, %r1, 7;\n")
+    PART("twocalls", "part_two", "and.b32 %r10, %r1, 7;\n")
+    PART("saveret", "part_ret", "mov.u32 %r10, 2;\n")
+    PART("savebar", "part_bar", "mov.u32 %r10, 2;\n")
+    HEAD("ifcall") START
+    "turn:\nand.b32 %r10, %r1, 1;\nsetp.eq.u32 %p2, %r10, 0;\n@%p2 bra over;\n"
+    TO("part_leaf", "%r1", "%r9", "%r9")
+    "over:\nadd.u32 %r9, %r9, %r1;\n"
+    AGAIN FINISH
+    HEAD("table") START
+    "add.u32 %r9, %r1, 12345;\n"
+    "turn:\nadd.u32 %r10, %r4, %r1;\nand.b32 %r10, %r10, 3;\n"
+    "ways: .branchtargets way0, way1, way2, way3;\nbrx.idx %r10, ways;\n"
+    "way0:\nmad.lo.u32 %r9, %r9, 1664525, 7;\nbra met;\n"
+    "way1:\nshr.u32 %r11, %r9, 13;\nxor.b32 %r9, %r9, %r11;\nbra met;\n"
+    "way2:\nmad.lo.u32 %r9, %r9, 69069, 1;\nbra met;\n"
+    "way3:\nshl.b32 %r11, %r9, 5;\nxor.b32 %r9, %r9, %r11;\nadd.u32 %r9, %r9, 99;\n"
+    "met:\n"
+    AGAIN FINISH;
+
 // `ptx` and the kernels that are written here. In `regs` each register takes in
 // the next one, round and round.
 static char *program(void)
@@ -292,6 +350,7 @@ static char *program(void)
     for (size_t i = 0; i < sizeof depths / sizeof *depths; i++)
         ADD(".visible .entry depth%u%s%sturn:\nmov.u32 %%r10, %u;\n%s", depths[i], PARAMS_AND_REGS, START, depths[i],
             CALL_F);
+    ADD("%s", parts);
     // Written from place `turn` on and read from 0 on, so the compiler cannot
     // keep the words in registers.
     for (size_t i = 0; i < sizeof stacks / sizeof *stacks; i++) {
@@ -327,7 +386,8 @@ static const struct {
 } steps[] = {{"int", 20000}, {"fp32", 20000}, {"fp16", 20000}, {"tensor", 10000},
              {"shared", 100}, {"local", 20},  {"hold", 200000}, {"regs", 200},
              {"diverge", 1000}, {"wide", 200000}, {"jump", 3000}, {"level", 300}, {"calls", 300},
-             {"depth1", 2000}, {"depth2", 1000}, {"depth4", 600}, {"depth7", 400},
+             {"depth1", 2000}, {"depth2", 1000}, {"depth4", 600}, {"depth7", 400}, {"apart", 2000}, {"nested", 2000}, {"twocalls", 2000},
+             {"ifcall", 2000}, {"table", 2000}, {"saveret", 1000}, {"savebar", 1000},
              {"stack256", 3000}, {"stack1024", 500}, {"stack2048", 200}, {"stack4096", 100},
              {"stack16384", 10}};
 enum { STEPS = sizeof steps / sizeof *steps, USUAL = 13 };
