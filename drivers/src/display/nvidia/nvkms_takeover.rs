@@ -1174,5 +1174,178 @@ mod tests {
         assert_eq!(console_depth(1366, 5504), 32);
         assert_eq!(console_depth(1024, 2048), 16);
         assert_eq!(console_depth(0, 7680), 0);
+        // 24-bit packed, and a depth under 16 passes through as it is.
+        assert_eq!(console_depth(1024, 3072), 24);
+        assert_eq!(console_depth(1024, 1024), 8);
+    }
+
+    /// `NV_PDISP_RG_DPCA(head)` of a test GPU's BAR0 (zeros, 16 MiB).
+    fn dpca(gpu: &NvidiaGpu, head: usize) -> *mut u32 {
+        (gpu._bar0 + 0x0061_6330 + head * 2048) as *mut u32
+    }
+
+    /// The frame counter is `FRM_CNT` (bits 31:16) of the lit head's
+    /// `RG_DPCA`, and nothing before nvkms has lit a head: no head, no
+    /// counter, and a PRI error is no counter either.
+    #[test]
+    fn the_frame_counter_is_the_lit_heads_and_a_pri_error_is_none() {
+        let gpu = NvidiaGpu::for_test(0x1f06, 8192);
+        assert_eq!(hw_frame_count(&gpu), None, "no head lit yet");
+
+        gpu.vblank_head.store(2, Ordering::Release);
+        unsafe {
+            dpca(&gpu, 2).write_volatile(0x0123_4567);
+            dpca(&gpu, 1).write_volatile(0x7777_0000);
+        }
+        assert_eq!(hw_frame_count(&gpu), Some(0x0123), "head 2's, not head 1's");
+
+        unsafe { dpca(&gpu, 2).write_volatile(0xbadf_1100) };
+        assert_eq!(hw_frame_count(&gpu), None, "0xBADFxxxx is a PRI error");
+
+        unsafe { dpca(&gpu, 2).write_volatile(0xbade_0000) };
+        assert_eq!(
+            hw_frame_count(&gpu),
+            Some(0xbade),
+            "a counter that only looks close"
+        );
+
+        gpu.vblank_head.store(8, Ordering::Release);
+        assert_eq!(hw_frame_count(&gpu), None, "no ninth head");
+    }
+
+    /// The switches these answers read, put back when the test ends.
+    struct Switches {
+        requested: bool,
+        gem_vram: bool,
+    }
+    impl Switches {
+        fn keep() -> Self {
+            Switches {
+                requested: requested(),
+                gem_vram: super::super::gem_vram::enabled(),
+            }
+        }
+    }
+    impl Drop for Switches {
+        fn drop(&mut self) {
+            set_requested(self.requested);
+            super::super::gem_vram::set_enabled(self.gem_vram);
+        }
+    }
+
+    /// Block-linear scanout needs both: a head nvkms lit, and VRAM buffers
+    /// (`nvidia.gem_vram`), the only memory nvkms scans out.
+    #[test]
+    fn block_linear_scanout_needs_a_lit_head_and_vram_buffers() {
+        let _g = crate::test_globals::LOCK.lock();
+        let _keep = Switches::keep();
+        let gpu = NvidiaGpu::for_test(0x1f06, 8192);
+        for (head, vram, want) in [
+            (u32::MAX, false, false),
+            (u32::MAX, true, false),
+            (0, false, false),
+            (0, true, true),
+            (7, true, true),
+            (8, true, false),
+        ] {
+            gpu.vblank_head.store(head, Ordering::Release);
+            super::super::gem_vram::set_enabled(vram);
+            assert_eq!(
+                scans_out_block_linear(&gpu),
+                want,
+                "head {head}, vram {vram}"
+            );
+        }
+    }
+
+    /// A card drives its own monitors only with `nvidia.nvkms` and
+    /// `nvidia.gem_vram` both on, and never with either off: NVIDIA
+    /// features stay behind their boot flags. The card's BAR1 is put where
+    /// no boot framebuffer another test recorded can be, so it is never the
+    /// console's card here.
+    #[test]
+    fn a_card_drives_its_own_display_only_with_both_switches() {
+        let _g = crate::test_globals::LOCK.lock();
+        let _keep = Switches::keep();
+        let mut gpu = NvidiaGpu::for_test(0x1f06, 8192);
+        gpu.bar1_phys = 0xffff_0000_0000_0000;
+        assert!(!gpu.drives_boot_display());
+        for (nvkms, vram, want) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            set_requested(nvkms);
+            super::super::gem_vram::set_enabled(vram);
+            assert_eq!(requested(), nvkms);
+            assert_eq!(drives_own_display(&gpu), want, "nvkms {nvkms}, vram {vram}");
+        }
+    }
+
+    /// The monitors a probe found: only the connected displays, each by
+    /// its handle and the EDID's vendor, product and serial (bytes 8..18),
+    /// so a monitor swapped on the same connector is a change.
+    #[test]
+    fn the_monitors_are_the_connected_displays_by_their_edid_id() {
+        assert!(monitors(None).is_empty(), "no probe, no monitors");
+        // SAFETY: plain integers and byte arrays, for which zero is valid.
+        let mut info: KmsInfo = unsafe { core::mem::zeroed() };
+        assert!(monitors(Some(&info)).is_empty());
+        for (i, d) in info.displays.iter_mut().take(3).enumerate() {
+            d.handle = 0x100 + i as u32;
+            d.connected = (i != 1) as u8;
+            for (b, byte) in d.edid.iter_mut().enumerate() {
+                *byte = (b as u8).wrapping_add(i as u8 * 0x40);
+            }
+        }
+        info.num_displays = 3;
+        let found = monitors(Some(&info));
+        assert_eq!(found.len(), 2, "the disconnected one is left out");
+        assert_eq!(found[0].0, 0x100);
+        assert_eq!(found[0].1, [8, 9, 10, 11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(found[1].0, 0x102);
+        assert_eq!(found[1].1[0], 8 + 0x80);
+        // Displays past `num_displays` are not there, connected or not.
+        info.displays[3].connected = 1;
+        assert_eq!(monitors(Some(&info)).len(), 2);
+    }
+
+    #[test]
+    fn a_layout_reads_as_linear_or_its_gob_height() {
+        assert_eq!(layout_name(None), "lineal");
+        assert_eq!(layout_name(Some(0)), "block-linear de 1 GOBs");
+        assert_eq!(layout_name(Some(4)), "block-linear de 16 GOBs");
+    }
+
+    /// A per-frame event logs once a boot, however many frames hit it.
+    #[test]
+    fn a_per_frame_event_is_logged_once() {
+        let latch = AtomicBool::new(false);
+        let mut asked = 0;
+        for _ in 0..3 {
+            log_once(&latch, || {
+                asked += 1;
+                String::from("once")
+            });
+        }
+        assert_eq!(asked, 1, "the line is only made the first time");
+        assert!(latch.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_card_is_tagged_by_its_place_and_model() {
+        let gpu = NvidiaGpu::for_test(0x1f06, 8192);
+        let tag = gpu.bdf_tag();
+        assert!(
+            tag.starts_with(&alloc::format!(
+                "{:02x}:{:02x}.0 ",
+                gpu.pci_bus,
+                gpu.pci_device
+            )),
+            "{}",
+            tag
+        );
+        assert!(tag.ends_with(gpu.gpu_model), "{}", tag);
     }
 }
