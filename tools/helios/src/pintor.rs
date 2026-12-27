@@ -15,6 +15,7 @@
 use crate::escena::{
     color, Elemento, Escena, Lectura, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM,
 };
+use crate::estado::Estado;
 use crate::medidas::Medidas;
 use lunarbar::draw::{Canvas, Rgb};
 
@@ -134,8 +135,14 @@ fn esquinas(x: f32, y: f32, w: f32, h: f32) -> Vec<(f32, f32)> {
     vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
 }
 
-/// Draw one whole frame of `es` at time `t`, with `m` supplying every number.
-pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas) {
+/// Draw one whole frame of `es` at time `t`, with `m` supplying every number
+/// and `est` whatever its fields now hold.
+///
+/// `est` is why a scene can be pressed at all: a named `texto` shows its
+/// field's value instead of its own text, and everything else is drawn exactly
+/// as it was written. A scene with no fields is drawn the same whatever `est`
+/// holds, so `Estado::default()` is the honest argument for one.
+pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Estado) {
     let fondo = color(&es.fondo).unwrap_or((0x08, 0x0e, 0x1a));
     let frente = color(&es.frente).unwrap_or((0xe6, 0xed, 0xf7));
     cv.clear(fondo);
@@ -155,7 +162,7 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas) {
                 } else {
                     el.tam.clamp(MIN_TAM, MAX_TAM)
                 };
-                let s = m.rellena(&el.texto);
+                let s = m.rellena(est.muestra(el).unwrap_or(&el.texto));
                 // **«y» is the BASELINE of the text, not the top of it**, the
                 // way SVG means it in a `<text>`. Every other shape takes
                 // «y» as its top edge, which is also what SVG means in a

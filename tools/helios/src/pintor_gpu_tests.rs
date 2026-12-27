@@ -226,7 +226,7 @@ fn a_whole_scene_becomes_a_frame_with_something_of_every_kind_in_it() {
     let mut m = Medidas::new(16);
     m.simular(2.0, 60.0);
     let mut c = cuadro();
-    crate::pintor::pintar(&mut c, &es, &m);
+    crate::pintor::pintar(&mut c, &es, &m, &crate::estado::Estado::default());
     assert!(!c.formas.is_empty(), "the rect, the disc and the graph");
     assert!(!c.vertices.is_empty(), "the polygon");
     assert_eq!(c.letras.len(), 4, "h o l a");

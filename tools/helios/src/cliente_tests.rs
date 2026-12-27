@@ -169,3 +169,40 @@ fn an_absurdly_narrow_box_still_terminates() {
     assert_eq!(en_lineas("ab", 1, 9), vec!["a", "b"]);
     assert_eq!(en_lineas("ab", 0, 9), vec!["a", "b"]);
 }
+
+/// A press is matched against the SCALED scene, so a key found at one window
+/// size is found at every other.
+///
+/// This is the one piece of what-can-be-pressed that lives in the client, and
+/// getting it wrong is a calculator whose keys all answer one key to the left
+/// as soon as the window is resized.
+#[test]
+fn una_tecla_se_pulsa_donde_se_dibuja_sea_cual_sea_el_tamaño_de_la_ventana() {
+    let es = escena::Escena::leer(
+        r##"{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
+        "elementos":[
+          {"tipo":"texto","x":10,"y":40,"texto":"0","tam":20,"nombre":"p"},
+          {"tipo":"rect","x":100,"y":100,"ancho":40,"alto":40,
+           "accion":"escribe","destino":"p","valor":"7"}
+        ]}"##,
+    )
+    .unwrap();
+    let est = Estado::nueva(&es);
+    // At its own size: the middle of the key.
+    let aqui = escalada(&es, 200, 200);
+    assert_eq!(
+        helios::estado::pulsado(&aqui, &est, 120.0, 120.0).map(|el| el.valor.clone()),
+        Some("7".into())
+    );
+    // Twice as big: the same key, at twice the distance.
+    let doble = escalada(&es, 400, 400);
+    assert_eq!(
+        helios::estado::pulsado(&doble, &est, 240.0, 240.0).map(|el| el.valor.clone()),
+        Some("7".into())
+    );
+    // And where the key USED to be there is now nothing.
+    assert!(helios::estado::pulsado(&doble, &est, 120.0, 120.0).is_none());
+    // Scaling keeps what makes it a control.
+    assert_eq!(doble.elementos[1].destino, "p");
+    assert_eq!(doble.elementos[0].nombre, "p");
+}

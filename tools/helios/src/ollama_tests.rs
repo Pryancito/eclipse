@@ -250,3 +250,40 @@ fn the_prompt_says_what_each_measurement_is_in() {
         );
     }
 }
+
+/// The actions, in the instruction, from the one table they are declared in.
+/// An action added to the state machine and not named here is an action the
+/// model never writes, and nobody would notice.
+#[test]
+fn the_prompt_says_what_a_press_can_do() {
+    let p = instruccion("calculadora", "", "");
+    for a in escena::Accion::ALL {
+        assert!(
+            p.contains(a.nombre()),
+            "the prompt never names «{}»",
+            a.nombre()
+        );
+        assert!(
+            p.contains(a.que_hace()),
+            "«{}» without what it does",
+            a.nombre()
+        );
+    }
+    // And the three things the model has to be told to get a key right.
+    assert!(p.contains("becomes a FIELD"), "{p}");
+    assert!(p.contains("Put the «accion» on the KEY"), "{p}");
+    assert!(p.contains("no «giro»"), "{p}");
+    // The per-shape lines end with them, after everything about how it looks.
+    let linea = p
+        .lines()
+        .find(|l| l.starts_with("- «rect»:"))
+        .expect("the prompt names «rect»");
+    let corte = linea
+        .find("; and last, to be pressed:")
+        .expect("the control fields");
+    assert!(linea[corte..].contains("accion"), "{linea}");
+    assert!(!linea[corte..].contains("radio"), "{linea}");
+    // A shape that cannot be pressed says nothing about pressing.
+    let barra = p.lines().find(|l| l.starts_with("- «barra»:")).unwrap();
+    assert!(!barra.contains("accion"), "{barra}");
+}

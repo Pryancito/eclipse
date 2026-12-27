@@ -1,0 +1,339 @@
+//! What a press does, checked here and not on his desktop.
+//!
+//! All of it is pure: a scene in, a press, and the fields afterwards. The one
+//! thing these cannot see is the pointer arriving, which is Wayland's half and
+//! lives in the client's own tests.
+
+use super::*;
+use crate::escena::Tipo;
+
+/// A field: a named `texto` holding `inicio`.
+fn campo(nombre: &str, inicio: &str) -> Elemento {
+    Elemento {
+        tipo: Tipo::Texto.nombre().into(),
+        x: 10.0,
+        y: 40.0,
+        tam: 20.0,
+        texto: inicio.into(),
+        nombre: nombre.into(),
+        alfa: 1.0,
+        ..Default::default()
+    }
+}
+
+/// A key: a rect that does `accion` to `destino`.
+fn tecla_rect(x: f32, y: f32, accion: Accion, valor: &str, destino: &str) -> Elemento {
+    Elemento {
+        tipo: Tipo::Rect.nombre().into(),
+        x,
+        y,
+        ancho: 40.0,
+        alto: 40.0,
+        accion: accion.nombre().into(),
+        valor: valor.into(),
+        destino: destino.into(),
+        alfa: 1.0,
+        ..Default::default()
+    }
+}
+
+/// The calculator the model composes, in miniature: a display and the keys for
+/// `12+30=`.
+fn calculadora() -> Escena {
+    Escena {
+        titulo: "c".into(),
+        ancho: 200,
+        alto: 200,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![
+            campo("pantalla", "0"),
+            tecla_rect(0.0, 60.0, Accion::Escribe, "1", "pantalla"),
+            tecla_rect(50.0, 60.0, Accion::Escribe, "2", "pantalla"),
+            tecla_rect(100.0, 60.0, Accion::Escribe, "3", "pantalla"),
+            tecla_rect(0.0, 110.0, Accion::Escribe, "0", "pantalla"),
+            tecla_rect(50.0, 110.0, Accion::Escribe, "+", "pantalla"),
+            tecla_rect(100.0, 110.0, Accion::Calcula, "", "pantalla"),
+            tecla_rect(0.0, 160.0, Accion::Borra, "", "pantalla"),
+            tecla_rect(50.0, 160.0, Accion::Retrocede, "", "pantalla"),
+        ],
+    }
+}
+
+/// Press the key whose action and value are these, as a person would.
+fn pulsa(es: &Escena, est: &mut Estado, a: Accion, valor: &str) -> bool {
+    let el = es
+        .elementos
+        .iter()
+        .find(|el| el.accion() == Some(a) && el.valor == valor)
+        .expect("the scene has that key");
+    est.pulsa(el)
+}
+
+#[test]
+fn una_escena_sin_campos_no_tiene_estado() {
+    let mut es = calculadora();
+    es.elementos.retain(|el| !el.es_campo());
+    let est = Estado::nueva(&es);
+    assert!(!est.hay());
+    assert_eq!(est.valor("pantalla"), None);
+}
+
+#[test]
+fn el_campo_empieza_con_lo_que_dice_la_escena() {
+    let es = calculadora();
+    let est = Estado::nueva(&es);
+    assert_eq!(est.valor("pantalla"), Some("0"));
+    // And the element shows it, in place of its own text.
+    assert_eq!(est.muestra(&es.elementos[0]), Some("0"));
+    // A key is not a field, however it is named.
+    assert_eq!(est.muestra(&es.elementos[1]), None);
+}
+
+/// The whole of what Moebius asked for: «que la calculadora calcule».
+#[test]
+fn la_calculadora_calcula() {
+    let es = calculadora();
+    let mut est = Estado::nueva(&es);
+    for (a, v) in [
+        (Accion::Escribe, "1"),
+        (Accion::Escribe, "2"),
+        (Accion::Escribe, "+"),
+        (Accion::Escribe, "3"),
+        (Accion::Escribe, "0"),
+    ] {
+        assert!(pulsa(&es, &mut est, a, v));
+    }
+    assert_eq!(est.valor("pantalla"), Some("12+30"));
+    assert!(pulsa(&es, &mut est, Accion::Calcula, ""));
+    assert_eq!(est.valor("pantalla"), Some("42"));
+}
+
+/// The reason [`Campo::fresco`] exists: a digit after a result starts a new
+/// sum, an operator carries on from it.
+#[test]
+fn un_resultado_es_una_respuesta_no_un_texto_a_medias() {
+    let es = calculadora();
+    let mut est = Estado::nueva(&es);
+    pulsa(&es, &mut est, Accion::Escribe, "1");
+    pulsa(&es, &mut est, Accion::Escribe, "+");
+    pulsa(&es, &mut est, Accion::Escribe, "1");
+    pulsa(&es, &mut est, Accion::Calcula, "");
+    assert_eq!(est.valor("pantalla"), Some("2"));
+    // A digit replaces the answer...
+    pulsa(&es, &mut est, Accion::Escribe, "3");
+    assert_eq!(est.valor("pantalla"), Some("3"));
+    pulsa(&es, &mut est, Accion::Calcula, "");
+    // ...and an operator goes on from it.
+    pulsa(&es, &mut est, Accion::Escribe, "+");
+    pulsa(&es, &mut est, Accion::Escribe, "1");
+    assert_eq!(est.valor("pantalla"), Some("3+1"));
+}
+
+#[test]
+fn el_primer_digito_no_se_pega_al_cero_de_la_pantalla() {
+    let es = calculadora();
+    let mut est = Estado::nueva(&es);
+    pulsa(&es, &mut est, Accion::Escribe, "3");
+    assert_eq!(
+        est.valor("pantalla"),
+        Some("3"),
+        "«03» is not what anyone means"
+    );
+    pulsa(&es, &mut est, Accion::Escribe, "0");
+    assert_eq!(est.valor("pantalla"), Some("30"));
+}
+
+#[test]
+fn borrar_devuelve_el_campo_a_lo_que_era() {
+    let es = calculadora();
+    let mut est = Estado::nueva(&es);
+    pulsa(&es, &mut est, Accion::Escribe, "1");
+    pulsa(&es, &mut est, Accion::Escribe, "2");
+    assert!(pulsa(&es, &mut est, Accion::Borra, ""));
+    assert_eq!(est.valor("pantalla"), Some("0"));
+    // Already there: nothing changed, so nothing is repainted.
+    assert!(!pulsa(&es, &mut est, Accion::Borra, ""));
+}
+
+#[test]
+fn retroceder_quita_una_y_vaciarlo_lo_devuelve_a_su_inicio() {
+    let es = calculadora();
+    let mut est = Estado::nueva(&es);
+    pulsa(&es, &mut est, Accion::Escribe, "1");
+    pulsa(&es, &mut est, Accion::Escribe, "2");
+    assert!(pulsa(&es, &mut est, Accion::Retrocede, ""));
+    assert_eq!(est.valor("pantalla"), Some("1"));
+    assert!(pulsa(&es, &mut est, Accion::Retrocede, ""));
+    assert_eq!(est.valor("pantalla"), Some("0"), "emptied, it starts over");
+}
+
+#[test]
+fn una_suma_que_no_es_una_suma_se_queda_como_esta() {
+    let es = calculadora();
+    let mut est = Estado::nueva(&es);
+    pulsa(&es, &mut est, Accion::Escribe, "1");
+    pulsa(&es, &mut est, Accion::Escribe, "+");
+    // `1+` is half a sum: a calculator that blanked itself here would have
+    // eaten what was typed.
+    assert!(!pulsa(&es, &mut est, Accion::Calcula, ""));
+    assert_eq!(est.valor("pantalla"), Some("1+"));
+}
+
+#[test]
+fn un_campo_no_crece_sin_fin() {
+    let es = calculadora();
+    let mut est = Estado::nueva(&es);
+    for _ in 0..MAX_CAMPO * 2 {
+        pulsa(&es, &mut est, Accion::Escribe, "1");
+    }
+    let n = est.valor("pantalla").unwrap().chars().count();
+    assert!(n <= MAX_CAMPO, "{n} characters is past the limit");
+}
+
+#[test]
+fn una_accion_hacia_un_campo_que_no_existe_no_hace_nada() {
+    let es = calculadora();
+    let mut est = Estado::nueva(&es);
+    let mut el = tecla_rect(0.0, 0.0, Accion::Escribe, "9", "otra");
+    assert!(!est.pulsa(&el));
+    // And a shape with no action at all.
+    el.accion.clear();
+    assert!(!est.pulsa(&el));
+    assert_eq!(est.valor("pantalla"), Some("0"));
+}
+
+// ── where the press lands ────────────────────────────────────────────────────
+
+#[test]
+fn el_clic_da_en_la_tecla_que_se_ve() {
+    let es = calculadora();
+    let est = Estado::nueva(&es);
+    // The middle of the «2» key.
+    let el = pulsado(&es, &est, 70.0, 80.0).expect("a key is there");
+    assert_eq!(el.valor, "2");
+    // Its top-left corner is inside it, and one pixel further out is not.
+    assert!(pulsado(&es, &est, 50.0, 60.0).is_some());
+    assert!(pulsado(&es, &est, 49.0, 59.0).is_none());
+    // The display is not a control, so pressing it does nothing.
+    assert!(pulsado(&es, &est, 12.0, 30.0).is_none());
+}
+
+#[test]
+fn una_etiqueta_encima_de_una_tecla_no_se_traga_el_clic() {
+    // This is how a model draws a key: a rect, and a «texto» on top of it. The
+    // label is drawn last, so it is topmost, and if it swallowed the press
+    // every key on screen would be dead.
+    let mut es = calculadora();
+    let mut etiqueta = campo("", "2");
+    etiqueta.nombre.clear();
+    etiqueta.x = 60.0;
+    etiqueta.y = 90.0;
+    es.elementos.push(etiqueta);
+    let est = Estado::nueva(&es);
+    let el = pulsado(&es, &est, 65.0, 80.0).expect("the key under the label");
+    assert_eq!(el.valor, "2");
+}
+
+#[test]
+fn la_caja_de_un_texto_cuelga_de_su_linea_base() {
+    let es = calculadora();
+    let est = Estado::nueva(&es);
+    let (x, y, w, h) = caja(&es.elementos[0], &est).unwrap();
+    assert_eq!(
+        (x, y),
+        (10.0, 20.0),
+        "«y» is the baseline, so the box is above it"
+    );
+    assert!(h > 20.0);
+    // One character of 20 px, as wide as the painter makes it.
+    assert!(
+        (w - lunarbar::draw::TEXT_ADVANCE * 20.0).abs() < 0.01,
+        "{w}"
+    );
+}
+
+#[test]
+fn un_disco_y_un_poligono_tambien_se_pueden_pulsar() {
+    let est = Estado::default();
+    let mut d = tecla_rect(0.0, 0.0, Accion::Borra, "", "p");
+    d.tipo = Tipo::Disco.nombre().into();
+    d.diametro = 30.0;
+    assert_eq!(caja(&d, &est), Some((0.0, 0.0, 30.0, 30.0)));
+    let mut p = tecla_rect(0.0, 0.0, Accion::Borra, "", "p");
+    p.tipo = Tipo::Poligono.nombre().into();
+    p.puntos = vec![[5.0, 7.0], [25.0, 7.0], [15.0, 27.0]];
+    assert_eq!(caja(&p, &est), Some((5.0, 7.0, 20.0, 20.0)));
+    // A line is too thin to aim at, and carries no action for that reason.
+    let mut l = tecla_rect(0.0, 0.0, Accion::Borra, "", "p");
+    l.tipo = Tipo::Linea.nombre().into();
+    assert_eq!(caja(&l, &est), None);
+}
+
+// ── the keyboard works the buttons the scene drew ────────────────────────────
+
+#[test]
+fn el_teclado_pulsa_las_teclas_de_la_escena() {
+    let es = calculadora();
+    // KEY_3 is evdev 4, KEY_0 is 11, KEY_KP1 is 79.
+    assert_eq!(
+        tecla_a_control(&es, 4).map(|el| el.valor.clone()),
+        Some("3".into())
+    );
+    assert_eq!(
+        tecla_a_control(&es, 11).map(|el| el.valor.clone()),
+        Some("0".into())
+    );
+    assert_eq!(
+        tecla_a_control(&es, 79).map(|el| el.valor.clone()),
+        Some("1".into())
+    );
+    // Enter works the «=», Backspace the «retrocede».
+    assert_eq!(
+        tecla_a_control(&es, lunarbar::keys::KEY_ENTER_WL).and_then(|el| el.accion()),
+        Some(Accion::Calcula)
+    );
+    assert_eq!(
+        tecla_a_control(&es, lunarbar::keys::KEY_KPENTER_WL).and_then(|el| el.accion()),
+        Some(Accion::Calcula)
+    );
+    assert_eq!(
+        tecla_a_control(&es, lunarbar::keys::KEY_BACKSPACE_WL).and_then(|el| el.accion()),
+        Some(Accion::Retrocede)
+    );
+    // A key this scene drew no button for does nothing at all: the only
+    // behaviour there is, is the behaviour the scene declared.
+    assert!(
+        tecla_a_control(&es, 16).is_none(),
+        "«q» is not a key of this scene"
+    );
+}
+
+#[test]
+fn el_teclado_numerico_escribe_lo_que_lleva_impreso() {
+    // KEY_KP7..KP9, KP4..KP6, KP1..KP3, KP0, KPDOT and the four operators.
+    let esperado = [
+        (71, '7'),
+        (72, '8'),
+        (73, '9'),
+        (75, '4'),
+        (76, '5'),
+        (77, '6'),
+        (79, '1'),
+        (80, '2'),
+        (81, '3'),
+        (82, '0'),
+        (83, '.'),
+        (78, '+'),
+        (74, '-'),
+        (55, '*'),
+        (98, '/'),
+    ];
+    for (code, ch) in esperado {
+        assert_eq!(tecla(code), Some(ch), "evdev {code}");
+    }
+    // And it still answers everything `lunarbar::keys` already mapped.
+    assert_eq!(tecla(2), Some('1'));
+    assert_eq!(tecla(16), Some('q'));
+    assert_eq!(tecla(lunarbar::keys::KEY_ESC_WL), None);
+}

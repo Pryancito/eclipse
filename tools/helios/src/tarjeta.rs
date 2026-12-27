@@ -13,6 +13,7 @@ use wayland_client::{protocol::wl_surface::WlSurface, Connection, Proxy};
 
 use crate::atlas::{celda_de, Estanteria};
 use crate::escena::Escena;
+use crate::estado::Estado;
 use crate::medidas::Medidas;
 use crate::pintor::{self, Lienzo};
 use crate::pintor_gpu::{Cuadro, Forma, Letra, Paso, Vertice};
@@ -486,9 +487,9 @@ impl Grafico {
     /// `false` means the frame was not drawn and the caller should fall back
     /// to the CPU painter for good: a surface that is gone does not come
     /// back, and a window that shows nothing is the worst outcome of all.
-    pub fn pinta(&mut self, es: &Escena, m: &Medidas) -> bool {
+    pub fn pinta(&mut self, es: &Escena, m: &Medidas, est: &Estado) -> bool {
         self.cuadro.clear((0, 0, 0));
-        pintor::pintar(&mut self.cuadro, es, m);
+        pintor::pintar(&mut self.cuadro, es, m, est);
         self.atlas_al_dia();
         let marco = match self.marco() {
             Marco::Hay(m) => m,

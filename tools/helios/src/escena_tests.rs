@@ -593,3 +593,162 @@ fn a_hole_names_a_series_and_one_of_its_three_readings() {
         assert_eq!(revisar_elemento(&el), Ok(()), "«{h}»");
     }
 }
+
+// ── what can be pressed (tanda 8) ────────────────────────────────────────────
+
+/// A scene with one field and one key, as JSON, because what matters is that
+/// the model can write it and `serde` reads it.
+fn con_control(accion: &str, destino: &str, valor: &str) -> String {
+    format!(
+        r##"{{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
+        "elementos":[
+          {{"tipo":"texto","x":10,"y":40,"texto":"0","tam":20,"nombre":"pantalla"}},
+          {{"tipo":"rect","x":0,"y":60,"ancho":40,"alto":40,
+            "accion":"{accion}","destino":"{destino}","valor":"{valor}"}}
+        ]}}"##
+    )
+}
+
+#[test]
+fn una_escena_con_teclas_se_lee_entera() {
+    let es = Escena::leer(&con_control("escribe", "pantalla", "7")).unwrap();
+    assert_eq!(es.campos(), vec![("pantalla".to_string(), "0".to_string())]);
+    assert!(es.se_puede_pulsar());
+    assert_eq!(es.elementos[1].accion(), Some(Accion::Escribe));
+    // And the scene Helios drew before today has neither.
+    let viejo = Escena::leer(
+        r##"{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
+        "elementos":[{"tipo":"texto","x":10,"y":40,"texto":"hola","tam":20}]}"##,
+    )
+    .unwrap();
+    assert!(viejo.campos().is_empty());
+    assert!(!viejo.se_puede_pulsar());
+}
+
+#[test]
+fn una_accion_que_no_existe_se_rechaza() {
+    let e = Escena::leer(&con_control("explota", "pantalla", "7")).unwrap_err();
+    assert!(e.contains("unknown «accion»"), "{e}");
+    assert!(
+        e.contains("escribe"),
+        "it has to list the ones there are: {e}"
+    );
+}
+
+#[test]
+fn una_accion_hacia_un_campo_que_no_existe_se_rechaza() {
+    let e = Escena::leer(&con_control("escribe", "otra", "7")).unwrap_err();
+    assert!(e.contains("not a field of this scene"), "{e}");
+}
+
+#[test]
+fn escribir_sin_valor_no_añadiria_nada() {
+    let e = Escena::leer(&con_control("escribe", "pantalla", "")).unwrap_err();
+    assert!(e.contains("«escribe» with no «valor»"), "{e}");
+}
+
+/// The one mistake worth repairing instead of refusing: a key aimed at a field
+/// that is not there, in a scene that has exactly one field. There is nothing
+/// to guess, and refusing costs the whole calculator.
+#[test]
+fn una_accion_mal_apuntada_se_corrige_sola_si_solo_hay_un_campo() {
+    let (es, dicho) = Escena::leer_tolerante(&con_control("escribe", "display", "7")).unwrap();
+    assert_eq!(es.elementos[1].destino, "pantalla");
+    assert_eq!(es.elementos[1].accion(), Some(Accion::Escribe));
+    assert!(
+        dicho.iter().any(|d| d.contains("now aims at «pantalla»")),
+        "{dicho:?}"
+    );
+}
+
+#[test]
+fn con_dos_campos_no_se_adivina_y_la_tecla_pierde_su_accion() {
+    let mut bruto = con_control("escribe", "display", "7");
+    bruto = bruto.replace(
+        r#"{"tipo":"rect""#,
+        r#"{"tipo":"texto","x":10,"y":140,"texto":"0","tam":20,"nombre":"otra"},
+           {"tipo":"rect""#,
+    );
+    let (es, dicho) = Escena::leer_tolerante(&bruto).unwrap();
+    // The shape stays -- a window missing a rectangle is still a window.
+    assert_eq!(es.elementos.len(), 3);
+    assert!(es.elementos.iter().all(|el| el.accion().is_none()));
+    assert!(
+        dicho.iter().any(|d| d.contains("lost its «accion»")),
+        "{dicho:?}"
+    );
+}
+
+#[test]
+fn dos_campos_no_pueden_llamarse_igual() {
+    let bruto = con_control("escribe", "pantalla", "7").replace(
+        r#"{"tipo":"rect""#,
+        r#"{"tipo":"texto","x":10,"y":140,"texto":"0","tam":20,"nombre":"pantalla"},
+           {"tipo":"rect""#,
+    );
+    let e = Escena::leer(&bruto).unwrap_err();
+    assert!(e.contains("two fields are called «pantalla»"), "{e}");
+}
+
+/// A press lands where the shape is drawn, and nothing follows a shape that is
+/// moving: so a control does not move. Strict refuses it, tolerant stops it.
+#[test]
+fn un_control_no_se_mueve() {
+    let bruto = con_control("escribe", "pantalla", "7")
+        .replace(r#""valor":"7""#, r#""valor":"7","giro":90"#);
+    let e = Escena::leer(&bruto).unwrap_err();
+    assert!(e.contains("cannot carry «giro»"), "{e}");
+    let (es, dicho) = Escena::leer_tolerante(&bruto).unwrap();
+    assert_eq!(es.elementos[1].giro, 0.0);
+    assert_eq!(es.elementos[1].accion(), Some(Accion::Escribe));
+    assert!(
+        dicho.iter().any(|d| d.contains("stopped moving")),
+        "{dicho:?}"
+    );
+}
+
+#[test]
+fn una_barra_no_es_un_boton() {
+    for t in Tipo::ALL {
+        let puede = !t.control().is_empty();
+        assert_eq!(
+            puede,
+            !matches!(t, Tipo::Barra | Tipo::Grafica | Tipo::Linea),
+            "«{}»",
+            t.nombre()
+        );
+        // And the schema says the same, which is what the model is held to.
+        let (_, f) = formas_del_esquema()
+            .into_iter()
+            .find(|(n, _)| n == t.nombre())
+            .unwrap();
+        assert_eq!(
+            !f["properties"]["accion"].is_null(),
+            puede,
+            "«{}»",
+            t.nombre()
+        );
+    }
+}
+
+#[test]
+fn el_esquema_solo_deja_escribir_las_acciones_que_hay() {
+    let (_, rect) = formas_del_esquema()
+        .into_iter()
+        .find(|(n, _)| n == "rect")
+        .unwrap();
+    let hay: Vec<&str> = rect["properties"]["accion"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let nuestras: Vec<&str> = Accion::ALL.iter().map(|a| a.nombre()).collect();
+    assert_eq!(hay, nuestras);
+    // Last of all, after everything about how it looks.
+    let claves = Tipo::Rect.campos();
+    assert_eq!(
+        &claves[claves.len() - 4..],
+        &["nombre", "accion", "destino", "valor"]
+    );
+}

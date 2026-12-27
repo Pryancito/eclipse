@@ -141,6 +141,28 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          - Movement: «giro» is degrees per second about «centro», and «vaiven» with \
          «amplitud» and «periodo» sways along one axis. Use them when the subject moves.\n\
          - Make it legible: a title, labels on what the numbers are, enough contrast.\n\
+         - **A scene can be worked, not only looked at.** Give a «texto» a «nombre» and it \
+         becomes a FIELD: it shows what the field holds, and its own «texto» is what the \
+         field starts out as. Any other shape can carry an «accion», which says what \
+         pressing it does to the field named in «destino». So a calculator is a field and \
+         a key per digit and operator, each one an «escribe» whose «valor» is the \
+         character it adds, plus a «calcula» for «=». Put the «accion» on the KEY (the \
+         rect or the disc), not on the «texto» that labels it. A control must not move, so \
+         it takes no «giro» and no «vaiven». Leave all four out for a scene that is only \
+         to be looked at.\n\
+         - The actions, which are all there are: ",
+    );
+    // From the one table, like the shapes and the series: an action added to
+    // the state machine and forgotten here is an action the model never uses.
+    p.push_str(
+        &escena::Accion::ALL
+            .iter()
+            .map(|a| format!("«{}» {}", a.nombre(), a.que_hace()))
+            .collect::<Vec<_>>()
+            .join("; "),
+    );
+    p.push_str(
+        ".\n\
          - Write each shape's fields in the order they are listed below. The schema \
          is enforced as you write, key by key: a field written out of turn is a field \
          you have already lost.\n\n\
@@ -157,6 +179,12 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
         let opc = t.opcionales();
         if !opc.is_empty() {
             p.push_str(&format!("; then, if you want them: {}", opc.join(", ")));
+        }
+        if !t.control().is_empty() {
+            p.push_str(&format!(
+                "; and last, to be pressed: {}",
+                t.control().join(", ")
+            ));
         }
         p.push('\n');
     }
