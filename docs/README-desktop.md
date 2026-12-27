@@ -539,6 +539,17 @@ instalar; con contorno, porque un cursor blanco sobre una escena clara no se
 ve, y el color de la escena lo elige el modelo), y un cliente que pide
 esconder el puntero —un vídeo, un juego— es obedecido.
 
+**Pero el cursor lo elige el programa, no Helios.** Sobre el texto de un
+terminal el puntero es la **I de texto**, no una flecha, y un programa que
+quiera otro dibujo lo manda él (`wl_pointer.set_cursor`): su cursor es una
+superficie más, con su propio punto caliente, y llega por el mismo camino de
+imagen que cualquier ventana. Se pinta **mezclado**, porque un cursor es casi
+todo transparente y volcado tal cual sería un cuadrado negro con la flecha
+dentro; y el punto caliente es el que cae donde está el ratón, que en una I es
+el centro y no la esquina. Al salir de la ventana —o si el programa se va— el
+cursor vuelve a ser la flecha de Helios: el de un programa sobre el escritorio
+de otro sería el cursor equivocado, y una superficie muerta ya no se repinta.
+
 Y **las ventanas son varias**: cada una guarda **su** último cuadro (antes
 había uno solo, el de la de arriba, y el `commit` de cualquier otra se tiraba,
 así que al volver a ella salía en negro), salen al tamaño que piden y Helios
