@@ -30,6 +30,17 @@
 //              return addresses, which live in local memory
 //   calls      the same, each thread to a different depth
 //
+// and, only when they are named:
+//
+//   stack256, stack1024, stack2048, stack4096, stack16384
+//              so many bytes of local memory for each thread, written and read
+//              over and over in another order each time: a small one never
+//              leaves the SM's cache, large ones make the driver hand out
+//              more. One wrong word of each SM is printed, with what should
+//              have been there
+//   depth1, depth2, depth4, depth7
+//              `level`, to that depth
+//
 // A step that ends in an error says nothing of where, so it is run again on
 // half of the SMs, and on half of those, down to the ones that fail. Each time
 // in another process: CUDA gives the same error for ever in one that got it.
@@ -75,12 +86,13 @@ static int (*c_err_name)(int, const char **);
 enum { BLOCKS = 8192, THREADS = 256, SMS = 512 };
 
 // Every kernel is (out, turns, low, high): out[2 * block] is the sum of what its threads
-// got and out[2 * block + 1] the SM.
+// got and out[2 * block + 1] the SM; the notes come after.
 // Blocks on an SM below `low` or not below `high` do nothing and add 65536
 // to it. %r1 is the thread, %r2 the block, %r3
 // the turns, %r9 the thread's result.
-#define HEAD(name)                                                                                                     \
-    ".visible .entry " name "(.param .u64 out, .param .u32 turns, .param .u32 low, .param .u32 high)\n{\n"                                                \
+#define HEAD(name) ".visible .entry " name PARAMS_AND_REGS
+#define PARAMS_AND_REGS                                                                                                \
+    "(.param .u64 out, .param .u32 turns, .param .u32 low, .param .u32 high)\n{\n"                                                \
     ".reg .b32 %r<40>;\n.reg .u64 %d<12>;\n.reg .f32 %f<16>;\n.reg .f16 %h<8>;\n.reg .pred %p<8>;\n"
 #define START                                                                                                          \
     "mov.u32 %r1, %tid.x;\nmov.u32 %r2, %ctaid.x;\nld.param.u32 %r3, [turns];\nmov.u32 %r9, 0;\nmov.u32 %r4, 0;\n"         \
@@ -110,8 +122,9 @@ enum { BLOCKS = 8192, THREADS = 256, SMS = 512 };
     "mad.lo.u32 %r11, %r2, 256, %r1;\nmad.lo.u32 %r12, %r11, 256, %r10;\nmul.lo.u32 %r12, %r12, -1640531527;\n"         \
     "xor.b32 %r22, %r12, 1431655765;\nadd.u32 %r23, %r12, 7919;\nnot.b32 %r24, %r12;\n"                               \
     "shl.b32 %r13, %r10, 4;\nmov.u32 %r14, own;\nadd.u32 %r13, %r13, %r14;\n"
-#define CALL(depth)                                                                                                    \
-    START "turn:\n" depth "add.u32 %r11, %r9, %r1;\n"                                                                  \
+#define CALL(depth) START "turn:\n" depth CALL_F
+#define CALL_F                                                                                                         \
+    "add.u32 %r11, %r9, %r1;\n"                                                                  \
     "{\n.param .b32 n1;\n.param .b32 x1;\n.param .b32 b1;\nst.param.b32 [n1], %r10;\nst.param.b32 [x1], %r11;\n"     \
     "call.uni (b1), f, (n1, x1);\nld.param.b32 %r9, [b1];\n}\n" AGAIN FINISH
 
@@ -245,11 +258,22 @@ static const char ptx[] =
 
 enum { REGS = 200 };
 
-// `ptx` and the kernel `regs`, which is written here: each register takes in
+enum { RESULTS = 2 * BLOCKS + 4 * SMS };
+
+// A wrong word: what was read, what was written there, its thread and place,
+// and its block. One for each SM, after the results.
+struct note {
+    unsigned got, want, where, block;
+};
+
+static const unsigned stacks[] = {256, 1024, 2048, 4096, 16384};
+static const unsigned depths[] = {1, 2, 4, 7};
+
+// `ptx` and the kernels that are written here. In `regs` each register takes in
 // the next one, round and round.
 static char *program(void)
 {
-    size_t room = sizeof ptx + 65536, at = sizeof ptx - 1;
+    size_t room = sizeof ptx + 262144, at = sizeof ptx - 1;
     char *p = malloc(room);
     if (!p)
         exit(2);
@@ -265,6 +289,35 @@ static char *program(void)
     for (int i = 0; i < REGS; i++)
         ADD("mad.lo.u32 %%r9, %%r9, 16777619, %%v%d;\n", i);
     ADD("%s", FINISH);
+    for (size_t i = 0; i < sizeof depths / sizeof *depths; i++)
+        ADD(".visible .entry depth%u%s%sturn:\nmov.u32 %%r10, %u;\n%s", depths[i], PARAMS_AND_REGS, START, depths[i],
+            CALL_F);
+    // Written from place `turn` on and read from 0 on, so the compiler cannot
+    // keep the words in registers.
+    for (size_t i = 0; i < sizeof stacks / sizeof *stacks; i++) {
+        unsigned n = stacks[i] / 4;
+        ADD(".visible .entry stack%u%s", stacks[i], PARAMS_AND_REGS);
+        ADD(".local .align 16 .b8 own[%u];\n%smov.u32 %%r14, own;\nmad.lo.u32 %%r20, %%r2, 256, %%r1;\n"
+            "mul.lo.u32 %%r20, %%r20, 65599;\nturn:\nmov.u32 %%r10, 0;\nput:\nadd.u32 %%r11, %%r10, %%r4;\n"
+            "and.b32 %%r11, %%r11, %u;\n",
+            stacks[i], START, n - 1);
+        for (int get = 0; get < 2; get++) {
+            if (get)
+                ADD("mov.u32 %%r10, 0;\nget:\nmov.u32 %%r11, %%r10;\n");
+            ADD("add.u32 %%r12, %%r20, %%r11;\nmad.lo.u32 %%r12, %%r12, -1640531527, %%r4;\n"
+                "shl.b32 %%r13, %%r11, 2;\nadd.u32 %%r13, %%r13, %%r14;\n");
+            if (!get)
+                ADD("st.local.u32 [%%r13], %%r12;\n");
+            else
+                ADD("ld.local.u32 %%r15, [%%r13];\nsetp.eq.u32 %%p3, %%r15, %%r12;\n@%%p3 bra fine;\n"
+                    "add.u32 %%r9, %%r9, 1;\nld.param.u64 %%d3, [out];\ncvta.to.global.u64 %%d3, %%d3;\n"
+                    "mul.wide.u32 %%d4, %%r31, 16;\nadd.s64 %%d3, %%d3, %%d4;\nshl.b32 %%r16, %%r1, 16;\n"
+                    "or.b32 %%r16, %%r16, %%r11;\nst.global.v4.b32 [%%d3+%d], {%%r15, %%r12, %%r16, %%r2};\nfine:\n",
+                    8 * BLOCKS);
+            ADD("add.u32 %%r10, %%r10, 1;\nsetp.lt.u32 %%p2, %%r10, %u;\n@%%p2 bra %s;\n", n, get ? "get" : "put");
+        }
+        ADD("%s%s", AGAIN, FINISH);
+    }
     return p;
 }
 
@@ -273,8 +326,11 @@ static const struct {
     unsigned turns;
 } steps[] = {{"int", 20000}, {"fp32", 20000}, {"fp16", 20000}, {"tensor", 10000},
              {"shared", 100}, {"local", 20},  {"hold", 200000}, {"regs", 200},
-             {"diverge", 1000}, {"wide", 200000}, {"jump", 3000}, {"level", 300}, {"calls", 300}};
-enum { STEPS = sizeof steps / sizeof *steps };
+             {"diverge", 1000}, {"wide", 200000}, {"jump", 3000}, {"level", 300}, {"calls", 300},
+             {"depth1", 2000}, {"depth2", 1000}, {"depth4", 600}, {"depth7", 400},
+             {"stack256", 3000}, {"stack1024", 500}, {"stack2048", 200}, {"stack4096", 100},
+             {"stack16384", 10}};
+enum { STEPS = sizeof steps / sizeof *steps, USUAL = 13 };
 
 static const char *volatile step = "";
 
@@ -337,13 +393,13 @@ static int enter(struct place *p, int dev)
     alarm(60);
     if (ok("cuCtxCreate", c_ctx_create(&p->ctx, 0, dev)) &&
         ok("cuModuleLoadDataEx", c_load(&p->module, text, 2, what, with)) &&
-        ok("cuMemAlloc", c_alloc(&p->out, 2 * BLOCKS * 4)))
+        ok("cuMemAlloc", c_alloc(&p->out, RESULTS * 4)))
         return 1;
     printf("%s\n", log);
     return 0;
 }
 
-static unsigned got[2 * BLOCKS];
+static unsigned got[RESULTS];
 
 // One launch, its results in `got`: 0, or the error and the call it came from.
 static int launch(struct place *p, int s, const int sms[2], const char **from)
@@ -381,6 +437,7 @@ enum { RIGHT, WRONG, ENDED = 3, CANNOT = 4 };
 static int run(int s, int dev, double seconds)
 {
     static unsigned wrong[SMS], ran[SMS];
+    static struct note notes[SMS];
     struct place p;
     step = steps[s].name;
     memset(wrong, 0, sizeof wrong);
@@ -407,6 +464,7 @@ static int run(int s, int dev, double seconds)
             if (got[2 * b] != want) {
                 bad++;
                 wrong[sm]++;
+                memcpy(&notes[sm], got + 2 * BLOCKS + 4 * sm, sizeof *notes);
             }
         }
         bad_rounds += bad != 0;
@@ -419,12 +477,16 @@ static int run(int s, int dev, double seconds)
         sms += ran[i] != 0;
         all += (int)wrong[i];
     }
-    printf("  %-7s %4d rounds of %d blocks on %d SMs: %s\n", step, rounds, BLOCKS, sms, all ? "WRONG" : "ok");
+    printf("  %-10s %4d rounds of %d blocks on %d SMs: %s\n", step, rounds, BLOCKS, sms, all ? "WRONG" : "ok");
     if (all) {
         printf("          %d blocks wrong, in %d rounds:\n", all, bad_rounds);
         for (int i = 0; i < SMS; i++)
-            if (wrong[i])
+            if (wrong[i]) {
                 printf("          SM %3d: %u of its %u blocks\n", i, wrong[i], ran[i]);
+                if (notes[i].got != notes[i].want)
+                    printf("                  block %u, thread %u, word %u: %#x, not %#x\n", notes[i].block,
+                           notes[i].where >> 16, notes[i].where & 0xffff, notes[i].got, notes[i].want);
+            }
     }
     fflush(stdout);
     return all ? WRONG : RIGHT;
@@ -545,7 +607,7 @@ int main(int argc, char **argv)
         c_pci(pci, sizeof pci, dev);
         c_attribute(&sms, 16, dev); // CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
         printf("GPU %d: %s, %s\n", g, name, pci);
-        int asked = argc > 2 ? argc - 2 : STEPS;
+        int asked = argc > 2 ? argc - 2 : USUAL;
         for (int i = 0; i < asked; i++)
         {
             char gpu[16], time[32];
