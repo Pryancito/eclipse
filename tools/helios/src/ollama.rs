@@ -141,9 +141,9 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          - Movement: «giro» is degrees per second about «centro», and «vaiven» with \
          «amplitud» and «periodo» sways along one axis. Use them when the subject moves.\n\
          - Make it legible: a title, labels on what the numbers are, enough contrast.\n\
-         - **A scene can be worked, not only looked at.** A «campo» is a DISPLAY: it \
-         shows what the field called «nombre» holds, and its «texto» is what that field \
-         starts out as. **Write the starting value itself there, like «0»**: the display \
+         - **A scene can be worked, not only looked at.** A «campo» is a DISPLAY: a BOX \
+         that shows what the field called «nombre» holds, as large as fits it and against \
+         its right edge, and its «texto» is what that field starts out as. **Write the starting value itself there, like «0»**: the display \
          shows itself, so it needs no hole. A «boton» is a key, with its label inside it, \
          and it carries an «accion»: what pressing it does to the field whose NAME you \
          write in «destino». «destino» is a name, like «pantalla» -- never write it, or \

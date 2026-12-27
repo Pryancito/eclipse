@@ -938,7 +938,7 @@ fn una_pantalla_es_una_forma_con_su_nombre_obligatorio() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    for c in ["tipo", "x", "y", "nombre", "texto"] {
+    for c in ["tipo", "x", "y", "ancho", "alto", "nombre", "texto"] {
         assert!(req.contains(&c), "un «campo» puede dejarse «{c}»");
     }
     // Se lee, no se pulsa, y no se mueve.
@@ -947,14 +947,16 @@ fn una_pantalla_es_una_forma_con_su_nombre_obligatorio() {
     // Y un «campo» sin nombre no es un campo.
     let e = Escena::leer(
         r##"{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
-        "elementos":[{"tipo":"campo","x":10,"y":40,"nombre":" ","texto":"0"}]}"##,
+        "elementos":[{"tipo":"campo","x":10,"y":10,"ancho":80,"alto":40,"nombre":" ",
+        "texto":"0"}]}"##,
     )
     .unwrap_err();
     assert!(e.contains("«nombre» is only spaces"), "{e}");
     // Y vacio del todo, lo mismo por el otro camino.
     let e = Escena::leer(
         r##"{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
-        "elementos":[{"tipo":"campo","x":10,"y":40,"nombre":"","texto":"0"}]}"##,
+        "elementos":[{"tipo":"campo","x":10,"y":10,"ancho":80,"alto":40,"nombre":"",
+        "texto":"0"}]}"##,
     )
     .unwrap_err();
     assert!(e.contains("needs a «nombre»"), "{e}");
@@ -965,7 +967,7 @@ fn una_pantalla_de_verdad_enseña_lo_que_guarda() {
     let es = Escena::leer(
         r##"{"titulo":"c","ancho":200,"alto":200,"fondo":"#000000","frente":"#ffffff",
         "elementos":[
-          {"tipo":"campo","x":10,"y":40,"nombre":"pantalla","texto":"0","tam":20},
+          {"tipo":"campo","x":10,"y":10,"ancho":180,"alto":40,"nombre":"pantalla","texto":"0"},
           {"tipo":"boton","x":10,"y":60,"ancho":40,"alto":40,"texto":"7",
            "accion":"escribe","destino":"pantalla","valor":"7"}
         ]}"##,
