@@ -492,6 +492,22 @@ como antes.
 → memoria una vez por cuadro. Dejarlo en la tarjeta hasta labwc es la cadena
 entera por GPU, y ésa es otra tanda.
 
+**El cuadro importado se dibuja antes en un destino propio, y se lee de ése.**
+Leer la textura importada directamente la colgaba de un framebuffer con
+`glFramebufferTexture2D(..., GL_TEXTURE_2D, ...)`, y un dmabuf entra como
+textura **externa** (`GL_TEXTURE_EXTERNAL_OES`), que no se puede enganchar
+así: la máquina de Moebius lo dijo una vez por cuadro, «the card's frame could
+not be read back (Failed to bind Framebuffer)». Una textura externa se puede
+**muestrear**, nunca dibujar dentro, así que el cuadro se muestrea primero
+sobre un buffer ARGB8888 normal y la lectura de vuelta sale de ahí.
+
+**Y si aun así la lectura falla, Helios retira el dmabuf**, lo dice **una sola
+vez** y sigue: lo que se lance a partir de entonces pinta por `wl_shm`, que es
+el camino que siempre ha funcionado. Un renderizador que no puede leer lo que
+dijo que podía es peor que ninguno, porque el cliente entrega su cuadro y la
+ventana se queda congelada en el último bueno; y una queja por cuadro es un
+log de gigas, que ya pasó una vez.
+
 Qué hace: acepta clientes, les dice de qué tamaño es su ventana y que está
 activa, copia sus píxeles cuadro a cuadro (`wl_shm`, `Argb8888` y `Xrgb8888`),
 les devuelve el buffer y les contesta al `frame`, que es lo que un programa

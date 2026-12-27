@@ -25,9 +25,11 @@ use crate::anidado::Cuadro;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::egl::{EGLContext, EGLDisplay};
-use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::{ExportMem, ImportDma, Texture, TextureMapping};
-use smithay::utils::{Rectangle, Size};
+use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::{
+    Bind, ExportMem, Frame, ImportDma, Offscreen, Renderer, Texture, TextureMapping,
+};
+use smithay::utils::{Buffer, Physical, Rectangle, Size, Transform};
 
 /// The node to render on, which is **not** the card that scans out.
 ///
@@ -90,6 +92,16 @@ impl Importador {
     }
 
     /// The client's frame, as ARGB8888 rows, the right way up.
+    ///
+    /// **The imported texture is DRAWN INTO A TARGET OF OUR OWN and that one
+    /// is read**, which is a detour with a reason. Reading the imported
+    /// texture straight (`copy_texture`) hangs it off a framebuffer with
+    /// `glFramebufferTexture2D(..., GL_TEXTURE_2D, ...)`, and a dmabuf comes
+    /// in as an EXTERNAL texture (`GL_TEXTURE_EXTERNAL_OES`), which cannot be
+    /// attached that way. Moebius' machine said so, once per frame:
+    /// **«the card's frame could not be read back (Failed to bind
+    /// Framebuffer)»**. An external texture can be SAMPLED, never rendered
+    /// into, so the frame is sampled into a plain ARGB8888 buffer first.
     pub fn lee(&mut self, d: &Dmabuf) -> Result<Cuadro, String> {
         let tex = self
             .gles
@@ -99,10 +111,50 @@ impl Importador {
         if ancho == 0 || alto == 0 {
             return Err(format!("the card's frame is {ancho}x{alto}"));
         }
-        let region = Rectangle::from_size(Size::from((ancho as i32, alto as i32)));
+        let (w, h) = (ancho as i32, alto as i32);
+        let tam: Size<i32, Buffer> = Size::from((w, h));
+        let fisico: Size<i32, Physical> = Size::from((w, h));
+        let mut destino: GlesTexture = self
+            .gles
+            .create_buffer(Fourcc::Argb8888, tam)
+            .map_err(|e| format!("no target to draw the card's frame into ({e})"))?;
+        {
+            let mut fb = self
+                .gles
+                .bind(&mut destino)
+                .map_err(|e| format!("that target could not be bound ({e})"))?;
+            let mut marco = self
+                .gles
+                .render(&mut fb, fisico, Transform::Normal)
+                .map_err(|e| format!("that target took no frame ({e})"))?;
+            let todo = Rectangle::from_size(fisico);
+            Frame::render_texture_from_to(
+                &mut marco,
+                &tex,
+                Rectangle::from_size(Size::from((w as f64, h as f64))),
+                todo,
+                &[todo],
+                &[],
+                Transform::Normal,
+                1.0,
+            )
+            .map_err(|e| format!("the card's frame could not be drawn ({e})"))?;
+            // Esperar el punto de sincronia: la lectura de vuelta sale del
+            // MISMO contexto, asi que GL ya las ordena, pero rendirse aqui
+            // seria leer un cuadro a medio dibujar si algun dia no lo fuera.
+            marco
+                .finish()
+                .map_err(|e| format!("that frame did not finish ({e})"))?
+                .wait()
+                .map_err(|_| "the draw was interrupted".to_string())?;
+        }
+        let fb = self
+            .gles
+            .bind(&mut destino)
+            .map_err(|e| format!("the target could not be read ({e})"))?;
         let mapa = self
             .gles
-            .copy_texture(&tex, region, Fourcc::Argb8888)
+            .copy_framebuffer(&fb, Rectangle::from_size(tam), Fourcc::Argb8888)
             .map_err(|e| format!("the card's frame could not be read back ({e})"))?;
         let volteado = mapa.flipped();
         let bytes = self

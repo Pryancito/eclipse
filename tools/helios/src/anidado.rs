@@ -303,6 +303,10 @@ pub struct Anidado {
     /// what Helios did before any of this and still works.
     pub importador: Option<crate::importa::Importador>,
     dma: Option<smithay::wayland::dmabuf::DmabufState>,
+    /// The global itself, kept so that it can be TAKEN AWAY: a renderer that
+    /// turns out not to be able to read what it said it could must stop
+    /// saying it, or every client after this one walks into the same wall.
+    dma_global: Option<smithay::wayland::dmabuf::DmabufGlobal>,
 }
 
 impl Anidado {
@@ -346,6 +350,7 @@ impl Anidado {
             donde: None,
             importador: None,
             dma: None,
+            dma_global: None,
         }
     }
 
@@ -367,9 +372,10 @@ impl Anidado {
             return Err("the renderer imports no format at all".into());
         }
         let mut estado = smithay::wayland::dmabuf::DmabufState::new();
-        estado.create_global::<Anidado>(dh, formatos);
+        let global = estado.create_global::<Anidado>(dh, formatos);
         self.importador = Some(importador);
         self.dma = Some(estado);
+        self.dma_global = Some(global);
         Ok(())
     }
 
@@ -648,17 +654,42 @@ impl Anidado {
     /// the server and not to a free function; and the dmabuf branch is tried
     /// FIRST because a dmabuf buffer has no shm pool to read and `copia`
     /// would only be able to say so.
-    fn toma(&mut self, buffer: &WlBuffer) -> Result<Cuadro, String> {
+    fn toma(&mut self, buffer: &WlBuffer) -> Result<Cuadro, Option<String>> {
         if let Ok(dma) = smithay::wayland::dmabuf::get_dmabuf(buffer) {
             let dma = dma.clone();
-            return match self.importador.as_mut() {
-                Some(i) => i.lee(&dma),
-                // The global is not announced without a renderer, so a client
-                // can only get here by asking for one Helios never offered.
-                None => Err("a card's frame, and Helios has no renderer".into()),
+            let Some(i) = self.importador.as_mut() else {
+                // The dmabuf was already withdrawn and this is a frame the
+                // client had in flight. It was said once; saying it again is
+                // the line-per-frame flood Moebius photographed.
+                return Err(None);
+            };
+            return match i.lee(&dma) {
+                Ok(c) => Ok(c),
+                Err(e) => Err(Some(self.retira_el_dmabuf(&e))),
             };
         }
-        copia(buffer)
+        copia(buffer).map_err(Some)
+    }
+
+    /// Stop offering the card's frames, once, out loud.
+    ///
+    /// A renderer that cannot read what it said it could is worse than no
+    /// renderer: the client draws on the card, hands the frame over and
+    /// Helios drops it, so the window freezes on its last good frame. Taking
+    /// the global away makes the NEXT client fall back to `wl_shm`, which is
+    /// the picture Helios has always been able to draw -- and the message
+    /// says the one thing that fixes the client already running, which is to
+    /// start it again.
+    fn retira_el_dmabuf(&mut self, por_que: &str) -> String {
+        self.importador = None;
+        if let (Some(estado), Some(global)) = (self.dma.as_mut(), self.dma_global.take()) {
+            estado.destroy_global::<Anidado>(&self.dh, global);
+        }
+        format!(
+            "{por_que}. Helios deja de ofrecer dmabuf: lo que se lance a partir \
+             de ahora pintara en la CPU, y lo que ya estuviera corriendo hay \
+             que relanzarlo"
+        )
     }
 
     /// Draw everything Helios has into a window `w` x `h`: the client's own
@@ -801,11 +832,13 @@ impl CompositorHandler for Anidado {
                 }
                 self.cambio = true;
             }
-            Err(e) => {
+            // `None` is a complaint already made: see `toma`.
+            Err(Some(e)) => {
                 if self.queja.is_none() {
                     self.queja = Some(e);
                 }
             }
+            Err(None) => {}
         }
         buffer.release();
     }
