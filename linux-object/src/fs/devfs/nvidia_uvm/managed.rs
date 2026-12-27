@@ -39,9 +39,9 @@
 //! nothing maps any more and frees them, with their GPU mappings
 //! ([`UvmOpen::reap_managed`]).
 //!
-//! The moves are off unless `/sys/module/nvidia/parameters/uvm_migrate` says
-//! `Y` when the range is made and when the prefetch is asked for: the first
-//! real machine they ran on ran out of kernel heap (2026-12-27).
+//! Nothing moves unless `/sys/module/nvidia/parameters/uvm_migrate` says `Y`,
+//! as it does at boot, when the range is made and when the prefetch is asked
+//! for.
 
 use super::blocks::{Blocks, OnGpu, BLOCK};
 use super::events::{Cause, Gpu, Listeners};
@@ -115,9 +115,6 @@ pub(super) const GPU_ONLY_STATUS: usize = 16;
 
 /// `UVM_RANGE_GROUP_ID_NONE`.
 pub(super) const RANGE_GROUP_NONE: u64 = 0;
-
-/// The CPU's `NvProcessorUuid` (`NV_PROCESSOR_UUID_CPU_DEFAULT`): all zeros.
-const CPU: Uuid = [0; nvctl::GPU_UUID_LEN];
 
 /// A range of managed memory (`uvm_va_range_managed_t`).
 pub(super) struct ManagedRange {

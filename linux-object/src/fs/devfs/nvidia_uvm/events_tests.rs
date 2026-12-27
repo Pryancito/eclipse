@@ -11,7 +11,6 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-const CPU: Uuid = [0; 16];
 /// Two whole blocks of managed memory.
 const BASE: u64 = 0x7f00_0020_0000;
 const BLOCK: u64 = 0x20_0000;

@@ -712,6 +712,19 @@ fn the_node_is_a_character_device_anyone_can_open() {
 /// where the module answers `NV_ERR_OUT_OF_RANGE` sends `cuCtxCreate` down
 /// another path, which is how a refusal turns into a hang or a retry loop
 /// instead of a clean failure.
+/// libcuda names the CPU with it: with any other value a prefetch back to the
+/// CPU, or a preferred location there, is refused.
+#[test]
+fn the_cpus_uuid_is_the_one_nvcpuuuid_gives_it() {
+    let text = "73772a14-2c41-4750-a27b-d4d74e0f5ea6".replace('-', "");
+    let mut bytes = CPU;
+    bytes.reverse();
+    assert_eq!(
+        bytes.map(|byte| alloc::format!("{:02x}", byte)).concat(),
+        text
+    );
+}
+
 #[test]
 fn the_status_codes_are_the_numbers_nvstatuscodes_gives_them() {
     assert_eq!(NV_OK, 0);
