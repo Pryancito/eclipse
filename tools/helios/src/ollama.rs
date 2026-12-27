@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use crate::helios::escena::{self, Escena, Tipo};
+use crate::escena::{self, Escena, Tipo};
 
 /// Where ollama listens, as ollama itself defaults.
 pub const SERVIDOR: &str = "127.0.0.1:11434";
@@ -121,7 +121,7 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          «texto», where «y» is the BASELINE the letters sit on, as in SVG.\n\
          - The letters are monospaced and each one is ",
     );
-    p.push_str(&format!("{:.2}", crate::draw::TEXT_ADVANCE));
+    p.push_str(&format!("{:.2}", lunarbar::draw::TEXT_ADVANCE));
     p.push_str(
         " x «tam» wide, so a «texto» of N characters \
          is that many times N pixels long. Leave it that much room, or it runs over \

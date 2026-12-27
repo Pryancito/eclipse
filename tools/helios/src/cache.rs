@@ -51,7 +51,7 @@ pub fn fichero(palabra: &str) -> PathBuf {
 /// of the desktop about when two words are the same word.
 pub fn clave(palabra: &str) -> String {
     use sha2::{Digest, Sha256};
-    let norm = crate::apps::norm_key(palabra.trim());
+    let norm = lunarbar::apps::norm_key(palabra.trim());
     let norm: String = norm.split_whitespace().collect::<Vec<_>>().join(" ");
     let d = Sha256::digest(norm.as_bytes());
     // 128 bits of a SHA-256 as the name. Not a security boundary — a
@@ -83,10 +83,10 @@ struct Entrada {
 pub fn leer(palabra: &str, modelo: &str) -> Option<String> {
     let s = std::fs::read_to_string(fichero(palabra)).ok()?;
     let e: Entrada = serde_json::from_str(&s).ok()?;
-    if !crate::helios::ollama::coincide(&e.modelo, modelo) {
+    if !crate::ollama::coincide(&e.modelo, modelo) {
         return None;
     }
-    if e.formato != crate::helios::ollama::huella_del_formato() {
+    if e.formato != crate::ollama::huella_del_formato() {
         return None;
     }
     Some(e.escena)
@@ -102,7 +102,7 @@ pub fn guardar(palabra: &str, modelo: &str, escena: &str) {
     let e = Entrada {
         palabra: palabra.trim().to_string(),
         modelo: modelo.to_string(),
-        formato: crate::helios::ollama::huella_del_formato(),
+        formato: crate::ollama::huella_del_formato(),
         escena: escena.to_string(),
     };
     let Ok(s) = serde_json::to_string(&e) else {

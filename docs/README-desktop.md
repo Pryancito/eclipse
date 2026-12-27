@@ -406,6 +406,31 @@ resueltas:
 | `Super+1..4` | Ir al escritorio N |
 | `Super+Shift+1..4` | Mover ventana al escritorio N |
 
+### Helios y la gráfica
+
+`helios` es el **único binario de `tools/` que no es musl estático**, y no es
+un capricho de empaquetado: wgpu llega a Vulkan con
+`dlopen("libvulkan.so.1")`, y un musl estático no tiene `dlopen`. Por eso el
+cliente se construye para el triple **gnu**, dinámico, contra la glibc que la
+imagen ya lleva, y `heliosd`, que no pinta nada, sigue siendo musl estático.
+
+- `helios --gpu` dice qué adaptadores ve wgpu en esta máquina y con cuál
+  pintaría. Si no hay ninguna tarjeta —por ejemplo porque falta
+  `nvidia.nouveau_uapi` en la cmdline y Vulkan cae en lavapipe—, Helios pinta
+  por CPU con tiny-skia, que es lo que hacía antes.
+- `HELIOS_TARJETA` elige tarjeta: el **número** que `helios --gpu` imprime al
+  lado, o un trozo del nombre. Con dos tarjetas iguales el número es lo único
+  que distingue. Si la que se pide no está, Helios **no coge otra**: pinta por
+  CPU y lo dice.
+- `HELIOS_GPU=0` vuelve al pintor de CPU sin recompilar nada.
+- A mano, desde `tools/helios`:
+  `cargo build --release --bin helios --features gpu` (el cliente, **sin**
+  `--target`) y `cargo build --release --target x86_64-unknown-linux-musl
+  --bin heliosd` (el servidor).
+
+Helios vive en `tools/helios`, crate propia, y usa `lunarbar` como biblioteca
+para el pintor, las fuentes y el cliente Wayland.
+
 El layout empieza en `es` (consola, labwc y Xwayland). Se cambia en caliente
 con `eclipse-kbd toggle` (o `es`/`us`), el atajo `Super+K`, la píldora **ES/US**
 del panel, o `echo us > /proc/kbd` más `eclipse-kbd us` para el escritorio.

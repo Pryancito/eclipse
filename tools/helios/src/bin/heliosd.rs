@@ -24,12 +24,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use lunarbar::helios::escena::Escena;
-use lunarbar::helios::ollama::{self, Config};
-use lunarbar::helios::protocolo::{
-    escribir, leer_linea, ruta_socket, Peticion, Respuesta, MAX_PALABRA,
-};
-use lunarbar::helios::{cache, protocolo};
+use helios::escena::Escena;
+use helios::ollama::{self, Config};
+use helios::protocolo::{escribir, leer_linea, ruta_socket, Peticion, Respuesta, MAX_PALABRA};
+use helios::{cache, protocolo};
 
 /// How many times a refused scene is sent back to the model before Helios
 /// gives up and says so. The schema makes malformed JSON impossible, so what

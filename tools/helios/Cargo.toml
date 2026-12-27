@@ -1,0 +1,89 @@
+[package]
+name = "helios"
+version = "0.1.0"
+edition = "2021"
+description = "Eclipse OS: the desktop that composes what you ask it for (Wayland client + scene server)"
+
+# Standalone tool, like `lunarbar`: NOT a workspace member. It targets
+# userspace, not the zCore bare-metal target, and `xtask` builds it on its own
+# (see `xtask/src/linux/helios.rs`).
+#
+# A crate of its own, and not two more `[[bin]]` of `lunarbar`, for one reason
+# that is not tidiness: **`helios` is the only tool here that cannot be a
+# static musl binary.** wgpu reaches Vulkan with `dlopen("libvulkan.so.1")`,
+# and a static musl binary has no dlopen -- measured, it answers «Dynamic
+# loading not supported». So this crate is built twice, for two triples, and
+# carries eighty-odd wgpu crates that nothing else in `tools/` wants.
+[workspace]
+
+# The GPU painter is OFF by default: `heliosd` draws nothing and must not pay
+# for a Vulkan stack, and neither must anyone building this by hand to change
+# a message. The image turns it on for the `helios` binary alone.
+[features]
+default = []
+gpu = ["dep:wgpu", "dep:pollster"]
+
+# The scene format, the painter, the measurements, the protocol, the cache and
+# the model client. Both binaries link it, and the tests live against it.
+[lib]
+name = "helios"
+path = "src/lib.rs"
+
+# helios: the box a word is typed into, and the window its scene is drawn in.
+[[bin]]
+name = "helios"
+path = "src/bin/helios.rs"
+
+# heliosd: the model, the queue in front of the card and the cache of scenes.
+# Separate from the client on purpose; see src/lib.rs.
+[[bin]]
+name = "heliosd"
+path = "src/bin/heliosd.rs"
+
+[dependencies]
+libc = "0.2"
+# The drawing stack, the Wayland client, the fonts, the `.desktop` scanner and
+# the UI strings are lunarbar's, and Helios uses them as they are: a scene is
+# painted with the same `draw::Canvas` as the bar, into the same kind of
+# `wl_shm` buffer. Moving them into a crate of their own would be a batch that
+# does not paint a single pixel.
+lunarbar = { path = "../lunarbar" }
+# Scenes in and out: what the model answers and what the cache keeps.
+serde = { version = "1.0", features = ["derive"] }
+# `preserve_order` is not a nicety: the schema in `escena::esquema()` is turned
+# into a decoding grammar that demands the keys IN THE ORDER THE SCHEMA LISTS
+# THEM, and a plain `serde_json::Map` is a `BTreeMap` that sorts them behind
+# our back. See the comment on `esquema()`.
+serde_json = { version = "1.0", features = ["preserve_order"] }
+# The name of a cached scene's file is the SHA-256 of the word, and the
+# cache also carries a fingerprint of the format. Pure Rust, no system
+# dependency; the same version lunarbar links.
+sha2 = { version = "0.10", default-features = false }
+# The GPU painter, behind the `gpu` feature. Only the backend Eclipse can
+# actually have -- Vulkan, which on this hardware is NVK -- so the dependency
+# is as small as a GPU stack gets.
+wgpu = { version = "27", default-features = false, features = [
+    "vulkan",
+    "wgsl",
+], optional = true }
+pollster = { version = "0.4", optional = true }
+# The Wayland protocols the client speaks: xdg-shell for the window,
+# wlr-layer-shell for the box, and foreign-toplevel to know what is focused.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = [
+    "client",
+    "staging",
+    "unstable",
+] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+# Symbols + line tables, NOT stripped, for the same reason as lunarbar: these
+# binaries fail on REAL HARDWARE where the only artifact is a photo of the
+# screen, and an unsymbolizable address is a round trip lost.
+debug = 1
+strip = false

@@ -21,7 +21,7 @@ fn no_word_of_his_examples_is_anywhere_in_what_helios_sends() {
 #[test]
 fn the_prompt_tells_the_model_the_measurements_are_not_its_to_invent() {
     let p = instruccion("x", "", "");
-    for s in crate::helios::escena::Serie::ALL {
+    for s in crate::escena::Serie::ALL {
         assert!(
             p.contains(&format!("{{{}}}", s.nombre())),
             "«{}» is not offered",

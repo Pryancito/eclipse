@@ -27,7 +27,11 @@
 //! Configuration, all of it the machine's business and not this source's:
 //! `HELIOS_OLLAMA` (default `127.0.0.1:11434`), `HELIOS_MODELO` (default
 //! `qwen3-coder`), `HELIOS_ESPERA` in seconds, `HELIOS_SOCKET`,
-//! `HELIOS_CACHE`.
+//! `HELIOS_CACHE`, `HELIOS_GPU` (`0` draws on the CPU) and `HELIOS_TARJETA`
+//! (which card, by the number `helios --gpu` prints or by a piece of its
+//! name). **Nothing tells a «compute» card from a «console» one, here or
+//! anywhere else in Eclipse**; the two are the same thing and `HELIOS_TARJETA`
+//! is a plain choice between what is in the machine.
 //!
 //! **There are no words in here.** Moebius' examples — «benchmark»,
 //! «medidor-de-fps», «glxgears» — are examples, and he said so: nothing in
@@ -36,6 +40,10 @@
 
 pub mod cache;
 pub mod escena;
+/// The GPU painter's half of the question: which card, if any. Only with the
+/// `gpu` feature, which the image turns on for `helios` alone.
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod medidas;
 pub mod ollama;
 pub mod pintor;

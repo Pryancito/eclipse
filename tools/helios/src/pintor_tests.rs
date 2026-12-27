@@ -4,7 +4,7 @@
 //! does is leave marks on a buffer and there is nothing else to assert on.
 
 use super::*;
-use crate::helios::escena::Elemento;
+use crate::escena::Elemento;
 
 fn escena(elementos: Vec<Elemento>) -> Escena {
     Escena {
