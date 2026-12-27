@@ -9,7 +9,7 @@
 //!
 //! Why a socket and not a library call inside one process:
 //!
-//! - **The model must not be loaded per window.** qwen3-coder is gigabytes of
+//! - **The model must not be loaded per window.** The model is gigabytes of
 //!   video memory and seconds of load; a window that pays that on open is a
 //!   window nobody opens twice. The server loads it once, in the background,
 //!   and the desktop never waits for it.

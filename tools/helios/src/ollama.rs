@@ -26,11 +26,15 @@ use crate::escena::{self, Escena, Tipo};
 
 /// Where ollama listens, as ollama itself defaults.
 pub const SERVIDOR: &str = "127.0.0.1:11434";
-/// The model Moebius asked for, and the one his card runs: `qwen3-coder`,
-/// measured on his machine on the 27th at 6.8 GB with 97% on the GPU.
-/// `HELIOS_MODELO` overrides it, because the right model is a property of the
-/// machine and not of this source file.
-pub const MODELO: &str = "qwen3-coder";
+/// El modelo por defecto. **Lo cambio Moebius a `gemma4` el 27-dic**
+/// («cambiamos la IA a gemma por defecto»), despues de que fuera suyo
+/// `qwen3-coder`, que su tarjeta corria a 6,8 GB con el 97 % en la GPU.
+///
+/// `HELIOS_MODELO` lo cambia sin recompilar, que es como se vuelve a
+/// `qwen3-coder`: el modelo bueno es una propiedad de la maquina y no de este
+/// fichero. **gemma4 razona antes de contestar**, asi que Helios le dice que
+/// no lo haga y le fija la ventana de contexto; ver [`razona`] y [`CTX`].
+pub const MODELO: &str = "gemma4";
 /// How long one generation may take. A 30B mixture-of-experts with part of it
 /// on the CPU is slow, and the first request also pays the load; cutting it
 /// off at a minute would turn "slow" into "broken".
@@ -495,8 +499,16 @@ pub fn generar(
     })?;
     let ms = t0.elapsed().as_millis() as u64;
     if !error.is_empty() {
+        // **Un modelo que no esta bajado es el primer tropiezo al cambiar de
+        // modelo**, y la cura es una orden, no una idea: decirla ahorra el
+        // viaje de ida y vuelta.
+        let pista = if error.contains("not found") {
+            format!(". Bring it down with «ollama pull {}»", cfg.modelo)
+        } else {
+            String::new()
+        };
         return Err(Fallo {
-            queja: format!("ollama: {error}"),
+            queja: format!("ollama: {error}{pista}"),
             bruto: sin_el_contexto(&texto),
         });
     }

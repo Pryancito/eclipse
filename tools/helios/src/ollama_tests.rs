@@ -468,6 +468,9 @@ fn un_error_de_ollama_en_la_corriente_sale_como_frase() {
     let e = generar(&cfg, "x", "", "", None, &mut |_| {}).unwrap_err();
     let _ = h.join();
     assert!(e.queja.contains("not found"), "{e}");
+    // Y con la orden que lo arregla: cambiar de modelo empieza casi siempre
+    // por un modelo que no esta bajado.
+    assert!(e.queja.contains("ollama pull m"), "{e}");
 }
 
 #[test]
@@ -746,4 +749,13 @@ fn el_array_context_no_se_vuelca_entero() {
     assert_eq!(sin_el_contexto(sin), sin);
     // Un array sin cerrar no deja media línea rara: se corta y ya.
     assert_eq!(sin_el_contexto("{\"context\":[1,2"), "{");
+}
+
+/// **El modelo por defecto lo elige Moebius, no este fichero.** El 27-dic lo
+/// cambió a gemma4 («cambiamos la IA a gemma por defecto»), y a qwen3-coder se
+/// vuelve con `HELIOS_MODELO`, sin recompilar. El test está para que un cambio
+/// de esta constante sea una decisión y no un descuido.
+#[test]
+fn el_modelo_por_defecto_es_el_que_el_pidio() {
+    assert_eq!(MODELO, "gemma4");
 }
