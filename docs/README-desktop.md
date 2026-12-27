@@ -433,8 +433,11 @@ para el pintor, las fuentes y el cliente Wayland.
 
 **Una escena se puede usar, no solo mirar.** Un `texto` con `nombre` es un
 **campo**: enseña lo que el campo guarda, y su propio `texto` es con lo que
-empieza. Cualquier otra forma puede llevar una `accion` —`escribe`, `borra`,
-`retrocede` o `calcula`— sobre el campo que nombra en `destino`. Así la
+empieza. Un `boton` es una tecla, **con su rótulo dentro**, y lleva una `accion`
+—`escribe`, `borra`, `retrocede` o `calcula`— sobre el campo que nombra en
+`destino`; cualquier otra forma puede llevarla también. El nombre de un campo
+es además un hueco: `{pantalla}` en cualquier texto es lo que ese campo
+guarda ahora. Así la
 calculadora que compone el modelo **calcula**: cada tecla es un `escribe` con
 su carácter en `valor`, el «=» es un `calcula`, y la cuenta la resuelve
 `lunarbar::calc`, el mismo evaluador que contesta lunarrun mientras escribes.

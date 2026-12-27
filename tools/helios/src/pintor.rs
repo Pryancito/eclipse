@@ -129,6 +129,22 @@ fn girar(pts: &mut [(f32, f32)], cx: f32, cy: f32, grados: f32) {
     }
 }
 
+/// How much of the size in pixels a capital letter actually fills. Used to
+/// centre a key's label on its cap height, which is what the eye reads as the
+/// middle of the writing.
+const ALTURA_MAYUSCULA: f32 = 0.7;
+
+/// The size a key's label is drawn at: what the scene asked for, or the
+/// largest that fits the key with a margin.
+fn tam_que_cabe(pedido: f32, ancho: f32, alto: f32, letras: f32) -> f32 {
+    if pedido != 0.0 {
+        return pedido.clamp(MIN_TAM, MAX_TAM);
+    }
+    let por_alto = alto * 0.5;
+    let por_ancho = (ancho * 0.8) / (letras * lunarbar::draw::TEXT_ADVANCE);
+    por_alto.min(por_ancho).clamp(MIN_TAM, MAX_TAM)
+}
+
 /// The four corners of a rectangle, as a polygon — so a turning rectangle is
 /// the same code path as a turning polygon instead of a second one.
 fn esquinas(x: f32, y: f32, w: f32, h: f32) -> Vec<(f32, f32)> {
@@ -162,7 +178,7 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
                 } else {
                     el.tam.clamp(MIN_TAM, MAX_TAM)
                 };
-                let s = m.rellena(est.muestra(el).unwrap_or(&el.texto));
+                let s = m.rellena(&est.rellena(est.muestra(el).unwrap_or(&el.texto)));
                 // **«y» is the BASELINE of the text, not the top of it**, the
                 // way SVG means it in a `<text>`. Every other shape takes
                 // «y» as its top edge, which is also what SVG means in a
@@ -175,6 +191,38 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
                 // label was drawn a whole «tam» lower than the model meant.
                 let arriba = (el.y + dy) - px * lunarbar::draw::TEXT_BASELINE;
                 cv.text_px(&s, (el.x + dx) as i32, arriba as i32, px as i32, c);
+            }
+            Tipo::Boton => {
+                // One shape, so a key cannot come out without its label.
+                // Filled in its own colour, and the label in the scene's
+                // BACKGROUND colour: a key is a hole in the background with
+                // the writing showing through, and that way the label is
+                // legible on any colour the model picks without it having to
+                // choose two that go together.
+                let x = el.x + dx;
+                let y = el.y + dy;
+                cv.round_rect_a(
+                    x as i32,
+                    y as i32,
+                    el.ancho as i32,
+                    el.alto as i32,
+                    el.radio.max(0.0) as i32,
+                    c,
+                    a,
+                );
+                let s = m.rellena(&est.rellena(&el.texto));
+                let n = s.chars().count().max(1) as f32;
+                let px = tam_que_cabe(el.tam, el.ancho, el.alto, n);
+                let ancho = px * lunarbar::draw::TEXT_ADVANCE * n;
+                // The cap height is what the eye centres on, not the line.
+                let base = y + el.alto / 2.0 + px * ALTURA_MAYUSCULA / 2.0;
+                cv.text_px(
+                    &s,
+                    (x + (el.ancho - ancho) / 2.0) as i32,
+                    (base - px * lunarbar::draw::TEXT_BASELINE) as i32,
+                    px as i32,
+                    fondo,
+                );
             }
             Tipo::Rect => {
                 if giro == 0.0 && el.radio > 0.0 {

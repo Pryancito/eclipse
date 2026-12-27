@@ -143,13 +143,19 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          - Make it legible: a title, labels on what the numbers are, enough contrast.\n\
          - **A scene can be worked, not only looked at.** Give a «texto» a «nombre» and it \
          becomes a FIELD: it shows what the field holds, and its own «texto» is what the \
-         field starts out as. Any other shape can carry an «accion», which says what \
-         pressing it does to the field named in «destino». So a calculator is a field and \
-         a key per digit and operator, each one an «escribe» whose «valor» is the \
-         character it adds, plus a «calcula» for «=». Put the «accion» on the KEY (the \
-         rect or the disc), not on the «texto» that labels it. A control must not move, so \
-         it takes no «giro» and no «vaiven». Leave all four out for a scene that is only \
-         to be looked at.\n\
+         field starts out as. **Write the starting value itself there, like «0»**: the \
+         field already shows itself, so it needs no hole. A «boton» is a key, with its \
+         label inside it, and it carries an «accion»: what pressing it does to the field \
+         whose NAME you write in «destino». «destino» is a name, like «pantalla» -- never \
+         write it, or any other field name, as «{...}» inside the «destino» itself.\n\
+         - So a calculator is one «texto» with a «nombre», and one «boton» per digit and \
+         operator: each «escribe» with the character it adds in «valor» and that same \
+         character as its «texto», plus one «calcula» labelled «=». Use a «boton» for \
+         every key: a «rect» with an «accion» is a key with nothing written on it, and \
+         the person sees a blank square.\n\
+         - A field's name is also a hole: «{pantalla}» anywhere in a text is what the \
+         field called «pantalla» holds right now. Leave «nombre», «accion», «destino» and \
+         «valor» out of a scene that is only to be looked at.\n\
          - The actions, which are all there are: ",
     );
     // From the one table, like the shapes and the series: an action added to

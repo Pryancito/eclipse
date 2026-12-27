@@ -607,3 +607,118 @@ fn un_campo_pinta_su_valor_y_no_su_texto() {
     pintar(&mut cv, &suelto, &m, &est);
     assert_eq!(marcados(&cv), uno);
 }
+
+/// A key is one shape with its label inside it, so it cannot be drawn blank.
+#[test]
+fn un_boton_pinta_su_rotulo_dentro() {
+    let tecla = |texto: &str| Escena {
+        titulo: "c".into(),
+        ancho: 120,
+        alto: 80,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![Elemento {
+            tipo: "boton".into(),
+            x: 10.0,
+            y: 10.0,
+            ancho: 100.0,
+            alto: 60.0,
+            texto: texto.into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    };
+    let con = pintada(&tecla("7"));
+    let marcas = marcados(&con);
+    // The key is filled: at least its own area, minus the label, which is
+    // drawn in the BACKGROUND colour and so takes pixels AWAY from the count.
+    assert!(marcas > 4000, "{marcas} pixels is not a filled key");
+    assert!(marcas < 6000, "{marcas} pixels: the label left no mark");
+    // A longer label eats more of the key.
+    let largo = marcados(&pintada(&tecla("888")));
+    assert!(largo < marcas, "{largo} vs {marcas}");
+}
+
+/// The label is centred on the key, which is the one thing a person sees at
+/// once if it is wrong.
+#[test]
+fn el_rotulo_de_un_boton_va_centrado() {
+    let es = Escena {
+        titulo: "c".into(),
+        ancho: 100,
+        alto: 100,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![Elemento {
+            tipo: "boton".into(),
+            x: 0.0,
+            y: 0.0,
+            ancho: 100.0,
+            alto: 100.0,
+            texto: "8".into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    };
+    let cv = pintada(&es);
+    let mut buf = vec![0u8; 100 * 100 * 4];
+    assert!(cv.blit_argb(&mut buf));
+    // The label's pixels are the dark ones inside the key.
+    let oscuros: Vec<(usize, usize)> = (0..100)
+        .flat_map(|y| (0..100).map(move |x| (x, y)))
+        .filter(|(x, y)| {
+            let p = &buf[(y * 100 + x) * 4..][..4];
+            p[0] < 64 && p[1] < 64 && p[2] < 64
+        })
+        .collect();
+    assert!(!oscuros.is_empty(), "there is no label on the key");
+    let cx = oscuros.iter().map(|(x, _)| *x).sum::<usize>() as f32 / oscuros.len() as f32;
+    let cy = oscuros.iter().map(|(_, y)| *y).sum::<usize>() as f32 / oscuros.len() as f32;
+    assert!((cx - 50.0).abs() < 6.0, "x centre is {cx}");
+    assert!((cy - 50.0).abs() < 6.0, "y centre is {cy}");
+}
+
+/// A field's name is a hole: a label can show what the field holds.
+#[test]
+fn un_hueco_con_nombre_de_campo_se_rellena() {
+    let es = Escena {
+        titulo: "c".into(),
+        ancho: 200,
+        alto: 80,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![
+            Elemento {
+                tipo: "texto".into(),
+                x: 10.0,
+                y: 30.0,
+                tam: 20.0,
+                texto: "12".into(),
+                nombre: "p".into(),
+                alfa: 1.0,
+                ..Default::default()
+            },
+            Elemento {
+                tipo: "texto".into(),
+                x: 10.0,
+                y: 70.0,
+                tam: 20.0,
+                texto: "{p}".into(),
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ],
+    };
+    let est = Estado::nueva(&es);
+    let mut cv = Canvas::try_new(200, 80).unwrap();
+    let m = Medidas::new(16);
+    pintar(&mut cv, &es, &m, &est);
+    let con = marcados(&cv);
+    // The same scene with the hole naming nothing leaves it written, which is
+    // three characters instead of two: more ink, not less.
+    let mut otra = es.clone();
+    otra.elementos[1].texto = "{q}".into();
+    let mut cv2 = Canvas::try_new(200, 80).unwrap();
+    pintar(&mut cv2, &otra, &m, &est);
+    assert_ne!(marcados(&cv2), con);
+}
