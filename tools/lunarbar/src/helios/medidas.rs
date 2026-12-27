@@ -16,7 +16,7 @@
 
 use std::time::Instant;
 
-use crate::helios::escena::Serie;
+use crate::helios::escena::{Lectura, Serie};
 
 /// A ring of the last `n` samples of one series.
 #[derive(Clone, Debug)]
@@ -163,7 +163,11 @@ impl Medidas {
     }
 
     /// One frame's worth of measurements, whatever supplied them.
-    fn muestrear(&mut self, t: f32, ms: f32, fps: Option<f32>, lee_maquina: bool) {
+    ///
+    /// Visible to the crate so that the painter's tests can build a run that
+    /// is not one steady rate -- `simular` only makes those, and a bar whose
+    /// scale follows the highest reading has nothing to show on a flat one.
+    pub(crate) fn muestrear(&mut self, t: f32, ms: f32, fps: Option<f32>, lee_maquina: bool) {
         self.reloj = t;
         self.ms = ms;
         if let Some(f) = fps {
@@ -216,25 +220,61 @@ impl Medidas {
     /// second, one decimal for a millisecond count, because the difference
     /// between 16.7 ms and 17 ms is the whole question.
     pub fn escrito(&self, s: Serie) -> String {
-        let v = self.valor(s);
+        Medidas::formato(s, self.valor(s))
+    }
+
+    /// How a series is written, whichever of its readings it is.
+    fn formato(s: Serie, v: f32) -> String {
         match s {
-            Serie::Fps => format!("{:.0}", v),
-            Serie::Ms => format!("{:.1}", v),
-            Serie::T => format!("{:.1}", v),
-            Serie::Cpu | Serie::Mem => format!("{:.0}", v),
+            Serie::Fps => format!("{v:.0}"),
+            Serie::Ms => format!("{v:.1}"),
+            Serie::T => format!("{v:.1}"),
+            Serie::Cpu | Serie::Mem => format!("{v:.0}"),
         }
     }
 
-    /// Replace every `{serie}` in a scene's text with its measurement.
+    /// The highest or the lowest this series has read in the window kept.
+    ///
+    /// Over what was actually sampled, not over the ring's empty slots: a
+    /// meter that has run for two seconds must not report a minimum of zero
+    /// just because it has room for six hundred samples.
+    pub fn extremo(&self, s: Serie, cual: Lectura) -> f32 {
+        let v = self.historia(s, usize::MAX);
+        let ahora = self.valor(s);
+        let paso = |a: f32, b: f32| match cual {
+            Lectura::Maximo => a.max(b),
+            Lectura::Minimo => a.min(b),
+            Lectura::Ahora => b,
+        };
+        v.iter().copied().fold(ahora, paso)
+    }
+
+    /// One reading of one series, as a scene writes it.
+    pub fn escrito_de(&self, s: Serie, cual: Lectura) -> String {
+        let v = match cual {
+            Lectura::Ahora => self.valor(s),
+            _ => self.extremo(s, cual),
+        };
+        Medidas::formato(s, v)
+    }
+
+    /// Replace every `{serie}`, `{serie_max}` and `{serie_min}` in a scene's
+    /// text with its measurement.
     pub fn rellena(&self, s: &str) -> String {
         if !s.contains('{') {
             return s.to_string();
         }
         let mut out = s.to_string();
         for se in Serie::ALL {
-            let hueco = format!("{{{}}}", se.nombre());
-            if out.contains(&hueco) {
-                out = out.replace(&hueco, &self.escrito(*se));
+            for (n, cual) in
+                se.huecos()
+                    .iter()
+                    .zip([Lectura::Ahora, Lectura::Maximo, Lectura::Minimo])
+            {
+                let hueco = format!("{{{n}}}");
+                if out.contains(&hueco) {
+                    out = out.replace(&hueco, &self.escrito_de(*se, cual));
+                }
             }
         }
         out

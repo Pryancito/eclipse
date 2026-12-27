@@ -100,10 +100,32 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          Rules:\n\
          - Answer with the scene object alone, matching the schema. No prose, no comments.\n\
          - Every measurement comes from Helios, never from you. To show one, bind it: a \
-         «texto» may contain {fps}, {ms}, {t}, {cpu} or {mem}, and a «barra» or a «grafica» \
-         names one in «serie». Never write a measured number as a literal.\n\
+         «barra» or a «grafica» names a series in «serie», and a «texto» may contain any \
+         of these holes, where «_max» and «_min» are the highest and the lowest of the \
+         run so far: ",
+    );
+    p.push_str(
+        &escena::huecos_todos()
+            .iter()
+            .map(|h| format!("{{{h}}}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    p.push_str(
+        ".\n\
+         Bind one only where the scene is about measuring: a scene that is not needs no \
+         measurement, and plain numbers in it are fine. What you must never do is invent a \
+         number and show it as a reading of this machine.\n\
          - Coordinates are pixels from the top-left of the scene, and everything must fit \
-         inside «ancho» x «alto».\n\
+         inside «ancho» x «alto». «x» and «y» are a shape's top-left corner, except in a \
+         «texto», where «y» is the BASELINE the letters sit on, as in SVG.\n\
+         - The letters are monospaced and each one is ",
+    );
+    p.push_str(&format!("{:.2}", crate::draw::TEXT_ADVANCE));
+    p.push_str(
+        " x «tam» wide, so a «texto» of N characters \
+         is that many times N pixels long. Leave it that much room, or it runs over \
+         whatever is beside it.\n\
          - Movement: «giro» is degrees per second about «centro», and «vaiven» with \
          «amplitud» and «periodo» sways along one axis. Use them when the subject moves.\n\
          - Make it legible: a title, labels on what the numbers are, enough contrast.\n\
@@ -146,6 +168,30 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
     p.push_str("Compose the scene for: ");
     p.push_str(palabra);
     p
+}
+
+/// A digest of everything that decides what a scene may look like: the schema
+/// the model is decoded under and the instruction it is given.
+///
+/// A cached scene was composed under the format of its day. Change the schema
+/// or the instruction and the old scene is still perfectly drawable, so
+/// nothing complains -- it just goes on missing whatever was added. The fps
+/// meter cached before `{fps_max}` existed would have kept writing `{fps}`
+/// three times for ever, on the one machine where it had already been seen.
+///
+/// So the format is stamped on the entry, like the model, and an entry
+/// stamped with another format is not served.
+pub fn huella_del_formato() -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(escena::esquema().to_string().as_bytes());
+    // Without a word, so that the digest is the TEMPLATE's and not one
+    // particular request's.
+    h.update(instruccion("", "", "").as_bytes());
+    h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Why a request for a scene failed, in two sizes.

@@ -221,3 +221,17 @@ fn the_prompt_says_which_fields_each_shape_cannot_do_without() {
     }
     assert!(p.contains("in the order they are listed below"));
 }
+
+/// The two conventions the model has to be told, because they are the two it
+/// would otherwise have to guess: where «y» is on a text, and when a
+/// measurement is wanted at all.
+#[test]
+fn the_prompt_says_where_the_y_of_a_text_is() {
+    let p = instruccion("x", "", "");
+    assert!(p.contains("BASELINE"), "{p}");
+    assert!(p.contains("SVG"), "{p}");
+    // And that a scene which is not about measuring needs no measurement: the
+    // first wording said only «never write a measured number as a literal»,
+    // which reads as an order to bind something, anything.
+    assert!(p.contains("needs no measurement"), "{p}");
+}

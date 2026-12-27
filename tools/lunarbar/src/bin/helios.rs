@@ -1195,6 +1195,11 @@ fn ventana(es: Escena) {
 
     // A still scene is drawn once and then only when the window changes: a
     // dial that does not move must not cost a core to show.
+    //
+    // An animated one is drawn as fast as it can be, with no frame callback
+    // and no waiting for the monitor: **Moebius asked for it that way**
+    // (27-dic). A meter that showed the refresh rate would be measuring the
+    // monitor, and what he wants to see is what the machine can do.
     let espera = if animada { 16 } else { 1000 };
     while !st.hecho {
         let _ = conn.flush();

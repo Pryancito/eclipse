@@ -100,3 +100,47 @@ fn the_clock_starts_at_zero_and_only_grows() {
     std::thread::sleep(std::time::Duration::from_millis(5));
     assert!(m.t() >= a);
 }
+
+// ── el maximo y el minimo de la ventana ─────────────────────────────────────
+
+/// His fps meter said «1120 FPS», «Maximo1120» and «Minimo1120»: the model
+/// had only `{fps}` to name, so it wrote it three times. Now there are three
+/// names and three answers.
+#[test]
+fn a_series_has_a_highest_and_a_lowest_as_well_as_a_now() {
+    let mut m = Medidas::new(16);
+    for (t, fps) in [(0.0, 60.0), (1.0, 20.0), (2.0, 120.0), (3.0, 90.0)] {
+        m.muestrear(t, 1000.0 / fps, Some(fps), false);
+    }
+    assert_eq!(m.escrito_de(Serie::Fps, Lectura::Maximo), "120");
+    assert_eq!(m.escrito_de(Serie::Fps, Lectura::Minimo), "20");
+    assert_eq!(
+        m.escrito_de(Serie::Fps, Lectura::Ahora),
+        m.escrito(Serie::Fps)
+    );
+}
+
+/// A ring with room for six hundred samples and two in it must not report a
+/// minimum of zero for the five hundred and ninety-eight it has never taken.
+#[test]
+fn the_lowest_is_over_what_was_measured_and_not_over_the_empty_room() {
+    let mut m = Medidas::new(600);
+    m.muestrear(0.0, 10.0, Some(100.0), false);
+    m.muestrear(1.0, 10.0, Some(100.0), false);
+    assert_eq!(m.extremo(Serie::Fps, Lectura::Minimo), 100.0);
+}
+
+/// The three names are filled in one pass, and a name that is not a hole is
+/// left alone -- `{fps_max}` must not be seen as `{fps}` with a tail.
+#[test]
+fn the_three_holes_of_a_series_are_told_apart() {
+    let mut m = Medidas::new(16);
+    m.muestrear(0.0, 10.0, Some(50.0), false);
+    m.muestrear(1.0, 10.0, Some(70.0), false);
+    let t = m.rellena("{fps} / {fps_max} / {fps_min}");
+    let partes: Vec<&str> = t.split(" / ").collect();
+    assert_eq!(partes.len(), 3, "«{t}»");
+    assert_eq!(partes[1], "70");
+    assert_eq!(partes[2], "50");
+    assert!(!t.contains('{'), "«{t}»");
+}

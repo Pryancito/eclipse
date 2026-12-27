@@ -458,3 +458,105 @@ fn an_element_the_painter_does_not_know_is_skipped() {
     }]);
     assert_eq!(marcados(&pintada(&es)), 0);
 }
+
+// ── where the letters sit ───────────────────────────────────────────────────
+
+/// The rows a shape left marks on, top and bottom, or None for a blank frame.
+fn filas_marcadas(cv: &Canvas) -> Option<(usize, usize)> {
+    let (w, h) = (cv.width() as usize, cv.height() as usize);
+    let mut buf = vec![0u8; w * h * 4];
+    assert!(cv.blit_argb(&mut buf));
+    let pix = buf.as_chunks::<4>().0;
+    let marcada = |y: usize| {
+        (0..w).any(|x| pix[y * w + x][0] != 0 || pix[y * w + x][1] != 0 || pix[y * w + x][2] != 0)
+    };
+    let arriba = (0..h).find(|&y| marcada(y))?;
+    let abajo = (0..h).rev().find(|&y| marcada(y))?;
+    Some((arriba, abajo))
+}
+
+/// **The calculator of 27-dic.** The model wrote a key from y=330 to y=380 and
+/// its label at y=360, which is the baseline that centres it -- the way SVG
+/// means «y» in a `<text>`. Helios took it as the top of the letters and drew
+/// the label a whole «tam» too low, on the bottom edge of every key.
+#[test]
+fn the_y_of_a_text_is_the_baseline_the_letters_sit_on() {
+    let es = escena(vec![Elemento {
+        tipo: "texto".into(),
+        x: 10.0,
+        y: 60.0,
+        texto: "8".into(),
+        tam: 24.0,
+        color: "#ffffff".into(),
+        alfa: 1.0,
+        ..Default::default()
+    }]);
+    let (arriba, abajo) = filas_marcadas(&pintada(&es)).expect("nothing was drawn");
+    // A digit stands on the baseline and rises from it, so every mark is above
+    // «y», and not much more than one «tam» above it.
+    assert!(abajo <= 60, "the letters hang below the baseline: {abajo}");
+    assert!(arriba >= 60 - 24, "the letters start too high: {arriba}");
+}
+
+/// What the scene is actually for: a label written to sit inside its key does
+/// sit inside it.
+#[test]
+fn a_label_centred_on_its_key_lands_inside_the_key() {
+    // The key, and the baseline that centres a 24px label in it.
+    let (alto_tecla, arriba_tecla) = (50.0f32, 20.0f32);
+    let linea = arriba_tecla + alto_tecla / 2.0 + 24.0 / 3.0;
+    let es = escena(vec![Elemento {
+        tipo: "texto".into(),
+        x: 10.0,
+        y: linea,
+        texto: "8".into(),
+        tam: 24.0,
+        color: "#ffffff".into(),
+        alfa: 1.0,
+        ..Default::default()
+    }]);
+    let (arriba, abajo) = filas_marcadas(&pintada(&es)).expect("nothing was drawn");
+    assert!(
+        arriba as f32 >= arriba_tecla && (abajo as f32) < arriba_tecla + alto_tecla,
+        "the label is at rows {arriba}..{abajo}, outside the key at {arriba_tecla}..{}",
+        arriba_tecla + alto_tecla
+    );
+}
+
+/// Helios draws as fast as it can, so on his machine the meter reads over a
+/// thousand frames a second where the natural scale is 240. A bar pinned at
+/// full is not a measurement, so the scale grows to the highest reading.
+#[test]
+fn a_bar_with_no_scale_of_its_own_grows_to_what_it_has_measured() {
+    let el = Elemento {
+        tipo: "barra".into(),
+        x: 0.0,
+        y: 0.0,
+        ancho: 100.0,
+        alto: 10.0,
+        serie: "fps".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    let mut m = Medidas::new(16);
+    m.muestrear(0.0, 1.0, Some(1120.0), false);
+    // Not pinned at full: the scale is the reading itself, so the bar is full
+    // of a scale that means something, and a slower frame is visibly shorter.
+    assert_eq!(tope(&el, &m, Serie::Fps), 1120.0);
+    m.muestrear(1.0, 2.0, Some(560.0), false);
+    assert_eq!(tope(&el, &m, Serie::Fps), 1120.0);
+    assert!((fraccion(&el, &m, Serie::Fps) - 0.5).abs() < 0.01);
+
+    // Below the natural scale it does NOT shrink: a meter that redrew its own
+    // axis every frame would make a steady machine look like a wild one.
+    let mut lenta = Medidas::new(16);
+    lenta.muestrear(0.0, 16.0, Some(60.0), false);
+    assert_eq!(tope(&el, &lenta, Serie::Fps), Serie::Fps.escala());
+
+    // And a scene that asked for a scale gets exactly that one.
+    let suyo = Elemento {
+        maximo: 90.0,
+        ..el.clone()
+    };
+    assert_eq!(tope(&suyo, &m, Serie::Fps), 90.0);
+}

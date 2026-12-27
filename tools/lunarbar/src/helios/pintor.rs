@@ -13,7 +13,9 @@
 //! on a machine with no compositor and get exactly what the screen would show.
 
 use crate::draw::Canvas;
-use crate::helios::escena::{color, Elemento, Escena, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM};
+use crate::helios::escena::{
+    color, Elemento, Escena, Lectura, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM,
+};
 use crate::helios::medidas::Medidas;
 
 /// Default stroke width where a scene names none.
@@ -100,7 +102,18 @@ pub fn pintar(cv: &mut Canvas, es: &Escena, m: &Medidas) {
                     el.tam.clamp(MIN_TAM, MAX_TAM)
                 };
                 let s = m.rellena(&el.texto);
-                cv.text_px(&s, (el.x + dx) as i32, (el.y + dy) as i32, px as i32, c);
+                // **«y» is the BASELINE of the text, not the top of it**, the
+                // way SVG means it in a `<text>`. Every other shape takes
+                // «y» as its top edge, which is also what SVG means in a
+                // `<rect>`, so the two together are the convention the model
+                // already has: it places text inside a box by writing the
+                // baseline, and gets it right without being asked.
+                //
+                // Taking it as the top is what put every key's label on the
+                // bottom edge of its key in the calculator of 27-dic: the
+                // label was drawn a whole «tam» lower than the model meant.
+                let arriba = (el.y + dy) - px * crate::draw::TEXT_BASELINE;
+                cv.text_px(&s, (el.x + dx) as i32, arriba as i32, px as i32, c);
             }
             Tipo::Rect => {
                 if giro == 0.0 && el.radio > 0.0 {
@@ -154,12 +167,23 @@ pub fn pintar(cv: &mut Canvas, es: &Escena, m: &Medidas) {
 
 /// How full a bar is: the series over its full scale, clamped.
 fn fraccion(el: &Elemento, m: &Medidas, s: Serie) -> f32 {
-    let max = if el.maximo > 0.0 {
-        el.maximo
-    } else {
-        s.escala()
-    };
-    (m.valor(s) / max).clamp(0.0, 1.0)
+    (m.valor(s) / tope(el, m, s)).clamp(0.0, 1.0)
+}
+
+/// The full scale of a bar or a graph.
+///
+/// The scene's own `maximo` when it gave one. Otherwise the series' natural
+/// scale, RAISED to the highest reading of the run if that is higher: Helios
+/// draws as fast as it can and asks nothing of the monitor (Moebius asked for
+/// it that way), so a window on his machine reads 1120 fps where the natural
+/// scale is 240, and a bar pinned at full tells nobody anything. Growing to
+/// fit keeps it a measurement instead of an ornament.
+pub fn tope(el: &Elemento, m: &Medidas, s: Serie) -> f32 {
+    if el.maximo > 0.0 {
+        return el.maximo;
+    }
+    let visto = m.extremo(s, Lectura::Maximo);
+    s.escala().max(visto)
 }
 
 /// What a shape is drawn with this frame: its colour, its alpha, and where it

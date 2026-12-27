@@ -48,6 +48,16 @@ pub const GLYPH_H: i32 = 15;
 /// Glyph advance (cell width) of the bar font.
 pub const GLYPH_W: i32 = 9;
 /// Cell of the readout font (FONT_10X20), for the tecno clock.
+/// How wide one character of `text_px` is, as a fraction of the size in
+/// pixels. The font is monospaced, so this is the whole of what a string's
+/// width depends on.
+pub const TEXT_ADVANCE: f32 = 0.62;
+
+/// Where the baseline of `text_px` falls inside the line it is given, as a
+/// fraction of the size in pixels: `text_px` is handed the TOP of the line,
+/// and the glyphs sit this far below it.
+pub const TEXT_BASELINE: f32 = 0.95;
+
 pub const BIG_H: i32 = 20;
 pub const BIG_W: i32 = 10;
 
@@ -574,7 +584,7 @@ impl Canvas {
     /// The advance of one character of [`Self::text_px`] at `px`.
     pub fn px_advance(px: i32) -> i32 {
         if crate::vtext::available() {
-            (px as f32 * 0.62).round() as i32
+            (px as f32 * TEXT_ADVANCE).round() as i32
         } else {
             BIG_W * (px / BIG_H).max(1)
         }
