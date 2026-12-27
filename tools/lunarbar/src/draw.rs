@@ -48,6 +48,11 @@ pub const GLYPH_H: i32 = 15;
 /// Glyph advance (cell width) of the bar font.
 pub const GLYPH_W: i32 = 9;
 /// Cell of the readout font (FONT_10X20), for the tecno clock.
+/// Where the baseline of `text_px` falls inside the line it is given, as a
+/// fraction of the size in pixels: `text_px` is handed the TOP of the line,
+/// and the glyphs sit this far below it.
+pub const TEXT_BASELINE: f32 = 0.95;
+
 pub const BIG_H: i32 = 20;
 pub const BIG_W: i32 = 10;
 

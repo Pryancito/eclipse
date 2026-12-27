@@ -101,9 +101,12 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          - Answer with the scene object alone, matching the schema. No prose, no comments.\n\
          - Every measurement comes from Helios, never from you. To show one, bind it: a \
          «texto» may contain {fps}, {ms}, {t}, {cpu} or {mem}, and a «barra» or a «grafica» \
-         names one in «serie». Never write a measured number as a literal.\n\
+         names one in «serie». Bind one only where the scene is about measuring: a scene \
+         that is not needs no measurement, and plain numbers in it are fine. What you must \
+         never do is invent a number and show it as a reading of this machine.\n\
          - Coordinates are pixels from the top-left of the scene, and everything must fit \
-         inside «ancho» x «alto».\n\
+         inside «ancho» x «alto». «x» and «y» are a shape's top-left corner, except in a \
+         «texto», where «y» is the BASELINE the letters sit on, as in SVG.\n\
          - Movement: «giro» is degrees per second about «centro», and «vaiven» with \
          «amplitud» and «periodo» sways along one axis. Use them when the subject moves.\n\
          - Make it legible: a title, labels on what the numbers are, enough contrast.\n\

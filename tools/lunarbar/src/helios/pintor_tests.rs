@@ -458,3 +458,67 @@ fn an_element_the_painter_does_not_know_is_skipped() {
     }]);
     assert_eq!(marcados(&pintada(&es)), 0);
 }
+
+// ── where the letters sit ───────────────────────────────────────────────────
+
+/// The rows a shape left marks on, top and bottom, or None for a blank frame.
+fn filas_marcadas(cv: &Canvas) -> Option<(usize, usize)> {
+    let (w, h) = (cv.width() as usize, cv.height() as usize);
+    let mut buf = vec![0u8; w * h * 4];
+    assert!(cv.blit_argb(&mut buf));
+    let pix = buf.as_chunks::<4>().0;
+    let marcada = |y: usize| {
+        (0..w).any(|x| pix[y * w + x][0] != 0 || pix[y * w + x][1] != 0 || pix[y * w + x][2] != 0)
+    };
+    let arriba = (0..h).find(|&y| marcada(y))?;
+    let abajo = (0..h).rev().find(|&y| marcada(y))?;
+    Some((arriba, abajo))
+}
+
+/// **The calculator of 27-dic.** The model wrote a key from y=330 to y=380 and
+/// its label at y=360, which is the baseline that centres it -- the way SVG
+/// means «y» in a `<text>`. Helios took it as the top of the letters and drew
+/// the label a whole «tam» too low, on the bottom edge of every key.
+#[test]
+fn the_y_of_a_text_is_the_baseline_the_letters_sit_on() {
+    let es = escena(vec![Elemento {
+        tipo: "texto".into(),
+        x: 10.0,
+        y: 60.0,
+        texto: "8".into(),
+        tam: 24.0,
+        color: "#ffffff".into(),
+        alfa: 1.0,
+        ..Default::default()
+    }]);
+    let (arriba, abajo) = filas_marcadas(&pintada(&es)).expect("nothing was drawn");
+    // A digit stands on the baseline and rises from it, so every mark is above
+    // «y», and not much more than one «tam» above it.
+    assert!(abajo <= 60, "the letters hang below the baseline: {abajo}");
+    assert!(arriba >= 60 - 24, "the letters start too high: {arriba}");
+}
+
+/// What the scene is actually for: a label written to sit inside its key does
+/// sit inside it.
+#[test]
+fn a_label_centred_on_its_key_lands_inside_the_key() {
+    // The key, and the baseline that centres a 24px label in it.
+    let (alto_tecla, arriba_tecla) = (50.0f32, 20.0f32);
+    let linea = arriba_tecla + alto_tecla / 2.0 + 24.0 / 3.0;
+    let es = escena(vec![Elemento {
+        tipo: "texto".into(),
+        x: 10.0,
+        y: linea,
+        texto: "8".into(),
+        tam: 24.0,
+        color: "#ffffff".into(),
+        alfa: 1.0,
+        ..Default::default()
+    }]);
+    let (arriba, abajo) = filas_marcadas(&pintada(&es)).expect("nothing was drawn");
+    assert!(
+        arriba as f32 >= arriba_tecla && (abajo as f32) < arriba_tecla + alto_tecla,
+        "the label is at rows {arriba}..{abajo}, outside the key at {arriba_tecla}..{}",
+        arriba_tecla + alto_tecla
+    );
+}

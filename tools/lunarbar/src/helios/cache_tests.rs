@@ -44,6 +44,11 @@ impl Drop for Dir {
 /// slash or a NUL would otherwise be a path that leaves the directory.
 #[test]
 fn no_word_however_written_can_name_a_file_outside_the_cache() {
+    // It needs no directory of its own, but it does need the one in the
+    // environment to hold still: it reads it once through `fichero` and again
+    // through `directorio`, and another test dropping its `Dir` in between
+    // left the two disagreeing. Taking the lock is what stops that.
+    let _d = Dir::nueva("rutas");
     for palabra in [
         "../../etc/passwd",
         "/etc/shadow",

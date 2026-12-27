@@ -100,7 +100,18 @@ pub fn pintar(cv: &mut Canvas, es: &Escena, m: &Medidas) {
                     el.tam.clamp(MIN_TAM, MAX_TAM)
                 };
                 let s = m.rellena(&el.texto);
-                cv.text_px(&s, (el.x + dx) as i32, (el.y + dy) as i32, px as i32, c);
+                // **«y» is the BASELINE of the text, not the top of it**, the
+                // way SVG means it in a `<text>`. Every other shape takes
+                // «y» as its top edge, which is also what SVG means in a
+                // `<rect>`, so the two together are the convention the model
+                // already has: it places text inside a box by writing the
+                // baseline, and gets it right without being asked.
+                //
+                // Taking it as the top is what put every key's label on the
+                // bottom edge of its key in the calculator of 27-dic: the
+                // label was drawn a whole «tam» lower than the model meant.
+                let arriba = (el.y + dy) - px * crate::draw::TEXT_BASELINE;
+                cv.text_px(&s, (el.x + dx) as i32, arriba as i32, px as i32, c);
             }
             Tipo::Rect => {
                 if giro == 0.0 && el.radio > 0.0 {
