@@ -674,6 +674,38 @@ cuando se guardan los segundos del reloj; lo que no se hace es escribir por
 cuadro. `HELIOS_MEMORIA=0` lo apaga, y entonces cada ventana abre como la escena
 la describa, que es lo que Helios hacía hasta hoy.
 
+### Guardar una ventana como programa del menú (`Super`+`S`)
+
+Lo segundo de la lista. Una escena que salió bien se volvía a abrir escribiendo
+la misma palabra, lo cual es rápido —está en la caché— pero no está en el menú
+con los demás programas ni se puede lanzar desde la barra. `Super`+`S` sobre la
+ventana escribe un `.desktop` en la carpeta de aplicaciones del usuario
+(`$XDG_DATA_HOME/applications`, `HELIOS_PROGRAMAS` la cambia) y **con eso ya
+está**: el menú de labwc y el lanzador de lunarbar leen la especificación de
+freedesktop.org, así que una fila nueva sale sola.
+
+Lo que se guarda es `helios --palabra 'la cadena entera de pasos'`, o sea
+exactamente lo que abre esa ventana, y esa escena está en la caché bajo esa
+misma cadena: **abrirlo desde el menú no vuelve a usar el modelo**, es leer un
+fichero y pintar. La cadena va entre **comillas simples** porque el `Exec` de un
+`.desktop` acaba en `/bin/sh -c` y el separador de los pasos es un `|`, que sin
+comillas es una tubería.
+
+El nombre de la fila es **el título que la escena ya lleva en su barra**, que es
+con lo que una persona nombra una ventana; preguntarlo sería otro cajetín. Ese
+título lo escribe el modelo, así que se sanea a una línea y a 120 caracteres: un
+salto de línea ahí partiría el fichero en dos y la segunda mitad sería una clave
+inventada. El nombre del fichero es la huella de la cadena, como en la caché y
+por lo mismo: una palabra es lo que la persona escribió, y eso puede ser una
+ruta que se sale de la carpeta.
+
+Guardar dos veces la misma ventana es la misma fila, no una segunda: el binario
+puede haber cambiado de sitio y el `Exec` de antes ya no abriría nada. Y como la
+ventana no tiene dónde escribir un mensaje —es la escena y nada más—, lo que
+pasó se dice **por el buzón de avisos** (`lunarbar::hunter_notify`, un fichero
+por aviso que lee la barra): un atajo que no contesta nada es un atajo del que
+nadie sabe si funcionó.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro

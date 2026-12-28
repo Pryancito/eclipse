@@ -1558,6 +1558,20 @@ strings! {
         es: "le haria falta",
         en: "it would need",
     },
+    // Guardar la ventana como programa del menu (Super+S). El aviso lo escribe
+    // Helios en el buzon de avisos, asi que lo lee la barra.
+    helios_saved => {
+        es: "guardado en el menu",
+        en: "saved to the menu",
+    },
+    helios_saved_body => {
+        es: "se abre desde el menu sin volver a componerlo",
+        en: "it opens from the menu without composing it again",
+    },
+    helios_saved_failed => {
+        es: "no se pudo guardar en el menu",
+        en: "it could not be saved to the menu",
+    },
     helios_tune_hint => {
         es: "INTRO la rehace, ESC la deja como esta",
         en: "ENTER redoes it, ESC leaves it as it is",

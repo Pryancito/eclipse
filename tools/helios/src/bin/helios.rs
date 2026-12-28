@@ -229,6 +229,45 @@ pub fn dicho_del_no_se(razon: &str, porque: &str, necesito: &str) -> String {
     t
 }
 
+/// Decir en pantalla que la ventana quedo guardada, o que no.
+///
+/// Por el **buzon de avisos** de Eclipse, que es un fichero por aviso en un
+/// directorio (`lunarbar::hunter_notify`) y lo lee la barra: ni demonio, ni
+/// protocolo, ni biblioteca de cliente. La ventana no tiene donde escribir un
+/// mensaje —es la escena y nada mas—, y un atajo que no contesta nada es un
+/// atajo del que nadie sabe si funciono.
+pub fn aviso_de_guardado(nombre: &str, bien: bool) -> lunarbar::hunter_notify::Alert {
+    let lang = Lang::current();
+    lunarbar::hunter_notify::Alert {
+        severity: if bien {
+            lunarbar::hunter_notify::Severity::Info
+        } else {
+            lunarbar::hunter_notify::Severity::Warn
+        },
+        app: "Helios".into(),
+        title: lang
+            .s(if bien {
+                Key::helios_saved
+            } else {
+                Key::helios_saved_failed
+            })
+            .to_string(),
+        body: if bien {
+            format!("{nombre} · {}", lang.s(Key::helios_saved_body))
+        } else {
+            nombre.to_string()
+        },
+        ..Default::default()
+    }
+}
+
+fn avisa(nombre: &str, bien: bool) {
+    let _ = lunarbar::hunter_notify::post(
+        std::path::Path::new(lunarbar::hunter_notify::SPOOL),
+        &aviso_de_guardado(nombre, bien),
+    );
+}
+
 /// The scene for a word, from the server.
 fn escena_de_palabra(
     palabra: &str,
@@ -351,6 +390,11 @@ pub const MOD_CTRL: u32 = 4;
 /// Ctrl+V en las dos. (Lo que cambia de una distribucion a otra son los signos
 /// y los acentos, no las letras de la fila de abajo.)
 pub const KEY_V_WL: u32 = 47;
+
+/// La `S` de guardar, en la misma tecla fisica en US y en ES, como la `V`.
+/// **Super+S guarda la ventana como programa del menu**, que es lo segundo que
+/// pidio Moebius el 28-dic.
+pub const KEY_S_WL: u32 = 31;
 
 /// Los pasos dados mas lo que se acaba de escribir, como UNA palabra.
 ///
@@ -1599,6 +1643,36 @@ impl Ventana {
         }
     }
 
+    /// **Guardar esta ventana como programa del menu: Super+S.**
+    ///
+    /// Lo pidio Moebius el 28-dic: le das nombre y se abre al momento, sin
+    /// volver a usar la IA. Lo que se guarda es un `.desktop` que lanza
+    /// `helios --palabra LA CADENA DE PASOS`, y esa escena esta en la cache
+    /// bajo esa misma cadena, asi que abrirlo desde el menu es leer un fichero
+    /// y pintar.
+    ///
+    /// **El nombre es el titulo de la escena**, que es el que la ventana ya
+    /// lleva en su barra: preguntarselo seria otro cajetin, y el titulo de una
+    /// ventana es con lo que una persona la nombra.
+    fn guarda_como_programa(&self) {
+        let pasos = self.clave_de_memoria();
+        if pasos.is_empty() {
+            return;
+        }
+        let propio = std::env::current_exe().unwrap_or_else(|_| "/usr/local/bin/helios".into());
+        let nombre = helios::programa::nombre_de(&pasos, &self.es.titulo);
+        match helios::programa::guardar(&pasos, &self.es.titulo, &propio) {
+            Ok(p) => {
+                eprintln!("helios: saved as a program: {}", p.display());
+                avisa(&nombre, true);
+            }
+            Err(e) => {
+                eprintln!("helios: it could not be saved as a program: {e}");
+                avisa(&nombre, false);
+            }
+        }
+    }
+
     /// **Deshacer el ultimo paso: Super+−.**
     ///
     /// No es componer al reves: la escena de la cadena de antes **esta en la
@@ -2208,6 +2282,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
                 match (st.logo, afina_o_deshace(key)) {
                     (true, Some(1)) => st.afina(),
                     (true, Some(_)) => st.deshace(),
+                    (true, None) if key == KEY_S_WL => st.guarda_como_programa(),
                     _ if key == KEY_ESC_WL => st.hecho = true,
                     _ => st.pulsa_tecla(key),
                 }

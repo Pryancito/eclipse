@@ -80,6 +80,7 @@ pub mod pintor;
 pub mod pintor_gpu;
 /// El reparto de una escena compleja en zonas, para componerla por partes.
 pub mod plano;
+pub mod programa;
 pub mod protocolo;
 pub mod relleno;
 pub mod revision;
