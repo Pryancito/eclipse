@@ -1072,6 +1072,22 @@ struct Inner {
     /// `shutdown(SHUT_RD)`: an empty queue is the end (and only that: what
     /// arrives after it is still queued, as on Linux).
     read_closed: bool,
+    /// `shutdown(SHUT_WR)`: what is sent is `EPIPE`, connected or not
+    /// (`sock_alloc_send_pskb`), and until the socket is gone.
+    write_closed: bool,
+    /// The port was asked for by number (`SOCK_BINDPORT_LOCK`): a
+    /// disconnect keeps it. One the socket was given goes with it.
+    port_asked: bool,
+    /// The address was asked for (`SOCK_BINDADDR_LOCK`): a disconnect
+    /// keeps the one a connect picked as well.
+    addr_asked: bool,
+    /// The broadcast address it was bound to: it hears what is sent
+    /// there, says it (`inet_rcv_saddr`) and is in the way of nobody bound
+    /// to another one, while it sends as one bound to none.
+    named: Option<Ipv4Address>,
+    /// The address a connect picked to speak from (`inet_saddr`), until a
+    /// disconnect: one of 127.0.0.0/8 reaches nothing off the machine.
+    source: Option<Ipv4Address>,
     patience: Patience,
     /// What was said of a datagram this socket sent its peer and was not
     /// delivered: what the next read or write answers, once, and
@@ -1092,6 +1108,9 @@ impl Shared {
     /// [`deliver`](Self::deliver), of what had `hops` left.
     fn deliver_with(&self, from: IpEndpoint, data: &[u8], hops: u8) -> bool {
         let mut inner = self.inner.lock();
+        if self.hears == Hears::Datagrams && !hears_from(inner.remote, from) {
+            return false;
+        }
         // What the queue would hold, its datagrams' entries included.
         let held = inner.queued_bytes + data.len() + (inner.queue.len() + 1) * DATAGRAM_COST;
         // Not `read_closed`: `shutdown(SHUT_RD)` does not stop a UDP socket
@@ -1132,6 +1151,11 @@ impl Shared {
                 last_hops: 0,
                 blocked: [0; 32],
                 read_closed: false,
+                write_closed: false,
+                port_asked: false,
+                addr_asked: false,
+                named: None,
+                source: None,
                 patience: Patience::default(),
                 error: None,
                 groups: Vec::new(),
@@ -1239,6 +1263,17 @@ impl Shared {
     /// The next datagram, taken off the queue or only looked at, as a
     /// socket of that family says who sent it.
     async fn receive(&self, data: &mut [u8], take: bool) -> (SysResult, Endpoint) {
+        self.receive_now(data, take, false).await
+    }
+
+    /// [`receive`](Self::receive), not waiting when `dontwait`
+    /// (`MSG_DONTWAIT`).
+    async fn receive_now(
+        &self,
+        data: &mut [u8],
+        take: bool,
+        dontwait: bool,
+    ) -> (SysResult, Endpoint) {
         let nobody = || Endpoint::Ip(IpEndpoint::UNSPECIFIED);
         let mut until = Until::default();
         loop {
@@ -1249,8 +1284,10 @@ impl Shared {
                 if let Some(error) = Self::told(&self.bus, inner) {
                     return (Err(error), nobody());
                 }
-                let remote = inner.remote;
-                // A connected socket hears its peer and nobody else.
+                let remote = inner.remote.filter(|_| self.hears != Hears::Datagrams);
+                // A connected socket hears its peer and nobody else. One of
+                // datagrams is told so as they arrive (`compute_score`),
+                // and what was queued before the connect stays to be read.
                 while matches!((inner.queue.front(), remote), (Some((from, _, _)), Some(peer)) if *from != peer)
                 {
                     if let Some((_, dropped, _)) = inner.queue.pop_front() {
@@ -1273,13 +1310,18 @@ impl Shared {
                     }
                     return (Ok(n), Endpoint::Ip(shown(self.takes(), from)));
                 }
+                // `__skb_recv_datagram`: one that does not wait is told to
+                // try again before it is told of the end.
+                if dontwait || inner.flags.contains(OpenFlags::NON_BLOCK) {
+                    if !inner.read_closed {
+                        self.bus.lock().clear(Event::READABLE);
+                    }
+                    return (Err(LxError::EAGAIN), nobody());
+                }
                 if inner.read_closed {
                     return (Ok(0), nobody());
                 }
                 self.bus.lock().clear(Event::READABLE);
-                if inner.flags.contains(OpenFlags::NON_BLOCK) {
-                    return (Err(LxError::EAGAIN), nobody());
-                }
                 until.of(&inner.patience.receive)
             };
             // Woken by a datagram or by an error to be told, or ended by
@@ -1307,12 +1349,20 @@ impl Shared {
     /// `false` when this one is bound to another. A datagram there was no
     /// room for is lost, and was this socket's all the same.
     fn deliver_here(&self, to: Ipv4Address, from: IpEndpoint, data: &[u8]) -> bool {
-        let here = self.inner.lock().here;
-        if !here.is_none_or(|here| here == to) {
+        let (here, remote) = {
+            let inner = self.inner.lock();
+            (inner.here, inner.remote)
+        };
+        if !here.is_none_or(|here| here == to) || !hears_from(remote, from) {
             return false;
         }
         self.deliver(from, data);
         true
+    }
+
+    /// `shutdown(SHUT_WR)`.
+    fn end_writing(&self) {
+        self.inner.lock().write_closed = true;
     }
 
     /// `shutdown(SHUT_RD)`: whoever waits to read is told.
@@ -1321,6 +1371,13 @@ impl Shared {
         inner.read_closed = true;
         self.bus.lock().set(Event::READABLE);
     }
+}
+
+/// Whether a datagram socket connected to `remote` hears what `from`
+/// sends: all, when it is not connected; else only its peer, from any
+/// port when it was connected to port 0 (`compute_score`).
+fn hears_from(remote: Option<IpEndpoint>, from: IpEndpoint) -> bool {
+    remote.is_none_or(|peer| peer.addr == from.addr && (peer.port == 0 || peer.port == from.port))
 }
 
 /// Which versions of IP a socket is for: what arrives as each is its
@@ -2556,6 +2613,9 @@ impl StackLink {
     /// or none is left. With no stack to tell, the port is the socket's
     /// all the same: the next stack is told when it comes. With a stack
     /// that has too much unread it is not (`ENOBUFS`, [`ADMIT_BACKLOG`]).
+    /// At the broadcast address `named`, which the stack is not told, it
+    /// has the port there and nowhere else.
+    #[allow(clippy::too_many_arguments)]
     fn bind(
         &self,
         sock: u64,
@@ -2563,12 +2623,16 @@ impl StackLink {
         takes: Takes,
         here: Option<Ipv4Address>,
         at: Option<IpAddress>,
+        named: Option<Ipv4Address>,
         sharing: Sharing,
     ) -> LxResult<u16> {
         let _telling = self.telling.lock();
         // The port is the socket's at the address it was bound to: another
         // socket can have it at another.
-        let whose = here.map(IpAddress::Ipv4).or(at);
+        let whose = here
+            .map(IpAddress::Ipv4)
+            .or(at)
+            .or(named.map(IpAddress::Ipv4));
         let port = {
             let mut table = self.table.lock();
             let port = table.ports.take(wanted, takes, whose, sock, sharing)?;
@@ -2592,10 +2656,18 @@ impl StackLink {
     /// the socket and then of its close, or of neither, never of its
     /// close and then of it, which left its port there for nobody.
     fn close(&self, sock: u64, port: Option<u16>, told: bool) {
+        self.let_go(sock, port, told, true);
+    }
+
+    /// [`close`](Self::close), of the port alone when not `gone`: a
+    /// socket that a disconnect left with none (`__udp_disconnect`).
+    fn let_go(&self, sock: u64, port: Option<u16>, told: bool, gone: bool) {
         let _telling = self.telling.lock();
         {
             let mut table = self.table.lock();
-            table.socks.remove(&sock);
+            if gone {
+                table.socks.remove(&sock);
+            }
             if let Some(port) = port {
                 table.ports.free(port, sock);
                 table.bound.remove(port, sock);
@@ -2855,16 +2927,36 @@ impl ServedUdpSocket {
         if let Some(port) = self.shared.inner.lock().port {
             return Ok(port);
         }
-        let port = self.link.bind(
-            self.sock,
-            0,
-            self.shared.takes(),
-            None,
-            None,
-            Sharing::default(),
-        )?;
+        // At the address it was bound to, if a disconnect let go of the
+        // port it had there.
+        let (here, bound, named) = {
+            let inner = self.shared.inner.lock();
+            (inner.here, inner.bound, inner.named)
+        };
+        let takes = self.shared.takes();
+        let sharing = Sharing::default();
+        let port = (self.link).bind(self.sock, 0, takes, here, bound, named, sharing)?;
         self.shared.inner.lock().port = Some(port);
         Ok(port)
+    }
+
+    /// `ip_route_output_key_hash_rcu`: everybody's address, as a
+    /// destination, is the address the socket speaks from, or else
+    /// 127.0.0.1; and `::` is `::1` (`udpv6_sendmsg`), which is kept as
+    /// 127.0.0.1.
+    fn anywhere_is_here(&self, addr: IpAddress) -> IpAddress {
+        if !addr.is_unspecified() {
+            return addr;
+        }
+        let inner = self.shared.inner.lock();
+        let from = match (inner.here, inner.bound) {
+            (Some(here), _) => Some(here),
+            (None, Some(IpAddress::Ipv4(bound))) if matches!(addr, IpAddress::Ipv4(_)) => {
+                Some(bound)
+            }
+            _ => None,
+        };
+        IpAddress::Ipv4(from.unwrap_or(Ipv4Address::new(127, 0, 0, 1)))
     }
 
     /// `IPV6_V6ONLY`: the socket carries IPv6 alone, or both again.
@@ -2972,20 +3064,45 @@ impl Socket for ServedUdpSocket {
         self.shared.receive(data, false).await
     }
 
+    /// `MSG_DONTWAIT` is `EAGAIN` on an empty queue even once reading
+    /// was shut, which `poll` says is readable.
+    async fn recv_msg(
+        &self,
+        data: &mut [u8],
+        flags: RecvFlags,
+    ) -> (SysResult, Endpoint, Vec<Arc<dyn FileLike>>) {
+        let (read, from) = self
+            .shared
+            .receive_now(data, !flags.peek, flags.dontwait)
+            .await;
+        (read, from, Vec::new())
+    }
+
     fn write(&self, data: &[u8], sendto_endpoint: Option<Endpoint>) -> SysResult {
         // Where to, and whether that was said as an address of IPv6.
         let (to, six) = match sendto_endpoint {
             Some(Endpoint::Ip(mut to)) => {
+                // `udp_sendmsg`: port 0 is nobody's.
+                if to.port == 0 {
+                    return Err(LxError::EINVAL);
+                }
                 let six = said_as_six(to.addr);
                 to.addr = self.way(to.addr, LxError::ENETUNREACH)?;
+                to.addr = self.anywhere_is_here(to.addr);
                 (to, six)
             }
             Some(_) => return Err(LxError::EAFNOSUPPORT),
             None => {
                 let inner = self.shared.inner.lock();
-                (inner.remote.ok_or(LxError::ENOTCONN)?, inner.remote_six)
+                (inner.remote.ok_or(LxError::EDESTADDRREQ)?, inner.remote_six)
             }
         };
+        if let IpAddress::Ipv4(addr) = to.addr {
+            // `ip_route_output`: everybody is not written to by accident.
+            if addr.is_broadcast() && !self.opts.lock().broadcast {
+                return Err(LxError::EACCES);
+            }
+        }
         // From an address of one version of IP there is no way to one of
         // the other.
         let bound = self.shared.inner.lock().bound;
@@ -2998,16 +3115,19 @@ impl Socket for ServedUdpSocket {
             (IpAddress::Ipv6(addr), _) => return self.write6(addr, to.port, data),
             _ => return Err(LxError::EAFNOSUPPORT),
         };
-        let here = {
+        let (here, source, shut) = {
             let mut inner = self.shared.inner.lock();
             // What was said of a datagram before this one is told first,
             // and this one is not sent (`sock_error`).
             if let Some(error) = Shared::told(&self.shared.bus, &mut inner) {
                 return Err(error);
             }
-            inner.here
+            (inner.here, inner.source, inner.write_closed)
         };
         if self.link.is_here(addr) {
+            if shut {
+                return Err(LxError::EPIPE);
+            }
             // No card, so no frame to fit: the longest datagram there is.
             if data.len() > MAX_DATAGRAM {
                 return Err(LxError::EMSGSIZE);
@@ -3018,7 +3138,7 @@ impl Socket for ServedUdpSocket {
             let from = match (here, bound) {
                 (Some(here), _) => here,
                 (None, Some(IpAddress::Ipv4(bound))) => bound,
-                _ => self.link.here_for(addr),
+                _ => source.unwrap_or_else(|| self.link.here_for(addr)),
             };
             let from = IpEndpoint::new(IpAddress::Ipv4(from), port);
             if !self.link.send_here(from, addr, to.port, data, six) {
@@ -3030,7 +3150,7 @@ impl Socket for ServedUdpSocket {
         }
         // `ip_route_output`: nothing leaves the machine from an address
         // that is only the machine's.
-        if here.is_some() {
+        if here.is_some() || source.is_some_and(|s| s.is_loopback()) {
             return Err(LxError::EINVAL);
         }
         // Nothing leaves the machine while no stack serves.
@@ -3039,6 +3159,9 @@ impl Socket for ServedUdpSocket {
         }
         if data.len() > self.link.max_datagram.load(Ordering::Acquire) {
             return Err(LxError::EMSGSIZE);
+        }
+        if shut {
+            return Err(LxError::EPIPE);
         }
         let port = self.autobind()?;
         let said = send_message(self.sock, addr.0, to.port, self.hop_limit(addr), data);
@@ -3052,6 +3175,8 @@ impl Socket for ServedUdpSocket {
     fn poll(&self, _events: PollEvents) -> (bool, bool, bool) {
         let inner = self.shared.inner.lock();
         // An error is not something to read: `udp_poll` says it apart.
+        // Neither is a socket shut both ways, which `FileLike::poll` says
+        // is hung up.
         (
             !inner.queue.is_empty() || inner.read_closed,
             true,
@@ -3082,18 +3207,61 @@ impl Socket for ServedUdpSocket {
             }
             _ => return Err(LxError::EAFNOSUPPORT),
         }
+        peer.addr = self.anywhere_is_here(peer.addr);
+        if let IpAddress::Ipv4(to) = peer.addr {
+            // `ip_route_connect`: everybody is not a peer by accident.
+            if to.is_broadcast() && !self.opts.lock().broadcast {
+                return Err(LxError::EACCES);
+            }
+            // Nor is anything off the machine one of a socket that speaks
+            // from 127.0.0.0/8 (`ip_route_output_key_hash_rcu`).
+            let from = {
+                let inner = self.shared.inner.lock();
+                inner.here.or(inner.source)
+            };
+            if from.is_some_and(|from| from.is_loopback()) && !self.link.is_here(to) {
+                return Err(LxError::EINVAL);
+            }
+        }
         self.autobind()?;
         let mut inner = self.shared.inner.lock();
         inner.remote = Some(peer);
         inner.remote_six = six;
+        // `ip4_datagram_connect`: the address it speaks from is picked
+        // once, and kept until a disconnect.
+        if let (IpAddress::Ipv4(to), None, None, None) =
+            (peer.addr, inner.here, inner.bound, inner.source)
+        {
+            let from = if self.link.is_here(to) {
+                self.link.here_for(to)
+            } else {
+                self.link.address_toward(to)
+            };
+            inner.source = Some(from).filter(|from| !from.is_unspecified());
+        }
         Ok(0)
     }
 
-    /// `udp_disconnect`: no destination any more, the port kept.
+    /// `__udp_disconnect`: no destination any more, nor the address the
+    /// connect picked; and no port, unless it was asked for by number.
     fn disconnect(&self) -> SysResult {
-        let mut inner = self.shared.inner.lock();
-        inner.remote = None;
-        inner.remote_six = false;
+        let _binding = self.shared.binding.lock();
+        let (port, told) = {
+            let mut inner = self.shared.inner.lock();
+            inner.remote = None;
+            inner.remote_six = false;
+            if !inner.addr_asked {
+                inner.source = None;
+            }
+            let port = inner.port.filter(|_| !inner.port_asked);
+            if port.is_some() {
+                inner.port = None;
+            }
+            (port, inner.here.is_none())
+        };
+        if port.is_some() {
+            self.link.let_go(self.sock, port, told, false);
+        }
         Ok(0)
     }
 
@@ -3128,6 +3296,10 @@ impl Socket for ServedUdpSocket {
             IpAddress::Ipv4(addr) if addr.is_loopback() => Some(addr),
             _ => None,
         };
+        let named = match local.addr {
+            IpAddress::Ipv4(addr) if addr.is_broadcast() => Some(addr),
+            _ => None,
+        };
         // Said before the port is taken: a stack that starts to serve
         // just then is told of the sockets that are not this machine's
         // alone.
@@ -3135,6 +3307,7 @@ impl Socket for ServedUdpSocket {
             let mut inner = self.shared.inner.lock();
             inner.here = here;
             inner.bound = bound;
+            inner.named = named;
         }
         let takes = self.shared.takes();
         let sharing = {
@@ -3144,15 +3317,18 @@ impl Socket for ServedUdpSocket {
                 shares: opts.reuse_port,
             }
         };
-        let port = self
-            .link
-            .bind(self.sock, local.port, takes, here, bound, sharing);
+        let port = (self.link).bind(self.sock, local.port, takes, here, bound, named, sharing);
         let mut inner = self.shared.inner.lock();
         match port {
-            Ok(port) => inner.port = Some(port),
+            Ok(port) => {
+                inner.port = Some(port);
+                inner.port_asked = local.port != 0;
+                inner.addr_asked = !local.addr.is_unspecified();
+            }
             Err(e) => {
                 inner.here = None;
                 inner.bound = None;
+                inner.named = None;
                 return Err(e);
             }
         }
@@ -3160,7 +3336,12 @@ impl Socket for ServedUdpSocket {
     }
 
     fn shutdown(&self, howto: usize) -> SysResult {
-        let (rd, _wr) = shutdown_sides(howto)?;
+        // `inet_shutdown`: what was shut stays shut, connected or not,
+        // and one that is not is told so.
+        let (rd, wr) = shutdown_sides(howto)?;
+        if wr {
+            self.shared.end_writing();
+        }
         if rd {
             self.shared.end_reading();
         }
@@ -3178,13 +3359,19 @@ impl Socket for ServedUdpSocket {
         // asked, was told 0.0.0.0, and asked the wire who has an address
         // on behalf of nobody.
         // One bound to an address of a card's speaks from that one.
-        let from = inner.here.map(IpAddress::Ipv4).or(inner.bound).or_else(|| {
-            Some(IpAddress::Ipv4(match inner.remote?.addr {
-                IpAddress::Ipv4(to) if self.link.is_here(to) => self.link.here_for(to),
-                IpAddress::Ipv4(to) => self.link.address_toward(to),
-                _ => return None,
-            }))
-        });
+        let picked = inner.named.or(inner.source).map(IpAddress::Ipv4);
+        let from = inner
+            .here
+            .map(IpAddress::Ipv4)
+            .or(inner.bound)
+            .or(picked)
+            .or_else(|| {
+                Some(IpAddress::Ipv4(match inner.remote?.addr {
+                    IpAddress::Ipv4(to) if self.link.is_here(to) => self.link.here_for(to),
+                    IpAddress::Ipv4(to) => self.link.address_toward(to),
+                    _ => return None,
+                }))
+            });
         let local = IpEndpoint::new(
             from.unwrap_or(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)),
             inner.port.unwrap_or(0),
@@ -3192,8 +3379,10 @@ impl Socket for ServedUdpSocket {
         Some(Endpoint::Ip(shown(self.shared.takes(), local)))
     }
 
+    /// A peer at port 0 is none to say (`inet_getname`), though what the
+    /// socket hears is still only its.
     fn remote_endpoint(&self) -> Option<Endpoint> {
-        let remote = self.shared.inner.lock().remote?;
+        let remote = self.shared.inner.lock().remote.filter(|r| r.port != 0)?;
         Some(Endpoint::Ip(shown(self.shared.takes(), remote)))
     }
 
@@ -3354,11 +3543,16 @@ impl FileLike for ServedUdpSocket {
 
     fn poll(&self, events: PollEvents) -> LxResult<PollStatus> {
         let (read, write, error) = Socket::poll(self, events);
+        // `datagram_poll`: both ways shut is `POLLHUP`, connected or not.
+        let hangup = {
+            let inner = self.shared.inner.lock();
+            inner.read_closed && inner.write_closed
+        };
         Ok(PollStatus {
             read,
             write,
             error,
-            hangup: false,
+            hangup,
         })
     }
 

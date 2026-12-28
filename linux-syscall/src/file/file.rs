@@ -540,8 +540,10 @@ impl Syscall<'_> {
     /// A pipe or a socket: the fds whose `EPIPE` means "the other side is
     /// gone" and comes with `SIGPIPE` (`pipe_write`, `unix_stream_sendmsg`,
     /// `sk_stream_error`), as opposed to a device reusing the errno.
+    /// A socket of datagrams is not one: `udp_sendmsg` and
+    /// `unix_dgram_sendmsg` answer `EPIPE` after `SHUT_WR` and send nothing.
     fn is_stream(&self, file_like: &Arc<dyn FileLike>) -> bool {
-        self.is_pipe(file_like) || file_like.as_socket().is_ok()
+        self.is_pipe(file_like) || file_like.as_socket().is_ok_and(crate::net::signals_epipe)
     }
 
     /// True for a pipe, unix/UDP socket, or eventfd without `O_NONBLOCK`: the
