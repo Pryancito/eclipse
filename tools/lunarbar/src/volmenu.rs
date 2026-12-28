@@ -127,8 +127,12 @@ pub fn devices() -> Vec<Output> {
             return v;
         }
     }
-    let chosen = home_asoundrc().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| asoundrc_card(&s));
-    run("aplay", &["-l"]).map(|s| alsa_outputs(&s, chosen, es)).unwrap_or_default()
+    let chosen = home_asoundrc()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| asoundrc_card(&s));
+    run("aplay", &["-l"])
+        .map(|s| alsa_outputs(&s, chosen, es))
+        .unwrap_or_default()
 }
 
 /// The sinks in `pactl list sinks` output, `def` marked, Pulse's stand-in
@@ -167,9 +171,15 @@ fn pulse_outputs(list: &str, def: &str, es: bool) -> Vec<Output> {
 fn alsa_outputs(s: &str, chosen: Option<u32>, es: bool) -> Vec<Output> {
     let mut outs: Vec<Output> = Vec::new();
     for l in s.lines() {
-        let Some(rest) = l.strip_prefix("card ") else { continue };
-        let Some((num, rest)) = rest.split_once(':') else { continue };
-        let Ok(n) = num.trim().parse::<u32>() else { continue };
+        let Some(rest) = l.strip_prefix("card ") else {
+            continue;
+        };
+        let Some((num, rest)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(n) = num.trim().parse::<u32>() else {
+            continue;
+        };
         if outs.iter().any(|o| o.id == n.to_string()) {
             continue; // a second device of the same card
         }
@@ -202,10 +212,20 @@ fn alsa_outputs(s: &str, chosen: Option<u32>, es: bool) -> Vec<Output> {
 fn label(card: &str, desc: &str, es: bool) -> String {
     let c = card.to_ascii_lowercase();
     if c.contains("hdmi") || c.contains("displayport") {
-        return if c.contains("nvidia") { "HDMI (NVIDIA)" } else { "HDMI" }.to_string();
+        return if c.contains("nvidia") {
+            "HDMI (NVIDIA)"
+        } else {
+            "HDMI"
+        }
+        .to_string();
     }
     if c.contains("udrv-hda") {
-        return if es { "Salida analógica" } else { "Analog out" }.to_string();
+        return if es {
+            "Salida analógica"
+        } else {
+            "Analog out"
+        }
+        .to_string();
     }
     if !desc.is_empty() && desc != "Eclipse" && desc != "Analog" {
         return desc.to_string();
@@ -260,19 +280,36 @@ fn asoundrc(n: u32) -> String {
 
 /// The card an `.asoundrc` of ours picks; `None` for anyone else's.
 fn asoundrc_card(s: &str) -> Option<u32> {
-    s.lines().next()?.strip_prefix(ASOUNDRC_MARK)?.trim().strip_prefix("card=")?.parse().ok()
+    s.lines()
+        .next()?
+        .strip_prefix(ASOUNDRC_MARK)?
+        .trim()
+        .strip_prefix("card=")?
+        .parse()
+        .ok()
 }
 
 /// Two outputs, the analog in use: what `LUNARBAR_DUMP_VOL` draws.
 pub fn sample_outputs() -> Vec<Output> {
     let es = i18n::Lang::current() == i18n::Lang::Es;
-    let o = |id: &str, card: &str, on| Output { id: id.into(), label: label(card, "", es), card: card.into(), on, pulse: true };
-    vec![o("alsa_output.hw_0_0", "hda-01:00.1 (nvidia-hdmi)", false), o("analog", "Eclipse HDA (udrv-hda)", true)]
+    let o = |id: &str, card: &str, on| Output {
+        id: id.into(),
+        label: label(card, "", es),
+        card: card.into(),
+        on,
+        pulse: true,
+    };
+    vec![
+        o("alsa_output.hw_0_0", "hda-01:00.1 (nvidia-hdmi)", false),
+        o("analog", "Eclipse HDA (udrv-hda)", true),
+    ]
 }
 
 /// A sink name safe to hand to the shell between single quotes.
 fn shell_safe(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:-@".contains(c))
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:-@".contains(c))
 }
 
 /// The shell that sends the sound to `o`, then puts level `v` and `muted`
@@ -322,7 +359,10 @@ fn encode_output(card: &str) -> String {
 }
 
 fn decode_output(s: &str) -> Option<String> {
-    s.lines().find_map(|l| l.strip_prefix("card=")).map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
+    s.lines()
+        .find_map(|l| l.strip_prefix("card="))
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
 }
 
 /// The output among `outs` the last session picked, when it is not the one
@@ -353,11 +393,22 @@ pub fn draw(
     } else {
         cap(&format!("{} {v}%", if es { "volumen" } else { "volume" }))
     };
-    cv.text_bold(&label, px + 40, py + (HEAD_H - GLYPH_H) / 2, if muted { pal().dim } else { pal().text });
+    cv.text_bold(
+        &label,
+        px + 40,
+        py + (HEAD_H - GLYPH_H) / 2,
+        if muted { pal().dim } else { pal().text },
+    );
     let (bx, by) = (px + pw - 12 - BTN, py + (HEAD_H - BTN) / 2);
     let edge = if muted { pal().warn } else { pal().rule };
     cv.glyph_box(bx, by, BTN, "", pal().pill, edge, pal().accent);
-    cv.volume_icon(bx + 3, by + 3, BTN - 6, if muted { pal().warn } else { pal().dim }, true);
+    cv.volume_icon(
+        bx + 3,
+        by + 3,
+        BTN - 6,
+        if muted { pal().warn } else { pal().dim },
+        true,
+    );
     hits.push((bx, by, bx + BTN, by + BTN, Action::VolumeMute));
     cv.hline(px + 10, py + HEAD_H - 1, pw - 20, pal().rule, 0.7);
 
@@ -373,7 +424,12 @@ pub fn draw(
     };
     if devices.is_empty() {
         let none = if es { "sin dispositivo" } else { "no device" };
-        cv.text(none, px + 14, py + HEAD_H + (DEV_H - GLYPH_H) / 2, pal().muted);
+        cv.text(
+            none,
+            px + 14,
+            py + HEAD_H + (DEV_H - GLYPH_H) / 2,
+            pal().muted,
+        );
     }
     for (i, o) in devices.iter().take(MAX_OUTPUTS).enumerate() {
         let ry = py + HEAD_H + i as i32 * DEV_H;
@@ -387,7 +443,13 @@ pub fn draw(
         }
         let fg = if o.on { pal().text } else { pal().muted };
         cv.text(&cut(&o.label), px + 32, ry + (DEV_H - GLYPH_H) / 2, fg);
-        hits.push((px + 8, ry, px + pw - 8, ry + DEV_H, Action::VolumeOutput(i as u8)));
+        hits.push((
+            px + 8,
+            ry,
+            px + pw - 8,
+            ry + DEV_H,
+            Action::VolumeOutput(i as u8),
+        ));
     }
 
     // − meter +
@@ -415,8 +477,19 @@ pub fn draw(
         let tw = Canvas::text_width(&s);
         let tx = (cx - tw / 2).clamp(px + 8, px + pw - 8 - tw);
         let on = !muted && p == v;
-        cv.text(&s, tx, ty + (TICK_H - GLYPH_H) / 2, if on { c } else { pal().dim });
-        hits.push((tx - 2, ty, tx + tw + 2, ty + TICK_H, Action::VolumePreset(p as u8)));
+        cv.text(
+            &s,
+            tx,
+            ty + (TICK_H - GLYPH_H) / 2,
+            if on { c } else { pal().dim },
+        );
+        hits.push((
+            tx - 2,
+            ty,
+            tx + tw + 2,
+            ty + TICK_H,
+            Action::VolumePreset(p as u8),
+        ));
     }
     hits
 }
@@ -426,7 +499,11 @@ fn saved_path() -> Option<std::path::PathBuf> {
     let base = std::env::var("XDG_STATE_HOME")
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOME").ok().map(|h| format!("{h}/.local/state")))?;
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| format!("{h}/.local/state"))
+        })?;
     Some(std::path::Path::new(&base).join("lunar").join("volume"))
 }
 
@@ -472,7 +549,11 @@ fn set_cmd(v: u32) -> String {
 }
 
 fn mute_cmd(on: bool) -> String {
-    let (p, a, w) = if on { ("1", "mute", "1") } else { ("0", "unmute", "0") };
+    let (p, a, w) = if on {
+        ("1", "mute", "1")
+    } else {
+        ("0", "unmute", "0")
+    };
     format!(
         "pactl set-sink-mute @DEFAULT_SINK@ {p} >/dev/null 2>&1 || amixer set Master {a} >/dev/null 2>&1 || wpctl set-mute @DEFAULT_AUDIO_SINK@ {w}"
     )
@@ -491,7 +572,9 @@ impl State {
             self.vol = Some(v);
             self.vol_muted = m;
         }
-        let card = output_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| decode_output(&s));
+        let card = output_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|s| decode_output(&s));
         let Some(card) = card else {
             if let Some((v, m)) = level {
                 self.spawn(&format!("{} ; {}", set_cmd(v), mute_cmd(m)));
@@ -499,24 +582,31 @@ impl State {
             return;
         };
         let (v, m) = level.unwrap_or((self.vol.unwrap_or(50), self.vol_muted));
-        let _ = std::thread::Builder::new().name("lunarbar-output".into()).spawn(move || {
-            for _ in 0..15 {
-                let outs = devices();
-                if !outs.is_empty() {
-                    let cmd = to_restore(&outs, &card).and_then(|o| pick(o, v, m));
-                    let cmd = cmd.unwrap_or_else(|| format!("{} ; {}", set_cmd(v), mute_cmd(m)));
-                    lunarbar::proc::spawn_detached(&cmd);
-                    return;
+        let _ = std::thread::Builder::new()
+            .name("lunarbar-output".into())
+            .spawn(move || {
+                for _ in 0..15 {
+                    let outs = devices();
+                    if !outs.is_empty() {
+                        let cmd = to_restore(&outs, &card).and_then(|o| pick(o, v, m));
+                        let cmd =
+                            cmd.unwrap_or_else(|| format!("{} ; {}", set_cmd(v), mute_cmd(m)));
+                        lunarbar::proc::spawn_detached(&cmd);
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(2));
                 }
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        });
+            });
     }
 
     /// Send the sound to the popup's output `i`, and remember it.
     pub(crate) fn pick_output(&mut self, qh: &QueueHandle<State>, i: usize) {
         let (v, m) = (self.vol.unwrap_or(0), self.vol_muted);
-        let Some(Popup { kind: PopupKind::Volume { devices, .. }, .. }) = self.popup.as_mut() else {
+        let Some(Popup {
+            kind: PopupKind::Volume { devices, .. },
+            ..
+        }) = self.popup.as_mut()
+        else {
             return;
         };
         let Some(o) = devices.get(i).cloned() else {
@@ -547,7 +637,11 @@ impl State {
             self.set_mute(qh, false);
         }
         self.vol = Some(v);
-        if let Some(Popup { kind: PopupKind::Volume { level, .. }, .. }) = self.popup.as_mut() {
+        if let Some(Popup {
+            kind: PopupKind::Volume { level, .. },
+            ..
+        }) = self.popup.as_mut()
+        {
             *level = v;
         }
         self.spawn(&set_cmd(v));
@@ -559,7 +653,11 @@ impl State {
     /// Mute or unmute the default sink.
     pub(crate) fn set_mute(&mut self, qh: &QueueHandle<State>, on: bool) {
         self.vol_muted = on;
-        if let Some(Popup { kind: PopupKind::Volume { muted, .. }, .. }) = self.popup.as_mut() {
+        if let Some(Popup {
+            kind: PopupKind::Volume { muted, .. },
+            ..
+        }) = self.popup.as_mut()
+        {
             *muted = on;
         }
         self.spawn(&mute_cmd(on));
@@ -570,7 +668,10 @@ impl State {
 
     /// A press on the control: `x` is where, for the meter.
     pub(crate) fn volume_act(&mut self, qh: &QueueHandle<State>, a: Action, x: i32) {
-        let (px, pw) = self.popup.as_ref().map_or((0, 1), |p| (p.panel.0, p.panel.2));
+        let (px, pw) = self
+            .popup
+            .as_ref()
+            .map_or((0, 1), |p| (p.panel.0, p.panel.2));
         let v = self.vol.unwrap_or(0);
         match a {
             Action::VolumeGauge => self.set_volume(qh, level_at(px, pw, x)),
@@ -609,12 +710,18 @@ mod tests {
         assert_eq!((v[0].label.as_str(), v[0].on), ("HDMI (NVIDIA)", false));
         assert_eq!((v[1].label.as_str(), v[1].on), ("Salida analógica", true));
         assert_eq!(v[1].card, "Eclipse HDA (udrv-hda)");
-        assert_eq!(pulse_outputs(SINKS, "alsa_output.hw_0_0", false)[1].label, "Analog out");
+        assert_eq!(
+            pulse_outputs(SINKS, "alsa_output.hw_0_0", false)[1].label,
+            "Analog out"
+        );
         // A sink with a description of its own keeps it; the null sink is not an output.
         let bt = "Sink #3\n\tName: bluez.b\n\tDescription: Auriculares BT\nSink #4\n\tName: auto_null\n\tDescription: Dummy Output\n";
         let v = pulse_outputs(bt, "bluez.b", true);
         assert_eq!(v.len(), 1);
-        assert_eq!((v[0].label.as_str(), v[0].card.as_str(), v[0].on), ("Auriculares BT", "bluez.b", true));
+        assert_eq!(
+            (v[0].label.as_str(), v[0].card.as_str(), v[0].on),
+            ("Auriculares BT", "bluez.b", true)
+        );
     }
 
     #[test]
@@ -650,10 +757,22 @@ mod tests {
     fn picking_a_sink_moves_the_streams_and_keeps_the_level() {
         let o = &pulse_outputs(SINKS, "analog", true)[0];
         let c = pick_cmd(o, 40, false).unwrap();
-        assert!(c.starts_with("pactl set-default-sink 'alsa_output.hw_0_0'"), "{c}");
-        assert!(c.contains("move-sink-input \"$i\" 'alsa_output.hw_0_0'"), "{c}");
+        assert!(
+            c.starts_with("pactl set-default-sink 'alsa_output.hw_0_0'"),
+            "{c}"
+        );
+        assert!(
+            c.contains("move-sink-input \"$i\" 'alsa_output.hw_0_0'"),
+            "{c}"
+        );
         assert!(c.contains("set-sink-volume @DEFAULT_SINK@ 40%"), "{c}");
-        let evil = Output { id: "x'; rm -rf /".into(), card: String::new(), label: String::new(), on: false, pulse: true };
+        let evil = Output {
+            id: "x'; rm -rf /".into(),
+            card: String::new(),
+            label: String::new(),
+            on: false,
+            pulse: true,
+        };
         assert_eq!(pick_cmd(&evil, 1, false), None);
     }
 
@@ -662,8 +781,14 @@ mod tests {
         let l = "**** List of PLAYBACK Hardware Devices ****\ncard 0: EclipseHDA0 [hda-01:00.1 (nvidia-hdmi)], device 0: HDA [HDA]\n  Subdevices: 1/1\ncard 1: EclipseHDA1 [Eclipse HDA (udrv-hda)], device 0: PCM [PCM]\ncard 1: EclipseHDA1 [Eclipse HDA (udrv-hda)], device 1: PCM [PCM]\n";
         let v = alsa_outputs(l, None, true);
         assert_eq!(v.len(), 2);
-        assert_eq!((v[0].id.as_str(), v[0].label.as_str(), v[0].on), ("0", "HDMI (NVIDIA)", true));
-        assert_eq!((v[1].card.as_str(), v[1].on), ("Eclipse HDA (udrv-hda)", false));
+        assert_eq!(
+            (v[0].id.as_str(), v[0].label.as_str(), v[0].on),
+            ("0", "HDMI (NVIDIA)", true)
+        );
+        assert_eq!(
+            (v[1].card.as_str(), v[1].on),
+            ("Eclipse HDA (udrv-hda)", false)
+        );
         let v = alsa_outputs(l, asoundrc_card(&asoundrc(1)), true);
         assert!(v[1].on && !v[0].on);
         assert!(asoundrc(1).contains("slave.pcm \"hw:1,0\""));
@@ -703,9 +828,17 @@ mod tests {
         let (pw, ph) = size(outs.len());
         let mut cv = Canvas::try_new((pw + 2 * px) as usize, (ph + 2 * py) as usize).unwrap();
         let hits = draw(&mut cv, px, py, pw, 42, false, &outs);
-        assert_eq!(hits.iter().filter(|h| matches!(h.4, Action::VolumeOutput(_))).count(), 2);
+        assert_eq!(
+            hits.iter()
+                .filter(|h| matches!(h.4, Action::VolumeOutput(_)))
+                .count(),
+            2
+        );
         for (x0, y0, x1, y1, a) in hits {
-            assert!(x0 >= px && y0 >= py && x1 <= px + pw && y1 <= py + ph, "{x0},{y0}..{x1},{y1}");
+            assert!(
+                x0 >= px && y0 >= py && x1 <= px + pw && y1 <= py + ph,
+                "{x0},{y0}..{x1},{y1}"
+            );
             let _ = a;
         }
     }

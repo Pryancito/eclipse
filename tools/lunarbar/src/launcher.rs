@@ -117,7 +117,10 @@ pub fn back(
         return false;
     };
     refresh(all, "", None, visible, sel, scroll);
-    *sel = visible.iter().position(|r| *r == Row::Cat(was)).unwrap_or(0);
+    *sel = visible
+        .iter()
+        .position(|r| *r == Row::Cat(was))
+        .unwrap_or(0);
     true
 }
 
@@ -172,12 +175,26 @@ pub fn pictogram(slot: usize) -> &'static [Ink] {
         &[Line(&[(3.5, 2.0), (10.0, 6.0), (3.5, 10.0), (3.5, 2.0)])],
         // Graphics: a pen nib on its stroke.
         &[
-            Line(&[(2.0, 10.0), (2.8, 7.2), (8.6, 1.4), (10.6, 3.4), (4.8, 9.2), (2.0, 10.0)]),
+            Line(&[
+                (2.0, 10.0),
+                (2.8, 7.2),
+                (8.6, 1.4),
+                (10.6, 3.4),
+                (4.8, 9.2),
+                (2.0, 10.0),
+            ]),
             Line(&[(7.4, 2.6), (9.4, 4.6)]),
         ],
         // Office: a page of text.
         &[
-            Line(&[(2.5, 1.0), (7.5, 1.0), (9.5, 3.0), (9.5, 11.0), (2.5, 11.0), (2.5, 1.0)]),
+            Line(&[
+                (2.5, 1.0),
+                (7.5, 1.0),
+                (9.5, 3.0),
+                (9.5, 11.0),
+                (2.5, 11.0),
+                (2.5, 1.0),
+            ]),
             Line(&[(4.2, 5.0), (7.8, 5.0)]),
             Line(&[(4.2, 7.0), (7.8, 7.0)]),
             Line(&[(4.2, 9.0), (6.4, 9.0)]),
@@ -195,7 +212,14 @@ pub fn pictogram(slot: usize) -> &'static [Ink] {
         ],
         // Science: a flask.
         &[
-            Line(&[(4.6, 1.0), (4.6, 4.8), (1.6, 11.0), (10.4, 11.0), (7.4, 4.8), (7.4, 1.0)]),
+            Line(&[
+                (4.6, 1.0),
+                (4.6, 4.8),
+                (1.6, 11.0),
+                (10.4, 11.0),
+                (7.4, 4.8),
+                (7.4, 1.0),
+            ]),
             Line(&[(3.6, 1.0), (8.4, 1.0)]),
             Line(&[(3.0, 8.0), (9.0, 8.0)]),
         ],
@@ -220,7 +244,13 @@ pub fn pictogram(slot: usize) -> &'static [Ink] {
         ],
         // Accessories: a toolbox.
         &[
-            Line(&[(1.0, 4.0), (11.0, 4.0), (11.0, 10.5), (1.0, 10.5), (1.0, 4.0)]),
+            Line(&[
+                (1.0, 4.0),
+                (11.0, 4.0),
+                (11.0, 10.5),
+                (1.0, 10.5),
+                (1.0, 4.0),
+            ]),
             Line(&[(4.2, 4.0), (4.2, 1.8), (7.8, 1.8), (7.8, 4.0)]),
             Line(&[(1.0, 7.0), (11.0, 7.0)]),
         ],
@@ -229,7 +259,13 @@ pub fn pictogram(slot: usize) -> &'static [Ink] {
             Line(&[(1.5, 1.5), (5.0, 1.5), (5.0, 5.0), (1.5, 5.0), (1.5, 1.5)]),
             Line(&[(7.0, 1.5), (10.5, 1.5), (10.5, 5.0), (7.0, 5.0), (7.0, 1.5)]),
             Line(&[(1.5, 7.0), (5.0, 7.0), (5.0, 10.5), (1.5, 10.5), (1.5, 7.0)]),
-            Line(&[(7.0, 7.0), (10.5, 7.0), (10.5, 10.5), (7.0, 10.5), (7.0, 7.0)]),
+            Line(&[
+                (7.0, 7.0),
+                (10.5, 7.0),
+                (10.5, 10.5),
+                (7.0, 10.5),
+                (7.0, 7.0),
+            ]),
         ],
     ];
     P.get(slot).copied().unwrap_or(P[11])
@@ -242,7 +278,14 @@ fn frame(cv: &mut Canvas, x: i32, y: i32, s: i32) {
 
 /// Paint a program's marker in tecno: its theme icon set in the framed well,
 /// or, without one, the well with its initial (a terminal gets `>`).
-pub fn app_marker(cv: &mut Canvas, x: i32, y: i32, s: i32, e: &apps::AppEntry, icons: &mut IconCache) {
+pub fn app_marker(
+    cv: &mut Canvas,
+    x: i32,
+    y: i32,
+    s: i32,
+    e: &apps::AppEntry,
+    icons: &mut IconCache,
+) {
     let inner = s - 6;
     let pm = e
         .icon
@@ -258,7 +301,11 @@ pub fn app_marker(cv: &mut Canvas, x: i32, y: i32, s: i32, e: &apps::AppEntry, i
     let ch: String = if t {
         ">".into()
     } else {
-        e.name.chars().take(1).flat_map(char::to_uppercase).collect()
+        e.name
+            .chars()
+            .take(1)
+            .flat_map(char::to_uppercase)
+            .collect()
     };
     cv.glyph_box(x, y, s, &ch, pal().pill, pal().rule, pal().accent);
 }
@@ -290,13 +337,21 @@ pub fn draw_row(
                 i18n::Lang::Es => "Volver",
                 i18n::Lang::En => "Back",
             };
-            let label = if tecno() { label.to_uppercase() } else { label.to_string() };
+            let label = if tecno() {
+                label.to_uppercase()
+            } else {
+                label.to_string()
+            };
             cv.text(&label, px + 12 + is + 10, ty, pal().dim);
         }
         Row::Cat(s) => {
             let c = pal().accent;
             let label = obmenu::slot_label(s, lang);
-            let themed = if tecno() { None } else { icons.get(icon_name(s), is as u32) };
+            let themed = if tecno() {
+                None
+            } else {
+                icons.get(icon_name(s), is as u32)
+            };
             match themed {
                 Some(pm) => cv.pixmap(px + 12, iy, &pm),
                 None => {
@@ -304,7 +359,11 @@ pub fn draw_row(
                     cv.line_icon(px + 12, iy, is, pictogram(s), c);
                 }
             }
-            let label = if tecno() { label.to_uppercase() } else { label.to_string() };
+            let label = if tecno() {
+                label.to_uppercase()
+            } else {
+                label.to_string()
+            };
             cv.text_bold(&label, px + 12 + is + 10, ty, col);
             let n = count(all, s).to_string();
             let nx = px + pw - 14 - ts - 8 - Canvas::text_width(&n);
@@ -341,7 +400,10 @@ mod tests {
     fn the_top_level_is_one_row_per_category_in_schema_order() {
         let all = sample();
         // Network, System, Utility: schema order, not entry order.
-        assert_eq!(rows(&all, "", None), [Row::Cat(7), Row::Cat(9), Row::Cat(10)]);
+        assert_eq!(
+            rows(&all, "", None),
+            [Row::Cat(7), Row::Cat(9), Row::Cat(10)]
+        );
         assert_eq!(count(&all, 9), 2);
         assert_eq!(programs(&all, &rows(&all, "", None)), 4);
         assert_eq!(programs(&all, &rows(&all, "", Some(9))), 2);
@@ -375,12 +437,18 @@ mod tests {
         let all: Vec<usize> = (0..=obmenu::SCHEMA.len()).collect();
         for &a in &all {
             for &b in &all[..a] {
-                assert!(!std::ptr::eq(pictogram(a), pictogram(b)), "{a} and {b} share one");
+                assert!(
+                    !std::ptr::eq(pictogram(a), pictogram(b)),
+                    "{a} and {b} share one"
+                );
             }
             for op in pictogram(a) {
                 if let Ink::Line(pts) = op {
                     for &(x, y) in *pts {
-                        assert!((0.0..=12.0).contains(&x) && (0.0..=12.0).contains(&y), "{a}: {x},{y}");
+                        assert!(
+                            (0.0..=12.0).contains(&x) && (0.0..=12.0).contains(&y),
+                            "{a}: {x},{y}"
+                        );
                     }
                 }
             }

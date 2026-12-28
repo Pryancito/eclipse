@@ -350,7 +350,11 @@ mod tests {
     fn restoring_takes_the_newest_out_of_the_history() {
         let dir = scratch("restore");
         let path = dir.join("notes");
-        assert_eq!(take_newest(&path), None, "una historia vacía no devuelve nada");
+        assert_eq!(
+            take_newest(&path),
+            None,
+            "una historia vacía no devuelve nada"
+        );
         record(&path, &e(1, "uno")).unwrap();
         record(&path, &e(2, "dos")).unwrap();
         assert_eq!(take_newest(&path).unwrap().title, "dos");

@@ -204,7 +204,11 @@ impl Nombres {
     }
 
     pub fn modelo(&self, vendor: u16, device: u16) -> Option<&str> {
-        self.vendors.get(&vendor)?.1.get(&device).map(String::as_str)
+        self.vendors
+            .get(&vendor)?
+            .1
+            .get(&device)
+            .map(String::as_str)
     }
 
     /// The most precise name the class has: prog-if, else subclass, else
@@ -251,7 +255,10 @@ pub struct Driver {
 
 impl Driver {
     /// A block's fields as a driver; fail-closed like every block.
-    pub fn de_campos<'a>(id: &str, get: impl Fn(&str) -> Option<&'a str>) -> Result<Driver, String> {
+    pub fn de_campos<'a>(
+        id: &str,
+        get: impl Fn(&str) -> Option<&'a str>,
+    ) -> Result<Driver, String> {
         if !claves::palabra_ok(id) {
             return Err("nombre de driver no válido".into());
         }
@@ -279,7 +286,10 @@ impl Driver {
             return Err("falta «ids», «fabricante» o «clase»".into());
         }
         let udriver = get("udriver").map(str::to_string);
-        if udriver.as_deref().is_some_and(|k| !claves::palabra_ok(k) || k.contains([':', '@', ','])) {
+        if udriver
+            .as_deref()
+            .is_some_and(|k| !claves::palabra_ok(k) || k.contains([':', '@', ',']))
+        {
             return Err("«udriver» no válido".into());
         }
         Ok(Driver {
@@ -361,7 +371,10 @@ impl Fila {
             self.pci.donde(),
             self.pci.ids(),
             self.pci.class,
-            self.fabricante.as_deref().map(|f| format!("{f} ")).unwrap_or_default(),
+            self.fabricante
+                .as_deref()
+                .map(|f| format!("{f} "))
+                .unwrap_or_default(),
             self.nombre
         )
     }
@@ -386,7 +399,11 @@ pub fn con_udriver(cmdline: &str, item: &str, on: bool) -> String {
     if on {
         list.push(item.to_string());
     }
-    let v = if list.is_empty() { "auto".to_string() } else { list.join(",") };
+    let v = if list.is_empty() {
+        "auto".to_string()
+    } else {
+        list.join(",")
+    };
     claves::pon_arranque(cmdline, &Arranque::Clave("udriver".into()), &[], &v)
 }
 
@@ -472,9 +489,9 @@ pub fn lee(c: &Clave, drivers: &[Driver], nombres: &Nombres) -> Vec<Fila> {
 /// Hands `item` to userspace (`on`) or back to the kernel at the next boot,
 /// in the `udriver=` of the command line `c` names.
 pub fn cambia(c: &Clave, item: &str, on: bool) -> Result<(), String> {
-    let ok = item
-        .split_once('@')
-        .is_some_and(|(k, n)| claves::palabra_ok(k) && !k.contains([':', ',']) && n.parse::<usize>().is_ok());
+    let ok = item.split_once('@').is_some_and(|(k, n)| {
+        claves::palabra_ok(k) && !k.contains([':', ',']) && n.parse::<usize>().is_ok()
+    });
     if !ok {
         return Err(format!("«{item}» no es un dispositivo"));
     }
@@ -505,7 +522,11 @@ pub fn item_pci(p: &Pci) -> String {
 /// Where the panel looks for a driver to install: the home directory and
 /// its downloads.
 pub fn dirs_candidatos(home: &Path) -> Vec<std::path::PathBuf> {
-    vec![home.to_path_buf(), home.join("Descargas"), home.join("Downloads")]
+    vec![
+        home.to_path_buf(),
+        home.join("Descargas"),
+        home.join("Downloads"),
+    ]
 }
 
 /// Whether `path` is a driver file: its name ends in `.drv`.
@@ -541,7 +562,9 @@ pub fn ids_de_nombre(path: &Path) -> Option<(u16, u16)> {
 pub fn candidatos(dirs: &[std::path::PathBuf], ids: (u16, u16)) -> Vec<std::path::PathBuf> {
     let mut out: Vec<(bool, std::path::PathBuf)> = Vec::new();
     for d in dirs {
-        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        let Ok(rd) = std::fs::read_dir(d) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             if es_drv(&p) && e.metadata().is_ok_and(|m| m.is_file()) {
@@ -581,7 +604,11 @@ pub fn instala_con(script: &str, c: &Clave, p: &Pci, fichero: Option<&Path>) -> 
         .map_err(|e| format!("{script}: {e}"))?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr);
-        return Err(why.lines().last().unwrap_or("eclipse-udriver falló").to_string());
+        return Err(why
+            .lines()
+            .last()
+            .unwrap_or("eclipse-udriver falló")
+            .to_string());
     }
     if fichero.is_some() {
         cambia(c, &item, true)?;
@@ -593,7 +620,11 @@ pub fn instala_con(script: &str, c: &Clave, p: &Pci, fichero: Option<&Path>) -> 
 pub fn informe(filas: &[Fila], drivers: &[Driver]) -> String {
     let mut out = String::from("# Eclipse OS: dispositivos PCI y sus drivers\n");
     for f in filas {
-        let d = f.driver.and_then(|i| drivers.get(i)).map(|d| d.es.as_str()).unwrap_or("-");
+        let d = f
+            .driver
+            .and_then(|i| drivers.get(i))
+            .map(|d| d.es.as_str())
+            .unwrap_or("-");
         let st = match f.estado {
             Estado::Usuario => "usuario",
             Estado::Parado => "usuario (parado)",

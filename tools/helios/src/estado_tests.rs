@@ -337,3 +337,84 @@ fn el_teclado_numerico_escribe_lo_que_lleva_impreso() {
     assert_eq!(tecla(16), Some('q'));
     assert_eq!(tecla(lunarbar::keys::KEY_ESC_WL), None);
 }
+
+/// A tally: one field at `0` and the two keys that move it.
+fn contador(empieza: &str) -> Escena {
+    Escena {
+        titulo: "c".into(),
+        ancho: 200,
+        alto: 200,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![
+            campo("cuenta", empieza),
+            tecla_rect(0.0, 60.0, Accion::Suma, "1", "cuenta"),
+            tecla_rect(50.0, 60.0, Accion::Suma, "-1", "cuenta"),
+            tecla_rect(100.0, 60.0, Accion::Borra, "", "cuenta"),
+        ],
+    }
+}
+
+#[test]
+fn un_contador_cuenta_en_vez_de_escribir() {
+    let es = contador("9");
+    let mut est = Estado::nueva(&es);
+    // The whole point: «+1» on nine is ten, not «91», which is what `escribe`
+    // would have made of it.
+    assert!(pulsa(&es, &mut est, Accion::Suma, "1"));
+    assert_eq!(est.valor("cuenta"), Some("10"));
+    for _ in 0..3 {
+        pulsa(&es, &mut est, Accion::Suma, "-1");
+    }
+    assert_eq!(est.valor("cuenta"), Some("7"));
+    // And it goes back to what the scene gave it.
+    assert!(pulsa(&es, &mut est, Accion::Borra, ""));
+    assert_eq!(est.valor("cuenta"), Some("9"));
+}
+
+#[test]
+fn un_contador_sobre_algo_que_no_es_un_numero_no_toca_nada() {
+    let es = contador("hola");
+    let mut est = Estado::nueva(&es);
+    // Doing nothing is the honest answer: blanking what is written there, or
+    // calling it zero, would both throw away what somebody put in.
+    assert!(!pulsa(&es, &mut est, Accion::Suma, "1"));
+    assert_eq!(est.valor("cuenta"), Some("hola"));
+}
+
+#[test]
+fn una_casilla_se_marca_y_se_desmarca() {
+    let es = Escena {
+        titulo: "l".into(),
+        ancho: 200,
+        alto: 200,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![
+            campo("tarea1", ""),
+            campo("tarea2", "X"),
+            tecla_rect(0.0, 60.0, Accion::Alterna, "X", "tarea1"),
+            tecla_rect(50.0, 60.0, Accion::Alterna, "X", "tarea2"),
+        ],
+    };
+    let mut est = Estado::nueva(&es);
+    let marca = |est: &mut Estado, destino: &str| {
+        let el = es
+            .elementos
+            .iter()
+            .find(|el| el.accion() == Some(Accion::Alterna) && el.destino == destino)
+            .expect("that line has a box");
+        est.pulsa(el)
+    };
+    assert!(marca(&mut est, "tarea1"));
+    assert_eq!(est.valor("tarea1"), Some("X"));
+    assert!(marca(&mut est, "tarea1"));
+    assert_eq!(est.valor("tarea1"), Some(""));
+    // A line the scene opened already ticked unticks to EMPTY, not back to
+    // the tick: otherwise its two states would be the same one and the key
+    // beside it would be dead.
+    assert!(marca(&mut est, "tarea2"));
+    assert_eq!(est.valor("tarea2"), Some(""));
+    assert!(marca(&mut est, "tarea2"));
+    assert_eq!(est.valor("tarea2"), Some("X"));
+}

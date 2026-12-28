@@ -35,7 +35,15 @@ pub enum Op {
 }
 
 /// The menu, in order.
-pub const OPS: [Op; 7] = [Op::Open, Op::Rename, Op::Copy, Op::Cut, Op::Paste, Op::NewDir, Op::Trash];
+pub const OPS: [Op; 7] = [
+    Op::Open,
+    Op::Rename,
+    Op::Copy,
+    Op::Cut,
+    Op::Paste,
+    Op::NewDir,
+    Op::Trash,
+];
 
 /// What a name is being typed for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,12 +105,12 @@ pub fn op_colour(op: Op, p: &Palette) -> Rgb {
 /// The function keys, and what they do in the browser.
 pub fn op_for_key(key: u32) -> Option<Op> {
     Some(match key {
-        60 => Op::Rename,      // F2
-        63 => Op::Copy,        // F5
-        64 => Op::Cut,         // F6
+        60 => Op::Rename,           // F2
+        63 => Op::Copy,             // F5
+        64 => Op::Cut,              // F6
         KEY_INSERT_WL => Op::Paste, // Insert
-        65 => Op::NewDir,      // F7
-        111 | 66 => Op::Trash, // Delete, F8
+        65 => Op::NewDir,           // F7
+        111 | 66 => Op::Trash,      // Delete, F8
         _ => return None,
     })
 }
@@ -137,7 +145,11 @@ impl State {
         self.chdir(&dir);
         self.sel = sel.min(self.rows.len().saturating_sub(1));
         if let Some(n) = name {
-            if let Some(r) = self.rows.iter().position(|r| matches!(r, Row::Entry(i) if self.entries[*i].name == n)) {
+            if let Some(r) = self
+                .rows
+                .iter()
+                .position(|r| matches!(r, Row::Entry(i) if self.entries[*i].name == n))
+            {
                 self.sel = r;
             }
         }
@@ -195,7 +207,8 @@ impl State {
                 let cut = op == Op::Cut;
                 self.note = format!(
                     "{}: {} · {}",
-                    self.lang.s(if cut { Key::file_cut } else { Key::file_copied }),
+                    self.lang
+                        .s(if cut { Key::file_cut } else { Key::file_copied }),
                     name_of(&p),
                     self.lang.s(Key::file_held_tail)
                 );
@@ -270,23 +283,52 @@ impl State {
 
 /// Paint the action menu under row `y` of the list at `lx`..`lx + lw`, and
 /// return where each action can be clicked.
-pub fn draw_menu(cv: &mut Canvas, st: &State, lx: i32, lw: i32, y: i32, bottom: i32) -> Vec<(Rect, Op)> {
-    let Some(sel) = st.menu else { return Vec::new() };
+pub fn draw_menu(
+    cv: &mut Canvas,
+    st: &State,
+    lx: i32,
+    lw: i32,
+    y: i32,
+    bottom: i32,
+) -> Vec<(Rect, Op)> {
+    let Some(sel) = st.menu else {
+        return Vec::new();
+    };
     let p = st.pal;
     let hud = st.look == Look::Tecno;
     let rad = |r: i32| if hud { 0 } else { r };
     let mh = MENU_HEAD_H + OPS.len() as i32 * MENU_ROW_H + 8;
     let mx = lx + (lw - MENU_W).clamp(0, 40);
     // Below the row when it fits, above it when it does not.
-    let my = if y + mh <= bottom { y } else { (y - ROW_H - mh).max(0) };
-    cv.round_rect_a(mx - 1, my - 1, MENU_W + 2, mh + 2, rad(7), if hud { p.accent } else { p.border }, 0.9);
+    let my = if y + mh <= bottom {
+        y
+    } else {
+        (y - ROW_H - mh).max(0)
+    };
+    cv.round_rect_a(
+        mx - 1,
+        my - 1,
+        MENU_W + 2,
+        mh + 2,
+        rad(7),
+        if hud { p.accent } else { p.border },
+        0.9,
+    );
     cv.round_rect(mx, my, MENU_W, mh, rad(6), p.panel);
     if hud {
         cv.brackets(mx - 1, my - 1, MENU_W + 2, mh + 2, 8, 1, GOLD);
     }
-    let what = st.chosen().map(|c| c.rsplit('/').next().unwrap_or("").to_string()).unwrap_or_else(|| "..".into());
+    let what = st
+        .chosen()
+        .map(|c| c.rsplit('/').next().unwrap_or("").to_string())
+        .unwrap_or_else(|| "..".into());
     let head = files::elide_middle(&what, ((MENU_W - 24) / GLYPH_W) as usize);
-    cv.text_bold(&head, mx + 12, my + (MENU_HEAD_H - GLYPH_H) / 2, if hud { GOLD } else { p.text });
+    cv.text_bold(
+        &head,
+        mx + 12,
+        my + (MENU_HEAD_H - GLYPH_H) / 2,
+        if hud { GOLD } else { p.text },
+    );
     cv.hline(mx + 8, my + MENU_HEAD_H - 1, MENU_W - 16, p.border, 0.8);
     let mut hits = Vec::new();
     for (i, &op) in OPS.iter().enumerate() {
@@ -300,8 +342,19 @@ pub fn draw_menu(cv: &mut Canvas, st: &State, lx: i32, lw: i32, y: i32, bottom: 
             }
         }
         // The action's colour, as a mark; dim when there is nothing to do it to.
-        let (mark, text) = if ok { (c, if i == sel { p.text } else { p.text }) } else { (p.dim, p.dim) };
-        cv.fill_rect_a(mx + 14, ry + (MENU_ROW_H - 2 - 8) / 2, 8, 8, mark, if ok { 1.0 } else { 0.5 });
+        let (mark, text) = if ok {
+            (c, if i == sel { p.text } else { p.text })
+        } else {
+            (p.dim, p.dim)
+        };
+        cv.fill_rect_a(
+            mx + 14,
+            ry + (MENU_ROW_H - 2 - 8) / 2,
+            8,
+            8,
+            mark,
+            if ok { 1.0 } else { 0.5 },
+        );
         let ty = ry + (MENU_ROW_H - 2 - GLYPH_H) / 2;
         let label = if hud {
             op_label(op, st.lang).to_uppercase()
@@ -338,7 +391,15 @@ mod tests {
                 assert!(32 + label_w + 12 + key_w + 12 <= MENU_W, "{a:?} {lang:?}");
             }
         }
-        for (k, op) in [(60, Op::Rename), (63, Op::Copy), (64, Op::Cut), (110, Op::Paste), (65, Op::NewDir), (111, Op::Trash), (66, Op::Trash)] {
+        for (k, op) in [
+            (60, Op::Rename),
+            (63, Op::Copy),
+            (64, Op::Cut),
+            (110, Op::Paste),
+            (65, Op::NewDir),
+            (111, Op::Trash),
+            (66, Op::Trash),
+        ] {
             assert_eq!(op_for_key(k), Some(op));
         }
         assert_eq!(op_for_key(33), None, "a letter is the filter's");

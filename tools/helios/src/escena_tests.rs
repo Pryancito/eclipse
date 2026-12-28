@@ -1314,3 +1314,32 @@ fn un_no_se_se_lee_y_una_escena_no_pasa_por_uno() {
     assert!(lee_no_se(r#"{"no_se": "no se"}"#).is_none());
     assert!(lee_no_se(r#"{"no_se": ""}"#).is_none());
 }
+
+/// Un «suma» cuyo «valor» no es un numero se tira DICIENDOLO, en vez de
+/// quedarse como una tecla que no hace nada cuando se pulsa.
+#[test]
+fn una_tecla_de_contar_sin_numero_se_tira_diciendolo() {
+    let json = r##"{"titulo":"c","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"campo","x":10,"y":10,"ancho":100,"alto":40,"nombre":"cuenta","texto":"0"},
+        {"tipo":"boton","x":10,"y":60,"ancho":40,"alto":40,"texto":"+",
+         "accion":"suma","destino":"cuenta","valor":"uno"},
+        {"tipo":"boton","x":60,"y":60,"ancho":40,"alto":40,"texto":"-",
+         "accion":"suma","destino":"cuenta","valor":"-1"}
+    ],"ancho":200,"alto":200}"##;
+    let (es, arreglos) = Escena::leer_tolerante(json).unwrap();
+    assert_eq!(es.elementos.len(), 2, "quedan el campo y la tecla buena");
+    assert!(
+        arreglos.iter().any(|a| a.contains("«uno» is not one")),
+        "se dice por que: {arreglos:?}"
+    );
+    // Y una casilla sin marca que poner tampoco pasa.
+    let json = json.replace(
+        r#""accion":"suma","destino":"cuenta","valor":"uno""#,
+        r#""accion":"alterna","destino":"cuenta","valor":"""#,
+    );
+    let (_, arreglos) = Escena::leer_tolerante(&json).unwrap();
+    assert!(
+        arreglos.iter().any(|a| a.contains("would turn nothing on")),
+        "{arreglos:?}"
+    );
+}

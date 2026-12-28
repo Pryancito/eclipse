@@ -32,7 +32,14 @@ fn mid(r: Rect) -> (i32, i32) {
 
 #[test]
 fn el_panel_y_sus_botones_caben_en_cualquier_pantalla() {
-    for (w, h) in [(1920, 1080), (1600, 900), (1366, 768), (1024, 768), (800, 600), (640, 480)] {
+    for (w, h) in [
+        (1920, 1080),
+        (1600, 900),
+        (1366, 768),
+        (1024, 768),
+        (800, 600),
+        (640, 480),
+    ] {
         for rows in [0, 1, 2, 6] {
             let l = layout(w, h, rows);
             let (px, py, pw, ph) = l.panel;
@@ -127,7 +134,10 @@ fn la_pregunta_se_hace_una_vez_y_esc_vuelve_atras() {
     // Sin marcar nada no hay pregunta, hay motivo.
     b.key(KEY_ENTER_WL, false);
     assert_eq!(b.phase, Phase::Pick);
-    assert_eq!((b.status.as_str(), b.tone), (b.lang.s(Key::burner_pick_sticks), Tone::Bad));
+    assert_eq!(
+        (b.status.as_str(), b.tone),
+        (b.lang.s(Key::burner_pick_sticks), Tone::Bad)
+    );
 
     b.marked[0] = true;
     b.key(KEY_ENTER_WL, false);
@@ -203,7 +213,10 @@ fn una_tirada_se_queda_con_los_pendrives_marcados_y_los_cuenta() {
     assert_eq!(arrancado, 2);
     assert_eq!(b.phase, Phase::Burning);
     assert_eq!(b.jobs.len(), 2);
-    assert!(b.jobs.iter().all(|j| j.step == Step::Writing && j.done == 0));
+    assert!(b
+        .jobs
+        .iter()
+        .all(|j| j.step == Step::Writing && j.done == 0));
     assert_eq!(b.jobs[0].dev, Path::new("/dev/sdb"));
 }
 
@@ -241,7 +254,10 @@ fn si_no_se_puede_abrir_ninguno_la_ventana_lo_dice_y_no_espera() {
     assert!(!arrancado, "un hilo sin nada que escribir");
     assert_eq!(b.phase, Phase::Done);
     assert_eq!(b.tone, Tone::Bad);
-    assert!(b.rx.is_none(), "la ventana se quedaría esperando una nota que nadie manda");
+    assert!(
+        b.rx.is_none(),
+        "la ventana se quedaría esperando una nota que nadie manda"
+    );
 }
 
 #[test]
@@ -249,21 +265,40 @@ fn las_notas_del_motor_mueven_la_barra_y_cambian_de_paso() {
     let mut b = burner();
     b.image_size = 1000;
     b.jobs = vec![
-        Job { name: "sdb".into(), dev: "/dev/sdb".into(), done: 0, step: Step::Writing, why: String::new() },
-        Job { name: "sdc".into(), dev: "/dev/sdc".into(), done: 0, step: Step::Writing, why: String::new() },
+        Job {
+            name: "sdb".into(),
+            dev: "/dev/sdb".into(),
+            done: 0,
+            step: Step::Writing,
+            why: String::new(),
+        },
+        Job {
+            name: "sdc".into(),
+            dev: "/dev/sdc".into(),
+            done: 0,
+            step: Step::Writing,
+            why: String::new(),
+        },
     ];
     b.phase = Phase::Burning;
 
     b.note(Note::Set(0, 250));
     assert_eq!(b.jobs[0].done, 250);
     assert_eq!(b.jobs[0].frac(b.image_size), 0.25);
-    assert_eq!(b.jobs[1].done, 0, "la nota es de un pendrive, no de los dos");
+    assert_eq!(
+        b.jobs[1].done, 0,
+        "la nota es de un pendrive, no de los dos"
+    );
 
     // `V` es la palabra del motor para la relectura: la barra vuelve a cero.
     b.note(Note::Message(0, "V".into(), String::new()));
     assert_eq!((b.jobs[0].step, b.jobs[0].done), (Step::Checking, 0));
 
-    b.note(Note::Message(1, "E".into(), "no space left on device".into()));
+    b.note(Note::Message(
+        1,
+        "E".into(),
+        "no space left on device".into(),
+    ));
     assert_eq!(b.jobs[1].step, Step::Failed);
     assert_eq!(b.jobs[1].why, "no space left on device");
 
@@ -284,8 +319,13 @@ fn las_notas_del_motor_mueven_la_barra_y_cambian_de_paso() {
 fn una_tirada_entera_en_verde_lo_dice_en_verde() {
     let mut b = burner();
     b.image_size = 1000;
-    b.jobs =
-        vec![Job { name: "sdb".into(), dev: "/dev/sdb".into(), done: 500, step: Step::Writing, why: String::new() }];
+    b.jobs = vec![Job {
+        name: "sdb".into(),
+        dev: "/dev/sdb".into(),
+        done: 500,
+        step: Step::Writing,
+        why: String::new(),
+    }];
     b.phase = Phase::Burning;
     b.note(Note::Ended(None));
     assert_eq!((b.phase, b.tone), (Phase::Done, Tone::Good));
@@ -296,8 +336,13 @@ fn una_tirada_entera_en_verde_lo_dice_en_verde() {
 fn una_tirada_parada_a_medias_no_dice_que_se_grabo() {
     let mut b = burner();
     b.image_size = 1000;
-    b.jobs =
-        vec![Job { name: "sdb".into(), dev: "/dev/sdb".into(), done: 500, step: Step::Writing, why: String::new() }];
+    b.jobs = vec![Job {
+        name: "sdb".into(),
+        dev: "/dev/sdb".into(),
+        done: 500,
+        step: Step::Writing,
+        why: String::new(),
+    }];
     b.phase = Phase::Burning;
     b.note(Note::Ended(Some("cancelled".into())));
     assert_eq!((b.phase, b.tone), (Phase::Done, Tone::Bad));
@@ -307,8 +352,13 @@ fn una_tirada_parada_a_medias_no_dice_que_se_grabo() {
 #[test]
 fn una_tabla_que_no_se_pudo_releer_se_dice_en_la_fila() {
     let mut b = burner();
-    b.jobs =
-        vec![Job { name: "sdb".into(), dev: "/dev/sdb".into(), done: 0, step: Step::Ok, why: String::new() }];
+    b.jobs = vec![Job {
+        name: "sdb".into(),
+        dev: "/dev/sdb".into(),
+        done: 0,
+        step: Step::Ok,
+        why: String::new(),
+    }];
     b.note(Note::Reread(0, true));
     assert!(b.jobs[0].why.is_empty());
     b.note(Note::Reread(0, false));
@@ -323,19 +373,52 @@ fn volver_a_mirar_conserva_las_marcas_de_los_pendrives_que_siguen() {
     // Se enchufa uno que entra EL PRIMERO por orden, y el marcado baja una
     // fila: la marca va con el nombre del pendrive, no con la fila.
     b.take_sticks(vec![
-        Stick { name: "sda".into(), dev: "/dev/sda".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
-        Stick { name: "sdb".into(), dev: "/dev/sdb".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
-        Stick { name: "sdc".into(), dev: "/dev/sdc".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
+        Stick {
+            name: "sda".into(),
+            dev: "/dev/sda".into(),
+            sectors: 100,
+            mounted: Vec::new(),
+            ..Stick::default()
+        },
+        Stick {
+            name: "sdb".into(),
+            dev: "/dev/sdb".into(),
+            sectors: 100,
+            mounted: Vec::new(),
+            ..Stick::default()
+        },
+        Stick {
+            name: "sdc".into(),
+            dev: "/dev/sdc".into(),
+            sectors: 100,
+            mounted: Vec::new(),
+            ..Stick::default()
+        },
     ]);
     assert_eq!(b.marked, vec![false, false, true]);
 
     // Y el marcado se va: su marca no se queda en el vecino.
     b.take_sticks(vec![
-        Stick { name: "sda".into(), dev: "/dev/sda".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
-        Stick { name: "sdb".into(), dev: "/dev/sdb".into(), sectors: 100, mounted: Vec::new(), ..Stick::default() },
+        Stick {
+            name: "sda".into(),
+            dev: "/dev/sda".into(),
+            sectors: 100,
+            mounted: Vec::new(),
+            ..Stick::default()
+        },
+        Stick {
+            name: "sdb".into(),
+            dev: "/dev/sdb".into(),
+            sectors: 100,
+            mounted: Vec::new(),
+            ..Stick::default()
+        },
     ]);
     assert_eq!(b.marked, vec![false, false]);
-    assert!(b.sel < b.sticks.len(), "la fila elegida se sale de la lista");
+    assert!(
+        b.sel < b.sticks.len(),
+        "la fila elegida se sale de la lista"
+    );
 
     // Se van todos: no queda fila ninguna que elegir.
     b.take_sticks(Vec::new());
@@ -360,7 +443,10 @@ fn la_lista_larga_siempre_ensena_el_pendrive_elegido() {
     for sel in 0..9 {
         b.sel = sel;
         let first = b.first_row();
-        assert!(sel >= first && sel < first + b.rows(), "sel {sel} fuera de la ventana {first}");
+        assert!(
+            sel >= first && sel < first + b.rows(),
+            "sel {sel} fuera de la ventana {first}"
+        );
         assert!(first + b.rows() <= b.len());
     }
 }
@@ -389,7 +475,13 @@ fn cada_fase_dibuja_a_cualquier_tamano_sin_reventar() {
                 },
             ];
         }
-        for (w, h) in [(1920, 1080), (1600, 900), (1024, 600), (640, 480), (320, 240)] {
+        for (w, h) in [
+            (1920, 1080),
+            (1600, 900),
+            (1024, 600),
+            (640, 480),
+            (320, 240),
+        ] {
             b.draw(&mut Canvas::new(w, h), w as i32, h as i32);
         }
     }
@@ -442,7 +534,11 @@ fn una_imagen_elegida_de_verdad_pasa_el_foco_a_la_lista() {
     std::fs::write(&at, vec![0u8; 2048]).unwrap();
     b.picked(Some(&format!("{}\n", at.display())));
     assert_eq!(b.image_size, 2048);
-    assert_eq!(b.focus, Focus::List, "lo que falta por decir son los pendrives");
+    assert_eq!(
+        b.focus,
+        Focus::List,
+        "lo que falta por decir son los pendrives"
+    );
     assert_eq!(b.why_not(), Some(Key::burner_pick_sticks));
     let _ = std::fs::remove_file(&at);
 }

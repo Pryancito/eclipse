@@ -51,7 +51,11 @@ pub struct Cell {
 
 impl Cell {
     fn key(self) -> (u32, u32, u32) {
-        (self.width.to_bits(), self.em.to_bits(), self.baseline.to_bits())
+        (
+            self.width.to_bits(),
+            self.em.to_bits(),
+            self.baseline.to_bits(),
+        )
     }
 }
 
@@ -87,8 +91,7 @@ fn load() -> Option<Faces> {
     for dir in &dirs {
         if let Some(regular) = load_face(dir, "DejaVuSansMono.ttf") {
             // No bold cut on disk is a regular-only face, not no face.
-            let bold =
-                load_face(dir, "DejaVuSansMono-Bold.ttf").unwrap_or_else(|| regular.clone());
+            let bold = load_face(dir, "DejaVuSansMono-Bold.ttf").unwrap_or_else(|| regular.clone());
             return Some(Faces { regular, bold });
         }
     }
@@ -218,7 +221,12 @@ pub fn coverage(ch: char, weight: Weight, cell: Cell, height: u32) -> Option<(u3
     };
     let w = cell.width.ceil().max(1.0) as u32;
     let mut mask = tiny_skia::Mask::new(w, height.max(1))?;
-    mask.fill_path(&path, tiny_skia::FillRule::Winding, true, Transform::identity());
+    mask.fill_path(
+        &path,
+        tiny_skia::FillRule::Winding,
+        true,
+        Transform::identity(),
+    );
     Some((w, height.max(1), mask.data().to_vec()))
 }
 
@@ -266,7 +274,10 @@ mod tests {
             return;
         }
         assert!(matches!(glyph(' ', Weight::Regular, TEXT), Glyph::Blank));
-        assert!(matches!(glyph('\u{F8FF}', Weight::Regular, TEXT), Glyph::Missing));
+        assert!(matches!(
+            glyph('\u{F8FF}', Weight::Regular, TEXT),
+            Glyph::Missing
+        ));
     }
 
     #[test]

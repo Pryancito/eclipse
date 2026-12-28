@@ -111,8 +111,13 @@ impl Canvas {
     }
 
     fn fill(&mut self, path: &Path, c: Rgb, a: f32) {
-        self.pix
-            .fill_path(path, &Self::paint(c, a), FillRule::Winding, Transform::identity(), None);
+        self.pix.fill_path(
+            path,
+            &Self::paint(c, a),
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
     }
 
     /// Fill the whole canvas with a solid colour.
@@ -310,7 +315,9 @@ impl Canvas {
 
     /// Bright accent indicator line at the bottom edge of an active taskbar button.
     pub fn active_line(&mut self, x: i32, y: i32, w: i32, c: Rgb) {
-        if let Some(p) = rounded_rect_path((x + 4) as f32, y as f32, (w - 8).max(4) as f32, 2.0, 1.0) {
+        if let Some(p) =
+            rounded_rect_path((x + 4) as f32, y as f32, (w - 8).max(4) as f32, 2.0, 1.0)
+        {
             self.fill(&p, c, 1.0);
         }
     }
@@ -323,7 +330,12 @@ impl Canvas {
         let k = (s as f32 - 2.0 * m) / 12.0;
         let (ox, oy) = (x as f32 + m, y as f32 + m);
         let pt = |(px, py): (f32, f32)| (ox + px * k, oy + py * k);
-        let stroke = Stroke { width: 1.25, line_cap: tiny_skia::LineCap::Round, line_join: tiny_skia::LineJoin::Round, ..Stroke::default() };
+        let stroke = Stroke {
+            width: 1.25,
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Stroke::default()
+        };
         let paint = Self::paint(c, 1.0);
         for op in ops {
             let mut pb = PathBuilder::new();
@@ -331,7 +343,11 @@ impl Canvas {
                 Ink::Line(pts) => {
                     for (i, &p) in pts.iter().enumerate() {
                         let (px, py) = pt(p);
-                        if i == 0 { pb.move_to(px, py) } else { pb.line_to(px, py) }
+                        if i == 0 {
+                            pb.move_to(px, py)
+                        } else {
+                            pb.line_to(px, py)
+                        }
                     }
                 }
                 Ink::Oval(ax, ay, w, h) => {
@@ -344,13 +360,20 @@ impl Canvas {
                     let (px, py) = pt((cx, cy));
                     pb.push_circle(px, py, 1.1 * k.max(1.0));
                     if let Some(p) = pb.finish() {
-                        self.pix.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+                        self.pix.fill_path(
+                            &p,
+                            &paint,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
                     }
                     continue;
                 }
             }
             if let Some(p) = pb.finish() {
-                self.pix.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+                self.pix
+                    .stroke_path(&p, &paint, &stroke, Transform::identity(), None);
             }
         }
     }
@@ -361,28 +384,53 @@ impl Canvas {
         let r = s / 2.0 - 1.0;
         let cx = x + s / 2.0;
         let cy = y + s / 2.0;
-        let stroke = Stroke { width: 1.8, ..Stroke::default() };
+        let stroke = Stroke {
+            width: 1.8,
+            ..Stroke::default()
+        };
         // Circle arc
         let mut pb = PathBuilder::new();
         pb.move_to(cx + r * 0.5, cy - r * 0.866);
         pb.cubic_to(cx + r * 1.2, cy, cx + r * 0.5, cy + r * 1.1, cx, cy + r);
-        pb.cubic_to(cx - r * 0.5, cy + r * 1.1, cx - r * 1.2, cy, cx - r * 0.5, cy - r * 0.866);
+        pb.cubic_to(
+            cx - r * 0.5,
+            cy + r * 1.1,
+            cx - r * 1.2,
+            cy,
+            cx - r * 0.5,
+            cy - r * 0.866,
+        );
         if let Some(p) = pb.finish() {
-            self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+            self.pix.stroke_path(
+                &p,
+                &Self::paint(c, 1.0),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
         // Top vertical bar
         let mut pb2 = PathBuilder::new();
         pb2.move_to(cx, cy - r * 1.1);
         pb2.line_to(cx, cy - r * 0.1);
         if let Some(p) = pb2.finish() {
-            self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+            self.pix.stroke_path(
+                &p,
+                &Self::paint(c, 1.0),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
     /// Vector speaker icon (🔊 / 🔇)
     pub fn volume_icon(&mut self, x: i32, y: i32, s: i32, c: Rgb, muted: bool) {
         let (x, y, s) = (x as f32, y as f32, s as f32);
-        let stroke = Stroke { width: 1.5, ..Stroke::default() };
+        let stroke = Stroke {
+            width: 1.5,
+            ..Stroke::default()
+        };
         // Speaker box + cone
         let mut pb = PathBuilder::new();
         pb.move_to(x, y + s * 0.35);
@@ -403,15 +451,34 @@ impl Canvas {
             pb_x.move_to(x + s * 0.95, y + s * 0.35);
             pb_x.line_to(x + s * 0.65, y + s * 0.65);
             if let Some(p) = pb_x.finish() {
-                self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+                self.pix.stroke_path(
+                    &p,
+                    &Self::paint(c, 1.0),
+                    &stroke,
+                    Transform::identity(),
+                    None,
+                );
             }
         } else {
             // Sound wave arcs
             let mut pb_wave = PathBuilder::new();
             pb_wave.move_to(x + s * 0.65, y + s * 0.35);
-            pb_wave.cubic_to(x + s * 0.8, y + s * 0.45, x + s * 0.8, y + s * 0.55, x + s * 0.65, y + s * 0.65);
+            pb_wave.cubic_to(
+                x + s * 0.8,
+                y + s * 0.45,
+                x + s * 0.8,
+                y + s * 0.55,
+                x + s * 0.65,
+                y + s * 0.65,
+            );
             if let Some(p) = pb_wave.finish() {
-                self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+                self.pix.stroke_path(
+                    &p,
+                    &Self::paint(c, 1.0),
+                    &stroke,
+                    Transform::identity(),
+                    None,
+                );
             }
         }
     }
@@ -419,14 +486,30 @@ impl Canvas {
     /// Vector padlock icon (🔒)
     pub fn lock_icon(&mut self, x: i32, y: i32, s: i32, c: Rgb) {
         let (x, y, s) = (x as f32, y as f32, s as f32);
-        let stroke = Stroke { width: 1.5, ..Stroke::default() };
+        let stroke = Stroke {
+            width: 1.5,
+            ..Stroke::default()
+        };
         let mut pb = PathBuilder::new();
         pb.move_to(x + s * 0.3, y + s * 0.45);
         pb.line_to(x + s * 0.3, y + s * 0.25);
-        pb.cubic_to(x + s * 0.3, y + s * 0.05, x + s * 0.7, y + s * 0.05, x + s * 0.7, y + s * 0.25);
+        pb.cubic_to(
+            x + s * 0.3,
+            y + s * 0.05,
+            x + s * 0.7,
+            y + s * 0.05,
+            x + s * 0.7,
+            y + s * 0.25,
+        );
         pb.line_to(x + s * 0.7, y + s * 0.45);
         if let Some(p) = pb.finish() {
-            self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+            self.pix.stroke_path(
+                &p,
+                &Self::paint(c, 1.0),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
         if let Some(p) = rounded_rect_path(x + s * 0.2, y + s * 0.45, s * 0.6, s * 0.5, 2.0) {
             self.fill(&p, c, 1.0);
@@ -439,15 +522,38 @@ impl Canvas {
         let mut pb = PathBuilder::new();
         pb.move_to(x + s * 0.5, y + s * 0.05);
         pb.line_to(x + s * 0.9, y + s * 0.2);
-        pb.cubic_to(x + s * 0.9, y + s * 0.6, x + s * 0.75, y + s * 0.82, x + s * 0.5, y + s * 0.97);
-        pb.cubic_to(x + s * 0.25, y + s * 0.82, x + s * 0.1, y + s * 0.6, x + s * 0.1, y + s * 0.2);
+        pb.cubic_to(
+            x + s * 0.9,
+            y + s * 0.6,
+            x + s * 0.75,
+            y + s * 0.82,
+            x + s * 0.5,
+            y + s * 0.97,
+        );
+        pb.cubic_to(
+            x + s * 0.25,
+            y + s * 0.82,
+            x + s * 0.1,
+            y + s * 0.6,
+            x + s * 0.1,
+            y + s * 0.2,
+        );
         pb.close();
         if let Some(p) = pb.finish() {
             if solid {
                 self.fill(&p, c, 1.0);
             } else {
-                let stroke = Stroke { width: 1.5, ..Stroke::default() };
-                self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+                let stroke = Stroke {
+                    width: 1.5,
+                    ..Stroke::default()
+                };
+                self.pix.stroke_path(
+                    &p,
+                    &Self::paint(c, 1.0),
+                    &stroke,
+                    Transform::identity(),
+                    None,
+                );
             }
         }
     }
@@ -455,14 +561,23 @@ impl Canvas {
     /// Vector logout icon (🚪 / ➔)
     pub fn exit_icon(&mut self, x: i32, y: i32, s: i32, c: Rgb) {
         let (x, y, s) = (x as f32, y as f32, s as f32);
-        let stroke = Stroke { width: 1.5, ..Stroke::default() };
+        let stroke = Stroke {
+            width: 1.5,
+            ..Stroke::default()
+        };
         let mut pb = PathBuilder::new();
         pb.move_to(x + s * 0.5, y + s * 0.15);
         pb.line_to(x + s * 0.15, y + s * 0.15);
         pb.line_to(x + s * 0.15, y + s * 0.85);
         pb.line_to(x + s * 0.5, y + s * 0.85);
         if let Some(p) = pb.finish() {
-            self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+            self.pix.stroke_path(
+                &p,
+                &Self::paint(c, 1.0),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
         let mut pb_arr = PathBuilder::new();
         pb_arr.move_to(x + s * 0.35, y + s * 0.5);
@@ -471,23 +586,45 @@ impl Canvas {
         pb_arr.line_to(x + s * 0.85, y + s * 0.5);
         pb_arr.line_to(x + s * 0.65, y + s * 0.7);
         if let Some(p) = pb_arr.finish() {
-            self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+            self.pix.stroke_path(
+                &p,
+                &Self::paint(c, 1.0),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
     }
 
     /// Vector reboot icon (🔄)
     pub fn reboot_icon(&mut self, x: i32, y: i32, s: i32, c: Rgb) {
         let (x, y, s) = (x as f32, y as f32, s as f32);
-        let stroke = Stroke { width: 1.5, ..Stroke::default() };
+        let stroke = Stroke {
+            width: 1.5,
+            ..Stroke::default()
+        };
         let cx = x + s / 2.0;
         let cy = y + s / 2.0;
         let r = s * 0.35;
         let mut pb = PathBuilder::new();
         pb.move_to(cx + r, cy);
         pb.cubic_to(cx + r, cy + r * 1.2, cx - r * 1.2, cy + r, cx - r, cy);
-        pb.cubic_to(cx - r, cy - r * 1.2, cx + r * 0.8, cy - r, cx + r * 0.7, cy - r * 0.3);
+        pb.cubic_to(
+            cx - r,
+            cy - r * 1.2,
+            cx + r * 0.8,
+            cy - r,
+            cx + r * 0.7,
+            cy - r * 0.3,
+        );
         if let Some(p) = pb.finish() {
-            self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+            self.pix.stroke_path(
+                &p,
+                &Self::paint(c, 1.0),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
         }
         let mut pb_ah = PathBuilder::new();
         pb_ah.move_to(cx + r * 0.3, cy - r * 0.6);
@@ -527,8 +664,13 @@ impl Canvas {
                     };
                     let style = MonoTextStyle::new(font, Rgb888::new(c.0, c.1, c.2));
                     let mut buf = [0u8; 4];
-                    let _ = Text::with_baseline(ch.encode_utf8(&mut buf), Point::new(cx, y), style, Baseline::Top)
-                        .draw(self);
+                    let _ = Text::with_baseline(
+                        ch.encode_utf8(&mut buf),
+                        Point::new(cx, y),
+                        style,
+                        Baseline::Top,
+                    )
+                    .draw(self);
                 }
             }
             n += 1;
@@ -597,12 +739,22 @@ impl Canvas {
     pub fn text_px(&mut self, s: &str, x: i32, y: i32, px: i32, c: Rgb) -> i32 {
         let adv = Self::px_advance(px);
         if crate::vtext::available() {
-            let cell = lunartext::Cell { width: adv as f32, em: px as f32, baseline: px as f32 * 0.95 };
+            let cell = lunartext::Cell {
+                width: adv as f32,
+                em: px as f32,
+                baseline: px as f32 * 0.95,
+            };
             let paint = Self::paint(c, 1.0);
             for (n, ch) in s.chars().enumerate() {
                 if let Glyph::Ink(path) = lunartext::glyph(ch, Weight::Regular, cell) {
                     let tx = (x + n as i32 * adv) as f32;
-                    self.pix.fill_path(&path, &paint, FillRule::Winding, Transform::from_translate(tx, y as f32), None);
+                    self.pix.fill_path(
+                        &path,
+                        &paint,
+                        FillRule::Winding,
+                        Transform::from_translate(tx, y as f32),
+                        None,
+                    );
                 }
             }
             return s.chars().count() as i32 * adv;
@@ -631,7 +783,12 @@ impl Canvas {
     /// one bold character centred in it (the launcher's `>`, `$`, initials).
     pub fn glyph_box(&mut self, x: i32, y: i32, s: i32, ch: &str, well: Rgb, edge: Rgb, fg: Rgb) {
         self.fill_rect_a(x, y, s, s, well, 1.0);
-        for (rx, ry, rw, rh) in [(x, y, s, 1), (x, y + s - 1, s, 1), (x, y, 1, s), (x + s - 1, y, 1, s)] {
+        for (rx, ry, rw, rh) in [
+            (x, y, s, 1),
+            (x, y + s - 1, s, 1),
+            (x, y, 1, s),
+            (x + s - 1, y, 1, s),
+        ] {
             self.fill_rect_a(rx, ry, rw, rh, edge, 1.0);
         }
         self.text_bold(ch, x + (s - GLYPH_W) / 2 + 1, y + (s - GLYPH_H) / 2, fg);
@@ -712,7 +869,16 @@ impl Canvas {
     // shape primitives sit over clippy's limit by construction; the two
     // this file already had (`round_rect_a`, `gauge`) are the same shape.
     #[allow(clippy::too_many_arguments)]
-    pub fn chamfer_plate(&mut self, x: i32, y: i32, rw: i32, rh: i32, cut: i32, border: Rgb, body: Rgb) {
+    pub fn chamfer_plate(
+        &mut self,
+        x: i32,
+        y: i32,
+        rw: i32,
+        rh: i32,
+        cut: i32,
+        border: Rgb,
+        body: Rgb,
+    ) {
         self.chamfer_rect(x, y, rw, rh, cut, border);
         self.chamfer_rect(x + 1, y + 1, rw - 2, rh - 2, (cut - 1).max(0), body);
     }
@@ -783,7 +949,10 @@ impl Canvas {
             self.pix.stroke_path(
                 &p,
                 &Self::paint(c, a),
-                &Stroke { width: t, ..Stroke::default() },
+                &Stroke {
+                    width: t,
+                    ..Stroke::default()
+                },
                 Transform::identity(),
                 None,
             );
@@ -824,7 +993,10 @@ impl Canvas {
             self.pix.stroke_path(
                 &p,
                 &Self::paint(c, a),
-                &Stroke { width: t, ..Stroke::default() },
+                &Stroke {
+                    width: t,
+                    ..Stroke::default()
+                },
                 Transform::identity(),
                 None,
             );
@@ -833,11 +1005,26 @@ impl Canvas {
 
     /// A 1px outline of a rounded rectangle, inside `x, y, w, h`.
     pub fn round_frame(&mut self, x: i32, y: i32, w: i32, h: i32, rad: i32, c: Rgb) {
-        let Some(p) = rounded_rect_path(x as f32 + 0.5, y as f32 + 0.5, (w - 1).max(1) as f32, (h - 1).max(1) as f32, rad as f32) else {
+        let Some(p) = rounded_rect_path(
+            x as f32 + 0.5,
+            y as f32 + 0.5,
+            (w - 1).max(1) as f32,
+            (h - 1).max(1) as f32,
+            rad as f32,
+        ) else {
             return;
         };
-        let stroke = Stroke { width: 1.0, ..Stroke::default() };
-        self.pix.stroke_path(&p, &Self::paint(c, 1.0), &stroke, Transform::identity(), None);
+        let stroke = Stroke {
+            width: 1.0,
+            ..Stroke::default()
+        };
+        self.pix.stroke_path(
+            &p,
+            &Self::paint(c, 1.0),
+            &stroke,
+            Transform::identity(),
+            None,
+        );
     }
 
     /// Swizzle the finished RGBA frame into an XRGB8888 (B,G,R,X) buffer.
@@ -1077,7 +1264,14 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     pb.line_to(x + w - r, y);
     pb.cubic_to(x + w - r + K * r, y, x + w, y + r - K * r, x + w, y + r);
     pb.line_to(x + w, y + h - r);
-    pb.cubic_to(x + w, y + h - r + K * r, x + w - r + K * r, y + h, x + w - r, y + h);
+    pb.cubic_to(
+        x + w,
+        y + h - r + K * r,
+        x + w - r + K * r,
+        y + h,
+        x + w - r,
+        y + h,
+    );
     pb.line_to(x + r, y + h);
     pb.cubic_to(x + r - K * r, y + h, x, y + h - r + K * r, x, y + h - r);
     pb.line_to(x, y + r);
@@ -1169,7 +1363,16 @@ mod tests {
         };
         // The outer corner pixel of each L, 3px outside the rectangle, and
         // the far end of both of its arms.
-        for (x, y) in [(2, 2), (37, 2), (2, 27), (37, 27), (9, 2), (2, 9), (30, 27), (37, 20)] {
+        for (x, y) in [
+            (2, 2),
+            (37, 2),
+            (2, 27),
+            (37, 27),
+            (9, 2),
+            (2, 9),
+            (30, 27),
+            (37, 20),
+        ] {
             assert_eq!(rgb(x, y), g, "no bracket at ({x},{y})");
         }
         // Mid-edge and the inside stay untouched.
@@ -1217,7 +1420,11 @@ mod tests {
         assert!(dark > 0, "an empty cell was not drawn at all");
         assert!(dark < 255, "an empty cell was drawn as lit");
         // The gap between cells is untouched ground.
-        assert_eq!(px(&buf, 40, 3, 3).1, 0, "the cells have no gap between them");
+        assert_eq!(
+            px(&buf, 40, 3, 3).1,
+            0,
+            "the cells have no gap between them"
+        );
         // Full means FULL: rounding must not leave the last cell dark.
         let mut cv = Canvas::try_new(40, 10).unwrap();
         cv.clear((0, 0, 0));
@@ -1289,7 +1496,10 @@ mod tests {
         let cv = Canvas::try_new(3, 3).unwrap();
         let mut buf = vec![0xabu8; 3 * 3 * 4];
         assert!(cv.blit_argb(&mut buf));
-        assert!(buf.iter().all(|&b| b == 0), "a fresh overlay canvas is not clear");
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "a fresh overlay canvas is not clear"
+        );
     }
 
     /// The swizzle is RGBA -> BGRA, alpha carried through untouched.
@@ -1330,7 +1540,10 @@ mod tests {
             let (b, g, r, a) = px(&buf, bw, x, y);
             assert!((a as i32 - 128).abs() <= 2, "alpha {a} at {x},{y}");
             assert_eq!((g, r), (0, 0));
-            assert!((b as i32 - a as i32).abs() <= 2, "blue {b} not premultiplied");
+            assert!(
+                (b as i32 - a as i32).abs() <= 2,
+                "blue {b} not premultiplied"
+            );
         }
         // The untouched top-right quadrant stays clear.
         assert_eq!(px(&buf, bw, 3, 0), (0, 0, 0, 0));
@@ -1373,7 +1586,10 @@ mod tests {
         assert!(cv.blit_argb(&mut buf));
         assert_eq!(px(&buf, 2, 0, 0), (0, 0, 0, 0), "the top rows are cleared");
         let (_, _, _, a) = px(&buf, 2, 0, 2);
-        assert!((a as i32 - 128).abs() <= 2, "the row moved down two and halved: {a}");
+        assert!(
+            (a as i32 - 128).abs() <= 2,
+            "the row moved down two and halved: {a}"
+        );
         cv.fade(1.0, -2);
         assert!(cv.blit_argb(&mut buf));
         assert!(px(&buf, 2, 0, 0).3 > 100, "and back up");

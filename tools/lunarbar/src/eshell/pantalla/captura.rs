@@ -28,7 +28,9 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1 as teclados, zwp_virtual_keyboard_v1 as teclado,
 };
-use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1 as copia, zwlr_screencopy_manager_v1 as copiadora};
+use wayland_protocols_wlr::screencopy::v1::client::{
+    zwlr_screencopy_frame_v1 as copia, zwlr_screencopy_manager_v1 as copiadora,
+};
 use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_manager_v1 as punteros, zwlr_virtual_pointer_v1 as puntero,
 };
@@ -125,8 +127,19 @@ impl Estado {
     }
 
     /// A buffer of `w × h` in `formato`, unless the one there is it.
-    fn buffer(&mut self, w: u32, h: u32, stride: u32, formato: wl_shm::Format, qh: &QueueHandle<Estado>) -> Result<(), String> {
-        if self.buffer.as_ref().is_some_and(|b| (b.w, b.h, b.stride, b.formato) == (w, h, stride, formato)) {
+    fn buffer(
+        &mut self,
+        w: u32,
+        h: u32,
+        stride: u32,
+        formato: wl_shm::Format,
+        qh: &QueueHandle<Estado>,
+    ) -> Result<(), String> {
+        if self
+            .buffer
+            .as_ref()
+            .is_some_and(|b| (b.w, b.h, b.stride, b.formato) == (w, h, stride, formato))
+        {
             return Ok(());
         }
         if w == 0 || h == 0 || w > super::MAX_LADO || h > super::MAX_LADO || stride < w * 4 {
@@ -134,11 +147,21 @@ impl Estado {
         }
         let shm = self.shm.as_ref().ok_or("sin wl_shm")?;
         let len = stride as usize * h as usize;
-        let (map, fd) = crate::proc::map_shm_pool(len, "eshell-pantalla").ok_or("sin memoria para el cuadro")?;
+        let (map, fd) = crate::proc::map_shm_pool(len, "eshell-pantalla")
+            .ok_or("sin memoria para el cuadro")?;
         let pool = shm.create_pool(fd.as_fd(), len as i32, qh, ());
         let buf = pool.create_buffer(0, w as i32, h as i32, stride as i32, formato, qh, ());
         pool.destroy();
-        self.buffer = Some(Buffer { buf, map, len, w, h, stride, formato, _fd: fd });
+        self.buffer = Some(Buffer {
+            buf,
+            map,
+            len,
+            w,
+            h,
+            stride,
+            formato,
+            _fd: fd,
+        });
         self.nuevo = true;
         self.antes.clear();
         Ok(())
@@ -148,7 +171,9 @@ impl Estado {
     fn captura(&mut self, qh: &QueueHandle<Estado>) {
         match self.modo {
             Modo::Ext => {
-                let (Some(s), Some(b)) = (&self.sesion, &self.buffer) else { return };
+                let (Some(s), Some(b)) = (&self.sesion, &self.buffer) else {
+                    return;
+                };
                 if !self.lista {
                     return;
                 }
@@ -160,7 +185,9 @@ impl Estado {
                 f.capture();
             }
             Modo::Screencopy => {
-                let (Some((m, _)), Some(o)) = (&self.copiadora, &self.salida) else { return };
+                let (Some((m, _)), Some(o)) = (&self.copiadora, &self.salida) else {
+                    return;
+                };
                 m.capture_output(1, o, qh, ());
             }
         }
@@ -177,7 +204,11 @@ impl Estado {
         let fila = b.w as usize * 4;
         let mut out = Vec::with_capacity(fila * b.h as usize);
         for y in 0..b.h as usize {
-            let sy = if self.invertida { b.h as usize - 1 - y } else { y };
+            let sy = if self.invertida {
+                b.h as usize - 1 - y
+            } else {
+                y
+            };
             let o = sy * b.stride as usize;
             out.extend_from_slice(&m[o..o + fila]);
         }
@@ -197,7 +228,11 @@ impl Estado {
             }
             Mensaje::Boton { codigo, pulsado } => {
                 if let Some(p) = &self.puntero {
-                    let st = if pulsado { wl_pointer_state::PRESSED } else { wl_pointer_state::RELEASED };
+                    let st = if pulsado {
+                        wl_pointer_state::PRESSED
+                    } else {
+                        wl_pointer_state::RELEASED
+                    };
                     p.button(t, codigo, st);
                     p.frame();
                     if pulsado {
@@ -209,7 +244,11 @@ impl Estado {
             }
             Mensaje::Rueda { eje, valor } => {
                 if let Some(p) = &self.puntero {
-                    let eje = if eje == 0 { wayland_client::protocol::wl_pointer::Axis::VerticalScroll } else { wayland_client::protocol::wl_pointer::Axis::HorizontalScroll };
+                    let eje = if eje == 0 {
+                        wayland_client::protocol::wl_pointer::Axis::VerticalScroll
+                    } else {
+                        wayland_client::protocol::wl_pointer::Axis::HorizontalScroll
+                    };
                     p.axis_source(wayland_client::protocol::wl_pointer::AxisSource::Wheel);
                     p.axis(t, eje, valor as f64 / 256.0);
                     p.frame();
@@ -231,7 +270,12 @@ impl Estado {
                     }
                 }
             }
-            Mensaje::Mods { pulsados, fijados, bloqueados, grupo } => {
+            Mensaje::Mods {
+                pulsados,
+                fijados,
+                bloqueados,
+                grupo,
+            } => {
                 if let (Some(k), true) = (&self.teclado, self.con_keymap) {
                     k.modifiers(pulsados, fijados, bloqueados, grupo);
                 }
@@ -286,7 +330,11 @@ fn keymap_fd(mapa: &str) -> Option<OwnedFd> {
 
 /// Runs the screen over `entrada`/`salida` (the channel) until the viewer
 /// goes. `Err` for a compositor that cannot capture or a broken stream.
-pub fn sirve(conn: Connection, entrada: impl Read + Send + 'static, mut salida: impl Write) -> Result<(), String> {
+pub fn sirve(
+    conn: Connection,
+    entrada: impl Read + Send + 'static,
+    mut salida: impl Write,
+) -> Result<(), String> {
     let mut cola: EventQueue<Estado> = conn.new_event_queue();
     let qh = cola.handle();
     conn.display().get_registry(&qh, ());
@@ -341,7 +389,11 @@ pub fn sirve(conn: Connection, entrada: impl Read + Send + 'static, mut salida: 
         _ => return Err("el compositor no deja capturar la pantalla (ni ext-image-copy-capture ni wlr-screencopy)".into()),
     };
     if let (Some((m, v)), Some(seat)) = (&st.punteros, &st.seat) {
-        st.puntero = Some(if *v >= 2 { m.create_virtual_pointer_with_output(Some(seat), Some(&salida_wl), &qh, ()) } else { m.create_virtual_pointer(Some(seat), &qh, ()) });
+        st.puntero = Some(if *v >= 2 {
+            m.create_virtual_pointer_with_output(Some(seat), Some(&salida_wl), &qh, ())
+        } else {
+            m.create_virtual_pointer(Some(seat), &qh, ())
+        });
     }
     if let (Some(m), Some(seat)) = (&st.teclados, &st.seat) {
         st.teclado = Some(m.create_virtual_keyboard(seat, &qh, ()));
@@ -352,8 +404,15 @@ pub fn sirve(conn: Connection, entrada: impl Read + Send + 'static, mut salida: 
         (false, true) => " · sin ratón",
         (true, false) => " · sin teclado",
     };
-    let envia = |salida: &mut dyn Write, m: &Mensaje| salida.write_all(&m.bytes()).map_err(|e| format!("canal: {e}"));
-    envia(&mut salida, &Mensaje::Aviso(format!("{aviso}{sin_entrada}")))?;
+    let envia = |salida: &mut dyn Write, m: &Mensaje| {
+        salida
+            .write_all(&m.bytes())
+            .map_err(|e| format!("canal: {e}"))
+    };
+    envia(
+        &mut salida,
+        &Mensaje::Aviso(format!("{aviso}{sin_entrada}")),
+    )?;
     salida.flush().map_err(|e| e.to_string())?;
 
     // What the viewer says comes from its own thread, woken through a pipe.
@@ -406,7 +465,14 @@ pub fn sirve(conn: Connection, entrada: impl Read + Send + 'static, mut salida: 
             st.en_curso = false;
             if let Some((cuadro, w, h)) = st.cuadro() {
                 if salida_enviada != Some((w, h)) {
-                    envia(&mut salida, &Mensaje::Salida { ancho: w, alto: h, nombre: st.nombre.clone() })?;
+                    envia(
+                        &mut salida,
+                        &Mensaje::Salida {
+                            ancho: w,
+                            alto: h,
+                            nombre: st.nombre.clone(),
+                        },
+                    )?;
                     salida_enviada = Some((w, h));
                     st.antes.clear();
                 }
@@ -430,10 +496,20 @@ pub fn sirve(conn: Connection, entrada: impl Read + Send + 'static, mut salida: 
             st.captura(&qh);
         }
         vacia(&conn)?;
-        let Some(guarda) = cola.prepare_read() else { continue };
+        let Some(guarda) = cola.prepare_read() else {
+            continue;
+        };
         let mut fds = [
-            libc::pollfd { fd: guarda.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: timbre.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: guarda.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: timbre.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         // SAFETY: two pollfds that live across the call.
         let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
@@ -471,16 +547,38 @@ pub fn sirve(conn: Connection, entrada: impl Read + Send + 'static, mut salida: 
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Estado {
-    fn event(st: &mut Self, reg: &wl_registry::WlRegistry, ev: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_registry::Event::Global { name, interface, version } = ev {
+    fn event(
+        st: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+        {
             match interface.as_str() {
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
-                "wl_seat" if st.seat.is_none() => st.seat = Some(reg.bind(name, version.min(5), qh, ())),
-                "wl_output" if st.salida.is_none() => st.salida = Some(reg.bind(name, version.min(4), qh, ())),
-                "ext_output_image_capture_source_manager_v1" => st.fuentes = Some(reg.bind(name, 1, qh, ())),
+                "wl_seat" if st.seat.is_none() => {
+                    st.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
+                "wl_output" if st.salida.is_none() => {
+                    st.salida = Some(reg.bind(name, version.min(4), qh, ()))
+                }
+                "ext_output_image_capture_source_manager_v1" => {
+                    st.fuentes = Some(reg.bind(name, 1, qh, ()))
+                }
                 "ext_image_copy_capture_manager_v1" => st.copias = Some(reg.bind(name, 1, qh, ())),
-                "zwlr_screencopy_manager_v1" => st.copiadora = Some((reg.bind(name, version.min(3), qh, ()), version.min(3))),
-                "zwlr_virtual_pointer_manager_v1" => st.punteros = Some((reg.bind(name, version.min(2), qh, ()), version.min(2))),
+                "zwlr_screencopy_manager_v1" => {
+                    st.copiadora = Some((reg.bind(name, version.min(3), qh, ()), version.min(3)))
+                }
+                "zwlr_virtual_pointer_manager_v1" => {
+                    st.punteros = Some((reg.bind(name, version.min(2), qh, ()), version.min(2)))
+                }
                 "zwp_virtual_keyboard_manager_v1" => st.teclados = Some(reg.bind(name, 1, qh, ())),
                 _ => {}
             }
@@ -489,24 +587,46 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Estado {
 }
 
 impl Dispatch<wl_output::WlOutput, ()> for Estado {
-    fn event(st: &mut Self, _: &wl_output::WlOutput, ev: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        st: &mut Self,
+        _: &wl_output::WlOutput,
+        ev: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let wl_output::Event::Name { name } = ev {
-            st.nombre = name.chars().filter(|c| c.is_ascii_graphic()).take(32).collect();
+            st.nombre = name
+                .chars()
+                .filter(|c| c.is_ascii_graphic())
+                .take(32)
+                .collect();
         }
     }
 }
 
 impl Dispatch<sesion::ExtImageCopyCaptureSessionV1, ()> for Estado {
-    fn event(st: &mut Self, _: &sesion::ExtImageCopyCaptureSessionV1, ev: sesion::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+    fn event(
+        st: &mut Self,
+        _: &sesion::ExtImageCopyCaptureSessionV1,
+        ev: sesion::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
         match ev {
             sesion::Event::BufferSize { width, height } => {
                 st.oferta.0 = width;
                 st.oferta.1 = height;
             }
-            sesion::Event::ShmFormat { format: WEnum::Value(f) } => st.oferta.2.push(f),
+            sesion::Event::ShmFormat {
+                format: WEnum::Value(f),
+            } => st.oferta.2.push(f),
             sesion::Event::Done => {
                 let (w, h, formatos) = std::mem::take(&mut st.oferta);
-                let f = [wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888].into_iter().find(|f| formatos.contains(f));
+                let f = [wl_shm::Format::Xrgb8888, wl_shm::Format::Argb8888]
+                    .into_iter()
+                    .find(|f| formatos.contains(f));
                 match f {
                     Some(f) => match st.buffer(w, h, w * 4, f, qh) {
                         Ok(()) => st.lista = true,
@@ -515,17 +635,36 @@ impl Dispatch<sesion::ExtImageCopyCaptureSessionV1, ()> for Estado {
                     None => st.error = Some("el compositor no ofrece XRGB8888 ni ARGB8888".into()),
                 }
             }
-            sesion::Event::Stopped => st.error = Some("la captura se paró (¿salida desconectada?)".into()),
+            sesion::Event::Stopped => {
+                st.error = Some("la captura se paró (¿salida desconectada?)".into())
+            }
             _ => {}
         }
     }
 }
 
 impl Dispatch<marco::ExtImageCopyCaptureFrameV1, ()> for Estado {
-    fn event(st: &mut Self, f: &marco::ExtImageCopyCaptureFrameV1, ev: marco::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        st: &mut Self,
+        f: &marco::ExtImageCopyCaptureFrameV1,
+        ev: marco::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match ev {
-            marco::Event::Damage { x, y, width, height } if x >= 0 && y >= 0 && width > 0 && height > 0 => {
-                st.danos.push(Rect { x: x as u32, y: y as u32, w: width as u32, h: height as u32 });
+            marco::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } if x >= 0 && y >= 0 && width > 0 && height > 0 => {
+                st.danos.push(Rect {
+                    x: x as u32,
+                    y: y as u32,
+                    w: width as u32,
+                    h: height as u32,
+                });
             }
             marco::Event::Ready => {
                 f.destroy();
@@ -537,7 +676,9 @@ impl Dispatch<marco::ExtImageCopyCaptureFrameV1, ()> for Estado {
                 match reason {
                     // New constraints: the session says them, then `done`.
                     WEnum::Value(marco::FailureReason::BufferConstraints) => st.lista = false,
-                    WEnum::Value(marco::FailureReason::Stopped) => st.error = Some("la captura se paró".into()),
+                    WEnum::Value(marco::FailureReason::Stopped) => {
+                        st.error = Some("la captura se paró".into())
+                    }
                     _ => {}
                 }
             }
@@ -547,10 +688,22 @@ impl Dispatch<marco::ExtImageCopyCaptureFrameV1, ()> for Estado {
 }
 
 impl Dispatch<copia::ZwlrScreencopyFrameV1, ()> for Estado {
-    fn event(st: &mut Self, f: &copia::ZwlrScreencopyFrameV1, ev: copia::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+    fn event(
+        st: &mut Self,
+        f: &copia::ZwlrScreencopyFrameV1,
+        ev: copia::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
         let version = st.copiadora.as_ref().map_or(1, |(_, v)| *v);
         match ev {
-            copia::Event::Buffer { format: WEnum::Value(formato), width, height, stride } => {
+            copia::Event::Buffer {
+                format: WEnum::Value(formato),
+                width,
+                height,
+                stride,
+            } => {
                 if !matches!(formato, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888) {
                     // Another offer may follow; with none, `buffer_done` says so.
                     return;
@@ -570,9 +723,21 @@ impl Dispatch<copia::ZwlrScreencopyFrameV1, ()> for Estado {
                 }
                 copia_en(st, f);
             }
-            copia::Event::Flags { flags: WEnum::Value(fl) } => st.invertida = fl.contains(copia::Flags::YInvert),
-            copia::Event::Damage { x, y, width, height } if width > 0 && height > 0 => {
-                st.danos.push(Rect { x, y, w: width, h: height });
+            copia::Event::Flags {
+                flags: WEnum::Value(fl),
+            } => st.invertida = fl.contains(copia::Flags::YInvert),
+            copia::Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } if width > 0 && height > 0 => {
+                st.danos.push(Rect {
+                    x,
+                    y,
+                    w: width,
+                    h: height,
+                });
             }
             copia::Event::Ready { .. } => {
                 f.destroy();
@@ -615,7 +780,11 @@ wayland_client::delegate_noop!(Estado: ignore teclado::ZwpVirtualKeyboardV1);
 pub(super) fn lee_wayland(g: wayland_client::backend::ReadEventsGuard) -> Result<(), String> {
     match g.read() {
         Ok(_) => Ok(()),
-        Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        Err(wayland_client::backend::WaylandError::Io(e))
+            if e.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e.to_string()),
     }
 }
@@ -624,7 +793,11 @@ pub(super) fn lee_wayland(g: wayland_client::backend::ReadEventsGuard) -> Result
 pub(super) fn vacia(c: &Connection) -> Result<(), String> {
     match c.flush() {
         Ok(()) => Ok(()),
-        Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        Err(wayland_client::backend::WaylandError::Io(e))
+            if e.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Ok(())
+        }
         Err(e) => Err(e.to_string()),
     }
 }

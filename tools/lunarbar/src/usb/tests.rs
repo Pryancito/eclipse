@@ -55,7 +55,10 @@ fn un_lector_de_tarjetas_vacio_no_se_lista() {
     disco(&dir, "sdc", "1", "15138816");
     let mounts = montajes(&dir, "");
 
-    let nombres: Vec<_> = sticks_de(&dir, &mounts).into_iter().map(|s| s.name).collect();
+    let nombres: Vec<_> = sticks_de(&dir, &mounts)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     assert_eq!(nombres, vec!["sdc".to_string()]);
 }
 
@@ -86,7 +89,10 @@ fn las_particiones_montadas_se_cuelgan_de_su_disco() {
     let sticks = sticks_de(&dir, &mounts);
     assert_eq!(sticks.len(), 2);
     assert_eq!(sticks[0].name, "sdb");
-    assert_eq!(sticks[0].mounted, vec!["/media/usb".to_string(), "/media/datos".to_string()]);
+    assert_eq!(
+        sticks[0].mounted,
+        vec!["/media/usb".to_string(), "/media/datos".to_string()]
+    );
     assert_eq!(sticks[1].name, "sdc");
     assert!(sticks[1].mounted.is_empty());
 }
@@ -116,8 +122,14 @@ fn la_lista_sale_ordenada_por_nombre() {
     }
     let mounts = montajes(&dir, "");
 
-    let nombres: Vec<_> = sticks_de(&dir, &mounts).into_iter().map(|s| s.name).collect();
-    assert_eq!(nombres, vec!["sdb".to_string(), "sdc".to_string(), "sdd".to_string()]);
+    let nombres: Vec<_> = sticks_de(&dir, &mounts)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(
+        nombres,
+        vec!["sdb".to_string(), "sdc".to_string(), "sdd".to_string()]
+    );
 }
 
 #[test]
@@ -180,7 +192,9 @@ fn cabe_lo_que_no_pasa_del_tamano_del_pendrive() {
         name: "sdb".into(),
         dev: "/dev/sdb".into(),
         sectors: 2048,
-        mounted: Vec::new(), ..Stick::default() };
+        mounted: Vec::new(),
+        ..Stick::default()
+    };
     assert_eq!(stick.bytes(), 1024 * 1024);
     assert!(stick.fits(1024 * 1024));
     assert!(stick.fits(0));
@@ -193,7 +207,9 @@ fn un_tamano_absurdo_no_desborda() {
         name: "sdb".into(),
         dev: "/dev/sdb".into(),
         sectors: u64::MAX,
-        mounted: Vec::new(), ..Stick::default() };
+        mounted: Vec::new(),
+        ..Stick::default()
+    };
     assert_eq!(stick.bytes(), u64::MAX);
 }
 
@@ -223,7 +239,10 @@ fn el_nombre_del_pendrive_sale_del_sysfs_y_falta_sin_romper_nada() {
     let mounts = montajes(&dir, "");
 
     let sticks = sticks_de(&dir, &mounts);
-    assert_eq!((sticks[0].maker.as_str(), sticks[0].model.as_str()), ("SanDisk", "Ultra"));
+    assert_eq!(
+        (sticks[0].maker.as_str(), sticks[0].model.as_str()),
+        ("SanDisk", "Ultra")
+    );
     assert_eq!(sticks[0].label(), "SanDisk Ultra");
     // Un disco sin `device/` sigue saliendo en la lista: lo que falta es el
     // nombre, no el pendrive.
@@ -242,5 +261,8 @@ fn con_media_respuesta_el_nombre_es_esa_mitad() {
     assert_eq!(medio("", "Samsung SSD 980").label(), "Samsung SSD 980");
     assert_eq!(medio("Kingston", "").label(), "Kingston");
     assert_eq!(medio("", "").label(), "");
-    assert_eq!(medio("Kingston", "DataTraveler").label(), "Kingston DataTraveler");
+    assert_eq!(
+        medio("Kingston", "DataTraveler").label(),
+        "Kingston DataTraveler"
+    );
 }

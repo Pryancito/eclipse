@@ -99,7 +99,12 @@ pub fn grouped_indices(apps: &[AppEntry]) -> Vec<(usize, Vec<usize>)> {
 pub fn grouped(apps: &[AppEntry], lang: Lang) -> Vec<(&'static str, Vec<&AppEntry>)> {
     grouped_indices(apps)
         .into_iter()
-        .map(|(s, b)| (slot_label(s, lang), b.into_iter().map(|i| &apps[i]).collect()))
+        .map(|(s, b)| {
+            (
+                slot_label(s, lang),
+                b.into_iter().map(|i| &apps[i]).collect(),
+            )
+        })
         .collect()
 }
 

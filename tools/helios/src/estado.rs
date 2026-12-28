@@ -13,7 +13,7 @@
 //! shows what its field holds; everything else in the scene is drawn exactly
 //! as before.
 
-use crate::escena::{Accion, Elemento, Escena, Tipo, MAX_CAMPO};
+use crate::escena::{paso_de, Accion, Elemento, Escena, Tipo, MAX_CAMPO};
 
 /// One named field of a scene.
 #[derive(Clone, Debug, PartialEq)]
@@ -151,6 +151,45 @@ impl Estado {
                 } else {
                     c.fresco = false;
                 }
+                true
+            }
+            Accion::Suma => {
+                // A tally is read as a number, not as a sum: a field holding
+                // «12+» is half-written arithmetic and `calcula` is what
+                // finishes it. A field that is not a number at all is left
+                // alone, for the same reason `calcula` leaves one alone --
+                // blanking what somebody typed is worse than doing nothing.
+                let (Some(paso), Some(n)) = (paso_de(&el.valor), paso_de(&c.ahora)) else {
+                    return false;
+                };
+                let r = lunarbar::calc::format(n + paso, false);
+                if r.chars().count() > MAX_CAMPO {
+                    return false;
+                }
+                let cambio = r != c.ahora;
+                c.ahora = r;
+                c.fresco = true;
+                cambio
+            }
+            Accion::Alterna => {
+                // Off is what the scene started it as, so a list that opens
+                // with one task already ticked can be unticked back to it;
+                // when the scene started it ON, off is empty, or the two
+                // states would be the same one and pressing would do nothing.
+                let apagado = if c.inicio == el.valor {
+                    String::new()
+                } else {
+                    c.inicio.clone()
+                };
+                c.ahora = if c.ahora == el.valor {
+                    apagado
+                } else {
+                    if el.valor.chars().count() > MAX_CAMPO {
+                        return false;
+                    }
+                    el.valor.clone()
+                };
+                c.fresco = true;
                 true
             }
             Accion::Calcula => {

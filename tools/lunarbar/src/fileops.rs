@@ -63,7 +63,10 @@ pub struct Progress {
 impl Progress {
     /// The fraction done, 0 to 1; an empty copy is done.
     pub fn frac(&self) -> f32 {
-        let (d, t) = (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed));
+        let (d, t) = (
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        );
         if t == 0 {
             1.0
         } else {
@@ -79,7 +82,9 @@ fn cancelled() -> io::Error {
 /// The bytes under `p`: a file's size, a folder's files' sizes added up. A
 /// link counts as nothing, since it is copied as a link.
 pub fn tree_size(p: &Path) -> u64 {
-    let Ok(md) = std::fs::symlink_metadata(p) else { return 0 };
+    let Ok(md) = std::fs::symlink_metadata(p) else {
+        return 0;
+    };
     if md.is_dir() {
         std::fs::read_dir(p)
             .map(|rd| rd.flatten().map(|e| tree_size(&e.path())).sum())
@@ -96,7 +101,10 @@ pub fn tree_size(p: &Path) -> u64 {
 fn copy_file(src: &Path, dst: &Path, prog: &Progress) -> io::Result<()> {
     use std::io::{Read, Write};
     let mut r = std::fs::File::open(src)?;
-    let mut w = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let mut w = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         if prog.cancel.load(Ordering::Relaxed) {
@@ -189,7 +197,11 @@ pub fn copy_into(src: &Path, dir: &Path) -> io::Result<PathBuf> {
 /// [`copy_into`], counting into `prog` (its total set here) and stoppable
 /// through it. A cancelled copy leaves nothing behind.
 pub fn copy_into_with(src: &Path, dir: &Path, prog: &Progress) -> io::Result<PathBuf> {
-    let name = src.file_name().ok_or_else(bad_name)?.to_string_lossy().into_owned();
+    let name = src
+        .file_name()
+        .ok_or_else(bad_name)?
+        .to_string_lossy()
+        .into_owned();
     if is_within(dir, src) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, T_SELF_NEST));
     }
@@ -219,7 +231,11 @@ pub fn move_into_with(src: &Path, dir: &Path, prog: &Progress) -> io::Result<Pat
     if src.parent() == Some(dir) {
         return Ok(src.to_path_buf());
     }
-    let name = src.file_name().ok_or_else(bad_name)?.to_string_lossy().into_owned();
+    let name = src
+        .file_name()
+        .ok_or_else(bad_name)?
+        .to_string_lossy()
+        .into_owned();
     if is_within(dir, src) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, T_SELF_NEST));
     }
@@ -312,7 +328,12 @@ pub fn local_stamp(t: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
 }
 
 /// Send `path` to the trash in `trash` (see [`trash_dir`]): its `.trashinfo`
@@ -324,7 +345,11 @@ pub fn trash_into(path: &Path, trash: &Path, now: i64) -> io::Result<String> {
     let (files, info) = (trash.join("files"), trash.join("info"));
     std::fs::create_dir_all(&files)?;
     std::fs::create_dir_all(&info)?;
-    let name = abs.file_name().ok_or_else(bad_name)?.to_string_lossy().into_owned();
+    let name = abs
+        .file_name()
+        .ok_or_else(bad_name)?
+        .to_string_lossy()
+        .into_owned();
     let is_dir = std::fs::symlink_metadata(path)?.is_dir();
     // Taken in either half of the trash means taken.
     let mut free = free_name(&files, &name, is_dir);
@@ -339,7 +364,10 @@ pub fn trash_into(path: &Path, trash: &Path, now: i64) -> io::Result<String> {
     );
     {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&info_path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&info_path)?;
         f.write_all(body.as_bytes())?;
     }
     if let Err(e) = relocate(path, &files.join(&free), &Progress::default()) {
@@ -369,7 +397,11 @@ mod tests {
         std::fs::write(d.join("foto (copia).png"), "").unwrap();
         assert_eq!(free_name(&d, "foto.png", false), "foto (copia 2).png");
         std::fs::create_dir(d.join("v1.2")).unwrap();
-        assert_eq!(free_name(&d, "v1.2", true), "v1.2 (copia)", "a folder has no extension");
+        assert_eq!(
+            free_name(&d, "v1.2", true),
+            "v1.2 (copia)",
+            "a folder has no extension"
+        );
         std::fs::write(d.join(".bashrc"), "").unwrap();
         assert_eq!(free_name(&d, ".bashrc", false), ".bashrc (copia)");
         let _ = std::fs::remove_dir_all(&d);
@@ -385,8 +417,15 @@ mod tests {
         std::fs::write(b.join("a"), "otro").unwrap();
         let c = copy_into(&a, &b).unwrap();
         assert_eq!(c, b.join("a (copia)"));
-        assert_eq!(std::fs::read_to_string(c.join("sub/n.txt")).unwrap(), "hola");
-        assert_eq!(std::fs::read_to_string(b.join("a")).unwrap(), "otro", "nothing replaced");
+        assert_eq!(
+            std::fs::read_to_string(c.join("sub/n.txt")).unwrap(),
+            "hola"
+        );
+        assert_eq!(
+            std::fs::read_to_string(b.join("a")).unwrap(),
+            "otro",
+            "nothing replaced"
+        );
         assert!(copy_into(&a, &a.join("sub")).is_err());
         assert!(move_into(&a, &a.join("sub")).is_err());
         let m = move_into(&a.join("sub/n.txt"), &b).unwrap();
@@ -427,7 +466,10 @@ mod tests {
         assert!(info.contains("DeletionDate="));
         // A second file of the same name does not replace the first.
         std::fs::write(d.join("mi nota.txt"), "y").unwrap();
-        assert_eq!(trash_into(&d.join("mi nota.txt"), &t, 0).unwrap(), "mi nota (copia).txt");
+        assert_eq!(
+            trash_into(&d.join("mi nota.txt"), &t, 0).unwrap(),
+            "mi nota (copia).txt"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -448,7 +490,10 @@ mod tests {
         p.cancel.store(true, Ordering::Relaxed);
         let e = copy_into_with(&src, &out, &p).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::Interrupted);
-        assert!(!out.join("big (copia)").exists(), "a cancelled copy leaves nothing");
+        assert!(
+            !out.join("big (copia)").exists(),
+            "a cancelled copy leaves nothing"
+        );
         assert_eq!(Progress::default().frac(), 1.0, "nothing to copy is done");
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -457,7 +502,10 @@ mod tests {
     fn the_deletion_date_is_a_calendar_date() {
         // The epoch in the local zone is still 1969 or 1970.
         let s = local_stamp(0);
-        assert!(s.starts_with("1970-01-01T") || s.starts_with("1969-12-31T"), "{s}");
+        assert!(
+            s.starts_with("1970-01-01T") || s.starts_with("1969-12-31T"),
+            "{s}"
+        );
         assert_eq!(s.len(), 19);
         assert_eq!(percent_path("/a b/ñ"), "/a%20b/%C3%B1");
     }

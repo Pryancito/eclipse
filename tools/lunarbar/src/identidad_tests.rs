@@ -18,7 +18,9 @@ fn base32_and_base64_are_rfc4648() {
         assert_eq!(de_base32(&e32.to_lowercase()).unwrap(), t.as_bytes());
         assert_eq!(de_base64(e64).unwrap(), t.as_bytes());
     }
-    assert!(de_base64("Zg=").is_none() && de_base64("Z=g=").is_none() && de_base64("Zm9*").is_none());
+    assert!(
+        de_base64("Zg=").is_none() && de_base64("Z=g=").is_none() && de_base64("Zm9*").is_none()
+    );
     assert!(de_base32("MZ1").is_none(), "1 is not base32");
     assert!(de_base32("MZ").is_none(), "leftover bits must be zero");
 }
@@ -31,7 +33,10 @@ fn the_public_key_is_ml_dsa_87_of_the_seed() {
     let id = Identidad::de_semilla(&[7; 32]);
     assert_eq!(id.publica[..4], [0x93, 0x9b, 0x14, 0xc0]);
     assert_eq!(id.publica[PUBLICA - 4..], [0x1f, 0xa1, 0xc0, 0x10]);
-    assert_eq!(id.huella().0[..8], [0xe4, 0xf0, 0xfd, 0x5f, 0x9f, 0x13, 0xf4, 0x6c]);
+    assert_eq!(
+        id.huella().0[..8],
+        [0xe4, 0xf0, 0xfd, 0x5f, 0x9f, 0x13, 0xf4, 0x6c]
+    );
     assert_eq!(Identidad::de_bytes(&id.publica[..]), Some(id.clone()));
     assert_eq!(Identidad::de_bytes(&id.publica[1..]), None);
 }
@@ -64,7 +69,10 @@ fn the_code_is_versioned_checked_and_a_version_4_qr() {
     assert_eq!(Huella::de_codigo(&c.to_lowercase()), Some(h));
     assert_eq!(Huella::de_codigo("ECLIPSE2:AAAA"), None);
     assert_eq!(Huella::de_codigo(&c[1..]), None);
-    assert_eq!(Huella::de_codigo(&c.replace("ECLIPSE2:", "ECLIPSE1:")), None);
+    assert_eq!(
+        Huella::de_codigo(&c.replace("ECLIPSE2:", "ECLIPSE1:")),
+        None
+    );
     // Every single-character typo is caught (2^-16 slips through by chance;
     // none of these do).
     for i in PREFIJO.len()..c.len() - 1 {
@@ -88,7 +96,9 @@ fn the_code_is_versioned_checked_and_a_version_4_qr() {
 #[test]
 fn the_fingerprint_is_the_first_bytes_of_sha384() {
     // SHA-384 of 2592 zero bytes starts 09CB9E82D2697C0C6307.
-    let id = Identidad { publica: Box::new([0; PUBLICA]) };
+    let id = Identidad {
+        publica: Box::new([0; PUBLICA]),
+    };
     assert_eq!(id.huella().corta(), "09CB-9E82");
     assert_eq!(id.huella().larga(), "09CB-9E82-D269-7C0C-6307");
 }
@@ -110,7 +120,11 @@ fn a_copy_of_the_seed_reads_back_and_catches_typos() {
     assert_eq!(c.len(), 55);
     assert_eq!(de_copia(&c), Some(s));
     // As it is shown: in groups, any case.
-    let en_grupos: Vec<String> = c.as_bytes().chunks(5).map(|g| String::from_utf8_lossy(g).into()).collect();
+    let en_grupos: Vec<String> = c
+        .as_bytes()
+        .chunks(5)
+        .map(|g| String::from_utf8_lossy(g).into())
+        .collect();
     assert_eq!(de_copia(&en_grupos.join(" ").to_lowercase()), Some(s));
     for i in 0..c.len() - 1 {
         let mut m: Vec<char> = c.chars().collect();
@@ -175,10 +189,17 @@ fn a_key_made_on_another_card_says_so() {
     assert!(!otra(t, Some("52:54:00:12:34:56")));
     assert!(otra(t, Some("52:54:00:aa:bb:cc")));
     assert!(!otra(t, None), "a card that cannot be read proves nothing");
-    assert!(!otra("semilla = X\n", Some("52:54:00:aa:bb:cc")), "older files");
+    assert!(
+        !otra("semilla = X\n", Some("52:54:00:aa:bb:cc")),
+        "older files"
+    );
 
     let dir = carpeta_de_prueba("maquina");
-    for (n, a) in [("lo", "00:00:00:00:00:00"), ("eth1", "02:00:00:00:00:02"), ("eth0", "02:00:00:00:00:01")] {
+    for (n, a) in [
+        ("lo", "00:00:00:00:00:00"),
+        ("eth1", "02:00:00:00:00:02"),
+        ("eth0", "02:00:00:00:00:01"),
+    ] {
         std::fs::create_dir_all(dir.join(n)).unwrap();
         std::fs::write(dir.join(n).join("address"), format!("{a}\n")).unwrap();
     }

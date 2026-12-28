@@ -103,7 +103,9 @@ fn palette(look: Look) -> &'static Palette {
     match look {
         Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
-            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
+            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| {
+                p.accent = lunarbar::acento::tinta(p.accent)
+            })
         }
         Look::Eclipse => &PAL_ECLIPSE,
         Look::Kde => &PAL_KDE,
@@ -147,7 +149,10 @@ fn local(t: i64) -> Clock {
 
 /// Now, or `LUNARLOCK_TIME` when it is set (dumps and tests).
 fn now() -> i64 {
-    std::env::var("LUNARLOCK_TIME").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(now_secs)
+    std::env::var("LUNARLOCK_TIME")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(now_secs)
 }
 
 /// "jueves 5 de noviembre de 2026" / "Thursday 5 November 2026".
@@ -193,7 +198,10 @@ fn capitalized(lang: Lang, word: &str) -> String {
 }
 
 fn user_at_host() -> String {
-    let user = std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "root".into());
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "root".into());
     let host = std::fs::read_to_string("/etc/hostname")
         .ok()
         .map(|h| h.trim().to_string())
@@ -229,11 +237,17 @@ struct Face<'a> {
 /// The `[x0, x1)` of each of the 60 seconds of a meter `w` wide at `x`.
 fn meter_cells(x: i32, w: i32) -> Vec<(i32, i32)> {
     // A narrow meter (the smallest clock) closes its gaps to a pixel.
-    let gap = if w >= 60 * (2 + METER_GAP) { METER_GAP } else { 1 };
+    let gap = if w >= 60 * (2 + METER_GAP) {
+        METER_GAP
+    } else {
+        1
+    };
     let cell = ((w - 59 * gap) / 60).max(1);
     let used = 60 * cell + 59 * gap;
     let x = x + (w - used) / 2;
-    (0..60).map(|i| (x + i * (cell + gap), x + i * (cell + gap) + cell)).collect()
+    (0..60)
+        .map(|i| (x + i * (cell + gap), x + i * (cell + gap) + cell))
+        .collect()
 }
 
 fn draw(cv: &mut Canvas, w: i32, h: i32, f: &Face) {
@@ -275,7 +289,15 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, f: &Face) {
         // The em's top is air above the digits: the box starts at the ink.
         let ink = y + px / 5;
         let bh = dy + GLYPH_H - ink + 2 * BRACKET_PAD;
-        cv.brackets((w - bw) / 2, ink - BRACKET_PAD, bw, bh, BRACKET_LEN, 2, gold);
+        cv.brackets(
+            (w - bw) / 2,
+            ink - BRACKET_PAD,
+            bw,
+            bh,
+            BRACKET_LEN,
+            2,
+            gold,
+        );
     }
 
     // Top left: the state, and since when.
@@ -285,7 +307,8 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, f: &Face) {
     let tx = MARGIN + lock_s + 8;
     let ty = MARGIN + (lock_s - GLYPH_H) / 2;
     let adv = cv.text_bold(state, tx, ty, p.text);
-    let since = f.lang
+    let since = f
+        .lang
         .s(Key::lock_since)
         .replacen("{}", &hm(&f.since), 1)
         .replacen("{}", &locked_for(f.locked_secs, f.lang), 1);
@@ -392,11 +415,21 @@ impl State {
         let (Some(comp), Some(ls)) = (self.compositor.clone(), self.layer_shell.clone()) else {
             return;
         };
-        let outs: Vec<Option<wl_output::WlOutput>> =
-            if self.outputs.is_empty() { vec![None] } else { self.outputs.iter().cloned().map(Some).collect() };
+        let outs: Vec<Option<wl_output::WlOutput>> = if self.outputs.is_empty() {
+            vec![None]
+        } else {
+            self.outputs.iter().cloned().map(Some).collect()
+        };
         for (i, out) in outs.into_iter().enumerate() {
             let surface = comp.create_surface(qh, ());
-            let layer = ls.get_layer_surface(&surface, out.as_ref(), zwlr_layer_shell_v1::Layer::Overlay, "lock".into(), qh, i);
+            let layer = ls.get_layer_surface(
+                &surface,
+                out.as_ref(),
+                zwlr_layer_shell_v1::Layer::Overlay,
+                "lock".into(),
+                qh,
+                i,
+            );
             layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
             layer.set_size(0, 0);
             layer.set_exclusive_zone(-1);
@@ -492,7 +525,8 @@ impl State {
         cv.set_square(true);
         draw(&mut cv, w as i32, h as i32, &face);
         let frame = w * h * 4;
-        let data: &mut [u8] = unsafe { std::slice::from_raw_parts_mut(sc.map.add(b * frame), frame) };
+        let data: &mut [u8] =
+            unsafe { std::slice::from_raw_parts_mut(sc.map.add(b * frame), frame) };
         if !cv.blit_argb(data) {
             return;
         }
@@ -546,17 +580,28 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         _: &Connection,
         qh: &QueueHandle<State>,
     ) {
-        if let wl_registry::Event::Global { name, interface, version } = event {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
             match interface.as_str() {
-                "wl_compositor" => st.compositor = Some(registry.bind(name, version.min(4), qh, ())),
+                "wl_compositor" => {
+                    st.compositor = Some(registry.bind(name, version.min(4), qh, ()))
+                }
                 "wl_shm" => st.shm = Some(registry.bind(name, 1, qh, ())),
-                "zwlr_layer_shell_v1" => st.layer_shell = Some(registry.bind(name, version.min(4), qh, ())),
+                "zwlr_layer_shell_v1" => {
+                    st.layer_shell = Some(registry.bind(name, version.min(4), qh, ()))
+                }
                 "wl_output" => {
                     if st.outputs.len() < fill_guard::MAX_OUTPUTS {
                         st.outputs.push(registry.bind(name, version.min(4), qh, ()));
                     }
                 }
-                "wl_seat" if st.seat.is_none() => st.seat = Some(registry.bind(name, version.min(5), qh, ())),
+                "wl_seat" if st.seat.is_none() => {
+                    st.seat = Some(registry.bind(name, version.min(5), qh, ()))
+                }
                 _ => {}
             }
         }
@@ -573,7 +618,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for State {
         qh: &QueueHandle<State>,
     ) {
         match event {
-            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
                 layer.ack_configure(serial);
                 st.configure(qh, i, width, height);
             }
@@ -619,7 +668,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         _: &Connection,
         qh: &QueueHandle<State>,
     ) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
             if caps.contains(wl_seat::Capability::Keyboard) && st.keyboard.is_none() {
                 st.keyboard = Some(seat.get_keyboard(qh, ()));
             }
@@ -639,7 +691,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &Connection,
         _: &QueueHandle<State>,
     ) {
-        if let wl_keyboard::Event::Key { state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } = event {
+        if let wl_keyboard::Event::Key {
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+            ..
+        } = event
+        {
             st.input();
         }
     }
@@ -654,7 +710,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         _: &Connection,
         _: &QueueHandle<State>,
     ) {
-        if let wl_pointer::Event::Button { state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } = event {
+        if let wl_pointer::Event::Button {
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        } = event
+        {
             st.input();
         }
     }
@@ -709,9 +769,15 @@ fn main() {
     }
 
     // One lock at a time: a second Super+L while locked is a no-op.
-    let lock = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
-        .join("lunarlock.lock");
-    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock) else {
+    let lock =
+        std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into()))
+            .join("lunarlock.lock");
+    let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock)
+    else {
         eprintln!("lunarlock: cannot open {}", lock.display());
         std::process::exit(1);
     };
@@ -744,12 +810,17 @@ fn main() {
             break;
         }
         if let Some(guard) = queue.prepare_read() {
-            let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             // Wake a little after each second turns, to move the meter.
-            let ms = 1000 - (std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_millis())
-                .unwrap_or(0) as i32)
+            let ms = 1000
+                - (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_millis())
+                    .unwrap_or(0) as i32)
                 + 5;
             // SAFETY: one valid pollfd for the length of the call.
             if unsafe { libc::poll(&mut pfd, 1, ms) } > 0 {
@@ -774,13 +845,27 @@ mod tests {
     use super::*;
 
     fn clock(h: u32, m: u32, s: u32) -> Clock {
-        Clock { year: 2026, month: 10, day: 5, wday: 4, hour: h, min: m, sec: s }
+        Clock {
+            year: 2026,
+            month: 10,
+            day: 5,
+            wday: 4,
+            hour: h,
+            min: m,
+            sec: s,
+        }
     }
 
     #[test]
     fn the_date_reads_the_way_each_language_writes_it() {
-        assert_eq!(date_line(&clock(4, 58, 0), Lang::Es), "jueves 5 de noviembre de 2026");
-        assert_eq!(date_line(&clock(4, 58, 0), Lang::En), "Thursday 5 November 2026");
+        assert_eq!(
+            date_line(&clock(4, 58, 0), Lang::Es),
+            "jueves 5 de noviembre de 2026"
+        );
+        assert_eq!(
+            date_line(&clock(4, 58, 0), Lang::En),
+            "Thursday 5 November 2026"
+        );
         assert_eq!(hm(&clock(4, 8, 0)), "04:08");
     }
 
@@ -796,7 +881,10 @@ mod tests {
         for w in [200, 517, 1200] {
             let cells = meter_cells(100, w);
             assert_eq!(cells.len(), 60);
-            assert!(cells[0].0 >= 100 && cells[59].1 <= 100 + w, "{w}: {cells:?}");
+            assert!(
+                cells[0].0 >= 100 && cells[59].1 <= 100 + w,
+                "{w}: {cells:?}"
+            );
             assert!(cells.windows(2).all(|p| p[0].1 < p[1].0));
         }
     }

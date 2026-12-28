@@ -49,7 +49,6 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 // ── look ─────────────────────────────────────────────────────────────────────
 
-
 const MARGIN: i32 = 48;
 const PANEL_MAX_W: i32 = 960;
 const HEAD_H: i32 = 48;
@@ -267,7 +266,12 @@ fn layout(w: i32, h: i32, n: usize) -> Layout {
 
 fn iface_row(l: &Layout, k: usize) -> Rect {
     let (px, py, _, _) = l.panel;
-    (px + 1, py + HEAD_H + PAD + k as i32 * IFACE_H, LIST_W - 1, IFACE_H)
+    (
+        px + 1,
+        py + HEAD_H + PAD + k as i32 * IFACE_H,
+        LIST_W - 1,
+        IFACE_H,
+    )
 }
 
 fn field_rect(l: &Layout, f: Field) -> Rect {
@@ -336,7 +340,12 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, s: &Scene) {
     // Head.
     let hy = py + (HEAD_H - GLYPH_H) / 2;
     let tw = cv.text_bold(s.lang.s(Key::net_title), px + PAD, hy, ink().cyan);
-    cv.text(s.lang.s(Key::net_subtitle), px + PAD + tw + 12, hy, ink().muted);
+    cv.text(
+        s.lang.s(Key::net_subtitle),
+        px + PAD + tw + 12,
+        hy,
+        ink().muted,
+    );
     let keys = s.lang.s(Key::net_keys);
     let kw = Canvas::text_width(keys);
     if kw < pw - 2 * PAD - 220 {
@@ -346,9 +355,21 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, s: &Scene) {
 
     // The interfaces.
     let body_h = ph - HEAD_H - FOOT_H;
-    cv.fill_rect_a(px + LIST_W, py + HEAD_H + PAD, 1, body_h - 2 * PAD, ink().hairline, 1.0);
+    cv.fill_rect_a(
+        px + LIST_W,
+        py + HEAD_H + PAD,
+        1,
+        body_h - 2 * PAD,
+        ink().hairline,
+        1.0,
+    );
     if s.live.is_empty() {
-        cv.text(s.lang.s(Key::net_no_ifaces), px + PAD, py + HEAD_H + PAD + 8, ink().muted);
+        cv.text(
+            s.lang.s(Key::net_no_ifaces),
+            px + PAD,
+            py + HEAD_H + PAD + 8,
+            ink().muted,
+        );
     }
     for (k, lv) in s.live.iter().enumerate() {
         let r = iface_row(&l, k);
@@ -362,10 +383,22 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, s: &Scene) {
         }
         let x = px + PAD;
         let y1 = r.1 + 10;
-        cv.text_bold(&fit(&lv.name, 112), x, y1, if on { ink().text } else { ink().muted });
+        cv.text_bold(
+            &fit(&lv.name, 112),
+            x,
+            y1,
+            if on { ink().text } else { ink().muted },
+        );
         let (word, col) = state_word(&lv.state, s.lang);
         let ww = Canvas::text_width(word);
-        cv.fill_rect_a(px + LIST_W - PAD - ww - 12, y1 + (GLYPH_H - 6) / 2, 6, 6, col, 1.0);
+        cv.fill_rect_a(
+            px + LIST_W - PAD - ww - 12,
+            y1 + (GLYPH_H - 6) / 2,
+            6,
+            6,
+            col,
+            1.0,
+        );
         cv.text(word, px + LIST_W - PAD - ww, y1, col);
         let mac = if lv.mac.is_empty() { "—" } else { &lv.mac };
         cv.text(mac, x, y1 + GLYPH_H + 6, ink().dim);
@@ -404,7 +437,16 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, s: &Scene) {
         })
     });
     let at4 = V4::ALL.iter().position(|m| *m == i.v4).unwrap_or(0);
-    segments(cv, &l, l.sec4, &l.seg4, &modes4, at4, s.focus == Focus::Mode4, s.lang);
+    segments(
+        cv,
+        &l,
+        l.sec4,
+        &l.seg4,
+        &modes4,
+        at4,
+        s.focus == Focus::Mode4,
+        s.lang,
+    );
     // The static placeholders are EXAMPLE ADDRESSES, not prose: the same in
     // both languages but for the parenthesis, which is a word.
     let optional4 = format!("192.168.1.1  ({})", s.lang.s(Key::net_optional));
@@ -415,8 +457,26 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, s: &Scene) {
     };
     let addr_label = s.lang.s(Key::net_addr_prefix);
     let gw_label = s.lang.s(Key::net_gateway);
-    field(cv, &l, s, i, Focus::Addr4, addr_label, ph4, why(Field::Address4));
-    field(cv, &l, s, i, Focus::Gw4, gw_label, pg4, why(Field::Gateway4));
+    field(
+        cv,
+        &l,
+        s,
+        i,
+        Focus::Addr4,
+        addr_label,
+        ph4,
+        why(Field::Address4),
+    );
+    field(
+        cv,
+        &l,
+        s,
+        i,
+        Focus::Gw4,
+        gw_label,
+        pg4,
+        why(Field::Gateway4),
+    );
 
     // IPv6.
     let now6 = {
@@ -439,15 +499,42 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, s: &Scene) {
         })
     });
     let at6 = V6::ALL.iter().position(|m| *m == i.v6).unwrap_or(0);
-    segments(cv, &l, l.sec6, &l.seg6, &modes6, at6, s.focus == Focus::Mode6, s.lang);
+    segments(
+        cv,
+        &l,
+        l.sec6,
+        &l.seg6,
+        &modes6,
+        at6,
+        s.focus == Focus::Mode6,
+        s.lang,
+    );
     let optional6 = format!("fe80::1  ({})", s.lang.s(Key::net_optional));
     let (ph6, pg6) = match i.v6 {
         V6::Static => ("2001:db8::20/64", optional6.as_str()),
         V6::Auto => (s.lang.s(Key::net_ph_slaac), s.lang.s(Key::net_ph_router)),
         V6::Dhcp => (s.lang.s(Key::net_ph_dhcpv6), s.lang.s(Key::net_ph_router)),
     };
-    field(cv, &l, s, i, Focus::Addr6, addr_label, ph6, why(Field::Address6));
-    field(cv, &l, s, i, Focus::Gw6, gw_label, pg6, why(Field::Gateway6));
+    field(
+        cv,
+        &l,
+        s,
+        i,
+        Focus::Addr6,
+        addr_label,
+        ph6,
+        why(Field::Address6),
+    );
+    field(
+        cv,
+        &l,
+        s,
+        i,
+        Focus::Gw6,
+        gw_label,
+        pg6,
+        why(Field::Gateway6),
+    );
 
     // DNS.
     let dns_now = if s.dns_now.is_empty() {
@@ -467,7 +554,12 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, s: &Scene) {
         why(Field::Dns),
     );
     let hint = s.lang.s(Key::net_dns_hint);
-    cv.text(&fit(hint, l.rw - LABEL_W), l.dns.0, l.dns.1 + FIELD_H + 6, ink().dim);
+    cv.text(
+        &fit(hint, l.rw - LABEL_W),
+        l.dns.0,
+        l.dns.1 + FIELD_H + 6,
+        ink().dim,
+    );
 
     draw_foot(cv, &l, s, s.dirty.get(s.sel).copied().unwrap_or(false));
 }
@@ -539,7 +631,12 @@ fn field(
     let r = field_rect(l, which);
     let enabled = f.enabled(i);
     let focused = s.focus == f;
-    cv.text(label, l.rx, r.1 + (FIELD_H - GLYPH_H) / 2, if enabled { ink().muted } else { ink().dim });
+    cv.text(
+        label,
+        l.rx,
+        r.1 + (FIELD_H - GLYPH_H) / 2,
+        if enabled { ink().muted } else { ink().dim },
+    );
     let text = text_of(i, which);
     let ty = r.1 + (FIELD_H - GLYPH_H) / 2;
     if !enabled {
@@ -581,7 +678,15 @@ fn field(
 }
 
 fn button(cv: &mut Canvas, r: Rect, label: &str, lit: bool, focused: bool) {
-    glass::cell(cv, r.0, r.1, r.2, r.3, if lit { ink().gold } else { ink().well }, if lit { 0.14 } else { 1.0 });
+    glass::cell(
+        cv,
+        r.0,
+        r.1,
+        r.2,
+        r.3,
+        if lit { ink().gold } else { ink().well },
+        if lit { 0.14 } else { 1.0 },
+    );
     frame(cv, r, if lit { ink().gold } else { ink().hairline });
     let tx = r.0 + (r.2 - Canvas::text_width(label)) / 2;
     let ty = r.1 + (r.3 - GLYPH_H) / 2;
@@ -599,15 +704,32 @@ fn draw_foot(cv: &mut Canvas, l: &Layout, s: &Scene, dirty: bool) {
     let (px, py, pw, ph) = l.panel;
     let top = py + ph - FOOT_H;
     cv.hline(px + PAD, top, pw - 2 * PAD, ink().hairline, 1.0);
-    button(cv, l.revert, s.lang.s(Key::net_undo_caps), false, s.focus == Focus::Revert);
-    button(cv, l.apply, s.lang.s(Key::net_apply_caps), dirty, s.focus == Focus::Apply);
+    button(
+        cv,
+        l.revert,
+        s.lang.s(Key::net_undo_caps),
+        false,
+        s.focus == Focus::Revert,
+    );
+    button(
+        cv,
+        l.apply,
+        s.lang.s(Key::net_apply_caps),
+        dirty,
+        s.focus == Focus::Apply,
+    );
     let col = match s.tone {
         Tone::Plain => ink().muted,
         Tone::Good => ink().cyan,
         Tone::Bad => ink().warn,
     };
     let room = l.revert.0 - px - 2 * PAD;
-    cv.text(&fit(s.status, room), px + PAD, top + (FOOT_H - GLYPH_H) / 2, col);
+    cv.text(
+        &fit(s.status, room),
+        px + PAD,
+        top + (FOOT_H - GLYPH_H) / 2,
+        col,
+    );
 }
 
 // ── the live state ───────────────────────────────────────────────────────────
@@ -634,7 +756,11 @@ fn read_dns() -> Vec<String> {
     std::fs::read_to_string("/etc/resolv.conf")
         .unwrap_or_default()
         .lines()
-        .filter_map(|l| l.trim().strip_prefix("nameserver").map(|v| v.trim().to_string()))
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("nameserver")
+                .map(|v| v.trim().to_string())
+        })
         .filter(|v| !v.is_empty())
         .collect()
 }
@@ -670,7 +796,10 @@ struct Editor {
 
 impl Editor {
     fn new(saved: Vec<Iface>, live: Vec<Live>, dns_now: Vec<String>) -> Self {
-        let edit = live.iter().map(|l| netconf::settings_for(&saved, &l.name)).collect();
+        let edit = live
+            .iter()
+            .map(|l| netconf::settings_for(&saved, &l.name))
+            .collect();
         let lang = Lang::current();
         Editor {
             saved,
@@ -686,7 +815,10 @@ impl Editor {
     }
 
     fn dirty(&self) -> Vec<bool> {
-        self.edit.iter().map(|i| *i != netconf::settings_for(&self.saved, &i.name)).collect()
+        self.edit
+            .iter()
+            .map(|i| *i != netconf::settings_for(&self.saved, &i.name))
+            .collect()
     }
 
     fn scene(&self) -> Scene<'_> {
@@ -754,13 +886,19 @@ impl Editor {
     }
 
     fn type_char(&mut self, c: char) {
-        let Some(which) = self.focus.field() else { return };
+        let Some(which) = self.focus.field() else {
+            return;
+        };
         let f = self.focus;
         let Some(i) = self.cur() else { return };
         if !f.enabled(i) {
             return;
         }
-        let max = if which == Field::Dns { MAX_DNS } else { MAX_TYPED };
+        let max = if which == Field::Dns {
+            MAX_DNS
+        } else {
+            MAX_TYPED
+        };
         let t = text_mut(i, which);
         if t.chars().count() < max {
             t.push(c);
@@ -768,7 +906,9 @@ impl Editor {
     }
 
     fn backspace(&mut self) {
-        let Some(which) = self.focus.field() else { return };
+        let Some(which) = self.focus.field() else {
+            return;
+        };
         if let Some(i) = self.cur() {
             text_mut(i, which).pop();
         }
@@ -849,7 +989,11 @@ impl Editor {
             KEY_ESC_WL => return false,
             KEY_TAB_WL => self.focus = step(self.focus, &i, shift),
             KEY_UP_WL | KEY_DOWN_WL if self.focus == Focus::List => {
-                let k = if code == KEY_UP_WL { self.sel.saturating_sub(1) } else { self.sel + 1 };
+                let k = if code == KEY_UP_WL {
+                    self.sel.saturating_sub(1)
+                } else {
+                    self.sel + 1
+                };
                 self.select(k);
             }
             KEY_UP_WL => self.focus = step(self.focus, &i, true),
@@ -858,7 +1002,11 @@ impl Editor {
                 self.cycle_mode(self.focus, if code == KEY_LEFT_WL { -1 } else { 1 });
             }
             KEY_LEFT_WL | KEY_RIGHT_WL if matches!(self.focus, Focus::Revert | Focus::Apply) => {
-                self.focus = if self.focus == Focus::Apply { Focus::Revert } else { Focus::Apply };
+                self.focus = if self.focus == Focus::Apply {
+                    Focus::Revert
+                } else {
+                    Focus::Apply
+                };
             }
             KEY_ENTER_WL | KEY_KPENTER_WL => match self.focus {
                 Focus::List => self.focus = Focus::Mode4,
@@ -906,7 +1054,13 @@ impl Editor {
             }
         }
         let i = i.clone();
-        for f in [Focus::Addr4, Focus::Gw4, Focus::Addr6, Focus::Gw6, Focus::Dns] {
+        for f in [
+            Focus::Addr4,
+            Focus::Gw4,
+            Focus::Addr6,
+            Focus::Gw6,
+            Focus::Dns,
+        ] {
             if f.field().is_some_and(|w| hit(field_rect(&l, w), x, y)) && f.enabled(&i) {
                 self.focus = f;
                 return true;
@@ -931,7 +1085,10 @@ impl Editor {
             let p = netconf::check(i).into_iter().find(|p| p.field == f)?;
             Some(format!("{}: {}", i.name, self.lang.s(p.why)))
         });
-        let mut s = Scene { dirty: &dirty, ..self.scene() };
+        let mut s = Scene {
+            dirty: &dirty,
+            ..self.scene()
+        };
         if let Some(w) = &live_why {
             s.status = w;
             s.tone = Tone::Bad;
@@ -1064,7 +1221,9 @@ fn spawn_client(prog: &str, dev: &str, script_name: &str) -> Option<std::process
             Ok(())
         });
     }
-    c.spawn().map_err(|e| eprintln!("lunarnet: {prog} -i {dev}: {e}")).ok()
+    c.spawn()
+        .map_err(|e| eprintln!("lunarnet: {prog} -i {dev}: {e}"))
+        .ok()
 }
 
 struct Client {
@@ -1112,16 +1271,37 @@ fn bring_up(added6: &mut Vec<(String, String)>) -> (Vec<Client>, (Vec<String>, b
             }
         }
         if p.dhcp4 {
-            clients.push(Client { prog: "udhcpc", dev: n.clone(), script: "default.script", child: None, tried: false, since: Instant::now() });
+            clients.push(Client {
+                prog: "udhcpc",
+                dev: n.clone(),
+                script: "default.script",
+                child: None,
+                tried: false,
+                since: Instant::now(),
+            });
         }
         if p.dhcp6 {
-            clients.push(Client { prog: "udhcpc6", dev: n.clone(), script: "default6.script", child: None, tried: false, since: Instant::now() });
+            clients.push(Client {
+                prog: "udhcpc6",
+                dev: n.clone(),
+                script: "default6.script",
+                child: None,
+                tried: false,
+                since: Instant::now(),
+            });
         }
         dns.extend(p.dns);
     }
     let applied = Applied { conf, dns };
-    settle_stacks(&applied, &netconf::stacks(Path::new(SYS_NET), Path::new(netconf::SERVERS)));
-    eprintln!("lunarnet: {} interfaz(es), {} cliente(s) DHCP", names.len(), clients.len());
+    settle_stacks(
+        &applied,
+        &netconf::stacks(Path::new(SYS_NET), Path::new(netconf::SERVERS)),
+    );
+    eprintln!(
+        "lunarnet: {} interfaz(es), {} cliente(s) DHCP",
+        names.len(),
+        clients.len()
+    );
     (clients, seen, applied)
 }
 
@@ -1187,7 +1367,15 @@ fn govern_stack(card: &netconf::StackCard, wish: &netconf::StackWish) {
         Some(word) => {
             let tmp = dir.join(format!(".{}.lunarnet", card.mac));
             std::fs::create_dir_all(dir)
-                .and_then(|()| std::fs::write(&tmp, format!("# written by lunarnet from /etc/eclipse/network ({})\n{word}\n", card.name)))
+                .and_then(|()| {
+                    std::fs::write(
+                        &tmp,
+                        format!(
+                            "# written by lunarnet from /etc/eclipse/network ({})\n{word}\n",
+                            card.name
+                        ),
+                    )
+                })
                 .and_then(|()| std::fs::rename(&tmp, &file))
         }
         None => match std::fs::remove_file(&file) {
@@ -1208,10 +1396,16 @@ fn govern_stack(card: &netconf::StackCard, wish: &netconf::StackWish) {
     let what = change.as_deref().unwrap_or("lo que diga el arranque");
     match stack {
         Some(pid) => {
-            eprintln!("lunarnet: {}: la pila en proceso pasa a {what}; se reinicia", card.name);
+            eprintln!(
+                "lunarnet: {}: la pila en proceso pasa a {what}; se reinicia",
+                card.name
+            );
             unsafe { libc::kill(pid, libc::SIGTERM) };
         }
-        None => eprintln!("lunarnet: {}: la pila en proceso tendrá {what} cuando arranque", card.name),
+        None => eprintln!(
+            "lunarnet: {}: la pila en proceso tendrá {what} cuando arranque",
+            card.name
+        ),
     }
 }
 
@@ -1451,12 +1645,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         _: &Connection,
         qh: &QueueHandle<State>,
     ) {
-        if let wl_registry::Event::Global { name, interface, version } = ev {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+        {
             match interface.as_str() {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
-                "zwlr_layer_shell_v1" => st.layer_shell = Some(reg.bind(name, version.min(4), qh, ())),
-                "wl_seat" if st.seat.is_none() => st.seat = Some(reg.bind(name, version.min(5), qh, ())),
+                "zwlr_layer_shell_v1" => {
+                    st.layer_shell = Some(reg.bind(name, version.min(4), qh, ()))
+                }
+                "wl_seat" if st.seat.is_none() => {
+                    st.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
                 _ => {}
             }
         }
@@ -1473,7 +1676,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
         qh: &QueueHandle<State>,
     ) {
         match ev {
-            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
                 l.ack_configure(serial);
                 st.configure(qh, width, height);
             }
@@ -1492,7 +1699,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         _: &Connection,
         qh: &QueueHandle<State>,
     ) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = ev {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = ev
+        {
             if caps.contains(wl_seat::Capability::Keyboard) && st.keyboard.is_none() {
                 st.keyboard = Some(seat.get_keyboard(qh, ()));
             }
@@ -1514,8 +1724,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         match ev {
             // Shift is the first modifier of every xkb keymap labwc hands out.
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => st.shift = mods_depressed & 1 != 0,
-            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                st.shift = mods_depressed & 1 != 0
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
                 if !st.ed.key(key, st.shift) {
                     st.done = true;
                 }
@@ -1536,9 +1752,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         _: &QueueHandle<State>,
     ) {
         match ev {
-            wl_pointer::Event::Enter { surface_x, surface_y, .. }
-            | wl_pointer::Event::Motion { surface_x, surface_y, .. } => st.ptr = (surface_x, surface_y),
-            wl_pointer::Event::Button { state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => st.ptr = (surface_x, surface_y),
+            wl_pointer::Event::Button {
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
                 let (x, y) = (st.ptr.0 as i32, st.ptr.1 as i32);
                 if !st.ed.click(st.w as i32, st.h as i32, x, y) {
                     st.done = true;
@@ -1566,7 +1793,10 @@ fn sample() -> Editor {
             mac: "52:54:00:12:34:56".into(),
             state: "up".into(),
             v4: vec!["10.0.2.15/24".into()],
-            v6: vec!["fec0::5054:ff:fe12:3456/64".into(), "fe80::5054:ff:fe12:3456/64".into()],
+            v6: vec![
+                "fec0::5054:ff:fe12:3456/64".into(),
+                "fe80::5054:ff:fe12:3456/64".into(),
+            ],
             gateway4: Some("10.0.2.2".into()),
             gateway6: Some("fe80::2".into()),
         },
@@ -1624,7 +1854,10 @@ fn toggle_or_lock() -> Option<std::fs::File> {
         .ok()?;
     // SAFETY: flock on a descriptor this process owns.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        if let Some(pid) = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+        if let Some(pid) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
             // Only a process that is this program: the lock can be held by
             // one that has not written its pid yet, and the number in the
             // file is then whoever had the lock before, which by now may be
@@ -1666,7 +1899,11 @@ fn main() {
         map: std::ptr::null_mut(),
         len: 0,
         buffer: None,
-        ed: Editor::new(netconf::load(Path::new(netconf::CONF)), read_live(), read_dns()),
+        ed: Editor::new(
+            netconf::load(Path::new(netconf::CONF)),
+            read_live(),
+            read_dns(),
+        ),
         shift: false,
         ptr: (0.0, 0.0),
         done: false,
@@ -1689,7 +1926,14 @@ fn main() {
         std::process::exit(1);
     };
     let surface = comp.create_surface(&qh, ());
-    let layer = ls.get_layer_surface(&surface, None, zwlr_layer_shell_v1::Layer::Overlay, "network".into(), &qh, ());
+    let layer = ls.get_layer_surface(
+        &surface,
+        None,
+        zwlr_layer_shell_v1::Layer::Overlay,
+        "network".into(),
+        &qh,
+        (),
+    );
     layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
     layer.set_size(0, 0);
     layer.set_exclusive_zone(-1);
@@ -1704,7 +1948,11 @@ fn main() {
     while !st.done {
         let _ = conn.flush();
         if let Some(guard) = queue.prepare_read() {
-            let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             let n = unsafe { libc::poll(&mut pfd, 1, 2000) };
             if n > 0 && pfd.revents & libc::POLLIN != 0 {
                 let _ = guard.read();
@@ -1739,8 +1987,16 @@ mod tests {
 
     fn ed() -> Editor {
         let live = vec![
-            Live { name: "eth0".into(), state: "up".into(), ..Live::default() },
-            Live { name: "eth1".into(), state: "down".into(), ..Live::default() },
+            Live {
+                name: "eth0".into(),
+                state: "up".into(),
+                ..Live::default()
+            },
+            Live {
+                name: "eth1".into(),
+                state: "down".into(),
+                ..Live::default()
+            },
         ];
         Editor::new(Vec::new(), live, Vec::new())
     }
@@ -1753,7 +2009,12 @@ mod tests {
 
     #[test]
     fn the_panel_and_its_fields_fit_every_output() {
-        for (w, h, n) in [(1920, 1080, 2), (1280, 720, 1), (1024, 768, 6), (800, 600, 0)] {
+        for (w, h, n) in [
+            (1920, 1080, 2),
+            (1280, 720, 1),
+            (1024, 768, 6),
+            (800, 600, 0),
+        ] {
             let l = layout(w, h, n);
             let (px, py, pw, ph) = l.panel;
             assert!(px >= 0 && py >= 0 && px + pw <= w, "{w}x{h}");
@@ -1797,7 +2058,15 @@ mod tests {
         let mut e = ed();
         e.edit[0].v4 = V4::Static;
         e.focus = Focus::Addr4;
-        for (k, sh) in [(2, false), (10, false), (3, false), (52, false), (2, false), (7, false), (9, false)] {
+        for (k, sh) in [
+            (2, false),
+            (10, false),
+            (3, false),
+            (52, false),
+            (2, false),
+            (7, false),
+            (9, false),
+        ] {
             e.key(k, sh);
         }
         e.key(52, false);
@@ -1851,10 +2120,13 @@ mod tests {
     #[test]
     fn applying_starts_a_service_only_when_there_is_none_to_signal() {
         let mut started = false;
-        assert!(apply_with(|| true, || {
-            started = true;
-            true
-        }));
+        assert!(apply_with(
+            || true,
+            || {
+                started = true;
+                true
+            }
+        ));
         assert!(!started, "a second service beside the one already running");
 
         // No service: one is started, and that is what makes the window
@@ -1919,7 +2191,10 @@ mod tests {
             (e.status.as_str(), e.tone),
             (e.lang.s(Key::net_saved_applied), Tone::Good)
         );
-        e.apply(|_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)), || true);
+        e.apply(
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            || true,
+        );
         assert_eq!(e.tone, Tone::Bad);
         // Deshacer goes back to the file.
         e.edit[1].v4 = V4::Off;
@@ -1956,12 +2231,23 @@ mod tests {
         e.select(1);
         e.edit[1].v4 = V4::Off;
         let live = vec![
-            Live { name: "eth1".into(), state: "up".into(), ..Live::default() },
-            Live { name: "wlan0".into(), ..Live::default() },
+            Live {
+                name: "eth1".into(),
+                state: "up".into(),
+                ..Live::default()
+            },
+            Live {
+                name: "wlan0".into(),
+                ..Live::default()
+            },
         ];
         assert!(e.refresh(live, vec!["10.0.0.1".into()]));
         assert_eq!(e.edit.len(), 2);
-        assert_eq!((e.sel, e.edit[0].v4), (0, V4::Off), "eth1 is still selected and edited");
+        assert_eq!(
+            (e.sel, e.edit[0].v4),
+            (0, V4::Off),
+            "eth1 is still selected and edited"
+        );
         assert_eq!(e.edit[1].v4, V4::Dhcp);
     }
 

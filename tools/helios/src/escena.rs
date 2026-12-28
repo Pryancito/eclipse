@@ -333,6 +333,16 @@ impl Tipo {
     }
 }
 
+/// The number in a `suma`'s `valor`, or `None` if it is not one.
+///
+/// A plain decimal, nothing else: a step is `1`, `-1` or `0.5`, and anything
+/// that needs working out is what `calcula` is for. A comma is read as a
+/// decimal point, because that is how the step gets written in Spanish.
+pub fn paso_de(valor: &str) -> Option<f64> {
+    let v: f64 = valor.trim().replace(',', ".").parse().ok()?;
+    v.is_finite().then_some(v)
+}
+
 /// What pressing an element does.
 ///
 /// A CLOSED list, like the shapes: the model names one of these and Helios
@@ -353,14 +363,28 @@ pub enum Accion {
     Retrocede,
     /// Read the field as arithmetic and replace it with the result.
     Calcula,
+    /// Read the field as a number, add `valor` to it, and leave the sum there.
+    ///
+    /// A counter is the smallest thing a window can remember, and it was out
+    /// of reach: `escribe` only ever appends, so «+1» on a tally of 9 made
+    /// «91». `valor` carries the step, and it may be negative.
+    Suma,
+    /// Turn `valor` on the field on and off.
+    ///
+    /// What a tick box is: the field holds `valor` or it holds nothing, and
+    /// pressing changes which. One line per task and a key beside it is a
+    /// list that can be worked, which `escribe` could only ever fill in.
+    Alterna,
 }
 
 impl Accion {
-    pub const ALL: [Accion; 4] = [
+    pub const ALL: [Accion; 6] = [
         Accion::Escribe,
         Accion::Borra,
         Accion::Retrocede,
         Accion::Calcula,
+        Accion::Suma,
+        Accion::Alterna,
     ];
 
     pub fn nombre(self) -> &'static str {
@@ -369,6 +393,8 @@ impl Accion {
             Accion::Borra => "borra",
             Accion::Retrocede => "retrocede",
             Accion::Calcula => "calcula",
+            Accion::Suma => "suma",
+            Accion::Alterna => "alterna",
         }
     }
 
@@ -383,6 +409,13 @@ impl Accion {
             Accion::Borra => "puts «destino» back to what it started as",
             Accion::Retrocede => "takes one character off the end of «destino»",
             Accion::Calcula => "works out the sum in «destino» and leaves the result there",
+            Accion::Suma => {
+                "adds the number in «valor» to the number in «destino» («valor» may be \
+                 negative, like «-1»), which is how a counter counts"
+            }
+            Accion::Alterna => {
+                "turns «valor» on «destino» on and off, which is how a tick box ticks"
+            }
         }
     }
 }
@@ -1083,6 +1116,18 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
         }
         if a == Accion::Escribe && el.valor.is_empty() {
             return Err("«escribe» with no «valor» would add nothing".into());
+        }
+        if a == Accion::Alterna && el.valor.is_empty() {
+            return Err("«alterna» with no «valor» would turn nothing on".into());
+        }
+        // A step that is not a number is a key that could never do anything:
+        // it is worth refusing here, where the reason can be said, rather
+        // than leaving a counter that quietly ignores every press.
+        if a == Accion::Suma && paso_de(&el.valor).is_none() {
+            return Err(format!(
+                "«suma» needs a number in «valor», and «{}» is not one",
+                el.valor
+            ));
         }
         // A press is aimed at where the shape is DRAWN, and nothing follows a
         // shape that is moving: see `estado::caja`.

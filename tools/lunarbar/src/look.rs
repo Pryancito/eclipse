@@ -137,7 +137,16 @@ mod tests {
         assert_eq!(Look::from_name("\tEclipse "), Some(Look::Eclipse));
         // And nothing else is a look.
         for name in [
-            "", "  ", "plasma", "gnome", "kde11", "win", "look=kde", "#kde", "tecnologico", "abyss",
+            "",
+            "  ",
+            "plasma",
+            "gnome",
+            "kde11",
+            "win",
+            "look=kde",
+            "#kde",
+            "tecnologico",
+            "abyss",
         ] {
             assert_eq!(Look::from_name(name), None, "{name:?}");
         }

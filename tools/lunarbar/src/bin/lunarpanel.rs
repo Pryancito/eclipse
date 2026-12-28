@@ -682,8 +682,8 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, p: &Panel) {
             ty,
             if on { ink().text } else { ink().muted },
         );
-        let held = p.cat.del_grupo(g).iter().any(|&i| p.pendiente[i].is_some())
-            || p.tabla_pendiente(g);
+        let held =
+            p.cat.del_grupo(g).iter().any(|&i| p.pendiente[i].is_some()) || p.tabla_pendiente(g);
         let count = format!("{:02}", p.cuenta_grupo(g));
         let cw = Canvas::text_width(&count);
         let col = if held {
@@ -871,7 +871,13 @@ impl State {
     /// devices page too, and a hold that is now the value dropped.
     fn montado(&mut self, r: Result<(), String>) {
         let p = &mut self.panel;
-        if p.status.starts_with(p.lang.s(Key::panel_mounting).split("{}").next().unwrap_or("")) {
+        if p.status.starts_with(
+            p.lang
+                .s(Key::panel_mounting)
+                .split("{}")
+                .next()
+                .unwrap_or(""),
+        ) {
             p.status.clear();
         }
         match r {
@@ -986,7 +992,11 @@ impl State {
     fn activate(&mut self) {
         let Some(i) = self.focused() else { return };
         match self.panel.cat.claves[i].tipo {
-            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad => self.open(i),
+            Tipo::Abrir
+            | Tipo::Dispositivos
+            | Tipo::Servicios
+            | Tipo::Aperturas
+            | Tipo::Identidad => self.open(i),
             Tipo::SiNo => self.step(1),
             _ => self.apply(),
         }
@@ -1477,7 +1487,9 @@ fn main() {
         }
         Some("--eshell") => std::process::exit(lunarbar::eshell::sesion::cliente(&args[1..])),
         // eshell --wayland, on the screen's side: run by the server.
-        Some("--eshell-pantalla") => std::process::exit(lunarbar::eshell::pantalla::captura::corre()),
+        Some("--eshell-pantalla") => {
+            std::process::exit(lunarbar::eshell::pantalla::captura::corre())
+        }
         Some("--dump") => dump(
             &args
                 .get(1)

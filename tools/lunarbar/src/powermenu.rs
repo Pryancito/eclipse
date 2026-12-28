@@ -162,7 +162,11 @@ impl State {
     /// A press on session-menu row `a`: arm it when it ends something and is
     /// not armed yet, otherwise carry it out.
     pub(crate) fn power_act(&mut self, qh: &QueueHandle<State>, a: Action) {
-        if let Some(Popup { kind: PopupKind::PowerMenu { sel, armed }, .. }) = self.popup.as_mut() {
+        if let Some(Popup {
+            kind: PopupKind::PowerMenu { sel, armed },
+            ..
+        }) = self.popup.as_mut()
+        {
             if needs_confirm(a) && *armed != Some(a) {
                 *armed = Some(a);
                 if let Some(i) = ROWS.iter().position(|&r| r == a) {
@@ -190,7 +194,11 @@ mod tests {
     #[test]
     fn only_locking_goes_at_once() {
         assert!(!needs_confirm(Action::PowerLock));
-        for a in [Action::PowerLogout, Action::PowerReboot, Action::PowerShutdown] {
+        for a in [
+            Action::PowerLogout,
+            Action::PowerReboot,
+            Action::PowerShutdown,
+        ] {
             assert!(needs_confirm(a));
         }
     }

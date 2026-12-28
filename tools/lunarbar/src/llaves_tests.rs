@@ -18,7 +18,10 @@ fn the_encryption_key_is_ml_kem_1024_of_the_seed() {
     assert_eq!(p.len(), KEM_PUBLICA);
     assert_eq!(p[..4], [0x3b, 0x6c, 0xb4, 0xf3]);
     assert_eq!(p[KEM_PUBLICA - 4..], [0x08, 0x4d, 0x30, 0x69]);
-    assert_eq!(Huella::de_publica(&p).0[..8], [0x83, 0x08, 0x44, 0x0a, 0x69, 0x8d, 0x91, 0xac]);
+    assert_eq!(
+        Huella::de_publica(&p).0[..8],
+        [0x83, 0x08, 0x44, 0x0a, 0x69, 0x8d, 0x91, 0xac]
+    );
 }
 
 #[test]
@@ -97,21 +100,39 @@ fn the_folder_is_prepared_renewed_and_the_root_put_away() {
 
     // A key whose seed is not the one vouched for is not taken.
     let semilla = std::fs::read(dir.join(Uso::Firma.fichero())).unwrap();
-    identidad::escribe_privado(&dir.join(Uso::Firma.fichero()), &format!("semilla = {}\n", base32(&[8; 32]))).unwrap();
+    identidad::escribe_privado(
+        &dir.join(Uso::Firma.fichero()),
+        &format!("semilla = {}\n", base32(&[8; 32])),
+    )
+    .unwrap();
     assert_eq!(carga(&dir).unwrap().unwrap().firma, None);
     std::fs::write(dir.join(Uso::Firma.fichero()), semilla).unwrap();
-    assert_eq!(para_firmar(&dir).unwrap().unwrap().1, *ll.firma.as_ref().unwrap());
+    assert_eq!(
+        para_firmar(&dir).unwrap().unwrap().1,
+        *ll.firma.as_ref().unwrap()
+    );
 
     // Put away, the same identity and keys, but no renewing.
-    let copia = identidad::copia(&identidad::semilla(&dir.join(identidad::RAIZ)).unwrap().unwrap());
+    let copia = identidad::copia(
+        &identidad::semilla(&dir.join(identidad::RAIZ))
+            .unwrap()
+            .unwrap(),
+    );
     aparta(&dir).unwrap();
     assert!(!dir.join(identidad::RAIZ).exists());
     let fuera = carga(&dir).unwrap().unwrap();
-    assert_eq!((fuera.raiz.clone(), fuera.firma.clone()), (ll.raiz.clone(), ll.firma.clone()));
+    assert_eq!(
+        (fuera.raiz.clone(), fuera.firma.clone()),
+        (ll.raiz.clone(), ll.firma.clone())
+    );
     assert!(!fuera.raiz_aqui);
     assert!(renueva(&dir, Uso::Firma, HOY).is_err());
     assert!(aparta(&dir).is_err(), "already away");
-    assert_eq!(prepara(&dir, HOY + 2 * VIDA).unwrap(), fuera, "nothing made without the root");
+    assert_eq!(
+        prepara(&dir, HOY + 2 * VIDA).unwrap(),
+        fuera,
+        "nothing made without the root"
+    );
     // Typed back, it renews again.
     identidad::importa(&dir.join(identidad::RAIZ), &copia).unwrap();
     assert!(carga(&dir).unwrap().unwrap().raiz_aqui);
@@ -167,10 +188,19 @@ fn a_key_dated_in_the_future_is_made_again() {
 #[test]
 fn dates_off_the_wire_do_not_overflow() {
     let s = [3u8; 32];
-    let mut a = Aval::firmado(&s, Uso::Firma, 1, HOY, Identidad::de_semilla(&s).publica.to_vec());
+    let mut a = Aval::firmado(
+        &s,
+        Uso::Firma,
+        1,
+        HOY,
+        Identidad::de_semilla(&s).publica.to_vec(),
+    );
     a.hasta = u64::MAX;
     assert!(a.vigente(HOY));
-    assert!(!a.de_raiz(&Identidad::de_semilla(&s)), "longer than VIDA, and not what was signed");
+    assert!(
+        !a.de_raiz(&Identidad::de_semilla(&s)),
+        "longer than VIDA, and not what was signed"
+    );
     a.desde = u64::MAX;
     assert!(!a.vigente(HOY));
 }

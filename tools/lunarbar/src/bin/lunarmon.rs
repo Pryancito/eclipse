@@ -34,6 +34,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use lunarbar::draw::{Canvas, Rgb, GLYPH_H, GLYPH_W};
+use lunarbar::eshell::sesion::{self, Suceso};
 use lunarbar::fill_guard;
 use lunarbar::glass::{self, ink};
 use lunarbar::i18n::{Key, Lang};
@@ -43,7 +44,6 @@ use lunarbar::keys::{
 };
 use lunarbar::proc::{self as lproc, map_shm_pool};
 use lunarbar::servers::{self, Gives, Said, Server};
-use lunarbar::eshell::sesion::{self, Suceso};
 use lunarbar::sysinfo;
 use lunarbar::sysmon::{self, Mem, ProcStat, Svc, Verb};
 use wayland_client::{
@@ -60,7 +60,6 @@ use wayland_protocols::xdg::decoration::zv1::client::{
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
 // ── look ─────────────────────────────────────────────────────────────────────
-
 
 const DEFAULT_W: u32 = 1180;
 const DEFAULT_H: u32 = 760;
@@ -83,7 +82,15 @@ const MAX_FILTER: usize = 32;
 
 /// What the desktop stands on: ending it asks twice.
 const CRITICAL: &[&str] = &[
-    "labwc", "lunarbar", "seatd", "dbus-daemon", "dbus", "dbus-system", "eclipse-init", "Xorg", "xorg",
+    "labwc",
+    "lunarbar",
+    "seatd",
+    "dbus-daemon",
+    "dbus",
+    "dbus-system",
+    "eclipse-init",
+    "Xorg",
+    "xorg",
 ];
 
 // ── what is shown ────────────────────────────────────────────────────────────
@@ -257,9 +264,17 @@ impl Mon {
         };
         let sort = |v: &mut Vec<usize>| match self.sort {
             Sort::Pid => v.sort_by_key(key),
-            Sort::Name => v.sort_by(|a, b| self.rows[*a].name.to_lowercase().cmp(&self.rows[*b].name.to_lowercase())),
+            Sort::Name => v.sort_by(|a, b| {
+                self.rows[*a]
+                    .name
+                    .to_lowercase()
+                    .cmp(&self.rows[*b].name.to_lowercase())
+            }),
             Sort::Cpu => v.sort_by(|a, b| {
-                self.rows[*b].cpu.total_cmp(&self.rows[*a].cpu).then(self.rows[*b].ticks.cmp(&self.rows[*a].ticks))
+                self.rows[*b]
+                    .cpu
+                    .total_cmp(&self.rows[*a].cpu)
+                    .then(self.rows[*b].ticks.cmp(&self.rows[*a].ticks))
             }),
             Sort::Mem => v.sort_by(|a, b| self.rows[*b].mem_kib.cmp(&self.rows[*a].mem_kib)),
         };
@@ -267,7 +282,9 @@ impl Mon {
         sort(&mut sys);
         let mut out = Vec::new();
         if !apps.is_empty() {
-            out.push(Item::Section(self.lang.s(Key::mon_applications_with_a_window)));
+            out.push(Item::Section(
+                self.lang.s(Key::mon_applications_with_a_window),
+            ));
             out.extend(apps.into_iter().map(Item::Proc));
         }
         if !sys.is_empty() {
@@ -310,13 +327,16 @@ impl Mon {
             }
             Tab::Svcs => {
                 if !self.svcs.is_empty() {
-                    self.sel_svc = (self.sel_svc as i32 + delta).clamp(0, self.svcs.len() as i32 - 1) as usize;
+                    self.sel_svc =
+                        (self.sel_svc as i32 + delta).clamp(0, self.svcs.len() as i32 - 1) as usize;
                     self.reload_log();
                 }
             }
             Tab::Servers => {
                 if !self.servers.is_empty() {
-                    self.sel_srv = (self.sel_srv as i32 + delta).clamp(0, self.servers.len() as i32 - 1) as usize;
+                    self.sel_srv = (self.sel_srv as i32 + delta)
+                        .clamp(0, self.servers.len() as i32 - 1)
+                        as usize;
                     self.reload_log();
                 }
             }
@@ -339,7 +359,10 @@ impl Mon {
     /// Scroll so the selected process is on screen.
     fn keep_visible(&mut self, n: usize) {
         let items = self.items();
-        let Some(pos) = items.iter().position(|it| matches!(it, Item::Proc(i) if Some(self.rows[*i].pid) == self.sel_pid)) else {
+        let Some(pos) = items
+            .iter()
+            .position(|it| matches!(it, Item::Proc(i) if Some(self.rows[*i].pid) == self.sel_pid))
+        else {
             return;
         };
         if pos < self.top {
@@ -364,7 +387,12 @@ impl Mon {
 
     /// Ask for `what`; a critical target needs it asked twice within four
     /// seconds. `act` does it, passed in so the tests do nothing real.
-    fn confirm_then(&mut self, what: Pending, critical: bool, act: &mut dyn FnMut(&Pending) -> std::io::Result<()>) {
+    fn confirm_then(
+        &mut self,
+        what: Pending,
+        critical: bool,
+        act: &mut dyn FnMut(&Pending) -> std::io::Result<()>,
+    ) {
         let fresh = self
             .pending
             .as_ref()
@@ -389,7 +417,11 @@ impl Mon {
         }
     }
 
-    fn signal_selected(&mut self, kill: bool, act: &mut dyn FnMut(&Pending) -> std::io::Result<()>) {
+    fn signal_selected(
+        &mut self,
+        kill: bool,
+        act: &mut dyn FnMut(&Pending) -> std::io::Result<()>,
+    ) {
         let Some(r) = self.selected_row().cloned() else {
             self.status = self.lang.s(Key::mon_pick_a_process_from_the_list).into();
             self.bad = true;
@@ -405,7 +437,9 @@ impl Mon {
     }
 
     fn service_verb(&mut self, verb: Verb, act: &mut dyn FnMut(&Pending) -> std::io::Result<()>) {
-        let Some(s) = self.chosen_svc().cloned() else { return };
+        let Some(s) = self.chosen_svc().cloned() else {
+            return;
+        };
         if s.kind != "respawn" {
             self.status = format!("{} {}", s.name, self.lang.s(Key::mon_runs_once_at_boot));
             self.bad = true;
@@ -434,9 +468,16 @@ impl Mon {
         windows: &[(String, String)],
         services: &str,
     ) {
-        let dt = prev.at.map(|t| now.saturating_duration_since(t).as_secs_f64()).unwrap_or(0.0);
+        let dt = prev
+            .at
+            .map(|t| now.saturating_duration_since(t).as_secs_f64())
+            .unwrap_or(0.0);
         let cpus = sysmon::parse_cpus(stat);
-        self.m.cores = if prev.cpus.len() == cpus.len() { sysmon::core_load(&prev.cpus, &cpus) } else { vec![0.0; cpus.len()] };
+        self.m.cores = if prev.cpus.len() == cpus.len() {
+            sysmon::core_load(&prev.cpus, &cpus)
+        } else {
+            vec![0.0; cpus.len()]
+        };
         let ncpu = cpus.len().max(1);
         prev.cpus = cpus;
         self.m.mem = sysmon::parse_meminfo(meminfo);
@@ -462,14 +503,25 @@ impl Mon {
         self.rows = procs
             .into_iter()
             .map(|(p, cmd)| {
-                let d = prev.ticks.get(&p.pid).map(|t| p.ticks.saturating_sub(*t)).unwrap_or(0);
+                let d = prev
+                    .ticks
+                    .get(&p.pid)
+                    .map(|t| p.ticks.saturating_sub(*t))
+                    .unwrap_or(0);
                 ticks.insert(p.pid, p.ticks);
-                let window = windows.iter().find(|(a, _)| sysmon::app_matches(a, &p.comm)).map(|(_, t)| t.clone());
+                let window = windows
+                    .iter()
+                    .find(|(a, _)| sysmon::app_matches(a, &p.comm))
+                    .map(|(_, t)| t.clone());
                 Row {
                     pid: p.pid,
                     name: p.comm,
                     cmd,
-                    cpu: if dt > 0.0 { sysmon::cpu_share(d, dt, ncpu) } else { 0.0 },
+                    cpu: if dt > 0.0 {
+                        sysmon::cpu_share(d, dt, ncpu)
+                    } else {
+                        0.0
+                    },
                     mem_kib: p.rss * sysmon::PAGE_KIB,
                     threads: p.threads,
                     state: p.state,
@@ -480,7 +532,10 @@ impl Mon {
             .collect();
         prev.ticks = ticks;
         prev.at = Some(now);
-        if self.sel_pid.is_some_and(|p| !self.rows.iter().any(|r| r.pid == p)) {
+        if self
+            .sel_pid
+            .is_some_and(|p| !self.rows.iter().any(|r| r.pid == p))
+        {
             self.sel_pid = None;
         }
 
@@ -498,9 +553,15 @@ impl Mon {
     fn fold_servers(&mut self, said: &[Said], kernel: &servers::Kernel) {
         let name = self.servers.get(self.sel_srv).map(|s| s.service.clone());
         let rows = &self.rows;
-        self.servers = servers::servers(&self.svcs, said, kernel, &|pid| rows.iter().any(|r| r.pid == pid));
+        self.servers = servers::servers(&self.svcs, said, kernel, &|pid| {
+            rows.iter().any(|r| r.pid == pid)
+        });
         if let Some(n) = name {
-            self.sel_srv = self.servers.iter().position(|s| s.service == n).unwrap_or(0);
+            self.sel_srv = self
+                .servers
+                .iter()
+                .position(|s| s.service == n)
+                .unwrap_or(0);
         }
         self.sel_srv = self.sel_srv.min(self.servers.len().saturating_sub(1));
     }
@@ -520,7 +581,10 @@ impl Mon {
             &windows,
             &read(sysmon::SERVICES_FILE),
         );
-        self.fold_servers(&servers::read_dir(Path::new(servers::DIR)), &servers::Kernel::read());
+        self.fold_servers(
+            &servers::read_dir(Path::new(servers::DIR)),
+            &servers::Kernel::read(),
+        );
         self.fold_kheap(sysmon::parse_kheap(&read("/proc/kheap")));
         self.read_accesos(Path::new(sesion::REGISTRO), Path::new(sesion::SESIONES));
         self.m.root_pct = sysinfo::disk_root_percent();
@@ -584,7 +648,12 @@ impl Mon {
 
 fn target_name(m: &Mon, p: &Pending) -> String {
     match p {
-        Pending::Signal(pid, _) => m.rows.iter().find(|r| r.pid == *pid).map(|r| r.name.clone()).unwrap_or(pid.to_string()),
+        Pending::Signal(pid, _) => m
+            .rows
+            .iter()
+            .find(|r| r.pid == *pid)
+            .map(|r| r.name.clone())
+            .unwrap_or(pid.to_string()),
         Pending::Service(n, _) => n.clone(),
     }
 }
@@ -595,8 +664,12 @@ fn done_text(m: &Mon, p: &Pending) -> String {
     match p {
         Pending::Signal(pid, false) => format!("{who} ({pid}): {}", l.s(Key::mon_asked_to_end)),
         Pending::Signal(pid, true) => format!("{who} ({pid}): {}", l.s(Key::mon_killed)),
-        Pending::Service(_, Verb::Start) => format!("{who}: {}", l.s(Key::mon_eclipse_init_asked_to_start_it)),
-        Pending::Service(_, Verb::Stop) => format!("{who}: {}", l.s(Key::mon_stopped_until_next_boot)),
+        Pending::Service(_, Verb::Start) => {
+            format!("{who}: {}", l.s(Key::mon_eclipse_init_asked_to_start_it))
+        }
+        Pending::Service(_, Verb::Stop) => {
+            format!("{who}: {}", l.s(Key::mon_stopped_until_next_boot))
+        }
         Pending::Service(_, Verb::Restart) => format!("{who}: {}", l.s(Key::mon_restarting)),
     }
 }
@@ -649,7 +722,13 @@ fn proc_rows(h: i32) -> (i32, usize) {
 /// HILOS, MEMORIA, CPU. The name takes what is left after PID.
 fn columns(w: i32) -> [i32; 5] {
     let r = w - PAD;
-    [r, r - 112, r - 112 - 72, r - 112 - 72 - 80, r - 112 - 72 - 80 - 112]
+    [
+        r,
+        r - 112,
+        r - 112 - 72,
+        r - 112 - 72 - 80,
+        r - 112 - 72 - 80 - 112,
+    ]
 }
 
 const PID_W: i32 = 72;
@@ -657,7 +736,11 @@ const PID_W: i32 = 72;
 fn foot_buttons(w: i32, h: i32) -> [Rect; 3] {
     let y = h - FOOT_H + (FOOT_H - BTN_H) / 2;
     let x3 = w - PAD - BTN_W;
-    [(x3 - 2 * (BTN_W + 8), y, BTN_W, BTN_H), (x3 - BTN_W - 8, y, BTN_W, BTN_H), (x3, y, BTN_W, BTN_H)]
+    [
+        (x3 - 2 * (BTN_W + 8), y, BTN_W, BTN_H),
+        (x3 - BTN_W - 8, y, BTN_W, BTN_H),
+        (x3, y, BTN_W, BTN_H),
+    ]
 }
 
 fn svc_list_w(w: i32) -> i32 {
@@ -693,8 +776,24 @@ fn text_right(cv: &mut Canvas, s: &str, right: i32, y: i32, c: Rgb) {
 }
 
 fn button(cv: &mut Canvas, r: Rect, label: &str, col: Rgb, lit: bool) {
-    glass::cell(cv, r.0, r.1, r.2, r.3, if lit { col } else { ink().well }, if lit { 0.14 } else { 1.0 });
-    frame(cv, r, if lit || col != ink().muted { col } else { ink().hairline });
+    glass::cell(
+        cv,
+        r.0,
+        r.1,
+        r.2,
+        r.3,
+        if lit { col } else { ink().well },
+        if lit { 0.14 } else { 1.0 },
+    );
+    frame(
+        cv,
+        r,
+        if lit || col != ink().muted {
+            col
+        } else {
+            ink().hairline
+        },
+    );
     let tx = r.0 + (r.2 - Canvas::text_width(label)) / 2;
     let ty = r.1 + (r.3 - GLYPH_H) / 2;
     if lit {
@@ -727,7 +826,15 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     ];
     for ((r, label), tab) in tabs(w).iter().zip(labels).zip(Tab::ALL) {
         let on = tab == m.tab;
-        glass::cell(cv, r.0, r.1, r.2, r.3, if on { ink().cyan } else { ink().well }, if on { 0.16 } else { 1.0 });
+        glass::cell(
+            cv,
+            r.0,
+            r.1,
+            r.2,
+            r.3,
+            if on { ink().cyan } else { ink().well },
+            if on { 0.16 } else { 1.0 },
+        );
         frame(cv, *r, if on { ink().cyan } else { ink().hairline });
         let tx = r.0 + (r.2 - Canvas::text_width(label)) / 2;
         let ty = r.1 + (r.3 - GLYPH_H) / 2;
@@ -747,8 +854,17 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
         }
         Tab::Svcs => {
             let run = m.svcs.iter().filter(|s| s.state == "running").count();
-            let bad = m.svcs.iter().filter(|s| sysmon::state_word(&s.state, m.lang).1).count();
-            let mut s = format!("eclipse-init · {} {} · {run} {}", m.svcs.len(), m.lang.s(Key::mon_services_2), m.lang.s(Key::mon_running));
+            let bad = m
+                .svcs
+                .iter()
+                .filter(|s| sysmon::state_word(&s.state, m.lang).1)
+                .count();
+            let mut s = format!(
+                "eclipse-init · {} {} · {run} {}",
+                m.svcs.len(),
+                m.lang.s(Key::mon_services_2),
+                m.lang.s(Key::mon_running)
+            );
             if bad > 0 {
                 s += &format!(" · {bad} {}", m.lang.s(Key::mon_in_trouble));
             }
@@ -773,7 +889,12 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             sysmon::fmt_kib(m.kheap.total, m.lang)
         ),
         Tab::Accesos => {
-            let hoy = |q: &str| m.accesos.iter().filter(|s| s.que == q && m.now_wall.saturating_sub(s.cuando) < 86_400).count();
+            let hoy = |q: &str| {
+                m.accesos
+                    .iter()
+                    .filter(|s| s.que == q && m.now_wall.saturating_sub(s.cuando) < 86_400)
+                    .count()
+            };
             format!(
                 "{} {} · {} {} · {} {}",
                 m.abiertas.len(),
@@ -808,19 +929,44 @@ fn draw_accesos(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     let c_code = c_name + 18 * GLYPH_W;
     let c_ip = c_code + 12 * GLYPH_W;
     let c_rest = c_ip + 18 * GLYPH_W;
-    let ago = |t: u64| l.s(Key::mon_death_ago).replace("{}", &sysmon::fmt_secs(m.now_wall.saturating_sub(t)));
+    let ago = |t: u64| {
+        l.s(Key::mon_death_ago)
+            .replace("{}", &sysmon::fmt_secs(m.now_wall.saturating_sub(t)))
+    };
     let row = |cv: &mut Canvas, y: i32, first: &str, s: &Suceso, col: Rgb, rest: &str| {
         cv.text(&fit(first, c_name - PAD - GLYPH_W), PAD, y, col);
-        cv.text(&fit(&s.nombre, c_code - c_name - GLYPH_W), c_name, y, ink().text);
-        cv.text(&fit(&s.codigo, c_ip - c_code - GLYPH_W), c_code, y, ink().gold);
+        cv.text(
+            &fit(&s.nombre, c_code - c_name - GLYPH_W),
+            c_name,
+            y,
+            ink().text,
+        );
+        cv.text(
+            &fit(&s.codigo, c_ip - c_code - GLYPH_W),
+            c_code,
+            y,
+            ink().gold,
+        );
         cv.text(&fit(&s.ip, c_rest - c_ip - GLYPH_W), c_ip, y, ink().dim);
         cv.text(&fit(rest, w - PAD - c_rest), c_rest, y, ink().muted);
     };
     let mut y = HEAD_H + PAD;
-    plate_head(cv, PAD, y, w - 2 * PAD, l.s(Key::mon_access_open), &format!("{:02}", m.abiertas.len()));
+    plate_head(
+        cv,
+        PAD,
+        y,
+        w - 2 * PAD,
+        l.s(Key::mon_access_open),
+        &format!("{:02}", m.abiertas.len()),
+    );
     y += line;
     if m.abiertas.is_empty() {
-        cv.text(&fit(l.s(Key::mon_access_none_open), w - 2 * PAD), PAD, y, ink().dim);
+        cv.text(
+            &fit(l.s(Key::mon_access_none_open), w - 2 * PAD),
+            PAD,
+            y,
+            ink().dim,
+        );
         y += line;
     }
     for s in m.abiertas.iter().take(sesion::MAX_SESIONES) {
@@ -831,10 +977,22 @@ fn draw_accesos(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     y += PAD / 2;
     cv.hline(0, y, w, ink().hairline, 1.0);
     y += PAD;
-    plate_head(cv, PAD, y, w - 2 * PAD, l.s(Key::mon_access_record), sesion::REGISTRO);
+    plate_head(
+        cv,
+        PAD,
+        y,
+        w - 2 * PAD,
+        l.s(Key::mon_access_record),
+        sesion::REGISTRO,
+    );
     y += line;
     if m.accesos.is_empty() {
-        cv.text(&fit(l.s(Key::mon_access_none), w - 2 * PAD), PAD, y, ink().dim);
+        cv.text(
+            &fit(l.s(Key::mon_access_none), w - 2 * PAD),
+            PAD,
+            y,
+            ink().dim,
+        );
         return;
     }
     let rows = ((h - y - PAD) / line).max(0) as usize;
@@ -846,7 +1004,11 @@ fn draw_accesos(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             "cortada" => (l.s(Key::mon_access_cut), ink().gold),
             q => (q, ink().muted),
         };
-        let rest = if s.resto.is_empty() { ago(s.cuando) } else { format!("{} · {}", s.resto, ago(s.cuando)) };
+        let rest = if s.resto.is_empty() {
+            ago(s.cuando)
+        } else {
+            format!("{} · {}", s.resto, ago(s.cuando))
+        };
         row(cv, y, word, s, col, &rest);
         y += line;
     }
@@ -872,7 +1034,12 @@ fn draw_heap(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     let l = m.lang;
     let top = HEAD_H + PAD;
     if k.is_empty() {
-        cv.text(&fit(l.s(Key::mon_heap_none), w - 2 * PAD), PAD, top + 8, ink().muted);
+        cv.text(
+            &fit(l.s(Key::mon_heap_none), w - 2 * PAD),
+            PAD,
+            top + 8,
+            ink().muted,
+        );
         return;
     }
     let gap = PAD;
@@ -882,39 +1049,143 @@ fn draw_heap(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     let kib = |v: u64| sysmon::fmt_kib(v, l);
 
     // In use.
-    plate_head(cv, xs[0], top, pw, l.s(Key::mon_heap_in_use), &format!("{} / {}", kib(k.used), kib(k.total)));
-    let frac = if k.total > 0 { k.used as f32 / k.total as f32 } else { 0.0 };
-    bar(cv, xs[0], top + line + (GLYPH_H - BAR_H) / 2, pw, frac, ink().cyan);
+    plate_head(
+        cv,
+        xs[0],
+        top,
+        pw,
+        l.s(Key::mon_heap_in_use),
+        &format!("{} / {}", kib(k.used), kib(k.total)),
+    );
+    let frac = if k.total > 0 {
+        k.used as f32 / k.total as f32
+    } else {
+        0.0
+    };
+    bar(
+        cv,
+        xs[0],
+        top + line + (GLYPH_H - BAR_H) / 2,
+        pw,
+        frac,
+        ink().cyan,
+    );
     let rounded = match k.rounded {
-        Some(r) => format!("{} {} ({} %)", l.s(Key::mon_heap_rounded), kib(r), k.rounding_pct()),
+        Some(r) => format!(
+            "{} {} ({} %)",
+            l.s(Key::mon_heap_rounded),
+            kib(r),
+            k.rounding_pct()
+        ),
         None => format!("{} —", l.s(Key::mon_heap_rounded)),
     };
     cv.text(&fit(&rounded, pw), xs[0], top + 2 * line, ink().muted);
-    cv.text(&fit(&format!("{} {}", l.s(Key::mon_heap_front_cache), kib(k.front_cache)), pw), xs[0], top + 3 * line, ink().muted);
+    cv.text(
+        &fit(
+            &format!("{} {}", l.s(Key::mon_heap_front_cache), kib(k.front_cache)),
+            pw,
+        ),
+        xs[0],
+        top + 3 * line,
+        ink().muted,
+    );
 
     // Growth.
     plate_head(cv, xs[1], top, pw, l.s(Key::mon_heap_growth), &kib(k.grown));
-    let frac = if k.limit > 0 { k.total as f32 / k.limit as f32 } else { 0.0 };
-    bar(cv, xs[1], top + line + (GLYPH_H - BAR_H) / 2, pw, frac, ink().cyan);
-    cv.text(&fit(&format!("{} {} · {} {}", l.s(Key::mon_heap_limit), kib(k.limit), l.s(Key::mon_heap_given_back), kib(k.given_back)), pw), xs[1], top + 2 * line, ink().muted);
+    let frac = if k.limit > 0 {
+        k.total as f32 / k.limit as f32
+    } else {
+        0.0
+    };
+    bar(
+        cv,
+        xs[1],
+        top + line + (GLYPH_H - BAR_H) / 2,
+        pw,
+        frac,
+        ink().cyan,
+    );
+    cv.text(
+        &fit(
+            &format!(
+                "{} {} · {} {}",
+                l.s(Key::mon_heap_limit),
+                kib(k.limit),
+                l.s(Key::mon_heap_given_back),
+                kib(k.given_back)
+            ),
+            pw,
+        ),
+        xs[1],
+        top + 2 * line,
+        ink().muted,
+    );
     // The kernel's reason is English; none to give when nothing was refused.
-    let refusals = if k.grow_refusals.starts_with("0 ") { "0" } else { k.grow_refusals.as_str() };
-    cv.text(&fit(&format!("{} {}", l.s(Key::mon_heap_refusals), refusals), pw), xs[1], top + 3 * line, ink().muted);
+    let refusals = if k.grow_refusals.starts_with("0 ") {
+        "0"
+    } else {
+        k.grow_refusals.as_str()
+    };
+    cv.text(
+        &fit(&format!("{} {}", l.s(Key::mon_heap_refusals), refusals), pw),
+        xs[1],
+        top + 3 * line,
+        ink().muted,
+    );
 
     // Fragmentation.
     plate_head(cv, xs[2], top, pw, l.s(Key::mon_heap_fragmentation), "");
-    cv.text(l.s(Key::mon_heap_largest_free), xs[2], top + line, ink().muted);
-    text_right(cv, &k.largest_free.map_or("—".into(), kib), xs[2] + pw, top + line, ink().text);
-    cv.text(l.s(Key::mon_heap_releasable), xs[2], top + 2 * line, ink().muted);
-    text_right(cv, &kib(k.releasable), xs[2] + pw, top + 2 * line, ink().text);
+    cv.text(
+        l.s(Key::mon_heap_largest_free),
+        xs[2],
+        top + line,
+        ink().muted,
+    );
+    text_right(
+        cv,
+        &k.largest_free.map_or("—".into(), kib),
+        xs[2] + pw,
+        top + line,
+        ink().text,
+    );
+    cv.text(
+        l.s(Key::mon_heap_releasable),
+        xs[2],
+        top + 2 * line,
+        ink().muted,
+    );
+    text_right(
+        cv,
+        &kib(k.releasable),
+        xs[2] + pw,
+        top + 2 * line,
+        ink().text,
+    );
     let free_blocks: u64 = k.free_by_size.iter().map(|(_, n)| n).sum();
-    cv.text(&fit(&format!("{free_blocks} {}", l.s(Key::mon_heap_free_by_size).to_lowercase()), pw), xs[2], top + 3 * line, ink().muted);
+    cv.text(
+        &fit(
+            &format!(
+                "{free_blocks} {}",
+                l.s(Key::mon_heap_free_by_size).to_lowercase()
+            ),
+            pw,
+        ),
+        xs[2],
+        top + 3 * line,
+        ink().muted,
+    );
 
     // History: one column per sample, total in the well, used in cyan.
     plate_head(cv, xs[3], top, pw, l.s(Key::mon_heap_history), "");
     let gh = 3 * line - 8;
     let gy = top + line;
-    let peak = m.kheap_hist.iter().map(|&(_, t)| t).max().unwrap_or(1).max(1);
+    let peak = m
+        .kheap_hist
+        .iter()
+        .map(|&(_, t)| t)
+        .max()
+        .unwrap_or(1)
+        .max(1);
     let n = m.kheap_hist.len().max(1) as i32;
     let cw = (pw / KHEAP_HIST as i32).max(1);
     let x0 = xs[3] + pw - n * cw;
@@ -958,7 +1229,11 @@ fn draw_heap(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             .iter()
             .enumerate()
             .map(|(i, &(s, e))| {
-                let name = if i == 0 { l.s(Key::mon_heap_arena).to_string() } else { format!("#{i} {s:#x}") };
+                let name = if i == 0 {
+                    l.s(Key::mon_heap_arena).to_string()
+                } else {
+                    format!("#{i} {s:#x}")
+                };
                 (name, kib((e - s) / 1024))
             })
             .collect();
@@ -973,8 +1248,21 @@ fn draw_heap(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     }
     let mut live: Vec<_> = k.live_by_size.clone();
     live.sort_by_key(|&(size, n)| std::cmp::Reverse(size * n));
-    let live: Vec<_> = live.iter().map(|&(size, n)| (format!("≤ {}", fmt_block(size)), format!("{n} · {}", kib(size * n / 1024)))).collect();
-    list(cv, PAD + 2 * (cw + gap), l.s(Key::mon_heap_live_by_size), live);
+    let live: Vec<_> = live
+        .iter()
+        .map(|&(size, n)| {
+            (
+                format!("≤ {}", fmt_block(size)),
+                format!("{n} · {}", kib(size * n / 1024)),
+            )
+        })
+        .collect();
+    list(
+        cv,
+        PAD + 2 * (cw + gap),
+        l.s(Key::mon_heap_live_by_size),
+        live,
+    );
 }
 
 /// One column's worth of a call site: the innermost frame that is not the
@@ -1029,8 +1317,19 @@ fn draw_strip(cv: &mut Canvas, w: i32, m: &Mon) {
     let line = GLYPH_H + 8;
 
     // CPU: one bar per core, up to four rows; more cores share a row.
-    let total = if m.m.cores.is_empty() { 0.0 } else { m.m.cores.iter().sum::<f32>() / m.m.cores.len() as f32 };
-    plate_head(cv, xs[0], top, pw, "CPU", &format!("{} %", total.round() as u32));
+    let total = if m.m.cores.is_empty() {
+        0.0
+    } else {
+        m.m.cores.iter().sum::<f32>() / m.m.cores.len() as f32
+    };
+    plate_head(
+        cv,
+        xs[0],
+        top,
+        pw,
+        "CPU",
+        &format!("{} %", total.round() as u32),
+    );
     let rows = m.m.cores.len().clamp(1, 4);
     let per = m.m.cores.len().div_ceil(rows).max(1);
     for r in 0..rows {
@@ -1040,44 +1339,154 @@ fn draw_strip(cv: &mut Canvas, w: i32, m: &Mon) {
             break;
         }
         let avg = cores.iter().sum::<f32>() / cores.len() as f32;
-        let label = if per == 1 { format!("c{}", r) } else { format!("c{}-{}", r * per, r * per + cores.len() - 1) };
+        let label = if per == 1 {
+            format!("c{}", r)
+        } else {
+            format!("c{}-{}", r * per, r * per + cores.len() - 1)
+        };
         cv.text(&label, xs[0], y, ink().muted);
         let lw = 6 * GLYPH_W;
-        bar(cv, xs[0] + lw, y + (GLYPH_H - BAR_H) / 2, pw - lw - 6 * GLYPH_W, avg / 100.0, ink().cyan);
-        text_right(cv, &format!("{} %", avg.round() as u32), xs[0] + pw, y, ink().muted);
+        bar(
+            cv,
+            xs[0] + lw,
+            y + (GLYPH_H - BAR_H) / 2,
+            pw - lw - 6 * GLYPH_W,
+            avg / 100.0,
+            ink().cyan,
+        );
+        text_right(
+            cv,
+            &format!("{} %", avg.round() as u32),
+            xs[0] + pw,
+            y,
+            ink().muted,
+        );
     }
 
     // Memory.
     let mem = &m.m.mem;
-    plate_head(cv, xs[1], top, pw, m.lang.s(Key::mon_memory), &format!("{} / {}", sysmon::fmt_kib(mem.used(), m.lang), sysmon::fmt_kib(mem.total, m.lang)));
-    let frac = if mem.total > 0 { mem.used() as f32 / mem.total as f32 } else { 0.0 };
-    bar(cv, xs[1], top + line + (GLYPH_H - BAR_H) / 2, pw, frac, ink().cyan);
-    cv.text(&fit(&format!("{} {} · {} {}", m.lang.s(Key::mon_cached), sysmon::fmt_kib(mem.cached, m.lang), m.lang.s(Key::mon_free), sysmon::fmt_kib(mem.free, m.lang)), pw), xs[1], top + 2 * line, ink().muted);
+    plate_head(
+        cv,
+        xs[1],
+        top,
+        pw,
+        m.lang.s(Key::mon_memory),
+        &format!(
+            "{} / {}",
+            sysmon::fmt_kib(mem.used(), m.lang),
+            sysmon::fmt_kib(mem.total, m.lang)
+        ),
+    );
+    let frac = if mem.total > 0 {
+        mem.used() as f32 / mem.total as f32
+    } else {
+        0.0
+    };
+    bar(
+        cv,
+        xs[1],
+        top + line + (GLYPH_H - BAR_H) / 2,
+        pw,
+        frac,
+        ink().cyan,
+    );
+    cv.text(
+        &fit(
+            &format!(
+                "{} {} · {} {}",
+                m.lang.s(Key::mon_cached),
+                sysmon::fmt_kib(mem.cached, m.lang),
+                m.lang.s(Key::mon_free),
+                sysmon::fmt_kib(mem.free, m.lang)
+            ),
+            pw,
+        ),
+        xs[1],
+        top + 2 * line,
+        ink().muted,
+    );
     let swap = if mem.swap_total > 0 {
-        format!("{} {} / {}", m.lang.s(Key::mon_swap), sysmon::fmt_kib(mem.swap_total - mem.swap_free, m.lang), sysmon::fmt_kib(mem.swap_total, m.lang))
+        format!(
+            "{} {} / {}",
+            m.lang.s(Key::mon_swap),
+            sysmon::fmt_kib(mem.swap_total - mem.swap_free, m.lang),
+            sysmon::fmt_kib(mem.swap_total, m.lang)
+        )
     } else {
         m.lang.s(Key::mon_no_swap).into()
     };
     cv.text(&fit(&swap, pw), xs[1], top + 3 * line, ink().muted);
 
     // Network.
-    plate_head(cv, xs[2], top, pw, m.lang.s(Key::net_title), if m.m.iface.is_empty() { "—" } else { &m.m.iface });
+    plate_head(
+        cv,
+        xs[2],
+        top,
+        pw,
+        m.lang.s(Key::net_title),
+        if m.m.iface.is_empty() {
+            "—"
+        } else {
+            &m.m.iface
+        },
+    );
     cv.text(m.lang.s(Key::mon_in), xs[2], top + line, ink().muted);
-    text_right(cv, &format!("{}/s", sysinfo::fmt_rate(m.m.net_down)), xs[2] + pw, top + line, ink().text);
+    text_right(
+        cv,
+        &format!("{}/s", sysinfo::fmt_rate(m.m.net_down)),
+        xs[2] + pw,
+        top + line,
+        ink().text,
+    );
     cv.text(m.lang.s(Key::mon_out), xs[2], top + 2 * line, ink().muted);
-    text_right(cv, &format!("{}/s", sysinfo::fmt_rate(m.m.net_up)), xs[2] + pw, top + 2 * line, ink().text);
-    cv.text(&fit(if m.m.addr.is_empty() { m.lang.s(Key::mon_no_ipv4_address) } else { &m.m.addr }, pw), xs[2], top + 3 * line, ink().muted);
+    text_right(
+        cv,
+        &format!("{}/s", sysinfo::fmt_rate(m.m.net_up)),
+        xs[2] + pw,
+        top + 2 * line,
+        ink().text,
+    );
+    cv.text(
+        &fit(
+            if m.m.addr.is_empty() {
+                m.lang.s(Key::mon_no_ipv4_address)
+            } else {
+                &m.m.addr
+            },
+            pw,
+        ),
+        xs[2],
+        top + 3 * line,
+        ink().muted,
+    );
 
     // Disk.
     let root = m.m.root_pct.map(|p| format!("/ {p} %")).unwrap_or_default();
     plate_head(cv, xs[3], top, pw, m.lang.s(Key::mon_disk), &root);
     if m.m.disk_name.is_empty() {
-        cv.text(&fit(m.lang.s(Key::mon_no_proc_diskstats), pw), xs[3], top + line, ink().dim);
+        cv.text(
+            &fit(m.lang.s(Key::mon_no_proc_diskstats), pw),
+            xs[3],
+            top + line,
+            ink().dim,
+        );
     } else {
         cv.text(m.lang.s(Key::mon_read), xs[3], top + line, ink().muted);
-        text_right(cv, &format!("{}/s", sysinfo::fmt_rate(m.m.disk_read)), xs[3] + pw, top + line, ink().text);
+        text_right(
+            cv,
+            &format!("{}/s", sysinfo::fmt_rate(m.m.disk_read)),
+            xs[3] + pw,
+            top + line,
+            ink().text,
+        );
         cv.text(m.lang.s(Key::mon_write), xs[3], top + 2 * line, ink().muted);
-        text_right(cv, &format!("{}/s", sysinfo::fmt_rate(m.m.disk_write)), xs[3] + pw, top + 2 * line, ink().text);
+        text_right(
+            cv,
+            &format!("{}/s", sysinfo::fmt_rate(m.m.disk_write)),
+            xs[3] + pw,
+            top + 2 * line,
+            ink().text,
+        );
         cv.text(&fit(&m.m.disk_name, pw), xs[3], top + 3 * line, ink().muted);
     }
     cv.hline(0, HEAD_H + STRIP_H - 1, w, ink().hairline, 1.0);
@@ -1091,9 +1500,22 @@ fn draw_procs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     let lw = cv.text(m.lang.s(Key::mon_search), PAD, ty, ink().muted);
     let field = (PAD + lw + 12, sy + (SEARCH_H - 28) / 2, 264, 28);
     glass::cell(cv, field.0, field.1, field.2, field.3, ink().well, 1.0);
-    frame(cv, field, if m.filter.is_empty() { ink().hairline } else { ink().cyan });
+    frame(
+        cv,
+        field,
+        if m.filter.is_empty() {
+            ink().hairline
+        } else {
+            ink().cyan
+        },
+    );
     if m.filter.is_empty() {
-        cv.text(m.lang.s(Key::mon_type_a_name_or_a_pid), field.0 + 8, ty, ink().dim);
+        cv.text(
+            m.lang.s(Key::mon_type_a_name_or_a_pid),
+            field.0 + 8,
+            ty,
+            ink().dim,
+        );
     } else {
         let adv = cv.text(&m.filter, field.0 + 8, ty, ink().text);
         cv.fill_rect_a(field.0 + 8 + adv + 1, field.1 + 6, 2, 16, ink().cyan, 1.0);
@@ -1104,9 +1526,25 @@ fn draw_procs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
         Sort::Cpu => "CPU",
         Sort::Mem => m.lang.s(Key::mon_memory_2),
     };
-    cv.text(&format!("{}: {sort}", m.lang.s(Key::mon_sort)), field.0 + field.2 + 16, ty, ink().muted);
+    cv.text(
+        &format!("{}: {sort}", m.lang.s(Key::mon_sort)),
+        field.0 + field.2 + 16,
+        ty,
+        ink().muted,
+    );
     let apps = m.rows.iter().filter(|r| r.window.is_some()).count();
-    text_right(cv, &format!("{} {} · {apps} {}", m.rows.len(), m.lang.s(Key::mon_processes_2), m.lang.s(Key::mon_with_a_window)), w - PAD, ty, ink().muted);
+    text_right(
+        cv,
+        &format!(
+            "{} {} · {apps} {}",
+            m.rows.len(),
+            m.lang.s(Key::mon_processes_2),
+            m.lang.s(Key::mon_with_a_window)
+        ),
+        w - PAD,
+        ty,
+        ink().muted,
+    );
 
     // Column heads.
     let cy = sy + SEARCH_H;
@@ -1146,20 +1584,56 @@ fn draw_procs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
                 if let Some(t) = &r.window {
                     let room = name_w - adv - 16;
                     if room > 4 * GLYPH_W && !t.is_empty() {
-                        cv.text(&fit(&format!("· {t}"), room), PAD + PID_W + adv + 8, ty, ink().dim);
+                        cv.text(
+                            &fit(&format!("· {t}"), room),
+                            PAD + PID_W + adv + 8,
+                            ty,
+                            ink().dim,
+                        );
                     }
                 }
                 let cpu = pct(r.cpu, m.lang);
-                text_right(cv, &cpu, c[4], ty, if r.cpu >= 50.0 { ink().gold } else { ink().text });
-                text_right(cv, &sysmon::fmt_kib(r.mem_kib, m.lang), c[3], ty, ink().text);
+                text_right(
+                    cv,
+                    &cpu,
+                    c[4],
+                    ty,
+                    if r.cpu >= 50.0 {
+                        ink().gold
+                    } else {
+                        ink().text
+                    },
+                );
+                text_right(
+                    cv,
+                    &sysmon::fmt_kib(r.mem_kib, m.lang),
+                    c[3],
+                    ty,
+                    ink().text,
+                );
                 text_right(cv, &r.threads.to_string(), c[2], ty, ink().muted);
-                text_right(cv, &r.state.to_string(), c[1], ty, if r.state == 'Z' || r.state == 'D' { ink().warn } else { ink().muted });
+                text_right(
+                    cv,
+                    &r.state.to_string(),
+                    c[1],
+                    ty,
+                    if r.state == 'Z' || r.state == 'D' {
+                        ink().warn
+                    } else {
+                        ink().muted
+                    },
+                );
                 text_right(cv, &sysmon::fmt_ticks(r.ticks), c[0], ty, ink().muted);
             }
         }
     }
     if items.is_empty() {
-        cv.text(m.lang.s(Key::mon_no_process_matches), PAD, top + 8, ink().muted);
+        cv.text(
+            m.lang.s(Key::mon_no_process_matches),
+            PAD,
+            top + 8,
+            ink().muted,
+        );
     }
 
     // Foot.
@@ -1167,15 +1641,47 @@ fn draw_procs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     cv.hline(0, fy, w, ink().hairline, 1.0);
     let b = foot_buttons(w, h);
     let info = match m.selected_row() {
-        Some(r) => format!("{} · PID {} · {}", r.name, r.pid, if r.cmd.is_empty() { "—" } else { &r.cmd }),
+        Some(r) => format!(
+            "{} · PID {} · {}",
+            r.name,
+            r.pid,
+            if r.cmd.is_empty() { "—" } else { &r.cmd }
+        ),
         None => m.lang.s(Key::mon_footer_processes_keys).into(),
     };
-    let text = if m.status.is_empty() { info } else { m.status.clone() };
-    let col = if m.status.is_empty() { ink().muted } else if m.bad { ink().warn } else { ink().cyan };
-    cv.text(&fit(&text, b[0].0 - 2 * PAD), PAD, fy + (FOOT_H - GLYPH_H) / 2, col);
+    let text = if m.status.is_empty() {
+        info
+    } else {
+        m.status.clone()
+    };
+    let col = if m.status.is_empty() {
+        ink().muted
+    } else if m.bad {
+        ink().warn
+    } else {
+        ink().cyan
+    };
+    cv.text(
+        &fit(&text, b[0].0 - 2 * PAD),
+        PAD,
+        fy + (FOOT_H - GLYPH_H) / 2,
+        col,
+    );
     let sel = m.selected_row().is_some();
-    button(cv, b[1], m.lang.s(Key::mon_end), if sel { ink().gold } else { ink().muted }, sel);
-    button(cv, b[2], m.lang.s(Key::mon_kill), if sel { ink().warn } else { ink().muted }, false);
+    button(
+        cv,
+        b[1],
+        m.lang.s(Key::mon_end),
+        if sel { ink().gold } else { ink().muted },
+        sel,
+    );
+    button(
+        cv,
+        b[2],
+        m.lang.s(Key::mon_kill),
+        if sel { ink().warn } else { ink().muted },
+        false,
+    );
 }
 
 fn draw_svcs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
@@ -1185,7 +1691,14 @@ fn draw_svcs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     cv.fill_rect_a(PAD + lw, top, 1, body_h, ink().hairline, 1.0);
     // Columns: SERVICIO, TIPO, ESTADO, PID, ARRANQUES, DESDE.
     let x0 = PAD;
-    let cols = [x0, x0 + 168, x0 + 168 + 104, x0 + lw - 216, x0 + lw - 120, x0 + lw - 8];
+    let cols = [
+        x0,
+        x0 + 168,
+        x0 + 168 + 104,
+        x0 + lw - 216,
+        x0 + lw - 120,
+        x0 + lw - 8,
+    ];
     let hy = top + (COLS_H - GLYPH_H) / 2 + 4;
     cv.text(m.lang.s(Key::mon_service), cols[0], hy, ink().muted);
     cv.text(m.lang.s(Key::mon_kind), cols[1], hy, ink().muted);
@@ -1198,7 +1711,12 @@ fn draw_svcs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     let n = ((body_h - COLS_H - 8) / ROW_H).max(1) as usize;
     let first = m.sel_svc.saturating_sub(n.saturating_sub(1));
     if m.svcs.is_empty() {
-        cv.text(&fit(m.lang.s(Key::mon_no_services_file_yet), lw - 16), PAD, ry + 8, ink().muted);
+        cv.text(
+            &fit(m.lang.s(Key::mon_no_services_file_yet), lw - 16),
+            PAD,
+            ry + 8,
+            ink().muted,
+        );
     }
     for (k, s) in m.svcs.iter().enumerate().skip(first).take(n) {
         let y = ry + (k - first) as i32 * ROW_H;
@@ -1208,14 +1726,32 @@ fn draw_svcs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             cv.fill_rect_a(0, y + 4, 2, ROW_H - 8, ink().cyan, 1.0);
         }
         cv.text(&fit(&s.name, 160), cols[0], ty, ink().text);
-        cv.text(if s.kind == "respawn" { m.lang.s(Key::mon_respawn) } else { m.lang.s(Key::mon_once) }, cols[1], ty, ink().muted);
+        cv.text(
+            if s.kind == "respawn" {
+                m.lang.s(Key::mon_respawn)
+            } else {
+                m.lang.s(Key::mon_once)
+            },
+            cols[1],
+            ty,
+            ink().muted,
+        );
         let (word, bad) = sysmon::state_word(&s.state, m.lang);
         let col = state_col(&s.state, bad);
         cv.fill_rect_a(cols[2], ty + (GLYPH_H - 6) / 2, 6, 6, col, 1.0);
         cv.text(word, cols[2] + 12, ty, col);
-        text_right(cv, &s.pid.map(|p| p.to_string()).unwrap_or("—".into()), cols[3], ty, ink().muted);
+        text_right(
+            cv,
+            &s.pid.map(|p| p.to_string()).unwrap_or("—".into()),
+            cols[3],
+            ty,
+            ink().muted,
+        );
         text_right(cv, &s.starts.to_string(), cols[4], ty, ink().muted);
-        let since = s.started.map(|t| sysmon::fmt_secs(m.now_wall.saturating_sub(t))).unwrap_or("—".into());
+        let since = s
+            .started
+            .map(|t| sysmon::fmt_secs(m.now_wall.saturating_sub(t)))
+            .unwrap_or("—".into());
         text_right(cv, &since, cols[5], ty, ink().muted);
     }
 
@@ -1236,9 +1772,19 @@ fn draw_svcs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
         let proc_cost = s
             .pid
             .and_then(|p| m.rows.iter().find(|r| r.pid == p))
-            .map(|r| format!("{} · {}", pct(r.cpu, m.lang), sysmon::fmt_kib(r.mem_kib, m.lang)))
+            .map(|r| {
+                format!(
+                    "{} · {}",
+                    pct(r.cpu, m.lang),
+                    sysmon::fmt_kib(r.mem_kib, m.lang)
+                )
+            })
             .unwrap_or("—".into());
-        let kind = if s.kind == "respawn" { m.lang.s(Key::mon_respawn_restarted_when_it_ends) } else { m.lang.s(Key::mon_once_at_boot) };
+        let kind = if s.kind == "respawn" {
+            m.lang.s(Key::mon_respawn_restarted_when_it_ends)
+        } else {
+            m.lang.s(Key::mon_once_at_boot)
+        };
         let death = sysmon::last_death(s.died, s.cause.as_deref(), m.now_wall, m.lang);
         let mut lines = vec![
             (m.lang.s(Key::mon_runs), s.exec.as_str()),
@@ -1255,18 +1801,42 @@ fn draw_svcs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             cv.text(&fit(b, dw - lab), dx + lab, ly, ink().text);
         }
         let ly = y + (lines.len() as i32 + 1) * line + 12;
-        cv.text(m.lang.s(Key::mon_last_lines_of_the_log), dx, ly, ink().muted);
+        cv.text(
+            m.lang.s(Key::mon_last_lines_of_the_log),
+            dx,
+            ly,
+            ink().muted,
+        );
         cv.hline(dx, ly + GLYPH_H + 4, dw, ink().hairline, 1.0);
-        let lb = (dx, ly + GLYPH_H + 12, dw, h - FOOT_H - PAD - (ly + GLYPH_H + 12));
+        let lb = (
+            dx,
+            ly + GLYPH_H + 12,
+            dw,
+            h - FOOT_H - PAD - (ly + GLYPH_H + 12),
+        );
         cv.fill_rect_a(lb.0, lb.1, lb.2, lb.3, ink().well, 1.0);
         frame(cv, lb, ink().hairline);
         let fits = ((lb.3 - 16) / (GLYPH_H + 4)).max(0) as usize;
         if m.log.is_empty() {
-            let why = if s.log.is_none() { m.lang.s(Key::mon_this_service_keeps_no_log) } else { m.lang.s(Key::mon_the_log_is_empty) };
+            let why = if s.log.is_none() {
+                m.lang.s(Key::mon_this_service_keeps_no_log)
+            } else {
+                m.lang.s(Key::mon_the_log_is_empty)
+            };
             cv.text(why, lb.0 + 8, lb.1 + 8, ink().dim);
         }
-        for (k, l) in m.log.iter().skip(m.log.len().saturating_sub(fits)).enumerate() {
-            cv.text(&fit(l, lb.2 - 16), lb.0 + 8, lb.1 + 8 + k as i32 * (GLYPH_H + 4), ink().muted);
+        for (k, l) in m
+            .log
+            .iter()
+            .skip(m.log.len().saturating_sub(fits))
+            .enumerate()
+        {
+            cv.text(
+                &fit(l, lb.2 - 16),
+                lb.0 + 8,
+                lb.1 + 8 + k as i32 * (GLYPH_H + 4),
+                ink().muted,
+            );
         }
     }
 
@@ -1279,8 +1849,19 @@ fn draw_svcs(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     } else {
         m.status.clone()
     };
-    let col = if m.status.is_empty() { ink().muted } else if m.bad { ink().warn } else { ink().cyan };
-    cv.text(&fit(&text, b[0].0 - 2 * PAD), PAD, fy + (FOOT_H - GLYPH_H) / 2, col);
+    let col = if m.status.is_empty() {
+        ink().muted
+    } else if m.bad {
+        ink().warn
+    } else {
+        ink().cyan
+    };
+    cv.text(
+        &fit(&text, b[0].0 - 2 * PAD),
+        PAD,
+        fy + (FOOT_H - GLYPH_H) / 2,
+        col,
+    );
     service_buttons(cv, b, m);
 }
 
@@ -1289,9 +1870,35 @@ fn service_buttons(cv: &mut Canvas, b: [Rect; 3], m: &Mon) {
     let s = m.chosen_svc();
     let ctl = s.is_some_and(|s| s.kind == "respawn");
     let running = s.is_some_and(|s| s.pid.is_some());
-    button(cv, b[0], m.lang.s(Key::mon_start), if ctl && !running { ink().cyan } else { ink().muted }, false);
-    button(cv, b[1], m.lang.s(Key::mon_restart), if ctl { ink().gold } else { ink().muted }, ctl);
-    button(cv, b[2], m.lang.s(Key::mon_stop), if ctl && running { ink().warn } else { ink().muted }, false);
+    button(
+        cv,
+        b[0],
+        m.lang.s(Key::mon_start),
+        if ctl && !running {
+            ink().cyan
+        } else {
+            ink().muted
+        },
+        false,
+    );
+    button(
+        cv,
+        b[1],
+        m.lang.s(Key::mon_restart),
+        if ctl { ink().gold } else { ink().muted },
+        ctl,
+    );
+    button(
+        cv,
+        b[2],
+        m.lang.s(Key::mon_stop),
+        if ctl && running {
+            ink().warn
+        } else {
+            ink().muted
+        },
+        false,
+    );
 }
 
 /// What the system got from a server, in a few words.
@@ -1312,7 +1919,11 @@ fn gives_long(g: &Gives, lang: Lang) -> String {
     match g {
         Gives::Stack(addr, mac) => {
             let own = format!("{} {addr}", lang.s(Key::mon_own_stack));
-            if mac.is_empty() { own } else { format!("{own} · {mac}") }
+            if mac.is_empty() {
+                own
+            } else {
+                format!("{own} · {mac}")
+            }
         }
         Gives::Iface(_, mac) if !mac.is_empty() => format!("{short} · {mac}"),
         Gives::Disk(_, sectors) => format!("{short} · {}", sysmon::fmt_kib(sectors / 2, lang)),
@@ -1342,7 +1953,10 @@ fn draw_servers(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     if m.servers.is_empty() {
         // Two lines: the reason is long.
         let why = m.lang.s(Key::mon_no_servers);
-        let (a, b) = why.split_once(" (").map(|(a, b)| (a.to_string(), format!("({b}"))).unwrap_or((why.into(), String::new()));
+        let (a, b) = why
+            .split_once(" (")
+            .map(|(a, b)| (a.to_string(), format!("({b}")))
+            .unwrap_or((why.into(), String::new()));
         cv.text(&fit(&a, lw - 16), PAD, ry + 8, ink().muted);
         cv.text(&fit(&b, lw - 16), PAD, ry + 8 + GLYPH_H + 6, ink().dim);
     }
@@ -1353,15 +1967,36 @@ fn draw_servers(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             cv.fill_rect_a(0, y, PAD + lw, ROW_H, ink().cyan, 0.08);
             cv.fill_rect_a(0, y + 4, 2, ROW_H - 8, ink().cyan, 1.0);
         }
-        cv.text(&fit(&s.service, cols[1] - cols[0] - 8), cols[0], ty, ink().text);
-        cv.text(&fit(&s.device, cols[2] - cols[1] - 8), cols[1], ty, ink().muted);
-        cv.text(&fit(&gives_text(&s.gives, m.lang), cols[3] - cols[2] - 8), cols[2], ty, ink().text);
+        cv.text(
+            &fit(&s.service, cols[1] - cols[0] - 8),
+            cols[0],
+            ty,
+            ink().text,
+        );
+        cv.text(
+            &fit(&s.device, cols[2] - cols[1] - 8),
+            cols[1],
+            ty,
+            ink().muted,
+        );
+        cv.text(
+            &fit(&gives_text(&s.gives, m.lang), cols[3] - cols[2] - 8),
+            cols[2],
+            ty,
+            ink().text,
+        );
         let (word, bad) = sysmon::state_word(&s.state, m.lang);
         let col = state_col(&s.state, bad);
         cv.fill_rect_a(cols[3], ty + (GLYPH_H - 6) / 2, 6, 6, col, 1.0);
         cv.text(word, cols[3] + 12, ty, col);
         let r = s.restarts();
-        text_right(cv, &r.to_string(), cols[4], ty, if r > 0 { ink().gold } else { ink().muted });
+        text_right(
+            cv,
+            &r.to_string(),
+            cols[4],
+            ty,
+            if r > 0 { ink().gold } else { ink().muted },
+        );
     }
 
     // Detail.
@@ -1381,13 +2016,22 @@ fn draw_servers(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
         let lab = 18 * GLYPH_W;
         let cost = |pid: Option<i32>| {
             pid.and_then(|p| m.rows.iter().find(|r| r.pid == p))
-                .map(|r| format!("{} · {}", pct(r.cpu, m.lang), sysmon::fmt_kib(r.mem_kib, m.lang)))
+                .map(|r| {
+                    format!(
+                        "{} · {}",
+                        pct(r.cpu, m.lang),
+                        sysmon::fmt_kib(r.mem_kib, m.lang)
+                    )
+                })
         };
         let mut lines: Vec<(&str, String)> = vec![
             (m.lang.s(Key::mon_service_2), s.service.clone()),
             (m.lang.s(Key::mon_device_2), s.device.clone()),
             (m.lang.s(Key::mon_gives_2), gives_long(&s.gives, m.lang)),
-            (m.lang.s(Key::mon_cpu_memory), cost(s.pid).unwrap_or("—".into())),
+            (
+                m.lang.s(Key::mon_cpu_memory),
+                cost(s.pid).unwrap_or("—".into()),
+            ),
         ];
         if let Some(d) = s.driver_pid {
             let what = match cost(Some(d)) {
@@ -1396,9 +2040,15 @@ fn draw_servers(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             };
             lines.push((m.lang.s(Key::mon_driver), what));
         }
-        lines.push((m.lang.s(Key::mon_restarts_by_init), s.init_restarts.to_string()));
+        lines.push((
+            m.lang.s(Key::mon_restarts_by_init),
+            s.init_restarts.to_string(),
+        ));
         if matches!(s.gives, Gives::Stack(..)) {
-            lines.push((m.lang.s(Key::mon_restarts_by_stack), s.driver_restarts.to_string()));
+            lines.push((
+                m.lang.s(Key::mon_restarts_by_stack),
+                s.driver_restarts.to_string(),
+            ));
         }
         if let Some(d) = sysmon::last_death(s.died, s.cause.as_deref(), m.now_wall, m.lang) {
             lines.push((m.lang.s(Key::mon_last_death), d));
@@ -1409,19 +2059,43 @@ fn draw_servers(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
             cv.text(&fit(b, dw - lab), dx + lab, ly, ink().text);
         }
         let ly = y + (lines.len() as i32 + 1) * line + 12;
-        cv.text(m.lang.s(Key::mon_last_lines_of_the_log), dx, ly, ink().muted);
+        cv.text(
+            m.lang.s(Key::mon_last_lines_of_the_log),
+            dx,
+            ly,
+            ink().muted,
+        );
         cv.hline(dx, ly + GLYPH_H + 4, dw, ink().hairline, 1.0);
-        let lb = (dx, ly + GLYPH_H + 12, dw, (h - FOOT_H - PAD - (ly + GLYPH_H + 12)).max(0));
+        let lb = (
+            dx,
+            ly + GLYPH_H + 12,
+            dw,
+            (h - FOOT_H - PAD - (ly + GLYPH_H + 12)).max(0),
+        );
         cv.fill_rect_a(lb.0, lb.1, lb.2, lb.3, ink().well, 1.0);
         frame(cv, lb, ink().hairline);
         let fits = ((lb.3 - 16) / (GLYPH_H + 4)).max(0) as usize;
         if m.log.is_empty() {
             let keeps = m.chosen_svc().is_some_and(|s| s.log.is_some());
-            let why = if keeps { m.lang.s(Key::mon_the_log_is_empty) } else { m.lang.s(Key::mon_this_service_keeps_no_log) };
+            let why = if keeps {
+                m.lang.s(Key::mon_the_log_is_empty)
+            } else {
+                m.lang.s(Key::mon_this_service_keeps_no_log)
+            };
             cv.text(why, lb.0 + 8, lb.1 + 8, ink().dim);
         }
-        for (k, l) in m.log.iter().skip(m.log.len().saturating_sub(fits)).enumerate() {
-            cv.text(&fit(l, lb.2 - 16), lb.0 + 8, lb.1 + 8 + k as i32 * (GLYPH_H + 4), ink().muted);
+        for (k, l) in m
+            .log
+            .iter()
+            .skip(m.log.len().saturating_sub(fits))
+            .enumerate()
+        {
+            cv.text(
+                &fit(l, lb.2 - 16),
+                lb.0 + 8,
+                lb.1 + 8 + k as i32 * (GLYPH_H + 4),
+                ink().muted,
+            );
         }
     }
 
@@ -1434,8 +2108,19 @@ fn draw_servers(cv: &mut Canvas, w: i32, h: i32, m: &Mon) {
     } else {
         m.status.clone()
     };
-    let col = if m.status.is_empty() { ink().muted } else if m.bad { ink().warn } else { ink().cyan };
-    cv.text(&fit(&text, b[0].0 - 2 * PAD), PAD, fy + (FOOT_H - GLYPH_H) / 2, col);
+    let col = if m.status.is_empty() {
+        ink().muted
+    } else if m.bad {
+        ink().warn
+    } else {
+        ink().cyan
+    };
+    cv.text(
+        &fit(&text, b[0].0 - 2 * PAD),
+        PAD,
+        fy + (FOOT_H - GLYPH_H) / 2,
+        col,
+    );
     service_buttons(cv, b, m);
 }
 
@@ -1457,7 +2142,13 @@ const KEY_END: u32 = 107;
 
 impl Mon {
     /// One key. Returns false when the window should close.
-    fn key(&mut self, code: u32, shift: bool, rows_visible: usize, act: &mut dyn FnMut(&Pending) -> std::io::Result<()>) -> bool {
+    fn key(
+        &mut self,
+        code: u32,
+        shift: bool,
+        rows_visible: usize,
+        act: &mut dyn FnMut(&Pending) -> std::io::Result<()>,
+    ) -> bool {
         if code != KEY_DELETE {
             self.pending = None;
         }
@@ -1500,7 +2191,14 @@ impl Mon {
         true
     }
 
-    fn click(&mut self, w: i32, h: i32, x: i32, y: i32, act: &mut dyn FnMut(&Pending) -> std::io::Result<()>) {
+    fn click(
+        &mut self,
+        w: i32,
+        h: i32,
+        x: i32,
+        y: i32,
+        act: &mut dyn FnMut(&Pending) -> std::io::Result<()>,
+    ) {
         for (r, tab) in tabs(w).into_iter().zip(Tab::ALL) {
             if hit(r, x, y) {
                 self.tab = tab;
@@ -1620,11 +2318,15 @@ impl State {
     }
 
     fn render(&mut self) {
-        let (Some(surface), Some(buf)) = (self.surface.clone(), self.buffer.clone()) else { return };
+        let (Some(surface), Some(buf)) = (self.surface.clone(), self.buffer.clone()) else {
+            return;
+        };
         if self.map.is_null() {
             return;
         }
-        let Some(mut cv) = Canvas::try_new(self.w as usize, self.h as usize) else { return };
+        let Some(mut cv) = Canvas::try_new(self.w as usize, self.h as usize) else {
+            return;
+        };
         cv.set_square(true);
         draw(&mut cv, self.w as i32, self.h as i32, &self.mon);
         // SAFETY: `map` is the `len` bytes mapped for this surface's buffer.
@@ -1645,8 +2347,12 @@ impl State {
             return;
         }
         if self.w != w || self.h != h {
-            let Some(geom) = lproc::pool_geometry(w, h) else { return };
-            let Some((map, fd)) = map_shm_pool(geom.frame_size, "lunarmon") else { return };
+            let Some(geom) = lproc::pool_geometry(w, h) else {
+                return;
+            };
+            let Some((map, fd)) = map_shm_pool(geom.frame_size, "lunarmon") else {
+                return;
+            };
             if let Some(b) = self.buffer.take() {
                 b.destroy();
             }
@@ -1654,7 +2360,15 @@ impl State {
                 unsafe { libc::munmap(self.map as *mut libc::c_void, self.len) };
             }
             let pool = shm.create_pool(fd.as_fd(), geom.frame_size as i32, qh, ());
-            self.buffer = Some(pool.create_buffer(0, w as i32, h as i32, geom.stride as i32, wl_shm::Format::Argb8888, qh, ()));
+            self.buffer = Some(pool.create_buffer(
+                0,
+                w as i32,
+                h as i32,
+                geom.stride as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                (),
+            ));
             pool.destroy();
             self.map = map;
             self.len = geom.frame_size;
@@ -1668,14 +2382,28 @@ impl State {
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(st: &mut Self, reg: &wl_registry::WlRegistry, ev: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<State>) {
-        if let wl_registry::Event::Global { name, interface, version } = ev {
+    fn event(
+        st: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<State>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+        {
             match interface.as_str() {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => st.wm_base = Some(reg.bind(name, version.min(2), qh, ())),
                 "zxdg_decoration_manager_v1" => st.deco_mgr = Some(reg.bind(name, 1, qh, ())),
-                "wl_seat" if st.seat.is_none() => st.seat = Some(reg.bind(name, version.min(5), qh, ())),
+                "wl_seat" if st.seat.is_none() => {
+                    st.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
                 _ => {}
             }
         }
@@ -1683,7 +2411,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
 }
 
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
-    fn event(_: &mut Self, wm: &xdg_wm_base::XdgWmBase, ev: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+    fn event(
+        _: &mut Self,
+        wm: &xdg_wm_base::XdgWmBase,
+        ev: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
         if let xdg_wm_base::Event::Ping { serial } = ev {
             wm.pong(serial);
         }
@@ -1691,7 +2426,14 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for State {
 }
 
 impl Dispatch<xdg_surface::XdgSurface, ()> for State {
-    fn event(st: &mut Self, xs: &xdg_surface::XdgSurface, ev: xdg_surface::Event, _: &(), _: &Connection, qh: &QueueHandle<State>) {
+    fn event(
+        st: &mut Self,
+        xs: &xdg_surface::XdgSurface,
+        ev: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<State>,
+    ) {
         if let xdg_surface::Event::Configure { serial } = ev {
             xs.ack_configure(serial);
             st.configure(qh);
@@ -1700,10 +2442,20 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
 }
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
-    fn event(st: &mut Self, _: &xdg_toplevel::XdgToplevel, ev: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+    fn event(
+        st: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        ev: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
         match ev {
             xdg_toplevel::Event::Configure { width, height, .. } => {
-                st.pending = (if width > 0 { width.max(MIN_W) } else { 0 }, if height > 0 { height.max(MIN_H) } else { 0 });
+                st.pending = (
+                    if width > 0 { width.max(MIN_W) } else { 0 },
+                    if height > 0 { height.max(MIN_H) } else { 0 },
+                );
             }
             xdg_toplevel::Event::Close => st.done = true,
             _ => {}
@@ -1712,8 +2464,18 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for State {
-    fn event(st: &mut Self, seat: &wl_seat::WlSeat, ev: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<State>) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = ev {
+    fn event(
+        st: &mut Self,
+        seat: &wl_seat::WlSeat,
+        ev: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<State>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = ev
+        {
             if caps.contains(wl_seat::Capability::Keyboard) && st.keyboard.is_none() {
                 st.keyboard = Some(seat.get_keyboard(qh, ()));
             }
@@ -1725,10 +2487,23 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 }
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
-    fn event(st: &mut Self, _: &wl_keyboard::WlKeyboard, ev: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+    fn event(
+        st: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
         match ev {
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => st.shift = mods_depressed & 1 != 0,
-            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                st.shift = mods_depressed & 1 != 0
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
                 let n = st.rows_visible();
                 if !st.mon.key(key, st.shift, n, &mut act_for_real) {
                     st.done = true;
@@ -1741,21 +2516,41 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
-    fn event(st: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+    fn event(
+        st: &mut Self,
+        _: &wl_pointer::WlPointer,
+        ev: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<State>,
+    ) {
         match ev {
-            wl_pointer::Event::Enter { surface_x, surface_y, .. } | wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
-                st.ptr = (surface_x, surface_y)
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
             }
-            wl_pointer::Event::Button { state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => st.ptr = (surface_x, surface_y),
+            wl_pointer::Event::Button {
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
                 let (x, y) = (st.ptr.0 as i32, st.ptr.1 as i32);
-                st.mon.click(st.w as i32, st.h as i32, x, y, &mut act_for_real);
+                st.mon
+                    .click(st.w as i32, st.h as i32, x, y, &mut act_for_real);
                 st.render();
             }
             wl_pointer::Event::Axis { value, .. } => {
                 let n = st.rows_visible();
                 match st.mon.tab {
                     Tab::Procs => st.mon.scroll(if value > 0.0 { 3 } else { -3 }, n),
-                    Tab::Svcs | Tab::Servers => st.mon.move_sel(if value > 0.0 { 1 } else { -1 }, n),
+                    Tab::Svcs | Tab::Servers => {
+                        st.mon.move_sel(if value > 0.0 { 1 } else { -1 }, n)
+                    }
                     Tab::Heap | Tab::Accesos => {}
                 }
                 st.render();
@@ -1787,7 +2582,16 @@ fn sample_mon(lang: Lang) -> Mon {
     let mut prev = Prev::default();
     let p = |pid: i32, comm: &str, ticks: u64, threads: u32, rss_mib: u64, cmd: &str| {
         (
-            ProcStat { pid, comm: comm.into(), state: 'S', ppid: 1, ticks, threads, rss: rss_mib * 256, start: 0 },
+            ProcStat {
+                pid,
+                comm: comm.into(),
+                state: 'S',
+                ppid: 1,
+                ticks,
+                threads,
+                rss: rss_mib * 256,
+                start: 0,
+            },
             cmd.to_string(),
         )
     };
@@ -1797,17 +2601,59 @@ fn sample_mon(lang: Lang) -> Mon {
             p(401, "lunarnet", 20, 1, 3, "/usr/bin/lunarnet --service"),
             p(433, "hunterd", 3300 + k, 6, 41, "/sbin/hunterd"),
             p(455, "ntpd", 50, 1, 1, "ntpd -n -p pool.ntp.org"),
-            p(598, "pulseaudio", 1900 + k * 2, 3, 14, "pulseaudio --system"),
+            p(
+                598,
+                "pulseaudio",
+                1900 + k * 2,
+                3,
+                14,
+                "pulseaudio --system",
+            ),
             p(612, "labwc", 16000 + k * 15, 4, 96, "labwc"),
             p(640, "lunarbar", 4700 + k * 4, 2, 22, "lunarbar"),
             p(1388, "foot", 200, 3, 24, "foot"),
-            p(1412, "firefox", 25_100 + k * 57, 58, 612, "/usr/lib/firefox/firefox"),
-            p(1450, "Web Content", 9000 + k * 30, 22, 310, "/usr/lib/firefox/firefox -contentproc"),
+            p(
+                1412,
+                "firefox",
+                25_100 + k * 57,
+                58,
+                612,
+                "/usr/lib/firefox/firefox",
+            ),
+            p(
+                1450,
+                "Web Content",
+                9000 + k * 30,
+                22,
+                310,
+                "/usr/lib/firefox/firefox -contentproc",
+            ),
             p(1520, "lunarfile", 100, 2, 18, "lunarfile"),
             p(1601, "lunarnet", 2, 1, 9, "lunarnet"),
-            p(231, "udrv-virtio-blk", 900 + k * 3, 3, 4, "/bin/udrv-virtio-blk 1"),
-            p(240, "eclipse-netstack", 700 + k * 2, 1, 6, "/bin/eclipse-netstack 0 10.0.9.15/24"),
-            p(263, "udrv-virtio-net", 400 + k, 3, 3, "/bin/udrv-virtio-net 0 stack=3"),
+            p(
+                231,
+                "udrv-virtio-blk",
+                900 + k * 3,
+                3,
+                4,
+                "/bin/udrv-virtio-blk 1",
+            ),
+            p(
+                240,
+                "eclipse-netstack",
+                700 + k * 2,
+                1,
+                6,
+                "/bin/eclipse-netstack 0 10.0.9.15/24",
+            ),
+            p(
+                263,
+                "udrv-virtio-net",
+                400 + k,
+                3,
+                3,
+                "/bin/udrv-virtio-net 0 stack=3",
+            ),
         ]
     };
     let stat = |k: u64| {
@@ -1817,13 +2663,50 @@ fn sample_mon(lang: Lang) -> Mon {
         )
     };
     let mem = "MemTotal: 8178432 kB\nMemFree: 4508876 kB\nMemAvailable: 5976883 kB\nCached: 1468006 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n";
-    let net = |k: u64| format!("Inter-|\n face |\n    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n  eth0: {} 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0\n", k * 1_258_291, k * 86_016);
-    let disk = |k: u64| format!("   3       0 sda {} 0 {} 0 {} 0 {} 0 0 0 0\n", k * 10, k * 6963, k * 3, k * 440);
-    let windows = vec![("firefox".to_string(), "Inicio — Mozilla Firefox".to_string()), ("foot".to_string(), "~".to_string()), ("lunarfile".to_string(), "/root".to_string())];
+    let net = |k: u64| {
+        format!("Inter-|\n face |\n    lo: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n  eth0: {} 0 0 0 0 0 0 0 {} 0 0 0 0 0 0 0\n", k * 1_258_291, k * 86_016)
+    };
+    let disk = |k: u64| {
+        format!(
+            "   3       0 sda {} 0 {} 0 {} 0 {} 0 0 0 0\n",
+            k * 10,
+            k * 6963,
+            k * 3,
+            k * 440
+        )
+    };
+    let windows = vec![
+        (
+            "firefox".to_string(),
+            "Inicio — Mozilla Firefox".to_string(),
+        ),
+        ("foot".to_string(), "~".to_string()),
+        ("lunarfile".to_string(), "/root".to_string()),
+    ];
     let svcs = "# x\nmounts\toneshot\tidle\t-\t1\t-\t-\t/usr/local/bin/eclipse-mounts\nudhcpc\trespawn\trunning\t401\t1\t1793854000\t-\t/usr/local/bin/eclipse-udhcpc\nntpd\trespawn\trunning\t455\t1\t1793854060\t/tmp/ntpd.log\t/usr/local/bin/eclipse-ntpd\ndbus\trespawn\trunning\t470\t1\t1793854000\t-\t/usr/local/bin/eclipse-dbus\nnotify\trespawn\trunning\t488\t1\t1793854000\t-\t/usr/local/bin/eclipse-notify\nseatd\trespawn\trunning\t502\t1\t1793854000\t-\t/usr/local/bin/eclipse-seatd\nlabwc\trespawn\trunning\t612\t1\t1793854000\t/tmp/labwc.log\t/usr/local/bin/labwc\npulseaudio\trespawn\trunning\t598\t2\t1793856000\t-\t/usr/local/bin/eclipse-pulseaudio\nhunterd\trespawn\trunning\t433\t1\t1793854000\t-\t/sbin/hunterd\nportal\trespawn\twaiting\t-\t4\t-\t-\t/usr/local/bin/eclipse-portal\nollama\trespawn\tgiven-up\t-\t20\t-\t/tmp/ollama.log\t/usr/local/bin/eclipse-ollama\nsshd\trespawn\tstopped\t-\t1\t-\t-\t/usr/sbin/sshd -D\nublk\trespawn\trunning\t231\t2\t1793865100\t/tmp/ublk.log\t/usr/local/bin/eclipse-ublk\tvirtio-blk@1\nunet\trespawn\trunning\t240\t1\t1793854000\t/tmp/unet.log\t/usr/local/bin/eclipse-unet\tvirtio-net@0\n";
     let t0 = Instant::now();
-    m.sample(&mut prev, t0, &stat(0), mem, &net(0), &disk(0), procs(0), &windows, svcs);
-    m.sample(&mut prev, t0 + Duration::from_secs(1), &stat(1), mem, &net(1), &disk(1), procs(1), &windows, svcs);
+    m.sample(
+        &mut prev,
+        t0,
+        &stat(0),
+        mem,
+        &net(0),
+        &disk(0),
+        procs(0),
+        &windows,
+        svcs,
+    );
+    m.sample(
+        &mut prev,
+        t0 + Duration::from_secs(1),
+        &stat(1),
+        mem,
+        &net(1),
+        &disk(1),
+        procs(1),
+        &windows,
+        svcs,
+    );
     let said = [
         Said::parse("driver.virtio-blk@1", "pid=231\nprogram=udrv-virtio-blk\ndevice=virtio-blk@1\nserves=kernel\nsectors=1048576\n"),
         Said::parse(
@@ -1834,7 +2717,10 @@ fn sample_mon(lang: Lang) -> Mon {
     ];
     let kernel = servers::Kernel {
         ifaces: vec![("eth0".into(), "52:54:00:12:34:56".into())],
-        disks: vec![("sda".into(), "67108864".into()), ("vdb".into(), "1048576".into())],
+        disks: vec![
+            ("sda".into(), "67108864".into()),
+            ("vdb".into(), "1048576".into()),
+        ],
     };
     m.fold_servers(&said, &kernel);
     m.m.iface = "eth0".into();
@@ -1859,15 +2745,57 @@ fn sample_mon(lang: Lang) -> Mon {
     let ip = "192.168.1.23".parse().unwrap();
     let h = |s: u8| lunarbar::identidad::Identidad::de_semilla(&[s; 32]).huella();
     let (rtx, lab, x) = (h(0x31), h(0x42), h(0x77));
-    m.abiertas = sesion::lee_registro(&sesion::linea_registro(t - 134, "abierta", "taller-rtx", Some(&rtx), ip, "terminal"));
+    m.abiertas = sesion::lee_registro(&sesion::linea_registro(
+        t - 134,
+        "abierta",
+        "taller-rtx",
+        Some(&rtx),
+        ip,
+        "terminal",
+    ));
     m.accesos = sesion::lee_registro(
         &[
-            sesion::linea_registro(t - 5400, "entra", "taller-rtx", Some(&rtx), ip, "orden: df -h /"),
+            sesion::linea_registro(
+                t - 5400,
+                "entra",
+                "taller-rtx",
+                Some(&rtx),
+                ip,
+                "orden: df -h /",
+            ),
             sesion::linea_registro(t - 5399, "sale", "taller-rtx", Some(&rtx), ip, "1 s"),
-            sesion::linea_registro(t - 3000, "rechazada", "-", None, "192.168.1.77".parse().unwrap(), "saludo: no es la máquina que se buscaba"),
-            sesion::linea_registro(t - 2400, "rechazada", "visita", Some(&x), "192.168.1.77".parse().unwrap(), "no conocida"),
-            sesion::linea_registro(t - 1900, "entra", "portatil-lab", Some(&lab), "192.168.1.41".parse().unwrap(), "terminal"),
-            sesion::linea_registro(t - 700, "cortada", "portatil-lab", Some(&lab), "192.168.1.41".parse().unwrap(), "sin «puede entrar» · 20 min"),
+            sesion::linea_registro(
+                t - 3000,
+                "rechazada",
+                "-",
+                None,
+                "192.168.1.77".parse().unwrap(),
+                "saludo: no es la máquina que se buscaba",
+            ),
+            sesion::linea_registro(
+                t - 2400,
+                "rechazada",
+                "visita",
+                Some(&x),
+                "192.168.1.77".parse().unwrap(),
+                "no conocida",
+            ),
+            sesion::linea_registro(
+                t - 1900,
+                "entra",
+                "portatil-lab",
+                Some(&lab),
+                "192.168.1.41".parse().unwrap(),
+                "terminal",
+            ),
+            sesion::linea_registro(
+                t - 700,
+                "cortada",
+                "portatil-lab",
+                Some(&lab),
+                "192.168.1.41".parse().unwrap(),
+                "sin «puede entrar» · 20 min",
+            ),
             sesion::linea_registro(t - 134, "entra", "taller-rtx", Some(&rtx), ip, "terminal"),
         ]
         .concat(),
@@ -1907,7 +2835,11 @@ fn dump(spec: &str) -> ! {
         Some("accesos") => m.tab = Tab::Accesos,
         Some("servidores") => {
             m.tab = Tab::Servers;
-            m.sel_srv = m.servers.iter().position(|s| s.service == "unet").unwrap_or(0);
+            m.sel_srv = m
+                .servers
+                .iter()
+                .position(|s| s.service == "unet")
+                .unwrap_or(0);
             m.log = vec![
                 "eclipse-netstack: card 0 (52-54-00-12-34-57) is 10.0.9.15/24".into(),
                 "eclipse-netstack: the driver is gone (PEER_CLOSED, signal: 9 (SIGKILL)); starting another".into(),
@@ -2011,9 +2943,15 @@ fn main() {
     let mut last = Instant::now();
     while !st.done {
         let _ = conn.flush();
-        let wait = Duration::from_secs(1).saturating_sub(last.elapsed()).as_millis() as i32;
+        let wait = Duration::from_secs(1)
+            .saturating_sub(last.elapsed())
+            .as_millis() as i32;
         if let Some(guard) = queue.prepare_read() {
-            let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             let n = unsafe { libc::poll(&mut pfd, 1, wait.max(1)) };
             if n > 0 && pfd.revents & libc::POLLIN != 0 {
                 let _ = guard.read();
@@ -2030,7 +2968,12 @@ fn main() {
             st.mon.sample_live(&mut prev);
             st.prev = prev;
             // A status line is news for a few seconds, not for ever.
-            if st.mon.pending.as_ref().is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(4)) {
+            if st
+                .mon
+                .pending
+                .as_ref()
+                .is_none_or(|(_, at)| at.elapsed() > Duration::from_secs(4))
+            {
                 st.mon.pending = None;
             }
             st.render();
@@ -2078,12 +3021,17 @@ mod tests {
         );
         // A plain function, with its module path dropped and its offset kept.
         assert_eq!(
-            holder_name("0xffffff0000254135 <kernel_hal::common::console::vt_write_str_impl+0x175>"),
+            holder_name(
+                "0xffffff0000254135 <kernel_hal::common::console::vt_write_str_impl+0x175>"
+            ),
             "vt_write_str_impl+0x175"
         );
         // Nothing the kernel could symbolise: show the address rather than
         // an empty row, and never panic on it.
-        assert_eq!(holder_name("0xffffff0000254135 0xffffff0000254140"), "0xffffff0000254135");
+        assert_eq!(
+            holder_name("0xffffff0000254135 0xffffff0000254140"),
+            "0xffffff0000254135"
+        );
         assert_eq!(holder_name(""), "?");
         assert_eq!(holder_name("<>"), "<>");
     }
@@ -2191,21 +3139,32 @@ mod tests {
         assert_eq!(asked.len(), 2);
         // A failure says so.
         m.sel_svc = m.svcs.iter().position(|s| s.name == "ntpd").unwrap();
-        m.service_verb(Verb::Restart, &mut |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+        m.service_verb(Verb::Restart, &mut |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
         assert!(m.bad && m.status.starts_with(m.lang.s(Key::mon_could_not)));
     }
 
     #[test]
     fn the_servers_are_the_services_with_a_device_and_their_buttons_act_on_the_service() {
         let mut m = sample_mon(Lang::Es);
-        assert_eq!(m.servers.iter().map(|s| s.service.as_str()).collect::<Vec<_>>(), ["ublk", "unet"]);
+        assert_eq!(
+            m.servers
+                .iter()
+                .map(|s| s.service.as_str())
+                .collect::<Vec<_>>(),
+            ["ublk", "unet"]
+        );
         let blk = &m.servers[0];
         assert_eq!(blk.gives, Gives::Disk(Some("vdb".into()), 1_048_576));
         assert_eq!(blk.restarts(), 1);
         let net = &m.servers[1];
         assert_eq!(net.program, "eclipse-netstack");
         assert_eq!((net.driver_pid, net.driver_restarts), (Some(263), 2));
-        assert_eq!(gives_long(&net.gives, Lang::Es), "pila propia 10.0.9.15/24 · 52:54:00:12:34:57");
+        assert_eq!(
+            gives_long(&net.gives, Lang::Es),
+            "pila propia 10.0.9.15/24 · 52:54:00:12:34:57"
+        );
         // Tab goes round all four views.
         m.key(KEY_TAB_WL, false, 10, &mut nothing);
         assert_eq!(m.tab, Tab::Svcs);
@@ -2242,7 +3201,11 @@ mod tests {
         let (top, _) = proc_rows(h);
         // Row 0 is the section; row 1 the first application.
         m.click(w, h, 300, top + ROW_H + 4, &mut nothing);
-        assert_eq!(m.selected_row().map(|r| r.name.as_str()), Some("foot"), "by PID, foot (1388) is the first app");
+        assert_eq!(
+            m.selected_row().map(|r| r.name.as_str()),
+            Some("foot"),
+            "by PID, foot (1388) is the first app"
+        );
     }
 
     #[test]
@@ -2280,7 +3243,17 @@ mod tests {
     fn english_is_the_same_monitor_in_other_words() {
         let mut m = sample_mon(Lang::Es);
         m.lang = Lang::En;
-        let sections: Vec<_> = m.items().into_iter().filter_map(|i| if let Item::Section(s) = i { Some(s) } else { None }).collect();
+        let sections: Vec<_> = m
+            .items()
+            .into_iter()
+            .filter_map(|i| {
+                if let Item::Section(s) = i {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+            .collect();
         assert_eq!(sections, ["APPLICATIONS · with a window", "SYSTEM"]);
         m.sel_pid = None;
         m.signal_selected(false, &mut |_| Ok(()));

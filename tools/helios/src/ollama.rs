@@ -281,6 +281,10 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          its «texto», plus one «calcula» labelled «=». The display has to be a «campo» \
          and every key a «boton»: a «texto» is only writing, and a «rect» with an \
          «accion» is a key with nothing written on it.\n\
+         - **A scene can also REMEMBER and COUNT.** A tally is one «campo» starting at \
+         «0» with two keys on it: a «suma» with «1» in «valor» and another with «-1». A \
+         list that can be worked is one «campo» per line, each starting empty, with an \
+         «alterna» key beside it whose «valor» is the mark it puts there.\n\
          - A field's name is also a hole: «{pantalla}» anywhere in a text is what the \
          field called «pantalla» holds right now. Leave «nombre», «accion», «destino» and \
          «valor» out of a scene that is only to be looked at.\n\

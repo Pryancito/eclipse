@@ -37,9 +37,19 @@ pub const MAX_ZONAS: usize = 64;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mensaje {
     /// The output: its size in pixels and its name.
-    Salida { ancho: u32, alto: u32, nombre: String },
+    Salida {
+        ancho: u32,
+        alto: u32,
+        nombre: String,
+    },
     /// A rectangle of the frame: BGRA, `w × h`, LZ4 with its size first.
-    Zona { x: u32, y: u32, w: u32, h: u32, lz4: Vec<u8> },
+    Zona {
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        lz4: Vec<u8>,
+    },
     /// The frame so far is whole: draw it.
     Cuadro,
     /// Something the viewer should show (how it captures, a failure).
@@ -49,7 +59,12 @@ pub enum Mensaje {
     /// An evdev key code, pressed or not.
     Tecla { codigo: u32, pulsada: bool },
     /// XKB modifier state.
-    Mods { pulsados: u32, fijados: u32, bloqueados: u32, grupo: u32 },
+    Mods {
+        pulsados: u32,
+        fijados: u32,
+        bloqueados: u32,
+        grupo: u32,
+    },
     /// The pointer, in the output's pixels.
     Puntero { x: u32, y: u32 },
     /// A button (evdev code), pressed or not.
@@ -81,7 +96,11 @@ impl Mensaje {
         let mut c = Vec::new();
         let u = |c: &mut Vec<u8>, v: u32| c.extend_from_slice(&v.to_be_bytes());
         let tipo = match self {
-            Mensaje::Salida { ancho, alto, nombre } => {
+            Mensaje::Salida {
+                ancho,
+                alto,
+                nombre,
+            } => {
                 u(&mut c, *ancho);
                 u(&mut c, *alto);
                 c.extend_from_slice(nombre.as_bytes());
@@ -108,7 +127,12 @@ impl Mensaje {
                 c.push(*pulsada as u8);
                 TECLA
             }
-            Mensaje::Mods { pulsados, fijados, bloqueados, grupo } => {
+            Mensaje::Mods {
+                pulsados,
+                fijados,
+                bloqueados,
+                grupo,
+            } => {
                 for v in [*pulsados, *fijados, *bloqueados, *grupo] {
                     u(&mut c, v);
                 }
@@ -144,20 +168,52 @@ impl Mensaje {
         Some(match tipo {
             SALIDA => {
                 let (ancho, alto) = (u32_de(c, 0)?, u32_de(c, 4)?);
-                if ancho == 0 || alto == 0 || ancho > MAX_LADO || alto > MAX_LADO || c.len() > 8 + 64 {
+                if ancho == 0
+                    || alto == 0
+                    || ancho > MAX_LADO
+                    || alto > MAX_LADO
+                    || c.len() > 8 + 64
+                {
                     return None;
                 }
-                Mensaje::Salida { ancho, alto, nombre: texto(&c[8..])? }
+                Mensaje::Salida {
+                    ancho,
+                    alto,
+                    nombre: texto(&c[8..])?,
+                }
             }
-            ZONA => Mensaje::Zona { x: u32_de(c, 0)?, y: u32_de(c, 4)?, w: u32_de(c, 8)?, h: u32_de(c, 12)?, lz4: c.get(16..)?.to_vec() },
+            ZONA => Mensaje::Zona {
+                x: u32_de(c, 0)?,
+                y: u32_de(c, 4)?,
+                w: u32_de(c, 8)?,
+                h: u32_de(c, 12)?,
+                lz4: c.get(16..)?.to_vec(),
+            },
             CUADRO if c.is_empty() => Mensaje::Cuadro,
             AVISO if c.len() <= 1024 => Mensaje::Aviso(texto(c)?),
             TECLADO if c.len() <= MAX_KEYMAP => Mensaje::Teclado(texto(c)?),
-            TECLA if c.len() == 5 => Mensaje::Tecla { codigo: u32_de(c, 0)?, pulsada: c[4] != 0 },
-            MODS if c.len() == 16 => Mensaje::Mods { pulsados: u32_de(c, 0)?, fijados: u32_de(c, 4)?, bloqueados: u32_de(c, 8)?, grupo: u32_de(c, 12)? },
-            PUNTERO if c.len() == 8 => Mensaje::Puntero { x: u32_de(c, 0)?, y: u32_de(c, 4)? },
-            BOTON if c.len() == 5 => Mensaje::Boton { codigo: u32_de(c, 0)?, pulsado: c[4] != 0 },
-            RUEDA if c.len() == 5 && c[0] <= 1 => Mensaje::Rueda { eje: c[0], valor: i32::from_be_bytes(c[1..5].try_into().ok()?) },
+            TECLA if c.len() == 5 => Mensaje::Tecla {
+                codigo: u32_de(c, 0)?,
+                pulsada: c[4] != 0,
+            },
+            MODS if c.len() == 16 => Mensaje::Mods {
+                pulsados: u32_de(c, 0)?,
+                fijados: u32_de(c, 4)?,
+                bloqueados: u32_de(c, 8)?,
+                grupo: u32_de(c, 12)?,
+            },
+            PUNTERO if c.len() == 8 => Mensaje::Puntero {
+                x: u32_de(c, 0)?,
+                y: u32_de(c, 4)?,
+            },
+            BOTON if c.len() == 5 => Mensaje::Boton {
+                codigo: u32_de(c, 0)?,
+                pulsado: c[4] != 0,
+            },
+            RUEDA if c.len() == 5 && c[0] <= 1 => Mensaje::Rueda {
+                eje: c[0],
+                valor: i32::from_be_bytes(c[1..5].try_into().ok()?),
+            },
             LISTO if c.is_empty() => Mensaje::Listo,
             _ => return None,
         })
@@ -188,7 +244,8 @@ impl Lector {
         if self.buf.len() < 5 + n {
             return Ok(None);
         }
-        let m = Mensaje::de(self.buf[0], &self.buf[5..5 + n]).ok_or_else(|| format!("mensaje {} no válido", self.buf[0]));
+        let m = Mensaje::de(self.buf[0], &self.buf[5..5 + n])
+            .ok_or_else(|| format!("mensaje {} no válido", self.buf[0]));
         self.buf.drain(..5 + n);
         m.map(Some)
     }
@@ -208,15 +265,28 @@ pub struct Rect {
 impl Rect {
     fn union(self, o: Rect) -> Rect {
         let (x0, y0) = (self.x.min(o.x), self.y.min(o.y));
-        let (x1, y1) = ((self.x + self.w).max(o.x + o.w), (self.y + self.h).max(o.y + o.h));
-        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+        let (x1, y1) = (
+            (self.x + self.w).max(o.x + o.w),
+            (self.y + self.h).max(o.y + o.h),
+        );
+        Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        }
     }
 
     /// Clipped to `w × h`; `None` when nothing is left.
     pub fn dentro(self, w: u32, h: u32) -> Option<Rect> {
         let x1 = self.x.saturating_add(self.w).min(w);
         let y1 = self.y.saturating_add(self.h).min(h);
-        (self.x < x1 && self.y < y1).then(|| Rect { x: self.x, y: self.y, w: x1 - self.x, h: y1 - self.y })
+        (self.x < x1 && self.y < y1).then(|| Rect {
+            x: self.x,
+            y: self.y,
+            w: x1 - self.x,
+            h: y1 - self.y,
+        })
     }
 }
 
@@ -226,7 +296,11 @@ impl Rect {
 /// changed ones joined along each row of squares, at most [`MAX_ZONAS`].
 pub fn cambios(antes: &[u8], ahora: &[u8], w: u32, h: u32, danos: &[Rect]) -> Vec<Rect> {
     let todo = [Rect { x: 0, y: 0, w, h }];
-    let danos: Vec<Rect> = if danos.is_empty() { todo.to_vec() } else { danos.iter().filter_map(|d| d.dentro(w, h)).collect() };
+    let danos: Vec<Rect> = if danos.is_empty() {
+        todo.to_vec()
+    } else {
+        danos.iter().filter_map(|d| d.dentro(w, h)).collect()
+    };
     let (tw, th) = (w.div_ceil(TESELA), h.div_ceil(TESELA));
     let mut marca = vec![false; (tw * th) as usize];
     for d in &danos {
@@ -241,7 +315,14 @@ pub fn cambios(antes: &[u8], ahora: &[u8], w: u32, h: u32, danos: &[Rect]) -> Ve
     for ty in 0..th {
         let mut corrida: Option<Rect> = None;
         for tx in 0..tw {
-            let t = Rect { x: tx * TESELA, y: ty * TESELA, w: TESELA, h: TESELA }.dentro(w, h).unwrap();
+            let t = Rect {
+                x: tx * TESELA,
+                y: ty * TESELA,
+                w: TESELA,
+                h: TESELA,
+            }
+            .dentro(w, h)
+            .unwrap();
             let cambia = marca[(ty * tw + tx) as usize]
                 && (t.y..t.y + t.h).any(|y| {
                     let o = y as usize * fila + t.x as usize * 4;
@@ -275,18 +356,35 @@ pub fn zona(cuadro: &[u8], w: u32, r: Rect) -> Mensaje {
         let o = y as usize * fila + r.x as usize * 4;
         px.extend_from_slice(&cuadro[o..o + r.w as usize * 4]);
     }
-    Mensaje::Zona { x: r.x, y: r.y, w: r.w, h: r.h, lz4: lz4_flex::compress_prepend_size(&px) }
+    Mensaje::Zona {
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+        lz4: lz4_flex::compress_prepend_size(&px),
+    }
 }
 
 /// Puts a [`Mensaje::Zona`] into `cuadro` (`w × h`); `Err` for one that does
 /// not fit or does not decompress to its size.
-pub fn aplica(cuadro: &mut [u8], w: u32, h: u32, x: u32, y: u32, zw: u32, zh: u32, lz4: &[u8]) -> Result<(), String> {
+pub fn aplica(
+    cuadro: &mut [u8],
+    w: u32,
+    h: u32,
+    x: u32,
+    y: u32,
+    zw: u32,
+    zh: u32,
+    lz4: &[u8],
+) -> Result<(), String> {
     let r = Rect { x, y, w: zw, h: zh };
     if r.dentro(w, h) != Some(r) {
         return Err(format!("zona fuera de la pantalla: {zw}×{zh} en {x},{y}"));
     }
     let n = zw as usize * zh as usize * 4;
-    let dice = lz4.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    let dice = lz4
+        .get(..4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
     if dice != Some(n) {
         return Err("zona de tamaño equivocado".into());
     }
@@ -325,7 +423,16 @@ pub fn socket(base: &Path) -> Option<PathBuf> {
             .flatten()
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
-            .filter_map(|e| Some((e.file_name().to_str()?.strip_prefix("wayland-")?.parse::<u32>().ok()?, e.path())))
+            .filter_map(|e| {
+                Some((
+                    e.file_name()
+                        .to_str()?
+                        .strip_prefix("wayland-")?
+                        .parse::<u32>()
+                        .ok()?,
+                    e.path(),
+                ))
+            })
             .collect();
         socks.sort();
         if let Some((_, s)) = socks.into_iter().next() {

@@ -117,7 +117,11 @@ pub const DE_SERIE: &[(&str, &str)] = &[
 pub enum Tipo {
     Elegir,
     SiNo,
-    Numero { min: i64, max: i64, paso: i64 },
+    Numero {
+        min: i64,
+        max: i64,
+        paso: i64,
+    },
     Abrir,
     /// The page of the machine's devices and their drivers
     /// ([`crate::dispositivos`]): its `fichero`/`montar`/`clave` say where
@@ -260,7 +264,11 @@ impl Clave {
         match &self.tipo {
             Tipo::Elegir | Tipo::SiNo => self.valores.iter().any(|x| x.v == v),
             Tipo::Numero { min, max, .. } => v.parse::<i64>().is_ok_and(|n| n >= *min && n <= *max),
-            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad => false,
+            Tipo::Abrir
+            | Tipo::Dispositivos
+            | Tipo::Servicios
+            | Tipo::Aperturas
+            | Tipo::Identidad => false,
         }
     }
 
@@ -288,7 +296,11 @@ impl Clave {
                     .unwrap_or(*min);
                 n.clamp(*min, *max).to_string()
             }
-            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad => String::new(),
+            Tipo::Abrir
+            | Tipo::Dispositivos
+            | Tipo::Servicios
+            | Tipo::Aperturas
+            | Tipo::Identidad => String::new(),
         }
     }
 
@@ -308,7 +320,11 @@ impl Clave {
                 let n = v.parse::<i64>().unwrap_or(*min);
                 (n + dir as i64 * paso).clamp(*min, *max).to_string()
             }
-            Tipo::Abrir | Tipo::Dispositivos | Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad => String::new(),
+            Tipo::Abrir
+            | Tipo::Dispositivos
+            | Tipo::Servicios
+            | Tipo::Aperturas
+            | Tipo::Identidad => String::new(),
         }
     }
 
@@ -423,7 +439,9 @@ fn clave(b: &Bloque) -> Result<Clave, String> {
         Some(f) => return Err(format!("formato desconocido «{f}»")),
     };
     let sin_clave = matches!(tipo, Tipo::Servicios | Tipo::Aperturas | Tipo::Identidad);
-    if !matches!(tipo, Tipo::Abrir | Tipo::Identidad) && (fichero.is_none() || (key.is_none() && !palabra && !sin_clave)) {
+    if !matches!(tipo, Tipo::Abrir | Tipo::Identidad)
+        && (fichero.is_none() || (key.is_none() && !palabra && !sin_clave))
+    {
         return Err("falta «fichero» o «clave»".into());
     }
     let montar = b.get("montar").map(PathBuf::from);
@@ -434,7 +452,11 @@ fn clave(b: &Bloque) -> Result<Clave, String> {
         return Err("«fichero» tiene que ser una ruta absoluta".into());
     }
     // A services page's values are the services it will not turn off.
-    let valores_de = if matches!(tipo, Tipo::Servicios) { "esenciales" } else { "valores" };
+    let valores_de = if matches!(tipo, Tipo::Servicios) {
+        "esenciales"
+    } else {
+        "valores"
+    };
     let mut vals: Vec<Valor> = match b.get(valores_de) {
         Some(s) => valores(s)
             .ok_or("un valor lleva caracteres que no puede llevar")?
@@ -523,10 +545,12 @@ impl Catalogo {
         for b in bloques(text, origen, &mut self.avisos) {
             if let Some(d) = b.cabecera.strip_prefix("driver:") {
                 match crate::dispositivos::Driver::de_campos(d.trim(), |k| b.get(k)) {
-                    Ok(x) if self.drivers.iter().any(|y| y.id == x.id) => self.avisos.push(format!(
-                        "{}: [{}] repetido, se queda el primero",
-                        b.donde, b.cabecera
-                    )),
+                    Ok(x) if self.drivers.iter().any(|y| y.id == x.id) => {
+                        self.avisos.push(format!(
+                            "{}: [{}] repetido, se queda el primero",
+                            b.donde, b.cabecera
+                        ))
+                    }
                     Ok(x) => self.drivers.push(x),
                     Err(why) => self
                         .avisos
@@ -728,7 +752,9 @@ pub fn lee_arranque(cmdline: &str, a: &Arranque, valores: &[Valor]) -> Option<St
 /// it. Every other item is kept as it was, in its order.
 pub fn pon_arranque(cmdline: &str, a: &Arranque, valores: &[Valor], v: &str) -> String {
     let mine = |p: &str| match a {
-        Arranque::Clave(k) => items(p).next().is_some_and(|(x, _)| x.eq_ignore_ascii_case(k)),
+        Arranque::Clave(k) => items(p)
+            .next()
+            .is_some_and(|(x, _)| x.eq_ignore_ascii_case(k)),
         Arranque::Bandera => valores.iter().any(|x| x.v != "auto" && x.v == p.trim()),
     };
     let new = match a {
@@ -821,7 +847,10 @@ pub fn valor_leido(c: &Clave) -> String {
             }
         }
     }
-    let text = c.fichero.as_ref().and_then(|f| std::fs::read_to_string(f).ok());
+    let text = c
+        .fichero
+        .as_ref()
+        .and_then(|f| std::fs::read_to_string(f).ok());
     let raw = match (&text, &c.clave) {
         (Some(t), Some(k)) if c.arranque.is_some() => {
             let line = lee_ultima(t, k).unwrap_or_default();
@@ -847,7 +876,8 @@ pub fn lee_palabra(text: &str) -> Option<String> {
 pub fn montado_en(text: &str, at: &Path) -> bool {
     let at = at.to_string_lossy();
     let at = at.trim_end_matches('/');
-    text.lines().any(|l| l.split_whitespace().nth(1) == Some(at))
+    text.lines()
+        .any(|l| l.split_whitespace().nth(1) == Some(at))
 }
 
 /// What mounts fstab's FAT, btrfs, EclipseFS and NFS lines (the
@@ -879,7 +909,10 @@ pub fn asegura_montaje(at: &Path) -> Result<(), String> {
     if now() {
         return Ok(());
     }
-    if !probados.get_or_insert_with(HashSet::new).insert(at.to_path_buf()) {
+    if !probados
+        .get_or_insert_with(HashSet::new)
+        .insert(at.to_path_buf())
+    {
         return Err(format!("{} no está montada (fstab)", at.display()));
     }
     let _ = std::process::Command::new(FS_MOUNTS)

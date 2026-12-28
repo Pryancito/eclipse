@@ -145,14 +145,26 @@ pub struct Aval {
 
 impl std::fmt::Debug for Aval {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Aval({} {} {}..{} {})", self.uso.nombre(), self.serie, self.desde, self.hasta, self.huella().corta())
+        write!(
+            f,
+            "Aval({} {} {}..{} {})",
+            self.uso.nombre(),
+            self.serie,
+            self.desde,
+            self.hasta,
+            self.huella().corta()
+        )
     }
 }
 
 impl Aval {
     /// What the root signs.
     pub fn mensaje(uso: Uso, serie: u32, desde: u64, hasta: u64, publica: &[u8]) -> Vec<u8> {
-        let mut m = format!("eclipse-aval-1\n{}\n{serie}\n{desde}\n{hasta}\n", uso.nombre()).into_bytes();
+        let mut m = format!(
+            "eclipse-aval-1\n{}\n{serie}\n{desde}\n{hasta}\n",
+            uso.nombre()
+        )
+        .into_bytes();
         m.extend_from_slice(publica);
         m
     }
@@ -162,7 +174,14 @@ impl Aval {
     pub fn firmado(raiz: &[u8; 32], uso: Uso, serie: u32, desde: u64, publica: Vec<u8>) -> Aval {
         let hasta = desde.saturating_add(VIDA);
         let firma = identidad::firma(raiz, &Aval::mensaje(uso, serie, desde, hasta, &publica));
-        Aval { uso, serie, desde, hasta, publica, firma }
+        Aval {
+            uso,
+            serie,
+            desde,
+            hasta,
+            publica,
+            firma,
+        }
     }
 
     /// Whether the root `raiz` signed it, for a key of its job's size.
@@ -170,13 +189,19 @@ impl Aval {
         self.publica.len() == self.uso.largo()
             && self.desde <= self.hasta
             && self.hasta - self.desde <= VIDA
-            && identidad::verifica(raiz, &Aval::mensaje(self.uso, self.serie, self.desde, self.hasta, &self.publica), &self.firma)
+            && identidad::verifica(
+                raiz,
+                &Aval::mensaje(self.uso, self.serie, self.desde, self.hasta, &self.publica),
+                &self.firma,
+            )
     }
 
     /// Whether `ahora` is inside its dates, give or take [`MARGEN`]; always
     /// when the clock is not set.
     pub fn vigente(&self, ahora: u64) -> bool {
-        ahora < FIABLE || (self.desde <= ahora.saturating_add(MARGEN) && ahora <= self.hasta.saturating_add(MARGEN))
+        ahora < FIABLE
+            || (self.desde <= ahora.saturating_add(MARGEN)
+                && ahora <= self.hasta.saturating_add(MARGEN))
     }
 
     /// Seconds left, 0 when it ran out; `None` when the clock is not set.
@@ -223,7 +248,14 @@ impl Aval {
         };
         let publica = parte(uso.largo())?;
         let firma = parte(identidad::FIRMA)?;
-        Some(Aval { uso, serie, desde, hasta, publica, firma })
+        Some(Aval {
+            uso,
+            serie,
+            desde,
+            hasta,
+            publica,
+            firma,
+        })
     }
 
     /// Its file's text.
@@ -329,7 +361,12 @@ pub fn carga(dir: &Path) -> io::Result<Option<Llavero>> {
     };
     let firma = avalada(Uso::Firma)?;
     let cifrado = avalada(Uso::Cifrado)?;
-    Ok(Some(Llavero { raiz: id, raiz_aqui, firma, cifrado }))
+    Ok(Some(Llavero {
+        raiz: id,
+        raiz_aqui,
+        firma,
+        cifrado,
+    }))
 }
 
 /// The folder ready to use: the key of before moved over, a root made the
@@ -359,7 +396,8 @@ pub fn prepara(dir: &Path, ahora: u64) -> io::Result<Llavero> {
             // which machines with the right time turn down, and which
             // `queda` alone would keep for years.
             let gastada = ll.aval(uso).is_none_or(|a| {
-                a.queda(ahora).is_some_and(|q| q < AVISO) || (ahora >= FIABLE && a.desde > ahora.saturating_add(MARGEN))
+                a.queda(ahora).is_some_and(|q| q < AVISO)
+                    || (ahora >= FIABLE && a.desde > ahora.saturating_add(MARGEN))
             });
             if gastada {
                 renueva_sin_cerrojo(dir, uso, ahora)?;
@@ -371,7 +409,12 @@ pub fn prepara(dir: &Path, ahora: u64) -> io::Result<Llavero> {
 
 /// The root's public key beside its seed file `f`, as one line.
 fn escribe_pub(f: &Path, raiz: &Identidad) -> io::Result<()> {
-    let linea = format!("{} {} {}\n", identidad::ALGORITMO, base64(&raiz.publica[..]), identidad::nombre());
+    let linea = format!(
+        "{} {} {}\n",
+        identidad::ALGORITMO,
+        base64(&raiz.publica[..]),
+        identidad::nombre()
+    );
     identidad::escribe_privado(&identidad::fichero_pub(f), &linea)
 }
 
@@ -407,7 +450,11 @@ pub fn cerrojo(dir: &Path) -> io::Result<std::fs::File> {
 /// the root would otherwise start again at 1, and every machine that saw
 /// a higher one would list this one as revoked.
 pub fn serie_nueva(previa: u32, ahora: u64) -> u32 {
-    let piso = if ahora >= FIABLE { ((ahora - FIABLE) / 3600).min(u32::MAX as u64) as u32 } else { 0 };
+    let piso = if ahora >= FIABLE {
+        ((ahora - FIABLE) / 3600).min(u32::MAX as u64) as u32
+    } else {
+        0
+    };
     previa.saturating_add(1).max(piso)
 }
 
@@ -419,15 +466,23 @@ pub fn renueva(dir: &Path, uso: Uso, ahora: u64) -> io::Result<Aval> {
 }
 
 fn renueva_sin_cerrojo(dir: &Path, uso: Uso, ahora: u64) -> io::Result<Aval> {
-    let r = identidad::semilla(&raiz(dir))?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "la llave raíz está apartada"))?;
+    let r = identidad::semilla(&raiz(dir))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "la llave raíz está apartada"))?;
     // An aval there that does not read is not a reason to start the
     // serial again: that is for whoever looks at it to decide.
     let fichero_aval = dir.join(uso.fichero_aval());
     let previa = match std::fs::read_to_string(&fichero_aval) {
-        Ok(t) => Aval::de_texto(&t)
-            .filter(|a| a.uso == uso)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{}: aval ilegible", fichero_aval.display())))?
-            .serie,
+        Ok(t) => {
+            Aval::de_texto(&t)
+                .filter(|a| a.uso == uso)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{}: aval ilegible", fichero_aval.display()),
+                    )
+                })?
+                .serie
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e),
     };
@@ -462,9 +517,13 @@ fn renueva_sin_cerrojo(dir: &Path, uso: Uso, ahora: u64) -> io::Result<Aval> {
 /// until they run out. Only when both keys are there to keep it working.
 pub fn aparta(dir: &Path) -> io::Result<()> {
     let _cerrojo = cerrojo(dir)?;
-    let ll = carga(dir)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sin llave raíz"))?;
+    let ll =
+        carga(dir)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "sin llave raíz"))?;
     if !ll.raiz_aqui {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "la llave raíz ya está apartada"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "la llave raíz ya está apartada",
+        ));
     }
     if ll.firma.is_none() || ll.cifrado.is_none() {
         return Err(io::Error::other("faltan llaves avaladas"));
@@ -504,8 +563,12 @@ fn borra(f: &Path) -> io::Result<()> {
 /// The signing key's seed and aval, for the beacon: `None` when there is no
 /// signing key the root vouches for.
 pub fn para_firmar(dir: &Path) -> io::Result<Option<([u8; 32], Aval, Identidad)>> {
-    let Some(ll) = carga(dir)? else { return Ok(None) };
-    let Some(aval) = ll.firma else { return Ok(None) };
+    let Some(ll) = carga(dir)? else {
+        return Ok(None);
+    };
+    let Some(aval) = ll.firma else {
+        return Ok(None);
+    };
     let Some(s) = identidad::semilla_de::<32>(&dir.join(Uso::Firma.fichero()))? else {
         return Ok(None);
     };
@@ -525,7 +588,10 @@ pub fn lee_series(texto: &str) -> HashMap<Huella, u32> {
 }
 
 pub fn texto_series(series: &HashMap<Huella, u32>) -> String {
-    let mut v: Vec<String> = series.iter().map(|(h, s)| format!("{} {s}\n", h.codigo())).collect();
+    let mut v: Vec<String> = series
+        .iter()
+        .map(|(h, s)| format!("{} {s}\n", h.codigo()))
+        .collect();
     v.sort();
     let mut t = String::from("# lunarpanel --faro: la serie más alta vista de cada máquina.\n");
     t.extend(v);

@@ -48,7 +48,11 @@ fn a_palette_keeps_the_colours_its_comment_cites() {
     assert_eq!(PAL_WIN11.muted, (0xc5, 0xc5, 0xc5), "Win11 secondary text");
     assert_eq!(PAL_WIN11.warn, (0xe8, 0x11, 0x23), "Win11 critical");
     assert_eq!(PAL_TECNO.bar_bg, (0x06, 0x0b, 0x14), "tecno ground");
-    assert_eq!(PAL_TECNO.accent, (0x38, 0xe1, 0xff), "tecno instrument cyan");
+    assert_eq!(
+        PAL_TECNO.accent,
+        (0x38, 0xe1, 0xff),
+        "tecno instrument cyan"
+    );
     assert_eq!(PAL_TECNO.rule, (0x1d, 0x35, 0x50), "tecno plate hairline");
 }
 
@@ -209,7 +213,6 @@ fn a_translucent_bar_is_filled_in_a_way_that_keeps_its_alpha() {
     );
 }
 
-
 #[test]
 fn the_instrument_look_is_exactly_one_look_and_changes_three_things_together() {
     // One flag, because it governs the shape of every plate, the case of
@@ -234,7 +237,11 @@ fn both_meters_measure_the_same_so_the_modules_do_not_shift_between_looks() {
     // and the clock and power HIT BOXES with them, since those are computed
     // from the same running x. That is a mis-click, not a cosmetic drift.
     assert_eq!(METER_W, 27, "the width `metric` reserves for either meter");
-    assert_eq!(METER_CELLS * 4 - 1, METER_W, "the cells do not fill the slot");
+    assert_eq!(
+        METER_CELLS * 4 - 1,
+        METER_W,
+        "the cells do not fill the slot"
+    );
 }
 
 #[test]

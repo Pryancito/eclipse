@@ -9,13 +9,44 @@ pub(crate) fn maquina(s: u8, serie: u32) -> Mias {
     let raiz = [s; 32];
     let semilla_firma = [s.wrapping_add(1); 32];
     let semilla_cifrado = [s.wrapping_add(2); 64];
-    let firma = Aval::firmado(&raiz, Uso::Firma, serie, AHORA, llaves::publica_firma(&semilla_firma));
-    let cifrado = Aval::firmado(&raiz, Uso::Cifrado, serie, AHORA, llaves::publica_cifrado(&semilla_cifrado));
-    Mias { cred: Credencial { raiz: Identidad::de_semilla(&raiz), firma, cifrado }, semilla_firma, semilla_cifrado }
+    let firma = Aval::firmado(
+        &raiz,
+        Uso::Firma,
+        serie,
+        AHORA,
+        llaves::publica_firma(&semilla_firma),
+    );
+    let cifrado = Aval::firmado(
+        &raiz,
+        Uso::Cifrado,
+        serie,
+        AHORA,
+        llaves::publica_cifrado(&semilla_cifrado),
+    );
+    Mias {
+        cred: Credencial {
+            raiz: Identidad::de_semilla(&raiz),
+            firma,
+            cifrado,
+        },
+        semilla_firma,
+        semilla_cifrado,
+    }
 }
 
 /// Runs both ends over a socket pair.
-fn par(a: &Mias, b: &Mias, quiero: Huella, series_a: HashMap<Huella, u32>, series_b: HashMap<Huella, u32>) -> (Result<Hecho, Fallo>, Result<Hecho, Fallo>, UnixStream, UnixStream) {
+fn par(
+    a: &Mias,
+    b: &Mias,
+    quiero: Huella,
+    series_a: HashMap<Huella, u32>,
+    series_b: HashMap<Huella, u32>,
+) -> (
+    Result<Hecho, Fallo>,
+    Result<Hecho, Fallo>,
+    UnixStream,
+    UnixStream,
+) {
     let (mut sa, mut sb) = UnixStream::pair().unwrap();
     let (sa2, sb2) = (sa.try_clone().unwrap(), sb.try_clone().unwrap());
     let b = b.clone();
@@ -46,7 +77,10 @@ fn two_machines_agree_on_keys_and_talk_both_ways() {
     ea.envia(&mut sa, Tipo::Datos, b"hola").unwrap();
     assert_eq!(rb.recibe(&mut sb).unwrap(), (Tipo::Datos, b"hola".to_vec()));
     eb.envia(&mut sb, Tipo::Error, b"adios").unwrap();
-    assert_eq!(ra.recibe(&mut sa).unwrap(), (Tipo::Error, b"adios".to_vec()));
+    assert_eq!(
+        ra.recibe(&mut sa).unwrap(),
+        (Tipo::Error, b"adios".to_vec())
+    );
     // Longer than a record: split, and read back in order.
     let mucho = vec![7u8; MAX_DATOS * 2 + 5];
     ea.envia(&mut sa, Tipo::Datos, &mucho).unwrap();
@@ -62,7 +96,10 @@ fn the_wrong_machine_is_refused_by_both_ends() {
     let (a, b, c) = (maquina(10, 3), maquina(20, 5), maquina(30, 1));
     // A wants C; B answers.
     let (ra, rb, ..) = par(&a, &b, c.huella(), HashMap::new(), HashMap::new());
-    assert!(matches!(rb, Err(Fallo::OtraMaquina)), "B is not who was asked for");
+    assert!(
+        matches!(rb, Err(Fallo::OtraMaquina)),
+        "B is not who was asked for"
+    );
     assert!(ra.is_err());
 }
 
@@ -85,7 +122,13 @@ fn an_aval_from_another_root_is_refused() {
     let a = maquina(10, 3);
     let mut b = maquina(20, 5);
     // B's signing key vouched for by a root that is not B's.
-    b.cred.firma = Aval::firmado(&[99; 32], Uso::Firma, 5, AHORA, llaves::publica_firma(&b.semilla_firma));
+    b.cred.firma = Aval::firmado(
+        &[99; 32],
+        Uso::Firma,
+        5,
+        AHORA,
+        llaves::publica_firma(&b.semilla_firma),
+    );
     let (ra, ..) = par(&a, &b, b.huella(), HashMap::new(), HashMap::new());
     assert!(matches!(ra, Err(Fallo::Credencial(_))));
 }
@@ -97,7 +140,9 @@ fn a_tampered_handshake_or_record_fails() {
     let (mut sa, mut mitm_a) = UnixStream::pair().unwrap();
     let (mut mitm_b, mut sb) = UnixStream::pair().unwrap();
     let bb = b.clone();
-    let hb = std::thread::spawn(move || acoge(&mut sb, &bb, AHORA, &HashMap::new(), &mut Urandom).is_ok());
+    let hb = std::thread::spawn(move || {
+        acoge(&mut sb, &bb, AHORA, &HashMap::new(), &mut Urandom).is_ok()
+    });
     let medio = std::thread::spawn(move || {
         let m1 = lee_trama(&mut mitm_a).unwrap();
         escribe_trama(&mut mitm_b, &m1).unwrap();
@@ -106,7 +151,14 @@ fn a_tampered_handshake_or_record_fails() {
         m2[n - 100] ^= 1;
         escribe_trama(&mut mitm_a, &m2).unwrap();
     });
-    let ra = saluda(&mut sa, &a, &b.huella(), AHORA, &HashMap::new(), &mut Urandom);
+    let ra = saluda(
+        &mut sa,
+        &a,
+        &b.huella(),
+        AHORA,
+        &HashMap::new(),
+        &mut Urandom,
+    );
     assert!(matches!(ra, Err(Fallo::Firma)), "{:?}", ra.err());
     drop(sa);
     medio.join().unwrap();
@@ -178,10 +230,17 @@ fn frames_are_bounded_and_garbage_is_refused() {
     largo.extend_from_slice(&[0; 8]);
     assert!(lee_trama(&mut &largo[..]).is_err());
     let b = maquina(20, 5);
-    for basura in [vec![], b"ESH".to_vec(), b"ESH\x01".to_vec(), vec![0xff; 5000]] {
+    for basura in [
+        vec![],
+        b"ESH".to_vec(),
+        b"ESH\x01".to_vec(),
+        vec![0xff; 5000],
+    ] {
         let (mut sa, mut sb) = UnixStream::pair().unwrap();
         let bb = b.clone();
-        let hb = std::thread::spawn(move || acoge(&mut sb, &bb, AHORA, &HashMap::new(), &mut Urandom).is_err());
+        let hb = std::thread::spawn(move || {
+            acoge(&mut sb, &bb, AHORA, &HashMap::new(), &mut Urandom).is_err()
+        });
         escribe_trama(&mut sa, &basura).unwrap();
         drop(sa);
         assert!(hb.join().unwrap());

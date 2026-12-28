@@ -13,11 +13,23 @@ fn a_services_page_keeps_its_essentials_and_an_openers_page_its_programs() {
     let a = c.claves.iter().find(|k| k.id == "aperturas").unwrap();
     assert_eq!(a.tipo, Tipo::Aperturas);
     let progs: Vec<&str> = a.valores.iter().map(|v| v.v.as_str()).collect();
-    assert_eq!(progs, ["eclipse-edit", "eclipse-view", "eclipse-firefox", "wavplay", "mpg123"]);
+    assert_eq!(
+        progs,
+        [
+            "eclipse-edit",
+            "eclipse-view",
+            "eclipse-firefox",
+            "wavplay",
+            "mpg123"
+        ]
+    );
     assert_eq!(a.etiqueta("eclipse-view", true), "Viewer");
     // Every program the page offers is one the image's table already uses.
     for p in progs {
-        assert!(crate::open::BUILTIN.iter().any(|(_, c)| c.starts_with(p)), "{p}");
+        assert!(
+            crate::open::BUILTIN.iter().any(|(_, c)| c.starts_with(p)),
+            "{p}"
+        );
     }
 }
 
@@ -82,7 +94,25 @@ fn every_shipped_block_is_used_and_none_is_left_out() {
         ]
     );
     let groups: Vec<&str> = c.grupos.iter().map(|g| g.id.as_str()).collect();
-    assert_eq!(groups, ["apariencia", "idioma", "fecha", "red", "sistema", "identidad", "arranque", "escritorio", "fondo", "barra", "avanzado", "dispositivos", "servicios", "aperturas"]);
+    assert_eq!(
+        groups,
+        [
+            "apariencia",
+            "idioma",
+            "fecha",
+            "red",
+            "sistema",
+            "identidad",
+            "arranque",
+            "escritorio",
+            "fondo",
+            "barra",
+            "avanzado",
+            "dispositivos",
+            "servicios",
+            "aperturas"
+        ]
+    );
     for k in &c.claves {
         assert!(!k.en.is_empty(), "[{}] has no English name", k.id);
         assert!(c.grupos.iter().any(|g| g.id == k.grupo && !g.en.is_empty()));
@@ -237,7 +267,10 @@ fn search_matches_either_language_without_accents() {
 
 #[test]
 fn a_one_word_file_is_read_and_written_whole() {
-    assert_eq!(lee_palabra("# sesión\n\n  xorg  extra\n").as_deref(), Some("xorg"));
+    assert_eq!(
+        lee_palabra("# sesión\n\n  xorg  extra\n").as_deref(),
+        Some("xorg")
+    );
     assert_eq!(lee_palabra("\n# nada\n"), None);
     let dir = std::env::temp_dir().join(format!("claves-palabra-{}", std::process::id()));
     let f = dir.join("desktop");
@@ -296,7 +329,12 @@ fn the_desktop_blocks_go_through_eclipse_entorno_and_read_its_file() {
     for &i in &desk {
         let k = &c.claves[i];
         let var = k.clave.as_deref().unwrap();
-        assert_eq!(k.fichero.as_deref(), Some(Path::new("/etc/eclipse/entorno")), "{}", k.id);
+        assert_eq!(
+            k.fichero.as_deref(),
+            Some(Path::new("/etc/eclipse/entorno")),
+            "{}",
+            k.id
+        );
         assert_eq!(
             k.aplicar.as_deref(),
             Some(format!("/usr/local/bin/eclipse-entorno {var} {{}}").as_str()),
@@ -338,11 +376,17 @@ fn a_boot_key_is_read_first_spelling_first_and_written_in_its_place() {
     );
     let smp = Arranque::Clave("smp".into());
     assert_eq!(lee_arranque(line, &smp, &v), None);
-    assert_eq!(pon_arranque(line, &smp, &v, "off"), format!("{line}:smp=off"));
+    assert_eq!(
+        pon_arranque(line, &smp, &v, "off"),
+        format!("{line}:smp=off")
+    );
     assert_eq!(pon_arranque("", &smp, &v, "4"), "smp=4");
     // `ROOTPROC=/bin/busybox?sh` and the like go through untouched.
     let odd = "ROOTPROC=/bin/busybox?sh:LOG=warn";
-    assert_eq!(pon_arranque(odd, &log, &v, "info"), "ROOTPROC=/bin/busybox?sh:LOG=info");
+    assert_eq!(
+        pon_arranque(odd, &log, &v, "info"),
+        "ROOTPROC=/bin/busybox?sh:LOG=info"
+    );
 }
 
 #[test]
@@ -350,7 +394,10 @@ fn a_boot_flag_is_one_of_its_values_or_none() {
     let f = Arranque::Bandera;
     let v = vals("auto nvidia.wlr_vulkan nvidia.wlr_pixman");
     let line = "LOG=error:nvidia.wlr_pixman:nvidia.cuda:nvidia.wlr_vulkan";
-    assert_eq!(lee_arranque(line, &f, &v).as_deref(), Some("nvidia.wlr_pixman"));
+    assert_eq!(
+        lee_arranque(line, &f, &v).as_deref(),
+        Some("nvidia.wlr_pixman")
+    );
     assert_eq!(
         pon_arranque(line, &f, &v, "nvidia.wlr_vulkan"),
         "LOG=error:nvidia.wlr_vulkan:nvidia.cuda"
@@ -368,7 +415,10 @@ fn rboot_conf_is_read_and_written_on_its_last_line() {
         pon_ultima(t, "cmdline", "LOG=error"),
         "# cmdline=x\ncmdline=LOG=info\nresolution=auto\ncmdline=LOG=error\n"
     );
-    assert_eq!(pon_ultima("a=1\n", "cmdline", "LOG=error"), "a=1\ncmdline=LOG=error\n");
+    assert_eq!(
+        pon_ultima("a=1\n", "cmdline", "LOG=error"),
+        "a=1\ncmdline=LOG=error\n"
+    );
 }
 
 #[test]
@@ -434,7 +484,12 @@ fn the_advanced_boot_blocks_edit_rboot_conf_on_the_esp() {
     for i in c.del_grupo(g) {
         let k = &c.claves[i];
         assert!(k.reinicio, "{}", k.id);
-        assert_eq!(k.montar.as_deref(), Some(Path::new("/boot/efi")), "{}", k.id);
+        assert_eq!(
+            k.montar.as_deref(),
+            Some(Path::new("/boot/efi")),
+            "{}",
+            k.id
+        );
         assert_eq!(
             k.fichero.as_deref(),
             Some(Path::new("/boot/efi/EFI/Boot/rboot.conf")),
@@ -442,7 +497,11 @@ fn the_advanced_boot_blocks_edit_rboot_conf_on_the_esp() {
             k.id
         );
     }
-    let r = c.claves.iter().find(|k| k.id == "arranque.renderer").unwrap();
+    let r = c
+        .claves
+        .iter()
+        .find(|k| k.id == "arranque.renderer")
+        .unwrap();
     assert_eq!(r.origen(), "rboot.conf · cmdline · renderer");
 }
 
@@ -454,12 +513,20 @@ fn a_volume_fstab_cannot_mount_is_waited_for_once_not_once_per_setting() {
     for _ in 0..10 {
         assert!(asegura_montaje(at).is_err());
     }
-    assert!(t.elapsed() < std::time::Duration::from_millis(500), "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
     // What the panel reads first does not wait at all.
     let c = Catalogo::de_serie();
     let t = std::time::Instant::now();
     for k in &c.claves {
         let _ = valor_leido(k);
     }
-    assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        t.elapsed()
+    );
 }

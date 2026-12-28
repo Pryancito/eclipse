@@ -61,9 +61,9 @@ use lunarbar::draw::{Canvas, Rgb, GLYPH_H, GLYPH_W};
 use lunarbar::fill_guard;
 use lunarbar::hunter::{self, MediaState, Mode, SendError, Shield, DOMAINS};
 use lunarbar::hunter_export::{self as export, civil_time};
+use lunarbar::hunter_firewall::{self as fw, Dir, Firewall};
 use lunarbar::hunter_media as media;
 use lunarbar::hunter_net::{self as net, NetTable};
-use lunarbar::hunter_firewall::{self as fw, Dir, Firewall};
 use lunarbar::hunter_report::{
     self as report, Feed, Quarantined, Report, Severity, SigFile, Switch,
 };
@@ -193,7 +193,9 @@ fn palette(look: Look) -> &'static Palette {
         Look::Eclipse => &PAL_ECLIPSE,
         Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
-            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
+            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| {
+                p.accent = lunarbar::acento::tinta(p.accent)
+            })
         }
     }
 }
@@ -756,9 +758,7 @@ impl State {
         match e {
             SendError::Denied => self.lang.s(Key::hunt_root_required),
             SendError::Rejected => self.lang.s(Key::hunt_hunter_rejected_the_change),
-            SendError::Unavailable => {
-                self.lang.s(Key::hunt_proc_hunter_not_responding)
-            }
+            SendError::Unavailable => self.lang.s(Key::hunt_proc_hunter_not_responding),
         }
     }
 
@@ -846,11 +846,7 @@ impl State {
                     self.lang.s(Key::file_n_files)
                 )
             } else {
-                format!(
-                    "{} {}",
-                    p.found.len(),
-                    self.lang.s(Key::hunt_threats_found)
-                )
+                format!("{} {}", p.found.len(), self.lang.s(Key::hunt_threats_found))
             };
             self.say(msg, p.failure.is_some() || !p.found.is_empty());
         } else if kind == JobKind::Schedule {
@@ -1060,10 +1056,7 @@ impl State {
             });
         match res {
             Ok(path) => {
-                let m = format!(
-                    "{} {path}",
-                    self.lang.s(Key::hunt_report_saved_to)
-                );
+                let m = format!("{} {path}", self.lang.s(Key::hunt_report_saved_to));
                 self.say(m, false);
             }
             Err(e) => self.say(format!("{name}: {e}"), true),
@@ -1439,7 +1432,11 @@ impl Paint<'_> {
     fn stat(&mut self, x: i32, y: i32, w: i32, caption: &str, value: &str, c: Rgb) {
         let p = self.p;
         self.cv.round_rect(x, y, w, 58, 8, p.field);
-        let caption = if std::ptr::eq(p, palette(Look::Tecno)) { caption.to_uppercase() } else { caption.to_string() };
+        let caption = if std::ptr::eq(p, palette(Look::Tecno)) {
+            caption.to_uppercase()
+        } else {
+            caption.to_string()
+        };
         self.text(&fit(&caption, w - 20), x + 10, y + 8, p.dim);
         self.bold(&fit(value, w - 20), x + 10, y + 32, c);
     }
@@ -1494,8 +1491,7 @@ fn stance(st: &State, r: &Report) -> (String, Rgb) {
         )
     } else if enforcing == DOMAINS.len() {
         (
-            st.lang.s(Key::hunt_protected_everything_enforces)
-                .into(),
+            st.lang.s(Key::hunt_protected_everything_enforces).into(),
             OK,
         )
     } else {
@@ -1538,7 +1534,12 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, st: &State) -> Frame {
         None => (p.dim, false),
     };
     g.cv.shield_icon(PAD, 16, 24, scol, solid);
-    g.bold(if hud { "LUNARHUNTER" } else { "lunarhunter" }, PAD + 32, 20, p.text);
+    g.bold(
+        if hud { "LUNARHUNTER" } else { "lunarhunter" },
+        PAD + 32,
+        20,
+        p.text,
+    );
     let mut ty = HEAD_H + 8;
     for t in Tab::ALL {
         let act = Act::Tab(t);
@@ -1698,7 +1699,11 @@ fn tab_overview(g: &mut Paint, (x, y, w, h): Rect, r: &Report) -> Rect {
     let cards: [(&str, String, Rgb); 8] = [
         (st.lang.s(Key::hunt_events), r.total.to_string(), p.text),
         (st.lang.s(Key::hunt_blocked), s.blocked.to_string(), p.text),
-        (st.lang.s(Key::hunt_warnings), s.warnings.to_string(), p.text),
+        (
+            st.lang.s(Key::hunt_warnings),
+            s.warnings.to_string(),
+            p.text,
+        ),
         (st.lang.s(Key::hunt_critical), s.criticals.to_string(), crit),
         (
             st.lang.s(Key::hunt_signatures),
@@ -1759,7 +1764,14 @@ fn tab_overview(g: &mut Paint, (x, y, w, h): Rect, r: &Report) -> Rect {
             && s.modes[4] == Mode::Enforce
             && s.modes[5] == Mode::Enforce))
         .then_some(Act::Lockdown);
-    bx += g.button(bx, cy, 0, st.lang.s(Key::hunt_lockdown), Style::Danger, lock) + 8;
+    bx += g.button(
+        bx,
+        cy,
+        0,
+        st.lang.s(Key::hunt_lockdown),
+        Style::Danger,
+        lock,
+    ) + 8;
     // Reading only, so it needs no root; and not while a job runs, so the
     // report is not taken halfway through a scan's quarantine. On a row of
     // its own when the window is too narrow for four buttons.
@@ -1814,12 +1826,7 @@ fn media_section(
 ) -> i32 {
     let st = g.st;
     let p = g.p;
-    g.section(
-        x,
-        cy,
-        w,
-        st.lang.s(Key::hunt_removable_devices),
-    );
+    g.section(x, cy, w, st.lang.s(Key::hunt_removable_devices));
     cy += 30;
     let devs = &r.status.media;
     if devs.is_empty() {
@@ -1905,12 +1912,30 @@ fn domain_help(lang: Lang, d: usize) -> &'static str {
 
 fn switch_text(lang: Lang, sw: Switch) -> (&'static str, &'static str) {
     let (name, help) = match sw {
-        Switch::Learning => (Key::hunt_sw_learning, Key::hunt_sw_trust_new_programs_on_first_use),
-        Switch::AnomalyDetection => (Key::hunt_sw_anomaly_detection, Key::hunt_sw_flood_and_fork_bomb_counters),
-        Switch::PrivilegedDeny => (Key::hunt_sw_privileged_deny, Key::hunt_sw_modules_bpf_kexec_ptrace),
-        Switch::RequireHash => (Key::hunt_sw_require_hash, Key::hunt_sw_an_unpinned_program_is_a_violation),
-        Switch::MediaScan => (Key::hunt_sw_scan_usb, Key::hunt_sw_scan_every_stick_on_mount),
-        Switch::MediaLock => (Key::hunt_sw_lock_usb, Key::hunt_sw_nothing_runs_from_usb_unscanned),
+        Switch::Learning => (
+            Key::hunt_sw_learning,
+            Key::hunt_sw_trust_new_programs_on_first_use,
+        ),
+        Switch::AnomalyDetection => (
+            Key::hunt_sw_anomaly_detection,
+            Key::hunt_sw_flood_and_fork_bomb_counters,
+        ),
+        Switch::PrivilegedDeny => (
+            Key::hunt_sw_privileged_deny,
+            Key::hunt_sw_modules_bpf_kexec_ptrace,
+        ),
+        Switch::RequireHash => (
+            Key::hunt_sw_require_hash,
+            Key::hunt_sw_an_unpinned_program_is_a_violation,
+        ),
+        Switch::MediaScan => (
+            Key::hunt_sw_scan_usb,
+            Key::hunt_sw_scan_every_stick_on_mount,
+        ),
+        Switch::MediaLock => (
+            Key::hunt_sw_lock_usb,
+            Key::hunt_sw_nothing_runs_from_usb_unscanned,
+        ),
     };
     (lang.s(name), lang.s(help))
 }
@@ -1987,10 +2012,7 @@ fn tab_protection(g: &mut Paint, (x, y, w, _h): Rect, r: &Report) -> Rect {
     g.button(bx, cy, 0, st.lang.s(Key::hunt_seal_2), Style::Danger, seal);
     cy += BTN_H + 8;
     g.text(
-        &fit(
-            st.lang.s(Key::hunt_sealing_is_one_way),
-            w,
-        ),
+        &fit(st.lang.s(Key::hunt_sealing_is_one_way), w),
         x,
         cy,
         p.dim,
@@ -2079,12 +2101,7 @@ fn tab_scan(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
     g.text(&fit(&roots, w), x, cy, p.dim);
     cy += GLYPH_H + 14;
 
-    g.text(
-        st.lang.s(Key::hunt_automatic_quarantine),
-        x,
-        cy + 6,
-        p.text,
-    );
+    g.text(st.lang.s(Key::hunt_automatic_quarantine), x, cy + 6, p.text);
     g.segments(
         x + 24 * GLYPH_W,
         cy,
@@ -2366,12 +2383,7 @@ fn tab_signatures(g: &mut Paint, (x, y, w, h): Rect, r: &Report) -> Rect {
         cy += ROW_H;
     }
     cy += 8;
-    g.section(
-        x,
-        cy,
-        w,
-        st.lang.s(Key::hunt_feeds_etc_hunter_feeds),
-    );
+    g.section(x, cy, w, st.lang.s(Key::hunt_feeds_etc_hunter_feeds));
     cy += 28;
     if st.feeds.is_empty() {
         g.text(st.lang.s(Key::hunt_none), x, cy, p.dim);
@@ -2453,12 +2465,7 @@ fn tab_programs(g: &mut Paint, (x, y, w, h): Rect, r: &Report) -> (Rect, usize) 
         free(Act::Verify),
     );
     cy += BTN_H + 20;
-    g.section(
-        x,
-        cy,
-        w,
-        st.lang.s(Key::hunt_learned_programs_section),
-    );
+    g.section(x, cy, w, st.lang.s(Key::hunt_learned_programs_section));
     cy += 28;
     let console_h = 5 * (GLYPH_H + 3) + 12;
     let show_console = st
@@ -2494,10 +2501,8 @@ fn tab_programs(g: &mut Paint, (x, y, w, h): Rect, r: &Report) -> (Rect, usize) 
 /// One line on what the firewall's mode does, for the person choosing it.
 fn net_mode_help(st: &State, f: &Firewall) -> String {
     match f.mode {
-        Mode::Off => st.lang.s(Key::hunt_fw_off)
-            .into(),
-        Mode::Report => st.lang.s(Key::hunt_fw_report)
-            .into(),
+        Mode::Off => st.lang.s(Key::hunt_fw_off).into(),
+        Mode::Report => st.lang.s(Key::hunt_fw_report).into(),
         Mode::Enforce => format!(
             "{} {} s{}",
             st.lang.s(Key::hunt_enforce_waits_for_you),
@@ -2512,18 +2517,8 @@ fn tab_firewall(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
     let st = g.st;
     let p = g.p;
     let Some(f) = &st.firewall else {
-        g.bold(
-            st.lang.s(Key::hunt_this_kernel_has_no_firewall),
-            x,
-            y,
-            CRIT,
-        );
-        g.text(
-            st.lang.s(Key::hunt_no_firewall_proc_file),
-            x,
-            y + 28,
-            p.dim,
-        );
+        g.bold(st.lang.s(Key::hunt_this_kernel_has_no_firewall), x, y, CRIT);
+        g.text(st.lang.s(Key::hunt_no_firewall_proc_file), x, y + 28, p.dim);
         return ((0, 0, 0, 0), 0);
     };
     let ok = |a: Act| st.root.then_some(a);
@@ -2531,17 +2526,25 @@ fn tab_firewall(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
     let seg_x = x + w - 3 * SEG_W;
     let mut cy = y;
     g.bold(st.lang.s(Key::net_mode), x, cy + 5, p.text);
-    g.text(&fit(&net_mode_help(st, f), seg_x - x - 70), x + 60, cy + 5, p.dim);
+    g.text(
+        &fit(&net_mode_help(st, f), seg_x - x - 70),
+        x + 60,
+        cy + 5,
+        p.dim,
+    );
     let on = Mode::ALL.iter().position(|&m| m == f.mode).unwrap_or(0);
-    g.segments(seg_x, cy, &modes, on, |_| st.root, |i| Act::NetMode(Mode::ALL[i]));
+    g.segments(
+        seg_x,
+        cy,
+        &modes,
+        on,
+        |_| st.root,
+        |i| Act::NetMode(Mode::ALL[i]),
+    );
     cy += ROW_H + 20;
 
     // ── the questions ──
-    let title = format!(
-        "{} ({})",
-        st.lang.s(Key::hunt_questions),
-        f.questions.len()
-    );
+    let title = format!("{} ({})", st.lang.s(Key::hunt_questions), f.questions.len());
     g.section(x, cy, w, &title);
     cy += 28;
     // The question across the whole card, the details and the answers under
@@ -2651,12 +2654,7 @@ fn tab_firewall(g: &mut Paint, (x, y, w, h): Rect) -> (Rect, usize) {
     let max = f.rules.len().saturating_sub(rows);
     let top = st.scroll.min(max);
     if f.rules.is_empty() {
-        g.text(
-            st.lang.s(Key::hunt_no_rules_yet),
-            x,
-            cy,
-            p.dim,
-        );
+        g.text(st.lang.s(Key::hunt_no_rules_yet), x, cy, p.dim);
     }
     for (k, r) in f.rules.iter().enumerate().skip(top).take(rows) {
         let ry = cy + (k - top) as i32 * row_h;
@@ -2841,7 +2839,11 @@ fn key(st: &mut State, key: u32) {
         k => match key_char(k) {
             Some(c @ '0'..='9') => {
                 // 0 is the tenth tab, as on a keyboard's number row.
-                let i = if c == '0' { 9 } else { (c as u8 - b'1') as usize };
+                let i = if c == '0' {
+                    9
+                } else {
+                    (c as u8 - b'1') as usize
+                };
                 let t = Tab::ALL[i];
                 st.act(Act::Tab(t));
             }
@@ -3433,8 +3435,14 @@ mod tests {
             assert!(has(Act::NetForget(k)), "forget {k}");
         }
         assert!(has(Act::NetMode(Mode::Enforce)));
-        assert!(!has(Act::NetMode(Mode::Report)), "the current mode is lit, not a click");
-        assert_eq!(cli(&["--tab", "cortafuegos"]).unwrap().tab, Some(Tab::Firewall));
+        assert!(
+            !has(Act::NetMode(Mode::Report)),
+            "the current mode is lit, not a click"
+        );
+        assert_eq!(
+            cli(&["--tab", "cortafuegos"]).unwrap().tab,
+            Some(Tab::Firewall)
+        );
     }
 
     #[test]

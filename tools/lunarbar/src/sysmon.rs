@@ -67,14 +67,22 @@ pub fn cmdline_text(raw: &[u8]) -> String {
 
 /// Every process now: its stat and its command line.
 pub fn processes(proc_dir: &Path) -> Vec<(ProcStat, String)> {
-    let Ok(rd) = std::fs::read_dir(proc_dir) else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(proc_dir) else {
+        return Vec::new();
+    };
     let mut out: Vec<(ProcStat, String)> = rd
         .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        })
         .filter_map(|e| {
             let p = e.path();
             let st = parse_pid_stat(&std::fs::read_to_string(p.join("stat")).ok()?)?;
-            let cmd = std::fs::read(p.join("cmdline")).map(|r| cmdline_text(&r)).unwrap_or_default();
+            let cmd = std::fs::read(p.join("cmdline"))
+                .map(|r| cmdline_text(&r))
+                .unwrap_or_default();
             Some((st, cmd))
         })
         .collect();
@@ -102,7 +110,11 @@ pub fn cpu_share(dticks: u64, dt: f64, cpus: usize) -> f32 {
 /// `org.gnome.Nautilus` is `nautilus`, `foot` is `foot`. Case aside, and the
 /// kernel's 15-character comm compared with as much of the name as it holds.
 pub fn app_matches(app_id: &str, comm: &str) -> bool {
-    let a = app_id.rsplit('.').next().unwrap_or(app_id).to_ascii_lowercase();
+    let a = app_id
+        .rsplit('.')
+        .next()
+        .unwrap_or(app_id)
+        .to_ascii_lowercase();
     let c = comm.to_ascii_lowercase();
     !a.is_empty() && (a == c || (c.len() >= 15 && a.starts_with(&c)))
 }
@@ -129,7 +141,11 @@ pub fn parse_cpus(stat: &str) -> Vec<(u64, u64)> {
     stat.lines()
         .filter(|l| l.starts_with("cpu") && l.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
         .map(|l| {
-            let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+            let v: Vec<u64> = l
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|x| x.parse().ok())
+                .collect();
             let total: u64 = v.iter().sum();
             // idle + iowait are not busy.
             let idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
@@ -173,8 +189,14 @@ impl Mem {
 pub fn parse_meminfo(text: &str) -> Mem {
     let mut m = Mem::default();
     for l in text.lines() {
-        let Some((k, v)) = l.split_once(':') else { continue };
-        let v: u64 = v.split_whitespace().next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
+        let v: u64 = v
+            .split_whitespace()
+            .next()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0);
         match k {
             "MemTotal" => m.total = v,
             "MemAvailable" => m.available = v,
@@ -199,7 +221,11 @@ pub fn parse_diskstats(text: &str) -> Vec<(String, u64, u64)> {
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split_whitespace().collect();
-            Some((f.get(2)?.to_string(), f.get(5)?.parse().ok()?, f.get(9)?.parse().ok()?))
+            Some((
+                f.get(2)?.to_string(),
+                f.get(5)?.parse().ok()?,
+                f.get(9)?.parse().ok()?,
+            ))
         })
         .collect();
     all.iter()
@@ -207,7 +233,10 @@ pub fn parse_diskstats(text: &str) -> Vec<(String, u64, u64)> {
             !all.iter().any(|(d, _, _)| {
                 d != n
                     && n.starts_with(d.as_str())
-                    && n[d.len()..].trim_start_matches('p').bytes().all(|b| b.is_ascii_digit())
+                    && n[d.len()..]
+                        .trim_start_matches('p')
+                        .bytes()
+                        .all(|b| b.is_ascii_digit())
             })
         })
         .cloned()
@@ -264,7 +293,9 @@ pub fn last_death(died: Option<u64>, cause: Option<&str>, now: u64, lang: Lang) 
     let cause = death_text(cause?, lang);
     Some(match died {
         Some(at) => {
-            let ago = lang.s(crate::i18n::Key::mon_death_ago).replace("{}", &fmt_secs(now.saturating_sub(at)));
+            let ago = lang
+                .s(crate::i18n::Key::mon_death_ago)
+                .replace("{}", &fmt_secs(now.saturating_sub(at)));
             format!("{cause} · {ago}")
         }
         None => cause,
@@ -317,7 +348,10 @@ impl Verb {
 /// The request file for `verb` on `name`, or None for a name that could not be
 /// one of init's (it would not be a file name either).
 pub fn request_path(ctl: &Path, verb: Verb, name: &str) -> Option<std::path::PathBuf> {
-    let ok = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b));
+    let ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b));
     ok.then(|| ctl.join(format!("{}.{name}", verb.as_str())))
 }
 
@@ -350,7 +384,9 @@ pub fn signal(pid: i32, kill: bool) -> std::io::Result<()> {
 /// nothing.
 pub fn log_tail(path: &Path, n: usize) -> Vec<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let from = len.saturating_sub(16 * 1024);
     if f.seek(SeekFrom::Start(from)).is_err() {
@@ -362,7 +398,11 @@ pub fn log_tail(path: &Path, n: usize) -> Vec<String> {
     let lines: Vec<String> = text
         .lines()
         .skip(usize::from(from > 0))
-        .map(|l| l.chars().map(|c| if c.is_control() { ' ' } else { c }).collect())
+        .map(|l| {
+            l.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        })
         .collect();
     lines[lines.len().saturating_sub(n)..].to_vec()
 }
@@ -409,7 +449,14 @@ pub fn state_word(state: &str, lang: crate::i18n::Lang) -> (&'static str, bool) 
         "idle" => ("sin proceso", "no process", false),
         _ => ("desconocido", "unknown", true),
     };
-    (if lang == crate::i18n::Lang::En { en } else { es }, bad)
+    (
+        if lang == crate::i18n::Lang::En {
+            en
+        } else {
+            es
+        },
+        bad,
+    )
 }
 
 #[cfg(test)]
@@ -420,8 +467,14 @@ mod tests {
     fn a_stat_line_is_read_past_a_comm_with_spaces_and_parens() {
         let line = "1412 (Web Content (x)) S 1 1412 1412 0 -1 4194560 100 0 0 0 2500 300 0 0 20 0 58 0 9000 640000000 156672 18446744073709551615";
         let s = parse_pid_stat(line).unwrap();
-        assert_eq!((s.pid, s.comm.as_str(), s.state, s.ppid), (1412, "Web Content (x)", 'S', 1));
-        assert_eq!((s.ticks, s.threads, s.start, s.rss), (2800, 58, 9000, 156672));
+        assert_eq!(
+            (s.pid, s.comm.as_str(), s.state, s.ppid),
+            (1412, "Web Content (x)", 'S', 1)
+        );
+        assert_eq!(
+            (s.ticks, s.threads, s.start, s.rss),
+            (2800, 58, 9000, 156672)
+        );
         assert!(parse_pid_stat("garbage").is_none());
     }
 
@@ -463,10 +516,22 @@ mod tests {
         let t = "# name\tkind\tstate\tpid\tstarts\tstarted\tlog\texec\nntpd\trespawn\trunning\t455\t1\t1793865120\t/tmp/ntpd.log\t/usr/local/bin/eclipse-ntpd\nmounts\toneshot\tidle\t-\t1\t-\t-\t/bin/mount -a\nbroken\n";
         let s = parse_services(t);
         assert_eq!(s.len(), 2);
-        assert_eq!((s[0].pid, s[0].started, s[0].log.as_deref()), (Some(455), Some(1793865120), Some("/tmp/ntpd.log")));
-        assert_eq!((s[1].pid, s[1].log.clone(), s[1].exec.as_str()), (None, None, "/bin/mount -a"));
-        assert_eq!(state_word("given-up", crate::i18n::Lang::Es), ("abandonado", true));
-        assert_eq!(state_word("given-up", crate::i18n::Lang::En), ("given up", true));
+        assert_eq!(
+            (s[0].pid, s[0].started, s[0].log.as_deref()),
+            (Some(455), Some(1793865120), Some("/tmp/ntpd.log"))
+        );
+        assert_eq!(
+            (s[1].pid, s[1].log.clone(), s[1].exec.as_str()),
+            (None, None, "/bin/mount -a")
+        );
+        assert_eq!(
+            state_word("given-up", crate::i18n::Lang::Es),
+            ("abandonado", true)
+        );
+        assert_eq!(
+            state_word("given-up", crate::i18n::Lang::En),
+            ("given up", true)
+        );
     }
 
     #[test]
@@ -475,8 +540,15 @@ mod tests {
             ublk\trespawn\trunning\t231\t2\t100\t-\t/bin/u\tvirtio-blk@1\t40\thung: served disk\n\
             ntpd\trespawn\trunning\t455\t1\t100\t-\t/bin/n\t-\n";
         let s = parse_services(text);
-        assert_eq!((s[0].died, s[0].cause.as_deref()), (Some(40), Some("hung: served disk")));
-        assert_eq!((s[1].died, s[1].cause.as_deref()), (None, None), "an older init");
+        assert_eq!(
+            (s[0].died, s[0].cause.as_deref()),
+            (Some(40), Some("hung: served disk"))
+        );
+        assert_eq!(
+            (s[1].died, s[1].cause.as_deref()),
+            (None, None),
+            "an older init"
+        );
         assert_eq!(
             last_death(s[0].died, s[0].cause.as_deref(), 220, Lang::Es).unwrap(),
             "colgado (served disk): lo mató el núcleo · fue hace 3 min"
@@ -492,7 +564,10 @@ mod tests {
     #[test]
     fn a_request_names_a_file_init_reads_and_nothing_else() {
         let ctl = Path::new("/run/eclipse-init/ctl");
-        assert_eq!(request_path(ctl, Verb::Stop, "ntpd").unwrap(), Path::new("/run/eclipse-init/ctl/stop.ntpd"));
+        assert_eq!(
+            request_path(ctl, Verb::Stop, "ntpd").unwrap(),
+            Path::new("/run/eclipse-init/ctl/stop.ntpd")
+        );
         assert!(request_path(ctl, Verb::Start, "../x").is_none());
         assert!(request_path(ctl, Verb::Start, "").is_none());
         assert!(signal(1, false).is_err(), "init is not signalled from here");
@@ -504,10 +579,16 @@ mod tests {
         assert!(app_matches("org.gnome.Nautilus", "nautilus"));
         assert!(app_matches("org.libreoffice.LibreOffice", "libreoffice"));
         assert!(app_matches("thunderbird-esr", "thunderbird-esr"));
-        assert!(app_matches("averyveryverylongname", "averyveryverylo"), "the kernel's comm is cut at 15");
+        assert!(
+            app_matches("averyveryverylongname", "averyveryverylo"),
+            "the kernel's comm is cut at 15"
+        );
         assert!(!app_matches("foot", "footclient"));
         assert!(!app_matches("", "x"));
-        assert_eq!(parse_windows("0\tfirefox\tInicio — Mozilla\n1\t\t?\n"), vec![("firefox".into(), "Inicio — Mozilla".into())]);
+        assert_eq!(
+            parse_windows("0\tfirefox\tInicio — Mozilla\n1\t\t?\n"),
+            vec![("firefox".into(), "Inicio — Mozilla".into())]
+        );
     }
 
     #[test]
@@ -520,7 +601,10 @@ mod tests {
         assert_eq!(fmt_kib(612 * 1024, Lang::En), "612 MiB");
         assert_eq!(fmt_secs(3 * 3600 + 12 * 60), "3 h 12 min");
         assert_eq!(fmt_ticks(25_100), "0:04:11");
-        assert_eq!(cmdline_text(b"/usr/bin/foot\0-e\0sh\0"), "/usr/bin/foot -e sh");
+        assert_eq!(
+            cmdline_text(b"/usr/bin/foot\0-e\0sh\0"),
+            "/usr/bin/foot -e sh"
+        );
     }
 
     #[test]
@@ -528,8 +612,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sysmon-tail-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let p = dir.join("x.log");
-        std::fs::write(&p, (0..50).map(|i| format!("línea {i}\n")).collect::<String>()).unwrap();
-        assert_eq!(log_tail(&p, 2), vec!["línea 48".to_string(), "línea 49".to_string()]);
+        std::fs::write(
+            &p,
+            (0..50).map(|i| format!("línea {i}\n")).collect::<String>(),
+        )
+        .unwrap();
+        assert_eq!(
+            log_tail(&p, 2),
+            vec!["línea 48".to_string(), "línea 49".to_string()]
+        );
         assert!(log_tail(&dir.join("no"), 3).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -589,7 +680,11 @@ pub fn parse_kheap(text: &str) -> Kheap {
         Holders,
     }
     let mut sect = Sect::None;
-    let num = |v: &str| v.split_whitespace().next().and_then(|x| x.parse::<u64>().ok());
+    let num = |v: &str| {
+        v.split_whitespace()
+            .next()
+            .and_then(|x| x.parse::<u64>().ok())
+    };
     let hex = |v: &str| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok();
     for l in text.lines() {
         if !l.starts_with(' ') {
@@ -629,7 +724,11 @@ pub fn parse_kheap(text: &str) -> Kheap {
                 let t = t.trim_start_matches("<=").trim();
                 if let Some((size, rest)) = t.split_once("B x") {
                     if let (Ok(size), Some(n)) = (size.trim().parse::<u64>(), num(rest)) {
-                        let list = if sect == Sect::Free { &mut k.free_by_size } else { &mut k.live_by_size };
+                        let list = if sect == Sect::Free {
+                            &mut k.free_by_size
+                        } else {
+                            &mut k.live_by_size
+                        };
                         list.push((size, n));
                     }
                 }
@@ -641,9 +740,10 @@ pub fn parse_kheap(text: &str) -> Kheap {
                 // through to nothing, which is what it is worth here.
                 if let Some((head, site)) = t.split_once("<-") {
                     if let Some((kib, blocks)) = head.trim_start_matches('~').split_once("in") {
-                        if let (Some(kib), Some(blocks)) =
-                            (num(kib.trim_start_matches('~')), num(blocks.trim().trim_start_matches('~')))
-                        {
+                        if let (Some(kib), Some(blocks)) = (
+                            num(kib.trim_start_matches('~')),
+                            num(blocks.trim().trim_start_matches('~')),
+                        ) {
                             k.holders.push((site.trim().to_string(), kib, blocks));
                         }
                     }
@@ -652,7 +752,9 @@ pub fn parse_kheap(text: &str) -> Kheap {
             }
             Sect::None => {}
         }
-        let Some((key, v)) = l.split_once(':') else { continue };
+        let Some((key, v)) = l.split_once(':') else {
+            continue;
+        };
         match key {
             "KernelHeapUsed" => k.used = num(v).unwrap_or(0),
             "KernelHeapTotal" => k.total = num(v).unwrap_or(0),
@@ -690,8 +792,16 @@ mod kheap_tests {
         assert_eq!(
             k.holders,
             vec![
-                ("0xffffff000081593c <a::b::present+0xbcc>".to_string(), 69632, 139264),
-                ("0xffffff000081485a <a::b::new+0x9a>".to_string(), 4098, 1024),
+                (
+                    "0xffffff000081593c <a::b::present+0xbcc>".to_string(),
+                    69632,
+                    139264
+                ),
+                (
+                    "0xffffff000081485a <a::b::new+0x9a>".to_string(),
+                    4098,
+                    1024
+                ),
             ]
         );
         // "(37 samples found no slot)" has no site and is not a holder, and
@@ -736,14 +846,21 @@ memfd: created=1 live=0 live_bytes=0 MiB
         assert_eq!(k.given_back, 32768);
         assert_eq!(k.grow_refusals, "0 (never refused)");
         assert_eq!(k.free_by_size, vec![(16, 3), (268435456, 1)]);
-        assert_eq!(k.regions, vec![(0xffffff0000200000, 0xffffff0020200000), (0xffff800100000000, 0xffff800102000000)]);
+        assert_eq!(
+            k.regions,
+            vec![
+                (0xffffff0000200000, 0xffffff0020200000),
+                (0xffff800100000000, 0xffff800102000000)
+            ]
+        );
         assert_eq!(k.live_by_size, vec![(64, 1200), (4096, 30)]);
         assert_eq!(k.rounding_pct(), 33);
     }
 
     #[test]
     fn a_busy_heap_and_an_old_kernel_still_read() {
-        let k = parse_kheap("KernelHeapUsed: 1 kB\nKernelHeapTotal: 2 kB\nKernelHeapRounded: - kB\n");
+        let k =
+            parse_kheap("KernelHeapUsed: 1 kB\nKernelHeapTotal: 2 kB\nKernelHeapRounded: - kB\n");
         assert_eq!(k.rounded, None);
         assert_eq!(k.rounding_pct(), 0);
         assert!(parse_kheap("").is_empty());

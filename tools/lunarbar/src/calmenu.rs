@@ -116,13 +116,28 @@ pub fn draw(
     let ay = py + (header_h - ts) / 2;
     cv.triangle_h(px + 16, ay, ts, true, pal().accent);
     cv.triangle_h(px + pw - 16 - ts, ay, ts, false, pal().accent);
-    let title = format!("{} {}", i18n::Lang::current().month_full()[month as usize % 12], year);
+    let title = format!(
+        "{} {}",
+        i18n::Lang::current().month_full()[month as usize % 12],
+        year
+    );
     let title = if tecno() { title.to_uppercase() } else { title };
     let tw = Canvas::text_width(&title);
-    cv.text_bold(&title, px + (pw - tw) / 2, py + (header_h - GLYPH_H) / 2, pal().text);
+    cv.text_bold(
+        &title,
+        px + (pw - tw) / 2,
+        py + (header_h - GLYPH_H) / 2,
+        pal().text,
+    );
     let mut hits = vec![
         (px + 4, py, px + 44, py + header_h, Action::PrevMonth),
-        (px + pw - 44, py, px + pw - 4, py + header_h, Action::NextMonth),
+        (
+            px + pw - 44,
+            py,
+            px + pw - 4,
+            py + header_h,
+            Action::NextMonth,
+        ),
     ];
 
     // Weekday header, Monday-first, and the week column's own.
@@ -132,10 +147,23 @@ pub fn draw(
         i18n::Lang::Es => "s",
         i18n::Lang::En => "w",
     };
-    let wk = if tecno() { wk.to_uppercase() } else { wk.to_string() };
-    cv.text(&wk, px + CAL_PAD + (WEEK_W - Canvas::text_width(&wk)) / 2, hy, pal().rule);
+    let wk = if tecno() {
+        wk.to_uppercase()
+    } else {
+        wk.to_string()
+    };
+    cv.text(
+        &wk,
+        px + CAL_PAD + (WEEK_W - Canvas::text_width(&wk)) / 2,
+        hy,
+        pal().rule,
+    );
     for (i, wd) in i18n::Lang::current().weekday_mon_first().iter().enumerate() {
-        let wd = &if tecno() { wd.to_uppercase() } else { wd.to_string() };
+        let wd = &if tecno() {
+            wd.to_uppercase()
+        } else {
+            wd.to_string()
+        };
         let x = gx + i as i32 * cell_w + (cell_w - Canvas::text_width(wd)) / 2;
         cv.text(wd, x, hy, if i >= 5 { weekend } else { pal().dim });
     }
@@ -151,7 +179,12 @@ pub fn draw(
         let d = (row * 7 - first + 1).max(1) as u32;
         let s = iso_week(year, month, d).to_string();
         let y = gy + row * cell_h + (cell_h - GLYPH_H) / 2;
-        cv.text(&s, px + CAL_PAD + (WEEK_W - Canvas::text_width(&s)) / 2, y, pal().rule);
+        cv.text(
+            &s,
+            px + CAL_PAD + (WEEK_W - Canvas::text_width(&s)) / 2,
+            y,
+            pal().rule,
+        );
     }
     cv.fill_rect_a(gx - 3, gy + 2, 1, rows * cell_h - 4, pal().rule, 0.5);
     for d in 1..=ndays {
@@ -164,12 +197,29 @@ pub fn draw(
         let dy = y + (cell_h - GLYPH_H) / 2;
         let is_today = today == Some((year, month, d as u32));
         if hover == Some(d as u32) && !is_today {
-            plate_a(cv, x + 2, y + 1, cell_w - 4, cell_h - 2, 6, pal().accent, 0.16);
+            plate_a(
+                cv,
+                x + 2,
+                y + 1,
+                cell_w - 4,
+                cell_h - 2,
+                6,
+                pal().accent,
+                0.16,
+            );
             cv.fill_rect_a(x + 2, y + cell_h - 3, cell_w - 4, 1, pal().accent, 0.9);
         }
         if is_today && tecno() {
             // A's focus: the gold brackets, small, around today.
-            plate(cv, x + 2, y + 1, cell_w - 4, cell_h - 2, 0, pal().btn_active);
+            plate(
+                cv,
+                x + 2,
+                y + 1,
+                cell_w - 4,
+                cell_h - 2,
+                0,
+                pal().btn_active,
+            );
             cv.brackets(x + 2, y + 1, cell_w - 4, cell_h - 2, 4, 1, TECNO_GOLD);
             cv.text_bold(&s, tx, dy, pal().white);
         } else if is_today {
@@ -201,7 +251,12 @@ pub fn draw(
     cv.fill_rect_a(bx + bh, by + bh - 1, bw - bh, 1, edge, 1.0);
     cv.fill_rect_a(bx + bw - 1, by, 1, bh, edge, 1.0);
     cv.fill_rect_a(bx + 1, by + 1, bw - 2, bh - 2, pal().pill, 1.0);
-    cv.text(&label, bx + 8, by + (bh - GLYPH_H) / 2, if away { pal().accent } else { pal().dim });
+    cv.text(
+        &label,
+        bx + 8,
+        by + (bh - GLYPH_H) / 2,
+        if away { pal().accent } else { pal().dim },
+    );
     hits.push((bx, by, bx + bw, by + bh, Action::CalToday));
     let shown = match (hover, today) {
         (Some(d), _) => Some((year, month, d)),
@@ -216,7 +271,16 @@ pub fn draw(
         } else {
             s
         };
-        cv.text(&s, px + 14, fy + (FOOT_H - GLYPH_H) / 2, if hover.is_some() { pal().text } else { pal().muted });
+        cv.text(
+            &s,
+            px + 14,
+            fy + (FOOT_H - GLYPH_H) / 2,
+            if hover.is_some() {
+                pal().text
+            } else {
+                pal().muted
+            },
+        );
     }
     hits
 }
@@ -242,7 +306,11 @@ impl State {
         let Some((ty, tm, _)) = sysinfo::today() else {
             return;
         };
-        if let Some(Popup { kind: PopupKind::Calendar { year, month, hover }, .. }) = self.popup.as_mut() {
+        if let Some(Popup {
+            kind: PopupKind::Calendar { year, month, hover },
+            ..
+        }) = self.popup.as_mut()
+        {
             (*year, *month, *hover) = (ty, tm, None);
         }
         self.render_popup(qh);
@@ -261,7 +329,14 @@ mod tests {
         // 2024-12-30 (Monday) is week 1 of 2025.
         assert_eq!(iso_week(2024, 11, 30), 1);
         // 2026-11-05 is a Thursday in week 45, day 309.
-        assert_eq!((weekday(2026, 10, 5), iso_week(2026, 10, 5), day_of_year(2026, 10, 5)), (3, 45, 309));
+        assert_eq!(
+            (
+                weekday(2026, 10, 5),
+                iso_week(2026, 10, 5),
+                day_of_year(2026, 10, 5)
+            ),
+            (3, 45, 309)
+        );
         assert_eq!(day_of_year(2024, 11, 31), 366);
     }
 

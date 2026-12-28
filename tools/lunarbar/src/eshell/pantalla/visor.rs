@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
 use wayland_protocols::xdg::decoration::zv1::client::{
@@ -97,7 +98,10 @@ impl Vista {
         }
         let (aw, ah) = (w.max(1) as f32, (h - BARRA_H).max(1) as f32);
         let s = (aw / self.ancho as f32).min(ah / self.alto as f32);
-        let (dw, dh) = ((self.ancho as f32 * s) as i32, (self.alto as f32 * s) as i32);
+        let (dw, dh) = (
+            (self.ancho as f32 * s) as i32,
+            (self.alto as f32 * s) as i32,
+        );
         ((w - dw) / 2, BARRA_H + (h - BARRA_H - dh) / 2, s)
     }
 
@@ -105,7 +109,8 @@ impl Vista {
     pub fn al_otro(&self, w: i32, h: i32, x: f64, y: f64) -> Option<(u32, u32)> {
         let (ox, oy, s) = self.encaje(w, h);
         let (rx, ry) = ((x - ox as f64) / s as f64, (y - oy as f64) / s as f64);
-        (rx >= 0.0 && ry >= 0.0 && rx < self.ancho as f64 && ry < self.alto as f64).then(|| (rx as u32, ry as u32))
+        (rx >= 0.0 && ry >= 0.0 && rx < self.ancho as f64 && ry < self.alto as f64)
+            .then(|| (rx as u32, ry as u32))
     }
 
     /// The window, `w × h`, into `dst` (ARGB8888 rows of `w * 4`).
@@ -117,8 +122,13 @@ impl Vista {
         }
         if self.ancho > 0 && self.cuadro.len() == self.ancho as usize * self.alto as usize * 4 {
             let (ox, oy, s) = self.encaje(w as i32, h as i32);
-            let (dw, dh) = ((self.ancho as f32 * s) as usize, (self.alto as f32 * s) as usize);
-            let xs: Vec<usize> = (0..dw).map(|x| ((x as f32 / s) as usize).min(self.ancho as usize - 1) * 4).collect();
+            let (dw, dh) = (
+                (self.ancho as f32 * s) as usize,
+                (self.alto as f32 * s) as usize,
+            );
+            let xs: Vec<usize> = (0..dw)
+                .map(|x| ((x as f32 / s) as usize).min(self.ancho as usize - 1) * 4)
+                .collect();
             let fila = self.ancho as usize * 4;
             for y in 0..dh {
                 let ty = oy as usize + y;
@@ -151,17 +161,34 @@ impl Vista {
             x += cv.text(&self.codigo, x, ty, i.gold) + 8;
             let (_, _, s) = self.encaje(w as i32, h as i32);
             let medida = if self.ancho > 0 {
-                format!("· {} {}×{} · {} %", self.salida, self.ancho, self.alto, (s * 100.0).round() as u32)
+                format!(
+                    "· {} {}×{} · {} %",
+                    self.salida,
+                    self.ancho,
+                    self.alto,
+                    (s * 100.0).round() as u32
+                )
             } else {
                 format!("· {}", self.lang.s(Key::esh_waiting))
             };
             x += cv.text(&medida, x, ty, i.muted) + 16;
-            let ritmo = self.lang.decimals(format!("{} fps · {:.1} Mb/s", self.fps, self.mbps));
+            let ritmo = self
+                .lang
+                .decimals(format!("{} fps · {:.1} Mb/s", self.fps, self.mbps));
             x += cv.text(&ritmo, x, ty, if self.fps > 0 { i.ok } else { i.muted }) + 16;
-            let derecha = if self.capturado { self.lang.s(Key::esh_release_kbd) } else { self.lang.s(Key::esh_click_capture) };
+            let derecha = if self.capturado {
+                self.lang.s(Key::esh_release_kbd)
+            } else {
+                self.lang.s(Key::esh_click_capture)
+            };
             let dw = Canvas::text_width(derecha);
             if x + dw + 10 < w as i32 {
-                cv.text(derecha, w as i32 - dw - 10, ty, if self.capturado { i.muted } else { i.gold });
+                cv.text(
+                    derecha,
+                    w as i32 - dw - 10,
+                    ty,
+                    if self.capturado { i.muted } else { i.gold },
+                );
             }
             cv.blit_argb(&mut dst[..w * BARRA_H as usize * 4]);
         }
@@ -202,7 +229,11 @@ impl Ventana {
         if self.lienzos.first().is_some_and(|l| l.len != len) {
             self.lienzos.clear();
         }
-        if let Some(k) = self.lienzos.iter().position(|l| l.libre.load(std::sync::atomic::Ordering::Acquire)) {
+        if let Some(k) = self
+            .lienzos
+            .iter()
+            .position(|l| l.libre.load(std::sync::atomic::Ordering::Acquire))
+        {
             return Some(k);
         }
         if self.lienzos.len() >= 2 {
@@ -214,7 +245,13 @@ impl Ventana {
         let libre = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let buf = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, qh, libre.clone());
         pool.destroy();
-        self.lienzos.push(Lienzo { buf, map, len, libre, _fd: fd });
+        self.lienzos.push(Lienzo {
+            buf,
+            map,
+            len,
+            libre,
+            _fd: fd,
+        });
         Some(self.lienzos.len() - 1)
     }
 
@@ -223,7 +260,9 @@ impl Ventana {
             return;
         }
         let Some(k) = self.lienzo(qh) else { return };
-        let Some(surface) = self.surface.clone() else { return };
+        let Some(surface) = self.surface.clone() else {
+            return;
+        };
         let l = &self.lienzos[k];
         // SAFETY: the buffer's mapping, not in the compositor's hands (free).
         let dst = unsafe { std::slice::from_raw_parts_mut(l.map, l.len) };
@@ -238,21 +277,44 @@ impl Ventana {
     /// Lets go, on the other machine, of every key held down here.
     fn suelta_teclas(&mut self) {
         for c in std::mem::take(&mut self.pulsadas) {
-            self.sale.push(Mensaje::Tecla { codigo: c, pulsada: false });
+            self.sale.push(Mensaje::Tecla {
+                codigo: c,
+                pulsada: false,
+            });
         }
-        self.sale.push(Mensaje::Mods { pulsados: 0, fijados: 0, bloqueados: 0, grupo: 0 });
+        self.sale.push(Mensaje::Mods {
+            pulsados: 0,
+            fijados: 0,
+            bloqueados: 0,
+            grupo: 0,
+        });
     }
 }
 
 /// The window for a session already open as `MODO_PANTALLA`: runs until the
 /// window is closed or the other side ends it; the session's exit code.
-pub fn visor(s: &TcpStream, envia: Arc<Mutex<Envia>>, recibe: Recibe, nombre: &str, codigo: &str) -> Result<i32, String> {
-    let conn = Connection::connect_to_env().map_err(|_| "eshell --wayland necesita un escritorio Wayland en esta máquina".to_string())?;
+pub fn visor(
+    s: &TcpStream,
+    envia: Arc<Mutex<Envia>>,
+    recibe: Recibe,
+    nombre: &str,
+    codigo: &str,
+) -> Result<i32, String> {
+    let conn = Connection::connect_to_env().map_err(|_| {
+        "eshell --wayland necesita un escritorio Wayland en esta máquina".to_string()
+    })?;
     visor_en(conn, s, envia, recibe, nombre, codigo)
 }
 
 /// [`visor`] on the display `conn`.
-pub fn visor_en(conn: Connection, s: &TcpStream, envia: Arc<Mutex<Envia>>, mut recibe: Recibe, nombre: &str, codigo: &str) -> Result<i32, String> {
+pub fn visor_en(
+    conn: Connection,
+    s: &TcpStream,
+    envia: Arc<Mutex<Envia>>,
+    mut recibe: Recibe,
+    nombre: &str,
+    codigo: &str,
+) -> Result<i32, String> {
     let mut cola = conn.new_event_queue();
     let qh = cola.handle();
     conn.display().get_registry(&qh, ());
@@ -367,7 +429,10 @@ pub fn visor_en(conn: Connection, s: &TcpStream, envia: Arc<Mutex<Envia>>, mut r
             return true;
         }
         let b: Vec<u8> = sale.drain(..).flat_map(|m| m.bytes()).collect();
-        envia.lock().map(|mut e| e.envia(&mut &*s, Tipo::Datos, &b).is_ok()).unwrap_or(false)
+        envia
+            .lock()
+            .map(|mut e| e.envia(&mut &*s, Tipo::Datos, &b).is_ok())
+            .unwrap_or(false)
     };
 
     let mut codigo_fin = None;
@@ -385,10 +450,20 @@ pub fn visor_en(conn: Connection, s: &TcpStream, envia: Arc<Mutex<Envia>>, mut r
             break;
         }
         vacia(&conn)?;
-        let Some(guarda) = cola.prepare_read() else { continue };
+        let Some(guarda) = cola.prepare_read() else {
+            continue;
+        };
         let mut fds = [
-            libc::pollfd { fd: guarda.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: timbre.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: guarda.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: timbre.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         // SAFETY: two pollfds alive across the call; wake each second for the bar.
         let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, 1000) };
@@ -403,7 +478,11 @@ pub fn visor_en(conn: Connection, s: &TcpStream, envia: Arc<Mutex<Envia>>, mut r
             while let Ok(l) = rx.try_recv() {
                 match l {
                     Llega::Bytes(n) => bytes += n,
-                    Llega::Mensaje(Mensaje::Salida { ancho, alto, nombre }) => {
+                    Llega::Mensaje(Mensaje::Salida {
+                        ancho,
+                        alto,
+                        nombre,
+                    }) => {
                         v.vista.ancho = ancho;
                         v.vista.alto = alto;
                         v.vista.salida = nombre;
@@ -411,7 +490,16 @@ pub fn visor_en(conn: Connection, s: &TcpStream, envia: Arc<Mutex<Envia>>, mut r
                         v.sucio = true;
                     }
                     Llega::Mensaje(Mensaje::Zona { x, y, w, h, lz4 }) => {
-                        if let Err(e) = aplica(&mut v.vista.cuadro, v.vista.ancho, v.vista.alto, x, y, w, h, &lz4) {
+                        if let Err(e) = aplica(
+                            &mut v.vista.cuadro,
+                            v.vista.ancho,
+                            v.vista.alto,
+                            x,
+                            y,
+                            w,
+                            h,
+                            &lz4,
+                        ) {
                             eprintln!("✗ eshell: {e}\r");
                             codigo_fin = Some(255);
                         }
@@ -452,14 +540,28 @@ pub fn visor_en(conn: Connection, s: &TcpStream, envia: Arc<Mutex<Envia>>, mut r
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Ventana {
-    fn event(v: &mut Self, reg: &wl_registry::WlRegistry, ev: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_registry::Event::Global { name, interface, version } = ev {
+    fn event(
+        v: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        ev: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+        {
             match interface.as_str() {
                 "wl_compositor" => v.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => v.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => v.wm = Some(reg.bind(name, version.min(2), qh, ())),
                 "zxdg_decoration_manager_v1" => v.deco = Some(reg.bind(name, 1, qh, ())),
-                "wl_seat" if v.seat.is_none() => v.seat = Some(reg.bind(name, version.min(5), qh, ())),
+                "wl_seat" if v.seat.is_none() => {
+                    v.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
                 _ => {}
             }
         }
@@ -467,7 +569,14 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Ventana {
 }
 
 impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Ventana {
-    fn event(_: &mut Self, wm: &xdg_wm_base::XdgWmBase, ev: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        _: &mut Self,
+        wm: &xdg_wm_base::XdgWmBase,
+        ev: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let xdg_wm_base::Event::Ping { serial } = ev {
             wm.pong(serial);
         }
@@ -475,7 +584,14 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Ventana {
 }
 
 impl Dispatch<xdg_surface::XdgSurface, ()> for Ventana {
-    fn event(v: &mut Self, xs: &xdg_surface::XdgSurface, ev: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        v: &mut Self,
+        xs: &xdg_surface::XdgSurface,
+        ev: xdg_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let xdg_surface::Event::Configure { serial } = ev {
             xs.ack_configure(serial);
             v.configurada = true;
@@ -485,7 +601,14 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Ventana {
 }
 
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Ventana {
-    fn event(v: &mut Self, _: &xdg_toplevel::XdgToplevel, ev: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        v: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        ev: xdg_toplevel::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match ev {
             xdg_toplevel::Event::Configure { width, height, .. } => {
                 if width > 0 && height > 0 {
@@ -499,8 +622,18 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Ventana {
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for Ventana {
-    fn event(v: &mut Self, seat: &wl_seat::WlSeat, ev: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = ev {
+    fn event(
+        v: &mut Self,
+        seat: &wl_seat::WlSeat,
+        ev: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = ev
+        {
             if caps.contains(wl_seat::Capability::Keyboard) && v.teclado.is_none() {
                 v.teclado = Some(seat.get_keyboard(qh, ()));
             }
@@ -512,15 +645,30 @@ impl Dispatch<wl_seat::WlSeat, ()> for Ventana {
 }
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
-    fn event(v: &mut Self, _: &wl_keyboard::WlKeyboard, ev: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        v: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        ev: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match ev {
-            wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
                 if let Some(t) = lee_keymap(fd, size as usize) {
                     v.sale.push(Mensaje::Teclado(t));
                 }
             }
             wl_keyboard::Event::Leave { .. } => v.suelta_teclas(),
-            wl_keyboard::Event::Key { key, state: WEnum::Value(st), .. } => {
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(st),
+                ..
+            } => {
                 let pulsada = st == wl_keyboard::KeyState::Pressed;
                 match key {
                     KEY_LEFTCTRL | KEY_RIGHTCTRL => v.ctrl = pulsada,
@@ -555,10 +703,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
                 } else if !v.pulsadas.remove(&key) {
                     return;
                 }
-                v.sale.push(Mensaje::Tecla { codigo: key, pulsada });
+                v.sale.push(Mensaje::Tecla {
+                    codigo: key,
+                    pulsada,
+                });
             }
-            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } if v.vista.capturado => {
-                v.sale.push(Mensaje::Mods { pulsados: mods_depressed, fijados: mods_latched, bloqueados: mods_locked, grupo: group });
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } if v.vista.capturado => {
+                v.sale.push(Mensaje::Mods {
+                    pulsados: mods_depressed,
+                    fijados: mods_latched,
+                    bloqueados: mods_locked,
+                    grupo: group,
+                });
             }
             _ => {}
         }
@@ -571,7 +733,16 @@ fn lee_keymap(fd: OwnedFd, size: usize) -> Option<String> {
         return None;
     }
     // SAFETY: a read-only private mapping of the fd the compositor sent.
-    let m = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_PRIVATE, fd.as_raw_fd(), 0) };
+    let m = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
     if m == libc::MAP_FAILED {
         return None;
     }
@@ -582,15 +753,35 @@ fn lee_keymap(fd: OwnedFd, size: usize) -> Option<String> {
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for Ventana {
-    fn event(v: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        v: &mut Self,
+        _: &wl_pointer::WlPointer,
+        ev: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match ev {
-            wl_pointer::Event::Enter { surface_x, surface_y, .. } | wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
                 v.raton = (surface_x, surface_y);
                 if let Some((x, y)) = v.vista.al_otro(v.w, v.h, surface_x, surface_y) {
                     v.sale.push(Mensaje::Puntero { x, y });
                 }
             }
-            wl_pointer::Event::Button { button, state: WEnum::Value(st), .. } => {
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(st),
+                ..
+            } => {
                 let pulsado = st == wl_pointer::ButtonState::Pressed;
                 let dentro = v.vista.al_otro(v.w, v.h, v.raton.0, v.raton.1).is_some();
                 if pulsado && dentro && !v.vista.capturado {
@@ -600,13 +791,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ventana {
                     return;
                 }
                 if dentro || !pulsado {
-                    v.sale.push(Mensaje::Boton { codigo: button, pulsado });
+                    v.sale.push(Mensaje::Boton {
+                        codigo: button,
+                        pulsado,
+                    });
                 }
             }
-            wl_pointer::Event::Axis { axis: WEnum::Value(eje), value, .. } => {
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(eje),
+                value,
+                ..
+            } => {
                 if v.vista.al_otro(v.w, v.h, v.raton.0, v.raton.1).is_some() {
                     let eje = (eje == wl_pointer::Axis::HorizontalScroll) as u8;
-                    v.sale.push(Mensaje::Rueda { eje, valor: (value * 256.0) as i32 });
+                    v.sale.push(Mensaje::Rueda {
+                        eje,
+                        valor: (value * 256.0) as i32,
+                    });
                 }
             }
             _ => {}
@@ -615,7 +816,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ventana {
 }
 
 impl Dispatch<wl_buffer::WlBuffer, Arc<std::sync::atomic::AtomicBool>> for Ventana {
-    fn event(_: &mut Self, _: &wl_buffer::WlBuffer, ev: wl_buffer::Event, libre: &Arc<std::sync::atomic::AtomicBool>, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        ev: wl_buffer::Event,
+        libre: &Arc<std::sync::atomic::AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         if let wl_buffer::Event::Release = ev {
             libre.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -623,7 +831,15 @@ impl Dispatch<wl_buffer::WlBuffer, Arc<std::sync::atomic::AtomicBool>> for Venta
 }
 
 impl Dispatch<ZxdgToplevelDecorationV1, ()> for Ventana {
-    fn event(_: &mut Self, _: &ZxdgToplevelDecorationV1, _: zxdg_toplevel_decoration_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &ZxdgToplevelDecorationV1,
+        _: zxdg_toplevel_decoration_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 wayland_client::delegate_noop!(Ventana: ignore wl_compositor::WlCompositor);

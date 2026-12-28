@@ -189,7 +189,11 @@ struct Sink {
 
 impl popsicle::Progress for Sink {
     fn message(&mut self, kind: &str, message: &str) {
-        let _ = self.tx.send(Note::Message(self.which, kind.to_string(), message.to_string()));
+        let _ = self.tx.send(Note::Message(
+            self.which,
+            kind.to_string(),
+            message.to_string(),
+        ));
     }
 
     fn finish(&mut self) {
@@ -234,7 +238,11 @@ impl Burner {
             .as_ref()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .filter(|p| p.is_dir())
-            .unwrap_or_else(|| std::env::var("HOME").map(PathBuf::from).unwrap_or_else(|_| "/".into()));
+            .unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| "/".into())
+            });
         let mut b = Burner {
             lang: Lang::current(),
             image,
@@ -300,7 +308,12 @@ impl Burner {
     }
 
     fn marked_sticks(&self) -> Vec<&Stick> {
-        self.sticks.iter().zip(&self.marked).filter(|(_, m)| **m).map(|(s, _)| s).collect()
+        self.sticks
+            .iter()
+            .zip(&self.marked)
+            .filter(|(_, m)| **m)
+            .map(|(s, _)| s)
+            .collect()
     }
 
     /// Why the writing cannot start, or None when it can.
@@ -391,7 +404,11 @@ impl Burner {
                 self.focus = Focus::List;
                 let last = self.sticks.len() - 1;
                 self.sel = if code == KEY_UP_WL {
-                    if self.sel == 0 { last } else { self.sel - 1 }
+                    if self.sel == 0 {
+                        last
+                    } else {
+                        self.sel - 1
+                    }
                 } else if self.sel >= last {
                     0
                 } else {
@@ -480,7 +497,9 @@ impl Burner {
     /// Has the chooser answered? True when the window has to be drawn again,
     /// which is also what says the keyboard is this window's again.
     fn poll_pick(&mut self) -> bool {
-        let Some(child) = self.picking.as_mut() else { return false };
+        let Some(child) = self.picking.as_mut() else {
+            return false;
+        };
         match child.try_wait() {
             Ok(None) => return false,
             Ok(Some(status)) => {
@@ -502,7 +521,10 @@ impl Burner {
             return;
         }
         let path = PathBuf::from(line);
-        self.at = path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.at.clone());
+        self.at = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.at.clone());
         self.image = Some(path);
         self.measure();
         let said = self.why_not().map(|k| self.lang.s(k).to_string());
@@ -552,7 +574,9 @@ impl Burner {
         if self.why_not().is_some() {
             return;
         }
-        let Some(image) = self.image.clone() else { return };
+        let Some(image) = self.image.clone() else {
+            return;
+        };
         let file = match File::open(&image) {
             Ok(f) => f,
             Err(why) => {
@@ -573,7 +597,13 @@ impl Burner {
             };
             match open(stick) {
                 Ok(f) => {
-                    targets.push((f, Sink { which: jobs.len(), tx: tx.clone() }));
+                    targets.push((
+                        f,
+                        Sink {
+                            which: jobs.len(),
+                            tx: tx.clone(),
+                        },
+                    ));
                     jobs.push(Job {
                         name: head.clone(),
                         dev: stick.dev.clone(),
@@ -750,7 +780,12 @@ fn layout(w: i32, h: i32, rows: usize) -> Layout {
         field,
         choose,
         sec: fy + FIELD_H + PAD,
-        left: (px + pw - PAD - 2 * bw - 8, foot + (FOOT_H - BTN_H) / 2, bw, BTN_H),
+        left: (
+            px + pw - PAD - 2 * bw - 8,
+            foot + (FOOT_H - BTN_H) / 2,
+            bw,
+            BTN_H,
+        ),
         right: (px + pw - PAD - bw, foot + (FOOT_H - BTN_H) / 2, bw, BTN_H),
     }
 }
@@ -762,7 +797,15 @@ fn row_rect(l: &Layout, k: usize) -> Rect {
 // ── drawing ──────────────────────────────────────────────────────────────────
 
 fn button(cv: &mut Canvas, r: Rect, label: &str, lit: bool, focused: bool) {
-    glass::cell(cv, r.0, r.1, r.2, r.3, if lit { ink().gold } else { ink().well }, if lit { 0.14 } else { 1.0 });
+    glass::cell(
+        cv,
+        r.0,
+        r.1,
+        r.2,
+        r.3,
+        if lit { ink().gold } else { ink().well },
+        if lit { 0.14 } else { 1.0 },
+    );
     frame(cv, r, if lit { ink().gold } else { ink().hairline });
     let t = fit(label, r.2 - 8);
     let tx = r.0 + (r.2 - Canvas::text_width(&t)) / 2;
@@ -789,7 +832,12 @@ impl Burner {
         // Head.
         let hy = py + (HEAD_H - GLYPH_H) / 2;
         let tw = cv.text_bold(self.lang.s(Key::burner_title), l.cx, hy, ink().cyan);
-        cv.text(self.lang.s(Key::burner_subtitle), l.cx + tw + 12, hy, ink().muted);
+        cv.text(
+            self.lang.s(Key::burner_subtitle),
+            l.cx + tw + 12,
+            hy,
+            ink().muted,
+        );
         let keys = self.lang.s(Key::burner_keys);
         let kw = Canvas::text_width(keys);
         if self.phase == Phase::Pick && kw < l.cw - tw - 160 {
@@ -814,18 +862,34 @@ impl Burner {
         let fr = (r.0 + lw, r.1, (r.2 - lw).max(GLYPH_W * 4), r.3);
         glass::cell(cv, fr.0, fr.1, fr.2, fr.3, ink().well, 1.0);
         let missing = self.image.is_some() && self.image_size == 0;
-        let edge = match (missing, self.focus == Focus::Image && self.phase == Phase::Pick) {
+        let edge = match (
+            missing,
+            self.focus == Focus::Image && self.phase == Phase::Pick,
+        ) {
             (true, _) => ink().warn,
             (false, true) => ink().cyan,
             _ => ink().hairline,
         };
         frame(cv, fr, edge);
-        let size = if self.image_size > 0 { usb::human_size(self.image_size) } else { String::new() };
-        let sw = if size.is_empty() { 0 } else { Canvas::text_width(&size) + 12 };
+        let size = if self.image_size > 0 {
+            usb::human_size(self.image_size)
+        } else {
+            String::new()
+        };
+        let sw = if size.is_empty() {
+            0
+        } else {
+            Canvas::text_width(&size) + 12
+        };
         match &self.image {
             Some(p) => {
                 let shown = fit(&p.display().to_string(), fr.2 - 16 - sw);
-                cv.text(&shown, fr.0 + 8, ty, if missing { ink().warn } else { ink().text });
+                cv.text(
+                    &shown,
+                    fr.0 + 8,
+                    ty,
+                    if missing { ink().warn } else { ink().text },
+                );
             }
             None => {
                 let t = fit(self.lang.s(Key::burner_no_image), fr.2 - 16);
@@ -833,7 +897,12 @@ impl Burner {
             }
         }
         if !size.is_empty() {
-            cv.text(&size, fr.0 + fr.2 - 8 - Canvas::text_width(&size), ty, ink().muted);
+            cv.text(
+                &size,
+                fr.0 + fr.2 - 8 - Canvas::text_width(&size),
+                ty,
+                ink().muted,
+            );
         }
         button(
             cv,
@@ -850,14 +919,28 @@ impl Burner {
         let n = self.len();
         if n > 0 {
             let count = format!("{}/{}", self.marked.iter().filter(|m| **m).count(), n);
-            let shown = if self.phase == Phase::Pick { count } else { format!("{n}") };
-            cv.text(&shown, l.cx + l.cw - Canvas::text_width(&shown), y, ink().dim);
+            let shown = if self.phase == Phase::Pick {
+                count
+            } else {
+                format!("{n}")
+            };
+            cv.text(
+                &shown,
+                l.cx + l.cw - Canvas::text_width(&shown),
+                y,
+                ink().dim,
+            );
         }
         cv.hline(l.cx, l.sec + SEC_HEAD_H - 4, l.cw, ink().hairline, 0.6);
         if n == 0 {
             let r = row_rect(l, 0);
             cv.text(self.lang.s(Key::burner_none), r.0, r.1 + 8, ink().muted);
-            cv.text(self.lang.s(Key::burner_none_how), r.0, r.1 + 8 + GLYPH_H + 6, ink().dim);
+            cv.text(
+                self.lang.s(Key::burner_none_how),
+                r.0,
+                r.1 + 8 + GLYPH_H + 6,
+                ink().dim,
+            );
             return;
         }
         let first = self.first_row();
@@ -884,7 +967,15 @@ impl Burner {
         // The mark, which is what says a stick is going to be erased.
         let my = r.1 + (r.3 - MARK) / 2;
         let box_ = (r.0 + 8, my, MARK, MARK);
-        glass::cell(cv, box_.0, box_.1, MARK, MARK, if on { ink().cyan } else { ink().well }, if on { 0.3 } else { 1.0 });
+        glass::cell(
+            cv,
+            box_.0,
+            box_.1,
+            MARK,
+            MARK,
+            if on { ink().cyan } else { ink().well },
+            if on { 0.3 } else { 1.0 },
+        );
         frame(cv, box_, if on { ink().cyan } else { ink().hairline });
         if on {
             cv.fill_rect_a(box_.0 + 4, box_.1 + 4, MARK - 8, MARK - 8, ink().cyan, 1.0);
@@ -895,7 +986,11 @@ impl Burner {
         // not answer "which one is mine" and `SanDisk Ultra` does; its node
         // stays underneath, because that is what gets written.
         let label = s.label();
-        let head = if label.is_empty() { s.name.clone() } else { label };
+        let head = if label.is_empty() {
+            s.name.clone()
+        } else {
+            label
+        };
         let name = cv.text_bold(
             &fit(&head, r.2 - (x - r.0) - 120),
             x,
@@ -905,11 +1000,25 @@ impl Burner {
         let size = usb::human_size(s.bytes());
         cv.text(&size, x + name + 16, y1, ink().muted);
         let dev = s.dev.display().to_string();
-        cv.text(&fit(&dev, r.2 - (x - r.0) - 8), x, y1 + GLYPH_H + 4, ink().dim);
+        cv.text(
+            &fit(&dev, r.2 - (x - r.0) - 8),
+            x,
+            y1 + GLYPH_H + 4,
+            ink().dim,
+        );
         if !s.mounted.is_empty() {
-            let t = format!("{}: {}", self.lang.s(Key::burner_mounted), s.mounted.join(" "));
+            let t = format!(
+                "{}: {}",
+                self.lang.s(Key::burner_mounted),
+                s.mounted.join(" ")
+            );
             let tw = Canvas::text_width(&t).min(r.2 / 2);
-            cv.text(&fit(&t, tw), r.0 + r.2 - 16 - tw, y1 + GLYPH_H + 4, ink().gold);
+            cv.text(
+                &fit(&t, tw),
+                r.0 + r.2 - 16 - tw,
+                y1 + GLYPH_H + 4,
+                ink().gold,
+            );
         }
         if !s.fits(self.image_size) && self.image_size > 0 {
             let t = self.lang.s(Key::burner_too_small);
@@ -932,7 +1041,12 @@ impl Burner {
         cv.text(word, x + nw + 16, y1, col);
         let frac = j.frac(self.image_size);
         let pct = format!("{}%", (frac * 100.0).round() as u32);
-        cv.text(&pct, r.0 + r.2 - 8 - Canvas::text_width(&pct), y1, ink().muted);
+        cv.text(
+            &pct,
+            r.0 + r.2 - 8 - Canvas::text_width(&pct),
+            y1,
+            ink().muted,
+        );
         let gy = y1 + GLYPH_H + 6;
         let gw = r.2 - 16;
         if j.step == Step::Failed {
@@ -963,8 +1077,16 @@ impl Burner {
         y += GLYPH_H + 10;
         for s in &marked {
             let label = s.label();
-            let head = if label.is_empty() { s.name.clone() } else { label };
-            let t = format!("{head}  {}  {}", s.dev.display(), usb::human_size(s.bytes()));
+            let head = if label.is_empty() {
+                s.name.clone()
+            } else {
+                label
+            };
+            let t = format!(
+                "{head}  {}  {}",
+                s.dev.display(),
+                usb::human_size(s.bytes())
+            );
             cv.text(&fit(&t, qw - 2 * PAD), qx + PAD, y, ink().text);
             y += GLYPH_H + 8;
         }
@@ -975,7 +1097,10 @@ impl Burner {
         let top = py + ph - FOOT_H;
         cv.hline(l.cx, top, l.cw, ink().hairline, 1.0);
         let (left, right) = match self.phase {
-            Phase::Pick => (Some(self.lang.s(Key::burner_rescan)), Some(self.lang.s(Key::burner_burn))),
+            Phase::Pick => (
+                Some(self.lang.s(Key::burner_rescan)),
+                Some(self.lang.s(Key::burner_burn)),
+            ),
             Phase::Confirm => (
                 Some(self.lang.s(Key::file_btn_cancel)),
                 Some(self.lang.s(Key::burner_confirm_yes)),
@@ -984,7 +1109,13 @@ impl Burner {
             Phase::Done => (None, Some(self.lang.s(Key::burner_close))),
         };
         if let Some(t) = left {
-            button(cv, l.left, t, false, self.phase == Phase::Pick && self.focus == Focus::Rescan);
+            button(
+                cv,
+                l.left,
+                t,
+                false,
+                self.phase == Phase::Pick && self.focus == Focus::Rescan,
+            );
         }
         if let Some(t) = right {
             let lit = match self.phase {
@@ -992,7 +1123,13 @@ impl Burner {
                 Phase::Confirm => true,
                 _ => false,
             };
-            button(cv, l.right, t, lit, self.phase == Phase::Pick && self.focus == Focus::Burn);
+            button(
+                cv,
+                l.right,
+                t,
+                lit,
+                self.phase == Phase::Pick && self.focus == Focus::Burn,
+            );
         }
         let col = match self.tone {
             Tone::Plain => ink().muted,
@@ -1159,12 +1296,21 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         _: &Connection,
         qh: &QueueHandle<State>,
     ) {
-        if let wl_registry::Event::Global { name, interface, version } = ev {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = ev
+        {
             match interface.as_str() {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
-                "zwlr_layer_shell_v1" => st.layer_shell = Some(reg.bind(name, version.min(4), qh, ())),
-                "wl_seat" if st.seat.is_none() => st.seat = Some(reg.bind(name, version.min(5), qh, ())),
+                "zwlr_layer_shell_v1" => {
+                    st.layer_shell = Some(reg.bind(name, version.min(4), qh, ()))
+                }
+                "wl_seat" if st.seat.is_none() => {
+                    st.seat = Some(reg.bind(name, version.min(5), qh, ()))
+                }
                 _ => {}
             }
         }
@@ -1181,7 +1327,11 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
         qh: &QueueHandle<State>,
     ) {
         match ev {
-            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
                 l.ack_configure(serial);
                 st.configure(qh, width, height);
             }
@@ -1200,7 +1350,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         _: &Connection,
         qh: &QueueHandle<State>,
     ) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = ev {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = ev
+        {
             if caps.contains(wl_seat::Capability::Keyboard) && st.keyboard.is_none() {
                 st.keyboard = Some(seat.get_keyboard(qh, ()));
             }
@@ -1222,8 +1375,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     ) {
         match ev {
             // Shift is the first modifier of every xkb keymap labwc hands out.
-            wl_keyboard::Event::Modifiers { mods_depressed, .. } => st.shift = mods_depressed & 1 != 0,
-            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
+            wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                st.shift = mods_depressed & 1 != 0
+            }
+            wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                ..
+            } => {
                 if !st.b.key(key, st.shift) {
                     st.done = true;
                 }
@@ -1244,9 +1403,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         _: &QueueHandle<State>,
     ) {
         match ev {
-            wl_pointer::Event::Enter { surface_x, surface_y, .. }
-            | wl_pointer::Event::Motion { surface_x, surface_y, .. } => st.ptr = (surface_x, surface_y),
-            wl_pointer::Event::Button { state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            }
+            | wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => st.ptr = (surface_x, surface_y),
+            wl_pointer::Event::Button {
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } => {
                 let (x, y) = (st.ptr.0 as i32, st.ptr.1 as i32);
                 if !st.b.click(st.w as i32, st.h as i32, x, y) {
                     st.done = true;
@@ -1282,7 +1452,13 @@ fn sample() -> Burner {
                 maker: "SanDisk".into(),
                 model: "Ultra".into(),
             },
-            Stick { name: "sdc".into(), dev: "/dev/sdc".into(), sectors: 15_138_816, mounted: Vec::new(), ..Stick::default() },
+            Stick {
+                name: "sdc".into(),
+                dev: "/dev/sdc".into(),
+                sectors: 15_138_816,
+                mounted: Vec::new(),
+                ..Stick::default()
+            },
         ],
         marked: vec![true, false],
         sel: 0,
@@ -1337,7 +1513,10 @@ fn toggle_or_lock() -> Option<std::fs::File> {
         .ok()?;
     // SAFETY: flock on a descriptor this process owns.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        if let Some(pid) = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+        if let Some(pid) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        {
             // Only a process that is this program: the lock can be held by
             // one that has not written its pid yet.
             let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
@@ -1412,8 +1591,14 @@ fn main() {
         std::process::exit(1);
     };
     let surface = comp.create_surface(&qh, ());
-    let layer =
-        ls.get_layer_surface(&surface, None, zwlr_layer_shell_v1::Layer::Overlay, "usb-writer".into(), &qh, ());
+    let layer = ls.get_layer_surface(
+        &surface,
+        None,
+        zwlr_layer_shell_v1::Layer::Overlay,
+        "usb-writer".into(),
+        &qh,
+        (),
+    );
     layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
     layer.set_size(0, 0);
     layer.set_exclusive_zone(-1);
@@ -1426,9 +1611,17 @@ fn main() {
     let mut last = Instant::now();
     while !st.done {
         let _ = conn.flush();
-        let wait = if st.b.phase == Phase::Burning || st.b.picking.is_some() { 100 } else { 1500 };
+        let wait = if st.b.phase == Phase::Burning || st.b.picking.is_some() {
+            100
+        } else {
+            1500
+        };
         if let Some(guard) = queue.prepare_read() {
-            let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
             let n = unsafe { libc::poll(&mut pfd, 1, wait) };
             if n > 0 && pfd.revents & libc::POLLIN != 0 {
                 let _ = guard.read();
@@ -1465,14 +1658,13 @@ fn main() {
             // A run that just ended leaves every written stick with a
             // partition table nobody has read yet.
             if was == Phase::Burning && st.b.phase == Phase::Done {
-                let written: Vec<(usize, PathBuf)> = st
-                    .b
-                    .jobs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, j)| j.step == Step::Ok)
-                    .map(|(k, j)| (k, j.dev.clone()))
-                    .collect();
+                let written: Vec<(usize, PathBuf)> =
+                    st.b.jobs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, j)| j.step == Step::Ok)
+                        .map(|(k, j)| (k, j.dev.clone()))
+                        .collect();
                 let mut all = true;
                 for (k, dev) in written {
                     let ok = reread_table(&dev);
@@ -1480,7 +1672,11 @@ fn main() {
                     st.b.note(Note::Reread(k, ok));
                 }
                 if st.b.tone == Tone::Good {
-                    let key = if all { Key::burner_reread } else { Key::burner_reread_failed };
+                    let key = if all {
+                        Key::burner_reread
+                    } else {
+                        Key::burner_reread_failed
+                    };
                     let t = format!("{} · {}", st.b.lang.s(Key::burner_ok), st.b.lang.s(key));
                     st.b.say(t, if all { Tone::Good } else { Tone::Bad });
                 }

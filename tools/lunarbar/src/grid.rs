@@ -31,9 +31,11 @@ mod tests {
         if EXEMPT.contains(&name) {
             return false;
         }
-        ["_H", "_W", "PAD", "GAP", "ICON", "CLOSE", "SHADOW", "_X", "_Y"]
-            .iter()
-            .any(|end| name.ends_with(end))
+        [
+            "_H", "_W", "PAD", "GAP", "ICON", "CLOSE", "SHADOW", "_X", "_Y",
+        ]
+        .iter()
+        .any(|end| name.ends_with(end))
             || name == "PW"
             || name == "W"
     }
@@ -52,7 +54,10 @@ mod tests {
     #[test]
     fn every_pixel_measure_is_on_the_grid() {
         let mut files = Vec::new();
-        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        sources(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
         let mut off = Vec::new();
         let mut seen = 0;
         for f in &files {
@@ -80,8 +85,15 @@ mod tests {
                 }
             }
         }
-        assert!(seen > 40, "the scan found only {seen} measures: is it reading the sources?");
-        assert!(off.is_empty(), "off the {UNIT}-px grid:\n{}", off.join("\n"));
+        assert!(
+            seen > 40,
+            "the scan found only {seen} measures: is it reading the sources?"
+        );
+        assert!(
+            off.is_empty(),
+            "off the {UNIT}-px grid:\n{}",
+            off.join("\n")
+        );
     }
 
     #[test]

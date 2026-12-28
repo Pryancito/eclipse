@@ -37,7 +37,18 @@ pub(crate) fn hist(cv: &mut Canvas, x: i32, h: i32, r: &meter::Ring, scaled: boo
         return 0;
     }
     let p = pal();
-    meter::plot(cv, x, (h - HIST_H) / 2, METER_W, HIST_H, r, scaled, p.pill, p.accent, p.warn);
+    meter::plot(
+        cv,
+        x,
+        (h - HIST_H) / 2,
+        METER_W,
+        HIST_H,
+        r,
+        scaled,
+        p.pill,
+        p.accent,
+        p.warn,
+    );
     w
 }
 
@@ -54,7 +65,11 @@ pub(crate) fn metric(
     let tw = Canvas::text_width(label);
     // The two meters must measure the SAME, or switching looks would shift
     // every module on the bar by a few pixels and the hit boxes with them.
-    let (gw, gpad) = if gauge.is_some() { (METER_W, 6) } else { (0, 0) };
+    let (gw, gpad) = if gauge.is_some() {
+        (METER_W, 6)
+    } else {
+        (0, 0)
+    };
     let total = gw + gpad + tw;
     let x = right - total;
     if x < min_x {
@@ -115,7 +130,13 @@ pub(crate) fn net_module(
 /// The three button hit boxes, plus the desktop chips' (tecno only).
 type InfoHits = (((i32, i32), (i32, i32), (i32, i32)), Vec<(i32, i32)>);
 
-pub(crate) fn draw_info(cv: &mut Canvas, w: usize, h: usize, m: &Metrics, hover: Hover) -> InfoHits {
+pub(crate) fn draw_info(
+    cv: &mut Canvas,
+    w: usize,
+    h: usize,
+    m: &Metrics,
+    hover: Hover,
+) -> InfoHits {
     if tecno() {
         return draw_info_tecno(cv, w, h, m, hover);
     }
@@ -134,10 +155,24 @@ pub(crate) fn draw_info(cv: &mut Canvas, w: usize, h: usize, m: &Metrics, hover:
     let wordmark_w = Canvas::text_width(&wordmark);
     let launcher_hit = (0, lx + wordmark_w + 4);
     if hover == Hover::Launcher {
-        plate_a(cv, 2, btn_y, launcher_hit.1 - 4, btn_h, 6, pal().menu_hover, 0.45);
+        plate_a(
+            cv,
+            2,
+            btn_y,
+            launcher_hit.1 - 4,
+            btn_h,
+            6,
+            pal().menu_hover,
+            0.45,
+        );
     }
     cv.crescent(10, ly, d, pal().accent);
-    lx += cv.text_bold(&wordmark, lx, ty, if tecno() { pal().accent } else { pal().text });
+    lx += cv.text_bold(
+        &wordmark,
+        lx,
+        ty,
+        if tecno() { pal().accent } else { pal().text },
+    );
 
     if let Some(up) = m.uptime.as_ref().filter(|_| on(Modulo::EnMarcha)) {
         lx += 12;
@@ -162,9 +197,18 @@ pub(crate) fn draw_info(cv: &mut Canvas, w: usize, h: usize, m: &Metrics, hover:
         let pw_w = pw_size + 16;
         if rx - pw_w >= min_x {
             rx -= pw_w;
-            let pill = if hover == Hover::Power { pal().pill_hover } else { pal().pill };
+            let pill = if hover == Hover::Power {
+                pal().pill_hover
+            } else {
+                pal().pill
+            };
             plate(cv, rx, btn_y, pw_w, btn_h, 6, pill);
-            cv.power_icon(rx + (pw_w - pw_size) / 2, btn_y + (btn_h - pw_size) / 2, pw_size, if tecno() { pal().warn } else { pal().white });
+            cv.power_icon(
+                rx + (pw_w - pw_size) / 2,
+                btn_y + (btn_h - pw_size) / 2,
+                pw_size,
+                if tecno() { pal().warn } else { pal().white },
+            );
             power_hit = (rx, rx + pw_w);
             rx -= 10;
         }
@@ -172,7 +216,11 @@ pub(crate) fn draw_info(cv: &mut Canvas, w: usize, h: usize, m: &Metrics, hover:
         let pw = Canvas::text_width(&cap(&m.date)) + 20;
         if rx - pw >= min_x {
             rx -= pw;
-            let pill = if hover == Hover::Clock { pal().pill_hover } else { pal().pill };
+            let pill = if hover == Hover::Clock {
+                pal().pill_hover
+            } else {
+                pal().pill
+            };
             plate(cv, rx, btn_y, pw, btn_h, 6, pill);
             cv.text_bold(&cap(&m.date), rx + 10, ty, pal().text);
             clock_hit = (rx, rx + pw);
@@ -180,16 +228,42 @@ pub(crate) fn draw_info(cv: &mut Canvas, w: usize, h: usize, m: &Metrics, hover:
         }
     }
     if let Some((b, ch)) = m.batt.filter(|_| on(Modulo::Bateria)) {
-        let label = cap(&if ch { format!("bat {b}% +") } else { format!("bat {b}%") });
-        let col = if b < 15 && !ch { pal().warn } else { pal().muted };
-        if let Some(x) = metric(cv, rx - 10, min_x, ty, hi, &label, Some(b as f32 / 100.0), col) {
+        let label = cap(&if ch {
+            format!("bat {b}% +")
+        } else {
+            format!("bat {b}%")
+        });
+        let col = if b < 15 && !ch {
+            pal().warn
+        } else {
+            pal().muted
+        };
+        if let Some(x) = metric(
+            cv,
+            rx - 10,
+            min_x,
+            ty,
+            hi,
+            &label,
+            Some(b as f32 / 100.0),
+            col,
+        ) {
             rx = x - 12;
             cv.vrule(rx, hi, pal().rule);
         }
     }
     if let Some(t) = m.temp.filter(|_| on(Modulo::Temperatura)) {
         let col = if t >= 85 { pal().warn } else { pal().muted };
-        if let Some(x) = metric(cv, rx - 10, min_x, ty, hi, &cap(&format!("{t}°c")), None, col) {
+        if let Some(x) = metric(
+            cv,
+            rx - 10,
+            min_x,
+            ty,
+            hi,
+            &cap(&format!("{t}°c")),
+            None,
+            col,
+        ) {
             rx = x - 12;
             cv.vrule(rx, hi, pal().rule);
         }
@@ -256,7 +330,11 @@ pub(crate) fn draw_info_tecno(
     // Desktop chips: square, hairline, the current one lit. Only as many as
     // leave half the bar to everything else.
     let mut ws_hits = Vec::new();
-    let chips: &[_] = if on(Modulo::Escritorios) { &m.workspaces } else { &[] };
+    let chips: &[_] = if on(Modulo::Escritorios) {
+        &m.workspaces
+    } else {
+        &[]
+    };
     for (label, active) in chips {
         let cw = Canvas::text_width(label) + 12;
         if min_x + cw > w as i32 / 2 {
@@ -283,7 +361,19 @@ pub(crate) fn draw_info_tecno(
     let pw_w = 14 + 16;
     if rx - pw_w >= min_x {
         rx -= pw_w;
-        plate(cv, rx, btn_y, pw_w, btn_h, 6, if hover == Hover::Power { p.pill_hover } else { p.pill });
+        plate(
+            cv,
+            rx,
+            btn_y,
+            pw_w,
+            btn_h,
+            6,
+            if hover == Hover::Power {
+                p.pill_hover
+            } else {
+                p.pill
+            },
+        );
         cv.power_icon(rx + 8, btn_y + (btn_h - 14) / 2, 14, p.warn);
         power_hit = (rx, rx + pw_w);
         rx -= 10;
@@ -292,7 +382,19 @@ pub(crate) fn draw_info_tecno(
     let dw = Canvas::text_width(&date) + 20;
     if rx - dw >= min_x {
         rx -= dw;
-        plate(cv, rx, btn_y, dw, btn_h, 6, if hover == Hover::Clock { p.pill_hover } else { p.pill });
+        plate(
+            cv,
+            rx,
+            btn_y,
+            dw,
+            btn_h,
+            6,
+            if hover == Hover::Clock {
+                p.pill_hover
+            } else {
+                p.pill
+            },
+        );
         cv.text_bold(&date, rx + 10, ty, p.text);
         clock_hit = (rx, rx + dw);
         rx -= 18;
@@ -313,16 +415,53 @@ pub(crate) fn draw_info_tecno(
     }
     if on(Modulo::Memoria) {
         let mem = m.mem.map(|v| v as f32 / 100.0);
-        rx = readout(cv, rx, min_x, ty, hi, "MEM", mem, &format!("{}%", opt(m.mem)), hot(m.mem, 90)).unwrap_or(rx);
+        rx = readout(
+            cv,
+            rx,
+            min_x,
+            ty,
+            hi,
+            "MEM",
+            mem,
+            &format!("{}%", opt(m.mem)),
+            hot(m.mem, 90),
+        )
+        .unwrap_or(rx);
     }
     if on(Modulo::Cpu) {
         let cpu = m.cpu.map(|v| v as f32 / 100.0);
-        rx = readout(cv, rx, min_x, ty, hi, "CPU", cpu, &format!("{}%", opt(m.cpu)), hot(m.cpu, 90)).unwrap_or(rx);
+        rx = readout(
+            cv,
+            rx,
+            min_x,
+            ty,
+            hi,
+            "CPU",
+            cpu,
+            &format!("{}%", opt(m.cpu)),
+            hot(m.cpu, 90),
+        )
+        .unwrap_or(rx);
     }
     if let Some((b, ch)) = m.batt.filter(|_| on(Modulo::Bateria)) {
-        let v = if ch { format!("{b}% +") } else { format!("{b}%") };
+        let v = if ch {
+            format!("{b}% +")
+        } else {
+            format!("{b}%")
+        };
         let col = if b < 15 && !ch { p.warn } else { p.text };
-        rx = readout(cv, rx, min_x, ty, hi, "BAT", Some(b as f32 / 100.0), &v, col).unwrap_or(rx);
+        rx = readout(
+            cv,
+            rx,
+            min_x,
+            ty,
+            hi,
+            "BAT",
+            Some(b as f32 / 100.0),
+            &v,
+            col,
+        )
+        .unwrap_or(rx);
     }
 
     // The focused window, centred on the SCREEN and cut to the room left.
@@ -413,9 +552,17 @@ mod tests {
                 blit_preview(&cv, &mut out, w, 34);
                 out
             };
-            let first = (200..w).find(|&x| column_differs(&none, &bare, w, x)).expect("no readouts");
-            let last_title = (0..w).rev().find(|&x| column_differs(&none, &long, w, x)).expect("no title");
-            assert!(last_title + 8 < first, "{w}: title reaches x={last_title}, readouts start at {first}");
+            let first = (200..w)
+                .find(|&x| column_differs(&none, &bare, w, x))
+                .expect("no readouts");
+            let last_title = (0..w)
+                .rev()
+                .find(|&x| column_differs(&none, &long, w, x))
+                .expect("no title");
+            assert!(
+                last_title + 8 < first,
+                "{w}: title reaches x={last_title}, readouts start at {first}"
+            );
         }
     }
 
@@ -433,14 +580,19 @@ mod tests {
         assert!(hits[3].1 <= w as i32 / 2);
         // A bar too narrow for any chip shows none rather than overlapping.
         let mut cv = Canvas::new(300, 34);
-        assert!(draw_info_tecno(&mut cv, 300, 34, &m, Hover::None).1.is_empty());
+        assert!(draw_info_tecno(&mut cv, 300, 34, &m, Hover::None)
+            .1
+            .is_empty());
     }
 
     #[test]
     fn the_title_is_the_focused_window_as_app_and_title() {
         // active_title is this on the activated toplevel; handles need a
         // live compositor, so the rule is checked on title_of itself.
-        assert_eq!(title_of("foot", "root@eclipse: ~"), "foot · root@eclipse: ~");
+        assert_eq!(
+            title_of("foot", "root@eclipse: ~"),
+            "foot · root@eclipse: ~"
+        );
         assert_eq!(title_of("foot", ""), "foot");
         assert_eq!(title_of("", "Notas — proyecto"), "Notas - proyecto");
         assert_eq!(title_of("Firefox", "firefox"), "firefox");

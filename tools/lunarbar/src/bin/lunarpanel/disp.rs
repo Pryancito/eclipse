@@ -64,7 +64,9 @@ impl Panel {
     /// files found and `fichero` (the one opened from the file browser, or
     /// the one chosen before) first.
     pub(super) fn abre_instala_con(&mut self, fila: usize, fichero: Option<std::path::PathBuf>) {
-        let Some(f) = self.disp.filas.get(fila) else { return };
+        let Some(f) = self.disp.filas.get(fila) else {
+            return;
+        };
         let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
         let mut candidatos = dispositivos::candidatos(
             &dispositivos::dirs_candidatos(std::path::Path::new(&home)),
@@ -99,7 +101,11 @@ impl Panel {
         self.carga_disp();
         let filas = &self.disp.filas;
         let fila = dispositivos::ids_de_nombre(&path)
-            .and_then(|(v, d)| filas.iter().position(|f| f.pci.vendor == v && f.pci.device == d))
+            .and_then(|(v, d)| {
+                filas
+                    .iter()
+                    .position(|f| f.pci.vendor == v && f.pci.device == d)
+            })
             .or_else(|| filas.iter().position(|f| f.estado == Estado::SinDriver))
             .unwrap_or(0);
         self.abre_instala_con(fila, Some(path));
@@ -261,7 +267,13 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
     let stw = cv.text_bold(&title, rx, sec_y, ink().text);
     let n = format!("{:02}", p.disp.filas.len());
     let nw = Canvas::text_width(&n);
-    cv.hline(rx + stw + 12, sec_y + GLYPH_H / 2, rw - stw - nw - 24, ink().hairline, 1.0);
+    cv.hline(
+        rx + stw + 12,
+        sec_y + GLYPH_H / 2,
+        rw - stw - nw - 24,
+        ink().hairline,
+        1.0,
+    );
     cv.text(&n, rx + rw - nw, sec_y, ink().muted);
 
     let heads = [
@@ -275,7 +287,12 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
     }
     cv.hline(rx, d.head_y + HEAD_ROW_H - 2, rw, ink().hairline, 1.0);
     if p.disp.filas.is_empty() {
-        cv.text(p.lang.s(Key::panel_dev_no_bus), rx, d.head_y + HEAD_ROW_H + 12, ink().muted);
+        cv.text(
+            p.lang.s(Key::panel_dev_no_bus),
+            rx,
+            d.head_y + HEAD_ROW_H + 12,
+            ink().muted,
+        );
     }
 
     for (k, r) in d.filas.iter().enumerate() {
@@ -299,9 +316,18 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
             None => f.pci.ids(),
         };
         cv.text(&fit(&sub, name_w), x, y + 4 + GLYPH_H + 2, ink().dim);
-        cv.text(f.pci.donde(), d.cols[1], y + (fh - GLYPH_H) / 2, ink().muted);
+        cv.text(
+            f.pci.donde(),
+            d.cols[1],
+            y + (fh - GLYPH_H) / 2,
+            ink().muted,
+        );
         let drv_w = d.cols[3] - d.cols[2] - PAD;
-        let drv = f.driver.and_then(|j| drivers.get(j)).map(|x| x.es.as_str()).unwrap_or("—");
+        let drv = f
+            .driver
+            .and_then(|j| drivers.get(j))
+            .map(|x| x.es.as_str())
+            .unwrap_or("—");
         cv.text(&fit(drv, drv_w), d.cols[2], y + 4, ink().text);
         if let Some(it) = &f.item {
             let col = if f.pedido { ink().gold } else { ink().dim };
@@ -320,7 +346,12 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
     }
     let shown = d.filas.len();
     if p.disp.top > 0 || p.disp.top + shown < p.disp.filas.len() {
-        let t = format!("{}–{} / {}", p.disp.top + 1, p.disp.top + shown, p.disp.filas.len());
+        let t = format!(
+            "{}–{} / {}",
+            p.disp.top + 1,
+            p.disp.top + shown,
+            p.disp.filas.len()
+        );
         let tw = Canvas::text_width(&t);
         cv.text(&t, rx + rw - tw, d.detalle.1 - GLYPH_H - 6, ink().dim);
     }
@@ -335,7 +366,12 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
             Some(m) => format!("{m} · {}", f.nombre),
             None => f.nombre.clone(),
         };
-        cv.text_bold(&fit(&head, dr.2 - 2 * PAD), dr.0 + PAD, dr.1 + 10, ink().gold);
+        cv.text_bold(
+            &fit(&head, dr.2 - 2 * PAD),
+            dr.0 + PAD,
+            dr.1 + 10,
+            ink().gold,
+        );
         let mut why = f.pci.ids();
         if let Some(c) = f.clase.as_ref().filter(|c| **c != f.nombre) {
             why += &format!(" · {c}");
@@ -347,7 +383,12 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
         if f.pedido {
             why += &format!(" · {}", p.lang.s(Key::panel_dev_named));
         }
-        cv.text(&fit(&why, dr.2 - 2 * PAD), dr.0 + PAD, dr.1 + 10 + GLYPH_H + 8, ink().muted);
+        cv.text(
+            &fit(&why, dr.2 - 2 * PAD),
+            dr.0 + PAD,
+            dr.1 + 10 + GLYPH_H + 8,
+            ink().muted,
+        );
     }
 
     // Foot.
@@ -357,7 +398,9 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
     button(
         cv,
         d.accion,
-        accion.as_deref().unwrap_or(p.lang.s(Key::panel_dev_enable_caps)),
+        accion
+            .as_deref()
+            .unwrap_or(p.lang.s(Key::panel_dev_enable_caps)),
         accion.is_some(),
     );
     button(cv, d.copiar, p.lang.s(Key::panel_dev_copy_caps), false);
@@ -383,7 +426,12 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
         return;
     }
     let total = p.disp.filas.len();
-    let sin = p.disp.filas.iter().filter(|f| f.estado == Estado::SinDriver).count();
+    let sin = p
+        .disp
+        .filas
+        .iter()
+        .filter(|f| f.estado == Estado::SinDriver)
+        .count();
     let con = p
         .disp
         .filas
@@ -400,7 +448,12 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
         x += cv.text(&format!(" {word}   "), x, fy, ink().muted);
     }
     if p.disp.sin_nombres && x < px + PAD + room {
-        cv.text(&fit(p.lang.s(Key::panel_dev_no_names), px + PAD + room - x), x, fy, ink().warn);
+        cv.text(
+            &fit(p.lang.s(Key::panel_dev_no_names), px + PAD + room - x),
+            x,
+            fy,
+            ink().warn,
+        );
     }
 }
 
@@ -423,7 +476,12 @@ pub(super) struct IL {
 pub(super) fn layout_instala(l: &Layout, p: &Panel) -> IL {
     let (px, py, pw, ph) = l.panel;
     let w = INST_W.min(pw - 2 * PAD);
-    let caja = (px + up4((pw - w) / 2), py + up4((ph - INST_H) / 2), w, INST_H);
+    let caja = (
+        px + up4((pw - w) / 2),
+        py + up4((ph - INST_H) / 2),
+        w,
+        INST_H,
+    );
     let campo = (
         caja.0 + INST_FIELD_X,
         caja.1 + 84,
@@ -445,7 +503,9 @@ pub(super) fn layout_instala(l: &Layout, p: &Panel) -> IL {
 
 fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
     let Some(ins) = &p.disp.instala else { return };
-    let Some(f) = p.disp.filas.get(ins.fila) else { return };
+    let Some(f) = p.disp.filas.get(ins.fila) else {
+        return;
+    };
     let lang = p.lang;
     let il = layout_instala(l, p);
     let (px, py, pw, ph) = l.panel;
@@ -479,11 +539,21 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
                 t = format!("{t}   {}/{}", ins.elegido + 1, ins.candidatos.len());
             }
             cv.text(&fit(&t, fw), c.0 + 10, fty, ink().text);
-            cv.text(&fit(lang.s(Key::panel_inst_driver_hint), c.2), c.0, c.1 + c.3 + 6, ink().dim);
+            cv.text(
+                &fit(lang.s(Key::panel_inst_driver_hint), c.2),
+                c.0,
+                c.1 + c.3 + 6,
+                ink().dim,
+            );
         }
         None => {
             cv.text("—", c.0 + 10, fty, ink().dim);
-            cv.text(&fit(lang.s(Key::panel_inst_no_file), c.2), c.0, c.1 + c.3 + 6, ink().warn);
+            cv.text(
+                &fit(lang.s(Key::panel_inst_no_file), c.2),
+                c.0,
+                c.1 + c.3 + 6,
+                ink().warn,
+            );
         }
     }
 
@@ -496,7 +566,12 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
     glass::cell(cv, s.0, s.1, s.2, s.3, ink().well, 1.0);
     frame(cv, s, ink().hairline);
     cv.text(&name, s.0 + 10, sty, ink().text);
-    cv.text(&fit(lang.s(Key::panel_inst_service_hint), s.2), s.0, sy + s.3 + 6, ink().dim);
+    cv.text(
+        &fit(lang.s(Key::panel_inst_service_hint), s.2),
+        s.0,
+        sy + s.3 + 6,
+        ink().dim,
+    );
 
     // What it will do.
     let item = dispositivos::item_pci(&f.pci);
@@ -514,7 +589,10 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
                 .replace("{}", &format!("/etc/eclipse/services/{name}.service")),
         ),
         (None, format!("respawn · udriver = {item}")),
-        (Some(3), lang.s(Key::panel_inst_step_boot).replace("{}", &item)),
+        (
+            Some(3),
+            lang.s(Key::panel_inst_step_boot).replace("{}", &item),
+        ),
         (Some(4), lang.s(Key::panel_inst_step_reboot).to_string()),
     ];
     for (k, (n, t)) in steps.iter().enumerate() {
@@ -535,7 +613,12 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
     let a = (lx, ay, room, 2 * GLYPH_H + 20);
     glass::cell(cv, a.0, a.1, a.2, a.3, ink().warn, 0.08);
     frame(cv, a, ink().warn);
-    cv.text(&fit(lang.s(Key::panel_inst_warn1), room - 24), lx + 12, ay + 8, ink().warn);
+    cv.text(
+        &fit(lang.s(Key::panel_inst_warn1), room - 24),
+        lx + 12,
+        ay + 8,
+        ink().warn,
+    );
     cv.text(
         &fit(lang.s(Key::panel_inst_warn2), room - 24),
         lx + 12,
@@ -546,7 +629,12 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
     // Foot of the dialog.
     let by = il.ok.1 + (BTN_H - GLYPH_H) / 2;
     if !p.status.is_empty() {
-        cv.text(&fit(&p.status, il.cancelar.0 - lx - PAD), lx, by, ink().warn);
+        cv.text(
+            &fit(&p.status, il.cancelar.0 - lx - PAD),
+            lx,
+            by,
+            ink().warn,
+        );
     } else {
         cv.text(
             &fit(lang.s(Key::panel_inst_keys), il.cancelar.0 - lx - PAD),
@@ -569,7 +657,9 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
 impl State {
     /// Hands the focused device over (or back) at the next boot.
     pub(super) fn disp_accion(&mut self) {
-        let Some(ci) = self.panel.pagina_disp() else { return };
+        let Some(ci) = self.panel.pagina_disp() else {
+            return;
+        };
         let Some(f) = self.panel.disp.filas.get(self.panel.disp.foco) else {
             return;
         };
@@ -609,8 +699,12 @@ impl State {
     /// The chosen file becomes the device's driver, or the installed one
     /// goes (`fichero` None); either takes effect at the next boot.
     fn instala(&mut self, fila: usize, fichero: Option<std::path::PathBuf>) {
-        let Some(ci) = self.panel.pagina_disp() else { return };
-        let Some(f) = self.panel.disp.filas.get(fila) else { return };
+        let Some(ci) = self.panel.pagina_disp() else {
+            return;
+        };
+        let Some(f) = self.panel.disp.filas.get(fila) else {
+            return;
+        };
         let pci = f.pci.clone();
         let lang = self.panel.lang;
         match dispositivos::instala(&self.panel.cat.claves[ci], &pci, fichero.as_deref()) {
@@ -643,7 +737,9 @@ impl State {
 
     /// INSTALAR in the dialog.
     fn confirma_instala(&mut self) {
-        let Some(ins) = &self.panel.disp.instala else { return };
+        let Some(ins) = &self.panel.disp.instala else {
+            return;
+        };
         let Some(path) = ins.candidatos.get(ins.elegido).cloned() else {
             return;
         };
@@ -660,7 +756,9 @@ impl State {
 
     /// A key while the dialog is open: it takes them all.
     fn instala_key(&mut self, key: u32) {
-        let Some(ins) = self.panel.disp.instala.as_mut() else { return };
+        let Some(ins) = self.panel.disp.instala.as_mut() else {
+            return;
+        };
         let n = ins.candidatos.len();
         match key {
             KEY_ESC_WL => {
@@ -829,7 +927,11 @@ pub(super) fn muestra(p: &mut Panel) {
         udriver: Some(dev.into()),
         ..Default::default()
     };
-    let svcs = [svc("unvme", "nvme@0"), svc("uahci", "ahci@0"), svc("uhda", "hda@0")];
+    let svcs = [
+        svc("unvme", "nvme@0"),
+        svc("uahci", "ahci@0"),
+        svc("uhda", "hda@0"),
+    ];
     let nombres = Nombres::carga();
     p.disp.sin_nombres = nombres.vacio();
     p.disp.filas = calcula(

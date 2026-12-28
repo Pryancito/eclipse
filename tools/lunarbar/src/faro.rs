@@ -396,7 +396,11 @@ pub fn pide(reto: &[u8; 32], con_raiz: bool, tengo: u32) -> Vec<u8> {
 fn lee_pide(p: &[u8; LARGO_PIDE]) -> Option<([u8; 32], bool, u32)> {
     (p[..4] == *PIDE && p[36] <= 1).then(|| {
         let reto = p[4..36].try_into().unwrap();
-        (reto, p[36] == 1, u32::from_be_bytes(p[37..41].try_into().unwrap()))
+        (
+            reto,
+            p[36] == 1,
+            u32::from_be_bytes(p[37..41].try_into().unwrap()),
+        )
     })
 }
 
@@ -434,7 +438,14 @@ pub struct Probado {
 /// (one byte of length), 1 and the root's public key or 0, the serial, 1
 /// and the aval or 0 (left out when the listener holds that serial), and
 /// the signature (two bytes of length).
-pub fn responde(yo: &Yo, reto: &[u8; 32], con_raiz: bool, tengo: u32, de: Ipv4Addr, para: Ipv4Addr) -> Vec<u8> {
+pub fn responde(
+    yo: &Yo,
+    reto: &[u8; 32],
+    con_raiz: bool,
+    tengo: u32,
+    de: Ipv4Addr,
+    para: Ipv4Addr,
+) -> Vec<u8> {
     let nombre = nombre_limpio(&yo.nombre);
     let mut p = DA.to_vec();
     p.push(nombre.len() as u8);
@@ -449,7 +460,10 @@ pub fn responde(yo: &Yo, reto: &[u8; 32], con_raiz: bool, tengo: u32, de: Ipv4Ad
     if con_aval {
         p.extend_from_slice(&yo.aval.bytes());
     }
-    let firma = identidad::firma(&yo.semilla, &mensaje(reto, &nombre, de, para, yo.aval.serie));
+    let firma = identidad::firma(
+        &yo.semilla,
+        &mensaje(reto, &nombre, de, para, yo.aval.serie),
+    );
     p.extend_from_slice(&(firma.len() as u16).to_be_bytes());
     p.extend_from_slice(&firma);
     p
@@ -571,7 +585,10 @@ pub fn reta(de: Ipv4Addr, puerto: u16, h: Huella, ya: &Ya) -> Option<Probado> {
     let para = v4(s.local_addr().ok()?)?;
     let tengo = ya.aval.as_ref().map_or(0, |a| a.serie);
     s.write_all(&pide(&reto, ya.raiz.is_none(), tengo)).ok()?;
-    let mut r = io::BufReader::new(ConPlazo { s: &s, fin: Instant::now() + 2 * ESPERA });
+    let mut r = io::BufReader::new(ConPlazo {
+        s: &s,
+        fin: Instant::now() + 2 * ESPERA,
+    });
     comprueba(&mut r, h, ya, &reto, de, para, ahora())
 }
 
@@ -622,14 +639,22 @@ pub fn atiende(s: &mut TcpStream, yo: &Respondo, cupo: &Mutex<Cupo>, ahora: u64)
     let yo = yo.as_ref()?;
     let de = v4(s.local_addr().ok()?)?;
     let para = v4(s.peer_addr().ok()?)?;
-    if !yo.redes.iter().any(|r| r.contiene(de) && r.contiene(para)) || !cupo.lock().ok()?.cabe(para, ahora) {
+    if !yo.redes.iter().any(|r| r.contiene(de) && r.contiene(para))
+        || !cupo.lock().ok()?.cabe(para, ahora)
+    {
         return None;
     }
     s.set_write_timeout(Some(ESPERA)).ok()?;
     let mut p = [0u8; LARGO_PIDE];
-    ConPlazo { s, fin: Instant::now() + ESPERA }.read_exact(&mut p).ok()?;
+    ConPlazo {
+        s,
+        fin: Instant::now() + ESPERA,
+    }
+    .read_exact(&mut p)
+    .ok()?;
     let (reto, con_raiz, tengo) = lee_pide(&p)?;
-    s.write_all(&responde(yo, &reto, con_raiz, tengo, de, para)).ok()
+    s.write_all(&responde(yo, &reto, con_raiz, tengo, de, para))
+        .ok()
 }
 
 // ── what is taken ────────────────────────────────────────────────────────────
@@ -687,11 +712,22 @@ impl Oyente {
     /// Whether the announcement `a`, heard from `from` with `ttl`, calls
     /// for a challenge now: a machine not on the list (while there is
     /// room), one proven longer than [`REVISA`] ago, and a goodbye.
-    pub fn toca_retar(&self, a: &Anuncio, from: Ipv4Addr, ttl: u32, ahora: u64, propia: Option<Huella>) -> bool {
+    pub fn toca_retar(
+        &self,
+        a: &Anuncio,
+        from: Ipv4Addr,
+        ttl: u32,
+        ahora: u64,
+        propia: Option<Huella>,
+    ) -> bool {
         if Some(a.huella) == propia {
             return false;
         }
-        match self.vistos.iter().find(|v| v.huella == a.huella && v.ip == from) {
+        match self
+            .vistos
+            .iter()
+            .find(|v| v.huella == a.huella && v.ip == from)
+        {
             // A goodbye is not signed, and anybody can send one with this
             // address: at most one challenge per [`ESPERA_ADIOS`] for it,
             // under what the machine answers, or a stream of them makes it
@@ -733,7 +769,11 @@ impl Oyente {
             if !self.series.contains_key(&huella) && self.series.len() >= MAX_RECUERDO {
                 // Full of strangers (keys cost nothing to make): one goes,
                 // never a known machine. A known machine always gets in.
-                let fuera = self.series.keys().find(|k| !self.fijas.contains(*k)).copied();
+                let fuera = self
+                    .series
+                    .keys()
+                    .find(|k| !self.fijas.contains(*k))
+                    .copied();
                 match fuera {
                     Some(k) => {
                         self.series.remove(&k);
@@ -748,25 +788,49 @@ impl Oyente {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lista(&mut self, p: Probado, huella: Huella, ip: Ipv4Addr, ahora: u64, serie: u32, revocada: bool, sube: bool) -> bool {
+    fn lista(
+        &mut self,
+        p: Probado,
+        huella: Huella,
+        ip: Ipv4Addr,
+        ahora: u64,
+        serie: u32,
+        revocada: bool,
+        sube: bool,
+    ) -> bool {
         self.vistos.retain(|v| v.huella != huella);
-        self.vistos.push(Visto { huella, nombre: p.nombre, ip, visto: ahora, serie, revocada });
+        self.vistos.push(Visto {
+            huella,
+            nombre: p.nombre,
+            ip,
+            visto: ahora,
+            serie,
+            revocada,
+        });
         let aval = (!revocada).then_some(p.aval);
-        self.claves.insert(huella, Ya { raiz: Some(p.raiz), aval });
+        self.claves.insert(
+            huella,
+            Ya {
+                raiz: Some(p.raiz),
+                aval,
+            },
+        );
         sube
     }
 
     /// A challenge not answered: the machine is not at `ip` any more.
     pub fn fallido(&mut self, h: Huella, ip: Ipv4Addr) {
         self.vistos.retain(|v| !(v.huella == h && v.ip == ip));
-        self.claves.retain(|k, _| self.vistos.iter().any(|v| v.huella == *k));
+        self.claves
+            .retain(|k, _| self.vistos.iter().any(|v| v.huella == *k));
     }
 
     /// Drops what was not proven for [`CADUCA`].
     pub fn caduca(&mut self, ahora: u64) {
         self.vistos.retain(|v| v.visto + CADUCA >= ahora);
         self.vistos.sort_by(|a, b| a.nombre.cmp(&b.nombre));
-        self.claves.retain(|k, _| self.vistos.iter().any(|v| v.huella == *k));
+        self.claves
+            .retain(|k, _| self.vistos.iter().any(|v| v.huella == *k));
     }
 }
 
@@ -778,7 +842,14 @@ pub fn texto_cerca(vistos: &[Visto]) -> String {
     let mut s = String::from("# lunarpanel --faro: las máquinas Eclipse probadas en la red.\n");
     for v in vistos {
         let estado = if v.revocada { "revocada" } else { "ok" };
-        s += &format!("{}\t{}\t{}\t{}\t{}\t{estado}\n", v.huella.codigo(), v.nombre, v.ip, v.visto, v.serie);
+        s += &format!(
+            "{}\t{}\t{}\t{}\t{}\t{estado}\n",
+            v.huella.codigo(),
+            v.nombre,
+            v.ip,
+            v.visto,
+            v.serie
+        );
     }
     s
 }
@@ -823,7 +894,10 @@ pub(crate) fn escribe_atomico(path: &Path, texto: &str) -> io::Result<()> {
     let tmp = path.with_extension(format!("nuevo.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     // New, never through a link left at that name.
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     f.write_all(texto.as_bytes())?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)
@@ -933,7 +1007,9 @@ pub fn alterna_conocida(path: &Path, v: &Visto) -> io::Result<bool> {
 /// somebody else's key under a known name.
 pub fn suplanta(v: &Visto, conocidas: &[(Huella, String)]) -> bool {
     !conocidas.iter().any(|(h, _)| *h == v.huella)
-        && conocidas.iter().any(|(_, n)| n.eq_ignore_ascii_case(&v.nombre))
+        && conocidas
+            .iter()
+            .any(|(_, n)| n.eq_ignore_ascii_case(&v.nombre))
 }
 
 // ── the daemon ───────────────────────────────────────────────────────────────
@@ -1128,7 +1204,13 @@ struct Mias {
 
 impl Mias {
     fn new(dir: &Path) -> Self {
-        Mias { dir: dir.to_path_buf(), marca: Vec::new(), firma: None, propia: None, renovado: None }
+        Mias {
+            dir: dir.to_path_buf(),
+            marca: Vec::new(),
+            firma: None,
+            propia: None,
+            renovado: None,
+        }
     }
 
     fn al_dia(&mut self) {
@@ -1188,7 +1270,9 @@ pub fn corre(dir: &Path) -> ! {
         une(&s, &redes(), &mut unidas);
         let _ = s.send_to(&paquete_pregunta(), SocketAddrV4::new(GRUPO, PUERTO));
         let mut oyente = Oyente {
-            series: llaves::lee_series(&std::fs::read_to_string(&fichero_series).unwrap_or_default()),
+            series: llaves::lee_series(
+                &std::fs::read_to_string(&fichero_series).unwrap_or_default(),
+            ),
             ..Oyente::default()
         };
         let (tx, rx) = mpsc::channel::<(Huella, Ipv4Addr, Option<Probado>)>();
@@ -1209,7 +1293,11 @@ pub fn corre(dir: &Path) -> ! {
                 Some(huella) => donde
                     .iter()
                     .map(|r| {
-                        let a = Anuncio { huella, nombre: nombre.clone(), puerto: PUERTO_RETO };
+                        let a = Anuncio {
+                            huella,
+                            nombre: nombre.clone(),
+                            puerto: PUERTO_RETO,
+                        };
                         (a, *r)
                     })
                     .collect(),
@@ -1250,7 +1338,9 @@ pub fn corre(dir: &Path) -> ! {
             }
             match s.recv_from(&mut buf) {
                 Ok((n, from)) => {
-                    let IpAddr::V4(from) = from.ip() else { continue };
+                    let IpAddr::V4(from) = from.ip() else {
+                        continue;
+                    };
                     let t = ahora();
                     if !oyente.admite(from, t, &redes) {
                         continue;
@@ -1263,7 +1353,10 @@ pub fn corre(dir: &Path) -> ! {
                         anuncia(&s);
                         ultimo = Some(Instant::now());
                     }
-                    oyente.fijas = conocidas(Path::new(CONOCIDAS)).into_iter().map(|(h, _)| h).collect();
+                    oyente.fijas = conocidas(Path::new(CONOCIDAS))
+                        .into_iter()
+                        .map(|(h, _)| h)
+                        .collect();
                     for (a, ttl) in l.anuncios {
                         // Only the beacon's port: an announcement must not
                         // send this machine to knock on any port of the LAN.
@@ -1281,12 +1374,18 @@ pub fn corre(dir: &Path) -> ! {
                             let _cuenta = Cuenta(retos);
                             // The answer goes back even if checking it panics,
                             // or `from` would stay pending for ever.
-                            let r = std::panic::catch_unwind(|| reta(from, a.puerto, a.huella, &ya)).unwrap_or(None);
+                            let r =
+                                std::panic::catch_unwind(|| reta(from, a.puerto, a.huella, &ya))
+                                    .unwrap_or(None);
                             let _ = tx.send((a.huella, from, r));
                         });
                     }
                 }
-                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
                 Err(e) => {
                     eprintln!("faro: {e}");
                     break;
@@ -1297,7 +1396,10 @@ pub fn corre(dir: &Path) -> ! {
                 match r {
                     Some(p) => {
                         if oyente.probado(p, ip, ahora()) {
-                            if let Err(e) = identidad::escribe_privado(&fichero_series, &llaves::texto_series(&oyente.series)) {
+                            if let Err(e) = identidad::escribe_privado(
+                                &fichero_series,
+                                &llaves::texto_series(&oyente.series),
+                            ) {
                                 eprintln!("faro: {}: {e}", fichero_series.display());
                             }
                         }

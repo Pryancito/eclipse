@@ -20,10 +20,26 @@ fn apps(n: usize) -> PopupKind {
 }
 
 const KINDS: [fn() -> PopupKind; 4] = [
-    || PopupKind::Calendar { year: 2026, month: 8, hover: None },
-    || PopupKind::PowerMenu { sel: 0, armed: None },
-    || PopupKind::TaskMenu { tid: 1, title: String::new(), win: taskmenu::Win::default(), sel: 0 },
-    || PopupKind::Volume { level: 50, muted: false, devices: Vec::new() },
+    || PopupKind::Calendar {
+        year: 2026,
+        month: 8,
+        hover: None,
+    },
+    || PopupKind::PowerMenu {
+        sel: 0,
+        armed: None,
+    },
+    || PopupKind::TaskMenu {
+        tid: 1,
+        title: String::new(),
+        win: taskmenu::Win::default(),
+        sel: 0,
+    },
+    || PopupKind::Volume {
+        level: 50,
+        muted: false,
+        devices: Vec::new(),
+    },
 ];
 
 /// The panel is sized from the result list, and the scroll clamp, the
@@ -63,7 +79,10 @@ fn the_app_menu_fits_between_the_bars() {
         let bar_h = 34;
         let (_, ph) = popup_size(&apps(10_000), oh, bar_h);
         let span = (oh - bar_h - 6) - (bar_h + 8);
-        assert!(ph <= span.max(1), "oh={oh}: panel {ph}px over a {span}px gap");
+        assert!(
+            ph <= span.max(1),
+            "oh={oh}: panel {ph}px over a {span}px gap"
+        );
     }
 }
 
@@ -115,7 +134,10 @@ fn the_filter_cap_fits_the_search_field() {
 fn the_panel_draws_a_shadow_that_fades_outward() {
     let (pw, ph) = (60, 40);
     let (px, py) = (POPUP_SHADOW, POPUP_SHADOW);
-    let (w, h) = ((pw + 2 * POPUP_SHADOW) as usize, (ph + 2 * POPUP_SHADOW) as usize);
+    let (w, h) = (
+        (pw + 2 * POPUP_SHADOW) as usize,
+        (ph + 2 * POPUP_SHADOW) as usize,
+    );
     let mut cv = Canvas::try_new(w, h).unwrap();
     draw_panel(&mut cv, px, py, pw, ph, 10);
     let mut buf = vec![0u8; w * h * 4];
@@ -124,7 +146,11 @@ fn the_panel_draws_a_shadow_that_fades_outward() {
 
     // Inside the panel: effectively opaque, or in tecno the glass the
     // effects ask for (fx::GLASS) -- see-through, but still a panel.
-    let floor = if tecno() && fx::on() { (fx::GLASS * 255.0) as u8 } else { 240 };
+    let floor = if tecno() && fx::on() {
+        (fx::GLASS * 255.0) as u8
+    } else {
+        240
+    };
     assert!(alpha(px + pw / 2, py + ph / 2) > floor);
     // Just outside its left edge: the shadow's dark core.
     let near = alpha(px - 2, py + ph / 2);
@@ -132,7 +158,10 @@ fn the_panel_draws_a_shadow_that_fades_outward() {
     let far = alpha(px - POPUP_SHADOW, py + ph / 2);
     assert!(near > 0, "no shadow beside the panel");
     assert!(far > 0, "no shadow at the margin");
-    assert!(near > far, "shadow does not fade outward: {near} then {far}");
+    assert!(
+        near > far,
+        "shadow does not fade outward: {near} then {far}"
+    );
     // The very corner of the surface is past the shadow: clear.
     assert_eq!(alpha(0, 0), 0);
 }
@@ -148,7 +177,10 @@ fn popup_hits_stay_inside_the_panel() {
     kinds.push(apps(6));
     for kind in kinds.iter_mut() {
         let (pw, ph) = popup_size(kind, 1080, 34);
-        let (w, h) = ((pw + 2 * POPUP_SHADOW) as usize, (ph + 2 * POPUP_SHADOW) as usize);
+        let (w, h) = (
+            (pw + 2 * POPUP_SHADOW) as usize,
+            (ph + 2 * POPUP_SHADOW) as usize,
+        );
         let mut cv = Canvas::try_new(w, h).unwrap();
         let hits = draw_popup(&mut cv, px, py, pw, ph, kind, &mut icons);
         assert!(!hits.is_empty(), "a popup with nothing to click");
@@ -312,7 +344,10 @@ fn the_calendar_panel_holds_seven_columns_and_six_rows() {
     );
     assert_eq!((pw, ph), calmenu::size());
     assert_eq!(pw, calmenu::WEEK_W + 7 * CAL_CELL_W + 2 * CAL_PAD);
-    assert_eq!(ph, CAL_HEADER_H + CAL_WKD_H + 6 * CAL_CELL_H + CAL_PAD + calmenu::FOOT_H);
+    assert_eq!(
+        ph,
+        CAL_HEADER_H + CAL_WKD_H + 6 * CAL_CELL_H + CAL_PAD + calmenu::FOOT_H
+    );
     // Six rows is the most any month needs, and every month there is
     // needs no more: the grid is drawn at a fixed six, so the panel
     // height does not change as the user walks through the months.
@@ -392,7 +427,11 @@ type Hits = Vec<(i32, i32, i32, i32, Action)>;
 /// empty and the 31st lands in the last column of the fifth row -- a month
 /// that pins the row, the column and both ends of the range at once.
 fn cal_cells(year: i32, month: u32) -> (Vec<Vec<Ink>>, Hits) {
-    let kind = PopupKind::Calendar { year, month, hover: None };
+    let kind = PopupKind::Calendar {
+        year,
+        month,
+        hover: None,
+    };
     let (pw, ph) = popup_size(&kind, 1080, 34);
     let (px, py) = (POPUP_SHADOW, POPUP_SHADOW);
     let (w, h) = (
@@ -476,7 +515,11 @@ fn the_weekend_columns_are_drawn_dimmer_than_the_weekdays() {
             .max_by_key(|c| c.iter().map(|&v| v as u32).sum::<u32>())
             .unwrap()
     };
-    assert_ne!(core(friday), core(saturday), "Saturday is drawn as a weekday");
+    assert_ne!(
+        core(friday),
+        core(saturday),
+        "Saturday is drawn as a weekday"
+    );
     assert_eq!(core(saturday), core(sunday), "the two weekend days differ");
 }
 
@@ -486,7 +529,11 @@ fn the_weekend_columns_are_drawn_dimmer_than_the_weekdays() {
 #[test]
 fn the_calendar_names_its_month_in_full() {
     let (year, month) = (2021, 0);
-    let kind = PopupKind::Calendar { year, month, hover: None };
+    let kind = PopupKind::Calendar {
+        year,
+        month,
+        hover: None,
+    };
     let (pw, ph) = popup_size(&kind, 1080, 34);
     let (px, py) = (POPUP_SHADOW, POPUP_SHADOW);
     let (w, h) = (
