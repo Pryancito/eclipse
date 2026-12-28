@@ -349,6 +349,10 @@ pub struct Epoll {
     /// When a look of a wait last polled every entry: the timer in ns, `0`
     /// for never (see `fast`).
     last_full_look: core::sync::atomic::AtomicU64,
+    /// The fd the last wait cut its answer off after (`maxevents` reached),
+    /// as an `i32`, or `-1`. The next look starts after it and comes round:
+    /// see `wait`.
+    rotate_after: core::sync::atomic::AtomicI32,
 }
 
 struct EpollInner {
@@ -521,6 +525,7 @@ impl Epoll {
             flags: Mutex::new(flags),
             changes: crate::sync::EventBus::new(),
             last_full_look: core::sync::atomic::AtomicU64::new(0),
+            rotate_after: core::sync::atomic::AtomicI32::new(-1),
         })
     }
 
@@ -1227,7 +1232,20 @@ impl Epoll {
                 return Err(LxError::ENOMEM);
             }
             let now = kernel_hal::timer::timer_now();
-            for (fd, event, file, kept) in interest_list.iter() {
+            // From the entry after the one the last answer was cut off at,
+            // coming round to the start. Linux moves each level-triggered
+            // entry it reports to the tail of its ready list, so entries that
+            // stay ready take turns when more are ready than `maxevents`.
+            // Always from the lowest fd, the first `maxevents` of them were
+            // the answer every time and the rest were never reported (LTP
+            // `epoll_wait14`: of 13 ready pipes and `maxevents` 3, fd 0 was
+            // reported 18 times out of 52 and fds 3-12 never).
+            let after = self
+                .rotate_after
+                .load(core::sync::atomic::Ordering::Relaxed);
+            let first = interest_list.partition_point(|(fd, ..)| i32::from(*fd) <= after);
+            let (tail, head) = interest_list.split_at(first);
+            for (fd, event, file, kept) in head.iter().chain(tail.iter()) {
                 let interest = PollEvents::from_bits_truncate(event.events as u16);
                 // The publication counter of an edge-triggered entry, for
                 // the files that keep one. Read BEFORE the level: a
@@ -1307,6 +1325,8 @@ impl Epoll {
                     // be stale.
                     delivered.push((*fd, file.clone()));
                     if events.len() >= maxevents {
+                        self.rotate_after
+                            .store(i32::from(*fd), core::sync::atomic::Ordering::Relaxed);
                         break;
                     }
                 }
@@ -3106,6 +3126,40 @@ mod wait_batch_tests {
             // And now every one of them is spent, none twice.
             assert_eq!(wait_now(&ep, 16).unwrap(), Vec::new());
         }
+    }
+
+    /// More level-triggered entries ready than `maxevents`, kept ready: they
+    /// take turns, as Linux's ready list rotates (LTP `epoll_wait14`, 13 fds
+    /// and `maxevents` 3: each one 4 times in 52). It always answered the
+    /// lowest three, and the others were never reported.
+    #[test]
+    fn entries_that_stay_ready_take_turns_past_maxevents() {
+        const READY: u64 = 13;
+        let ep = Epoll::new(OpenFlags::empty());
+        for n in 0..READY {
+            let efd = EventFd::new(0, OpenFlags::empty());
+            efd.write(&1u64.to_ne_bytes()).unwrap();
+            let event = EpollEvent {
+                events: IN,
+                data: n,
+            };
+            ep.ctl(ADD, FileDesc::from(n as i32 + 3), event, Some(efd))
+                .unwrap();
+        }
+        let mut count = [0usize; READY as usize];
+        let mut seen = 0;
+        while seen < 4 * READY as usize {
+            let batch = wait_now(&ep, 3).unwrap();
+            assert_eq!(batch.len(), 3, "every call fills the array");
+            for (_, data) in batch.into_iter().take(4 * READY as usize - seen) {
+                count[data as usize] += 1;
+                seen += 1;
+            }
+        }
+        assert_eq!(
+            count, [4; READY as usize],
+            "each one as often as the others"
+        );
     }
 
     /// Asking for more than are ready returns what there is, not a short
