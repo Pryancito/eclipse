@@ -593,6 +593,23 @@ Un motivo que este Helios no conozca no se inventa: se calla y deja hablar al
 modelo, para que un cliente viejo contra un servidor nuevo no enseñe una
 etiqueta en blanco.
 
+**Y debajo, una red que no depende de que el modelo colabore.** Abrirle la
+puerta no basta: un modelo con una gramática que le permite dibujar, dibuja,
+aunque no haya entendido nada, porque componer es lo que lleva haciendo todo el
+rato. Se vio con una palabra inventada: salió una calculadora cuyas teclas eran
+**trozos de esa misma palabra**, con el título de la ventana que estaba
+enfocada. Así que Helios mira lo que compuso y, si está hecho con los dos únicos
+materiales que tenía a mano cuando no entendió nada —las letras de la petición,
+o la ventana que ya estaba delante—, lo convierte en un «no sé» de los de «no
+entiende la palabra». Las dos señales son estrechas a propósito, porque esto
+convierte una ventana en una negativa y un falso positivo sería peor que el
+fallo que arregla: hace falta que la mayoría de los rótulos sean trozos que
+cortan la palabra por la mitad (una palabra entera de la petición no cuenta: un
+botón «red» en un panel de control de red es lo que tiene que salir), o que el
+título sea exactamente el del foco sin que lo pedido tenga nada que ver con él.
+Afinar con `Super` y `+` no se mira, porque ahí la escena de partida es suya y
+su título es el de la ventana de delante con toda la razón.
+
 Decírselo con cuidado es la mitad del trabajo, porque **rendirse es la salida
 más barata que hay** —cuatro palabras contra cien elementos—, así que la
 instrucción le pide que la use sólo cuando no sabe *qué es* la cosa, no cuando
