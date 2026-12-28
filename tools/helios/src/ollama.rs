@@ -285,6 +285,10 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          «0» with two keys on it: a «suma» with «1» in «valor» and another with «-1». A \
          list that can be worked is one «campo» per line, each starting empty, with an \
          «alterna» key beside it whose «valor» is the mark it puts there.\n\
+         - **A «reloj» is a stopwatch**: a box like a «campo», except that what it shows is \
+         TIME, written by Helios, so it has no «texto» and starts at zero. A «cuenta» key \
+         starts it and stops it, and a «borra» key puts it back to zero. Nothing else can \
+         be done to a clock: it is counted, not written into.\n\
          - A field's name is also a hole: «{pantalla}» anywhere in a text is what the \
          field called «pantalla» holds right now. Leave «nombre», «accion», «destino» and \
          «valor» out of a scene that is only to be looked at.\n\

@@ -726,9 +726,9 @@ fn una_barra_no_es_un_boton() {
             puede,
             !matches!(
                 t,
-                // A reading, a reading, a line too thin to aim at, and a
-                // display, which is read and not pressed.
-                Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo
+                // A reading, a reading, a line too thin to aim at, and the
+                // two displays, which are read and not pressed.
+                Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj
             ),
             "«{}»",
             t.nombre()

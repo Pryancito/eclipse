@@ -69,6 +69,8 @@ pub mod imagen;
 #[cfg(feature = "compositor")]
 pub mod importa;
 pub mod medidas;
+/// Lo que una ventana se acuerda de una vez para la siguiente.
+pub mod memoria;
 pub mod ollama;
 #[cfg(feature = "sesion")]
 pub mod pantalla;

@@ -378,21 +378,11 @@ fn ollama_de_mentira(trozos: Vec<String>) -> (String, std::thread::JoinHandle<()
     (dir, h)
 }
 
-/// **Una composicion cada vez, en los tests.**
-///
-/// `estimacion` y `recordar_fichas` comparten **un fichero**, bajo
-/// `HELIOS_CACHE`, y hay un test que apunta esa variable a un sitio suyo con
-/// `set_var`. Dos tests componiendo a la vez se pisan el porcentaje y la
-/// variable de entorno, y lo que sale es un fallo que no se repite. Quien
-/// llame a `generar` o a `planear` coge esto primero.
-///
-/// **Un panico dentro no tiene que envenenar la puerta**: lo que falla es un
-/// aserto del test, no la puerta, y con ella envenenada fallarian todos los
-/// demas y el fallo de verdad quedaria enterrado.
-fn de_una_en_una() -> std::sync::MutexGuard<'static, ()> {
-    static PUERTA: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    PUERTA.lock().unwrap_or_else(|e| e.into_inner())
-}
+/// **Una composicion cada vez, en los tests**: `estimacion` y
+/// `recordar_fichas` comparten un fichero bajo `HELIOS_CACHE`, y hay tests que
+/// apuntan esa variable a un sitio suyo. La puerta es la de `cache`, una sola
+/// para toda la crate.
+use crate::cache::de_una_en_una;
 
 /// One streamed token, as ollama sends it.
 fn ficha(s: &str) -> String {

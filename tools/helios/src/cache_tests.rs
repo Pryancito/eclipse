@@ -8,12 +8,8 @@ use super::*;
 /// Which directory is the cache's is an environment variable, and the
 /// environment is one per process however many threads `cargo test` runs: two
 /// of these at once would each be reading the other's directory. So they take
-/// a lock and hold it until the directory is gone. The lock is poisoned if a
-/// test fails inside it, which would cascade into the rest, so the guard is
-/// taken through `unwrap_or_else(|e| e.into_inner())`: a poisoned lock here
-/// means another test already failed and said so.
-static UNO_A_LA_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// `cache::de_una_en_una`, the ONE lock of this crate for that variable, and
+/// hold it until the directory is gone.
 struct Dir(
     std::path::PathBuf,
     #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
@@ -21,7 +17,7 @@ struct Dir(
 
 impl Dir {
     fn nueva(nombre: &str) -> Dir {
-        let guard = UNO_A_LA_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = super::de_una_en_una();
         let p = std::env::temp_dir().join(format!("helios-cache-{nombre}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();

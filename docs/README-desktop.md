@@ -623,6 +623,57 @@ plano**, que es donde más barato sale, antes de gastar una generación por zona
 Una zona, en cambio, no tiene esa puerta: lo que se reparte ya lo decidió el
 plano, y una parte que se raja dejaría un hueco sin decir por qué.
 
+### Una ventana que cuenta, que marca y que se acuerda
+
+Lo primero de lo que pidió Moebius el 28-dic, y lo que abre casi todo lo demás:
+**memoria y tiempo**. Una escena ya podía escribir, borrar, retroceder y sumar
+una cuenta, que es lo que hace falta para una calculadora y para nada más.
+
+- **`suma`** lee el campo como *número* y le añade el de `valor`, que puede ser
+  negativo. Con sólo `escribe`, un «+1» sobre una cuenta de 9 dejaba «91»:
+  añadir no es contar. Un campo que no es un número se queda como está, por lo
+  mismo que `calcula` deja en paz lo que no es una suma —borrar lo que alguien
+  escribió es peor que no hacer nada.
+- **`alterna`** pone y quita `valor` en el campo, que es lo que hace una
+  casilla: una línea por tarea y una tecla al lado. Apagado es lo que la escena
+  le dio, y si la escena abrió esa línea **ya marcada**, apagado es vacío; si
+  no, los dos estados serían el mismo y la tecla de al lado estaría muerta.
+- **`reloj`** es un cronómetro: una caja como un `campo`, salvo que lo que
+  enseña es *tiempo*, escrito por Helios, así que no lleva `texto` y empieza en
+  cero. Una tecla `cuenta` lo arranca y lo para, y una `borra` lo devuelve a
+  cero **y lo para**: un cronómetro puesto a cero mientras corre no se puede
+  leer. En un reloj no se escribe: un carácter metido ahí lo borraría el cuadro
+  siguiente al escribir la hora, y una tecla que parece rota es peor que una que
+  claramente no hace nada.
+
+Es una forma nueva y no un `campo` con una bandera por la razón de siempre: el
+esquema es la gramática, y con una forma propia **`nombre` es obligatorio**, así
+que no puede salir un reloj que nada pueda arrancar.
+
+El cronómetro es también la primera escena que cambia **sin que nadie pulse**.
+Una escena quieta se pinta una vez y luego sólo cuando la ventana cambia, y una
+animada va tan rápido como puede ir, que es como lo quiere Moebius. Un reloj
+andando es el tercer caso: veinte cuadros por segundo, y de ésos sólo se repinta
+aquel en el que la décima cambió de verdad. Y los segundos los cuenta **un reloj
+propio de la ventana**, no el de las medidas, que únicamente avanza cuando se
+pinta un cuadro: una ventana que repinta porque pasó el tiempo, y cuyo tiempo
+pasa porque repintó, es una ventana cuyo cronómetro no arranca nunca.
+
+**Y lo que los campos guardan sigue ahí al reabrir la ventana**
+(`src/memoria.rs`). Una cuenta que volvía a cero cada vez, o una lista cuyas
+marcas se perdían de un día para otro, no es algo que nadie siga usando. Se
+guarda junto a la caché y **con la misma clave: la cadena entera de pasos**, así
+que una ventana afinada se acuerda de lo suyo y no de lo de antes del cambio. Al
+volver, los campos se emparejan **por su nombre, uno a uno**: los que la escena
+sigue teniendo vuelven, los que ya no están se quedan fuera sin ruido, y los
+nuevos empiezan donde la escena diga. Un `reloj` vuelve con sus segundos y
+**parado**, porque con la ventana cerrada no se contó ni uno y un cronómetro que
+hubiera seguido andando estaría mintiendo a propósito. Se escribe en cada
+pulsación que cambia algo —unos cientos de bytes— y al cerrar la ventana, que es
+cuando se guardan los segundos del reloj; lo que no se hace es escribir por
+cuadro. `HELIOS_MEMORIA=0` lo apaga, y entonces cada ventana abre como la escena
+la describa, que es lo que Helios hacía hasta hoy.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro

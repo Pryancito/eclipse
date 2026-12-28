@@ -192,6 +192,15 @@ pub enum Tipo {
     /// «texto» required, so the grammar will not let the model leave it out.
     /// It is also half the elements for the same calculator.
     Boton,
+    /// A clock that can be started: a display whose value is TIME.
+    ///
+    /// Moebius' list for Helios opens with «memoria y tiempo», and time was
+    /// the half a scene could not reach at all. A field holds what somebody
+    /// typed; the seconds a stopwatch counts go up with nobody touching it,
+    /// so they are not a `campo` with a number in it. A shape of its own also
+    /// means the schema can make «nombre» required, as it does for a display:
+    /// a clock with no name would be a clock nothing can start.
+    Reloj,
     Rect,
     Marco,
     Disco,
@@ -207,6 +216,7 @@ impl Tipo {
         Tipo::Texto,
         Tipo::Campo,
         Tipo::Boton,
+        Tipo::Reloj,
         Tipo::Rect,
         Tipo::Marco,
         Tipo::Disco,
@@ -222,6 +232,7 @@ impl Tipo {
             Tipo::Texto => "texto",
             Tipo::Campo => "campo",
             Tipo::Boton => "boton",
+            Tipo::Reloj => "reloj",
             Tipo::Rect => "rect",
             Tipo::Marco => "marco",
             Tipo::Disco => "disco",
@@ -255,6 +266,9 @@ impl Tipo {
             // name: first what the field is called, then what is in it.
             Tipo::Campo => &["x", "y", "ancho", "alto", "nombre", "texto"],
             Tipo::Boton => &["x", "y", "ancho", "alto", "texto"],
+            // No «texto»: a clock starts at zero, and what it shows is
+            // written by Helios, not chosen by the model.
+            Tipo::Reloj => &["x", "y", "ancho", "alto", "nombre"],
             Tipo::Rect | Tipo::Marco => &["x", "y", "ancho", "alto"],
             Tipo::Disco | Tipo::Anillo => &["x", "y", "diametro"],
             Tipo::Linea => &["x", "y", "x2", "y2"],
@@ -281,7 +295,7 @@ impl Tipo {
             // No movement at all: a key is to be pressed, and a press lands
             // where the key is drawn.
             Tipo::Boton => &["tam", "radio", "color", "alfa"],
-            Tipo::Campo => &["tam", "color", "alfa"],
+            Tipo::Campo | Tipo::Reloj => &["tam", "color", "alfa"],
             Tipo::Rect => &[
                 "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
             ],
@@ -314,7 +328,7 @@ impl Tipo {
         const CONTROL: &[&str] = &["nombre", "accion", "destino", "valor"];
         match self {
             // A «campo» already has its «nombre», and it is read, not pressed.
-            Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo => &[],
+            Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj => &[],
             // A key is never a field -- a field is a «texto» -- so it is not
             // offered a «nombre» it could do nothing with.
             Tipo::Boton => &CONTROL[1..],
@@ -375,16 +389,22 @@ pub enum Accion {
     /// pressing changes which. One line per task and a key beside it is a
     /// list that can be worked, which `escribe` could only ever fill in.
     Alterna,
+    /// Start the clock in `destino`, or stop it if it is running.
+    ///
+    /// The one action whose field goes on changing with nobody pressing
+    /// anything, which is what makes it time rather than memory.
+    Cuenta,
 }
 
 impl Accion {
-    pub const ALL: [Accion; 6] = [
+    pub const ALL: [Accion; 7] = [
         Accion::Escribe,
         Accion::Borra,
         Accion::Retrocede,
         Accion::Calcula,
         Accion::Suma,
         Accion::Alterna,
+        Accion::Cuenta,
     ];
 
     pub fn nombre(self) -> &'static str {
@@ -395,6 +415,7 @@ impl Accion {
             Accion::Calcula => "calcula",
             Accion::Suma => "suma",
             Accion::Alterna => "alterna",
+            Accion::Cuenta => "cuenta",
         }
     }
 
@@ -415,6 +436,9 @@ impl Accion {
             }
             Accion::Alterna => {
                 "turns «valor» on «destino» on and off, which is how a tick box ticks"
+            }
+            Accion::Cuenta => {
+                "starts the «reloj» called «destino», or stops it if it is already running"
             }
         }
     }
@@ -550,7 +574,7 @@ impl Elemento {
                     self.y + self.tam * 0.25,
                 ))
             }
-            Tipo::Campo | Tipo::Boton | Tipo::Rect | Tipo::Barra | Tipo::Grafica => {
+            Tipo::Campo | Tipo::Reloj | Tipo::Boton | Tipo::Rect | Tipo::Barra | Tipo::Grafica => {
                 Some((self.x, self.y, self.x + self.ancho, self.y + self.alto))
             }
             // Un trazo se pinta CENTRADO en su linea, asi que asoma medio
@@ -595,7 +619,7 @@ impl Elemento {
     /// every scene already in the cache still uses.
     pub fn es_campo(&self) -> bool {
         match self.clase() {
-            Some(Tipo::Campo) => true,
+            Some(Tipo::Campo) | Some(Tipo::Reloj) => true,
             Some(Tipo::Texto) => !self.nombre.is_empty(),
             _ => false,
         }
@@ -1156,9 +1180,12 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
         finito("centro[1]", c[1])?;
     }
     match t {
-        Tipo::Texto | Tipo::Campo | Tipo::Boton => {
-            if t == Tipo::Campo && el.nombre.trim().is_empty() {
-                return Err("a «campo» is a field, so it needs a «nombre»".into());
+        Tipo::Texto | Tipo::Campo | Tipo::Reloj | Tipo::Boton => {
+            if (t == Tipo::Campo || t == Tipo::Reloj) && el.nombre.trim().is_empty() {
+                return Err(format!(
+                    "a «{}» is a field, so it needs a «nombre»",
+                    t.nombre()
+                ));
             }
             // A FIELD may start empty -- a display with nothing in it yet is
             // a display -- but a plain «texto» with no text draws nothing and
@@ -1173,7 +1200,7 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
                 return Err(format!("«tam» is {}, outside {MIN_TAM}..{MAX_TAM}", el.tam));
             }
             huecos_conocidos(&el.texto, campos)?;
-            if t == Tipo::Campo || t == Tipo::Boton {
+            if t == Tipo::Campo || t == Tipo::Reloj || t == Tipo::Boton {
                 positivo("ancho", el.ancho)?;
                 positivo("alto", el.alto)?;
                 finito("radio", el.radio)?;

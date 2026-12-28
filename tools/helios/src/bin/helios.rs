@@ -1560,6 +1560,7 @@ impl Ventana {
         };
         if self.estado.pulsa(&el) {
             self.repinta = true;
+            self.recuerda();
         }
     }
 
@@ -1662,6 +1663,14 @@ impl Ventana {
             t.set_title(es.titulo.clone());
         }
         self.estado = Estado::nueva(&es);
+        // La escena ha cambiado, pero la ventana es la misma y sus pasos
+        // tambien, asi que lo que guardaba vuelve: los campos que la escena
+        // nueva sigue teniendo se recuperan por su nombre y los demas empiezan
+        // donde la escena diga.
+        let clave = self.clave_de_memoria();
+        if !clave.is_empty() {
+            helios::memoria::cargar(&clave, &mut self.estado);
+        }
         self.pendiente = (es.ancho as i32, es.alto as i32);
         self.es = es;
         self.json = json;
@@ -1674,6 +1683,26 @@ impl Ventana {
         };
         if self.estado.pulsa(&el) {
             self.repinta = true;
+            self.recuerda();
+        }
+    }
+
+    /// La clave con la que esta ventana se acuerda de lo suyo: **la cadena
+    /// entera de pasos**, la misma con la que la escena esta en la cache.
+    fn clave_de_memoria(&self) -> String {
+        cadena_de(&self.pasos, "")
+    }
+
+    /// Guardar lo que los campos tienen ahora.
+    ///
+    /// Se llama en cada pulsacion que cambia algo, que es un fichero de unos
+    /// cientos de bytes: lo que no se guarda por cuadro es el reloj, que
+    /// avanza solo y escribiria veinte veces por segundo. El suyo se guarda al
+    /// cerrar la ventana.
+    fn recuerda(&self) {
+        let clave = self.clave_de_memoria();
+        if !clave.is_empty() {
+            helios::memoria::guardar(&clave, &self.estado);
         }
     }
 
@@ -1871,6 +1900,16 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) 
         gpu: None,
         dmabuf: false,
     };
+    // **Lo que esta ventana guardo la ultima vez**, antes de pintar nada: una
+    // cuenta que volvia a cero cada vez, o una lista cuyas marcas se perdian
+    // de un dia para otro, no es algo que nadie siga usando.
+    let clave = st.clave_de_memoria();
+    if !clave.is_empty() {
+        let n = helios::memoria::cargar(&clave, &mut st.estado);
+        if n > 0 {
+            eprintln!("helios: {n} field(s) came back from last time");
+        }
+    }
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
     let _reg = conn.display().get_registry(&qh, ());
@@ -1913,8 +1952,24 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) 
     // and no waiting for the monitor: **Moebius asked for it that way**
     // (27-dic). A meter that showed the refresh rate would be measuring the
     // monitor, and what he wants to see is what the machine can do.
-    let espera = if animada { 16 } else { 1000 };
+    // A running «reloj» is the third case: the scene is still, but what it
+    // shows changes with nobody touching it. Twenty frames a second is enough
+    // for a stopwatch written in tenths, and the repaint only happens on the
+    // frames where the tenth actually changed.
+    const ANDANDO: i32 = 50;
+    // The stopwatch's own clock. NOT `Medidas::t`, which only moves when a
+    // frame is drawn: a window that repaints because the time changed, and
+    // whose time changes because it repainted, is a window whose stopwatch
+    // never starts.
+    let abierta = Instant::now();
     while !st.hecho {
+        let espera = if animada {
+            16
+        } else if st.estado.andando() {
+            ANDANDO
+        } else {
+            1000
+        };
         let _ = conn.flush();
         if let Some(guard) = queue.prepare_read() {
             let mut pfd = libc::pollfd {
@@ -1939,11 +1994,19 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) 
             break;
         }
         st.recoge_lo_afinado();
+        // The clocks move on whatever the frame is for, so that the time a
+        // stopwatch counts is the time that passed and not the frames drawn.
+        if st.estado.avanza(abierta.elapsed().as_secs_f32()) {
+            st.repinta = true;
+        }
         if animada || st.repinta {
             st.repinta = false;
             st.pintar();
         }
     }
+    // Y al cerrar, otra vez: es lo que guarda los segundos de un «reloj»,
+    // que avanza sin que nadie pulse nada.
+    st.recuerda();
     if let Some(t) = st.toplevel.take() {
         t.destroy();
     }

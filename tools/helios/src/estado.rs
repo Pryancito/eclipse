@@ -33,30 +33,141 @@ pub struct Campo {
     /// calculation after the first would start with the previous result glued
     /// to the front of it.
     pub fresco: bool,
+    /// Whether this field is a clock: a `reloj`, whose value is TIME and not
+    /// something typed.
+    pub reloj: bool,
+    /// Whether that clock is running now.
+    pub marcha: bool,
+    /// The seconds it has counted, running time included.
+    pub segundos: f64,
+}
+
+/// The seconds a clock has counted, written the way a stopwatch writes them.
+///
+/// Tenths, because a stopwatch with no tenths looks stopped between seconds,
+/// and the hour only once there is one: `0:07.4`, `12:03.0`, `1:02:00.0`.
+pub fn reloj_escrito(seg: f64) -> String {
+    let seg = seg.max(0.0);
+    let total = seg as u64;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    let d = ((seg - total as f64) * 10.0) as u64;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}.{d}")
+    } else {
+        format!("{m}:{s:02}.{d}")
+    }
 }
 
 /// The fields of one scene.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Estado {
     campos: Vec<Campo>,
+    /// The scene's clock as it read last time [`Estado::avanza`] was called,
+    /// so that what a running `reloj` counts is the time that passed BETWEEN
+    /// two frames. Taking the scene's own clock as the stopwatch's would make
+    /// every clock read the same thing: how long the window has been open.
+    ultimo: Option<f32>,
 }
 
 impl Estado {
     /// The state a scene starts in: one field per named `texto`, holding that
     /// element's own text.
     pub fn nueva(es: &Escena) -> Estado {
+        let relojes: Vec<&str> = es
+            .elementos
+            .iter()
+            .filter(|el| el.clase() == Some(Tipo::Reloj))
+            .map(|el| el.nombre.as_str())
+            .collect();
         Estado {
             campos: es
                 .campos()
                 .into_iter()
-                .map(|(nombre, inicio)| Campo {
-                    nombre,
-                    ahora: inicio.clone(),
-                    inicio,
-                    fresco: true,
+                .map(|(nombre, inicio)| {
+                    let reloj = relojes.contains(&nombre.as_str());
+                    Campo {
+                        // A clock shows the time it has counted, which starts
+                        // at zero: its own «texto» is never what it reads.
+                        ahora: if reloj {
+                            reloj_escrito(0.0)
+                        } else {
+                            inicio.clone()
+                        },
+                        nombre,
+                        inicio,
+                        fresco: true,
+                        reloj,
+                        marcha: false,
+                        segundos: 0.0,
+                    }
                 })
                 .collect(),
+            ultimo: None,
         }
+    }
+
+    /// Put a field back to a value this window held before, and say whether
+    /// this scene still has a field by that name.
+    ///
+    /// The value arrives as text, exactly as it was left, and a clock arrives
+    /// with its seconds and **stopped** -- see `memoria`. Anything longer than
+    /// a field may hold is refused rather than truncated: half of what was
+    /// saved is not what was saved.
+    pub fn restaura(&mut self, nombre: &str, valor: &str, segundos: f64) -> bool {
+        let Some(c) = self.campos.iter_mut().find(|c| c.nombre == nombre) else {
+            return false;
+        };
+        if c.reloj {
+            if !segundos.is_finite() || segundos < 0.0 {
+                return false;
+            }
+            c.segundos = segundos;
+            c.marcha = false;
+            c.ahora = reloj_escrito(segundos);
+            return true;
+        }
+        if valor.chars().count() > MAX_CAMPO {
+            return false;
+        }
+        c.ahora = valor.to_string();
+        // What came back is an answer, not something half typed: the next
+        // digit replaces it, as it does after `calcula`.
+        c.fresco = true;
+        true
+    }
+
+    /// Whether any clock of this scene is running.
+    ///
+    /// The window draws a still scene once; a running stopwatch is a scene
+    /// that changes with nobody touching it, so it has to say so.
+    pub fn andando(&self) -> bool {
+        self.campos.iter().any(|c| c.reloj && c.marcha)
+    }
+
+    /// Move the running clocks on to the scene's time `t`, and say whether
+    /// what any of them SHOWS changed.
+    ///
+    /// `false` is the common answer even while a clock runs -- between two
+    /// frames of a fast machine the tenth is still the same one -- and it is
+    /// what keeps a stopwatch from costing a repaint per frame.
+    pub fn avanza(&mut self, t: f32) -> bool {
+        let dt = match self.ultimo {
+            // A window that was configured again, or a scene that was tuned,
+            // must not hand a clock the whole gap as counted time.
+            Some(antes) if t >= antes => f64::from(t - antes),
+            _ => 0.0,
+        };
+        self.ultimo = Some(t);
+        let mut cambio = false;
+        for c in self.campos.iter_mut().filter(|c| c.reloj && c.marcha) {
+            c.segundos += dt;
+            let s = reloj_escrito(c.segundos);
+            if s != c.ahora {
+                c.ahora = s;
+                cambio = true;
+            }
+        }
+        cambio
     }
 
     pub fn campos(&self) -> &[Campo] {
@@ -114,6 +225,13 @@ impl Estado {
         let Some(c) = self.campos.iter_mut().find(|c| c.nombre == el.destino) else {
             return false;
         };
+        // A clock is counted, not typed into: writing a character into one, or
+        // adding to it, would put something on screen that the next frame
+        // overwrites with the time -- a key that looks broken rather than one
+        // that plainly does nothing.
+        if c.reloj && !matches!(a, Accion::Cuenta | Accion::Borra) {
+            return false;
+        }
         match a {
             Accion::Escribe => {
                 // A fresh field is showing an answer, not a sum in progress:
@@ -136,9 +254,17 @@ impl Estado {
             }
             Accion::Borra => {
                 let antes = c.ahora.clone();
-                c.ahora = c.inicio.clone();
+                if c.reloj {
+                    // Zero AND stopped: a stopwatch put back to zero while it
+                    // is still running is one that cannot be read.
+                    c.segundos = 0.0;
+                    c.marcha = false;
+                    c.ahora = reloj_escrito(0.0);
+                } else {
+                    c.ahora = c.inicio.clone();
+                }
                 c.fresco = true;
-                antes != c.ahora
+                antes != c.ahora || c.reloj
             }
             Accion::Retrocede => {
                 if c.ahora.is_empty() {
@@ -192,6 +318,16 @@ impl Estado {
                 c.fresco = true;
                 true
             }
+            Accion::Cuenta => {
+                // Only a clock can be started. A key aimed at an ordinary
+                // field does nothing rather than inventing a second meaning
+                // for it: the only behaviour there is, is the one declared.
+                if !c.reloj {
+                    return false;
+                }
+                c.marcha = !c.marcha;
+                true
+            }
             Accion::Calcula => {
                 // The one sum a scene can ask for, worked out by lunarrun's
                 // own evaluator. A field that is not an expression is left
@@ -240,7 +376,7 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
             let y1 = ys.fold(f32::NEG_INFINITY, f32::max);
             (x0, y0, x1 - x0, y1 - y0)
         }
-        Tipo::Campo => (el.x, el.y, el.ancho, el.alto),
+        Tipo::Campo | Tipo::Reloj => (el.x, el.y, el.ancho, el.alto),
         Tipo::Texto => {
             // «y» is the baseline, as in SVG, so the letters stand above it;
             // a quarter of the cap height below is where the tails go.

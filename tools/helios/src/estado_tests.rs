@@ -418,3 +418,105 @@ fn una_casilla_se_marca_y_se_desmarca() {
     assert!(marca(&mut est, "tarea2"));
     assert_eq!(est.valor("tarea2"), Some("X"));
 }
+
+/// Un cronometro: el reloj y las dos teclas que lo llevan.
+fn crono() -> Escena {
+    let reloj = Elemento {
+        tipo: Tipo::Reloj.nombre().into(),
+        x: 10.0,
+        y: 10.0,
+        ancho: 120.0,
+        alto: 40.0,
+        tam: 24.0,
+        nombre: "crono".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    Escena {
+        titulo: "t".into(),
+        ancho: 200,
+        alto: 200,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![
+            reloj,
+            tecla_rect(0.0, 60.0, Accion::Cuenta, "", "crono"),
+            tecla_rect(50.0, 60.0, Accion::Borra, "", "crono"),
+            tecla_rect(100.0, 60.0, Accion::Escribe, "9", "crono"),
+        ],
+    }
+}
+
+#[test]
+fn un_cronometro_anda_se_para_y_vuelve_a_cero() {
+    let es = crono();
+    let mut est = Estado::nueva(&es);
+    assert_eq!(est.valor("crono"), Some("0:00.0"));
+    // Parado no cuenta nada, por mucho que pase el tiempo.
+    est.avanza(0.0);
+    est.avanza(5.0);
+    assert!(!est.andando());
+    assert_eq!(est.valor("crono"), Some("0:00.0"));
+
+    assert!(pulsa(&es, &mut est, Accion::Cuenta, ""));
+    assert!(est.andando());
+    // Solo cuenta lo que paso DESDE que se puso en marcha: el reloj de la
+    // escena llevaba ya cinco segundos corriendo y esos no son suyos.
+    est.avanza(6.5);
+    assert_eq!(est.valor("crono"), Some("0:01.5"));
+    est.avanza(70.0);
+    assert_eq!(est.valor("crono"), Some("1:05.0"));
+
+    // Parado se queda donde estaba.
+    assert!(pulsa(&es, &mut est, Accion::Cuenta, ""));
+    assert!(!est.andando());
+    est.avanza(200.0);
+    assert_eq!(est.valor("crono"), Some("1:05.0"));
+
+    // Y a cero, parado.
+    assert!(pulsa(&es, &mut est, Accion::Borra, ""));
+    assert_eq!(est.valor("crono"), Some("0:00.0"));
+    assert!(!est.andando());
+}
+
+#[test]
+fn en_un_reloj_no_se_escribe() {
+    let es = crono();
+    let mut est = Estado::nueva(&es);
+    // Un «9» metido ahi lo borraria el cuadro siguiente al escribir la hora:
+    // una tecla que parece rota es peor que una que claramente no hace nada.
+    assert!(!pulsa(&es, &mut est, Accion::Escribe, "9"));
+    assert_eq!(est.valor("crono"), Some("0:00.0"));
+}
+
+#[test]
+fn un_cuadro_que_no_cambia_la_decima_no_pide_repintar() {
+    let es = crono();
+    let mut est = Estado::nueva(&es);
+    pulsa(&es, &mut est, Accion::Cuenta, "");
+    est.avanza(0.0);
+    assert!(est.avanza(0.1), "la decima cambio");
+    // Lo que sostiene un cronometro a veinte cuadros por segundo: entre dos
+    // cuadros seguidos la decima suele ser la misma, y repintar entonces es
+    // repintar por cuadro.
+    assert!(!est.avanza(0.14));
+    assert!(!est.avanza(0.19));
+    assert!(est.avanza(0.21));
+}
+
+#[test]
+fn una_cuenta_que_solo_puede_ir_hacia_delante() {
+    let es = crono();
+    let mut est = Estado::nueva(&es);
+    pulsa(&es, &mut est, Accion::Cuenta, "");
+    est.avanza(10.0);
+    est.avanza(14.0);
+    assert_eq!(est.valor("crono"), Some("0:04.0"));
+    // Un reloj que va para atras es una ventana que se volvio a configurar o
+    // una escena que se afino: el hueco no es tiempo contado, y restarlo
+    // dejaria el cronometro marcando menos de lo que lleva.
+    est.avanza(2.0);
+    assert_eq!(est.valor("crono"), Some("0:04.0"));
+    est.avanza(3.0);
+    assert_eq!(est.valor("crono"), Some("0:05.0"));
+}

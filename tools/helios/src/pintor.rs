@@ -177,7 +177,7 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
         let (cx, cy) = centro(el, clase);
         let (cx, cy) = (cx + dx, cy + dy);
         match clase {
-            Tipo::Campo => {
+            Tipo::Campo | Tipo::Reloj => {
                 // A display: the value, as large as its box allows and
                 // AGAINST ITS RIGHT EDGE, which is where a number is read
                 // from in anything that counts.
