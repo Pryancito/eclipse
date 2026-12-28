@@ -36,17 +36,11 @@ impl Said {
             .filter_map(|l| l.split_once('='))
             .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
             .collect();
-        Said {
-            name: name.to_string(),
-            fields,
-        }
+        Said { name: name.to_string(), fields }
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.fields
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
+        self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
     pub fn pid(&self) -> Option<i32> {
@@ -56,9 +50,7 @@ impl Said {
 
 /// Every file of `dir`, parsed. None at all when there is no `dir`.
 pub fn read_dir(dir: &Path) -> Vec<Said> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<Said> = rd
         .flatten()
         .filter_map(|e| {
@@ -76,9 +68,7 @@ pub fn read_dir(dir: &Path) -> Vec<Said> {
 /// `(name, value)` of one file in each directory of `dir`
 /// (`/sys/class/net/eth0/address`), trimmed.
 pub fn read_each(dir: &Path, file: &str) -> Vec<(String, String)> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut out: Vec<(String, String)> = rd
         .flatten()
         .filter_map(|e| {
@@ -162,12 +152,7 @@ fn base(exec: &str) -> &str {
 /// The servers among `svcs`: each service with a device, with what its
 /// processes said (`said`, of which only the live ones count, by `alive`)
 /// and what the kernel shows (`kernel`).
-pub fn servers(
-    svcs: &[Svc],
-    said: &[Said],
-    kernel: &Kernel,
-    alive: &dyn Fn(i32) -> bool,
-) -> Vec<Server> {
+pub fn servers(svcs: &[Svc], said: &[Said], kernel: &Kernel, alive: &dyn Fn(i32) -> bool) -> Vec<Server> {
     let live = |name: &str| {
         said.iter()
             .find(|s| s.name == name)
@@ -191,21 +176,14 @@ pub fn servers(
                 .unwrap_or_else(|| base(&svc.exec).to_string());
             let mac = |s: &Said| s.get("mac").map(str::to_string);
             let gives = if let Some(st) = stack {
-                Gives::Stack(
-                    st.get("addr").unwrap_or("?").to_string(),
-                    mac(st).unwrap_or_default(),
-                )
+                Gives::Stack(st.get("addr").unwrap_or("?").to_string(), mac(st).unwrap_or_default())
             } else if let Some(d) = driver {
                 if d.get("serves") == Some("stack") {
                     // A stack that has not said its address: the kernel has
                     // no interface for the card all the same.
                     Gives::Stack("?".into(), mac(d).unwrap_or_default())
                 } else if let Some(m) = mac(d) {
-                    let iface = kernel
-                        .ifaces
-                        .iter()
-                        .find(|(_, a)| a.eq_ignore_ascii_case(&m))
-                        .map(|(n, _)| n.clone());
+                    let iface = kernel.ifaces.iter().find(|(_, a)| a.eq_ignore_ascii_case(&m)).map(|(n, _)| n.clone());
                     Gives::Iface(iface, m)
                 } else if let Some(sectors) = d.get("sectors").and_then(|v| v.parse::<u64>().ok()) {
                     let same: Vec<&String> = kernel
@@ -259,28 +237,16 @@ mod tests {
 
     fn kernel() -> Kernel {
         Kernel {
-            ifaces: vec![
-                ("eth0".into(), "52:54:00:12:34:56".into()),
-                ("lo".into(), "00:00:00:00:00:00".into()),
-            ],
-            disks: vec![
-                ("vda".into(), "2097152".into()),
-                ("vdb".into(), "131072".into()),
-            ],
+            ifaces: vec![("eth0".into(), "52:54:00:12:34:56".into()), ("lo".into(), "00:00:00:00:00:00".into())],
+            disks: vec![("vda".into(), "2097152".into()), ("vdb".into(), "131072".into())],
         }
     }
 
     #[test]
     fn only_services_with_a_device_are_servers_and_init_restarts_are_starts_less_one() {
         let said = vec![
-            Said::parse(
-                "driver.virtio-blk@1",
-                "pid=231\nprogram=udrv-virtio-blk\nsectors=131072\n",
-            ),
-            Said::parse(
-                "driver.virtio-net@0",
-                "pid=240\nprogram=udrv-virtio-net\nmac=52:54:00:12:34:56\n",
-            ),
+            Said::parse("driver.virtio-blk@1", "pid=231\nprogram=udrv-virtio-blk\nsectors=131072\n"),
+            Said::parse("driver.virtio-net@0", "pid=240\nprogram=udrv-virtio-net\nmac=52:54:00:12:34:56\n"),
         ];
         let s = servers(&parse_services(SVCS), &said, &kernel(), &|_| true);
         assert_eq!(s.len(), 2);
@@ -289,10 +255,7 @@ mod tests {
         assert_eq!(s[0].gives, Gives::Disk(Some("vdb".into()), 131072));
         assert_eq!(s[0].init_restarts, 2);
         assert_eq!(s[0].driver_pid, None, "the service's process is the driver");
-        assert_eq!(
-            s[1].gives,
-            Gives::Iface(Some("eth0".into()), "52:54:00:12:34:56".into())
-        );
+        assert_eq!(s[1].gives, Gives::Iface(Some("eth0".into()), "52:54:00:12:34:56".into()));
         assert_eq!(s[1].restarts(), 0);
     }
 
@@ -308,34 +271,22 @@ mod tests {
         let s = servers(&parse_services(SVCS), &said, &kernel(), &|_| true);
         let net = &s[1];
         assert_eq!(net.program, "eclipse-netstack");
-        assert_eq!(
-            net.gives,
-            Gives::Stack("10.0.9.15/24".into(), "52:54:00:12:34:56".into())
-        );
+        assert_eq!(net.gives, Gives::Stack("10.0.9.15/24".into(), "52:54:00:12:34:56".into()));
         assert_eq!((net.pid, net.driver_pid), (Some(240), Some(260)));
         assert_eq!(net.driver_restarts, 3);
     }
 
     #[test]
     fn a_driver_that_serves_a_stack_gives_no_kernel_interface_even_alone() {
-        let said = vec![Said::parse(
-            "driver.virtio-net@0",
-            "pid=260\nserves=stack\nmac=52:54:00:12:34:56\n",
-        )];
+        let said = vec![Said::parse("driver.virtio-net@0", "pid=260\nserves=stack\nmac=52:54:00:12:34:56\n")];
         let s = servers(&parse_services(SVCS), &said, &kernel(), &|_| true);
-        assert_eq!(
-            s[1].gives,
-            Gives::Stack("?".into(), "52:54:00:12:34:56".into())
-        );
+        assert_eq!(s[1].gives, Gives::Stack("?".into(), "52:54:00:12:34:56".into()));
         assert_eq!(s[1].driver_pid, Some(260));
     }
 
     #[test]
     fn what_a_dead_process_said_is_not_believed() {
-        let said = vec![Said::parse(
-            "stack.virtio-net@0",
-            "pid=99\nprogram=eclipse-netstack\naddr=10.0.9.15/24\n",
-        )];
+        let said = vec![Said::parse("stack.virtio-net@0", "pid=99\nprogram=eclipse-netstack\naddr=10.0.9.15/24\n")];
         let s = servers(&parse_services(SVCS), &said, &kernel(), &|p| p != 99);
         assert_eq!(s[1].program, "eclipse-unet", "the service's exec, then");
         assert_eq!(s[1].gives, Gives::Unknown);
@@ -359,24 +310,12 @@ mod tests {
                 ("eth1".into(), "52:54:00:12:34:57".into()),
                 ("lo".into(), "00:00:00:00:00:00".into()),
             ],
-            disks: vec![
-                ("sda".into(), "1323008".into()),
-                ("vda".into(), "65536".into()),
-            ],
+            disks: vec![("sda".into(), "1323008".into()), ("vda".into(), "65536".into())],
         };
         let s = servers(&parse_services(svcs), &said, &k, &|_| true);
         assert_eq!(s.len(), 2);
-        assert_eq!(
-            (s[0].gives.clone(), s[0].restarts()),
-            (Gives::Disk(Some("vda".into()), 65536), 1)
-        );
-        assert_eq!(
-            (s[1].gives.clone(), s[1].restarts()),
-            (
-                Gives::Iface(Some("eth1".into()), "52:54:00:12:34:57".into()),
-                1
-            )
-        );
+        assert_eq!((s[0].gives.clone(), s[0].restarts()), (Gives::Disk(Some("vda".into()), 65536), 1));
+        assert_eq!((s[1].gives.clone(), s[1].restarts()), (Gives::Iface(Some("eth1".into()), "52:54:00:12:34:57".into()), 1));
         assert_eq!(s[1].program, "udrv-virtio-net");
     }
 
@@ -384,10 +323,7 @@ mod tests {
     fn two_disks_of_the_same_size_name_neither() {
         let mut k = kernel();
         k.disks.push(("vdc".into(), "131072".into()));
-        let said = vec![Said::parse(
-            "driver.virtio-blk@1",
-            "pid=231\nsectors=131072\n",
-        )];
+        let said = vec![Said::parse("driver.virtio-blk@1", "pid=231\nsectors=131072\n")];
         let s = servers(&parse_services(SVCS), &said, &k, &|_| true);
         assert_eq!(s[0].gives, Gives::Disk(None, 131072));
     }

@@ -56,9 +56,8 @@ use lunarbar::files::{self, Entry};
 use lunarbar::fill_guard;
 use lunarbar::i18n::{Key, Lang};
 use lunarbar::keys::{
-    key_char, BTN_LEFT, BTN_RIGHT, KEY_BACKSPACE_WL, KEY_DOWN_WL, KEY_ENTER_WL, KEY_ESC_WL,
-    KEY_INSERT_WL, KEY_KPENTER_WL, KEY_LEFT_WL, KEY_PGDN_WL, KEY_PGUP_WL, KEY_RIGHT_WL, KEY_TAB_WL,
-    KEY_UP_WL, WHEEL_NOTCH,
+    key_char, BTN_LEFT, BTN_RIGHT, KEY_BACKSPACE_WL, KEY_INSERT_WL, KEY_DOWN_WL, KEY_ENTER_WL, KEY_ESC_WL, KEY_KPENTER_WL,
+    KEY_LEFT_WL, KEY_PGDN_WL, KEY_PGUP_WL, KEY_RIGHT_WL, KEY_TAB_WL, KEY_UP_WL, WHEEL_NOTCH,
 };
 use lunarbar::list::{inside_rect, move_selection, row_at_geom, scroll_top, Step};
 use lunarbar::look::Look;
@@ -174,9 +173,7 @@ fn palette(look: Look) -> &'static Palette {
         Look::Eclipse => &PAL_ECLIPSE,
         Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
-            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| {
-                p.accent = lunarbar::acento::tinta(p.accent)
-            })
+            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
     }
 }
@@ -949,9 +946,7 @@ impl State {
     }
 
     fn menu_at(&self, x: f64, y: f64) -> Option<usize> {
-        self.menu_rects
-            .iter()
-            .position(|(r, _)| inside_rect(*r, x, y))
+        self.menu_rects.iter().position(|(r, _)| inside_rect(*r, x, y))
     }
 
     fn button_at(&self, x: f64, y: f64) -> Option<Button> {
@@ -1095,32 +1090,20 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
     let (bx, by) = (x, y + GLYPH_H + 10 + line + 4);
     let (bw, bh) = (w, (y + h - info_h - 8 - by).max(line));
     let chars = |px: i32| ((px / GLYPH_W).max(1)) as usize;
-    let Some(path) = selected_path(st) else {
-        return;
-    };
+    let Some(path) = selected_path(st) else { return };
     let want = ((bw - 16).max(1) as u32, (bh - 16).max(1) as u32);
     {
         let mut cache = st.preview.borrow_mut();
-        if !cache
-            .as_ref()
-            .is_some_and(|(at, b, _)| *at == path && *b == want)
-        {
+        if !cache.as_ref().is_some_and(|(at, b, _)| *at == path && *b == want) {
             *cache = Some((path.clone(), want, preview::of(&path, want.0, want.1)));
         }
     }
     let cache = st.preview.borrow();
-    let Some((_, _, pv)) = cache.as_ref() else {
-        return;
-    };
+    let Some((_, _, pv)) = cache.as_ref() else { return };
 
     // The name, the way the list writes it.
     let nc = if pv.is_dir && hud { GOLD } else { p.text };
-    cv.text_bold(
-        &files::elide_middle(&pv.name, chars(w - 16)),
-        x + 8,
-        y + GLYPH_H + 10,
-        nc,
-    );
+    cv.text_bold(&files::elide_middle(&pv.name, chars(w - 16)), x + 8, y + GLYPH_H + 10, nc);
 
     // The box.
     cv.round_rect(bx, by, bw, bh, rad(6), p.border);
@@ -1142,60 +1125,28 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
                 let s: String = l.chars().take(chars(bw - 16)).collect();
                 let last = k + 1 == n && (*more || lines.len() > n);
                 let c = if last { p.dim } else { p.text };
-                cv.text(
-                    if last { "..." } else { &s },
-                    ix,
-                    iy + k as i32 * (GLYPH_H + 2),
-                    c,
-                );
+                cv.text(if last { "..." } else { &s }, ix, iy + k as i32 * (GLYPH_H + 2), c);
             }
         }
-        Body::Dir {
-            names,
-            dirs,
-            files: nf,
-            ..
-        } => {
+        Body::Dir { names, dirs, files: nf, .. } => {
             let total = dirs + nf;
             let n = names.len().min(rows_fit);
             for (k, (name, d)) in names.iter().take(n).enumerate() {
                 let ly = iy + k as i32 * (GLYPH_H + 2);
                 let last = k + 1 == n && total > n;
                 if last {
-                    cv.text(
-                        &format!("+{} {}", total - k, st.lang.s(Key::file_more)),
-                        ix,
-                        ly,
-                        p.dim,
-                    );
+                    cv.text(&format!("+{} {}", total - k, st.lang.s(Key::file_more)), ix, ly, p.dim);
                     break;
                 }
-                let c = if *d {
-                    if hud {
-                        GOLD
-                    } else {
-                        p.accent
-                    }
-                } else {
-                    p.text
-                };
+                let c = if *d { if hud { GOLD } else { p.accent } } else { p.text };
                 if *d {
                     cv.triangle_h(ix, ly + 4, 7, false, c);
                 }
                 cv.text(&files::elide_middle(name, chars(bw - 32)), ix + 12, ly, c);
             }
             if names.is_empty() {
-                let s = st.lang.s(if total == 0 {
-                    Key::file_dir_empty
-                } else {
-                    Key::file_dir_hidden_only
-                });
-                cv.text(
-                    s,
-                    bx + (bw - Canvas::text_width(s)) / 2,
-                    by + (bh - GLYPH_H) / 2,
-                    p.dim,
-                );
+                let s = st.lang.s(if total == 0 { Key::file_dir_empty } else { Key::file_dir_hidden_only });
+                cv.text(s, bx + (bw - Canvas::text_width(s)) / 2, by + (bh - GLYPH_H) / 2, p.dim);
             }
         }
         Body::Plain | Body::Unreadable => {
@@ -1208,17 +1159,8 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
             } else {
                 Key::file_no_preview
             });
-            let lc = if matches!(pv.body, Body::Unreadable) {
-                WARN
-            } else {
-                p.dim
-            };
-            cv.text(
-                label,
-                bx + (bw - Canvas::text_width(label)) / 2,
-                cy + s + 12,
-                lc,
-            );
+            let lc = if matches!(pv.body, Body::Unreadable) { WARN } else { p.dim };
+            cv.text(label, bx + (bw - Canvas::text_width(label)) / 2, cy + s + 12, lc);
         }
     }
 
@@ -1230,19 +1172,9 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
     };
     let mut info: Vec<(String, bool)> = Vec::new();
     match &pv.body {
-        Body::Dir {
-            dirs,
-            files: nf,
-            bytes,
-            more,
-            ..
-        } => {
+        Body::Dir { dirs, files: nf, bytes, more, .. } => {
             info.push((
-                format!(
-                    "{} · {}",
-                    st.lang.s(Key::file_folder),
-                    files::human_size(*bytes, st.lang)
-                ),
+                format!("{} · {}", st.lang.s(Key::file_folder), files::human_size(*bytes, st.lang)),
                 true,
             ));
             let plus = if *more { "+" } else { "" };
@@ -1256,24 +1188,18 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
             ));
         }
         Body::Image { w, h, .. } => {
-            info.push((
-                format!(
-                    "{} · {}",
-                    preview::kind_label(pv.kind, pv.is_dir, st.lang),
-                    files::human_size(pv.size, st.lang)
-                ),
-                true,
-            ));
+            info.push((format!(
+            "{} · {}",
+            preview::kind_label(pv.kind, pv.is_dir, st.lang),
+            files::human_size(pv.size, st.lang)
+        ), true));
             info.push((format!("{w} × {h} px"), true));
         }
-        _ => info.push((
-            format!(
-                "{} · {}",
-                preview::kind_label(pv.kind, pv.is_dir, st.lang),
-                files::human_size(pv.size, st.lang)
-            ),
-            true,
-        )),
+        _ => info.push((format!(
+            "{} · {}",
+            preview::kind_label(pv.kind, pv.is_dir, st.lang),
+            files::human_size(pv.size, st.lang)
+        ), true)),
     }
     if let Some(t) = pv.mtime {
         let now = files::now_secs();
@@ -1295,12 +1221,7 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
     for (k, (s, caps)) in info.iter().enumerate() {
         let s = files::elide_middle(s, chars(w - 16));
         let s = if hud && *caps { s.to_uppercase() } else { s };
-        cv.text(
-            &s,
-            x + 8,
-            iy + k as i32 * line,
-            if k == 0 { p.text } else { p.dim },
-        );
+        cv.text(&s, x + 8, iy + k as i32 * line, if k == 0 { p.text } else { p.dim });
     }
 }
 
@@ -1556,12 +1477,8 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
     let row0_y = field_y + FIELD_BOX + PAD + cols;
     if cols > 0 {
         let cy = row0_y - cols;
-        let [nom, tam, modi] = [
-            Key::file_col_name,
-            Key::file_col_size,
-            Key::file_col_modified,
-        ]
-        .map(|k| cased(st, k));
+        let [nom, tam, modi] = [Key::file_col_name, Key::file_col_size, Key::file_col_modified]
+            .map(|k| cased(st, k));
         cv.text(&nom, name_x, cy, p.dim);
         cv.text(&tam, size_r - Canvas::text_width(&tam), cy, p.dim);
         if dates {
@@ -1705,11 +1622,7 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
         let n = h.rsplit('/').next().unwrap_or(h);
         format!(
             "{}: {n} · {}",
-            st.lang.s(if *cut {
-                Key::file_cut
-            } else {
-                Key::file_copied
-            }),
+            st.lang.s(if *cut { Key::file_cut } else { Key::file_copied }),
             st.lang.s(Key::file_paste_here)
         )
     } else {
@@ -1728,12 +1641,7 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
         // A paste in progress: its bar, then how far and how to stop it.
         let bw = job::draw_bar(cv, st, j, px + PAD + 4, sy + 2);
         let room = ((text_r - (px + PAD + 4) - bw - 12) / GLYPH_W).max(8) as usize;
-        cv.text(
-            &files::elide_middle(&j.line(st.lang), room),
-            px + PAD + 4 + bw + 12,
-            sy,
-            p.text,
-        );
+        cv.text(&files::elide_middle(&j.line(st.lang), room), px + PAD + 4 + bw + 12, sy, p.text);
     } else {
         cv.text(&status, px + PAD + 4, sy, c);
     }
@@ -2411,44 +2319,21 @@ fn main() {
         let mut st = new_state(&cli);
         // LUNARFILE_DUMP_SEL=name: the frame with that entry selected.
         if let Ok(name) = std::env::var("LUNARFILE_DUMP_SEL") {
-            if let Some(r) = st
-                .rows
-                .iter()
-                .position(|r| matches!(r, Row::Entry(i) if st.entries[*i].name == name))
-            {
+            if let Some(r) = st.rows.iter().position(|r| matches!(r, Row::Entry(i) if st.entries[*i].name == name)) {
                 st.sel = r;
             }
         }
         // LUNARFILE_DUMP_MENU=n: with the action menu open on row n.
-        st.menu = std::env::var("LUNARFILE_DUMP_MENU")
-            .ok()
-            .and_then(|v| v.parse().ok());
+        st.menu = std::env::var("LUNARFILE_DUMP_MENU").ok().and_then(|v| v.parse().ok());
         // LUNARFILE_DUMP_JOB=0.45: a paste that far along (drawn, not run).
-        if let Some(f) = std::env::var("LUNARFILE_DUMP_JOB")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-        {
+        if let Some(f) = std::env::var("LUNARFILE_DUMP_JOB").ok().and_then(|v| v.parse::<f64>().ok()) {
             let prog = std::sync::Arc::new(lunarbar::fileops::Progress::default());
-            prog.total
-                .store(4_300_000_000, std::sync::atomic::Ordering::Relaxed);
-            prog.done.store(
-                (4_300_000_000.0 * f) as u64,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-            st.job = Some(job::Job {
-                handle: None,
-                prog,
-                name: "eclipse.iso".into(),
-                cut: false,
-                dir: st.dir.clone(),
-            });
+            prog.total.store(4_300_000_000, std::sync::atomic::Ordering::Relaxed);
+            prog.done.store((4_300_000_000.0 * f) as u64, std::sync::atomic::Ordering::Relaxed);
+            st.job = Some(job::Job { handle: None, prog, name: "eclipse.iso".into(), cut: false, dir: st.dir.clone() });
         }
         // LUNARFILE_DUMP_KEYS=60: those key codes pressed first (F2 renames...).
-        for k in std::env::var("LUNARFILE_DUMP_KEYS")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|k| k.parse().ok())
-        {
+        for k in std::env::var("LUNARFILE_DUMP_KEYS").unwrap_or_default().split(',').filter_map(|k| k.parse().ok()) {
             let a = key_action(k, st.mode);
             apply(&mut st, a);
         }
@@ -2507,11 +2392,7 @@ fn main() {
             break;
         }
         if let Some(guard) = queue.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: guard.connection_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
+            let mut pfd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
             let timeout = if st.job.is_some() { tick } else { -1 };
             // SAFETY: one valid pollfd for the length of the call.
             if unsafe { libc::poll(&mut pfd, 1, timeout) } > 0 {
@@ -2880,23 +2761,13 @@ mod tests {
             for caps in [false, true] {
                 let w = |k: Key| {
                     let s = lang.s(k);
-                    let s = if caps {
-                        s.to_uppercase()
-                    } else {
-                        s.to_string()
-                    };
+                    let s = if caps { s.to_uppercase() } else { s.to_string() };
                     Canvas::text_width(&s)
                 };
                 // The name heading is over the name column, whose width is
                 // whatever is left; `NAME_MIN` is the least it can be.
-                assert!(
-                    w(Key::file_col_name) <= NAME_MIN * GLYPH_W,
-                    "{lang:?} {caps}"
-                );
-                assert!(
-                    w(Key::file_col_size) <= SIZE_COL * GLYPH_W,
-                    "{lang:?} {caps}"
-                );
+                assert!(w(Key::file_col_name) <= NAME_MIN * GLYPH_W, "{lang:?} {caps}");
+                assert!(w(Key::file_col_size) <= SIZE_COL * GLYPH_W, "{lang:?} {caps}");
                 assert!(
                     w(Key::file_col_modified) <= date_col(lang) * GLYPH_W,
                     "{lang:?} {caps}: the date heading is wider than its column"
@@ -3091,11 +2962,7 @@ mod tests {
         st.sel = row_of(&st, "a.txt");
         press(&mut st, 60); // F2
         assert_eq!(st.field, "a.txt", "the field starts with the old name");
-        assert_eq!(
-            st.rows.len(),
-            4,
-            "the list is not filtered by the name being typed"
-        );
+        assert_eq!(st.rows.len(), 4, "the list is not filtered by the name being typed");
         for _ in 0..3 {
             press(&mut st, KEY_BACKSPACE_WL);
         }
@@ -3103,21 +2970,13 @@ mod tests {
         press(&mut st, KEY_ENTER_WL);
         assert!(std::path::Path::new(&base).join("a.md").exists());
         assert!(st.edit.is_none() && st.field.is_empty());
-        assert_eq!(
-            st.entry(st.sel).unwrap().name,
-            "a.md",
-            "the selection follows the file"
-        );
+        assert_eq!(st.entry(st.sel).unwrap().name, "a.md", "the selection follows the file");
         // Esc while renaming leaves everything as it was.
         typed(&mut st, "b");
         st.sel = row_of(&st, "b.wav");
         press(&mut st, 60);
         press(&mut st, KEY_ESC_WL);
-        assert_eq!(
-            (st.field.as_str(), st.done),
-            ("b", false),
-            "Esc closed the rename, not the browser"
-        );
+        assert_eq!((st.field.as_str(), st.done), ("b", false), "Esc closed the rename, not the browser");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3126,12 +2985,7 @@ mod tests {
         let base = tree("paste");
         let mut st = state(Mode::Browse, &base);
         press(&mut st, KEY_INSERT_WL);
-        assert_eq!(
-            st.note,
-            st.lang.s(Key::file_nothing_to_paste),
-            "{}",
-            st.note
-        );
+        assert_eq!(st.note, st.lang.s(Key::file_nothing_to_paste), "{}", st.note);
         st.sel = row_of(&st, "a.txt");
         press(&mut st, 63); // F5
         st.sel = row_of(&st, "sub");
@@ -3145,8 +2999,8 @@ mod tests {
         settle(&mut st);
         assert!(sub.join("a (copia).txt").exists());
         press(&mut st, 65); // F7
-                            // The proposed name is in the session's language, and it is also the
-                            // name the folder ends up with on disk.
+        // The proposed name is in the session's language, and it is also the
+        // name the folder ends up with on disk.
         let new_dir = st.lang.s(Key::file_new_folder_name).to_string();
         assert_eq!(st.field, new_dir);
         press(&mut st, KEY_ENTER_WL);
@@ -3728,11 +3582,7 @@ mod tests {
         apply(&mut st, Action::Commit);
         apply(&mut st, Action::Commit);
         assert!(!st.done, "saved over a directory");
-        assert!(
-            st.note.contains(st.lang.s(Key::file_is_a_folder)),
-            "{}",
-            st.note
-        );
+        assert!(st.note.contains(st.lang.s(Key::file_is_a_folder)), "{}", st.note);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3801,10 +3651,7 @@ mod tests {
         let mut st = state(Mode::OpenMany, &base);
         st.sel = row_of(&st, "a.txt");
         apply(&mut st, Action::Mark);
-        assert_eq!(
-            primary_label(&st),
-            format!("{} 1", st.lang.s(Key::file_btn_open))
-        );
+        assert_eq!(primary_label(&st), format!("{} 1", st.lang.s(Key::file_btn_open)));
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -177,9 +177,7 @@ impl ScanLock {
                     let alive = match owner {
                         Some(pid) => {
                             let r = unsafe { libc::kill(pid as i32, 0) };
-                            r == 0
-                                || std::io::Error::last_os_error().raw_os_error()
-                                    == Some(libc::EPERM)
+                            r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
                         }
                         None => true,
                     };
@@ -335,10 +333,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
         drop(held);
         let waited = t.join().unwrap();
-        assert!(
-            waited >= std::time::Duration::from_millis(400),
-            "{waited:?}"
-        );
+        assert!(waited >= std::time::Duration::from_millis(400), "{waited:?}");
         assert!(!lock.exists(), "released when dropped");
         let _ = std::fs::remove_dir_all(&dir);
     }

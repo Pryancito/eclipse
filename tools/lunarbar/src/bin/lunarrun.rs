@@ -31,6 +31,7 @@ use lunarbar::apps::{norm_key, scan_apps};
 use lunarbar::calc;
 use lunarbar::draw::{Canvas, Rgb, GLYPH_H, GLYPH_W};
 use lunarbar::files::now_secs;
+use lunarbar::runhist::History;
 use lunarbar::fill_guard;
 use lunarbar::i18n::{Key, Lang};
 use lunarbar::icons::IconCache;
@@ -41,7 +42,6 @@ use lunarbar::keys::{
 use lunarbar::list::{inside_rect, move_selection, row_at_geom, scroll_top, Step};
 use lunarbar::look::Look;
 use lunarbar::proc::{self, map_shm_pool, spawn_detached};
-use lunarbar::runhist::History;
 use wayland_client::{
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
@@ -145,9 +145,7 @@ fn palette(look: Look) -> &'static Palette {
         Look::Eclipse => &PAL_ECLIPSE,
         Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
-            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| {
-                p.accent = lunarbar::acento::tinta(p.accent)
-            })
+            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
     }
 }
@@ -314,14 +312,7 @@ fn history_items(hist: &History, items: &[Item]) -> Vec<Item> {
     hist.uses
         .iter()
         .filter(|u| !items.iter().any(|it| it.exec == u.exec) && runnable(&u.exec))
-        .map(|u| {
-            Item::new(
-                u.exec.clone(),
-                u.exec.clone(),
-                Some("system-run".into()),
-                Kind::History,
-            )
-        })
+        .map(|u| Item::new(u.exec.clone(), u.exec.clone(), Some("system-run".into()), Kind::History))
         .collect()
 }
 
@@ -510,17 +501,9 @@ impl State {
         self.calc = calc::answer(f, self.lang == Lang::Es).map(|v| {
             // Only digits, a sign, a point or comma and an exponent reach
             // here, so the single quotes cannot be broken out of.
-            Item::new(
-                format!("= {v}"),
-                format!("lunarclip --copy '{v}'"),
-                None,
-                Kind::Calc,
-            )
+            Item::new(format!("= {v}"), format!("lunarclip --copy '{v}'"), None, Kind::Calc)
         });
-        let remembered = self
-            .items
-            .iter()
-            .any(|it| it.kind == Kind::History && it.exec == f);
+        let remembered = self.items.iter().any(|it| it.kind == Kind::History && it.exec == f);
         self.typed = if !f.is_empty() && !remembered && self.calc.is_none() && runnable(f) {
             Some(Item::new(
                 format!("{}: {f}", self.lang.run_command()),
@@ -855,15 +838,7 @@ fn draw_overlay(
     // 1px accent-tinted border under the panel, drawn as a slightly larger
     // rounded rect: with no compositor shadows a borderless panel floats
     // shapelessly over the scrim.
-    cv.round_rect_a(
-        px - 1,
-        py - 1,
-        pw + 2,
-        ph + 2,
-        r(9),
-        if hud { p.accent } else { p.border },
-        if hud { 0.55 } else { 0.9 },
-    );
+    cv.round_rect_a(px - 1, py - 1, pw + 2, ph + 2, r(9), if hud { p.accent } else { p.border }, if hud { 0.55 } else { 0.9 });
     // Windows 11's flyouts are acrylic; with no blur available in labwc, flat
     // translucency is the honest approximation (see lunarbar's bar_alpha).
     let panel_a = if st.look == Look::Win11 { 0.92 } else { 0.97 };
@@ -888,11 +863,7 @@ fn draw_overlay(
     // tecno: the mockup's shell prompt `>_` and the shortcut flush right.
     cv.text_bold(if hud { ">_" } else { ">" }, fx + 10, ty, p.accent);
     let tx = fx + 10 + if hud { 3 } else { 2 } * GLYPH_W;
-    let key_w = if hud {
-        Canvas::text_width(st.lang.run_key()) + 12
-    } else {
-        0
-    };
+    let key_w = if hud { Canvas::text_width(st.lang.run_key()) + 12 } else { 0 };
     if hud {
         cv.text(st.lang.run_key(), fx + fw - key_w + 2, ty, p.dim);
     }
@@ -944,13 +915,7 @@ fn draw_overlay(
         let ix = fx + 8;
         // Tecno never shows the app's own icon: every row gets A's framed
         // glyph box, so the list reads as one instrument and not a collage.
-        let icon = if hud {
-            None
-        } else {
-            it.icon
-                .as_deref()
-                .and_then(|name| icons.get(name, ICON as u32))
-        };
+        let icon = if hud { None } else { it.icon.as_deref().and_then(|name| icons.get(name, ICON as u32)) };
         match icon {
             Some(pm) => cv.pixmap(ix, iy, &pm),
             None => {
@@ -959,12 +924,7 @@ fn draw_overlay(
                 if hud {
                     // The mockup's framed glyph box: a square well, hairline edge.
                     cv.fill_rect_a(ix, iy, ICON, ICON, p.field, 1.0);
-                    for (x, y, w, h) in [
-                        (ix, iy, ICON, 1),
-                        (ix, iy + ICON - 1, ICON, 1),
-                        (ix, iy, 1, ICON),
-                        (ix + ICON - 1, iy, 1, ICON),
-                    ] {
+                    for (x, y, w, h) in [(ix, iy, ICON, 1), (ix, iy + ICON - 1, ICON, 1), (ix, iy, 1, ICON), (ix + ICON - 1, iy, 1, ICON)] {
                         cv.fill_rect_a(x, y, w, h, p.border, 1.0);
                     }
                     let up: String = if matches!(it.kind, Kind::Command | Kind::History) {
@@ -976,12 +936,7 @@ fn draw_overlay(
                     } else {
                         ch.to_uppercase().take(1).collect()
                     };
-                    cv.text_bold(
-                        &up,
-                        ix + (ICON - GLYPH_W) / 2 + 1,
-                        iy + (ICON - GLYPH_H) / 2,
-                        p.accent,
-                    );
+                    cv.text_bold(&up, ix + (ICON - GLYPH_W) / 2 + 1, iy + (ICON - GLYPH_H) / 2, p.accent);
                 }
             }
         }
@@ -994,24 +949,10 @@ fn draw_overlay(
         }
         if it.kind == Kind::Calc {
             // The value, large in the row, and what Enter does with it.
-            cv.text_bold(
-                &it.name,
-                text_x,
-                ty,
-                if hud { TECNO_GOLD } else { p.accent },
-            );
+            cv.text_bold(&it.name, text_x, ty, if hud { TECNO_GOLD } else { p.accent });
             let key = st.lang.s(Key::run_copies);
-            let key = if hud {
-                key.to_uppercase()
-            } else {
-                key.to_string()
-            };
-            cv.text(
-                &key,
-                fx + fw - Canvas::text_width(&key) - 12,
-                ty,
-                if selected { p.accent } else { p.dim },
-            );
+            let key = if hud { key.to_uppercase() } else { key.to_string() };
+            cv.text(&key, fx + fw - Canvas::text_width(&key) - 12, ty, if selected { p.accent } else { p.dim });
             continue;
         }
         // Name on the left, command on the right in dim: KRunner's two-line
@@ -1023,11 +964,7 @@ fn draw_overlay(
             // A's row: `Name · cmd` in one run, and only the selected row
             // says what Enter does, on the right.
             let key = st.lang.enter_key();
-            let key_w = if selected {
-                Canvas::text_width(key) + 16
-            } else {
-                0
-            };
+            let key_w = if selected { Canvas::text_width(key) + 16 } else { 0 };
             let room = ((fw - (text_x - fx) - key_w - 10) / GLYPH_W).max(1) as usize;
             let full = format!("{} · {}", it.name, cmd);
             let nlen = it.name.chars().count();
@@ -1036,18 +973,9 @@ fn draw_overlay(
             } else if nlen <= room {
                 it.name.clone()
             } else {
-                it.name
-                    .chars()
-                    .take(room.saturating_sub(1))
-                    .chain(['.'])
-                    .collect()
+                it.name.chars().take(room.saturating_sub(1)).chain(['.']).collect()
             };
-            let w = cv.text(
-                &shown.chars().take(nlen).collect::<String>(),
-                text_x,
-                ty,
-                p.text,
-            );
+            let w = cv.text(&shown.chars().take(nlen).collect::<String>(), text_x, ty, p.text);
             let rest: String = shown.chars().skip(nlen).collect();
             if !rest.is_empty() {
                 cv.text(&rest, text_x + w, ty, p.dim);
@@ -1573,11 +1501,7 @@ fn new_state(toggle_desktop: bool) -> State {
     let extra = history_items(&st.hist, &st.items);
     st.items.extend(extra);
     let now = now_secs();
-    st.scores = st
-        .items
-        .iter()
-        .map(|it| st.hist.score(&it.exec, now))
-        .collect();
+    st.scores = st.items.iter().map(|it| st.hist.score(&it.exec, now)).collect();
     st.refilter();
     st
 }
@@ -1748,11 +1672,7 @@ mod tests {
 
     #[test]
     fn use_reorders_within_prefix_and_substring_matches_but_never_across() {
-        let items = vec![
-            item("Gedit", "gedit"),
-            item("Geany", "geany"),
-            item("Vim edit", "vim"),
-        ];
+        let items = vec![item("Gedit", "gedit"), item("Geany", "geany"), item("Vim edit", "vim")];
         let mut hits = matches(&items, "ge");
         // Vim is not a "ge" match at all; Geany, used, comes before Gedit.
         rank(&items, &mut hits, "ge", &[0.0, 3.0, 0.0]);
@@ -1776,15 +1696,8 @@ mod tests {
         h.record("sh -c true", 10);
         h.record("no-such-program-anywhere", 10);
         let extra = history_items(&h, &items);
-        assert_eq!(
-            extra.len(),
-            1,
-            "an app's own command, and one that no longer runs, are not rows"
-        );
-        assert_eq!(
-            (extra[0].exec.as_str(), extra[0].kind),
-            ("sh -c true", Kind::History)
-        );
+        assert_eq!(extra.len(), 1, "an app's own command, and one that no longer runs, are not rows");
+        assert_eq!((extra[0].exec.as_str(), extra[0].kind), ("sh -c true", Kind::History));
     }
 
     #[test]

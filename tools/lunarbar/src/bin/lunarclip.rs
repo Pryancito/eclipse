@@ -1446,9 +1446,7 @@ fn palette(look: Look) -> &'static Palette {
         Look::Win11 => &PAL_WIN11,
         Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
-            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| {
-                p.accent = lunarbar::acento::tinta(p.accent)
-            })
+            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
     }
 }

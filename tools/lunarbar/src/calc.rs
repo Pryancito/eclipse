@@ -13,11 +13,7 @@
 /// value is not a finite number.
 pub fn eval(s: &str) -> Option<f64> {
     let toks = lex(s)?;
-    let mut p = Parser {
-        t: &toks,
-        i: 0,
-        depth: 0,
-    };
+    let mut p = Parser { t: &toks, i: 0, depth: 0 };
     let v = p.expr()?;
     (p.i == toks.len() && v.is_finite()).then_some(v)
 }
@@ -76,20 +72,14 @@ fn lex(s: &str) -> Option<Vec<Tok>> {
         let ch = c[i];
         if ch.is_whitespace() {
             i += 1;
-        } else if ch.is_ascii_digit()
-            || ((ch == '.' || ch == ',') && c.get(i + 1).is_some_and(|d| d.is_ascii_digit()))
-        {
+        } else if ch.is_ascii_digit() || ((ch == '.' || ch == ',') && c.get(i + 1).is_some_and(|d| d.is_ascii_digit())) {
             let start = i;
             let mut point = false;
-            while i < c.len() && (c[i].is_ascii_digit() || (!point && (c[i] == '.' || c[i] == ',')))
-            {
+            while i < c.len() && (c[i].is_ascii_digit() || (!point && (c[i] == '.' || c[i] == ','))) {
                 point |= c[i] == '.' || c[i] == ',';
                 i += 1;
             }
-            let n: String = c[start..i]
-                .iter()
-                .map(|&d| if d == ',' { '.' } else { d })
-                .collect();
+            let n: String = c[start..i].iter().map(|&d| if d == ',' { '.' } else { d }).collect();
             out.push(Tok::Num(n.parse().ok()?));
         } else if ch.is_alphabetic() {
             let start = i;
@@ -275,22 +265,7 @@ mod tests {
 
     #[test]
     fn what_is_not_a_sum_gets_no_answer() {
-        for s in [
-            "",
-            "firefox",
-            "e",
-            "pi",
-            "42",
-            "-5",
-            "1/0",
-            "sqrt(-1)",
-            "2+",
-            "(2",
-            "2)",
-            "foo(2)",
-            "ls -la",
-            "((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1",
-        ] {
+        for s in ["", "firefox", "e", "pi", "42", "-5", "1/0", "sqrt(-1)", "2+", "(2", "2)", "foo(2)", "ls -la", "((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1"] {
             assert_eq!(answer(s, true), None, "{s:?}");
         }
         assert_eq!(answer("2+2", false).as_deref(), Some("4"));

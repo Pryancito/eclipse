@@ -57,6 +57,7 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 
 // ── look ─────────────────────────────────────────────────────────────────────
 
+
 /// How dark the frozen screen is outside the selection.
 const DIM: f32 = 0.55;
 const PLATE_PAD: i32 = 8;
@@ -81,12 +82,7 @@ impl Rect {
     fn span(a: (i32, i32), b: (i32, i32)) -> Rect {
         let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
         let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
-        Rect {
-            x: x0,
-            y: y0,
-            w: x1 - x0,
-            h: y1 - y0,
-        }
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
     }
 
     /// Kept inside `w` x `h`.
@@ -95,12 +91,7 @@ impl Rect {
         let y0 = self.y.clamp(0, h);
         let x1 = (self.x + self.w).clamp(0, w);
         let y1 = (self.y + self.h).clamp(0, h);
-        Rect {
-            x: x0,
-            y: y0,
-            w: x1 - x0,
-            h: y1 - y0,
-        }
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
     }
 
     /// From surface pixels to capture pixels, `k` capture pixels per surface
@@ -110,12 +101,7 @@ impl Rect {
         let y0 = (self.y as f32 * ky).round() as i32;
         let x1 = ((self.x + self.w) as f32 * kx).round() as i32;
         let y1 = ((self.y + self.h) as f32 * ky).round() as i32;
-        Rect {
-            x: x0,
-            y: y0,
-            w: x1 - x0,
-            h: y1 - y0,
-        }
+        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
     }
 
     fn is_drag(self) -> bool {
@@ -130,12 +116,7 @@ fn bounds(places: &[(i32, i32, i32, i32)]) -> Rect {
     let y0 = places.iter().map(|p| p.1).min().unwrap_or(0);
     let x1 = places.iter().map(|p| p.0 + p.2).max().unwrap_or(0);
     let y1 = places.iter().map(|p| p.1 + p.3).max().unwrap_or(0);
-    Rect {
-        x: x0,
-        y: y0,
-        w: x1 - x0,
-        h: y1 - y0,
-    }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
 }
 
 // ── pixels ───────────────────────────────────────────────────────────────────
@@ -158,14 +139,7 @@ fn to_pixmap(data: &[u8], w: u32, h: u32, stride: u32, y_invert: bool) -> Option
 fn crop(src: &Pixmap, r: Rect) -> Option<Pixmap> {
     let r = r.clamp(src.width() as i32, src.height() as i32);
     let mut out = Pixmap::new(r.w.max(1) as u32, r.h.max(1) as u32)?;
-    out.draw_pixmap(
-        -r.x,
-        -r.y,
-        src.as_ref(),
-        &PixmapPaint::default(),
-        Transform::identity(),
-        None,
-    );
+    out.draw_pixmap(-r.x, -r.y, src.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     Some(out)
 }
 
@@ -175,14 +149,8 @@ fn resized(src: &Pixmap, w: u32, h: u32) -> Option<Pixmap> {
         return Some(src.clone());
     }
     let mut out = Pixmap::new(w.max(1), h.max(1))?;
-    let paint = PixmapPaint {
-        quality: FilterQuality::Bilinear,
-        ..PixmapPaint::default()
-    };
-    let t = Transform::from_scale(
-        w as f32 / src.width() as f32,
-        h as f32 / src.height() as f32,
-    );
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+    let t = Transform::from_scale(w as f32 / src.width() as f32, h as f32 / src.height() as f32);
     out.draw_pixmap(0, 0, src.as_ref(), &paint, t, None);
     Some(out)
 }
@@ -235,10 +203,7 @@ fn free_path(dir: &Path, name: &str) -> PathBuf {
         return p;
     }
     let stem = name.trim_end_matches(".png");
-    (2..1000)
-        .map(|n| dir.join(format!("{stem}-{n}.png")))
-        .find(|p| !p.exists())
-        .unwrap_or(p)
+    (2..1000).map(|n| dir.join(format!("{stem}-{n}.png"))).find(|p| !p.exists()).unwrap_or(p)
 }
 
 /// Single quotes for `/bin/sh`, so a path with spaces stays one word.
@@ -247,21 +212,10 @@ fn sh_quote(s: &str) -> String {
 }
 
 fn announce(path: &Path, w: u32, h: u32, lang: Lang) {
-    let dir = path
-        .parent()
-        .map(|d| d.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let (title, open, size) = match lang {
-        Lang::Es => (
-            "Captura guardada",
-            "Abrir carpeta",
-            format!("{w} × {h} · copiada al portapapeles"),
-        ),
-        Lang::En => (
-            "Screenshot saved",
-            "Open folder",
-            format!("{w} × {h} · copied to the clipboard"),
-        ),
+        Lang::Es => ("Captura guardada", "Abrir carpeta", format!("{w} × {h} · copiada al portapapeles")),
+        Lang::En => ("Screenshot saved", "Open folder", format!("{w} × {h} · copied to the clipboard")),
     };
     let alert = Alert {
         app: String::new(),
@@ -304,12 +258,7 @@ fn draw_overlay(cv: &mut Canvas, w: i32, h: i32, v: &View) {
             cv.fill_rect_a(0, s.y + s.h, w, h - s.y - s.h, ink().ground, DIM);
             cv.fill_rect_a(0, s.y, s.x, s.h, ink().ground, DIM);
             cv.fill_rect_a(s.x + s.w, s.y, w - s.x - s.w, s.h, ink().ground, DIM);
-            for (x, y, rw, rh) in [
-                (s.x, s.y, s.w, 1),
-                (s.x, s.y + s.h - 1, s.w, 1),
-                (s.x, s.y, 1, s.h),
-                (s.x + s.w - 1, s.y, 1, s.h),
-            ] {
+            for (x, y, rw, rh) in [(s.x, s.y, s.w, 1), (s.x, s.y + s.h - 1, s.w, 1), (s.x, s.y, 1, s.h), (s.x + s.w - 1, s.y, 1, s.h)] {
                 cv.fill_rect_a(x, y, rw, rh, ink().cyan, 1.0);
             }
             cv.brackets(s.x, s.y, s.w, s.h, BRACKET_LEN, 2, ink().gold);
@@ -318,11 +267,7 @@ fn draw_overlay(cv: &mut Canvas, w: i32, h: i32, v: &View) {
             let pw = Canvas::text_width(&label) + 2 * PLATE_PAD;
             let ph = GLYPH_H + 2 * PLATE_PAD;
             let below = s.y + s.h + PLATE_GAP;
-            let py = if below + ph <= h {
-                below
-            } else {
-                (s.y - PLATE_GAP - ph).max(0)
-            };
+            let py = if below + ph <= h { below } else { (s.y - PLATE_GAP - ph).max(0) };
             let px = s.x.clamp(0, (w - pw).max(0));
             plate(cv, px, py, pw, ph);
             cv.text(&label, px + PLATE_PAD, py + PLATE_PAD, ink().text);
@@ -331,43 +276,22 @@ fn draw_overlay(cv: &mut Canvas, w: i32, h: i32, v: &View) {
     }
     if v.hint {
         let (a, b) = match v.lang {
-            Lang::Es => (
-                "Arrastra para elegir una zona",
-                "clic: esta pantalla · Intro: tomar · Esc: cancelar",
-            ),
-            Lang::En => (
-                "Drag to choose an area",
-                "click: this screen · Enter: take · Esc: cancel",
-            ),
+            Lang::Es => ("Arrastra para elegir una zona", "clic: esta pantalla · Intro: tomar · Esc: cancelar"),
+            Lang::En => ("Drag to choose an area", "click: this screen · Enter: take · Esc: cancel"),
         };
         let pw = Canvas::text_width(b).max(Canvas::text_width(a)) + 2 * PLATE_PAD + 8;
         let ph = 2 * GLYPH_H + 4 + 2 * PLATE_PAD;
         let (px, py) = ((w - pw) / 2, 48);
         plate(cv, px, py, pw, ph);
         cv.brackets(px, py, pw, ph, 8, 1, ink().gold);
-        cv.text_bold(
-            a,
-            px + (pw - Canvas::text_width(a)) / 2,
-            py + PLATE_PAD,
-            ink().text,
-        );
-        cv.text(
-            b,
-            px + (pw - Canvas::text_width(b)) / 2,
-            py + PLATE_PAD + GLYPH_H + 4,
-            ink().muted,
-        );
+        cv.text_bold(a, px + (pw - Canvas::text_width(a)) / 2, py + PLATE_PAD, ink().text);
+        cv.text(b, px + (pw - Canvas::text_width(b)) / 2, py + PLATE_PAD + GLYPH_H + 4, ink().muted);
     }
 }
 
 fn plate(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32) {
     cv.fill_rect_a(x, y, w, h, ink().surface, 0.94);
-    for (rx, ry, rw, rh) in [
-        (x, y, w, 1),
-        (x, y + h - 1, w, 1),
-        (x, y, 1, h),
-        (x + w - 1, y, 1, h),
-    ] {
+    for (rx, ry, rw, rh) in [(x, y, w, 1), (x, y + h - 1, w, 1), (x, y, 1, h), (x + w - 1, y, 1, h)] {
         cv.fill_rect_a(rx, ry, rw, rh, ink().hairline, 1.0);
     }
 }
@@ -452,13 +376,7 @@ impl State {
         for (i, o) in self.outputs.iter_mut().enumerate() {
             // 0: the cursor is not in the picture.
             mgr.capture_output(0, &o.wl, qh, i);
-            o.frame = Some(Capture {
-                format: None,
-                map: std::ptr::null_mut(),
-                len: 0,
-                buffer: None,
-                y_invert: false,
-            });
+            o.frame = Some(Capture { format: None, map: std::ptr::null_mut(), len: 0, buffer: None, y_invert: false });
         }
     }
 
@@ -467,12 +385,7 @@ impl State {
     }
 
     /// The frame told us its buffer: make one and ask for the copy.
-    fn copy_into_buffer(
-        &mut self,
-        qh: &QueueHandle<State>,
-        i: usize,
-        frame: &ZwlrScreencopyFrameV1,
-    ) {
+    fn copy_into_buffer(&mut self, qh: &QueueHandle<State>, i: usize, frame: &ZwlrScreencopyFrameV1) {
         let Some(shm) = self.shm.clone() else {
             return;
         };
@@ -530,31 +443,17 @@ impl State {
 
     /// Every output at its place, as one picture.
     fn stitched(&self) -> Option<Pixmap> {
-        let shots: Vec<(&Output, &Pixmap)> = self
-            .outputs
-            .iter()
-            .filter_map(|o| Some((o, o.shot.as_ref()?)))
-            .collect();
+        let shots: Vec<(&Output, &Pixmap)> = self.outputs.iter().filter_map(|o| Some((o, o.shot.as_ref()?))).collect();
         if let [(_, one)] = shots.as_slice() {
             return Some((*one).clone());
         }
-        let places: Vec<_> = shots
-            .iter()
-            .map(|(o, p)| (o.x, o.y, p.width() as i32, p.height() as i32))
-            .collect();
+        let places: Vec<_> = shots.iter().map(|(o, p)| (o.x, o.y, p.width() as i32, p.height() as i32)).collect();
         let b = bounds(&places);
         fill_guard::check_buffer(b.w as usize, b.h as usize).ok()?;
         let mut out = Pixmap::new(b.w as u32, b.h as u32)?;
         out.fill(tiny_skia::Color::BLACK);
         for (o, p) in shots {
-            out.draw_pixmap(
-                o.x - b.x,
-                o.y - b.y,
-                p.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
+            out.draw_pixmap(o.x - b.x, o.y - b.y, p.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         Some(out)
     }
@@ -569,34 +468,13 @@ impl State {
             }
             let n = self.covers.len();
             let surface = comp.create_surface(qh, ());
-            let layer = ls.get_layer_surface(
-                &surface,
-                Some(&o.wl),
-                zwlr_layer_shell_v1::Layer::Overlay,
-                "screenshot".into(),
-                qh,
-                n,
-            );
+            let layer = ls.get_layer_surface(&surface, Some(&o.wl), zwlr_layer_shell_v1::Layer::Overlay, "screenshot".into(), qh, n);
             layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
             layer.set_size(0, 0);
             layer.set_exclusive_zone(-1);
-            layer.set_keyboard_interactivity(if n == 0 {
-                KeyboardInteractivity::Exclusive
-            } else {
-                KeyboardInteractivity::None
-            });
+            layer.set_keyboard_interactivity(if n == 0 { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::None });
             surface.commit();
-            self.covers.push(Cover {
-                out: i,
-                surface,
-                layer,
-                w: 0,
-                h: 0,
-                map: std::ptr::null_mut(),
-                len: 0,
-                buffer: None,
-                scaled: None,
-            });
+            self.covers.push(Cover { out: i, surface, layer, w: 0, h: 0, map: std::ptr::null_mut(), len: 0, buffer: None, scaled: None });
         }
     }
 
@@ -610,10 +488,7 @@ impl State {
         let Some(shot) = self.outputs.get(c.out).and_then(|o| o.shot.as_ref()) else {
             return;
         };
-        let (w, h) = (
-            if w == 0 { shot.width() } else { w },
-            if h == 0 { shot.height() } else { h },
-        );
+        let (w, h) = (if w == 0 { shot.width() } else { w }, if h == 0 { shot.height() } else { h });
         if c.w != w || c.h != h {
             let Some(geom) = proc::pool_geometry(w, h) else {
                 return;
@@ -631,15 +506,7 @@ impl State {
                 unsafe { libc::munmap(c.map as *mut libc::c_void, c.len) };
             }
             let pool = shm.create_pool(fd.as_fd(), geom.frame_size as i32, qh, ());
-            c.buffer = Some(pool.create_buffer(
-                0,
-                w as i32,
-                h as i32,
-                geom.stride as i32,
-                wl_shm::Format::Argb8888,
-                qh,
-                (),
-            ));
+            c.buffer = Some(pool.create_buffer(0, w as i32, h as i32, geom.stride as i32, wl_shm::Format::Argb8888, qh, ()));
             pool.destroy();
             c.map = map;
             c.len = geom.frame_size;
@@ -662,31 +529,14 @@ impl State {
         };
         let shot = &self.outputs[c.out].shot;
         let (kx, ky) = match shot {
-            Some(s) => (
-                s.width() as f32 / c.w as f32,
-                s.height() as f32 / c.h as f32,
-            ),
+            Some(s) => (s.width() as f32 / c.w as f32, s.height() as f32 / c.h as f32),
             None => (1.0, 1.0),
         };
-        let real = sel
-            .map(|r| r.scale(kx, ky))
-            .map(|r| (r.w, r.h))
-            .unwrap_or((0, 0));
+        let real = sel.map(|r| r.scale(kx, ky)).map(|r| (r.w, r.h)).unwrap_or((0, 0));
         let Some(mut cv) = Canvas::try_new(c.w as usize, c.h as usize) else {
             return;
         };
-        draw_overlay(
-            &mut cv,
-            c.w as i32,
-            c.h as i32,
-            &View {
-                shot: scaled,
-                sel,
-                real,
-                hint,
-                lang,
-            },
-        );
+        draw_overlay(&mut cv, c.w as i32, c.h as i32, &View { shot: scaled, sel, real, hint, lang });
         // SAFETY: `map` is the frame this cover mapped, `len` bytes.
         let data = unsafe { std::slice::from_raw_parts_mut(c.map, c.len) };
         if cv.blit_argb(data) {
@@ -710,10 +560,7 @@ impl State {
         if !r.is_drag() {
             return Some(shot.clone());
         }
-        let r = r.scale(
-            shot.width() as f32 / c.w as f32,
-            shot.height() as f32 / c.h as f32,
-        );
+        let r = r.scale(shot.width() as f32 / c.w as f32, shot.height() as f32 / c.h as f32);
         crop(shot, r)
     }
 
@@ -746,46 +593,19 @@ impl State {
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
-    fn event(
-        st: &mut Self,
-        reg: &wl_registry::WlRegistry,
-        ev: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<State>,
-    ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = ev
-        {
+    fn event(st: &mut Self, reg: &wl_registry::WlRegistry, ev: wl_registry::Event, _: &(), _: &Connection, qh: &QueueHandle<State>) {
+        if let wl_registry::Event::Global { name, interface, version } = ev {
             match interface.as_str() {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
-                "zwlr_layer_shell_v1" => {
-                    st.layer_shell = Some(reg.bind(name, version.min(4), qh, ()))
-                }
-                "zwlr_screencopy_manager_v1" => {
-                    st.copy_mgr = Some(reg.bind(name, version.min(3), qh, ()))
-                }
-                "zwlr_data_control_manager_v1" => {
-                    st.clip_mgr = Some(reg.bind(name, version.min(2), qh, ()))
-                }
-                "wl_seat" if st.seat.is_none() => {
-                    st.seat = Some(reg.bind(name, version.min(5), qh, ()))
-                }
+                "zwlr_layer_shell_v1" => st.layer_shell = Some(reg.bind(name, version.min(4), qh, ())),
+                "zwlr_screencopy_manager_v1" => st.copy_mgr = Some(reg.bind(name, version.min(3), qh, ())),
+                "zwlr_data_control_manager_v1" => st.clip_mgr = Some(reg.bind(name, version.min(2), qh, ())),
+                "wl_seat" if st.seat.is_none() => st.seat = Some(reg.bind(name, version.min(5), qh, ())),
                 "wl_output" if st.outputs.len() < fill_guard::MAX_OUTPUTS => {
                     let i = st.outputs.len();
                     let wl = reg.bind(name, version.min(4), qh, i);
-                    st.outputs.push(Output {
-                        wl,
-                        x: 0,
-                        y: 0,
-                        frame: None,
-                        shot: None,
-                        failed: false,
-                    });
+                    st.outputs.push(Output { wl, x: 0, y: 0, frame: None, shot: None, failed: false });
                 }
                 _ => {}
             }
@@ -794,14 +614,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
 }
 
 impl Dispatch<wl_output::WlOutput, usize> for State {
-    fn event(
-        st: &mut Self,
-        _: &wl_output::WlOutput,
-        ev: wl_output::Event,
-        &i: &usize,
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(st: &mut Self, _: &wl_output::WlOutput, ev: wl_output::Event, &i: &usize, _: &Connection, _: &QueueHandle<State>) {
         if let wl_output::Event::Geometry { x, y, .. } = ev {
             if let Some(o) = st.outputs.get_mut(i) {
                 o.x = x;
@@ -812,22 +625,10 @@ impl Dispatch<wl_output::WlOutput, usize> for State {
 }
 
 impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
-    fn event(
-        st: &mut Self,
-        frame: &ZwlrScreencopyFrameV1,
-        ev: zwlr_screencopy_frame_v1::Event,
-        &i: &usize,
-        _: &Connection,
-        qh: &QueueHandle<State>,
-    ) {
+    fn event(st: &mut Self, frame: &ZwlrScreencopyFrameV1, ev: zwlr_screencopy_frame_v1::Event, &i: &usize, _: &Connection, qh: &QueueHandle<State>) {
         use zwlr_screencopy_frame_v1::Event;
         match ev {
-            Event::Buffer {
-                format: WEnum::Value(format),
-                width,
-                height,
-                stride,
-            } => {
+            Event::Buffer { format: WEnum::Value(format), width, height, stride } => {
                 let usable = matches!(format, wl_shm::Format::Xrgb8888 | wl_shm::Format::Argb8888);
                 if let Some(c) = st.outputs.get_mut(i).and_then(|o| o.frame.as_mut()) {
                     if usable && c.format.is_none() {
@@ -840,9 +641,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
                 }
             }
             Event::BufferDone => st.copy_into_buffer(qh, i, frame),
-            Event::Flags {
-                flags: WEnum::Value(f),
-            } => {
+            Event::Flags { flags: WEnum::Value(f) } => {
                 if let Some(c) = st.outputs.get_mut(i).and_then(|o| o.frame.as_mut()) {
                     c.y_invert = f.contains(zwlr_screencopy_frame_v1::Flags::YInvert);
                 }
@@ -863,20 +662,9 @@ impl Dispatch<ZwlrScreencopyFrameV1, usize> for State {
 }
 
 impl Dispatch<ZwlrLayerSurfaceV1, usize> for State {
-    fn event(
-        st: &mut Self,
-        layer: &ZwlrLayerSurfaceV1,
-        ev: zwlr_layer_surface_v1::Event,
-        &n: &usize,
-        _: &Connection,
-        qh: &QueueHandle<State>,
-    ) {
+    fn event(st: &mut Self, layer: &ZwlrLayerSurfaceV1, ev: zwlr_layer_surface_v1::Event, &n: &usize, _: &Connection, qh: &QueueHandle<State>) {
         match ev {
-            zwlr_layer_surface_v1::Event::Configure {
-                serial,
-                width,
-                height,
-            } => {
+            zwlr_layer_surface_v1::Event::Configure { serial, width, height } => {
                 layer.ack_configure(serial);
                 st.configure_cover(qh, n, width, height);
             }
@@ -887,18 +675,8 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for State {
 }
 
 impl Dispatch<wl_seat::WlSeat, ()> for State {
-    fn event(
-        st: &mut Self,
-        seat: &wl_seat::WlSeat,
-        ev: wl_seat::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<State>,
-    ) {
-        if let wl_seat::Event::Capabilities {
-            capabilities: WEnum::Value(caps),
-        } = ev
-        {
+    fn event(st: &mut Self, seat: &wl_seat::WlSeat, ev: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<State>) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = ev {
             if caps.contains(wl_seat::Capability::Keyboard) && st.keyboard.is_none() {
                 st.keyboard = Some(seat.get_keyboard(qh, ()));
             }
@@ -910,28 +688,14 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 }
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
-    fn event(
-        st: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
-        ev: wl_keyboard::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
-        if let wl_keyboard::Event::Key {
-            key,
-            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-            ..
-        } = ev
-        {
+    fn event(st: &mut Self, _: &wl_keyboard::WlKeyboard, ev: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
+        if let wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } = ev {
             match key {
                 KEY_ESC_WL => st.cancelled = true,
                 KEY_ENTER_WL | KEY_KPENTER_WL => {
                     // Enter takes the selection, or the screen under the
                     // pointer when there is none.
-                    st.chosen = st
-                        .sel
-                        .or_else(|| Some((st.ptr_cover.unwrap_or(0), Rect::default())));
+                    st.chosen = st.sel.or_else(|| Some((st.ptr_cover.unwrap_or(0), Rect::default())));
                 }
                 _ => {}
             }
@@ -940,29 +704,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
-    fn event(
-        st: &mut Self,
-        _: &wl_pointer::WlPointer,
-        ev: wl_pointer::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(st: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         match ev {
-            wl_pointer::Event::Enter {
-                surface,
-                surface_x,
-                surface_y,
-                ..
-            } => {
+            wl_pointer::Event::Enter { surface, surface_x, surface_y, .. } => {
                 st.ptr_cover = st.covers.iter().position(|c| c.surface == surface);
                 st.ptr = (surface_x as i32, surface_y as i32);
             }
-            wl_pointer::Event::Motion {
-                surface_x,
-                surface_y,
-                ..
-            } => {
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 st.ptr = (surface_x as i32, surface_y as i32);
                 if let Some((n, start)) = st.drag {
                     if st.ptr_cover == Some(n) {
@@ -972,10 +720,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     }
                 }
             }
-            wl_pointer::Event::Button {
-                state: WEnum::Value(s),
-                ..
-            } => match s {
+            wl_pointer::Event::Button { state: WEnum::Value(s), .. } => match s {
                 wl_pointer::ButtonState::Pressed => {
                     if let Some(n) = st.ptr_cover {
                         st.drag = Some((n, st.ptr));
@@ -986,14 +731,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 wl_pointer::ButtonState::Released => {
                     if let Some((n, start)) = st.drag.take() {
                         let r = Rect::span(start, st.ptr);
-                        st.chosen = Some((
-                            n,
-                            if r.is_drag() {
-                                st.sel.map(|s| s.1).unwrap_or(r)
-                            } else {
-                                Rect::default()
-                            },
-                        ));
+                        st.chosen = Some((n, if r.is_drag() { st.sel.map(|s| s.1).unwrap_or(r) } else { Rect::default() }));
                     }
                 }
                 _ => {}
@@ -1004,14 +742,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
 }
 
 impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
-    fn event(
-        st: &mut Self,
-        src: &ZwlrDataControlSourceV1,
-        ev: zwlr_data_control_source_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
+    fn event(st: &mut Self, src: &ZwlrDataControlSourceV1, ev: zwlr_data_control_source_v1::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {
         match ev {
             zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
                 // The fd is ours; dropping the file closes it, which is how
@@ -1032,15 +763,7 @@ impl Dispatch<ZwlrDataControlSourceV1, ()> for State {
 }
 
 impl Dispatch<ZwlrDataControlDeviceV1, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &ZwlrDataControlDeviceV1,
-        _: zwlr_data_control_device_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<State>,
-    ) {
-    }
+    fn event(_: &mut Self, _: &ZwlrDataControlDeviceV1, _: zwlr_data_control_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<State>) {}
 
     wayland_client::event_created_child!(State, ZwlrDataControlDeviceV1, [
         zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
@@ -1079,38 +802,17 @@ fn dump(spec: &str) -> ! {
         .and_then(|p| resized(&p, w, h))
         .unwrap_or_else(|| {
             let mut p = Pixmap::new(w, h).unwrap();
-            p.fill(tiny_skia::Color::from_rgba8(
-                ink().ground.0,
-                ink().ground.1,
-                ink().ground.2,
-                255,
-            ));
+            p.fill(tiny_skia::Color::from_rgba8(ink().ground.0, ink().ground.1, ink().ground.2, 255));
             p
         });
     let sel = std::env::var("LUNARSHOT_SEL").ok().and_then(|s| {
         let v: Vec<i32> = s.split(',').filter_map(|n| n.trim().parse().ok()).collect();
-        (v.len() == 4).then(|| Rect {
-            x: v[0],
-            y: v[1],
-            w: v[2],
-            h: v[3],
-        })
+        (v.len() == 4).then(|| Rect { x: v[0], y: v[1], w: v[2], h: v[3] })
     });
     let mut cv = Canvas::try_new(w as usize, h as usize).unwrap_or_else(|| fail("no canvas"));
     cv.set_square(true);
     let real = sel.map(|r| (r.w, r.h)).unwrap_or((0, 0));
-    draw_overlay(
-        &mut cv,
-        w as i32,
-        h as i32,
-        &View {
-            shot: &shot,
-            sel,
-            real,
-            hint: sel.is_none(),
-            lang: Lang::current(),
-        },
-    );
+    draw_overlay(&mut cv, w as i32, h as i32, &View { shot: &shot, sel, real, hint: sel.is_none(), lang: Lang::current() });
     let mut buf = vec![0u8; w as usize * h as usize * 4];
     if !cv.blit_argb(&mut buf) || std::fs::write(path, &buf).is_err() {
         fail("could not write the dump");
@@ -1140,10 +842,7 @@ fn main() {
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
     let _registry = conn.display().get_registry(&qh, ());
-    let mut st = State {
-        lang: Some(lang),
-        ..State::default()
-    };
+    let mut st = State { lang: Some(lang), ..State::default() };
     for _ in 0..2 {
         if queue.roundtrip(&mut st).is_err() {
             fail("wayland roundtrip failed");
@@ -1181,19 +880,12 @@ fn main() {
             None => std::process::exit(1),
         }
     } else {
-        st.stitched()
-            .unwrap_or_else(|| fail("no output could be captured"))
+        st.stitched().unwrap_or_else(|| fail("no output could be captured"))
     };
 
-    let png = picture
-        .encode_png()
-        .unwrap_or_else(|_| fail("could not encode the PNG"));
+    let png = picture.encode_png().unwrap_or_else(|_| fail("could not encode the PNG"));
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/root".into()));
-    let dir = pictures_dir(
-        &home,
-        std::env::var("XDG_PICTURES_DIR").ok().as_deref(),
-        lang,
-    );
+    let dir = pictures_dir(&home, std::env::var("XDG_PICTURES_DIR").ok().as_deref(), lang);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         fail(&format!("{}: {e}", dir.display()));
     }
@@ -1225,67 +917,21 @@ mod tests {
 
     #[test]
     fn a_drag_spans_the_same_rectangle_whichever_way_it_went() {
-        let r = Rect {
-            x: 10,
-            y: 20,
-            w: 30,
-            h: 40,
-        };
+        let r = Rect { x: 10, y: 20, w: 30, h: 40 };
         assert_eq!(Rect::span((10, 20), (40, 60)), r);
         assert_eq!(Rect::span((40, 60), (10, 20)), r);
         assert_eq!(Rect::span((40, 20), (10, 60)), r);
-        assert!(
-            !Rect::span((5, 5), (7, 40)).is_drag(),
-            "a twitch is a click"
-        );
-        assert_eq!(
-            Rect {
-                x: -5,
-                y: 90,
-                w: 20,
-                h: 20
-            }
-            .clamp(100, 100),
-            Rect {
-                x: 0,
-                y: 90,
-                w: 15,
-                h: 10
-            }
-        );
-        assert_eq!(
-            r.scale(2.0, 2.0),
-            Rect {
-                x: 20,
-                y: 40,
-                w: 60,
-                h: 80
-            }
-        );
+        assert!(!Rect::span((5, 5), (7, 40)).is_drag(), "a twitch is a click");
+        assert_eq!(Rect { x: -5, y: 90, w: 20, h: 20 }.clamp(100, 100), Rect { x: 0, y: 90, w: 15, h: 10 });
+        assert_eq!(r.scale(2.0, 2.0), Rect { x: 20, y: 40, w: 60, h: 80 });
     }
 
     #[test]
     fn outputs_are_stitched_where_they_sit() {
         let b = bounds(&[(0, 0, 1920, 1080), (1920, 0, 1280, 1024)]);
-        assert_eq!(
-            b,
-            Rect {
-                x: 0,
-                y: 0,
-                w: 3200,
-                h: 1080
-            }
-        );
+        assert_eq!(b, Rect { x: 0, y: 0, w: 3200, h: 1080 });
         let b = bounds(&[(-1280, 100, 1280, 720), (0, 0, 1920, 1080)]);
-        assert_eq!(
-            b,
-            Rect {
-                x: -1280,
-                y: 0,
-                w: 3200,
-                h: 1080
-            }
-        );
+        assert_eq!(b, Rect { x: -1280, y: 0, w: 3200, h: 1080 });
     }
 
     #[test]
@@ -1304,20 +950,8 @@ mod tests {
         assert_eq!(px(&p, 0, 1), (255, 0, 0, 255));
         let flipped = to_pixmap(&data, 2, 2, 12, true).unwrap();
         assert_eq!(px(&flipped, 0, 0), (255, 0, 0, 255));
-        assert!(
-            to_pixmap(&data[..19], 2, 2, 12, false).is_none(),
-            "a short buffer is refused"
-        );
-        let c = crop(
-            &p,
-            Rect {
-                x: 1,
-                y: 1,
-                w: 5,
-                h: 5,
-            },
-        )
-        .unwrap();
+        assert!(to_pixmap(&data[..19], 2, 2, 12, false).is_none(), "a short buffer is refused");
+        let c = crop(&p, Rect { x: 1, y: 1, w: 5, h: 5 }).unwrap();
         assert_eq!((c.width(), c.height()), (1, 1));
         assert_eq!(px(&c, 0, 0), (255, 255, 255, 255));
     }
@@ -1327,66 +961,26 @@ mod tests {
         let home = std::env::temp_dir().join(format!("lunarshot-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("Pictures")).unwrap();
-        assert_eq!(
-            pictures_dir(&home, None, Lang::Es),
-            home.join("Pictures"),
-            "the folder that exists wins"
-        );
-        assert_eq!(
-            pictures_dir(&home, Some("$HOME/Capturas"), Lang::Es),
-            home.join("Capturas")
-        );
+        assert_eq!(pictures_dir(&home, None, Lang::Es), home.join("Pictures"), "the folder that exists wins");
+        assert_eq!(pictures_dir(&home, Some("$HOME/Capturas"), Lang::Es), home.join("Capturas"));
         std::fs::remove_dir_all(home.join("Pictures")).unwrap();
         assert_eq!(pictures_dir(&home, None, Lang::Es), home.join("Imágenes"));
         let name = file_name(0, Lang::Es);
-        assert!(
-            name.starts_with("captura-")
-                && name.ends_with(".png")
-                && name.len() == "captura-1970-01-01-000000.png".len(),
-            "{name}"
-        );
+        assert!(name.starts_with("captura-") && name.ends_with(".png") && name.len() == "captura-1970-01-01-000000.png".len(), "{name}");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("a.png"), b"").unwrap();
         assert_eq!(free_path(&home, "a.png"), home.join("a-2.png"));
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(
-            sh_quote("/root/Mis fotos/it's"),
-            "'/root/Mis fotos/it'\\''s'"
-        );
+        assert_eq!(sh_quote("/root/Mis fotos/it's"), "'/root/Mis fotos/it'\\''s'");
     }
 
     #[test]
     fn the_overlay_draws_with_and_without_a_selection_inside_any_screen() {
         let shot = Pixmap::new(640, 480).unwrap();
-        for sel in [
-            None,
-            Some(Rect {
-                x: 100,
-                y: 100,
-                w: 200,
-                h: 120,
-            }),
-            Some(Rect {
-                x: 500,
-                y: 400,
-                w: 140,
-                h: 80,
-            }),
-        ] {
+        for sel in [None, Some(Rect { x: 100, y: 100, w: 200, h: 120 }), Some(Rect { x: 500, y: 400, w: 140, h: 80 })] {
             for lang in [Lang::Es, Lang::En] {
                 let mut cv = Canvas::new(640, 480);
-                draw_overlay(
-                    &mut cv,
-                    640,
-                    480,
-                    &View {
-                        shot: &shot,
-                        sel,
-                        real: (200, 120),
-                        hint: sel.is_none(),
-                        lang,
-                    },
-                );
+                draw_overlay(&mut cv, 640, 480, &View { shot: &shot, sel, real: (200, 120), hint: sel.is_none(), lang });
             }
         }
     }

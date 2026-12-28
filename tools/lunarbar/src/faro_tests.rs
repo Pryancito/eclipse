@@ -25,28 +25,12 @@ fn h(sem: u8) -> Huella {
 /// vouched for from `desde`.
 fn yo_con(sem: u8, serie: u32, desde: u64, nombre: &str, redes: Vec<Red>) -> Yo {
     let semilla = [sem.wrapping_add(serie as u8).wrapping_add(100); 32];
-    let aval = Aval::firmado(
-        &[sem; 32],
-        Uso::Firma,
-        serie,
-        desde,
-        llaves::publica_firma(&semilla),
-    );
-    Yo {
-        semilla,
-        aval,
-        raiz: Identidad::de_semilla(&[sem; 32]),
-        nombre: nombre.into(),
-        redes,
-    }
+    let aval = Aval::firmado(&[sem; 32], Uso::Firma, serie, desde, llaves::publica_firma(&semilla));
+    Yo { semilla, aval, raiz: Identidad::de_semilla(&[sem; 32]), nombre: nombre.into(), redes }
 }
 
 fn probado(yo: &Yo) -> Probado {
-    Probado {
-        raiz: yo.raiz.clone(),
-        aval: yo.aval.clone(),
-        nombre: yo.nombre.clone(),
-    }
+    Probado { raiz: yo.raiz.clone(), aval: yo.aval.clone(), nombre: yo.nombre.clone() }
 }
 
 #[test]
@@ -57,28 +41,12 @@ fn an_announcement_is_one_small_datagram_and_reads_back() {
     let l = lee(&p).unwrap();
     assert!(!l.pregunta);
     assert_eq!(l.anuncios, vec![(a.clone(), 120)]);
-    assert_eq!(
-        lee(&paquete_anuncio(&a, 0)).unwrap().anuncios[0].1,
-        0,
-        "a goodbye"
-    );
+    assert_eq!(lee(&paquete_anuncio(&a, 0)).unwrap().anuncios[0].1, 0, "a goodbye");
     // A name no label can carry, or no port: not an announcement.
-    let mala = Anuncio {
-        nombre: "mi máquina".into(),
-        ..a.clone()
-    };
-    assert!(lee(&paquete_anuncio(&mala, 120))
-        .unwrap()
-        .anuncios
-        .is_empty());
-    let sin = Anuncio {
-        puerto: 0,
-        ..a.clone()
-    };
-    assert!(lee(&paquete_anuncio(&sin, 120))
-        .unwrap()
-        .anuncios
-        .is_empty());
+    let mala = Anuncio { nombre: "mi máquina".into(), ..a.clone() };
+    assert!(lee(&paquete_anuncio(&mala, 120)).unwrap().anuncios.is_empty());
+    let sin = Anuncio { puerto: 0, ..a.clone() };
+    assert!(lee(&paquete_anuncio(&sin, 120)).unwrap().anuncios.is_empty());
 }
 
 #[test]
@@ -148,29 +116,14 @@ fn an_answer_proves_the_key_only_for_its_challenge_and_addresses() {
     assert!(comprueba(&mut &r[..], h(8), &nada, &reto, de, para, AHORA).is_none());
     assert!(comprueba(&mut &r[..], raiz, &nada, &[0x43; 32], de, para, AHORA).is_none());
     assert!(comprueba(&mut &r[..], raiz, &nada, &reto, para, de, AHORA).is_none());
-    assert!(comprueba(
-        &mut &r[..],
-        raiz,
-        &nada,
-        &reto,
-        de,
-        [192, 168, 1, 99].into(),
-        AHORA
-    )
-    .is_none());
+    assert!(comprueba(&mut &r[..], raiz, &nada, &reto, de, [192, 168, 1, 99].into(), AHORA).is_none());
     let tarde = AHORA + llaves::VIDA + 2 * 86_400;
-    assert!(
-        comprueba(&mut &r[..], raiz, &nada, &reto, de, para, tarde).is_none(),
-        "run out"
-    );
+    assert!(comprueba(&mut &r[..], raiz, &nada, &reto, de, para, tarde).is_none(), "run out");
     // Any byte changed: not proven.
     for i in [6, 20, 3000, 2600 + 30, 6000, 9000, r.len() - 1] {
         let mut m = r.clone();
         m[i] ^= 1;
-        assert!(
-            comprueba(&mut &m[..], raiz, &nada, &reto, de, para, AHORA).is_none(),
-            "{i}"
-        );
+        assert!(comprueba(&mut &m[..], raiz, &nada, &reto, de, para, AHORA).is_none(), "{i}");
     }
     // Cut short: not proven.
     assert!(comprueba(&mut &r[..r.len() - 1], raiz, &nada, &reto, de, para, AHORA).is_none());
@@ -179,38 +132,20 @@ fn an_answer_proves_the_key_only_for_its_challenge_and_addresses() {
     let corta = responde(&yo, &reto, false, 1, de, para);
     assert!(corta.len() < 4700, "{}", corta.len());
     assert!(comprueba(&mut &corta[..], raiz, &nada, &reto, de, para, AHORA).is_none());
-    let tengo = Ya {
-        raiz: Some(yo.raiz.clone()),
-        aval: Some(yo.aval.clone()),
-    };
-    assert_eq!(
-        comprueba(&mut &corta[..], raiz, &tengo, &reto, de, para, AHORA),
-        Some(probado(&yo))
-    );
-    let otra = Ya {
-        raiz: Some(Identidad::de_semilla(&[10; 32])),
-        ..tengo.clone()
-    };
+    let tengo = Ya { raiz: Some(yo.raiz.clone()), aval: Some(yo.aval.clone()) };
+    assert_eq!(comprueba(&mut &corta[..], raiz, &tengo, &reto, de, para, AHORA), Some(probado(&yo)));
+    let otra = Ya { raiz: Some(Identidad::de_semilla(&[10; 32])), ..tengo.clone() };
     assert!(comprueba(&mut &corta[..], raiz, &otra, &reto, de, para, AHORA).is_none());
     // An aval held of another serial does not stand in for this one.
-    let vieja = Ya {
-        aval: Some(yo_con(9, 2, AHORA, "taller", casa()).aval),
-        ..tengo.clone()
-    };
+    let vieja = Ya { aval: Some(yo_con(9, 2, AHORA, "taller", casa()).aval), ..tengo.clone() };
     assert!(comprueba(&mut &corta[..], raiz, &vieja, &reto, de, para, AHORA).is_none());
 
     // A signing key another root vouches for: not this machine's.
-    let ajena = Yo {
-        aval: yo_con(10, 1, AHORA, "taller", casa()).aval,
-        ..yo.clone()
-    };
+    let ajena = Yo { aval: yo_con(10, 1, AHORA, "taller", casa()).aval, ..yo.clone() };
     let r = responde(&ajena, &reto, true, 0, de, para);
     assert!(comprueba(&mut &r[..], raiz, &nada, &reto, de, para, AHORA).is_none());
     // The root signing the challenge itself, with no aval: not either.
-    let sin_aval = Yo {
-        semilla: [9; 32],
-        ..yo.clone()
-    };
+    let sin_aval = Yo { semilla: [9; 32], ..yo.clone() };
     let r = responde(&sin_aval, &reto, true, 0, de, para);
     assert!(comprueba(&mut &r[..], raiz, &nada, &reto, de, para, AHORA).is_none());
 
@@ -224,10 +159,7 @@ fn an_answer_proves_the_key_only_for_its_challenge_and_addresses() {
 
 #[test]
 fn a_challenge_over_tcp_is_answered_only_when_visible_and_in_the_network() {
-    let lo = vec![Red {
-        ip: [127, 0, 0, 1].into(),
-        prefijo: 8,
-    }];
+    let lo = vec![Red { ip: [127, 0, 0, 1].into(), prefijo: 8 }];
     let hoy = ahora();
     let yo = yo_con(11, 1, hoy, "taller", lo.clone());
     let raiz = yo.raiz.huella();
@@ -237,10 +169,7 @@ fn a_challenge_over_tcp_is_answered_only_when_visible_and_in_the_network() {
     let estados: Vec<Respondo> = vec![
         visible.clone(),
         None,
-        Some(Yo {
-            redes: casa(),
-            ..yo.clone()
-        }),
+        Some(Yo { redes: casa(), ..yo.clone() }),
         visible.clone(),
         visible.clone(),
         visible.clone(),
@@ -261,22 +190,11 @@ fn a_challenge_over_tcp_is_answered_only_when_visible_and_in_the_network() {
     let nada = Ya::default();
     assert_eq!(reta(ip, puerto, raiz, &nada), taller);
     assert_eq!(reta(ip, puerto, raiz, &nada), None, "not visible");
-    assert_eq!(
-        reta(ip, puerto, raiz, &nada),
-        None,
-        "visible in another network"
-    );
+    assert_eq!(reta(ip, puerto, raiz, &nada), None, "visible in another network");
     // The root and aval held are not sent again.
-    let tengo = Ya {
-        raiz: Some(yo.raiz.clone()),
-        aval: Some(yo.aval.clone()),
-    };
+    let tengo = Ya { raiz: Some(yo.raiz.clone()), aval: Some(yo.aval.clone()) };
     assert_eq!(reta(ip, puerto, raiz, &tengo), taller);
-    assert_eq!(
-        reta(ip, puerto, h(12), &nada),
-        None,
-        "not the machine announced"
-    );
+    assert_eq!(reta(ip, puerto, h(12), &nada), None, "not the machine announced");
     assert_eq!(reta(ip, puerto, raiz, &nada), taller);
     // Four answers to one address in ten seconds.
     assert_eq!(reta(ip, puerto, raiz, &nada), None, "too often");
@@ -287,10 +205,7 @@ fn a_challenge_over_tcp_is_answered_only_when_visible_and_in_the_network() {
 fn a_lower_serial_is_a_revoked_key() {
     let mut o = Oyente::default();
     let ip: Ipv4Addr = [192, 168, 1, 23].into();
-    let (dos, tres) = (
-        yo_con(3, 2, AHORA, "taller", casa()),
-        yo_con(3, 3, AHORA, "taller", casa()),
-    );
+    let (dos, tres) = (yo_con(3, 2, AHORA, "taller", casa()), yo_con(3, 3, AHORA, "taller", casa()));
     assert!(o.probado(probado(&dos), ip, AHORA), "a serial to keep");
     assert!(!o.vistos[0].revocada);
     assert!(o.probado(probado(&tres), ip, AHORA));
@@ -322,10 +237,7 @@ fn the_cap_holds_across_a_multiple_of_ten_seconds() {
     let antes = AHORA - AHORA % 10 + 9;
     let n = (0..MAX_RESPUESTAS).filter(|_| c.cabe(ip, antes)).count();
     assert_eq!(n, MAX_RESPUESTAS as usize);
-    assert!(
-        !c.cabe(ip, antes + 1),
-        "one second later is the same ten seconds"
-    );
+    assert!(!c.cabe(ip, antes + 1), "one second later is the same ten seconds");
     assert!(!c.cabe(ip, antes + 9));
     assert!(c.cabe(ip, antes + 10), "ten seconds after the first");
     // An answer from before the clock was set back does not hold it up.
@@ -338,18 +250,9 @@ fn the_cap_holds_across_a_multiple_of_ten_seconds() {
 fn nothing_is_taken_from_beyond_this_machines_networks() {
     let mut o = Oyente::default();
     assert!(o.admite([192, 168, 1, 23].into(), AHORA, &casa()));
-    assert!(
-        !o.admite([8, 8, 8, 8].into(), AHORA, &casa()),
-        "the internet"
-    );
-    assert!(
-        !o.admite([192, 168, 2, 23].into(), AHORA, &casa()),
-        "the next subnet"
-    );
-    assert!(
-        !o.admite([192, 168, 1, 23].into(), AHORA, &[]),
-        "no network at all"
-    );
+    assert!(!o.admite([8, 8, 8, 8].into(), AHORA, &casa()), "the internet");
+    assert!(!o.admite([192, 168, 2, 23].into(), AHORA, &casa()), "the next subnet");
+    assert!(!o.admite([192, 168, 1, 23].into(), AHORA, &[]), "no network at all");
 }
 
 #[test]
@@ -359,33 +262,20 @@ fn one_address_gets_a_few_packets_a_second() {
     let n = (0..50).filter(|_| o.admite(ip, AHORA, &casa())).count();
     assert_eq!(n, MAX_POR_IP as usize);
     assert!(o.admite(ip, AHORA + 1, &casa()), "the next second");
-    assert!(
-        o.admite([192, 168, 1, 67].into(), AHORA, &casa()),
-        "another address"
-    );
+    assert!(o.admite([192, 168, 1, 67].into(), AHORA, &casa()), "another address");
 
     // A crowd of addresses in the same second does not reset its count.
     let mut o = Oyente::default();
-    let red = vec![Red {
-        ip: [10, 0, 0, 1].into(),
-        prefijo: 16,
-    }];
+    let red = vec![Red { ip: [10, 0, 0, 1].into(), prefijo: 16 }];
     let ip: Ipv4Addr = [10, 0, 0, 2].into();
     for _ in 0..MAX_POR_IP {
         assert!(o.admite(ip, AHORA, &red));
     }
     for k in 0..2000u32 {
-        o.admite(
-            Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 0, 8, 0)) + k),
-            AHORA,
-            &red,
-        );
+        o.admite(Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 0, 8, 0)) + k), AHORA, &red);
     }
     assert!(!o.admite(ip, AHORA, &red), "still over its limit");
-    assert!(
-        o.admite(ip, AHORA + 1, &red),
-        "and counted again the next second"
-    );
+    assert!(o.admite(ip, AHORA + 1, &red), "and counted again the next second");
 }
 
 #[test]
@@ -394,32 +284,14 @@ fn who_is_challenged_and_when() {
     let ip: Ipv4Addr = [192, 168, 1, 23].into();
     let a = anuncio(3, "taller");
     assert!(o.toca_retar(&a, ip, 120, AHORA, None), "new");
-    assert!(
-        !o.toca_retar(&a, ip, 0, AHORA, None),
-        "a goodbye from nobody known"
-    );
-    assert!(
-        !o.toca_retar(&a, ip, 120, AHORA, Some(a.huella)),
-        "this machine"
-    );
+    assert!(!o.toca_retar(&a, ip, 0, AHORA, None), "a goodbye from nobody known");
+    assert!(!o.toca_retar(&a, ip, 120, AHORA, Some(a.huella)), "this machine");
     o.probado(probado(&yo_con(3, 1, AHORA, "taller", casa())), ip, AHORA);
     assert_eq!(o.ya(&a.huella).raiz.map(|i| i.huella()), Some(a.huella));
-    assert!(
-        !o.toca_retar(&a, ip, 120, AHORA + 10, None),
-        "proven a moment ago"
-    );
-    assert!(
-        o.toca_retar(&a, ip, 120, AHORA + REVISA, None),
-        "proven long ago"
-    );
-    assert!(
-        o.toca_retar(&a, ip, 0, AHORA + 10, None),
-        "a goodbye: check at once"
-    );
-    assert!(
-        o.toca_retar(&a, [192, 168, 1, 24].into(), 120, AHORA, None),
-        "from elsewhere"
-    );
+    assert!(!o.toca_retar(&a, ip, 120, AHORA + 10, None), "proven a moment ago");
+    assert!(o.toca_retar(&a, ip, 120, AHORA + REVISA, None), "proven long ago");
+    assert!(o.toca_retar(&a, ip, 0, AHORA + 10, None), "a goodbye: check at once");
+    assert!(o.toca_retar(&a, [192, 168, 1, 24].into(), 120, AHORA, None), "from elsewhere");
 
     // An answer missing takes it off; one from elsewhere does not.
     o.fallido(a.huella, [192, 168, 1, 24].into());
@@ -433,28 +305,14 @@ fn who_is_challenged_and_when() {
 fn the_list_is_capped_and_empties_when_they_go_quiet() {
     let mut o = Oyente::default();
     for k in 0..(MAX_MAQUINAS + 6) {
-        let s: [u8; 32] = [(k % 251) as u8, (k / 251) as u8, 1, 2]
-            .repeat(8)
-            .try_into()
-            .unwrap();
+        let s: [u8; 32] = [(k % 251) as u8, (k / 251) as u8, 1, 2].repeat(8).try_into().unwrap();
         let raiz = Identidad::de_semilla(&s);
         let aval = Aval::firmado(&s, Uso::Firma, 1, AHORA, raiz.publica.to_vec());
-        o.probado(
-            Probado {
-                raiz,
-                aval,
-                nombre: "x".into(),
-            },
-            [10, 0, 0, k as u8].into(),
-            AHORA,
-        );
+        o.probado(Probado { raiz, aval, nombre: "x".into() }, [10, 0, 0, k as u8].into(), AHORA);
     }
     assert_eq!(o.vistos.len(), MAX_MAQUINAS);
     let a = anuncio(200, "otra");
-    assert!(
-        !o.toca_retar(&a, [10, 0, 1, 1].into(), 120, AHORA, None),
-        "no room"
-    );
+    assert!(!o.toca_retar(&a, [10, 0, 1, 1].into(), 120, AHORA, None), "no room");
     o.caduca(AHORA + CADUCA);
     assert_eq!(o.vistos.len(), MAX_MAQUINAS);
     o.caduca(AHORA + CADUCA + 1);
@@ -469,10 +327,7 @@ fn visible_stays_in_the_network_it_was_turned_on_in() {
     let f = dir.join("faro");
     assert_eq!(conf(&f), Conf::default(), "off until said");
     let casa = casa();
-    let cafe = Red {
-        ip: [10, 1, 2, 3].into(),
-        prefijo: 16,
-    };
+    let cafe = Red { ip: [10, 1, 2, 3].into(), prefijo: 16 };
     pon_visible(&f, true, Some(casa[0])).unwrap();
     let c = conf(&f);
     assert!(c.visible);
@@ -494,33 +349,12 @@ fn visible_stays_in_the_network_it_was_turned_on_in() {
 
 #[test]
 fn the_list_and_the_known_machines_round_trip() {
-    let v = Visto {
-        huella: h(6),
-        nombre: "eclipse-qemu".into(),
-        ip: [10, 0, 2, 15].into(),
-        visto: 1000,
-        serie: 2,
-        revocada: false,
-    };
-    let r = Visto {
-        huella: h(5),
-        serie: 1,
-        revocada: true,
-        ..v.clone()
-    };
-    assert_eq!(
-        lee_cerca(&texto_cerca(&[v.clone(), r.clone()])),
-        vec![v.clone(), r]
-    );
+    let v = Visto { huella: h(6), nombre: "eclipse-qemu".into(), ip: [10, 0, 2, 15].into(), visto: 1000, serie: 2, revocada: false };
+    let r = Visto { huella: h(5), serie: 1, revocada: true, ..v.clone() };
+    assert_eq!(lee_cerca(&texto_cerca(&[v.clone(), r.clone()])), vec![v.clone(), r]);
     // A line of before, without serial.
     let antes = format!("{}\teclipse-qemu\t10.0.2.15\t1000\n", h(6).codigo());
-    assert_eq!(
-        lee_cerca(&antes),
-        vec![Visto {
-            serie: 0,
-            ..v.clone()
-        }]
-    );
+    assert_eq!(lee_cerca(&antes), vec![Visto { serie: 0, ..v.clone() }]);
 
     let dir = std::env::temp_dir().join(format!("faro-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -537,11 +371,7 @@ fn the_list_and_the_known_machines_round_trip() {
     assert!(alterna_conocida(&con, &v).unwrap());
     assert_eq!(conocidas(&con), vec![(v.huella, "eclipse-qemu".into())]);
     // Another key under a known name is flagged; the known one is not.
-    let b = Visto {
-        huella: h(7),
-        nombre: "ECLIPSE-QEMU".into(),
-        ..v.clone()
-    };
+    let b = Visto { huella: h(7), nombre: "ECLIPSE-QEMU".into(), ..v.clone() };
     assert!(suplanta(&b, &conocidas(&con)));
     assert!(!suplanta(&v, &conocidas(&con)));
     assert!(!alterna_conocida(&con, &v).unwrap());
@@ -561,20 +391,10 @@ fn a_name_is_only_what_a_label_can_carry() {
 fn a_network_is_its_address_and_prefix() {
     let r = Red::de_texto("192.168.1.77/24").unwrap();
     assert!(r.contiene([192, 168, 1, 1].into()) && !r.contiene([192, 168, 0, 1].into()));
-    assert!(r.misma(&Red {
-        ip: [192, 168, 1, 5].into(),
-        prefijo: 24
-    }));
-    assert!(!r.misma(&Red {
-        ip: [192, 168, 1, 5].into(),
-        prefijo: 16
-    }));
+    assert!(r.misma(&Red { ip: [192, 168, 1, 5].into(), prefijo: 24 }));
+    assert!(!r.misma(&Red { ip: [192, 168, 1, 5].into(), prefijo: 16 }));
     assert!(Red::de_texto("1.2.3.4/33").is_none());
-    assert!(Red {
-        ip: [1, 2, 3, 4].into(),
-        prefijo: 0
-    }
-    .contiene([9, 9, 9, 9].into()));
+    assert!(Red { ip: [1, 2, 3, 4].into(), prefijo: 0 }.contiene([9, 9, 9, 9].into()));
 }
 
 #[test]
@@ -607,20 +427,8 @@ fn one_address_cannot_fill_the_list() {
         o.probado(probado(&yo_con(40 + k, 1, AHORA, "x", casa())), ip, AHORA);
     }
     assert_eq!(o.vistos.len(), MAX_POR_DIRECCION);
-    assert!(
-        !o.toca_retar(&anuncio(90, "y"), ip, 120, AHORA, None),
-        "that address is full"
-    );
-    assert!(
-        o.toca_retar(
-            &anuncio(90, "y"),
-            [192, 168, 1, 67].into(),
-            120,
-            AHORA,
-            None
-        ),
-        "another is not"
-    );
+    assert!(!o.toca_retar(&anuncio(90, "y"), ip, 120, AHORA, None), "that address is full");
+    assert!(o.toca_retar(&anuncio(90, "y"), [192, 168, 1, 67].into(), 120, AHORA, None), "another is not");
     // A known machine gets in even then.
     o.fijas.insert(h(91));
     assert!(o.toca_retar(&anuncio(91, "z"), ip, 120, AHORA, None));
@@ -632,10 +440,7 @@ fn goodbyes_do_not_set_off_a_stream_of_challenges() {
     let ip: Ipv4Addr = [192, 168, 1, 23].into();
     let a = anuncio(3, "taller");
     o.probado(probado(&yo_con(3, 1, AHORA, "taller", casa())), ip, AHORA);
-    assert!(
-        !o.toca_retar(&a, ip, 0, AHORA + 1, None),
-        "proven a second ago"
-    );
+    assert!(!o.toca_retar(&a, ip, 0, AHORA + 1, None), "proven a second ago");
     assert!(o.toca_retar(&a, ip, 0, AHORA + ESPERA_ADIOS, None));
 }
 
@@ -675,14 +480,7 @@ fn a_slow_peer_cannot_hold_a_challenge() {
         }
     });
     let t = Instant::now();
-    assert_eq!(
-        reta([127, 0, 0, 1].into(), puerto, h(3), &Ya::default()),
-        None
-    );
-    assert!(
-        t.elapsed() < 2 * ESPERA + Duration::from_secs(1),
-        "{:?}",
-        t.elapsed()
-    );
+    assert_eq!(reta([127, 0, 0, 1].into(), puerto, h(3), &Ya::default()), None);
+    assert!(t.elapsed() < 2 * ESPERA + Duration::from_secs(1), "{:?}", t.elapsed());
     lento.join().unwrap();
 }

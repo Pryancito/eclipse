@@ -35,10 +35,7 @@ impl Job {
 
     /// The footer line: `Copiando foto.iso · 45% · 120 M de 260 M · Esc cancela`.
     pub fn line(&self, lang: Lang) -> String {
-        let (d, t) = (
-            self.prog.done.load(Ordering::Relaxed),
-            self.prog.total.load(Ordering::Relaxed),
-        );
+        let (d, t) = (self.prog.done.load(Ordering::Relaxed), self.prog.total.load(Ordering::Relaxed));
         let verb = lang.s(match (self.cut, self.prog.cancel.load(Ordering::Relaxed)) {
             (_, true) => Key::file_job_cancelling,
             (true, _) => Key::file_job_moving,
@@ -67,15 +64,10 @@ impl State {
             self.note = self.lang.s(Key::file_job_wait).to_string();
             return;
         }
-        let Some((src, cut)) = self.held.clone() else {
-            return;
-        };
+        let Some((src, cut)) = self.held.clone() else { return };
         let prog = Arc::new(Progress::default());
         let (p, dir) = (prog.clone(), self.dir.clone());
-        let (s, d) = (
-            std::path::PathBuf::from(&src),
-            std::path::PathBuf::from(&dir),
-        );
+        let (s, d) = (std::path::PathBuf::from(&src), std::path::PathBuf::from(&dir));
         let handle = std::thread::spawn(move || {
             if cut {
                 fileops::move_into_with(&s, &d, &p)
@@ -85,13 +77,7 @@ impl State {
         });
         let name = src.rsplit('/').next().unwrap_or(&src).to_string();
         self.note.clear();
-        self.job = Some(Job {
-            handle: Some(handle),
-            prog,
-            name,
-            cut,
-            dir,
-        });
+        self.job = Some(Job { handle: Some(handle), prog, name, cut, dir });
     }
 
     /// Esc while a paste runs: ask it to stop.
@@ -112,9 +98,7 @@ impl State {
         if job.running() {
             return job.handle.is_some();
         }
-        let Some(job) = self.job.take() else {
-            return false;
-        };
+        let Some(job) = self.job.take() else { return false };
         let Some(h) = job.handle else { return false };
         match h.join() {
             Ok(Ok(dst)) => {
@@ -125,11 +109,7 @@ impl State {
                 if self.dir == job.dir {
                     self.reload_on(n.as_deref());
                 }
-                self.note = format!(
-                    "{}: {}",
-                    self.lang.s(Key::file_pasted),
-                    n.unwrap_or_default()
-                );
+                self.note = format!("{}: {}", self.lang.s(Key::file_pasted), n.unwrap_or_default());
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => {
                 self.note = format!("{}: {}", self.lang.s(Key::file_cancelled), job.name);
@@ -152,11 +132,7 @@ impl State {
 pub fn draw_bar(cv: &mut Canvas, st: &State, job: &Job, x: i32, y: i32) -> i32 {
     let p = st.pal;
     let lit = (job.prog.frac() * SEGMENTS as f32).floor() as i32;
-    let on = if job.prog.cancel.load(Ordering::Relaxed) {
-        WARN
-    } else {
-        p.accent
-    };
+    let on = if job.prog.cancel.load(Ordering::Relaxed) { WARN } else { p.accent };
     for i in 0..SEGMENTS {
         let c = if i < lit { on } else { p.border };
         cv.fill_rect_a(x + i * (SEG_W + 1), y, SEG_W, GLYPH_H - 4, c, 1.0);
@@ -174,22 +150,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("dst")).unwrap();
         std::fs::write(base.join("f.bin"), vec![7u8; 2 << 20]).unwrap();
-        let c = Cli {
-            mode: Some(Mode::Browse),
-            dir: Some(base.to_string_lossy().into_owned()),
-            ..Cli::default()
-        };
+        let c = Cli { mode: Some(Mode::Browse), dir: Some(base.to_string_lossy().into_owned()), ..Cli::default() };
         let mut st = new_state(&c);
         st.held = Some((base.join("f.bin").to_string_lossy().into_owned(), false));
         st.chdir(&base.join("dst").to_string_lossy());
         st.start_paste();
         assert!(st.job.is_some());
         st.start_paste();
-        assert_eq!(
-            st.note,
-            st.lang.s(Key::file_job_wait),
-            "one paste at a time"
-        );
+        assert_eq!(st.note, st.lang.s(Key::file_job_wait), "one paste at a time");
         while st.job.as_ref().is_some_and(|j| j.running()) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -206,13 +174,7 @@ mod tests {
         let prog = Arc::new(Progress::default());
         prog.total.store(200 << 20, Ordering::Relaxed);
         prog.done.store(90 << 20, Ordering::Relaxed);
-        let j = Job {
-            handle: None,
-            prog: prog.clone(),
-            name: "disco.iso".into(),
-            cut: false,
-            dir: "/".into(),
-        };
+        let j = Job { handle: None, prog: prog.clone(), name: "disco.iso".into(), cut: false, dir: "/".into() };
         assert!(j.running());
         assert_eq!(
             j.line(Lang::Es),

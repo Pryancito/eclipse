@@ -541,9 +541,7 @@ recent events (oldest first):\n\
         assert!(s.starts_with("mode syscall enforce\nmode wx report\n"));
         // The behavior domain too: without its line, a saved policy reset
         // ransomware/injection protection to the default at the next boot.
-        assert!(s.contains(
-            "mode av enforce\nmode behavior enforce\nlearning on\nanomaly-detection on\n"
-        ));
+        assert!(s.contains("mode av enforce\nmode behavior enforce\nlearning on\nanomaly-detection on\n"));
         assert!(s.contains("privileged-deny off\nrequire-hash on\nmedia-scan on\nmedia-lock off\n"));
         // A kernel without the media table would reject the whole file.
         let mut old = r.clone();

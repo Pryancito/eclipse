@@ -34,6 +34,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 // ── look ─────────────────────────────────────────────────────────────────────
 
+
 const MARGIN: i32 = 48;
 const PANEL_MAX_W: i32 = 720;
 const HEAD_H: i32 = 48;
@@ -170,13 +171,7 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, s: &Scene) {
         }
     }
     let foot_y = py + ph - FOOT_H + (FOOT_H - GLYPH_H) / 2;
-    cv.hline(
-        px + PAD,
-        py + ph - FOOT_H,
-        pw - 2 * PAD,
-        ink().hairline,
-        1.0,
-    );
+    cv.hline(px + PAD, py + ph - FOOT_H, pw - 2 * PAD, ink().hairline, 1.0);
     cv.text(keys, px + PAD + 4, foot_y, ink().muted);
     let hidden = s.entries.len().saturating_sub(s.top + shown);
     if hidden > 0 || s.top > 0 {

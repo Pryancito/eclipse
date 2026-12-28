@@ -174,10 +174,7 @@ fn the_services_and_openers_pages_draw_their_rows_at_every_size() {
         tablas::muestra(&mut p);
         for id in ["servicios", "aperturas"] {
             p.grupo = group_index(&p.cat, Some(id));
-            assert!(
-                p.pagina_serv().is_some() || p.pagina_aper().is_some(),
-                "{id}"
-            );
+            assert!(p.pagina_serv().is_some() || p.pagina_aper().is_some(), "{id}");
             for (w, h) in [(1600, 900), (1024, 600), (640, 480), (320, 240)] {
                 draw(&mut Canvas::new(w, h), w as i32, h as i32, &p);
             }
@@ -242,12 +239,7 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     assert!(ll.raiz_aqui);
     let (f1, c1) = (ll.firma.clone().unwrap(), ll.cifrado.clone().unwrap());
     let primera = llaves::serie_nueva(0, lunarbar::faro::ahora());
-    assert!(
-        f1.serie >= primera && c1.serie >= primera,
-        "{} {}",
-        f1.serie,
-        c1.serie
-    );
+    assert!(f1.serie >= primera && c1.serie >= primera, "{} {}", f1.serie, c1.serie);
     let n = ll.raiz.huella().qr().len() as i32;
     assert_eq!(n, 33);
     // Two machines proven, one with a key renewed since, for the list.
@@ -260,10 +252,7 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
         serie: 1,
         revocada,
     };
-    let vistos = vec![
-        visto(1, "taller", [192, 168, 1, 2], false),
-        visto(2, "lab", [192, 168, 1, 3], true),
-    ];
+    let vistos = vec![visto(1, "taller", [192, 168, 1, 2], false), visto(2, "lab", [192, 168, 1, 3], true)];
     std::fs::write(&p.ident.rutas.cerca, lunarbar::faro::texto_cerca(&vistos)).unwrap();
     p.ident.refresca();
     assert_eq!(p.ident.cerca.len(), 2);
@@ -286,19 +275,11 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
             );
         }
         // The root's buttons in a row, clear of its state column.
-        assert!(
-            il.botones[0].0 > il.c_estado + 8 * GLYPH_W,
-            "{w}x{h}: {:?}",
-            il.botones[0]
-        );
+        assert!(il.botones[0].0 > il.c_estado + 8 * GLYPH_W, "{w}x{h}: {:?}", il.botones[0]);
         assert_eq!(il.con_algo, w >= 1280, "{w}x{h}");
         assert!(il.botones[0].0 + il.botones[0].2 < il.botones[1].0);
         if h >= 720 {
-            assert!(
-                il.ayudas && il.filas.len() == 2,
-                "{w}x{h}: {}",
-                il.filas.len()
-            );
+            assert!(il.ayudas && il.filas.len() == 2, "{w}x{h}: {}", il.filas.len());
         }
         draw(&mut Canvas::new(w as usize, h as usize), w, h, &p);
     }
@@ -310,10 +291,7 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     assert_eq!(lunarbar::faro::visible(&p.ident.rutas.conf), hay_red);
     assert_eq!(p.ident.visible, hay_red);
     p.alterna_conocida(0);
-    assert_eq!(
-        p.ident.conocidas,
-        vec![(vistos[0].huella, "taller".to_string())]
-    );
+    assert_eq!(p.ident.conocidas, vec![(vistos[0].huella, "taller".to_string())]);
     // "Puede entrar" only for a known machine; forgetting it takes it off.
     p.alterna_entra(0);
     assert_eq!(p.ident.entran, vec![vistos[0].huella]);
@@ -322,15 +300,9 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     p.alterna_entra(0);
     p.alterna_conocida(0);
     assert!(p.ident.conocidas.is_empty());
-    assert!(
-        p.ident.entran.is_empty(),
-        "forgotten as known, it does not come in"
-    );
+    assert!(p.ident.entran.is_empty(), "forgotten as known, it does not come in");
     p.alterna_entra(0);
-    assert!(
-        p.ident.entran.is_empty(),
-        "an unknown machine is not let in"
-    );
+    assert!(p.ident.entran.is_empty(), "an unknown machine is not let in");
     // A revoked machine is not let in, but a mark it has can be taken off.
     p.alterna_conocida(0);
     p.ident.cerca[0].revocada = true;
@@ -380,10 +352,7 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     p.aparta();
     let fuera = raiz(&p);
     assert!(!fuera.raiz_aqui);
-    assert_eq!(
-        (fuera.raiz.clone(), fuera.firma.clone()),
-        (r.raiz.clone(), r.firma.clone())
-    );
+    assert_eq!((fuera.raiz.clone(), fuera.firma.clone()), (r.raiz.clone(), r.firma.clone()));
     draw(&mut Canvas::new(1280, 720), 1280, 720, &p);
     for b in [ident::Pide::Renovar, ident::Pide::Rotar] {
         p.renueva(b);
@@ -393,8 +362,7 @@ fn the_identity_page_fits_its_qr_and_column_in_the_body() {
     assert!(p.ident.copia.is_none() && p.ident.confirma.is_none());
     assert_eq!(raiz(&p), fuera);
     // Nearly run out with the root away: the page says what to do.
-    let tarde =
-        p.ident.hoy.unwrap_or_else(lunarbar::faro::ahora) + llaves::VIDA - llaves::AVISO / 2;
+    let tarde = p.ident.hoy.unwrap_or_else(lunarbar::faro::ahora) + llaves::VIDA - llaves::AVISO / 2;
     p.ident.hoy = Some(tarde);
     draw(&mut Canvas::new(1280, 720), 1280, 720, &p);
     p.ident.hoy = None;

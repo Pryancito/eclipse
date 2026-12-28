@@ -54,11 +54,7 @@ impl History {
                 continue;
             };
             if !e.trim().is_empty() && !e.contains('\n') {
-                uses.push(Use {
-                    exec: e.to_string(),
-                    count,
-                    last,
-                });
+                uses.push(Use { exec: e.to_string(), count, last });
             }
         }
         uses.truncate(MAX);
@@ -87,17 +83,12 @@ impl History {
                 if self.uses.len() >= MAX {
                     // Room is made by the one that ranks lowest.
                     if let Some(i) = (0..self.uses.len()).min_by(|&a, &b| {
-                        self.score_of(&self.uses[a], now)
-                            .total_cmp(&self.score_of(&self.uses[b], now))
+                        self.score_of(&self.uses[a], now).total_cmp(&self.score_of(&self.uses[b], now))
                     }) {
                         self.uses.remove(i);
                     }
                 }
-                self.uses.push(Use {
-                    exec: exec.to_string(),
-                    count: 1,
-                    last: now,
-                });
+                self.uses.push(Use { exec: exec.to_string(), count: 1, last: now });
             }
         }
     }
@@ -108,10 +99,7 @@ impl History {
 
     /// How `exec` ranks at `now`; 0 for a command never launched.
     pub fn score(&self, exec: &str, now: i64) -> f32 {
-        self.uses
-            .iter()
-            .find(|u| u.exec == exec)
-            .map_or(0.0, |u| self.score_of(u, now))
+        self.uses.iter().find(|u| u.exec == exec).map_or(0.0, |u| self.score_of(u, now))
     }
 
     /// Where the history lives.
@@ -162,14 +150,7 @@ mod tests {
         assert_eq!(back, h);
         assert_eq!(back.uses[0].count, 2);
         let junk = History::decode("x\ty\tz\n3\t10\n\n2\t5\tfoot\n");
-        assert_eq!(
-            junk.uses,
-            [Use {
-                exec: "foot".into(),
-                count: 2,
-                last: 5
-            }]
-        );
+        assert_eq!(junk.uses, [Use { exec: "foot".into(), count: 2, last: 5 }]);
     }
 
     #[test]

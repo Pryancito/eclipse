@@ -12,17 +12,12 @@ fn guion() -> PathBuf {
 
 fn hay_python() -> bool {
     let ok = Command::new("python3")
-        .args([
-            "-c",
-            "from cryptography.hazmat.primitives.asymmetric import mldsa, mlkem",
-        ])
+        .args(["-c", "from cryptography.hazmat.primitives.asymmetric import mldsa, mlkem"])
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        eprintln!(
-            "SALTADA: hace falta python3 con cryptography >= 46 (ML-KEM y ML-DSA de OpenSSL)"
-        );
+        eprintln!("SALTADA: hace falta python3 con cryptography >= 46 (ML-KEM y ML-DSA de OpenSSL)");
     }
     ok
 }
@@ -64,11 +59,7 @@ fn the_rust_client_talks_to_the_openssl_server() {
     }
     let p = Prueba::new("par-cliente");
     let (a, b) = (p.a(), Mias::de(&p.dir_b).unwrap().unwrap());
-    let puerto = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let puerto = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let mut py = lanza_py("servidor", puerto, &entrada(&b, None, ""));
     let mut salida = std::io::BufReader::new(py.stdout.take().unwrap());
     let mut linea = String::new();
@@ -78,44 +69,16 @@ fn the_rust_client_talks_to_the_openssl_server() {
 
     let s = TcpStream::connect(("127.0.0.1", puerto)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    let hecho = saluda(
-        &mut &s,
-        &a,
-        &b.huella(),
-        faro::ahora(),
-        &HashMap::new(),
-        &mut Urandom,
-    )
-    .unwrap();
+    let hecho = saluda(&mut &s, &a, &b.huella(), faro::ahora(), &HashMap::new(), &mut Urandom).unwrap();
     assert_eq!(hecho.otra, b.cred);
     let (mut e, mut r) = hecho.canal.parte();
-    e.envia(
-        &mut &s,
-        Tipo::Abre,
-        &Abre {
-            pantalla: false,
-            orden: Some("uname".into()),
-            filas: 24,
-            columnas: 80,
-            term: "dumb".into(),
-        }
-        .bytes(),
-    )
-    .unwrap();
+    e.envia(&mut &s, Tipo::Abre, &Abre { pantalla: false, orden: Some("uname".into()), filas: 24, columnas: 80, term: "dumb".into() }.bytes())
+        .unwrap();
     assert_eq!(r.recibe(&mut &s).unwrap(), (Tipo::Respuesta, vec![0]));
-    assert_eq!(
-        r.recibe(&mut &s).unwrap(),
-        (Tipo::Datos, b"py:uname".to_vec())
-    );
+    assert_eq!(r.recibe(&mut &s).unwrap(), (Tipo::Datos, b"py:uname".to_vec()));
     // The server changed keys here; the next record only opens with the new one.
-    assert_eq!(
-        r.recibe(&mut &s).unwrap(),
-        (Tipo::Error, b"tras la nueva clave".to_vec())
-    );
-    assert_eq!(
-        r.recibe(&mut &s).unwrap(),
-        (Tipo::Fin, 7i32.to_be_bytes().to_vec())
-    );
+    assert_eq!(r.recibe(&mut &s).unwrap(), (Tipo::Error, b"tras la nueva clave".to_vec()));
+    assert_eq!(r.recibe(&mut &s).unwrap(), (Tipo::Fin, 7i32.to_be_bytes().to_vec()));
     linea.clear();
     salida.read_line(&mut linea).unwrap();
     assert!(linea.contains("\"ok\": true"), "{linea}");
@@ -139,11 +102,7 @@ fn the_openssl_client_runs_a_command_on_the_rust_server() {
         let saludos = Mutex::new(Saludos::default());
         atiende(s, &dir_b, &cuenta, &saludos, 1, &rutas);
     });
-    let py = lanza_py(
-        "cliente",
-        puerto,
-        &entrada(&a, Some(&b.huella()), "echo \"desde $((40+2))\"; exit 5"),
-    );
+    let py = lanza_py("cliente", puerto, &entrada(&a, Some(&b.huella()), "echo \"desde $((40+2))\"; exit 5"));
     let out = py.wait_with_output().unwrap();
     servidor.join().unwrap();
     let texto = String::from_utf8_lossy(&out.stdout);

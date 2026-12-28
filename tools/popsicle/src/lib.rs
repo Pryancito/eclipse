@@ -123,8 +123,9 @@ pub fn get_disk_args(disks: &mut Vec<Box<Path>>) -> Result<(), DiskError> {
 pub fn usb_disk_devices_blocking(disks: &mut Vec<Box<Path>>) -> anyhow::Result<()> {
     let by_path = Path::new(BY_PATH_DIR);
     if by_path.is_dir() {
-        let entries =
-            by_path.read_dir().with_context(|| format!("unable to read {}", by_path.display()))?;
+        let entries = by_path
+            .read_dir()
+            .with_context(|| format!("unable to read {}", by_path.display()))?;
         let mut found = Vec::new();
         for entry in entries {
             let entry = match entry {
@@ -164,7 +165,9 @@ pub fn usb_disk_devices_blocking(disks: &mut Vec<Box<Path>>) -> anyhow::Result<(
 /// not USB (an eSATA dock, an optical drive) is not taken for a stick.
 pub fn removable_disks_from_sysfs(disks: &mut Vec<Box<Path>>) -> anyhow::Result<()> {
     let dir = Path::new("/sys/block");
-    let entries = dir.read_dir().with_context(|| format!("unable to read {}", dir.display()))?;
+    let entries = dir
+        .read_dir()
+        .with_context(|| format!("unable to read {}", dir.display()))?;
     let mut found = Vec::new();
     for entry in entries {
         let entry = match entry {
@@ -175,8 +178,9 @@ pub fn removable_disks_from_sysfs(disks: &mut Vec<Box<Path>>) -> anyhow::Result<
             }
         };
         let at = entry.path();
-        let removable =
-            std::fs::read_to_string(at.join("removable")).map(|s| s.trim() == "1").unwrap_or(false);
+        let removable = std::fs::read_to_string(at.join("removable"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
         if !removable {
             continue;
         }

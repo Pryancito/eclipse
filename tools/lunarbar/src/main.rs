@@ -59,22 +59,22 @@
 use lunarbar::look::Look;
 use lunarbar::{apps, draw, fill_guard, hunter, i18n, icons, meter, obmenu, sysinfo};
 
-mod calmenu;
-mod fx;
 mod hunter_menu;
 mod info;
 mod launcher;
-mod powermenu;
 mod taskmenu;
+mod powermenu;
+mod fx;
 mod volmenu;
-use info::*;
+mod calmenu;
 use launcher::Row;
-mod hunter_toast;
+use info::*;
 mod workspaces;
+mod hunter_toast;
 use lunarbar::keys::{
     key_char, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, KEY_BACKSPACE_WL, KEY_DOWN_WL, KEY_ENTER_WL,
-    KEY_ESC_WL, KEY_HOME_WL, KEY_KPENTER_WL, KEY_LEFT_WL, KEY_PGDN_WL, KEY_PGUP_WL, KEY_RIGHT_WL,
-    KEY_TAB_WL, KEY_UP_WL, WHEEL_NOTCH,
+    KEY_ESC_WL, KEY_HOME_WL, KEY_KPENTER_WL, KEY_LEFT_WL, KEY_PGDN_WL, KEY_PGUP_WL, KEY_RIGHT_WL, KEY_TAB_WL,
+    KEY_UP_WL, WHEEL_NOTCH,
 };
 
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -162,7 +162,7 @@ const PAL_ECLIPSE: Pal = Pal {
     pill_hover: (0x1a, 0x2f, 0x4e), // pill under the pointer
     btn_active: (0x1f, 0x3a, 0x63), // active taskbar button
     white: (0xff, 0xff, 0xff),      // active button text
-    on_accent: (0xff, 0xff, 0xff),  // unchanged: see the contrast note in look_wiring
+    on_accent: (0xff, 0xff, 0xff), // unchanged: see the contrast note in look_wiring
     menu_panel: (0x0b, 0x12, 0x20), // launcher menu panel, deep navy
     menu_hover: (0x1f, 0x3a, 0x63), // hovered menu row
 };
@@ -215,10 +215,10 @@ const PAL_WIN11: Pal = Pal {
 /// is outlined rather than filled flat, which is what the cut corners are for.
 const TECNO_GOLD: Rgb = (0xf2, 0xc1, 0x4e); // focus brackets: lunarbg's crescent
 const PAL_TECNO: Pal = Pal {
-    bar_bg: (0x06, 0x0b, 0x14), // bar ground, nearly black
-    rule: (0x1d, 0x35, 0x50),   // plate borders and separators, steel cyan
-    text: (0xe6, 0xf1, 0xff),   // primary text
-    muted: (0xc9, 0xd8, 0xea),  // module values
+    bar_bg: (0x06, 0x0b, 0x14),     // bar ground, nearly black
+    rule: (0x1d, 0x35, 0x50),       // plate borders and separators, steel cyan
+    text: (0xe6, 0xf1, 0xff),       // primary text
+    muted: (0xc9, 0xd8, 0xea),      // module values
     // Also paints ENABLED text -- search hints, clipboard metadata -- and
     // not only decoration, so it clears 4.5:1 on both the bar ground and a
     // plate (6.8:1 and 6.3:1). The first draft was #8aa4c2, at 3.4:1.
@@ -265,9 +265,7 @@ fn pal_of(look: Look) -> &'static Pal {
         Look::Eclipse => &PAL_ECLIPSE,
         Look::Tecno => {
             static T: std::sync::OnceLock<Pal> = std::sync::OnceLock::new();
-            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| {
-                p.accent = lunarbar::acento::tinta(p.accent)
-            })
+            lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
     }
 }
@@ -439,6 +437,7 @@ struct OutputInfo {
     mode_h: u32,
 }
 
+
 /// state values from wlr-foreign-toplevel-management-unstable-v1
 /// (the `state` array carries u32 enum values).
 // zwlr_foreign_toplevel_handle_v1 `state` values, all in one place.
@@ -591,29 +590,16 @@ enum PopupKind {
         scroll: usize,
     },
     /// The month calendar, opened from the clock (bottom) or date (top) pill.
-    Calendar {
-        year: i32,
-        month: u32,
-        hover: Option<u32>,
-    },
+    Calendar { year: i32, month: u32, hover: Option<u32> },
     /// Power / Session menu popup: the lit row, and the row waiting for
     /// its confirming second press ([`powermenu`]).
     PowerMenu { sel: usize, armed: Option<Action> },
     /// Right-click context menu for one window, keyed by its foreign-toplevel
     /// protocol id (never a list index — the window can close while the menu
     /// is open, and an index would then act on whoever took its slot).
-    TaskMenu {
-        tid: u32,
-        title: String,
-        win: taskmenu::Win,
-        sel: usize,
-    },
+    TaskMenu { tid: u32, title: String, win: taskmenu::Win, sel: usize },
     /// Volume control popup slider.
-    Volume {
-        level: u32,
-        muted: bool,
-        devices: Vec<volmenu::Output>,
-    },
+    Volume { level: u32, muted: bool, devices: Vec<volmenu::Output> },
     /// hunter's menu: modes, alerts and actions.
     Hunter(hunter_menu::Menu),
 }
@@ -871,7 +857,7 @@ struct State {
     // pointer tracking for clicks
     ptr_x: f64,
     ptr_y: f64,
-    ptr_serial: u32, // serial of the last pointer Enter (for set_shape)
+    ptr_serial: u32,       // serial of the last pointer Enter (for set_shape)
     /// Serial of the last pointer Button press. An xdg_popup grab is only
     /// granted against a serial the compositor can tie to a real click, so the
     /// Enter serial above will not do.
@@ -880,9 +866,9 @@ struct State {
     /// recreates the surface on the very next iteration of the event loop and
     /// spins there forever; see [`fill_guard::RefusedOutputs`].
     refused: fill_guard::RefusedOutputs,
-    ptr_bar: Option<u32>, // layer id the pointer is over
-    ptr_on_popup: bool,   // pointer is over the popup overlay
-    scroll_acc: f64,      // accumulated wheel distance until one notch
+    ptr_bar: Option<u32>,  // layer id the pointer is over
+    ptr_on_popup: bool,    // pointer is over the popup overlay
+    scroll_acc: f64,       // accumulated wheel distance until one notch
     /// Last status read from /proc/hunter, and the critical count the user
     /// has seen by opening its menu.
     hunter: Option<hunter::Status>,
@@ -924,7 +910,7 @@ impl State {
             cpu_hist: self.hist.0.clone(),
             mem_hist: self.hist.1.clone(),
             net_hist: self.hist.2.clone(),
-            title: String::new(),   // filled per render, from the toplevels
+            title: String::new(), // filled per render, from the toplevels
             workspaces: Vec::new(), // likewise, from ext-workspace
         };
         if self.tick.is_multiple_of(hunter_menu::REFRESH_TICKS) {
@@ -945,7 +931,13 @@ impl State {
             // An output whose bar the compositor closed is skipped: creating
             // it again here is what turned one `Closed` into a live loop.
             .filter(|o| !claimed.contains(&o.global_name) && !self.refused.contains(o.global_name))
-            .map(|o| (o.global_name, o.output.clone(), o.scale.clamp(1, 8) as u32))
+            .map(|o| {
+                (
+                    o.global_name,
+                    o.output.clone(),
+                    o.scale.clamp(1, 8) as u32,
+                )
+            })
             .collect();
         for (global_name, output, scale) in pending {
             // KDE has ONE panel, along the bottom: its system tray carries
@@ -1229,10 +1221,7 @@ impl State {
         m.workspaces = self.ws.chips();
         match self.bars[idx].role {
             Role::Info => {
-                let (w, h) = (
-                    self.bars[idx].width as usize,
-                    self.bars[idx].height as usize,
-                );
+                let (w, h) = (self.bars[idx].width as usize, self.bars[idx].height as usize);
                 let scale = self.bars[idx].scale.max(1);
                 let frame_size = w * scale as usize * h * scale as usize * 4;
                 let hover = self.bars[idx].hover;
@@ -1245,8 +1234,7 @@ impl State {
                     bar.busy[i] = false;
                     return;
                 };
-                let ((launcher_hit, clock_hit, power_hit), ws_hits) =
-                    draw_info(&mut cv, w, h, &m, hover);
+                let ((launcher_hit, clock_hit, power_hit), ws_hits) = draw_info(&mut cv, w, h, &m, hover);
                 let bar = &mut self.bars[idx];
                 let data: &mut [u8] = unsafe {
                     std::slice::from_raw_parts_mut(bar.map.add(i * frame_size), frame_size)
@@ -1277,10 +1265,7 @@ impl State {
                         }
                     })
                     .collect();
-                let (w, h) = (
-                    self.bars[idx].width as usize,
-                    self.bars[idx].height as usize,
-                );
+                let (w, h) = (self.bars[idx].width as usize, self.bars[idx].height as usize);
                 let scale = self.bars[idx].scale.max(1);
                 let frame_size = w * scale as usize * h * scale as usize * 4;
                 let hover = self.bars[idx].hover;
@@ -1293,16 +1278,8 @@ impl State {
                     bar.busy[i] = false;
                     return;
                 };
-                let (
-                    launcher_hit,
-                    hits,
-                    clock_hit,
-                    vol_hit,
-                    power_hit,
-                    kbd_hit,
-                    hunter_hit,
-                    notes_hit,
-                ) = draw_task(&mut cv, w, h, &items, &m, hover, &mut self.icons);
+                let (launcher_hit, hits, clock_hit, vol_hit, power_hit, kbd_hit, hunter_hit, notes_hit) =
+                    draw_task(&mut cv, w, h, &items, &m, hover, &mut self.icons);
                 let bar = &mut self.bars[idx];
                 let data: &mut [u8] = unsafe {
                     std::slice::from_raw_parts_mut(bar.map.add(i * frame_size), frame_size)
@@ -1379,7 +1356,11 @@ impl State {
     fn request_power(&self, reboot: bool) {
         unsafe {
             let go = || {
-                let sig = if reboot { libc::SIGINT } else { libc::SIGTERM };
+                let sig = if reboot {
+                    libc::SIGINT
+                } else {
+                    libc::SIGTERM
+                };
                 libc::kill(1, sig);
                 let cmd = if reboot {
                     libc::RB_AUTOBOOT
@@ -1506,15 +1487,7 @@ impl State {
         let Some((year, month, _)) = sysinfo::today() else {
             return;
         };
-        self.open_popup(
-            qh,
-            PopupKind::Calendar {
-                year,
-                month,
-                hover: None,
-            },
-            at_top,
-        );
+        self.open_popup(qh, PopupKind::Calendar { year, month, hover: None }, at_top);
     }
 
     /// Power button click: toggle the session power menu.
@@ -1523,27 +1496,16 @@ impl State {
             self.close_popup();
             return;
         }
-        self.open_popup(
-            qh,
-            PopupKind::PowerMenu {
-                sel: 0,
-                armed: None,
-            },
-            at_top,
-        );
+        self.open_popup(qh, PopupKind::PowerMenu { sel: 0, armed: None }, at_top);
     }
 
     /// Right click on window button: toggle task context menu.
     fn toggle_task_menu(&mut self, qh: &QueueHandle<State>, tid: u32, at_top: bool) {
-        if matches!(&self.popup, Some(p) if matches!(p.kind, PopupKind::TaskMenu { tid: open_tid, .. } if open_tid == tid))
-        {
+        if matches!(&self.popup, Some(p) if matches!(p.kind, PopupKind::TaskMenu { tid: open_tid, .. } if open_tid == tid)) {
             self.close_popup();
             return;
         }
-        let t = self
-            .toplevels
-            .iter()
-            .find(|t| t.handle.id().protocol_id() == tid);
+        let t = self.toplevels.iter().find(|t| t.handle.id().protocol_id() == tid);
         let title = t.map(|t| t.title.clone()).unwrap_or_default();
         let win = t.map_or_else(taskmenu::Win::default, |t| taskmenu::Win {
             activated: t.activated,
@@ -1551,16 +1513,7 @@ impl State {
             maximized: t.maximized,
             fullscreen: t.fullscreen,
         });
-        self.open_popup(
-            qh,
-            PopupKind::TaskMenu {
-                tid,
-                title,
-                win,
-                sel: 0,
-            },
-            at_top,
-        );
+        self.open_popup(qh, PopupKind::TaskMenu { tid, title, win, sel: 0 }, at_top);
     }
 
     /// Volume module click: toggle volume slider popup.
@@ -1572,15 +1525,7 @@ impl State {
         let level = self.vol.unwrap_or(0);
         self.vol_muted = volmenu::muted();
         let (muted, devices) = (self.vol_muted, volmenu::devices());
-        self.open_popup(
-            qh,
-            PopupKind::Volume {
-                level,
-                muted,
-                devices,
-            },
-            at_top,
-        );
+        self.open_popup(qh, PopupKind::Volume { level, muted, devices }, at_top);
     }
 
     /// The bar-surface rect of the button that opens `kind`, used as the
@@ -1783,9 +1728,7 @@ impl State {
             // Geometry and input both describe the panel, and `reposition`
             // moves them: a stale input region would leave a band of the menu
             // dead to the pointer, or take clicks meant for what is behind.
-            popup
-                .xdg
-                .set_window_geometry(POPUP_SHADOW, POPUP_SHADOW, pw as i32, ph as i32);
+            popup.xdg.set_window_geometry(POPUP_SHADOW, POPUP_SHADOW, pw as i32, ph as i32);
             if let Some(comp) = comp.as_ref() {
                 let region = comp.create_region(qh, ());
                 region.add(POPUP_SHADOW, POPUP_SHADOW, pw as i32, ph as i32);
@@ -1827,10 +1770,7 @@ impl State {
         // faster than the display refreshes, so without this a mouse sweep
         // down the app menu builds frames nobody sees.
         if popup.frame_pending
-            && popup
-                .frame_at
-                .map(|t| t.elapsed() < FRAME_FALLBACK)
-                .unwrap_or(false)
+            && popup.frame_at.map(|t| t.elapsed() < FRAME_FALLBACK).unwrap_or(false)
         {
             popup.dirty = true;
             return;
@@ -1960,14 +1900,9 @@ impl State {
         match self.popup_hit(x, y) {
             Some(Action::Row(_, row)) => {
                 let cmd = match self.popup.as_mut().map(|p| &mut p.kind) {
-                    Some(PopupKind::Apps {
-                        all,
-                        cat,
-                        visible,
-                        sel,
-                        scroll,
-                        ..
-                    }) => launcher::activate(all, cat, visible, sel, scroll, row),
+                    Some(PopupKind::Apps { all, cat, visible, sel, scroll, .. }) => {
+                        launcher::activate(all, cat, visible, sel, scroll, row)
+                    }
                     _ => return,
                 };
                 match cmd {
@@ -1983,12 +1918,9 @@ impl State {
             Some(Action::NextMonth) => self.cal_shift(qh, 1),
             Some(Action::CalToday) => self.cal_today(qh),
             Some(Action::CalDay(_)) => {}
-            Some(
-                a @ (Action::PowerLock
-                | Action::PowerLogout
-                | Action::PowerReboot
-                | Action::PowerShutdown),
-            ) => self.power_act(qh, a),
+            Some(a @ (Action::PowerLock | Action::PowerLogout | Action::PowerReboot | Action::PowerShutdown)) => {
+                self.power_act(qh, a)
+            }
             Some(
                 a @ (Action::TaskFocus(_)
                 | Action::TaskMinimize(_)
@@ -1996,22 +1928,16 @@ impl State {
                 | Action::TaskFullscreen(_)
                 | Action::TaskClose(_)),
             ) => self.task_act(a),
-            Some(
-                a @ (Action::VolumeGauge
-                | Action::VolumeStep(_)
-                | Action::VolumePreset(_)
-                | Action::VolumeMute
-                | Action::VolumeOutput(_)),
-            ) => self.volume_act(qh, a, x),
-            Some(
-                a @ (Action::HunterMode(..)
-                | Action::HunterLearning(_)
-                | Action::HunterScan
-                | Action::HunterUpdate
-                | Action::HunterLog
-                | Action::HunterLockdown
-                | Action::HunterOpen),
-            ) => self.hunter_click(qh, a),
+            Some(a @ (Action::VolumeGauge | Action::VolumeStep(_) | Action::VolumePreset(_) | Action::VolumeMute | Action::VolumeOutput(_))) => {
+                self.volume_act(qh, a, x)
+            }
+            Some(a @ (Action::HunterMode(..)
+            | Action::HunterLearning(_)
+            | Action::HunterScan
+            | Action::HunterUpdate
+            | Action::HunterLog
+            | Action::HunterLockdown
+            | Action::HunterOpen)) => self.hunter_click(qh, a),
             None => {
                 let (px, py, pw, ph) = panel;
                 if !(x >= px && x < px + pw && y >= py && y < py + ph) {
@@ -2059,11 +1985,7 @@ impl State {
             self.render_popup(qh);
         }
         let click = hit.is_some_and(|a| !matches!(a, Action::CalDay(_)));
-        self.set_cursor(if click {
-            Shape::Pointer
-        } else {
-            Shape::Default
-        });
+        self.set_cursor(if click { Shape::Pointer } else { Shape::Default });
     }
 
     /// Move the calendar by `dir` months (wrapping the year).
@@ -2087,9 +2009,7 @@ impl State {
             return;
         };
         match &mut popup.kind {
-            PopupKind::Apps {
-                visible, scroll, ..
-            } => {
+            PopupKind::Apps { visible, scroll, .. } => {
                 let rows_fit = panel_rows_fit(popup.panel_h as i32);
                 let max_scroll = visible.len().saturating_sub(rows_fit);
                 let new = (*scroll as i32 + dir).clamp(0, max_scroll as i32) as usize;
@@ -2141,21 +2061,13 @@ impl State {
                             act = Do::Render;
                         }
                         KEY_ESC_WL | KEY_LEFT_WL | KEY_BACKSPACE_WL
-                            if filter.is_empty()
-                                && launcher::back(all, cat, visible, sel, scroll) =>
+                            if filter.is_empty() && launcher::back(all, cat, visible, sel, scroll) =>
                         {
                             act = Do::Render
                         }
                         KEY_ESC_WL => act = Do::Close,
                         KEY_ENTER_WL | KEY_KPENTER_WL | KEY_RIGHT_WL if row.is_some() => {
-                            act = match launcher::activate(
-                                all,
-                                cat,
-                                visible,
-                                sel,
-                                scroll,
-                                row.unwrap(),
-                            ) {
+                            act = match launcher::activate(all, cat, visible, sel, scroll, row.unwrap()) {
                                 Some(cmd) if key != KEY_RIGHT_WL => Do::Launch(cmd),
                                 Some(_) => Do::Nothing,
                                 None => Do::Render,
@@ -2203,16 +2115,8 @@ impl State {
                 }
                 PopupKind::Volume { level, .. } => match key {
                     KEY_ESC_WL => act = Do::Close,
-                    KEY_LEFT_WL | KEY_DOWN_WL => {
-                        act = Do::Vol(Action::VolumePreset(
-                            volmenu::step(*level, -volmenu::STEP) as u8
-                        ))
-                    }
-                    KEY_RIGHT_WL | KEY_UP_WL => {
-                        act = Do::Vol(Action::VolumePreset(
-                            volmenu::step(*level, volmenu::STEP) as u8
-                        ))
-                    }
+                    KEY_LEFT_WL | KEY_DOWN_WL => act = Do::Vol(Action::VolumePreset(volmenu::step(*level, -volmenu::STEP) as u8)),
+                    KEY_RIGHT_WL | KEY_UP_WL => act = Do::Vol(Action::VolumePreset(volmenu::step(*level, volmenu::STEP) as u8)),
                     k if key_char(k) == Some('m') => act = Do::Vol(Action::VolumeMute),
                     _ => {}
                 },
@@ -2229,9 +2133,7 @@ impl State {
                             *sel = (*sel + 1).min(n - 1);
                             *armed = None;
                         }
-                        KEY_ENTER_WL | KEY_KPENTER_WL => {
-                            act = Do::Power(powermenu::ROWS[(*sel).min(n - 1)])
-                        }
+                        KEY_ENTER_WL | KEY_KPENTER_WL => act = Do::Power(powermenu::ROWS[(*sel).min(n - 1)]),
                         _ => {}
                     }
                     if matches!(act, Do::Nothing) {
@@ -2244,9 +2146,7 @@ impl State {
                         KEY_ESC_WL => act = Do::Close,
                         KEY_UP_WL => *sel = sel.saturating_sub(1),
                         KEY_DOWN_WL | KEY_TAB_WL => *sel = (*sel + 1).min(items.len() - 1),
-                        KEY_ENTER_WL | KEY_KPENTER_WL => {
-                            act = Do::Task(items[(*sel).min(items.len() - 1)].act)
-                        }
+                        KEY_ENTER_WL | KEY_KPENTER_WL => act = Do::Task(items[(*sel).min(items.len() - 1)].act),
                         _ => {}
                     }
                     if matches!(act, Do::Nothing) {
@@ -2467,8 +2367,7 @@ impl State {
         };
         let w = w.max(1);
         let h = h.max(1);
-        if matches!(self.tooltip.as_ref(), Some(tip) if tip.width == w && tip.height == h && !tip.map.is_null())
-        {
+        if matches!(self.tooltip.as_ref(), Some(tip) if tip.width == w && tip.height == h && !tip.map.is_null()) {
             self.render_tip();
             return;
         }
@@ -2720,18 +2619,9 @@ fn draw_task(
         let pw_w = pw_size + 16;
         if rx - pw_w >= left_min {
             rx -= pw_w;
-            let pill = if hover == Hover::Power {
-                pal().pill_hover
-            } else {
-                pal().pill
-            };
+            let pill = if hover == Hover::Power { pal().pill_hover } else { pal().pill };
             plate(cv, rx, btn_y, pw_w, btn_h, 6, pill);
-            cv.power_icon(
-                rx + (pw_w - pw_size) / 2,
-                btn_y + (btn_h - pw_size) / 2,
-                pw_size,
-                if tecno() { pal().warn } else { pal().white },
-            );
+            cv.power_icon(rx + (pw_w - pw_size) / 2, btn_y + (btn_h - pw_size) / 2, pw_size, if tecno() { pal().warn } else { pal().white });
             power_hit = (rx, rx + pw_w);
             rx -= 10;
         }
@@ -2751,11 +2641,7 @@ fn draw_task(
         };
         if rx - pw >= left_min {
             rx -= pw;
-            let pill = if hover == Hover::Clock {
-                pal().pill_hover
-            } else {
-                pal().pill
-            };
+            let pill = if hover == Hover::Clock { pal().pill_hover } else { pal().pill };
             if !big || hover == Hover::Clock {
                 plate(cv, rx, btn_y, pw, btn_h, 6, pill);
             }
@@ -2775,19 +2661,11 @@ fn draw_task(
         }
 
         // Keyboard layout pill — click cycles es/us.
-        let kbd = if m.kbd.is_empty() {
-            "ES"
-        } else {
-            m.kbd.as_str()
-        };
+        let kbd = if m.kbd.is_empty() { "ES" } else { m.kbd.as_str() };
         let kw = Canvas::text_width(kbd) + 16;
         if rx - kw >= left_min {
             rx -= kw;
-            let pill = if hover == Hover::Kbd {
-                pal().pill_hover
-            } else {
-                pal().pill
-            };
+            let pill = if hover == Hover::Kbd { pal().pill_hover } else { pal().pill };
             plate(cv, rx, btn_y, kw, btn_h, 6, pill);
             cv.text_bold(kbd, rx + 8, ty, pal().text);
             kbd_hit = (rx, rx + kw);
@@ -2798,31 +2676,15 @@ fn draw_task(
             let hovered = hover == Hover::Hunter;
             hunter_hit = hunter_menu::draw_badge(cv, &mut rx, left_min, btn_y, btn_h, hovered, s);
         }
-        notes_hit = hunter_toast::draw_notes_badge(
-            cv,
-            &mut rx,
-            left_min,
-            btn_y,
-            btn_h,
-            hover == Hover::Notes,
-            m.notes,
-        );
+        notes_hit = hunter_toast::draw_notes_badge(cv, &mut rx, left_min, btn_y, btn_h, hover == Hover::Notes, m.notes);
 
         // Volume module
         if let Some(v) = m.vol {
-            let vol_str = cap(&if m.vol_muted {
-                "vol off".to_string()
-            } else {
-                format!("vol {v}%")
-            });
+            let vol_str = cap(&if m.vol_muted { "vol off".to_string() } else { format!("vol {v}%") });
             let vw = Canvas::text_width(&vol_str) + 10;
             if rx - vw >= left_min {
                 rx -= vw;
-                let col = if hover == Hover::Volume {
-                    pal().white
-                } else {
-                    pal().muted
-                };
+                let col = if hover == Hover::Volume { pal().white } else { pal().muted };
                 cv.text(&vol_str, rx, ty, col);
                 vol_hit = (rx, rx + vw);
                 rx -= 10;
@@ -2834,11 +2696,7 @@ fn draw_task(
         let mw = Canvas::text_width(&mem_s) + 10 + hist_w(&m.mem_hist);
         if !tecno() && rx - mw >= left_min {
             rx -= mw;
-            let col = if m.mem.unwrap_or(0) >= 90 {
-                pal().warn
-            } else {
-                pal().muted
-            };
+            let col = if m.mem.unwrap_or(0) >= 90 { pal().warn } else { pal().muted };
             let hw = hist(cv, rx, h as i32, &m.mem_hist, false);
             cv.text(&mem_s, rx + hw, ty, col);
             rx -= 10;
@@ -2848,11 +2706,7 @@ fn draw_task(
         let cw = Canvas::text_width(&cpu_s) + 10 + hist_w(&m.cpu_hist);
         if !tecno() && rx - cw >= left_min {
             rx -= cw;
-            let col = if m.cpu.unwrap_or(0) >= 90 {
-                pal().warn
-            } else {
-                pal().muted
-            };
+            let col = if m.cpu.unwrap_or(0) >= 90 { pal().warn } else { pal().muted };
             let hw = hist(cv, rx, h as i32, &m.cpu_hist, false);
             cv.text(&cpu_s, rx + hw, ty, col);
             rx -= 10;
@@ -2896,16 +2750,8 @@ fn draw_task(
     };
     let launcher_hit = (lx, lx + launcher_w);
     if tecno() || hover == Hover::Launcher {
-        let c = if hover == Hover::Launcher {
-            pal().menu_hover
-        } else {
-            pal().pill
-        };
-        if tecno() {
-            plate(cv, lx + 2, btn_y, launcher_w - 4, btn_h, 6, c)
-        } else {
-            plate_a(cv, lx + 2, btn_y, launcher_w - 4, btn_h, 6, c, 0.45)
-        }
+        let c = if hover == Hover::Launcher { pal().menu_hover } else { pal().pill };
+        if tecno() { plate(cv, lx + 2, btn_y, launcher_w - 4, btn_h, 6, c) } else { plate_a(cv, lx + 2, btn_y, launcher_w - 4, btn_h, 6, c, 0.45) }
     }
     cv.disc_half(lx + 10, ly, d, pal().accent);
 
@@ -2949,11 +2795,7 @@ fn draw_task(
         let ix = if icon_only { x + (bw - is) / 2 } else { x + 8 };
         let iy = btn_y + (btn_h - is) / 2;
         if tecno() {
-            let (edge, core) = if it.active {
-                (pal().accent, pal().accent)
-            } else {
-                (pal().dim, pal().pill)
-            };
+            let (edge, core) = if it.active { (pal().accent, pal().accent) } else { (pal().dim, pal().pill) };
             let sx = if icon_only { x + (bw - sq) / 2 } else { x + 8 };
             cv.task_square(sx, btn_y + (btn_h - sq) / 2, sq, edge, core);
         } else {
@@ -2996,16 +2838,7 @@ fn draw_task(
         x += bw + 4;
     }
 
-    (
-        launcher_hit,
-        hits,
-        clock_hit,
-        vol_hit,
-        power_hit,
-        kbd_hit,
-        hunter_hit,
-        notes_hit,
-    )
+    (launcher_hit, hits, clock_hit, vol_hit, power_hit, kbd_hit, hunter_hit, notes_hit)
 }
 
 /// The rule that closes a bar against the desktop: `y_edge` is the row that
@@ -3020,17 +2853,12 @@ fn bar_edge(cv: &mut Canvas, w: i32, y_edge: i32, y_in: i32, lead_left: bool) {
     cv.hline(0, y_in, w, pal().rule, if tecno() { 0.55 } else { 1.0 });
     if tecno() {
         let run = (w / 10).clamp(40, 160);
-        cv.hline(
-            if lead_left { 0 } else { w - run },
-            y_edge,
-            run,
-            pal().accent,
-            1.0,
-        );
+        cv.hline(if lead_left { 0 } else { w - run }, y_edge, run, pal().accent, 1.0);
     }
 }
 
 // ── Top bar: system info ─────────────────────────────────────────────────────
+
 
 // ── Launcher menu drawing ────────────────────────────────────────────────────
 
@@ -3078,22 +2906,10 @@ fn make_positioner(
     // direction each one has room to grow in.
     let left = matches!(kind, PopupKind::Apps { .. } | PopupKind::TaskMenu { .. });
     let (a, g) = match (at_top, left) {
-        (false, true) => (
-            xdg_positioner::Anchor::TopLeft,
-            xdg_positioner::Gravity::TopRight,
-        ),
-        (false, false) => (
-            xdg_positioner::Anchor::TopRight,
-            xdg_positioner::Gravity::TopLeft,
-        ),
-        (true, true) => (
-            xdg_positioner::Anchor::BottomLeft,
-            xdg_positioner::Gravity::BottomRight,
-        ),
-        (true, false) => (
-            xdg_positioner::Anchor::BottomRight,
-            xdg_positioner::Gravity::BottomLeft,
-        ),
+        (false, true) => (xdg_positioner::Anchor::TopLeft, xdg_positioner::Gravity::TopRight),
+        (false, false) => (xdg_positioner::Anchor::TopRight, xdg_positioner::Gravity::TopLeft),
+        (true, true) => (xdg_positioner::Anchor::BottomLeft, xdg_positioner::Gravity::BottomRight),
+        (true, false) => (xdg_positioner::Anchor::BottomRight, xdg_positioner::Gravity::BottomLeft),
     };
     pos.set_anchor(a);
     pos.set_gravity(g);
@@ -3201,27 +3017,14 @@ fn draw_popup(
             if *scroll > max_scroll {
                 *scroll = max_scroll;
             }
-            draw_apps(
-                cv, px, py, pw, ph, all, visible, *cat, filter, *sel, *scroll, icons,
-            )
+            draw_apps(cv, px, py, pw, ph, all, visible, *cat, filter, *sel, *scroll, icons)
         }
-        PopupKind::Calendar { year, month, hover } => {
-            calmenu::draw(cv, px, py, pw, ph, *year, *month, *hover)
-        }
+        PopupKind::Calendar { year, month, hover } => calmenu::draw(cv, px, py, pw, ph, *year, *month, *hover),
         PopupKind::PowerMenu { sel, armed } => {
             powermenu::draw(cv, px, py, pw, *sel, *armed, sysinfo::uptime().as_deref())
         }
-        PopupKind::TaskMenu {
-            tid,
-            title,
-            win,
-            sel,
-        } => taskmenu::draw(cv, px, py, pw, *tid, title, *win, *sel),
-        PopupKind::Volume {
-            level,
-            muted,
-            devices,
-        } => volmenu::draw(cv, px, py, pw, *level, *muted, devices),
+        PopupKind::TaskMenu { tid, title, win, sel } => taskmenu::draw(cv, px, py, pw, *tid, title, *win, *sel),
+        PopupKind::Volume { level, muted, devices } => volmenu::draw(cv, px, py, pw, *level, *muted, devices),
         PopupKind::Hunter(m) => hunter_menu::draw(cv, px, py, pw, ph, m),
     }
 }
@@ -3305,27 +3108,12 @@ fn draw_apps(
             let y = list_top + (row - scroll) as i32 * APPS_ROW_H;
             let selected = row == sel;
             if selected {
-                plate_a(
-                    cv,
-                    px + 5,
-                    y + 1,
-                    pw - 10,
-                    APPS_ROW_H - 2,
-                    6,
-                    pal().menu_hover,
-                    1.0,
-                );
+                plate_a(cv, px + 5, y + 1, pw - 10, APPS_ROW_H - 2, 6, pal().menu_hover, 1.0);
                 if tecno() {
                     cv.fill_rect_a(px + 5, y + 1, 2, APPS_ROW_H - 2, pal().accent, 1.0);
                 }
             }
-            hits.push((
-                px + 5,
-                y + 1,
-                px + pw - 5,
-                y + APPS_ROW_H - 1,
-                Action::Row(row, r),
-            ));
+            hits.push((px + 5, y + 1, px + pw - 5, y + APPS_ROW_H - 1, Action::Row(row, r)));
             let Row::App(ai) = r else {
                 launcher::draw_row(cv, px, y, pw, is, r, selected, all, icons);
                 continue;
@@ -3335,20 +3123,20 @@ fn draw_apps(
             if tecno() {
                 launcher::app_marker(cv, px + 12, iy, is, e, icons);
             } else {
-                // Icon slot: the entry's Icon=, else its name against the theme
-                // index, else the letter badge.
-                let pm = e
-                    .icon
-                    .as_deref()
-                    .and_then(|n| icons.get(n, is as u32))
-                    .or_else(|| icons.get(&e.name, is as u32));
-                match pm {
-                    Some(pm) => cv.pixmap(px + 12, iy, &pm),
-                    None => {
-                        let ch = e.name.chars().next().unwrap_or('?');
-                        cv.badge(px + 12, iy, is, ch, pal().pill, pal().accent);
-                    }
+            // Icon slot: the entry's Icon=, else its name against the theme
+            // index, else the letter badge.
+            let pm = e
+                .icon
+                .as_deref()
+                .and_then(|n| icons.get(n, is as u32))
+                .or_else(|| icons.get(&e.name, is as u32));
+            match pm {
+                Some(pm) => cv.pixmap(px + 12, iy, &pm),
+                None => {
+                    let ch = e.name.chars().next().unwrap_or('?');
+                    cv.badge(px + 12, iy, is, ch, pal().pill, pal().accent);
                 }
+            }
             }
             let col = if selected { pal().text } else { pal().muted };
             // Truncate long names to the panel width (font is ISO-8859-1, so a
@@ -3356,11 +3144,7 @@ fn draw_apps(
             let tx = px + 12 + is + 10;
             let max_chars = ((px + pw - 14 - 10 - tx) / GLYPH_W) as usize;
             let label: String = if e.name.chars().count() > max_chars {
-                e.name
-                    .chars()
-                    .take(max_chars.saturating_sub(1))
-                    .chain(['.'])
-                    .collect()
+                e.name.chars().take(max_chars.saturating_sub(1)).chain(['.']).collect()
             } else {
                 e.name.clone()
             };
@@ -3405,16 +3189,7 @@ fn draw_calendar(
 /// full title.
 fn draw_tooltip(cv: &mut Canvas, w: usize, h: usize, text: &str) {
     plate_a(cv, 0, 0, w as i32, h as i32, 6, pal().rule, 0.85);
-    plate_a(
-        cv,
-        1,
-        1,
-        w as i32 - 2,
-        h as i32 - 2,
-        5,
-        pal().menu_panel,
-        1.0,
-    );
+    plate_a(cv, 1, 1, w as i32 - 2, h as i32 - 2, 5, pal().menu_panel, 1.0);
     cv.text(text, 8, (h as i32 - GLYPH_H) / 2, pal().text);
 }
 
@@ -3485,9 +3260,7 @@ fn short_label(title: &str, app_id: &str) -> (String, bool) {
 /// cousin, drop what is invisible, and collapse the rest into a single '?'.
 /// `app · title` of the activated window, for the tecno top bar.
 fn active_title(tl: &[Toplevel]) -> String {
-    tl.iter()
-        .find(|t| t.activated)
-        .map_or_else(String::new, |t| title_of(&t.app_id, &t.title))
+    tl.iter().find(|t| t.activated).map_or_else(String::new, |t| title_of(&t.app_id, &t.title))
 }
 
 fn title_of(app_id: &str, title: &str) -> String {
@@ -3503,14 +3276,14 @@ fn sanitize_title(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     for ch in src.chars() {
         match ch {
-            '\u{2010}'..='\u{2015}' => out.push('-'),  // hyphens/dashes
-            '\u{2018}' | '\u{2019}' => out.push('\''), // curly single quotes
-            '\u{201c}' | '\u{201d}' => out.push('"'),  // curly double quotes
-            '\u{2026}' => out.push_str("..."),         // ellipsis
+            '\u{2010}'..='\u{2015}' => out.push('-'),        // hyphens/dashes
+            '\u{2018}' | '\u{2019}' => out.push('\''),       // curly single quotes
+            '\u{201c}' | '\u{201d}' => out.push('"'),        // curly double quotes
+            '\u{2026}' => out.push_str("..."),               // ellipsis
             // Invisible: zero-width chars, variation selectors, combining marks.
             '\u{200b}'..='\u{200f}' | '\u{fe00}'..='\u{fe0f}' | '\u{0300}'..='\u{036f}' => {}
-            c if c.is_control() => out.push(' '), // incl. \n, \t
-            c if (c as u32) < 0x100 => out.push(c), // Latin-1: has a glyph
+            c if c.is_control() => out.push(' '),            // incl. \n, \t
+            c if (c as u32) < 0x100 => out.push(c),          // Latin-1: has a glyph
             _ => {
                 // Everything else has no glyph; collapse runs (a CJK title
                 // becomes one '?', not one per codepoint).
@@ -3556,9 +3329,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     "xdg_wm_base" => {
                         state.xdg_wm_base = Some(registry.bind(name, version.min(3), qh, ()))
                     }
-                    "ext_workspace_manager_v1" => {
-                        state.ws.mgr = Some(registry.bind(name, 1, qh, ()))
-                    }
+                    "ext_workspace_manager_v1" => state.ws.mgr = Some(registry.bind(name, 1, qh, ())),
                     "zwlr_foreign_toplevel_manager_v1" => {
                         state.foreign_mgr = Some(registry.bind(name, version.min(3), qh, ()))
                     }
@@ -3566,7 +3337,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         state.cursor_mgr = Some(registry.bind(name, 1, qh, ()))
                     }
                     "wl_output" => {
-                        let o: wl_output::WlOutput = registry.bind(name, version.min(4), qh, name);
+                        let o: wl_output::WlOutput =
+                            registry.bind(name, version.min(4), qh, name);
                         let info = OutputInfo {
                             output: o,
                             global_name: name,
@@ -3806,9 +3578,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     return;
                 }
                 let Some(id) = state.ptr_bar else { return };
-                let Some(idx) = state.bar_index(id) else {
-                    return;
-                };
+                let Some(idx) = state.bar_index(id) else { return };
                 let role = state.bars[idx].role;
                 let (lx0, lx1) = state.bars[idx].launcher_hit;
                 let (cx0, cx1) = state.bars[idx].clock_hit;
@@ -3831,11 +3601,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     lunarbar::proc::spawn_detached("lunarnotes");
                 } else if button == BTN_LEFT && x >= hx0 && x < hx1 {
                     state.toggle_hunter(qh, role == Role::Info);
-                } else if let Some(n) = state.bars[idx]
-                    .ws_hits
-                    .iter()
-                    .position(|h| x >= h.0 && x < h.1)
-                {
+                } else if let Some(n) = state.bars[idx].ws_hits.iter().position(|h| x >= h.0 && x < h.1) {
                     state.ws.activate(n);
                 } else if role == Role::Task {
                     let hit = state.bars[idx]
@@ -3934,9 +3700,7 @@ impl Dispatch<XdgPopup, ()> for State {
     ) {
         match event {
             xdg_popup::Event::Configure { width, height, .. } => {
-                let Some(p) = state.popup.as_mut() else {
-                    return;
-                };
+                let Some(p) = state.popup.as_mut() else { return };
                 if p.popup.id() != popup.id() {
                     return;
                 }
@@ -4125,8 +3889,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
                 }
             }
             E::State { state: bytes } => {
-                let (mut activated, mut minimized, mut maximized, mut fullscreen) =
-                    (false, false, false, false);
+                let (mut activated, mut minimized, mut maximized, mut fullscreen) = (false, false, false, false);
                 for c in bytes.chunks_exact(4) {
                     let v = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
                     if v == TOPLEVEL_STATE_ACTIVATED {
@@ -4147,18 +3910,9 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for State {
                 // A window menu open on this window follows it: its rows
                 // name what each toggle will do NOW, not when it opened.
                 let tid = id.protocol_id();
-                if let Some(Popup {
-                    kind: PopupKind::TaskMenu { tid: t, win, .. },
-                    ..
-                }) = state.popup.as_mut()
-                {
+                if let Some(Popup { kind: PopupKind::TaskMenu { tid: t, win, .. }, .. }) = state.popup.as_mut() {
                     if *t == tid {
-                        *win = taskmenu::Win {
-                            activated,
-                            minimized,
-                            maximized,
-                            fullscreen,
-                        };
+                        *win = taskmenu::Win { activated, minimized, maximized, fullscreen };
                         state.render_popup(qh);
                     }
                 }
@@ -4239,11 +3993,7 @@ impl Dispatch<wl_output::WlOutput, u32> for State {
     ) {
         match event {
             wl_output::Event::Scale { factor } => {
-                if let Some(oi) = state
-                    .outputs
-                    .iter_mut()
-                    .find(|o| o.global_name == *global_name)
-                {
+                if let Some(oi) = state.outputs.iter_mut().find(|o| o.global_name == *global_name) {
                     oi.scale = factor.clamp(1, 8);
                 }
             }
@@ -4258,10 +4008,8 @@ impl Dispatch<wl_output::WlOutput, u32> for State {
                     _ => return,
                 };
                 if flags.contains(wl_output::Mode::Current) {
-                    if let Some(oi) = state
-                        .outputs
-                        .iter_mut()
-                        .find(|o| o.global_name == *global_name)
+                    if let Some(oi) =
+                        state.outputs.iter_mut().find(|o| o.global_name == *global_name)
                     {
                         oi.mode_w = width.max(0) as u32;
                         oi.mode_h = height.max(0) as u32;
@@ -4348,6 +4096,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 wayland_client::delegate_noop!(State: ignore ZwlrLayerShellV1);
 // The positioner is write-only and destroyed right after `get_popup`.
 wayland_client::delegate_noop!(State: ignore XdgPositioner);
+
 
 /// Install a crash handler that reports the faulting address on
 /// SIGSEGV/SIGBUS/SIGILL before dying, so a crash on real hardware is
@@ -4494,11 +4243,7 @@ fn main() {
         let (path, w, full_h) = match spec.rsplit_once(':') {
             Some((p, dims)) if dims.contains('x') => {
                 let (ws, hs) = dims.split_once('x').unwrap();
-                (
-                    p.to_string(),
-                    ws.parse().unwrap_or(1280),
-                    hs.parse().unwrap_or(220),
-                )
+                (p.to_string(), ws.parse().unwrap_or(1280), hs.parse().unwrap_or(220))
             }
             _ => (spec, 1280usize, 220usize),
         };
@@ -4521,11 +4266,7 @@ fn main() {
 
         let mut cpu = CpuMeter::default();
         let mut net = NetMeter::default();
-        let mut h = (
-            meter::Ring::default(),
-            meter::Ring::default(),
-            meter::Ring::default(),
-        );
+        let mut h = (meter::Ring::default(), meter::Ring::default(), meter::Ring::default());
         // Build the history a live session would have, so the preview shows
         // the meters a session shows instead of a single column.
         let (mut c, mut n) = (None, None);
@@ -4560,11 +4301,7 @@ fn main() {
             mem_hist: h.1,
             net_hist: h.2,
             title: "foot · root@eclipse: ~".into(),
-            workspaces: ["01", "02", "03", "04"]
-                .iter()
-                .enumerate()
-                .map(|(i, s)| (s.to_string(), i == 0))
-                .collect(),
+            workspaces: ["01", "02", "03", "04"].iter().enumerate().map(|(i, s)| (s.to_string(), i == 0)).collect(),
         };
 
         // Top info bar occupies rows [0, bh) — in the KDE look there is no
@@ -4614,17 +4351,8 @@ fn main() {
         let want_toast = std::env::var("LUNARBAR_DUMP_TOAST").is_ok();
         // LUNARBAR_DUMP_TASK=n: the window menu, its n-th row lit, for a
         // maximised window when LUNARBAR_DUMP_TASK_MAX is set.
-        let want_task: Option<usize> = std::env::var("LUNARBAR_DUMP_TASK")
-            .ok()
-            .and_then(|v| v.parse().ok());
-        if want_menu
-            || want_cal
-            || want_power
-            || want_hunter
-            || want_toast
-            || want_task.is_some()
-            || std::env::var("LUNARBAR_DUMP_VOL").is_ok()
-        {
+        let want_task: Option<usize> = std::env::var("LUNARBAR_DUMP_TASK").ok().and_then(|v| v.parse().ok());
+        if want_menu || want_cal || want_power || want_hunter || want_toast || want_task.is_some() || std::env::var("LUNARBAR_DUMP_VOL").is_ok() {
             let mut cv = Canvas::new(w, full_h);
             // The compositor places the real thing; here the preview has to,
             // so it hangs the panel off the bottom bar the way the positioner
@@ -4639,57 +4367,20 @@ fn main() {
                 let py = (full_h as i32 - bh as i32 - POPUP_SHADOW - ph).max(POPUP_SHADOW);
                 (px, py, pw, ph)
             };
-            if let Some(v) = std::env::var("LUNARBAR_DUMP_VOL")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok())
-            {
+            if let Some(v) = std::env::var("LUNARBAR_DUMP_VOL").ok().and_then(|v| v.parse::<u32>().ok()) {
                 let muted = std::env::var("LUNARBAR_DUMP_VOL_MUTED").is_ok();
                 let devices = volmenu::sample_outputs();
-                let (px, py, pw, _) = place(
-                    &PopupKind::Volume {
-                        level: v,
-                        muted,
-                        devices: devices.clone(),
-                    },
-                    false,
-                );
+                let (px, py, pw, _) = place(&PopupKind::Volume { level: v, muted, devices: devices.clone() }, false);
                 volmenu::draw(&mut cv, px - 120, py, pw, v, muted, &devices);
             } else if let Some(sel) = want_task {
                 let max = std::env::var("LUNARBAR_DUMP_TASK_MAX").is_ok();
-                let win = taskmenu::Win {
-                    activated: max,
-                    maximized: max,
-                    ..Default::default()
-                };
-                let (px, py, pw, _) = place(
-                    &PopupKind::TaskMenu {
-                        tid: 0,
-                        title: String::new(),
-                        win,
-                        sel,
-                    },
-                    true,
-                );
-                taskmenu::draw(
-                    &mut cv,
-                    px + 120,
-                    py,
-                    pw,
-                    0,
-                    "foot · root@eclipse: ~",
-                    win,
-                    sel,
-                );
+                let win = taskmenu::Win { activated: max, maximized: max, ..Default::default() };
+                let (px, py, pw, _) = place(&PopupKind::TaskMenu { tid: 0, title: String::new(), win, sel }, true);
+                taskmenu::draw(&mut cv, px + 120, py, pw, 0, "foot · root@eclipse: ~", win, sel);
             } else if want_power {
                 // LUNARBAR_DUMP_POWER=n lights row n; LUNARBAR_DUMP_POWER_ARMED arms it.
-                let sel = std::env::var("LUNARBAR_DUMP_POWER")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0usize)
-                    .min(3);
-                let armed = std::env::var("LUNARBAR_DUMP_POWER_ARMED")
-                    .is_ok()
-                    .then_some(powermenu::ROWS[sel]);
+                let sel = std::env::var("LUNARBAR_DUMP_POWER").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize).min(3);
+                let armed = std::env::var("LUNARBAR_DUMP_POWER_ARMED").is_ok().then_some(powermenu::ROWS[sel]);
                 let k = PopupKind::PowerMenu { sel, armed };
                 let (px, py, pw, _) = place(&k, false);
                 powermenu::draw(&mut cv, px, py, pw, sel, armed, Some("3h 12m"));
@@ -4711,13 +4402,7 @@ fn main() {
                 if all.len() == 1 {
                     // No .desktop files in this environment: show sample rows
                     // so the preview still demonstrates the menu.
-                    for (n, c, i) in [
-                        ("Ajustes", "Settings", "preferences-system"),
-                        ("Archivos", "System", "system-file-manager"),
-                        ("Navegador web", "Network", "web-browser"),
-                        ("Correo", "Network", "mail-send"),
-                        ("Editor de texto", "Utility", "accessories-text-editor"),
-                    ] {
+                    for (n, c, i) in [("Ajustes", "Settings", "preferences-system"), ("Archivos", "System", "system-file-manager"), ("Navegador web", "Network", "web-browser"), ("Correo", "Network", "mail-send"), ("Editor de texto", "Utility", "accessories-text-editor")] {
                         all.push(apps::AppEntry {
                             name: n.into(),
                             icon: Some(i.into()),
@@ -4727,56 +4412,24 @@ fn main() {
                     }
                 }
                 // LUNARBAR_DUMP_CAT=slot previews that category's submenu.
-                let (mut cat, mut visible, mut sel, mut scroll) =
-                    (None, launcher::rows(&all, "", None), 1, 0);
-                if let Some(c) = std::env::var("LUNARBAR_DUMP_CAT")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                {
-                    launcher::activate(
-                        &all,
-                        &mut cat,
-                        &mut visible,
-                        &mut sel,
-                        &mut scroll,
-                        Row::Cat(c),
-                    );
+                let (mut cat, mut visible, mut sel, mut scroll) = (None, launcher::rows(&all, "", None), 1, 0);
+                if let Some(c) = std::env::var("LUNARBAR_DUMP_CAT").ok().and_then(|v| v.parse().ok()) {
+                    launcher::activate(&all, &mut cat, &mut visible, &mut sel, &mut scroll, Row::Cat(c));
                 }
                 let mut ic = IconCache::default();
-                let k = PopupKind::Apps {
-                    all: Vec::new(),
-                    filter: String::new(),
-                    visible: visible.clone(),
-                    cat,
-                    sel,
-                    scroll,
-                };
+                let k = PopupKind::Apps { all: Vec::new(), filter: String::new(), visible: visible.clone(), cat, sel, scroll };
                 let (px, py, pw, ph) = place(&k, true);
-                draw_apps(
-                    &mut cv, px, py, pw, ph, &all, &visible, cat, "", sel, 0, &mut ic,
-                );
+                draw_apps(&mut cv, px, py, pw, ph, &all, &visible, cat, "", sel, 0, &mut ic);
             } else {
                 let (y, mo, _) = sysinfo::today().unwrap_or((2026, 0, 1));
-                let hover = std::env::var("LUNARBAR_DUMP_CAL_HOVER")
-                    .ok()
-                    .and_then(|v| v.parse().ok());
-                let mo = std::env::var("LUNARBAR_DUMP_CAL_MONTH")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(mo);
-                let k = PopupKind::Calendar {
-                    year: y,
-                    month: mo,
-                    hover,
-                };
+                let hover = std::env::var("LUNARBAR_DUMP_CAL_HOVER").ok().and_then(|v| v.parse().ok());
+                let mo = std::env::var("LUNARBAR_DUMP_CAL_MONTH").ok().and_then(|v| v.parse().ok()).unwrap_or(mo);
+                let k = PopupKind::Calendar { year: y, month: mo, hover };
                 let (px, py, pw, ph) = place(&k, false);
                 calmenu::draw(&mut cv, px, py, pw, ph, y, mo, hover);
             }
             // LUNARBAR_DUMP_FX_MS=t: the frame of the entrance t ms in.
-            if let Some(ms) = std::env::var("LUNARBAR_DUMP_FX_MS")
-                .ok()
-                .and_then(|v| v.parse().ok())
-            {
+            if let Some(ms) = std::env::var("LUNARBAR_DUMP_FX_MS").ok().and_then(|v| v.parse().ok()) {
                 if let Some((k, dy)) = fx::opening(Duration::from_millis(ms), false) {
                     cv.fade(k, dy);
                 }
@@ -4911,11 +4564,7 @@ fn main() {
         }
         // A frame callback the compositor never sent (it owes none for a
         // surface it is not drawing) must not strand the deferred repaint.
-        if state
-            .popup_deadline()
-            .map(|t| t <= std::time::Instant::now())
-            .unwrap_or(false)
-        {
+        if state.popup_deadline().map(|t| t <= std::time::Instant::now()).unwrap_or(false) {
             state.render_popup(&qh);
         }
         // Tooltip dwell elapsed while the pointer stayed on the same button?

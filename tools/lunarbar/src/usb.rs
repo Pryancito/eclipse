@@ -96,9 +96,7 @@ pub fn sticks_in(sys_block: &Path, mounts: &Path) -> Vec<Stick> {
         if !attr(&at, "removable").is_some_and(|v| v == "1") {
             continue;
         }
-        let sectors = attr(&at, "size")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
+        let sectors = attr(&at, "size").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         if sectors == 0 {
             continue;
         }
@@ -128,9 +126,7 @@ pub fn sticks() -> Vec<Stick> {
 
 /// One line of `/sys/block/<disk>/<attr>`, trimmed.
 fn attr(at: &Path, name: &str) -> Option<String> {
-    std::fs::read_to_string(at.join(name))
-        .ok()
-        .map(|s| s.trim().to_string())
+    std::fs::read_to_string(at.join(name)).ok().map(|s| s.trim().to_string())
 }
 
 /// Each mounted `/dev/...` row of `/proc/mounts` as (its node name, where

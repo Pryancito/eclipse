@@ -76,10 +76,7 @@ pub fn lee_trama(r: &mut impl Read) -> io::Result<Vec<u8>> {
     r.read_exact(&mut l)?;
     let largo = u32::from_be_bytes(l) as usize;
     if largo > MAX_TRAMA {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "trama demasiado larga",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "trama demasiado larga"));
     }
     let mut v = vec![0u8; largo];
     r.read_exact(&mut v)?;
@@ -178,21 +175,12 @@ impl Credencial {
         };
         let firma = aval()?;
         let cifrado = aval()?;
-        Ok(Credencial {
-            raiz,
-            firma,
-            cifrado,
-        })
+        Ok(Credencial { raiz, firma, cifrado })
     }
 
     /// Whether it is the machine `h`'s, at `ahora`, with no serial lower
     /// than the highest seen (`series`).
-    pub fn comprueba(
-        &self,
-        h: &Huella,
-        ahora: u64,
-        series: &HashMap<Huella, u32>,
-    ) -> Result<(), Fallo> {
+    pub fn comprueba(&self, h: &Huella, ahora: u64, series: &HashMap<Huella, u32>) -> Result<(), Fallo> {
         if self.raiz.huella() != *h {
             return Err(Fallo::OtraMaquina);
         }
@@ -236,27 +224,15 @@ pub struct Mias {
 impl Mias {
     /// From `dir` (~/.e-keys): `None` when a key or its aval is missing.
     pub fn de(dir: &std::path::Path) -> io::Result<Option<Mias>> {
-        let Some(ll) = llaves::carga(dir)? else {
-            return Ok(None);
-        };
-        let (Some(firma), Some(cifrado)) = (ll.firma, ll.cifrado) else {
-            return Ok(None);
-        };
+        let Some(ll) = llaves::carga(dir)? else { return Ok(None) };
+        let (Some(firma), Some(cifrado)) = (ll.firma, ll.cifrado) else { return Ok(None) };
         let Some(sf) = identidad::semilla_de::<32>(&dir.join(Uso::Firma.fichero()))? else {
             return Ok(None);
         };
         let Some(sc) = identidad::semilla_de::<64>(&dir.join(Uso::Cifrado.fichero()))? else {
             return Ok(None);
         };
-        Ok(Some(Mias {
-            cred: Credencial {
-                raiz: ll.raiz,
-                firma,
-                cifrado,
-            },
-            semilla_firma: sf,
-            semilla_cifrado: sc,
-        }))
+        Ok(Some(Mias { cred: Credencial { raiz: ll.raiz, firma, cifrado }, semilla_firma: sf, semilla_cifrado: sc }))
     }
 
     pub fn huella(&self) -> Huella {
@@ -307,10 +283,7 @@ impl Azar for Urandom {
     }
 }
 
-fn encaps(
-    ek: &EncapsulationKey<MlKem1024>,
-    azar: &mut impl Azar,
-) -> io::Result<(Vec<u8>, [u8; 32])> {
+fn encaps(ek: &EncapsulationKey<MlKem1024>, azar: &mut impl Azar) -> io::Result<(Vec<u8>, [u8; 32])> {
     let m = azar.bytes32(b"eshell-encaps")?;
     // FIPS 203 ML-KEM.Encaps with a fresh uniform m: what `encapsulate`
     // does with an RNG.
@@ -395,10 +368,7 @@ pub fn saluda(
     let mut m3 = ct_b;
     m3.extend_from_slice(&firma_a);
     escribe_trama(s, &m3)?;
-    Ok(Hecho {
-        canal: Canal::de(&h3, &s_e, &s_a, &s_b, Lado::A),
-        otra,
-    })
+    Ok(Hecho { canal: Canal::de(&h3, &s_e, &s_a, &s_b, Lado::A), otra })
 }
 
 /// The answering side: takes a handshake on `s`. Who may come in is the
@@ -463,10 +433,7 @@ pub fn acoge(
         return Err(Fallo::Firma);
     }
     let s_b = decaps(&mias.dk(), ct_b)?;
-    Ok(Hecho {
-        canal: Canal::de(&h3, &s_e, &s_a, &s_b, Lado::B),
-        otra,
-    })
+    Ok(Hecho { canal: Canal::de(&h3, &s_e, &s_a, &s_b, Lado::B), otra })
 }
 
 // ── the channel ──────────────────────────────────────────────────────────────
@@ -490,13 +457,7 @@ pub struct Sentido {
 impl Sentido {
     fn de(secreto: [u8; 48]) -> Self {
         let aes = Aes256Gcm::new(&expande(&secreto, b"clave").into());
-        Sentido {
-            secreto,
-            aes,
-            contador: 0,
-            bytes: 0,
-            desde: Instant::now(),
-        }
+        Sentido { secreto, aes, contador: 0, bytes: 0, desde: Instant::now() }
     }
 
     fn siguiente(&mut self) {
@@ -575,10 +536,7 @@ impl Canal {
             Lado::A => (ab, ba),
             Lado::B => (ba, ab),
         };
-        Canal {
-            envia: Sentido::de(envia),
-            recibe: Sentido::de(recibe),
-        }
+        Canal { envia: Sentido::de(envia), recibe: Sentido::de(recibe) }
     }
 
     /// Splits it so each direction can be on its own thread.
@@ -619,13 +577,7 @@ impl Envia {
         let cifrado = self
             .0
             .aes
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &claro,
-                    aad: &largo.to_be_bytes(),
-                },
-            )
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: &claro, aad: &largo.to_be_bytes() })
             .map_err(|_| io::Error::other("AES-GCM"))?;
         self.0.contador += 1;
         self.0.bytes += claro.len() as u64;
@@ -650,26 +602,14 @@ impl Recibe {
             let claro = self
                 .0
                 .aes
-                .decrypt(
-                    Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: &trama,
-                        aad: &largo.to_be_bytes(),
-                    },
-                )
+                .decrypt(Nonce::from_slice(&nonce), Payload { msg: &trama, aad: &largo.to_be_bytes() })
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "registro no auténtico"))?;
             self.0.contador += 1;
             if self.0.contador > REGISTROS_POR_CLAVE + 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "demasiados registros con una clave",
-                ));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "demasiados registros con una clave"));
             }
-            let (&t, datos) = claro
-                .split_first()
-                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-            let tipo = Tipo::de(t)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tipo desconocido"))?;
+            let (&t, datos) = claro.split_first().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+            let tipo = Tipo::de(t).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tipo desconocido"))?;
             if tipo == Tipo::NuevaClave {
                 self.0.siguiente();
                 continue;

@@ -32,13 +32,7 @@ pub enum Body {
     /// A folder: how many folders and files it holds, how much the files
     /// weigh, and its first names (folders first). `more` is true when the
     /// count stopped at [`DIR_SCAN`].
-    Dir {
-        dirs: usize,
-        files: usize,
-        bytes: u64,
-        names: Vec<(String, bool)>,
-        more: bool,
-    },
+    Dir { dirs: usize, files: usize, bytes: u64, names: Vec<(String, bool)>, more: bool },
     /// The first lines of a text, tabs expanded; `more` when it goes on.
     Text { lines: Vec<String>, more: bool },
     /// A picture, already scaled into the box it was asked for, and the size
@@ -131,23 +125,10 @@ pub fn text_lines(head: &[u8], cut: bool) -> (Vec<String>, bool) {
 fn fit(src: &Pixmap, bw: u32, bh: u32) -> Option<Pixmap> {
     let (w, h) = (src.width() as f32, src.height() as f32);
     let s = (bw as f32 / w).min(bh as f32 / h).min(1.0);
-    let (dw, dh) = (
-        ((w * s).round() as u32).max(1),
-        ((h * s).round() as u32).max(1),
-    );
+    let (dw, dh) = (((w * s).round() as u32).max(1), ((h * s).round() as u32).max(1));
     let mut dst = Pixmap::new(dw, dh)?;
-    let paint = PixmapPaint {
-        quality: FilterQuality::Bilinear,
-        ..PixmapPaint::default()
-    };
-    dst.draw_pixmap(
-        0,
-        0,
-        src.as_ref(),
-        &paint,
-        Transform::from_scale(s, s),
-        None,
-    );
+    let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+    dst.draw_pixmap(0, 0, src.as_ref(), &paint, Transform::from_scale(s, s), None);
     Some(dst)
 }
 
@@ -160,11 +141,7 @@ fn image(path: &str, size: u64, bw: u32, bh: u32) -> Option<Body> {
         return None;
     }
     let (w, h) = (src.width(), src.height());
-    Some(Body::Image {
-        pm: fit(&src, bw, bh)?,
-        w,
-        h,
-    })
+    Some(Body::Image { pm: fit(&src, bw, bh)?, w, h })
 }
 
 fn folder(path: &str) -> Body {
@@ -192,27 +169,14 @@ fn folder(path: &str) -> Body {
             names.push((name, is_dir));
         }
     }
-    names.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| crate::apps::norm_key(&a.0).cmp(&crate::apps::norm_key(&b.0)))
-    });
+    names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| crate::apps::norm_key(&a.0).cmp(&crate::apps::norm_key(&b.0))));
     names.truncate(DIR_NAMES);
-    Body::Dir {
-        dirs,
-        files: nfiles,
-        bytes,
-        names,
-        more,
-    }
+    Body::Dir { dirs, files: nfiles, bytes, names, more }
 }
 
 /// The preview of `path`, with a picture scaled to fit `bw` x `bh`.
 pub fn of(path: &str, bw: u32, bh: u32) -> Preview {
-    let name = path
-        .rsplit('/')
-        .find(|s| !s.is_empty())
-        .unwrap_or("/")
-        .to_string();
+    let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("/").to_string();
     let lmd = std::fs::symlink_metadata(path).ok();
     let md = std::fs::metadata(path).ok().or_else(|| lmd.clone());
     let link = lmd
@@ -243,9 +207,7 @@ pub fn of(path: &str, bw: u32, bh: u32) -> Preview {
     } else {
         use std::io::Read;
         let mut head = Vec::with_capacity(TEXT_BYTES);
-        match std::fs::File::open(path)
-            .and_then(|f| f.take(TEXT_BYTES as u64 + 1).read_to_end(&mut head))
-        {
+        match std::fs::File::open(path).and_then(|f| f.take(TEXT_BYTES as u64 + 1).read_to_end(&mut head)) {
             Err(_) => Body::Unreadable,
             Ok(_) => {
                 let cut = head.len() > TEXT_BYTES;
@@ -286,10 +248,7 @@ mod tests {
         assert!(!is_text(b"\x7fELF\0\0"));
         let s = "año".as_bytes();
         assert!(is_text(&s[..2]), "a cut ñ is the read's");
-        assert!(
-            !is_text(b"\xff\xfeab"),
-            "bad UTF-8 in the middle is not text"
-        );
+        assert!(!is_text(b"\xff\xfeab"), "bad UTF-8 in the middle is not text");
     }
 
     #[test]
@@ -314,17 +273,10 @@ mod tests {
         pm.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
         pm.save_png(format!("{d}/foto.png")).unwrap();
 
-        assert!(
-            matches!(of(&format!("{d}/notas.txt"), 100, 100).body, Body::Text { ref lines, .. } if lines == &["uno", "dos"])
-        );
-        assert!(matches!(
-            of(&format!("{d}/bin"), 100, 100).body,
-            Body::Plain
-        ));
+        assert!(matches!(of(&format!("{d}/notas.txt"), 100, 100).body, Body::Text { ref lines, .. } if lines == &["uno", "dos"]));
+        assert!(matches!(of(&format!("{d}/bin"), 100, 100).body, Body::Plain));
         match of(&d, 100, 100).body {
-            Body::Dir {
-                dirs, files, names, ..
-            } => {
+            Body::Dir { dirs, files, names, .. } => {
                 assert_eq!((dirs, files), (1, 3));
                 assert_eq!(names[0], ("sub".to_string(), true), "folders first");
             }
@@ -333,18 +285,11 @@ mod tests {
         match of(&format!("{d}/foto.png"), 20, 100).body {
             Body::Image { pm, w, h } => {
                 assert_eq!((w, h), (40, 20));
-                assert_eq!(
-                    (pm.width(), pm.height()),
-                    (20, 10),
-                    "scaled to fit, aspect kept"
-                );
+                assert_eq!((pm.width(), pm.height()), (20, 10), "scaled to fit, aspect kept");
             }
             _ => panic!("a picture"),
         }
-        assert!(matches!(
-            of(&format!("{d}/nada"), 10, 10).body,
-            Body::Unreadable
-        ));
+        assert!(matches!(of(&format!("{d}/nada"), 10, 10).body, Body::Unreadable));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

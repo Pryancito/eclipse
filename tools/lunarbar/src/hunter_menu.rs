@@ -72,11 +72,7 @@ pub(super) fn draw_badge(
     // tecno writes the name beside the shield, as the mockup's tray does,
     // and paints a guarded shield in the "all clear" green.
     let label = if tecno() { "HUNTER" } else { "" };
-    let lw = if label.is_empty() {
-        0
-    } else {
-        Canvas::text_width(label) + 6
-    };
+    let lw = if label.is_empty() { 0 } else { Canvas::text_width(label) + 6 };
     let w = size + 16 + lw;
     if *rx - w < left_min {
         return (0, 0);
@@ -95,12 +91,7 @@ pub(super) fn draw_badge(
         Shield::Guarded => (pal().accent, true),
     };
     if lw > 0 {
-        cv.text(
-            label,
-            *rx + 8 + size + 6,
-            btn_y + (btn_h - GLYPH_H) / 2,
-            col,
-        );
+        cv.text(label, *rx + 8 + size + 6, btn_y + (btn_h - GLYPH_H) / 2, col);
     }
     cv.shield_icon(
         *rx + 8, // (w - lw - size) / 2: the 8px pad either side of it
@@ -203,19 +194,10 @@ pub(super) fn draw(
     cv.shield_icon(px + PAD, py + 9, 16, col, shield != Shield::Open);
     cv.text_bold(t.title, px + PAD + 24, py + 10, pal().text);
     // "open": the rest of hunter, in its own window.
-    let (ox, ow) = (
-        px + PAD + 24 + Canvas::text_width(t.title) + 12,
-        Canvas::text_width(t.open) + 16,
-    );
+    let (ox, ow) = (px + PAD + 24 + Canvas::text_width(t.title) + 12, Canvas::text_width(t.open) + 16);
     plate(cv, ox, py + 7, ow, GLYPH_H + 6, 5, pal().pill);
     cv.text(t.open, ox + 8, py + 10, pal().accent);
-    hits.push((
-        ox,
-        py + 7,
-        ox + ow,
-        py + 7 + GLYPH_H + 6,
-        Action::HunterOpen,
-    ));
+    hits.push((ox, py + 7, ox + ow, py + 7 + GLYPH_H + 6, Action::HunterOpen));
     if st.sealed {
         let w = Canvas::text_width(t.sealed);
         cv.lock_icon(px + pw - PAD - w - 18, py + 10, 14, pal().warn);
@@ -277,12 +259,7 @@ pub(super) fn draw(
             None => pal().dim,
         };
         let line = media::summary(lang, st);
-        cv.text(
-            &fit(&line, pw - 2 * PAD),
-            px + PAD,
-            y + (MEDIA_H - GLYPH_H) / 2,
-            col,
-        );
+        cv.text(&fit(&line, pw - 2 * PAD), px + PAD, y + (MEDIA_H - GLYPH_H) / 2, col);
     }
     y += MEDIA_H + 8;
 
@@ -660,12 +637,7 @@ mod tests {
         );
         assert_eq!(rx, 40);
         // tecno writes HUNTER beside the shield, so its badge is wider.
-        let w = 30
-            + if tecno() {
-                Canvas::text_width("HUNTER") + 6
-            } else {
-                0
-            };
+        let w = 30 + if tecno() { Canvas::text_width("HUNTER") + 6 } else { 0 };
         let mut cv = Canvas::new(200, 30);
         let mut rx = 190;
         assert_eq!(

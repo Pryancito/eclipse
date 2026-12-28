@@ -37,11 +37,7 @@ pub(crate) struct Workspaces {
 impl Workspaces {
     /// The order chips are drawn (and clicked) in.
     fn order(&self) -> Vec<usize> {
-        let keys: Vec<_> = self
-            .list
-            .iter()
-            .map(|w| (w.hidden, w.coords.clone()))
-            .collect();
+        let keys: Vec<_> = self.list.iter().map(|w| (w.hidden, w.coords.clone())).collect();
         ordered(&keys)
     }
 
@@ -56,9 +52,7 @@ impl Workspaces {
 
     /// Switch to the `n`th chip.
     pub(crate) fn activate(&self, n: usize) {
-        let (Some(mgr), Some(&i)) = (&self.mgr, self.order().get(n)) else {
-            return;
-        };
+        let (Some(mgr), Some(&i)) = (&self.mgr, self.order().get(n)) else { return };
         self.list[i].handle.activate();
         mgr.commit();
     }
@@ -85,9 +79,7 @@ pub(crate) fn place(known: Option<usize>, activated: bool, current: usize) -> us
 /// a title would break the line, so they become spaces.
 pub(crate) fn desktops_text(rows: &[(usize, &str, &str)]) -> String {
     let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    rows.iter()
-        .map(|(d, a, t)| format!("{d}\t{}\t{}\n", clean(a), clean(t)))
-        .collect()
+    rows.iter().map(|(d, a, t)| format!("{d}\t{}\t{}\n", clean(a), clean(t))).collect()
 }
 
 impl State {
@@ -125,10 +117,7 @@ impl State {
             let _ = std::fs::create_dir_all(parent);
         }
         let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &text)
-            .and_then(|_| std::fs::rename(&tmp, &path))
-            .is_ok()
-        {
+        if std::fs::write(&tmp, &text).and_then(|_| std::fs::rename(&tmp, &path)).is_ok() {
             self.ws.written = text;
         }
     }
@@ -211,9 +200,7 @@ impl Dispatch<ExtWorkspaceHandleV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<State>,
     ) {
-        let Some(pos) = state.ws.list.iter().position(|w| &w.handle == handle) else {
-            return;
-        };
+        let Some(pos) = state.ws.list.iter().position(|w| &w.handle == handle) else { return };
         if let ext_workspace_handle_v1::Event::Removed = event {
             state.ws.list.remove(pos).handle.destroy();
             return;
@@ -226,9 +213,7 @@ impl Dispatch<ExtWorkspaceHandleV1, ()> for State {
                     .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
             }
-            ext_workspace_handle_v1::Event::State {
-                state: WEnum::Value(s),
-            } => {
+            ext_workspace_handle_v1::Event::State { state: WEnum::Value(s) } => {
                 ws.active = s.contains(ext_workspace_handle_v1::State::Active);
                 ws.hidden = s.contains(ext_workspace_handle_v1::State::Hidden);
             }
@@ -244,12 +229,7 @@ mod tests {
     #[test]
     fn chips_follow_the_coordinates_and_skip_hidden_desktops() {
         let k = |hidden: bool, c: &[u32]| (hidden, c.to_vec());
-        let keys = [
-            k(false, &[2]),
-            k(false, &[0]),
-            k(true, &[1]),
-            k(false, &[1]),
-        ];
+        let keys = [k(false, &[2]), k(false, &[0]), k(true, &[1]), k(false, &[1])];
         assert_eq!(ordered(&keys), vec![1, 3, 0]);
         // No coordinates at all: announcement order.
         let flat = [k(false, &[]), k(false, &[])];
@@ -258,21 +238,9 @@ mod tests {
 
     #[test]
     fn a_window_is_where_it_was_last_active_or_where_it_opened() {
-        assert_eq!(
-            place(None, false, 2),
-            2,
-            "a new window opened on the current desktop"
-        );
-        assert_eq!(
-            place(Some(0), false, 2),
-            0,
-            "an idle window stays where it was"
-        );
-        assert_eq!(
-            place(Some(0), true, 2),
-            2,
-            "an active one is on the current desktop"
-        );
+        assert_eq!(place(None, false, 2), 2, "a new window opened on the current desktop");
+        assert_eq!(place(Some(0), false, 2), 0, "an idle window stays where it was");
+        assert_eq!(place(Some(0), true, 2), 2, "an active one is on the current desktop");
         assert_eq!(desktops_text(&[(1, "foot", "a\tb\nc")]), "1\tfoot\ta b c\n");
     }
 

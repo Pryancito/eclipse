@@ -83,13 +83,7 @@ pub(super) enum Pide {
     Rotar,
 }
 
-const PIDES: [Pide; 5] = [
-    Pide::Exportar,
-    Pide::Importar,
-    Pide::Apartar,
-    Pide::Renovar,
-    Pide::Rotar,
-];
+const PIDES: [Pide; 5] = [Pide::Exportar, Pide::Importar, Pide::Apartar, Pide::Renovar, Pide::Rotar];
 
 impl Pide {
     fn etiqueta(self) -> Key {
@@ -259,27 +253,18 @@ fn layout_con(l: &Layout, p: &Panel, n: i32, ayudas: bool) -> IL {
     let paso = (lado / (n + 2 * MARGEN_QR).max(1)).clamp(PASO_MIN, PASO_MAX);
     let w = (n + 2 * MARGEN_QR) * paso;
     let col = up4(rx + w + SEPARA);
-    let lw = [
-        Key::file_col_name,
-        Key::panel_id_identity,
-        Key::panel_id_signature,
-        Key::panel_id_visible,
-    ]
-    .iter()
-    .map(|k| Canvas::text_width(lang.s(*k)))
-    .max()
-    .unwrap_or(0);
+    let lw = [Key::file_col_name, Key::panel_id_identity, Key::panel_id_signature, Key::panel_id_visible]
+        .iter()
+        .map(|k| Canvas::text_width(lang.s(*k)))
+        .max()
+        .unwrap_or(0);
     let val = up4(col + lw + PAD);
     let room = right - val;
     // The widest bars that fit: 6 px cells, 4 px ones, or half size.
-    let barra = [
-        (BARRA_PASO, BARRA_HUECO),
-        (BARRA_PASO - 2, BARRA_HUECO),
-        (MINI_PASO, MINI_HUECO),
-    ]
-    .into_iter()
-    .find(|(paso, _)| identidad::BARRAS as i32 * paso <= room)
-    .unwrap_or((MINI_PASO, MINI_HUECO));
+    let barra = [(BARRA_PASO, BARRA_HUECO), (BARRA_PASO - 2, BARRA_HUECO), (MINI_PASO, MINI_HUECO)]
+        .into_iter()
+        .find(|(paso, _)| identidad::BARRAS as i32 * paso <= room)
+        .unwrap_or((MINI_PASO, MINI_HUECO));
 
     let y_nombre = top + 4;
     let y_huella = y_nombre + FILA;
@@ -293,11 +278,7 @@ fn layout_con(l: &Layout, p: &Panel, n: i32, ayudas: bool) -> IL {
     let y0 = y_llaves + TITULO_H;
     let llaves = [0, 1, 2].map(|k| y0 + k * LLAVE_H);
     // Name (indented under the root), algorithm, fingerprint, state.
-    let nw = NOMBRES
-        .iter()
-        .map(|k| Canvas::text_width(lang.s(*k)))
-        .max()
-        .unwrap_or(0);
+    let nw = NOMBRES.iter().map(|k| Canvas::text_width(lang.s(*k))).max().unwrap_or(0);
     let c_algo = up4(rx + 2 * GLYPH_W + nw + PAD);
     // Each row's buttons from the right edge, on its first line.
     let mut botones = [(0, 0, 0, 0); 5];
@@ -370,20 +351,13 @@ impl Panel {
     /// test's), `~/.e-keys` when not.
     fn carpeta_ident(&self) -> Option<PathBuf> {
         let i = self.pagina_ident()?;
-        Some(
-            self.cat.claves[i]
-                .fichero
-                .clone()
-                .unwrap_or_else(identidad::carpeta),
-        )
+        Some(self.cat.claves[i].fichero.clone().unwrap_or_else(identidad::carpeta))
     }
 
     /// Reads the keys once the page is shown, making and renewing them as
     /// they need, and what the beacon proved every time.
     pub(super) fn carga_ident(&mut self) {
-        let Some(dir) = self.carpeta_ident() else {
-            return;
-        };
+        let Some(dir) = self.carpeta_ident() else { return };
         self.ident.refresca();
         if self.ident.llavero.is_some() {
             return;
@@ -394,8 +368,7 @@ impl Panel {
 
     /// Prepares and reads the keys in `dir` again.
     fn relee_llaves(&mut self, dir: &std::path::Path) {
-        let ll =
-            llaves::prepara(dir, self.ident.ahora()).map_err(|e| format!("{}: {e}", dir.display()));
+        let ll = llaves::prepara(dir, self.ident.ahora()).map_err(|e| format!("{}: {e}", dir.display()));
         self.ident.llavero = Some(ll);
         self.ident.otra = identidad::de_otra_maquina(&dir.join(identidad::RAIZ));
     }
@@ -435,12 +408,8 @@ impl Panel {
     /// EXPORTAR: the first press warns, the second shows the copy of the
     /// root's seed until Esc or the focus moves.
     pub(super) fn exporta(&mut self) {
-        let Some(dir) = self.carpeta_ident() else {
-            return;
-        };
-        if !self.con_raiz()
-            || !self.segunda(Pide::Exportar, self.lang.s(Key::panel_id_export_confirm))
-        {
+        let Some(dir) = self.carpeta_ident() else { return };
+        if !self.con_raiz() || !self.segunda(Pide::Exportar, self.lang.s(Key::panel_id_export_confirm)) {
             return;
         }
         let f = dir.join(identidad::RAIZ);
@@ -465,12 +434,8 @@ impl Panel {
     /// Enter on the copy typed: a bad one says so, a good one asks once,
     /// then makes it the root, with keys of its own.
     pub(super) fn importa(&mut self) {
-        let Some(dir) = self.carpeta_ident() else {
-            return;
-        };
-        let Some(t) = self.ident.tecleo.clone() else {
-            return;
-        };
+        let Some(dir) = self.carpeta_ident() else { return };
+        let Some(t) = self.ident.tecleo.clone() else { return };
         if identidad::de_copia(&t).is_none() {
             self.ident.confirma = None;
             self.di(self.lang.s(Key::panel_id_import_bad).into(), Tono::Mal);
@@ -486,10 +451,7 @@ impl Panel {
         match identidad::importa(&f, &t) {
             Ok(id) => {
                 self.relee_llaves(&dir);
-                let t = self
-                    .lang
-                    .s(Key::panel_id_imported)
-                    .replace("{}", &id.huella().larga());
+                let t = self.lang.s(Key::panel_id_imported).replace("{}", &id.huella().larga());
                 self.di(t, Tono::Bien);
             }
             Err(e) => self.falla(&f, e),
@@ -499,9 +461,7 @@ impl Panel {
     /// APARTAR: only once the copy was shown; the first press warns, the
     /// second takes the root's seed off this machine.
     pub(super) fn aparta(&mut self) {
-        let Some(dir) = self.carpeta_ident() else {
-            return;
-        };
+        let Some(dir) = self.carpeta_ident() else { return };
         if !self.con_raiz() {
             return;
         }
@@ -525,16 +485,11 @@ impl Panel {
     /// RENOVAR or ROTAR: the first press says what happens, the second
     /// makes the key's next serial.
     pub(super) fn renueva(&mut self, b: Pide) {
-        let (Some(dir), Some(uso)) = (self.carpeta_ident(), b.uso()) else {
-            return;
-        };
+        let (Some(dir), Some(uso)) = (self.carpeta_ident(), b.uso()) else { return };
         if !self.con_raiz() {
             return;
         }
-        let pregunta = self
-            .lang
-            .s(Key::panel_id_renew_confirm)
-            .replace("{}", self.lang.s(b.etiqueta()));
+        let pregunta = self.lang.s(Key::panel_id_renew_confirm).replace("{}", self.lang.s(b.etiqueta()));
         if !self.segunda(b, &pregunta) {
             return;
         }
@@ -542,11 +497,7 @@ impl Panel {
             Ok(a) => {
                 self.relee_llaves(&dir);
                 let nombre = self.lang.s(NOMBRES[b.fila()]);
-                let t = self
-                    .lang
-                    .s(Key::panel_id_renewed)
-                    .replacen("{}", nombre, 1)
-                    .replacen("{}", &a.serie.to_string(), 1);
+                let t = self.lang.s(Key::panel_id_renewed).replacen("{}", nombre, 1).replacen("{}", &a.serie.to_string(), 1);
                 self.di(t, Tono::Bien);
             }
             Err(e) => self.falla(&dir, e),
@@ -582,9 +533,7 @@ impl Panel {
 
     /// Marks the nearby machine `k` as known, or takes the mark off.
     pub(super) fn alterna_conocida(&mut self, k: usize) {
-        let Some(v) = self.ident.cerca.get(k).cloned() else {
-            return;
-        };
+        let Some(v) = self.ident.cerca.get(k).cloned() else { return };
         match faro::alterna_conocida(&self.ident.rutas.conocidas, &v) {
             Ok(es) => {
                 let key = if es {
@@ -597,11 +546,7 @@ impl Panel {
                 // Forgotten as known, it may not come in either: a mark left
                 // behind would let it in again the day it is known again.
                 if !es && self.ident.entran.contains(&v.huella) {
-                    if let Err(e) = lunarbar::eshell::sesion::alterna_entra(
-                        &self.ident.rutas.entran,
-                        &v.huella,
-                        &v.nombre,
-                    ) {
+                    if let Err(e) = lunarbar::eshell::sesion::alterna_entra(&self.ident.rutas.entran, &v.huella, &v.nombre) {
                         let t = format!("{}: {e}", self.ident.rutas.entran.display());
                         self.di(t, Tono::Mal);
                     }
@@ -619,42 +564,22 @@ impl Panel {
     /// mark off: an open session of it is cut at once (the server watches
     /// the list).
     pub(super) fn alterna_entra(&mut self, k: usize) {
-        let Some(v) = self.ident.cerca.get(k).cloned() else {
-            return;
-        };
+        let Some(v) = self.ident.cerca.get(k).cloned() else { return };
         // Taking the mark off is always allowed; putting it on, only on a
         // known machine whose key holds.
         if !self.ident.entran.contains(&v.huella) {
             if !self.ident.conocida(&v) {
-                self.di(
-                    self.lang
-                        .s(Key::panel_id_enter_known_first)
-                        .replace("{}", &v.nombre),
-                    Tono::Mal,
-                );
+                self.di(self.lang.s(Key::panel_id_enter_known_first).replace("{}", &v.nombre), Tono::Mal);
                 return;
             }
             if v.revocada {
-                self.di(
-                    self.lang
-                        .s(Key::panel_id_enter_revoked)
-                        .replace("{}", &v.nombre),
-                    Tono::Mal,
-                );
+                self.di(self.lang.s(Key::panel_id_enter_revoked).replace("{}", &v.nombre), Tono::Mal);
                 return;
             }
         }
-        match lunarbar::eshell::sesion::alterna_entra(
-            &self.ident.rutas.entran,
-            &v.huella,
-            &v.nombre,
-        ) {
+        match lunarbar::eshell::sesion::alterna_entra(&self.ident.rutas.entran, &v.huella, &v.nombre) {
             Ok(es) => {
-                let key = if es {
-                    Key::panel_id_enter_on
-                } else {
-                    Key::panel_id_enter_off
-                };
+                let key = if es { Key::panel_id_enter_on } else { Key::panel_id_enter_off };
                 self.di(self.lang.s(key).replace("{}", &v.nombre), Tono::Bien);
                 self.ident.entran = lunarbar::eshell::sesion::entran(&self.ident.rutas.entran);
             }
@@ -684,28 +609,12 @@ impl Panel {
 /// The bars of `h`, `paso` apart, `escala` of the full height, the first
 /// `oro` gold.
 #[allow(clippy::too_many_arguments)]
-fn barras(
-    cv: &mut Canvas,
-    h: &[u8],
-    x: i32,
-    y: i32,
-    (paso, hueco): (i32, i32),
-    escala: i32,
-    oro: usize,
-    alfa: f32,
-) {
+fn barras(cv: &mut Canvas, h: &[u8], x: i32, y: i32, (paso, hueco): (i32, i32), escala: i32, oro: usize, alfa: f32) {
     let alto = identidad::alto_barra(255) / escala;
     for (k, &b) in h.iter().enumerate() {
         let bh = identidad::alto_barra(b) / escala;
         let col = if k < oro { ink().gold } else { ink().cyan };
-        cv.fill_rect_a(
-            x + k as i32 * paso,
-            y + alto - bh,
-            paso - hueco,
-            bh,
-            col,
-            alfa,
-        );
+        cv.fill_rect_a(x + k as i32 * paso, y + alto - bh, paso - hueco, bh, col, alfa);
     }
 }
 
@@ -733,27 +642,14 @@ fn estado(lang: Lang, a: Option<&Aval>, ahora: u64) -> (String, Rgb, Option<f32>
     let Some(a) = a else {
         return (lang.s(Key::panel_id_no_key).into(), ink().warn, None);
     };
-    let serie = lang
-        .s(Key::panel_id_serial)
-        .replace("{}", &a.serie.to_string());
+    let serie = lang.s(Key::panel_id_serial).replace("{}", &a.serie.to_string());
     match a.queda(ahora) {
         None => (serie, ink().text, None),
-        Some(0) => (
-            format!("{serie} · {}", lang.s(Key::panel_id_expired)),
-            ink().warn,
-            Some(0.0),
-        ),
+        Some(0) => (format!("{serie} · {}", lang.s(Key::panel_id_expired)), ink().warn, Some(0.0)),
         Some(q) => {
             let dias = q.div_ceil(86_400);
-            let t = format!(
-                "{serie} · {}",
-                lang.s(Key::panel_id_days).replace("{}", &dias.to_string())
-            );
-            let c = if q < llaves::AVISO {
-                ink().gold
-            } else {
-                ink().text
-            };
+            let t = format!("{serie} · {}", lang.s(Key::panel_id_days).replace("{}", &dias.to_string()));
+            let c = if q < llaves::AVISO { ink().gold } else { ink().text };
             (t, c, Some(q as f32 / llaves::VIDA as f32))
         }
     }
@@ -811,12 +707,7 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         let aviso = lang.s(Key::panel_id_cloned);
         let min = 8 * GLYPH_W;
         let aw = (aviso.chars().count() as i32 * GLYPH_W).min(room - min - PAD);
-        let nw = cv.text(
-            &fit(&p.ident.nombre, room - aw - PAD),
-            il.val,
-            il.y_nombre,
-            ink().cyan,
-        );
+        let nw = cv.text(&fit(&p.ident.nombre, room - aw - PAD), il.val, il.y_nombre, ink().cyan);
         cv.text(&fit(aviso, aw), il.val + nw + PAD, il.y_nombre, ink().warn);
     } else {
         cv.text(&fit(&p.ident.nombre, room), il.val, il.y_nombre, ink().cyan);
@@ -830,11 +721,7 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     }
 
     let alto = identidad::alto_barra(255);
-    etiqueta(
-        cv,
-        Key::panel_id_signature,
-        il.y_firma + (alto - GLYPH_H) / 2,
-    );
+    etiqueta(cv, Key::panel_id_signature, il.y_firma + (alto - GLYPH_H) / 2);
     barras(cv, &huella.0, il.val, il.y_firma, il.barra, 1, ORO, 1.0);
 
     let r = il.interruptor;
@@ -864,15 +751,7 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
 
     // The keys.
     let rx = qx;
-    titulo(
-        cv,
-        lang.s(Key::panel_id_keys),
-        &format!("~/{}/", identidad::CARPETA),
-        rx,
-        il.y_llaves,
-        right,
-        ink().cyan,
-    );
+    titulo(cv, lang.s(Key::panel_id_keys), &format!("~/{}/", identidad::CARPETA), rx, il.y_llaves, right, ink().cyan);
     for (k, &y) in il.llaves.iter().enumerate() {
         let aval = match k {
             0 => None,
@@ -891,11 +770,7 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         };
         let nc = if k == 0 { ink().gold } else { ink().text };
         cv.text_bold(lang.s(NOMBRES[k]), nx, y, nc);
-        let algo = if k == 0 {
-            "ML-DSA-87"
-        } else {
-            [Uso::Firma, Uso::Cifrado][k - 1].algoritmo()
-        };
+        let algo = if k == 0 { "ML-DSA-87" } else { [Uso::Firma, Uso::Cifrado][k - 1].algoritmo() };
         if il.con_algo {
             cv.text(algo, il.c_algo, y, ink().text);
         }
@@ -947,36 +822,15 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         } else if let Some(f) = lleno {
             let by = y2 + (GLYPH_H - VIDA_H) / 2;
             cv.fill_rect_a(sx, by, VIDA_W, VIDA_H, ink().well, 1.0);
-            let bc = if color == ink().text {
-                ink().cyan
-            } else {
-                color
-            };
-            cv.fill_rect_a(
-                sx,
-                by,
-                (VIDA_W as f32 * f.clamp(0.0, 1.0)).round() as i32,
-                VIDA_H,
-                bc,
-                1.0,
-            );
+            let bc = if color == ink().text { ink().cyan } else { color };
+            cv.fill_rect_a(sx, by, (VIDA_W as f32 * f.clamp(0.0, 1.0)).round() as i32, VIDA_H, bc, 1.0);
             sx += VIDA_W + PAD;
         }
-        let poco = aval
-            .and_then(|a| a.queda(ahora))
-            .is_some_and(|q| q < llaves::AVISO);
+        let poco = aval.and_then(|a| a.queda(ahora)).is_some_and(|q| q < llaves::AVISO);
         let (ayuda, c) = if k > 0 && poco && !ll.raiz_aqui {
             (lang.s(Key::panel_id_renew_soon).to_string(), ink().warn)
         } else {
-            (
-                lang.s([
-                    Key::panel_id_root_help,
-                    Key::panel_id_sign_help,
-                    Key::panel_id_enc_help,
-                ][k])
-                    .to_string(),
-                ink().dim,
-            )
+            (lang.s([Key::panel_id_root_help, Key::panel_id_sign_help, Key::panel_id_enc_help][k]).to_string(), ink().dim)
         };
         cv.text(&fit(&ayuda, right - sx), sx, y2, c);
         if k < 2 {
@@ -1003,22 +857,9 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         return;
     }
     let cuantas = format!("{:02}", p.ident.cerca.len());
-    titulo(
-        cv,
-        lang.s(Key::panel_id_near),
-        &cuantas,
-        rx,
-        il.y_cerca,
-        right,
-        ink().muted,
-    );
+    titulo(cv, lang.s(Key::panel_id_near), &cuantas, rx, il.y_cerca, right, ink().muted);
     if p.ident.cerca.is_empty() {
-        cv.text(
-            lang.s(Key::panel_id_none),
-            rx,
-            il.y_cerca + TITULO_H + 4,
-            ink().dim,
-        );
+        cv.text(lang.s(Key::panel_id_none), rx, il.y_cerca + TITULO_H + 4, ink().dim);
         return;
     }
     let mini = identidad::BARRAS as i32 * MINI_PASO / 3;
@@ -1030,74 +871,29 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
         let i = p.ident.top + k;
         let v = &p.ident.cerca[i];
         let y = f.1 + (CERCA_ROW_H - GLYPH_H) / 2;
-        barras(
-            cv,
-            &v.huella.0[..16],
-            rx,
-            f.1 + 4,
-            (MINI_PASO, MINI_HUECO),
-            2,
-            ORO_MINI,
-            0.85,
-        );
-        cv.text(
-            &fit(&v.nombre, c_huella - c_nombre - PAD),
-            c_nombre,
-            y,
-            ink().text,
-        );
+        barras(cv, &v.huella.0[..16], rx, f.1 + 4, (MINI_PASO, MINI_HUECO), 2, ORO_MINI, 0.85);
+        cv.text(&fit(&v.nombre, c_huella - c_nombre - PAD), c_nombre, y, ink().text);
         cv.text(&v.huella.corta(), c_huella, y, ink().gold);
         cv.text(&v.ip.to_string(), c_ip, y, ink().dim);
-        let serie = lang
-            .s(Key::panel_id_serial)
-            .replace("{}", &v.serie.to_string());
+        let serie = lang.s(Key::panel_id_serial).replace("{}", &v.serie.to_string());
         let (w, c) = if v.revocada {
-            (
-                lang.s(Key::panel_id_revoked).replace("{}", &serie),
-                ink().warn,
-            )
+            (lang.s(Key::panel_id_revoked).replace("{}", &serie), ink().warn)
         } else if p.ident.conocida(v) {
-            (
-                format!("{} · {serie}", lang.s(Key::panel_id_known)),
-                ink().cyan,
-            )
+            (format!("{} · {serie}", lang.s(Key::panel_id_known)), ink().cyan)
         } else if faro::suplanta(v, &p.ident.conocidas) {
             (lang.s(Key::panel_id_impostor).to_string(), ink().warn)
         } else {
-            (
-                format!("{} · {serie}", lang.s(Key::panel_id_new)),
-                ink().gold,
-            )
+            (format!("{} · {serie}", lang.s(Key::panel_id_new)), ink().gold)
         };
         // A known machine's row ends in its ENTRA cell.
         let fin = if con_celda(p, v) {
             let r = celda_entra(*f, lang);
             let on = p.ident.entra(v);
             let col = if on { ink().ok } else { ink().muted };
-            glass::cell(
-                cv,
-                r.0,
-                r.1,
-                r.2,
-                r.3,
-                if on { col } else { ink().well },
-                if on { 0.14 } else { 1.0 },
-            );
-            glass::outline(
-                cv,
-                r.0,
-                r.1,
-                r.2,
-                r.3,
-                if on { col } else { ink().hairline },
-            );
+            glass::cell(cv, r.0, r.1, r.2, r.3, if on { col } else { ink().well }, if on { 0.14 } else { 1.0 });
+            glass::outline(cv, r.0, r.1, r.2, r.3, if on { col } else { ink().hairline });
             let t = lang.s(Key::panel_id_enter_caps);
-            cv.text(
-                t,
-                r.0 + (r.2 - Canvas::text_width(t)) / 2,
-                r.1 + (r.3 - GLYPH_H) / 2,
-                col,
-            );
+            cv.text(t, r.0 + (r.2 - Canvas::text_width(t)) / 2, r.1 + (r.3 - GLYPH_H) / 2, col);
             r.0 - PAD
         } else {
             right
@@ -1109,11 +905,7 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
             foco(cv, (f.0, f.1 + 2, f.2, f.3 - 4));
         }
     }
-    let mas = p
-        .ident
-        .cerca
-        .len()
-        .saturating_sub(p.ident.top + il.filas.len());
+    let mas = p.ident.cerca.len().saturating_sub(p.ident.top + il.filas.len());
     if mas > 0 || p.ident.top > 0 {
         let t = format!(
             "{}–{} / {}",
@@ -1155,13 +947,7 @@ fn titulo(cv: &mut Canvas, texto: &str, der: &str, x: i32, y: i32, right: i32, c
     let ty = y + (TITULO_H - GLYPH_H) / 2 - 2;
     let tw = cv.text_bold(texto, x, ty, ink().text);
     let dw = Canvas::text_width(der);
-    cv.hline(
-        x + tw + 12,
-        ty + GLYPH_H / 2,
-        right - x - tw - dw - 24,
-        ink().hairline,
-        1.0,
-    );
+    cv.hline(x + tw + 12, ty + GLYPH_H / 2, right - x - tw - dw - 24, ink().hairline, 1.0);
     cv.text(der, right - dw, ty, c);
 }
 
@@ -1174,13 +960,7 @@ impl State {
     /// reads the beacon's list again.
     pub(super) fn ident_key(&mut self, key: u32) -> bool {
         // The machine in focus, by its key: the list may change under it.
-        let antes = self
-            .panel
-            .ident
-            .foco
-            .checked_sub(PRIMERA)
-            .and_then(|k| self.panel.ident.cerca.get(k))
-            .map(|v| v.huella);
+        let antes = self.panel.ident.foco.checked_sub(PRIMERA).and_then(|k| self.panel.ident.cerca.get(k)).map(|v| v.huella);
         self.panel.ident.refresca();
         sigue(&mut self.panel.ident, antes);
         if self.panel.ident.tecleo.is_some() {
@@ -1219,9 +999,7 @@ impl State {
                 self.panel.alterna_entra(foco - PRIMERA)
             }
             KEY_SPACE if self.panel.busca.is_empty() => self.panel.ident_accion(),
-            KEY_ESC_WL
-                if self.panel.ident.confirma.is_some() || self.panel.ident.copia.is_some() =>
-            {
+            KEY_ESC_WL if self.panel.ident.confirma.is_some() || self.panel.ident.copia.is_some() => {
                 self.panel.ident.suelta();
                 self.panel.status.clear();
                 self.panel.tono = Tono::Plano;
@@ -1280,13 +1058,7 @@ impl State {
         // The rows as drawn, before the beacon's list is read again.
         let dibujadas: Vec<Huella> = self.panel.ident.cerca.iter().map(|v| v.huella).collect();
         let antes_top = self.panel.ident.top;
-        let foco_h = self
-            .panel
-            .ident
-            .foco
-            .checked_sub(PRIMERA)
-            .and_then(|k| dibujadas.get(k))
-            .copied();
+        let foco_h = self.panel.ident.foco.checked_sub(PRIMERA).and_then(|k| dibujadas.get(k)).copied();
         self.panel.ident.refresca();
         sigue(&mut self.panel.ident, foco_h);
         let Some(ll) = self.panel.ident.llaves() else {
@@ -1315,14 +1087,7 @@ impl State {
             };
             self.panel.ident.suelta();
             let en_celda = hit(celda_entra(il.filas[k], self.panel.lang), x, y);
-            if en_celda
-                && self
-                    .panel
-                    .ident
-                    .cerca
-                    .get(i)
-                    .is_some_and(|v| con_celda(&self.panel, v))
-            {
+            if en_celda && self.panel.ident.cerca.get(i).is_some_and(|v| con_celda(&self.panel, v)) {
                 self.panel.alterna_entra(i);
             } else if antes == i + PRIMERA {
                 self.panel.alterna_conocida(i);
@@ -1341,20 +1106,8 @@ pub(super) fn muestra(p: &mut Panel) {
     let hoy = faro::ahora();
     let dia = 86_400;
     let raiz = [0x5e; 32];
-    let firma = Aval::firmado(
-        &raiz,
-        Uso::Firma,
-        3,
-        hoy - 19 * dia,
-        llaves::publica_firma(&[0x6f; 32]),
-    );
-    let cifrado = Aval::firmado(
-        &raiz,
-        Uso::Cifrado,
-        1,
-        hoy - 2 * dia,
-        llaves::publica_cifrado(&[0x70; 64]),
-    );
+    let firma = Aval::firmado(&raiz, Uso::Firma, 3, hoy - 19 * dia, llaves::publica_firma(&[0x6f; 32]));
+    let cifrado = Aval::firmado(&raiz, Uso::Cifrado, 1, hoy - 2 * dia, llaves::publica_cifrado(&[0x70; 64]));
     p.ident.llavero = Some(Ok(Llavero {
         raiz: Identidad::de_semilla(&raiz),
         raiz_aqui: true,

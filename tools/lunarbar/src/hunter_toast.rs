@@ -332,7 +332,10 @@ fn card_h(c: &Card) -> i32 {
     let text = st.padding.top + app + LINE + body * LINE + btns + st.padding.bottom - 4;
     // An icon over or under the text adds its own band; one beside it only
     // makes the card taller when the text is shorter than the icon.
-    let beside = matches!(st.icon_location, IconLocation::Left | IconLocation::Right);
+    let beside = matches!(
+        st.icon_location,
+        IconLocation::Left | IconLocation::Right
+    );
     let icon = match (beside, c.icon.as_ref()) {
         (true, Some(pm)) => st.padding.vertical() + pm.height() as i32,
         _ => 0,
@@ -383,12 +386,7 @@ fn card_colors(style: &Style) -> ((Rgb, f32), (Rgb, f32), Rgb, Rgb) {
 }
 
 /// Paint the stack and return its hitboxes.
-fn draw(
-    cv: &mut Canvas,
-    origin: (i32, i32),
-    plan: &Plan,
-    hover: Option<Hit>,
-) -> Vec<(i32, i32, i32, i32, Hit)> {
+fn draw(cv: &mut Canvas, origin: (i32, i32), plan: &Plan, hover: Option<Hit>) -> Vec<(i32, i32, i32, i32, Hit)> {
     let t = notify::text(i18n::Lang::current());
     let mut hits = Vec::new();
     let x0 = origin.0 + M;
@@ -459,16 +457,7 @@ fn draw(
             let full = w - 2 * b;
             let pw = (i64::from(full) * i64::from(v) / 100) as i32;
             if pw > 0 {
-                plate_a(
-                    cv,
-                    x0 + b,
-                    y + b,
-                    pw,
-                    h - 2 * b,
-                    (radius - b).max(0),
-                    pc,
-                    pa,
-                );
+                plate_a(cv, x0 + b, y + b, pw, h - 2 * b, (radius - b).max(0), pc, pa);
             }
         }
         // The severity as a stripe down the left edge.
@@ -544,8 +533,8 @@ fn draw(
         // answer) filled in the severity's color.
         if !card.actions.is_empty() {
             let by = ly + 8 - 4;
-            let mut bx =
-                x0 + w - pad.right - i32::from(st.icon_location == IconLocation::Right) * slot_w;
+            let mut bx = x0 + w - pad.right
+                - i32::from(st.icon_location == IconLocation::Right) * slot_w;
             for (j, label) in card.actions.iter().rev() {
                 let label = wrap(label, 120, 1).pop().unwrap_or_default();
                 let bw = Canvas::text_width(&label) + 20;
@@ -596,21 +585,13 @@ pub(super) fn draw_notes_badge(
         n if n > 99 => "99+".to_string(),
         n => n.to_string(),
     };
-    let cw = if count.is_empty() {
-        0
-    } else {
-        Canvas::text_width(&count) + 6
-    };
+    let cw = if count.is_empty() { 0 } else { Canvas::text_width(&count) + 6 };
     let w = Canvas::text_width(label) + 16 + cw;
     if *rx - w < left_min {
         return (0, 0);
     }
     *rx -= w;
-    let pill = if hovered {
-        pal().pill_hover
-    } else {
-        pal().pill
-    };
+    let pill = if hovered { pal().pill_hover } else { pal().pill };
     plate(cv, *rx, btn_y, w, btn_h, 6, pill);
     let ty = btn_y + (btn_h - GLYPH_H) / 2;
     let col = if unseen > 0 { pal().text } else { pal().dim };
@@ -755,7 +736,11 @@ impl Toasts {
         }
         let size = style.max_icon_size.clamp(1, 256) as u32;
         let mut cache = self.icons.borrow_mut();
-        let names = [a.icon.as_str(), a.desktop_entry.as_str(), a.app.as_str()];
+        let names = [
+            a.icon.as_str(),
+            a.desktop_entry.as_str(),
+            a.app.as_str(),
+        ];
         for name in names.into_iter().filter(|n| !n.is_empty()) {
             // A program's name is a title (`Firefox`) and a file's is not,
             // so both spellings are tried; the theme lookup lowercases on
@@ -863,7 +848,8 @@ impl Toasts {
     /// The picture of the stack, written to `path` only when it changed.
     fn write_state_to(&mut self, path: &Path) {
         let plan = self.plan();
-        let visible: std::collections::HashSet<usize> = plan.cards.iter().map(|c| c.idx).collect();
+        let visible: std::collections::HashSet<usize> =
+            plan.cards.iter().map(|c| c.idx).collect();
         let snapshot = ctl::Snapshot {
             modes: self.modes.clone(),
             notes: self
@@ -1049,13 +1035,9 @@ impl State {
                     let (path, _) = lunarbar::notes::session_paths();
                     let targets: Vec<Alert> = match (all, self.toasts.find(id)) {
                         (true, _) => self.toasts.list.iter().map(|t| t.alert.clone()).collect(),
-                        (false, Some(i)) => self
-                            .toasts
-                            .list
-                            .get(i)
-                            .map(|t| t.alert.clone())
-                            .into_iter()
-                            .collect(),
+                        (false, Some(i)) => {
+                            self.toasts.list.get(i).map(|t| t.alert.clone()).into_iter().collect()
+                        }
                         (false, None) => Vec::new(),
                     };
                     for a in targets {
@@ -1085,11 +1067,7 @@ impl State {
                 };
                 let alert = Alert {
                     severity: Severity::parse(&e.severity).unwrap_or_default(),
-                    app: if e.app == "hunter" {
-                        String::new()
-                    } else {
-                        e.app
-                    },
+                    app: if e.app == "hunter" { String::new() } else { e.app },
                     title: e.title,
                     body: e.body,
                     ..Alert::default()
@@ -1136,8 +1114,7 @@ impl State {
             .ingest_spool(notify::pending(Path::new(notify::SPOOL)));
         self.toasts.expire(Instant::now());
         let (path, stamp) = lunarbar::notes::session_paths();
-        let unseen =
-            lunarbar::notes::unseen(&lunarbar::notes::load(&path), lunarbar::notes::seen(&stamp));
+        let unseen = lunarbar::notes::unseen(&lunarbar::notes::load(&path), lunarbar::notes::seen(&stamp));
         // The bar's chip reads this when it next draws, within the tick.
         self.toasts.unseen = unseen;
         self.toasts.write_state();
@@ -1503,11 +1480,7 @@ impl State {
             Act::DismissGroup => {
                 // The group this card belongs to, as the engine placed it.
                 let plan = self.toasts.plan();
-                let group = plan
-                    .cards
-                    .iter()
-                    .find(|c| c.idx == i)
-                    .map(|c| c.style.clone());
+                let group = plan.cards.iter().find(|c| c.idx == i).map(|c| c.style.clone());
                 let mut members: Vec<usize> = match group {
                     Some(_) => {
                         let notes: Vec<avisos::Notification> = self
@@ -1517,11 +1490,7 @@ impl State {
                             .map(|t| alerta::notification(t.id, &t.alert, t.when_ms))
                             .collect();
                         let laid = place::lay_out(&self.toasts.cfg, &notes, &self.toasts.modes);
-                        let mine = laid
-                            .items
-                            .iter()
-                            .find(|it| it.index == i)
-                            .map(|it| it.group);
+                        let mine = laid.items.iter().find(|it| it.index == i).map(|it| it.group);
                         laid.items
                             .iter()
                             .filter(|it| Some(it.group) == mine)
@@ -1572,17 +1541,17 @@ impl State {
             }
             Some(Hit::Action(i, j)) if button == BTN_LEFT => self.toast_action(i, j),
             Some(Hit::Card(i)) | Some(Hit::Close(i)) | Some(Hit::Action(i, _)) => {
-                let act =
-                    self.toasts
-                        .plan()
-                        .cards
-                        .iter()
-                        .find(|c| c.idx == i)
-                        .map(|c| match button {
-                            BTN_MIDDLE => c.style.on_button_middle.clone(),
-                            BTN_RIGHT => c.style.on_button_right.clone(),
-                            _ => c.style.on_button_left.clone(),
-                        });
+                let act = self
+                    .toasts
+                    .plan()
+                    .cards
+                    .iter()
+                    .find(|c| c.idx == i)
+                    .map(|c| match button {
+                        BTN_MIDDLE => c.style.on_button_middle.clone(),
+                        BTN_RIGHT => c.style.on_button_right.clone(),
+                        _ => c.style.on_button_left.clone(),
+                    });
                 match act {
                     Some(act) => self.toast_binding(i, &act),
                     None => return,
@@ -1668,7 +1637,9 @@ pub(super) fn draw_preview(cv: &mut Canvas, w: i32, h: i32) {
     };
     let toast = |alert, when_ms| Toast {
         alert,
-        source: Source::Kernel { key: String::new() },
+        source: Source::Kernel {
+            key: String::new(),
+        },
         when_ms,
         ..Toast::default()
     };
@@ -1732,7 +1703,10 @@ pub(super) fn draw_preview(cv: &mut Canvas, w: i32, h: i32) {
     let (sw, sh) = size(&plan);
     // The hover on the first button of the card nearest the bar, which is
     // the last one drawn.
-    let hot = plan.in_draw_order().last().map(|c| Hit::Action(c.idx, 0));
+    let hot = plan
+        .in_draw_order()
+        .last()
+        .map(|c| Hit::Action(c.idx, 0));
     draw(cv, (w - sw - 4, h - sh - 4), &plan, hot);
 }
 
@@ -1780,11 +1754,7 @@ mod tests {
             loaded: true,
             ..Toasts::default()
         };
-        assert_eq!(
-            t.cfg.problems,
-            vec![],
-            "la configuración del test no se lee"
-        );
+        assert_eq!(t.cfg.problems, vec![], "la configuración del test no se lee");
         t.list = list.to_vec();
         for (i, toast) in t.list.iter_mut().enumerate() {
             toast.when_ms = 1_000 + i as u64;
@@ -1820,8 +1790,7 @@ mod tests {
         );
         // Four more behind them, so the "+N" card is drawn too.
         for i in 0..4 {
-            t.list
-                .push(spool(&format!("x{i}"), alert(Severity::Info, "b", 0)));
+            t.list.push(spool(&format!("x{i}"), alert(Severity::Info, "b", 0)));
         }
         let plan = t.plan();
         assert_eq!(plan.hidden, 4);
@@ -2176,11 +2145,7 @@ mod tests {
         std::fs::write(dir.join("001"), ctl::encode(&ctl::Cmd::Reload)).unwrap();
         std::fs::write(dir.join("003"), "cualquier cosa\n").unwrap();
         let cmds = take_commands_in(&dir);
-        assert_eq!(
-            cmds,
-            [ctl::Cmd::Reload, ctl::Cmd::Restore],
-            "en orden de nombre"
-        );
+        assert_eq!(cmds, [ctl::Cmd::Reload, ctl::Cmd::Restore], "en orden de nombre");
         // Las nuestras se consumen; la ajena sigue ahí.
         assert!(take_commands_in(&dir).is_empty());
         assert!(dir.join("003").exists(), "lo que no escribimos no se borra");
@@ -2199,11 +2164,7 @@ mod tests {
         assert_eq!(s.modes, ["no-molestar"]);
         assert_eq!(s.notes.len(), 4, "las cuatro, no solo las visibles");
         let visibles: Vec<u32> = s.notes.iter().filter(|n| n.visible).map(|n| n.id).collect();
-        assert_eq!(
-            visibles,
-            [3, 4],
-            "las dos que caben, por su número de tarjeta"
-        );
+        assert_eq!(visibles, [3, 4], "las dos que caben, por su número de tarjeta");
         assert!(s.notes[0].actions.iter().any(|(k, _)| k == "a0"));
         // Un tick que no cambia nada no reescribe el fichero.
         let before = std::fs::metadata(&path).unwrap().len();
@@ -2231,11 +2192,7 @@ mod tests {
         // Y «la primera», sin número, es la que está pegada a la barra.
         assert_eq!(t.find(None), Some(1));
         assert_eq!(t.find(Some(2)), Some(0));
-        assert_eq!(
-            t.find(Some(99)),
-            None,
-            "un número que no existe no es nadie"
-        );
+        assert_eq!(t.find(Some(99)), None, "un número que no existe no es nadie");
     }
 
     #[test]
@@ -2271,11 +2228,7 @@ mod tests {
         let cfg = format!("icon-path={}\nmax-icon-size=32\n", dir.display());
         // The name the sender gave, its .desktop file's, and its own: the
         // three rungs of the ladder, one card each.
-        let names = [
-            ("firefox", "", ""),
-            ("", "firefox", ""),
-            ("", "", "Firefox"),
-        ];
+        let names = [("firefox", "", ""), ("", "firefox", ""), ("", "", "Firefox")];
         for (icon, entry, app) in names {
             let a = Alert {
                 icon: icon.into(),

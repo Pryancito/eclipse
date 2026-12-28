@@ -56,10 +56,7 @@ mod tests {
     #[test]
     fn the_entrance_starts_faint_and_off_its_place_and_lands_exactly() {
         if !on() {
-            assert!(
-                opening(Duration::ZERO, false).is_none(),
-                "LUNAR_FX=off is still"
-            );
+            assert!(opening(Duration::ZERO, false).is_none(), "LUNAR_FX=off is still");
             return;
         }
         let (k0, dy0) = opening(Duration::ZERO, false).unwrap();

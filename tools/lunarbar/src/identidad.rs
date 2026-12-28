@@ -200,9 +200,7 @@ pub fn verifica(id: &Identidad, msg: &[u8], sig: &[u8]) -> bool {
     let Ok(enc) = (&id.publica[..]).try_into() else {
         return false;
     };
-    VerifyingKey::<MlDsa87>::decode(enc)
-        .verify(msg, &sig)
-        .is_ok()
+    VerifyingKey::<MlDsa87>::decode(enc).verify(msg, &sig).is_ok()
 }
 
 /// `bytes` in base32 without padding.
@@ -276,11 +274,7 @@ pub fn de_base64(s: &str) -> Option<Vec<u8>> {
         }
         let mut n = 0u32;
         for &b in c {
-            let v = if b == b'=' {
-                0
-            } else {
-                B64.iter().position(|&x| x == b)? as u32
-            };
+            let v = if b == b'=' { 0 } else { B64.iter().position(|&x| x == b)? as u32 };
             n = n << 6 | v;
         }
         out.extend_from_slice(&n.to_be_bytes()[1..4 - relleno]);
@@ -336,12 +330,7 @@ pub fn semilla_de<const N: usize>(path: &Path) -> io::Result<Option<[u8; N]>> {
             .and_then(|(_, v)| de_base32(v.trim()))
             .and_then(|b| b.try_into().ok())
             .map(Some)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{}: semilla no válida", path.display()),
-                )
-            }),
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("{}: semilla no válida", path.display()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -361,9 +350,8 @@ pub fn publica(path: &Path) -> io::Result<Option<Identidad>> {
                 .flatten()
                 .and_then(de_base64)
                 .and_then(|b| Identidad::de_bytes(&b));
-            id.map(Some).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "clave pública no válida")
-            })
+            id.map(Some)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "clave pública no válida"))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
