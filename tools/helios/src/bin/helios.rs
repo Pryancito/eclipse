@@ -49,8 +49,8 @@ use lunarbar::look::Look;
 use lunarbar::proc::{map_shm_pool, pool_geometry};
 use wayland_client::{
     protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
+        wl_seat, wl_shm, wl_shm_pool, wl_surface,
     },
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
@@ -331,6 +331,42 @@ pub fn aviso_de_archivo(de: &str, bien: bool) -> lunarbar::hunter_notify::Alert 
     }
 }
 
+/// Lo que se dice al anclar una escena al escritorio, o al no poder.
+///
+/// **Y como se quita**, que es lo unico que lo dice: un widget no tiene teclado
+/// ni barra de titulo, asi que no hay donde poner un «ciérrame».
+pub fn aviso_del_widget(titulo: &str, bien: bool) -> lunarbar::hunter_notify::Alert {
+    let lang = Lang::current();
+    lunarbar::hunter_notify::Alert {
+        severity: if bien {
+            lunarbar::hunter_notify::Severity::Info
+        } else {
+            lunarbar::hunter_notify::Severity::Warn
+        },
+        app: "Helios".into(),
+        title: lang
+            .s(if bien {
+                Key::helios_anchored
+            } else {
+                Key::helios_anchored_failed
+            })
+            .to_string(),
+        body: if bien {
+            format!("{titulo} — {}", lang.s(Key::helios_anchored_body))
+        } else {
+            titulo.to_string()
+        },
+        ..Default::default()
+    }
+}
+
+fn avisa_del_widget(titulo: &str, bien: bool) {
+    let _ = lunarbar::hunter_notify::post(
+        std::path::Path::new(lunarbar::hunter_notify::SPOOL),
+        &aviso_del_widget(titulo, bien),
+    );
+}
+
 fn avisa_de_archivo(de: &str, bien: bool) {
     let _ = lunarbar::hunter_notify::post(
         std::path::Path::new(lunarbar::hunter_notify::SPOOL),
@@ -404,7 +440,7 @@ fn ayuda() {
     eprintln!(
         "usage: helios [--palabra PALABRA | --ventana FICHERO]\n\
                        [--dump SALIDA[:WxH]] [--instante SEGUNDOS]\n\
-                       [--estado | --cache | --olvidar PALABRA | --gpu]\n\
+                       [--widget RINCON] [--estado | --cache | --olvidar PALABRA | --gpu]\n\
          \n\
          With no argument it opens the box: type a word and its window appears."
     );
@@ -492,6 +528,10 @@ pub const KEY_V_WL: u32 = 47;
 /// pidio Moebius el 28-dic.
 pub const KEY_S_WL: u32 = 31;
 
+/// La `A` de **anclar**: `Super+A` clava esta escena en el escritorio como
+/// widget. En US y en ES esta en la misma tecla fisica, como la `S` y la `V`.
+pub const KEY_A_WL: u32 = 30;
+
 /// Segundos que la pregunta de pisar un fichero se queda en pantalla.
 pub const PERMISO_SEGUNDOS: u32 = 30;
 
@@ -544,6 +584,7 @@ fn main() {
     let mut sobre: Option<String> = None;
     let mut salida: Option<String> = None;
     let mut retoca: Option<u32> = None;
+    let mut widget: Option<helios::widget::Rincon> = None;
     let mut pasos: Vec<String> = Vec::new();
     let mut imagenes: Vec<String> = Vec::new();
     let mut i = 0;
@@ -566,6 +607,9 @@ fn main() {
             // que ya se dieron (que son la clave de la cache).
             // Imagenes que el modelo tiene que mirar, una por bandera.
             "--imagen" => imagenes.push(valor()),
+            // **Anclar la escena al escritorio** en vez de abrirla como
+            // ventana, en el rincon que se diga: ver `helios::widget`.
+            "--widget" => widget = Some(helios::widget::Rincon::de(&valor())),
             "--sobre" => sobre = Some(valor()),
             // **El elemento señalado**: solo ese cambia. Lo pone la ventana
             // cuando se ha pinchado uno con Ctrl.
@@ -578,6 +622,10 @@ fn main() {
                     .filter(|p| !p.is_empty())
                     .collect()
             }
+            // **Quitar los widgets anclados.** Es lo unico que puede: un
+            // widget no tiene teclado ni barra de titulo.
+            "--quitar-widgets" => return quitar_widgets(),
+            "--widgets" => return listar_widgets(),
             "--estado" => return estado(),
             "--cache" => return listar_cache(),
             "--gpu" => return gpu(),
@@ -667,6 +715,7 @@ fn main() {
             j,
             imagenes,
             creciendo.then(|| fichero.clone()).flatten(),
+            widget,
         );
     }
     if volcado.is_some() {
@@ -686,6 +735,40 @@ fn main() {
     // Un retoque sin escena de partida no apunta a nada.
     let retoca = retoca.filter(|_| !base.trim().is_empty());
     caja(base, pasos, salida, imagenes, retoca);
+}
+
+/// `--widgets`: lo que hay anclado al escritorio ahora mismo.
+fn listar_widgets() {
+    let puestos = helios::widget::puestos();
+    if puestos.is_empty() {
+        println!("nothing is anchored to the desktop");
+        return;
+    }
+    for (pid, rincon, titulo) in puestos {
+        println!("{pid}\t{rincon}\t{titulo}");
+    }
+}
+
+/// `--quitar-widgets`: quitarlos todos.
+///
+/// **Un `SIGTERM`, no un `SIGKILL`**: el widget borra su marca al salir, y uno
+/// matado a lo bruto deja la suya, que luego hay que limpiar de otra manera.
+fn quitar_widgets() {
+    let puestos = helios::widget::puestos();
+    if puestos.is_empty() {
+        println!("nothing is anchored to the desktop");
+        return;
+    }
+    let mut n = 0;
+    for (pid, _, titulo) in &puestos {
+        if unsafe { libc::kill(*pid as libc::pid_t, libc::SIGTERM) } == 0 {
+            println!("removed: {titulo}");
+            n += 1;
+        } else {
+            eprintln!("helios: widget {pid} would not go away");
+        }
+    }
+    println!("{n} of {} removed", puestos.len());
 }
 
 fn estado() {
@@ -1747,6 +1830,15 @@ struct Ventana {
     /// ventana sigue viva y dibujando mientras el modelo trabaja, y lo que el
     /// usuario ve entretanto es el cajetin de siempre.
     hijo: Option<(std::process::Child, std::path::PathBuf)>,
+    /// **El rincon donde esta anclada, cuando es un WIDGET** y no una ventana.
+    ///
+    /// Lo pidio Moebius el 28-dic: anclar un reloj o un medidor al escritorio.
+    /// Un widget es la misma escena en una capa del escritorio en vez de en una
+    /// ventana: ver [`helios::widget`].
+    rincon: Option<helios::widget::Rincon>,
+    /// La capa del escritorio y su superficie, cuando es un widget.
+    capa: Option<ZwlrLayerShellV1>,
+    capa_sup: Option<ZwlrLayerSurfaceV1>,
     /// Si el Control esta pulsado: **con el, un clic SEÑALA en vez de pulsar**.
     ctrl: bool,
     /// **El elemento señalado**, por su sitio en la lista, cuando hay uno.
@@ -1823,6 +1915,31 @@ impl Ventana {
         }
     }
 
+    /// **Donde un widget acepta clics**, dicho al compositor.
+    ///
+    /// Solo donde la escena puso un control: ver [`helios::widget::donde_se_pulsa`].
+    /// Lo demas lo atraviesan, porque un widget ocupa un rincon del escritorio
+    /// para siempre y un trozo de pantalla que se traga los clics es un trozo
+    /// de pantalla muerto.
+    ///
+    /// Una ventana normal NO lleva region: ahi la de por defecto, que es toda
+    /// la superficie, es la que se quiere.
+    fn region_de_clics(&self, qh: &QueueHandle<Ventana>) {
+        if self.rincon.is_none() {
+            return;
+        }
+        let (Some(comp), Some(sup)) = (self.compositor.as_ref(), self.superficie.as_ref()) else {
+            return;
+        };
+        let es = escalada(&self.es, self.w, self.h);
+        let region = comp.create_region(qh, ());
+        for (x, y, w, h) in helios::widget::donde_se_pulsa(&es, &self.estado) {
+            region.add(x, y, w, h);
+        }
+        sup.set_input_region(Some(&region));
+        region.destroy();
+    }
+
     /// La escena tal como va a la pantalla: al tamaño de la ventana y, si hay
     /// algo señalado, con su marco. **El marco se pone despues de escalar**, o
     /// se escalaria tambien su grosor y en una ventana pequeña no se veria.
@@ -1866,9 +1983,24 @@ impl Ventana {
         let Some(el) = helios::estado::pulsado(&es, &self.estado, x, y).cloned() else {
             return;
         };
+        // **Un tablero es lo unico en lo que importa DONDE se pulso dentro de
+        // el**, y no solo que se pulso: una tecla hace lo mismo se le de en una
+        // esquina o en el centro, y una casilla no. Por eso la pulsacion de un
+        // juego lleva el punto y la de todo lo demas sigue siendo el elemento a
+        // secas.
+        if el.clase() == Some(helios::escena::Tipo::Juego) {
+            if let Some((cx, cy, w, h)) = helios::estado::caja(&el, &self.estado) {
+                if self.estado.juega_en(&el.nombre, w, h, x - cx, y - cy) {
+                    self.repinta = true;
+                    self.recuerda();
+                }
+            }
+            return;
+        }
         if self.estado.pulsa(&el) {
             self.repinta = true;
             self.recuerda();
+            self.habla_por_los_canales();
         }
         // Escribir en el disco lo hace la VENTANA, no el estado: es la que
         // puede pedir permiso para pisar un fichero y seguir dibujando.
@@ -1945,6 +2077,46 @@ impl Ventana {
             Err(e) => {
                 eprintln!("helios: it could not be saved as a program: {e}");
                 avisa(&nombre, false);
+            }
+        }
+    }
+
+    /// **Anclar esta escena al escritorio: Super+A.**
+    ///
+    /// Lo pidio Moebius el 28-dic: «anclar un reloj o un medidor de CPU al
+    /// fondo». Abre la MISMA escena como widget -- otro proceso, con
+    /// `--widget` -- y cierra esta ventana: lo que se queria era tenerla en el
+    /// escritorio, no tenerla dos veces.
+    ///
+    /// **Va por la cadena de pasos, no por el JSON**, igual que guardarla como
+    /// programa: esa escena esta en la cache bajo esa cadena, asi que el widget
+    /// la lee de disco y no vuelve a usar la IA. Una escena sin pasos (abierta
+    /// de un fichero con `--ventana`) no se puede anclar asi, y lo dice.
+    fn ancla_en_el_escritorio(&mut self) {
+        // Un widget no tiene teclado, asi que esto solo pasa en una ventana.
+        let pasos = self.clave_de_memoria();
+        if pasos.is_empty() {
+            eprintln!("helios: this scene has no words behind it, so it cannot be anchored");
+            return;
+        }
+        let propio = std::env::current_exe().unwrap_or_else(|_| "/usr/local/bin/helios".into());
+        let rincon = helios::widget::Rincon::default();
+        match std::process::Command::new(propio)
+            .arg("--palabra")
+            .arg(&pasos)
+            .arg("--widget")
+            .arg(rincon.nombre())
+            .spawn()
+        {
+            Ok(_) => {
+                eprintln!("helios: anchored to the desktop ({})", rincon.nombre());
+                avisa_del_widget(&self.es.titulo, true);
+                // La ventana se va: la escena ya esta en el escritorio.
+                self.hecho = true;
+            }
+            Err(e) => {
+                eprintln!("helios: it could not be anchored: {e}");
+                avisa_del_widget(&self.es.titulo, false);
             }
         }
     }
@@ -2035,6 +2207,7 @@ impl Ventana {
         if self.estado.pulsa(&el) {
             self.repinta = true;
             self.recuerda();
+            self.habla_por_los_canales();
         }
         // Escribir en el disco lo hace la VENTANA, no el estado: es la que
         // puede pedir permiso para pisar un fichero y seguir dibujando.
@@ -2181,6 +2354,23 @@ impl Ventana {
     /// cientos de bytes: lo que no se guarda por cuadro es el reloj, que
     /// avanza solo y escribiria veinte veces por segundo. El suyo se guarda al
     /// cerrar la ventana.
+    /// **Decir por los canales lo que esta escena tenga que decir.**
+    ///
+    /// Publicar lo hace la VENTANA y no el estado, como escribir un fichero:
+    /// el estado es puro, y lo que puede fallar (una carpeta que no se deja
+    /// crear, un disco lleno) se dice en el log y no rompe la ventana.
+    fn habla_por_los_canales(&mut self) {
+        for (canal, texto) in self.estado.por_publicar() {
+            match helios::canal::publica(&canal, &texto) {
+                Ok(()) => {
+                    eprintln!("helios: said {} characters on «{canal}»", texto.len());
+                    self.estado.publicado(&canal, &texto);
+                }
+                Err(e) => eprintln!("helios: could not speak on «{canal}»: {e}"),
+            }
+        }
+    }
+
     fn recuerda(&self) {
         let clave = self.clave_de_memoria();
         if !clave.is_empty() {
@@ -2189,6 +2379,10 @@ impl Ventana {
     }
 
     fn configurar(&mut self, qh: &QueueHandle<Ventana>) {
+        // La region de clics de un widget se rehace aqui: depende del tamaño,
+        // que es lo que acaba de decidirse, y de la escena, que puede haber
+        // cambiado al afinarla.
+        self.region_de_clics(qh);
         let Some(shm) = self.shm.clone() else { return };
         let (pw, ph) = self.pendiente;
         let (iw, ih) = cabe_en_la_pantalla(self.es.ancho, self.es.alto, self.pantalla);
@@ -2375,12 +2569,21 @@ fn dice_la_tarjeta(nombre: Option<&str>, habia_dmabuf: bool) {
 #[cfg(not(feature = "gpu"))]
 fn dice_la_tarjeta(_: Option<&str>, _: bool) {}
 
+/// Si llego un `SIGTERM`. Lo unico que un manejador de señal puede tocar sin
+/// riesgo es esto, asi que el trabajo lo hace el bucle al mirarlo.
+static SE_VA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn manejar_sigterm(_: libc::c_int) {
+    SE_VA.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn ventana(
     es: Escena,
     pasos: Vec<String>,
     json: String,
     imagenes: Vec<String>,
     creciendo: Option<String>,
+    rincon: Option<helios::widget::Rincon>,
 ) {
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
@@ -2406,6 +2609,9 @@ fn ventana(
         pasos,
         json,
         imagenes,
+        rincon,
+        capa: None,
+        capa_sup: None,
         logo: false,
         ctrl: false,
         senalado: None,
@@ -2461,16 +2667,71 @@ fn ventana(
     if queue.roundtrip(&mut st).is_err() {
         std::process::exit(1);
     }
-    let (Some(comp), Some(wm)) = (st.compositor.clone(), st.wm.clone()) else {
-        eprintln!("helios: the compositor has no xdg-shell");
+    let Some(comp) = st.compositor.clone() else {
+        eprintln!("helios: the compositor has no wl_compositor");
         std::process::exit(1);
     };
     let sup = comp.create_surface(&qh, ());
-    let xs = wm.get_xdg_surface(&sup, &qh, ());
-    let top = xs.get_toplevel(&qh, ());
-    top.set_title(titulo);
-    top.set_app_id("helios".into());
-    top.set_min_size(VENTANA_MIN_W, VENTANA_MIN_H);
+    // **Un widget nace en una CAPA del escritorio, no en una ventana.** Lo
+    // pidio Moebius el 28-dic. La escena, el pintor y el estado son los mismos:
+    // lo que cambia es el envoltorio de Wayland.
+    let mut xdg = None;
+    if let Some(r) = st.rincon {
+        let Some(capa) = st.capa.clone() else {
+            eprintln!(
+                "helios: the compositor has no wlr-layer-shell, so a scene cannot be \
+                 anchored to the desktop. It still opens as a window without «--widget»."
+            );
+            std::process::exit(1);
+        };
+        let cs = capa.get_layer_surface(
+            &sup,
+            None,
+            // **Bottom y no Overlay**: un widget vive en el escritorio, por
+            // encima del fondo y por DEBAJO de las ventanas. En Overlay taparia
+            // lo que se esta usando, que es justo lo contrario de un widget.
+            zwlr_layer_shell_v1::Layer::Bottom,
+            "helios-widget".into(),
+            &qh,
+            (),
+        );
+        cs.set_size(w0, h0);
+        let (arriba, abajo, izq, der) = r.lados();
+        let mut anclas = Anchor::empty();
+        for (si, cual) in [
+            (arriba, Anchor::Top),
+            (abajo, Anchor::Bottom),
+            (izq, Anchor::Left),
+            (der, Anchor::Right),
+        ] {
+            if si {
+                anclas |= cual;
+            }
+        }
+        cs.set_anchor(anclas);
+        let (ma, md, mb, mi) = r.margenes();
+        cs.set_margin(ma, md, mb, mi);
+        // **Cero, no -1**: cero es «no reservo sitio para mi, pero respeto el
+        // que han reservado otros», asi que el widget se coloca dentro de lo
+        // que dejan las barras en vez de debajo de ellas.
+        cs.set_exclusive_zone(0);
+        // Un widget no roba el teclado: lo que se escribe es para la ventana
+        // que tenga el foco, no para el reloj del rincon.
+        cs.set_keyboard_interactivity(KeyboardInteractivity::None);
+        st.capa_sup = Some(cs);
+    } else {
+        let Some(wm) = st.wm.clone() else {
+            eprintln!("helios: the compositor has no xdg-shell");
+            std::process::exit(1);
+        };
+        let xs = wm.get_xdg_surface(&sup, &qh, ());
+        let top = xs.get_toplevel(&qh, ());
+        top.set_title(titulo);
+        top.set_app_id("helios".into());
+        top.set_min_size(VENTANA_MIN_W, VENTANA_MIN_H);
+        st.toplevel = Some(top);
+        xdg = Some(xs);
+    }
     sup.commit();
     // The card takes the window here, before the first configure, so that the
     // very first frame is already drawn on it. Everything this can fail at
@@ -2483,9 +2744,14 @@ fn ventana(
     #[cfg(not(feature = "gpu"))]
     dice_la_tarjeta(None, st.dmabuf);
     st.superficie = Some(sup);
-    st.xdg = Some(xs);
-    st.toplevel = Some(top);
+    st.xdg = xdg;
     st.pendiente = (w0 as i32, h0 as i32);
+    // **La marca de que este widget esta puesto.** Es la lista que lee
+    // `--quitar-widgets`, que es lo unico que lo puede quitar: ver
+    // `helios::widget`.
+    let marca = st
+        .rincon
+        .and_then(|r| helios::widget::apuntate(std::process::id(), r, &st.es.titulo));
     if queue.roundtrip(&mut st).is_err() {
         std::process::exit(1);
     }
@@ -2507,7 +2773,22 @@ fn ventana(
     // whose time changes because it repainted, is a window whose stopwatch
     // never starts.
     let abierta = Instant::now();
-    while !st.hecho {
+    // **Un `SIGTERM` tiene que SALIR del bucle, no matar el proceso**, o la
+    // marca de este widget se queda en la carpeta y `--widgets` enseña uno que
+    // ya no esta. Es lo que manda `--quitar-widgets`.
+    if st.rincon.is_some() {
+        unsafe {
+            libc::signal(
+                libc::SIGTERM,
+                manejar_sigterm as *const () as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGINT,
+                manejar_sigterm as *const () as libc::sighandler_t,
+            );
+        }
+    }
+    while !st.hecho && !SE_VA.load(std::sync::atomic::Ordering::Relaxed) {
         let espera = if animada {
             16
         } else if st.estado.andando() || st.creciendo.is_some() {
@@ -2554,6 +2835,14 @@ fn ventana(
     // Y al cerrar, otra vez: es lo que guarda los segundos de un «reloj»,
     // que avanza sin que nadie pulse nada.
     st.recuerda();
+    // La marca se va con el widget: una lista de widgets con uno que ya no esta
+    // es peor que no tener lista.
+    if let Some(m) = marca {
+        let _ = std::fs::remove_file(m);
+    }
+    if let Some(c) = st.capa_sup.take() {
+        c.destroy();
+    }
     if let Some(t) = st.toplevel.take() {
         t.destroy();
     }
@@ -2585,6 +2874,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Ventana {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => st.wm = Some(reg.bind(name, version.min(2), qh, ())),
+                // Solo hace falta para anclarse: una ventana normal no la usa,
+                // y un compositor sin ella sigue abriendo ventanas.
+                "zwlr_layer_shell_v1" => st.capa = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_seat" if st.seat.is_none() => {
                     st.seat = Some(reg.bind(name, version.min(5), qh, ()))
                 }
@@ -2764,6 +3056,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
                     (true, Some(1)) => st.afina(),
                     (true, Some(_)) => st.deshace(),
                     (true, None) if key == KEY_S_WL => st.guarda_como_programa(),
+                    (true, None) if key == KEY_A_WL => st.ancla_en_el_escritorio(),
                     _ if key == KEY_ESC_WL => st.hecho = true,
                     _ => st.pulsa_tecla(key),
                 }
@@ -2773,6 +3066,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
 }
 
 wayland_client::delegate_noop!(Ventana: ignore wl_compositor::WlCompositor);
+wayland_client::delegate_noop!(Ventana: ignore wl_region::WlRegion);
+wayland_client::delegate_noop!(Ventana: ignore ZwlrLayerShellV1);
 wayland_client::delegate_noop!(Ventana: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(Ventana: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(Ventana: ignore wl_surface::WlSurface);
@@ -2780,6 +3075,43 @@ wayland_client::delegate_noop!(Ventana: ignore wl_surface::WlSurface);
 /// mide la escena, su tamaño es el de lo que dibujo, y una escena grande
 /// pedia una ventana que no cabe en el monitor: el compositor la recorta y lo
 /// que se pierde es justo el borde de abajo.
+/// **La capa de un widget.** El `configure` dice el tamaño que el compositor le
+/// da, igual que el de una ventana, y `closed` es que el escritorio se lo
+/// lleva: un widget que siguiera dibujando contra una capa cerrada es un
+/// proceso que no se entera de que ya no esta en pantalla.
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for Ventana {
+    fn event(
+        st: &mut Self,
+        cs: &ZwlrLayerSurfaceV1,
+        ev: zwlr_layer_surface_v1::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Ventana>,
+    ) {
+        match ev {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                cs.ack_configure(serial);
+                // **Un cero es «el que pediste»**, no «ninguno»: la capa
+                // contesta cero en el lado que no fija, y tomarlo al pie de la
+                // letra deja el widget sin superficie.
+                if width > 0 {
+                    st.pendiente.0 = width as i32;
+                }
+                if height > 0 {
+                    st.pendiente.1 = height as i32;
+                }
+                st.configurar(qh);
+            }
+            zwlr_layer_surface_v1::Event::Closed => st.hecho = true,
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<wl_output::WlOutput, ()> for Ventana {
     fn event(
         st: &mut Self,

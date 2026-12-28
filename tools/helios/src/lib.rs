@@ -48,6 +48,8 @@ pub mod anidado;
 pub mod archivos;
 pub mod atlas;
 pub mod cache;
+/// Los canales: por donde se hablan dos ventanas.
+pub mod canal;
 /// Reading ollama's answer while it is still arriving, which is what a
 /// percentage needs.
 pub mod corriente;
@@ -70,6 +72,8 @@ pub mod imagen;
 /// the image is built with.
 #[cfg(feature = "compositor")]
 pub mod importa;
+/// Las reglas de los juegos que Helios sabe jugar: la escena solo dice cual.
+pub mod juego;
 pub mod medidas;
 /// Lo que una ventana se acuerda de una vez para la siguiente.
 pub mod memoria;
@@ -89,3 +93,5 @@ pub mod revision;
 /// The device, the surface and the pipelines. Only with the `gpu` feature.
 #[cfg(feature = "gpu")]
 pub mod tarjeta;
+/// Una escena anclada al escritorio en vez de abierta como ventana.
+pub mod widget;

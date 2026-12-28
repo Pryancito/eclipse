@@ -1579,6 +1579,21 @@ strings! {
     },
     helios_overwrite_yes => { es: "sobrescribir", en: "overwrite" },
     helios_overwrite_no => { es: "dejarlo", en: "leave it" },
+    // Anclar una escena al escritorio como widget (Super+A), y como quitarla:
+    // un widget no tiene teclado ni barra de titulo, asi que esto es lo unico
+    // que dice como se quita.
+    helios_anchored => {
+        es: "anclado al escritorio",
+        en: "anchored to the desktop",
+    },
+    helios_anchored_body => {
+        es: "se quita con «helios --quitar-widgets»",
+        en: "remove it with «helios --quitar-widgets»",
+    },
+    helios_anchored_failed => {
+        es: "no se pudo anclar al escritorio",
+        en: "it could not be anchored to the desktop",
+    },
     helios_file_saved => { es: "guardado", en: "saved" },
     helios_file_failed => { es: "no se pudo guardar", en: "it could not be saved" },
     helios_tune_hint => {

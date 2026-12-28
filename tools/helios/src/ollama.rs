@@ -234,6 +234,8 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          you describe what is drawn.\n\n\
          Rules:\n\
          - Answer with the scene object alone, matching the schema. No prose, no comments.\n\
+         - Write it COMPACT: no line breaks and no indentation between keys. Every space \
+         you type is a token that the drawing could have used.\n\
          - Every measurement comes from Helios, never from you. To show one, bind it: a \
          «barra» or a «grafica» names a series in «serie», and a «texto» may contain any \
          of these holes, where «_max» and «_min» are the highest and the lowest of the \
@@ -309,6 +311,18 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          - **And a key can SAVE**: a «guarda» writes what the field «destino» holds into \
          the file «de». So a notepad is one «campo» to type in and one «boton» that saves \
          it, and a shopping list is that plus a «lista» showing the same file.\n\
+         - **A «juego» is a BOARD whose rules Helios brings**: «juego» says which one \
+         (the schema lists them), and the squares, the turns and who has won are Helios' \
+         business, not yours. You draw where the board goes and how big -- it is square \
+         inside whatever box you give it -- and what it says around it. Its «nombre» is a \
+         hole: «{tablero}» is the score, which is whose turn it is, or how many mines are \
+         left, or who won. A «borra» key aimed at the board starts another round.\n\
+         - **Two WINDOWS can talk, over a «canal»**: a named channel. Give a «campo» a \
+         «canal» and what it holds goes out on that channel, and whatever comes in on \
+         it goes into the field -- so the same channel in two windows keeps them saying \
+         the same thing. A «traza» DRAWS the numbers coming in on its «canal», the way a \
+         «grafica» draws a measurement. Use a channel only when the scene is meant to \
+         talk to another window; a scene that is one window needs none.\n\
          - A field's name is also a hole: «{pantalla}» anywhere in a text is what the \
          field called «pantalla» holds right now. Leave «nombre», «accion», «destino» and \
          «valor» out of a scene that is only to be looked at.\n\
@@ -629,6 +643,10 @@ pub fn generar(
     // **Un modelo que razona gasta la ventana pensando.** Apagarlo es un campo
     // de primer nivel, no una opcion, y mandarselo a un modelo que NO razona
     // es un 400: por eso se pregunta antes que sabe hacer.
+    // La ventana que se pide, de una vez: la del texto mas lo que ocupa mirar.
+    // Se guarda porque es tambien lo que hay que decir si la respuesta se
+    // corta.
+    let ventana = ventana_para(cfg, &prompt) + por_mirar(miradas.len());
     let cuerpo = serde_json::json!({
         "model": cfg.modelo,
         "prompt": prompt,
@@ -667,7 +685,7 @@ pub fn generar(
             // **La ventana, dicha a proposito.** El defecto de ollama son 4096
             // y la instruccion sola ocupa ~1700: la escena se cortaba a mitad
             // y llegaba vacia.
-            "num_ctx": ventana_para(cfg, &prompt) + por_mirar(miradas.len()),
+            "num_ctx": ventana,
             // Y el tope de generacion DENTRO de esa ventana, o se contradicen:
             // pedir mas fichas de las que caben es pedir que se corte.
             // El tope de GENERACION no cambia por mirar: lo que ocupa una
@@ -771,7 +789,7 @@ pub fn generar(
                     return Err(Fallo {
                         queja: format!(
                             "{}. The scene it sent: «{}»",
-                            por_que_se_corto(&e, &corte, gasto, cfg),
+                            por_que_se_corto(&e, &corte, gasto, cfg, ventana),
                             asomo(&bruto, 160)
                         ),
                         bruto: bruto.clone(),
@@ -938,7 +956,8 @@ pub fn instruccion_del_plano(
          drawing yet: you are deciding what parts the window has and where each one \
          goes, so that each part can be drawn on its own afterwards.\n\n\
          Rules:\n\
-         - Answer with the plan object alone, matching the schema. No prose.\n\
+         - Answer with the plan object alone, matching the schema. No prose. Compact, \
+         with no indentation.\n\
          - A zone is a rectangle of the window with a name and a sentence saying what \
          goes in it. Whoever draws that zone will read ONLY that sentence, so say what \
          is in it, not what is around it.\n\
@@ -1018,14 +1037,31 @@ pub fn planear(
 /// Moebius el 27-dic: su calculadora cientifica se quedo a mitad y lo que puso
 /// el cajetin fue el error de serde. Si el modelo se quedo sin sitio, eso es lo
 /// que hay que decir, porque la cura es otra.
-pub fn por_que_se_corto(e: &str, corte: &str, gasto: (u32, u32), cfg: &Config) -> String {
+pub fn por_que_se_corto(
+    e: &str,
+    corte: &str,
+    gasto: (u32, u32),
+    cfg: &Config,
+    ventana: u32,
+) -> String {
     let (p, g) = gasto;
-    if corte == "length" || (p + g > 0 && p + g >= cfg.ctx) {
+    if corte == "length" || (p + g > 0 && p + g >= ventana.max(cfg.ctx)) {
+        // **La ventana que se PIDIO, no `HELIOS_CTX`.** Decia el segundo, y con
+        // una imagen delante los dos numeros no son el mismo: Moebius vio
+        // «3547 y 4765 contra una ventana de 8192», que suman menos de 8192 y
+        // aun asi se corto, porque lo que ocupa mirar la imagen no sale en
+        // ninguno de los dos. Un mensaje que no cuadra cuesta un viaje de ida
+        // y vuelta para entenderlo.
+        let mirando = ventana.saturating_sub(cfg.ctx);
         return format!(
             "the answer was cut short for lack of room: {p} tokens of instruction and \
-             {g} of answer against a window of {}. Ask for something simpler, or raise \
-             HELIOS_CTX",
-            cfg.ctx
+             {g} of answer against a window of {ventana}{}. Ask for something simpler, \
+             or raise HELIOS_CTX",
+            if mirando > 0 {
+                format!(" (of which about {mirando} are for looking at the picture)")
+            } else {
+                String::new()
+            }
         );
     }
     e.to_string()
@@ -1069,11 +1105,20 @@ pub fn fichas_de(texto: &str) -> u32 {
 ///
 /// Una imagen no ocupa caracteres, ocupa **fichas de vision**: los modelos de
 /// esta familia trocean cada una en cuadros y cada cuadro son cientos de
-/// fichas, y con el troceado fino de una captura alargada son mas. Mil por
-/// imagen se queda corto pocas veces y sobra barato; quedarse corto es la
-/// escena vacia que vio Moebius el 27-dic.
+/// fichas, y con el troceado fino de una captura grande son muchos cuadros.
+///
+/// **Eran 1024 y se quedaban cortas.** Lo vio Moebius el 28-dic: componiendo
+/// «calculadora» a partir de una captura, la zona de los botones se corto con
+/// 3547 fichas de instruccion y 4765 de respuesta. Esas dos solas caben; lo que
+/// no cabia era la suma con lo que ocupaba MIRAR, que no se cuenta en el
+/// prompt y por eso no se ve en esos dos numeros. Una captura de una interfaz
+/// densa se trocea en cuadro global mas cuatro trozos, y eso ya pasa de mil.
+///
+/// 2560 es ese reparto con aire: quedarse corto corta la escena a mitad, y
+/// pasarse solo cuesta ventana de contexto, que es memoria de una tarjeta que
+/// ya tiene el modelo cargado -- pero acotada por [`MAX_CTX`].
 pub fn por_mirar(cuantas: usize) -> u32 {
-    (cuantas as u32).saturating_mul(1024)
+    (cuantas as u32).saturating_mul(2560)
 }
 
 /// Lo que se le añade a la instruccion cuando hay imagenes que mirar.

@@ -807,6 +807,39 @@ lo que se quería mover se movía, y de paso se movían otras diez cosas.
   rodea, así que no entra en la escena que se guarda, ni en la que se le manda
   al modelo, ni en la que se mira al pulsar.
 
+### Widgets: una escena anclada al escritorio
+
+Lo sexto de la lista. Un widget es **la misma escena de siempre** —el mismo
+JSON, el mismo pintor, el mismo estado— puesta en una capa del escritorio en
+vez de en una ventana. Cualquier cosa que Helios sepa componer se puede anclar,
+y un reloj anclado sigue contando igual.
+
+- **`Super`+`A` ancla** la ventana de ahora y la cierra: lo que se quería era
+  tenerla en el escritorio, no tenerla dos veces. Va por la cadena de palabras,
+  como guardarla en el menú, así que el widget lee la escena de la caché y **no
+  vuelve a usar la IA**.
+- `helios --palabra «…» --widget abajo-derecha` hace lo mismo desde la línea de
+  órdenes. Los rincones son nueve: las cuatro esquinas, los cuatro lados y el
+  centro, con 16 px de margen en el lado al que se pega.
+- **Capa `bottom`, no `overlay`**: un widget vive en el escritorio, por encima
+  del fondo y **por debajo de las ventanas**. Y con zona exclusiva 0, que es «no
+  reservo sitio para mí pero respeto el de los demás»: se coloca dentro de lo
+  que dejan las barras, no debajo de ellas.
+- **Los clics lo atraviesan salvo donde la escena puso un control.** Un widget
+  ocupa un rincón para siempre, así que si parase los clics ese trozo de
+  pantalla quedaría muerto; pero un medidor con un botón tiene que poder
+  pulsarse. La región de entrada son las cajas de los elementos con acción, y
+  nada más: un reloj pelado no tiene ninguna.
+- **No tiene teclado**: lo que se escribe es para la ventana con el foco, no
+  para el reloj del rincón. Por eso tampoco hay donde poner un «ciérrame», y
+  cada widget apunta su pid en `$XDG_RUNTIME_DIR/helios-widgets`:
+  `helios --widgets` los lista y **`helios --quitar-widgets` los quita** (con
+  `SIGTERM`, que les deja borrar su marca al salir).
+
+Probado aquí contra un compositor de verdad, sin pantalla: la capa sale en
+(16, 16) anclada arriba a la izquierda y en (584, 504) abajo a la derecha, de
+200x80 en una pantalla de 800x600, y pintada.
+
 ### Cuándo puede decir que no sabe
 
 **La puerta del «no sé» está cerrada en la primera pasada.** Con ella abierta
@@ -821,6 +854,26 @@ Se abre después, y sólo cuando hay algo que preguntar: si lo que compuso
 ventana que había delante), se le pregunta otra vez con la puerta abierta y la
 escena sospechosa delante. Entonces dice que no sabe y por qué, con sus propias
 palabras. Cuesta una generación y **sólo se paga en el caso malo**.
+
+### El lienzo crece, pero no se le quita el margen
+
+`ajusta_el_lienzo` mide lo dibujado y pone la ventana de ese tamaño. **Crecer,
+siempre**: una escena que no cabe se ve cortada. **Encoger, sólo cuando sobra
+más de la mitad**, porque un lienzo un poco mayor que el dibujo es el margen
+que eligió quien compuso, y quitárselo rompía dos cosas a la vez: un «hazla un
+poco más grande» que el modelo obedecía y Helios deshacía, y una zona de un
+plano que no se pudo componer, tras la cual la escena se encogía a lo que
+quedaba y la revisión recomponía dentro de esa ventana diminuta.
+
+### Lo que cuesta mirar una imagen
+
+Una imagen no ocupa caracteres: ocupa **fichas de visión**, que no salen en la
+cuenta del prompt. Una captura de una interfaz densa se trocea en un cuadro
+global más cuatro trozos, así que **se reservan 2560 fichas por imagen** (eran
+1024, y por eso una zona se cortaba con 3547 de instrucción y 4765 de respuesta
+en una ventana que parecía de sobra). Y cuando una respuesta se corta, el
+mensaje dice **la ventana que se pidió de verdad**, con cuánto de ella era para
+mirar: un número que no cuadra cuesta un viaje para entenderlo.
 
 ### Las imágenes van por `/api/chat`
 
@@ -1446,3 +1499,92 @@ es el instalador: cmdline `desktop=none` y SFS sin escritorio, así que
 `eclipse-init` deja la consola y no lanza el compositor. Tras `install-eclipse`,
 `./scripts/vbox-eclipse.sh --disk-only` arranca labwc desde el VDI instalado.
 
+
+### Juegos: la escena nombra uno y las reglas las trae Helios
+
+Lo pidió Moebius el 28-dic, en su lista: «juegos sencillos (tres en raya,
+buscaminas)». La forma es `juego`, y lleva un campo `juego` que dice **cuál**,
+de una lista cerrada (`tres-en-raya`, `buscaminas`) que en el esquema es un
+`enum`: el modelo elige uno y no puede inventarse «ajedrez».
+
+**El modelo no escribe las reglas.** De quién es el turno, qué es tres en
+línea, cuántas minas toca una casilla y qué pasa al destapar una vacía no son
+un dibujo, y un modelo que lo escribiera lo escribiría mal una de cada tres
+veces. Es la misma decisión que con las medidas (`fps`, `cpu`, `mem`): la
+escena **nombra** y Helios **sabe**. El modelo decide dónde va el tablero, de
+qué tamaño, de qué color y qué dice alrededor, que es lo que sabe hacer.
+
+- Las reglas viven en `src/juego.rs`, sin un pixel ni una línea de Wayland, y
+  por eso se prueban enteras sin pantalla.
+- **La primera casilla de un buscaminas nunca es una mina**, ni toca ninguna:
+  las minas se siembran en la primera pulsación, no al abrir la ventana.
+  Perder en el primer clic no es un juego, es una moneda.
+- **Un tablero es lo único de una escena en lo que importa dónde se pulsa**, y
+  no sólo qué se pulsa: una tecla hace lo mismo se le dé en una esquina o en el
+  centro, y una casilla no. Por eso la pulsación de un juego no es una `accion`
+  más — ninguna de la lista cerrada podría decir «juega en la casilla de abajo
+  a la derecha».
+- El tablero queda **cuadrado dentro de su caja**: en una que no lo sea se
+  centra en vez de estirarse. La cuenta de la rejilla (`juego::rejilla`) es
+  **una sola**, compartida por el que pinta y el que decide la casilla: con una
+  copia en cada sitio, el juego se pintaría en un sitio y se jugaría en otro.
+- **El nombre del tablero es un hueco**: `{tablero}` en cualquier texto es el
+  marcador — de quién es el turno, cuántas casillas faltan, quién ganó. Un
+  marcador es texto, así que su sitio es un texto de al lado y no otra forma.
+- **Un `borra` apuntado al tablero empieza otra partida**, que es lo que esa
+  palabra quiere decir de un juego y el único botón que un juego acabado
+  necesita.
+- En buscaminas el marcador dice **lo que falta por destapar**, no «las minas
+  que quedan»: ese contador de toda la vida baja al poner una bandera, y aquí
+  no hay banderas, así que marcaría diez durante casi toda la partida.
+- Las piezas son discos y aspas, no letras: una «X» de la fuente a tamaño de
+  casilla sale con el hueco de la línea base encima y debajo, y centrarla sería
+  medir la fuente.
+- Una partida **empieza de cero al reabrir la ventana**: lo que la memoria
+  guarda son los campos, y un tablero a medias no es un campo.
+- Un juego cuyo nombre este cliente no conozca deja su hueco marcado y nada
+  más, como una lista que no se pudo leer: es un `helios` viejo contra un
+  `heliosd` más nuevo.
+
+Pong queda fuera de esta tanda: necesita movimiento continuo, que es el cuarto
+caso de la ventana (ni quieta, ni animada por `t`, ni un reloj).
+
+### Ventanas que se hablan: los canales
+
+Lo octavo de la lista de Moebius (28-dic). Hasta aquí cada ventana de Helios
+era un mundo cerrado: su escena, sus campos y nada más. **Un canal es un
+nombre y un texto.** Una ventana dice «lo que guarda este campo sale por el
+canal *cuenta*» y otra dice «esto escucha el canal *cuenta*». Ni una conoce a
+la otra, ni hay que arrancarlas en un orden: las dos conocen un nombre, que es
+lo único que el modelo tiene que acertar.
+
+- Un `campo` con `canal` **habla en los dos sentidos**: lo que guarda sale, y
+  lo que llega entra. El mismo canal en dos ventanas las mantiene diciendo lo
+  mismo. **Lo que llega no se vuelve a publicar**, o las dos se estarían
+  rebotando el mismo texto para siempre.
+- Forma nueva **`traza`**: dibuja los números que llegan por su `canal`, como
+  una `grafica` dibuja una medida de Helios. Son **dos formas y no una bandera
+  en `grafica`** justo para que el esquema siga siendo total: una gráfica no
+  puede salir sin su serie ni una traza sin su canal, y la gramática es lo que
+  hace imposible olvidar cualquiera de las dos.
+- **Un canal es un fichero en `$XDG_RUNTIME_DIR/helios-canales/`**, que es
+  tmpfs (esto no toca el disco) y se vacía al cerrar la sesión. Un socket
+  exigiría que una ventana fuese el servidor y la otra la encontrase, y un
+  demonio que repartiera sería un tercer proceso que puede estar caído justo
+  cuando abres la ventana. Con un fichero, el orden da igual, lo último dicho
+  sigue ahí para quien abra después, y no hay nada que arrancar.
+  `HELIOS_CANALES` lo cambia de sitio.
+- **Se escribe por `rename`**, que es atómico: sin eso, el que escucha puede
+  leer justo a la mitad de una escritura y enseñar medio texto.
+- **El nombre de un canal nunca es una ruta.** Lo escribe el modelo, y un canal
+  llamado `../../etc/passwd` escribiría donde no debe. Letras, números, `-` y
+  `_`, y en minúsculas, así que «La Cuenta» y «la-cuenta» son el mismo canal:
+  dos ventanas tienen que acertar el mismo nombre.
+- **Una ventana recién abierta no dice nada** hasta que alguien la usa: si
+  anunciara su valor inicial, pisaría lo que otra hubiera dicho antes. Lo que
+  ya hay en el canal le llega en la primera vuelta del bucle.
+- **Publicar lo hace la ventana, no el estado**, como escribir un fichero: el
+  estado es puro, y lo que puede fallar se dice en el log sin romper nada.
+  Escuchar sí es del estado, como ya lo era un `relee`.
+- Es un `stat` por canal y por vuelta: en una vuelta en la que nadie dijo nada,
+  no se lee ni un byte. Una escena sin canales no se despierta nunca por esto.

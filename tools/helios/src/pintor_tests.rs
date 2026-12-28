@@ -832,3 +832,148 @@ fn una_lista_pinta_lo_que_cabe_y_nada_mas() {
     // las otras dos no caben y no se dibujan.
     assert_eq!(con(16.0, 3), con(16.0, 1));
 }
+
+/// Un `juego` pinta **la rejilla y lo que hay en cada casilla**, y el tablero
+/// queda CUADRADO dentro de su caja: con una caja ancha, la mitad derecha se
+/// queda en blanco en vez de estirarse.
+///
+/// El marcador no se pinta aquí: va en un `{tablero}` de un texto de al lado,
+/// donde el modelo quiera ponerlo.
+#[test]
+fn un_tablero_pinta_sus_casillas_y_queda_cuadrado() {
+    let tablero = |ancho: f32, alto: f32, juego: &str| Escena {
+        titulo: "j".into(),
+        ancho: ancho as u32,
+        alto: alto as u32,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![Elemento {
+            tipo: "juego".into(),
+            x: 0.0,
+            y: 0.0,
+            ancho,
+            alto,
+            nombre: "t".into(),
+            juego: juego.into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    };
+    // Lo que se mide es la TINTA, no los píxeles marcados: una casilla vacía
+    // ya se pinta, en un quinto de su color, así que una ficha encima de ella
+    // no añade píxeles nuevos. Lo que añade es brillo.
+    let tinta = |cv: &Canvas| -> u64 {
+        let (w, h) = (cv.width() as usize, cv.height() as usize);
+        let mut buf = vec![0u8; w * h * 4];
+        assert!(cv.blit_argb(&mut buf));
+        buf.as_chunks::<4>().0.iter().map(|p| p[0] as u64).sum()
+    };
+    // Un tres en raya vacío: nueve casillas vacías, así que apenas marca; una
+    // ficha puesta marca más.
+    let es = tablero(180.0, 180.0, "tres-en-raya");
+    let mut est = Estado::nueva(&es);
+    let mut cv = Canvas::try_new(180, 180).unwrap();
+    pintar(&mut cv, &es, &Medidas::new(16), &est);
+    let vacio = tinta(&cv);
+    assert!(marcados(&cv) > 0, "la rejilla no se pintó");
+    est.juega_en("t", 180.0, 180.0, 10.0, 10.0);
+    let mut cv = Canvas::try_new(180, 180).unwrap();
+    pintar(&mut cv, &es, &Medidas::new(16), &est);
+    assert!(tinta(&cv) > vacio, "la ficha no se ve");
+
+    // En una caja el doble de ancha que de alta, la rejilla se centra: la
+    // columna de píxeles de la izquierda del todo queda vacía.
+    let es = tablero(360.0, 180.0, "tres-en-raya");
+    let est = Estado::nueva(&es);
+    let mut cv = Canvas::try_new(360, 180).unwrap();
+    pintar(&mut cv, &es, &Medidas::new(16), &est);
+    let mut buf = vec![0u8; 360 * 180 * 4];
+    assert!(cv.blit_argb(&mut buf));
+    let columna = |x: usize| (0..180).any(|y| buf[(y * 360 + x) * 4] != 0);
+    assert!(!columna(2), "el tablero se estiró hasta el borde izquierdo");
+    assert!(columna(180), "no hay tablero en el centro de la caja");
+
+    // Y un buscaminas tapado marca MÁS que uno destapado: lo tapado es lo que
+    // sobresale, así que las casillas se pintan llenas.
+    let es = tablero(180.0, 180.0, "buscaminas");
+    let mut est = Estado::nueva(&es);
+    let mut cv = Canvas::try_new(180, 180).unwrap();
+    pintar(&mut cv, &es, &Medidas::new(16), &est);
+    let tapado = tinta(&cv);
+    est.juega_en("t", 180.0, 180.0, 90.0, 90.0);
+    let mut cv = Canvas::try_new(180, 180).unwrap();
+    pintar(&mut cv, &es, &Medidas::new(16), &est);
+    assert!(tinta(&cv) < tapado, "destapar no quitó nada de encima");
+}
+
+/// Un juego cuyo nombre este cliente no conoce **no se pinta a medias**: deja
+/// su hueco marcado y nada más, como una lista que no se pudo leer. Es un
+/// `helios` viejo contra un `heliosd` que nombra un juego más nuevo.
+#[test]
+fn un_juego_que_este_cliente_no_conoce_deja_su_hueco() {
+    let es = Escena {
+        titulo: "j".into(),
+        ancho: 180,
+        alto: 180,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![Elemento {
+            tipo: "juego".into(),
+            x: 0.0,
+            y: 0.0,
+            ancho: 180.0,
+            alto: 180.0,
+            nombre: "t".into(),
+            juego: "parchis".into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    };
+    let est = Estado::nueva(&es);
+    assert!(est.partida("t").is_none());
+    let mut cv = Canvas::try_new(180, 180).unwrap();
+    pintar(&mut cv, &es, &Medidas::new(16), &est);
+    // Algo se ve, y es el hueco: ni una casilla ni un panic.
+    assert!(marcados(&cv) > 0);
+}
+
+/// Una `traza` dibuja **los números que llegan por su canal**, y lo que no es
+/// un número no la deja en blanco: un canal lo llena otra ventana, o sea en
+/// último término una persona escribiendo.
+#[test]
+fn una_traza_dibuja_los_numeros_que_le_llegan() {
+    let es = Escena {
+        titulo: "t".into(),
+        ancho: 200,
+        alto: 100,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        // La traza sola: el canal lo llena otra ventana, así que esta escena no
+        // necesita un campo que hable.
+        elementos: vec![Elemento {
+            tipo: "traza".into(),
+            x: 0.0,
+            y: 0.0,
+            ancho: 200.0,
+            alto: 100.0,
+            canal: "numeros".into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    };
+    let pinta = |texto: &str| -> usize {
+        let mut est = Estado::nueva(&es);
+        est.recibe_de_prueba("numeros", texto);
+        let mut cv = Canvas::try_new(200, 100).unwrap();
+        pintar(&mut cv, &es, &Medidas::new(16), &est);
+        marcados(&cv)
+    };
+    // Un canal en el que nadie ha dicho nada no pinta nada, y un solo número
+    // tampoco: una línea necesita dos puntos.
+    assert_eq!(pinta(""), 0);
+    assert_eq!(pinta("7"), 0);
+    assert!(pinta("1 5 2 9 3") > 0);
+    // Separados como sea, y con palabras por medio: lo que no es un número se
+    // salta en vez de tirar la traza entera.
+    assert!(pinta("ayer 1, hoy 5\nmañana 2") > 0);
+}

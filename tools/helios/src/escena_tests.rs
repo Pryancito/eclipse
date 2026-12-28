@@ -727,9 +727,17 @@ fn una_barra_no_es_un_boton() {
             !matches!(
                 t,
                 // A reading, a reading, a line too thin to aim at, and the
-                // three boxes that are read and not pressed: a display, a
-                // clock and a list, which carry their «nombre» themselves.
-                Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj | Tipo::Lista
+                // boxes that are read and not pressed: a display, a clock, a
+                // list, which carry their «nombre» themselves, and a board,
+                // whose press is a square and not an «accion».
+                Tipo::Barra
+                    | Tipo::Grafica
+                    | Tipo::Linea
+                    | Tipo::Campo
+                    | Tipo::Reloj
+                    | Tipo::Lista
+                    | Tipo::Juego
+                    | Tipo::Traza
             ),
             "«{}»",
             t.nombre()
@@ -1113,6 +1121,11 @@ fn lo_que_se_mueve_cuenta_por_donde_pasa() {
     assert_eq!(es.ancho, 220, "el vaiven se sale de la ventana");
 
     let mut es = minima();
+    // Pequeña a proposito: lo que se mira es que CREZCA hasta donde barre lo
+    // que gira. Un lienzo que ya fuera mayor no se tocaria, porque lo que sobra
+    // es margen de quien compuso: ver `ajusta_el_lienzo`.
+    es.ancho = 64;
+    es.alto = 64;
     es.elementos = vec![Elemento {
         tipo: "rect".into(),
         x: 100.0,
@@ -1455,4 +1468,159 @@ fn un_retoque_que_rompe_la_escena_se_rechaza() {
             }
         }
     }
+}
+
+/// **Un lienzo más grande que el dibujo es MARGEN, y no se le quita.**
+///
+/// Lo vio Moebius el 28-dic, dos veces en la misma foto: pidió «hazla un poco
+/// más grande», el modelo subió el lienzo y Helios se lo bajó porque lo
+/// dibujado medía menos; y al fallar una zona de un plano, el lienzo se encogió
+/// a lo que quedaba y la revisión recompuso dentro de esa ventana diminuta.
+///
+/// Crecer, siempre que haga falta: una escena que no cabe se ve cortada.
+/// Encoger, sólo cuando sobra tanto que es un error de medida.
+#[test]
+fn el_lienzo_crece_si_hace_falta_pero_no_le_quita_el_margen() {
+    let con = |ancho: u32, alto: u32| {
+        let mut es = minima();
+        es.ancho = ancho;
+        es.alto = alto;
+        es.elementos = vec![Elemento {
+            tipo: "rect".into(),
+            x: 10.0,
+            y: 10.0,
+            ancho: 200.0,
+            alto: 100.0,
+            alfa: 1.0,
+            ..Default::default()
+        }];
+        es.sanear();
+        (es.ancho, es.alto)
+    };
+    // Lo dibujado llega a 210x110, y el lienzo deja al otro lado el mismo
+    // margen que hay a la izquierda y arriba: 220x120. Un lienzo menor crece.
+    assert_eq!(con(64, 64), (220, 120));
+    // Y uno con margen se queda como está: eso lo eligió quien compuso.
+    assert_eq!(con(260, 140), (260, 140));
+    // Pero un lienzo que es más del doble de lo dibujado no es margen, es una
+    // medida equivocada, y ésa sí se corrige.
+    assert_eq!(con(900, 600), (220, 120));
+}
+
+/// **Un `juego` NOMBRA el juego y las reglas las trae Helios**, como una serie
+/// nombra una medida: el `enum` del esquema es lo que impide que invente uno.
+///
+/// Y lo que se gana con eso: su nombre es el hueco del marcador, un «borra»
+/// apuntado a el es «otra partida», y ninguna de las dos cosas se la lleva
+/// `sanear` por delante.
+#[test]
+fn un_juego_nombra_su_juego_y_su_nombre_es_el_marcador() {
+    let json = r##"{"titulo":"j","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"juego","x":10,"y":40,"ancho":180,"alto":180,"nombre":"tablero",
+         "juego":"tres-en-raya"},
+        {"tipo":"texto","x":10,"y":30,"texto":"turno: {tablero}","tam":16},
+        {"tipo":"boton","x":10,"y":230,"ancho":80,"alto":30,"texto":"otra",
+         "accion":"borra","destino":"tablero"}
+    ],"ancho":200,"alto":280}"##;
+    let (es, arreglos) = Escena::leer_tolerante(json).unwrap();
+    assert_eq!(es.elementos.len(), 3, "{arreglos:?}");
+    // El marcador sigue ahi: sin los nombres de los tableros en la lista de
+    // huecos, `sanear` le habria quitado el «{tablero}» al texto y revisar se
+    // habria llevado el elemento entero.
+    assert_eq!(es.elementos[1].texto, "turno: {tablero}");
+    assert_eq!(es.elementos[2].accion(), Some(Accion::Borra));
+    assert_eq!(es.elementos[2].destino, "tablero");
+    assert_eq!(es.juegos(), vec!["tablero".to_string()]);
+
+    // Un juego que Helios no sabe jugar no se dibuja a medias: se dice cual no
+    // es y cuales hay.
+    let otro = json.replace(r#""juego":"tres-en-raya""#, r#""juego":"ajedrez""#);
+    let e = Escena::leer(&otro).unwrap_err();
+    assert!(
+        e.contains("knows the rules of") && e.contains("buscaminas"),
+        "{e}"
+    );
+
+    // Y sin nombre no hay marcador que enseñar ni tecla que pueda reiniciarlo.
+    let sin = json.replace(r#""nombre":"tablero","#, "");
+    let e = Escena::leer(&sin).unwrap_err();
+    assert!(e.contains("needs a «nombre»"), "{e}");
+}
+
+/// El esquema le ofrece los juegos que Helios sabe jugar **y ninguno mas**: es
+/// un `enum`, o sea que la gramatica no le deja escribir otro.
+#[test]
+fn el_esquema_ofrece_los_juegos_como_un_enum() {
+    let e = esquema();
+    let formas = e["properties"]["elementos"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let juego = formas
+        .iter()
+        .find(|f| f["properties"]["tipo"]["enum"][0] == "juego")
+        .expect("el esquema no tiene «juego»");
+    let nombres: Vec<&str> = juego["properties"]["juego"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(nombres, vec!["tres-en-raya", "buscaminas"]);
+    // «juego» es el ultimo de los obligatorios, detras del nombre: primero que
+    // es la caja y como se llama, luego cual es el juego.
+    let req: Vec<&str> = juego["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(req.last(), Some(&"juego"));
+}
+
+/// **Una `grafica` no puede salir sin su serie ni una `traza` sin su canal**:
+/// son dos formas y no una bandera en `grafica` justo para eso, porque el
+/// esquema es la gramática y lo que no debe faltar hay que hacerlo imposible.
+#[test]
+fn una_traza_necesita_su_canal_y_una_grafica_su_serie() {
+    let json = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"campo","x":0,"y":0,"ancho":200,"alto":40,"nombre":"n","texto":"1 2 3",
+         "canal":"numeros"},
+        {"tipo":"traza","x":0,"y":50,"ancho":200,"alto":100,"canal":"numeros"}
+    ],"ancho":200,"alto":160}"##;
+    let (es, _) = Escena::leer_tolerante(json).unwrap();
+    assert_eq!(es.elementos.len(), 2);
+    assert_eq!(es.elementos[1].canal, "numeros");
+
+    // Sin canal, una traza no escucha nada y no se dibuja: se dice y se cae.
+    let sin = json.replace(
+        r#","canal":"numeros"}
+    ]"#,
+        "}\n    ]",
+    );
+    let e = Escena::leer(&sin).unwrap_err();
+    assert!(e.contains("needs a «canal»"), "{e}");
+
+    // Y el canal de un campo tiene que ser un nombre, que es lo que va a ser
+    // un fichero: `///` no nombra nada.
+    let malo = json.replace(r#""canal":"numeros"},"#, r#""canal":"///"},"#);
+    let e = Escena::leer(&malo).unwrap_err();
+    assert!(e.contains("is not a name"), "{e}");
+
+    // En el esquema, «canal» va el último de los obligatorios de una traza:
+    // primero la caja, luego lo que enseña.
+    let esq = esquema();
+    let formas = esq["properties"]["elementos"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let traza = formas
+        .iter()
+        .find(|f| f["properties"]["tipo"]["enum"][0] == "traza")
+        .expect("el esquema no tiene «traza»");
+    let req: Vec<&str> = traza["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(req, vec!["tipo", "x", "y", "ancho", "alto", "canal"]);
 }

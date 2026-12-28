@@ -40,6 +40,9 @@ pub struct Campo {
     pub marcha: bool,
     /// The seconds it has counted, running time included.
     pub segundos: f64,
+    /// El canal por el que este campo habla con otras ventanas, saneado, o
+    /// vacio si no habla con nadie.
+    pub canal: String,
 }
 
 /// The seconds a clock has counted, written the way a stopwatch writes them.
@@ -80,11 +83,35 @@ pub struct Lista {
     pub leida: bool,
 }
 
+/// Un canal que esta escena escucha, y lo ultimo que se vio en el.
+///
+/// **Uno por nombre**, aunque lo usen tres elementos: lo que llega por un
+/// canal es lo mismo para todos, y leer el fichero una vez por elemento seria
+/// leerlo tres.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Canal {
+    pub nombre: String,
+    /// Lo ultimo que se vio en el canal, que es tambien lo ultimo que esta
+    /// escena publico: por eso **lo que llega no se vuelve a publicar**, y dos
+    /// ventanas con el mismo canal se quedan quietas en vez de rebotarse el
+    /// mismo texto para siempre.
+    pub texto: String,
+    /// Cuando se publico lo que se leyo, para no leer el fichero en cada
+    /// cuadro.
+    visto: Option<std::time::SystemTime>,
+}
+
 /// The fields of one scene.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Estado {
     campos: Vec<Campo>,
     listas: Vec<Lista>,
+    /// Una partida por cada `juego` de la escena. **Vive en el estado, como un
+    /// campo**, asi que se guarda y vuelve con la memoria de la ventana igual
+    /// que lo demas.
+    partidas: Vec<crate::juego::Partida>,
+    /// Los canales por los que esta escena habla con otras ventanas.
+    canales: Vec<Canal>,
     /// The scene's clock as it read last time [`Estado::avanza`] was called,
     /// so that what a running `reloj` counts is the time that passed BETWEEN
     /// two frames. Taking the scene's own clock as the stopwatch's would make
@@ -116,12 +143,13 @@ impl Estado {
                         } else {
                             inicio.clone()
                         },
-                        nombre,
                         inicio,
                         fresco: true,
                         reloj,
                         marcha: false,
                         segundos: 0.0,
+                        canal: canal_del_campo(es, &nombre),
+                        nombre,
                     }
                 })
                 .collect(),
@@ -137,12 +165,149 @@ impl Estado {
                     leida: false,
                 })
                 .collect(),
+            partidas: es
+                .elementos
+                .iter()
+                .filter(|el| el.clase() == Some(Tipo::Juego))
+                .filter_map(|el| {
+                    // Un nombre de juego que este cliente no conozca no se
+                    // inventa: sin partida, el tablero se pinta vacio y lo
+                    // dice, como una lista que no se pudo leer. Es un
+                    // `helios` viejo contra un `heliosd` nuevo.
+                    Some(crate::juego::Partida::nueva(
+                        &el.nombre,
+                        crate::juego::Cual::de(&el.juego)?,
+                    ))
+                })
+                .collect(),
+            canales: canales_de(es),
             ultimo: None,
+        }
+    }
+
+    /// Si esta escena habla con otras ventanas por algun canal.
+    ///
+    /// La ventana lo pregunta para saber si tiene que mirar: una escena sin
+    /// canales no se despierta nunca por esto.
+    pub fn escucha_algo(&self) -> bool {
+        !self.canales.is_empty()
+    }
+
+    /// Lo que se ve ahora en un canal.
+    pub fn canal(&self, nombre: &str) -> Option<&str> {
+        let n = crate::canal::nombre_de(nombre)?;
+        self.canales
+            .iter()
+            .find(|c| c.nombre == n)
+            .map(|c| c.texto.as_str())
+    }
+
+    /// **Leer los canales que esta escena escucha**, y decir si algo cambio.
+    ///
+    /// Como `lee_los_archivos`: **leer SI es cosa del estado** (un `relee` ya
+    /// lo era), **publicar no**, porque escribir es lo que puede fallar y
+    /// hacerlo desde aqui dejaria un estado que toca el disco cada vez que se
+    /// pulsa una tecla.
+    ///
+    /// Se mira primero CUANDO se publico, que es un `stat`: en un cuadro en el
+    /// que nadie dijo nada, esto no lee ni un byte.
+    pub fn escucha_los_canales(&mut self) -> bool {
+        let mut cambio = false;
+        for i in 0..self.canales.len() {
+            let n = self.canales[i].nombre.clone();
+            let cuando = crate::canal::cuando(&n);
+            if cuando.is_none() || cuando == self.canales[i].visto {
+                continue;
+            }
+            self.canales[i].visto = cuando;
+            let Some(t) = crate::canal::lee(&n) else {
+                continue;
+            };
+            if t == self.canales[i].texto {
+                continue;
+            }
+            self.canales[i].texto.clone_from(&t);
+            cambio = true;
+            // Lo que llega entra en los campos que escuchan ese canal. Un
+            // campo que recibe queda «fresco», como un resultado: el siguiente
+            // digito lo sustituye en vez de pegarse detras.
+            for c in self.campos.iter_mut().filter(|c| c.canal == n) {
+                if c.ahora != t {
+                    c.ahora.clone_from(&t);
+                    c.fresco = true;
+                }
+            }
+        }
+        cambio
+    }
+
+    /// **Lo que esta escena tiene que decir por sus canales**: el nombre del
+    /// canal y el texto, para que lo publique la ventana.
+    ///
+    /// Vacio es el caso de siempre, que es lo que hace que esto no cueste
+    /// nada: solo hay algo que publicar justo despues de que una pulsacion
+    /// cambie un campo que habla.
+    pub fn por_publicar(&self) -> Vec<(String, String)> {
+        self.canales
+            .iter()
+            .filter_map(|ca| {
+                let c = self.campos.iter().find(|c| c.canal == ca.nombre)?;
+                (c.ahora != ca.texto).then(|| (ca.nombre.clone(), c.ahora.clone()))
+            })
+            .collect()
+    }
+
+    /// Meter a mano lo que llega por un canal: para los tests, que prueban lo
+    /// que hace el estado con lo que llega sin tener que tocar el disco.
+    #[cfg(test)]
+    pub fn recibe_de_prueba(&mut self, canal: &str, texto: &str) {
+        let Some(n) = crate::canal::nombre_de(canal) else {
+            return;
+        };
+        if let Some(c) = self.canales.iter_mut().find(|c| c.nombre == n) {
+            c.texto = texto.to_string();
+        }
+        for c in self.campos.iter_mut().filter(|c| c.canal == n) {
+            c.ahora = texto.to_string();
+            c.fresco = true;
+        }
+    }
+
+    /// Apuntar que ya se publico esto, para no publicarlo otra vez ni tomarlo
+    /// por algo que llega de fuera cuando vuelva por el canal.
+    pub fn publicado(&mut self, canal: &str, texto: &str) {
+        if let Some(c) = self.canales.iter_mut().find(|c| c.nombre == canal) {
+            c.texto = texto.to_string();
+            c.visto = crate::canal::cuando(canal);
         }
     }
 
     pub fn listas(&self) -> &[Lista] {
         &self.listas
+    }
+
+    /// La partida de este `juego`, para quien la dibuja.
+    pub fn partida(&self, nombre: &str) -> Option<&crate::juego::Partida> {
+        self.partidas.iter().find(|p| p.nombre == nombre)
+    }
+
+    /// **Jugar en un tablero, por donde se pulso DENTRO de el** (`fx`, `fy` de
+    /// 0 a 1), y decir si algo cambio.
+    ///
+    /// Un tablero es la primera cosa de una escena en la que importa **donde**
+    /// se pulsa y no solo **que** se pulsa: una tecla hace lo mismo se le de
+    /// en una esquina o en el centro, y una casilla no. Por eso esto no es una
+    /// `Accion` mas: ninguna de la lista podria decir «juega en la casilla de
+    /// abajo a la derecha», y una que lo dijera habria que escribirla por
+    /// casilla.
+    pub fn juega_en(&mut self, nombre: &str, ancho: f32, alto: f32, x: f32, y: f32) -> bool {
+        let Some(p) = self.partidas.iter_mut().find(|p| p.nombre == nombre) else {
+            return false;
+        };
+        let Some((c, f)) = p.casilla_en(ancho, alto, x, y) else {
+            return false;
+        };
+        p.juega(c, f)
     }
 
     /// What this `lista` shows now: its lines, or why they could not be read.
@@ -289,7 +454,7 @@ impl Estado {
     /// and Helios dropped it. A hole that names no field of this scene is
     /// left exactly as it is, for `Medidas::rellena` to answer or to leave.
     pub fn rellena(&self, s: &str) -> String {
-        if self.campos.is_empty() || !s.contains('{') {
+        if (self.campos.is_empty() && self.partidas.is_empty()) || !s.contains('{') {
             return s.to_string();
         }
         let mut out = s.to_string();
@@ -297,6 +462,16 @@ impl Estado {
             let hueco = format!("{{{}}}", c.nombre);
             if out.contains(&hueco) {
                 out = out.replace(&hueco, &c.ahora);
+            }
+        }
+        // **El nombre de un tablero tambien es un hueco**, y lo que pone es
+        // como va la partida: de quien es el turno, las minas que quedan, o
+        // quien gano. El marcador es texto, asi que su sitio es un texto de al
+        // lado y no una forma mas.
+        for p in &self.partidas {
+            let hueco = format!("{{{}}}", p.nombre);
+            if out.contains(&hueco) {
+                out = out.replace(&hueco, &p.dicho());
             }
         }
         out
@@ -318,6 +493,16 @@ impl Estado {
                 return false;
             };
             return self.relee(i);
+        }
+        // **Un `borra` apuntado a un tablero empieza otra partida**, que es lo
+        // que esa palabra quiere decir de un juego: no hay nada que vaciar en
+        // el, y «otra» es el unico boton que un juego acabado necesita.
+        if let Some(p) = self.partidas.iter_mut().find(|p| p.nombre == el.destino) {
+            if a == Accion::Borra {
+                p.otra();
+                return true;
+            }
+            return false;
         }
         let Some(c) = self.campos.iter_mut().find(|c| c.nombre == el.destino) else {
             return false;
@@ -467,6 +652,8 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
         Tipo::Boton | Tipo::Rect | Tipo::Marco | Tipo::Barra | Tipo::Grafica => {
             (el.x, el.y, el.ancho, el.alto)
         }
+        // Una traza es una lectura, como una grafica: no se pulsa.
+        Tipo::Traza => return None,
         Tipo::Disco | Tipo::Anillo => (el.x, el.y, el.diametro, el.diametro),
         Tipo::Linea => return None,
         Tipo::Poligono => {
@@ -481,7 +668,7 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
             let y1 = ys.fold(f32::NEG_INFINITY, f32::max);
             (x0, y0, x1 - x0, y1 - y0)
         }
-        Tipo::Campo | Tipo::Reloj | Tipo::Lista => (el.x, el.y, el.ancho, el.alto),
+        Tipo::Campo | Tipo::Reloj | Tipo::Lista | Tipo::Juego => (el.x, el.y, el.ancho, el.alto),
         Tipo::Texto => {
             // «y» is the baseline, as in SVG, so the letters stand above it;
             // a quarter of the cap height below is where the tails go.
@@ -502,7 +689,9 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
 /// would make every key on screen dead.
 pub fn pulsado<'a>(es: &'a Escena, est: &Estado, x: f32, y: f32) -> Option<&'a Elemento> {
     es.elementos.iter().rev().find(|el| {
-        el.accion().is_some()
+        // Un tablero responde a una pulsacion aunque no lleve «accion»: lo que
+        // hace una casilla no cabe en la lista cerrada de acciones.
+        (el.accion().is_some() || el.clase() == Some(Tipo::Juego))
             && caja(el, est)
                 .is_some_and(|(cx, cy, w, h)| x >= cx && y >= cy && x <= cx + w && y <= cy + h)
     })
@@ -589,3 +778,53 @@ pub fn tecla_a_control(es: &Escena, code: u32) -> Option<&Elemento> {
 #[cfg(test)]
 #[path = "estado_tests.rs"]
 mod tests;
+
+/// Los canales de una escena: los de los campos que hablan y los de las trazas
+/// que escuchan, **uno por nombre**.
+fn canales_de(es: &Escena) -> Vec<Canal> {
+    let mut v: Vec<Canal> = Vec::new();
+    for el in &es.elementos {
+        if !matches!(el.clase(), Some(Tipo::Campo) | Some(Tipo::Traza)) {
+            continue;
+        }
+        let Some(n) = crate::canal::nombre_de(&el.canal) else {
+            continue;
+        };
+        if v.iter().any(|c| c.nombre == n) {
+            continue;
+        }
+        // **El canal empieza valiendo lo que el campo trae de la escena**, no
+        // vacio: si no, una ventana recien abierta anunciaria su «0» y
+        // PISARIA lo que otra hubiera dicho antes de que nadie la tocara. Una
+        // ventana no dice nada hasta que alguien la usa, y lo que ya hay en el
+        // canal le llega en la primera vuelta del bucle.
+        let texto = es
+            .elementos
+            .iter()
+            .find(|o| {
+                o.clase() == Some(Tipo::Campo)
+                    && crate::canal::nombre_de(&o.canal) == Some(n.clone())
+            })
+            .map(|o| o.texto.clone())
+            .unwrap_or_default();
+        v.push(Canal {
+            nombre: n,
+            texto,
+            visto: None,
+        });
+    }
+    v
+}
+
+/// El canal del campo que se llama asi, si lo tiene.
+///
+/// Un `texto` con nombre tambien es un campo, pero **solo un `campo` habla**:
+/// un rotulo con nombre es de las escenas de antes de que `campo` existiera, y
+/// no tiene donde llevar un canal.
+fn canal_del_campo(es: &Escena, nombre: &str) -> String {
+    es.elementos
+        .iter()
+        .find(|el| el.clase() == Some(Tipo::Campo) && el.nombre == nombre)
+        .and_then(|el| crate::canal::nombre_de(&el.canal))
+        .unwrap_or_default()
+}

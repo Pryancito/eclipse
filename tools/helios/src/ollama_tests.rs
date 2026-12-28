@@ -1174,8 +1174,25 @@ fn sin_nada_que_rescatar_se_dice_que_falto_sitio_y_no_el_eof() {
 
     // Un JSON que no se lee por otra cosa sigue diciendo lo suyo: no todo
     // fallo de lectura es falta de sitio.
-    let roto = por_que_se_corto("«alto» is 0, which draws nothing", "stop", (10, 20), &cfg);
+    let roto = por_que_se_corto(
+        "«alto» is 0, which draws nothing",
+        "stop",
+        (10, 20),
+        &cfg,
+        cfg.ctx,
+    );
     assert_eq!(roto, "«alto» is 0, which draws nothing");
+
+    // **Y con una imagen delante, el mensaje dice la ventana DE VERDAD.**
+    // Moebius vio «3547 y 4765 contra una ventana de 8192», que suman menos de
+    // 8192: lo que faltaba en la cuenta era lo que ocupa mirar, y un mensaje
+    // que no cuadra cuesta un viaje para entenderlo.
+    let con_foto = por_que_se_corto("", "length", (3547, 4765), &cfg, cfg.ctx + por_mirar(1));
+    assert!(
+        con_foto.contains(&(cfg.ctx + por_mirar(1)).to_string()),
+        "{con_foto}"
+    );
+    assert!(con_foto.contains("looking at the picture"), "{con_foto}");
 }
 
 /// El tope de elementos sale de lo que cabe en la ventana, no del formato: con
