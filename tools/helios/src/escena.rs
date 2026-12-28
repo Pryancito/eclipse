@@ -1058,6 +1058,21 @@ impl Escena {
             if quiere == *v || (lados.is_some() && quiere.abs_diff(*v) <= 2) {
                 continue;
             }
+            // **ENCOGER SOLO CUANDO SOBRA LA MITAD.** Lo vio Moebius el
+            // 28-dic, dos veces en la misma foto: pidio «hazla un poco mas
+            // grande», el modelo subio el lienzo de 530 a 585 y esto se lo
+            // bajo a 520, porque lo dibujado medi­a menos; y cuando una zona de
+            // un plano no se pudo componer, el lienzo se encogio al tamaño de
+            // lo que quedaba y la revision recompuso DENTRO de eso, en una
+            // ventana de 300x120 con el teclado apretado.
+            //
+            // Un lienzo mas grande que el dibujo es MARGEN, y el margen lo
+            // eligio quien compuso. Crecer si hace falta, siempre: una escena
+            // que no cabe se ve cortada. Encoger, solo si sobra tanto que es un
+            // error de medida y no una intencion.
+            if quiere < *v && quiere.saturating_mul(2) > *v {
+                continue;
+            }
             dicho.push(format!("«{campo}» was {} and is now {quiere}", *v));
             *v = quiere;
         }

@@ -1113,6 +1113,11 @@ fn lo_que_se_mueve_cuenta_por_donde_pasa() {
     assert_eq!(es.ancho, 220, "el vaiven se sale de la ventana");
 
     let mut es = minima();
+    // Pequeña a proposito: lo que se mira es que CREZCA hasta donde barre lo
+    // que gira. Un lienzo que ya fuera mayor no se tocaria, porque lo que sobra
+    // es margen de quien compuso: ver `ajusta_el_lienzo`.
+    es.ancho = 64;
+    es.alto = 64;
     es.elementos = vec![Elemento {
         tipo: "rect".into(),
         x: 100.0,
@@ -1455,4 +1460,41 @@ fn un_retoque_que_rompe_la_escena_se_rechaza() {
             }
         }
     }
+}
+
+/// **Un lienzo más grande que el dibujo es MARGEN, y no se le quita.**
+///
+/// Lo vio Moebius el 28-dic, dos veces en la misma foto: pidió «hazla un poco
+/// más grande», el modelo subió el lienzo y Helios se lo bajó porque lo
+/// dibujado medía menos; y al fallar una zona de un plano, el lienzo se encogió
+/// a lo que quedaba y la revisión recompuso dentro de esa ventana diminuta.
+///
+/// Crecer, siempre que haga falta: una escena que no cabe se ve cortada.
+/// Encoger, sólo cuando sobra tanto que es un error de medida.
+#[test]
+fn el_lienzo_crece_si_hace_falta_pero_no_le_quita_el_margen() {
+    let con = |ancho: u32, alto: u32| {
+        let mut es = minima();
+        es.ancho = ancho;
+        es.alto = alto;
+        es.elementos = vec![Elemento {
+            tipo: "rect".into(),
+            x: 10.0,
+            y: 10.0,
+            ancho: 200.0,
+            alto: 100.0,
+            alfa: 1.0,
+            ..Default::default()
+        }];
+        es.sanear();
+        (es.ancho, es.alto)
+    };
+    // Lo dibujado llega a 210x110, y el lienzo deja al otro lado el mismo
+    // margen que hay a la izquierda y arriba: 220x120. Un lienzo menor crece.
+    assert_eq!(con(64, 64), (220, 120));
+    // Y uno con margen se queda como está: eso lo eligió quien compuso.
+    assert_eq!(con(260, 140), (260, 140));
+    // Pero un lienzo que es más del doble de lo dibujado no es margen, es una
+    // medida equivocada, y ésa sí se corrige.
+    assert_eq!(con(900, 600), (220, 120));
 }

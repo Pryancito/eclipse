@@ -855,6 +855,26 @@ ventana que había delante), se le pregunta otra vez con la puerta abierta y la
 escena sospechosa delante. Entonces dice que no sabe y por qué, con sus propias
 palabras. Cuesta una generación y **sólo se paga en el caso malo**.
 
+### El lienzo crece, pero no se le quita el margen
+
+`ajusta_el_lienzo` mide lo dibujado y pone la ventana de ese tamaño. **Crecer,
+siempre**: una escena que no cabe se ve cortada. **Encoger, sólo cuando sobra
+más de la mitad**, porque un lienzo un poco mayor que el dibujo es el margen
+que eligió quien compuso, y quitárselo rompía dos cosas a la vez: un «hazla un
+poco más grande» que el modelo obedecía y Helios deshacía, y una zona de un
+plano que no se pudo componer, tras la cual la escena se encogía a lo que
+quedaba y la revisión recomponía dentro de esa ventana diminuta.
+
+### Lo que cuesta mirar una imagen
+
+Una imagen no ocupa caracteres: ocupa **fichas de visión**, que no salen en la
+cuenta del prompt. Una captura de una interfaz densa se trocea en un cuadro
+global más cuatro trozos, así que **se reservan 2560 fichas por imagen** (eran
+1024, y por eso una zona se cortaba con 3547 de instrucción y 4765 de respuesta
+en una ventana que parecía de sobra). Y cuando una respuesta se corta, el
+mensaje dice **la ventana que se pidió de verdad**, con cuánto de ella era para
+mirar: un número que no cuadra cuesta un viaje para entenderlo.
+
 ### Las imágenes van por `/api/chat`
 
 Una petición con imágenes **no se manda por `/api/generate`**, que es por donde
