@@ -41,9 +41,14 @@ pub fn foreground_group_verdict(caller: &Arc<Process>, pgid: i32) -> LxResult<()
         return Err(LxError::EINVAL);
     }
     let pgid = pgid as KoID;
+    // `session_of_pgrp`: a member of the group, a zombie's included (it is
+    // in its group until reaped), or else the process that pid names, group
+    // leader or not -- `tiocspgrp` takes any pid of the caller's session.
     let member = all_live_processes()
         .into_iter()
+        .chain(unreaped_zombies())
         .find(|p| effective_pgid(p) == pgid)
+        .or_else(|| find_task(pgid))
         .ok_or(LxError::ESRCH)?;
     if effective_sid(&member) != effective_sid(caller) {
         return Err(LxError::EPERM);
@@ -284,6 +289,14 @@ impl LinuxProcess {
     /// The dead child `pid` names, as long as this process keeps it: on file
     /// as a zombie, or exited and not on file yet. Only asked about a pid the
     /// job no longer has, so a child found in the live table is a dead one.
+    /// Where `waitpid(-pgid)` looks for a zombie child's group: moved with
+    /// the zombie by a `setpgid` on it.
+    pub(crate) fn refile_zombie_pgid(&self, pid: KoID, pgid: KoID) {
+        if let Some(zombie) = self.inner.lock().reaped_children.get_mut(&pid) {
+            zombie.pgid = pgid;
+        }
+    }
+
     fn dead_child(&self, pid: KoID) -> Option<Arc<Process>> {
         let inner = self.inner.lock();
         match inner.reaped_children.get(&pid) {
