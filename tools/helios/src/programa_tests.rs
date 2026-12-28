@@ -41,7 +41,14 @@ fn clave<'a>(texto: &'a str, k: &str) -> Option<&'a str> {
 fn el_programa_guardado_abre_esa_misma_ventana() {
     let _d = Dir::nueva("abre");
     let exe = std::path::Path::new("/usr/local/bin/helios");
-    let p = guardar("calculadora | con teclas grandes", "Calculadora", exe).unwrap();
+    let p = guardar(
+        "calculadora | con teclas grandes",
+        "Calculadora",
+        exe,
+        "{}",
+        &[],
+    )
+    .unwrap();
     assert!(p.to_string_lossy().ends_with(".desktop"));
     let t = std::fs::read_to_string(&p).unwrap();
     assert_eq!(clave(&t, "Type"), Some("Application"));
@@ -50,15 +57,39 @@ fn el_programa_guardado_abre_esa_misma_ventana() {
     // La orden tiene que ser exactamente la que abre esa ventana, y la cadena
     // de pasos, UN argumento: lleva un «|» de separador, y `Exec` acaba en
     // `/bin/sh -c`, donde eso sin comillas es una TUBERIA.
+    let escena = std::fs::read_dir(carpeta_de_escenas())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     assert_eq!(
-        clave(&t, "Exec"),
-        Some("/usr/local/bin/helios --palabra 'calculadora | con teclas grandes'")
+        clave(&t, "Exec").unwrap(),
+        format!(
+            "/usr/local/bin/helios --ventana '{}' --pasos 'calculadora | con teclas grandes'",
+            escena.display()
+        )
     );
+    // **La escena va con el programa**, no se busca en la cache: la cache
+    // caduca con cada Helios nuevo, y entonces abrirlo volvia a usar la IA.
+    assert_eq!(std::fs::read_to_string(&escena).unwrap(), "{}");
     // Y guardarla otra vez es la misma fila, no una segunda: es la misma
     // ventana, y el binario puede haber cambiado de sitio.
-    let otra = guardar("calculadora | con teclas grandes", "Calculadora", exe).unwrap();
+    let otra = guardar(
+        "calculadora | con teclas grandes",
+        "Calculadora",
+        exe,
+        "{}",
+        &[],
+    )
+    .unwrap();
     assert_eq!(p, otra);
-    assert_eq!(std::fs::read_dir(carpeta()).unwrap().count(), 1);
+    let filas = std::fs::read_dir(carpeta())
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "desktop"))
+        .count();
+    assert_eq!(filas, 1);
 }
 
 #[test]
@@ -67,7 +98,7 @@ fn una_palabra_no_es_un_nombre_de_fichero() {
     let exe = std::path::Path::new("/usr/local/bin/helios");
     // Lo mismo que en la cache, y por lo mismo: una palabra es lo que la
     // persona escribio, y eso puede ser una ruta que se sale de la carpeta.
-    let p = guardar("../../etc/cron.d/x", "x", exe).unwrap();
+    let p = guardar("../../etc/cron.d/x", "x", exe, "{}", &[]).unwrap();
     assert_eq!(p.parent(), Some(carpeta().as_path()));
     assert!(p
         .file_name()
@@ -78,9 +109,9 @@ fn una_palabra_no_es_un_nombre_de_fichero() {
 
 #[test]
 fn una_comilla_en_la_palabra_no_parte_la_orden() {
-    // La unica forma que hay de meter una comilla simple dentro de comillas
-    // simples: cerrar, escaparla y volver a abrir.
-    assert_eq!(entrecomillado("l'agenda"), r#"'l'\''agenda'"#);
+    // Cerrar, la comilla entre dobles, y volver a abrir. Sin ninguna barra,
+    // que en un `.desktop` se dobla.
+    assert_eq!(entrecomillado("l'agenda"), r#"'l'"'"'agenda'"#);
     // Y nada de lo de dentro lo mira el shell.
     assert_eq!(entrecomillado("$(rm -rf /) | sh"), "'$(rm -rf /) | sh'");
 }
@@ -106,6 +137,39 @@ fn una_ventana_sin_palabras_detras_no_se_guarda() {
     let exe = std::path::Path::new("/usr/local/bin/helios");
     // Pasa con `helios --ventana E.json`: hay escena pero no hay nada que
     // escribir en el `Exec` que la vuelva a abrir.
-    assert!(guardar("   ", "x", exe).is_err());
+    assert!(guardar("   ", "x", exe, "{}", &[]).is_err());
     assert!(!carpeta().exists());
+}
+
+/// **La orden, entera, por donde pasa de verdad**: el `.desktop` lo lee
+/// lunarbar y lo que saca lo ejecuta `/bin/sh -c`.
+///
+/// Una comilla en la palabra rompia justo ese camino y ninguno de los dos
+/// trozos por separado: Helios la escapaba con una barra, el `.desktop` doblaba
+/// la barra, y a `sh` le llegaba una comilla abierta y el resto de la frase
+/// como orden suelta.
+#[test]
+fn la_orden_llega_entera_al_programa_pasando_por_lunarbar_y_por_sh() {
+    let d = Dir::nueva("camino");
+    std::fs::create_dir_all(&d.0).unwrap();
+    // Un «helios» que solo escribe los argumentos que le llegan, uno por linea.
+    let exe = d.0.join("eco");
+    std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let pasos = "l'agenda; echo $HOME | al 100%f";
+    let p = guardar(pasos, "Agenda", &exe, "{}", &["/tmp/una foto.png".into()]).unwrap();
+    let t = std::fs::read_to_string(&p).unwrap();
+    let orden = lunarbar::apps::strip_field_codes(clave(&t, "Exec").unwrap());
+    let sale = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&orden)
+        .output()
+        .unwrap();
+    let sale = String::from_utf8(sale.stdout).unwrap();
+    let args: Vec<&str> = sale.lines().collect();
+    assert_eq!(args.len(), 6, "{args:?}");
+    assert_eq!(args[0], "--ventana");
+    assert_eq!(&args[2..4], ["--pasos", pasos]);
+    assert_eq!(&args[4..], ["--imagen", "/tmp/una foto.png"]);
 }

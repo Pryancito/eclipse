@@ -552,6 +552,45 @@ pub fn cadena_de(pasos: &[String], ahora: &str) -> String {
     todo.join(SEPARADOR)
 }
 
+/// Los pasos que hay en una cadena: lo contrario de [`cadena_de`].
+pub fn pasos_de(cadena: &str) -> Vec<String> {
+    cadena
+        .split('|')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Donde deja el cajetin la cadena de una escena afinada, al lado de ella.
+///
+/// **La frase la sabe el cajetin y la necesita la ventana**: es el paso que se
+/// acaba de dar, y sin el no hay nada que deshacer, lo que se guarda como
+/// programa es la escena de antes, y la afinada siguiente se cachea con el
+/// nombre de otra.
+pub fn fichero_de_pasos(salida: &std::path::Path) -> std::path::PathBuf {
+    salida.with_extension("pasos")
+}
+
+/// Una escena que esta creciendo mide lo que diga su plano, no lo que ocupe la
+/// zona que ha llegado.
+///
+/// Leer una escena ajusta el lienzo a lo dibujado, que es lo que se quiere con
+/// una entera; con la primera zona de ocho, la ventana nacia del tamaño de esa
+/// zona y las otras siete se pintaban encogidas dentro.
+pub fn con_el_lienzo_del_plano(es: &mut Escena, json: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return;
+    };
+    let lado = |k: &str| {
+        v.get(k)
+            .and_then(|n| n.as_u64())
+            .map(|n| n.min(u64::from(helios::escena::MAX_LADO)) as u32)
+            .unwrap_or(0)
+    };
+    es.ancho = es.ancho.max(lado("ancho"));
+    es.alto = es.alto.max(lado("alto"));
+}
+
 /// Lo que queda al deshacer el ultimo paso, si queda algo.
 ///
 /// Con un solo paso no hay nada que deshacer: lo de antes era ninguna escena,
@@ -580,6 +619,7 @@ fn main() {
     let mut volcado: Option<String> = None;
     let mut instante = 0.0f32;
     let mut creciendo = false;
+    let mut de_paso = false;
     let mut de_nuevo = false;
     let mut sobre: Option<String> = None;
     let mut salida: Option<String> = None;
@@ -602,6 +642,9 @@ fn main() {
             // La ventana nace con la primera zona y sigue mirando su fichero:
             // ver `Caja::crece`.
             "--creciendo" => creciendo = true,
+            // Un fichero que otro Helios dejo solo para pasar la escena: se
+            // borra en cuanto se lee, o `/tmp` guarda uno por ventana abierta.
+            "--de-paso" => de_paso = true,
             "--de-nuevo" => de_nuevo = true,
             // Afinar: la escena de partida, donde dejar la nueva, y los pasos
             // que ya se dieron (que son la clave de la cache).
@@ -615,13 +658,7 @@ fn main() {
             // cuando se ha pinchado uno con Ctrl.
             "--retoca" => retoca = valor().parse().ok(),
             "--salida" => salida = Some(valor()),
-            "--pasos" => {
-                pasos = valor()
-                    .split('|')
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            }
+            "--pasos" => pasos = pasos_de(&valor()),
             // **Quitar los widgets anclados.** Es lo unico que puede: un
             // widget no tiene teclado ni barra de titulo.
             "--quitar-widgets" => return quitar_widgets(),
@@ -648,13 +685,24 @@ fn main() {
     // Where the scene comes from: a file, a word, or the box.
     let json = match (&fichero, &palabra) {
         (Some(f), _) => match std::fs::read_to_string(f) {
-            Ok(s) => Some(s),
+            Ok(s) => {
+                if de_paso {
+                    let _ = std::fs::remove_file(f);
+                }
+                Some(s)
+            }
             Err(e) => {
                 eprintln!("helios: cannot read {f}: {e}");
                 std::process::exit(1);
             }
         },
         (None, Some(p)) => {
+            // **La palabra SON los pasos** de la ventana que se va a abrir. Sin
+            // esto, una ventana pedida por su palabra no recordaba nada, y
+            // afinarla empezaba una cadena nueva en vez de seguir la suya.
+            if pasos.is_empty() {
+                pasos = pasos_de(p);
+            }
             let pide = Pide {
                 palabra: p.clone(),
                 de_nuevo,
@@ -686,9 +734,12 @@ fn main() {
         // (`--ventana`, and what the box writes), and a scene the server
         // salvaged must draw the same in the window as it did in a dump.
         let es = match Escena::leer_tolerante(&j) {
-            Ok((e, arreglos)) => {
+            Ok((mut e, arreglos)) => {
                 for a in &arreglos {
                     eprintln!("helios: {a}");
+                }
+                if creciendo {
+                    con_el_lienzo_del_plano(&mut e, &j);
                 }
                 e
             }
@@ -956,6 +1007,30 @@ enum Noticia {
     Fin(Result<String, String>),
 }
 
+/// Si la lectura del socket deja seguir.
+///
+/// **«Todavia no hay nada» no es un compositor que se fue**: `poll` puede
+/// despertar con un mensaje a medias o que ya se llevo otro, y tomar eso por el
+/// final cerraba la ventana sola.
+fn leido(r: Result<usize, wayland_client::backend::WaylandError>) -> bool {
+    match r {
+        Ok(_) => true,
+        Err(wayland_client::backend::WaylandError::Io(e)) => matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Escribir una escena que otro proceso esta mirando: al lado y renombrada, o
+/// la ventana puede leer media.
+fn de_una_vez(f: &std::path::Path, json: &str) -> std::io::Result<()> {
+    let nuevo = f.with_extension("nuevo");
+    std::fs::write(&nuevo, json)?;
+    std::fs::rename(&nuevo, f)
+}
+
 /// What the box is doing.
 #[derive(PartialEq)]
 enum Fase {
@@ -1007,7 +1082,10 @@ struct Caja {
     fase: Fase,
     /// El fichero por el que la ventana de esta composicion va creciendo, una
     /// vez abierta con su primera zona.
-    creciendo: Option<std::path::PathBuf>,
+    creciendo: Option<(std::path::PathBuf, std::process::Child)>,
+    /// Cuantas ventanas ha abierto este cajetin, para que cada una tenga su
+    /// fichero: tras un «no se» a medias se puede pedir otra cosa.
+    abiertas: u32,
     /// Where the answer arrives, while the box keeps drawing.
     respuesta: Option<std::sync::mpsc::Receiver<Noticia>>,
     lang: Lang,
@@ -1099,6 +1177,20 @@ impl Caja {
     /// Si este cajetin esta cambiando una escena que ya hay, no haciendo una.
     fn afinando(&self) -> bool {
         !self.sobre.trim().is_empty()
+    }
+
+    /// Todo lo que este cajetin enseña, en una cadena: si no cambia, el cuadro
+    /// que hay en pantalla sigue siendo el bueno.
+    fn firma(&self) -> String {
+        format!(
+            "{}x{}@{} {} {}\n{}",
+            self.w,
+            self.h,
+            self.escala,
+            self.fase == Fase::Escribiendo,
+            self.texto,
+            self.pista()
+        )
     }
 
     /// Characters of the message that fit across the box, at `PISTA_PX`.
@@ -1301,15 +1393,15 @@ impl Caja {
         if self.salida.is_some() {
             return;
         }
-        let destino = match &self.creciendo {
-            Some(p) => p.clone(),
-            None => std::env::temp_dir().join(format!("helios-{}.json", std::process::id())),
-        };
-        if std::fs::write(&destino, json).is_err() {
+        if let Some((f, ventana)) = self.creciendo.as_mut() {
+            // Si la cerraron, ya no hay quien lea ese fichero ni quien lo borre.
+            if !matches!(ventana.try_wait(), Ok(Some(_))) && de_una_vez(f, json).is_ok() {
+                eprintln!("helios: zone {parte} of {de} is in");
+            }
             return;
         }
-        if self.creciendo.is_some() {
-            eprintln!("helios: zone {parte} of {de} is in");
+        let destino = self.fichero_nuevo();
+        if std::fs::write(&destino, json).is_err() {
             return;
         }
         let propio = std::env::current_exe().unwrap_or_else(|_| "/usr/local/bin/helios".into());
@@ -1324,14 +1416,47 @@ impl Caja {
             .args(banderas_de_imagenes(&self.imagenes))
             .spawn()
         {
-            Ok(_) => {
+            Ok(c) => {
                 eprintln!("helios: the window is open with zone {parte} of {de}");
-                self.creciendo = Some(destino);
+                self.creciendo = Some((destino, c));
             }
             // Que no se pueda abrir ahora no es el fin: la escena entera
             // llegara detras y se abrira entonces, que es lo que hacia antes.
             Err(e) => eprintln!("helios: the window could not be opened yet: {e}"),
         }
+    }
+
+    /// Un fichero para la escena de la siguiente ventana que abra este cajetin.
+    fn fichero_nuevo(&mut self) -> std::path::PathBuf {
+        self.abiertas += 1;
+        std::env::temp_dir().join(format!(
+            "helios-{}-{}.json",
+            std::process::id(),
+            self.abiertas
+        ))
+    }
+
+    /// **Decirle a la ventana que crecia que ya no hay mas**, con la escena
+    /// entera o, si no llego, con lo que tenga.
+    ///
+    /// Se llama por todos los caminos por los que una composicion se acaba:
+    /// llego, fallo, el modelo dijo que no sabe, o alguien pulso Esc. Solo el
+    /// primero lo decia, y con los otros la ventana se quedaba mirando un
+    /// fichero que no iba a cambiar nunca.
+    fn deja_de_crecer(&mut self, json: Option<&str>) -> std::io::Result<()> {
+        let Some((f, mut ventana)) = self.creciendo.take() else {
+            return Ok(());
+        };
+        // La cerraron antes de acabar: era suya y sabran por que. La escena
+        // esta en la cache, y los ficheros se tiran aqui porque nadie mas va a.
+        if matches!(ventana.try_wait(), Ok(Some(_))) {
+            let _ = std::fs::remove_file(&f);
+            return Ok(());
+        }
+        if let Some(j) = json {
+            de_una_vez(&f, j)?;
+        }
+        std::fs::write(f.with_extension("fin"), "")
     }
 
     /// The scene arrived: write it where the window can read it and start the
@@ -1341,12 +1466,9 @@ impl Caja {
         // que va a su mismo fichero, y la MARCA de al lado le dice que ya no
         // hay mas. Sin marca, la ventana se quedaria mirando un fichero que no
         // va a cambiar nunca.
-        if let Some(f) = self.creciendo.clone() {
-            match std::fs::write(&f, json) {
-                Ok(()) => {
-                    let _ = std::fs::write(f.with_extension("fin"), "");
-                    self.hecho = true;
-                }
+        if self.creciendo.is_some() {
+            match self.deja_de_crecer(Some(json)) {
+                Ok(()) => self.hecho = true,
                 Err(e) => self.fase = Fase::Fallo(format!("cannot write the scene: {e}")),
             }
             return;
@@ -1354,13 +1476,16 @@ impl Caja {
         // Afinando: la escena va al fichero que la ventana esta esperando, y
         // aqui no se abre nada. Una ventana afinada es la MISMA ventana.
         if let Some(f) = self.salida.clone() {
-            match std::fs::write(&f, json) {
+            // Los pasos primero: la escena es lo que la ventana mira para saber
+            // que esto acabo bien.
+            let suyos = fichero_de_pasos(std::path::Path::new(&f));
+            match std::fs::write(suyos, self.cadena()).and_then(|()| std::fs::write(&f, json)) {
                 Ok(()) => self.hecho = true,
                 Err(e) => self.fase = Fase::Fallo(format!("cannot write the scene: {e}")),
             }
             return;
         }
-        let destino = std::env::temp_dir().join(format!("helios-{}.json", std::process::id()));
+        let destino = self.fichero_nuevo();
         if let Err(e) = std::fs::write(&destino, json) {
             self.fase = Fase::Fallo(format!("cannot write the scene: {e}"));
             return;
@@ -1371,6 +1496,7 @@ impl Caja {
         match std::process::Command::new(propio)
             .arg("--ventana")
             .arg(&destino)
+            .arg("--de-paso")
             // La ventana se lleva los pasos: son los que afinarla volvera a
             // mandar, y la clave con la que deshacer encuentra la de antes.
             .arg("--pasos")
@@ -1385,7 +1511,10 @@ impl Caja {
             .spawn()
         {
             Ok(_) => self.hecho = true,
-            Err(e) => self.fase = Fase::Fallo(format!("cannot open the window: {e}")),
+            Err(e) => {
+                let _ = std::fs::remove_file(&destino);
+                self.fase = Fase::Fallo(format!("cannot open the window: {e}"));
+            }
         }
     }
 
@@ -1468,6 +1597,7 @@ fn caja(
         control: false,
         fase: Fase::Escribiendo,
         creciendo: None,
+        abiertas: 0,
         respuesta: None,
         lang: Lang::current(),
         hecho: false,
@@ -1504,6 +1634,7 @@ fn caja(
         std::process::exit(1);
     }
 
+    let mut pintado = st.firma();
     while !st.hecho {
         let _ = conn.flush();
         if let Some(guard) = queue.prepare_read() {
@@ -1520,7 +1651,7 @@ fn caja(
                 // for ever. Without this, Helios spins on a dead socket
                 // printing one line per turn: measured here, a seven gigabyte
                 // log from one closed window.
-                if guard.read().is_err() {
+                if !leido(guard.read()) {
                     break;
                 }
             } else {
@@ -1553,6 +1684,7 @@ fn caja(
                     }
                     Ok(Noticia::Fin(Err(e))) => {
                         sigue = false;
+                        let _ = st.deja_de_crecer(None);
                         st.fase = Fase::Fallo(e);
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1561,14 +1693,23 @@ fn caja(
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         sigue = false;
+                        let _ = st.deja_de_crecer(None);
                         st.fase = Fase::Fallo("the request was lost".into());
                     }
                 }
             }
         }
         st.ajusta_alto();
-        st.pintar();
+        // **Solo si cambia algo.** Cada cuadro hace que el compositor suelte el
+        // buffer, y eso despierta este bucle: pintando siempre, un cajetin
+        // abierto sin que nadie escriba gastaba medio nucleo.
+        let ahora = st.firma();
+        if ahora != pintado {
+            pintado = ahora;
+            st.pintar();
+        }
     }
+    let _ = st.deja_de_crecer(None);
     if let Some(c) = st.capa_sup.take() {
         c.destroy();
     }
@@ -1793,7 +1934,7 @@ struct Ventana {
     /// What the scene's fields hold now: empty for a scene with none, which is
     /// every scene Helios drew before today.
     estado: Estado,
-    /// The pointer, bound only for a scene that has something to press.
+    /// The pointer.
     raton: Option<wl_pointer::WlPointer>,
     /// Where the pointer is, in this window's pixels.
     donde: (f32, f32),
@@ -1829,7 +1970,18 @@ struct Ventana {
     /// donde la va a dejar. **Es un proceso aparte a proposito**: asi la
     /// ventana sigue viva y dibujando mientras el modelo trabaja, y lo que el
     /// usuario ve entretanto es el cajetin de siempre.
-    hijo: Option<(std::process::Child, std::path::PathBuf)>,
+    ///
+    /// Los pasos van detras cuando ya se saben, que es al deshacer; al afinar
+    /// los deja el cajetin en su fichero: ver [`fichero_de_pasos`].
+    hijo: Option<(std::process::Child, std::path::PathBuf, Option<Vec<String>>)>,
+    /// Si algo de la escena se mueve solo. Se mira al ponerse cada escena y no
+    /// una vez al abrir: lo que gira puede llegar en la tercera zona, o al
+    /// afinar.
+    animada: bool,
+    /// Si los campos han cambiado desde la ultima vez que se guardaron. Una
+    /// ventana que nadie toco no escribe nada al cerrarse, o pisaria lo que
+    /// otra con la misma palabra guardo mientras tanto.
+    sucio: bool,
     /// **El rincon donde esta anclada, cuando es un WIDGET** y no una ventana.
     ///
     /// Lo pidio Moebius el 28-dic: anclar un reloj o un medidor al escritorio.
@@ -1866,6 +2018,120 @@ struct Ventana {
 }
 
 impl Ventana {
+    /// Una ventana con su escena y su estado puestos, y nada de Wayland todavia.
+    fn nueva(
+        es: Escena,
+        pasos: Vec<String>,
+        json: String,
+        imagenes: Vec<String>,
+        creciendo: Option<String>,
+        rincon: Option<helios::widget::Rincon>,
+    ) -> Ventana {
+        // The history a graph keeps is the longest any element asked for, so one
+        // ring serves them all.
+        let muestras = es
+            .elementos
+            .iter()
+            .filter(|e| e.clase() == Some(escena::Tipo::Grafica))
+            .map(|e| if e.muestras == 0 { 120 } else { e.muestras })
+            .max()
+            .unwrap_or(120) as usize;
+        let mut st = Ventana {
+            compositor: None,
+            shm: None,
+            wm: None,
+            salida: None,
+            pasos,
+            json,
+            imagenes,
+            rincon,
+            capa: None,
+            capa_sup: None,
+            logo: false,
+            ctrl: false,
+            senalado: None,
+            permiso: None,
+            creciendo: creciendo.map(|f| {
+                (
+                    std::path::PathBuf::from(f),
+                    std::time::SystemTime::UNIX_EPOCH,
+                )
+            }),
+            hijo: None,
+            animada: es.animada(),
+            sucio: false,
+            pantalla: None,
+            seat: None,
+            teclado: None,
+            superficie: None,
+            xdg: None,
+            toplevel: None,
+            buffer: None,
+            map: std::ptr::null_mut(),
+            len: 0,
+            pendiente: (0, 0),
+            w: 0,
+            h: 0,
+            estado: Estado::nueva(&es),
+            es,
+            m: Medidas::new(muestras),
+            raton: None,
+            donde: (-1.0, -1.0),
+            repinta: false,
+            maquina: Instant::now() - Duration::from_secs(2),
+            hecho: false,
+            #[cfg(feature = "gpu")]
+            gpu: None,
+            dmabuf: false,
+        };
+        st.recupera();
+        st
+    }
+
+    /// Lo que esta ventana ya sabia antes de pintar nada.
+    fn recupera(&mut self) {
+        // **Lo que esta ventana guardo la ultima vez**, antes de pintar nada: una
+        // cuenta que volvia a cero cada vez, o una lista cuyas marcas se perdian
+        // de un dia para otro, no es algo que nadie siga usando.
+        let clave = self.clave_de_memoria();
+        if !clave.is_empty() {
+            let n = helios::memoria::cargar(&clave, &mut self.estado);
+            if n > 0 {
+                eprintln!("helios: {n} field(s) came back from last time");
+            }
+        }
+        // Y lo que las listas de esta escena enseñan, que lo dice el DISCO y no la
+        // escena: leer no es cosa de `Estado::nueva`, porque hacer un estado no
+        // puede tocar ficheros.
+        self.estado.lee_los_archivos();
+        self.escucha();
+    }
+
+    /// **Una vuelta del bucle, sin el compositor**: recoger lo que haya llegado
+    /// de fuera y decir si hay que pintar.
+    ///
+    /// Aparte del bucle para que se pueda probar: el 28-dic la escucha de los
+    /// canales tenia sus tests y su imagen, y lo que faltaba era que el bucle
+    /// la llamara.
+    fn vuelta(&mut self, t: f32) -> bool {
+        self.recoge_lo_afinado();
+        self.recoge_el_permiso();
+        self.recoge_lo_que_crece();
+        self.escucha();
+        // The clocks move on whatever the frame is for, so that the time a
+        // stopwatch counts is the time that passed and not the frames drawn.
+        self.avanza(t);
+        std::mem::take(&mut self.repinta) || self.animada
+    }
+
+    /// Llevar los relojes de la escena hasta la hora `t`.
+    fn avanza(&mut self, t: f32) {
+        if self.estado.avanza(t) {
+            self.repinta = true;
+            self.sucio = true;
+        }
+    }
+
     fn pintar(&mut self) {
         #[cfg(feature = "gpu")]
         if self.gpu.is_some() {
@@ -2018,13 +2284,14 @@ impl Ventana {
     /// ventana no se bloquea ni se cierra: el cajetin enseña su porcentaje, y
     /// cuando acaba, esta MISMA ventana se repinta con lo que compuso.
     fn afina(&mut self) {
-        if self.hijo.is_some() {
+        if self.hijo.is_some() || self.a_medias() {
             return;
         }
         let pid = std::process::id();
         let base = std::env::temp_dir().join(format!("helios-base-{pid}.json"));
         let nueva = std::env::temp_dir().join(format!("helios-afin-{pid}.json"));
         let _ = std::fs::remove_file(&nueva);
+        let _ = std::fs::remove_file(fichero_de_pasos(&nueva));
         if std::fs::write(&base, &self.json).is_err() {
             return;
         }
@@ -2047,29 +2314,44 @@ impl Ventana {
             // Las mismas imagenes, otra vez: ver [`Ventana::imagenes`].
             .args(banderas_de_imagenes(&self.imagenes));
         if let Ok(c) = orden.spawn() {
-            self.hijo = Some((c, nueva));
+            self.hijo = Some((c, nueva, None));
         }
+    }
+
+    /// Si todavia faltan zonas por llegar, diciendolo.
+    ///
+    /// Lo que hay en pantalla entonces no es la escena: afinarla, guardarla o
+    /// anclarla seria quedarse con un trozo.
+    fn a_medias(&self) -> bool {
+        if self.creciendo.is_some() {
+            eprintln!("helios: the scene is still being composed; wait for its last zone");
+        }
+        self.creciendo.is_some()
     }
 
     /// **Guardar esta ventana como programa del menu: Super+S.**
     ///
     /// Lo pidio Moebius el 28-dic: le das nombre y se abre al momento, sin
-    /// volver a usar la IA. Lo que se guarda es un `.desktop` que lanza
-    /// `helios --palabra LA CADENA DE PASOS`, y esa escena esta en la cache
-    /// bajo esa misma cadena, asi que abrirlo desde el menu es leer un fichero
-    /// y pintar.
+    /// volver a usar la IA. Lo que se guarda es la escena y un `.desktop` que
+    /// la abre: ver [`helios::programa`].
     ///
     /// **El nombre es el titulo de la escena**, que es el que la ventana ya
     /// lleva en su barra: preguntarselo seria otro cajetin, y el titulo de una
     /// ventana es con lo que una persona la nombra.
     fn guarda_como_programa(&self) {
         let pasos = self.clave_de_memoria();
-        if pasos.is_empty() {
+        if pasos.is_empty() || self.a_medias() {
             return;
         }
         let propio = std::env::current_exe().unwrap_or_else(|_| "/usr/local/bin/helios".into());
         let nombre = helios::programa::nombre_de(&pasos, &self.es.titulo);
-        match helios::programa::guardar(&pasos, &self.es.titulo, &propio) {
+        match helios::programa::guardar(
+            &pasos,
+            &self.es.titulo,
+            &propio,
+            &self.json,
+            &self.imagenes,
+        ) {
             Ok(p) => {
                 eprintln!("helios: saved as a program: {}", p.display());
                 avisa(&nombre, true);
@@ -2088,24 +2370,39 @@ impl Ventana {
     /// `--widget` -- y cierra esta ventana: lo que se queria era tenerla en el
     /// escritorio, no tenerla dos veces.
     ///
-    /// **Va por la cadena de pasos, no por el JSON**, igual que guardarla como
-    /// programa: esa escena esta en la cache bajo esa cadena, asi que el widget
-    /// la lee de disco y no vuelve a usar la IA. Una escena sin pasos (abierta
-    /// de un fichero con `--ventana`) no se puede anclar asi, y lo dice.
+    /// **Se le pasa la escena que se esta viendo**, no la palabra: pedirsela
+    /// otra vez al servidor exigia que siguiera en pie y que la tuviera en la
+    /// cache, y si no, la ventana ya se habia cerrado y no quedaba nada.
     fn ancla_en_el_escritorio(&mut self) {
         // Un widget no tiene teclado, asi que esto solo pasa en una ventana.
-        let pasos = self.clave_de_memoria();
-        if pasos.is_empty() {
-            eprintln!("helios: this scene has no words behind it, so it cannot be anchored");
+        if self.a_medias() {
             return;
         }
+        // **Saberlo antes de cerrar esta**: sin capas el widget no puede salir.
+        if self.capa.is_none() {
+            eprintln!("helios: this compositor has no wlr-layer-shell, so nothing can be anchored");
+            avisa_del_widget(&self.es.titulo, false);
+            return;
+        }
+        let copia = std::env::temp_dir().join(format!("helios-widget-{}.json", std::process::id()));
+        if let Err(e) = std::fs::write(&copia, &self.json) {
+            eprintln!("helios: it could not be anchored: {e}");
+            avisa_del_widget(&self.es.titulo, false);
+            return;
+        }
+        // Lo que guarda se escribe YA: el widget lo lee al abrirse.
+        self.recuerda();
         let propio = std::env::current_exe().unwrap_or_else(|_| "/usr/local/bin/helios".into());
         let rincon = helios::widget::Rincon::default();
         match std::process::Command::new(propio)
-            .arg("--palabra")
-            .arg(&pasos)
+            .arg("--ventana")
+            .arg(&copia)
+            .arg("--de-paso")
+            .arg("--pasos")
+            .arg(self.clave_de_memoria())
             .arg("--widget")
             .arg(rincon.nombre())
+            .args(banderas_de_imagenes(&self.imagenes))
             .spawn()
         {
             Ok(_) => {
@@ -2115,6 +2412,7 @@ impl Ventana {
                 self.hecho = true;
             }
             Err(e) => {
+                let _ = std::fs::remove_file(&copia);
                 eprintln!("helios: it could not be anchored: {e}");
                 avisa_del_widget(&self.es.titulo, false);
             }
@@ -2128,7 +2426,7 @@ impl Ventana {
     /// lectura. Con un solo paso no hay nada que deshacer: lo que quedaria es
     /// ninguna escena, y una ventana vacia no es volver atras.
     fn deshace(&mut self) {
-        if self.hijo.is_some() {
+        if self.hijo.is_some() || self.a_medias() {
             return;
         }
         let Some(antes) = un_paso_menos(&self.pasos) else {
@@ -2143,15 +2441,17 @@ impl Ventana {
             .arg(&antes)
             .arg("--salida")
             .arg(&nueva)
+            // Una escena compuesta mirando algo esta en la cache con ello.
+            .args(banderas_de_imagenes(&self.imagenes))
             .spawn()
         {
-            self.hijo = Some((c, nueva));
+            self.hijo = Some((c, nueva, Some(pasos_de(&antes))));
         }
     }
 
     /// Si el proceso de afinar ya acabo, quedarse con su escena.
     fn recoge_lo_afinado(&mut self) {
-        let Some((c, _)) = self.hijo.as_mut() else {
+        let Some((c, _, _)) = self.hijo.as_mut() else {
             return;
         };
         match c.try_wait() {
@@ -2161,9 +2461,16 @@ impl Ventana {
             // entero.
             _ => return,
         }
-        let Some((_, fichero)) = self.hijo.take() else {
+        let Some((_, fichero, pasos)) = self.hijo.take() else {
             return;
         };
+        let _ = std::fs::remove_file(
+            std::env::temp_dir().join(format!("helios-base-{}.json", std::process::id())),
+        );
+        let deshecho = pasos.is_some();
+        let suyos = fichero_de_pasos(&fichero);
+        let pasos = pasos.or_else(|| Some(pasos_de(&std::fs::read_to_string(&suyos).ok()?)));
+        let _ = std::fs::remove_file(&suyos);
         let Ok(j) = std::fs::read_to_string(&fichero) else {
             // El cajetin se cerro con Esc, o fallo y lo dijo el: la ventana se
             // queda como estaba, que es lo que habia antes de pedir nada.
@@ -2176,23 +2483,33 @@ impl Ventana {
         for a in &arreglos {
             eprintln!("helios: {a}");
         }
+        if let Some(p) = pasos {
+            self.pasos = p;
+        }
+        // El señalado es un sitio en la lista: tras un retoque sigue siendo el
+        // mismo elemento, y al deshacer puede ser otro.
+        self.senalado = self
+            .senalado
+            .filter(|c| !deshecho && *c < es.elementos.len());
         self.cambia_de_escena(es, j);
+        self.sucio = true;
     }
 
-    /// Ponerse otra escena: la de afinar, o la de deshacer.
+    /// Ponerse otra escena: la de afinar, la de deshacer, o la que ha crecido.
     fn cambia_de_escena(&mut self, es: Escena, json: String) {
         if let Some(t) = self.toplevel.as_ref() {
             t.set_title(es.titulo.clone());
         }
-        self.estado = Estado::nueva(&es);
-        // La escena ha cambiado, pero la ventana es la misma y sus pasos
-        // tambien, asi que lo que guardaba vuelve: los campos que la escena
-        // nueva sigue teniendo se recuperan por su nombre y los demas empiezan
-        // donde la escena diga.
+        let antes = std::mem::replace(&mut self.estado, Estado::nueva(&es));
+        self.animada = es.animada();
+        // Lo que guardaba con estas palabras vuelve, por el nombre del campo, y
+        // encima lo que hay AHORA en pantalla: la ventana es la misma y quien
+        // la esta usando no ha perdido la cuenta.
         let clave = self.clave_de_memoria();
         if !clave.is_empty() {
             helios::memoria::cargar(&clave, &mut self.estado);
         }
+        self.estado.hereda(&antes);
         self.estado.lee_los_archivos();
         self.pendiente = (es.ancho as i32, es.alto as i32);
         self.es = es;
@@ -2288,16 +2605,15 @@ impl Ventana {
             .unwrap_or(false);
         if cambio {
             if let Ok(j) = std::fs::read_to_string(&f) {
-                if let Ok((es, arreglos)) = Escena::leer_tolerante(&j) {
+                if let Ok((mut es, arreglos)) = Escena::leer_tolerante(&j) {
                     for a in &arreglos {
                         eprintln!("helios: {a}");
                     }
+                    con_el_lienzo_del_plano(&mut es, &j);
                     // **El tamaño de la ventana NO se toca al crecer**: la
                     // escena final mide lo suyo, y una ventana que da un salto
                     // por cada zona que entra es un escritorio bailando.
-                    let pasos = std::mem::take(&mut self.pasos);
                     self.cambia_de_escena(es, j);
-                    self.pasos = pasos;
                     self.pendiente = (self.w as i32, self.h as i32);
                 }
             }
@@ -2348,12 +2664,6 @@ impl Ventana {
         cadena_de(&self.pasos, "")
     }
 
-    /// Guardar lo que los campos tienen ahora.
-    ///
-    /// Se llama en cada pulsacion que cambia algo, que es un fichero de unos
-    /// cientos de bytes: lo que no se guarda por cuadro es el reloj, que
-    /// avanza solo y escribiria veinte veces por segundo. El suyo se guarda al
-    /// cerrar la ventana.
     /// **Decir por los canales lo que esta escena tenga que decir.**
     ///
     /// Publicar lo hace la VENTANA y no el estado, como escribir un fichero:
@@ -2365,13 +2675,39 @@ impl Ventana {
                 Ok(()) => {
                     eprintln!("helios: said {} characters on «{canal}»", texto.len());
                     self.estado.publicado(&canal, &texto);
+                    // Otro campo de esta misma escena puede estar en el canal.
+                    self.repinta = true;
                 }
                 Err(e) => eprintln!("helios: could not speak on «{canal}»: {e}"),
             }
         }
     }
 
-    fn recuerda(&self) {
+    /// **Oir lo que otras ventanas dicen** por los canales de esta escena.
+    ///
+    /// Se mira en cada vuelta del bucle, y al abrir antes de pintar nada: lo
+    /// ultimo que se dijo espera en el canal a quien llegue despues.
+    fn escucha(&mut self) {
+        if self.estado.escucha_los_canales() {
+            self.repinta = true;
+            self.sucio = true;
+        }
+    }
+
+    /// Guardar lo que los campos tienen ahora.
+    ///
+    /// Se llama en cada pulsacion que cambia algo, que es un fichero de unos
+    /// cientos de bytes: lo que no se guarda por cuadro es el reloj, que
+    /// avanza solo y escribiria veinte veces por segundo. El suyo se guarda al
+    /// cerrar la ventana.
+    fn recuerda(&mut self) {
+        // Con media escena solo hay media lista de campos, y guardarla se
+        // llevaria por delante los que aun no han llegado.
+        if self.creciendo.is_some() {
+            self.sucio = true;
+            return;
+        }
+        self.sucio = false;
         let clave = self.clave_de_memoria();
         if !clave.is_empty() {
             helios::memoria::guardar(&clave, &self.estado);
@@ -2379,10 +2715,6 @@ impl Ventana {
     }
 
     fn configurar(&mut self, qh: &QueueHandle<Ventana>) {
-        // La region de clics de un widget se rehace aqui: depende del tamaño,
-        // que es lo que acaba de decidirse, y de la escena, que puede haber
-        // cambiado al afinarla.
-        self.region_de_clics(qh);
         let Some(shm) = self.shm.clone() else { return };
         let (pw, ph) = self.pendiente;
         let (iw, ih) = cabe_en_la_pantalla(self.es.ancho, self.es.alto, self.pantalla);
@@ -2424,6 +2756,10 @@ impl Ventana {
                 g.redimensiona(w, h);
             }
         }
+        // La region de clics de un widget, **con el tamaño ya puesto**: antes
+        // se calculaba con el de antes, que la primera vez es cero, y ningun
+        // boton de un widget se podia pulsar.
+        self.region_de_clics(qh);
         self.pintar();
     }
 }
@@ -2589,78 +2925,9 @@ fn ventana(
         eprintln!("helios: no Wayland compositor found");
         std::process::exit(1);
     };
-    let animada = es.animada();
-    // The history a graph keeps is the longest any element asked for, so one
-    // ring serves them all.
-    let muestras = es
-        .elementos
-        .iter()
-        .filter(|e| e.clase() == Some(escena::Tipo::Grafica))
-        .map(|e| if e.muestras == 0 { 120 } else { e.muestras })
-        .max()
-        .unwrap_or(120) as usize;
     let titulo = es.titulo.clone();
     let (w0, h0) = (es.ancho, es.alto);
-    let mut st = Ventana {
-        compositor: None,
-        shm: None,
-        wm: None,
-        salida: None,
-        pasos,
-        json,
-        imagenes,
-        rincon,
-        capa: None,
-        capa_sup: None,
-        logo: false,
-        ctrl: false,
-        senalado: None,
-        permiso: None,
-        creciendo: creciendo.map(|f| {
-            (
-                std::path::PathBuf::from(f),
-                std::time::SystemTime::UNIX_EPOCH,
-            )
-        }),
-        hijo: None,
-        pantalla: None,
-        seat: None,
-        teclado: None,
-        superficie: None,
-        xdg: None,
-        toplevel: None,
-        buffer: None,
-        map: std::ptr::null_mut(),
-        len: 0,
-        pendiente: (0, 0),
-        w: 0,
-        h: 0,
-        estado: Estado::nueva(&es),
-        es,
-        m: Medidas::new(muestras),
-        raton: None,
-        donde: (-1.0, -1.0),
-        repinta: false,
-        maquina: Instant::now() - Duration::from_secs(2),
-        hecho: false,
-        #[cfg(feature = "gpu")]
-        gpu: None,
-        dmabuf: false,
-    };
-    // **Lo que esta ventana guardo la ultima vez**, antes de pintar nada: una
-    // cuenta que volvia a cero cada vez, o una lista cuyas marcas se perdian
-    // de un dia para otro, no es algo que nadie siga usando.
-    let clave = st.clave_de_memoria();
-    if !clave.is_empty() {
-        let n = helios::memoria::cargar(&clave, &mut st.estado);
-        if n > 0 {
-            eprintln!("helios: {n} field(s) came back from last time");
-        }
-    }
-    // Y lo que las listas de esta escena enseñan, que lo dice el DISCO y no la
-    // escena: leer no es cosa de `Estado::nueva`, porque hacer un estado no
-    // puede tocar ficheros.
-    st.estado.lee_los_archivos();
+    let mut st = Ventana::nueva(es, pasos, json, imagenes, creciendo, rincon);
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
     let _reg = conn.display().get_registry(&qh, ());
@@ -2789,9 +3056,16 @@ fn ventana(
         }
     }
     while !st.hecho && !SE_VA.load(std::sync::atomic::Ordering::Relaxed) {
-        let espera = if animada {
+        let espera = if st.animada {
             16
-        } else if st.estado.andando() || st.creciendo.is_some() {
+        } else if st.estado.andando()
+            || st.creciendo.is_some()
+            || st.estado.escucha_algo()
+            || st.hijo.is_some()
+            || st.permiso.is_some()
+        {
+            // Lo que llega de fuera sin pasar por el compositor: una zona, lo
+            // que dice otra ventana, la escena afinada, un permiso.
             ANDANDO
         } else {
             1000
@@ -2809,32 +3083,33 @@ fn ventana(
                 // for ever. Without this, Helios spins on a dead socket
                 // printing one line per turn: measured here, a seven gigabyte
                 // log from one closed window.
-                if guard.read().is_err() {
+                if !leido(guard.read()) {
                     break;
                 }
             } else {
                 drop(guard);
             }
         }
+        // **La hora antes que las teclas**: si no, al cronometro que se pone en
+        // marcha en esta vuelta se le cuenta lo que se llevaba esperando.
+        st.avanza(abierta.elapsed().as_secs_f32());
         if queue.dispatch_pending(&mut st).is_err() {
             break;
         }
-        st.recoge_lo_afinado();
-        st.recoge_el_permiso();
-        st.recoge_lo_que_crece();
-        // The clocks move on whatever the frame is for, so that the time a
-        // stopwatch counts is the time that passed and not the frames drawn.
-        if st.estado.avanza(abierta.elapsed().as_secs_f32()) {
-            st.repinta = true;
-        }
-        if animada || st.repinta {
-            st.repinta = false;
+        if st.vuelta(abierta.elapsed().as_secs_f32()) {
             st.pintar();
         }
     }
     // Y al cerrar, otra vez: es lo que guarda los segundos de un «reloj»,
     // que avanza sin que nadie pulse nada.
-    st.recuerda();
+    if st.sucio {
+        st.recuerda();
+    }
+    // Cerrada a medio crecer: nadie va a volver a leer estos dos.
+    if let Some((f, _)) = st.creciendo.take() {
+        let _ = std::fs::remove_file(f.with_extension("fin"));
+        let _ = std::fs::remove_file(f);
+    }
     // La marca se va con el widget: una lista de widgets con uno que ya no esta
     // es peor que no tener lista.
     if let Some(m) = marca {
@@ -2973,13 +3248,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for Ventana {
             if caps.contains(wl_seat::Capability::Keyboard) && st.teclado.is_none() {
                 st.teclado = Some(seat.get_keyboard(qh, ()));
             }
-            // Only for a scene that has something to press: a picture does not
-            // need the pointer, and binding it would have every mouse move
-            // wake this process up for nothing.
-            if caps.contains(wl_seat::Capability::Pointer)
-                && st.raton.is_none()
-                && st.es.se_puede_pulsar()
-            {
+            // Always, and not only when the scene opened with something to
+            // press: Ctrl+click points at any shape, and the buttons may come
+            // with a later zone or with a change to the scene.
+            if caps.contains(wl_seat::Capability::Pointer) && st.raton.is_none() {
                 st.raton = Some(seat.get_pointer(qh, ()));
             }
         }

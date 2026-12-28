@@ -17,6 +17,7 @@
 //! **Nada se ejecuta nunca**: un fichero es lineas de texto o una lista de
 //! nombres, y eso se pinta.
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Lineas que se leen de un fichero o nombres de una carpeta. Lo que no cabe en
@@ -112,10 +113,24 @@ pub fn lineas(de: &str) -> Result<Vec<String>, String> {
         v.truncate(MAX_LINEAS);
         return Ok(v);
     }
-    if md.len() > MAX_BYTES {
-        return Err(format!("{de}: it is bigger than {} KiB", MAX_BYTES / 1024));
+    // **Solo un fichero de verdad**: una tuberia o un dispositivo miden cero y
+    // no se acaban nunca, y leerlos era una ventana colgada para siempre
+    // (`/dev/zero`, ademas, toda la memoria de la maquina).
+    if !md.is_file() {
+        return Err(format!("{de}: it is not a file"));
     }
-    let texto = std::fs::read(&ruta).map_err(|e| format!("{de}: {e}"))?;
+    let grande = || format!("{de}: it is bigger than {} KiB", MAX_BYTES / 1024);
+    if md.len() > MAX_BYTES {
+        return Err(grande());
+    }
+    // Con tope tambien al leer: lo de `/proc` dice que mide cero y no es verdad.
+    let mut texto = Vec::new();
+    std::fs::File::open(&ruta)
+        .and_then(|h| h.take(MAX_BYTES + 1).read_to_end(&mut texto))
+        .map_err(|e| format!("{de}: {e}"))?;
+    if texto.len() as u64 > MAX_BYTES {
+        return Err(grande());
+    }
     // De bytes a texto sin fallar: un fichero no tiene por que ser UTF-8, y lo
     // que no lo es se pinta con su rombo en vez de no pintar nada.
     let texto = String::from_utf8_lossy(&texto);
@@ -146,6 +161,9 @@ pub fn existe(de: &str) -> bool {
 /// texto y asi lo espera cualquier otra cosa que lo lea.
 pub fn guarda(de: &str, contenido: &str) -> Result<PathBuf, String> {
     let ruta = resuelve(de)?;
+    // **Si es un enlace, se escribe donde apunta**: renombrar encima del enlace
+    // lo cambiaba por un fichero suelto, y el de verdad se quedaba con lo viejo.
+    let ruta = std::fs::canonicalize(&ruta).unwrap_or(ruta);
     if let Some(padre) = ruta.parent() {
         std::fs::create_dir_all(padre).map_err(|e| format!("{}: {e}", padre.display()))?;
     }
@@ -154,7 +172,24 @@ pub fn guarda(de: &str, contenido: &str) -> Result<PathBuf, String> {
         texto.push('\n');
     }
     let temporal = ruta.with_extension("helios-nuevo");
-    std::fs::write(&temporal, texto).map_err(|e| format!("{}: {e}", temporal.display()))?;
+    // Los permisos del que se pisa, y desde ANTES de escribir nada: un fichero
+    // que solo leia su dueño no puede salir de aqui abierto a todos, ni un rato.
+    let antes = std::fs::metadata(&ruta).ok();
+    std::fs::File::create(&temporal)
+        .and_then(|mut h| {
+            if let Some(m) = antes {
+                use std::os::unix::fs::MetadataExt;
+                // Helios corre como root y el fichero puede ser de otro. Que no
+                // se pueda no impide guardarlo.
+                let _ = std::os::unix::fs::fchown(&h, Some(m.uid()), Some(m.gid()));
+                h.set_permissions(m.permissions())?;
+            }
+            h.write_all(texto.as_bytes())
+        })
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&temporal);
+            format!("{}: {e}", temporal.display())
+        })?;
     if let Err(e) = std::fs::rename(&temporal, &ruta) {
         let _ = std::fs::remove_file(&temporal);
         return Err(format!("{}: {e}", ruta.display()));

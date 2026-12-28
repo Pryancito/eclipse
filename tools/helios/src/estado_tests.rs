@@ -805,3 +805,33 @@ fn con_canal() -> Escena {
         }],
     }
 }
+
+/// **Lo que vuelve de la memoria no es algo que decir**, y lo que se dice es
+/// el campo que se toco, aunque no sea el primero de su canal.
+#[test]
+fn por_el_canal_sale_lo_que_se_toca_y_no_lo_que_se_recuerda() {
+    let mut es = con_canal();
+    let mut otro = es.elementos[0].clone();
+    otro.nombre = "otro".into();
+    es.elementos.push(otro);
+    let mut est = Estado::nueva(&es);
+    assert!(est.restaura("cuenta", "ayer", 0.0));
+    assert!(est.por_publicar().is_empty());
+    let tecla = Elemento {
+        tipo: "boton".into(),
+        accion: "escribe".into(),
+        destino: "otro".into(),
+        valor: "7".into(),
+        ..Default::default()
+    };
+    assert!(est.pulsa(&tecla));
+    assert_eq!(est.por_publicar(), vec![("cuenta".into(), "7".into())]);
+    // Y al decirlo, el primero de esta escena lo oye tambien.
+    est.publicado("cuenta", "7");
+    assert_eq!(est.valor("cuenta"), Some("7"));
+    // Un texto largo se queda en lo que cabe en un campo, y asi se recuerda.
+    est.recibe_de_prueba("cuenta", &"a".repeat(MAX_CAMPO * 3));
+    let largo = est.valor("cuenta").unwrap().to_string();
+    assert_eq!(largo.chars().count(), MAX_CAMPO);
+    assert!(est.restaura("cuenta", &largo, 0.0));
+}

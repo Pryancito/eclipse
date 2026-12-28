@@ -1269,7 +1269,10 @@ impl Escena {
 
     /// Whether anything in this scene answers a press.
     pub fn se_puede_pulsar(&self) -> bool {
-        self.elementos.iter().any(|el| el.accion().is_some())
+        // Un tablero no lleva «accion» y se pulsa: ver `estado::pulsado`.
+        self.elementos
+            .iter()
+            .any(|el| el.accion().is_some() || el.clase() == Some(Tipo::Juego))
     }
 
     /// Whether anything in the scene moves. A still scene is drawn once and
@@ -1287,9 +1290,14 @@ impl Escena {
 
 /// Whether a string has a `{serie}` hole in it.
 pub fn texto_con_medidas(s: &str) -> bool {
-    Serie::ALL
-        .iter()
-        .any(|se| s.contains(&format!("{{{}}}", se.nombre())))
+    // Los tres huecos de cada medida: con solo el primero, un medidor que
+    // enseñase nada mas que `{fps_max}` se quedaria clavado en su primer cuadro.
+    Serie::ALL.iter().any(|se| {
+        let n = se.nombre();
+        ["", "_max", "_min"]
+            .iter()
+            .any(|cola| s.contains(&format!("{{{n}{cola}}}")))
+    })
 }
 
 fn finito(campo: &str, v: f32) -> Result<(), String> {
