@@ -5,6 +5,8 @@ mod discard;
 mod free_area;
 #[path = "vmar/mapping_query.rs"]
 mod mapping_query;
+#[path = "vmar/remap.rs"]
+mod remap;
 #[path = "vmar/top_down.rs"]
 mod top_down;
 #[path = "vmar_vm_size.rs"]
@@ -1202,8 +1204,10 @@ impl VmAddressRegion {
     /// moving it when necessary (and permitted via `may_move`) or to the exact
     /// address requested with `fixed` (MREMAP_FIXED). Returns the new base address.
     ///
-    /// The whole old range must lie inside ONE existing mapping (Linux demands a
-    /// single VMA and answers EFAULT otherwise → `ZxError::NOT_FOUND` here).
+    /// The whole old range must lie inside what Linux would see as ONE VMA: a
+    /// mapping, or a run of adjacent private anonymous mappings that Linux
+    /// would have merged (see `vmar/remap.rs`); EFAULT otherwise →
+    /// `ZxError::NOT_FOUND` here. A shrink asks that only of the part it keeps.
     /// Contents are preserved without copying in every path: the moved range is
     /// re-mapped from the SAME VmObject window (frames travel with the VMO), and
     /// growth beyond the VMO's tail is satisfied by an adjacent fresh anonymous
@@ -1223,213 +1227,6 @@ impl VmAddressRegion {
         fixed: Option<VirtAddr>,
     ) -> ZxResult<VirtAddr> {
         self.remap_within(old_addr, old_len, new_len, may_move, fixed, 0, self.size)
-    }
-
-    /// [`remap`](Self::remap) with the same ceiling
-    /// [`map_ext_within`](Self::map_ext_within) takes, for the same reason: a
-    /// `mremap` that MAY MOVE picks a new address exactly the way `mmap`
-    /// does, so without the ceiling it is the second way a 32-bit process
-    /// ends up holding an address it cannot name. The floor (`min_offset`,
-    /// `mmap_min_addr`) likewise: without it a move could land at 0.
-    #[allow(clippy::too_many_arguments)]
-    pub fn remap_within(
-        &self,
-        old_addr: VirtAddr,
-        old_len: usize,
-        new_len: usize,
-        may_move: bool,
-        fixed: Option<VirtAddr>,
-        min_offset: usize,
-        max_offset: usize,
-    ) -> ZxResult<VirtAddr> {
-        if !page_aligned(old_addr)
-            || !page_aligned(old_len)
-            || !page_aligned(new_len)
-            || old_len == 0
-            || new_len == 0
-        {
-            return Err(ZxError::INVALID_ARGS);
-        }
-        let old_end = old_addr.checked_add(old_len).ok_or(ZxError::INVALID_ARGS)?;
-        if let Some(new_addr) = fixed {
-            // MREMAP_FIXED: target must be aligned and must not overlap the old
-            // range (Linux returns EINVAL for both).
-            let new_end = new_addr.checked_add(new_len).ok_or(ZxError::INVALID_ARGS)?;
-            if !page_aligned(new_addr) || new_addr < self.addr || new_end > self.end_addr() {
-                return Err(ZxError::INVALID_ARGS);
-            }
-            // And under the caller's ceiling, with `ENOMEM` rather than
-            // `EINVAL`: see [`map_ext_within`](Self::map_ext_within). The
-            // in-region test above has already passed, so this is the case of
-            // a target that exists but is out of the caller's reach.
-            if new_end > self.addr + max_offset.min(self.size) {
-                return Err(ZxError::NO_MEMORY);
-            }
-            if new_addr < old_end && old_addr < new_end {
-                return Err(ZxError::INVALID_ARGS);
-            }
-        }
-
-        let mut guard = self.inner.lock();
-        let inner = guard.as_mut().ok_or(ZxError::BAD_STATE)?;
-
-        // The old range must be fully covered by a single mapping at this level.
-        let mapping = Self::mapping_containing(inner, old_addr).ok_or(ZxError::NOT_FOUND)?;
-        let (map_addr, map_size, map_vmo_offset, moved_flags) = {
-            let m = mapping.inner.lock();
-            if old_end > m.end_addr() {
-                return Err(ZxError::NOT_FOUND);
-            }
-            // Per-page flags of the moved window, so protection state applied by
-            // an earlier mprotect over a sub-range survives the move.
-            let first = (old_addr - m.addr) / PAGE_SIZE;
-            let flags = m.flags.slice(first..first + pages(old_len));
-            (m.addr, m.size, m.vmo_offset, flags)
-        };
-        let vmo = mapping.vmo.clone();
-        let permissions = mapping.permissions;
-        let vmo_off_old = map_vmo_offset + (old_addr - map_addr);
-        let tail_flag = *moved_flags.last().unwrap();
-
-        // How much of the new length the existing VMO can back from the old
-        // window onward. For anonymous mappings the VMO ends with the mapping
-        // (window == old_len); a shared file VMO may extend further, in which
-        // case the grown part keeps showing file content like Linux does.
-        // Saturating: a mapping may reach past its object's end (and a VMO
-        // may shrink under one), and then the object backs none of it.
-        let vmo_window = vmo.len().saturating_sub(vmo_off_old).min(new_len);
-
-        if fixed.is_none() {
-            // Shrink (or no-op): drop the tail in place. Linux never moves here.
-            if new_len <= old_len {
-                if new_len < old_len {
-                    self.unmap_inner_why(
-                        old_addr + new_len,
-                        old_len - new_len,
-                        inner,
-                        "mremap_shrink",
-                    )?;
-                }
-                return Ok(old_addr);
-            }
-
-            // Grow in place when the old range is the tail of its mapping and
-            // the address space right after it is free.
-            let delta = new_len - old_len;
-            // The ceiling bounds the growth as well. Growing in place is the
-            // third way a mapping ends up above what the caller can address:
-            // a mapping that ends just under the ceiling would otherwise be
-            // stretched straight through it without any address being chosen.
-            // Linux bounds this the same way, in `vma_to_resize`.
-            let in_place_ok = old_end == map_addr + map_size
-                && old_end + delta <= self.end_addr()
-                && old_end + delta <= self.addr + max_offset.min(self.size)
-                && self.test_map(inner, old_end - self.addr, delta, PAGE_SIZE);
-            if in_place_ok {
-                if vmo_window < new_len {
-                    inner.vm_size.room_for(1)?;
-                }
-                if vmo_window >= new_len {
-                    // The VMO already covers the extension: stretch the mapping.
-                    {
-                        let mut m = mapping.inner.lock();
-                        m.size += delta;
-                        m.flags.extend_repeat(tail_flag, pages(delta));
-                    }
-                    // The mapping stayed in the map, so neither `insert_mapping`
-                    // nor `remove_mapping` saw this growth: account for it here.
-                    inner.note_grown(delta);
-                } else {
-                    // Anonymous tail, demand-paged: zero on first touch.
-                    let tail_vmo = discard::paged_like(&mapping.vmo, pages(delta));
-                    let tail = VmMapping::new(
-                        old_end,
-                        delta,
-                        tail_vmo,
-                        0,
-                        permissions,
-                        tail_flag,
-                        self.page_table.clone(),
-                    );
-                    inner.insert_mapping(tail);
-                }
-                return Ok(old_addr);
-            }
-
-            if !may_move {
-                return Err(ZxError::NO_MEMORY);
-            }
-        }
-
-        // Move: reserve the target range, re-map the same VMO window there, add
-        // an anonymous tail for growth past the VMO, then drop the old range.
-        // Room for all three first, as `mremap` asks `map_count` for 3.
-        inner.vm_size.room_for(3)?;
-        let target_offset = match fixed {
-            Some(new_addr) => {
-                // MREMAP_FIXED unmaps whatever occupied the target, like MAP_FIXED.
-                self.unmap_inner_why(new_addr, new_len, inner, "mremap_fixed_target")?;
-                let offset = new_addr
-                    .checked_sub(self.addr)
-                    .ok_or(ZxError::INVALID_ARGS)?;
-                if !self.test_map(inner, offset, new_len, PAGE_SIZE) {
-                    return Err(ZxError::NO_MEMORY);
-                }
-                offset
-            }
-            None => {
-                self.determine_offset(inner, None, new_len, PAGE_SIZE, min_offset, max_offset)?
-            }
-        };
-        let new_addr = self.addr + target_offset;
-
-        let moved = VmMapping::new(
-            new_addr,
-            vmo_window,
-            vmo,
-            vmo_off_old,
-            permissions,
-            tail_flag,
-            self.page_table.clone(),
-        );
-        {
-            // Preserve the per-page protection state of the moved window; pages
-            // the VMO backs beyond the old window (file growth) take the tail's.
-            // A FIXED shrink moves FEWER pages than the old range had, so the
-            // vector is first cut down to the window before padding it out.
-            let mut m = moved.inner.lock();
-            let window_pages = pages(vmo_window);
-            let extra = window_pages.saturating_sub(moved_flags.len());
-            m.flags = moved_flags;
-            m.flags.truncate(window_pages);
-            m.flags.extend_repeat(tail_flag, extra);
-        }
-        // Install PTEs for the frames that already exist so the caller's
-        // immediately-following accesses (memcpy into a realloc'd buffer) do not
-        // pay one page fault each; untouched pages keep demand-faulting exactly
-        // like they did at the old address. Same approach as the fork path.
-        moved.map_committed()?;
-        let source = moved.vmo.clone();
-        // An empty window is no mapping: inserted, the tail below would
-        // replace it under the same key and the map count keep both.
-        if vmo_window > 0 {
-            inner.insert_mapping(moved);
-        }
-        if vmo_window < new_len {
-            let tail_vmo = discard::paged_like(&source, pages(new_len - vmo_window));
-            let tail = VmMapping::new(
-                new_addr + vmo_window,
-                new_len - vmo_window,
-                tail_vmo,
-                0,
-                permissions,
-                tail_flag,
-                self.page_table.clone(),
-            );
-            inner.insert_mapping(tail);
-        }
-        self.unmap_inner_why(old_addr, old_len, inner, "mremap_move_old")?;
-        Ok(new_addr)
     }
 
     /// Snapshot every live mapping in this VMAR tree, sorted by start address —
