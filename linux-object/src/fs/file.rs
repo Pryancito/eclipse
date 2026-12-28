@@ -728,7 +728,7 @@ fn inode_cache_vmo(
 /// caller that keeps losing is being raced by `cache_truncate`, and then the
 /// honest answer is "this cache does not cover your window" and the caller
 /// falls back to a private snapshot.
-fn grow_cache_vmo(vmo: &Arc<VmObject>, end: usize) -> bool {
+fn grow_cache_vmo(vmo: &VmObject, end: usize) -> bool {
     for _ in 0..8 {
         if vmo.len() >= end {
             return true;
@@ -1040,6 +1040,8 @@ pub fn cache_truncate(inode: &Arc<dyn INode>, new_len: usize) {
 /// [`cache_truncate`] of a cache already found.
 fn truncate_cache_vmo(vmo: &VmObject, new_len: usize) {
     let keep = new_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+    // A file made longer is cached as long, as by a write past its end.
+    grow_cache_vmo(vmo, keep);
     if keep < vmo.len() {
         let _ = vmo.decommit(keep, vmo.len() - keep);
     }

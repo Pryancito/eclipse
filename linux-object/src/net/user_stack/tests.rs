@@ -271,10 +271,19 @@ fn a_datagram_for_this_machine_goes_from_socket_to_socket() {
     );
     assert_eq!(recv(&client, &mut buf), (Ok(7), at(here, 5353)));
 
-    // The stack's own address is this machine too, and is where the
-    // datagram then comes from.
+    // The stack's own address is this machine too. The datagram comes
+    // from the address the connect picked, 127.0.0.1, as on Linux
+    // (`inet_saddr` is kept until a disconnect); one that is not
+    // connected sends from the address it was sent to.
     assert_eq!(Socket::write(&client, b"yo", to(STACK_ADDR, 5353)), Ok(2));
-    assert_eq!(recv(&server, &mut buf), (Ok(2), at(STACK_ADDR, sent_from)));
+    assert_eq!(recv(&server, &mut buf), (Ok(2), at(here, sent_from)));
+    let other = stack.socket();
+    assert_eq!(Socket::write(&other, b"yo", to(STACK_ADDR, 5353)), Ok(2));
+    assert_eq!(
+        recv(&server, &mut buf),
+        (Ok(2), at(STACK_ADDR, port(&other)))
+    );
+    while stack.told().is_some() {}
     // No frame of a card to fit: longer than the stack carries goes.
     let long = alloc::vec![9u8; MAX_FOR_TESTS + 1000];
     assert_eq!(
@@ -660,8 +669,9 @@ fn a_send_from_a_socket_without_a_port_gets_it_one_first() {
     assert_eq!(parse_header(&bind_b), Some((OP_BIND, b.sock)));
     assert_ne!(&bind_b[16..], &port_a.to_le_bytes());
 
-    // No destination and no peer; a peer that is not IPv4; too long.
-    assert_eq!(Socket::write(&a, b"x", None), Err(LxError::ENOTCONN));
+    // No destination and no peer (`udp_sendmsg`); a peer that is not
+    // IPv4; too long.
+    assert_eq!(Socket::write(&a, b"x", None), Err(LxError::EDESTADDRREQ));
     let v6 = Endpoint::Ip(IpEndpoint::new(
         IpAddress::Ipv6(zcore_drivers::wire::Ipv6Address::LOOPBACK),
         9,
@@ -1077,6 +1087,8 @@ fn shutdown_of_the_reading_side_reads_the_queue_and_then_the_end() {
     assert_eq!(recv(&a, &mut buf).0, Ok(6));
     assert_eq!(recv(&a, &mut buf).0, Ok(5));
     assert_eq!(&buf[..5], b"after");
+    assert_eq!(recv(&a, &mut buf).0, Err(LxError::EAGAIN));
+    FileLike::set_flags(&a, OpenFlags::empty()).unwrap();
     assert_eq!(recv(&a, &mut buf).0, Ok(0));
     assert!(readable(&a));
 }
@@ -2537,6 +2549,10 @@ fn a_read_that_empties_a_shut_queue_leaves_the_end_to_read() {
     let mut buf = [0u8; 16];
     assert_eq!(recv(&a, &mut buf).0, Ok(6));
     assert!(readable(&a), "the end is still there to read");
+    // To a read that does not wait it is `EAGAIN` (`__skb_recv_datagram`
+    // tries before it waits, and only the wait sees the end).
+    assert_eq!(recv(&a, &mut buf).0, Err(LxError::EAGAIN));
+    FileLike::set_flags(&a, OpenFlags::empty()).unwrap();
     assert_eq!(recv(&a, &mut buf).0, Ok(0));
 }
 
@@ -2699,3 +2715,5 @@ fn a_datagram_for_a_full_socket_of_this_machine_is_lost_and_not_refused() {
     );
     assert_eq!(stack.told(), None, "the datagram never leaves the machine");
 }
+
+mod as_linux;

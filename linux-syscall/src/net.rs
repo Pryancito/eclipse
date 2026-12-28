@@ -85,6 +85,17 @@ fn send_mode(flags: usize, fd_non_block: bool, bounded_queue: bool) -> SendMode 
     }
 }
 
+/// Whether an `EPIPE` of this socket comes with `SIGPIPE`: a stream's
+/// does (`sk_stream_error`, `unix_stream_sendmsg`); a datagram socket's,
+/// and a raw one's, is the answer alone (`sock_alloc_send_pskb`,
+/// `unix_dgram_sendmsg`).
+pub(crate) fn signals_epipe(socket: &dyn Socket) -> bool {
+    !matches!(
+        socket.socket_type(),
+        Some(SocketType::SOCK_DGRAM | SocketType::SOCK_RAW)
+    )
+}
+
 /// Read a `sockaddr` from user space, honoring the user-supplied `addrlen`.
 ///
 /// `SockAddr` is a union whose alignment (4, coming from the `u32` fields of
@@ -1270,11 +1281,13 @@ impl Syscall<'_> {
 
     /// The send mode for `file_like` under `flags`.
     fn send_mode_for(&self, file_like: &Arc<dyn FileLike>, flags: usize) -> SendMode {
-        send_mode(
+        let mut mode = send_mode(
             flags,
             file_like.flags().contains(OpenFlags::NON_BLOCK),
             queue_is_bounded(file_like),
-        )
+        );
+        mode.sigpipe &= file_like.as_socket().is_ok_and(signals_epipe);
+        mode
     }
 
     /// `MSG_OOB` on a unix socket is `EOPNOTSUPP`, sent or received: what

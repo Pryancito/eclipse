@@ -194,6 +194,11 @@ pub(super) fn copy_into(vmo: &VmObject, offset: usize, buf: &[u8]) {
     // yet, so the loop below would not see it. It is read again.
     vmo.note_source_change();
     let end = offset + buf.len();
+    // A write that made the file longer makes the cache as long: a
+    // `MAP_SHARED` mapping that `mremap` grows over the new part is the
+    // file's there, as on Linux, and not an anonymous tail that nobody
+    // writes back (LTP `mremap01`).
+    super::grow_cache_vmo(vmo, end.div_ceil(PAGE_SIZE) * PAGE_SIZE);
     let last = (end - 1) / PAGE_SIZE;
     for page in offset / PAGE_SIZE..=last {
         if page * PAGE_SIZE >= vmo.len() || vmo.committed_paddr(page).is_none() {
