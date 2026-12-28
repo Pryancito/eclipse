@@ -2798,7 +2798,11 @@ impl Syscall<'_> {
         // it; either way before the descriptor's mode.
         match fl.l_type {
             F_RDLCK | F_WRLCK => {}
-            F_UNLCK if !get => {}
+            // `fcntl_getlk` refuses a probe for `F_UNLCK` except with
+            // `F_OFD_GETLK`, which asks whether anyone else holds a WRITE
+            // lock there (`locks_conflict` of an unlock is a conflict with a
+            // write lock only, the same as a read lock's).
+            F_UNLCK if !get || ofd => {}
             _ => return Err(LxError::EINVAL),
         }
         // `check_fmode_for_setlk`: a read lock needs a descriptor open for
@@ -2836,7 +2840,7 @@ impl Syscall<'_> {
                 record_lock::setlk(key, &req, true)?;
                 Ok((0, None))
             }
-            F_RDLCK | F_WRLCK => {
+            F_RDLCK | F_WRLCK | F_UNLCK => {
                 let req = LockRequest {
                     exclusive: fl.l_type == F_WRLCK,
                     start,

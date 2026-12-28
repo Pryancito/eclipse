@@ -582,7 +582,10 @@ impl UnixSocketState {
         // their socket bidirectionally. Mirrors `peer_pid`.
         let (own_peer, message, sock_type, connected, own_name) = {
             let mut inner = self.inner.lock();
-            if inner.write_closed {
+            // `unix_stream_sendmsg` asks for a peer BEFORE it looks at
+            // `SEND_SHUTDOWN`: a stream or seqpacket end that never had one
+            // is `ENOTCONN` (and no `SIGPIPE`) even once shut down.
+            if inner.write_closed && (inner.is_dgram() || inner.peer.is_some()) {
                 return Err(LxError::EPIPE);
             }
             // This is the look again that `room_retry_at` was waiting for.
@@ -1399,6 +1402,35 @@ impl UnixSocketState {
     }
 }
 
+impl UnixSocketState {
+    /// `POLLHUP`, as `unix_poll` and `unix_dgram_poll` set it: both
+    /// directions shut (`sk_shutdown == SHUTDOWN_MASK`), or a stream or
+    /// seqpacket socket in `TCP_CLOSE`, neither connected nor listening.
+    ///
+    /// A stream end's receive side is shut by its own `SHUT_RD` and by the
+    /// peer's `SHUT_WR` or close (`peer_closed`); its send side by its own
+    /// `SHUT_WR`, the peer's `SHUT_RD` and the peer's close. A datagram
+    /// socket's only by its own `shutdown`: `unix_shutdown` touches the
+    /// other end for the connection-oriented types alone.
+    fn hangup(&self) -> bool {
+        let (closed, rcv, snd, peer) = {
+            let i = self.inner.lock();
+            if i.is_dgram() {
+                return i.read_closed && i.write_closed;
+            }
+            let peer_dead = i.connected && i.peer.as_ref().is_none_or(|w| w.strong_count() == 0);
+            (
+                !i.connected && !i.is_listening,
+                i.read_closed || i.peer_closed,
+                i.write_closed || peer_dead,
+                i.live_peer(),
+            )
+        };
+        // The peer's lock with ours released (see `write`).
+        closed || (rcv && (snd || peer.is_some_and(|p| p.lock().read_closed)))
+    }
+}
+
 impl Drop for UnixSocketState {
     fn drop(&mut self) {
         let path = self.inner.lock().path.clone();
@@ -1768,7 +1800,7 @@ impl Future for UnixPollWait<'_> {
             read,
             write,
             error,
-            hangup: false,
+            hangup: this.sock.hangup(),
         }))
     }
 }
@@ -2128,7 +2160,16 @@ impl Socket for UnixSocketState {
         // here races AB-BA against a concurrent `write`/`shutdown` on the peer.
         let peer = {
             let inner = self.inner.lock();
-            inner.peer.as_ref()?.upgrade()?
+            match inner.peer.as_ref()?.upgrade() {
+                Some(peer) => peer,
+                // `unix_peer` outlives the peer's close: a connected stream
+                // or seqpacket end goes on naming the socket it was wired
+                // to, as `unix_getname` does, rather than `ENOTCONN`.
+                None if !inner.is_dgram() && inner.connected => {
+                    return Some(Endpoint::Unix(inner.peer_name.clone()));
+                }
+                None => return None,
+            }
         };
         let path = peer.lock().path.clone();
         Some(Endpoint::Unix(path))
@@ -2238,10 +2279,19 @@ impl Socket for UnixSocketState {
     }
 
     fn ioctl(&self, request: usize, arg1: usize, arg2: usize, arg3: usize) -> SysResult {
+        // `sockatmark(3)`: whether the next byte is the out-of-band mark.
+        // A unix socket here carries no `MSG_OOB` byte, so never; Linux's
+        // `unix_ioctl` answers the same 0 for a queue with no OOB skb.
+        const SIOCATMARK: usize = 0x8905;
+        if request == SIOCATMARK {
+            kernel_hal::user::UserOutPtr::<i32>::from(arg1).write(0)?;
+            return Ok(0);
+        }
         crate::net::handle_net_ioctl(request, arg1, arg2, arg3, false)
     }
 
     fn poll(&self, _events: PollEvents) -> (bool, bool, bool) {
+        let (listening, unconnected_dgram);
         let (readable, write_closed, peer, free_dgram) = {
             let inner = self.inner.lock();
             // `read_closed` counts as readable: a read would return immediately
@@ -2251,16 +2301,24 @@ impl Socket for UnixSocketState {
                 || inner.peer_closed
                 || inner.read_closed;
             let free_dgram = inner.may_send_by_address();
+            listening = inner.is_listening;
+            unconnected_dgram = inner.is_dgram() && inner.peer.is_none();
             (readable, inner.write_closed, inner.live_peer(), free_dgram)
         };
         // POLLOUT is "a write would not block": a live peer with room, or one
         // a write answers at once. The peer's queue is read under its own
         // lock, after ours is gone.
+        // With no peer to fill, `unix_writable` holds for anything but a
+        // listener: a write answers at once (`ENOTCONN`, `EPIPE`). An
+        // unconnected datagram socket is `free_dgram`'s to decide.
         let writable = free_dgram
-            || peer.is_some_and(|peer| {
-                let queue = peer.lock().as_peer_queue();
-                write_would_not_block(write_closed, Some(queue))
-            });
+            || match peer {
+                Some(peer) => {
+                    let queue = peer.lock().as_peer_queue();
+                    write_would_not_block(write_closed, Some(queue))
+                }
+                None => !listening && !unconnected_dgram,
+            };
         (readable, writable, false)
     }
 }
@@ -2309,7 +2367,7 @@ impl FileLike for UnixSocketState {
             read,
             write,
             error,
-            hangup: false,
+            hangup: self.hangup(),
         })
     }
 
@@ -2431,6 +2489,12 @@ mod edge_direction_tests;
 
 #[cfg(test)]
 mod is_socket_tests;
+
+/// What sortix os-test's `unix` suite found different from Linux: `POLLHUP`,
+/// `POLLOUT` with no peer, `getpeername` after a close, `send` after
+/// `shutdown` with no peer.
+#[cfg(test)]
+mod hangup_tests;
 
 /// `SOCK_SEQPACKET` / `SOCK_DGRAM` keep each write as one record. Servo's
 /// ipc-channel depends on it: it reads with a buffer as big as its largest

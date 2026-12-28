@@ -638,12 +638,16 @@ numeric_enum! {
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
     /// Generic musl socket optname.
     pub enum SolOptname {
+        /// `SO_DEBUG`: kept nowhere, read as Linux's default 0.
+        DEBUG = 1,
         /// reuseaddr
         REUSEADDR = 2,
         /// `SO_TYPE`: the `SOCK_*` this socket was created with (sans CLOEXEC/NONBLOCK).
         TYPE = 3,
         /// error
         ERROR = 4,
+        /// `SO_DONTROUTE`: kept nowhere, read as Linux's default 0.
+        DONTROUTE = 5,
         /// `SO_BROADCAST` — allow datagrams to the broadcast address.
         BROADCAST = 6,
         /// sndbuf
@@ -652,14 +656,23 @@ numeric_enum! {
         RCVBUF = 8,  // 获取接收缓冲区长度
         /// `SO_KEEPALIVE` — periodic probes on idle TCP connections.
         KEEPALIVE = 9,
+        /// `SO_OOBINLINE`: kept nowhere, read as Linux's default 0.
+        OOBINLINE = 10,
         /// linger
         LINGER = 13,
         /// `SO_REUSEPORT` — allow multiple binds on the same port.
         REUSEPORT = 15,
+        /// `SO_RCVLOWAT`: read as Linux's default `sk_rcvlowat`, 1.
+        RCVLOWAT = 18,
+        /// `SO_SNDLOWAT`: always 1 in Linux, which never lets it be set.
+        SNDLOWAT = 19,
         /// `SO_RCVTIMEO` — receive timeout (`struct timeval`).
         RCVTIMEO = 20,
         /// `SO_SNDTIMEO` — send timeout (`struct timeval`).
         SNDTIMEO = 21,
+        /// `SO_BINDTODEVICE`: no socket here is bound to a device, which
+        /// Linux reads back as an empty name.
+        BINDTODEVICE = 25,
         /// `SO_ACCEPTCONN` — nonzero while the socket is a passive listener.
         ACCEPTCONN = 30,
         /// `SO_PROTOCOL` — protocol passed to `socket(2)` (read-only).
@@ -2160,8 +2173,10 @@ pub(crate) fn setsockopt_unstored<S: Socket + ?Sized>(
     const IPPROTO_TCP: usize = 6;
     const IP_HDRINCL: usize = 3;
     // Read-only SOL_SOCKET options — Linux rejects set with ENOPROTOOPT.
-    if level == SOL_SOCKET && matches!(opt, 3 | 4 | 30 | 38 | 39) {
-        // SO_TYPE / SO_ERROR / SO_ACCEPTCONN / SO_PROTOCOL / SO_DOMAIN
+    if level == SOL_SOCKET && matches!(opt, 3 | 4 | 19 | 30 | 38 | 39) {
+        // SO_TYPE / SO_ERROR / SO_SNDLOWAT / SO_ACCEPTCONN / SO_PROTOCOL /
+        // SO_DOMAIN. `sock_setsockopt` answers `SO_SNDLOWAT` with
+        // `-ENOPROTOOPT` outright: the send low-water mark is fixed at 1.
         return Err(LxError::ENOPROTOOPT);
     }
     // `do_tcp_setsockopt` is TCP-only; other families must not swallow TCP_*.
