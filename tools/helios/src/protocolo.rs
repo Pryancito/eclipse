@@ -134,6 +134,24 @@ pub enum Respuesta {
         /// Milliseconds since the request reached the model.
         ms: u64,
     },
+    /// **Una zona recien compuesta, con todo lo que hay hasta ahora.**
+    ///
+    /// Lo pidio Moebius el 28-dic: verla crecer en vez de mirar un
+    /// porcentaje. Un diseño complejo se compone por partes (ver
+    /// `crate::plano`), y cada parte tarda su generacion entera, asi que hasta
+    /// ahora la pantalla no enseñaba NADA hasta la ultima. Esto es la escena
+    /// juntada con las zonas que ya estan: se puede pintar, y la siguiente
+    /// trae una mas.
+    ///
+    /// **No es la respuesta** (`es_final` dice que no): detras viene otra, y
+    /// al final la escena entera, que es la que se guarda en la cache.
+    Creciendo {
+        /// La escena de hasta ahora, como JSON.
+        escena: String,
+        /// Zonas hechas y zonas que tendra: «3 de 8», para decirlo.
+        parte: u32,
+        de: u32,
+    },
     /// Nothing was drawn, and this is why — in a sentence meant for the
     /// person, since it is what the box shows.
     Error { error: String },
@@ -212,6 +230,6 @@ impl Respuesta {
     /// Whether this is the answer, as opposed to news about it. A client reads
     /// lines until one of these, and only then stops.
     pub fn es_final(&self) -> bool {
-        !matches!(self, Respuesta::Avance { .. })
+        !matches!(self, Respuesta::Avance { .. } | Respuesta::Creciendo { .. })
     }
 }

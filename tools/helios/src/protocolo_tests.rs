@@ -155,3 +155,28 @@ fn un_no_se_es_una_respuesta_final_y_no_un_error() {
     // Y no es `Error`: lo que hay que enseñar no es «algo salio mal».
     assert!(!matches!(r, Respuesta::Error { .. }));
 }
+
+/// **Una zona que entra NO es la respuesta**: detras vienen las demas.
+///
+/// Si lo fuera, el cajetin dejaria de leer en la primera y la ventana se
+/// quedaria con un trozo del diseño para siempre.
+#[test]
+fn una_zona_que_entra_no_es_la_respuesta() {
+    let r = Respuesta::Creciendo {
+        escena: r#"{"titulo":"x"}"#.into(),
+        parte: 3,
+        de: 8,
+    };
+    assert!(!r.es_final());
+    // Y viaja entera: la escena de hasta ahora es lo que la ventana pinta, y
+    // «3 de 8» es lo que se puede decir mientras tanto.
+    let linea = serde_json::to_string(&r).unwrap();
+    let vuelta: Respuesta = serde_json::from_str(&linea).unwrap();
+    match vuelta {
+        Respuesta::Creciendo { escena, parte, de } => {
+            assert_eq!(escena, r#"{"titulo":"x"}"#);
+            assert_eq!((parte, de), (3, 8));
+        }
+        otra => panic!("{otra:?} no es lo que se mando"),
+    }
+}

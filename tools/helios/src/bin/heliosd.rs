@@ -307,19 +307,29 @@ fn trabajador(st: Arc<Estado>, rx: Receiver<Encargo>) {
         // percentages, so the rest would be a socket write that changes
         // nothing on screen.
         let mut ultimo: Option<u8> = None;
-        let r = servir(&st, &enc.pet, &mut |a: helios::ollama::Avance| {
-            let pc = a.por_ciento();
-            if ultimo == Some(pc) && !a.hecho {
-                return;
-            }
-            ultimo = Some(pc);
-            let _ = canal.send(Respuesta::Avance {
-                fichas: a.fichas,
-                de: a.de,
-                por_ciento: pc,
-                ms: a.ms,
-            });
-        });
+        let canal_crece = enc.responder.clone();
+        let r = servir(
+            &st,
+            &enc.pet,
+            &mut |a: helios::ollama::Avance| {
+                let pc = a.por_ciento();
+                if ultimo == Some(pc) && !a.hecho {
+                    return;
+                }
+                ultimo = Some(pc);
+                let _ = canal.send(Respuesta::Avance {
+                    fichas: a.fichas,
+                    de: a.de,
+                    por_ciento: pc,
+                    ms: a.ms,
+                });
+            },
+            // **Cada zona, en cuanto esta**, por el mismo canal y en orden:
+            // asi la ventana la pinta sin esperar a las demas.
+            &mut |escena: String, parte: u32, de: u32| {
+                let _ = canal_crece.send(Respuesta::Creciendo { escena, parte, de });
+            },
+        );
         st.cola.fetch_sub(1, Ordering::Relaxed);
         // The client may be gone; its own answer goes nowhere and the next
         // request is served.
@@ -361,6 +371,7 @@ fn por_partes(
     enc: &ollama::Encargo,
     plano: &helios::plano::Plano,
     avisa: &mut dyn FnMut(helios::ollama::Avance),
+    crece: &mut dyn FnMut(String, u32, u32),
 ) -> Respuesta {
     let n = plano.zonas.len();
     // El plano ya se pago (es la pasada 0) y, si detras viene una revision, es
@@ -410,6 +421,22 @@ fn por_partes(
                 eprintln!("heliosd: «{palabra}» / «{}» failed: {}", z.nombre, e.queja);
                 partes.push(None);
                 faltan += 1;
+            }
+        }
+        // **Lo que hay hasta ahora, para que se vea crecer.** No en la ultima,
+        // que va entera como respuesta: mandar la misma escena dos veces
+        // seguidas es un repintado que no cambia nada.
+        if i + 1 < n && partes.iter().any(|p| p.is_some()) {
+            let mut hasta_ahora = partes.clone();
+            hasta_ahora.resize(n, None);
+            let (mut es, _) = helios::plano::junta(plano, &hasta_ahora);
+            es.sanear();
+            // Una escena a medias que no se puede leer no se manda: lo que
+            // viene detras la arregla, y hasta entonces se queda lo de antes.
+            if es.revisar().is_ok() {
+                if let Ok(j) = serde_json::to_string(&es) {
+                    crece(j, (i + 1) as u32, n as u32);
+                }
             }
         }
     }
@@ -581,7 +608,12 @@ fn lo_que_no_sabe(palabra: &str, r: helios::escena::Rendicion) -> Respuesta {
     }
 }
 
-fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Avance)) -> Respuesta {
+fn servir(
+    st: &Estado,
+    pet: &Peticion,
+    avisa: &mut dyn FnMut(helios::ollama::Avance),
+    crece: &mut dyn FnMut(String, u32, u32),
+) -> Respuesta {
     let Peticion::Escena {
         palabra,
         foco_titulo,
@@ -692,7 +724,7 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
                 for d in &dicho {
                     eprintln!("heliosd: «{palabra}»: plan: {d}");
                 }
-                return por_partes(st, palabra, clave, &enc, &plano, avisa);
+                return por_partes(st, palabra, clave, &enc, &plano, avisa, crece);
             }
             // Una sola zona es «esto se compone de una vez», que es lo de
             // siempre: se sigue por el camino de abajo sin pagar nada mas.
@@ -860,7 +892,7 @@ mod tests {
             cola: AtomicU32::new(0),
             modelo_listo: AtomicBool::new(false),
         };
-        match servir(&st, &Peticion::Estado, &mut |_| {}) {
+        match servir(&st, &Peticion::Estado, &mut |_| {}, &mut |_, _, _| {}) {
             Respuesta::Error { error } => assert!(error.contains("does not belong")),
             otra => panic!("served {otra:?}"),
         }
@@ -902,7 +934,7 @@ mod tests {
     fn una_imagen_que_no_se_puede_leer_para_la_peticion() {
         let st = estado_de_prueba();
         let pet = con_imagenes(vec!["/tmp/helios-esta-ruta-no-existe.png".into()]);
-        match servir(&st, &pet, &mut |_| {}) {
+        match servir(&st, &pet, &mut |_| {}, &mut |_, _, _| {}) {
             Respuesta::Error { error } => {
                 assert!(error.contains("cannot read"), "{error}");
                 assert!(error.contains("helios-esta-ruta-no-existe.png"), "{error}");
@@ -920,7 +952,7 @@ mod tests {
         let muchas = (0..protocolo::MAX_IMAGENES + 1)
             .map(|i| format!("/tmp/no-existe-{i}.png"))
             .collect();
-        match servir(&st, &con_imagenes(muchas), &mut |_| {}) {
+        match servir(&st, &con_imagenes(muchas), &mut |_| {}, &mut |_, _, _| {}) {
             Respuesta::Error { error } => {
                 assert!(
                     error.contains(&protocolo::MAX_IMAGENES.to_string()),
