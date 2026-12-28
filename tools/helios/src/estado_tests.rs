@@ -616,3 +616,112 @@ fn senalar_coge_el_de_arriba_aunque_no_sea_un_boton() {
     // Y fuera de todo no se señala nada, que es como se quita la señal.
     assert_eq!(senalado(&es, &est, 150.0, 110.0), None);
 }
+
+/// **Donde se pulsa dentro del tablero es lo que decide la casilla**, y es lo
+/// único de una escena en lo que el sitio importa: una tecla hace lo mismo se
+/// le dé en una esquina o en el centro.
+#[test]
+fn una_pulsacion_en_un_tablero_juega_la_casilla_en_la_que_cae() {
+    let es = con_tablero("tres-en-raya", 180.0, 180.0);
+    let mut est = Estado::nueva(&es);
+    // Arriba a la izquierda, y el turno pasa a las O.
+    assert!(est.juega_en("tablero", 180.0, 180.0, 10.0, 10.0));
+    assert_eq!(est.rellena("{tablero}"), "O");
+    // La misma casilla otra vez no cambia nada, así que no cuesta un repintado.
+    assert!(!est.juega_en("tablero", 180.0, 180.0, 50.0, 50.0));
+    // Abajo a la derecha: el borde justo cae en la última casilla.
+    assert!(est.juega_en("tablero", 180.0, 180.0, 179.0, 179.0));
+    assert_eq!(est.rellena("{tablero}"), "X");
+    // Fuera de la caja no se juega.
+    assert!(!est.juega_en("tablero", 180.0, 180.0, -1.0, 90.0));
+    assert!(!est.juega_en("tablero", 180.0, 180.0, 90.0, 400.0));
+    // Y un tablero que la escena no tiene, tampoco.
+    assert!(!est.juega_en("otro", 180.0, 180.0, 10.0, 10.0));
+}
+
+/// En una caja que no es cuadrada **el tablero se centra dentro en vez de
+/// estirarse**, y el clic cae donde el dibujo: la cuenta es una sola.
+#[test]
+fn el_tablero_se_centra_en_una_caja_que_no_es_cuadrada() {
+    let es = con_tablero("tres-en-raya", 300.0, 150.0);
+    let mut est = Estado::nueva(&es);
+    // La rejilla mide 150 de lado y queda centrada, así que los 75 primeros
+    // píxeles de ancho son margen: una pulsación ahí no es ninguna casilla.
+    assert!(!est.juega_en("tablero", 300.0, 150.0, 10.0, 75.0));
+    assert!(est.juega_en("tablero", 300.0, 150.0, 80.0, 75.0));
+}
+
+/// **Un «borra» apuntado a un tablero empieza otra partida**: es lo que esa
+/// palabra quiere decir de un juego, y el único botón que un juego acabado
+/// necesita. Lo demás no le hace nada.
+#[test]
+fn un_borra_sobre_un_tablero_empieza_otra_partida() {
+    let es = con_tablero("tres-en-raya", 180.0, 180.0);
+    let mut est = Estado::nueva(&es);
+    est.juega_en("tablero", 180.0, 180.0, 10.0, 10.0);
+    assert_eq!(est.rellena("{tablero}"), "O");
+    let otra = Elemento {
+        tipo: "boton".into(),
+        accion: "borra".into(),
+        destino: "tablero".into(),
+        ..Default::default()
+    };
+    assert!(est.pulsa(&otra));
+    assert_eq!(est.rellena("{tablero}"), "X");
+    // Y escribir en un tablero no es nada: no hay donde.
+    let escribe = Elemento {
+        accion: "escribe".into(),
+        valor: "7".into(),
+        ..otra.clone()
+    };
+    assert!(!est.pulsa(&escribe));
+}
+
+/// El marcador de un buscaminas es **lo que falta por destapar**, y baja según
+/// se juega. No son «las minas que quedan»: ese contador de toda la vida baja
+/// al poner una bandera, y aquí no hay banderas, así que marcaría diez durante
+/// casi toda la partida.
+#[test]
+fn el_marcador_de_un_buscaminas_dice_lo_que_falta() {
+    let es = con_tablero("buscaminas", 180.0, 180.0);
+    let mut est = Estado::nueva(&es);
+    // 81 casillas menos las 10 minas.
+    assert_eq!(est.rellena("faltan: {tablero}"), "faltan: 71");
+    // La primera pulsación abre un hueco de nueve casillas por lo menos.
+    assert!(est.juega_en("tablero", 180.0, 180.0, 90.0, 90.0));
+    let falta: usize = est.rellena("{tablero}").parse().unwrap();
+    assert!(falta <= 71 - 9, "quedan {falta} y se abrió un hueco");
+}
+
+/// Una escena de un tablero y su marcador.
+fn con_tablero(juego: &str, ancho: f32, alto: f32) -> Escena {
+    Escena {
+        titulo: "j".into(),
+        ancho: ancho as u32,
+        alto: alto as u32 + 40,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![
+            Elemento {
+                tipo: "juego".into(),
+                x: 0.0,
+                y: 40.0,
+                ancho,
+                alto,
+                nombre: "tablero".into(),
+                juego: juego.into(),
+                alfa: 1.0,
+                ..Default::default()
+            },
+            Elemento {
+                tipo: "texto".into(),
+                x: 0.0,
+                y: 30.0,
+                texto: "{tablero}".into(),
+                tam: 16.0,
+                alfa: 1.0,
+                ..Default::default()
+            },
+        ],
+    }
+}

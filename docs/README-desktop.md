@@ -1499,3 +1499,52 @@ es el instalador: cmdline `desktop=none` y SFS sin escritorio, así que
 `eclipse-init` deja la consola y no lanza el compositor. Tras `install-eclipse`,
 `./scripts/vbox-eclipse.sh --disk-only` arranca labwc desde el VDI instalado.
 
+
+### Juegos: la escena nombra uno y las reglas las trae Helios
+
+Lo pidió Moebius el 28-dic, en su lista: «juegos sencillos (tres en raya,
+buscaminas)». La forma es `juego`, y lleva un campo `juego` que dice **cuál**,
+de una lista cerrada (`tres-en-raya`, `buscaminas`) que en el esquema es un
+`enum`: el modelo elige uno y no puede inventarse «ajedrez».
+
+**El modelo no escribe las reglas.** De quién es el turno, qué es tres en
+línea, cuántas minas toca una casilla y qué pasa al destapar una vacía no son
+un dibujo, y un modelo que lo escribiera lo escribiría mal una de cada tres
+veces. Es la misma decisión que con las medidas (`fps`, `cpu`, `mem`): la
+escena **nombra** y Helios **sabe**. El modelo decide dónde va el tablero, de
+qué tamaño, de qué color y qué dice alrededor, que es lo que sabe hacer.
+
+- Las reglas viven en `src/juego.rs`, sin un pixel ni una línea de Wayland, y
+  por eso se prueban enteras sin pantalla.
+- **La primera casilla de un buscaminas nunca es una mina**, ni toca ninguna:
+  las minas se siembran en la primera pulsación, no al abrir la ventana.
+  Perder en el primer clic no es un juego, es una moneda.
+- **Un tablero es lo único de una escena en lo que importa dónde se pulsa**, y
+  no sólo qué se pulsa: una tecla hace lo mismo se le dé en una esquina o en el
+  centro, y una casilla no. Por eso la pulsación de un juego no es una `accion`
+  más — ninguna de la lista cerrada podría decir «juega en la casilla de abajo
+  a la derecha».
+- El tablero queda **cuadrado dentro de su caja**: en una que no lo sea se
+  centra en vez de estirarse. La cuenta de la rejilla (`juego::rejilla`) es
+  **una sola**, compartida por el que pinta y el que decide la casilla: con una
+  copia en cada sitio, el juego se pintaría en un sitio y se jugaría en otro.
+- **El nombre del tablero es un hueco**: `{tablero}` en cualquier texto es el
+  marcador — de quién es el turno, cuántas casillas faltan, quién ganó. Un
+  marcador es texto, así que su sitio es un texto de al lado y no otra forma.
+- **Un `borra` apuntado al tablero empieza otra partida**, que es lo que esa
+  palabra quiere decir de un juego y el único botón que un juego acabado
+  necesita.
+- En buscaminas el marcador dice **lo que falta por destapar**, no «las minas
+  que quedan»: ese contador de toda la vida baja al poner una bandera, y aquí
+  no hay banderas, así que marcaría diez durante casi toda la partida.
+- Las piezas son discos y aspas, no letras: una «X» de la fuente a tamaño de
+  casilla sale con el hueco de la línea base encima y debajo, y centrarla sería
+  medir la fuente.
+- Una partida **empieza de cero al reabrir la ventana**: lo que la memoria
+  guarda son los campos, y un tablero a medias no es un campo.
+- Un juego cuyo nombre este cliente no conozca deja su hueco marcado y nada
+  más, como una lista que no se pudo leer: es un `helios` viejo contra un
+  `heliosd` más nuevo.
+
+Pong queda fuera de esta tanda: necesita movimiento continuo, que es el cuarto
+caso de la ventana (ni quieta, ni animada por `t`, ni un reloj).

@@ -1983,6 +1983,20 @@ impl Ventana {
         let Some(el) = helios::estado::pulsado(&es, &self.estado, x, y).cloned() else {
             return;
         };
+        // **Un tablero es lo unico en lo que importa DONDE se pulso dentro de
+        // el**, y no solo que se pulso: una tecla hace lo mismo se le de en una
+        // esquina o en el centro, y una casilla no. Por eso la pulsacion de un
+        // juego lleva el punto y la de todo lo demas sigue siendo el elemento a
+        // secas.
+        if el.clase() == Some(helios::escena::Tipo::Juego) {
+            if let Some((cx, cy, w, h)) = helios::estado::caja(&el, &self.estado) {
+                if self.estado.juega_en(&el.nombre, w, h, x - cx, y - cy) {
+                    self.repinta = true;
+                    self.recuerda();
+                }
+            }
+            return;
+        }
         if self.estado.pulsa(&el) {
             self.repinta = true;
             self.recuerda();

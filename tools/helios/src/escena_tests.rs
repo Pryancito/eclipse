@@ -727,9 +727,16 @@ fn una_barra_no_es_un_boton() {
             !matches!(
                 t,
                 // A reading, a reading, a line too thin to aim at, and the
-                // three boxes that are read and not pressed: a display, a
-                // clock and a list, which carry their «nombre» themselves.
-                Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj | Tipo::Lista
+                // boxes that are read and not pressed: a display, a clock, a
+                // list, which carry their «nombre» themselves, and a board,
+                // whose press is a square and not an «accion».
+                Tipo::Barra
+                    | Tipo::Grafica
+                    | Tipo::Linea
+                    | Tipo::Campo
+                    | Tipo::Reloj
+                    | Tipo::Lista
+                    | Tipo::Juego
             ),
             "«{}»",
             t.nombre()
@@ -1497,4 +1504,74 @@ fn el_lienzo_crece_si_hace_falta_pero_no_le_quita_el_margen() {
     // Pero un lienzo que es más del doble de lo dibujado no es margen, es una
     // medida equivocada, y ésa sí se corrige.
     assert_eq!(con(900, 600), (220, 120));
+}
+
+/// **Un `juego` NOMBRA el juego y las reglas las trae Helios**, como una serie
+/// nombra una medida: el `enum` del esquema es lo que impide que invente uno.
+///
+/// Y lo que se gana con eso: su nombre es el hueco del marcador, un «borra»
+/// apuntado a el es «otra partida», y ninguna de las dos cosas se la lleva
+/// `sanear` por delante.
+#[test]
+fn un_juego_nombra_su_juego_y_su_nombre_es_el_marcador() {
+    let json = r##"{"titulo":"j","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"juego","x":10,"y":40,"ancho":180,"alto":180,"nombre":"tablero",
+         "juego":"tres-en-raya"},
+        {"tipo":"texto","x":10,"y":30,"texto":"turno: {tablero}","tam":16},
+        {"tipo":"boton","x":10,"y":230,"ancho":80,"alto":30,"texto":"otra",
+         "accion":"borra","destino":"tablero"}
+    ],"ancho":200,"alto":280}"##;
+    let (es, arreglos) = Escena::leer_tolerante(json).unwrap();
+    assert_eq!(es.elementos.len(), 3, "{arreglos:?}");
+    // El marcador sigue ahi: sin los nombres de los tableros en la lista de
+    // huecos, `sanear` le habria quitado el «{tablero}» al texto y revisar se
+    // habria llevado el elemento entero.
+    assert_eq!(es.elementos[1].texto, "turno: {tablero}");
+    assert_eq!(es.elementos[2].accion(), Some(Accion::Borra));
+    assert_eq!(es.elementos[2].destino, "tablero");
+    assert_eq!(es.juegos(), vec!["tablero".to_string()]);
+
+    // Un juego que Helios no sabe jugar no se dibuja a medias: se dice cual no
+    // es y cuales hay.
+    let otro = json.replace(r#""juego":"tres-en-raya""#, r#""juego":"ajedrez""#);
+    let e = Escena::leer(&otro).unwrap_err();
+    assert!(
+        e.contains("knows the rules of") && e.contains("buscaminas"),
+        "{e}"
+    );
+
+    // Y sin nombre no hay marcador que enseñar ni tecla que pueda reiniciarlo.
+    let sin = json.replace(r#""nombre":"tablero","#, "");
+    let e = Escena::leer(&sin).unwrap_err();
+    assert!(e.contains("needs a «nombre»"), "{e}");
+}
+
+/// El esquema le ofrece los juegos que Helios sabe jugar **y ninguno mas**: es
+/// un `enum`, o sea que la gramatica no le deja escribir otro.
+#[test]
+fn el_esquema_ofrece_los_juegos_como_un_enum() {
+    let e = esquema();
+    let formas = e["properties"]["elementos"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let juego = formas
+        .iter()
+        .find(|f| f["properties"]["tipo"]["enum"][0] == "juego")
+        .expect("el esquema no tiene «juego»");
+    let nombres: Vec<&str> = juego["properties"]["juego"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(nombres, vec!["tres-en-raya", "buscaminas"]);
+    // «juego» es el ultimo de los obligatorios, detras del nombre: primero que
+    // es la caja y como se llama, luego cual es el juego.
+    let req: Vec<&str> = juego["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(req.last(), Some(&"juego"));
 }

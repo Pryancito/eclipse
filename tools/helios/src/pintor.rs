@@ -230,6 +230,9 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
                     );
                 }
             }
+            Tipo::Juego => {
+                pinta_el_tablero(cv, el, est, dx, dy, c, a);
+            }
             Tipo::Texto => {
                 let px = if el.tam == 0.0 {
                     TAM
@@ -438,3 +441,112 @@ fn grafica<L: Lienzo + ?Sized>(cv: &mut L, el: &Elemento, m: &Medidas, t: &Tinta
 #[cfg(test)]
 #[path = "pintor_tests.rs"]
 mod tests;
+
+/// **Un tablero**: la rejilla, lo que hay en cada casilla y nada mas.
+///
+/// El marcador NO se pinta aqui: va en un `{tablero}` de un texto de al lado,
+/// que es donde el modelo quiera ponerlo. Un tablero dibuja casillas.
+///
+/// Las piezas son discos y rayas, no letras: una «X» y una «O» de la fuente se
+/// leen igual de bien, pero a tamaño de casilla salen con el hueco de la linea
+/// base encima y debajo, y centrarlas seria medir la fuente. Un aspa de dos
+/// trazos y un anillo caen clavados en el centro de su casilla a cualquier
+/// tamaño.
+#[allow(clippy::too_many_arguments)]
+fn pinta_el_tablero<L: Lienzo + ?Sized>(
+    cv: &mut L,
+    el: &Elemento,
+    est: &Estado,
+    dx: f32,
+    dy: f32,
+    c: Rgb,
+    a: f32,
+) {
+    let x0 = el.x + dx;
+    let y0 = el.y + dy;
+    // Sin partida no hay tablero: un `helios` viejo contra un `heliosd` que
+    // nombra un juego que este no conoce. Se pinta el marco y se deja asi, que
+    // es lo mismo que hace una lista que no se pudo leer.
+    let Some(p) = est.partida(&el.nombre) else {
+        cv.round_rect_a(
+            x0 as i32,
+            y0 as i32,
+            el.ancho as i32,
+            el.alto as i32,
+            0,
+            c,
+            a * 0.25,
+        );
+        return;
+    };
+    // La rejilla la reparte `juego::rejilla`, que es la MISMA cuenta que decide
+    // en que casilla se pulso: con una copia aqui, el tablero se pintaria en un
+    // sitio y se jugaria en otro.
+    let (ox, oy, paso) = crate::juego::rejilla(p.columnas(), p.filas(), el.ancho, el.alto);
+    let (x0, y0) = (x0 + ox, y0 + oy);
+    let hueco = (paso * 0.08).max(1.0);
+    for f in 0..p.filas() {
+        for col in 0..p.columnas() {
+            let cx = x0 + paso * col as f32;
+            let cy = y0 + paso * f as f32;
+            let lado = paso - hueco;
+            let casilla = p.casilla(col, f);
+            // La casilla tapada se pinta LLENA y la destapada vacia, que es al
+            // reves de lo que parece: lo tapado es lo que sobresale.
+            let llena = matches!(casilla, crate::juego::Casilla::Tapada);
+            if llena {
+                cv.round_rect_a(
+                    cx as i32,
+                    cy as i32,
+                    lado as i32,
+                    lado as i32,
+                    (paso * 0.12) as i32,
+                    c,
+                    a,
+                );
+            } else {
+                cv.round_rect_a(
+                    cx as i32,
+                    cy as i32,
+                    lado as i32,
+                    lado as i32,
+                    (paso * 0.12) as i32,
+                    c,
+                    a * 0.18,
+                );
+            }
+            let margen = lado * 0.22;
+            let (ix, iy, il) = (cx + margen, cy + margen, lado - margen * 2.0);
+            match casilla {
+                crate::juego::Casilla::Vacia | crate::juego::Casilla::Tapada => {}
+                crate::juego::Casilla::Ficha('O') => {
+                    cv.anillo(ix, iy, il, (il * 0.16).max(1.0), c, a);
+                }
+                crate::juego::Casilla::Ficha(_) => {
+                    let t = (il * 0.16).max(1.0);
+                    cv.polyline(&[(ix, iy), (ix + il, iy + il)], t, c, a);
+                    cv.polyline(&[(ix + il, iy), (ix, iy + il)], t, c, a);
+                }
+                crate::juego::Casilla::Mina => {
+                    cv.disc(ix, iy, il, c, a);
+                }
+                crate::juego::Casilla::Vecinas(0) => {}
+                crate::juego::Casilla::Vecinas(n) => {
+                    // El numero va DENTRO de la casilla destapada, asi que en
+                    // el color de la escena y no en el del fondo: lo que
+                    // sobresale aqui es lo tapado.
+                    let px = lado * 0.62;
+                    let ancho = px * lunarbar::draw::TEXT_ADVANCE;
+                    let base = cy + lado / 2.0 + px * ALTURA_MAYUSCULA / 2.0;
+                    cv.text_px(
+                        &n.to_string(),
+                        (cx + (lado - ancho) / 2.0) as i32,
+                        (base - px * lunarbar::draw::TEXT_BASELINE) as i32,
+                        px as i32,
+                        c,
+                    );
+                }
+            }
+        }
+    }
+}

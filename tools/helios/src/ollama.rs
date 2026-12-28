@@ -311,6 +311,12 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          - **And a key can SAVE**: a «guarda» writes what the field «destino» holds into \
          the file «de». So a notepad is one «campo» to type in and one «boton» that saves \
          it, and a shopping list is that plus a «lista» showing the same file.\n\
+         - **A «juego» is a BOARD whose rules Helios brings**: «juego» says which one \
+         (the schema lists them), and the squares, the turns and who has won are Helios' \
+         business, not yours. You draw where the board goes and how big -- it is square \
+         inside whatever box you give it -- and what it says around it. Its «nombre» is a \
+         hole: «{tablero}» is the score, which is whose turn it is, or how many mines are \
+         left, or who won. A «borra» key aimed at the board starts another round.\n\
          - A field's name is also a hole: «{pantalla}» anywhere in a text is what the \
          field called «pantalla» holds right now. Leave «nombre», «accion», «destino» and \
          «valor» out of a scene that is only to be looked at.\n\

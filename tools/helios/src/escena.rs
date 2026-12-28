@@ -207,6 +207,16 @@ pub enum Tipo {
     /// scene says WHICH file in `de` and Helios reads it -- the model never
     /// sees what is inside, it only says where to look.
     Lista,
+    /// A game: a board whose RULES Helios brings.
+    ///
+    /// **Lo pidio Moebius (28-dic)**: «juegos sencillos». And it is the same
+    /// decision as the measurements: the scene NAMES a game and the rules are
+    /// Helios'. Whose turn it is, what three in a line is, how many mines a
+    /// square touches -- none of that is a drawing, and a model writing it
+    /// would write it wrong one time in three. The model decides where the
+    /// board goes, how big, what colour and what it says around it, which is
+    /// what it is good at, and the inside works the same every time.
+    Juego,
     Rect,
     Marco,
     Disco,
@@ -224,6 +234,7 @@ impl Tipo {
         Tipo::Boton,
         Tipo::Reloj,
         Tipo::Lista,
+        Tipo::Juego,
         Tipo::Rect,
         Tipo::Marco,
         Tipo::Disco,
@@ -241,6 +252,7 @@ impl Tipo {
             Tipo::Boton => "boton",
             Tipo::Reloj => "reloj",
             Tipo::Lista => "lista",
+            Tipo::Juego => "juego",
             Tipo::Rect => "rect",
             Tipo::Marco => "marco",
             Tipo::Disco => "disco",
@@ -280,6 +292,12 @@ impl Tipo {
             // «de» goes last of the required ones: first what the box is and
             // what it is called, then what it shows.
             Tipo::Lista => &["x", "y", "ancho", "alto", "nombre", "de"],
+            // «juego» goes last of the required ones, like «de» on a list:
+            // first the box and what it is called, then WHICH game it is. The
+            // name is required for the same reason a clock's is -- it is the
+            // placeholder the score is written into, and a key that starts
+            // another round has to be able to aim at it.
+            Tipo::Juego => &["x", "y", "ancho", "alto", "nombre", "juego"],
             Tipo::Rect | Tipo::Marco => &["x", "y", "ancho", "alto"],
             Tipo::Disco | Tipo::Anillo => &["x", "y", "diametro"],
             Tipo::Linea => &["x", "y", "x2", "y2"],
@@ -306,7 +324,7 @@ impl Tipo {
             // No movement at all: a key is to be pressed, and a press lands
             // where the key is drawn.
             Tipo::Boton => &["tam", "radio", "color", "alfa"],
-            Tipo::Campo | Tipo::Reloj | Tipo::Lista => &["tam", "color", "alfa"],
+            Tipo::Campo | Tipo::Reloj | Tipo::Lista | Tipo::Juego => &["tam", "color", "alfa"],
             Tipo::Rect => &[
                 "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
             ],
@@ -341,9 +359,17 @@ impl Tipo {
         const CONTROL: &[&str] = &["nombre", "accion", "destino", "valor", "de"];
         match self {
             // A «campo» already has its «nombre», and it is read, not pressed.
-            Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj | Tipo::Lista => {
-                &[]
-            }
+            Tipo::Barra
+            | Tipo::Grafica
+            | Tipo::Linea
+            | Tipo::Campo
+            | Tipo::Reloj
+            | Tipo::Lista
+            // A game is pressed, but what a press does is the game's own
+            // business: there is no «accion» that could describe playing a
+            // square, and a «borra» aimed AT it from a key starts another
+            // round.
+            | Tipo::Juego => &[],
             // A key is never a field -- a field is a «texto» -- so it is not
             // offered a «nombre» it could do nothing with.
             Tipo::Boton => &CONTROL[1..],
@@ -554,6 +580,9 @@ pub struct Elemento {
     /// Helios' own folder (see `crate::archivos`).
     #[serde(default)]
     pub de: String,
+    /// `juego`: which game, by name (see `crate::juego::Cual`).
+    #[serde(default)]
+    pub juego: String,
 }
 
 impl Elemento {
@@ -617,6 +646,7 @@ impl Elemento {
             Tipo::Campo
             | Tipo::Reloj
             | Tipo::Lista
+            | Tipo::Juego
             | Tipo::Boton
             | Tipo::Rect
             | Tipo::Barra
@@ -836,6 +866,12 @@ impl Escena {
             self.elementos.truncate(MAX_ELEMENTOS);
         }
         dicho.extend(self.quita_los_rotulos_repetidos());
+        // Los nombres de los tableros: son huecos (el marcador) y destino
+        // valido de un «borra» (otra partida). **Van en la lista de nombres
+        // desde el principio**, o la red de abajo le quitaria a un texto el
+        // «{tablero}» que el modelo puso bien y el elemento se iria entero al
+        // revisarlo.
+        let juegos: Vec<String> = self.juegos();
         // The controls, before anything is dropped: an action that aims at no
         // field is the one mistake a model makes here that costs the whole
         // calculator, and when the scene has ONE field there is nothing to
@@ -858,6 +894,7 @@ impl Escena {
         // own: empty, or nothing but one hole that names neither a
         // measurement nor a field. A label with words in it is a label.
         let mut suyos = suyos;
+        suyos.extend(juegos.iter().cloned());
         let destinos: Vec<String> = self
             .elementos
             .iter()
@@ -948,13 +985,23 @@ impl Escena {
                 }
                 continue;
             }
+            // Un «borra» que apunta a un tablero esta bien puesto: es «otra
+            // partida».
+            if el.accion() == Some(Accion::Borra) && juegos.contains(&el.destino.trim().to_string())
+            {
+                continue;
+            }
             if el.destino.trim().is_empty() || !suyos.contains(&el.destino) {
+                // Reapuntar al unico campo de la escena vale cuando hay UNO;
+                // los tableros no cuentan, que no son campos.
+                let campos: Vec<&String> = suyos.iter().filter(|n| !juegos.contains(n)).collect();
+                let suyos = campos;
                 if suyos.len() == 1 {
                     dicho.push(format!(
                         "element {n} aimed its «accion» at «{}» and now aims at «{}»",
                         el.destino, suyos[0]
                     ));
-                    el.destino = suyos[0].clone();
+                    el.destino.clone_from(suyos[0]);
                 } else {
                     dicho.push(format!(
                         "element {n} («{}») lost its «accion»: «{}» is not a field of this scene",
@@ -1108,7 +1155,13 @@ impl Escena {
                 self.elementos.len()
             ));
         }
-        let nombres: Vec<String> = self.campos().into_iter().map(|(n, _)| n).collect();
+        let mut nombres: Vec<String> = self.campos().into_iter().map(|(n, _)| n).collect();
+        // **El nombre de un `juego` tambien es un hueco**: es por donde se
+        // enseña como va la partida (de quien es el turno, las minas que
+        // quedan, quien gano), y un marcador es texto, asi que su sitio es un
+        // `{tablero}` en un texto de al lado y no otra forma mas.
+        let juegos: Vec<String> = self.juegos();
+        nombres.extend(juegos.iter().cloned());
         for (i, el) in self.elementos.iter().enumerate() {
             revisar_elemento(el, &nombres).map_err(|e| format!("element {i}: {e}"))?;
         }
@@ -1136,21 +1189,32 @@ impl Escena {
                 return Err(format!("two things are called «{n}»"));
             }
         }
+        for (i, n) in juegos.iter().enumerate() {
+            if juegos[..i].contains(n)
+                || listas.contains(n)
+                || suyos.iter().any(|(otro, _)| otro == n)
+            {
+                return Err(format!("two things are called «{n}»"));
+            }
+        }
         for (i, el) in self.elementos.iter().enumerate() {
             let Some(a) = el.accion() else { continue };
             let hay = if a == Accion::Relee {
                 listas.contains(&el.destino)
             } else {
                 suyos.iter().any(|(n, _)| *n == el.destino)
+                    // Un «borra» puede apuntar a un tablero: es «otra
+                    // partida», el unico boton que un juego acabado necesita.
+                    || (a == Accion::Borra && juegos.contains(&el.destino))
             };
             if !hay {
                 return Err(format!(
                     "element {i}: «{}» is not {} of this scene",
                     el.destino,
-                    if a == Accion::Relee {
-                        "a «lista»"
-                    } else {
-                        "a field"
+                    match a {
+                        Accion::Relee => "a «lista»",
+                        Accion::Borra => "a field or a «juego»",
+                        _ => "a field",
                     }
                 ));
             }
@@ -1165,6 +1229,15 @@ impl Escena {
             .iter()
             .filter(|el| el.es_campo())
             .map(|el| (el.nombre.clone(), el.texto.clone()))
+            .collect()
+    }
+
+    /// Los nombres de los tableros de esta escena, recortados.
+    pub fn juegos(&self) -> Vec<String> {
+        self.elementos
+            .iter()
+            .filter(|el| el.clase() == Some(Tipo::Juego))
+            .map(|el| el.nombre.trim().to_string())
             .collect()
     }
 
@@ -1345,6 +1418,24 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
                 if el.radio < 0.0 {
                     return Err(format!("«radio» is {}", el.radio));
                 }
+            }
+        }
+        Tipo::Juego => {
+            if el.nombre.trim().is_empty() {
+                return Err("a «juego» needs a «nombre», so its score has a placeholder".into());
+            }
+            if crate::juego::Cual::de(&el.juego).is_none() {
+                let hay: Vec<&str> = crate::juego::Cual::ALL.iter().map(|j| j.nombre()).collect();
+                return Err(format!(
+                    "«juego» is «{}»; Helios knows the rules of {}",
+                    el.juego,
+                    hay.join(", ")
+                ));
+            }
+            positivo("ancho", el.ancho)?;
+            positivo("alto", el.alto)?;
+            if el.tam != 0.0 && !(MIN_TAM..=MAX_TAM).contains(&el.tam) {
+                return Err(format!("«tam» is {}, outside {MIN_TAM}..{MAX_TAM}", el.tam));
             }
         }
         Tipo::Lista => {
@@ -1533,6 +1624,10 @@ fn campo(nombre: &str) -> serde_json::Value {
         "vaiven" => json!({ "type": "string", "enum": ["x", "y"] }),
         "nombre" | "destino" | "valor" => json!({ "type": "string" }),
         "de" => json!({ "type": "string", "maxLength": crate::archivos::MAX_RUTA }),
+        "juego" => {
+            let juegos: Vec<&str> = crate::juego::Cual::ALL.iter().map(|j| j.nombre()).collect();
+            json!({ "type": "string", "enum": juegos })
+        }
         "accion" => {
             let acciones: Vec<&str> = Accion::ALL.iter().map(|a| a.nombre()).collect();
             json!({ "type": "string", "enum": acciones })
