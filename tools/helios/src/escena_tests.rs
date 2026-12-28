@@ -1908,3 +1908,36 @@ fn una_tecla_repetida_sobra_o_es_el_signo_que_falta() {
     // Donde no se calcula nada, la segunda sobra y ya esta.
     assert_eq!(con(&["1", "+", "+"]), "11 ++");
 }
+
+/// La revision que cambio el «*» por un «.»: mover, pintar o rotular de otra
+/// forma vale; dejar de hacer algo, no.
+#[test]
+fn se_nota_la_tecla_que_una_revision_ha_quitado() {
+    let j = |texto: &str, valor: &str| {
+        format!(
+            r##"{{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":300,
+      "elementos":[{{"tipo":"campo","x":10,"y":10,"ancho":280,"alto":60,"nombre":"n","texto":"0"}},
+        {{"tipo":"boton","x":10,"y":80,"ancho":60,"alto":60,"texto":"{texto}","color":"#ffaa00","accion":"escribe","destino":"n","valor":"{valor}"}}]}}"##
+        )
+    };
+    let leida = |t, v| Escena::leer_tolerante(&j(t, v)).expect("se lee").0;
+    let antes = leida("*", "*");
+    assert!(antes.tecla_que_falta_en(&leida("×", "×")).is_none());
+    let falta = antes.tecla_que_falta_en(&leida(".", ".")).expect("falta");
+    assert_eq!(falta.texto, "*");
+}
+
+/// En corto es la misma escena, y mas corta.
+#[test]
+fn una_escena_en_corto_se_lee_igual() {
+    let (es, _) = Escena::leer_tolerante(
+        r##"{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":300,
+      "elementos":[{"tipo":"rect","x":0,"y":0,"ancho":200,"alto":200,"alfa":0.5},
+        {"tipo":"boton","x":10,"y":80,"ancho":60,"alto":60,"texto":"1","color":"#ffaa00"}]}"##,
+    )
+    .expect("se lee");
+    let corto = es.en_corto().expect("se escribe");
+    assert_eq!(serde_json::from_str::<Escena>(&corto).unwrap(), es);
+    assert!(!corto.contains("grosor"), "{corto}");
+    assert!(corto.len() * 2 < serde_json::to_string(&es).unwrap().len());
+}

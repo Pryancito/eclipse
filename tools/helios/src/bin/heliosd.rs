@@ -535,7 +535,9 @@ fn revisa(
     };
     let enc = ollama::Encargo {
         palabra: palabra.to_string(),
-        sobre: json.to_string(),
+        // La que se ha DIBUJADO, no la que escribio: con la suya delante y el
+        // PNG de la saneada, ve teclas que el JSON no tiene y las «arregla».
+        sobre: es.en_corto().unwrap_or_else(|_| json.to_string()),
         miradas: vec![mirada],
         revisando: true,
         ..Default::default()
@@ -556,6 +558,16 @@ fn revisa(
                  the scene",
                 g.escena.elementos.len(),
                 es.elementos.len()
+            );
+            None
+        }
+        // Ni una que quita una tecla, que la cuenta de arriba no lo ve:
+        // gemma4 cambio el «*» de una calculadora por un «.», el 28-dic.
+        Ok(g) if es.tecla_que_falta_en(&g.escena).is_some() => {
+            eprintln!(
+                "heliosd: «{palabra}»: the review lost the key «{}», keeping the scene",
+                es.tecla_que_falta_en(&g.escena)
+                    .map_or("", |el| el.texto.as_str())
             );
             None
         }

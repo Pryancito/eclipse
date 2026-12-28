@@ -577,7 +577,8 @@ detrás—. Cuando el modelo mira imágenes, Helios **pinta la escena, le manda 
 PNG** y le pide que arregle solo lo que la imagen enseñe que está mal,
 diciéndole que si se ve bien conteste con la misma escena. Si lo que vuelve no
 se lee, o llega cortado, **se queda la de antes**: una revisión que no se
-entiende no puede costar el diseño. Sin fuentes en la máquina no se revisa nada
+entiende no puede costar el diseño. Y lo mismo si ha quitado una tecla: puede
+moverla, pintarla o rotularla de otra forma, pero no hacer que falte. Sin fuentes en la máquina no se revisa nada
 y se dice por qué, porque un dibujo sin letras le haría «arreglar» unos rótulos
 que están bien. `HELIOS_REVISA=0` lo apaga.
 

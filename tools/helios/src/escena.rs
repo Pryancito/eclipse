@@ -981,6 +981,34 @@ impl Escena {
         dicho
     }
 
+    /// La escena en JSON con lo que cada elemento DICE, sin los campos que
+    /// estan a su valor de siempre: es para volver a enseñarsela al modelo, y
+    /// cada campo vacio son fichas suyas.
+    pub fn en_corto(&self) -> serde_json::Result<String> {
+        let vacio = serde_json::to_value(serde_json::from_str::<Elemento>("{}")?)?;
+        let mut todo = serde_json::to_value(self)?;
+        if let Some(els) = todo.get_mut("elementos").and_then(|e| e.as_array_mut()) {
+            for el in els.iter_mut().filter_map(|e| e.as_object_mut()) {
+                *el = std::mem::take(el)
+                    .into_iter()
+                    .filter(|(k, v)| {
+                        matches!(k.as_str(), "tipo" | "x" | "y") || vacio.get(k) != Some(v)
+                    })
+                    .collect();
+            }
+        }
+        serde_json::to_string(&todo)
+    }
+
+    /// La primera tecla de esta escena que `otra` no tiene, por lo que HACE:
+    /// el sitio, el color y el rotulo pueden cambiar.
+    pub fn tecla_que_falta_en(&self, otra: &Escena) -> Option<&Elemento> {
+        let hace = |el: &Elemento| (el.accion.clone(), signo(&el.valor), el.de.clone());
+        self.elementos
+            .iter()
+            .find(|el| el.accion().is_some() && !otra.elementos.iter().any(|o| hace(o) == hace(el)))
+    }
+
     /// Dos teclas que ponen lo mismo y hacen lo mismo son una de mas.
     ///
     /// Gemma4, 28-dic: una calculadora de 16 teclas que seguia con otras nueve
@@ -989,12 +1017,6 @@ impl Escena {
     /// cuatro: si falta, es ese.
     fn teclas_repetidas(&mut self) -> Vec<String> {
         const SIGNOS: [&str; 4] = ["+", "-", "*", "/"];
-        let signo = |v: &str| match v.trim() {
-            "×" => "*".to_string(),
-            "÷" => "/".to_string(),
-            "−" => "-".to_string(),
-            otro => otro.to_string(),
-        };
         let que_es = |el: &Elemento| {
             (el.clase() == Some(Tipo::Boton) && el.accion().is_some()).then(|| {
                 (
@@ -1987,6 +2009,17 @@ fn contraste(a: Rgb, b: Rgb) -> f32 {
     };
     let (a, b) = (luz(a), luz(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Un signo de operar, escrito siempre igual.
+fn signo(v: &str) -> String {
+    match v.trim() {
+        "×" => "*",
+        "÷" => "/",
+        "−" => "-",
+        otro => otro,
+    }
+    .to_string()
 }
 
 /// `c` aclarado u oscurecido, lo justo para leerse sobre `fondo`: el tono que
