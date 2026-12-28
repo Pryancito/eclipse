@@ -48,6 +48,8 @@ pub mod anidado;
 pub mod archivos;
 pub mod atlas;
 pub mod cache;
+/// Los canales: por donde se hablan dos ventanas.
+pub mod canal;
 /// Reading ollama's answer while it is still arriving, which is what a
 /// percentage needs.
 pub mod corriente;

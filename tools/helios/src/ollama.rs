@@ -317,6 +317,12 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          inside whatever box you give it -- and what it says around it. Its «nombre» is a \
          hole: «{tablero}» is the score, which is whose turn it is, or how many mines are \
          left, or who won. A «borra» key aimed at the board starts another round.\n\
+         - **Two WINDOWS can talk, over a «canal»**: a named channel. Give a «campo» a \
+         «canal» and what it holds goes out on that channel, and whatever comes in on \
+         it goes into the field -- so the same channel in two windows keeps them saying \
+         the same thing. A «traza» DRAWS the numbers coming in on its «canal», the way a \
+         «grafica» draws a measurement. Use a channel only when the scene is meant to \
+         talk to another window; a scene that is one window needs none.\n\
          - A field's name is also a hole: «{pantalla}» anywhere in a text is what the \
          field called «pantalla» holds right now. Leave «nombre», «accion», «destino» and \
          «valor» out of a scene that is only to be looked at.\n\

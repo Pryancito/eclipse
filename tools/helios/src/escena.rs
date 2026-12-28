@@ -217,6 +217,15 @@ pub enum Tipo {
     /// board goes, how big, what colour and what it says around it, which is
     /// what it is good at, and the inside works the same every time.
     Juego,
+    /// A trace of the numbers ANOTHER WINDOW is sending.
+    ///
+    /// **Lo pidio Moebius (28-dic)**: «ventanas que se hablan». A `grafica`
+    /// draws a measurement of Helios' own, by name; this draws whatever comes
+    /// down a channel. Two shapes and not one flag on `grafica`, so the schema
+    /// stays total: a graph cannot come out without its series and a trace
+    /// cannot come out without its channel, and the grammar is what makes both
+    /// impossible to forget.
+    Traza,
     Rect,
     Marco,
     Disco,
@@ -235,6 +244,7 @@ impl Tipo {
         Tipo::Reloj,
         Tipo::Lista,
         Tipo::Juego,
+        Tipo::Traza,
         Tipo::Rect,
         Tipo::Marco,
         Tipo::Disco,
@@ -253,6 +263,7 @@ impl Tipo {
             Tipo::Reloj => "reloj",
             Tipo::Lista => "lista",
             Tipo::Juego => "juego",
+            Tipo::Traza => "traza",
             Tipo::Rect => "rect",
             Tipo::Marco => "marco",
             Tipo::Disco => "disco",
@@ -298,6 +309,9 @@ impl Tipo {
             // placeholder the score is written into, and a key that starts
             // another round has to be able to aim at it.
             Tipo::Juego => &["x", "y", "ancho", "alto", "nombre", "juego"],
+            // «canal» last, like «serie» on a graph: it is what the box
+            // SHOWS, and it is decided after the box.
+            Tipo::Traza => &["x", "y", "ancho", "alto", "canal"],
             Tipo::Rect | Tipo::Marco => &["x", "y", "ancho", "alto"],
             Tipo::Disco | Tipo::Anillo => &["x", "y", "diametro"],
             Tipo::Linea => &["x", "y", "x2", "y2"],
@@ -324,7 +338,12 @@ impl Tipo {
             // No movement at all: a key is to be pressed, and a press lands
             // where the key is drawn.
             Tipo::Boton => &["tam", "radio", "color", "alfa"],
-            Tipo::Campo | Tipo::Reloj | Tipo::Lista | Tipo::Juego => &["tam", "color", "alfa"],
+            // «canal» on a display is what makes two windows talk: what the
+            // field holds goes out on it, and what comes in on it goes into
+            // the field. Last, because it is decided after the display is.
+            Tipo::Campo => &["tam", "color", "alfa", "canal"],
+            Tipo::Reloj | Tipo::Lista | Tipo::Juego => &["tam", "color", "alfa"],
+            Tipo::Traza => &["maximo", "muestras", "grosor", "radio", "color", "alfa"],
             Tipo::Rect => &[
                 "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
             ],
@@ -369,7 +388,9 @@ impl Tipo {
             // business: there is no «accion» that could describe playing a
             // square, and a «borra» aimed AT it from a key starts another
             // round.
-            | Tipo::Juego => &[],
+            | Tipo::Juego
+            // Una traza es una lectura, como una grafica.
+            | Tipo::Traza => &[],
             // A key is never a field -- a field is a «texto» -- so it is not
             // offered a «nombre» it could do nothing with.
             Tipo::Boton => &CONTROL[1..],
@@ -583,6 +604,10 @@ pub struct Elemento {
     /// `juego`: which game, by name (see `crate::juego::Cual`).
     #[serde(default)]
     pub juego: String,
+    /// `campo`, `traza`: the channel this element talks on (see
+    /// `crate::canal`). Empty for an element that talks to nobody.
+    #[serde(default)]
+    pub canal: String,
 }
 
 impl Elemento {
@@ -647,6 +672,7 @@ impl Elemento {
             | Tipo::Reloj
             | Tipo::Lista
             | Tipo::Juego
+            | Tipo::Traza
             | Tipo::Boton
             | Tipo::Rect
             | Tipo::Barra
@@ -1411,6 +1437,9 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
                 return Err(format!("«tam» is {}, outside {MIN_TAM}..{MAX_TAM}", el.tam));
             }
             huecos_conocidos(&el.texto, campos)?;
+            if !el.canal.is_empty() && crate::canal::nombre_de(&el.canal).is_none() {
+                return Err(format!("«canal» «{}» is not a name", el.canal));
+            }
             if t == Tipo::Campo || t == Tipo::Reloj || t == Tipo::Boton {
                 positivo("ancho", el.ancho)?;
                 positivo("alto", el.alto)?;
@@ -1418,6 +1447,13 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
                 if el.radio < 0.0 {
                     return Err(format!("«radio» is {}", el.radio));
                 }
+            }
+        }
+        Tipo::Traza => {
+            positivo("ancho", el.ancho)?;
+            positivo("alto", el.alto)?;
+            if crate::canal::nombre_de(&el.canal).is_none() {
+                return Err("a «traza» needs a «canal» to listen on".into());
             }
         }
         Tipo::Juego => {
@@ -1624,6 +1660,7 @@ fn campo(nombre: &str) -> serde_json::Value {
         "vaiven" => json!({ "type": "string", "enum": ["x", "y"] }),
         "nombre" | "destino" | "valor" => json!({ "type": "string" }),
         "de" => json!({ "type": "string", "maxLength": crate::archivos::MAX_RUTA }),
+        "canal" => json!({ "type": "string", "maxLength": crate::canal::MAX_NOMBRE }),
         "juego" => {
             let juegos: Vec<&str> = crate::juego::Cual::ALL.iter().map(|j| j.nombre()).collect();
             json!({ "type": "string", "enum": juegos })

@@ -737,6 +737,7 @@ fn una_barra_no_es_un_boton() {
                     | Tipo::Reloj
                     | Tipo::Lista
                     | Tipo::Juego
+                    | Tipo::Traza
             ),
             "«{}»",
             t.nombre()
@@ -1574,4 +1575,52 @@ fn el_esquema_ofrece_los_juegos_como_un_enum() {
         .map(|v| v.as_str().unwrap())
         .collect();
     assert_eq!(req.last(), Some(&"juego"));
+}
+
+/// **Una `grafica` no puede salir sin su serie ni una `traza` sin su canal**:
+/// son dos formas y no una bandera en `grafica` justo para eso, porque el
+/// esquema es la gramática y lo que no debe faltar hay que hacerlo imposible.
+#[test]
+fn una_traza_necesita_su_canal_y_una_grafica_su_serie() {
+    let json = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"campo","x":0,"y":0,"ancho":200,"alto":40,"nombre":"n","texto":"1 2 3",
+         "canal":"numeros"},
+        {"tipo":"traza","x":0,"y":50,"ancho":200,"alto":100,"canal":"numeros"}
+    ],"ancho":200,"alto":160}"##;
+    let (es, _) = Escena::leer_tolerante(json).unwrap();
+    assert_eq!(es.elementos.len(), 2);
+    assert_eq!(es.elementos[1].canal, "numeros");
+
+    // Sin canal, una traza no escucha nada y no se dibuja: se dice y se cae.
+    let sin = json.replace(
+        r#","canal":"numeros"}
+    ]"#,
+        "}\n    ]",
+    );
+    let e = Escena::leer(&sin).unwrap_err();
+    assert!(e.contains("needs a «canal»"), "{e}");
+
+    // Y el canal de un campo tiene que ser un nombre, que es lo que va a ser
+    // un fichero: `///` no nombra nada.
+    let malo = json.replace(r#""canal":"numeros"},"#, r#""canal":"///"},"#);
+    let e = Escena::leer(&malo).unwrap_err();
+    assert!(e.contains("is not a name"), "{e}");
+
+    // En el esquema, «canal» va el último de los obligatorios de una traza:
+    // primero la caja, luego lo que enseña.
+    let esq = esquema();
+    let formas = esq["properties"]["elementos"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let traza = formas
+        .iter()
+        .find(|f| f["properties"]["tipo"]["enum"][0] == "traza")
+        .expect("el esquema no tiene «traza»");
+    let req: Vec<&str> = traza["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(req, vec!["tipo", "x", "y", "ancho", "alto", "canal"]);
 }

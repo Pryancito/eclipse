@@ -331,6 +331,7 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
             }
             Tipo::Barra => barra(cv, el, m, &Tinta { c, a, d: (dx, dy) }, fondo),
             Tipo::Grafica => grafica(cv, el, m, &Tinta { c, a, d: (dx, dy) }),
+            Tipo::Traza => traza(cv, el, est, &Tinta { c, a, d: (dx, dy) }),
         }
     }
 }
@@ -436,6 +437,70 @@ fn grafica<L: Lienzo + ?Sized>(cv: &mut L, el: &Elemento, m: &Medidas, t: &Tinta
         .collect();
     let g = if el.grosor == 0.0 { GROSOR } else { el.grosor };
     cv.polyline(&pts, g, c, a);
+}
+
+/// **Una traza**: los numeros que manda otra ventana por un canal.
+///
+/// Lo mismo que una `grafica` dibuja de una medida de Helios, esto lo dibuja
+/// de lo que llega por el canal. Son dos formas y no una bandera en `grafica`
+/// porque asi el esquema sigue siendo total: una grafica no puede salir sin su
+/// serie ni una traza sin su canal, y la gramatica es lo que hace imposible
+/// olvidar cualquiera de las dos.
+///
+/// **Lo que llega es texto, y lo que no es un numero no cuenta**: un canal lo
+/// llena otra ventana, o sea en ultimo termino una persona escribiendo, asi
+/// que una coma, una palabra o una linea en blanco por medio no pueden dejar
+/// la traza en blanco.
+fn traza<L: Lienzo + ?Sized>(cv: &mut L, el: &Elemento, est: &Estado, t: &Tinta) {
+    let (c, a, (dx, dy)) = (t.c, t.a, t.d);
+    let n = if el.muestras == 0 {
+        MAX_MUESTRAS
+    } else {
+        el.muestras.min(MAX_MUESTRAS)
+    } as usize;
+    let datos = numeros(est.canal(&el.canal).unwrap_or_default(), n);
+    if datos.len() < 2 {
+        return;
+    }
+    let (x, y) = (el.x + dx, el.y + dy);
+    let (w, h) = (el.ancho.max(1.0), el.alto.max(1.0));
+    // La escala la ponen los propios numeros, de su minimo a su maximo: una
+    // traza no tiene una «escala natural» como la tiene una medida, y clavarla
+    // en cero dejaria plana una lista de numeros grandes y parecidos.
+    // Con un «maximo» escrito en la escena, la escala es de cero a ese numero,
+    // como en una barra; sin el, la ponen los propios numeros.
+    let (lo, hi) = if el.maximo > 0.0 {
+        (0.0, el.maximo)
+    } else {
+        (
+            datos.iter().copied().fold(f32::INFINITY, f32::min),
+            datos.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+        )
+    };
+    let rango = (hi - lo).max(1.0e-3);
+    let alto_de = |v: f32| ((v - lo) / rango).clamp(0.0, 1.0);
+    let paso = w / (datos.len() - 1).max(1) as f32;
+    let pts: Vec<(f32, f32)> = datos
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (x + paso * i as f32, y + h - alto_de(*v) * h))
+        .collect();
+    let g = if el.grosor == 0.0 { GROSOR } else { el.grosor };
+    cv.polyline(&pts, g, c, a);
+}
+
+/// Los numeros que hay en un texto, hasta `tope`, **de los ultimos**.
+///
+/// De los ultimos porque una traza enseña lo que esta pasando: con una lista
+/// mas larga que la ventana, lo que sobra es el principio.
+fn numeros(s: &str, tope: usize) -> Vec<f32> {
+    let v: Vec<f32> = s
+        .split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e'))
+        .filter_map(|t| t.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .collect();
+    let desde = v.len().saturating_sub(tope.max(2));
+    v[desde..].to_vec()
 }
 
 #[cfg(test)]

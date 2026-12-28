@@ -936,3 +936,44 @@ fn un_juego_que_este_cliente_no_conoce_deja_su_hueco() {
     // Algo se ve, y es el hueco: ni una casilla ni un panic.
     assert!(marcados(&cv) > 0);
 }
+
+/// Una `traza` dibuja **los números que llegan por su canal**, y lo que no es
+/// un número no la deja en blanco: un canal lo llena otra ventana, o sea en
+/// último término una persona escribiendo.
+#[test]
+fn una_traza_dibuja_los_numeros_que_le_llegan() {
+    let es = Escena {
+        titulo: "t".into(),
+        ancho: 200,
+        alto: 100,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        // La traza sola: el canal lo llena otra ventana, así que esta escena no
+        // necesita un campo que hable.
+        elementos: vec![Elemento {
+            tipo: "traza".into(),
+            x: 0.0,
+            y: 0.0,
+            ancho: 200.0,
+            alto: 100.0,
+            canal: "numeros".into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    };
+    let pinta = |texto: &str| -> usize {
+        let mut est = Estado::nueva(&es);
+        est.recibe_de_prueba("numeros", texto);
+        let mut cv = Canvas::try_new(200, 100).unwrap();
+        pintar(&mut cv, &es, &Medidas::new(16), &est);
+        marcados(&cv)
+    };
+    // Un canal en el que nadie ha dicho nada no pinta nada, y un solo número
+    // tampoco: una línea necesita dos puntos.
+    assert_eq!(pinta(""), 0);
+    assert_eq!(pinta("7"), 0);
+    assert!(pinta("1 5 2 9 3") > 0);
+    // Separados como sea, y con palabras por medio: lo que no es un número se
+    // salta en vez de tirar la traza entera.
+    assert!(pinta("ayer 1, hoy 5\nmañana 2") > 0);
+}

@@ -725,3 +725,83 @@ fn con_tablero(juego: &str, ancho: f32, alto: f32) -> Escena {
         ],
     }
 }
+
+/// **Lo que un campo con canal guarda sale por él, y lo que llega entra**: es
+/// lo que hace que dos ventanas digan lo mismo. Y lo que llega NO se vuelve a
+/// publicar, o las dos se estarían rebotando el mismo texto para siempre.
+#[test]
+fn un_campo_con_canal_dice_lo_que_guarda_y_recoge_lo_que_llega() {
+    let es = con_canal();
+    let mut est = Estado::nueva(&es);
+    assert!(est.escucha_algo());
+    // Recién abierta no tiene nada que decir: su campo está como lo dejó la
+    // escena, así que nadie se entera de nada.
+    assert!(est.por_publicar().is_empty());
+
+    // Se escribe un 7 y eso hay que decirlo.
+    let tecla = Elemento {
+        tipo: "boton".into(),
+        accion: "escribe".into(),
+        destino: "cuenta".into(),
+        valor: "7".into(),
+        ..Default::default()
+    };
+    assert!(est.pulsa(&tecla));
+    assert_eq!(est.por_publicar(), vec![("cuenta".into(), "7".into())]);
+    // Publicado: ya no hay nada que decir, aunque se pregunte otra vez.
+    est.publicado("cuenta", "7");
+    assert!(est.por_publicar().is_empty());
+
+    // Y lo que llega del canal entra en el campo sin volver a salir. (Aquí se
+    // mete a mano en el canal: `escucha_los_canales` lee el disco y eso lo
+    // prueba `canal_tests`.)
+    est.recibe_de_prueba("cuenta", "42");
+    assert_eq!(est.rellena("{cuenta}"), "42");
+    assert!(
+        est.por_publicar().is_empty(),
+        "lo que llega se estaba volviendo a publicar"
+    );
+}
+
+/// Un canal **se nombra igual se escriba como se escriba**: dos ventanas
+/// tienen que acertar el mismo nombre, y «La Cuenta» y «la-cuenta» son el
+/// mismo canal. Lo que no es un nombre no es un canal.
+#[test]
+fn el_canal_de_un_campo_se_sanea_como_el_del_fichero() {
+    let mut es = con_canal();
+    es.elementos[0].canal = "La Cuenta".into();
+    let est = Estado::nueva(&es);
+    // El canal empieza valiendo lo que el campo trae de la escena, para que una
+    // ventana recién abierta no pise lo que otra dijo antes.
+    assert_eq!(est.canal("la-cuenta"), Some("0"));
+    assert_eq!(est.canal("LA CUENTA"), Some("0"));
+    // Y un campo sin canal no habla con nadie.
+    let mut es = con_canal();
+    es.elementos[0].canal.clear();
+    let est = Estado::nueva(&es);
+    assert!(!est.escucha_algo());
+    assert!(est.por_publicar().is_empty());
+}
+
+/// Una escena con un campo que habla por el canal «cuenta».
+fn con_canal() -> Escena {
+    Escena {
+        titulo: "c".into(),
+        ancho: 200,
+        alto: 100,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![Elemento {
+            tipo: "campo".into(),
+            x: 0.0,
+            y: 0.0,
+            ancho: 200.0,
+            alto: 60.0,
+            nombre: "cuenta".into(),
+            texto: "0".into(),
+            canal: "cuenta".into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    }
+}

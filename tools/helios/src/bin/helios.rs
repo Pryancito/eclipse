@@ -2000,6 +2000,7 @@ impl Ventana {
         if self.estado.pulsa(&el) {
             self.repinta = true;
             self.recuerda();
+            self.habla_por_los_canales();
         }
         // Escribir en el disco lo hace la VENTANA, no el estado: es la que
         // puede pedir permiso para pisar un fichero y seguir dibujando.
@@ -2206,6 +2207,7 @@ impl Ventana {
         if self.estado.pulsa(&el) {
             self.repinta = true;
             self.recuerda();
+            self.habla_por_los_canales();
         }
         // Escribir en el disco lo hace la VENTANA, no el estado: es la que
         // puede pedir permiso para pisar un fichero y seguir dibujando.
@@ -2352,6 +2354,23 @@ impl Ventana {
     /// cientos de bytes: lo que no se guarda por cuadro es el reloj, que
     /// avanza solo y escribiria veinte veces por segundo. El suyo se guarda al
     /// cerrar la ventana.
+    /// **Decir por los canales lo que esta escena tenga que decir.**
+    ///
+    /// Publicar lo hace la VENTANA y no el estado, como escribir un fichero:
+    /// el estado es puro, y lo que puede fallar (una carpeta que no se deja
+    /// crear, un disco lleno) se dice en el log y no rompe la ventana.
+    fn habla_por_los_canales(&mut self) {
+        for (canal, texto) in self.estado.por_publicar() {
+            match helios::canal::publica(&canal, &texto) {
+                Ok(()) => {
+                    eprintln!("helios: said {} characters on «{canal}»", texto.len());
+                    self.estado.publicado(&canal, &texto);
+                }
+                Err(e) => eprintln!("helios: could not speak on «{canal}»: {e}"),
+            }
+        }
+    }
+
     fn recuerda(&self) {
         let clave = self.clave_de_memoria();
         if !clave.is_empty() {

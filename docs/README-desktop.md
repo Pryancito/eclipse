@@ -1548,3 +1548,43 @@ qué tamaño, de qué color y qué dice alrededor, que es lo que sabe hacer.
 
 Pong queda fuera de esta tanda: necesita movimiento continuo, que es el cuarto
 caso de la ventana (ni quieta, ni animada por `t`, ni un reloj).
+
+### Ventanas que se hablan: los canales
+
+Lo octavo de la lista de Moebius (28-dic). Hasta aquí cada ventana de Helios
+era un mundo cerrado: su escena, sus campos y nada más. **Un canal es un
+nombre y un texto.** Una ventana dice «lo que guarda este campo sale por el
+canal *cuenta*» y otra dice «esto escucha el canal *cuenta*». Ni una conoce a
+la otra, ni hay que arrancarlas en un orden: las dos conocen un nombre, que es
+lo único que el modelo tiene que acertar.
+
+- Un `campo` con `canal` **habla en los dos sentidos**: lo que guarda sale, y
+  lo que llega entra. El mismo canal en dos ventanas las mantiene diciendo lo
+  mismo. **Lo que llega no se vuelve a publicar**, o las dos se estarían
+  rebotando el mismo texto para siempre.
+- Forma nueva **`traza`**: dibuja los números que llegan por su `canal`, como
+  una `grafica` dibuja una medida de Helios. Son **dos formas y no una bandera
+  en `grafica`** justo para que el esquema siga siendo total: una gráfica no
+  puede salir sin su serie ni una traza sin su canal, y la gramática es lo que
+  hace imposible olvidar cualquiera de las dos.
+- **Un canal es un fichero en `$XDG_RUNTIME_DIR/helios-canales/`**, que es
+  tmpfs (esto no toca el disco) y se vacía al cerrar la sesión. Un socket
+  exigiría que una ventana fuese el servidor y la otra la encontrase, y un
+  demonio que repartiera sería un tercer proceso que puede estar caído justo
+  cuando abres la ventana. Con un fichero, el orden da igual, lo último dicho
+  sigue ahí para quien abra después, y no hay nada que arrancar.
+  `HELIOS_CANALES` lo cambia de sitio.
+- **Se escribe por `rename`**, que es atómico: sin eso, el que escucha puede
+  leer justo a la mitad de una escritura y enseñar medio texto.
+- **El nombre de un canal nunca es una ruta.** Lo escribe el modelo, y un canal
+  llamado `../../etc/passwd` escribiría donde no debe. Letras, números, `-` y
+  `_`, y en minúsculas, así que «La Cuenta» y «la-cuenta» son el mismo canal:
+  dos ventanas tienen que acertar el mismo nombre.
+- **Una ventana recién abierta no dice nada** hasta que alguien la usa: si
+  anunciara su valor inicial, pisaría lo que otra hubiera dicho antes. Lo que
+  ya hay en el canal le llega en la primera vuelta del bucle.
+- **Publicar lo hace la ventana, no el estado**, como escribir un fichero: el
+  estado es puro, y lo que puede fallar se dice en el log sin romper nada.
+  Escuchar sí es del estado, como ya lo era un `relee`.
+- Es un `stat` por canal y por vuelta: en una vuelta en la que nadie dijo nada,
+  no se lee ni un byte. Una escena sin canales no se despierta nunca por esto.
