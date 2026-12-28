@@ -196,6 +196,40 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
                     c,
                 );
             }
+            Tipo::Lista => {
+                // Una lista: una linea por linea, de arriba abajo y pegada al
+                // borde izquierdo, que es como se lee una lista de nombres.
+                // Lo que no cabe en la caja NO se pinta: media linea cortada
+                // por el borde de abajo se lee como un fallo de dibujo.
+                let (lineas, queja) = est
+                    .ensena(&el.nombre)
+                    .map(|(l, q)| (l.to_vec(), q.map(|s| s.to_string())))
+                    .unwrap_or_default();
+                let px = if el.tam == 0.0 {
+                    TAM
+                } else {
+                    el.tam.clamp(MIN_TAM, MAX_TAM)
+                };
+                let salto = px * 1.4;
+                let margen = px * 0.3;
+                // Una queja ocupa el sitio de las lineas: es lo unico que hay
+                // que decir, y decirlo es mejor que una caja vacia.
+                let v: Vec<String> = match &queja {
+                    Some(q) => vec![q.clone()],
+                    None => lineas,
+                };
+                let caben = ((el.alto - margen) / salto).floor().max(0.0) as usize;
+                for (i, l) in v.iter().take(caben).enumerate() {
+                    let y = el.y + dy + margen + salto * i as f32 + px;
+                    cv.text_px(
+                        l,
+                        (el.x + dx + margen) as i32,
+                        (y - px * lunarbar::draw::TEXT_BASELINE) as i32,
+                        px as i32,
+                        c,
+                    );
+                }
+            }
             Tipo::Texto => {
                 let px = if el.tam == 0.0 {
                     TAM

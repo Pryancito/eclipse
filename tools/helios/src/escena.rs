@@ -201,6 +201,12 @@ pub enum Tipo {
     /// means the schema can make «nombre» required, as it does for a display:
     /// a clock with no name would be a clock nothing can start.
     Reloj,
+    /// A list: the names in a folder, or the lines of a file.
+    ///
+    /// **Lo pidio Moebius (28-dic)**: notas y listas que estan en el disco. The
+    /// scene says WHICH file in `de` and Helios reads it -- the model never
+    /// sees what is inside, it only says where to look.
+    Lista,
     Rect,
     Marco,
     Disco,
@@ -217,6 +223,7 @@ impl Tipo {
         Tipo::Campo,
         Tipo::Boton,
         Tipo::Reloj,
+        Tipo::Lista,
         Tipo::Rect,
         Tipo::Marco,
         Tipo::Disco,
@@ -233,6 +240,7 @@ impl Tipo {
             Tipo::Campo => "campo",
             Tipo::Boton => "boton",
             Tipo::Reloj => "reloj",
+            Tipo::Lista => "lista",
             Tipo::Rect => "rect",
             Tipo::Marco => "marco",
             Tipo::Disco => "disco",
@@ -269,6 +277,9 @@ impl Tipo {
             // No «texto»: a clock starts at zero, and what it shows is
             // written by Helios, not chosen by the model.
             Tipo::Reloj => &["x", "y", "ancho", "alto", "nombre"],
+            // «de» goes last of the required ones: first what the box is and
+            // what it is called, then what it shows.
+            Tipo::Lista => &["x", "y", "ancho", "alto", "nombre", "de"],
             Tipo::Rect | Tipo::Marco => &["x", "y", "ancho", "alto"],
             Tipo::Disco | Tipo::Anillo => &["x", "y", "diametro"],
             Tipo::Linea => &["x", "y", "x2", "y2"],
@@ -295,7 +306,7 @@ impl Tipo {
             // No movement at all: a key is to be pressed, and a press lands
             // where the key is drawn.
             Tipo::Boton => &["tam", "radio", "color", "alfa"],
-            Tipo::Campo | Tipo::Reloj => &["tam", "color", "alfa"],
+            Tipo::Campo | Tipo::Reloj | Tipo::Lista => &["tam", "color", "alfa"],
             Tipo::Rect => &[
                 "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
             ],
@@ -328,7 +339,9 @@ impl Tipo {
         const CONTROL: &[&str] = &["nombre", "accion", "destino", "valor"];
         match self {
             // A «campo» already has its «nombre», and it is read, not pressed.
-            Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj => &[],
+            Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj | Tipo::Lista => {
+                &[]
+            }
             // A key is never a field -- a field is a «texto» -- so it is not
             // offered a «nombre» it could do nothing with.
             Tipo::Boton => &CONTROL[1..],
@@ -394,10 +407,16 @@ pub enum Accion {
     /// The one action whose field goes on changing with nobody pressing
     /// anything, which is what makes it time rather than memory.
     Cuenta,
+    /// Read the `lista` called `destino` again.
+    ///
+    /// A file changes with nobody touching the window, and a window showing
+    /// what a folder held an hour ago is a window that lies. Rereading on a
+    /// timer would be a window polling the disk for ever; a key says when.
+    Relee,
 }
 
 impl Accion {
-    pub const ALL: [Accion; 7] = [
+    pub const ALL: [Accion; 8] = [
         Accion::Escribe,
         Accion::Borra,
         Accion::Retrocede,
@@ -405,6 +424,7 @@ impl Accion {
         Accion::Suma,
         Accion::Alterna,
         Accion::Cuenta,
+        Accion::Relee,
     ];
 
     pub fn nombre(self) -> &'static str {
@@ -416,6 +436,7 @@ impl Accion {
             Accion::Suma => "suma",
             Accion::Alterna => "alterna",
             Accion::Cuenta => "cuenta",
+            Accion::Relee => "relee",
         }
     }
 
@@ -440,6 +461,7 @@ impl Accion {
             Accion::Cuenta => {
                 "starts the «reloj» called «destino», or stops it if it is already running"
             }
+            Accion::Relee => "reads the «lista» called «destino» again, in case the file changed",
         }
     }
 }
@@ -514,6 +536,10 @@ pub struct Elemento {
     pub destino: String,
     /// What `escribe` adds.
     pub valor: String,
+    /// `lista`: which file or folder it shows, absolute or hanging off
+    /// Helios' own folder (see `crate::archivos`).
+    #[serde(default)]
+    pub de: String,
 }
 
 impl Elemento {
@@ -574,9 +600,13 @@ impl Elemento {
                     self.y + self.tam * 0.25,
                 ))
             }
-            Tipo::Campo | Tipo::Reloj | Tipo::Boton | Tipo::Rect | Tipo::Barra | Tipo::Grafica => {
-                Some((self.x, self.y, self.x + self.ancho, self.y + self.alto))
-            }
+            Tipo::Campo
+            | Tipo::Reloj
+            | Tipo::Lista
+            | Tipo::Boton
+            | Tipo::Rect
+            | Tipo::Barra
+            | Tipo::Grafica => Some((self.x, self.y, self.x + self.ancho, self.y + self.alto)),
             // Un trazo se pinta CENTRADO en su linea, asi que asoma medio
             // grosor por fuera.
             Tipo::Marco => Some((
@@ -842,6 +872,15 @@ impl Escena {
                 el.texto = limpio;
             }
         }
+        // Los nombres de las listas, que son destinos validos para un «relee» y
+        // para nada mas: sin esto, la red de abajo apuntaria ese «relee» al
+        // campo de texto de la escena, que no es una lista.
+        let listas: Vec<String> = self
+            .elementos
+            .iter()
+            .filter(|el| el.clase() == Some(Tipo::Lista))
+            .map(|el| el.nombre.trim().to_string())
+            .collect();
         for (n, el) in self.elementos.iter_mut().enumerate() {
             if el.accion.is_empty() {
                 continue;
@@ -853,6 +892,21 @@ impl Escena {
                 ));
                 el.giro = 0.0;
                 el.vaiven.clear();
+            }
+            if el.accion() == Some(Accion::Relee) {
+                // Un «relee» que no apunta a ninguna lista no tiene a donde
+                // apuntar: lo que se quita es la accion, no el elemento, igual
+                // que con un hueco desconocido.
+                if !listas.contains(&el.destino.trim().to_string()) {
+                    dicho.push(format!(
+                        "element {n} wanted to reread «{}», which is no «lista» of this \
+                         scene, so it does nothing now",
+                        el.destino
+                    ));
+                    el.accion.clear();
+                    el.destino.clear();
+                }
+                continue;
             }
             if el.destino.trim().is_empty() || !suyos.contains(&el.destino) {
                 if suyos.len() == 1 {
@@ -1012,11 +1066,37 @@ impl Escena {
                 return Err(format!("two fields are called «{n}»"));
             }
         }
+        // Una «lista» tambien se nombra, y un «relee» apunta a ella: el
+        // destino de una accion es un campo O una lista de esta escena, y dos
+        // cosas no pueden llamarse igual, o una tecla escribiria en la
+        // primera que apareciera.
+        let listas: Vec<String> = self
+            .elementos
+            .iter()
+            .filter(|el| el.clase() == Some(Tipo::Lista))
+            .map(|el| el.nombre.trim().to_string())
+            .collect();
+        for (i, n) in listas.iter().enumerate() {
+            if listas[..i].contains(n) || suyos.iter().any(|(otro, _)| otro == n) {
+                return Err(format!("two things are called «{n}»"));
+            }
+        }
         for (i, el) in self.elementos.iter().enumerate() {
-            if el.accion().is_some() && !suyos.iter().any(|(n, _)| *n == el.destino) {
+            let Some(a) = el.accion() else { continue };
+            let hay = if a == Accion::Relee {
+                listas.contains(&el.destino)
+            } else {
+                suyos.iter().any(|(n, _)| *n == el.destino)
+            };
+            if !hay {
                 return Err(format!(
-                    "element {i}: «{}» is not a field of this scene",
-                    el.destino
+                    "element {i}: «{}» is not {} of this scene",
+                    el.destino,
+                    if a == Accion::Relee {
+                        "a «lista»"
+                    } else {
+                        "a field"
+                    }
                 ));
             }
         }
@@ -1209,6 +1289,17 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
                 }
             }
         }
+        Tipo::Lista => {
+            if el.nombre.trim().is_empty() {
+                return Err("a «lista» needs a «nombre», so a key can refresh it".into());
+            }
+            crate::archivos::resuelve(&el.de)?;
+            positivo("ancho", el.ancho)?;
+            positivo("alto", el.alto)?;
+            if el.tam != 0.0 && !(MIN_TAM..=MAX_TAM).contains(&el.tam) {
+                return Err(format!("«tam» is {}, outside {MIN_TAM}..{MAX_TAM}", el.tam));
+            }
+        }
         Tipo::Rect | Tipo::Marco | Tipo::Barra | Tipo::Grafica => {
             positivo("ancho", el.ancho)?;
             positivo("alto", el.alto)?;
@@ -1383,6 +1474,7 @@ fn campo(nombre: &str) -> serde_json::Value {
         "centro" => par(),
         "vaiven" => json!({ "type": "string", "enum": ["x", "y"] }),
         "nombre" | "destino" | "valor" => json!({ "type": "string" }),
+        "de" => json!({ "type": "string", "maxLength": crate::archivos::MAX_RUTA }),
         "accion" => {
             let acciones: Vec<&str> = Accion::ALL.iter().map(|a| a.nombre()).collect();
             json!({ "type": "string", "enum": acciones })

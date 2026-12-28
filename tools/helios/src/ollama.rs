@@ -289,6 +289,11 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          TIME, written by Helios, so it has no «texto» and starts at zero. A «cuenta» key \
          starts it and stops it, and a «borra» key puts it back to zero. Nothing else can \
          be done to a clock: it is counted, not written into.\n\
+         - **A «lista» shows what is in a FILE or a FOLDER**: the box is the size you \
+         draw, «de» is what it shows -- a path, which may be a bare name like «notas.txt», \
+         and then it is Helios' own folder -- and it is read by Helios, line by line, when \
+         the window opens. You do not see what is inside and you do not need to: say where \
+         to look. A «relee» key reads it again, for a file that changes.\n\
          - A field's name is also a hole: «{pantalla}» anywhere in a text is what the \
          field called «pantalla» holds right now. Leave «nombre», «accion», «destino» and \
          «valor» out of a scene that is only to be looked at.\n\

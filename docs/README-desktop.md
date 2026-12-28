@@ -706,6 +706,39 @@ pasó se dice **por el buzón de avisos** (`lunarbar::hunter_notify`, un fichero
 por aviso que lee la barra): un atajo que no contesta nada es un atajo del que
 nadie sabe si funcionó.
 
+### Archivos: una ventana que enseña lo que hay en el disco
+
+Lo tercero de la lista. Una ventana que muestra la lista de la compra que está
+en un fichero, o los nombres de una carpeta, necesita leer el disco, y **la ruta
+la escribe el modelo**.
+
+**Lo decidió Moebius el 28-dic: «puede tocar lo que quiera del sistema
+operativo».** Antes se le había propuesto una sola carpeta y ese límite ya no
+está: una ruta absoluta vale tal cual, y una relativa cuelga de la carpeta de
+Helios (`$HOME/Helios`, `HELIOS_ARCHIVOS` la cambia), que es donde está lo suyo.
+Lo que sigue en pie es que **sobrescribir o borrar pregunta primero**, que no le
+quita alcance a nada.
+
+La forma nueva es **`lista`**: una caja que lleva `nombre` y `de`, y enseña una
+línea por línea —los nombres de una carpeta, ordenados y con barra en lo que es
+carpeta, o las líneas de un fichero. **El modelo no ve lo que hay dentro**: dice
+dónde mirar y lee Helios. Una tecla con acción **`relee`** la vuelve a leer, que
+es lo que hace falta para un fichero que cambia; mirar el disco con un
+temporizador sería una ventana sondeando para siempre.
+
+Lo que hay aquí no es un cerco, entonces, sino lo que hace falta para que leer
+un fichero no cueste la ventana: 200 líneas, 200 caracteres por línea y 256 KiB
+como máximo, un `\t` que se vuelve espacio y los demás controles fuera, y lo que
+no es UTF-8 con su rombo —un binario es, si no, **una sola línea larguísima de
+bytes cualesquiera**. Lo que no cabe en la caja no se pinta: media línea cortada
+por el borde de abajo se lee como un fallo de dibujo. Y **un fichero que no está
+no es una ventana rota**: la caja enseña por qué, que es algo que se arregla
+creando el fichero.
+
+Leer el disco **no es cosa de `Estado::nueva`**: hacer un estado no toca
+ficheros. Lee la ventana, al abrirse y cuando se pulsa un `relee`, así que un
+test, un `--dump` y el pintor trabajan siempre sobre lo que ya se leyó.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro

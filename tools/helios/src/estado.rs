@@ -58,10 +58,33 @@ pub fn reloj_escrito(seg: f64) -> String {
     }
 }
 
+/// One `lista` of a scene: a box that shows what is in a file or a folder.
+///
+/// What it shows is NOT state the way a field is: nobody types into it, it is
+/// what the disk said when it was last read. So it is kept apart from the
+/// fields, and `memoria` does not save it -- what a window remembers is what
+/// somebody put there, and this is the file's to remember.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lista {
+    pub nombre: String,
+    /// The file or folder, as the scene wrote it.
+    pub de: String,
+    /// Its lines, or the names in it. Empty until it is read.
+    pub lineas: Vec<String>,
+    /// Why it could not be read, which the box shows in its place. **A file
+    /// that is not there is not a broken window**: it is a window that says
+    /// what is missing.
+    pub queja: Option<String>,
+    /// Whether it has been read at all. An empty file and an unread one look
+    /// the same otherwise, and only one of the two is worth reading again.
+    pub leida: bool,
+}
+
 /// The fields of one scene.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Estado {
     campos: Vec<Campo>,
+    listas: Vec<Lista>,
     /// The scene's clock as it read last time [`Estado::avanza`] was called,
     /// so that what a running `reloj` counts is the time that passed BETWEEN
     /// two frames. Taking the scene's own clock as the stopwatch's would make
@@ -102,8 +125,74 @@ impl Estado {
                     }
                 })
                 .collect(),
+            listas: es
+                .elementos
+                .iter()
+                .filter(|el| el.clase() == Some(Tipo::Lista))
+                .map(|el| Lista {
+                    nombre: el.nombre.clone(),
+                    de: el.de.clone(),
+                    lineas: Vec::new(),
+                    queja: None,
+                    leida: false,
+                })
+                .collect(),
             ultimo: None,
         }
+    }
+
+    pub fn listas(&self) -> &[Lista] {
+        &self.listas
+    }
+
+    /// What this `lista` shows now: its lines, or why they could not be read.
+    pub fn ensena<'a>(&'a self, nombre: &str) -> Option<(&'a [String], Option<&'a str>)> {
+        self.listas
+            .iter()
+            .find(|l| l.nombre == nombre)
+            .map(|l| (l.lineas.as_slice(), l.queja.as_deref()))
+    }
+
+    /// Las lineas de una lista, puestas a mano: para los tests del pintor, que
+    /// tienen que pintar una lista sin tocar el disco.
+    #[cfg(test)]
+    pub fn pon_lista_de_prueba(&mut self, nombre: &str, lineas: &[String]) {
+        if let Some(l) = self.listas.iter_mut().find(|l| l.nombre == nombre) {
+            l.lineas = lineas.to_vec();
+            l.leida = true;
+        }
+    }
+
+    /// Read every list of this scene from the disk, and say whether what any
+    /// of them shows changed.
+    ///
+    /// **Kept out of [`Estado::nueva`] on purpose**: making a state must not
+    /// touch the disk. It is the window that reads, when it opens and when a
+    /// `relee` key is pressed, so a test, a `--dump` and the painter all work
+    /// on whatever was read and never on a file of their own.
+    pub fn lee_los_archivos(&mut self) -> bool {
+        let mut cambio = false;
+        for i in 0..self.listas.len() {
+            cambio |= self.relee(i);
+        }
+        cambio
+    }
+
+    /// Read one list again, and say whether what it shows changed.
+    fn relee(&mut self, i: usize) -> bool {
+        let Some(l) = self.listas.get(i) else {
+            return false;
+        };
+        let (lineas, queja) = match crate::archivos::lineas(&l.de) {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let l = &mut self.listas[i];
+        let cambio = !l.leida || l.lineas != lineas || l.queja != queja;
+        l.lineas = lineas;
+        l.queja = queja;
+        l.leida = true;
+        cambio
     }
 
     /// Put a field back to a value this window held before, and say whether
@@ -222,6 +311,14 @@ impl Estado {
         let Some(a) = el.accion() else {
             return false;
         };
+        // A «relee» aims at a list, not at a field: it is the one action
+        // whose answer comes from the disk and not from the state.
+        if a == Accion::Relee {
+            let Some(i) = self.listas.iter().position(|l| l.nombre == el.destino) else {
+                return false;
+            };
+            return self.relee(i);
+        }
         let Some(c) = self.campos.iter_mut().find(|c| c.nombre == el.destino) else {
             return false;
         };
@@ -328,6 +425,9 @@ impl Estado {
                 c.marcha = !c.marcha;
                 true
             }
+            // Ya atendido arriba, antes de buscar el campo: su destino es una
+            // lista.
+            Accion::Relee => false,
             Accion::Calcula => {
                 // The one sum a scene can ask for, worked out by lunarrun's
                 // own evaluator. A field that is not an expression is left
@@ -376,7 +476,7 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
             let y1 = ys.fold(f32::NEG_INFINITY, f32::max);
             (x0, y0, x1 - x0, y1 - y0)
         }
-        Tipo::Campo | Tipo::Reloj => (el.x, el.y, el.ancho, el.alto),
+        Tipo::Campo | Tipo::Reloj | Tipo::Lista => (el.x, el.y, el.ancho, el.alto),
         Tipo::Texto => {
             // «y» is the baseline, as in SVG, so the letters stand above it;
             // a quarter of the cap height below is where the tails go.

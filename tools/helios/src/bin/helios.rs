@@ -617,7 +617,9 @@ fn volcar(es: &Escena, arg: &str, instante: f32) {
     // function of is where it was asked for and a graph has the history the
     // window would have had — rather than a flat line at frame zero.
     m.simular(instante, 60.0);
-    pintor::pintar(&mut cv, es, &m, &Estado::nueva(es));
+    let mut est = Estado::nueva(es);
+    est.lee_los_archivos();
+    pintor::pintar(&mut cv, es, &m, &est);
     let mut buf = vec![0u8; w * h * 4];
     if !cv.blit_argb(&mut buf) {
         eprintln!("helios: the frame did not fit its buffer");
@@ -1745,6 +1747,7 @@ impl Ventana {
         if !clave.is_empty() {
             helios::memoria::cargar(&clave, &mut self.estado);
         }
+        self.estado.lee_los_archivos();
         self.pendiente = (es.ancho as i32, es.alto as i32);
         self.es = es;
         self.json = json;
@@ -1984,6 +1987,10 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) 
             eprintln!("helios: {n} field(s) came back from last time");
         }
     }
+    // Y lo que las listas de esta escena enseñan, que lo dice el DISCO y no la
+    // escena: leer no es cosa de `Estado::nueva`, porque hacer un estado no
+    // puede tocar ficheros.
+    st.estado.lee_los_archivos();
     let mut queue = conn.new_event_queue();
     let qh = queue.handle();
     let _reg = conn.display().get_registry(&qh, ());

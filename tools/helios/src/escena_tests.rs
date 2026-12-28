@@ -727,8 +727,9 @@ fn una_barra_no_es_un_boton() {
             !matches!(
                 t,
                 // A reading, a reading, a line too thin to aim at, and the
-                // two displays, which are read and not pressed.
-                Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj
+                // three boxes that are read and not pressed: a display, a
+                // clock and a list, which carry their «nombre» themselves.
+                Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj | Tipo::Lista
             ),
             "«{}»",
             t.nombre()
@@ -1342,4 +1343,43 @@ fn una_tecla_de_contar_sin_numero_se_tira_diciendolo() {
         arreglos.iter().any(|a| a.contains("would turn nothing on")),
         "{arreglos:?}"
     );
+}
+
+/// Una «lista» se nombra y dice de donde sale; un «relee» que no apunta a
+/// ninguna se queda sin accion, DICIENDOLO, en vez de acabar apuntando al
+/// campo de texto de la escena.
+#[test]
+fn una_lista_se_nombra_y_el_relee_apunta_a_ella() {
+    let json = r##"{"titulo":"c","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"lista","x":10,"y":10,"ancho":200,"alto":100,"nombre":"compra",
+         "de":"compra.txt"},
+        {"tipo":"boton","x":10,"y":120,"ancho":80,"alto":30,"texto":"otra vez",
+         "accion":"relee","destino":"compra"}
+    ],"ancho":240,"alto":180}"##;
+    let (es, arreglos) = Escena::leer_tolerante(json).unwrap();
+    assert_eq!(es.elementos.len(), 2);
+    assert_eq!(es.elementos[1].accion(), Some(Accion::Relee));
+    // El unico arreglo es el del lienzo, que lo mide Helios.
+    assert!(
+        arreglos
+            .iter()
+            .all(|a| a.contains("«ancho»") || a.contains("«alto»")),
+        "{arreglos:?}"
+    );
+
+    // Apuntado a algo que no es una lista: la tecla se queda sin accion y se
+    // dice. Antes de esto, la red de `sanear` la habria apuntado al unico
+    // campo de la escena, que no es una lista y no se puede releer.
+    let otra = json.replace(r#""destino":"compra""#, r#""destino":"pantalla""#);
+    let (es, arreglos) = Escena::leer_tolerante(&otra).unwrap();
+    assert_eq!(es.elementos[1].accion(), None);
+    assert!(
+        arreglos.iter().any(|a| a.contains("no «lista»")),
+        "{arreglos:?}"
+    );
+
+    // Y una lista sin nombre no hay tecla que la pueda releer.
+    let sin = json.replace(r#""nombre":"compra","#, "");
+    let e = Escena::leer(&sin).unwrap_err();
+    assert!(e.contains("needs a «nombre»"), "{e}");
 }

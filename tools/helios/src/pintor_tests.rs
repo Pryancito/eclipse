@@ -787,3 +787,48 @@ fn un_campo_llena_su_caja_y_va_a_la_derecha() {
     let fuera = (0..100).any(|y| buf2[(y * 200 + 199) * 4] > 64);
     assert!(!fuera, "the value runs to the very edge of its box");
 }
+
+/// Una `lista` pinta una linea por linea, de arriba abajo, y **lo que no cabe
+/// en la caja no se pinta**: media linea cortada por el borde de abajo se lee
+/// como un fallo de dibujo.
+#[test]
+fn una_lista_pinta_lo_que_cabe_y_nada_mas() {
+    let caja = |alto: f32| Elemento {
+        tipo: "lista".into(),
+        x: 0.0,
+        y: 0.0,
+        ancho: 200.0,
+        alto,
+        tam: 10.0,
+        nombre: "l".into(),
+        de: "x.txt".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    let escena = |alto: f32| Escena {
+        titulo: "l".into(),
+        ancho: 200,
+        alto: alto as u32,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![caja(alto)],
+    };
+    // El estado trae las lineas ya leidas: pintar no toca el disco.
+    let con = |alto: f32, n: usize| -> usize {
+        let es = escena(alto);
+        let mut cv = Canvas::try_new(es.ancho as usize, es.alto as usize).unwrap();
+        let mut est = Estado::nueva(&es);
+        let lineas: Vec<String> = (0..n).map(|i| format!("linea {i}")).collect();
+        est.pon_lista_de_prueba("l", &lineas);
+        pintar(&mut cv, &es, &Medidas::new(16), &est);
+        marcados(&cv)
+    };
+    // Tres lineas marcan mas que una.
+    let una = con(100.0, 1);
+    let tres = con(100.0, 3);
+    assert!(una > 0, "una linea pinta algo");
+    assert!(tres > una, "{tres} contra {una}");
+    // Y en una caja de una linea de alto, tres lineas pintan lo mismo que una:
+    // las otras dos no caben y no se dibujan.
+    assert_eq!(con(16.0, 3), con(16.0, 1));
+}

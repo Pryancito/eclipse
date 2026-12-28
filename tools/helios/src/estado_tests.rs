@@ -520,3 +520,75 @@ fn una_cuenta_que_solo_puede_ir_hacia_delante() {
     est.avanza(3.0);
     assert_eq!(est.valor("crono"), Some("0:05.0"));
 }
+
+/// Una escena con una lista: la caja y la tecla que la relee.
+fn con_lista(de: &str) -> Escena {
+    let lista = Elemento {
+        tipo: Tipo::Lista.nombre().into(),
+        x: 10.0,
+        y: 10.0,
+        ancho: 200.0,
+        alto: 120.0,
+        tam: 14.0,
+        nombre: "compra".into(),
+        de: de.into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    Escena {
+        titulo: "l".into(),
+        ancho: 240,
+        alto: 200,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![lista, tecla_rect(10.0, 150.0, Accion::Relee, "", "compra")],
+    }
+}
+
+#[test]
+fn una_lista_enseña_el_fichero_y_la_tecla_lo_vuelve_a_leer() {
+    let guard = crate::cache::de_una_en_una();
+    let dir = std::env::temp_dir().join(format!("helios-est-lista-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // SAFETY: the lock above is what makes this the only thread touching the
+    // environment, and it is held until the end of this test.
+    unsafe { std::env::set_var("HELIOS_ARCHIVOS", &dir) };
+    std::fs::write(dir.join("compra.txt"), "pan\nleche\n").unwrap();
+
+    let es = con_lista("compra.txt");
+    let mut est = Estado::nueva(&es);
+    // **Hacer un estado no toca el disco**: hasta que no se lee, la caja no
+    // enseña nada, y eso es lo que deja probar una escena sin ficheros.
+    assert_eq!(est.ensena("compra").map(|(l, _)| l.len()), Some(0));
+    assert!(est.lee_los_archivos());
+    assert_eq!(
+        est.ensena("compra").map(|(l, _)| l.to_vec()),
+        Some(vec!["pan".to_string(), "leche".to_string()])
+    );
+
+    // Un fichero cambia sin que nadie toque la ventana, y la tecla es la que
+    // dice cuando mirar otra vez.
+    std::fs::write(dir.join("compra.txt"), "pan\nleche\nhuevos\n").unwrap();
+    assert_eq!(est.ensena("compra").map(|(l, _)| l.len()), Some(2));
+    assert!(pulsa(&es, &mut est, Accion::Relee, ""));
+    assert_eq!(est.ensena("compra").map(|(l, _)| l.len()), Some(3));
+    // Y releer lo mismo no cuesta un repintado.
+    assert!(!pulsa(&es, &mut est, Accion::Relee, ""));
+
+    // Lo que no se puede leer se enseña como queja, no como una caja vacia.
+    let es = con_lista("no-esta.txt");
+    let mut est = Estado::nueva(&es);
+    est.lee_los_archivos();
+    let (lineas, queja) = est.ensena("compra").unwrap();
+    assert!(lineas.is_empty());
+    assert!(
+        queja.is_some_and(|q| q.contains("no-esta.txt")),
+        "{queja:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    // SAFETY: as above; the lock is still held.
+    unsafe { std::env::remove_var("HELIOS_ARCHIVOS") };
+    drop(guard);
+}

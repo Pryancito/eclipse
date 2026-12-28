@@ -44,6 +44,8 @@
 /// `compositor` feature, which only `heliosc` is built with.
 #[cfg(feature = "compositor")]
 pub mod anidado;
+/// Los archivos que una ventana puede mirar: una sola carpeta.
+pub mod archivos;
 pub mod atlas;
 pub mod cache;
 /// Reading ollama's answer while it is still arriving, which is what a
