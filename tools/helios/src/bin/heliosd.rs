@@ -649,6 +649,15 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
             // Una sola zona es «esto se compone de una vez», que es lo de
             // siempre: se sigue por el camino de abajo sin pagar nada mas.
             Ok(_) => {}
+            // **Un «no se» en el plano para aqui mismo**, que es de lo que se
+            // trataba: lo dice antes de que se gaste una generacion por zona.
+            Err(e) if e.no_sabe => {
+                eprintln!(
+                    "heliosd: «{palabra}»: the model says it does not know: {}",
+                    e.queja
+                );
+                return Respuesta::NoSabe { razon: e.queja };
+            }
             Err(e) => {
                 // Un plano que no sale no para la composicion: se compone
                 // entera, como antes de que esto existiera.
@@ -723,6 +732,16 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
                 // What the box shows is cut to fit five lines, and the cut is
                 // where the answer stops being guessable, so the log is the
                 // only place the next failure can be read from.
+                // **Un «no se» no es un fallo y no se reintenta**: el modelo
+                // ha dicho que no sabe que es esto, y pedirselo otra vez da la
+                // misma respuesta mas tarde. Lo que se enseña es lo que dijo.
+                if e.no_sabe {
+                    eprintln!(
+                        "heliosd: «{palabra}»: the model says it does not know: {}",
+                        e.queja
+                    );
+                    return Respuesta::NoSabe { razon: e.queja };
+                }
                 eprintln!("heliosd: «{palabra}» came back unusable: {}", e.queja);
                 if !e.bruto.is_empty() {
                     eprintln!("heliosd: «{palabra}» got, in full:\n{}", e.bruto);

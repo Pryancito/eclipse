@@ -1534,6 +1534,10 @@ strings! {
         es: "no hay ninguna imagen copiada",
         en: "no picture has been copied",
     },
+    helios_dont_know => {
+        es: "la IA no sabe componer esto",
+        en: "the model does not know how to compose this",
+    },
     helios_tune_hint => {
         es: "INTRO la rehace, ESC la deja como esta",
         en: "ENTER redoes it, ESC leaves it as it is",

@@ -200,6 +200,13 @@ fn escena_de_palabra(
     match pedir(&pet, avance)? {
         Respuesta::Escena { escena, .. } => Ok(escena),
         Respuesta::Error { error } => Err(error),
+        // **No ha fallado nada: el modelo ha dicho que no sabe.** Se enseña en
+        // el idioma de la sesion, con lo que dijo detras, porque lo que hay que
+        // hacer con un «no se» es otra cosa que con un fallo.
+        Respuesta::NoSabe { razon } => Err(format!(
+            "{}: {razon}",
+            Lang::current().s(Key::helios_dont_know)
+        )),
         Respuesta::Estado { .. } => Err("the server answered a status to a scene request".into()),
         Respuesta::Avance { .. } => unreachable!("news is not an answer"),
     }

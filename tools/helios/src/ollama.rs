@@ -381,6 +381,24 @@ pub struct Fallo {
     /// Everything the model sent, whole and unabridged. Empty when the
     /// failure happened before there was an answer to keep.
     pub bruto: String,
+    /// **El modelo dijo que NO SABE** componer esto, y `queja` es lo que dijo.
+    ///
+    /// No es un fallo de Helios ni del modelo: es la respuesta honesta, y la
+    /// cura es otra (otras palabras, u otro modelo), asi que **no se reintenta
+    /// y se dice tal cual**. Que esto pueda pasar es lo que pidio Moebius el
+    /// 28-dic.
+    pub no_sabe: bool,
+}
+
+impl Fallo {
+    /// Un fallo corriente: algo salio mal.
+    pub fn de(queja: impl Into<String>, bruto: impl Into<String>) -> Self {
+        Self {
+            queja: queja.into(),
+            bruto: bruto.into(),
+            no_sabe: false,
+        }
+    }
 }
 
 impl std::fmt::Display for Fallo {
@@ -391,10 +409,7 @@ impl std::fmt::Display for Fallo {
 
 impl From<String> for Fallo {
     fn from(queja: String) -> Self {
-        Fallo {
-            queja,
-            bruto: String::new(),
-        }
+        Fallo::de(queja, "")
     }
 }
 
@@ -518,6 +533,7 @@ pub fn generar(
                 cfg.modelo
             ),
             bruto: String::new(),
+            no_sabe: false,
         });
     }
     let mut prompt = instruccion(palabra, foco_titulo, foco_app);
@@ -533,6 +549,12 @@ pub fn generar(
     }
     if let Some(d) = dentro {
         prompt.push_str(&de_la_zona(d));
+    } else if !*revisando {
+        // Una ZONA no se puede rendir: lo que se reparte ya lo decidio el
+        // plano, y una parte que se raja dejaria un hueco sin decir por que. Y
+        // al REVISAR tampoco: ahi ya hay una escena dibujada, y lo que se
+        // pregunta es si se ve bien, no si sabe hacerla.
+        prompt.push_str(&el_no_se());
     }
     // Cuanto sitio hay. **El esquema ya lo impide**, pero un modelo que sabe
     // el tope reparte lo que dibuja en vez de empezar grande y que la
@@ -556,7 +578,16 @@ pub fn generar(
         // El tope de elementos es el que CABE, no el del formato: el esquema
         // es la gramatica, asi que esto es lo que impide que la escena se
         // corte a mitad en vez de pedirle que no se pase.
-        "format": escena::esquema_de(elementos_que_caben(cfg, &prompt)),
+        // **O una escena, o un «no se».** Sin la segunda puerta el modelo no
+        // puede decir que no sabe aunque quiera: la gramatica solo le deja
+        // escribir escenas, y lo que sale es una etiqueta con la palabra
+        // dentro. Una zona NO se puede rendir: lo que se reparte ya lo decidio
+        // el plano, y una parte que se raja deja un hueco sin decir por que.
+        "format": if dentro.is_some() || *revisando {
+            escena::esquema_de(elementos_que_caben(cfg, &prompt))
+        } else {
+            escena::esquema_o_no_se(elementos_que_caben(cfg, &prompt))
+        },
         "options": {
             // The scene is a drawing, not a sampling exercise: a little
             // variety is good (the same word twice should not always give the
@@ -610,6 +641,17 @@ pub fn generar(
     // scene; `format` makes that impossible with ollama, but a scene is kept
     // on disk and read back, and this costs one `trim`.
     let bruto = sin_vallas(&g.response);
+    // **Si dijo que no sabe, eso es la respuesta.** Se mira antes que la
+    // escena: leer un «no se» como escena daria «no se pudo leer la escena»,
+    // que es justo lo contrario de lo que esta puerta consigue que diga. No se
+    // reintenta, porque la cura no es volver a pedirselo.
+    if let Some(r) = escena::lee_no_se(&bruto) {
+        return Err(Fallo {
+            queja: r.no_se.trim().to_string(),
+            bruto: bruto.clone(),
+            no_sabe: true,
+        });
+    }
     let (es, mut arreglos, recortada) = match Escena::leer_tolerante(&bruto) {
         Ok((es, arreglos)) => (es, arreglos, false),
         Err(e) => {
@@ -629,6 +671,7 @@ pub fn generar(
                             asomo(&bruto, 160)
                         ),
                         bruto: bruto.clone(),
+                        no_sabe: false,
                     })
                 }
             }
@@ -725,6 +768,7 @@ pub fn corriendo(
         return Err(Fallo {
             queja: format!("ollama: {error}{pista}"),
             bruto: sin_el_contexto(&texto),
+            no_sabe: false,
         });
     }
     if respuesta.trim().is_empty() {
@@ -743,6 +787,7 @@ pub fn corriendo(
         return Err(Fallo {
             queja,
             bruto: sin_el_contexto(&texto),
+            no_sabe: false,
         });
     }
     // What this one cost, so that the next percentage is measured rather than
@@ -779,7 +824,8 @@ pub fn instruccion_del_plano(palabra: &str, foco_titulo: &str, foco_app: &str) -
          display and its keys, a sidebar and its canvas, a chart and its legend.\n\
          - «ancho» and «alto» come last and are the window the zones add up to.\n\n",
     );
-    p.push_str(&format!("The window asked for: «{palabra}»."));
+    p.push_str(&el_no_se());
+    p.push_str(&format!("\n\nThe window asked for: «{palabra}»."));
     if !foco_titulo.trim().is_empty() || !foco_app.trim().is_empty() {
         p.push_str(&format!(
             " What had the focus: «{foco_titulo}» ({foco_app}), as context only."
@@ -802,7 +848,9 @@ pub fn planear(
         "model": cfg.modelo,
         "prompt": prompt,
         "stream": true,
-        "format": plano::esquema(plano::MAX_ZONAS),
+        // **Y aqui tambien puede decir que no sabe**, que es donde mas barato
+        // sale: antes de gastar una generacion por zona.
+        "format": plano::esquema_o_no_se(plano::MAX_ZONAS),
         "options": {
             "temperature": 0.4,
             "num_ctx": ventana_para(cfg, &prompt),
@@ -815,9 +863,18 @@ pub fn planear(
         cuerpo["think"] = serde_json::json!(false);
     }
     let c = corriendo(cfg, &cuerpo, avisa)?;
-    Plano::leer_tolerante(&sin_vallas(&c.respuesta)).map_err(|e| Fallo {
+    let bruto = sin_vallas(&c.respuesta);
+    if let Some(r) = escena::lee_no_se(&bruto) {
+        return Err(Fallo {
+            queja: r.no_se.trim().to_string(),
+            bruto,
+            no_sabe: true,
+        });
+    }
+    Plano::leer_tolerante(&bruto).map_err(|e| Fallo {
         queja: format!("the plan could not be read: {e}"),
-        bruto: c.respuesta,
+        bruto,
+        no_sabe: false,
     })
 }
 
@@ -930,6 +987,25 @@ pub fn de_la_zona(d: &Dentro) -> String {
 }
 
 /// Lo que se le dice al modelo sobre cuanto sitio tiene.
+/// Cuando puede decir que no sabe, y cuando no.
+///
+/// **Decirselo con cuidado es la mitad del trabajo**: la rendicion es la salida
+/// mas barata que hay — cuatro palabras contra cien elementos — asi que un
+/// modelo al que solo se le diga que puede rendirse se rendira cuando algo le
+/// parezca trabajoso. Lo que se le pide es que la use cuando NO SABE QUE ES la
+/// cosa, no cuando le parece dificil de dibujar.
+pub fn el_no_se() -> String {
+    String::from(
+        "\n\nIf, and ONLY if, you do not know what the thing you are asked for IS -- not \
+         that it looks hard to draw, not that it would take many shapes, but that you \
+         cannot tell what it is or what it would look like -- then answer with \
+         {\"no_se\": \"...\"} instead of a scene, saying in one sentence what it is you \
+         do not know. Anything you can picture, you draw: a rough version of it is \
+         worth more than giving up, and a window with fewer parts than the real thing \
+         is still that thing.",
+    )
+}
+
 pub fn caben(tope: usize) -> String {
     format!(
         "\n\nThe scene may have at most {tope} elements, so spend them: a «boton» \

@@ -1405,6 +1405,63 @@ pub fn recorta_truncada(bruto: &str) -> Option<String> {
 /// cientifica de 100 y pico elementos que se quedo en
 /// `{"tipo": "boton", "x": 685, "y` y no se pudo leer. El tope de siempre eran
 /// [`MAX_ELEMENTOS`], que caben en el formato pero no en la ventana.
+/// Lo que el modelo escribe cuando **no sabe** componer lo que se le pidio.
+///
+/// Lo pidio Moebius el 28-dic: «habria alguna forma de poder saber si la IA es
+/// incapaz de generar un diseño (no sabe)».
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Rendicion {
+    /// Que es lo que no sabe, dicho por el. Es lo unico que se le pide, y va
+    /// a la pantalla tal cual.
+    pub no_se: String,
+}
+
+/// Lo que hay que escribir para que una rendicion cuente como tal.
+///
+/// Un «no se» de tres letras no dice nada que se pueda hacer; se le pide una
+/// frase, y una mas corta que esto se trata como que no se rindio.
+pub const MINIMO_DEL_NO_SE: usize = 12;
+
+/// La gramatica con la que se le pide una escena: **o la escena, o un «no se»**.
+///
+/// Lo de fondo, y la razon de que esto haga falta: `format` **es la gramatica
+/// de decodificacion**, asi que un modelo al que solo se le permite escribir
+/// escenas **no puede decir que no sabe aunque quiera**. Lo que sale entonces
+/// no es una negativa, es un rectangulo con la palabra escrita encima: lo unico
+/// que la gramatica le dejaba escribir. Abrirle esta puerta es lo unico que
+/// ataca la causa.
+///
+/// Las dos variantes se distinguen **en su primera clave** (`titulo` contra
+/// `no_se`), que es donde la gramatica fija cual de las dos se esta
+/// escribiendo; la escena va primera porque es lo normal.
+pub fn esquema_o_no_se(tope: usize) -> serde_json::Value {
+    serde_json::json!({
+        "anyOf": [
+            esquema_de(tope),
+            {
+                "type": "object",
+                "required": ["no_se"],
+                "additionalProperties": false,
+                "properties": {
+                    "no_se": { "type": "string" }
+                }
+            }
+        ]
+    })
+}
+
+/// Lee una rendicion, si lo que contesto es una y no una escena.
+///
+/// Se mira ANTES que la escena: lo que el modelo escribio es una cosa o la
+/// otra, y leer un «no se» como escena daria «no se pudo leer la escena», que
+/// es justo lo contrario de lo que se acaba de conseguir que diga.
+pub fn lee_no_se(bruto: &str) -> Option<Rendicion> {
+    let r: Rendicion = serde_json::from_str(bruto.trim()).ok()?;
+    // Una frase de verdad, no un «no se» pelado: lo que se enseña en pantalla
+    // tiene que decir QUE es lo que no sabe.
+    (r.no_se.trim().chars().count() >= MINIMO_DEL_NO_SE).then_some(r)
+}
+
 pub fn esquema_de(tope: usize) -> serde_json::Value {
     use serde_json::{json, Map, Value};
 
