@@ -1002,6 +1002,18 @@ impl Syscall<'_> {
                 };
 
                 match optname {
+                    // `sock_getsockopt`'s answers for options this kernel
+                    // keeps nowhere: the flags read 0, the low-water marks
+                    // 1, and no socket is bound to a device (an empty name,
+                    // `optlen` 0). They were `ENOPROTOOPT`, which Linux
+                    // never answers for any of them.
+                    SolOptname::DEBUG | SolOptname::DONTROUTE | SolOptname::OOBINLINE => {
+                        write_sockopt_out(out, optval, optlen, &0u32.to_ne_bytes())
+                    }
+                    SolOptname::RCVLOWAT | SolOptname::SNDLOWAT => {
+                        write_sockopt_out(out, optval, optlen, &1u32.to_ne_bytes())
+                    }
+                    SolOptname::BINDTODEVICE => write_sockopt_out(out, optval, optlen, &[]),
                     SolOptname::TYPE => {
                         // `SO_TYPE` is mandatory on every socket; without it
                         // glibc and many libraries treat the fd as broken.

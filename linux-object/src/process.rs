@@ -5396,12 +5396,11 @@ pub fn setpgid_verdict(f: &SetpgidFacts) -> LxResult<()> {
 /// The rules are [`setpgid_verdict`]'s; everything here only reads the facts
 /// it decides on off the live process table.
 pub fn set_process_pgid(caller: &Arc<Process>, pid: KoID, pgid: KoID) -> LxResult<()> {
-    let live = all_live_processes();
-    let proc = live
-        .iter()
-        .find(|p| p.id() == pid)
-        .cloned()
-        .ok_or(LxError::ESRCH)?;
+    // A zombie is still in the pid table, and in its group: `setpgid` finds
+    // it and moves it (`find_task_by_vpid`, `change_pid`), see `census.rs`.
+    let mut live = all_live_processes();
+    live.extend(unreaped_zombies());
+    let proc = find_task(pid).ok_or(LxError::ESRCH)?;
     let target_linux = proc.try_linux().ok_or(LxError::ESRCH)?;
     let caller_sid = effective_sid(caller);
     let target_sid = effective_sid(&proc);
@@ -5423,6 +5422,9 @@ pub fn set_process_pgid(caller: &Arc<Process>, pid: KoID, pgid: KoID) -> LxResul
     };
     setpgid_verdict(&facts)?;
     target_linux.set_pgid_raw(pgid);
+    if let Some(parent) = caller.try_linux() {
+        parent.refile_zombie_pgid(pid, pgid);
+    }
     Ok(())
 }
 
