@@ -735,6 +735,23 @@ por el borde de abajo se lee como un fallo de dibujo. Y **un fichero que no est�
 no es una ventana rota**: la caja enseña por qué, que es algo que se arregla
 creando el fichero.
 
+**Y una tecla puede guardar.** Un `boton` con acción `guarda` escribe lo que el
+campo `destino` tiene en el fichero `de`: un bloc de notas es un `campo` donde
+escribir y un botón que lo guarda, y una lista de la compra es eso más una
+`lista` enseñando el mismo fichero. Se escribe al lado y se renombra, como todo
+lo que Helios escribe: un fichero tuyo cortado por la mitad es peor que uno que
+no se escribió.
+
+**Crear un fichero nuevo va derecho; pisar uno que ya está pregunta primero**, y
+la pregunta sale **por el buzón de avisos, con sus dos botones**, mientras la
+ventana sigue dibujando: una espera ahí la dejaría congelada justo cuando está
+pidiendo permiso. La respuesta se recoge en el bucle, como el proceso de afinar.
+**El silencio no es un sí**: pasado el plazo, el fichero se queda como estaba y
+se dice. Y si no hay buzón donde preguntar, no se escribe —pisar un fichero sin
+avisar sería justo lo contrario de lo que se prometió. Escribir en el disco
+tampoco es cosa del estado, que es puro y se prueba sin tocar nada: escribe la
+ventana, que es quien puede preguntar.
+
 Leer el disco **no es cosa de `Estado::nueva`**: hacer un estado no toca
 ficheros. Lee la ventana, al abrirse y cuando se pulsa un `relee`, así que un
 test, un `--dump` y el pintor trabajan siempre sobre lo que ya se leyó.

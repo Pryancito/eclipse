@@ -336,7 +336,9 @@ impl Tipo {
     /// A `barra` or a `grafica` is a reading, not a button, and a `linea` is
     /// too thin to hit, so none of the three carries them.
     pub fn control(self) -> &'static [&'static str] {
-        const CONTROL: &[&str] = &["nombre", "accion", "destino", "valor"];
+        // «de» last of all: it is the file a «guarda» writes to, and it is the
+        // last thing decided about a key that saves.
+        const CONTROL: &[&str] = &["nombre", "accion", "destino", "valor", "de"];
         match self {
             // A «campo» already has its «nombre», and it is read, not pressed.
             Tipo::Barra | Tipo::Grafica | Tipo::Linea | Tipo::Campo | Tipo::Reloj | Tipo::Lista => {
@@ -413,10 +415,16 @@ pub enum Accion {
     /// what a folder held an hour ago is a window that lies. Rereading on a
     /// timer would be a window polling the disk for ever; a key says when.
     Relee,
+    /// Write what the field `destino` holds into the file `de`.
+    ///
+    /// **Sobrescribir pregunta primero** (ver `crate::archivos`): crear un
+    /// fichero nuevo no se lleva nada por delante, y pisar uno que ya esta si.
+    /// Quien pregunta es la ventana, no esto.
+    Guarda,
 }
 
 impl Accion {
-    pub const ALL: [Accion; 8] = [
+    pub const ALL: [Accion; 9] = [
         Accion::Escribe,
         Accion::Borra,
         Accion::Retrocede,
@@ -425,6 +433,7 @@ impl Accion {
         Accion::Alterna,
         Accion::Cuenta,
         Accion::Relee,
+        Accion::Guarda,
     ];
 
     pub fn nombre(self) -> &'static str {
@@ -437,6 +446,7 @@ impl Accion {
             Accion::Alterna => "alterna",
             Accion::Cuenta => "cuenta",
             Accion::Relee => "relee",
+            Accion::Guarda => "guarda",
         }
     }
 
@@ -462,6 +472,10 @@ impl Accion {
                 "starts the «reloj» called «destino», or stops it if it is already running"
             }
             Accion::Relee => "reads the «lista» called «destino» again, in case the file changed",
+            Accion::Guarda => {
+                "writes what the field «destino» holds into the file «de» (overwriting one \
+                 that is already there asks first)"
+            }
         }
     }
 }
@@ -1220,6 +1234,9 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
         }
         if a == Accion::Escribe && el.valor.is_empty() {
             return Err("«escribe» with no «valor» would add nothing".into());
+        }
+        if a == Accion::Guarda {
+            crate::archivos::resuelve(&el.de)?;
         }
         if a == Accion::Alterna && el.valor.is_empty() {
             return Err("«alterna» with no «valor» would turn nothing on".into());

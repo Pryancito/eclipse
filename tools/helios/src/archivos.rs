@@ -129,3 +129,35 @@ pub fn lineas(de: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 #[path = "archivos_tests.rs"]
 mod tests;
+
+/// Whether that file is already there.
+///
+/// Lo que decide si hace falta su permiso: crear uno nuevo no se lleva nada
+/// por delante, y sobrescribir si.
+pub fn existe(de: &str) -> bool {
+    resuelve(de).map(|p| p.exists()).unwrap_or(false)
+}
+
+/// Escribir `contenido` en `de`, creando la carpeta que haga falta.
+///
+/// **Al lado y renombrado**, como todo lo que Helios escribe: un fichero del
+/// usuario cortado por la mitad es peor que uno que no se escribio, y el
+/// renombrado es atomico. Acaba en salto de linea, porque es un fichero de
+/// texto y asi lo espera cualquier otra cosa que lo lea.
+pub fn guarda(de: &str, contenido: &str) -> Result<PathBuf, String> {
+    let ruta = resuelve(de)?;
+    if let Some(padre) = ruta.parent() {
+        std::fs::create_dir_all(padre).map_err(|e| format!("{}: {e}", padre.display()))?;
+    }
+    let mut texto = contenido.to_string();
+    if !texto.is_empty() && !texto.ends_with('\n') {
+        texto.push('\n');
+    }
+    let temporal = ruta.with_extension("helios-nuevo");
+    std::fs::write(&temporal, texto).map_err(|e| format!("{}: {e}", temporal.display()))?;
+    if let Err(e) = std::fs::rename(&temporal, &ruta) {
+        let _ = std::fs::remove_file(&temporal);
+        return Err(format!("{}: {e}", ruta.display()));
+    }
+    Ok(ruta)
+}

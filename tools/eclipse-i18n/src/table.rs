@@ -1572,6 +1572,15 @@ strings! {
         es: "no se pudo guardar en el menu",
         en: "it could not be saved to the menu",
     },
+    // Pisar un fichero que ya esta: la pregunta y sus dos botones, y como queda.
+    helios_overwrite => {
+        es: "¿sobrescribo este fichero?",
+        en: "shall I overwrite this file?",
+    },
+    helios_overwrite_yes => { es: "sobrescribir", en: "overwrite" },
+    helios_overwrite_no => { es: "dejarlo", en: "leave it" },
+    helios_file_saved => { es: "guardado", en: "saved" },
+    helios_file_failed => { es: "no se pudo guardar", en: "it could not be saved" },
     helios_tune_hint => {
         es: "INTRO la rehace, ESC la deja como esta",
         en: "ENTER redoes it, ESC leaves it as it is",

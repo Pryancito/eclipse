@@ -762,11 +762,13 @@ fn el_esquema_solo_deja_escribir_las_acciones_que_hay() {
         .collect();
     let nuestras: Vec<&str> = Accion::ALL.iter().map(|a| a.nombre()).collect();
     assert_eq!(hay, nuestras);
-    // Last of all, after everything about how it looks.
+    // Last of all, after everything about how it looks. «de» comes after
+    // «valor» because it is the file a «guarda» writes to: the last thing
+    // decided about a key that saves.
     let claves = Tipo::Rect.campos();
     assert_eq!(
-        &claves[claves.len() - 4..],
-        &["nombre", "accion", "destino", "valor"]
+        &claves[claves.len() - 5..],
+        &["nombre", "accion", "destino", "valor", "de"]
     );
 }
 

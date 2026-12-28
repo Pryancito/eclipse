@@ -261,6 +261,65 @@ pub fn aviso_de_guardado(nombre: &str, bien: bool) -> lunarbar::hunter_notify::A
     }
 }
 
+/// La pregunta de pisar un fichero que ya esta, con sus dos botones.
+///
+/// **Con `reply`**, que es lo que hace que la barra escriba cual se pulso: sin
+/// eso la pregunta se enseña y la respuesta no vuelve, y lo que Helios estaria
+/// esperando no llegaria nunca.
+pub fn aviso_de_permiso(de: &str) -> lunarbar::hunter_notify::Alert {
+    let lang = Lang::current();
+    lunarbar::hunter_notify::Alert {
+        severity: lunarbar::hunter_notify::Severity::Warn,
+        app: "Helios".into(),
+        title: lang.s(Key::helios_overwrite).to_string(),
+        body: de.to_string(),
+        reply: true,
+        timeout: Some(PERMISO_SEGUNDOS),
+        actions: vec![
+            lunarbar::hunter_notify::Action {
+                id: "si".into(),
+                label: lang.s(Key::helios_overwrite_yes).to_string(),
+                run: None,
+            },
+            lunarbar::hunter_notify::Action {
+                id: "no".into(),
+                label: lang.s(Key::helios_overwrite_no).to_string(),
+                run: None,
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+/// Lo que se dice al guardar un fichero, o al no poder.
+pub fn aviso_de_archivo(de: &str, bien: bool) -> lunarbar::hunter_notify::Alert {
+    let lang = Lang::current();
+    lunarbar::hunter_notify::Alert {
+        severity: if bien {
+            lunarbar::hunter_notify::Severity::Info
+        } else {
+            lunarbar::hunter_notify::Severity::Warn
+        },
+        app: "Helios".into(),
+        title: lang
+            .s(if bien {
+                Key::helios_file_saved
+            } else {
+                Key::helios_file_failed
+            })
+            .to_string(),
+        body: de.to_string(),
+        ..Default::default()
+    }
+}
+
+fn avisa_de_archivo(de: &str, bien: bool) {
+    let _ = lunarbar::hunter_notify::post(
+        std::path::Path::new(lunarbar::hunter_notify::SPOOL),
+        &aviso_de_archivo(de, bien),
+    );
+}
+
 fn avisa(nombre: &str, bien: bool) {
     let _ = lunarbar::hunter_notify::post(
         std::path::Path::new(lunarbar::hunter_notify::SPOOL),
@@ -395,6 +454,9 @@ pub const KEY_V_WL: u32 = 47;
 /// **Super+S guarda la ventana como programa del menu**, que es lo segundo que
 /// pidio Moebius el 28-dic.
 pub const KEY_S_WL: u32 = 31;
+
+/// Segundos que la pregunta de pisar un fichero se queda en pantalla.
+pub const PERMISO_SEGUNDOS: u32 = 30;
 
 /// Los pasos dados mas lo que se acaba de escribir, como UNA palabra.
 ///
@@ -1518,6 +1580,11 @@ struct Ventana {
     imagenes: Vec<String>,
     /// Si el Super esta pulsado: sin el, un «+» es un «+» para la escena.
     logo: bool,
+    /// Un «guarda» esperando TU permiso para pisar un fichero que ya esta: el
+    /// aviso que se puso, que escribir y desde cuando se espera. **La ventana
+    /// sigue viva mientras tanto**, que para eso se pregunta por el buzon y no
+    /// con una espera.
+    permiso: Option<(String, String, String, Instant)>,
     /// El `helios` que esta componiendo la escena siguiente, y el fichero
     /// donde la va a dejar. **Es un proceso aparte a proposito**: asi la
     /// ventana sigue viva y dibujando mientras el modelo trabaja, y lo que el
@@ -1607,6 +1674,11 @@ impl Ventana {
         if self.estado.pulsa(&el) {
             self.repinta = true;
             self.recuerda();
+        }
+        // Escribir en el disco lo hace la VENTANA, no el estado: es la que
+        // puede pedir permiso para pisar un fichero y seguir dibujando.
+        if el.accion() == Some(helios::escena::Accion::Guarda) {
+            self.guarda_en_archivo(&el);
         }
     }
 
@@ -1761,6 +1833,93 @@ impl Ventana {
         if self.estado.pulsa(&el) {
             self.repinta = true;
             self.recuerda();
+        }
+        // Escribir en el disco lo hace la VENTANA, no el estado: es la que
+        // puede pedir permiso para pisar un fichero y seguir dibujando.
+        if el.accion() == Some(helios::escena::Accion::Guarda) {
+            self.guarda_en_archivo(&el);
+        }
+    }
+
+    /// **Guardar lo que un campo tiene en un fichero.**
+    ///
+    /// Lo pidio Moebius el 28-dic, y el 28-dic a las 02:16 quito el limite de
+    /// carpeta: «puede tocar lo que quiera del sistema operativo». Lo que
+    /// queda en pie es que **pisar un fichero que ya esta le pregunta
+    /// primero**; crear uno nuevo no se lleva nada por delante y va derecho.
+    fn guarda_en_archivo(&mut self, el: &helios::escena::Elemento) {
+        let Some(contenido) = self.estado.valor(&el.destino).map(str::to_string) else {
+            return;
+        };
+        let de = el.de.trim().to_string();
+        if de.is_empty() {
+            return;
+        }
+        if !helios::archivos::existe(&de) {
+            self.escribe_ya(&de, &contenido);
+            return;
+        }
+        // Ya hay uno con ese nombre: la pregunta va al buzon de avisos, con
+        // sus dos botones, y la ventana sigue dibujando mientras tanto. Si
+        // nadie contesta, no se escribe: el silencio no es un si.
+        if self.permiso.is_some() {
+            return;
+        }
+        let aviso = aviso_de_permiso(&de);
+        match lunarbar::hunter_notify::post(
+            std::path::Path::new(lunarbar::hunter_notify::SPOOL),
+            &aviso,
+        ) {
+            Ok(id) => self.permiso = Some((id, de, contenido, Instant::now())),
+            // Sin buzon no hay forma de preguntar, y lo que no se puede
+            // preguntar no se hace: pisar un fichero suyo sin decirselo seria
+            // justo lo contrario de lo que se le prometio.
+            Err(e) => eprintln!("helios: nobody could be asked about {de}: {e}"),
+        }
+    }
+
+    fn escribe_ya(&mut self, de: &str, contenido: &str) {
+        match helios::archivos::guarda(de, contenido) {
+            Ok(p) => {
+                eprintln!("helios: saved {}", p.display());
+                avisa_de_archivo(de, true);
+                // Una lista que enseña ese mismo fichero tiene que verlo.
+                if self.estado.lee_los_archivos() {
+                    self.repinta = true;
+                }
+            }
+            Err(e) => {
+                eprintln!("helios: it could not be saved: {e}");
+                avisa_de_archivo(de, false);
+            }
+        }
+    }
+
+    /// Mirar si ya contestaste a la pregunta de pisar un fichero.
+    ///
+    /// Se mira en el bucle, como el proceso de afinar: una espera aqui dejaria
+    /// la ventana congelada justo mientras pide permiso, y una ventana
+    /// congelada parece Helios colgado.
+    fn recoge_el_permiso(&mut self) {
+        let Some((id, de, contenido, desde)) = self.permiso.clone() else {
+            return;
+        };
+        let dir = std::path::Path::new(lunarbar::hunter_notify::SPOOL);
+        if let Some(r) = lunarbar::hunter_notify::take_answer(dir, &id) {
+            self.permiso = None;
+            if r == "si" {
+                self.escribe_ya(&de, &contenido);
+            } else {
+                eprintln!("helios: {de} was left as it was");
+            }
+            return;
+        }
+        // **El silencio NO es un si**: pasado el plazo, el fichero se queda
+        // como estaba y se dice, en vez de quedarse esperando para siempre a
+        // una barra que a lo mejor no esta.
+        if desde.elapsed() >= Duration::from_secs(u64::from(PERMISO_SEGUNDOS) + 5) {
+            self.permiso = None;
+            eprintln!("helios: nobody answered, so {de} was left as it was");
         }
     }
 
@@ -1952,6 +2111,7 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) 
         json,
         imagenes,
         logo: false,
+        permiso: None,
         hijo: None,
         pantalla: None,
         seat: None,
@@ -2075,6 +2235,7 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) 
             break;
         }
         st.recoge_lo_afinado();
+        st.recoge_el_permiso();
         // The clocks move on whatever the frame is for, so that the time a
         // stopwatch counts is the time that passed and not the frames drawn.
         if st.estado.avanza(abierta.elapsed().as_secs_f32()) {

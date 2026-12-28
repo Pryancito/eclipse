@@ -109,3 +109,27 @@ fn un_fichero_enorme_o_binario_no_se_lleva_la_ventana() {
     assert_eq!(v.len(), MAX_LINEAS);
     assert!(v.iter().all(|l| l.chars().count() <= MAX_ANCHO));
 }
+
+#[test]
+fn guardar_escribe_de_una_pieza_y_dice_si_el_fichero_ya_estaba() {
+    let d = Dir::nueva("guarda");
+    // Uno nuevo se escribe sin mas: no se lleva nada por delante.
+    assert!(!existe("notas.txt"));
+    let p = guarda("notas.txt", "pan\nleche").unwrap();
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "pan\nleche\n");
+    // Acaba en salto de linea, que es lo que espera cualquier otra cosa que
+    // lea un fichero de texto.
+    assert!(existe("notas.txt"));
+    // Y no queda ningun temporal por medio: se escribe al lado y se renombra,
+    // porque un fichero suyo cortado por la mitad es peor que no escribirlo.
+    let sobras: Vec<_> = std::fs::read_dir(&d.0)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("helios-nuevo"))
+        .collect();
+    assert!(sobras.is_empty(), "{sobras:?}");
+
+    // En una carpeta que todavia no esta, la carpeta se hace.
+    guarda("listas/compra.txt", "x").unwrap();
+    assert!(existe("listas/compra.txt"));
+}

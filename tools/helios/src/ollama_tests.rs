@@ -657,11 +657,18 @@ fn la_ventana_se_le_dice_y_el_tope_cabe_dentro() {
         .expect("no se pidio una escena");
     let cuerpo: serde_json::Value =
         serde_json::from_str(gen.split("\n--\n").nth(1).unwrap()).unwrap();
-    assert_eq!(cuerpo["options"]["num_ctx"], CTX, "no se dijo la ventana");
+    // **La ventana es CTX o mas**, nunca menos y nunca mas de MAX_CTX: crece
+    // con lo que ocupa el prompt, y la instruccion sola ya pasa de mil fichas,
+    // asi que cada forma y cada accion nueva la empuja un poco.
+    let ctx = cuerpo["options"]["num_ctx"].as_u64().unwrap() as u32;
+    assert!(
+        (CTX..=MAX_CTX).contains(&ctx),
+        "la ventana es {ctx}, fuera de {CTX}..={MAX_CTX}"
+    );
     let predict = cuerpo["options"]["num_predict"].as_u64().unwrap() as u32;
     assert!(
-        predict + PARA_LA_INSTRUCCION <= CTX,
-        "{predict} fichas no caben en {CTX} con la instruccion delante"
+        predict + PARA_LA_INSTRUCCION <= ctx,
+        "{predict} fichas no caben en {ctx} con la instruccion delante"
     );
     // Y a un modelo que NO sabe razonar no se le manda «think»: eso es un 400,
     // o sea ninguna escena.

@@ -294,6 +294,9 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          and then it is Helios' own folder -- and it is read by Helios, line by line, when \
          the window opens. You do not see what is inside and you do not need to: say where \
          to look. A «relee» key reads it again, for a file that changes.\n\
+         - **And a key can SAVE**: a «guarda» writes what the field «destino» holds into \
+         the file «de». So a notepad is one «campo» to type in and one «boton» that saves \
+         it, and a shopping list is that plus a «lista» showing the same file.\n\
          - A field's name is also a hole: «{pantalla}» anywhere in a text is what the \
          field called «pantalla» holds right now. Leave «nombre», «accion», «destino» and \
          «valor» out of a scene that is only to be looked at.\n\

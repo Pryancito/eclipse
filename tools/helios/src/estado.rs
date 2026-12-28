@@ -428,6 +428,11 @@ impl Estado {
             // Ya atendido arriba, antes de buscar el campo: su destino es una
             // lista.
             Accion::Relee => false,
+            // **Escribir en el disco no es cosa del estado**, que es puro y se
+            // prueba sin tocar nada: es la ventana la que escribe, porque es
+            // la que puede pedir permiso para pisar un fichero y esperar la
+            // respuesta sin dejar de dibujar. Aqui no cambia nada.
+            Accion::Guarda => false,
             Accion::Calcula => {
                 // The one sum a scene can ask for, worked out by lunarrun's
                 // own evaluator. A field that is not an expression is left

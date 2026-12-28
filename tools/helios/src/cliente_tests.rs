@@ -518,3 +518,26 @@ fn guardar_la_ventana_se_dice_en_la_barra() {
     assert_eq!(mal.severity, lunarbar::hunter_notify::Severity::Warn);
     assert_ne!(mal.title, bien.title);
 }
+
+/// **Pisar un fichero que ya esta se pregunta**, y la pregunta lleva sus dos
+/// botones: el silencio no es un si.
+#[test]
+fn sobrescribir_un_fichero_se_pregunta_con_dos_botones() {
+    let bien = aviso_de_archivo("notas.txt", true);
+    assert!(bien.body.contains("notas.txt"));
+    assert_eq!(bien.severity, lunarbar::hunter_notify::Severity::Info);
+    // Que algo no se pueda guardar tiene que verse: si no, la persona se queda
+    // creyendo que su lista esta en el disco.
+    let mal = aviso_de_archivo("notas.txt", false);
+    assert_eq!(mal.severity, lunarbar::hunter_notify::Severity::Warn);
+    assert_ne!(mal.title, bien.title);
+    // Y la pregunta: dos botones, y **`reply`**, que es lo que hace que la
+    // barra escriba cual se pulso. Sin eso la pregunta se enseña, la respuesta
+    // no vuelve, y Helios estaria esperando algo que no llega nunca.
+    let p = aviso_de_permiso("notas.txt");
+    assert!(p.reply, "sin «reply» la respuesta no vuelve");
+    let ids: Vec<&str> = p.actions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(ids, vec!["si", "no"]);
+    assert!(p.actions.iter().all(|a| !a.label.is_empty()));
+    assert_eq!(p.timeout, Some(PERMISO_SEGUNDOS));
+}
