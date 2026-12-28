@@ -807,6 +807,39 @@ lo que se quería mover se movía, y de paso se movían otras diez cosas.
   rodea, así que no entra en la escena que se guarda, ni en la que se le manda
   al modelo, ni en la que se mira al pulsar.
 
+### Widgets: una escena anclada al escritorio
+
+Lo sexto de la lista. Un widget es **la misma escena de siempre** —el mismo
+JSON, el mismo pintor, el mismo estado— puesta en una capa del escritorio en
+vez de en una ventana. Cualquier cosa que Helios sepa componer se puede anclar,
+y un reloj anclado sigue contando igual.
+
+- **`Super`+`A` ancla** la ventana de ahora y la cierra: lo que se quería era
+  tenerla en el escritorio, no tenerla dos veces. Va por la cadena de palabras,
+  como guardarla en el menú, así que el widget lee la escena de la caché y **no
+  vuelve a usar la IA**.
+- `helios --palabra «…» --widget abajo-derecha` hace lo mismo desde la línea de
+  órdenes. Los rincones son nueve: las cuatro esquinas, los cuatro lados y el
+  centro, con 16 px de margen en el lado al que se pega.
+- **Capa `bottom`, no `overlay`**: un widget vive en el escritorio, por encima
+  del fondo y **por debajo de las ventanas**. Y con zona exclusiva 0, que es «no
+  reservo sitio para mí pero respeto el de los demás»: se coloca dentro de lo
+  que dejan las barras, no debajo de ellas.
+- **Los clics lo atraviesan salvo donde la escena puso un control.** Un widget
+  ocupa un rincón para siempre, así que si parase los clics ese trozo de
+  pantalla quedaría muerto; pero un medidor con un botón tiene que poder
+  pulsarse. La región de entrada son las cajas de los elementos con acción, y
+  nada más: un reloj pelado no tiene ninguna.
+- **No tiene teclado**: lo que se escribe es para la ventana con el foco, no
+  para el reloj del rincón. Por eso tampoco hay donde poner un «ciérrame», y
+  cada widget apunta su pid en `$XDG_RUNTIME_DIR/helios-widgets`:
+  `helios --widgets` los lista y **`helios --quitar-widgets` los quita** (con
+  `SIGTERM`, que les deja borrar su marca al salir).
+
+Probado aquí contra un compositor de verdad, sin pantalla: la capa sale en
+(16, 16) anclada arriba a la izquierda y en (584, 504) abajo a la derecha, de
+200x80 en una pantalla de 800x600, y pintada.
+
 ### Cuándo puede decir que no sabe
 
 **La puerta del «no sé» está cerrada en la primera pasada.** Con ella abierta

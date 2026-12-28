@@ -89,3 +89,5 @@ pub mod revision;
 /// The device, the surface and the pipelines. Only with the `gpu` feature.
 #[cfg(feature = "gpu")]
 pub mod tarjeta;
+/// Una escena anclada al escritorio en vez de abierta como ventana.
+pub mod widget;
