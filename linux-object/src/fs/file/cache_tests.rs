@@ -261,3 +261,23 @@ fn a_truncate_forgets_the_executable_image_cached_from_the_old_bytes() {
         "and a truncate of the file throws it away"
     );
 }
+
+/// A file made longer by a write or a resize has a cache as long: what
+/// `mremap` grows a `MAP_SHARED` mapping over is the file's, not an
+/// anonymous tail whose stores never reach it (LTP `mremap01`: the last
+/// byte of the grown part read back as 0 after `msync`).
+#[test]
+fn a_file_made_longer_has_a_cache_as_long() {
+    let (_fs, inode) = a_file(PAGE_SIZE);
+    let vmo = inode_cache_vmo(&inode, "/f", PAGE_SIZE, 0, PAGE_SIZE, true).unwrap();
+    assert_eq!(vmo.len(), PAGE_SIZE);
+    inode.write_at(2 * PAGE_SIZE - 1, &[0xff]).unwrap();
+    cache_overlay_write(&inode, 2 * PAGE_SIZE - 1, &[0xff]);
+    assert!(vmo.len() >= 2 * PAGE_SIZE, "a write past the end");
+    let mut last = [0u8; 1];
+    vmo.read(2 * PAGE_SIZE - 1, &mut last).unwrap();
+    assert_eq!(last, [0xff], "and the cache holds the file's byte there");
+    writeback::resize_cached(&inode, 5 * PAGE_SIZE - 10).unwrap();
+    assert!(vmo.len() >= 5 * PAGE_SIZE, "a resize up");
+    cache_forget(&inode);
+}
