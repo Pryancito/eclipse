@@ -12,6 +12,7 @@ fn every_request_and_answer_survives_the_round_trip() {
             foco_app: "a".into(),
             de_nuevo: true,
             sobre: r#"{"titulo":"lo de antes"}"#.into(),
+            retoca: Some(3),
             imagenes: vec!["/tmp/una.png".into()],
         },
     ];
@@ -62,6 +63,7 @@ fn a_request_with_only_a_word_in_it_is_a_valid_request() {
             foco_app,
             de_nuevo,
             sobre,
+            retoca: _,
             imagenes,
         } => {
             assert_eq!(palabra, "x");

@@ -72,6 +72,17 @@ pub enum Peticion {
         /// ultimo es leerla, no volver a componer.
         #[serde(default)]
         sobre: String,
+        /// **Cual de los elementos de `sobre` hay que cambiar, y solo ese.**
+        ///
+        /// Lo pidio Moebius el 28-dic: arreglar señalando, «pinchas un boton y
+        /// dices "este, mas grande"». Es su sitio en `elementos`, contando
+        /// desde 0, tal como lo ve el cliente, que es quien sabe donde se
+        /// pincho. Con esto puesto, **la gramatica que el servidor le da al
+        /// modelo es la de UN elemento**, asi que los demas no pueden moverse;
+        /// la escena entera la junta Helios y es la que vuelve, como siempre.
+        /// Sin `sobre` no significa nada y se pasa por alto.
+        #[serde(default)]
+        retoca: Option<u32>,
         /// **Imagenes que el modelo tiene que MIRAR**, por su ruta en disco.
         ///
         /// Lo pidio Moebius el 27-dic: «que se puedan enviar imagenes a

@@ -508,6 +508,30 @@ pub fn pulsado<'a>(es: &'a Escena, est: &Estado, x: f32, y: f32) -> Option<&'a E
     })
 }
 
+/// **El elemento que se SEÑALO al pinchar en `(x, y)`**, por su sitio en la
+/// lista.
+///
+/// Lo pidio Moebius el 28-dic: arreglar señalando, «pinchas un boton y dices
+/// "este, mas grande"».
+///
+/// Dos diferencias con [`pulsado`], y las dos a proposito:
+///
+/// - **Vale cualquier elemento, tenga accion o no.** Señalar un rotulo o una
+///   raya para cambiarlo es justo lo que se quiere poder hacer; lo que no se
+///   puede es pulsarlos.
+/// - **Lo que devuelve es el INDICE**, no el elemento: es lo que viaja al
+///   servidor y lo que dice cual cambiar, y dos elementos iguales en sitios
+///   distintos son dos.
+///
+/// De arriba abajo, como `pulsado`, que es el orden en que se ven apilados.
+pub fn senalado(es: &Escena, est: &Estado, x: f32, y: f32) -> Option<usize> {
+    es.elementos.iter().enumerate().rev().find_map(|(i, el)| {
+        caja(el, est)
+            .is_some_and(|(cx, cy, w, h)| x >= cx && y >= cy && x <= cx + w && y <= cy + h)
+            .then_some(i)
+    })
+}
+
 /// The character an evdev code stands for in a scene that can be pressed.
 ///
 /// `lunarbar::keys::key_char` has the letters, the digits and the space, which

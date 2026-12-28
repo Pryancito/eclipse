@@ -782,6 +782,56 @@ pantalla no enseñaba nada hasta la última: sólo un porcentaje subiendo. Ahora
 - Afinar con `Super`+`+` no crece: ahí la escena va a la ventana que pidió el
   cambio, y de todas formas afinar no vuelve a planear por zonas.
 
+### Arreglar señalando
+
+Lo quinto de la lista. Antes, cambiar una tecla de sitio se pedía con palabras
+—«el botón del siete más grande»— y el modelo **recomponía la escena entera**:
+lo que se quería mover se movía, y de paso se movían otras diez cosas.
+
+- **`Ctrl` + clic señala** el elemento que haya debajo, y se le dibuja un marco
+  alrededor. Señalar donde no hay nada quita la señal. Es el `Ctrl` y no el
+  `Super` porque dentro de Helios como compositor **el `Super` con el ratón es
+  suyo** (mueve y estira ventanas), así que un `Super`+clic no llegaría nunca a
+  la ventana. Con `Ctrl` pulsado el clic **no pulsa**: pulsar y señalar a la vez
+  es accionar una tecla que sólo se quería enseñar.
+- Con algo señalado, `Super`+`+` cambia **sólo ese elemento**. Y lo que lo
+  impide de verdad no es pedírselo: **la gramática que se le da es la de UN
+  elemento**, no la de una escena, así que los demás no pueden moverse aunque
+  quiera. La escena la junta Helios, como ya hace con las zonas de un plano.
+- Se le enseña la escena entera igual, porque «más grande» lo es respecto de
+  las de al lado, y se le dice cuál es por su número **y copiado aparte**: un
+  número suelto dentro de un JSON de cien elementos es fácil de contar mal.
+- De paso es lo más barato que hay: un elemento son unas 45 fichas, contra las
+  dos mil de una escena entera.
+- El marco **se añade sólo al pintar**, detrás de todo y por fuera de lo que
+  rodea, así que no entra en la escena que se guarda, ni en la que se le manda
+  al modelo, ni en la que se mira al pulsar.
+
+### Cuándo puede decir que no sabe
+
+**La puerta del «no sé» está cerrada en la primera pasada.** Con ella abierta
+de entrada, «calculadora» a secas acababa en «no sé cómo diseñar una calculadora
+sin más detalles»: rendirse son cuatro palabras y componer son cien elementos,
+así que un modelo al que se le ofrece la salida barata la toma. Y quien la
+ofrece es **la gramática**, no la instrucción: con la alternativa del «no sé» en
+el `format`, la puerta está abierta por mucho que el texto pida que no se use.
+
+Se abre después, y sólo cuando hay algo que preguntar: si lo que compuso
+**parece relleno** (un dibujo hecho con las letras de la palabra, o con la
+ventana que había delante), se le pregunta otra vez con la puerta abierta y la
+escena sospechosa delante. Entonces dice que no sabe y por qué, con sus propias
+palabras. Cuesta una generación y **sólo se paga en el caso malo**.
+
+### Las imágenes van por `/api/chat`
+
+Una petición con imágenes **no se manda por `/api/generate`**, que es por donde
+va todo lo demás: ahí la imagen no llega al modelo, y lo que contesta es «no
+puedo ver la imagen adjunta» aunque el modelo vea de sobra. Por `/api/chat`, que
+es por donde habla `ollama run`, llega. Así que cuando hay imágenes el prompt
+pasa a ser el mensaje de un usuario y las imágenes van **dentro de ese
+mensaje**. Lo demás del cuerpo (`format`, `options`, `think`, `stream`) es igual
+en las dos rutas, y sin imágenes no se toca nada.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro
