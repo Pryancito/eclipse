@@ -32,6 +32,11 @@ fn every_request_and_answer_survives_the_round_trip() {
             en_cache: 9,
         },
         Respuesta::Error { error: "e".into() },
+        Respuesta::NoSabe {
+            razon: "no se que es eso".into(),
+            porque: "no_entiendo_la_palabra".into(),
+            necesito: "una frase diciendo que es".into(),
+        },
         Respuesta::Avance {
             fichas: 300,
             de: 1200,
@@ -134,4 +139,19 @@ fn solo_la_respuesta_es_final_y_el_avance_no() {
         en_cache: 0,
     }
     .es_final());
+}
+
+/// **Un «no se» es final y no es un fallo.** El cajetin lee lineas hasta que
+/// llega una final; si esta no lo fuera, se quedaria esperando para siempre a
+/// una escena que el modelo ya dijo que no sabe componer.
+#[test]
+fn un_no_se_es_una_respuesta_final_y_no_un_error() {
+    let r = Respuesta::NoSabe {
+        razon: "no se que es un condensador de fluzo".into(),
+        porque: "no_entiendo_la_palabra".into(),
+        necesito: "una frase diciendo que es".into(),
+    };
+    assert!(r.es_final());
+    // Y no es `Error`: lo que hay que enseñar no es «algo salio mal».
+    assert!(!matches!(r, Respuesta::Error { .. }));
 }

@@ -219,6 +219,20 @@ pub fn esquema(tope: usize) -> serde_json::Value {
     })
 }
 
+/// El esquema del plano **o un «no se»**.
+///
+/// Aqui es donde mas barato sale: el plano es la primera pasada y son unos
+/// cientos de fichas, asi que un modelo que no sabe que es lo que le piden lo
+/// dice ANTES de que se gasten ocho generaciones en dibujarlo.
+pub fn esquema_o_no_se(tope: usize) -> serde_json::Value {
+    serde_json::json!({
+        "anyOf": [
+            esquema(tope),
+            crate::escena::no_se_schema()
+        ]
+    })
+}
+
 #[cfg(test)]
 #[path = "plano_tests.rs"]
 mod tests;

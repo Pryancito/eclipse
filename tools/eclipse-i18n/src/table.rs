@@ -1534,6 +1534,30 @@ strings! {
         es: "no hay ninguna imagen copiada",
         en: "no picture has been copied",
     },
+    helios_dont_know => {
+        es: "la IA no sabe componer esto",
+        en: "the model does not know how to compose this",
+    },
+    helios_dont_know_word => {
+        es: "no entiende la palabra; explicasela o pegale una imagen",
+        en: "it does not understand the word; explain it or paste a picture",
+    },
+    helios_dont_know_big => {
+        es: "es demasiado para una vez",
+        en: "it is too much for one answer",
+    },
+    helios_dont_know_piece => {
+        es: "pide algo que una ventana dibujada no puede hacer",
+        en: "it asks for something a drawn window cannot do",
+    },
+    helios_dont_know_model => {
+        es: "el modelo no da mas de si; haria falta uno mas capaz",
+        en: "the model cannot do it; a more capable one would be needed",
+    },
+    helios_dont_know_needs => {
+        es: "le haria falta",
+        en: "it would need",
+    },
     helios_tune_hint => {
         es: "INTRO la rehace, ESC la deja como esta",
         en: "ENTER redoes it, ESC leaves it as it is",

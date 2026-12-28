@@ -179,6 +179,42 @@ fn pedir(pet: &Peticion, avance: &mut dyn FnMut(u8, u32, u32)) -> Result<Respues
     }
 }
 
+/// Un «no se», dicho en el idioma de la sesion.
+///
+/// **Lleva el porque delante**, que es lo que pidio Moebius el 28-dic: cada uno
+/// de los cuatro motivos se arregla de otra manera, asi que saber cual es, es
+/// saber que hacer. La frase del modelo va detras, y lo que necesita al final,
+/// que es lo mas concreto de las tres.
+pub fn dicho_del_no_se(razon: &str, porque: &str, necesito: &str) -> String {
+    let lang = Lang::current();
+    let cual = match porque {
+        "demasiado_grande" => Some(Key::helios_dont_know_big),
+        "falta_una_pieza_en_helios" => Some(Key::helios_dont_know_piece),
+        "no_doy_mas" => Some(Key::helios_dont_know_model),
+        "no_entiendo_la_palabra" => Some(Key::helios_dont_know_word),
+        // Un motivo que este Helios no conoce no se inventa: se calla y deja
+        // hablar al modelo, que para eso manda su frase.
+        _ => None,
+    };
+    let mut t = lang.s(Key::helios_dont_know).to_string();
+    if let Some(k) = cual {
+        t.push_str(" · ");
+        t.push_str(lang.s(k));
+    }
+    if !razon.trim().is_empty() {
+        t.push_str(": ");
+        t.push_str(razon.trim());
+    }
+    if !necesito.trim().is_empty() {
+        t.push_str(&format!(
+            " · {}: {}",
+            lang.s(Key::helios_dont_know_needs),
+            necesito.trim()
+        ));
+    }
+    t
+}
+
 /// The scene for a word, from the server.
 fn escena_de_palabra(
     palabra: &str,
@@ -200,6 +236,14 @@ fn escena_de_palabra(
     match pedir(&pet, avance)? {
         Respuesta::Escena { escena, .. } => Ok(escena),
         Respuesta::Error { error } => Err(error),
+        // **No ha fallado nada: el modelo ha dicho que no sabe.** Se enseña en
+        // el idioma de la sesion, con lo que dijo detras, porque lo que hay que
+        // hacer con un «no se» es otra cosa que con un fallo.
+        Respuesta::NoSabe {
+            razon,
+            porque,
+            necesito,
+        } => Err(dicho_del_no_se(&razon, &porque, &necesito)),
         Respuesta::Estado { .. } => Err("the server answered a status to a scene request".into()),
         Respuesta::Avance { .. } => unreachable!("news is not an answer"),
     }

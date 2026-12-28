@@ -180,6 +180,7 @@ fn every_setting_can_be_moved_from_outside() {
 /// a person what to do about it.
 #[test]
 fn no_server_is_a_sentence_and_not_a_hang() {
+    let _puerta = de_una_en_una();
     let cfg = Config {
         servidor: "127.0.0.1:1".into(),
         modelo: "m".into(),
@@ -377,6 +378,22 @@ fn ollama_de_mentira(trozos: Vec<String>) -> (String, std::thread::JoinHandle<()
     (dir, h)
 }
 
+/// **Una composicion cada vez, en los tests.**
+///
+/// `estimacion` y `recordar_fichas` comparten **un fichero**, bajo
+/// `HELIOS_CACHE`, y hay un test que apunta esa variable a un sitio suyo con
+/// `set_var`. Dos tests componiendo a la vez se pisan el porcentaje y la
+/// variable de entorno, y lo que sale es un fallo que no se repite. Quien
+/// llame a `generar` o a `planear` coge esto primero.
+///
+/// **Un panico dentro no tiene que envenenar la puerta**: lo que falla es un
+/// aserto del test, no la puerta, y con ella envenenada fallarian todos los
+/// demas y el fallo de verdad quedaria enterrado.
+fn de_una_en_una() -> std::sync::MutexGuard<'static, ()> {
+    static PUERTA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    PUERTA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// One streamed token, as ollama sends it.
 fn ficha(s: &str) -> String {
     format!("{}\n", serde_json::json!({ "response": s, "done": false }))
@@ -384,6 +401,7 @@ fn ficha(s: &str) -> String {
 
 #[test]
 fn una_escena_llega_troceada_y_el_porcentaje_sube() {
+    let _puerta = de_una_en_una();
     let escena = "{\"titulo\":\"x\",\"ancho\":100,\"alto\":100,\"fondo\":\"#000000\",\
                   \"elementos\":[{\"tipo\":\"disco\",\"x\":50,\"y\":50,\"diametro\":10}]}";
     // Split where a reader that waited for whole JSON would come apart: the
@@ -404,8 +422,25 @@ fn una_escena_llega_troceada_y_el_porcentaje_sube() {
     let (dir, h) = ollama_de_mentira(envio);
     let cache = std::env::temp_dir().join(format!("helios-fichas-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache);
-    // SAFETY: the gate runs these single-threaded.
+    // SAFETY: `de_una_en_una` deja una sola composicion a la vez, que es lo
+    // que hace seguro escribir esto. **Y se deja como estaba al salir**, o los
+    // tests de despues contarian las fichas en una carpeta temporal que este
+    // borra, y el porcentaje que midieran seria otro.
+    let antes = std::env::var("HELIOS_CACHE").ok();
     unsafe { std::env::set_var("HELIOS_CACHE", &cache) };
+    struct Devuelve(Option<String>);
+    impl Drop for Devuelve {
+        fn drop(&mut self) {
+            // SAFETY: la misma puerta, que este guarda sigue cogida.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("HELIOS_CACHE", v),
+                    None => std::env::remove_var("HELIOS_CACHE"),
+                }
+            }
+        }
+    }
+    let _devuelve = Devuelve(antes);
 
     let cfg = Config {
         servidor: dir,
@@ -456,6 +491,7 @@ fn una_escena_llega_troceada_y_el_porcentaje_sube() {
 
 #[test]
 fn un_error_de_ollama_en_la_corriente_sale_como_frase() {
+    let _puerta = de_una_en_una();
     let (dir, h) = ollama_de_mentira(vec![format!(
         "{}\n",
         serde_json::json!({ "error": "model \"m\" not found" })
@@ -598,6 +634,7 @@ fn ollama_que_apunta(
 /// corte, así que el tope de generación va DENTRO.
 #[test]
 fn la_ventana_se_le_dice_y_el_tope_cabe_dentro() {
+    let _puerta = de_una_en_una();
     let escena = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
     let (dir, h, visto) = ollama_que_apunta(
         "\"completion\"",
@@ -648,6 +685,7 @@ fn la_ventana_se_le_dice_y_el_tope_cabe_dentro() {
 /// pensando antes de escribir la escena, que es lo que le pasó a gemma4.
 #[test]
 fn a_un_modelo_que_razona_se_le_dice_que_no_razone() {
+    let _puerta = de_una_en_una();
     let escena = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
     let (dir, h, visto) = ollama_que_apunta(
         "\"completion\",\"thinking\"",
@@ -687,6 +725,7 @@ fn a_un_modelo_que_razona_se_le_dice_que_no_razone() {
 /// primera cuando pasa la segunda es mandar a Moebius por el camino que no es.
 #[test]
 fn quedarse_sin_ventana_se_dice_con_sus_numeros() {
+    let _puerta = de_una_en_una();
     let (dir, h, _) = ollama_que_apunta(
         "\"completion\"",
         1,
@@ -720,6 +759,7 @@ fn quedarse_sin_ventana_se_dice_con_sus_numeros() {
 /// Y un modelo que de verdad se calla sigue diciéndolo así.
 #[test]
 fn un_modelo_que_se_calla_sin_mas_lo_dice_como_antes() {
+    let _puerta = de_una_en_una();
     let (dir, h, _) = ollama_que_apunta(
         "\"completion\"",
         1,
@@ -879,6 +919,7 @@ fn lo_que_se_manda_al_afinar_lleva_la_escena_de_partida() {
 /// ventana deja sitio para mirarla.
 #[test]
 fn una_imagen_viaja_en_base64_y_la_ventana_le_deja_sitio() {
+    let _puerta = de_una_en_una();
     let escena = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
     let (dir, h, visto) = ollama_que_apunta(
         "\"completion\",\"vision\"",
@@ -957,7 +998,9 @@ fn una_imagen_viaja_en_base64_y_la_ventana_le_deja_sitio() {
     // Y el esquema que viaja lleva el tope de elementos que CABE, no el del
     // formato: es la gramatica, asi que es lo que impide que la escena se
     // corte a mitad.
-    let tope = cuerpo["format"]["properties"]["elementos"]["maxItems"]
+    // **La escena es la PRIMERA de las dos alternativas** de la gramatica (la
+    // otra es el «no se»), y el tope vive dentro de ella.
+    let tope = cuerpo["format"]["anyOf"][0]["properties"]["elementos"]["maxItems"]
         .as_u64()
         .expect("el esquema no acota los elementos");
     assert!(
@@ -977,6 +1020,7 @@ fn una_imagen_viaja_en_base64_y_la_ventana_le_deja_sitio() {
 /// una buena como para que nadie supiera que la imagen se perdio.
 #[test]
 fn a_un_modelo_que_no_ve_no_se_le_manda_la_imagen() {
+    let _puerta = de_una_en_una();
     let cfg = Config {
         servidor: "127.0.0.1:1".into(),
         modelo: "m-ciego".into(),
@@ -1033,6 +1077,7 @@ fn lo_que_sabe_hacer_el_modelo_se_pregunta_una_vez() {
 /// pueda hacer. Ahora lo que llego se rescata y se dibuja.
 #[test]
 fn una_respuesta_cortada_se_rescata_y_se_dice_que_lo_esta() {
+    let _puerta = de_una_en_una();
     let mitad = r##"{"titulo": "CALC", "fondo": "#282c34", "frente": "#3e4452", "elementos": [{"tipo": "boton", "x": 10, "y": 10, "ancho": 40, "alto": 40, "texto": "7", "accion": "escribe", "destino": "p", "valor": "7"}, {"tipo": "campo", "x": 10, "y": 60, "ancho": 100, "alto": 30, "nombre": "p", "texto": ""}, {"tipo": "boton", "x": 685, "y"##;
     let (dir, h, _) = ollama_que_apunta(
         "\"completion\"",
@@ -1075,6 +1120,7 @@ fn una_respuesta_cortada_se_rescata_y_se_dice_que_lo_esta() {
 /// **se quedo sin sitio**, no el error de serde: la cura es otra.
 #[test]
 fn sin_nada_que_rescatar_se_dice_que_falto_sitio_y_no_el_eof() {
+    let _puerta = de_una_en_una();
     let (dir, h, _) = ollama_que_apunta(
         "\"completion\"",
         1,
@@ -1153,6 +1199,7 @@ fn el_tope_de_elementos_sale_de_la_ventana() {
 /// escena, y no habría reparto ninguno.
 #[test]
 fn el_plano_se_pide_con_la_gramatica_del_plano() {
+    let _puerta = de_una_en_una();
     let plano = r##"{"titulo":"calculadora","fondo":"#101010","frente":"#e8e8e8",
       "zonas":[{"nombre":"pantalla","x":0,"y":0,"ancho":320,"alto":80,"que":"the display"},
                {"nombre":"teclas","x":0,"y":80,"ancho":320,"alto":400,"que":"the keys"}],
@@ -1180,13 +1227,20 @@ fn el_plano_se_pide_con_la_gramatica_del_plano() {
 
     let cuerpo: serde_json::Value =
         serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
-    // La gramática es la del plano: «zonas», no «elementos».
+    // La gramática es la del plano: «zonas», no «elementos». Va en la primera
+    // de las dos alternativas; la segunda es el «no se», que aquí es donde más
+    // barato sale, antes de gastar una generación por zona.
+    let plano_es = &cuerpo["format"]["anyOf"][0];
     assert!(
-        cuerpo["format"]["properties"]["zonas"].is_object(),
+        plano_es["properties"]["zonas"].is_object(),
         "no se le dio el esquema del plano: {}",
         cuerpo["format"]
     );
-    assert!(cuerpo["format"]["properties"]["elementos"].is_null());
+    assert!(plano_es["properties"]["elementos"].is_null());
+    assert_eq!(
+        cuerpo["format"]["anyOf"][1]["required"],
+        serde_json::json!(["no_se", "porque", "necesito"])
+    );
     // Y se le pide POCO: repartir son unos cientos de fichas, y lo caro viene
     // después. Pedirle 8192 aquí es pagar dos veces por lo mismo.
     let predict = cuerpo["options"]["num_predict"].as_u64().unwrap();
@@ -1201,6 +1255,7 @@ fn el_plano_se_pide_con_la_gramatica_del_plano() {
 /// en esa cuenta lo quitaría del dibujo.
 #[test]
 fn a_la_zona_se_le_dice_que_dibuje_desde_el_origen() {
+    let _puerta = de_una_en_una();
     let enc = Encargo {
         palabra: "the keys".into(),
         dentro: Some(Dentro {
@@ -1256,6 +1311,7 @@ fn a_la_zona_se_le_dice_que_dibuje_desde_el_origen() {
 /// pondria a añadir cosas en vez de a arreglar lo que se ve mal.
 #[test]
 fn al_revisar_se_le_mandan_el_dibujo_y_la_escena() {
+    let _puerta = de_una_en_una();
     let escena = r##"{"titulo":"t","fondo":"#101010","frente":"#e8e8e8","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":320,"alto":240}"##;
     let (dir, h, visto) = ollama_que_apunta(
         "\"completion\",\"vision\"",
@@ -1301,4 +1357,105 @@ fn al_revisar_se_le_mandan_el_dibujo_y_la_escena() {
     // so that it also is».
     assert!(p.contains("PNG of the window"), "{p}");
     assert!(!p.contains("CHANGE IT so that it also is"), "{p}");
+}
+
+/// **Un «no se» llega como un «no se», no como «no se pudo leer la escena».**
+/// Y no se reintenta: la cura de que el modelo no sepa que es algo no es
+/// volver a preguntarselo.
+#[test]
+fn cuando_el_modelo_dice_que_no_sabe_se_dice_tal_cual() {
+    let _puerta = de_una_en_una();
+    let no_se = r#"{"no_se": "I do not know what a flux capacitor looks like",
+                    "porque": "no_entiendo_la_palabra",
+                    "necesito": "one sentence saying what it is"}"#;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": no_se })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-que-no-sabe".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    let e = generar(&cfg, &Encargo::de("condensador de fluzo"), &mut |_| {})
+        .expect_err("una rendicion no es una escena");
+    let r = e.no_sabe.clone().expect("se tomo por un fallo");
+    // **Y dice POR QUE**, que es lo que pidio Moebius: con el motivo delante se
+    // sabe que hacer (explicarselo, partirlo, añadir una pieza o cambiar de
+    // modelo); sin el, un «no se» es una pared.
+    assert_eq!(r.porque, crate::escena::Porque::NoEntiendoLaPalabra);
+    assert_eq!(r.necesito, "one sentence saying what it is");
+    // Lo que se enseña es lo que dijo, sin el error de serde delante.
+    assert_eq!(e.queja, "I do not know what a flux capacitor looks like");
+    assert!(!e.queja.contains("expected"), "{}", e.queja);
+    let _ = h.join();
+
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
+    // La gramatica que se le dio tenia las dos puertas, o no habria podido
+    // contestar eso.
+    assert!(cuerpo["format"]["anyOf"].is_array(), "{}", cuerpo["format"]);
+    // Y se le dijo CUANDO rendirse, que es la mitad del trabajo: la rendicion
+    // es la salida mas barata que hay.
+    let p = cuerpo["prompt"].as_str().unwrap();
+    assert!(p.contains("ONLY when one of the four"), "{p}");
+    // Y los cuatro motivos se le explican, uno por uno: sin saber cual es
+    // cada uno, el que eligiera seria una moneda al aire.
+    for m in crate::escena::Porque::ALL {
+        assert!(p.contains(m.nombre()), "falta «{}»: {p}", m.nombre());
+    }
+}
+
+/// **Una ZONA no se puede rendir.** Lo que se reparte ya lo decidio el plano, y
+/// una parte que se raja dejaria un hueco en el diseño sin decir por que.
+#[test]
+fn una_zona_no_tiene_puerta_para_rendirse() {
+    let _puerta = de_una_en_una();
+    let escena = r##"{"titulo":"t","fondo":"#101010","frente":"#e8e8e8","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":320,"alto":400}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": escena })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-de-zona-sin-puerta".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    let enc = Encargo {
+        palabra: "the keys".into(),
+        dentro: Some(Dentro {
+            nombre: "teclas".into(),
+            ancho: 320.0,
+            alto: 400.0,
+            de_que_va: "calculadora".into(),
+            fondo: "#101010".into(),
+            frente: "#e8e8e8".into(),
+        }),
+        ..Default::default()
+    };
+    generar(&cfg, &enc, &mut |_| {}).expect("sin escena");
+    let _ = h.join();
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
+    assert!(
+        cuerpo["format"]["anyOf"].is_null(),
+        "a una zona se le ofrecio rendirse: {}",
+        cuerpo["format"]
+    );
+    assert!(cuerpo["format"]["properties"]["elementos"].is_object());
+    assert!(!cuerpo["prompt"].as_str().unwrap().contains("no_se"));
 }

@@ -1405,6 +1405,131 @@ pub fn recorta_truncada(bruto: &str) -> Option<String> {
 /// cientifica de 100 y pico elementos que se quedo en
 /// `{"tipo": "boton", "x": 685, "y` y no se pudo leer. El tope de siempre eran
 /// [`MAX_ELEMENTOS`], que caben en el formato pero no en la ventana.
+/// Lo que el modelo escribe cuando **no sabe** componer lo que se le pidio.
+///
+/// Lo pidio Moebius el 28-dic: «habria alguna forma de poder saber si la IA es
+/// incapaz de generar un diseño (no sabe)».
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Rendicion {
+    /// Que es lo que no sabe, dicho por el, y va a la pantalla tal cual.
+    pub no_se: String,
+    /// **POR QUE no sabe**, de una lista cerrada. Lo pidio Moebius el 28-dic:
+    /// «ante un "no se" quiero saber porque».
+    ///
+    /// De una lista y no en prosa porque **la cura de cada una es distinta**, y
+    /// una frase libre hay que leerla para saber cual es; ademas el esquema es
+    /// la gramatica, asi que un `enum` le obliga a elegir una de verdad.
+    #[serde(default)]
+    pub porque: Porque,
+    /// Lo que le haria falta para saber, en una frase suya.
+    #[serde(default)]
+    pub necesito: String,
+}
+
+/// De donde sale un «no se».
+///
+/// Cuatro sitios, y cada uno se arregla de otra manera: **la lista es util
+/// porque es corta**. Una quinta categoria de cajon desastre haria que todas
+/// cayeran ahi.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Porque {
+    /// No entiende que es la palabra. Lo arregla una frase tuya o una imagen.
+    #[default]
+    NoEntiendoLaPalabra,
+    /// Sabe lo que es, pero es demasiado para componerlo. Lo arregla partirlo,
+    /// que es lo que Helios ya intenta con las zonas.
+    DemasiadoGrande,
+    /// Pide algo que una escena de Helios no puede hacer (sonar, ir a la red,
+    /// abrir un fichero). **No lo haria ningun modelo**: falta la pieza.
+    FaltaUnaPiezaEnHelios,
+    /// Sabe lo que es y lo que haria falta, y no se ve capaz. Solo lo arregla
+    /// otro modelo.
+    NoDoyMas,
+}
+
+impl Porque {
+    /// Los valores tal como van en el esquema, que es el orden en que se
+    /// listan: de lo que se arregla mas facil a lo que menos.
+    pub const ALL: [Porque; 4] = [
+        Porque::NoEntiendoLaPalabra,
+        Porque::DemasiadoGrande,
+        Porque::FaltaUnaPiezaEnHelios,
+        Porque::NoDoyMas,
+    ];
+
+    /// Como se escribe en el JSON.
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Porque::NoEntiendoLaPalabra => "no_entiendo_la_palabra",
+            Porque::DemasiadoGrande => "demasiado_grande",
+            Porque::FaltaUnaPiezaEnHelios => "falta_una_pieza_en_helios",
+            Porque::NoDoyMas => "no_doy_mas",
+        }
+    }
+}
+
+/// Lo que hay que escribir para que una rendicion cuente como tal.
+///
+/// Un «no se» de tres letras no dice nada que se pueda hacer; se le pide una
+/// frase, y una mas corta que esto se trata como que no se rindio.
+pub const MINIMO_DEL_NO_SE: usize = 12;
+
+/// La gramatica con la que se le pide una escena: **o la escena, o un «no se»**.
+///
+/// Lo de fondo, y la razon de que esto haga falta: `format` **es la gramatica
+/// de decodificacion**, asi que un modelo al que solo se le permite escribir
+/// escenas **no puede decir que no sabe aunque quiera**. Lo que sale entonces
+/// no es una negativa, es un rectangulo con la palabra escrita encima: lo unico
+/// que la gramatica le dejaba escribir. Abrirle esta puerta es lo unico que
+/// ataca la causa.
+///
+/// Las dos variantes se distinguen **en su primera clave** (`titulo` contra
+/// `no_se`), que es donde la gramatica fija cual de las dos se esta
+/// escribiendo; la escena va primera porque es lo normal.
+pub fn esquema_o_no_se(tope: usize) -> serde_json::Value {
+    serde_json::json!({
+        "anyOf": [
+            esquema_de(tope),
+            no_se_schema()
+        ]
+    })
+}
+
+/// La alternativa del «no se» en una gramatica, con su porque.
+///
+/// **El orden importa, porque es la gramatica**: primero QUE no sabe, luego de
+/// cual de los cuatro sitios viene, y al final que le haria falta. Clasificar
+/// despues de explicar sale mejor que al reves, y lo que necesita es lo ultimo
+/// porque sale de las dos cosas anteriores.
+pub fn no_se_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["no_se", "porque", "necesito"],
+        "additionalProperties": false,
+        "properties": {
+            "no_se": { "type": "string" },
+            "porque": {
+                "type": "string",
+                "enum": Porque::ALL.iter().map(|p| p.nombre()).collect::<Vec<_>>()
+            },
+            "necesito": { "type": "string" }
+        }
+    })
+}
+
+/// Lee una rendicion, si lo que contesto es una y no una escena.
+///
+/// Se mira ANTES que la escena: lo que el modelo escribio es una cosa o la
+/// otra, y leer un «no se» como escena daria «no se pudo leer la escena», que
+/// es justo lo contrario de lo que se acaba de conseguir que diga.
+pub fn lee_no_se(bruto: &str) -> Option<Rendicion> {
+    let r: Rendicion = serde_json::from_str(bruto.trim()).ok()?;
+    // Una frase de verdad, no un «no se» pelado: lo que se enseña en pantalla
+    // tiene que decir QUE es lo que no sabe.
+    (r.no_se.trim().chars().count() >= MINIMO_DEL_NO_SE).then_some(r)
+}
+
 pub fn esquema_de(tope: usize) -> serde_json::Value {
     use serde_json::{json, Map, Value};
 

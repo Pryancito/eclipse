@@ -435,3 +435,48 @@ fn pegar_sin_nada_copiado_lo_dice_y_la_v_sola_escribe() {
     }
     assert_eq!(c.imagenes.len(), helios::protocolo::MAX_IMAGENES);
 }
+
+/// **Un «no se» dice POR QUE**, que es lo que pidio Moebius el 28-dic: «ante un
+/// "no se" quiero saber porque». Cada uno de los cuatro motivos se arregla de
+/// otra manera, asi que saber cual es, es saber que hacer; sin el, un «no se»
+/// es una pared.
+#[test]
+fn un_no_se_enseña_el_motivo_y_lo_que_haria_falta() {
+    let t = dicho_del_no_se(
+        "no se que es un condensador de fluzo",
+        "no_entiendo_la_palabra",
+        "una frase diciendo que es",
+    );
+    // Lo que dijo el modelo, y lo que le haria falta.
+    assert!(t.contains("condensador de fluzo"), "{t}");
+    assert!(t.contains("una frase diciendo que es"), "{t}");
+    // Y el motivo, en palabras de Helios: es lo que dice que hacer.
+    assert!(t.contains("explicasela") || t.contains("explain it"), "{t}");
+
+    // Los otros tres motivos dicen cada uno lo suyo, y ninguno dice lo del
+    // otro: son cuatro curas distintas.
+    let grande = dicho_del_no_se("es una suite entera", "demasiado_grande", "partirlo");
+    assert!(
+        grande.contains("una vez") || grande.contains("one answer"),
+        "{grande}"
+    );
+    let pieza = dicho_del_no_se("necesita sonar", "falta_una_pieza_en_helios", "sonido");
+    assert!(
+        pieza.contains("no puede hacer") || pieza.contains("cannot do"),
+        "{pieza}"
+    );
+    let modelo = dicho_del_no_se("no puedo", "no_doy_mas", "otro modelo");
+    assert!(
+        modelo.contains("mas capaz") || modelo.contains("more capable"),
+        "{modelo}"
+    );
+
+    // **Un motivo que este Helios no conoce no se inventa**: se calla y deja
+    // hablar al modelo, que para eso manda su frase. Un Helios viejo contra un
+    // heliosd nuevo no puede enseñar una categoria en blanco.
+    let raro = dicho_del_no_se("lo que sea", "algo_que_no_existe", "");
+    assert!(raro.contains("lo que sea"), "{raro}");
+    assert!(!raro.contains("algo_que_no_existe"), "{raro}");
+    // Y sin «necesito» no se enseña la etiqueta vacia.
+    assert!(!raro.trim_end().ends_with(':'), "{raro}");
+}

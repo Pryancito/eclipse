@@ -566,6 +566,42 @@ se acabó, y **la cifra nunca baja** —mientras no hay plano no se sabe cuánta
 zonas habrá, así que lo que cuenta es una estimación, y una barra que retrocede
 se entiende como que algo se ha deshecho—.
 
+**Y la IA puede decir que no sabe.** Hasta ahora no podía, aunque quisiera: el
+esquema que se le manda es la gramática de decodificación, y esa gramática sólo
+permitía escribir escenas. Un modelo sin idea de qué es lo que le piden no se
+calla, **rellena**, porque es lo único que puede escribir; lo que salía era un
+rectángulo con la palabra encima. Ahora la gramática admite dos respuestas: la
+escena, o una negativa, y el cajetín la enseña en el idioma de la sesión. No es
+un fallo, así que no se reintenta: pedírselo otra vez da la misma respuesta más
+tarde.
+
+**Y dice por qué**, que es lo que de verdad hace falta, porque cada motivo se
+arregla de otra manera. Son cuatro, de una lista cerrada —el esquema es la
+gramática, así que tiene que elegir uno— y van con una frase suya diciendo qué
+no sabe y otra diciendo qué le haría falta:
+
+- **No entiende la palabra.** Sabría en cuanto se lo expliques con una frase o
+  le pegues una imagen.
+- **Es demasiado grande para una vez.** Sabría haciéndolo por partes, que es lo
+  que Helios ya intenta con las zonas.
+- **A Helios le falta una pieza.** Pide algo que una ventana dibujada no puede
+  hacer —sonar, ir a la red, leer un fichero—, y eso no lo haría ningún modelo:
+  sabría cuando esa pieza exista.
+- **El modelo no da más de sí.** Sólo lo haría uno más capaz.
+
+Un motivo que este Helios no conozca no se inventa: se calla y deja hablar al
+modelo, para que un cliente viejo contra un servidor nuevo no enseñe una
+etiqueta en blanco.
+
+Decírselo con cuidado es la mitad del trabajo, porque **rendirse es la salida
+más barata que hay** —cuatro palabras contra cien elementos—, así que la
+instrucción le pide que la use sólo cuando no sabe *qué es* la cosa, no cuando
+le parece difícil de dibujar: cualquier cosa que pueda imaginarse, la dibuja, y
+una versión aproximada vale más que una negativa. También puede rendirse **en el
+plano**, que es donde más barato sale, antes de gastar una generación por zona.
+Una zona, en cambio, no tiene esa puerta: lo que se reparte ya lo decidió el
+plano, y una parte que se raja dejaría un hueco sin decir por qué.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro

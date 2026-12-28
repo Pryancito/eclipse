@@ -1239,3 +1239,78 @@ fn el_esquema_acota_los_elementos_a_los_que_caben() {
         b["properties"]["elementos"]["items"]
     );
 }
+
+// ── el «no se» ──────────────────────────────────────────────────────────────
+
+/// **La gramatica le tiene que DEJAR decir que no sabe.** Lo pidio Moebius el
+/// 28-dic: «habria alguna forma de poder saber si la IA es incapaz de generar
+/// un diseño (no sabe)». Con el esquema de la escena a secas no puede: lo unico
+/// que esa gramatica le permite escribir son escenas, asi que un modelo sin
+/// idea rellena con un rectangulo y la palabra encima. Esto es la puerta.
+#[test]
+fn el_esquema_deja_contestar_una_escena_o_un_no_se() {
+    let e = esquema_o_no_se(64);
+    let dos = e["anyOf"].as_array().expect("no son dos alternativas");
+    assert_eq!(dos.len(), 2);
+    // La escena va primera, porque es lo normal.
+    assert!(dos[0]["properties"]["elementos"].is_object(), "{}", dos[0]);
+    // Y la otra se distingue en su PRIMERA clave, que es donde la gramatica
+    // fija cual de las dos se esta escribiendo.
+    assert_eq!(
+        dos[1]["required"],
+        serde_json::json!(["no_se", "porque", "necesito"])
+    );
+    // **Y el porque es de una lista CERRADA**, no prosa: la gramatica le
+    // obliga a elegir uno de los cuatro, y cada uno se arregla de otra manera.
+    // En prosa habria que leerlo para saber cual es.
+    assert_eq!(
+        dos[1]["properties"]["porque"]["enum"],
+        serde_json::json!([
+            "no_entiendo_la_palabra",
+            "demasiado_grande",
+            "falta_una_pieza_en_helios",
+            "no_doy_mas"
+        ])
+    );
+    assert_eq!(dos[1]["additionalProperties"], serde_json::json!(false));
+    // El tope de elementos sigue valiendo dentro de la alternativa de escena:
+    // una puerta nueva no puede soltar la que ya habia.
+    assert_eq!(dos[0]["properties"]["elementos"]["maxItems"], 64);
+}
+
+/// Un «no se» se lee como tal, y **una escena nunca se confunde con uno**.
+#[test]
+fn un_no_se_se_lee_y_una_escena_no_pasa_por_uno() {
+    let r = lee_no_se(
+        r#"{"no_se": "I do not know what a flux capacitor looks like",
+            "porque": "no_entiendo_la_palabra",
+            "necesito": "a sentence saying what it is"}"#,
+    )
+    .expect("no se leyo la rendicion");
+    assert!(r.no_se.starts_with("I do not know"));
+    assert_eq!(r.porque, Porque::NoEntiendoLaPalabra);
+    assert!(r.necesito.contains("sentence"));
+    // Los cuatro motivos se leen, y cada uno es uno: son la unica diferencia
+    // entre «explicaselo», «partelo», «falta una pieza» y «cambia de modelo».
+    for p in Porque::ALL {
+        let j = format!(
+            r#"{{"no_se":"no se que es eso de ahi","porque":"{}","necesito":"algo"}}"#,
+            p.nombre()
+        );
+        assert_eq!(lee_no_se(&j).expect("no se leyo").porque, p);
+    }
+    // Con espacios y saltos alrededor, igual: es lo que llega de un modelo.
+    assert!(lee_no_se("\n  {\"no_se\":\"no tengo ni idea de que es eso\"}\n  ").is_some());
+
+    // Una escena NO es una rendicion.
+    let es = r##"{"titulo":"t","fondo":"#101010","frente":"#e8e8e8",
+      "elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
+    assert!(lee_no_se(es).is_none());
+
+    // **Y un «no se» pelado no cuenta**: lo que se enseña en pantalla tiene que
+    // decir QUE es lo que no sabe, o el mensaje no dice nada que se pueda
+    // hacer. Se trata como que no se rindio, y entonces falla por no ser una
+    // escena, que es la verdad.
+    assert!(lee_no_se(r#"{"no_se": "no se"}"#).is_none());
+    assert!(lee_no_se(r#"{"no_se": ""}"#).is_none());
+}

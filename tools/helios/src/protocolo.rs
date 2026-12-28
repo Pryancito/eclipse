@@ -137,6 +137,24 @@ pub enum Respuesta {
     /// Nothing was drawn, and this is why — in a sentence meant for the
     /// person, since it is what the box shows.
     Error { error: String },
+    /// **El modelo dijo que NO SABE componer esto**, y `razon` es lo que dijo.
+    ///
+    /// Va aparte de `Error` a proposito: no ha fallado nada, y lo que el
+    /// cajetin tiene que enseñar no es «algo salio mal» sino «no se»,
+    /// **en el idioma de la sesion**, con la razon detras. Lo pidio Moebius el
+    /// 28-dic: «habria alguna forma de poder saber si la IA es incapaz de
+    /// generar un diseño (no sabe)».
+    NoSabe {
+        /// Que no sabe, en sus palabras.
+        razon: String,
+        /// De cual de los cuatro sitios viene, tal como se escribe en el JSON
+        /// (`no_entiendo_la_palabra`, `demasiado_grande`,
+        /// `falta_una_pieza_en_helios`, `no_doy_mas`). Cadena y no enumerado
+        /// para que un cliente viejo no se rompa si algun dia hay otro.
+        porque: String,
+        /// Que le haria falta para saber, en sus palabras.
+        necesito: String,
+    },
 }
 
 /// Where the socket lives: `$XDG_RUNTIME_DIR/helios.sock`, or `/tmp` when

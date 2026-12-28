@@ -553,6 +553,26 @@ fn no_va_atras(a: helios::ollama::Avance, suelo: &mut u8) -> helios::ollama::Ava
     }
 }
 
+/// Lo que el modelo dijo al rendirse, para el log y para el cajetin.
+///
+/// **Con el porque y lo que necesita**, que es lo que pidio Moebius el 28-dic:
+/// «ante un "no se" quiero saber porque». Cada uno de los cuatro motivos se
+/// arregla de una manera distinta, asi que decir cual es, es decir que hacer.
+fn el_no_se(palabra: &str, e: helios::ollama::Fallo) -> Respuesta {
+    let r = e.no_sabe.unwrap_or_default();
+    eprintln!(
+        "heliosd: «{palabra}»: the model does not know ({}): {} -- it would need: {}",
+        r.porque.nombre(),
+        r.no_se.trim(),
+        r.necesito.trim()
+    );
+    Respuesta::NoSabe {
+        razon: r.no_se.trim().to_string(),
+        porque: r.porque.nombre().to_string(),
+        necesito: r.necesito.trim().to_string(),
+    }
+}
+
 fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Avance)) -> Respuesta {
     let Peticion::Escena {
         palabra,
@@ -649,6 +669,9 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
             // Una sola zona es «esto se compone de una vez», que es lo de
             // siempre: se sigue por el camino de abajo sin pagar nada mas.
             Ok(_) => {}
+            // **Un «no se» en el plano para aqui mismo**, que es de lo que se
+            // trataba: lo dice antes de que se gaste una generacion por zona.
+            Err(e) if e.no_sabe.is_some() => return el_no_se(palabra, e),
             Err(e) => {
                 // Un plano que no sale no para la composicion: se compone
                 // entera, como antes de que esto existiera.
@@ -723,6 +746,12 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
                 // What the box shows is cut to fit five lines, and the cut is
                 // where the answer stops being guessable, so the log is the
                 // only place the next failure can be read from.
+                // **Un «no se» no es un fallo y no se reintenta**: el modelo
+                // ha dicho que no sabe que es esto, y pedirselo otra vez da la
+                // misma respuesta mas tarde. Lo que se enseña es lo que dijo.
+                if e.no_sabe.is_some() {
+                    return el_no_se(palabra, e);
+                }
                 eprintln!("heliosd: «{palabra}» came back unusable: {}", e.queja);
                 if !e.bruto.is_empty() {
                     eprintln!("heliosd: «{palabra}» got, in full:\n{}", e.bruto);
