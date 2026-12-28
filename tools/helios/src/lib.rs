@@ -94,4 +94,5 @@ pub mod revision;
 #[cfg(feature = "gpu")]
 pub mod tarjeta;
 /// Una escena anclada al escritorio en vez de abierta como ventana.
+pub mod teclas;
 pub mod widget;

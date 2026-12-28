@@ -10,6 +10,7 @@ fn zona(nombre: &str, x: f32, y: f32, ancho: f32, alto: f32) -> Zona {
         ancho,
         alto,
         que: "lo que sea".into(),
+        formas: 1,
     }
 }
 
@@ -160,6 +161,7 @@ fn una_escena_juntada_de_muchas_zonas_cabe_entera() {
             ancho: 100.0,
             alto: 100.0,
             que: "algo".into(),
+            formas: 100,
         })
         .collect();
     let plano = Plano {
@@ -273,4 +275,46 @@ fn las_teclas_de_una_zona_alcanzan_la_pantalla_de_otra() {
     assert_eq!(es.elementos[1].destino, "display");
     assert_eq!(es.elementos[2].nombre, "display-2");
     assert_eq!(es.elementos[3].destino, "display-2");
+}
+
+/// **Se reparte lo que no cabe, no lo que tiene partes.** Una calculadora
+/// partida en pantalla y teclado sale con las dos sin alinear, porque cada una
+/// se dibuja sin ver la otra.
+#[test]
+fn solo_se_reparte_lo_que_no_cabe_de_una_vez() {
+    let mut p = Plano {
+        zonas: vec![
+            zona("pantalla", 0.0, 0.0, 300.0, 100.0),
+            zona("teclado", 0.0, 100.0, 300.0, 400.0),
+        ],
+        ..Default::default()
+    };
+    (p.zonas[0].formas, p.zonas[1].formas) = (2, 60);
+    assert_eq!(p.formas(), 62);
+    assert!(!p.se_reparte(90), "pantalla y teclas se componen juntas");
+    // El editor de fotos que planeo gemma4: 1, 10, 1 y 15 formas.
+    p.zonas = [1, 10, 1, 15]
+        .map(|formas| Zona {
+            formas,
+            ..zona("z", 0.0, 0.0, 100.0, 100.0)
+        })
+        .into();
+    assert!(p.se_reparte(90), "cuatro partes con lo suyo, si");
+    // Y cuatro partes de nada, no: son cuatro rotulos.
+    p.zonas.iter_mut().for_each(|z| z.formas = 1);
+    assert!(!p.se_reparte(90));
+}
+
+/// La cuenta sale de lo que va dentro, asi que se escribe detras de decirlo.
+#[test]
+fn las_formas_de_una_zona_se_cuentan_despues_de_decir_que_lleva() {
+    let e = esquema(8);
+    let z = &e["properties"]["zonas"]["items"];
+    let orden: Vec<&String> = z["properties"].as_object().unwrap().keys().collect();
+    assert_eq!(orden.last().unwrap().as_str(), "formas");
+    assert!(z["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "formas"));
 }

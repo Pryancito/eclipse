@@ -283,6 +283,15 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          - Movement: «giro» is degrees per second about «centro», and «vaiven» with \
          «amplitud» and «periodo» sways along one axis. Use them when the subject moves.\n\
          - Make it legible: a title, labels on what the numbers are, enough contrast.\n\
+         - **Colour says what each thing is.** Choose a «fondo», a «frente» that stands \
+         out clearly from it, and one or two accents, and write «color» on what is not \
+         like the rest: things of one kind share a colour, and another kind has another. \
+         Keys that write, keys that operate, the one that clears and the one that \
+         finishes are four kinds, not one.\n\
+         - **Line things up.** Keys go in a GRID: every one the same size, the same gap \
+         between them, every row starting at the same «x» and complete, and the grid as \
+         wide as the display above it. No key is there twice and none is missing. Leave \
+         the same margin on the four sides.\n\
          - **A scene can be worked, not only looked at.** A «campo» is a DISPLAY: a BOX \
          that shows what the field called «nombre» holds, as large as fits it and against \
          its right edge, and its «texto» is what that field starts out as. **Write the starting value itself there, like «0»**: the display \
@@ -481,6 +490,9 @@ pub struct Generacion {
     /// **pero no se guarda en la cache**: no es la escena que el modelo
     /// compuso, y la de la proxima vez puede estar entera.
     pub recortada: bool,
+    /// Si tiene tantas formas como se le dejaron escribir: es lo que se ve
+    /// desde fuera cuando un diseño no cabia de una vez.
+    pub llena: bool,
 }
 
 /// Lo que se le pide al modelo en una composicion.
@@ -677,6 +689,7 @@ pub fn generar(
     // Se guarda porque es tambien lo que hay que decir si la respuesta se
     // corta.
     let ventana = ventana_para(cfg, &prompt) + por_mirar(miradas.len());
+    let tope = tope(&prompt);
     let cuerpo = serde_json::json!({
         "model": cfg.modelo,
         "prompt": prompt,
@@ -698,13 +711,13 @@ pub fn generar(
             // los demas ni volver a componer la escena entera.
             escena::esquema_de_un_elemento()
         } else if *rendirse && dentro.is_none() && !*revisando {
-            escena::esquema_o_no_se(tope(&prompt))
+            escena::esquema_o_no_se(tope)
         } else {
             // **La puerta del «no se» CERRADA**, que es lo normal: con ella
             // abierta de entrada el modelo se rendia ante «calculadora». La
             // gramatica es lo que decide si puede rendirse, no la instruccion:
             // ver `Encargo::rendirse`.
-            escena::esquema_de(tope(&prompt))
+            escena::esquema_de(tope)
         },
         "options": {
             // The scene is a drawing, not a sampling exercise: a little
@@ -841,12 +854,16 @@ pub fn generar(
             ventana
         ));
     }
+    // La gramatica cierra la lista en el tope, asi que una escena que llega a
+    // el es una a la que probablemente le faltan formas.
+    let llena = retoca.is_none() && cuantos_elementos(&json) >= tope;
     Ok(Generacion {
         json,
         ms,
         escena: es,
         arreglos,
         recortada,
+        llena,
     })
 }
 
@@ -997,7 +1014,9 @@ pub fn instruccion_del_plano(
          - Zones must not overlap, and together they are the window.\n\
          - **Give as few zones as the design needs.** Something simple is ONE zone: a \
          clock, a dial, a label. Split only what is really several parts, like a \
-         display and its keys, a sidebar and its canvas, a chart and its legend.\n\
+         sidebar and its canvas, or a chart and its legend.\n\
+         - «formas» is how many shapes that zone takes once drawn, counted honestly: \
+         every key, every label, every line and every box is one.\n\
          - «ancho» and «alto» come last and are the window the zones add up to.\n\n",
     );
     // La puerta del «no se», solo cuando esta abierta: ver `Encargo::rendirse`.
@@ -1125,6 +1144,14 @@ const PARA_EL_RESTO: u32 = 300;
 /// Super++; una cortada a mitad no se puede leer.
 pub fn elementos_que_caben(cfg: &Config, prompt: &str) -> usize {
     ((sitio_para_escribir(cfg, prompt) / POR_ELEMENTO) as usize).clamp(8, escena::MAX_ELEMENTOS)
+}
+
+/// Los elementos que caben si esto se compone de una sola vez.
+pub fn caben_en_una(cfg: &Config, enc: &Encargo) -> usize {
+    elementos_que_caben(
+        cfg,
+        &instruccion(&enc.palabra, &enc.foco_titulo, &enc.foco_app),
+    )
 }
 
 /// Las fichas que quedan para los elementos de la respuesta.

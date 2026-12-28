@@ -546,12 +546,28 @@ setecientos sesenta.
 
 Una zona se dibuja **en coordenadas suyas, desde (0,0)**, y Helios la traslada
 a su esquina al juntarlas: acordarse en cada número de que su esquina está en
-(520, 360) es cuenta mental que se le quita al dibujo. Lo simple sigue
-costando una generación, porque la instrucción del plano pide **una sola zona**
-si el diseño cabe de una vez, y afinar con `Super` y `+` no vuelve a planear:
-ahí ya hay una escena y lo que se pide es cambiarla. Si una zona falla, deja su
-hueco y se dice —media escena es mejor que ninguna—, y lo que salió incompleto
-no se guarda en la caché. `HELIOS_ZONAS=0` lo apaga.
+(520, 360) es cuenta mental que se le quita al dibujo.
+
+**Pero solo se reparte lo que no cabe de una vez.** Repartir tiene un precio:
+cada zona se dibuja sin ver las demás, así que no se alinean ni comparten
+colores, y una calculadora partida en «pantalla» y «teclado» sale peor que
+entera. Por eso el plano dice también cuántas formas lleva cada zona, y hacen
+falta cuatro zonas o más, y que entre todas se acerquen a lo que cabe. Si una
+escena compuesta de una vez llega al tope o sale cortada, entonces sí se
+compone por zonas con el plano que ya había.
+
+Afinar con `Super` y `+` no vuelve a planear: ahí ya hay una escena y lo que se
+pide es cambiarla. Si una zona falla, deja su hueco y se dice —media escena es
+mejor que ninguna—, y lo que salió incompleto no se guarda en la caché.
+`HELIOS_ZONAS=0` lo apaga.
+
+**Un teclado lo cuadra Helios.** El modelo elige qué teclas hay, de qué color y
+más o menos dónde, pero las cuentas de una rejilla no se le dan bien: filas de
+80 de alto cada 70 píxeles, o una columna corrida. Cuando los botones forman
+una rejilla, Helios pone las filas y las columnas rectas, separa las que se
+pisan y deja la pantalla de encima tan ancha como las teclas. Y un botón que
+casi no se distingue del fondo se aclara o se oscurece, en su mismo tono, hasta
+que se ve.
 
 **Y el modelo mira su propio dibujo.** Compone a ciegas: escribe números y
 colores sin ver un píxel, y hay cosas que saltan a la vista y no se deducen del
