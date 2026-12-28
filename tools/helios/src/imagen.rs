@@ -71,23 +71,37 @@ pub fn clase_de(datos: &[u8]) -> Option<&'static str> {
 /// descomprimirlo, y una foto de telefono cabe de sobra en el tope.
 pub fn lee(ruta: &Path) -> Result<Mirada, String> {
     let nombre = ruta.display();
+    // Lo que mide, ANTES de leerlo: la ruta la escribe quien sea.
+    let md = std::fs::metadata(ruta).map_err(|e| format!("cannot read {nombre}: {e}"))?;
+    if !md.is_file() {
+        return Err(format!("{nombre} is not a file"));
+    }
+    if md.len() > MAX_BYTES as u64 {
+        return Err(format!(
+            "{nombre} is {} MB, more than the {} MB a picture may be",
+            md.len() / (1024 * 1024),
+            MAX_BYTES / (1024 * 1024)
+        ));
+    }
     let datos = std::fs::read(ruta).map_err(|e| format!("cannot read {nombre}: {e}"))?;
     let Some(clase) = clase_de(&datos) else {
         return Err(format!("{nombre} is not a PNG or a JPEG"));
     };
-    if datos.len() > MAX_BYTES {
-        return Err(format!(
-            "{nombre} is {} MB, more than the {} MB a picture may be",
-            datos.len() / (1024 * 1024),
-            MAX_BYTES / (1024 * 1024)
-        ));
-    }
     if clase != "png" {
         return Ok(Mirada {
             bytes: datos,
             clase,
             reescalada: None,
         });
+    }
+    // Una que no se decodifica por grande tampoco se manda: el modelo tendria
+    // que decodificarla el, en la memoria de la tarjeta.
+    if let Some((w, h)) = lunarbar::clip::png_size(&datos) {
+        if w > MAX_LADO || h > MAX_LADO {
+            return Err(format!(
+                "{nombre} is {w}x{h}, more than {MAX_LADO} pixels on a side"
+            ));
+        }
     }
     match encoge(&datos) {
         Some((bytes, w, h)) => Ok(Mirada {
@@ -107,7 +121,7 @@ pub fn lee(ruta: &Path) -> Result<Mirada, String> {
 }
 
 /// El PNG reescalado a [`LADO`], o `None` si ya cabe o no se puede.
-fn encoge(datos: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+pub fn encoge(datos: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
     let (w, h) = lunarbar::clip::png_size(datos)?;
     if w == 0 || h == 0 || w > MAX_LADO || h > MAX_LADO {

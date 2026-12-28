@@ -26,7 +26,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::escena::{Elemento, Escena, MAX_LADO, MIN_LADO};
+use crate::escena::{Elemento, Escena, Tipo, MAX_LADO, MIN_LADO};
 
 /// Cuantas zonas puede tener un plano.
 ///
@@ -142,6 +142,19 @@ impl Plano {
     }
 }
 
+/// Los nombres a los que se puede apuntar en estos elementos, sin repetir.
+pub fn nombres(elementos: &[Elemento]) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for el in elementos {
+        let n = el.nombre.trim();
+        let nombra = el.es_campo() || matches!(el.clase(), Some(Tipo::Lista) | Some(Tipo::Juego));
+        if nombra && !n.is_empty() && !v.iter().any(|x| x == n) {
+            v.push(n.to_string());
+        }
+    }
+    v
+}
+
 /// Las escenas de cada zona, juntas en una.
 ///
 /// Cada zona se compuso **en coordenadas propias**, asi que lo suyo se mueve a
@@ -149,6 +162,12 @@ impl Plano {
 /// un dibujo, y recortar por un borde que el modelo no vio dejaria la escena a
 /// medias sin decirlo. `ajusta_el_lienzo` ya ensancha el lienzo por lo que
 /// haya.
+///
+/// **Lo que se junta es lo que escribio el modelo, sin sanear**, y se sanea
+/// despues entero. Saneando cada zona por su cuenta, unas teclas cuya pantalla
+/// esta en la zona de al lado apuntaban a nada y se quedaban sin su accion: el
+/// caso mas corriente de todos, una calculadora partida en pantalla y teclado,
+/// salia dibujada y muerta.
 ///
 /// `partes` va en el orden del plano, y una zona que no se pudo componer entra
 /// vacia: **media escena es mejor que ninguna**, y la que falta se ve.
@@ -160,8 +179,30 @@ pub fn junta(plano: &Plano, partes: &[Option<Escena>]) -> (Escena, Vec<String>) 
             dicho.push(format!("«{}» could not be composed", z.nombre));
             continue;
         };
-        for el in &es.elementos {
-            let mut el = el.clone();
+        let mut suyos = es.elementos.clone();
+        let cogidos = nombres(&elementos);
+        for n in nombres(&suyos) {
+            if !cogidos.contains(&n) {
+                continue;
+            }
+            // Dos zonas han llamado igual a dos cosas distintas: la de esta
+            // cambia de nombre, con las teclas y los rotulos que la usan.
+            let mut todos = cogidos.clone();
+            todos.extend(nombres(&suyos));
+            let otro = crate::escena::nombre_libre(&n, &todos);
+            dicho.push(format!("«{n}» of «{}» is now «{otro}»", z.nombre));
+            for el in &mut suyos {
+                for s in [&mut el.nombre, &mut el.destino] {
+                    if s.trim() == n {
+                        s.clone_from(&otro);
+                    }
+                }
+                el.texto = el
+                    .texto
+                    .replace(&format!("{{{n}}}"), &format!("{{{otro}}}"));
+            }
+        }
+        for mut el in suyos {
             el.mueve(z.x, z.y);
             elementos.push(el);
         }

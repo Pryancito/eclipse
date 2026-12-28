@@ -26,7 +26,9 @@ import argparse
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,6 +36,32 @@ ROOT = Path(__file__).resolve().parents[1]
 # A passing case is ~14 s in QEMU without KVM; the rest is headroom so that a
 # slow runner reports a real failure rather than a timeout.
 TIMEOUT = 60
+
+
+class Console(bytes):
+    """What a guest printed, which may end in the middle of a character.
+
+    The submodule decodes it as strict UTF-8, and a guest that powers off (or
+    is killed at the timeout) while its kernel log is printing a non-ASCII
+    character leaves half of it. That ended the whole run with a traceback at
+    `/oscomp/yield` on riscv64 (job 161466807405, 2026-12-28): 47 verdicts
+    lost and none given for that case. The half character is replaced; the
+    patterns that fail a case are ASCII, so none can hide in it."""
+
+    def decode(self, encoding="utf-8", errors="replace"):
+        return super().decode(encoding, errors)
+
+
+class ConsolePopen(subprocess.Popen):
+    """`Popen` whose captured output is a `Console`, on a timeout too."""
+
+    def communicate(self, *args, **kwargs):
+        try:
+            out, err = super().communicate(*args, **kwargs)
+        except subprocess.TimeoutExpired as e:
+            e.output = Console(e.output or b"")
+            raise
+        return Console(out or b""), err
 
 
 def main():
@@ -52,7 +80,8 @@ def main():
                 "ROOTPROC=", "SHELL=:INIT="
             )
             try:
-                return super().run_one(name, fast, TIMEOUT)
+                with mock.patch.object(framework.subprocess, "Popen", ConsolePopen):
+                    return super().run_one(name, fast, TIMEOUT)
             finally:
                 self.run_cmdline = original
 

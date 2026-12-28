@@ -8,6 +8,20 @@
 
 use super::*;
 
+/// A window is a texture, and the size asked for is the CARD's: with wgpu's
+/// own floor of 2048, a window maximised on a 2560 monitor closed itself.
+#[test]
+fn una_ventana_puede_ser_tan_grande_como_diga_la_tarjeta() {
+    let suyos = wgpu::Limits {
+        max_texture_dimension_2d: 32768,
+        ..wgpu::Limits::default()
+    };
+    assert_eq!(
+        crate::tarjeta::limites(suyos).max_texture_dimension_2d,
+        32768
+    );
+}
+
 /// `HELIOS_GPU` is process-wide, so the tests that write it take turns.
 static UNO_A_LA_VEZ: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

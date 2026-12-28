@@ -4534,11 +4534,11 @@ __ECLIPSE_SWAP_DEV__  none               swap    sw                0  0\n"
         fs::write(
             svc_dir.join("seatd.service"),
             b"# Seat manager (foreground). See /usr/local/bin/eclipse-seatd.\n\
-              # labwc-only: seatd/libseat is the Wayland seat path; Xorg on the\n\
-              # framebuffer opens its devices directly and does not need it.\n\
+              # Wayland only (labwc and Helios' own session, which requires it):\n\
+              # Xorg opens its devices directly and does not need it.\n\
               exec = /usr/local/bin/eclipse-seatd\n\
               type = respawn\n\
-              desktop = labwc\n",
+              desktop = labwc,helios\n",
         )
         .unwrap();
 

@@ -366,11 +366,17 @@ pub fn write_session_wrapper(localbin: &Path) {
          done\n\
          [ -e \"$VIVO\" ] || caer 'Helios no llego a pintar en 10 s'\n\
          echo 'eclipse-helios-sesion: Helios pinta; la sesion es suya' >>\"$LOG\"\n\
-         # From here the service IS Helios: init respawns what this waits on.\n\
+         # From here the service IS Helios. However it ends -- Ctrl+Alt+\n\
+         # Backspace or a crash -- the screen goes to labwc, not to a Helios\n\
+         # started again on top of whatever just ended it. A shutdown is the\n\
+         # one end that is not that: it stops both.\n\
+         trap 'kill \"$HELIOS_PID\" 2>/dev/null; exit 143' TERM INT\n\
          wait \"$HELIOS_PID\"\n\
          rc=$?\n\
+         trap - TERM INT\n\
          rm -f \"$VIVO\" 2>/dev/null || true\n\
-         exit \"$rc\"\n"
+         HELIOS_PID=\n\
+         caer \"la sesion de Helios termino ($rc)\"\n"
             .as_bytes(),
     )
     .unwrap();

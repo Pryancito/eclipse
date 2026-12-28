@@ -41,8 +41,8 @@ use smithay::reexports::wayland_server::{Client, DisplayHandle};
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    with_states, BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-    SurfaceAttributes,
+    with_states, with_surface_tree_downward, BufferAssignment, CompositorClientState,
+    CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
 };
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
@@ -482,6 +482,8 @@ pub struct Anidado {
     /// The keys Helios kept while they are down, so their release is kept
     /// too. At most two at a time.
     nuestras: Vec<u32>,
+    /// Los botones del raton que un cliente tiene pulsados ahora.
+    botones: Vec<u32>,
     /// How big Helios' own window is, which is what a layer surface is
     /// placed against.
     pub vw: u32,
@@ -570,6 +572,7 @@ impl Anidado {
             popups: Vec::new(),
             capas: Vec::new(),
             nuestras: Vec::new(),
+            botones: Vec::new(),
             vw: ANCHO,
             vh: ALTO,
             cambio: false,
@@ -665,7 +668,10 @@ impl Anidado {
             c.surface.with_pending_state(|st| {
                 st.size = Some((ancho as i32, alto as i32).into());
             });
-            c.surface.send_configure();
+            // **Solo si ha cambiado.** Esto se llama en cada `commit` de una
+            // capa, y un cliente contesta a cada `configure` con otro: los dos
+            // se quedaban dandose la razon sin parar.
+            c.surface.send_pending_configure();
         }
     }
 
@@ -756,6 +762,17 @@ impl Anidado {
                 // quisiera el Tab lo tiene sin Alt.
                 if mods.alt && matches!(sim.modified_sym().raw(), 0xff09 | 0xfe20) {
                     return FilterResult::Intercept(Orden::Siguiente);
+                }
+                // Ctrl+Alt+Retroceso, la salida de siempre de un servidor
+                // grafico: sin ella, la unica forma de volver a labwc era
+                // reiniciar. Dentro de una ventana de labwc no hay sesion de
+                // la que salir, y la tecla es del programa.
+                if st.escritorio
+                    && mods.ctrl
+                    && mods.alt
+                    && matches!(sim.modified_sym().raw(), 0xff08 | 0xfed5)
+                {
+                    return FilterResult::Intercept(Orden::Salir);
                 }
                 if !mods.logo {
                     return FilterResult::Forward;
@@ -858,7 +875,11 @@ impl Anidado {
     /// A pointer button, with the position the pointer was last at.
     pub fn raton_boton(&mut self, boton: u32, pulsado: bool, tiempo: u32) {
         let Some(p) = self.raton.clone() else { return };
-        if self.donde.is_none() {
+        // **El soltar es de quien recibio el pulsar**, este donde este el raton:
+        // un cliente que no lo ve se queda con el boton apretado, y todo lo que
+        // pase por encima lo selecciona o lo arrastra.
+        let suyo = !pulsado && self.botones.contains(&boton);
+        if self.donde.is_none() && !suyo {
             return;
         }
         // Super y arrastrar: con decoraciones del servidor la ventana no
@@ -884,7 +905,14 @@ impl Anidado {
         }
         if !pulsado && self.arrastre.is_some() {
             self.suelta();
-            return;
+            if !suyo {
+                return;
+            }
+        }
+        if pulsado {
+            self.botones.push(boton);
+        } else {
+            self.botones.retain(|&b| b != boton);
         }
         // Pulsar en una ventana la levanta y le da el teclado, que es lo que
         // hace que se pueda escribir en la que se esta mirando. Al soltar no:
@@ -1434,12 +1462,20 @@ impl Anidado {
             .chain(self.capas.iter().map(|c| c.surface.wl_surface().clone()))
             .collect();
         for s in suyas {
-            with_states(&s, |states| {
-                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
-                for cb in attrs.current().frame_callbacks.drain(..) {
-                    cb.done(tiempo);
-                }
-            });
+            // Y las superficies que cuelgan de cada una: un navegador o un
+            // reproductor pintan el video en una hija y esperan SU aviso.
+            with_surface_tree_downward(
+                &s,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |_, states, _| {
+                    let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                    for cb in attrs.current().frame_callbacks.drain(..) {
+                        cb.done(tiempo);
+                    }
+                },
+                |_, _, _| true,
+            );
         }
     }
 
@@ -2096,6 +2132,8 @@ pub enum Orden {
     Cierra,
     /// Super+flecha arriba: maximizar, o devolverla a donde estaba.
     Maximiza,
+    /// Ctrl+Alt+Retroceso: dejar la sesion de Helios y volver a labwc.
+    Salir,
     /// Not an order: the release of a key Helios already kept, swallowed so
     /// that the client never sees half a keystroke.
     Soltada,

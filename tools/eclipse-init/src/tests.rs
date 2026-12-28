@@ -3400,6 +3400,16 @@ fn un_servicio_puede_ser_de_dos_sesiones() {
     assert!(arranca(&ninguna, "helios") && arranca(&ninguna, "xorg"));
 }
 
+/// Helios' own session draws on the graphics VT like the other two: left out,
+/// it shared tty1 with the boot shell and its keys were typed there too.
+#[test]
+fn las_tres_sesiones_se_van_al_terminal_grafico() {
+    for d in ["labwc", "xorg", "helios"] {
+        assert!(toma_la_pantalla(d), "{d}");
+    }
+    assert!(!toma_la_pantalla("none") && !toma_la_pantalla(""));
+}
+
 /// Spaces work as well as commas: a file that reads either way is a file
 /// nobody has to remember.
 #[test]

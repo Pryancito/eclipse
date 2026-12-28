@@ -230,3 +230,47 @@ fn la_escena_de_hasta_ahora_es_dibujable_desde_la_primera_zona() {
         assert_eq!(es.elementos.len(), hechas, "una por zona hecha");
     }
 }
+
+/// **La calculadora partida en pantalla y teclado, que es el caso de siempre.**
+///
+/// Las teclas apuntan a un campo que esta en la zona de al lado. Saneando cada
+/// zona por su cuenta perdian la accion antes de juntarse, y la escena que se
+/// veia, y se cacheaba, estaba muerta.
+#[test]
+fn las_teclas_de_una_zona_alcanzan_la_pantalla_de_otra() {
+    let plano = Plano {
+        titulo: "calc".into(),
+        fondo: "#101010".into(),
+        frente: "#e0e0e0".into(),
+        zonas: vec![
+            zona("pantalla", 0.0, 0.0, 300.0, 100.0),
+            zona("teclas", 0.0, 100.0, 300.0, 100.0),
+            zona("otra", 0.0, 200.0, 300.0, 100.0),
+        ],
+        ancho: 300,
+        alto: 300,
+    };
+    let cruda = |els: &str| -> Option<Escena> {
+        serde_json::from_str(&format!(
+            r##"{{"titulo":"z","fondo":"#101010","frente":"#e0e0e0","elementos":[{els}],"ancho":300,"alto":100}}"##
+        ))
+        .ok()
+    };
+    let campo =
+        r##"{"tipo":"campo","x":0,"y":0,"ancho":300,"alto":40,"nombre":"display","texto":"0"}"##;
+    let tecla = r##"{"tipo":"boton","x":0,"y":50,"ancho":40,"alto":40,"texto":"7","accion":"escribe","destino":"display","valor":"7"}"##;
+    let partes = vec![
+        cruda(campo),
+        cruda(tecla),
+        // Y una tercera que ha llamado igual a otra cosa suya.
+        cruda(&format!("{campo},{tecla}")),
+    ];
+    let (mut es, _) = junta(&plano, &partes);
+    es.sanear();
+    es.revisar().unwrap();
+    assert_eq!(es.elementos.len(), 4);
+    assert_eq!(es.elementos[1].accion, "escribe");
+    assert_eq!(es.elementos[1].destino, "display");
+    assert_eq!(es.elementos[2].nombre, "display-2");
+    assert_eq!(es.elementos[3].destino, "display-2");
+}

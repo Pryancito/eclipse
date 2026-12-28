@@ -2091,9 +2091,13 @@ mod tests {
         let root = top.mountpoint_root_inode();
         let x = dir_at(&root, "x");
         let y = dir_at(&root, "y");
-        // `y` now answers `x`'s inode number, but from another device.
-        fs.report_as(ino(&y), ino(&x));
-        fs.report_dev(ino(&y), 99);
+        // `y` now answers `x`'s inode number, but from another device. Its own
+        // number is read BEFORE it is changed, and the other device is counted
+        // from the real one: a fixed 99 was the ramfs's own device whenever
+        // the other tests had made that many of them first.
+        let (real_y, dev) = (ino(&y), x.metadata().unwrap().dev);
+        fs.report_as(real_y, ino(&x));
+        fs.report_dev(real_y, dev + 1);
         assert_eq!(ino(&y), ino(&x), "el mismo numero");
         assert!(
             !x.same_node(&y),

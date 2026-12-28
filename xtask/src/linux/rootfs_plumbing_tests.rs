@@ -1674,7 +1674,6 @@ fn the_two_sessions_never_start_each_others_clients() {
         "lunarbar",
         "lunarbg",
         "lunarclip",
-        "seatd",
         "xkbmap",
     ];
     const XORG: &[&str] = &["xorg"];
@@ -1683,7 +1682,12 @@ fn the_two_sessions_never_start_each_others_clients() {
     /// Services of MORE than one session. `heliosd` answers Super+H under
     /// labwc and under Helios' own session, and the key would do nothing
     /// under Helios if it were tagged for labwc alone.
-    const VARIAS: &[(&str, &str)] = &[("heliosd", "labwc,helios")];
+    const VARIAS: &[(&str, &str)] = &[
+        ("heliosd", "labwc,helios"),
+        // Helios' session `requires` it: tagged labwc-only, init never loaded
+        // it and the session waited for a socket nobody was going to open.
+        ("seatd", "labwc,helios"),
+    ];
     const EITHER: &[&str] = &[
         // The chime belongs to the boot, not to a session: tagged
         // `labwc`/`xorg` it was dropped on an image whose default session

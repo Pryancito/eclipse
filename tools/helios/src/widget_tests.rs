@@ -117,3 +117,18 @@ fn el_titulo_de_la_marca_va_en_una_linea() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Un tablero no lleva «accion» y se juega pulsandolo: sin su region, un
+/// buscaminas anclado al escritorio no se podia jugar.
+#[test]
+fn un_tablero_anclado_recibe_los_clics() {
+    let (es, _) = crate::escena::Escena::leer_tolerante(
+        r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"juego","x":10,"y":10,"ancho":180,"alto":180,"nombre":"m","juego":"buscaminas"}],
+        "ancho":200,"alto":200}"##,
+    )
+    .unwrap();
+    assert!(es.se_puede_pulsar());
+    let est = crate::estado::Estado::nueva(&es);
+    assert_eq!(donde_se_pulsa(&es, &est).len(), 1);
+}

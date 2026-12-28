@@ -96,10 +96,16 @@ pub fn mirando_esto(sobre: &str, palabra: &str) -> String {
 /// Lo que hay que mirar: el dibujo de esta escena.
 pub fn mirada_de(es: &Escena) -> Result<Mirada, String> {
     let bytes = png_de(es)?;
+    // Al lado que mira el modelo, como cualquier otra imagen: una escena de
+    // 4096 px entera son miles de fichas de vision que no enseñan nada mas.
+    let (bytes, reescalada) = match crate::imagen::encoge(&bytes) {
+        Some((b, w, h)) => (b, Some((w, h))),
+        None => (bytes, None),
+    };
     Ok(Mirada {
         bytes,
         clase: "png",
-        reescalada: None,
+        reescalada,
     })
 }
 

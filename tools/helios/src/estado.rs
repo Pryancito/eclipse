@@ -43,6 +43,12 @@ pub struct Campo {
     /// El canal por el que este campo habla con otras ventanas, saneado, o
     /// vacio si no habla con nadie.
     pub canal: String,
+    /// Si alguien lo cambio AQUI y todavia no se ha dicho por su canal.
+    ///
+    /// Comparar lo que guarda con lo ultimo que se vio en el canal no basta:
+    /// un campo que vuelve de la memoria con su valor de ayer tambien es
+    /// distinto, y publicarlo pisaria lo que otra ventana dijo hoy.
+    pub por_decir: bool,
 }
 
 /// The seconds a clock has counted, written the way a stopwatch writes them.
@@ -149,6 +155,7 @@ impl Estado {
                         marcha: false,
                         segundos: 0.0,
                         canal: canal_del_campo(es, &nombre),
+                        por_decir: false,
                         nombre,
                     }
                 })
@@ -223,19 +230,34 @@ impl Estado {
             let Some(t) = crate::canal::lee(&n) else {
                 continue;
             };
-            if t == self.canales[i].texto {
-                continue;
+            if t != self.canales[i].texto {
+                self.canales[i].texto.clone_from(&t);
+                cambio = true;
             }
-            self.canales[i].texto.clone_from(&t);
-            cambio = true;
             // Lo que llega entra en los campos que escuchan ese canal. Un
             // campo que recibe queda «fresco», como un resultado: el siguiente
             // digito lo sustituye en vez de pegarse detras.
-            for c in self.campos.iter_mut().filter(|c| c.canal == n) {
-                if c.ahora != t {
-                    c.ahora.clone_from(&t);
-                    c.fresco = true;
-                }
+            // Aunque el canal diga lo mismo que decia la escena: el campo puede
+            // haber vuelto de la memoria con lo de ayer.
+            cambio |= self.recibe(&n, &t);
+        }
+        cambio
+    }
+
+    /// Lo que llega por un canal, puesto en los campos que lo escuchan.
+    ///
+    /// Hasta [`MAX_CAMPO`]: por un canal puede venir un texto mas largo que lo
+    /// que un campo guarda (la `traza` lo quiere entero), y un campo pasado de
+    /// largo no se podria ni ampliar ni recordar.
+    fn recibe(&mut self, canal: &str, texto: &str) -> bool {
+        let t: String = texto.chars().take(MAX_CAMPO).collect();
+        let mut cambio = false;
+        for c in self.campos.iter_mut().filter(|c| c.canal == canal) {
+            c.por_decir = false;
+            if c.ahora != t {
+                c.ahora.clone_from(&t);
+                c.fresco = true;
+                cambio = true;
             }
         }
         cambio
@@ -248,12 +270,12 @@ impl Estado {
     /// nada: solo hay algo que publicar justo despues de que una pulsacion
     /// cambie un campo que habla.
     pub fn por_publicar(&self) -> Vec<(String, String)> {
-        self.canales
+        // **El campo que se toco, y no el primero que use ese canal**: con dos
+        // en el mismo, lo que se escribia en el segundo no salia nunca.
+        self.campos
             .iter()
-            .filter_map(|ca| {
-                let c = self.campos.iter().find(|c| c.canal == ca.nombre)?;
-                (c.ahora != ca.texto).then(|| (ca.nombre.clone(), c.ahora.clone()))
-            })
+            .filter(|c| c.por_decir && !c.canal.is_empty())
+            .map(|c| (c.canal.clone(), c.ahora.clone()))
             .collect()
     }
 
@@ -267,10 +289,7 @@ impl Estado {
         if let Some(c) = self.canales.iter_mut().find(|c| c.nombre == n) {
             c.texto = texto.to_string();
         }
-        for c in self.campos.iter_mut().filter(|c| c.canal == n) {
-            c.ahora = texto.to_string();
-            c.fresco = true;
-        }
+        self.recibe(&n, texto);
     }
 
     /// Apuntar que ya se publico esto, para no publicarlo otra vez ni tomarlo
@@ -280,6 +299,49 @@ impl Estado {
             c.texto = texto.to_string();
             c.visto = crate::canal::cuando(canal);
         }
+        // Y los demas campos de ESTA escena en el mismo canal, que lo oyen
+        // aqui: lo que uno mismo publica no vuelve a entrar por el fichero.
+        self.recibe(canal, texto);
+    }
+
+    /// **Quedarse con lo que habia en pantalla** al ponerse otra escena: la
+    /// afinada, la de deshacer o la que acaba de crecer una zona.
+    ///
+    /// Solo lo que alguien cambio: un campo que seguia como la escena lo trajo
+    /// empieza como diga la escena nueva, que a lo mejor es lo que se le pidio
+    /// cambiar. Un reloj sigue contando y una partida a medias sigue a medias.
+    pub fn hereda(&mut self, antes: &Estado) {
+        for c in &mut self.campos {
+            let Some(a) = antes
+                .campos
+                .iter()
+                .find(|a| a.nombre == c.nombre && a.reloj == c.reloj)
+            else {
+                continue;
+            };
+            let tocado = if a.reloj {
+                a.marcha || a.segundos > 0.0
+            } else {
+                a.ahora != a.inicio || !a.fresco
+            };
+            if tocado {
+                c.ahora.clone_from(&a.ahora);
+                c.fresco = a.fresco;
+                c.marcha = a.marcha;
+                c.segundos = a.segundos;
+                c.por_decir = a.por_decir;
+            }
+        }
+        for p in &mut self.partidas {
+            if let Some(a) = antes
+                .partidas
+                .iter()
+                .find(|a| a.nombre == p.nombre && a.cual == p.cual)
+            {
+                p.clone_from(a);
+            }
+        }
+        self.ultimo = antes.ultimo;
     }
 
     pub fn listas(&self) -> &[Lista] {
@@ -514,127 +576,133 @@ impl Estado {
         if c.reloj && !matches!(a, Accion::Cuenta | Accion::Borra) {
             return false;
         }
-        match a {
-            Accion::Escribe => {
-                // A fresh field is showing an answer, not a sum in progress:
-                // a digit replaces it, an operator carries on from it.
-                let empieza_numero = el
-                    .valor
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_digit() || ch == '.' || ch == ',');
-                if c.fresco && empieza_numero {
-                    c.ahora = el.valor.clone();
-                } else {
-                    if c.ahora.chars().count() + el.valor.chars().count() > MAX_CAMPO {
-                        return false;
-                    }
-                    c.ahora.push_str(&el.valor);
+        let cambio = aplica(c, a, &el.valor);
+        c.por_decir |= cambio && !c.canal.is_empty();
+        cambio
+    }
+}
+
+/// What one action does to the field it aims at, and whether it changed it.
+fn aplica(c: &mut Campo, a: Accion, valor: &str) -> bool {
+    match a {
+        Accion::Escribe => {
+            // A fresh field is showing an answer, not a sum in progress:
+            // a digit replaces it, an operator carries on from it.
+            let empieza_numero = valor
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit() || ch == '.' || ch == ',');
+            if c.fresco && empieza_numero {
+                c.ahora = valor.to_string();
+            } else {
+                if c.ahora.chars().count() + valor.chars().count() > MAX_CAMPO {
+                    return false;
                 }
+                c.ahora.push_str(valor);
+            }
+            c.fresco = false;
+            true
+        }
+        Accion::Borra => {
+            let antes = c.ahora.clone();
+            if c.reloj {
+                // Zero AND stopped: a stopwatch put back to zero while it
+                // is still running is one that cannot be read.
+                c.segundos = 0.0;
+                c.marcha = false;
+                c.ahora = reloj_escrito(0.0);
+            } else {
+                c.ahora = c.inicio.clone();
+            }
+            c.fresco = true;
+            antes != c.ahora || c.reloj
+        }
+        Accion::Retrocede => {
+            if c.ahora.is_empty() {
+                return false;
+            }
+            c.ahora.pop();
+            if c.ahora.is_empty() {
+                c.ahora = c.inicio.clone();
+                c.fresco = true;
+            } else {
                 c.fresco = false;
-                true
             }
-            Accion::Borra => {
-                let antes = c.ahora.clone();
-                if c.reloj {
-                    // Zero AND stopped: a stopwatch put back to zero while it
-                    // is still running is one that cannot be read.
-                    c.segundos = 0.0;
-                    c.marcha = false;
-                    c.ahora = reloj_escrito(0.0);
-                } else {
-                    c.ahora = c.inicio.clone();
-                }
-                c.fresco = true;
-                antes != c.ahora || c.reloj
+            true
+        }
+        Accion::Suma => {
+            // A tally is read as a number, not as a sum: a field holding
+            // «12+» is half-written arithmetic and `calcula` is what
+            // finishes it. A field that is not a number at all is left
+            // alone, for the same reason `calcula` leaves one alone --
+            // blanking what somebody typed is worse than doing nothing.
+            let (Some(paso), Some(n)) = (paso_de(valor), paso_de(&c.ahora)) else {
+                return false;
+            };
+            let r = lunarbar::calc::format(n + paso, false);
+            if r.chars().count() > MAX_CAMPO {
+                return false;
             }
-            Accion::Retrocede => {
-                if c.ahora.is_empty() {
+            let cambio = r != c.ahora;
+            c.ahora = r;
+            c.fresco = true;
+            cambio
+        }
+        Accion::Alterna => {
+            // Off is what the scene started it as, so a list that opens
+            // with one task already ticked can be unticked back to it;
+            // when the scene started it ON, off is empty, or the two
+            // states would be the same one and pressing would do nothing.
+            let apagado = if c.inicio == valor {
+                String::new()
+            } else {
+                c.inicio.clone()
+            };
+            c.ahora = if c.ahora == valor {
+                apagado
+            } else {
+                if valor.chars().count() > MAX_CAMPO {
                     return false;
                 }
-                c.ahora.pop();
-                if c.ahora.is_empty() {
-                    c.ahora = c.inicio.clone();
-                    c.fresco = true;
-                } else {
-                    c.fresco = false;
-                }
-                true
+                valor.to_string()
+            };
+            c.fresco = true;
+            true
+        }
+        Accion::Cuenta => {
+            // Only a clock can be started. A key aimed at an ordinary
+            // field does nothing rather than inventing a second meaning
+            // for it: the only behaviour there is, is the one declared.
+            if !c.reloj {
+                return false;
             }
-            Accion::Suma => {
-                // A tally is read as a number, not as a sum: a field holding
-                // «12+» is half-written arithmetic and `calcula` is what
-                // finishes it. A field that is not a number at all is left
-                // alone, for the same reason `calcula` leaves one alone --
-                // blanking what somebody typed is worse than doing nothing.
-                let (Some(paso), Some(n)) = (paso_de(&el.valor), paso_de(&c.ahora)) else {
-                    return false;
-                };
-                let r = lunarbar::calc::format(n + paso, false);
-                if r.chars().count() > MAX_CAMPO {
-                    return false;
-                }
-                let cambio = r != c.ahora;
-                c.ahora = r;
-                c.fresco = true;
-                cambio
+            c.marcha = !c.marcha;
+            true
+        }
+        // Ya atendido arriba, antes de buscar el campo: su destino es una
+        // lista.
+        Accion::Relee => false,
+        // **Escribir en el disco no es cosa del estado**, que es puro y se
+        // prueba sin tocar nada: es la ventana la que escribe, porque es
+        // la que puede pedir permiso para pisar un fichero y esperar la
+        // respuesta sin dejar de dibujar. Aqui no cambia nada.
+        Accion::Guarda => false,
+        Accion::Calcula => {
+            // The one sum a scene can ask for, worked out by lunarrun's
+            // own evaluator. A field that is not an expression is left
+            // exactly as it is: a calculator that blanks itself when you
+            // mistype has eaten what you typed.
+            let Some(v) = lunarbar::calc::eval(&c.ahora) else {
+                return false;
+            };
+            let r = lunarbar::calc::format(v, false);
+            if r.chars().count() > MAX_CAMPO {
+                return false;
             }
-            Accion::Alterna => {
-                // Off is what the scene started it as, so a list that opens
-                // with one task already ticked can be unticked back to it;
-                // when the scene started it ON, off is empty, or the two
-                // states would be the same one and pressing would do nothing.
-                let apagado = if c.inicio == el.valor {
-                    String::new()
-                } else {
-                    c.inicio.clone()
-                };
-                c.ahora = if c.ahora == el.valor {
-                    apagado
-                } else {
-                    if el.valor.chars().count() > MAX_CAMPO {
-                        return false;
-                    }
-                    el.valor.clone()
-                };
-                c.fresco = true;
-                true
-            }
-            Accion::Cuenta => {
-                // Only a clock can be started. A key aimed at an ordinary
-                // field does nothing rather than inventing a second meaning
-                // for it: the only behaviour there is, is the one declared.
-                if !c.reloj {
-                    return false;
-                }
-                c.marcha = !c.marcha;
-                true
-            }
-            // Ya atendido arriba, antes de buscar el campo: su destino es una
-            // lista.
-            Accion::Relee => false,
-            // **Escribir en el disco no es cosa del estado**, que es puro y se
-            // prueba sin tocar nada: es la ventana la que escribe, porque es
-            // la que puede pedir permiso para pisar un fichero y esperar la
-            // respuesta sin dejar de dibujar. Aqui no cambia nada.
-            Accion::Guarda => false,
-            Accion::Calcula => {
-                // The one sum a scene can ask for, worked out by lunarrun's
-                // own evaluator. A field that is not an expression is left
-                // exactly as it is: a calculator that blanks itself when you
-                // mistype has eaten what you typed.
-                let Some(v) = lunarbar::calc::eval(&c.ahora) else {
-                    return false;
-                };
-                let r = lunarbar::calc::format(v, false);
-                if r.chars().count() > MAX_CAMPO {
-                    return false;
-                }
-                let cambio = r != c.ahora;
-                c.ahora = r;
-                c.fresco = true;
-                cambio
-            }
+            let cambio = r != c.ahora;
+            c.ahora = r;
+            c.fresco = true;
+            cambio
         }
     }
 }
@@ -673,8 +741,9 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
             // «y» is the baseline, as in SVG, so the letters stand above it;
             // a quarter of the cap height below is where the tails go.
             let s = est.muestra(el).unwrap_or(&el.texto);
-            let ancho = lunarbar::draw::TEXT_ADVANCE * el.tam * s.chars().count() as f32;
-            (el.x, el.y - el.tam, ancho, el.tam * 1.25)
+            let tam = el.letra();
+            let ancho = lunarbar::draw::TEXT_ADVANCE * tam * s.chars().count() as f32;
+            (el.x, el.y - tam, ancho, tam * 1.25)
         }
     })
 }

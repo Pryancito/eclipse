@@ -898,7 +898,7 @@ fn main() {
     // compositor/X, so its libseat binds that reserved, shell-free VT instead of
     // sharing tty1 with the boot shell. The kernel then keeps the display on
     // tty7 once the session sets KD_GRAPHICS and returns to tty1 when it exits.
-    if matches!(desktop.as_str(), "labwc" | "xorg") {
+    if toma_la_pantalla(&desktop) {
         // `VT_WAITACTIVE` blocks until the switch lands, so this is a wait and
         // belongs in the timeline like any other.
         timed(
@@ -991,6 +991,12 @@ fn activate_graphics_vt() -> bool {
         libc::close(fd);
     }
     true
+}
+
+/// Whether this desktop draws on the graphics VT, so the boot has to move the
+/// display there first. All of them do; a typo in `desktop=` does not.
+fn toma_la_pantalla(desktop: &str) -> bool {
+    matches!(desktop, "labwc" | "xorg" | "helios")
 }
 
 /// Boot-path wrapper around [`activate_graphics_vt`] that logs the outcome.
@@ -2399,7 +2405,7 @@ fn start_service(svc: &mut Service) {
     // Last of the waits, and the only one about the GPU: by here seatd and the
     // input nodes are there, so the only thing left that the compositor needs
     // and may not have yet is the card itself.
-    if matches!(svc.name.as_str(), "labwc" | "xorg") {
+    if matches!(svc.name.as_str(), "labwc" | "xorg" | "helios-sesion") {
         wait_for_gpu_ready(&svc.name);
     }
     // Name an unrunnable `exec =` on the console: the child that fails execve

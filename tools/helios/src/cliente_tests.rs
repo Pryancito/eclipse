@@ -234,6 +234,7 @@ fn caja_de_prueba(fase: Fase) -> Caja {
         control: false,
         fase,
         creciendo: None,
+        abiertas: 0,
         respuesta: None,
         lang: Lang::current(),
         hecho: false,
@@ -593,4 +594,195 @@ fn el_marco_rodea_lo_senalado_sin_taparlo() {
         con_el_marco(&es, &est, 9).elementos.len(),
         es.elementos.len()
     );
+}
+
+/// Un sitio propio para los canales y la memoria, y uno cada vez: cuales son
+/// lo dice el entorno, que es uno por proceso.
+struct Sitio(
+    std::path::PathBuf,
+    #[allow(dead_code)] std::sync::MutexGuard<'static, ()>,
+);
+
+impl Sitio {
+    fn nuevo(nombre: &str) -> Sitio {
+        static PUERTA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let g = PUERTA.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("helios-cli-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // SAFETY: con la puerta cerrada nadie mas de este binario mira esto.
+        unsafe {
+            std::env::set_var("HELIOS_CANALES", d.join("canales"));
+            std::env::set_var("HELIOS_CACHE", d.join("cache"));
+        }
+        Sitio(d, g)
+    }
+}
+
+impl Drop for Sitio {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+        // SAFETY: como arriba, la puerta sigue cerrada.
+        unsafe {
+            std::env::remove_var("HELIOS_CANALES");
+            std::env::remove_var("HELIOS_CACHE");
+        }
+    }
+}
+
+/// Una cuenta con su boton: `extra` son elementos mas, y `canal` por donde habla.
+fn cuenta(canal: &str, extra: &str) -> String {
+    format!(
+        r##"{{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+        {{"tipo":"campo","x":10,"y":10,"ancho":280,"alto":40,"nombre":"n","texto":"0","canal":"{canal}"}},
+        {{"tipo":"boton","x":10,"y":100,"ancho":100,"alto":90,"texto":"+","accion":"suma","destino":"n","valor":"1"}}
+        {extra}],"ancho":300,"alto":200}}"##
+    )
+}
+
+fn ventana_de(json: &str, pasos: &[&str]) -> Ventana {
+    let (es, _) = Escena::leer_tolerante(json).unwrap();
+    let mut v = Ventana::nueva(
+        es,
+        pasos.iter().map(|p| p.to_string()).collect(),
+        json.into(),
+        Vec::new(),
+        None,
+        None,
+    );
+    (v.w, v.h) = (v.es.ancho, v.es.alto);
+    v
+}
+
+/// Pulsar el «+», este donde este despues de ajustar el lienzo.
+fn mas(v: &mut Ventana) {
+    let b =
+        v.es.elementos
+            .iter()
+            .find(|e| e.accion().is_some())
+            .unwrap();
+    let (x, y) = (b.x + 5.0, b.y + 5.0);
+    v.pulsa_en(x, y);
+}
+
+/// **Dos ventanas se hablan, por el camino de verdad**: se pulsa en una y la
+/// otra lo recoge EN SU VUELTA DEL BUCLE.
+///
+/// El estado sabia escuchar y su test lo probaba llamandolo; quien no lo
+/// llamaba nunca era la ventana, y salio asi en el #3395.
+#[test]
+fn lo_que_se_pulsa_en_una_ventana_lo_enseña_la_otra() {
+    let _s = Sitio::nuevo("hablan");
+    let j = cuenta("cuenta", "");
+    let (mut a, mut b) = (ventana_de(&j, &["a"]), ventana_de(&j, &["b"]));
+    assert!(!b.vuelta(0.0), "sin nada que oir no se repinta");
+    mas(&mut a);
+    mas(&mut a);
+    assert!(b.vuelta(0.1), "la otra tiene que repintarse");
+    assert_eq!(b.estado.valor("n"), Some("2"));
+    assert!(!b.vuelta(0.2), "y una sola vez");
+    // Y al reves, que un canal es de los dos.
+    mas(&mut b);
+    a.vuelta(0.3);
+    assert_eq!(a.estado.valor("n"), Some("3"));
+    // La que se abre ahora ya lo sabe antes de pintar nada.
+    assert_eq!(ventana_de(&j, &["c"]).estado.valor("n"), Some("3"));
+}
+
+/// **Afinar es un paso mas y deshacer lo quita.** La frase la escribe el
+/// cajetin, y la ventana no se enteraba: Super+− no hacia nada y lo guardado
+/// como programa era la escena sin afinar.
+#[test]
+fn afinar_añade_su_paso_y_lo_que_hay_en_pantalla_se_queda() {
+    let _s = Sitio::nuevo("afina");
+    let mut v = ventana_de(&cuenta("", ""), &["cuenta"]);
+    mas(&mut v);
+    let f = _s.0.join("afinada.json");
+    // El cajetin, con su propia manera de acabar.
+    let mut c = caja_de_prueba(Fase::Escribiendo);
+    c.pasos = vec!["cuenta".into()];
+    c.texto = "con una raya".into();
+    c.salida = Some(f.to_string_lossy().to_string());
+    c.abrir(&cuenta(
+        "",
+        r##",{"tipo":"rect","x":200,"y":100,"ancho":40,"alto":40,"giro":90}"##,
+    ));
+    let hecho = || std::process::Command::new("true").spawn().unwrap();
+    let recoge = |v: &mut Ventana| {
+        let t = Instant::now();
+        while v.hijo.is_some() && t.elapsed() < Duration::from_secs(10) {
+            v.vuelta(0.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    v.hijo = Some((hecho(), f.clone(), None));
+    recoge(&mut v);
+    assert_eq!(v.pasos, ["cuenta", "con una raya"]);
+    assert_eq!(v.estado.valor("n"), Some("1"), "la cuenta no se pierde");
+    assert!(v.animada, "lo que gira llego al afinar");
+
+    std::fs::write(&f, cuenta("", "")).unwrap();
+    v.hijo = Some((hecho(), f, Some(pasos_de("cuenta"))));
+    recoge(&mut v);
+    assert_eq!(v.pasos, ["cuenta"]);
+    assert_eq!(v.estado.valor("n"), Some("1"));
+    assert!(!v.animada);
+}
+
+/// **Crecer no se come la memoria, y la ventana nace del tamaño del plano.**
+#[test]
+fn una_ventana_que_crece_conserva_lo_guardado_y_el_lienzo_del_plano() {
+    let _s = Sitio::nuevo("crece");
+    let entera = cuenta("", "");
+    let mut v = ventana_de(&entera, &["lista"]);
+    mas(&mut v);
+    drop(v);
+    // La primera zona trae el lienzo del plano y un solo elemento.
+    let zona = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"rect","x":10,"y":10,"ancho":50,"alto":20}],"ancho":300,"alto":200}"##;
+    let (mut es, _) = Escena::leer_tolerante(zona).unwrap();
+    con_el_lienzo_del_plano(&mut es, zona);
+    assert_eq!((es.ancho, es.alto), (300, 200));
+    let f = _s.0.join("crece.json");
+    std::fs::write(&f, &entera).unwrap();
+    std::fs::write(f.with_extension("fin"), "").unwrap();
+    let mut v = Ventana::nueva(
+        es,
+        vec!["lista".into()],
+        zona.into(),
+        Vec::new(),
+        Some(f.to_string_lossy().to_string()),
+        None,
+    );
+    v.vuelta(0.0);
+    assert!(v.creciendo.is_none());
+    assert_eq!(v.estado.valor("n"), Some("1"), "lo de ayer sigue ahi");
+    v.recuerda();
+    assert_eq!(
+        ventana_de(&entera, &["lista"]).estado.valor("n"),
+        Some("1"),
+        "y no se ha pisado al guardar"
+    );
+}
+
+/// El cajetin se cierra de muchas maneras, y la ventana que crece tiene que
+/// enterarse de todas: con Esc se quedaba mirando su fichero para siempre.
+#[test]
+fn una_composicion_que_no_acaba_tambien_lo_dice() {
+    let s = Sitio::nuevo("fin");
+    let f = s.0.join("z.json");
+    std::fs::write(&f, "{}").unwrap();
+    let mut c = caja_de_prueba(Fase::Componiendo(Instant::now(), None));
+    let mut hijo = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = hijo.id();
+    assert!(hijo.try_wait().unwrap().is_none());
+    c.creciendo = Some((f.clone(), hijo));
+    c.deja_de_crecer(None).unwrap();
+    assert!(f.with_extension("fin").exists());
+    assert!(c.creciendo.is_none(), "lo siguiente abre otra ventana");
+    // SAFETY: es el `sleep` de aqui arriba.
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
 }

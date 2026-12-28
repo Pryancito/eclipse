@@ -133,3 +133,29 @@ fn guardar_escribe_de_una_pieza_y_dice_si_el_fichero_ya_estaba() {
     guarda("listas/compra.txt", "x").unwrap();
     assert!(existe("listas/compra.txt"));
 }
+
+/// Una tuberia o un dispositivo no se leen: `/dev/zero` no se acaba nunca, y
+/// una tuberia sin nadie al otro lado deja la ventana colgada al abrirse.
+#[test]
+fn lo_que_no_es_un_fichero_no_se_lee() {
+    assert!(lineas("/dev/zero").unwrap_err().contains("not a file"));
+    // Y uno de `/proc`, que dice que mide cero, si.
+    assert!(!lineas("/proc/self/status").unwrap().is_empty());
+}
+
+/// Pisar un fichero no le cambia ni los permisos ni el sitio.
+#[test]
+fn guardar_encima_respeta_los_permisos_y_los_enlaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::nueva("permisos");
+    let real = d.0.join("secreto.txt");
+    std::fs::write(&real, "viejo").unwrap();
+    std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let enlace = d.0.join("enlace.txt");
+    std::os::unix::fs::symlink(&real, &enlace).unwrap();
+    guarda(enlace.to_str().unwrap(), "nuevo").unwrap();
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), "nuevo\n");
+    let modo = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+    assert_eq!(modo, 0o600);
+    assert!(std::fs::symlink_metadata(&enlace).unwrap().is_symlink());
+}
