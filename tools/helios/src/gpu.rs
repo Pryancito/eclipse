@@ -310,7 +310,7 @@ fn prueba_cada_tarjeta() -> Vec<(String, Result<(), String>)> {
             let r = pollster::block_on(a.request_device(&wgpu::DeviceDescriptor {
                 label: Some("helios --gpu"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits: crate::tarjeta::limites(a.limits()),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 trace: wgpu::Trace::Off,

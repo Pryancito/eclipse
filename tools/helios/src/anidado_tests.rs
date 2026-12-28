@@ -1443,6 +1443,53 @@ fn dos_ventanas_se_ven_las_dos_y_cada_una_en_su_sitio() {
     assert_eq!(en(bx, by), verde, "la de arriba no se ve");
 }
 
+/// Ctrl+Alt+Retroceso termina la sesion, y SOLO la sesion: dentro de una
+/// ventana de labwc la tecla es del programa.
+#[test]
+fn ctrl_alt_retroceso_sale_solo_de_la_sesion() {
+    const CTRL: u32 = 29;
+    const ALT: u32 = 56;
+    const RETROCESO: u32 = 14;
+    for (escritorio, sale) in [(true, Some(Orden::Salir)), (false, None)] {
+        let mut b = Banco::nuevo();
+        b.servidor.escritorio = escritorio;
+        assert_eq!(b.servidor.tecla(RETROCESO, true, 1), None, "a secas");
+        b.servidor.tecla(RETROCESO, false, 2);
+        b.servidor.tecla(CTRL, true, 3);
+        b.servidor.tecla(ALT, true, 4);
+        assert_eq!(b.servidor.tecla(RETROCESO, true, 5), sale);
+    }
+}
+
+/// Pulsar dentro y soltar fuera: el soltar tiene que llegar, o el programa se
+/// queda con el boton apretado y todo lo que pase por encima lo selecciona.
+#[test]
+fn el_soltar_llega_aunque_el_raton_haya_salido() {
+    let mut b = Banco::nuevo();
+    let qh = b.queue.handle();
+    let _reg = b.conn.display().get_registry(&qh, ());
+    b.bombea();
+    b.servidor.escritorio = true;
+    let _raton = b.visita.asiento.clone().unwrap().get_pointer(&qh, ());
+    ventana_de_color(&mut b, [1, 2, 3, 0xff], 40, 30);
+    let (x, y) = {
+        let m = b.servidor.ventanas.last().expect("sin ventana");
+        (m.x as f64, m.y as f64)
+    };
+    b.servidor.raton_en(400, 400, x + 5.0, y + 5.0, 1);
+    b.servidor.raton_boton(0x110, true, 2);
+    b.servidor.raton_en(400, 400, 399.0, 399.0, 3);
+    assert!(b.servidor.donde.is_none(), "el raton sigue dentro");
+    b.servidor.raton_boton(0x110, false, 4);
+    b.bombea();
+    assert_eq!(b.visita.botones, vec![(0x110, true), (0x110, false)]);
+    // Y una pulsacion que empezo fuera no le llega entera ni a medias.
+    b.servidor.raton_boton(0x110, true, 5);
+    b.servidor.raton_boton(0x110, false, 6);
+    b.bombea();
+    assert_eq!(b.visita.botones.len(), 2);
+}
+
 /// Pulsar en una ventana la levanta: sin esto, con dos abiertas solo se puede
 /// escribir en la ultima que se abrio, para siempre.
 #[test]

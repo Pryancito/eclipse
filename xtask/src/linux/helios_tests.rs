@@ -176,14 +176,83 @@ fn si_helios_se_cuelga_sin_pintar_la_sesion_cae_a_labwc() {
 }
 
 #[test]
-fn si_helios_pinta_la_sesion_es_suya() {
-    // It says it painted, then ends: labwc must NOT take over, or every
-    // Helios session would end up being labwc.
+fn si_helios_pinta_la_sesion_es_suya_y_al_acabar_vuelve_labwc() {
+    // While it lives, nobody else: the fake looks for labwc's mark just
+    // before ending, and says so if it is already there.
     let (cayo, _) = corre_el_envoltorio(
         "pinta",
-        Some("touch \"${HELIOS_VIVO:-/run/helios-vivo}\"; sleep 1"),
+        Some(
+            "touch \"$HELIOS_VIVO\"; sleep 1; \
+             [ -e \"$HELIOS_RAIZ/labwc-arranco\" ] && touch \"$HELIOS_RAIZ/tmp/a-la-vez\"; \
+             [ ! -e \"$HELIOS_RAIZ/tmp/a-la-vez\" ] || rm -f \"$HELIOS_RAIZ/labwc-arranco\"; exit 3",
+        ),
     );
-    assert!(!cayo, "labwc se quedo con una sesion que Helios si pintaba");
+    // And when it ends, by the exit key or by a crash, the screen is labwc's.
+    assert!(cayo, "la sesion acabo y no volvio labwc");
+}
+
+/// A shutdown stops Helios and starts nobody: labwc taking the screen in the
+/// middle of a power-off is a machine that does not turn off.
+#[test]
+fn al_apagar_no_arranca_labwc() {
+    let caja = caja("apaga");
+    write_session_wrapper(&caja);
+    let bin = caja.join("bin");
+    let local = caja.join("usr/local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&local).unwrap();
+    fs::create_dir_all(caja.join("tmp")).unwrap();
+    let marca = caja.join("labwc-arranco");
+    let pid = caja.join("pid");
+    for (sitio, cuerpo) in [
+        (local.join("labwc"), format!("touch {}", marca.display())),
+        (
+            bin.join("heliosc"),
+            format!(
+                "echo $$ >{}; touch \"$HELIOS_VIVO\"; exec sleep 60",
+                pid.display()
+            ),
+        ),
+    ] {
+        fs::write(&sitio, format!("#!/bin/sh\n{cuerpo}\n")).unwrap();
+        fs::set_permissions(
+            &sitio,
+            <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let mut hijo = std::process::Command::new("sh")
+        .arg(caja.join("eclipse-helios-sesion"))
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("HELIOS_RAIZ", &caja)
+        .env("HELIOS_VIVO", caja.join("vivo"))
+        .spawn()
+        .unwrap();
+    // Until the wrapper says the session is Helios': the trap is set next.
+    let log = caja.join("tmp/helios-sesion.log");
+    for _ in 0..100 {
+        if fs::read_to_string(&log).is_ok_and(|l| l.contains("la sesion es suya")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &hijo.id().to_string()])
+        .status();
+    let fin = hijo.wait().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let helios = fs::read_to_string(&pid).unwrap();
+    let vive = std::path::Path::new("/proc")
+        .join(helios.trim())
+        .join("cmdline");
+    assert_eq!(fin.code(), Some(143));
+    assert!(!marca.exists(), "labwc arranco en mitad del apagado");
+    assert!(
+        fs::read(vive).map_or(true, |c| c.is_empty()),
+        "Helios siguio vivo despues del apagado"
+    );
+    let _ = fs::remove_dir_all(&caja);
 }
 
 /// `heliosc` is not one of the two in [`BINARIOS`]: it is copied when it is

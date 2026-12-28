@@ -97,7 +97,10 @@ fn lanza(o: helios::anidado::Orden, socket: &str) {
         helios::anidado::Orden::Soltada
         | helios::anidado::Orden::Siguiente
         | helios::anidado::Orden::Cierra
-        | helios::anidado::Orden::Maximiza => return,
+        | helios::anidado::Orden::Maximiza
+        // La sesion la atiende antes de llegar aqui, y dentro de una ventana
+        // de labwc no se da.
+        | helios::anidado::Orden::Salir => return,
         // The desktop's own wrapper, which is what every other path to a
         // terminal in Eclipse goes through (it finds foot, fixes the locale
         // and keeps a log). `HELIOSC_TERMINAL` for anyone who wants another.
@@ -160,7 +163,7 @@ fn main() {
     }
 
     if sesion {
-        return en_la_maquina(ancho, alto);
+        std::process::exit(en_la_maquina(ancho, alto));
     }
 
     // The server first: if the socket cannot be opened there is no point in
@@ -215,6 +218,7 @@ fn main() {
         hecho: false,
         pinta: true,
         entrada: Vec::new(),
+        pulsadas: Vec::new(),
         inhibidor: None,
     };
     let mut queue = conn.new_event_queue();
@@ -381,6 +385,8 @@ struct Marco {
     hecho: bool,
     pinta: bool,
     entrada: Vec<Entrada>,
+    /// Las teclas pulsadas ahora, para soltarlas al perder el foco.
+    pulsadas: Vec<u32>,
     /// The outer compositor's shortcut inhibitor, if it has one. Without it
     /// labwc answers Super+Enter and Super+space itself and the keys never
     /// reach this window, so Helios' own two keys would do nothing inside.
@@ -569,6 +575,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Marco {
         _: &Connection,
         _: &QueueHandle<Marco>,
     ) {
+        // **Al irse el foco se sueltan las que hubiera pulsadas**: su soltar le
+        // llega a la otra ventana, y el Super o el Alt con el que se cambio de
+        // ventana se quedaba puesto aqui dentro para siempre.
+        if let wl_keyboard::Event::Leave { .. } = ev {
+            for key in st.pulsadas.drain(..) {
+                st.entrada.push(Entrada::Tecla(key, false, 0));
+            }
+            return;
+        }
         // Every key belongs to the nested client, this window keeps none for
         // itself, and the modifiers are not forwarded: smithay keeps the xkb
         // state from the keys themselves, so sending labwc's modifier state
@@ -580,11 +595,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Marco {
             ..
         } = ev
         {
-            st.entrada.push(Entrada::Tecla(
-                key,
-                estado == wl_keyboard::KeyState::Pressed,
-                time,
-            ));
+            let pulsada = estado == wl_keyboard::KeyState::Pressed;
+            st.pulsadas.retain(|&k| k != key);
+            if pulsada {
+                st.pulsadas.push(key);
+            }
+            st.entrada.push(Entrada::Tecla(key, pulsada, time));
         }
     }
 }
@@ -672,7 +688,7 @@ wayland_client::delegate_noop!(Marco: ignore inhibit::zwp_keyboard_shortcuts_inh
 /// labwc without it. A Helios that comes up and never draws must not be
 /// allowed to keep the screen.
 #[cfg(feature = "sesion")]
-fn en_la_maquina(_ancho: u32, _alto: u32) {
+fn en_la_maquina(_ancho: u32, _alto: u32) -> i32 {
     use helios::pantalla::{Hecho, Pantalla, Teclas};
     use smithay::backend::session::libseat::LibSeatSession;
 
@@ -774,16 +790,19 @@ fn en_la_maquina(_ancho: u32, _alto: u32) {
         }
         if display.dispatch_clients(&mut servidor).is_err() {
             eprintln!("heliosc: el display de Wayland se cayo");
-            return;
+            return 1;
         }
         let t = t0.elapsed().as_millis() as u32;
         for h in teclas.lee() {
             match h {
-                Hecho::Tecla(code, pulsada) => {
-                    if let Some(o) = servidor.tecla(code, pulsada, t) {
-                        lanza(o, &nombre);
+                Hecho::Tecla(code, pulsada) => match servidor.tecla(code, pulsada, t) {
+                    Some(helios::anidado::Orden::Salir) => {
+                        eprintln!("heliosc: Ctrl+Alt+Retroceso, la sesion vuelve a labwc");
+                        return 0;
                     }
-                }
+                    Some(o) => lanza(o, &nombre),
+                    None => {}
+                },
                 Hecho::Mueve(dx, dy) => {
                     donde = helios::pantalla::mueve_el_puntero(donde, (dx, dy), ancho, alto);
                     servidor.raton_en(ancho, alto, donde.0, donde.1, t);
@@ -813,7 +832,7 @@ fn en_la_maquina(_ancho: u32, _alto: u32) {
             Ok(None) => {}
             Err(e) => {
                 eprintln!("heliosc: no se pudo pintar: {e}");
-                return;
+                return 1;
             }
         }
         servidor.listo(t);
@@ -838,10 +857,10 @@ fn en_la_maquina(_ancho: u32, _alto: u32) {
 /// Without the `sesion` feature there is no back end to take the machine
 /// with, and saying so is better than an option that quietly does nothing.
 #[cfg(not(feature = "sesion"))]
-fn en_la_maquina(_ancho: u32, _alto: u32) {
+fn en_la_maquina(_ancho: u32, _alto: u32) -> i32 {
     eprintln!(
         "heliosc: este binario no trae la sesion de Helios.\n\
          Se construye con «--features sesion» (DRM, libinput y libseat)."
     );
-    std::process::exit(1);
+    1
 }

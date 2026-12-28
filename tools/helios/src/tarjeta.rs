@@ -28,9 +28,20 @@ const ATLAS: u32 = 2048;
 /// somewhere harmless to point.
 const BLANCO: (u32, char) = (0, '\0');
 
+/// What is asked of the card: little, except for the size of a texture.
+///
+/// `downlevel_defaults` stops at 2048 pixels on a side, and a window is a
+/// texture: maximised on a 2560 monitor it went over, and wgpu closed the
+/// window. The size is asked for as large as the card itself says.
+pub fn limites(suyos: wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits::downlevel_defaults().using_resolution(suyos)
+}
+
 /// The card, the window's surface on it, and what it takes to draw a frame.
 pub struct Grafico {
     dispositivo: wgpu::Device,
+    /// Encendida, esta tarjeta ya no pinta mas y la ventana sigue por CPU.
+    rota: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cola: wgpu::Queue,
     superficie: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -203,12 +214,28 @@ impl Grafico {
             pollster::block_on(adaptador.request_device(&wgpu::DeviceDescriptor {
                 label: Some("helios"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits: limites(adaptador.limits()),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 trace: wgpu::Trace::Off,
             }))
             .map_err(|e| format!("it refused a device ({e})"))?;
+        let lado = dispositivo.limits().max_texture_dimension_2d;
+        if w.max(h) > lado {
+            return Err(format!(
+                "it draws up to {lado} pixels on a side and this window is {w}x{h}"
+            ));
+        }
+        // **Un error de la tarjeta no puede cerrar la ventana.** Sin nadie que
+        // los recoja, wgpu entra en panico con el primero; asi se dice y el
+        // cuadro siguiente lo pinta la CPU.
+        let rota = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let avisa = rota.clone();
+        dispositivo.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if !avisa.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("helios: the card failed ({e}); the CPU draws from here on");
+            }
+        }));
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -425,6 +452,7 @@ impl Grafico {
         let buf_letras = Buf::nuevo(&dispositivo, 64 * 1024);
         let mut g = Self {
             dispositivo,
+            rota,
             cola,
             superficie,
             config,
@@ -526,6 +554,11 @@ impl Grafico {
 
     /// The window changed size.
     pub fn redimensiona(&mut self, w: u32, h: u32) {
+        // Mas grande de lo que la tarjeta pinta: que siga la CPU.
+        if w.max(h) > self.dispositivo.limits().max_texture_dimension_2d {
+            self.rota.store(true, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         if w == 0 || h == 0 || (w == self.config.width && h == self.config.height) {
             return;
         }
@@ -541,6 +574,9 @@ impl Grafico {
     /// to the CPU painter for good: a surface that is gone does not come
     /// back, and a window that shows nothing is the worst outcome of all.
     pub fn pinta(&mut self, es: &Escena, m: &Medidas, est: &Estado) -> bool {
+        if self.rota.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
         self.cuadro.clear((0, 0, 0));
         pintor::pintar(&mut self.cuadro, es, m, est);
         self.atlas_al_dia();
@@ -622,7 +658,9 @@ impl Grafico {
         }
         self.cola.submit(Some(orden.finish()));
         marco.present();
-        true
+        // An error found while drawing THIS frame counts for it: a still
+        // window draws one frame, and there may be no other to notice in.
+        !self.rota.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The next frame to draw into, with one retry.
