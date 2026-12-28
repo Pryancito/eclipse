@@ -608,6 +608,58 @@ fn lo_que_no_sabe(palabra: &str, r: helios::escena::Rendicion) -> Respuesta {
     }
 }
 
+/// **Preguntarle si no sabe, ahora que hay motivo para preguntarlo.**
+///
+/// Lo que llega aqui es una escena que `relleno::parece_relleno` ha señalado:
+/// un dibujo hecho con las letras de la palabra o con la ventana que habia
+/// delante, que es lo que escribe un modelo que no ha entendido nada y solo
+/// puede dibujar.
+///
+/// **Hasta aqui no se le habia dejado rendirse**, y por una razon que costo un
+/// dia aprender: con la puerta abierta de entrada se rendia ante «calculadora»
+/// (lo vio Moebius el 28-dic), porque rendirse son cuatro palabras y componer
+/// son cien elementos. Ahora se le abre con la escena sospechosa delante, que
+/// es cuando la pregunta significa algo.
+///
+/// Cuesta una generacion, y **solo se paga en el caso malo**. Si tampoco esta
+/// vez dice que no sabe, vale la escena nueva si ya no parece relleno; si no,
+/// lo que se enseña es lo que Helios dedujo, que es lo que habia antes de esto.
+fn pregunta_si_no_sabe(
+    st: &Estado,
+    palabra: &str,
+    enc: &ollama::Encargo,
+    deducido: helios::escena::Rendicion,
+    avisa: &mut dyn FnMut(helios::ollama::Avance),
+) -> Respuesta {
+    eprintln!(
+        "heliosd: «{palabra}»: what it composed looks like filler ({}); asking it whether it knows",
+        deducido.porque.nombre()
+    );
+    let otra = ollama::Encargo {
+        rendirse: true,
+        correccion: Some(
+            "what you composed is made out of the letters of the word, or out of the              window that had the focus, which is what a scene looks like when the              thing asked for means nothing to you. If that is what happened, say so              now instead of drawing it"
+                .into(),
+        ),
+        ..enc.clone()
+    };
+    match ollama::generar(&st.cfg, &otra, avisa) {
+        // Lo dijo el: su motivo y sus palabras, que es lo que pidio Moebius.
+        Err(e) if e.no_sabe.is_some() => el_no_se(palabra, e),
+        Ok(g) if relleno::parece_relleno(&g.escena, palabra, &enc.foco_titulo).is_none() => {
+            eprintln!("heliosd: «{palabra}»: the second try is a scene, not filler");
+            // **No se cachea**: la primera salio relleno y la buena ha costado
+            // dos generaciones, pero lo que importa es que se vea.
+            Respuesta::Escena {
+                escena: g.json,
+                de_cache: false,
+                ms: g.ms,
+            }
+        }
+        _ => lo_que_no_sabe(palabra, deducido),
+    }
+}
+
 fn servir(
     st: &Estado,
     pet: &Peticion,
@@ -620,6 +672,7 @@ fn servir(
         foco_app,
         de_nuevo,
         sobre,
+        retoca,
         imagenes,
     } = pet
     else {
@@ -684,6 +737,11 @@ fn servir(
             }
         }
     }
+    // **Un retoque sin escena de partida no es un retoque**: lo que se
+    // señalo esta en esa escena, y sin ella el numero no apunta a nada.
+    let retoca = retoca
+        .filter(|_| !sobre.trim().is_empty())
+        .map(|c| c as usize);
     let mut correccion: Option<String> = None;
     // Lo que de verdad sale hacia el modelo, que es lo que hay que poder
     // comparar con lo que se esperaba: cuantas imagenes mira y si lo que se le
@@ -751,6 +809,10 @@ fn servir(
             miradas: miradas.clone(),
             correccion: correccion.clone(),
             dentro: None,
+            retoca,
+            // **La puerta del «no se», cerrada aqui.** Se abre luego, y solo si
+            // lo que compuso parece relleno: ver `pregunta_si_no_sabe`.
+            rendirse: false,
             revisando: false,
         };
         // Si detras viene una revision, esta generacion es la primera de dos.
@@ -789,7 +851,7 @@ fn servir(
                 // titulo es, con razon, el de la ventana que esta delante.
                 if sobre.trim().is_empty() {
                     if let Some(r) = relleno::parece_relleno(&g.escena, palabra, foco_titulo) {
-                        return lo_que_no_sabe(palabra, r);
+                        return pregunta_si_no_sabe(st, palabra, &enc, r, avisa);
                     }
                 }
                 // Y la vuelta que da un humano: mirar lo que salio. Una
@@ -867,6 +929,7 @@ mod tests {
             foco_app: String::new(),
             de_nuevo: false,
             sobre: String::new(),
+            retoca: None,
         };
         let Peticion::Escena { palabra, .. } = &vacia else {
             unreachable!()
@@ -914,6 +977,46 @@ mod tests {
         }
     }
 
+    /// **Un retoque sin escena de partida se pasa por alto.**
+    ///
+    /// Lo que se señalo esta en esa escena: sin ella, el numero no apunta a
+    /// nada, y darselo al modelo como si apuntara seria pedirle que cambiara
+    /// un elemento de una escena que todavia no existe.
+    #[test]
+    fn un_retoque_sin_escena_de_partida_no_es_un_retoque() {
+        let pet = Peticion::Escena {
+            palabra: "esto".into(),
+            foco_titulo: String::new(),
+            foco_app: String::new(),
+            de_nuevo: false,
+            sobre: String::new(),
+            retoca: Some(2),
+            imagenes: Vec::new(),
+        };
+        let Peticion::Escena { sobre, retoca, .. } = &pet else {
+            unreachable!()
+        };
+        assert_eq!(
+            retoca.filter(|_| !sobre.trim().is_empty()),
+            None,
+            "un retoque sin escena de partida llego al modelo"
+        );
+        // Y con escena de partida si vale.
+        let con = Peticion::Escena {
+            palabra: "esto".into(),
+            foco_titulo: String::new(),
+            foco_app: String::new(),
+            de_nuevo: false,
+            sobre: r#"{"titulo":"t"}"#.into(),
+            retoca: Some(2),
+            imagenes: Vec::new(),
+        };
+        let Peticion::Escena { sobre, retoca, .. } = &con else {
+            unreachable!()
+        };
+        assert_eq!(retoca.filter(|_| !sobre.trim().is_empty()), Some(2));
+    }
+
     fn con_imagenes(imagenes: Vec<String>) -> Peticion {
         Peticion::Escena {
             palabra: "esto".into(),
@@ -921,6 +1024,7 @@ mod tests {
             foco_app: String::new(),
             de_nuevo: true,
             sobre: String::new(),
+            retoca: None,
             imagenes,
         }
     }

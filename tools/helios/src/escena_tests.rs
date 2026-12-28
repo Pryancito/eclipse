@@ -1385,3 +1385,74 @@ fn una_lista_se_nombra_y_el_relee_apunta_a_ella() {
     let e = Escena::leer(&sin).unwrap_err();
     assert!(e.contains("needs a «nombre»"), "{e}");
 }
+
+/// **La gramatica de UN elemento son las formas y nada mas.**
+///
+/// Es lo que hace posible arreglar señalando (lo pidio Moebius el 28-dic): con
+/// un elemento por toda gramatica, el modelo **no puede** devolver una escena
+/// ni tocar los demas elementos. Pedirselo en la instruccion seria un ruego.
+#[test]
+fn el_esquema_de_un_elemento_no_deja_escribir_una_escena() {
+    let e = esquema_de_un_elemento();
+    assert!(e["properties"].is_null(), "{e}");
+    assert!(e["type"].is_null(), "{e}");
+    let formas = e["anyOf"].as_array().expect("sin formas");
+    assert_eq!(formas.len(), Tipo::ALL.len());
+    // Cada una fija su forma en la primera clave, igual que dentro de una
+    // escena: es la misma tabla, no otra copia que se pueda separar de ella.
+    for (f, t) in formas.iter().zip(Tipo::ALL) {
+        assert_eq!(f["properties"]["tipo"]["enum"][0], t.nombre());
+    }
+}
+
+/// Retocar cambia UNO y deja los demas donde estaban.
+#[test]
+fn retocar_cambia_un_elemento_y_no_toca_los_otros() {
+    let (es, _) = Escena::leer_tolerante(
+        r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+            {"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10},
+            {"tipo":"boton","x":20,"y":20,"ancho":40,"alto":20,"texto":"7"},
+            {"tipo":"texto","x":5,"y":90,"texto":"hola"}],"ancho":200,"alto":120}"##,
+    )
+    .expect("no se leyo");
+    let mut nuevo = es.elementos[1].clone();
+    nuevo.ancho = 90.0;
+    let (otra, _) = es.retocada(1, nuevo).expect("no se pudo retocar");
+    assert_eq!(otra.elementos.len(), 3);
+    assert_eq!(otra.elementos[1].ancho, 90.0);
+    assert_eq!(otra.elementos[0], es.elementos[0]);
+    assert_eq!(otra.elementos[2], es.elementos[2]);
+    // Un sitio que no existe no retoca nada, y lo dice.
+    assert!(es.retocada(9, es.elementos[0].clone()).is_err());
+}
+
+/// **Y lo que sale se revisa**: un elemento bueno puede dejar una escena que no
+/// lo es, y entonces quien llama se queda con la que estaba en pantalla.
+#[test]
+fn un_retoque_que_rompe_la_escena_se_rechaza() {
+    let (es, _) = Escena::leer_tolerante(
+        r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+            {"tipo":"campo","x":0,"y":0,"ancho":80,"alto":20,"nombre":"p","texto":""},
+            {"tipo":"boton","x":0,"y":30,"ancho":40,"alto":20,"texto":"7","accion":"escribe","destino":"p","valor":"7"}],
+            "ancho":200,"alto":120}"##,
+    )
+    .expect("no se leyo");
+    // El campo que la tecla usa, convertido en un dibujo sin nombre: la tecla
+    // se queda apuntando a nada.
+    let mut sin_nombre = es.elementos[0].clone();
+    sin_nombre.tipo = "rect".into();
+    sin_nombre.nombre = String::new();
+    let r = es.retocada(0, sin_nombre);
+    // O lo arregla el saneado, o se rechaza; lo que no puede es salir una
+    // escena con una tecla que apunta a un campo que ya no esta.
+    if let Ok((otra, _)) = r {
+        for el in &otra.elementos {
+            if let Some(d) = el.accion().map(|_| el.destino.clone()) {
+                assert!(
+                    d.is_empty() || otra.elementos.iter().any(|c| c.es_campo() && c.nombre == d),
+                    "quedo una tecla apuntando a «{d}»"
+                );
+            }
+        }
+    }
+}

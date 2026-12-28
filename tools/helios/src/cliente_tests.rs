@@ -227,6 +227,7 @@ fn caja_de_prueba(fase: Fase) -> Caja {
         tops: Vec::new(),
         texto: String::new(),
         sobre: String::new(),
+        retoca: None,
         pasos: Vec::new(),
         salida: None,
         imagenes: Vec::new(),
@@ -557,4 +558,39 @@ fn afinar_no_abre_una_ventana_que_crece() {
     assert!(c.creciendo.is_none(), "no hay ventana que crezca");
     assert!(!salida.exists(), "y la escena a medias no se le manda");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **El marco de lo señalado se añade solo al pintar.**
+///
+/// Lo pidio Moebius el 28-dic: arreglar señalando. Lo que se señala hay que
+/// verlo. Va como un elemento mas, de la forma `marco`, **al final y por
+/// fuera** de la caja del elemento: asi lo dibujan igual el pintor de la
+/// tarjeta y el de la CPU, y no tapa lo que enseña.
+#[test]
+fn el_marco_rodea_lo_senalado_sin_taparlo() {
+    let (es, _) = Escena::leer_tolerante(
+        r##"{"titulo":"t","fondo":"#101010","frente":"#e8e8e8","elementos":[
+            {"tipo":"rect","x":0,"y":0,"ancho":200,"alto":120},
+            {"tipo":"boton","x":20,"y":30,"ancho":40,"alto":20,"texto":"7"}],
+            "ancho":200,"alto":120}"##,
+    )
+    .expect("no se leyo");
+    let est = helios::estado::Estado::nueva(&es);
+    let con = con_el_marco(&es, &est, 1);
+    assert_eq!(con.elementos.len(), es.elementos.len() + 1);
+    let m = con.elementos.last().unwrap();
+    assert_eq!(m.tipo, "marco");
+    // Por fuera: empieza antes y mide mas que lo que rodea.
+    assert!(m.x < 20.0 && m.y < 30.0);
+    assert!(m.ancho > 40.0 && m.alto > 20.0);
+    // En el color del texto de la escena, que es el que se ve sobre su fondo.
+    assert_eq!(m.color, "#e8e8e8");
+    // Y no es un control: no se traga un clic ni se empareja con nada.
+    assert!(m.nombre.is_empty() && m.accion().is_none());
+    // Señalar lo que no existe no añade nada, en vez de dibujar un marco
+    // suelto en una esquina.
+    assert_eq!(
+        con_el_marco(&es, &est, 9).elementos.len(),
+        es.elementos.len()
+    );
 }

@@ -592,3 +592,27 @@ fn una_lista_enseña_el_fichero_y_la_tecla_lo_vuelve_a_leer() {
     unsafe { std::env::remove_var("HELIOS_ARCHIVOS") };
     drop(guard);
 }
+
+/// **Señalar vale para CUALQUIER elemento, tenga accion o no.**
+///
+/// Lo pidio Moebius el 28-dic: arreglar señalando. Un rotulo o una raya se
+/// pueden querer cambiar igual que una tecla; lo que no se puede es pulsarlos,
+/// y por eso esto no es `pulsado`.
+#[test]
+fn senalar_coge_el_de_arriba_aunque_no_sea_un_boton() {
+    let (es, _) = Escena::leer_tolerante(
+        r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+            {"tipo":"rect","x":0,"y":0,"ancho":100,"alto":100,"accion":"borra","destino":"p"},
+            {"tipo":"texto","x":10,"y":40,"texto":"siete","tam":20}],
+            "ancho":200,"alto":120}"##,
+    )
+    .expect("no se leyo");
+    let est = Estado::nueva(&es);
+    // Sobre la etiqueta: la etiqueta, que es la de arriba, aunque no haga nada
+    // al pulsarla.
+    assert_eq!(senalado(&es, &est, 14.0, 30.0), Some(1));
+    // Donde solo esta el rectangulo: el rectangulo.
+    assert_eq!(senalado(&es, &est, 90.0, 90.0), Some(0));
+    // Y fuera de todo no se señala nada, que es como se quita la señal.
+    assert_eq!(senalado(&es, &est, 150.0, 110.0), None);
+}

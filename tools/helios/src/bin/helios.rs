@@ -346,22 +346,39 @@ fn avisa(nombre: &str, bien: bool) {
 }
 
 /// The scene for a word, from the server.
-fn escena_de_palabra(
-    palabra: &str,
-    titulo: &str,
-    app: &str,
+/// Lo que el cliente le pide al servidor, en una pieza.
+///
+/// Un struct y no siete parametros sueltos, por lo mismo que
+/// [`helios::ollama::Encargo`]: la lista crecio con el foco, con la escena que
+/// se afina, con las imagenes y con el elemento señalado, y siete valores
+/// seguidos en una llamada son siete sitios donde poner uno en el hueco de
+/// otro sin que el compilador diga nada.
+#[derive(Clone, Debug, Default)]
+struct Pide {
+    /// La cadena entera de pasos, que es lo que el servidor cachea.
+    palabra: String,
+    /// La ventana que tenia el foco: su titulo y su app id.
+    titulo: String,
+    app: String,
+    /// Saltarse la cache y componer otra vez.
     de_nuevo: bool,
-    sobre: &str,
-    imagenes: &[String],
-    cuenta: &mut dyn FnMut(Nueva),
-) -> Result<String, String> {
+    /// La escena que hay que cambiar, o vacio para componer de cero.
+    sobre: String,
+    /// **El elemento señalado**, cuando lo que se pide es cambiar solo ese.
+    retoca: Option<u32>,
+    /// Las imagenes que el modelo tiene que mirar, por su ruta.
+    imagenes: Vec<String>,
+}
+
+fn escena_de_palabra(p: &Pide, cuenta: &mut dyn FnMut(Nueva)) -> Result<String, String> {
     let pet = Peticion::Escena {
-        palabra: palabra.to_string(),
-        foco_titulo: titulo.to_string(),
-        foco_app: app.to_string(),
-        de_nuevo,
-        sobre: sobre.to_string(),
-        imagenes: imagenes.to_vec(),
+        palabra: p.palabra.clone(),
+        foco_titulo: p.titulo.clone(),
+        foco_app: p.app.clone(),
+        de_nuevo: p.de_nuevo,
+        sobre: p.sobre.clone(),
+        retoca: p.retoca,
+        imagenes: p.imagenes.clone(),
     };
     match pedir(&pet, cuenta)? {
         Respuesta::Escena { escena, .. } => Ok(escena),
@@ -526,6 +543,7 @@ fn main() {
     let mut de_nuevo = false;
     let mut sobre: Option<String> = None;
     let mut salida: Option<String> = None;
+    let mut retoca: Option<u32> = None;
     let mut pasos: Vec<String> = Vec::new();
     let mut imagenes: Vec<String> = Vec::new();
     let mut i = 0;
@@ -549,6 +567,9 @@ fn main() {
             // Imagenes que el modelo tiene que mirar, una por bandera.
             "--imagen" => imagenes.push(valor()),
             "--sobre" => sobre = Some(valor()),
+            // **El elemento señalado**: solo ese cambia. Lo pone la ventana
+            // cuando se ha pinchado uno con Ctrl.
+            "--retoca" => retoca = valor().parse().ok(),
             "--salida" => salida = Some(valor()),
             "--pasos" => {
                 pasos = valor()
@@ -586,7 +607,13 @@ fn main() {
             }
         },
         (None, Some(p)) => {
-            match escena_de_palabra(p, "", "", de_nuevo, "", &imagenes, &mut |n| match n {
+            let pide = Pide {
+                palabra: p.clone(),
+                de_nuevo,
+                imagenes: imagenes.clone(),
+                ..Pide::default()
+            };
+            match escena_de_palabra(&pide, &mut |n| match n {
                 // On the command line there is no box to draw in, so the
                 // percentage goes where everything else does.
                 Nueva::Mide(pc, f, de) => {
@@ -656,7 +683,9 @@ fn main() {
         },
         None => String::new(),
     };
-    caja(base, pasos, salida, imagenes);
+    // Un retoque sin escena de partida no apunta a nada.
+    let retoca = retoca.filter(|_| !base.trim().is_empty());
+    caja(base, pasos, salida, imagenes, retoca);
 }
 
 fn estado() {
@@ -878,6 +907,9 @@ struct Caja {
     texto: String,
     /// La escena que hay que cambiar, cuando se esta AFINANDO una que ya hay.
     sobre: String,
+    /// **El elemento señalado en esa escena**, cuando lo que se pide es cambiar
+    /// solo ese. Lo pidio Moebius el 28-dic: arreglar señalando.
+    retoca: Option<u32>,
     /// Las palabras que ya se le dijeron, en orden.
     pasos: Vec<String>,
     /// Las imagenes que el modelo va a mirar, por su ruta. **Lo pidio Moebius
@@ -1137,18 +1169,22 @@ impl Caja {
         // clave de la cache, y por eso deshacer un paso es leer la de antes.
         let palabra = self.cadena();
         let sobre = self.sobre.clone();
+        let retoca = self.retoca;
         let imagenes = self.imagenes.clone();
         let (titulo, app) = self.foco();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let avisa = tx.clone();
             let r = escena_de_palabra(
-                &palabra,
-                &titulo,
-                &app,
-                false,
-                &sobre,
-                &imagenes,
+                &Pide {
+                    palabra,
+                    titulo,
+                    app,
+                    de_nuevo: false,
+                    sobre,
+                    retoca,
+                    imagenes,
+                },
                 &mut |n| match n {
                     Nueva::Mide(pc, _, _) => {
                         let _ = avisa.send(Noticia::Avance(pc));
@@ -1313,7 +1349,13 @@ impl Caja {
     }
 }
 
-fn caja(base: String, pasos: Vec<String>, salida: Option<String>, imagenes: Vec<String>) {
+fn caja(
+    base: String,
+    pasos: Vec<String>,
+    salida: Option<String>,
+    imagenes: Vec<String>,
+    retoca: Option<u32>,
+) {
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
         std::process::exit(1);
@@ -1336,6 +1378,7 @@ fn caja(base: String, pasos: Vec<String>, salida: Option<String>, imagenes: Vec<
         tops: Vec::new(),
         texto: String::new(),
         sobre: base,
+        retoca,
         pasos,
         salida,
         imagenes,
@@ -1704,6 +1747,11 @@ struct Ventana {
     /// ventana sigue viva y dibujando mientras el modelo trabaja, y lo que el
     /// usuario ve entretanto es el cajetin de siempre.
     hijo: Option<(std::process::Child, std::path::PathBuf)>,
+    /// Si el Control esta pulsado: **con el, un clic SEÑALA en vez de pulsar**.
+    ctrl: bool,
+    /// **El elemento señalado**, por su sitio en la lista, cuando hay uno.
+    /// Se le dibuja un marco alrededor y es el unico que Super++ cambia.
+    senalado: Option<usize>,
     /// El tamaño de la pantalla, cuando el compositor lo dice. Una escena
     /// puede pedir hasta 4096 px de lado y un monitor no los tiene.
     pantalla: Option<(i32, i32)>,
@@ -1734,7 +1782,7 @@ impl Ventana {
                 self.maquina = Instant::now();
             }
             self.m.cuadro(lee);
-            let es = escalada(&self.es, self.w, self.h);
+            let es = self.lo_que_se_pinta();
             let vivo = match self.gpu.as_mut() {
                 Some(g) => g.pinta(&es, &self.m, &self.estado),
                 None => false,
@@ -1764,7 +1812,7 @@ impl Ventana {
         // a resized window shows the whole scene rather than a corner of it.
         // Done by drawing a scene whose coordinates are scaled, not by
         // scaling pixels: the text stays sharp.
-        let es = escalada(&self.es, self.w, self.h);
+        let es = self.lo_que_se_pinta();
         pintor::pintar(&mut cv, &es, &self.m, &self.estado);
         // SAFETY: `map` is the `len` bytes mapped for this surface's buffer.
         let datos = unsafe { std::slice::from_raw_parts_mut(self.map, self.len) };
@@ -1772,6 +1820,39 @@ impl Ventana {
             sup.attach(Some(&buf), 0, 0);
             sup.damage_buffer(0, 0, self.w as i32, self.h as i32);
             sup.commit();
+        }
+    }
+
+    /// La escena tal como va a la pantalla: al tamaño de la ventana y, si hay
+    /// algo señalado, con su marco. **El marco se pone despues de escalar**, o
+    /// se escalaria tambien su grosor y en una ventana pequeña no se veria.
+    fn lo_que_se_pinta(&self) -> Escena {
+        let es = escalada(&self.es, self.w, self.h);
+        match self.senalado {
+            Some(c) => con_el_marco(&es, &self.estado, c),
+            None => es,
+        }
+    }
+
+    /// **Señalar lo que hay en `(x, y)`: Ctrl y un clic.**
+    ///
+    /// Lo pidio Moebius el 28-dic: arreglar señalando. Es el Control y no el
+    /// Super porque **dentro de Helios como compositor el Super con el raton es
+    /// suyo** (mueve y estira las ventanas), asi que un Super+clic no llegaria
+    /// nunca hasta aqui.
+    ///
+    /// Señalar donde no hay nada **quita la señal**: es como se deshace, sin
+    /// otra tecla que recordar.
+    fn senala_en(&mut self, x: f32, y: f32) {
+        let es = escalada(&self.es, self.w, self.h);
+        let cual = helios::estado::senalado(&es, &self.estado, x, y);
+        if cual != self.senalado {
+            self.senalado = cual;
+            self.repinta = true;
+        }
+        match cual {
+            Some(c) => eprintln!("helios: element {c} is the one to change"),
+            None => eprintln!("helios: nothing is pointed at now"),
         }
     }
 
@@ -1824,6 +1905,13 @@ impl Ventana {
             .arg(&nueva)
             .arg("--pasos")
             .arg(self.pasos.join(SEPARADOR))
+            // **Lo señalado, si hay algo señalado**: entonces lo que se le pide
+            // al modelo es cambiar ESE elemento y nada mas. Ver
+            // `Ventana::senala_en`.
+            .args(match self.senalado {
+                Some(c) => vec!["--retoca".to_string(), c.to_string()],
+                None => Vec::new(),
+            })
             // Las mismas imagenes, otra vez: ver [`Ventana::imagenes`].
             .args(banderas_de_imagenes(&self.imagenes));
         if let Ok(c) = orden.spawn() {
@@ -2177,6 +2265,50 @@ pub fn cabe_en_la_pantalla(ancho: u32, alto: u32, pantalla: Option<(i32, i32)>) 
 /// Every coordinate is multiplied by the smaller of the two ratios and the
 /// result centred, so a scene composed for 640x360 in a window of 1280x400
 /// keeps its proportions instead of being stretched into a smear.
+/// **Lo gordo del marco con el que se enseña lo que esta señalado.** Dos
+/// pixeles se pierden en una escena llena de rayas y seis tapan la de al lado.
+pub const GROSOR_DEL_MARCO: f32 = 3.0;
+
+/// Esta escena **con un marco alrededor del elemento señalado**.
+///
+/// Lo pidio Moebius el 28-dic: arreglar señalando. Lo que se señala hay que
+/// VERLO, o no se sabe que se va a cambiar.
+///
+/// Es un elemento mas, de la forma `marco`, que ya existe (un rectangulo sin
+/// relleno), **añadido al final y solo al pintar**. Asi:
+///
+/// - lo dibujan igual el pintor de la tarjeta y el de la CPU, sin tocar
+///   ninguno de los dos;
+/// - no entra en la escena que se guarda, ni en la que se le manda al modelo,
+///   ni en la que se mira al pulsar: no tiene ni nombre ni accion, asi que no
+///   se traga un clic ni se empareja con nada.
+///
+/// Va **por fuera** de la caja del elemento, no encima, para no taparlo.
+pub fn con_el_marco(es: &Escena, est: &helios::estado::Estado, cual: usize) -> Escena {
+    let mut out = es.clone();
+    let Some(el) = es.elementos.get(cual) else {
+        return out;
+    };
+    let Some((x, y, w, h)) = helios::estado::caja(el, est) else {
+        return out;
+    };
+    let g = GROSOR_DEL_MARCO;
+    out.elementos.push(helios::escena::Elemento {
+        tipo: "marco".into(),
+        x: x - g,
+        y: y - g,
+        ancho: w + g * 2.0,
+        alto: h + g * 2.0,
+        grosor: g,
+        // El color del texto de la escena, que es el que se ve sobre su fondo:
+        // el del elemento señalado no sirve, que es justo el que se confunde
+        // con el.
+        color: es.frente.clone(),
+        ..Default::default()
+    });
+    out
+}
+
 pub fn escalada(es: &Escena, w: u32, h: u32) -> Escena {
     if es.ancho == w && es.alto == h {
         return es.clone();
@@ -2275,6 +2407,8 @@ fn ventana(
         json,
         imagenes,
         logo: false,
+        ctrl: false,
+        senalado: None,
         permiso: None,
         creciendo: creciendo.map(|f| {
             (
@@ -2589,7 +2723,14 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ventana {
                 ..
             } if button == BTN_LEFT => {
                 let (x, y) = st.donde;
-                st.pulsa_en(x, y);
+                // **Con Control se señala, y entonces no se pulsa**: pulsar y
+                // señalar a la vez con el mismo clic es pulsar una tecla que
+                // solo se queria enseñar.
+                if st.ctrl {
+                    st.senala_en(x, y);
+                } else {
+                    st.pulsa_en(x, y);
+                }
             }
             _ => {}
         }
@@ -2609,6 +2750,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
         // pulsado, y eso lo dice `modifiers`, que llega aparte de las teclas.
         if let wl_keyboard::Event::Modifiers { mods_depressed, .. } = ev {
             st.logo = mods_depressed & MOD_LOGO != 0;
+            st.ctrl = mods_depressed & MOD_CTRL != 0;
             return;
         }
         if let wl_keyboard::Event::Key {

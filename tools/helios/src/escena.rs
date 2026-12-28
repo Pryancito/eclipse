@@ -783,6 +783,32 @@ impl Escena {
     }
 
     /// Make the scene drawable, and say what that took.
+    /// **Esta escena con UN elemento cambiado**, el que se señalo.
+    ///
+    /// Lo pidio Moebius el 28-dic: arreglar señalando. El modelo escribe un
+    /// elemento suelto (ver [`esquema_de_un_elemento`]) y quien junta la escena
+    /// es Helios, no el modelo: los demas elementos no pasan por sus manos, asi
+    /// que **no pueden moverse**. Es lo mismo que hace `plano::junta` con las
+    /// zonas.
+    ///
+    /// Se sanea y se revisa lo que sale, porque un elemento valido puede dejar
+    /// una escena que no lo sea (un control que apunte a un campo que acaba de
+    /// dejar de existir), y entonces se devuelve el fallo: quien llama se queda
+    /// con la escena de antes, que es lo que estaba en pantalla.
+    pub fn retocada(&self, cual: usize, nuevo: Elemento) -> Result<(Escena, Vec<String>), String> {
+        if cual >= self.elementos.len() {
+            return Err(format!(
+                "element {cual} does not exist: the scene has {}",
+                self.elementos.len()
+            ));
+        }
+        let mut es = self.clone();
+        es.elementos[cual] = nuevo;
+        let dicho = es.sanear();
+        es.revisar()?;
+        Ok((es, dicho))
+    }
+
     pub fn sanear(&mut self) -> Vec<String> {
         let mut dicho = Vec::new();
         if self.titulo.trim().is_empty() {
@@ -1711,7 +1737,13 @@ pub fn lee_no_se(bruto: &str) -> Option<Rendicion> {
     (r.no_se.trim().chars().count() >= MINIMO_DEL_NO_SE).then_some(r)
 }
 
-pub fn esquema_de(tope: usize) -> serde_json::Value {
+/// Las nueve formas, cada una con sus campos, como alternativas de una
+/// gramatica.
+///
+/// Es lo que va dentro de `elementos` en [`esquema_de`] **y, solo, el esquema
+/// con el que se le pide UN elemento** para retocar el que se señalo: ver
+/// [`esquema_de_un_elemento`].
+fn formas() -> Vec<serde_json::Value> {
     use serde_json::{json, Map, Value};
 
     let forma = |t: Tipo| -> Value {
@@ -1739,7 +1771,29 @@ pub fn esquema_de(tope: usize) -> serde_json::Value {
             "properties": Value::Object(props)
         })
     };
-    let formas: Vec<Value> = Tipo::ALL.iter().map(|t| forma(*t)).collect();
+    Tipo::ALL.iter().map(|t| forma(*t)).collect()
+}
+
+/// **La gramatica con la que se le pide UN SOLO elemento**, el que se señalo.
+///
+/// Lo pidio Moebius el 28-dic: arreglar señalando, «pinchas un boton y dices
+/// "este, mas grande"». Lo que lo hace posible de verdad **no es la
+/// instruccion, es esto**: el esquema es la gramatica de decodificacion, asi
+/// que con un elemento por toda gramatica el modelo **no puede** tocar los
+/// demas aunque quiera, ni volver a componer la escena entera. Pedirselo por
+/// las buenas y recibir una escena nueva es lo que pasaria si esto fuera un
+/// ruego.
+///
+/// Y de paso es lo mas barato que hay: un elemento son unas 45 fichas, contra
+/// las dos mil de una escena.
+pub fn esquema_de_un_elemento() -> serde_json::Value {
+    serde_json::json!({ "anyOf": formas() })
+}
+
+pub fn esquema_de(tope: usize) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+
+    let formas: Vec<Value> = formas();
 
     let lado = || json!({ "type": "integer", "minimum": MIN_LADO, "maximum": MAX_LADO });
     let col = || json!({ "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" });

@@ -960,10 +960,23 @@ fn una_imagen_viaja_en_base64_y_la_ventana_le_deja_sitio() {
     };
     let sin = cuerpo_de(0);
     let cuerpo = cuerpo_de(1);
-    // Sin imagenes la peticion es la de siempre: la clave ni aparece, que es
-    // lo que hace que esto no cambie nada de lo que ya funcionaba.
+    // Sin imagenes la peticion es la de siempre -- `prompt` y nada de
+    // `messages` -- que es lo que hace que esto no cambie nada de lo que ya
+    // funcionaba.
     assert!(sin.get("images").is_none(), "{sin}");
-    let imgs = cuerpo["images"].as_array().expect("sin images");
+    assert!(sin.get("messages").is_none(), "{sin}");
+    assert!(sin["prompt"].is_string(), "{sin}");
+    // **Y con imagenes se habla por `/api/chat`**: el prompt pasa a ser el
+    // mensaje de un usuario y las imagenes van DENTRO de ese mensaje, que es
+    // donde esa ruta las busca. Lo destapo Moebius el 28-dic: su gemma4
+    // describe una captura desde `ollama run` y por `/api/generate` contestaba
+    // que no podia verla.
+    assert!(cuerpo.get("prompt").is_none(), "{cuerpo}");
+    assert!(cuerpo.get("images").is_none(), "{cuerpo}");
+    let msgs = cuerpo["messages"].as_array().expect("sin messages");
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["role"], "user");
+    let imgs = msgs[0]["images"].as_array().expect("sin images");
     assert_eq!(imgs.len(), 1);
     // Base64 de los BYTES, sin prefijo `data:` y sin la ruta: `api.ImageData`
     // de ollama es `[]byte`, y Go lo lee de un base64 estandar con relleno.
@@ -971,6 +984,12 @@ fn una_imagen_viaja_en_base64_y_la_ventana_le_deja_sitio() {
         imgs[0].as_str().unwrap(),
         lunarbar::identidad::base64(&mirada.bytes)
     );
+    // Y la ruta de verdad, en la cabecera: una peticion con imagenes que fuera
+    // a `/api/generate` es justo el fallo que esto arregla.
+    let (cab, _) = peticiones[1].split_once("\n--\n").expect("sin cabecera");
+    assert!(cab.contains("/api/chat"), "{cab}");
+    let (cab_sin, _) = peticiones[0].split_once("\n--\n").expect("sin cabecera");
+    assert!(cab_sin.contains("/api/generate"), "{cab_sin}");
     // Y la ventana crece para que quepa lo que ocupa mirarla, que son fichas
     // de vision y no caracteres del prompt.
     let ventana = |v: &serde_json::Value| v["options"]["num_ctx"].as_u64().expect("sin num_ctx");
@@ -989,15 +1008,17 @@ fn una_imagen_viaja_en_base64_y_la_ventana_le_deja_sitio() {
         "el tope no cabe en la ventana"
     );
     // La instruccion nombra la imagen: sin eso, el modelo decide si cuenta.
-    let prompt = cuerpo["prompt"].as_str().expect("sin prompt");
+    let prompt = msgs[0]["content"].as_str().expect("sin content");
     assert!(prompt.contains("picture"), "{prompt}");
 
     // Y el esquema que viaja lleva el tope de elementos que CABE, no el del
     // formato: es la gramatica, asi que es lo que impide que la escena se
     // corte a mitad.
-    // **La escena es la PRIMERA de las dos alternativas** de la gramatica (la
-    // otra es el «no se»), y el tope vive dentro de ella.
-    let tope = cuerpo["format"]["anyOf"][0]["properties"]["elementos"]["maxItems"]
+    // **Y la gramatica es la de la escena a secas**: la puerta del «no se» no
+    // se abre en la primera pasada (ver `Encargo::rendirse`), asi que aqui no
+    // hay `anyOf` de dos, sino el objeto de la escena.
+    assert!(cuerpo["format"]["anyOf"].is_null(), "{}", cuerpo["format"]);
+    let tope = cuerpo["format"]["properties"]["elementos"]["maxItems"]
         .as_u64()
         .expect("el esquema no acota los elementos");
     assert!(
@@ -1217,7 +1238,18 @@ fn el_plano_se_pide_con_la_gramatica_del_plano() {
         razona: Some(false),
         ve: Some(false),
     };
-    let (p, _) = planear(&cfg, &Encargo::de("calculadora"), &mut |_| {}).expect("sin plano");
+    // **Con la puerta del «no se» abierta a proposito**: cerrada es lo normal
+    // (ver `Encargo::rendirse`), y lo que este test mira es que, cuando se
+    // abre, las dos alternativas estan.
+    let (p, _) = planear(
+        &cfg,
+        &Encargo {
+            rendirse: true,
+            ..Encargo::de("calculadora")
+        },
+        &mut |_| {},
+    )
+    .expect("sin plano");
     let _ = h.join();
     assert_eq!(p.zonas.len(), 2);
     assert_eq!(p.zonas[1].nombre, "teclas");
@@ -1342,12 +1374,13 @@ fn al_revisar_se_le_mandan_el_dibujo_y_la_escena() {
     let _ = h.join();
     let cuerpo: serde_json::Value =
         serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
-    // El dibujo va como imagen, en base64, igual que cualquier otra.
+    // El dibujo va como imagen, en base64, igual que cualquier otra, y por el
+    // mismo camino: dentro del mensaje de `/api/chat`.
     assert_eq!(
-        cuerpo["images"][0].as_str().unwrap(),
+        cuerpo["messages"][0]["images"][0].as_str().unwrap(),
         lunarbar::identidad::base64(&png)
     );
-    let p = cuerpo["prompt"].as_str().unwrap();
+    let p = cuerpo["messages"][0]["content"].as_str().unwrap();
     // La escena entera, porque lo que hay que devolver son los numeros.
     assert!(p.contains("\"ancho\":320"), "{p}");
     // Y lo que se le pide es mirar y corregir, no afinar: nada de «CHANGE IT
@@ -1381,8 +1414,17 @@ fn cuando_el_modelo_dice_que_no_sabe_se_dice_tal_cual() {
         razona: Some(false),
         ve: Some(false),
     };
-    let e = generar(&cfg, &Encargo::de("condensador de fluzo"), &mut |_| {})
-        .expect_err("una rendicion no es una escena");
+    // La puerta se abre a proposito: ver `Encargo::rendirse`. Cerrada, que es
+    // como va la primera pasada, el modelo no puede contestar esto.
+    let e = generar(
+        &cfg,
+        &Encargo {
+            rendirse: true,
+            ..Encargo::de("condensador de fluzo")
+        },
+        &mut |_| {},
+    )
+    .expect_err("una rendicion no es una escena");
     let r = e.no_sabe.clone().expect("se tomo por un fallo");
     // **Y dice POR QUE**, que es lo que pidio Moebius: con el motivo delante se
     // sabe que hacer (explicarselo, partirlo, añadir una pieza o cambiar de
@@ -1455,4 +1497,156 @@ fn una_zona_no_tiene_puerta_para_rendirse() {
     );
     assert!(cuerpo["format"]["properties"]["elementos"].is_object());
     assert!(!cuerpo["prompt"].as_str().unwrap().contains("no_se"));
+}
+
+/// **La primera pasada NO le deja rendirse.**
+///
+/// El fallo que esto cierra lo vio Moebius el 28-dic: «calculadora» a secas
+/// acababa en «no se como diseñar una calculadora sin mas detalles». Rendirse
+/// son cuatro palabras y componer son cien elementos, asi que un modelo al que
+/// se le ofrece la salida barata la toma. **Y quien se la ofrece es la
+/// gramatica, no la instruccion**: si en el `format` esta la alternativa del
+/// «no se», la puerta esta abierta por mucho que el texto pida que no se use.
+#[test]
+fn la_primera_pasada_no_le_ofrece_rendirse() {
+    let _puerta = de_una_en_una();
+    let escena = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": escena })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-sin-puerta".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    generar(&cfg, &Encargo::de("calculadora"), &mut |_| {}).expect("sin escena");
+    let _ = h.join();
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
+    assert!(
+        cuerpo["format"]["anyOf"].is_null(),
+        "se le ofrecio rendirse de entrada: {}",
+        cuerpo["format"]
+    );
+    assert!(cuerpo["format"]["properties"]["elementos"].is_object());
+    // Y tampoco se le explica como rendirse: cada frase de esas es una
+    // invitacion, y ocupa ventana que la escena necesita.
+    let p = cuerpo["prompt"].as_str().unwrap();
+    assert!(!p.contains("no_entiendo_la_palabra"), "{p}");
+}
+
+/// Con la puerta abierta vuelve a estar, que es como se pregunta cuando hay
+/// motivo: con una escena que parece relleno delante.
+#[test]
+fn con_la_puerta_abierta_el_no_se_esta_en_la_gramatica() {
+    let _puerta = de_una_en_una();
+    let escena = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": escena })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-con-puerta".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    generar(
+        &cfg,
+        &Encargo {
+            rendirse: true,
+            ..Encargo::de("averronchante")
+        },
+        &mut |_| {},
+    )
+    .expect("sin escena");
+    let _ = h.join();
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
+    let dos = cuerpo["format"]["anyOf"]
+        .as_array()
+        .expect("sin las dos puertas");
+    assert_eq!(dos.len(), 2);
+    assert_eq!(
+        dos[1]["required"],
+        serde_json::json!(["no_se", "porque", "necesito"])
+    );
+    assert!(cuerpo["prompt"]
+        .as_str()
+        .unwrap()
+        .contains("no_entiendo_la_palabra"));
+}
+
+/// **Un retoque se pide con la gramatica de UN elemento**, no con la de una
+/// escena: asi el modelo no puede tocar los demas aunque quiera.
+///
+/// Lo pidio Moebius el 28-dic: arreglar señalando.
+#[test]
+fn un_retoque_se_pide_con_la_gramatica_de_un_elemento() {
+    let _puerta = de_una_en_una();
+    let sobre = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10},
+        {"tipo":"boton","x":20,"y":20,"ancho":40,"alto":20,"texto":"7"}],"ancho":200,"alto":120}"##;
+    let nuevo = r#"{"tipo":"boton","x":20,"y":20,"ancho":80,"alto":40,"texto":"7"}"#;
+    let (dir, h, visto) = ollama_que_apunta(
+        "\"completion\"",
+        1,
+        vec![
+            format!("{}\n", serde_json::json!({ "response": nuevo })),
+            format!("{}\n", serde_json::json!({ "done": true })),
+        ],
+    );
+    let cfg = Config {
+        servidor: dir,
+        modelo: "m-que-retoca".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: Some(false),
+        ve: Some(false),
+    };
+    let g = generar(
+        &cfg,
+        &Encargo {
+            sobre: sobre.into(),
+            retoca: Some(1),
+            ..Encargo::de("calculadora | ese boton mas grande")
+        },
+        &mut |_| {},
+    )
+    .expect("sin escena");
+    let _ = h.join();
+
+    // Lo que vuelve es la ESCENA ENTERA, juntada aqui: el elemento señalado
+    // cambiado y los demas intactos.
+    assert_eq!(g.escena.elementos.len(), 2);
+    assert_eq!(g.escena.elementos[0].ancho, 10.0);
+    assert_eq!(g.escena.elementos[1].ancho, 80.0);
+
+    let cuerpo: serde_json::Value =
+        serde_json::from_str(visto.lock().unwrap()[0].split("\n--\n").nth(1).unwrap()).unwrap();
+    // La gramatica es la de un elemento: `anyOf` de formas y NADA de
+    // «elementos», que es lo que hace imposible que devuelva una escena.
+    assert!(cuerpo["format"]["properties"]["elementos"].is_null());
+    let formas = cuerpo["format"]["anyOf"].as_array().expect("sin formas");
+    assert_eq!(formas.len(), crate::escena::Tipo::ALL.len());
+    // Y se le dice cual es, por su numero y copiado aparte.
+    let p = cuerpo["prompt"].as_str().unwrap();
+    assert!(p.contains("number 1"), "{p}");
+    assert!(p.contains("CHANGE THAT ELEMENT"), "{p}");
+    // Lo que se le pide es el ULTIMO paso, no la cadena entera.
+    assert!(p.contains("«ese boton mas grande»"), "{p}");
 }

@@ -104,6 +104,11 @@ impl Default for Config {
 struct Generada {
     #[serde(default)]
     response: String,
+    /// Lo mismo, cuando la respuesta viene de `/api/chat`: ahi el trozo de
+    /// texto va dentro de `message.content` y no en `response`. **Es el camino
+    /// de las imagenes**: ver [`cuerpo_mirando`].
+    #[serde(default)]
+    message: Option<Mensaje>,
     #[serde(default)]
     error: String,
     #[serde(default)]
@@ -116,6 +121,13 @@ struct Generada {
     prompt_eval_count: u32,
     #[serde(default)]
     eval_count: u32,
+}
+
+/// El mensaje de una respuesta de `/api/chat`.
+#[derive(Deserialize, Default)]
+struct Mensaje {
+    #[serde(default)]
+    content: String,
 }
 
 /// How a composition is going, for the box to show.
@@ -478,6 +490,27 @@ pub struct Encargo {
     pub correccion: Option<String>,
     /// Cuando lo que se compone es UNA ZONA de un plano, no la escena entera.
     pub dentro: Option<Dentro>,
+    /// **El elemento que hay que cambiar, y solo ese**: el que se señalo.
+    ///
+    /// La escena de partida va en `sobre`, como al afinar. Con esto puesto, la
+    /// gramatica que se le da es la de UN elemento
+    /// ([`escena::esquema_de_un_elemento`]), asi que lo que vuelve es ese
+    /// elemento cambiado y la escena la junta Helios.
+    pub retoca: Option<usize>,
+    /// **Si se le abre la puerta de decir que no sabe.**
+    ///
+    /// Apagada en la primera pasada, y eso es el arreglo de un fallo que vio
+    /// Moebius el 28-dic: con la puerta abierta de entrada, «calculadora» a
+    /// secas acababa en «no se» («no se como diseñar una calculadora sin mas
+    /// detalles»). **Rendirse es la salida mas barata que hay** -- cuatro
+    /// palabras contra cien elementos -- y un modelo al que se le ofrece una
+    /// salida barata la toma. Con la puerta cerrada no puede: la gramatica solo
+    /// le deja escribir escenas, que es lo que se le pide.
+    ///
+    /// Se abre **despues**, cuando lo que compuso parece relleno (ver
+    /// `relleno::parece_relleno`): entonces si hay algo que preguntar, y la
+    /// respuesta cuesta una generacion que solo se paga en ese caso.
+    pub rendirse: bool,
     /// Cuando lo que se le pide es **mirar su propio dibujo y corregirlo**.
     ///
     /// La escena va en `sobre`, como al afinar, y el PNG en `miradas`; lo que
@@ -535,6 +568,8 @@ pub fn generar(
         miradas,
         correccion,
         dentro,
+        retoca,
+        rendirse,
         revisando,
     } = enc;
     let correccion = correccion.as_deref();
@@ -558,6 +593,8 @@ pub fn generar(
     if !sobre.trim().is_empty() {
         if *revisando {
             prompt.push_str(&crate::revision::mirando_esto(sobre, palabra));
+        } else if let Some(cual) = retoca {
+            prompt.push_str(&retoque(palabra, sobre, *cual));
         } else {
             prompt.push_str(&afinado(palabra, sobre));
         }
@@ -567,17 +604,23 @@ pub fn generar(
     }
     if let Some(d) = dentro {
         prompt.push_str(&de_la_zona(d));
-    } else if !*revisando {
+    } else if !*revisando && retoca.is_none() && *rendirse {
         // Una ZONA no se puede rendir: lo que se reparte ya lo decidio el
         // plano, y una parte que se raja dejaria un hueco sin decir por que. Y
         // al REVISAR tampoco: ahi ya hay una escena dibujada, y lo que se
         // pregunta es si se ve bien, no si sabe hacerla.
+        //
+        // **Y en la primera pasada tampoco**: ver `Encargo::rendirse`.
         prompt.push_str(&el_no_se());
     }
     // Cuanto sitio hay. **El esquema ya lo impide**, pero un modelo que sabe
     // el tope reparte lo que dibuja en vez de empezar grande y que la
     // gramatica le corte el array a media calculadora.
-    prompt.push_str(&caben(elementos_que_caben(cfg, &prompt)));
+    // **Un retoque no cuenta elementos**: lo que se le pide es uno, y la
+    // gramatica no le deja escribir mas.
+    if retoca.is_none() {
+        prompt.push_str(&caben(elementos_que_caben(cfg, &prompt)));
+    }
     if let Some(c) = correccion {
         prompt.push_str(&format!(
             "\n\nYour previous scene was refused: {c}. Compose it again, fixed."
@@ -601,10 +644,19 @@ pub fn generar(
         // escribir escenas, y lo que sale es una etiqueta con la palabra
         // dentro. Una zona NO se puede rendir: lo que se reparte ya lo decidio
         // el plano, y una parte que se raja deja un hueco sin decir por que.
-        "format": if dentro.is_some() || *revisando {
-            escena::esquema_de(elementos_que_caben(cfg, &prompt))
-        } else {
+        "format": if retoca.is_some() {
+            // **UN elemento por toda gramatica**: ver
+            // [`escena::esquema_de_un_elemento`]. Asi el modelo no puede tocar
+            // los demas ni volver a componer la escena entera.
+            escena::esquema_de_un_elemento()
+        } else if *rendirse && dentro.is_none() && !*revisando {
             escena::esquema_o_no_se(elementos_que_caben(cfg, &prompt))
+        } else {
+            // **La puerta del «no se» CERRADA**, que es lo normal: con ella
+            // abierta de entrada el modelo se rendia ante «calculadora». La
+            // gramatica es lo que decide si puede rendirse, no la instruccion:
+            // ver `Encargo::rendirse`.
+            escena::esquema_de(elementos_que_caben(cfg, &prompt))
         },
         "options": {
             // The scene is a drawing, not a sampling exercise: a little
@@ -634,10 +686,28 @@ pub fn generar(
     // relleno). Ni la ruta ni un prefijo `data:`. La clave se añade solo si
     // hay alguna, para que una peticion sin imagenes sea la de siempre.
     if !miradas.is_empty() {
-        cuerpo["images"] = serde_json::json!(miradas
+        let en_base64: Vec<String> = miradas
             .iter()
             .map(|m| lunarbar::identidad::base64(&m.bytes))
-            .collect::<Vec<_>>());
+            .collect();
+        // **Lo que de verdad sale hacia ollama, apuntado.** Moebius vio el
+        // 28-dic un modelo que declara «vision» contestando «no puedo ver la
+        // imagen adjunta», y desde fuera eso no se distingue de que la imagen
+        // se perdiera por el camino. Con esta linea, la siguiente vez se sabe
+        // de que lado esta el fallo sin otro viaje de ida y vuelta.
+        for (m, b) in miradas.iter().zip(&en_base64) {
+            eprintln!(
+                "helios: sending a {} of {} bytes as {} base64 chars{}",
+                m.clase,
+                m.bytes.len(),
+                b.len(),
+                match m.reescalada {
+                    Some((w, h)) => format!(" (scaled down to {w}x{h})"),
+                    None => String::new(),
+                }
+            );
+        }
+        cuerpo_mirando(&mut cuerpo, en_base64);
     }
     if razona(cfg) {
         cuerpo["think"] = serde_json::json!(false);
@@ -659,6 +729,22 @@ pub fn generar(
     // scene; `format` makes that impossible with ollama, but a scene is kept
     // on disk and read back, and this costs one `trim`.
     let bruto = sin_vallas(&g.response);
+    // **Un retoque contesta UN elemento, y la escena la junta Helios.** Desde
+    // aqui para abajo el camino es el de siempre: lo que sigue es una escena
+    // entera, que es lo que se sanea, se revisa y se guarda en la cache.
+    let bruto = match retoca {
+        Some(cual) => match junta_el_retoque(sobre, *cual, &bruto) {
+            Ok(j) => j,
+            Err(e) => {
+                return Err(Fallo {
+                    queja: format!("the element it changed does not fit the scene: {e}"),
+                    bruto,
+                    no_sabe: None,
+                })
+            }
+        },
+        None => bruto,
+    };
     // **Si dijo que no sabe, eso es la respuesta.** Se mira antes que la
     // escena: leer un «no se» como escena daria «no se pudo leer la escena»,
     // que es justo lo contrario de lo que esta puerta consigue que diga. No se
@@ -749,7 +835,15 @@ pub fn corriendo(
     let mut gasto = (0u32, 0u32);
     // `post_corriente` hands over each line of the stream as it completes.
     // Counting them is counting tokens: ollama sends one object per token.
-    let texto = post_corriente(cfg, "/api/generate", &cuerpo.to_string(), &mut |linea| {
+    // **La ruta la decide el cuerpo**: con `messages` es una conversacion
+    // (`/api/chat`), que es por donde van las imagenes, y con `prompt` es la de
+    // siempre. Ver [`cuerpo_mirando`].
+    let ruta = if cuerpo.get("messages").is_some() {
+        "/api/chat"
+    } else {
+        "/api/generate"
+    };
+    let texto = post_corriente(cfg, ruta, &cuerpo.to_string(), &mut |linea| {
         let Ok(g) = serde_json::from_str::<Generada>(linea) else {
             return;
         };
@@ -757,8 +851,15 @@ pub fn corriendo(
             error = g.error;
             return;
         }
-        if !g.response.is_empty() {
-            respuesta.push_str(&g.response);
+        // Un trozo viene en `response` (/api/generate) o en `message.content`
+        // (/api/chat): lo que se hace con el es lo mismo.
+        let trozo = if g.response.is_empty() {
+            g.message.map(|m| m.content).unwrap_or_default()
+        } else {
+            g.response
+        };
+        if !trozo.is_empty() {
+            respuesta.push_str(&trozo);
             fichas += 1;
         }
         if g.done {
@@ -826,7 +927,12 @@ pub fn corriendo(
 /// Corta a proposito. Lo que se le pide aqui no es dibujar, es decidir **de
 /// que partes consta el diseño y donde va cada una**, y eso son unos cientos
 /// de fichas. Lo caro viene despues, una zona cada vez.
-pub fn instruccion_del_plano(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
+pub fn instruccion_del_plano(
+    palabra: &str,
+    foco_titulo: &str,
+    foco_app: &str,
+    rendirse: bool,
+) -> String {
     let mut p = String::from(
         "You lay out WINDOWS for Helios, a Wayland client on Eclipse OS. You are not \
          drawing yet: you are deciding what parts the window has and where each one \
@@ -842,7 +948,10 @@ pub fn instruccion_del_plano(palabra: &str, foco_titulo: &str, foco_app: &str) -
          display and its keys, a sidebar and its canvas, a chart and its legend.\n\
          - «ancho» and «alto» come last and are the window the zones add up to.\n\n",
     );
-    p.push_str(&el_no_se());
+    // La puerta del «no se», solo cuando esta abierta: ver `Encargo::rendirse`.
+    if rendirse {
+        p.push_str(&el_no_se());
+    }
     p.push_str(&format!("\n\nThe window asked for: «{palabra}»."));
     if !foco_titulo.trim().is_empty() || !foco_app.trim().is_empty() {
         p.push_str(&format!(
@@ -862,14 +971,20 @@ pub fn planear(
     enc: &Encargo,
     avisa: &mut dyn FnMut(Avance),
 ) -> Result<(Plano, Vec<String>), Fallo> {
-    let prompt = instruccion_del_plano(&enc.palabra, &enc.foco_titulo, &enc.foco_app);
+    let prompt = instruccion_del_plano(&enc.palabra, &enc.foco_titulo, &enc.foco_app, enc.rendirse);
     let mut cuerpo = serde_json::json!({
         "model": cfg.modelo,
         "prompt": prompt,
         "stream": true,
         // **Y aqui tambien puede decir que no sabe**, que es donde mas barato
-        // sale: antes de gastar una generacion por zona.
-        "format": plano::esquema_o_no_se(plano::MAX_ZONAS),
+        // sale: antes de gastar una generacion por zona. Pero solo con la
+        // puerta abierta, y en la primera pasada esta cerrada: ver
+        // `Encargo::rendirse`.
+        "format": if enc.rendirse {
+            plano::esquema_o_no_se(plano::MAX_ZONAS)
+        } else {
+            plano::esquema(plano::MAX_ZONAS)
+        },
         "options": {
             "temperature": 0.4,
             "num_ctx": ventana_para(cfg, &prompt),
@@ -1086,6 +1201,98 @@ pub fn afinado(palabra: &str, sobre: &str) -> String {
     )
 }
 
+/// Lo que se le añade a la instruccion para **cambiar UN elemento señalado**.
+///
+/// Lo pidio Moebius el 28-dic: arreglar señalando, «pinchas un boton y dices
+/// "este, mas grande"».
+///
+/// Tres decisiones:
+///
+/// - **Se le enseña la escena entera igual**, aunque solo pueda cambiar uno:
+///   una tecla «mas grande» lo es respecto de las de al lado, y sin verlas el
+///   numero que escriba sale de la nada.
+/// - **Se le dice CUAL es, por su sitio en la lista y repitiendolo aparte**,
+///   porque un numero suelto dentro de un JSON de cien elementos es facil de
+///   contar mal, y el elemento copiado al lado no se puede confundir.
+/// - **Lo que se le pide es solo el ultimo paso** de la cadena, como al afinar:
+///   la palabra que viaja es toda la cadena porque es la clave de la cache.
+///
+/// Lo que impide de verdad que toque lo demas no es esto, es la gramatica:
+/// [`escena::esquema_de_un_elemento`].
+pub fn retoque(palabra: &str, sobre: &str, cual: usize) -> String {
+    let paso = palabra.rsplit('|').next().unwrap_or(palabra).trim();
+    let suyo = elemento_numero(sobre, cual).unwrap_or_default();
+    format!(
+        "\n\nThis scene already exists and is what is on screen:\n\n{sobre}\n\n\
+         The person has POINTED AT one element of it, number {cual} counting \
+         from 0 in «elementos», which is this one:\n\n{suyo}\n\n\
+         CHANGE THAT ELEMENT so that it is: «{paso}». Write THAT ONE ELEMENT \
+         again, changed, and nothing else: not the scene, not a list, not the \
+         other elements -- they stay exactly as they are and are not yours to \
+         touch. Keep its «tipo» and its «nombre» unless the change is about \
+         them, or the keys that aim at it stop working."
+    )
+}
+
+/// El elemento numero `cual` de una escena, tal cual esta escrito.
+///
+/// Se saca de la escena ya leida y se vuelve a escribir, en vez de recortar el
+/// JSON de partida por posiciones: una escena que viene de la cache puede tener
+/// otro espaciado, y contar llaves a mano es lo que hace
+/// [`escena::recorta_truncada`] porque alli no queda mas remedio.
+fn elemento_numero(sobre: &str, cual: usize) -> Option<String> {
+    let (es, _) = Escena::leer_tolerante(sobre).ok()?;
+    let el = es.elementos.get(cual)?;
+    serde_json::to_string(el).ok()
+}
+
+/// **La escena de partida con el elemento que el modelo acaba de escribir.**
+///
+/// El modelo contesta UN elemento (esa es su gramatica) y la escena la junta
+/// Helios: ver [`Escena::retocada`]. Lo que devuelve es el JSON de la escena
+/// entera, que es lo que el resto del camino espera y lo que va a la cache.
+pub fn junta_el_retoque(sobre: &str, cual: usize, bruto: &str) -> Result<String, String> {
+    let el: crate::escena::Elemento =
+        serde_json::from_str(bruto.trim()).map_err(|e| format!("it is not one element: {e}"))?;
+    let (es, _) =
+        Escena::leer_tolerante(sobre).map_err(|e| format!("the scene it changes: {e}"))?;
+    let (nueva, dicho) = es.retocada(cual, el)?;
+    for d in &dicho {
+        eprintln!("helios: {d}");
+    }
+    serde_json::to_string(&nueva).map_err(|e| e.to_string())
+}
+
+/// **La peticion con imagenes, que va por `/api/chat` y no por
+/// `/api/generate`.**
+///
+/// Lo destapo Moebius el 28-dic: su `gemma4` describe una captura con todo
+/// detalle desde `ollama run`, y la misma imagen por Helios acababa en «no
+/// puedo ver la imagen adjunta». `ollama run` habla por `/api/chat`, y es la
+/// unica diferencia que explica las dos cosas a la vez: el modelo ve, Helios
+/// manda bien el base64, y aun asi la imagen no llega al modelo.
+///
+/// Asi que cuando hay imagenes se habla por donde se sabe que llegan: el
+/// prompt pasa a ser el mensaje de un usuario y las imagenes van **dentro de
+/// ese mensaje**, que es donde `/api/chat` las busca. Lo demas del cuerpo
+/// (`format`, `options`, `think`, `stream`) es igual en las dos rutas, y la
+/// respuesta se lee igual porque [`Generada`] entiende tambien
+/// `message.content`.
+///
+/// Sin imagenes no se toca nada: el camino que compone miles de escenas al dia
+/// se queda como estaba.
+pub fn cuerpo_mirando(cuerpo: &mut serde_json::Value, en_base64: Vec<String>) {
+    let prompt = cuerpo["prompt"].take();
+    if let Some(o) = cuerpo.as_object_mut() {
+        o.remove("prompt");
+    }
+    cuerpo["messages"] = serde_json::json!([{
+        "role": "user",
+        "content": prompt,
+        "images": en_base64,
+    }]);
+}
+
 /// Si este modelo razona antes de contestar.
 ///
 /// Se pregunta a `/api/show`, **una vez por modelo**: mandar `think` a un
@@ -1144,6 +1351,18 @@ fn sabe(cfg: &Config, que: &str) -> bool {
         })
         .unwrap_or_default();
     let r = caps.iter().any(|c| c == que);
+    // **Lo que el modelo dice que sabe hacer, una vez y en el log.** Es la otra
+    // mitad de la linea de arriba: sin esto, «no mira imagenes» y «no se pudo
+    // preguntar» se escriben igual, y la cura de cada una es distinta.
+    eprintln!(
+        "helios: «{}» says it can do: {}",
+        cfg.modelo,
+        if caps.is_empty() {
+            "nothing -- /api/show did not answer, or answered without «capabilities»".to_string()
+        } else {
+            caps.join(", ")
+        }
+    );
     if let Ok(mut g) = SABIDO.lock() {
         g.insert(cfg.modelo.clone(), caps);
     }
