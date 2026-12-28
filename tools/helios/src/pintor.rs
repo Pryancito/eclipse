@@ -13,7 +13,7 @@
 //! on a machine with no compositor and get exactly what the screen would show.
 
 use crate::escena::{
-    color, Elemento, Escena, Lectura, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM,
+    color, Elemento, Escena, Lectura, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM, TAM,
 };
 use crate::estado::Estado;
 use crate::medidas::Medidas;
@@ -75,8 +75,6 @@ impl Lienzo for Canvas {
 
 /// Default stroke width where a scene names none.
 const GROSOR: f32 = 2.0;
-/// Default text height where a scene names none.
-const TAM: f32 = 16.0;
 /// Default samples in a graph where a scene names none.
 const MUESTRAS: u32 = 120;
 

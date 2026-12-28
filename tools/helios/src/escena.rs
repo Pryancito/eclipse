@@ -35,6 +35,8 @@ use lunarbar::draw::Rgb;
 /// than a window anybody can see.
 pub const MAX_LADO: u32 = 4096;
 pub const MIN_LADO: u32 = 64;
+/// The size of a `texto` that names none.
+pub const TAM: f32 = 16.0;
 /// At 60 Hz every element is redrawn 60 times a second. Eran 256, que es mas
 /// de lo que un dial, una grafica y su leyenda necesitan jamas; **una escena
 /// COMPUESTA POR ZONAS las suma**, y doce zonas de noventa y cinco elementos
@@ -616,6 +618,17 @@ impl Elemento {
         Tipo::de(&self.tipo)
     }
 
+    /// The size this `texto` is drawn at. **One that names none still has
+    /// one**, and what measures the scene has to know it: counted as zero, a
+    /// title with no «tam» took up nothing and the canvas was cut around it.
+    pub fn letra(&self) -> f32 {
+        if self.tam == 0.0 {
+            TAM
+        } else {
+            self.tam.clamp(MIN_TAM, MAX_TAM)
+        }
+    }
+
     /// Which series this element reads, if any.
     pub fn serie(&self) -> Option<Serie> {
         Serie::de(&self.serie)
@@ -659,14 +672,9 @@ impl Elemento {
             // La «y» de un texto es su LINEA BASE, como en SVG: sube `tam` y
             // baja lo que cuelgan la «g» y la «p».
             Tipo::Texto => {
-                let ancho =
-                    self.texto.chars().count() as f32 * self.tam * lunarbar::draw::TEXT_ADVANCE;
-                Some((
-                    self.x,
-                    self.y - self.tam,
-                    self.x + ancho,
-                    self.y + self.tam * 0.25,
-                ))
+                let tam = self.letra();
+                let ancho = self.texto.chars().count() as f32 * tam * lunarbar::draw::TEXT_ADVANCE;
+                Some((self.x, self.y - tam, self.x + ancho, self.y + tam * 0.25))
             }
             Tipo::Campo
             | Tipo::Reloj
@@ -859,9 +867,26 @@ impl Escena {
             ));
         }
         let mut es = self.clone();
+        // **Cambiar una cosa no le cambia el nombre**: es por donde la buscan
+        // las teclas, los huecos y la memoria, y el modelo, que solo ve el
+        // elemento que se le pide, lo traduce o lo olvida.
+        let mut nuevo = nuevo;
+        let viejo = &self.elementos[cual];
+        if !viejo.nombre.is_empty() && nuevo.clase() == viejo.clase() {
+            nuevo.nombre.clone_from(&viejo.nombre);
+        }
         es.elementos[cual] = nuevo;
         let dicho = es.sanear();
         es.revisar()?;
+        // Sanear salva lo que puede quitando lo que no: aqui lo que no se toco
+        // tiene que seguir entero, o lo que se pierde es la calculadora por
+        // cambiarle el color a su pantalla.
+        let entera = es.elementos.len() == self.elementos.len()
+            && (self.elementos.iter().zip(&es.elementos).enumerate())
+                .all(|(i, (a, b))| i == cual || (a.accion == b.accion && a.destino == b.destino));
+        if !entera {
+            return Err("the change breaks other parts of the scene".into());
+        }
         Ok((es, dicho))
     }
 
@@ -892,6 +917,102 @@ impl Escena {
             self.elementos.truncate(MAX_ELEMENTOS);
         }
         dicho.extend(self.quita_los_rotulos_repetidos());
+        // Un nombre es lo que se compara para encontrar las cosas, asi que sin
+        // los espacios de alrededor.
+        for el in &mut self.elementos {
+            for s in [&mut el.nombre, &mut el.destino] {
+                if s.trim().len() != s.len() {
+                    *s = s.trim().to_string();
+                }
+            }
+        }
+        dicho.extend(self.nombres_sin_repetir());
+        // **Hasta que no se caiga nada mas.** Un elemento que se quita puede
+        // ser el campo al que apuntaban las teclas o el hueco de un rotulo, y
+        // mirarlo una sola vez dejaba una escena que `revisar` rechazaba
+        // ENTERA: por una pantalla mal hecha se perdia toda la calculadora.
+        loop {
+            let antes = self.elementos.len();
+            self.ata_los_nombres(&mut dicho);
+            let suyos = self.nombres();
+            let mut i = 0;
+            self.elementos.retain(|el| {
+                let n = i;
+                i += 1;
+                match revisar_elemento(el, &suyos) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        dicho.push(format!("element {n} («{}») was dropped: {e}", el.tipo));
+                        false
+                    }
+                }
+            });
+            if self.elementos.len() == antes {
+                break;
+            }
+        }
+        // Y lo ultimo, con los elementos ya saneados: el lienzo es del tamaño
+        // de lo que hay dentro.
+        dicho.extend(self.ajusta_el_lienzo());
+        dicho
+    }
+
+    /// Los nombres que un hueco puede nombrar: los campos y los tableros.
+    fn nombres(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.campos().into_iter().map(|(n, _)| n).collect();
+        v.extend(self.juegos());
+        v
+    }
+
+    /// Dos cosas con el mismo nombre: la segunda se queda con otro.
+    ///
+    /// Antes eso tiraba la escena entera, y es facil de hacer: dos relojes que
+    /// se llaman «reloj». Un «texto» repetido es otra cosa, el mismo dato
+    /// enseñado dos veces, asi que pasa a enseñar el del primero.
+    fn nombres_sin_repetir(&mut self) -> Vec<String> {
+        let mut dicho = Vec::new();
+        let nombra = |el: &Elemento| {
+            !el.nombre.is_empty()
+                && (el.es_campo() || matches!(el.clase(), Some(Tipo::Lista) | Some(Tipo::Juego)))
+        };
+        // Los de todos, y no solo los ya vistos: el nombre nuevo no puede ser
+        // el que otro lleva mas abajo.
+        let mut todos: Vec<String> = (self.elementos.iter())
+            .filter(|el| nombra(el))
+            .map(|el| el.nombre.clone())
+            .collect();
+        let mut vistos: Vec<String> = Vec::new();
+        for (n, el) in self.elementos.iter_mut().enumerate() {
+            if !nombra(el) {
+                continue;
+            }
+            if !vistos.contains(&el.nombre) {
+                vistos.push(el.nombre.clone());
+                continue;
+            }
+            if el.clase() == Some(Tipo::Texto) {
+                el.texto = format!("{{{}}}", el.nombre);
+                dicho.push(format!(
+                    "element {n} repeats the name «{}», so it shows what that one holds",
+                    el.nombre
+                ));
+                el.nombre.clear();
+                continue;
+            }
+            let otro = nombre_libre(&el.nombre, &todos);
+            dicho.push(format!(
+                "element {n} repeats the name «{}» and is now «{otro}»",
+                el.nombre
+            ));
+            el.nombre.clone_from(&otro);
+            todos.push(otro.clone());
+            vistos.push(otro);
+        }
+        dicho
+    }
+
+    /// Que cada tecla apunte a algo y cada hueco nombre algo de esta escena.
+    fn ata_los_nombres(&mut self, dicho: &mut Vec<String>) {
         // Los nombres de los tableros: son huecos (el marcador) y destino
         // valido de un «borra» (otra partida). **Van en la lista de nombres
         // desde el principio**, o la red de abajo le quitaria a un texto el
@@ -919,14 +1040,24 @@ impl Escena {
         // The candidate has to be a «texto» that is saying nothing on its
         // own: empty, or nothing but one hole that names neither a
         // measurement nor a field. A label with words in it is a label.
+        // Los nombres de las listas, que son destinos validos para un «relee» y
+        // para nada mas: sin esto, la red de abajo apuntaria ese «relee» al
+        // campo de texto de la escena, que no es una lista.
+        let listas: Vec<String> = self
+            .elementos
+            .iter()
+            .filter(|el| el.clase() == Some(Tipo::Lista))
+            .map(|el| el.nombre.trim().to_string())
+            .collect();
         let mut suyos = suyos;
         suyos.extend(juegos.iter().cloned());
         let destinos: Vec<String> = self
             .elementos
             .iter()
-            .filter(|el| el.accion().is_some())
+            // Un «relee» apunta a una lista, no a una pantalla que falte.
+            .filter(|el| el.accion().is_some_and(|a| a != Accion::Relee))
             .map(|el| el.destino.trim().to_string())
-            .filter(|d| !d.is_empty() && !suyos.contains(d))
+            .filter(|d| !d.is_empty() && !suyos.contains(d) && !listas.contains(d))
             .fold(Vec::new(), |mut v, d| {
                 if !v.contains(&d) {
                     v.push(d);
@@ -964,7 +1095,12 @@ impl Escena {
         // and dead. ONE bad hole must not do that. The hole is taken out and
         // the rest of the text kept.
         for (n, el) in self.elementos.iter_mut().enumerate() {
-            if !matches!(el.clase(), Some(Tipo::Texto) | Some(Tipo::Boton)) {
+            // Todo lo que lleva letras, la pantalla y el reloj tambien: un hueco
+            // malo ahi se llevaba el campo, y con el todas las teclas.
+            if !matches!(
+                el.clase(),
+                Some(Tipo::Texto) | Some(Tipo::Boton) | Some(Tipo::Campo) | Some(Tipo::Reloj)
+            ) {
                 continue;
             }
             let limpio = sin_huecos_desconocidos(&el.texto, &suyos);
@@ -975,15 +1111,6 @@ impl Escena {
                 el.texto = limpio;
             }
         }
-        // Los nombres de las listas, que son destinos validos para un «relee» y
-        // para nada mas: sin esto, la red de abajo apuntaria ese «relee» al
-        // campo de texto de la escena, que no es una lista.
-        let listas: Vec<String> = self
-            .elementos
-            .iter()
-            .filter(|el| el.clase() == Some(Tipo::Lista))
-            .map(|el| el.nombre.trim().to_string())
-            .collect();
         for (n, el) in self.elementos.iter_mut().enumerate() {
             if el.accion.is_empty() {
                 continue;
@@ -1017,11 +1144,15 @@ impl Escena {
             {
                 continue;
             }
-            if el.destino.trim().is_empty() || !suyos.contains(&el.destino) {
-                // Reapuntar al unico campo de la escena vale cuando hay UNO;
-                // los tableros no cuentan, que no son campos.
-                let campos: Vec<&String> = suyos.iter().filter(|n| !juegos.contains(n)).collect();
-                let suyos = campos;
+            // Reapuntar al unico campo de la escena vale cuando hay UNO; los
+            // tableros no cuentan, que no son campos: lo unico que se les puede
+            // decir es «borra», y eso ya se miro arriba.
+            let mut suyos: Vec<&String> = suyos.iter().filter(|n| !juegos.contains(n)).collect();
+            if !suyos.contains(&&el.destino) {
+                // Y un «borra» sin nada que borrar, con un tablero, es «otra».
+                if suyos.is_empty() && el.accion() == Some(Accion::Borra) {
+                    suyos = juegos.iter().collect();
+                }
                 if suyos.len() == 1 {
                     dicho.push(format!(
                         "element {n} aimed its «accion» at «{}» and now aims at «{}»",
@@ -1037,22 +1168,6 @@ impl Escena {
                 }
             }
         }
-        let mut i = 0;
-        self.elementos.retain(|el| {
-            let n = i;
-            i += 1;
-            match revisar_elemento(el, &suyos) {
-                Ok(()) => true,
-                Err(e) => {
-                    dicho.push(format!("element {n} («{}») was dropped: {e}", el.tipo));
-                    false
-                }
-            }
-        });
-        // Y lo ultimo, con los elementos ya saneados: el lienzo es del tamaño
-        // de lo que hay dentro.
-        dicho.extend(self.ajusta_el_lienzo());
-        dicho
     }
 
     /// El rectangulo que ocupa todo lo que la escena dibuja, en pixeles de
@@ -1117,6 +1232,10 @@ impl Escena {
             ("ancho", caja.map(|c| (c.2, c.0)), &mut self.ancho),
             ("alto", caja.map(|c| (c.3, c.1)), &mut self.alto),
         ] {
+            // **Primero dentro de lo posible**: las dos reglas de abajo dejan el
+            // lienzo como esta, y uno de 5000 tiraba la escena entera.
+            let era = *v;
+            *v = era.clamp(MIN_LADO, MAX_LADO);
             // Sin nada dibujable que medir, lo unico que se puede hacer con el
             // tamaño es que este dentro de lo posible.
             let quiere = match lados {
@@ -1128,9 +1247,7 @@ impl Escena {
             let quiere = quiere.clamp(MIN_LADO as i64, MAX_LADO as i64) as u32;
             // Dos pixeles no son una ventana mal medida, y cada nota de estas
             // va al log y vuelve al modelo.
-            if quiere == *v || (lados.is_some() && quiere.abs_diff(*v) <= 2) {
-                continue;
-            }
+            let igual = quiere == *v || (lados.is_some() && quiere.abs_diff(*v) <= 2);
             // **ENCOGER SOLO CUANDO SOBRA LA MITAD.** Lo vio Moebius el
             // 28-dic, dos veces en la misma foto: pidio «hazla un poco mas
             // grande», el modelo subio el lienzo de 530 a 585 y esto se lo
@@ -1143,11 +1260,13 @@ impl Escena {
             // eligio quien compuso. Crecer si hace falta, siempre: una escena
             // que no cabe se ve cortada. Encoger, solo si sobra tanto que es un
             // error de medida y no una intencion.
-            if quiere < *v && quiere.saturating_mul(2) > *v {
-                continue;
+            let margen = quiere < *v && quiere.saturating_mul(2) > *v;
+            if !igual && !margen {
+                *v = quiere;
             }
-            dicho.push(format!("«{campo}» was {} and is now {quiere}", *v));
-            *v = quiere;
+            if *v != era {
+                dicho.push(format!("«{campo}» was {era} and is now {}", *v));
+            }
         }
         dicho
     }
@@ -1463,6 +1582,22 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
             if crate::canal::nombre_de(&el.canal).is_none() {
                 return Err("a «traza» needs a «canal» to listen on".into());
             }
+            // Las mismas medidas que una «grafica», que es lo que es.
+            finito("radio", el.radio)?;
+            if el.radio < 0.0 {
+                return Err(format!("«radio» is {}", el.radio));
+            }
+            for (campo, v) in [("grosor", el.grosor), ("maximo", el.maximo)] {
+                if v != 0.0 {
+                    positivo(campo, v)?;
+                }
+            }
+            if el.muestras > MAX_MUESTRAS {
+                return Err(format!(
+                    "«muestras» is {}, more than {MAX_MUESTRAS}",
+                    el.muestras
+                ));
+            }
         }
         Tipo::Juego => {
             if el.nombre.trim().is_empty() {
@@ -1582,8 +1717,10 @@ fn sin_huecos_desconocidos(s: &str, campos: &[String]) -> String {
     let mut resto = s;
     while let Some(i) = resto.find('{') {
         let Some(fin) = resto[i + 1..].find('}') else {
-            // Never closed: nothing after it is a hole.
-            break;
+            // Never closed: nothing after it is a hole, and the brace alone
+            // is a text `revisar` would refuse.
+            out.push_str(&resto.replace('{', ""));
+            return out;
         };
         let nombre = &resto[i + 1..i + 1 + fin];
         out.push_str(&resto[..i]);
@@ -1594,6 +1731,15 @@ fn sin_huecos_desconocidos(s: &str, campos: &[String]) -> String {
     }
     out.push_str(resto);
     out
+}
+
+/// Un nombre que no este ya cogido, a partir de `nombre`.
+pub fn nombre_libre(nombre: &str, cogidos: &[String]) -> String {
+    let corto: String = nombre.chars().take(MAX_NOMBRE - 4).collect();
+    (2..)
+        .map(|i| format!("{corto}-{i}"))
+        .find(|n| !cogidos.contains(n))
+        .unwrap_or_default()
 }
 
 fn huecos_conocidos(s: &str, campos: &[String]) -> Result<(), String> {

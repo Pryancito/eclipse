@@ -1624,3 +1624,111 @@ fn una_traza_necesita_su_canal_y_una_grafica_su_serie() {
         .collect();
     assert_eq!(req, vec!["tipo", "x", "y", "ancho", "alto", "canal"]);
 }
+
+/// **Lo que `sanear` deja, `revisar` lo admite.** Cada una de estas era una
+/// escena casi buena que se perdia entera, porque lo que una mitad daba por
+/// arreglado la otra no lo aceptaba.
+#[test]
+fn una_escena_saneada_siempre_se_admite() {
+    let campo = |n: &str| {
+        format!(
+            r##"{{"tipo":"campo","x":0,"y":0,"ancho":200,"alto":40,"nombre":"{n}","texto":"0"}}"##
+        )
+    };
+    let tecla = |a: &str, d: &str, extra: &str| {
+        format!(
+            r##"{{"tipo":"boton","x":0,"y":60,"ancho":40,"alto":40,"texto":"k","accion":"{a}","destino":"{d}","valor":"1"{extra}}}"##
+        )
+    };
+    let juego = r##"{"tipo":"juego","x":0,"y":100,"ancho":90,"alto":90,"nombre":"m","juego":"buscaminas"}"##;
+    let escena = |els: &[String], ancho: u32| {
+        format!(
+            r##"{{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{}],"ancho":{ancho},"alto":300}}"##,
+            els.join(",")
+        )
+    };
+    let lee = |els: &[String]| Escena::leer_tolerante(&escena(els, 300)).unwrap().0;
+
+    // Una tecla que quiere escribir en un tablero: no se puede, y si hay un
+    // campo, es a el.
+    let es = lee(&[campo("p"), juego.into(), tecla("escribe", "m", "")]);
+    assert_eq!(es.elementos[2].destino, "p");
+    // Un «borra» sin campos en la escena es «otra partida».
+    let es = lee(&[juego.into(), tecla("borra", "x", "")]);
+    assert_eq!(es.elementos[1].destino, "m");
+    // Una pantalla que no se puede dibujar se cae, y sus teclas con ella pero
+    // no la escena: quedan apuntando al campo que si hay.
+    let mala = campo("mala").replace(r#""ancho":200"#, r#""ancho":0"#);
+    let es = lee(&[mala.clone(), campo("p"), tecla("escribe", "mala", "")]);
+    assert_eq!(es.elementos.len(), 2);
+    assert_eq!(es.elementos[1].destino, "p");
+    // Y un rotulo que la enseñaba se queda sin su hueco, no fuera.
+    let rotulo = r##"{"tipo":"texto","x":0,"y":20,"tam":12,"texto":"Total {mala}"}"##.to_string();
+    let es = lee(&[mala, campo("p"), rotulo]);
+    assert_eq!(es.elementos[1].texto, "Total ");
+    // Un hueco inventado dentro de la pantalla no se la lleva.
+    let hueco = campo("p").replace(r#""texto":"0""#, r#""texto":"{nada}""#);
+    let es = lee(&[hueco, tecla("escribe", "p", "")]);
+    assert_eq!(es.elementos.len(), 2);
+    // Dos cosas con el mismo nombre: la segunda cambia, y no por uno cogido.
+    let es = lee(&[campo("p"), campo("p"), campo("p-2")]);
+    let nombres: Vec<_> = es.elementos.iter().map(|e| e.nombre.as_str()).collect();
+    assert_eq!(nombres, ["p", "p-3", "p-2"]);
+    // Espacios alrededor de un nombre.
+    let es = lee(&[campo(" p "), tecla("escribe", "p", "")]);
+    assert_eq!(es.elementos[1].destino, "p");
+    assert_eq!(es.elementos[0].nombre, "p");
+    // Un lienzo fuera de lo posible, tambien cuando no hay nada que medir mal.
+    let ancha = campo("p").replace(r#""ancho":200"#, r#""ancho":4000"#);
+    let (es, _) = Escena::leer_tolerante(&escena(&[ancha], 5000)).unwrap();
+    assert!(es.ancho <= MAX_LADO);
+}
+
+/// Un «texto» que no dice su tamaño se dibuja a uno, y el lienzo lo cuenta.
+#[test]
+fn un_texto_sin_tamaño_tambien_ocupa() {
+    let el = Elemento {
+        tipo: "texto".into(),
+        y: 20.0,
+        texto: "hola".into(),
+        ..Default::default()
+    };
+    let (_, y0, x1, _) = el.caja().unwrap();
+    assert_eq!(y0, 20.0 - TAM);
+    assert!(x1 > 4.0 * 0.5 * TAM);
+}
+
+/// Un hueco de maximo o de minimo tambien se mueve solo.
+#[test]
+fn un_medidor_que_solo_enseña_el_maximo_esta_vivo() {
+    assert!(texto_con_medidas("{fps_max}"));
+    assert!(texto_con_medidas("a {cpu_min} b"));
+    assert!(!texto_con_medidas("{pantalla}"));
+}
+
+/// **Cambiar lo señalado no puede romper lo demas.** El modelo ve un elemento
+/// suelto y le traduce el nombre; las teclas que le escribian se quedaban
+/// mudas y eso se daba por bueno.
+#[test]
+fn un_retoque_conserva_el_nombre_y_no_rompe_a_los_demas() {
+    let (es, _) = Escena::leer_tolerante(
+        r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[
+        {"tipo":"campo","x":0,"y":0,"ancho":200,"alto":40,"nombre":"p","texto":"0"},
+        {"tipo":"campo","x":0,"y":50,"ancho":200,"alto":40,"nombre":"q","texto":"0"},
+        {"tipo":"boton","x":0,"y":100,"ancho":40,"alto":40,"texto":"1","accion":"escribe","destino":"p","valor":"1"}],
+        "ancho":200,"alto":150}"##,
+    )
+    .unwrap();
+    let mut roja = es.elementos[0].clone();
+    roja.nombre = "display".into();
+    roja.color = "#ff0000".into();
+    let (nueva, _) = es.retocada(0, roja).unwrap();
+    assert_eq!(nueva.elementos[0].nombre, "p");
+    assert_eq!(nueva.elementos[0].color, "#ff0000");
+    // Y si deja de ser una pantalla, las teclas se quedan sin ella: no vale.
+    let mut rect = es.elementos[0].clone();
+    rect.tipo = "rect".into();
+    rect.nombre.clear();
+    rect.texto.clear();
+    assert!(es.retocada(0, rect).is_err());
+}

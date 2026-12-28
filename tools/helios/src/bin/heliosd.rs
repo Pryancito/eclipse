@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use helios::escena::Escena;
 use helios::ollama::{self, Config};
-use helios::protocolo::{escribir, leer_linea, ruta_socket, Peticion, Respuesta, MAX_PALABRA};
+use helios::protocolo::{escribir, leer_linea, ruta_socket, Peticion, Respuesta, MAX_CADENA};
 use helios::{cache, protocolo, relleno, revision};
 
 /// How many times a refused scene is sent back to the model before Helios
@@ -232,11 +232,11 @@ fn atender(st: Arc<Estado>, tx: Arc<Mutex<Sender<Encargo>>>, mut conn: UnixStrea
                 );
                 return;
             }
-            if palabra.chars().count() > MAX_PALABRA {
+            if palabra.chars().count() > MAX_CADENA {
                 let _ = escribir(
                     &mut conn,
                     &Respuesta::Error {
-                        error: format!("that is longer than {MAX_PALABRA} characters"),
+                        error: format!("that is longer than {MAX_CADENA} characters"),
                     },
                 );
                 return;
@@ -389,6 +389,7 @@ fn por_partes(
     );
     let mut partes: Vec<Option<Escena>> = Vec::with_capacity(n);
     let mut faltan = 0usize;
+    let mut a_medias = false;
     let t0 = std::time::Instant::now();
     for (i, z) in plano.zonas.iter().enumerate() {
         let suyo = ollama::Encargo {
@@ -403,6 +404,11 @@ fn por_partes(
                 de_que_va: palabra.to_string(),
                 fondo: plano.fondo.clone(),
                 frente: plano.frente.clone(),
+                ya_hay: partes
+                    .iter()
+                    .flatten()
+                    .flat_map(|p: &Escena| helios::plano::nombres(&p.elementos))
+                    .collect(),
             }),
             ..Default::default()
         };
@@ -415,7 +421,9 @@ fn por_partes(
                     g.escena.elementos.len(),
                     g.ms
                 );
-                partes.push(Some(g.escena));
+                a_medias |= g.recortada;
+                // Lo que escribio el modelo, sin sanear: ver `plano::junta`.
+                partes.push(Some(serde_json::from_str(&g.json).unwrap_or(g.escena)));
             }
             Err(e) => {
                 eprintln!("heliosd: «{palabra}» / «{}» failed: {}", z.nombre, e.queja);
@@ -431,6 +439,9 @@ fn por_partes(
             hasta_ahora.resize(n, None);
             let (mut es, _) = helios::plano::junta(plano, &hasta_ahora);
             es.sanear();
+            // El lienzo, el del plano: lo que falta por llegar va en el hueco.
+            es.ancho = es.ancho.max(plano.ancho);
+            es.alto = es.alto.max(plano.alto);
             // Una escena a medias que no se puede leer no se manda: lo que
             // viene detras la arregla, y hasta entonces se queda lo de antes.
             if es.revisar().is_ok() {
@@ -475,9 +486,9 @@ fn por_partes(
     if let Some(r) = relleno::parece_relleno(&es, palabra, &enc.foco_titulo) {
         return lo_que_no_sabe(palabra, r);
     }
-    // Una escena a la que le faltan partes no se guarda: la proxima vez
-    // puede salir entera.
-    if faltan == 0 {
+    // Una escena a la que le faltan partes, o trozos de una, no se guarda: la
+    // proxima vez puede salir entera.
+    if faltan == 0 && !a_medias {
         cache::guardar(clave, &st.cfg.modelo, &json);
     }
     Respuesta::Escena {
@@ -536,6 +547,18 @@ fn revisa(
             eprintln!("heliosd: «{palabra}»: the review came cut short, keeping the scene");
             None
         }
+        // Ni una que se come lo que habia: se le pide que arregle lo que se ve
+        // mal, no que quite, y lo que falte no lo echa de menos quien la abre
+        // de la cache mañana.
+        Ok(g) if encoge_de_mas(es.elementos.len(), g.escena.elementos.len()) => {
+            eprintln!(
+                "heliosd: «{palabra}»: the review came back with {} elements of {}, keeping \
+                 the scene",
+                g.escena.elementos.len(),
+                es.elementos.len()
+            );
+            None
+        }
         Ok(g) => {
             for a in &g.arreglos {
                 eprintln!("heliosd: «{palabra}»: review: {a}");
@@ -556,6 +579,12 @@ fn revisa(
             None
         }
     }
+}
+
+/// Si una revision ha perdido mas de lo que se pierde quitando un rotulo que
+/// sobraba: mas de una de cada cinco formas.
+fn encoge_de_mas(antes: usize, ahora: usize) -> bool {
+    ahora * 5 < antes * 4
 }
 
 /// **Un porcentaje no retrocede nunca.**
@@ -713,7 +742,11 @@ fn servir(
     // la misma ruta no lo son.
     let clave = cache::con_imagenes(palabra, &helios::imagen::huella(&miradas));
     let clave = clave.as_str();
-    if !de_nuevo {
+    // **Lo señalado no esta en la clave**: «mas grande» sobre la pantalla y «mas
+    // grande» sobre una tecla son la misma cadena, y la segunda vez salia lo de
+    // la primera. Asi que un retoque se compone siempre; lo que se guarda es lo
+    // ultimo, que es a donde vuelve deshacer.
+    if !de_nuevo && retoca.is_none() {
         if let Some(es) = cache::leer(clave, &st.cfg.modelo) {
             // A scene in the cache is still checked before it is served: the
             // bounds may have tightened since it was written, and a scene the
@@ -893,8 +926,9 @@ fn servir(
                 // Only a scene the model got wrong is worth asking again for.
                 // No ollama, no model, no GPU: asking twice just doubles the
                 // wait before the same sentence.
-                let del_modelo =
-                    !e.queja.starts_with("no ollama") && !e.queja.starts_with("ollama answered");
+                let del_modelo = !e.queja.starts_with("no ollama")
+                    && !e.queja.starts_with("ollama answered")
+                    && !e.queja.starts_with(ollama::NO_CABE);
                 if !del_modelo || intento + 1 == INTENTOS {
                     return Respuesta::Error { error: e.queja };
                 }
@@ -935,8 +969,8 @@ mod tests {
             unreachable!()
         };
         assert!(palabra.trim().is_empty());
-        let larga = "a".repeat(MAX_PALABRA + 1);
-        assert!(larga.chars().count() > MAX_PALABRA);
+        let larga = "a".repeat(MAX_CADENA + 1);
+        assert!(larga.chars().count() > MAX_CADENA);
     }
 
     /// `servir` refuses anything that is not a scene request, which is what
@@ -1128,5 +1162,14 @@ mod tests {
         // por cien antes de multiplicar la habria dejado en cero.
         let flaco = no_va_atras(a(1, 20), &mut suelo);
         assert!(flaco.por_ciento() >= 55, "{}", flaco.por_ciento());
+    }
+
+    /// Una revision quita un rotulo que sobra, no media escena.
+    #[test]
+    fn una_revision_que_se_come_la_escena_no_vale() {
+        assert!(!encoge_de_mas(20, 20));
+        assert!(!encoge_de_mas(20, 17));
+        assert!(encoge_de_mas(20, 12));
+        assert!(encoge_de_mas(200, 138));
     }
 }

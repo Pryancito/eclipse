@@ -315,8 +315,8 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          (the schema lists them), and the squares, the turns and who has won are Helios' \
          business, not yours. You draw where the board goes and how big -- it is square \
          inside whatever box you give it -- and what it says around it. Its «nombre» is a \
-         hole: «{tablero}» is the score, which is whose turn it is, or how many mines are \
-         left, or who won. A «borra» key aimed at the board starts another round.\n\
+         hole: «{tablero}» is the score, which is whose turn it is, or how many squares \
+         are left to uncover, or who won. A «borra» key aimed at the board starts another round.\n\
          - **Two WINDOWS can talk, over a «canal»**: a named channel. Give a «campo» a \
          «canal» and what it holds goes out on that channel, and whatever comes in on \
          it goes into the field -- so the same channel in two windows keeps them saying \
@@ -550,6 +550,10 @@ pub struct Dentro {
     /// Los colores del plano, los mismos para todas las zonas.
     pub fondo: String,
     pub frente: String,
+    /// **Lo que ya tiene nombre en las zonas de antes**: la pantalla se compone
+    /// primero y las teclas despues, en otra generacion que no la ve. Sin esto
+    /// las teclas apuntaban a un nombre inventado.
+    pub ya_hay: Vec<String>,
 }
 
 impl Encargo {
@@ -627,13 +631,39 @@ pub fn generar(
         // **Y en la primera pasada tampoco**: ver `Encargo::rendirse`.
         prompt.push_str(&el_no_se());
     }
+    // **Lo que se cambia tiene que caber entero**, porque lo que vuelve es la
+    // escena entera: con el tope por debajo de lo que ya hay, la gramatica
+    // cerraba el array a mitad y lo que se quedaba en pantalla, y en la cache,
+    // era la misma escena con menos botones.
+    let mut al_menos = 0;
+    if !sobre.trim().is_empty() && retoca.is_none() {
+        let hay = cuantos_elementos(sobre);
+        if fichas_de(sobre) <= sitio_para_escribir(cfg, &prompt) {
+            al_menos = hay + MARGEN_AL_AFINAR;
+        } else if hay > elementos_que_caben(cfg, &prompt) {
+            let tope = elementos_que_caben(cfg, &prompt);
+            return Err(Fallo {
+                queja: format!(
+                    "{NO_CABE} to be changed in one go: it has {hay} shapes and only {tope} fit \
+                     in an answer. Point at the part to change with Ctrl+click and ask again"
+                ),
+                bruto: String::new(),
+                no_sabe: None,
+            });
+        }
+    }
+    let tope = |prompt: &str| {
+        elementos_que_caben(cfg, prompt)
+            .max(al_menos)
+            .min(escena::MAX_ELEMENTOS)
+    };
     // Cuanto sitio hay. **El esquema ya lo impide**, pero un modelo que sabe
     // el tope reparte lo que dibuja en vez de empezar grande y que la
     // gramatica le corte el array a media calculadora.
     // **Un retoque no cuenta elementos**: lo que se le pide es uno, y la
     // gramatica no le deja escribir mas.
     if retoca.is_none() {
-        prompt.push_str(&caben(elementos_que_caben(cfg, &prompt)));
+        prompt.push_str(&caben(tope(&prompt)));
     }
     if let Some(c) = correccion {
         prompt.push_str(&format!(
@@ -668,13 +698,13 @@ pub fn generar(
             // los demas ni volver a componer la escena entera.
             escena::esquema_de_un_elemento()
         } else if *rendirse && dentro.is_none() && !*revisando {
-            escena::esquema_o_no_se(elementos_que_caben(cfg, &prompt))
+            escena::esquema_o_no_se(tope(&prompt))
         } else {
             // **La puerta del «no se» CERRADA**, que es lo normal: con ella
             // abierta de entrada el modelo se rendia ante «calculadora». La
             // gramatica es lo que decide si puede rendirse, no la instruccion:
             // ver `Encargo::rendirse`.
-            escena::esquema_de(elementos_que_caben(cfg, &prompt))
+            escena::esquema_de(tope(&prompt))
         },
         "options": {
             // The scene is a drawing, not a sampling exercise: a little
@@ -774,8 +804,11 @@ pub fn generar(
             no_sabe: Some(r),
         });
     }
-    let (es, mut arreglos, recortada) = match Escena::leer_tolerante(&bruto) {
-        Ok((es, arreglos)) => (es, arreglos, false),
+    // **`json` es lo que se va a leer mas adelante**, asi que de una respuesta
+    // cortada es lo salvado: devolviendo lo que llego, a la ventana le llegaba
+    // el JSON a medias que aqui ya se habia conseguido leer.
+    let (json, es, mut arreglos, recortada) = match Escena::leer_tolerante(&bruto) {
+        Ok((es, arreglos)) => (bruto, es, arreglos, false),
         Err(e) => {
             // **Lo que se corta es el final**, asi que lo que llego hasta el
             // ultimo elemento entero es una escena buena a la que le faltan
@@ -784,7 +817,7 @@ pub fn generar(
             let salvada = escena::recorta_truncada(&bruto)
                 .and_then(|j| Escena::leer_tolerante(&j).ok().map(|(es, ar)| (j, es, ar)));
             match salvada {
-                Some((_, es, ar)) => (es, ar, true),
+                Some((j, es, ar)) => (j, es, ar, true),
                 None => {
                     return Err(Fallo {
                         queja: format!(
@@ -805,11 +838,11 @@ pub fn generar(
             "the answer was cut short ({p} tokens of instruction and {e} of answer, \
              window {}): this is what had been drawn by then, and Super++ can go on \
              from it",
-            cfg.ctx
+            ventana
         ));
     }
     Ok(Generacion {
-        json: bruto,
+        json,
         ms,
         escena: es,
         arreglos,
@@ -1091,10 +1124,29 @@ const PARA_EL_RESTO: u32 = 300;
 /// con menos formas de las que uno queria se ve y se puede afinar con
 /// Super++; una cortada a mitad no se puede leer.
 pub fn elementos_que_caben(cfg: &Config, prompt: &str) -> usize {
-    let sitio = ventana_para(cfg, prompt)
+    ((sitio_para_escribir(cfg, prompt) / POR_ELEMENTO) as usize).clamp(8, escena::MAX_ELEMENTOS)
+}
+
+/// Las fichas que quedan para los elementos de la respuesta.
+fn sitio_para_escribir(cfg: &Config, prompt: &str) -> u32 {
+    ventana_para(cfg, prompt)
         .saturating_sub(fichas_de(prompt).max(PARA_LA_INSTRUCCION))
-        .saturating_sub(PARA_EL_RESTO);
-    ((sitio / POR_ELEMENTO) as usize).clamp(8, escena::MAX_ELEMENTOS)
+        .saturating_sub(PARA_EL_RESTO)
+}
+
+/// Los elementos que se dejan añadir a una escena que ya hay, cuando cabe.
+const MARGEN_AL_AFINAR: usize = 16;
+
+/// Como empieza la queja de una escena demasiado grande para cambiarla entera.
+/// Quien la recibe no lo vuelve a intentar: la segunda vez mide lo mismo.
+pub const NO_CABE: &str = "this scene is too big";
+
+/// Cuantos elementos tiene una escena escrita.
+fn cuantos_elementos(json: &str) -> usize {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v["elementos"].as_array().map(Vec::len))
+        .unwrap_or(0)
 }
 
 pub fn fichas_de(texto: &str) -> u32 {
@@ -1147,7 +1199,7 @@ pub fn mirando(cuantas: usize) -> String {
 /// ~1700 fichas a ~1700 mas la escena. Crece con ella, hasta [`MAX_CTX`].
 /// Lo que se le añade a la instruccion cuando lo que se compone es una zona.
 pub fn de_la_zona(d: &Dentro) -> String {
-    format!(
+    let mut p = format!(
         "\n\nYou are drawing ONE PART of «{}», the part called «{}», and nothing else. \
          Your canvas is {} by {} pixels and it starts at 0,0: draw as if this part were \
          the whole window, and Helios will put it in its place. Do not draw the other \
@@ -1162,7 +1214,20 @@ pub fn de_la_zona(d: &Dentro) -> String {
         d.alto as i64,
         d.fondo,
         d.frente
-    )
+    );
+    if !d.ya_hay.is_empty() {
+        p.push_str(&format!(
+            " The parts drawn before this one already have these named things: {}. A key \
+             here can aim its «destino» at one of them, and a text can show it as a hole; \
+             do not draw them again.",
+            d.ya_hay
+                .iter()
+                .map(|n| format!("«{n}»"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    p
 }
 
 /// Lo que se le dice al modelo sobre cuanto sitio tiene.
@@ -1184,8 +1249,7 @@ pub fn el_no_se() -> String {
          - «demasiado_grande»: you know what it is, but it is too much for one answer. \
          Say which part you would start with.\n\
          - «falta_una_pieza_en_helios»: what is asked for needs something a drawn \
-         window cannot do -- play sound, reach the network, read a file, run a \
-         program. Say which piece is missing. No model could do this one.\n\
+         window cannot do -- play sound, reach the network, run a program. Say which piece is missing. No model could do this one.\n\
          - «no_doy_mas»: you know what it is and what it would take, and you cannot \
          write it. Only a more capable model would.\n\
          Use this ONLY when one of the four is really the case -- not because the \
@@ -1385,10 +1449,15 @@ fn sabe(cfg: &Config, que: &str) -> bool {
         }
     }
     let cuerpo = serde_json::json!({ "model": cfg.modelo }).to_string();
-    let caps: Vec<String> = post(cfg, "/api/show", &cuerpo)
+    let dicho = post(cfg, "/api/show", &cuerpo)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v["capabilities"].as_array().cloned())
+        .and_then(|v| v["capabilities"].as_array().cloned());
+    // **Que no conteste no es que no sepa nada**, y no se apunta: ollama tarda
+    // en arrancar, y una sola pregunta sin respuesta dejaba al modelo ciego
+    // hasta reiniciar `heliosd`.
+    let contesto = dicho.is_some();
+    let caps: Vec<String> = dicho
         .map(|c| {
             c.iter()
                 .filter_map(|x| x.as_str().map(str::to_string))
@@ -1408,8 +1477,10 @@ fn sabe(cfg: &Config, que: &str) -> bool {
             caps.join(", ")
         }
     );
-    if let Ok(mut g) = SABIDO.lock() {
-        g.insert(cfg.modelo.clone(), caps);
+    if contesto {
+        if let Ok(mut g) = SABIDO.lock() {
+            g.insert(cfg.modelo.clone(), caps);
+        }
     }
     r
 }

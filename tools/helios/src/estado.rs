@@ -741,8 +741,9 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
             // «y» is the baseline, as in SVG, so the letters stand above it;
             // a quarter of the cap height below is where the tails go.
             let s = est.muestra(el).unwrap_or(&el.texto);
-            let ancho = lunarbar::draw::TEXT_ADVANCE * el.tam * s.chars().count() as f32;
-            (el.x, el.y - el.tam, ancho, el.tam * 1.25)
+            let tam = el.letra();
+            let ancho = lunarbar::draw::TEXT_ADVANCE * tam * s.chars().count() as f32;
+            (el.x, el.y - tam, ancho, tam * 1.25)
         }
     })
 }

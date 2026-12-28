@@ -30,6 +30,12 @@ use serde::{Deserialize, Serialize};
 /// Nobody's word is a novel. Also the ceiling on what a client can make the
 /// server generate from.
 pub const MAX_PALABRA: usize = 200;
+
+/// Lo mas larga que puede ser la cadena entera de pasos.
+///
+/// Lo que viaja es la cadena, no la ultima frase, asi que con el tope de una
+/// sola frase afinar dejaba de funcionar a la tercera o cuarta vez.
+pub const MAX_CADENA: usize = 20 * MAX_PALABRA;
 /// A whole answer, including the scene. A scene of 256 elements is around
 /// 40 KB; this leaves room and still bounds what one connection can cost.
 pub const MAX_LINEA: usize = 1 << 20;

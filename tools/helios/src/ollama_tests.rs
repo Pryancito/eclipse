@@ -1128,6 +1128,11 @@ fn una_respuesta_cortada_se_rescata_y_se_dice_que_lo_esta() {
     assert_eq!(g.escena.elementos[0].destino, "p");
     // Y se dice que esta recortada, con los numeros y por donde seguir.
     assert!(g.recortada, "no se marco como recortada");
+    // **Y lo que sale por el cable es lo salvado.** Aqui se miraba solo la
+    // escena leida, y lo que se le mandaba a la ventana era el JSON a medias:
+    // se rescataba y luego se tiraba.
+    let (es, _) = Escena::leer_tolerante(&g.json).expect("la ventana no la puede leer");
+    assert_eq!(es.elementos.len(), 2);
     let dicho = g.arreglos.join(" | ");
     assert!(dicho.contains("cut short"), "{dicho}");
     assert!(dicho.contains("6400"), "{dicho}");
@@ -1311,6 +1316,7 @@ fn a_la_zona_se_le_dice_que_dibuje_desde_el_origen() {
             de_que_va: "calculadora".into(),
             fondo: "#101010".into(),
             frente: "#e8e8e8".into(),
+            ya_hay: vec!["pantalla".into()],
         }),
         ..Default::default()
     };
@@ -1341,6 +1347,9 @@ fn a_la_zona_se_le_dice_que_dibuje_desde_el_origen() {
         p.contains("320") && p.contains("400"),
         "no se le dijo cuanto mide"
     );
+    // Y como se llama lo que ya hay al lado: sin eso las teclas apuntan a un
+    // nombre inventado.
+    assert!(p.contains("«pantalla»"));
     // De que va el diseño entero, o las teclas no pegan con la pantalla.
     assert!(p.contains("calculadora"));
     assert!(p.contains("teclas"));
@@ -1500,6 +1509,7 @@ fn una_zona_no_tiene_puerta_para_rendirse() {
             de_que_va: "calculadora".into(),
             fondo: "#101010".into(),
             frente: "#e8e8e8".into(),
+            ya_hay: vec!["pantalla".into()],
         }),
         ..Default::default()
     };
@@ -1666,4 +1676,94 @@ fn un_retoque_se_pide_con_la_gramatica_de_un_elemento() {
     assert!(p.contains("CHANGE THAT ELEMENT"), "{p}");
     // Lo que se le pide es el ULTIMO paso, no la cadena entera.
     assert!(p.contains("«ese boton mas grande»"), "{p}");
+}
+
+/// **Cambiar una escena no puede hacerla mas pequeña**, porque lo que vuelve es
+/// la escena ENTERA y `maxItems` es un tope que el modelo no puede pasar.
+///
+/// Mientras quepa, el tope esta por encima de lo que ya hay. Cuando no cabe no
+/// se pide: se dice, y no se llega ni a hablar con el modelo.
+#[test]
+fn afinar_una_escena_grande_no_le_quita_formas() {
+    let _puerta = de_una_en_una();
+    let de = |n: usize| {
+        let els: Vec<String> = (0..n)
+            .map(|i| {
+                format!(
+                    r##"{{"tipo":"boton","x":{i},"y":10,"ancho":40,"alto":40,"texto":"{i}","color":"#336699","radio":6,"accion":"escribe","destino":"p","valor":"{i}"}}"##
+                )
+            })
+            .collect();
+        format!(
+            r##"{{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{}],"ancho":900,"alto":400}}"##,
+            els.join(",")
+        )
+    };
+    let pequeña = r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"rect","x":0,"y":0,"ancho":10,"alto":10}],"ancho":64,"alto":64}"##;
+    for n in [40, 100, 250] {
+        let (dir, h, visto) = ollama_que_apunta(
+            "\"completion\"",
+            1,
+            vec![
+                format!("{}\n", serde_json::json!({ "response": pequeña })),
+                format!("{}\n", serde_json::json!({ "done": true })),
+            ],
+        );
+        let cfg = Config {
+            servidor: dir.clone(),
+            modelo: "m-grande".into(),
+            espera: std::time::Duration::from_secs(5),
+            ctx: CTX,
+            razona: Some(false),
+            ve: Some(false),
+        };
+        let enc = Encargo {
+            palabra: "a | b".into(),
+            sobre: de(n),
+            ..Default::default()
+        };
+        match generar(&cfg, &enc, &mut |_| {}) {
+            Ok(_) => {
+                let _ = h.join();
+                let p = visto.lock().unwrap()[0].clone();
+                let c: serde_json::Value =
+                    serde_json::from_str(p.split("\n--\n").nth(1).unwrap()).unwrap();
+                let tope = c["format"]["properties"]["elementos"]["maxItems"]
+                    .as_u64()
+                    .unwrap() as usize;
+                assert!(tope >= n, "{n} formas y un tope de {tope}");
+                assert!(n < 250, "250 formas no caben y se pidieron");
+            }
+            Err(e) => {
+                assert!(n > 100, "{n} formas caben y no se dejaron cambiar");
+                assert!(e.queja.starts_with(NO_CABE), "{}", e.queja);
+                assert!(e.queja.contains("Ctrl+click"));
+                assert!(visto.lock().unwrap().is_empty());
+                // Que el hilo de mentira no se quede esperando.
+                drop(std::net::TcpStream::connect(&dir));
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// Que `/api/show` no conteste no es que el modelo no sepa nada: se vuelve a
+/// preguntar. Una sola vez con ollama arrancando lo dejaba ciego para siempre.
+#[test]
+fn un_silencio_no_se_apunta_como_no_sabe() {
+    let _puerta = de_una_en_una();
+    let mut cfg = Config {
+        // Un puerto en el que no escucha nadie.
+        servidor: "127.0.0.1:1".into(),
+        modelo: "m-que-tarda-en-arrancar".into(),
+        espera: std::time::Duration::from_secs(5),
+        ctx: CTX,
+        razona: None,
+        ve: None,
+    };
+    assert!(!ve(&cfg));
+    let (dir, h, _) = ollama_que_apunta("\"completion\",\"vision\"", 1, vec![]);
+    cfg.servidor = dir;
+    assert!(ve(&cfg), "se quedo con el silencio de antes");
+    let _ = h.join();
 }

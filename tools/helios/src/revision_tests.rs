@@ -71,3 +71,20 @@ fn al_mirar_se_le_dice_que_lo_normal_es_dejarla_igual() {
     // Y nada de rediseñar: lo que se revisa es lo que se ve mal.
     assert!(q.to_lowercase().contains("do not redesign"), "{q}");
 }
+
+/// Una escena grande se mira al lado con el que trabaja el modelo, como
+/// cualquier otra imagen que se le manda.
+#[test]
+fn el_dibujo_de_una_escena_grande_se_manda_encogido() {
+    if !lunartext::available() {
+        return;
+    }
+    let (es, _) = Escena::leer_tolerante(
+        r##"{"titulo":"t","fondo":"#204060","frente":"#ffffff","elementos":[
+        {"tipo":"rect","x":0,"y":0,"ancho":1800,"alto":900}],"ancho":1800,"alto":900}"##,
+    )
+    .unwrap();
+    let m = mirada_de(&es).unwrap();
+    assert_eq!(m.reescalada, Some((896, 448)));
+    assert_eq!(lunarbar::clip::png_size(&m.bytes), Some((896, 448)));
+}
