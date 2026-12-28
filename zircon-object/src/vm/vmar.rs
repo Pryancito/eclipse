@@ -3399,6 +3399,12 @@ impl VmMapping {
     /// Handle page fault happened on this VmMapping.
     pub(crate) fn handle_page_fault(&self, vaddr: VirtAddr, access_flags: MMUFlags) -> ZxResult {
         let vaddr = round_down_pages(vaddr);
+        if access_flags.contains(MMUFlags::WRITE)
+            && FLAT_COW_FORK.load(Ordering::Relaxed)
+            && self.reuse_fault(vaddr)
+        {
+            return Ok(());
+        }
         let cow_fault_seq = if access_flags.contains(MMUFlags::WRITE) {
             self.vmo.cow_fault_seq()
         } else {
@@ -3557,6 +3563,59 @@ impl VmMapping {
             self.fault_around(vaddr);
         }
         Ok(())
+    }
+
+    /// A write fault on a page a copy-on-write `fork` left read-only, now
+    /// held by nobody else: the entry is made writable where it is, as
+    /// Redox's `cow` does for a frame of refcount one, without asking the
+    /// object (its entry stays a share of one, which every write through
+    /// the object treats as its own frame). `false` for anything else, and
+    /// the ordinary path below decides.
+    ///
+    /// The checks are the ordinary path's, in its order: the mapping still
+    /// covers the page with the flags it recorded, no fork is sharing frames
+    /// (`cow_fault_seq`, read again under the page-table lock, which a fork's
+    /// write-protect pass has to take after us), and no decommit freed
+    /// frames meanwhile (`decommit_seq`), so the count read is the count of
+    /// a frame this object still holds.
+    fn reuse_fault(&self, vaddr: VirtAddr) -> bool {
+        // Zero: no fork ever shared a frame of this object (a fork moves the
+        // count, and the child of one starts past zero), so no page of it is
+        // a share: the ordinary path, at the cost of one load.
+        let seq = self.vmo.cow_fault_seq();
+        if seq == 0 || seq & 1 != 0 {
+            return false;
+        }
+        let decommit = self.vmo.decommit_snapshot();
+        let inner = self.inner.lock();
+        if inner.size == 0 || vaddr < inner.addr || vaddr >= inner.end_addr() {
+            return false;
+        }
+        let page_idx = (vaddr - inner.addr) / PAGE_SIZE;
+        let Some(&recorded) = inner.flags.get(page_idx) else {
+            return false;
+        };
+        let mut flags = recorded;
+        if self.permissions.contains(MMUFlags::USER) {
+            flags.insert(MMUFlags::USER);
+        }
+        let flags = fault_grants(flags);
+        if !flags.contains(MMUFlags::WRITE) {
+            return false;
+        }
+        let mut pg_table = self.page_table.lock();
+        let Ok((paddr, now, PageSize::Size4K)) = pg_table.query(vaddr) else {
+            return false;
+        };
+        if now.contains(MMUFlags::WRITE) || kernel_hal::mem::shared_frame_count(paddr) != 1 {
+            return false;
+        }
+        if self.vmo.cow_fault_seq() != seq || !self.vmo.decommit_seq_intact(decommit) {
+            return false;
+        }
+        pg_table
+            .update(vaddr, None, Some(leaf_flags(paddr, flags)))
+            .is_ok()
     }
 
     /// Opportunistically commit + map the pages after `vaddr` (which the
