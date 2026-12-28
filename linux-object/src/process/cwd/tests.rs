@@ -286,3 +286,41 @@ fn a_relative_name_after_a_rename_is_looked_up_where_the_directory_went() {
     assert!(same(&found, &inside));
     assert!(!same(&found, &decoy));
 }
+
+/// After a `chroot` the process did not follow into, its working directory
+/// is where it was and outside the root: `getcwd` says `(unreachable)` before
+/// the path from the top, as Linux's does (CVE-2018-1000001: glibc's
+/// `realpath` then answers `ENOENT`, LTP `realpath01`), and relative names
+/// are still looked up in it. The old path used to be looked up from the top
+/// of the filesystem tree, found there, and taken for a path under the new
+/// root: `getcwd` gave `/wdr_u/d` and relative names were looked up under the
+/// jail.
+#[test]
+fn a_working_directory_outside_the_root_is_unreachable() {
+    let proc = a_process_in("wdr_u");
+    let jail = proc
+        .root_inode()
+        .lookup("wdr_u/d")
+        .unwrap()
+        .create("jail", FileType::Dir, 0o755)
+        .unwrap();
+    proc.set_root_inode(jail.clone());
+    crate::fs::dcache_invalidate();
+    assert_eq!(
+        proc.working_directory_for_getcwd().as_deref(),
+        Some("(unreachable)/wdr_u/d")
+    );
+    assert_eq!(
+        proc.working_directory_path(),
+        None,
+        "no path under the root"
+    );
+    assert!(!proc.working_directory_removed(), "not removed");
+    assert_eq!(proc.working_directory_link(), "/wdr_u/d");
+    assert!(
+        same(&proc.lookup_inode("jail").unwrap(), &jail),
+        "a relative name is looked up in it"
+    );
+    proc.change_directory("/");
+    assert_eq!(proc.working_directory_for_getcwd().as_deref(), Some("/"));
+}
