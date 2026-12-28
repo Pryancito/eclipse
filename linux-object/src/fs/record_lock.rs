@@ -277,13 +277,23 @@ pub fn release_file_owner(key: FileKey, owner: KoID) {
 
 /// `F_GETLK`: describe the first lock blocking `req`, or `None` when the
 /// request would succeed.
+///
+/// The first as `posix_test_lock` finds it: Linux keeps each owner's locks
+/// together and in order of where they start, so of the first owner in the
+/// way it is the lowest of its locks that conflict. Here an owner's locks are
+/// kept in the order they were taken, and a probe of a whole file that a
+/// write lock at 10 and then a read lock at 1 were in the way of reported the
+/// write lock (LTP `fcntl11`, `fcntl21`).
 pub fn getlk(key: FileKey, req: &LockRequest) -> Option<ConflictInfo> {
     let mut table = LOCKS.lock();
     let locks = table.get_mut(&key)?;
     prune_dead(locks);
+    let first = locks.iter().find(|held| conflicts(held, req))?;
+    let (owner, ofd) = (first.owner, first.ofd);
     locks
         .iter()
-        .find(|held| conflicts(held, req))
+        .filter(|held| held.owner == owner && held.ofd == ofd && conflicts(held, req))
+        .min_by_key(|held| held.start)
         .map(|held| ConflictInfo {
             type_: if held.exclusive { F_WRLCK } else { F_RDLCK },
             start: held.start,
@@ -881,6 +891,33 @@ mod tests {
         let info = getlk(key, &req(true, 120, 130, 0xB5)).unwrap();
         assert_eq!((info.type_, info.start, info.len), (F_WRLCK, 100, 0));
         release_description(0xA5_0001);
+    }
+
+    /// Of one owner's locks in the way, `F_GETLK` reports the one that starts
+    /// lowest, whatever order they were taken in, as Linux keeps them (LTP
+    /// `fcntl11`: a write lock on 10..15, then a read lock on 1..6, and a
+    /// probe for a write lock on the whole file reports the read lock).
+    #[test]
+    fn getlk_reports_the_lowest_of_one_owners_locks_in_the_way() {
+        let key = (usize::MAX - 9, 40);
+        let held = |exclusive, start, end| LockRequest {
+            exclusive,
+            start,
+            end,
+            owner: 0xA5_0040,
+            ofd: true,
+        };
+        assert!(setlk(key, &held(true, 10, 15), false).unwrap());
+        assert!(setlk(key, &held(false, 1, 6), false).unwrap());
+        let info = getlk(key, &req(true, 0, u64::MAX, 0xB5)).expect("in the way");
+        assert_eq!((info.type_, info.start, info.len), (F_RDLCK, 1, 5));
+        let info = getlk(key, &req(true, 6, u64::MAX, 0xB5)).expect("from 6");
+        assert_eq!((info.type_, info.start, info.len), (F_WRLCK, 10, 5));
+        assert!(
+            getlk(key, &req(true, 15, u64::MAX, 0xB5)).is_none(),
+            "the rest is free"
+        );
+        release_description(0xA5_0040);
     }
 
     /// An unlock is not an acquisition: it carves the caller's own locks out

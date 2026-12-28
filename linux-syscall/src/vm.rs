@@ -1933,7 +1933,11 @@ fn mmap_offset(
     let at = match placement {
         Placement::Hint => mmap_hint(addr)
             .filter(|&hint| hint.checked_add(len).is_some_and(|end| end <= max))
-            .filter(|&hint| vmar.range_is_free(hint, len))?,
+            .filter(|&hint| vmar.range_is_free(hint, len))
+            // Nor one that reaches into the gap under the stack: Linux
+            // drops it there too (`vm_start_gap`), and places the mapping
+            // itself.
+            .filter(|&hint| !vmar.in_stack_gap(hint, len))?,
         Placement::Fixed | Placement::FixedNoReplace => addr,
     };
     Some(at - vmar.addr())
@@ -2393,6 +2397,8 @@ mod held_range_wiring_tests;
 
 #[cfg(test)]
 mod mmap_offset_tests;
+#[cfg(test)]
+mod stack_gap_hint_tests;
 
 #[cfg(test)]
 mod madvise_tests;

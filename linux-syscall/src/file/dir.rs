@@ -73,7 +73,9 @@ impl Syscall<'_> {
         info!("getcwd: buf={:?}, len={:#x}", buf, len);
         let proc = self.linux_process();
         // `if (!d_unlinked(pwd.dentry)) ... else error = -ENOENT;`
-        let cwd = proc.working_directory_path().ok_or(LxError::ENOENT)?;
+        // Outside the root (a `chroot` it did not follow into) it is
+        // `(unreachable)/...`, as in Linux.
+        let cwd = proc.working_directory_for_getcwd().ok_or(LxError::ENOENT)?;
         getcwd_into(&cwd, buf, len)
     }
 

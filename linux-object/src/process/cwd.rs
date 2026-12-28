@@ -92,8 +92,30 @@ impl LinuxProcess {
     }
 
     /// The path of the working directory now, or `None` once it has been
-    /// removed (`getcwd`'s `ENOENT`).
+    /// removed (`getcwd`'s `ENOENT`), or while it is not under the root
+    /// (after a `chroot` the process did not follow into).
     pub fn working_directory_path(&self) -> Option<String> {
+        match self.locate_working_directory() {
+            Located::At(path) => Some(path),
+            Located::Unreachable(_) | Located::Gone => None,
+        }
+    }
+
+    /// What `getcwd` answers: the path, `None` (`ENOENT`) once the directory
+    /// has been removed, and, for a directory the root does not reach, its
+    /// path from the top of the tree after `(unreachable)`, as `d_path` and
+    /// `getcwd` write it in Linux. A path that does not start with `/` is how
+    /// a caller can tell (glibc's `realpath` answers `ENOENT` then,
+    /// CVE-2018-1000001, LTP `realpath01`).
+    pub fn working_directory_for_getcwd(&self) -> Option<String> {
+        match self.locate_working_directory() {
+            Located::At(path) => Some(path),
+            Located::Unreachable(path) => Some(String::from("(unreachable)") + &path),
+            Located::Gone => None,
+        }
+    }
+
+    fn locate_working_directory(&self) -> Located {
         let (held, entered) = {
             let inner = self.inner.lock();
             let entered = String::from("/") + &inner.current_working_directory;
@@ -104,17 +126,23 @@ impl LinuxProcess {
             let dir = self
                 .named_by(&entered)
                 .and_then(|inode| Ok(inode.metadata()?));
-            return matches!(dir, Ok(m) if m.type_ == FileType::Dir).then_some(entered);
+            return match dir {
+                Ok(m) if m.type_ == FileType::Dir => Located::At(entered),
+                _ => Located::Gone,
+            };
         };
         // Taken before the lookups, so a name that changes during them makes
         // the next call look again.
         let now = crate::fs::dcache::epoch();
         if held.seen == now {
-            return Some(entered);
+            return Located::At(entered);
         }
         let (path, renamed) = match self.named_by(&entered) {
             Ok(named) if same_node(&named, &held.dir) => (entered, false),
-            _ => (self.climb_to_root(&held.dir)?, true),
+            _ => match self.climb_to_root(&held.dir) {
+                Located::At(path) => (path, true),
+                other => return other,
+            },
         };
         let mut inner = self.inner.lock();
         if let Some(kept) = inner.working_directory.as_mut() {
@@ -125,7 +153,7 @@ impl LinuxProcess {
                 }
             }
         }
-        Some(path)
+        Located::At(path)
     }
 
     /// What the relative `path` leads to from the working directory, found
@@ -185,47 +213,79 @@ impl LinuxProcess {
     }
 
     /// What `path`, from the root and through no link, names now. From the
-    /// root inode, as relative names used to be found, except in `/proc`,
-    /// `/sys` and `/dev`, which the kernel's own walk goes straight into.
+    /// process's root inode, as relative names used to be found, except in
+    /// `/proc`, `/sys` and `/dev`, which the kernel's own walk goes straight
+    /// into. Walked as a name relative to that root: an absolute one starts
+    /// over at the root of the filesystem tree, which after a `chroot` is
+    /// not this process's, and the working directory's old path was found
+    /// there and taken for one under the new root.
     fn named_by(&self, path: &str) -> LxResult<Arc<dyn INode>> {
         if crate::fs::virtual_fs_top(path).is_some() {
             return self.lookup_inode_at_by(FileDesc::CWD, path, true, Walker::Kernel);
         }
-        Ok(self.root_inode().lookup(path)?)
+        let root = self.root_inode();
+        match path.trim_start_matches('/') {
+            "" => Ok(root),
+            relative => Ok(root.lookup(relative)?),
+        }
     }
 
     /// Whether the working directory has been removed since the process went
     /// into it.
     pub fn working_directory_removed(&self) -> bool {
-        self.working_directory_path().is_none()
+        matches!(self.locate_working_directory(), Located::Gone)
     }
 
     /// What `/proc/<pid>/cwd` points at: the working directory, and
     /// ` (deleted)` after it once it has gone (`d_path`).
     pub fn working_directory_link(&self) -> String {
-        self.working_directory_path()
-            .unwrap_or_else(|| self.working_directory_as_entered() + " (deleted)")
+        match self.locate_working_directory() {
+            Located::At(path) | Located::Unreachable(path) => path,
+            Located::Gone => self.working_directory_as_entered() + " (deleted)",
+        }
     }
 
     /// The path of `dir` from the root, found by climbing `..` and asking
-    /// each parent what it calls the child. `None` when some directory on the
-    /// way is no longer in its parent, or the climb ends at a top that is not
-    /// the root.
-    fn climb_to_root(&self, dir: &Arc<dyn INode>) -> Option<String> {
+    /// each parent what it calls the child. `Gone` when some directory on the
+    /// way is no longer in its parent; `Unreachable`, with the path from the
+    /// top, when the climb ends at a top that is not the root (`dir` is
+    /// outside a `chroot`).
+    fn climb_to_root(&self, dir: &Arc<dyn INode>) -> Located {
         let root = self.root_inode();
         let mut names = Vec::new();
         let mut here = dir.clone();
+        let joined = |mut names: Vec<String>| {
+            names.reverse();
+            String::from("/") + &names.join("/")
+        };
         for _ in 0..MAX_DEPTH {
             if same_node(&here, &root) {
-                names.reverse();
-                return Some(String::from("/") + &names.join("/"));
+                return Located::At(joined(names));
             }
-            let up = here.find("..").ok()?;
-            names.push(name_in(&up, &here)?);
+            let Ok(up) = here.find("..") else {
+                return Located::Gone;
+            };
+            if same_node(&up, &here) {
+                return Located::Unreachable(joined(names));
+            }
+            let Some(name) = name_in(&up, &here) else {
+                return Located::Gone;
+            };
+            names.push(name);
             here = up;
         }
-        None
+        Located::Gone
     }
+}
+
+/// Where the working directory is now.
+enum Located {
+    /// At this path from the root.
+    At(String),
+    /// Outside the root, at this path from the top of the tree.
+    Unreachable(String),
+    /// Removed.
+    Gone,
 }
 
 /// `path` folded onto `from`: each `.` dropped and each `..` taken back,

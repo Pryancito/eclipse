@@ -30,9 +30,14 @@ mod socket_create_tests;
 mod recvfrom_cap_tests;
 #[cfg(test)]
 mod sockopt_roundtrip_tests;
+/// `MSG_OOB` on a unix socket is refused (Linux CVE-2025-38236).
+#[cfg(test)]
+mod unix_oob_tests;
 use hunter::firewall::Direction as NetDirection;
 
 const MSG_DONTWAIT: usize = 0x40;
+/// `MSG_OOB`: out-of-band data.
+const MSG_OOB: usize = 0x1;
 /// `MSG_WAITFORONE`: `recvmmsg` stops waiting once one datagram is in.
 const MSG_WAITFORONE: usize = 0x1_0000;
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1272,6 +1277,21 @@ impl Syscall<'_> {
         )
     }
 
+    /// `MSG_OOB` on a unix socket is `EOPNOTSUPP`, sent or received: what
+    /// Linux answers on every unix datagram and seqpacket socket, and on a
+    /// stream one in a kernel without `CONFIG_AF_UNIX_OOB`. It was taken for
+    /// no flag at all: the out-of-band byte went into the stream as a plain
+    /// one, a plain `recv` read it, and a `recv(MSG_OOB)` waited for ordinary
+    /// data, for ever on a quiet socket (LTP `cve-2025-38236`). Before the
+    /// buffers are looked at, as `unix_*_sendmsg`/`recvmsg` check first.
+    fn refuse_unix_oob(file_like: &Arc<dyn FileLike>, flags: usize) -> LxResult<()> {
+        const AF_UNIX: u32 = 1;
+        if flags & MSG_OOB != 0 && file_like.as_socket()?.so_domain() == Some(AF_UNIX) {
+            return Err(LxError::EOPNOTSUPP);
+        }
+        Ok(())
+    }
+
     /// transmit a message to another socket
     pub async fn sys_sendto(
         &mut self,
@@ -1301,6 +1321,7 @@ impl Syscall<'_> {
         // `len`. TCP `write()` can perform a short write (queues min(len, free TX
         // space)); reporting `len` regardless makes the caller believe bytes it
         // never sent were delivered, silently truncating the stream.
+        Self::refuse_unix_oob(&file_like, flags)?;
         let mode = self.send_mode_for(&file_like, flags);
         // Copied into the kernel first, as `sendmsg` copies its iovecs: the
         // socket used to be handed a `'static` slice of the caller's memory,
@@ -1330,6 +1351,7 @@ impl Syscall<'_> {
             sockfd, buf, len, flags, src_addr, addrlen
         );
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
+        Self::refuse_unix_oob(&file_like, flags)?;
         // The same cap as `recvmsg`: a datagram or seqpacket message up to
         // `SO_SNDBUF` comes out whole. At 64 KiB a `recv` of a bigger one
         // got its first 64 KiB and the rest came out as a second message.
@@ -1422,6 +1444,7 @@ impl Syscall<'_> {
         // an oversized message means (and so EBADF/ENOTSOCK wins over a size
         // complaint, as it does on Linux).
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
+        Self::refuse_unix_oob(&file_like, flags)?;
         let sock_type = file_like.as_socket()?.socket_type();
 
         // A message longer than the bounded kernel buffer is NOT an error on a
@@ -1537,6 +1560,7 @@ impl Syscall<'_> {
         let iovlen = hdr.msg_iovlen;
         let mut iovs = self.read_iovecs(iov_ptr, iovlen)?;
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
+        Self::refuse_unix_oob(&file_like, flags)?;
         let total_len = iovs.total_len().min(message_io_cap(&file_like));
         let mut data = crate::RecvBuf::new(total_len)?;
 

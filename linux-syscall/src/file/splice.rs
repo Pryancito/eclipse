@@ -317,11 +317,71 @@ impl Syscall<'_> {
             .downcast_ref::<Pipe>()
             .map(Pipe::is_read_end)
             .unwrap_or(false);
+        let pipe = inode.downcast_ref::<Pipe>().ok_or(LxError::EBADF)?;
+        let nonblock = flags & SPLICE_F_NONBLOCK != 0;
+        loop {
+            match vmsplice_room(pipe, is_read_end, nonblock)? {
+                NonBlock::Room(room) => {
+                    // What fits now and no more, as `vmsplice_to_pipe` fills
+                    // the pipe and answers what it took: `writev` would wait
+                    // for room for the rest, and a program that drains the
+                    // pipe itself after each call waited for ever (LTP
+                    // `vmsplice01`).
+                    let iov: UserInPtr<IoVecIn> = iov_ptr.into();
+                    let iovs = self.read_iovecs(iov, iov_count)?;
+                    let len = iovs.total_len().min(room).min(super::SYSCALL_IO_MAX);
+                    let mut buf = crate::try_zeroed_buf(len)?;
+                    let n = iovs.read_bytes_at(0, &mut buf)?;
+                    return file.write(&buf[..n]);
+                }
+                NonBlock::Wait => {
+                    file.async_poll(PollEvents::OUT).await?;
+                }
+                NonBlock::AsUsual => break,
+            }
+        }
         if is_read_end {
             self.sys_readv(fd, iov_ptr.into(), iov_count).await
         } else {
             self.sys_writev(fd, iov_ptr.into(), iov_count).await
         }
+    }
+}
+
+/// What a `vmsplice` may do on `pipe` now.
+#[derive(Debug, PartialEq, Eq)]
+enum NonBlock {
+    /// Write this many bytes and no more.
+    Room(usize),
+    /// Wait for room: the write end is full and the call may block.
+    Wait,
+    /// Go on as `readv`/`writev` do: a read end with data to read, or one
+    /// that may block, or a write end whose readers have gone, which
+    /// `writev` answers with `EPIPE` and `SIGPIPE`.
+    AsUsual,
+}
+
+/// Where a `vmsplice` stands on `pipe`: on the write end it takes what
+/// fits and answers that, waiting first when the pipe is full
+/// (`vmsplice_to_pipe`); with `SPLICE_F_NONBLOCK` it is `EAGAIN` instead
+/// of a wait there and on an empty read end that has writers. The flag was
+/// not looked at, so a non-blocking `vmsplice` into a full pipe waited for
+/// ever (LTP `vmsplice04` hung).
+fn vmsplice_room(pipe: &Pipe, read_end: bool, nonblock: bool) -> LxResult<NonBlock> {
+    if read_end {
+        if nonblock {
+            let (data, writers_alive) = pipe.peek_data(1).ok_or(LxError::EBADF)?;
+            if data.is_empty() && writers_alive {
+                return Err(LxError::EAGAIN);
+            }
+        }
+        return Ok(NonBlock::AsUsual);
+    }
+    match pipe.write_room() {
+        None => Ok(NonBlock::AsUsual),
+        Some(0) if nonblock => Err(LxError::EAGAIN),
+        Some(0) => Ok(NonBlock::Wait),
+        Some(room) => Ok(NonBlock::Room(room)),
     }
 }
 
@@ -344,6 +404,44 @@ mod tests {
     };
     use rcore_fs::vfs::FileSystem;
     use rcore_fs_ramfs::RamFS;
+
+    /// `vmsplice` takes what fits on a write end (waiting only when it is
+    /// full), and with `SPLICE_F_NONBLOCK` answers `EAGAIN` on a full write
+    /// end and on an empty read end; once the other end has gone it is as
+    /// without the flag (LTP `vmsplice01`, `vmsplice04`).
+    #[test]
+    fn vmsplice_takes_what_fits_and_does_not_wait_when_asked_not_to() {
+        use super::{vmsplice_room, NonBlock};
+        let (r, w) = Pipe::create_pair();
+        assert_eq!(vmsplice_room(&r, true, true), Err(LxError::EAGAIN), "empty");
+        assert_eq!(vmsplice_room(&r, true, false), Ok(NonBlock::AsUsual));
+        for nonblock in [false, true] {
+            assert_eq!(
+                vmsplice_room(&w, false, nonblock),
+                Ok(NonBlock::Room(PIPE_DEFAULT_CAPACITY)),
+                "all the room there is"
+            );
+        }
+        let full = alloc::vec![7u8; PIPE_DEFAULT_CAPACITY];
+        assert_eq!(w.write_at(0, &full), Ok(PIPE_DEFAULT_CAPACITY));
+        assert_eq!(vmsplice_room(&w, false, true), Err(LxError::EAGAIN), "full");
+        assert_eq!(
+            vmsplice_room(&w, false, false),
+            Ok(NonBlock::Wait),
+            "full, may wait"
+        );
+        assert_eq!(
+            vmsplice_room(&r, true, true),
+            Ok(NonBlock::AsUsual),
+            "data to read"
+        );
+        drop(r);
+        assert_eq!(
+            vmsplice_room(&w, false, true),
+            Ok(NonBlock::AsUsual),
+            "no reader: writev's EPIPE"
+        );
+    }
 
     fn pipe(flags: OpenFlags) -> (Arc<dyn FileLike>, Arc<dyn FileLike>, Arc<Pipe>) {
         let (r, w) = Pipe::create_pair();
