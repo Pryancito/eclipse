@@ -298,7 +298,10 @@ impl Tipo {
             // «texto» is what it STARTS as, which is why it comes after the
             // name: first what the field is called, then what is in it.
             Tipo::Campo => &["x", "y", "ancho", "alto", "nombre", "texto"],
-            Tipo::Boton => &["x", "y", "ancho", "alto", "texto"],
+            // «radio» and «color» are required because left optional they are
+            // left OUT: on 28-dic a gemma4 told to colour its keys by kind
+            // wrote seventeen of them with no colour at all.
+            Tipo::Boton => &["x", "y", "ancho", "alto", "texto", "radio", "color"],
             // No «texto»: a clock starts at zero, and what it shows is
             // written by Helios, not chosen by the model.
             Tipo::Reloj => &["x", "y", "ancho", "alto", "nombre"],
@@ -339,7 +342,7 @@ impl Tipo {
             ],
             // No movement at all: a key is to be pressed, and a press lands
             // where the key is drawn.
-            Tipo::Boton => &["tam", "radio", "color", "alfa"],
+            Tipo::Boton => &["tam", "alfa"],
             // «canal» on a display is what makes two windows talk: what the
             // field holds goes out on it, and what comes in on it goes into
             // the field. Last, because it is decided after the display is.
@@ -512,7 +515,8 @@ impl Accion {
             Accion::Calcula => "works out the sum in «destino» and leaves the result there",
             Accion::Suma => {
                 "adds the number in «valor» to the number in «destino» («valor» may be \
-                 negative, like «-1»), which is how a counter counts"
+                 negative, like «-1»), which is how a counter counts; a «+» key that \
+                 goes into a sum is an «escribe»"
             }
             Accion::Alterna => {
                 "turns «valor» on «destino» on and off, which is how a tick box ticks"
@@ -909,6 +913,7 @@ impl Escena {
                 *v = def;
             }
         }
+        dicho.extend(self.que_se_lea());
         if self.elementos.len() > MAX_ELEMENTOS {
             dicho.push(format!(
                 "it had {} elements and keeps the first {MAX_ELEMENTOS}",
@@ -927,6 +932,8 @@ impl Escena {
             }
         }
         dicho.extend(self.nombres_sin_repetir());
+        dicho.extend(self.la_tecla_de_sumar());
+        dicho.extend(self.teclas_repetidas());
         // **Hasta que no se caiga nada mas.** Un elemento que se quita puede
         // ser el campo al que apuntaban las teclas o el hueco de un rotulo, y
         // mirarlo una sola vez dejaba una escena que `revisar` rechazaba
@@ -951,9 +958,209 @@ impl Escena {
                 break;
             }
         }
+        dicho.extend(crate::teclas::cuadra(&mut self.elementos));
+        // La «y» de un texto es su linea base, y el modelo la usa a veces como
+        // si fuera la de arriba: un titulo en y=10 salia cortado por la mitad.
+        for (n, el) in self.elementos.iter_mut().enumerate() {
+            let tam = el.letra();
+            if el.clase() == Some(Tipo::Texto)
+                && el.giro == 0.0
+                && el.vaiven.is_empty()
+                && el.y >= 0.0
+                && el.y < tam * 0.75
+            {
+                el.y = tam;
+                dicho.push(format!(
+                    "element {n} («texto») was cut off by the top and is now at {tam}"
+                ));
+            }
+        }
         // Y lo ultimo, con los elementos ya saneados: el lienzo es del tamaño
         // de lo que hay dentro.
         dicho.extend(self.ajusta_el_lienzo());
+        dicho
+    }
+
+    /// La escena en JSON con lo que cada elemento DICE, sin los campos que
+    /// estan a su valor de siempre: es para volver a enseñarsela al modelo, y
+    /// cada campo vacio son fichas suyas.
+    pub fn en_corto(&self) -> serde_json::Result<String> {
+        let vacio = serde_json::to_value(serde_json::from_str::<Elemento>("{}")?)?;
+        let mut todo = serde_json::to_value(self)?;
+        if let Some(els) = todo.get_mut("elementos").and_then(|e| e.as_array_mut()) {
+            for el in els.iter_mut().filter_map(|e| e.as_object_mut()) {
+                *el = std::mem::take(el)
+                    .into_iter()
+                    .filter(|(k, v)| {
+                        matches!(k.as_str(), "tipo" | "x" | "y") || vacio.get(k) != Some(v)
+                    })
+                    .collect();
+            }
+        }
+        serde_json::to_string(&todo)
+    }
+
+    /// La primera tecla de esta escena que `otra` no tiene, por lo que HACE:
+    /// el sitio, el color y el rotulo pueden cambiar.
+    pub fn tecla_que_falta_en(&self, otra: &Escena) -> Option<&Elemento> {
+        let hace = |el: &Elemento| (el.accion.clone(), signo(&el.valor), el.de.clone());
+        self.elementos
+            .iter()
+            .find(|el| el.accion().is_some() && !otra.elementos.iter().any(|o| hace(o) == hace(el)))
+    }
+
+    /// Dos teclas que ponen lo mismo y hacen lo mismo son una de mas.
+    ///
+    /// Gemma4, 28-dic: una calculadora de 16 teclas que seguia con otras nueve
+    /// a la derecha, todas repetidas; y otra con dos «+» y ningun «*». Por eso,
+    /// antes de quitar un signo repetido se mira si falta alguno de los
+    /// cuatro: si falta, es ese.
+    fn teclas_repetidas(&mut self) -> Vec<String> {
+        const SIGNOS: [&str; 4] = ["+", "-", "*", "/"];
+        let que_es = |el: &Elemento| {
+            (el.clase() == Some(Tipo::Boton) && el.accion().is_some()).then(|| {
+                (
+                    signo(&el.texto),
+                    el.accion.clone(),
+                    el.destino.trim().to_string(),
+                    signo(&el.valor),
+                    // Dos «guarda» en dos ficheros no son la misma tecla.
+                    el.de.clone(),
+                )
+            })
+        };
+        let mut dicho = Vec::new();
+        let mut vistas = Vec::new();
+        let mut sobran = Vec::new();
+        for n in 0..self.elementos.len() {
+            let Some(esta) = que_es(&self.elementos[n]) else {
+                continue;
+            };
+            if !vistas.contains(&esta) {
+                vistas.push(esta);
+                continue;
+            }
+            let escribe = |el: &Elemento, s: &str| {
+                el.accion() == Some(Accion::Escribe)
+                    && el.destino.trim() == esta.2
+                    && signo(&el.valor) == s
+            };
+            // Solo en lo que se calcula: en otra ventana un signo es un signo.
+            let calcula = self
+                .elementos
+                .iter()
+                .any(|el| el.accion() == Some(Accion::Calcula) && el.destino.trim() == esta.2);
+            let falta = SIGNOS
+                .into_iter()
+                .find(|s| !self.elementos.iter().any(|el| escribe(el, s)));
+            match falta {
+                Some(s) if calcula && SIGNOS.contains(&esta.0.as_str()) => {
+                    dicho.push(format!(
+                        "element {n} was a second «{}» and nothing wrote «{s}», so it is that",
+                        esta.0
+                    ));
+                    let el = &mut self.elementos[n];
+                    el.texto = s.into();
+                    el.valor = s.into();
+                    vistas.extend(que_es(&self.elementos[n]));
+                }
+                _ => {
+                    dicho.push(format!("element {n} («{}») was there twice", esta.0));
+                    sobran.push(n);
+                }
+            }
+        }
+        for n in sobran.into_iter().rev() {
+            self.elementos.remove(n);
+        }
+        dicho
+    }
+
+    /// Una «suma» que no lleva un numero es la tecla «+» de una calculadora.
+    ///
+    /// «suma» es para contar, y al añadirla el modelo empezo a usarla en las
+    /// teclas de operar, que es lo que dice su nombre: medido con gemma4 el
+    /// 28-dic, las cuatro (`+ - * /`) se quitaban por no traer un numero y
+    /// quedaba una calculadora que no opera.
+    ///
+    /// Y con numero tambien, si va rotulada con un signo y la escena tiene un
+    /// «=»: `+`, `-` y `/` llegaron con «1», «-1» y «1», y una division que
+    /// suma uno es peor que una que no esta.
+    fn la_tecla_de_sumar(&mut self) -> Vec<String> {
+        let mut dicho = Vec::new();
+        let se_calculan: Vec<String> = self
+            .elementos
+            .iter()
+            .filter(|el| el.accion() == Some(Accion::Calcula))
+            .map(|el| el.destino.trim().to_string())
+            .collect();
+        for (n, el) in self.elementos.iter_mut().enumerate() {
+            // Un titulo que no hace nada al pulsarlo sigue siendo un titulo: se
+            // le quita la accion vacia y no se va el entero.
+            if el.clase() == Some(Tipo::Texto)
+                && el.valor.is_empty()
+                && matches!(el.accion(), Some(Accion::Escribe | Accion::Alterna))
+            {
+                el.accion.clear();
+                el.destino.clear();
+                dicho.push(format!(
+                    "element {n} («texto») does nothing when pressed, so it is only a text"
+                ));
+                continue;
+            }
+            let rotulo = el.texto.trim();
+            if el.accion() == Some(Accion::Suma)
+                && matches!(rotulo, "+" | "-" | "−" | "*" | "×" | "/" | "÷")
+                && se_calculan.iter().any(|d| d == el.destino.trim())
+            {
+                el.valor = rotulo.to_string();
+            }
+            if el.accion() != Some(Accion::Suma) || paso_de(&el.valor).is_some() {
+                continue;
+            }
+            // Lo que escribe es su «valor», o su rotulo si no lo trae.
+            if el.valor.trim().is_empty() {
+                el.valor = el.texto.trim().to_string();
+            }
+            // Solo signos: una palabra en un contador no es una tecla de operar,
+            // y esa se quita diciendolo.
+            let signos = !el.valor.is_empty() && !el.valor.chars().any(char::is_alphanumeric);
+            if signos {
+                el.accion = Accion::Escribe.nombre().into();
+                dicho.push(format!(
+                    "element {n} adds «{}», which is not a number, so it writes it",
+                    el.valor
+                ));
+            }
+        }
+        dicho
+    }
+
+    /// Que lo escrito se distinga de lo que tiene detras.
+    ///
+    /// Solo donde se sabe seguro que hay detras: «frente» va sobre «fondo», y
+    /// el rotulo de una tecla se pinta en «fondo» sobre el color de la tecla.
+    /// Un gemma4 compone a menudo una calculadora `#444444` sobre `#222222`,
+    /// bien colocada y sin que se lea un numero.
+    fn que_se_lea(&mut self) -> Vec<String> {
+        let mut dicho = Vec::new();
+        let Some(fondo) = color(&self.fondo) else {
+            return dicho;
+        };
+        let arregla = |v: &mut String| {
+            let c = color(v)?;
+            (contraste(c, fondo) < CONTRASTE).then(|| {
+                let (r, g, b) = hasta_que_se_lea(c, fondo);
+                let era = std::mem::replace(v, format!("#{r:02x}{g:02x}{b:02x}"));
+                format!("«{era}» could not be told from the background and is now «{v}»")
+            })
+        };
+        dicho.extend(arregla(&mut self.frente));
+        for el in &mut self.elementos {
+            if el.clase() == Some(Tipo::Boton) {
+                dicho.extend(arregla(&mut el.color));
+            }
+        }
         dicho
     }
 
@@ -1780,6 +1987,63 @@ pub fn color(s: &str) -> Option<Rgb> {
         ((v >> 8) & 0xff) as u8,
         (v & 0xff) as u8,
     ))
+}
+
+/// El contraste minimo entre lo escrito y su fondo: el que pide la WCAG 2.1
+/// (1.4.3) para letra grande, que es la de una ventana de Helios.
+const CONTRASTE: f32 = 3.0;
+
+/// El contraste de dos colores, de 1 (iguales) a 21 (negro y blanco), como lo
+/// define la WCAG 2.1.
+fn contraste(a: Rgb, b: Rgb) -> f32 {
+    let luz = |(r, g, b): Rgb| {
+        let c = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b)
+    };
+    let (a, b) = (luz(a), luz(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Un signo de operar, escrito siempre igual.
+fn signo(v: &str) -> String {
+    match v.trim() {
+        "×" => "*",
+        "÷" => "/",
+        "−" => "-",
+        otro => otro,
+    }
+    .to_string()
+}
+
+/// `c` aclarado u oscurecido, lo justo para leerse sobre `fondo`: el tono que
+/// eligio el modelo se conserva.
+fn hasta_que_se_lea(c: Rgb, fondo: Rgb) -> Rgb {
+    let (blanco, negro) = ((255, 255, 255), (0, 0, 0));
+    let hacia: Rgb = if contraste(blanco, fondo) >= contraste(negro, fondo) {
+        blanco
+    } else {
+        negro
+    };
+    // Un color vivo se queda en lo justo, o el rojo acaba en rosa; un gris no
+    // tiene tono que perder y puede leerse bien.
+    let vivo = c.0.max(c.1).max(c.2) - c.0.min(c.1).min(c.2) > 60;
+    let basta = if vivo { CONTRASTE } else { CONTRASTE * 1.5 };
+    for paso in 1..20u8 {
+        let k = f32::from(paso) / 20.0;
+        let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * k).round() as u8;
+        let v = (m(c.0, hacia.0), m(c.1, hacia.1), m(c.2, hacia.2));
+        if contraste(v, fondo) >= basta {
+            return v;
+        }
+    }
+    hacia
 }
 
 /// The JSON Schema that goes in ollama's `format`, so the model's answer is a

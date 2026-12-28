@@ -34,6 +34,10 @@ use crate::escena::{Elemento, Escena, Tipo, MAX_LADO, MIN_LADO};
 /// eso no es un diseño mas rico: es un diseño que nadie espera a ver.
 pub const MAX_ZONAS: usize = 12;
 
+/// Desde cuantas zonas un diseño es de los que se componen por partes.
+/// «Pantalla y teclas» son dos, y juntas se ven la una a la otra.
+pub const MUCHAS: usize = 4;
+
 /// El lado mas pequeño que tiene sentido pedirle a una zona.
 pub const MIN_ZONA: f32 = 24.0;
 
@@ -51,6 +55,10 @@ pub struct Zona {
     /// Que va dentro, en las palabras del modelo. Es lo que se le vuelve a
     /// dar cuando le toque componer esta zona.
     pub que: String,
+    /// Cuantas formas calcula que lleva. Es lo que decide si hace falta
+    /// repartir: ver [`Plano::formas`].
+    #[serde(default)]
+    pub formas: u32,
 }
 
 /// El reparto de una escena en zonas.
@@ -125,6 +133,29 @@ impl Plano {
             self.alto = h;
         }
         dicho
+    }
+
+    /// Las formas que calcula que lleva el diseño entero.
+    ///
+    /// **Repartir es para lo que no cabe de una vez, no para lo que tiene
+    /// partes.** Las zonas se dibujan sin verse, y eso se paga: el 28-dic la
+    /// calculadora de siempre salia con el teclado sin alinear con su pantalla
+    /// y del mismo gris, porque el plano la partia en «pantalla» y «teclado»
+    /// siendo veinte formas de las noventa que caben juntas.
+    pub fn formas(&self) -> usize {
+        self.zonas.iter().map(|z| z.formas.max(1) as usize).sum()
+    }
+
+    /// Si hay que componerlo por zonas ya de entrada, cuando de una vez caben
+    /// `caben` formas.
+    ///
+    /// **La cuenta del modelo se queda corta tres o cuatro veces**: medido con
+    /// gemma4 el 28-dic, un editor de fotos entero dice 27 y una calculadora 2.
+    /// Por eso basta con la cuarta parte de lo que cabe, y por eso ademas tiene
+    /// que haber varias zonas de verdad. Lo que se escape por abajo lo recoge
+    /// quien compone: si la escena llega al tope, entonces se reparte.
+    pub fn se_reparte(&self, caben: usize) -> bool {
+        self.zonas.len() >= MUCHAS && self.formas() * 4 > caben
     }
 
     /// El lienzo mas pequeño en el que caben todas las zonas.
@@ -242,7 +273,7 @@ pub fn esquema(tope: usize) -> serde_json::Value {
                 "maxItems": tope.clamp(1, MAX_ZONAS),
                 "items": {
                     "type": "object",
-                    "required": ["nombre", "x", "y", "ancho", "alto", "que"],
+                    "required": ["nombre", "x", "y", "ancho", "alto", "que", "formas"],
                     "additionalProperties": false,
                     "properties": {
                         "nombre": { "type": "string" },
@@ -250,7 +281,9 @@ pub fn esquema(tope: usize) -> serde_json::Value {
                         "y": { "type": "number", "minimum": 0 },
                         "ancho": { "type": "number", "minimum": MIN_ZONA },
                         "alto": { "type": "number", "minimum": MIN_ZONA },
-                        "que": { "type": "string" }
+                        "que": { "type": "string" },
+                        // Detras de «que», que es de donde sale la cuenta.
+                        "formas": { "type": "integer", "minimum": 1, "maximum": 256 }
                     }
                 }
             },

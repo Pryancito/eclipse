@@ -474,7 +474,7 @@ fn a_refusal_names_which_element_it_is_about() {
 fn one_shape_the_model_got_wrong_no_longer_costs_the_whole_window() {
     let json = r#"{"titulo":"calculadora","ancho":300,"alto":400,"elementos":[
         {"tipo":"rect","x":0,"y":0,"alto":40},
-        {"tipo":"texto","x":10,"y":10,"texto":"7","tam":20},
+        {"tipo":"texto","x":10,"y":30,"texto":"7","tam":20},
         {"tipo":"rect","x":0,"y":50,"ancho":60,"alto":40}
     ]}"#;
     // Strictly, this is no scene at all.
@@ -891,13 +891,14 @@ fn un_boton_no_puede_salir_en_blanco() {
 fn la_calculadora_sin_pantalla() -> String {
     let mut els =
         vec![r#"{"tipo":"texto","x":20,"y":60,"texto":"{destino}","tam":28}"#.to_string()];
-    for i in 0..17 {
-        let (x, y) = (20 + (i % 4) * 70, 100 + (i / 4) * 70);
+    for i in 0..17u8 {
+        let (x, y) = (20 + u32::from(i % 4) * 70, 100 + u32::from(i / 4) * 70);
         els.push(format!(
             r#"{{"tipo":"boton","x":{x},"y":{y},"ancho":60,"alto":60,"texto":"{}",
                "accion":"escribe","destino":"pantalla","valor":"{}"}}"#,
-            i % 10,
-            i % 10
+            // Cada una la suya: dos iguales serian una tecla repetida.
+            char::from(b'0' + i),
+            char::from(b'0' + i)
         ));
     }
     format!(
@@ -1731,4 +1732,212 @@ fn un_retoque_conserva_el_nombre_y_no_rompe_a_los_demas() {
     rect.nombre.clear();
     rect.texto.clear();
     assert!(es.retocada(0, rect).is_err());
+}
+
+/// Lo que salio de verdad de un gemma4 el 28-dic: teclas `#444444` sobre
+/// `#222222`, bien colocadas y sin que se lea un numero.
+#[test]
+fn unas_teclas_del_color_del_fondo_se_aclaran_hasta_leerse() {
+    let j = r##"{"titulo":"c","fondo":"#222222","frente":"#444444","ancho":300,"alto":200,
+      "elementos":[{"tipo":"campo","x":10,"y":10,"ancho":280,"alto":60,"nombre":"p","texto":"0"},
+        {"tipo":"boton","x":10,"y":80,"ancho":60,"alto":60,"texto":"1","accion":"escribe","destino":"p","valor":"1"},
+        {"tipo":"boton","x":80,"y":80,"ancho":60,"alto":60,"texto":"C","color":"#552222","accion":"borra","destino":"p"},
+        {"tipo":"boton","x":150,"y":80,"ancho":60,"alto":60,"texto":"=","color":"#2ecc71","accion":"calcula","destino":"p"}]}"##;
+    let (es, dicho) = Escena::leer_tolerante(j).expect("se lee");
+    let fondo = color(&es.fondo).unwrap();
+    assert_eq!(es.fondo, "#222222", "el fondo lo elige el modelo");
+    assert!(contraste(color(&es.frente).unwrap(), fondo) >= CONTRASTE);
+    let c = color(&es.elementos[2].color).unwrap();
+    assert!(
+        contraste(c, fondo) >= CONTRASTE && c.0 > c.1,
+        "sigue siendo rojo: {c:?}"
+    );
+    assert_eq!(
+        es.elementos[1].color, "",
+        "la que no dice color usa «frente»"
+    );
+    assert_eq!(es.elementos[3].color, "#2ecc71", "lo que se lee no se toca");
+    assert_eq!(dicho.len(), 2, "{dicho:?}");
+    // Y sobre un fondo claro se oscurece.
+    let (es, _) = Escena::leer_tolerante(
+        &j.replace("#222222", "#f0f0f0")
+            .replace("#444444", "#dddddd"),
+    )
+    .expect("se lee");
+    assert!(contraste(color(&es.frente).unwrap(), color(&es.fondo).unwrap()) >= CONTRASTE);
+    // Saneada una vez, ya no hay nada que decir.
+    let mut otra = es.clone();
+    assert!(otra.sanear().is_empty());
+    assert_eq!(otra, es);
+}
+
+/// Una calculadora ENTERA de gemma4, tal cual la compuso el 28-dic: con las
+/// teclas de operar puestas a «suma» y tres filas pegadas.
+#[test]
+fn una_calculadora_de_verdad_sale_con_todas_sus_teclas() {
+    let j = r##"{"titulo":"Calculadora","fondo":"#333333","frente":"#FFFFFF","elementos":[
+        {"tipo": "campo", "x": 50, "y": 10, "ancho": 300, "alto": 50, "nombre": "pantalla", "texto": "0"},
+        {"tipo": "boton", "x": 50, "y": 70, "ancho": 80, "alto": 80, "texto": "1", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "1"},
+        {"tipo": "boton", "x": 140, "y": 70, "ancho": 80, "alto": 80, "texto": "2", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "2"},
+        {"tipo": "boton", "x": 230, "y": 70, "ancho": 80, "alto": 80, "texto": "3", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "3"},
+        {"tipo": "boton", "x": 320, "y": 70, "ancho": 80, "alto": 80, "texto": "+", "radio": 15, "color": "#FF9900", "accion": "suma", "destino": "pantalla", "valor": "+"},
+        {"tipo": "boton", "x": 50, "y": 170, "ancho": 80, "alto": 80, "texto": "4", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "4"},
+        {"tipo": "boton", "x": 140, "y": 170, "ancho": 80, "alto": 80, "texto": "5", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "5"},
+        {"tipo": "boton", "x": 230, "y": 170, "ancho": 80, "alto": 80, "texto": "6", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "6"},
+        {"tipo": "boton", "x": 320, "y": 170, "ancho": 80, "alto": 80, "texto": "-", "radio": 15, "color": "#FF9900", "accion": "suma", "destino": "pantalla", "valor": "-"},
+        {"tipo": "boton", "x": 50, "y": 250, "ancho": 80, "alto": 80, "texto": "7", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "7"},
+        {"tipo": "boton", "x": 140, "y": 250, "ancho": 80, "alto": 80, "texto": "8", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "8"},
+        {"tipo": "boton", "x": 230, "y": 250, "ancho": 80, "alto": 80, "texto": "9", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "9"},
+        {"tipo": "boton", "x": 320, "y": 250, "ancho": 80, "alto": 80, "texto": "*", "radio": 15, "color": "#FF9900", "accion": "suma", "destino": "pantalla", "valor": "*"},
+        {"tipo": "boton", "x": 50, "y": 330, "ancho": 80, "alto": 80, "texto": "C", "radio": 15, "color": "#CC0000", "accion": "borra", "destino": "pantalla", "valor": ""},
+        {"tipo": "boton", "x": 140, "y": 330, "ancho": 80, "alto": 80, "texto": "0", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "0"},
+        {"tipo": "boton", "x": 230, "y": 330, "ancho": 80, "alto": 80, "texto": ".", "radio": 15, "color": "#AAAAAA", "accion": "escribe", "destino": "pantalla", "valor": "."},
+        {"tipo": "boton", "x": 320, "y": 330, "ancho": 80, "alto": 80, "texto": "/", "radio": 15, "color": "#FF9900", "accion": "suma", "destino": "pantalla", "valor": "/"},
+        {"tipo": "boton", "x": 410, "y": 170, "ancho": 80, "alto": 80, "texto": "=", "radio": 15, "color": "#00AA00", "accion": "calcula", "destino": "pantalla", "valor": ""}
+      ],"ancho":480,"alto":450}"##;
+    let (es, dicho) = Escena::leer_tolerante(j).expect("se lee");
+    let teclas: Vec<&Elemento> = es
+        .elementos
+        .iter()
+        .filter(|e| e.clase() == Some(Tipo::Boton))
+        .collect();
+    assert_eq!(teclas.len(), 17, "{dicho:?}");
+    // Ninguna toca a otra.
+    for (i, a) in teclas.iter().enumerate() {
+        for b in &teclas[i + 1..] {
+            let lejos = |p: f32, q: f32, lado: f32| (p - q).abs() >= lado + 2.0;
+            assert!(
+                lejos(a.x, b.x, a.ancho) || lejos(a.y, b.y, a.alto),
+                "«{}» y «{}» se tocan",
+                a.texto,
+                b.texto
+            );
+        }
+    }
+    // Y opera.
+    let mut est = crate::estado::Estado::nueva(&es);
+    for t in ["7", "*", "6", "="] {
+        let e = es.elementos.iter().find(|e| e.texto == t).unwrap();
+        let (x, y) = (e.x + 5.0, e.y + 5.0);
+        let cual = crate::estado::pulsado(&es, &est, x, y).expect("hay una tecla");
+        est.pulsa(cual);
+    }
+    assert_eq!(est.valor("pantalla"), Some("42"));
+}
+
+/// Un contador sigue contando, y su tecla puede dejarse el «valor».
+#[test]
+fn una_suma_con_numero_sigue_siendo_una_suma() {
+    let j = r##"{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":200,
+      "elementos":[{"tipo":"campo","x":10,"y":10,"ancho":280,"alto":60,"nombre":"n","texto":"0"},
+        {"tipo":"boton","x":10,"y":80,"ancho":60,"alto":60,"texto":"mas","accion":"suma","destino":"n","valor":"1"},
+        {"tipo":"boton","x":80,"y":80,"ancho":60,"alto":60,"texto":"-1","accion":"suma","destino":"n"}]}"##;
+    let (es, _) = Escena::leer_tolerante(j).expect("se lee");
+    let suyas: Vec<(&str, &str)> = es.elementos[1..]
+        .iter()
+        .map(|e| (e.accion.as_str(), e.valor.as_str()))
+        .collect();
+    assert_eq!(suyas, [("suma", "1"), ("suma", "-1")]);
+}
+
+/// Otra del mismo dia: los signos «sumaban» uno, y el titulo traia una accion
+/// vacia y se iba entero. Sin «=» el «+» es de contar y no se toca.
+#[test]
+fn un_signo_en_una_calculadora_se_escribe_y_el_titulo_se_queda() {
+    let j = |fin: &str| {
+        format!(
+            r##"{{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":300,
+      "elementos":[{{"tipo":"campo","x":10,"y":40,"ancho":280,"alto":60,"nombre":"n","texto":"0"}},
+        {{"tipo":"texto","x":10,"y":10,"tam":20,"texto":"Calculadora","accion":"escribe","destino":"n","valor":""}},
+        {{"tipo":"boton","x":10,"y":120,"ancho":60,"alto":60,"texto":"/","accion":"suma","destino":"n","valor":"1"}},
+        {{"tipo":"boton","x":80,"y":120,"ancho":60,"alto":60,"texto":"=","accion":"{fin}","destino":"n"}}]}}"##
+        )
+    };
+    let (es, dicho) = Escena::leer_tolerante(&j("calcula")).expect("se lee");
+    assert_eq!(es.elementos.len(), 4, "{dicho:?}");
+    assert_eq!(es.elementos[1].texto, "Calculadora");
+    assert_eq!(es.elementos[1].accion, "");
+    assert_eq!(es.elementos[1].y, 20.0, "ni sale cortado por arriba");
+    let barra = &es.elementos[2];
+    assert_eq!(
+        (barra.accion.as_str(), barra.valor.as_str()),
+        ("escribe", "/")
+    );
+
+    let (es, _) = Escena::leer_tolerante(&j("borra")).expect("se lee");
+    assert_eq!(es.elementos[2].accion, "suma");
+}
+
+/// La que siguio dibujando teclas que ya estaban, y la de los dos «+».
+#[test]
+fn una_tecla_repetida_sobra_o_es_el_signo_que_falta() {
+    let con = |rotulos: &[&str]| {
+        let teclas: Vec<String> = rotulos
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let (accion, valor) = match *t {
+                    "=" => ("calcula", ""),
+                    "C" => ("borra", ""),
+                    v => ("escribe", v),
+                };
+                let x = 10 + 60 * (i % 4);
+                let y = 80 + 60 * (i / 4);
+                format!(
+                    r##"{{"tipo":"boton","x":{x},"y":{y},"ancho":50,"alto":50,"texto":"{t}","color":"#ffaa00","accion":"{accion}","destino":"n","valor":"{valor}"}}"##
+                )
+            })
+            .collect();
+        let j = format!(
+            r##"{{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":400,"elementos":[
+            {{"tipo":"campo","x":10,"y":10,"ancho":230,"alto":60,"nombre":"n","texto":"0"}},{}]}}"##,
+            teclas.join(",")
+        );
+        let (es, _) = Escena::leer_tolerante(&j).expect("se lee");
+        es.elementos[1..]
+            .iter()
+            .map(|e| format!("{}{}", e.texto, e.valor))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(
+        con(&["1", "+", "-", "/", "*", "=", "C", "+", "1", "=", "×", "C"]),
+        "11 ++ -- // ** = C"
+    );
+    assert_eq!(con(&["1", "+", "-", "+", "=", "/"]), "11 ++ -- ** = //");
+    // Donde no se calcula nada, la segunda sobra y ya esta.
+    assert_eq!(con(&["1", "+", "+"]), "11 ++");
+}
+
+/// La revision que cambio el «*» por un «.»: mover, pintar o rotular de otra
+/// forma vale; dejar de hacer algo, no.
+#[test]
+fn se_nota_la_tecla_que_una_revision_ha_quitado() {
+    let j = |texto: &str, valor: &str| {
+        format!(
+            r##"{{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":300,
+      "elementos":[{{"tipo":"campo","x":10,"y":10,"ancho":280,"alto":60,"nombre":"n","texto":"0"}},
+        {{"tipo":"boton","x":10,"y":80,"ancho":60,"alto":60,"texto":"{texto}","color":"#ffaa00","accion":"escribe","destino":"n","valor":"{valor}"}}]}}"##
+        )
+    };
+    let leida = |t, v| Escena::leer_tolerante(&j(t, v)).expect("se lee").0;
+    let antes = leida("*", "*");
+    assert!(antes.tecla_que_falta_en(&leida("×", "×")).is_none());
+    let falta = antes.tecla_que_falta_en(&leida(".", ".")).expect("falta");
+    assert_eq!(falta.texto, "*");
+}
+
+/// En corto es la misma escena, y mas corta.
+#[test]
+fn una_escena_en_corto_se_lee_igual() {
+    let (es, _) = Escena::leer_tolerante(
+        r##"{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":300,
+      "elementos":[{"tipo":"rect","x":0,"y":0,"ancho":200,"alto":200,"alfa":0.5},
+        {"tipo":"boton","x":10,"y":80,"ancho":60,"alto":60,"texto":"1","color":"#ffaa00"}]}"##,
+    )
+    .expect("se lee");
+    let corto = es.en_corto().expect("se escribe");
+    assert_eq!(serde_json::from_str::<Escena>(&corto).unwrap(), es);
+    assert!(!corto.contains("grosor"), "{corto}");
+    assert!(corto.len() * 2 < serde_json::to_string(&es).unwrap().len());
 }

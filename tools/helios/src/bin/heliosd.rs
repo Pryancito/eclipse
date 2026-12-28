@@ -535,7 +535,9 @@ fn revisa(
     };
     let enc = ollama::Encargo {
         palabra: palabra.to_string(),
-        sobre: json.to_string(),
+        // La que se ha DIBUJADO, no la que escribio: con la suya delante y el
+        // PNG de la saneada, ve teclas que el JSON no tiene y las «arregla».
+        sobre: es.en_corto().unwrap_or_else(|_| json.to_string()),
         miradas: vec![mirada],
         revisando: true,
         ..Default::default()
@@ -556,6 +558,16 @@ fn revisa(
                  the scene",
                 g.escena.elementos.len(),
                 es.elementos.len()
+            );
+            None
+        }
+        // Ni una que quita una tecla, que la cuenta de arriba no lo ve:
+        // gemma4 cambio el «*» de una calculadora por un «.», el 28-dic.
+        Ok(g) if es.tecla_que_falta_en(&g.escena).is_some() => {
+            eprintln!(
+                "heliosd: «{palabra}»: the review lost the key «{}», keeping the scene",
+                es.tecla_que_falta_en(&g.escena)
+                    .map_or("", |el| el.texto.as_str())
             );
             None
         }
@@ -791,6 +803,9 @@ fn servir(
             ", tuning the scene it was given"
         }
     );
+    // Un plano de varias zonas que de entrada se compone de una vez. Si resulta
+    // que no cabia, se tira de el.
+    let mut reserva = None;
     // **Primero el plano, despues cada zona.** Lo pidio Moebius el 27-dic:
     // «como podriamos conseguir un diseño muy complejo gastando tiempo de
     // computo». El techo no es el tiempo, es que la escena entera salga de una
@@ -810,16 +825,24 @@ fn servir(
         // como la primera de cuatro, que es un diseño corriente, y las zonas
         // corrigen la cuenta en cuanto se sabe. `no_va_atras` sujeta la cifra.
         match ollama::planear(&st.cfg, &enc, &mut |a| avisa(reparte(a, 0, 4))) {
-            Ok((plano, dicho)) if plano.zonas.len() > 1 => {
+            // **Solo si no cabe de una vez**: ver `Plano::formas`.
+            Ok((plano, dicho)) if plano.se_reparte(ollama::caben_en_una(&st.cfg, &enc)) => {
                 st.modelo_listo.store(true, Ordering::Relaxed);
                 for d in &dicho {
                     eprintln!("heliosd: «{palabra}»: plan: {d}");
                 }
                 return por_partes(st, palabra, clave, &enc, &plano, avisa, crece);
             }
-            // Una sola zona es «esto se compone de una vez», que es lo de
-            // siempre: se sigue por el camino de abajo sin pagar nada mas.
-            Ok(_) => {}
+            // Una sola zona, o varias que caben juntas, es «esto se compone de
+            // una vez», que es lo de siempre: se sigue por el camino de abajo.
+            Ok((plano, _)) => {
+                eprintln!(
+                    "heliosd: «{palabra}»: {} zones of {} shapes in all, composing in one go",
+                    plano.zonas.len(),
+                    plano.formas()
+                );
+                reserva = (plano.zonas.len() > 1).then_some((plano, enc));
+            }
             // **Un «no se» en el plano para aqui mismo**, que es de lo que se
             // trataba: lo dice antes de que se gaste una generacion por zona.
             Err(e) if e.no_sabe.is_some() => return el_no_se(palabra, e),
@@ -868,6 +891,14 @@ fn servir(
                 );
                 for a in &g.arreglos {
                     eprintln!("heliosd: «{palabra}»: {a}");
+                }
+                // **Llego al tope: no cabia.** Lo que falta no se ve en
+                // ninguna parte, asi que ahora si se compone por zonas.
+                if g.recortada || g.llena {
+                    if let Some((plano, enc)) = &reserva {
+                        eprintln!("heliosd: «{palabra}»: it did not fit, composing by zones");
+                        return por_partes(st, palabra, clave, enc, plano, avisa, crece);
+                    }
                 }
                 // What is cached is what the MODEL wrote, not what was
                 // salvaged from it: a later Helios that draws more shapes
