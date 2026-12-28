@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use helios::escena::Escena;
 use helios::ollama::{self, Config};
 use helios::protocolo::{escribir, leer_linea, ruta_socket, Peticion, Respuesta, MAX_PALABRA};
-use helios::{cache, protocolo, revision};
+use helios::{cache, protocolo, relleno, revision};
 
 /// How many times a refused scene is sent back to the model before Helios
 /// gives up and says so. The schema makes malformed JSON impossible, so what
@@ -445,6 +445,9 @@ fn por_partes(
     }) {
         json = suyo;
     }
+    if let Some(r) = relleno::parece_relleno(&es, palabra, &enc.foco_titulo) {
+        return lo_que_no_sabe(palabra, r);
+    }
     // Una escena a la que le faltan partes no se guarda: la proxima vez
     // puede salir entera.
     if faltan == 0 {
@@ -559,7 +562,12 @@ fn no_va_atras(a: helios::ollama::Avance, suelo: &mut u8) -> helios::ollama::Ava
 /// «ante un "no se" quiero saber porque». Cada uno de los cuatro motivos se
 /// arregla de una manera distinta, asi que decir cual es, es decir que hacer.
 fn el_no_se(palabra: &str, e: helios::ollama::Fallo) -> Respuesta {
-    let r = e.no_sabe.unwrap_or_default();
+    lo_que_no_sabe(palabra, e.no_sabe.unwrap_or_default())
+}
+
+/// Lo mismo, con la rendicion ya en la mano: la dice el modelo o la deduce
+/// Helios mirando lo que compuso (`relleno::parece_relleno`).
+fn lo_que_no_sabe(palabra: &str, r: helios::escena::Rendicion) -> Respuesta {
     eprintln!(
         "heliosd: «{palabra}»: the model does not know ({}): {} -- it would need: {}",
         r.porque.nombre(),
@@ -627,11 +635,16 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
             // painter would refuse must not be handed to a client.
             match Escena::leer_tolerante(&es) {
                 Ok(_) => {
+                    // **Decir que salio de la cache, y con que clave.** Sin
+                    // esto, una composicion que no cambia nada y una que ni
+                    // llego a pedirse se parecen demasiado en el log, y la
+                    // diferencia es justo lo que hay que mirar primero.
+                    eprintln!("heliosd: «{palabra}»: from the cache (key «{clave}»)");
                     return Respuesta::Escena {
                         escena: es,
                         de_cache: true,
                         ms: 0,
-                    }
+                    };
                 }
                 Err(_) => {
                     cache::olvidar(clave);
@@ -640,6 +653,21 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
         }
     }
     let mut correccion: Option<String> = None;
+    // Lo que de verdad sale hacia el modelo, que es lo que hay que poder
+    // comparar con lo que se esperaba: cuantas imagenes mira y si lo que se le
+    // pide es cambiar una escena que ya hay.
+    eprintln!(
+        "heliosd: «{palabra}»: composing{}{}",
+        match miradas.len() {
+            0 => String::new(),
+            n => format!(", looking at {n} picture(s)"),
+        },
+        if sobre.trim().is_empty() {
+            ""
+        } else {
+            ", tuning the scene it was given"
+        }
+    );
     // **Primero el plano, despues cada zona.** Lo pidio Moebius el 27-dic:
     // «como podriamos conseguir un diseño muy complejo gastando tiempo de
     // computo». El techo no es el tiempo, es que la escena entera salga de una
@@ -720,6 +748,18 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
                 // Una escena RESCATADA de una respuesta cortada no se
                 // guarda: no es la que el modelo compuso, y la de la proxima
                 // vez puede estar entera. Se enseña, que es lo que importa.
+                // **Y la red de debajo: una escena puede ser un «no se» que
+                // no se dijo.** Un modelo con una gramatica que le deja
+                // dibujar, dibuja, aunque no haya entendido nada; lo que sale
+                // esta hecho con las letras de la palabra o con la ventana que
+                // habia delante. No se cachea, claro.
+                // **Afinar no se mira**: ahi la escena de partida es suya y su
+                // titulo es, con razon, el de la ventana que esta delante.
+                if sobre.trim().is_empty() {
+                    if let Some(r) = relleno::parece_relleno(&g.escena, palabra, foco_titulo) {
+                        return lo_que_no_sabe(palabra, r);
+                    }
+                }
                 // Y la vuelta que da un humano: mirar lo que salio. Una
                 // escena rescatada NO se revisa, que ya esta a medias.
                 let mut json = g.json;

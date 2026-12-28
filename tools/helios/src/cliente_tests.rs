@@ -480,3 +480,21 @@ fn un_no_se_enseña_el_motivo_y_lo_que_haria_falta() {
     // Y sin «necesito» no se enseña la etiqueta vacia.
     assert!(!raro.trim_end().ends_with(':'), "{raro}");
 }
+
+/// **Afinar una escena que salio de una foto no se hace a ciegas.** Lo conto
+/// Moebius el 28-dic: «la calculadora hecha con imagen no se mejora con
+/// SUPER+'+', aparece siempre igual». El cajetin del afinado nacia sin
+/// imagenes, asi que el modelo recibia la escena y la frase **pero ya no
+/// aquello de lo que la compuso**, y lo mas facil entonces es devolver casi lo
+/// mismo.
+#[test]
+fn la_ventana_se_acuerda_de_las_imagenes_para_afinar() {
+    let dos = vec!["/tmp/una.png".to_string(), "/tmp/otra.png".to_string()];
+    assert_eq!(
+        banderas_de_imagenes(&dos),
+        vec!["--imagen", "/tmp/una.png", "--imagen", "/tmp/otra.png"]
+    );
+    // Y sin fotos no se añade ninguna bandera: una peticion sin ellas tiene que
+    // seguir siendo exactamente la de siempre.
+    assert!(banderas_de_imagenes(&[]).is_empty());
+}

@@ -179,6 +179,20 @@ fn pedir(pet: &Peticion, avance: &mut dyn FnMut(u8, u32, u32)) -> Result<Respues
     }
 }
 
+/// Las banderas con las que una imagen viaja a otro proceso de Helios.
+///
+/// **Afinar una escena que salio de una foto sin la foto delante es afinar a
+/// ciegas**: el modelo ve la escena y la frase, pero ya no aquello de lo que la
+/// compuso, y lo mas facil entonces es devolver casi lo mismo. Lo conto Moebius
+/// el 28-dic: «no se mejora con SUPER+'+', aparece siempre igual». Asi que la
+/// ventana se acuerda de ellas y el cajetin del afinado las recibe otra vez.
+pub fn banderas_de_imagenes(imagenes: &[String]) -> Vec<String> {
+    imagenes
+        .iter()
+        .flat_map(|i| ["--imagen".to_string(), i.clone()])
+        .collect()
+}
+
 /// Un «no se», dicho en el idioma de la sesion.
 ///
 /// **Lleva el porque delante**, que es lo que pidio Moebius el 28-dic: cada uno
@@ -485,7 +499,7 @@ fn main() {
             }
             return;
         }
-        return ventana(es, pasos, j);
+        return ventana(es, pasos, j, imagenes);
     }
     if volcado.is_some() {
         eprintln!("helios: --dump needs --ventana or --palabra");
@@ -1028,6 +1042,13 @@ impl Caja {
             // mandar, y la clave con la que deshacer encuentra la de antes.
             .arg("--pasos")
             .arg(self.cadena())
+            // **Y las imagenes con las que nacio.** Afinar una escena que
+            // salio de una foto sin la foto delante es afinar a ciegas: el
+            // modelo ve la escena y la frase, pero ya no aquello de lo que
+            // salio, y lo mas facil entonces es devolver casi lo mismo. Lo
+            // conto Moebius el 28-dic: «no se mejora con SUPER+'+',
+            // aparece siempre igual».
+            .args(banderas_de_imagenes(&self.imagenes))
             .spawn()
         {
             Ok(_) => self.hecho = true,
@@ -1445,6 +1466,10 @@ struct Ventana {
     /// La escena tal cual la escribio el modelo, que es lo que se le da de
     /// partida cuando se le pide cambiarla.
     json: String,
+    /// **Las imagenes de las que salio esta escena**, por su ruta, para que
+    /// afinarla no se haga a ciegas: el modelo tiene que seguir viendo aquello
+    /// de lo que la compuso.
+    imagenes: Vec<String>,
     /// Si el Super esta pulsado: sin el, un «+» es un «+» para la escena.
     logo: bool,
     /// El `helios` que esta componiendo la escena siguiente, y el fichero
@@ -1565,7 +1590,9 @@ impl Ventana {
             .arg("--salida")
             .arg(&nueva)
             .arg("--pasos")
-            .arg(self.pasos.join(SEPARADOR));
+            .arg(self.pasos.join(SEPARADOR))
+            // Las mismas imagenes, otra vez: ver [`Ventana::imagenes`].
+            .args(banderas_de_imagenes(&self.imagenes));
         if let Ok(c) = orden.spawn() {
             self.hijo = Some((c, nueva));
         }
@@ -1793,7 +1820,7 @@ fn dice_la_tarjeta(nombre: Option<&str>, habia_dmabuf: bool) {
 #[cfg(not(feature = "gpu"))]
 fn dice_la_tarjeta(_: Option<&str>, _: bool) {}
 
-fn ventana(es: Escena, pasos: Vec<String>, json: String) {
+fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) {
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
         std::process::exit(1);
@@ -1817,6 +1844,7 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String) {
         salida: None,
         pasos,
         json,
+        imagenes,
         logo: false,
         hijo: None,
         pantalla: None,

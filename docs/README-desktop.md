@@ -490,7 +490,11 @@ no se cierra ni se vuelve a abrir, se repinta. `Super` y `-` deshacen el
 («calculadora | con teclas grandes»), que es la clave de la caché, así que cada
 paso deja su propia entrada y **volver atrás es una lectura, no una
 composición**. Los dos atajos van también con el `+` y el `-` del teclado
-numérico, que son los mismos en todas las distribuciones.
+numérico, que son los mismos en todas las distribuciones. **Y la ventana se lleva
+consigo las imágenes de las que nació**, que vuelven a viajar al afinarla:
+afinar una escena que salió de una foto sin la foto delante es afinar a ciegas
+—el modelo ve la escena y la frase, pero ya no aquello de lo que la compuso—, y
+lo más fácil para él entonces es devolver casi lo mismo.
 
 **Se le pueden mandar imágenes.** `Ctrl+V` en el cajetín adjunta la última
 imagen que se copió, y `helios --imagen FICHERO` hace lo mismo desde la línea
@@ -592,6 +596,23 @@ no sabe y otra diciendo qué le haría falta:
 Un motivo que este Helios no conozca no se inventa: se calla y deja hablar al
 modelo, para que un cliente viejo contra un servidor nuevo no enseñe una
 etiqueta en blanco.
+
+**Y debajo, una red que no depende de que el modelo colabore.** Abrirle la
+puerta no basta: un modelo con una gramática que le permite dibujar, dibuja,
+aunque no haya entendido nada, porque componer es lo que lleva haciendo todo el
+rato. Se vio con una palabra inventada: salió una calculadora cuyas teclas eran
+**trozos de esa misma palabra**, con el título de la ventana que estaba
+enfocada. Así que Helios mira lo que compuso y, si está hecho con los dos únicos
+materiales que tenía a mano cuando no entendió nada —las letras de la petición,
+o la ventana que ya estaba delante—, lo convierte en un «no sé» de los de «no
+entiende la palabra». Las dos señales son estrechas a propósito, porque esto
+convierte una ventana en una negativa y un falso positivo sería peor que el
+fallo que arregla: hace falta que la mayoría de los rótulos sean trozos que
+cortan la palabra por la mitad (una palabra entera de la petición no cuenta: un
+botón «red» en un panel de control de red es lo que tiene que salir), o que el
+título sea exactamente el del foco sin que lo pedido tenga nada que ver con él.
+Afinar con `Super` y `+` no se mira, porque ahí la escena de partida es suya y
+su título es el de la ventana de delante con toda la razón.
 
 Decírselo con cuidado es la mitad del trabajo, porque **rendirse es la salida
 más barata que hay** —cuatro palabras contra cien elementos—, así que la
