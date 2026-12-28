@@ -490,7 +490,11 @@ no se cierra ni se vuelve a abrir, se repinta. `Super` y `-` deshacen el
 («calculadora | con teclas grandes»), que es la clave de la caché, así que cada
 paso deja su propia entrada y **volver atrás es una lectura, no una
 composición**. Los dos atajos van también con el `+` y el `-` del teclado
-numérico, que son los mismos en todas las distribuciones.
+numérico, que son los mismos en todas las distribuciones. **Y la ventana se lleva
+consigo las imágenes de las que nació**, que vuelven a viajar al afinarla:
+afinar una escena que salió de una foto sin la foto delante es afinar a ciegas
+—el modelo ve la escena y la frase, pero ya no aquello de lo que la compuso—, y
+lo más fácil para él entonces es devolver casi lo mismo.
 
 **Se le pueden mandar imágenes.** `Ctrl+V` en el cajetín adjunta la última
 imagen que se copió, y `helios --imagen FICHERO` hace lo mismo desde la línea

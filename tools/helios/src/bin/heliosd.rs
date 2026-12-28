@@ -635,11 +635,16 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
             // painter would refuse must not be handed to a client.
             match Escena::leer_tolerante(&es) {
                 Ok(_) => {
+                    // **Decir que salio de la cache, y con que clave.** Sin
+                    // esto, una composicion que no cambia nada y una que ni
+                    // llego a pedirse se parecen demasiado en el log, y la
+                    // diferencia es justo lo que hay que mirar primero.
+                    eprintln!("heliosd: «{palabra}»: from the cache (key «{clave}»)");
                     return Respuesta::Escena {
                         escena: es,
                         de_cache: true,
                         ms: 0,
-                    }
+                    };
                 }
                 Err(_) => {
                     cache::olvidar(clave);
@@ -648,6 +653,21 @@ fn servir(st: &Estado, pet: &Peticion, avisa: &mut dyn FnMut(helios::ollama::Ava
         }
     }
     let mut correccion: Option<String> = None;
+    // Lo que de verdad sale hacia el modelo, que es lo que hay que poder
+    // comparar con lo que se esperaba: cuantas imagenes mira y si lo que se le
+    // pide es cambiar una escena que ya hay.
+    eprintln!(
+        "heliosd: «{palabra}»: composing{}{}",
+        match miradas.len() {
+            0 => String::new(),
+            n => format!(", looking at {n} picture(s)"),
+        },
+        if sobre.trim().is_empty() {
+            ""
+        } else {
+            ", tuning the scene it was given"
+        }
+    );
     // **Primero el plano, despues cada zona.** Lo pidio Moebius el 27-dic:
     // «como podriamos conseguir un diseño muy complejo gastando tiempo de
     // computo». El techo no es el tiempo, es que la escena entera salga de una
