@@ -756,6 +756,32 @@ Leer el disco **no es cosa de `Estado::nueva`**: hacer un estado no toca
 ficheros. Lee la ventana, al abrirse y cuando se pulsa un `relee`, así que un
 test, un `--dump` y el pintor trabajan siempre sobre lo que ya se leyó.
 
+### Verla crecer, zona a zona
+
+Lo cuarto de la lista. Un diseño complejo se compone **por partes** (ver las
+zonas, más arriba) y cada parte cuesta una generación entera, así que la
+pantalla no enseñaba nada hasta la última: sólo un porcentaje subiendo. Ahora
+**cada zona que entra se ve en cuanto está**.
+
+- El servidor manda, tras cada zona menos la última, una línea no final
+  `Creciendo` con **la escena juntada con lo que hay hasta ahora** y «3 de 8».
+  No va en la última porque ésa viaja entera como respuesta, y mandar la misma
+  escena dos veces seguidas es un repintado que no cambia nada. Una escena a
+  medias que no se puede leer no se manda: lo que viene detrás la arregla.
+- El cajetín **abre la ventana con la primera zona** y escribe las siguientes en
+  ese mismo fichero; la ventana nace con `--creciendo` y lo mira por su `mtime`
+  en el bucle, sin esperar por él, así que sigue dibujando y respondiendo
+  mientras el modelo compone el resto. **La ventana es la misma todo el rato**:
+  lo que cambia es lo que está leyendo.
+- Al terminar, la escena entera va a ese fichero y aparece una **marca `.fin`**
+  al lado: es lo que le dice a la ventana que ya no hay más, y sin ella se
+  quedaría mirando para siempre un fichero que no va a cambiar. La marca va
+  después, no antes, o la ventana dejaría de mirar justo antes de la última.
+- **El tamaño no se toca al crecer**: la escena final mide lo suyo, y una
+  ventana que da un salto por cada zona que entra es un escritorio bailando.
+- Afinar con `Super`+`+` no crece: ahí la escena va a la ventana que pidió el
+  cambio, y de todas formas afinar no vuelve a planear por zonas.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro

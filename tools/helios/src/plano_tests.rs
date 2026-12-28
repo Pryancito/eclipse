@@ -181,3 +181,52 @@ fn una_escena_juntada_de_muchas_zonas_cabe_entera() {
     );
     es.revisar().expect("una escena de ocho zonas no se admite");
 }
+
+/// **Lo que se manda mientras crece se puede pintar.**
+///
+/// Cada zona que entra viaja con la escena de hasta ahora (`Respuesta::
+/// Creciendo`), que es este mismo `junta` con las que faltan todavia a `None`.
+/// Si una escena a medias no fuera dibujable, verla crecer seria ver fallos.
+#[test]
+fn la_escena_de_hasta_ahora_es_dibujable_desde_la_primera_zona() {
+    let plano = Plano {
+        titulo: "panel".into(),
+        fondo: "#101010".into(),
+        frente: "#e0e0e0".into(),
+        zonas: vec![
+            zona("arriba", 0.0, 0.0, 300.0, 100.0),
+            zona("medio", 0.0, 110.0, 300.0, 100.0),
+            zona("abajo", 0.0, 220.0, 300.0, 100.0),
+        ],
+        ancho: 300,
+        alto: 320,
+    };
+    let una = |texto: &str| Escena {
+        titulo: "z".into(),
+        ancho: 300,
+        alto: 100,
+        fondo: "#101010".into(),
+        frente: "#e0e0e0".into(),
+        elementos: vec![Elemento {
+            tipo: "texto".into(),
+            x: 10.0,
+            y: 40.0,
+            tam: 20.0,
+            texto: texto.into(),
+            alfa: 1.0,
+            ..Default::default()
+        }],
+    };
+    // Una sola zona hecha y las otras dos por venir: eso es lo que sale por el
+    // socket en cuanto la primera entra.
+    for hechas in 1..=3 {
+        let partes: Vec<Option<Escena>> = (0..3)
+            .map(|i| (i < hechas).then(|| una(&format!("zona {i}"))))
+            .collect();
+        let (mut es, _) = junta(&plano, &partes);
+        es.sanear();
+        es.revisar()
+            .unwrap_or_else(|e| panic!("con {hechas} zona(s) no se puede pintar: {e}"));
+        assert_eq!(es.elementos.len(), hechas, "una por zona hecha");
+    }
+}

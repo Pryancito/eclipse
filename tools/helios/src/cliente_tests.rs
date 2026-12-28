@@ -232,6 +232,7 @@ fn caja_de_prueba(fase: Fase) -> Caja {
         imagenes: Vec::new(),
         control: false,
         fase,
+        creciendo: None,
         respuesta: None,
         lang: Lang::current(),
         hecho: false,
@@ -540,4 +541,20 @@ fn sobrescribir_un_fichero_se_pregunta_con_dos_botones() {
     assert_eq!(ids, vec!["si", "no"]);
     assert!(p.actions.iter().all(|a| !a.label.is_empty()));
     assert_eq!(p.timeout, Some(PERMISO_SEGUNDOS));
+}
+
+/// **Afinando no se crece**: ahi la escena va a la ventana que pidió el
+/// cambio, y una ventana nueva a medio componer seria una segunda ventana.
+#[test]
+fn afinar_no_abre_una_ventana_que_crece() {
+    let dir = std::env::temp_dir().join(format!("helios-crece-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let salida = dir.join("afinada.json");
+    let mut c = caja_de_prueba(Fase::Componiendo(Instant::now(), None));
+    c.salida = Some(salida.to_string_lossy().to_string());
+    c.crece(r#"{"titulo":"a medias"}"#, 1, 4);
+    assert!(c.creciendo.is_none(), "no hay ventana que crezca");
+    assert!(!salida.exists(), "y la escena a medias no se le manda");
+    let _ = std::fs::remove_dir_all(&dir);
 }

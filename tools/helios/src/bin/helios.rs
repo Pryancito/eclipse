@@ -149,7 +149,19 @@ fn paleta() -> &'static Paleta {
 ///
 /// `avance` is called for every piece of news the server sends before its
 /// answer, which is how the box knows what percentage to show.
-fn pedir(pet: &Peticion, avance: &mut dyn FnMut(u8, u32, u32)) -> Result<Respuesta, String> {
+/// Lo que el servidor cuenta MIENTRAS compone, que no es la respuesta.
+///
+/// Dos cosas por el mismo sitio porque llegan por el mismo socket y en orden:
+/// cuanto lleva, y **la escena de hasta ahora** cuando acaba de entrar una zona
+/// (ver `Respuesta::Creciendo`).
+pub enum Nueva<'a> {
+    /// Porcentaje, fichas hechas y fichas que se esperan.
+    Mide(u8, u32, u32),
+    /// La escena de hasta ahora, la zona que acaba de entrar y cuantas hay.
+    Crece(&'a str, u32, u32),
+}
+
+fn pedir(pet: &Peticion, cuenta: &mut dyn FnMut(Nueva)) -> Result<Respuesta, String> {
     let ruta = ruta_socket();
     let mut c = UnixStream::connect(&ruta).map_err(|e| {
         format!(
@@ -165,15 +177,21 @@ fn pedir(pet: &Peticion, avance: &mut dyn FnMut(u8, u32, u32)) -> Result<Respues
         }
         let r: Respuesta = serde_json::from_str(&linea)
             .map_err(|e| format!("the server answered something odd: {e}"))?;
-        if let Respuesta::Avance {
-            por_ciento,
-            fichas,
-            de,
-            ..
-        } = r
-        {
-            avance(por_ciento, fichas, de);
-            continue;
+        match &r {
+            Respuesta::Avance {
+                por_ciento,
+                fichas,
+                de,
+                ..
+            } => {
+                cuenta(Nueva::Mide(*por_ciento, *fichas, *de));
+                continue;
+            }
+            Respuesta::Creciendo { escena, parte, de } => {
+                cuenta(Nueva::Crece(escena, *parte, *de));
+                continue;
+            }
+            _ => {}
         }
         return Ok(r);
     }
@@ -335,7 +353,7 @@ fn escena_de_palabra(
     de_nuevo: bool,
     sobre: &str,
     imagenes: &[String],
-    avance: &mut dyn FnMut(u8, u32, u32),
+    cuenta: &mut dyn FnMut(Nueva),
 ) -> Result<String, String> {
     let pet = Peticion::Escena {
         palabra: palabra.to_string(),
@@ -345,7 +363,7 @@ fn escena_de_palabra(
         sobre: sobre.to_string(),
         imagenes: imagenes.to_vec(),
     };
-    match pedir(&pet, avance)? {
+    match pedir(&pet, cuenta)? {
         Respuesta::Escena { escena, .. } => Ok(escena),
         Respuesta::Error { error } => Err(error),
         // **No ha fallado nada: el modelo ha dicho que no sabe.** Se enseña en
@@ -357,7 +375,9 @@ fn escena_de_palabra(
             necesito,
         } => Err(dicho_del_no_se(&razon, &porque, &necesito)),
         Respuesta::Estado { .. } => Err("the server answered a status to a scene request".into()),
-        Respuesta::Avance { .. } => unreachable!("news is not an answer"),
+        Respuesta::Avance { .. } | Respuesta::Creciendo { .. } => {
+            unreachable!("news is not an answer")
+        }
     }
 }
 
@@ -502,6 +522,7 @@ fn main() {
     let mut fichero: Option<String> = None;
     let mut volcado: Option<String> = None;
     let mut instante = 0.0f32;
+    let mut creciendo = false;
     let mut de_nuevo = false;
     let mut sobre: Option<String> = None;
     let mut salida: Option<String> = None;
@@ -519,6 +540,9 @@ fn main() {
             "--ventana" => fichero = Some(valor()),
             "--dump" => volcado = Some(valor()),
             "--instante" => instante = valor().parse().unwrap_or(0.0),
+            // La ventana nace con la primera zona y sigue mirando su fichero:
+            // ver `Caja::crece`.
+            "--creciendo" => creciendo = true,
             "--de-nuevo" => de_nuevo = true,
             // Afinar: la escena de partida, donde dejar la nueva, y los pasos
             // que ya se dieron (que son la clave de la cache).
@@ -562,10 +586,15 @@ fn main() {
             }
         },
         (None, Some(p)) => {
-            match escena_de_palabra(p, "", "", de_nuevo, "", &imagenes, &mut |pc, f, de| {
+            match escena_de_palabra(p, "", "", de_nuevo, "", &imagenes, &mut |n| match n {
                 // On the command line there is no box to draw in, so the
                 // percentage goes where everything else does.
-                eprintln!("helios: composing {pc}% ({f} of about {de} tokens)");
+                Nueva::Mide(pc, f, de) => {
+                    eprintln!("helios: composing {pc}% ({f} of about {de} tokens)")
+                }
+                Nueva::Crece(_, parte, de) => {
+                    eprintln!("helios: zone {parte} of {de} is in")
+                }
             }) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -605,7 +634,13 @@ fn main() {
             }
             return;
         }
-        return ventana(es, pasos, j, imagenes);
+        return ventana(
+            es,
+            pasos,
+            j,
+            imagenes,
+            creciendo.then(|| fichero.clone()).flatten(),
+        );
     }
     if volcado.is_some() {
         eprintln!("helios: --dump needs --ventana or --palabra");
@@ -625,7 +660,7 @@ fn main() {
 }
 
 fn estado() {
-    match pedir(&Peticion::Estado, &mut |_, _, _| {}) {
+    match pedir(&Peticion::Estado, &mut |_| {}) {
         Ok(Respuesta::Estado {
             modelo,
             modelo_listo,
@@ -803,6 +838,9 @@ pub fn en_lineas(texto: &str, celdas: usize, max: usize) -> Vec<String> {
 enum Noticia {
     /// The percentage to show.
     Avance(u8),
+    /// **Una zona mas, con la escena de hasta ahora**: la ventana se abre con
+    /// la primera y se repinta con cada una de las siguientes.
+    Crece(String, u32, u32),
     Fin(Result<String, String>),
 }
 
@@ -852,6 +890,9 @@ struct Caja {
     /// pidio afinarse recoge la suya y no aparece una segunda.
     salida: Option<String>,
     fase: Fase,
+    /// El fichero por el que la ventana de esta composicion va creciendo, una
+    /// vez abierta con su primera zona.
+    creciendo: Option<std::path::PathBuf>,
     /// Where the answer arrives, while the box keeps drawing.
     respuesta: Option<std::sync::mpsc::Receiver<Noticia>>,
     lang: Lang,
@@ -1108,8 +1149,13 @@ impl Caja {
                 false,
                 &sobre,
                 &imagenes,
-                &mut |pc, _, _| {
-                    let _ = avisa.send(Noticia::Avance(pc));
+                &mut |n| match n {
+                    Nueva::Mide(pc, _, _) => {
+                        let _ = avisa.send(Noticia::Avance(pc));
+                    }
+                    Nueva::Crece(es, parte, de) => {
+                        let _ = avisa.send(Noticia::Crece(es.to_string(), parte, de));
+                    }
                 },
             );
             let _ = tx.send(Noticia::Fin(r));
@@ -1123,9 +1169,69 @@ impl Caja {
         cadena_de(&self.pasos, &self.texto)
     }
 
+    /// **Una zona mas: abrir la ventana con lo que hay, o ponerle lo nuevo.**
+    ///
+    /// Lo pidio Moebius el 28-dic: verla crecer en vez de mirar un porcentaje.
+    /// Un diseño por zonas tarda una generacion entera por parte, asi que la
+    /// primera que entra ya se puede estar mirando mientras se compone el
+    /// resto. La ventana es la MISMA todo el rato: lo que cambia es el fichero
+    /// que esta leyendo.
+    fn crece(&mut self, json: &str, parte: u32, de: u32) {
+        // Afinando no se crece: ahi la escena va a la ventana que la pidio, y
+        // de todas formas afinar no vuelve a planear por zonas.
+        if self.salida.is_some() {
+            return;
+        }
+        let destino = match &self.creciendo {
+            Some(p) => p.clone(),
+            None => std::env::temp_dir().join(format!("helios-{}.json", std::process::id())),
+        };
+        if std::fs::write(&destino, json).is_err() {
+            return;
+        }
+        if self.creciendo.is_some() {
+            eprintln!("helios: zone {parte} of {de} is in");
+            return;
+        }
+        let propio = std::env::current_exe().unwrap_or_else(|_| "/usr/local/bin/helios".into());
+        match std::process::Command::new(propio)
+            .arg("--ventana")
+            .arg(&destino)
+            // **Que siga mirando ese fichero**: las zonas que faltan se
+            // escriben ahi mismo y la ventana se repinta con cada una.
+            .arg("--creciendo")
+            .arg("--pasos")
+            .arg(self.cadena())
+            .args(banderas_de_imagenes(&self.imagenes))
+            .spawn()
+        {
+            Ok(_) => {
+                eprintln!("helios: the window is open with zone {parte} of {de}");
+                self.creciendo = Some(destino);
+            }
+            // Que no se pueda abrir ahora no es el fin: la escena entera
+            // llegara detras y se abrira entonces, que es lo que hacia antes.
+            Err(e) => eprintln!("helios: the window could not be opened yet: {e}"),
+        }
+    }
+
     /// The scene arrived: write it where the window can read it and start the
     /// window as a process of its own.
     fn abrir(&mut self, json: &str) {
+        // La ventana ya esta abierta y creciendo: esto es la ultima zona, asi
+        // que va a su mismo fichero, y la MARCA de al lado le dice que ya no
+        // hay mas. Sin marca, la ventana se quedaria mirando un fichero que no
+        // va a cambiar nunca.
+        if let Some(f) = self.creciendo.clone() {
+            match std::fs::write(&f, json) {
+                Ok(()) => {
+                    let _ = std::fs::write(f.with_extension("fin"), "");
+                    self.hecho = true;
+                }
+                Err(e) => self.fase = Fase::Fallo(format!("cannot write the scene: {e}")),
+            }
+            return;
+        }
         // Afinando: la escena va al fichero que la ventana esta esperando, y
         // aqui no se abre nada. Una ventana afinada es la MISMA ventana.
         if let Some(f) = self.salida.clone() {
@@ -1235,6 +1341,7 @@ fn caja(base: String, pasos: Vec<String>, salida: Option<String>, imagenes: Vec<
         imagenes,
         control: false,
         fase: Fase::Escribiendo,
+        creciendo: None,
         respuesta: None,
         lang: Lang::current(),
         hecho: false,
@@ -1310,6 +1417,9 @@ fn caja(base: String, pasos: Vec<String>, salida: Option<String>, imagenes: Vec<
                         if let Fase::Componiendo(t, _) = st.fase {
                             st.fase = Fase::Componiendo(t, Some(pc));
                         }
+                    }
+                    Ok(Noticia::Crece(json, parte, de)) => {
+                        st.crece(&json, parte, de);
                     }
                     Ok(Noticia::Fin(Ok(json))) => {
                         sigue = false;
@@ -1580,6 +1690,10 @@ struct Ventana {
     imagenes: Vec<String>,
     /// Si el Super esta pulsado: sin el, un «+» es un «+» para la escena.
     logo: bool,
+    /// **El fichero por el que esta escena va creciendo**, y cuando se leyo por
+    /// ultima vez. Mientras exista, cada zona nueva se escribe ahi y la ventana
+    /// la recoge; la marca `.fin` de al lado dice que ya no hay mas.
+    creciendo: Option<(std::path::PathBuf, std::time::SystemTime)>,
     /// Un «guarda» esperando TU permiso para pisar un fichero que ya esta: el
     /// aviso que se puso, que escribir y desde cuando se espera. **La ventana
     /// sigue viva mientras tanto**, que para eso se pregunta por el buzon y no
@@ -1895,6 +2009,50 @@ impl Ventana {
         }
     }
 
+    /// **Recoger la zona siguiente**, mientras la escena crece.
+    ///
+    /// Se mira el fichero, no se espera por el: la ventana tiene que seguir
+    /// dibujando y respondiendo mientras el modelo compone el resto. Cuando
+    /// aparece la marca `.fin` de al lado, esta es la ultima vez que se lee y
+    /// los dos ficheros se tiran: lo que queda en pantalla es la escena
+    /// entera, la misma que se guardo en la cache.
+    fn recoge_lo_que_crece(&mut self) {
+        let Some((f, visto)) = self.creciendo.clone() else {
+            return;
+        };
+        let fin = f.with_extension("fin").exists();
+        let cambio = std::fs::metadata(&f)
+            .and_then(|m| m.modified())
+            .map(|t| t > visto)
+            .unwrap_or(false);
+        if cambio {
+            if let Ok(j) = std::fs::read_to_string(&f) {
+                if let Ok((es, arreglos)) = Escena::leer_tolerante(&j) {
+                    for a in &arreglos {
+                        eprintln!("helios: {a}");
+                    }
+                    // **El tamaño de la ventana NO se toca al crecer**: la
+                    // escena final mide lo suyo, y una ventana que da un salto
+                    // por cada zona que entra es un escritorio bailando.
+                    let pasos = std::mem::take(&mut self.pasos);
+                    self.cambia_de_escena(es, j);
+                    self.pasos = pasos;
+                    self.pendiente = (self.w as i32, self.h as i32);
+                }
+            }
+            if let Ok(t) = std::fs::metadata(&f).and_then(|m| m.modified()) {
+                if let Some(c) = self.creciendo.as_mut() {
+                    c.1 = t;
+                }
+            }
+        }
+        if fin {
+            self.creciendo = None;
+            let _ = std::fs::remove_file(f.with_extension("fin"));
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+
     /// Mirar si ya contestaste a la pregunta de pisar un fichero.
     ///
     /// Se mira en el bucle, como el proceso de afinar: una espera aqui dejaria
@@ -2085,7 +2243,13 @@ fn dice_la_tarjeta(nombre: Option<&str>, habia_dmabuf: bool) {
 #[cfg(not(feature = "gpu"))]
 fn dice_la_tarjeta(_: Option<&str>, _: bool) {}
 
-fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) {
+fn ventana(
+    es: Escena,
+    pasos: Vec<String>,
+    json: String,
+    imagenes: Vec<String>,
+    creciendo: Option<String>,
+) {
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
         std::process::exit(1);
@@ -2112,6 +2276,12 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) 
         imagenes,
         logo: false,
         permiso: None,
+        creciendo: creciendo.map(|f| {
+            (
+                std::path::PathBuf::from(f),
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+        }),
         hijo: None,
         pantalla: None,
         seat: None,
@@ -2206,7 +2376,7 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) 
     while !st.hecho {
         let espera = if animada {
             16
-        } else if st.estado.andando() {
+        } else if st.estado.andando() || st.creciendo.is_some() {
             ANDANDO
         } else {
             1000
@@ -2236,6 +2406,7 @@ fn ventana(es: Escena, pasos: Vec<String>, json: String, imagenes: Vec<String>) 
         }
         st.recoge_lo_afinado();
         st.recoge_el_permiso();
+        st.recoge_lo_que_crece();
         // The clocks move on whatever the frame is for, so that the time a
         // stopwatch counts is the time that passed and not the frames drawn.
         if st.estado.avanza(abierta.elapsed().as_secs_f32()) {
