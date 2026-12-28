@@ -228,14 +228,7 @@ pub fn esquema_o_no_se(tope: usize) -> serde_json::Value {
     serde_json::json!({
         "anyOf": [
             esquema(tope),
-            {
-                "type": "object",
-                "required": ["no_se"],
-                "additionalProperties": false,
-                "properties": {
-                    "no_se": { "type": "string" }
-                }
-            }
+            crate::escena::no_se_schema()
         ]
     })
 }

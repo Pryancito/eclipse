@@ -571,9 +571,27 @@ esquema que se le manda es la gramática de decodificación, y esa gramática s�
 permitía escribir escenas. Un modelo sin idea de qué es lo que le piden no se
 calla, **rellena**, porque es lo único que puede escribir; lo que salía era un
 rectángulo con la palabra encima. Ahora la gramática admite dos respuestas: la
-escena, o un `{"no_se": "..."}` con una frase diciendo qué es lo que no sabe, y
-el cajetín la enseña en el idioma de la sesión. No es un fallo, así que no se
-reintenta: pedírselo otra vez da la misma respuesta más tarde.
+escena, o una negativa, y el cajetín la enseña en el idioma de la sesión. No es
+un fallo, así que no se reintenta: pedírselo otra vez da la misma respuesta más
+tarde.
+
+**Y dice por qué**, que es lo que de verdad hace falta, porque cada motivo se
+arregla de otra manera. Son cuatro, de una lista cerrada —el esquema es la
+gramática, así que tiene que elegir uno— y van con una frase suya diciendo qué
+no sabe y otra diciendo qué le haría falta:
+
+- **No entiende la palabra.** Sabría en cuanto se lo expliques con una frase o
+  le pegues una imagen.
+- **Es demasiado grande para una vez.** Sabría haciéndolo por partes, que es lo
+  que Helios ya intenta con las zonas.
+- **A Helios le falta una pieza.** Pide algo que una ventana dibujada no puede
+  hacer —sonar, ir a la red, leer un fichero—, y eso no lo haría ningún modelo:
+  sabría cuando esa pieza exista.
+- **El modelo no da más de sí.** Sólo lo haría uno más capaz.
+
+Un motivo que este Helios no conozca no se inventa: se calla y deja hablar al
+modelo, para que un cliente viejo contra un servidor nuevo no enseñe una
+etiqueta en blanco.
 
 Decírselo con cuidado es la mitad del trabajo, porque **rendirse es la salida
 más barata que hay** —cuatro palabras contra cien elementos—, así que la

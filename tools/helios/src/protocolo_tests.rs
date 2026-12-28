@@ -34,6 +34,8 @@ fn every_request_and_answer_survives_the_round_trip() {
         Respuesta::Error { error: "e".into() },
         Respuesta::NoSabe {
             razon: "no se que es eso".into(),
+            porque: "no_entiendo_la_palabra".into(),
+            necesito: "una frase diciendo que es".into(),
         },
         Respuesta::Avance {
             fichas: 300,
@@ -146,6 +148,8 @@ fn solo_la_respuesta_es_final_y_el_avance_no() {
 fn un_no_se_es_una_respuesta_final_y_no_un_error() {
     let r = Respuesta::NoSabe {
         razon: "no se que es un condensador de fluzo".into(),
+        porque: "no_entiendo_la_palabra".into(),
+        necesito: "una frase diciendo que es".into(),
     };
     assert!(r.es_final());
     // Y no es `Error`: lo que hay que enseñar no es «algo salio mal».

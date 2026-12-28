@@ -1239,7 +1239,7 @@ fn el_plano_se_pide_con_la_gramatica_del_plano() {
     assert!(plano_es["properties"]["elementos"].is_null());
     assert_eq!(
         cuerpo["format"]["anyOf"][1]["required"],
-        serde_json::json!(["no_se"])
+        serde_json::json!(["no_se", "porque", "necesito"])
     );
     // Y se le pide POCO: repartir son unos cientos de fichas, y lo caro viene
     // después. Pedirle 8192 aquí es pagar dos veces por lo mismo.
@@ -1365,7 +1365,9 @@ fn al_revisar_se_le_mandan_el_dibujo_y_la_escena() {
 #[test]
 fn cuando_el_modelo_dice_que_no_sabe_se_dice_tal_cual() {
     let _puerta = de_una_en_una();
-    let no_se = r#"{"no_se": "I do not know what a flux capacitor looks like"}"#;
+    let no_se = r#"{"no_se": "I do not know what a flux capacitor looks like",
+                    "porque": "no_entiendo_la_palabra",
+                    "necesito": "one sentence saying what it is"}"#;
     let (dir, h, visto) = ollama_que_apunta(
         "\"completion\"",
         1,
@@ -1384,7 +1386,12 @@ fn cuando_el_modelo_dice_que_no_sabe_se_dice_tal_cual() {
     };
     let e = generar(&cfg, &Encargo::de("condensador de fluzo"), &mut |_| {})
         .expect_err("una rendicion no es una escena");
-    assert!(e.no_sabe, "se tomo por un fallo: {}", e.queja);
+    let r = e.no_sabe.clone().expect("se tomo por un fallo");
+    // **Y dice POR QUE**, que es lo que pidio Moebius: con el motivo delante se
+    // sabe que hacer (explicarselo, partirlo, añadir una pieza o cambiar de
+    // modelo); sin el, un «no se» es una pared.
+    assert_eq!(r.porque, crate::escena::Porque::NoEntiendoLaPalabra);
+    assert_eq!(r.necesito, "one sentence saying what it is");
     // Lo que se enseña es lo que dijo, sin el error de serde delante.
     assert_eq!(e.queja, "I do not know what a flux capacitor looks like");
     assert!(!e.queja.contains("expected"), "{}", e.queja);
@@ -1398,7 +1405,12 @@ fn cuando_el_modelo_dice_que_no_sabe_se_dice_tal_cual() {
     // Y se le dijo CUANDO rendirse, que es la mitad del trabajo: la rendicion
     // es la salida mas barata que hay.
     let p = cuerpo["prompt"].as_str().unwrap();
-    assert!(p.contains("ONLY if"), "{p}");
+    assert!(p.contains("ONLY when one of the four"), "{p}");
+    // Y los cuatro motivos se le explican, uno por uno: sin saber cual es
+    // cada uno, el que eligiera seria una moneda al aire.
+    for m in crate::escena::Porque::ALL {
+        assert!(p.contains(m.nombre()), "falta «{}»: {p}", m.nombre());
+    }
 }
 
 /// **Una ZONA no se puede rendir.** Lo que se reparte ya lo decidio el plano, y

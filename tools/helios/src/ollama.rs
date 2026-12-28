@@ -381,13 +381,14 @@ pub struct Fallo {
     /// Everything the model sent, whole and unabridged. Empty when the
     /// failure happened before there was an answer to keep.
     pub bruto: String,
-    /// **El modelo dijo que NO SABE** componer esto, y `queja` es lo que dijo.
+    /// **El modelo dijo que NO SABE** componer esto, y esto es lo que dijo:
+    /// que no sabe, **por que** y que le haria falta para saber.
     ///
     /// No es un fallo de Helios ni del modelo: es la respuesta honesta, y la
-    /// cura es otra (otras palabras, u otro modelo), asi que **no se reintenta
-    /// y se dice tal cual**. Que esto pueda pasar es lo que pidio Moebius el
-    /// 28-dic.
-    pub no_sabe: bool,
+    /// cura es otra para cada uno de los cuatro motivos, asi que **no se
+    /// reintenta y se dice entero**. Que esto pueda pasar, y que diga el
+    /// porque, es lo que pidio Moebius el 28-dic.
+    pub no_sabe: Option<escena::Rendicion>,
 }
 
 impl Fallo {
@@ -396,7 +397,7 @@ impl Fallo {
         Self {
             queja: queja.into(),
             bruto: bruto.into(),
-            no_sabe: false,
+            no_sabe: None,
         }
     }
 }
@@ -533,7 +534,7 @@ pub fn generar(
                 cfg.modelo
             ),
             bruto: String::new(),
-            no_sabe: false,
+            no_sabe: None,
         });
     }
     let mut prompt = instruccion(palabra, foco_titulo, foco_app);
@@ -649,7 +650,7 @@ pub fn generar(
         return Err(Fallo {
             queja: r.no_se.trim().to_string(),
             bruto: bruto.clone(),
-            no_sabe: true,
+            no_sabe: Some(r),
         });
     }
     let (es, mut arreglos, recortada) = match Escena::leer_tolerante(&bruto) {
@@ -671,7 +672,7 @@ pub fn generar(
                             asomo(&bruto, 160)
                         ),
                         bruto: bruto.clone(),
-                        no_sabe: false,
+                        no_sabe: None,
                     })
                 }
             }
@@ -768,7 +769,7 @@ pub fn corriendo(
         return Err(Fallo {
             queja: format!("ollama: {error}{pista}"),
             bruto: sin_el_contexto(&texto),
-            no_sabe: false,
+            no_sabe: None,
         });
     }
     if respuesta.trim().is_empty() {
@@ -787,7 +788,7 @@ pub fn corriendo(
         return Err(Fallo {
             queja,
             bruto: sin_el_contexto(&texto),
-            no_sabe: false,
+            no_sabe: None,
         });
     }
     // What this one cost, so that the next percentage is measured rather than
@@ -868,13 +869,13 @@ pub fn planear(
         return Err(Fallo {
             queja: r.no_se.trim().to_string(),
             bruto,
-            no_sabe: true,
+            no_sabe: Some(r),
         });
     }
     Plano::leer_tolerante(&bruto).map_err(|e| Fallo {
         queja: format!("the plan could not be read: {e}"),
         bruto,
-        no_sabe: false,
+        no_sabe: None,
     })
 }
 
@@ -996,13 +997,23 @@ pub fn de_la_zona(d: &Dentro) -> String {
 /// cosa, no cuando le parece dificil de dibujar.
 pub fn el_no_se() -> String {
     String::from(
-        "\n\nIf, and ONLY if, you do not know what the thing you are asked for IS -- not \
-         that it looks hard to draw, not that it would take many shapes, but that you \
-         cannot tell what it is or what it would look like -- then answer with \
-         {\"no_se\": \"...\"} instead of a scene, saying in one sentence what it is you \
-         do not know. Anything you can picture, you draw: a rough version of it is \
-         worth more than giving up, and a window with fewer parts than the real thing \
-         is still that thing.",
+        "\n\nIf you cannot compose what you are asked for, answer with the OTHER object \
+         instead of a scene: «no_se» says in one sentence what it is you do not know, \
+         «porque» says WHICH of these four it is, and «necesito» says in one sentence \
+         what it would take for you to know.\n\
+         - «no_entiendo_la_palabra»: you cannot tell what the thing IS. A sentence \
+         explaining it, or a picture of it, would be enough.\n\
+         - «demasiado_grande»: you know what it is, but it is too much for one answer. \
+         Say which part you would start with.\n\
+         - «falta_una_pieza_en_helios»: what is asked for needs something a drawn \
+         window cannot do -- play sound, reach the network, read a file, run a \
+         program. Say which piece is missing. No model could do this one.\n\
+         - «no_doy_mas»: you know what it is and what it would take, and you cannot \
+         write it. Only a more capable model would.\n\
+         Use this ONLY when one of the four is really the case -- not because the \
+         drawing looks like work. Anything you can picture, you draw: a rough version \
+         is worth more than giving up, and a window with fewer parts than the real \
+         thing is still that thing.",
     )
 }
 
