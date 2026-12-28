@@ -891,13 +891,14 @@ fn un_boton_no_puede_salir_en_blanco() {
 fn la_calculadora_sin_pantalla() -> String {
     let mut els =
         vec![r#"{"tipo":"texto","x":20,"y":60,"texto":"{destino}","tam":28}"#.to_string()];
-    for i in 0..17 {
-        let (x, y) = (20 + (i % 4) * 70, 100 + (i / 4) * 70);
+    for i in 0..17u8 {
+        let (x, y) = (20 + u32::from(i % 4) * 70, 100 + u32::from(i / 4) * 70);
         els.push(format!(
             r#"{{"tipo":"boton","x":{x},"y":{y},"ancho":60,"alto":60,"texto":"{}",
                "accion":"escribe","destino":"pantalla","valor":"{}"}}"#,
-            i % 10,
-            i % 10
+            // Cada una la suya: dos iguales serian una tecla repetida.
+            char::from(b'0' + i),
+            char::from(b'0' + i)
         ));
     }
     format!(
@@ -1865,4 +1866,45 @@ fn un_signo_en_una_calculadora_se_escribe_y_el_titulo_se_queda() {
 
     let (es, _) = Escena::leer_tolerante(&j("borra")).expect("se lee");
     assert_eq!(es.elementos[2].accion, "suma");
+}
+
+/// La que siguio dibujando teclas que ya estaban, y la de los dos «+».
+#[test]
+fn una_tecla_repetida_sobra_o_es_el_signo_que_falta() {
+    let con = |rotulos: &[&str]| {
+        let teclas: Vec<String> = rotulos
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let (accion, valor) = match *t {
+                    "=" => ("calcula", ""),
+                    "C" => ("borra", ""),
+                    v => ("escribe", v),
+                };
+                let x = 10 + 60 * (i % 4);
+                let y = 80 + 60 * (i / 4);
+                format!(
+                    r##"{{"tipo":"boton","x":{x},"y":{y},"ancho":50,"alto":50,"texto":"{t}","color":"#ffaa00","accion":"{accion}","destino":"n","valor":"{valor}"}}"##
+                )
+            })
+            .collect();
+        let j = format!(
+            r##"{{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":400,"elementos":[
+            {{"tipo":"campo","x":10,"y":10,"ancho":230,"alto":60,"nombre":"n","texto":"0"}},{}]}}"##,
+            teclas.join(",")
+        );
+        let (es, _) = Escena::leer_tolerante(&j).expect("se lee");
+        es.elementos[1..]
+            .iter()
+            .map(|e| format!("{}{}", e.texto, e.valor))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(
+        con(&["1", "+", "-", "/", "*", "=", "C", "+", "1", "=", "×", "C"]),
+        "11 ++ -- // ** = C"
+    );
+    assert_eq!(con(&["1", "+", "-", "+", "=", "/"]), "11 ++ -- ** = //");
+    // Donde no se calcula nada, la segunda sobra y ya esta.
+    assert_eq!(con(&["1", "+", "+"]), "11 ++");
 }

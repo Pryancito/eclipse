@@ -565,9 +565,10 @@ mejor que ninguna—, y lo que salió incompleto no se guarda en la caché.
 más o menos dónde, pero las cuentas de una rejilla no se le dan bien: filas de
 80 de alto cada 70 píxeles, o una columna corrida. Cuando los botones forman
 una rejilla, Helios pone las filas y las columnas rectas, separa las que se
-pisan y deja la pantalla de encima tan ancha como las teclas. Y un botón que
-casi no se distingue del fondo se aclara o se oscurece, en su mismo tono, hasta
-que se ve.
+pisan y deja la pantalla de encima tan ancha como las teclas. Una tecla
+repetida sobra, salvo que sea un signo de una calculadora a la que le falta
+otro: entonces es el que falta. Y un botón que casi no se distingue del fondo
+se aclara o se oscurece, en su mismo tono, hasta que se ve.
 
 **Y el modelo mira su propio dibujo.** Compone a ciegas: escribe números y
 colores sin ver un píxel, y hay cosas que saltan a la vista y no se deducen del

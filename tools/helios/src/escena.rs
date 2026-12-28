@@ -933,6 +933,7 @@ impl Escena {
         }
         dicho.extend(self.nombres_sin_repetir());
         dicho.extend(self.la_tecla_de_sumar());
+        dicho.extend(self.teclas_repetidas());
         // **Hasta que no se caiga nada mas.** Un elemento que se quita puede
         // ser el campo al que apuntaban las teclas o el hueco de un rotulo, y
         // mirarlo una sola vez dejaba una escena que `revisar` rechazaba
@@ -977,6 +978,79 @@ impl Escena {
         // Y lo ultimo, con los elementos ya saneados: el lienzo es del tamaño
         // de lo que hay dentro.
         dicho.extend(self.ajusta_el_lienzo());
+        dicho
+    }
+
+    /// Dos teclas que ponen lo mismo y hacen lo mismo son una de mas.
+    ///
+    /// Gemma4, 28-dic: una calculadora de 16 teclas que seguia con otras nueve
+    /// a la derecha, todas repetidas; y otra con dos «+» y ningun «*». Por eso,
+    /// antes de quitar un signo repetido se mira si falta alguno de los
+    /// cuatro: si falta, es ese.
+    fn teclas_repetidas(&mut self) -> Vec<String> {
+        const SIGNOS: [&str; 4] = ["+", "-", "*", "/"];
+        let signo = |v: &str| match v.trim() {
+            "×" => "*".to_string(),
+            "÷" => "/".to_string(),
+            "−" => "-".to_string(),
+            otro => otro.to_string(),
+        };
+        let que_es = |el: &Elemento| {
+            (el.clase() == Some(Tipo::Boton) && el.accion().is_some()).then(|| {
+                (
+                    signo(&el.texto),
+                    el.accion.clone(),
+                    el.destino.trim().to_string(),
+                    signo(&el.valor),
+                    // Dos «guarda» en dos ficheros no son la misma tecla.
+                    el.de.clone(),
+                )
+            })
+        };
+        let mut dicho = Vec::new();
+        let mut vistas = Vec::new();
+        let mut sobran = Vec::new();
+        for n in 0..self.elementos.len() {
+            let Some(esta) = que_es(&self.elementos[n]) else {
+                continue;
+            };
+            if !vistas.contains(&esta) {
+                vistas.push(esta);
+                continue;
+            }
+            let escribe = |el: &Elemento, s: &str| {
+                el.accion() == Some(Accion::Escribe)
+                    && el.destino.trim() == esta.2
+                    && signo(&el.valor) == s
+            };
+            // Solo en lo que se calcula: en otra ventana un signo es un signo.
+            let calcula = self
+                .elementos
+                .iter()
+                .any(|el| el.accion() == Some(Accion::Calcula) && el.destino.trim() == esta.2);
+            let falta = SIGNOS
+                .into_iter()
+                .find(|s| !self.elementos.iter().any(|el| escribe(el, s)));
+            match falta {
+                Some(s) if calcula && SIGNOS.contains(&esta.0.as_str()) => {
+                    dicho.push(format!(
+                        "element {n} was a second «{}» and nothing wrote «{s}», so it is that",
+                        esta.0
+                    ));
+                    let el = &mut self.elementos[n];
+                    el.texto = s.into();
+                    el.valor = s.into();
+                    vistas.extend(que_es(&self.elementos[n]));
+                }
+                _ => {
+                    dicho.push(format!("element {n} («{}») was there twice", esta.0));
+                    sobran.push(n);
+                }
+            }
+        }
+        for n in sobran.into_iter().rev() {
+            self.elementos.remove(n);
+        }
         dicho
     }
 

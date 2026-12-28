@@ -290,7 +290,7 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          finishes are four kinds, not one.\n\
          - **Line things up.** Keys go in a GRID: every one the same size, the same gap \
          between them, every row starting at the same «x» and complete, and the grid as \
-         wide as the display above it. No key is there twice and none is missing. Leave \
+         wide as the display above it. No key is there twice. Leave \
          the same margin on the four sides.\n\
          - **A scene can be worked, not only looked at.** A «campo» is a DISPLAY: a BOX \
          that shows what the field called «nombre» holds, as large as fits it and against \
