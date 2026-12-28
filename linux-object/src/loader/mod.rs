@@ -982,6 +982,8 @@ impl LinuxElfLoader {
                 false,
                 false,
             )?;
+            // No mapping the kernel places goes just under it (stack clash).
+            vmar.set_stack_gap(stack_bottom);
             let mut sp = stack_top;
             // The vDSO is a Linux ABI object. A FreeBSD binary gets a
             // FreeBSD-shaped stack that never carries `AT_SYSINFO_EHDR`, so
@@ -1176,6 +1178,8 @@ impl LinuxElfLoader {
             false,
             false,
         )?;
+        // See the interpreter path above.
+        vmar.set_stack_gap(stack_bottom);
         let mut sp = stack_top;
         debug!("load stack bottom: {:#x}", stack_bottom);
         let vdso_base = (abi == Abi::Linux)

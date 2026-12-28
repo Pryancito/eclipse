@@ -5,6 +5,9 @@ mod discard;
 mod free_area;
 #[path = "vmar/mapping_query.rs"]
 mod mapping_query;
+#[path = "vmar/stack_gap.rs"]
+mod stack_gap;
+pub use stack_gap::STACK_GUARD_GAP;
 #[path = "vmar/top_down.rs"]
 mod top_down;
 #[path = "vmar_vm_size.rs"]
@@ -320,6 +323,8 @@ struct VmarInner {
     mappings: BTreeMap<VirtAddr, Arc<VmMapping>>,
     /// Where the next bottom-up search may start (`free_area::FreeHint`).
     free_hint: core::cell::Cell<free_area::FreeHint>,
+    /// Kept free under the stack (`stack_gap`), `[start, end)`.
+    stack_gap: Option<(VirtAddr, VirtAddr)>,
     /// Ring buffer of the most recent ranges removed from this VMAR, for the
     /// open "userspace faults on memory mmap successfully installed" bug.
     ///
@@ -2331,6 +2336,7 @@ impl VmAddressRegion {
         // autostart shell. A point-in-time snapshot is sound: the forking
         // parent is blocked inside the fork syscall, and the mapping Arcs
         // keep the objects alive regardless of concurrent VMAR edits.
+        self.copy_stack_gap_from(src);
         let mut src_mappings = Vec::new();
         Self::collect_mappings_for_fork(src, &mut src_mappings);
 

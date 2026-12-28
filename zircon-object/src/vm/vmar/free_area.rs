@@ -138,6 +138,7 @@ impl VmAddressRegion {
             .max(top_child)
             .next_multiple_of(align);
         if cand.checked_add(len).is_some_and(|e| e <= limit)
+            && stack_gap::hit(inner, cand, cand + len).is_none()
             && !inner
                 .children
                 .iter()
@@ -185,6 +186,12 @@ impl VmAddressRegion {
                     Some((a, e)) => Some((ch.addr().max(a), ch.end_addr().max(e))),
                 }) {
                     passed = passed.max(last.saturating_sub(cursor));
+                    cursor = end.next_multiple_of(align);
+                    continue;
+                }
+                // The gap under the stack: never handed out.
+                if let Some((gap, end)) = stack_gap::hit(inner, cursor, cursor + len) {
+                    passed = passed.max(gap.saturating_sub(cursor));
                     cursor = end.next_multiple_of(align);
                     continue;
                 }

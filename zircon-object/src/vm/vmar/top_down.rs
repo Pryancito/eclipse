@@ -94,6 +94,11 @@ pub(super) fn place(
                 continue;
             }
         }
+        // The gap under the stack.
+        if let Some((gap, _)) = super::stack_gap::hit(inner, cand, end) {
+            top = gap;
+            continue;
+        }
         // The lowest-starting child in the way.
         if let Some(start) = inner
             .children
