@@ -17,6 +17,25 @@ use std::path::{Path, PathBuf};
 /// ever on a machine that is used for years.
 pub const MAX_PALABRAS: usize = 512;
 
+/// **Una cosa cada vez, en los tests que tocan `HELIOS_CACHE`.**
+///
+/// Cual es el directorio de la cache es una VARIABLE DE ENTORNO, y el entorno
+/// es uno por proceso por muchos hilos que corra `cargo test`: un test que la
+/// apunta a un sitio suyo y otro que lee la cache a la vez se pisan, y lo que
+/// sale es un fallo que no se repite. Por eso esta aqui y no en cada fichero
+/// de tests: **con un cerrojo por fichero habria tres cerrojos y ninguna
+/// exclusion** entre ellos, que es justo lo que paso con `estimacion` el
+/// 28-dic.
+///
+/// **Un panico dentro no envenena la puerta**: lo que falla es un aserto de un
+/// test, y con la puerta envenenada fallarian todos los demas y el fallo de
+/// verdad quedaria enterrado.
+#[cfg(test)]
+pub(crate) fn de_una_en_una() -> std::sync::MutexGuard<'static, ()> {
+    static PUERTA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    PUERTA.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Where scenes are kept: `$XDG_CACHE_HOME/helios`, else `~/.cache/helios`.
 pub fn directorio() -> PathBuf {
     if let Ok(d) = std::env::var("HELIOS_CACHE") {

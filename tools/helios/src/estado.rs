@@ -13,7 +13,7 @@
 //! shows what its field holds; everything else in the scene is drawn exactly
 //! as before.
 
-use crate::escena::{Accion, Elemento, Escena, Tipo, MAX_CAMPO};
+use crate::escena::{paso_de, Accion, Elemento, Escena, Tipo, MAX_CAMPO};
 
 /// One named field of a scene.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,30 +33,230 @@ pub struct Campo {
     /// calculation after the first would start with the previous result glued
     /// to the front of it.
     pub fresco: bool,
+    /// Whether this field is a clock: a `reloj`, whose value is TIME and not
+    /// something typed.
+    pub reloj: bool,
+    /// Whether that clock is running now.
+    pub marcha: bool,
+    /// The seconds it has counted, running time included.
+    pub segundos: f64,
+}
+
+/// The seconds a clock has counted, written the way a stopwatch writes them.
+///
+/// Tenths, because a stopwatch with no tenths looks stopped between seconds,
+/// and the hour only once there is one: `0:07.4`, `12:03.0`, `1:02:00.0`.
+pub fn reloj_escrito(seg: f64) -> String {
+    let seg = seg.max(0.0);
+    let total = seg as u64;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    let d = ((seg - total as f64) * 10.0) as u64;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}.{d}")
+    } else {
+        format!("{m}:{s:02}.{d}")
+    }
+}
+
+/// One `lista` of a scene: a box that shows what is in a file or a folder.
+///
+/// What it shows is NOT state the way a field is: nobody types into it, it is
+/// what the disk said when it was last read. So it is kept apart from the
+/// fields, and `memoria` does not save it -- what a window remembers is what
+/// somebody put there, and this is the file's to remember.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lista {
+    pub nombre: String,
+    /// The file or folder, as the scene wrote it.
+    pub de: String,
+    /// Its lines, or the names in it. Empty until it is read.
+    pub lineas: Vec<String>,
+    /// Why it could not be read, which the box shows in its place. **A file
+    /// that is not there is not a broken window**: it is a window that says
+    /// what is missing.
+    pub queja: Option<String>,
+    /// Whether it has been read at all. An empty file and an unread one look
+    /// the same otherwise, and only one of the two is worth reading again.
+    pub leida: bool,
 }
 
 /// The fields of one scene.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Estado {
     campos: Vec<Campo>,
+    listas: Vec<Lista>,
+    /// The scene's clock as it read last time [`Estado::avanza`] was called,
+    /// so that what a running `reloj` counts is the time that passed BETWEEN
+    /// two frames. Taking the scene's own clock as the stopwatch's would make
+    /// every clock read the same thing: how long the window has been open.
+    ultimo: Option<f32>,
 }
 
 impl Estado {
     /// The state a scene starts in: one field per named `texto`, holding that
     /// element's own text.
     pub fn nueva(es: &Escena) -> Estado {
+        let relojes: Vec<&str> = es
+            .elementos
+            .iter()
+            .filter(|el| el.clase() == Some(Tipo::Reloj))
+            .map(|el| el.nombre.as_str())
+            .collect();
         Estado {
             campos: es
                 .campos()
                 .into_iter()
-                .map(|(nombre, inicio)| Campo {
-                    nombre,
-                    ahora: inicio.clone(),
-                    inicio,
-                    fresco: true,
+                .map(|(nombre, inicio)| {
+                    let reloj = relojes.contains(&nombre.as_str());
+                    Campo {
+                        // A clock shows the time it has counted, which starts
+                        // at zero: its own «texto» is never what it reads.
+                        ahora: if reloj {
+                            reloj_escrito(0.0)
+                        } else {
+                            inicio.clone()
+                        },
+                        nombre,
+                        inicio,
+                        fresco: true,
+                        reloj,
+                        marcha: false,
+                        segundos: 0.0,
+                    }
                 })
                 .collect(),
+            listas: es
+                .elementos
+                .iter()
+                .filter(|el| el.clase() == Some(Tipo::Lista))
+                .map(|el| Lista {
+                    nombre: el.nombre.clone(),
+                    de: el.de.clone(),
+                    lineas: Vec::new(),
+                    queja: None,
+                    leida: false,
+                })
+                .collect(),
+            ultimo: None,
         }
+    }
+
+    pub fn listas(&self) -> &[Lista] {
+        &self.listas
+    }
+
+    /// What this `lista` shows now: its lines, or why they could not be read.
+    pub fn ensena<'a>(&'a self, nombre: &str) -> Option<(&'a [String], Option<&'a str>)> {
+        self.listas
+            .iter()
+            .find(|l| l.nombre == nombre)
+            .map(|l| (l.lineas.as_slice(), l.queja.as_deref()))
+    }
+
+    /// Las lineas de una lista, puestas a mano: para los tests del pintor, que
+    /// tienen que pintar una lista sin tocar el disco.
+    #[cfg(test)]
+    pub fn pon_lista_de_prueba(&mut self, nombre: &str, lineas: &[String]) {
+        if let Some(l) = self.listas.iter_mut().find(|l| l.nombre == nombre) {
+            l.lineas = lineas.to_vec();
+            l.leida = true;
+        }
+    }
+
+    /// Read every list of this scene from the disk, and say whether what any
+    /// of them shows changed.
+    ///
+    /// **Kept out of [`Estado::nueva`] on purpose**: making a state must not
+    /// touch the disk. It is the window that reads, when it opens and when a
+    /// `relee` key is pressed, so a test, a `--dump` and the painter all work
+    /// on whatever was read and never on a file of their own.
+    pub fn lee_los_archivos(&mut self) -> bool {
+        let mut cambio = false;
+        for i in 0..self.listas.len() {
+            cambio |= self.relee(i);
+        }
+        cambio
+    }
+
+    /// Read one list again, and say whether what it shows changed.
+    fn relee(&mut self, i: usize) -> bool {
+        let Some(l) = self.listas.get(i) else {
+            return false;
+        };
+        let (lineas, queja) = match crate::archivos::lineas(&l.de) {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let l = &mut self.listas[i];
+        let cambio = !l.leida || l.lineas != lineas || l.queja != queja;
+        l.lineas = lineas;
+        l.queja = queja;
+        l.leida = true;
+        cambio
+    }
+
+    /// Put a field back to a value this window held before, and say whether
+    /// this scene still has a field by that name.
+    ///
+    /// The value arrives as text, exactly as it was left, and a clock arrives
+    /// with its seconds and **stopped** -- see `memoria`. Anything longer than
+    /// a field may hold is refused rather than truncated: half of what was
+    /// saved is not what was saved.
+    pub fn restaura(&mut self, nombre: &str, valor: &str, segundos: f64) -> bool {
+        let Some(c) = self.campos.iter_mut().find(|c| c.nombre == nombre) else {
+            return false;
+        };
+        if c.reloj {
+            if !segundos.is_finite() || segundos < 0.0 {
+                return false;
+            }
+            c.segundos = segundos;
+            c.marcha = false;
+            c.ahora = reloj_escrito(segundos);
+            return true;
+        }
+        if valor.chars().count() > MAX_CAMPO {
+            return false;
+        }
+        c.ahora = valor.to_string();
+        // What came back is an answer, not something half typed: the next
+        // digit replaces it, as it does after `calcula`.
+        c.fresco = true;
+        true
+    }
+
+    /// Whether any clock of this scene is running.
+    ///
+    /// The window draws a still scene once; a running stopwatch is a scene
+    /// that changes with nobody touching it, so it has to say so.
+    pub fn andando(&self) -> bool {
+        self.campos.iter().any(|c| c.reloj && c.marcha)
+    }
+
+    /// Move the running clocks on to the scene's time `t`, and say whether
+    /// what any of them SHOWS changed.
+    ///
+    /// `false` is the common answer even while a clock runs -- between two
+    /// frames of a fast machine the tenth is still the same one -- and it is
+    /// what keeps a stopwatch from costing a repaint per frame.
+    pub fn avanza(&mut self, t: f32) -> bool {
+        let dt = match self.ultimo {
+            // A window that was configured again, or a scene that was tuned,
+            // must not hand a clock the whole gap as counted time.
+            Some(antes) if t >= antes => f64::from(t - antes),
+            _ => 0.0,
+        };
+        self.ultimo = Some(t);
+        let mut cambio = false;
+        for c in self.campos.iter_mut().filter(|c| c.reloj && c.marcha) {
+            c.segundos += dt;
+            let s = reloj_escrito(c.segundos);
+            if s != c.ahora {
+                c.ahora = s;
+                cambio = true;
+            }
+        }
+        cambio
     }
 
     pub fn campos(&self) -> &[Campo] {
@@ -111,9 +311,24 @@ impl Estado {
         let Some(a) = el.accion() else {
             return false;
         };
+        // A «relee» aims at a list, not at a field: it is the one action
+        // whose answer comes from the disk and not from the state.
+        if a == Accion::Relee {
+            let Some(i) = self.listas.iter().position(|l| l.nombre == el.destino) else {
+                return false;
+            };
+            return self.relee(i);
+        }
         let Some(c) = self.campos.iter_mut().find(|c| c.nombre == el.destino) else {
             return false;
         };
+        // A clock is counted, not typed into: writing a character into one, or
+        // adding to it, would put something on screen that the next frame
+        // overwrites with the time -- a key that looks broken rather than one
+        // that plainly does nothing.
+        if c.reloj && !matches!(a, Accion::Cuenta | Accion::Borra) {
+            return false;
+        }
         match a {
             Accion::Escribe => {
                 // A fresh field is showing an answer, not a sum in progress:
@@ -136,9 +351,17 @@ impl Estado {
             }
             Accion::Borra => {
                 let antes = c.ahora.clone();
-                c.ahora = c.inicio.clone();
+                if c.reloj {
+                    // Zero AND stopped: a stopwatch put back to zero while it
+                    // is still running is one that cannot be read.
+                    c.segundos = 0.0;
+                    c.marcha = false;
+                    c.ahora = reloj_escrito(0.0);
+                } else {
+                    c.ahora = c.inicio.clone();
+                }
                 c.fresco = true;
-                antes != c.ahora
+                antes != c.ahora || c.reloj
             }
             Accion::Retrocede => {
                 if c.ahora.is_empty() {
@@ -153,6 +376,63 @@ impl Estado {
                 }
                 true
             }
+            Accion::Suma => {
+                // A tally is read as a number, not as a sum: a field holding
+                // «12+» is half-written arithmetic and `calcula` is what
+                // finishes it. A field that is not a number at all is left
+                // alone, for the same reason `calcula` leaves one alone --
+                // blanking what somebody typed is worse than doing nothing.
+                let (Some(paso), Some(n)) = (paso_de(&el.valor), paso_de(&c.ahora)) else {
+                    return false;
+                };
+                let r = lunarbar::calc::format(n + paso, false);
+                if r.chars().count() > MAX_CAMPO {
+                    return false;
+                }
+                let cambio = r != c.ahora;
+                c.ahora = r;
+                c.fresco = true;
+                cambio
+            }
+            Accion::Alterna => {
+                // Off is what the scene started it as, so a list that opens
+                // with one task already ticked can be unticked back to it;
+                // when the scene started it ON, off is empty, or the two
+                // states would be the same one and pressing would do nothing.
+                let apagado = if c.inicio == el.valor {
+                    String::new()
+                } else {
+                    c.inicio.clone()
+                };
+                c.ahora = if c.ahora == el.valor {
+                    apagado
+                } else {
+                    if el.valor.chars().count() > MAX_CAMPO {
+                        return false;
+                    }
+                    el.valor.clone()
+                };
+                c.fresco = true;
+                true
+            }
+            Accion::Cuenta => {
+                // Only a clock can be started. A key aimed at an ordinary
+                // field does nothing rather than inventing a second meaning
+                // for it: the only behaviour there is, is the one declared.
+                if !c.reloj {
+                    return false;
+                }
+                c.marcha = !c.marcha;
+                true
+            }
+            // Ya atendido arriba, antes de buscar el campo: su destino es una
+            // lista.
+            Accion::Relee => false,
+            // **Escribir en el disco no es cosa del estado**, que es puro y se
+            // prueba sin tocar nada: es la ventana la que escribe, porque es
+            // la que puede pedir permiso para pisar un fichero y esperar la
+            // respuesta sin dejar de dibujar. Aqui no cambia nada.
+            Accion::Guarda => false,
             Accion::Calcula => {
                 // The one sum a scene can ask for, worked out by lunarrun's
                 // own evaluator. A field that is not an expression is left
@@ -201,7 +481,7 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
             let y1 = ys.fold(f32::NEG_INFINITY, f32::max);
             (x0, y0, x1 - x0, y1 - y0)
         }
-        Tipo::Campo => (el.x, el.y, el.ancho, el.alto),
+        Tipo::Campo | Tipo::Reloj | Tipo::Lista => (el.x, el.y, el.ancho, el.alto),
         Tipo::Texto => {
             // «y» is the baseline, as in SVG, so the letters stand above it;
             // a quarter of the cap height below is where the tails go.

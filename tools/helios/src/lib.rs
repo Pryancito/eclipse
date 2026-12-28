@@ -44,6 +44,8 @@
 /// `compositor` feature, which only `heliosc` is built with.
 #[cfg(feature = "compositor")]
 pub mod anidado;
+/// Los archivos que una ventana puede mirar: una sola carpeta.
+pub mod archivos;
 pub mod atlas;
 pub mod cache;
 /// Reading ollama's answer while it is still arriving, which is what a
@@ -69,6 +71,8 @@ pub mod imagen;
 #[cfg(feature = "compositor")]
 pub mod importa;
 pub mod medidas;
+/// Lo que una ventana se acuerda de una vez para la siguiente.
+pub mod memoria;
 pub mod ollama;
 #[cfg(feature = "sesion")]
 pub mod pantalla;
@@ -78,6 +82,7 @@ pub mod pintor;
 pub mod pintor_gpu;
 /// El reparto de una escena compleja en zonas, para componerla por partes.
 pub mod plano;
+pub mod programa;
 pub mod protocolo;
 pub mod relleno;
 pub mod revision;

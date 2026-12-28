@@ -623,6 +623,139 @@ plano**, que es donde más barato sale, antes de gastar una generación por zona
 Una zona, en cambio, no tiene esa puerta: lo que se reparte ya lo decidió el
 plano, y una parte que se raja dejaría un hueco sin decir por qué.
 
+### Una ventana que cuenta, que marca y que se acuerda
+
+Lo primero de lo que pidió Moebius el 28-dic, y lo que abre casi todo lo demás:
+**memoria y tiempo**. Una escena ya podía escribir, borrar, retroceder y sumar
+una cuenta, que es lo que hace falta para una calculadora y para nada más.
+
+- **`suma`** lee el campo como *número* y le añade el de `valor`, que puede ser
+  negativo. Con sólo `escribe`, un «+1» sobre una cuenta de 9 dejaba «91»:
+  añadir no es contar. Un campo que no es un número se queda como está, por lo
+  mismo que `calcula` deja en paz lo que no es una suma —borrar lo que alguien
+  escribió es peor que no hacer nada.
+- **`alterna`** pone y quita `valor` en el campo, que es lo que hace una
+  casilla: una línea por tarea y una tecla al lado. Apagado es lo que la escena
+  le dio, y si la escena abrió esa línea **ya marcada**, apagado es vacío; si
+  no, los dos estados serían el mismo y la tecla de al lado estaría muerta.
+- **`reloj`** es un cronómetro: una caja como un `campo`, salvo que lo que
+  enseña es *tiempo*, escrito por Helios, así que no lleva `texto` y empieza en
+  cero. Una tecla `cuenta` lo arranca y lo para, y una `borra` lo devuelve a
+  cero **y lo para**: un cronómetro puesto a cero mientras corre no se puede
+  leer. En un reloj no se escribe: un carácter metido ahí lo borraría el cuadro
+  siguiente al escribir la hora, y una tecla que parece rota es peor que una que
+  claramente no hace nada.
+
+Es una forma nueva y no un `campo` con una bandera por la razón de siempre: el
+esquema es la gramática, y con una forma propia **`nombre` es obligatorio**, así
+que no puede salir un reloj que nada pueda arrancar.
+
+El cronómetro es también la primera escena que cambia **sin que nadie pulse**.
+Una escena quieta se pinta una vez y luego sólo cuando la ventana cambia, y una
+animada va tan rápido como puede ir, que es como lo quiere Moebius. Un reloj
+andando es el tercer caso: veinte cuadros por segundo, y de ésos sólo se repinta
+aquel en el que la décima cambió de verdad. Y los segundos los cuenta **un reloj
+propio de la ventana**, no el de las medidas, que únicamente avanza cuando se
+pinta un cuadro: una ventana que repinta porque pasó el tiempo, y cuyo tiempo
+pasa porque repintó, es una ventana cuyo cronómetro no arranca nunca.
+
+**Y lo que los campos guardan sigue ahí al reabrir la ventana**
+(`src/memoria.rs`). Una cuenta que volvía a cero cada vez, o una lista cuyas
+marcas se perdían de un día para otro, no es algo que nadie siga usando. Se
+guarda junto a la caché y **con la misma clave: la cadena entera de pasos**, así
+que una ventana afinada se acuerda de lo suyo y no de lo de antes del cambio. Al
+volver, los campos se emparejan **por su nombre, uno a uno**: los que la escena
+sigue teniendo vuelven, los que ya no están se quedan fuera sin ruido, y los
+nuevos empiezan donde la escena diga. Un `reloj` vuelve con sus segundos y
+**parado**, porque con la ventana cerrada no se contó ni uno y un cronómetro que
+hubiera seguido andando estaría mintiendo a propósito. Se escribe en cada
+pulsación que cambia algo —unos cientos de bytes— y al cerrar la ventana, que es
+cuando se guardan los segundos del reloj; lo que no se hace es escribir por
+cuadro. `HELIOS_MEMORIA=0` lo apaga, y entonces cada ventana abre como la escena
+la describa, que es lo que Helios hacía hasta hoy.
+
+### Guardar una ventana como programa del menú (`Super`+`S`)
+
+Lo segundo de la lista. Una escena que salió bien se volvía a abrir escribiendo
+la misma palabra, lo cual es rápido —está en la caché— pero no está en el menú
+con los demás programas ni se puede lanzar desde la barra. `Super`+`S` sobre la
+ventana escribe un `.desktop` en la carpeta de aplicaciones del usuario
+(`$XDG_DATA_HOME/applications`, `HELIOS_PROGRAMAS` la cambia) y **con eso ya
+está**: el menú de labwc y el lanzador de lunarbar leen la especificación de
+freedesktop.org, así que una fila nueva sale sola.
+
+Lo que se guarda es `helios --palabra 'la cadena entera de pasos'`, o sea
+exactamente lo que abre esa ventana, y esa escena está en la caché bajo esa
+misma cadena: **abrirlo desde el menú no vuelve a usar el modelo**, es leer un
+fichero y pintar. La cadena va entre **comillas simples** porque el `Exec` de un
+`.desktop` acaba en `/bin/sh -c` y el separador de los pasos es un `|`, que sin
+comillas es una tubería.
+
+El nombre de la fila es **el título que la escena ya lleva en su barra**, que es
+con lo que una persona nombra una ventana; preguntarlo sería otro cajetín. Ese
+título lo escribe el modelo, así que se sanea a una línea y a 120 caracteres: un
+salto de línea ahí partiría el fichero en dos y la segunda mitad sería una clave
+inventada. El nombre del fichero es la huella de la cadena, como en la caché y
+por lo mismo: una palabra es lo que la persona escribió, y eso puede ser una
+ruta que se sale de la carpeta.
+
+Guardar dos veces la misma ventana es la misma fila, no una segunda: el binario
+puede haber cambiado de sitio y el `Exec` de antes ya no abriría nada. Y como la
+ventana no tiene dónde escribir un mensaje —es la escena y nada más—, lo que
+pasó se dice **por el buzón de avisos** (`lunarbar::hunter_notify`, un fichero
+por aviso que lee la barra): un atajo que no contesta nada es un atajo del que
+nadie sabe si funcionó.
+
+### Archivos: una ventana que enseña lo que hay en el disco
+
+Lo tercero de la lista. Una ventana que muestra la lista de la compra que está
+en un fichero, o los nombres de una carpeta, necesita leer el disco, y **la ruta
+la escribe el modelo**.
+
+**Lo decidió Moebius el 28-dic: «puede tocar lo que quiera del sistema
+operativo».** Antes se le había propuesto una sola carpeta y ese límite ya no
+está: una ruta absoluta vale tal cual, y una relativa cuelga de la carpeta de
+Helios (`$HOME/Helios`, `HELIOS_ARCHIVOS` la cambia), que es donde está lo suyo.
+Lo que sigue en pie es que **sobrescribir o borrar pregunta primero**, que no le
+quita alcance a nada.
+
+La forma nueva es **`lista`**: una caja que lleva `nombre` y `de`, y enseña una
+línea por línea —los nombres de una carpeta, ordenados y con barra en lo que es
+carpeta, o las líneas de un fichero. **El modelo no ve lo que hay dentro**: dice
+dónde mirar y lee Helios. Una tecla con acción **`relee`** la vuelve a leer, que
+es lo que hace falta para un fichero que cambia; mirar el disco con un
+temporizador sería una ventana sondeando para siempre.
+
+Lo que hay aquí no es un cerco, entonces, sino lo que hace falta para que leer
+un fichero no cueste la ventana: 200 líneas, 200 caracteres por línea y 256 KiB
+como máximo, un `\t` que se vuelve espacio y los demás controles fuera, y lo que
+no es UTF-8 con su rombo —un binario es, si no, **una sola línea larguísima de
+bytes cualesquiera**. Lo que no cabe en la caja no se pinta: media línea cortada
+por el borde de abajo se lee como un fallo de dibujo. Y **un fichero que no está
+no es una ventana rota**: la caja enseña por qué, que es algo que se arregla
+creando el fichero.
+
+**Y una tecla puede guardar.** Un `boton` con acción `guarda` escribe lo que el
+campo `destino` tiene en el fichero `de`: un bloc de notas es un `campo` donde
+escribir y un botón que lo guarda, y una lista de la compra es eso más una
+`lista` enseñando el mismo fichero. Se escribe al lado y se renombra, como todo
+lo que Helios escribe: un fichero tuyo cortado por la mitad es peor que uno que
+no se escribió.
+
+**Crear un fichero nuevo va derecho; pisar uno que ya está pregunta primero**, y
+la pregunta sale **por el buzón de avisos, con sus dos botones**, mientras la
+ventana sigue dibujando: una espera ahí la dejaría congelada justo cuando está
+pidiendo permiso. La respuesta se recoge en el bucle, como el proceso de afinar.
+**El silencio no es un sí**: pasado el plazo, el fichero se queda como estaba y
+se dice. Y si no hay buzón donde preguntar, no se escribe —pisar un fichero sin
+avisar sería justo lo contrario de lo que se prometió. Escribir en el disco
+tampoco es cosa del estado, que es puro y se prueba sin tocar nada: escribe la
+ventana, que es quien puede preguntar.
+
+Leer el disco **no es cosa de `Estado::nueva`**: hacer un estado no toca
+ficheros. Lee la ventana, al abrirse y cuando se pulsa un `relee`, así que un
+test, un `--dump` y el pintor trabajan siempre sobre lo que ya se leyó.
+
 **`heliosc`: Helios como compositor, dentro de labwc.** La otra mitad de
 cliente/servidor. `heliosc` abre una ventana normal y, a la vez, **sirve un
 socket de Wayland propio**: lo que se lance contra ese socket se pinta dentro

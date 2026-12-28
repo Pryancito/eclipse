@@ -1558,6 +1558,29 @@ strings! {
         es: "le haria falta",
         en: "it would need",
     },
+    // Guardar la ventana como programa del menu (Super+S). El aviso lo escribe
+    // Helios en el buzon de avisos, asi que lo lee la barra.
+    helios_saved => {
+        es: "guardado en el menu",
+        en: "saved to the menu",
+    },
+    helios_saved_body => {
+        es: "se abre desde el menu sin volver a componerlo",
+        en: "it opens from the menu without composing it again",
+    },
+    helios_saved_failed => {
+        es: "no se pudo guardar en el menu",
+        en: "it could not be saved to the menu",
+    },
+    // Pisar un fichero que ya esta: la pregunta y sus dos botones, y como queda.
+    helios_overwrite => {
+        es: "¿sobrescribo este fichero?",
+        en: "shall I overwrite this file?",
+    },
+    helios_overwrite_yes => { es: "sobrescribir", en: "overwrite" },
+    helios_overwrite_no => { es: "dejarlo", en: "leave it" },
+    helios_file_saved => { es: "guardado", en: "saved" },
+    helios_file_failed => { es: "no se pudo guardar", en: "it could not be saved" },
     helios_tune_hint => {
         es: "INTRO la rehace, ESC la deja como esta",
         en: "ENTER redoes it, ESC leaves it as it is",

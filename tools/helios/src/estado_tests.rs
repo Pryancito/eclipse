@@ -337,3 +337,258 @@ fn el_teclado_numerico_escribe_lo_que_lleva_impreso() {
     assert_eq!(tecla(16), Some('q'));
     assert_eq!(tecla(lunarbar::keys::KEY_ESC_WL), None);
 }
+
+/// A tally: one field at `0` and the two keys that move it.
+fn contador(empieza: &str) -> Escena {
+    Escena {
+        titulo: "c".into(),
+        ancho: 200,
+        alto: 200,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![
+            campo("cuenta", empieza),
+            tecla_rect(0.0, 60.0, Accion::Suma, "1", "cuenta"),
+            tecla_rect(50.0, 60.0, Accion::Suma, "-1", "cuenta"),
+            tecla_rect(100.0, 60.0, Accion::Borra, "", "cuenta"),
+        ],
+    }
+}
+
+#[test]
+fn un_contador_cuenta_en_vez_de_escribir() {
+    let es = contador("9");
+    let mut est = Estado::nueva(&es);
+    // The whole point: «+1» on nine is ten, not «91», which is what `escribe`
+    // would have made of it.
+    assert!(pulsa(&es, &mut est, Accion::Suma, "1"));
+    assert_eq!(est.valor("cuenta"), Some("10"));
+    for _ in 0..3 {
+        pulsa(&es, &mut est, Accion::Suma, "-1");
+    }
+    assert_eq!(est.valor("cuenta"), Some("7"));
+    // And it goes back to what the scene gave it.
+    assert!(pulsa(&es, &mut est, Accion::Borra, ""));
+    assert_eq!(est.valor("cuenta"), Some("9"));
+}
+
+#[test]
+fn un_contador_sobre_algo_que_no_es_un_numero_no_toca_nada() {
+    let es = contador("hola");
+    let mut est = Estado::nueva(&es);
+    // Doing nothing is the honest answer: blanking what is written there, or
+    // calling it zero, would both throw away what somebody put in.
+    assert!(!pulsa(&es, &mut est, Accion::Suma, "1"));
+    assert_eq!(est.valor("cuenta"), Some("hola"));
+}
+
+#[test]
+fn una_casilla_se_marca_y_se_desmarca() {
+    let es = Escena {
+        titulo: "l".into(),
+        ancho: 200,
+        alto: 200,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![
+            campo("tarea1", ""),
+            campo("tarea2", "X"),
+            tecla_rect(0.0, 60.0, Accion::Alterna, "X", "tarea1"),
+            tecla_rect(50.0, 60.0, Accion::Alterna, "X", "tarea2"),
+        ],
+    };
+    let mut est = Estado::nueva(&es);
+    let marca = |est: &mut Estado, destino: &str| {
+        let el = es
+            .elementos
+            .iter()
+            .find(|el| el.accion() == Some(Accion::Alterna) && el.destino == destino)
+            .expect("that line has a box");
+        est.pulsa(el)
+    };
+    assert!(marca(&mut est, "tarea1"));
+    assert_eq!(est.valor("tarea1"), Some("X"));
+    assert!(marca(&mut est, "tarea1"));
+    assert_eq!(est.valor("tarea1"), Some(""));
+    // A line the scene opened already ticked unticks to EMPTY, not back to
+    // the tick: otherwise its two states would be the same one and the key
+    // beside it would be dead.
+    assert!(marca(&mut est, "tarea2"));
+    assert_eq!(est.valor("tarea2"), Some(""));
+    assert!(marca(&mut est, "tarea2"));
+    assert_eq!(est.valor("tarea2"), Some("X"));
+}
+
+/// Un cronometro: el reloj y las dos teclas que lo llevan.
+fn crono() -> Escena {
+    let reloj = Elemento {
+        tipo: Tipo::Reloj.nombre().into(),
+        x: 10.0,
+        y: 10.0,
+        ancho: 120.0,
+        alto: 40.0,
+        tam: 24.0,
+        nombre: "crono".into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    Escena {
+        titulo: "t".into(),
+        ancho: 200,
+        alto: 200,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![
+            reloj,
+            tecla_rect(0.0, 60.0, Accion::Cuenta, "", "crono"),
+            tecla_rect(50.0, 60.0, Accion::Borra, "", "crono"),
+            tecla_rect(100.0, 60.0, Accion::Escribe, "9", "crono"),
+        ],
+    }
+}
+
+#[test]
+fn un_cronometro_anda_se_para_y_vuelve_a_cero() {
+    let es = crono();
+    let mut est = Estado::nueva(&es);
+    assert_eq!(est.valor("crono"), Some("0:00.0"));
+    // Parado no cuenta nada, por mucho que pase el tiempo.
+    est.avanza(0.0);
+    est.avanza(5.0);
+    assert!(!est.andando());
+    assert_eq!(est.valor("crono"), Some("0:00.0"));
+
+    assert!(pulsa(&es, &mut est, Accion::Cuenta, ""));
+    assert!(est.andando());
+    // Solo cuenta lo que paso DESDE que se puso en marcha: el reloj de la
+    // escena llevaba ya cinco segundos corriendo y esos no son suyos.
+    est.avanza(6.5);
+    assert_eq!(est.valor("crono"), Some("0:01.5"));
+    est.avanza(70.0);
+    assert_eq!(est.valor("crono"), Some("1:05.0"));
+
+    // Parado se queda donde estaba.
+    assert!(pulsa(&es, &mut est, Accion::Cuenta, ""));
+    assert!(!est.andando());
+    est.avanza(200.0);
+    assert_eq!(est.valor("crono"), Some("1:05.0"));
+
+    // Y a cero, parado.
+    assert!(pulsa(&es, &mut est, Accion::Borra, ""));
+    assert_eq!(est.valor("crono"), Some("0:00.0"));
+    assert!(!est.andando());
+}
+
+#[test]
+fn en_un_reloj_no_se_escribe() {
+    let es = crono();
+    let mut est = Estado::nueva(&es);
+    // Un «9» metido ahi lo borraria el cuadro siguiente al escribir la hora:
+    // una tecla que parece rota es peor que una que claramente no hace nada.
+    assert!(!pulsa(&es, &mut est, Accion::Escribe, "9"));
+    assert_eq!(est.valor("crono"), Some("0:00.0"));
+}
+
+#[test]
+fn un_cuadro_que_no_cambia_la_decima_no_pide_repintar() {
+    let es = crono();
+    let mut est = Estado::nueva(&es);
+    pulsa(&es, &mut est, Accion::Cuenta, "");
+    est.avanza(0.0);
+    assert!(est.avanza(0.1), "la decima cambio");
+    // Lo que sostiene un cronometro a veinte cuadros por segundo: entre dos
+    // cuadros seguidos la decima suele ser la misma, y repintar entonces es
+    // repintar por cuadro.
+    assert!(!est.avanza(0.14));
+    assert!(!est.avanza(0.19));
+    assert!(est.avanza(0.21));
+}
+
+#[test]
+fn una_cuenta_que_solo_puede_ir_hacia_delante() {
+    let es = crono();
+    let mut est = Estado::nueva(&es);
+    pulsa(&es, &mut est, Accion::Cuenta, "");
+    est.avanza(10.0);
+    est.avanza(14.0);
+    assert_eq!(est.valor("crono"), Some("0:04.0"));
+    // Un reloj que va para atras es una ventana que se volvio a configurar o
+    // una escena que se afino: el hueco no es tiempo contado, y restarlo
+    // dejaria el cronometro marcando menos de lo que lleva.
+    est.avanza(2.0);
+    assert_eq!(est.valor("crono"), Some("0:04.0"));
+    est.avanza(3.0);
+    assert_eq!(est.valor("crono"), Some("0:05.0"));
+}
+
+/// Una escena con una lista: la caja y la tecla que la relee.
+fn con_lista(de: &str) -> Escena {
+    let lista = Elemento {
+        tipo: Tipo::Lista.nombre().into(),
+        x: 10.0,
+        y: 10.0,
+        ancho: 200.0,
+        alto: 120.0,
+        tam: 14.0,
+        nombre: "compra".into(),
+        de: de.into(),
+        alfa: 1.0,
+        ..Default::default()
+    };
+    Escena {
+        titulo: "l".into(),
+        ancho: 240,
+        alto: 200,
+        fondo: "#000000".into(),
+        frente: "#ffffff".into(),
+        elementos: vec![lista, tecla_rect(10.0, 150.0, Accion::Relee, "", "compra")],
+    }
+}
+
+#[test]
+fn una_lista_enseña_el_fichero_y_la_tecla_lo_vuelve_a_leer() {
+    let guard = crate::cache::de_una_en_una();
+    let dir = std::env::temp_dir().join(format!("helios-est-lista-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // SAFETY: the lock above is what makes this the only thread touching the
+    // environment, and it is held until the end of this test.
+    unsafe { std::env::set_var("HELIOS_ARCHIVOS", &dir) };
+    std::fs::write(dir.join("compra.txt"), "pan\nleche\n").unwrap();
+
+    let es = con_lista("compra.txt");
+    let mut est = Estado::nueva(&es);
+    // **Hacer un estado no toca el disco**: hasta que no se lee, la caja no
+    // enseña nada, y eso es lo que deja probar una escena sin ficheros.
+    assert_eq!(est.ensena("compra").map(|(l, _)| l.len()), Some(0));
+    assert!(est.lee_los_archivos());
+    assert_eq!(
+        est.ensena("compra").map(|(l, _)| l.to_vec()),
+        Some(vec!["pan".to_string(), "leche".to_string()])
+    );
+
+    // Un fichero cambia sin que nadie toque la ventana, y la tecla es la que
+    // dice cuando mirar otra vez.
+    std::fs::write(dir.join("compra.txt"), "pan\nleche\nhuevos\n").unwrap();
+    assert_eq!(est.ensena("compra").map(|(l, _)| l.len()), Some(2));
+    assert!(pulsa(&es, &mut est, Accion::Relee, ""));
+    assert_eq!(est.ensena("compra").map(|(l, _)| l.len()), Some(3));
+    // Y releer lo mismo no cuesta un repintado.
+    assert!(!pulsa(&es, &mut est, Accion::Relee, ""));
+
+    // Lo que no se puede leer se enseña como queja, no como una caja vacia.
+    let es = con_lista("no-esta.txt");
+    let mut est = Estado::nueva(&es);
+    est.lee_los_archivos();
+    let (lineas, queja) = est.ensena("compra").unwrap();
+    assert!(lineas.is_empty());
+    assert!(
+        queja.is_some_and(|q| q.contains("no-esta.txt")),
+        "{queja:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    // SAFETY: as above; the lock is still held.
+    unsafe { std::env::remove_var("HELIOS_ARCHIVOS") };
+    drop(guard);
+}

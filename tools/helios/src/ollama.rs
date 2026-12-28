@@ -281,6 +281,22 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          its «texto», plus one «calcula» labelled «=». The display has to be a «campo» \
          and every key a «boton»: a «texto» is only writing, and a «rect» with an \
          «accion» is a key with nothing written on it.\n\
+         - **A scene can also REMEMBER and COUNT.** A tally is one «campo» starting at \
+         «0» with two keys on it: a «suma» with «1» in «valor» and another with «-1». A \
+         list that can be worked is one «campo» per line, each starting empty, with an \
+         «alterna» key beside it whose «valor» is the mark it puts there.\n\
+         - **A «reloj» is a stopwatch**: a box like a «campo», except that what it shows is \
+         TIME, written by Helios, so it has no «texto» and starts at zero. A «cuenta» key \
+         starts it and stops it, and a «borra» key puts it back to zero. Nothing else can \
+         be done to a clock: it is counted, not written into.\n\
+         - **A «lista» shows what is in a FILE or a FOLDER**: the box is the size you \
+         draw, «de» is what it shows -- a path, which may be a bare name like «notas.txt», \
+         and then it is Helios' own folder -- and it is read by Helios, line by line, when \
+         the window opens. You do not see what is inside and you do not need to: say where \
+         to look. A «relee» key reads it again, for a file that changes.\n\
+         - **And a key can SAVE**: a «guarda» writes what the field «destino» holds into \
+         the file «de». So a notepad is one «campo» to type in and one «boton» that saves \
+         it, and a shopping list is that plus a «lista» showing the same file.\n\
          - A field's name is also a hole: «{pantalla}» anywhere in a text is what the \
          field called «pantalla» holds right now. Leave «nombre», «accion», «destino» and \
          «valor» out of a scene that is only to be looked at.\n\
