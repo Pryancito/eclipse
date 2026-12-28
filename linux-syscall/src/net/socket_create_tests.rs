@@ -91,6 +91,11 @@ fn socketpair_of_a_family_without_one_is_eopnotsupp() {
                 s.sys_socketpair(AF_INET, NOT_A_TYPE, 0, at()),
                 Err(LxError::EINVAL)
             );
+            // What `inet_create` refuses comes first (LTP socketpair01).
+            assert_eq!(
+                s.sys_socketpair(AF_INET, SOCK_DGRAM, 6, at()),
+                Err(LxError::EPROTONOSUPPORT)
+            );
             assert_eq!(s.sys_socketpair(AF_UNIX, SOCK_RAW, 0, at()), Ok(0));
         })
     });
