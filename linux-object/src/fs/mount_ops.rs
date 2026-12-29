@@ -1079,7 +1079,14 @@ fn mount_pseudo_in(
 /// otherwise. bubblewrap, run by an ordinary user, builds its whole root in
 /// one.
 fn tmpfs_for(owner: (u32, u32), data: &str) -> Arc<dyn FileSystem> {
-    let fs: Arc<dyn FileSystem> = rcore_fs_ramfs::RamFS::new();
+    let size = data
+        .split(',')
+        .find_map(|o| o.strip_prefix("size="))
+        .and_then(tmpfs_size);
+    let fs: Arc<dyn FileSystem> = match size {
+        Some(bytes) => rcore_fs_ramfs::RamFS::new_limited(bytes),
+        None => rcore_fs_ramfs::RamFS::new(),
+    };
     let mode = data
         .split(',')
         .find_map(|o| o.strip_prefix("mode="))
@@ -1093,6 +1100,29 @@ fn tmpfs_for(owner: (u32, u32), data: &str) -> Arc<dyn FileSystem> {
         let _ = root.set_metadata(&meta);
     }
     fs
+}
+
+/// The bytes a tmpfs `size=` asks for, as `shmem_parse_one` reads it: a
+/// number with an optional `k`, `m`, `g`, `t`, `p` or `e`, or a percentage
+/// of RAM. `None` for no limit: `size=0`, or a value that is not one.
+fn tmpfs_size(value: &str) -> Option<usize> {
+    if let Some(pct) = value.strip_suffix('%') {
+        let pct: usize = pct.parse().ok()?;
+        let ram = rcore_fs_ramfs::bytes_cap().saturating_mul(2);
+        return Some(ram / 100 * pct).filter(|&b| b > 0);
+    }
+    let (digits, shift) = match value.as_bytes().last()? {
+        b'k' | b'K' => (&value[..value.len() - 1], 10),
+        b'm' | b'M' => (&value[..value.len() - 1], 20),
+        b'g' | b'G' => (&value[..value.len() - 1], 30),
+        b't' | b'T' => (&value[..value.len() - 1], 40),
+        b'p' | b'P' => (&value[..value.len() - 1], 50),
+        b'e' | b'E' => (&value[..value.len() - 1], 60),
+        _ => (value, 0),
+    };
+    let n: usize = digits.parse().ok()?;
+    n.checked_shl(shift)
+        .filter(|&b| b >> shift == n && b > 0)
 }
 
 /// What `MS_REC` adds to a bind of `source` at `target`: every mount under
@@ -1616,3 +1646,30 @@ mod move_tests {
 
 #[cfg(test)]
 mod mount_tree_tests;
+
+#[cfg(test)]
+mod tmpfs_size_tests {
+    use super::*;
+
+    /// `size=` as Linux reads it: suffixes are powers of 1024, `0` is no
+    /// limit, and a word that is not a size is none.
+    #[test]
+    fn a_tmpfs_size_is_read_with_its_suffix() {
+        assert_eq!(tmpfs_size("512m"), Some(512 << 20));
+        assert_eq!(tmpfs_size("4096"), Some(4096));
+        assert_eq!(tmpfs_size("2G"), Some(2 << 30));
+        assert_eq!(tmpfs_size("16k"), Some(16 << 10));
+        assert_eq!(tmpfs_size("0"), None);
+        assert_eq!(tmpfs_size("lots"), None);
+        assert_eq!(tmpfs_size("99999999999e"), None, "an overflow is no size");
+    }
+
+    /// A tmpfs made with `size=` reports that size to `statfs`.
+    #[test]
+    fn a_tmpfs_with_a_size_reports_it() {
+        let fs = tmpfs_for((0, 0), "mode=755,size=64k");
+        let info = fs.info();
+        assert_eq!(info.blocks * info.bsize, 64 << 10);
+        assert_eq!(fs.root_inode().metadata().unwrap().mode, 0o755);
+    }
+}

@@ -173,10 +173,56 @@ fn release_block() {
     RAMFS_LIVE_BYTES.fetch_sub(BLOCK, Ordering::Release);
 }
 
+/// The ceiling of ONE mount, `mount -t tmpfs -o size=...`, on top of the
+/// pool every ramfs shares: Linux's `sbinfo->max_blocks`. A block is
+/// charged here before the pool and given back to both.
+pub struct Limit {
+    cap: usize,
+    used: AtomicUsize,
+}
+
+impl Limit {
+    fn charge(&self) -> Result<()> {
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let new = cur.checked_add(BLOCK).ok_or(FsError::NoDeviceSpace)?;
+            if new > self.cap {
+                return Err(FsError::NoDeviceSpace);
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self) {
+        self.used.fetch_sub(BLOCK, Ordering::Release);
+    }
+}
+
+/// A block charged to `limit` (if any) and then to the pool, or to neither.
+fn charge_block_to(limit: &Option<Arc<Limit>>) -> Result<()> {
+    if let Some(l) = limit {
+        l.charge()?;
+    }
+    charge_block().map_err(|e| {
+        if let Some(l) = limit {
+            l.release();
+        }
+        e
+    })
+}
+
 /// One file-data page: frame-backed when [`set_page_backend`] is installed,
 /// otherwise a heap `Box` (tests / hosted).
 struct RamBlock {
     kind: RamBlockKind,
+    /// The mount's ceiling it was charged to.
+    limit: Option<Arc<Limit>>,
 }
 
 enum RamBlockKind {
@@ -189,8 +235,14 @@ unsafe impl Send for RamBlock {}
 unsafe impl Sync for RamBlock {}
 
 impl RamBlock {
-    fn alloc_zeroed() -> Result<Self> {
-        charge_block()?;
+    fn alloc_zeroed(limit: &Option<Arc<Limit>>) -> Result<Self> {
+        charge_block_to(limit)?;
+        let release_block = || {
+            release_block();
+            if let Some(l) = limit {
+                l.release();
+            }
+        };
         let backend = PAGE_BACKEND.lock();
         if let Some(ref b) = *backend {
             match (b.alloc)() {
@@ -201,6 +253,7 @@ impl RamBlock {
                     }
                     Ok(RamBlock {
                         kind: RamBlockKind::Page(ptr),
+                        limit: limit.clone(),
                     })
                 }
                 None => {
@@ -217,13 +270,14 @@ impl RamBlock {
             v.resize(BLOCK, 0);
             Ok(RamBlock {
                 kind: RamBlockKind::Heap(v.into_boxed_slice()),
+                limit: limit.clone(),
             })
         }
     }
 
-    fn alloc_from(src: &[u8]) -> Result<Self> {
+    fn alloc_from(src: &[u8], limit: &Option<Arc<Limit>>) -> Result<Self> {
         debug_assert_eq!(src.len(), BLOCK);
-        let mut b = Self::alloc_zeroed()?;
+        let mut b = Self::alloc_zeroed(limit)?;
         b.as_mut_slice().copy_from_slice(src);
         Ok(b)
     }
@@ -255,6 +309,9 @@ impl Drop for RamBlock {
                 release_block();
             }
         }
+        if let Some(l) = &self.limit {
+            l.release();
+        }
     }
 }
 
@@ -277,6 +334,8 @@ struct PagedBytes {
     len: usize,
     /// Slots of `blocks` charged to [`RAMFS_SLOTS`]: its capacity.
     slots_charged: usize,
+    /// The ceiling of the mount the file is on, if it has one.
+    limit: Option<Arc<Limit>>,
 }
 
 /// Slots of every file's block vector, across every ramfs. A slot is kernel
@@ -320,6 +379,16 @@ impl Drop for PagedBytes {
 }
 
 impl PagedBytes {
+    /// An empty file charged to `limit`.
+    fn limited(limit: Option<Arc<Limit>>) -> Self {
+        Self {
+            blocks: Vec::new(),
+            len: 0,
+            slots_charged: 0,
+            limit,
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.len
@@ -443,9 +512,9 @@ impl PagedBytes {
                         continue;
                     }
                     let b = if bo == 0 && chunk == BLOCK {
-                        RamBlock::alloc_from(&buf[done..done + chunk])?
+                        RamBlock::alloc_from(&buf[done..done + chunk], &self.limit)?
                     } else {
-                        let mut b = RamBlock::alloc_zeroed()?;
+                        let mut b = RamBlock::alloc_zeroed(&self.limit)?;
                         b.as_mut_slice()[bo..bo + chunk].copy_from_slice(&buf[done..done + chunk]);
                         b
                     };
@@ -463,6 +532,8 @@ impl PagedBytes {
 
 pub struct RamFS {
     root: Arc<LockedINode>,
+    /// `size=`: what this mount may hold, apart from the shared pool.
+    limit: Option<Arc<Limit>>,
     /// Held for the whole of a directory rename.
     ///
     /// Moving a directory has to check that the destination is not inside the
@@ -488,8 +559,12 @@ impl FileSystem for RamFS {
         // One shared pool for every ramfs mount: `df /tmp` must show the
         // ceiling (MemTotal/2 after boot) so a download that landed here gets
         // ENOSPC with a visible reason, not a kernel panic.
-        let used = ramfs_live_bytes();
-        let cap = effective_cap();
+        let (used, cap) = match &self.limit {
+            // A mount with a size of its own shows that size, and what of it
+            // is used, as `df` does for `size=` on Linux.
+            Some(l) => (l.used.load(Ordering::Relaxed), l.cap.min(effective_cap())),
+            None => (ramfs_live_bytes(), effective_cap()),
+        };
         let total = cap / BLOCK;
         let free = cap.saturating_sub(used) / BLOCK;
         FsInfo {
@@ -513,7 +588,22 @@ impl FileSystem for RamFS {
 }
 
 impl RamFS {
+    /// A ramfs that holds at most `bytes` of file data (rounded up to a
+    /// block), as `mount -t tmpfs -o size=` makes: past it a write is
+    /// `ENOSPC` though the shared pool has room.
+    pub fn new_limited(bytes: usize) -> Arc<Self> {
+        let limit = Arc::new(Limit {
+            cap: bytes.div_ceil(BLOCK).saturating_mul(BLOCK),
+            used: AtomicUsize::new(0),
+        });
+        Self::with_limit(Some(limit))
+    }
+
     pub fn new() -> Arc<Self> {
+        Self::with_limit(None)
+    }
+
+    fn with_limit(limit: Option<Arc<Limit>>) -> Arc<Self> {
         let root = Arc::new(LockedINode(RwLock::new(RamFSINode {
             this: Weak::default(),
             parent: Weak::default(),
@@ -541,6 +631,7 @@ impl RamFS {
         })));
         let fs = Arc::new(RamFS {
             root,
+            limit,
             rename: spin::Mutex::new(()),
         });
         let mut root = fs.root.0.write();
@@ -881,7 +972,7 @@ impl INode for LockedINode {
                 parent: Weak::clone(&file.this),
                 this: Weak::default(),
                 children: BTreeMap::new(),
-                content: PagedBytes::default(),
+                content: PagedBytes::limited(file.fs.upgrade().and_then(|fs| fs.limit.clone())),
                 extra: Metadata {
                     dev: file.extra.dev,
                     inode: new_inode_id(),
@@ -2622,5 +2713,32 @@ mod tests {
         let mut buf = [0u8; 8];
         f.read_at(256 * 1024 * 1024, &mut buf).unwrap();
         assert_eq!(&buf, b"rendered");
+    }
+
+    /// `mount -t tmpfs -o size=32k`: eight blocks and no more, though the
+    /// shared pool has room, `statfs` shows the eight, and a removed file
+    /// gives its blocks back.
+    #[test]
+    fn a_limited_ramfs_is_full_at_its_size() {
+        let fs = RamFS::new_limited(8 * BLOCK);
+        let root = fs.root_inode();
+        let f = root.create("f", FileType::File, 0o644).unwrap();
+        let block = [7u8; BLOCK];
+        for i in 0..8 {
+            f.write_at(i * BLOCK, &block).unwrap();
+        }
+        assert_eq!(f.write_at(8 * BLOCK, &block), Err(FsError::NoDeviceSpace));
+        let info = fs.info();
+        assert_eq!((info.blocks, info.bfree), (8, 0));
+        let other = RamFS::new();
+        other
+            .root_inode()
+            .create("g", FileType::File, 0o644)
+            .unwrap()
+            .write_at(0, &block)
+            .expect("another ramfs is not charged to this one's size");
+        drop(f);
+        root.unlink("f").unwrap();
+        assert_eq!(fs.info().bfree, 8, "the removed file's blocks came back");
     }
 }
