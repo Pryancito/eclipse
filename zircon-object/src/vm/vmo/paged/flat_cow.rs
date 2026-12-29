@@ -142,8 +142,8 @@ impl VMObjectPagedInner {
 
     /// A child sharing every committed frame of this object.
     fn share_frames(&mut self) -> ZxResult<Arc<VMObjectPaged>> {
-        let mut frames = BTreeMap::new();
-        for (&idx, state) in self.frames.iter_mut() {
+        let mut frames = PageMap::new();
+        for (idx, state) in self.frames.iter_mut() {
             frames.insert(idx, PageState::with(state.frame.share()?));
         }
         self.shares_frames = true;
