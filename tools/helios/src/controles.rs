@@ -25,7 +25,7 @@ const RADIO: i32 = 4;
 const RELLENO: [f32; 3] = [0.06, 0.10, 0.03];
 const BORDE: f32 = 0.14;
 /// Lo que hay a los lados del titulo de una pestaña.
-const AIRE_DE_TITULO: f32 = 14.0;
+pub const AIRE_DE_TITULO: f32 = 14.0;
 /// Media letra mayuscula: lo que se centra es la letra, no su linea.
 const MEDIA: f32 = 0.35;
 
@@ -127,8 +127,8 @@ pub fn linea_en(el: &Elemento, y: f32) -> Option<usize> {
     (n >= 0.0 && (n as usize) < lineas_que_caben(el)).then_some(n as usize)
 }
 
-/// Por donde anda la bola de un deslizador, y a que valor corresponde un sitio.
-fn rail(el: &Elemento) -> (f32, f32) {
+/// Donde empieza el recorrido de la bola de un deslizador, y cuanto mide.
+pub fn rail(el: &Elemento) -> (f32, f32) {
     // El numero va a la derecha, con sitio para el mas largo que pueda poner:
     // de 0 a 4 son una cifra, y por el medio hay un 2.84.
     let paso = (el.maximo - el.minimo) / 100.0;
@@ -145,6 +145,22 @@ fn rail(el: &Elemento) -> (f32, f32) {
 pub fn valor_en(el: &Elemento, x: f32) -> String {
     let (x0, w) = rail(el);
     el.en_su_paso(entre(el.minimo, el.maximo, ((x - x0) / w).clamp(0.0, 1.0)))
+}
+
+/// Si este elemento es un control de los de aqui.
+pub fn es_uno(el: &Elemento) -> bool {
+    match el.clase() {
+        Some(
+            Tipo::Boton
+            | Tipo::Entrada
+            | Tipo::Interruptor
+            | Tipo::Casilla
+            | Tipo::Deslizador
+            | Tipo::Tira,
+        ) => true,
+        Some(Tipo::Lista) => el.de.trim().is_empty(),
+        _ => false,
+    }
 }
 
 /// Pinta un control. `n` es su sitio en la escena, que es por donde el estado
@@ -165,6 +181,45 @@ pub fn pinta<L: Lienzo + ?Sized>(
         Some(Tipo::Deslizador) => deslizador(cv, el, n, est, piel),
         Some(Tipo::Tira) => tira(cv, el, n, est, piel),
         Some(Tipo::Lista) => lista(cv, el, est, piel),
+        _ => {}
+    }
+}
+
+/// Lo que Helios pone por debajo de un control de LunUI: el halo de lo que esta
+/// encendido, que es lo tecno, y la linea sobre la que van las pestañas.
+pub fn debajo<L: Lienzo + ?Sized>(cv: &mut L, el: &Elemento, n: usize, est: &Estado, piel: Piel) {
+    let (encima, apretado) = (est.encima(n), est.apretado(n));
+    let acento = piel.suyo(el);
+    let medio = el.y + el.alto / 2.0;
+    let puesto = est.puesto(n, est.valor(&el.nombre) == Some(SI));
+    match el.clase() {
+        Some(Tipo::Boton) => Caja {
+            radio: el.radio.max(0.0) as i32,
+            ..Caja::de(el)
+        }
+        .halo(cv, acento, encima * (1.0 - apretado)),
+        Some(Tipo::Entrada) if est.con_foco(&el.nombre) => Caja::de(el).halo(cv, acento, 0.6),
+        Some(Tipo::Interruptor) => Caja {
+            x: el.x,
+            y: medio - 10.0,
+            w: 40.0,
+            h: 20.0,
+            radio: 10,
+        }
+        .halo(cv, acento, (encima * 0.8).max(puesto * 0.7)),
+        Some(Tipo::Casilla) => Caja {
+            x: el.x,
+            y: medio - 10.0,
+            w: 20.0,
+            h: 20.0,
+            radio: RADIO,
+        }
+        .halo(cv, acento, encima.max(puesto * 0.6)),
+        Some(Tipo::Tira) => {
+            let abajo = el.y + el.alto - 0.5;
+            let raya = [(el.x, abajo), (el.x + el.ancho, abajo)];
+            cv.polyline(&raya, 1.0, piel.frente, BORDE);
+        }
         _ => {}
     }
 }
