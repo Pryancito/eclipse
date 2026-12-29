@@ -210,6 +210,10 @@ pub enum Exit {
     /// against the guest's CPUID): the caller decodes the instruction at
     /// RIP and calls [`Vcpu::write_cr4`].
     Cr4Write,
+    /// A #UD, intercepted only with `kvm.force_emulation_prefix`: the
+    /// caller looks for the prefix at RIP (still at the instruction) and
+    /// emulates, or gives the guest its #UD ([`Vcpu::queue_exception`]).
+    Ud,
     /// The hardware refused the entry, or the guest did something not
     /// handled yet: the vendor's exit code and one more word.
     Unhandled { code: u64, info: u64 },
@@ -263,6 +267,7 @@ const MSR_SYSENTER_ESP: u32 = 0x175;
 const MSR_SYSENTER_EIP: u32 = 0x176;
 const MSR_PAT: u32 = 0x277;
 const MSR_TSC: u32 = 0x10;
+const MSR_TSC_ADJUST: u32 = 0x3b;
 const MSR_APIC_BASE: u32 = 0x1b;
 const MSR_DEBUGCTL: u32 = 0x1d9;
 const MSR_TSC_AUX: u32 = 0xc000_0103;
@@ -327,8 +332,11 @@ fn storable_msr(msr: u32) -> bool {
 /// KVM's paravirtual clock MSRs: the new and old wall clock and system
 /// time (`MSR_KVM_WALL_CLOCK_NEW` 0x4b564d00, `MSR_KVM_SYSTEM_TIME_NEW`
 /// 0x4b564d01, and 0x11 / 0x12): a write ends in [`Exit::ClockMsr`].
+///
+/// Also `MSR_KVM_ASYNC_PF_EN` (0x4b564d02): its "wake up all" event is the
+/// caller's to send.
 pub fn pv_clock_msr(msr: u32) -> bool {
-    matches!(msr, 0x11 | 0x12 | 0x4b56_4d00 | 0x4b56_4d01)
+    matches!(msr, 0x11 | 0x12 | 0x4b56_4d00 | 0x4b56_4d01 | 0x4b56_4d02)
 }
 
 /// One guest CPU. Use it from one thread at a time.
@@ -359,6 +367,10 @@ pub struct Vcpu {
     kick: Option<alloc::sync::Arc<core::sync::atomic::AtomicBool>>,
     /// The guest's DR0-DR3 and DR6: see [`dr_enter`].
     dr: GuestDr,
+    /// The guest's TSC minus the host's (wrapping).
+    tsc_offset: u64,
+    /// IA32_TSC_ADJUST.
+    tsc_adjust: u64,
 }
 
 enum Hw {
@@ -406,6 +418,8 @@ impl Vcpu {
             want_window: false,
             kick: None,
             dr: GuestDr::RESET,
+            tsc_offset: 0,
+            tsc_adjust: 0,
         };
         vcpu.msrs
             .insert(MSR_APIC_BASE, 0xfee0_0000 | (1 << 11) | (1 << 8));
@@ -542,7 +556,8 @@ impl Vcpu {
             Hw::Vmx(v) => v.get_msr(msr),
         }
         .or_else(|| match msr {
-            MSR_TSC => Some(unsafe { core::arch::x86_64::_rdtsc() }),
+            MSR_TSC => Some(self.guest_tsc()),
+            MSR_TSC_ADJUST => Some(self.tsc_adjust),
             _ => self.msrs.get(&msr).copied(),
         })
         .or_else(|| match msr {
@@ -550,6 +565,43 @@ impl Vcpu {
             m if crate::common::hwvirt::legacy_pmu_msr(m) => Some(0),
             _ => storable_msr(msr).then_some(0),
         })
+    }
+
+    /// The guest's TSC now.
+    pub fn guest_tsc(&self) -> u64 {
+        unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(self.tsc_offset)
+    }
+
+    /// The guest's TSC minus the host's.
+    pub fn tsc_offset(&self) -> u64 {
+        self.tsc_offset
+    }
+
+    /// Make the guest's TSC the host's plus `off`; IA32_TSC_ADJUST stays
+    /// (a write from user space, `KVM_SET_MSRS`).
+    pub fn set_tsc_offset(&mut self, off: u64) {
+        self.tsc_offset = off;
+        match &mut self.hw {
+            Hw::Svm(s) => s.set_tsc_offset(off),
+            Hw::Vmx(v) => v.set_tsc_offset(off),
+        }
+    }
+
+    /// An MSR write from user space (`KVM_SET_MSRS`): as [`Self::set_msr`]
+    /// but IA32_TSC and IA32_TSC_ADJUST only set their value, as KVM does
+    /// for host-initiated writes.
+    pub fn set_msr_from_host(&mut self, msr: u32, value: u64) -> bool {
+        match msr {
+            MSR_TSC => {
+                self.set_tsc_offset(value.wrapping_sub(unsafe { core::arch::x86_64::_rdtsc() }));
+                true
+            }
+            MSR_TSC_ADJUST => {
+                self.tsc_adjust = value;
+                true
+            }
+            _ => self.set_msr(msr, value),
+        }
     }
 
     /// Set an MSR as the guest's `wrmsr` would: `false` when the guest may
@@ -563,7 +615,20 @@ impl Vcpu {
             return true;
         }
         match msr {
-            MSR_TSC => true, // the guest's TSC follows the host's for now
+            // A write by the guest moves IA32_TSC_ADJUST by as much (SDM
+            // 17.17.3; KVM's `kvm_set_msr_common`).
+            MSR_TSC => {
+                let off = value.wrapping_sub(unsafe { core::arch::x86_64::_rdtsc() });
+                self.tsc_adjust = self.tsc_adjust.wrapping_add(off.wrapping_sub(self.tsc_offset));
+                self.set_tsc_offset(off);
+                true
+            }
+            MSR_TSC_ADJUST => {
+                let delta = value.wrapping_sub(self.tsc_adjust);
+                self.set_tsc_offset(self.tsc_offset.wrapping_add(delta));
+                self.tsc_adjust = value;
+                true
+            }
             0x1d9 if !crate::common::hwvirt::debugctl_ok(value) => false,
             MSR_APIC_BASE => {
                 self.msrs.insert(msr, value);
@@ -756,6 +821,10 @@ impl Vcpu {
                         self.inject_gp();
                     }
                 }
+                // XSETBV with CR4.OSXSAVE clear is a #UD, which comes before
+                // the intercept on hardware but not under every nested
+                // hypervisor (kvm-unit-tests xsave, QEMU TCG).
+                Raw::Xsetbv if self.get_sregs().cr4 & (1 << 18) == 0 => self.inject(6, None),
                 Raw::Xsetbv => {
                     let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
                     let host = host_xcr0();
@@ -978,6 +1047,36 @@ impl Vcpu {
         };
         dst.copy_from_slice(&area[..4096]);
         true
+    }
+
+    /// The guest's XSAVE area, to change in place (the instruction
+    /// emulator's SSE and MMX moves). The caller keeps XSTATE_BV right.
+    pub fn fpu_area_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(phys_to_virt(self.fpu.paddr()) as *mut u8, 4096) }
+    }
+
+    /// An exception for the guest on the next entry (one the instruction
+    /// emulator raised).
+    pub fn queue_exception(&mut self, vector: u8, error: Option<u32>) {
+        self.inject(vector, error)
+    }
+
+    /// The single-step #DB after an instruction emulated here: DR6.BS set
+    /// (`kvm_vcpu_do_singlestep`).
+    pub fn single_step_trap(&mut self) {
+        let (mut d, dr7) = self.debug_regs();
+        d.dr6 |= 1 << 14;
+        self.set_debug_regs(d, dr7);
+        self.inject(1, None)
+    }
+
+    /// The guest's own translations went stale (an INVLPG emulated here):
+    /// drop them before the next entry. VT-x runs without VPIDs, where
+    /// every entry already does.
+    pub fn flush_guest_tlb(&mut self) {
+        if let Hw::Svm(s) = &mut self.hw {
+            s.flush_next();
+        }
     }
 
     /// The XSAVE components the area holds (what XSTATE_BV may name).
@@ -1399,6 +1498,7 @@ mod svm {
     const INTERCEPT_MISC2: usize = 0x010;
     const IOPM_BASE: usize = 0x040;
     const MSRPM_BASE: usize = 0x048;
+    const TSC_OFFSET: usize = 0x050;
     const GUEST_ASID: usize = 0x058;
     const TLB_CONTROL: usize = 0x05c;
     const V_INTR: usize = 0x060;
@@ -1466,6 +1566,7 @@ mod svm {
     const EXIT_INIT: u64 = 0x63;
     const EXIT_WRITE_CR4: u64 = 0x14;
     const EXIT_EXCP_DB: u64 = 0x41;
+    const EXIT_EXCP_UD: u64 = 0x46;
     const EXIT_RDPMC: u64 = 0x6f;
     const EXIT_CPUID: u64 = 0x72;
     const EXIT_IRET: u64 = 0x74;
@@ -1612,8 +1713,10 @@ mod svm {
                     | MISC1_SHUTDOWN,
             );
             s.w32(INTERCEPT_MISC2, MISC2);
-            // #MC goes to the host.
-            s.w32(INTERCEPT_EXCEPTIONS, 1 << 18);
+            // #MC goes to the host; #UD comes here for the force-emulation
+            // prefix.
+            let ud = if super::super::virt::force_emulation_prefix() { 1 << 6 } else { 0 };
+            s.w32(INTERCEPT_EXCEPTIONS, (1 << 18) | ud);
             s.w64(IOPM_BASE, s.iopm as u64);
             s.w64(MSRPM_BASE, s.msrpm as u64);
             s.w32(GUEST_ASID, 1);
@@ -1818,6 +1921,10 @@ mod svm {
             self.flush = true;
         }
 
+        pub(super) fn set_tsc_offset(&mut self, off: u64) {
+            self.w64(TSC_OFFSET, off);
+        }
+
         /// NMIs are masked: one went in and its IRET has not run yet.
         pub(super) fn nmi_blocked(&self) -> bool {
             self.nmi.blocked()
@@ -1939,6 +2046,7 @@ mod svm {
                     // An NMI may be waiting for exactly this.
                     Raw::Done(Exit::Interrupt)
                 }
+                EXIT_EXCP_UD => Raw::Done(Exit::Ud),
                 EXIT_INTR | EXIT_NMI | EXIT_SMI | EXIT_INIT => Raw::Done(Exit::Interrupt),
                 EXIT_CPUID => Raw::Cpuid,
                 EXIT_MSR if info1 == 0 => Raw::Rdmsr,

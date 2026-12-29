@@ -113,6 +113,8 @@ pub mod vgic_v2;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub mod x86_cpuid;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+pub mod x86_emul;
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub mod x86_insn;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub mod x86_irqchip;

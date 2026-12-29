@@ -83,7 +83,9 @@ pub fn mask_supported(leaf: u32, sub: u32, regs: &mut [u32; 4]) -> bool {
         (7, 0) => {
             // Sub-leaves 0 and 1 only.
             regs[0] = regs[0].min(1);
-            regs[1] &= LEAF7_EBX_KEEP;
+            // TSC_ADJUST is the kernel's (an offset per vCPU), whatever the
+            // host has, as in Linux.
+            regs[1] = (regs[1] & LEAF7_EBX_KEEP) | (1 << 1);
             regs[2] &= LEAF7_ECX_KEEP;
             regs[3] &= LEAF7_EDX_KEEP;
         }
