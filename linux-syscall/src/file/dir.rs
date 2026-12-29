@@ -395,8 +395,12 @@ impl Syscall<'_> {
         if !remove_dir {
             self.hunter_allows_unlink(&dir_walked, file_name)?;
         }
+        let removal = super::inotify_hooks::Removal::of(&dir_inode, file_name);
         dir_inode.unlink(file_name).map_err(no_such_dir_op)?;
         linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
+        if let Some(removal) = removal {
+            removal.done(file_name);
+        }
         Ok(0)
     }
 
@@ -476,9 +480,18 @@ impl Syscall<'_> {
         if old_metadata.type_ == FileType::Dir && is_same_or_below(&new_dir_inode, &old_metadata)? {
             return Err(LxError::EINVAL);
         }
+        let new_metadata = new_inode.map(|i| i.metadata()).transpose()?;
+        // `vfs_rename`: "if (source == target) return 0;" -- a rename onto
+        // the name's own inode (itself, or another link to it) does nothing
+        // and asks no permission (gVisor `LinkAndRenameMissing`).
+        if new_metadata
+            .as_ref()
+            .is_some_and(|m| (m.dev, m.inode) == (old_metadata.dev, old_metadata.inode))
+        {
+            return Ok(0);
+        }
         proc.check_access(&old_dir_metadata, 0o3, true)?;
         proc.check_access(&new_dir_metadata, 0o3, true)?;
-        let new_metadata = new_inode.map(|i| i.metadata()).transpose()?;
         proc.check_rename(
             &old_dir_metadata,
             &old_metadata,
@@ -491,11 +504,13 @@ impl Syscall<'_> {
             &new_dir_walked,
             new_file_name,
         )?;
+        let replaced = super::inotify_hooks::Removal::of(&new_dir_inode, new_file_name);
         old_dir_inode
             .move_(old_file_name, &new_dir_inode, new_file_name)
             .map_err(no_such_dir_op)?;
         linux_object::fs::dcache_invalidate_name(&old_dir_inode, old_file_name);
         linux_object::fs::dcache_invalidate_name(&new_dir_inode, new_file_name);
+        super::inotify_hooks::moved(&old_dir_inode, old_file_name, &new_dir_inode, new_file_name, replaced);
         Ok(0)
     }
 

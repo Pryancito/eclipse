@@ -13,6 +13,7 @@ mod fills_read;
 mod fown;
 mod hunter_gate;
 pub(crate) mod io_count;
+pub(crate) mod inotify_hooks;
 mod openat2;
 /// The `struct itimerspec` of the `timerfd` calls, shared with the i386
 /// compat layer: `timerfd_gettime64`/`timerfd_settime64` pass the SAME

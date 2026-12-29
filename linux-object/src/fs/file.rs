@@ -18,6 +18,8 @@ mod append;
 mod atime;
 mod dirlist;
 mod fsize;
+mod watch;
+pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
 pub use writeback::{resize_cached, sync_page_cache, sync_shared_file_vmo};
@@ -307,6 +309,8 @@ pub struct File {
     /// writers of this open file from taking the same offset, as Linux's
     /// `f_pos_lock` does.
     served_write: TurnGate,
+    /// Where its `inotify` events go (see [`FileWatch`]).
+    watch: lock::Mutex<Option<FileWatch>>,
 }
 
 impl_kobject!(File);
@@ -324,6 +328,7 @@ impl Drop for File {
     /// that took `LOCK_EX` and then exited, or just closed the fd, stop
     /// holding the file.
     fn drop(&mut self) {
+        self.watch_closed();
         crate::fs::flock::release_owner(self as *const File as usize);
         crate::fs::record_lock::release_description(self as *const File as usize);
         super::served::closed(&*self.inner.get_mut().inode);
@@ -1523,6 +1528,7 @@ impl File {
                 listing: None,
             }),
             served_write: TurnGate::new(),
+            watch: lock::Mutex::new(None),
         })
     }
 

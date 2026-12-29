@@ -23,7 +23,7 @@ mod fstab_line;
 mod handle_fd;
 pub mod hunter_config;
 pub mod hunter_feeds;
-pub(crate) mod inotify;
+pub mod inotify;
 pub mod ioctl;
 mod kbd_layout;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
@@ -317,6 +317,7 @@ pub(crate) use file::store_through_mapping;
 #[cfg(test)]
 pub(crate) use file::{cache_overlay_write, REGISTRY_TEST_LOCK};
 pub use file::{
+    FileWatch,
     cache_truncate, fs_grow_error, resize_cached, sync_page_cache, sync_shared_file_vmo, File,
     OpenFlags, PollEvents, SeekFrom, WriteTurn,
 };

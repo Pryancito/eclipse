@@ -25,6 +25,7 @@ fn making_a_missing_name_in_proc_is_enoent_and_an_existing_one_eexist() {
             let missing_sys = c("/proc/sys/nonexistent-create");
             let target = c("target");
             let version = c("/proc/version");
+            let status = c("/proc/self/status");
             const O_CREAT: usize = 0o100;
             alloc::vec![
                 sys.sys_mkdirat(FileDesc::CWD, at(&missing), 0o700),
@@ -35,6 +36,8 @@ fn making_a_missing_name_in_proc_is_enoent_and_an_existing_one_eexist() {
                 sys.sys_mkdirat(FileDesc::CWD, at(&version), 0o700),
                 // `link` looks the new name up first too (LinkDestinationLookup).
                 sys.sys_linkat(FileDesc::CWD, at(&version), FileDesc::CWD, at(&missing), 0),
+                // A rename onto itself does nothing, and asks nothing.
+                sys.sys_renameat2(FileDesc::CWD, at(&status), FileDesc::CWD, at(&status), 0),
             ]
         })
     });
@@ -42,4 +45,5 @@ fn making_a_missing_name_in_proc_is_enoent_and_an_existing_one_eexist() {
     assert_eq!(answers[..5], [enoent, enoent, enoent, enoent, enoent]);
     assert_eq!(answers[5], Err(LxError::EEXIST));
     assert_eq!(answers[6], enoent);
+    assert_eq!(answers[7], Ok(0));
 }
