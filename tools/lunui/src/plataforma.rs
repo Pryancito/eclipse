@@ -508,25 +508,18 @@ impl Panel {
     /// Es la espera de verdad de Wayland: `prepare_read`, `poll` y `read`. Un
     /// `blocking_dispatch` dormiria solo en la conexion, y un temporizador que
     /// vence mientras tanto no despertaria a nadie.
-    pub fn esperar(&mut self, bucle: &crate::bucle::Bucle, tope: Option<Duration>) -> Result<(), Error> {
-        let fallo = |e: &dyn std::fmt::Display| Error::SinCompositor(e.to_string());
-        self.cola.dispatch_pending(&mut self.estado).map_err(|e| fallo(&e))?;
-        self.conexion.flush().map_err(|e| fallo(&e))?;
-        if let Some(lectura) = self.cola.prepare_read() {
-            let hay = bucle
-                .esperar(lectura.connection_fd(), tope)
-                .map_err(|e| fallo(&e))?;
-            if hay {
-                match lectura.read() {
-                    Ok(_) => {}
-                    Err(wayland_client::backend::WaylandError::Io(e))
-                        if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(fallo(&e)),
-                }
-            }
-        }
-        self.cola.dispatch_pending(&mut self.estado).map_err(|e| fallo(&e))?;
-        Ok(())
+    pub fn esperar(
+        &mut self,
+        bucle: &crate::bucle::Bucle,
+        tope: Option<Duration>,
+    ) -> Result<(), Error> {
+        esperar_cola(
+            &mut self.cola,
+            &self.conexion,
+            &mut self.estado,
+            bucle,
+            tope,
+        )
     }
 
     /// Si el asiento nos ha dado un raton.
@@ -568,6 +561,36 @@ impl Panel {
     pub fn eventos_del_puntero(&mut self) -> Vec<Puntero> {
         std::mem::take(&mut self.estado.puntero_eventos)
     }
+}
+
+/// La espera de verdad de Wayland sobre una cola, la del panel o la de una
+/// ventana: `prepare_read`, el `poll` del [`Bucle`](crate::bucle::Bucle) y
+/// `read`.
+pub(crate) fn esperar_cola<S: 'static>(
+    cola: &mut EventQueue<S>,
+    conexion: &Connection,
+    estado: &mut S,
+    bucle: &crate::bucle::Bucle,
+    tope: Option<Duration>,
+) -> Result<(), Error> {
+    let fallo = |e: &dyn std::fmt::Display| Error::SinCompositor(e.to_string());
+    cola.dispatch_pending(estado).map_err(|e| fallo(&e))?;
+    conexion.flush().map_err(|e| fallo(&e))?;
+    if let Some(lectura) = cola.prepare_read() {
+        let hay = bucle
+            .esperar(lectura.connection_fd(), tope)
+            .map_err(|e| fallo(&e))?;
+        if hay {
+            match lectura.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(fallo(&e)),
+            }
+        }
+    }
+    cola.dispatch_pending(estado).map_err(|e| fallo(&e))?;
+    Ok(())
 }
 
 /// El numero de un menu abierto sobre un panel. Solo vale para ese panel.
@@ -651,7 +674,10 @@ impl Panel {
         colocacion: Colocacion,
         agarrar: bool,
     ) -> Result<IdEmergente, Error> {
-        let xdg = self.xdg.as_ref().ok_or(Error::SinProtocolo("xdg_wm_base"))?;
+        let xdg = self
+            .xdg
+            .as_ref()
+            .ok_or(Error::SinProtocolo("xdg_wm_base"))?;
         let qh = self.cola.handle();
         let posicionador = posicionador(xdg, &colocacion)?;
         let superficie = self.compositor.create_surface(&qh);
@@ -684,9 +710,12 @@ impl Panel {
             }
         };
         let (izquierda, arriba, _, _) = colocacion.sombra;
-        popup
-            .xdg_surface()
-            .set_window_geometry(izquierda, arriba, colocacion.ancho, colocacion.alto);
+        popup.xdg_surface().set_window_geometry(
+            izquierda,
+            arriba,
+            colocacion.ancho,
+            colocacion.alto,
+        );
         if agarrar {
             if let Some((seat, serial)) = &self.estado.ultima_pulsacion {
                 popup.xdg_popup().grab(seat, *serial);
@@ -718,8 +747,15 @@ impl Panel {
     /// `xdg_popup.reposition` es de la version 3 de xdg-shell. En un
     /// compositor mas viejo el menu se queda donde estaba, que es mejor que
     /// cerrarlo.
-    pub fn recolocar_emergente(&mut self, id: IdEmergente, colocacion: Colocacion) -> Result<(), Error> {
-        let xdg = self.xdg.as_ref().ok_or(Error::SinProtocolo("xdg_wm_base"))?;
+    pub fn recolocar_emergente(
+        &mut self,
+        id: IdEmergente,
+        colocacion: Colocacion,
+    ) -> Result<(), Error> {
+        let xdg = self
+            .xdg
+            .as_ref()
+            .ok_or(Error::SinProtocolo("xdg_wm_base"))?;
         let posicionador = posicionador(xdg, &colocacion)?;
         let Some(emergente) = self.estado.emergentes.iter_mut().find(|e| e.id == id) else {
             return Ok(());
@@ -728,10 +764,12 @@ impl Panel {
             return Ok(());
         }
         let (izquierda, arriba, _, _) = colocacion.sombra;
-        emergente
-            .popup
-            .xdg_surface()
-            .set_window_geometry(izquierda, arriba, colocacion.ancho, colocacion.alto);
+        emergente.popup.xdg_surface().set_window_geometry(
+            izquierda,
+            arriba,
+            colocacion.ancho,
+            colocacion.alto,
+        );
         emergente.colocacion = colocacion;
         emergente.popup.reposition(&posicionador, id.0);
         self.conexion
@@ -912,6 +950,11 @@ impl Panel {
     /// se ha pedido ninguna, `Some(None)` si se escondio.
     pub fn forma_pedida(&self) -> Option<Option<Shape>> {
         self.estado.forma_pedida.get()
+    }
+
+    /// Si el compositor sirve `xdg_wm_base`, que es de donde salen los menus.
+    pub fn sirve_emergentes(&self) -> bool {
+        self.xdg.is_some()
     }
 
     /// Si el compositor deja pedir la forma del puntero.
@@ -1107,8 +1150,10 @@ impl PointerHandler for Estado {
             // la superficie que trae.
             let donde = if evento.surface == nuestra {
                 None
-            } else if let Some(emergente) =
-                self.emergentes.iter().find(|e| *e.popup.wl_surface() == evento.surface)
+            } else if let Some(emergente) = self
+                .emergentes
+                .iter()
+                .find(|e| *e.popup.wl_surface() == evento.surface)
             {
                 Some(emergente.id)
             } else {
@@ -1119,9 +1164,7 @@ impl PointerHandler for Estado {
                     self.raton_en = Some((donde, serial));
                     self.aplicar_forma();
                 }
-                PointerEventKind::Leave { .. }
-                    if self.raton_en.map(|(d, _)| d) == Some(donde) =>
-                {
+                PointerEventKind::Leave { .. } if self.raton_en.map(|(d, _)| d) == Some(donde) => {
                     self.raton_en = None;
                 }
                 _ => {}

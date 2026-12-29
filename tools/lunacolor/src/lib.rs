@@ -23,6 +23,9 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+// Los tests comprueban contrastes, que piden potencias de `std`.
+#[cfg(test)]
+extern crate std;
 
 /// Un color, en los tres bytes que todo el mundo entiende.
 ///
@@ -115,25 +118,20 @@ pub mod tecno {
 /// Lo aprobo Moebius el 29-dic-2026 sobre un boceto. El nombre es literal: el
 /// fondo es un eclipse cuya corona crece con la carga de la maquina, y la
 /// escala de [`color_de_carga`] es su firma.
+///
+/// **Ningun color de aqui esta escrito a mano.** Las claves estan en
+/// `corona.claves` (el acento, la claridad de los planos oscuros, el contraste
+/// que tiene que dar cada gris) y `build.rs` calcula la paleta en OKLCH: todo
+/// lleva el matiz del acento, los grises salen del contraste pedido sobre la
+/// placa, el peligro es el matiz opuesto con todo el croma que da la pantalla y
+/// el aviso esta a 180/phi^3 grados de el, a la claridad del acento. Moebius
+/// lo pidio asi el 29-dic-2026: «diseñar LunUI y Corona mediante computo».
 pub mod corona {
     use super::{Paleta, Rgb};
 
-    /// El cielo del eclipse, mas oscuro que el de `tecno`.
-    pub const FONDO: Rgb = Rgb::new(0x03, 0x06, 0x0b);
-    pub const PLACA: Rgb = Rgb::new(0x08, 0x12, 0x1c);
-    pub const BORDE: Rgb = Rgb::new(0x1b, 0x2d, 0x38);
-    /// **El mismo cian de Eclipse**, que no se toca.
-    pub const ACENTO: Rgb = Rgb::new(0x38, 0xe1, 0xff);
-    pub const TEXTO: Rgb = Rgb::new(0xe8, 0xf6, 0xfc);
-    pub const TEXTO_TENUE: Rgb = Rgb::new(0x96, 0xb4, 0xc3);
-    pub const APAGADO: Rgb = Rgb::new(0x3a, 0x50, 0x61);
-    /// El ambar de la carga media, que es tambien el aviso.
-    pub const AVISO: Rgb = Rgb::new(0xff, 0xd6, 0x8c);
-    /// El rojo del maximo, que es tambien el peligro.
-    pub const PELIGRO: Rgb = Rgb::new(0xff, 0x5c, 0x48);
-    pub const SELECCION: Rgb = Rgb::new(0x0b, 0x2b, 0x3a);
+    include!(concat!(env!("OUT_DIR"), "/corona.rs"));
 
-    /// Radio **4.0**, que es lo que tiene el boceto.
+    /// Corona, como tabla. Radio de un paso de la rejilla.
     pub const PALETA: Paleta = Paleta {
         fondo: FONDO,
         placa: PLACA,
@@ -145,7 +143,7 @@ pub mod corona {
         aviso: AVISO,
         peligro: PELIGRO,
         seleccion: SELECCION,
-        radio: 4.0,
+        radio: RADIO,
     };
 }
 
@@ -168,19 +166,22 @@ pub fn mezclar(a: Rgb, b: Rgb, cantidad: f64) -> Rgb {
     Rgb::new(c(a.r, b.r), c(a.g, b.g), c(a.b, b.b))
 }
 
-/// Donde se dobla la escala de Corona: el ambar no esta en el medio.
+/// Donde se dobla la escala de Corona: en 1/phi, no en el medio.
 ///
 /// A mitad de carga una maquina esta **trabajando**, no en apuros, y el rojo
 /// tiene que quedarse para cuando de verdad no queda sitio. Con el codo en
-/// 0.6 el tramo azul cubre el trabajo normal y los dos ultimos quintos son los
-/// que avisan.
-pub const CODO: f64 = 0.6;
+/// 0,618 el tramo frio cubre el trabajo normal y lo que queda es lo que avisa.
+pub const CODO: f64 = corona::CODO;
 
 /// El color de una carga de 0 a 1, la firma de Corona.
 ///
-/// Cian en reposo, ambar en el [`CODO`], rojo al maximo. **Vive en el tema y
-/// no en quien pinta**: el anillo del fondo, la barra de un medidor y el aviso
-/// de un panel tienen que dar el mismo color para la misma carga.
+/// Cian en reposo, ambar en el [`CODO`], rojo al maximo, **en linea recta en
+/// OKLab**: los pasos de claridad son iguales a la vista, y no hay el gris
+/// sucio que sale de mezclar en sRGB. La recta la calcula `build.rs` (aqui no
+/// hay `std` para las raices cubicas) en dos tablas, una por tramo, y esto solo
+/// elige la muestra. **Vive en el tema y no en quien pinta**: el anillo del
+/// fondo, la barra de un medidor y el aviso de un panel tienen que dar el mismo
+/// color para la misma carga.
 ///
 /// Fuera de 0..1 se recorta, y un `NaN` -- una division por cero al medir, que
 /// pasa -- cuenta como reposo: una lectura que no es un numero significa «no
@@ -192,15 +193,14 @@ pub fn color_de_carga(carga: f64) -> Rgb {
     } else {
         carga.clamp(0.0, 1.0)
     };
-    if carga < CODO {
-        mezclar(corona::ACENTO, corona::AVISO, carga / CODO)
+    let (tabla, u) = if carga < CODO {
+        (&corona::ESCALA_BAJA, carga / CODO)
     } else {
-        mezclar(
-            corona::AVISO,
-            corona::PELIGRO,
-            (carga - CODO) / (1.0 - CODO),
-        )
-    }
+        (&corona::ESCALA_ALTA, (carga - CODO) / (1.0 - CODO))
+    };
+    // Redondeo a mano: `f64::round` vive en `std`. El valor nunca es negativo.
+    let i = (u * (tabla.len() - 1) as f64 + 0.5) as usize;
+    tabla[i.min(tabla.len() - 1)]
 }
 
 #[cfg(test)]
@@ -258,5 +258,65 @@ mod tests {
         assert_eq!(mezclar(a, b, 1.0), b);
         assert_eq!(mezclar(a, b, 0.5), Rgb::new(128, 128, 128));
         assert_eq!(mezclar(a, b, f64::NAN), a);
+    }
+
+    /// La luminancia relativa de WCAG 2.
+    fn luminancia(c: Rgb) -> f64 {
+        let l = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                f64::powf((v + 0.055) / 1.055, 2.4)
+            }
+        };
+        0.2126 * l(c.r) + 0.7152 * l(c.g) + 0.0722 * l(c.b)
+    }
+
+    fn contraste(a: Rgb, b: Rgb) -> f64 {
+        let (x, y) = (luminancia(a), luminancia(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// Lo que dicen las claves se cumple en lo calculado, y por poco: cada
+    /// gris es el mas oscuro que llega, no uno cualquiera que pase.
+    #[test]
+    fn cada_gris_da_el_contraste_que_piden_las_claves() {
+        use corona::*;
+        for (nombre, color, objetivo) in [
+            ("borde", BORDE, 1.5),
+            ("apagado", APAGADO, 3.0),
+            ("tenue", TEXTO_TENUE, 7.0),
+            ("texto", TEXTO, 15.0),
+        ] {
+            let c = contraste(color, PLACA);
+            assert!(c >= objetivo, "{nombre}: {c:.2} < {objetivo}");
+            assert!(
+                c < objetivo * 1.08,
+                "{nombre}: {c:.2} se pasa de {objetivo}"
+            );
+        }
+    }
+
+    /// Los papeles se leen en orden sobre la placa, que es lo que hace que un
+    /// panel se entienda: el borde casi no se ve y el texto es lo que mas.
+    #[test]
+    fn los_papeles_suben_de_contraste_en_orden() {
+        use corona::*;
+        let orden = [FONDO, SELECCION, BORDE, APAGADO, TEXTO_TENUE, TEXTO];
+        for par in orden.windows(2) {
+            assert!(
+                luminancia(par[0]) < luminancia(par[1]),
+                "{:?} no queda por debajo de {:?}",
+                par[0],
+                par[1]
+            );
+        }
+        // La alarma tiene que leerse como alarma: el peligro, en la punta de
+        // croma, con el rojo a tope y nada de azul.
+        assert_eq!(PELIGRO.r, 255);
+        assert_eq!(PELIGRO.b, 0);
+        // Y el codo es el de las cuentas, 1/phi.
+        assert!((CODO - 0.618_033_988_749_894_8).abs() < 1e-12);
     }
 }

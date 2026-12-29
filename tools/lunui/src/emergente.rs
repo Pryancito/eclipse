@@ -17,14 +17,16 @@
 //! * **Un menu no se puede pintar antes de que el compositor lo configure.**
 //!   Mandar un buffer antes es un error de protocolo y corta la conexion.
 //! * **Los menus se cierran de arriba abajo.** Cerrar un menu con un submenu
-//!   abierto tambien es un error de protocolo; [`Panel::cerrar_emergente`]
+//!   abierto tambien es un error de protocolo; `Panel::cerrar_emergente`
 //!   cierra los hijos primero.
 
-use crate::plataforma::{Colocacion, Configuracion, IdEmergente, Padre, Panel, Puntero};
+use crate::plataforma::{Colocacion, Configuracion, IdEmergente, Padre, Puntero};
 use crate::superficie::Superficie;
-use crate::techo::traducir_puntero;
+use crate::techo::{traducir_puntero, Concha};
 use ferroui_base::input::raw::IRawInputEventArgs;
-use ferroui_base::input::{IInputDevice, IInputRoot, MouseDevice, Pointer, PointerType, RawInputModifiers};
+use ferroui_base::input::{
+    IInputDevice, IInputRoot, MouseDevice, Pointer, PointerType, RawInputModifiers,
+};
 use ferroui_base::platform::surfaces::IPlatformRenderSurface;
 use ferroui_base::platform::{ICursorImpl, IOptionalFeatureProvider, PlatformThemeVariant};
 use ferroui_base::reactive::IDisposable;
@@ -50,7 +52,7 @@ use std::time::Instant;
 /// Los menus abiertos de un panel, para que el bucle del programa les reparta
 /// el raton y entregue sus fotogramas. Se guardan debiles: el que manda sobre
 /// la vida de un menu es FerroUI.
-pub(crate) type Registro = Rc<RefCell<Vec<Weak<Emergente>>>>;
+pub(crate) type Registro<C> = Rc<RefCell<Vec<Weak<Emergente<C>>>>>;
 
 /// Lo que un menu necesita de quien lo abre, el panel u otro menu.
 pub(crate) trait PadreDeEmergente {
@@ -84,11 +86,11 @@ macro_rules! aviso {
 type Aviso<T> = RefCell<Option<Rc<T>>>;
 
 /// Un menu de FerroUI sobre un `xdg_popup`.
-pub struct Emergente {
-    this: Weak<Emergente>,
-    panel: Rc<RefCell<Panel>>,
+pub struct Emergente<C: Concha> {
+    this: Weak<Emergente<C>>,
+    panel: Rc<RefCell<C>>,
     padre: Rc<dyn PadreDeEmergente>,
-    registro: Registro,
+    registro: Registro<C>,
     compositor: Option<Rc<Compositor>>,
     superficie: Arc<Superficie>,
     /// El menu en el protocolo, mientras este a la vista.
@@ -117,13 +119,13 @@ pub struct Emergente {
     soltado: Cell<bool>,
 }
 
-impl Emergente {
+impl<C: Concha + 'static> Emergente<C> {
     pub(crate) fn new(
-        panel: Rc<RefCell<Panel>>,
+        panel: Rc<RefCell<C>>,
         padre: Rc<dyn PadreDeEmergente>,
-        registro: Registro,
+        registro: Registro<C>,
         compositor: Option<Rc<Compositor>>,
-    ) -> Rc<Emergente> {
+    ) -> Rc<Emergente<C>> {
         let escala = padre.escala();
         let emergente = Rc::new_cyclic(|this| Emergente {
             this: this.clone(),
@@ -222,7 +224,7 @@ impl Emergente {
         };
         self.panel
             .borrow_mut()
-            .pintar_emergente(id, |lienzo, ancho, alto| {
+            .pintar_emergente(id, &mut |lienzo, ancho, alto| {
                 copiar(lienzo, ancho, alto, &fotograma);
             })?;
         Ok(true)
@@ -313,7 +315,7 @@ impl Emergente {
     }
 }
 
-impl PadreDeEmergente for Emergente {
+impl<C: Concha + 'static> PadreDeEmergente for Emergente<C> {
     fn padre(&self) -> Option<Padre> {
         self.id.get().map(Padre::Emergente)
     }
@@ -343,7 +345,12 @@ impl PadreDeEmergente for Emergente {
 
 /// Copia un fotograma al buffer de Wayland, fila a fila: el paso del que pinta
 /// no tiene por que ser el del buffer.
-pub(crate) fn copiar(lienzo: &mut [u8], ancho: u32, alto: u32, fotograma: &crate::superficie::Fotograma) {
+pub(crate) fn copiar(
+    lienzo: &mut [u8],
+    ancho: u32,
+    alto: u32,
+    fotograma: &crate::superficie::Fotograma,
+) {
     let paso_destino = ancho as usize * 4;
     let paso_origen = fotograma.paso as usize;
     let filas = (alto as usize).min(fotograma.medida.height.max(0) as usize);
@@ -351,7 +358,8 @@ pub(crate) fn copiar(lienzo: &mut [u8], ancho: u32, alto: u32, fotograma: &crate
     for fila in 0..filas {
         let destino = fila * paso_destino;
         let origen = fila * paso_origen;
-        lienzo[destino..destino + bytes].copy_from_slice(&fotograma.pixeles[origen..origen + bytes]);
+        lienzo[destino..destino + bytes]
+            .copy_from_slice(&fotograma.pixeles[origen..origen + bytes]);
     }
 }
 
@@ -432,12 +440,30 @@ fn gravedad_de(g: PopupGravity) -> Gravity {
 /// Bit a bit, y no copiando el numero: hoy coinciden, pero nadie lo promete.
 fn ajuste_de(a: PopupPositionerConstraintAdjustment) -> ConstraintAdjustment {
     let pares = [
-        (PopupPositionerConstraintAdjustment::SLIDE_X, ConstraintAdjustment::SlideX),
-        (PopupPositionerConstraintAdjustment::SLIDE_Y, ConstraintAdjustment::SlideY),
-        (PopupPositionerConstraintAdjustment::FLIP_X, ConstraintAdjustment::FlipX),
-        (PopupPositionerConstraintAdjustment::FLIP_Y, ConstraintAdjustment::FlipY),
-        (PopupPositionerConstraintAdjustment::RESIZE_X, ConstraintAdjustment::ResizeX),
-        (PopupPositionerConstraintAdjustment::RESIZE_Y, ConstraintAdjustment::ResizeY),
+        (
+            PopupPositionerConstraintAdjustment::SLIDE_X,
+            ConstraintAdjustment::SlideX,
+        ),
+        (
+            PopupPositionerConstraintAdjustment::SLIDE_Y,
+            ConstraintAdjustment::SlideY,
+        ),
+        (
+            PopupPositionerConstraintAdjustment::FLIP_X,
+            ConstraintAdjustment::FlipX,
+        ),
+        (
+            PopupPositionerConstraintAdjustment::FLIP_Y,
+            ConstraintAdjustment::FlipY,
+        ),
+        (
+            PopupPositionerConstraintAdjustment::RESIZE_X,
+            ConstraintAdjustment::ResizeX,
+        ),
+        (
+            PopupPositionerConstraintAdjustment::RESIZE_Y,
+            ConstraintAdjustment::ResizeY,
+        ),
     ];
     pares
         .into_iter()
@@ -445,7 +471,7 @@ fn ajuste_de(a: PopupPositionerConstraintAdjustment) -> ConstraintAdjustment {
         .fold(ConstraintAdjustment::None, |todo, (_, a)| todo | a)
 }
 
-impl ITopLevelImpl for Emergente {
+impl<C: Concha + 'static> ITopLevelImpl for Emergente<C> {
     fn desktop_scaling(&self) -> f64 {
         self.superficie.escala()
     }
@@ -470,10 +496,25 @@ impl ITopLevelImpl for Emergente {
         self.compositor.clone()
     }
 
-    aviso!(entrada, input, set_input, dyn Fn(Rc<dyn IRawInputEventArgs>));
+    aviso!(
+        entrada,
+        input,
+        set_input,
+        dyn Fn(Rc<dyn IRawInputEventArgs>)
+    );
     aviso!(pintado, paint, set_paint, dyn Fn(Rect));
-    aviso!(redimension, resized, set_resized, dyn Fn(Size, WindowResizeReason));
-    aviso!(escala_cambiada, scaling_changed, set_scaling_changed, dyn Fn(f64));
+    aviso!(
+        redimension,
+        resized,
+        set_resized,
+        dyn Fn(Size, WindowResizeReason)
+    );
+    aviso!(
+        escala_cambiada,
+        scaling_changed,
+        set_scaling_changed,
+        dyn Fn(f64)
+    );
     aviso!(
         transparencia_cambiada,
         transparency_level_changed,
@@ -551,7 +592,7 @@ impl ITopLevelImpl for Emergente {
     }
 }
 
-impl IWindowBaseImpl for Emergente {
+impl<C: Concha + 'static> IWindowBaseImpl for Emergente<C> {
     fn frame_size(&self) -> Option<Size> {
         None
     }
@@ -572,7 +613,11 @@ impl IWindowBaseImpl for Emergente {
         // primero de la cadena: un submenu ya esta dentro del agarre de su
         // padre.
         let agarrar = padre == Padre::Panel;
-        match self.panel.borrow_mut().abrir_emergente(padre, colocacion, agarrar) {
+        match self
+            .panel
+            .borrow_mut()
+            .abrir_emergente(padre, colocacion, agarrar)
+        {
             Ok(id) => self.id.set(Some(id)),
             Err(error) => eprintln!("lunui: no se pudo abrir el menu: {error}"),
         }
@@ -607,7 +652,7 @@ impl IWindowBaseImpl for Emergente {
     fn set_topmost(&self, _valor: bool) {}
 }
 
-impl IPopupImpl for Emergente {
+impl<C: Concha + 'static> IPopupImpl for Emergente<C> {
     fn popup_positioner(&self) -> Option<Rc<dyn IPopupPositioner>> {
         Some(Rc::new(Posicionador(self.this.clone())))
     }
@@ -622,9 +667,9 @@ impl IPopupImpl for Emergente {
 }
 
 /// El puente entre el posicionador de FerroUI y [`Emergente::colocar`].
-struct Posicionador(Weak<Emergente>);
+struct Posicionador<C: Concha>(Weak<Emergente<C>>);
 
-impl IPopupPositioner for Posicionador {
+impl<C: Concha + 'static> IPopupPositioner for Posicionador<C> {
     fn update(&self, parametros: PopupPositionerParameters) {
         if let Some(emergente) = self.0.upgrade() {
             emergente.colocar(&parametros);
@@ -632,13 +677,13 @@ impl IPopupPositioner for Posicionador {
     }
 }
 
-impl IOptionalFeatureProvider for Emergente {
+impl<C: Concha + 'static> IOptionalFeatureProvider for Emergente<C> {
     fn try_get_feature(&self, _tipo: TypeId) -> Option<Rc<dyn Any>> {
         None
     }
 }
 
-impl IDisposable for Emergente {
+impl<C: Concha + 'static> IDisposable for Emergente<C> {
     fn dispose(&self) {
         if self.soltado.replace(true) {
             return;

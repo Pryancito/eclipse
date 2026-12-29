@@ -1,0 +1,43 @@
+# Corona: las claves.
+#
+# Esto es lo unico que se decide a mano. Los diez colores de la paleta y la
+# escala de carga los calcula build.rs a partir de aqui (los codigos), y los
+# tests comprueban que lo calculado cumple lo que dicen estas lineas.
+#
+# Cambiar una clave es cambiar el tema entero de forma coherente: si se mueve
+# el acento, se mueven con el el cielo, los grises, el aviso y el peligro.
+
+# El cian de Eclipse. De el sale el MATIZ de todo lo demas (213 grados en
+# OKLCH) y no se toca.
+acento = #38e1ff
+
+# Los planos oscuros: claridad L y croma C en OKLCH, con el matiz del acento.
+fondo.L = 0.12
+fondo.C = 0.016
+placa.L = 0.18
+placa.C = 0.026
+seleccion.L = 0.27
+seleccion.C = 0.05
+
+# Los grises, por el CONTRASTE que tienen que dar sobre la placa (WCAG 2), no
+# por su color: asi se leen igual con cualquier acento.
+#   borde: lo justo para ver el filo de un panel.
+#   apagado: 3:1, el minimo de WCAG para lo que no es texto.
+#   tenue: 7:1, AAA.
+borde.contraste = 1.5
+borde.C = 0.03
+apagado.contraste = 3
+apagado.C = 0.04
+tenue.contraste = 7
+tenue.C = 0.04
+texto.contraste = 15
+texto.C = 0.018
+
+# La luna y el cielo de abajo del fondo animado.
+luna.L = 0.05
+luna.C = 0.008
+cielo_bajo.L = 0.145
+cielo_bajo.C = 0.02
+
+# El radio de esquina, en pixeles logicos: un paso de la rejilla de 4 px.
+radio = 4

@@ -12,9 +12,9 @@ mod comun;
 use comun::aplicacion;
 use comun::raton::RatonVirtual;
 use comun::Sway;
+use ferroui_base::layout::Orientation;
 use ferroui_base::threading::Dispatcher;
 use ferroui_base::{Point, Ref};
-use ferroui_base::layout::Orientation;
 use ferroui_controls::{Control, HyperlinkButton, StackPanel, TextBlock, TextBox};
 use lunui::plataforma::{Borde, Shape};
 use lunui::sistema::PanelMontado;
@@ -30,7 +30,8 @@ fn el_puntero_cambia_de_forma_segun_lo_que_tiene_debajo() {
     raton.mover_a(960, 540, 1920, 1080);
 
     let _ambito = aplicacion::arrancar();
-    let montado = lunui::sistema::montar("lunui-puntero", Borde::Arriba, 40).expect("sway lo acepta");
+    let montado =
+        lunui::sistema::montar("lunui-puntero", Borde::Arriba, 40).expect("sway lo acepta");
     assert!(
         montado.techo().panel().borrow().tiene_formas(),
         "sway 1.9 sirve cursor-shape-v1"
@@ -46,14 +47,18 @@ fn el_puntero_cambia_de_forma_segun_lo_que_tiene_debajo() {
     fila.set_orientation(Orientation::Horizontal);
     fila.children().add(campo.clone().upcast::<Control>());
     fila.children().add(enlace.clone().upcast::<Control>());
-    montado.raiz.set_content(Some(Control::boxed(fila.upcast::<Control>())));
+    montado
+        .raiz
+        .set_content(Some(Control::boxed(fila.upcast::<Control>())));
 
     esperar(&montado, "el panel medido y el raton", || {
         enlace.bounds().width > 0.0 && montado.techo().panel().borrow().tiene_puntero()
     });
 
     apuntar(&mut raton, &campo.clone().upcast::<Control>());
-    esperar(&montado, "la I sobre el campo", || forma(&montado) == Some(Some(Shape::Text)));
+    esperar(&montado, "la I sobre el campo", || {
+        forma(&montado) == Some(Some(Shape::Text))
+    });
 
     apuntar(&mut raton, &enlace.clone().upcast::<Control>());
     esperar(&montado, "la mano sobre el enlace", || {

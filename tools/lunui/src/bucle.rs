@@ -96,7 +96,11 @@ impl Bucle {
                 self.avisado.raise();
                 continue;
             }
-            if self.siguiente.get().is_some_and(|vence| vence <= self.now()) {
+            if self
+                .siguiente
+                .get()
+                .is_some_and(|vence| vence <= self.now())
+            {
                 self.siguiente.set(None);
                 self.temporizador.raise();
                 continue;
@@ -112,7 +116,11 @@ impl Bucle {
     /// Duerme hasta que el compositor mande algo por `wayland`, otro hilo
     /// avise, venza el siguiente temporizador o pase `tope`. Devuelve si
     /// `wayland` tiene algo que leer.
-    pub fn esperar(&self, wayland: BorrowedFd<'_>, tope: Option<Duration>) -> std::io::Result<bool> {
+    pub fn esperar(
+        &self,
+        wayland: BorrowedFd<'_>,
+        tope: Option<Duration>,
+    ) -> std::io::Result<bool> {
         let hasta_temporizador = self
             .siguiente
             .get()
@@ -140,7 +148,9 @@ impl Bucle {
             Err(rustix::io::Errno::INTR) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        Ok(fds[0].revents().intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP))
+        Ok(fds[0]
+            .revents()
+            .intersects(PollFlags::IN | PollFlags::ERR | PollFlags::HUP))
     }
 
     /// Si hay un temporizador pendiente, para un test.
@@ -238,7 +248,10 @@ impl IControlledDispatcherImpl for Bucle {
                 break;
             }
             // Sin descriptor de Wayland, el tubo hace los dos papeles.
-            let _ = self.esperar(self.despertador.lee.as_fd(), Some(Duration::from_millis(100)));
+            let _ = self.esperar(
+                self.despertador.lee.as_fd(),
+                Some(Duration::from_millis(100)),
+            );
         }
     }
 }

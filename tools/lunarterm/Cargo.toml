@@ -61,10 +61,40 @@ helios = { path = "../helios", default-features = false }
 # es un `BTreeMap` que las ordena alfabeticamente a nuestras espaldas, y lo que
 # sale de eso es un modelo que se salta campos sin avisar. Ver `src/ia.rs`.
 serde_json = { version = "1.0", features = ["preserve_order"] }
+# ---------------------------------------------------------------------------
+# La ventana y el dibujo: LunUI, por path como las demas crates del escritorio.
+# Trae FerroUI con el tema de Eclipse, el pintor de Vello (rasterizador de CPU,
+# Rust puro) y la plataforma de Wayland: `lunui::sistema::montar_ventana` abre
+# una ventana `xdg-shell` con el marco del servidor, que es lo que un terminal
+# tiene que ser.
+#
+# Sin features: `gpu` arrastra wgpu y Vulkan, y con el se va el musl estatico.
+# ---------------------------------------------------------------------------
+lunui = { path = "../lunui", default-features = false }
+
+[dev-dependencies]
+# `zwp_virtual_keyboard_v1`: un teclado **de verdad** dentro de sway, para que
+# el test del terminal teclee como teclearia Moebius. Es el mismo que usan los
+# tests de LunUI.
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-client = "0.31"
+
+# `fontique`, al que llega `ferroui-vello` por LunUI, no debe arrastrar
+# fontconfig, que es C: sin este parche la crate **no cruza a musl**. Un
+# `[patch]` solo cuenta desde la raiz del espacio de trabajo que se construye, y
+# `lunarterm` es su propia raiz, asi que tiene que estar aqui tambien. Las
+# medidas estan en `vendor/fontique/LEEME-ECLIPSE.md`.
+[patch.crates-io]
+fontique = { path = "../../vendor/fontique" }
 
 [profile.release]
 opt-level = 3
-lto = true
+# `lto = "thin"` y no `true`: lo midio el hilo de Helios y lo repite el LEEME de
+# LunUI. Con LTO entera y una sola unidad, **rustc pasa de 6 GB solo en
+# `ferroui-base`** y el sistema lo mata. Un perfil solo cuenta en la crate que
+# se compila, asi que esto tiene que estar aqui y no vale con que lo tenga
+# LunUI.
+lto = "thin"
 codegen-units = 1
 # Los `lunar*` abortan al panicar: no hay nadie que recoja el hilo.
 panic = "abort"
@@ -73,3 +103,9 @@ panic = "abort"
 # es una foto de la pantalla.
 debug = 1
 strip = false
+
+# Las dependencias no necesitan ni simbolos ni una sola unidad: lo que se depura
+# con una foto de una pantalla es NUESTRO codigo.
+[profile.release.package."*"]
+codegen-units = 16
+debug = false

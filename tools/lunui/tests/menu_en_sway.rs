@@ -74,14 +74,18 @@ fn el_menu_sale_por_debajo_del_panel_y_su_elemento_recibe_el_clic() {
     });
     let emergente = &montado.techo().emergentes()[0];
     let colocado = emergente.configuracion().expect("configurado");
-    let fondo_del_boton = boton.point_to_screen(Point::new(0.0, boton.bounds().height)).y;
+    let fondo_del_boton = boton
+        .point_to_screen(Point::new(0.0, boton.bounds().height))
+        .y;
     assert!(
         colocado.y >= fondo_del_boton,
         "el menu deberia salir por debajo del boton (y={fondo_del_boton}), y el compositor lo \
          puso en y={}",
         colocado.y
     );
-    let fondo_del_elemento = abrir.point_to_screen(Point::new(0.0, abrir.bounds().height)).y;
+    let fondo_del_elemento = abrir
+        .point_to_screen(Point::new(0.0, abrir.bounds().height))
+        .y;
     assert!(
         fondo_del_elemento > GROSOR as i32,
         "un elemento del menu deberia estar fuera del panel (y={fondo_del_elemento}): si no, el \
@@ -103,7 +107,9 @@ fn el_menu_sale_por_debajo_del_panel_y_su_elemento_recibe_el_clic() {
     // Y el clic en un elemento del menu llega a su `Click` y cierra el menu.
     pulsar(&montado, &mut raton, &abrir.clone().upcast::<Control>());
     esperar(&montado, "el clic en «Abrir»", || abiertos.get() > 0);
-    esperar(&montado, "el menu cerrado", || menus_en_pantalla(&montado) == 0);
+    esperar(&montado, "el menu cerrado", || {
+        menus_en_pantalla(&montado) == 0
+    });
     assert_eq!(abiertos.get(), 1, "el clic deberia haber llegado una vez");
 }
 
