@@ -60,6 +60,23 @@ fn the_alternate_stack_keeps_its_whole_size_because_it_has_no_red_zone() {
 }
 
 #[test]
+fn an_auto_disarming_stack_still_takes_the_frame_that_disarms_it() {
+    // `SS_AUTODISARM` disarms the stack for the length of the handler, but
+    // the handler itself runs on it: the frame is placed on the stack as it
+    // was before `take_for_frame`. Placing it on the disarmed one put every
+    // such handler back on the interrupted stack (kselftest signal/sas,
+    // "SP is not on sigaltstack").
+    let mut alt = SignalStack {
+        flags: SignalStackFlags::AUTODISARM,
+        ..alt_stack()
+    };
+    let sp = STACK_TOP - 0x1000;
+    let was = alt.take_for_frame();
+    assert_eq!(sigframe_top(sp, &was, true), Some(ALT_BASE + ALT_SIZE));
+    assert_ne!(sigframe_top(sp, &alt, true), Some(ALT_BASE + ALT_SIZE));
+}
+
+#[test]
 fn sa_onstack_without_an_installed_stack_falls_back_to_the_current_one() {
     // A handler may carry SA_ONSTACK while the thread never called
     // `sigaltstack`. Linux runs it on the ordinary stack rather than

@@ -78,3 +78,17 @@ fn nesting_stops_at_thirty_two_levels() {
         Some(LxError::ENOSPC)
     );
 }
+
+#[test]
+fn the_last_number_handed_out_stays_after_its_task_is_reaped() {
+    // `/proc/loadavg`'s last field, read inside the namespace: kselftest
+    // proc-loadavg-001 forks, reaps, and expects the reaped child's pid.
+    let ns = child();
+    assert_eq!(ns.last_number(), Some(0));
+    ns.attach(9101, true).unwrap();
+    assert_eq!(ns.last_number(), Some(1));
+    ns.attach(9102, true).unwrap();
+    ns.detach(9102);
+    assert_eq!(ns.last_number(), Some(2));
+    assert_eq!(PidNamespace::initial().last_number(), None);
+}

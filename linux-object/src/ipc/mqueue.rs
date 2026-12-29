@@ -47,23 +47,12 @@ pub const MQ_PRIO_MAX: usize = 32768;
 pub const MQ_NAME_MAX: usize = 255;
 /// `PATH_MAX`: `getname` refuses a name this long or longer.
 pub const MQ_PATH_MAX: usize = 4096;
-/// `/proc/sys/fs/mqueue/msg_default`: `maxmsg` of a queue made without
-/// attributes.
-pub const DFLT_MAXMSG: usize = 10;
-/// `/proc/sys/fs/mqueue/msgsize_default`.
-pub const DFLT_MSGSIZE: usize = 8192;
-/// `/proc/sys/fs/mqueue/msg_max`: the most `maxmsg` without
-/// `CAP_SYS_RESOURCE`.
-pub const MSG_MAX: usize = 10;
-/// `/proc/sys/fs/mqueue/msgsize_max`.
-pub const MSGSIZE_MAX: usize = 8192;
 /// `HARD_MSGMAX`: the most `maxmsg` for anybody.
 pub const HARD_MSGMAX: usize = 65536;
 /// `HARD_MSGSIZEMAX`: the most `msgsize` for anybody.
 pub const HARD_MSGSIZEMAX: usize = 16 * 1024 * 1024;
-/// `/proc/sys/fs/mqueue/queues_max`: how many queues may exist at once
-/// without `CAP_SYS_RESOURCE` (`ENOSPC` past it).
-pub const QUEUES_MAX: usize = 256;
+mod limits;
+pub use limits::{MqLimit, MSGSIZE_DEFAULT, MSGSIZE_MAX, MSG_DEFAULT, MSG_MAX, QUEUES_MAX};
 /// `NOTIFY_COOKIE_LEN`: what a `SIGEV_THREAD` registration hands the kernel
 /// to send back on its netlink socket.
 pub const NOTIFY_COOKIE_LEN: usize = 32;
@@ -249,7 +238,7 @@ fn attr_ok(attr: &MqAttr, sys_resource: bool) -> LxResult<(usize, usize)> {
     let (most_msgs, most_size) = if sys_resource {
         (HARD_MSGMAX, HARD_MSGSIZEMAX)
     } else {
-        (MSG_MAX, MSGSIZE_MAX)
+        (MSG_MAX.get(), MSGSIZE_MAX.get())
     };
     if maxmsg > most_msgs || msgsize > most_size {
         return Err(LxError::EINVAL);
@@ -368,12 +357,12 @@ impl PosixMq {
     fn create(name: &str, mode: u32, attr: Option<MqAttr>, cred: &MqCred) -> LxResult<Arc<Self>> {
         let (maxmsg, msgsize) = match attr {
             Some(attr) => attr_ok(&attr, cred.sys_resource)?,
-            None => (DFLT_MAXMSG, DFLT_MSGSIZE),
+            None => limits::default_shape(),
         };
         let charged = rlimit_bytes(maxmsg, msgsize);
         {
             let mut acct = ACCOUNT.lock();
-            if acct.queues >= QUEUES_MAX && !cred.sys_resource {
+            if acct.queues >= QUEUES_MAX.get() && !cred.sys_resource {
                 return Err(LxError::ENOSPC);
             }
             let used = acct.bytes.get(&cred.ruid).copied().unwrap_or(0);

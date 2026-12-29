@@ -191,6 +191,16 @@ impl PidNamespace {
         Ok(n)
     }
 
+    /// The last number handed out here (`idr_get_cursor() - 1`), whether its
+    /// task is still alive or not; 0 before the first. `None` for the
+    /// machine's namespace, whose numbers are KoIDs.
+    pub fn last_number(&self) -> Option<u32> {
+        if self.is_initial() {
+            return None;
+        }
+        Some(self.table.lock().next.saturating_sub(1))
+    }
+
     /// Take `koid`'s numbers back, here and above (`free_pid`).
     pub fn detach(self: &Arc<Self>, koid: KoID) {
         let mut ns = self;
