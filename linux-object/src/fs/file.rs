@@ -2212,6 +2212,11 @@ impl FileLike for File {
                 report_enospc(&self.path, offset, buf.len(), size);
             }
             return r;
+        } else if inner.flags.is_append() {
+            // `pwrite(2)` BUGS: on an `O_APPEND` file the data goes at the
+            // end whatever `offset` says, and the file offset stays put.
+            let inode = inner.inode.clone();
+            append::locked(&*inode, |end| inner.write_at(end.ok_or(LxError::EIO)?, buf))
         } else {
             inner.write_at(offset, buf)
         };

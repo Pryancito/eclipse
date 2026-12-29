@@ -138,4 +138,26 @@ mod tests {
             assert!(record.iter().all(|b| *b == record[0]));
         }
     }
+
+    /// `pwrite` on an `O_APPEND` file appends, as Linux does whatever the
+    /// offset (xfstests generic/130), and leaves the file offset alone.
+    #[test]
+    fn a_pwrite_on_an_append_file_goes_at_the_end() {
+        let ramfs = RamFS::new();
+        let inode = ramfs
+            .root_inode()
+            .create("f", FileType::File, 0o644)
+            .unwrap();
+        inode.write_at(0, b"append to me\n").unwrap();
+        let file = File::new(
+            inode.clone(),
+            OpenFlags::RDWR | OpenFlags::APPEND,
+            String::from("/f"),
+        );
+        assert_eq!(FileLike::write_at(&*file, 0, b"aaaaaaaaaa"), Ok(10));
+        let mut bytes = [0u8; 32];
+        let n = inode.read_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes[..n], b"append to me\naaaaaaaaaa");
+        assert_eq!(file.seek(crate::fs::SeekFrom::Current(0)), Ok(0), "pwrite moved the offset");
+    }
 }
