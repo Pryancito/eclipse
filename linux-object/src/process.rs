@@ -69,6 +69,7 @@ pub use orphan_group::*;
 /// The capability sets and the rules that move them.
 mod capabilities;
 mod fd_table;
+mod thread_creds;
 pub use capabilities::*;
 mod acl_access;
 /// `oom_score_adj` and its floor, for `/proc/<pid>/oom_score_adj`.
@@ -721,7 +722,7 @@ impl NewChild for Process {
         // there is provably nobody to race (see there): every other thread of
         // the parent that wants it waits for the whole copy.
         let mut aspace = Some(linux_parent.aspace_lock().lock());
-        let linux_parent_inner = linux_parent.inner.lock();
+        let linux_parent_inner = linux_parent.lock_creds();
         // Child joins the parent's process group: copy the parent's *effective*
         // pgid so the inherited value is concrete even if the parent never
         // called setpgid (raw 0 → own pid). This is what makes a Ctrl-C reach a
@@ -1737,6 +1738,9 @@ struct LinuxProcessInner {
     /// asked for. ntpd, chrony and dumpcap (and libcap's `cap_setuid`) ask
     /// for it before they drop to their user.
     keep_caps: bool,
+    /// The other securebits (`PR_SET_SECUREBITS`), `SECBIT_KEEP_CAPS` being
+    /// `keep_caps`. Part of the thread's credentials (`thread_creds`).
+    securebits: u32,
     /// The `membarrier(MEMBARRIER_CMD_REGISTER_*)` commands this process
     /// has registered, as `GET_REGISTRATIONS` answers them: kept by `fork`
     /// (the mm is copied) and dropped by `execve` (`membarrier_exec_mmap`).
@@ -1772,6 +1776,8 @@ struct LinuxProcessInner {
     credentials: Credentials,
     /// What a path walk asks each directory, made for these credentials.
     searches: crate::fs::Searches,
+    /// The threads whose credentials moved on their own: see `thread_creds`.
+    thread_creds: thread_creds::ThreadCreds,
 }
 
 #[derive(Clone)]
@@ -2340,12 +2346,12 @@ impl LinuxProcess {
 
     /// `no_new_privs` flag (see Documentation/userspace-api/no_new_privs.rst).
     pub fn no_new_privs(&self) -> bool {
-        self.inner.lock().no_new_privs
+        self.lock_creds().no_new_privs
     }
 
     /// Set `no_new_privs`. One-way: the kernel never clears it once set.
     pub fn set_no_new_privs(&self) {
-        self.inner.lock().no_new_privs = true;
+        self.lock_creds_mut().no_new_privs = true;
     }
 
     /// Dumpable attribute (`prctl(PR_GET_DUMPABLE)`); defaults to
@@ -2382,12 +2388,12 @@ impl LinuxProcess {
 
     /// `prctl(PR_GET_KEEPCAPS)`.
     pub fn keep_caps(&self) -> bool {
-        self.inner.lock().keep_caps
+        self.lock_creds().keep_caps
     }
 
     /// Record `PR_SET_KEEPCAPS`.
     pub fn set_keep_caps(&self, on: bool) {
-        self.inner.lock().keep_caps = on;
+        self.lock_creds_mut().keep_caps = on;
     }
 
     /// Record `REGISTER_*` command bits for `membarrier`, and answer every
@@ -3303,19 +3309,19 @@ impl LinuxProcess {
 
     /// Get a snapshot of current credentials.
     pub fn credentials(&self) -> Credentials {
-        self.inner.lock().credentials.clone()
+        self.lock_creds().credentials.clone()
     }
 
     /// What a walk by this process asks each directory on its way, by its
     /// effective or its real ids: [`crate::fs::Searches::ask_as`].
     pub(crate) fn search_as(&self, use_effective: bool) -> Option<rcore_fs::vfs::Search> {
-        let inner = &mut *self.inner.lock();
+        let inner = &mut *self.lock_creds();
         inner.searches.ask_as(&inner.credentials, use_effective)
     }
 
     /// Get real uid.
     pub fn uid(&self) -> u32 {
-        self.inner.lock().credentials.ruid
+        self.lock_creds().credentials.ruid
     }
 
     /// This process's tasks in its real user's count ([`user_tasks`]).
@@ -3325,42 +3331,42 @@ impl LinuxProcess {
 
     /// Get effective uid.
     pub fn euid(&self) -> u32 {
-        self.inner.lock().credentials.euid
+        self.lock_creds().credentials.euid
     }
 
     /// Get saved uid.
     pub fn suid(&self) -> u32 {
-        self.inner.lock().credentials.suid
+        self.lock_creds().credentials.suid
     }
 
     /// Get real gid.
     pub fn gid(&self) -> u32 {
-        self.inner.lock().credentials.rgid
+        self.lock_creds().credentials.rgid
     }
 
     /// Get effective gid.
     pub fn egid(&self) -> u32 {
-        self.inner.lock().credentials.egid
+        self.lock_creds().credentials.egid
     }
 
     /// Get saved gid.
     pub fn sgid(&self) -> u32 {
-        self.inner.lock().credentials.sgid
+        self.lock_creds().credentials.sgid
     }
 
     /// Get the filesystem uid, the id every file access is checked against.
     pub fn fsuid(&self) -> u32 {
-        self.inner.lock().credentials.fsuid
+        self.lock_creds().credentials.fsuid
     }
 
     /// Get the filesystem gid.
     pub fn fsgid(&self) -> u32 {
-        self.inner.lock().credentials.fsgid
+        self.lock_creds().credentials.fsgid
     }
 
     /// Get supplementary groups.
     pub fn groups(&self) -> Vec<u32> {
-        self.inner.lock().credentials.groups.clone()
+        self.lock_creds().credentials.groups.clone()
     }
 
     /// Get umask.
@@ -3373,6 +3379,10 @@ impl LinuxProcess {
         let mut inner = self.inner.lock();
         let old = inner.credentials.umask;
         inner.credentials.umask = mask & 0o777;
+        // The `fs_struct`'s, shared by every thread (see `thread_creds`).
+        for c in inner.thread_creds.values_mut() {
+            c.credentials.umask = mask & 0o777;
+        }
         old
     }
 
@@ -3391,12 +3401,12 @@ impl LinuxProcess {
     /// `ping` it has no capabilities and rebooting for it anyway. So both
     /// read the one set the credentials keep.
     pub fn capable(&self, cap: u32) -> bool {
-        self.inner.lock().credentials.capable(cap)
+        self.lock_creds().credentials.capable(cap)
     }
 
     /// The capability sets, as `capget(2)` and `/proc/<pid>/status` show them.
     pub fn capabilities(&self) -> Capabilities {
-        self.inner.lock().credentials.caps
+        self.lock_creds().credentials.caps
     }
 
     /// Run `change` on the capability sets under the process lock, keeping
@@ -3406,7 +3416,7 @@ impl LinuxProcess {
         &self,
         change: impl FnOnce(&mut Capabilities) -> LxResult,
     ) -> LxResult {
-        capabilities::change(&mut self.inner.lock().credentials.caps, change)
+        capabilities::change(&mut self.lock_creds_mut().credentials.caps, change)
     }
 
     /// Apply umask to file creation mode.
@@ -3974,7 +3984,7 @@ impl LinuxProcess {
     /// mount that was mounted `nosuid`, which is the whole of what that option
     /// buys and the reason `/tmp` and `/dev/shm` are mounted with it.
     pub fn apply_exec_metadata(&self, metadata: &Metadata, may_suid: bool) -> bool {
-        self.inner.lock().apply_exec_ids(
+        self.lock_creds_mut().apply_exec_ids(
             metadata.mode,
             metadata.uid as u32,
             metadata.gid as u32,
@@ -3998,7 +4008,7 @@ impl LinuxProcess {
     /// which of the three user ids `AT_UID` means (the real one -- `AT_EUID`
     /// is the effective one) or that the block has to agree with itself.
     pub fn aux_identity(&self, privileged: bool) -> AuxIdentity {
-        self.inner.lock().aux_identity(privileged)
+        self.lock_creds().aux_identity(privileged)
     }
 
     /// What `execve` must make the PROCESS forget, once the old address space
@@ -4013,13 +4023,13 @@ impl LinuxProcess {
         self.aio.clear();
         // The old attachments come out under the lock and are dropped after
         // it: dropping them locks each segment (see `ShmProc`).
-        let old_attachments = self.inner.lock().reset_for_exec(privileged);
+        let old_attachments = self.lock_creds_mut().reset_for_exec(privileged);
         drop(old_attachments);
     }
 
     /// Set supplementary groups.
     pub fn set_groups(&self, groups: Vec<u32>) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         inner.credentials.groups = groups;
         // `kern_setgroups()` calls `setsugid(p)` unconditionally -- it does
         // not compare the lists first, and neither does this.
@@ -4028,7 +4038,7 @@ impl LinuxProcess {
 
     /// Set uid according to current privileges.
     pub fn set_uid(&self, uid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETUID);
         if privileged {
@@ -4050,7 +4060,7 @@ impl LinuxProcess {
 
     /// Set gid according to current privileges.
     pub fn set_gid(&self, gid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETGID);
         if privileged {
@@ -4071,7 +4081,7 @@ impl LinuxProcess {
 
     /// Set real/effective uid.
     pub fn set_reuid(&self, ruid: u32, euid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETUID);
         if !privileged {
@@ -4101,7 +4111,7 @@ impl LinuxProcess {
 
     /// Set real/effective gid.
     pub fn set_regid(&self, rgid: u32, egid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETGID);
         if !privileged {
@@ -4130,7 +4140,7 @@ impl LinuxProcess {
 
     /// Set real/effective/saved uid.
     pub fn set_resuid(&self, ruid: u32, euid: u32, suid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETUID);
         if !privileged {
@@ -4156,7 +4166,7 @@ impl LinuxProcess {
 
     /// Set real/effective/saved gid.
     pub fn set_resgid(&self, rgid: u32, egid: u32, sgid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETGID);
         if !privileged {
@@ -4192,7 +4202,7 @@ impl LinuxProcess {
     /// with the privilege it believes it just put down. That is what this
     /// used to do.
     pub fn set_fsuid(&self, uid: u32) -> u32 {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let c = inner.credentials.clone();
         // `if (!uid_valid(kuid)) return old_fsuid;` -- `(uid_t)-1` is not a
         // user id, so `setfsuid(-1)` is the pure query, and an id that is
@@ -4204,10 +4214,12 @@ impl LinuxProcess {
         if Self::setfsid_allowed(c.ruid, c.euid, c.suid, c.fsuid, uid) || c.own_capable(CAP_SETUID)
         {
             inner.credentials.fsuid = uid;
-            inner
-                .credentials
-                .caps
-                .follow_setfsuid(c.view_uid(c.fsuid), c.view_uid(uid));
+            if inner.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
+                inner
+                    .credentials
+                    .caps
+                    .follow_setfsuid(c.view_uid(c.fsuid), c.view_uid(uid));
+            }
             // `commit_creds()` treats a move of `fsuid` alone exactly like a
             // `set*id`: `if (!uid_eq(new->fsuid, old->fsuid) || ...)
             // set_dumpable(task->mm, suid_dumpable); task->pdeath_signal =
@@ -4223,7 +4235,7 @@ impl LinuxProcess {
     /// `setfsgid(2)`: the group half of [`Self::set_fsuid`], with
     /// `CAP_SETGID` in place of `CAP_SETUID`.
     pub fn set_fsgid(&self, gid: u32) -> u32 {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let c = inner.credentials.clone();
         if gid == NO_ID || gid == c.fsgid {
             return c.fsgid;
@@ -4789,9 +4801,11 @@ impl LinuxProcessInner {
         // Root is uid 0 of the image's own user namespace.
         let c = &self.credentials;
         let (ruid, euid) = (c.view_uid(c.ruid), c.view_uid(c.euid));
+        let setid = c.euid != c.ruid || c.egid != c.rgid;
+        let noroot = self.securebits & SECBIT_NOROOT != 0;
         self.credentials
             .caps
-            .follow_exec(ruid, euid, self.no_new_privs);
+            .follow_exec_with(ruid, euid, self.no_new_privs, noroot, setid);
 
         // `do_execve()` asks the same three questions to decide FreeBSD's
         // `P_SUGID`: `setsugid(p)` when the image granted an id, and
@@ -4835,7 +4849,9 @@ impl LinuxProcessInner {
             view([before[0], before[1], before[2]]),
             view([c.ruid, c.euid, c.suid]),
         );
-        c.caps.follow_setuid(old, new, self.keep_caps);
+        if self.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
+            c.caps.follow_setuid(old, new, self.keep_caps);
+        }
 
         // `commit_creds()`:
         //
@@ -5048,6 +5064,9 @@ impl LinuxProcessInner {
             signal_actions: self.signal_actions.clone(),
             credentials: self.credentials.clone(),
             searches: Default::default(),
+            // The child has one thread, with the forking thread's set, which
+            // the parent's lock put in `credentials` (`lock_creds`).
+            thread_creds: Default::default(),
             pgid,
             sid,
             ctty: self.ctty.forked(),
@@ -5062,6 +5081,7 @@ impl LinuxProcessInner {
             personality: self.personality,
             thp_disable: self.thp_disable,
             keep_caps: self.keep_caps,
+            securebits: self.securebits,
             membarrier: self.membarrier,
             // The heap. `fork` copies the address space, so the heap is there
             // in the child -- but the bookkeeping that says where it ends was
