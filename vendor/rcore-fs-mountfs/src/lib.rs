@@ -790,6 +790,15 @@ impl INode for MNode {
         self.inode.preallocate(offset, len)
     }
 
+    fn birth_time(&self) -> Option<Timespec> {
+        self.inode.birth_time()
+    }
+
+    fn find_by_ino(&self, ino: usize) -> Option<Result<Arc<dyn INode>>> {
+        let found = self.inode.find_by_ino(ino)?;
+        Some(found.map(|n| MNode::from_backing(self.vfs.clone(), n) as Arc<dyn INode>))
+    }
+
     fn fs_flags(&self) -> Option<u32> {
         self.inode.fs_flags()
     }
