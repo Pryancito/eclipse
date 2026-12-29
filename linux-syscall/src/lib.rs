@@ -1128,8 +1128,6 @@ impl Syscall<'_> {
             //            Sys::INIT_MODULE => self.sys_init_module(a0.into(), a1 as usize, a2.into()),
             Sys::FINIT_MODULE => self.unimplemented("finit_module", Err(LxError::ENOSYS)),
             //            Sys::DELETE_MODULE => self.sys_delete_module(a0.into(), a1 as u32),
-            #[cfg(not(target_arch = "aarch64"))]
-            Sys::BLOCK_IN_KERNEL => self.sys_block_in_kernel(),
             // Custom `eclipse_dns_query` is only in the x86_64 syscall table.
             #[cfg(target_arch = "x86_64")]
             Sys::ECLIPSE_DNS_QUERY => {

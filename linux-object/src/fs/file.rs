@@ -1560,6 +1560,10 @@ impl File {
         if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
+        if super::seeks_to_zero(&*self.inner.read().inode) {
+            self.inner.write().offset = 0;
+            return Ok(0);
+        }
         // A file written out when it is read has no end to seek from
         // (`seq_lseek`). Asked with no lock held: writing out
         // `/proc/self/fdinfo/N` of this very descriptor reads its flags.

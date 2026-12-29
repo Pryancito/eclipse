@@ -3540,3 +3540,13 @@ mod unmount_tests;
 
 #[cfg(test)]
 mod auto_root_tests;
+
+/// `/dev/null`, `/dev/zero` and `/dev/full`: `null_lseek` in Linux's
+/// `drivers/char/mem.c` puts the position back to 0 and answers 0, whatever
+/// the offset and whence. They checked it as on a file, and a seek to a
+/// negative offset was `EINVAL` (stress-ng `full` failed).
+pub(crate) fn seeks_to_zero(inode: &dyn INode) -> bool {
+    inode.downcast_ref::<NullINode>().is_some()
+        || inode.downcast_ref::<ZeroINode>().is_some()
+        || inode.downcast_ref::<FullINode>().is_some()
+}

@@ -202,3 +202,27 @@ fn a_seek_of_zero_reports_the_position_without_moving_it() {
     assert_eq!(File::seek(&f, SeekFrom::Current(0)).unwrap(), 37);
     assert_eq!(File::seek(&f, SeekFrom::Current(0)).unwrap(), 37);
 }
+
+/// `null_lseek`: any seek on `/dev/null`, `/dev/zero` or `/dev/full` puts
+/// the position at 0 and answers 0, a negative or huge one too (stress-ng
+/// `full` seeks to random offsets and counted the `EINVAL` as a failure).
+#[test]
+fn a_seek_on_the_memory_devices_is_always_zero() {
+    use rcore_fs_devfs::special::{FullINode, NullINode, ZeroINode};
+    let inodes: [Arc<dyn INode>; 3] = [
+        Arc::new(NullINode::new()),
+        Arc::new(ZeroINode::new()),
+        Arc::new(FullINode::new()),
+    ];
+    for inode in inodes {
+        let f = File::new(inode, OpenFlags::RDWR, String::from("/dev/x"));
+        for pos in [
+            SeekFrom::Start(-2_778_283_973_742_847_355i64 as u64),
+            SeekFrom::Current(-3_525_463_877_960_286_184),
+            SeekFrom::End(-1),
+            SeekFrom::Start(12345),
+        ] {
+            assert_eq!(f.seek(pos), Ok(0));
+        }
+    }
+}

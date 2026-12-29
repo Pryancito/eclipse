@@ -1560,3 +1560,17 @@ fn a_named_but_unimplemented_syscall_is_reported_once() {
         "not reported through the bitmap"
     );
 }
+
+/// 600 was zCore's `block_in_kernel`, "JUST FOR TEST": a spin loop in the
+/// kernel that never returned. Any process could call it, and with one
+/// call per CPU the machine was gone (stress-ng `enosys`, which tries every
+/// number, hung it). It is a number with nothing behind it now.
+#[cfg(not(target_arch = "aarch64"))]
+#[test]
+fn syscall_600_is_enosys_and_not_a_loop_in_the_kernel() {
+    let proc = a_process(45_536, "dispatch-600", "dispatch_600");
+    let ret = on_a_thread(&proc, |sys| {
+        Box::pin(async move { by_number(sys, 600, [0; 6]).await })
+    });
+    assert_eq!(ret, -(LxError::ENOSYS as isize));
+}
