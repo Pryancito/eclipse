@@ -977,7 +977,10 @@ impl Syscall<'_> {
             file.seek(SeekFrom::Current(0))?;
             let pos = match linux_object::fs::eclipsefs_seek(file, whence, offset) {
                 Some(r) => r?,
-                None => seek_data_hole_generic(file.metadata()?.size as u64, whence, offset)?,
+                None => match linux_object::fs::seek_data_hole_of(file, whence == SEEK_DATA, offset) {
+                    Some(r) => r?,
+                    None => seek_data_hole_generic(file.metadata()?.size as u64, whence, offset)?,
+                },
             };
             file.seek(SeekFrom::Start(pos))?;
             return Ok(pos as usize);

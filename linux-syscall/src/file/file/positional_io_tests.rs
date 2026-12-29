@@ -520,3 +520,26 @@ fn a_preadv_past_one_chunk_reads_the_whole_request() {
         })
     });
 }
+
+/// `lseek(SEEK_DATA)` and `SEEK_HOLE` find the hole a tmpfs file has, as
+/// `shmem_file_llseek` does: the whole file was data before, and
+/// xfstests' seek_sanity_test (generic/285, 436, 445) refused to go on.
+#[test]
+fn seek_data_and_seek_hole_find_a_tmpfs_hole() {
+    const SEEK_DATA: usize = 3;
+    const SEEK_HOLE: usize = 4;
+    let proc = a_process(49_921, "pio-hole", "pio_hole");
+    let dir_path = String::from("/pio_hole");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            let fd = FileDesc::from(a_file_with(&lp, &dir_path, b""));
+            let file = lp.get_file(fd).unwrap();
+            file.inode().write_at(8192, b"data").unwrap();
+            assert_eq!(sys.sys_lseek(fd, 0, SEEK_DATA), Ok(8192), "past the hole");
+            assert_eq!(sys.sys_lseek(fd, 0, SEEK_HOLE), Ok(0), "the hole at the start");
+            assert_eq!(sys.sys_lseek(fd, 8192, SEEK_HOLE), Ok(8196), "the end is a hole");
+            assert_eq!(sys.sys_lseek(fd, 8196, SEEK_DATA), Err(LxError::ENXIO));
+        })
+    });
+}

@@ -163,6 +163,8 @@ impl INode for FlaggedINode {
             fn entries(&self) -> Option<Result<alloc::sync::Arc<dyn rcore_fs::vfs::ListedEntries>>>;
             fn io_control(&self, cmd: u32, data: usize) -> Result<usize>;
             fn mmap(&self, area: MMapArea) -> Result<()>;
+            fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>>;
+            fn device_number(&self) -> Option<usize>;
         }
     }
 

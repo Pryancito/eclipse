@@ -345,6 +345,36 @@ impl PagedBytes {
         self.blocks.len()
     }
 
+    /// Where `lseek(SEEK_DATA)` (`data`) or `lseek(SEEK_HOLE)` from `offset`
+    /// lands, a block at a time as `mapping_seek_hole_data` goes a page at a
+    /// time: `None` past the end, or when no data follows. The end of the
+    /// file is a hole.
+    fn seek_data_hole(&self, data: bool, offset: usize) -> Option<usize> {
+        if offset >= self.len {
+            return None;
+        }
+        let first = offset / BLOCK;
+        let at = if data {
+            let k = *self.blocks.range(first..).next()?.0;
+            k * BLOCK
+        } else {
+            let mut k = first;
+            for (&key, _) in self.blocks.range(first..) {
+                if key != k {
+                    break;
+                }
+                k += 1;
+            }
+            k * BLOCK
+        };
+        let at = at.max(offset);
+        match (data, at < self.len) {
+            (true, true) => Some(at),
+            (true, false) => None,
+            (false, _) => Some(at.min(self.len)),
+        }
+    }
+
     /// An empty file charged to `limit`.
     fn limited(limit: Option<Arc<Limit>>) -> Self {
         Self {
@@ -750,6 +780,24 @@ impl LockedINode {
 }
 
 impl INode for LockedINode {
+    fn device_number(&self) -> Option<usize> {
+        let file = self.0.read();
+        match file.extra.type_ {
+            FileType::CharDevice | FileType::BlockDevice if file.extra.rdev != 0 => {
+                Some(file.extra.rdev)
+            }
+            _ => None,
+        }
+    }
+
+    fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>> {
+        let file = self.0.read();
+        if file.extra.type_ != FileType::File {
+            return None;
+        }
+        Some(file.content.seek_data_hole(data, offset))
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         self.read_at_atime(offset, buf, AtimeMode::Relatime)
     }

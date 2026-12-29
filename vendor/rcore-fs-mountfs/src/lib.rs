@@ -808,6 +808,14 @@ impl INode for MNode {
         self.inode.mmap(area)
     }
 
+    fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>> {
+        self.inode.seek_data_hole(data, offset)
+    }
+
+    fn device_number(&self) -> Option<usize> {
+        self.inode.device_number()
+    }
+
     /// A magic link leads where it leads from wherever it is mounted:
     /// `/proc/<pid>/fd/N` is reached through the mount of `/proc` by a link
     /// such as `/dev/stdin`.

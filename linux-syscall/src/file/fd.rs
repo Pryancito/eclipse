@@ -966,6 +966,12 @@ impl Syscall<'_> {
             // cloning and single-client devices are not claimed by one.
             // `/dev/tty` reached by any name is the caller's terminal
             // (`tty_open_current_tty`), never a terminal it takes.
+            // A node that only names a device (`mknod` on a tmpfs) opens
+            // that device (`chrdev_open`), or `ENXIO` when there is none.
+            let inode = match inode.device_number().filter(|_| !flags.is_path()) {
+                Some(rdev) => linux_object::fs::device_of_number(rdev).ok_or(LxError::ENXIO)?,
+                None => inode,
+            };
             let dev_tty = !flags.is_path() && linux_object::fs::ctty::is_dev_tty(&*inode);
             let inode = if flags.is_path() {
                 inode
@@ -1633,6 +1639,8 @@ mod open_wiring_tests;
 
 #[cfg(test)]
 mod fifo_tests;
+#[cfg(test)]
+mod mknod_device_tests;
 #[cfg(test)]
 mod memfd_seal_open_tests;
 

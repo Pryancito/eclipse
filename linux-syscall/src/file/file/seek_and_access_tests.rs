@@ -131,7 +131,9 @@ fn a_process_with_a_file(pid: KoID, name: &str) -> (Arc<Process>, i32) {
         .root_inode()
         .create("seekable", FileType::File, 0o644)
         .unwrap();
-    inode.resize(THE_SIZE).unwrap();
+    // Written, not resized: a tmpfs knows its holes now, and a file it was
+    // only stretched to is one hole from end to end.
+    inode.write_at(0, &alloc::vec![1u8; THE_SIZE]).unwrap();
     let fd: i32 = lp
         .add_file(File::new(inode, OpenFlags::RDWR, String::from("/seekable")))
         .unwrap()
