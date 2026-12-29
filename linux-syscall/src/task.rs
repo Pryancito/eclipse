@@ -1156,6 +1156,18 @@ impl Syscall<'_> {
             pidfd_slot,
             child_tid,
         ) {
+            Ok(tid) if clone_flags.contains(CloneFlags::VFORK) => {
+                // `CLONE_THREAD | CLONE_VFORK`: the caller sleeps until the
+                // new thread ends (or its `execve` ends every other thread),
+                // killably, as `wait_for_vfork_done()` does for a process.
+                let obj: Arc<dyn KernelObject> = new_thread.clone();
+                let _ = killable_on(
+                    &self.thread.inner(),
+                    obj.wait_signal(Signal::THREAD_TERMINATED),
+                )
+                .await;
+                Ok(tid)
+            }
             Ok(tid) => Ok(tid),
             Err(e) => {
                 new_thread.terminate_abandoned();
