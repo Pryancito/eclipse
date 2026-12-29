@@ -62,7 +62,7 @@ fn que_se_vea(c: Rgb, fondo: Rgb) -> Rgb {
     }
 }
 
-fn mezcla(a: Rgb, b: Rgb, k: f32) -> Rgb {
+pub fn mezcla(a: Rgb, b: Rgb, k: f32) -> Rgb {
     let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * k).round() as u8;
     (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
 }
@@ -81,8 +81,11 @@ pub fn ancho_de_titulo(t: &str) -> f32 {
     ancho_de(t, LETRA) + 2.0 * AIRE_DE_TITULO
 }
 
+/// Lo que ocupa `t` pintado: cada letra avanza pixeles enteros, y contando los
+/// decimales el cursor de una caja se quedaba encima de la ultima.
 fn ancho_de(t: &str, px: f32) -> f32 {
-    t.chars().count() as f32 * px * TEXT_ADVANCE
+    let letra = lunarbar::draw::Canvas::px_advance(px as i32);
+    t.chars().count() as f32 * letra as f32
 }
 
 /// Donde empieza y donde acaba cada titulo de una tira.
@@ -126,9 +129,14 @@ pub fn linea_en(el: &Elemento, y: f32) -> Option<usize> {
 
 /// Por donde anda la bola de un deslizador, y a que valor corresponde un sitio.
 fn rail(el: &Elemento) -> (f32, f32) {
-    // El numero va a la derecha, con sitio para el mas largo de los dos.
-    let largo = |v: f32| el.en_su_paso(v).chars().count();
-    let letras = largo(el.maximo).max(largo(el.minimo)) as f32;
+    // El numero va a la derecha, con sitio para el mas largo que pueda poner:
+    // de 0 a 4 son una cifra, y por el medio hay un 2.84.
+    let paso = (el.maximo - el.minimo) / 100.0;
+    let letras = [el.minimo, el.minimo + paso, el.maximo - paso, el.maximo]
+        .map(|v| el.en_su_paso(v).chars().count())
+        .into_iter()
+        .max()
+        .unwrap_or(1) as f32;
     let numero = letras * LETRA * TEXT_ADVANCE + 12.0;
     (el.x + 9.0, (el.ancho - 18.0 - numero).max(20.0))
 }
@@ -313,7 +321,9 @@ fn entrada<L: Lienzo + ?Sized>(cv: &mut L, el: &Elemento, n: usize, est: &Estado
 
     let px = if el.tam > 0.0 { el.letra() } else { LETRA }.min(el.alto * 0.6);
     let (x, medio) = (el.x + 11.0, el.y + el.alto / 2.0);
-    let caben = ((el.ancho - 24.0) / (px * TEXT_ADVANCE)).floor().max(1.0) as usize;
+    let caben = ((el.ancho - 24.0) / ancho_de("0", px).max(1.0))
+        .floor()
+        .max(1.0) as usize;
     let dice = est.valor(&el.nombre).unwrap_or("");
     let largo = dice.chars().count();
     // Se ve el final, que es donde se esta escribiendo.

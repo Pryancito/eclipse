@@ -37,7 +37,7 @@ const PAGINAS: &str = "paginas";
 
 /// Las formas que se ponen dentro de una caja diciendo solo que son: el sitio
 /// y el tamaño los pone Helios.
-pub const HOJAS: [Tipo; 13] = [
+pub const HOJAS: [Tipo; 16] = [
     Tipo::Texto,
     Tipo::Campo,
     Tipo::Boton,
@@ -51,10 +51,13 @@ pub const HOJAS: [Tipo; 13] = [
     Tipo::Traza,
     Tipo::Barra,
     Tipo::Grafica,
+    Tipo::Formula,
+    Tipo::Curva,
+    Tipo::Trazo,
 ];
 
 /// Las formas que se dibujan con coordenadas.
-pub const DIBUJOS: [Tipo; 10] = [
+pub const DIBUJOS: [Tipo; 13] = [
     Tipo::Texto,
     Tipo::Rect,
     Tipo::Marco,
@@ -62,6 +65,9 @@ pub const DIBUJOS: [Tipo; 10] = [
     Tipo::Anillo,
     Tipo::Linea,
     Tipo::Poligono,
+    Tipo::Trazo,
+    Tipo::Curva,
+    Tipo::Formula,
     Tipo::Barra,
     Tipo::Grafica,
     Tipo::Traza,
@@ -255,10 +261,38 @@ pub fn completa_los_teclados(els: &mut Vec<Elemento>) -> Vec<String> {
         let calcula = todos
             .iter()
             .any(|el| el.accion() == Some(Accion::Calcula) && el.destino.trim() == d);
-        let igual = cifras.count() >= 8 && signos.count() >= 2 && !calcula;
-        faltan.push((!hay.contains(&d.as_str()), igual, d));
+        let es_calculadora = cifras.count() >= 8 && signos.count() >= 2;
+        // La misma mañana otra salio con «=» y sin «+».
+        let suma = es_calculadora && !todos.iter().any(|el| el.texto.trim() == "+");
+        faltan.push((
+            !hay.contains(&d.as_str()),
+            suma,
+            es_calculadora && !calcula,
+            d,
+        ));
     }
-    for (pantalla, igual, d) in faltan {
+    for (pantalla, suma, igual, d) in faltan {
+        if suma {
+            if let Some(v) = la_de_las_teclas(els, &d) {
+                let signo =
+                    |el: &&Elemento| matches!(el.valor.trim(), "-" | "−" | "/" | "÷" | "*" | "×");
+                let antes = v
+                    .iter()
+                    .position(|el| el.accion() == Some(Accion::Calcula))
+                    .unwrap_or(v.len());
+                if let Some(otra) = v.iter().find(signo).cloned() {
+                    v.insert(
+                        antes,
+                        Elemento {
+                            texto: "+".into(),
+                            valor: "+".into(),
+                            ..otra
+                        },
+                    );
+                    dicho.push(format!("«{d}» could not add, and now it has a «+»"));
+                }
+            }
+        }
         if igual {
             let tecla = Elemento {
                 tipo: Tipo::Boton.nombre().into(),
@@ -524,6 +558,10 @@ fn natural(el: &Elemento) -> (f32, f32) {
         Some(Tipo::Juego) => (260.0, 260.0),
         Some(Tipo::Barra) => (200.0, 18.0),
         Some(Tipo::Grafica | Tipo::Traza) => (260.0, 100.0),
+        Some(Tipo::Formula) => (360.0, 240.0),
+        Some(Tipo::Curva) => (220.0, 220.0),
+        // El que ya trae su sitio, que es el de un dibujo, lo conserva.
+        Some(Tipo::Trazo) if el.ancho <= 0.0 => (120.0, 120.0),
         _ => (el.ancho, el.alto),
     };
     let suyo = |v: f32, min: f32| {
@@ -558,7 +596,14 @@ fn crece(el: &Elemento) -> f32 {
             el.hijos.iter().map(crece).fold(0.0, f32::max)
         }
         _ => match el.clase() {
-            Some(Tipo::Lista | Tipo::Juego | Tipo::Traza | Tipo::Grafica) => 1.0,
+            Some(
+                Tipo::Lista
+                | Tipo::Juego
+                | Tipo::Traza
+                | Tipo::Grafica
+                | Tipo::Formula
+                | Tipo::Curva,
+            ) => 1.0,
             _ => 0.0,
         },
     }

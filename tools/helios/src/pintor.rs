@@ -16,8 +16,10 @@ use crate::escena::{
     color, Elemento, Escena, Lectura, Serie, Tipo, MAX_MUESTRAS, MAX_TAM, MIN_TAM, TAM,
 };
 use crate::estado::Estado;
+use crate::formula::{Nombres, Queja};
 use crate::medidas::Medidas;
 use lunarbar::draw::{Canvas, Rgb};
+use lunarbar::i18n::Lang;
 
 /// What a scene is painted onto.
 ///
@@ -325,6 +327,81 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
                 girar(&mut p, cx, cy, giro);
                 cv.poly(&p, c, a);
             }
+            Tipo::Formula => formula(
+                cv,
+                el,
+                &Tinta { c, a, d: (dx, dy) },
+                m,
+                est,
+                (fondo, frente),
+            ),
+            Tipo::Curva => {
+                let caja = (
+                    el.x + dx,
+                    el.y + dy,
+                    el.x + dx + el.ancho,
+                    el.y + dy + el.alto,
+                );
+                let de = Nombres { est, m: Some(m) };
+                match crate::formula::curva(el, caja, t as f64, de) {
+                    Ok(mut v) => {
+                        for p in v.iter_mut().flatten() {
+                            let mut uno = [*p];
+                            girar(&mut uno, cx, cy, giro);
+                            *p = uno[0];
+                        }
+                        if el.grosor > 0.0 {
+                            // Un deslizador puede sacarla de su caja, y ahi se
+                            // corta; la que gira se sale por las esquinas.
+                            let orilla = if giro == 0.0 {
+                                1.0
+                            } else {
+                                el.ancho.max(el.alto)
+                            };
+                            let caja = (
+                                caja.0 - orilla,
+                                caja.1 - orilla,
+                                caja.2 + orilla,
+                                caja.3 + orilla,
+                            );
+                            for tr in crate::formula::corta(&v, caja) {
+                                cv.polyline(&tr, el.grosor, c, a);
+                            }
+                        } else {
+                            let v = v.into_iter().flatten().collect();
+                            for p in crate::trazo::relleno(vec![v]) {
+                                cv.poly(&p, c, a);
+                            }
+                        }
+                    }
+                    Err(e) => queja(cv, el, (dx, dy), &e, frente),
+                }
+            }
+            Tipo::Trazo => {
+                let caja = (
+                    el.x + dx,
+                    el.y + dy,
+                    el.x + dx + el.ancho,
+                    el.y + dy + el.alto,
+                );
+                let mut v = crate::trazo::puntos(&el.camino, caja);
+                for (p, _) in &mut v {
+                    girar(p, cx, cy, giro);
+                }
+                if el.grosor > 0.0 {
+                    for (mut p, cerrado) in v {
+                        if cerrado {
+                            p.push(p[0]);
+                        }
+                        cv.polyline(&p, el.grosor, c, a);
+                    }
+                } else {
+                    let v = v.into_iter().map(|(p, _)| p).collect();
+                    for p in crate::trazo::relleno(v) {
+                        cv.poly(&p, c, a);
+                    }
+                }
+            }
             Tipo::Barra => barra(cv, el, m, &Tinta { c, a, d: (dx, dy) }, fondo),
             Tipo::Grafica => grafica(cv, el, m, &Tinta { c, a, d: (dx, dy) }),
             Tipo::Traza => traza(cv, el, est, &Tinta { c, a, d: (dx, dy) }),
@@ -360,6 +437,119 @@ struct Tinta {
     c: (u8, u8, u8),
     a: f32,
     d: (f32, f32),
+}
+
+/// Por que no se dibuja una formula, donde iria: se esta escribiendo ahi al
+/// lado y es lo que hay que leer. Sin motivo es que todavia no hay nada.
+fn queja<L: Lienzo + ?Sized>(cv: &mut L, el: &Elemento, d: (f32, f32), que: &Queja, c: Rgb) {
+    static IDIOMA: std::sync::OnceLock<Lang> = std::sync::OnceLock::new();
+    let que = que.dice(*IDIOMA.get_or_init(Lang::current));
+    let px = 13.0f32;
+    let caben = ((el.ancho - 16.0) / (px * lunarbar::draw::TEXT_ADVANCE)).max(1.0) as usize;
+    let letras: Vec<char> = que.chars().collect();
+    let filas = ((el.alto - 12.0) / 18.0).max(1.0) as usize;
+    for (i, l) in letras.chunks(caben).take(filas).enumerate() {
+        let l: String = l.iter().collect();
+        let y = el.y + d.1 + 8.0 + 18.0 * i as f32;
+        cv.text_px(l.trim(), (el.x + d.0 + 8.0) as i32, y as i32, px as i32, c);
+    }
+}
+
+/// El color de cada formula de una misma grafica: el suyo, y despues otros que
+/// se distinguen de el y entre si.
+fn color_de_la(n: usize, c: Rgb) -> Rgb {
+    match n {
+        0 => c,
+        1 => (0xff, 0xb4, 0x54),
+        2 => (0xff, 0x6b, 0x9d),
+        _ => (0x7c, 0xe3, 0x8b),
+    }
+}
+
+/// Una formula en su caja, y si va entre las demas cosas de la ventana, con su
+/// cuadricula, sus ejes y sus numeros.
+fn formula<L: Lienzo + ?Sized>(
+    cv: &mut L,
+    el: &Elemento,
+    ti: &Tinta,
+    m: &Medidas,
+    est: &Estado,
+    (fondo, frente): (Rgb, Rgb),
+) {
+    let (x, y) = (el.x + ti.d.0, el.y + ti.d.1);
+    let caja = (x, y, x + el.ancho, y + el.alto);
+    if el.ejes {
+        let tenue = |k: f32| crate::controles::mezcla(fondo, frente, k);
+        cv.round_rect_a(
+            x as i32,
+            y as i32,
+            el.ancho as i32,
+            el.alto as i32,
+            4,
+            tenue(0.03),
+            1.0,
+        );
+        let (dx, dy) = ((el.hasta - el.desde) as f64, (el.arriba - el.abajo) as f64);
+        let en_x = |v: f64| x + el.ancho * ((v - el.desde as f64) / dx) as f32;
+        let en_y = |v: f64| y + el.alto * (1.0 - ((v - el.abajo as f64) / dy) as f32);
+        // Cada numero con las cifras que tiene su paso, y ninguna mas.
+        let dicho = |v: &[f64], n: f64| {
+            let paso = v.get(1).map_or(1.0, |b| b - v[0]);
+            let cifras = (-paso.log10().floor()).clamp(0.0, 6.0) as usize;
+            format!("{:.cifras$}", if n.abs() < paso / 1e3 { 0.0 } else { n })
+        };
+        let rayas_x = crate::formula::rayas(el.desde as f64, el.hasta as f64);
+        let rayas_y = crate::formula::rayas(el.abajo as f64, el.arriba as f64);
+        let cero = |v: f64, d: f64| v.abs() < d * 1e-6;
+        const PX: f32 = 11.0;
+        for v in &rayas_x {
+            let px = en_x(*v);
+            let k = if cero(*v, dx) { 0.35 } else { 0.10 };
+            cv.polyline(&[(px, caja.1), (px, caja.3)], 1.0, tenue(k), 1.0);
+            let s = dicho(&rayas_x, *v);
+            let ancho = s.chars().count() as f32 * PX * lunarbar::draw::TEXT_ADVANCE;
+            if px + 4.0 + ancho < caja.2 {
+                cv.text_px(
+                    &s,
+                    (px + 3.0) as i32,
+                    (caja.3 - PX * 1.4) as i32,
+                    PX as i32,
+                    tenue(0.45),
+                );
+            }
+        }
+        for v in &rayas_y {
+            let py = en_y(*v);
+            let k = if cero(*v, dy) { 0.35 } else { 0.10 };
+            cv.polyline(&[(caja.0, py), (caja.2, py)], 1.0, tenue(k), 1.0);
+            // La de abajo caeria encima de los numeros de la otra escala.
+            if py - PX * 1.4 > caja.1 && py < caja.3 - PX * 1.6 {
+                let s = dicho(&rayas_y, *v);
+                cv.text_px(
+                    &s,
+                    (caja.0 + 4.0) as i32,
+                    (py - PX * 1.3) as i32,
+                    PX as i32,
+                    tenue(0.45),
+                );
+            }
+        }
+    }
+    let g = if el.grosor == 0.0 { GROSOR } else { el.grosor };
+    let de = Nombres { est, m: Some(m) };
+    for (n, f) in crate::formula::grafica(el, caja, m.t() as f64, de)
+        .into_iter()
+        .enumerate()
+    {
+        match f {
+            Ok(trazos) => {
+                for p in trazos {
+                    cv.polyline(&p, g, color_de_la(n, ti.c), ti.a);
+                }
+            }
+            Err(e) => queja(cv, el, ti.d, &e, frente),
+        }
+    }
 }
 
 fn barra<L: Lienzo + ?Sized>(

@@ -2119,7 +2119,7 @@ impl Ventana {
                 )
             }),
             hijo: None,
-            animada: es.animada(),
+            animada: es.animada_con(&Estado::nueva(&es)),
             arbol: Escena::arbol(&json),
             json,
             puesta: es.clone(),
@@ -2197,7 +2197,13 @@ impl Ventana {
         // The clocks move on whatever the frame is for, so that the time a
         // stopwatch counts is the time that passed and not the frames drawn.
         self.avanza(t);
-        std::mem::take(&mut self.repinta) || self.animada
+        let pinta = std::mem::take(&mut self.repinta);
+        // Lo que hay escrito en un campo puede ser una formula, y con ella
+        // empezar o dejar de moverse la ventana.
+        if pinta {
+            self.animada = self.es.animada_con(&self.estado);
+        }
+        pinta || self.animada
     }
 
     /// Llevar los relojes de la escena hasta la hora `t`.
@@ -2619,7 +2625,7 @@ impl Ventana {
             t.set_title(es.titulo.clone());
         }
         let antes = std::mem::replace(&mut self.estado, Estado::nueva(&es));
-        self.animada = es.animada();
+        self.animada = es.animada_con(&self.estado);
         // Lo que guardaba con estas palabras vuelve, por el nombre del campo, y
         // encima lo que hay AHORA en pantalla: la ventana es la misma y quien
         // la esta usando no ha perdido la cuenta.

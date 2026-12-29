@@ -377,7 +377,10 @@ fn triangula(pts: &[(f32, f32)]) -> Vec<Triangulo> {
             }
             if (0..n)
                 .filter(|&j| j != i && j != (i + n - 1) % n && j != (i + 1) % n)
-                .any(|j| dentro(v[j], a, b, c))
+                // Un punto que coincide con una esquina no estorba: el puente a
+                // un agujero pasa dos veces por los mismos (`trazo::relleno`),
+                // y contandolos no habia oreja que cortar.
+                .any(|j| ![a, b, c].contains(&v[j]) && dentro(v[j], a, b, c))
             {
                 continue;
             }

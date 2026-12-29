@@ -64,6 +64,8 @@ pub mod estado;
 /// que la barra pide. Solo con la bandera `compositor`.
 #[cfg(feature = "compositor")]
 pub mod exteriores;
+/// Las reglas de los juegos que Helios sabe jugar: la escena solo dice cual.
+pub mod formula;
 /// The GPU painter's half of the question: which card, if any. Only with the
 /// `gpu` feature, which the image turns on for `helios` alone.
 #[cfg(feature = "gpu")]
@@ -75,7 +77,6 @@ pub mod imagen;
 /// the image is built with.
 #[cfg(feature = "compositor")]
 pub mod importa;
-/// Las reglas de los juegos que Helios sabe jugar: la escena solo dice cual.
 pub mod juego;
 pub mod medidas;
 /// Lo que una ventana se acuerda de una vez para la siguiente.
@@ -101,4 +102,5 @@ pub mod teclado;
 /// Cuadrar un teclado dibujado con coordenadas.
 pub mod teclas;
 /// Una escena anclada al escritorio en vez de abierta como ventana.
+pub mod trazo;
 pub mod widget;

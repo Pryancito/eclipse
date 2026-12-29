@@ -813,6 +813,7 @@ fn servir(
     let mut reserva = None;
     // Las formas que dijo el plano, para saber si la escena se quedo corta.
     let mut previstas = None;
+    let mut partes = Vec::new();
     // **Primero el plano, despues cada zona.** Lo pidio Moebius el 27-dic:
     // «como podriamos conseguir un diseño muy complejo gastando tiempo de
     // computo». El techo no es el tiempo, es que la escena entera salga de una
@@ -849,6 +850,11 @@ fn servir(
                     plano.formas()
                 );
                 previstas = Some(plano.formas());
+                partes = plano
+                    .zonas
+                    .iter()
+                    .map(|z| (z.nombre.clone(), z.que.clone()))
+                    .collect();
                 reserva = (plano.zonas.len() > 1).then_some((plano, enc));
             }
             // **Un «no se» en el plano para aqui mismo**, que es de lo que se
@@ -872,6 +878,13 @@ fn servir(
             sobre: sobre.clone(),
             miradas: miradas.clone(),
             correccion: correccion.clone(),
+            // Solo al pedirla otra vez: de entrada, con la lista delante, puso
+            // cada parte tres veces.
+            partes: if correccion.is_some() {
+                partes.clone()
+            } else {
+                Vec::new()
+            },
             dentro: None,
             retoca,
             // **La puerta del «no se», cerrada aqui.** Se abre luego, y solo si
@@ -930,13 +943,21 @@ fn servir(
                 // que le falta. Si vuelve igual, se enseña y no se guarda.
                 let corta = if sobre.trim().is_empty() && !g.recortada {
                     relleno::se_quedo_corta(&g.escena, previstas)
+                        .or_else(|| helios::formula::rotas(&g.escena).into_iter().next())
                 } else {
                     None
                 };
-                if let Some(que) = &corta {
+                // Y la que no hace nada, tambien; pero esa se guarda, que
+                // entera si que esta.
+                let muerta = if corta.is_none() && sobre.trim().is_empty() && !g.recortada {
+                    relleno::no_hace_nada(&g.escena)
+                } else {
+                    None
+                };
+                if let Some(que) = corta.as_ref().or(muerta.as_ref()) {
                     eprintln!("heliosd: «{palabra}»: {que}");
                     if intento + 1 < INTENTOS {
-                        correccion = corta;
+                        correccion = Some(que.clone());
                         continue;
                     }
                 }
