@@ -24,6 +24,14 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 lunartext = { path = "../lunartext" }
 # The readout's words, in Spanish and English; shared with the panel.
 eclipse-i18n = { path = "../eclipse-i18n" }
+# Los colores de los temas (tecno y Corona) y la escala de color de la carga,
+# en una crate sin dependencias que tambien lee `lunui`, la libreria de
+# interfaz. Esa no se puede enlazar desde aqui -- arrastra 119 crates de
+# FerroUI y este binario es estatico y de 1 MiB -- y por eso los numeros viven
+# en un tercer sitio: la corona del fondo y la barra de un medidor tienen que
+# dar el mismo color para la misma carga.
+lunacolor = { path = "../lunacolor" }
+
 # Para un fondo que es una IMAGEN: decodificar el PNG y escalarlo. El mismo
 # tiny-skia que ya traen lunarbar y Helios, con las mismas features, así que no
 # es una dependencia nueva en el árbol -- y sigue siendo Rust puro, que es lo

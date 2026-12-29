@@ -130,6 +130,19 @@ pub fn ajustes() -> &'static Ajustes {
     A.get_or_init(|| ajustes_de(lunartext::entorno::var))
 }
 
+/// Readings somebody else needs, beyond the ones the column shows.
+///
+/// El fondo **Corona** lee CPU, memoria y temperatura aunque la columna de
+/// `tecno` este apagada o no las muestre: son dos consumidores distintos de la
+/// misma lectura, y el de la columna es el unico que el usuario configura.
+/// Se pide una vez, antes del primer [`muestra`].
+static EXTRA: OnceLock<Vec<Id>> = OnceLock::new();
+
+/// Añade lecturas a las que la columna pida. Sólo la primera llamada cuenta.
+pub fn pide(ids: &[Id]) {
+    let _ = EXTRA.set(ids.to_vec());
+}
+
 /// The column's horizontal extent `(x0, x1)` in buffer pixels for a face at
 /// `cx` with scale `s` and squeeze `sx`: what the layout must redraw.
 pub fn extension(lado: Lado, cx: f32, s: f32, sx: f32) -> (f32, f32) {
@@ -337,7 +350,9 @@ pub fn muestra(t: i64) -> Muestra {
 }
 
 fn leer_todo(l: &mut Lector) {
-    let quiere = |id| ajustes().filas.contains(&id);
+    let extra = EXTRA.get();
+    let quiere =
+        |id| ajustes().filas.contains(&id) || extra.is_some_and(|e: &Vec<Id>| e.contains(&id));
     let mut m = Muestra::default();
     if quiere(Id::Carga) {
         m.carga = leer("/proc/loadavg").as_deref().and_then(carga_de);

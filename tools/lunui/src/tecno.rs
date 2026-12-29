@@ -25,29 +25,29 @@
 //! | peligro | `#ff8a5c` |
 //! | seleccion de menu | `#0c2a3a` |
 
-use crate::tema::Paleta;
+use crate::tema::{de, Paleta};
 use ferroui_base::media::Color;
 
 /// El fondo de una ventana.
-pub const FONDO: Color = Color::from_rgb(0x06, 0x0b, 0x14);
+pub const FONDO: Color = de(lunacolor::tecno::FONDO);
 /// La placa: barras de titulo, tarjetas, el fondo de un control.
-pub const PLACA: Color = Color::from_rgb(0x0a, 0x14, 0x23);
+pub const PLACA: Color = de(lunacolor::tecno::PLACA);
 /// Bordes y reglas de 1 px, que es de lo que vive este aspecto.
-pub const BORDE: Color = Color::from_rgb(0x1d, 0x35, 0x50);
+pub const BORDE: Color = de(lunacolor::tecno::BORDE);
 /// El acento: foco, seleccion, la aguja de un medidor.
-pub const ACENTO: Color = Color::from_rgb(0x38, 0xe1, 0xff);
+pub const ACENTO: Color = de(lunacolor::tecno::ACENTO);
 /// El texto.
-pub const TEXTO: Color = Color::from_rgb(0xe6, 0xf1, 0xff);
+pub const TEXTO: Color = de(lunacolor::tecno::TEXTO);
 /// El texto secundario.
-pub const TEXTO_TENUE: Color = Color::from_rgb(0x8a, 0xa4, 0xc2);
+pub const TEXTO_TENUE: Color = de(lunacolor::tecno::TEXTO_TENUE);
 /// Lo deshabilitado.
-pub const APAGADO: Color = Color::from_rgb(0x3a, 0x58, 0x78);
+pub const APAGADO: Color = de(lunacolor::tecno::APAGADO);
 /// Aviso (el boton pulsado de labwc es este amarillo).
-pub const AVISO: Color = Color::from_rgb(0xf2, 0xc1, 0x4e);
+pub const AVISO: Color = de(lunacolor::tecno::AVISO);
 /// Peligro (el boton de cerrar).
-pub const PELIGRO: Color = Color::from_rgb(0xff, 0x8a, 0x5c);
+pub const PELIGRO: Color = de(lunacolor::tecno::PELIGRO);
 /// El fondo de lo seleccionado en un menu.
-pub const SELECCION: Color = Color::from_rgb(0x0c, 0x2a, 0x3a);
+pub const SELECCION: Color = de(lunacolor::tecno::SELECCION);
 
 /// El aspecto tecno, como tabla.
 ///
@@ -69,5 +69,5 @@ pub const PALETA: Paleta = Paleta {
     // `tecno` es de reglas de 1 px y biseles, no de pildoras: `chamfer_rect`
     // de `lunarbar` corta la esquina, no la redondea. Un radio de 4 px de
     // WinUI delata la ventana como ajena antes que cualquier color.
-    radio: 0.0,
+    radio: lunacolor::tecno::PALETA.radio,
 };
