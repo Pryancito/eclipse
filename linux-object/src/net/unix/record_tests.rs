@@ -170,3 +170,20 @@ async fn a_message_of_no_bytes_is_read_as_one() {
     Socket::write(&*a, b"", None).unwrap();
     assert_eq!(Socket::poll(&*b, PollEvents::IN).0, false);
 }
+
+/// A stream read stops where the writer's credentials change, as
+/// `unix_skb_scm_eq` stops one (gVisor `CredsNotCoalescedUp`).
+#[async_std::test]
+async fn a_stream_read_stops_where_the_credentials_change() {
+    let (a, b) = pair(SocketType::SOCK_STREAM);
+    Socket::write(&*a, &[1u8; 20], None).unwrap();
+    {
+        let mut inner = b.inner.lock();
+        let at = inner.total_written;
+        inner.pending_creds.push_back((at, [9u8; 12]));
+    }
+    b.inner.lock().buffer.extend([2u8; 20]);
+    b.inner.lock().total_written += 20;
+    assert_eq!(read(&b, 40).await, [1u8; 20]);
+    assert_eq!(read(&b, 40).await, [2u8; 20]);
+}

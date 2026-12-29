@@ -272,3 +272,24 @@ async fn an_abstract_name_of_another_type_is_not_there() {
         );
     }
 }
+
+/// A bind to the family alone takes an abstract name of five hex digits
+/// that nobody holds, which another bind then cannot take (gVisor
+/// `AutoBindSuccess`, `AutoBindAddrInUse`).
+#[test]
+fn autobind_takes_a_free_abstract_name_of_five_hex_digits() {
+    let a = UnixSocketState::new();
+    let name = a.autobind(BindOwner::KERNEL).unwrap();
+    assert_eq!(name.len(), 6);
+    assert!(name.starts_with('\0'));
+    assert!(name[1..]
+        .bytes()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert_eq!(a.bound_path(), name);
+    let b = UnixSocketState::new();
+    assert_eq!(
+        b.bind_path_at(name.clone(), BindOwner::KERNEL, None),
+        Err(LxError::EADDRINUSE)
+    );
+    assert_ne!(b.autobind(BindOwner::KERNEL).unwrap(), name);
+}

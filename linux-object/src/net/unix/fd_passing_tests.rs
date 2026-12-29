@@ -176,3 +176,22 @@ async fn a_read_of_no_bytes_takes_the_descriptors_at_the_head() {
     let (n, got) = recv_msg(&b, 4).await;
     assert_eq!((n, got.len()), (1, 0));
 }
+
+/// A stream read stops after the write that carried descriptors, so the
+/// next one does not ride in on its read (gVisor
+/// `ReadsNotCoalescedAfterFDPass`); a stream write of no bytes takes its
+/// descriptors nowhere (`ZeroLengthMessageFDDiscarded`).
+#[async_std::test]
+async fn a_read_ends_after_the_write_with_descriptors() {
+    let (a, b) = pair();
+    let f = a_file();
+    send_with(&a, vec![f.clone()], &[1u8; 10]);
+    send_with(&a, vec![], &[2u8; 10]);
+    let (n, got) = recv_msg(&b, 20).await;
+    assert_eq!((n, got.len()), (10, 1));
+    assert_eq!(recv_msg(&b, 20).await.0, 10);
+
+    send_with(&a, vec![a_file()], b"");
+    assert!(b.inner.lock().pending_fds.is_empty());
+    assert_eq!(Socket::poll(&*b, PollEvents::IN).0, false);
+}

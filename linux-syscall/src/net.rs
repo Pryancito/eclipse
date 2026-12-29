@@ -1952,6 +1952,22 @@ impl Syscall<'_> {
 
         let proc = self.linux_process();
         if let Endpoint::Unix(path) = &endpoint {
+            // An address of the family alone is `unix_autobind`: an abstract
+            // name of five hex digits nobody holds (gVisor `AutoBindSuccess`,
+            // `AutoBindAddrInUse`). Already bound is `EINVAL`, as for any bind.
+            if path.is_empty() {
+                let file_like = proc.get_file_like(sockfd.into())?;
+                if let Ok(unix) = file_like.clone().downcast_arc::<UnixSocketState>() {
+                    if !unix.bound_path().is_empty() {
+                        return Err(LxError::EINVAL);
+                    }
+                    let owner = BindOwner {
+                        uid: proc.euid(),
+                        privileged: proc.capable(linux_object::process::CAP_SYS_ADMIN),
+                    };
+                    return unix.autobind(owner).map(|_| 0);
+                }
+            }
             if !path.is_empty() {
                 // A pathname is keyed from the root, whatever the working
                 // directory, and gets its node in the filesystem; an

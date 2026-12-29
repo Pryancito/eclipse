@@ -483,33 +483,45 @@ impl UnixInner {
             && self.empty_msgs.is_empty()
             && self.accept_queue.is_empty()
             && !self.read_closed
-            && !self.peer_gone()
+            && (self.is_dgram() || !self.peer_gone())
         {
             self.eventbus.clear(Event::READABLE | Event::CLOSED);
         }
     }
 
-    /// Take the fd batches whose messages have been read into (see
-    /// `read_core`). Dropped by the caller with this lock released: the last
-    /// reference to a passed socket may be in there, and its `Drop` locks
-    /// its peer, which can be this very socket.
-    /// How far a stream read may go: what is queued, but no further than
-    /// the start of the second message with descriptors in it, so that no
-    /// read hands out two messages' descriptors at once
-    /// (`unix_stream_read_generic` stops after a skb that carried some:
-    /// gVisor `FDPassNotCoalesced`).
+    /// How far a stream read may go, as `unix_stream_read_generic` goes
+    /// skb by skb: what is queued, but no further than
+    ///
+    /// * the end of the first write that carried descriptors (it breaks
+    ///   after an skb with `fp`), which a stream records in `records`
+    ///   (gVisor `ReadsNotCoalescedAfterFDPass`), nor the start of a second
+    ///   batch (`FDPassNotCoalesced`);
+    /// * the first byte written with other credentials than those before
+    ///   (`unix_skb_scm_eq`: gVisor `CredsNotCoalescedUp`/`Down`).
     fn stream_read_limit(&self) -> usize {
         let queued = self.buffer.len();
         let read = self.total_read;
+        let mut limit = queued;
+        if let Some(end) = self.records.front().filter(|end| **end > read) {
+            limit = limit.min(end - read);
+        }
         let mut ahead = self
             .pending_fds
             .iter()
             .map(|(offset, ..)| *offset)
             .filter(|offset| *offset >= read && *offset < read + queued);
-        match (ahead.next(), ahead.next()) {
-            (Some(_), Some(second)) => second - read,
-            _ => queued,
+        if let (Some(_), Some(second)) = (ahead.next(), ahead.next()) {
+            limit = limit.min(second - read);
         }
+        if let Some(change) = self
+            .pending_creds
+            .iter()
+            .map(|(offset, _)| *offset)
+            .find(|offset| *offset > read && *offset < read + queued)
+        {
+            limit = limit.min(change - read);
+        }
+        limit
     }
 
     /// The batches of descriptors that ride on bytes before offset `end`.
@@ -781,6 +793,13 @@ impl UnixSocketState {
                 })?,
             },
         };
+        // A stream write of no bytes makes no skb (`unix_stream_sendmsg`
+        // loops while `sent < len`), so descriptors sent with it go nowhere
+        // and are closed (gVisor `ZeroLengthMessageFDDiscarded`).
+        if sock_type == SocketType::SOCK_STREAM && data.is_empty() {
+            fds.clear();
+            return Ok(0);
+        }
         let mut pi = peer.lock();
         if pi.read_closed {
             return Err(LxError::EPIPE);
@@ -934,7 +953,9 @@ impl UnixSocketState {
         }
         pi.buffer.extend(&data[..n]);
         pi.total_written += n;
-        if message && n > 0 {
+        if (message || inflight_queued) && n > 0 {
+            // A stream records only the end of a write that carried
+            // descriptors: no read goes past it (`stream_read_limit`).
             let end = pi.total_written;
             pi.records.push_back(end);
         } else if message {
@@ -1041,6 +1062,23 @@ impl UnixSocketState {
             peer.lock().peer_name = path;
         }
         Ok(())
+    }
+
+    /// `unix_autobind`: bind to the first free abstract name of five hex
+    /// digits (`\0` and `%05x`), counting on from where the last one
+    /// stopped, as Linux's `ordernum` does. `ENOSPC` when all 2^20 are held.
+    pub fn autobind(self: &Arc<Self>, owner: BindOwner) -> LxResult<String> {
+        static NEXT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        for _ in 0..(1u32 << 20) {
+            let n = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0xf_ffff;
+            let name = alloc::format!("\0{:05x}", n);
+            match self.bind_path_at(name.clone(), owner, None) {
+                Ok(()) => return Ok(name),
+                Err(LxError::EADDRINUSE) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(LxError::ENOSPC)
     }
 
     /// The filesystem node `bind` made for this socket, if any.
@@ -1504,6 +1542,7 @@ impl UnixSocketState {
                     // A message of no bytes comes before the bytes of the
                     // next one, which start where it stands.
                     _ if empty_head => 0,
+                    _ if inner.sock_type == SocketType::SOCK_STREAM => inner.stream_read_limit(),
                     Some(end) => (*end - inner.total_read).min(inner.buffer.len()),
                     None => inner.stream_read_limit(),
                 };
@@ -1676,8 +1715,11 @@ impl UnixSocketState {
                 return (Ok(0), Endpoint::Unix(String::new()));
             }
 
-            // EOF: peer gone
-            if inner.peer_gone() && inner.connected {
+            // EOF: peer gone. Not for a datagram socket, whose peer's
+            // close or `SHUT_WR` ends nothing here (`unix_release_sock`
+            // shuts down only a stream or seqpacket peer): it waits, as
+            // Linux does (gVisor `ReadOneSideClosed`).
+            if inner.peer_gone() && inner.connected && !inner.is_dgram() {
                 return (Ok(0), Endpoint::Unix(String::new()));
             }
 
@@ -1774,7 +1816,12 @@ impl Drop for UnixSocketState {
                     if unread {
                         pi.reset = true;
                     }
-                    pi.eventbus.set(Event::READABLE | Event::CLOSED);
+                    // A datagram peer has nothing to wake for: its reads
+                    // and polls do not end on our close, and a bit left on
+                    // its bus would make every wait there spin.
+                    if !pi.is_dgram() {
+                        pi.eventbus.set(Event::READABLE | Event::CLOSED);
+                    }
                 }
             }
             // Senders waiting for room here learn on their next try that
@@ -2002,7 +2049,7 @@ impl Future for UnixPollWait<'_> {
                 || !inner.empty_msgs.is_empty()
                 || (inner.is_listening && !inner.accept_queue.is_empty())
                 || inner.read_closed
-                || peer_gone;
+                || (peer_gone && !inner.is_dgram());
             let want_read = this.events.wants_read();
             let want_write = this.events.wants_write();
             let ready = (want_read && readable)
@@ -2460,7 +2507,15 @@ impl Socket for UnixSocketState {
                 // A writer of ours parked on a full peer now gets EPIPE.
                 pulse_writable(&mut inner.eventbus);
             }
-            inner.live_peer()
+            // `unix_shutdown` tells the peer only of a stream or seqpacket
+            // end: a datagram peer goes on reading what is queued and then
+            // waits (`EAGAIN`), with no `POLLRDHUP` (gVisor
+            // `PeerWriteShutdown`, `WriteShutdownPeerRdHupWakeup`).
+            if inner.is_dgram() {
+                None
+            } else {
+                inner.live_peer()
+            }
         };
         if let Some(peer) = peer {
             let mut pi = peer.lock();
@@ -2686,13 +2741,17 @@ impl Socket for UnixSocketState {
             let readable = !inner.buffer.is_empty()
                 || !inner.empty_msgs.is_empty()
                 || (inner.is_listening && !inner.accept_queue.is_empty())
-                || inner.peer_closed
+                || (inner.peer_closed && !inner.is_dgram())
                 || inner.read_closed;
             let free_dgram = inner.may_send_by_address();
             listening = inner.is_listening;
             unconnected_dgram = inner.is_dgram() && inner.peer.is_none();
             reset = inner.reset;
-            (readable, inner.write_closed, inner.live_peer(), free_dgram)
+            // A datagram end is writable by the room its peer has, shut
+            // down or not (`unix_dgram_poll`; gVisor
+            // `PollOutAfterWriteShutdownIsCapacityBased`).
+            let write_closed = inner.write_closed && !inner.is_dgram();
+            (readable, write_closed, inner.live_peer(), free_dgram)
         };
         // POLLOUT is "a write would not block": a live peer with room, or one
         // a write answers at once. The peer's queue is read under its own

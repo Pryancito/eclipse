@@ -165,8 +165,10 @@ fn forgetting_a_datagram_peer_forgets_its_eof() {
         let (a, b, c) = (bound(&name("a")), bound(&name("b")), bound(&name("c")));
         a.connect_dgram(&b.bound_path()).unwrap();
         b.connect_dgram(&a.bound_path()).unwrap();
+        // The close leaves nothing on a datagram peer's bus any more
+        // (`a_datagram_peer_going_away_is_no_eof`); what follows must hold
+        // either way.
         drop(a);
-        assert!(b.inner.lock().eventbus.events().contains(Event::CLOSED));
         if reconnect {
             b.connect_dgram(&c.bound_path()).unwrap();
         } else {
@@ -204,4 +206,47 @@ fn a_reader_the_thread_does_not_take_keeps_its_tick() {
     assert!(first.parked && !second.parked);
     assert!(first.timer.is_some(), "the insurance tick");
     assert!(second.timer.is_some());
+}
+
+/// A datagram peer's close or `SHUT_WR` ends nothing on this end: a read
+/// waits (`EAGAIN` without blocking), and a poll does not say readable
+/// (gVisor `ReadOneSideClosed`, `PeerWriteShutdown`,
+/// `WriteShutdownPeerRdHupWakeup`). The shut end stays writable by room.
+#[test]
+fn a_datagram_peer_going_away_is_no_eof() {
+    let _restore = Restore;
+    test_interrupt::clear();
+    let (_count, waker) = counting_waker();
+    let mut cx = Context::from_waker(&waker);
+    for close in [false, true] {
+        let (a, b) = (UnixSocketState::new(), UnixSocketState::new());
+        a.set_socket_type(SocketType::SOCK_DGRAM);
+        b.set_socket_type(SocketType::SOCK_DGRAM);
+        UnixSocketState::connect_pair(&a, &b);
+        Socket::write(&*a, b"x", None).unwrap();
+        if close {
+            drop(a);
+        } else {
+            Socket::shutdown(&*a, 1).unwrap();
+            assert!(Socket::poll(&*a, PollEvents::OUT).1, "room, so writable");
+        }
+        assert!(Socket::poll(&*b, PollEvents::IN).0, "the queued message");
+        let mut buf = [0u8; 4];
+        let dontwait = RecvFlags {
+            dontwait: true,
+            ..RecvFlags::NONE
+        };
+        let mut read = |buf: &mut [u8]| {
+            let mut fut = Box::pin(Socket::recv_msg(&*b, buf, dontwait));
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready((r, ..)) => r,
+                Poll::Pending => panic!("a non-blocking read blocked"),
+            }
+        };
+        assert_eq!(read(&mut buf), Ok(1));
+        assert_eq!(read(&mut buf), Err(LxError::EAGAIN), "close={}", close);
+        assert!(!Socket::poll(&*b, PollEvents::IN).0, "close={}", close);
+        let mut wait = read_wait(&b);
+        assert!(matches!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending));
+    }
 }
