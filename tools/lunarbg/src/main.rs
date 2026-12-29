@@ -42,6 +42,7 @@
 //! musl binary with no runtime library dependencies.
 
 mod fill_guard;
+mod fondo;
 mod par;
 mod scene;
 
@@ -70,7 +71,10 @@ fn look_style() -> scene::Style {
     static STYLE: std::sync::OnceLock<scene::Style> = std::sync::OnceLock::new();
     *STYLE.get_or_init(|| {
         let file = std::fs::read_to_string("/etc/eclipse/look").ok();
-        scene::style_from(std::env::var("ECLIPSE_LOOK").ok().as_deref(), file.as_deref())
+        scene::style_from(
+            std::env::var("ECLIPSE_LOOK").ok().as_deref(),
+            file.as_deref(),
+        )
     })
 }
 
@@ -629,7 +633,7 @@ impl State {
 
         ckpt!("configure {w}x{h}: mmap ok; rendering base scene");
         let layout = scene::layout_styled(w, h, aspect, scale, look_style());
-        let Some(base) = scene::render_base_styled(w, h, aspect, scale, look_style()) else {
+        let Some(base) = fondo::base(w, h, aspect, scale, look_style()) else {
             eprintln!("lunarbg: render_base failed for {w}x{h} (alloc)");
             for b in &buffers {
                 b.destroy();
@@ -1308,6 +1312,10 @@ OPTIONS:
                           (env LUNARBG_DUMP; default size 1920x1080)
         --dump-ms <MS>    Animation timestamp for --dump (env LUNARBG_DUMP_MS)
         --bench [N]       Time N offscreen frames (default 300) and exit
+        --fondo           Print where the wallpaper comes from and exit:
+                          `origen=tema`, `origen=color:#rrggbb` or
+                          `origen=imagen:/path` (/etc/eclipse/wallpaper, or
+                          env LUNARBG_FONDO)
     -h, --help            Show this help
     -V, --version         Show the version
 
@@ -1339,6 +1347,13 @@ enum Parsed {
     Run(Cli),
     Help,
     Version,
+    /// `--fondo`: decir de dónde sale el fondo ahora mismo, y parar.
+    ///
+    /// No es una comodidad: es cómo se pregunta el ajuste sin tener que saber
+    /// dónde vive el fichero ni cómo se escribe la clave, y es lo que deja que
+    /// `eclipse-fondo` y LunarAI lean lo mismo que pinta lunarbg. Un segundo
+    /// lector del mismo fichero es un segundo sitio donde equivocarse.
+    Fondo,
 }
 
 fn parse_args() -> Cli {
@@ -1350,6 +1365,10 @@ fn parse_args() -> Cli {
         }
         Ok(Parsed::Version) => {
             println!("lunarbg {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        Ok(Parsed::Fondo) => {
+            println!("{}={}", fondo::CLAVE, fondo::como_valor(&fondo::actual()));
             std::process::exit(0);
         }
         Err(why) => cli_die(&why),
@@ -1386,6 +1405,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Parsed, String
                 };
             }
             "-s" | "--static" | "-q" | "--quiet" | "-h" | "--help" | "-V" | "--version"
+            | "--fondo"
                 if inline.is_some() =>
             {
                 return Err(format!("option {flag} takes no value"))
@@ -1418,6 +1438,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Parsed, String
             }
             "-h" | "--help" => return Ok(Parsed::Help),
             "-V" | "--version" => return Ok(Parsed::Version),
+            "--fondo" => return Ok(Parsed::Fondo),
             other => return Err(format!("unknown option '{other}'")),
         }
     }
@@ -1480,7 +1501,10 @@ fn run_dump(spec: &str, t_ms: u64, aspect: Option<f32>) {
     // Offscreen: honour only the CLI/env aspect override (no geometry).
     let aspect = aspect.or_else(scene::aspect_from_env);
     let lay = scene::layout_styled(w, h, aspect, 1, look_style());
-    let Some(base) = scene::render_base_styled(w, h, aspect, 1, look_style()) else {
+    // Por `fondo::base` y no por el dibujo de siempre: es como se mira aquí un
+    // color o una imagen sin compositor ni pantalla, que es lo único que se
+    // puede hacer en el contenedor.
+    let Some(base) = fondo::base(w, h, aspect, 1, look_style()) else {
         eprintln!("lunarbg: render_base failed for dump {w}x{h}");
         std::process::exit(1);
     };
@@ -1500,6 +1524,9 @@ fn run_bench(n: u32) {
     let t0 = Instant::now();
     // Explicit None: do not let LUNARBG_ASPECT skew bench timings.
     let lay = scene::layout_styled(w, h, None, 1, look_style());
+    // El dibujo de siempre A PROPÓSITO, no `fondo::base`: lo que esto mide es
+    // el renderizador, y un color liso o una imagen ya decodificada medirían
+    // un `memcpy`.
     let Some(base) = scene::render_base_styled(w, h, None, 1, look_style()) else {
         eprintln!("lunarbg: render_base failed for bench");
         std::process::exit(1);
@@ -1640,7 +1667,10 @@ fn main() {
     let display = conn.display();
     display.get_registry(&qh, ());
 
-    let animate = animate_from(cli.static_, lunartext::entorno::var("LUNARBG_STATIC").as_deref());
+    let animate = animate_from(
+        cli.static_,
+        lunartext::entorno::var("LUNARBG_STATIC").as_deref(),
+    );
     let mut state = State {
         animate,
         aspect_cli: cli.aspect.or_else(scene::aspect_from_env),
@@ -2090,6 +2120,17 @@ mod cli_tests {
             Err(why) => why,
             other => panic!("{line:?} was accepted: {other:?}"),
         }
+    }
+
+    /// `--fondo` asks and exits, like `--help`: it is how `eclipse-fondo` and
+    /// LunarAI read back WHICH background is set without parsing the file
+    /// themselves, so the answer comes from the one reader.
+    #[test]
+    fn fondo_asks_where_the_wallpaper_comes_from_and_takes_no_value() {
+        assert!(matches!(parse(&["--fondo"]), Ok(Parsed::Fondo)));
+        // It takes no value: `--fondo=color:#102030` would be a SET, and
+        // setting is the script's job (it also restarts lunarbg).
+        assert!(err(&["--fondo=color:#102030"]).contains("--fondo"));
     }
 
     #[test]

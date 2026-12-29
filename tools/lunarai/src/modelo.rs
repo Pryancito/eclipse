@@ -37,16 +37,17 @@ pub fn pregunta(
     cfg: &Config,
     peticion: &str,
     programas: &[String],
+    imagenes: &[String],
     lang: Lang,
     avisa: &mut dyn FnMut(Avance),
 ) -> Result<Respuesta, Fallo> {
-    let prompt = crate::instruccion::de(peticion, programas, lang);
+    let prompt = crate::instruccion::de(peticion, programas, imagenes, lang);
     let ventana = ollama::ventana_para(cfg, &prompt);
     let mut cuerpo = json!({
         "model": cfg.modelo,
         "prompt": prompt,
         "stream": true,
-        "format": crate::esquema::esquema(programas),
+        "format": crate::esquema::esquema(programas, imagenes),
         "options": {
             // **Cero.** En Helios una pizca de variedad es buena: la misma
             // palabra dos veces no tiene por que dar el mismo dibujo. Aqui no:
@@ -81,6 +82,7 @@ pub fn dicho_del_motivo(porque: &str) -> &'static str {
         "eclipse_no_sabe_hacer_eso" => "Eclipse todavia no sabe hacer eso.",
         "me_falta_un_dato" => "Me falta un dato para hacerlo.",
         "ese_programa_no_esta_instalado" => "Ese programa no esta instalado.",
+        "esa_imagen_no_esta_en_la_maquina" => "Esa imagen no esta en la maquina.",
         _ => "No puedo hacer eso.",
     }
 }

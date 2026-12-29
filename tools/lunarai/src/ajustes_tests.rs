@@ -212,20 +212,118 @@ fn lo_que_no_es_un_ajuste_no_tiene_donde() {
 fn donde_y_antes_de_miran_el_mismo_sitio() {
     let dir = temporal("acuerdo");
     std::fs::create_dir_all(&dir).unwrap();
-    for (a, valor) in [
-        (Accion::Tema { nombre: "x".into() }, "kde"),
-        (Accion::Idioma { cual: "x".into() }, "es"),
-        (Accion::Teclado { cual: "x".into() }, "us"),
-        (Accion::ZonaHoraria { cual: "x".into() }, "UTC"),
+    // El tercer campo es lo que se espera leer: en el fondo el valor guardado
+    // lleva ademas la FORMA (`color:`, `imagen:`), que es la que decide cual
+    // de las tres acciones vuelve.
+    for (a, valor, trozo) in [
+        (Accion::Tema { nombre: "x".into() }, "kde", "kde"),
+        (Accion::Idioma { cual: "x".into() }, "es", "es"),
+        (Accion::Teclado { cual: "x".into() }, "us", "us"),
+        (Accion::ZonaHoraria { cual: "x".into() }, "UTC", "UTC"),
+        (Accion::FondoDelTema, "color:#ff8800", "#ff8800"),
     ] {
         let (fichero, clave) = donde(&a).unwrap();
         std::fs::write(dir.join(fichero), format!("{clave}={valor}\n")).unwrap();
         let leido = antes_de(&a, &dir).expect("se escribio donde `donde` dice");
         assert!(
-            format!("{leido:?}").contains(valor),
+            format!("{leido:?}").contains(trozo),
             "{a:?}: se escribio {valor} en {fichero}/{clave} y se leyo {leido:?}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **El fondo pasa por `eclipse-fondo`, y el valor va con su forma puesta.**
+///
+/// LunarAI no escribe `/etc/eclipse/wallpaper`: si lo hiciera, el ajuste
+/// quedaria guardado y la pantalla sin cambiar, que es justo la mitad que hace
+/// el guion.
+#[test]
+fn el_fondo_lo_pone_el_guion_del_fondo() {
+    assert_eq!(
+        orden_de(&Accion::FondoDelTema).dicha(),
+        "eclipse-fondo tema"
+    );
+    assert_eq!(
+        orden_de(&Accion::FondoDeColor {
+            color: "#102030".into()
+        })
+        .dicha(),
+        "eclipse-fondo color:#102030"
+    );
+}
+
+/// Y una imagen se nombra por su NOMBRE: la ruta sale de la tabla del escaneo.
+///
+/// Un nombre que no esta en la maquina no se vuelve una orden — se queda en
+/// `Nada` — porque lo contrario seria mandarle al guion una ruta inventada.
+#[test]
+fn una_imagen_se_nombra_y_la_ruta_sale_del_escaneo() {
+    // Aqui no hay escaneo que valga (depende de la maquina), asi que lo que se
+    // mira es las dos puntas: un nombre que no existe no da orden, y una ruta
+    // absoluta -- que solo la escribimos nosotros, al deshacer -- pasa tal
+    // cual.
+    assert_eq!(
+        orden_de(&Accion::FondoDeImagen {
+            imagen: "no-existe-esta-imagen-en-ninguna-maquina".into()
+        }),
+        Orden::Nada
+    );
+    assert_eq!(
+        orden_de(&Accion::FondoDeImagen {
+            imagen: "/fondos/montana.png".into()
+        })
+        .dicha(),
+        "eclipse-fondo imagen:/fondos/montana.png"
+    );
+}
+
+/// **Las tres formas del ajuste se leen igual que las lee lunarbg**, que es lo
+/// que hace que deshacer deje la pantalla como estaba y no «parecida».
+#[test]
+fn el_origen_guardado_se_vuelve_la_accion_que_lo_puso() {
+    assert_eq!(de_origen("tema"), Accion::FondoDelTema);
+    assert_eq!(
+        de_origen(" color:#ff8800 "),
+        Accion::FondoDeColor {
+            color: "#ff8800".into()
+        }
+    );
+    assert_eq!(
+        de_origen("imagen:/fondos/playa.png"),
+        Accion::FondoDeImagen {
+            imagen: "/fondos/playa.png".into()
+        }
+    );
+    // Y lo que no es ninguna de las tres es el fondo del tema, porque es lo
+    // que lunarbg pinta cuando no entiende el valor: deshacer tiene que dejar
+    // lo que se estaba VIENDO.
+    for raro in ["", "color:morado", "imagen:relativa.png", "corona"] {
+        assert_eq!(de_origen(raro), Accion::FondoDelTema, "«{raro}»");
+    }
+}
+
+/// **El fondo es el unico ajuste que tiene deshacer sin fichero.**
+///
+/// Sin esto, poner un color en una maquina recien instalada (donde el fichero
+/// puede no estar todavia) dejaria el color puesto para siempre: no habria
+/// nada que apuntar en el diario. Se puede hacer aqui, y solo aqui, porque el
+/// valor por defecto es conocido y es el mismo en el guion y en lunarbg.
+#[test]
+fn deshacer_un_fondo_sin_fichero_vuelve_al_fondo_del_tema() {
+    let dir = temporal("fondo-sin-fichero");
+    std::fs::create_dir_all(&dir).unwrap();
+    let puesto = Accion::FondoDeColor {
+        color: "#102030".into(),
+    };
+    assert_eq!(antes_de(&puesto, &dir), Some(Accion::FondoDelTema));
+    std::fs::write(dir.join("wallpaper"), "origen=imagen:/f/playa.png\n").unwrap();
+    assert_eq!(
+        antes_de(&puesto, &dir),
+        Some(Accion::FondoDeImagen {
+            imagen: "/f/playa.png".into()
+        })
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -15,7 +15,7 @@ use lunarai::ajustes::{self, Orden};
 use lunarai::catalogo::{Accion, Nivel};
 use lunarai::deshacer::{self, Paso};
 use lunarai::modelo::{self, Respuesta};
-use lunarai::{lentitud, programas};
+use lunarai::{fondos, lentitud, programas};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -76,6 +76,7 @@ fn decide(peticion: &str, solo_dilo: bool, si: bool, lang: Lang) -> Result<(), S
     let cfg = helios::ollama::Config::default();
     let instalados = programas::instalados();
     let nombres = programas::nombres(&instalados);
+    let imagenes = fondos::nombres(&fondos::instaladas());
     // El avance por la salida de errores, para que la salida normal sea solo
     // lo que paso. Se reescribe la misma linea: son cientos de avisos.
     let mut ultimo = 0u8;
@@ -87,7 +88,7 @@ fn decide(peticion: &str, solo_dilo: bool, si: bool, lang: Lang) -> Result<(), S
             let _ = std::io::stderr().flush();
         }
     };
-    let r = modelo::pregunta(&cfg, peticion, &nombres, lang, &mut avisa);
+    let r = modelo::pregunta(&cfg, peticion, &nombres, &imagenes, lang, &mut avisa);
     eprint!("\r                                        \r");
     let _ = std::io::stderr().flush();
     let r = r.map_err(|f| {
@@ -283,6 +284,10 @@ fn que_puede(lang: Lang) -> String {
         Accion::Tema {
             nombre: "tecno".into(),
         },
+        Accion::FondoDeColor {
+            color: "#102030".into(),
+        },
+        Accion::FondoDelTema,
         Accion::Idioma { cual: "es".into() },
         Accion::Teclado { cual: "es".into() },
         Accion::ZonaHoraria { cual: "ES".into() },
@@ -324,6 +329,27 @@ fn que_puede(lang: Lang) -> String {
             format!("abrir uno de los {} programas instalados", instalados.len())
         } else {
             format!("open one of the {} installed programs", instalados.len())
+        }
+    ));
+    let imagenes = fondos::instaladas();
+    s.push_str(&format!(
+        "  {:<16} {} {}\n",
+        "fondo_de_imagen",
+        if es {
+            "[lo hace]      "
+        } else {
+            "[does it]      "
+        },
+        if es {
+            format!(
+                "poner de fondo una de las {} imagenes que hay",
+                imagenes.len()
+            )
+        } else {
+            format!(
+                "set one of the {} pictures here as the background",
+                imagenes.len()
+            )
         }
     ));
     s.push_str(if es {

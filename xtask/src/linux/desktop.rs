@@ -33,6 +33,7 @@
 use std::{fs, path::Path};
 
 mod firefox;
+mod fondo;
 mod locale;
 mod look;
 mod rejilla;
@@ -80,6 +81,7 @@ pub fn install(rootfs: &Path) {
     write_xkbmap_wrapper(rootfs);
     install_console(rootfs);
     look::write_eclipse_look(rootfs);
+    fondo::write_eclipse_fondo(rootfs);
     write_kde_helpers(rootfs);
 }
 
