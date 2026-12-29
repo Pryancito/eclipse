@@ -38,8 +38,8 @@ mod arg_area;
 pub mod exec_gate;
 /// The thread a child was forked by, and what its exit tells the child.
 mod forking_thread;
-pub mod remote_memory;
 pub mod ptrace;
+pub mod remote_memory;
 /// Linux syscalls answered by a userspace server.
 pub mod syscall_redirect;
 pub use forking_thread::forget_forking_thread;
@@ -6272,7 +6272,9 @@ pub use hung_kill::{hung_text, kill_hung};
 mod job_stop;
 use job_stop::wake_for_job_control;
 mod pending_timer;
-pub use job_stop::{complete_signal_for_job_control, wait_while_job_stopped, wait_while_job_stopped_as};
+pub use job_stop::{
+    complete_signal_for_job_control, wait_while_job_stopped, wait_while_job_stopped_as,
+};
 mod clone_parent;
 pub use clone_parent::give_to_callers_parent;
 pub use pending_timer::{drop_pending_timer_signal, with_pending_timer_signal};
