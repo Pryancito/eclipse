@@ -100,6 +100,26 @@ pub trait Concha {
     /// `None` para esconderlo). Una concha sin `cursor-shape-v1` la ignora.
     fn poner_forma(&mut self, _donde: Option<IdEmergente>, _forma: Option<Shape>) {}
 
+    /// Copia `datos` (tipo y bytes) al portapapeles del escritorio; vacio, lo
+    /// vacia. Una concha sin portapapeles no hace nada.
+    fn poner_portapapeles(&mut self, _datos: Vec<(String, Arc<[u8]>)>) {}
+
+    /// Los tipos de lo que hay en el portapapeles.
+    fn tipos_del_portapapeles(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Lee lo que hay en el portapapeles con un tipo. Ver
+    /// [`Portapapeles::leer`](crate::portapapeles::Portapapeles::leer).
+    fn leer_portapapeles(&self, _tipo: &str) -> Option<crate::portapapeles::Lectura> {
+        None
+    }
+
+    /// Si lo que hay en el portapapeles lo copiamos nosotros.
+    fn portapapeles_es_nuestro(&self) -> bool {
+        false
+    }
+
     /// Si de esta concha pueden salir menus como superficies propias
     /// (`xdg_popup`). Si no, FerroUI pinta los menus dentro de ella.
     fn sirve_emergentes(&self) -> bool {
@@ -561,8 +581,9 @@ impl<C: Concha + 'static> ITopLevelImpl for Techo<C> {
 }
 
 impl<C: Concha> IOptionalFeatureProvider for Techo<C> {
-    fn try_get_feature(&self, _tipo: TypeId) -> Option<Rc<dyn Any>> {
-        None
+    /// El portapapeles: es por aqui por donde un `TextBox` lo pide.
+    fn try_get_feature(&self, tipo: TypeId) -> Option<Rc<dyn Any>> {
+        crate::sistema::rasgo(tipo)
     }
 }
 
@@ -657,6 +678,22 @@ impl Concha for Panel {
 
     fn sirve_emergentes(&self) -> bool {
         Panel::sirve_emergentes(self)
+    }
+
+    fn poner_portapapeles(&mut self, datos: Vec<(String, Arc<[u8]>)>) {
+        let _ = Panel::poner_portapapeles(self, datos);
+    }
+
+    fn tipos_del_portapapeles(&self) -> Vec<String> {
+        self.portapapeles().tipos()
+    }
+
+    fn leer_portapapeles(&self, tipo: &str) -> Option<crate::portapapeles::Lectura> {
+        self.portapapeles().leer(tipo)
+    }
+
+    fn portapapeles_es_nuestro(&self) -> bool {
+        self.portapapeles().es_nuestro()
     }
 
     fn abrir_emergente(

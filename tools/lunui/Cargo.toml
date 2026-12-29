@@ -79,7 +79,10 @@ wayland-backend = "0.3"
 # Las colecciones de fuentes de FerroUI se nombran con una URL (`file:` al
 # directorio de DejaVu); ya esta en el arbol bajo `ferroui-base`.
 url = "2"
-kbvm = "0.2"
+# Con `compose`: las teclas muertas (´ y luego a = á) y la tecla Compose, con
+# la misma tabla del sistema que usan GTK y Qt. Rust puro, sin dependencias
+# nuevas.
+kbvm = { version = "0.2", features = ["compose"] }
 # El bucle del hilo de la interfaz duerme en `poll` sobre Wayland y un tubo
 # propio (`src/bucle.rs`). Rust puro, y ya estaba en el arbol por
 # `wayland-backend`: no añade ni C ni una crate nueva al binario.

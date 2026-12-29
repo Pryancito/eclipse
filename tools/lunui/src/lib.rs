@@ -61,6 +61,7 @@ pub mod emergente;
 pub mod letras;
 pub mod moldeado;
 pub mod plataforma;
+pub mod portapapeles;
 pub mod sistema;
 pub mod superficie;
 pub mod techo;
