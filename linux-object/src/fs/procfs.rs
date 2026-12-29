@@ -47,6 +47,7 @@ mod hunter_proc_tests;
 mod id_map;
 /// `/proc/interrupts`: each interrupt's count on each CPU.
 mod interrupts;
+mod io;
 /// `/proc/<pid>/kmem` and `kmem_limit`: its kernel memory quota.
 mod kmem;
 /// The addresses of `/proc/<pid>/stat` and the `[heap]` and `[stack]` of
@@ -54,14 +55,13 @@ mod kmem;
 mod layout;
 /// `/proc/<pid>/limits`, in its own file for the same reason.
 mod limits;
-mod io;
-mod tid_top;
 #[cfg(test)]
 mod mounts_tests;
 #[cfg(test)]
 mod net_arp_tests;
 mod ns;
 mod pid_ns_root;
+mod tid_top;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
 mod locks;
@@ -667,7 +667,11 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     rest[8 - 5] = tpgid;
     // Field 9, `task->flags`: a zombie has run `do_exit`, which set
     // `PF_EXITING` (gVisor `ZombieIsExiting`).
-    rest[9 - 5] = if matches!(state, 'Z' | 'X') { PF_EXITING } else { 0 };
+    rest[9 - 5] = if matches!(state, 'Z' | 'X') {
+        PF_EXITING
+    } else {
+        0
+    };
     rest[10 - 5] = minflt;
     rest[11 - 5] = cminflt;
     rest[14 - 5] = utime;
@@ -956,7 +960,10 @@ impl INode for ProcRootINode {
             "devices" => Ok(PROC_DEVICES.clone()),
             "stat" => Ok(PROC_STAT.clone()),
             "loadavg" => Ok(PROC_LOADAVG.clone()),
-            "locks" => Ok(Arc::new(ProcSeqINode { inode: 186, generate: locks::content })),
+            "locks" => Ok(Arc::new(ProcSeqINode {
+                inode: 186,
+                generate: locks::content,
+            })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
             "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),
@@ -1481,8 +1488,8 @@ struct ProcTidDirINode {
 impl ProcTidDirINode {
     fn entries() -> [&'static str; 13] {
         [
-            ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io", "maps",
-            "ns",
+            ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
+            "maps", "ns",
         ]
     }
 

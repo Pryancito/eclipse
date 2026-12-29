@@ -144,7 +144,13 @@ pub fn inode_event(inode: &dyn INode, mask: u32) {
     }
     if let Some(key) = key_of(inode) {
         let isdir = if is_dir(inode) { super::IN_ISDIR } else { 0 };
-        notify(key, What { mask: mask | isdir, ..Default::default() });
+        notify(
+            key,
+            What {
+                mask: mask | isdir,
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -162,11 +168,22 @@ pub fn file_event(inode: &dyn INode, parent: Option<WatchKey>, name: &str, mask:
     if let Some(parent) = parent.filter(|p| Some(*p) != key) {
         notify(
             parent,
-            What { mask: mask | isdir, name: Some(name), cookie: 0, unlinked },
+            What {
+                mask: mask | isdir,
+                name: Some(name),
+                cookie: 0,
+                unlinked,
+            },
         );
     }
     if let Some(key) = key {
-        notify(key, What { mask: mask | isdir, ..Default::default() });
+        notify(
+            key,
+            What {
+                mask: mask | isdir,
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -177,7 +194,13 @@ pub fn inode_removed(key: WatchKey) {
         return;
     }
     for (inst, wd) in targets(key) {
-        inst.deliver(wd, &What { mask: super::IN_DELETE_SELF, ..Default::default() });
+        inst.deliver(
+            wd,
+            &What {
+                mask: super::IN_DELETE_SELF,
+                ..Default::default()
+            },
+        );
         inst.drop_watch(wd);
     }
 }

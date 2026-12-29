@@ -56,8 +56,7 @@ pub static MSGSIZE_MAX: MqLimit = MqLimit::new(8192, MIN_MSGSIZEMAX, super::HARD
 /// than `msg_max` at the time.
 pub static MSG_DEFAULT: MqLimit = MqLimit::new(10, MIN_MSGMAX, super::HARD_MSGMAX);
 /// `msgsize_default`: its `msgsize`, no more than `msgsize_max`.
-pub static MSGSIZE_DEFAULT: MqLimit =
-    MqLimit::new(8192, MIN_MSGSIZEMAX, super::HARD_MSGSIZEMAX);
+pub static MSGSIZE_DEFAULT: MqLimit = MqLimit::new(8192, MIN_MSGSIZEMAX, super::HARD_MSGSIZEMAX);
 /// `queues_max`: how many queues may exist at once without
 /// `CAP_SYS_RESOURCE`.
 pub static QUEUES_MAX: MqLimit = MqLimit::new(256, 0, i32::MAX as usize);

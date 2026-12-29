@@ -1123,8 +1123,7 @@ fn tmpfs_size(value: &str) -> Option<usize> {
         _ => (value, 0),
     };
     let n: usize = digits.parse().ok()?;
-    n.checked_shl(shift)
-        .filter(|&b| b >> shift == n && b > 0)
+    n.checked_shl(shift).filter(|&b| b >> shift == n && b > 0)
 }
 
 /// What `MS_REC` adds to a bind of `source` at `target`: every mount under

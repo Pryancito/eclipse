@@ -158,6 +158,10 @@ mod tests {
         let mut bytes = [0u8; 32];
         let n = inode.read_at(0, &mut bytes).unwrap();
         assert_eq!(&bytes[..n], b"append to me\naaaaaaaaaa");
-        assert_eq!(file.seek(crate::fs::SeekFrom::Current(0)), Ok(0), "pwrite moved the offset");
+        assert_eq!(
+            file.seek(crate::fs::SeekFrom::Current(0)),
+            Ok(0),
+            "pwrite moved the offset"
+        );
     }
 }

@@ -14,7 +14,10 @@ pub(super) const TID_IO_SLOT: usize = 4;
 
 /// What `thread` has counted.
 pub(super) fn thread_totals(thread: &Thread) -> IoTotals {
-    thread.linux_ext().map(|e| e.io.totals()).unwrap_or_default()
+    thread
+        .linux_ext()
+        .map(|e| e.io.totals())
+        .unwrap_or_default()
 }
 
 /// `/proc/<pid>/task/<tid>/io`.
@@ -70,7 +73,11 @@ mod tests {
         assert!(tid_io.contains("syscr: 0\n"), "{}", tid_io);
         let pid_dir = PROC_ROOT.find(&proc.id().to_string()).unwrap();
         let pid_io = read_all(&pid_dir.find("io").unwrap());
-        assert!(pid_io.starts_with("rchar: 5\nwchar: 2\nsyscr: 1\nsyscw: 2\n"), "{}", pid_io);
+        assert!(
+            pid_io.starts_with("rchar: 5\nwchar: 2\nsyscr: 1\nsyscw: 2\n"),
+            "{}",
+            pid_io
+        );
         // A number that is no task at all is still not there.
         assert!(PROC_ROOT.find("999999937").is_err());
         drop((leader, worker));

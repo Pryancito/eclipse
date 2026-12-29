@@ -43,9 +43,7 @@ fn find_in(dir: &Arc<dyn INode>, rdev: usize, depth: usize) -> Option<Arc<dyn IN
             _ => {}
         }
     }
-    subdirs
-        .iter()
-        .find_map(|sub| find_in(sub, rdev, depth - 1))
+    subdirs.iter().find_map(|sub| find_in(sub, rdev, depth - 1))
 }
 
 #[cfg(test)]
@@ -62,7 +60,10 @@ mod tests {
         let mut buf = [7u8; 16];
         assert_eq!(zero.read_at(0, &mut buf).unwrap(), 16);
         assert_eq!(buf, [0u8; 16]);
-        assert!(device_of_number(make_rdev(250, 250)).is_none(), "no such device");
+        assert!(
+            device_of_number(make_rdev(250, 250)).is_none(),
+            "no such device"
+        );
     }
 
     #[test]

@@ -201,6 +201,15 @@ pub enum Exit {
     /// the value is stored (and RIP past the WRMSR), the caller fills the
     /// guest memory it names.
     ClockMsr { msr: u32, value: u64 },
+    /// RDMSR (`write` none) or WRMSR of an x2APIC register (0x800-0x8ff):
+    /// the caller's local APIC answers, then [`Vcpu::finish_msr_read`],
+    /// [`Vcpu::finish_msr_write`] or [`Vcpu::fail_msr`]. RIP is still at
+    /// the instruction.
+    X2apicMsr { msr: u32, write: Option<u64> },
+    /// `mov to CR4` (AMD-V, where CR4 writes are intercepted to check them
+    /// against the guest's CPUID): the caller decodes the instruction at
+    /// RIP and calls [`Vcpu::write_cr4`].
+    Cr4Write,
     /// The hardware refused the entry, or the guest did something not
     /// handled yet: the vendor's exit code and one more word.
     Unhandled { code: u64, info: u64 },
@@ -311,6 +320,7 @@ fn storable_msr(msr: u32) -> bool {
         | 0x179..=0x17b // MCG_CAP, MCG_STATUS, MCG_CTL
         | 0x400..=0x47f // machine-check banks
         | 0xc001_0140 | 0xc001_0141 // AMD OSVW_ID_LENGTH, OSVW_STATUS
+        | 0x1d9 // DEBUGCTL: kept, not acted on (no LBR virtualization)
     )
 }
 
@@ -554,6 +564,7 @@ impl Vcpu {
         }
         match msr {
             MSR_TSC => true, // the guest's TSC follows the host's for now
+            0x1d9 if !crate::common::hwvirt::debugctl_ok(value) => false,
             MSR_APIC_BASE => {
                 self.msrs.insert(msr, value);
                 true
@@ -565,6 +576,23 @@ impl Vcpu {
             m if crate::common::hwvirt::legacy_pmu_msr(m) => true,
             _ => false,
         }
+    }
+
+    /// Answer the RDMSR of an [`Exit::X2apicMsr`] with `value`.
+    pub fn finish_msr_read(&mut self, value: u64) {
+        self.set_reg(Reg::Rax, value & 0xffff_ffff);
+        self.gprs.rdx = value >> 32;
+        self.skip(2);
+    }
+
+    /// The WRMSR of an [`Exit::X2apicMsr`] was taken.
+    pub fn finish_msr_write(&mut self) {
+        self.skip(2);
+    }
+
+    /// The x2APIC access of an [`Exit::X2apicMsr`] is refused: a #GP.
+    pub fn fail_msr(&mut self) {
+        self.inject_gp();
     }
 
     /// The data of the `in` the last [`Exit::Io`] asked for.
@@ -689,6 +717,9 @@ impl Vcpu {
                 }
                 Raw::Rdmsr => {
                     let msr = self.gprs.rcx as u32;
+                    if crate::common::hwvirt::x2apic_msr(msr) {
+                        return Exit::X2apicMsr { msr, write: None };
+                    }
                     match self.get_msr(msr) {
                         Some(v) => {
                             self.set_reg(Reg::Rax, v & 0xffff_ffff);
@@ -701,6 +732,12 @@ impl Vcpu {
                 Raw::Wrmsr => {
                     let msr = self.gprs.rcx as u32;
                     let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
+                    if crate::common::hwvirt::x2apic_msr(msr) {
+                        return Exit::X2apicMsr {
+                            msr,
+                            write: Some(v),
+                        };
+                    }
                     let allowed = msr != MSR_APIC_BASE || {
                         let old = self.msrs.get(&MSR_APIC_BASE).copied().unwrap_or(0);
                         let x2apic = self.cpuid_answer(1, 0).2 & (1 << 21) != 0;
@@ -808,18 +845,20 @@ impl Vcpu {
     }
 
     /// Inject an NMI on the next entry: `false` when another event is
-    /// already waiting to go in (try again after it). NMI blocking until
-    /// the guest's IRET is not tracked.
+    /// already waiting to go in, NMIs are masked (until the IRET of the
+    /// last one) or an interrupt shadow is on: try again after it.
     pub fn inject_nmi(&mut self) -> bool {
         let pending = match &self.hw {
             Hw::Svm(s) => s.event_pending(),
             Hw::Vmx(v) => v.event_pending(),
         };
         let blocked = match &self.hw {
-            Hw::Svm(_) => false,
+            Hw::Svm(s) => s.nmi_blocked(),
             Hw::Vmx(v) => v.nmi_blocked(),
         };
-        if pending || blocked || self.interrupt_shadow() & 2 != 0 {
+        // Any interrupt shadow (STI or MOV SS) holds an NMI back too, as
+        // KVM's `svm_nmi_blocked` / `vmx_nmi_blocked`.
+        if pending || blocked || self.interrupt_shadow() != 0 {
             return false;
         }
         match &mut self.hw {
@@ -844,6 +883,53 @@ impl Vcpu {
     /// and not delivered yet (`kvm_vcpu_events.interrupt`).
     pub fn pending_interrupt(&self) -> Option<u8> {
         self.pending_irq
+    }
+
+    /// Finish an [`Exit::Cr4Write`]: move `value` into CR4 and step over
+    /// the `len`-byte instruction, or #GP when the guest may not.
+    pub fn write_cr4(&mut self, value: u64, len: u64) {
+        use crate::common::hwvirt::{cr4_change_flushes, cr4_write_ok, Cr4Features};
+        let (_, _, leaf1_ecx, _) = self.cpuid_answer(1, 0);
+        let (_, leaf7_ebx, leaf7_ecx, leaf7_edx) = self.cpuid_answer(7, 0);
+        let (leaf7_1_eax, _, _, _) = self.cpuid_answer(7, 1);
+        let f = Cr4Features {
+            leaf1_ecx,
+            leaf7_ebx,
+            leaf7_ecx,
+            leaf7_edx,
+            leaf7_1_eax,
+        };
+        let mut sr = self.get_sregs();
+        let long = sr.efer & (1 << 10) != 0;
+        if !cr4_write_ok(sr.cr4, value, f, long, sr.cr3) {
+            self.inject_gp();
+            return;
+        }
+        let flush = cr4_change_flushes(sr.cr4, value);
+        sr.cr4 = value;
+        self.set_sregs(&sr);
+        if let Hw::Svm(s) = &mut self.hw {
+            if flush {
+                s.flush_next();
+            }
+        }
+        self.skip(len);
+    }
+
+    /// NMIs are masked: one went in and its IRET has not run yet.
+    pub fn nmi_masked(&self) -> bool {
+        match &self.hw {
+            Hw::Svm(s) => s.nmi_blocked(),
+            Hw::Vmx(v) => v.nmi_blocked(),
+        }
+    }
+
+    /// Open (INIT) or close NMIs. VT-x keeps the state in the guest's
+    /// interruptibility, which INIT already resets.
+    pub fn set_nmi_masked(&mut self, masked: bool) {
+        if let Hw::Svm(s) = &mut self.hw {
+            s.set_nmi_masked(masked);
+        }
     }
 
     /// STI / MOV SS shadow: bit 0 and bit 1, as `KVM_X86_SHADOW_INT_*`.
@@ -975,11 +1061,15 @@ impl Vcpu {
     /// (7.0.ECX[4]) mirror CR4.OSXSAVE / CR4.PKE, and 0xd.0.EBX is the XSAVE
     /// area size for the guest's XCR0.
     fn cpuid_dynamic(&self, leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
-        let (a, mut b, mut c, d) = self.cpuid_answer(leaf, sub);
+        let (a, mut b, mut c, mut d) = self.cpuid_answer(leaf, sub);
         match (leaf, sub) {
             (1, _) => {
                 let on = self.get_sregs().cr4 & (1 << 18) != 0;
                 c = (c & !(1 << 27)) | if on { 1 << 27 } else { 0 };
+                // APIC (EDX[9]) is gone while IA32_APIC_BASE disables it.
+                if let Some(base) = self.get_msr(MSR_APIC_BASE) {
+                    d = crate::common::hwvirt::cpuid1_edx_for_apic_base(d, base);
+                }
             }
             (7, 0) if c & (1 << 3) != 0 => {
                 let on = self.get_sregs().cr4 & (1 << 22) != 0;
@@ -1283,6 +1373,7 @@ mod svm {
     use super::*;
 
     // Control area.
+    const INTERCEPT_CR: usize = 0x000;
     const INTERCEPT_EXCEPTIONS: usize = 0x008;
     const INTERCEPT_MISC1: usize = 0x00c;
     const INTERCEPT_MISC2: usize = 0x010;
@@ -1340,6 +1431,7 @@ mod svm {
     const EXITINTINFO: usize = 0x088;
     const EXIT_VINTR: u64 = 0x64;
     const MISC1_CPUID: u32 = 1 << 18;
+    const MISC1_IRET: u32 = 1 << 20;
     const MISC1_HLT: u32 = 1 << 24;
     const MISC1_IOIO: u32 = 1 << 27;
     const MISC1_MSR: u32 = 1 << 28;
@@ -1351,7 +1443,10 @@ mod svm {
     const EXIT_NMI: u64 = 0x61;
     const EXIT_SMI: u64 = 0x62;
     const EXIT_INIT: u64 = 0x63;
+    const EXIT_WRITE_CR4: u64 = 0x14;
+    const EXIT_EXCP_DB: u64 = 0x41;
     const EXIT_CPUID: u64 = 0x72;
+    const EXIT_IRET: u64 = 0x74;
     const EXIT_HLT: u64 = 0x78;
     const EXIT_IOIO: u64 = 0x7b;
     const EXIT_MSR: u64 = 0x7c;
@@ -1379,6 +1474,9 @@ mod svm {
         host: PhysFrame,
         iopm: PhysAddr,
         msrpm: PhysAddr,
+        nmi: crate::common::hwvirt::NmiTrack,
+        /// Flush the guest's TLB on the next entry (an emulated CR4 write).
+        flush: bool,
     }
 
     extern "C" {
@@ -1473,7 +1571,11 @@ mod svm {
                 host: PhysFrame::new_zero().ok_or(VcpuError::NoMemory)?,
                 iopm,
                 msrpm,
+                nmi: Default::default(),
+                flush: false,
             };
+            // CR4 writes exit, to be checked against the guest's CPUID.
+            s.w32(INTERCEPT_CR, 1 << (16 + 4));
             s.w32(
                 INTERCEPT_MISC1,
                 MISC1_INTR
@@ -1668,6 +1770,41 @@ mod svm {
 
         pub(super) fn inject_nmi(&mut self) {
             self.w64(EVENTINJ, 2 | (2 << 8) | (1 << 31));
+            self.nmi.injected();
+            self.sync_nmi_intercepts();
+        }
+
+        pub(super) fn flush_next(&mut self) {
+            self.flush = true;
+        }
+
+        /// NMIs are masked: one went in and its IRET has not run yet.
+        pub(super) fn nmi_blocked(&self) -> bool {
+            self.nmi.blocked()
+        }
+
+        /// INIT or KVM_SET_VCPU_EVENTS.
+        pub(super) fn set_nmi_masked(&mut self, masked: bool) {
+            self.nmi.reset(masked);
+            self.sync_nmi_intercepts();
+        }
+
+        fn sync_nmi_intercepts(&mut self) {
+            let misc = unsafe { ((self.base() + INTERCEPT_MISC1) as *const u32).read_volatile() };
+            let misc = if self.nmi.wants_iret() {
+                misc | MISC1_IRET
+            } else {
+                misc & !MISC1_IRET
+            };
+            self.w32(INTERCEPT_MISC1, misc);
+            let exc =
+                unsafe { ((self.base() + INTERCEPT_EXCEPTIONS) as *const u32).read_volatile() };
+            let exc = if self.nmi.wants_db() {
+                exc | 2
+            } else {
+                exc & !2
+            };
+            self.w32(INTERCEPT_EXCEPTIONS, exc);
         }
 
         /// V_IRQ with the VINTR intercept: the guest exits as soon as it
@@ -1703,6 +1840,7 @@ mod svm {
         }
 
         pub(super) fn enter(&mut self, gprs: &mut Gprs, flush: bool) -> Raw {
+            let flush = flush || core::mem::take(&mut self.flush);
             unsafe { ((self.base() + TLB_CONTROL) as *mut u8).write_volatile(flush as u8) };
             self.w64(NRIP, 0);
             unsafe {
@@ -1733,6 +1871,28 @@ mod svm {
             }
             match code {
                 EXIT_VINTR => Raw::Window,
+                EXIT_WRITE_CR4 => Raw::Done(Exit::Cr4Write),
+                EXIT_IRET => {
+                    let f = self.nmi.iret_exit(self.r64(RFLAGS));
+                    self.w64(RFLAGS, f);
+                    self.sync_nmi_intercepts();
+                    Raw::Again
+                }
+                EXIT_EXCP_DB => {
+                    match self.nmi.db_exit(self.r64(RFLAGS)) {
+                        Some(f) => {
+                            self.w64(RFLAGS, f);
+                            // The step's BS is not the guest's to see.
+                            let dr6 = self.r64(DR6);
+                            self.w64(DR6, dr6 & !(1 << 14));
+                        }
+                        // The guest's own #DB: deliver it.
+                        None => self.inject_exception(1, None),
+                    }
+                    self.sync_nmi_intercepts();
+                    // An NMI may be waiting for exactly this.
+                    Raw::Done(Exit::Interrupt)
+                }
                 EXIT_INTR | EXIT_NMI | EXIT_SMI | EXIT_INIT => Raw::Done(Exit::Interrupt),
                 EXIT_CPUID => Raw::Cpuid,
                 EXIT_MSR if info1 == 0 => Raw::Rdmsr,

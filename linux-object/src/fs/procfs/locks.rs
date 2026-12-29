@@ -25,7 +25,14 @@ enum Kind {
 
 /// One line. `range` is `[start, end)` with `end == u64::MAX` to EOF; a
 /// flock has none and prints `0 EOF`.
-fn line(id: usize, kind: Kind, exclusive: bool, pid: i64, key: (usize, usize), range: (u64, u64)) -> String {
+fn line(
+    id: usize,
+    kind: Kind,
+    exclusive: bool,
+    pid: i64,
+    key: (usize, usize),
+    range: (u64, u64),
+) -> String {
     let head = match kind {
         Kind::Flock => "FLOCK  ADVISORY  ",
         Kind::Posix => "POSIX  ADVISORY  ",
@@ -41,7 +48,14 @@ fn line(id: usize, kind: Kind, exclusive: bool, pid: i64, key: (usize, usize), r
     };
     alloc::format!(
         "{}: {}{}{} {:02x}:{:02x}:{} {}\n",
-        id, head, rw, pid, major, minor, key.1, tail
+        id,
+        head,
+        rw,
+        pid,
+        major,
+        minor,
+        key.1,
+        tail
     )
 }
 
@@ -98,7 +112,8 @@ mod tests {
         let text = content();
         flock::unlock(key, 0x5150_0001);
         assert!(
-            text.lines().any(|l| l.contains("FLOCK  ADVISORY  WRITE 4242 00:2e:999501 0 EOF")),
+            text.lines()
+                .any(|l| l.contains("FLOCK  ADVISORY  WRITE 4242 00:2e:999501 0 EOF")),
             "{}",
             text
         );

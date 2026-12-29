@@ -25,11 +25,13 @@ const fn bits(list: &[u32]) -> u32 {
 
 /// CPUID.1.ECX: none of what needs an MSR or a mode the kernel does not
 /// emulate: DTES64 (2), DS-CPL (4), VMX (5), SMX (6), EST (7), TM2 (8),
-/// xTPR (14), PDCM (15, PERF_CAPABILITIES), MONITOR (3), x2APIC (21),
-/// TSC-deadline (24); OSXSAVE (27) follows the guest's CR4 at the CPUID exit.
-pub const LEAF1_ECX_DROP: u32 = bits(&[2, 3, 4, 5, 6, 7, 8, 14, 15, 21, 24, 27]);
-/// CPUID.1.ECX: HYPERVISOR (31), always on.
-pub const LEAF1_ECX_SET: u32 = 1 << 31;
+/// xTPR (14), PDCM (15, PERF_CAPABILITIES), MONITOR (3), TSC-deadline
+/// (24); OSXSAVE (27) follows the guest's CR4 at the CPUID exit. x2APIC (21)
+/// stays: the in-kernel local APIC answers its MSRs (KVM offers it always,
+/// whatever the host has).
+pub const LEAF1_ECX_DROP: u32 = bits(&[2, 3, 4, 5, 6, 7, 8, 14, 15, 24, 27]);
+/// CPUID.1.ECX: HYPERVISOR (31) and x2APIC (21), always on.
+pub const LEAF1_ECX_SET: u32 = (1 << 31) | (1 << 21);
 /// CPUID.1.EDX: no PSN (18), DS (21), ACPI thermal MSRs (22), TM (29),
 /// PBE (31), as in Linux.
 pub const LEAF1_EDX_DROP: u32 = bits(&[18, 21, 22, 29, 31]);
@@ -154,14 +156,18 @@ mod tests {
     fn leaf1() {
         let mut r = [0, 0, 0x7ffe_fbff, 0xbfeb_fbff];
         assert!(mask_supported(1, 0, &mut r));
-        for b in [2, 3, 4, 5, 6, 7, 8, 14, 15, 21, 24, 27] {
+        for b in [2, 3, 4, 5, 6, 7, 8, 14, 15, 24, 27] {
             assert_eq!(r[2] & (1 << b), 0, "ecx bit {}", b);
         }
         assert_ne!(r[2] & (1 << 31), 0);
+        assert_ne!(r[2] & (1 << 21), 0, "x2APIC, served by the in-kernel APIC");
         assert_ne!(r[2] & (1 << 26), 0, "XSAVE");
         assert_ne!(r[2] & (1 << 28), 0, "AVX");
         assert_eq!(r[3] & (1 << 21 | 1 << 22 | 1 << 29 | 1 << 31), 0);
         assert_ne!(r[3] & (1 << 25 | 1 << 26), 0, "SSE");
+        let mut r = [0, 0, 0, 0];
+        assert!(mask_supported(1, 0, &mut r));
+        assert_ne!(r[2] & (1 << 21), 0, "even on a host without it");
     }
 
     #[test]

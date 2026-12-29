@@ -305,7 +305,11 @@ mod flagged_fs_tests {
             f.metadata().unwrap().atime.sec
         };
         assert_eq!(read(MS_NOATIME), 1, "a noatime mount moved the access time");
-        assert_ne!(read(MS_STRICTATIME), 1, "a strictatime mount did not move it");
+        assert_ne!(
+            read(MS_STRICTATIME),
+            1,
+            "a strictatime mount did not move it"
+        );
     }
 
     #[test]

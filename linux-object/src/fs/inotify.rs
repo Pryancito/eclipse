@@ -73,9 +73,9 @@ impl Queued {
     /// Its `len` field: the name, NUL-padded to a whole header's size
     /// (`round_event_name_len`), or 0.
     fn name_len(&self) -> usize {
-        self.name
-            .as_ref()
-            .map_or(0, |n| (n.len() + 1 + EVENT_HEADER - 1) / EVENT_HEADER * EVENT_HEADER)
+        self.name.as_ref().map_or(0, |n| {
+            (n.len() + 1 + EVENT_HEADER - 1) / EVENT_HEADER * EVENT_HEADER
+        })
     }
 
     fn size(&self) -> usize {
@@ -313,7 +313,15 @@ impl Inotify {
                 acct.uncharge(WATCH_COST);
                 acct.inotify_watches_put(1);
             }
-            Self::queue(&mut inner, Queued { wd, mask: IN_IGNORED, cookie: 0, name: None });
+            Self::queue(
+                &mut inner,
+                Queued {
+                    wd,
+                    mask: IN_IGNORED,
+                    cookie: 0,
+                    name: None,
+                },
+            );
             watch.key
         };
         registry::remove(key, self as *const Inotify as usize, wd);
@@ -329,7 +337,12 @@ impl Inotify {
             return;
         }
         if inner.queue.len() >= MAX_QUEUED_EVENTS {
-            let overflow = Queued { wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: None };
+            let overflow = Queued {
+                wd: -1,
+                mask: IN_Q_OVERFLOW,
+                cookie: 0,
+                name: None,
+            };
             if inner.queue.back() != Some(&overflow) {
                 inner.queued_bytes += overflow.size();
                 inner.queue.push_back(overflow);
@@ -367,7 +380,12 @@ impl Inotify {
                 return;
             }
             let mask = what.mask & (IN_ALL_EVENTS | IN_ISDIR) & (watch.mask | IN_ISDIR);
-            let ev = Queued { wd, mask, cookie: what.cookie, name: what.name.map(String::from) };
+            let ev = Queued {
+                wd,
+                mask,
+                cookie: what.cookie,
+                name: what.name.map(String::from),
+            };
             Self::queue(&mut inner, ev);
             watch.mask & IN_ONESHOT != 0
         };
@@ -558,7 +576,11 @@ mod tests {
 
     /// A made-up inode for a name: device 7, so no real one is touched.
     fn k(path: &str) -> WatchKey {
-        (7, path.bytes().fold(5381usize, |h, b| h.wrapping_mul(33) ^ b as usize))
+        (
+            7,
+            path.bytes()
+                .fold(5381usize, |h, b| h.wrapping_mul(33) ^ b as usize),
+        )
     }
 
     #[test]
@@ -596,7 +618,9 @@ mod tests {
     #[test]
     fn mask_create_refuses_a_watched_path_and_mask_add_merges() {
         let i = inotify(OpenFlags::empty());
-        let wd = i.add_watch(k("/etc/labwc"), IN_MODIFY | IN_ONLYDIR).unwrap();
+        let wd = i
+            .add_watch(k("/etc/labwc"), IN_MODIFY | IN_ONLYDIR)
+            .unwrap();
         assert_eq!(watched(&i)[0].2, IN_MODIFY, "IN_ONLYDIR is a lookup flag");
         assert_eq!(
             i.add_watch(k("/etc/labwc"), IN_CREATE | IN_MASK_CREATE),
@@ -608,7 +632,8 @@ mod tests {
             "and the refusal changed nothing"
         );
         assert_eq!(
-            i.add_watch(k("/etc/labwc"), IN_CREATE | IN_MASK_ADD).unwrap(),
+            i.add_watch(k("/etc/labwc"), IN_CREATE | IN_MASK_ADD)
+                .unwrap(),
             wd
         );
         assert_eq!(watched(&i)[0].2, IN_MODIFY | IN_CREATE);

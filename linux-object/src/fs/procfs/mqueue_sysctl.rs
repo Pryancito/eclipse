@@ -127,7 +127,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["msg_default", "msg_max", "msgsize_default", "msgsize_max", "queues_max"]
+            [
+                "msg_default",
+                "msg_max",
+                "msgsize_default",
+                "msgsize_max",
+                "queues_max"
+            ]
         );
         assert_eq!(read("msgsize_max"), "8192\n");
         let f = ProcSysFsMqueueDirINode.find("msgsize_max").unwrap();

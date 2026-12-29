@@ -51,10 +51,26 @@ mod tests {
         let seek = |data, at| seek_data_hole_of(&f, data, at).unwrap();
         assert_eq!(seek(true, 0), Ok(BLOCK as u64), "the first data");
         assert_eq!(seek(false, 0), Ok(0), "a hole at the start");
-        assert_eq!(seek(false, BLOCK as i64 + 5), Ok(2 * BLOCK as u64), "the hole after it");
-        assert_eq!(seek(true, 2 * BLOCK as i64), Ok(3 * BLOCK as u64), "the last data");
-        assert_eq!(seek(true, 3 * BLOCK as i64 + 1), Ok(3 * BLOCK as u64 + 1), "inside data");
-        assert_eq!(seek(false, 3 * BLOCK as i64), Ok(end), "the end of file is a hole");
+        assert_eq!(
+            seek(false, BLOCK as i64 + 5),
+            Ok(2 * BLOCK as u64),
+            "the hole after it"
+        );
+        assert_eq!(
+            seek(true, 2 * BLOCK as i64),
+            Ok(3 * BLOCK as u64),
+            "the last data"
+        );
+        assert_eq!(
+            seek(true, 3 * BLOCK as i64 + 1),
+            Ok(3 * BLOCK as u64 + 1),
+            "inside data"
+        );
+        assert_eq!(
+            seek(false, 3 * BLOCK as i64),
+            Ok(end),
+            "the end of file is a hole"
+        );
         assert_eq!(seek(true, end as i64), Err(LxError::ENXIO), "at the end");
         assert_eq!(seek(false, end as i64), Err(LxError::ENXIO), "at the end");
         assert_eq!(seek(true, -1), Err(LxError::ENXIO), "a negative offset");
@@ -65,7 +81,11 @@ mod tests {
         let (_fs, f) = a_file_with_holes();
         f.inode().resize(10 * BLOCK).unwrap();
         let seek = |data, at| seek_data_hole_of(&f, data, at).unwrap();
-        assert_eq!(seek(true, 4 * BLOCK as i64), Err(LxError::ENXIO), "no data follows");
+        assert_eq!(
+            seek(true, 4 * BLOCK as i64),
+            Err(LxError::ENXIO),
+            "no data follows"
+        );
         assert_eq!(seek(false, 4 * BLOCK as i64), Ok(4 * BLOCK as u64));
     }
 }
