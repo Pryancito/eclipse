@@ -35,6 +35,7 @@ fn manda(args: &[String], lang: Lang) -> Result<(), String> {
     let mut solo_dilo = false;
     let mut deshaz = false;
     let mut si = false;
+    let mut detallado = false;
     for a in args {
         match a.as_str() {
             "-h" | "--help" => {
@@ -46,6 +47,12 @@ fn manda(args: &[String], lang: Lang) -> Result<(), String> {
                 return Ok(());
             }
             "--dilo" => solo_dilo = true,
+            // **Las lineas internas, calladas salvo que se pidan.** En
+            // `heliosd` van a un fichero de log; aqui van a la pantalla de
+            // quien pidio otra cosa, y la primera que vio Moebius fue
+            // «helios: «gemma4» says it can do: ...» encima de «Voy a poner el
+            // tema tecno».
+            "--detallado" => detallado = true,
             "--deshaz" => deshaz = true,
             "--si" => si = true,
             "--que-puedes" => {
@@ -61,6 +68,7 @@ fn manda(args: &[String], lang: Lang) -> Result<(), String> {
             }
         }
     }
+    helios::ollama::calla(!detallado);
     if deshaz {
         return vuelve_atras(lang);
     }
@@ -167,7 +175,34 @@ fn haz(a: &Accion, si: bool, lang: Lang) -> Result<(), String> {
         .cambia_un_ajuste()
         .then(|| ajustes::antes_de(a, &ajustes::etc()))
         .flatten();
-    ajustes::ejecuta(&ajustes::orden_de(a))?;
+    let orden = ajustes::orden_de(a);
+    ajustes::ejecuta(&orden)?;
+    // **Y se mira si de verdad cambio, antes de decir que si.** Moebius pidio
+    // «pon el volumen a la mitad», la orden volvio con un cero, se dijo
+    // «hecho» y la barra siguio marcando 75 %: una orden que no falla no es lo
+    // mismo que un ajuste que cambia, y la unica forma de saberlo es volver a
+    // leerlo por donde lo lee el panel.
+    if a.cambia_un_ajuste() {
+        if let Err(ahora) = ajustes::quedo_hecho(a, &ajustes::etc()) {
+            println!(
+                "  {} {}",
+                match lang {
+                    Lang::Es => "NO ha cambiado:",
+                    _ => "did NOT change:",
+                },
+                ahora.estado(lang)
+            );
+            // La orden, para que se pueda probar a mano: es lo unico que
+            // distingue «esa herramienta no esta» de «esta y no hizo nada».
+            if !matches!(orden, Orden::Nada) {
+                println!("    $ {}", orden.dicha());
+            }
+            // Y no se apunta para deshacer: deshacer un cambio que no se hizo
+            // volveria a poner un valor que ya estaba, y el diario diria que
+            // paso algo que no paso.
+            return Ok(());
+        }
+    }
     println!("  {} {}", hecho(lang), a.dicho(lang));
     if let Some(antes) = antes {
         let paso = Paso {
@@ -376,6 +411,7 @@ fn ayuda() -> String {
          \x20 --dilo         dice lo que haria, sin hacerlo\n\
          \x20 --deshaz       vuelve atras el ultimo cambio\n\
          \x20 --si           no pregunta en lo que pregunta antes\n\
+         \x20 --detallado    ensena ademas las lineas internas\n\
          \x20 --que-puedes   la lista de lo que puede hacer, con su nivel\n\
          \x20 -h, --help     esto\n\
          \n\
