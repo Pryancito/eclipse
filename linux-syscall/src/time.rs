@@ -909,8 +909,7 @@ impl Syscall<'_> {
                             cpu_before = cpu;
                             let deadline = timer::timer_now().saturating_add(left);
                             let rem = UserOutPtr::from(rem_at);
-                            crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32)
-                                .await?;
+                            crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32).await?;
                         }
                         None => break,
                     }

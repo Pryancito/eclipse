@@ -1951,8 +1951,16 @@ fn a_bitset_wake_reaches_only_a_waiter_whose_mask_it_shares() {
         std::thread::spawn(move || {
             on_a_thread(&proc, move |sys| {
                 Box::pin(async move {
-                    futex(sys, word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0b0100_0001)
-                        .await
+                    futex(
+                        sys,
+                        word,
+                        FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG,
+                        1,
+                        0,
+                        0,
+                        0b0100_0001,
+                    )
+                    .await
                 })
             })
         })

@@ -253,12 +253,7 @@ impl Syscall<'_> {
     /// get directory entries
     /// TODO: get ino from dirent
     /// - fd – file describe
-    pub fn sys_getdents64(
-        &self,
-        fd: FileDesc,
-        buf: UserOutPtr<u8>,
-        buf_size: usize,
-    ) -> SysResult {
+    pub fn sys_getdents64(&self, fd: FileDesc, buf: UserOutPtr<u8>, buf_size: usize) -> SysResult {
         info!(
             "getdents64: fd={:?}, ptr={:?}, buf_size={}",
             fd, buf, buf_size
@@ -271,13 +266,11 @@ impl Syscall<'_> {
     /// was `ENOSYS`, so a program built for it listed nothing (gVisor
     /// `GetdentsTest/0`).
     #[cfg(target_arch = "x86_64")]
-    pub fn sys_getdents(
-        &self,
-        fd: FileDesc,
-        buf: UserOutPtr<u8>,
-        buf_size: usize,
-    ) -> SysResult {
-        info!("getdents: fd={:?}, ptr={:?}, buf_size={}", fd, buf, buf_size);
+    pub fn sys_getdents(&self, fd: FileDesc, buf: UserOutPtr<u8>, buf_size: usize) -> SysResult {
+        info!(
+            "getdents: fd={:?}, ptr={:?}, buf_size={}",
+            fd, buf, buf_size
+        );
         self.getdents_as(fd, buf, buf_size, true)
     }
 
@@ -551,7 +544,13 @@ impl Syscall<'_> {
             .map_err(no_such_dir_op)?;
         linux_object::fs::dcache_invalidate_name(&old_dir_inode, old_file_name);
         linux_object::fs::dcache_invalidate_name(&new_dir_inode, new_file_name);
-        super::inotify_hooks::moved(&old_dir_inode, old_file_name, &new_dir_inode, new_file_name, replaced);
+        super::inotify_hooks::moved(
+            &old_dir_inode,
+            old_file_name,
+            &new_dir_inode,
+            new_file_name,
+            replaced,
+        );
         Ok(0)
     }
 

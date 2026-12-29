@@ -73,9 +73,9 @@ impl Queued {
     /// Its `len` field: the name, NUL-padded to a whole header's size
     /// (`round_event_name_len`), or 0.
     fn name_len(&self) -> usize {
-        self.name.as_ref().map_or(0, |n| {
-            (n.len() + 1).div_ceil(EVENT_HEADER) * EVENT_HEADER
-        })
+        self.name
+            .as_ref()
+            .map_or(0, |n| (n.len() + 1).div_ceil(EVENT_HEADER) * EVENT_HEADER)
     }
 
     fn size(&self) -> usize {

@@ -217,7 +217,6 @@ impl linux_object::fs::FsIoctlContext for FsIoctlCtx<'_> {
     }
 }
 
-mod positional_vec;
 #[cfg(test)]
 mod drm_ioctl_layout_tests;
 #[cfg(test)]
@@ -226,6 +225,7 @@ mod ioctl_number_tests;
 mod permission_tests;
 #[cfg(test)]
 mod positional_io_tests;
+mod positional_vec;
 #[cfg(test)]
 mod setlkw_tests;
 #[cfg(test)]
@@ -977,10 +977,14 @@ impl Syscall<'_> {
             file.seek(SeekFrom::Current(0))?;
             let pos = match linux_object::fs::eclipsefs_seek(file, whence, offset) {
                 Some(r) => r?,
-                None => match linux_object::fs::seek_data_hole_of(file, whence == SEEK_DATA, offset) {
-                    Some(r) => r?,
-                    None => seek_data_hole_generic(file.metadata()?.size as u64, whence, offset)?,
-                },
+                None => {
+                    match linux_object::fs::seek_data_hole_of(file, whence == SEEK_DATA, offset) {
+                        Some(r) => r?,
+                        None => {
+                            seek_data_hole_generic(file.metadata()?.size as u64, whence, offset)?
+                        }
+                    }
+                }
             };
             file.seek(SeekFrom::Start(pos))?;
             return Ok(pos as usize);

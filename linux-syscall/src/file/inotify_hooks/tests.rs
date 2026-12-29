@@ -57,21 +57,52 @@ fn a_watched_directory_hears_a_file_made_written_closed_and_removed() {
             let dir = "/inotify-d\0";
             let file = "/inotify-d/f\0";
             let p = |x: &str| x.as_ptr() as usize;
-            s.syscall(Sys::MKDIRAT as u32, [AT_FDCWD, p(dir), 0o755, 0, 0, 0]).await;
-            let ifd = s.syscall(Sys::INOTIFY_INIT1 as u32, [IN_NONBLOCK, 0, 0, 0, 0, 0]).await;
+            s.syscall(Sys::MKDIRAT as u32, [AT_FDCWD, p(dir), 0o755, 0, 0, 0])
+                .await;
+            let ifd = s
+                .syscall(Sys::INOTIFY_INIT1 as u32, [IN_NONBLOCK, 0, 0, 0, 0, 0])
+                .await;
             assert!(ifd >= 0);
             let wd = s
-                .syscall(Sys::INOTIFY_ADD_WATCH as u32, [ifd as usize, p(dir), IN_ALL_EVENTS as usize, 0, 0, 0])
+                .syscall(
+                    Sys::INOTIFY_ADD_WATCH as u32,
+                    [ifd as usize, p(dir), IN_ALL_EVENTS as usize, 0, 0, 0],
+                )
                 .await;
             assert_eq!(wd, 1);
-            let fd = s.syscall(Sys::OPENAT as u32, [AT_FDCWD, p(file), O_WRONLY_CREAT, 0o644, 0, 0]).await;
+            let fd = s
+                .syscall(
+                    Sys::OPENAT as u32,
+                    [AT_FDCWD, p(file), O_WRONLY_CREAT, 0o644, 0, 0],
+                )
+                .await;
             assert!(fd >= 0);
             let data = b"x";
-            assert_eq!(s.syscall(Sys::WRITE as u32, [fd as usize, data.as_ptr() as usize, 1, 0, 0, 0]).await, 1);
-            assert_eq!(s.syscall(Sys::CLOSE as u32, [fd as usize, 0, 0, 0, 0, 0]).await, 0);
-            assert_eq!(s.syscall(Sys::UNLINKAT as u32, [AT_FDCWD, p(file), 0, 0, 0, 0]).await, 0);
+            assert_eq!(
+                s.syscall(
+                    Sys::WRITE as u32,
+                    [fd as usize, data.as_ptr() as usize, 1, 0, 0, 0]
+                )
+                .await,
+                1
+            );
+            assert_eq!(
+                s.syscall(Sys::CLOSE as u32, [fd as usize, 0, 0, 0, 0, 0])
+                    .await,
+                0
+            );
+            assert_eq!(
+                s.syscall(Sys::UNLINKAT as u32, [AT_FDCWD, p(file), 0, 0, 0, 0])
+                    .await,
+                0
+            );
             let mut buf = [0u8; 512];
-            let n = s.syscall(Sys::READ as u32, [ifd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0]).await;
+            let n = s
+                .syscall(
+                    Sys::READ as u32,
+                    [ifd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0, 0],
+                )
+                .await;
             assert!(n > 0, "{}", n);
             events(&buf[..n as usize])
         })
