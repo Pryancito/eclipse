@@ -36,6 +36,7 @@ fn manda(args: &[String], lang: Lang) -> Result<(), String> {
     let mut deshaz = false;
     let mut si = false;
     let mut detallado = false;
+    let mut cajetin = false;
     for a in args {
         match a.as_str() {
             "-h" | "--help" => {
@@ -53,6 +54,9 @@ fn manda(args: &[String], lang: Lang) -> Result<(), String> {
             // «helios: «gemma4» says it can do: ...» encima de «Voy a poner el
             // tema tecno».
             "--detallado" => detallado = true,
+            // **El cajetin de Helios**: lo escrito llega por la entrada, una
+            // linea; lo que se diga sale por la salida, una linea cada cosa.
+            "--cajetin" => cajetin = true,
             "--deshaz" => deshaz = true,
             "--si" => si = true,
             "--que-puedes" => {
@@ -69,36 +73,223 @@ fn manda(args: &[String], lang: Lang) -> Result<(), String> {
         }
     }
     helios::ollama::calla(!detallado);
+    let mut voz = Voz::nueva(cajetin, lang);
     if deshaz {
-        return vuelve_atras(lang);
+        return vuelve_atras(&mut voz);
+    }
+    // Lo escrito en el cajetin llega por la entrada, no por argumento: asi no
+    // pasa por una linea de ordenes, que es donde una frase con comillas o un
+    // `;` se vuelve otra cosa.
+    if cajetin && peticion.trim().is_empty() {
+        let mut linea = String::new();
+        if std::io::stdin()
+            .read_line(&mut linea)
+            .map_err(|e| format!("no se pudo leer lo que se escribio: {e}"))?
+            == 0
+        {
+            // El cajetin se cerro antes de escribir nada.
+            return Ok(());
+        }
+        peticion = linea.trim().to_string();
+        if peticion.is_empty() {
+            return Ok(());
+        }
     }
     if peticion.trim().is_empty() {
+        // **Sin frase y con alguien delante, se pregunta.** Es lo que
+        // convierte a LunarAI en algo que se abre desde el menu y no en un
+        // binario que hay que saber invocar: el escritorio lo arranca en un
+        // terminal y lo primero que hace es preguntar. Sin terminal (una
+        // tuberia, un servicio) se escribe la ayuda, como antes.
+        if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            return charla(solo_dilo, si, &mut voz);
+        }
         print!("{}", ayuda());
         return Ok(());
     }
-    decide(&peticion, solo_dilo, si, lang)
+    decide(&peticion, solo_dilo, si, &mut voz)
+}
+
+/// Preguntar una y otra vez, hasta que no haya nada mas que pedir.
+///
+/// Un fallo de una peticion **no acaba la charla**: que ollama no conteste una
+/// vez no es motivo para cerrarle la ventana a quien estaba hablando. Se dice
+/// y se vuelve a preguntar.
+fn charla(solo_dilo: bool, si: bool, voz: &mut Voz) -> Result<(), String> {
+    println!("{}", bienvenida(voz.lang));
+    loop {
+        print!("> ");
+        let _ = std::io::stdout().flush();
+        let mut linea = String::new();
+        // Fin de fichero (Ctrl-D) es irse, igual que escribir «salir».
+        if std::io::stdin()
+            .read_line(&mut linea)
+            .map_err(|e| format!("no se pudo leer: {e}"))?
+            == 0
+        {
+            println!();
+            return Ok(());
+        }
+        let l = linea.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if se_despide(l) {
+            return Ok(());
+        }
+        if let Err(e) = decide(l, solo_dilo, si, voz) {
+            eprintln!("lunarai: {e}");
+        }
+        println!();
+    }
+}
+
+/// Las palabras con las que se acaba la charla, en las dos lenguas.
+fn se_despide(l: &str) -> bool {
+    matches!(
+        l.to_lowercase().as_str(),
+        "salir" | "sal" | "adios" | "adi\u{f3}s" | "exit" | "quit" | "bye" | "q"
+    )
+}
+
+/// Lo primero que se lee al abrirlo desde el menu.
+fn bienvenida(lang: Lang) -> String {
+    match lang {
+        Lang::Es => format!(
+            "LunarAI {} \u{2014} dime que quieres del sistema.\n\
+             \x20 «pon el tema tecno», «el fondo azul oscuro», «por que va lento»\n\
+             \x20 «lunarai --que-puedes» es la lista entera; «salir» para irse.",
+            env!("CARGO_PKG_VERSION")
+        ),
+        _ => format!(
+            "LunarAI {} \u{2014} tell me what you want from the system.\n\
+             \x20 «set the tecno look», «a dark blue background», «why is it slow»\n\
+             \x20 «lunarai --que-puedes» lists everything; «exit» to leave.",
+            env!("CARGO_PKG_VERSION")
+        ),
+    }
+}
+
+/// **Por donde habla LunarAI**: el terminal, o el cajetin de Helios.
+///
+/// El cajetin lo abre `helios --para /usr/bin/lunarai`, que nos lanza con
+/// `--cajetin` y habla con nosotros por las tuberias: una linea con lo que la
+/// persona escribio por la entrada, y por la salida una linea cada cosa. Lo
+/// acordo el hilo de Helios y es por proceso a proposito — el cajetin vive en
+/// SU binario, y nosotros ya dependemos de `helios`, asi que una funcion
+/// compartida seria un circulo.
+///
+/// Tres marcas, y lo demas se ensena tal cual:
+///   * `% 42` es el avance;
+///   * `? texto` es una pregunta (Intro contesta «si», Esc «no»);
+///   * cualquier otra linea se ensena.
+///
+/// Y **hay que vaciar la tuberia en cada linea**: la salida de Rust va por
+/// bloques cuando no es un terminal, asi que sin esto el cajetin no veria el
+/// avance hasta el final, que es justo cuando ya no sirve.
+struct Voz {
+    cajetin: bool,
+    lang: Lang,
+    ultimo: u8,
+}
+
+impl Voz {
+    fn nueva(cajetin: bool, lang: Lang) -> Self {
+        Voz {
+            cajetin,
+            lang,
+            ultimo: 0,
+        }
+    }
+
+    /// Una linea para la persona.
+    fn dice(&self, linea: &str) {
+        println!("{linea}");
+        if self.cajetin {
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    /// Cuanto lleva pensado el modelo.
+    ///
+    /// En el terminal se reescribe la misma linea en la salida de errores
+    /// (son cientos de avisos y la salida normal es lo que paso); en el
+    /// cajetin es una linea `%` mas, que es lo que el espera.
+    fn avance(&mut self, p: u8) {
+        if p == self.ultimo {
+            return;
+        }
+        self.ultimo = p;
+        if self.cajetin {
+            println!("% {p}");
+            let _ = std::io::stdout().flush();
+            return;
+        }
+        eprint!("\r{} {p} %", pensando(self.lang));
+        let _ = std::io::stderr().flush();
+    }
+
+    /// Borrar el avance del terminal cuando ya hay respuesta.
+    fn fin_del_avance(&mut self) {
+        self.ultimo = 0;
+        if !self.cajetin {
+            eprint!("\r                                        \r");
+            let _ = std::io::stderr().flush();
+        }
+    }
+
+    /// Preguntar por algo que no se puede deshacer.
+    ///
+    /// **Si la entrada se cierra, la respuesta es que no**: en el cajetin eso
+    /// es que lo cerraron a medias, y en un terminal que no hay nadie
+    /// delante. Ante la duda, no se apaga la maquina.
+    fn pregunta(&self, que: &str) -> Result<bool, String> {
+        let es = self.lang == Lang::Es;
+        if self.cajetin {
+            println!("? {que}");
+            let _ = std::io::stdout().flush();
+        } else {
+            print!(
+                "{} {} [{}] ",
+                match es {
+                    true => "Esto no se puede deshacer:",
+                    false => "This cannot be undone:",
+                },
+                que,
+                match es {
+                    true => "si/no",
+                    false => "yes/no",
+                }
+            );
+            let _ = std::io::stdout().flush();
+        }
+        let mut linea = String::new();
+        if std::io::stdin()
+            .read_line(&mut linea)
+            .map_err(|e| format!("no se pudo leer la respuesta: {e}"))?
+            == 0
+        {
+            return Ok(false);
+        }
+        Ok(matches!(
+            linea.trim().to_lowercase().as_str(),
+            "si" | "s\u{ed}" | "s" | "yes" | "y"
+        ))
+    }
 }
 
 /// Preguntarle al modelo y hacer lo que diga.
-fn decide(peticion: &str, solo_dilo: bool, si: bool, lang: Lang) -> Result<(), String> {
+fn decide(peticion: &str, solo_dilo: bool, si: bool, voz: &mut Voz) -> Result<(), String> {
+    let lang = voz.lang;
     let cfg = helios::ollama::Config::default();
     let instalados = programas::instalados();
     let nombres = programas::nombres(&instalados);
     let imagenes = fondos::nombres(&fondos::instaladas());
-    // El avance por la salida de errores, para que la salida normal sea solo
-    // lo que paso. Se reescribe la misma linea: son cientos de avisos.
-    let mut ultimo = 0u8;
-    let mut avisa = |a: helios::ollama::Avance| {
-        let p = a.por_ciento();
-        if p != ultimo {
-            ultimo = p;
-            eprint!("\r{} {p} %", pensando(lang));
-            let _ = std::io::stderr().flush();
-        }
+    let r = {
+        let mut avisa = |a: helios::ollama::Avance| voz.avance(a.por_ciento());
+        modelo::pregunta(&cfg, peticion, &nombres, &imagenes, lang, &mut avisa)
     };
-    let r = modelo::pregunta(&cfg, peticion, &nombres, &imagenes, lang, &mut avisa);
-    eprint!("\r                                        \r");
-    let _ = std::io::stderr().flush();
+    voz.fin_del_avance();
     let r = r.map_err(|f| {
         // El bruto al log y no a la pantalla: lo que la persona tiene que leer
         // es la queja, y lo que hace falta para arreglarlo es la respuesta
@@ -114,7 +305,7 @@ fn decide(peticion: &str, solo_dilo: bool, si: bool, lang: Lang) -> Result<(), S
     let (acciones, entendido) = match r {
         Respuesta::NoPuedo { no_puedo, porque } => {
             // La frase, que es lo que la persona tiene que leer...
-            println!("{}", no_puedo.trim());
+            voz.dice(no_puedo.trim());
             // ...y la etiqueta a la salida de errores, que es para nosotros:
             // de los motivos, el que mas dice es «eclipse_no_sabe_hacer_eso»,
             // porque es el que nombra lo que le falta al catalogo.
@@ -132,42 +323,40 @@ fn decide(peticion: &str, solo_dilo: bool, si: bool, lang: Lang) -> Result<(), S
     // lo que Moebius pidio, porque un modelo se equivoca y una frase mal
     // entendida se tiene que poder ver antes que su efecto.
     if !entendido.is_empty() {
-        println!("{entendido}");
+        voz.dice(&entendido);
     }
     for a in &acciones {
-        println!("  - {}", a.dicho(lang));
+        voz.dice(&format!("  - {}", a.dicho(lang)));
     }
     if solo_dilo {
         for a in &acciones {
             let o = ajustes::orden_de(a);
             if !matches!(o, Orden::Nada) {
-                println!("    $ {}", o.dicha());
+                voz.dice(&format!("    $ {}", o.dicha()));
             }
         }
         return Ok(());
     }
     for a in &acciones {
-        haz(a, si, lang)?;
+        haz(a, si, voz)?;
     }
     Ok(())
 }
 
 /// Aplicar una accion, con lo que haga falta antes.
-fn haz(a: &Accion, si: bool, lang: Lang) -> Result<(), String> {
-    if a.nivel() == Nivel::Pregunta && !si && !confirma(a, lang)? {
-        println!(
-            "{}",
-            match lang {
-                Lang::Es => "Lo dejo como esta.",
-                _ => "Left as it is.",
-            }
-        );
+fn haz(a: &Accion, si: bool, voz: &mut Voz) -> Result<(), String> {
+    let lang = voz.lang;
+    if a.nivel() == Nivel::Pregunta && !si && !voz.pregunta(&a.dicho(lang))? {
+        voz.dice(match lang {
+            Lang::Es => "Lo dejo como esta.",
+            _ => "Left as it is.",
+        });
         return Ok(());
     }
     // «por que va lento» no cambia nada: es la otra pasada, la que solo lee y
     // explica, y su gramatica no tiene acciones.
     if matches!(a, Accion::PorQueVaLento) {
-        return explica(lang);
+        return explica(voz);
     }
     // **Lo que habia antes se mira ANTES de cambiarlo**, que es lo unico obvio
     // de todo esto y lo unico que no se puede hacer despues.
@@ -184,18 +373,18 @@ fn haz(a: &Accion, si: bool, lang: Lang) -> Result<(), String> {
     // leerlo por donde lo lee el panel.
     if a.cambia_un_ajuste() {
         if let Err(ahora) = ajustes::quedo_hecho(a, &ajustes::etc()) {
-            println!(
+            voz.dice(&format!(
                 "  {} {}",
                 match lang {
                     Lang::Es => "NO ha cambiado:",
                     _ => "did NOT change:",
                 },
                 ahora.estado(lang)
-            );
+            ));
             // La orden, para que se pueda probar a mano: es lo unico que
             // distingue «esa herramienta no esta» de «esta y no hizo nada».
             if !matches!(orden, Orden::Nada) {
-                println!("    $ {}", orden.dicha());
+                voz.dice(&format!("    $ {}", orden.dicha()));
             }
             // Y no se apunta para deshacer: deshacer un cambio que no se hizo
             // volveria a poner un valor que ya estaba, y el diario diria que
@@ -208,7 +397,7 @@ fn haz(a: &Accion, si: bool, lang: Lang) -> Result<(), String> {
     if matches!(a, Accion::Volumen { .. } | Accion::Silencio { .. }) {
         ajustes::apunta_el_volumen();
     }
-    println!("  {} {}", hecho(lang), a.dicho(lang));
+    voz.dice(&format!("  {} {}", hecho(lang), a.dicho(lang)));
     if let Some(antes) = antes {
         let paso = Paso {
             hecho: a.clone(),
@@ -221,78 +410,54 @@ fn haz(a: &Accion, si: bool, lang: Lang) -> Result<(), String> {
         if let Err(e) = deshacer::apunta(&paso) {
             eprintln!("lunarai: hecho, pero no se pudo apuntar para deshacer: {e}");
         } else {
-            println!(
-                "  {}",
-                match lang {
-                    Lang::Es => "(«lunarai --deshaz» lo vuelve a dejar como estaba)",
-                    _ => "(«lunarai --deshaz» puts it back)",
-                }
-            );
+            voz.dice(match lang {
+                Lang::Es => "  («lunarai --deshaz» lo vuelve a dejar como estaba)",
+                _ => "  («lunarai --deshaz» puts it back)",
+            });
         }
     }
     Ok(())
 }
 
 /// La pasada que mira la maquina y la explica.
-fn explica(lang: Lang) -> Result<(), String> {
+fn explica(voz: &mut Voz) -> Result<(), String> {
     let cfg = helios::ollama::Config::default();
     let foto = lentitud::Foto::de_la_maquina();
-    let mut avisa = |_: helios::ollama::Avance| {};
-    let e = lentitud::pregunta(&cfg, &foto, lang, &mut avisa).map_err(|f| f.queja)?;
-    println!("{}", e.explicacion);
+    let lang = voz.lang;
+    let e = {
+        let mut avisa = |a: helios::ollama::Avance| voz.avance(a.por_ciento());
+        lentitud::pregunta(&cfg, &foto, lang, &mut avisa).map_err(|f| f.queja)?
+    };
+    voz.fin_del_avance();
+    voz.dice(&e.explicacion);
     if !e.consejo.is_empty() {
-        println!();
-        println!("{}", e.consejo);
+        voz.dice("");
+        voz.dice(&e.consejo);
     }
     Ok(())
 }
 
-/// Preguntar por una accion del nivel «pregunta antes».
-fn confirma(a: &Accion, lang: Lang) -> Result<bool, String> {
-    print!(
-        "{} {} [{}] ",
-        match lang {
-            Lang::Es => "Esto no se puede deshacer:",
-            _ => "This cannot be undone:",
-        },
-        a.dicho(lang),
-        match lang {
-            Lang::Es => "si/no",
-            _ => "yes/no",
-        }
-    );
-    let _ = std::io::stdout().flush();
-    let mut linea = String::new();
-    std::io::stdin()
-        .read_line(&mut linea)
-        .map_err(|e| format!("no se pudo leer la respuesta: {e}"))?;
-    let l = linea.trim().to_lowercase();
-    Ok(matches!(l.as_str(), "si" | "sí" | "s" | "yes" | "y"))
-}
-
 /// Deshacer el ultimo cambio.
-fn vuelve_atras(lang: Lang) -> Result<(), String> {
+fn vuelve_atras(voz: &mut Voz) -> Result<(), String> {
+    let lang = voz.lang;
     let ruta = deshacer::ruta().ok_or("no se sabe donde esta el diario (sin HOME)")?;
     let Some(paso) = deshacer::saca_el_ultimo_en(&ruta)? else {
-        println!(
-            "{}",
-            match lang {
-                Lang::Es => "No hay nada que deshacer.",
-                _ => "Nothing to undo.",
-            }
-        );
+        voz.dice(match lang {
+            Lang::Es => "No hay nada que deshacer.",
+            _ => "Nothing to undo.",
+        });
         return Ok(());
     };
-    println!(
+    voz.dice(&format!(
         "{} {}",
         match lang {
             Lang::Es => "Deshaciendo:",
             _ => "Undoing:",
         },
         paso.hecho.dicho(lang)
-    );
+    ));
     ajustes::ejecuta(&ajustes::orden_de(&paso.antes))?;
-    println!("  {} {}", hecho(lang), paso.antes.dicho(lang));
+    voz.dice(&format!("  {} {}", hecho(lang), paso.antes.dicho(lang)));
     Ok(())
 }
 
@@ -417,6 +582,7 @@ fn ayuda() -> String {
          \x20 --deshaz       vuelve atras el ultimo cambio\n\
          \x20 --si           no pregunta en lo que pregunta antes\n\
          \x20 --detallado    ensena ademas las lineas internas\n\
+         \x20 --cajetin      habla por tuberias con el cajetin de Helios\n\
          \x20 --que-puedes   la lista de lo que puede hacer, con su nivel\n\
          \x20 -h, --help     esto\n\
          \n\
