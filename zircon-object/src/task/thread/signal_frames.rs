@@ -46,11 +46,17 @@ pub(super) struct SignalFrames(VecDeque<SavedFrame>);
 
 impl SignalFrames {
     /// How many frames are kept. Nesting needs one distinct unblocked signal
-    /// per level (a handler blocks its own signal unless `SA_NODEFER`), so a
-    /// real program is a handful deep; what the bound is for is the frames of
-    /// handlers that never return, which a `siglongjmp` out of one leaves
-    /// behind for good. The oldest goes first.
-    pub(super) const LIMIT: usize = 32;
+    /// per level (a handler blocks its own signal unless `SA_NODEFER`), and
+    /// there are 62 a handler can catch, so a chain of handlers each raising
+    /// the next is 62 deep; `SA_NODEFER` goes deeper still. What the bound
+    /// is for is the frames of handlers that never return, which a
+    /// `siglongjmp` out of one leaves behind for good. The oldest goes first.
+    ///
+    /// It was 32: the 33rd level pushed out the first frame, whose handler
+    /// then found nothing to `sigreturn` to and ran on past the restorer's
+    /// `syscall` into the code after it (`__libc_sigaction`, in glibc), and
+    /// died there. stress-ng `signest` nests every signal and failed so.
+    pub(super) const LIMIT: usize = 128;
 
     /// Save the frame of a handler about to be entered.
     pub(super) fn push(
@@ -195,6 +201,22 @@ mod tests {
         // leaves nothing behind.
         assert_eq!(pc_of(frames.take(sp(1))), Some(0x40_0001));
         assert_eq!(frames.len(), 0, "the oldest frame was kept past the bound");
+    }
+
+    /// A handler for every catchable signal, each raising the next (62
+    /// levels, stress-ng `signest`): every level finds its own frame on the
+    /// way back out, the outermost included.
+    #[test]
+    fn a_chain_of_every_catchable_signal_returns_through_every_frame() {
+        let sp = |i: usize| 0x7ff0_0000 - i * 0x400;
+        let mut frames = SignalFrames::default();
+        for i in 0..62 {
+            frames.push(at(0x40_0000 + i), 0, 0, sp(i));
+        }
+        for i in (0..62).rev() {
+            assert_eq!(pc_of(frames.take(sp(i))), Some(0x40_0000 + i), "level {}", i);
+        }
+        assert_eq!(frames.len(), 0);
     }
 
     /// The same, through the `Thread` methods `fork`, `sigreturn` and
