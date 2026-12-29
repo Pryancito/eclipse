@@ -3069,7 +3069,11 @@ impl Syscall<'_> {
                 Ok(0)
             }
             PR_SET_TIMERSLACK => {
-                self.thread.lock_linux().timerslack_ns = timerslack_arg(a2);
+                let mut linux = self.thread.lock_linux();
+                linux.timerslack_ns = match timerslack_arg(a2) {
+                    0 => linux.timerslack_default_ns,
+                    slack => slack,
+                };
                 Ok(0)
             }
             PR_GET_TIMERSLACK => {

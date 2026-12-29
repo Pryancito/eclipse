@@ -1323,6 +1323,11 @@ pub struct LinuxThread {
     /// set → reads as the Linux default of 50 µs. Recorded and read back;
     /// timers here do not apply slack coalescing.
     pub timerslack_ns: u64,
+    /// What `prctl(PR_SET_TIMERSLACK, 0)` goes back to: the creator's
+    /// current slack when this thread was made (`copy_process`:
+    /// `p->default_timer_slack_ns = current->timer_slack_ns`), `0` for the
+    /// Linux default of 50 µs.
+    pub timerslack_default_ns: u64,
     /// I/O priority (`ioprio_set(2)`), as the `(class << 13) | level` word
     /// userspace passes; `0` (`IOPRIO_CLASS_NONE`) = never set → reads as the
     /// best-effort level derived from the nice value, as Linux's
@@ -1633,6 +1638,7 @@ impl LinuxThread {
             handling_signal: None,
             comm: String::new(),
             timerslack_ns: 0,
+            timerslack_default_ns: 0,
             ioprio: 0,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
@@ -1684,6 +1690,9 @@ impl LinuxThread {
             // created via fork(2)"; `copy_process` copies it to a new thread
             // along with the rest of the task struct.
             timerslack_ns: self.timerslack_ns,
+            // And the creator's slack becomes the new thread's default, the
+            // one `PR_SET_TIMERSLACK` of 0 restores (LTP prctl08).
+            timerslack_default_ns: self.timerslack_ns,
             // `copy_io()`: without CLONE_IO the new task gets an io_context
             // of its own with `ioc->ioprio` copied from the creator's, so a
             // child of `ionice -c3 make` is idle-class too; with CLONE_IO it
@@ -1774,6 +1783,7 @@ impl LinuxThread {
             handling_signal,
             comm,
             timerslack_ns: _,
+            timerslack_default_ns: _,
             // The io_context is not part of the image: `ionice -c3 cmd` is
             // an `ioprio_set` followed by an `execve`, and it must stick.
             ioprio: _,
@@ -2083,6 +2093,7 @@ mod signal_delivery_tests {
             handling_signal: None,
             comm: String::new(),
             timerslack_ns: 0,
+            timerslack_default_ns: 0,
             ioprio: IDLE_IOPRIO,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
@@ -3248,6 +3259,7 @@ mod exec_reset_tests {
             comm: String::from("programa-viejo"),
             sigwait: Sigset::default(),
             timerslack_ns: 1_234_567,
+            timerslack_default_ns: 0,
             ioprio: IDLE_IOPRIO,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
@@ -3440,6 +3452,7 @@ mod clone_inheritance_tests {
             comm: String::from("el-que-crea"),
             sigwait: Sigset::default(),
             timerslack_ns: 1_234_567,
+            timerslack_default_ns: 0,
             ioprio: IDLE_IOPRIO,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
@@ -3543,6 +3556,15 @@ mod clone_inheritance_tests {
             1_234_567
         );
         assert_eq!(the_creating_thread().new_thread().timerslack_ns, 1_234_567);
+        // And it is the default the child goes back to, not 50 us.
+        assert_eq!(
+            the_creating_thread().forked_child().timerslack_default_ns,
+            1_234_567
+        );
+        assert_eq!(
+            the_creating_thread().new_thread().timerslack_default_ns,
+            1_234_567
+        );
     }
 
     #[test]
