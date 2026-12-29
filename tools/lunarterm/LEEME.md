@@ -19,7 +19,7 @@ y no pintaria con LunUI, asi que pareceria de otro sistema.
 | El binario, con y sin ventana | `src/main.rs`, puesto (`--ventana` abre la de verdad) |
 | La ventana y las letras (LunUI) | `src/ventana.rs`, puesto y probado dentro de sway |
 | El teclado (de la tecla a los bytes de la pty) | `src/teclado.rs`, puesto |
-| Los colores de la salida (pintar la rejilla celda a celda) | **falta** |
+| Los colores de la salida (celda a celda) | `src/pintura.rs`, puesto y probado dentro de sway |
 | Paneles al lado (imagenes, ficheros, carpetas) | **falta** |
 | El cajetin de la IA dentro de la ventana | **falta**, con el dibujo |
 | Ponerlo de terminal por defecto | **falta a proposito**: hasta que Moebius lo pruebe en su maquina |
@@ -127,10 +127,28 @@ ahorran una hora:
 `cargo run --example prompt_explicar` escupe la instruccion de explicar con un
 bloque de verdad dentro, que es lo que se le pasa al modelo para medirla.
 
+## Los colores de la salida
+
+`src/pintura.rs` es la mitad **pura**: de la celda de la rejilla (caracter,
+color de frente, de fondo y banderas) a un trozo con su color, y las celdas
+seguidas que comparten aspecto juntadas en uno solo. Todo eso se prueba sin
+compositor. Los dieciseis colores de ANSI se eligen **dentro** de la paleta de
+Eclipse (`lunacolor`), no son una paleta nueva: el terminal tiene que ser el
+mismo escritorio que la barra y el fondo.
+
+Lo que no es evidente, cada cosa con su test: `INVERSE` intercambia frente y
+fondo **con los dos colores ya resueltos** (si no, lo seleccionado se queda sin
+fondo y no se ve), `HIDDEN` se pinta del color del fondo (una contraseña),
+`DIM` se mezcla con el fondo, `BOLD` **aclara** los ocho colores bajos como
+xterm (si no, el azul de `ls -l` no se lee), la celda de relleno que sigue a una
+ancha no se pinta, y los espacios del final de la fila se tiran **solo si no
+pintan nada**: con fondo son la barra de estado de `vim`.
+
+`src/ventana.rs` cuelga de eso una pila de filas, y cada fila una pila de
+trozos. Una fila vacia lleva **un espacio dentro**, o mediria cero de alto y las
+lineas en blanco de en medio desaparecerian.
+
 ## Lo que falta para que sea un terminal
 
-Lo de arriba es la mitad que no necesita pantalla. La otra mitad espera a que
-**LunUI abra una ventana normal** (`xdg-shell`): hoy solo sabe hacer paneles
-anclados (`wlr-layer-shell`), y la ventana normal se la reparten el hilo de LunUI
-y el de Helios. En cuanto este, aqui entran la rejilla pintada con las letras de
-LunUI, el teclado, los bloques plegables y los paneles de al lado.
+La ventana y el teclado ya estan (`--ventana`). Quedan el cajetin de la IA
+dentro de la ventana, plegar un bloque con el raton y los paneles de al lado.

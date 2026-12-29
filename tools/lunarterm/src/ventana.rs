@@ -22,27 +22,51 @@
 //! Que ese reparto sea del programa y no del techo es justo por lo que el trait
 //! `lunui::techo::Concha` tiene tres metodos y no seis.
 //!
-//! ## Lo que la pantalla enseña
+//! ## Lo que la pantalla enseña, y en color
 //!
-//! Por ahora, el texto: un `TextBlock` con las filas que diga
-//! [`crate::vista`], o sea la rejilla tal cual, con **una linea de resumen**
-//! donde haya un bloque plegado. La familia por defecto de LunUI ya es
-//! `DejaVu Sans Mono`, asi que las columnas cuadran sin pedir nada. Los
-//! colores de la salida (los `ESC [ 3 1 m` que pinta `ls`) todavia no se
-//! pintan: eso es pintar la rejilla celda a celda, y va en su tanda.
+//! Una pila vertical de filas, y cada fila una pila horizontal de **trozos**:
+//! el texto seguido que comparte color, negrita y fondo, tal como los junta
+//! [`crate::pintura`]. Asi es como salen en su color los `ESC [ 3 1 m` de
+//! `ls`, el verde de `git`, la barra invertida de `vim` y la linea de resumen
+//! de un bloque plegado (la orden en negrita, el `ok` en verde y el `FALLO` en
+//! rojo). La familia por defecto de LunUI ya es `DejaVu Sans Mono`, asi que
+//! las columnas cuadran sin pedir nada.
+//!
+//! Tres cosas que se aprendieron pintando esto:
+//!
+//! 1. **Una fila vacia tiene que llevar algo dentro**, aunque sea un espacio:
+//!    una pila horizontal sin hijos mide cero de alto y las lineas en blanco
+//!    de en medio desaparecerian, con lo que el hueco entre dos bloques se
+//!    cerraria y la pantalla bailaria a cada orden.
+//! 2. **El arbol se rehace solo cuando los trozos cambian**, no cuando cambia
+//!    la pantalla: la comparacion es sobre los trozos, que es justo lo que se
+//!    pinta. Sin eso, cada vuelta del bucle ensucia el arbol y el hilo de
+//!    render repinta sesenta veces por segundo lo mismo.
+//! 3. **Las brochas se guardan por color**: una pantalla de `ls` son cientos
+//!    de trozos y un puñado de colores, y cada brocha nueva es un objeto de
+//!    FerroUI que hay que registrar en el servidor de composicion.
 
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 // La pila de FerroUI se nombra **por LunUI**, que la re-exporta: un `lunar*`
 // depende de `lunui` y de nadie mas, para que subir FerroUI de version sea un
 // solo sitio en todo el escritorio.
+use lunui::base::layout::Orientation;
+use lunui::base::media::immutable::ImmutableSolidColorBrush;
+use lunui::base::media::{FontStyle, FontWeight, IBrush, TextDecorations};
 use lunui::base::threading::Dispatcher;
 use lunui::base::{ferro_class, ferro_impl_classes, instantiate, FerroObjectImpl, Ref};
-use lunui::controls::{Application, ApplicationImpl, Control, NewApplication, TextBlock};
+use lunui::controls::{
+    Application, ApplicationImpl, Border, Control, NewApplication, StackPanel, TextBlock,
+};
 use lunui::plataforma::Tecla;
 use lunui::sistema::{ConstructorDeLunUI, Opciones, VentanaMontada};
+use lunui::tema::de;
 
 use crate::motor::{Ajustes, Motor};
+use crate::pintura::{self, Trozo};
 use crate::teclado;
 use crate::vista::{Fila, Vista};
 
@@ -118,11 +142,17 @@ pub struct Terminal {
     montada: VentanaMontada,
     motor: Motor,
     vista: Vista,
-    texto: Ref<TextBlock>,
+    /// La pila vertical de filas, que es el contenido de la ventana.
+    pantalla: Ref<StackPanel>,
+    /// Los controles de texto que hay puestos ahora mismo, fila por fila: es
+    /// por donde [`Terminal::en_pantalla`] lee lo que de verdad se enseña.
+    puestos: Vec<Vec<Ref<TextBlock>>>,
     /// Lo ultimo que se puso en la pantalla, para no repintar lo mismo. Sin
     /// esto cada vuelta del bucle marca el arbol como sucio y el hilo de
     /// render pinta 60 veces por segundo una pantalla que no ha cambiado.
-    ultimo: String,
+    ultimo: Vec<Vec<Trozo>>,
+    /// Una brocha por color, para no fabricar una por trozo y fotograma.
+    brochas: HashMap<(u8, u8, u8), Rc<dyn IBrush>>,
 }
 
 impl Terminal {
@@ -160,17 +190,23 @@ impl Terminal {
             lunui::ventana::Marco::DelServidor,
         )?;
 
-        let texto = TextBlock::new();
+        let pantalla = StackPanel::new();
+        pantalla.set_orientation(Orientation::Vertical);
+        // Sin hueco entre filas: las lineas de un terminal van pegadas, y el
+        // alto de cada una lo da la letra.
+        pantalla.set_spacing(0.0);
         montada
             .raiz
-            .set_content(Some(Control::boxed(texto.clone().upcast::<Control>())));
+            .set_content(Some(Control::boxed(pantalla.clone().upcast::<Control>())));
 
         Ok(Terminal {
             montada,
             motor,
             vista: Vista::nueva(),
-            texto,
-            ultimo: String::new(),
+            pantalla,
+            puestos: Vec::new(),
+            ultimo: Vec::new(),
+            brochas: HashMap::new(),
         })
     }
 
@@ -253,40 +289,134 @@ impl Terminal {
 
     /// Pone en la pantalla lo que diga la vista, si ha cambiado.
     fn refrescar(&mut self) {
-        let nuevo = self.pintado();
+        let nuevo = self.en_color();
         if nuevo == self.ultimo {
             return;
         }
-        self.texto.set_text(Some(&nuevo));
+        self.rehacer(&nuevo);
         self.ultimo = nuevo;
     }
 
-    /// El texto de la pantalla: las filas de la rejilla, con una linea de
-    /// resumen donde haya un bloque plegado.
-    pub fn pintado(&self) -> String {
+    /// Rehace el arbol de controles con estos trozos.
+    ///
+    /// De un tiron, sin reusar lo que habia: una fila de un terminal cambia
+    /// entera (se desplaza la pantalla) mucho mas a menudo de lo que cambia un
+    /// trozo suelto, asi que casar lo viejo con lo nuevo costaria mas de lo que
+    /// ahorra. Lo que si se reusa es la brocha de cada color.
+    fn rehacer(&mut self, filas: &[Vec<Trozo>]) {
+        self.pantalla.children().clear();
+        self.puestos.clear();
+
+        for trozos in filas {
+            let fila = StackPanel::new();
+            fila.set_orientation(Orientation::Horizontal);
+            fila.set_spacing(0.0);
+            let mut textos = Vec::with_capacity(trozos.len().max(1));
+
+            // Trampa 1: una fila vacia tiene que llevar un espacio, o mide
+            // cero de alto y la linea en blanco desaparece.
+            if trozos.is_empty() {
+                let hueco = TextBlock::new();
+                hueco.set_text(Some(" "));
+                fila.children().add(hueco.clone().upcast::<Control>());
+                textos.push(hueco);
+            }
+
+            for trozo in trozos {
+                let texto = TextBlock::new();
+                texto.set_text(Some(&trozo.texto));
+                texto.set_foreground(Some(self.brocha(trozo.aspecto.frente)));
+                if trozo.aspecto.negrita {
+                    texto.set_font_weight(FontWeight::Bold);
+                }
+                if trozo.aspecto.cursiva {
+                    texto.set_font_style(FontStyle::Italic);
+                }
+                if trozo.aspecto.subrayado {
+                    texto.set_text_decorations(Some(TextDecorations::underline()));
+                } else if trozo.aspecto.tachado {
+                    texto.set_text_decorations(Some(TextDecorations::strikethrough()));
+                }
+
+                match trozo.aspecto.fondo {
+                    // Un fondo es un `Border` con la brocha puesta y el texto
+                    // dentro: no se pinta un rectangulo del color que ya hay
+                    // debajo, que en una pantalla normal es casi todo.
+                    Some(fondo) => {
+                        let caja = Border::new();
+                        caja.set_background(Some(self.brocha(fondo)));
+                        caja.set_child(texto.clone().upcast::<Control>());
+                        fila.children().add(caja.upcast::<Control>());
+                    }
+                    None => fila.children().add(texto.clone().upcast::<Control>()),
+                }
+                textos.push(texto);
+            }
+
+            self.pantalla.children().add(fila.upcast::<Control>());
+            self.puestos.push(textos);
+        }
+    }
+
+    /// La brocha de un color, fabricada una sola vez.
+    fn brocha(&mut self, color: lunacolor::Rgb) -> Rc<dyn IBrush> {
+        self.brochas
+            .entry(color.tupla())
+            .or_insert_with(|| Rc::new(ImmutableSolidColorBrush::new(de(color))) as Rc<dyn IBrush>)
+            .clone()
+    }
+
+    /// La pantalla en trozos de color: las filas de la rejilla con su color, y
+    /// una linea de resumen donde haya un bloque plegado.
+    pub fn en_color(&self) -> Vec<Vec<Trozo>> {
         let (desde, hasta) = self.motor.rango_visible();
         let filas = self.vista.filas(self.motor.registro(), desde, hasta);
-        let mut lineas = Vec::with_capacity(filas.len());
+        let mut salida: Vec<Vec<Trozo>> = Vec::with_capacity(filas.len());
         for fila in filas {
             match fila {
-                Fila::Rejilla(f) => lineas.push(self.motor.texto_de(f).unwrap_or_default()),
-                Fila::Resumen(r) => lineas.push(r.linea()),
+                Fila::Rejilla(f) => salida.push(self.motor.trozos_de(f).unwrap_or_default()),
+                Fila::Resumen(r) => salida.push(pintura::trozos_de_resumen(&r)),
             }
         }
         // Las filas vacias del final no se pintan: una pantalla de 24 filas con
         // dos de texto no tiene que empujar la ventana con 22 lineas en blanco.
-        while lineas.last().is_some_and(|l| l.trim().is_empty()) {
-            lineas.pop();
+        while salida
+            .last()
+            .is_some_and(|t| pintura::texto_de(t).trim().is_empty())
+        {
+            salida.pop();
         }
-        lineas.join("\n")
+        salida
     }
 
-    /// Lo que el control de texto **enseña ahora mismo**, que no es lo mismo
-    /// que [`Terminal::pintado`]: aquello es lo que tocaria enseñar y esto es
-    /// lo que se le ha dado a FerroUI. Entre los dos esta `refrescar`, y es
-    /// ahi donde un terminal se queda con una pantalla vieja.
+    /// El texto de la pantalla, sin colores: lo que se pinta, leido en llano.
+    pub fn pintado(&self) -> String {
+        self.en_color()
+            .iter()
+            .map(|t| pintura::texto_de(t))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Lo que los controles de texto **enseñan ahora mismo**, que no es lo
+    /// mismo que [`Terminal::pintado`]: aquello es lo que tocaria enseñar y
+    /// esto es lo que se le ha dado a FerroUI. Entre los dos esta `refrescar`,
+    /// y es ahi donde un terminal se queda con una pantalla vieja.
     pub fn en_pantalla(&self) -> Option<String> {
-        self.texto.text().map(|t| t.to_string())
+        if self.puestos.is_empty() {
+            return None;
+        }
+        Some(
+            self.puestos
+                .iter()
+                .map(|fila| {
+                    fila.iter()
+                        .filter_map(|t| t.text().map(|t| t.to_string()))
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     }
 
     /// El bucle, hasta que cierren la ventana o se acabe el interprete.

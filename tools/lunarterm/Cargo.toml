@@ -71,6 +71,11 @@ serde_json = { version = "1.0", features = ["preserve_order"] }
 # Sin features: `gpu` arrastra wgpu y Vulkan, y con el se va el musl estatico.
 # ---------------------------------------------------------------------------
 lunui = { path = "../lunui", default-features = false }
+# Los colores del escritorio, en la crate que no depende de nadie: los
+# dieciseis de ANSI del terminal se eligen DENTRO de la paleta de Eclipse, y
+# tienen que ser los mismos bytes que pintan la barra y el fondo. Por eso se
+# nombra aqui y no se copian los tonos en `src/pintura.rs`.
+lunacolor = { path = "../lunacolor" }
 
 [dev-dependencies]
 # `zwp_virtual_keyboard_v1`: un teclado **de verdad** dentro de sway, para que

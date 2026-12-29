@@ -45,6 +45,7 @@ pub mod ia;
 pub mod interprete;
 pub mod marcas;
 pub mod motor;
+pub mod pintura;
 pub mod teclado;
 pub mod ventana;
 pub mod vista;
