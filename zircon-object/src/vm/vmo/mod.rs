@@ -67,6 +67,14 @@ pub trait FrameFiller: Send + Sync {
             self.fill_page(offset + i * page, chunk);
         }
     }
+
+    /// Where the FILE this source reads ends, in bytes from the start of the
+    /// object, for a source past whose end a user access is `SIGBUS` (a file
+    /// mapping, `VM_FAULT_SIGBUS` from `filemap_fault`); `None` for one past
+    /// whose end memory reads as zeros, or when the size could not be asked.
+    fn eof(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Virtual Memory Object Trait
@@ -175,6 +183,23 @@ pub trait VMObjectTrait: Sync + Send {
     fn is_borrower(&self) -> bool {
         false
     }
+
+    /// For a borrower ([`is_borrower`](Self::is_borrower)): the page cache,
+    /// the cache offset of this object's first byte, and where the window
+    /// it may see in the cache ends.
+    fn borrowed_window(&self) -> Option<(Arc<VmObject>, usize, usize)> {
+        None
+    }
+
+    /// Whether a user fault on page `page_idx` is past the end of the file
+    /// this object maps, and so `SIGBUS` rather than a page
+    /// ([`FrameFiller::eof`]).
+    fn fault_past_eof(&self, _page_idx: usize) -> bool {
+        false
+    }
+
+    /// The file this object caches is now `len` bytes long (a truncate).
+    fn note_eof(&self, _len: usize) {}
 
     /// `is_file_backed() || is_borrower()`, asked once: the page-fault path
     /// wants exactly this, and an object that keeps both under one lock can
@@ -1005,6 +1030,33 @@ impl VmObject {
     /// Whether this object borrows clean pages from a file page cache.
     pub fn is_borrower(&self) -> bool {
         self.trait_.is_borrower()
+    }
+
+    /// Whether a user fault on page `page_idx` of this object is past the
+    /// end of the file it maps: `SIGBUS`, not a page of zeros.
+    pub fn fault_past_eof(&self, page_idx: usize) -> bool {
+        self.trait_.fault_past_eof(page_idx)
+    }
+
+    /// The file this object caches was cut or grown to `len` bytes.
+    pub fn note_eof(&self, len: usize) {
+        self.trait_.note_eof(len)
+    }
+
+    /// A private file object that goes on where this one ends, `pages`
+    /// long: one more borrower of the same page cache, seeing the cache past
+    /// this object's end as far as this object was allowed to see it, and
+    /// zero beyond. `None` when this is no borrower or the cache window ends
+    /// here. What an `mremap` grows a `MAP_PRIVATE` file mapping with: the
+    /// grown part shows the file, as Linux's VMA extends over it.
+    pub fn borrowing_continuation(&self, pages: usize) -> Option<Arc<VmObject>> {
+        let (cache, base, window_end) = self.trait_.borrowed_window()?;
+        let from = base.checked_add(self.len())?;
+        let visible = window_end.checked_sub(from).filter(|&v| v > 0)?;
+        let vmo = VmObject::new_paged_borrowing_capped(pages, cache, from, visible);
+        vmo.set_name(&self.name());
+        vmo.set_file_offset(self.file_offset() + self.len());
+        Some(vmo)
     }
 
     /// Whether this object is demand-paged from a file (a page cache or a

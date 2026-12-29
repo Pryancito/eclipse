@@ -176,8 +176,10 @@ async fn ppoll(
         thread_fn: sys.thread_fn,
         syscall_entry: sys.syscall_entry,
     };
-    let ts = match timeout {
-        Some(t) => t as *const TimeSpec as usize,
+    // A copy the call may write the time left into, as Linux does.
+    let mut timeout = timeout.copied();
+    let ts = match timeout.as_mut() {
+        Some(t) => t as *mut TimeSpec as usize,
         None => 0,
     };
     let mask = match sigmask {
@@ -187,7 +189,7 @@ async fn ppoll(
     own.sys_ppoll(
         UserInOutPtr::from(set.as_mut_ptr() as usize),
         set.len(),
-        UserInPtr::from(ts),
+        UserInOutPtr::from(ts),
         UserInPtr::from(mask),
         sigsetsize,
     )

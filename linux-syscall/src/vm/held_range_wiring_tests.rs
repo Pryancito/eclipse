@@ -502,7 +502,7 @@ fn madvise_discards_the_page_it_is_given_and_leaves_its_neighbour_alone() {
 
 #[test]
 fn the_advice_this_kernel_cannot_honour_is_refused_before_anything_else() {
-    // These five are not hints: each changes what a `fork` or the backing
+    // These three are not hints: each changes what a `fork` or the backing
     // store does afterwards, and a caller told 0 relies on it. BoringSSL
     // and AWS-LC (`fork_detect.c`, behind rustls' default backend) ask for
     // `MADV_WIPEONFORK` on a page and, told yes, trust that page to read as
@@ -513,13 +513,7 @@ fn the_advice_this_kernel_cannot_honour_is_refused_before_anything_else() {
         Box::pin(async move {
             let at = mapped(sys, 0x3c00_0000, 1).await;
 
-            for advice in [
-                MADV_REMOVE,
-                MADV_DONTFORK,
-                MADV_DOFORK,
-                MADV_WIPEONFORK,
-                MADV_KEEPONFORK,
-            ] {
+            for advice in [MADV_REMOVE, MADV_WIPEONFORK, MADV_KEEPONFORK] {
                 assert_eq!(
                     sys.sys_madvise(at, PAGE, advice),
                     Err(LxError::EINVAL),
@@ -723,6 +717,31 @@ fn a_hole_in_the_madvise_range_is_reported_after_the_advice_is_honoured() {
             // An empty range names no page, so it is still success wherever
             // it points: the walk never runs, as in the other four.
             assert_eq!(sys.sys_madvise(next, 0, MADV_DONTNEED), Ok(0));
+        })
+    });
+}
+
+/// `MADV_DONTFORK` marks the mapped range for `fork` to leave out and
+/// `MADV_DOFORK` takes the mark away again (gVisor `MadviseDontforkTest`).
+#[test]
+fn dontfork_marks_the_range_and_dofork_clears_it() {
+    let proc = a_process(47_439, "held-dontfork");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let at = mapped(sys, 0x3c10_0000, 2).await;
+            assert_eq!(
+                sys.sys_madvise(at + 1, PAGE, MADV_DONTFORK),
+                Err(LxError::EINVAL)
+            );
+            assert_eq!(sys.sys_madvise(at, 0, MADV_DONTFORK), Ok(0));
+            assert_eq!(sys.sys_madvise(at, 1, MADV_DONTFORK), Ok(0));
+            let marked = |sys: &Syscall<'_>| {
+                sys.linux_process()
+                    .with_mm_attrs(|a| a.dontfork.pieces(0, usize::MAX))
+            };
+            assert_eq!(marked(sys), alloc::vec![(at, at + PAGE, ())]);
+            assert_eq!(sys.sys_madvise(at, 2 * PAGE, MADV_DOFORK), Ok(0));
+            assert!(marked(sys).is_empty());
         })
     });
 }

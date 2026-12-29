@@ -64,6 +64,7 @@ mod pid_ns_root;
 mod tid_top;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
+mod ipc_sysctl;
 mod locks;
 mod mqueue_sysctl;
 mod oom;
@@ -1121,7 +1122,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 31] {
+    fn entries() -> [&'static str; 33] {
         [
             ".",
             "..",
@@ -1154,6 +1155,8 @@ impl ProcPidDirINode {
             "gid_map",
             "setgroups",
             "io",
+            "coredump_filter",
+            "smaps",
         ]
     }
 }
@@ -1235,6 +1238,10 @@ impl INode for ProcPidDirINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Maps,
             })),
+            "smaps" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Smaps,
+            })),
             // Reuse the /proc/self/fd directory for any pid: it resolves the
             // fd table of the process it is handed at lookup time.
             "fd" => {
@@ -1285,6 +1292,10 @@ impl INode for ProcPidDirINode {
                     "kmem" => ProcPidFileKind::Kmem,
                     _ => ProcPidFileKind::KmemLimit,
                 },
+            })),
+            "coredump_filter" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::CoredumpFilter,
             })),
             "oom_score_adj" | "oom_adj" | "oom_score" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
@@ -1996,7 +2007,7 @@ impl INode for ProcSysKernelDirINode {
             "seccomp" => Ok(PROC_SYS_KERNEL_SECCOMP_DIR.clone()),
             "cap_last_cap" => Ok(PROC_SYS_CAP_LAST_CAP.clone()),
             "randomize_va_space" => Ok(PROC_SYS_RANDOMIZE_VA_SPACE.clone()),
-            _ => Err(FsError::EntryNotFound),
+            _ => ipc_sysctl::find(name).ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2019,7 +2030,10 @@ impl INode for ProcSysKernelDirINode {
             15 => Ok("seccomp".into()),
             16 => Ok("cap_last_cap".into()),
             17 => Ok("randomize_va_space".into()),
-            _ => Err(FsError::EntryNotFound),
+            _ => ipc_sysctl::FILES
+                .get(id - 18)
+                .map(|(n, _)| String::from(*n))
+                .ok_or(FsError::EntryNotFound),
         }
     }
 }
@@ -3004,6 +3018,7 @@ enum ProcPidFileKind {
     Status,
     Perf,
     Maps,
+    Smaps,
     Comm,
     Environ,
     Statm,
@@ -3018,6 +3033,7 @@ enum ProcPidFileKind {
     Kmem,
     KmemLimit,
     Io,
+    CoredumpFilter,
 }
 
 impl ProcPidFileKind {
@@ -3046,6 +3062,8 @@ impl ProcPidFileKind {
             Self::Kmem => 23,
             Self::KmemLimit => 24,
             Self::Io => io::PID_IO_SLOT,
+            Self::CoredumpFilter => 41,
+            Self::Smaps => 42,
         }
     }
 
@@ -3053,7 +3071,7 @@ impl ProcPidFileKind {
     fn writable(self) -> bool {
         matches!(
             self,
-            Self::Comm | Self::OomScoreAdj | Self::OomAdj | Self::KmemLimit
+            Self::Comm | Self::OomScoreAdj | Self::OomAdj | Self::KmemLimit | Self::CoredumpFilter
         )
     }
 
@@ -3066,7 +3084,7 @@ impl ProcPidFileKind {
     fn guarded(self) -> bool {
         matches!(
             self,
-            Self::Maps | Self::Environ | Self::Auxv | Self::Perf | Self::Threads
+            Self::Maps | Self::Smaps | Self::Environ | Self::Auxv | Self::Perf | Self::Threads
         )
     }
 }
@@ -3142,6 +3160,126 @@ fn proc_pid_maps(proc: &Arc<Process>) -> Result<String> {
     Ok(s)
 }
 
+/// `/proc/<pid>/smaps`: each `maps` row followed by what `show_smap` says
+/// of it, in its order and widths.
+///
+/// What a page costs is told from its page-table entry: a page with one is
+/// resident, all of it this process's own (a fork copies, so no frame of a
+/// private mapping has a second mapper here), dirty when the row is
+/// anonymous or writable, clean otherwise. `Anonymous` is the resident part
+/// of a private mapping of no file; `Locked` the resident part of an
+/// `mlock`ed row. `VmFlags` is built from the row's protection, its ceiling
+/// (`VM_MAY*`: a shared mapping of a file open read-only is neither `mw`
+/// nor `sh`) and the advice recorded for it (`dd`, `lo`).
+fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
+    use zircon_object::vm::{MMUFlags, PAGE_SIZE};
+    let mut s = String::new();
+    let mm = layout::Mm::of(proc);
+    let mut last = None;
+    let vmar = proc.vmar();
+    let lp = proc.try_linux();
+    for m in vmar.try_mappings_dump().ok_or(FsError::NoMemory)? {
+        let flag = |f: MMUFlags, c: char| if m.flags.contains(f) { c } else { '-' };
+        let p = if m.shared { 's' } else { 'p' };
+        let name = layout::row_name(&m, mm.as_ref());
+        let (major, minor, ino) = layout::row_device(proc, name, &mut last);
+        s.try_reserve(MAPS_ROW_FIXED + name.len() + SMAPS_ROW_FIXED)
+            .map_err(|_| FsError::NoMemory)?;
+        let _ = writeln!(
+            s,
+            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {:<10} {}",
+            m.start,
+            m.end,
+            flag(MMUFlags::READ, 'r'),
+            flag(MMUFlags::WRITE, 'w'),
+            flag(MMUFlags::EXECUTE, 'x'),
+            p,
+            m.file_offset,
+            major,
+            minor,
+            ino,
+            name
+        );
+        let mapping = vmar.find_mapping(m.start);
+        let resident = (m.start..m.end)
+            .step_by(PAGE_SIZE)
+            .filter(|&a| mapping.as_ref().is_some_and(|x| x.query_vaddr(a).is_ok()))
+            .count();
+        let kb = |pages: usize| pages * PAGE_SIZE / 1024;
+        let file = ino != 0;
+        let dirty = !file || m.flags.contains(MMUFlags::WRITE);
+        let (clean, dirty) = if dirty { (0, resident) } else { (resident, 0) };
+        let anon = if !file && !m.shared { resident } else { 0 };
+        let (locked, dontdump) = lp.map_or((false, false), |lp| {
+            lp.with_mm_attrs(|a| {
+                (
+                    a.locked.any_in(m.start, m.end),
+                    a.dontdump.any_in(m.start, m.end),
+                )
+            })
+        });
+        let size = kb((m.end - m.start) / PAGE_SIZE);
+        let rows: [(&str, usize); 19] = [
+            ("Size:", size),
+            ("KernelPageSize:", 4),
+            ("MMUPageSize:", 4),
+            ("Rss:", kb(resident)),
+            ("Pss:", kb(resident)),
+            ("Pss_Dirty:", kb(dirty)),
+            ("Shared_Clean:", 0),
+            ("Shared_Dirty:", 0),
+            ("Private_Clean:", kb(clean)),
+            ("Private_Dirty:", kb(dirty)),
+            ("Referenced:", kb(resident)),
+            ("Anonymous:", kb(anon)),
+            ("KSM:", 0),
+            ("LazyFree:", 0),
+            ("AnonHugePages:", 0),
+            ("Shared_Hugetlb:", 0),
+            ("Private_Hugetlb:", 0),
+            ("Swap:", 0),
+            ("SwapPss:", 0),
+        ];
+        for (key, value) in rows {
+            let _ = writeln!(s, "{:<16}{:>8} kB", key, value);
+        }
+        let _ = writeln!(
+            s,
+            "{:<16}{:>8} kB",
+            "Locked:",
+            if locked { kb(resident) } else { 0 }
+        );
+        let _ = writeln!(s, "THPeligible:    0");
+        let may_write = m.ceiling.contains(MMUFlags::WRITE);
+        let mut vm_flags = String::new();
+        for (on, mnemonic) in [
+            (m.flags.contains(MMUFlags::READ), "rd"),
+            (m.flags.contains(MMUFlags::WRITE), "wr"),
+            (m.flags.contains(MMUFlags::EXECUTE), "ex"),
+            (m.shared && may_write, "sh"),
+            (m.ceiling.contains(MMUFlags::READ), "mr"),
+            (may_write || !m.shared, "mw"),
+            (m.ceiling.contains(MMUFlags::EXECUTE), "me"),
+            (m.shared, "ms"),
+            (name == "[stack]", "gd"),
+            (locked, "lo"),
+            (!m.shared && m.flags.contains(MMUFlags::WRITE), "ac"),
+            (dontdump, "dd"),
+        ] {
+            if on {
+                vm_flags.push_str(mnemonic);
+                vm_flags.push(' ');
+            }
+        }
+        let _ = writeln!(s, "VmFlags: {}", vm_flags);
+    }
+    Ok(s)
+}
+
+/// What the lines of one `smaps` entry after its `maps` row take: 21 of
+/// at most 32 bytes, and `VmFlags` with every mnemonic.
+const SMAPS_ROW_FIXED: usize = 21 * 32 + 64;
+
 /// The most a `maps` row takes besides its name: two 16-digit addresses, the
 /// perms, a 16-digit offset, two 8-digit device numbers, a 20-digit inode
 /// and the separators and newline.
@@ -3170,6 +3308,7 @@ impl ProcPidFileINode {
                 None => Vec::new(),
             },
             ProcPidFileKind::Maps => proc_pid_maps(&proc)?.into_bytes(),
+            ProcPidFileKind::Smaps => proc_pid_smaps(&proc)?.into_bytes(),
             ProcPidFileKind::Comm => alloc::format!("{}\n", proc_comm(&proc)).into_bytes(),
             // NUL-separated KEY=VALUE list, exactly like cmdline's encoding.
             ProcPidFileKind::Environ => arg_area::read(&proc, true).unwrap_or_else(|| {
@@ -3198,11 +3337,45 @@ impl ProcPidFileINode {
             ProcPidFileKind::Kmem => kmem::text(&proc).into_bytes(),
             ProcPidFileKind::KmemLimit => kmem::limit_text(&proc).into_bytes(),
             ProcPidFileKind::Io => io::process_text(&proc).into_bytes(),
+            ProcPidFileKind::CoredumpFilter => format!(
+                "{:08x}\n",
+                proc.try_linux().map(|lp| lp.coredump_filter()).unwrap_or(0)
+            )
+            .into_bytes(),
             // One namespace: every process's is the machine's.
             ProcPidFileKind::Mounts => super::proc_mounts_content().into_bytes(),
             ProcPidFileKind::MountInfo => super::mountinfo::content(proc.try_linux()).into_bytes(),
         })
     }
+}
+
+/// `proc_coredump_filter_write`: the written text, stripped of white space
+/// and of the NUL a C string carries, as `kstrtouint(buf, 0)` reads it --
+/// `0x` hexadecimal, a leading `0` octal, decimal otherwise.
+fn parse_coredump_filter(buf: &[u8]) -> Option<u32> {
+    let text = core::str::from_utf8(buf).ok()?;
+    let text = text.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    let (digits, radix) = if let Some(hex) = text.strip_prefix("0x").or(text.strip_prefix("0X")) {
+        (hex, 16)
+    } else if text.len() > 1 && text.starts_with('0') {
+        (&text[1..], 8)
+    } else {
+        (text, 10)
+    };
+    u32::from_str_radix(digits, radix).ok()
+}
+
+#[cfg(test)]
+#[test]
+fn coredump_filter_writes_parse_as_kstrtouint_base_0() {
+    assert_eq!(parse_coredump_filter(b"7"), Some(7));
+    assert_eq!(parse_coredump_filter(b"7\0"), Some(7));
+    assert_eq!(parse_coredump_filter(b"100\n"), Some(100));
+    assert_eq!(parse_coredump_filter(b"0x33"), Some(0x33));
+    assert_eq!(parse_coredump_filter(b"017"), Some(0o17));
+    assert_eq!(parse_coredump_filter(b"0"), Some(0));
+    assert_eq!(parse_coredump_filter(b"-1"), None);
+    assert_eq!(parse_coredump_filter(b""), None);
 }
 
 /// The publication counter of `/proc/<pid>/mounts` and `mountinfo`, for an
@@ -3257,6 +3430,12 @@ impl INode for ProcPidFileINode {
         let proc = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
         if matches!(self.kind, ProcPidFileKind::KmemLimit) {
             return kmem::write(&proc, buf);
+        }
+        if matches!(self.kind, ProcPidFileKind::CoredumpFilter) {
+            let value = parse_coredump_filter(buf).ok_or(FsError::InvalidParam)?;
+            let lp = proc.try_linux().ok_or(FsError::EntryNotFound)?;
+            lp.set_coredump_filter(value);
+            return Ok(buf.len());
         }
         if !matches!(self.kind, ProcPidFileKind::Comm) {
             return oom::write(&proc, buf, matches!(self.kind, ProcPidFileKind::OomAdj));
@@ -6481,3 +6660,78 @@ mod pid_task_dir_tests {
 
 #[cfg(test)]
 mod sys_fs_inotify_tests;
+
+#[cfg(test)]
+mod smaps_tests {
+    use super::*;
+    use crate::process::LinuxProcess;
+    use rcore_fs_ramfs::RamFS;
+    use zircon_object::vm::{MMUFlags, VmObject, PAGE_SIZE};
+
+    /// Each `maps` row gets its entry: the sizes in kB in `show_smap`'s
+    /// widths, nothing resident before a touch, and `VmFlags` from the
+    /// row's protection and ceiling -- a private mapping of no file is
+    /// `mr mw me` whatever its protection, never `sh` nor `ms` -- and
+    /// `dd` once `MADV_DONTDUMP` marked it.
+    #[test]
+    fn an_anonymous_row_has_its_sizes_and_flags() {
+        let proc = Process::create_with_fixed_id_ext(
+            &ROOT_JOB,
+            9_100_042,
+            "smaps",
+            LinuxProcess::new(RamFS::new(), 0),
+        )
+        .unwrap();
+        let vmo = VmObject::new_paged(2);
+        // Where a real `mmap` puts it, the way `mmap` maps it: see the
+        // mapping tests of `status`.
+        let at = proc
+            .vmar()
+            .map_ext(
+                Some(0x3_7800_0000),
+                vmo,
+                0,
+                2 * PAGE_SIZE,
+                MMUFlags::RXW | MMUFlags::USER,
+                MMUFlags::READ | MMUFlags::WRITE | MMUFlags::USER,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+        let entry = |text: &str| -> Vec<String> {
+            let head = alloc::format!("{:08x}-", at);
+            let mut lines = text.lines().skip_while(|l| !l.starts_with(&head));
+            let mut out = alloc::vec![String::from(lines.next().unwrap())];
+            for l in lines {
+                if l.contains('-') && !l.contains(':') {
+                    break;
+                }
+                out.push(String::from(l));
+                if l.starts_with("VmFlags:") {
+                    break;
+                }
+            }
+            out
+        };
+        let rows = entry(&proc_pid_smaps(&proc).unwrap());
+        assert!(rows[0].contains(" rw-p "), "{:?}", rows);
+        assert!(
+            rows.contains(&String::from("Size:                  8 kB")),
+            "{:?}",
+            rows
+        );
+        assert!(
+            rows.contains(&String::from("Rss:                   0 kB")),
+            "{:?}",
+            rows
+        );
+        let flags = rows.last().unwrap();
+        assert_eq!(flags, "VmFlags: rd wr mr mw me ac ");
+        proc.linux()
+            .with_mm_attrs(|a| a.dontdump.set(at, at + PAGE_SIZE, Some(())));
+        let rows = entry(&proc_pid_smaps(&proc).unwrap());
+        assert_eq!(rows.last().unwrap(), "VmFlags: rd wr mr mw me ac dd ");
+        proc.exit(0);
+    }
+}

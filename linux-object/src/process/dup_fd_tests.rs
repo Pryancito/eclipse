@@ -96,6 +96,7 @@ pub(super) fn a_process() -> LinuxProcess {
         _slot: crate::thread::ProcSlot::take(),
         user_tasks: UserTasks::new(0, None),
         futexes: Default::default(),
+        shared_kind_futexes: Default::default(),
         itimers: Default::default(),
         aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
         exec_gate: Default::default(),

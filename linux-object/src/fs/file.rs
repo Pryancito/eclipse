@@ -1044,6 +1044,8 @@ pub fn cache_truncate(inode: &Arc<dyn INode>, new_len: usize) {
 
 /// [`cache_truncate`] of a cache already found.
 fn truncate_cache_vmo(vmo: &VmObject, new_len: usize) {
+    // A fault past the new end is `SIGBUS` from now on.
+    vmo.note_eof(new_len);
     let keep = new_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
     // A file made longer is cached as long, as by a write past its end.
     grow_cache_vmo(vmo, keep);
@@ -1289,6 +1291,13 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
     fn source_len(&self) -> usize {
         let size = self.inode.metadata().map(|m| m.size).unwrap_or(0);
         size.saturating_sub(self.file_offset).min(self.max_len)
+    }
+
+    /// A file mapping is `SIGBUS` past the file's end. Not past the window
+    /// (`max_len`): that is the end of the object, not of the file.
+    fn eof(&self) -> Option<usize> {
+        let size = self.inode.metadata().ok()?.size;
+        Some(size.saturating_sub(self.file_offset))
     }
 
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {

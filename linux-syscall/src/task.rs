@@ -117,6 +117,8 @@ const PR_SET_TIMERSLACK: i32 = 29;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_TIMERSLACK: i32 = 30;
 /// See [`PR_SET_PDEATHSIG`].
+const PR_SET_MM: i32 = 35;
+/// See [`PR_SET_PDEATHSIG`].
 const PR_SET_CHILD_SUBREAPER: i32 = 36;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_CHILD_SUBREAPER: i32 = 37;
@@ -130,6 +132,45 @@ const PR_GET_TID_ADDRESS: i32 = 40;
 const PR_SET_THP_DISABLE: i32 = 41;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_THP_DISABLE: i32 = 42;
+
+/// `PR_SET_MM_MAP`, the checkpoint/restore form that sets every field at
+/// once from a `struct prctl_mm_map`.
+const PR_SET_MM_MAP: usize = 14;
+/// `PR_SET_MM_MAP_SIZE`: the size of that structure.
+const PR_SET_MM_MAP_SIZE: usize = 15;
+/// `PR_SET_MM_AUXV`, the one other option with a fourth argument.
+const PR_SET_MM_AUXV: usize = 12;
+/// `sizeof(struct prctl_mm_map)`: thirteen `__u64`s, a `__u64 *`, a
+/// `__u32` and a `__u32` padded to eight.
+const PRCTL_MM_MAP_SIZE: u32 = 104;
+
+/// What `prctl_set_mm` does once its checks pass.
+#[derive(Debug, PartialEq, Eq)]
+enum SetMm {
+    /// `PR_SET_MM_MAP_SIZE`: write the structure's size.
+    MapSize,
+}
+
+/// `prctl_set_mm`: the checks in Linux's order. A fifth argument, or a
+/// fourth on an option that takes none, is `EINVAL`; the size query needs
+/// no privilege; everything else needs `CAP_SYS_RESOURCE` over the machine
+/// (`EPERM`, whatever user namespace the caller holds capabilities in).
+/// This kernel does not let a process rewrite where its own code, data,
+/// stack, arguments or auxiliary vector are, so what a privileged caller
+/// asks after that is `EINVAL`, which is what Linux answers for an option
+/// or an address it will not take.
+fn prctl_set_mm_verdict(opt: usize, a4: usize, a5: usize, capable: bool) -> LxResult<SetMm> {
+    if a5 != 0 || (a4 != 0 && !matches!(opt, PR_SET_MM_AUXV | PR_SET_MM_MAP | PR_SET_MM_MAP_SIZE)) {
+        return Err(LxError::EINVAL);
+    }
+    if opt == PR_SET_MM_MAP_SIZE {
+        return Ok(SetMm::MapSize);
+    }
+    if !capable {
+        return Err(LxError::EPERM);
+    }
+    Err(LxError::EINVAL)
+}
 
 /// Linux's default timer slack, 50 us (`init_task`'s `timer_slack_ns`), which
 /// is what `PR_SET_TIMERSLACK` restores for a non-positive argument and what
@@ -3126,6 +3167,17 @@ impl Syscall<'_> {
                 Ok(0)
             }
             PR_GET_KEEPCAPS => Ok(proc.keep_caps() as usize),
+            PR_SET_MM => {
+                let SetMm::MapSize = prctl_set_mm_verdict(
+                    a2,
+                    a4,
+                    a5,
+                    proc.capable(linux_object::process::CAP_SYS_RESOURCE),
+                )?;
+                let mut out: UserOutPtr<u32> = a3.into();
+                out.write(PRCTL_MM_MAP_SIZE)?;
+                Ok(0)
+            }
             _ => {
                 debug!("prctl: unknown option {}", option);
                 Err(LxError::EINVAL)

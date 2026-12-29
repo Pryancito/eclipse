@@ -69,6 +69,43 @@ pub use orphan_group::*;
 mod capabilities;
 mod fd_table;
 pub use capabilities::*;
+/// Locks and memory policies of address ranges.
+pub mod vm_attrs;
+/// `/proc/<pid>/coredump_filter`: which mappings a core dump would hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoredumpFilter(pub u32);
+
+impl CoredumpFilter {
+    /// `MMF_DUMP_FILTER_MASK`: the nine bits the file holds.
+    pub const MASK: u32 = 0x1ff;
+}
+
+impl Default for CoredumpFilter {
+    /// `MMF_DUMP_FILTER_DEFAULT`: anonymous private and shared, ELF headers
+    /// and private huge pages (`0x33`), what `CONFIG_CORE_DUMP_DEFAULT_ELF_HEADERS`
+    /// kernels start every process with.
+    fn default() -> Self {
+        Self(0x33)
+    }
+}
+
+impl LinuxProcess {
+    /// `/proc/<pid>/coredump_filter`'s value.
+    pub fn coredump_filter(&self) -> u32 {
+        self.inner.lock().coredump_filter.0
+    }
+
+    /// Set it, cut to the bits it holds (`proc_coredump_filter_write`).
+    pub fn set_coredump_filter(&self, value: u32) {
+        self.inner.lock().coredump_filter = CoredumpFilter(value & CoredumpFilter::MASK);
+    }
+
+    /// Read or change the locks and policies of its ranges.
+    pub fn with_mm_attrs<R>(&self, f: impl FnOnce(&mut vm_attrs::MmAttrs) -> R) -> R {
+        f(&mut self.inner.lock().mm_attrs)
+    }
+}
+
 /// `oom_score_adj` and its floor, for `/proc/<pid>/oom_score_adj`.
 mod oom;
 pub use oom::*;
@@ -594,7 +631,10 @@ impl ProcessExt for Process {
                         // And a leader that exited first: a `Thread`, which
                         // holds this process too (`exited_leader`).
                         let dropped = {
-                            let futexes = core::mem::take(&mut *lp.futexes.lock());
+                            let futexes = (
+                                core::mem::take(&mut *lp.futexes.lock()),
+                                core::mem::take(&mut *lp.shared_kind_futexes.lock()),
+                            );
                             let leader = lp.release_exited_leader();
                             let mut inner = lp.inner.lock();
                             let files = inner.take_all_files();
@@ -759,6 +799,7 @@ impl NewChild for Process {
                 .unwrap_or_else(crate::thread::ProcSlot::take),
             user_tasks: UserTasks::new(linux_parent_inner.credentials.ruid, reserved.user.take()),
             futexes: Default::default(),
+            shared_kind_futexes: Default::default(),
             itimers: crate::time::Itimers::forked(&linux_parent_inner.limits),
             aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
@@ -836,6 +877,13 @@ impl NewChild for Process {
                     // zero-thread teardown and removes it from the Job.
                     new_proc.exit(0);
                     return Err(error);
+                }
+                // `dup_mmap` copies no `VM_DONTCOPY` VMA (`MADV_DONTFORK`).
+                let skipped = parent
+                    .linux()
+                    .with_mm_attrs(|a| a.dontfork.pieces(0, usize::MAX));
+                for (start, end, ()) in skipped {
+                    let _ = new_proc.vmar().unmap_why(start, end - start, "dontfork");
                 }
                 new_proc
             }
@@ -947,7 +995,10 @@ impl NewChild for Process {
                         // And a leader that exited first: a `Thread`, which
                         // holds this process too (`exited_leader`).
                         let dropped = {
-                            let futexes = core::mem::take(&mut *lp.futexes.lock());
+                            let futexes = (
+                                core::mem::take(&mut *lp.futexes.lock()),
+                                core::mem::take(&mut *lp.shared_kind_futexes.lock()),
+                            );
                             let leader = lp.release_exited_leader();
                             let mut inner = lp.inner.lock();
                             let files = inner.take_all_files();
@@ -1480,6 +1531,9 @@ pub struct LinuxProcess {
     /// parent waiting on their own memory. Living outside `inner` makes that
     /// structural: there is no inheritance to forget.
     futexes: Mutex<FutexTable>,
+    /// Futexes of shared-kind operations on private memory: see
+    /// [`Self::get_shared_kind_futex`].
+    shared_kind_futexes: Mutex<FutexTable>,
     /// Interval timers (`setitimer(2)`), indexed by ITIMER_REAL/VIRTUAL/PROF.
     /// Outside `inner` so timer-wheel callbacks never contend the big lock.
     /// `fork` copies no slot (fork(2): "timers are not inherited by the
@@ -1558,6 +1612,14 @@ struct LinuxProcessInner {
     sigreturn_trampoline: usize,
     /// What it asks of an OOM killer (`signal->oom_score_adj`).
     oom: OomAdj,
+    /// What a core dump of it would hold (`mm->flags & MMF_DUMP_FILTER_MASK`,
+    /// `/proc/<pid>/coredump_filter`). Nothing here dumps core, but the
+    /// value is the program's to set and read back, a fork copies it with
+    /// the address space and an exec keeps it.
+    coredump_filter: CoredumpFilter,
+    /// What its VMAs would carry in their flags and policy on Linux: see
+    /// [`vm_attrs`].
+    mm_attrs: vm_attrs::MmAttrs,
     /// Current Working Directory
     ///
     /// Omit leading '/'. The path of [`Self::working_directory`], which is
@@ -2118,6 +2180,7 @@ impl LinuxProcess {
             _slot: crate::thread::ProcSlot::take(),
             user_tasks: UserTasks::new(Credentials::default().ruid, None),
             futexes: Default::default(),
+            shared_kind_futexes: Default::default(),
             itimers: Default::default(),
             aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
@@ -2377,6 +2440,29 @@ impl LinuxProcess {
     /// behaviour.
     #[allow(unsafe_code)]
     pub fn get_futex(&self, uaddr: VirtAddr) -> Option<Arc<Futex>> {
+        self.futex_in(&self.futexes, uaddr)
+    }
+
+    /// The futex a shared-kind operation (no `FUTEX_PRIVATE_FLAG`) reaches
+    /// on a word in this process's private memory. Linux keys it by the
+    /// address space and the address too, but marked shared
+    /// (`FUT_OFF_MMSHARED`), so a private wake never finds a shared waiter
+    /// on the same word, nor the other way round: it is a table of its own.
+    pub fn get_shared_kind_futex(&self, uaddr: VirtAddr) -> Option<Arc<Futex>> {
+        self.futex_in(&self.shared_kind_futexes, uaddr)
+    }
+
+    /// [`Self::get_shared_kind_futex`] when `shared`, else
+    /// [`Self::get_futex`].
+    pub fn get_futex_of_kind(&self, uaddr: VirtAddr, shared: bool) -> Option<Arc<Futex>> {
+        if shared {
+            self.get_shared_kind_futex(uaddr)
+        } else {
+            self.get_futex(uaddr)
+        }
+    }
+
+    fn futex_in(&self, table: &Mutex<FutexTable>, uaddr: VirtAddr) -> Option<Arc<Futex>> {
         if uaddr == 0 || !uaddr.is_multiple_of(core::mem::align_of::<AtomicI32>()) {
             return None;
         }
@@ -2384,7 +2470,7 @@ impl LinuxProcess {
         // place, so they go with the futex lock released: see
         // `FutexTable::get_or_create`.
         let mut swept = Vec::new();
-        let futex = self.futexes.lock().get_or_create(
+        let futex = table.lock().get_or_create(
             uaddr,
             // By address: no `&'static` reference to a user word, which the
             // user can unmap at any time (see `Futex::new_at`).
@@ -4898,6 +4984,9 @@ impl LinuxProcessInner {
         // `cap_bprm_creds_from_file`: `SECBIT_KEEP_CAPS` does not survive an
         // exec, privileged or not.
         self.keep_caps = false;
+        // The new address space has no locked range and no policy, and
+        // `mm_alloc` starts its `def_flags` empty: `MCL_FUTURE` goes too.
+        self.mm_attrs = vm_attrs::MmAttrs::default();
         self.membarrier = 0;
 
         // `begin_new_exec()`, under the comment "Figure out dumpability":
@@ -4965,6 +5054,9 @@ impl LinuxProcessInner {
             sigreturn_trampoline: self.sigreturn_trampoline,
             // `copy_signal` copies the adjustment and its floor.
             oom: self.oom,
+            // `mm_init`: `mm->flags = current->mm->flags & MMF_INIT_MASK`.
+            coredump_filter: self.coredump_filter,
+            mm_attrs: self.mm_attrs.forked(),
             current_working_directory: self.current_working_directory.clone(),
             working_directory: self.working_directory.clone(),
             files: self.files.clone(),
@@ -5726,6 +5818,13 @@ pub fn flush_signal_handlers(table: &mut [SignalAction]) {
             SignalAction::default()
         };
     }
+}
+
+/// `sig_ignored()` for a signal the thread does not block: with this
+/// disposition Linux drops it at send time, so it is never pending and no
+/// `sigtimedwait` sees it.
+pub fn ignored_when_unblocked(action: &SignalAction, signal: LinuxSignal) -> bool {
+    discards_when_pending(action.handler, signal)
 }
 
 /// `do_sigaction` after storing a disposition: when the new one ignores the

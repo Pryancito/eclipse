@@ -20,10 +20,8 @@
 //! the message before it looks the id up, so a size past `MSGMAX` is
 //! `EINVAL` with a null pointer while the same pointer with a legal size is
 //! `EFAULT`, whatever id it was aimed at. `msgrcv` is not the same shape:
-//! it judges the id's sign and the size, then `MSG_COPY` (`prepare_copy`,
-//! which without `CONFIG_CHECKPOINT_RESTORE` is `ENOSYS`), and only then
-//! looks the id up and checks the permission -- so a `MSG_COPY` is `ENOSYS`
-//! from a queue the caller may not read, and from an id that names nothing.
+//! it judges the id's sign and the size, then `MSG_COPY`'s flags, and only
+//! then looks the id up and checks the permission.
 //!
 //! **Which message a receiver gets**, which is `msgtyp`'s whole job: zero is
 //! the first in the queue, a positive type is that type (inverted by
@@ -426,12 +424,10 @@ fn nothing_typed() -> AMessage {
 /// (IS_ERR(copy)) return PTR_ERR(copy); }`, and only after that
 /// `msq_obtain_object_check` and `ipcperms`. Without
 /// `CONFIG_CHECKPOINT_RESTORE`, `prepare_copy` is `ERR_PTR(-ENOSYS)`, so a
-/// legal `MSG_COPY` is `ENOSYS` whatever queue it names, readable or not,
-/// existing or not. This test used to pin `EACCES` from a queue the caller
-/// may not read, an answer no Linux gives (with C/R it is `EACCES` from that
-/// queue and `ENOMSG` from the readable empty one; without it, `ENOSYS` from
-/// both). Leaving the bit unchecked altogether used to dequeue the message
-/// and answer success, which is a lost message rather than an error.
+/// legal `MSG_COPY` is `ENOSYS` there. This kernel serves it, as Linux with
+/// `CONFIG_CHECKPOINT_RESTORE` does: `ENOMSG` from the readable empty
+/// queue, `EACCES` from one the caller may not read, `EINVAL` from an id
+/// that names none.
 #[test]
 fn a_copy_this_kernel_does_not_serve_is_noticed_before_the_queue_is_looked_up() {
     const READABLE: usize = KEY + 4;
@@ -472,7 +468,7 @@ fn a_copy_this_kernel_does_not_serve_is_noticed_before_the_queue_is_looked_up() 
                 Err(LxError::EINVAL),
                 "MSG_COPY with MSG_EXCEPT was not EINVAL"
             );
-            // Legal, and this kernel has no such thing.
+            // Legal: a copy, of nothing.
             assert_eq!(
                 msgrcv(
                     sys,
@@ -483,11 +479,10 @@ fn a_copy_this_kernel_does_not_serve_is_noticed_before_the_queue_is_looked_up() 
                     MSG_COPY | IPC_NOWAIT
                 )
                 .await,
-                Err(LxError::ENOSYS),
-                "MSG_COPY was served"
+                Err(LxError::ENOMSG),
+                "a copy from an empty queue"
             );
-            // The same flags on a queue this caller may not read: the
-            // permission is checked after `prepare_copy`, so still ENOSYS.
+            // The same flags on a queue this caller may not read.
             assert_eq!(
                 msgrcv(
                     sys,
@@ -498,10 +493,10 @@ fn a_copy_this_kernel_does_not_serve_is_noticed_before_the_queue_is_looked_up() 
                     MSG_COPY | IPC_NOWAIT
                 )
                 .await,
-                Err(LxError::ENOSYS),
-                "MSG_COPY was answered by the permission check"
+                Err(LxError::EACCES),
+                "a copy from a queue the caller may not read"
             );
-            // And on an id nobody has: the lookup comes after it too.
+            // And on an id nobody has.
             assert_eq!(
                 msgrcv(
                     sys,
@@ -512,8 +507,8 @@ fn a_copy_this_kernel_does_not_serve_is_noticed_before_the_queue_is_looked_up() 
                     MSG_COPY | IPC_NOWAIT
                 )
                 .await,
-                Err(LxError::ENOSYS),
-                "MSG_COPY was answered by the lookup"
+                Err(LxError::EINVAL),
+                "a copy from no queue"
             );
             // A negative msqid is refused ahead of MSG_COPY.
             assert_eq!(

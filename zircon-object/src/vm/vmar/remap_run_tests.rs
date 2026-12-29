@@ -217,3 +217,80 @@ fn a_fixed_shrinking_move_takes_only_what_it_keeps() {
     assert_eq!(vmar.used_size(), 3 * PAGE_SIZE);
     assert!(vmar.find_mapping(to + 3 * PAGE_SIZE).is_none());
 }
+
+/// A `MAP_PRIVATE` file mapping grown by `mremap` goes on showing the
+/// file: Linux's VMA reaches over the next page of the file, and the
+/// grown part reads it. It read zeros here, an anonymous tail.
+#[test]
+fn a_private_file_mapping_grown_shows_the_file_past_its_old_end() {
+    let vmar = region();
+    let cache = VmObject::new_paged(3);
+    cache.test_write(0, 0xa);
+    cache.test_write(1, 0xb);
+    cache.test_write(2, 0xc);
+    let borrower = VmObject::new_paged_borrowing(2, cache.clone(), 0);
+    let at = vmar.map_at(0, borrower, 0, 2 * PAGE_SIZE, RW).unwrap();
+    let to = vmar
+        .remap_within(at, 2 * PAGE_SIZE, 3 * PAGE_SIZE, true, None, 0, usize::MAX)
+        .unwrap();
+    let tail = vmar.find_mapping(to + 2 * PAGE_SIZE).unwrap();
+    assert!(tail.vmo.is_borrower(), "the grown page is anonymous memory");
+    let (addr, vmo_offset) = {
+        let m = tail.inner.lock();
+        (m.addr, m.vmo_offset)
+    };
+    let page = (vmo_offset + to + 2 * PAGE_SIZE - addr) / PAGE_SIZE;
+    assert_eq!(tail.vmo.test_read(page), 0xc);
+    // Past what the file has, it is zeros again.
+    let short = VmObject::new_paged(2);
+    let borrower = VmObject::new_paged_borrowing(2, short, 0);
+    let at = vmar
+        .map_at(8 * PAGE_SIZE, borrower, 0, 2 * PAGE_SIZE, RW)
+        .unwrap();
+    let to = vmar
+        .remap_within(at, 2 * PAGE_SIZE, 3 * PAGE_SIZE, true, None, 0, usize::MAX)
+        .unwrap();
+    let last = vmar.find_mapping(to + 2 * PAGE_SIZE).unwrap();
+    assert!(!last.vmo.is_borrower());
+}
+
+/// Linux splits a VMA where `mprotect` changed part of it, and a moving
+/// `mremap` of a range across that split is `EFAULT`. Here the two halves
+/// stay one mapping with flags per page, and the move went through.
+#[test]
+fn a_move_across_an_mprotect_boundary_is_not_found() {
+    let vmar = region();
+    let at = anon(&vmar, 0, 3);
+    vmar.protect(at, PAGE_SIZE, MMUFlags::USER).unwrap();
+    let dst = anon(&vmar, 8 * PAGE_SIZE, 2);
+    assert_eq!(
+        vmar.remap_within(
+            at,
+            3 * PAGE_SIZE,
+            2 * PAGE_SIZE,
+            true,
+            Some(dst),
+            0,
+            usize::MAX
+        ),
+        Err(ZxError::NOT_FOUND)
+    );
+    // As the kernels before 6.17 leave it: the target and the dropped
+    // third page are gone, the two kept pages are not.
+    assert!(vmar.find_mapping(dst).is_none());
+    assert!(vmar.find_mapping(at + 2 * PAGE_SIZE).is_none());
+    assert!(vmar.find_mapping(at + PAGE_SIZE).is_some());
+    // One protection all through is still moved.
+    assert_eq!(
+        vmar.remap_within(
+            at + PAGE_SIZE,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            true,
+            Some(dst),
+            0,
+            usize::MAX
+        ),
+        Ok(dst)
+    );
+}
