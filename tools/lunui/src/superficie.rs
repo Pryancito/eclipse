@@ -100,6 +100,13 @@ impl Superficie {
         cerrojo(&self.ultimo).take()
     }
 
+    /// Mira el ultimo fotograma pintado sin llevarselo, para quien quiera
+    /// inspeccionarlo (un test de aspecto, una sonda) sin quitarselo al que lo
+    /// tiene que entregar.
+    pub fn mirar_fotograma<R>(&self, mirar: impl FnOnce(&Fotograma) -> R) -> Option<R> {
+        cerrojo(&self.ultimo).as_ref().map(mirar)
+    }
+
     /// Si hay un fotograma sin entregar.
     pub fn hay_fotograma(&self) -> bool {
         cerrojo(&self.ultimo).is_some()

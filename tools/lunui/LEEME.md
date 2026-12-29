@@ -83,6 +83,27 @@ la paleta», **sacados del propio tema** con `alias-winui.py`. No se edita a
 mano. Al subir FerroUI de version hay que volver a generarlo, y el test
 `cada_alias_apunta_a_un_color_de_la_paleta` avisa si algun destino desaparece.
 
+## La plataforma: como se pide un panel
+
+`src/sistema.rs` registra los servicios que FerroUI pide (quien dibuja, quien
+reparte fotogramas, el teclado, el compositor) y sirve **una sola forma de
+ventana: el panel**. Pedir una ventana con marco es un panico claro, porque eso
+es `xdg-shell` y lo pone otra pieza.
+
+```rust
+lunui::constructor::<MiApp>().use_lunar(Opciones::default()).start(..);
+let panel = lunui::sistema::montar("lunarbar", Borde::Arriba, 32)?;
+panel.raiz.set_content(Some(Control::boxed(mi_barra())));
+// y en el bucle de eventos, cuando haya algo pintado:
+panel.presentar()?;
+```
+
+El reloj de dibujo es de fondo, asi que quien pinta es el hilo de render y
+`presentar` lo entrega desde el de la interfaz. Y una raiz **no se apunta sola**
+al reparto de fotogramas: sin `start_rendering` el arbol esta montado y medido
+y no lo dibuja nadie (en una ventana normal eso lo hace `show`, que un panel no
+tiene).
+
 ## El techo: una ventana de FerroUI sobre el panel
 
 `src/superficie.rs` es la superficie de dibujo (el `wl_shm` visto como
