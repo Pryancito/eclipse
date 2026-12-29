@@ -68,6 +68,26 @@ pub fn orden_de(a: &Accion) -> Orden {
     };
     match a {
         Accion::Tema { nombre } => prog("eclipse-look", &[nombre]),
+        // El fondo pasa por `eclipse-fondo` por lo mismo que el tema por
+        // `eclipse-look`: ese guion es quien escribe `/etc/eclipse/wallpaper`
+        // **y** quien releva a lunarbg, que es la mitad que hace que el cambio
+        // se vea en la sesion que esta corriendo.
+        Accion::FondoDelTema => prog("eclipse-fondo", &["tema"]),
+        Accion::FondoDeColor { color } => Orden::Programa {
+            programa: "eclipse-fondo".into(),
+            args: vec![format!("color:{color}")],
+        },
+        // **El modelo escribe el NOMBRE, la ruta sale de la tabla** que leyo
+        // el escaneo, igual que la orden de `abre`. Una ruta absoluta se deja
+        // pasar porque la escribimos nosotros: es por donde entra el deshacer,
+        // que lee de `/etc/eclipse/wallpaper` lo que habia puesto antes.
+        Accion::FondoDeImagen { imagen } => match ruta_de_imagen(imagen) {
+            Some(r) => Orden::Programa {
+                programa: "eclipse-fondo".into(),
+                args: vec![format!("imagen:{}", r.display())],
+            },
+            None => Orden::Nada,
+        },
         Accion::Idioma { cual } => prog("eclipse-locale", &[cual]),
         Accion::Teclado { cual } => prog("eclipse-kbd", &[cual]),
         Accion::ZonaHoraria { cual } => prog("eclipse-tz", &[cual]),
@@ -90,6 +110,18 @@ pub fn orden_de(a: &Accion) -> Orden {
         Accion::PorQueVaLento => Orden::Nada,
         Accion::Apaga { reinicia } => prog(if *reinicia { "reboot" } else { "poweroff" }, &[]),
     }
+}
+
+/// La ruta de una imagen nombrada en una accion.
+///
+/// Un nombre se busca en el escaneo; una ruta absoluta es nuestra y se usa
+/// tal cual (ver [`antes_de`]). Lo que no puede pasar es que una cadena del
+/// modelo llegue aqui siendo una ruta: la gramatica solo le deja nombres.
+fn ruta_de_imagen(imagen: &str) -> Option<PathBuf> {
+    if imagen.starts_with('/') {
+        return Some(PathBuf::from(imagen));
+    }
+    crate::fondos::ruta_de(imagen)
 }
 
 /// Lanzar la orden y esperar a que acabe, menos las que abren una ventana.
@@ -166,6 +198,9 @@ pub fn guardado(etc: &Path, fichero: &str, clave: &str) -> Option<String> {
 pub fn donde(a: &Accion) -> Option<(&'static str, &'static str)> {
     match a {
         Accion::Tema { .. } => Some(("look", "look")),
+        Accion::FondoDeColor { .. } | Accion::FondoDeImagen { .. } | Accion::FondoDelTema => {
+            Some(("wallpaper", "origen"))
+        }
         Accion::Idioma { .. } => Some(("locale", "lang")),
         Accion::Teclado { .. } => Some(("keyboard", "layout")),
         Accion::ZonaHoraria { .. } => Some(("timezone", "tz")),
@@ -188,6 +223,21 @@ pub fn donde(a: &Accion) -> Option<(&'static str, &'static str)> {
 pub fn antes_de(a: &Accion, etc: &Path) -> Option<Accion> {
     match a {
         Accion::Tema { .. } => guardado(etc, "look", "look").map(|v| Accion::Tema { nombre: v }),
+        // **El fondo es el unico ajuste cuyo «antes» tiene valor por defecto
+        // conocido**: si no hay fichero o la clave no esta, el fondo que se
+        // esta viendo es el del tema, porque es lo que ponen tanto
+        // `eclipse-fondo` como lunarbg cuando no hay nada escrito. Con los
+        // demas no se puede decir lo mismo (el tema por defecto depende de la
+        // imagen), y por eso ahi un ajuste sin tocar no tiene deshacer y aqui
+        // si: sin esto, poner un color sobre una maquina recien instalada
+        // dejaria el color puesto para siempre.
+        Accion::FondoDeColor { .. } | Accion::FondoDeImagen { .. } | Accion::FondoDelTema => {
+            Some(de_origen(
+                guardado(etc, "wallpaper", "origen")
+                    .as_deref()
+                    .unwrap_or(""),
+            ))
+        }
         Accion::Idioma { .. } => {
             guardado(etc, "locale", "lang").map(|v| Accion::Idioma { cual: v })
         }
@@ -207,6 +257,31 @@ pub fn antes_de(a: &Accion, etc: &Path) -> Option<Accion> {
         }),
         _ => None,
     }
+}
+
+/// La accion que vuelve a poner el fondo que dice un `origen=`.
+///
+/// Las tres formas son las de lunarbg (`fondo::de_valor`), y lo que no es
+/// ninguna de ellas es el fondo del tema, que es lo que lunarbg pinta cuando
+/// no entiende el valor: deshacer tiene que dejar la pantalla como estaba, y
+/// como estaba era con el fondo del tema.
+pub fn de_origen(valor: &str) -> Accion {
+    if let Some(c) = valor.trim().strip_prefix("color:") {
+        if crate::catalogo::color_valido(c.trim()) {
+            return Accion::FondoDeColor {
+                color: c.trim().to_string(),
+            };
+        }
+    }
+    if let Some(r) = valor.trim().strip_prefix("imagen:") {
+        let r = r.trim();
+        if r.starts_with('/') {
+            return Accion::FondoDeImagen {
+                imagen: r.to_string(),
+            };
+        }
+    }
+    Accion::FondoDelTema
 }
 
 /// `/etc/eclipse`, o lo que diga `LUNARAI_ETC` (para probarlo sin ser root).

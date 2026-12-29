@@ -23,7 +23,7 @@ use crate::esquema::MOTIVOS;
 /// `programas` son los nombres instalados, los mismos que van en la gramatica.
 /// `lang` es el idioma de la sesion, que decide en que lengua tiene que
 /// escribir lo que ha entendido.
-pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
+pub fn de(peticion: &str, programas: &[String], imagenes: &[String], lang: Lang) -> String {
     let mut s = String::new();
     s.push_str(
         "You are LunarAI, the assistant of the Eclipse OS desktop. The person \
@@ -40,6 +40,40 @@ pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
          labwc's own theme.\n",
         TEMAS.join(", ")
     ));
+    s.push_str(
+        // La frontera entre «tema» y los tres «fondo»: sin decirla, «ponlo
+        // oscuro» y «pon el fondo azul» acaban en la misma accion. El tema
+        // cambia el escritorio entero (y con el el fondo); un fondo propio
+        // cambia SOLO el fondo y lo deja puesto con cualquier tema.
+        // **«escrito como #rrggbb» se lee como «solo valen los colores que se
+        // dicen en hexadecimal»**: con esa frase sola, gemma4 contesto a «pon
+        // el fondo blanco» que no podia, «solo colores hexadecimales o
+        // imagenes predefinidas». Cualquier color se puede: lo que hay que
+        // decirle no es la forma, es que lo TRADUZCA el, y con ejemplos.
+        "- «fondo_de_color»: paint the background a FLAT COLOUR. Any colour \
+         they name works: YOU write it in hexadecimal, as «#rrggbb» and \
+         nothing else. White is «#ffffff», black «#000000», dark blue \
+         «#102030». If they name a colour, this is the action: never say you \
+         cannot do a colour.\n",
+    );
+    if !imagenes.is_empty() {
+        s.push_str(&format!(
+            "- «fondo_de_imagen»: put one of the pictures THIS MACHINE HAS on \
+             the background. Only these, spelled exactly like this: {}.\n  \
+             **If the picture they name is not in that list, do not use a \
+             different one.** Answer «lo_que_no_puedo» with \
+             «esa_imagen_no_esta_en_la_maquina». A background they did not \
+             ask for is worse than no background.\n",
+            imagenes.join(", ")
+        ));
+    }
+    s.push_str(
+        "- «fondo_del_tema»: put the background back to the one the look \
+         draws, which is what the machine ships with.\n\
+         \x20 A request about how the desktop LOOKS in general («make it \
+         dark», «make it pretty») is «tema», not a background: the look \
+         changes the panel, the windows and the background together.\n",
+    );
     s.push_str(&format!(
         "- «idioma»: the language of the session. One of: {}.\n",
         IDIOMAS.join(", ")

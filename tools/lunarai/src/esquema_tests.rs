@@ -7,6 +7,11 @@ fn progs() -> Vec<String> {
     vec!["Firefox".to_string(), "Terminal".to_string()]
 }
 
+/// Y las imagenes de mentira, que salen del escaneo igual que los programas.
+fn imgs() -> Vec<String> {
+    vec!["montana".to_string(), "eclipse".to_string()]
+}
+
 /// **El orden de `properties` es el orden en que el modelo escribe**, y
 /// `entendido` resume a `acciones`, asi que va detras.
 ///
@@ -15,7 +20,7 @@ fn progs() -> Vec<String> {
 /// Este test mira el ORDEN, no solo que las claves esten.
 #[test]
 fn lo_que_resume_va_detras_de_lo_que_resume() {
-    let e = esquema(&progs());
+    let e = esquema(&progs(), &imgs());
     let rama = &e["anyOf"][0];
     let claves: Vec<&str> = rama["properties"]
         .as_object()
@@ -30,7 +35,7 @@ fn lo_que_resume_va_detras_de_lo_que_resume() {
 /// valor: es lo que le fija la variante a la gramatica en la primera clave.
 #[test]
 fn el_discriminante_va_primero_y_con_un_solo_valor() {
-    for v in esquema(&progs())["anyOf"][0]["properties"]["acciones"]["items"]["anyOf"]
+    for v in esquema(&progs(), &imgs())["anyOf"][0]["properties"]["acciones"]["items"]["anyOf"]
         .as_array()
         .unwrap()
     {
@@ -71,7 +76,8 @@ fn el_esquema_y_el_enumerado_dicen_los_mismos_campos() {
         Accion::PorQueVaLento,
         Accion::Apaga { reinicia: false },
     ];
-    let variantes = esquema(&progs())["anyOf"][0]["properties"]["acciones"]["items"]["anyOf"]
+    let variantes = esquema(&progs(), &imgs())["anyOf"][0]["properties"]["acciones"]["items"]
+        ["anyOf"]
         .as_array()
         .unwrap()
         .clone();
@@ -109,7 +115,7 @@ fn el_esquema_y_el_enumerado_dicen_los_mismos_campos() {
 /// se invente un tema o un idioma.
 #[test]
 fn los_valores_van_cerrados() {
-    let variantes = variantes(&progs());
+    let variantes = variantes(&progs(), &imgs());
     let de = |n: &str| {
         variantes
             .iter()
@@ -141,7 +147,7 @@ fn los_valores_van_cerrados() {
 /// tiene nada que abrir.
 #[test]
 fn abre_nombra_los_programas_que_hay_y_solo_esos() {
-    let con = variantes(&progs());
+    let con = variantes(&progs(), &imgs());
     let abre = con
         .iter()
         .find(|v| v["properties"]["accion"]["enum"][0] == "abre")
@@ -151,7 +157,7 @@ fn abre_nombra_los_programas_que_hay_y_solo_esos() {
         serde_json::json!(["Firefox", "Terminal"])
     );
 
-    let sin = variantes(&[]);
+    let sin = variantes(&[], &[]);
     assert!(
         !sin.iter()
             .any(|v| v["properties"]["accion"]["enum"][0] == "abre"),
@@ -167,7 +173,7 @@ fn abre_nombra_los_programas_que_hay_y_solo_esos() {
 /// la gramatica, asi que al llegar el modelo tiene que cerrar el array.
 #[test]
 fn el_tope_de_acciones_esta_en_la_gramatica() {
-    let e = esquema(&progs());
+    let e = esquema(&progs(), &imgs());
     let arr = &e["anyOf"][0]["properties"]["acciones"];
     assert_eq!(arr["maxItems"], MAX_ACCIONES);
     // Y al menos una: una lista vacia con una frase bonita no hace nada y
@@ -184,7 +190,7 @@ fn el_tope_de_acciones_esta_en_la_gramatica() {
 /// que elija sera una que nadie pidio.
 #[test]
 fn la_puerta_de_no_puedo_esta_abierta() {
-    let e = esquema(&progs());
+    let e = esquema(&progs(), &imgs());
     let ramas = e["anyOf"].as_array().unwrap();
     assert_eq!(ramas.len(), 2);
     let np = &ramas[1];
@@ -227,8 +233,66 @@ fn los_motivos_son_distintos() {
 #[test]
 fn el_esquema_sale_igual_dos_veces() {
     assert_eq!(
-        esquema(&progs()).to_string(),
-        esquema(&progs()).to_string(),
+        esquema(&progs(), &imgs()).to_string(),
+        esquema(&progs(), &imgs()).to_string(),
         "el esquema tiene que ser el mismo byte a byte: su huella decide cosas"
     );
+}
+
+/// **Un color se cierra con `pattern`, no con una frase.**
+///
+/// Los colores son 16 millones y no caben en un `enum`, pero la forma si cabe
+/// en la gramatica: llama.cpp convierte la expresion en reglas
+/// (`_visit_pattern`), asi que el modelo **no puede** escribir «morado» ni
+/// «#fff» ni `$(rm -rf /)` en ese hueco. El patron va anclado porque sin `^` y
+/// `$` llama.cpp no lo convierte.
+#[test]
+fn un_color_solo_puede_escribirse_como_seis_digitos() {
+    let v = variantes(&progs(), &imgs());
+    let color = v
+        .iter()
+        .find(|v| v["properties"]["accion"]["enum"][0] == "fondo_de_color")
+        .expect("la accion del color esta siempre: no depende de la maquina");
+    let pat = color["properties"]["color"]["pattern"].as_str().unwrap();
+    assert!(pat.starts_with('^') && pat.ends_with('$'), "{pat}");
+    // Y la comprobacion de `catalogo` dice lo mismo que el patron, que es lo
+    // que impide que el segundo cinturon acepte lo que el primero rechaza.
+    for bueno in ["#102030", "#ABCDEF"] {
+        assert!(crate::catalogo::color_valido(bueno), "{bueno}");
+    }
+    for malo in ["#fff", "102030", "#10203", "#gggggg", "morado"] {
+        assert!(!crate::catalogo::color_valido(malo), "{malo}");
+    }
+}
+
+/// **El fondo de imagen solo nombra imagenes que hay**, y sin ninguna no
+/// esta: lo mismo que `abre` con los programas, porque una RUTA escrita por el
+/// modelo es una ruta inventada.
+#[test]
+fn el_fondo_de_imagen_nombra_las_que_hay_y_sin_ninguna_no_esta() {
+    let con = variantes(&progs(), &imgs());
+    let img = con
+        .iter()
+        .find(|v| v["properties"]["accion"]["enum"][0] == "fondo_de_imagen")
+        .expect("con imagenes, la accion esta");
+    assert_eq!(
+        img["properties"]["imagen"]["enum"],
+        serde_json::json!(["montana", "eclipse"])
+    );
+
+    let sin = variantes(&progs(), &[]);
+    assert!(
+        !sin.iter()
+            .any(|v| v["properties"]["accion"]["enum"][0] == "fondo_de_imagen"),
+        "sin imagenes en la maquina no se puede poner una de fondo"
+    );
+    // Pero el color y el fondo del tema siguen estando: no dependen de lo que
+    // tenga la maquina.
+    for n in ["fondo_de_color", "fondo_del_tema"] {
+        assert!(
+            sin.iter()
+                .any(|v| v["properties"]["accion"]["enum"][0] == n),
+            "«{n}» no depende de la maquina y tiene que estar siempre"
+        );
+    }
 }

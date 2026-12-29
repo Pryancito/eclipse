@@ -115,6 +115,7 @@ fn una_orden_va_y_vuelve_entera() {
         &config(&dir),
         "pon el tema tecno",
         &["Firefox".to_string()],
+        &["montana".to_string()],
         eclipse_i18n::Lang::Es,
         &mut |a| avances.push(a.fichas),
     )
@@ -141,7 +142,7 @@ fn una_orden_va_y_vuelve_entera() {
     // que no obedece.
     assert_eq!(
         cuerpo["format"],
-        lunarai::esquema::esquema(&["Firefox".to_string()])
+        lunarai::esquema::esquema(&["Firefox".to_string()], &["montana".to_string()])
     );
     // Troceado: va en streaming, que es de donde sale el avance.
     assert_eq!(cuerpo["stream"], true);
@@ -156,6 +157,8 @@ fn una_orden_va_y_vuelve_entera() {
     let prompt = cuerpo["prompt"].as_str().unwrap();
     assert!(prompt.contains("pon el tema tecno"));
     assert!(prompt.contains("Firefox"));
+    // Y las imagenes que hay, que son el otro campo que sale del escaneo.
+    assert!(prompt.contains("montana"));
     // No se le manda `think` cuando el modelo no razona: a uno que no razona
     // esa clave es un 400.
     assert!(cuerpo.get("think").is_none());
@@ -169,6 +172,7 @@ fn un_no_puedo_va_y_vuelve_entero() {
     let r = modelo::pregunta(
         &config(&dir),
         "hazme un cafe",
+        &[],
         &[],
         eclipse_i18n::Lang::Es,
         &mut |_| {},

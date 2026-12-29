@@ -73,6 +73,19 @@ pub enum Accion {
     /// sino el dibujo que hace lunarbg, y lo elige el tema (`tecno` pinta la
     /// cara de instrumentos, los demas el fondo cosmico).
     Tema { nombre: String },
+    /// **El fondo de escritorio, de un color liso** (`eclipse-fondo`), que es
+    /// lo primero que pidio Moebius y lo que hasta ahora no era un ajuste:
+    /// el fondo lo dibuja lunarbg por procedimiento y lo elegia el tema. El
+    /// color va como `#rrggbb` **y la gramatica no le deja escribir otra
+    /// cosa** (`pattern`), asi que no hay ninguna cadena del modelo que llegue
+    /// a la orden sin tener exactamente esa forma.
+    FondoDeColor { color: String },
+    /// El fondo, **una imagen de las que hay en la maquina**: el valor sale
+    /// del escaneo de PNG (ver [`crate::fondos`]), como el de `abre` sale del
+    /// de `.desktop`, asi que el modelo no puede escribir una ruta.
+    FondoDeImagen { imagen: String },
+    /// Volver al fondo del tema, que es lo que trae la imagen de Eclipse.
+    FondoDelTema,
     /// El idioma de la sesion (`eclipse-locale`).
     Idioma { cual: String },
     /// La distribucion del teclado (`eclipse-kbd`).
@@ -101,6 +114,9 @@ impl Accion {
     pub fn nombre(&self) -> &'static str {
         match self {
             Accion::Tema { .. } => "tema",
+            Accion::FondoDeColor { .. } => "fondo_de_color",
+            Accion::FondoDeImagen { .. } => "fondo_de_imagen",
+            Accion::FondoDelTema => "fondo_del_tema",
             Accion::Idioma { .. } => "idioma",
             Accion::Teclado { .. } => "teclado",
             Accion::ZonaHoraria { .. } => "zona_horaria",
@@ -130,6 +146,9 @@ impl Accion {
         matches!(
             self,
             Accion::Tema { .. }
+                | Accion::FondoDeColor { .. }
+                | Accion::FondoDeImagen { .. }
+                | Accion::FondoDelTema
                 | Accion::Idioma { .. }
                 | Accion::Teclado { .. }
                 | Accion::ZonaHoraria { .. }
@@ -149,6 +168,18 @@ impl Accion {
             Accion::Tema { nombre } => match es {
                 true => format!("poner el tema «{nombre}»"),
                 false => format!("set the «{nombre}» look"),
+            },
+            Accion::FondoDeColor { color } => match es {
+                true => format!("poner el fondo de color «{color}»"),
+                false => format!("set the background to «{color}»"),
+            },
+            Accion::FondoDeImagen { imagen } => match es {
+                true => format!("poner «{imagen}» de fondo"),
+                false => format!("set «{imagen}» as the background"),
+            },
+            Accion::FondoDelTema => match es {
+                true => "volver al fondo del tema".into(),
+                false => "go back to the look's own background".into(),
             },
             Accion::Idioma { cual } => match es {
                 true => format!("poner la sesion en «{cual}»"),
@@ -219,12 +250,31 @@ impl Accion {
             Accion::Volumen { por_ciento } if *por_ciento > 100 => {
                 Err(format!("el volumen va de 0 a 100, no {por_ciento}"))
             }
+            Accion::FondoDeColor { color } if !color_valido(color) => {
+                Err(format!("«{color}» no es un color; se escriben «#rrggbb»"))
+            }
+            Accion::FondoDeImagen { imagen } if imagen.trim().is_empty() => {
+                Err("no dijo que imagen poner de fondo".into())
+            }
             Accion::Abre { programa } if programa.trim().is_empty() => {
                 Err("no dijo que programa abrir".into())
             }
             _ => Ok(()),
         }
     }
+}
+
+/// Si `s` es un color escrito como `#rrggbb`.
+///
+/// La gramatica ya lo impone con un `pattern`, y aun asi se comprueba: es el
+/// mismo cinturon de siempre, porque detras hay una orden y el esquema es la
+/// primera puerta, no la unica. Lo que esto deja fuera no es «un color feo»,
+/// es cualquier cosa que no sea seis digitos hexadecimales.
+pub fn color_valido(s: &str) -> bool {
+    let Some(h) = s.strip_prefix('#') else {
+        return false;
+    };
+    h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// Si `s` tiene la forma de una zona horaria: letras, digitos, `_`, `-`, `+`

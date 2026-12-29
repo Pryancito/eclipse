@@ -192,6 +192,13 @@ fn todas() -> Vec<Accion> {
         Accion::Tema {
             nombre: "tecno".into(),
         },
+        Accion::FondoDeColor {
+            color: "#102030".into(),
+        },
+        Accion::FondoDeImagen {
+            imagen: "montana".into(),
+        },
+        Accion::FondoDelTema,
         Accion::Idioma { cual: "es".into() },
         Accion::Teclado { cual: "us".into() },
         Accion::ZonaHoraria { cual: "ES".into() },
@@ -216,6 +223,9 @@ fn todas_son_todas() {
     for a in todas() {
         match a {
             Accion::Tema { .. } => {}
+            Accion::FondoDeColor { .. } => {}
+            Accion::FondoDeImagen { .. } => {}
+            Accion::FondoDelTema => {}
             Accion::Idioma { .. } => {}
             Accion::Teclado { .. } => {}
             Accion::ZonaHoraria { .. } => {}

@@ -24,6 +24,12 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 lunartext = { path = "../lunartext" }
 # The readout's words, in Spanish and English; shared with the panel.
 eclipse-i18n = { path = "../eclipse-i18n" }
+# Para un fondo que es una IMAGEN: decodificar el PNG y escalarlo. El mismo
+# tiny-skia que ya traen lunarbar y Helios, con las mismas features, así que no
+# es una dependencia nueva en el árbol -- y sigue siendo Rust puro, que es lo
+# que mantiene el binario estático. Un fondo de color o el de siempre no lo
+# tocan: sólo `imagen:`.
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
 
 [profile.release]
 # opt-level 3 (not "z"): the scene renderer is per-pixel float math over the
