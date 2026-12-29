@@ -13,6 +13,7 @@
 
 mod fuentes;
 
+use lunarbar::look::Look;
 use lunui::base::threading::{Dispatcher, DispatcherTimer};
 use lunui::base::{ferro_class, ferro_impl_classes, instantiate, FerroObjectImpl, Ref};
 use lunui::controls::{Application, ApplicationImpl, Control, NewApplication};
@@ -41,8 +42,21 @@ impl NewApplication for AppDePagina {
         let app = instantiate(Self {
             base: Application::construct(),
         });
-        lunui::vestir(&app.clone().upcast::<Application>(), &lunui::tecno::PALETA);
+        lunui::vestir(
+            &app.clone().upcast::<Application>(),
+            paleta_de(Look::current()),
+        );
         app
+    }
+}
+
+/// La paleta de LunUI que lleva el aspecto del escritorio: la pagina es parte
+/// del panel de control y tiene que vestir igual que el. Corona tiene la suya;
+/// cualquier otro aspecto se queda en `tecno`, que es lo que llevaba siempre.
+fn paleta_de(look: Look) -> &'static lunui::tema::Paleta {
+    match look {
+        Look::Corona => &lunui::corona::PALETA,
+        _ => &lunui::tecno::PALETA,
     }
 }
 
@@ -159,8 +173,16 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::ruta_de;
+    use super::{paleta_de, ruta_de};
+    use lunarbar::look::Look;
     use std::path::PathBuf;
+
+    #[test]
+    fn la_pagina_viste_el_aspecto_del_escritorio() {
+        assert_eq!(*paleta_de(Look::Corona), lunui::corona::PALETA);
+        assert_eq!(*paleta_de(Look::Tecno), lunui::tecno::PALETA);
+        assert_eq!(*paleta_de(Look::Eclipse), lunui::tecno::PALETA);
+    }
 
     #[test]
     fn un_fichero_se_abre_tal_cual() {
