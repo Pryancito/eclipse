@@ -78,7 +78,9 @@ fn la_salida_en_rojo_se_pinta_en_rojo() {
     )
     .expect("sway acepta la ventana y la pty arranca");
 
-    esperar(&mut terminal, |t| t.pintado().contains("INV"));
+    esperar(&mut terminal, "las tres lineas salen en pantalla", |t| {
+        t.pintado().contains("INV")
+    });
 
     // 1. El trozo lleva el rojo de la paleta de Eclipse, no el color de
     //    siempre. Es la parte que `src/pintura.rs` ya prueba sin compositor,
@@ -151,7 +153,7 @@ fn la_salida_en_rojo_se_pinta_en_rojo() {
     // 3. Lo que de verdad cierra el camino: los pixeles. Se deja correr el
     //    bucle hasta que haya fotograma, porque el reloj de dibujo va por su
     //    cuenta en el hilo de render.
-    esperar(&mut terminal, |t| {
+    esperar(&mut terminal, "la ventana entrega un fotograma", |t| {
         t.montada().techo().superficie().hay_fotograma()
     });
     let (rojos, verdes, texto) = terminal
@@ -197,12 +199,12 @@ fn en_pantalla_de(terminal: &Terminal) -> String {
 /// de la crate. Hay que esperar a sway, a la pty, a bash y al hilo de render, y
 /// con la maquina a tope cada uno va a su ritmo; este plazo no comprueba nada,
 /// solo evita acusar al cambio de lo que fue la carga de la maquina.
-fn esperar(terminal: &mut Terminal, condicion: impl Fn(&Terminal) -> bool) {
+fn esperar(terminal: &mut Terminal, que: &str, condicion: impl Fn(&Terminal) -> bool) {
     let empezo = Instant::now();
     while !condicion(terminal) {
         assert!(
             empezo.elapsed() < Duration::from_secs(90),
-            "la condicion no se cumplio"
+            "no llego a pasar: {que}"
         );
         assert_eq!(
             terminal.vuelta().expect("la ventana y la pty siguen vivas"),

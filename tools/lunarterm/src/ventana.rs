@@ -46,6 +46,7 @@
 //!    de trozos y un puñado de colores, y cada brocha nueva es un objeto de
 //!    FerroUI que hay que registrar en el servidor de composicion.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -62,7 +63,7 @@ use lunui::base::{ferro_class, ferro_impl_classes, instantiate, FerroObjectImpl,
 use lunui::controls::{
     Application, ApplicationImpl, Border, Control, NewApplication, StackPanel, TextBlock,
 };
-use lunui::plataforma::{Boton, Puntero, Tecla};
+use lunui::plataforma::{Puntero, Tecla};
 use lunui::sistema::{ConstructorDeLunUI, Opciones, VentanaMontada};
 use lunui::tema::de;
 
@@ -180,6 +181,14 @@ pub struct Terminal {
     /// un test pregunta **donde puso FerroUI** una fila, que es lo unico que
     /// sabe de verdad donde esta.
     contenedores: Vec<Ref<Control>>,
+    /// Los bloques en los que se ha pulsado y todavia no se han plegado.
+    ///
+    /// **Un manejador de FerroUI no puede tocar el terminal**: corre mientras
+    /// se reparte la entrada, o sea con la ventana prestada, asi que lo unico
+    /// que hace es apuntar aqui el bloque. Quien lo pliega es la vuelta del
+    /// bucle, un paso despues.
+    pulsados: Rc<RefCell<Vec<usize>>>,
+
     /// Donde esta el raton DENTRO de la ventana, la ultima vez que se supo.
     ///
     /// **No es donde esta en la pantalla**: lo que el compositor manda son
@@ -190,10 +199,6 @@ pub struct Terminal {
     /// la ventana **la deduce**: mueve el raton a un punto de la pantalla que
     /// sabe y mira aqui en que punto de la ventana cayo.
     raton: Option<(f64, f64)>,
-
-    /// Que bloque pliega cada fila de la pantalla, en el orden en que estan
-    /// puestas: es con lo que un clic se convierte en un bloque.
-    plegables: Vec<Option<usize>>,
 }
 
 impl Terminal {
@@ -258,8 +263,8 @@ impl Terminal {
             directorio,
             ultimo_cajetin: Vec::new(),
             contenedores: Vec::new(),
-            plegables: Vec::new(),
             raton: None,
+            pulsados: Rc::new(RefCell::new(Vec::new())),
         })
     }
 
@@ -291,9 +296,14 @@ impl Terminal {
         let punteros = self.montada.ventana().borrow_mut().eventos_del_puntero();
         self.montada.techo().repartir_entrada(&punteros);
 
-        // Y los clics, **repartidos por el terminal**: ver
-        // `Terminal::plegar_lo_pulsado`.
-        self.plegar_lo_pulsado(&punteros);
+        // Y lo que se haya pulsado, **despues** de repartir: el manejador solo
+        // apunta el bloque, porque mientras se reparte no se puede tocar el
+        // terminal. El raton se apunta aqui mismo, que es lo que deja a un test
+        // saber el desfase del marco del servidor.
+        self.apuntar_el_raton(&punteros);
+        for bloque in self.pulsados.borrow_mut().drain(..) {
+            self.vista.alternar(bloque);
+        }
 
         // Las teclas NO van a FerroUI: van a la pty.
         let teclas = self.montada.ventana().borrow_mut().eventos_de_teclas();
@@ -450,7 +460,6 @@ impl Terminal {
         self.pantalla.children().clear();
         self.puestos.clear();
         self.contenedores.clear();
-        self.plegables.clear();
 
         let de_la_pantalla = filas.iter().map(|f| (&f.trozos, f.plegable));
         let del_cajetin = caja.iter().map(|t| (t, None));
@@ -515,12 +524,14 @@ impl Terminal {
                 }
                 // La cabecera de un bloque lleva la placa del tema debajo: es
                 // donde se pulsa para plegarlo, y asi se ve donde empieza cada
-                // bloque antes de pulsar. **El bloque que le toca se apunta en
-                // `plegables`, no en un manejador de FerroUI**: ver
-                // `Terminal::plegar_lo_pulsado`.
-                (false, Some(_)) => {
+                // bloque antes de pulsar. **El fondo es ademas lo que la hace
+                // pulsable**: un control sin brocha de fondo no entra en la
+                // prueba de impacto y el clic se cuela hasta la ventana.
+                (false, Some(bloque)) => {
                     let caja = Border::new();
                     caja.set_background(Some(self.brocha(tecno::PLACA)));
+                    let pulsados = self.pulsados.clone();
+                    caja.pointer_pressed(move |_, _| pulsados.borrow_mut().push(bloque));
                     caja.set_child(fila.upcast::<Control>());
                     caja.upcast::<Control>()
                 }
@@ -528,7 +539,6 @@ impl Terminal {
             };
             self.pantalla.children().add(contenedor.clone());
             self.contenedores.push(contenedor);
-            self.plegables.push(plegable);
             self.puestos.push(textos);
         }
     }
@@ -553,11 +563,8 @@ impl Terminal {
         self.raton
     }
 
-    /// Pliega el bloque de la fila donde se haya pulsado, si se pulso en una.
-    ///
-    /// Ver `bloque_pulsado`: el reparto es nuestro. Solo el boton izquierdo, y
-    /// al SOLTAR no se hace nada: un terminal no arrastra.
-    fn plegar_lo_pulsado(&mut self, punteros: &[Puntero]) {
+    /// Apunta donde cayo el raton dentro de la ventana. Ver el campo `raton`.
+    fn apuntar_el_raton(&mut self, punteros: &[Puntero]) {
         for evento in punteros {
             match evento {
                 Puntero::Entra { x, y }
@@ -566,24 +573,6 @@ impl Terminal {
                 | Puntero::Suelta { x, y, .. }
                 | Puntero::Rueda { x, y, .. } => self.raton = Some((*x, *y)),
                 Puntero::Sale => self.raton = None,
-            }
-            let Puntero::Pulsa {
-                x,
-                y,
-                boton: Boton::Izquierdo,
-            } = evento
-            else {
-                continue;
-            };
-            let cajas: Vec<_> = self
-                .plegables
-                .iter()
-                .enumerate()
-                .map(|(fila, bloque)| (*bloque, self.donde_esta_la_fila(fila)))
-                .filter_map(|(bloque, caja)| caja.map(|c| (bloque, c)))
-                .collect();
-            if let Some(bloque) = bloque_pulsado(&cajas, *x, *y) {
-                self.vista.alternar(bloque);
             }
         }
     }
@@ -680,74 +669,5 @@ impl Terminal {
                 otra => return Ok(otra),
             }
         }
-    }
-}
-
-/// Una fila puesta, para el reparto del clic: que bloque pliega (o `None`) y
-/// su caja `(x, y, ancho, alto)` en coordenadas de la ventana.
-type FilaPuesta = (Option<usize>, (f64, f64, f64, f64));
-
-/// Que bloque pliega un clic en `(x, y)`, mirando la caja de cada fila.
-///
-/// **El reparto del clic lo hace el terminal y no FerroUI**, y no es un
-/// capricho: dentro de una ventana (no de un panel) ningun control de FerroUI
-/// llega a tener el raton encima, ni siquiera un `Button` pelado con el bucle
-/// de LunUI y su `Dispatcher::unit_test_scope` (medido en sway sin pantalla:
-/// los eventos llegan a la superficie, `repartir_entrada` los reparte, y
-/// `is_pointer_over` se queda en `false`). Mientras eso viva en LunUI, aqui
-/// hay con que: las filas las pone el terminal, en orden, y sabe la caja de
-/// cada una. Es ademas lo que se puede probar sin compositor.
-///
-/// `cajas` es, por cada fila puesta y en ese orden, que bloque pliega (o
-/// `None` si no pliega ninguna) y su caja `(x, y, ancho, alto)`.
-fn bloque_pulsado(cajas: &[FilaPuesta], x: f64, y: f64) -> Option<usize> {
-    cajas.iter().find_map(|(bloque, (cx, cy, ancho, alto))| {
-        let dentro = x >= *cx && x < cx + ancho && y >= *cy && y < cy + alto;
-        if dentro {
-            *bloque
-        } else {
-            None
-        }
-    })
-}
-
-#[cfg(test)]
-mod pruebas {
-    use super::*;
-
-    fn cajas() -> Vec<FilaPuesta> {
-        vec![
-            (Some(7), (0.0, 0.0, 400.0, 30.0)),
-            (None, (0.0, 30.0, 400.0, 30.0)),
-            (Some(9), (0.0, 60.0, 400.0, 30.0)),
-        ]
-    }
-
-    #[test]
-    fn un_clic_en_la_cabecera_pliega_su_bloque() {
-        assert_eq!(bloque_pulsado(&cajas(), 200.0, 15.0), Some(7));
-        assert_eq!(bloque_pulsado(&cajas(), 200.0, 75.0), Some(9));
-    }
-
-    #[test]
-    fn una_fila_que_no_es_cabecera_no_pliega_nada() {
-        assert_eq!(bloque_pulsado(&cajas(), 200.0, 45.0), None);
-    }
-
-    #[test]
-    fn un_clic_fuera_de_las_filas_no_pliega_nada() {
-        // Debajo de la ultima fila (la ventana es mas alta que el texto) y a la
-        // derecha del ancho de la fila, que es el del texto y no el de la
-        // ventana.
-        assert_eq!(bloque_pulsado(&cajas(), 200.0, 300.0), None);
-        assert_eq!(bloque_pulsado(&cajas(), 900.0, 15.0), None);
-    }
-
-    #[test]
-    fn el_borde_de_arriba_entra_y_el_de_abajo_no() {
-        // Si las dos orillas contaran, el punto de union de dos filas plegaria
-        // la de arriba y la de abajo a la vez.
-        assert_eq!(bloque_pulsado(&cajas(), 0.0, 0.0), Some(7));
-        assert_eq!(bloque_pulsado(&cajas(), 200.0, 30.0), None);
     }
 }

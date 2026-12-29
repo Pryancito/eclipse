@@ -4,12 +4,11 @@
 //! bloque **se pliega**. Hasta ahora se plegaba por codigo (`--plegar` y
 //! `Vista::alternar`); aqui se pliega como lo va a hacer Moebius, pulsando.
 //!
-//! Lo que prueba y no prueba ningun otro: que el clic **llega a la ventana con
-//! su posicion**, que el terminal lo convierte en el bloque que hay debajo
-//! (`ventana::bloque_pulsado`, con la caja que FerroUI mide para esa fila) y
-//! que el resumen que queda en su sitio **tambien se pulsa** para desplegarlo.
-//! El reparto es nuestro a proposito: dentro de una ventana, ningun control de
-//! FerroUI llega a tener el raton encima (ver `bloque_pulsado`).
+//! Lo que prueba y no prueba ningun otro: que la cabecera de un bloque **entra
+//! en la prueba de impacto** (un control sin brocha de fondo no entra, y el
+//! clic se cuela hasta la ventana sin que nadie se entere), que el manejador de
+//! FerroUI llega hasta la vista del terminal, y que el resumen que queda en su
+//! sitio **tambien se pulsa** para desplegarlo.
 //!
 //! Binario aparte, como los otros tres de ventana: una aplicacion y una
 //! plataforma de FerroUI son del proceso.
