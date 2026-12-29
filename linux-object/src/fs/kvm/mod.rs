@@ -21,6 +21,7 @@
 //!
 //! x86_64 only for now, the first `/dev/kvm` port; AMD and Intel.
 
+use super::x86_hyperv as hv;
 use super::x86_irqchip::{Ioapic, Pic, Pit};
 use super::x86_lapic::{self as lapic, Effect, Lapic, Message};
 use super::*;
@@ -28,7 +29,7 @@ use crate::sync::{Event, EventBus};
 use alloc::collections::BTreeMap;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel_hal::user::{UserInPtr, UserOutPtr};
 use kernel_hal::vcpu::{CpuidEntry, Exit, GuestDr, Regs, Sregs, Vcpu};
 use kernel_hal::MMUFlags;
@@ -110,6 +111,8 @@ pub mod ioc {
     pub const GET_PIT2: u32 = 0x8070_ae9f;
     pub const SET_PIT2: u32 = 0x4070_aea0;
     pub const REINJECT_CONTROL: u32 = 0xae71;
+    pub const GET_SUPPORTED_HV_CPUID: u32 = 0xc008_aec1;
+    pub const HYPERV_EVENTFD: u32 = 0x4018_aebd;
 }
 
 /// `KVM_API_VERSION`.
@@ -197,13 +200,34 @@ pub fn kvm_dev_ioctl(cmd: u32, arg: usize) -> LxResult<usize> {
         ioc::CHECK_EXTENSION => Ok(tables::check_extension(arg, MAX_SLOTS as usize)),
         ioc::GET_VCPU_MMAP_SIZE => Ok(VCPU_MMAP_SIZE),
         ioc::GET_SUPPORTED_CPUID => write_cpuid2(arg, &supported_cpuid()),
-        ioc::GET_MSR_INDEX_LIST => write_msr_list(arg, SAVED_MSRS),
+        ioc::GET_MSR_INDEX_LIST => {
+            let list: Vec<u32> = SAVED_MSRS.iter().copied().chain(hv::msr_list()).collect();
+            write_msr_list(arg, &list)
+        }
+        ioc::GET_SUPPORTED_HV_CPUID => write_cpuid2(arg, &hv_cpuid()),
         ioc::X86_GET_MCE_CAP_SUPPORTED => {
             UserOutPtr::<u64>::from(arg).write(tables::mce_cap_supported())?;
             Ok(0)
         }
         _ => Err(LxError::ENOTTY),
     }
+}
+
+/// `KVM_GET_SUPPORTED_HV_CPUID`: the Hyper-V leaves.
+fn hv_cpuid() -> Vec<CpuidEntry> {
+    hv::supported_cpuid(MAX_VCPUS as u32)
+        .iter()
+        .map(|&(function, eax, ebx, ecx, edx)| CpuidEntry {
+            function,
+            index: 0,
+            flags: 0,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            padding: [0; 3],
+        })
+        .collect()
 }
 
 /// The MSRs user space saves and restores (`KVM_GET_MSR_INDEX_LIST`).
@@ -379,12 +403,26 @@ pub struct VmFd {
     vcpu_fds: Mutex<Vec<Weak<VcpuFd>>>,
     /// `KVM_SET_GSI_ROUTING`: where each GSI goes.
     routes: Mutex<BTreeMap<u32, Vec<Route>>>,
-    /// `KVM_IRQFD`s: eventfd, GSI, and the hook on the eventfd.
-    irqfds: Mutex<Vec<(Arc<crate::fs::eventfd::EventFd>, u32, u64)>>,
+    /// `KVM_IRQFD`s: eventfd, GSI, the hook on the eventfd, and the
+    /// resample eventfd (`KVM_IRQFD_FLAG_RESAMPLE`).
+    irqfds: Mutex<Vec<Irqfd>>,
+    /// The Hyper-V partition MSRs.
+    hv: Mutex<hv::Partition>,
+    /// `KVM_HYPERV_EVENTFD`: the eventfd of each connection id that
+    /// HvSignalEvent signals in the kernel.
+    hv_events: Mutex<BTreeMap<u32, Arc<crate::fs::eventfd::EventFd>>>,
     me: Weak<VmFd>,
 }
 
 impl_kobject!(VmFd);
+
+/// One `KVM_IRQFD`.
+struct Irqfd {
+    efd: Arc<crate::fs::eventfd::EventFd>,
+    gsi: u32,
+    hook: u64,
+    resample: Option<Arc<crate::fs::eventfd::EventFd>>,
+}
 
 impl Drop for VmFd {
     fn drop(&mut self) {
@@ -438,6 +476,8 @@ impl VmFd {
             vcpu_fds: Mutex::new(Vec::new()),
             routes: Mutex::new(BTreeMap::new()),
             irqfds: Mutex::new(Vec::new()),
+            hv: Mutex::new(hv::Partition::new(kernel_hal::cpu::tsc_hz())),
+            hv_events: Mutex::new(BTreeMap::new()),
             me: me.clone(),
         }))
     }
@@ -469,6 +509,8 @@ impl VmFd {
         let kick = Arc::new(AtomicBool::new(false));
         hw.set_kick(kick.clone());
         let tag = hw.tag();
+        let hv_insn = hw.hypercall_insn();
+        let tsc_off = hw.tsc_offset();
         let run = VmObject::new_paged(VCPU_MMAP_SIZE / PAGE_SIZE);
         ids.push(id as u32);
         let v = Arc::new_cyclic(|me| VcpuFd {
@@ -492,6 +534,11 @@ impl VmFd {
             kick,
             tag,
             timer: Mutex::new(None),
+            hv: Mutex::new(hv::VpHv::new(id as u32)),
+            hv_timer: Mutex::new(None),
+            tsc_off: AtomicU64::new(tsc_off),
+            hv_vp: AtomicU32::new(id as u32),
+            hv_insn,
             me: me.clone(),
         });
         let mut list = self.vcpu_fds.lock();
@@ -548,6 +595,7 @@ impl VmFd {
     fn set_gsi(&self, gsi: u32, source: u32, level: bool) -> usize {
         let routes: Vec<Route> = self.routes.lock().get(&gsi).cloned().unwrap_or_default();
         let mut msgs: Vec<(Option<usize>, Message)> = Vec::new();
+        let mut sints: Vec<(u32, u8)> = Vec::new();
         let mut pic_up = false;
         {
             let mut chips = self.chips.lock();
@@ -564,6 +612,11 @@ impl VmFd {
                             msgs.push((Some(p), m));
                         }
                     }
+                    (Route::HvSint(vp, sint), _) => {
+                        if level {
+                            sints.push((vp, sint));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -571,7 +624,73 @@ impl VmFd {
         if pic_up {
             self.kick_pic();
         }
-        self.send(msgs)
+        let mut n = 0;
+        for (vp, sint) in sints {
+            if let Some(v) = self.vcpu_by_vp(vp) {
+                n += v.hv_sint(sint) as usize;
+            }
+        }
+        n + self.send(msgs)
+    }
+
+    /// The vCPU whose Hyper-V VP index is `vp`.
+    fn vcpu_by_vp(&self, vp: u32) -> Option<Arc<VcpuFd>> {
+        self.vcpu_fds
+            .lock()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .find(|v| v.hv.lock().vp_index == vp)
+    }
+
+    /// SINT `sint` of VP `vp` was acknowledged: the irqfds on GSIs routed
+    /// to it resample (QEMU sends a waiting message then).
+    fn hv_acked(&self, vp: u32, sint: u8) {
+        let gsis: Vec<u32> = self
+            .routes
+            .lock()
+            .iter()
+            .filter(|(_, r)| r.contains(&Route::HvSint(vp, sint)))
+            .map(|(g, _)| *g)
+            .collect();
+        if gsis.is_empty() {
+            return;
+        }
+        let fds: Vec<Arc<crate::fs::eventfd::EventFd>> = self
+            .irqfds
+            .lock()
+            .iter()
+            .filter(|i| gsis.contains(&i.gsi))
+            .filter_map(|i| i.resample.clone())
+            .collect();
+        for f in fds {
+            f.signal(1);
+        }
+    }
+
+    /// `KVM_HYPERV_EVENTFD`: connection `conn`'s HvSignalEvent signals
+    /// `efd` (or no longer, with `KVM_HYPERV_EVENTFD_DEASSIGN`).
+    pub fn hyperv_eventfd(
+        &self,
+        conn: u32,
+        flags: u32,
+        efd: Option<Arc<crate::fs::eventfd::EventFd>>,
+    ) -> LxResult<usize> {
+        if conn as u64 & !hv::CONN_ID_MASK != 0 || flags & !1 != 0 {
+            return Err(LxError::EINVAL);
+        }
+        let mut map = self.hv_events.lock();
+        if flags & 1 != 0 {
+            return match map.remove(&conn) {
+                Some(_) => Ok(0),
+                None => Err(LxError::ENOENT),
+            };
+        }
+        let efd = efd.ok_or(LxError::EBADF)?;
+        if map.contains_key(&conn) {
+            return Err(LxError::EEXIST);
+        }
+        map.insert(conn, efd);
+        Ok(0)
     }
 
     /// Deliver what the chips or MSIs sent; an IOAPIC interrupt no local
@@ -721,31 +840,46 @@ impl VmFd {
     }
 
     /// `KVM_IRQFD`, with the eventfd its `fd` names already looked up.
+    ///
+    /// With `KVM_IRQFD_FLAG_RESAMPLE`, `resample` is signalled when the
+    /// guest acknowledges the interrupt: a Hyper-V SINT's EOM or EOI; any
+    /// other route at once (it is an edge here).
     pub fn irqfd(
         &self,
         gsi: u32,
         flags: u32,
         efd: Option<Arc<crate::fs::eventfd::EventFd>>,
+        resample: Option<Arc<crate::fs::eventfd::EventFd>>,
     ) -> LxResult<usize> {
         const DEASSIGN: u32 = 1;
-        if flags & !DEASSIGN != 0 || !self.lapic_in_kernel() || gsi as usize >= MAX_ROUTES {
+        const RESAMPLE: u32 = 2;
+        if flags & !(DEASSIGN | RESAMPLE) != 0
+            || !self.lapic_in_kernel()
+            || gsi as usize >= MAX_ROUTES
+        {
             return Err(LxError::EINVAL);
         }
         let efd = efd.ok_or(LxError::EBADF)?;
         let mut list = self.irqfds.lock();
         if flags & DEASSIGN != 0 {
-            list.retain(|(e, g, hook)| {
-                let gone = Arc::ptr_eq(e, &efd) && *g == gsi;
+            list.retain(|i| {
+                let gone = Arc::ptr_eq(&i.efd, &efd) && i.gsi == gsi;
                 if gone {
-                    e.remove_hook(*hook);
+                    i.efd.remove_hook(i.hook);
                 }
                 !gone
             });
             return Ok(0);
         }
-        if list.iter().any(|(e, _, _)| Arc::ptr_eq(e, &efd)) {
+        let resample = if flags & RESAMPLE != 0 {
+            Some(resample.ok_or(LxError::EBADF)?)
+        } else {
+            None
+        };
+        if list.iter().any(|i| Arc::ptr_eq(&i.efd, &efd)) {
             return Err(LxError::EBUSY);
         }
+        let weak_resample = resample.as_ref().map(Arc::downgrade);
         let vm = self.me.clone();
         let weak_efd = Arc::downgrade(&efd);
         let hook: crate::fs::eventfd::Hook = Arc::new(move || {
@@ -753,12 +887,27 @@ impl VmFd {
                 if e.take() != 0 {
                     vm.set_gsi(gsi, SRC_IRQFD, true);
                     vm.set_gsi(gsi, SRC_IRQFD, false);
+                    let sint = vm
+                        .routes
+                        .lock()
+                        .get(&gsi)
+                        .map_or(false, |r| r.iter().any(|r| matches!(r, Route::HvSint(..))));
+                    if !sint {
+                        if let Some(r) = weak_resample.as_ref().and_then(|w| w.upgrade()) {
+                            r.signal(1);
+                        }
+                    }
                 }
             }
         });
         // Pushed before the hook can run for a count already there.
         let id = efd.add_hook(hook);
-        list.push((efd, gsi, id));
+        list.push(Irqfd {
+            efd,
+            gsi,
+            hook: id,
+            resample,
+        });
         Ok(0)
     }
 
@@ -1046,6 +1195,18 @@ pub struct VcpuFd {
     tag: u64,
     /// The host timer of the APIC timer.
     timer: Mutex<Option<kernel_hal::deadline::TimerId>>,
+    /// Hyper-V: VP index, SynIC and synthetic timers.
+    hv: Mutex<hv::VpHv>,
+    /// The host timer of the synthetic timers, and the reference time it
+    /// is set for.
+    hv_timer: Mutex<Option<(kernel_hal::deadline::TimerId, u64)>>,
+    /// The guest's TSC offset as of the last entry (for the reference
+    /// counter outside the vCPU's own thread).
+    tsc_off: AtomicU64,
+    /// `hv.vp_index`, readable while `hv` is locked.
+    hv_vp: AtomicU32,
+    /// The vendor's hypercall instruction.
+    hv_insn: [u8; 3],
     me: Weak<VcpuFd>,
 }
 
@@ -1056,6 +1217,58 @@ impl Drop for VcpuFd {
         if let Some(id) = self.timer.get_mut().take() {
             kernel_hal::timer::timer_cancel(id);
         }
+        if let Some((id, _)) = self.hv_timer.get_mut().take() {
+            kernel_hal::timer::timer_cancel(id);
+        }
+    }
+}
+
+/// The Hyper-V code's view of one vCPU ([`hv::Env`]).
+struct HvEnv<'a> {
+    vcpu: &'a VcpuFd,
+    scale: u64,
+    insn: [u8; 3],
+    /// Kick the vCPU when its APIC takes an interrupt (not from its own
+    /// thread before an entry).
+    kick: bool,
+}
+
+impl hv::Env for HvEnv<'_> {
+    fn now(&self) -> u64 {
+        let tsc = unsafe { core::arch::x86_64::_rdtsc() }
+            .wrapping_add(self.vcpu.tsc_off.load(Ordering::Relaxed));
+        ((tsc as u128 * self.scale as u128) >> 64) as u64
+    }
+
+    fn read(&mut self, gpa: u64, buf: &mut [u8]) -> bool {
+        self.vcpu
+            .vm
+            .guest
+            .vmar()
+            .read_memory(gpa as usize, buf)
+            .is_ok()
+    }
+
+    fn write(&mut self, gpa: u64, buf: &[u8]) -> bool {
+        use crate::fs::x86_emul::Bus;
+        insn::GuestBus(&self.vcpu.vm.guest).ram_write(gpa, buf)
+    }
+
+    fn irq(&mut self, vector: u8) -> bool {
+        let ok = self.vcpu.apic.lock().set_irq(vector, false);
+        if ok && self.kick {
+            self.vcpu.kick_me();
+        }
+        ok
+    }
+
+    fn acked(&mut self, sint: u8) {
+        let vp = self.vcpu.hv_vp.load(Ordering::Relaxed);
+        self.vcpu.vm.hv_acked(vp, sint);
+    }
+
+    fn hypercall_insn(&self) -> [u8; 3] {
+        self.insn
     }
 }
 
@@ -1081,6 +1294,9 @@ mod run {
     pub const EXIT_INTR: u32 = 10;
     pub const EXIT_INTERNAL_ERROR: u32 = 17;
     pub const EXIT_IOAPIC_EOI: u32 = 26;
+    pub const EXIT_HYPERV: u32 = 27;
+    pub const HYPERV_SYNIC: u32 = 1;
+    pub const HYPERV_HCALL: u32 = 2;
 
     /// `KVM_INTERNAL_ERROR_EMULATION`.
     pub const INTERNAL_EMULATION: u32 = 1;
@@ -1360,6 +1576,11 @@ impl VcpuFd {
                 st.hw.complete_in(u32::from_le_bytes(b));
             }
             Pending::Emul { .. } => {}
+            Pending::HvHcall { long } => {
+                let mut b = [0u8; 8];
+                self.run.read(run::U + 16, &mut b)?;
+                Self::hv_result(st, long, u64::from_le_bytes(b));
+            }
             Pending::StringIn { lin, bytes } => {
                 let mut data = alloc::vec![0u8; bytes];
                 self.run.read(PIO_OFFSET, &mut data)?;
@@ -1401,6 +1622,7 @@ impl VcpuFd {
     /// Split irqchip, before an entry: act on INIT and SIPI, leave HLT when
     /// there is something to take, and put the next interrupt in.
     fn prepare(&self, st: &mut VcpuState) -> Prep {
+        self.hv_prepare(st);
         let mut a = self.apic.lock();
         if let Some(b) = st.hw.get_msr(MSR_APIC_BASE) {
             if a.base != b {
@@ -1523,6 +1745,195 @@ impl VcpuFd {
         }
     }
 
+    /// The Hyper-V code's access to this vCPU.
+    fn hv_env(&self, scale: u64, kick: bool) -> HvEnv<'_> {
+        HvEnv {
+            vcpu: self,
+            scale,
+            insn: self.hv_insn,
+            kick,
+        }
+    }
+
+    /// A GSI routed to SINT `sint` of this vCPU went up.
+    fn hv_sint(&self, sint: u8) -> bool {
+        let scale = self.vm.hv.lock().scale;
+        let mut env = self.hv_env(scale, true);
+        self.hv.lock().set_irq(sint, &mut env)
+    }
+
+    /// The local APIC ended `vector`: the SINTs on it are acknowledged.
+    fn hv_eoi(&self, vector: u8) {
+        let scale = self.vm.hv.lock().scale;
+        let mut env = self.hv_env(scale, false);
+        let mut h = self.hv.lock();
+        if h.active {
+            h.eoi(vector, &mut env);
+        }
+    }
+
+    /// Before an entry: hypercalls on or off, the APIC's auto-EOI vectors,
+    /// and the synthetic timers that are due.
+    fn hv_prepare(&self, st: &mut VcpuState) {
+        self.tsc_off.store(st.hw.tsc_offset(), Ordering::Relaxed);
+        let part = *self.vm.hv.lock();
+        st.hw.set_hv_hypercalls(part.hypercalls());
+        let mut h = self.hv.lock();
+        if !h.active {
+            return;
+        }
+        self.apic.lock().auto_eoi = h.vectors().1;
+        if !h.timers_on() && self.hv_timer.lock().is_none() {
+            return;
+        }
+        let mut env = self.hv_env(part.scale, false);
+        let next = h.process(&mut env);
+        drop(h);
+        let now = hv::Env::now(&env);
+        self.hv_arm(next, now);
+    }
+
+    /// Set the host timer for the synthetic timer due at reference time
+    /// `next` (`now` is the reference time now).
+    fn hv_arm(&self, next: Option<u64>, now: u64) {
+        let mut t = self.hv_timer.lock();
+        if t.map(|(_, d)| d) == next {
+            return;
+        }
+        if let Some((id, _)) = t.take() {
+            kernel_hal::timer::timer_cancel(id);
+        }
+        let Some(d) = next else {
+            return;
+        };
+        let at = now_ns() + d.saturating_sub(now).saturating_mul(100);
+        let me = self.me.clone();
+        let id = kernel_hal::timer::timer_set_cancellable(
+            core::time::Duration::from_nanos(at),
+            alloc::boxed::Box::new(move |_| {
+                if let Some(v) = me.upgrade() {
+                    v.kick_me();
+                    release_outside_irq(v);
+                }
+            }),
+        );
+        *t = id.map(|id| (id, d));
+    }
+
+    /// The guest's RDMSR / WRMSR of a Hyper-V MSR.
+    fn hv_msr(&self, st: &mut VcpuState, msr: u32, write: Option<u64>) -> LxResult<Step> {
+        self.tsc_off.store(st.hw.tsc_offset(), Ordering::Relaxed);
+        let mut part = self.vm.hv.lock();
+        let mut env = self.hv_env(part.scale, false);
+        let mut h = self.hv.lock();
+        let Some(v) = write else {
+            match h.get_msr(&part, msr, false, &env) {
+                Some(v) => st.hw.finish_msr_read(v),
+                None => st.hw.fail_msr(),
+            }
+            return Ok(Step::Again);
+        };
+        match h.set_msr(&mut part, msr, v, false, &mut env) {
+            None => st.hw.fail_msr(),
+            Some(w) => {
+                st.hw.finish_msr_write();
+                if let hv::Wrote::SynicExit(m) = w {
+                    self.put32(run::EXIT_REASON, run::EXIT_HYPERV)?;
+                    self.put32(run::U, run::HYPERV_SYNIC)?;
+                    self.put32(run::U + 4, 0)?;
+                    self.put32(run::U + 8, m)?;
+                    self.put32(run::U + 12, 0)?;
+                    self.put64(run::U + 16, h.control)?;
+                    self.put64(run::U + 24, h.evt_page)?;
+                    self.put64(run::U + 32, h.msg_page)?;
+                    return Ok(Step::Exit);
+                }
+            }
+        }
+        Ok(Step::Again)
+    }
+
+    /// A Hyper-V hypercall (RIP already past it): done here, or a
+    /// `KVM_EXIT_HYPERV_HCALL` for user space.
+    fn hv_hypercall(&self, st: &mut VcpuState, guest: &Guest) -> LxResult<Step> {
+        let s = st.hw.get_sregs();
+        let mut r = st.hw.get_regs();
+        // Only from ring 0 in protected mode; else a #UD at the instruction.
+        if s.cr0 & 1 == 0 || s.ss.dpl != 0 {
+            r.rip = r.rip.wrapping_sub(3);
+            st.hw.set_regs(&r);
+            st.hw.queue_exception(6, None);
+            return Ok(Step::Again);
+        }
+        let long = emulate::long_code(&s);
+        let lo = |x: u64| x & 0xffff_ffff;
+        let mut h = if long {
+            hv::Hcall {
+                param: r.rcx,
+                ingpa: r.rdx,
+                outgpa: r.r8,
+            }
+        } else {
+            hv::Hcall {
+                param: lo(r.rdx) << 32 | lo(r.rax),
+                ingpa: lo(r.rbx) << 32 | lo(r.rcx),
+                outgpa: lo(r.rdi) << 32 | lo(r.rsi),
+            }
+        };
+        let synic = self.hv.lock().active;
+        let mut read = |gpa: u64| {
+            let mut b = [0u8; 8];
+            guest
+                .vmar()
+                .read_memory(gpa as usize, &mut b)
+                .ok()
+                .map(|_| u64::from_le_bytes(b))
+        };
+        let res = match hv::hypercall(&mut h, synic, &mut read) {
+            hv::HcallDo::Result(v) => v,
+            hv::HcallDo::SignalEvent(conn) => {
+                let e = self.vm.hv_events.lock().get(&conn).cloned();
+                match (e, hv::post(synic)) {
+                    (Some(e), _) => {
+                        e.signal(1);
+                        hv::status::SUCCESS
+                    }
+                    (None, hv::HcallDo::Result(v)) => v,
+                    (None, _) => return self.hv_user_call(st, &h, long),
+                }
+            }
+            hv::HcallDo::User => return self.hv_user_call(st, &h, long),
+        };
+        Self::hv_result(st, long, res);
+        Ok(Step::Again)
+    }
+
+    /// A hypercall's result in RAX (EDX:EAX outside long mode).
+    fn hv_result(st: &mut VcpuState, long: bool, v: u64) {
+        let mut r = st.hw.get_regs();
+        if long {
+            r.rax = v;
+        } else {
+            r.rdx = v >> 32;
+            r.rax = v & 0xffff_ffff;
+        }
+        st.hw.set_regs(&r);
+    }
+
+    /// `KVM_EXIT_HYPERV_HCALL`: user space does it; its result comes back
+    /// at the next `KVM_RUN` ([`Pending::HvHcall`]).
+    fn hv_user_call(&self, st: &mut VcpuState, h: &hv::Hcall, long: bool) -> LxResult<Step> {
+        self.put32(run::EXIT_REASON, run::EXIT_HYPERV)?;
+        self.put32(run::U, run::HYPERV_HCALL)?;
+        self.put32(run::U + 4, 0)?;
+        self.put64(run::U + 8, h.param)?;
+        self.put64(run::U + 16, 0)?;
+        self.put64(run::U + 24, h.ingpa)?;
+        self.put64(run::U + 32, h.outgpa)?;
+        st.pending = Pending::HvHcall { long };
+        Ok(Step::Exit)
+    }
+
     /// The guest's RDMSR / WRMSR of an x2APIC register.
     fn x2apic_msr(&self, st: &mut VcpuState, msr: u32, write: Option<u64>) -> LxResult<Step> {
         let now = now_ns();
@@ -1546,6 +1957,9 @@ impl VcpuFd {
             return Ok(Step::Again);
         };
         st.hw.finish_msr_write();
+        if let Effect::Eoi { vector, .. } = effect {
+            self.hv_eoi(vector);
+        }
         Ok(match effect {
             Effect::Ipi(m) => {
                 self.vm.deliver(m, Some(self.id));
@@ -1578,7 +1992,12 @@ impl VcpuFd {
         let mut rounds = 0u32;
         loop {
             let cpu = insn::cpu_from(&st.hw);
-            let out = emulate(&cpu, &mut insn::GuestBus(guest), &st.emul_log, skip as usize);
+            let out = emulate(
+                &cpu,
+                &mut insn::GuestBus(guest),
+                &st.emul_log,
+                skip as usize,
+            );
             match out {
                 Outcome::Done(c, eff) => {
                     insn::apply(&mut st.hw, &cpu, &c, &eff);
@@ -1710,6 +2129,9 @@ impl VcpuFd {
                 }
                 e
             };
+            if let Effect::Eoi { vector, .. } = effect {
+                self.hv_eoi(vector);
+            }
             return Ok(Some(match effect {
                 Effect::Ipi(m) => {
                     self.vm.deliver(m, Some(self.id));
@@ -1893,6 +2315,8 @@ impl VcpuFd {
                 Step::Again
             }
             Exit::Cr4Write => return self.cr4_write(st, guest),
+            Exit::HvMsr { msr, write } => return self.hv_msr(st, msr, write),
+            Exit::HvHypercall => return self.hv_hypercall(st, guest),
             Exit::Ud => {
                 let r = st.hw.get_regs();
                 let s = st.hw.get_sregs();
@@ -2285,6 +2709,22 @@ impl VcpuFd {
                     })
                 }
             }
+            ioc::ENABLE_CAP => {
+                // `struct kvm_enable_cap { u32 cap; u32 flags; ... }`:
+                // the SynIC (SYNIC2: its pages are not zeroed when the guest
+                // turns them on).
+                let a: [u32; 2] = UserInPtr::<[u32; 2]>::from(arg).read()?;
+                match a[0] {
+                    123 | 148 if a[1] == 0 => {
+                        let mut h = self.hv.lock();
+                        h.active = true;
+                        h.synic2 = a[0] == 148;
+                        Ok(0)
+                    }
+                    _ => Err(LxError::EINVAL),
+                }
+            }
+            ioc::GET_SUPPORTED_HV_CPUID => write_cpuid2(arg, &hv_cpuid()),
             ioc::GET_MSRS => self.msrs(arg, false),
             ioc::SET_MSRS => self.msrs(arg, true),
             ioc::SET_SIGNAL_MASK => {
@@ -2359,7 +2799,23 @@ impl VcpuFd {
             let mut done = 0;
             for e in entries.iter_mut() {
                 let index = e[0] as u32;
-                if set {
+                if hv::hv_msr(index) {
+                    self.tsc_off.store(st.hw.tsc_offset(), Ordering::Relaxed);
+                    let mut part = self.vm.hv.lock();
+                    let mut env = self.hv_env(part.scale, false);
+                    let mut h = self.hv.lock();
+                    if set {
+                        if h.set_msr(&mut part, index, e[1], true, &mut env).is_none() {
+                            break;
+                        }
+                        self.hv_vp.store(h.vp_index, Ordering::Relaxed);
+                    } else {
+                        match h.get_msr(&part, index, true, &env) {
+                            Some(v) => e[1] = v,
+                            None => break,
+                        }
+                    }
+                } else if set {
                     if index == 0x10 {
                         let host = unsafe { core::arch::x86_64::_rdtsc() };
                         let hz = kernel_hal::cpu::tsc_hz().max(1);

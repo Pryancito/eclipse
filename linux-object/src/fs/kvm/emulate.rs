@@ -29,6 +29,11 @@ pub(super) enum Pending {
         skip: u8,
         read: Option<crate::fs::x86_emul::MmioRec>,
     },
+    /// A Hyper-V hypercall user space does: its result is in
+    /// `kvm_run.hyperv.u.hcall.result`.
+    HvHcall {
+        long: bool,
+    },
 }
 
 const CR0_PG: u64 = 1 << 31;

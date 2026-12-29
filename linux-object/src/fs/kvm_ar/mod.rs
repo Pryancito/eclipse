@@ -58,6 +58,7 @@ pub mod ioc {
     pub const IRQ_LINE: u32 = 0x4008_ae61;
     pub const IRQFD: u32 = 0x4020_ae76;
     pub const IOEVENTFD: u32 = 0x4040_ae79;
+    pub const HYPERV_EVENTFD: u32 = 0x4018_aebd;
     pub const RUN: u32 = 0xae80;
     pub const INTERRUPT: u32 = 0x4004_ae86;
     pub const SET_SIGNAL_MASK: u32 = 0x4004_ae8b;
@@ -285,6 +286,16 @@ impl VmFd {
             .collect()
     }
 
+    /// `KVM_HYPERV_EVENTFD`: Hyper-V is x86's.
+    pub fn hyperv_eventfd(
+        &self,
+        _conn: u32,
+        _flags: u32,
+        _efd: Option<Arc<crate::fs::eventfd::EventFd>>,
+    ) -> LxResult<usize> {
+        Err(LxError::ENOTTY)
+    }
+
     /// `KVM_IRQFD`: a write to the eventfd is an edge on GSI `gsi` of the
     /// in-kernel interrupt controller (aarch64: SPI `gsi + 32`, Linux's
     /// default routing). No resampling (`KVM_CAP_IRQFD_RESAMPLE` is 0).
@@ -293,6 +304,7 @@ impl VmFd {
         gsi: u32,
         flags: u32,
         efd: Option<Arc<crate::fs::eventfd::EventFd>>,
+        _resample: Option<Arc<crate::fs::eventfd::EventFd>>,
     ) -> LxResult<usize> {
         const DEASSIGN: u32 = 1;
         if flags & !DEASSIGN != 0 || !arch::irqfd_ok(self, gsi) {

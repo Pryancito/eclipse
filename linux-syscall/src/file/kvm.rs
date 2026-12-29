@@ -11,6 +11,14 @@ use linux_object::signal::Sigset;
 use linux_object::thread::ThreadExt;
 
 impl Syscall<'_> {
+    /// The eventfd `fd` names, if it is one.
+    fn eventfd(&self, fd: i32) -> Option<alloc::sync::Arc<EventFd>> {
+        self.linux_process()
+            .get_file_like(FileDesc::from(fd))
+            .ok()
+            .and_then(|f| f.downcast_arc::<EventFd>().ok())
+    }
+
     /// `Some` when `file_like` is `/dev/kvm`, a VM or a vCPU, with the
     /// ioctl's result; `None` sends the ioctl down the ordinary path.
     pub(super) async fn sys_kvm_ioctl(
@@ -58,12 +66,24 @@ impl Syscall<'_> {
                         Ok(a) => a,
                         Err(e) => return Some(Err(e.into())),
                     };
-                    let efd = self
-                        .linux_process()
-                        .get_file_like(FileDesc::from(a[0] as i32))
-                        .ok()
-                        .and_then(|f| f.downcast_arc::<EventFd>().ok());
-                    vm.irqfd(a[1], a[2], efd)
+                    let efd = self.eventfd(a[0] as i32);
+                    // KVM_IRQFD_FLAG_RESAMPLE.
+                    let resample = if a[2] & 2 != 0 {
+                        self.eventfd(a[3] as i32)
+                    } else {
+                        None
+                    };
+                    vm.irqfd(a[1], a[2], efd, resample)
+                }
+                ioc::HYPERV_EVENTFD => {
+                    // `struct kvm_hyperv_eventfd { u32 conn_id; s32 fd; u32
+                    // flags; u32 padding[3]; }`
+                    let a: [u32; 3] = match UserInPtr::<[u32; 3]>::from(arg).read() {
+                        Ok(a) => a,
+                        Err(e) => return Some(Err(e.into())),
+                    };
+                    let efd = self.eventfd(a[1] as i32);
+                    vm.hyperv_eventfd(a[0], a[2], efd)
                 }
                 ioc::IOEVENTFD => {
                     let a: IoEventFdArgs = match UserInPtr::<IoEventFdArgs>::from(arg).read() {

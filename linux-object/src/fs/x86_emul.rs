@@ -335,7 +335,10 @@ pub fn emulate(cpu: &Cpu, bus: &mut dyn Bus, log: &[MmioRec], skip: usize) -> Ou
         implicit_sup: false,
     };
     let tf = cpu.rflags & FL_TF != 0;
-    let r = e.fetch_code(skip).and_then(|()| e.code_breakpoint()).and_then(|()| e.step());
+    let r = e
+        .fetch_code(skip)
+        .and_then(|()| e.code_breakpoint())
+        .and_then(|()| e.step());
     match r {
         Ok(()) => {
             if e.li != e.log.len() {
@@ -579,7 +582,10 @@ impl E<'_> {
                         self.pos -= 1;
                         continue;
                     }
-                    if matches!(n, 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65) {
+                    if matches!(
+                        n,
+                        0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65
+                    ) {
                         // A legacy prefix after REX: the REX is ignored.
                         self.rex = 0;
                         self.pos -= 1;
@@ -745,7 +751,12 @@ impl E<'_> {
     fn translate(&mut self, lin: u64, acc: Acc) -> R<u64> {
         let user = self.c.cpl() == 3 && !self.implicit_sup;
         if self.c.cr0 & CR0_PG == 0 {
-            return Ok(lin & if self.c.long_mode() { u64::MAX } else { 0xffff_ffff });
+            return Ok(lin
+                & if self.c.long_mode() {
+                    u64::MAX
+                } else {
+                    0xffff_ffff
+                });
         }
         let write = acc == Acc::Write;
         let fetch = acc == Acc::Fetch;
@@ -918,12 +929,7 @@ impl E<'_> {
             }
         }
         // Protection keys (data accesses to user pages, 4/5-level paging).
-        if !fetch
-            && all_user
-            && self.c.long_mode()
-            && self.c.cr4 & CR4_PKE != 0
-            && nw > 0
-        {
+        if !fetch && all_user && self.c.long_mode() && self.c.cr4 & CR4_PKE != 0 && nw > 0 {
             let leaf = walked[nw - 1].1;
             let key = ((leaf >> 59) & 0xf) as u32;
             let ad = (self.c.pkru >> (2 * key)) & 1 != 0;
@@ -1607,7 +1613,11 @@ impl E<'_> {
                     }
                     _ => {
                         self.no_lock()?;
-                        let b = if size == 1 { self.imm(1)? } else { self.imm_z(size)? };
+                        let b = if size == 1 {
+                            self.imm(1)?
+                        } else {
+                            self.imm_z(size)?
+                        };
                         let a = self.reg(0, size);
                         let r = self.alu(kind, a, b, size);
                         if kind != 7 {
@@ -1866,7 +1876,11 @@ impl E<'_> {
             0xa4..=0xa7 | 0xaa..=0xaf => self.string(op)?,
             0xa8 | 0xa9 => {
                 let size = if op & 1 == 0 { 1 } else { osz };
-                let b = if size == 1 { self.imm(1)? } else { self.imm_z(size)? };
+                let b = if size == 1 {
+                    self.imm(1)?
+                } else {
+                    self.imm_z(size)?
+                };
                 let a = self.reg(0, size);
                 self.alu(4, a, b, size);
             }
@@ -1875,7 +1889,11 @@ impl E<'_> {
                 self.set_reg((op & 7) | self.rex_b(), 1, v);
             }
             0xb8..=0xbf => {
-                let v = if osz == 8 { self.imm(8)? } else { self.imm(osz)? };
+                let v = if osz == 8 {
+                    self.imm(8)?
+                } else {
+                    self.imm(osz)?
+                };
                 self.set_reg((op & 7) | self.rex_b(), osz, v);
             }
             0xc0 | 0xc1 | 0xd0..=0xd3 => {
@@ -1909,7 +1927,11 @@ impl E<'_> {
                 if reg & 7 != 0 {
                     return Err(Stop::Unhandled);
                 }
-                let v = if size == 1 { self.imm(1)? } else { self.imm_z(size)? };
+                let v = if size == 1 {
+                    self.imm(1)?
+                } else {
+                    self.imm_z(size)?
+                };
                 self.put(rm, size, v)?;
             }
             0xc8 => {
@@ -2116,7 +2138,9 @@ impl E<'_> {
         }
         let cpl = self.c.cpl();
         let conforming = seg.ty & 4 != 0;
-        if (conforming && seg.dpl > cpl) || (!conforming && (seg.dpl != cpl || (sel & 3) as u8 > cpl)) {
+        if (conforming && seg.dpl > cpl)
+            || (!conforming && (seg.dpl != cpl || (sel & 3) as u8 > cpl))
+        {
             return Err(Stop::Exc(GP, err, None));
         }
         if !seg.p {
@@ -2157,7 +2181,11 @@ impl E<'_> {
         match sub {
             0 | 1 => {
                 self.no_lock()?;
-                let b = if size == 1 { self.imm(1)? } else { self.imm_z(size)? };
+                let b = if size == 1 {
+                    self.imm(1)?
+                } else {
+                    self.imm_z(size)?
+                };
                 let a = self.get(rm, size)?;
                 self.alu(4, a, b, size);
             }
@@ -2184,7 +2212,11 @@ impl E<'_> {
                 } else {
                     let p = (sext(a, size) as i64 as i128) * (sext(src, size) as i64 as i128);
                     let lo = p as u64 & m;
-                    (lo, (p >> bits) as u64 & m, sext(lo, size) as i64 as i128 != p)
+                    (
+                        lo,
+                        (p >> bits) as u64 & m,
+                        sext(lo, size) as i64 as i128 != p,
+                    )
                 };
                 if size == 1 {
                     self.set_reg(0, 2, lo | (hi << 8));
@@ -2984,10 +3016,7 @@ impl E<'_> {
             }
         } else if left {
             let x = ((d as u128) << bits) | s as u128;
-            (
-                (x >> (bits - cnt)) as u64 & m,
-                (d >> (bits - cnt)) & 1 != 0,
-            )
+            ((x >> (bits - cnt)) as u64 & m, (d >> (bits - cnt)) & 1 != 0)
         } else {
             let x = ((s as u128) << bits) | d as u128;
             ((x >> cnt) as u64 & m, (d >> (cnt - 1)) & 1 != 0)
@@ -3223,7 +3252,10 @@ mod tests {
         }
         assert_eq!(c.gpr[1], 0);
         assert_eq!(c.rip, 0x1002);
-        assert_eq!(mmio64(&m, 0) & 0xffff_ffff, u32::from_le_bytes(*b"abcd") as u64);
+        assert_eq!(
+            mmio64(&m, 0) & 0xffff_ffff,
+            u32::from_le_bytes(*b"abcd") as u64
+        );
     }
 
     #[test]
@@ -3349,7 +3381,10 @@ mod tests {
         // shld [rbx], edx, cl
         m.put(0x1000, &[0x0f, 0xa5, 0x13]);
         done(run(&c, &mut m));
-        assert_eq!(mmio64(&m, 0) & 0xffff_ffff, (0x1234_5678 << 3 | 5) & 0xffff_ffff);
+        assert_eq!(
+            mmio64(&m, 0) & 0xffff_ffff,
+            (0x1234_5678 << 3 | 5) & 0xffff_ffff
+        );
         // cmovne eax, [rbx] with ZF=1: upper half cleared, no move
         c.gpr[0] = 0x1234_5678_1234_5678;
         c.rflags |= FL_ZF;

@@ -150,6 +150,9 @@ pub struct Lapic {
     /// The vCPU's own ID: what the APIC ID goes back to when the APIC is
     /// enabled again, or enters x2APIC mode (as KVM does).
     vcpu_id: u32,
+    /// Vectors taken without going in service (Hyper-V SynIC auto-EOI
+    /// SINTs): the guest writes no EOI for them.
+    pub auto_eoi: [u64; 4],
 }
 
 fn r(off: usize) -> usize {
@@ -174,6 +177,7 @@ impl Lapic {
             nmi: 0,
             init: false,
             sipi: false,
+            auto_eoi: [0; 4],
         };
         l.reset(id);
         l
@@ -292,7 +296,9 @@ impl Lapic {
     /// The guest is taking `vector`: from requested to in service.
     pub fn ack(&mut self, vector: u8) {
         self.set_bit(reg::IRR, vector, false);
-        self.set_bit(reg::ISR, vector, true);
+        if self.auto_eoi[vector as usize / 64] & (1 << (vector % 64)) == 0 {
+            self.set_bit(reg::ISR, vector, true);
+        }
         self.update_ppr();
     }
 

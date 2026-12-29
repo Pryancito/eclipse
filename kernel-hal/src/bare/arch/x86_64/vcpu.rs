@@ -214,6 +214,14 @@ pub enum Exit {
     /// caller looks for the prefix at RIP (still at the instruction) and
     /// emulates, or gives the guest its #UD ([`Vcpu::queue_exception`]).
     Ud,
+    /// RDMSR (`write` none) or WRMSR of a Hyper-V MSR (0x40000000 -
+    /// 0x400000ff): answered as [`Exit::X2apicMsr`] is. RIP is still at
+    /// the instruction.
+    HvMsr { msr: u32, write: Option<u64> },
+    /// VMCALL / VMMCALL while Hyper-V hypercalls are on
+    /// ([`Vcpu::set_hv_hypercalls`]): the caller does it and puts the
+    /// result in RAX (EDX:EAX outside long mode). RIP is past it.
+    HvHypercall,
     /// The hardware refused the entry, or the guest did something not
     /// handled yet: the vendor's exit code and one more word.
     Unhandled { code: u64, info: u64 },
@@ -339,6 +347,11 @@ pub fn pv_clock_msr(msr: u32) -> bool {
     matches!(msr, 0x11 | 0x12 | 0x4b56_4d00 | 0x4b56_4d01 | 0x4b56_4d02)
 }
 
+/// The Hyper-V MSR range: the caller's ([`Exit::HvMsr`]).
+pub fn hv_msr(msr: u32) -> bool {
+    (0x4000_0000..=0x4000_00ff).contains(&msr)
+}
+
 /// One guest CPU. Use it from one thread at a time.
 pub struct Vcpu {
     hw: Hw,
@@ -371,6 +384,8 @@ pub struct Vcpu {
     tsc_offset: u64,
     /// IA32_TSC_ADJUST.
     tsc_adjust: u64,
+    /// VMCALL / VMMCALL are Hyper-V hypercalls ([`Exit::HvHypercall`]).
+    hv_hypercalls: bool,
 }
 
 enum Hw {
@@ -417,6 +432,7 @@ impl Vcpu {
             pending_irq: None,
             want_window: false,
             kick: None,
+            hv_hypercalls: false,
             dr: GuestDr::RESET,
             tsc_offset: 0,
             tsc_adjust: 0,
@@ -619,7 +635,9 @@ impl Vcpu {
             // 17.17.3; KVM's `kvm_set_msr_common`).
             MSR_TSC => {
                 let off = value.wrapping_sub(unsafe { core::arch::x86_64::_rdtsc() });
-                self.tsc_adjust = self.tsc_adjust.wrapping_add(off.wrapping_sub(self.tsc_offset));
+                self.tsc_adjust = self
+                    .tsc_adjust
+                    .wrapping_add(off.wrapping_sub(self.tsc_offset));
                 self.set_tsc_offset(off);
                 true
             }
@@ -653,6 +671,21 @@ impl Vcpu {
     /// The WRMSR of an [`Exit::X2apicMsr`] was taken.
     pub fn finish_msr_write(&mut self) {
         self.skip(2);
+    }
+
+    /// VMCALL / VMMCALL go to the caller as [`Exit::HvHypercall`] (the
+    /// guest set a Hyper-V guest OS id) or are KVM's own.
+    pub fn set_hv_hypercalls(&mut self, on: bool) {
+        self.hv_hypercalls = on;
+    }
+
+    /// The hypercall instruction of this CPU's vendor: VMMCALL on AMD-V,
+    /// VMCALL on VT-x (what KVM writes in a Hyper-V hypercall page).
+    pub fn hypercall_insn(&self) -> [u8; 3] {
+        match &self.hw {
+            Hw::Svm(_) => [0x0f, 0x01, 0xd9],
+            Hw::Vmx(_) => [0x0f, 0x01, 0xc1],
+        }
     }
 
     /// The x2APIC access of an [`Exit::X2apicMsr`] is refused: a #GP.
@@ -785,6 +818,9 @@ impl Vcpu {
                     if crate::common::hwvirt::x2apic_msr(msr) {
                         return Exit::X2apicMsr { msr, write: None };
                     }
+                    if hv_msr(msr) {
+                        return Exit::HvMsr { msr, write: None };
+                    }
                     match self.get_msr(msr) {
                         Some(v) => {
                             self.set_reg(Reg::Rax, v & 0xffff_ffff);
@@ -799,6 +835,12 @@ impl Vcpu {
                     let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
                     if crate::common::hwvirt::x2apic_msr(msr) {
                         return Exit::X2apicMsr {
+                            msr,
+                            write: Some(v),
+                        };
+                    }
+                    if hv_msr(msr) {
+                        return Exit::HvMsr {
                             msr,
                             write: Some(v),
                         };
@@ -847,6 +889,10 @@ impl Vcpu {
                     }
                 }
                 Raw::Ud => self.inject(6, None),
+                Raw::Hypercall if self.hv_hypercalls => {
+                    self.skip(3);
+                    return Exit::HvHypercall;
+                }
                 Raw::Hypercall => {
                     // `kvm_emulate_hypercall`: the answer in RAX, past the
                     // three-byte instruction. It was a #UD, which a guest
@@ -1715,7 +1761,11 @@ mod svm {
             s.w32(INTERCEPT_MISC2, MISC2);
             // #MC goes to the host; #UD comes here for the force-emulation
             // prefix.
-            let ud = if super::super::virt::force_emulation_prefix() { 1 << 6 } else { 0 };
+            let ud = if super::super::virt::force_emulation_prefix() {
+                1 << 6
+            } else {
+                0
+            };
             s.w32(INTERCEPT_EXCEPTIONS, (1 << 18) | ud);
             s.w64(IOPM_BASE, s.iopm as u64);
             s.w64(MSRPM_BASE, s.msrpm as u64);
