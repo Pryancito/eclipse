@@ -63,7 +63,7 @@ use lunui::base::{ferro_class, ferro_impl_classes, instantiate, FerroObjectImpl,
 use lunui::controls::{
     Application, ApplicationImpl, Border, Control, NewApplication, StackPanel, TextBlock,
 };
-use lunui::plataforma::{Puntero, Tecla};
+use lunui::plataforma::Tecla;
 use lunui::sistema::{ConstructorDeLunUI, Opciones, VentanaMontada};
 use lunui::tema::de;
 
@@ -188,17 +188,6 @@ pub struct Terminal {
     /// que hace es apuntar aqui el bloque. Quien lo pliega es la vuelta del
     /// bucle, un paso despues.
     pulsados: Rc<RefCell<Vec<usize>>>,
-
-    /// Donde esta el raton DENTRO de la ventana, la ultima vez que se supo.
-    ///
-    /// **No es donde esta en la pantalla**: lo que el compositor manda son
-    /// coordenadas de la superficie, y la superficie no empieza donde empieza
-    /// la pantalla (con marco del servidor hay unas decenas de pixeles de
-    /// diferencia, y la ventana puede estar en cualquier sitio). Esa diferencia
-    /// no se puede preguntar, asi que un test que quiera pulsar en un sitio de
-    /// la ventana **la deduce**: mueve el raton a un punto de la pantalla que
-    /// sabe y mira aqui en que punto de la ventana cayo.
-    raton: Option<(f64, f64)>,
 }
 
 impl Terminal {
@@ -263,7 +252,6 @@ impl Terminal {
             directorio,
             ultimo_cajetin: Vec::new(),
             contenedores: Vec::new(),
-            raton: None,
             pulsados: Rc::new(RefCell::new(Vec::new())),
         })
     }
@@ -298,9 +286,7 @@ impl Terminal {
 
         // Y lo que se haya pulsado, **despues** de repartir: el manejador solo
         // apunta el bloque, porque mientras se reparte no se puede tocar el
-        // terminal. El raton se apunta aqui mismo, que es lo que deja a un test
-        // saber el desfase del marco del servidor.
-        self.apuntar_el_raton(&punteros);
+        // terminal.
         for bloque in self.pulsados.borrow_mut().drain(..) {
             self.vista.alternar(bloque);
         }
@@ -556,25 +542,6 @@ impl Terminal {
         let caja = self.contenedores.get(fila)?.get_transformed_bounds()?;
         let r = caja.bounds.transform_to_aabb(caja.transform);
         Some((r.x, r.y, r.width, r.height))
-    }
-
-    /// Donde cayo el raton dentro de la ventana la ultima vez. Ver el campo.
-    pub fn donde_esta_el_raton(&self) -> Option<(f64, f64)> {
-        self.raton
-    }
-
-    /// Apunta donde cayo el raton dentro de la ventana. Ver el campo `raton`.
-    fn apuntar_el_raton(&mut self, punteros: &[Puntero]) {
-        for evento in punteros {
-            match evento {
-                Puntero::Entra { x, y }
-                | Puntero::Mueve { x, y }
-                | Puntero::Pulsa { x, y, .. }
-                | Puntero::Suelta { x, y, .. }
-                | Puntero::Rueda { x, y, .. } => self.raton = Some((*x, *y)),
-                Puntero::Sale => self.raton = None,
-            }
-        }
     }
 
     /// Lo que el cajetin enseña, en texto llano: la lupa de los tests.
