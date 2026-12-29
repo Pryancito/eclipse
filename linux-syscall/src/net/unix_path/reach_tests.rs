@@ -217,3 +217,42 @@ fn a_socket_is_reached_through_another_path_to_its_node() {
         })
     });
 }
+
+/// A socket's own inode takes `fchmod(2)` (it was `EBADF`, as for an fd
+/// that is no file), and `bind` gives the node it makes that mode less the
+/// umask, as `unix_bind_bsd` takes `SOCK_INODE(sock)->i_mode` (gVisor
+/// `SocketTest.UnixSocketStat`). An untouched socket still gives `0777`
+/// less the umask.
+#[test]
+fn bind_gives_the_node_the_sockets_own_mode_less_the_umask() {
+    let proc = a_process(43_491);
+    on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let mut s = own(sys);
+            let fd = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(s.sys_fchmod(FileDesc::from(fd), 0o765), Ok(0));
+            let p = s.linux_process();
+            let md = p
+                .get_file_like(FileDesc::from(fd))
+                .unwrap()
+                .metadata()
+                .unwrap();
+            assert_eq!(md.mode, 0o765);
+            s.sys_umask(0o123).unwrap();
+            assert_eq!(bind(&mut s, fd, "/mode.sock").await, Ok(0));
+            let node = |s: &Syscall<'_>, path: &str| {
+                s.linux_process()
+                    .lookup_inode_at(FileDesc::CWD, path, true)
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+            };
+            let md = node(&s, "/mode.sock");
+            assert_eq!(md.type_, rcore_fs::vfs::FileType::Socket);
+            assert_eq!(md.mode, 0o765 & !0o123);
+            let plain = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(bind(&mut s, plain, "/plain.sock").await, Ok(0));
+            assert_eq!(node(&s, "/plain.sock").mode, 0o777 & !0o123);
+        })
+    });
+}

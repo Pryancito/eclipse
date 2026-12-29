@@ -31,6 +31,9 @@ mod socket_create_tests;
 /// `recvfrom` takes a whole message as big as `recvmsg` does.
 #[cfg(test)]
 mod recvfrom_cap_tests;
+/// `sendmsg` on a stream sends past one 64 KiB kernel copy.
+#[cfg(test)]
+mod sendmsg_stream_chunk_tests;
 #[cfg(test)]
 mod sockopt_roundtrip_tests;
 /// `MSG_OOB` on a unix socket is refused (Linux CVE-2025-38236).
@@ -1548,8 +1551,45 @@ impl Syscall<'_> {
         // to EAGAIN) delivers them once. On a socket that is not unix,
         // SCM_RIGHTS fails the whole `sendmsg` with `EINVAL`.
         let mode = self.send_mode_for(&file_like, flags);
-        self.send_all(&file_like, &data, endpoint, mode, &mut passed_fds)
-            .await
+        let mut sent = self
+            .send_all(&file_like, &data, endpoint.clone(), mode, &mut passed_fds)
+            .await?;
+        // A stream message past one kernel copy goes on in further copies of
+        // at most `io_cap`, as `unix_stream_sendmsg` and `tcp_sendmsg` loop
+        // until the whole message is in (waiting for room on a blocking
+        // socket) or the socket takes no more. It used to stop at the first
+        // 64 KiB: a blocking `sendmsg` of 1 MiB returned 65536, which is no
+        // error but is not what a blocking stream send promises (gVisor
+        // `SocketTest.UnixSCMRightsOnlyPassedOnce`). The descriptors went
+        // with the first byte; what comes later carries none. A later copy
+        // that fails, or is cut short by a signal or a timeout, ends the call
+        // with what went in before it, and without `SIGPIPE`, which Linux
+        // sends only when nothing was sent.
+        let mut taken = data.len();
+        let mut chunk = data;
+        while sent == taken && sent < total {
+            let want = (total - sent).min(io_cap);
+            chunk.resize(want, 0);
+            match iovs.read_bytes_at(sent, &mut chunk) {
+                Ok(n) if n > 0 => chunk.truncate(n),
+                _ => break,
+            }
+            let later = SendMode {
+                sigpipe: false,
+                ..mode
+            };
+            match self
+                .send_all(&file_like, &chunk, endpoint.clone(), later, &mut Vec::new())
+                .await
+            {
+                Ok(n) => {
+                    sent += n;
+                    taken += chunk.len();
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(sent)
     }
 
     /// receive messages from a socket
@@ -1780,7 +1820,7 @@ impl Syscall<'_> {
                     let (node, made) = if path.starts_with('\0') {
                         (None, false)
                     } else {
-                        self.unix_bind_node(&key)?
+                        self.unix_bind_node(&key, unix.perm())?
                     };
                     // Checked, registered and recorded as one step, so two
                     // concurrent binds of one socket cannot both take a

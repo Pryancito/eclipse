@@ -118,6 +118,10 @@ type PendingFds = (
 #[derive(Debug)]
 struct UnixInner {
     flags: OpenFlags,
+    /// The permission bits of the socket's sockfs inode: `S_IRWXUGO` from
+    /// `sock_alloc`, changed by `fchmod(2)`, and the mode (less the umask)
+    /// `unix_bind` gives the node it makes in the filesystem.
+    perm: u16,
     /// The `type` argument this socket was created with. `sys_socket` routes
     /// EVERY AF_UNIX type here -- `(Domain::AF_UNIX, _, _)`. The bytes always
     /// travel through the peer's `buffer`; what the type changes is whether a
@@ -430,6 +434,7 @@ impl Default for UnixSocketState {
             base: KObjectBase::new(),
             inner: Arc::new(Mutex::new(UnixInner {
                 flags: OpenFlags::RDWR,
+                perm: 0o777,
                 sock_type: SocketType::SOCK_STREAM,
                 path: String::new(),
                 peer: None,
@@ -1112,6 +1117,16 @@ impl UnixSocketState {
     /// Set the local bound path (used to label the server side of a pair).
     pub fn set_path(&self, path: String) {
         self.inner.lock().path = path;
+    }
+
+    /// The permission bits of the socket's own inode (see `UnixInner::perm`).
+    pub fn perm(&self) -> u16 {
+        self.inner.lock().perm
+    }
+
+    /// `fchmod(2)` on the socket: the new permission bits of its inode.
+    pub fn set_perm(&self, mode: u16) {
+        self.inner.lock().perm = mode & 0o7777;
     }
 
     /// The local bound path.
@@ -2329,10 +2344,9 @@ impl_kobject!(UnixSocketState);
 impl FileLike for UnixSocketState {
     /// A socket reports `S_IFSOCK` to `fstat(2)`, as on Linux.
     fn metadata(&self) -> LxResult<rcore_fs::vfs::Metadata> {
-        Ok(crate::fs::anon_metadata(
-            rcore_fs::vfs::FileType::Socket,
-            self.id() as usize,
-        ))
+        let mut md = crate::fs::anon_metadata(rcore_fs::vfs::FileType::Socket, self.id() as usize);
+        md.mode = self.perm();
+        Ok(md)
     }
 
     fn flags(&self) -> OpenFlags {

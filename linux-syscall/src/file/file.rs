@@ -2953,6 +2953,17 @@ impl Syscall<'_> {
     /// Change file mode by descriptor.
     pub fn sys_fchmod(&self, fd: FileDesc, mode: usize) -> SysResult {
         let proc = self.linux_process();
+        // A unix socket's inode is its sockfs one, which `fchmod` changes
+        // like any other (`notify_change`), and whose mode a later `bind`
+        // gives the node it makes (gVisor `SocketTest.UnixSocketStat`). It
+        // was `EBADF`, the answer for an fd that is not a file at all.
+        let file_like = proc.get_file_like(fd)?;
+        if let Some(unix) = file_like.downcast_ref::<linux_object::net::UnixSocketState>() {
+            let mut metadata = unix.metadata()?;
+            proc.chmod_metadata(&mut metadata, mode as u16)?;
+            unix.set_perm(metadata.mode);
+            return Ok(0);
+        }
         let inode = proc.get_open_file(fd)?.inode();
         let mut metadata = inode.metadata()?;
         proc.chmod_metadata(&mut metadata, mode as u16)?;

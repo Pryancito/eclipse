@@ -93,7 +93,11 @@ impl Syscall<'_> {
     /// that leniency from before it made nodes). The node used to be made
     /// with every error ignored, owner root and mode `0666`, so a bind into
     /// a directory the caller could not write still took the name.
-    pub(super) fn unix_bind_node(&self, key: &str) -> LxResult<(Option<(usize, usize)>, bool)> {
+    pub(super) fn unix_bind_node(
+        &self,
+        key: &str,
+        perm: u16,
+    ) -> LxResult<(Option<(usize, usize)>, bool)> {
         let proc = self.linux_process();
         let (dir_path, file_name) = split_path(key);
         let dir = proc.lookup_inode_at(FileDesc::CWD, dir_path, true)?;
@@ -106,7 +110,9 @@ impl Syscall<'_> {
             return Ok((Some((md.dev, md.inode)), false));
         }
         proc.check_access(&dir_metadata, ACCESS_WRITE_SEARCH, true)?;
-        let mode = proc.apply_umask(0o777);
+        // `unix_bind_bsd`: `SOCK_INODE(sock)->i_mode` less the umask, so a
+        // socket `fchmod`ed before its `bind` gives the node that mode.
+        let mode = proc.apply_umask(perm);
         let created = match dir.create(file_name, FileType::Socket, mode as u32) {
             Ok(created) => created,
             Err(FsError::NotSupported) => return Ok((None, false)),
