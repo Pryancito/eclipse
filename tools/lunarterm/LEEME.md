@@ -16,9 +16,10 @@ y no pintaria con LunUI, asi que pareceria de otro sistema.
 | El guion de bash que emite las marcas | `src/interprete.rs`, puesto |
 | Los bloques plegables (que se pinta y que se resume) | `src/vista.rs`, puesto |
 | gemma4: explica un error o PROPONE una orden | `src/ia.rs`, puesto |
-| El binario sin ventana, para verlo funcionando | `src/main.rs`, puesto |
-| La ventana, las letras y los colores (LunUI) | **falta**; espera a que LunUI abra ventanas `xdg-shell` |
-| Teclado y raton | **falta**, con lo anterior |
+| El binario, con y sin ventana | `src/main.rs`, puesto (`--ventana` abre la de verdad) |
+| La ventana y las letras (LunUI) | `src/ventana.rs`, puesto y probado dentro de sway |
+| El teclado (de la tecla a los bytes de la pty) | `src/teclado.rs`, puesto |
+| Los colores de la salida (pintar la rejilla celda a celda) | **falta** |
 | Paneles al lado (imagenes, ficheros, carpetas) | **falta** |
 | El cajetin de la IA dentro de la ventana | **falta**, con el dibujo |
 | Ponerlo de terminal por defecto | **falta a proposito**: hasta que Moebius lo pruebe en su maquina |

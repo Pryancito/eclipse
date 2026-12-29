@@ -30,6 +30,7 @@ fn main() -> ExitCode {
     let mut filas = 24usize;
     let mut columnas = 80usize;
     let mut explica = false;
+    let mut ventana = false;
     let mut propon: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
@@ -58,6 +59,7 @@ fn main() -> ExitCode {
                 Some(v) => propon = Some(v),
                 None => return error("a --propon le falta la frase"),
             },
+            "--ventana" => ventana = true,
             "--plegar" => {
                 plegar = true;
                 pantalla = true;
@@ -83,6 +85,16 @@ fn main() -> ExitCode {
         return match preguntar(Pregunta::Proponer, None, frase) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => error(&e),
+        };
+    }
+
+    // La ventana de verdad: LunUI, el marco del compositor y el interprete de
+    // quien entra. Es el terminal; lo de abajo es lo mismo sin ventana, que es
+    // lo que se puede mirar en un contenedor sin escritorio.
+    if ventana {
+        return match en_ventana(filas, columnas) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => error(&e.to_string()),
         };
     }
 
@@ -295,11 +307,43 @@ fn escribir_rc() -> std::io::Result<std::path::PathBuf> {
     Ok(ruta)
 }
 
+/// Abre el terminal en su ventana y se queda en su bucle.
+///
+/// El interprete es el de la sesion, como en cualquier terminal, y el guion de
+/// las marcas se mete por `--rcfile` mientras no este en `/etc/profile.d`: asi
+/// los bloques salen **hoy**, sin tocar la maquina de nadie.
+fn en_ventana(filas: usize, columnas: usize) -> Result<(), lunarterm::ventana::Fallo> {
+    use lunarterm::ventana::Terminal;
+
+    let rc = escribir_rc()?;
+    // La aplicacion de FerroUI **vive en el hilo que la arranca**, asi que esto
+    // y el bucle van en este mismo hilo y en este orden.
+    Terminal::arrancar_la_aplicacion();
+    let mut terminal = Terminal::abrir(
+        "LunarTerm",
+        Ajustes {
+            interprete: Some((
+                "/bin/bash".into(),
+                vec![
+                    "--rcfile".into(),
+                    rc.to_string_lossy().into_owned(),
+                    "-i".into(),
+                ],
+            )),
+            tamano: Tamano::nuevo(filas, columnas),
+            ..Default::default()
+        },
+    )?;
+    terminal.correr()?;
+    Ok(())
+}
+
 fn ayuda() {
     println!(
-        "lunarterm -- el terminal principal de Eclipse (todavia sin ventana)\n\
+        "lunarterm -- el terminal principal de Eclipse\n\
          \n\
          Uso:\n\
+         \x20 lunarterm --ventana              abre el terminal en su ventana\n\
          \x20 lunarterm --orden \"ls -la /\"     corre la orden y enseña sus bloques\n\
          \x20 lunarterm --pantalla --orden ... ademas, la pantalla tal como quedo\n\
          \x20 lunarterm --plegar --orden ...   la pantalla con lo que fue bien plegado\n\
