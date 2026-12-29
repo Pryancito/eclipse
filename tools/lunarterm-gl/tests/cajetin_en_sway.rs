@@ -99,6 +99,9 @@ fn el_cajetin_pide_una_orden_y_la_deja_escrita_en_la_pty() {
         .args(["-e", "/bin/sh", "-c", &guion])
         .env("XDG_RUNTIME_DIR", sway.directorio())
         .env("WAYLAND_DISPLAY", sway.pantalla())
+        // Corona por nombre: los colores que busca el test son los suyos, y asi no
+        // depende del /etc/eclipse/look de la maquina que lo corre.
+        .env("ECLIPSE_LOOK", "corona")
         .env("HELIOS_OLLAMA", &donde)
         .env_remove("DISPLAY")
         .stdout(std::process::Stdio::null())
@@ -106,7 +109,7 @@ fn el_cajetin_pide_una_orden_y_la_deja_escrita_en_la_pty() {
         .spawn()
         .expect("el binario arranca");
 
-    let placa = lunacolor::tecno::PLACA.tupla();
+    let placa = lunacolor::corona::PLACA.tupla();
 
     // Hasta que el compositor no tiene la ventana, el teclado virtual teclea
     // para nadie.

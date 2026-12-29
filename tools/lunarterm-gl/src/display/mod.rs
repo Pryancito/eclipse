@@ -1488,11 +1488,11 @@ impl Display {
         let alto = (self.size_info.height() - y) as i32;
         let ancho = self.size_info.width() as i32;
         self.damage_tracker.frame().add_viewport_rect(&self.size_info, 0, y as i32, ancho, alto);
-        let fondo = crate::eclipse::de(lunacolor::tecno::PLACA);
+        let fondo = crate::eclipse::de(crate::eclipse::paleta().placa);
         let frente = crate::eclipse::de(if self.barra_ia.se_queda_las_teclas() {
-            lunacolor::tecno::TEXTO
+            crate::eclipse::paleta().texto
         } else {
-            lunacolor::tecno::TEXTO_TENUE
+            crate::eclipse::paleta().texto_tenue
         });
         // Rellenada hasta el borde: el fondo de la fila lo pintan las celdas,
         // asi que una linea corta dejaria media fila sin cajetin.
@@ -1514,7 +1514,7 @@ impl Display {
             self.renderer.draw_string(
                 Point::new(fila, Column(columna)),
                 fondo,
-                crate::eclipse::de(lunacolor::tecno::ACENTO),
+                crate::eclipse::de(crate::eclipse::paleta().acento),
                 std::iter::once(debajo),
                 &self.size_info,
                 glyph_cache,

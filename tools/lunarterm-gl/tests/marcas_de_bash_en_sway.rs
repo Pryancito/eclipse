@@ -62,6 +62,9 @@ fn bash_emite_las_marcas_sin_que_nadie_instale_nada() {
     let mut hijo = std::process::Command::new(BINARIO)
         .env("XDG_RUNTIME_DIR", sway.directorio())
         .env("WAYLAND_DISPLAY", sway.pantalla())
+        // Corona por nombre: los colores que busca el test son los suyos, y asi no
+        // depende del /etc/eclipse/look de la maquina que lo corre.
+        .env("ECLIPSE_LOOK", "corona")
         .env("SHELL", "/bin/bash")
         .env("HOME", &casa)
         .env_remove("DISPLAY")
@@ -70,8 +73,8 @@ fn bash_emite_las_marcas_sin_que_nadie_instale_nada() {
         .spawn()
         .expect("el binario arranca");
 
-    let placa = lunacolor::tecno::PLACA.tupla();
-    let peligro = lunacolor::tecno::PELIGRO.tupla();
+    let placa = lunacolor::corona::PLACA.tupla();
+    let peligro = lunacolor::corona::PELIGRO.tupla();
 
     esperar(&mut hijo, "el compositor ve la ventana", || {
         sway.preguntar("get_tree").contains("\"app_id\": \"lunarterm\"")
