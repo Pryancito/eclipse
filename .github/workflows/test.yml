@@ -583,7 +583,13 @@ jobs:
           # drawing. That test is also what caught a real bug: with the engine
           # holding the grid, the wrapper had nothing to hand over and the
           # screen stopped in the middle of a command; it now wakes itself.
-          LUNUI_EXIGE_COMPOSITOR=1 \
+          # `LUNARTERM_EXIGE_BASH` for the same reason as the other lunarterm:
+          # one of these tests runs REAL bash, with no `-e` and with nothing
+          # installed on the machine, and checks that the block header gets
+          # painted -- that is, that the terminal handed bash its own OSC 133
+          # startup file. A test that skips itself in silence is how these
+          # holes stay open.
+          LUNUI_EXIGE_COMPOSITOR=1 LUNARTERM_EXIGE_BASH=1 \
             cargo test --manifest-path tools/lunarterm-gl/Cargo.toml \
             -- --test-threads=1
           # lunarpagina (29-dic): a page written as a XAML file, in its own

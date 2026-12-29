@@ -170,6 +170,39 @@ Cuatro mutaciones lo sujetan: sin el aviso la pantalla se para (0 pixeles), sin
 teñir no hay placa, sin rellenar las celdas vacias la franja se queda en 1410, y
 sin barra no hay pixeles de peligro.
 
+## LOS BLOQUES SALEN SOLOS: EL TERMINAL LE DA A BASH SU GUION
+
+Las marcas OSC 133 **no las inventa el terminal**, las emite el interprete, y
+sin ellas LunarTerm es un terminal normal: ni bloques, ni codigos de salida, ni
+nada que explicarle a gemma4. En la imagen de Eclipse el guion va en
+`/etc/profile.d/`, pero **quien se construye el terminal a mano no tiene ese
+fichero**, y eso es justo lo que se ve al probarlo: una pantalla sin bloques.
+
+Asi que el terminal se lo da el: escribe
+`$XDG_RUNTIME_DIR/lunarterm/marcas.bash` y arranca `bash --rcfile <ese fichero>
+-i`. Lo decide `interprete::arranque`, que se prueba sin pty:
+
+- **Lo primero que hace el fichero es leer el `.bashrc` de la persona.**
+  `--rcfile` **sustituye** al `.bashrc`, no se añade: sin esa linea, abrir
+  LunarTerm se llevaria por delante el indicador, los alias y todo lo demas de
+  quien lo abre.
+- **No se toca lo que se pidio**: con `-e`, o con un `shell` en los ajustes, el
+  terminal no mete nada. Quien lo pide manda.
+- **Solo bash**: las marcas se montan sobre `PS0`, `PS1` y `PROMPT_COMMAND`,
+  que son suyos. Con zsh o cualquier otro, el terminal funciona igual pero sin
+  bloques (meterle a zsh lo que es de bash es romperlo).
+- `LUNARTERM_SIN_MARCAS=1` lo apaga, y el guion lleva su propia guarda, asi que
+  en la imagen (donde ya esta en `/etc/profile.d/`) no se pone dos veces.
+- Si el fichero no se puede escribir, **se sigue sin marcas**: un terminal sin
+  bloques es un terminal, y uno que no abre no es nada.
+
+`tests/marcas_de_bash_en_sway.rs` lo comprueba con **bash de verdad**: abre el
+terminal sin `-e`, con un `HOME` vacio y sin instalar nada, y mira la foto del
+compositor. El indicador de bash ya abre bloque, asi que la cabecera se pinta
+antes de teclear; luego teclea `false` y aparece la barra de la orden que fallo,
+que es el codigo de salida llegando. La mutacion: no meterle el guion, y
+entonces no hay cabecera.
+
 ## EL CAJETIN DE GEMMA4: `Ctrl+Shift+E` Y `Ctrl+Shift+P`
 
 `Ctrl+Shift+E` le pide a gemma4 que explique **la ultima orden que fallo**, y
@@ -256,7 +289,7 @@ Sin nada raro en el entorno, lo de abajo funciona tal cual.
 
 ```
 cd tools/lunarterm-gl
-cargo test                                  # 174 tests, sin compositor
+cargo test                                  # 178 tests, sin compositor
 LUNUI_EXIGE_COMPOSITOR=1 cargo test -- --test-threads=1   # y el de sway
 ```
 

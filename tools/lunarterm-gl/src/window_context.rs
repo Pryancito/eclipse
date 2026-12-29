@@ -14,7 +14,7 @@ use glutin::config::Config as GlutinConfig;
 use glutin::display::GetGlDisplay;
 #[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
 use glutin::platform::x11::X11GlConfigExt;
-use log::info;
+use log::{info, warn};
 use serde_json as json;
 use winit::event::{Event as WinitEvent, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
@@ -43,6 +43,42 @@ use crate::logging::LOG_TARGET_IPC_CONFIG;
 use crate::message_bar::MessageBuffer;
 use crate::scheduler::Scheduler;
 use crate::{input, renderer};
+
+/// **Lo de Eclipse**: le pone a bash el fichero de arranque con las marcas.
+///
+/// Solo cuando nadie pidio otro programa y el interprete es bash; la decision
+/// esta en `interprete::arranque`, que se prueba sin pty. Si el fichero no se
+/// puede escribir se sigue sin marcas: un terminal sin bloques es un terminal,
+/// y uno que no abre no es nada.
+fn ponerle_las_marcas_a_bash(opciones: &mut tty::Options) {
+    let ejecucion = std::env::var("XDG_RUNTIME_DIR").ok();
+    let interprete = std::env::var("SHELL").ok();
+    let Some(bash) = crate::interprete::arranque::hace_falta(
+        opciones.shell.is_some(),
+        interprete.as_deref(),
+        std::env::var_os(crate::interprete::arranque::SIN_MARCAS).is_some(),
+    ) else {
+        return;
+    };
+
+    let casa = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    let guion = crate::interprete::arranque::donde(ejecucion.as_deref());
+    if guion.parent().is_some_and(|d| std::fs::create_dir_all(d).is_err()) {
+        return;
+    }
+    let texto = crate::interprete::arranque::guion(&std::path::Path::new(&casa).join(".bashrc"));
+    if let Err(err) = std::fs::write(&guion, texto) {
+        warn!("no se pudo escribir el guion de las marcas en {}: {err}", guion.display());
+        return;
+    }
+
+    opciones.shell = Some(tty::Shell::new(bash.display().to_string(), vec![
+        "--rcfile".into(),
+        guion.display().to_string(),
+        "-i".into(),
+    ]));
+    opciones.env.insert(crate::interprete::VARIABLE.into(), "1".into());
+}
 
 /// Event context for one individual Alacritty window.
 pub struct WindowContext {
@@ -182,6 +218,10 @@ impl WindowContext {
     ) -> Result<Self, Box<dyn Error>> {
         let mut pty_config = config.pty_config();
         options.terminal_options.override_pty_config(&mut pty_config);
+        // **Lo de Eclipse**: meterle a bash el guion de las marcas OSC 133. Sin
+        // el no hay bloques, y en una maquina donde el terminal se ha
+        // construido a mano ese guion no esta en `/etc/profile.d/`.
+        ponerle_las_marcas_a_bash(&mut pty_config);
 
         let preserve_title = options.window_identity.title.is_some();
 
