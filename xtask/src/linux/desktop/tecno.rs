@@ -38,11 +38,11 @@ pub(super) fn install(rootfs: &Path) {
 }
 
 /// The widgets both GTK versions share: square, hairline-framed, cyan focus.
-const GTK_COMMON: &str = include_str!("../../../assets/tecno-gtk/common.css");
+pub(super) const GTK_COMMON: &str = include_str!("../../../assets/tecno-gtk/common.css");
 /// GTK 3's named colours: what Firefox paints its toolbar and tabs from.
-const GTK3_COLOURS: &str = include_str!("../../../assets/tecno-gtk/colours3.css");
+pub(super) const GTK3_COLOURS: &str = include_str!("../../../assets/tecno-gtk/colours3.css");
 /// libadwaita's named colours, which repaint its apps on their own.
-const GTK4_COLOURS: &str = include_str!("../../../assets/tecno-gtk/colours4.css");
+pub(super) const GTK4_COLOURS: &str = include_str!("../../../assets/tecno-gtk/colours4.css");
 
 /// `gtk.tecno.css` for GTK 3 and 4, which `eclipse-look` copies over
 /// `gtk.css` (and removes for a look without one). Adwaita-dark stays the
@@ -54,25 +54,16 @@ fn write_gtk(rootfs: &Path) {
         let _ = fs::create_dir_all(&dir);
         let css = format!("{colours}{GTK_COMMON}");
         fs::write(dir.join("gtk.tecno.css"), &css).unwrap();
-        // tecno is the default look, so GTK starts in it too.
+        // What GTK starts in before `corona::install` (which runs after this
+        // and writes the default look's) replaces it.
         fs::write(dir.join("gtk.css"), &css).unwrap();
     }
 }
 
-/// `Tecno-Dark`: an openbox-3 themerc naming exactly the keys Eclipse's other
-/// themes name, so `eclipse-look` can come back out of it and so the suite
-/// next door can hold all of them to one contract.
-///
-/// The focused window is told from an unfocused one by TWO things and not one
-/// — the accent border and a brighter titlebar — because this stack draws
-/// shadows only on labwc >= 0.8 and the image's labwc comes from the rootfs's
-/// package manager, so whether there is a shadow is not knowable here.
-fn write_theme(rootfs: &Path) {
-    let dir = rootfs.join("usr/share/themes/Tecno-Dark/openbox-3");
-    let _ = fs::create_dir_all(&dir);
-    fs::write(
-        dir.join("themerc"),
-        b"# Eclipse OS - tecno: instrument-panel colours for labwc/openbox.\n\
+/// The `Tecno-Dark` themerc. `corona.rs` recolours it role by role into
+/// `Corona-Dark`, so the two frames keep one shape.
+pub(super) const THEMERC: &str =
+    "# Eclipse OS - tecno: instrument-panel colours for labwc/openbox.\n\
           border.width: 1\n\
           padding.width: 8\n\
           padding.height: 5\n\
@@ -131,9 +122,20 @@ fn write_theme(rootfs: &Path) {
           window.active.shadow.size: 16\n\
           window.active.shadow.color: #000000 50\n\
           window.inactive.shadow.size: 8\n\
-          window.inactive.shadow.color: #000000 30\n",
-    )
-    .unwrap();
+          window.inactive.shadow.color: #000000 30\n";
+
+/// `Tecno-Dark`: an openbox-3 themerc naming exactly the keys Eclipse's other
+/// themes name, so `eclipse-look` can come back out of it and so the suite
+/// next door can hold all of them to one contract.
+///
+/// The focused window is told from an unfocused one by TWO things and not one
+/// — the accent border and a brighter titlebar — because this stack draws
+/// shadows only on labwc >= 0.8 and the image's labwc comes from the rootfs's
+/// package manager, so whether there is a shadow is not knowable here.
+fn write_theme(rootfs: &Path) {
+    let dir = rootfs.join("usr/share/themes/Tecno-Dark/openbox-3");
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("themerc"), THEMERC).unwrap();
     // The buttons: glyphs of cells on a 5x5 lattice, the cell of the
     // bar's meters, computed in `rejilla.rs`. XBM so they need no librsvg
     // (see `upstream.rs`) and take their colour from the keys above; 16x16,
@@ -151,8 +153,8 @@ fn write_foot(rootfs: &Path) {
     let dir = rootfs.join("root/.config/foot");
     let _ = fs::create_dir_all(&dir);
     fs::write(dir.join("foot.tecno.ini"), super::foot_ini(FOOT_TECNO)).unwrap();
-    // tecno is the default look, so the terminal starts in it too
-    // (`write_foot_config` ran first and wrote eclipse's).
+    // Replaced by `corona::install`, which runs after this and writes the
+    // default look's (`write_foot_config` ran first and wrote eclipse's).
     fs::write(dir.join("foot.ini"), super::foot_ini(FOOT_TECNO)).unwrap();
 }
 
@@ -160,7 +162,7 @@ fn write_foot(rootfs: &Path) {
 /// (`regular4`/`regular6`) because that is what the panel's accent is; red is
 /// kept as the warm orange `#ff8a5c` the panel warns in, so "bad" means the
 /// same colour in the bar and in the terminal.
-const FOOT_TECNO: &str = "\
+pub(super) const FOOT_TECNO: &str = "\
 background=060b14\nforeground=e6f1ff\n\
 regular0=0a1423\nregular1=ff8a5c\nregular2=7af0c8\nregular3=f2c14e\n\
 regular4=38e1ff\nregular5=9ab8ff\nregular6=5fe0d8\nregular7=bcd8de\n\

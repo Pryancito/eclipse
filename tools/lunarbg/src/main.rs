@@ -76,9 +76,10 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 fn look_style() -> scene::Style {
     static STYLE: std::sync::OnceLock<scene::Style> = std::sync::OnceLock::new();
     *STYLE.get_or_init(|| {
-        // Corona no es un aspecto de `eclipse-look`, es un valor de la clave
-        // del fondo, y gana: lo que elige es QUE FONDO se pinta, y el aspecto
-        // de los controles lo sigue poniendo el look por su lado.
+        // Corona es las dos cosas: el aspecto `corona` de `eclipse-look`
+        // (el de por defecto desde el 29-dic-2026, ver `style_from`) y un
+        // valor de la clave del fondo, que gana: lo que elige es QUE FONDO se
+        // pinta, y el aspecto de los controles lo sigue poniendo el look.
         if fondo::actual() == fondo::Fondo::Corona {
             return scene::Style::Corona;
         }

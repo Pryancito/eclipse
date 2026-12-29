@@ -1033,7 +1033,7 @@ fn kde_look_is_wired_through_theme_rc_and_foot() {
     // and must name a theme that exists.
     let rc = fs::read_to_string(dir.join("root/.config/labwc/rc.xml")).unwrap();
     assert!(
-        rc.contains("<name>Tecno-Dark</name>"),
+        rc.contains("<name>Corona-Dark</name>"),
         "rc.xml must name the shipped theme verbatim for eclipse-look to swap it"
     );
 
@@ -1074,8 +1074,8 @@ fn kde_look_is_wired_through_theme_rc_and_foot() {
     }
     let conf = fs::read_to_string(dir.join("etc/eclipse/look")).unwrap();
     assert!(
-        conf.contains("look=tecno"),
-        "the image ships the tecno look"
+        conf.contains("look=corona"),
+        "the image ships the corona look"
     );
     // Every look eclipse-look accepts must have a theme that exists, or
     // switching to it leaves labwc on its built-in defaults.
@@ -1876,6 +1876,7 @@ fn look_rootfs(tag: &str) -> std::path::PathBuf {
     // palettes for their looks; the table below holds them too, so without
     // these half of it is missing.
     super::tecno::install(&dir);
+    super::corona::install(&dir);
     super::upstream::install(&dir);
     write_labwc_rc(&dir);
     write_labwc_menu(&dir);
@@ -1895,6 +1896,8 @@ const LOOKS: &[(&str, &str, &str)] = &[
     ("eclipse", "Eclipse-Dark", "background=120f1c"),
     ("gnome", "labAdwaita-dark-xbm", "background=1d1d1d"),
     ("tecno", "Tecno-Dark", "background=060b14"),
+    // Corona's FONDO, as lunacolor computes it from corona.claves.
+    ("corona", "Corona-Dark", "background=010709"),
 ];
 
 /// `xml` with its comments taken out. rc.xml's comments name the very
@@ -2031,7 +2034,7 @@ fn the_application_menu_is_a_pipe_menu_in_both_languages() {
 #[test]
 fn the_default_look_is_the_same_everywhere_it_is_written() {
     let dir = look_rootfs("default");
-    const DEFAULT: &str = "tecno";
+    const DEFAULT: &str = "corona";
     let (_, theme, _) = LOOKS
         .iter()
         .find(|(l, _, _)| *l == DEFAULT)
@@ -2219,7 +2222,7 @@ fn the_look_script_rewrites_every_place_the_old_look_is_named() {
         .unwrap()
         .0;
     assert!(
-        current.contains("echo tecno"),
+        current.contains("echo corona"),
         "an unknown look does not fall back to the default:\n{current}"
     );
     let _ = fs::remove_dir_all(&dir);

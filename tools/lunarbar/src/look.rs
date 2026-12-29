@@ -1,5 +1,5 @@
 //! Which look the desktop is wearing: KDE's Breeze Dark, Windows 11 dark,
-//! Eclipse's own or `tecno`. Persisted by `eclipse-look` in
+//! Eclipse's own, `tecno` or Corona. Persisted by `eclipse-look` in
 //! `/etc/eclipse/look` (and applied at boot by eclipse-init), so every client
 //! agrees without an IPC bus.
 
@@ -18,6 +18,11 @@ pub enum Look {
     /// segments and history plots rather than as a number on its own.
     /// `#060b14` ground, `#38e1ff` accent, `#f2c14e` gold.
     Tecno,
+    /// **Corona**: `tecno`'s instrument shapes in the palette `lunacolor`
+    /// computes from `corona.claves` (one accent hue, greys by contrast,
+    /// danger at the opposite hue), and the wallpaper whose corona grows with
+    /// the machine's real load. The default since 2026-12-29.
+    Corona,
 }
 
 impl Look {
@@ -36,8 +41,29 @@ impl Look {
             // `tech` as well: the setting is written by people at a prompt,
             // and the two spellings are one keystroke apart.
             "tecno" | "tech" => Some(Look::Tecno),
+            "corona" => Some(Look::Corona),
             _ => None,
         }
+    }
+
+    /// The name `eclipse-look` writes for this look.
+    pub fn name(self) -> &'static str {
+        match self {
+            Look::Win11 => "win11",
+            Look::Kde => "kde",
+            Look::Eclipse => "eclipse",
+            Look::Tecno => "tecno",
+            Look::Corona => "corona",
+        }
+    }
+
+    /// Whether this look draws the instrument panel: square plates with a
+    /// hairline border, module labels in capitals, meters in cells. `tecno`
+    /// and Corona share those shapes and differ only in colour, so a client
+    /// asks this rather than `== Look::Tecno`, which would dress Corona as
+    /// the rounded `eclipse` look.
+    pub fn instrumento(self) -> bool {
+        matches!(self, Look::Tecno | Look::Corona)
     }
 
     /// `$ECLIPSE_LOOK` (a launcher override) wins, then `/etc/eclipse/look`,
@@ -54,11 +80,12 @@ impl Look {
 }
 
 impl Default for Look {
-    /// `tecno`, the look the image ships with since Moebius made it the
-    /// default (2026-11-05). Not a preference: every client has to agree, or
-    /// one comes up dressed for a different desktop than the panel.
+    /// Corona, the look the image ships with since Moebius asked for every
+    /// `lunar*` program to wear it (2026-12-29; `tecno` before that, from
+    /// 2026-11-05). Not a preference: every client has to agree, or one comes
+    /// up dressed for a different desktop than the panel.
     fn default() -> Self {
-        Look::Tecno
+        Look::Corona
     }
 }
 
@@ -128,6 +155,9 @@ mod tests {
             ("TECNO", Look::Tecno),
             ("tech", Look::Tecno),
             ("TECH", Look::Tecno),
+            ("corona", Look::Corona),
+            ("Corona", Look::Corona),
+            ("CORONA", Look::Corona),
         ] {
             assert_eq!(Look::from_name(name), Some(want), "{name}");
         }
@@ -151,6 +181,7 @@ mod tests {
         assert_eq!(look_from_text("  look=kde\n"), Some(Look::Kde));
         assert_eq!(look_from_text("\tlook=win11"), Some(Look::Win11));
         assert_eq!(look_from_text("look=tecno\n"), Some(Look::Tecno));
+        assert_eq!(look_from_text("look=corona\n"), Some(Look::Corona));
         // The Abyss session's look is gone; what it left in the file is no look.
         assert_eq!(look_from_text("look=abyss\n"), None);
         assert_eq!(look_from_text("look=kde  \n"), Some(Look::Kde));
@@ -180,10 +211,22 @@ mod tests {
         // Not a preference: the image's wallpaper, panel and icons are all built
         // for this one, and a client that defaulted to another would come up
         // with a different accent from everything around it.
-        assert_eq!(Look::default(), Look::Tecno);
+        assert_eq!(Look::default(), Look::Corona);
         // With nothing set and no file, that is what a client gets.
-        assert_eq!(resolve(None, || None), Look::Tecno);
-        assert_eq!(resolve(Some(""), || None), Look::Tecno);
+        assert_eq!(resolve(None, || None), Look::Corona);
+        assert_eq!(resolve(Some(""), || None), Look::Corona);
+    }
+
+    #[test]
+    fn every_look_reads_back_from_its_own_name_and_corona_is_an_instrument() {
+        for l in [Look::Win11, Look::Kde, Look::Eclipse, Look::Tecno, Look::Corona] {
+            assert_eq!(Look::from_name(l.name()), Some(l));
+        }
+        assert!(Look::Tecno.instrumento());
+        assert!(Look::Corona.instrumento());
+        for l in [Look::Win11, Look::Kde, Look::Eclipse] {
+            assert!(!l.instrumento(), "{l:?}");
+        }
     }
 
     #[test]

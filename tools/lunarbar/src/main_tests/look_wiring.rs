@@ -4,7 +4,7 @@ use super::*;
 
 /// Every look, so a row added to `Look` without a row here fails to compile
 /// rather than quietly inheriting whatever the `_` arm says.
-const LOOKS: [Look; 4] = [Look::Eclipse, Look::Kde, Look::Win11, Look::Tecno];
+const LOOKS: [Look; 5] = [Look::Eclipse, Look::Kde, Look::Win11, Look::Tecno, Look::Corona];
 
 #[test]
 fn each_look_wears_its_own_palette() {
@@ -18,6 +18,7 @@ fn each_look_wears_its_own_palette() {
     assert_eq!(*pal_of(Look::Kde), PAL_KDE);
     assert_eq!(*pal_of(Look::Win11), PAL_WIN11);
     assert_eq!(*pal_of(Look::Tecno), PAL_TECNO);
+    assert_eq!(*pal_of(Look::Corona), PAL_CORONA);
     // And no two looks share one, which is what a copy-pasted arm leaves
     // behind: with `Kde => &PAL_WIN11` the panel comes up grey-less and
     // nothing above would have caught it from a single row.
@@ -26,9 +27,9 @@ fn each_look_wears_its_own_palette() {
             assert_ne!(pal_of(*a), pal_of(*b), "{a:?} and {b:?} share one palette");
         }
     }
-    // The default look reaches the palette the image ships with: `tecno`
-    // since Moebius made it the default (2026-11-05).
-    assert_eq!(*pal_of(Look::default()), PAL_TECNO);
+    // The default look reaches the palette the image ships with: Corona
+    // since Moebius moved every lunar* program to it (2026-12-29).
+    assert_eq!(*pal_of(Look::default()), PAL_CORONA);
 }
 
 #[test]
@@ -211,7 +212,7 @@ fn a_translucent_bar_is_filled_in_a_way_that_keeps_its_alpha() {
 
 
 #[test]
-fn the_instrument_look_is_exactly_one_look_and_changes_three_things_together() {
+fn the_instrument_shapes_are_tecnos_and_coronas_and_change_three_things_together() {
     // One flag, because it governs the shape of every plate, the case of
     // every label AND the kind of meter at once: a look that picked up two
     // of the three reads as a theme that half applied, which is not
@@ -220,7 +221,7 @@ fn the_instrument_look_is_exactly_one_look_and_changes_three_things_together() {
     for look in LOOKS {
         assert_eq!(
             tecno_of(look),
-            look == Look::Tecno,
+            look == Look::Tecno || look == Look::Corona,
             "{look:?} answers to the instrument look"
         );
     }
@@ -310,9 +311,11 @@ fn text_on_a_filled_plate_can_be_read_in_the_look_it_was_designed_for() {
         }
     }
     // And the look this change designs is held to the real line, both ways.
-    let t = pal_of(Look::Tecno);
-    assert!(contrast(t.on_accent, t.accent) >= AA);
-    assert!(contrast(t.on_accent, t.warn) >= AA);
+    for l in [Look::Tecno, Look::Corona] {
+        let t = pal_of(l);
+        assert!(contrast(t.on_accent, t.accent) >= AA, "{l:?}");
+        assert!(contrast(t.on_accent, t.warn) >= AA, "{l:?}");
+    }
 }
 
 #[test]
@@ -332,7 +335,7 @@ fn the_dim_tier_is_readable_because_it_paints_enabled_text_too() {
             Look::Eclipse => 4.91,
             Look::Kde => 3.93,
             Look::Win11 => 3.80,
-            Look::Tecno => 4.5,
+            Look::Tecno | Look::Corona => 4.5,
         };
         let on_bar = contrast(p.dim, p.bar_bg);
         assert!(
@@ -340,10 +343,12 @@ fn the_dim_tier_is_readable_because_it_paints_enabled_text_too() {
             "{look:?}: dim text is {on_bar:.2}:1 on the bar ground, under {floor:.2}"
         );
     }
-    let t = pal_of(Look::Tecno);
-    assert!(
-        contrast(t.dim, t.pill) >= 4.5,
-        "tecno: dim text on a plate is {:.2}:1",
-        contrast(t.dim, t.pill)
-    );
+    for l in [Look::Tecno, Look::Corona] {
+        let t = pal_of(l);
+        assert!(
+            contrast(t.dim, t.pill) >= 4.5,
+            "{l:?}: dim text on a plate is {:.2}:1",
+            contrast(t.dim, t.pill)
+        );
+    }
 }

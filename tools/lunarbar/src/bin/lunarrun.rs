@@ -143,7 +143,7 @@ fn palette(look: Look) -> &'static Palette {
         Look::Win11 => &PAL_WIN11,
         Look::Kde => &PAL_KDE,
         Look::Eclipse => &PAL_ECLIPSE,
-        Look::Tecno => {
+        Look::Tecno | Look::Corona => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
             lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
@@ -2365,7 +2365,7 @@ mod tests {
         let all = [Look::Win11, Look::Kde, Look::Eclipse, Look::Tecno];
         for look in all {
             match look {
-                Look::Win11 | Look::Kde | Look::Eclipse | Look::Tecno => {}
+                Look::Win11 | Look::Kde | Look::Eclipse | Look::Tecno | Look::Corona => {}
             }
         }
         all
