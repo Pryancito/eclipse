@@ -1522,6 +1522,18 @@ strings! {
         es: "INTRO la compone, ESC cierra",
         en: "ENTER composes it, ESC closes",
     },
+    // El mismo cajetin cuando le habla a otro programa (`helios --para`).
+    helios_ask_prompt => { es: "dime que quieres", en: "tell me what you want" },
+    helios_ask_hint => {
+        es: "INTRO lo manda, ESC cierra",
+        en: "ENTER sends it, ESC closes",
+    },
+    helios_ask_working => { es: "en ello...", en: "working on it..." },
+    helios_ask_yes_no => { es: "INTRO si, ESC no", en: "ENTER yes, ESC no" },
+    helios_ask_failed => {
+        es: "no ha salido, y no ha dicho por que",
+        en: "it failed, and did not say why",
+    },
     helios_composing => { es: "componiendo...", en: "composing..." },
     // Afinando una escena que ya esta pintada (Super++). La fila no nombra
     // ningun cambio: lo que se le pida es cosa suya, igual que la palabra.

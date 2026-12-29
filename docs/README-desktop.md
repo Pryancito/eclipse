@@ -770,6 +770,22 @@ cuando se guardan los segundos del reloj; lo que no se hace es escribir por
 cuadro. `HELIOS_MEMORIA=0` lo apaga, y entonces cada ventana abre como la escena
 la describa, que es lo que Helios hacía hasta hoy.
 
+### El cajetín para otro programa (`helios --para PROGRAMA`)
+
+El mismo cajetín sirve para hablarle a otro programa; es por donde se le habla a
+LunarAI. Helios lanza `PROGRAMA --cajetin`, le escribe por la entrada una línea
+con lo tecleado y enseña lo que conteste, línea a línea:
+
+- `% 42`: por dónde va.
+- `? texto`: una pregunta. `Intro` contesta `si` y `Esc` contesta `no`, en otra
+  línea de su entrada.
+- Cualquier otra cosa se lee tal cual.
+
+Si sale con cero, la respuesta se deja leer un rato y el cajetín se quita solo;
+si no, se queda en pantalla como un fallo. Cerrarlo a medias es un «no» a lo que
+pregunte, y al programa se le deja acabar en vez de matarlo a mitad de un cambio.
+Está en `tools/helios/src/encargo.rs`.
+
 ### Guardar una ventana como programa del menú (`Super`+`S`)
 
 Lo segundo de la lista. Una escena que salió bien se volvía a abrir escribiendo
