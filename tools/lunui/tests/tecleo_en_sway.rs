@@ -51,21 +51,23 @@ fn lo_que_se_teclea_llega_al_campo_con_la_ene() {
     // teclado**. Lo segundo es lo que costo encontrar: tener el mapa no es
     // tener el teclado, y lo que se pulse antes del foco se pierde igual que un
     // clic antes de que haya raton.
-    esperar(&montado, || {
+    esperar(&montado, "el campo medido y el foco de teclas", || {
         campo.bounds().width > 0.0 && montado.techo().panel().borrow().tiene_foco_de_teclas()
     });
     campo.focus();
-    esperar(&montado, || campo.is_focused());
+    esperar(&montado, "que el campo coja el foco", || campo.is_focused());
 
     // 39 es `KEY_SEMICOLON`: la tecla que en un teclado español lleva la `ñ`.
     teclado.teclear(39);
-    esperar(&montado, || !campo.text().unwrap_or_default().is_empty());
+    esperar(&montado, "la primera letra escrita", || {
+        !campo.text().unwrap_or_default().is_empty()
+    });
     assert_eq!(campo.text().as_deref(), Some("ñ"));
 
     // Y con mayusculas puestas, la misma tecla escribe la grande.
     teclado.modificadores(1);
     teclado.teclear(39);
-    esperar(&montado, || {
+    esperar(&montado, "la segunda letra escrita", || {
         campo.text().unwrap_or_default().chars().count() > 1
     });
     assert_eq!(campo.text().as_deref(), Some("ñÑ"));
@@ -81,14 +83,14 @@ fn lo_que_se_teclea_llega_al_campo_con_la_ene() {
 /// Da vueltas al bucle del panel hasta que `listo` dice que si, o se acaba el
 /// plazo. Lo que se espera es trabajo de otro proceso, asi que no vale un
 /// tiempo fijo.
-fn esperar(montado: &lunui::sistema::PanelMontado, listo: impl Fn() -> bool) {
+fn esperar(montado: &lunui::sistema::PanelMontado, que: &str, listo: impl Fn() -> bool) {
     let empezo = Instant::now();
     while !listo() {
         montado.atender(false).expect("el compositor sigue ahi");
         Dispatcher::ui_thread().run_jobs(None);
         assert!(
             empezo.elapsed() < Duration::from_secs(30),
-            "se acabo el plazo esperando"
+            "se acabo el plazo esperando {que}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }

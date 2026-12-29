@@ -56,7 +56,7 @@ fn un_clic_del_raton_llega_al_boton() {
     // raton**. Lo segundo es lo que costo encontrar: hasta que el compositor no
     // anuncia la capacidad no hay objeto al que mandar los clics, y los que se
     // manden antes se pierden sin dejar rastro.
-    esperar(&montado, || {
+    esperar(&montado, "el arbol medido y el raton anunciado", || {
         boton.bounds().width > 0.0 && montado.techo().panel().borrow().tiene_puntero()
     });
 
@@ -69,10 +69,14 @@ fn un_clic_del_raton_llega_al_boton() {
     // Y antes de pulsar, hasta que el boton **se sepa apuntado**: un `Press`
     // sobre un control que todavia no sabe que tiene el raton encima no es un
     // clic suyo.
-    esperar(&montado, || boton.is_pointer_over());
+    esperar(&montado, "que el boton se sepa apuntado", || {
+        boton.is_pointer_over()
+    });
     raton.clic();
 
-    esperar(&montado, || pulsado.get() > 0);
+    esperar(&montado, "que el clic llegue al boton", || {
+        pulsado.get() > 0
+    });
 
     assert_eq!(
         pulsado.get(),
@@ -90,14 +94,14 @@ fn un_clic_del_raton_llega_al_boton() {
 /// Da vueltas al bucle del panel hasta que `listo` dice que si, o se acaba el
 /// plazo. Lo que se espera es trabajo de otros procesos (el compositor) y de
 /// otros hilos (el de dibujo), asi que no vale un tiempo fijo.
-fn esperar(montado: &lunui::sistema::PanelMontado, listo: impl Fn() -> bool) {
+fn esperar(montado: &lunui::sistema::PanelMontado, que: &str, listo: impl Fn() -> bool) {
     let empezo = Instant::now();
     while !listo() {
         montado.atender(false).expect("el compositor sigue ahi");
         Dispatcher::ui_thread().run_jobs(None);
         assert!(
             empezo.elapsed() < Duration::from_secs(30),
-            "se acabo el plazo esperando"
+            "se acabo el plazo esperando {que}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -117,7 +117,9 @@ fn lo_que_se_teclea_llega_a_la_ventana() {
 
     // Una ventana no pide el teclado en exclusiva como un cajetin: lo recibe
     // porque tiene el foco. Hay que esperar a que el compositor lo diga.
-    esperar(&mut ventana, |v| v.tiene_foco_de_teclas());
+    esperar(&mut ventana, "el foco de teclas de la ventana", |v| {
+        v.tiene_foco_de_teclas()
+    });
     assert!(ventana.tiene_teclado(), "y con su mapa leido");
     // El `Foco(true)` tiene que haber salido tambien como evento, que es por
     // donde se entera quien pinta.
@@ -130,7 +132,9 @@ fn lo_que_se_teclea_llega_a_la_ventana() {
     // 39 es `KEY_SEMICOLON`: la tecla que en un teclado español lleva la `ñ`.
     // Es la letra que adivinar la tecla por su codigo **no puede dar**.
     teclado.teclear(39);
-    esperar(&mut ventana, |v| v.tiene_foco_de_teclas());
+    esperar(&mut ventana, "el foco de teclas de la ventana", |v| {
+        v.tiene_foco_de_teclas()
+    });
     let eventos = esperar_teclas(&mut ventana);
 
     let escrito: String = eventos
@@ -171,7 +175,9 @@ fn un_clic_llega_a_la_ventana() {
     ventana
         .pintar(|lienzo, _, _| lienzo.fill(0))
         .expect("el primer fotograma");
-    esperar(&mut ventana, |v| v.tiene_puntero());
+    esperar(&mut ventana, "que la ventana reciba el raton", |v| {
+        v.tiene_puntero()
+    });
     // Y hasta que el raton este **encima de la ventana**, que es otra cosa: la
     // capacidad dice que hay raton, el `Entra` dice que apunta aqui. Un boton
     // pulsado antes de eso se pierde, medido: llega el `Entra` y la pulsacion
@@ -221,12 +227,12 @@ fn un_clic_llega_a_la_ventana() {
 /// Da vueltas a la cola hasta que se cumpla lo que se pide, o se acabe el
 /// plazo. Veinte segundos, que es lo que ya se le da a sway en los demas
 /// tests: un compositor sin pantalla en una maquina cargada va a su ritmo.
-fn esperar(ventana: &mut Ventana, condicion: impl Fn(&Ventana) -> bool) {
+fn esperar(ventana: &mut Ventana, que: &str, condicion: impl Fn(&Ventana) -> bool) {
     let empezo = Instant::now();
     while !condicion(ventana) {
         assert!(
             empezo.elapsed() < Duration::from_secs(20),
-            "la condicion no se cumplio"
+            "se acabo el plazo esperando {que}"
         );
         ventana.bombear(false).expect("la conexion sigue viva");
         std::thread::sleep(Duration::from_millis(20));
