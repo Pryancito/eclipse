@@ -59,6 +59,7 @@ mod prctl_caps;
 mod seccomp;
 mod thread_start;
 /// `unshare(2)` without namespaces.
+mod setns;
 mod unshare;
 use prctl_caps::{PR_CAP_AMBIENT, PR_GET_SECUREBITS, PR_SET_SECUREBITS};
 use sched_attr::*;
@@ -967,6 +968,18 @@ impl Syscall<'_> {
         // The mount namespace is here now (`CLONE_NEWNS`, see `mnt_ns`); the
         // rest still are not.
         let refused_ns = clone_namespaces_refused(clone_flags);
+        // `copy_namespaces` asks for the right before it makes anything: a
+        // caller without `CAP_SYS_ADMIN` hears `EPERM` for a namespace this
+        // kernel could not have made anyway.
+        if !refused_ns.is_empty()
+            && !clone_flags.contains(CloneFlags::NEWUSER)
+            && !self.linux_process().credentials().ns_capable(
+                &self.linux_process().user_ns(),
+                linux_object::process::CAP_SYS_ADMIN,
+            )
+        {
+            return Err(LxError::EPERM);
+        }
         if !refused_ns.is_empty() {
             warn!(
                 "clone: rejecting unsupported namespace flags {:#x}",
@@ -1146,7 +1159,9 @@ impl Syscall<'_> {
                 {
                     return Err(LxError::EPERM);
                 }
-                Some(proc.nsproxy().copied(
+                let now: &Thread = self.thread;
+                let now = linux_object::process::thread_nsproxy(now).unwrap_or_else(|| proc.nsproxy());
+                Some(now.copied(
                     (
                         clone_flags.contains(CloneFlags::NEWUTS),
                         clone_flags.contains(CloneFlags::NEWIPC),
@@ -1155,7 +1170,9 @@ impl Syscall<'_> {
                     &in_ns,
                 ))
             } else {
-                None
+                // A thread that unshared its own namespaces forks into
+                // them.
+                self.thread.lock_linux().nsproxy.clone()
             };
             let words = ParentWords {
                 pidfd: clone_flags
@@ -3003,17 +3020,33 @@ impl Syscall<'_> {
     /// into its own process group so a Ctrl-C reaches the job, not the shell.
     pub fn sys_setpgid(&self, pid: i32, pgid: i32) -> SysResult {
         debug!("setpgid: pid={}, pgid={}", pid, pgid);
+        let pid = self.vpid_arg(pid, LxError::ESRCH)?;
+        let pgid = self.vpid_arg(pgid, LxError::EPERM)?;
         let (target, new_pgid) = setpgid_args(self.zircon_process().id(), pid, pgid)?;
         linux_object::process::set_process_pgid(self.zircon_process(), target, new_pgid)?;
         Ok(0)
     }
 
+    /// A positive pid argument, as the caller's PID namespace numbers it,
+    /// turned into the kernel's number (`find_vpid`); `missing` for one it
+    /// does not name. 0 and negative values are left as they are.
+    fn vpid_arg(&self, nr: i32, missing: LxError) -> LxResult<i32> {
+        let lp = self.linux_process();
+        if nr <= 0 || lp.pid_ns().is_initial() {
+            return Ok(nr);
+        }
+        lp.find_vpid(nr as u32)
+            .map(|koid| koid as i32)
+            .ok_or(missing)
+    }
+
     /// `getpgid` returns the PGID of the process specified by pid.
     pub fn sys_getpgid(&self, pid: i32) -> SysResult {
         debug!("getpgid: pid={}", pid);
+        let pid = self.vpid_arg(pid, LxError::ESRCH)?;
         let target = resolve_pid_arg(self.zircon_process().id(), pid)?;
         let pgid = linux_object::process::get_process_pgid(target)?;
-        Ok(pgid as usize)
+        Ok(self.linux_process().pid_vnr(pgid))
     }
 
     /// `setsid` creates a new session if the calling process is not a process
@@ -3028,16 +3061,17 @@ impl Syscall<'_> {
         linux_object::process::setsid_verdict(pid, &linux_object::process::live_effective_pgids())?;
         proc.become_session_leader(pid);
         info!("setsid: pid {} starts a new session", pid);
-        Ok(pid as usize)
+        Ok(proc.pid_vnr(pid))
     }
 
     /// `getsid` returns the session ID of the process specified by pid
     /// (0 = the calling process); see getsid(2).
     pub fn sys_getsid(&self, pid: i32) -> SysResult {
         debug!("getsid: pid={}", pid);
+        let pid = self.vpid_arg(pid, LxError::ESRCH)?;
         let target = resolve_pid_arg(self.zircon_process().id(), pid)?;
         let sid = linux_object::process::get_process_sid(target)?;
-        Ok(sid as usize)
+        Ok(self.linux_process().pid_vnr(sid))
     }
 
     /// Operations on a process or thread (see prctl(2) and, for
@@ -3757,35 +3791,7 @@ mod exit_wiring_tests;
 mod clone3_wiring_tests;
 
 #[cfg(test)]
-mod comm_from_path_tests {
-    //! `comm` after an `execve`: the last component of the path, which is
-    //! what `ps`, `top` and `/proc/<pid>/comm` show. It had no test at all --
-    //! turning the `rsplit` into a `split` passed green, and that answers the
-    //! **first** component, so every absolute path would have named the
-    //! process the empty string.
-
-    use super::comm_from_path;
-
-    #[test]
-    fn the_name_is_the_last_component_of_the_path() {
-        assert_eq!(comm_from_path("/bin/ls"), "ls");
-        assert_eq!(comm_from_path("/usr/lib/firefox/firefox"), "firefox");
-        // A bare name is already the name.
-        assert_eq!(comm_from_path("ls"), "ls");
-        // A relative path is the same question.
-        assert_eq!(comm_from_path("./a.out"), "a.out");
-        assert_eq!(comm_from_path("../bin/sh"), "sh");
-    }
-
-    #[test]
-    fn the_odd_shapes_answer_something_rather_than_panicking() {
-        // These are paths `execve` would refuse, but this runs on whatever
-        // reached it, so none of them may be a panic.
-        assert_eq!(comm_from_path(""), "");
-        assert_eq!(comm_from_path("/"), "");
-        assert_eq!(comm_from_path("/bin/"), "");
-    }
-}
+mod comm_from_path_tests;
 
 #[cfg(test)]
 mod keepcaps_tests;
@@ -3809,22 +3815,7 @@ mod sched_attr_tests;
 mod setpgid_argument_tests;
 
 #[cfg(test)]
-mod failed_exec_exit_tests {
-    //! A process whose `execve` failed after its address space was gone
-    //! finished with the literal `139`: `WIFEXITED` with status 139, the
-    //! shell's number, instead of the death by SIGSEGV Linux gives it.
-
-    use super::exit_code_after_failed_exec;
-    use linux_object::process::wait_status_exited;
-
-    #[test]
-    fn a_failed_exec_is_a_death_by_sigsegv_not_an_exit_139() {
-        let status = wait_status_exited(exit_code_after_failed_exec());
-        let wifsignaled = (status & 0x7f) != 0 && (status & 0x7f) != 0x7f;
-        assert!(wifsignaled, "status {:#x} says WIFEXITED", status);
-        assert_eq!(status & 0x7f, 11, "WTERMSIG");
-    }
-}
+mod failed_exec_exit_tests;
 
 #[cfg(test)]
 mod nanosleep_rem_tests;

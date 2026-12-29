@@ -75,19 +75,43 @@ pub fn orphaned_group_owes_a_wake(members: &[GroupMember]) -> bool {
     group_is_orphaned(members) && group_has_stopped_member(members)
 }
 
-/// The groups this death could leave orphaned: the dying process's own, and
-/// the group of every child it still holds.
+/// The groups this death could leave orphaned: the dying process's own, if
+/// it was a link out of it (its parent in another group of its session),
+/// and the group of every child for which it was that link
+/// (`kill_orphaned_pgrp`'s first test). A death that was no link out
+/// orphans nothing: a group that was orphaned already, a new session's,
+/// owes no second `SIGHUP`.
 ///
 /// Read BEFORE the reparenting, because that is while the children are still
 /// in hand, and it does not care whether the reparenting then finds anybody to
 /// adopt them: a child nobody can adopt is more orphaned, not less.
 pub fn groups_this_death_could_orphan(dying: &Arc<Process>) -> Vec<KoID> {
-    let mut groups = alloc::vec![effective_pgid(dying)];
-    if let Some(lp) = dying.try_linux() {
-        let children: Vec<Arc<Process>> = lp.inner.lock().children.values().cloned().collect();
-        groups.extend(children.iter().map(effective_pgid));
+    let own = (effective_pgid(dying), effective_sid(dying));
+    let mut groups = Vec::new();
+    let Some(lp) = dying.try_linux() else {
+        return groups;
+    };
+    if let Some(parent) = lp.parent() {
+        if is_link_out((effective_pgid(&parent), effective_sid(&parent)), own) {
+            groups.push(own.0);
+        }
     }
+    let children: Vec<Arc<Process>> = lp.inner.lock().children.values().cloned().collect();
+    groups.extend(
+        children
+            .iter()
+            .map(|child| (effective_pgid(child), effective_sid(child)))
+            .filter(|&child| is_link_out(own, child))
+            .map(|(pgid, _)| pgid),
+    );
     groups
+}
+
+/// Whether a parent in `parent` (its group and session) is the kind of
+/// relative that keeps a child in `child` from being orphaned: in another
+/// group of the same session.
+pub fn is_link_out(parent: (KoID, KoID), child: (KoID, KoID)) -> bool {
+    parent.0 != child.0 && parent.1 == child.1
 }
 
 /// Read the group `pgid` out of a census of live processes.
