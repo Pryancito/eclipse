@@ -2652,7 +2652,22 @@ impl Syscall<'_> {
             // Linux does for a filesystem without sealing support.
             let file = file_like.downcast_ref::<File>().ok_or(LxError::EINVAL)?;
             let inode = file.inode();
-            let seals = linux_object::fs::memfd_seals(&inode).ok_or(LxError::EINVAL)?;
+            let Some(seals) = linux_object::fs::memfd_seals(&inode) else {
+                // A tmpfs file is shmem too: sealable, and created with
+                // `F_SEAL_SEAL` (only a memfd starts without it), so it
+                // reports that and refuses any more.
+                const F_SEAL_SEAL: usize = 1;
+                if inode.fs().info().ftype == rcore_fs::vfs::TMPFS_MAGIC
+                    && inode.metadata()?.type_ == rcore_fs::vfs::FileType::File
+                {
+                    return if cmd == F_GET_SEALS {
+                        Ok(F_SEAL_SEAL)
+                    } else {
+                        Err(LxError::EPERM)
+                    };
+                }
+                return Err(LxError::EINVAL);
+            };
             return if cmd == F_GET_SEALS {
                 Ok(seals as usize)
             } else if !file.flags().writable() {

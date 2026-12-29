@@ -1663,6 +1663,16 @@ async fn run_user(thread: CurrentThread) {
             ctx = back;
             match taken {
                 Some((signal, info)) => {
+                    // `rseq_signal_deliver`: a signal ends a critical
+                    // section, and the frame saves the abort handler as
+                    // where it was.
+                    if let Some(ext) = thread.inner().linux_ext() {
+                        ext.rseq_kick();
+                    }
+                    if !rseq_resume(&thread, &mut ctx) {
+                        thread.put_context(ctx);
+                        continue;
+                    }
                     ctx = handle_signal(&thread, ctx, signal, sigmask, info, &mut interrupted)
                 }
                 None => {
@@ -1732,6 +1742,12 @@ async fn run_user(thread: CurrentThread) {
         // taken it in the meantime (`Interrupted::leave`); anything else left
         // in the slot goes back to the program as the `EINTR` it is.
         Interrupted::leave(&mut interrupted, &mut ctx);
+        // `rseq_handle_notify_resume`, last: the CPU it is written for is
+        // the one the thread enters user mode on.
+        if !rseq_resume(&thread, &mut ctx) {
+            thread.put_context(ctx);
+            continue;
+        }
         trace!(
             "go to user: tid = {} pc = {:x} sp = {:x}",
             thread.id(),
@@ -1825,6 +1841,29 @@ async fn run_user(thread: CurrentThread) {
     // something still held kept its user's `RLIMIT_SIGPENDING` spent.
     thread.inner().lock_linux().flush_pending();
     kernel_hal::thread::set_current_thread(None);
+}
+
+/// What a thread with an `rseq` registration needs before it resumes at
+/// `ctx` (see [`linux_syscall::rseq_before_user`]): `false` when it gets
+/// `SIGSEGV` for a broken registration or critical section instead
+/// (`force_sigsegv`), which the next pass of the run loop delivers.
+fn rseq_resume(thread: &CurrentThread, ctx: &mut UserContext) -> bool {
+    let ip = ctx.get_field(UserContextField::InstrPointer);
+    match linux_syscall::rseq_before_user(&thread.inner(), ip) {
+        linux_syscall::RseqResume::Continue => true,
+        linux_syscall::RseqResume::At(to) => {
+            ctx.set_field(UserContextField::InstrPointer, to);
+            true
+        }
+        linux_syscall::RseqResume::Segv => {
+            force_fault_signal(
+                thread,
+                Signal::SIGSEGV,
+                SigInfo::from_kernel(Signal::SIGSEGV),
+            );
+            false
+        }
+    }
 }
 
 /// `handle_signal` is done with a signal it ran no handler for: the ones it
@@ -2972,6 +3011,16 @@ async fn handle_user_trap(
     resume: &mut Option<Box<UserContext>>,
 ) -> ZxResult<Option<Interrupted>> {
     let reason = ctx.trap_reason();
+    // An interrupt or exception taken in user mode -- a tick, a
+    // preemption, a fault -- is what ends an `rseq` critical section
+    // (`rseq_preempt`); a syscall is not.
+    if !matches!(reason, TrapReason::Syscall) {
+        if let Some(ext) = thread.inner().linux_ext() {
+            if ext.rseq_is_on() {
+                ext.rseq_kick();
+            }
+        }
+    }
     if let TrapReason::Syscall = reason {
         let num = syscall_num(&ctx);
         let args = syscall_args(&ctx);

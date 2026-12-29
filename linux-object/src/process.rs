@@ -75,6 +75,12 @@ mod mm_share;
 mod thread_creds;
 pub use capabilities::*;
 pub use mm_share::AspaceLock;
+/// The per-process knobs of the address space: core dump filter, range
+/// attributes, the futex tables' lookups.
+mod mm_knobs;
+/// Locks and memory policies of address ranges.
+pub mod vm_attrs;
+pub use mm_knobs::CoredumpFilter;
 mod acl_access;
 /// `oom_score_adj` and its floor, for `/proc/<pid>/oom_score_adj`.
 mod oom;
@@ -626,6 +632,13 @@ impl NewChild for Process {
                     // zero-thread teardown and removes it from the Job.
                     new_proc.exit(0);
                     return Err(error);
+                }
+                // `dup_mmap` copies no `VM_DONTCOPY` VMA (`MADV_DONTFORK`).
+                let skipped = parent
+                    .linux()
+                    .with_mm_attrs(|a| a.dontfork.pieces(0, usize::MAX));
+                for (start, end, ()) in skipped {
+                    let _ = new_proc.vmar().unmap_why(start, end - start, "dontfork");
                 }
                 new_proc
             }
@@ -1319,6 +1332,14 @@ struct LinuxProcessInner {
     sigreturn_trampoline: usize,
     /// What it asks of an OOM killer (`signal->oom_score_adj`).
     oom: OomAdj,
+    /// What a core dump of it would hold (`mm->flags & MMF_DUMP_FILTER_MASK`,
+    /// `/proc/<pid>/coredump_filter`). Nothing here dumps core, but the
+    /// value is the program's to set and read back, a fork copies it with
+    /// the address space and an exec keeps it.
+    coredump_filter: CoredumpFilter,
+    /// What its VMAs would carry in their flags and policy on Linux: see
+    /// [`vm_attrs`].
+    mm_attrs: vm_attrs::MmAttrs,
     /// Current Working Directory
     ///
     /// Omit leading '/'. The path of [`Self::working_directory`], which is
@@ -2092,31 +2113,6 @@ impl LinuxProcess {
         let mut inner = self.inner.lock();
         inner.membarrier |= cmds;
         inner.membarrier
-    }
-
-    /// Get futex object.
-    ///
-    /// Returns `None` if `uaddr` is null or not aligned for an `AtomicI32`;
-    /// dereferencing such an address would otherwise fault or be undefined
-    /// behaviour.
-    #[allow(unsafe_code)]
-    pub fn get_futex(&self, uaddr: VirtAddr) -> Option<Arc<Futex>> {
-        if uaddr == 0 || !uaddr.is_multiple_of(core::mem::align_of::<AtomicI32>()) {
-            return None;
-        }
-        // The table's sweep hands its victims out rather than dropping them in
-        // place, so they go with the futex lock released: see
-        // `FutexTable::get_or_create`.
-        let mut swept = Vec::new();
-        let futex = self.live_mm()?.futexes.lock().get_or_create(
-            uaddr,
-            // By address: no `&'static` reference to a user word, which the
-            // user can unmap at any time (see `Futex::new_at`).
-            || Futex::new_at(uaddr),
-            &mut swept,
-        );
-        drop(swept);
-        Some(futex)
     }
 
     /// Get lowest free fd
@@ -4665,6 +4661,9 @@ impl LinuxProcessInner {
         // `cap_bprm_creds_from_file`: `SECBIT_KEEP_CAPS` does not survive an
         // exec, privileged or not.
         self.keep_caps = false;
+        // The new address space has no locked range and no policy, and
+        // `mm_alloc` starts its `def_flags` empty: `MCL_FUTURE` goes too.
+        self.mm_attrs = vm_attrs::MmAttrs::default();
         self.membarrier = 0;
 
         // `begin_new_exec()`, under the comment "Figure out dumpability":
@@ -4732,6 +4731,9 @@ impl LinuxProcessInner {
             sigreturn_trampoline: self.sigreturn_trampoline,
             // `copy_signal` copies the adjustment and its floor.
             oom: self.oom,
+            // `mm_init`: `mm->flags = current->mm->flags & MMF_INIT_MASK`.
+            coredump_filter: self.coredump_filter,
+            mm_attrs: self.mm_attrs.forked(),
             current_working_directory: self.current_working_directory.clone(),
             working_directory: self.working_directory.clone(),
             // A copy of the table (`dup_fd`); `CLONE_FILES` shares it instead.
@@ -5481,6 +5483,13 @@ pub fn flush_signal_handlers(table: &mut [SignalAction]) {
             SignalAction::default()
         };
     }
+}
+
+/// `sig_ignored()` for a signal the thread does not block: with this
+/// disposition Linux drops it at send time, so it is never pending and no
+/// `sigtimedwait` sees it.
+pub fn ignored_when_unblocked(action: &SignalAction, signal: LinuxSignal) -> bool {
+    discards_when_pending(action.handler, signal)
 }
 
 /// `do_sigaction` after storing a disposition: when the new one ignores the

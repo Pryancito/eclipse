@@ -558,9 +558,10 @@ fn sysinfo_fills_the_struct_the_caller_gave_it_and_nowhere_is_efault() {
             // just compared against the seed: a kernel that answered a
             // constant would pass a test that only looked for "not what I
             // put there".
+            // Rounded up, so at most one second ahead of the whole seconds.
             let now = timer_now().as_secs();
             assert!(
-                info.uptime <= now && now - info.uptime <= 1,
+                info.uptime <= now + 1 && now + 1 - info.uptime <= 2,
                 "the uptime is not the clock's: {} against {}",
                 info.uptime,
                 now

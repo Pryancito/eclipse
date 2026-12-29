@@ -47,6 +47,7 @@ fn row(start: usize, end: usize, name: &str) -> MappingDump {
         vmo_offset: 0,
         file_offset: 0,
         shared: false,
+        ceiling: MMUFlags::RXW,
         vmo_id: 1,
         name: String::from(name),
     }

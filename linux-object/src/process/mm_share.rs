@@ -80,6 +80,9 @@ pub(crate) struct Mm {
     /// threads of the parent waiting on their own memory. A `CLONE_VM`
     /// child is in the same memory, so it is handed the same table.
     pub(crate) futexes: Mutex<FutexTable>,
+    /// Futexes of shared-kind operations on private memory: see
+    /// [`LinuxProcess::get_shared_kind_futex`].
+    pub(crate) shared_kind_futexes: Mutex<FutexTable>,
     /// `(brk, mapped_brk)`: the program break and the upper bound of the
     /// range actually mapped to back the heap (`sys_brk` reserves in
     /// `BRK_CHUNK` strides, so the second typically trails ahead; 0 means
@@ -92,6 +95,7 @@ impl Mm {
         Arc::new(Mm {
             aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             futexes: Default::default(),
+            shared_kind_futexes: Default::default(),
             brk: spin::Mutex::new(brk),
         })
     }

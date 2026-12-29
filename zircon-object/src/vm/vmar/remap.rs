@@ -127,6 +127,50 @@ impl VmAddressRegion {
             return Ok(old_addr);
         }
 
+        // `vma_to_resize`: what is kept of the old range has to be one VMA,
+        // and Linux splits a VMA where its protection changes -- this kernel
+        // keeps such pages in one mapping, with flags per page. A range
+        // across an `mprotect` boundary is `EFAULT` (`NOT_FOUND` here).
+        let keep_end = old_addr + old_len.min(new_len);
+        let mut uniform: Option<MMUFlags> = None;
+        for mapping in &run {
+            let m = mapping.inner.lock();
+            let start = old_addr.max(m.addr);
+            let end = keep_end.min(m.end_addr());
+            if start >= end {
+                continue;
+            }
+            let first = (start - m.addr) / PAGE_SIZE;
+            for (_, _, flags) in m.flags.slice(first..first + pages(end - start)).runs() {
+                if *uniform.get_or_insert(flags) != flags {
+                    uniform = None;
+                    break;
+                }
+            }
+            if uniform.is_none() {
+                break;
+            }
+        }
+        if uniform.is_none() {
+            drop(run);
+            // `mremap_to` as the kernels before 6.17 do it, the ones whose
+            // version this kernel gives: the target, and the part of the
+            // old range a shrink drops, are unmapped before the range is
+            // found to cross a VMA, and stay unmapped.
+            if let Some(new_addr) = fixed {
+                self.unmap_inner_why(new_addr, new_len, inner, "mremap_fixed_target")?;
+                if new_len < old_len {
+                    self.unmap_inner_why(
+                        old_addr + new_len,
+                        old_len - new_len,
+                        inner,
+                        "mremap_shrink",
+                    )?;
+                }
+            }
+            return Err(ZxError::NOT_FOUND);
+        }
+
         // Each mapping's share of the old range: its piece's start, length,
         // offset into its object and per-page flags (protection state an
         // earlier mprotect applied to a sub-range survives the move).
@@ -175,7 +219,8 @@ impl VmAddressRegion {
                 if backed < new_len {
                     inner.vm_size.room_for(1)?;
                     // Anonymous tail, demand-paged: zero on first touch.
-                    let tail_vmo = discard::paged_like(&last.vmo, pages(delta));
+                    let ends = last_vmo_off + (backed - lead) == last.vmo.len();
+                    let tail_vmo = discard::tail_like(&last.vmo, ends, pages(delta));
                     let tail = VmMapping::new(
                         old_end,
                         delta,
@@ -278,7 +323,8 @@ impl VmAddressRegion {
             inner.insert_mapping(moved);
         }
         if backed < new_len {
-            let tail_vmo = discard::paged_like(&last.vmo, pages(new_len - backed));
+            let ends = last_vmo_off + (backed - lead) == last.vmo.len();
+            let tail_vmo = discard::tail_like(&last.vmo, ends, pages(new_len - backed));
             let tail = VmMapping::new(
                 new_addr + backed,
                 new_len - backed,

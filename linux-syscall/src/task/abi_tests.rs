@@ -32,6 +32,7 @@ const OPTIONS: &[(&str, i32)] = &[
     ("PR_SET_SECUREBITS", 28),
     ("PR_SET_TIMERSLACK", 29),
     ("PR_GET_TIMERSLACK", 30),
+    ("PR_SET_MM", 35),
     ("PR_SET_CHILD_SUBREAPER", 36),
     ("PR_GET_CHILD_SUBREAPER", 37),
     ("PR_SET_NO_NEW_PRIVS", 38),
@@ -153,6 +154,7 @@ fn declared() -> alloc::vec::Vec<(&'static str, i32)> {
         ("PR_SET_SECUREBITS", PR_SET_SECUREBITS),
         ("PR_SET_TIMERSLACK", PR_SET_TIMERSLACK),
         ("PR_GET_TIMERSLACK", PR_GET_TIMERSLACK),
+        ("PR_SET_MM", PR_SET_MM),
         ("PR_SET_CHILD_SUBREAPER", PR_SET_CHILD_SUBREAPER),
         ("PR_GET_CHILD_SUBREAPER", PR_GET_CHILD_SUBREAPER),
         ("PR_SET_NO_NEW_PRIVS", PR_SET_NO_NEW_PRIVS),
@@ -258,5 +260,24 @@ fn the_argument_cap_stays_under_the_stack_and_over_one_long_argument() {
         ARG_MAX >= 32 * PAGE_SIZE,
         "{} leaves no room for one MAX_ARG_STRLEN argument",
         ARG_MAX
+    );
+}
+
+/// gVisor's `InvalidPrSetMM` and `UnshareCapTest/PR_SET_MM`: without
+/// `CAP_SYS_RESOURCE` over the machine `PR_SET_MM` is `EPERM`; the argument
+/// checks come first, and the size query needs no privilege.
+#[test]
+fn pr_set_mm_needs_cap_sys_resource_after_its_argument_checks() {
+    assert_eq!(prctl_set_mm_verdict(0, 0, 0, false), Err(LxError::EPERM));
+    assert_eq!(prctl_set_mm_verdict(0, 0, 0, true), Err(LxError::EINVAL));
+    assert_eq!(prctl_set_mm_verdict(0, 0, 1, false), Err(LxError::EINVAL));
+    assert_eq!(prctl_set_mm_verdict(1, 1, 0, false), Err(LxError::EINVAL));
+    assert_eq!(
+        prctl_set_mm_verdict(PR_SET_MM_AUXV, 1, 0, false),
+        Err(LxError::EPERM)
+    );
+    assert_eq!(
+        prctl_set_mm_verdict(PR_SET_MM_MAP_SIZE, 0, 0, false),
+        Ok(SetMm::MapSize)
     );
 }

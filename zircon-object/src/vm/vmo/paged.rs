@@ -576,6 +576,11 @@ pub struct VMObjectPaged {
     /// only into a hidden node (`create_child`), and the answer then is a
     /// best-effort prefill that finds nothing to do, as it did before.
     may_fill: core::sync::atomic::AtomicBool,
+    /// Bytes of this object known to lie before its file's end, rounded up
+    /// to a page: a fault below it is not past end-of-file and need not ask
+    /// the file. Only grows on a question to the source, and comes down
+    /// with a truncate ([`VMObjectTrait::note_eof`]). 0 for "not asked".
+    eof_hint: core::sync::atomic::AtomicUsize,
 }
 
 /// We always lock the lock before access to the Refcell, so it is actually sync
@@ -976,6 +981,7 @@ impl VMObjectPaged {
             cache_ref,
             fill_epoch: AtomicU64::new(0),
             may_fill: core::sync::atomic::AtomicBool::new(may_fill),
+            eof_hint: core::sync::atomic::AtomicUsize::new(0),
         });
         obj.inner.borrow_mut().self_ref = Arc::downgrade(&obj);
         obj
@@ -1914,6 +1920,48 @@ impl VMObjectTrait for VMObjectPaged {
 
     fn is_borrower(&self) -> bool {
         self.get_inner().cache.is_some()
+    }
+
+    fn borrowed_window(&self) -> Option<(Arc<VmObject>, usize, usize)> {
+        self.get_inner().cache.clone()
+    }
+
+    fn fault_past_eof(&self, page_idx: usize) -> bool {
+        let Some(off) = page_idx.checked_mul(PAGE_SIZE) else {
+            return false;
+        };
+        if off < self.eof_hint.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (source, cache) = {
+            let inner = self.get_inner();
+            (inner.source.clone(), inner.cache.clone())
+        };
+        if let Some(source) = source {
+            // Asked with no lock held: the file's size may be a question to
+            // a filesystem served from userspace.
+            let Some(eof) = source.eof() else {
+                return false;
+            };
+            let end = eof.div_ceil(PAGE_SIZE) * PAGE_SIZE;
+            self.eof_hint.fetch_max(end, Ordering::Relaxed);
+            return off >= end;
+        }
+        if let Some((cache, base, window_end)) = cache {
+            // Past the window it may see, a borrower is demand-zero by
+            // design (an ELF segment's BSS); inside it, the cache's file
+            // decides.
+            return base
+                .checked_add(off)
+                .filter(|&at| at < window_end)
+                .is_some_and(|at| cache.fault_past_eof(at / PAGE_SIZE));
+        }
+        false
+    }
+
+    fn note_eof(&self, len: usize) {
+        self.eof_hint
+            .store(len.div_ceil(PAGE_SIZE) * PAGE_SIZE, Ordering::Relaxed);
     }
 
     fn private_anon_mappings(&self) -> Option<Vec<Arc<VmMapping>>> {
