@@ -28,6 +28,8 @@ const OPTIONS: &[(&str, i32)] = &[
     ("PR_SET_SECCOMP", 22),
     ("PR_CAPBSET_READ", 23),
     ("PR_CAPBSET_DROP", 24),
+    ("PR_GET_SECUREBITS", 27),
+    ("PR_SET_SECUREBITS", 28),
     ("PR_SET_TIMERSLACK", 29),
     ("PR_GET_TIMERSLACK", 30),
     ("PR_SET_CHILD_SUBREAPER", 36),
@@ -37,6 +39,7 @@ const OPTIONS: &[(&str, i32)] = &[
     ("PR_GET_TID_ADDRESS", 40),
     ("PR_SET_THP_DISABLE", 41),
     ("PR_GET_THP_DISABLE", 42),
+    ("PR_CAP_AMBIENT", 47),
 ];
 
 /// Every option code `<linux/prctl.h>` has ever handed out, with the name
@@ -146,6 +149,8 @@ fn declared() -> alloc::vec::Vec<(&'static str, i32)> {
         ("PR_SET_SECCOMP", PR_SET_SECCOMP),
         ("PR_CAPBSET_READ", PR_CAPBSET_READ),
         ("PR_CAPBSET_DROP", PR_CAPBSET_DROP),
+        ("PR_GET_SECUREBITS", PR_GET_SECUREBITS),
+        ("PR_SET_SECUREBITS", PR_SET_SECUREBITS),
         ("PR_SET_TIMERSLACK", PR_SET_TIMERSLACK),
         ("PR_GET_TIMERSLACK", PR_GET_TIMERSLACK),
         ("PR_SET_CHILD_SUBREAPER", PR_SET_CHILD_SUBREAPER),
@@ -155,6 +160,7 @@ fn declared() -> alloc::vec::Vec<(&'static str, i32)> {
         ("PR_GET_TID_ADDRESS", PR_GET_TID_ADDRESS),
         ("PR_SET_THP_DISABLE", PR_SET_THP_DISABLE),
         ("PR_GET_THP_DISABLE", PR_GET_THP_DISABLE),
+        ("PR_CAP_AMBIENT", PR_CAP_AMBIENT),
     ]
 }
 
@@ -188,7 +194,7 @@ fn no_two_prctl_options_share_a_number() {
 /// option, checked against the whole UAPI table rather than a handful of it.
 ///
 /// `every_prctl_option_is_the_number_linux_prctl_h_gives` above says each of
-/// the 21 equals the literal written beside it; this says the same thing from
+/// each equals the literal written beside it; this says the same thing from
 /// the other side, so a new option added here on a number Linux already gave
 /// to something else is caught at the number instead of at the name. A
 /// `prctl` that answers for an option it never implemented is worse than one

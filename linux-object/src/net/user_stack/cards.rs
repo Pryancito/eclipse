@@ -232,6 +232,47 @@ impl Others {
     }
 }
 
+/// The interface a program made whose hardware address is `mac`
+/// (`crate::net::tun`), when there is one.
+fn made_card(mac: [u8; 6]) -> Option<Arc<dyn kernel_hal::drivers::scheme::NetScheme>> {
+    kernel_hal::drivers::all_net()
+        .as_vec()
+        .iter()
+        .find(|card| card.is_virtual() && card.get_mac().0 == mac)
+        .cloned()
+}
+
+/// Give the stack's card `shown` to the interface a program made whose
+/// hardware address is `mac`, when there is one (`false` when not): that
+/// interface is the card, and asks `shown` for its addresses from then
+/// on. Never with the cards' lock held: the interface tells the stack the
+/// addresses it was given before.
+pub fn adopt_virtual(mac: [u8; 6], shown: &Arc<StackCard>) -> bool {
+    match made_card(mac) {
+        Some(made) => {
+            let said: Arc<dyn kernel_hal::drivers::scheme::NetScheme> = shown.clone();
+            made.adopt(Some(said));
+            kernel_hal::klog_info!("stack card: {} is a card of the stack", made.get_ifname());
+            true
+        }
+        None => false,
+    }
+}
+
+/// The interface a program made that was given `shown`, if any, has it no
+/// more.
+fn unadopt(shown: &Option<Arc<StackCard>>) {
+    let Some(shown) = shown else {
+        return;
+    };
+    let mac = shown.get_mac().0;
+    for card in kernel_hal::drivers::all_net().as_vec().iter() {
+        if card.is_virtual() && card.get_mac().0 == mac {
+            card.adopt(None);
+        }
+    }
+}
+
 /// Take `card`'s interface away, if it was shown.
 fn hide(shown: Option<Arc<StackCard>>) {
     if let Some(card) = shown {
@@ -250,6 +291,25 @@ impl StackLink {
             self.address
                 .store(address, core::sync::atomic::Ordering::Release);
         }
+        // A number the stack gives again, to a card that came after one
+        // that is gone (a TUN interface made anew): the old one goes.
+        // Whatever that does to an interface a program made is done with
+        // no lock held: such a card tells the stack its addresses, which
+        // takes this lock again (`configure`).
+        let mut gone = None;
+        if now
+            .get(&card)
+            .is_some_and(|other| card != 0 && other.said.mac != said.mac)
+        {
+            gone = now.remove(&card);
+            self.others.kept.lock().remove(&card);
+        }
+        if let Some(gone) = gone {
+            drop(now);
+            unadopt(&gone.shown);
+            hide(gone.shown);
+            now = self.others.now.lock();
+        }
         if let Some(other) = now.get_mut(&card) {
             if other.said != said {
                 other.said = said;
@@ -267,9 +327,15 @@ impl StackLink {
             Other {
                 said,
                 counted: [0; COUNTS],
-                shown,
+                shown: shown.clone(),
             },
         );
+        drop(now);
+        // A card a program made (TUN, TAP) is shown by itself: it is given
+        // the stack's word of its addresses instead.
+        if let Some(shown) = shown.filter(|_| made_card(said.mac).is_some()) {
+            adopt_virtual(said.mac, &shown);
+        }
     }
 
     /// The stack that serves now gave the kernel its sockets with a card
@@ -387,6 +453,11 @@ impl StackLink {
             .with_more(more)
             .through(wire),
         );
+        // A card a program made (TUN, TAP) is shown by itself, and given
+        // this one once the lock is let go of ([`take_card`]).
+        if made_card(said.mac).is_some() {
+            return Some(shown);
+        }
         if !kernel_hal::drivers::hotplug::add(Device::Net(shown.clone())) {
             return None;
         }

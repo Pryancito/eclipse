@@ -30,6 +30,13 @@ pub trait INode: Any + Sync + Send {
     /// Write bytes at `offset` from `buf`, return the number of bytes written.
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize>;
 
+    /// A `write(2)`: [`Self::write_at`], except that a filesystem that
+    /// keeps an all-zero block of a hole as a hole when it is written back
+    /// (a tmpfs) gives it room when it is written on purpose.
+    fn write_at_dense(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        self.write_at(offset, buf)
+    }
+
     /// Poll the events, return a bitmap of events.
     fn poll(&self) -> Result<PollStatus>;
 
@@ -99,6 +106,33 @@ pub trait INode: Any + Sync + Send {
     /// Move INode `self/old_name` to `target/new_name`.
     /// If `target` equals `self`, do rename.
     fn move_(&self, _old_name: &str, _target: &Arc<dyn INode>, _new_name: &str) -> Result<()> {
+        Err(FsError::NotSupported)
+    }
+
+    /// `fallocate(2)` mode 0 or `FALLOC_FL_KEEP_SIZE` of `len` bytes at
+    /// `offset`: room for the range, reading as zeros, without changing the
+    /// length. `None` where the filesystem does not keep such room.
+    fn preallocate(&self, _offset: usize, _len: usize) -> Option<Result<()>> {
+        None
+    }
+
+    /// The inode flags (`FS_IOC_GETFLAGS`) of a filesystem that keeps them
+    /// itself (a tmpfs); `None` for one that does not.
+    fn fs_flags(&self) -> Option<u32> {
+        None
+    }
+
+    /// Set them (`FS_IOC_SETFLAGS`), the caller having judged who may.
+    /// `OpNotSupported` for a flag the filesystem does not keep.
+    fn set_fs_flags(&self, _flags: u32) -> Option<Result<()>> {
+        None
+    }
+
+    /// `renameat2(RENAME_EXCHANGE)`: swap the entry `name` of this
+    /// directory with the entry `target_name` of `target`, atomically. Both
+    /// must exist. `NotSupported` (the default) is a filesystem that cannot,
+    /// which the caller answers `EINVAL`.
+    fn exchange(&self, _name: &str, _target: &Arc<dyn INode>, _target_name: &str) -> Result<()> {
         Err(FsError::NotSupported)
     }
 
@@ -173,6 +207,14 @@ pub trait INode: Any + Sync + Send {
     /// zeros and is a hole to `SEEK_HOLE`. `None` (the default) leaves the
     /// caller to write zeros over it.
     fn punch_hole(&self, _offset: usize, _len: usize) -> Option<Result<()>> {
+        None
+    }
+
+    /// The extended attributes a filesystem keeps itself (a tmpfs keeps them
+    /// in memory beside the inode, as `simple_xattr` does): `None` (the
+    /// default) is a filesystem without them. The caller has judged the
+    /// namespace, the permission and the read-only mount; this only stores.
+    fn xattr(&self, _call: XattrCall<'_>) -> Option<Result<XattrOut>> {
         None
     }
 
@@ -807,6 +849,54 @@ pub struct FsInfo {
 
 // Note: IOError/NoMemory always lead to a panic since it's hard to recover from it.
 //       We also panic when we can not parse the fs on disk normally
+
+/// Who is told when a filesystem frees an inode that kept extended
+/// attributes ([`set_xattr_gone_hook`]); 0 is nobody.
+static XATTR_GONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Install `hook(dev, ino)`, called by a filesystem that keeps attributes
+/// ([`INode::xattr`]) when it frees an inode that had any: whoever keeps
+/// something about those attributes elsewhere (POSIX ACLs) forgets it.
+pub fn set_xattr_gone_hook(hook: fn(usize, usize)) {
+    XATTR_GONE.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// The inode `(dev, ino)`, which kept attributes, is gone.
+pub fn xattr_gone(dev: usize, ino: usize) {
+    let p = XATTR_GONE.load(core::sync::atomic::Ordering::Acquire);
+    if p != 0 {
+        // SAFETY: only `set_xattr_gone_hook` stores here, and it stores a
+        // `fn(usize, usize)`.
+        let hook: fn(usize, usize) = unsafe { core::mem::transmute(p) };
+        hook(dev, ino);
+    }
+}
+
+/// One `*xattr(2)` call as [`INode::xattr`] receives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XattrCall<'a> {
+    Get(&'a str),
+    /// `flags`: `XATTR_CREATE` (1) refuses a name already there
+    /// (`EntryExist`), `XATTR_REPLACE` (2) a name that is not there
+    /// (`EntryNotFound`, which the caller answers as `ENODATA`).
+    Set {
+        name: &'a str,
+        value: &'a [u8],
+        flags: u32,
+    },
+    List,
+    Remove(&'a str),
+}
+
+/// The answer to an [`XattrCall`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XattrOut {
+    Value(Vec<u8>),
+    /// Every name, each followed by a NUL.
+    Names(Vec<u8>),
+    Done,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum FsError {
     NotSupported,  // E_UNIMP, or E_INVAL

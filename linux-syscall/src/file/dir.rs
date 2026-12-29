@@ -15,7 +15,7 @@ use alloc::string::String;
 use bitflags::bitflags;
 use kernel_hal::user::UserOutPtr;
 use linux_object::error::LxResult;
-use linux_object::fs::vfs::{FileType, INode, Metadata};
+use linux_object::fs::vfs::{FileType, INode, Metadata, Walked};
 use linux_object::fs::File;
 
 /// `getcwd(2)`, from the path down: the raw syscall returns the LENGTH of
@@ -168,7 +168,7 @@ impl Syscall<'_> {
         }
         missing_in_proc(&inode)?;
         proc.check_access(&dir_metadata, 0o3, true)?;
-        let create_mode = proc.apply_umask(mkdir_perm(mode));
+        let create_mode = proc.create_mode(&dir_metadata, mkdir_perm(mode));
         let created = inode
             .create(file_name, FileType::Dir, create_mode as u32)
             .map_err(no_such_dir_op)?;
@@ -222,7 +222,7 @@ impl Syscall<'_> {
         {
             return Err(LxError::EPERM);
         }
-        let create_mode = proc.apply_umask(create_perm(mode));
+        let create_mode = proc.create_mode(&dir_metadata, create_perm(mode));
         let rdev = if matches!(file_type, FileType::CharDevice | FileType::BlockDevice) {
             dev
         } else {
@@ -357,8 +357,18 @@ impl Syscall<'_> {
             return Err(LxError::EEXIST);
         }
         missing_in_proc(&new_dir_inode)?;
-        proc.check_access(&new_dir_metadata, 0o3, true)?;
         let metadata = inode.metadata()?;
+        // `may_linkat` (protected hard links, `EPERM`) runs before
+        // `vfs_link`'s `may_create` (`EACCES` on the new parent), and
+        // `vfs_link` refuses a directory (`EPERM`) only after that. A
+        // directory is asked here as what `may_linkat` sees in it: something
+        // that is not a regular file, fine only for its owner.
+        let mut as_linkat = metadata.clone();
+        if as_linkat.type_ == FileType::Dir {
+            as_linkat.type_ = FileType::SymLink;
+        }
+        proc.check_link(&as_linkat)?;
+        proc.check_access(&new_dir_metadata, 0o3, true)?;
         proc.check_link(&metadata)?;
         // `vfs_link`: a file with no name left stays without one, unless it
         // is an `O_TMPFILE` that may still be named (`I_LINKABLE`).
@@ -409,14 +419,18 @@ impl Syscall<'_> {
         // has to say "No such file or directory", so every script with the
         // usual "already gone, fine" branch on `ENOENT` took the error branch.
         let file_inode = dir_inode.find(file_name)?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
         let file_metadata = file_inode.metadata()?;
-        unlinkat_type_check(
-            remove_dir,
-            file_metadata.type_ == FileType::Dir,
-            has_trailing_slash(path),
-        )?;
+        let is_dir = file_metadata.type_ == FileType::Dir;
+        // `unlink("f/")` is `do_unlinkat`'s `slashes:`, before `vfs_unlink`.
+        if !remove_dir && !is_dir && has_trailing_slash(path) {
+            return Err(LxError::ENOTDIR);
+        }
+        // `may_delete`: write permission, then the sticky bit, and only then
+        // the type (`EISDIR`/`ENOTDIR`): a stranger in `/tmp` is told `EPERM`
+        // whatever the name is.
+        proc.check_access(&dir_metadata, 0o3, true)?;
         proc.check_sticky(&dir_metadata, &file_metadata)?;
+        unlinkat_type_check(remove_dir, is_dir, has_trailing_slash(path))?;
         if !remove_dir {
             self.hunter_allows_unlink(&dir_walked, file_name)?;
         }
@@ -469,6 +483,11 @@ impl Syscall<'_> {
         check_rename_flags(flags)?;
 
         let proc = self.linux_process();
+        // `do_renameat2`: a whiteout is a device node, so it needs what
+        // `mknod` of one needs, before any name is looked up.
+        if flags & RENAME_WHITEOUT != 0 && !proc.capable(linux_object::process::CAP_MKNOD) {
+            return Err(LxError::EPERM);
+        }
         let (old_dir_path, old_last) = last_component(oldpath)?;
         let (new_dir_path, new_last) = last_component(newpath)?;
         let old_file_name = old_last.to_rename()?;
@@ -501,6 +520,33 @@ impl Syscall<'_> {
             return Err(LxError::EEXIST);
         }
         let old_metadata = old_inode.metadata()?;
+        if flags & RENAME_EXCHANGE != 0 {
+            let Some(new_inode) = new_inode else {
+                return Err(LxError::ENOENT);
+            };
+            return self.rename_exchange(
+                (
+                    &old_dir_inode,
+                    &old_dir_metadata,
+                    &old_dir_walked,
+                    old_file_name,
+                    &old_metadata,
+                ),
+                (
+                    &new_dir_inode,
+                    &new_dir_metadata,
+                    &new_dir_walked,
+                    new_file_name,
+                    &new_inode.metadata()?,
+                ),
+            );
+        }
+        if flags & RENAME_WHITEOUT != 0
+            && old_dir_inode.fs().info().ftype != rcore_fs::vfs::TMPFS_MAGIC
+        {
+            // Only a filesystem that can hold a whiteout takes one.
+            return Err(LxError::EINVAL);
+        }
         rename_slash_check(
             old_metadata.type_ == FileType::Dir,
             has_trailing_slash(oldpath),
@@ -539,6 +585,11 @@ impl Syscall<'_> {
         old_dir_inode
             .move_(old_file_name, &new_dir_inode, new_file_name)
             .map_err(no_such_dir_op)?;
+        if flags & RENAME_WHITEOUT != 0 {
+            // The whiteout: a character device 0:0 where the source was.
+            let w = old_dir_inode.create2(old_file_name, FileType::CharDevice, 0, 0)?;
+            proc.initialize_created_metadata(&w, Some(&old_dir_metadata), 0, false)?;
+        }
         linux_object::fs::dcache_invalidate_name(&old_dir_inode, old_file_name);
         linux_object::fs::dcache_invalidate_name(&new_dir_inode, new_file_name);
         super::inotify_hooks::moved(
@@ -548,6 +599,46 @@ impl Syscall<'_> {
             new_file_name,
             replaced,
         );
+        Ok(0)
+    }
+
+    /// `renameat2(RENAME_EXCHANGE)`: the two names trade what they name.
+    /// Both sides are asked what a rename asks of a source (`may_delete`
+    /// and the sticky rule, and write permission on a directory that
+    /// changes parent), since each one leaves its directory.
+    #[allow(clippy::type_complexity)]
+    fn rename_exchange(
+        &self,
+        old: (&Arc<dyn INode>, &Metadata, &Walked, &str, &Metadata),
+        new: (&Arc<dyn INode>, &Metadata, &Walked, &str, &Metadata),
+    ) -> SysResult {
+        let (old_dir, old_dir_meta, old_walked, old_name, old_meta) = old;
+        let (new_dir, new_dir_meta, new_walked, new_name, new_meta) = new;
+        if (old_meta.dev, old_meta.inode) == (new_meta.dev, new_meta.inode) {
+            return Ok(0);
+        }
+        // Neither may become its own descendant.
+        if old_meta.type_ == FileType::Dir && is_same_or_below(new_dir, old_meta)? {
+            return Err(LxError::EINVAL);
+        }
+        if new_meta.type_ == FileType::Dir && is_same_or_below(old_dir, new_meta)? {
+            return Err(LxError::EINVAL);
+        }
+        let proc = self.linux_process();
+        proc.check_access(old_dir_meta, 0o3, true)?;
+        proc.check_access(new_dir_meta, 0o3, true)?;
+        proc.check_rename(old_dir_meta, old_meta, new_dir_meta, None)?;
+        proc.check_rename(new_dir_meta, new_meta, old_dir_meta, None)?;
+        self.hunter_allows_rename(old_walked, old_name, new_walked, new_name)?;
+        self.hunter_allows_rename(new_walked, new_name, old_walked, old_name)?;
+        old_dir
+            .exchange(old_name, new_dir, new_name)
+            .map_err(|e| match e {
+                FsError::NotSupported => LxError::EINVAL,
+                e => no_such_dir_op(e),
+            })?;
+        linux_object::fs::dcache_invalidate_name(old_dir, old_name);
+        linux_object::fs::dcache_invalidate_name(new_dir, new_name);
         Ok(0)
     }
 
@@ -1767,9 +1858,6 @@ fn check_rename_flags(flags: usize) -> SysResult {
     if flags & RENAME_EXCHANGE != 0 && flags & (RENAME_NOREPLACE | RENAME_WHITEOUT) != 0 {
         return Err(LxError::EINVAL);
     }
-    if flags & (RENAME_EXCHANGE | RENAME_WHITEOUT) != 0 {
-        return Err(LxError::EINVAL);
-    }
     Ok(0)
 }
 
@@ -1778,16 +1866,21 @@ mod rename_flag_tests {
     use super::*;
 
     #[test]
-    fn plain_and_noreplace_are_accepted() {
-        assert_eq!(check_rename_flags(0), Ok(0));
-        assert_eq!(check_rename_flags(RENAME_NOREPLACE), Ok(0));
+    fn every_flag_alone_and_whiteout_with_noreplace_are_accepted() {
+        for flags in [
+            0,
+            RENAME_NOREPLACE,
+            RENAME_EXCHANGE,
+            RENAME_WHITEOUT,
+            RENAME_WHITEOUT | RENAME_NOREPLACE,
+        ] {
+            assert_eq!(check_rename_flags(flags), Ok(0), "{flags:#x}");
+        }
     }
 
     #[test]
-    fn unsupported_and_invalid_combinations_are_einval() {
+    fn invalid_combinations_are_einval() {
         for flags in [
-            RENAME_EXCHANGE,
-            RENAME_WHITEOUT,
             RENAME_EXCHANGE | RENAME_NOREPLACE,
             RENAME_EXCHANGE | RENAME_WHITEOUT,
             1 << 3,

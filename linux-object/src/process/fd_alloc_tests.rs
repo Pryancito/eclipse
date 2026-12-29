@@ -293,6 +293,7 @@ fn a_forked_child_sees_its_parent_hole() {
             exit_path: Default::default(),
             exit_stage: Default::default(),
             exited_leader: Default::default(),
+            aio: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: Default::default(),
             _slot: crate::thread::ProcSlot::take(),

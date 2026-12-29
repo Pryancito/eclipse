@@ -383,6 +383,11 @@ pub const OP_LISTEN6ONLY: u32 = 23;
 /// of a stack that has said nothing for a while, to tell a quiet stack from
 /// a hung one ([`Serving::ping`]).
 pub const OP_PING: u32 = 41;
+/// `CARDS` (kernel to stack, nothing after the header): the kernel has a
+/// card to lend that it did not have when the stack started -- a TUN or
+/// TAP interface that came up (`crate::net::tun`) -- and the stack borrows
+/// what it finds, as it did at its start.
+pub const OP_CARDS: u32 = 42;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
@@ -1935,6 +1940,18 @@ impl zcore_drivers::net::stack_card::Wire for StackLink {
     fn configure(&self, card: u64, change: zcore_drivers::net::stack_card::Change) -> bool {
         StackLink::configure(self, card, change)
     }
+}
+
+/// Tell the stack that serves this machine there is a card to borrow
+/// ([`OP_CARDS`]). Nothing happens where no stack runs: the card waits for
+/// the next one, which borrows it at its start.
+/// Whether a stack process serves now.
+pub fn serves() -> bool {
+    machine().current().is_some()
+}
+
+pub fn cards_arrived() {
+    let _ = machine().tell(header(OP_CARDS, 0, 0), true);
 }
 
 /// Tell the stack that serves this machine whether to say the frames its

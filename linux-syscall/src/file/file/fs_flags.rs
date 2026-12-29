@@ -1,0 +1,112 @@
+//! `chattr` and `xfs_io -c chattr` on a tmpfs.
+
+use kernel_hal::user::{UserInPtr, UserOutPtr};
+use linux_object::error::{LxError, LxResult};
+use linux_object::fs::File;
+use linux_object::process::LinuxProcess;
+
+/// `FS_IOC_GETFLAGS`/`SETFLAGS` (`chattr`) and `FS_IOC_FSGETXATTR`/
+/// `FSSETXATTR` (`xfs_io -c chattr`) on a filesystem that keeps the flags
+/// itself (a tmpfs, `shmem_fileattr_get/set`). `None` for any other file
+/// or ioctl.
+pub(super) fn fs_flags_ioctl(
+    proc: &LinuxProcess,
+    file: &File,
+    cmd: u32,
+    arg: usize,
+) -> Option<LxResult<usize>> {
+    const FS_IOC_GETFLAGS: u32 = 0x8008_6601;
+    const FS_IOC_SETFLAGS: u32 = 0x4008_6602;
+    const FS_IOC32_GETFLAGS: u32 = 0x8004_6601;
+    const FS_IOC32_SETFLAGS: u32 = 0x4004_6602;
+    const FS_IOC_FSGETXATTR: u32 = 0x801c_581f;
+    const FS_IOC_FSSETXATTR: u32 = 0x401c_5820;
+    const FS_IMMUTABLE_FL: u32 = 0x10;
+    const FS_APPEND_FL: u32 = 0x20;
+    const FS_NODUMP_FL: u32 = 0x40;
+    const FS_NOATIME_FL: u32 = 0x80;
+    // `struct fsxattr` flags, in the same order of meaning.
+    const XFLAGS: [(u32, u32); 4] = [
+        (0x8, FS_IMMUTABLE_FL),
+        (0x10, FS_APPEND_FL),
+        (0x40, FS_NOATIME_FL),
+        (0x80, FS_NODUMP_FL),
+    ];
+    if ![
+        FS_IOC_GETFLAGS,
+        FS_IOC_SETFLAGS,
+        FS_IOC32_GETFLAGS,
+        FS_IOC32_SETFLAGS,
+        FS_IOC_FSGETXATTR,
+        FS_IOC_FSSETXATTR,
+    ]
+    .contains(&cmd)
+    {
+        return None;
+    }
+    let inode = file.inode();
+    let old = inode.fs_flags()?;
+    Some((|| {
+        let to_x = |f: u32| {
+            XFLAGS
+                .iter()
+                .filter(|(_, fl)| f & fl != 0)
+                .fold(0, |a, (x, _)| a | x)
+        };
+        match cmd {
+            FS_IOC_GETFLAGS | FS_IOC32_GETFLAGS => {
+                UserOutPtr::<u32>::from(arg).write(old)?;
+                return Ok(0);
+            }
+            FS_IOC_FSGETXATTR => {
+                let mut out = [0u8; 28];
+                out[..4].copy_from_slice(&to_x(old).to_ne_bytes());
+                UserOutPtr::<u8>::from(arg).write_array(&out)?;
+                return Ok(0);
+            }
+            _ => {}
+        }
+        let new = if cmd == FS_IOC_FSSETXATTR {
+            let raw = UserInPtr::<u8>::from(arg).read_array(28)?;
+            let x = u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let extsize = u32::from_ne_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let projid = u32::from_ne_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            let cowext = u32::from_ne_bytes([raw[16], raw[17], raw[18], raw[19]]);
+            let known = XFLAGS.iter().fold(0, |a, (xf, _)| a | xf);
+            if x & !known != 0 || extsize != 0 || projid != 0 || cowext != 0 {
+                return Err(LxError::EOPNOTSUPP);
+            }
+            // The flags of the other interface that this one does not
+            // name stay as they are.
+            let named = FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL;
+            XFLAGS
+                .iter()
+                .filter(|(xf, _)| x & xf != 0)
+                .fold(old & !named, |a, (_, fl)| a | fl)
+        } else {
+            UserInPtr::<u32>::from(arg).read()?
+        };
+        // `vfs_fileattr_set`: the owner or `CAP_FOWNER`, a writable mount,
+        // and `CAP_LINUX_IMMUTABLE` to touch either of the two strong flags.
+        let meta = inode.metadata()?;
+        if proc.credentials().fsuid != meta.uid as u32
+            && !proc.capable(linux_object::process::CAP_FOWNER)
+        {
+            return Err(LxError::EPERM);
+        }
+        if linux_object::fs::path_is_read_only(file.path()) {
+            return Err(LxError::EROFS);
+        }
+        if (old ^ new) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0
+            && !proc.capable(linux_object::process::CAP_LINUX_IMMUTABLE)
+        {
+            return Err(LxError::EPERM);
+        }
+        // `shmem_fileattr_set`: any other flag is `EOPNOTSUPP`.
+        match inode.set_fs_flags(new) {
+            Some(Ok(())) => Ok(0),
+            Some(Err(e)) => Err(e.into()),
+            None => Err(LxError::ENOTTY),
+        }
+    })())
+}

@@ -45,16 +45,22 @@ use de_thread::kill_siblings;
 mod kcmp;
 /// `process_vm_readv(2)` and `process_vm_writev(2)`.
 mod process_vm;
+/// `ptrace(2)`.
+mod ptrace;
 /// `struct sched_attr` in and out.
 mod sched_attr;
 mod sched_task;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
 mod fork_start;
+/// The keep-caps, securebits and ambient `prctl` options.
+mod prctl_caps;
 /// `seccomp(2)`.
 mod seccomp;
+mod thread_start;
 /// `unshare(2)` without namespaces.
 mod unshare;
+use prctl_caps::{PR_CAP_AMBIENT, PR_GET_SECUREBITS, PR_SET_SECUREBITS};
 use sched_attr::*;
 
 const P_ALL: i32 = 0;
@@ -94,6 +100,8 @@ const PR_SET_PDEATHSIG: i32 = 1;
 const PR_GET_PDEATHSIG: i32 = 2;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_DUMPABLE: i32 = 3;
+/// Yama: who may trace this process (`PR_SET_PTRACER`).
+const PR_SET_PTRACER: i32 = 0x5961_6d61;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_SET_DUMPABLE: i32 = 4;
 /// See [`PR_SET_PDEATHSIG`].
@@ -488,6 +496,17 @@ enum ChildOf {
     CallersParent,
 }
 
+impl ChildOf {
+    /// The clone flags `ptrace` tells a fork from a clone by: the exit
+    /// signal (`CSIGNAL`).
+    fn trace_flags(&self) -> u64 {
+        match *self {
+            ChildOf::Caller(sig) => sig as u64,
+            ChildOf::CallersParent => linux_object::signal::Signal::SIGCHLD as u64,
+        }
+    }
+}
+
 /// The words a fork-like clone writes into the caller's memory: the pidfd's
 /// number (`CLONE_PIDFD`) and the child's tid (`CLONE_PARENT_SETTID`).
 /// Linux writes both once the child exists and before it runs, in
@@ -746,6 +765,7 @@ impl Syscall<'_> {
             child_of,
             words,
             &mut reserved,
+            child_of.trace_flags(),
         )?;
         info!("fork: {} -> {}", self.zircon_process().id(), new_proc.id());
         Ok((new_proc, tid))
@@ -781,8 +801,14 @@ impl Syscall<'_> {
             child_of,
             words,
             &mut reserved,
+            child_of.trace_flags() | CloneFlags::VFORK.bits() as u64,
         )?;
         drop(reserved);
+        // The tracer hears of the child before this thread waits for it.
+        let traced = linux_object::process::ptrace::any_traced();
+        if traced {
+            linux_object::process::ptrace::clone_event_stop(&self.thread.inner()).await;
+        }
 
         let new_proc_obj: Arc<dyn KernelObject> = new_proc.clone();
         info!(
@@ -804,6 +830,11 @@ impl Syscall<'_> {
             new_proc_obj.wait_signal(Signal::USER_SIGNAL_0 | Signal::PROCESS_TERMINATED),
         )
         .await;
+        if traced {
+            let vpid = self.linux_process().pid_vnr(new_proc.id());
+            linux_object::process::ptrace::vfork_done_stop(&self.thread.inner(), vpid as KoID)
+                .await;
+        }
         Ok((new_proc, tid))
     }
 
@@ -1129,6 +1160,10 @@ impl Syscall<'_> {
         // put every thread in a sandbox between the copy above and here.
         self.linux_process().give_seccomp(self.thread, &new_thread);
         let tid = new_thread.id();
+        // `copy_creds`: the new thread starts with this thread's own
+        // credentials, which may not be the process's (`thread_creds`).
+        self.linux_process()
+            .thread_inherits_creds(self.thread.id(), tid);
         // Everything from here to `start` can fail, and every one of those
         // failures is on a pointer or a context userspace chose. A thread that
         // was created and never started is a thread nobody ever takes out of
@@ -1180,72 +1215,6 @@ impl Syscall<'_> {
     /// context, honour the TID bookkeeping flags, and start it.
     ///
     /// Split out so that every `?` in it is a failure the caller can undo --
-    /// Give the child the thread pointer its ABI means by `newtls`.
-    ///
-    /// For a native process that word **is** the thread pointer, and this is
-    /// the `set_field` it always was. For a **32-bit** one it is a pointer to
-    /// a `struct user_desc`, because i386 keeps its thread pointer in a
-    /// segment base and not in an MSR: the sixteen bytes have to be read and
-    /// turned into a descriptor in the child's own slots. Writing the word
-    /// itself there would give the thread a `%gs` base of whatever address
-    /// the descriptor happened to live at.
-    ///
-    /// Linux draws the same line in the same place: `copy_thread` calls the
-    /// architecture's `set_new_tls`, which for a 32-bit task is
-    /// `do_set_thread_area`. See [`crate::compat32::tls`].
-    fn set_child_thread_pointer(
-        &self,
-        new_ctx: &mut kernel_hal::context::UserContext,
-        newtls: usize,
-    ) -> LxResult<()> {
-        #[cfg(target_arch = "x86_64")]
-        if self.linux_process().abi().is_32bit() {
-            return crate::compat32::tls::install_child_compat_tls(new_ctx, newtls);
-        }
-        new_ctx.set_field(UserContextField::ThreadPointer, newtls);
-        Ok(())
-    }
-
-    /// The context a new thread starts with: this thread's, with the stack,
-    /// the thread pointer and the return value its ABI asks for.
-    ///
-    /// Its own function so that a test can ask what a thread WOULD start
-    /// with without starting one. A started thread runs the caller's context
-    /// on the host's executor, which in a test is the test harness itself:
-    /// the only honest unit claim about a thread is the context it is handed,
-    /// and the end-to-end claim belongs to the probe (`tools/i386-hello`,
-    /// step 91, where a 32-bit thread really runs on a stack of its own).
-    ///
-    /// Everything a thread inherits is in `context_cloned`, and for a 32-bit
-    /// process that includes the one bit that decides how it comes back:
-    /// `compat32`, which is what `iret` reads to enter compatibility mode.
-    /// A thread of a 32-bit process whose context lost it would return to
-    /// ring 3 in 64-bit mode and decode its own first instruction as
-    /// something else.
-    pub(crate) fn thread_start_context(
-        &self,
-        clone_flags: CloneFlags,
-        newsp: usize,
-        newtls: usize,
-    ) -> LxResult<kernel_hal::context::UserContext> {
-        let mut new_ctx = self.thread.context_cloned()?;
-        new_ctx.set_field(UserContextField::StackPointer, newsp);
-        if clone_flags.contains(CloneFlags::SETTLS) {
-            self.set_child_thread_pointer(&mut new_ctx, newtls)?;
-        }
-        new_ctx.set_field(UserContextField::ReturnValue, 0);
-        // A FreeBSD child returns 0 in %rax, 1 in %rdx and a clear carry flag
-        // (cpu_fork, sys/amd64/amd64/vm_machdep.c). libc's fork() stub branches
-        // on carry, so a stale CF inherited from the parent's context would make
-        // the child believe fork() failed. Linux needs only %rax = 0.
-        #[cfg(target_arch = "x86_64")]
-        if self.linux_process().abi() == linux_object::process::Abi::Freebsd {
-            let g = new_ctx.general_mut();
-            g.rdx = 1;
-            g.rflags &= !1;
-        }
-        Ok(new_ctx)
-    }
 
     /// see there for what a created-but-never-started thread costs.
     #[allow(clippy::too_many_arguments)]
@@ -1296,6 +1265,15 @@ impl Syscall<'_> {
         }
         if clone_flags.contains(CloneFlags::CHILD_CLEARTID) {
             new_thread.set_tid_address(child_tid);
+        }
+        // A tracer that follows clones has the new thread from its first
+        // instruction.
+        if linux_object::process::ptrace::any_traced() {
+            linux_object::process::ptrace::on_clone(
+                &self.thread.inner(),
+                new_thread,
+                clone_flags.bits() as u64,
+            );
         }
         new_thread.start(self.thread_fn).inspect_err(|_| {
             if let Some(fd) = pidfd {
@@ -2049,6 +2027,19 @@ impl Syscall<'_> {
         if self.thread.id() != self.zircon_process().id() {
             match self.thread.successor_as_leader() {
                 Ok(leader) => {
+                    // A tracer follows the image to the thread it runs in,
+                    // which goes by the pid (`de_thread`'s `exchange_tids`).
+                    if linux_object::process::ptrace::any_traced() {
+                        linux_object::process::ptrace::exec_successor(
+                            &self.thread.inner(),
+                            &leader,
+                        );
+                    }
+                    linux_object::process::ptrace::yama::leader_replaced(
+                        self.zircon_process().id(),
+                        &self.thread.inner(),
+                        &leader,
+                    );
                     match leader.start_with(
                         |ctx| {
                             ctx.setup_uspace(entry, start_sp, &[arg0, 0, 0]);
@@ -3034,6 +3025,21 @@ impl Syscall<'_> {
                 out.write(proc.pdeathsig() as i32)?;
                 Ok(0)
             }
+            PR_SET_PTRACER => {
+                use linux_object::process::ptrace::yama;
+                let arg = match a2 {
+                    0 | yama::PR_SET_PTRACER_ANY => a2,
+                    pid => {
+                        let nr = self.vpid(pid as i32 as KoID);
+                        if nr == 0 {
+                            return Err(LxError::EINVAL);
+                        }
+                        nr as usize
+                    }
+                };
+                yama::set_ptracer(self.zircon_process().id(), arg)?;
+                Ok(0)
+            }
             PR_GET_DUMPABLE => Ok(proc.dumpable() as usize),
             PR_SET_DUMPABLE => {
                 // prctl(2): since Linux 2.6.13 only SUID_DUMP_DISABLE (0) and
@@ -3149,11 +3155,8 @@ impl Syscall<'_> {
                 Ok(0)
             }
             PR_GET_THP_DISABLE => Ok(proc.thp_disable() as usize),
-            PR_SET_KEEPCAPS => {
-                proc.set_keep_caps(keepcaps_arg(a2)?);
-                Ok(0)
-            }
-            PR_GET_KEEPCAPS => Ok(proc.keep_caps() as usize),
+            PR_SET_KEEPCAPS | PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_SET_SECUREBITS
+            | PR_CAP_AMBIENT => self.prctl_caps(option, a2, a3, a4, a5),
             _ => {
                 debug!("prctl: unknown option {}", option);
                 Err(LxError::EINVAL)
