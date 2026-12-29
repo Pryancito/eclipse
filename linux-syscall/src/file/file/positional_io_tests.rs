@@ -494,3 +494,29 @@ fn the_descriptor_is_judged_before_the_iovec_array() {
         })
     });
 }
+
+/// A `preadv` of more than one chunk (64 KiB) reads all of it, into two
+/// iovecs split where the chunk is not: it read the first 64 KiB and
+/// answered a short read, which fsx takes for a broken file (xfstests
+/// generic/091 reads 0x14000 at a time).
+#[test]
+fn a_preadv_past_one_chunk_reads_the_whole_request() {
+    let proc = a_process(49_917, "pio-big", "pio_big");
+    let dir_path = String::from("/pio_big");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            let content: alloc::vec::Vec<u8> = (0..0x14000u32).map(|i| (i % 251) as u8).collect();
+            let fd = FileDesc::from(a_file_with(&lp, &dir_path, &content));
+            let mut head = alloc::vec![0u8; 1000];
+            let mut tail = alloc::vec![0u8; 0x14000 - 1000];
+            let set = [an_iovec(&mut head), an_iovec(&mut tail)];
+            let got = sys
+                .sys_preadv(fd, UserInPtr::from(set.as_ptr() as usize), 2, 0)
+                .await;
+            assert_eq!(got, Ok(0x14000), "a short read of a file that holds it all");
+            assert_eq!(&head[..], &content[..1000]);
+            assert_eq!(&tail[..], &content[1000..], "the bytes past the first chunk");
+        })
+    });
+}
