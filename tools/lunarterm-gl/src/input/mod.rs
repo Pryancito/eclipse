@@ -125,6 +125,18 @@ pub trait ActionContext<T: EventListener> {
     fn advance_search_origin(&mut self, _direction: Direction) {}
     fn search_direction(&self) -> Direction;
     fn search_active(&self) -> bool;
+    /// **Lo de Eclipse**: abre el cajetin para que gemma4 explique el ultimo
+    /// bloque que fallo.
+    fn explicar_con_ia(&mut self) {}
+    /// **Lo de Eclipse**: abre el cajetin para pedirle una orden a gemma4.
+    fn proponer_con_ia(&mut self) {}
+    /// **Lo de Eclipse**: si el cajetin se queda las teclas, que entonces no
+    /// llegan a la pty.
+    fn cajetin_se_queda_las_teclas(&self) -> bool {
+        false
+    }
+    /// **Lo de Eclipse**: una tecla para el cajetin.
+    fn tecla_del_cajetin(&mut self, _pulsacion: &crate::cajetin::Pulsacion) {}
     fn on_typing_start(&mut self) {}
     fn toggle_vi_mode(&mut self) {}
     fn inline_search_state(&mut self) -> &mut InlineSearchState;
@@ -179,6 +191,9 @@ impl<T: EventListener> Execute<T> for Action {
                 ctx.on_typing_start();
                 ctx.toggle_vi_mode()
             },
+            // **Lo de Eclipse**: el cajetin de gemma4.
+            Action::ExplicarConIa => ctx.explicar_con_ia(),
+            Action::ProponerConIa => ctx.proponer_con_ia(),
             action @ (Action::ViMotion(_) | Action::Vi(_))
                 if !ctx.terminal().mode().contains(TermMode::VI) =>
             {

@@ -71,6 +71,19 @@ pub struct PtyMarcada<P, T> {
     escaner: Escaner,
     cola: VecDeque<Trozo>,
     arranque: Instant,
+    /// El tubo con el que este envoltorio **se despierta a si mismo**.
+    ///
+    /// Hace falta porque el motor no vuelve a leer hasta que el `Poller` le
+    /// diga que hay algo que leer, y lo que hay pendiente aqui no esta en
+    /// ningun descriptor: esta en `cola`. Sin esto, una tanda que se queda a
+    /// medias (porque la rejilla estaba cogida) **no se entrega nunca mas**
+    /// mientras el programa de dentro no escriba otra cosa, y lo que se ve es
+    /// una pantalla que se para a mitad de una orden. Medido con una foto del
+    /// compositor, que es lo que lo destapo.
+    aviso: Option<(std::io::PipeReader, std::io::PipeWriter)>,
+    /// Si el tubo lleva ya su byte dentro. El `Poller` va por nivel, asi que
+    /// mientras no se saque, el motor vuelve a leer en cada vuelta.
+    avisado: bool,
 }
 
 impl<P, T> PtyMarcada<P, T> {
@@ -86,6 +99,8 @@ impl<P, T> PtyMarcada<P, T> {
             escaner: Escaner::nuevo(),
             cola: VecDeque::new(),
             arranque: Instant::now(),
+            aviso: None,
+            avisado: false,
         }
     }
 
@@ -165,6 +180,31 @@ impl<P, T> PtyMarcada<P, T> {
         puestos
     }
 
+    /// Pone o quita el byte del tubo del aviso segun quede algo en la cola.
+    ///
+    /// Con el byte dentro, el `Poller` (que va por nivel) le dice al motor que
+    /// hay algo que leer en cada vuelta, asi que vuelve a llamar a `read` **con
+    /// la rejilla ya soltada**, que es lo que hacia falta para apuntar la marca
+    /// que quedo pendiente. En cuanto la cola se vacia se saca, o el motor se
+    /// pasaria la vida dando vueltas para nada.
+    fn avisarse(&mut self) {
+        let Some((lectura, escritura)) = self.aviso.as_mut() else {
+            return;
+        };
+        if self.cola.is_empty() {
+            if self.avisado {
+                let mut byte = [0u8; 1];
+                let _ = lectura.read(&mut byte);
+                self.avisado = false;
+            }
+        } else if !self.avisado {
+            // Un solo byte, y el tubo no se llena nunca: por eso no bloquea.
+            if escritura.write_all(&[1]).is_ok() {
+                self.avisado = true;
+            }
+        }
+    }
+
     /// El registro de bloques, para quien pinta.
     #[allow(dead_code, reason = "lo lee la tanda que pinta los bloques, y los tests de aqui")]
     pub fn registro(&self) -> &Arc<FairMutex<Registro>> {
@@ -182,7 +222,16 @@ impl<P: EventedReadWrite, T> EventedReadWrite for PtyMarcada<P, T> {
         interest: Event,
         mode: PollMode,
     ) -> io::Result<()> {
-        unsafe { self.pty.register(poller, interest, mode) }
+        unsafe { self.pty.register(poller, interest, mode)? };
+        // El tubo del aviso entra en el mismo `Poller` **con la misma clave**:
+        // el motor mira la clave del evento para saber que es la pty, asi que
+        // un aviso de aqui le hace leer igual que si hubiera llegado algo por
+        // el descriptor de verdad. La clave es la que el motor acaba de dar, y
+        // por eso no se nombra ningun numero.
+        let (lectura, escritura) = std::io::pipe()?;
+        self.aviso = Some((lectura, escritura));
+        let (lectura, _) = self.aviso.as_ref().expect("acabo de ponerlo");
+        unsafe { poller.add_with_mode(lectura, Event::readable(interest.key), mode) }
     }
 
     fn reregister(
@@ -191,10 +240,19 @@ impl<P: EventedReadWrite, T> EventedReadWrite for PtyMarcada<P, T> {
         interest: Event,
         mode: PollMode,
     ) -> io::Result<()> {
-        self.pty.reregister(poller, interest, mode)
+        self.pty.reregister(poller, interest, mode)?;
+        let Some((lectura, _)) = self.aviso.as_ref() else {
+            return Ok(());
+        };
+        // Al tubo solo se le lee: la escritura es cosa de la pty de verdad.
+        poller.modify_with_mode(lectura, Event::readable(interest.key), mode)
     }
 
     fn deregister(&mut self, poller: &Arc<Poller>) -> io::Result<()> {
+        if let Some((lectura, _)) = self.aviso.as_ref() {
+            poller.delete(lectura)?;
+        }
+        self.aviso = None;
         self.pty.deregister(poller)
     }
 
@@ -221,6 +279,18 @@ impl<P: OnResize, T> OnResize for PtyMarcada<P, T> {
 
 impl<P: EventedReadWrite, T> Read for PtyMarcada<P, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let leido = self.leer(buf);
+        // Lo ultimo de cada lectura, pase lo que pase: dejar el aviso como diga
+        // la cola. Si quedo algo sin entregar, el motor tiene que volver.
+        self.avisarse();
+        leido
+    }
+}
+
+impl<P: EventedReadWrite, T> PtyMarcada<P, T> {
+    /// La lectura de verdad. Envuelta por `Read::read`, que ademas deja puesto
+    /// el aviso.
+    fn leer(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         // 1. Lo primero, la marca que haya quedado pendiente: hasta apuntarla no se entrega nada, o
         //    la fila dejaria de ser la suya.
         if let Some(Trozo::Marca(marca)) = self.cola.front() {

@@ -8,7 +8,9 @@
 name = "lunarterm-gl"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85.0"
+# Alacritty pedia 1.85; aqui 1.87, que es cuando se estabilizo `std::io::pipe`,
+# con el que el envoltorio de la pty se despierta a si mismo (src/pty_marcado.rs).
+rust-version = "1.87.0"
 description = "LunarTerm, el terminal de Eclipse: Alacritty con los bloques y gemma4"
 license = "Apache-2.0"
 # Los de Alacritty, de donde sale casi todo lo que hay aqui.
@@ -42,11 +44,22 @@ libc = "0.2"
 log = { version = "0.4", features = ["std", "serde"] }
 # La paleta del escritorio, la crate sin dependencias.
 lunacolor = { path = "../lunacolor" }
+
+# El cliente de ollama, el mismo que usan Helios y LunarAI: lleva el HTTP, el
+# destroceado del *chunked* de Go (ollama no manda `Content-Length`), la cuenta
+# de fichas y el aviso de avance. **Mismo ollama y mismo gemma4, cargado una
+# sola vez**, asi que la tarjeta no tiene dos modelos dentro.
+# `default-features = false` deja fuera su mitad grafica (wgpu y lo demas).
+helios = { path = "../helios", default-features = false }
 notify = "8.0.0"
 parking_lot = "0.12.0"
 polling = "3.11.0"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# **`preserve_order` no es un detalle**: el esquema que se le manda a ollama es
+# la GRAMATICA con la que el modelo decodifica, y el orden de las claves es el
+# orden en que tiene que escribirlas. Un `serde_json::Map` normal es un
+# `BTreeMap` y las reordena alfabeticamente a nuestras espaldas.
+serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9.25"
 signal-hook = { version = "0.4.3", default-features = false }
 tempfile = "3.12.0"
@@ -63,6 +76,14 @@ png = { version = "0.17.5", default-features = false, optional = true }
 
 [dev-dependencies]
 clap_complete = "4.2.3"
+# `zwp_virtual_keyboard_v1`: un teclado **de verdad** dentro de sway, para que
+# el test teclee `Ctrl+Shift+E` como lo teclearia Moebius. Es el mismo arnes que
+# usan los tests de LunUI y los del otro lunarterm.
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-client = "0.31"
+# El mapa de XKB que hay que subirle al teclado virtual, en Rust puro (lo mismo
+# que usa LunUI; aqui son cuatro lineas copiadas, para no depender de LunUI).
+kbvm = "0.2"
 
 [build-dependencies]
 gl_generator = "0.14.0"

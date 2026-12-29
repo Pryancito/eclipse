@@ -151,3 +151,110 @@ mod tests {
         assert!(!GUION_BASH.contains("[["), "nada de [[ en un fichero de profile.d");
     }
 }
+
+/// Lo que hay que ponerle a bash para que emita las marcas **sin tocar la
+/// maquina**: un fichero de arranque propio y el `--rcfile` que lo lee.
+///
+/// En la imagen de Eclipse el guion va en `/etc/profile.d/`
+/// ([`RUTA_EN_EL_ROOTFS`]) y entonces esto no hace falta para nada: la variable
+/// de guarda del guion impide que se ponga dos veces. Pero quien se construye
+/// el terminal a mano **no tiene ese fichero**, y sin el los bloques no existen:
+/// el terminal se queda en un terminal normal, que es lo que se vio al
+/// probarlo. Asi que lo escribe el mismo.
+pub mod arranque {
+    use std::path::{Path, PathBuf};
+
+    /// La variable que lo apaga, para quien no quiera que le toquen el bash.
+    pub const SIN_MARCAS: &str = "LUNARTERM_SIN_MARCAS";
+
+    /// El contenido del fichero de arranque que se le da a bash.
+    ///
+    /// **Lo primero que hace es leer el `.bashrc` de quien usa el terminal**:
+    /// `--rcfile` lo sustituye, no lo añade, asi que sin esto el indicador, los
+    /// alias y todo lo demas desaparecerian al abrir LunarTerm. Es la diferencia
+    /// entre un terminal con bloques y un terminal que ha roto el bash de
+    /// alguien.
+    pub fn guion(bashrc: &Path) -> String {
+        format!(
+            "# LunarTerm: lo escribe el terminal al arrancar. No se edita a mano.\n# Primero, el \
+             arranque de siempre: `--rcfile` SUSTITUYE al .bashrc.\nif [ -f {rc} ]; then . {rc}; \
+             fi\n\n{guion}",
+            rc = bashrc.display(),
+            guion = super::GUION_BASH
+        )
+    }
+
+    /// Si hay que meterle el guion a este interprete, y donde esta bash.
+    ///
+    /// Dice que no en tres casos, y los tres a proposito:
+    ///
+    /// - **Ya se pidio un programa** (`-e`, o un `shell` en los ajustes): quien lo pide manda, y
+    ///   meterle un `--rcfile` a lo que sea seria romperlo.
+    /// - **El interprete no es bash**: las marcas se montan sobre `PS0`, `PS1` y `PROMPT_COMMAND`,
+    ///   que son suyos. Con otro, el terminal funciona igual pero sin bloques.
+    /// - **Esta apagado** por [`SIN_MARCAS`].
+    pub fn hace_falta(
+        ya_hay_programa: bool,
+        interprete: Option<&str>,
+        apagado: bool,
+    ) -> Option<PathBuf> {
+        if ya_hay_programa || apagado {
+            return None;
+        }
+        let interprete = PathBuf::from(interprete.unwrap_or("/bin/bash"));
+        (interprete.file_name()?.to_str()? == "bash").then_some(interprete)
+    }
+
+    /// Donde se deja el guion: en el directorio de ejecucion de la sesion, que
+    /// es de quien abre el terminal y se vacia al salir.
+    pub fn donde(ejecucion: Option<&str>) -> PathBuf {
+        let base = ejecucion.map_or_else(std::env::temp_dir, PathBuf::from);
+        base.join("lunarterm").join("marcas.bash")
+    }
+}
+
+#[cfg(test)]
+mod tests_de_arranque {
+    use super::arranque::*;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn el_guion_lee_el_bashrc_de_la_persona_antes_que_nada() {
+        let texto = guion(Path::new("/root/.bashrc"));
+        let rc = texto.find("/root/.bashrc").expect("lee el .bashrc");
+        let marcas = texto.find("LUNARTERM_MARCAS").expect("y pone las marcas");
+        assert!(rc < marcas, "primero el suyo, que `--rcfile` lo SUSTITUYE:\n{texto}");
+        assert!(texto.contains("133;C"), "y las marcas son las de verdad");
+    }
+
+    #[test]
+    fn no_se_toca_lo_que_pidio_quien_abre_el_terminal() {
+        assert_eq!(hace_falta(true, Some("/bin/bash"), false), None, "con `-e` no se toca");
+        assert_eq!(hace_falta(false, Some("/bin/bash"), true), None, "ni apagado");
+    }
+
+    #[test]
+    fn solo_bash_lleva_marcas() {
+        assert_eq!(hace_falta(false, Some("/bin/bash"), false), Some(PathBuf::from("/bin/bash")));
+        assert_eq!(
+            hace_falta(false, Some("/usr/local/bin/bash"), false),
+            Some(PathBuf::from("/usr/local/bin/bash")),
+            "donde este"
+        );
+        // Un `zsh` tambien sabe OSC 133, pero con otras variables: lo que hay
+        // escrito aqui es de bash, y meterselo a zsh es romperlo.
+        assert_eq!(hace_falta(false, Some("/bin/zsh"), false), None);
+        assert_eq!(hace_falta(false, Some("/bin/sh"), false), None);
+    }
+
+    #[test]
+    fn el_guion_va_en_el_directorio_de_la_sesion() {
+        assert_eq!(
+            donde(Some("/run/user/1000")),
+            PathBuf::from("/run/user/1000/lunarterm/marcas.bash")
+        );
+        // Sin directorio de ejecucion, el temporal: un fichero que no se puede
+        // escribir dejaria el terminal sin bloques y sin decir por que.
+        assert!(donde(None).ends_with("lunarterm/marcas.bash"));
+    }
+}

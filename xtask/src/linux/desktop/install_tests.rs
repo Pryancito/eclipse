@@ -557,6 +557,30 @@ fn installed_elsewhere() -> String {
         // LunarAI: the binary `lunarai` is named by Super+J (through the box
         // of Helios) and installed from `linux/lunarai.rs`, same as above.
         + &source("xtask/src/linux/lunarai.rs")
+        // LunarTerm: el binario `lunarterm` lo nombra su entrada de menu y
+        // lo instala `linux/lunarterm.rs`, igual que los dos de arriba.
+        + &source("xtask/src/linux/lunarterm.rs")
+}
+
+/// **La entrada de menu de LunarTerm se instala de verdad.**
+///
+/// `lunarterm.rs` la escribe, pero una funcion escrita y nunca llamada es
+/// exactamente lo mismo que no tenerla, y ya ha pasado en este terminal: la
+/// llamada que le mete a bash el guion de las marcas estuvo definida y sin
+/// llamar hasta que una prueba la busco. Esto mira la raiz que deja
+/// `desktop::install`, que es la que acaba en la imagen.
+#[test]
+fn el_terminal_de_eclipse_tiene_su_entrada_de_menu() {
+    let d = installed();
+    let entrada = "root/.local/share/applications/lunarterm.desktop";
+    assert!(
+        d.files.iter().any(|f| f == entrada),
+        "la entrada de LunarTerm no la instala nadie"
+    );
+    let texto = fs::read_to_string(d.root.join(entrada)).unwrap();
+    // El `app_id` con el que el terminal se presenta al compositor: por ahi
+    // empareja labwc la ventana con su icono y con esta entrada.
+    assert!(texto.contains("StartupWMClass=lunarterm"), "{texto}");
 }
 
 /// And the other way round: a wrapper nothing names is dead weight in the

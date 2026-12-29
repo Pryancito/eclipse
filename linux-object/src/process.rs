@@ -38,8 +38,8 @@ mod arg_area;
 pub mod exec_gate;
 /// The thread a child was forked by, and what its exit tells the child.
 mod forking_thread;
-pub mod remote_memory;
 pub mod ptrace;
+pub mod remote_memory;
 /// Linux syscalls answered by a userspace server.
 pub mod syscall_redirect;
 pub use forking_thread::forget_forking_thread;
@@ -68,14 +68,18 @@ pub use child_usage::ChildCpu;
 pub use orphan_group::*;
 /// The capability sets and the rules that move them.
 mod capabilities;
+mod clone_share;
 mod fd_table;
+mod fs_share;
+mod mm_share;
 mod thread_creds;
 pub use capabilities::*;
-/// Locks and memory policies of address ranges.
-pub mod vm_attrs;
+pub use mm_share::AspaceLock;
 /// The per-process knobs of the address space: core dump filter, range
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
+/// Locks and memory policies of address ranges.
+pub mod vm_attrs;
 pub use mm_knobs::CoredumpFilter;
 mod acl_access;
 /// `oom_score_adj` and its floor, for `/proc/<pid>/oom_score_adj`.
@@ -385,14 +389,10 @@ impl ProcessExt for Process {
                         // And a leader that exited first: a `Thread`, which
                         // holds this process too (`exited_leader`).
                         let dropped = {
-                            let futexes = (
-                                core::mem::take(&mut *lp.futexes.lock()),
-                                core::mem::take(&mut *lp.shared_kind_futexes.lock()),
-                            );
+                            let futexes = lp.release_mm();
                             let leader = lp.release_exited_leader();
                             let mut inner = lp.inner.lock();
-                            let files = inner.take_all_files();
-                            inner.cloexec_fds.clear();
+                            let files = fd_table::release(&mut inner.fds);
                             // SEM_UNDO replay takes `semop_guard`: never under this lock.
                             let sems = core::mem::take(&mut inner.semaphores);
                             let shm = core::mem::take(&mut inner.shm_identifiers);
@@ -512,7 +512,8 @@ impl NewChild for Process {
         // Held in an `Option` so the copy arm below can put it down early when
         // there is provably nobody to race (see there): every other thread of
         // the parent that wants it waits for the whole copy.
-        let mut aspace = Some(linux_parent.aspace_lock().lock());
+        let parent_mm = linux_parent.aspace_lock();
+        let mut aspace = Some(parent_mm.lock());
         let linux_parent_inner = linux_parent.lock_creds();
         // Child joins the parent's process group: copy the parent's *effective*
         // pgid so the inherited value is concrete even if the parent never
@@ -553,10 +554,9 @@ impl NewChild for Process {
                 .take()
                 .unwrap_or_else(crate::thread::ProcSlot::take),
             user_tasks: UserTasks::new(linux_parent_inner.credentials.ruid, reserved.user.take()),
-            futexes: Default::default(),
-            shared_kind_futexes: Default::default(),
+            mm: mm_share::MmSlot::forked(linux_parent, memory == ChildMemory::Parents),
+            fs_peers: Default::default(),
             itimers: crate::time::Itimers::forked(&linux_parent_inner.limits),
-            aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
             syscall_redirect: syscall_redirect::RedirectSlot::forked(
                 &linux_parent.syscall_redirect,
@@ -750,14 +750,10 @@ impl NewChild for Process {
                         // And a leader that exited first: a `Thread`, which
                         // holds this process too (`exited_leader`).
                         let dropped = {
-                            let futexes = (
-                                core::mem::take(&mut *lp.futexes.lock()),
-                                core::mem::take(&mut *lp.shared_kind_futexes.lock()),
-                            );
+                            let futexes = lp.release_mm();
                             let leader = lp.release_exited_leader();
                             let mut inner = lp.inner.lock();
-                            let files = inner.take_all_files();
-                            inner.cloexec_fds.clear();
+                            let files = fd_table::release(&mut inner.fds);
                             // SEM_UNDO replay takes `semop_guard`: never under this lock.
                             let sems = core::mem::take(&mut inner.semaphores);
                             let shm = core::mem::take(&mut inner.shm_identifiers);
@@ -1287,71 +1283,16 @@ pub struct LinuxProcess {
     /// Its tasks in its real user's count, until it is reaped: what
     /// `RLIMIT_NPROC` is held against ([`user_tasks`]).
     user_tasks: Arc<UserTasks>,
-    /// The process's futex objects, keyed by the address of their word.
-    ///
-    /// Outside `inner` ON PURPOSE, like `itimers` right below. `inner` is this
-    /// process's big lock: the file-descriptor table, the credentials, the
-    /// job-control state and the child list all live under it, and well over a
-    /// hundred call sites in this file take it -- among them every descriptor
-    /// lookup, so every `read`, `write` and `ioctl`. The futex table is on an entirely
-    /// different hot path -- every contended `pthread_mutex_lock`, every
-    /// `pthread_cond_wait` and every `pthread_cond_signal` of a threaded
-    /// program looks one up here -- and nothing correlates the two. These are
-    /// IRQ-off spin locks, so sharing one made each path burn another CPU's
-    /// cycles waiting on the other for no reason: a thread handing off a
-    /// condition variable queued behind a `fork` cloning the whole file table
-    /// under that same lock.
-    ///
-    /// A fresh `LinuxProcess` always starts with an empty table, `fork`
-    /// included: the objects are keyed by address in *this* address space and
-    /// hold *this* process's waiters. The child's memory is a copy -- same
-    /// addresses, different pages, nobody waiting -- so handing it the parent's
-    /// objects would let a `futex_wake` in the child reach threads of the
-    /// parent waiting on their own memory. Living outside `inner` makes that
-    /// structural: there is no inheritance to forget.
-    futexes: Mutex<FutexTable>,
-    /// Futexes of shared-kind operations on private memory: see
-    /// [`Self::get_shared_kind_futex`].
-    shared_kind_futexes: Mutex<FutexTable>,
+    /// Its memory's `mmap_lock`, private futexes and break, shared with
+    /// every process in the same address space: see [`mm_share`].
+    mm: mm_share::MmSlot,
+    /// The processes it shares its root, cwd and umask with: [`fs_share`].
+    fs_peers: fs_share::FsPeers,
     /// Interval timers (`setitimer(2)`), indexed by ITIMER_REAL/VIRTUAL/PROF.
     /// Outside `inner` so timer-wheel callbacks never contend the big lock.
     /// `fork` copies no slot (fork(2): "timers are not inherited by the
     /// child"), only the watch on `RLIMIT_CPU` ([`crate::time::Itimers`]).
     itimers: crate::time::Itimers,
-    /// This kernel's `mmap_lock`: serializes every MUTATION of the process's
-    /// address-space LAYOUT (mmap / munmap / mprotect / mremap / brk / shmat /
-    /// shmdt / execve's teardown) against `fork`.
-    ///
-    /// Why it exists: `VmAddressRegion::fork_from` snapshots the mapping list
-    /// ONCE and then clones each mapping with no VMAR lock held (deliberately
-    /// — the copy of a big process takes tens of ms and the inner locks are
-    /// IRQ-off spinlocks). Its "a point-in-time snapshot is sound" argument
-    /// holds only for the forking THREAD; any OTHER thread of a multithreaded
-    /// parent could still mmap/mprotect/munmap DURING the copy loop, and the
-    /// child then materialized an address space that never existed: split-off
-    /// pieces missing (SIGSEGV on a mapping fork should have provided — the
-    /// historical openrc-init mis-replication), stale geometry from `cut()`,
-    /// or content torn across the loop. labwc is exactly that parent: llvmpipe
-    /// JIT threads mprotect/mmap continuously (the hunter W^X storm) while
-    /// wlroots forks its Xwayland server — whose child died in musl mallocng
-    /// on reshaped heap mappings before ever reaching execve, so Xwayland
-    /// never came up. Linux forbids the race wholesale with `mmap_lock`; this
-    /// is the same rule.
-    ///
-    /// Lock ORDER: `aspace_lock` is taken BEFORE `inner` everywhere (fork
-    /// takes it first thing; syscall paths take it before any `get_file_like`
-    /// / inner access). Page FAULTS do not touch it — they never change the
-    /// layout — so a fault on another thread cannot deadlock against a fork
-    /// holding this.
-    ///
-    /// A waiter spins a little and then gives its CPU away
-    /// ([`crate::fs::yielding`]): the holder may be parked on this very CPU,
-    /// waiting for a server -- an `mmap` of a served device asks its driver
-    /// process with this lock held. A waiter that spun on it with
-    /// interrupts off kept the CPU from the parked holder for ever: Firefox
-    /// threads in `mprotect` and `munmap` stopped four CPUs of a real
-    /// machine ("DEADLOCK ... HOLDER cpu7 IS THE CPU PRINTING THIS").
-    aspace_lock: crate::fs::yielding::YieldingMutex<()>,
     /// `exec_update_lock`: what keeps a remote access checked against one
     /// image out of the next (see [`exec_gate`]).
     exec_gate: exec_gate::ExecGate,
@@ -1414,36 +1355,10 @@ struct LinuxProcessInner {
     /// array, and the hard limits are what [`LinuxProcess::rlimit`] refuses
     /// to raise without `CAP_SYS_RESOURCE`.
     limits: RLimits,
-    /// Opened files
-    files: HashMap<FileDesc, Arc<dyn FileLike>>,
-    /// How many descriptors of this table hold each open file description,
-    /// keyed by the description's address as a NUMBER. See
-    /// [`fd_table`][mod@self::fd_table] for what it is for, why the address
-    /// is a safe key, and the invariant.
-    holders: HashMap<usize, usize>,
-    /// The descriptors of this table whose open file description is an
-    /// `epoll`. See [`fd_table`][mod@self::fd_table].
-    epoll_fds: HashSet<FileDesc>,
-    /// The descriptions this table holds and has shared with another table
-    /// through a `fork`. See [`fd_table`][mod@self::fd_table].
-    fork_shared: fd_table::ForkShared,
-    /// A LOWER BOUND on the lowest free descriptor, which is where
-    /// `get_free_fd_from` starts its search instead of zero. The bound is
-    /// ONE-SIDED, and that is load-bearing: see
-    /// [`fd_table`][mod@self::fd_table].
-    next_fd: usize,
-    /// Per-descriptor `FD_CLOEXEC` state — the set of fds the next `execve`
-    /// must close. POSIX makes this a property of the DESCRIPTOR, not the open
-    /// file description: `fork` copies it per-process and plain `dup` clears it
-    /// on the new fd. It therefore CANNOT live in the `File` object, which is
-    /// shared via `Arc` between parent and child after `fork` — storing it
-    /// there let one process's `fcntl(F_SETFD)` retag another process's fd,
-    /// and the execve sweep then closed fds that should have survived
-    /// (observed: dbus-daemon's `--print-address` pipe dying with EBADF).
-    /// Creation-time registration happens in `insert_file`/`replace_file` from
-    /// the newly built object's flags; after that, only `set_fd_cloexec`
-    /// (fcntl) mutates membership.
-    cloexec_fds: HashSet<FileDesc>,
+    /// The descriptor table, shared with every process `clone(CLONE_FILES)`
+    /// made from this one or this one from (see [`fd_table::FdTable`]).
+    /// Locked after `inner`, never before.
+    fds: fd_table::SharedFds,
     /// Semaphore
     semaphores: SemProc,
     /// Share Memory
@@ -1558,8 +1473,8 @@ struct LinuxProcessInner {
     /// has registered, as `GET_REGISTRATIONS` answers them: kept by `fork`
     /// (the mm is copied) and dropped by `execve` (`membarrier_exec_mmap`).
     membarrier: u32,
-    /// Signal actions
-    signal_actions: SignalActions,
+    /// Signal actions, shared by `clone(CLONE_SIGHAND)` (`sighand_struct`).
+    signal_actions: Arc<Mutex<SignalActions>>,
     /// Process-directed signals that every thread currently has blocked.
     ///
     /// Linux keeps these on `shared_pending` so the first thread to unblock
@@ -1572,19 +1487,6 @@ struct LinuxProcessInner {
     /// Exit signal delivered to the parent when this process dies
     /// (`clone`'s CSIGNAL / `clone3.exit_signal`). Default `SIGCHLD`.
     exit_signal: u8,
-    /// Program break (top of heap).
-    ///
-    /// Initialized to 0; set to the end of the loaded ELF image by the loader
-    /// via [`LinuxProcess::set_brk`] before the first user instruction runs.
-    /// Updated by `sys_brk` as the heap grows or shrinks.
-    brk: usize,
-    /// Upper bound of the address range actually mapped to back the heap.
-    ///
-    /// `sys_brk` reserves heap pages in [`BRK_CHUNK`]-sized strides instead of
-    /// one VMO per user-visible grow, so the user-visible `brk` typically
-    /// trails `mapped_brk`. Lazily initialised on first `sys_brk`: a value of
-    /// 0 means "matches `brk`".
-    mapped_brk: usize,
     /// Process credentials.
     credentials: Credentials,
     /// What a path walk asks each directory, made for these credentials.
@@ -1964,17 +1866,19 @@ impl LinuxProcess {
             abi: Default::default(),
             _slot: crate::thread::ProcSlot::take(),
             user_tasks: UserTasks::new(Credentials::default().ruid, None),
-            futexes: Default::default(),
-            shared_kind_futexes: Default::default(),
+            mm: Default::default(),
+            fs_peers: Default::default(),
             itimers: Default::default(),
-            aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             exec_gate: Default::default(),
             syscall_redirect: Default::default(),
             seccomp_sync: Mutex::new(()),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
             inner: Mutex::new(LinuxProcessInner {
-                files,
+                fds: Arc::new(spin::Mutex::new(fd_table::FdTable {
+                    files,
+                    ..Default::default()
+                })),
                 start_ns: monotonic_now_ns(),
                 // Default derive would leave this 0 ("no signal"); fork/clone
                 // override with CSIGNAL, but plain create must match Linux.
@@ -1996,13 +1900,6 @@ impl LinuxProcess {
     #[cfg(test)]
     pub(crate) fn credit_children_cpu(&self, cpu: ChildCpu) {
         self.inner.lock().add_children_cpu(cpu);
-    }
-
-    /// The process's `mmap_lock` (see the field doc): hold it across any
-    /// address-space LAYOUT mutation, and across the whole of `fork`'s
-    /// address-space copy. Taken BEFORE `inner` wherever both are needed.
-    pub fn aspace_lock(&self) -> &crate::fs::yielding::YieldingMutex<()> {
-        &self.aspace_lock
     }
 
     /// The gate between a remote access to this process's memory or files
@@ -2220,12 +2117,12 @@ impl LinuxProcess {
 
     /// Get lowest free fd
     pub fn get_free_fd(&self) -> FileDesc {
-        self.inner.lock().get_free_fd()
+        self.inner.lock().fds.lock().get_free_fd()
     }
 
     /// get the lowest available fd great than or equal to `start`.
     pub fn get_free_fd_from(&self, start: usize) -> FileDesc {
-        self.inner.lock().get_free_fd_from(start)
+        self.inner.lock().fds.lock().get_free_fd_from(start)
     }
 
     /// Add a file to the file descriptor table.
@@ -2240,9 +2137,10 @@ impl LinuxProcess {
     /// See [`opened_cloexec`] for why those cannot let the flag be read off
     /// the object.
     pub fn add_file_cloexec(&self, file: Arc<dyn FileLike>, cloexec: bool) -> LxResult<FileDesc> {
-        let mut inner = self.inner.lock();
-        let fd = inner.get_free_fd();
-        self.insert_file(inner, fd, file, cloexec)
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        let fd = t.get_free_fd();
+        Self::insert_file(inner.nofile(), &mut t, fd, file, cloexec)
     }
 
     /// Like [`Self::add_file_cloexec`], but the free descriptor is chosen at
@@ -2254,9 +2152,10 @@ impl LinuxProcess {
         cloexec: bool,
         start: usize,
     ) -> LxResult<FileDesc> {
-        let mut inner = self.inner.lock();
-        let fd = inner.get_free_fd_from(start);
-        self.insert_file(inner, fd, file, cloexec)
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        let fd = t.get_free_fd_from(start);
+        Self::insert_file(inner.nofile(), &mut t, fd, file, cloexec)
     }
 
     /// Add a socket to the fd table.
@@ -2278,13 +2177,14 @@ impl LinuxProcess {
     /// hold 24 sockets (1000..=1023) and no more.
     pub fn add_socket(&self, file: Arc<dyn FileLike>) -> LxResult<FileDesc> {
         let cloexec = opened_cloexec(&file);
-        let mut inner = self.inner.lock();
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
         // Both halves are read out before the fallback closure, which needs
         // the guard mutably now that the search keeps a hint.
-        let preferred = inner.get_free_fd_from(SOCKET_FD);
+        let preferred = t.get_free_fd_from(SOCKET_FD);
         let nofile = inner.nofile();
-        let fd = socket_fd(preferred, nofile, || inner.get_free_fd());
-        self.insert_file(inner, fd, file, cloexec)
+        let fd = socket_fd(preferred, nofile, || t.get_free_fd());
+        Self::insert_file(inner.nofile(), &mut t, fd, file, cloexec)
     }
 
     /// Add a file to the file descriptor table at given `fd`.
@@ -2333,8 +2233,9 @@ impl LinuxProcess {
     ) -> LxResult<Option<Arc<dyn FileLike>>> {
         let forget;
         let old = {
-            let mut inner = self.inner.lock();
-            let old = inner.files.remove(&fd);
+            let inner = self.inner.lock();
+            let mut t = inner.fds.lock();
+            let old = t.files.remove(&fd);
             if let Some(f) = old.as_ref() {
                 // `dup2` does not free the NUMBER, but the description that
                 // was under it does lose a holder, and `note_fd_inserted`
@@ -2342,27 +2243,27 @@ impl LinuxProcess {
                 // `next_fd` to a number that is about to be occupied again
                 // only costs the probes the hint saved -- which is the whole
                 // point of that bound being one-sided.
-                inner.note_fd_freed(fd, f);
+                t.note_fd_freed(fd, f);
             }
             // Net table size is unchanged (replace) or +1 (plain insert); apply the
             // same limit check as insert_file for the growth case.
-            if old.is_none() && inner.files.len() >= inner.nofile() {
+            if old.is_none() && t.files.len() >= inner.nofile() {
                 return Err(LxError::EMFILE);
             }
             if cloexec {
-                inner.cloexec_fds.insert(fd);
+                t.cloexec_fds.insert(fd);
             } else {
-                inner.cloexec_fds.remove(&fd);
+                t.cloexec_fds.remove(&fd);
             }
-            inner.note_fd_inserted(fd, &file);
-            inner.files.insert(fd, file);
+            t.note_fd_inserted(fd, &file);
+            t.files.insert(fd, file);
             // `dup2` onto an open descriptor closes it, and closing it tells
             // the epolls, like `close` does. Planned after the insert so the
             // new file at `fd` counts as a holder if it is the same
             // description (`dup2(fd, fd)` is a no-op in Linux too).
             forget = old
                 .as_ref()
-                .map(|f| inner.epoll_forget_plan(vec![(fd, f.clone())]));
+                .map(|f| t.epoll_forget_plan(vec![(fd, f.clone())]));
             old
         };
         if let Some(forget) = forget {
@@ -2373,8 +2274,8 @@ impl LinuxProcess {
 
     /// insert a file and fd into the file descriptor table
     fn insert_file(
-        &self,
-        mut inner: MutexGuard<LinuxProcessInner>,
+        nofile: usize,
+        t: &mut fd_table::FdTable,
         fd: FileDesc,
         file: Arc<dyn FileLike>,
         cloexec: bool,
@@ -2383,30 +2284,31 @@ impl LinuxProcess {
         // past `RLIMIT_NOFILE` when every slot from `start` up is taken but the
         // table still has holes below — inserting then failing in the syscall
         // left a descriptor the process was not allowed to hold.
-        if usize::from(fd) >= inner.nofile() || inner.files.len() >= inner.nofile() {
+        if usize::from(fd) >= nofile || t.files.len() >= nofile {
             return Err(LxError::EMFILE);
         }
         if cloexec {
-            inner.cloexec_fds.insert(fd);
+            t.cloexec_fds.insert(fd);
         } else {
-            inner.cloexec_fds.remove(&fd);
+            t.cloexec_fds.remove(&fd);
         }
-        inner.note_fd_inserted(fd, &file);
-        inner.files.insert(fd, file);
+        t.note_fd_inserted(fd, &file);
+        t.files.insert(fd, file);
         Ok(fd)
     }
 
     /// Set or clear this descriptor's `FD_CLOEXEC` flag (`fcntl(F_SETFD)`).
     /// Per-descriptor by design — never touches the shared `File` object.
     pub fn set_fd_cloexec(&self, fd: FileDesc, on: bool) -> LxResult {
-        let mut inner = self.inner.lock();
-        if !inner.files.contains_key(&fd) {
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        if !t.files.contains_key(&fd) {
             return Err(LxError::EBADF);
         }
         if on {
-            inner.cloexec_fds.insert(fd);
+            t.cloexec_fds.insert(fd);
         } else {
-            inner.cloexec_fds.remove(&fd);
+            t.cloexec_fds.remove(&fd);
         }
         Ok(())
     }
@@ -2414,10 +2316,11 @@ impl LinuxProcess {
     /// This descriptor's `FD_CLOEXEC` flag (`fcntl(F_GETFD)`).
     pub fn fd_cloexec(&self, fd: FileDesc) -> LxResult<bool> {
         let inner = self.inner.lock();
-        if !inner.files.contains_key(&fd) {
+        let t = inner.fds.lock();
+        if !t.files.contains_key(&fd) {
             return Err(LxError::EBADF);
         }
-        Ok(inner.cloexec_fds.contains(&fd))
+        Ok(t.cloexec_fds.contains(&fd))
     }
 
     /// The soft `RLIMIT_NOFILE`, the one limit this kernel enforces.
@@ -2939,8 +2842,9 @@ impl LinuxProcess {
     /// Get the `FileLike` with given `fd`.
     pub fn get_file_like(&self, fd: FileDesc) -> LxResult<Arc<dyn FileLike>> {
         let inner = self.inner.lock();
-        trace!("get_file_like: {:x?}", inner.files);
-        inner.files.get(&fd).cloned().ok_or(LxError::EBADF)
+        let t = inner.fds.lock();
+        trace!("get_file_like: {:x?}", t.files);
+        t.files.get(&fd).cloned().ok_or(LxError::EBADF)
     }
 
     /// Resolve several descriptors under ONE acquisition of the table lock.
@@ -2959,8 +2863,9 @@ impl LinuxProcess {
         let fds = fds.into_iter();
         let mut out = Vec::with_capacity(fds.size_hint().0);
         let inner = self.inner.lock();
+        let t = inner.fds.lock();
         for fd in fds {
-            out.push(inner.files.get(&fd).cloned());
+            out.push(t.files.get(&fd).cloned());
         }
         out
     }
@@ -2968,34 +2873,36 @@ impl LinuxProcess {
     /// get all files
     pub fn get_files(&self) -> LxResult<HashMap<FileDesc, Arc<dyn FileLike>>> {
         let inner = self.inner.lock();
-        Ok(inner.files.clone())
+        let t = inner.fds.lock();
+        Ok(t.files.clone())
     }
 
     /// How many descriptors are open: this process's share of
     /// `/proc/sys/fs/file-nr`.
     pub fn fd_count(&self) -> usize {
-        self.inner.lock().files.len()
+        self.inner.lock().fds.lock().files.len()
     }
 
     /// The open descriptor numbers, in order: what a listing of
     /// `/proc/<pid>/fd` walks, without cloning every open file's `Arc`.
     pub fn fd_numbers(&self) -> Vec<FileDesc> {
-        let mut fds: Vec<FileDesc> = self.inner.lock().files.keys().copied().collect();
+        let mut fds: Vec<FileDesc> = self.inner.lock().fds.lock().files.keys().copied().collect();
         fds.sort_unstable();
         fds
     }
 
     /// How many descriptors are open.
     pub fn file_count(&self) -> usize {
-        self.inner.lock().files.len()
+        self.inner.lock().fds.lock().files.len()
     }
 
     /// Whether [`Self::add_file`] would find a descriptor now, as
     /// `insert_file` judges it: what `clone` asks before making a child
     /// whose pidfd must get one (Linux reserves it in `copy_process`).
     pub fn can_add_file(&self) -> bool {
-        let mut inner = self.inner.lock();
-        usize::from(inner.get_free_fd()) < inner.nofile() && inner.files.len() < inner.nofile()
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        usize::from(t.get_free_fd()) < inner.nofile() && t.files.len() < inner.nofile()
     }
 
     /// Close file descriptor `fd`.
@@ -3008,14 +2915,15 @@ impl LinuxProcess {
     ///   [DEADLOCK cpu=1 at pgid_raw, HOLDER cpu=1 at close_file].
     pub fn close_file(&self, fd: FileDesc) -> LxResult {
         let (removed, forget) = {
-            let mut inner = self.inner.lock();
-            inner.cloexec_fds.remove(&fd);
+            let inner = self.inner.lock();
+            let mut t = inner.fds.lock();
+            t.cloexec_fds.remove(&fd);
             let mut removed = None;
-            if let Some(f) = inner.files.remove(&fd) {
-                inner.note_fd_freed(fd, &f);
+            if let Some(f) = t.files.remove(&fd) {
+                t.note_fd_freed(fd, &f);
                 removed = Some(f);
             }
-            let forget = removed.as_ref().map(|f| inner.epoll_forget_one(fd, f));
+            let forget = removed.as_ref().map(|f| t.epoll_forget_one(fd, f));
             (removed, forget)
         };
         // Dropped first: the plan's run may collect unix sockets (`gc`).
@@ -3037,10 +2945,11 @@ impl LinuxProcess {
     /// This is `close_range(2)`'s `CLOSE_RANGE_CLOEXEC` mode: the descriptors
     /// stay open and usable and only disappear at the next `execve`.
     pub fn set_range_cloexec(&self, first: FileDesc, last: FileDesc) {
-        let mut inner = self.inner.lock();
-        let fds = inner.open_fds_in_range(first, last);
+        let inner = self.inner.lock();
+        let mut t = inner.fds.lock();
+        let fds = t.open_fds_in_range(first, last);
         for fd in fds {
-            inner.cloexec_fds.insert(fd);
+            t.cloexec_fds.insert(fd);
         }
     }
 
@@ -3060,20 +2969,21 @@ impl LinuxProcess {
         // Collect the removed files and drop them only after `inner` is
         // released — see `close_file` for the re-entrancy deadlock this avoids.
         let (removed, forget): (Vec<(FileDesc, Arc<dyn FileLike>)>, _) = {
-            let mut inner = self.inner.lock();
-            let fds = inner.open_fds_in_range(first, last);
+            let inner = self.inner.lock();
+            let mut t = inner.fds.lock();
+            let fds = t.open_fds_in_range(first, last);
             let removed: Vec<_> = fds
                 .into_iter()
                 .filter_map(|fd| {
-                    inner.cloexec_fds.remove(&fd);
-                    let removed = inner.files.remove(&fd).map(|f| (fd, f));
+                    t.cloexec_fds.remove(&fd);
+                    let removed = t.files.remove(&fd).map(|f| (fd, f));
                     if let Some((_, f)) = removed.as_ref() {
-                        inner.note_fd_freed(fd, f);
+                        t.note_fd_freed(fd, f);
                     }
                     removed
                 })
                 .collect();
-            let forget = inner.epoll_forget_plan(removed.clone());
+            let forget = t.epoll_forget_plan(removed.clone());
             (removed, forget)
         };
         for (fd, f) in removed {
@@ -4134,36 +4044,14 @@ impl LinuxProcess {
         self.inner.lock().environ.clone()
     }
 
-    /// Get the current program break (top of heap).
-    pub fn brk(&self) -> usize {
-        self.inner.lock().brk
-    }
-
-    /// Set the current program break.
-    pub fn set_brk(&self, brk: usize) {
-        self.inner.lock().brk = brk;
-    }
-
-    /// Get the heap address actually mapped by `sys_brk` (>= the user-visible
-    /// `brk` whenever the heap has been grown in chunks). Zero before the
-    /// first `sys_brk`.
-    pub fn mapped_brk(&self) -> usize {
-        self.inner.lock().mapped_brk
-    }
-
-    /// Record the new upper bound of the heap's actual mapping.
-    pub fn set_mapped_brk(&self, mapped_brk: usize) {
-        self.inner.lock().mapped_brk = mapped_brk;
-    }
-
     /// Get signal action.
     pub fn signal_action(&self, signal: LinuxSignal) -> SignalAction {
-        self.inner.lock().signal_actions.table[signal as u8 as usize]
+        self.inner.lock().signal_actions.lock().table[signal as u8 as usize]
     }
 
     /// Set signal action.
     pub fn set_signal_action(&self, signal: LinuxSignal, action: SignalAction) {
-        self.inner.lock().signal_actions.table[signal as u8 as usize] = action;
+        self.inner.lock().signal_actions.lock().table[signal as u8 as usize] = action;
     }
 
     /// Reset signal dispositions across `execve`, as POSIX requires: every
@@ -4175,7 +4063,13 @@ impl LinuxProcess {
     /// (e.g. SIGINT) jumps into the shell's handler with the new applet's
     /// uninitialised globals (`ptr_to_globals == NULL`) and crashes.
     pub fn reset_signal_actions_for_exec(&self) {
-        flush_signal_handlers(&mut self.inner.lock().signal_actions.table);
+        // `unshare_sighand()` first: a table `CLONE_SIGHAND` shares is copied.
+        let mut inner = self.inner.lock();
+        if Arc::strong_count(&inner.signal_actions) > 1 {
+            let copy = inner.signal_actions.lock().clone();
+            inner.signal_actions = Arc::new(Mutex::new(copy));
+        }
+        flush_signal_handlers(&mut inner.signal_actions.lock().table);
     }
 
     /// Exit signal this process will send its parent (`clone` CSIGNAL).
@@ -4339,20 +4233,24 @@ impl LinuxProcess {
             // `do_close_on_exec()`: a parent woken by the EOF of a
             // close-on-exec pipe is refused by `setpgid`. See `has_execed`.
             inner.has_execed = true;
+            // `unshare_files()`: a table shared by `CLONE_FILES` is copied
+            // first, and the close-on-exec sweep is the copy's.
+            fd_table::unshare(&mut inner.fds);
+            let mut t = inner.fds.lock();
             // Per-fd state is authoritative — NOT the flag inside the (possibly
             // fork-shared) `File` objects, which is only a creation-time record.
-            let close_fds = inner.cloexec_fds.drain().collect::<Vec<_>>();
+            let close_fds = t.cloexec_fds.drain().collect::<Vec<_>>();
             let removed: RemovedFds = close_fds
                 .into_iter()
                 .filter_map(|fd| {
-                    let removed = inner.files.remove(&fd).map(|f| (fd, f));
+                    let removed = t.files.remove(&fd).map(|f| (fd, f));
                     if let Some((_, f)) = removed.as_ref() {
-                        inner.note_fd_freed(fd, f);
+                        t.note_fd_freed(fd, f);
                     }
                     removed
                 })
                 .collect();
-            let forget = inner.epoll_forget_plan(removed.clone());
+            let forget = t.epoll_forget_plan(removed.clone());
             (removed, forget, inner.execute_path.clone())
         };
         for (fd, f) in removed {
@@ -4838,25 +4736,14 @@ impl LinuxProcessInner {
             mm_attrs: self.mm_attrs.forked(),
             current_working_directory: self.current_working_directory.clone(),
             working_directory: self.working_directory.clone(),
-            files: self.files.clone(),
-            // The child's table is a copy of the parent's, so the parent's
-            // lower bound on its lowest free descriptor holds for it too --
-            // and the same descriptors hold the same epolls.
-            next_fd: self.next_fd,
-            epoll_fds: self.epoll_fds.clone(),
-            holders: self.holders.clone(),
-            // Every description of the parent's is now held by two tables.
-            fork_shared: self.fork_shared.fork(self.holders.keys().copied()),
-            // POSIX fork(2): the child gets its own COPY of each fd's
-            // FD_CLOEXEC flag — later fcntl(F_SETFD) in either process
-            // must not affect the other.
-            cloexec_fds: self.cloexec_fds.clone(),
+            // A copy of the table (`dup_fd`); `CLONE_FILES` shares it instead.
+            fds: Arc::new(spin::Mutex::new(self.fds.lock().forked())),
             // RLIMIT_NOFILE survives fork, and this is the field that really
             // caps the fd table. Resetting it undid every `ulimit -n` the
             // moment the shell forked -- which is the only way a program ever
             // gets a raised limit.
             limits: self.limits,
-            signal_actions: self.signal_actions.clone(),
+            signal_actions: Arc::new(Mutex::new(self.signal_actions.lock().clone())),
             credentials: self.credentials.clone(),
             searches: Default::default(),
             // The child has one thread, with the forking thread's set, which
@@ -4878,15 +4765,6 @@ impl LinuxProcessInner {
             keep_caps: self.keep_caps,
             securebits: self.securebits,
             membarrier: self.membarrier,
-            // The heap. `fork` copies the address space, so the heap is there
-            // in the child -- but the bookkeeping that says where it ends was
-            // starting from zero, and `sys_brk` answers every call with the
-            // old break when the break is below the heap base. So `brk` in a
-            // forked child could not move at all, and `sbrk(0)` reported 0.
-            // A child that never execs -- a subshell, a zygote -- had its
-            // allocator silently pushed onto mmap for the rest of its life.
-            brk: self.brk,
-            mapped_brk: self.mapped_brk,
             // shmat(2): the attachments come along with the copied address
             // space, so the child must be able to `shmdt` them. Without the
             // record it cannot, and the mapping stays for the child's life.
@@ -6403,7 +6281,9 @@ pub use hung_kill::{hung_text, kill_hung};
 mod job_stop;
 use job_stop::wake_for_job_control;
 mod pending_timer;
-pub use job_stop::{complete_signal_for_job_control, wait_while_job_stopped, wait_while_job_stopped_as};
+pub use job_stop::{
+    complete_signal_for_job_control, wait_while_job_stopped, wait_while_job_stopped_as,
+};
 mod clone_parent;
 pub use clone_parent::give_to_callers_parent;
 pub use pending_timer::{drop_pending_timer_signal, with_pending_timer_signal};
@@ -6436,6 +6316,8 @@ mod exit_path_benches;
 #[cfg(test)]
 mod exit_path_summary_tests;
 
+#[cfg(test)]
+mod clone_share_tests;
 #[cfg(test)]
 mod fork_aspace_lock_tests;
 

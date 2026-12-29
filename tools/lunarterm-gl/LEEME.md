@@ -128,11 +128,168 @@ todavia no llama a nadie (pintar un bloque, plegarlo, instalar el guion de bash)
 llega en la tanda siguiente, y por eso esos tres modulos llevan un
 `#[allow(dead_code)]` con su motivo.
 
+## Y SE VEN: LA CABECERA DE CADA BLOQUE, SOBRE LA PLACA DEL TEMA
+
+`src/cabeceras.rs` es la mitad **pura**: dice que fila de la pantalla es
+cabecera de un bloque y con que fondo, traduciendo la fila ABSOLUTA que apunto
+el registro (contada desde el principio de la historia, porque la pantalla se
+desplaza) a la fila que se esta viendo. `Display::draw` tiñe esas filas.
+
+- **La franja llega de borde a borde**, y eso cuesta un apaño: Alacritty solo
+  entrega las celdas que tienen algo, asi que una orden corta dejaba la placa
+  cortada a mitad de pantalla (1410 pixeles en vez de 34 000, medido). A las
+  filas de cabecera se les añaden celdas con un espacio donde no habia nada.
+- **Solo se tiñe la celda que no trae fondo propio.** Pisar el suyo borraria el
+  color de un `ls` que cayera en esa fila; es la leccion de los colores del otro
+  lunarterm.
+- **La orden que fallo lleva barra en la primera columna, no la fila teñida de
+  rojo**: un bloque que fallo se busca con el rabillo del ojo, y teñir la fila
+  entera la vuelve lo mas llamativo de la pantalla cuando lo que hay que leer es
+  la salida.
+- Y el fotograma **se marca como dañado cuando cambian las franjas**: una
+  cabecera aparece cuando llega su marca, que puede ser despues de que el
+  indicador este pintado, y entonces el motor no repintaria esa fila.
+
+### El test mira PIXELES, y por eso encontro un fallo de verdad
+
+`tests/bloques_en_sway.rs` arranca el terminal dentro de sway y **le pide una
+foto al compositor** (`grim -t ppm`, que se lee a mano y no mete un
+descodificador de PNG en el crate): los pixeles de la ventana de otro cliente no
+se pueden leer de ninguna otra forma. Cuenta los de la PLACA y los del PELIGRO.
+
+Con eso salio **un fallo que ningun test de unidad podia ver**: el motor
+sujeta la rejilla mientras parsea, asi que el envoltorio devolvia `WouldBlock`
+sin poder apuntar la marca… y el motor **no vuelve a leer hasta que el `Poller`
+le dice que hay algo**. Lo que quedaba en la cola no estaba en ningun
+descriptor, asi que **la pantalla se paraba a mitad de una orden** y ahi se
+quedaba hasta que el programa de dentro escribiera otra cosa. Ahora el
+envoltorio lleva un tubo propio (`std::io::pipe`) metido en el mismo `Poller`
+**con la misma clave**: mientras le quede algo por entregar, se despierta solo.
+
+Cuatro mutaciones lo sujetan: sin el aviso la pantalla se para (0 pixeles), sin
+teñir no hay placa, sin rellenar las celdas vacias la franja se queda en 1410, y
+sin barra no hay pixeles de peligro.
+
+## LOS BLOQUES SALEN SOLOS: EL TERMINAL LE DA A BASH SU GUION
+
+Las marcas OSC 133 **no las inventa el terminal**, las emite el interprete, y
+sin ellas LunarTerm es un terminal normal: ni bloques, ni codigos de salida, ni
+nada que explicarle a gemma4. En la imagen de Eclipse el guion va en
+`/etc/profile.d/`, pero **quien se construye el terminal a mano no tiene ese
+fichero**, y eso es justo lo que se ve al probarlo: una pantalla sin bloques.
+
+Asi que el terminal se lo da el: escribe
+`$XDG_RUNTIME_DIR/lunarterm/marcas.bash` y arranca `bash --rcfile <ese fichero>
+-i`. Lo decide `interprete::arranque`, que se prueba sin pty:
+
+- **Lo primero que hace el fichero es leer el `.bashrc` de la persona.**
+  `--rcfile` **sustituye** al `.bashrc`, no se añade: sin esa linea, abrir
+  LunarTerm se llevaria por delante el indicador, los alias y todo lo demas de
+  quien lo abre.
+- **No se toca lo que se pidio**: con `-e`, o con un `shell` en los ajustes, el
+  terminal no mete nada. Quien lo pide manda.
+- **Solo bash**: las marcas se montan sobre `PS0`, `PS1` y `PROMPT_COMMAND`,
+  que son suyos. Con zsh o cualquier otro, el terminal funciona igual pero sin
+  bloques (meterle a zsh lo que es de bash es romperlo).
+- `LUNARTERM_SIN_MARCAS=1` lo apaga, y el guion lleva su propia guarda, asi que
+  en la imagen (donde ya esta en `/etc/profile.d/`) no se pone dos veces.
+- Si el fichero no se puede escribir, **se sigue sin marcas**: un terminal sin
+  bloques es un terminal, y uno que no abre no es nada.
+
+`tests/marcas_de_bash_en_sway.rs` lo comprueba con **bash de verdad**: abre el
+terminal sin `-e`, con un `HOME` vacio y sin instalar nada, y mira la foto del
+compositor. El indicador de bash ya abre bloque, asi que la cabecera se pinta
+antes de teclear; luego teclea `false` y aparece la barra de la orden que fallo,
+que es el codigo de salida llegando. La mutacion: no meterle el guion, y
+entonces no hay cabecera.
+
+## EL CAJETIN DE GEMMA4: `Ctrl+Shift+E` Y `Ctrl+Shift+P`
+
+`Ctrl+Shift+E` le pide a gemma4 que explique **la ultima orden que fallo**, y
+`Ctrl+Shift+P` le pide una orden para lo que se escriba. `Ctrl+Shift` y no
+`Ctrl` a secas: `Ctrl+E` y `Ctrl+P` ya significan algo en readline, y
+quitarselos a un programa de dentro seria romperlo. Son dos acciones mas de las
+de Alacritty (`ExplicarConIa` y `ProponerConIa`), asi que se pueden cambiar
+desde el fichero de ajustes como cualquier otro atajo suyo.
+
+**Lo que el modelo contesta se enseña, no se ejecuta.** Aceptar una propuesta
+con Enter **escribe la orden en el indicador y nada mas**: los bytes salen de
+`ia::Propuesta::teclear`, que no lleva salto de linea y rechaza cualquier byte
+de control. La ejecuta el Enter de quien esta delante, cuando la ha leido. Y el
+riesgo que se enseña **lo mira el codigo** (`Riesgo::de_la_orden`), no el
+modelo: medido con gemma4 de verdad, contestaba «borra datos» para un `free -h`,
+y un aviso que salta donde no toca enseña a no mirar los avisos.
+
+- **El modelo va en otro hilo, y eso no es optativo**: una pregunta cuesta
+  quince o veinte segundos. Lo que vuelve son noticias por un canal que se
+  recogen **sin bloquear** antes de cada fotograma. Y el hilo **despierta al
+  bucle de la ventana** al mandar cada noticia: sin eso, lo que conteste el
+  modelo no se ve hasta que algo mas mueva la ventana.
+- **Mientras se ve, las teclas son suyas y no de la pty**, detras de los
+  atajos. Si no, escribir «borra los .tmp» lo escribiria ademas en el indicador
+  de bash y el Enter de aceptar lo ejecutaria.
+- Se pinta **encima de las ultimas filas**, sin cambiar la medida del terminal:
+  reservarle filas obligaria a redimensionar la pty cada vez que se abre, y eso
+  recoloca lo que el programa de dentro tenga pintado.
+- `src/ia.rs` esta portado tal cual del otro lunarterm (el esquema que se le
+  manda a ollama es **la gramatica con la que decodifica**, y el orden de las
+  claves importa); `src/cajetin.rs` es el hermano del suyo con la mitad que
+  dibuja cambiada, porque aqui no hay FerroUI.
+
+### El test teclea de verdad y mira la foto
+
+`tests/cajetin_en_sway.rs`: un teclado virtual dentro de sway teclea
+`Ctrl+Shift+P`, escribe `ls`, y un ollama de mentira (que trocea como el
+servidor en Go de ollama y contesta tambien a `/api/show`) devuelve una
+propuesta. Lo que se mira son las dos unicas ventanas que hay a otro proceso:
+**la foto del compositor** y **lo que llega a la pty**.
+
+- Que la propuesta se pinto se mide porque **el cajetin crece** (de tres lineas
+  a cuatro), no contando pixeles del color del texto: las letras van suavizadas
+  y de un rotulo entero salen ochenta pixeles del color exacto, que no distingue
+  un rotulo de otro. El fondo si: es el mismo color en miles de pixeles.
+- El programa de dentro hace `stty raw` antes de leer. **Una pty nace en modo
+  canonico**, o sea que el nucleo se guarda lo que llega hasta que haya un salto
+  de linea, y la orden se escribe sin salto a proposito. En el uso de verdad no
+  importa: al otro lado esta bash, que ya pone la pty en crudo para readline.
+- Mutaciones que lo cazan: sin el atajo no se abre el cajetin; sin quedarse las
+  teclas, lo tecleado se va a la pty y el modelo no contesta nunca.
+
+## SI LA CONSTRUCCION SE CAE EN `yeslogic-fontconfig-sys`
+
+El fallo dice **«pkg-config has not been configured to support cross-compilation»**
+y las variables que nombra llevan `x86_64-unknown-linux-musl` detras. No es de
+fontconfig: es que **el destino que cargo esta usando no es el de la maquina**.
+
+`crossfont` enlaza FreeType y fontconfig, que son C, y la crate que las busca lo
+hace con `pkg-config`, que **se niega en seco cuando el destino no es el
+anfitrion**. Casi todo Eclipse se construye para `x86_64-unknown-linux-musl`
+(binarios estaticos), asi que basta con que eso este puesto en el entorno para
+que esta crate no se pueda construir. Es la misma frontera que ya tenia Helios,
+que tampoco puede ser estatico: `xtask/src/linux/helios.rs` le pasa el triple
+gnu a mano.
+
+Medido, por orden de peso:
+
+- **`CARGO_BUILD_TARGET=x86_64-unknown-linux-musl` en el entorno**: se cae. Una
+  variable de entorno pesa mas que cualquier fichero de configuracion, asi que
+  la cura es quitarla (`unset CARGO_BUILD_TARGET`) o pasar el destino a mano:
+  `cargo build --release --target x86_64-unknown-linux-gnu`. **Ojo**: con
+  `--target`, el binario sale en `target/x86_64-unknown-linux-gnu/release/`.
+- **Un `[build] target = "...musl"` en un `.cargo/config.toml` de mas arriba**
+  (el del arbol, o el de `~`): tambien se cae, y ahi si lo arregla un
+  `.cargo/config.toml` en esta crate con el triple gnu (el de dentro gana).
+  **No se deja puesto a proposito**: cambiaria la ruta del binario para todo el
+  mundo, y sin nada de eso puesto la construccion normal ya sale al triple de la
+  maquina.
+
+Sin nada raro en el entorno, lo de abajo funciona tal cual.
+
 ## Como se prueba aqui
 
 ```
 cd tools/lunarterm-gl
-cargo test                                  # 131 tests, sin compositor
+cargo test                                  # 178 tests, sin compositor
 LUNUI_EXIGE_COMPOSITOR=1 cargo test -- --test-threads=1   # y el de sway
 ```
 

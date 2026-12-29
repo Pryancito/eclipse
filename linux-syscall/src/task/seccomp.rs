@@ -125,6 +125,9 @@ impl Syscall<'_> {
             }
         }
         let to = Seccomp::Filter(filter);
+        if !siblings.is_empty() && proc.no_new_privs() {
+            proc.tsync_no_new_privs();
+        }
         for t in &siblings {
             if let Some(mut t) = t.try_lock_linux() {
                 t.set_seccomp(to.clone());

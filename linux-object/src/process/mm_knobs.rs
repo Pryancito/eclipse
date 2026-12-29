@@ -30,7 +30,7 @@ impl LinuxProcess {
     /// behaviour.
     #[allow(unsafe_code)]
     pub fn get_futex(&self, uaddr: VirtAddr) -> Option<Arc<Futex>> {
-        self.futex_in(&self.futexes, uaddr)
+        self.futex_in(&self.live_mm()?.futexes, uaddr)
     }
 
     /// The futex a shared-kind operation (no `FUTEX_PRIVATE_FLAG`) reaches
@@ -39,7 +39,7 @@ impl LinuxProcess {
     /// (`FUT_OFF_MMSHARED`), so a private wake never finds a shared waiter
     /// on the same word, nor the other way round: it is a table of its own.
     pub fn get_shared_kind_futex(&self, uaddr: VirtAddr) -> Option<Arc<Futex>> {
-        self.futex_in(&self.shared_kind_futexes, uaddr)
+        self.futex_in(&self.live_mm()?.shared_kind_futexes, uaddr)
     }
 
     /// [`Self::get_shared_kind_futex`] when `shared`, else
