@@ -272,20 +272,15 @@ impl<'a> RawSocket<'a> {
             match IpVersion::of_packet(buffer)? {
                 #[cfg(feature = "proto-ipv4")]
                 IpVersion::Ipv4 => {
-                    let mut packet = Ipv4Packet::new_checked(buffer)?;
+                    let packet = Ipv4Packet::new_checked(&*buffer)?;
                     if packet.protocol() != protocol {
                         return Err(Error::Unaddressable);
                     }
-                    if _checksum_caps.ipv4.tx() {
-                        packet.fill_checksum();
-                    } else {
-                        // make sure we get a consistently zeroed checksum,
-                        // since implementations might rely on it
-                        packet.set_checksum(0);
-                    }
-
-                    let packet = Ipv4Packet::new_checked(&*packet.into_inner())?;
-                    let ipv4_repr = Ipv4Repr::parse(&packet, _checksum_caps)?;
+                    // Eclipse: the header is only read here, into the
+                    // representation `dispatch_ip` writes (and checksums)
+                    // again; checksumming it to read it back was two sums
+                    // of every header for nothing.
+                    let ipv4_repr = Ipv4Repr::parse(&packet, &ChecksumCapabilities::ignored())?;
                     Ok((IpRepr::Ipv4(ipv4_repr), packet.payload()))
                 }
                 #[cfg(feature = "proto-ipv6")]

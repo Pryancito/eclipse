@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
+use smoltcp::iface::Interface;
 use smoltcp::phy::Device;
 use smoltcp::socket::{RawPacketMetadata, RawSocket, RawSocketBuffer, SocketHandle, SocketSet};
 use smoltcp::time::{Duration, Instant};
@@ -28,7 +29,7 @@ use super::tcp::{push_event, start_events};
 use super::tcp::{ACCEPTED6_LEN, ACCEPTED_BIT, ACCEPTED_LEN};
 use super::tcp::{EV_ACCEPTED, EV_ACCEPTED6, EV_BYTES, EV_CONNECTED, EV_CREDIT, EV_EOF, EV_FAILED};
 use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACHABLE};
-use super::{Arrived, Refused, Stack, HEADER_LEN, MESSAGE_MAX, RECORD_LEN};
+use super::{Arrived, Refused, Stack, EV_INFO, HEADER_LEN, MESSAGE_MAX, RECORD_LEN};
 
 /// What a connection holds that the program wrote and the peer has not
 /// acknowledged: the credit the kernel starts with.
@@ -113,6 +114,13 @@ pub(super) mod testing {
     }
 }
 
+/// Whether every segment in and out is said on the console, with when
+/// (`ECLIPSE_TCP_TRACE=1`): what measures where the time goes.
+fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ECLIPSE_TCP_TRACE").is_ok())
+}
+
 fn when(now: Instant) -> When {
     When(now.total_micros().max(0) as u64)
 }
@@ -167,7 +175,10 @@ struct Link {
 }
 
 impl Link {
-    fn new(conn: Conn, local: IpEndpoint, remote: IpEndpoint, window: usize) -> Link {
+    fn new(mut conn: Conn, local: IpEndpoint, remote: IpEndpoint, window: usize) -> Link {
+        // Each segment written from what the program wrote straight into
+        // the raw socket: no copy between.
+        conn.set_payload_by_reference(true);
         Link {
             conn,
             local,
@@ -235,6 +246,23 @@ pub(super) struct Own {
     /// RSTs to segments that belong to nobody.
     rsts: Vec<(IpEndpoint, IpEndpoint, Out)>,
     accepted: u64,
+    /// The connection the last segment was for: the next is most likely
+    /// for it too, found without looking through all.
+    hint: Option<u64>,
+    /// When the first of `closing` has something to do, and whether one
+    /// of them changed since: what else is there waits its turn, not
+    /// looked at each turn (a hundred in TIME-WAIT cost each echo).
+    closing_next: Option<When>,
+    closing_dirty: bool,
+}
+
+/// The link a segment went to, to answer it alone.
+#[derive(Clone, Copy)]
+enum Touched {
+    None,
+    Conn(u64),
+    Closing(usize),
+    Pending(u64, usize),
 }
 
 fn raw(version: IpVersion, room: usize) -> RawSocket<'static> {
@@ -250,6 +278,202 @@ fn raw(version: IpVersion, room: usize) -> RawSocket<'static> {
 }
 
 impl Own {
+    /// A TCP segment that arrived: to its connection, its listener, or a RST.
+    fn segment(&mut self, p: &[u8], now: When, has: impl Fn(IpAddress) -> bool) -> Touched {
+        if trace() {
+            println!(
+                "tcp-trace in {} us={} len={}",
+                udrivers::now_ns() / 1000,
+                now.0,
+                p.len()
+            );
+        }
+        let Some((src, dst, bytes)) = split(p) else {
+            return Touched::None;
+        };
+        let Some(ps) = pseudo(src, dst) else {
+            return Touched::None;
+        };
+        if !ps.verify(bytes) {
+            return Touched::None;
+        }
+        let Ok(seg) = Segment::parse(bytes) else {
+            return Touched::None;
+        };
+        let local = IpEndpoint::new(dst, seg.dst_port);
+        let remote = IpEndpoint::new(src, seg.src_port);
+        let ours = has(dst);
+        let own = self;
+        let found = own.find(local, remote);
+        if let Some(link) = own.link(found) {
+            link.conn.input(&seg, now);
+            if let Touched::Conn(sock) = found {
+                own.hint = Some(sock);
+            }
+            return found;
+        }
+        if !ours {
+            return Touched::None;
+        }
+        let is_syn =
+            seg.has(tcp::wire::SYN) && !seg.has(tcp::wire::ACK) && !seg.has(tcp::wire::RST);
+        let version = dst.version();
+        let mss = own.mss_for(src);
+        // The listener most particular to where it arrived.
+        let listener = own
+            .listeners
+            .iter_mut()
+            .filter(|(_, l)| l.at.port == local.port)
+            .filter(|(_, l)| l.at.addr.is_unspecified() || l.at.addr == dst)
+            .filter(|(_, l)| match l.only {
+                Some(v) => version == v,
+                None => true,
+            })
+            .max_by_key(|(_, l)| !l.at.addr.is_unspecified());
+        if let Some((&lsock, listener)) = listener {
+            if !is_syn {
+                // An ACK of a handshake that is not had here, or another
+                // stray: reset, as `tcp_v4_rcv` does.
+                if !seg.has(tcp::wire::RST) {
+                    let (rst, _) = rst_for(&seg);
+                    own.rsts.push((local, remote, rst));
+                }
+                return Touched::None;
+            }
+            let made = listener
+                .pending
+                .iter()
+                .filter(|l| l.conn.state() != State::SynReceived)
+                .count();
+            if listener.pending.len() >= listener.backlog + HALF_MADE_MAX
+                || made >= listener.backlog
+            {
+                // A full queue drops the SYN (`tcp_conn_request`).
+                return Touched::None;
+            }
+            let iss = Seq(super::isn::initial_seq(local, remote));
+            let cfg = config(mss);
+            let mut conn = Conn::accept(cfg, iss, &seg, now);
+            listener.opts.apply(&mut conn);
+            listener
+                .pending
+                .push(Link::new(conn, local, remote, listener.window));
+            return Touched::Pending(lsock, listener.pending.len() - 1);
+        }
+        // Nobody: a RST, unless it is one.
+        let (rst, send) = rst_for(&seg);
+        if send {
+            own.rsts.push((local, remote, rst));
+        }
+        Touched::None
+    }
+
+    /// The link of these ends: the last one a segment was for first.
+    fn find(&self, local: IpEndpoint, remote: IpEndpoint) -> Touched {
+        let same = |l: &Link| l.local == local && l.remote == remote;
+        if let Some(sock) = self.hint {
+            if self.conns.get(&sock).is_some_and(same) {
+                return Touched::Conn(sock);
+            }
+        }
+        if let Some((&sock, _)) = self.conns.iter().find(|(_, l)| same(l)) {
+            return Touched::Conn(sock);
+        }
+        if let Some(i) = self.closing.iter().position(same) {
+            return Touched::Closing(i);
+        }
+        for (&lsock, listener) in &self.listeners {
+            if let Some(i) = listener.pending.iter().position(same) {
+                return Touched::Pending(lsock, i);
+            }
+        }
+        Touched::None
+    }
+
+    fn link(&mut self, at: Touched) -> Option<&mut Link> {
+        match at {
+            Touched::None => None,
+            Touched::Conn(sock) => self.conns.get_mut(&sock),
+            Touched::Closing(i) => self.closing.get_mut(i),
+            Touched::Pending(l, i) => self.listeners.get_mut(&l)?.pending.get_mut(i),
+        }
+    }
+
+    /// What the connections and the resets have to say now, each written
+    /// where the raw socket sends it from.
+    fn put_all<D: for<'d> Device<'d>>(
+        &mut self,
+        iface: &mut Interface<'static, D>,
+        set: &mut SocketSet<'static>,
+        at: Instant,
+        now: When,
+    ) {
+        let (v4, v6) = (self.v4, self.v6);
+        for (local, remote, out) in self.rsts.drain(..) {
+            put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+        }
+        for link in self.open_links() {
+            put_link(iface, set, at, (v4, v6), link, now);
+        }
+        if self.closing_dirty || self.closing_next.is_some_and(|t| t <= now) {
+            let late = instant(now);
+            for link in self.closing.iter_mut() {
+                // Said goodbye for too long: given up (not TIME-WAIT,
+                // which waits its own time).
+                let lingering = link.conn.state() != State::TimeWait;
+                if lingering && link.until.is_some_and(|u| late >= u) {
+                    link.conn.abort(now);
+                }
+                put_link(iface, set, at, (v4, v6), link, now);
+                link.take_events();
+            }
+            // What closed has said its last (a RST included).
+            self.closing.retain(|l| l.conn.state() != State::Closed);
+            self.closing_next = self
+                .closing
+                .iter()
+                .flat_map(|l| [l.conn.poll_at(), l.until.map(when)])
+                .flatten()
+                .min();
+            self.closing_dirty = false;
+        }
+    }
+
+    fn push_closing(&mut self, link: Link) {
+        self.closing.push(link);
+        self.closing_dirty = true;
+    }
+
+    /// The links the program still has, or that wait to be accepted.
+    fn open_links(&mut self) -> impl Iterator<Item = &mut Link> {
+        self.conns.values_mut().chain(
+            self.listeners
+                .values_mut()
+                .flat_map(|l| l.pending.iter_mut()),
+        )
+    }
+
+    /// What the resets and the one link `touched` have to say: after each
+    /// segment, the rest wait for the end of the turn.
+    fn put_touched<D: for<'d> Device<'d>>(
+        &mut self,
+        iface: &mut Interface<'static, D>,
+        set: &mut SocketSet<'static>,
+        at: Instant,
+        now: When,
+        touched: Touched,
+    ) {
+        let (v4, v6) = (self.v4, self.v6);
+        for (local, remote, out) in self.rsts.drain(..) {
+            put(iface, set, at, (v4, v6), local, remote, &out, [&[], &[]]);
+        }
+        if let Some(link) = self.link(touched) {
+            put_link(iface, set, at, (v4, v6), link, now);
+        }
+        if let Touched::Closing(_) = touched {
+            self.closing_dirty = true;
+        }
+    }
     pub(super) fn new(set: &mut SocketSet<'static>, mtu: usize) -> Own {
         let cfg = Config {
             mss: (mtu - IP4_LEN - 20).min(u16::MAX as usize) as u16,
@@ -265,6 +489,9 @@ impl Own {
             owed: Vec::new(),
             rsts: Vec::new(),
             accepted: 0,
+            hint: None,
+            closing_next: None,
+            closing_dirty: false,
         }
     }
 
@@ -289,25 +516,18 @@ impl Own {
                 .sum::<usize>()
     }
 
-    fn links(&mut self) -> impl Iterator<Item = &mut Link> {
-        self.conns
-            .values_mut()
-            .chain(self.closing.iter_mut())
-            .chain(
-                self.listeners
-                    .values_mut()
-                    .flat_map(|l| l.pending.iter_mut()),
-            )
-    }
-
     /// When a connection next has something to do.
     pub(super) fn poll_at(&self) -> Option<Instant> {
         let links = self
             .conns
             .values()
-            .chain(self.closing.iter())
             .chain(self.listeners.values().flat_map(|l| l.pending.iter()));
-        let mut at: Option<When> = None;
+        let mut at: Option<When> = if self.closing_dirty {
+            // Changed: it goes at once, the deadlines worked out then.
+            Some(When(0))
+        } else {
+            self.closing_next
+        };
         for link in links {
             if let Some(t) = link.conn.poll_at() {
                 at = Some(at.map_or(t, |a| a.min(t)));
@@ -349,55 +569,107 @@ fn source(addrs: &[IpCidr], to: IpAddress) -> Option<IpAddress> {
         .map(|c| c.address())
 }
 
-/// The whole IP packet of `out` from `local` to `remote`.
-fn packet(local: IpEndpoint, remote: IpEndpoint, out: &Out) -> Option<Vec<u8>> {
+/// Everything `link` has to say now, into the raw sockets.
+fn put_link<D: for<'d> Device<'d>>(
+    iface: &mut Interface<'static, D>,
+    set: &mut SocketSet<'static>,
+    at: Instant,
+    raws: (SocketHandle, SocketHandle),
+    link: &mut Link,
+    now: When,
+) {
+    let (local, remote, window) = (link.local, link.remote, link.window);
+    let trace = trace();
+    link.conn.output_each(now, |conn, out| {
+        if trace {
+            println!(
+                "tcp-trace out {} wnd={} rxq={} kwin={}",
+                udrivers::now_ns() / 1000,
+                out.window,
+                conn.recv_queue(),
+                window
+            );
+        }
+        let more = conn.payload_of(out);
+        put(iface, set, at, raws, local, remote, out, [more.0, more.1]);
+    });
+}
+
+/// `out` from `local` to `remote`, written straight into the raw socket
+/// of its version. Lost when even after a poll there is no room: the
+/// timer sends it again.
+fn put<D: for<'d> Device<'d>>(
+    iface: &mut Interface<'static, D>,
+    set: &mut SocketSet<'static>,
+    at: Instant,
+    (v4, v6): (SocketHandle, SocketHandle),
+    local: IpEndpoint,
+    remote: IpEndpoint,
+    out: &Out,
+    more: [&[u8]; 2],
+) {
     let seg = out.segment(local.port, remote.port);
-    match (local.addr, remote.addr) {
-        (IpAddress::Ipv4(src), IpAddress::Ipv4(dst)) => {
-            let tcp = seg.emit(&Pseudo::V4 {
-                src: src.0,
-                dst: dst.0,
-            });
-            let total = IP4_LEN + tcp.len();
-            let mut p = Vec::with_capacity(total);
-            p.extend_from_slice(&[0x45, 0]);
-            p.extend_from_slice(&(total as u16).to_be_bytes());
-            // No id, don't fragment, as Linux sends TCP.
-            p.extend_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0]);
-            p.extend_from_slice(&src.0);
-            p.extend_from_slice(&dst.0);
-            let sum = ip_checksum(&p);
-            p[10..12].copy_from_slice(&sum.to_be_bytes());
-            p.extend_from_slice(&tcp);
-            Some(p)
-        }
-        (IpAddress::Ipv6(src), IpAddress::Ipv6(dst)) => {
-            let tcp = seg.emit(&Pseudo::V6 {
-                src: src.0,
-                dst: dst.0,
-            });
-            let mut p = Vec::with_capacity(IP6_LEN + tcp.len());
-            p.extend_from_slice(&[0x60, 0, 0, 0]);
-            p.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
-            p.extend_from_slice(&[6, 64]);
-            p.extend_from_slice(&src.0);
-            p.extend_from_slice(&dst.0);
-            p.extend_from_slice(&tcp);
-            Some(p)
-        }
-        _ => None,
+    let (handle, ip) = match (local.addr, remote.addr) {
+        (IpAddress::Ipv4(_), IpAddress::Ipv4(_)) => (v4, IP4_LEN),
+        (IpAddress::Ipv6(_), IpAddress::Ipv6(_)) => (v6, IP6_LEN),
+        _ => return,
+    };
+    let len = ip + seg.len() + more[0].len() + more[1].len();
+    if !set.get::<RawSocket>(handle).can_send() {
+        let _ = iface.poll(set, at);
+    }
+    if let Ok(buf) = set.get::<RawSocket>(handle).send(len) {
+        packet_into(local, remote, &seg, more, buf);
     }
 }
 
-fn ip_checksum(header: &[u8]) -> u16 {
-    let mut sum = 0u32;
-    for pair in header.chunks(2) {
-        sum += u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]) as u32;
+/// The IP packet of `seg` from `local` to `remote` into `p`, which is
+/// exactly its size.
+fn packet_into(
+    local: IpEndpoint,
+    remote: IpEndpoint,
+    seg: &Segment,
+    more: [&[u8]; 2],
+    p: &mut [u8],
+) {
+    match (local.addr, remote.addr) {
+        (IpAddress::Ipv4(src), IpAddress::Ipv4(dst)) => {
+            let total = p.len();
+            p[..2].copy_from_slice(&[0x45, 0]);
+            p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+            // No id, don't fragment, as Linux sends TCP.
+            p[4..12].copy_from_slice(&[0, 0, 0x40, 0, 64, 6, 0, 0]);
+            p[12..16].copy_from_slice(&src.0);
+            p[16..20].copy_from_slice(&dst.0);
+            // The checksum stays 0: smoltcp writes the header again, and
+            // sums it then.
+            seg.emit_into_with(
+                &Pseudo::V4 {
+                    src: src.0,
+                    dst: dst.0,
+                },
+                &mut p[IP4_LEN..],
+                more,
+            );
+        }
+        (IpAddress::Ipv6(src), IpAddress::Ipv6(dst)) => {
+            let tcp = p.len() - IP6_LEN;
+            p[..4].copy_from_slice(&[0x60, 0, 0, 0]);
+            p[4..6].copy_from_slice(&(tcp as u16).to_be_bytes());
+            p[6..8].copy_from_slice(&[6, 64]);
+            p[8..24].copy_from_slice(&src.0);
+            p[24..40].copy_from_slice(&dst.0);
+            seg.emit_into_with(
+                &Pseudo::V6 {
+                    src: src.0,
+                    dst: dst.0,
+                },
+                &mut p[IP6_LEN..],
+                more,
+            );
+        }
+        _ => {}
     }
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
 }
 
 /// The addresses and the TCP bytes of an IP packet a raw socket took.
@@ -543,6 +815,16 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         Ok(true)
     }
 
+    /// `OP_INFO`: the connection's `struct tcp_info`, as an `INFO` record.
+    pub(super) fn own_info(&mut self, sock: u64) -> Result<bool, Refused> {
+        let now = when(self.now);
+        let own = self.own();
+        let link = own.conns.get(&sock).ok_or(Refused::NoSocket)?;
+        let bytes = link.conn.info(now).bytes();
+        own.owed.push((sock, EV_INFO, 0, bytes.to_vec()));
+        Ok(true)
+    }
+
     pub(super) fn own_write(&mut self, sock: u64, bytes: &[u8]) -> Result<bool, Refused> {
         let link = self.own().conns.get_mut(&sock).ok_or(Refused::NoSocket)?;
         if bytes.len() > link.credit {
@@ -571,7 +853,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             let mut resets = false;
             for mut link in listener.pending {
                 link.conn.abort(when(now));
-                own.closing.push(link);
+                own.push_closing(link);
                 resets = true;
             }
             return Some(resets);
@@ -582,7 +864,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             // Over both ways: nothing more to say, but a FIN sent again
             // is still answered.
             State::TimeWait => {
-                own.closing.push(link);
+                own.push_closing(link);
                 return Some(false);
             }
             _ => {}
@@ -594,7 +876,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             link.conn.close();
         }
         link.until = Some(now + LINGER);
-        own.closing.push(link);
+        own.push_closing(link);
         Some(true)
     }
 
@@ -621,128 +903,58 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             return;
         }
         let now = when(self.now);
-        let (v4, v6) = (self.own().v4, self.own().v6);
-        let mut arrived = Vec::new();
+        let at = self.now;
+        let Stack {
+            iface, set, own, ..
+        } = self;
+        let own = own.as_mut().expect("on");
+        let (v4, v6) = (own.v4, own.v6);
+        // Each segment where the raw socket keeps it, no copy; and what
+        // it has to say goes after it, as Linux answers skb by skb: an
+        // ACK every second segment, not one for a whole turn's, which a
+        // sender counting ACKs (slow start by ACK, as BSD's) would grow
+        // by one segment a round trip.
         for handle in [v4, v6] {
-            let mut socket = self.set.get::<RawSocket>(handle);
-            while let Ok(p) = socket.recv() {
-                arrived.push(p.to_vec());
+            loop {
+                let touched;
+                {
+                    let mut socket = set.get::<RawSocket>(handle);
+                    let Ok(p) = socket.recv() else {
+                        break;
+                    };
+                    touched = own.segment(p, now, |addr| iface.has_ip_addr(addr));
+                }
+                own.put_touched(iface, set, at, now, touched);
             }
         }
-        for p in &arrived {
-            self.own_segment(p, now);
-        }
-        let own = self.own();
-        for link in own.links() {
+        for link in own.open_links() {
             if link.conn.poll_at().is_some_and(|t| t <= now) {
                 link.conn.poll(now);
             }
         }
-        self.own_send(now);
-    }
-
-    fn own_segment(&mut self, p: &[u8], now: When) {
-        let Some((src, dst, bytes)) = split(p) else {
-            return;
-        };
-        let Some(ps) = pseudo(src, dst) else {
-            return;
-        };
-        if !ps.verify(bytes) {
-            return;
-        }
-        let Ok(seg) = Segment::parse(bytes) else {
-            return;
-        };
-        let local = IpEndpoint::new(dst, seg.dst_port);
-        let remote = IpEndpoint::new(src, seg.src_port);
-        let ours = self.iface.has_ip_addr(dst);
-        let own = self.own.as_mut().expect("on");
-        if let Some(link) = own.links().find(|l| l.local == local && l.remote == remote) {
-            link.conn.input(&seg, now);
-            return;
-        }
-        if !ours {
-            return;
-        }
-        let is_syn =
-            seg.has(tcp::wire::SYN) && !seg.has(tcp::wire::ACK) && !seg.has(tcp::wire::RST);
-        let version = dst.version();
-        let mss = own.mss_for(src);
-        // The listener most particular to where it arrived.
-        let listener = own
-            .listeners
-            .values_mut()
-            .filter(|l| l.at.port == local.port)
-            .filter(|l| l.at.addr.is_unspecified() || l.at.addr == dst)
-            .filter(|l| match l.only {
-                Some(v) => version == v,
-                None => true,
-            })
-            .max_by_key(|l| !l.at.addr.is_unspecified());
-        if let Some(listener) = listener {
-            if !is_syn {
-                // An ACK of a handshake that is not had here, or another
-                // stray: reset, as `tcp_v4_rcv` does.
-                if !seg.has(tcp::wire::RST) {
-                    let (rst, _) = rst_for(&seg);
-                    own.rsts.push((local, remote, rst));
+        if own.closing_next.is_some_and(|t| t <= now) {
+            for link in own.closing.iter_mut() {
+                if link.conn.poll_at().is_some_and(|t| t <= now) {
+                    link.conn.poll(now);
                 }
-                return;
             }
-            let made = listener
-                .pending
-                .iter()
-                .filter(|l| l.conn.state() != State::SynReceived)
-                .count();
-            if listener.pending.len() >= listener.backlog + HALF_MADE_MAX
-                || made >= listener.backlog
-            {
-                // A full queue drops the SYN (`tcp_conn_request`).
-                return;
-            }
-            let iss = Seq(super::isn::initial_seq(local, remote));
-            let cfg = config(mss);
-            let mut conn = Conn::accept(cfg, iss, &seg, now);
-            listener.opts.apply(&mut conn);
-            listener
-                .pending
-                .push(Link::new(conn, local, remote, listener.window));
-            return;
+            own.closing_dirty = true;
         }
-        // Nobody: a RST, unless it is one.
-        let (rst, send) = rst_for(&seg);
-        if send {
-            own.rsts.push((local, remote, rst));
-        }
+        self.own_send(now);
     }
 
     /// Everything the connections have to send, into the raw sockets.
     fn own_send(&mut self, now: When) {
-        let mut packets = Vec::new();
-        let own = self.own.as_mut().expect("on");
-        for (local, remote, out) in own.rsts.drain(..) {
-            packets.extend(packet(local, remote, &out));
-        }
-        for link in own.links() {
-            for out in link.conn.output_all(now) {
-                packets.extend(packet(link.local, link.remote, &out));
-            }
+        let at = self.now;
+        let Stack {
+            iface, set, own, ..
+        } = self;
+        let own = own.as_mut().expect("on");
+        own.put_all(iface, set, at, now);
+        for link in own.open_links() {
             link.take_events();
         }
-        // What closed has said its last (a RST included).
-        own.closing.retain(|l| l.conn.state() != State::Closed);
-        let (v4, v6) = (own.v4, own.v6);
-        for p in packets {
-            let handle = if p[0] >> 4 == 4 { v4 } else { v6 };
-            if !self.set.get::<RawSocket>(handle).can_send() {
-                let _ = self.iface.poll(&mut self.set, self.now);
-            }
-            // Lost when even then there is no room: the timer sends it
-            // again.
-            let _ = self.set.get::<RawSocket>(handle).send_slice(&p);
-        }
-        let _ = self.iface.poll(&mut self.set, self.now);
+        let _ = iface.poll(set, at);
     }
 
     /// `EVENTS` of the own TCP.
@@ -750,7 +962,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         start_events(m);
         let now = self.now;
         let mut drained = false;
-        let more = self.own_fill(m, now, &mut drained);
+        let more = self.own_fill(m, &mut drained);
         self.brought |= drained;
         if drained {
             // What left for the kernel opened the window: maybe an
@@ -766,7 +978,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         }
     }
 
-    fn own_fill(&mut self, m: &mut Vec<u8>, now: Instant, drained: &mut bool) -> bool {
+    fn own_fill(&mut self, m: &mut Vec<u8>, drained: &mut bool) -> bool {
         let own = self.own.as_mut().expect("on");
         // What the connect said before it got here (no way, no room).
         own.owed.append(&mut self.streams.owed);
@@ -866,9 +1078,12 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 let room = (MESSAGE_MAX - m.len() - RECORD_LEN)
                     .min(link.window)
                     .min(u16::MAX as usize);
-                let mut buf = vec![0u8; room.min(link.conn.recv_queue())];
-                let n = link.conn.recv(&mut buf);
-                push_event(m, sock, EV_BYTES, 0, &buf[..n]);
+                // The bytes go straight into the message, after their
+                // record's head: no buffer between, none zeroed.
+                let head = m.len();
+                push_event(m, sock, EV_BYTES, 0, &[]);
+                let n = link.conn.recv_append(m, room);
+                m[head + 10..head + 12].copy_from_slice(&(n as u16).to_le_bytes());
                 link.window -= n;
                 *drained = true;
             }
@@ -910,16 +1125,6 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         }
         for sock in gone {
             own.conns.remove(&sock);
-        }
-        if !more {
-            // The ones that said goodbye, or took too long over it.
-            for link in own.closing.iter_mut() {
-                link.take_events();
-                let lingering = link.conn.state() != State::TimeWait;
-                if lingering && link.until.is_some_and(|u| now >= u) {
-                    link.conn.abort(when(now));
-                }
-            }
         }
         more
     }

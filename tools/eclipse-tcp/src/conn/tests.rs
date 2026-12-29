@@ -381,3 +381,139 @@ fn psh_where_linux_says_it() {
     c.send(&[0u8; 100]);
     assert_eq!(c.output_all(t(100))[0].flags, PSH | ACK);
 }
+
+#[test]
+fn tcp_info_says_what_linux_says() {
+    let mut c = established(true);
+    let i = c.info(t(50));
+    assert_eq!(
+        (i.state, i.options, i.snd_wscale, i.rcv_wscale),
+        (1, 7, 7, 8)
+    );
+    assert_eq!(i.snd_mss, 1448);
+    assert_eq!(i.snd_cwnd, 10);
+    c.send(&[0u8; 3000]);
+    let o = c.output_all(t(100));
+    let i = c.info(t(100));
+    assert_eq!(i.unacked, 3);
+    assert_eq!(i.bytes_sent, 3000);
+    assert_eq!(i.data_segs_out, 3);
+    let (val, _) = o[2].options.timestamp.unwrap();
+    c.input(
+        &seg(
+            1,
+            ACK,
+            ISS + 3001,
+            257,
+            Options {
+                timestamp: Some((130, val)),
+                ..Options::default()
+            },
+            &[],
+        ),
+        t(140),
+    );
+    let i = c.info(t(150));
+    // The SYN counts, as on Linux (`tcp_snd_una_update`).
+    assert_eq!((i.unacked, i.bytes_acked), (0, 3001));
+    assert_eq!(i.last_ack_recv, 10);
+    let b = i.bytes();
+    assert_eq!(b.len(), 248);
+    assert_eq!(b[0], 1);
+    assert_eq!(
+        u32::from_ne_bytes(b[16..20].try_into().unwrap()),
+        1448,
+        "snd_mss at 16"
+    );
+    assert_eq!(
+        u32::from_ne_bytes(b[80..84].try_into().unwrap()),
+        i.snd_cwnd,
+        "snd_cwnd at 80"
+    );
+    assert_eq!(
+        u64::from_ne_bytes(b[120..128].try_into().unwrap()),
+        3001,
+        "bytes_acked at 120"
+    );
+    assert_eq!(
+        u64::from_ne_bytes(b[200..208].try_into().unwrap()),
+        3000,
+        "bytes_sent at 200"
+    );
+}
+
+#[test]
+fn reading_a_full_window_says_it_open_at_once() {
+    let mut c = established(false);
+    let mut seq = 1u32;
+    let mut at = 100;
+    // The peer sends up to the right edge it was told, as a sender does.
+    let mut edge: u32 = 1 + 65535;
+    for _ in 0..10_000 {
+        let n = edge.saturating_sub(seq).min(1000);
+        if n == 0 {
+            break;
+        }
+        c.input(
+            &seg(
+                seq,
+                ACK,
+                ISS + 1,
+                257,
+                Options::default(),
+                &[7u8; 1000][..n as usize],
+            ),
+            t(at),
+        );
+        seq += n;
+        at += 1;
+        for o in outs(&mut c, t(at)) {
+            edge = o.ack.0 + ((o.window as u32) << 8);
+        }
+    }
+    assert!(c.recv_queue() > 0);
+    assert!(outs(&mut c, t(at)).is_empty());
+    c.recv_all();
+    let o = outs(&mut c, t(at));
+    assert_eq!(
+        o.len(),
+        1,
+        "a window update, not a wait for the persist probe"
+    );
+    assert!(o[0].window > 0);
+}
+
+#[test]
+fn output_each_says_what_output_all_says() {
+    for by_ref in [false, true] {
+        let (mut a, mut b) = (established(false), established(false));
+        a.set_payload_by_reference(by_ref);
+        b.set_payload_by_reference(by_ref);
+        for n in [100usize, 1448 * 3, 1448, 70_000, 5] {
+            let bytes: Vec<u8> = (0..n).map(|i| i as u8).collect();
+            a.send(&bytes);
+            b.send(&bytes);
+        }
+        let all: Vec<(Out, Vec<u8>)> = a
+            .output_all(t(60))
+            .into_iter()
+            .map(|o| {
+                let (x, y) = a.payload_of(&o);
+                let p = [x, y].concat();
+                (o, p)
+            })
+            .collect();
+        let mut each = Vec::new();
+        b.output_each(t(60), |c, o| {
+            let (x, y) = c.payload_of(o);
+            each.push((o.clone(), [x, y].concat()));
+        });
+        assert_eq!(all.len(), each.len());
+        assert!(!all.is_empty());
+        for ((o1, p1), (o2, p2)) in all.iter().zip(&each) {
+            assert_eq!((o1.seq, o1.flags, o1.window), (o2.seq, o2.flags, o2.window));
+            assert_eq!(p1, p2);
+            assert_eq!(p1.len(), o1.len());
+        }
+    }
+}

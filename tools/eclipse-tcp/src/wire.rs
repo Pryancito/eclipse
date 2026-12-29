@@ -133,29 +133,49 @@ impl<'a> Segment<'a> {
 
     /// The length of the segment once written.
     pub fn len(&self) -> usize {
-        HEADER_LEN + self.option_bytes().len() + self.payload.len()
+        HEADER_LEN + write_options_buf(&self.options).len() + self.payload.len()
     }
 
     /// Write the segment, checksum and all, for `pseudo` (the addresses of
     /// the IP packet it goes in).
     pub fn emit(&self, pseudo: &Pseudo) -> Vec<u8> {
-        let options = self.option_bytes();
-        let offset = HEADER_LEN + options.len();
-        let mut out = Vec::with_capacity(offset + self.payload.len());
-        out.extend_from_slice(&self.src_port.to_be_bytes());
-        out.extend_from_slice(&self.dst_port.to_be_bytes());
-        out.extend_from_slice(&self.seq.0.to_be_bytes());
-        out.extend_from_slice(&self.ack.0.to_be_bytes());
-        let word = ((offset as u16 / 4) << 12) | (self.flags & 0x1ff);
-        out.extend_from_slice(&word.to_be_bytes());
-        out.extend_from_slice(&self.window.to_be_bytes());
-        out.extend_from_slice(&[0, 0]);
-        out.extend_from_slice(&self.urgent.to_be_bytes());
-        out.extend_from_slice(&options);
-        out.extend_from_slice(self.payload);
-        let sum = pseudo.checksum(&out);
-        out[16..18].copy_from_slice(&sum.to_be_bytes());
+        let mut out = alloc::vec![0u8; self.len()];
+        self.emit_into(pseudo, &mut out);
         out
+    }
+
+    /// [`emit`](Self::emit) into `out`, at least [`len`](Self::len)
+    /// long; the length written.
+    pub fn emit_into(&self, pseudo: &Pseudo, out: &mut [u8]) -> usize {
+        self.emit_into_with(pseudo, out, [&[], &[]])
+    }
+
+    /// [`emit_into`](Self::emit_into) with `more`, two pieces of payload,
+    /// after its own.
+    pub fn emit_into_with(&self, pseudo: &Pseudo, out: &mut [u8], more: [&[u8]; 2]) -> usize {
+        let options = write_options_buf(&self.options);
+        let options = options.bytes();
+        let offset = HEADER_LEN + options.len();
+        let len = offset + self.payload.len() + more[0].len() + more[1].len();
+        let out = &mut out[..len];
+        out[0..2].copy_from_slice(&self.src_port.to_be_bytes());
+        out[2..4].copy_from_slice(&self.dst_port.to_be_bytes());
+        out[4..8].copy_from_slice(&self.seq.0.to_be_bytes());
+        out[8..12].copy_from_slice(&self.ack.0.to_be_bytes());
+        let word = ((offset as u16 / 4) << 12) | (self.flags & 0x1ff);
+        out[12..14].copy_from_slice(&word.to_be_bytes());
+        out[14..16].copy_from_slice(&self.window.to_be_bytes());
+        out[16..18].copy_from_slice(&[0, 0]);
+        out[18..20].copy_from_slice(&self.urgent.to_be_bytes());
+        out[HEADER_LEN..offset].copy_from_slice(options);
+        let mut at = offset;
+        for piece in [self.payload, more[0], more[1]] {
+            out[at..at + piece.len()].copy_from_slice(piece);
+            at += piece.len();
+        }
+        let sum = pseudo.checksum(out);
+        out[16..18].copy_from_slice(&sum.to_be_bytes());
+        len
     }
 }
 
@@ -194,15 +214,24 @@ impl Pseudo {
 }
 
 fn add_words(bytes: &[u8]) -> u64 {
+    // The ones' complement sum does not care for the order of the bytes
+    // in a word, so long as all are summed the same way (RFC 1071): eight
+    // bytes a step in the machine's order, with the carry folded back,
+    // and the 16 bits swapped once at the end.
     let mut sum = 0u64;
-    let mut chunks = bytes.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u16::from_be_bytes([c[0], c[1]]) as u64;
+    let mut eights = bytes.chunks_exact(8);
+    for c in &mut eights {
+        let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let (s, carry) = sum.overflowing_add(w);
+        sum = s + carry as u64;
     }
-    if let [last] = chunks.remainder() {
-        sum += (*last as u64) << 8;
-    }
-    sum
+    let rest = eights.remainder();
+    let mut last = [0u8; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    let (s, carry) = sum.overflowing_add(u64::from_ne_bytes(last));
+    sum = s + carry as u64;
+    let native = fold(sum);
+    u16::from_be(native) as u64
 }
 
 fn fold(mut sum: u64) -> u16 {
@@ -276,8 +305,10 @@ fn parse_options(mut bytes: &[u8], syn: bool) -> Result<Options, Malformed> {
 /// (with SACK-permitted in front of them when both go), SACK-permitted
 /// alone, window scale, SACK blocks, Fast Open -- each padded with NOPs
 /// to a word, so that no EOL is ever needed.
-pub fn write_options(o: &Options) -> Vec<u8> {
-    let mut out = Vec::new();
+/// The options as bytes, in a buffer of the most a header holds: no
+/// allocation for each segment sent.
+pub fn write_options_buf(o: &Options) -> OptBuf {
+    let mut out = OptBuf { b: [0; 40], n: 0 };
     if let Some(sig) = o.md5 {
         out.extend_from_slice(&[OPT_NOP, OPT_NOP, OPT_MD5, 18]);
         out.extend_from_slice(&sig);
@@ -320,10 +351,35 @@ pub fn write_options(o: &Options) -> Vec<u8> {
         }
         out.extend_from_slice(cookie);
         while out.len() % 4 != 0 {
-            out.push(OPT_NOP);
+            out.extend_from_slice(&[OPT_NOP]);
         }
     }
     out
+}
+
+/// Options written, at most the 40 bytes a header has room for.
+#[derive(Clone, Copy)]
+pub struct OptBuf {
+    b: [u8; 40],
+    n: usize,
+}
+
+impl OptBuf {
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(40 - self.n);
+        self.b[self.n..self.n + n].copy_from_slice(&bytes[..n]);
+        self.n += n;
+    }
+    fn len(&self) -> usize {
+        self.n
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.b[..self.n]
+    }
+}
+
+pub fn write_options(o: &Options) -> Vec<u8> {
+    write_options_buf(o).bytes().to_vec()
 }
 
 #[cfg(test)]
@@ -459,5 +515,27 @@ mod tests {
         let mut bad = bytes.clone();
         bad[21] ^= 1;
         assert!(!pseudo.verify(&bad));
+    }
+}
+
+#[cfg(test)]
+mod sum_tests {
+    #[test]
+    fn eight_at_a_time_sums_as_two_at_a_time() {
+        let bytes: alloc::vec::Vec<u8> = (0..1501u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        for len in [0, 1, 2, 7, 8, 9, 15, 16, 17, 1460, 1501] {
+            let b = &bytes[..len];
+            let mut slow = 0u64;
+            for (i, x) in b.iter().enumerate() {
+                slow += if i % 2 == 0 {
+                    (*x as u64) << 8
+                } else {
+                    *x as u64
+                };
+            }
+            assert_eq!(super::fold(super::add_words(b)), super::fold(slow), "{len}");
+        }
     }
 }

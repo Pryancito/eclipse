@@ -136,9 +136,19 @@ pub struct Out {
     pub window: u16,
     pub options: Options,
     pub payload: Vec<u8>,
+    /// Of a connection that sends by reference
+    /// ([`set_payload_by_reference`](Conn::set_payload_by_reference)):
+    /// where in what was written the payload is, `payload` left empty.
+    /// Good until the connection is next told anything.
+    pub data: Option<(usize, usize)>,
 }
 
 impl Out {
+    /// The bytes of data it carries.
+    pub fn len(&self) -> usize {
+        self.data.map_or(self.payload.len(), |(_, n)| n)
+    }
+
     /// As a [`Segment`] between these ports.
     pub fn segment(&self, src_port: u16, dst_port: u16) -> Segment<'_> {
         Segment {
@@ -159,6 +169,8 @@ impl Out {
 /// microseconds, srtt times 8 and mdev times 4 as there).
 #[derive(Clone, Debug, Default)]
 struct Rtt {
+    /// The least sample, in microseconds (`tcp_min_rtt`, never aged here).
+    min: u64,
     srtt8: u64,
     mdev4: u64,
     mdev_max4: u64,
@@ -168,6 +180,9 @@ struct Rtt {
 impl Rtt {
     fn sample(&mut self, m: Duration) {
         let mut m = m.micros().max(1);
+        if self.min == 0 || m < self.min {
+            self.min = m;
+        }
         if self.srtt8 != 0 {
             // `tcp_rtt_estimator`.
             let srtt = self.srtt8 as i64;
@@ -276,6 +291,8 @@ pub struct Conn {
     timed: Option<(Seq, Instant)>,
     /// ACKs owed, and when the delayed one is due.
     ack_now: bool,
+    /// [`set_payload_by_reference`](Self::set_payload_by_reference).
+    by_ref: bool,
     delack_at: Option<Instant>,
     ato: Duration,
     quickacks: u32,
@@ -284,11 +301,14 @@ pub struct Conn {
     /// The receive MSS as `tcp_measure_rcv_mss` guesses it.
     rcv_mss: u16,
     pingpong: bool,
+    /// When data last arrived (`icsk_ack.lrcvtime`).
+    lrcvtime: Option<Instant>,
     /// `rcv_nxt` as the last ACK we sent said it.
     last_ack_sent: Seq,
     last_sent: Instant,
     time_wait_at: Option<Instant>,
     events: Vec<Event>,
+    stats: Stats,
     /// A SYN-ACK's options: the peer's SYN asked for them.
     syn_opts: Options,
     /// A RST to send, then nothing more.
@@ -344,16 +364,19 @@ impl Conn {
             retries: 0,
             timed: None,
             ack_now: false,
+            by_ref: false,
             delack_at: None,
             ato: DELACK_MIN,
             quickacks: QUICKACKS_MAX,
             unacked_segs: 0,
             rcv_mss: MSS_DEFAULT.min(cfg.mss),
             pingpong: false,
+            lrcvtime: None,
             last_ack_sent: Seq(0),
             last_sent: now,
             time_wait_at: None,
             events: Vec::new(),
+            stats: Stats::default(),
             syn_opts: Options::default(),
             rst: None,
             state: State::Closed,
@@ -449,17 +472,17 @@ impl Conn {
             // A run: contiguous segments of data, all full but the last,
             // as much as one GSO packet carries.
             let mut j = i;
-            let mut bytes = outs[i].payload.len();
+            let mut bytes = outs[i].len();
             while j + 1 < outs.len()
-                && !outs[j].payload.is_empty()
-                && outs[j].payload.len() == mss
-                && !outs[j + 1].payload.is_empty()
-                && outs[j + 1].seq == outs[j].seq + outs[j].payload.len() as u32
+                && outs[j].len() != 0
+                && outs[j].len() == mss
+                && outs[j + 1].len() != 0
+                && outs[j + 1].seq == outs[j].seq + outs[j].len() as u32
                 && outs[j].flags & (FIN | RST | SYN) == 0
-                && bytes + outs[j + 1].payload.len() <= 65535
+                && bytes + outs[j + 1].len() <= 65535
             {
                 j += 1;
-                bytes += outs[j].payload.len();
+                bytes += outs[j].len();
             }
             if j > i {
                 outs[j].flags |= PSH;
@@ -467,6 +490,54 @@ impl Conn {
             i = j + 1;
         }
         outs
+    }
+
+    /// [`output_all`](Self::output_all), each segment given to `f` as it
+    /// is made (with the connection, for [`payload_of`](Self::payload_of))
+    /// instead of all of them in a vector: one segment held back to know
+    /// whether it ends a run, which gets the PSH.
+    pub fn output_each(&mut self, now: Instant, mut f: impl FnMut(&Conn, &Out)) {
+        let mss = self.send_mss() as usize;
+        let mut pending: Option<Out> = None;
+        let (mut run, mut bytes, mut made) = (0usize, 0usize, 0usize);
+        while let Some(out) = self.output(now) {
+            made += 1;
+            match pending.take() {
+                Some(mut held) => {
+                    let joins = held.len() != 0
+                        && held.len() == mss
+                        && out.len() != 0
+                        && out.seq == held.seq + held.len() as u32
+                        && held.flags & (FIN | RST | SYN) == 0
+                        && bytes + out.len() <= 65535;
+                    if joins {
+                        run += 1;
+                        bytes += out.len();
+                    } else {
+                        if run > 1 {
+                            held.flags |= PSH;
+                        }
+                        run = 1;
+                        bytes = out.len();
+                    }
+                    f(self, &held);
+                }
+                None => {
+                    run = 1;
+                    bytes = out.len();
+                }
+            }
+            pending = Some(out);
+            if made > 4096 {
+                break;
+            }
+        }
+        if let Some(mut held) = pending {
+            if run > 1 {
+                held.flags |= PSH;
+            }
+            f(self, &held);
+        }
     }
 
     /// Whether the program may still write.
@@ -480,15 +551,90 @@ impl Conn {
     /// Read up to `buf.len()` bytes that arrived.
     pub fn recv(&mut self, buf: &mut [u8]) -> usize {
         let n = buf.len().min(self.rx.len());
-        for (b, x) in buf.iter_mut().zip(self.rx.drain(..n)) {
-            *b = x;
+        let (front, back) = self.rx.as_slices();
+        let a = n.min(front.len());
+        buf[..a].copy_from_slice(&front[..a]);
+        buf[a..n].copy_from_slice(&back[..n - a]);
+        self.rx.drain(..n);
+        self.cleanup_rbuf();
+        n
+    }
+
+    /// Segments of data carry where their bytes are in what was written
+    /// ([`Out::data`], read with [`payload_of`](Self::payload_of))
+    /// instead of a copy of them.
+    pub fn set_payload_by_reference(&mut self, on: bool) {
+        self.by_ref = on;
+    }
+
+    /// The bytes of `out`'s data, in at most two pieces.
+    pub fn payload_of<'a>(&'a self, out: &'a Out) -> (&'a [u8], &'a [u8]) {
+        let Some((off, len)) = out.data else {
+            return (&out.payload, &[]);
+        };
+        let (front, back) = self.tx.as_slices();
+        let end = off + len;
+        if end <= front.len() {
+            (&front[off..end], &[])
+        } else if off >= front.len() {
+            (&back[off - front.len()..end - front.len()], &[])
+        } else {
+            (&front[off..], &back[..end - front.len()])
         }
+    }
+
+    fn payload(&self, off: usize, len: usize) -> (Vec<u8>, Option<(usize, usize)>) {
+        if self.by_ref && len > 0 {
+            (Vec::new(), Some((off, len)))
+        } else {
+            (copy_out(&self.tx, off, len), None)
+        }
+    }
+
+    /// Read up to `max` bytes that arrived onto the end of `out`.
+    pub fn recv_append(&mut self, out: &mut Vec<u8>, max: usize) -> usize {
+        let n = max.min(self.rx.len());
+        let (front, back) = self.rx.as_slices();
+        let a = n.min(front.len());
+        out.extend_from_slice(&front[..a]);
+        out.extend_from_slice(&back[..n - a]);
+        self.rx.drain(..n);
+        self.cleanup_rbuf();
         n
     }
 
     /// Take everything that arrived.
     pub fn recv_all(&mut self) -> Vec<u8> {
-        self.rx.drain(..).collect()
+        let mut all = Vec::with_capacity(self.rx.len());
+        let (front, back) = self.rx.as_slices();
+        all.extend_from_slice(front);
+        all.extend_from_slice(back);
+        self.rx.clear();
+        self.cleanup_rbuf();
+        all
+    }
+
+    /// `tcp_cleanup_rbuf`: once the program read, a window that can now
+    /// be twice what the peer was last told (and at least two segments)
+    /// is said at once. Without it a sender that filled the window waits
+    /// for its persist timer.
+    fn cleanup_rbuf(&mut self) {
+        if !matches!(
+            self.state,
+            State::Established | State::FinWait1 | State::FinWait2
+        ) {
+            return;
+        }
+        let told = if self.rcv_nxt.after(self.rcv_adv) {
+            0
+        } else {
+            self.rcv_adv - self.rcv_nxt
+        };
+        let now = self.window_now();
+        let mss = self.rcv_mss as u32;
+        if now >= 2 * mss && now >= 2 * told {
+            self.ack_now = true;
+        }
     }
 
     /// How much more the program can take, which the window says. A
@@ -545,6 +691,7 @@ impl Conn {
                 window: 0,
                 options: Options::default(),
                 payload: Vec::new(),
+                data: None,
             });
         }
         let _ = now;
@@ -647,6 +794,7 @@ impl Conn {
             return;
         }
         self.retries += 1;
+        self.stats.total_rto += 1;
         self.backoff += 1;
         self.timed = None;
         if !matches!(self.state, State::SynSent | State::SynReceived) {
@@ -672,6 +820,28 @@ impl Conn {
 
     /// A segment for this connection arrived at `now`.
     pub fn input(&mut self, seg: &Segment, now: Instant) {
+        let (nxt, una) = (self.rcv_nxt, self.snd_una);
+        self.stats.segs_in += 1;
+        if !seg.payload.is_empty() {
+            self.stats.data_segs_in += 1;
+            self.stats.last_data_recv = now;
+            self.lrcvtime = Some(now);
+        }
+        if seg.has(ACK) {
+            self.stats.last_ack_recv = now;
+        }
+        self.input_state(seg, now);
+        if self.rcv_nxt.after(nxt) && self.state != State::SynReceived && nxt != Seq(0) {
+            self.stats.bytes_received += (self.rcv_nxt - nxt) as u64;
+        }
+        if self.snd_una.after(una) {
+            let acked = (self.snd_una - una) as u64;
+            self.stats.bytes_acked += acked;
+            self.stats.delivered += acked.div_ceil(self.send_mss() as u64).max(1) as u32;
+        }
+    }
+
+    fn input_state(&mut self, seg: &Segment, now: Instant) {
         match self.state {
             State::Closed => {}
             State::SynSent => self.input_syn_sent(seg, now),
@@ -1092,6 +1262,28 @@ impl Conn {
 
     /// The next segment to send at `now`, if any. Call until `None`.
     pub fn output(&mut self, now: Instant) -> Option<Out> {
+        let max = self.snd_max;
+        let out = self.output_inner(now)?;
+        let st = &mut self.stats;
+        st.segs_out += 1;
+        let len = out.len() as u64;
+        if len > 0 {
+            st.data_segs_out += 1;
+            st.last_data_sent = now;
+            // What is sent again is what starts before the furthest sent.
+            if out.seq.before(max) {
+                let again = ((max - out.seq) as u64).min(len);
+                st.bytes_retrans += again;
+                st.total_retrans += 1;
+                st.bytes_sent += len - again;
+            } else {
+                st.bytes_sent += len;
+            }
+        }
+        Some(out)
+    }
+
+    fn output_inner(&mut self, now: Instant) -> Option<Out> {
         if let Some(rst) = self.rst.take() {
             return Some(rst);
         }
@@ -1138,6 +1330,7 @@ impl Conn {
             window,
             options,
             payload: Vec::new(),
+            data: None,
         }
     }
 
@@ -1159,6 +1352,7 @@ impl Conn {
             window,
             options,
             payload,
+            data: None,
         }
     }
 
@@ -1223,7 +1417,7 @@ impl Conn {
         {
             return None;
         }
-        let payload: Vec<u8> = self.tx.range(off..off + len).copied().collect();
+        let (payload, data) = self.payload(off, len);
         let seq = self.snd_nxt;
         let last = len == unsent;
         let mut flags = 0;
@@ -1248,11 +1442,17 @@ impl Conn {
         if self.rto_at.is_none() {
             self.arm_rto(now);
         }
-        if len > 0 && !self.pingpong && self.last_ack_sent != self.rcv_nxt {
-            // Sending data that answers what arrived: interactive.
+        // `tcp_event_data_sent`: new data within the ACK timeout of the
+        // last that arrived is an answer, and the connection interactive
+        // (`tcp_pingpong_thresh` 1): its ACKs wait to go with the next
+        // answer instead of each going alone.
+        let answers = self.lrcvtime.is_some_and(|t| now - t < self.ato);
+        if len > 0 && !retransmit && !self.pingpong && answers {
             self.pingpong = true;
         }
-        Some(self.ack_out(now, seq, flags, payload))
+        let mut out = self.ack_out(now, seq, flags, payload);
+        out.data = data;
+        Some(out)
     }
 }
 
@@ -1263,7 +1463,7 @@ impl Conn {
         let data = (self.tx.len())
             .min(mss as usize)
             .min((self.snd_max - seq) as usize);
-        let payload: Vec<u8> = self.tx.range(..data).copied().collect();
+        let (payload, by_ref) = self.payload(0, data);
         let mut flags = if data > 0 && self.pushes(seq + data as u32) {
             PSH
         } else {
@@ -1279,7 +1479,255 @@ impl Conn {
             return None;
         }
         self.arm_rto(now);
-        Some(self.ack_out(now, seq, flags, payload))
+        let mut out = self.ack_out(now, seq, flags, payload);
+        out.data = by_ref;
+        Some(out)
+    }
+}
+
+/// What a connection counted, for `TCP_INFO`.
+#[derive(Clone, Debug, Default)]
+struct Stats {
+    segs_out: u32,
+    segs_in: u32,
+    data_segs_out: u32,
+    data_segs_in: u32,
+    bytes_sent: u64,
+    bytes_retrans: u64,
+    bytes_acked: u64,
+    bytes_received: u64,
+    total_retrans: u32,
+    total_rto: u32,
+    delivered: u32,
+    last_data_sent: Instant,
+    last_data_recv: Instant,
+    last_ack_recv: Instant,
+}
+
+/// `struct tcp_info` as Linux fills it (`tcp_get_info`): what of it this
+/// TCP has. Times are in microseconds where Linux says them so, and the
+/// `last_*` in milliseconds since.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Info {
+    /// `TCP_ESTABLISHED` (1) and the rest, as Linux numbers them.
+    pub state: u8,
+    pub ca_state: u8,
+    pub retransmits: u8,
+    pub backoff: u8,
+    /// `TCPI_OPT_TIMESTAMPS` 1, `SACK` 2, `WSCALE` 4.
+    pub options: u8,
+    pub snd_wscale: u8,
+    pub rcv_wscale: u8,
+    pub rto: u32,
+    pub ato: u32,
+    pub snd_mss: u32,
+    pub rcv_mss: u32,
+    pub unacked: u32,
+    pub last_data_sent: u32,
+    pub last_data_recv: u32,
+    pub last_ack_recv: u32,
+    pub pmtu: u32,
+    pub rcv_ssthresh: u32,
+    pub rtt: u32,
+    pub rttvar: u32,
+    pub snd_ssthresh: u32,
+    pub snd_cwnd: u32,
+    pub advmss: u32,
+    pub reordering: u32,
+    pub rcv_space: u32,
+    pub total_retrans: u32,
+    pub bytes_acked: u64,
+    pub bytes_received: u64,
+    pub segs_out: u32,
+    pub segs_in: u32,
+    pub notsent_bytes: u32,
+    pub min_rtt: u32,
+    pub data_segs_in: u32,
+    pub data_segs_out: u32,
+    pub delivered: u32,
+    pub bytes_sent: u64,
+    pub bytes_retrans: u64,
+    pub snd_wnd: u32,
+    pub rcv_wnd: u32,
+    pub total_rto: u16,
+}
+
+impl Conn {
+    /// `TCP_INFO` at `now`.
+    pub fn info(&self, now: Instant) -> Info {
+        let since = |t: Instant| (now - t).millis().min(u32::MAX as u64) as u32;
+        let state = match self.state {
+            State::Established => 1,
+            State::SynSent => 2,
+            State::SynReceived => 3,
+            State::FinWait1 => 4,
+            State::FinWait2 => 5,
+            State::TimeWait => 6,
+            State::Closed => 7,
+            State::CloseWait => 8,
+            State::LastAck => 9,
+            State::Closing => 11,
+        };
+        let options = (self.ts_ok as u8) | (self.sack_ok as u8) << 1 | (self.ws_ok as u8) << 2;
+        let sent = self.snd_una.before(self.snd_nxt);
+        let in_flight = if sent {
+            (self.snd_nxt - self.snd_una).div_ceil(self.send_mss())
+        } else {
+            0
+        };
+        let notsent = {
+            let base = self.data_start();
+            let off = if self.snd_nxt.before(base) {
+                0
+            } else {
+                (self.snd_nxt - base) as usize
+            };
+            self.tx.len().saturating_sub(off) as u32
+        };
+        let st = &self.stats;
+        Info {
+            state,
+            ca_state: if self.dupacks >= 3 {
+                3
+            } else if self.backoff > 0 {
+                4
+            } else {
+                0
+            },
+            retransmits: self.retries.min(255) as u8,
+            backoff: self.backoff.min(255) as u8,
+            options,
+            snd_wscale: if self.ws_ok { self.snd_wscale } else { 0 },
+            rcv_wscale: if self.ws_ok { self.rcv_wscale } else { 0 },
+            rto: self
+                .rto
+                .saturating_mul(1 << self.backoff.min(16))
+                .min(RTO_MAX)
+                .micros() as u32,
+            ato: if self.pingpong || self.quickacks == 0 {
+                self.ato.micros() as u32
+            } else {
+                0
+            },
+            snd_mss: self.send_mss(),
+            rcv_mss: self.rcv_mss as u32,
+            unacked: in_flight,
+            last_data_sent: since(st.last_data_sent),
+            last_data_recv: since(st.last_data_recv),
+            last_ack_recv: since(st.last_ack_recv),
+            pmtu: self.cfg.mss as u32 + 40,
+            rcv_ssthresh: self.rcv_ssthresh,
+            rtt: (self.rtt.srtt8 >> 3) as u32,
+            rttvar: (self.rtt.mdev4 >> 2) as u32,
+            snd_ssthresh: self.ssthresh.min(0x7fff_ffff),
+            snd_cwnd: self.cwnd,
+            advmss: self.cfg.mss as u32 - if self.ts_ok { TS_LEN as u32 } else { 0 },
+            reordering: 3,
+            rcv_space: self.rcv_space.min(initial_window(&self.cfg)),
+            total_retrans: st.total_retrans,
+            bytes_acked: st.bytes_acked,
+            bytes_received: st.bytes_received,
+            segs_out: st.segs_out,
+            segs_in: st.segs_in,
+            notsent_bytes: notsent,
+            min_rtt: if self.rtt.min == 0 {
+                u32::MAX
+            } else {
+                self.rtt.min as u32
+            },
+            data_segs_in: st.data_segs_in,
+            data_segs_out: st.data_segs_out,
+            delivered: st.delivered,
+            bytes_sent: st.bytes_sent,
+            bytes_retrans: st.bytes_retrans,
+            snd_wnd: self.snd_wnd,
+            rcv_wnd: self.rcv_adv - self.rcv_nxt,
+            total_rto: st.total_rto.min(u16::MAX as u32) as u16,
+        }
+    }
+}
+
+impl Info {
+    /// The bytes of a `struct tcp_info`, as far as `total_rto_time`
+    /// (248), in this machine's order.
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(248);
+        b.extend_from_slice(&[
+            self.state,
+            self.ca_state,
+            self.retransmits,
+            0,
+            self.backoff,
+            self.options,
+            (self.snd_wscale & 15) | (self.rcv_wscale & 15) << 4,
+            0,
+        ]);
+        let u32s = |b: &mut Vec<u8>, xs: &[u32]| {
+            for x in xs {
+                b.extend_from_slice(&x.to_ne_bytes());
+            }
+        };
+        u32s(
+            &mut b,
+            &[
+                self.rto,
+                self.ato,
+                self.snd_mss,
+                self.rcv_mss,
+                self.unacked,
+                0,
+                0,
+                0,
+                0,
+                self.last_data_sent,
+                0,
+                self.last_data_recv,
+                self.last_ack_recv,
+                self.pmtu,
+                self.rcv_ssthresh,
+                self.rtt,
+                self.rttvar,
+                self.snd_ssthresh,
+                self.snd_cwnd,
+                self.advmss,
+                self.reordering,
+                0,
+                self.rcv_space,
+                self.total_retrans,
+            ],
+        );
+        let u64s = |b: &mut Vec<u8>, xs: &[u64]| {
+            for x in xs {
+                b.extend_from_slice(&x.to_ne_bytes());
+            }
+        };
+        // pacing_rate, max_pacing_rate: none, and no limit (~0).
+        u64s(
+            &mut b,
+            &[0, u64::MAX, self.bytes_acked, self.bytes_received],
+        );
+        u32s(
+            &mut b,
+            &[
+                self.segs_out,
+                self.segs_in,
+                self.notsent_bytes,
+                self.min_rtt,
+                self.data_segs_in,
+                self.data_segs_out,
+            ],
+        );
+        // delivery_rate, busy_time, rwnd_limited, sndbuf_limited.
+        u64s(&mut b, &[0, 0, 0, 0]);
+        u32s(&mut b, &[self.delivered, 0]);
+        u64s(&mut b, &[self.bytes_sent, self.bytes_retrans]);
+        // dsack_dups, reord_seen, rcv_ooopack.
+        u32s(&mut b, &[0, 0, 0, self.snd_wnd, self.rcv_wnd, 0]);
+        b.extend_from_slice(&self.total_rto.to_ne_bytes());
+        b.extend_from_slice(&0u16.to_ne_bytes());
+        u32s(&mut b, &[0]);
+        debug_assert_eq!(b.len(), 248);
+        b
     }
 }
 
@@ -1295,6 +1743,7 @@ pub fn rst_for(seg: &Segment) -> (Out, bool) {
             window: 0,
             options: Options::default(),
             payload: Vec::new(),
+            data: None,
         }
     } else {
         Out {
@@ -1304,6 +1753,7 @@ pub fn rst_for(seg: &Segment) -> (Out, bool) {
             window: 0,
             options: Options::default(),
             payload: Vec::new(),
+            data: None,
         }
     };
     (out, send)
@@ -1328,6 +1778,21 @@ fn initial_window(cfg: &Config) -> u32 {
     } else {
         space
     }
+}
+
+/// `len` bytes of `q` from `off`, a copy of slices, not byte by byte.
+fn copy_out(q: &VecDeque<u8>, off: usize, len: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(len);
+    let (front, back) = q.as_slices();
+    let end = off + len;
+    if off < front.len() {
+        v.extend_from_slice(&front[off..end.min(front.len())]);
+    }
+    if end > front.len() {
+        let from = off.saturating_sub(front.len());
+        v.extend_from_slice(&back[from..end - front.len()]);
+    }
+    v
 }
 
 #[cfg(test)]

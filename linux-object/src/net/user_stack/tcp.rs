@@ -49,6 +49,9 @@ pub(super) struct Stream {
 
 struct Inner {
     phase: Phase,
+    /// The last `struct tcp_info` the stack said, and how many it said.
+    info: Option<Vec<u8>>,
+    infos: u64,
     /// What arrived, in the pieces it arrived in.
     chunks: VecDeque<Vec<u8>>,
     /// How much of the first piece was read already.
@@ -118,6 +121,8 @@ impl Inner {
     fn new(phase: Phase) -> Inner {
         Inner {
             phase,
+            info: None,
+            infos: 0,
             chunks: VecDeque::new(),
             read_at: 0,
             spare: None,
@@ -609,6 +614,10 @@ impl StackLink {
                         stream.sync(&inner, Event::READABLE);
                     }
                 }
+                (EV_INFO, _) => {
+                    inner.info = Some(bytes.to_vec());
+                    inner.infos += 1;
+                }
                 (EV_EOF, Phase::Open) => {
                     inner.eof = true;
                     stream.sync(&inner, Event::READABLE);
@@ -814,6 +823,9 @@ struct TcpOpts {
     keepidle: Option<u32>,
     keepintvl: Option<u32>,
     keepcnt: Option<u32>,
+    /// `TCP_MAXSEG` and `TCP_NOTSENT_LOWAT` as set.
+    maxseg: Option<u32>,
+    notsent_lowat: Option<u32>,
     /// `SO_SNDBUF` and `SO_RCVBUF` as set, doubled as Linux keeps them:
     /// `None` for `tcp_wmem[1]` and `tcp_rmem[1]`.
     sndbuf: Option<usize>,
@@ -895,9 +907,16 @@ impl TcpOpts {
         const TCP_KEEPIDLE: usize = 4;
         const TCP_KEEPINTVL: usize = 5;
         const TCP_KEEPCNT: usize = 6;
+        const TCP_MAXSEG: usize = 2;
+        const TCP_NOTSENT_LOWAT: usize = 25;
         if !matches!(
             opt,
-            TCP_NODELAY | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT
+            TCP_NODELAY
+                | TCP_KEEPIDLE
+                | TCP_KEEPINTVL
+                | TCP_KEEPCNT
+                | TCP_MAXSEG
+                | TCP_NOTSENT_LOWAT
         ) {
             return None;
         }
@@ -914,6 +933,16 @@ impl TcpOpts {
             }
         };
         let kept = match opt {
+            // `TCP_MIN_MSS` to `MAX_TCP_WINDOW`; 0 is "the route's".
+            TCP_MAXSEG if val != 0 && !(88..=32767).contains(&val) => Err(LxError::EINVAL),
+            TCP_MAXSEG => {
+                self.maxseg = (val != 0).then_some(val as u32);
+                Ok(())
+            }
+            TCP_NOTSENT_LOWAT => {
+                self.notsent_lowat = (val > 0).then_some(val as u32);
+                Ok(())
+            }
             TCP_NODELAY => {
                 self.nodelay = val != 0;
                 Ok(())
@@ -1650,6 +1679,73 @@ impl Socket for ServedTcpSocket {
 
     fn get_buffer_capacity(&self) -> Option<(usize, usize)> {
         Some(self.opts.lock().buffers())
+    }
+
+    fn tcp_getsockopt(&self, opt: usize) -> Option<LxResult<Vec<u8>>> {
+        const TCP_MAXSEG: usize = 2;
+        const TCP_INFO: usize = 11;
+        const TCP_NOTSENT_LOWAT: usize = 25;
+        const TCP_CC_INFO: usize = 26;
+        let (phase, info) = {
+            let inner = self.stream.inner.lock();
+            (inner.phase, inner.info.clone())
+        };
+        let info = info.filter(|_| matches!(phase, Phase::Connecting | Phase::Open | Phase::Over));
+        let word = |at: usize| {
+            info.as_ref()
+                .and_then(|i| i.get(at..at + 4))
+                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let opts = self.opts.lock();
+        Some(Ok(match opt {
+            TCP_INFO => info.clone().unwrap_or_else(|| {
+                // Of a socket with no connection: its state alone
+                // (`TCP_LISTEN` 10, `TCP_CLOSE` 7).
+                let mut none = vec![0u8; 248];
+                none[0] = if phase == Phase::Listening { 10 } else { 7 };
+                none
+            }),
+            // `tcp_get_info`'s `tp->mss_cache`; before a connection, what
+            // was set or `TCP_MSS_DEFAULT`.
+            TCP_MAXSEG => word(16)
+                .filter(|&mss| mss != 0)
+                .or(opts.maxseg)
+                .unwrap_or(536)
+                .to_ne_bytes()
+                .to_vec(),
+            TCP_NOTSENT_LOWAT => {
+                let sysctl = super::sysctl::int("ipv4", "tcp_notsent_lowat").unwrap_or(0) as u32;
+                let v = opts
+                    .notsent_lowat
+                    .unwrap_or(if sysctl == u32::MAX { 0 } else { sysctl });
+                v.to_ne_bytes().to_vec()
+            }
+            // reno and cubic have nothing to say.
+            TCP_CC_INFO => Vec::new(),
+            _ => return None,
+        }))
+    }
+
+    async fn tcp_refresh(&self) {
+        let has = matches!(
+            self.stream.inner.lock().phase,
+            Phase::Connecting | Phase::Open
+        );
+        if !has {
+            return;
+        }
+        let before = self.stream.inner.lock().infos;
+        if self.link.tell(header(OP_INFO, self.sock, 0), true).is_err() {
+            return;
+        }
+        // The answer comes with the stack's next turn: a few ms at most.
+        for _ in 0..200 {
+            if self.stream.inner.lock().infos != before {
+                return;
+            }
+            let at = kernel_hal::timer::timer_now() + core::time::Duration::from_micros(500);
+            kernel_hal::thread::sleep_until(at).await;
+        }
     }
 
     fn so_broadcast(&self) -> bool {
@@ -3886,6 +3982,37 @@ mod tests {
         assert_eq!(opts.buffers().0, 2_000_000);
         assert_eq!(opts.set_buf(7, &[1, 0]), Some(Err(LxError::EINVAL)));
         assert_eq!(opts.set_buf(9, &1i32.to_ne_bytes()), None);
+    }
+
+    #[test]
+    fn tcp_info_is_what_the_stack_last_said_and_maxseg_its_mss() {
+        let _lock = LOCK.lock();
+        let stack = stack();
+        // Before any connection: of a socket that has none.
+        let fresh = ServedTcpSocket::new(stack.link.clone(), false).unwrap();
+        let none = Socket::tcp_getsockopt(&fresh, 11).unwrap().unwrap();
+        assert_eq!((none.len(), none[0]), (248, 7), "TCP_CLOSE");
+        assert_eq!(
+            Socket::tcp_getsockopt(&fresh, 2),
+            Some(Ok(536u32.to_ne_bytes().to_vec()))
+        );
+        assert_eq!(
+            Socket::tcp_getsockopt(&fresh, 26),
+            Some(Ok(Vec::new())),
+            "TCP_CC_INFO"
+        );
+        assert_eq!(Socket::tcp_getsockopt(&fresh, 99), None);
+
+        let (s, sock) = connected(&stack, 1000);
+        let mut info = vec![0u8; 248];
+        info[0] = 1; // TCP_ESTABLISHED
+        info[16..20].copy_from_slice(&1448u32.to_ne_bytes());
+        events(&stack, &[(sock, EV_INFO, 0, &info)]);
+        assert_eq!(Socket::tcp_getsockopt(&s, 11), Some(Ok(info.clone())));
+        assert_eq!(
+            Socket::tcp_getsockopt(&s, 2),
+            Some(Ok(1448u32.to_ne_bytes().to_vec()))
+        );
     }
 
     #[test]

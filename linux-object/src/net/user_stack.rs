@@ -394,6 +394,9 @@ pub const OP_KNOBS: u32 = 43;
 /// A socket option the stack's TCP follows, for a connection or a
 /// listener the stack has: `16 u32 level  20 u32 option  24 i32 value`.
 pub const OP_SOCKOPT: u32 = 44;
+/// Ask the stack for a connection's `struct tcp_info`: it answers with
+/// an `INFO` record, of the bytes.
+pub const OP_INFO: u32 = 45;
 
 /// `SOCKOPT`: socket `sock` was told `level`, `opt`, `value`.
 pub fn sockopt_message(sock: u64, level: u32, opt: u32, value: i32) -> Vec<u8> {
@@ -419,6 +422,7 @@ pub const EV_CREDIT: u16 = 6;
 pub const EV_UNDELIVERED: u16 = 7;
 pub const EV_ACCEPTED6: u16 = 8;
 pub const EV_UNDELIVERED6: u16 = 9;
+pub const EV_INFO: u16 = 10;
 
 /// Why a connection `FAILED`.
 pub const WHY_REFUSED: u32 = 1;

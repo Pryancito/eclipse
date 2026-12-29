@@ -140,6 +140,10 @@ pub const OP_FRAMES: u32 = 28;
 pub const OP_PING: u32 = 41;
 /// `linux-object/src/net/user_stack.rs` `OP_SOCKOPT`.
 pub const OP_SOCKOPT: u32 = 44;
+/// `OP_INFO`: the `struct tcp_info` of a connection, answered with an
+/// [`EV_INFO`] record of its bytes.
+pub const OP_INFO: u32 = 45;
+pub const EV_INFO: u16 = 10;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
@@ -607,6 +611,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             OP_SOCKOPT if self.own.is_some() => self.own_sockopt(sock, m),
             // smoltcp's TCP follows none of them.
             OP_SOCKOPT => Ok(false),
+            OP_INFO if self.own.is_some() && m.len() == HEADER_LEN => self.own_info(sock),
+            // smoltcp's says nothing of the kind: the kernel answers alone.
+            OP_INFO => Ok(false),
             OP_HEAR if m.len() == HEADER_LEN => self.hear(sock),
             OP_HEAR6 if m.len() == HEADER_LEN => self.hear6(sock),
             OP_JOIN => self.member(m, true),
