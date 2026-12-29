@@ -226,3 +226,60 @@ queda la flecha del compositor.
 **Un aviso de FerroUI se suelta antes de llamarlo**: `if let Some(f) =
 self.aviso.borrow().clone()` mantiene el prestamo durante el cuerpo, y un aviso
 que se cambia a si mismo (`closed` lo hace) revienta con «already borrowed».
+
+## La rueda del raton
+
+Un `wl_seat` de version 8 o mas **no manda** `axis_discrete`, sino
+`axis_value120` (120 por golpe), y un panel tactil no manda ninguno de los dos,
+solo pixeles. LunUI leia solo el primero, asi que la rueda no llegaba nunca a
+FerroUI en ningun compositor de hoy. `plataforma::pasos_de_rueda` lee los tres,
+en ese orden de preferencia (15 pixeles por golpe para el tactil, lo que da
+libinput), y la sirven igual el panel y la ventana.
+
+## Paginas escritas como fichero (`src/pagina/`)
+
+Una pagina es un fichero XAML con controles en español, sin tamaños ni colores:
+
+```xml
+<Pagina xmlns="https://github.com/ferroui" Titulo="Dispositivos y drivers" Datos="dispositivos">
+  <Tabla Filas="{Binding Funciones}" Elegida="{Binding Elegida}">
+    <Columna Titulo="Dispositivo" Texto="{Binding Nombre}" Debajo="{Binding Ids}"/>
+    <Columna Titulo="Estado" Texto="{Binding Estado}" Color="{Binding Tono}"/>
+  </Tabla>
+  <Detalle Titulo="{Binding Elegida.Ids}" Texto="{Binding Elegida.Ayuda}"/>
+  <Pie>
+    <Cuenta Valor="{Binding Total}" Texto="dispositivos"/>
+    <Boton Texto="Instalar driver…" Orden="instalar" Principal="si"/>
+  </Pie>
+</Pagina>
+```
+
+El programa pone los datos (`pagina::Datos`, un arbol de campos con nombre
+que avisa al cambiar) y atiende las ordenes de los botones; `PaginaViva` lee el
+fichero, lo vuelve a leer al guardarlo, y si el fichero nuevo esta roto deja la
+pagina que habia y dice la linea del error. Las medidas salen del texto (cada
+columna mide su texto mas largo, la primera se queda lo que sobra) y los
+colores, del tema, por su papel (`bien`, `aviso`, `peligro`, `tenue`,
+`acento`). `tools/lunarpagina` es el programa que abre una en su ventana.
+
+Lo que costo averiguar, para el que añada un control:
+
+* **El espacio de nombres es el de FerroUI.** Una definicion `xmlns` solo
+  enseña los tipos de su propio ensamblado, y `{Binding}` es de FerroUI: con
+  un `xmlns` propio, `Binding` no se encuentra. Los controles de LunUI se
+  registran **dentro** del de FerroUI (`controles::registrar`).
+* **Una propiedad que guarda un `{Binding}` para despues** (las de `Columna`,
+  que se aplican a cada fila) se registra con `assign_binding(true)`; sin eso
+  FerroUI enlaza la propiedad misma y el control nunca ve el `Binding`.
+* **`Mode=TwoWay` escrito en el XAML no llega** con el lector en tiempo de
+  ejecucion: `Elegida` es de dos sentidos **por defecto**
+  (`default_binding_mode`).
+* **Un recurso del tema no se encuentra fuera del arbol.** Si los datos llegan
+  antes de que la pagina este en la ventana, un `try_find_resource` da `None`:
+  los colores se vuelven a pedir al entrar (`on_attached_to_logical_tree`).
+* **Una subclase no hereda el tema de su clase**: `Boton` devuelve
+  `Button::TYPE` en `style_key_override`, o sale el texto pelado.
+* **Un `Panel` sin fondo no recibe clics** mas que sobre la tinta: la tabla
+  lleva fondo transparente.
+* **Una celda oculta mide cero.** Las filas de la tabla que no caben no se
+  ocultan: se colocan fuera del recorte (`clip_to_bounds`).

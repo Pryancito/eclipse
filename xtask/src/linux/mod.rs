@@ -3527,6 +3527,7 @@ impl LinuxRootfs {
             eprintln!("warning: lunarbg not built; autostart will fall back to swaybg");
         }
 
+        self.install_lunarpagina(bin);
         // lunarbar: the native status/task bar (Rust, static musl). A two-bar
         // panel over wlr-layer-shell + wlr-foreign-toplevel-management, replacing
         // waybar and its GTK/D-Bus/gdk-pixbuf/fontconfig dependency chain.

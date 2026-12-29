@@ -11,7 +11,7 @@
 #![allow(dead_code)]
 
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::wl_pointer::ButtonState;
+use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
@@ -95,6 +95,16 @@ impl RatonVirtual {
         self.enviar();
         let tiempo = self.ahora();
         self.puntero.button(tiempo, 0x110, ButtonState::Released);
+        self.enviar();
+    }
+
+    /// Gira la rueda `golpes` veces: positivo hacia abajo, como Wayland.
+    /// Llega como una rueda de verdad: 15 pixeles y un paso por golpe.
+    pub fn rueda(&mut self, golpes: i32) {
+        let tiempo = self.ahora();
+        self.puntero.axis_source(AxisSource::Wheel);
+        self.puntero
+            .axis_discrete(tiempo, Axis::VerticalScroll, 15.0 * golpes as f64, golpes);
         self.enviar();
     }
 }

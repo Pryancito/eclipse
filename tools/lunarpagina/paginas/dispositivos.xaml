@@ -1,0 +1,30 @@
+<!-- La pagina de dispositivos y drivers. Ni medidas ni colores: los pone
+     el tema, y cada columna mide lo que su texto mas largo. Los datos los
+     da el programa que la abre (Datos="dispositivos"). -->
+<Pagina xmlns="https://github.com/ferroui"
+        Titulo="Dispositivos y drivers"
+        Datos="dispositivos">
+
+  <Tabla Filas="{Binding Funciones}"
+         Elegida="{Binding Elegida, Mode=TwoWay}">
+    <Columna Titulo="Dispositivo" Texto="{Binding Nombre}"
+             Debajo="{Binding Ids}"/>
+    <Columna Titulo="Dónde" Texto="{Binding Ranura}"/>
+    <Columna Titulo="Driver" Texto="{Binding Driver}"
+             Debajo="{Binding Instancia}"/>
+    <Columna Titulo="Estado" Texto="{Binding Estado}"
+             Color="{Binding Tono}"/>
+  </Tabla>
+
+  <Detalle Titulo="{Binding Elegida.Ids}"
+           Texto="{Binding Elegida.Ayuda}"/>
+
+  <Pie>
+    <Cuenta Valor="{Binding Total}" Texto="dispositivos"/>
+    <Cuenta Valor="{Binding ConDriver}" Texto="con driver" Tono="bien"/>
+    <Cuenta Valor="{Binding SinDriver}" Texto="sin driver" Tono="aviso"/>
+    <Boton Texto="Informe" Orden="informe"/>
+    <Boton Texto="Copiar ids" Orden="copiar-ids"/>
+    <Boton Texto="Instalar driver…" Orden="instalar" Principal="si"/>
+  </Pie>
+</Pagina>

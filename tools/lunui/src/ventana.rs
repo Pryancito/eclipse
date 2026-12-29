@@ -625,8 +625,8 @@ impl PointerHandler for Estado {
                 } => Some(Puntero::Rueda {
                     x,
                     y,
-                    dx: horizontal.discrete as f64,
-                    dy: vertical.discrete as f64,
+                    dx: crate::plataforma::pasos_de_rueda(&horizontal),
+                    dy: crate::plataforma::pasos_de_rueda(&vertical),
                 }),
             };
             if let Some(apuntado) = apuntado {

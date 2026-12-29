@@ -1,0 +1,43 @@
+[package]
+name = "lunarpagina"
+version = "0.1.0"
+edition = "2021"
+description = "Eclipse OS: abre una pagina escrita como fichero XAML (LunUI) en su ventana, con los datos del sistema"
+
+# Herramienta suelta, como `lunarterm`: NO es miembro de ningun espacio de
+# trabajo. Va a x86_64-unknown-linux-musl, estatica.
+[workspace]
+
+[[bin]]
+name = "lunarpagina"
+path = "src/main.rs"
+
+[dependencies]
+# La pagina: el lector de XAML, los controles en español y la recarga al
+# guardar (`lunui::pagina`).
+lunui = { path = "../lunui", default-features = false }
+# Los datos de cada pagina salen de donde ya los lee el panel de control: los
+# dispositivos, de `lunarbar::dispositivos` y los bloques de claves.d. Ni una
+# linea de esa logica se copia aqui.
+lunarbar = { path = "../lunarbar" }
+
+# Lo mismo que LunUI: sin el parche, fontique arrastra fontconfig y la crate
+# no cruza a musl. Un parche solo cuenta en la crate que se compila.
+[patch.crates-io]
+fontique = { path = "../../vendor/fontique" }
+
+[profile.release]
+opt-level = 3
+# `lto = "thin"`, no `true`: con LTO entera rustc pasa de 6 GB en
+# `ferroui-base` (medido por el hilo de Helios; ver el LEEME de LunUI).
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+# Simbolos y tablas de lineas, sin quitar: en hardware de verdad lo unico que
+# hay es una foto de la pantalla.
+debug = 1
+strip = false
+
+[profile.release.package."*"]
+codegen-units = 16
+debug = false

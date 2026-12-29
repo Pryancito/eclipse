@@ -25,7 +25,7 @@ use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler};
 pub use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::WpCursorShapeDeviceV1;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
@@ -1230,8 +1230,8 @@ impl PointerHandler for Estado {
                 } => Some(Puntero::Rueda {
                     x,
                     y,
-                    dx: horizontal.discrete as f64,
-                    dy: vertical.discrete as f64,
+                    dx: pasos_de_rueda(&horizontal),
+                    dy: pasos_de_rueda(&vertical),
                 }),
             };
             if let Some(apuntado) = apuntado {
@@ -1347,4 +1347,22 @@ impl ProvidesRegistryState for Estado {
     }
 
     registry_handlers![OutputState, SeatState];
+}
+
+/// Cuantos golpes de rueda trae un evento de eje, en el sentido de Wayland
+/// (positivo hacia abajo).
+///
+/// Un `wl_seat` de version 8 o mas ya no manda `discrete` sino `value120`
+/// (120 por golpe, y fracciones en las ruedas finas); un panel tactil no
+/// manda ninguno de los dos, solo pixeles. Leer solo `discrete`, como antes,
+/// dejaba la rueda muerta en cualquier compositor de hoy.
+pub(crate) fn pasos_de_rueda(eje: &AxisScroll) -> f64 {
+    if eje.value120 != 0 {
+        eje.value120 as f64 / 120.0
+    } else if eje.discrete != 0 {
+        eje.discrete as f64
+    } else {
+        // libinput da 15 pixeles por golpe de una rueda normal.
+        eje.absolute / 15.0
+    }
 }
