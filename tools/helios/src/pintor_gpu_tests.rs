@@ -312,3 +312,17 @@ fn every_instance_struct_holds_the_attributes_the_pipeline_reads_from_it() {
         }
     }
 }
+
+/// Un contorno con su agujero abierto pasa dos veces por el mismo puente, que
+/// es lo que un cortador de orejas puede no digerir: aqui se cuenta el area.
+#[test]
+fn un_trazo_con_agujero_se_corta_en_triangulos_que_suman_lo_suyo() {
+    let area = |t: &Triangulo| (cruz(t.0, t.1, t.2) / 2.0).abs();
+    let aro = "M 50 0 A 50 50 0 1 1 49.9 0 Z M 50 25 A 25 25 0 1 0 50.1 25 Z";
+    let trozos = crate::trazo::puntos(aro, (0.0, 0.0, 200.0, 200.0));
+    let v = crate::trazo::relleno(trozos.into_iter().map(|(p, _)| p).collect());
+    assert_eq!(v.len(), 1);
+    let suma: f32 = v.iter().flat_map(|p| triangula(p)).map(|t| area(&t)).sum();
+    let justa = std::f32::consts::PI * (100.0f32.powi(2) - 50.0f32.powi(2));
+    assert!((suma / justa - 1.0).abs() < 0.02, "{suma} y no {justa}");
+}

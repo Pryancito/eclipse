@@ -163,3 +163,35 @@ fn una_escena_que_no_llega_a_la_cuarta_parte_de_su_plano_se_quedo_corta() {
     assert_eq!(se_quedo_corta(&una, Some(3)), None);
     assert!(se_quedo_corta(&una, Some(11)).is_some_and(|q| q.contains("11")));
 }
+
+/// La graficadora del 29-dic: cajas de escribir, botones muertos y sin grafica.
+#[test]
+fn una_ventana_en_la_que_nada_hace_nada_se_pide_otra_vez() {
+    let boton = |t: &str| serde_json::json!({ "tipo": "boton", "texto": t, "color": "#38e1ff" });
+    let entrada = serde_json::json!({ "tipo": "entrada", "nombre": "f", "texto": "sin(x)" });
+    let muerta = con(serde_json::json!([
+        { "tipo": "columna", "hijos": [entrada.clone(), boton("Graficar"), boton("Borrar")] }
+    ]));
+    let que = no_hace_nada(&muerta).expect("paso por buena");
+    assert!(
+        que.contains("Graficar") && que.contains("typed in «f»"),
+        "{que}"
+    );
+
+    let sin_botones = con(serde_json::json!([{ "tipo": "columna", "hijos": [entrada.clone()] }]));
+    let que = no_hace_nada(&sin_botones).expect("paso por buena");
+    assert!(que.starts_with("nothing in it shows"), "{que}");
+
+    // Con uno que funcione ya vale, y sin botones no hay nada que reprochar.
+    let mut viva = boton("Borrar");
+    (viva["accion"], viva["destino"]) = ("borra".into(), "f".into());
+    let grafica = serde_json::json!({ "tipo": "formula", "formula": "{f}", "desde": -5,
+        "hasta": 5, "abajo": -2, "arriba": 2 });
+    for hijos in [
+        serde_json::json!([entrada.clone(), boton("Graficar"), viva]),
+        serde_json::json!([entrada, grafica]),
+    ] {
+        let es = con(serde_json::json!([{ "tipo": "columna", "hijos": hijos }]));
+        assert_eq!(no_hace_nada(&es), None);
+    }
+}

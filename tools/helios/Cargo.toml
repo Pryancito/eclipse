@@ -108,6 +108,12 @@ tiny-skia = { version = "0.11", default-features = false, features = ["std", "si
 # else -- no painter, no events, no platform -- so it builds the same for the
 # two triples this crate is built for.
 taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }
+# Drawing by formula: «sin(x + t)» in a scene, evaluated at every point of every
+# frame. exmex because it takes the operators from here, so a formula can do
+# what `formula.rs` lists and nothing else.
+exmex = "0.22"
+# And drawing by outline: the `d` of an SVG path, read, measured and flattened.
+kurbo = "0.13"
 # Scenes in and out: what the model answers and what the cache keeps.
 serde = { version = "1.0", features = ["derive"] }
 # `preserve_order` is not a nicety: the schema in `escena::esquema()` is turned

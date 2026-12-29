@@ -598,6 +598,31 @@ colores, el filo que se enciende y la letra son los del aspecto `tecno`. Hay:
 Para mirarlos sin escritorio, `--dump` acepta gestos antes de pintar:
 `--teclea TEXTO`, `--clic X,Y` y `--raton X,Y`.
 
+**Lo que se dibuja con matemáticas se escribe con matemáticas.** Una onda son
+doscientos puntos que un modelo coloca mal y una fórmula que se sabe de memoria.
+Así que la escena lleva la fórmula, y Helios calcula cada punto en cada cuadro:
+
+- `formula`: una función de `x`, como `sin(x + t)`, de `desde` a `hasta` y de
+  `abajo` a `arriba`. Entre los controles de una ventana lleva cuadrícula, ejes
+  y números; en un dibujo es solo la línea. Con `;` van hasta cuatro juntas.
+- `curva`: un punto que recorre (`formula_x`, `formula_y`) mientras `u` da
+  `vueltas`: un corazón, una espiral, una órbita. Llena su caja sin deformarse.
+- `trazo`: un contorno con curvas, escrito como el `d` de un `<path>` de SVG.
+  En estas dos, `grosor` 0 la rellena.
+
+`t` es el tiempo en segundos, y una fórmula que lo lleva se mueve. También puede
+llevar el nombre de un campo o de una medida (`cpu`, `mem`…): un `deslizador`
+llamado `a` mueve `a*sin(x)`, y `{f}` dibuja lo que haya escrito en la `entrada`
+`f`. Se escribe como en papel (`2x`, `x²`, `sen(x)`, `|x|`, `0,5`), y si no se
+entiende, la gráfica dice qué le pasa en vez de quedarse en blanco. Una fórmula
+solo da un número: no puede leer, guardar ni ejecutar nada. Las evalúa `exmex` y
+los trazos los lee `kurbo`.
+
+**A una calculadora no le faltan piezas.** Si el modelo escribe las teclas y se
+olvida de la pantalla, del `=` o del `+`, Helios los pone, porque las teclas ya
+dicen cómo se llama la pantalla. Y si lo que manda es solo el principio de una
+ventana, se lo pide otra vez diciéndole qué falta.
+
 **La ventana es una más de labwc**: con su barra de título, se mueve, se
 minimiza, se maximiza y se cierra como cualquier otra, porque Helios le pide al
 compositor que le ponga el marco (`xdg-decoration`). Un widget anclado se queda

@@ -249,6 +249,10 @@ const LAS_CAJAS: &str = "\
     - «pestanas» is for a window with several parts that are not needed at once: each \
     «pestana» has its title in «texto» and its own «hijos». It goes straight in \
     «elementos», not inside another box. Do not use it for one part.\n\
+    - **A graph of a function IS a «formula»**, and not a «grafica», which only has the \
+    measurements of this machine: it goes \
+    in a «columna» with its controls, which need no key to work. «{f}» in it draws what is \
+    typed in the «entrada» called «f», and a «deslizador» called «a» moves «a*sin(x)».\n\
     - Unless the subject has colours of its own, use the house ones: «fondo» «#060b14», \
     «frente» «#d6e6f5», «#38e1ff» for the main key and «#0e1726» for a card.\n\
     - Leave out «ancho», «alto», «tam», «hueco» and «margen» unless one thing has to be \
@@ -328,6 +332,21 @@ fn instruccion_de(palabra: &str, foco_titulo: &str, foco_app: &str, suelta: bool
          whatever is beside it.\n\
          - Movement: «giro» is degrees per second about «centro», and «vaiven» with \
          «amplitud» and «periodo» sways along one axis. Use them when the subject moves.\n\
+         - **Mathematics draws what you cannot place by hand.** Waves, orbits, spirals and \
+         flowers are FORMULAS: you write one and Helios works out every point, at every \
+         moment, so never write the points of one yourself. A «formula» is a function of \
+         «x», drawn from «desde» to «hasta» across and from «abajo» to «arriba» up, like \
+         «sin(x + t)»; a «curva» is a point at («formula_x», «formula_y») while «u» goes \
+         round «vueltas» times 2π, like «cos(u)» and «sin(2u)», and it fills its box \
+         whatever its numbers are. «t» is the time in seconds, and with it the thing \
+         MOVES. They may have ",
+    );
+    p.push_str(&crate::formula::nombres_de_funciones());
+    p.push_str(
+        ", pi, e, and the name of any field or measurement.\n\
+         - An outline with curves in it -- a leaf, a cloud, a face -- is a «trazo»: \
+         «camino» is the «d» of an SVG path. In a «trazo» and in a «curva», «grosor» 0 \
+         fills it and any other is a line that wide.\n\
          - Make it legible: a title, labels on what the numbers are, enough contrast.\n\
          - **Colour says what each thing is.** Choose a «fondo», a «frente» that stands \
          out clearly from it, and one or two accents, and write «color» on what is not \
@@ -595,6 +614,12 @@ pub struct Encargo {
     pub miradas: Vec<crate::imagen::Mirada>,
     /// Por que se rechazo la escena anterior, en un reintento.
     pub correccion: Option<String>,
+    /// Las partes que el modelo penso para esta escena, su nombre y que lleva,
+    /// para cuando se la deja a medias.
+    ///
+    /// Planear ya se paga en cada composicion y lo planeado se tiraba: una
+    /// graficadora con «grafica» en su plano salio sin ella (29-dic).
+    pub partes: Vec<(String, String)>,
     /// Cuando lo que se compone es UNA ZONA de un plano, no la escena entera.
     pub dentro: Option<Dentro>,
     /// **El elemento que hay que cambiar, y solo ese**: el que se señalo.
@@ -678,6 +703,7 @@ pub fn generar(
         sobre,
         miradas,
         correccion,
+        partes,
         dentro,
         retoca,
         rendirse,
@@ -765,6 +791,14 @@ pub fn generar(
     // gramatica no le deja escribir mas.
     if retoca.is_none() {
         prompt.push_str(&caben(tope(&prompt)));
+    }
+    if !partes.is_empty() {
+        prompt.push_str(
+            "\n\nYou planned it with these parts, and each of them has to be in it, once:",
+        );
+        for (nombre, que) in partes {
+            prompt.push_str(&format!("\n- {}: {}", nombre.trim(), que.trim()));
+        }
     }
     if let Some(c) = correccion {
         prompt.push_str(&format!(
