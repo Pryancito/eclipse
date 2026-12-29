@@ -431,8 +431,9 @@ impl FileLike for Inotify {
     }
 
     fn write(&self, _buf: &[u8]) -> LxResult<usize> {
-        // inotify fds are read-only.
-        Err(LxError::EINVAL)
+        // inotify fds are opened `O_RDONLY`: `vfs_write` refuses a file
+        // without `FMODE_WRITE` with `EBADF` (gVisor `IllegalWrite`).
+        Err(LxError::EBADF)
     }
 
     fn write_at(&self, _offset: u64, _buf: &[u8]) -> LxResult<usize> {
@@ -690,7 +691,7 @@ mod tests {
     #[test]
     fn an_inotify_fd_is_read_only() {
         let i = inotify(OpenFlags::NON_BLOCK);
-        assert_eq!(i.write(b"anything"), Err(LxError::EINVAL));
+        assert_eq!(i.write(b"anything"), Err(LxError::EBADF));
         let mut buf = [0u8; 256];
         assert_eq!(block_on(i.read_at(0, &mut buf)), Err(LxError::ESPIPE));
         assert_eq!(i.write_at(0, b"anything"), Err(LxError::ESPIPE));

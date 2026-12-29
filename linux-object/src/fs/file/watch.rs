@@ -84,18 +84,27 @@ impl File {
             return;
         };
         let mask = mask | if w.is_dir { IN_ISDIR } else { 0 };
-        registry::notify(w.key, What { mask, ..Default::default() });
+        // The directory first, as `fsnotify_parent` reports it.
         if let Some(parent) = w.parent.filter(|p| *p != w.key) {
             let unlinked = inode.metadata().map(|m| m.nlinks == 0).unwrap_or(false);
             let name = self.path.rsplit('/').next().unwrap_or("");
             registry::notify(parent, What { mask, name: Some(name), cookie: 0, unlinked });
         }
+        registry::notify(w.key, What { mask, ..Default::default() });
     }
 
-    /// The last close's `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`
-    /// (`fsnotify_close`).
+    /// The last close: its `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`
+    /// (`fsnotify_close`), and the inode has one open file fewer.
     pub(super) fn watch_closed(&mut self) {
-        if !registry::active() || self.watch.get_mut().is_none() {
+        let Some(key) = self.watch.get_mut().map(|w| w.key) else {
+            return;
+        };
+        self.closed_event();
+        registry::closed(key);
+    }
+
+    fn closed_event(&mut self) {
+        if !registry::active() {
             return;
         }
         let inner = self.inner.get_mut();

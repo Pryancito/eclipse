@@ -19,6 +19,7 @@ use rcore_fs::vfs::{FileType, INode, Metadata};
 /// on (`fsnotify_create`, then `fsnotify_modify` of an `O_TRUNC`, then
 /// `fsnotify_open`).
 pub(crate) fn opened(file: &Arc<File>, metadata: &Metadata, created: bool, truncated: bool) {
+    registry::opened((metadata.dev, metadata.inode));
     file.set_watch(FileWatch {
         key: (metadata.dev, metadata.inode),
         parent: None,
@@ -71,7 +72,7 @@ impl Removal {
             registry::notify(key, What { mask: IN_ATTRIB, ..Default::default() });
         }
         if self.last_link {
-            registry::inode_removed(key);
+            registry::last_name_gone(key);
         }
     }
 
@@ -115,6 +116,25 @@ pub(crate) fn moved(
     }
     if let Some(key) = registry::key_of(&*inode) {
         registry::notify(key, What { mask: IN_MOVE_SELF, ..Default::default() });
+    }
+}
+
+/// What `utimensat` with `times` reports (`fsnotify_change`): both times
+/// set is `IN_ATTRIB`, the access time alone `IN_ACCESS`, the modification
+/// time alone `IN_MODIFY`, neither nothing (gVisor `Utimensat`).
+fn utime_mask(times: usize) -> u32 {
+    const UTIME_OMIT: i64 = (1 << 30) - 2;
+    if times == 0 {
+        return IN_ATTRIB;
+    }
+    let Ok(ts) = crate::UserInPtr::<[i64; 4]>::from(times).read() else {
+        return 0;
+    };
+    match (ts[1] != UTIME_OMIT, ts[3] != UTIME_OMIT) {
+        (true, true) => IN_ATTRIB,
+        (true, false) => IN_ACCESS,
+        (false, true) => IN_MODIFY,
+        (false, false) => 0,
     }
 }
 
@@ -219,10 +239,11 @@ pub(crate) fn after(sys: &Syscall<'_>, num: u32, args: &[usize; 6], ret: &SysRes
             }
         }
         Sys::UTIMENSAT => {
-            if a1 == 0 {
-                sys.fd_event(a0, IN_ATTRIB)
-            } else {
-                sys.path_event(a0, a1, a3 & NOFOLLOW == 0, IN_ATTRIB)
+            let mask = utime_mask(a2);
+            if mask != 0 && a1 == 0 {
+                sys.fd_event(a0, mask)
+            } else if mask != 0 {
+                sys.path_event(a0, a1, a3 & NOFOLLOW == 0, mask)
             }
         }
         Sys::MKDIRAT | Sys::MKNODAT => sys.created(a0, a1),

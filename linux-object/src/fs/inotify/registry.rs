@@ -148,24 +148,25 @@ pub fn inode_event(inode: &dyn INode, mask: u32) {
     }
 }
 
-/// An event `inode` reports on itself and its directory `parent` reports of
-/// it by `name` (`fsnotify_parent`, one level up only).
+/// An event its directory `parent` reports of `inode` by `name`
+/// (`fsnotify_parent`, one level up only), and `inode` reports itself.
 pub fn file_event(inode: &dyn INode, parent: Option<WatchKey>, name: &str, mask: u32) {
     if !active() {
         return;
     }
     let isdir = if is_dir(inode) { super::IN_ISDIR } else { 0 };
     let unlinked = inode.metadata().map(|m| m.nlinks == 0).unwrap_or(false);
-    if let Some(key) = key_of(inode) {
-        notify(key, What { mask: mask | isdir, ..Default::default() });
+    let key = key_of(inode);
+    // The directory first, then the inode, as `fsnotify_parent` and then
+    // `fsnotify` report them (gVisor `NestedWatches`).
+    if let Some(parent) = parent.filter(|p| Some(*p) != key) {
+        notify(
+            parent,
+            What { mask: mask | isdir, name: Some(name), cookie: 0, unlinked },
+        );
     }
-    if let Some(parent) = parent {
-        if Some(parent) != key_of(inode) {
-            notify(
-                parent,
-                What { mask: mask | isdir, name: Some(name), cookie: 0, unlinked },
-            );
-        }
+    if let Some(key) = key {
+        notify(key, What { mask: mask | isdir, ..Default::default() });
     }
 }
 
@@ -178,5 +179,82 @@ pub fn inode_removed(key: WatchKey) {
     for (inst, wd) in targets(key) {
         inst.deliver(wd, &What { mask: super::IN_DELETE_SELF, ..Default::default() });
         inst.drop_watch(wd);
+    }
+}
+
+/// How many open files each inode has, in shards: an inode that lost its
+/// last name says `IN_DELETE_SELF` only once the last of them closes, as
+/// Linux's does when it is finally evicted (gVisor `ExcludeUnlink`,
+/// `RmdirWithOpenDirFdDefersDeleteSelfUntilClose`). Every `open` by name
+/// counts here, watches or not: a file opened before the watch was made
+/// keeps the inode just the same.
+const SHARDS: usize = 16;
+static OPEN: [Mutex<BTreeMap<WatchKey, u32>>; SHARDS] =
+    [const { Mutex::new(BTreeMap::new()) }; SHARDS];
+/// Inodes with no name left and a file still open on them.
+static DOOMED: Mutex<BTreeMap<WatchKey, ()>> = Mutex::new(BTreeMap::new());
+
+fn shard(key: WatchKey) -> &'static Mutex<BTreeMap<WatchKey, u32>> {
+    &OPEN[(key.0 ^ key.1.wrapping_mul(0x9e37_79b9)) % SHARDS]
+}
+
+/// A file was opened on `key`.
+pub fn opened(key: WatchKey) {
+    *shard(key).lock().entry(key).or_insert(0) += 1;
+}
+
+/// A file on `key` closed: the deferred `IN_DELETE_SELF` if it was the
+/// last and the inode has no name left.
+pub fn closed(key: WatchKey) {
+    let last = {
+        let mut map = shard(key).lock();
+        match map.get_mut(&key) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            Some(_) => {
+                map.remove(&key);
+                true
+            }
+            None => false,
+        }
+    };
+    if last && DOOMED.lock().remove(&key).is_some() {
+        inode_removed(key);
+    }
+}
+
+/// `key` lost its last name: `IN_DELETE_SELF` now, or at the last close of
+/// a file still open on it.
+pub fn last_name_gone(key: WatchKey) {
+    if shard(key).lock().contains_key(&key) {
+        DOOMED.lock().insert(key, ());
+    } else {
+        inode_removed(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The deferral: no `IN_DELETE_SELF` while a file is open on the
+    /// inode, and it comes with the last close.
+    #[test]
+    fn a_nameless_inode_goes_with_its_last_open_file() {
+        let key = (0x7e57, 41);
+        opened(key);
+        opened(key);
+        last_name_gone(key);
+        assert!(DOOMED.lock().contains_key(&key));
+        closed(key);
+        assert!(DOOMED.lock().contains_key(&key));
+        closed(key);
+        assert!(!DOOMED.lock().contains_key(&key));
+        assert!(!shard(key).lock().contains_key(&key));
+        // With nothing open, at once.
+        last_name_gone(key);
+        assert!(!DOOMED.lock().contains_key(&key));
     }
 }
