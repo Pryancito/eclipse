@@ -17,7 +17,10 @@ pub struct ProcInitInfo {
 }
 
 impl ProcInitInfo {
-    /// push process init information into stack
+    /// push process init information into stack, `AT_EXECFN` naming
+    /// `argv[0]`: what the tests build; the loader always knows the file
+    /// and uses [`Self::push_at_execfn`].
+    #[cfg(test)]
     pub fn push_at(&self, stack_top: usize) -> Stack {
         self.push_at_width(stack_top, 8, None)
     }
