@@ -53,15 +53,33 @@ impl WaitChildren {
 ///
 /// A child without its Linux half any more is past caring, and is counted as
 /// the ordinary kind it most likely was.
-pub(super) fn eligible_child(child: &Arc<Process>, interest: WaitInterest) -> bool {
+///
+/// A child that `waiter` traces is seen by every wait of its
+/// (`eligible_child`: `if (ptrace || (wo->wo_flags & __WALL)) return 1;`).
+pub(super) fn eligible_child(child: &Arc<Process>, interest: WaitInterest, waiter: KoID) -> bool {
     let sig = child
         .try_linux()
         .map_or(LinuxSignal::SIGCHLD as u8, |lp| lp.exit_signal());
-    interest.children.admits(sig)
+    let own = interest
+        .thread
+        .is_none_or(|t| child.try_linux().is_some_and(|lp| lp.forking_thread() == t));
+    own && (interest.children.admits(sig) || ptrace::leader_traced_by(child.id(), waiter))
 }
 
 /// Where a zombie is filed, and with it whether it is a clone child.
 impl LinuxProcess {
+    /// Its child `pid` died traced by it: the zombie, filed already or
+    /// still to be, is seen by every wait of its (see
+    /// [`ptrace::take_died_traced`]). Under the lock the filing takes, so
+    /// the mark is on the zombie whichever of the two comes first.
+    pub(super) fn note_traced_death(&self, pid: KoID) {
+        let mut inner = self.inner.lock();
+        match inner.reaped_children.get_mut(&pid) {
+            Some(zombie) => zombie.traced = true,
+            None => ptrace::mark_died_traced(pid),
+        }
+    }
+
     /// Move a dead child from the live table to the zombies, with its exit
     /// code (plus its final CPU usage, for the reaper's rusage) for a future
     /// `wait`.
@@ -85,6 +103,7 @@ impl LinuxProcess {
         // `PROCESS_TERMINATED` runs this path; that wait leaves a mark in
         // `waited_without_zombie` so we do not invent a second zombie.
         if inner.waited_without_zombie.remove(&child_id) {
+            ptrace::take_died_traced(child_id);
             drop(inner);
             drop(wears_pid);
             return;
@@ -92,6 +111,10 @@ impl LinuxProcess {
         // Read off the child while it is still here: once it is reaped
         // nothing can answer for it, and `waitid` reports it in `si_uid`.
         let ruid = wears_pid.as_ref().map(ruid_of_child).unwrap_or(0);
+        let forker = wears_pid
+            .as_ref()
+            .and_then(|c| c.try_linux().map(|lp| lp.forking_thread()))
+            .unwrap_or(0);
         inner.reaped_children.insert(
             child_id,
             ReapedChild {
@@ -100,8 +123,13 @@ impl LinuxProcess {
                 pgid,
                 ruid,
                 clone_child: exit_signal != LinuxSignal::SIGCHLD as u8,
+                traced: ptrace::take_died_traced(child_id),
+                forker,
                 _wears_pid: wears_pid,
             },
         );
     }
 }
+
+#[cfg(test)]
+mod tests;
