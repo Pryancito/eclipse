@@ -547,6 +547,29 @@ jobs:
             -- --test-threads=1
           cargo build --manifest-path tools/lunarterm/Cargo.toml \
             --target x86_64-unknown-linux-musl
+          # lunarterm-gl (29-dic): the terminal Moebius asked for, now STARTING
+          # FROM ALACRITTY ITSELF -- `tools/lunarterm-gl` is a fork of the
+          # alacritty 0.17.0 application (Apache-2.0, authors kept), not just
+          # its engine. It replaces the LunUI window above once it carries the
+          # blocks and gemma4; until then both live here on purpose.
+          #
+          # Two things are worth a job. Its own unit tests (79 of them, mostly
+          # the key bindings and the config), and `abre_en_sway`, which is the
+          # one that answers the question this fork was chosen on: Alacritty
+          # paints with OPENGL of its own (3.3 core, through EGL), so the test
+          # starts the real binary inside sway, with `-e`, and checks that the
+          # program it was given ran in the pty. Without a GL context the
+          # terminal exits with an error and the test says so with the
+          # terminal's own stderr. Mesa answers here by software; on Moebius's
+          # machine it is NVK through zink.
+          #
+          # NO musl line, and that is the trade of this fork: crossfont binds
+          # FreeType and fontconfig, which are C, so this binary is dynamic and
+          # needs them in the image. The engine stays the same `alacritty_terminal`
+          # 0.26 as before.
+          LUNUI_EXIGE_COMPOSITOR=1 \
+            cargo test --manifest-path tools/lunarterm-gl/Cargo.toml \
+            -- --test-threads=1
           # lunarpagina (29-dic): a page written as a XAML file, in its own
           # window, with the system's data; the panel opens the devices page
           # with it. The page itself is tested in lunui (pagina_en_sway, with

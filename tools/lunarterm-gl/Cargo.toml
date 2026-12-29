@@ -1,0 +1,87 @@
+# LunarTerm GL: el terminal de Eclipse partiendo de Alacritty 0.17.0.
+#
+# Este manifiesto es el de Alacritty con dos cambios y ninguno mas: el nombre
+# del paquete y del binario, y las versiones del registro en vez de las rutas
+# del espacio de trabajo de Alacritty, que aqui no existe. Los autores y la
+# licencia se conservan, que es lo que pide Apache-2.0.
+[package]
+name = "lunarterm-gl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.0"
+description = "LunarTerm, el terminal de Eclipse: Alacritty con los bloques y gemma4"
+license = "Apache-2.0"
+# Los de Alacritty, de donde sale casi todo lo que hay aqui.
+authors = [
+    "Christian Duerr <contact@christianduerr.com>",
+    "Joe Wilm <joe@jwilm.com>",
+]
+build = "build.rs"
+
+# Crate suelta, como lunui, helios, lunarbar y el lunarterm de LunUI: no es
+# miembro del espacio de trabajo de Eclipse, asi que la puerta y la CI la
+# nombran a mano.
+[workspace]
+
+[[bin]]
+name = "lunarterm-gl"
+path = "src/main.rs"
+
+[dependencies]
+ahash = { version = "0.8.6", features = ["no-rng"] }
+alacritty_config = "0.2.3"
+alacritty_config_derive = "0.2.5"
+alacritty_terminal = "0.26.0"
+bitflags = "2.2.1"
+clap = { version = "4.2.7", features = ["derive", "env"] }
+copypasta = { version = "0.10.1", default-features = false }
+crossfont = "0.8.1"
+glutin = { version = "0.32.2", default-features = false, features = ["egl", "wgl"] }
+home = "0.5.5"
+libc = "0.2"
+log = { version = "0.4", features = ["std", "serde"] }
+notify = "8.0.0"
+parking_lot = "0.12.0"
+polling = "3.11.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9.25"
+signal-hook = { version = "0.4.3", default-features = false }
+tempfile = "3.12.0"
+toml = "0.9.11"
+toml_edit = "0.24.0"
+unicode-width = "0.2.0"
+winit = { version = "0.30.9", default-features = false, features = ["rwh_06", "serde"] }
+
+[target.'cfg(not(windows))'.dependencies]
+xdg = "3.0.0"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+png = { version = "0.17.5", default-features = false, optional = true }
+
+[dev-dependencies]
+clap_complete = "4.2.3"
+
+[build-dependencies]
+gl_generator = "0.14.0"
+
+[features]
+default = ["wayland"]
+# Eclipse es Wayland: labwc, y Helios cuando sea la sesion. X11 se deja
+# apagado, que ademas es lo que se lleva el `png` y `glx` por delante.
+wayland = [
+    "copypasta/wayland",
+    "glutin/wayland",
+    "winit/wayland",
+    "winit/wayland-dlopen",
+    "winit/wayland-csd-adwaita-crossfont",
+]
+x11 = ["copypasta/x11", "winit/x11", "glutin/x11", "glutin/glx", "png"]
+
+[profile.release]
+# Como en los demas lunar*: `thin` en vez de `fat` porque con `lto = true` y
+# `codegen-units = 1` rustc se pasa de 6 GB compilando esto y lo mata el
+# sistema (aviso del hilo de Helios).
+lto = "thin"
+codegen-units = 1
+incremental = false
