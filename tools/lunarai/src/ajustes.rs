@@ -357,6 +357,24 @@ pub fn cuadra(pedido: &Accion, ahora: &Accion) -> bool {
     }
 }
 
+/// **Dejar escrito el nivel de sonido donde lo mira la barra.**
+///
+/// El volumen no se guarda en `/etc`: lo lleva la sesion. Pero si se guarda en
+/// `~/.local/state/lunar/volume`, y ese fichero hace dos cosas — es lo que la
+/// sesion siguiente REPONE al entrar, y es por donde la barra se entera de un
+/// cambio que no hizo ella (mira la fecha del fichero una vez por tick, que es
+/// un `stat`; preguntarle al mezclador cada segundo seria lanzar `pactl`
+/// sesenta veces por minuto). Sin esto, Moebius bajaba el volumen con LunarAI,
+/// la barra seguia marcando 75 % y al entrar de nuevo volvia el nivel viejo.
+///
+/// Se escribe **lo que el mezclador dice despues del cambio**, no lo que se
+/// pidio: lo que tiene que quedar guardado es lo que hay.
+pub fn apunta_el_volumen() {
+    if let Some(v) = lunarbar::sysinfo::volume() {
+        lunarbar::sysinfo::vol_remember(v, lunarbar::sysinfo::muted());
+    }
+}
+
 /// `/etc/eclipse`, o lo que diga `LUNARAI_ETC` (para probarlo sin ser root).
 pub fn etc() -> PathBuf {
     std::env::var("LUNARAI_ETC")
