@@ -17,6 +17,8 @@
 //! compositor: se queda en la superficie y lo entrega [`Techo::presentar`].
 
 use crate::plataforma::{Boton, Error, Panel, Puntero, Tecla};
+use crate::emergente::{copiar, Emergente, PadreDeEmergente, Registro};
+use crate::plataforma::Padre;
 use crate::superficie::Superficie;
 use crate::teclas;
 use ferroui_base::input::raw::{
@@ -39,7 +41,7 @@ use ferroui_controls::{
 };
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -67,7 +69,10 @@ type Aviso<T> = RefCell<Option<Rc<T>>>;
 
 /// El techo de un panel.
 pub struct Techo {
+    this: Weak<Techo>,
     panel: Rc<RefCell<Panel>>,
+    /// Los menus abiertos sobre este panel, los suyos y los de sus menus.
+    emergentes: Registro,
     superficie: Arc<Superficie>,
     compositor: Option<Rc<Compositor>>,
     entrada: Aviso<dyn Fn(Rc<dyn IRawInputEventArgs>)>,
@@ -96,8 +101,10 @@ impl Techo {
     pub fn new(panel: Panel, compositor: Option<Rc<Compositor>>) -> Rc<Techo> {
         let escala = f64::from(panel.escala());
         let medida = medida_logica(&panel);
-        Rc::new(Techo {
+        Rc::new_cyclic(|this| Techo {
+            this: this.clone(),
             panel: Rc::new(RefCell::new(panel)),
+            emergentes: Rc::new(RefCell::new(Vec::new())),
             superficie: Superficie::new(medida, escala),
             compositor,
             entrada: RefCell::new(None),
@@ -172,60 +179,10 @@ impl Techo {
         // queda las teclas, asi que el compositor no nos manda su estado.
         let modificadores = RawInputModifiers::NONE;
 
-        let mut repartidos = 0;
         for evento in eventos {
-            let args: Rc<dyn IRawInputEventArgs> = match *evento {
-                Puntero::Entra { x, y } | Puntero::Mueve { x, y } => {
-                    Rc::new(RawPointerEventArgs::new(
-                        device.clone(),
-                        tiempo,
-                        raiz.clone(),
-                        RawPointerEventType::Move,
-                        Point::new(x, y),
-                        modificadores,
-                    ))
-                }
-                // La posicion de una salida es la ultima que se supo, y FerroUI
-                // la ignora en este evento: lo que importa es que se fue.
-                Puntero::Sale => Rc::new(RawPointerEventArgs::new(
-                    device.clone(),
-                    tiempo,
-                    raiz.clone(),
-                    RawPointerEventType::LeaveWindow,
-                    Point::default(),
-                    modificadores,
-                )),
-                Puntero::Pulsa { x, y, boton } => Rc::new(RawPointerEventArgs::new(
-                    device.clone(),
-                    tiempo,
-                    raiz.clone(),
-                    pulsacion(boton, true),
-                    Point::new(x, y),
-                    modificadores,
-                )),
-                Puntero::Suelta { x, y, boton } => Rc::new(RawPointerEventArgs::new(
-                    device.clone(),
-                    tiempo,
-                    raiz.clone(),
-                    pulsacion(boton, false),
-                    Point::new(x, y),
-                    modificadores,
-                )),
-                // FerroUI cuenta la rueda al reves que Wayland: hacia arriba es
-                // positivo para el, y hacia abajo para el protocolo.
-                Puntero::Rueda { x, y, dx, dy } => Rc::new(RawMouseWheelEventArgs::new(
-                    device.clone(),
-                    tiempo,
-                    raiz.clone(),
-                    Point::new(x, y),
-                    Vector::new(-dx, -dy),
-                    modificadores,
-                )),
-            };
-            entrada(args);
-            repartidos += 1;
+            entrada(traducir_puntero(*evento, &device, tiempo, &raiz, modificadores));
         }
-        repartidos
+        eventos.len()
     }
 
     /// Reparte a FerroUI lo que el teclado ha hecho sobre el panel.
@@ -334,19 +291,39 @@ impl Techo {
             return Ok(false);
         };
         let mut panel = self.panel.borrow_mut();
-        panel.pintar(|lienzo, ancho, alto| {
-            let paso_panel = ancho as usize * 4;
-            let paso_fotograma = fotograma.paso as usize;
-            let filas = (alto as usize).min(fotograma.medida.height.max(0) as usize);
-            let bytes = paso_panel.min(paso_fotograma);
-            for fila in 0..filas {
-                let destino = fila * paso_panel;
-                let origen = fila * paso_fotograma;
-                lienzo[destino..destino + bytes]
-                    .copy_from_slice(&fotograma.pixeles[origen..origen + bytes]);
-            }
-        })?;
+        panel.pintar(|lienzo, ancho, alto| copiar(lienzo, ancho, alto, &fotograma))?;
         Ok(true)
+    }
+
+    /// Los menus abiertos sobre este panel que siguen vivos.
+    pub fn emergentes(&self) -> Vec<Rc<Emergente>> {
+        let mut registro = self.emergentes.borrow_mut();
+        registro.retain(|e| e.strong_count() > 0);
+        registro.iter().filter_map(Weak::upgrade).collect()
+    }
+}
+
+impl PadreDeEmergente for Techo {
+    fn padre(&self) -> Option<Padre> {
+        Some(Padre::Panel)
+    }
+
+    /// El panel es la «pantalla»: todo se cuenta desde su esquina.
+    fn posicion(&self) -> PixelPoint {
+        PixelPoint::default()
+    }
+
+    fn origen(&self) -> (i32, i32) {
+        (0, 0)
+    }
+
+    fn geometria(&self) -> (i32, i32) {
+        let medida = self.superficie.medida_logica();
+        (medida.width as i32, medida.height as i32)
+    }
+
+    fn escala(&self) -> f64 {
+        self.superficie.escala()
     }
 }
 
@@ -431,14 +408,22 @@ impl ITopLevelImpl for Techo {
         PixelPoint::new((punto.x * escala) as i32, (punto.y * escala) as i32)
     }
 
-    fn set_cursor(&self, _cursor: Option<Rc<dyn ICursorImpl>>) {
-        // El puntero sobre el panel llega con el raton, que es otra tanda.
+    fn set_cursor(&self, cursor: Option<Rc<dyn ICursorImpl>>) {
+        self.panel
+            .borrow_mut()
+            .poner_forma(None, crate::sistema::forma(cursor.as_ref()));
     }
 
+    /// Un menu que sale de la barra: un `xdg_popup` colgado de la superficie
+    /// de capa, que puede salirse del panel.
     fn create_popup(&self) -> Option<Rc<dyn IPopupImpl>> {
-        // Un menu que sale de la barra es un `xdg_popup` colgado de la
-        // superficie de capa. Llega con las ventanas.
-        None
+        let padre: Rc<dyn PadreDeEmergente> = self.this.upgrade()?;
+        Some(Emergente::new(
+            self.panel.clone(),
+            padre,
+            self.emergentes.clone(),
+            self.compositor.clone(),
+        ))
     }
 
     fn set_transparency_level_hint(&self, _niveles: &[WindowTransparencyLevel]) {}
@@ -483,6 +468,49 @@ impl IDisposable for Techo {
         if let Some(cerrado) = self.cerrado.borrow().clone() {
             cerrado();
         }
+    }
+}
+
+/// Un evento del raton de Wayland, como lo quiere FerroUI.
+///
+/// Lo comparten el panel y sus menus: un clic tiene que ser el mismo clic
+/// sobre la barra que sobre un menu que sale de ella.
+pub(crate) fn traducir_puntero(
+    evento: Puntero,
+    device: &Rc<dyn IInputDevice>,
+    tiempo: u64,
+    raiz: &Rc<dyn IInputRoot>,
+    modificadores: RawInputModifiers,
+) -> Rc<dyn IRawInputEventArgs> {
+    let puntero = |tipo, x, y| -> Rc<dyn IRawInputEventArgs> {
+        Rc::new(RawPointerEventArgs::new(
+            device.clone(),
+            tiempo,
+            raiz.clone(),
+            tipo,
+            Point::new(x, y),
+            modificadores,
+        ))
+    };
+    match evento {
+        Puntero::Entra { x, y } | Puntero::Mueve { x, y } => {
+            puntero(RawPointerEventType::Move, x, y)
+        }
+        // La posicion de una salida es la ultima que se supo, y FerroUI la
+        // ignora en este evento: lo que importa es que se fue.
+        Puntero::Sale => puntero(RawPointerEventType::LeaveWindow, 0.0, 0.0),
+        Puntero::Pulsa { x, y, boton } => puntero(pulsacion(boton, true), x, y),
+        Puntero::Suelta { x, y, boton } => puntero(pulsacion(boton, false), x, y),
+        // FerroUI cuenta la rueda al reves que Wayland: hacia arriba es
+        // positivo para el, y hacia abajo para el protocolo.
+        Puntero::Rueda { x, y, dx, dy } => Rc::new(RawMouseWheelEventArgs::new(
+            device.clone(),
+            tiempo,
+            raiz.clone(),
+            Point::new(x, y),
+            Vector::new(-dx, -dy),
+            modificadores,
+        )),
     }
 }
 

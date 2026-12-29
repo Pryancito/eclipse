@@ -80,6 +80,10 @@ wayland-backend = "0.3"
 # directorio de DejaVu); ya esta en el arbol bajo `ferroui-base`.
 url = "2"
 kbvm = "0.2"
+# El bucle del hilo de la interfaz duerme en `poll` sobre Wayland y un tubo
+# propio (`src/bucle.rs`). Rust puro, y ya estaba en el arbol por
+# `wayland-backend`: no añade ni C ni una crate nueva al binario.
+rustix = { version = "1", default-features = false, features = ["std", "event", "pipe"] }
 
 [dev-dependencies]
 # Windows with no screen, to see what a control painted from a test -- the only

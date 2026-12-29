@@ -23,7 +23,9 @@
 use crate::plataforma::{Borde, Error, Panel, Teclas};
 use crate::techo::Techo;
 use ferroui_base::input::platform::{KeyGestureFormatInfo, PlatformHotkeyConfiguration};
+use crate::bucle::Bucle;
 use ferroui_base::input::StandardCursorType;
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 use ferroui_base::input::{IKeyboardDevice, KeyboardDevice};
 use ferroui_base::platform::{
     DefaultPlatformSettings, ICursorFactory, ICursorImpl, IPlatformSettings,
@@ -43,6 +45,9 @@ use std::sync::Arc;
 ferroui_base::ferro_thread_local! {
     /// El compositor de la plataforma, que es del hilo que la inicio.
     static COMPOSITOR: RefCell<Option<Rc<Compositor>>> = const { RefCell::new(None) };
+    /// El bucle del hilo de la interfaz, que es quien hace vencer los
+    /// temporizadores de FerroUI.
+    static BUCLE: RefCell<Option<Rc<Bucle>>> = const { RefCell::new(None) };
 }
 
 /// La plataforma de ventanas de LunUI.
@@ -85,18 +90,16 @@ impl IWindowingPlatform for PlataformaDeVentanas {
     }
 }
 
-/// Un cursor del raton, por ahora solo su nombre.
+/// Un cursor del raton: la forma que FerroUI pide, ya en las palabras de
+/// `cursor-shape-v1`.
 ///
-/// Cambiar la forma del puntero en Wayland es `wl_pointer.set_cursor` con una
-/// superficie pintada con la imagen del cursor, o el protocolo
-/// `cursor-shape-v1` donde lo haya. Ninguna de las dos esta hecha todavia, asi
-/// que el puntero se queda con la flecha del compositor; lo que importa es que
-/// un control que pide un cursor **no se caiga**, que es lo que pasaba.
-struct Cursor(
-    /// Que forma se pidio. No se usa todavia, y se guarda porque es lo que
-    /// habra que pintar cuando el puntero tenga forma.
-    #[allow(dead_code)]
-    StandardCursorType,
+/// El puntero no se pinta aqui: con `cursor-shape-v1` el cliente dice **que**
+/// forma quiere (texto, mano, redimensionar) y el compositor la pinta con su
+/// tema de cursores. Asi el puntero de un `lunar*` es el mismo que el del resto
+/// del escritorio, y no hace falta leer un tema de cursores del disco.
+pub(crate) struct Cursor(
+    /// `None` es «sin puntero», que es lo que pide `StandardCursorType::None`.
+    pub(crate) Option<Shape>,
 );
 
 impl ICursorImpl for Cursor {
@@ -107,12 +110,51 @@ impl ICursorImpl for Cursor {
     }
 }
 
+/// La forma que pide un cursor de FerroUI. `None` de FerroUI es el cursor por
+/// defecto, la flecha.
+pub(crate) fn forma(cursor: Option<&Rc<dyn ICursorImpl>>) -> Option<Shape> {
+    match cursor.and_then(|c| c.as_any().downcast_ref::<Cursor>()) {
+        Some(Cursor(forma)) => *forma,
+        None => Some(Shape::Default),
+    }
+}
+
+/// Cada cursor de FerroUI con su forma del protocolo. Los que no tienen una
+/// igual (la flecha hacia arriba) se quedan con la mas parecida.
+fn forma_de(tipo: StandardCursorType) -> Option<Shape> {
+    use StandardCursorType as T;
+    Some(match tipo {
+        T::Arrow | T::UpArrow => Shape::Default,
+        T::Ibeam => Shape::Text,
+        T::Wait => Shape::Wait,
+        T::Cross => Shape::Crosshair,
+        T::SizeWestEast => Shape::EwResize,
+        T::SizeNorthSouth => Shape::NsResize,
+        T::SizeAll | T::DragMove => Shape::Move,
+        T::No => Shape::NotAllowed,
+        T::Hand => Shape::Pointer,
+        T::AppStarting => Shape::Progress,
+        T::Help => Shape::Help,
+        T::TopSide => Shape::NResize,
+        T::BottomSide => Shape::SResize,
+        T::LeftSide => Shape::WResize,
+        T::RightSide => Shape::EResize,
+        T::TopLeftCorner => Shape::NwResize,
+        T::TopRightCorner => Shape::NeResize,
+        T::BottomLeftCorner => Shape::SwResize,
+        T::BottomRightCorner => Shape::SeResize,
+        T::DragCopy => Shape::Copy,
+        T::DragLink => Shape::Alias,
+        T::None => return None,
+    })
+}
+
 /// La fabrica de cursores de la plataforma.
 struct Cursores;
 
 impl ICursorFactory for Cursores {
     fn get_cursor(&self, tipo: StandardCursorType) -> Rc<dyn ICursorImpl> {
-        Rc::new(Cursor(tipo))
+        Rc::new(Cursor(forma_de(tipo)))
     }
 }
 
@@ -127,6 +169,12 @@ impl Default for Opciones {
     fn default() -> Self {
         Self { fps: 60 }
     }
+}
+
+/// El bucle del hilo de la interfaz, o `None` si la plataforma no se ha
+/// iniciado.
+pub fn bucle() -> Option<Rc<Bucle>> {
+    BUCLE.with(|bucle| bucle.borrow().clone())
 }
 
 /// El compositor de la plataforma de este hilo, o `None` si no se ha iniciado.
@@ -167,6 +215,14 @@ fn iniciar(opciones: Opciones) {
             "Shift",
         )));
 
+    // El bucle va antes que nada que pueda poner un temporizador. Sin el, los
+    // de FerroUI (el submenu que se abre al rato, el cursor que parpadea) no
+    // vencerian nunca: el bucle de FerroUI duerme sin mirar Wayland, y el de
+    // un panel mira Wayland sin saber de temporizadores.
+    let bucle = Rc::new(Bucle::new().expect("un tubo para despertar el hilo de la interfaz"));
+    Dispatcher::initialize_ui_thread_dispatcher(bucle.clone());
+    BUCLE.with(|slot| *slot.borrow_mut() = Some(bucle));
+
     let compositor = Compositor::new(None, false);
     COMPOSITOR.with(|slot| *slot.borrow_mut() = Some(compositor));
 }
@@ -195,19 +251,34 @@ impl PanelMontado {
     /// Con `bloquear` la espera del compositor duerme hasta que haya algo, que
     /// es lo que quiere una barra; sin el, da una vuelta y vuelve.
     pub fn atender(&self, bloquear: bool) -> Result<bool, Error> {
-        self.techo.panel().borrow_mut().bombear(bloquear)?;
+        match (bloquear, bucle()) {
+            (true, Some(bucle)) => self.techo.panel().borrow_mut().esperar(&bucle, None)?,
+            _ => self.techo.panel().borrow_mut().bombear(bloquear)?,
+        }
         let eventos = self.techo.panel().borrow_mut().eventos_del_puntero();
         self.techo.repartir_entrada(&eventos);
         let teclas = self.techo.panel().borrow_mut().eventos_de_teclas();
         self.techo.repartir_teclas(&teclas);
+        // Los menus, despues del panel: un clic en la barra puede haber
+        // cerrado uno, y lo que el raton hizo encima de el ya no cuenta.
+        for emergente in self.techo.emergentes() {
+            emergente.atender();
+        }
+        if let Some(bucle) = bucle() {
+            bucle.atender();
+        }
         Dispatcher::ui_thread().run_jobs(None);
         self.presentar()
     }
 
-    /// Entrega al compositor el ultimo fotograma pintado, si hay alguno.
-    /// Devuelve si habia algo que entregar.
+    /// Entrega al compositor el ultimo fotograma pintado del panel y de cada
+    /// menu, si hay alguno. Devuelve si habia algo que entregar.
     pub fn presentar(&self) -> Result<bool, Error> {
-        self.techo.presentar()
+        let mut algo = self.techo.presentar()?;
+        for emergente in self.techo.emergentes() {
+            algo |= emergente.presentar()?;
+        }
+        Ok(algo)
     }
 }
 
