@@ -58,6 +58,7 @@ pub mod controles;
 pub mod corriente;
 /// El puntero dibujado por Helios, que en la sesion no lo pinta nadie mas.
 pub mod cursor;
+pub mod encargo;
 pub mod escena;
 pub mod estado;
 /// Las ventanas contadas a quien las lista (wlr-foreign-toplevel), que es lo

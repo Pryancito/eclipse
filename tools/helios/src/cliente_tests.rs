@@ -236,6 +236,8 @@ fn caja_de_prueba(fase: Fase) -> Caja {
         creciendo: None,
         abiertas: 0,
         respuesta: None,
+        para: None,
+        letras: None,
         lang: Lang::current(),
         hecho: false,
     }
@@ -838,4 +840,79 @@ fn se_sabe_cuando_el_tamano_lo_manda_el_compositor() {
         State::Maximized
     ])));
     assert!(!la_manda_el_compositor(&[]));
+}
+
+/// Un cajetin que le habla a este guion, ya mandado.
+fn encargado(nombre: &str, cuerpo: &str) -> (Caja, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let f = std::env::temp_dir().join(format!("helios-para-{}-{nombre}", std::process::id()));
+    std::fs::write(&f, format!("#!/bin/sh\nread l\n{cuerpo}\n")).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut c = caja_de_prueba(Fase::Escribiendo);
+    c.para = Some(caja_encargo::Para::nuevo(f.display().to_string()));
+    c.texto = "algo".into();
+    c.enviar();
+    (c, f)
+}
+
+fn hasta(c: &mut Caja, listo: impl Fn(&Caja) -> bool) {
+    let t = Instant::now();
+    while !listo(c) {
+        assert!(t.elapsed() < Duration::from_secs(10), "no ha llegado");
+        c.escucha_el_encargo();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn lo_que_contesta_otro_programa_se_lee_en_el_cajetin() {
+    let (mut c, f) = encargado(
+        "bien",
+        "echo entendido; echo '% 40'; echo '? sigo'; read r; echo $r",
+    );
+    assert!(c.titulo().starts_with("HELIOS-PARA"), "{}", c.titulo());
+    hasta(&mut c, |c| matches!(c.fase, Fase::Pregunta(_)));
+    let v = c.renglones();
+    assert_eq!(v[..2], ["entendido", "sigo"]);
+    assert_eq!(v.len(), 3, "y como se contesta: {v:?}");
+    // Una letra no contesta nada.
+    c.tecla(KEY_V_WL);
+    assert!(matches!(c.fase, Fase::Pregunta(_)));
+    c.tecla(KEY_ENTER_WL);
+    hasta(&mut c, |c| matches!(c.fase, Fase::Dicho(_)));
+    assert_eq!(c.renglones(), ["entendido", "si"]);
+    assert!(!c.hecho, "se deja leer");
+    // Y seguir escribiendo es pedir otra cosa.
+    c.tecla(KEY_V_WL);
+    assert_eq!(c.texto, "v");
+    assert!(c.fase == Fase::Escribiendo);
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
+fn un_encargo_que_falla_se_queda_en_pantalla() {
+    let (mut c, f) = encargado("mal", "echo no hay red; exit 1");
+    hasta(&mut c, |c| matches!(c.fase, Fase::Fallo(_)));
+    assert_eq!(c.renglones(), ["no hay red"]);
+    let _ = std::fs::remove_file(f);
+
+    let (mut c, f) = encargado("callado", "exit 1");
+    hasta(&mut c, |c| matches!(c.fase, Fase::Fallo(_)));
+    assert!(!c.renglones().is_empty(), "un fallo mudo tambien se dice");
+    let _ = std::fs::remove_file(f);
+
+    // Y uno que acaba bien sin decir nada se cierra solo.
+    let (mut c, f) = encargado("nada", "exit 0");
+    hasta(&mut c, |c| c.hecho);
+    let _ = std::fs::remove_file(f);
+}
+
+#[test]
+fn una_respuesta_larga_enseña_el_final() {
+    let (mut c, f) = encargado("larga", "seq 1 40");
+    hasta(&mut c, |c| matches!(c.fase, Fase::Dicho(_)));
+    let v = c.renglones();
+    assert_eq!(v.last().map(String::as_str), Some("40"));
+    assert!(v.len() < 20);
+    let _ = std::fs::remove_file(f);
 }

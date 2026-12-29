@@ -446,7 +446,8 @@ fn ayuda() {
         "usage: helios [--palabra PALABRA | --ventana FICHERO]\n\
                        [--dump SALIDA[:WxH]] [--instante SEGUNDOS]\n\
                        [--clic X,Y] [--raton X,Y] [--teclea TEXTO]\n\
-                       [--widget RINCON] [--estado | --cache | --olvidar PALABRA | --gpu]\n\
+                       [--widget RINCON] [--para PROGRAMA]\n\
+                       [--estado | --cache | --olvidar PALABRA | --gpu]\n\
          \n\
          With no argument it opens the box: type a word and its window appears."
     );
@@ -634,6 +635,7 @@ fn main() {
     let mut widget: Option<helios::widget::Rincon> = None;
     let mut pasos: Vec<String> = Vec::new();
     let mut imagenes: Vec<String> = Vec::new();
+    let mut para: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -661,6 +663,8 @@ fn main() {
             // **Anclar la escena al escritorio** en vez de abrirla como
             // ventana, en el rincon que se diga: ver `helios::widget`.
             "--widget" => widget = Some(helios::widget::Rincon::de(&valor())),
+            // **El cajetin para hablarle a otro programa**: `helios::encargo`.
+            "--para" => para = Some(valor()),
             "--sobre" => sobre = Some(valor()),
             // **El elemento señalado**: solo ese cambia. Lo pone la ventana
             // cuando se ha pinchado uno con Ctrl.
@@ -793,7 +797,7 @@ fn main() {
     };
     // Un retoque sin escena de partida no apunta a nada.
     let retoca = retoca.filter(|_| !base.trim().is_empty());
-    caja(base, pasos, salida, imagenes, retoca);
+    caja(base, pasos, salida, imagenes, retoca, para);
 }
 
 /// `--widgets`: lo que hay anclado al escritorio ahora mismo.
@@ -1090,7 +1094,14 @@ enum Fase {
     Componiendo(Instant, Option<u8>),
     /// It came back with this, and the box says so until Esc.
     Fallo(String),
+    /// Otro programa pregunta algo, y espera un si o un no.
+    Pregunta(String),
+    /// Otro programa ha acabado bien. Se puede leer hasta esa hora.
+    Dicho(Instant),
 }
+
+#[path = "../caja_encargo.rs"]
+mod caja_encargo;
 
 struct Caja {
     compositor: Option<wl_compositor::WlCompositor>,
@@ -1135,6 +1146,10 @@ struct Caja {
     abiertas: u32,
     /// Where the answer arrives, while the box keeps drawing.
     respuesta: Option<std::sync::mpsc::Receiver<Noticia>>,
+    /// Para quien es lo escrito, cuando no es para Helios.
+    para: Option<caja_encargo::Para>,
+    /// Lo que escribe cada tecla con el teclado que tenga puesto.
+    letras: Option<helios::teclado::Teclado>,
     lang: Lang,
     hecho: bool,
 }
@@ -1151,12 +1166,21 @@ impl Caja {
             .unwrap_or_default()
     }
 
+    fn trabajando(&self) -> Key {
+        match self.para {
+            Some(_) => Key::helios_ask_working,
+            None => Key::helios_composing,
+        }
+    }
+
     /// The line under the field: what to do, how long it is taking, or why
     /// nothing was drawn.
     fn pista(&self) -> String {
         match &self.fase {
             Fase::Escribiendo => {
-                let que = if self.afinando() {
+                let que = if self.para.is_some() {
+                    Key::helios_ask_hint
+                } else if self.afinando() {
                     Key::helios_tune_hint
                 } else {
                     Key::helios_hint
@@ -1172,16 +1196,18 @@ impl Caja {
                 // anything is moving.
                 Some(pc) => format!(
                     "{} {pc} % · {:.0} s",
-                    self.lang.s(Key::helios_composing),
+                    self.lang.s(self.trabajando()),
                     t.elapsed().as_secs_f32()
                 ),
                 None => format!(
                     "{} {:.0} s",
-                    self.lang.s(Key::helios_composing),
+                    self.lang.s(self.trabajando()),
                     t.elapsed().as_secs_f32()
                 ),
             },
             Fase::Fallo(e) => e.clone(),
+            Fase::Pregunta(p) => format!("{p}\n{}", self.lang.s(Key::helios_ask_yes_no)),
+            Fase::Dicho(_) => String::new(),
         }
     }
 
@@ -1236,7 +1262,7 @@ impl Caja {
             self.escala,
             self.fase == Fase::Escribiendo,
             self.texto,
-            self.pista()
+            self.renglones().join("\n")
         )
     }
 
@@ -1252,9 +1278,7 @@ impl Caja {
     /// it and shrinks back when the next word is typed, rather than clipping
     /// it at one line.
     fn alto_que_quiere(&self) -> u32 {
-        let lineas = en_lineas(&self.pista(), self.celdas(), PISTA_LINEAS)
-            .len()
-            .max(1);
+        let lineas = self.renglones().len().max(1);
         CAJA_H + (lineas.saturating_sub(1) as u32) * PISTA_SALTO as u32
     }
 
@@ -1307,13 +1331,13 @@ impl Caja {
         cv.round_frame(0, 0, w, h, 10 * s, p.borde);
         // The title names the program, not a word: Helios composes whatever is
         // typed and promises nothing about what.
-        cv.text_px("HELIOS", pad, pad, 13 * s, p.acento);
-        let tinte = if matches!(self.fase, Fase::Fallo(_)) {
-            p.texto
-        } else {
-            p.tenue
-        };
-        let lineas = en_lineas(&self.pista(), self.celdas(), PISTA_LINEAS);
+        cv.text_px(&self.titulo(), pad, pad, 13 * s, p.acento);
+        let leer = matches!(
+            self.fase,
+            Fase::Fallo(_) | Fase::Pregunta(_) | Fase::Dicho(_)
+        );
+        let tinte = if leer { p.texto } else { p.tenue };
+        let lineas = self.renglones();
         let y0 = h - pad - lineas.len().max(1) as i32 * PISTA_SALTO * s;
         for (i, l) in lineas.iter().enumerate() {
             cv.text_px(l, pad, y0 + i as i32 * PISTA_SALTO * s, PISTA_PX * s, tinte);
@@ -1323,7 +1347,9 @@ impl Caja {
         let campo_h = 40 * s;
         cv.round_rect(pad, campo_y, w - 2 * pad, campo_h, 6 * s, p.campo);
         let linea = if self.texto.is_empty() {
-            let k = if self.afinando() {
+            let k = if self.para.is_some() {
+                Key::helios_ask_prompt
+            } else if self.afinando() {
                 Key::helios_tune_prompt
             } else {
                 Key::helios_prompt
@@ -1386,6 +1412,9 @@ impl Caja {
     fn enviar(&mut self) {
         if self.texto.trim().is_empty() {
             return;
+        }
+        if self.para.is_some() {
+            return self.manda_el_encargo();
         }
         // **Lo que viaja es la cadena entera**, no la ultima palabra: es la
         // clave de la cache, y por eso deshacer un paso es leer la de antes.
@@ -1566,6 +1595,9 @@ impl Caja {
     }
 
     fn tecla(&mut self, code: u32) {
+        if self.tecla_del_encargo(code) {
+            return;
+        }
         match &self.fase {
             // While it is composing, only Esc does anything: the word has gone
             // and editing it would change nothing.
@@ -1583,11 +1615,11 @@ impl Caja {
                 // Any other key goes back to editing the word that failed.
                 self.fase = Fase::Escribiendo;
             }
-            Fase::Escribiendo => {}
+            Fase::Escribiendo | Fase::Pregunta(_) | Fase::Dicho(_) => {}
         }
         // Ctrl+V trae la ultima imagen copiada. Sin el Control, la «v» es una
         // letra de la palabra como cualquier otra.
-        if self.control && code == KEY_V_WL {
+        if self.control && code == KEY_V_WL && self.para.is_none() {
             self.pega();
             return;
         }
@@ -1598,7 +1630,11 @@ impl Caja {
                 self.texto.pop();
             }
             c => {
-                if let Some(ch) = key_char(c) {
+                let letras = match self.letras.as_mut() {
+                    Some(t) => t.escribe(c),
+                    None => key_char(c).map(String::from),
+                };
+                for ch in letras.iter().flat_map(|s| s.chars()) {
                     if self.texto.chars().count() < helios::protocolo::MAX_PALABRA {
                         self.texto.push(ch);
                     }
@@ -1614,6 +1650,7 @@ fn caja(
     salida: Option<String>,
     imagenes: Vec<String>,
     retoca: Option<u32>,
+    para: Option<String>,
 ) {
     let Ok(conn) = lunarbar::wl::connect() else {
         eprintln!("helios: no Wayland compositor found");
@@ -1646,6 +1683,8 @@ fn caja(
         creciendo: None,
         abiertas: 0,
         respuesta: None,
+        para: para.map(caja_encargo::Para::nuevo),
+        letras: None,
         lang: Lang::current(),
         hecho: false,
     };
@@ -1746,6 +1785,7 @@ fn caja(
                 }
             }
         }
+        st.escucha_el_encargo();
         st.ajusta_alto();
         // **Solo si cambia algo.** Cada cuadro hace que el compositor suelte el
         // buffer, y eso despierta este bucle: pintando siempre, un cajetin
@@ -1764,6 +1804,7 @@ fn caja(
         s.destroy();
     }
     let _ = conn.flush();
+    st.acaba_el_encargo();
 }
 
 // ── the box's wayland plumbing ───────────────────────────────────────────────
@@ -1860,8 +1901,27 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Caja {
     ) {
         // El Control llega aparte de las teclas, y sin el una «v» es una letra
         // de la palabra: el cajetin tiene que saber si esta pulsado.
-        if let wl_keyboard::Event::Modifiers { mods_depressed, .. } = ev {
+        if let wl_keyboard::Event::Modifiers {
+            mods_depressed,
+            mods_latched,
+            mods_locked,
+            group,
+            ..
+        } = ev
+        {
             st.control = mods_depressed & MOD_CTRL != 0;
+            if let Some(t) = st.letras.as_mut() {
+                t.modificadores(mods_depressed, mods_latched, mods_locked, group);
+            }
+            return;
+        }
+        if let wl_keyboard::Event::Keymap {
+            format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+            fd,
+            size,
+        } = &ev
+        {
+            st.letras = mapa_de(fd, *size).and_then(|m| helios::teclado::Teclado::nuevo(&m));
             return;
         }
         if let wl_keyboard::Event::Key {
