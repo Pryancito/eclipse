@@ -547,7 +547,16 @@ impl PixBuf<'_> {
     /// spacing between letters. The 5x7 face stands in when there is no
     /// vector one (`LUNAR_TEXT=bitmap`), in capitals, which is all it has.
     #[allow(clippy::too_many_arguments)]
-    fn texto(&mut self, s: &str, x: f32, base: f32, em: f32, extra: f32, c: Rgb, a: f32) {
+    pub(super) fn texto(
+        &mut self,
+        s: &str,
+        x: f32,
+        base: f32,
+        em: f32,
+        extra: f32,
+        c: Rgb,
+        a: f32,
+    ) {
         let adv = avance(em) + extra;
         let top = (base - (em * 0.8).round()).round() as i32;
         for (i, ch) in s.chars().enumerate() {
@@ -578,11 +587,11 @@ impl PixBuf<'_> {
         }
     }
 
-    fn ancho(s: &str, em: f32, extra: f32) -> f32 {
+    pub(super) fn ancho(s: &str, em: f32, extra: f32) -> f32 {
         s.chars().count() as f32 * (avance(em) + extra)
     }
 
-    fn caja(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb, a: f32) {
+    pub(super) fn caja(&mut self, x: f32, y: f32, w: f32, h: f32, c: Rgb, a: f32) {
         let (x0, y0) = (x.round().max(0.0) as usize, y.round().max(0.0) as usize);
         let (x1, y1) = (
             (x + w).round().max(0.0) as usize,

@@ -52,6 +52,7 @@ type Rgb = (f32, f32, f32);
 
 mod corona;
 mod lecturas;
+mod medidas;
 mod tecno;
 /// El techo de cuadros por segundo del fondo **Corona**: ver
 /// [`corona::FPS`]. Vive aquí fuera porque quien lo aplica es el bucle de
@@ -101,6 +102,9 @@ pub struct Layout {
     /// `s`) — otherwise every stroke would render at 1/scale of the physical
     /// weight the scale-1 look defines. Exactly 1.0 on scale-1 outputs.
     pub px: f32,
+    /// The output's height in device pixels: Corona's geometry is computed
+    /// from it (see `corona::Geometria`).
+    pub alto: f32,
     /// (x, y, w, h) of the rect that the animation redraws each frame.
     pub region: (usize, usize, usize, usize),
     /// The side of the tecno face's readings column, when it is on and fits
@@ -171,7 +175,7 @@ pub fn layout_styled(
     let reach = match style {
         Style::Cosmic => (300.0 * s).max(215.0 * s + 40.0 * sc) + 8.0 * sc,
         Style::Tecno => tecno::REACH * s + 8.0 * sc,
-        Style::Corona => corona::REACH * s + 8.0 * sc,
+        Style::Corona => corona::Geometria::de(lh, sc).alcance + 8.0 * sc,
     };
     let (mut fx0, mut fx1) = (cx - reach * sx, cx + reach * sx);
     // The readings column widens the redrawn rect, on its side only, and is
@@ -181,19 +185,31 @@ pub fn layout_styled(
             let (a, b) = lecturas::extension(lado, cx, s, sx);
             a >= 0.0 && b <= w as f32
         }),
-        // Corona no lleva columna de lecturas: sus numeros ya estan en el
-        // dibujo, y una tabla al lado contaria lo mismo dos veces.
+        // Corona lleva su propia columna (reloj y lecturas de la maqueta
+        // calculada), que se suma abajo.
         Style::Cosmic | Style::Corona => None,
     };
+    let (mut fy0, mut fy1) = (cy - reach, cy + reach);
+    if style == Style::Corona {
+        // La columna de Corona, si cabe, con el alto de todas sus filas.
+        let g = corona::Geometria::de(lh, sc);
+        let b = g.columna_x(cx, sx) + g.columna_w();
+        if b <= w as f32 {
+            let (t, u) = g.columna_y(cy, corona::MAX_FILAS);
+            fx1 = fx1.max(b);
+            fy0 = fy0.min(t);
+            fy1 = fy1.max(u);
+        }
+    }
     if let Some(lado) = lecturas {
         let (a, b) = lecturas::extension(lado, cx, s, sx);
         fx0 = fx0.min(a);
         fx1 = fx1.max(b);
     }
     let x0 = (fx0.floor().max(0.0)) as usize;
-    let y0 = ((cy - reach).floor().max(0.0)) as usize;
+    let y0 = (fy0.floor().max(0.0)) as usize;
     let x1 = (fx1.ceil() as usize).min(w);
-    let y1 = ((cy + reach).ceil() as usize).min(h);
+    let y1 = (fy1.ceil().max(0.0) as usize).min(h);
     Layout {
         cx,
         cy,
@@ -201,6 +217,7 @@ pub fn layout_styled(
         sx,
         px: sc,
         region: (x0, y0, x1 - x0, y1 - y0),
+        alto: h as f32,
         lecturas,
         style,
     }

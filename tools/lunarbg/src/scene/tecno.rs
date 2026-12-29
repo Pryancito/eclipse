@@ -103,7 +103,7 @@ pub fn moon_name(age: f64, lang: Lang) -> &'static str {
 /// Seconds since the epoch, as the face reads them: `LUNARBG_TIME` (epoch
 /// seconds, for `--dump` and tests) plus the animation's own time when set,
 /// the real clock otherwise.
-fn wall(t_ms: u64) -> i64 {
+pub(super) fn wall(t_ms: u64) -> i64 {
     static FIXED: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
     let fixed = *FIXED.get_or_init(|| {
         std::env::var("LUNARBG_TIME")
@@ -119,7 +119,7 @@ fn wall(t_ms: u64) -> i64 {
 }
 
 /// Seconds east of UTC of the local zone at `t`; 0 when it cannot say.
-fn local_offset(t: i64) -> i64 {
+pub(super) fn local_offset(t: i64) -> i64 {
     let tt = t as libc::time_t;
     // SAFETY: `localtime_r` writes only into the `tm` it is handed, and an
     // all-zero `tm` is a valid value of that plain C struct.
@@ -146,6 +146,19 @@ fn civil(days: i64) -> (i64, u32, u32, u32) {
     // 1970-01-01 was a Thursday (3 with Monday as 0).
     let wd = (days + 3).rem_euclid(7) as u32;
     (y, m, d, wd)
+}
+
+/// `MAR 29 DIC 2026`: the weekday, day, month and year of local time `local`,
+/// in capitals, without the Moon (the Corona column has no room for it).
+pub fn fecha_corta(local: i64, lang: Lang) -> String {
+    let wds = lang.weekday_sun_first();
+    let months = lang.month_short();
+    let (y, m, d, wd) = civil(local.div_euclid(86_400));
+    format!(
+        "{} {d} {} {y}",
+        wds[((wd + 1) % 7) as usize].to_uppercase(),
+        months[(m - 1) as usize].to_uppercase()
+    )
 }
 
 /// The line under the caption for local time `local` (seconds since the

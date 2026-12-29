@@ -18,18 +18,11 @@
 //! para que no se pierdan: **datos reales y ninguno inventado**, un **tope de
 //! gasto** del fondo, y que **se pare con algo a pantalla completa**.
 //!
-//! | papel | color | de donde sale |
-//! |---|---|---|
-//! | fondo | `#03060b` | el cielo del eclipse, mas oscuro que el de `tecno` |
-//! | placa | `#08121c` | los paneles del boceto, translucidos sobre el cielo |
-//! | borde | `#1b2d38` | su filo de 1 px |
-//! | acento | `#38e1ff` | **el mismo cian de Eclipse**, que no se toca |
-//! | texto | `#e8f6fc` | el de los rotulos |
-//! | texto tenue | `#96b4c3` | el de las etiquetas |
-//! | apagado | `#3a5061` | |
-//! | aviso | `#ffd68c` | el ambar de carga media |
-//! | peligro | `#ff5c48` | el rojo del maximo |
-//! | seleccion | `#0b2b3a` | |
+//! **Ningun color esta escrito a mano**: salen de las claves de
+//! `tools/lunacolor/corona.claves` por las cuentas de su `build.rs` (OKLCH con
+//! el matiz del acento, grises por contraste sobre la placa, peligro en el
+//! matiz opuesto y aviso a 180/phi^3 de el). Aqui solo se pasan al `Color` de
+//! FerroUI.
 
 use crate::tema::{de, Paleta};
 use ferroui_base::media::Color;
@@ -67,9 +60,8 @@ pub const PALETA: Paleta = Paleta {
     aviso: AVISO,
     peligro: PELIGRO,
     seleccion: SELECCION,
-    // Corona si redondea, y poco: 4 px es lo que tiene el boceto, y lo que
-    // trae WinUI de serie. Aqui no delata nada, porque el escritorio entero va
-    // a juego.
+    // Corona si redondea, y poco: un paso de la rejilla (4 px), que es tambien
+    // lo que trae WinUI de serie.
     radio: lunacolor::corona::PALETA.radio,
 };
 
@@ -81,9 +73,9 @@ pub const PALETA: Paleta = Paleta {
 /// tienen que dar el mismo color para la misma carga, o el escritorio no cuenta
 /// una sola historia.
 ///
-/// El codo esta en 0,6 -- la carga a partir de la cual el equipo ya no esta
-/// tranquilo -- y los dos tramos son lineales: del acento al aviso, y del aviso
-/// al peligro.
+/// El codo esta en 1/phi -- la carga a partir de la cual el equipo ya no esta
+/// tranquilo -- y los dos tramos son rectas en OKLab: del acento al aviso, y
+/// del aviso al peligro.
 pub fn color_de_carga(carga: f64) -> Color {
     crate::tema::de(lunacolor::color_de_carga(carga))
 }
@@ -98,7 +90,7 @@ mod tests {
     #[test]
     fn la_escala_empieza_en_el_acento_y_acaba_en_el_peligro() {
         assert_eq!(color_de_carga(0.0), ACENTO);
-        assert_eq!(color_de_carga(0.6), AVISO);
+        assert_eq!(color_de_carga(lunacolor::CODO), AVISO);
         assert_eq!(color_de_carga(1.0), PELIGRO);
     }
 
