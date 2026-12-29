@@ -465,6 +465,12 @@ impl Syscall<'_> {
         let new_inode = new_dir_inode.find(new_file_name).ok();
         if new_inode.is_none() {
             missing_in_proc(&new_dir_inode)?;
+            // The filesystem's lookup refuses a name past `NAME_MAX`
+            // (`simple_lookup`, `ext4_lookup`): `ENAMETOOLONG`, where a move
+            // to it used to succeed (gVisor `RenameTest.FileNameTooLong`).
+            if new_file_name.len() > NAME_MAX {
+                return Err(LxError::ENAMETOOLONG);
+            }
         }
         if flags & RENAME_NOREPLACE != 0 && new_inode.is_some() {
             return Err(LxError::EEXIST);
@@ -1469,6 +1475,9 @@ fn rename_slash_check(
 
 /// renameat2(2) `RENAME_NOREPLACE`: don't overwrite an existing target.
 const RENAME_NOREPLACE: usize = 1 << 0;
+/// `NAME_MAX`: the longest name one directory entry holds.
+const NAME_MAX: usize = 255;
+
 /// renameat2(2) `RENAME_EXCHANGE`: atomically swap source and target.
 const RENAME_EXCHANGE: usize = 1 << 1;
 /// renameat2(2) `RENAME_WHITEOUT`: leave a whiteout behind (overlayfs).
