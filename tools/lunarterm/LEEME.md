@@ -14,11 +14,13 @@ y no pintaria con LunUI, asi que pareceria de otro sistema.
 | El lector de marcas OSC 133 | `src/marcas.rs`, puesto |
 | La lista de bloques con su codigo de salida | `src/bloques.rs`, puesto |
 | El guion de bash que emite las marcas | `src/interprete.rs`, puesto |
+| Los bloques plegables (que se pinta y que se resume) | `src/vista.rs`, puesto |
+| gemma4: explica un error o PROPONE una orden | `src/ia.rs`, puesto |
 | El binario sin ventana, para verlo funcionando | `src/main.rs`, puesto |
 | La ventana, las letras y los colores (LunUI) | **falta**; espera a que LunUI abra ventanas `xdg-shell` |
 | Teclado y raton | **falta**, con lo anterior |
 | Paneles al lado (imagenes, ficheros, carpetas) | **falta** |
-| La IA al lado (`gemma4` por LunarAI) | **falta** |
+| El cajetin de la IA dentro de la ventana | **falta**, con el dibujo |
 | Ponerlo de terminal por defecto | **falta a proposito**: hasta que Moebius lo pruebe en su maquina |
 
 ## Lo que hay que saber antes de tocarlo
@@ -41,7 +43,29 @@ y no pintaria con LunUI, asi que pareceria de otro sistema.
    decoracion: sin ella el `ESC` se perdia con la primera mitad y el `[K` de la
    segunda salia impreso dentro de la orden. Pasaba de verdad, en el eco de
    readline, y hay un test con los bytes de uno en uno.
-5. **El binario es musl estatico**, como todos los `lunar*`. `openpty` bajo musl
+5. **Lo que contesta el modelo NO se ejecuta.** `Propuesta::teclear` devuelve la
+   orden **sin salto de linea**: aceptarla la deja escrita en el indicador y
+   quien la ejecuta es el Enter de Moebius. Y una orden con un byte de control
+   dentro se rechaza entera, que es la unica defensa que hay que tomarse en
+   serio: la salida de una orden la escribe cualquiera, va dentro del prompt, y
+   un `\n` ahi seria una orden ejecutada.
+6. **El esquema que se le da a ollama es una GRAMATICA, y ordena las claves.**
+   Lo que resume a otra clave va detras de ella (`que_hace` detras de `orden`),
+   las dos ramas se distinguen en su primera clave, **ninguna clave es
+   opcional** (una opcional el modelo no la escribe jamas) y `serde_json` va con
+   `preserve_order` o el `BTreeMap` las reordena alfabeticamente a nuestras
+   espaldas. Costo tandas enteras en Helios y en LunarAI.
+7. **La puerta del «no puedo» va CERRADA en la primera pasada**, y se abre solo
+   si lo que propuso huele a relleno. Medido: con ella abierta, gemma4 contesta
+   «no se hace con una orden» a «cuanta memoria libre queda», que es `free -h`.
+   Rendirse es la salida barata y ofrecerla es invitarle a tomarla.
+8. **El riesgo NO lo dice el modelo**: se mira la orden. Tambien medido —
+   contestaba `borra_datos` para `free -h` y para `cargo build`, y un aviso que
+   salta donde no toca enseña a no mirar los avisos.
+9. **El cliente de ollama es el de Helios** (`helios::ollama`), no uno nuevo:
+   mismo servidor, mismo `gemma4` cargado una sola vez, y el troceado del
+   *chunked* de Go arreglado en un solo sitio.
+10. **El binario es musl estatico**, como todos los `lunar*`. `openpty` bajo musl
    estatico es justo lo que compila en gnu y se para aqui, asi que la linea del
    `--target` de la CI vale tanto como los tests.
 
@@ -71,8 +95,36 @@ $ cargo run --manifest-path tools/lunarterm/Cargo.toml -- --orden 'echo hola; ls
     | ls: cannot access '/noexiste': No such file or directory
 ```
 
-`--pantalla` añade la rejilla tal como quedo, y `--guion` escupe el arranque de
-bash con las marcas, que es lo que acabara en `/etc/profile.d/`.
+`--pantalla` añade la rejilla tal como quedo, `--plegar` la enseña con lo que
+fue bien plegado en una linea, y `--guion` escupe el arranque de bash con las
+marcas, que es lo que acabara en `/etc/profile.d/`.
+
+Y la IA, que habla con el ollama de siempre (`HELIOS_OLLAMA`, `HELIOS_MODELO`):
+
+```
+lunarterm --explica --orden 'cargo buil'      # por que fallo, y que lo arregla
+lunarterm --propon 'borra los .tmp de aqui'   # una orden propuesta, sin ejecutar
+lunarterm --instruccion 'borra los .tmp'      # lo que se le manda, sin preguntarle
+```
+
+## Como se mide la IA con el modelo de verdad, sin GPU
+
+El ollama de mentira de los tests **no enseña ninguno de los fallos de arriba**:
+los seis salieron de correr `gemma4` de verdad en el contenedor. Dos avisos que
+ahorran una hora:
+
+1. **Un ollama montado a mano con un GGUF pelado IGNORA `format`** (medido con
+   0.40.26: ni el esquema ni `format: "json"` llegan al muestreador). Asi que la
+   gramatica **no se puede medir a traves de ese ollama**: se mide hablando con
+   `llama-server` directamente.
+2. Y hay que arrancarlo **con `--jinja`**, o no se aplica la plantilla de
+   conversacion del modelo y lo que sale es un modelo base **repitiendo la
+   instruccion** en vez de contestarla. Ademas, en la peticion, apagar el razonar
+   (`chat_template_kwargs: {"enable_thinking": false}`), o se gasta la respuesta
+   entera pensando y vuelve vacia.
+
+`cargo run --example prompt_explicar` escupe la instruccion de explicar con un
+bloque de verdad dentro, que es lo que se le pasa al modelo para medirla.
 
 ## Lo que falta para que sea un terminal
 

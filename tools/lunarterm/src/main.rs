@@ -15,7 +15,8 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use lunarterm::bloques::Fase;
+use lunarterm::bloques::{Bloque, Fase};
+use lunarterm::ia::{self, Pregunta, Respuesta};
 use lunarterm::motor::{Ajustes, Motor, Tamano};
 use lunarterm::vista::{Fila, Vista};
 
@@ -28,10 +29,21 @@ fn main() -> ExitCode {
     let mut plegar = false;
     let mut filas = 24usize;
     let mut columnas = 80usize;
+    let mut explica = false;
+    let mut propon: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            // Para mirar que se le manda al modelo sin gastar una generacion:
+            // es lo primero que se quiere ver cuando contesta algo raro.
+            "--instruccion" => match args.next() {
+                Some(v) => {
+                    print!("{}", ia::instruccion(Pregunta::Proponer, None, &v));
+                    return ExitCode::SUCCESS;
+                }
+                None => return error("a --instruccion le falta la frase"),
+            },
             "--guion" => {
                 print!("{}", lunarterm::interprete::GUION_BASH);
                 return ExitCode::SUCCESS;
@@ -41,6 +53,11 @@ fn main() -> ExitCode {
                 None => return error("a --orden le falta la orden"),
             },
             "--pantalla" => pantalla = true,
+            "--explica" => explica = true,
+            "--propon" => match args.next() {
+                Some(v) => propon = Some(v),
+                None => return error("a --propon le falta la frase"),
+            },
             "--plegar" => {
                 plegar = true;
                 pantalla = true;
@@ -59,6 +76,14 @@ fn main() -> ExitCode {
             }
             otro => return error(&format!("no conozco la opcion {otro}")),
         }
+    }
+
+    // `--propon` no necesita terminal: es una frase y una orden propuesta.
+    if let Some(frase) = propon.as_deref() {
+        return match preguntar(Pregunta::Proponer, None, frase) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => error(&e),
+        };
     }
 
     let Some(orden) = orden else {
@@ -147,6 +172,19 @@ fn main() -> ExitCode {
         }
     }
 
+    if explica {
+        // El ultimo bloque que fallo, que es el que se quiere entender.
+        match registro.bloques().iter().rev().find(|b| b.fallo()) {
+            Some(b) => {
+                println!("--- lo que dice gemma4 ---");
+                if let Err(e) = preguntar(Pregunta::Explicar, Some(b), "") {
+                    eprintln!("lunarterm: {e}");
+                }
+            }
+            None => println!("--- no fallo nada que explicar ---"),
+        }
+    }
+
     if pantalla {
         println!("--- pantalla ---");
         if plegar {
@@ -167,6 +205,64 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Le pregunta a gemma4 y escribe lo que conteste.
+///
+/// Lo que vuelve **no se ejecuta**: una orden propuesta se enseña, y en el
+/// terminal con ventana se teclea en el indicador sin salto de linea, para que
+/// quien la ejecute sea el Enter de quien mira.
+fn preguntar(pregunta: Pregunta, bloque: Option<&Bloque>, frase: &str) -> Result<(), String> {
+    let cfg = helios::ollama::Config::default();
+    let mut ultimo = 0u8;
+    let respuesta = ia::preguntar(&cfg, pregunta, bloque, frase, &mut |a| {
+        // Una respuesta cuesta del orden de quince segundos: una pantalla
+        // quieta tanto rato parece colgada.
+        let pc = a.por_ciento();
+        if pc >= ultimo + 10 {
+            ultimo = pc;
+            eprint!("\rpensando... {pc}%   ");
+        }
+    })?;
+    eprintln!();
+
+    match respuesta {
+        Respuesta::Explicacion {
+            causa,
+            arreglo,
+            propuesta,
+        } => {
+            println!("  causa: {causa}");
+            println!("  arreglo: {arreglo}");
+            if let Some(p) = propuesta {
+                escribe_propuesta(&p);
+            }
+        }
+        Respuesta::Orden(p) => escribe_propuesta(&p),
+        Respuesta::NoPuedo { dicho, motivo } => {
+            println!("  no puede: {dicho}");
+            if let Some(m) = motivo {
+                println!("  motivo: {}", m.dicho());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Enseña una orden propuesta, diciendo si se puede teclear.
+fn escribe_propuesta(p: &lunarterm::ia::Propuesta) {
+    if p.sana() {
+        println!("  orden propuesta: {}", p.orden);
+    } else {
+        println!("  orden propuesta RECHAZADA (lleva saltos o bytes de control)");
+    }
+    if !p.que_hace.is_empty() {
+        println!("  que hace: {}", p.que_hace);
+    }
+    if let Some(r) = p.riesgo {
+        println!("  riesgo: {}", r.dicho());
+    }
+    println!("  (no se ejecuta: en el terminal se teclea y la ejecutas tu con Enter)");
 }
 
 /// Bombea la pty hasta que `listo` dice que si, o hasta que se acaba el plazo o

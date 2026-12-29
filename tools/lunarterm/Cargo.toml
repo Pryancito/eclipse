@@ -38,6 +38,29 @@ parking_lot = "0.12"
 # Para distinguir el EIO de una pty cuyo hijo murio, que en Linux no es un fin
 # de fichero limpio. Tambien viene ya con `alacritty_terminal`.
 libc = "0.2"
+# ---------------------------------------------------------------------------
+# El cliente de ollama, TAL CUAL, el mismo que usa LunarAI: `ollama::corriendo`
+# manda la peticion y lee la respuesta mientras llega. Lleva dentro el HTTP, el
+# destroceado del `chunked` de Go (ollama es un servidor en Go y no manda
+# `Content-Length`: costo una tanda entera), la cuenta de fichas, el aviso de
+# avance y `ventana_para`, que es quien calcula el `num_ctx` sin el cual ollama
+# usa 4096 y la respuesta llega VACIA.
+#
+# Y con el viene lo que mas importa: **el mismo modelo, cargado una sola vez**.
+# Helios, LunarAI y el terminal hablan con el mismo ollama y nombran el mismo
+# `gemma4`, asi que la tarjeta no tiene tres modelos dentro.
+#
+# Sin features: `gpu` y `compositor` son las que arrastran wgpu y smithay, y
+# aqui no se pinta nada todavia.
+helios = { path = "../helios", default-features = false }
+# Lo que el modelo contesta, y la gramatica que se le da.
+#
+# **`preserve_order` NO es un adorno**: el esquema que va en `format` se
+# convierte en la gramatica con la que el modelo decodifica, y el orden de las
+# claves es el orden en que tiene que escribirlas. Un `serde_json::Map` normal
+# es un `BTreeMap` que las ordena alfabeticamente a nuestras espaldas, y lo que
+# sale de eso es un modelo que se salta campos sin avisar. Ver `src/ia.rs`.
+serde_json = { version = "1.0", features = ["preserve_order"] }
 
 [profile.release]
 opt-level = 3
