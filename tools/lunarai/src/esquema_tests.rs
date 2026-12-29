@@ -196,7 +196,7 @@ fn la_puerta_de_no_puedo_esta_abierta() {
         .collect();
     // Primero lo que no puede, con sus palabras, y despues cual de los
     // motivos: clasificar despues de explicar sale mejor.
-    assert_eq!(claves, ["no_puedo", "porque"]);
+    assert_eq!(claves, ["lo_que_no_puedo", "porque"]);
     // La primera clave de cada rama es distinta, que es lo unico que la
     // gramatica mira para elegir entre las dos.
     assert_ne!(claves[0], "acciones");
@@ -206,9 +206,9 @@ fn la_puerta_de_no_puedo_esta_abierta() {
     );
 }
 
-/// Los motivos son tres, distintos, y cada uno tiene una cura distinta.
+/// Los motivos son distintos entre si, y cada uno tiene una cura distinta.
 #[test]
-fn los_motivos_son_tres_y_distintos() {
+fn los_motivos_son_distintos() {
     let mut v = MOTIVOS.to_vec();
     v.sort_unstable();
     v.dedup();

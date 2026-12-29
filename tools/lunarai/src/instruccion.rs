@@ -57,14 +57,23 @@ pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
     if !programas.is_empty() {
         s.push_str(&format!(
             "- «abre»: start one of the programs INSTALLED on this machine. \
-             Only these, spelled exactly like this: {}.\n",
+             Only these, spelled exactly like this: {}.\n  \
+             **If the program they name is not in that list, do not open a \
+             different one.** Answer «lo_que_no_puedo» with \
+             «ese_programa_no_esta_instalado». Opening something else is \
+             worse than opening nothing.\n",
             programas.join(", ")
         ));
     }
     s.push_str(
-        "- «por_que_va_lento»: look at why the machine is slow. Pick this one \
-         for any question about speed, load, memory or what is eating the \
-         processor. It changes nothing.\n\
+        // **Ni una palabra de que esta no cambia nada**, que es lo que la
+        // convertia en la salida barata: con «it changes nothing» escrito aqui,
+        // gemma4 la elegia para «hazme un cafe» y para «sube el brillo». Es la
+        // leccion de Helios otra vez -- lo que sale barato de ofrecer, no se
+        // ofrece -- y aqui la ofrecia la propia instruccion.
+        "- «por_que_va_lento»: ONLY for a question about the machine being \
+         slow, or about load, memory or what is eating the processor. Never \
+         for anything else.\n\
          - «apaga»: shut down (reinicia false) or reboot (reinicia true). The \
          person is asked before this happens.\n\n",
     );
@@ -76,8 +85,11 @@ pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
          - **Pick nothing you were not asked for.** Changing a setting is not \
          free: the person's desktop changes.\n\
          - If what is asked cannot be done with the list above, do NOT pick \
-         the closest thing. Answer with «no_puedo» instead, and say which of \
-         these it is: {}.\n",
+         the closest thing: answer with «lo_que_no_puedo» instead.\n\
+         \x20 «lo_que_no_puedo» is A SENTENCE for the person, never one of the \
+         names below: «No puedo cambiar el brillo de la pantalla».\n\
+         \x20 «porque» is where one of those names goes, and only there. One \
+         of: {}.\n",
         MOTIVOS.join(", ")
     ));
     s.push_str(match lang {
@@ -95,6 +107,16 @@ pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
              «I am going to set the tecno look».\n"
         }
     });
+    // **La ultima regla, y la mas concreta: de que clave empieza.** La rama la
+    // decide la PRIMERA clave que escribe, antes de haber razonado nada, asi
+    // que de poco vale decirselo en abstracto a mitad de la instruccion. Se
+    // mide: sin esta linea, «hazme un cafe» salia por la rama de acciones con
+    // la disculpa metida en «entendido».
+    s.push_str(
+        "- If nothing above does what they asked, the FIRST key you write is \
+         «lo_que_no_puedo». Do not start with «acciones» and apologise inside \
+         «entendido»: that would change settings nobody asked for.\n",
+    );
     s.push_str("\nWhat the person asked for:\n");
     s.push_str(peticion.trim());
     s.push('\n');

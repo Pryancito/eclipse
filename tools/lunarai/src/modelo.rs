@@ -70,6 +70,30 @@ pub fn pregunta(
     lee(&corrida.respuesta)
 }
 
+/// Lo que significa un motivo, en una frase.
+///
+/// Se usa cuando el modelo pone una etiqueta donde iba la explicacion, y
+/// tambien cuando no explica nada: lo que la persona tiene que leer es por que
+/// no se ha hecho lo que pidio, no el nombre interno de un motivo.
+pub fn dicho_del_motivo(porque: &str) -> &'static str {
+    match porque {
+        "no_entiendo_lo_que_pides" => "No he entendido lo que me pides.",
+        "eclipse_no_sabe_hacer_eso" => "Eclipse todavia no sabe hacer eso.",
+        "me_falta_un_dato" => "Me falta un dato para hacerlo.",
+        "ese_programa_no_esta_instalado" => "Ese programa no esta instalado.",
+        _ => "No puedo hacer eso.",
+    }
+}
+
+/// La frase que se le ensena a la persona: la suya, si escribio una.
+fn en_palabras(escrito: &str, porque: &str) -> String {
+    let es_etiqueta = crate::esquema::MOTIVOS.contains(&escrito);
+    if escrito.is_empty() || es_etiqueta {
+        return dicho_del_motivo(porque).to_string();
+    }
+    escrito.to_string()
+}
+
 /// Leer la respuesta del modelo.
 ///
 /// **El «no puedo» se lee ANTES que las acciones**, que es la leccion de
@@ -84,16 +108,31 @@ pub fn lee(bruto: &str) -> Result<Respuesta, Fallo> {
             texto.as_str(),
         )
     })?;
-    if let Some(q) = v.get("no_puedo").and_then(|x| x.as_str()) {
+    // La clave de prosa es `lo_que_no_puedo`; `no_puedo` se sigue leyendo por
+    // si contesta un modelo al que le llego la gramatica de antes (el servidor
+    // es quien manda el esquema, y uno viejo sigue contestando hasta que se le
+    // releva).
+    if let Some(q) = v
+        .get("lo_que_no_puedo")
+        .or_else(|| v.get("no_puedo"))
+        .and_then(|x| x.as_str())
+    {
+        let porque = v
+            .get("porque")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
         return Ok(Respuesta::NoPuedo {
-            no_puedo: q.to_string(),
+            // **Si lo que escribio es una ETIQUETA, no es una frase.** Se vio
+            // con gemma4 de verdad: escribia «eclipse_no_sabe_hacer_eso» en el
+            // hueco de la explicacion, y eso es lo que leia la persona. El
+            // esquema no puede impedirlo (una clave de texto libre no tiene
+            // enum), asi que se cambia por la frase que esa etiqueta significa.
+            no_puedo: en_palabras(q.trim(), &porque),
             // Un motivo que no conozcamos no se inventa: se deja como vino y
             // se ensena lo que el modelo dijo.
-            porque: v
-                .get("porque")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string(),
+            porque,
         });
     }
     let Some(lista) = v.get("acciones").and_then(|x| x.as_array()) else {

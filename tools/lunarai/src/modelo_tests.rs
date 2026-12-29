@@ -43,7 +43,8 @@ fn varias_acciones_en_una_frase() {
 /// es una respuesta.
 #[test]
 fn el_no_puedo_se_lee_antes_que_las_acciones() {
-    let r = lee(r#"{"no_puedo":"no se hacer cafe","porque":"eclipse_no_sabe_hacer_eso"}"#).unwrap();
+    let r = lee(r#"{"lo_que_no_puedo":"no se hacer cafe","porque":"eclipse_no_sabe_hacer_eso"}"#)
+        .unwrap();
     assert_eq!(
         r,
         Respuesta::NoPuedo {
@@ -59,14 +60,60 @@ fn el_no_puedo_se_lee_antes_que_las_acciones() {
 /// el modelo dijo, no callarselo.
 #[test]
 fn un_motivo_desconocido_se_deja_como_vino() {
-    let r = lee(r#"{"no_puedo":"ni idea","porque":"otra_cosa_nueva"}"#).unwrap();
+    let r = lee(r#"{"lo_que_no_puedo":"ni idea","porque":"otra_cosa_nueva"}"#).unwrap();
     let Respuesta::NoPuedo { porque, .. } = r else {
         panic!("{r:?}");
     };
     assert_eq!(porque, "otra_cosa_nueva");
     // Y sin motivo tampoco se rompe.
-    let r = lee(r#"{"no_puedo":"ni idea"}"#).unwrap();
+    let r = lee(r#"{"lo_que_no_puedo":"ni idea"}"#).unwrap();
     assert!(matches!(r, Respuesta::NoPuedo { .. }));
+}
+
+/// **Una ETIQUETA donde iba la explicacion se cambia por lo que significa.**
+///
+/// Lo hizo gemma4 de verdad con «hazme un cafe»: escribio
+/// «eclipse_no_sabe_hacer_eso» en el hueco de la frase, y eso es lo que leia la
+/// persona. Una clave de texto libre no se puede cerrar con un `enum`, asi que
+/// esto es lo que queda, y por eso esta probado.
+#[test]
+fn una_etiqueta_donde_iba_la_frase_se_cambia_por_lo_que_significa() {
+    let r = lee(
+        r#"{"lo_que_no_puedo":"eclipse_no_sabe_hacer_eso","porque":"eclipse_no_sabe_hacer_eso"}"#,
+    )
+    .unwrap();
+    let Respuesta::NoPuedo { no_puedo, porque } = r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(no_puedo, "Eclipse todavia no sabe hacer eso.");
+    // Y el motivo se conserva tal cual: es lo que hay que leer para saber que
+    // falta en el catalogo.
+    assert_eq!(porque, "eclipse_no_sabe_hacer_eso");
+    // Lo mismo cuando no explica nada.
+    let r = lee(r#"{"lo_que_no_puedo":"","porque":"ese_programa_no_esta_instalado"}"#).unwrap();
+    let Respuesta::NoPuedo { no_puedo, .. } = r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(no_puedo, "Ese programa no esta instalado.");
+    // Cada motivo dice algo distinto, o la frase no diria cual es.
+    let mut dichos: Vec<&str> = crate::esquema::MOTIVOS
+        .iter()
+        .map(|m| dicho_del_motivo(m))
+        .collect();
+    dichos.sort_unstable();
+    dichos.dedup();
+    assert_eq!(dichos.len(), crate::esquema::MOTIVOS.len());
+}
+
+/// Y la gramatica de antes se sigue leyendo: el servidor es quien manda el
+/// esquema, y uno viejo contesta con la clave vieja hasta que se le releva.
+#[test]
+fn la_clave_de_antes_se_sigue_leyendo() {
+    let r = lee(r#"{"no_puedo":"no puedo con el brillo","porque":"me_falta_un_dato"}"#).unwrap();
+    let Respuesta::NoPuedo { no_puedo, .. } = r else {
+        panic!("{r:?}");
+    };
+    assert_eq!(no_puedo, "no puedo con el brillo");
 }
 
 /// **Un valor de fuera de la lista no pasa, aunque llegue.**

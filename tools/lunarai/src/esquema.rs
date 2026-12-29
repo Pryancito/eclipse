@@ -38,7 +38,7 @@ use crate::catalogo::{IDIOMAS, MAX_ACCIONES, TEMAS};
 ///
 /// Cerrada y no prosa por lo mismo que en Helios: la cura de cada uno es
 /// distinta, y una frase libre hay que leerla para saber cual es.
-pub const MOTIVOS: [&str; 3] = [
+pub const MOTIVOS: [&str; 4] = [
     // No ha entendido la frase. Se arregla diciendoselo de otra manera.
     "no_entiendo_lo_que_pides",
     // Lo ha entendido y Eclipse no sabe hacerlo todavia. Es lo que hay que
@@ -46,6 +46,13 @@ pub const MOTIVOS: [&str; 3] = [
     "eclipse_no_sabe_hacer_eso",
     // Lo haria, pero le falta un dato (que tema, que idioma, que programa).
     "me_falta_un_dato",
+    // **Le pidieron un programa que no esta instalado.** Tiene motivo propio
+    // porque se vio pasar con gemma4 de verdad: con «abre firefox» en una
+    // maquina sin Firefox, la gramatica solo le deja nombrar programas que
+    // HAY, asi que abrio otro. No es que no entienda la peticion ni que
+    // Eclipse no sepa abrir programas: es que ESE no esta, y la cura es
+    // instalarlo.
+    "ese_programa_no_esta_instalado",
 ];
 
 /// El esquema entero: **o una lista de acciones, o un «no puedo»**.
@@ -99,12 +106,22 @@ fn de_no_puedo() -> Value {
         "type": "object",
         "properties": {
             // Primero QUE no puede, con sus palabras, y despues CUAL de los
-            // tres motivos: clasificar despues de explicar sale mejor que al
-            // reves, que es lo que se midio en Helios.
-            "no_puedo": { "type": "string" },
+            // motivos: clasificar despues de explicar sale mejor que al reves,
+            // que es lo que se midio en Helios.
+            //
+            // **Y la clave se llama asi, y no `no_puedo`, por algo que se vio
+            // con gemma4 de verdad**: llamandola `no_puedo`, con la lista de
+            // motivos nombrada al lado en la instruccion, lo que escribia
+            // dentro era UNA DE LAS ETIQUETAS («eclipse_no_sabe_hacer_eso»), y
+            // eso es lo que acababa leyendo la persona. Es la leccion de Helios
+            // («el nombre de una accion pesa mas que su explicacion») en una
+            // clave de texto: un nombre que suena a la etiqueta se llena con la
+            // etiqueta. Esta pide una frase, y `porque` es la unica que admite
+            // una etiqueta porque es la unica cerrada.
+            "lo_que_no_puedo": { "type": "string" },
             "porque": { "type": "string", "enum": MOTIVOS },
         },
-        "required": ["no_puedo", "porque"]
+        "required": ["lo_que_no_puedo", "porque"]
     })
 }
 
