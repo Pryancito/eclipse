@@ -67,3 +67,26 @@ directorio de ejecucion, asi que el nombre del socket hay que descubrirlo.
 Las crates van clavadas a `~0.6` a proposito: upstream avisa de que la
 **0.7.0 puede cambiar la API publica**. Subirla es una tanda suya, no un
 cambio de paso.
+
+## El tema es una tabla, y los alias no son opcionales
+
+`src/tema.rs` reparte una `Paleta` (diez papeles y un radio) entre los recursos
+de WinUI, y `src/tecno.rs` es solo la tabla de colores. Pero **cambiar los
+recursos comunes no basta**: las plantillas de WinUI no nombran
+`ControlFillColorDefaultBrush`, nombran `ButtonBackground`, y esa clave la
+define el propio tema con un `StaticResource` que se resuelve al cargarlo y
+dentro de el. Sin tocar esas claves los controles salen con el gris de
+Microsoft encima de nuestro fondo, que es justo lo que pasaba.
+
+Por eso esta `src/tema_alias.rs`: 1059 pares de «clave de control -> clave de
+la paleta», **sacados del propio tema** con `alias-winui.py`. No se edita a
+mano. Al subir FerroUI de version hay que volver a generarlo, y el test
+`cada_alias_apunta_a_un_color_de_la_paleta` avisa si algun destino desaparece.
+
+## El techo: una ventana de FerroUI sobre el panel
+
+`src/superficie.rs` es la superficie de dibujo (el `wl_shm` visto como
+framebuffer de FerroUI) y `src/techo.rs` el contrato `ITopLevelImpl`. El
+reparto es el que pide Wayland: **el que pinta puede ser otro hilo**, pero el
+`wl_surface` y el pool solo los toca el hilo de la interfaz, asi que la
+superficie se queda el fotograma y `Techo::presentar` es quien lo entrega.

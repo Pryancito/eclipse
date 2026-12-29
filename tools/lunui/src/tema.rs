@@ -13,10 +13,12 @@
 //! su propio reparto, el que se escribiera despues se dejaria recursos sin
 //! poner y apareceria un azul de Microsoft en medio de la pantalla.
 
+use crate::tema_alias::ALIAS;
 use ferroui_base::controls::ResourceDictionary;
 use ferroui_base::media::{Color, SolidColorBrush};
 use ferroui_base::styling::ThemeVariant;
 use ferroui_base::{CornerRadius, Ref};
+use std::collections::HashMap;
 
 /// Los papeles de un tema de LunUI.
 ///
@@ -197,6 +199,25 @@ const RADIOS: &[&str] = &[
     "TabViewItemHeaderCornerRadius",
 ];
 
+/// Los alias de [`ALIAS`] cuyo destino ya no esta en la paleta.
+///
+/// Vacio es lo correcto. Un alias colgando significa que el tema de WinUI
+/// movio esa clave y que el control que la usa ha vuelto al gris de Microsoft
+/// sin decir nada, que es lo que hay que ver al subir el tema de version.
+pub fn alias_sin_destino() -> Vec<&'static str> {
+    let paleta = colores(&crate::tecno::PALETA);
+    let mut nombres: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (nombre, _) in &paleta {
+        nombres.insert((*nombre).to_string());
+        nombres.insert(format!("{nombre}Brush"));
+    }
+    ALIAS
+        .iter()
+        .filter(|(_, apunta_a)| !nombres.contains(*apunta_a))
+        .map(|(clave, _)| *clave)
+        .collect()
+}
+
 /// El diccionario de recursos de una paleta.
 ///
 /// Se cuelga de los recursos de la **aplicacion**, no de sus estilos: la
@@ -211,13 +232,35 @@ pub fn diccionario(p: &Paleta) -> Ref<ResourceDictionary> {
     let raiz = ResourceDictionary::new();
     let oscuro = ResourceDictionary::new();
 
+    let paleta = colores(p);
+    // Para resolver los alias: de nombre de recurso a color, con las dos formas
+    // de cada entrada.
+    let mut por_nombre: HashMap<String, Color> = HashMap::new();
+    for (nombre, color) in &paleta {
+        por_nombre.insert((*nombre).to_string(), *color);
+        por_nombre.insert(format!("{nombre}Brush"), *color);
+    }
+
     for destino in [&raiz, &oscuro] {
-        for (nombre, color) in &colores(p) {
+        for (nombre, color) in &paleta {
             destino.add_value(*nombre, *color);
             destino.add_value(
                 format!("{nombre}Brush"),
                 SolidColorBrush::with_color(*color),
             );
+        }
+        // Y la clave de CADA CONTROL, que es la que sus plantillas nombran de
+        // verdad; ver `tema_alias.rs`. Sin esto la paleta se queda en el
+        // diccionario y los controles salen grises de Microsoft.
+        for (clave, apunta_a) in ALIAS {
+            let Some(color) = por_nombre.get(*apunta_a) else {
+                continue;
+            };
+            if apunta_a.ends_with("Brush") {
+                destino.add_value(*clave, SolidColorBrush::with_color(*color));
+            } else {
+                destino.add_value(*clave, *color);
+            }
         }
         for radio in RADIOS {
             destino.add_value(*radio, CornerRadius::uniform(p.radio));
