@@ -1675,6 +1675,15 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     if kvm::KvmDev::available() {
         devfs_mknod(&devfs_root, "kvm", Arc::new(kvm::KvmDev::new()));
     }
+    // `/dev/net/tun`: TUN and TAP interfaces (`crate::net::tun`).
+    match devfs_root.add_dir("net") {
+        Ok(net_dir) => {
+            if let Err(e) = net_dir.add("tun", Arc::new(crate::net::tun::TunDev::new())) {
+                warn!("failed to mknod /dev/net/tun: {:?}", e);
+            }
+        }
+        Err(e) => warn!("failed to make /dev/net: {:?}", e),
+    }
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:

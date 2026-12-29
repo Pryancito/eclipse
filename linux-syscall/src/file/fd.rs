@@ -1020,6 +1020,17 @@ impl Syscall<'_> {
             } else {
                 opened
             };
+            // `/dev/net/tun`: every open is a file of its own, attached to
+            // no interface until `TUNSETIFF`.
+            if !flags.is_path()
+                && inode
+                    .downcast_ref::<linux_object::net::tun::TunDev>()
+                    .is_some()
+            {
+                let tun = linux_object::net::tun::TunFile::new(flags);
+                let fd = proc.add_file(tun)?;
+                return Ok(fd.into());
+            }
             let file = File::new(inode, flags, abs_path.clone());
             // A served file being removed while this opened it: the open
             // waited for the removal (`served::holds`), and comes after it.

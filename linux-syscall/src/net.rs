@@ -420,6 +420,14 @@ pub(crate) fn message_io_cap(file_like: &Arc<dyn FileLike>) -> usize {
 
 /// [`message_io_cap`] for a read (`writing` false) or a write.
 pub(crate) fn message_io_cap_for(file_like: &Arc<dyn FileLike>, writing: bool) -> usize {
+    // A TUN or TAP packet is one write and one read, whole: the largest
+    // with its headers is under 128 KiB.
+    if file_like
+        .downcast_ref::<linux_object::net::tun::TunFile>()
+        .is_some()
+    {
+        return super::SYSCALL_IO_MAX.max(1 << 17);
+    }
     let Some(unix) = file_like.downcast_ref::<UnixSocketState>() else {
         return super::SYSCALL_IO_MAX;
     };
@@ -893,6 +901,8 @@ impl Syscall<'_> {
             "sys_connect: sockfd:{}, addr:{:?}, addrlen:{}",
             sockfd, addr, addrlen
         );
+        // An interface a program just brought up is the stack's first.
+        linux_object::net::tun::settle().await;
         // `__sys_connect` in its order: the fd, the address copied in, then
         // whether the fd is a socket at all, then the family's own checks.
         let proc = self.linux_process();
@@ -1946,6 +1956,9 @@ impl Syscall<'_> {
             "sys_bind: sockfd:{:?}, addr:{:?}, addrlen:{}",
             sockfd, addr, addrlen
         );
+        // An address on an interface a program just brought up is one
+        // once the stack has the interface.
+        linux_object::net::tun::settle().await;
         // `__sys_bind`: the socket before the address.
         self.linux_process()
             .get_file_like(sockfd.into())?

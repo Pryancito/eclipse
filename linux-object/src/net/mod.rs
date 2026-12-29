@@ -275,6 +275,9 @@ pub mod user_stack;
 
 /// missing documentation
 pub mod packet;
+/// `/dev/net/tun`: TUN and TAP interfaces.
+pub mod sysctl;
+pub mod tun;
 pub use packet::*;
 
 /// missing documentation
@@ -413,6 +416,34 @@ pub const IFF_MULTICAST: u32 = 0x1000;
 pub const IFF_LOWER_UP: u32 = 0x1_0000;
 /// Kernel-writable bits mask for SIOCSIFFLAGS (ignored — we accept any write).
 pub const IFF_CHANGE_ALL: u32 = 0xFFFF_FFFF;
+
+/// `dev_get_flags` of `iface`: what `SIOCGIFFLAGS` and netlink say. With
+/// `running` false, `dev->flags` alone, as sysfs prints it.
+pub fn iface_flags(iface: &dyn zcore_drivers::scheme::NetScheme, running: bool) -> u32 {
+    if iface.is_loopback() {
+        let lo = IFF_UP | IFF_LOOPBACK;
+        return if running {
+            lo | IFF_RUNNING | IFF_LOWER_UP
+        } else {
+            lo
+        };
+    }
+    let mut flags = if iface.is_virtual() && iface.hw_type() != ARPHRD_ETHER {
+        // A TUN device: `IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST`.
+        IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST
+    } else {
+        IFF_BROADCAST | IFF_MULTICAST
+    };
+    if iface.is_up() {
+        flags |= IFF_UP;
+        // A real card always says it runs (udhcpc waits for it); a made
+        // one does while a program has it.
+        if running && (!iface.is_virtual() || iface.link_carrier_up()) {
+            flags |= IFF_RUNNING | IFF_LOWER_UP;
+        }
+    }
+    flags
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1240,15 +1271,11 @@ fn net_ioctl_held(
             #[allow(unsafe_code)]
             let ifr = unsafe { &mut *(arg1 as *mut IfReq) };
             let ifname = ifreq_name(&ifr.ifr_name)?;
-            let flags = if iface_by_name(ifname)?.is_loopback() {
-                IFF_UP | IFF_LOOPBACK | IFF_RUNNING
-            } else {
-                // Do not hide the NIC behind STATUS.LU. udhcpc uses
-                // SIOCGIFFLAGS and waits forever without IFF_RUNNING if the
-                // PHY report lags the actual link (the v0.5.0 netlink path
-                // always advertised RUNNING for the same reason).
-                IFF_UP | IFF_BROADCAST | IFF_MULTICAST | IFF_RUNNING | IFF_LOWER_UP
-            };
+            // Do not hide the NIC behind STATUS.LU. udhcpc uses
+            // SIOCGIFFLAGS and waits forever without IFF_RUNNING if the
+            // PHY report lags the actual link (the v0.5.0 netlink path
+            // always advertised RUNNING for the same reason).
+            let flags = iface_flags(&*iface_by_name(ifname)?, true);
             ifr.ifr_ifru = IfReqUnion {
                 flags: flags as i16,
             };
@@ -1275,12 +1302,7 @@ fn net_ioctl_held(
             let _ = iface.set_promiscuous(new_flags & IFF_PROMISC != 0);
             let _ = iface.set_allmulti(new_flags & IFF_ALLMULTI != 0);
             // Do not soft-reset the PHY (that used to drop RX on every `ifconfig up`).
-            if new_flags & IFF_UP != 0 {
-                let _ = iface.refresh_link();
-                let _ = iface.poll();
-            } else {
-                let _ = iface.admin_down();
-            }
+            let _ = iface.set_up(new_flags & IFF_UP != 0);
             Ok(0)
         }
 

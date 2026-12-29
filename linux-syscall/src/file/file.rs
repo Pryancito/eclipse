@@ -420,6 +420,14 @@ impl Syscall<'_> {
                 })
             );
         })?;
+        // A TUN or TAP device says what an empty packet is (`EINVAL`).
+        if len == 0
+            && file_like
+                .downcast_ref::<linux_object::net::tun::TunFile>()
+                .is_some()
+        {
+            return file_like.write(&[]);
+        }
         let chunk_size = len.min(crate::net::message_io_cap_for(&file_like, true));
         let waits = self.waits_for_room(&file_like);
         let dsp = blocking_dsp(&file_like);
@@ -2333,6 +2341,14 @@ impl Syscall<'_> {
             if let Some(ret) = self.sys_nvidia_ioctl(&file_like, request, arg1) {
                 return ret;
             }
+        }
+        // `/dev/net/tun`: making an interface is the administrator's, which
+        // only this layer knows (`tun_set_iff`).
+        if let Some(tun) = file_like.downcast_ref::<linux_object::net::tun::TunFile>() {
+            let admin = self
+                .linux_process()
+                .capable(linux_object::process::CAP_NET_ADMIN);
+            return tun.ioctl_as(request as u32, arg1, admin);
         }
         // `/dev/kvm` and its VM and vCPU fds: new fds, and `KVM_RUN`, which
         // has to be able to yield and stop for a signal (see `kvm.rs`).

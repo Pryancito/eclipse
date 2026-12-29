@@ -876,6 +876,13 @@ fn show_stack_card(
             .with_more(more)
             .through(wire),
     );
+    // A card a program made (TUN, TAP) shows itself, and asks this one.
+    if linux_object::net::user_stack::cards::adopt_virtual(
+        [mac[2], mac[3], mac[4], mac[5], mac[6], mac[7]],
+        &card,
+    ) {
+        return Some(card);
+    }
     if !kernel_hal::drivers::hotplug::add(kernel_hal::drivers::prelude::Device::Net(card.clone())) {
         return None;
     }
@@ -1256,12 +1263,6 @@ fn eclipse_gateway_call(proc: &Arc<Process>, num: u32, args: &[usize; 6]) -> isi
             Ok(()) => 0,
             Err(e) => status(e),
         },
-        // Only the cards the boot lends (`user_stack::boot::lends_cards`,
-        // which `net_borrow` counts): a boot that lends none keeps its
-        // cards for the kernel's stack whoever asks.
-        ECLIPSE_NET_BORROW if !linux_object::net::user_stack::boot::lends_some() => {
-            status(ZxError::ACCESS_DENIED)
-        }
         ECLIPSE_NET_BORROW => match net_lend::net_borrow(proc, args) {
             Ok(name) => {
                 // The card the stack shows as its own is the first it
