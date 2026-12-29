@@ -174,6 +174,16 @@ pub fn apuntar_en_la_ventana(
 
     let mut apunte = candidatos.remove(0);
     for intento in 0..12 {
+        // **Lo viejo, fuera antes de mover.** Esperar a que HAYA posicion no
+        // sirve: la de la vuelta anterior sigue en la cola, se lee esa, el
+        // error sale de un sitio en el que el raton ya no esta y el lazo
+        // apunta cada vez mas lejos en vez de converger. Hay que esperar a que
+        // la posicion CAMBIE, y la forma barata de hacerlo es vaciar la cola
+        // justo antes de mover. Lo encontro el hilo de LunarTerm con un lazo
+        // que se iba a -3226.
+        let _ = ventana.bombear(false);
+        let _ = ventana.eventos_del_puntero();
+
         raton.mover_a(
             apunte.0.clamp(1, pantalla.0 - 1),
             apunte.1.clamp(1, pantalla.1 - 1),
