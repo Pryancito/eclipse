@@ -429,6 +429,13 @@ pub fn cr4_change_flushes(old: u64, new: u64) -> bool {
     (old ^ new) & (1 << 7 | 1 << 17 | 1 << 20 | 1 << 21 | 1 << 22 | 1 << 5 | 1 << 4) != 0
 }
 
+/// After an instruction done here: whether the guest gets a single-step
+/// #DB (TF set and not our own step over an NMI handler's IRET), and the
+/// DR6 it then reads (BS set).
+pub fn single_step_trap(rflags: u64, our_step: bool, dr6: u64) -> Option<u64> {
+    (rflags & RFLAGS_TF != 0 && !our_step).then_some(dr6 | 1 << 14)
+}
+
 /// A WRMSR of IA32_DEBUGCTL: only LBR, BTF and the four PB bits (0-5)
 /// exist; anything else is a #GP (KVM's `DEBUGCTL_RESERVED_BITS`).
 pub fn debugctl_ok(value: u64) -> bool {
@@ -550,6 +557,20 @@ mod tests {
         assert!(cr4_write_ok(pae, pae | 0x6c0 | 1 << 7, none, true, 0));
         assert!(cr4_change_flushes(pae, pae | 1 << 7));
         assert!(!cr4_change_flushes(pae, pae | 1 << 9));
+    }
+
+    #[test]
+    fn an_emulated_instruction_traps_a_single_stepping_guest() {
+        assert_eq!(
+            single_step_trap(0x146, false, 0xffff_0ff0),
+            Some(0xffff_4ff0)
+        );
+        assert_eq!(single_step_trap(0x46, false, 0xffff_0ff0), None);
+        assert_eq!(
+            single_step_trap(0x146, true, 0xffff_0ff0),
+            None,
+            "our IRET step"
+        );
     }
 
     #[test]

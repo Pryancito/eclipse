@@ -1684,7 +1684,10 @@ impl VcpuFd {
                     }
                 }
                 Exit::Hlt => {
-                    self.apic.lock().mp_state = lapic::mp::HALTED;
+                    // A single-step #DB from the HLT goes in first.
+                    if !st.hw.exception_pending() {
+                        self.apic.lock().mp_state = lapic::mp::HALTED;
+                    }
                     return Ok(Step::Again);
                 }
                 Exit::Io {

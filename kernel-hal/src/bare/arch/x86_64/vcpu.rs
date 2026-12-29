@@ -1036,11 +1036,31 @@ impl Vcpu {
         }
     }
 
-    /// Move RIP past an instruction of `len` bytes the kernel emulated.
+    /// Move RIP past an instruction of `len` bytes the kernel emulated. A
+    /// guest single-stepping (TF) gets the #DB the instruction would have
+    /// raised, DR6.BS set (`kvm_vcpu_do_singlestep`).
     fn skip(&mut self, len: u64) {
         match &mut self.hw {
             Hw::Svm(s) => s.skip(len),
-            Hw::Vmx(v) => v.skip(),
+            Hw::Vmx(v) => {
+                v.skip();
+                let rflags = self.get_regs().rflags;
+                if let Some(dr6) =
+                    crate::common::hwvirt::single_step_trap(rflags, false, self.dr.dr6)
+                {
+                    self.dr.dr6 = dr6;
+                    self.inject(1, None);
+                }
+            }
+        }
+    }
+
+    /// An exception waits to go in on the next entry (a HLT that raised one
+    /// does not halt).
+    pub fn exception_pending(&self) -> bool {
+        match &self.hw {
+            Hw::Svm(s) => s.event_pending(),
+            Hw::Vmx(v) => v.event_pending(),
         }
     }
 
@@ -1430,6 +1450,7 @@ mod svm {
     const INT_STATE: usize = 0x068;
     const EXITINTINFO: usize = 0x088;
     const EXIT_VINTR: u64 = 0x64;
+    const MISC1_RDPMC: u32 = 1 << 15;
     const MISC1_CPUID: u32 = 1 << 18;
     const MISC1_IRET: u32 = 1 << 20;
     const MISC1_HLT: u32 = 1 << 24;
@@ -1445,6 +1466,7 @@ mod svm {
     const EXIT_INIT: u64 = 0x63;
     const EXIT_WRITE_CR4: u64 = 0x14;
     const EXIT_EXCP_DB: u64 = 0x41;
+    const EXIT_RDPMC: u64 = 0x6f;
     const EXIT_CPUID: u64 = 0x72;
     const EXIT_IRET: u64 = 0x74;
     const EXIT_HLT: u64 = 0x78;
@@ -1583,6 +1605,7 @@ mod svm {
                     | MISC1_SMI
                     | MISC1_INIT
                     | MISC1_CPUID
+                    | MISC1_RDPMC
                     | MISC1_HLT
                     | MISC1_IOIO
                     | MISC1_MSR
@@ -1756,8 +1779,25 @@ mod svm {
         pub(super) fn skip(&mut self, len: u64) {
             let nrip = self.r64(NRIP);
             let rip = if nrip != 0 { nrip } else { self.r64(RIP) + len };
+            self.skip_to(rip);
+        }
+
+        /// RIP to `rip`, past an instruction done here.
+        fn skip_to(&mut self, rip: u64) {
             self.w64(RIP, rip);
             self.set_shadow(0);
+            // A guest single-stepping (TF) gets the #DB the instruction
+            // would have raised, DR6.BS set (`kvm_vcpu_do_singlestep`);
+            // not our own step over an NMI handler's IRET.
+            let trap = crate::common::hwvirt::single_step_trap(
+                self.r64(RFLAGS),
+                self.nmi.wants_db(),
+                self.r64(DR6),
+            );
+            if let Some(dr6) = trap {
+                self.w64(DR6, dr6);
+                self.inject_exception(1, None);
+            }
         }
 
         pub(super) fn event_pending(&self) -> bool {
@@ -1872,6 +1912,12 @@ mod svm {
             match code {
                 EXIT_VINTR => Raw::Window,
                 EXIT_WRITE_CR4 => Raw::Done(Exit::Cr4Write),
+                // No virtual PMU: no counter RDPMC may read (KVM's
+                // `kvm_emulate_rdpmc` without one is a #GP).
+                EXIT_RDPMC => {
+                    self.inject_exception(13, Some(0));
+                    Raw::Again
+                }
                 EXIT_IRET => {
                     let f = self.nmi.iret_exit(self.r64(RFLAGS));
                     self.w64(RFLAGS, f);
@@ -1935,8 +1981,7 @@ mod svm {
                         });
                     }
                     let value = (self.r64(RAX) & 0xffff_ffff) as u32;
-                    self.w64(RIP, info2);
-                    self.set_shadow(0);
+                    self.skip_to(info2);
                     Raw::Done(Exit::Io {
                         port,
                         size,
