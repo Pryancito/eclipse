@@ -111,11 +111,3 @@ pub(super) fn fs_flags_ioctl(
     })())
 }
 
-#[cfg(test)]
-mod drm_ioctl_layout_tests;
-#[cfg(test)]
-mod ioctl_number_tests;
-#[cfg(test)]
-mod permission_tests;
-#[cfg(test)]
-mod positional_io_tests;

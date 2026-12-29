@@ -43,9 +43,12 @@ knob!(gen_msgsize_default, store_msgsize_default, MSGSIZE_DEFAULT);
 knob!(gen_msgsize_max, store_msgsize_max, MSGSIZE_MAX);
 knob!(gen_queues_max, store_queues_max, QUEUES_MAX);
 
+/// How one knob is read and written: the pair that `ProcSysWritableINode` takes.
+type Knob = (fn() -> String, fn(&str) -> Result<()>);
+
 /// The file at `FILES[i]`.
 fn file(i: usize) -> Arc<dyn INode> {
-    let (generate, store): (fn() -> String, fn(&str) -> Result<()>) = match i {
+    let (generate, store): Knob = match i {
         0 => (gen_msg_default, store_msg_default),
         1 => (gen_msg_max, store_msg_max),
         2 => (gen_msgsize_default, store_msgsize_default),

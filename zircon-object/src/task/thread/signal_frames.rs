@@ -214,7 +214,12 @@ mod tests {
             frames.push(at(0x40_0000 + i), 0, 0, sp(i));
         }
         for i in (0..62).rev() {
-            assert_eq!(pc_of(frames.take(sp(i))), Some(0x40_0000 + i), "level {}", i);
+            assert_eq!(
+                pc_of(frames.take(sp(i))),
+                Some(0x40_0000 + i),
+                "level {}",
+                i
+            );
         }
         assert_eq!(frames.len(), 0);
     }

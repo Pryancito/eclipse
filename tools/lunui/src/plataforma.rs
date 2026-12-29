@@ -42,7 +42,7 @@ use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use std::cell::Cell;
-use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::time::{Duration, Instant};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
@@ -1263,8 +1263,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, DatosDeTeclado> for Estado {
                     return;
                 }
                 let mut mapa = vec![0u8; size as usize];
-                let mut fichero = std::fs::File::from(fd);
-                if fichero.read_exact(&mut mapa).is_err() {
+                let fichero = std::fs::File::from(fd);
+                // **Con `pread`, nunca con `read`**: el descriptor que manda el
+                // compositor comparte el cursor con el suyo y con el de todos
+                // los demas clientes (pasarlo por el socket lo duplica, y una
+                // copia de un descriptor comparte la posicion). O sea que el
+                // primer cliente que lea de verdad lo deja al final, y al
+                // siguiente `read_exact` le contesta «failed to fill whole
+                // buffer»: se queda sin mapa, y sin mapa **las teclas se tiran
+                // en silencio**. Eso es lo que hacia que el primer programa que
+                // se abriera escribiese y los de despues no. `read_exact_at` no
+                // mira ni mueve el cursor.
+                if fichero.read_exact_at(&mut mapa, 0).is_err() {
                     return;
                 }
                 // El mapa viene terminado en cero, y kbvm no quiere el cero.

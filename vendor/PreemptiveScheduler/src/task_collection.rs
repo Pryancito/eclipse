@@ -4456,7 +4456,9 @@ mod move_tests {
         assert_eq!(queues[1].task_num(), 0);
         assert_eq!(queues[0].task_num(), 1, "the task left its queue");
         // Let go, the same move goes through.
-        assert!(queues[0].move_task(key, &task, &waker, &queues[1]).is_some());
+        assert!(queues[0]
+            .move_task(key, &task, &waker, &queues[1])
+            .is_some());
         assert_eq!(queues[1].task_num(), 1);
     }
 

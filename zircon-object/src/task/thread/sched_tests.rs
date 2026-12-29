@@ -1058,7 +1058,14 @@ fn a_fifo_busy_loop_gives_up_the_cpu_after_its_rt_runtime() {
     let now = kernel_hal::timer::timer_now().as_nanos() as u64;
     assert!(end > now && end <= now + RT_RUNTIME_NS, "{} {}", end, now);
     // A window that ran out at the last tick: the CPU goes to the others.
-    t.sched.slice_end_ns.store(now.saturating_sub(1), Ordering::Relaxed);
-    t.sched.last_tick_ns.store(now.saturating_sub(1), Ordering::Relaxed);
-    assert!(t.tick_should_preempt(), "a FIFO loop keeps the CPU for ever");
+    t.sched
+        .slice_end_ns
+        .store(now.saturating_sub(1), Ordering::Relaxed);
+    t.sched
+        .last_tick_ns
+        .store(now.saturating_sub(1), Ordering::Relaxed);
+    assert!(
+        t.tick_should_preempt(),
+        "a FIFO loop keeps the CPU for ever"
+    );
 }

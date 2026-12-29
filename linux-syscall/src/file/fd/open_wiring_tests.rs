@@ -1167,7 +1167,11 @@ fn an_unnamed_file_is_named_once_by_linkat_and_an_exclusive_one_never() {
             assert_eq!(named.metadata().unwrap().nlinks, 1);
 
             let excl = open(sys, &dir_c, O_TMPFILE | O_DIRECTORY | O_RDWR | O_EXCL).unwrap();
-            assert_eq!(link(excl, "never"), Err(LxError::ENOENT), "O_EXCL keeps it unnamed");
+            assert_eq!(
+                link(excl, "never"),
+                Err(LxError::ENOENT),
+                "O_EXCL keeps it unnamed"
+            );
 
             let gone_path = alloc::format!("{dir}/gone");
             let gone = open(sys, &c(&gone_path), O_CREAT | O_RDWR).unwrap();

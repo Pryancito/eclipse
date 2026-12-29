@@ -80,6 +80,20 @@ el raton: el mapa llega al crear el objeto y el foco cuando el compositor
 decide, y **lo que se pulse antes del foco se pierde** sin error y sin rastro.
 `Panel::tiene_foco_de_teclas` lo dice.
 
+**EL MAPA SE LEE CON `pread`, NUNCA CON `read`**, y no es un detalle: el
+descriptor que manda el compositor en `wl_keyboard.keymap` **comparte la
+posicion de lectura** con el suyo y con el de todos los demas clientes (pasar un
+descriptor por el socket lo duplica, y una copia comparte el cursor). El primero
+que leyera con `read` lo dejaba al final, y a partir de ahi todo el que pidiera
+el mapa se encontraba el fichero agotado: sin mapa no se sabe que tecla es cual
+y **las teclas se tiran en silencio**. Visto desde fuera, el primer programa del
+escritorio escribia y los de despues no, cada uno con su indicador delante y sin
+un solo error que mirar. Medido con tres clientes seguidos en el mismo sway: el
+primero leia los 65 745 bytes del mapa y los otros dos contestaban «failed to
+fill whole buffer». Lo sujeta `tests/mapa_para_el_segundo_cliente.rs`, que abre
+**dos** ventanas y teclea en la segunda: con una sola no se ve nada, porque el
+fallo es el de no ser el primero.
+
 **Las teclas muertas** pasan por la tabla de composicion de kbvm (la
 caracteristica `compose`): la del idioma del entorno, que respeta
 `~/.XCompose`, luego la de `en_US.UTF-8`, y si el sistema no tiene

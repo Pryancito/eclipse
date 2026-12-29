@@ -6,11 +6,11 @@
 //! from inside ([`Removal`], [`moved`]). While no watch exists anywhere
 //! none of this looks anything up.
 
-use crate::{Sys, Syscall, SysResult};
+use crate::{Sys, SysResult, Syscall};
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::convert::TryFrom;
-use linux_object::fs::inotify::registry::{self, What, WatchKey};
+use linux_object::fs::inotify::registry::{self, WatchKey, What};
 use linux_object::fs::inotify::*;
 use linux_object::fs::{File, FileDesc, FileWatch};
 use rcore_fs::vfs::{FileType, INode, Metadata};
@@ -69,7 +69,13 @@ impl Removal {
     fn inode_side(&self) {
         let Some(key) = self.key else { return };
         if !self.is_dir {
-            registry::notify(key, What { mask: IN_ATTRIB, ..Default::default() });
+            registry::notify(
+                key,
+                What {
+                    mask: IN_ATTRIB,
+                    ..Default::default()
+                },
+            );
         }
         if self.last_link {
             registry::last_name_gone(key);
@@ -82,7 +88,14 @@ impl Removal {
         self.inode_side();
         if let Some(parent) = self.parent {
             let mask = IN_DELETE | if self.is_dir { IN_ISDIR } else { 0 };
-            registry::notify(parent, What { mask, name: Some(name), ..Default::default() });
+            registry::notify(
+                parent,
+                What {
+                    mask,
+                    name: Some(name),
+                    ..Default::default()
+                },
+            );
         }
     }
 }
@@ -100,22 +113,44 @@ pub(crate) fn moved(
     if !registry::active() {
         return;
     }
-    let Ok(inode) = new_dir.find(new_name) else { return };
-    let isdir = if registry::is_dir(&*inode) { IN_ISDIR } else { 0 };
+    let Ok(inode) = new_dir.find(new_name) else {
+        return;
+    };
+    let isdir = if registry::is_dir(&*inode) {
+        IN_ISDIR
+    } else {
+        0
+    };
     let cookie = registry::new_cookie();
     if let Some(key) = registry::key_of(&**old_dir) {
-        let what = What { mask: IN_MOVED_FROM | isdir, name: Some(old_name), cookie, unlinked: false };
+        let what = What {
+            mask: IN_MOVED_FROM | isdir,
+            name: Some(old_name),
+            cookie,
+            unlinked: false,
+        };
         registry::notify(key, what);
     }
     if let Some(key) = registry::key_of(&**new_dir) {
-        let what = What { mask: IN_MOVED_TO | isdir, name: Some(new_name), cookie, unlinked: false };
+        let what = What {
+            mask: IN_MOVED_TO | isdir,
+            name: Some(new_name),
+            cookie,
+            unlinked: false,
+        };
         registry::notify(key, what);
     }
     if let Some(r) = replaced {
         r.inode_side();
     }
     if let Some(key) = registry::key_of(&*inode) {
-        registry::notify(key, What { mask: IN_MOVE_SELF, ..Default::default() });
+        registry::notify(
+            key,
+            What {
+                mask: IN_MOVE_SELF,
+                ..Default::default()
+            },
+        );
     }
 }
 
@@ -147,7 +182,11 @@ impl Syscall<'_> {
     /// The open file `fd` names, if it is one.
     fn watched_file(&self, fd: usize) -> Option<Arc<File>> {
         let fd = FileDesc::from(i32::try_from(fd as isize).ok()?);
-        self.linux_process().get_file_like(fd).ok()?.downcast_arc::<File>().ok()
+        self.linux_process()
+            .get_file_like(fd)
+            .ok()?
+            .downcast_arc::<File>()
+            .ok()
     }
 
     fn fd_event(&self, fd: usize, mask: u32) {
@@ -158,7 +197,12 @@ impl Syscall<'_> {
 
     /// The path at `(dirfd, path)`: its directory's key, its name, and the
     /// inode (followed through a last link when `follow`).
-    fn named(&self, dirfd: usize, path: usize, follow: bool) -> Option<(Option<WatchKey>, String, Arc<dyn INode>)> {
+    fn named(
+        &self,
+        dirfd: usize,
+        path: usize,
+        follow: bool,
+    ) -> Option<(Option<WatchKey>, String, Arc<dyn INode>)> {
         let dirfd = FileDesc::from(dirfd as i32);
         let path = crate::UserInPtr::<u8>::from(path).as_c_path().ok()?;
         let proc = self.linux_process();
@@ -184,14 +228,33 @@ impl Syscall<'_> {
     /// `IN_CREATE` for the name just made at `(dirfd, path)`.
     fn created(&self, dirfd: usize, path: usize) {
         if let Some((Some(parent), name, inode)) = self.named(dirfd, path, false) {
-            let mask = IN_CREATE | if registry::is_dir(&*inode) { IN_ISDIR } else { 0 };
-            registry::notify(parent, What { mask, name: Some(&name), ..Default::default() });
+            let mask = IN_CREATE
+                | if registry::is_dir(&*inode) {
+                    IN_ISDIR
+                } else {
+                    0
+                };
+            registry::notify(
+                parent,
+                What {
+                    mask,
+                    name: Some(&name),
+                    ..Default::default()
+                },
+            );
         }
     }
 
     /// `link` succeeded: the inode's link count changed, and the directory
     /// has a new name (gVisor `LinkGeneratesAttribAndCreateEvents`).
-    fn linked(&self, olddirfd: usize, oldpath: usize, newdirfd: usize, newpath: usize, follow: bool) {
+    fn linked(
+        &self,
+        olddirfd: usize,
+        oldpath: usize,
+        newdirfd: usize,
+        newpath: usize,
+        follow: bool,
+    ) {
         if let Some((_, _, inode)) = self.named(olddirfd, oldpath, follow) {
             registry::inode_event(&*inode, IN_ATTRIB);
         }
@@ -232,7 +295,11 @@ pub(crate) fn after(sys: &Syscall<'_>, num: u32, args: &[usize; 6], ret: &SysRes
         Sys::FCHMODAT => sys.path_event(a0, a1, true, IN_ATTRIB),
         Sys::FCHMODAT2 | Sys::FCHOWNAT => {
             let flags = if call == Sys::FCHOWNAT { a4 } else { a3 };
-            if flags & EMPTY_PATH != 0 && crate::UserInPtr::<u8>::from(a1).as_c_path().map_or(false, |p| p.is_empty()) {
+            if flags & EMPTY_PATH != 0
+                && crate::UserInPtr::<u8>::from(a1)
+                    .as_c_path()
+                    .is_ok_and(|p| p.is_empty())
+            {
                 sys.fd_event(a0, IN_ATTRIB)
             } else {
                 sys.path_event(a0, a1, flags & NOFOLLOW == 0, IN_ATTRIB)
@@ -260,7 +327,9 @@ fn legacy(sys: &Syscall<'_>, call: Sys, args: &[usize; 6]) {
     let cwd = usize::from(FileDesc::CWD);
     match call {
         Sys::GETDENTS => sys.fd_event(a0, IN_ACCESS),
-        Sys::CHMOD | Sys::CHOWN | Sys::UTIME | Sys::UTIMES => sys.path_event(cwd, a0, true, IN_ATTRIB),
+        Sys::CHMOD | Sys::CHOWN | Sys::UTIME | Sys::UTIMES => {
+            sys.path_event(cwd, a0, true, IN_ATTRIB)
+        }
         Sys::LCHOWN => sys.path_event(cwd, a0, false, IN_ATTRIB),
         Sys::FUTIMESAT => sys.path_event(a0, a1, true, IN_ATTRIB),
         Sys::MKDIR | Sys::MKNOD => sys.created(cwd, a0),
