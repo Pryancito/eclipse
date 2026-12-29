@@ -21,7 +21,7 @@ y no pintaria con LunUI, asi que pareceria de otro sistema.
 | El teclado (de la tecla a los bytes de la pty) | `src/teclado.rs`, puesto |
 | Los colores de la salida (celda a celda) | `src/pintura.rs`, puesto y probado dentro de sway |
 | Paneles al lado (imagenes, ficheros, carpetas) | **falta** |
-| El cajetin de la IA dentro de la ventana | **falta**, con el dibujo |
+| El cajetin de la IA dentro de la ventana | `src/cajetin.rs`, puesto y probado dentro de sway |
 | Ponerlo de terminal por defecto | **falta a proposito**: hasta que Moebius lo pruebe en su maquina |
 
 ## Lo que hay que saber antes de tocarlo
@@ -148,7 +148,33 @@ pintan nada**: con fondo son la barra de estado de `vim`.
 trozos. Una fila vacia lleva **un espacio dentro**, o mediria cero de alto y las
 lineas en blanco de en medio desaparecerian.
 
+## El cajetin de la IA
+
+`Ctrl+Shift+E` le pide a gemma4 que explique el ultimo bloque que fallo;
+`Ctrl+Shift+P` le pide una orden para lo que se escriba. Son `Ctrl+Shift` y no
+`Ctrl` a secas porque `Ctrl+E` y `Ctrl+P` ya significan algo dentro del
+terminal (readline), y quitarselos a un programa que corre dentro seria
+romperlo.
+
+**Lo que vuelve se enseña, no se ejecuta.** Aceptar una propuesta con Enter
+**escribe la orden en el indicador**, sin salto de linea, y cierra el cajetin;
+la ejecuta el Enter de Moebius cuando la ha leido. Una orden con cualquier byte
+de control no se escribe de ninguna manera y el cajetin lo dice: la salida de
+una orden la escribe cualquiera y va dentro del prompt.
+
+Y **el modelo va en otro hilo**: una pregunta cuesta quince o veinte segundos y
+el bucle de la ventana da una vuelta cada 8 ms, asi que preguntar desde ahi
+dejaria el terminal congelado. Lo que vuelve son noticias por un canal
+(`Noticia::{Avance, Contesto, Fallo}`) que el bucle recoge sin bloquear, y por
+eso el cajetin puede decir «40 de 120 fichas» en vez de quedarse mudo. Si el
+hilo muere sin contestar, eso es un **fallo** y se dice: si no, el cajetin se
+quedaria «pensando» para siempre.
+
+Mientras se ve, **las teclas son suyas y no de bash**. Sin eso, escribir «borra
+los .tmp» lo escribiria ademas en el indicador y el Enter de aceptar lo
+ejecutaria.
+
 ## Lo que falta para que sea un terminal
 
-La ventana y el teclado ya estan (`--ventana`). Quedan el cajetin de la IA
-dentro de la ventana, plegar un bloque con el raton y los paneles de al lado.
+La ventana, el teclado, los colores y el cajetin ya estan (`--ventana`). Quedan
+plegar un bloque con el raton y los paneles de al lado.

@@ -348,7 +348,12 @@ fn ayuda() {
          \x20 lunarterm --pantalla --orden ... ademas, la pantalla tal como quedo\n\
          \x20 lunarterm --plegar --orden ...   la pantalla con lo que fue bien plegado\n\
          \x20 lunarterm --filas N --columnas N el tamaño de la rejilla (24x80)\n\
-         \x20 lunarterm --guion                el arranque de bash con las marcas OSC 133\n"
+         \x20 lunarterm --guion                el arranque de bash con las marcas OSC 133\n\
+         \n\
+         Dentro de la ventana:\n\
+         \x20 Ctrl+Shift+E                     gemma4 explica el ultimo fallo\n\
+         \x20 Ctrl+Shift+P                     gemma4 propone una orden, y la ESCRIBE\n\
+         \x20                                  en el indicador: ejecutarla es cosa tuya\n"
     );
 }
 

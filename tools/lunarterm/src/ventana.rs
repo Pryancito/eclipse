@@ -53,6 +53,7 @@ use std::time::Duration;
 // La pila de FerroUI se nombra **por LunUI**, que la re-exporta: un `lunar*`
 // depende de `lunui` y de nadie mas, para que subir FerroUI de version sea un
 // solo sitio en todo el escritorio.
+use lunacolor::tecno;
 use lunui::base::layout::Orientation;
 use lunui::base::media::immutable::ImmutableSolidColorBrush;
 use lunui::base::media::{FontStyle, FontWeight, IBrush, TextDecorations};
@@ -65,9 +66,10 @@ use lunui::plataforma::Tecla;
 use lunui::sistema::{ConstructorDeLunUI, Opciones, VentanaMontada};
 use lunui::tema::de;
 
+use crate::cajetin::{Cajetin, Hacer};
 use crate::motor::{Ajustes, Motor};
 use crate::pintura::{self, Trozo};
-use crate::teclado;
+use crate::teclado::{self, Atajo};
 use crate::vista::{Fila, Vista};
 
 /// La aplicacion de LunarTerm: la de FerroUI vestida con el tema de Eclipse.
@@ -153,6 +155,16 @@ pub struct Terminal {
     ultimo: Vec<Vec<Trozo>>,
     /// Una brocha por color, para no fabricar una por trozo y fotograma.
     brochas: HashMap<(u8, u8, u8), Rc<dyn IBrush>>,
+    /// El cajetin de la IA, que mientras se ve **se queda las teclas**.
+    cajetin: Cajetin,
+    /// Como se habla con ollama. Sale de `HELIOS_OLLAMA`/`HELIOS_MODELO` como
+    /// en Helios y en LunarAI: mismo servidor y mismo gemma4, cargado una vez.
+    ollama: helios::ollama::Config,
+    /// En que directorio corre el terminal, que es lo que le falta al modelo
+    /// para que «borra los .tmp de este directorio» no sea `me_falta_un_dato`.
+    directorio: Option<String>,
+    /// La caja del cajetin, para no rehacerla cuando no cambia.
+    ultimo_cajetin: Vec<Vec<Trozo>>,
 }
 
 impl Terminal {
@@ -172,6 +184,11 @@ impl Terminal {
     /// Abre la ventana y el interprete dentro de ella.
     pub fn abrir(titulo: &str, ajustes: Ajustes) -> Result<Terminal, Fallo> {
         let tamano = ajustes.tamano;
+        let directorio = ajustes
+            .directorio
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .map(|d| d.to_string_lossy().into_owned());
         let motor = Motor::arrancar(ajustes)?;
 
         // La medida de la ventana sale de la rejilla que se pidio, a ojo de
@@ -207,6 +224,10 @@ impl Terminal {
             puestos: Vec::new(),
             ultimo: Vec::new(),
             brochas: HashMap::new(),
+            cajetin: Cajetin::nuevo(),
+            ollama: helios::ollama::Config::default(),
+            directorio,
+            ultimo_cajetin: Vec::new(),
         })
     }
 
@@ -242,6 +263,10 @@ impl Terminal {
         let teclas = self.montada.ventana().borrow_mut().eventos_de_teclas();
         self.teclear(&teclas)?;
 
+        // Lo que haya mandado el hilo del modelo, sin bloquear: puede llegar un
+        // avance, la respuesta o un fallo.
+        self.cajetin.atender();
+
         // Y lo que la pty haya escrito, a la rejilla. `bombear` no bloquea: si
         // no hay nada, vuelve con cero.
         self.motor.bombear()?;
@@ -274,14 +299,75 @@ impl Terminal {
             else {
                 continue;
             };
-            let bytes = teclado::bytes_de_tecla(
-                simbolo.map(|s| s.0),
-                texto.as_deref(),
-                *modificadores,
-                modo,
-            );
+            let simbolo = simbolo.map(|s| s.0);
+
+            // 1. Los atajos del terminal, **antes que nada**: lo que es un
+            //    atajo no llega a la pty ni al cajetin.
+            if let Some(atajo) = teclado::atajo(simbolo, *modificadores) {
+                let hacer = match atajo {
+                    Atajo::Explicar => self.cajetin.explicar(),
+                    Atajo::Proponer => self.cajetin.proponer(),
+                };
+                self.hacer(hacer)?;
+                continue;
+            }
+
+            // 2. Mientras el cajetin se ve, las teclas son suyas. Si no,
+            //    escribir la frase la escribiria ademas en el indicador de
+            //    bash, y el Enter de aceptar la ejecutaria.
+            if self.cajetin.se_queda_las_teclas() {
+                let hacer = self.cajetin.tecla(simbolo, texto.as_deref());
+                self.hacer(hacer)?;
+                continue;
+            }
+
+            // 3. Y lo demas, a la pty.
+            let bytes = teclado::bytes_de_tecla(simbolo, texto.as_deref(), *modificadores, modo);
             if let Some(bytes) = bytes {
                 self.motor.escribir(&bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hace lo que el cajetin pide.
+    ///
+    /// Las dos cosas que el cajetin no puede hacer solo: arrancar el hilo del
+    /// modelo (le hace falta el bloque y la configuracion) y **escribir en la
+    /// pty**. Lo segundo es lo unico que hace aceptar una propuesta: dejar la
+    /// orden en el indicador, sin salto de linea.
+    fn hacer(&mut self, hacer: Hacer) -> Result<(), Fallo> {
+        match hacer {
+            Hacer::Nada => {}
+            Hacer::Teclear(bytes) => self.motor.escribir(&bytes)?,
+            Hacer::Preguntar { que, frase } => {
+                let bloque = match que {
+                    // Explicar es explicar **el ultimo que fallo**: es lo que
+                    // uno quiere decir con «que ha pasado».
+                    crate::ia::Pregunta::Explicar => {
+                        let ultimo = self.motor.registro().bloques().iter().rev().find(|b| {
+                            b.fase == crate::bloques::Fase::Terminado
+                                && b.codigo.is_some_and(|c| c != 0)
+                        });
+                        match ultimo {
+                            Some(b) => Some(b.clone()),
+                            None => {
+                                self.cajetin
+                                    .fallo("todavia no ha fallado ninguna orden que explicar");
+                                return Ok(());
+                            }
+                        }
+                    }
+                    crate::ia::Pregunta::Proponer => None,
+                };
+                let canal = crate::cajetin::preguntar_en_otro_hilo(
+                    self.ollama.clone(),
+                    que,
+                    bloque,
+                    frase,
+                    self.directorio.clone(),
+                );
+                self.cajetin.escuchar(canal);
             }
         }
         Ok(())
@@ -290,11 +376,30 @@ impl Terminal {
     /// Pone en la pantalla lo que diga la vista, si ha cambiado.
     fn refrescar(&mut self) {
         let nuevo = self.en_color();
-        if nuevo == self.ultimo {
+        let caja = self.cajetin.trozos();
+        if nuevo == self.ultimo && caja == self.ultimo_cajetin {
             return;
         }
-        self.rehacer(&nuevo);
+        self.rehacer(&nuevo, &caja);
         self.ultimo = nuevo;
+        self.ultimo_cajetin = caja;
+    }
+
+    /// Cambia con quien se habla: el servidor, el modelo y si razona.
+    ///
+    /// Por defecto sale de `HELIOS_OLLAMA`/`HELIOS_MODELO`, como Helios y
+    /// LunarAI. Esta puerta es para quien tenga que decirlo a mano: un test con
+    /// un ollama de mentira (que contesta **una sola conexion**, asi que la
+    /// pregunta a `/api/show` se llevaria la buena) y, el dia que lo haya, un
+    /// fichero de ajustes.
+    pub fn ajustar_ollama(&mut self, cfg: helios::ollama::Config) {
+        self.ollama = cfg;
+    }
+
+    /// El cajetin de la IA, para mirarlo desde fuera (un test, sin ir mas
+    /// lejos).
+    pub fn cajetin(&self) -> &Cajetin {
+        &self.cajetin
     }
 
     /// Rehace el arbol de controles con estos trozos.
@@ -303,11 +408,13 @@ impl Terminal {
     /// entera (se desplaza la pantalla) mucho mas a menudo de lo que cambia un
     /// trozo suelto, asi que casar lo viejo con lo nuevo costaria mas de lo que
     /// ahorra. Lo que si se reusa es la brocha de cada color.
-    fn rehacer(&mut self, filas: &[Vec<Trozo>]) {
+    fn rehacer(&mut self, filas: &[Vec<Trozo>], caja: &[Vec<Trozo>]) {
         self.pantalla.children().clear();
         self.puestos.clear();
 
-        for trozos in filas {
+        let del_cajetin = filas.len();
+        for (numero, trozos) in filas.iter().chain(caja.iter()).enumerate() {
+            let es_del_cajetin = numero >= del_cajetin;
             let fila = StackPanel::new();
             fila.set_orientation(Orientation::Horizontal);
             fila.set_spacing(0.0);
@@ -353,9 +460,28 @@ impl Terminal {
                 textos.push(texto);
             }
 
-            self.pantalla.children().add(fila.upcast::<Control>());
+            // El cajetin va sobre la **placa** del tema, para que se vea que
+            // es otra cosa que la salida del terminal, no una linea mas.
+            if es_del_cajetin {
+                let caja = Border::new();
+                caja.set_background(Some(self.brocha(tecno::PLACA)));
+                caja.set_child(fila.upcast::<Control>());
+                self.pantalla.children().add(caja.upcast::<Control>());
+            } else {
+                self.pantalla.children().add(fila.upcast::<Control>());
+            }
             self.puestos.push(textos);
         }
+    }
+
+    /// Lo que el cajetin enseña, en texto llano: la lupa de los tests.
+    pub fn cajetin_en_pantalla(&self) -> String {
+        self.cajetin
+            .trozos()
+            .iter()
+            .map(|f| pintura::texto_de(f))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// La brocha de un color, fabricada una sola vez.
