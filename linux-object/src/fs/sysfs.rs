@@ -2568,24 +2568,24 @@ impl SysNetIfaceINode {
 /// `SIOCGIFHWADDR` and `SIOCGIFINDEX` say them. `None` for a card the
 /// machine has not.
 fn net_iface_number(name: &str, attr: &str) -> Option<String> {
-    use crate::net::{
-        ARPHRD_ETHER, ARPHRD_LOOPBACK, IFF_BROADCAST, IFF_LOOPBACK, IFF_MULTICAST, IFF_UP,
-    };
+    use crate::net::{ARPHRD_ETHER, ARPHRD_LOOPBACK};
     let cards = get_net_device();
     let (i, card) = cards.iter().enumerate().find(|(_, c)| c.ifname() == name)?;
     let lo = card.is_loopback();
     Some(match attr {
         "mtu" => format!("{}\n", card.get_mtu()),
-        "type" => format!("{}\n", if lo { ARPHRD_LOOPBACK } else { ARPHRD_ETHER }),
-        "ifindex" => format!("{}\n", i + 1),
-        "flags" => {
-            let flags = if lo {
-                IFF_UP | IFF_LOOPBACK
+        "type" => format!(
+            "{}\n",
+            if lo {
+                ARPHRD_LOOPBACK
+            } else if card.hw_type() != ARPHRD_ETHER {
+                card.hw_type()
             } else {
-                IFF_UP | IFF_BROADCAST | IFF_MULTICAST
-            };
-            format!("{:#x}\n", flags)
-        }
+                ARPHRD_ETHER
+            }
+        ),
+        "ifindex" => format!("{}\n", i + 1),
+        "flags" => format!("{:#x}\n", crate::net::iface_flags(&**card, false)),
         _ => return None,
     })
 }

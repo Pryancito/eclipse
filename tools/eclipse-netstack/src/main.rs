@@ -328,6 +328,9 @@ impl Borrowed {
     /// card's thread for a slot only when a frame had to wait for the
     /// card.
     fn give(&self, host: &Host, msgs: &mut [Msg; TURN], when_due: bool) -> bool {
+        if host.gone.load(Ordering::Acquire) {
+            return false;
+        }
         let _giving = locked(&self.giving);
         let (n, short) = {
             let shared = locked(&host.shared);
@@ -344,6 +347,12 @@ impl Borrowed {
         }
         let back = match self.lent.turn(msgs, n, false, false) {
             Ok(back) => back,
+            // A card a program made, taken away: its own thread says so
+            // and lets its place go; the stack goes on.
+            Err(_) if self.lent.made => {
+                host.gone.store(true, Ordering::Release);
+                return false;
+            }
             Err(e) => die(format_args!(
                 "the kernel's card is gone (net_lent_turn: {e})"
             )),
@@ -802,14 +811,26 @@ struct Host {
     /// The thread that keeps time, once it runs: woken to tell the
     /// kernel what a turn carried too soon after the last telling.
     clock: OnceLock<Thread>,
+    /// The card is gone (a TUN or TAP interface taken away): its threads
+    /// end and its place is the next card's.
+    gone: AtomicBool,
 }
 
 /// Every card's host, in the order the stacks were made: the first is
 /// the card the command line names. Set once, before any thread but the
 /// first runs.
-static HOSTS: OnceLock<Vec<Arc<Host>>> = OnceLock::new();
+///
+/// A card that comes later (a TUN or TAP interface a program made, which
+/// the kernel says with `CARDS`) is added at the end, or in the place of
+/// one that is gone: the list is made again each time, and the old one
+/// is left where it was for whoever still reads it (a few hundred bytes a
+/// card, which a machine makes only so many of).
+static HOSTS: std::sync::RwLock<&'static [Arc<Host>]> = std::sync::RwLock::new(&[]);
 fn hosts() -> &'static [Arc<Host>] {
-    HOSTS.get().map_or(&[], |hosts| hosts.as_slice())
+    *HOSTS.read().unwrap_or_else(|e| e.into_inner())
+}
+fn set_hosts(all: Vec<Arc<Host>>) {
+    *HOSTS.write().unwrap_or_else(|e| e.into_inner()) = Vec::leak(all);
 }
 
 impl Host {
@@ -1373,7 +1394,7 @@ const BURST: usize = 16;
 /// and one that finds no more, and then one to tell the driver of all the
 /// frames they made.
 fn serve_sockets(kernel: Arc<Kernel>) {
-    let hosts = hosts();
+    let mut hosts = hosts();
     let shown = 0;
     let mut message = vec![0u8; MESSAGE_MAX];
     let mut msgs = [Msg::default(); TURN];
@@ -1394,8 +1415,16 @@ fn serve_sockets(kernel: Arc<Kernel>) {
             let said = &message[..len];
             // The kernel's watch asking whether this thread still reads:
             // the same back at once, from the thread it asks of.
-            if matches!(parse_header(said), Some((OP_PING, _))) {
-                let _ = kernel.channel.write(said, &[]);
+            let header = parse_header(said);
+            if matches!(header, Some((OP_PING | OP_CARDS, _))) {
+                if matches!(header, Some((OP_PING, _))) {
+                    let _ = kernel.channel.write(said, &[]);
+                } else {
+                    // A card a program made is up: borrowed, and a stack
+                    // of its own from now on.
+                    adopt_cards(&kernel);
+                    hosts = self::hosts();
+                }
                 if done == BURST {
                     break;
                 }
@@ -1462,6 +1491,84 @@ fn serve_sockets(kernel: Arc<Kernel>) {
     }
 }
 
+/// The kernel's word that a card was made (a TUN or TAP interface that
+/// came up) and is there to be borrowed.
+const OP_CARDS: u32 = 42;
+
+/// Borrow the cards the kernel has to lend that this process does not
+/// have yet, each a stack of its own in the place of a card that is gone
+/// or after the last: the TUN and TAP interfaces programs make, which ask
+/// nobody for an address (`ip addr` gives them theirs), and a card of the
+/// kernel's that was lent to nobody.
+fn adopt_cards(kernel: &Arc<Kernel>) {
+    let old = hosts();
+    let mut free: Vec<usize> = old
+        .iter()
+        .filter(|host| host.gone.load(Ordering::Acquire))
+        .map(|host| host.slot)
+        .collect();
+    free.extend(old.len()..cards::MAX);
+    if free.is_empty() {
+        return;
+    }
+    let lent = borrow_all(0, free.len());
+    if lent.is_empty() {
+        println!("{NAME}: the kernel said of a card, and none was there to borrow");
+        return;
+    }
+    let mut all = old.to_vec();
+    let mut new = Vec::new();
+    for ((link, port), slot) in lent.into_iter().zip(free) {
+        let made = matches!(&link.wire, Wire::Kernel(b) if b.lent.made);
+        let how = if made {
+            Addressing::Unset
+        } else {
+            Addressing::Leased
+        };
+        let (host, _) = raise(slot, slot, (true, None, false), &link, port, how);
+        let _ = host.kernel.set(kernel.clone());
+        // The loan lasts as long as the process: the port in the stack
+        // is over its window.
+        let link = Box::leak(Box::new(link));
+        if slot < all.len() {
+            all[slot] = host.clone();
+        } else {
+            all.push(host.clone());
+        }
+        new.push((host, made, &*link));
+    }
+    set_hosts(all);
+    for (host, made, link) in new {
+        publish(&host);
+        host.say_card();
+        println!(
+            "{NAME}: the kernel's card {} ({}) is here{}",
+            host.index,
+            EthernetAddress(host.mac),
+            if made { ", made by a program" } else { "" }
+        );
+        let clock = host.clone();
+        std::thread::spawn(move || keep_time(clock));
+        let Wire::Kernel(card) = link.wire.clone() else {
+            unreachable!("a borrowed card's wire is the loan");
+        };
+        std::thread::spawn(move || {
+            let why = serve_lent(&host, &card);
+            if !made {
+                die(format_args!(
+                    "the kernel's card {} is gone ({why})",
+                    host.index
+                ));
+            }
+            println!("{NAME}: card {} is gone ({why})", host.index);
+            host.gone.store(true, Ordering::Release);
+            if let Some(clock) = host.clock.get() {
+                clock.unpark();
+            }
+        });
+    }
+}
+
 /// The longest the clock's thread sleeps: what was not pending when it
 /// went to sleep is at most this late.
 const TICK_MAX: Duration = Duration::from_secs(1);
@@ -1478,6 +1585,9 @@ fn keep_time(host: Arc<Host>) {
     let mut msgs = [Msg::default(); TURN];
     let mut data = Vec::with_capacity(MESSAGE_MAX);
     loop {
+        if host.gone.load(Ordering::Acquire) {
+            return;
+        }
         let (idle, counts) = {
             let shared = locked(&host.shared);
             (shared.stack.idle_for(now()), shared.stack.device().counts())
@@ -1904,7 +2014,7 @@ fn main() {
         );
         all.push((other, how));
     }
-    let _ = HOSTS.set(all.iter().map(|(host, _)| host.clone()).collect());
+    set_hosts(all.iter().map(|(host, _)| host.clone()).collect());
     // Each card's file before the kernel shows the card: whoever sets the
     // machine's network up (`lunarnet`) leaves alone a card it finds
     // there, and would start a DHCP client of its own on one it does not.
@@ -1929,6 +2039,7 @@ fn main() {
             }
             // The clock's thread finds the first question due at once.
             Addressing::Leased => println!("{NAME}: {card} asks for its address"),
+            Addressing::Unset => println!("{NAME}: {card} waits to be given an address"),
         }
     }
     for (host, _) in &all {
@@ -2086,7 +2197,7 @@ fn raise(
     // No address is what an interface that asks for one starts with.
     let address = match how {
         Addressing::Written(address, _) => address,
-        Addressing::Leased => Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0),
+        Addressing::Leased | Addressing::Unset => Ipv4Cidr::new(Ipv4Address::UNSPECIFIED, 0),
     };
     let iface = InterfaceBuilder::new(port)
         .ethernet_addr(EthernetAddress(mac))
@@ -2103,6 +2214,7 @@ fn raise(
             stack.set_gateway(gateway);
         }
         Addressing::Leased => stack.ask_for_lease(),
+        Addressing::Unset => {}
     }
     stack.speak_six();
     let host = Arc::new(Host {
@@ -2135,6 +2247,7 @@ fn raise(
         driver_starts: AtomicU32::new(apart as u32),
         teller: Mutex::new(Teller::default()),
         clock: OnceLock::new(),
+        gone: AtomicBool::new(false),
     });
     (host, how)
 }
