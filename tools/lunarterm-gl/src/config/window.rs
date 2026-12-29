@@ -13,8 +13,8 @@ use alacritty_config_derive::{ConfigDeserialize, SerdeReplace};
 use crate::config::LOG_TARGET_CONFIG;
 use crate::config::ui_config::{Delta, Percentage};
 
-/// Default Alacritty name, used for window title and class.
-pub const DEFAULT_NAME: &str = "Alacritty";
+/// El nombre con el que se abre la ventana: el titulo y la clase.
+pub const DEFAULT_NAME: &str = crate::eclipse::NOMBRE;
 
 #[derive(ConfigDeserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct WindowConfig {
@@ -215,7 +215,10 @@ impl Class {
 
 impl Default for Class {
     fn default() -> Self {
-        Self::new(DEFAULT_NAME, DEFAULT_NAME)
+        // En Wayland esto es el `app_id`, y por ahi es por donde labwc empareja
+        // la ventana con su `.desktop` y con su icono: tiene que ser el nombre
+        // del fichero, no el rotulo con mayuscula.
+        Self::new(crate::eclipse::ID, crate::eclipse::ID)
     }
 }
 

@@ -44,7 +44,9 @@ fn abre_la_ventana_y_corre_el_programa() {
         .arg("-e")
         .arg("/bin/sh")
         .arg("-c")
-        .arg(format!("echo eclipse > {}", testigo.display()))
+        // El `sleep` es para que la ventana siga ahi cuando se le pregunte al
+        // compositor como se llama: con el `echo` a secas se cierra antes.
+        .arg(format!("echo eclipse > {}; sleep 30", testigo.display()))
         .env("XDG_RUNTIME_DIR", sway.directorio())
         .env("WAYLAND_DISPLAY", sway.pantalla())
         // Sin esto intentaria X11 si lo hubiera, y lo que se mide es Wayland.
@@ -54,36 +56,42 @@ fn abre_la_ventana_y_corre_el_programa() {
         .spawn()
         .expect("el binario arranca");
 
+    // Lo que se espera es la huella del programa de dentro: si el contexto de
+    // GL no hubiera salido, el terminal se habria ido con un error y esto no
+    // llegaria nunca.
     let empezo = Instant::now();
-    let salida = loop {
+    loop {
+        if std::fs::read_to_string(&testigo).unwrap_or_default().trim() == "eclipse" {
+            break;
+        }
         if let Some(estado) = hijo.try_wait().expect("se le puede preguntar al hijo") {
-            break estado;
+            let mut error = String::new();
+            if let Some(mut salida) = hijo.stderr.take() {
+                use std::io::Read;
+                let _ = salida.read_to_string(&mut error);
+            }
+            panic!("el terminal se fue con {estado:?} sin correr nada; lo que dijo:\n{error}");
         }
         assert!(
             empezo.elapsed() < Duration::from_secs(60),
-            "el terminal no acabo: sigue abierto 60 s despues"
+            "no llego a pasar: el programa de dentro escribe su fichero"
         );
         std::thread::sleep(Duration::from_millis(100));
-    };
+    }
 
-    let error = {
-        use std::io::Read;
-        let mut texto = String::new();
-        if let Some(mut salida) = hijo.stderr.take() {
-            let _ = salida.read_to_string(&mut texto);
-        }
-        texto
-    };
-
-    assert!(
-        salida.success(),
-        "el terminal se fue con {salida:?}; lo que dijo:\n{error}"
-    );
-    let escrito = std::fs::read_to_string(&testigo).unwrap_or_default();
+    // Y con la ventana abierta, lo que el compositor dice que es: el `app_id`
+    // es por donde labwc la empareja con su `.desktop` y con su icono, asi que
+    // tiene que ser el del fichero y no el rotulo con mayuscula.
+    let arbol = sway.preguntar("get_tree");
+    let _ = hijo.kill();
+    let _ = hijo.wait();
     let _ = std::fs::remove_file(&testigo);
-    assert_eq!(
-        escrito.trim(),
-        "eclipse",
-        "el programa de dentro no llego a escribir; lo que dijo el terminal:\n{error}"
+    assert!(
+        arbol.contains("\"app_id\": \"lunarterm\""),
+        "el compositor no ve el app_id de Eclipse en el arbol:\n{arbol}"
+    );
+    assert!(
+        arbol.contains("\"name\": \"LunarTerm\""),
+        "el compositor no ve el titulo de Eclipse en el arbol"
     );
 }

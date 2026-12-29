@@ -364,23 +364,25 @@ fn prune_yaml_nulls(value: &mut serde_yaml::Value, warn_pruned: bool) {
 /// Get the location of the first found default config file paths
 /// according to the following order:
 ///
-/// 1. $XDG_CONFIG_HOME/alacritty/alacritty.toml
-/// 2. $XDG_CONFIG_HOME/alacritty.toml
-/// 3. $HOME/.config/alacritty/alacritty.toml
-/// 4. $HOME/.alacritty.toml
-/// 5. /etc/alacritty/alacritty.toml
+/// 1. $XDG_CONFIG_HOME/lunarterm/lunarterm.toml
+/// 2. $XDG_CONFIG_HOME/lunarterm.toml
+/// 3. $HOME/.config/lunarterm/lunarterm.toml
+/// 4. $HOME/.lunarterm.toml
+/// 5. /etc/lunarterm/lunarterm.toml
 #[cfg(not(windows))]
 pub fn installed_config(suffix: &str) -> Option<PathBuf> {
-    let file_name = format!("alacritty.{suffix}");
+    let file_name = format!("{}.{suffix}", crate::eclipse::ID);
 
     // Try using XDG location by default.
-    xdg::BaseDirectories::with_prefix("alacritty")
+    xdg::BaseDirectories::with_prefix(crate::eclipse::ID)
         .find_config_file(&file_name)
         .or_else(|| xdg::BaseDirectories::new().find_config_file(&file_name))
         .or_else(|| {
             if let Ok(home) = env::var("HOME") {
                 // Fallback path: $HOME/.config/alacritty/alacritty.toml.
-                let fallback = PathBuf::from(&home).join(".config/alacritty").join(&file_name);
+                let fallback = PathBuf::from(&home)
+                    .join(format!(".config/{}", crate::eclipse::ID))
+                    .join(&file_name);
                 if fallback.exists() {
                     return Some(fallback);
                 }
@@ -392,7 +394,7 @@ pub fn installed_config(suffix: &str) -> Option<PathBuf> {
                 }
             }
 
-            let fallback = PathBuf::from("/etc/alacritty").join(&file_name);
+            let fallback = PathBuf::from(format!("/etc/{}", crate::eclipse::ID)).join(&file_name);
             fallback.exists().then_some(fallback)
         })
 }

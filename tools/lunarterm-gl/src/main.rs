@@ -32,6 +32,9 @@ mod clipboard;
 mod config;
 mod daemon;
 mod display;
+// Lo unico que este fork le añade a Alacritty por su cuenta: el nombre, la
+// paleta de Eclipse y la fuente del escritorio, todo en un sitio.
+mod eclipse;
 mod event;
 mod input;
 mod logging;

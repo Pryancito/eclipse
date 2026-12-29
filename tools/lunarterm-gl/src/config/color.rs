@@ -177,9 +177,10 @@ pub struct PrimaryColors {
 
 impl Default for PrimaryColors {
     fn default() -> Self {
+        let (fondo, frente) = crate::eclipse::primarios();
         PrimaryColors {
-            background: Rgb::new(0x18, 0x18, 0x18),
-            foreground: Rgb::new(0xd8, 0xd8, 0xd8),
+            background: fondo,
+            foreground: frente,
             bright_foreground: Default::default(),
             dim_foreground: Default::default(),
         }
@@ -200,15 +201,16 @@ pub struct NormalColors {
 
 impl Default for NormalColors {
     fn default() -> Self {
+        let p = crate::eclipse::normales();
         NormalColors {
-            black: Rgb::new(0x18, 0x18, 0x18),
-            red: Rgb::new(0xac, 0x42, 0x42),
-            green: Rgb::new(0x90, 0xa9, 0x59),
-            yellow: Rgb::new(0xf4, 0xbf, 0x75),
-            blue: Rgb::new(0x6a, 0x9f, 0xb5),
-            magenta: Rgb::new(0xaa, 0x75, 0x9f),
-            cyan: Rgb::new(0x75, 0xb5, 0xaa),
-            white: Rgb::new(0xd8, 0xd8, 0xd8),
+            black: p[0],
+            red: p[1],
+            green: p[2],
+            yellow: p[3],
+            blue: p[4],
+            magenta: p[5],
+            cyan: p[6],
+            white: p[7],
         }
     }
 }
@@ -230,15 +232,16 @@ impl Default for BrightColors {
         // Generated with oklab by multiplying brightness by 1.12 and then adjusting numbers
         // to make them look "nicer". Yellow color was generated the same way, however the first
         // srgb representable color was picked.
+        let p = crate::eclipse::claros();
         BrightColors {
-            black: Rgb::new(0x6b, 0x6b, 0x6b),
-            red: Rgb::new(0xc5, 0x55, 0x55),
-            green: Rgb::new(0xaa, 0xc4, 0x74),
-            yellow: Rgb::new(0xfe, 0xca, 0x88),
-            blue: Rgb::new(0x82, 0xb8, 0xc8),
-            magenta: Rgb::new(0xc2, 0x8c, 0xb8),
-            cyan: Rgb::new(0x93, 0xd3, 0xc3),
-            white: Rgb::new(0xf8, 0xf8, 0xf8),
+            black: p[0],
+            red: p[1],
+            green: p[2],
+            yellow: p[3],
+            blue: p[4],
+            magenta: p[5],
+            cyan: p[6],
+            white: p[7],
         }
     }
 }

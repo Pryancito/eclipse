@@ -152,7 +152,7 @@ fn send_reply_fallible(stream: &mut UnixStream, message: SocketReply) -> IoResul
 /// Directory for the IPC socket file.
 #[cfg(not(target_os = "macos"))]
 pub fn socket_dir() -> PathBuf {
-    xdg::BaseDirectories::with_prefix("alacritty")
+    xdg::BaseDirectories::with_prefix(crate::eclipse::ID)
         .get_runtime_directory()
         .map(ToOwned::to_owned)
         .ok()
@@ -222,7 +222,7 @@ fn find_socket(socket_path: Option<PathBuf>) -> IoResult<UnixStream> {
 #[cfg(not(target_os = "macos"))]
 pub fn socket_prefix() -> String {
     let display = env::var("WAYLAND_DISPLAY").or_else(|_| env::var("DISPLAY")).unwrap_or_default();
-    format!("Alacritty-{}", display.replace('/', "-"))
+    format!("{}-{}", crate::eclipse::NOMBRE, display.replace('/', "-"))
 }
 
 /// File prefix matching all available sockets.

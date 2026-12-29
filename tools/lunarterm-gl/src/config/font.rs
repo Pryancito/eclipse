@@ -103,7 +103,7 @@ impl Default for FontDescription {
     fn default() -> FontDescription {
         FontDescription {
             #[cfg(not(any(target_os = "macos", windows)))]
-            family: "monospace".into(),
+            family: crate::eclipse::FUENTE.into(),
             #[cfg(target_os = "macos")]
             family: "Menlo".into(),
             #[cfg(windows)]

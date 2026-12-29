@@ -21,7 +21,6 @@
 // que lo que use solo uno de ellos sobra en los demas.
 #![allow(dead_code)]
 
-
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -122,24 +121,45 @@ impl Sway {
             .spawn()
             .expect("sway arranca");
 
-        let mut sway = Sway {
-            proceso,
-            directorio,
-            pantalla: String::new(),
-        };
+        let mut sway = Sway { proceso, directorio, pantalla: String::new() };
         let empezo = Instant::now();
         loop {
             if let Some(nombre) = socket_abierto(&sway.directorio) {
                 sway.pantalla = nombre;
                 break;
             }
-            assert!(
-                empezo.elapsed() < Duration::from_secs(20),
-                "sway no abrio su socket"
-            );
+            assert!(empezo.elapsed() < Duration::from_secs(20), "sway no abrio su socket");
             std::thread::sleep(Duration::from_millis(50));
         }
         Some(sway)
+    }
+
+    /// Le pregunta algo a este sway por su IPC y devuelve lo que conteste.
+    ///
+    /// El socket no se adivina: sway lo abre en su directorio de ejecucion con
+    /// un nombre que lleva su pid dentro (`sway-ipc.<uid>.<pid>.sock`).
+    pub fn preguntar(&self, tipo: &str) -> String {
+        let Some(socket) = std::fs::read_dir(&self.directorio)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name().map(|n| n.to_string_lossy().starts_with("sway-ipc.")).unwrap_or(false)
+            })
+        else {
+            return String::new();
+        };
+        Command::new("swaymsg")
+            .arg("-s")
+            .arg(socket)
+            .arg("-t")
+            .arg(tipo)
+            .arg("-r")
+            .output()
+            .map(|s| String::from_utf8_lossy(&s.stdout).into_owned())
+            .unwrap_or_default()
     }
 
     /// El directorio de ejecucion de este sway, para ponerselo en el entorno a

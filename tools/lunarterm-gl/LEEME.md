@@ -6,7 +6,8 @@
 |---|---|
 | El terminal entero de Alacritty (ventana, teclado, raton, historia, seleccion, copiar y pegar) | traido tal cual, compila y abre |
 | Solo Wayland (`x11` existe pero va apagado) | puesto |
-| Vestirlo de Eclipse (nombre, paleta `tecno`, fuente, entrada de menu) | **falta** |
+| Vestirlo de Eclipse (nombre, paleta `tecno`, fuente) | `src/eclipse.rs`, puesto y comprobado contra el compositor |
+| La entrada de menu y el icono | **falta**: va con lo de la imagen |
 | Los bloques plegables (OSC 133) | **falta**: hay que traerlos del otro `lunarterm` |
 | El cajetin de gemma4 (explicar un error, proponer una orden) | **falta**: igual |
 | Meterlo en la imagen | **falta** |
@@ -62,6 +63,32 @@ Nada mas, para que el diff contra Alacritty siga siendo legible:
    aqui estan dentro, regenerados ya con el nombre nuevo. Con
    `LUNARTERM_GL_GENERA_COMPLETADOS=1` los vuelve a escribir, que es como se
    rehacen cuando cambie la linea de ordenes.
+
+## Lo que este fork tiene de Eclipse (`src/eclipse.rs`)
+
+Todo lo nuestro en **un** fichero, para que el diff contra Alacritty siga siendo
+legible y traerse lo que ellos arreglen no sea una pelea. Los sitios de
+Alacritty que lo usan lo nombran y nada mas.
+
+- **El nombre y el identificador**: el titulo de la ventana es `LunarTerm` y el
+  `app_id` es `lunarterm`, en minuscula y sin espacios, **porque es por ahi por
+  donde labwc empareja la ventana con su `.desktop` y con su icono**. Eso lo
+  comprueba el test preguntandole al compositor por su arbol: lo que vale no es
+  lo que el programa crea que pidio, sino lo que el compositor dice que ve.
+- **La paleta es la del escritorio** (`lunacolor`, la crate sin dependencias),
+  con las mismas decisiones que tomo `lunarterm::pintura`, para que los dos
+  terminales se vean igual mientras los dos existan. La de arriba: **el negro
+  de ANSI es la PLACA y no el FONDO**, o un bloque negro sobre el fondo de la
+  ventana no se veria.
+- **La fuente es `DejaVu Sans Mono`**, la misma que LunUI pone en el resto del
+  escritorio. `monospace` a secas, que es lo que trae Alacritty, deja la
+  eleccion a fontconfig y en una imagen minima puede caer en cualquier cosa.
+- **El cursor NO se toca**, y es una diferencia con el terminal de LunUI, donde
+  era el acento: el de Alacritty invierte la celda, que es lo que hace que la
+  letra de debajo se siga leyendo.
+- Y los ficheros: la configuracion es `lunarterm.toml` (en
+  `~/.config/lunarterm/`, `~/.lunarterm.toml` o `/etc/lunarterm/`), el socket y
+  el log llevan el nombre nuevo.
 
 ## Como se prueba aqui
 
