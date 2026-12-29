@@ -6,7 +6,12 @@
 //! llamadas esten bien escritas, sino que **un compositor de verdad las
 //! acepta**. Un simulacro de servidor no probaria eso.
 
+// Cada fichero de test es un binario aparte y compila este modulo entero, asi
+// que lo que use solo uno de ellos sobra en los demas.
+#![allow(dead_code)]
+
 pub mod aplicacion;
+pub mod aspecto;
 pub mod raton;
 pub mod teclado;
 
@@ -143,9 +148,6 @@ impl Sway {
     }
 
     /// Abre un panel contra este sway.
-    // Cada fichero de test es un binario aparte y compila este modulo entero,
-    // asi que lo que use solo uno de ellos sobra en los demas.
-    #[allow(dead_code)]
     pub fn panel(&self, borde: Borde, grosor: u32) -> Result<Panel, Error> {
         self.apuntar_el_entorno();
         Panel::abrir("lunui-test", borde, grosor)

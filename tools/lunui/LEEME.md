@@ -148,6 +148,22 @@ al reparto de fotogramas: sin `start_rendering` el arbol esta montado y medido
 y no lo dibuja nadie (en una ventana normal eso lo hace `show`, que un panel no
 tiene).
 
+## Dos temas, y por que son dos tablas
+
+`src/tecno.rs` y `src/corona.rs` son **tablas de diez colores y un radio**, y el
+reparto entre los recursos de WinUI lo hace `tema.rs` una sola vez. Por eso un
+tema nuevo es una tabla y no otra libreria, y por eso hay un test que pinta
+Corona: el dia que un tema necesite su propio reparto habra dejado de ser un
+tema.
+
+`corona::color_de_carga(0..1)` es la escala que define a Corona -- cian en
+reposo, ambar a media, rojo al maximo -- y vive aqui y no en quien la pinta,
+para que el anillo del fondo, la barra de un medidor y el aviso de un panel den
+el mismo color para la misma carga. La mitad viva de Corona (el fondo animado
+con la carga de verdad) la pinta `lunarbg` y va en su tanda, con las tres
+condiciones que puso Moebius: **datos reales, tope de gasto, y pararse con algo
+a pantalla completa**.
+
 ## El techo: una ventana de FerroUI sobre el panel
 
 `src/superficie.rs` es la superficie de dibujo (el `wl_shm` visto como

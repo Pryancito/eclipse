@@ -55,6 +55,7 @@
 //! y el constructor del programa se arma con [`constructor`], que es lo que
 //! elige el pintor.
 
+pub mod corona;
 pub mod letras;
 pub mod moldeado;
 pub mod plataforma;

@@ -11,6 +11,7 @@ mod i386;
 mod image;
 mod locales;
 mod logo;
+mod lunarai;
 mod monitor;
 mod network;
 mod nvctl_probe;
@@ -3564,6 +3565,7 @@ impl LinuxRootfs {
             eprintln!("warning: lunarrun not built; Alt+Space will do nothing");
         }
         helios::install(bin, self.musl_rust_triple(), self.0.name());
+        lunarai::construye_e_instala(bin, self.musl_rust_triple(), &self.cross_build_env());
 
         // lunarfile: the file browser behind Super+E, and -- through
         // `--pick` -- the file chooser the rest of the system has never had.
@@ -3802,9 +3804,7 @@ impl LinuxRootfs {
         }
         let status = cargo.status();
         if !status.success() {
-            eprintln!(
-                "warning: lunarbar/lunarrun/lunarfile/lunarclip/lunarhunter build failed; waybar fallback remains"
-            );
+            eprintln!("warning: the lunar tools did not build; waybar fallback remains");
         }
         // Helios, apart: its own crate, two triples. See `helios.rs`.
         helios::construye(self.0.name(), triple, &self.cross_build_env());
