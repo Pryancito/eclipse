@@ -13,7 +13,7 @@
 mod comun;
 
 use comun::aplicacion;
-use comun::raton::RatonVirtual;
+use comun::raton::{apuntar_en_la_ventana, RatonVirtual};
 use comun::Sway;
 use ferroui_base::media::Color;
 use ferroui_base::threading::Dispatcher;
@@ -112,7 +112,13 @@ fn un_boton_de_lunui_se_pinta_y_se_pulsa_en_la_ventana() {
     let x = (sitio.x + sitio.width / 2.0) as u32;
     let y = (sitio.y + sitio.height / 2.0) as u32;
     esperar(&montada, || montada.ventana().borrow().tiene_puntero());
-    raton.mover_a(x.max(1), y.max(1), 1920, 1080);
+    // Por el desfase del marco, que en otra configuracion de sway no es cero.
+    apuntar_en_la_ventana(
+        &mut raton,
+        montada.ventana(),
+        (x.max(1), y.max(1)),
+        (1920, 1080),
+    );
     esperar(&montada, || boton.is_pointer_over());
     raton.clic();
     esperar(&montada, || pulsado.get() > 0);

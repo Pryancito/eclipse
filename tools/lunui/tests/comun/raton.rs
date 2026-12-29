@@ -99,6 +99,58 @@ impl RatonVirtual {
     }
 }
 
+/// Apunta a un punto **de la ventana**, deduciendo el marco del servidor.
+///
+/// El raton virtual se mueve en coordenadas de PANTALLA y los controles viven
+/// en coordenadas de VENTANA, y entre unas y otras hay lo que el compositor le
+/// ponga de marco a la ventana: en la configuracion de sway de estos tests no
+/// hay ninguno y las dos coinciden, pero en otras son 2 px a los lados y 25
+/// arriba, y entonces un clic calculado a pelo cae en la barra del titulo y lo
+/// unico que llega es un `Sale`. Lo encontro el hilo de LunarTerm con su
+/// configuracion, y de ahi sale esta funcion.
+///
+/// **Se deduce, no se resta una constante**: se apunta al centro de la ventana,
+/// se lee la posicion que el compositor dice que tiene el raton -- que viene
+/// relativa a la superficie -- y la diferencia es el marco. Asi el mismo test
+/// vale con marco y sin el.
+///
+/// Ojo con una trampa de la que avisa el mismo hilo: **`atender` se come la
+/// cola**, asi que la calibracion bombea a mano y lee los eventos ella misma.
+/// Si alguien llama a `atender` entre medias, aqui no llega nada.
+pub fn apuntar_en_la_ventana(
+    raton: &mut RatonVirtual,
+    ventana: &std::rc::Rc<std::cell::RefCell<lunui::ventana::Ventana>>,
+    destino: (u32, u32),
+    pantalla: (u32, u32),
+) {
+    let (ancho, alto) = ventana.borrow().medida();
+    // El centro, que es el punto del que se puede decir que cae dentro de la
+    // ventana con marco y sin el.
+    let (cx, cy) = (ancho / 2, alto / 2);
+    raton.mover_a(cx, cy, pantalla.0, pantalla.1);
+
+    let empezo = std::time::Instant::now();
+    let (mut dx, mut dy) = (0i32, 0i32);
+    'calibrado: while empezo.elapsed() < std::time::Duration::from_secs(10) {
+        let _ = ventana.borrow_mut().bombear(false);
+        for e in ventana.borrow_mut().eventos_del_puntero() {
+            let sitio = match e {
+                lunui::plataforma::Puntero::Entra { x, y }
+                | lunui::plataforma::Puntero::Mueve { x, y } => (x, y),
+                _ => continue,
+            };
+            dx = cx as i32 - sitio.0 as i32;
+            dy = cy as i32 - sitio.1 as i32;
+            break 'calibrado;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    let x = (destino.0 as i32 + dx).max(0) as u32;
+    let y = (destino.1 as i32 + dy).max(0) as u32;
+    raton.mover_a(x, y, pantalla.0, pantalla.1);
+}
+
 impl Drop for RatonVirtual {
     fn drop(&mut self) {
         self.puntero.destroy();
