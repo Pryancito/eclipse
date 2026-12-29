@@ -98,6 +98,11 @@ exclude = [
     # there is: rust-fatfs with a directory entry read and written in one
     # piece (see its Cargo.toml).
     "vendor/fatfs",
+    # The theme colours (Corona computed from corona.claves). It keeps its own
+    # `[workspace]` so lunarbg, lunarbar and lunui can each depend on it from
+    # theirs; `xtask` reads it too, to write the Corona window frame, foot and
+    # GTK palettes.
+    "tools/lunacolor",
 ]
 
 [patch."https://github.com/DeathWish5/PreemptiveScheduler"]

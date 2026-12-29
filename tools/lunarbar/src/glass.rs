@@ -1,5 +1,6 @@
-//! The shared ink of the clients drawn for `tecno` alone: their colours by
-//! role ([`Ink`]) and the few shapes they all draw the same way.
+//! The shared ink of the clients drawn for the instrument looks alone
+//! (`tecno` and Corona): their colours by role ([`Ink`]) and the few shapes
+//! they all draw the same way.
 //!
 //! It held the `abyss` look's warm-black glass too, until the Abyss session
 //! left the repository with the `desktop/` submodule.
@@ -53,13 +54,51 @@ pub const INK_TECNO: Ink = Ink {
     veil: 0.9,
 };
 
-/// This process's [`Ink`].
+/// Corona: the same roles, every one of them from `lunacolor::corona`
+/// (see [`crate::corona`]); nothing here is picked by hand.
+///
+/// Corona has no green and no gold of its own, so the roles that were those
+/// colours in `tecno` take the palette's meaning instead of a new colour:
+/// `ok` is the bottom of the load scale (the accent: an idle machine is
+/// cyan), `gold` and `amber` are `AVISO` (the scale's elbow), and `warn` is
+/// `PELIGRO`. A well is halfway between the ground and the plate.
+pub const INK_CORONA: Ink = {
+    use crate::corona::*;
+    Ink {
+        ground: FONDO,
+        surface: PLACA,
+        well: media(FONDO, PLACA),
+        hairline: BORDE,
+        text: TEXTO,
+        muted: TEXTO_TENUE,
+        dim: APAGADO,
+        cyan: ACENTO,
+        gold: AVISO,
+        warn: PELIGRO,
+        ok: ACENTO,
+        amber: AVISO,
+        sel: SELECCION,
+        veil: 0.9,
+    }
+};
+
+/// This process's [`Ink`]: Corona's under Corona, `tecno`'s under every other
+/// look. The look is read once, like every client reads it.
 pub fn ink() -> &'static Ink {
-    // The accent chosen in the panel takes the place of tecno's cyan.
+    static LOOK: std::sync::OnceLock<crate::look::Look> = std::sync::OnceLock::new();
+    ink_of(*LOOK.get_or_init(crate::look::Look::current))
+}
+
+/// [`ink`] with the look handed in, so tests can walk every look.
+pub fn ink_of(look: crate::look::Look) -> &'static Ink {
+    // The accent chosen in the panel takes the place of the cyan.
     static TECNO: std::sync::OnceLock<Ink> = std::sync::OnceLock::new();
-    crate::acento::tenida(&TECNO, &INK_TECNO, |i: &mut Ink| {
-        i.cyan = crate::acento::tinta(i.cyan)
-    })
+    static CORONA: std::sync::OnceLock<Ink> = std::sync::OnceLock::new();
+    let (cell, base) = match look {
+        crate::look::Look::Corona => (&CORONA, &INK_CORONA),
+        _ => (&TECNO, &INK_TECNO),
+    };
+    crate::acento::tenida(cell, base, |i: &mut Ink| i.cyan = crate::acento::tinta(i.cyan))
 }
 
 /// A filled, square cell.
@@ -82,4 +121,21 @@ pub fn outline(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, c: Rgb) {
 /// A client's main panel: a square plate.
 pub fn panel(cv: &mut Canvas, x: i32, y: i32, w: i32, h: i32, c: Rgb) {
     cv.fill_rect_a(x, y, w, h, c, 1.0);
+}
+
+#[cfg(test)]
+mod corona_tests {
+    use super::*;
+    use crate::look::Look;
+
+    #[test]
+    fn corona_wears_its_own_ink_and_every_other_look_tecnos() {
+        assert_eq!(*ink_of(Look::Corona), INK_CORONA);
+        for l in [Look::Tecno, Look::Eclipse, Look::Kde, Look::Win11] {
+            assert_eq!(*ink_of(l), INK_TECNO, "{l:?}");
+        }
+        assert_eq!(INK_CORONA.cyan, crate::corona::ACENTO);
+        assert_eq!(INK_CORONA.warn, crate::corona::PELIGRO);
+        assert_eq!(INK_CORONA.ground, crate::corona::FONDO);
+    }
 }

@@ -30,6 +30,7 @@ pub mod apps;
 pub mod avisos;
 pub mod barra;
 pub mod clip;
+pub mod corona;
 pub mod calc;
 pub mod claves;
 pub mod aperturas;

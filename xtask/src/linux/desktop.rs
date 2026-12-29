@@ -32,6 +32,7 @@
 
 use std::{fs, path::Path};
 
+mod corona;
 mod firefox;
 mod fondo;
 mod locale;
@@ -56,6 +57,7 @@ pub fn install(rootfs: &Path) {
     // After write_foot_config: it is what creates ~/.config/foot, and the
     // two palettes the upstream themes bring go in beside the three there.
     tecno::install(rootfs);
+    corona::install(rootfs);
     upstream::install(rootfs);
     write_labwc_wrapper(rootfs);
     write_memwatch(rootfs);
@@ -2403,9 +2405,9 @@ fn write_labwc_rc(rootfs: &Path) {
        nothing else pins it (see write_labwc_environment). -->
   <core><gap>@HUECO@</gap><xwaylandPersistence>yes</xwaylandPersistence></core>
   <theme>
-    <!-- Switched in place by `eclipse-look` (Tecno-Dark / Eclipse-Dark /
-         Breeze-Dark / Win11-Dark). Tecno-Dark is the shipped default. -->
-    <name>Tecno-Dark</name>
+    <!-- Switched in place by `eclipse-look` (Corona-Dark / Tecno-Dark /
+         Eclipse-Dark / Breeze-Dark / Win11-Dark). Corona-Dark is the default. -->
+    <name>Corona-Dark</name>
     <cornerRadius>8</cornerRadius>
     <font place="ActiveWindow"><name>DejaVu Sans Mono</name><size>10</size><weight>bold</weight></font>
     <font place="InactiveWindow"><name>DejaVu Sans Mono</name><size>10</size></font>
@@ -2837,7 +2839,7 @@ bright4=3b78ff\nbright5=b4009e\nbright6=61d6d6\nbright7=f2f2f2\n";
 fn foot_ini(colors: &str) -> String {
     format!(
         "# Eclipse OS - foot terminal theme (written by xtask; pick the look\n\
-         # with `eclipse-look win11|kde|eclipse|gnome|tecno`, which copies the\n\
+         # with `eclipse-look win11|kde|eclipse|gnome|tecno|corona`, which copies the\n\
          # matching\n\
          # foot.<look>.ini over this file).\n\
          # Name a real monospace family first: the bare 'monospace' alias\n\

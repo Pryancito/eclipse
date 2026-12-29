@@ -37,7 +37,7 @@ pub(crate) fn hist(cv: &mut Canvas, x: i32, h: i32, r: &meter::Ring, scaled: boo
         return 0;
     }
     let p = pal();
-    meter::plot(cv, x, (h - HIST_H) / 2, METER_W, HIST_H, r, scaled, p.pill, p.accent, p.warn);
+    meter::plot_by(cv, x, (h - HIST_H) / 2, METER_W, HIST_H, r, scaled, p.pill, carga);
     w
 }
 
@@ -68,7 +68,7 @@ pub(crate) fn metric(
             // the one piece of this look that is not just a colour change.
             // And the lit colour is the sample's, not the theme's: one
             // ramp, no thresholds to argue about.
-            let c = meter::ramp(f, pal().accent, pal().warn);
+            let c = carga(f);
             cv.blocks(x, gy, METER_CELLS, f, ghh, c, pal().dim);
         } else {
             cv.gauge(x, gy, gw, ghh, f, pal().pill);
@@ -301,7 +301,7 @@ pub(crate) fn draw_info_tecno(
     // Right to left: TEMP, NET, MEM, CPU, then the battery if there is one.
     let hot = |v: Option<u32>, at: u32| if v.unwrap_or(0) >= at { p.warn } else { p.text };
     if let Some(t) = m.temp.filter(|_| on(Modulo::Temperatura)) {
-        let col = if t >= 85 { p.warn } else { TECNO_GOLD };
+        let col = if t >= 85 { p.warn } else { gold() };
         rx = readout(cv, rx, min_x, ty, hi, "TEMP", None, &format!("{t}°"), col).unwrap_or(rx);
     }
     if let Some(n) = m.net.as_ref().filter(|n| n.link && on(Modulo::Red)) {
@@ -364,7 +364,7 @@ fn readout(
     }
     cv.text(label, x, ty, pal().dim);
     if let Some(f) = gauge {
-        let c = meter::ramp(f, pal().accent, pal().warn);
+        let c = carga(f);
         cv.blocks(x + lw + 8, (h - 9) / 2, METER_CELLS, f, 9, c, pal().dim);
     }
     cv.text(value, x + lw + 8 + gw, ty, col);

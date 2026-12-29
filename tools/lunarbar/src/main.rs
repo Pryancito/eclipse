@@ -237,6 +237,56 @@ const PAL_TECNO: Pal = Pal {
     menu_hover: (0x0c, 0x2a, 0x3a), // hovered menu row
 };
 
+/// Eclipse **Corona** -- `tecno`'s instrument panel in the palette
+/// `lunacolor` computes from `corona.claves` (see `lunarbar::corona`): no
+/// colour here is picked by hand. The roles map one to one: the ground is
+/// `FONDO`, a plate is `PLACA` and a lit one `SELECCION`, the rule is the
+/// `BORDE` hairline, and `warn` is `PELIGRO`. `text` is `TEXTO` (15:1), `dim` is `TEXTO_TENUE` (7:1) and not `APAGADO`, because it paints
+/// enabled text too (see `PAL_TECNO`); `muted`, the module values, sits
+/// halfway between the two, since the bar reads in three tiers.
+const PAL_CORONA: Pal = {
+    use lunarbar::corona::*;
+    Pal {
+        bar_bg: FONDO,
+        rule: BORDE,
+        text: TEXTO,
+        muted: media(TEXTO, TEXTO_TENUE),
+        dim: TEXTO_TENUE,
+        warn: PELIGRO,
+        accent: ACENTO,
+        pill: PLACA,
+        pill_hover: SELECCION,
+        btn_active: SELECCION,
+        // The active button's text, the brightest tier: `TEXTO` three
+        // quarters of the way to white, so it keeps Corona's hue.
+        white: media(media(TEXTO, (0xff, 0xff, 0xff)), (0xff, 0xff, 0xff)),
+        on_accent: FONDO,
+        menu_panel: PLACA,
+        menu_hover: SELECCION,
+    }
+};
+
+/// The focus brackets' colour: lunarbg's crescent gold in `tecno`, Corona's
+/// `AVISO` (its only warm colour, the elbow of the load scale) in Corona.
+fn gold() -> Rgb {
+    if look() == Look::Corona {
+        lunarbar::corona::AVISO
+    } else {
+        TECNO_GOLD
+    }
+}
+
+/// The colour of a load `f` (0..1) on a meter: Corona's computed load scale
+/// (the one the wallpaper's rays wear) under Corona with its own accent, the
+/// two-colour ramp between the accent and `warn` otherwise.
+fn carga(f: f32) -> Rgb {
+    if look() == Look::Corona && lunarbar::acento::elegido() == lunarbar::acento::CIAN {
+        lunarbar::corona::color_de_carga(f64::from(f))
+    } else {
+        meter::ramp(f, pal().accent, pal().warn)
+    }
+}
+
 /// The look, resolved once. Every draw reads it through `pal()`; it cannot
 /// change without restarting the panel, which is exactly what `eclipse-look`
 /// does (eclipse-init respawns it immediately).
@@ -266,6 +316,10 @@ fn pal_of(look: Look) -> &'static Pal {
         Look::Tecno => {
             static T: std::sync::OnceLock<Pal> = std::sync::OnceLock::new();
             lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
+        }
+        Look::Corona => {
+            static C: std::sync::OnceLock<Pal> = std::sync::OnceLock::new();
+            lunarbar::acento::tenida(&C, &PAL_CORONA, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
     }
 }
@@ -321,7 +375,7 @@ fn tecno() -> bool {
 
 /// [`tecno`] with the look handed in; see [`pal_of`] for why.
 fn tecno_of(look: Look) -> bool {
-    look == Look::Tecno
+    look.instrumento()
 }
 
 /// A solid plate in the look's own shape: a rounded pill, or -- under `tecno`
@@ -2989,7 +3043,7 @@ fn draw_panel(cv: &mut Canvas, px: i32, py: i32, pw: i32, ph: i32, rad: i32) {
     plate_a(cv, px, py, pw, ph, rad, pal().menu_panel, glass);
     if tecno() {
         // Gold focus brackets (lunarbg's crescent), 3px out, inside the shadow.
-        cv.brackets(px, py, pw, ph, 12, 2, TECNO_GOLD);
+        cv.brackets(px, py, pw, ph, 12, 2, gold());
     }
 }
 
@@ -4255,7 +4309,7 @@ fn main() {
             Look::Kde => 44,   // Plasma's default panel height
             // Two bars and a 34px height, exactly as `eclipse`: the tecno
             // look changes how the bars are DRAWN, not how much room they take.
-            Look::Eclipse | Look::Tecno => 34,
+            Look::Eclipse | Look::Tecno | Look::Corona => 34,
         });
     let terminal = std::env::var("LUNARBAR_TERMINAL")
         .unwrap_or_else(|_| "/usr/local/bin/eclipse-terminal".into());

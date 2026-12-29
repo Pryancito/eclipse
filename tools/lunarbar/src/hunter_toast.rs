@@ -597,7 +597,7 @@ pub(super) fn draw_notes_badge(
     let col = if unseen > 0 { pal().text } else { pal().dim };
     let adv = cv.text(label, *rx + 8, ty, col);
     if !count.is_empty() {
-        let gold = if tecno() { TECNO_GOLD } else { pal().accent };
+        let gold = if tecno() { gold() } else { pal().accent };
         cv.text_bold(&count, *rx + 8 + adv + 6, ty, gold);
     }
     let hit = (*rx, *rx + w);

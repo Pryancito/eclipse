@@ -45,7 +45,7 @@ pub fn colour(a: Action) -> Rgb {
     match a {
         Action::PowerLock => OK,
         Action::PowerLogout => pal().accent,
-        Action::PowerReboot => TECNO_GOLD,
+        Action::PowerReboot => gold(),
         _ => pal().warn,
     }
 }

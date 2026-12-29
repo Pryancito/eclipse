@@ -70,7 +70,7 @@ fn colour(v: u32, muted: bool) -> Rgb {
     match (muted, v) {
         (true, _) => pal().dim,
         (_, 90..) => pal().warn,
-        (_, 70..) => TECNO_GOLD,
+        (_, 70..) => gold(),
         _ => pal().accent,
     }
 }
