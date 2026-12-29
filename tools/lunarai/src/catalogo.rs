@@ -224,6 +224,60 @@ impl Accion {
         }
     }
 
+    /// **Lo que la maquina dice que hay ahora**, en una frase.
+    ///
+    /// No es [`Accion::dicho`] del reves: `dicho` dice lo que se va a hacer
+    /// («poner el volumen al 50 %») y esto dice como esta la cosa («el volumen
+    /// esta al 75 %»). Hace falta porque despues de cambiar un ajuste se
+    /// vuelve a leer, y si no cambio hay que poder decir en que se quedo.
+    pub fn estado(&self, lang: eclipse_i18n::Lang) -> String {
+        let es = lang == eclipse_i18n::Lang::Es;
+        match self {
+            Accion::Tema { nombre } => match es {
+                true => format!("el tema es «{nombre}»"),
+                false => format!("the look is «{nombre}»"),
+            },
+            Accion::FondoDeColor { color } => match es {
+                true => format!("el fondo es del color «{color}»"),
+                false => format!("the background is «{color}»"),
+            },
+            Accion::FondoDeImagen { imagen } => match es {
+                true => format!("el fondo es «{imagen}»"),
+                false => format!("the background is «{imagen}»"),
+            },
+            Accion::FondoDelTema => match es {
+                true => "el fondo es el del tema".into(),
+                false => "the background is the look's own".into(),
+            },
+            Accion::Idioma { cual } => match es {
+                true => format!("la sesion esta en «{cual}»"),
+                false => format!("the session is in «{cual}»"),
+            },
+            Accion::Teclado { cual } => match es {
+                true => format!("el teclado esta en «{cual}»"),
+                false => format!("the keyboard is in «{cual}»"),
+            },
+            Accion::ZonaHoraria { cual } => match es {
+                true => format!("la hora es la de «{cual}»"),
+                false => format!("the timezone is «{cual}»"),
+            },
+            Accion::Volumen { por_ciento } => match es {
+                true => format!("el volumen esta al {por_ciento} %"),
+                false => format!("the volume is at {por_ciento} %"),
+            },
+            Accion::Silencio { activa: true } => match es {
+                true => "el sonido esta silenciado".into(),
+                false => "the sound is muted".into(),
+            },
+            Accion::Silencio { activa: false } => match es {
+                true => "el sonido no esta silenciado".into(),
+                false => "the sound is not muted".into(),
+            },
+            // Las tres que no son un ajuste no tienen estado que leer.
+            Accion::Abre { .. } | Accion::PorQueVaLento | Accion::Apaga { .. } => String::new(),
+        }
+    }
+
     /// Si el valor que trae es uno de los que la lista permite.
     ///
     /// La gramatica ya lo impide, **y aun asi se comprueba aqui**: una escena

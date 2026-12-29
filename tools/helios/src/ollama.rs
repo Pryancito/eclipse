@@ -1618,6 +1618,26 @@ pub fn ve(cfg: &Config) -> bool {
 /// Se pregunta **una vez por modelo** y se guardan TODAS sus capacidades: dos
 /// preguntas al mismo modelo son dos viajes de ida y vuelta por composicion, y
 /// la respuesta las trae todas de una vez.
+/// Si las lineas de diagnostico de este modulo se callan.
+///
+/// Un servidor las quiere (su salida de errores es un fichero de log que
+/// alguien lee cuando algo falla); una orden de terminal no, porque ahi la
+/// salida de errores es la pantalla de quien esta pidiendo otra cosa. Es un
+/// interruptor de proceso y no un campo de [`Config`] a proposito: no es una
+/// forma de hablar con ollama, es quien esta mirando.
+static CALLADO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Callar (o volver a decir) las lineas de diagnostico. Las de `heliosd` van
+/// al log y se quedan como estan; lo llama quien escribe en un terminal.
+pub fn calla(si: bool) {
+    CALLADO.store(si, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Si estan calladas.
+pub fn callado() -> bool {
+    CALLADO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn sabe(cfg: &Config, que: &str) -> bool {
     // Un mapa y no una sola entrada: **con una, dos modelos se pisan y el
     // segundo vuelve a preguntar cada vez**, que es un viaje de ida y vuelta
@@ -1650,15 +1670,24 @@ fn sabe(cfg: &Config, que: &str) -> bool {
     // **Lo que el modelo dice que sabe hacer, una vez y en el log.** Es la otra
     // mitad de la linea de arriba: sin esto, «no mira imagenes» y «no se pudo
     // preguntar» se escriben igual, y la cura de cada una es distinta.
-    eprintln!(
-        "helios: «{}» says it can do: {}",
-        cfg.modelo,
-        if caps.is_empty() {
-            "nothing -- /api/show did not answer, or answered without «capabilities»".to_string()
-        } else {
-            caps.join(", ")
-        }
-    );
+    //
+    // Y por eso mismo se puede callar: en `heliosd` el error va a
+    // `/tmp/heliosd.log` y nadie la ve, pero en una orden de terminal la ve la
+    // persona, y lo que pidio fue poner un tema. Lo vio Moebius en su primera
+    // prueba de LunarAI (29-dic): la linea se colaba encima de «Voy a poner el
+    // tema tecno».
+    if !callado() {
+        eprintln!(
+            "helios: «{}» says it can do: {}",
+            cfg.modelo,
+            if caps.is_empty() {
+                "nothing -- /api/show did not answer, or answered without «capabilities»"
+                    .to_string()
+            } else {
+                caps.join(", ")
+            }
+        );
+    }
     if contesto {
         if let Ok(mut g) = SABIDO.lock() {
             g.insert(cfg.modelo.clone(), caps);

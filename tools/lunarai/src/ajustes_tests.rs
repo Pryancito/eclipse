@@ -64,8 +64,11 @@ fn cada_ajuste_lo_aplica_su_guion_de_siempre() {
 #[test]
 fn el_volumen_usa_la_cadena_de_lunarbar() {
     let o = orden_de(&Accion::Volumen { por_ciento: 35 });
-    let Orden::Consola(linea) = &o else {
-        panic!("el volumen es una cadena de tres herramientas: {o:?}");
+    // **Esperada, no lanzada y olvidada**: un ajuste que no se espera es un
+    // «hecho» dicho antes de que sea verdad, y eso fue lo que vio Moebius con
+    // el volumen.
+    let Orden::ConsolaEspera(linea) = &o else {
+        panic!("el volumen es una cadena de tres herramientas, esperada: {o:?}");
     };
     assert_eq!(linea, &lunarbar::sysinfo::set_volume_cmd(35));
     assert!(linea.contains("35"), "{linea}");
@@ -74,7 +77,7 @@ fn el_volumen_usa_la_cadena_de_lunarbar() {
         assert!(linea.contains(h), "falta {h}: {linea}");
     }
     let o = orden_de(&Accion::Silencio { activa: true });
-    let Orden::Consola(linea) = &o else {
+    let Orden::ConsolaEspera(linea) = &o else {
         panic!("{o:?}");
     };
     assert_eq!(linea, &lunarbar::sysinfo::set_mute_cmd(true));
@@ -331,4 +334,86 @@ fn deshacer_un_fondo_sin_fichero_vuelve_al_fondo_del_tema() {
 /// que compartan `/tmp/lunarai` se pisan el fichero.
 fn temporal(que: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("lunarai-ajustes-{que}-{}", std::process::id()))
+}
+
+/// **Un «hecho» se comprueba.**
+///
+/// Es el fallo que vio Moebius: `lunarai "pon el volumen a la mitad"` dijo
+/// «hecho: poner el volumen al 50 %» y la barra siguio marcando 75 %. Una
+/// orden que vuelve con un cero no es un ajuste que cambio.
+#[test]
+fn un_ajuste_que_no_cambio_no_cuela_como_hecho() {
+    let dir = temporal("comprobado");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("look"), "look=kde\n").unwrap();
+    // Se pidio tecno y el fichero dice kde: no se hizo.
+    let pedido = Accion::Tema {
+        nombre: "tecno".into(),
+    };
+    assert_eq!(
+        quedo_hecho(&pedido, &dir),
+        Err(Accion::Tema {
+            nombre: "kde".into()
+        })
+    );
+    std::fs::write(dir.join("look"), "look=tecno\n").unwrap();
+    assert_eq!(quedo_hecho(&pedido, &dir), Ok(()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lo que no se puede leer no se puede desmentir.
+///
+/// En una maquina sin `pactl`, sin `amixer` y sin `wpctl` no hay con que
+/// saber el volumen, y gritar «no cambio» ahi seria mentir del otro lado.
+#[test]
+fn lo_que_no_se_puede_leer_no_se_desmiente() {
+    let dir = temporal("sin-nada");
+    std::fs::create_dir_all(&dir).unwrap();
+    // No hay fichero `locale`, asi que no hay valor que leer.
+    assert_eq!(
+        quedo_hecho(&Accion::Idioma { cual: "es".into() }, &dir),
+        Ok(())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **El mezclador redondea**: se pide 50 y `pactl` contesta 49. Eso es hecho,
+/// no un fallo; 75 cuando se pidio 50, no.
+#[test]
+fn el_volumen_se_compara_con_el_redondeo_del_mezclador() {
+    let pedido = Accion::Volumen { por_ciento: 50 };
+    for v in [47, 49, 50, 51, 53] {
+        assert!(
+            cuadra(&pedido, &Accion::Volumen { por_ciento: v }),
+            "{v} esta dentro del redondeo"
+        );
+    }
+    for v in [0, 40, 75, 100] {
+        assert!(
+            !cuadra(&pedido, &Accion::Volumen { por_ciento: v }),
+            "{v} no es la mitad"
+        );
+    }
+}
+
+/// Y una imagen se pide por NOMBRE y se guarda por RUTA: comparar las dos
+/// cadenas a secas diria «no cambio» cada vez que se pone una foto.
+#[test]
+fn una_imagen_pedida_por_nombre_cuadra_con_la_ruta_guardada() {
+    assert!(cuadra(
+        &Accion::FondoDeImagen {
+            imagen: "/f/playa.png".into()
+        },
+        &Accion::FondoDeImagen {
+            imagen: "/f/playa.png".into()
+        }
+    ));
+    assert!(!cuadra(
+        &Accion::FondoDeImagen {
+            imagen: "montana".into()
+        },
+        &Accion::FondoDeImagen {
+            imagen: "/f/playa.png".into()
+        }
+    ));
 }

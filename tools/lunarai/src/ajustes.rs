@@ -31,10 +31,18 @@ pub const ETC: &str = "/etc/eclipse";
 pub enum Orden {
     /// Un programa y sus argumentos, lanzado **sin consola**.
     Programa { programa: String, args: Vec<String> },
-    /// Una linea para `sh -c`, que es como se prueban en cadena las tres
-    /// herramientas de audio que puede haber. Solo la usa el volumen, y lo que
-    /// va dentro es un numero.
+    /// Una linea para `sh -c`, lanzada **sin esperar**: es un programa que
+    /// abre una ventana y se queda vivo mientras la persona lo usa.
     Consola(String),
+    /// Una linea para `sh -c` que **se espera**, como se espera un guion de
+    /// ajustes.
+    ///
+    /// Es una cadena de tres herramientas alternativas (`pactl || amixer ||
+    /// wpctl`) y por eso no puede ser un programa con argumentos. **Lo que no
+    /// puede ser es «y adios»**: Moebius pidio «pon el volumen a la mitad», se
+    /// le dijo «hecho» y el volumen siguio al 75 %. Lanzada y olvidada, nadie
+    /// mira si la orden existia siquiera.
+    ConsolaEspera(String),
     /// La accion no lanza nada (`por_que_va_lento` solo lee).
     Nada,
 }
@@ -51,7 +59,7 @@ impl Orden {
                 }
                 s
             }
-            Orden::Consola(s) => s.clone(),
+            Orden::Consola(s) | Orden::ConsolaEspera(s) => s.clone(),
             Orden::Nada => String::new(),
         }
     }
@@ -96,9 +104,11 @@ pub fn orden_de(a: &Accion) -> Orden {
         // segundo sitio donde arreglar el dia que una maquina solo tenga
         // `wpctl`.
         Accion::Volumen { por_ciento } => {
-            Orden::Consola(lunarbar::sysinfo::set_volume_cmd(*por_ciento as u32))
+            Orden::ConsolaEspera(lunarbar::sysinfo::set_volume_cmd(*por_ciento as u32))
         }
-        Accion::Silencio { activa } => Orden::Consola(lunarbar::sysinfo::set_mute_cmd(*activa)),
+        Accion::Silencio { activa } => {
+            Orden::ConsolaEspera(lunarbar::sysinfo::set_mute_cmd(*activa))
+        }
         // Lo que arranca un programa es su propia linea `Exec=`, ya despojada
         // de los `%f`/`%U` por lunarbar; de ahi que esto SI sea una consola...
         // salvo que no lo es: el escaneo da la orden entera y se lanza con
@@ -157,6 +167,29 @@ pub fn ejecuta(o: &Orden) -> Result<(), String> {
         Orden::Consola(linea) => {
             lunarbar::proc::spawn_detached(linea);
             Ok(())
+        }
+        // **Esperada, y con su queja.** `spawn_detached` envuelve la linea en
+        // `{ ... } &` y vuelve enseguida: sirve para abrir una ventana y no
+        // para cambiar un ajuste, porque nadie se entera de si la orden fallo
+        // ni de si llego a correr antes de que el proceso acabara.
+        Orden::ConsolaEspera(linea) => {
+            let salida = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(linea)
+                .output()
+                .map_err(|e| format!("no se pudo lanzar /bin/sh: {e}"))?;
+            if salida.status.success() {
+                return Ok(());
+            }
+            let err = String::from_utf8_lossy(&salida.stderr);
+            Err(format!(
+                "ninguna de las herramientas de sonido pudo ({}){}",
+                salida.status,
+                match err.trim() {
+                    "" => String::new(),
+                    t => format!(": {t}"),
+                }
+            ))
         }
     }
 }
@@ -282,6 +315,46 @@ pub fn de_origen(valor: &str) -> Accion {
         }
     }
     Accion::FondoDelTema
+}
+
+/// **Mirar si el cambio se ve de verdad, despues de hacerlo.**
+///
+/// Decir «hecho» porque una orden volvio con un cero es decir que se hizo lo
+/// que se pidio, y no es lo mismo: Moebius pidio «pon el volumen a la mitad»,
+/// se le dijo «hecho» y la barra siguio marcando 75 %. El valor se vuelve a
+/// leer **por donde se lee siempre** (el mismo sitio que `antes_de`), que es
+/// tambien por donde lo lee el panel.
+///
+/// `Ok(())` tambien cuando no se puede leer: lo que no se puede leer no se
+/// puede desmentir, y gritar «no cambio» en una maquina sin `pactl` seria
+/// mentir del otro lado. Lo que vuelve en `Err` es **lo que la maquina dice
+/// ahora**, para poder decirlo.
+pub fn quedo_hecho(a: &Accion, etc: &Path) -> Result<(), Accion> {
+    let Some(ahora) = antes_de(a, etc) else {
+        return Ok(());
+    };
+    if cuadra(a, &ahora) {
+        return Ok(());
+    }
+    Err(ahora)
+}
+
+/// Si lo leido es lo que se pidio.
+///
+/// Dos casos no son una igualdad: el volumen, que el mezclador redondea (se
+/// pide 50 y `pactl` contesta 49), y una imagen de fondo, que se pide por
+/// NOMBRE y se guarda por RUTA.
+pub fn cuadra(pedido: &Accion, ahora: &Accion) -> bool {
+    match (pedido, ahora) {
+        (Accion::Volumen { por_ciento: p }, Accion::Volumen { por_ciento: q }) => {
+            p.abs_diff(*q) <= 3
+        }
+        (Accion::FondoDeImagen { imagen }, Accion::FondoDeImagen { imagen: puesta }) => {
+            imagen == puesta
+                || ruta_de_imagen(imagen).is_some_and(|r| r.to_string_lossy() == *puesta)
+        }
+        _ => pedido == ahora,
+    }
 }
 
 /// `/etc/eclipse`, o lo que diga `LUNARAI_ETC` (para probarlo sin ser root).
