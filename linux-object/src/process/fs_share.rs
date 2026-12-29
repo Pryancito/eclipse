@@ -22,7 +22,9 @@ type Group = Arc<Mutex<Vec<Weak<Process>>>>;
 /// [`LinuxProcess`]'s place in a group, `None` while it has the three to
 /// itself.
 #[derive(Default)]
-pub(crate) struct FsPeers(Mutex<Option<Group>>);
+/// A bare spin lock: `umask` and every `chdir` look at it, and it only
+/// guards an `Arc`.
+pub(crate) struct FsPeers(spin::Mutex<Option<Group>>);
 
 impl LinuxProcess {
     /// `clone(CLONE_FS)`: `child` shares `parent`'s root, working directory
@@ -98,6 +100,10 @@ impl LinuxProcess {
 
     /// `umask` for the whole group; answers this process's old mask.
     pub fn set_umask_shared(&self, mask: u16) -> u16 {
+        // Alone (the usual case): one lock, as before CLONE_FS.
+        if self.fs_peers.0.lock().is_none() {
+            return self.set_umask(mask);
+        }
         let old = self.umask();
         self.in_fs_group(|p| {
             p.set_umask(mask);

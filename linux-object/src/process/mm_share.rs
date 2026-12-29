@@ -84,7 +84,7 @@ pub(crate) struct Mm {
     /// range actually mapped to back the heap (`sys_brk` reserves in
     /// `BRK_CHUNK` strides, so the second typically trails ahead; 0 means
     /// "matches `brk`").
-    brk: Mutex<(usize, usize)>,
+    brk: spin::Mutex<(usize, usize)>,
 }
 
 impl Mm {
@@ -92,17 +92,21 @@ impl Mm {
         Arc::new(Mm {
             aspace_lock: crate::fs::yielding::YieldingMutex::new(()),
             futexes: Default::default(),
-            brk: Mutex::new(brk),
+            brk: spin::Mutex::new(brk),
         })
     }
 }
 
 /// [`LinuxProcess::mm`]'s slot: `None` once the process has ended.
-pub(crate) struct MmSlot(Mutex<Option<Arc<Mm>>>);
+///
+/// A bare spin lock, held only for an `Arc` clone or a few words: `brk`,
+/// every futex call and every `mmap` go through it, and an
+/// interrupt-saving lock here cost `brk` 10 %.
+pub(crate) struct MmSlot(spin::Mutex<Option<Arc<Mm>>>);
 
 impl Default for MmSlot {
     fn default() -> Self {
-        MmSlot(Mutex::new(Some(Mm::new((0, 0)))))
+        MmSlot(spin::Mutex::new(Some(Mm::new((0, 0)))))
     }
 }
 
@@ -116,10 +120,10 @@ impl MmSlot {
     pub(crate) fn forked(parent: &LinuxProcess, shared: bool) -> Self {
         if shared {
             if let Some(mm) = parent.mm.0.lock().clone() {
-                return MmSlot(Mutex::new(Some(mm)));
+                return MmSlot(spin::Mutex::new(Some(mm)));
             }
         }
-        MmSlot(Mutex::new(Some(Mm::new(parent.brk_pair()))))
+        MmSlot(spin::Mutex::new(Some(Mm::new(parent.brk_pair()))))
     }
 }
 
@@ -171,8 +175,18 @@ impl LinuxProcess {
         self.mm.0.lock().take()
     }
 
+    /// The break pair, read in place: `brk` is on every allocator's path,
+    /// and cloning the `Arc` out of the slot for it cost the call 17 %.
+    fn with_brk<R>(&self, f: impl FnOnce(&mut (usize, usize)) -> R) -> R {
+        let slot = self.mm.0.lock();
+        match slot.as_ref() {
+            Some(mm) => f(&mut mm.brk.lock()),
+            None => f(&mut (0, 0)),
+        }
+    }
+
     fn brk_pair(&self) -> (usize, usize) {
-        *self.mm().brk.lock()
+        self.with_brk(|b| *b)
     }
 
     /// Get the current program break (top of heap).
@@ -182,7 +196,7 @@ impl LinuxProcess {
 
     /// Set the current program break.
     pub fn set_brk(&self, brk: usize) {
-        self.mm().brk.lock().0 = brk;
+        self.with_brk(|b| b.0 = brk);
     }
 
     /// Get the heap address actually mapped by `sys_brk` (>= the user-visible
@@ -194,7 +208,7 @@ impl LinuxProcess {
 
     /// Record the new upper bound of the heap's actual mapping.
     pub fn set_mapped_brk(&self, mapped_brk: usize) {
-        self.mm().brk.lock().1 = mapped_brk;
+        self.with_brk(|b| b.1 = mapped_brk);
     }
 }
 

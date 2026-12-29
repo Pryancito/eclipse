@@ -328,7 +328,11 @@ pub(super) struct FdTable {
 /// The table as a process holds it: shared by `clone(CLONE_FILES)`, copied
 /// by `fork` ([`FdTable::forked`]) and by an `execve` that leaves a shared
 /// one (`unshare_files`).
-pub(super) type SharedFds = Arc<Mutex<FdTable>>;
+/// The table's own lock is a bare spin lock: it is only ever taken under the
+/// process's `inner` lock, which already holds interrupts off, so a second
+/// interrupt-saving lock would only double the cost of every descriptor
+/// lookup.
+pub(super) type SharedFds = Arc<spin::Mutex<FdTable>>;
 
 /// A process's end: its share of `fds` goes, leaving it an empty table.
 /// The last share empties the table and hands back what was in it, for the
@@ -344,7 +348,7 @@ pub(super) fn release(fds: &mut SharedFds) -> Option<HashMap<FileDesc, Arc<dyn F
 pub(super) fn unshare(fds: &mut SharedFds) {
     if Arc::strong_count(fds) > 1 {
         let copy = fds.lock().forked();
-        *fds = Arc::new(Mutex::new(copy));
+        *fds = Arc::new(spin::Mutex::new(copy));
     }
 }
 

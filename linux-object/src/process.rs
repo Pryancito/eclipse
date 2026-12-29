@@ -2038,7 +2038,7 @@ impl LinuxProcess {
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
             inner: Mutex::new(LinuxProcessInner {
-                fds: Arc::new(Mutex::new(fd_table::FdTable {
+                fds: Arc::new(spin::Mutex::new(fd_table::FdTable {
                     files,
                     ..Default::default()
                 })),
@@ -4877,7 +4877,7 @@ impl LinuxProcessInner {
             current_working_directory: self.current_working_directory.clone(),
             working_directory: self.working_directory.clone(),
             // A copy of the table (`dup_fd`); `CLONE_FILES` shares it instead.
-            fds: Arc::new(Mutex::new(self.fds.lock().forked())),
+            fds: Arc::new(spin::Mutex::new(self.fds.lock().forked())),
             // RLIMIT_NOFILE survives fork, and this is the field that really
             // caps the fd table. Resetting it undid every `ulimit -n` the
             // moment the shell forked -- which is the only way a program ever
