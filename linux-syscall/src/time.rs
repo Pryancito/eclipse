@@ -862,6 +862,13 @@ impl Syscall<'_> {
             clockid, flags, req, rem, abi32
         );
         use kernel_hal::timer;
+        // The clock before the request, as `SYSCALL_DEFINE4(clock_nanosleep)`
+        // orders it: `clockid_to_kclock` (`EINVAL`) and `kc->nsleep`
+        // (`EOPNOTSUPP`) before `get_timespec64` (`EFAULT`) and
+        // `timespec64_valid` (`EINVAL`). Reading the request first answered
+        // `EFAULT` or `EINVAL` for a clock that cannot sleep at all (gVisor
+        // `ClockNanosleepTest.UnsupportedClock`, `InvalidClock`).
+        linux_object::time::clock_nanosleep_base(clockid)?;
         // Same rule as `nanosleep`: reject an out-of-range `timespec`
         // instead of sleeping for whatever it happens to convert to.
         let request: Duration = crate::narrow::narrow_get(abi32, &req)?.try_into_duration()?;

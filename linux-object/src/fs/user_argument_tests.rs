@@ -127,3 +127,36 @@ fn the_two_checks_draw_the_line_in_the_same_place() {
         );
     }
 }
+
+/// `rw_verify_area` for `pread`/`pwrite`: the window must end inside an
+/// `loff_t`. gVisor `Pread64Test.Overflow` reads 10 bytes at `LLONG_MAX` of
+/// a file that long and wants `EINVAL`; Eclipse read 0 bytes.
+#[test]
+fn a_positional_window_past_llong_max_is_einval() {
+    use super::user_rw_window;
+    assert!(matches!(
+        user_rw_window(i64::MAX as u64, 10),
+        Err(LxError::EINVAL)
+    ));
+    assert!(matches!(
+        user_rw_window(i64::MAX as u64 - 10, 11),
+        Err(LxError::EINVAL)
+    ));
+    assert_eq!(
+        user_rw_window(i64::MAX as u64 - 10, 10).ok(),
+        Some(i64::MAX as u64 - 10)
+    );
+    assert_eq!(
+        user_rw_window(i64::MAX as u64, 0).ok(),
+        Some(i64::MAX as u64)
+    );
+    assert!(
+        matches!(user_rw_window(u64::MAX, 0), Err(LxError::EINVAL)),
+        "negative offset"
+    );
+    assert!(
+        matches!(user_rw_window(0, usize::MAX), Err(LxError::EINVAL)),
+        "negative count"
+    );
+    assert_eq!(user_rw_window(4096, 4096).ok(), Some(4096));
+}

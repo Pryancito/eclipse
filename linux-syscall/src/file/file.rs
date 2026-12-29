@@ -619,8 +619,9 @@ impl Syscall<'_> {
             fd, base, len, offset
         );
         // `off_t` is signed: a negative offset is EINVAL, not an offset of
-        // 2^64 - 1 handed to the filesystem.
-        let offset = linux_object::fs::user_offset(offset)?;
+        // 2^64 - 1 handed to the filesystem, and so is a window that ends
+        // past `LLONG_MAX` (`rw_verify_area`).
+        let offset = linux_object::fs::user_rw_window(offset, len)?;
         let proc = self.linux_process();
         let file_like = proc.get_file_like(fd)?;
 
@@ -663,7 +664,8 @@ impl Syscall<'_> {
             "pwrite: fd={:?}, base={:?}, len={}, offset={}",
             fd, base, len, offset
         );
-        let offset = linux_object::fs::user_offset(offset)?;
+        // `rw_verify_area`, as for `pread`.
+        let offset = linux_object::fs::user_rw_window(offset, len)?;
         let file_like = self.linux_process().get_file_like(fd)?;
         // Zero bytes still has to reach the file: that is where a descriptor
         // not open for writing answers EBADF.
