@@ -55,6 +55,9 @@ mod fork_start;
 mod seccomp;
 /// `unshare(2)` without namespaces.
 mod unshare;
+/// The keep-caps, securebits and ambient `prctl` options.
+mod prctl_caps;
+use prctl_caps::{PR_CAP_AMBIENT, PR_GET_SECUREBITS, PR_SET_SECUREBITS};
 use sched_attr::*;
 
 const P_ALL: i32 = 0;
@@ -1117,6 +1120,9 @@ impl Syscall<'_> {
         // put every thread in a sandbox between the copy above and here.
         self.linux_process().give_seccomp(self.thread, &new_thread);
         let tid = new_thread.id();
+        // `copy_creds`: the new thread starts with this thread's own
+        // credentials, which may not be the process's (`thread_creds`).
+        self.linux_process().thread_inherits_creds(self.thread.id(), tid);
         // Everything from here to `start` can fail, and every one of those
         // failures is on a pointer or a context userspace chose. A thread that
         // was created and never started is a thread nobody ever takes out of
@@ -3121,11 +3127,8 @@ impl Syscall<'_> {
                 Ok(0)
             }
             PR_GET_THP_DISABLE => Ok(proc.thp_disable() as usize),
-            PR_SET_KEEPCAPS => {
-                proc.set_keep_caps(keepcaps_arg(a2)?);
-                Ok(0)
-            }
-            PR_GET_KEEPCAPS => Ok(proc.keep_caps() as usize),
+            PR_SET_KEEPCAPS | PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_SET_SECUREBITS
+            | PR_CAP_AMBIENT => self.prctl_caps(option, a2, a3, a4, a5),
             _ => {
                 debug!("prctl: unknown option {}", option);
                 Err(LxError::EINVAL)

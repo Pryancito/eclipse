@@ -105,6 +105,7 @@ fn a_number_past_the_last_capability_is_held_and_bounded_by_nobody() {
         permitted: u64::MAX,
         inheritable: u64::MAX,
         bounding: u64::MAX,
+        ambient: u64::MAX,
     };
     for cap in [CAP_LAST_CAP + 1, 63, 64, u32::MAX] {
         assert!(!all.has(cap), "cap {}", cap);
@@ -791,4 +792,70 @@ fn what_the_clearing_rule_asks_is_all_three_old_ids_and_not_the_effective_one() 
     kept.follow_setuid([ROOT_UID, 1000, ROOT_UID], [1000; 3], true);
     assert_eq!(kept.permitted, CAP_FULL_SET);
     assert_eq!(kept.effective, 0, "keepcaps keeps the permitted set alone");
+}
+
+// ------------------------------------------------------- ambient, securebits
+
+#[test]
+fn ambient_raise_needs_the_cap_permitted_and_inheritable() {
+    let mut caps = Capabilities::ROOT;
+    assert_eq!(caps.ambient_raise(CAP_CHOWN, 0), Err(LxError::EPERM));
+    caps.inheritable = 1 << CAP_CHOWN;
+    assert_eq!(caps.ambient_raise(CAP_CHOWN, 0), Ok(()));
+    assert_eq!(caps.ambient, 1 << CAP_CHOWN);
+    let mut caps2 = caps;
+    caps2.ambient = 0;
+    assert_eq!(
+        caps2.ambient_raise(CAP_CHOWN, SECBIT_NO_CAP_AMBIENT_RAISE),
+        Err(LxError::EPERM)
+    );
+    // capset dropping it from permitted drops it from ambient.
+    caps.permitted &= !(1 << CAP_CHOWN);
+    caps.trim_ambient();
+    assert_eq!(caps.ambient, 0);
+}
+
+#[test]
+fn an_ordinary_exec_as_a_user_keeps_the_ambient_set_effective() {
+    let mut caps = Capabilities::for_uids(1000, 1000, 1000);
+    caps.permitted = 1 << CAP_NET_RAW;
+    caps.inheritable = 1 << CAP_NET_RAW;
+    caps.ambient = 1 << CAP_NET_RAW;
+    caps.follow_exec_with(1000, 1000, false, false, false);
+    assert_eq!(caps.permitted, 1 << CAP_NET_RAW);
+    assert_eq!(caps.effective, 1 << CAP_NET_RAW);
+    // A set-id exec cancels it.
+    caps.follow_exec_with(1000, 0, false, false, true);
+    assert_eq!(caps.ambient, 0);
+}
+
+#[test]
+fn noroot_gives_root_nothing_at_exec() {
+    let mut caps = Capabilities::ROOT;
+    caps.follow_exec_with(0, 0, false, true, false);
+    assert_eq!((caps.permitted, caps.effective), (0, 0));
+}
+
+#[test]
+fn leaving_root_clears_ambient_even_with_keep_caps() {
+    let mut caps = Capabilities::ROOT;
+    caps.inheritable = 1 << CAP_CHOWN;
+    caps.ambient = 1 << CAP_CHOWN;
+    caps.follow_setuid([0; 3], [1000; 3], true);
+    assert_eq!(caps.ambient, 0);
+    assert_eq!(caps.permitted, CAP_FULL_SET);
+}
+
+#[test]
+fn securebits_follow_cap_task_prctl() {
+    // Needs CAP_SETPCAP.
+    assert_eq!(securebits_verdict(0, 0, false), Err(LxError::EPERM));
+    assert_eq!(securebits_verdict(0, SECBIT_NOROOT as u64, true), Ok(()));
+    // Unknown bits.
+    assert_eq!(securebits_verdict(0, 1 << 12, true), Err(LxError::EPERM));
+    // A locked bit may not move, and a lock may not be released.
+    let locked = SECBIT_NOROOT | (SECBIT_NOROOT << 1);
+    assert_eq!(securebits_verdict(locked, (SECBIT_NOROOT << 1) as u64, true), Err(LxError::EPERM));
+    assert_eq!(securebits_verdict(locked, SECBIT_NOROOT as u64, true), Err(LxError::EPERM));
+    assert_eq!(securebits_verdict(locked, locked as u64, true), Ok(()));
 }

@@ -60,13 +60,14 @@ impl LinuxProcess {
     /// permitted, effective and in the bounding set, none inheritable.
     /// Its ids stay the kernel ids they were.
     pub fn enter_user_ns(&self, ns: Arc<UserNamespace>) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let c = &mut inner.credentials;
         c.caps = Capabilities {
             effective: CAP_FULL_SET,
             permitted: CAP_FULL_SET,
             inheritable: 0,
             bounding: CAP_FULL_SET,
+            ambient: 0,
         };
         self.own_user_ns.store(!ns.is_initial(), Ordering::Relaxed);
         c.user_ns = ns;
