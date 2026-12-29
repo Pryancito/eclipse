@@ -47,6 +47,10 @@ use alacritty_terminal::vte::ansi::NamedColor;
 #[cfg(unix)]
 use crate::cli::{IpcConfig, ParsedOptions};
 use crate::cli::{Options as CliOptions, WindowOptions};
+use alacritty_terminal::sync::FairMutex;
+
+use crate::bloques::{Fase, Registro};
+use crate::cajetin::{Cajetin, Hacer, Pulsacion};
 use crate::clipboard::Clipboard;
 use crate::config::ui_config::{HintAction, HintInternalAction};
 use crate::config::{self, UiConfig};
@@ -678,6 +682,10 @@ pub struct ActionContext<'a, N, T> {
     pub scheduler: &'a mut Scheduler,
     pub search_state: &'a mut SearchState,
     pub inline_search_state: &'a mut InlineSearchState,
+    /// **Lo de Eclipse**: el cajetin de gemma4 de esta ventana.
+    pub cajetin: &'a mut Cajetin,
+    /// **Lo de Eclipse**: los bloques, de donde sale el que se explica.
+    pub registro: &'a Arc<FairMutex<Registro>>,
     pub dirty: &'a mut bool,
     pub occluded: &'a mut bool,
     pub preserve_title: bool,
@@ -1187,6 +1195,44 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
     }
 
     #[inline]
+    /// **Lo de Eclipse**: gemma4 explica la ultima orden que fallo.
+    ///
+    /// El bloque sale del registro, y si no hay ninguno que explicar **se dice
+    /// en el cajetin**: abrirlo para quedarse pensando sobre nada seria peor
+    /// que no abrirlo.
+    fn explicar_con_ia(&mut self) {
+        let ultimo = self
+            .registro
+            .lock()
+            .bloques()
+            .iter()
+            .rev()
+            .find(|b| b.fase == Fase::Terminado && b.codigo.is_some_and(|c| c != 0))
+            .cloned();
+        let Some(bloque) = ultimo else {
+            self.cajetin.fallo("todavia no ha fallado ninguna orden que explicar");
+            *self.dirty = true;
+            return;
+        };
+        let hacer = self.cajetin.explicar();
+        self.atender_al_cajetin(hacer, Some(bloque));
+    }
+
+    /// **Lo de Eclipse**: abre el cajetin para pedirle una orden a gemma4.
+    fn proponer_con_ia(&mut self) {
+        let hacer = self.cajetin.proponer();
+        self.atender_al_cajetin(hacer, None);
+    }
+
+    fn cajetin_se_queda_las_teclas(&self) -> bool {
+        self.cajetin.se_queda_las_teclas()
+    }
+
+    fn tecla_del_cajetin(&mut self, pulsacion: &Pulsacion) {
+        let hacer = self.cajetin.tecla(pulsacion);
+        self.atender_al_cajetin(hacer, None);
+    }
+
     fn search_active(&self) -> bool {
         self.search_state.history_index.is_some()
     }
@@ -1500,6 +1546,45 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
 }
 
 impl<'a, N: Notify + 'a, T: EventListener> ActionContext<'a, N, T> {
+    /// **Lo de Eclipse**: hace lo que el cajetin pida y repinta.
+    ///
+    /// Es la unica puerta por la que una respuesta del modelo toca la pty, y lo
+    /// que escribe son los bytes de `Propuesta::teclear`: **la orden sin salto
+    /// de linea**. La ejecuta el Enter de Moebius.
+    fn atender_al_cajetin(&mut self, hacer: Hacer, bloque: Option<crate::bloques::Bloque>) {
+        match hacer {
+            Hacer::Nada => {},
+            Hacer::Preguntar { que, frase } => {
+                // El directorio del programa de dentro: sin el, «borra los .tmp
+                // de este directorio» le falta un dato al modelo.
+                #[cfg(not(windows))]
+                let directorio = foreground_process_path(self.master_fd, self.shell_pid)
+                    .ok()
+                    .map(|ruta| ruta.display().to_string());
+                #[cfg(windows)]
+                let directorio = None;
+                let proxy = self.event_proxy.clone();
+                let ventana = self.display.window.id();
+                let canal = crate::cajetin::preguntar_en_otro_hilo(
+                    helios::ollama::Config::default(),
+                    que,
+                    bloque,
+                    frase,
+                    directorio,
+                    move || {
+                        let _ = proxy.send_event(Event::new(
+                            EventType::Terminal(TerminalEvent::Wakeup),
+                            ventana,
+                        ));
+                    },
+                );
+                self.cajetin.escuchar(canal);
+            },
+            Hacer::Teclear(bytes) => self.notifier.notify(bytes),
+        }
+        *self.dirty = true;
+    }
+
     fn update_search(&mut self) {
         let regex = match self.search_state.regex() {
             Some(regex) => regex,

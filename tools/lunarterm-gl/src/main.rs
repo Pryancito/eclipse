@@ -27,6 +27,13 @@ use winit::raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
 
 use alacritty_terminal::tty;
 
+mod cabeceras;
+#[allow(
+    dead_code,
+    reason = "el estado del cajetin se prueba entero desde sus tests; `estado` y \
+              `pensando_desde_ms` los leera la tanda que enseñe cuanto lleva pensando"
+)]
+mod cajetin;
 mod cli;
 mod clipboard;
 mod config;
@@ -43,6 +50,12 @@ mod display;
 mod bloques;
 mod eclipse;
 mod event;
+#[allow(
+    dead_code,
+    reason = "gemma4, portado entero de tools/lunarterm: lo que no se llama aqui es la mitad que \
+              usa su linea de ordenes (`--explica`, `--propon`), que este fork todavia no tiene"
+)]
+mod ia;
 mod input;
 #[allow(
     dead_code,

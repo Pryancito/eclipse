@@ -30,12 +30,16 @@ use alacritty_terminal::event::{EventListener, OnResize, WindowSize};
 use alacritty_terminal::grid::Dimensions as TermDimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::selection::Selection;
+use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{
     self, LineDamageBounds, MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermDamage, TermMode,
 };
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor};
 
+use crate::bloques::Registro;
+use crate::cabeceras::{self, Franja};
+use crate::cajetin::Cajetin;
 use crate::config::UiConfig;
 use crate::config::debug::RendererPreference;
 use crate::config::font::Font;
@@ -44,7 +48,7 @@ use crate::config::window::Dimensions;
 use crate::config::window::StartupMode;
 use crate::display::bell::VisualBell;
 use crate::display::color::{List, Rgb};
-use crate::display::content::{RenderableContent, RenderableCursor};
+use crate::display::content::{RenderableCell, RenderableContent, RenderableCursor};
 use crate::display::cursor::IntoRects;
 use crate::display::damage::{DamageTracker, damage_y_to_viewport_y};
 use crate::display::hint::{HintMatch, HintState};
@@ -338,6 +342,18 @@ impl DisplayUpdate {
     }
 }
 
+/// **Lo de Eclipse que `Display::draw` necesita**, en una pieza.
+///
+/// Van juntos porque van juntos de verdad (los bloques y el cajetin son la
+/// misma funcion del terminal) y porque asi la firma de `draw` no crece con
+/// cada tanda: Alacritty ya le pasa cinco cosas.
+pub struct Eclipse<'a> {
+    /// Los bloques, de donde salen las cabeceras.
+    pub registro: &'a FairMutex<Registro>,
+    /// El cajetin de gemma4, que se pinta encima.
+    pub cajetin: &'a Cajetin,
+}
+
 /// The display wraps a window, font rasterizer, and GPU renderer.
 pub struct Display {
     pub window: Window,
@@ -397,6 +413,15 @@ pub struct Display {
 
     glyph_cache: GlyphCache,
     meter: Meter,
+
+    /// Las franjas de las cabeceras del fotograma anterior.
+    ///
+    /// **Lo de Eclipse.** Se guardan para saber cuando han cambiado: el motor
+    /// solo repinta las filas que marca como dañadas, y una cabecera puede
+    /// aparecer **sin que su fila cambie** (la marca `A` llega despues de que
+    /// el indicador este pintado). Sin esto, la franja no sale hasta que algo
+    /// mueva esa fila.
+    franjas: Vec<Option<Franja>>,
 }
 
 impl Display {
@@ -527,6 +552,7 @@ impl Display {
             glyph_cache,
             hint_state,
             size_info,
+            franjas: Vec::new(),
             font_size,
             window,
             pending_renderer_update: Default::default(),
@@ -779,7 +805,9 @@ impl Display {
         message_buffer: &MessageBuffer,
         config: &UiConfig,
         search_state: &mut SearchState,
+        eclipse: Eclipse<'_>,
     ) {
+        let Eclipse { registro, cajetin } = eclipse;
         // Collect renderable content before the terminal is dropped.
         let mut content = RenderableContent::new(config, self, &terminal, search_state);
         let mut grid_cells = Vec::new();
@@ -814,6 +842,62 @@ impl Display {
         // Drop terminal as early as possible to free lock.
         drop(terminal);
 
+        // **Lo de Eclipse**: que filas son cabecera de un bloque.
+        //
+        // Se mira el registro **con el terminal ya soltado**: el hilo que lee
+        // la pty coge el registro mientras entrega datos, y tener los dos
+        // cerrojos a la vez desde dos lados es la unica forma de que esto se
+        // abrace. La cuenta de que fila es cual esta en `crate::cabeceras`,
+        // que se prueba sin ventana.
+        let filas = size_info.screen_lines();
+        let franjas = cabeceras::franjas(
+            registro.lock().bloques(),
+            cabeceras::primera_fila(total_lines, filas, display_offset),
+            filas,
+        );
+        // La franja tiene que llegar **de borde a borde**, y Alacritty solo
+        // entrega las celdas que tienen algo: una fila con una orden corta
+        // dejaria la placa cortada a mitad de pantalla y eso no se lee como una
+        // cabecera, que es justo lo que se gana con los bloques. Asi que a las
+        // filas de cabecera se les añaden celdas con un espacio donde no habia
+        // nada; el bucle de abajo las tiñe igual que a las demas.
+        if franjas.iter().any(Option::is_some) {
+            let columnas = size_info.columns();
+            let mut ocupadas = vec![false; filas * columnas];
+            for cell in &grid_cells {
+                if let Some(sitio) =
+                    ocupadas.get_mut(cell.point.line * columnas + cell.point.column.0)
+                {
+                    *sitio = true;
+                }
+            }
+            for (linea, _) in franjas.iter().enumerate().filter(|(_, f)| f.is_some()) {
+                for columna in 0..columnas {
+                    if ocupadas[linea * columnas + columna] {
+                        continue;
+                    }
+                    grid_cells.push(RenderableCell {
+                        character: ' ',
+                        point: Point::new(linea, Column(columna)),
+                        fg: foreground_color,
+                        bg: background_color,
+                        bg_alpha: 0.,
+                        underline: foreground_color,
+                        flags: Flags::empty(),
+                        extra: None,
+                    });
+                }
+            }
+        }
+
+        if franjas != self.franjas {
+            // Una cabecera puede aparecer sin que su fila cambie, y entonces
+            // el motor no la repintaria.
+            self.damage_tracker.frame().mark_fully_damaged();
+            self.damage_tracker.next_frame().mark_fully_damaged();
+            self.franjas = franjas.clone();
+        }
+
         // Invalidate highlighted hints if grid has changed.
         self.validate_hint_highlights(display_offset);
 
@@ -821,7 +905,11 @@ impl Display {
 
         let requires_full_damage = self.visual_bell.intensity() != 0.
             || self.hint_state.active()
-            || search_state.regex().is_some();
+            || search_state.regex().is_some()
+            // **Lo de Eclipse**: el cajetin se pinta encima de la rejilla, asi
+            // que mientras se ve, lo que hay debajo hay que repintarlo entero
+            // o quedan trozos suyos pegados al cerrarlo.
+            || cajetin.se_ve();
         if requires_full_damage {
             self.damage_tracker.frame().mark_fully_damaged();
             self.damage_tracker.next_frame().mark_fully_damaged();
@@ -867,6 +955,27 @@ impl Display {
                     if should_highlight(highlighted_hint) || should_highlight(vi_highlighted_hint) {
                         damage_tracker.frame().damage_point(cell.point);
                         cell.flags.insert(Flags::UNDERLINE);
+                    }
+                }
+
+                // **Lo de Eclipse**: la cabecera de un bloque va sobre la
+                // placa del tema, y la de una orden que fallo lleva ademas una
+                // barra en la primera columna.
+                //
+                // **Solo se tiñe la celda que no trae fondo propio**
+                // (`bg_alpha` a cero es «el fondo de la ventana»): pisar el
+                // suyo borraria el color de un `ls` o la barra de `vim` que
+                // cayeran en esa fila, que es la leccion de los colores.
+                if let Some(Some(franja)) = franjas.get(cell.point.line) {
+                    if cell.bg_alpha == 0. {
+                        cell.bg = franja.fondo;
+                        cell.bg_alpha = 1.;
+                    }
+                    if let Some(barra) = franja.barra {
+                        if cell.point.column == 0 {
+                            cell.bg = barra;
+                            cell.bg_alpha = 1.;
+                        }
                     }
                 }
 
@@ -1007,6 +1116,9 @@ impl Display {
             // Draw rectangles.
             self.renderer.draw_rects(&size_info, &metrics, rects);
         }
+
+        // **Lo de Eclipse**: el cajetin de gemma4, encima de todo lo demas.
+        self.draw_cajetin(cajetin);
 
         self.draw_render_timer(config);
 
@@ -1323,6 +1435,55 @@ impl Display {
             &self.size_info,
             &mut self.glyph_cache,
         );
+    }
+
+    /// **Lo de Eclipse**: pinta el cajetin de gemma4 sobre las ultimas filas.
+    ///
+    /// Encima de la rejilla y **sin cambiar la medida del terminal**: reservarle
+    /// filas obligaria a redimensionar la pty cada vez que se abre, y eso
+    /// recoloca lo que el programa de dentro tenga pintado. Es un cajetin, no
+    /// un panel.
+    ///
+    /// Cada linea se pinta con el mismo `draw_string` con el que Alacritty pinta
+    /// su barra de busqueda, asi que lleva **un color por linea** y la negrita
+    /// no se usa: lo que distingue al cajetin es el fondo, que es la placa del
+    /// tema.
+    fn draw_cajetin(&mut self, cajetin: &Cajetin) {
+        let lineas = cajetin.lineas();
+        if lineas.is_empty() {
+            return;
+        }
+
+        let columnas = self.size_info.columns();
+        let filas = self.size_info.screen_lines();
+        // De abajo arriba: el cajetin se pega al borde de abajo, que es donde
+        // esta el indicador y donde ya se esta mirando.
+        let primera = filas.saturating_sub(lineas.len());
+        let fondo = crate::eclipse::de(lunacolor::tecno::PLACA);
+
+        for (cuantas, linea) in lineas.iter().enumerate() {
+            let fila = primera + cuantas;
+            if fila >= filas {
+                break;
+            }
+            // Un espacio por delante como margen, y la linea rellenada hasta el
+            // borde: lo que pinta el fondo de la fila entera son las celdas, asi
+            // que una linea corta dejaria el cajetin a medio pintar.
+            let texto: String = format!(" {}", linea.texto)
+                .chars()
+                .chain(std::iter::repeat(' '))
+                .take(columnas)
+                .collect();
+            let glyph_cache = &mut self.glyph_cache;
+            self.renderer.draw_string(
+                Point::new(fila, Column(0)),
+                crate::eclipse::de(linea.frente),
+                fondo,
+                texto.chars(),
+                &self.size_info,
+                glyph_cache,
+            );
+        }
     }
 
     /// Draw render timer.

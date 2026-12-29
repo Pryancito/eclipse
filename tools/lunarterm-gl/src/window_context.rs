@@ -14,7 +14,7 @@ use glutin::config::Config as GlutinConfig;
 use glutin::display::GetGlDisplay;
 #[cfg(all(feature = "x11", not(any(target_os = "macos", windows))))]
 use glutin::platform::x11::X11GlConfigExt;
-use log::info;
+use log::{info, warn};
 use serde_json as json;
 use winit::event::{Event as WinitEvent, Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
@@ -44,6 +44,42 @@ use crate::message_bar::MessageBuffer;
 use crate::scheduler::Scheduler;
 use crate::{input, renderer};
 
+/// **Lo de Eclipse**: le pone a bash el fichero de arranque con las marcas.
+///
+/// Solo cuando nadie pidio otro programa y el interprete es bash; la decision
+/// esta en `interprete::arranque`, que se prueba sin pty. Si el fichero no se
+/// puede escribir se sigue sin marcas: un terminal sin bloques es un terminal,
+/// y uno que no abre no es nada.
+fn ponerle_las_marcas_a_bash(opciones: &mut tty::Options) {
+    let ejecucion = std::env::var("XDG_RUNTIME_DIR").ok();
+    let interprete = std::env::var("SHELL").ok();
+    let Some(bash) = crate::interprete::arranque::hace_falta(
+        opciones.shell.is_some(),
+        interprete.as_deref(),
+        std::env::var_os(crate::interprete::arranque::SIN_MARCAS).is_some(),
+    ) else {
+        return;
+    };
+
+    let casa = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    let guion = crate::interprete::arranque::donde(ejecucion.as_deref());
+    if guion.parent().is_some_and(|d| std::fs::create_dir_all(d).is_err()) {
+        return;
+    }
+    let texto = crate::interprete::arranque::guion(&std::path::Path::new(&casa).join(".bashrc"));
+    if let Err(err) = std::fs::write(&guion, texto) {
+        warn!("no se pudo escribir el guion de las marcas en {}: {err}", guion.display());
+        return;
+    }
+
+    opciones.shell = Some(tty::Shell::new(bash.display().to_string(), vec![
+        "--rcfile".into(),
+        guion.display().to_string(),
+        "-i".into(),
+    ]));
+    opciones.env.insert(crate::interprete::VARIABLE.into(), "1".into());
+}
+
 /// Event context for one individual Alacritty window.
 pub struct WindowContext {
     pub message_buffer: MessageBuffer,
@@ -54,7 +90,10 @@ pub struct WindowContext {
     /// Los bloques de este terminal: cada orden con su salida y su codigo de
     /// salida, tal como los va apuntando el lector de marcas que envuelve la
     /// pty. Es lo que hace falta para plegarlos, que es lo propio de LunarTerm.
-    #[allow(dead_code, reason = "lo lee la tanda que los pinta")]
+    /// El cajetin de gemma4 de esta ventana.
+    cajetin: crate::cajetin::Cajetin,
+    /// Los bloques de esta ventana: los apunta el lector de marcas que envuelve
+    /// la pty y los pinta `Display::draw`.
     registro: Arc<FairMutex<crate::bloques::Registro>>,
     cursor_blink_timed_out: bool,
     prev_bell_cmd: Option<Instant>,
@@ -179,6 +218,10 @@ impl WindowContext {
     ) -> Result<Self, Box<dyn Error>> {
         let mut pty_config = config.pty_config();
         options.terminal_options.override_pty_config(&mut pty_config);
+        // **Lo de Eclipse**: meterle a bash el guion de las marcas OSC 133. Sin
+        // el no hay bloques, y en una maquina donde el terminal se ha
+        // construido a mano ese guion no esta en `/etc/profile.d/`.
+        ponerle_las_marcas_a_bash(&mut pty_config);
 
         let preserve_title = options.window_identity.title.is_some();
 
@@ -265,6 +308,7 @@ impl WindowContext {
             message_buffer: Default::default(),
             window_config: Default::default(),
             search_state: Default::default(),
+            cajetin: crate::cajetin::Cajetin::nuevo(),
             event_queue: Default::default(),
             modifiers: Default::default(),
             occluded: Default::default(),
@@ -403,6 +447,11 @@ impl WindowContext {
             }
         }
 
+        // **Lo de Eclipse**: recoger lo que haya mandado el hilo del modelo.
+        // Va aqui, justo antes de pintar, y **sin bloquear**: lo que haya
+        // llegado se ve en este mismo fotograma, y lo que no, en el siguiente.
+        self.cajetin.atender();
+
         // Redraw the window.
         let terminal = self.terminal.lock();
         self.display.draw(
@@ -411,6 +460,7 @@ impl WindowContext {
             &self.message_buffer,
             &self.config,
             &mut self.search_state,
+            crate::display::Eclipse { registro: &self.registro, cajetin: &self.cajetin },
         );
     }
 
@@ -449,6 +499,8 @@ impl WindowContext {
             message_buffer: &mut self.message_buffer,
             inline_search_state: &mut self.inline_search_state,
             search_state: &mut self.search_state,
+            cajetin: &mut self.cajetin,
+            registro: &self.registro,
             modifiers: &mut self.modifiers,
             notifier: &mut self.notifier,
             display: &mut self.display,
