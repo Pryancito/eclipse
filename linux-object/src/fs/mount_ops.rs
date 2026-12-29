@@ -197,6 +197,19 @@ pub(crate) fn is_virtual_fstype(fstype: &str) -> bool {
         .any(|t| fstype.eq_ignore_ascii_case(t))
 }
 
+/// The types a mount makes a new, empty filesystem of in the initial
+/// namespace too.
+fn is_fresh_tmpfs(fstype: &str) -> bool {
+    fstype.eq_ignore_ascii_case("tmpfs") || fstype.eq_ignore_ascii_case("ramfs")
+}
+
+/// Is there a tmpfs mounted at `target` already?
+fn tmpfs_already_at(mounts: &[super::MountEntry], target: &str) -> bool {
+    mounts
+        .iter()
+        .any(|m| m.target == target && is_fresh_tmpfs(&m.fstype))
+}
+
 pub(crate) fn prepare_fs(
     fs: Arc<dyn FileSystem>,
     flags: usize,
@@ -324,6 +337,31 @@ pub fn mount_fs(
     // with ENODEV. This is what lets init's `mount -t proc proc /proc`
     // (and the other pseudo-fs mounts) succeed quietly rather than logging
     // "mounting proc on /proc failed: No such device".
+    // A tmpfs anywhere else is a fresh one, as in Linux: xfstests mounts
+    // one at its test and scratch directories, and a line in the table
+    // with the directory underneath unchanged answered every `stat` there
+    // with the root filesystem's device, and its files outlived the
+    // `umount`. Only a place the kernel already keeps a tmpfs at (`/tmp`,
+    // `/run`, `/dev/shm`...) is acknowledged as before, so init's own
+    // mounts there hide nothing the kernel put in them.
+    // (A target outside the namespace's tree -- a process whose root is
+    // not the namespace's -- is still only recorded.)
+    if is_fresh_tmpfs(fstype)
+        && !tmpfs_already_at(&ns.table().lock(), &target_norm)
+        && resolve_in(&ns, &target_norm).is_ok()
+    {
+        mount_pseudo_in(
+            &ns,
+            proc,
+            source.unwrap_or("none"),
+            &target_norm,
+            fstype,
+            flags,
+            data,
+        )?;
+        super::dcache::invalidate();
+        return Ok(());
+    }
     if is_virtual_fstype(fstype) {
         let opts = build_options_string(flags, data);
         let source = source.unwrap_or("none");

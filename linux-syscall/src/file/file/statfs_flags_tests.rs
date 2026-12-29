@@ -53,6 +53,12 @@ fn a_process(pid: KoID, top: &str) -> Arc<Process> {
     Process::create_with_fixed_id_ext(&ROOT_JOB, pid, top, lp).unwrap()
 }
 
+/// The type every mount here is made with: one this kernel records and
+/// makes nothing for, so the files the process put under each mount point
+/// are still there to ask about. A tmpfs is a fresh filesystem now, as in
+/// Linux, and would hide them.
+const LINE_FSTYPE: &str = "debugfs";
+
 /// A NUL-terminated copy of `s`.
 fn c(s: &str) -> String {
     format!("{}\0", s)
@@ -64,7 +70,7 @@ fn ptr(s: &Option<String>) -> UserInPtr<u8> {
 
 /// A tmpfs on `target` with `flags`.
 async fn tmpfs(sys: &Syscall<'_>, target: &str, flags: usize) {
-    let (source, target, fstype) = (Some(c("sf")), Some(c(target)), Some(c("tmpfs")));
+    let (source, target, fstype) = (Some(c("sf")), Some(c(target)), Some(c(LINE_FSTYPE)));
     let got = sys
         .sys_mount(ptr(&source), ptr(&target), ptr(&fstype), flags, ptr(&None))
         .await;
@@ -278,4 +284,38 @@ fn nosuid_nodev_and_noexec_are_each_their_own_bit() {
             Ok(ST_VALID | ST_RELATIME | ST_NOEXEC)
         ]
     );
+}
+
+/// A tmpfs mounted where the kernel keeps none is a filesystem of its own,
+/// as in Linux: what the directory held is hidden under it, and what is
+/// made in it goes with the `umount`. It was a line in the table over the
+/// same directory, so xfstests found its test mount "not a tmpfs" (the
+/// root's device and statfs) and its files outlived every unmount.
+#[test]
+fn a_tmpfs_is_a_new_filesystem_and_its_files_go_with_it() {
+    const O_CREAT: usize = 0o100;
+    let proc = a_process(45_637, "sf_t");
+    let got = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let open = |path: &str, flags: usize| {
+                let path = Some(c(path));
+                sys.sys_openat(FileDesc::CWD, ptr(&path), flags, 0o644)
+                    .map(|fd| sys.sys_close(FileDesc::from(fd)))
+                    .is_ok()
+            };
+            let (source, target, fstype) = (Some(c("t")), Some(c("/sf_t/n")), Some(c("tmpfs")));
+            let mounted = sys
+                .sys_mount(ptr(&source), ptr(&target), ptr(&fstype), 0, ptr(&None))
+                .await;
+            let hidden = !open("/sf_t/n/f", 0);
+            let made = open("/sf_t/n/new", O_CREAT);
+            umount(sys, "/sf_t/n");
+            (mounted, hidden, made, open("/sf_t/n/f", 0), open("/sf_t/n/new", 0))
+        })
+    });
+    assert_eq!(got.0, Ok(0));
+    assert!(got.1, "the file under the mount point shows through the tmpfs");
+    assert!(got.2, "a file cannot be made in the tmpfs");
+    assert!(got.3, "the file under the mount point is gone after the umount");
+    assert!(!got.4, "the tmpfs's file outlived the umount");
 }

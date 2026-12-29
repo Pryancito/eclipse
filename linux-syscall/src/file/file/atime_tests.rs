@@ -52,6 +52,12 @@ fn a_process(pid: KoID, top: &str, names: &[&str]) -> (Arc<Process>, Arc<dyn INo
     (proc, top_dir)
 }
 
+/// The type every mount here is made with: one this kernel records and
+/// makes nothing for, so the files the process put under each mount point
+/// are still there to ask about. A tmpfs is a fresh filesystem now, as in
+/// Linux, and would hide them.
+const LINE_FSTYPE: &str = "debugfs";
+
 /// A NUL-terminated copy of `s`.
 fn c(s: &str) -> String {
     format!("{}\0", s)
@@ -63,7 +69,7 @@ fn ptr(s: &Option<String>) -> UserInPtr<u8> {
 
 /// `mount -t tmpfs -o <data> sf <target>` with `flags`.
 async fn tmpfs(sys: &Syscall<'_>, target: &str, flags: usize, data: Option<&str>) -> SysResult {
-    let (source, target, fstype) = (Some(c("sf")), Some(c(target)), Some(c("tmpfs")));
+    let (source, target, fstype) = (Some(c("sf")), Some(c(target)), Some(c(LINE_FSTYPE)));
     let data = data.map(c);
     sys.sys_mount(ptr(&source), ptr(&target), ptr(&fstype), flags, ptr(&data))
         .await
