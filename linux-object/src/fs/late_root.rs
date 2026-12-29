@@ -168,6 +168,7 @@ fn switch_to(b: &Boot) -> LxResult<String> {
         b.pseudo.devfs.clone(),
         b.pseudo.tmp.clone(),
         b.pseudo.run.clone(),
+        true,
     );
     let new: Arc<dyn INode> = root;
     let mut moved = 0usize;

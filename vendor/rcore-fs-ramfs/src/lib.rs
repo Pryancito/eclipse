@@ -593,6 +593,9 @@ pub struct RamFS {
     /// cross-directory renames on `s_vfs_rename_mutex` for exactly this, and
     /// so does this. Taken before any inode lock, and by nothing else.
     rename: spin::Mutex<()>,
+    /// Every inode of this mount by number, for `open_by_handle_at`
+    /// (`shmem_fh_to_dentry`). Each one takes itself out as it goes.
+    by_ino: Mutex<BTreeMap<usize, Weak<LockedINode>>>,
 }
 
 impl FileSystem for RamFS {
@@ -678,13 +681,18 @@ impl RamFS {
             fs: Weak::default(),
             xattrs: BTreeMap::new(),
             flags: 0,
+            btime: now(),
             _counted: InodeCount::root(),
         })));
         let fs = Arc::new(RamFS {
             root,
             limit,
             rename: spin::Mutex::new(()),
+            by_ino: Mutex::new(BTreeMap::new()),
         });
+        fs.by_ino
+            .lock()
+            .insert(fs.root.0.read().extra.inode, Arc::downgrade(&fs.root));
         let mut root = fs.root.0.write();
         root.parent = Arc::downgrade(&fs.root);
         root.this = Arc::downgrade(&fs.root);
@@ -726,12 +734,17 @@ struct RamFSINode {
     /// The `chattr` flags a tmpfs keeps (`FS_FL_USER_MODIFIABLE` of
     /// `shmem_fileattr_set`): immutable, append-only, nodump, noatime.
     flags: u32,
+    /// When it was made (`statx` `STATX_BTIME`, as shmem's `i_crtime`).
+    btime: Timespec,
     /// Its place among [`RAMFS_INODES`], given back when it goes.
     _counted: InodeCount,
 }
 
 impl Drop for RamFSINode {
     fn drop(&mut self) {
+        if let Some(fs) = self.fs.upgrade() {
+            fs.by_ino.lock().remove(&self.extra.inode);
+        }
         if !self.xattrs.is_empty() {
             xattr_gone(self.extra.dev, self.extra.inode);
         }
@@ -948,6 +961,25 @@ impl RamFSINode {
 impl INode for LockedINode {
     fn fs_flags(&self) -> Option<u32> {
         Some(self.0.read().flags)
+    }
+
+    fn birth_time(&self) -> Option<Timespec> {
+        Some(self.0.read().btime)
+    }
+
+    fn find_by_ino(&self, ino: usize) -> Option<Result<Arc<dyn INode>>> {
+        let fs = self.0.read().fs.upgrade()?;
+        // The weak reference comes out before it is upgraded: the last
+        // strong one dropped with the map locked would deadlock in `Drop`.
+        let weak = fs.by_ino.lock().get(&ino).cloned();
+        let found = weak.and_then(|w| w.upgrade());
+        // `ilookup`: an inode still alive is found, a file unlinked but
+        // held open too (generic/467); one nobody holds any more is stale.
+        Some(
+            found
+                .map(|n| n as Arc<dyn INode>)
+                .ok_or(FsError::EntryNotFound),
+        )
     }
 
     fn set_fs_flags(&self, flags: u32) -> Option<Result<()>> {
@@ -1229,9 +1261,14 @@ impl INode for LockedINode {
                 fs: Weak::clone(&file.fs),
                 xattrs: BTreeMap::new(),
                 flags: 0,
+                btime: at,
                 _counted: counted,
             })));
             temp_file.0.write().this = Arc::downgrade(&temp_file);
+            if let Some(fs) = file.fs.upgrade() {
+                let ino = temp_file.0.read().extra.inode;
+                fs.by_ino.lock().insert(ino, Arc::downgrade(&temp_file));
+            }
             file.children
                 .insert(String::from(name), Arc::clone(&temp_file));
             Ok(temp_file)
@@ -1907,6 +1944,39 @@ mod tests {
         let mut buf = [1u8; 8];
         f.read_at(0, &mut buf).unwrap();
         assert_eq!(buf, [0u8; 8]);
+    }
+
+    #[test]
+    fn an_inode_is_found_by_its_number_while_someone_holds_it() {
+        let _g = shared();
+        let fs = RamFS::new();
+        let root = fs.root_inode();
+        let f = file_at(&root, "f");
+        let n = ino(&f);
+        assert_eq!(ino(&root.find_by_ino(n).unwrap().unwrap()), n);
+        assert_eq!(
+            ino(&f.find_by_ino(ino(&root)).unwrap().unwrap()),
+            ino(&root)
+        );
+        root.unlink("f").unwrap();
+        assert!(
+            root.find_by_ino(n).unwrap().is_ok(),
+            "held open, it is found"
+        );
+        drop(f);
+        assert!(matches!(
+            root.find_by_ino(n),
+            Some(Err(FsError::EntryNotFound))
+        ));
+        assert!(
+            fs.by_ino.lock().get(&n).is_none(),
+            "a dropped inode leaves the map"
+        );
+        let other = RamFS::new();
+        assert!(matches!(
+            other.root_inode().find_by_ino(ino(&root)),
+            Some(Err(_))
+        ));
     }
 
     #[test]

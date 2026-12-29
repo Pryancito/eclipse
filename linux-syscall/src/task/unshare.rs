@@ -64,6 +64,8 @@ pub(super) struct Sharing {
     /// Its address space is another process's too (a `vfork` child before
     /// its `execve`, a `clone(CLONE_VM)` one).
     pub(super) memory: bool,
+    /// It has a `SEM_UNDO` list (a `semop` with `SEM_UNDO` made one).
+    pub(super) undo_list: bool,
     /// Its signal handlers are another process's too (`CLONE_SIGHAND`).
     pub(super) sighand: bool,
 }
@@ -89,15 +91,21 @@ pub(super) fn unshare_plan(flags: usize, sharing: Sharing) -> LxResult<bool> {
         f |= CloneFlags::THREAD | CloneFlags::FS;
     }
     // Where its children go is the process's here, not one thread's as on
-    // Linux: only a process with one thread has it alone.
-    // So are its UTS and IPC namespaces; and a namespace of IPC objects of
-    // its own ends the undo list it had in the old one (`unshare`:
-    // `CLONE_NEWIPC` implies `CLONE_SYSVSEM`).
-    if f.intersects(CloneFlags::NEWPID | NSPROXY_FLAGS) {
+    // Linux: only a process with one thread has it alone. The UTS, IPC and
+    // cgroup namespaces are the thread's, as on Linux
+    // (`LinuxThread::nsproxy`). A namespace of IPC objects of its own ends
+    // the undo list it had in the old one (`unshare`: `CLONE_NEWIPC`
+    // implies `CLONE_SYSVSEM`).
+    if f.contains(CloneFlags::NEWPID) {
         f |= CloneFlags::THREAD;
     }
     if f.contains(CloneFlags::NEWIPC) {
         f |= CloneFlags::SYSVSEM;
+    }
+    // The undo list is the process's here: a thread of several can leave
+    // it only while there is none, when there is nothing to leave.
+    if f.contains(CloneFlags::SYSVSEM) && sharing.threads && !sharing.undo_list {
+        f.remove(CloneFlags::SYSVSEM);
     }
     if f.contains(CloneFlags::VM) {
         f |= CloneFlags::SIGHAND;
@@ -122,6 +130,7 @@ impl Syscall<'_> {
         let sharing = Sharing {
             threads: proc.thread_count() > 1,
             memory: proc.shares_address_space(),
+            undo_list: self.linux_process().semaphores_undo_list(),
             sighand: self.linux_process().shares_signal_actions(),
         };
         let undo = unshare_plan(flags, sharing)?;
@@ -172,10 +181,16 @@ impl Syscall<'_> {
             self.linux_process().semaphores_unshare();
         }
         if new_uts || new_ipc || new_cgroup {
-            let copy = lp
-                .nsproxy()
-                .copied((new_uts, new_ipc, new_cgroup), &lp.user_ns());
-            lp.set_nsproxy(copy);
+            let thread: &Thread = self.thread;
+            let now = linux_object::process::thread_nsproxy(thread)
+                .unwrap_or_else(|| lp.nsproxy());
+            let copy = now.copied((new_uts, new_ipc, new_cgroup), &lp.user_ns());
+            if sharing.threads {
+                thread.lock_linux().nsproxy = Some(copy);
+            } else {
+                thread.lock_linux().nsproxy = None;
+                lp.set_nsproxy(copy);
+            }
         }
         Ok(0)
     }

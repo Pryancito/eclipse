@@ -57,7 +57,7 @@ mod pid_ns;
 pub use pid_ns::{PidNamespace, PidNumber};
 mod nsproxy;
 mod pid_ns_reaper;
-pub use nsproxy::{current_nsproxy, NsProxy};
+pub use nsproxy::{current_nsproxy, thread_nsproxy, NsProxy};
 use pid_ns_reaper::{live_init, nearest_live_subreaper, ns_reaper, reaper_for, zap_pid_ns_if_init};
 mod user_ns;
 pub use user_ns::{IdKind, UserNamespace, OVERFLOW_ID};
@@ -2435,10 +2435,10 @@ impl LinuxProcess {
         if same_thread_group {
             return true;
         }
-        if caller.capable(CAP_SYS_PTRACE) {
-            return true;
-        }
-        holds_every_id_of(caller.ruid, caller.rgid, target) && target_dumpable == SUID_DUMP_USER
+        let ok = caller.capable(CAP_SYS_PTRACE)
+            || (holds_every_id_of(caller.ruid, caller.rgid, target)
+                && target_dumpable == SUID_DUMP_USER);
+        ok && commoncap_ptrace_ok(caller, target, false)
     }
 
     /// Whether `caller` may READ what `target` is doing: its environment, its
@@ -2475,10 +2475,10 @@ impl LinuxProcess {
         if same_thread_group {
             return true;
         }
-        if caller.capable(CAP_SYS_PTRACE) {
-            return true;
-        }
-        holds_every_id_of(caller.fsuid, caller.fsgid, target) && target_dumpable == SUID_DUMP_USER
+        let ok = caller.capable(CAP_SYS_PTRACE)
+            || (holds_every_id_of(caller.fsuid, caller.fsgid, target)
+                && target_dumpable == SUID_DUMP_USER);
+        ok && commoncap_ptrace_ok(caller, target, true)
     }
 
     /// The three rules `do_prlimit` applies to a new limit, and the fourth
@@ -5459,6 +5459,22 @@ fn discards_when_pending(handler: usize, sig: LinuxSignal) -> bool {
         return true;
     }
     handler == SIG_DFL && signal_default_action_ignores(sig)
+}
+
+/// `cap_ptrace_access_check`: past the uid rules, a caller in the target's
+/// user namespace must hold every capability the target may use (its
+/// effective set for a `FSCREDS` check, its permitted one for `REALCREDS`);
+/// any other needs `CAP_SYS_PTRACE` over the target's namespace. A process
+/// that went into a user namespace of its own keeps its uids, and without
+/// this it could still take the files of the processes it left behind.
+fn commoncap_ptrace_ok(caller: &Credentials, target: &Credentials, fscreds: bool) -> bool {
+    let caller_caps = if fscreds {
+        caller.caps.effective
+    } else {
+        caller.caps.permitted
+    };
+    (Arc::ptr_eq(&caller.user_ns, &target.user_ns) && target.caps.permitted & !caller_caps == 0)
+        || caller.ns_capable(&target.user_ns, CAP_SYS_PTRACE)
 }
 
 /// `flush_signal_handlers(t, force_default = 0)` (kernel/signal.c), what an

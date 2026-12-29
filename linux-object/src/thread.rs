@@ -1386,6 +1386,12 @@ pub struct LinuxThread {
     /// the memory has the structure at the same place; a new thread starts
     /// without one, and `execve` drops it.
     pub rseq: Option<rseq::RseqArea>,
+    /// The UTS, IPC and cgroup namespaces this thread moved into with an
+    /// `unshare` of its own while the process had other threads: `None` is
+    /// the process's ([`crate::process::LinuxProcess::nsproxy`]). A new
+    /// thread starts in its creator's; a forked child's process is put in
+    /// them.
+    pub nsproxy: Option<crate::process::NsProxy>,
     /// The entries of the pending signals in `signals`: who sent a `kill`,
     /// which child a `SIGCHLD` is about, each `sigqueue` value of a real-time
     /// signal sent more than once. Read by [`Self::take_siginfo`].
@@ -1701,6 +1707,7 @@ impl LinuxThread {
             ioprio: 0,
             mempolicy: Default::default(),
             rseq: None,
+            nsproxy: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
@@ -1764,6 +1771,11 @@ impl LinuxThread {
                 None
             } else {
                 self.rseq
+            },
+            nsproxy: if shares_address_space {
+                self.nsproxy.clone()
+            } else {
+                None
             },
             // `dup_task_struct()` copies the whole task, name included, and
             // nothing in `copy_process` resets it: a thread, or a child, is
@@ -1858,6 +1870,8 @@ impl LinuxThread {
             // `execve`: the policy is the task's, not the image's.
             mempolicy: _,
             rseq,
+            // `execve` keeps the task's namespaces.
+            nsproxy: _,
             // Pending signals survive `execve`, and what went with them too.
             queue: _,
             handling_info: _,
@@ -2174,6 +2188,7 @@ mod signal_delivery_tests {
             ioprio: IDLE_IOPRIO,
             mempolicy: Default::default(),
             rseq: None,
+            nsproxy: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
@@ -3342,6 +3357,7 @@ mod exec_reset_tests {
             ioprio: IDLE_IOPRIO,
             mempolicy: Default::default(),
             rseq: None,
+            nsproxy: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
@@ -3537,6 +3553,7 @@ mod clone_inheritance_tests {
             ioprio: IDLE_IOPRIO,
             mempolicy: Default::default(),
             rseq: None,
+            nsproxy: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
