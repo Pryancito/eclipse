@@ -2477,6 +2477,41 @@ fn the_kde_standins_toggle_and_fall_back_to_what_is_installed() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// **El terminal por defecto sigue siendo foot, y se puede cambiar sin
+/// reconstruir nada.**
+///
+/// LunarTerm va en la imagen desde que `linux/lunarterm.rs` existe, pero ser
+/// EL terminal del escritorio es otra cosa y la decide Moebius: hasta
+/// entonces, lo que hay es `ECLIPSE_TERMINAL`, que cambia de golpe los
+/// atajos, el menu y el lanzador del panel, porque todos pasan por este
+/// envoltorio.
+#[test]
+fn el_envoltorio_del_terminal_obedece_a_eclipse_terminal_y_por_defecto_abre_foot() {
+    let dir = look_rootfs("terminal-preferido");
+    super::write_terminal_wrapper(&dir);
+    let script = dir.join("usr/local/bin/eclipse-terminal");
+    let texto = fs::read_to_string(&script).unwrap();
+    // Parsea como sh: un envoltorio roto deja el escritorio sin terminal.
+    if let Ok(status) = std::process::Command::new("sh")
+        .arg("-n")
+        .arg(&script)
+        .status()
+    {
+        assert!(status.success(), "eclipse-terminal does not parse as sh");
+    }
+    assert!(texto.contains("ECLIPSE_TERMINAL"), "{texto}");
+    assert!(
+        texto.contains("exec \"$ECLIPSE_TERMINAL\" \"$@\""),
+        "{texto}"
+    );
+    // Y el orden: lo pedido por nombre se mira ANTES que foot, o la variable
+    // no cambiaria nada.
+    let pedido = texto.find("ECLIPSE_TERMINAL").unwrap();
+    let foot = texto.find("command -v foot").unwrap();
+    assert!(pedido < foot, "foot se mira antes que lo que se pidio");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Both GTK major versions read their own settings file, so a toolkit
 /// left out comes up in the light theme next to a dark session.
 #[test]
