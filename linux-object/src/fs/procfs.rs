@@ -662,6 +662,9 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     rest[6 - 5] = session;
     rest[7 - 5] = tty_nr;
     rest[8 - 5] = tpgid;
+    // Field 9, `task->flags`: a zombie has run `do_exit`, which set
+    // `PF_EXITING` (gVisor `ZombieIsExiting`).
+    rest[9 - 5] = if matches!(state, 'Z' | 'X') { PF_EXITING } else { 0 };
     rest[10 - 5] = minflt;
     rest[11 - 5] = cminflt;
     rest[14 - 5] = utime;
@@ -701,6 +704,9 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     out.push('\n');
     out
 }
+
+/// `PF_EXITING`, in field 9 of a stat line.
+const PF_EXITING: i64 = 0x4;
 
 /// The page size `/proc` reports memory in.
 ///

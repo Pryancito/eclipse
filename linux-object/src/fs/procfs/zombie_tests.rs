@@ -49,6 +49,9 @@ fn a_zombie_has_its_directory_until_it_is_reaped() {
         "{}",
         stat
     );
+    // Field 9 has `PF_EXITING` (gVisor `ZombieIsExiting`).
+    let flags: u64 = after_name.split(' ').nth(6).unwrap().parse().unwrap();
+    assert_ne!(flags & 0x4, 0, "{}", stat);
     assert_eq!(
         read(pid, ProcPidFileKind::Cmdline).unwrap(),
         "",
