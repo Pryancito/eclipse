@@ -71,15 +71,14 @@ impl Syscall<'_> {
             return Err(LxError::EOPNOTSUPP);
         }
         let name = alloc::format!(".#tmpfile.{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let create_mode = proc.apply_umask(super::dir::create_perm(mode));
+        let create_mode = proc.create_mode(&dir_metadata, super::dir::create_perm(mode));
         let inode = dir.create(&name, FileType::File, create_mode as u32)?;
         proc.initialize_created_metadata(&inode, Some(&dir_metadata), create_mode, false)?;
         dir.unlink(&name)?;
         linux_object::fs::dcache_invalidate_name(&dir, &name);
         let metadata = inode.metadata()?;
-        let open = OpenFlags::from_bits_truncate(
-            flags & !(O_TMPFILE_BIT | OpenFlags::DIRECTORY.bits()),
-        );
+        let open =
+            OpenFlags::from_bits_truncate(flags & !(O_TMPFILE_BIT | OpenFlags::DIRECTORY.bits()));
         if !open.contains(OpenFlags::EXCLUSIVE) {
             let mut linkable = LINKABLE.lock();
             linkable.retain(|_, w| w.strong_count() > 0);

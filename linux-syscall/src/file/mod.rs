@@ -5,6 +5,7 @@ use bitflags::bitflags;
 use linux_object::fs::vfs::{FileType, FsError};
 use linux_object::fs::*;
 
+mod aio;
 mod ctty;
 mod dir;
 mod drm_prime;
@@ -12,8 +13,8 @@ mod fd;
 mod fills_read;
 mod fown;
 mod hunter_gate;
-pub(crate) mod io_count;
 pub(crate) mod inotify_hooks;
+pub(crate) mod io_count;
 mod openat2;
 mod tmpfile;
 /// The `struct itimerspec` of the `timerfd` calls, shared with the i386

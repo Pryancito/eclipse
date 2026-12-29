@@ -722,6 +722,18 @@ impl Syscall<'_> {
                     .await
             }
             Sys::EVENTFD2 => self.sys_eventfd2(a0 as u32, a1),
+            Sys::IO_SETUP => self.sys_io_setup(a0 as u32, a1.into()),
+            Sys::IO_DESTROY => self.sys_io_destroy(a0),
+            Sys::IO_SUBMIT => self.sys_io_submit(a0, a1 as isize, a2).await,
+            Sys::IO_CANCEL => self.sys_io_cancel(a0, a1, a2),
+            Sys::IO_GETEVENTS => {
+                self.sys_io_getevents(a0, a1 as isize, a2 as isize, a3, a4)
+                    .await
+            }
+            Sys::IO_PGETEVENTS => {
+                self.sys_io_getevents(a0, a1 as isize, a2 as isize, a3, a4)
+                    .await
+            }
             // Legacy `inotify_init` exists only in the x86_64 table; the generic
             // ABI (aarch64/riscv64) provides only `inotify_init1`.
             #[cfg(target_arch = "x86_64")]

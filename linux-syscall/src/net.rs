@@ -669,6 +669,9 @@ fn build_recv_cmsgs(cmsg: CmsgLayout, fds: &[i32], creds: Option<&[u8; 12]>) -> 
     ctl.buf
 }
 
+/// `NETLINK_AUDIT` (`include/uapi/linux/netlink.h`).
+const NETLINK_AUDIT: usize = 9;
+
 impl Syscall<'_> {
     /// creates an endpoint for communication and returns a file descriptor that refers to that endpoint.
     pub fn sys_socket(&mut self, domain: usize, _type: usize, protocol: usize) -> SysResult {
@@ -803,6 +806,17 @@ impl Syscall<'_> {
                 if protocol_num == linux_object::net::uevent::NETLINK_KOBJECT_UEVENT =>
             {
                 Arc::new(linux_object::net::uevent::UeventSocket::new(socket_type))
+            }
+            // `NETLINK_AUDIT`: there is no audit subsystem, and a kernel built
+            // without one answers `EPROTONOSUPPORT` (`netlink_create` finds no
+            // such protocol). libaudit takes exactly that as "no audit here";
+            // the route socket this used to fall into answered its first
+            // message `EOPNOTSUPP`, which libpam took for a failure and every
+            // `su` was "System error".
+            (Domain::AF_NETLINK, SocketType::SOCK_RAW | SocketType::SOCK_DGRAM, _)
+                if protocol_num == NETLINK_AUDIT =>
+            {
+                return Err(LxError::EPROTONOSUPPORT);
             }
             // AF_NETLINK sockets for interface/address discovery (iproute-style)
             (Domain::AF_NETLINK, SocketType::SOCK_RAW, _)
