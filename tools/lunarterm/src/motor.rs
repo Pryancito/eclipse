@@ -30,7 +30,7 @@ use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener, OnResize, WindowSize};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty::{self, EventedPty, EventedReadWrite, Options, Shell};
 use alacritty_terminal::vte::ansi::Processor;
 
@@ -327,6 +327,21 @@ impl Motor {
         let rejilla = self.term.grid();
         let desde = rejilla.history_size();
         (desde, desde + rejilla.screen_lines())
+    }
+
+    /// Como pide el terminal las teclas de movimiento ahora mismo.
+    ///
+    /// Lo enciende el programa que corre dentro con `DECCKM` (`ESC [ ? 1 h`),
+    /// y lo encienden readline, vim y casi todo. Mandar siempre `ESC [ A`
+    /// hace que una flecha escriba una letra dentro de un editor, asi que
+    /// quien traduce la tecla tiene que preguntarlo **en cada tecla**, no al
+    /// arrancar.
+    pub fn modo_de_cursor(&self) -> crate::teclado::Modo {
+        if self.term.mode().contains(TermMode::APP_CURSOR) {
+            crate::teclado::Modo::Aplicacion
+        } else {
+            crate::teclado::Modo::Normal
+        }
     }
 
     /// El texto de una fila **absoluta**, si cae en lo que se esta viendo.

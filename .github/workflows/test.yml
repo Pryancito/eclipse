@@ -534,8 +534,17 @@ jobs:
           # static musl binary like every other lunar*, and `openpty` under
           # static musl is exactly the kind of thing that compiles on gnu and
           # stops here.
-          LUNARTERM_EXIGE_BASH=1 \
-            cargo test --manifest-path tools/lunarterm/Cargo.toml
+          #
+          # And since the terminal has a WINDOW (29-dic), one of its tests is
+          # the whole path at once: sway (installed above, for lunui) gives it
+          # a compositor, a virtual keyboard types `echo hola` into the window,
+          # and what is checked is that bash ran it, that the OSC 133 mark
+          # closed the block with exit code 0 and that what the control shows
+          # carries the output. In serial, because those tests put
+          # `WAYLAND_DISPLAY` in the process environment, same as lunui's.
+          LUNARTERM_EXIGE_BASH=1 LUNUI_EXIGE_COMPOSITOR=1 \
+            cargo test --manifest-path tools/lunarterm/Cargo.toml \
+            -- --test-threads=1
           cargo build --manifest-path tools/lunarterm/Cargo.toml \
             --target x86_64-unknown-linux-musl
           # eclipse-dbusd, the session message bus: another standalone package

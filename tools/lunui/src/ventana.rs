@@ -26,6 +26,7 @@
 //!   cuando le dejan: sin eso se abriria de 0x0 y no se veria nada.
 
 use crate::plataforma::{Boton, Error, Puntero, Tecla};
+use crate::techo::Concha;
 use crate::teclas::Teclado;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::delegate_registry;
@@ -355,6 +356,26 @@ impl Ventana {
     /// Se lleva lo que el teclado ha hecho desde la ultima vez.
     pub fn eventos_de_teclas(&mut self) -> Vec<Tecla> {
         std::mem::take(&mut self.estado.teclas)
+    }
+}
+
+/// La ventana, vista como la concha que el techo de FerroUI pide debajo.
+///
+/// Es una capa de traduccion y nada mas: cada metodo es el de la ventana con
+/// el nombre que usa el techo, igual que el del panel. Lo propio de una
+/// ventana -- el titulo, el marco, la cruz, la pantalla completa -- no esta
+/// aqui a proposito: se pide por `techo.concha()`.
+impl Concha for Ventana {
+    fn escala(&self) -> i32 {
+        Ventana::escala(self)
+    }
+
+    fn medida(&self) -> (u32, u32) {
+        Ventana::medida(self)
+    }
+
+    fn pintar(&mut self, pintor: &mut dyn FnMut(&mut [u8], u32, u32)) -> Result<(), Error> {
+        Ventana::pintar(self, |lienzo, ancho, alto| pintor(lienzo, ancho, alto))
     }
 }
 
