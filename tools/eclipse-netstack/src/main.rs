@@ -1057,7 +1057,12 @@ fn carried(host: &Arc<Host>, msgs: &[Msg], data: &mut Vec<u8>) -> bool {
         return false;
     }
     let mut shared = locked(&host.shared);
-    let hold = shared.answering && shared.stack.device().has_frames();
+    // The own TCP keeps the acknowledgement itself (delayed, to go with
+    // the answer, as Linux's ping-pong mode does): the turn holds as if
+    // it had one, or the next answer's turn waits on the card without a
+    // limit, which under QEMU left one echo in two 250 us late.
+    let kept = shared.stack.device().has_frames() || netstack::socks::own::on();
+    let hold = shared.answering && kept;
     // Until a program sends again.
     shared.answering &= !hold;
     hold
@@ -1416,9 +1421,12 @@ fn serve_sockets(kernel: Arc<Kernel>) {
             // The kernel's watch asking whether this thread still reads:
             // the same back at once, from the thread it asks of.
             let header = parse_header(said);
-            if matches!(header, Some((OP_PING | OP_CARDS, _))) {
+            if matches!(header, Some((OP_PING | OP_CARDS | OP_KNOBS, _))) {
                 if matches!(header, Some((OP_PING, _))) {
                     let _ = kernel.channel.write(said, &[]);
+                } else if matches!(header, Some((OP_KNOBS, _))) {
+                    // The TCP's knobs of `/proc/sys/net`, one changed.
+                    netstack::socks::own::set_knobs(&said[16.min(said.len())..]);
                 } else {
                     // A card a program made is up: borrowed, and a stack
                     // of its own from now on.
@@ -1494,6 +1502,8 @@ fn serve_sockets(kernel: Arc<Kernel>) {
 /// The kernel's word that a card was made (a TUN or TAP interface that
 /// came up) and is there to be borrowed.
 const OP_CARDS: u32 = 42;
+/// `linux-object/src/net/user_stack.rs` `OP_KNOBS`.
+const OP_KNOBS: u32 = 43;
 
 /// Borrow the cards the kernel has to lend that this process does not
 /// have yet, each a stack of its own in the place of a card that is gone
