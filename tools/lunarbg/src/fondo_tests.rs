@@ -1,11 +1,11 @@
 use super::*;
 
-/// Las tres formas del ajuste se leen, y lo que no se entiende deja el tema.
+/// Las cuatro formas del ajuste se leen, y lo que no se entiende deja el tema.
 ///
 /// Lo último es lo que importa: un fondo mal escrito tiene que dejar el
 /// escritorio como estaba, no en negro.
 #[test]
-fn las_tres_formas_se_leen_y_lo_demas_deja_el_tema() {
+fn las_cuatro_formas_se_leen_y_lo_demas_deja_el_tema() {
     assert_eq!(de_valor("tema"), Some(Fondo::Tema));
     assert_eq!(de_valor("TEMA"), Some(Fondo::Tema), "como se escriba");
     assert_eq!(
@@ -27,7 +27,6 @@ fn las_tres_formas_se_leen_y_lo_demas_deja_el_tema() {
         // un servicio del arranque eso no es ningún sitio en particular.
         "imagen:foto.png",
         "imagen:",
-        "corona",
     ] {
         assert_eq!(de_valor(malo), None, "«{malo}» no se entiende");
     }
@@ -35,13 +34,14 @@ fn las_tres_formas_se_leen_y_lo_demas_deja_el_tema() {
     assert_eq!(de_texto("origen=azul\n"), None);
 }
 
-/// `corona` todavía no se entiende, **y ese es el acuerdo**: cuando LunUI lo
-/// traiga será otro valor de ESTA clave, no otro mecanismo.
-///
-/// El test está para que quien lo añada lo añada aquí y no en un fichero nuevo.
+/// Corona es **otro valor de ESTA clave**, que es como se acordó con el hilo
+/// de LunarAI cuando todavía no existía: no un mecanismo aparte ni un fichero
+/// nuevo, para que el agente sólo tenga que saber poner `origen=`.
 #[test]
-fn corona_sera_otro_valor_de_esta_misma_clave() {
-    assert_eq!(de_valor("corona"), None);
+fn corona_es_otro_valor_de_esta_misma_clave() {
+    assert_eq!(de_valor("corona"), Some(Fondo::Corona));
+    assert_eq!(de_valor("CORONA"), Some(Fondo::Corona), "como se escriba");
+    assert_eq!(de_texto("origen=corona\n"), Some(Fondo::Corona));
     assert_eq!(CLAVE, "origen");
     assert_eq!(FICHERO, "/etc/eclipse/wallpaper");
 }
@@ -76,6 +76,7 @@ fn lo_escrito_se_vuelve_a_leer() {
         Fondo::Color(0, 0, 0),
         Fondo::Color(0xff, 0x7f, 0x01),
         Fondo::Imagen(PathBuf::from("/root/Imagenes/foto.png")),
+        Fondo::Corona,
     ] {
         let v = como_valor(&f);
         assert_eq!(de_valor(&v), Some(f.clone()), "ida y vuelta de {v}");

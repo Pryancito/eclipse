@@ -105,7 +105,11 @@ pub fn moon_name(age: f64, lang: Lang) -> &'static str {
 /// the real clock otherwise.
 fn wall(t_ms: u64) -> i64 {
     static FIXED: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
-    let fixed = *FIXED.get_or_init(|| std::env::var("LUNARBG_TIME").ok().and_then(|v| v.trim().parse().ok()));
+    let fixed = *FIXED.get_or_init(|| {
+        std::env::var("LUNARBG_TIME")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    });
     match fixed {
         Some(t0) => t0 + (t_ms / 1000) as i64,
         None => std::time::SystemTime::now()
@@ -222,7 +226,13 @@ pub(super) fn frame(pb: &mut PixBuf, lay: &Layout, t_ms: u64) {
         // current second lit.
         for k in 0..60 {
             let (x, y) = at(R_DOTS, up + k as f32 * 6.0);
-            let (r, a) = if k == ss { (1.4, 0.95) } else if k % 5 == 0 { (1.0, 0.45) } else { (0.7, 0.25) };
+            let (r, a) = if k == ss {
+                (1.4, 0.95)
+            } else if k % 5 == 0 {
+                (1.0, 0.45)
+            } else {
+                (0.7, 0.25)
+            };
             pb.dot(x, y, r * px, cyan, a);
         }
 
@@ -289,7 +299,11 @@ pub(super) fn frame(pb: &mut PixBuf, lay: &Layout, t_ms: u64) {
 impl PixBuf<'_> {
     /// Solid anti-aliased disc (an ellipse on a squeezed output, like every
     /// circle here), by scanline span.
-    fn disc(&mut self, cx: f32, cy: f32, r: f32, c: Rgb, alpha: f32) {
+    ///
+    /// `pub(super)` porque la cara de **Corona** pinta con el la luna de su
+    /// eclipse: es el mismo disco, y copiarlo alli daria dos antialiasings que
+    /// se verian distintos en la misma pantalla.
+    pub(super) fn disc(&mut self, cx: f32, cy: f32, r: f32, c: Rgb, alpha: f32) {
         let (y0, y1) = self.clip_span_y(cy, r + 1.0);
         for y in y0..y1 {
             let dy = y as f32 - cy;
@@ -311,12 +325,24 @@ impl PixBuf<'_> {
 
     /// An arc without the cosmic scene's glowing end dots: a plain stroke.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn sweep(&mut self, cx: f32, cy: f32, r: f32, start: f32, span: f32, t: f32, c: Rgb, a: f32) {
+    pub(super) fn sweep(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        start: f32,
+        span: f32,
+        t: f32,
+        c: Rgb,
+        a: f32,
+    ) {
         // One segment per 3 degrees, so a long arc stays round.
         let segs = ((span.abs() / 3.0).ceil() as usize).max(4);
         let sx = self.sx;
         let at = |k: usize| {
-            let (sin, cos) = (start + span * k as f32 / segs as f32).to_radians().sin_cos();
+            let (sin, cos) = (start + span * k as f32 / segs as f32)
+                .to_radians()
+                .sin_cos();
             (cx + cos * r * sx, cy + sin * r)
         };
         for k in 0..segs {
@@ -336,7 +362,15 @@ impl PixBuf<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn glyph_vector(&mut self, ch: char, gx: f32, gy: f32, scale: usize, c: Rgb, alpha: f32) -> bool {
+    fn glyph_vector(
+        &mut self,
+        ch: char,
+        gx: f32,
+        gy: f32,
+        scale: usize,
+        c: Rgb,
+        alpha: f32,
+    ) -> bool {
         // DejaVu's capitals are 0.729 em tall: an em that makes them exactly
         // the 5x7 glyph's 7 cells, on a baseline one pixel under them.
         let cap = (7 * scale) as f32;
@@ -347,7 +381,8 @@ impl PixBuf<'_> {
             baseline: cap + 1.0,
         };
         let h = (cap + 2.0 + em * 0.25).ceil() as u32;
-        let Some((w, h, mask)) = lunartext::coverage(ch, lunartext::Weight::Regular, cell, h) else {
+        let Some((w, h, mask)) = lunartext::coverage(ch, lunartext::Weight::Regular, cell, h)
+        else {
             return false;
         };
         let left = (gx - w as f32 / 2.0).round() as i32;
@@ -366,7 +401,15 @@ impl PixBuf<'_> {
 
     /// The 5x7 glyph centred at (gx, gy) with no outline: the caption sits on
     /// a flat ground and an outline would only thicken it.
-    pub(super) fn glyph5x7(&mut self, ch: char, gx: f32, gy: f32, scale: usize, c: Rgb, alpha: f32) {
+    pub(super) fn glyph5x7(
+        &mut self,
+        ch: char,
+        gx: f32,
+        gy: f32,
+        scale: usize,
+        c: Rgb,
+        alpha: f32,
+    ) {
         let left = (gx - (5 * scale) as f32 / 2.0) as i32;
         let top = (gy - (7 * scale) as f32 / 2.0) as i32;
         for (row, bits) in super::glyph5x7(ch).iter().enumerate() {
@@ -426,7 +469,10 @@ mod tests {
         // The moon's centre: darker than the ground around the face.
         let moon = pixel(&f, w, (cx + MOON_DX * s) as usize, cy as usize);
         let ground = pixel(&f, w, 4, 4);
-        assert!(moon.2 <= ground.2 && moon.0 <= 8, "moon {moon:?} ground {ground:?}");
+        assert!(
+            moon.2 <= ground.2 && moon.0 <= 8,
+            "moon {moon:?} ground {ground:?}"
+        );
     }
 
     #[test]
@@ -434,8 +480,16 @@ mod tests {
         // 2024-01-11 11:57 UTC was a new moon, 2024-01-25 17:54 UTC full.
         let new = 1_704_974_220;
         let full = 1_706_205_240;
-        assert!(moon_lit(moon_age(new)) < 0.01, "{}", moon_lit(moon_age(new)));
-        assert!(moon_lit(moon_age(full)) > 0.99, "{}", moon_lit(moon_age(full)));
+        assert!(
+            moon_lit(moon_age(new)) < 0.01,
+            "{}",
+            moon_lit(moon_age(new))
+        );
+        assert!(
+            moon_lit(moon_age(full)) > 0.99,
+            "{}",
+            moon_lit(moon_age(full))
+        );
         assert_eq!(moon_name(moon_age(new), Lang::Es), "LUNA NUEVA");
         assert_eq!(moon_name(moon_age(new), Lang::En), "NEW MOON");
         assert_eq!(moon_name(moon_age(full), Lang::Es), "LUNA LLENA");
@@ -512,15 +566,28 @@ mod tests {
             (0..8)
                 .map(|k| {
                     let age = k as f64 * SYNODIC / 8.0;
-                    let wd = lang.weekday_sun_first().iter().map(|w| w.chars().count()).max().unwrap();
-                    let mo = lang.month_short().iter().map(|m| m.chars().count()).max().unwrap();
+                    let wd = lang
+                        .weekday_sun_first()
+                        .iter()
+                        .map(|w| w.chars().count())
+                        .max()
+                        .unwrap();
+                    let mo = lang
+                        .month_short()
+                        .iter()
+                        .map(|m| m.chars().count())
+                        .max()
+                        .unwrap();
                     wd + mo + moon_name(age, lang).chars().count()
                 })
                 .max()
                 .unwrap()
         };
         let (es, en) = (widest(Lang::Es), widest(Lang::En));
-        assert!(en <= es, "the English readout is {en} cells and the Spanish {es}");
+        assert!(
+            en <= es,
+            "the English readout is {en} cells and the Spanish {es}"
+        );
     }
 
     #[test]
@@ -528,11 +595,21 @@ mod tests {
         let (w, h) = (640, 400);
         let lay = layout_styled(w, h, None, 1, Style::Tecno);
         let base = render_base_styled(w, h, None, 1, Style::Tecno).expect("base");
-        let brightest = base.chunks(4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap();
-        assert!(brightest < 80, "a star or grid line in the tecno ground: {brightest}");
+        let brightest = base
+            .chunks(4)
+            .map(|p| p[0].max(p[1]).max(p[2]))
+            .max()
+            .unwrap();
+        assert!(
+            brightest < 80,
+            "a star or grid line in the tecno ground: {brightest}"
+        );
         let (_, g, b) = pixel(&base, w, lay.cx as usize, lay.cy as usize);
         let (_, g0, b0) = pixel(&base, w, 0, 0);
-        assert!(g > g0 + 15 && b > b0 + 15, "no wash: centre {g},{b} corner {g0},{b0}");
+        assert!(
+            g > g0 + 15 && b > b0 + 15,
+            "no wash: centre {g},{b} corner {g0},{b0}"
+        );
     }
 
     #[test]

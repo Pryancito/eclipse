@@ -101,6 +101,24 @@ fn las_tres_formas_del_fondo_van_y_vuelven() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// **Corona se guarda como un origen mas**, que es como se acordo cuando
+/// todavia no existia: otro valor de esta clave, no otro mecanismo ni otro
+/// fichero, para que LunarAI solo tenga que saber poner `origen=`.
+#[test]
+fn corona_se_guarda_como_un_origen_mas() {
+    let dir = instalado("corona");
+    let conf = dir.join("wallpaper");
+    let script = ejecutable(&dir, &conf);
+    let (ok, salida) = corre(&script, "corona");
+    assert!(ok, "eclipse-fondo no acepto «corona»: {salida}");
+    let escrito = fs::read_to_string(&conf).unwrap();
+    assert!(
+        escrito.contains("origen=corona"),
+        "el ajuste guardado es {escrito:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// **Lo que no tiene la forma de un origen no se guarda.**
 ///
 /// Es el segundo cinturon de lo que ya sujeta la gramatica de LunarAI: el
@@ -116,7 +134,6 @@ fn un_origen_que_no_lo_es_no_se_guarda() {
         "color:#fff",
         "color:#1020300",
         "imagen:relativa.png",
-        "corona",
         "/etc/shadow",
     ] {
         let (ok, _) = corre(&script, malo);

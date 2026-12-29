@@ -15,10 +15,10 @@
 //! - `color:#rrggbb` — un color liso.
 //! - `imagen:/ruta/a/foto.png` — una imagen, escalada para cubrir la pantalla.
 //!
-//! Corona, el fondo animado de LunUI, será **otro valor de esta misma clave**
-//! cuando llegue, con sus parámetros en claves aparte del mismo fichero: así
-//! LunarAI sólo tiene que saber poner `origen=` y lo que venga después no le
-//! cambia nada. Lo acordó el hilo de LunUI.
+//! - `corona` — **Corona**, el fondo vivo: el mismo eclipse con una corona que
+//!   crece y se agita con la carga de verdad del equipo (ver
+//!   `scene::corona`). Es otro valor de esta misma clave, como se acordó
+//!   cuando sólo había tres: LunarAI sólo tiene que saber poner `origen=`.
 //!
 //! ## El logo se queda
 //!
@@ -46,6 +46,8 @@ pub enum Fondo {
     Color(u8, u8, u8),
     /// Una imagen del disco.
     Imagen(PathBuf),
+    /// Corona: el eclipse vivo, que crece con la carga de la máquina.
+    Corona,
 }
 
 /// El ajuste que hay ahora.
@@ -96,6 +98,9 @@ pub fn de_valor(v: &str) -> Option<Fondo> {
     if v.eq_ignore_ascii_case("tema") {
         return Some(Fondo::Tema);
     }
+    if v.eq_ignore_ascii_case("corona") {
+        return Some(Fondo::Corona);
+    }
     if let Some(c) = v.strip_prefix("color:") {
         let (r, g, b) = rgb(c)?;
         return Some(Fondo::Color(r, g, b));
@@ -128,6 +133,7 @@ pub fn como_valor(f: &Fondo) -> String {
         Fondo::Tema => "tema".into(),
         Fondo::Color(r, g, b) => format!("color:#{r:02x}{g:02x}{b:02x}"),
         Fondo::Imagen(p) => format!("imagen:{}", p.display()),
+        Fondo::Corona => "corona".into(),
     }
 }
 
@@ -230,6 +236,17 @@ pub fn base(
     let de_siempre = || crate::scene::render_base_styled(w, h, monitor_aspect, scale, style);
     match actual() {
         Fondo::Tema => de_siempre(),
+        // El cielo de Corona lo pinta la misma función, con su estilo: `style`
+        // ya viene siendo `Corona` porque `main::look_style` lo fuerza al ver
+        // esta clave, y pasar aquí otro estilo pintaría un cielo y una cara de
+        // dos temas distintos.
+        Fondo::Corona => crate::scene::render_base_styled(
+            w,
+            h,
+            monitor_aspect,
+            scale,
+            crate::scene::Style::Corona,
+        ),
         Fondo::Color(r, g, b) => liso(w, h, (r, g, b)),
         Fondo::Imagen(ruta) => match de_imagen(&ruta, w, h) {
             Ok(v) => Some(v),

@@ -50,8 +50,13 @@ const TEXT_RING: &str = "ECLIPSE-SYSTEM-KERNEL-6.X-STABLE-LINK-ACTIVE-";
 
 type Rgb = (f32, f32, f32);
 
+mod corona;
 mod lecturas;
 mod tecno;
+/// El techo de cuadros por segundo del fondo **Corona**: ver
+/// [`corona::FPS`]. Vive aquí fuera porque quien lo aplica es el bucle de
+/// `main`, que no ve dentro de `scene`.
+pub use corona::FPS as CORONA_FPS;
 pub use tecno::style_from;
 
 /// Which wallpaper the output shows: the animated cosmic original, or the
@@ -61,6 +66,12 @@ pub enum Style {
     #[default]
     Cosmic,
     Tecno,
+    /// **Corona**: el mismo eclipse con una corona que crece con la carga de
+    /// la maquina (ver [`corona`]). No lo elige `eclipse-look` como los otros
+    /// dos, sino la clave del fondo (`fondo::Fondo::Corona`), porque es el
+    /// fondo lo que cambia y no el aspecto de los controles: Corona como tema
+    /// de ventanas vive en LunUI y se puede poner con cualquier fondo.
+    Corona,
 }
 
 // ---------------------------------------------------------------- layout
@@ -160,6 +171,7 @@ pub fn layout_styled(
     let reach = match style {
         Style::Cosmic => (300.0 * s).max(215.0 * s + 40.0 * sc) + 8.0 * sc,
         Style::Tecno => tecno::REACH * s + 8.0 * sc,
+        Style::Corona => corona::REACH * s + 8.0 * sc,
     };
     let (mut fx0, mut fx1) = (cx - reach * sx, cx + reach * sx);
     // The readings column widens the redrawn rect, on its side only, and is
@@ -169,7 +181,9 @@ pub fn layout_styled(
             let (a, b) = lecturas::extension(lado, cx, s, sx);
             a >= 0.0 && b <= w as f32
         }),
-        Style::Cosmic => None,
+        // Corona no lleva columna de lecturas: sus numeros ya estan en el
+        // dibujo, y una tabla al lado contaria lo mismo dos veces.
+        Style::Cosmic | Style::Corona => None,
     };
     if let Some(lado) = lecturas {
         let (a, b) = lecturas::extension(lado, cx, s, sx);
@@ -214,10 +228,10 @@ pub fn render_base_styled(
 ) -> Option<Vec<u8>> {
     let lay = layout_styled(w, h, monitor_aspect, scale, style);
     let cosmic = style == Style::Cosmic;
-    let (ground_top, ground_bottom, glow) = if cosmic {
-        (COSMIC_DEEP, COSMIC_MID, NEBULA_CYAN)
-    } else {
-        (tecno::GROUND_TOP, tecno::GROUND_BOTTOM, tecno::GLOW)
+    let (ground_top, ground_bottom, glow) = match style {
+        Style::Cosmic => (COSMIC_DEEP, COSMIC_MID, NEBULA_CYAN),
+        Style::Tecno => (tecno::GROUND_TOP, tecno::GROUND_BOTTOM, tecno::GLOW),
+        Style::Corona => (corona::GROUND_TOP, corona::GROUND_BOTTOM, corona::GLOW),
     };
     let sc = scale.max(1) as f32;
     let n3 = w.checked_mul(h)?.checked_mul(3)?;
@@ -247,13 +261,14 @@ pub fn render_base_styled(
     // glow stays concentric with it on a stretching panel). Also a large
     // per-pixel pass (~1M px at 1080p), so it is band-split like the gradient:
     // each band writes disjoint rows and the result is byte-identical.
-    let neb_r = if cosmic {
-        420.0 * lay.s + 120.0 * sc
-    } else {
-        tecno::GLOW_R * lay.s + 200.0 * sc
+    let neb_r = match style {
+        Style::Cosmic => 420.0 * lay.s + 120.0 * sc,
+        Style::Tecno => tecno::GLOW_R * lay.s + 200.0 * sc,
+        Style::Corona => corona::GLOW_R * lay.s + 200.0 * sc,
     };
     // The tecno glow is a broad wash (t^1.5, full strength), the cosmic one a
-    // tight nebula (t^2 at 22%).
+    // tight nebula (t^2 at 22%). Corona takes the wash: its corona reaches out
+    // over the ground and needs something behind it to stand on.
     let glow_a = |t: f32| if cosmic { t * t * 0.22 } else { t * t.sqrt() };
     let (nx0, nx1) = span(lay.cx, neb_r * lay.sx, w);
     let (ny0, ny1) = span(lay.cy, neb_r, h);
@@ -290,10 +305,13 @@ pub fn render_base_styled(
     // and the stars' physical size match the scale-1 look exactly.
     let scu = scale.max(1) as usize;
     let (lw, lh) = (w / scu, h / scu);
-    let count = if cosmic {
-        ((lw * lh) as f32 / 6000.0) as u32
-    } else {
-        0
+    let count = match style {
+        Style::Cosmic => ((lw * lh) as f32 / 6000.0) as u32,
+        // Corona ES un cielo -- el nombre sale de un eclipse -- asi que lleva
+        // estrellas, y algo menos densas que la cara cosmica para que la
+        // corona destaque sobre ellas.
+        Style::Corona => ((lw * lh) as f32 / 11000.0) as u32,
+        Style::Tecno => 0,
     };
     for i in 0..count {
         let x = (hash2(i, 1) % lw.max(1) as u32) as i32 * scu as i32;
@@ -318,6 +336,8 @@ pub fn render_base_styled(
 
     // Blueprint grid, 48 logical px; each line is `scale` px wide so its
     // physical weight matches the scale-1 look.
+    // Ni `tecno` ni Corona llevan rejilla: una cuadricula de plano tecnico
+    // debajo de una corona la convierte en un diagrama.
     if cosmic {
         grid_pass(&mut buf, w, h, 48 * scu, scu);
     }
@@ -384,9 +404,16 @@ pub fn render_frame(frame: &mut [u8], w: usize, base: &[u8], lay: &Layout, t_ms:
         sx: lay.sx,
         px: lay.px,
     };
-    if lay.style == Style::Tecno {
-        tecno::frame(&mut pb, lay, t_ms);
-        return;
+    match lay.style {
+        Style::Tecno => {
+            tecno::frame(&mut pb, lay, t_ms);
+            return;
+        }
+        Style::Corona => {
+            corona::frame(&mut pb, lay, t_ms);
+            return;
+        }
+        Style::Cosmic => {}
     }
     // Accumulate the phase in f64 and fold each element to its own period
     // right before the trig call: after days of uptime an f32 phase loses

@@ -19,10 +19,13 @@ use std::{fs, path::Path};
 /// `/usr/local/bin/eclipse-fondo`: read or set the background origin in
 /// `/etc/eclipse/wallpaper`, the file `lunarbg` reads on start.
 ///
-/// Three forms, the same three `lunarbg`'s `fondo::de_valor` understands:
+/// Four forms, the same four `lunarbg`'s `fondo::de_valor` understands:
 ///   * `tema` -- the procedural scene the look picks (what the image ships);
 ///   * `color:#rrggbb` -- a flat colour;
-///   * `imagen:/ruta/al.png` -- a PNG, by absolute path.
+///   * `imagen:/ruta/al.png` -- a PNG, by absolute path;
+///   * `corona` -- Corona, the live eclipse whose corona grows with the
+///     machine's real load. Exactly what the agreement with the LunUI thread
+///     said it would be: another value of this key, not another mechanism.
 ///
 /// Why a script at all, when writing one line into one file is a one-liner:
 /// because LunarAI must not write `/etc/eclipse` itself. It picks an action
@@ -39,7 +42,8 @@ pub(super) fn write_eclipse_fondo(rootfs: &Path) {
         b"#!/bin/sh\n\
           # Eclipse OS: where the desktop background comes from (tema = the\n\
           # procedural scene the look picks, color:#rrggbb = a flat colour,\n\
-          # imagen:/ruta = a PNG). Read by lunarbg on start.\n\
+          # imagen:/ruta = a PNG, corona = the live eclipse that grows with\n\
+          # the machine's load). Read by lunarbg on start.\n\
           CONF=/etc/eclipse/wallpaper\n\
           LOG=\"${HOME:-/root}/.eclipse-fondo.log\"\n\
           \n\
@@ -48,7 +52,7 @@ pub(super) fn write_eclipse_fondo(rootfs: &Path) {
           # scene and says why. Only SETTING one checks that it is there.\n\
           forma_ok() {\n\
           \x20 case \"$1\" in\n\
-          \x20 tema) return 0 ;;\n\
+          \x20 tema|corona) return 0 ;;\n\
           \x20 color:\"#\"[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])\n\
           \x20   return 0 ;;\n\
           \x20 imagen:/?*) return 0 ;;\n\
@@ -88,7 +92,7 @@ pub(super) fn write_eclipse_fondo(rootfs: &Path) {
           }\n\
           \n\
           usage() {\n\
-          \x20 echo \"usage: eclipse-fondo [tema|color:#rrggbb|imagen:/ruta.png]\" >&2\n\
+          \x20 echo \"usage: eclipse-fondo [tema|corona|color:#rrggbb|imagen:/ruta.png]\" >&2\n\
           \x20 exit 2\n\
           }\n\
           \n\

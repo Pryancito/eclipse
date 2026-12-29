@@ -29,6 +29,11 @@ gpu = ["ferroui-vello/gpu", "cliente-c"]
 cliente-c = ["wayland-backend/client_system", "wayland-backend/dlopen"]
 
 [dependencies]
+# Los numeros de los temas (tecno y Corona), en una crate sin dependencias que
+# tambien lee el fondo de escritorio. Un fondo estatico de 1 MiB no puede
+# enlazar FerroUI, asi que la tabla no puede vivir aqui: si cada uno se la
+# copiara, Corona pintaria dos cianes distintos en la misma pantalla.
+lunacolor = { path = "../lunacolor" }
 # ---------------------------------------------------------------------------
 # FerroUI (MIT, wieslawsoltes/FerroUI). The four crates of the stack, pinned to
 # 0.6: upstream says 0.7.0 may change the public API, so the bound is `~0.6`
