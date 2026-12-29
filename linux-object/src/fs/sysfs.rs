@@ -172,6 +172,7 @@ mod ino {
     /// Plus three times the loop device's index (`/sys/block/loopN`, its
     /// `queue/` and its `loop/`), for up to `loopdev::MAX_DEVICES`.
     pub const LOOP_DEV: usize = 0x20000;
+    pub const DEV_BLOCK: usize = 29;
 }
 
 /// `/sys/block/loopN`.
@@ -2088,11 +2089,12 @@ impl INode for SysDevDirINode {
             "." => Ok(Arc::new(SysDevDirINode)),
             ".." => Ok(Arc::new(SysRootINode)),
             "char" => Ok(Arc::new(SysDevCharDirINode)),
+            "block" => Ok(Arc::new(loopdev::SysDevBlockDir)),
             _ => Err(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &["char"])
+        nth_entry(id, &["block", "char"])
     }
 }
 

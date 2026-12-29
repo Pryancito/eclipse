@@ -212,3 +212,107 @@ impl INode for SysLoopAttrs {
         nth_entry(id, &LOOP_FILES)
     }
 }
+
+/// `/sys/dev/block`: `MAJ:MIN` links to the disks' directories, which is
+/// how `libblkid` and `losetup` find a device's sysfs from its number. It
+/// has the loop devices, as `../../block/loopN`.
+pub(super) struct SysDevBlockDir;
+
+impl INode for SysDevBlockDir {
+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
+        Err(FsError::NotSupported)
+    }
+    fn poll(&self) -> Result<PollStatus> {
+        dir_poll()
+    }
+    fn metadata(&self) -> Result<Metadata> {
+        Ok(dir_metadata(ino::DEV_BLOCK))
+    }
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        Arc::new(SysFS)
+    }
+    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
+        match name {
+            "." => return Ok(Arc::new(SysDevBlockDir)),
+            ".." => return Ok(Arc::new(super::SysDevDirINode)),
+            _ => {}
+        }
+        let minor = name
+            .strip_prefix(&format!("{}:", loopdev::LOOP_MAJOR))
+            .ok_or(FsError::EntryNotFound)?;
+        let dev = loopdev::by_name(&format!("loop{minor}")).ok_or(FsError::EntryNotFound)?;
+        Ok(Arc::new(Pseudo::new(
+            &format!("../../block/{}", dev.node_name()),
+            FileType::SymLink,
+        )))
+    }
+    fn get_entry(&self, id: usize) -> Result<String> {
+        let names: Vec<String> = loopdev::devices()
+            .iter()
+            .map(|d| format!("{}:{}", loopdev::LOOP_MAJOR, d.index()))
+            .collect();
+        nth_entry(id, &names)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::SYS_ROOT;
+    use super::*;
+    use crate::fs::loopdev::BackingFile;
+    use rcore_fs_ramfs::RamFS;
+
+    fn read(inode: Arc<dyn INode>) -> String {
+        let mut buf = [0u8; 256];
+        let n = inode.read_at(0, &mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+
+    #[test]
+    fn a_bound_loop_device_is_found_by_name_and_by_number() {
+        let dev = loopdev::add(3000).unwrap();
+        let fs = RamFS::new();
+        let f = fs
+            .root_inode()
+            .create("img", FileType::File, 0o644)
+            .unwrap();
+        f.resize(4096).unwrap();
+        let by_name = SYS_ROOT.lookup_follow("block/loop3000", 4).unwrap();
+        assert!(by_name.find("loop").is_err(), "no loop/ while unbound");
+        assert_eq!(read(by_name.find("dev").unwrap()), "7:3000\n");
+        assert_eq!(read(by_name.find("size").unwrap()), "0\n");
+        dev.bind(
+            BackingFile {
+                inode: f,
+                path: String::from("/tmp/x.img"),
+                writable: true,
+            },
+            true,
+            None,
+        )
+        .unwrap();
+        let backing = SYS_ROOT
+            .lookup_follow("dev/block/7:3000/loop/backing_file", 8)
+            .unwrap();
+        assert_eq!(read(backing), "/tmp/x.img\n");
+        assert_eq!(read(by_name.find("size").unwrap()), "8\n");
+        let names: Vec<String> = (0..)
+            .map_while(|i| {
+                SYS_ROOT
+                    .lookup_follow("block", 4)
+                    .unwrap()
+                    .get_entry(i)
+                    .ok()
+            })
+            .collect();
+        assert!(names.iter().any(|n| n == "loop3000"));
+        assert!(SYS_ROOT.lookup_follow("dev/block/7:03000", 8).is_err());
+        dev.clear().unwrap();
+    }
+}
