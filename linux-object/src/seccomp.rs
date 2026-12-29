@@ -421,8 +421,11 @@ pub enum Verdict {
     Errno(u16),
     /// Do not; `SIGSYS`, with this in `si_errno`.
     Trap(u16),
-    /// Do not: what was to decide (a tracer, a listener) is not there.
+    /// Ask the tracer (`SECCOMP_RET_TRACE`), with this in the event's
+    /// message: a `PTRACE_EVENT_SECCOMP` stop if it asked for them, else
     /// `ENOSYS`.
+    Trace(u16),
+    /// Do not: what was to decide (a listener) is not there. `ENOSYS`.
     NobodyToAsk,
     /// The thread dies of `SIGSYS`, and the process if it was the last.
     KillThread,
@@ -442,7 +445,8 @@ impl Verdict {
             RET_LOG => Verdict::Log,
             RET_ERRNO => Verdict::Errno(data.min(MAX_ERRNO)),
             RET_TRAP => Verdict::Trap(data),
-            RET_TRACE | RET_USER_NOTIF => Verdict::NobodyToAsk,
+            RET_TRACE => Verdict::Trace(data),
+            RET_USER_NOTIF => Verdict::NobodyToAsk,
             RET_KILL_THREAD => Verdict::KillThread,
             _ => Verdict::KillProcess,
         }
