@@ -4,9 +4,8 @@
 //!
 //! The UTS, IPC and cgroup namespaces are the calling thread's
 //! (`LinuxThread::nsproxy`), so any thread may join them; the user and
-//! mount namespaces need a process with one thread here, as they do on
-//! Linux (credentials and the filesystem context shared with other
-//! threads). The PID namespace sets where the next children go. There is
+//! mount namespaces need a process with one thread whose filesystem
+//! context is its own (`CLONE_FS`), as on Linux. The PID namespace sets where the next children go. There is
 //! one network and one time namespace: joining them changes nothing.
 
 use super::*;
@@ -101,7 +100,7 @@ impl Syscall<'_> {
                 // `userns_install`: not the one it is in, not with other
                 // threads (or another process) sharing its credentials or
                 // filesystem context, and only with the right over it.
-                if Arc::ptr_eq(&ns, &lp.user_ns()) || threads {
+                if Arc::ptr_eq(&ns, &lp.user_ns()) || threads || lp.shares_fs() {
                     return Err(LxError::EINVAL);
                 }
                 if !admin_over(&ns) {
@@ -110,7 +109,7 @@ impl Syscall<'_> {
                 lp.enter_user_ns(ns);
             }
             NsRef::Mnt(ns) => {
-                if threads {
+                if threads || lp.shares_fs() {
                     return Err(LxError::EINVAL);
                 }
                 if !admin_over(ns.user_ns())
