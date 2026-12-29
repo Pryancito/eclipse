@@ -561,8 +561,30 @@ pide es cambiarla. Si una zona falla, deja su hueco y se dice —media escena es
 mejor que ninguna—, y lo que salió incompleto no se guarda en la caché.
 `HELIOS_ZONAS=0` lo apaga.
 
-**Un teclado lo cuadra Helios.** El modelo elige qué teclas hay, de qué color y
-más o menos dónde, pero las cuentas de una rejilla no se le dan bien: filas de
+**El sitio de cada cosa lo calcula Helios.** Lo que se usa (teclas, pantallas,
+listas, textos) el modelo lo escribe metido en cajas —`columna`, `fila` y
+`rejilla`, unas dentro de otras— **y sin un solo número de sitio**: dice «una
+columna con la pantalla y una rejilla de cuatro columnas con estas teclas», y
+[taffy](https://crates.io/crates/taffy), que hace las cuentas de *flexbox* y
+*grid* de una página web, saca dónde va cada una y cuánto mide la ventana. Una
+caja con `color` es una tarjeta, y `ocupa` hace que una tecla valga por dos. Lo
+que de verdad es un dibujo (un medidor, un tablero, un cielo) sigue llevando
+sus coordenadas, solo o en una caja `dibujo` entre las demás.
+
+**Y se vuelve a calcular cuando la ventana cambia de tamaño.** Al maximizar, las
+teclas crecen y la letra, los márgenes y las esquinas se quedan como estaban.
+Un dibujo con coordenadas se escala, como siempre. Por debajo de lo que su
+contenido necesita, la ventana entera se encoge antes que montar una cosa
+encima de otra.
+
+**La ventana es una más de labwc**: con su barra de título, se mueve, se
+minimiza, se maximiza y se cierra como cualquier otra, porque Helios le pide al
+compositor que le ponga el marco (`xdg-decoration`). Un widget anclado se queda
+sin él.
+
+**Un teclado con coordenadas lo cuadra Helios.** En las escenas compuestas antes
+de las cajas, que siguen valiendo, el modelo elegía qué teclas hay, de qué color
+y más o menos dónde, pero las cuentas de una rejilla no se le dan bien: filas de
 80 de alto cada 70 píxeles, o una columna corrida. Cuando los botones forman
 una rejilla, Helios pone las filas y las columnas rectas, separa las que se
 pisan y deja la pantalla de encima tan ancha como las teclas. Una tecla

@@ -210,7 +210,17 @@ pub fn junta(plano: &Plano, partes: &[Option<Escena>]) -> (Escena, Vec<String>) 
             dicho.push(format!("«{}» could not be composed", z.nombre));
             continue;
         };
-        let mut suyos = es.elementos.clone();
+        // Con cajas, la zona se coloca en el sitio que le toca. Su numero de
+        // hoja no vale ya para nada: la escena junta va con coordenadas.
+        let mut suyos = if crate::cajas::hay(&es.elementos) {
+            let medida = crate::cajas::Medida::Esta(z.ancho as u32, z.alto as u32);
+            crate::cajas::coloca(es, medida).elementos
+        } else {
+            es.elementos.clone()
+        };
+        for el in &mut suyos {
+            el.hoja = None;
+        }
         let cogidos = nombres(&elementos);
         for n in nombres(&suyos) {
             if !cogidos.contains(&n) {

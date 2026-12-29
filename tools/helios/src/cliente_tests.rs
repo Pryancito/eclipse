@@ -651,6 +651,7 @@ fn ventana_de(json: &str, pasos: &[&str]) -> Ventana {
         None,
     );
     (v.w, v.h) = (v.es.ancho, v.es.alto);
+    v.acomoda();
     v
 }
 
@@ -785,4 +786,56 @@ fn una_composicion_que_no_acaba_tambien_lo_dice() {
     assert!(c.creciendo.is_none(), "lo siguiente abre otra ventana");
     // SAFETY: es el `sleep` de aqui arriba.
     unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+}
+
+/// Al maximizar, unas cajas se recolocan: las teclas crecen, el margen no, y
+/// se pulsa donde se ven. Lo señalado sigue siendo lo mismo.
+#[test]
+fn una_ventana_maximizada_recoloca_sus_cajas() {
+    let j = r##"{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":300,"elementos":[
+      {"tipo":"texto","texto":"una explicacion bastante larga de lo que hace esta ventana, para que se parta en lineas y no quepa en una"},
+      {"tipo":"campo","nombre":"n","texto":""},
+      {"tipo":"rejilla","columnas":2,"hijos":[
+        {"tipo":"boton","texto":"a","color":"#aaaaaa","accion":"escribe","destino":"n","valor":"a"},
+        {"tipo":"boton","texto":"b","color":"#aaaaaa","accion":"escribe","destino":"n","valor":"b"}]}]}"##;
+    let mut v = ventana_de(j, &[]);
+    let b = |v: &Ventana| {
+        let e = v.puesta.elementos.iter().find(|e| e.texto == "b");
+        e.cloned().unwrap()
+    };
+    let antes = b(&v);
+    v.senala_en(antes.x + 3.0, antes.y + 3.0);
+    let cual = v.senalado_en_la_escena();
+    (v.w, v.h, v.fija) = (1600, 900, true);
+    v.acomoda();
+    assert_eq!((v.puesta.ancho, v.puesta.alto), (1600, 900));
+    let ahora = b(&v);
+    assert!(ahora.ancho > antes.ancho * 2.0 && ahora.alto > antes.alto * 2.0);
+    assert_eq!(1600.0 - (ahora.x + ahora.ancho), 20.0);
+    // El texto cabe ahora en menos lineas, y aun asi se señala la misma tecla.
+    assert!(v.puesta.elementos.len() < v.es.elementos.len());
+    assert_eq!(v.puesta.elementos[v.senalado.unwrap()].texto, "b");
+    assert_eq!(v.senalado_en_la_escena(), cual);
+    v.pulsa_en(1500.0, 850.0);
+    assert_eq!(v.estado.valor("n"), Some("b"));
+
+    // Y otra escena se acomoda al tamaño que manda el compositor.
+    let (es, _) = Escena::leer_tolerante(j).unwrap();
+    v.cambia_de_escena(es, j.into());
+    assert_eq!(v.pendiente, (1600, 900));
+}
+
+/// Lo que dice labwc de una ventana: activa no le fija el tamaño, maximizada
+/// si.
+#[test]
+fn se_sabe_cuando_el_tamano_lo_manda_el_compositor() {
+    use xdg_toplevel::State;
+    let de =
+        |v: &[State]| -> Vec<u8> { v.iter().flat_map(|s| u32::from(*s).to_ne_bytes()).collect() };
+    assert!(!la_manda_el_compositor(&de(&[State::Activated])));
+    assert!(la_manda_el_compositor(&de(&[
+        State::Activated,
+        State::Maximized
+    ])));
+    assert!(!la_manda_el_compositor(&[]));
 }

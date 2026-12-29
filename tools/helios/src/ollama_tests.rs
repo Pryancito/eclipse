@@ -204,7 +204,7 @@ fn no_server_is_a_sentence_and_not_a_hang() {
 /// grammar to be worth it. That was a guess, and it was the bug.)
 #[test]
 fn the_prompt_says_which_fields_each_shape_cannot_do_without() {
-    let p = instruccion("x", "", "");
+    let p = instruccion_de("x", "", "", true);
     for t in Tipo::ALL {
         let linea = p
             .lines()
@@ -1018,7 +1018,7 @@ fn una_imagen_viaja_en_base64_y_la_ventana_le_deja_sitio() {
     // se abre en la primera pasada (ver `Encargo::rendirse`), asi que aqui no
     // hay `anyOf` de dos, sino el objeto de la escena.
     assert!(cuerpo["format"]["anyOf"].is_null(), "{}", cuerpo["format"]);
-    let tope = cuerpo["format"]["properties"]["elementos"]["maxItems"]
+    let tope = cuerpo["format"]["properties"]["elementos"]["anyOf"][0]["maxItems"]
         .as_u64()
         .expect("el esquema no acota los elementos");
     assert!(
@@ -1766,4 +1766,45 @@ fn un_silencio_no_se_apunta_como_no_sabe() {
     cfg.servidor = dir;
     assert!(ve(&cfg), "se quedo con el silencio de antes");
     let _ = h.join();
+}
+
+/// Señalar una tecla de una escena de cajas la cambia EN su caja: lo que queda
+/// sigue siendo cajas, y el modelo no ve un solo numero de sitio.
+#[test]
+fn retocar_una_tecla_de_una_rejilla_deja_la_rejilla() {
+    let sobre = r##"{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":300,"alto":300,"elementos":[
+      {"tipo":"columna","color":"#202020","hijos":[
+        {"tipo":"campo","nombre":"n","texto":"0"},
+        {"tipo":"rejilla","columnas":2,"hijos":[
+          {"tipo":"boton","texto":"1","color":"#aaaaaa","accion":"escribe","destino":"n","valor":"1"},
+          {"tipo":"boton","texto":"C","color":"#aaaaaa","accion":"borra","destino":"n"}]}]}]}"##;
+    // El numero que manda la ventana cuenta la tarjeta de detras.
+    let (es, _) = Escena::leer_tolerante(sobre).unwrap();
+    let cual = es.elementos.iter().position(|e| e.texto == "C").unwrap();
+    assert_eq!((cual, hoja_de(sobre, cual)), (3, Some(2)));
+    let suyo = elemento_numero(sobre, cual).unwrap();
+    assert!(suyo.contains("borra") && !suyo.contains("\"x\""), "{suyo}");
+
+    let roja = r##"{"tipo":"boton","texto":"C","color":"#ff0000","accion":"borra","destino":"n"}"##;
+    let j = junta_el_retoque(sobre, cual, roja).expect("cabe");
+    let arbol = Escena::arbol(&j).expect("siguen siendo cajas");
+    let tecla = cajas::hoja_mut(&mut arbol.elementos.clone(), 2)
+        .unwrap()
+        .clone();
+    assert_eq!(tecla.color, "#ff0000");
+    // Y la pantalla no se puede perder por el camino.
+    let sin = r#"{"tipo":"texto","texto":"hola"}"#;
+    assert!(junta_el_retoque(sobre, 1, sin).is_err());
+}
+
+/// Una escena que ya esta escrita con coordenadas se cambia con la gramatica de
+/// las coordenadas, y se le explica esa.
+#[test]
+fn a_una_escena_suelta_no_se_le_habla_de_cajas() {
+    let suelta = instruccion_de("x", "", "", true);
+    assert!(!suelta.contains("«rejilla»"));
+    assert!(suelta.contains("- «boton»: x, y"));
+    let nueva = instruccion("x", "", "");
+    assert!(nueva.contains("- «rejilla»: columnas, hijos"));
+    assert!(!nueva.contains("- «boton»: x, y"));
 }

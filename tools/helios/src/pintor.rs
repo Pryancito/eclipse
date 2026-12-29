@@ -148,6 +148,12 @@ fn tam_que_cabe(pedido: f32, ancho: f32, alto: f32, letras: f32) -> f32 {
     cabe
 }
 
+/// La letra con la que se pinta el rotulo de este boton.
+pub(crate) fn letra_de_un_boton(el: &Elemento) -> f32 {
+    let n = el.texto.chars().count().max(1) as f32;
+    tam_que_cabe(el.tam, el.ancho, el.alto, n)
+}
+
 /// The four corners of a rectangle, as a polygon — so a turning rectangle is
 /// the same code path as a turning polygon instead of a second one.
 fn esquinas(x: f32, y: f32, w: f32, h: f32) -> Vec<(f32, f32)> {
@@ -183,7 +189,9 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
                 let n = s.chars().count().max(1) as f32;
                 let px = tam_que_cabe(el.tam, el.ancho, el.alto, n);
                 let ancho = px * lunarbar::draw::TEXT_ADVANCE * n;
-                let margen = el.ancho * 0.05;
+                // Una caja muy ancha no pide mas margen: el numero se iria de
+                // la vertical de las teclas de debajo.
+                let margen = (el.ancho * 0.05).min(16.0);
                 let x = el.x + dx + (el.ancho - margen - ancho).max(0.0);
                 let base = el.y + dy + el.alto / 2.0 + px * ALTURA_MAYUSCULA / 2.0;
                 cv.text_px(

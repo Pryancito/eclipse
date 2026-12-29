@@ -54,6 +54,10 @@ use wayland_client::{
     },
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
@@ -749,7 +753,7 @@ fn main() {
             }
         };
         if let Some(v) = volcado {
-            return volcar(&es, &v, instante);
+            return volcar(&es, Escena::arbol(&j).as_ref(), &v, instante);
         }
         // `--salida` es «dame la escena y no abras nada»: es como una ventana
         // pide la suya afinada, sin que aparezca una segunda ventana.
@@ -861,8 +865,10 @@ fn listar_cache() {
 ///
 /// The scene's own size by default, because a scene checked at another size is
 /// not the scene that was composed.
-fn volcar(es: &Escena, arg: &str, instante: f32) {
+fn volcar(es: &Escena, arbol: Option<&Escena>, arg: &str, instante: f32) {
     let (ruta, w, h) = partir_volcado(arg, es.ancho as usize, es.alto as usize);
+    // Como la ventana a ese tamaño, no la escena en la esquina de un lienzo.
+    let es = &a_medida(es, arbol, w as u32, h as u32);
     if fill_guard::check_buffer(w, h).is_err() {
         eprintln!("helios: {w}x{h} is more than one frame may be");
         std::process::exit(1);
@@ -1930,6 +1936,18 @@ struct Ventana {
     w: u32,
     h: u32,
     es: Escena,
+    /// Las cajas de las que salio `es`, si salio de cajas: con ellas se vuelve
+    /// a colocar todo cuando la ventana cambia de tamaño.
+    arbol: Option<Escena>,
+    /// La escena al tamaño de la ventana, que es la que se pinta y en la que se
+    /// pulsa.
+    puesta: Escena,
+    /// Si el tamaño lo manda el compositor (maximizada, a pantalla completa o
+    /// en media): una escena nueva se acomoda a el en vez de cambiarlo.
+    fija: bool,
+    /// Quien pone la barra de titulo, y lo que se le pidio.
+    marcos: Option<ZxdgDecorationManagerV1>,
+    marco: Option<ZxdgToplevelDecorationV1>,
     m: Medidas,
     /// What the scene's fields hold now: empty for a scene with none, which is
     /// every scene Helios drew before today.
@@ -2042,7 +2060,6 @@ impl Ventana {
             wm: None,
             salida: None,
             pasos,
-            json,
             imagenes,
             rincon,
             capa: None,
@@ -2059,6 +2076,12 @@ impl Ventana {
             }),
             hijo: None,
             animada: es.animada(),
+            arbol: Escena::arbol(&json),
+            json,
+            puesta: es.clone(),
+            fija: false,
+            marcos: None,
+            marco: None,
             sucio: false,
             pantalla: None,
             seat: None,
@@ -2197,9 +2220,9 @@ impl Ventana {
         let (Some(comp), Some(sup)) = (self.compositor.as_ref(), self.superficie.as_ref()) else {
             return;
         };
-        let es = escalada(&self.es, self.w, self.h);
+        let es = &self.puesta;
         let region = comp.create_region(qh, ());
-        for (x, y, w, h) in helios::widget::donde_se_pulsa(&es, &self.estado) {
+        for (x, y, w, h) in helios::widget::donde_se_pulsa(es, &self.estado) {
             region.add(x, y, w, h);
         }
         sup.set_input_region(Some(&region));
@@ -2210,10 +2233,9 @@ impl Ventana {
     /// algo señalado, con su marco. **El marco se pone despues de escalar**, o
     /// se escalaria tambien su grosor y en una ventana pequeña no se veria.
     fn lo_que_se_pinta(&self) -> Escena {
-        let es = escalada(&self.es, self.w, self.h);
         match self.senalado {
-            Some(c) => con_el_marco(&es, &self.estado, c),
-            None => es,
+            Some(c) => con_el_marco(&self.puesta, &self.estado, c),
+            None => self.puesta.clone(),
         }
     }
 
@@ -2227,8 +2249,7 @@ impl Ventana {
     /// Señalar donde no hay nada **quita la señal**: es como se deshace, sin
     /// otra tecla que recordar.
     fn senala_en(&mut self, x: f32, y: f32) {
-        let es = escalada(&self.es, self.w, self.h);
-        let cual = helios::estado::senalado(&es, &self.estado, x, y);
+        let cual = helios::estado::senalado(&self.puesta, &self.estado, x, y);
         if cual != self.senalado {
             self.senalado = cual;
             self.repinta = true;
@@ -2245,8 +2266,7 @@ impl Ventana {
     /// scene is composed for its own size and drawn at the window's, so a
     /// press has to be matched where the shape was actually painted.
     fn pulsa_en(&mut self, x: f32, y: f32) {
-        let es = escalada(&self.es, self.w, self.h);
-        let Some(el) = helios::estado::pulsado(&es, &self.estado, x, y).cloned() else {
+        let Some(el) = helios::estado::pulsado(&self.puesta, &self.estado, x, y).cloned() else {
             return;
         };
         // **Un tablero es lo unico en lo que importa DONDE se pulso dentro de
@@ -2307,7 +2327,7 @@ impl Ventana {
             // **Lo señalado, si hay algo señalado**: entonces lo que se le pide
             // al modelo es cambiar ESE elemento y nada mas. Ver
             // `Ventana::senala_en`.
-            .args(match self.senalado {
+            .args(match self.senalado_en_la_escena() {
                 Some(c) => vec!["--retoca".to_string(), c.to_string()],
                 None => Vec::new(),
             })
@@ -2511,10 +2531,40 @@ impl Ventana {
         }
         self.estado.hereda(&antes);
         self.estado.lee_los_archivos();
-        self.pendiente = (es.ancho as i32, es.alto as i32);
+        self.pendiente = if self.fija {
+            (self.w as i32, self.h as i32)
+        } else {
+            (es.ancho as i32, es.alto as i32)
+        };
         self.es = es;
+        self.arbol = Escena::arbol(&json);
         self.json = json;
+        self.acomoda();
         self.repinta = true;
+    }
+
+    /// Pone la escena al tamaño que tiene ahora la ventana.
+    ///
+    /// Lo señalado se vuelve a buscar por lo que es: a otro ancho un texto
+    /// tiene otras lineas, y los sitios de la lista se corren.
+    fn acomoda(&mut self) {
+        let hoja = self
+            .senalado
+            .and_then(|c| self.puesta.elementos.get(c)?.hoja);
+        self.puesta = a_medida(&self.es, self.arbol.as_ref(), self.w, self.h);
+        if hoja.is_some() {
+            self.senalado = sitio_de_la_hoja(&self.puesta, hoja);
+        }
+    }
+
+    /// El señalado, contado en la escena tal como la ve el servidor, que la
+    /// coloca a su tamaño y no al de esta ventana.
+    fn senalado_en_la_escena(&self) -> Option<usize> {
+        let c = self.senalado?;
+        match self.puesta.elementos.get(c)?.hoja {
+            None => Some(c),
+            hoja => sitio_de_la_hoja(&self.es, hoja),
+        }
     }
 
     fn pulsa_tecla(&mut self, code: u32) {
@@ -2751,6 +2801,7 @@ impl Ventana {
             self.len = geom.frame_size;
             self.w = w;
             self.h = h;
+            self.acomoda();
             #[cfg(feature = "gpu")]
             if let Some(g) = self.gpu.as_mut() {
                 g.redimensiona(w, h);
@@ -2837,6 +2888,27 @@ pub fn con_el_marco(es: &Escena, est: &helios::estado::Estado, cual: usize) -> E
         ..Default::default()
     });
     out
+}
+
+/// La escena al tamaño `w` x `h`: **si son cajas se recolocan**, que es lo que
+/// se espera al maximizar un programa, y si es un dibujo se escala.
+///
+/// En una ventana mas pequeña de lo que hace falta las cajas se colocan a su
+/// tamaño minimo y se encogen: antes pequeñas que unas encima de otras.
+pub fn a_medida(es: &Escena, arbol: Option<&Escena>, w: u32, h: u32) -> Escena {
+    let Some(arbol) = arbol else {
+        return escalada(es, w, h);
+    };
+    if (es.ancho, es.alto) == (w, h) {
+        return es.clone();
+    }
+    let suya = helios::cajas::coloca(arbol, helios::cajas::Medida::Esta(w, h));
+    escalada(&suya, w, h)
+}
+
+/// Donde esta en la lista lo que salio de esta hoja.
+fn sitio_de_la_hoja(es: &Escena, hoja: Option<usize>) -> Option<usize> {
+    es.elementos.iter().position(|el| el.hoja == hoja)
 }
 
 pub fn escalada(es: &Escena, w: u32, h: u32) -> Escena {
@@ -2996,6 +3068,15 @@ fn ventana(
         top.set_title(titulo);
         top.set_app_id("helios".into());
         top.set_min_size(VENTANA_MIN_W, VENTANA_MIN_H);
+        // **Que la barra de titulo la ponga el compositor.** Lo pidio Moebius
+        // el 29-dic: una ventana como la de cualquier programa, que se mueva,
+        // se maximice y se cierre. A quien no lo pide, labwc le supone un marco
+        // propio y no le dibuja ninguno.
+        if let Some(m) = &st.marcos {
+            let d = m.get_toplevel_decoration(&top, &qh, ());
+            d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            st.marco = Some(d);
+        }
         st.toplevel = Some(top);
         xdg = Some(xs);
     }
@@ -3149,6 +3230,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Ventana {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "xdg_wm_base" => st.wm = Some(reg.bind(name, version.min(2), qh, ())),
+                "zxdg_decoration_manager_v1" => st.marcos = Some(reg.bind(name, 1, qh, ())),
                 // Solo hace falta para anclarse: una ventana normal no la usa,
                 // y un compositor sin ella sigue abriendo ventanas.
                 "zwlr_layer_shell_v1" => st.capa = Some(reg.bind(name, version.min(4), qh, ())),
@@ -3202,6 +3284,27 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Ventana {
     }
 }
 
+/// Si entre estos estados de una ventana hay uno que le fija el tamaño.
+///
+/// Vienen como enteros de 32 bits en el orden de bytes de la maquina.
+pub fn la_manda_el_compositor(estados: &[u8]) -> bool {
+    use xdg_toplevel::State;
+    let fijan = [
+        State::Maximized,
+        State::Fullscreen,
+        State::TiledLeft,
+        State::TiledRight,
+        State::TiledTop,
+        State::TiledBottom,
+    ];
+    estados
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter_map(|b| State::try_from(u32::from_ne_bytes(*b)).ok())
+        .any(|s| fijan.contains(&s))
+}
+
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Ventana {
     fn event(
         st: &mut Self,
@@ -3212,7 +3315,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Ventana {
         _: &QueueHandle<Ventana>,
     ) {
         match ev {
-            xdg_toplevel::Event::Configure { width, height, .. } => {
+            xdg_toplevel::Event::Configure {
+                width,
+                height,
+                states,
+            } => {
+                st.fija = la_manda_el_compositor(&states);
                 st.pendiente = (
                     if width > 0 {
                         width.max(VENTANA_MIN_W)
@@ -3339,6 +3447,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
 
 wayland_client::delegate_noop!(Ventana: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(Ventana: ignore wl_region::WlRegion);
+wayland_client::delegate_noop!(Ventana: ignore ZxdgDecorationManagerV1);
+// Si contesta que el marco es nuestro se queda sin el, como hasta ahora: no hay
+// otro que ponerle.
+wayland_client::delegate_noop!(Ventana: ignore ZxdgToplevelDecorationV1);
 wayland_client::delegate_noop!(Ventana: ignore ZwlrLayerShellV1);
 wayland_client::delegate_noop!(Ventana: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(Ventana: ignore wl_shm_pool::WlShmPool);
