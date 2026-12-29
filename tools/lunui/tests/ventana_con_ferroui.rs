@@ -112,10 +112,11 @@ fn un_boton_de_lunui_se_pinta_y_se_pulsa_en_la_ventana() {
     let x = (sitio.x + sitio.width / 2.0) as u32;
     let y = (sitio.y + sitio.height / 2.0) as u32;
     esperar(&montada, || montada.ventana().borrow().tiene_puntero());
-    // Por el desfase del marco, que en otra configuracion de sway no es cero.
+    // El arnes apunta por realimentacion: ni donde coloca el compositor la
+    // ventana ni el marco que le pone son cosas que este test pueda suponer.
     apuntar_en_la_ventana(
         &mut raton,
-        montada.ventana(),
+        &mut montada.ventana().borrow_mut(),
         (x.max(1), y.max(1)),
         (1920, 1080),
     );

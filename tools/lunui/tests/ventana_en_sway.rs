@@ -12,7 +12,7 @@
 
 mod comun;
 
-use comun::raton::RatonVirtual;
+use comun::raton::{apuntar_en_la_ventana, RatonVirtual};
 use comun::teclado::TecladoVirtual;
 use comun::Sway;
 use lunui::plataforma::{Boton, Puntero, Tecla};
@@ -176,12 +176,23 @@ fn un_clic_llega_a_la_ventana() {
     // capacidad dice que hay raton, el `Entra` dice que apunta aqui. Un boton
     // pulsado antes de eso se pierde, medido: llega el `Entra` y la pulsacion
     // no aparece nunca.
-    esperar_entrada(&mut ventana);
-
+    //
+    // Entrar es cosa del arnes y no de este test, porque **donde cae la ventana
+    // depende del compositor**: apuntar al centro de la pantalla y dar por
+    // hecho que cae dentro funciona aqui y no tiene por que funcionar en otra
+    // configuracion. `entrar_en_la_ventana` prueba puntos hasta que el
+    // compositor dice que el raton esta encima, y de paso devuelve el desfase.
     // **El raton tiene que MOVERSE de verdad**: pedir el mismo punto en el que
     // ya esta no manda nada, y medido aqui, el clic que va detras tampoco
-    // llega. Asi que el punto del clic es otro, no el de la entrada.
-    raton.mover_a(900, 500, 1920, 1080);
+    // llega. Asi que el punto del clic es otro, no el de la entrada: el centro
+    // de la ventana, ya en sus coordenadas.
+    let (ancho, alto) = ventana.medida();
+    apuntar_en_la_ventana(
+        &mut raton,
+        &mut ventana,
+        (ancho / 2, alto / 2),
+        (1920, 1080),
+    );
     raton.clic();
 
     let eventos = esperar_puntero(&mut ventana);
@@ -238,26 +249,6 @@ fn esperar_teclas(ventana: &mut Ventana) -> Vec<Tecla> {
         assert!(
             empezo.elapsed() < Duration::from_secs(20),
             "no llego ninguna tecla: {juntadas:?}"
-        );
-        ventana.bombear(false).expect("la conexion sigue viva");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Da vueltas hasta que el raton entra en la ventana.
-fn esperar_entrada(ventana: &mut Ventana) {
-    let empezo = Instant::now();
-    loop {
-        if ventana
-            .eventos_del_puntero()
-            .iter()
-            .any(|e| matches!(e, Puntero::Entra { .. }))
-        {
-            return;
-        }
-        assert!(
-            empezo.elapsed() < Duration::from_secs(20),
-            "el raton no entro en la ventana"
         );
         ventana.bombear(false).expect("la conexion sigue viva");
         std::thread::sleep(Duration::from_millis(20));
