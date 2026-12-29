@@ -81,6 +81,7 @@ impl Syscall<'_> {
         child_of: ChildOf,
         words: ParentWords,
         reserved: &mut linux_object::thread::TaskReservation,
+        trace_flags: u64,
     ) -> LxResult<KoID> {
         // What the child thread takes from this one -- the signal mask above
         // all, which a `fork` inherits (sigprocmask(2)). `false`: a fork does
@@ -164,6 +165,11 @@ impl Syscall<'_> {
             if let Some(mut slot) = words.parent_tid {
                 let vtid = self.linux_process().pid_vnr(new_thread.id());
                 let _ = slot.write_if_not_null(vtid as i32);
+            }
+            // A tracer that follows forks has the child from its first
+            // instruction (`ptrace_init_task`, in `copy_process`).
+            if linux_object::process::ptrace::any_traced() {
+                linux_object::process::ptrace::on_clone(&self.thread.inner(), &new_thread, trace_flags);
             }
             new_thread.start(self.thread_fn).inspect_err(|_| {
                 if let Ok(Some(fd)) = pidfd {

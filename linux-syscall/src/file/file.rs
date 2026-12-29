@@ -217,6 +217,8 @@ impl linux_object::fs::FsIoctlContext for FsIoctlCtx<'_> {
     }
 }
 
+mod fs_flags;
+use fs_flags::fs_flags_ioctl;
 #[cfg(test)]
 mod drm_ioctl_layout_tests;
 #[cfg(test)]
@@ -1100,6 +1102,10 @@ impl Syscall<'_> {
         Self::truncate_type(metadata.type_)?;
         proc.check_access(&metadata, 0o2, true)?;
         self.check_fsize_growth(metadata.size as u64, len as u64)?;
+        if inode.fs_flags().map_or(false, |f| f & 0x30 != 0) {
+            return Err(LxError::EPERM);
+        }
+        linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
         linux_object::fs::resize_cached(&inode, len)
             .map_err(|e| linux_object::fs::fs_grow_error(&inode, e))?;
         Ok(0)
@@ -1140,6 +1146,7 @@ impl Syscall<'_> {
         if !linux_object::fs::memfd_resize_allowed(&file.inode(), len as u64) {
             return Err(LxError::EPERM);
         }
+        linux_object::fs::setid::remove_privs_of(proc, &file.inode(), &metadata)?;
         file.set_len(len as u64)?;
         // Leak telemetry: the desktop OOM is unfreed memfd content, and
         // ftruncate is the call that sizes memfds — every 64th call, log the
@@ -1282,6 +1289,21 @@ impl Syscall<'_> {
             {
                 res?;
                 return Ok(0);
+            }
+        }
+        // `vfs_fallocate`: nothing on an immutable inode, and only a plain
+        // allocation on an append-only one.
+        if let Some(fl) = file.inode().fs_flags() {
+            if fl & 0x10 != 0 || (fl & 0x20 != 0 && mode & !FALLOC_FL_KEEP_SIZE != 0) {
+                return Err(LxError::EPERM);
+            }
+        }
+        // A tmpfs takes the room now (`shmem_fallocate`), so writes into the
+        // range cannot run out of it (xfstests generic/274), and it still
+        // reads as a hole to `SEEK_DATA`.
+        if matches!(op, FallocateOp::Allocate { .. }) && resizable {
+            if let Some(res) = file.inode().preallocate(offset, len) {
+                res.map_err(|e| linux_object::fs::fs_grow_error(&file.inode(), e))?;
             }
         }
         if grows && end > meta.size {
@@ -2172,6 +2194,9 @@ impl Syscall<'_> {
         if let Some(file) = file_like.downcast_ref::<File>() {
             let ctx = FsIoctlCtx { proc };
             if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, request as u32, arg1, &ctx) {
+                return res;
+            }
+            if let Some(res) = fs_flags_ioctl(proc, file, request as u32, arg1) {
                 return res;
             }
             // FICLONE family and FS_IOC_FIEMAP are answered at the VFS layer on Linux.
@@ -3100,6 +3125,14 @@ impl Syscall<'_> {
             TimesToSet::Set { atime, mtime } => (atime, mtime, true),
         };
         let mut metadata = inode.metadata()?;
+        // `notify_change`: times set by hand on an immutable or
+        // append-only inode, and a touch of an immutable one
+        // (`inode_permission(MAY_WRITE)`), are `EPERM`.
+        if let Some(fl) = inode.fs_flags() {
+            if fl & 0x10 != 0 || (fl & 0x20 != 0 && explicit) {
+                return Err(LxError::EPERM);
+            }
+        }
         self.linux_process().check_utimes(&metadata, explicit)?;
         if let Some(t) = atime {
             metadata.atime = rcore_fs::vfs::Timespec {

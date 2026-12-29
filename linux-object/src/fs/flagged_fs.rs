@@ -166,6 +166,7 @@ impl INode for FlaggedINode {
             fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>>;
             fn device_number(&self) -> Option<usize>;
             fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>>;
+            fn xattr(&self, call: rcore_fs::vfs::XattrCall<'_>) -> Option<Result<rcore_fs::vfs::XattrOut>>;
         }
     }
 
@@ -248,6 +249,31 @@ impl INode for FlaggedINode {
     fn move_(&self, old_name: &str, target: &Arc<dyn INode>, new_name: &str) -> Result<()> {
         self.check_write()?;
         self.inner.move_(old_name, target, new_name)
+    }
+
+    fn exchange(&self, name: &str, target: &Arc<dyn INode>, target_name: &str) -> Result<()> {
+        self.check_write()?;
+        self.inner.exchange(name, target, target_name)
+    }
+
+    fn preallocate(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        if let Err(e) = self.check_write() {
+            return Some(Err(e));
+        }
+        self.inner.preallocate(offset, len)
+    }
+
+    fn fs_flags(&self) -> Option<u32> {
+        self.inner.fs_flags()
+    }
+
+    fn set_fs_flags(&self, flags: u32) -> Option<Result<()>> {
+        self.inner.set_fs_flags(flags)
+    }
+
+    fn write_at_dense(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        self.check_write()?;
+        self.inner.write_at_dense(offset, buf)
     }
 
     // find re-wraps so the returned child also carries the mount flags.
