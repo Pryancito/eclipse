@@ -1727,7 +1727,8 @@ async fn run_user(thread: CurrentThread) {
                 ctx
             };
             thread.put_context(ctx);
-            linux_object::process::wait_while_job_stopped_as(thread.proc(), Some(thread.id())).await;
+            linux_object::process::wait_while_job_stopped_as(thread.proc(), Some(thread.id()))
+                .await;
             if thread_should_stop(&thread) {
                 break;
             }
@@ -2880,130 +2881,8 @@ fn syscall_exit_is_quiet(thread: &CurrentThread) -> bool {
     !thread_should_stop(thread)
 }
 
-/// Ask the thread's seccomp mode about a system call it is making: whether
-/// it is not to be made, in which case what happens instead has happened.
-/// The context is already past the instruction, and on the thread.
-///
-/// Out of line: no thread without a mode comes here.
-#[cold]
-#[inline(never)]
-fn seccomp_refuses(
-    thread: &CurrentThread,
-    num: usize,
-    args: &[usize; 6],
-    ip: usize,
-) -> ZxResult<bool> {
-    use linux_object::error::LxError;
-    #[cfg(not(target_arch = "x86_64"))]
-    use linux_object::process::Abi;
-    use linux_object::seccomp::{Data, Verdict, ARCH_FREEBSD, ARCH_I386, ARCH_NATIVE};
-    let abi = thread.proc().linux().abi();
-    let arch = match abi {
-        Abi::Freebsd => ARCH_FREEBSD,
-        _ if abi.is_32bit() => ARCH_I386,
-        _ => ARCH_NATIVE,
-    };
-    // `syscall_get_arguments` of a 32-bit call is six 32-bit registers.
-    let args = args.map(|a| {
-        if abi.is_32bit() {
-            a as u32 as u64
-        } else {
-            a as u64
-        }
-    });
-    let data = Data {
-        nr: num as u32,
-        arch,
-        ip: ip as u64,
-        args,
-    };
-    let verdict = match thread.linux_ext() {
-        Some(ext) => run_with_irq_enable! { ext.seccomp_verdict(&data) },
-        None => Verdict::Allow,
-    };
-    let errno = match verdict {
-        Verdict::Allow => return Ok(false),
-        Verdict::Log => {
-            info!(
-                "[seccomp] pid={} ({}) syscall {} (arch {:#x}) at pc={:#x}: logged, allowed",
-                thread.proc().id(),
-                thread.proc().name(),
-                num,
-                arch,
-                ip,
-            );
-            return Ok(false);
-        }
-        Verdict::Errno(e) => e as usize,
-        Verdict::NobodyToAsk => LxError::ENOSYS as usize,
-        // `force_sig_seccomp`, with the registers as they went in: the
-        // handler finds the call's number where its result would be, and
-        // what it leaves there is the result.
-        Verdict::Trap(data) => {
-            let info = SigInfo::seccomp(data, ip, num as i32, arch);
-            force_fault_signal(thread, Signal::SIGSYS, info);
-            return Ok(true);
-        }
-        Verdict::KillThread | Verdict::KillProcess | Verdict::KillStrict => {
-            seccomp_kill(thread, verdict, &data);
-            return Ok(true);
-        }
-    };
-    thread.with_context(|ctx| {
-        #[cfg(target_arch = "x86_64")]
-        if abi == Abi::Freebsd {
-            // An error is the positive number with the carry flag set.
-            let g = ctx.general_mut();
-            g.rax = errno;
-            if errno != 0 {
-                g.rflags |= 1;
-            } else {
-                g.rflags &= !1;
-            }
-            return;
-        }
-        ctx.set_field(UserContextField::ReturnValue, errno.wrapping_neg());
-    })?;
-    Ok(true)
-}
-
-/// A system call seccomp kills for: no handler runs, whatever the process
-/// has installed or blocked, and init is no exception.
-///
-/// The thread alone when that is what was asked and it has siblings
-/// (`do_exit`), and the process otherwise, which also covers a thread that
-/// was the last: `__seccomp_filter` makes the same two cases.
-fn seccomp_kill(
-    thread: &CurrentThread,
-    verdict: linux_object::seccomp::Verdict,
-    data: &linux_object::seccomp::Data,
-) {
-    use linux_object::seccomp::Verdict;
-    let signal = match verdict {
-        Verdict::KillStrict => Signal::SIGKILL,
-        _ => Signal::SIGSYS,
-    };
-    let alone = thread.proc().thread_ids().len() <= 1;
-    let whole = alone || verdict == Verdict::KillProcess;
-    error!(
-        "[seccomp] pid={} ({}) tid={} made syscall {} (arch {:#x}) at pc={:#x} [{}], which its \
-         filter forbids: {} killed by {:?}",
-        thread.proc().id(),
-        thread.proc().name(),
-        thread.id(),
-        data.nr,
-        data.arch,
-        data.ip,
-        describe_addr(&thread.proc().vmar(), data.ip as usize),
-        if whole { "process" } else { "thread" },
-        signal,
-    );
-    let exit_code = undeliverable_fault_exit_code(signal);
-    if whole {
-        thread.proc().exit(exit_code);
-    }
-    thread.exit_linux(exit_code as i32);
-}
+mod seccomp_gate;
+use seccomp_gate::*;
 
 async fn handle_user_trap(
     thread: &CurrentThread,
@@ -3021,29 +2900,21 @@ async fn handle_user_trap(
             }
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if let TrapReason::PageFault(vaddr, _) = reason {
+        if vsyscall::is_call(thread, &ctx, vaddr) {
+            return vsyscall::emulate(thread, ctx, vaddr).await;
+        }
+    }
     if let TrapReason::Syscall = reason {
         let num = syscall_num(&ctx);
         let args = syscall_args(&ctx);
         ctx.advance_pc(reason);
-        // Before anything else looks at the number -- the personality, the
-        // gateway, the redirect, hunter -- because every one of them is a way
-        // to have something done.
-        let refused = if thread
-            .linux_ext()
-            .is_some_and(LinuxThreadExt::seccomp_is_on)
-        {
-            let ip = ctx.get_field(UserContextField::InstrPointer);
-            thread.put_context(ctx);
-            seccomp_refuses(thread, num, &args, ip)?
-        } else {
-            thread.put_context(ctx);
-            false
-        };
-        if refused {
-            return Ok(None);
-        }
+        let ip = ctx.get_field(UserContextField::InstrPointer);
+        thread.put_context(ctx);
         // The syscall-entry stop of a traced thread, where its tracer may
-        // change the call or skip it.
+        // change the call or skip it. It comes before seccomp, which then
+        // judges the call the tracer left.
         #[cfg(target_arch = "x86_64")]
         let (num, args) = if linux_object::process::ptrace::any_traced()
             && thread.proc().linux().abi() == Abi::Linux
@@ -3055,6 +2926,33 @@ async fn handle_user_trap(
         } else {
             (num, args)
         };
+        // Before anything else looks at the number -- the personality, the
+        // gateway, the redirect, hunter -- because every one of them is a way
+        // to have something done.
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let (mut num, mut args) = (num, args);
+        if thread
+            .linux_ext()
+            .is_some_and(LinuxThreadExt::seccomp_is_on)
+        {
+            #[cfg(target_arch = "x86_64")]
+            match ptrace_stops::seccomp(thread, num, args, ip).await? {
+                Some(call) => (num, args) = call,
+                None => return Ok(None),
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            if seccomp_refuses(thread, num, &args, ip)? {
+                return Ok(None);
+            }
+        }
+        // Skipped by its tracer (`orig_rax` -1): the answer is what the
+        // tracer left in `rax`, and the exit stop comes as for any call.
+        #[cfg(target_arch = "x86_64")]
+        if num == ptrace_stops::SKIPPED {
+            let rax = thread.with_context(|ctx| ctx.general().rax)?;
+            ptrace_stops::syscall_exit(thread, num, rax, None).await;
+            return Ok(None);
+        }
         let mut syscall = linux_syscall::Syscall {
             thread,
             thread_fn,
@@ -3804,10 +3702,12 @@ fn syscall_args(ctx: &UserContext) -> [usize; 6] {
 // nothing for it to do on the others and nothing it could compile into. The
 // LAYOUTS it uses stay compiled everywhere, in
 // `linux_object::signal::ucontext`, so their tests still run on any host.
-#[cfg(target_arch = "x86_64")]
-mod sigframe32;
 /// The stops of a traced thread (`ptrace(2)`).
 mod ptrace_stops;
+#[cfg(target_arch = "x86_64")]
+mod sigframe32;
+#[cfg(target_arch = "x86_64")]
+mod vsyscall;
 
 #[cfg(feature = "zircon-gateway")]
 mod device_claim;

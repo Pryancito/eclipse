@@ -160,9 +160,8 @@ lazy_static! {
     pub(crate) static ref DEVFS_ROOT: Mutex<Option<Arc<DevINode>>> = Mutex::new(None);
 }
 
-#[cfg(test)]
 lazy_static! {
-    /// The one `/dev` of the whole test binary, kept alive. See
+    /// The one `/dev`, kept alive. See
     /// [`devfs_root_once`] for why there is only one.
     static ref TEST_DEVFS: Mutex<Option<(Arc<DevFS>, Arc<DevINode>)>> = Mutex::new(None);
 }
@@ -1587,19 +1586,11 @@ fn tmpfs_mount_opts() -> String {
 /// climb out of -- which is `cwd::tests::a_working_directory_in_dev_or_proc...`
 /// reading `None` where it had just put `Some("/dev")`.
 ///
-/// So under `cfg(test)` there is ONE `/dev` for the whole binary, and every
-/// call after the first gets it back. The `Arc<DevFS>` goes with it because
+/// So there is ONE `/dev`, and every call after the first gets it back: the
+/// kernel makes only the one call, and a test binary -- this crate's or one
+/// that links it, like `linux-syscall`'s, where `cfg(test)` is not set here
+/// -- shares it. The `Arc<DevFS>` goes with it because
 /// `DevINode` holds its filesystem by `Weak`.
-#[cfg(not(test))]
-fn devfs_root_once() -> (Arc<DevFS>, Arc<DevINode>) {
-    let devfs = DevFS::new();
-    let root = devfs.root();
-    *DEVFS_ROOT.lock() = Some(root.clone());
-    (devfs, root)
-}
-
-/// See [`devfs_root_once`].
-#[cfg(test)]
 fn devfs_root_once() -> (Arc<DevFS>, Arc<DevINode>) {
     // The check and the store under ONE lock, or two threads both build.
     let mut kept = TEST_DEVFS.lock();
@@ -1615,23 +1606,10 @@ fn devfs_root_once() -> (Arc<DevFS>, Arc<DevINode>) {
 
 /// `mknod` into `/dev`, where a node that is already there is not an error.
 ///
-/// In a test build every `create_root_fs` after the first walks this list over
-/// the `/dev` the first one built ([`devfs_root_once`]), so it finds each node
-/// made. In the kernel it runs once and this never fires; anything else is
-/// still fatal, as it was.
-///
-/// In the kernel it keeps the old behaviour exactly: a node that is already
-/// there means `create_root_fs` ran twice, which it must not, so it still
-/// panics. Only the test build tolerates it, and only because there the
-/// second run is the point.
-#[cfg(not(test))]
-fn devfs_mknod(root: &DevINode, name: &str, dev: Arc<dyn INode>) {
-    root.add(name, dev)
-        .unwrap_or_else(|e| panic!("failed to mknod /dev/{}: {:?}", name, e));
-}
-
-/// See [`devfs_mknod`].
-#[cfg(test)]
+/// Every `create_root_fs` after the first -- a test binary's, the kernel
+/// makes one -- walks this list over the `/dev` the first one built
+/// ([`devfs_root_once`]), so it finds each node made. Anything else is
+/// still fatal.
 fn devfs_mknod(root: &DevINode, name: &str, dev: Arc<dyn INode>) {
     match root.add(name, dev) {
         Ok(()) | Err(rcore_fs::vfs::FsError::EntryExist) => {}

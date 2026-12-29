@@ -34,13 +34,26 @@ fn may_access(caller: Option<&Arc<Process>>, target: &Arc<Process>) -> bool {
         && ptrace::yama::may_attach(caller, target, creds.capable(CAP_SYS_PTRACE))
 }
 
+/// Whether `inode` is a `/proc/<pid>/mem`, which has no end to seek from
+/// (`mem_lseek`: `SEEK_END` is `EINVAL`).
+pub(crate) fn is_pid_mem(inode: &dyn INode) -> bool {
+    inode.as_any_ref().is::<ProcPidMemINode>()
+}
+
 impl ProcPidMemINode {
-    fn target(&self) -> Result<Arc<Process>> {
-        let target = crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+    /// The process, or `None` once it is gone: its memory then reads and
+    /// writes as nothing at all, as Linux's does once the `mm` is gone.
+    fn live_target(&self) -> Result<Option<Arc<Process>>> {
+        let Some(target) = crate::process::find_task(self.pid as _) else {
+            return Ok(None);
+        };
+        if matches!(target.status(), zircon_object::task::Status::Exited(_)) {
+            return Ok(None);
+        }
         if !may_access(current_process().as_ref(), &target) {
             return Err(FsError::NoPermission);
         }
-        Ok(target)
+        Ok(Some(target))
     }
 }
 
@@ -49,7 +62,10 @@ impl INode for ProcPidMemINode {
     /// read ends at the first page that is not there, and none at all is
     /// `EIO`.
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
-        let vmar = self.target()?.vmar();
+        let Some(target) = self.live_target()? else {
+            return Ok(0);
+        };
+        let vmar = target.vmar();
         let mut done = 0;
         while done < buf.len() {
             let at = offset.checked_add(done).ok_or(FsError::InvalidParam)?;
@@ -66,7 +82,9 @@ impl INode for ProcPidMemINode {
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
-        let target = self.target()?;
+        let Some(target) = self.live_target()? else {
+            return Ok(0);
+        };
         let vmar = target.vmar();
         let mut done = 0;
         while done < buf.len() {

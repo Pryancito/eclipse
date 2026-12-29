@@ -49,3 +49,4 @@ pub mod thread;
 pub mod time;
 pub mod uname;
 pub mod vdso;
+pub mod vsyscall;

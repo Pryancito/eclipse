@@ -1583,7 +1583,7 @@ impl File {
         // `/proc/self/fdinfo/N` of this very descriptor reads its flags.
         if let SeekFrom::End(_) = pos {
             let inode = self.inner.read().inode.clone();
-            if inode.seq_text().is_some() {
+            if inode.seq_text().is_some() || super::procfs::is_pid_mem(&*inode) {
                 return Err(LxError::EINVAL);
             }
         }
