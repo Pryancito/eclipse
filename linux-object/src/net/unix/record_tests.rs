@@ -175,15 +175,26 @@ async fn a_message_of_no_bytes_is_read_as_one() {
 /// `unix_skb_scm_eq` stops one (gVisor `CredsNotCoalescedUp`).
 #[async_std::test]
 async fn a_stream_read_stops_where_the_credentials_change() {
-    let (a, b) = pair(SocketType::SOCK_STREAM);
-    Socket::write(&*a, &[1u8; 20], None).unwrap();
-    {
-        let mut inner = b.inner.lock();
-        let at = inner.total_written;
-        inner.pending_creds.push_back((at, [9u8; 12]));
+    for passcred in [true, false] {
+        let (a, b) = pair(SocketType::SOCK_STREAM);
+        b.inner.lock().passcred = passcred;
+        Socket::write(&*a, &[1u8; 20], None).unwrap();
+        {
+            let mut inner = b.inner.lock();
+            let at = inner.total_written;
+            inner.pending_creds.push_back((at, [9u8; 12]));
+        }
+        b.inner.lock().buffer.extend([2u8; 20]);
+        b.inner.lock().total_written += 20;
+        if passcred {
+            assert_eq!(read(&b, 40).await, [1u8; 20]);
+            assert_eq!(read(&b, 40).await, [2u8; 20]);
+        } else {
+            // A reader that does not ask for credentials reads across
+            // the change (gVisor `CoalescedCredsNoPasscred`).
+            let mut both = [1u8; 40];
+            both[20..].fill(2);
+            assert_eq!(read(&b, 40).await, both);
+        }
     }
-    b.inner.lock().buffer.extend([2u8; 20]);
-    b.inner.lock().total_written += 20;
-    assert_eq!(read(&b, 40).await, [1u8; 20]);
-    assert_eq!(read(&b, 40).await, [2u8; 20]);
 }

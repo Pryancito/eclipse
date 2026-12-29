@@ -296,3 +296,33 @@ fn a_path_that_is_no_socket_refuses_and_a_taken_one_is_in_use() {
         })
     });
 }
+
+/// gVisor `PeerCredAfterListen`: `listen` ends with `init_peercred(sk)`,
+/// so `SO_PEERCRED` on the listener itself names its owner.
+#[test]
+fn a_listener_s_peer_credentials_are_its_own() {
+    const SOL_SOCKET: usize = 1;
+    const SO_PEERCRED: usize = 17;
+    let proc = a_process(43_471);
+    let pid = proc.id() as i32;
+    let cred = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let mut s = own(sys);
+            let server = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(bind(&mut s, server, "/peercred-listen.sock").await, Ok(0));
+            assert_eq!(s.sys_listen(server, 8), Ok(0));
+            let mut cred = [0i32; 3];
+            let mut len = 12u32;
+            s.sys_getsockopt(
+                server,
+                SOL_SOCKET,
+                SO_PEERCRED,
+                (cred.as_mut_ptr() as usize).into(),
+                (&mut len as *mut u32 as usize).into(),
+            )
+            .unwrap();
+            cred
+        })
+    });
+    assert_eq!(cred[0], pid);
+}

@@ -513,10 +513,15 @@ impl UnixInner {
         if let (Some(_), Some(second)) = (ahead.next(), ahead.next()) {
             limit = limit.min(second - read);
         }
+        // Credentials split a read only for a reader that asks for them
+        // (`check_creds` in `unix_stream_read_generic` is set by
+        // `SOCK_PASSCRED` at read time): without it the bytes run together
+        // (gVisor `CoalescedCredsNoPasscred`, `CoalescedDifferingCreds`).
         if let Some(change) = self
             .pending_creds
             .iter()
             .map(|(offset, _)| *offset)
+            .filter(|_| self.passcred)
             .find(|offset| *offset > read && *offset < read + queued)
         {
             limit = limit.min(change - read);
@@ -2385,6 +2390,10 @@ impl Socket for UnixSocketState {
         inner.is_listening = true;
         if cred.is_some() {
             inner.cred = cred;
+            // `init_peercred(sk)` sets the listener's own `sk_peer_cred`:
+            // `SO_PEERCRED` on a listening socket names its owner (gVisor
+            // `PeerCredAfterListen`).
+            inner.peer_cred = cred;
         }
         Ok(0)
     }
