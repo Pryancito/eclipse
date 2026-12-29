@@ -1,0 +1,170 @@
+//! **La gramatica**: el JSON Schema que se le da a ollama en `format`.
+//!
+//! No es una validacion a posteriori. ollama se lo pasa a llama.cpp, que lo
+//! convierte en la gramatica con la que el modelo decodifica, asi que **el
+//! modelo no puede escribir nada que esto no permita**. Es lo que vuelve
+//! cerrada la lista de [`crate::catalogo`]: no es que se le pida que elija de
+//! la lista, es que no hay otra cosa que pueda escribir.
+//!
+//! Las reglas de aqui estan aprendidas en Helios y escritas en
+//! [[el-esquema-que-se-le-da-a-ollama-es-una-gramatica]]:
+//!
+//! - **Un objeto por variante** (`anyOf`), no un objeto plano con todo
+//!   opcional, porque un objeto plano ordena las claves alfabeticamente y el
+//!   modelo se queda sin poder escribir las que ya pasaron.
+//! - **El discriminante primero**, con un solo valor, para que la gramatica
+//!   fije la variante en la primera clave.
+//! - **El orden de `properties` ES el orden en que el modelo escribe**, y una
+//!   clave que RESUME a las otras va detras de ellas.
+//! - **`maxItems` es un tope duro**, no un ruego.
+//!
+//! ## Y una divergencia DELIBERADA con Helios
+//!
+//! En Helios la puerta del «no se» va **cerrada** en la primera pasada, porque
+//! rendirse son cuatro palabras y componer son cien elementos: a un modelo al
+//! que se le ofrece una salida barata, la toma. Aqui va **abierta siempre**, y
+//! es a proposito: esa asimetria no existe (elegir una accion equivocada es
+//! tan barato como rendirse) **y el precio de equivocarse es otro**. Una
+//! escena mal dibujada se vuelve a pedir; un «apaga» que sale de «hazme un
+//! cafe» apaga la maquina. Cuando no hay nada de la lista que haga lo que se
+//! pide, **la unica respuesta correcta es decirlo**, asi que la gramatica
+//! tiene que dejarle decirlo.
+
+use serde_json::{json, Value};
+
+use crate::catalogo::{IDIOMAS, MAX_ACCIONES, TEMAS};
+
+/// Los motivos por los que puede no poder, **lista cerrada**.
+///
+/// Cerrada y no prosa por lo mismo que en Helios: la cura de cada uno es
+/// distinta, y una frase libre hay que leerla para saber cual es.
+pub const MOTIVOS: [&str; 3] = [
+    // No ha entendido la frase. Se arregla diciendoselo de otra manera.
+    "no_entiendo_lo_que_pides",
+    // Lo ha entendido y Eclipse no sabe hacerlo todavia. Es lo que hay que
+    // leer para saber que accion falta en el catalogo.
+    "eclipse_no_sabe_hacer_eso",
+    // Lo haria, pero le falta un dato (que tema, que idioma, que programa).
+    "me_falta_un_dato",
+];
+
+/// El esquema entero: **o una lista de acciones, o un «no puedo»**.
+///
+/// `programas` son los programas instalados, tal como los lista el escaneo de
+/// `.desktop`. Entran en la gramatica como el enumerado del campo `programa`,
+/// asi que **el modelo solo puede nombrar programas que existen en esta
+/// maquina**: ni un nombre inventado ni una ruta. Vacio (una maquina sin
+/// `.desktop`, que es lo que pasa en este contenedor), la accion `abre` **no
+/// aparece en la gramatica**: no se puede abrir lo que no hay.
+pub fn esquema(programas: &[String]) -> Value {
+    json!({
+        "anyOf": [de_acciones(programas), de_no_puedo()],
+    })
+}
+
+/// La respuesta normal: lo que hay que hacer, y despues lo que se ha
+/// entendido.
+///
+/// **`entendido` va DETRAS de `acciones`**, y no es una preferencia de estilo:
+/// es la frase que resume lo que se va a hacer, y una clave que resume a otras
+/// no se puede escribir antes que ellas. Puesta delante, el modelo tendria que
+/// decir lo que ha entendido antes de haber decidido que hace, que es la misma
+/// trampa por la que en Helios el tamano de la ventana iba adivinado.
+fn de_acciones(programas: &[String]) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "acciones": {
+                "type": "array",
+                // Tope DURO: `build_repetition` lo vuelve una repeticion
+                // acotada de la gramatica, asi que al llegar aqui el modelo
+                // tiene que cerrar el array. Una frase que pide mas cosas que
+                // esto es una frase que no se ha entendido.
+                "maxItems": MAX_ACCIONES,
+                "minItems": 1,
+                "items": { "anyOf": variantes(programas) }
+            },
+            "entendido": { "type": "string" }
+        },
+        "required": ["acciones", "entendido"]
+    })
+}
+
+/// La otra puerta: no puede, y por que.
+///
+/// Se distingue de la de arriba **en su primera clave**, que es lo unico que
+/// la gramatica mira para elegir la rama.
+fn de_no_puedo() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            // Primero QUE no puede, con sus palabras, y despues CUAL de los
+            // tres motivos: clasificar despues de explicar sale mejor que al
+            // reves, que es lo que se midio en Helios.
+            "no_puedo": { "type": "string" },
+            "porque": { "type": "string", "enum": MOTIVOS },
+        },
+        "required": ["no_puedo", "porque"]
+    })
+}
+
+/// Un objeto por accion, con su nombre fijado en la primera clave.
+fn variantes(programas: &[String]) -> Vec<Value> {
+    let mut v = vec![
+        una("tema", &[("nombre", enumerado(&TEMAS))]),
+        una("idioma", &[("cual", enumerado(&IDIOMAS))]),
+        una("teclado", &[("cual", enumerado(&IDIOMAS))]),
+        // La zona horaria es la unica cadena libre del catalogo, porque las
+        // zonas son cientos y meterlas todas en la gramatica serian miles de
+        // fichas de ventana. Lo que la sujeta es `catalogo::zona_valida` y que
+        // la orden se lanza sin interprete.
+        una("zona_horaria", &[("cual", json!({ "type": "string" }))]),
+        una(
+            "volumen",
+            &[(
+                "por_ciento",
+                json!({ "type": "integer", "minimum": 0, "maximum": 100 }),
+            )],
+        ),
+        una("silencio", &[("activa", json!({ "type": "boolean" }))]),
+    ];
+    if !programas.is_empty() {
+        v.push(una("abre", &[("programa", enumerado_de(programas))]));
+    }
+    v.push(una("por_que_va_lento", &[]));
+    v.push(una("apaga", &[("reinicia", json!({ "type": "boolean" }))]));
+    v
+}
+
+/// Un objeto de una accion: `accion` primero y con un solo valor posible, y
+/// detras sus campos, **todos obligatorios**.
+///
+/// Obligatorios porque ninguno tiene un valor por defecto que sirva: un
+/// «volumen» sin numero no es medio volumen, es una orden a medias. Lo que en
+/// Helios se aprendio al reves (un campo opcional que el modelo nunca
+/// escribia) aqui no tiene version buena.
+fn una(nombre: &str, campos: &[(&str, Value)]) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "accion".into(),
+        json!({ "type": "string", "enum": [nombre] }),
+    );
+    let mut req = vec![json!("accion")];
+    for (k, v) in campos {
+        props.insert((*k).into(), v.clone());
+        req.push(json!(k));
+    }
+    json!({ "type": "object", "properties": props, "required": req })
+}
+
+fn enumerado(vals: &[&str]) -> Value {
+    json!({ "type": "string", "enum": vals })
+}
+
+fn enumerado_de(vals: &[String]) -> Value {
+    json!({ "type": "string", "enum": vals })
+}
+
+#[cfg(test)]
+#[path = "esquema_tests.rs"]
+mod tests;

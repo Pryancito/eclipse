@@ -76,14 +76,12 @@ fn colour(v: u32, muted: bool) -> Rgb {
 }
 
 /// Whether the default sink is muted, by whichever tool the machine has.
+///
+/// The three queries moved to `sysinfo`, next to the volume reader, so that
+/// lunarai can ask the same question: `volmenu` is a child of this binary's
+/// `main.rs`, and nothing outside this binary can reach it.
 pub fn muted() -> bool {
-    if let Some(s) = run("pactl", &["get-sink-mute", "@DEFAULT_SINK@"]) {
-        return s.contains("yes");
-    }
-    if let Some(s) = run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]) {
-        return s.contains("MUTED");
-    }
-    run("amixer", &["get", "Master"]).is_some_and(|s| s.contains("[off]"))
+    crate::sysinfo::muted()
 }
 
 /// A place the sound can go.
@@ -465,17 +463,15 @@ pub fn saved() -> Option<(u32, bool)> {
 }
 
 /// The commands that set level `v` and mute `on` on whichever tool exists.
+///
+/// In `sysinfo` now, for the same reason as [`muted`]: lunarai sets the volume
+/// with the same line, and this module is not reachable from outside the bar.
 fn set_cmd(v: u32) -> String {
-    format!(
-        "pactl set-sink-volume @DEFAULT_SINK@ {v}% >/dev/null 2>&1 || amixer set Master {v}% >/dev/null 2>&1 || wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}%"
-    )
+    crate::sysinfo::set_volume_cmd(v)
 }
 
 fn mute_cmd(on: bool) -> String {
-    let (p, a, w) = if on { ("1", "mute", "1") } else { ("0", "unmute", "0") };
-    format!(
-        "pactl set-sink-mute @DEFAULT_SINK@ {p} >/dev/null 2>&1 || amixer set Master {a} >/dev/null 2>&1 || wpctl set-mute @DEFAULT_AUDIO_SINK@ {w}"
-    )
+    crate::sysinfo::set_mute_cmd(on)
 }
 
 impl State {

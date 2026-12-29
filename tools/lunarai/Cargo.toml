@@ -1,0 +1,59 @@
+[package]
+name = "lunarai"
+version = "0.1.0"
+edition = "2021"
+description = "Eclipse OS: el agente que cambia los ajustes del sistema cuando se los pides"
+
+# Herramienta suelta, como `helios` y `lunarbar`: NO es miembro del espacio de
+# trabajo. Apunta al userspace, no al blanco bare-metal de zCore.
+[workspace]
+
+# La biblioteca es el catalogo, la gramatica, el aplicador y el diario de
+# deshacer. El binario es solo la linea de ordenes: todo lo que se puede
+# probar vive aqui.
+[lib]
+name = "lunarai"
+path = "src/lib.rs"
+
+# lunarai: escribes lo que quieres y lo hace.
+[[bin]]
+name = "lunarai"
+path = "src/bin/lunarai.rs"
+
+[dependencies]
+# El cliente de ollama, tal cual: `ollama::corriendo` manda una peticion y lee
+# la respuesta mientras llega, contando fichas, y es el mismo tronco que usan
+# las dos pasadas de Helios. Lo que cambia entre Helios y LunarAI es el cuerpo
+# que se manda y lo que se hace con lo que vuelve, no como se habla con ollama,
+# asi que aqui no hay ni un cliente HTTP nuevo ni un segundo sitio donde
+# arreglar el troceado de Go.
+#
+# Y con el viene lo que importa de verdad: **el mismo modelo, cargado una sola
+# vez**. LunarAI y Helios hablan con el mismo ollama y nombran el mismo
+# `gemma4`, asi que la tarjeta no tiene dos modelos dentro.
+helios = { path = "../helios" }
+# Los lectores de /proc, el escaner de `.desktop`, las ordenes de volumen y la
+# tabla de cadenas de la sesion. Nada de esto se vuelve a escribir: lo que el
+# panel ya sabe leer de la maquina es lo que LunarAI le cuenta al modelo.
+lunarbar = { path = "../lunarbar" }
+eclipse-i18n = { path = "../eclipse-i18n" }
+# Lo que el modelo contesta y lo que guarda el diario.
+serde = { version = "1.0", features = ["derive"] }
+# `preserve_order` NO es un adorno: el esquema que va en `format` se convierte
+# en la gramatica con la que el modelo decodifica, **y el orden de las claves
+# es el orden en que tiene que escribirlas**. Un `serde_json::Map` normal es un
+# `BTreeMap` que las ordena alfabeticamente a nuestras espaldas. Ver
+# `esquema.rs`.
+serde_json = { version = "1.0", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+# Simbolos y tablas de linea, sin despojar, por lo mismo que lunarbar y
+# Helios: esto falla en su maquina, donde lo unico que hay es una foto de la
+# pantalla, y una direccion sin simbolizar es un viaje de ida y vuelta
+# perdido.
+debug = 1
+strip = false
