@@ -193,17 +193,18 @@ El clic lo reparte FerroUI, como cualquier control. Dos cosas que hay que saber:
 
 Y dos trampas que solo enseña un compositor, las dos del test:
 
-- **La superficie no empieza donde empieza la pantalla.** `motion_absolute` va
-  en coordenadas de la pantalla y las cajas de los controles en las de la
-  ventana; aqui sway le pone marco del servidor, asi que hay 2 px a la izquierda
-  y 25 arriba. Esa diferencia no se puede preguntar: se deduce moviendo el raton
-  a un punto conocido y mirando `Terminal::donde_esta_el_raton`. Sin eso, el
-  clic en la primera fila cae en la barra del titulo, lo unico que llega es un
-  `Sale`, y **parece que FerroUI no reparte los clics**. Una tarde se fue en
-  creerlo, hasta que el hilo de LunUI enseño su test del mismo boton pasando.
-  En su sway no hay marco, asi que los dos sistemas de coordenadas coinciden y
-  la cuenta sin corregir acierta: **el marco no es una constante del sitio, es
-  una medida**.
+- **Apuntar dentro de la ventana es un lazo, no una resta.** `motion_absolute`
+  va en coordenadas de la pantalla y las cajas de los controles en las de la
+  ventana, y en medio estan el marco del servidor (2 px y 25 arriba en sway), la
+  colocacion, y que **las dos cambian despues de abrir**: el acuerdo de
+  `xdg-decoration` termina cuando termina. Asi que el test apunta, mira donde
+  dice el compositor que cayo el raton, corrige y repite, con
+  `comun::raton::apuntar_en_la_ventana`, que es **el arnes de LunUI** y no una
+  copia nuestra. Sin eso, el clic en la primera fila cae en la barra del titulo,
+  lo unico que llega es un `Sale`, y **parece que FerroUI no reparte los
+  clics**: una tarde se fue en creerlo, hasta que el hilo de LunUI enseño su
+  test del mismo boton pasando (en su sway no habia marco, y por eso su cuenta
+  sin corregir acertaba).
 - **El bucle de la plataforma no se llama desde la vuelta.** Meter
   `lunui::sistema::bucle().atender()` en el bucle del terminal (probando a ver
   si asi llegaban los clics) dejaba el fotograma **vacio**, y lo cazo el test de

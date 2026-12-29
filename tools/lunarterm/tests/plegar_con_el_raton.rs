@@ -134,53 +134,21 @@ fn un_clic_en_la_cabecera_pliega_el_bloque_y_otro_lo_despliega() {
     // **Mover de verdad y esperar a estar dentro antes de pulsar**: un
     // `motion_absolute` al punto donde el raton ya esta no manda nada, y el
     // clic que va detras tampoco llega.
-    // **De la ventana a la pantalla, corrigiendo hasta acertar.**
-    // `motion_absolute` va en coordenadas de la PANTALLA y las cajas de las
-    // filas en las de la ventana, que no empieza donde empieza la pantalla:
-    // sway le pone marco del servidor. Y la diferencia **no es fija ni se puede
-    // preguntar**: el acuerdo de `xdg-decoration` termina cuando termina, asi
-    // que la misma ventana que empezaba en el origen pasa a empezar en (2,
-    // 25,5) (medido por el hilo de LunUI). Un desvio medido una sola vez
-    // caduca. Asi que se apunta, se mira donde dice el compositor que cayo el
-    // raton, y se corrige, hasta que el punto de la ventana sea el que se
-    // queria. Sin esto, el clic en la fila 0 cae en la barra del titulo y lo
-    // unico que llega es un `Sale`.
-    let diana = (x0 + ancho_fila / 2.0, y0 + alto_fila / 2.0);
-    let mut punto = (960.0_f64, 540.0_f64);
-    let mut acertado = false;
-    for _ in 0..8 {
-        // **Mover de verdad**: pedir el punto donde el raton ya esta no manda
-        // nada, y el clic que va detras tampoco llega. Por eso se empuja un
-        // pixel antes de volver al mismo sitio.
-        let antes = terminal.donde_esta_el_raton();
-        raton.mover_a(1, 1, PANTALLA.0, PANTALLA.1);
-        raton.mover_a(
-            (punto.0 as u32).max(1),
-            (punto.1 as u32).max(1),
-            PANTALLA.0,
-            PANTALLA.1,
-        );
-        // **Esperar a que la posicion CAMBIE, no a que la haya**: la de la
-        // vuelta anterior ya estaba, asi que preguntar por «hay alguna» vuelve
-        // sin dar una sola vuelta al bucle, se lee la vieja, y el lazo no
-        // converge nunca: apunta cada vez mas lejos.
-        esperar(
-            &mut terminal,
-            "el compositor dice donde cayo el raton",
-            |t| t.donde_esta_el_raton().is_some() && t.donde_esta_el_raton() != antes,
-        );
-        let (rx, ry) = terminal
-            .donde_esta_el_raton()
-            .expect("acaba de decir que si");
-        if (rx - diana.0).abs() < 2.0 && (ry - diana.1).abs() < 2.0 {
-            acertado = true;
-            break;
-        }
-        punto = (punto.0 + diana.0 - rx, punto.1 + diana.1 - ry);
-    }
-    assert!(
-        acertado,
-        "el raton no llego a caer encima de la cabecera ({diana:?} de la ventana)"
+    // **Apuntar dentro de la ventana es un lazo, no una resta**, y lo hace el
+    // arnes compartido de LunUI: entre las coordenadas de PANTALLA del raton
+    // virtual y las de la ventana se interponen el marco del servidor, la
+    // colocacion, y que **las dos cambian despues de abrir** (el acuerdo de
+    // `xdg-decoration` termina cuando termina). Asi que apunta, mira donde dice
+    // el compositor que cayo, corrige y repite. Sin esto, el clic en la primera
+    // fila cae en la barra del titulo y lo unico que llega es un `Sale`.
+    comun::raton::apuntar_en_la_ventana(
+        &mut raton,
+        &mut terminal.montada().ventana().borrow_mut(),
+        (
+            (x0 + ancho_fila / 2.0) as u32,
+            (y0 + alto_fila / 2.0) as u32,
+        ),
+        PANTALLA,
     );
 
     let plegados_antes = terminal.vista().cuantos_plegados();
