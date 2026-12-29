@@ -160,6 +160,21 @@ impl Registro {
         self.tirados
     }
 
+    /// El indice **absoluto** del bloque que ocupa esa posicion en la lista.
+    ///
+    /// La posicion se mueve sola cuando el tope tira los mas viejos; el absoluto
+    /// no. Es con el que [`crate::vista::Vista`] apunta lo plegado: si se
+    /// apuntara la posicion, tirar un bloque viejo plegaria otro que nadie toco.
+    pub fn indice_absoluto(&self, posicion: usize) -> usize {
+        self.tirados + posicion
+    }
+
+    /// Donde esta ahora el bloque de ese indice absoluto, si no se ha tirado.
+    pub fn posicion(&self, absoluto: usize) -> Option<usize> {
+        let pos = absoluto.checked_sub(self.tirados)?;
+        (pos < self.bloques.len()).then_some(pos)
+    }
+
     /// Mete datos que van al bloque abierto.
     ///
     /// `bytes` son los que [`crate::marcas::Escaner`] dejo pasar: todavia

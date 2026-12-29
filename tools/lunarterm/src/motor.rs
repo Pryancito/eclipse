@@ -318,6 +318,26 @@ impl Motor {
             .collect()
     }
 
+    /// Que filas absolutas se estan viendo: la primera y la ultima mas una.
+    ///
+    /// Es lo que pide [`crate::vista::Vista::filas`], que trabaja en filas
+    /// absolutas porque un bloque tiene que seguir señalando a su sitio cuando
+    /// la pantalla se desplaza.
+    pub fn rango_visible(&self) -> (usize, usize) {
+        let rejilla = self.term.grid();
+        let desde = rejilla.history_size();
+        (desde, desde + rejilla.screen_lines())
+    }
+
+    /// El texto de una fila **absoluta**, si cae en lo que se esta viendo.
+    pub fn texto_de(&self, fila: usize) -> Option<String> {
+        let (desde, hasta) = self.rango_visible();
+        if fila < desde || fila >= hasta {
+            return None;
+        }
+        self.texto().get(fila - desde).cloned()
+    }
+
     /// La pantalla visible en una sola cadena, para comparar de un vistazo.
     pub fn pantalla(&self) -> String {
         self.texto().join("\n")
@@ -416,6 +436,25 @@ mod tests {
         // A la columna 41 se dobla la linea, no se pierde.
         assert_eq!(m.texto()[0].len(), 40);
         assert_eq!(m.texto()[1].len(), 5);
+    }
+
+    #[test]
+    fn una_fila_absoluta_se_puede_leer_suelta() {
+        let mut m = Motor::arrancar(Ajustes {
+            interprete: Some(("/bin/true".into(), vec![])),
+            tamano: Tamano::nuevo(4, 20),
+            ..Default::default()
+        })
+        .unwrap();
+        m.digerir(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n");
+        let (desde, hasta) = m.rango_visible();
+        assert_eq!(hasta - desde, 4, "cuatro filas a la vista");
+        assert_eq!(m.texto_de(desde).as_deref(), Some("4"));
+        assert_eq!(
+            m.texto_de(desde - 1),
+            None,
+            "lo que ya se fue arriba no se lee de aqui"
+        );
     }
 
     #[test]

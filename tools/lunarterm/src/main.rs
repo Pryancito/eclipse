@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use lunarterm::bloques::Fase;
 use lunarterm::motor::{Ajustes, Motor, Tamano};
+use lunarterm::vista::{Fila, Vista};
 
 /// Cuanto se espera como mucho a que la orden acabe.
 const PLAZO: Duration = Duration::from_secs(120);
@@ -24,6 +25,7 @@ const PLAZO: Duration = Duration::from_secs(120);
 fn main() -> ExitCode {
     let mut orden: Option<String> = None;
     let mut pantalla = false;
+    let mut plegar = false;
     let mut filas = 24usize;
     let mut columnas = 80usize;
 
@@ -39,6 +41,10 @@ fn main() -> ExitCode {
                 None => return error("a --orden le falta la orden"),
             },
             "--pantalla" => pantalla = true,
+            "--plegar" => {
+                plegar = true;
+                pantalla = true;
+            }
             "--filas" => match args.next().and_then(|v| v.parse().ok()) {
                 Some(v) => filas = v,
                 None => return error("a --filas le falta un numero"),
@@ -143,7 +149,21 @@ fn main() -> ExitCode {
 
     if pantalla {
         println!("--- pantalla ---");
-        println!("{}", motor.pantalla());
+        if plegar {
+            // Lo que salio bien, en una linea; lo que fallo, abierto. Es la
+            // vista que se quiere cuando algo se tuerce en una tanda larga.
+            let mut vista = Vista::nueva();
+            vista.plegar_los_que_fueron_bien(motor.registro());
+            let (desde, hasta) = motor.rango_visible();
+            for fila in vista.filas(motor.registro(), desde, hasta) {
+                match fila {
+                    Fila::Rejilla(f) => println!("{}", motor.texto_de(f).unwrap_or_default()),
+                    Fila::Resumen(r) => println!("{}", r.linea()),
+                }
+            }
+        } else {
+            println!("{}", motor.pantalla());
+        }
     }
 
     ExitCode::SUCCESS
@@ -186,6 +206,7 @@ fn ayuda() {
          Uso:\n\
          \x20 lunarterm --orden \"ls -la /\"     corre la orden y enseña sus bloques\n\
          \x20 lunarterm --pantalla --orden ... ademas, la pantalla tal como quedo\n\
+         \x20 lunarterm --plegar --orden ...   la pantalla con lo que fue bien plegado\n\
          \x20 lunarterm --filas N --columnas N el tamaño de la rejilla (24x80)\n\
          \x20 lunarterm --guion                el arranque de bash con las marcas OSC 133\n"
     );
