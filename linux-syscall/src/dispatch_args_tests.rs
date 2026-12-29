@@ -740,6 +740,16 @@ fn the_struct_each_stat_fills_is_the_one_the_table_names() {
                 UserOutPtr::from(fs_name.as_mut_ptr() as usize),
             )
             .expect("fstatfs by name");
+            // `f_bfree`, `f_bavail` and `f_ffree` are of the one ramfs pool
+            // every test's files come out of, which the tests running beside
+            // this one fill and empty between the two calls: they are only
+            // asked to be written. Every other word has to agree.
+            const LIVE: [core::ops::Range<usize>; 2] = [24..40, 48..56];
+            for range in LIVE {
+                assert_ne!(fs_num[range.clone()], [0u8; 16][..range.len()]);
+                fs_num[range.clone()].fill(0);
+                fs_name[range].fill(0);
+            }
             assert_eq!(fs_num[..], fs_name[..]);
         })
     });
