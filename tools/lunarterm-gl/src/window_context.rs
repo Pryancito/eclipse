@@ -54,7 +54,8 @@ pub struct WindowContext {
     /// Los bloques de este terminal: cada orden con su salida y su codigo de
     /// salida, tal como los va apuntando el lector de marcas que envuelve la
     /// pty. Es lo que hace falta para plegarlos, que es lo propio de LunarTerm.
-    #[allow(dead_code, reason = "lo lee la tanda que los pinta")]
+    /// Los bloques de esta ventana: los apunta el lector de marcas que envuelve
+    /// la pty y los pinta `Display::draw`.
     registro: Arc<FairMutex<crate::bloques::Registro>>,
     cursor_blink_timed_out: bool,
     prev_bell_cmd: Option<Instant>,
@@ -411,6 +412,7 @@ impl WindowContext {
             &self.message_buffer,
             &self.config,
             &mut self.search_state,
+            &self.registro,
         );
     }
 

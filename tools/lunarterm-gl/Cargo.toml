@@ -8,7 +8,9 @@
 name = "lunarterm-gl"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85.0"
+# Alacritty pedia 1.85; aqui 1.87, que es cuando se estabilizo `std::io::pipe`,
+# con el que el envoltorio de la pty se despierta a si mismo (src/pty_marcado.rs).
+rust-version = "1.87.0"
 description = "LunarTerm, el terminal de Eclipse: Alacritty con los bloques y gemma4"
 license = "Apache-2.0"
 # Los de Alacritty, de donde sale casi todo lo que hay aqui.

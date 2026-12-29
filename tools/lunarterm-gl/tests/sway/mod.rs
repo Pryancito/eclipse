@@ -164,6 +164,49 @@ impl Sway {
 
     /// El directorio de ejecucion de este sway, para ponerselo en el entorno a
     /// un programa que se arranca aparte.
+    /// Una foto de la pantalla del compositor, en pixeles.
+    ///
+    /// Devuelve `(ancho, alto, bytes)` con tres bytes por pixel, que es lo que
+    /// escribe `grim -t ppm`: un formato sin comprimir que se lee a mano, sin
+    /// meterle al crate una dependencia para descodificar PNG.
+    ///
+    /// `None` cuando `grim` no esta instalado. Los pixeles de la ventana de
+    /// otro cliente no se pueden leer desde aqui de ninguna otra forma: el
+    /// compositor es el unico que los tiene.
+    pub fn foto(&self, salida: &str) -> Option<(usize, usize, Vec<u8>)> {
+        let foto = Command::new("grim")
+            .args(["-t", "ppm", "-o", salida, "-"])
+            .env("XDG_RUNTIME_DIR", &self.directorio)
+            .env("WAYLAND_DISPLAY", &self.pantalla)
+            .output()
+            .ok()?;
+        if !foto.status.success() {
+            return None;
+        }
+        let bytes = foto.stdout;
+        // La cabecera de un P6: «P6», la medida y el maximo, separados por
+        // espacios en blanco. Se recorre a mano porque son tres numeros.
+        let mut campos = Vec::new();
+        let mut i = 0;
+        while campos.len() < 4 && i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let desde = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            campos.push(String::from_utf8_lossy(&bytes[desde..i]).to_string());
+        }
+        // El unico byte en blanco que sigue al maximo es el separador: lo que
+        // viene detras ya son pixeles, y uno de ellos puede valer 0x20.
+        i += 1;
+        assert_eq!(campos.first().map(String::as_str), Some("P6"), "grim no escribio un P6");
+        let ancho: usize = campos[1].parse().expect("el ancho de la foto");
+        let alto: usize = campos[2].parse().expect("el alto de la foto");
+        Some((ancho, alto, bytes[i..].to_vec()))
+    }
+
     pub fn directorio(&self) -> &Path {
         &self.directorio
     }

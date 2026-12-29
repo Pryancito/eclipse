@@ -128,11 +128,53 @@ todavia no llama a nadie (pintar un bloque, plegarlo, instalar el guion de bash)
 llega en la tanda siguiente, y por eso esos tres modulos llevan un
 `#[allow(dead_code)]` con su motivo.
 
+## Y SE VEN: LA CABECERA DE CADA BLOQUE, SOBRE LA PLACA DEL TEMA
+
+`src/cabeceras.rs` es la mitad **pura**: dice que fila de la pantalla es
+cabecera de un bloque y con que fondo, traduciendo la fila ABSOLUTA que apunto
+el registro (contada desde el principio de la historia, porque la pantalla se
+desplaza) a la fila que se esta viendo. `Display::draw` tiñe esas filas.
+
+- **La franja llega de borde a borde**, y eso cuesta un apaño: Alacritty solo
+  entrega las celdas que tienen algo, asi que una orden corta dejaba la placa
+  cortada a mitad de pantalla (1410 pixeles en vez de 34 000, medido). A las
+  filas de cabecera se les añaden celdas con un espacio donde no habia nada.
+- **Solo se tiñe la celda que no trae fondo propio.** Pisar el suyo borraria el
+  color de un `ls` que cayera en esa fila; es la leccion de los colores del otro
+  lunarterm.
+- **La orden que fallo lleva barra en la primera columna, no la fila teñida de
+  rojo**: un bloque que fallo se busca con el rabillo del ojo, y teñir la fila
+  entera la vuelve lo mas llamativo de la pantalla cuando lo que hay que leer es
+  la salida.
+- Y el fotograma **se marca como dañado cuando cambian las franjas**: una
+  cabecera aparece cuando llega su marca, que puede ser despues de que el
+  indicador este pintado, y entonces el motor no repintaria esa fila.
+
+### El test mira PIXELES, y por eso encontro un fallo de verdad
+
+`tests/bloques_en_sway.rs` arranca el terminal dentro de sway y **le pide una
+foto al compositor** (`grim -t ppm`, que se lee a mano y no mete un
+descodificador de PNG en el crate): los pixeles de la ventana de otro cliente no
+se pueden leer de ninguna otra forma. Cuenta los de la PLACA y los del PELIGRO.
+
+Con eso salio **un fallo que ningun test de unidad podia ver**: el motor
+sujeta la rejilla mientras parsea, asi que el envoltorio devolvia `WouldBlock`
+sin poder apuntar la marca… y el motor **no vuelve a leer hasta que el `Poller`
+le dice que hay algo**. Lo que quedaba en la cola no estaba en ningun
+descriptor, asi que **la pantalla se paraba a mitad de una orden** y ahi se
+quedaba hasta que el programa de dentro escribiera otra cosa. Ahora el
+envoltorio lleva un tubo propio (`std::io::pipe`) metido en el mismo `Poller`
+**con la misma clave**: mientras le quede algo por entregar, se despierta solo.
+
+Cuatro mutaciones lo sujetan: sin el aviso la pantalla se para (0 pixeles), sin
+teñir no hay placa, sin rellenar las celdas vacias la franja se queda en 1410, y
+sin barra no hay pixeles de peligro.
+
 ## Como se prueba aqui
 
 ```
 cd tools/lunarterm-gl
-cargo test                                  # 131 tests, sin compositor
+cargo test                                  # 138 tests, sin compositor
 LUNUI_EXIGE_COMPOSITOR=1 cargo test -- --test-threads=1   # y el de sway
 ```
 

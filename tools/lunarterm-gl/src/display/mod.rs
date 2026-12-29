@@ -30,12 +30,15 @@ use alacritty_terminal::event::{EventListener, OnResize, WindowSize};
 use alacritty_terminal::grid::Dimensions as TermDimensions;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::selection::Selection;
+use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{
     self, LineDamageBounds, MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermDamage, TermMode,
 };
 use alacritty_terminal::vte::ansi::{CursorShape, NamedColor};
 
+use crate::bloques::Registro;
+use crate::cabeceras::{self, Franja};
 use crate::config::UiConfig;
 use crate::config::debug::RendererPreference;
 use crate::config::font::Font;
@@ -44,7 +47,7 @@ use crate::config::window::Dimensions;
 use crate::config::window::StartupMode;
 use crate::display::bell::VisualBell;
 use crate::display::color::{List, Rgb};
-use crate::display::content::{RenderableContent, RenderableCursor};
+use crate::display::content::{RenderableCell, RenderableContent, RenderableCursor};
 use crate::display::cursor::IntoRects;
 use crate::display::damage::{DamageTracker, damage_y_to_viewport_y};
 use crate::display::hint::{HintMatch, HintState};
@@ -397,6 +400,15 @@ pub struct Display {
 
     glyph_cache: GlyphCache,
     meter: Meter,
+
+    /// Las franjas de las cabeceras del fotograma anterior.
+    ///
+    /// **Lo de Eclipse.** Se guardan para saber cuando han cambiado: el motor
+    /// solo repinta las filas que marca como dañadas, y una cabecera puede
+    /// aparecer **sin que su fila cambie** (la marca `A` llega despues de que
+    /// el indicador este pintado). Sin esto, la franja no sale hasta que algo
+    /// mueva esa fila.
+    franjas: Vec<Option<Franja>>,
 }
 
 impl Display {
@@ -527,6 +539,7 @@ impl Display {
             glyph_cache,
             hint_state,
             size_info,
+            franjas: Vec::new(),
             font_size,
             window,
             pending_renderer_update: Default::default(),
@@ -779,6 +792,7 @@ impl Display {
         message_buffer: &MessageBuffer,
         config: &UiConfig,
         search_state: &mut SearchState,
+        registro: &FairMutex<Registro>,
     ) {
         // Collect renderable content before the terminal is dropped.
         let mut content = RenderableContent::new(config, self, &terminal, search_state);
@@ -813,6 +827,62 @@ impl Display {
 
         // Drop terminal as early as possible to free lock.
         drop(terminal);
+
+        // **Lo de Eclipse**: que filas son cabecera de un bloque.
+        //
+        // Se mira el registro **con el terminal ya soltado**: el hilo que lee
+        // la pty coge el registro mientras entrega datos, y tener los dos
+        // cerrojos a la vez desde dos lados es la unica forma de que esto se
+        // abrace. La cuenta de que fila es cual esta en `crate::cabeceras`,
+        // que se prueba sin ventana.
+        let filas = size_info.screen_lines();
+        let franjas = cabeceras::franjas(
+            registro.lock().bloques(),
+            cabeceras::primera_fila(total_lines, filas, display_offset),
+            filas,
+        );
+        // La franja tiene que llegar **de borde a borde**, y Alacritty solo
+        // entrega las celdas que tienen algo: una fila con una orden corta
+        // dejaria la placa cortada a mitad de pantalla y eso no se lee como una
+        // cabecera, que es justo lo que se gana con los bloques. Asi que a las
+        // filas de cabecera se les añaden celdas con un espacio donde no habia
+        // nada; el bucle de abajo las tiñe igual que a las demas.
+        if franjas.iter().any(Option::is_some) {
+            let columnas = size_info.columns();
+            let mut ocupadas = vec![false; filas * columnas];
+            for cell in &grid_cells {
+                if let Some(sitio) =
+                    ocupadas.get_mut(cell.point.line * columnas + cell.point.column.0)
+                {
+                    *sitio = true;
+                }
+            }
+            for (linea, _) in franjas.iter().enumerate().filter(|(_, f)| f.is_some()) {
+                for columna in 0..columnas {
+                    if ocupadas[linea * columnas + columna] {
+                        continue;
+                    }
+                    grid_cells.push(RenderableCell {
+                        character: ' ',
+                        point: Point::new(linea, Column(columna)),
+                        fg: foreground_color,
+                        bg: background_color,
+                        bg_alpha: 0.,
+                        underline: foreground_color,
+                        flags: Flags::empty(),
+                        extra: None,
+                    });
+                }
+            }
+        }
+
+        if franjas != self.franjas {
+            // Una cabecera puede aparecer sin que su fila cambie, y entonces
+            // el motor no la repintaria.
+            self.damage_tracker.frame().mark_fully_damaged();
+            self.damage_tracker.next_frame().mark_fully_damaged();
+            self.franjas = franjas.clone();
+        }
 
         // Invalidate highlighted hints if grid has changed.
         self.validate_hint_highlights(display_offset);
@@ -867,6 +937,27 @@ impl Display {
                     if should_highlight(highlighted_hint) || should_highlight(vi_highlighted_hint) {
                         damage_tracker.frame().damage_point(cell.point);
                         cell.flags.insert(Flags::UNDERLINE);
+                    }
+                }
+
+                // **Lo de Eclipse**: la cabecera de un bloque va sobre la
+                // placa del tema, y la de una orden que fallo lleva ademas una
+                // barra en la primera columna.
+                //
+                // **Solo se tiñe la celda que no trae fondo propio**
+                // (`bg_alpha` a cero es «el fondo de la ventana»): pisar el
+                // suyo borraria el color de un `ls` o la barra de `vim` que
+                // cayeran en esa fila, que es la leccion de los colores.
+                if let Some(Some(franja)) = franjas.get(cell.point.line) {
+                    if cell.bg_alpha == 0. {
+                        cell.bg = franja.fondo;
+                        cell.bg_alpha = 1.;
+                    }
+                    if let Some(barra) = franja.barra {
+                        if cell.point.column == 0 {
+                            cell.bg = barra;
+                            cell.bg_alpha = 1.;
+                        }
                     }
                 }
 
