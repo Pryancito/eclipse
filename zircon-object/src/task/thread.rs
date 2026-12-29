@@ -195,8 +195,8 @@ const SCHED_PRIO_TO_WEIGHT: [u32; 40] = [
 /// a policy nobody can change safely.
 ///
 /// `now` and `end` are monotonic nanoseconds; `slice` is the length
-/// [`Thread::timeslice_ns`] gave this thread, never [`u64::MAX`] (a
-/// `SCHED_FIFO` thread does not reach here).
+/// [`tick_slice_ns`] gave this thread, never [`u64::MAX`] (a `SCHED_FIFO`
+/// thread comes with [`RT_RUNTIME_NS`]).
 fn slice_verdict(now: u64, end: u64, slice: u64) -> (bool, u64) {
     // No slice running: start one. `set_sched` parks a zero here so a new
     // policy or nice takes effect on the next tick.
@@ -250,6 +250,24 @@ fn nice_to_weight(nice: i8) -> u32 {
 const BASE_TIMESLICE_NS: u64 = 20_000_000;
 /// Timeslice for `SCHED_RR` tasks: 100 ms, matching Linux's default RR quantum.
 const RR_TIMESLICE_NS: u64 = 100_000_000;
+
+/// The longest a `SCHED_FIFO` thread runs before the tick takes the CPU
+/// from it: Linux's real-time throttling, `sched_rt_runtime_us` (950 ms of
+/// every second). Never sliced at all, two FIFO busy loops on a two-CPU
+/// machine kept every other thread, `init` and the shell included, off
+/// the CPUs for good (stress-ng `cpu-sched` hung the machine); Linux
+/// leaves them the other 5 %.
+const RT_RUNTIME_NS: u64 = 950_000_000;
+
+/// The slice the scheduler tick holds a thread to: its own, or
+/// [`RT_RUNTIME_NS`] for a `SCHED_FIFO` one, which has none.
+fn tick_slice_ns(slice: u64) -> u64 {
+    if slice == u64::MAX {
+        RT_RUNTIME_NS
+    } else {
+        slice
+    }
+}
 /// Never give a runnable task a slice shorter than this.
 const MIN_TIMESLICE_NS: u64 = 4_000_000;
 /// Cap a fair task's slice so a very negative nice can't monopolise a CPU.
@@ -1291,9 +1309,9 @@ impl Thread {
     /// be preempted.
     ///
     /// Called from the timer-interrupt path of the user-trap handler for the
-    /// thread currently executing on this CPU. A `SCHED_FIFO` thread is never
-    /// preempted here (it yields the CPU only by blocking or calling
-    /// `sched_yield`); every other policy is preempted once its nice/policy
+    /// thread currently executing on this CPU. A `SCHED_FIFO` thread is
+    /// preempted here only after [`RT_RUNTIME_NS`] on the CPU (real-time
+    /// throttling); every other policy is preempted once its nice/policy
     /// derived slice is exhausted. The deadline lives in the thread (not the
     /// CPU), so it survives the executor migrating the thread between cores.
     ///
@@ -1305,10 +1323,7 @@ impl Thread {
     /// cut everyone else's slice, and the extra preemptions cost far more than
     /// they bought.
     pub fn tick_should_preempt(&self) -> bool {
-        let slice = self.timeslice_ns();
-        if slice == u64::MAX {
-            return false;
-        }
+        let slice = tick_slice_ns(self.timeslice_ns());
         let now = kernel_hal::timer::timer_now().as_nanos() as u64;
         let end = self.credited_slice_end(now, slice);
         let (preempt, next) = slice_verdict(now, end, slice);
