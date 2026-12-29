@@ -22,6 +22,7 @@
 
 use crate::plataforma::{Borde, Error, Panel, Teclas};
 use crate::techo::Techo;
+use crate::ventana::{Marco, Ventana};
 use ferroui_base::input::platform::{KeyGestureFormatInfo, PlatformHotkeyConfiguration};
 use ferroui_base::input::StandardCursorType;
 use ferroui_base::input::{IKeyboardDevice, KeyboardDevice};
@@ -252,4 +253,87 @@ impl ConstructorDeLunUI for AppBuilder {
         self.use_standard_runtime_platform_subsystem()
             .use_windowing_subsystem(move || iniciar(opciones), "LunUI")
     }
+}
+
+/// La ventana con el arbol de FerroUI montado encima.
+///
+/// Es la hermana de [`PanelMontado`] y se usa igual: se le cuelga el contenido
+/// a `raiz` y se llama a `atender` en el bucle del programa. Lo que cambia es
+/// lo que hay debajo, y por eso [`VentanaMontada::ventana`] da la ventana: el
+/// titulo, el marco, la cruz y la pantalla completa son suyos y no de un panel.
+pub struct VentanaMontada {
+    /// La raiz del arbol visual: a su `content` se le cuelgan los controles.
+    pub raiz: Ref<EmbeddableControlRoot>,
+    techo: Rc<Techo<Ventana>>,
+}
+
+impl VentanaMontada {
+    /// El techo, por si hace falta la ventana de debajo.
+    pub fn techo(&self) -> &Rc<Techo<Ventana>> {
+        &self.techo
+    }
+
+    /// La ventana de debajo: el titulo, el marco, si esta activa y si han
+    /// pedido cerrarla.
+    pub fn ventana(&self) -> &Rc<RefCell<Ventana>> {
+        self.techo.concha()
+    }
+
+    /// Una vuelta del bucle del programa, igual que la del panel: atiende al
+    /// compositor, reparte raton y teclas, deja trabajar a FerroUI y entrega el
+    /// fotograma si hay uno.
+    ///
+    /// El orden importa por lo mismo: primero se escucha, despues se reparte
+    /// (fuera de la cola de Wayland, que no admite reentradas) y pintar es lo
+    /// ultimo.
+    pub fn atender(&self, bloquear: bool) -> Result<bool, Error> {
+        self.techo.concha().borrow_mut().bombear(bloquear)?;
+        let eventos = self.techo.concha().borrow_mut().eventos_del_puntero();
+        self.techo.repartir_entrada(&eventos);
+        let teclas = self.techo.concha().borrow_mut().eventos_de_teclas();
+        self.techo.repartir_teclas(&teclas);
+        Dispatcher::ui_thread().run_jobs(None);
+        self.presentar()
+    }
+
+    /// Entrega al compositor el ultimo fotograma pintado, si hay alguno.
+    pub fn presentar(&self) -> Result<bool, Error> {
+        self.techo.presentar()
+    }
+
+    /// Si el compositor ha pedido cerrar la ventana (la cruz, o `Alt+F4`).
+    pub fn cerrada(&self) -> bool {
+        self.techo.concha().borrow().cerrada()
+    }
+}
+
+/// Abre una ventana de escritorio y le monta encima una raiz de FerroUI.
+///
+/// La hermana de [`montar`] para las ventanas con marco. `ancho` y `alto` van
+/// en pixeles logicos, que son en los que piensa FerroUI, y son una peticion:
+/// el compositor puede dar otra medida, y un compositor de mosaico la da
+/// siempre.
+pub fn montar_ventana(titulo: &str, ancho: u32, alto: u32) -> Result<VentanaMontada, Error> {
+    montar_ventana_con(titulo, titulo, ancho, alto, Marco::DelServidor)
+}
+
+/// Como [`montar_ventana`], diciendo ademas el `app_id` del programa y quien
+/// pinta el marco.
+pub fn montar_ventana_con(
+    titulo: &str,
+    id_app: &str,
+    ancho: u32,
+    alto: u32,
+    marco: Marco,
+) -> Result<VentanaMontada, Error> {
+    let ventana = Ventana::abrir_con(titulo, id_app, ancho, alto, marco)?;
+    let techo = Techo::new(ventana, compositor());
+    let raiz = EmbeddableControlRoot::with_impl(techo.clone());
+    raiz.prepare();
+    // Igual que en el panel: sin esto el arbol esta montado y medido pero
+    // **nadie lo dibuja**, porque una raiz no se apunta sola al reparto de
+    // fotogramas. En una ventana de FerroUI lo haria `show`, que esta no tiene
+    // porque quien la enseña es el compositor.
+    raiz.start_rendering();
+    Ok(VentanaMontada { raiz, techo })
 }

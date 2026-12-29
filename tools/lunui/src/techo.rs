@@ -65,9 +65,44 @@ macro_rules! aviso {
 /// tipos distintos de leer.
 type Aviso<T> = RefCell<Option<Rc<T>>>;
 
+/// Lo que el techo le pide a la **concha de Wayland** que tiene debajo.
+///
+/// Un techo no sabe si lo que hay bajo el es un panel anclado
+/// ([`Panel`](crate::plataforma::Panel)) o una ventana
+/// ([`Ventana`](crate::ventana::Ventana)), y no le hace falta: le pide la
+/// medida, la escala, un lienzo donde pintar, una vuelta de la cola y lo que
+/// hayan hecho el raton y el teclado. Todo lo demas -- que un panel tenga
+/// borde y zona exclusiva, que una ventana tenga titulo, marco y cruz -- es de
+/// cada una y no pasa por aqui.
+///
+/// Es un trait y no un enumerado para que añadir una concha nueva (un
+/// `xdg_popup` para los menus, que es lo que falta) no sea tocar el techo.
+pub trait Concha {
+    /// La escala de la pantalla donde esta.
+    fn escala(&self) -> i32;
+
+    /// Lo que mide en pixeles, con la escala ya aplicada.
+    fn medida(&self) -> (u32, u32);
+
+    /// Pinta un fotograma y lo entrega al compositor.
+    ///
+    /// El pintor recibe los pixeles en **BGRA premultiplicado**. Es
+    /// `&mut dyn FnMut` y no `impl FnOnce` porque un metodo generico no deja
+    /// usar el trait como objeto, y porque asi el techo no se vuelve generico
+    /// en cada llamada.
+    fn pintar(&mut self, pintor: &mut dyn FnMut(&mut [u8], u32, u32)) -> Result<(), Error>;
+}
+
+// Lo que NO esta en el trait, y es la mitad del motivo de que sea tan corto:
+// bombear la cola y recoger lo que hicieron el raton y el teclado. Eso no se lo
+// pide el techo a su concha, se lo pide el **bucle del programa**, que conoce de
+// sobra cual de las dos tiene delante (`PanelMontado::atender` y
+// `VentanaMontada::atender`, en `crate::sistema`). Meterlo aqui seria un metodo
+// que nadie llama por el trait, o sea una costura sin probar.
+
 /// El techo de un panel.
-pub struct Techo {
-    panel: Rc<RefCell<Panel>>,
+pub struct Techo<C: Concha = Panel> {
+    concha: Rc<RefCell<C>>,
     superficie: Arc<Superficie>,
     compositor: Option<Rc<Compositor>>,
     entrada: Aviso<dyn Fn(Rc<dyn IRawInputEventArgs>)>,
@@ -91,13 +126,13 @@ pub struct Techo {
     soltado: Cell<bool>,
 }
 
-impl Techo {
+impl<C: Concha> Techo<C> {
     /// Monta el techo sobre un panel ya configurado por el compositor.
-    pub fn new(panel: Panel, compositor: Option<Rc<Compositor>>) -> Rc<Techo> {
-        let escala = f64::from(panel.escala());
-        let medida = medida_logica(&panel);
+    pub fn new(concha: C, compositor: Option<Rc<Compositor>>) -> Rc<Techo<C>> {
+        let escala = f64::from(concha.escala());
+        let medida = medida_logica(&concha);
         Rc::new(Techo {
-            panel: Rc::new(RefCell::new(panel)),
+            concha: Rc::new(RefCell::new(concha)),
             superficie: Superficie::new(medida, escala),
             compositor,
             entrada: RefCell::new(None),
@@ -125,9 +160,18 @@ impl Techo {
         &self.superficie
     }
 
-    /// El panel, para bombear sus eventos.
-    pub fn panel(&self) -> &Rc<RefCell<Panel>> {
-        &self.panel
+    /// La concha de debajo, para bombear sus eventos. En un techo de panel es
+    /// el [`Panel`](crate::plataforma::Panel) y en uno de ventana la
+    /// [`Ventana`](crate::ventana::Ventana), asi que lo propio de cada una (el
+    /// foco de teclas, el marco, el titulo) se pide por aqui.
+    pub fn concha(&self) -> &Rc<RefCell<C>> {
+        &self.concha
+    }
+
+    /// La concha, con el nombre con el que nacio: es por donde la llaman los
+    /// `lunar*` y los tests del panel, y por eso sigue estando.
+    pub fn panel(&self) -> &Rc<RefCell<C>> {
+        &self.concha
     }
 
     /// Pide a FerroUI que repinte el panel entero.
@@ -135,7 +179,7 @@ impl Techo {
     /// Es lo que hay que llamar cuando el compositor ha cambiado la medida, o
     /// cuando el programa sabe que lo que se ve ya no vale.
     pub fn repintar(&self) {
-        let medida = medida_logica(&self.panel.borrow());
+        let medida = medida_logica(&*self.concha.borrow());
         self.superficie.set_medida_logica(medida);
         if let Some(pintado) = self.pintado.borrow().clone() {
             pintado(Rect::new(0.0, 0.0, medida.width, medida.height));
@@ -333,8 +377,8 @@ impl Techo {
         let Some(fotograma) = self.superficie.tomar_fotograma() else {
             return Ok(false);
         };
-        let mut panel = self.panel.borrow_mut();
-        panel.pintar(|lienzo, ancho, alto| {
+        let mut concha = self.concha.borrow_mut();
+        concha.pintar(&mut |lienzo, ancho, alto| {
             let paso_panel = ancho as usize * 4;
             let paso_fotograma = fotograma.paso as usize;
             let filas = (alto as usize).min(fotograma.medida.height.max(0) as usize);
@@ -352,15 +396,15 @@ impl Techo {
 
 /// La medida del panel en pixeles **logicos**, que es en los que piensa
 /// FerroUI: los de verdad divididos por la escala de la pantalla.
-fn medida_logica(panel: &Panel) -> Size {
-    let (ancho, alto) = panel.medida();
-    let escala = f64::from(panel.escala()).max(1.0);
+fn medida_logica<C: Concha>(concha: &C) -> Size {
+    let (ancho, alto) = concha.medida();
+    let escala = f64::from(concha.escala()).max(1.0);
     Size::new(f64::from(ancho) / escala, f64::from(alto) / escala)
 }
 
-impl ITopLevelImpl for Techo {
+impl<C: Concha + 'static> ITopLevelImpl for Techo<C> {
     fn desktop_scaling(&self) -> f64 {
-        f64::from(self.panel.borrow().escala()).max(1.0)
+        f64::from(self.concha.borrow().escala()).max(1.0)
     }
 
     fn handle(&self) -> Option<Rc<dyn IPlatformHandle>> {
@@ -469,13 +513,13 @@ impl ITopLevelImpl for Techo {
     }
 }
 
-impl IOptionalFeatureProvider for Techo {
+impl<C: Concha> IOptionalFeatureProvider for Techo<C> {
     fn try_get_feature(&self, _tipo: TypeId) -> Option<Rc<dyn Any>> {
         None
     }
 }
 
-impl IDisposable for Techo {
+impl<C: Concha> IDisposable for Techo<C> {
     fn dispose(&self) {
         if self.soltado.replace(true) {
             return;
@@ -499,5 +543,21 @@ fn pulsacion(boton: Boton, pulsa: bool) -> RawPointerEventType {
         (Boton::Atras, false) => RawPointerEventType::XButton1Up,
         (Boton::Adelante, true) => RawPointerEventType::XButton2Down,
         (Boton::Adelante, false) => RawPointerEventType::XButton2Up,
+    }
+}
+
+/// El panel anclado, visto como concha. Es una capa de traduccion y nada mas:
+/// cada metodo es el del panel con el nombre que el techo usa.
+impl Concha for Panel {
+    fn escala(&self) -> i32 {
+        Panel::escala(self)
+    }
+
+    fn medida(&self) -> (u32, u32) {
+        Panel::medida(self)
+    }
+
+    fn pintar(&mut self, pintor: &mut dyn FnMut(&mut [u8], u32, u32)) -> Result<(), Error> {
+        Panel::pintar(self, |lienzo, ancho, alto| pintor(lienzo, ancho, alto))
     }
 }
