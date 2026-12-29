@@ -37,7 +37,7 @@ pub(super) enum PageFrame {
     Own(PhysFrame),
     /// Shared with the objects a flat copy-on-write fork made of it (or it
     /// of them); see the module.
-    Cow(Arc<PhysFrame>),
+    Cow(SharedFrame),
 }
 
 impl PageFrame {
@@ -51,7 +51,7 @@ impl PageFrame {
     /// Whether another object holds this frame too, so that a write must
     /// copy it. A frame left shared by nobody else is this object's alone.
     pub(super) fn is_shared(&self) -> bool {
-        matches!(self, PageFrame::Cow(frame) if Arc::strong_count(frame) > 1)
+        matches!(self, PageFrame::Cow(frame) if frame.count() > 1)
     }
 
     /// Make the frame this object's own: a copy while another object holds
@@ -72,7 +72,7 @@ impl PageFrame {
         let PageFrame::Cow(shared) = self else {
             return Ok(None);
         };
-        if Arc::strong_count(shared) > 1 {
+        if shared.count() > 1 {
             // The other side may let go of its share meanwhile; the copy is
             // then one more than needed, never one too few.
             let copy = PhysFrame::new_user().ok_or(ZxError::NO_MEMORY)?;
@@ -84,9 +84,9 @@ impl PageFrame {
         };
         // A count of one cannot grow (see the module): this share is the
         // last one, and the frame stays mapped where it was.
-        match Arc::into_inner(shared) {
-            Some(frame) => *self = PageFrame::Own(frame),
-            None => unreachable!("a frame shared by nobody else gained a sharer"),
+        match shared.into_inner() {
+            Ok(frame) => *self = PageFrame::Own(frame),
+            Err(_) => unreachable!("a frame shared by nobody else gained a sharer"),
         }
         Ok(None)
     }
@@ -100,7 +100,7 @@ impl PageFrame {
             else {
                 unreachable!();
             };
-            *self = match frame.try_shared() {
+            *self = match frame.try_share() {
                 Ok(shared) => PageFrame::Cow(shared),
                 Err(frame) => {
                     *self = PageFrame::Own(frame);
@@ -109,7 +109,10 @@ impl PageFrame {
             };
         }
         match self {
-            PageFrame::Cow(shared) => Ok(PageFrame::Cow(shared.clone())),
+            PageFrame::Cow(shared) => shared
+                .try_clone()
+                .map(PageFrame::Cow)
+                .ok_or(ZxError::NO_MEMORY),
             PageFrame::Own(_) => unreachable!(),
         }
     }
@@ -144,7 +147,7 @@ impl VMObjectPagedInner {
             frames.insert(idx, PageState::with(state.frame.share()?));
         }
         self.shares_frames = true;
-        Ok(VMObjectPaged::wrap(
+        let child = VMObjectPaged::wrap(
             VMObjectPagedInner {
                 owner: new_owner_id(),
                 type_: VMOType::Origin,
@@ -165,7 +168,11 @@ impl VMObjectPagedInner {
                 shares_frames: true,
             },
             None,
-        ))
+        );
+        // Past zero, as its parent's: its write faults look for frames
+        // nobody else holds any more (`VmMapping::reuse_fault`).
+        child.cow_fault_seq.store(2, Ordering::Release);
+        Ok(child)
     }
 }
 

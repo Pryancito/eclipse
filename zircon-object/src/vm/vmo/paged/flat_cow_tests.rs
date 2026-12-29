@@ -159,16 +159,16 @@ fn untouched_pages_stay_lazy() {
 fn a_copying_write_keeps_the_old_share_until_the_caller_lets_go() {
     let frame = PhysFrame::new_user().expect("frame");
     let paddr = frame.paddr();
-    let shared = frame.try_shared().ok().expect("count");
-    let theirs = shared.clone();
+    let shared = frame.try_share().ok().expect("count");
+    let theirs = shared.try_clone().expect("count");
     let mut ours = PageFrame::Cow(shared);
     let old = ours.unshare().expect("copy").expect("a copy was made");
     assert_ne!(ours.paddr(), paddr, "the write got a frame of its own");
     assert_eq!(old.paddr(), paddr);
     // Still two holders: the other side's count is not one yet.
-    assert_eq!(Arc::strong_count(&theirs), 2);
+    assert_eq!(theirs.count(), 2);
     drop(old);
-    assert_eq!(Arc::strong_count(&theirs), 1);
+    assert_eq!(theirs.count(), 1);
     // The last holder keeps its frame: nothing to hand back.
     let mut last = PageFrame::Cow(theirs);
     assert!(last.unshare().expect("no copy").is_none());

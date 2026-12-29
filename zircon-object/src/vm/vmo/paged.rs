@@ -9,7 +9,7 @@ use {
     core::ops::Range,
     core::sync::atomic::*,
     kernel_hal::{
-        mem::{phys_to_virt, PhysFrame},
+        mem::{phys_to_virt, PhysFrame, SharedFrame},
         PAGE_SIZE,
     },
     lock::{Mutex, MutexGuard},
@@ -306,11 +306,52 @@ pub fn unlocked_fill_stats() -> (u64, u64) {
 /// What an operation under the family lock leaves for after it: the mapping
 /// changes it collected, and the file read it could not do there. Derefs to
 /// the mapping changes, which is what most of the tree code pushes into.
+/// A list that holds its first element in place: a fault (one page, one
+/// mapping) asks the heap for nothing, where a `Vec` asked for a block per
+/// push and gave it back per fault.
+struct Few<T> {
+    one: Option<T>,
+    more: Vec<T>,
+}
+
+impl<T> Few<T> {
+    const fn new() -> Self {
+        Self {
+            one: None,
+            more: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        if self.one.is_none() {
+            self.one = Some(item);
+        } else {
+            self.more.push(item);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.one.is_none()
+    }
+
+    /// Move every element to the end of `to`, in order.
+    fn drain_into(&mut self, to: &mut Vec<T>) {
+        if let Some(one) = self.one.take() {
+            to.push(one);
+        }
+        to.append(&mut self.more);
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = T> {
+        self.one.into_iter().chain(self.more)
+    }
+}
+
 struct Deferred {
-    ranges: Vec<DeferredRangeChange>,
+    ranges: Few<DeferredRangeChange>,
     /// Shares of frames a write made private (`PageFrame::unshare`): held
     /// until `ranges` has torn down every entry that still maps them.
-    released: Vec<PageFrame>,
+    released: Few<PageFrame>,
     staged: Option<Staged>,
     need: Option<FillNeed>,
     /// A page about to be dropped again is committed blank instead of read
@@ -318,28 +359,23 @@ struct Deferred {
     blank_fills: bool,
 }
 
-impl core::ops::Deref for Deferred {
-    type Target = Vec<DeferredRangeChange>;
-    fn deref(&self) -> &Self::Target {
-        &self.ranges
-    }
-}
-
-impl core::ops::DerefMut for Deferred {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.ranges
-    }
-}
-
 impl Deferred {
+    fn push(&mut self, change: DeferredRangeChange) {
+        self.ranges.push(change);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
     fn new() -> Self {
         Self::with(None)
     }
 
     fn with(staged: Option<Staged>) -> Self {
         Self {
-            ranges: Vec::new(),
-            released: Vec::new(),
+            ranges: Few::new(),
+            released: Few::new(),
             staged,
             need: None,
             blank_fills: false,
@@ -397,7 +433,9 @@ impl Deferred {
     /// any. Called with the family lock down; whatever was staged and not
     /// used is dropped here.
     fn finish(self) -> Option<FillNeed> {
-        apply_deferred_range_changes(self.ranges);
+        for change in self.ranges.into_iter() {
+            change.apply();
+        }
         drop(self.released);
         drop(self.staged);
         self.need
@@ -1599,7 +1637,7 @@ impl VMObjectTrait for VMObjectPaged {
                 };
                 let mut deferred = Deferred::with(staged.take());
                 let ret = inner.commit_page(page_idx, flags, &mut deferred);
-                ranges.append(&mut deferred.ranges);
+                deferred.ranges.drain_into(&mut ranges);
                 let need = deferred.need.take();
                 spent.push(deferred);
                 let Some(need) = need else {

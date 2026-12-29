@@ -1,7 +1,10 @@
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::{PhysAddr, KHANDLER, PAGE_SIZE};
+
+#[path = "frame_rc.rs"]
+mod frame_rc;
+pub use frame_rc::{shared_frame_count, SharedFrame};
 
 /// A 4K size physical frame.
 #[derive(Debug)]
@@ -127,22 +130,6 @@ impl PhysFrame {
     /// Fill `self` with zero.
     pub fn zero(&mut self) {
         crate::mem::pmem_zero(self.paddr, PAGE_SIZE);
-    }
-
-    /// This frame behind a count of its holders, freed with the last of them:
-    /// a page a copy-on-write `fork` shares. `Err` gives the frame back when
-    /// the heap has no room for the count.
-    pub fn try_shared(self) -> Result<Arc<Self>, Self> {
-        match Arc::<Self>::try_new_uninit() {
-            Ok(mut slot) => {
-                Arc::get_mut(&mut slot)
-                    .expect("a fresh Arc has no other holder")
-                    .write(self);
-                // SAFETY: written on the line above.
-                Ok(unsafe { slot.assume_init() })
-            }
-            Err(_) => Err(self),
-        }
     }
 }
 
