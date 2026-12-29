@@ -3665,6 +3665,7 @@ mod rlimit_wiring_tests;
 /// on, and the numbers `uptime` and `top` print.
 #[cfg(test)]
 mod uts_and_machine_tests;
+mod swap;
 
 /// What a program asks about its own privilege and what priority the disk
 /// serves it at: the two capability sets through their version

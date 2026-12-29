@@ -743,6 +743,8 @@ impl Syscall<'_> {
             Sys::STATFS => self.sys_statfs(a0.into(), a1.into()),
             Sys::FSTATFS => self.sys_fstatfs(a0.into(), a1.into()),
             Sys::SYNC => self.sys_sync(),
+            Sys::SWAPON => self.sys_swapon(a0.into(), a1),
+            Sys::SWAPOFF => self.sys_swapoff(a0.into()),
             Sys::SYNCFS => self.sys_syncfs(a0.into()),
             Sys::MOUNT => {
                 self.sys_mount(a0.into(), a1.into(), a2.into(), a3, a4.into())
