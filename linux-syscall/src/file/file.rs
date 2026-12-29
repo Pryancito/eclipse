@@ -509,7 +509,12 @@ impl Syscall<'_> {
                     // buffer filled) must report the bytes already consumed,
                     // not the error — POSIX partial write. Erroring would
                     // make the caller resend data the file already took.
-                    AfterWriteError::Partial => break,
+                    // A pipe whose readers went away mid-write still sends
+                    // its `SIGPIPE` (see `sigpipe_after_partial`).
+                    AfterWriteError::Partial => {
+                        self.raise_sigpipe_after_partial(e, &file_like);
+                        break;
+                    }
                     AfterWriteError::Fail => {
                         self.raise_sigpipe_if_due(e, self.is_stream(&file_like));
                         return Err(e);
@@ -577,6 +582,17 @@ impl Syscall<'_> {
             .lock_linux()
             .signals
             .insert(linux_object::signal::Signal::SIGXFSZ);
+    }
+
+    /// The `SIGPIPE` of a write that already put some bytes in when it met
+    /// `EPIPE`: see [`sigpipe_after_partial`].
+    fn raise_sigpipe_after_partial(&self, e: LxError, file_like: &Arc<dyn FileLike>) {
+        if sigpipe_after_partial(e, self.is_pipe(file_like)) {
+            self.thread
+                .lock_linux()
+                .signals
+                .insert(linux_object::signal::Signal::SIGPIPE);
+        }
     }
 
     pub(super) fn raise_sigpipe_if_due(&self, e: LxError, stream: bool) {
@@ -819,7 +835,10 @@ impl Syscall<'_> {
                     // error will surface on the caller's next write. Erroring
                     // here instead would make the caller believe NOTHING was
                     // written and resend bytes the file already consumed.
-                    AfterWriteError::Partial => break,
+                    AfterWriteError::Partial => {
+                        self.raise_sigpipe_after_partial(e, &file_like);
+                        break;
+                    }
                     AfterWriteError::Fail => {
                         self.raise_sigpipe_if_due(e, self.is_stream(&file_like));
                         return Err(e);
@@ -3485,6 +3504,19 @@ pub(crate) fn after_write_error(e: LxError, waits: bool, written: usize) -> Afte
 /// signal comes with it).
 pub(crate) fn sigpipe_due(e: LxError, stream: bool) -> bool {
     e == LxError::EPIPE && stream
+}
+
+/// A write that had put some bytes in when it met `EPIPE` returns their
+/// count, and still sends `SIGPIPE` when the fd is a pipe: `pipe_write`
+/// does `send_sig(SIGPIPE, current, 0)` on finding no reader whatever it
+/// already wrote (`if (!ret) ret = -EPIPE` only picks the return value).
+/// A blocking writer whose reader closed mid-write used to get its partial
+/// count and no signal, so a program waiting for that `SIGPIPE` waited for
+/// ever (gVisor `PipeTest.BlockPartialWriteClosed`). Sockets are not like
+/// that: `unix_stream_sendmsg` signals only when `sent == 0`, and
+/// `tcp_sendmsg` returns what it copied before looking at the error.
+pub(crate) fn sigpipe_after_partial(e: LxError, pipe: bool) -> bool {
+    e == LxError::EPIPE && pipe
 }
 
 /// The calls whose `EFBIG` comes with a `SIGXFSZ`: the ones that write a
