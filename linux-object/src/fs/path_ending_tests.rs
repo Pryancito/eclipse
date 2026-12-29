@@ -89,3 +89,19 @@ fn a_dot_still_names_the_directory_itself() {
         root
     );
 }
+
+#[test]
+fn a_path_that_fills_path_max_is_enametoolong_and_one_byte_less_is_looked_up() {
+    // `getname_flags`: 4096 bytes leave no room for the NUL. LTP readlink03
+    // passes PATH_MAX + 1 'a's and got the walk's ENOENT.
+    let proc = a_process();
+    let full = "a".repeat(4096);
+    assert_eq!(
+        proc.lookup_inode_at(FileDesc::CWD, &full, true).err(),
+        Some(LxError::ENAMETOOLONG)
+    );
+    // 4095 bytes are a name: `/pe_d` and then slashes, which the walk takes.
+    let fits = alloc::format!("/pe_d{}", "/".repeat(4095 - 5));
+    assert_eq!(fits.len(), 4095);
+    assert!(proc.lookup_inode_at(FileDesc::CWD, &fits, true).is_ok());
+}

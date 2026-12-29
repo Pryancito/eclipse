@@ -3094,6 +3094,14 @@ impl LinuxProcess {
         if path.is_empty() {
             return Err(LxError::ENOENT);
         }
+        // `getname_flags`: a name that fills `PATH_MAX` with no room for its
+        // NUL is `ENAMETOOLONG`, before any lookup (LTP readlink03 got the
+        // `ENOENT` of a walk that did not find it). Counted in the user's
+        // bytes, which an escaped non-UTF-8 byte is one of.
+        const PATH_MAX: usize = 4096;
+        if path.len() >= PATH_MAX && kernel_hal::user_path::path_to_bytes(path).len() >= PATH_MAX {
+            return Err(LxError::ENAMETOOLONG);
+        }
         // A trailing slash is `LOOKUP_DIRECTORY | LOOKUP_FOLLOW` on the last
         // component (`path_init`: `if (*s == '/') ... nd->flags |=
         // LOOKUP_DIRECTORY` via `link_path_walk`'s `nd->last.name[len]`):
