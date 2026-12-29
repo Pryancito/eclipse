@@ -811,6 +811,8 @@ fn servir(
     // Un plano de varias zonas que de entrada se compone de una vez. Si resulta
     // que no cabia, se tira de el.
     let mut reserva = None;
+    // Las formas que dijo el plano, para saber si la escena se quedo corta.
+    let mut previstas = None;
     // **Primero el plano, despues cada zona.** Lo pidio Moebius el 27-dic:
     // «como podriamos conseguir un diseño muy complejo gastando tiempo de
     // computo». El techo no es el tiempo, es que la escena entera salga de una
@@ -846,6 +848,7 @@ fn servir(
                     plano.zonas.len(),
                     plano.formas()
                 );
+                previstas = Some(plano.formas());
                 reserva = (plano.zonas.len() > 1).then_some((plano, enc));
             }
             // **Un «no se» en el plano para aqui mismo**, que es de lo que se
@@ -923,6 +926,20 @@ fn servir(
                         return pregunta_si_no_sabe(st, palabra, &enc, r, avisa);
                     }
                 }
+                // **La que se quedo en el principio se pide otra vez**, con lo
+                // que le falta. Si vuelve igual, se enseña y no se guarda.
+                let corta = if sobre.trim().is_empty() && !g.recortada {
+                    relleno::se_quedo_corta(&g.escena, previstas)
+                } else {
+                    None
+                };
+                if let Some(que) = &corta {
+                    eprintln!("heliosd: «{palabra}»: {que}");
+                    if intento + 1 < INTENTOS {
+                        correccion = corta;
+                        continue;
+                    }
+                }
                 // Y la vuelta que da un humano: mirar lo que salio. Una
                 // escena rescatada NO se revisa, que ya esta a medias.
                 let mut json = g.json;
@@ -935,7 +952,7 @@ fn servir(
                 }
                 if g.recortada {
                     eprintln!("heliosd: «{palabra}»: cut short, not cached");
-                } else {
+                } else if corta.is_none() {
                     cache::guardar(clave, &st.cfg.modelo, &json);
                 }
                 return Respuesta::Escena {

@@ -36,6 +36,15 @@ struct Guardado {
     /// is their digest, as in the cache: a chain of words is not a file name.
     pasos: String,
     campos: Vec<Valor>,
+    /// The lists filled in the window, with what is ticked.
+    #[serde(default)]
+    listas: Vec<Lineas>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Lineas {
+    nombre: String,
+    lineas: Vec<(String, bool)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,6 +89,20 @@ pub fn guardar(pasos: &str, est: &Estado) {
                 segundos: c.segundos,
             })
             .collect(),
+        listas: est
+            .listas()
+            .iter()
+            .filter(|l| l.propia())
+            .map(|l| Lineas {
+                nombre: l.nombre.clone(),
+                lineas: l
+                    .lineas
+                    .iter()
+                    .cloned()
+                    .zip(l.hechas.iter().copied())
+                    .collect(),
+            })
+            .collect(),
     };
     let Ok(s) = serde_json::to_string(&g) else {
         return;
@@ -117,6 +140,11 @@ pub fn cargar(pasos: &str, est: &mut Estado) -> usize {
     let mut puestos = 0;
     for v in g.campos {
         if est.restaura(&v.nombre, &v.ahora, v.segundos) {
+            puestos += 1;
+        }
+    }
+    for l in g.listas {
+        if est.restaura_lista(&l.nombre, l.lineas) {
             puestos += 1;
         }
     }

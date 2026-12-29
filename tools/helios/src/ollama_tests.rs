@@ -1669,7 +1669,7 @@ fn un_retoque_se_pide_con_la_gramatica_de_un_elemento() {
     // «elementos», que es lo que hace imposible que devuelva una escena.
     assert!(cuerpo["format"]["properties"]["elementos"].is_null());
     let formas = cuerpo["format"]["anyOf"].as_array().expect("sin formas");
-    assert_eq!(formas.len(), crate::escena::Tipo::ALL.len());
+    assert_eq!(formas.len(), crate::escena::Tipo::ALL.len() - 1);
     // Y se le dice cual es, por su numero y copiado aparte.
     let p = cuerpo["prompt"].as_str().unwrap();
     assert!(p.contains("number 1"), "{p}");
@@ -1778,10 +1778,10 @@ fn retocar_una_tecla_de_una_rejilla_deja_la_rejilla() {
         {"tipo":"rejilla","columnas":2,"hijos":[
           {"tipo":"boton","texto":"1","color":"#aaaaaa","accion":"escribe","destino":"n","valor":"1"},
           {"tipo":"boton","texto":"C","color":"#aaaaaa","accion":"borra","destino":"n"}]}]}]}"##;
-    // El numero que manda la ventana cuenta la tarjeta de detras.
+    // El numero que manda la ventana cuenta la tarjeta de detras y su filo.
     let (es, _) = Escena::leer_tolerante(sobre).unwrap();
     let cual = es.elementos.iter().position(|e| e.texto == "C").unwrap();
-    assert_eq!((cual, hoja_de(sobre, cual)), (3, Some(2)));
+    assert_eq!((cual, hoja_de(sobre, cual)), (4, Some(2)));
     let suyo = elemento_numero(sobre, cual).unwrap();
     assert!(suyo.contains("borra") && !suyo.contains("\"x\""), "{suyo}");
 
@@ -1794,7 +1794,7 @@ fn retocar_una_tecla_de_una_rejilla_deja_la_rejilla() {
     assert_eq!(tecla.color, "#ff0000");
     // Y la pantalla no se puede perder por el camino.
     let sin = r#"{"tipo":"texto","texto":"hola"}"#;
-    assert!(junta_el_retoque(sobre, 1, sin).is_err());
+    assert!(junta_el_retoque(sobre, 2, sin).is_err());
 }
 
 /// Una escena que ya esta escrita con coordenadas se cambia con la gramatica de

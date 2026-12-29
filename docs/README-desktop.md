@@ -577,6 +577,27 @@ Un dibujo con coordenadas se escala, como siempre. Por debajo de lo que su
 contenido necesita, la ventana entera se encoge antes que montar una cosa
 encima de otra.
 
+**Los controles tienen un aspecto propio, el mismo en todas las ventanas.** El
+modelo dice «aquí va un interruptor» y Helios lo pinta, lo enciende al pasar el
+ratón, lo hunde al pulsarlo y lo hace funcionar. Las formas y medidas son las de
+WinUI 3 (esquinas de 4, tarjetas de 8, interruptor de 40x20, casilla de 20); los
+colores, el filo que se enciende y la letra son los del aspecto `tecno`. Hay:
+
+- `boton`: con `color` es una tecla de ese color; sin él, una de cristal.
+- `entrada`: una caja donde se escribe con el teclado que tengas puesto, con su
+  «ñ», sus acentos y sus mayúsculas. `texto` es la pista gris de cuando está
+  vacía. Si hay una, la ventana se abre lista para escribir; `Tab` pasa a la
+  siguiente e `Intro` pulsa el botón que la usa.
+- `interruptor` y `casilla`: guardan «si» o «no».
+- `deslizador`: un número entre `minimo` y `maximo`, arrastrando.
+- `lista` sin `de`: se llena en la ventana. `anade` le pone lo que hay en una
+  `entrada`, un clic en una línea la marca, `quita` se lleva las marcadas y
+  `borra` la vacía. La rueda la recorre, y lo que tiene vuelve al reabrirla.
+- `pestanas`: varias partes en el mismo sitio, cada una en su `pestana`.
+
+Para mirarlos sin escritorio, `--dump` acepta gestos antes de pintar:
+`--teclea TEXTO`, `--clic X,Y` y `--raton X,Y`.
+
 **La ventana es una más de labwc**: con su barra de título, se mueve, se
 minimiza, se maximiza y se cierra como cualquier otra, porque Helios le pide al
 compositor que le ponga el marco (`xdg-decoration`). Un widget anclado se queda

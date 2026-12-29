@@ -150,7 +150,12 @@ fn tam_que_cabe(pedido: f32, ancho: f32, alto: f32, letras: f32) -> f32 {
 
 /// La letra con la que se pinta el rotulo de este boton.
 pub(crate) fn letra_de_un_boton(el: &Elemento) -> f32 {
-    let n = el.texto.chars().count().max(1) as f32;
+    letra_que_cabe(el, &el.texto)
+}
+
+/// Lo mismo con el rotulo ya relleno, que puede ser mas largo.
+pub(crate) fn letra_que_cabe(el: &Elemento, rotulo: &str) -> f32 {
+    let n = rotulo.chars().count().max(1) as f32;
     tam_que_cabe(el.tam, el.ancho, el.alto, n)
 }
 
@@ -172,8 +177,12 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
     let frente = color(&es.frente).unwrap_or((0xe6, 0xed, 0xf7));
     cv.clear(fondo);
     let t = m.t();
-    for el in &es.elementos {
+    let piel = crate::controles::Piel::de(es);
+    for (n, el) in es.elementos.iter().enumerate() {
         let Some(clase) = el.clase() else { continue };
+        if !est.se_ve(el) {
+            continue;
+        }
         let c = color(&el.color).unwrap_or(frente);
         let a = el.alfa.clamp(0.0, 1.0);
         let (dx, dy) = desplazamiento(el, t);
@@ -201,6 +210,19 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
                     px as i32,
                     c,
                 );
+            }
+            // Los que se tocan: el aspecto es suyo y esta en su fichero.
+            Tipo::Boton
+            | Tipo::Entrada
+            | Tipo::Interruptor
+            | Tipo::Casilla
+            | Tipo::Deslizador
+            | Tipo::Tira => {
+                let rotulo = m.rellena(&est.rellena(&el.texto));
+                crate::controles::pinta(cv, el, n, est, piel, &rotulo);
+            }
+            Tipo::Lista if el.de.trim().is_empty() => {
+                crate::controles::pinta(cv, el, n, est, piel, "");
             }
             Tipo::Lista => {
                 // Una lista: una linea por linea, de arriba abajo y pegada al
@@ -258,38 +280,6 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
                 // label was drawn a whole «tam» lower than the model meant.
                 let arriba = (el.y + dy) - px * lunarbar::draw::TEXT_BASELINE;
                 cv.text_px(&s, (el.x + dx) as i32, arriba as i32, px as i32, c);
-            }
-            Tipo::Boton => {
-                // One shape, so a key cannot come out without its label.
-                // Filled in its own colour, and the label in the scene's
-                // BACKGROUND colour: a key is a hole in the background with
-                // the writing showing through, and that way the label is
-                // legible on any colour the model picks without it having to
-                // choose two that go together.
-                let x = el.x + dx;
-                let y = el.y + dy;
-                cv.round_rect_a(
-                    x as i32,
-                    y as i32,
-                    el.ancho as i32,
-                    el.alto as i32,
-                    el.radio.max(0.0) as i32,
-                    c,
-                    a,
-                );
-                let s = m.rellena(&est.rellena(&el.texto));
-                let n = s.chars().count().max(1) as f32;
-                let px = tam_que_cabe(el.tam, el.ancho, el.alto, n);
-                let ancho = px * lunarbar::draw::TEXT_ADVANCE * n;
-                // The cap height is what the eye centres on, not the line.
-                let base = y + el.alto / 2.0 + px * ALTURA_MAYUSCULA / 2.0;
-                cv.text_px(
-                    &s,
-                    (x + (el.ancho - ancho) / 2.0) as i32,
-                    (base - px * lunarbar::draw::TEXT_BASELINE) as i32,
-                    px as i32,
-                    fondo,
-                );
             }
             Tipo::Rect => {
                 if giro == 0.0 && el.radio > 0.0 {

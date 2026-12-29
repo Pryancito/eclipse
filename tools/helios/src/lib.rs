@@ -52,6 +52,7 @@ pub mod cache;
 pub mod cajas;
 /// Los canales: por donde se hablan dos ventanas.
 pub mod canal;
+pub mod controles;
 /// Reading ollama's answer while it is still arriving, which is what a
 /// percentage needs.
 pub mod corriente;
@@ -95,6 +96,8 @@ pub mod revision;
 /// The device, the surface and the pipelines. Only with the `gpu` feature.
 #[cfg(feature = "gpu")]
 pub mod tarjeta;
+#[cfg(target_env = "gnu")]
+pub mod teclado;
 /// Cuadrar un teclado dibujado con coordenadas.
 pub mod teclas;
 /// Una escena anclada al escritorio en vez de abierta como ventana.
