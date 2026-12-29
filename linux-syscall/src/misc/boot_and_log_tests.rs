@@ -774,3 +774,30 @@ fn the_gs_base_reads_back_as_the_nothing_a_hosted_kernel_keeps() {
         })
     });
 }
+
+/// A power-off asked inside a child PID namespace takes the namespace down,
+/// not the machine: its init dies as though of `SIGINT` (`reboot_pid_ns`).
+/// The whole machine went off instead (stress-ng `reboot`).
+#[test]
+fn a_power_off_in_a_child_pid_namespace_ends_the_namespace_not_the_machine() {
+    use linux_object::process::{exit_code_killed_by, PidNamespace};
+    use linux_object::thread::ThreadExt;
+    use zircon_object::task::Thread;
+    let parent = a_process(49_916, "reboot-ns-parent");
+    Thread::create_linux(&parent).unwrap();
+    let ns = PidNamespace::new_child(&PidNamespace::initial(), parent.linux().user_ns()).unwrap();
+    let init = Process::fork_into(&parent, false, Some(ns.clone())).unwrap();
+    assert_eq!(ns.init(), Some(init.id()));
+    let answer = on_a_thread(&init, move |sys| {
+        Box::pin(async move {
+            // Suspend is nothing a namespace can do.
+            assert_eq!(reboot(sys, MAGIC1, MAGIC2[0], 0xd000_fce2), Err(LxError::EINVAL));
+            reboot(sys, MAGIC1, MAGIC2[0], 0x4321_fedc)
+        })
+    });
+    assert_eq!(answer, Ok(0), "the machine would be off by now");
+    assert_eq!(
+        init.exit_code(),
+        Some(exit_code_killed_by(linux_object::signal::Signal::SIGINT as u8))
+    );
+}

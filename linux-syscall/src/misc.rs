@@ -1266,6 +1266,10 @@ impl Syscall<'_> {
             warn!("reboot: invalid magic!");
             return Err(LxError::EINVAL);
         }
+        // In a child PID namespace it is the namespace that goes down.
+        if let Some(answer) = self.reboot_pid_ns(cmd) {
+            return answer;
+        }
         // Whatever stops the machine first writes what is only in memory:
         // the stores through `MAP_SHARED` mappings above all, which no
         // filesystem knows of. `sync()` before `reboot(2)` is userspace's
@@ -3665,6 +3669,7 @@ mod rlimit_wiring_tests;
 /// on, and the numbers `uptime` and `top` print.
 #[cfg(test)]
 mod uts_and_machine_tests;
+mod reboot_ns;
 mod swap;
 
 /// What a program asks about its own privilege and what priority the disk
