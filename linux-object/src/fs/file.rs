@@ -2436,6 +2436,9 @@ impl FileLike for File {
             // `EVIOCGKEY`, ...) return the bytes they copied (`str_to_user`,
             // `bits_to_user`), and libevdev reads that length.
             return Ok(inner.inode.io_control(request as u32, arg1)?);
+        } else if super::procfs::nsfs_target(&inner.inode).is_some() {
+            // nsfs answers in the return value (`NS_GET_NSTYPE`).
+            return Ok(inner.inode.io_control(request as u32, arg1)?);
         } else {
             inner.inode.io_control(request as u32, arg1)?;
         }

@@ -58,6 +58,7 @@ mod prctl_caps;
 /// `seccomp(2)`.
 mod seccomp;
 /// `unshare(2)` without namespaces.
+mod setns;
 mod unshare;
 use prctl_caps::{PR_CAP_AMBIENT, PR_GET_SECUREBITS, PR_SET_SECUREBITS};
 use sched_attr::*;
@@ -566,6 +567,9 @@ struct ParentWords {
     pid_ns: Option<Arc<linux_object::process::PidNamespace>>,
     /// The UTS and IPC namespaces of a `CLONE_NEWUTS`/`CLONE_NEWIPC` child.
     nsproxy: Option<linux_object::process::NsProxy>,
+    /// `CLONE_CLEAR_SIGHAND`: the child's handlers go back to `SIG_DFL`
+    /// (an ignored signal stays ignored), as at `execve`.
+    clear_sighand: bool,
 }
 
 impl ParentWords {
@@ -939,6 +943,9 @@ impl Syscall<'_> {
         newtls: usize,
         child_tid: UserOutPtr<i32>,
     ) -> SysResult {
+        // Only `clone3` can name it (legacy `clone` reads 32 bits).
+        let clear_sighand = flags & CLONE_CLEAR_SIGHAND != 0;
+        let flags = flags & !CLONE_CLEAR_SIGHAND;
         let clone_flags = clone_flags_from_word(flags)?;
         info!(
             "clone: flags={:#x}, newsp={:#x}, parent_tid={:?}, child_tid={:?}, newtls={:#x}",
@@ -962,6 +969,18 @@ impl Syscall<'_> {
         // The mount namespace is here now (`CLONE_NEWNS`, see `mnt_ns`); the
         // rest still are not.
         let refused_ns = clone_namespaces_refused(clone_flags);
+        // `copy_namespaces` asks for the right before it makes anything: a
+        // caller without `CAP_SYS_ADMIN` hears `EPERM` for a namespace this
+        // kernel could not have made anyway.
+        if !refused_ns.is_empty()
+            && !clone_flags.contains(CloneFlags::NEWUSER)
+            && !self.linux_process().credentials().ns_capable(
+                &self.linux_process().user_ns(),
+                linux_object::process::CAP_SYS_ADMIN,
+            )
+        {
+            return Err(LxError::EPERM);
+        }
         if !refused_ns.is_empty() {
             warn!(
                 "clone: rejecting unsupported namespace flags {:#x}",
@@ -1133,7 +1152,9 @@ impl Syscall<'_> {
                 {
                     return Err(LxError::EPERM);
                 }
-                Some(proc.nsproxy().copied(
+                let now: &Thread = self.thread;
+                let now = linux_object::process::thread_nsproxy(now).unwrap_or_else(|| proc.nsproxy());
+                Some(now.copied(
                     (
                         clone_flags.contains(CloneFlags::NEWUTS),
                         clone_flags.contains(CloneFlags::NEWIPC),
@@ -1142,7 +1163,9 @@ impl Syscall<'_> {
                     &in_ns,
                 ))
             } else {
-                None
+                // A thread that unshared its own namespaces forks into
+                // them.
+                self.thread.lock_linux().nsproxy.clone()
             };
             let words = ParentWords {
                 pidfd: clone_flags
@@ -1155,6 +1178,7 @@ impl Syscall<'_> {
                 user_ns,
                 pid_ns,
                 nsproxy,
+                clear_sighand,
             };
             let (process, _) = if clone_flags.contains(CloneFlags::VFORK) {
                 info!("sys_clone: dispatching to sys_vfork for flags {:#x}", flags);
@@ -3036,17 +3060,33 @@ impl Syscall<'_> {
     /// into its own process group so a Ctrl-C reaches the job, not the shell.
     pub fn sys_setpgid(&self, pid: i32, pgid: i32) -> SysResult {
         debug!("setpgid: pid={}, pgid={}", pid, pgid);
+        let pid = self.vpid_arg(pid, LxError::ESRCH)?;
+        let pgid = self.vpid_arg(pgid, LxError::EPERM)?;
         let (target, new_pgid) = setpgid_args(self.zircon_process().id(), pid, pgid)?;
         linux_object::process::set_process_pgid(self.zircon_process(), target, new_pgid)?;
         Ok(0)
     }
 
+    /// A positive pid argument, as the caller's PID namespace numbers it,
+    /// turned into the kernel's number (`find_vpid`); `missing` for one it
+    /// does not name. 0 and negative values are left as they are.
+    fn vpid_arg(&self, nr: i32, missing: LxError) -> LxResult<i32> {
+        let lp = self.linux_process();
+        if nr <= 0 || lp.pid_ns().is_initial() {
+            return Ok(nr);
+        }
+        lp.find_vpid(nr as u32)
+            .map(|koid| koid as i32)
+            .ok_or(missing)
+    }
+
     /// `getpgid` returns the PGID of the process specified by pid.
     pub fn sys_getpgid(&self, pid: i32) -> SysResult {
         debug!("getpgid: pid={}", pid);
+        let pid = self.vpid_arg(pid, LxError::ESRCH)?;
         let target = resolve_pid_arg(self.zircon_process().id(), pid)?;
         let pgid = linux_object::process::get_process_pgid(target)?;
-        Ok(pgid as usize)
+        Ok(self.linux_process().pid_vnr(pgid))
     }
 
     /// `setsid` creates a new session if the calling process is not a process
@@ -3061,16 +3101,17 @@ impl Syscall<'_> {
         linux_object::process::setsid_verdict(pid, &linux_object::process::live_effective_pgids())?;
         proc.become_session_leader(pid);
         info!("setsid: pid {} starts a new session", pid);
-        Ok(pid as usize)
+        Ok(proc.pid_vnr(pid))
     }
 
     /// `getsid` returns the session ID of the process specified by pid
     /// (0 = the calling process); see getsid(2).
     pub fn sys_getsid(&self, pid: i32) -> SysResult {
         debug!("getsid: pid={}", pid);
+        let pid = self.vpid_arg(pid, LxError::ESRCH)?;
         let target = resolve_pid_arg(self.zircon_process().id(), pid)?;
         let sid = linux_object::process::get_process_sid(target)?;
-        Ok(sid as usize)
+        Ok(self.linux_process().pid_vnr(sid))
     }
 
     /// Operations on a process or thread (see prctl(2) and, for
@@ -3386,6 +3427,9 @@ bitflags! {
     }
 }
 
+/// `CLONE_CLEAR_SIGHAND`, which only `clone3` takes: above `CloneFlags`.
+pub(crate) const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
+
 /// Decode a legacy `clone`/`clone3` flag word, or `EINVAL` for any bit this
 /// kernel does not name (e.g. `CLONE_CLEAR_SIGHAND`). Truncating used to
 /// answer success while leaving the requested work undone.
@@ -3655,10 +3699,14 @@ pub(crate) fn clone3_to_clone(words: [u64; 8]) -> LxResult<Clone3Args> {
     // answer success — a silent lie that left signal handlers uncleared.
     // Checked on the `u64` before the `usize` cast so a high bit cannot
     // vanish on a narrow pointer width.
-    if flags & !(CloneFlags::all().bits() as u64) != 0 {
+    if flags & !(CloneFlags::all().bits() as u64 | CLONE_CLEAR_SIGHAND as u64) != 0 {
         return Err(LxError::EINVAL);
     }
     let clone_flags = CloneFlags::from_bits_truncate(flags as usize);
+    // `clone3_args_valid()`: handlers cannot be both reset and shared.
+    if flags & CLONE_CLEAR_SIGHAND as u64 != 0 && clone_flags.contains(CloneFlags::SIGHAND) {
+        return Err(LxError::EINVAL);
+    }
     // `clone3_args_valid()` (kernel/fork.c):
     //     if ((kargs->flags & (CLONE_THREAD | CLONE_PARENT)) &&
     //         kargs->exit_signal)
@@ -3787,35 +3835,7 @@ mod exit_wiring_tests;
 mod clone3_wiring_tests;
 
 #[cfg(test)]
-mod comm_from_path_tests {
-    //! `comm` after an `execve`: the last component of the path, which is
-    //! what `ps`, `top` and `/proc/<pid>/comm` show. It had no test at all --
-    //! turning the `rsplit` into a `split` passed green, and that answers the
-    //! **first** component, so every absolute path would have named the
-    //! process the empty string.
-
-    use super::comm_from_path;
-
-    #[test]
-    fn the_name_is_the_last_component_of_the_path() {
-        assert_eq!(comm_from_path("/bin/ls"), "ls");
-        assert_eq!(comm_from_path("/usr/lib/firefox/firefox"), "firefox");
-        // A bare name is already the name.
-        assert_eq!(comm_from_path("ls"), "ls");
-        // A relative path is the same question.
-        assert_eq!(comm_from_path("./a.out"), "a.out");
-        assert_eq!(comm_from_path("../bin/sh"), "sh");
-    }
-
-    #[test]
-    fn the_odd_shapes_answer_something_rather_than_panicking() {
-        // These are paths `execve` would refuse, but this runs on whatever
-        // reached it, so none of them may be a panic.
-        assert_eq!(comm_from_path(""), "");
-        assert_eq!(comm_from_path("/"), "");
-        assert_eq!(comm_from_path("/bin/"), "");
-    }
-}
+mod comm_from_path_tests;
 
 #[cfg(test)]
 mod keepcaps_tests;
@@ -3839,22 +3859,7 @@ mod sched_attr_tests;
 mod setpgid_argument_tests;
 
 #[cfg(test)]
-mod failed_exec_exit_tests {
-    //! A process whose `execve` failed after its address space was gone
-    //! finished with the literal `139`: `WIFEXITED` with status 139, the
-    //! shell's number, instead of the death by SIGSEGV Linux gives it.
-
-    use super::exit_code_after_failed_exec;
-    use linux_object::process::wait_status_exited;
-
-    #[test]
-    fn a_failed_exec_is_a_death_by_sigsegv_not_an_exit_139() {
-        let status = wait_status_exited(exit_code_after_failed_exec());
-        let wifsignaled = (status & 0x7f) != 0 && (status & 0x7f) != 0x7f;
-        assert!(wifsignaled, "status {:#x} says WIFEXITED", status);
-        assert_eq!(status & 0x7f, 11, "WTERMSIG");
-    }
-}
+mod failed_exec_exit_tests;
 
 #[cfg(test)]
 mod nanosleep_rem_tests;

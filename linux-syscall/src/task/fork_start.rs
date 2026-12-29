@@ -51,6 +51,9 @@ impl Syscall<'_> {
         if let Some(ns) = words.nsproxy.take() {
             new_proc.linux().set_nsproxy(ns);
         }
+        if words.clear_sighand {
+            new_proc.linux().reset_signal_actions_for_exec();
+        }
         Ok(new_proc)
     }
 

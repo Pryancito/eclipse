@@ -137,25 +137,29 @@ fn flags_carrying_a_signal_in_their_low_byte_are_refused() {
     );
 }
 
-/// `CLONE_CLEAR_SIGHAND` (1<<32) and friends are not in `CloneFlags`.
-/// Truncating them used to answer success while leaving handlers alone;
+/// `CLONE_INTO_CGROUP` (1<<33) and friends are not in `CloneFlags`.
+/// Truncating them used to answer success while leaving the work undone;
 /// glibc/`posix_spawn` need `EINVAL` so they can fall back.
 #[test]
 fn an_unknown_clone3_flag_is_einval_not_a_silent_success() {
-    const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
     const CLONE_INTO_CGROUP: u64 = 1 << 33;
-    assert_eq!(
-        clone3_to_clone(args(CLONE_CLEAR_SIGHAND, 0, 0, 0, 0, 0, 0, 0)),
-        Err(LxError::EINVAL)
-    );
+    const UNKNOWN: u64 = 1 << 40;
     assert_eq!(
         clone3_to_clone(args(CLONE_INTO_CGROUP, 0, 0, 0, 0, 0, 0, 0)),
         Err(LxError::EINVAL)
     );
     // A known bit beside an unknown one is still EINVAL.
-    let with_vfork = CloneFlags::VFORK.bits() as u64 | CLONE_CLEAR_SIGHAND;
+    let with_vfork = CloneFlags::VFORK.bits() as u64 | UNKNOWN;
     assert_eq!(
         clone3_to_clone(args(with_vfork, 0, 0, 0, 0, 0, 0, 0)),
+        Err(LxError::EINVAL)
+    );
+    // `CLONE_CLEAR_SIGHAND` decodes, and only without `CLONE_SIGHAND`.
+    let clear = CLONE_CLEAR_SIGHAND as u64;
+    assert!(clone3_to_clone(args(clear, 0, 0, 0, 0, 0, 0, 0)).is_ok());
+    let shared = (CloneFlags::SIGHAND | CloneFlags::VM).bits() as u64;
+    assert_eq!(
+        clone3_to_clone(args(clear | shared, 0, 0, 0, 0, 0, 0, 0)),
         Err(LxError::EINVAL)
     );
     // Known flags still decode.
@@ -168,7 +172,6 @@ fn an_unknown_clone3_flag_is_einval_not_a_silent_success() {
 /// that was sign-extended on its way in must still clone.
 #[test]
 fn legacy_clone_drops_the_high_half_of_its_flag_word() {
-    const CLONE_CLEAR_SIGHAND: usize = 1 << 32;
     assert_eq!(
         clone_flags_from_word(legacy_clone_word(CLONE_CLEAR_SIGHAND)),
         Ok(CloneFlags::empty())

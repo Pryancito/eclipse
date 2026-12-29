@@ -6,14 +6,17 @@ use super::*;
 const ALONE: Sharing = Sharing {
     threads: false,
     memory: false,
+    undo_list: false,
 };
 const THREADED: Sharing = Sharing {
     threads: true,
     memory: false,
+    undo_list: false,
 };
 const VFORKED: Sharing = Sharing {
     threads: false,
     memory: true,
+    undo_list: false,
 };
 
 #[test]
@@ -103,12 +106,17 @@ fn the_cwd_and_the_descriptors_of_one_thread_are_0_and_nothing_to_do() {
 }
 
 /// Linux gives the one thread its own; here they are the process's, so a 0
-/// would leave that thread's `chdir` and `close` moving every other thread.
+/// would leave that thread's `chdir` and `close` moving every other thread
+/// (the undo list only once there is one).
 #[test]
 fn a_thread_of_several_cannot_have_its_own_cwd_descriptors_or_undo_list() {
+    let with_undo = Sharing {
+        undo_list: true,
+        ..THREADED
+    };
     for flag in [CloneFlags::FS, CloneFlags::FILES, CloneFlags::SYSVSEM] {
         assert_eq!(
-            unshare_plan(flag.bits(), THREADED),
+            unshare_plan(flag.bits(), with_undo),
             Err(LxError::EINVAL),
             "{:?}",
             flag
@@ -291,14 +299,27 @@ fn a_pid_namespace_is_for_a_process_with_one_thread() {
     assert_eq!(unshare_plan(pid, THREADED), Err(LxError::EINVAL));
 }
 
-/// The UTS and IPC namespaces are the process's: one thread only; and an
-/// IPC namespace of its own ends its undo list.
+/// The UTS and IPC namespaces are the thread's: any thread may take its
+/// own (gVisor `SemOpNamespace`). An IPC namespace of its own ends the
+/// undo list, which is the process's: a thread of several can only leave
+/// it while it does not exist.
 #[test]
-fn uts_and_ipc_namespaces_are_for_a_process_with_one_thread() {
+fn uts_and_ipc_namespaces_are_for_any_thread() {
     let uts = CloneFlags::NEWUTS.bits();
     let ipc = CloneFlags::NEWIPC.bits();
+    let with_undo = Sharing {
+        undo_list: true,
+        ..THREADED
+    };
     assert_eq!(unshare_plan(uts, ALONE), Ok(false));
     assert_eq!(unshare_plan(ipc, ALONE), Ok(true), "SEM_UNDO list goes");
-    assert_eq!(unshare_plan(uts, THREADED), Err(LxError::EINVAL));
-    assert_eq!(unshare_plan(ipc, THREADED), Err(LxError::EINVAL));
+    assert_eq!(unshare_plan(uts, THREADED), Ok(false));
+    assert_eq!(unshare_plan(ipc, THREADED), Ok(false));
+    assert_eq!(unshare_plan(uts, with_undo), Ok(false));
+    assert_eq!(unshare_plan(ipc, with_undo), Err(LxError::EINVAL));
+    assert_eq!(
+        unshare_plan(CloneFlags::SYSVSEM.bits(), THREADED),
+        Ok(false),
+        "no list, nothing to leave"
+    );
 }

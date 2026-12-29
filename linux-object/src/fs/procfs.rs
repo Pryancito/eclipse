@@ -60,6 +60,7 @@ mod mounts_tests;
 #[cfg(test)]
 mod net_arp_tests;
 mod ns;
+pub use ns::{namespaces_of, nsfs_target, NsRef};
 mod pid_ns_root;
 mod tid_top;
 pub use pid_ns_root::ProcNsFS;
