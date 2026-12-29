@@ -1209,6 +1209,29 @@ impl<P: Read> IoVecs<P> {
 }
 
 impl<P: Write> IoVecs<P> {
+    /// Scatter `buf` into the iovec byte-stream from stream offset
+    /// `offset` on: the twin of [`read_bytes_at`](IoVecs::read_bytes_at),
+    /// so a scatter read fills an iovec list of any size through a bounded
+    /// kernel buffer. Returns the number of bytes placed.
+    pub fn write_from_buf_at(&mut self, offset: usize, buf: &[u8]) -> Result<usize> {
+        let mut skip = offset;
+        let mut placed = 0usize;
+        for vec in self.vec.iter_mut() {
+            if placed == buf.len() {
+                break;
+            }
+            if skip >= vec.len {
+                skip -= vec.len;
+                continue;
+            }
+            let n = (vec.len - skip).min(buf.len() - placed);
+            vec.ptr.add(skip).write_array(&buf[placed..placed + n])?;
+            placed += n;
+            skip = 0;
+        }
+        Ok(placed)
+    }
+
     pub fn write_from_buf(&mut self, mut buf: &[u8]) -> Result<usize> {
         let buf_len = buf.len();
         for vec in self.vec.iter_mut() {

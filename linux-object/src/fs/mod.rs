@@ -8,6 +8,10 @@ pub mod devfs;
 mod dmabuf;
 mod eclipsefs_cache;
 mod eclipsefs_ioctl;
+mod seek_hole;
+pub use seek_hole::seek_data_hole_of;
+mod device_number;
+pub use device_number::device_of_number;
 mod eclipsefs_mount;
 mod eclipsefs_pending;
 pub(crate) mod epoll;
@@ -317,9 +321,8 @@ pub(crate) use file::store_through_mapping;
 #[cfg(test)]
 pub(crate) use file::{cache_overlay_write, REGISTRY_TEST_LOCK};
 pub use file::{
-    FileWatch,
     cache_truncate, fs_grow_error, resize_cached, sync_page_cache, sync_shared_file_vmo, File,
-    OpenFlags, PollEvents, SeekFrom, WriteTurn,
+    FileWatch, OpenFlags, PollEvents, SeekFrom, WriteTurn,
 };
 pub(crate) use file::{exec_cache_key, exec_cache_vmo, may_be_shared};
 pub use handle_fd::HandleFd;
@@ -3540,3 +3543,13 @@ mod unmount_tests;
 
 #[cfg(test)]
 mod auto_root_tests;
+
+/// `/dev/null`, `/dev/zero` and `/dev/full`: `null_lseek` in Linux's
+/// `drivers/char/mem.c` puts the position back to 0 and answers 0, whatever
+/// the offset and whence. They checked it as on a file, and a seek to a
+/// negative offset was `EINVAL` (stress-ng `full` failed).
+pub(crate) fn seeks_to_zero(inode: &dyn INode) -> bool {
+    inode.downcast_ref::<NullINode>().is_some()
+        || inode.downcast_ref::<ZeroINode>().is_some()
+        || inode.downcast_ref::<FullINode>().is_some()
+}

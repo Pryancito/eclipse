@@ -134,10 +134,20 @@ impl FlaggedINode {
 }
 
 impl INode for FlaggedINode {
+    /// A read with no rule of its own (`execve` loading a program, the
+    /// kernel reading a script's `#!`) goes by the mount's: on a `noatime`
+    /// or read-only mount it moves no access time (xfstests generic/120).
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        let atime = match self.state.is_read_only() {
+            true => AtimeMode::Never,
+            false => self.state.atime(),
+        };
+        self.inner.read_at_atime(offset, buf, atime)
+    }
+
     // Read-only / metadata operations forward straight to the inner inode.
     delegate! {
         to self.inner {
-            fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize>;
             // The access-time rule is the reader's, from the mount table and
             // the descriptor (`File::read`): forwarded so it reaches the
             // filesystem through a bind.
@@ -153,6 +163,9 @@ impl INode for FlaggedINode {
             fn entries(&self) -> Option<Result<alloc::sync::Arc<dyn rcore_fs::vfs::ListedEntries>>>;
             fn io_control(&self, cmd: u32, data: usize) -> Result<usize>;
             fn mmap(&self, area: MMapArea) -> Result<()>;
+            fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>>;
+            fn device_number(&self) -> Option<usize>;
+            fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>>;
         }
     }
 
@@ -273,6 +286,30 @@ mod flagged_fs_tests {
 
     fn ramfs(flags: usize) -> Arc<dyn INode> {
         wrap_fs(RamFS::new(), state(flags)).root_inode()
+    }
+
+    /// A plain read on a `noatime` mount leaves the access time where
+    /// it was; on a `strictatime` one it moves it.
+    #[test]
+    fn a_plain_read_goes_by_the_mounts_access_time_rule() {
+        const MS_NOATIME: usize = 1024;
+        const MS_STRICTATIME: usize = 1 << 24;
+        let read = |flags| {
+            let root = ramfs(flags);
+            let f = root.create("f", FileType::File, 0o644).unwrap();
+            f.write_at(0, b"hi").unwrap();
+            let mut md = f.metadata().unwrap();
+            md.atime = rcore_fs::vfs::Timespec { sec: 1, nsec: 0 };
+            f.set_metadata(&md).unwrap();
+            f.read_at(0, &mut [0u8; 2]).unwrap();
+            f.metadata().unwrap().atime.sec
+        };
+        assert_eq!(read(MS_NOATIME), 1, "a noatime mount moved the access time");
+        assert_ne!(
+            read(MS_STRICTATIME),
+            1,
+            "a strictatime mount did not move it"
+        );
     }
 
     #[test]

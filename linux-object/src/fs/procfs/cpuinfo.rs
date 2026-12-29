@@ -160,7 +160,10 @@ mod tests {
     #[test]
     fn sizes_come_from_their_leaves_or_linux_defaults() {
         let s = Sizes::from_leaves(13, 0x0001_0800, 0x0000_3027);
-        assert_eq!((s.cpuid_level, s.clflush, s.phys_bits, s.virt_bits), (13, 64, 39, 48));
+        assert_eq!(
+            (s.cpuid_level, s.clflush, s.phys_bits, s.virt_bits),
+            (13, 64, 39, 48)
+        );
         let d = Sizes::from_leaves(0, 0, 0);
         assert_eq!((d.clflush, d.phys_bits, d.virt_bits), (64, 36, 48));
     }
@@ -172,10 +175,29 @@ mod tests {
     fn every_field_linux_always_prints_is_there() {
         let s = proc_cpuinfo_content();
         for f in [
-            "processor", "vendor_id", "cpu family", "model\t\t:", "model name", "stepping",
-            "cpu MHz", "cache size", "physical id", "siblings", "core id", "cpu cores",
-            "apicid\t\t:", "initial apicid", "fpu\t\t:", "fpu_exception", "cpuid level", "wp",
-            "bogomips", "clflush size", "cache_alignment", "address sizes", "power management",
+            "processor",
+            "vendor_id",
+            "cpu family",
+            "model\t\t:",
+            "model name",
+            "stepping",
+            "cpu MHz",
+            "cache size",
+            "physical id",
+            "siblings",
+            "core id",
+            "cpu cores",
+            "apicid\t\t:",
+            "initial apicid",
+            "fpu\t\t:",
+            "fpu_exception",
+            "cpuid level",
+            "wp",
+            "bogomips",
+            "clflush size",
+            "cache_alignment",
+            "address sizes",
+            "power management",
         ] {
             assert!(s.contains(f), "{}", f);
         }

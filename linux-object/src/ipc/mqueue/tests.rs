@@ -164,7 +164,7 @@ fn creat_excl_of_an_existing_queue_is_eexist_and_creat_alone_opens_it() {
 #[test]
 fn defaults_without_attributes() {
     let (q, _) = mq_open("t-dflt", O_CREAT | O_RDWR, 0o600, None, &root(5003)).unwrap();
-    assert_eq!((q.maxmsg(), q.msgsize()), (DFLT_MAXMSG, DFLT_MSGSIZE));
+    assert_eq!((q.maxmsg(), q.msgsize()), (10, 8192));
     mq_unlink("t-dflt", &root(5003)).unwrap();
 }
 
@@ -192,16 +192,16 @@ fn attributes_are_checked_only_when_a_queue_is_made() {
     let mut plain = user(5004);
     plain.sys_resource = false;
     assert_eq!(
-        attr_ok(&attr(MSG_MAX as isize + 1, 8).unwrap(), false).err(),
+        attr_ok(&attr(MSG_MAX.get() as isize + 1, 8).unwrap(), false).err(),
         Some(LxError::EINVAL)
     );
     assert_eq!(
-        attr_ok(&attr(8, MSGSIZE_MAX as isize + 1).unwrap(), false).err(),
+        attr_ok(&attr(8, MSGSIZE_MAX.get() as isize + 1).unwrap(), false).err(),
         Some(LxError::EINVAL)
     );
     assert_eq!(
         attr_ok(
-            &attr(MSG_MAX as isize, MSGSIZE_MAX as isize).unwrap(),
+            &attr(MSG_MAX.get() as isize, MSGSIZE_MAX.get() as isize).unwrap(),
             false
         ),
         Ok((10, 8192))
@@ -471,7 +471,7 @@ fn queues_max_is_enospc_without_cap_sys_resource() {
     cred.rlimit_msgqueue = usize::MAX;
     let mut made = 0;
     let mut refused = None;
-    for i in 0..=QUEUES_MAX {
+    for i in 0..=QUEUES_MAX.get() {
         let name = alloc::format!("t-qmax-{i}");
         match mq_open(&name, O_CREAT | O_RDWR, 0o600, attr(1, 1), &cred) {
             Ok(_) => made += 1,
@@ -482,7 +482,7 @@ fn queues_max_is_enospc_without_cap_sys_resource() {
         }
     }
     assert_eq!(refused, Some(LxError::ENOSPC));
-    assert!(made <= QUEUES_MAX);
+    assert!(made <= QUEUES_MAX.get());
     // CAP_SYS_RESOURCE goes past it.
     let mut capable = cred.clone();
     capable.sys_resource = true;

@@ -1098,3 +1098,47 @@ fn semtimedop_is_semop_with_a_deadline() {
         })
     });
 }
+
+/// It is `CAP_IPC_OWNER` that passes `ipcperms`, not euid 0: a root that put
+/// it down is held to the set's mode (gVisor `SemaphoreTest.SemIpcSet`).
+#[test]
+fn a_root_without_cap_ipc_owner_is_held_to_the_mode() {
+    const MINE: usize = KEY + 200;
+    let proc = a_process(49_914, "semop-no-ipc-owner");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let id = semget(sys, MINE, 1, CREAT | 0o400).unwrap();
+            assert_eq!(semop(sys, id, &[SemBuf::new(0, 1, 0)]).await, Ok(0), "root");
+            sys.linux_process()
+                .change_capabilities(|c| {
+                    c.effective &= !(1u64 << CAP_IPC_OWNER);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                semop(sys, id, &[SemBuf::new(0, 1, 0)]).await,
+                Err(LxError::EACCES),
+                "euid 0 still passed for CAP_IPC_OWNER"
+            );
+        })
+    });
+}
+
+/// `GETPID` names the last process that operated on the semaphore, a
+/// wait-for-zero included, and 0 for one nobody has (gVisor
+/// `SemCtlGetPid`).
+#[test]
+fn a_wait_for_zero_is_an_operation_getpid_reports() {
+    const MINE: usize = KEY + 201;
+    let proc = a_process(49_915, "semop-getpid");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let id = semget(sys, MINE, 2, CREAT | 0o600).unwrap();
+            assert!(holds_zero(sys, id, 1).await);
+            let pid = sys.zircon_process().id() as usize;
+            const GETPID: usize = 11;
+            assert_eq!(sys.sys_semctl(id, 1, GETPID, 0), Ok(pid));
+            assert_eq!(sys.sys_semctl(id, 0, GETPID, 0), Ok(0));
+        })
+    });
+}

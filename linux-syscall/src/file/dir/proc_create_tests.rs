@@ -47,3 +47,24 @@ fn making_a_missing_name_in_proc_is_enoent_and_an_existing_one_eexist() {
     assert_eq!(answers[6], enoent);
     assert_eq!(answers[7], Ok(0));
 }
+
+/// gVisor `RenameTest.FileNameTooLong`: a rename to a name of 256 bytes is
+/// `ENAMETOOLONG`, and the file stays where it was.
+#[test]
+fn a_rename_to_a_name_past_name_max_is_enametoolong() {
+    let lp = LinuxProcess::new(RamFS::new(), 0);
+    lp.root_inode().create("rn-long", rcore_fs::vfs::FileType::File, 0o644).unwrap();
+    let proc = Process::create_with_fixed_id_ext(&ROOT_JOB, 49_873, "rename-long", lp).unwrap();
+    let answer = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let at = |p: &alloc::string::String| UserInPtr::<u8>::from(p.as_ptr() as usize);
+            let from = c("/rn-long");
+            let to = c(&alloc::format!("/{}", "x".repeat(256)));
+            let ok = c(&alloc::format!("/{}", "x".repeat(255)));
+            let long = sys.sys_renameat2(FileDesc::CWD, at(&from), FileDesc::CWD, at(&to), 0);
+            let fits = sys.sys_renameat2(FileDesc::CWD, at(&from), FileDesc::CWD, at(&ok), 0);
+            (long, fits)
+        })
+    });
+    assert_eq!(answer, (Err(LxError::ENAMETOOLONG), Ok(0)));
+}

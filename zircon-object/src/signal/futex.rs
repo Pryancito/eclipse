@@ -207,6 +207,46 @@ impl Futex {
         woken
     }
 
+    /// `FUTEX_WAKE_BITSET`: wake at most `wake_count` of the waiters whose
+    /// mask shares a bit with `bitset`, in queue order; the others stay
+    /// queued. [`FUTEX_MATCH_ANY`] is a plain [`wake`](Self::wake). A wake with
+    /// a mask the waiter did not name woke it anyway (gVisor
+    /// `WaitBitset_WakeBitsetNoMatch`).
+    pub fn wake_bitset(&self, wake_count: usize, bitset: u32) -> usize {
+        if bitset == FUTEX_MATCH_ANY {
+            return self.wake(wake_count);
+        }
+        let mut woken = 0;
+        while woken < wake_count {
+            // Picked under the queue lock, woken outside it (see `wake`).
+            let batch: Vec<Arc<Waiter>> = {
+                let mut inner = self.inner.lock();
+                let mut picked = Vec::new();
+                let mut i = 0;
+                while i < inner.waiter_queue.len() && picked.len() < wake_count - woken {
+                    if inner.waiter_queue[i].bitset & bitset != 0 {
+                        picked.extend(inner.waiter_queue.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                inner.set_owner(None);
+                picked
+            };
+            if batch.is_empty() {
+                break;
+            }
+            // A tombstoned waiter does not count, and the next one is
+            // looked for.
+            for waiter in batch {
+                if waiter.wake() {
+                    woken += 1;
+                }
+            }
+        }
+        woken
+    }
+
     /// Read the futex word with no lock held: a page that is not present is
     /// faulted in (demand paging, copy-on-write) as a plain access would be,
     /// and one that is not mapped readable is [`FUTEX_FAULT`].
@@ -433,6 +473,27 @@ impl Futex {
         thread: Option<Arc<Thread>>,
         new_owner: Option<Arc<Thread>>,
     ) -> impl Future<Output = ZxResult> {
+        self.wait_masked(current_value, thread, new_owner, FUTEX_MATCH_ANY)
+    }
+
+    /// [`wait`](Self::wait) that only a [`wake_bitset`](Self::wake_bitset)
+    /// sharing a bit with `bitset` ends (`FUTEX_WAIT_BITSET`), or a plain
+    /// [`wake`](Self::wake).
+    pub fn wait_bitset(
+        self: &Arc<Self>,
+        current_value: i32,
+        bitset: u32,
+    ) -> impl Future<Output = ZxResult> {
+        self.wait_masked(current_value, None, None, bitset)
+    }
+
+    fn wait_masked(
+        self: &Arc<Self>,
+        current_value: i32,
+        thread: Option<Arc<Thread>>,
+        new_owner: Option<Arc<Thread>>,
+        bitset: u32,
+    ) -> impl Future<Output = ZxResult> {
         #[must_use = "wait does nothing unless polled/`await`-ed"]
         struct FutexFuture {
             waiter: Arc<Waiter>,
@@ -550,6 +611,7 @@ impl Futex {
         FutexFuture {
             waiter: Arc::new(Waiter {
                 thread,
+                bitset,
                 inner: Mutex::new(WaiterInner {
                     waker: None,
                     woken: false,
@@ -680,7 +742,21 @@ impl Futex {
                     }
                 }
             }
-            return Ok(self.wake(wake_count));
+            // Linux counts the waiters it "moves" onto the same queue as
+            // well: `futex_requeue` answers woken plus requeued, and a
+            // requeue of two waiters onto their own word is 2, not 0
+            // (gVisor `RequeueCountsWaiters`). Those that stay are counted
+            // up to `requeue_count`, the live ones only. `requeue` wakes
+            // none for a 0, where `wake` wakes nobody too.
+            let woken = if wake_count == 0 { 0 } else { self.wake(wake_count) };
+            let staying = self
+                .inner
+                .lock()
+                .waiter_queue
+                .iter()
+                .filter(|w| !w.is_tombstone_unlocked())
+                .count();
+            return Ok(woken + staying.min(requeue_count));
         }
         let mut to_wake = alloc::vec::Vec::new();
         let mut to_requeue = alloc::vec::Vec::new();
@@ -921,8 +997,15 @@ impl FutexTable {
 struct Waiter {
     /// The thread waiting on the futex.
     thread: Option<Arc<Thread>>,
+    /// The `FUTEX_WAIT_BITSET` mask: only a [`Futex::wake_bitset`] whose mask
+    /// shares a bit with it wakes this waiter. [`FUTEX_MATCH_ANY`] for every
+    /// other wait; a plain [`Futex::wake`] wakes any waiter.
+    bitset: u32,
     inner: Mutex<WaiterInner>,
 }
+
+/// `FUTEX_BITSET_MATCH_ANY`: the mask of a wait that names none.
+pub const FUTEX_MATCH_ANY: u32 = u32::MAX;
 
 struct WaiterInner {
     /// The waker of waiting future. `None` indicates first poll.
@@ -1030,6 +1113,52 @@ mod tests {
         (future, counter)
     }
 
+    /// gVisor `RequeueCountsWaiters`: two waiters requeued onto their own
+    /// word, none woken, are both counted, and both stay queued.
+    #[test]
+    fn a_requeue_onto_the_same_word_counts_the_waiters_it_keeps() {
+        let futex = futex_with(0);
+        let waiters: Vec<_> = (0..2).map(|_| queue_waiter(&futex, 0, None)).collect();
+        assert_eq!(futex.requeue(0, 0, 7, &futex, None, false), Ok(2));
+        assert_eq!(waiters[0].1.count() + waiters[1].1.count(), 0, "one was woken");
+        assert_eq!(futex.inner.lock().waiter_queue.len(), 2);
+        assert_eq!(futex.requeue(0, 0, 1, &futex, None, false), Ok(1));
+    }
+
+    /// `FUTEX_WAKE_BITSET` wakes only the waiters whose mask shares a bit
+    /// with its own, in order, and leaves the others queued; a plain wake
+    /// still wakes any of them (gVisor `WaitBitset_WakeBitsetNoMatch`).
+    #[test]
+    fn a_bitset_wake_wakes_only_the_waiters_whose_mask_it_shares() {
+        let futex = futex_with(1);
+        let masked = |bits: u32| {
+            let counter = Arc::new(Counter(AtomicUsize::new(0)));
+            let mut future: Pin<Box<dyn Future<Output = ZxResult>>> =
+                Box::pin(futex.wait_bitset(1, bits));
+            let waker = waker(counter.clone());
+            assert_eq!(
+                future.as_mut().poll(&mut Context::from_waker(&waker)),
+                Poll::Pending
+            );
+            (future, counter)
+        };
+        let a = masked(0b0100_0001);
+        let b = masked(0b0000_0010);
+        let c = masked(0b0000_0001);
+        assert_eq!(futex.wake_bitset(5, 0b0010_1000), 0, "no bit in common");
+        assert_eq!(futex.inner.lock().waiter_queue.len(), 3);
+        assert_eq!(futex.wake_bitset(1, 0b0000_0001), 1);
+        assert_eq!((a.1.count(), b.1.count(), c.1.count()), (1, 0, 0), "in order");
+        assert_eq!(futex.wake_bitset(5, 0b0000_0001), 1);
+        assert_eq!((a.1.count(), b.1.count(), c.1.count()), (1, 0, 1));
+        assert_eq!(futex.wake_bitset(5, FUTEX_MATCH_ANY), 1, "match-any is a plain wake");
+        assert_eq!(b.1.count(), 1);
+        drop((a, b, c));
+        let d = masked(0b1000);
+        assert_eq!(futex.wake(1), 1, "a plain wake wakes a masked waiter");
+        assert_eq!(d.1.count(), 1);
+    }
+
     /// A cancelled waiter still sitting on a queue.
     ///
     /// This state is reachable for real: `requeue` retargets waiters AFTER
@@ -1040,6 +1169,7 @@ mod tests {
     fn enqueue_tombstone(futex: &Arc<Futex>, thread: Option<Arc<Thread>>) {
         let waiter = Arc::new(Waiter {
             thread,
+            bitset: FUTEX_MATCH_ANY,
             inner: Mutex::new(WaiterInner {
                 waker: None,
                 woken: true,
@@ -1461,13 +1591,15 @@ mod tests {
     }
 
     /// `FUTEX_REQUEUE` (no `CMP_`) passes no value to compare, and then the
-    /// self-requeue is a plain wake whatever the word says.
+    /// self-requeue is a plain wake whatever the word says -- answered, as
+    /// Linux answers it, with the woken plus the ones it "moved" onto the
+    /// same queue: 2 woken and 1 of the 1 left.
     #[test]
     fn requeueing_a_futex_onto_itself_unchecked_is_a_plain_wake() {
         let futex = futex_with(1);
         let waiters: Vec<_> = (0..3).map(|_| queue_waiter(&futex, 1, None)).collect();
 
-        assert_eq!(futex.requeue(99, 2, 1, &futex, None, false), Ok(2));
+        assert_eq!(futex.requeue(99, 2, 1, &futex, None, false), Ok(3));
         assert_eq!(waiters[0].1.count(), 1);
         assert_eq!(waiters[1].1.count(), 1);
         assert_eq!(waiters[2].1.count(), 0);
@@ -1565,6 +1697,7 @@ mod tests {
         let cancelled_counter = Arc::new(Counter(AtomicUsize::new(0)));
         let cancelled = Arc::new(Waiter {
             thread: None,
+            bitset: FUTEX_MATCH_ANY,
             inner: Mutex::new(WaiterInner {
                 waker: Some(waker(cancelled_counter.clone())),
                 woken: false,

@@ -287,6 +287,22 @@ impl SemArray {
             .may_access(euid, egid, groups, want)
     }
 
+    /// [`may_access`](Self::may_access), with `CAP_IPC_OWNER` said: see
+    /// [`IpcPerm::may_access_cap`].
+    pub fn may_access_cap(
+        &self,
+        ipc_owner: bool,
+        euid: u32,
+        egid: u32,
+        groups: &[u32],
+        want: u32,
+    ) -> bool {
+        self.semid_ds
+            .lock()
+            .perm
+            .may_access_cap(ipc_owner, euid, egid, groups, want)
+    }
+
     /// Get the semaphore array with `key`, following semget(2).
     /// If not exist, create a new one with `nsems` elements.
     ///

@@ -129,7 +129,7 @@ fn every_policy_gets_the_slice_it_is_promised() {
     assert!(t.sched_is_realtime());
     assert!(
         !t.tick_should_preempt(),
-        "un FIFO se desaloja por fin de slice"
+        "un FIFO se desaloja antes de su RT_RUNTIME_NS"
     );
 
     t.set_sched(SCHED_RR, 0, 50);
@@ -1038,4 +1038,27 @@ fn a_deadline_that_is_exactly_now_lets_a_wake_through() {
     // And one nanosecond of slice later, with a floor it has not reached,
     // the same wake is denied: the two answers are one nanosecond apart.
     assert!(!wake_preempt_allowed(1_000, 1_001, 10, 100));
+}
+
+/// Real-time throttling: a `SCHED_FIFO` thread is held to
+/// `RT_RUNTIME_NS` by the tick, as Linux holds it to `sched_rt_runtime_us`.
+/// Never preempted, two FIFO busy loops on two CPUs kept everything else,
+/// `init` included, off them for good (stress-ng `cpu-sched`).
+#[test]
+fn a_fifo_busy_loop_gives_up_the_cpu_after_its_rt_runtime() {
+    assert_eq!(tick_slice_ns(u64::MAX), RT_RUNTIME_NS);
+    assert_eq!(tick_slice_ns(RR_TIMESLICE_NS), RR_TIMESLICE_NS);
+    assert_eq!(RT_RUNTIME_NS, 950_000_000, "Linux's sched_rt_runtime_us");
+
+    let t = a_thread();
+    t.set_sched(SCHED_FIFO, 0, 50);
+    // The first tick starts the window, and does not preempt.
+    assert!(!t.tick_should_preempt());
+    let end = t.sched.slice_end_ns.load(Ordering::Relaxed);
+    let now = kernel_hal::timer::timer_now().as_nanos() as u64;
+    assert!(end > now && end <= now + RT_RUNTIME_NS, "{} {}", end, now);
+    // A window that ran out at the last tick: the CPU goes to the others.
+    t.sched.slice_end_ns.store(now.saturating_sub(1), Ordering::Relaxed);
+    t.sched.last_tick_ns.store(now.saturating_sub(1), Ordering::Relaxed);
+    assert!(t.tick_should_preempt(), "a FIFO loop keeps the CPU for ever");
 }

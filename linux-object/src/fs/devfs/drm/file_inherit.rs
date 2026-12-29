@@ -72,6 +72,11 @@ pub fn hand_over_inherited_files(exiting: u64) -> usize {
     if exiting == 0 {
         return 0;
     }
+    // No DRM file anywhere: none to inherit, and no need to look at every
+    // process's file table for one.
+    if super::file_state::LIVE_FILES.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        return 0;
+    }
     let files = inherited_files(exiting);
     hand_over(exiting, &files)
 }

@@ -268,9 +268,383 @@ pub fn riscv_htinst_access(htinst: u64) -> Option<RvAccess> {
     Some(a)
 }
 
+/// `IA32_APIC_BASE` bits: BSP, x2APIC mode (EXTD), global enable (EN).
+pub const APIC_BASE_BSP: u64 = 1 << 8;
+pub const APIC_BASE_EXTD: u64 = 1 << 10;
+pub const APIC_BASE_EN: u64 = 1 << 11;
+
+/// Whether the guest's own `wrmsr(IA32_APIC_BASE, new)` over `old` is
+/// allowed (`kvm_apic_set_base` for a write not made by the host): no
+/// reserved bit (0-7, 9, past `maxphyaddr`, and EXTD without x2APIC in the
+/// guest's CPUID), not EXTD without EN, and neither x2APIC to xAPIC nor
+/// disabled to x2APIC in one step. Anything else is a #GP. All of it was
+/// taken, so a guest probing an x2APIC it was not offered found one, and
+/// one that wrote junk moved its APIC page to wherever the junk said.
+pub fn apic_base_write_ok(old: u64, new: u64, x2apic: bool, maxphyaddr: u32) -> bool {
+    let above = if maxphyaddr >= 64 {
+        0
+    } else {
+        !0u64 << maxphyaddr
+    };
+    let reserved = above | 0x2ff | if x2apic { 0 } else { APIC_BASE_EXTD };
+    if new & reserved != 0 {
+        return false;
+    }
+    let mode = |v: u64| v & (APIC_BASE_EN | APIC_BASE_EXTD);
+    let (from, to) = (mode(old), mode(new));
+    let x2 = APIC_BASE_EN | APIC_BASE_EXTD;
+    if to == APIC_BASE_EXTD {
+        return false; // EXTD without EN
+    }
+    !((from == x2 && to == APIC_BASE_EN) || (from == 0 && to == x2))
+}
+
+/// NMI blocking on SVM, which (without vNMI) does not track it: an NMI
+/// masks NMIs until the guest's IRET, seen through the IRET intercept, has
+/// run. The IRET exit comes before the instruction, so the vCPU steps over
+/// it with TF (as Linux's `svm_enable_nmi_window`) and NMIs open at the
+/// #DB after it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NmiTrack {
+    masked: bool,
+    /// Stepping over the IRET: the guest's own TF before it.
+    step: Option<bool>,
+}
+
+const RFLAGS_TF: u64 = 1 << 8;
+const RFLAGS_RF: u64 = 1 << 16;
+
+impl NmiTrack {
+    /// An NMI could go in now.
+    pub fn blocked(&self) -> bool {
+        self.masked
+    }
+
+    /// An NMI went in: masked, and the IRET intercept is wanted.
+    pub fn injected(&mut self) {
+        self.masked = true;
+    }
+
+    /// Whether to intercept IRET.
+    pub fn wants_iret(&self) -> bool {
+        self.masked && self.step.is_none()
+    }
+
+    /// Whether to intercept #DB (a step over the IRET in progress).
+    pub fn wants_db(&self) -> bool {
+        self.step.is_some()
+    }
+
+    /// The IRET exit: the guest's RFLAGS to go back in with (TF set to stop
+    /// right after the IRET).
+    pub fn iret_exit(&mut self, rflags: u64) -> u64 {
+        if !self.masked || self.step.is_some() {
+            return rflags;
+        }
+        self.step = Some(rflags & RFLAGS_TF != 0);
+        rflags | RFLAGS_TF | RFLAGS_RF
+    }
+
+    /// A #DB exit: `Some(rflags)` when it is the end of the step over the
+    /// IRET (NMIs open; the #DB is ours, not the guest's), `None` when the
+    /// #DB is the guest's own.
+    pub fn db_exit(&mut self, rflags: u64) -> Option<u64> {
+        let tf = self.step.take()?;
+        self.masked = false;
+        Some(if tf { rflags } else { rflags & !RFLAGS_TF })
+    }
+
+    /// INIT, or user space setting the vCPU's events.
+    pub fn reset(&mut self, masked: bool) {
+        *self = NmiTrack { masked, step: None };
+    }
+}
+
+/// The guest's CPUID bits that CR4 bits depend on.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Cr4Features {
+    pub leaf1_ecx: u32,
+    pub leaf7_ebx: u32,
+    pub leaf7_ecx: u32,
+    pub leaf7_edx: u32,
+    pub leaf7_1_eax: u32,
+}
+
+/// Whether the guest may move `new` into CR4 (else #GP), as KVM's
+/// `kvm_is_valid_cr4` and `kvm_set_cr4` check it: no reserved bit, no bit
+/// of a feature its CPUID does not have, PAE and LA57 fixed in long mode,
+/// and PCIDE only in long mode with CR3[11:0] zero.
+pub fn cr4_write_ok(old: u64, new: u64, f: Cr4Features, long_mode: bool, cr3: u64) -> bool {
+    // VME..OSXMMEXCPT (0-10), UMIP, LA57, VMXE, SMXE, FSGSBASE, PCIDE,
+    // OSXSAVE, SMEP, SMAP, PKE, CET, PKS, LAM_SUP.
+    const KNOWN: u64 = 0x7ff
+        | 1 << 11
+        | 1 << 12
+        | 1 << 13
+        | 1 << 14
+        | 1 << 16
+        | 1 << 17
+        | 1 << 18
+        | 1 << 20
+        | 1 << 21
+        | 1 << 22
+        | 1 << 23
+        | 1 << 24
+        | 1 << 28;
+    if new & !KNOWN != 0 {
+        return false;
+    }
+    let has = |reg: u32, bit: u32| reg & (1 << bit) != 0;
+    let needs: [(u32, bool); 13] = [
+        (11, has(f.leaf7_ecx, 2)),                         // UMIP
+        (12, has(f.leaf7_ecx, 16)),                        // LA57
+        (13, has(f.leaf1_ecx, 5)),                         // VMXE
+        (14, has(f.leaf1_ecx, 6)),                         // SMXE
+        (16, has(f.leaf7_ebx, 0)),                         // FSGSBASE
+        (17, has(f.leaf1_ecx, 17)),                        // PCIDE
+        (18, has(f.leaf1_ecx, 26)),                        // OSXSAVE
+        (20, has(f.leaf7_ebx, 7)),                         // SMEP
+        (21, has(f.leaf7_ebx, 20)),                        // SMAP
+        (22, has(f.leaf7_ecx, 3)),                         // PKE
+        (23, has(f.leaf7_ecx, 7) || has(f.leaf7_edx, 20)), // CET
+        (24, has(f.leaf7_ecx, 31)),                        // PKS
+        (28, has(f.leaf7_1_eax, 26)),                      // LAM_SUP
+    ];
+    if needs.iter().any(|&(bit, ok)| new & (1 << bit) != 0 && !ok) {
+        return false;
+    }
+    if long_mode {
+        if new & (1 << 5) == 0 || (old ^ new) & (1 << 12) != 0 {
+            return false;
+        }
+    }
+    if old & (1 << 17) == 0 && new & (1 << 17) != 0 && (!long_mode || cr3 & 0xfff != 0) {
+        return false;
+    }
+    true
+}
+
+/// CR4 bits whose change flushes the TLB (`kvm_post_set_cr4`).
+pub fn cr4_change_flushes(old: u64, new: u64) -> bool {
+    (old ^ new) & (1 << 7 | 1 << 17 | 1 << 20 | 1 << 21 | 1 << 22 | 1 << 5 | 1 << 4) != 0
+}
+
+/// After an instruction done here: whether the guest gets a single-step
+/// #DB (TF set and not our own step over an NMI handler's IRET), and the
+/// DR6 it then reads (BS set).
+pub fn single_step_trap(rflags: u64, our_step: bool, dr6: u64) -> Option<u64> {
+    (rflags & RFLAGS_TF != 0 && !our_step).then_some(dr6 | 1 << 14)
+}
+
+/// A WRMSR of IA32_DEBUGCTL: only LBR, BTF and the four PB bits (0-5)
+/// exist; anything else is a #GP (KVM's `DEBUGCTL_RESERVED_BITS`).
+pub fn debugctl_ok(value: u64) -> bool {
+    value & !0x3f == 0
+}
+
+/// CPUID.1.EDX as the guest reads it: APIC (bit 9) is clear while
+/// IA32_APIC_BASE has the APIC disabled (`kvm_update_cpuid_runtime`).
+pub fn cpuid1_edx_for_apic_base(edx: u32, apic_base: u64) -> u32 {
+    if apic_base & APIC_BASE_EN == 0 {
+        edx & !(1 << 9)
+    } else {
+        edx
+    }
+}
+
+/// The x2APIC registers' MSRs: one per xAPIC register, at 0x800 plus its
+/// offset over 16.
+pub fn x2apic_msr(msr: u32) -> bool {
+    (0x800..=0x8ff).contains(&msr)
+}
+
+/// `KVM_HC_VAPIC_POLL_IRQ`: a no-op that answers 0.
+pub const KVM_HC_VAPIC_POLL_IRQ: u64 = 1;
+/// `-KVM_ENOSYS`: what a hypercall nobody implements answers.
+pub const KVM_ENOSYS: u64 = (-1000i64) as u64;
+
+/// RAX after the guest's hypercall `nr` (`kvm_emulate_hypercall`): none of
+/// the paravirtual services is offered here, so every one but the poll is
+/// `-KVM_ENOSYS`.
+pub fn hypercall_answer(nr: u64) -> u64 {
+    match nr {
+        KVM_HC_VAPIC_POLL_IRQ => 0,
+        _ => KVM_ENOSYS,
+    }
+}
+
+/// The counters every x86 CPU has whatever CPUID says, which Linux's KVM
+/// answers with no virtual PMU: reads 0, writes are dropped
+/// (`kvm_get_msr_common` / `kvm_set_msr_common`): AMD's K7 EVNTSEL0-3 and
+/// PERFCTR0-3, Intel's P6 PERFCTR0-1 and EVNTSEL0-1.
+pub fn legacy_pmu_msr(msr: u32) -> bool {
+    matches!(msr, 0xc001_0000..=0xc001_0007 | 0xc1 | 0xc2 | 0x186 | 0x187)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_nmi_stays_masked_until_the_step_over_its_iret() {
+        let mut t = NmiTrack::default();
+        assert!(!t.blocked() && !t.wants_iret() && !t.wants_db());
+        t.injected();
+        assert!(t.blocked() && t.wants_iret());
+        // The IRET exit: still masked, stepping with TF.
+        let f = t.iret_exit(0x46);
+        assert_eq!(f & (1 << 8), 1 << 8);
+        assert!(t.blocked() && !t.wants_iret() && t.wants_db());
+        // A second IRET exit while stepping changes nothing.
+        assert_eq!(t.iret_exit(0x46), 0x46);
+        // The #DB after it: open, and the guest's TF back as it was.
+        assert_eq!(t.db_exit(0x146), Some(0x46));
+        assert!(!t.blocked() && !t.wants_db());
+        // A #DB of the guest's own is not ours.
+        assert_eq!(t.db_exit(0x146), None);
+    }
+
+    #[test]
+    fn a_guest_stepping_through_its_nmi_handler_keeps_its_tf() {
+        let mut t = NmiTrack::default();
+        t.injected();
+        let f = t.iret_exit(0x146);
+        assert_eq!(t.db_exit(f), Some(f));
+        t.injected();
+        t.reset(false);
+        assert!(!t.blocked());
+    }
+
+    #[test]
+    fn cr4_writes_are_checked_against_the_guest_cpuid() {
+        let none = Cr4Features::default();
+        let pcid = Cr4Features {
+            leaf1_ecx: 1 << 17,
+            ..Default::default()
+        };
+        let pae = 1 << 5;
+        // Reserved bits (idt_test writes all ones).
+        assert!(!cr4_write_ok(0x20, 0xffff_ffff, none, true, 0));
+        assert!(!cr4_write_ok(0x20, 0x20 | 1 << 15, none, true, 0));
+        // A feature the guest lacks.
+        assert!(
+            !cr4_write_ok(pae, pae | 1 << 17, none, true, 0),
+            "PCIDE without PCID"
+        );
+        assert!(cr4_write_ok(pae, pae | 1 << 17, pcid, true, 0));
+        assert!(
+            !cr4_write_ok(pae, pae | 1 << 17, pcid, true, 1),
+            "PCIDE with CR3[11:0]"
+        );
+        assert!(
+            !cr4_write_ok(0, 1 << 17, pcid, false, 0),
+            "PCIDE outside long mode"
+        );
+        assert!(
+            !cr4_write_ok(pae, pae | 1 << 28, none, true, 0),
+            "LAM_SUP without LAM"
+        );
+        // Long mode keeps PAE and LA57.
+        assert!(!cr4_write_ok(pae, 0, none, true, 0));
+        assert!(cr4_write_ok(pae, 0, none, false, 0));
+        let la57 = Cr4Features {
+            leaf7_ecx: 1 << 16,
+            ..Default::default()
+        };
+        assert!(!cr4_write_ok(pae, pae | 1 << 12, la57, true, 0));
+        assert!(cr4_write_ok(0, 1 << 12, la57, false, 0));
+        // The ordinary bits.
+        assert!(cr4_write_ok(pae, pae | 0x6c0 | 1 << 7, none, true, 0));
+        assert!(cr4_change_flushes(pae, pae | 1 << 7));
+        assert!(!cr4_change_flushes(pae, pae | 1 << 9));
+    }
+
+    #[test]
+    fn an_emulated_instruction_traps_a_single_stepping_guest() {
+        assert_eq!(
+            single_step_trap(0x146, false, 0xffff_0ff0),
+            Some(0xffff_4ff0)
+        );
+        assert_eq!(single_step_trap(0x46, false, 0xffff_0ff0), None);
+        assert_eq!(
+            single_step_trap(0x146, true, 0xffff_0ff0),
+            None,
+            "our IRET step"
+        );
+    }
+
+    #[test]
+    fn debugctl_takes_only_its_six_bits() {
+        assert!(debugctl_ok(0) && debugctl_ok(2) && debugctl_ok(0x3f));
+        assert!(!debugctl_ok(0x40) && !debugctl_ok(1 << 63));
+    }
+
+    #[test]
+    fn cpuid_apic_bit_follows_the_apic_base_enable() {
+        let edx = 0x078b_fbff;
+        assert_eq!(cpuid1_edx_for_apic_base(edx, 0xfee0_0900), edx);
+        assert_eq!(cpuid1_edx_for_apic_base(edx, 0xfee0_0100), edx & !(1 << 9));
+    }
+
+    #[test]
+    fn the_x2apic_msr_window_is_0x800_to_0x8ff() {
+        assert!(x2apic_msr(0x800) && x2apic_msr(0x830) && x2apic_msr(0x8ff));
+        assert!(!x2apic_msr(0x7ff) && !x2apic_msr(0x900) && !x2apic_msr(0x1b));
+    }
+
+    #[test]
+    fn apic_base_writes_are_checked_as_kvm_checks_them() {
+        let base = 0xfee0_0000 | APIC_BASE_BSP;
+        let xapic = base | APIC_BASE_EN;
+        // Disable, re-enable: fine.
+        assert!(apic_base_write_ok(xapic, base, false, 39));
+        assert!(apic_base_write_ok(base, xapic, false, 39));
+        // x2APIC not offered: EXTD is reserved (kvm-unit-tests apic
+        // "enable unsupported x2apic").
+        assert!(!apic_base_write_ok(
+            xapic,
+            xapic | APIC_BASE_EXTD,
+            false,
+            39
+        ));
+        assert!(apic_base_write_ok(xapic, xapic | APIC_BASE_EXTD, true, 39));
+        // Offered, but not from x2APIC back to xAPIC, nor disabled to x2APIC.
+        assert!(!apic_base_write_ok(xapic | APIC_BASE_EXTD, xapic, true, 39));
+        assert!(!apic_base_write_ok(base, xapic | APIC_BASE_EXTD, true, 39));
+        // EXTD alone; reserved low bits; an address past MAXPHYADDR.
+        assert!(!apic_base_write_ok(base, base | APIC_BASE_EXTD, true, 39));
+        assert!(!apic_base_write_ok(xapic, xapic | 1, false, 39));
+        assert!(!apic_base_write_ok(xapic, xapic | (1 << 9), false, 39));
+        assert!(!apic_base_write_ok(xapic, xapic | (1 << 39), false, 39));
+        assert!(apic_base_write_ok(xapic, xapic | (1 << 38), false, 39));
+    }
+
+    #[test]
+    fn a_hypercall_nobody_serves_is_kvm_enosys() {
+        assert_eq!(hypercall_answer(0), (-1000i64) as u64);
+        assert_eq!(hypercall_answer(5), KVM_ENOSYS, "KVM_HC_KICK_CPU");
+        assert_eq!(hypercall_answer(KVM_HC_VAPIC_POLL_IRQ), 0);
+    }
+
+    #[test]
+    fn the_legacy_pmu_counters_are_answered_without_a_pmu() {
+        // kvm-unit-tests' start-up zeroes them in every test.
+        for m in [
+            0xc001_0000,
+            0xc001_0004,
+            0xc001_0007,
+            0xc1,
+            0xc2,
+            0x186,
+            0x187,
+        ] {
+            assert!(legacy_pmu_msr(m), "{:#x}", m);
+        }
+        // PERFCTR_CORE's six (not offered) and the next AMD MSR are not.
+        for m in [0xc001_0008, 0xc001_0200, 0xc001_0201, 0xc3, 0x188] {
+            assert!(!legacy_pmu_msr(m), "{:#x}", m);
+        }
+    }
 
     #[test]
     fn guest_arch_capabilities_of_a_cascade_lake() {

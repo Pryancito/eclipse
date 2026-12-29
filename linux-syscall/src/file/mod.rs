@@ -15,6 +15,7 @@ mod hunter_gate;
 pub(crate) mod io_count;
 pub(crate) mod inotify_hooks;
 mod openat2;
+mod tmpfile;
 /// The `struct itimerspec` of the `timerfd` calls, shared with the i386
 /// compat layer: `timerfd_gettime64`/`timerfd_settime64` pass the SAME
 /// structure at the native width from a 32-bit process, so they reach the

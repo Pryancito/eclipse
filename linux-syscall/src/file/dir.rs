@@ -256,13 +256,38 @@ impl Syscall<'_> {
     pub fn sys_getdents64(
         &self,
         fd: FileDesc,
-        mut buf: UserOutPtr<u8>,
+        buf: UserOutPtr<u8>,
         buf_size: usize,
     ) -> SysResult {
         info!(
             "getdents64: fd={:?}, ptr={:?}, buf_size={}",
             fd, buf, buf_size
         );
+        self.getdents_as(fd, buf, buf_size, false)
+    }
+
+    /// `getdents`, the x86_64 call before `getdents64`: the same entries in
+    /// `struct linux_dirent`, with `d_type` in the record's last byte. It
+    /// was `ENOSYS`, so a program built for it listed nothing (gVisor
+    /// `GetdentsTest/0`).
+    #[cfg(target_arch = "x86_64")]
+    pub fn sys_getdents(
+        &self,
+        fd: FileDesc,
+        buf: UserOutPtr<u8>,
+        buf_size: usize,
+    ) -> SysResult {
+        info!("getdents: fd={:?}, ptr={:?}, buf_size={}", fd, buf, buf_size);
+        self.getdents_as(fd, buf, buf_size, true)
+    }
+
+    fn getdents_as(
+        &self,
+        fd: FileDesc,
+        mut buf: UserOutPtr<u8>,
+        buf_size: usize,
+        legacy: bool,
+    ) -> SysResult {
         let proc = self.linux_process();
         let file = proc.get_file_or(fd, LxError::ENOTDIR)?;
         let info = file.metadata()?;
@@ -276,6 +301,7 @@ impl Syscall<'_> {
         }
         let cap_size = buf_size.min(256 * 1024);
         let mut writer = DirentBufWriter::new(cap_size);
+        writer.legacy = legacy;
         writer.reserve()?;
         let mut file = file;
         collect_dirents(&mut file, |next, meta, name| {
@@ -342,7 +368,16 @@ impl Syscall<'_> {
         }
         missing_in_proc(&new_dir_inode)?;
         proc.check_access(&new_dir_metadata, 0o3, true)?;
-        proc.check_link(&inode.metadata()?)?;
+        let metadata = inode.metadata()?;
+        proc.check_link(&metadata)?;
+        // `vfs_link`: a file with no name left stays without one, unless it
+        // is an `O_TMPFILE` that may still be named (`I_LINKABLE`).
+        if metadata.type_ != FileType::Dir
+            && metadata.nlinks == 0
+            && !super::tmpfile::take_linkable(&inode)
+        {
+            return Err(LxError::ENOENT);
+        }
         new_dir_inode
             .link(new_file_name, &inode)
             .map_err(no_such_dir_op)?;
@@ -465,6 +500,12 @@ impl Syscall<'_> {
         let new_inode = new_dir_inode.find(new_file_name).ok();
         if new_inode.is_none() {
             missing_in_proc(&new_dir_inode)?;
+            // The filesystem's lookup refuses a name past `NAME_MAX`
+            // (`simple_lookup`, `ext4_lookup`): `ENAMETOOLONG`, where a move
+            // to it used to succeed (gVisor `RenameTest.FileNameTooLong`).
+            if new_file_name.len() > NAME_MAX {
+                return Err(LxError::ENAMETOOLONG);
+            }
         }
         if flags & RENAME_NOREPLACE != 0 && new_inode.is_some() {
             return Err(LxError::EEXIST);
@@ -1015,6 +1056,8 @@ struct DirentBufWriter {
     buf: alloc::vec::Vec<u8>,
     limit: usize,
     written_size: usize,
+    /// `struct linux_dirent` records, for the legacy `getdents`.
+    legacy: bool,
 }
 
 impl DirentBufWriter {
@@ -1024,6 +1067,7 @@ impl DirentBufWriter {
             buf: alloc::vec::Vec::new(),
             limit,
             written_size: 0,
+            legacy: false,
         }
     }
 
@@ -1045,6 +1089,9 @@ impl DirentBufWriter {
     /// zeros up to the 8-byte boundary.
     fn try_write(&mut self, inode: u64, offset: u64, type_: u8, name: &str) -> bool {
         let name = kernel_hal::user_path::path_to_bytes(name);
+        if self.legacy {
+            return self.try_write_legacy(inode, offset, type_, &name);
+        }
         let len = core::mem::size_of::<LinuxDirent64>() + name.len() + 1;
         let len = len.div_ceil(8) * 8; // align up
         if self.limit - self.written_size < len {
@@ -1057,6 +1104,26 @@ impl DirentBufWriter {
         self.buf.push(type_);
         self.buf.extend_from_slice(&name);
         self.buf.resize(start + len, 0);
+        self.written_size += len;
+        true
+    }
+
+    /// A `struct linux_dirent` (`filldir`): `d_ino`, `d_off`, `d_reclen`,
+    /// the name and its NUL from byte 18, zeros, and `d_type` in the last
+    /// byte of the record, which is a multiple of 8 long.
+    fn try_write_legacy(&mut self, inode: u64, offset: u64, type_: u8, name: &[u8]) -> bool {
+        const NAME_AT: usize = 8 + 8 + 2;
+        let len = (NAME_AT + name.len() + 2).div_ceil(8) * 8;
+        if self.limit - self.written_size < len {
+            return false;
+        }
+        let start = self.buf.len();
+        self.buf.extend_from_slice(&inode.to_ne_bytes());
+        self.buf.extend_from_slice(&offset.to_ne_bytes());
+        self.buf.extend_from_slice(&(len as u16).to_ne_bytes());
+        self.buf.extend_from_slice(name);
+        self.buf.resize(start + len, 0);
+        self.buf[start + len - 1] = type_;
         self.written_size += len;
         true
     }
@@ -1469,6 +1536,9 @@ fn rename_slash_check(
 
 /// renameat2(2) `RENAME_NOREPLACE`: don't overwrite an existing target.
 const RENAME_NOREPLACE: usize = 1 << 0;
+/// `NAME_MAX`: the longest name one directory entry holds.
+const NAME_MAX: usize = 255;
+
 /// renameat2(2) `RENAME_EXCHANGE`: atomically swap source and target.
 const RENAME_EXCHANGE: usize = 1 << 1;
 /// renameat2(2) `RENAME_WHITEOUT`: leave a whiteout behind (overlayfs).
@@ -2619,6 +2689,29 @@ mod dirent_record_tests {
                 name: String::from("hola"),
             }]
         );
+    }
+
+    /// The legacy `getdents` record, `struct linux_dirent`: the name from
+    /// byte 18, and `d_type` in the record's LAST byte (gVisor
+    /// `GetdentsTest/0`; it was `ENOSYS`).
+    #[test]
+    fn a_legacy_record_has_its_type_in_the_last_byte() {
+        use core::convert::TryInto;
+        let mut w = DirentBufWriter::new(96);
+        w.legacy = true;
+        assert!(w.try_write(7, 0x22, DirentType::DIR.bits(), "abcdef"));
+        // 18 + 6 + NUL + d_type = 26, up to 32.
+        let buf = w.as_slice();
+        assert_eq!(buf.len(), 32);
+        assert_eq!(u64::from_ne_bytes(buf[0..8].try_into().unwrap()), 7);
+        assert_eq!(u64::from_ne_bytes(buf[8..16].try_into().unwrap()), 0x22);
+        assert_eq!(u16::from_ne_bytes([buf[16], buf[17]]), 32);
+        assert_eq!(&buf[18..25], b"abcdef\0");
+        assert_eq!(buf[31], DirentType::DIR.bits());
+        // 18 + 36 + 2 = 56; then 24 more is past 96, and nothing is written.
+        assert!(w.try_write(8, 0x33, 0, "abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(!w.try_write(9, 0x44, 0, "x"));
+        assert_eq!(w.as_slice().len(), 32 + 56);
     }
 
     #[test]

@@ -653,6 +653,9 @@ impl Syscall<'_> {
         mut waits: Option<&mut Option<(Arc<File>, FifoPartner)>>,
     ) -> SysResult {
         let proc = self.linux_process();
+        if super::tmpfile::wants_tmpfile(flags & (OpenFlags::all().bits() | O_TMPFILE_BIT))? {
+            return self.open_tmpfile(dir_fd, path, flags, mode);
+        }
         let flags = openat_flags(flags)?;
         info!(
             "openat: dir_fd={:?}, path={:?}, flags={:?}, mode={:#o}",
@@ -886,6 +889,22 @@ impl Syscall<'_> {
             if nodev_blocks(flags, metadata.type_) && linux_object::fs::path_is_nodev(&opened) {
                 return Err(LxError::EACCES);
             }
+            // `sb_permission` and `mnt_want_write`: a file, a directory or a
+            // link on a read-only mount opens for reading only. The write
+            // used to be refused later, so `touch` there got a descriptor
+            // and then failed to set the times (xfstests generic/294).
+            // Devices, fifos and sockets are not the mount's to refuse.
+            if !flags.is_path()
+                && !created
+                && (open_needs(flags).1 || flags.contains(OpenFlags::TRUNCATE))
+                && matches!(
+                    metadata.type_,
+                    FileType::File | FileType::Dir | FileType::SymLink
+                )
+                && linux_object::fs::path_is_read_only(&opened)
+            {
+                return Err(LxError::EROFS);
+            }
             // `kernfs_fop_open` and `proc_sys_permission`: on `/sys` and
             // `/proc/sys` a file with no write bit cannot be opened for
             // writing at all, root included (`CAP_DAC_OVERRIDE` does not
@@ -950,6 +969,12 @@ impl Syscall<'_> {
             // cloning and single-client devices are not claimed by one.
             // `/dev/tty` reached by any name is the caller's terminal
             // (`tty_open_current_tty`), never a terminal it takes.
+            // A node that only names a device (`mknod` on a tmpfs) opens
+            // that device (`chrdev_open`), or `ENXIO` when there is none.
+            let inode = match inode.device_number().filter(|_| !flags.is_path()) {
+                Some(rdev) => linux_object::fs::device_of_number(rdev).ok_or(LxError::ENXIO)?,
+                None => inode,
+            };
             let dev_tty = !flags.is_path() && linux_object::fs::ctty::is_dev_tty(&*inode);
             let inode = if flags.is_path() {
                 inode
@@ -1267,7 +1292,7 @@ impl Syscall<'_> {
             FlockCmd::Exclusive => true,
         };
         loop {
-            match flock::try_lock(key, owner, exclusive) {
+            match flock::try_lock_by(key, owner, exclusive, self.zircon_process().id()) {
                 Ok(()) => return Ok(0),
                 Err(since) => {
                     if nonblock {
@@ -1617,6 +1642,8 @@ mod open_wiring_tests;
 
 #[cfg(test)]
 mod fifo_tests;
+#[cfg(test)]
+mod mknod_device_tests;
 #[cfg(test)]
 mod memfd_seal_open_tests;
 

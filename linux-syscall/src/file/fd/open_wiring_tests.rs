@@ -277,7 +277,7 @@ fn every_open_carries_o_largefile_and_an_o_path_open_carries_nothing_else() {
 }
 
 #[test]
-fn a_flag_this_kernel_does_not_name_is_refused_before_the_path_is_walked() {
+fn a_malformed_unnamed_file_is_refused_before_the_path_is_walked() {
     // `O_TMPFILE` asks for an unnamed file, which nothing here makes.
     // `from_bits_truncate` alone would drop the bit in silence and hand back
     // an ordinary descriptor to a NAMED file -- the silent lie. And the
@@ -312,14 +312,17 @@ fn a_flag_this_kernel_does_not_name_is_refused_before_the_path_is_walked() {
                 "a refused open spent a descriptor anyway"
             );
 
-            // A well-formed `O_TMPFILE` (with `O_DIRECTORY`, for writing) is
-            // an unnamed file no filesystem here makes: `EOPNOTSUPP`, what
-            // glibc and systemd fall back from. Without write access, or with
-            // `O_CREAT`, it is `EINVAL` as on Linux.
+            // A well-formed `O_TMPFILE` (with `O_DIRECTORY`, for writing) on
+            // a tmpfs is an unnamed file: a descriptor, and no new name in
+            // the directory. Without write access, or with `O_CREAT`, it is
+            // `EINVAL` as on Linux.
             let dir_c = c(&dir);
+            let names = lp.lookup_inode(&dir).unwrap().entries_count_for_test();
+            assert!(open(sys, &dir_c, O_TMPFILE | O_DIRECTORY | O_RDWR).is_ok());
             assert_eq!(
-                open(sys, &dir_c, O_TMPFILE | O_DIRECTORY | O_RDWR),
-                Err(LxError::EOPNOTSUPP)
+                lp.lookup_inode(&dir).unwrap().entries_count_for_test(),
+                names,
+                "the unnamed file left a name behind"
             );
             assert_eq!(
                 open(sys, &dir_c, O_TMPFILE | O_DIRECTORY),
@@ -1112,6 +1115,64 @@ fn a_read_only_sys_file_refuses_a_writer_at_open_and_a_proc_one_at_write() {
             assert!(open(sys, &c("/proc/sys/kernel/osrelease"), 0).is_ok());
             let fd = open(sys, &c("/proc/uptime"), O_WRONLY).expect("root opens it");
             assert_eq!(write_to(sys, fd, b"1").await, Err(LxError::EIO));
+        })
+    });
+}
+
+/// How many names a directory lists, `.` and `..` included.
+trait EntriesCount {
+    fn entries_count_for_test(&self) -> usize;
+}
+
+impl EntriesCount for Arc<dyn rcore_fs::vfs::INode> {
+    fn entries_count_for_test(&self) -> usize {
+        (0..).take_while(|&i| self.get_entry(i).is_ok()).count()
+    }
+}
+
+#[test]
+fn an_unnamed_file_is_named_once_by_linkat_and_an_exclusive_one_never() {
+    // `O_TMPFILE` then `linkat(fd, "", dir, name, AT_EMPTY_PATH)`: the way
+    // a program writes a file whole before anyone can see it. Without
+    // `O_EXCL` it may be named; with it never (`I_LINKABLE`). A file that
+    // lost its last name to `unlink` stays nameless too (`ENOENT`), which
+    // `linkat` did not ask before.
+    const AT_EMPTY_PATH: usize = 0x1000;
+    let proc = a_process(49_922, "open-tmpfile", "open_tmpfile");
+    let dir = String::from("/open_tmpfile");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            let dir_c = c(&dir);
+            let empty = c("");
+            let link = |fd: usize, name: &str| {
+                let to = c(&alloc::format!("{dir}/{name}"));
+                sys.sys_linkat(
+                    FileDesc::from(fd),
+                    UserInPtr::from(empty.as_ptr() as usize),
+                    FileDesc::CWD,
+                    UserInPtr::from(to.as_ptr() as usize),
+                    AT_EMPTY_PATH,
+                )
+            };
+
+            let fd = open(sys, &dir_c, O_TMPFILE | O_DIRECTORY | O_RDWR).unwrap();
+            let file = lp.get_file_like(FileDesc::from(fd)).unwrap();
+            assert_eq!(file.write(b"whole"), Ok(5));
+            assert_eq!(link(fd, "named"), Ok(0));
+            let named = lp.lookup_inode(&alloc::format!("{dir}/named")).unwrap();
+            let mut buf = [0u8; 8];
+            assert_eq!(named.read_at(0, &mut buf), Ok(5));
+            assert_eq!(&buf[..5], b"whole");
+            assert_eq!(named.metadata().unwrap().nlinks, 1);
+
+            let excl = open(sys, &dir_c, O_TMPFILE | O_DIRECTORY | O_RDWR | O_EXCL).unwrap();
+            assert_eq!(link(excl, "never"), Err(LxError::ENOENT), "O_EXCL keeps it unnamed");
+
+            let gone_path = alloc::format!("{dir}/gone");
+            let gone = open(sys, &c(&gone_path), O_CREAT | O_RDWR).unwrap();
+            lp.lookup_inode(&dir).unwrap().unlink("gone").unwrap();
+            assert_eq!(link(gone, "again"), Err(LxError::ENOENT), "a deleted file");
         })
     });
 }

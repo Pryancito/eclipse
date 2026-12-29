@@ -1145,7 +1145,7 @@ impl VcpuFd {
             match m.mode {
                 lapic::mode::FIXED | lapic::mode::LOWEST => a.set_irq(m.vector, m.level),
                 lapic::mode::NMI => {
-                    a.nmi = true;
+                    a.queue_nmi();
                     true
                 }
                 lapic::mode::INIT => {
@@ -1283,7 +1283,24 @@ impl VcpuFd {
                     continue;
                 }
             }
+            if split {
+                // The TPR is one register with two doors: CR8, which the
+                // guest moves without an exit, and the APIC page. The CPU
+                // gets the APIC's before an entry and the APIC the CPU's
+                // after (KVM's `sync_lapic_to_cr8` / `sync_cr8_to_lapic`):
+                // a `mov cr8` was invisible at 0xfee00080 and to the
+                // priority check (kvm-unit-tests apic_disable).
+                let tpr = self.apic.lock().read(lapic::reg::TPR, 0);
+                st.hw.set_cr8((tpr >> 4) as u64);
+            }
             let exit = st.hw.run(guest.root(), guest.tlb());
+            if split {
+                let cr8 = st.hw.cr8() as u32;
+                let mut a = self.apic.lock();
+                if a.read(lapic::reg::TPR, 0) >> 4 != cr8 {
+                    a.write(lapic::reg::TPR, cr8 << 4, now_ns());
+                }
+            }
             match self.step(st, &guest, exit)? {
                 Step::Exit => {
                     self.fill_common(st)?;
@@ -1365,11 +1382,14 @@ impl VcpuFd {
     fn prepare(&self, st: &mut VcpuState) -> Prep {
         let mut a = self.apic.lock();
         if let Some(b) = st.hw.get_msr(MSR_APIC_BASE) {
-            a.base = b;
+            if a.base != b {
+                a.set_base(b);
+            }
         }
         if a.init {
             a.init = false;
-            a.nmi = false;
+            a.nmi = 0;
+            st.hw.set_nmi_masked(false);
             let id = a.id();
             a.reset(id);
             a.mp_state = lapic::mp::INIT_RECEIVED;
@@ -1403,15 +1423,19 @@ impl VcpuFd {
             lapic::mp::UNINITIALIZED | lapic::mp::INIT_RECEIVED => return Prep::Wait,
             lapic::mp::HALTED => {
                 let iflag = st.hw.get_regs().rflags & (1 << 9) != 0;
-                if !(a.nmi || (iflag && (ext || a.deliverable().is_some()))) {
+                if !(a.nmi > 0 || (iflag && (ext || a.deliverable().is_some()))) {
                     return Prep::Wait;
                 }
                 a.mp_state = lapic::mp::RUNNABLE;
             }
             _ => {}
         }
-        if a.nmi && st.hw.inject_nmi() {
-            a.nmi = false;
+        // While one is being handled only one more can wait.
+        if st.hw.nmi_masked() {
+            a.nmi = a.nmi.min(1);
+        }
+        if a.nmi > 0 && st.hw.inject_nmi() {
+            a.nmi -= 1;
         }
         if st.hw.ready_for_interrupt() {
             if ext {
@@ -1433,8 +1457,12 @@ impl VcpuFd {
         } else {
             st.ext.is_some()
         };
-        let waiting = st.hw.pending_interrupt().is_none()
-            && ((ext_up && a.accepts_pic()) || a.deliverable().is_some());
+        // An NMI held back by a shadow needs the window to try again (a
+        // masked one waits for the step over the IRET instead).
+        let nmi_waiting = a.nmi > 0 && !st.hw.nmi_masked();
+        let waiting = nmi_waiting
+            || (st.hw.pending_interrupt().is_none()
+                && ((ext_up && a.accepts_pic()) || a.deliverable().is_some()));
         // User space's window only when its interrupt could go in then:
         // with one of its own still waiting, or LINT0 shut, the window exit
         // would only bounce off user space and back (KVM's
@@ -1457,7 +1485,14 @@ impl VcpuFd {
                 return self.emulation_failure(gpa, MMUFlags::READ);
             }
             Some(emulate::Mmio::Read { pending, .. }) => {
-                let v = self.apic.lock().read(off & !3, now_ns()) as u64;
+                let v = {
+                    let a = self.apic.lock();
+                    if a.mmio_hole() {
+                        u64::MAX
+                    } else {
+                        a.read(off & !3, now_ns()) as u64
+                    }
+                };
                 // A read-modify-write goes on to write.
                 match emulate::finish_mmio_read(&mut st.hw, pending, v >> ((off & 3) * 8)) {
                     Some(w) => w,
@@ -1469,6 +1504,9 @@ impl VcpuFd {
         Ok({
             let effect = {
                 let mut a = self.apic.lock();
+                if a.mmio_hole() {
+                    return Ok(Step::Again);
+                }
                 let e = a.write(off, data as u32, now_ns());
                 if e == Effect::Timer {
                     self.arm_timer(&a);
@@ -1495,6 +1533,80 @@ impl VcpuFd {
                 }
                 _ => Step::Again,
             }
+        })
+    }
+
+    /// The guest moved a register into CR4 (AMD-V intercepts it): decode
+    /// which, and let the vCPU check and do it.
+    fn cr4_write(&self, st: &mut VcpuState, guest: &Guest) -> LxResult<Step> {
+        let regs = st.hw.get_regs();
+        let s = st.hw.get_sregs();
+        let m = emulate::mode(&s);
+        let lin = if m.long {
+            regs.rip
+        } else {
+            s.cs.base.wrapping_add(regs.rip) & 0xffff_ffff
+        };
+        let mut bytes = [0u8; 15];
+        let n = emulate::read_linear(guest, &s, lin, &mut bytes);
+        match crate::fs::x86_insn::mov_to_cr4(&bytes[..n], m) {
+            Some((reg, len)) => {
+                let v = emulate::gprs(&regs)[reg];
+                let v = if m.long { v } else { v & 0xffff_ffff };
+                st.hw.write_cr4(v, len as u64);
+                Ok(Step::Again)
+            }
+            None => {
+                warn!(
+                    "[kvm] vcpu {}: CR4 write not decoded at rip {:#x}",
+                    self.id, regs.rip
+                );
+                self.emulation_failure(lin, MMUFlags::EXECUTE)
+            }
+        }
+    }
+
+    /// The guest's RDMSR / WRMSR of an x2APIC register.
+    fn x2apic_msr(&self, st: &mut VcpuState, msr: u32, write: Option<u64>) -> LxResult<Step> {
+        let now = now_ns();
+        let Some(val) = write else {
+            match self.apic.lock().x2apic_read(msr, now) {
+                Some(v) => st.hw.finish_msr_read(v),
+                None => st.hw.fail_msr(),
+            }
+            return Ok(Step::Again);
+        };
+        let effect = {
+            let mut a = self.apic.lock();
+            let e = a.x2apic_write(msr, val, now);
+            if e == Some(Effect::Timer) {
+                self.arm_timer(&a);
+            }
+            e
+        };
+        let Some(effect) = effect else {
+            st.hw.fail_msr();
+            return Ok(Step::Again);
+        };
+        st.hw.finish_msr_write();
+        Ok(match effect {
+            Effect::Ipi(m) => {
+                self.vm.deliver(m, Some(self.id));
+                Step::Again
+            }
+            Effect::Eoi {
+                vector,
+                level: true,
+            } if self.vm.full() => {
+                self.vm.ioapic_eoi(vector);
+                Step::Again
+            }
+            Effect::Eoi { vector, level } if level && self.vm.ioapic_handles(vector) => {
+                self.put32(run::EXIT_REASON, run::EXIT_IOAPIC_EOI)?;
+                self.run.write(run::U, &[vector])?;
+                Step::Exit
+            }
+            _ => Step::Again,
         })
     }
 
@@ -1541,12 +1653,29 @@ impl VcpuFd {
 
     fn step(&self, st: &mut VcpuState, guest: &Guest, exit: Exit) -> LxResult<Step> {
         if self.vm.lapic_in_kernel() {
+            // The guest may have moved or turned on its APIC in the trip
+            // that ended here (a `wrmsr` the vCPU handles without an exit),
+            // and the access that ended it be to the page it moved to: read
+            // the base from the vCPU now, not at the next entry. Stale, a
+            // disable / re-enable / SPIV write went to user space as an MSI
+            // write and came back as vector 0xff (kvm-unit-tests apic).
+            if let Some(b) = st.hw.get_msr(MSR_APIC_BASE) {
+                let mut a = self.apic.lock();
+                if a.base != b {
+                    a.set_base(b);
+                }
+            }
             match exit {
+                Exit::Cr4Write => return self.cr4_write(st, guest),
+                Exit::X2apicMsr { msr, write } => {
+                    return self.x2apic_msr(st, msr, write);
+                }
                 Exit::Fault { gpa, .. } => {
-                    let page = {
-                        let a = self.apic.lock();
-                        a.hw_enabled().then(|| a.mmio_base())
-                    };
+                    // The page stays the APIC's while it is disabled or in
+                    // x2APIC mode too, as a hole (KVM_X86_QUIRK_LAPIC_MMIO_HOLE):
+                    // it must not fall through to user space, where it is
+                    // the MSI window.
+                    let page = Some(self.apic.lock().mmio_base());
                     if page == Some(gpa & !0xfff) {
                         return self.apic_mmio(st, guest, gpa);
                     }
@@ -1555,7 +1684,10 @@ impl VcpuFd {
                     }
                 }
                 Exit::Hlt => {
-                    self.apic.lock().mp_state = lapic::mp::HALTED;
+                    // A single-step #DB from the HLT goes in first.
+                    if !st.hw.exception_pending() {
+                        self.apic.lock().mp_state = lapic::mp::HALTED;
+                    }
                     return Ok(Step::Again);
                 }
                 Exit::Io {
@@ -1665,6 +1797,13 @@ impl VcpuFd {
                 Step::Exit
             }
             Exit::Interrupt => Step::Yield,
+            // A local APIC in user space (or none): x2APIC is the in-kernel
+            // APIC's, and without it its MSRs do not exist.
+            Exit::X2apicMsr { .. } => {
+                st.hw.fail_msr();
+                Step::Again
+            }
+            Exit::Cr4Write => return self.cr4_write(st, guest),
             Exit::ClockMsr { msr, value } => {
                 self.kvm_clock(st, guest, msr, value);
                 Step::Again
@@ -1819,7 +1958,7 @@ impl VcpuFd {
                 let s: Sregs = UserInPtr::<Sregs>::from(arg).read()?;
                 if self.vm.lapic_in_kernel() {
                     let mut a = self.apic.lock();
-                    a.base = s.apic_base;
+                    a.set_base(s.apic_base);
                     a.write(lapic::reg::TPR, ((s.cr8 & 0xf) << 4) as u32, now_ns());
                 }
                 self.with(|st| {
@@ -2000,7 +2139,7 @@ impl VcpuFd {
             }
             ioc::NMI => {
                 if self.vm.lapic_in_kernel() {
-                    self.apic.lock().nmi = true;
+                    self.apic.lock().queue_nmi();
                     self.kick_me();
                     Ok(0)
                 } else {

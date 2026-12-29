@@ -139,13 +139,17 @@ pub struct Lapic {
     pub timer_gen: u64,
     pub mp_state: u32,
     pub sipi_vector: u8,
-    /// An NMI to inject.
-    pub nmi: bool,
+    /// NMIs to inject: at most two wait, as in KVM (`process_nmi`): one
+    /// to go in and one latched behind it; more are lost.
+    pub nmi: u8,
     /// An INIT to act on (reset the vCPU to wait for a SIPI).
     pub init: bool,
     /// A SIPI (to `sipi_vector`) to act on once the vCPU is waiting for
     /// one: it may arrive before the vCPU has acted on the INIT before it.
     pub sipi: bool,
+    /// The vCPU's own ID: what the APIC ID goes back to when the APIC is
+    /// enabled again, or enters x2APIC mode (as KVM does).
+    vcpu_id: u32,
 }
 
 fn r(off: usize) -> usize {
@@ -166,7 +170,8 @@ impl Lapic {
                 mp::UNINITIALIZED
             },
             sipi_vector: 0,
-            nmi: false,
+            vcpu_id: id,
+            nmi: 0,
             init: false,
             sipi: false,
         };
@@ -178,6 +183,9 @@ impl Lapic {
     pub fn reset(&mut self, id: u32) {
         self.regs = [0; STATE_SIZE / 4];
         self.regs[r(reg::ID)] = id << 24;
+        if self.x2apic_mode() {
+            self.set_x2apic_id(id);
+        }
         self.regs[r(reg::VERSION)] = VERSION;
         self.regs[r(reg::DFR)] = 0xffff_ffff;
         self.regs[r(reg::SVR)] = 0xff;
@@ -202,6 +210,9 @@ impl Lapic {
     }
 
     pub fn id(&self) -> u32 {
+        if self.x2apic_mode() {
+            return self.regs[r(reg::ID)];
+        }
         self.regs[r(reg::ID)] >> 24
     }
 
@@ -298,6 +309,18 @@ impl Lapic {
         if !self.hw_enabled() {
             return false;
         }
+        if self.x2apic_mode() {
+            // 32-bit destinations; an xAPIC-format broadcast (0xff, from
+            // the IOAPIC or an MSI) still reaches everyone (`kvm_apic_mda`).
+            if dest == 0xffff_ffff || dest == 0xff {
+                return true;
+            }
+            if !logical {
+                return dest == self.id();
+            }
+            let ldr = self.regs[r(reg::LDR)];
+            return (dest >> 16) == (ldr >> 16) && (dest & ldr & 0xffff) != 0;
+        }
         if !logical {
             return dest == 0xff || dest == self.id();
         }
@@ -311,6 +334,117 @@ impl Lapic {
             // Cluster: high nibble is the cluster, low the APICs in it.
             0x0 => (ldr >> 4) == (dest >> 4) && (ldr & dest & 0xf) != 0,
             _ => false,
+        }
+    }
+
+    /// x2APIC mode: enabled with EXTD (`IA32_APIC_BASE` bit 10).
+    pub fn x2apic_mode(&self) -> bool {
+        self.hw_enabled() && self.base & BASE_X2APIC != 0
+    }
+
+    /// The ID and LDR an APIC has in x2APIC mode, both fixed by its id
+    /// (`kvm_apic_set_x2apic_id`): cluster `id / 16`, bit `id % 16`.
+    fn set_x2apic_id(&mut self, id: u32) {
+        self.regs[r(reg::ID)] = id;
+        self.regs[r(reg::LDR)] = ((id >> 4) << 16) | (1 << (id & 0xf));
+    }
+
+    /// `IA32_APIC_BASE` changed to `base` (already checked): entering
+    /// x2APIC mode moves the ID to its 32-bit form and fixes the LDR.
+    /// Another NMI arrived.
+    pub fn queue_nmi(&mut self) {
+        self.nmi = (self.nmi + 1).min(2);
+    }
+
+    /// The register page reads as all ones and drops writes: the APIC is
+    /// disabled or in x2APIC mode (KVM's LAPIC_MMIO_HOLE quirk).
+    pub fn mmio_hole(&self) -> bool {
+        !self.hw_enabled() || self.x2apic_mode()
+    }
+
+    pub fn set_base(&mut self, base: u64) {
+        let was_x2 = self.x2apic_mode();
+        let was_on = self.hw_enabled();
+        self.base = base;
+        if self.x2apic_mode() && !was_x2 {
+            self.set_x2apic_id(self.vcpu_id);
+        } else if self.hw_enabled() && (!was_on || was_x2) {
+            // Enabled again (or back from x2APIC through disabled): the
+            // xAPIC ID is the vCPU's again (`kvm_lapic_set_base`).
+            self.regs[r(reg::ID)] = self.vcpu_id << 24;
+            if was_x2 {
+                self.regs[r(reg::LDR)] = 0;
+            }
+        }
+    }
+
+    /// RDMSR of x2APIC register `msr`: `None` is a #GP (not in x2APIC
+    /// mode, or a register x2APIC does not have or that is write-only).
+    pub fn x2apic_read(&self, msr: u32, now: u64) -> Option<u64> {
+        if !self.x2apic_mode() {
+            return None;
+        }
+        let off = ((msr - 0x800) as usize) << 4;
+        let readable = matches!(
+            off,
+            reg::ID
+                | reg::VERSION
+                | reg::TPR
+                | reg::PPR
+                | reg::LDR
+                | reg::SVR
+                | reg::ESR
+                | reg::LVT_CMCI
+                | reg::ICR
+                | reg::LVT_TIMER..=reg::TMCCT | reg::TDCR
+        ) || (reg::ISR..reg::ESR).contains(&off);
+        if !readable {
+            return None;
+        }
+        if off == reg::ICR {
+            return Some(self.regs[r(reg::ICR)] as u64 | (self.regs[r(reg::ICR2)] as u64) << 32);
+        }
+        Some(self.read(off, now) as u64)
+    }
+
+    /// WRMSR of x2APIC register `msr`: `None` is a #GP (not in x2APIC
+    /// mode, read-only, reserved bits, or a nonzero EOI / ESR write).
+    pub fn x2apic_write(&mut self, msr: u32, val: u64, now: u64) -> Option<Effect> {
+        if !self.x2apic_mode() {
+            return None;
+        }
+        let off = ((msr - 0x800) as usize) << 4;
+        match off {
+            reg::ICR => {
+                self.regs[r(reg::ICR2)] = (val >> 32) as u32;
+                match self.write(reg::ICR, val as u32, now) {
+                    Effect::Ipi(mut m) => {
+                        m.dest = (val >> 32) as u32;
+                        Some(Effect::Ipi(m))
+                    }
+                    e => Some(e),
+                }
+            }
+            // SELF IPI: a fixed interrupt to this APIC.
+            0x3f0 => Some(Effect::Ipi(Message {
+                vector: val as u8,
+                mode: mode::FIXED,
+                logical: false,
+                level: false,
+                shorthand: 1,
+                dest: 0,
+                deassert: false,
+            })),
+            _ if val >> 32 != 0 => None,
+            reg::EOI | reg::ESR if val != 0 => None,
+            reg::TPR
+            | reg::EOI
+            | reg::SVR
+            | reg::ESR
+            | reg::LVT_CMCI
+            | reg::LVT_TIMER..=reg::TMICT
+            | reg::TDCR => Some(self.write(off, val as u32, now)),
+            _ => None,
         }
     }
 
@@ -459,11 +593,18 @@ impl Lapic {
             }
             reg::ICR2 => self.regs[r(off)] = val & 0xff00_0000,
             reg::LVT_TIMER => {
-                let old_mode = self.timer_mode();
+                let was_deadline = self.timer_mode() == 2;
                 self.regs[r(off)] = (val & 0x700ff) | lvt_mask;
-                if self.timer_mode() != old_mode {
+                // Only a move into or out of TSC-deadline mode stops the
+                // count (and zeroes TMICT), as `apic_update_lvtt`: between
+                // one-shot and periodic it goes on, and a periodic timer
+                // reloads from TMICT at the end of the round in progress
+                // (kvm-unit-tests apic "TMCCT should be reset to the
+                // initial-count").
+                if (self.timer_mode() == 2) != was_deadline {
                     self.timer = None;
                     self.timer_gen += 1;
+                    self.regs[r(reg::TMICT)] = 0;
                 }
                 return Effect::Timer;
             }
@@ -494,6 +635,11 @@ impl Lapic {
             out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
         }
         out[reg::TMCCT..reg::TMCCT + 4].copy_from_slice(&self.current_count(now).to_le_bytes());
+        // Without KVM_CAP_X2APIC_API the page keeps the xAPIC form of the
+        // ID in x2APIC mode too (`kvm_apic_state_fixup`).
+        if self.x2apic_mode() {
+            out[reg::ID..reg::ID + 4].copy_from_slice(&(self.regs[r(reg::ID)] << 24).to_le_bytes());
+        }
         out
     }
 
@@ -505,6 +651,10 @@ impl Lapic {
         }
         self.regs[r(reg::VERSION)] = VERSION;
         self.regs[r(reg::TMCCT)] = 0;
+        if self.x2apic_mode() {
+            let id = self.regs[r(reg::ID)] >> 24;
+            self.set_x2apic_id(id);
+        }
         self.update_ppr();
         self.start_timer(now);
     }
@@ -679,6 +829,98 @@ mod tests {
         // Writing 0 to TMICT stops it.
         l.write(reg::TMICT, 0, 40_000);
         assert_eq!(l.timer_deadline(40_000), None);
+    }
+
+    #[test]
+    fn a_mode_change_between_one_shot_and_periodic_keeps_counting() {
+        let mut l = enabled(0);
+        l.write(reg::TDCR, 0xb, 0); // divide by 1
+        l.write(reg::LVT_TIMER, 0x20, 0); // one-shot, vector 0x20
+        l.write(reg::TMICT, 1_000_000, 0);
+        // Into periodic mid-round: still counting from the same start.
+        l.write(reg::LVT_TIMER, 0x20 | (1 << 17), 500_000);
+        assert_eq!(l.read(reg::TMCCT, 500_000), 500_000);
+        assert_eq!(l.read(reg::TMICT, 500_000), 1_000_000);
+        // Into TSC-deadline: stopped, TMICT cleared.
+        l.write(reg::LVT_TIMER, 0x20 | (2 << 17), 600_000);
+        assert_eq!(l.read(reg::TMCCT, 600_000), 0);
+        assert_eq!(l.read(reg::TMICT, 600_000), 0);
+    }
+
+    #[test]
+    fn at_most_two_nmis_wait() {
+        let mut l = enabled(0);
+        for _ in 0..5 {
+            l.queue_nmi();
+        }
+        assert_eq!(l.nmi, 2);
+    }
+
+    #[test]
+    fn re_enabling_the_apic_gives_back_the_vcpu_id() {
+        let mut l = enabled(2);
+        l.write(reg::ID, 5 << 24, 0);
+        assert_eq!(l.id(), 5, "the xAPIC ID is writable");
+        l.set_base(DEFAULT_BASE);
+        l.set_base(DEFAULT_BASE | BASE_ENABLE);
+        assert_eq!(l.id(), 2);
+        l.write(reg::ID, 5 << 24, 0);
+        l.set_base(DEFAULT_BASE | BASE_ENABLE | BASE_X2APIC);
+        assert_eq!(l.x2apic_read(0x802, 0), Some(2), "x2APIC ID = vCPU ID");
+        assert!(l.mmio_hole(), "x2APIC: the page is a hole");
+        l.set_base(DEFAULT_BASE);
+        assert!(l.mmio_hole(), "disabled: a hole too");
+        l.set_base(DEFAULT_BASE | BASE_ENABLE);
+        assert!(!l.mmio_hole());
+    }
+
+    #[test]
+    fn x2apic_mode_answers_its_msrs_and_32_bit_destinations() {
+        let mut l = enabled(3);
+        // Not in x2APIC mode: every x2APIC MSR is a #GP.
+        assert_eq!(l.x2apic_read(0x802, 0), None);
+        l.set_base(DEFAULT_BASE | BASE_ENABLE | BASE_X2APIC);
+        assert!(l.x2apic_mode());
+        assert_eq!(l.x2apic_read(0x802, 0), Some(3), "ID, 32-bit");
+        assert_eq!(
+            l.x2apic_read(0x80d, 0),
+            Some(1 << 3),
+            "LDR: cluster 0, bit 3"
+        );
+        assert_eq!(l.x2apic_read(0x80e, 0), None, "no DFR");
+        assert_eq!(l.x2apic_read(0x831, 0), None, "no ICR2");
+        assert_eq!(l.x2apic_write(0x802, 7, 0), None, "ID is read-only");
+        assert_eq!(l.x2apic_write(0x80b, 1, 0), None, "EOI takes only 0");
+        assert_eq!(l.x2apic_write(0x808, 0x20, 0), Some(Effect::None));
+        assert_eq!(l.x2apic_read(0x808, 0), Some(0x20), "TPR");
+        // A 64-bit ICR: the destination is the high half, whole.
+        match l.x2apic_write(0x830, (0x1_0005u64 << 32) | 0x41, 0) {
+            Some(Effect::Ipi(m)) => {
+                assert_eq!((m.vector, m.dest, m.shorthand), (0x41, 0x1_0005, 0));
+            }
+            e => panic!("{:?}", e),
+        }
+        // SELF IPI.
+        match l.x2apic_write(0x83f, 0x55, 0) {
+            Some(Effect::Ipi(m)) => assert_eq!((m.vector, m.shorthand), (0x55, 1)),
+            e => panic!("{:?}", e),
+        }
+        assert!(l.matches(3, false));
+        assert!(!l.matches(3 << 24, false));
+        assert!(l.matches(0x0000_0008, true), "cluster 0, bit 3");
+        assert!(!l.matches(0x0001_0008, true), "cluster 1");
+        assert!(l.matches(0xffff_ffff, false));
+        // The state page keeps the xAPIC form of the ID.
+        let s = l.state(0);
+        assert_eq!(
+            u32::from_le_bytes(s[reg::ID..reg::ID + 4].try_into().unwrap()),
+            3 << 24
+        );
+        // Out of x2APIC mode (disabled): back to the 8-bit ID.
+        l.set_base(DEFAULT_BASE);
+        l.set_base(DEFAULT_BASE | BASE_ENABLE);
+        assert_eq!(l.id(), 3);
+        assert_eq!(l.read(reg::ID, 0), 3 << 24);
     }
 
     #[test]

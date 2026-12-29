@@ -567,8 +567,9 @@ impl TaskCollection {
     /// task is put on `to` runnable, so a wake that landed on the slot it
     /// left before the move is not lost: it is polled once more.
     ///
-    /// Only `try_lock` here, which is what a thief may take on a victim; the
-    /// queue `to` is the caller's own, and nobody holding it waits for ours.
+    /// Only `try_lock` here, on both queues: `to` is the caller's own, but
+    /// the caller of another CPU may hold it while it moves a task the other
+    /// way, and wait for ours.
     pub(crate) fn move_task(
         &self,
         key: Key,
@@ -586,13 +587,20 @@ impl TaskCollection {
         {
             return None;
         }
+        // `to` only `try_lock`ed too, and before anything changes: two
+        // CPUs each adopting a task from the other's queue hold each
+        // other's queue here, and with a blocking lock on their own both
+        // spun for good, interrupts off (stress-ng `cpu-sched`: two
+        // threads moving themselves between two CPUs hung the machine).
+        let mut here = to.queue(priority)?.try_lock()?;
         let moved = task.moved_out()?;
         let new_waker = {
-            let mut here = to.lock_queue(priority);
             let new_key = here.insert_task(moved);
             to.task_num.fetch_add(1, Ordering::Relaxed);
             let task = here.slab.get(new_key).expect("the task just put there");
-            task.waker().clone()
+            let waker = task.waker().clone();
+            drop(here);
+            waker
         };
         waker.forward_to(new_waker.clone());
         if queue.release(slab_key) {
@@ -4414,6 +4422,42 @@ mod move_tests {
         // step still.
         assert_eq!(on_small_stack(|w| w.wake_by_ref()), 1);
         assert!(!kept.waiting_for_cpu());
+    }
+
+    /// Two CPUs adopting a task from each other's queue at once: each holds
+    /// the other's queue when it reaches its own. The move gives up instead
+    /// of waiting, and nothing changed: the task is where it was.
+    #[test]
+    fn a_move_into_a_queue_someone_holds_gives_up_instead_of_waiting() {
+        let _s = Setup::new();
+        let queues = Arc::new([TaskCollection::new(BORN), TaskCollection::new(PINNED)]);
+        queues[0].add_task(
+            Counted {
+                polls: Arc::new(AtomicUsize::new(0)),
+                done: Arc::new(AtomicBool::new(false)),
+            },
+            None,
+        );
+        let (key, task, waker) = queues[0].try_take_task().unwrap();
+        assert_eq!(poll(&task, &waker), Poll::Pending);
+        // The other CPU, in the middle of its own move, holds our queue.
+        let held = queues[1].get_mut_inner(DEFAULT_PRIORITY);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (q, t, w) = (queues.clone(), task.clone(), waker.clone());
+        std::thread::spawn(move || {
+            let moved = q[0].move_task(key, &t, &w, &q[1]).is_some();
+            tx.send(moved).unwrap();
+        });
+        let moved = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the move waits for a queue its holder may never let go");
+        assert!(!moved);
+        drop(held);
+        assert_eq!(queues[1].task_num(), 0);
+        assert_eq!(queues[0].task_num(), 1, "the task left its queue");
+        // Let go, the same move goes through.
+        assert!(queues[0].move_task(key, &task, &waker, &queues[1]).is_some());
+        assert_eq!(queues[1].task_num(), 1);
     }
 
     /// A move that lands while an old waker's wake is landing: the wake is

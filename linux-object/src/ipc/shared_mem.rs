@@ -546,6 +546,22 @@ impl ShmGuard {
             .may_access(euid, egid, groups, want)
     }
 
+    /// [`may_access`](Self::may_access), with `CAP_IPC_OWNER` said: see
+    /// [`IpcPerm::may_access_cap`].
+    pub fn may_access_cap(
+        &self,
+        ipc_owner: bool,
+        euid: u32,
+        egid: u32,
+        groups: &[u32],
+        want: u32,
+    ) -> bool {
+        self.shmid_ds
+            .lock()
+            .perm
+            .may_access_cap(ipc_owner, euid, egid, groups, want)
+    }
+
     /// The segment's size in bytes, as `shmget` and `IPC_STAT` report it.
     pub fn segsz(&self) -> usize {
         self.shmid_ds.lock().segsz

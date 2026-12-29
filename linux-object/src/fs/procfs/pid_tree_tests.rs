@@ -153,5 +153,8 @@ fn every_name_of_proc_net_opens() {
     }
     assert!(net.find("nope").is_err());
     assert!(net.write_at(0, b"x").is_err());
-    assert_eq!(net.find("..").unwrap().metadata().unwrap().inode, PROC_ROOT_INO);
+    assert_eq!(
+        net.find("..").unwrap().metadata().unwrap().inode,
+        PROC_ROOT_INO
+    );
 }

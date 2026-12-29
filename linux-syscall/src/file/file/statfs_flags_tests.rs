@@ -53,6 +53,12 @@ fn a_process(pid: KoID, top: &str) -> Arc<Process> {
     Process::create_with_fixed_id_ext(&ROOT_JOB, pid, top, lp).unwrap()
 }
 
+/// The type every mount here is made with: one this kernel records and
+/// makes nothing for, so the files the process put under each mount point
+/// are still there to ask about. A tmpfs is a fresh filesystem now, as in
+/// Linux, and would hide them.
+const LINE_FSTYPE: &str = "debugfs";
+
 /// A NUL-terminated copy of `s`.
 fn c(s: &str) -> String {
     format!("{}\0", s)
@@ -64,7 +70,7 @@ fn ptr(s: &Option<String>) -> UserInPtr<u8> {
 
 /// A tmpfs on `target` with `flags`.
 async fn tmpfs(sys: &Syscall<'_>, target: &str, flags: usize) {
-    let (source, target, fstype) = (Some(c("sf")), Some(c(target)), Some(c("tmpfs")));
+    let (source, target, fstype) = (Some(c("sf")), Some(c(target)), Some(c(LINE_FSTYPE)));
     let got = sys
         .sys_mount(ptr(&source), ptr(&target), ptr(&fstype), flags, ptr(&None))
         .await;
@@ -278,4 +284,76 @@ fn nosuid_nodev_and_noexec_are_each_their_own_bit() {
             Ok(ST_VALID | ST_RELATIME | ST_NOEXEC)
         ]
     );
+}
+
+/// A tmpfs mounted where the kernel keeps none is a filesystem of its own,
+/// as in Linux: what the directory held is hidden under it, and what is
+/// made in it goes with the `umount`. It was a line in the table over the
+/// same directory, so xfstests found its test mount "not a tmpfs" (the
+/// root's device and statfs) and its files outlived every unmount.
+#[test]
+fn a_tmpfs_is_a_new_filesystem_and_its_files_go_with_it() {
+    const O_CREAT: usize = 0o100;
+    let proc = a_process(45_637, "sf_t");
+    let got = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let open = |path: &str, flags: usize| {
+                let path = Some(c(path));
+                sys.sys_openat(FileDesc::CWD, ptr(&path), flags, 0o644)
+                    .map(|fd| sys.sys_close(FileDesc::from(fd)))
+                    .is_ok()
+            };
+            let (source, target, fstype) = (Some(c("t")), Some(c("/sf_t/n")), Some(c("tmpfs")));
+            let mounted = sys
+                .sys_mount(ptr(&source), ptr(&target), ptr(&fstype), 0, ptr(&None))
+                .await;
+            let hidden = !open("/sf_t/n/f", 0);
+            let made = open("/sf_t/n/new", O_CREAT);
+            umount(sys, "/sf_t/n");
+            (mounted, hidden, made, open("/sf_t/n/f", 0), open("/sf_t/n/new", 0))
+        })
+    });
+    assert_eq!(got.0, Ok(0));
+    assert!(got.1, "the file under the mount point shows through the tmpfs");
+    assert!(got.2, "a file cannot be made in the tmpfs");
+    assert!(got.3, "the file under the mount point is gone after the umount");
+    assert!(!got.4, "the tmpfs's file outlived the umount");
+}
+
+/// `open(path, flags)`, closed again: only the answer matters.
+fn open_answer(sys: &Syscall<'_>, path: &str, flags: usize) -> LxResult<()> {
+    let path = Some(c(path));
+    let fd = FileDesc::from(sys.sys_openat(FileDesc::CWD, ptr(&path), flags, 0)?);
+    sys.sys_close(fd)?;
+    Ok(())
+}
+
+#[test]
+fn a_file_on_a_read_only_mount_does_not_open_for_writing() {
+    // `sb_permission`: EROFS at the open, so `touch` says "cannot touch"
+    // (xfstests generic/294). The open used to succeed and only the write
+    // or the time it set was refused.
+    const O_WRONLY: usize = 1;
+    const O_RDWR: usize = 2;
+    const O_TRUNC: usize = 0o1000;
+    let proc = a_process(49_919, "sf_rofile");
+    let got = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            tmpfs(sys, "/sf_rofile/r", MS_RDONLY).await;
+            let got = (
+                open_answer(sys, "/sf_rofile/r/f", O_WRONLY),
+                open_answer(sys, "/sf_rofile/r/f", O_RDWR),
+                open_answer(sys, "/sf_rofile/r/f", O_TRUNC),
+                open_answer(sys, "/sf_rofile/r/f", 0),
+                open_answer(sys, "/sf_rofile/n/f", O_WRONLY),
+            );
+            umount(sys, "/sf_rofile/r");
+            got
+        })
+    });
+    assert_eq!(got.0, Err(LxError::EROFS), "O_WRONLY");
+    assert_eq!(got.1, Err(LxError::EROFS), "O_RDWR");
+    assert_eq!(got.2, Err(LxError::EROFS), "O_TRUNC");
+    assert_eq!(got.3, Ok(()), "for reading it opens");
+    assert_eq!(got.4, Ok(()), "off the mount it opens for writing");
 }

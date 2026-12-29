@@ -36,6 +36,8 @@ pub type Owner = usize;
 struct Held {
     owner: Owner,
     exclusive: bool,
+    /// The process that took it (`fl_pid`), for `/proc/locks`; 0 unknown.
+    pid: u64,
 }
 
 struct Table {
@@ -91,6 +93,12 @@ fn conflicts(held: &Held, owner: Owner, exclusive: bool) -> bool {
 /// * a conflicting lock of another description makes the attempt fail with
 ///   the table's generation, for [`wait_for_change`] to park on.
 pub fn try_lock(key: FileKey, owner: Owner, exclusive: bool) -> Result<(), u64> {
+    try_lock_by(key, owner, exclusive, 0)
+}
+
+/// [`try_lock`] by process `pid`, which `/proc/locks` names as the lock's
+/// taker for as long as it is held, even past that process's exit.
+pub fn try_lock_by(key: FileKey, owner: Owner, exclusive: bool, pid: u64) -> Result<(), u64> {
     let mut table = FLOCKS.lock();
     let mut released = false;
     {
@@ -115,7 +123,11 @@ pub fn try_lock(key: FileKey, owner: Owner, exclusive: bool) -> Result<(), u64> 
         }
         return Err(generation);
     }
-    locks.push(Held { owner, exclusive });
+    locks.push(Held {
+        owner,
+        exclusive,
+        pid,
+    });
     HELD_COUNT.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
@@ -168,6 +180,18 @@ pub fn holders(key: FileKey) -> Vec<(Owner, bool)> {
         .get(&key)
         .map(|locks| locks.iter().map(|h| (h.owner, h.exclusive)).collect())
         .unwrap_or_default()
+}
+
+/// Every lock held: `(file, exclusive, taker's pid)`, for `/proc/locks`.
+pub fn listing() -> Vec<(FileKey, bool, u64)> {
+    let table = FLOCKS.lock();
+    let mut all: Vec<_> = table
+        .locks
+        .iter()
+        .flat_map(|(&key, locks)| locks.iter().map(move |h| (key, h.exclusive, h.pid)))
+        .collect();
+    all.sort_unstable();
+    all
 }
 
 /// Resolve once a lock has been released or converted since the attempt that

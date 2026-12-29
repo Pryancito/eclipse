@@ -648,6 +648,8 @@ impl Syscall<'_> {
             Sys::FALLOCATE => self.sys_fallocate(a0.into(), a1, a2, a3),
             Sys::SYNC_FILE_RANGE => self.sys_sync_file_range(a0.into(), a1, a2, a3),
             Sys::GETDENTS64 => self.sys_getdents64(a0.into(), a1.into(), a2),
+            #[cfg(target_arch = "x86_64")]
+            Sys::GETDENTS => self.sys_getdents(a0.into(), a1.into(), a2),
             Sys::GETCWD => self.sys_getcwd(a0.into(), a1),
             Sys::CHDIR => self.sys_chdir(a0.into()),
             Sys::FCHDIR => self.sys_fchdir(a0.into()),
@@ -741,6 +743,8 @@ impl Syscall<'_> {
             Sys::STATFS => self.sys_statfs(a0.into(), a1.into()),
             Sys::FSTATFS => self.sys_fstatfs(a0.into(), a1.into()),
             Sys::SYNC => self.sys_sync(),
+            Sys::SWAPON => self.sys_swapon(a0.into(), a1),
+            Sys::SWAPOFF => self.sys_swapoff(a0.into()),
             Sys::SYNCFS => self.sys_syncfs(a0.into()),
             Sys::MOUNT => {
                 self.sys_mount(a0.into(), a1.into(), a2.into(), a3, a4.into())
@@ -1126,8 +1130,6 @@ impl Syscall<'_> {
             //            Sys::INIT_MODULE => self.sys_init_module(a0.into(), a1 as usize, a2.into()),
             Sys::FINIT_MODULE => self.unimplemented("finit_module", Err(LxError::ENOSYS)),
             //            Sys::DELETE_MODULE => self.sys_delete_module(a0.into(), a1 as u32),
-            #[cfg(not(target_arch = "aarch64"))]
-            Sys::BLOCK_IN_KERNEL => self.sys_block_in_kernel(),
             // Custom `eclipse_dns_query` is only in the x86_64 syscall table.
             #[cfg(target_arch = "x86_64")]
             Sys::ECLIPSE_DNS_QUERY => {

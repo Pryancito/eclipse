@@ -159,6 +159,31 @@ pub trait INode: Any + Sync + Send {
         Err(FsError::NotSupported)
     }
 
+    /// `lseek(SEEK_DATA)` (`data`) or `lseek(SEEK_HOLE)` from `offset`, for a
+    /// filesystem that knows where its holes are: `Some(Some(pos))` is the
+    /// answer, `Some(None)` is "nothing of the kind from there" (`ENXIO`),
+    /// and `None` (the default) leaves the caller to treat the whole file as
+    /// data, as Linux's `generic_file_llseek_size` does.
+    fn seek_data_hole(&self, _data: bool, _offset: usize) -> Option<Option<usize>> {
+        None
+    }
+
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE)` of `len` bytes at `offset`, for a
+    /// filesystem that can give the blocks back: the range then reads as
+    /// zeros and is a hole to `SEEK_HOLE`. `None` (the default) leaves the
+    /// caller to write zeros over it.
+    fn punch_hole(&self, _offset: usize, _len: usize) -> Option<Result<()>> {
+        None
+    }
+
+    /// The device number of a node that only names a device (`mknod` on a
+    /// filesystem that keeps the number and nothing else, as a tmpfs does):
+    /// an open of it is an open of that device. `None` for every inode that
+    /// is its own file or its own device.
+    fn device_number(&self) -> Option<usize> {
+        None
+    }
+
     /// Get the file system of the INode.
     ///
     /// Inodes that belong to no file system (ttys, pipes, sockets, device

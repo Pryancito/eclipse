@@ -47,6 +47,7 @@ mod hunter_proc_tests;
 mod id_map;
 /// `/proc/interrupts`: each interrupt's count on each CPU.
 mod interrupts;
+mod io;
 /// `/proc/<pid>/kmem` and `kmem_limit`: its kernel memory quota.
 mod kmem;
 /// The addresses of `/proc/<pid>/stat` and the `[heap]` and `[stack]` of
@@ -54,16 +55,17 @@ mod kmem;
 mod layout;
 /// `/proc/<pid>/limits`, in its own file for the same reason.
 mod limits;
-mod io;
-mod tid_top;
 #[cfg(test)]
 mod mounts_tests;
 #[cfg(test)]
 mod net_arp_tests;
 mod ns;
 mod pid_ns_root;
+mod tid_top;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
+mod locks;
+mod mqueue_sysctl;
 mod oom;
 pub(crate) mod owner;
 #[cfg(test)]
@@ -94,7 +96,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 66] = [
+const PROC_ROOT_STATIC: [&str; 67] = [
     "net",
     "devices",
     "hung",
@@ -116,6 +118,7 @@ const PROC_ROOT_STATIC: [&str; 66] = [
     "thread-self",
     "stat",
     "loadavg",
+    "locks",
     "diskstats",
     "interrupts",
     "sys",
@@ -662,6 +665,13 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     rest[6 - 5] = session;
     rest[7 - 5] = tty_nr;
     rest[8 - 5] = tpgid;
+    // Field 9, `task->flags`: a zombie has run `do_exit`, which set
+    // `PF_EXITING` (gVisor `ZombieIsExiting`).
+    rest[9 - 5] = if matches!(state, 'Z' | 'X') {
+        PF_EXITING
+    } else {
+        0
+    };
     rest[10 - 5] = minflt;
     rest[11 - 5] = cminflt;
     rest[14 - 5] = utime;
@@ -701,6 +711,9 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     out.push('\n');
     out
 }
+
+/// `PF_EXITING`, in field 9 of a stat line.
+const PF_EXITING: i64 = 0x4;
 
 /// The page size `/proc` reports memory in.
 ///
@@ -947,6 +960,10 @@ impl INode for ProcRootINode {
             "devices" => Ok(PROC_DEVICES.clone()),
             "stat" => Ok(PROC_STAT.clone()),
             "loadavg" => Ok(PROC_LOADAVG.clone()),
+            "locks" => Ok(Arc::new(ProcSeqINode {
+                inode: 186,
+                generate: locks::content,
+            })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
             "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),
@@ -1471,8 +1488,8 @@ struct ProcTidDirINode {
 impl ProcTidDirINode {
     fn entries() -> [&'static str; 13] {
         [
-            ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io", "maps",
-            "ns",
+            ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
+            "maps", "ns",
         ]
     }
 
@@ -2171,7 +2188,7 @@ impl INode for ProcSysFsDirINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(65, 1))
+        Ok(dir_metadata(65, 2))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -2188,6 +2205,7 @@ impl INode for ProcSysFsDirINode {
             "pipe-max-size" => Ok(PROC_SYS_PIPE_MAX_SIZE.clone()),
             "inotify" => Ok(PROC_SYS_FS_INOTIFY_DIR.clone()),
             "file-nr" => Ok(PROC_SYS_FILE_NR.clone()),
+            "mqueue" => Ok(Arc::new(mqueue_sysctl::ProcSysFsMqueueDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2200,6 +2218,7 @@ impl INode for ProcSysFsDirINode {
             4 => Ok("pipe-max-size".into()),
             5 => Ok("inotify".into()),
             6 => Ok("file-nr".into()),
+            7 => Ok("mqueue".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -3531,7 +3550,12 @@ fn proc_loadavg_content() -> String {
     // and not an order in time, so a shell's own pid was printed as the
     // newest long after it had forked. KoIDs are handed out in increasing
     // order, so the largest live one is the newest.
-    let last_pid = procs.iter().map(|p| p.id()).max().unwrap_or(1);
+    // In a PID namespace it is the reader's namespace's own last number
+    // (kselftest proc-loadavg-001), reaped or not.
+    let last_pid = current_process()
+        .and_then(|p| p.try_linux().and_then(|lp| lp.pid_ns().last_number()))
+        .map(u64::from)
+        .unwrap_or_else(|| procs.iter().map(|p| p.id()).max().unwrap_or(1));
     loadavg_text(crate::loadavg::loadavg_f64(), running, total, last_pid)
 }
 

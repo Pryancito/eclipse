@@ -730,22 +730,6 @@ impl Syscall<'_> {
         time_into(TimeSpec::now().sec, time)
     }
 
-    /// JUST FOR TEST, DO NOT USE IT
-    pub fn sys_block_in_kernel(&self) -> SysResult {
-        // DEAD LOOP
-        error!("loop in kernel");
-        let mut old = TimeSpec::now().sec;
-        loop {
-            let sec = TimeSpec::now().sec;
-            if sec == old {
-                core::hint::spin_loop();
-                continue;
-            }
-            old = sec;
-            warn!("1 seconds past");
-        }
-    }
-
     /// get resource usage
     /// (see [linux man getrusage(2)](https://www.man7.org/linux/man-pages/man2/getrusage.2.html)).
     ///

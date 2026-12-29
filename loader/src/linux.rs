@@ -2094,7 +2094,10 @@ fn handle_signal(
     // It was stored by the syscall and read by nobody, so every handler ran on
     // the interrupted stack -- including the SIGSEGV handler Rust's runtime and
     // glibc install precisely to survive one.
-    let alt = thread.inner().lock_linux().signal_alternate_stack;
+    // The stack as it was before this delivery, which `take_for_frame`
+    // has just disarmed if it is `SS_AUTODISARM`: read back from the thread
+    // now, such a stack was never used at all (kselftest signal/sas).
+    let alt = signal_context.stack;
     let want_alt_stack = action.flags.contains(SignalActionFlags::ONSTACK);
     let frame_top = sigframe_top(user_sp, &alt, want_alt_stack);
     // And whether it can go there at all. `sp` is whatever the interrupted

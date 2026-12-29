@@ -173,6 +173,43 @@ static OFD_EVER_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 static POSIX_EVER_TAKEN: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// One held record lock as `/proc/locks` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Listed {
+    /// The file.
+    pub key: FileKey,
+    /// The first byte.
+    pub start: u64,
+    /// One past the last byte; `u64::MAX` to EOF.
+    pub end: u64,
+    /// A write lock.
+    pub exclusive: bool,
+    /// The process, or the description's address when `ofd`.
+    pub owner: KoID,
+    /// An open-file-description lock.
+    pub ofd: bool,
+}
+
+/// Every record lock held, POSIX and OFD.
+pub fn listing() -> Vec<Listed> {
+    let locks = LOCKS.lock();
+    let mut all: Vec<Listed> = locks
+        .iter()
+        .flat_map(|(&key, held)| {
+            held.iter().map(move |h| Listed {
+                key,
+                start: h.start,
+                end: h.end,
+                exclusive: h.exclusive,
+                owner: h.owner,
+                ofd: h.ofd,
+            })
+        })
+        .collect();
+    all.sort_unstable();
+    all
+}
+
 /// `close(2)`'s share of `locks_remove_posix`: drop the locks `owner`
 /// holds on `file`. One load, and no `metadata()` and no table lock, while
 /// no process ever took a POSIX lock.
@@ -293,6 +330,30 @@ pub fn getlk(key: FileKey, req: &LockRequest) -> Option<ConflictInfo> {
     locks
         .iter()
         .filter(|held| held.owner == owner && held.ofd == ofd && conflicts(held, req))
+        .min_by_key(|held| held.start)
+        .map(|held| ConflictInfo {
+            type_: if held.exclusive { F_WRLCK } else { F_RDLCK },
+            start: held.start,
+            len: if held.end == u64::MAX {
+                0
+            } else {
+                held.end - held.start
+            },
+            pid: if held.ofd { OFD_PID } else { held.owner },
+        })
+}
+
+/// `F_OFD_GETLK` of `F_UNLCK`: a lock of `req`'s own owner that overlaps
+/// its range, whatever its type (`posix_test_locks_conflict`, Linux 6.6).
+/// It is how a program asks what its own description holds.
+pub fn getlk_own(key: FileKey, req: &LockRequest) -> Option<ConflictInfo> {
+    let mut table = LOCKS.lock();
+    let locks = table.get_mut(&key)?;
+    prune_dead(locks);
+    locks
+        .iter()
+        .filter(|held| held.owner == req.owner && held.ofd == req.ofd)
+        .filter(|held| held.start < req.end && req.start < held.end)
         .min_by_key(|held| held.start)
         .map(|held| ConflictInfo {
             type_: if held.exclusive { F_WRLCK } else { F_RDLCK },

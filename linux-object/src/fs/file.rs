@@ -1560,6 +1560,10 @@ impl File {
         if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
+        if super::seeks_to_zero(&*self.inner.read().inode) {
+            self.inner.write().offset = 0;
+            return Ok(0);
+        }
         // A file written out when it is read has no end to seek from
         // (`seq_lseek`). Asked with no lock held: writing out
         // `/proc/self/fdinfo/N` of this very descriptor reads its flags.
@@ -2208,6 +2212,11 @@ impl FileLike for File {
                 report_enospc(&self.path, offset, buf.len(), size);
             }
             return r;
+        } else if inner.flags.is_append() {
+            // `pwrite(2)` BUGS: on an `O_APPEND` file the data goes at the
+            // end whatever `offset` says, and the file offset stays put.
+            let inode = inner.inode.clone();
+            append::locked(&*inode, |end| inner.write_at(end.ok_or(LxError::EIO)?, buf))
         } else {
             inner.write_at(offset, buf)
         };

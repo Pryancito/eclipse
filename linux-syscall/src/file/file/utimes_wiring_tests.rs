@@ -551,3 +551,35 @@ fn the_flag_word_of_the_path_form_is_checked_and_not_ignored() {
         "the accepted call did not reach the file"
     );
 }
+
+#[test]
+fn setting_the_times_by_hand_moves_the_change_time_to_now() {
+    // A time a caller sets is still a change to the inode, and ctime is
+    // the one time nobody can set: Linux stamps it in `notify_change`.
+    // Eclipse wrote the two asked-for times and left ctime where it was.
+    let proc = a_process(49_918, "utimes-ctime", "utimes_ctime");
+    let dir_path = String::from("/utimes_ctime");
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            a_file_named(&lp, &dir_path, "f", 0, 0o644);
+            let inode = lp.lookup_inode(&alloc::format!("{}/f", dir_path)).unwrap();
+            let mut metadata = inode.metadata().unwrap();
+            metadata.ctime = rcore_fs::vfs::Timespec { sec: 0, nsec: 0 };
+            inode.set_metadata(&metadata).unwrap();
+            let path = c(&alloc::format!("{}/f", dir_path));
+
+            let times = [tv(AN_OLD_SECOND, 0), tv(A_DIFFERENT_OLD_SECOND, 0)];
+            assert_eq!(utimes(sys, &path, &times), Ok(0));
+
+            let ctime = inode.metadata().unwrap().ctime.sec;
+            let now = TimeSpec::now().sec as i64;
+            assert!(
+                (now - 2..=now).contains(&ctime),
+                "ctime is {}, now is {}",
+                ctime,
+                now
+            );
+        })
+    });
+}

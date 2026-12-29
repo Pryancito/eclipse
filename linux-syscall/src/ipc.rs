@@ -2,6 +2,7 @@ use super::*;
 use crate::narrow::ipcbuf;
 use alloc::vec::Vec;
 use bitflags::*;
+use linux_object::process::CAP_IPC_OWNER;
 use linux_object::time::TimeSpec;
 use numeric_enum_macro::numeric_enum;
 use zircon_object::vm::*;
@@ -334,7 +335,8 @@ impl Syscall<'_> {
         // before, so naming the id was the whole check.
         let alter = ops.iter().any(|op| op.op != 0);
         let proc = self.linux_process();
-        if !sem_array.may_access(
+        if !sem_array.may_access_cap(
+            proc.capable(CAP_IPC_OWNER),
             proc.euid(),
             proc.egid(),
             &proc.groups(),
@@ -367,6 +369,13 @@ impl Syscall<'_> {
                             }
                         }
                         for &SemBuf { num, op, flags } in ops {
+                            // `perform_atomic_semop` records the caller on
+                            // every semaphore an operation names, a
+                            // wait-for-zero too, whose value does not move
+                            // (gVisor `SemCtlGetPid`).
+                            if let Some(sem) = sem_array.get_sem(num as usize) {
+                                sem.set_pid(pid);
+                            }
                             if sem_flags(flags).unwrap().contains(SemFlags::SEM_UNDO) {
                                 self.linux_process().semaphores_add_undo(id, num, op);
                             }
@@ -475,7 +484,7 @@ impl Syscall<'_> {
         }
         if let Some(want) = semctl_access(&cmd) {
             let proc = self.linux_process();
-            if !sem_array.may_access(proc.euid(), proc.egid(), &proc.groups(), want) {
+            if !sem_array.may_access_cap(proc.capable(CAP_IPC_OWNER), proc.euid(), proc.egid(), &proc.groups(), want) {
                 return Err(LxError::EACCES);
             }
         }
@@ -644,7 +653,7 @@ impl Syscall<'_> {
         let data = UserInPtr::<u8>::from(msgp + mtype_len(abi32)).read_array(msgsz)?;
         let queue = msg_queue(id).ok_or(LxError::EINVAL)?;
         let proc = self.linux_process();
-        if !queue.may_access(proc.euid(), proc.egid(), &proc.groups(), IPC_W) {
+        if !queue.may_access_cap(proc.capable(CAP_IPC_OWNER), proc.euid(), proc.egid(), &proc.groups(), IPC_W) {
             return Err(LxError::EACCES);
         }
         let sender = self.zircon_process().id() as u32;
@@ -719,7 +728,7 @@ impl Syscall<'_> {
         msgrcv_copy_flags(msgflg)?;
         let queue = msg_queue(id).ok_or(LxError::EINVAL)?;
         let proc = self.linux_process();
-        if !queue.may_access(proc.euid(), proc.egid(), &proc.groups(), IPC_R) {
+        if !queue.may_access_cap(proc.capable(CAP_IPC_OWNER), proc.euid(), proc.egid(), &proc.groups(), IPC_R) {
             return Err(LxError::EACCES);
         }
         let receiver = self.zircon_process().id() as u32;
@@ -777,7 +786,7 @@ impl Syscall<'_> {
                 };
                 let proc = self.linux_process();
                 if cmd != MSG_STAT_ANY
-                    && !queue.may_access(proc.euid(), proc.egid(), &proc.groups(), IPC_R)
+                    && !queue.may_access_cap(proc.capable(CAP_IPC_OWNER), proc.euid(), proc.egid(), &proc.groups(), IPC_R)
                 {
                     return Err(LxError::EACCES);
                 }
@@ -855,7 +864,8 @@ impl Syscall<'_> {
         let guard = linux_object::ipc::shm_lookup(id).ok_or(LxError::EINVAL)?;
         {
             let proc = self.linux_process();
-            if !guard.lock().may_access(
+            if !guard.lock().may_access_cap(
+                proc.capable(CAP_IPC_OWNER),
                 proc.euid(),
                 proc.egid(),
                 &proc.groups(),
@@ -1120,7 +1130,7 @@ impl Syscall<'_> {
                     let proc = self.linux_process();
                     // `SHM_STAT_ANY` skips the read-permission check.
                     if cmd != ShmctlCmds::SHM_STAT_ANY
-                        && !shm_guard.may_access(proc.euid(), proc.egid(), &proc.groups(), IPC_R)
+                        && !shm_guard.may_access_cap(proc.capable(CAP_IPC_OWNER), proc.euid(), proc.egid(), &proc.groups(), IPC_R)
                     {
                         return Err(LxError::EACCES);
                     }

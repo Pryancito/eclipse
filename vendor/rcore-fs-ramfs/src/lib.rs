@@ -173,10 +173,56 @@ fn release_block() {
     RAMFS_LIVE_BYTES.fetch_sub(BLOCK, Ordering::Release);
 }
 
+/// The ceiling of ONE mount, `mount -t tmpfs -o size=...`, on top of the
+/// pool every ramfs shares: Linux's `sbinfo->max_blocks`. A block is
+/// charged here before the pool and given back to both.
+pub struct Limit {
+    cap: usize,
+    used: AtomicUsize,
+}
+
+impl Limit {
+    fn charge(&self) -> Result<()> {
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let new = cur.checked_add(BLOCK).ok_or(FsError::NoDeviceSpace)?;
+            if new > self.cap {
+                return Err(FsError::NoDeviceSpace);
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self) {
+        self.used.fetch_sub(BLOCK, Ordering::Release);
+    }
+}
+
+/// A block charged to `limit` (if any) and then to the pool, or to neither.
+fn charge_block_to(limit: &Option<Arc<Limit>>) -> Result<()> {
+    if let Some(l) = limit {
+        l.charge()?;
+    }
+    charge_block().map_err(|e| {
+        if let Some(l) = limit {
+            l.release();
+        }
+        e
+    })
+}
+
 /// One file-data page: frame-backed when [`set_page_backend`] is installed,
 /// otherwise a heap `Box` (tests / hosted).
 struct RamBlock {
     kind: RamBlockKind,
+    /// The mount's ceiling it was charged to.
+    limit: Option<Arc<Limit>>,
 }
 
 enum RamBlockKind {
@@ -189,8 +235,14 @@ unsafe impl Send for RamBlock {}
 unsafe impl Sync for RamBlock {}
 
 impl RamBlock {
-    fn alloc_zeroed() -> Result<Self> {
-        charge_block()?;
+    fn alloc_zeroed(limit: &Option<Arc<Limit>>) -> Result<Self> {
+        charge_block_to(limit)?;
+        let release_block = || {
+            release_block();
+            if let Some(l) = limit {
+                l.release();
+            }
+        };
         let backend = PAGE_BACKEND.lock();
         if let Some(ref b) = *backend {
             match (b.alloc)() {
@@ -201,6 +253,7 @@ impl RamBlock {
                     }
                     Ok(RamBlock {
                         kind: RamBlockKind::Page(ptr),
+                        limit: limit.clone(),
                     })
                 }
                 None => {
@@ -217,13 +270,14 @@ impl RamBlock {
             v.resize(BLOCK, 0);
             Ok(RamBlock {
                 kind: RamBlockKind::Heap(v.into_boxed_slice()),
+                limit: limit.clone(),
             })
         }
     }
 
-    fn alloc_from(src: &[u8]) -> Result<Self> {
+    fn alloc_from(src: &[u8], limit: &Option<Arc<Limit>>) -> Result<Self> {
         debug_assert_eq!(src.len(), BLOCK);
-        let mut b = Self::alloc_zeroed()?;
+        let mut b = Self::alloc_zeroed(limit)?;
         b.as_mut_slice().copy_from_slice(src);
         Ok(b)
     }
@@ -255,11 +309,14 @@ impl Drop for RamBlock {
                 release_block();
             }
         }
+        if let Some(l) = &self.limit {
+            l.release();
+        }
     }
 }
 
 /// Paged byte buffer: `len` logical bytes stored SPARSELY across `BLOCK`-sized
-/// blocks — `None` slots are holes that read back as zeros and cost no memory.
+/// blocks — a block not in the map is a hole that reads back as zeros and costs no memory.
 ///
 /// Sparseness is load-bearing, matching Linux tmpfs/memfd semantics: clients
 /// size shm files far beyond what they touch. foot ftruncates its
@@ -267,100 +324,116 @@ impl Drop for RamBlock {
 /// actually renders; the previous eager zero-filled `resize` allocated all
 /// 131k blocks from the kernel heap in that one call and OOM-panicked the
 /// whole desktop. Blocks now materialize only when first written.
-/// Slots a file may always have, whatever the pool's cap reads (tests set
-/// small caps): 1 GiB of length.
-const MIN_SLOTS: usize = (1 << 30) / BLOCK;
-
+/// The blocks of one file, by block number: only the ones that hold data.
+///
+/// It was a vector with a slot for every block of the file's LENGTH, holes
+/// included: 24 bytes of kernel heap per 4 KiB however little the file held,
+/// so the slots needed a budget of their own, and a write of one byte 10 GB
+/// into a file (xfstests generic/130) was ENOSPC on a tmpfs with room for
+/// it. A hole is now nothing at all, wherever it is.
 #[derive(Default)]
 struct PagedBytes {
-    blocks: Vec<Option<RamBlock>>,
+    blocks: BTreeMap<usize, RamBlock>,
     len: usize,
-    /// Slots of `blocks` charged to [`RAMFS_SLOTS`]: its capacity.
-    slots_charged: usize,
-}
-
-/// Slots of every file's block vector, across every ramfs. A slot is kernel
-/// heap (24 bytes per 4 KiB of length) even where it is a hole, and the
-/// bound on them was per file: a byte written 12 GiB into each of a hundred
-/// files in `/tmp` held 72 MiB of heap apiece. They are one budget now,
-/// [`slot_budget`].
-static RAMFS_SLOTS: AtomicUsize = AtomicUsize::new(0);
-
-/// How many slots all files together may hold: twice what it takes to map
-/// the whole pool, and never fewer than [`MIN_SLOTS`].
-fn slot_budget() -> usize {
-    (bytes_cap() / BLOCK).saturating_mul(2).max(MIN_SLOTS)
-}
-
-/// Take `n` slots of the shared budget, or refuse them all.
-fn charge_slots(n: usize) -> Result<()> {
-    let budget = slot_budget();
-    let mut cur = RAMFS_SLOTS.load(Ordering::Relaxed);
-    loop {
-        let new = cur.checked_add(n).ok_or(FsError::NoDeviceSpace)?;
-        if new > budget {
-            return Err(FsError::NoDeviceSpace);
-        }
-        match RAMFS_SLOTS.compare_exchange_weak(cur, new, Ordering::AcqRel, Ordering::Relaxed) {
-            Ok(_) => return Ok(()),
-            Err(actual) => cur = actual,
-        }
-    }
-}
-
-/// Slots held by every file right now (tests).
-pub fn ramfs_slots() -> usize {
-    RAMFS_SLOTS.load(Ordering::Relaxed)
-}
-
-impl Drop for PagedBytes {
-    fn drop(&mut self) {
-        RAMFS_SLOTS.fetch_sub(self.slots_charged, Ordering::Release);
-    }
+    /// The ceiling of the mount the file is on, if it has one.
+    limit: Option<Arc<Limit>>,
 }
 
 impl PagedBytes {
+    /// How many blocks hold data: the length less its holes.
+    fn resident_blocks(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Where `lseek(SEEK_DATA)` (`data`) or `lseek(SEEK_HOLE)` from `offset`
+    /// lands, a block at a time as `mapping_seek_hole_data` goes a page at a
+    /// time: `None` past the end, or when no data follows. The end of the
+    /// file is a hole.
+    fn seek_data_hole(&self, data: bool, offset: usize) -> Option<usize> {
+        if offset >= self.len {
+            return None;
+        }
+        let first = offset / BLOCK;
+        let at = if data {
+            let k = *self.blocks.range(first..).next()?.0;
+            k * BLOCK
+        } else {
+            let mut k = first;
+            for (&key, _) in self.blocks.range(first..) {
+                if key != k {
+                    break;
+                }
+                k += 1;
+            }
+            k * BLOCK
+        };
+        let at = at.max(offset);
+        match (data, at < self.len) {
+            (true, true) => Some(at),
+            (true, false) => None,
+            (false, _) => Some(at.min(self.len)),
+        }
+    }
+
+    /// Make `[offset, offset + len)` read as zeros, giving back every block
+    /// wholly inside it (`shmem_fallocate` with `FALLOC_FL_PUNCH_HOLE`):
+    /// the partial blocks at either edge are zeroed where they stand. Never
+    /// past the end, and the length does not change.
+    fn punch(&mut self, offset: usize, len: usize) {
+        let end = offset.saturating_add(len).min(self.len);
+        if offset >= end {
+            return;
+        }
+        let first_full = offset.div_ceil(BLOCK);
+        let last_full = end / BLOCK; // one past
+        let mut zero = |bi: usize, from: usize, to: usize| {
+            if let Some(b) = self.blocks.get_mut(&bi) {
+                b.as_mut_slice()[from..to].fill(0);
+            }
+        };
+        if first_full > last_full {
+            // Inside one block.
+            zero(offset / BLOCK, offset % BLOCK, end - (offset / BLOCK) * BLOCK);
+            return;
+        }
+        if offset % BLOCK != 0 {
+            zero(offset / BLOCK, offset % BLOCK, BLOCK);
+        }
+        if end % BLOCK != 0 && end / BLOCK >= first_full {
+            zero(end / BLOCK, 0, end % BLOCK);
+        }
+        let gone: Vec<usize> = self.blocks.range(first_full..last_full).map(|(&k, _)| k).collect();
+        for k in gone {
+            self.blocks.remove(&k);
+        }
+    }
+
+    /// An empty file charged to `limit`.
+    fn limited(limit: Option<Arc<Limit>>) -> Self {
+        Self {
+            blocks: BTreeMap::new(),
+            len: 0,
+            limit,
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         self.len
-    }
-
-    /// Make the charge what the vector holds: its capacity, which the
-    /// allocator may round up past what was asked for.
-    fn sync_slots(&mut self) {
-        let cap = self.blocks.capacity();
-        if cap > self.slots_charged {
-            RAMFS_SLOTS.fetch_add(cap - self.slots_charged, Ordering::AcqRel);
-        } else {
-            RAMFS_SLOTS.fetch_sub(self.slots_charged - cap, Ordering::AcqRel);
-        }
-        self.slots_charged = cap;
     }
 
     /// Resize to `new_len`. Growing exposes a hole (zeros, no allocation);
     /// shrinking drops unreachable [`RamBlock`]s (which release the charge)
     /// and zeroes the stale tail of the last partial block so a later grow
     /// does not resurrect old bytes.
-    ///
-    /// Growing adds no slots either: past the last slot reads as a hole, and
-    /// [`write_at`](Self::write_at) adds slots up to what it writes. The
-    /// slots used to be made here, 24 bytes of kernel heap per 4 KiB of
-    /// LENGTH, uncharged and infallible: `ftruncate(memfd, 1 << 40)` asked
-    /// the heap for 6 GiB in one block and ended the machine in
-    /// `alloc_error`, and a 64 GiB sparse file held 384 MiB of it for good.
     fn resize(&mut self, new_len: usize) {
         let nblocks = new_len.div_ceil(BLOCK);
-        if nblocks < self.blocks.len() {
-            self.blocks.truncate(nblocks);
-            // The slots go back too, or a file grown sparse and cut back
-            // would keep its slot vector for as long as it lives.
-            self.blocks.shrink_to(nblocks);
-            self.sync_slots();
-        }
+        // Everything from block `nblocks` on is past the end now.
+        drop(self.blocks.split_off(&nblocks));
         if new_len < self.len {
             let off = new_len % BLOCK;
             if off != 0 {
-                if let Some(Some(b)) = self.blocks.get_mut(new_len / BLOCK) {
+                if let Some(b) = self.blocks.get_mut(&(new_len / BLOCK)) {
                     for x in &mut b.as_mut_slice()[off..] {
                         *x = 0;
                     }
@@ -381,7 +454,7 @@ impl PagedBytes {
             let bi = pos / BLOCK;
             let bo = pos % BLOCK;
             let chunk = (BLOCK - bo).min(n - done);
-            match self.blocks.get(bi).and_then(|b| b.as_ref()) {
+            match self.blocks.get(&bi) {
                 Some(b) => buf[done..done + chunk].copy_from_slice(&b.as_slice()[bo..bo + chunk]),
                 // Hole: reads as zeros.
                 None => buf[done..done + chunk].fill(0),
@@ -398,42 +471,17 @@ impl PagedBytes {
         let end = offset
             .checked_add(buf.len())
             .ok_or(FsError::NoDeviceSpace)?;
-        let nblocks = end.div_ceil(BLOCK);
-        if nblocks > self.blocks.len() {
-            // Any implicit gap between old EOF and `offset` stays a hole --
-            // but its slots are kernel heap, so they are asked for, not
-            // taken: a write far past the end of a sparse file is refused
-            // (ENOSPC) instead of ending the machine, and no slot vector may
-            // outgrow what the whole ramfs pool could ever fill twice over.
-            let max_slots = (bytes_cap() / BLOCK).saturating_mul(2).max(MIN_SLOTS);
-            if nblocks > max_slots {
-                return Err(FsError::NoDeviceSpace);
-            }
-            let need = nblocks.saturating_sub(self.slots_charged);
-            charge_slots(need)?;
-            self.slots_charged += need;
-            if self
-                .blocks
-                .try_reserve_exact(nblocks - self.blocks.len())
-                .is_err()
-            {
-                self.sync_slots();
-                return Err(FsError::NoDeviceSpace);
-            }
-            self.sync_slots();
-            self.blocks.resize_with(nblocks, || None);
-        }
         let mut done = 0;
         while done < buf.len() {
             let pos = offset + done;
             let bi = pos / BLOCK;
             let bo = pos % BLOCK;
             let chunk = (BLOCK - bo).min(buf.len() - done);
-            match &mut self.blocks[bi] {
+            match self.blocks.get_mut(&bi) {
                 Some(b) => {
                     b.as_mut_slice()[bo..bo + chunk].copy_from_slice(&buf[done..done + chunk]);
                 }
-                slot @ None => {
+                None => {
                     // First write materializes the block. A fully covered block
                     // skips the zero-fill. An all-zero write into a hole stays a
                     // hole (no allocation) — matches sparse file semantics and
@@ -443,26 +491,39 @@ impl PagedBytes {
                         continue;
                     }
                     let b = if bo == 0 && chunk == BLOCK {
-                        RamBlock::alloc_from(&buf[done..done + chunk])?
+                        RamBlock::alloc_from(&buf[done..done + chunk], &self.limit)
                     } else {
-                        let mut b = RamBlock::alloc_zeroed()?;
-                        b.as_mut_slice()[bo..bo + chunk].copy_from_slice(&buf[done..done + chunk]);
-                        b
+                        RamBlock::alloc_zeroed(&self.limit).map(|mut b| {
+                            b.as_mut_slice()[bo..bo + chunk]
+                                .copy_from_slice(&buf[done..done + chunk]);
+                            b
+                        })
                     };
-                    *slot = Some(b);
+                    match b {
+                        Ok(b) => {
+                            self.blocks.insert(bi, b);
+                        }
+                        // What was written before the space ran out stays
+                        // written, and is what the write says it did.
+                        Err(e) if done == 0 => return Err(e),
+                        Err(_) => break,
+                    }
                 }
             }
             done += chunk;
         }
-        if end > self.len {
-            self.len = end;
+        let _ = end;
+        if offset + done > self.len {
+            self.len = offset + done;
         }
-        Ok(buf.len())
+        Ok(done)
     }
 }
 
 pub struct RamFS {
     root: Arc<LockedINode>,
+    /// `size=`: what this mount may hold, apart from the shared pool.
+    limit: Option<Arc<Limit>>,
     /// Held for the whole of a directory rename.
     ///
     /// Moving a directory has to check that the destination is not inside the
@@ -488,8 +549,12 @@ impl FileSystem for RamFS {
         // One shared pool for every ramfs mount: `df /tmp` must show the
         // ceiling (MemTotal/2 after boot) so a download that landed here gets
         // ENOSPC with a visible reason, not a kernel panic.
-        let used = ramfs_live_bytes();
-        let cap = effective_cap();
+        let (used, cap) = match &self.limit {
+            // A mount with a size of its own shows that size, and what of it
+            // is used, as `df` does for `size=` on Linux.
+            Some(l) => (l.used.load(Ordering::Relaxed), l.cap.min(effective_cap())),
+            None => (ramfs_live_bytes(), effective_cap()),
+        };
         let total = cap / BLOCK;
         let free = cap.saturating_sub(used) / BLOCK;
         FsInfo {
@@ -513,7 +578,22 @@ impl FileSystem for RamFS {
 }
 
 impl RamFS {
+    /// A ramfs that holds at most `bytes` of file data (rounded up to a
+    /// block), as `mount -t tmpfs -o size=` makes: past it a write is
+    /// `ENOSPC` though the shared pool has room.
+    pub fn new_limited(bytes: usize) -> Arc<Self> {
+        let limit = Arc::new(Limit {
+            cap: bytes.div_ceil(BLOCK).saturating_mul(BLOCK),
+            used: AtomicUsize::new(0),
+        });
+        Self::with_limit(Some(limit))
+    }
+
     pub fn new() -> Arc<Self> {
+        Self::with_limit(None)
+    }
+
+    fn with_limit(limit: Option<Arc<Limit>>) -> Arc<Self> {
         let root = Arc::new(LockedINode(RwLock::new(RamFSINode {
             this: Weak::default(),
             parent: Weak::default(),
@@ -541,6 +621,7 @@ impl RamFS {
         })));
         let fs = Arc::new(RamFS {
             root,
+            limit,
             rename: spin::Mutex::new(()),
         });
         let mut root = fs.root.0.write();
@@ -732,6 +813,36 @@ impl LockedINode {
 }
 
 impl INode for LockedINode {
+    fn device_number(&self) -> Option<usize> {
+        let file = self.0.read();
+        match file.extra.type_ {
+            FileType::CharDevice | FileType::BlockDevice if file.extra.rdev != 0 => {
+                Some(file.extra.rdev)
+            }
+            _ => None,
+        }
+    }
+
+    fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        let mut file = self.0.write();
+        if file.extra.type_ != FileType::File {
+            return None;
+        }
+        file.content.punch(offset, len);
+        let now = now();
+        file.extra.mtime = now;
+        file.extra.ctime = now;
+        Some(Ok(()))
+    }
+
+    fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>> {
+        let file = self.0.read();
+        if file.extra.type_ != FileType::File {
+            return None;
+        }
+        Some(file.content.seek_data_hole(data, offset))
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         self.read_at_atime(offset, buf, AtimeMode::Relatime)
     }
@@ -806,6 +917,13 @@ impl INode for LockedINode {
         let file = self.0.read();
         let mut metadata = file.extra.clone();
         metadata.size = file.content.len();
+        // `st_blksize` and `st_blocks` as a tmpfs gives them: a page, and the
+        // 512-byte units of the pages the file really holds (a hole holds
+        // none). Both were 0, and gdbm sizes its buckets by `st_blksize`:
+        // a database made on a tmpfs was "Malformed bucket header" at its
+        // first store (xfstests generic/010).
+        metadata.blk_size = BLOCK;
+        metadata.blocks = file.content.resident_blocks() * (BLOCK / 512);
         Ok(metadata)
     }
 
@@ -881,7 +999,7 @@ impl INode for LockedINode {
                 parent: Weak::clone(&file.this),
                 this: Weak::default(),
                 children: BTreeMap::new(),
-                content: PagedBytes::default(),
+                content: PagedBytes::limited(file.fs.upgrade().and_then(|fs| fs.limit.clone())),
                 extra: Metadata {
                     dev: file.extra.dev,
                     inode: new_inode_id(),
@@ -1336,13 +1454,37 @@ mod tests {
         assert_eq!(am, bm, "one moment for both");
     }
 
+    #[test]
+    fn a_punched_hole_gives_its_blocks_back_and_reads_as_zeros() {
+        // xfstests generic/539 (seek_sanity_test 21): three blocks of 'a',
+        // the middle one punched, is data / hole / data.
+        let fs = RamFS::new();
+        let f = file_at(&fs.root_inode(), "punched");
+        f.write_at(0, &[b'a'; 3 * BLOCK]).unwrap();
+        f.punch_hole(BLOCK, BLOCK).unwrap().unwrap();
+        assert_eq!(f.seek_data_hole(false, 0), Some(Some(BLOCK)));
+        assert_eq!(f.seek_data_hole(true, BLOCK), Some(Some(2 * BLOCK)));
+        assert_eq!(f.metadata().unwrap().size, 3 * BLOCK, "the size stays");
+        let mut buf = [1u8; BLOCK];
+        f.read_at(BLOCK, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+        // An edge that does not cover a whole block is zeroed in place.
+        f.punch_hole(2 * BLOCK + 10, 5).unwrap().unwrap();
+        let mut b = [1u8; 20];
+        f.read_at(2 * BLOCK, &mut b).unwrap();
+        assert_eq!(&b[..10], &[b'a'; 10]);
+        assert_eq!(&b[10..15], &[0; 5]);
+        assert_eq!(&b[15..], &[b'a'; 5]);
+        assert_eq!(f.seek_data_hole(true, 2 * BLOCK), Some(Some(2 * BLOCK)));
+    }
+
     // ---------------------------------------------------------------- helpers
 
     /// How many of a file's blocks actually hold storage, as opposed to the
     /// holes that read back as zeros and cost nothing. Sparseness is the whole
     /// point of [`PagedBytes`], and it is invisible through the `INode` API.
     fn allocated(p: &PagedBytes) -> usize {
-        p.blocks.iter().filter(|b| b.is_some()).count()
+        p.blocks.len()
     }
 
     fn dir_at(at: &Arc<dyn INode>, name: &str) -> Arc<dyn INode> {
@@ -1406,31 +1548,22 @@ mod tests {
 
     // ------------------------------------------------- PagedBytes: the holes
 
-    /// The slots a write far into a hole adds are charged to the shared
-    /// budget, and a truncate gives them back: the charge is the vector's
-    /// capacity, whatever happened to it.
+    /// A byte written far into a hole costs its own block and nothing for
+    /// the hole: 10 GB in, as xfstests generic/130 writes, on a pool that
+    /// could not hold a slot for every block before it.
     #[test]
-    fn the_slots_of_a_sparse_file_are_charged_and_given_back() {
+    fn a_write_far_into_a_hole_costs_one_block() {
         let _g = shared();
         let mut p = PagedBytes::default();
-        p.write_at(1000 * BLOCK, &[1u8]).unwrap();
-        assert!(p.blocks.capacity() >= 1001);
-        assert_eq!(p.slots_charged, p.blocks.capacity());
-        assert!(ramfs_slots() >= p.slots_charged);
+        let far = 10_000_000_000usize;
+        assert_eq!(p.write_at(far, b"x"), Ok(1));
+        assert_eq!(p.len(), far + 1);
+        assert_eq!(allocated(&p), 1);
+        let mut buf = [9u8; 2];
+        assert_eq!(p.read_at(far - 1, &mut buf), 2);
+        assert_eq!(buf, [0, b'x']);
         p.resize(BLOCK);
-        assert_eq!(p.slots_charged, p.blocks.capacity());
-        assert!(
-            p.slots_charged < 1001,
-            "a cut-back file keeps no slots past its end"
-        );
-        // More than the whole budget at once is refused, and charges nothing.
-        let mut q = PagedBytes::default();
-        let before = q.slots_charged;
-        let far = slot_budget().saturating_add(1) * BLOCK;
-        if far / BLOCK <= (bytes_cap() / BLOCK).saturating_mul(2).max(MIN_SLOTS) {
-            assert!(q.write_at(far, &[1u8]).is_err());
-        }
-        assert_eq!(q.slots_charged, before);
+        assert_eq!(allocated(&p), 0, "the cut took the far block with it");
     }
 
     #[test]
@@ -1445,7 +1578,7 @@ mod tests {
             "an ftruncate is a promise about length, not about memory: foot sizes \
              its wl_shm pool to 512 MiB and writes a few of them"
         );
-        assert_eq!(p.blocks.len(), 0, "no slots and no storage: only a length");
+        assert_eq!(p.blocks.len(), 0, "no storage: only a length");
     }
 
     #[test]
@@ -2622,5 +2755,45 @@ mod tests {
         let mut buf = [0u8; 8];
         f.read_at(256 * 1024 * 1024, &mut buf).unwrap();
         assert_eq!(&buf, b"rendered");
+    }
+
+    /// `mount -t tmpfs -o size=32k`: eight blocks and no more, though the
+    /// shared pool has room, `statfs` shows the eight, and a removed file
+    /// gives its blocks back.
+    #[test]
+    fn a_limited_ramfs_is_full_at_its_size() {
+        let fs = RamFS::new_limited(8 * BLOCK);
+        let root = fs.root_inode();
+        let f = root.create("f", FileType::File, 0o644).unwrap();
+        let block = [7u8; BLOCK];
+        for i in 0..8 {
+            f.write_at(i * BLOCK, &block).unwrap();
+        }
+        assert_eq!(f.write_at(8 * BLOCK, &block), Err(FsError::NoDeviceSpace));
+        let info = fs.info();
+        assert_eq!((info.blocks, info.bfree), (8, 0));
+        let other = RamFS::new();
+        other
+            .root_inode()
+            .create("g", FileType::File, 0o644)
+            .unwrap()
+            .write_at(0, &block)
+            .expect("another ramfs is not charged to this one's size");
+        drop(f);
+        root.unlink("f").unwrap();
+        assert_eq!(fs.info().bfree, 8, "the removed file's blocks came back");
+    }
+
+    /// `stat` on a tmpfs file: a page for `st_blksize`, and `st_blocks` the
+    /// 512-byte units of the pages it holds, holes not counted.
+    #[test]
+    fn stat_gives_a_page_for_blksize_and_counts_only_written_pages() {
+        let fs = RamFS::new();
+        let f = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
+        f.write_at(0, b"abc").unwrap();
+        f.write_at(10 * BLOCK, b"x").unwrap();
+        let m = f.metadata().unwrap();
+        assert_eq!(m.blk_size, 4096);
+        assert_eq!(m.blocks, 2 * (BLOCK / 512), "two pages written, nine holes");
     }
 }

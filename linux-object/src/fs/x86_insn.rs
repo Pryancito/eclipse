@@ -484,6 +484,37 @@ pub fn write_load(
     };
 }
 
+/// `mov %reg, %cr4` (`0f 22 /r`, register form, reg field 4): the
+/// general register it reads (0 = RAX ... 15 = R15) and the instruction's
+/// length. `None` for anything else (another control register too).
+pub fn mov_to_cr4(bytes: &[u8], mode: Mode) -> Option<(usize, usize)> {
+    let mut i = 0;
+    let mut rex = 0u8;
+    while i < bytes.len() && i < 14 {
+        match bytes[i] {
+            0x66 | 0x67 | 0xf2 | 0xf3 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => {
+                rex = 0;
+                i += 1;
+            }
+            b @ 0x40..=0x4f if mode.long => {
+                rex = b;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if bytes.get(i..i + 2)? != [0x0f, 0x22] {
+        return None;
+    }
+    let modrm = *bytes.get(i + 2)?;
+    let reg = ((modrm >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+    if reg != 4 {
+        return None;
+    }
+    let rm = (modrm & 7) as usize | if rex & 1 != 0 { 8 } else { 0 };
+    Some((rm, i + 3))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -843,5 +874,29 @@ mod tests {
         assert_eq!(g[3], 0x8000);
         assert_eq!(read_reg(&g, 16, 1), 0x12);
         assert_eq!(read_reg(&g, 1, 2), 0xabcd);
+    }
+
+    #[test]
+    fn mov_to_cr4_names_its_source_register() {
+        let long = Mode {
+            long: true,
+            db: false,
+        };
+        let prot = Mode {
+            long: false,
+            db: true,
+        };
+        assert_eq!(mov_to_cr4(&[0x0f, 0x22, 0xe0], long), Some((0, 3)), "rax");
+        assert_eq!(mov_to_cr4(&[0x0f, 0x22, 0xe7], long), Some((7, 3)), "rdi");
+        assert_eq!(
+            mov_to_cr4(&[0x41, 0x0f, 0x22, 0xe0], long),
+            Some((8, 4)),
+            "r8"
+        );
+        assert_eq!(mov_to_cr4(&[0x0f, 0x22, 0xd8], long), None, "cr3");
+        assert_eq!(mov_to_cr4(&[0x44, 0x0f, 0x22, 0xe0], long), None, "cr12");
+        // Outside long mode 0x41 is `inc ecx`, not a REX.
+        assert_eq!(mov_to_cr4(&[0x41, 0x0f, 0x22, 0xe0], prot), None);
+        assert_eq!(mov_to_cr4(&[0x0f, 0x22, 0xe1], prot), Some((1, 3)));
     }
 }

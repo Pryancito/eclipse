@@ -5,7 +5,7 @@
 //! opened through).
 
 use super::*;
-use crate::fs::inotify::{registry, What, WatchKey, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_ISDIR};
+use crate::fs::inotify::{registry, WatchKey, What, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_ISDIR};
 use crate::fs::FileDesc;
 use crate::process::ProcessExt;
 
@@ -75,7 +75,14 @@ impl File {
         }
         if let Some(parent) = self.keys().and_then(|w| w.parent) {
             let name = self.path.rsplit('/').next().unwrap_or("");
-            registry::notify(parent, What { mask: crate::fs::inotify::IN_CREATE, name: Some(name), ..Default::default() });
+            registry::notify(
+                parent,
+                What {
+                    mask: crate::fs::inotify::IN_CREATE,
+                    name: Some(name),
+                    ..Default::default()
+                },
+            );
         }
     }
 
@@ -88,9 +95,23 @@ impl File {
         if let Some(parent) = w.parent.filter(|p| *p != w.key) {
             let unlinked = inode.metadata().map(|m| m.nlinks == 0).unwrap_or(false);
             let name = self.path.rsplit('/').next().unwrap_or("");
-            registry::notify(parent, What { mask, name: Some(name), cookie: 0, unlinked });
+            registry::notify(
+                parent,
+                What {
+                    mask,
+                    name: Some(name),
+                    cookie: 0,
+                    unlinked,
+                },
+            );
         }
-        registry::notify(w.key, What { mask, ..Default::default() });
+        registry::notify(
+            w.key,
+            What {
+                mask,
+                ..Default::default()
+            },
+        );
     }
 
     /// The last close: its `IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`
@@ -108,7 +129,11 @@ impl File {
             return;
         }
         let inner = self.inner.get_mut();
-        let mask = if inner.flags.writable() { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE };
+        let mask = if inner.flags.writable() {
+            IN_CLOSE_WRITE
+        } else {
+            IN_CLOSE_NOWRITE
+        };
         let inode = inner.inode.clone();
         self.report(&*inode, mask);
     }

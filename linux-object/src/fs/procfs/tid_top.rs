@@ -86,7 +86,11 @@ mod tests {
         assert!(top.find("task").unwrap().find(&tid).is_ok());
         let names: Vec<String> = (0..).map_while(|i| top.get_entry(i).ok()).collect();
         assert_eq!(names.last().map(String::as_str), Some("task"));
-        let inner = pid_dir_inode(proc.id()).find("task").unwrap().find(&tid).unwrap();
+        let inner = pid_dir_inode(proc.id())
+            .find("task")
+            .unwrap()
+            .find(&tid)
+            .unwrap();
         for name in ["exe", "fd", "io", "maps", "ns", "stat", "status"] {
             assert!(inner.find(name).is_ok(), "{}", name);
         }

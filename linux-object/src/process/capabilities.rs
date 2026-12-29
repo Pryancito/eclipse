@@ -58,6 +58,9 @@ pub const CAP_NET_RAW: u32 = 13;
 /// `CAP_IPC_LOCK`: lock memory (`mlock(2)`, `mlockall(2)`) past
 /// `RLIMIT_MEMLOCK`, a limit of 0 included.
 pub const CAP_IPC_LOCK: u32 = 14;
+/// `CAP_IPC_OWNER`: use a System V IPC object whatever its mode says
+/// (`ipcperms`).
+pub const CAP_IPC_OWNER: u32 = 15;
 /// `CAP_SYS_CHROOT`: use `chroot(2)`.
 pub const CAP_SYS_CHROOT: u32 = 18;
 /// `CAP_SYS_PTRACE`: trace, inspect or reach into the innards of a process

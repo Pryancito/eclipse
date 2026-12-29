@@ -202,3 +202,16 @@ fn parent_exit_hands_the_files_syncobjs_to_the_child() {
     );
     syncobj::release_owner(exporter);
 }
+
+/// Every `DrmFileState` is counted while it lives, so the exit hook can
+/// tell "no DRM file anywhere" (skip the search of every process's file
+/// table) from "some may have been inherited".
+#[test]
+fn a_drm_file_is_counted_while_it_lives() {
+    use core::sync::atomic::Ordering;
+    let file = DrmFileState::new();
+    assert!(super::file_state::LIVE_FILES.load(Ordering::Relaxed) >= 1);
+    let other = DrmFileState::new();
+    assert!(super::file_state::LIVE_FILES.load(Ordering::Relaxed) >= 2);
+    drop((file, other));
+}
