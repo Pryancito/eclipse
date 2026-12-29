@@ -249,7 +249,10 @@ fn install_paginas(from: &Path, to: &Path) {
         }
     }
     let Ok(entries) = fs::read_dir(from) else {
-        eprintln!("warning: {} missing; lunarpagina has no pages", from.display());
+        eprintln!(
+            "warning: {} missing; lunarpagina has no pages",
+            from.display()
+        );
         return;
     };
     for e in entries.flatten() {

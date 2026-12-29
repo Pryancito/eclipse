@@ -50,9 +50,12 @@ impl LinuxRootfs {
         ]
         .into_iter()
         .chain(
-            [dir.join("Cargo.toml"), tools.join("lunui").join("Cargo.toml")]
-                .iter()
-                .map(|m| fs::metadata(m).ok().and_then(|m| m.modified().ok())),
+            [
+                dir.join("Cargo.toml"),
+                tools.join("lunui").join("Cargo.toml"),
+            ]
+            .iter()
+            .map(|m| fs::metadata(m).ok().and_then(|m| m.modified().ok())),
         )
         .flatten()
         .max();
