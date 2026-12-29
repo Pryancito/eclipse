@@ -280,3 +280,24 @@ fn una_formula_sin_campo_es_lo_que_se_escribe() {
         );
     }
 }
+
+/// Con cada cuenta en sus unidades, un circulo salia una raya.
+#[test]
+fn una_curva_con_las_cuentas_en_unidades_distintas_llena_su_caja() {
+    let ancho = |x: &str, y: &str| {
+        let es = escena(
+            serde_json::json!([{ "tipo": "curva", "x": 0, "y": 0, "ancho": 100,
+            "alto": 100, "formula_x": x, "formula_y": y, "vueltas": 1, "grosor": 2,
+            "color": "#ff3355" }]),
+        );
+        let est = Estado::nueva(&es);
+        let de = Nombres { est: &est, m: None };
+        let v = curva(&es.elementos[0], (0.0, 0.0, 100.0, 100.0), 0.0, de).unwrap();
+        let x = v.into_iter().flatten().map(|p| p.0);
+        x.clone().fold(f32::MIN, f32::max) - x.fold(f32::MAX, f32::min)
+    };
+    assert!((ancho("cos(u)", "150sin(u) + 150") - 100.0).abs() < 1.0);
+    // Una elipse sigue siendo una elipse, y una recta, una recta.
+    assert!((ancho("cos(u)", "2sin(u)") - 50.0).abs() < 1.0);
+    assert!(ancho("3", "sin(u)") < 0.1);
+}

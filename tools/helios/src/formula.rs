@@ -930,8 +930,15 @@ pub fn curva(el: &Elemento, caja: Caja, t: f64, de: Nombres) -> Result<Vec<Optio
         return Err(Queja::SinPuntos);
     }
     let (x0, y0, x1, y1) = caja;
-    let k =
-        ((x1 - x0) as f64 / (b.0 - a.0).max(1e-9)).min((y1 - y0) as f64 / (b.1 - a.1).max(1e-9));
+    let (largo, alto) = ((b.0 - a.0).max(1e-9), (b.1 - a.1).max(1e-9));
+    let (mut kx, mut ky) = ((x1 - x0) as f64 / largo, (y1 - y0) as f64 / alto);
+    // Con una cuenta en unidades y la otra en pixeles (`cos(u)` y
+    // `150*sin(u)`, 29-dic), la proporcion de verdad es una raya: cada una
+    // llena entonces su lado.
+    if (1.0 / 8.0..=8.0).contains(&(largo / alto)) || largo.min(alto) <= 1e-6 {
+        kx = kx.min(ky);
+        ky = kx;
+    }
     let medio = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
     let centro = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     let ahora = |c: &str| de.numero(c).unwrap_or(0.0);
@@ -939,8 +946,8 @@ pub fn curva(el: &Elemento, caja: Caja, t: f64, de: Nombres) -> Result<Vec<Optio
         .into_iter()
         .map(|(x, y)| {
             let p = (
-                centro.0 + ((x - medio.0) * k).clamp(-1e5, 1e5) as f32,
-                centro.1 - ((y - medio.1) * k).clamp(-1e5, 1e5) as f32,
+                centro.0 + ((x - medio.0) * kx).clamp(-1e5, 1e5) as f32,
+                centro.1 - ((y - medio.1) * ky).clamp(-1e5, 1e5) as f32,
             );
             (x.is_finite() && y.is_finite()).then_some(p)
         })
