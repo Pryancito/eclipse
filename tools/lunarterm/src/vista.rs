@@ -198,6 +198,29 @@ impl Vista {
     }
 }
 
+/// El bloque que se pliega al pulsar en esta fila de la rejilla, si hay alguno.
+///
+/// Solo la **primera fila** de un bloque terminado: es la de la orden, que es
+/// donde uno pulsa para plegar lo que salio de ella, y es ademas la unica que
+/// sigue viendose cuando el bloque esta plegado. Las filas de la salida no
+/// valen: al plegar desaparecen, asi que pulsar ahi seria pulsar algo que se va
+/// de debajo del raton.
+///
+/// Un bloque sin terminar no se pliega, por lo mismo que en [`Vista::filas`]:
+/// taparia lo que se esta tecleando y dejaria el cursor debajo de un resumen.
+pub fn plegable_en_fila(registro: &Registro, fila: usize) -> Option<usize> {
+    registro
+        .bloques()
+        .iter()
+        .enumerate()
+        .find(|(_, b)| {
+            b.fase == Fase::Terminado
+                && b.fila_inicio == Some(fila)
+                && b.fila_fin.is_some_and(|z| z >= fila)
+        })
+        .map(|(pos, _)| registro.indice_absoluto(pos))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +438,34 @@ mod tests {
         assert_eq!(
             ocultas, 9,
             "entre los tres tapan las nueve filas, ni una mas"
+        );
+    }
+
+    #[test]
+    fn se_pliega_pulsando_en_la_fila_de_la_orden_y_no_en_su_salida() {
+        let r = tres_ordenes();
+        // La fila 3 es la orden del segundo bloque; la 4 es su salida.
+        assert_eq!(plegable_en_fila(&r, 3), Some(1), "la fila de la orden");
+        assert_eq!(
+            plegable_en_fila(&r, 4),
+            None,
+            "pulsar en la salida seria pulsar algo que se va de debajo del raton"
+        );
+        assert_eq!(plegable_en_fila(&r, 0), Some(0));
+        assert_eq!(plegable_en_fila(&r, 99), None);
+    }
+
+    #[test]
+    fn el_bloque_sin_terminar_no_se_pliega_al_pulsar() {
+        let mut r = Registro::nuevo();
+        r.marca(Marca::Indicador, Some(0), Some(0));
+        r.marca(Marca::Orden, Some(0), Some(0));
+        r.empujar_datos(b"sleep 100\r\n");
+        r.marca(Marca::Salida, Some(0), Some(0));
+        assert_eq!(
+            plegable_en_fila(&r, 0),
+            None,
+            "taparia lo que se esta tecleando"
         );
     }
 }

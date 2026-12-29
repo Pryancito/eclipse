@@ -83,6 +83,10 @@ lunacolor = { path = "../lunacolor" }
 # tests de LunUI.
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-client = "0.31"
+# `zwlr_virtual_pointer_v1`: un raton de verdad dentro de sway, para probar que
+# un bloque se pliega al pulsar en su cabecera. Mismo protocolo que usan `wtype`
+# y los tests de wlroots.
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 # `fontique`, al que llega `ferroui-vello` por LunUI, no debe arrastrar
 # fontconfig, que es C: sin este parche la crate **no cruza a musl**. Un

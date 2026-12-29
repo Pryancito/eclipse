@@ -15,6 +15,7 @@ y no pintaria con LunUI, asi que pareceria de otro sistema.
 | La lista de bloques con su codigo de salida | `src/bloques.rs`, puesto |
 | El guion de bash que emite las marcas | `src/interprete.rs`, puesto |
 | Los bloques plegables (que se pinta y que se resume) | `src/vista.rs`, puesto |
+| Plegar un bloque pulsando en su cabecera | `src/ventana.rs`, puesto y probado dentro de sway |
 | gemma4: explica un error o PROPONE una orden | `src/ia.rs`, puesto |
 | El binario, con y sin ventana | `src/main.rs`, puesto (`--ventana` abre la de verdad) |
 | La ventana y las letras (LunUI) | `src/ventana.rs`, puesto y probado dentro de sway |
@@ -174,7 +175,37 @@ Mientras se ve, **las teclas son suyas y no de bash**. Sin eso, escribir «borra
 los .tmp» lo escribiria ademas en el indicador y el Enter de aceptar lo
 ejecutaria.
 
+## Plegar un bloque con el raton
+
+Cada bloque lleva **su orden sobre la placa del tema**: esa es su cabecera, y
+pulsando en ella el bloque se pliega en una linea de resumen («la orden, ok, 3
+lineas, 0,1 s»). Pulsando en el resumen se vuelve a abrir.
+
+**El clic lo reparte el terminal, no FerroUI**, y eso no es un capricho: dentro
+de una ventana (no de un panel) ningun control de FerroUI llega a tener el raton
+encima. Esta medido con un boton pelado, con el bucle de LunUI y su
+`Dispatcher::unit_test_scope`: los eventos llegan a la superficie,
+`repartir_entrada` los reparte y `is_pointer_over` se queda en `false`. Mientras
+eso viva en LunUI, aqui hay con que repartirlos: las filas las pone el terminal,
+en orden, y sabe la caja de cada una (`Terminal::donde_esta_la_fila`). Es ademas
+la parte que se puede probar sin compositor (`ventana::bloque_pulsado`).
+
+Dos cosas que solo enseña un compositor, y que hacen falta para escribir el
+test:
+
+- **La superficie no empieza donde empieza la pantalla.** `motion_absolute` va
+  en coordenadas de la pantalla y las cajas de las filas en las de la ventana;
+  sway le pone marco del servidor, asi que hay 2 px a la izquierda y 25 arriba.
+  Esa diferencia no se puede preguntar: se deduce moviendo el raton a un punto
+  conocido y mirando `Terminal::donde_esta_el_raton`. Sin eso, el clic en la
+  primera fila cae en la barra del titulo y el puntero **sale** de la ventana.
+- **El bucle de la plataforma no se llama desde aqui.** Meter
+  `lunui::sistema::bucle().atender()` en la vuelta (probando a ver si asi
+  llegaban los clics) dejaba el fotograma **vacio**: el test de color cazo que
+  el rectangulo de lo invertido no pintaba ni un pixel. Quien decide cuando se
+  pinta es el reloj de dibujo de LunUI.
+
 ## Lo que falta para que sea un terminal
 
-La ventana, el teclado, los colores y el cajetin ya estan (`--ventana`). Quedan
-plegar un bloque con el raton y los paneles de al lado.
+La ventana, el teclado, los colores, el cajetin y plegar con el raton ya estan
+(`--ventana`). Quedan los paneles de al lado.

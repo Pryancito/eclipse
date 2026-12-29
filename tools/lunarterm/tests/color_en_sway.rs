@@ -86,7 +86,7 @@ fn la_salida_en_rojo_se_pinta_en_rojo() {
     let filas = terminal.en_color();
     let rojo = filas
         .iter()
-        .flatten()
+        .flat_map(|f| &f.trozos)
         .find(|t| t.texto.contains("ROJO"))
         .expect("la fila con ROJO");
     assert_eq!(
@@ -106,7 +106,7 @@ fn la_salida_en_rojo_se_pinta_en_rojo() {
     //     `git` y de `systemctl` sale apagado.
     let verde = filas
         .iter()
-        .flatten()
+        .flat_map(|f| &f.trozos)
         .find(|t| t.texto.contains("VERDE"))
         .expect("la fila con VERDE");
     assert_eq!(verde.aspecto.frente, pintura::PALETA[10]);
@@ -118,7 +118,7 @@ fn la_salida_en_rojo_se_pinta_en_rojo() {
     //     colores antes de intercambiarlos se quedaria invisible.
     let invertido = filas
         .iter()
-        .flatten()
+        .flat_map(|f| &f.trozos)
         .find(|t| t.texto.contains("INV"))
         .expect("la fila con INV");
     assert_eq!(invertido.aspecto.fondo, Some(pintura::FRENTE));
@@ -127,7 +127,7 @@ fn la_salida_en_rojo_se_pinta_en_rojo() {
     // 1c. La fila vacia de en medio **sigue ahi**: si una fila sin nada se
     //     quedara sin hijos, mediria cero de alto y el hueco entre dos
     //     bloques se cerraria.
-    let vacias = filas.iter().filter(|f| f.is_empty()).count();
+    let vacias = filas.iter().filter(|f| f.trozos.is_empty()).count();
     assert!(vacias >= 1, "el `\\n\\n` deja una fila vacia en medio");
     let enseñado = en_pantalla_de(&terminal);
     let lineas: Vec<&str> = enseñado.lines().collect();
