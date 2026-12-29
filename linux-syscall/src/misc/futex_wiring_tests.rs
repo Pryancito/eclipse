@@ -1915,3 +1915,55 @@ fn a_wake_op_changes_the_second_word_atomically() {
         })
     });
 }
+
+/// A NULL private first word is a key nobody waits on, not a reason to skip
+/// the operation: the atomic step on the second word still happens (gVisor
+/// `PrivateFutexTest.WakeOp0Set`, `...Add`: the word stayed 1).
+#[test]
+fn a_wake_op_with_a_null_first_word_still_changes_the_second() {
+    let proc = a_process(47_280, "futex-wake-op-null");
+    let second_word = a_futex_word(1);
+    let second = addr_of(second_word);
+    // op SET (0), oparg 2, cmp EQ (0), cmparg 0.
+    let set_two = 2 << 12;
+    // op ADD (1), oparg 1.
+    let add_one = (1 << 28) | (1 << 12);
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            const FUTEX_WAKE_OP: u32 = 5;
+            let op = FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG;
+            assert_eq!(futex(sys, 0, op, 0, 0, second, set_two).await, Ok(0));
+            assert_eq!(second_word.load(Ordering::SeqCst), 2);
+            assert_eq!(futex(sys, 0, op, 0, 0, second, add_one).await, Ok(0));
+            assert_eq!(second_word.load(Ordering::SeqCst), 3);
+        })
+    });
+}
+
+/// `FUTEX_WAKE_BITSET` with a mask the waiter's `FUTEX_WAIT_BITSET` does not
+/// share wakes nobody; one it shares wakes it.
+#[test]
+fn a_bitset_wake_reaches_only_a_waiter_whose_mask_it_shares() {
+    let proc = a_process(47_281, "futex-bitset");
+    let word = addr_of(a_futex_word(1));
+    let waiter = {
+        let proc = proc.clone();
+        std::thread::spawn(move || {
+            on_a_thread(&proc, move |sys| {
+                Box::pin(async move {
+                    futex(sys, word, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0b0100_0001)
+                        .await
+                })
+            })
+        })
+    };
+    on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            the_waiters_have_time_to_park().await;
+            let wake = FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG;
+            assert_eq!(futex(sys, word, wake, 1, 0, 0, 0b0010_1000).await, Ok(0));
+            assert_eq!(futex(sys, word, wake, 1, 0, 0, 0b0000_0001).await, Ok(1));
+        })
+    });
+    assert_eq!(waiter.join().unwrap(), Ok(0));
+}

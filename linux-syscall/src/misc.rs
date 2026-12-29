@@ -559,12 +559,10 @@ impl Syscall<'_> {
             // the SECOND word) -- find nobody and answer 0 even for
             // an unmapped one. Everything else reads it and faults; so does
             // a shared key, which has to look the page up.
-            if private
-                && matches!(
-                    cmd,
-                    FUTEX_WAKE | FUTEX_WAKE_BITSET | FUTEX_REQUEUE | FUTEX_WAKE_OP
-                )
-            {
+            if private && cmd == FUTEX_WAKE_OP {
+                return self.futex_wake_op(None, op, val, val2, uaddr2, val3);
+            }
+            if private && matches!(cmd, FUTEX_WAKE | FUTEX_WAKE_BITSET | FUTEX_REQUEUE) {
                 return Ok(0);
             }
             return Err(e.into());
@@ -835,9 +833,15 @@ impl Syscall<'_> {
                 if !futex.value_eq(val as i32).map_err(futex_err)? {
                     return Err(LxError::EAGAIN);
                 }
-                // FUTEX_WAIT_BITSET with a mask is approximated as match-any;
-                // both musl and glibc only use FUTEX_BITSET_MATCH_ANY here.
-                let future = futex.wait(val as _);
+                // FUTEX_WAIT_BITSET keeps its mask: only a FUTEX_WAKE_BITSET
+                // sharing a bit with it (or a plain FUTEX_WAKE) ends it.
+                // `futex_op_check` refused a zero mask.
+                let mask = if cmd == FUTEX_WAIT_BITSET {
+                    val3
+                } else {
+                    zircon_object::signal::FUTEX_MATCH_ANY
+                };
+                let future = futex.wait_bitset(val as _, mask);
                 // FUTEX_WAIT takes a RELATIVE timeout; FUTEX_WAIT_BITSET takes
                 // an ABSOLUTE one on the clock FUTEX_CLOCK_REALTIME selects.
                 let on_clock = (cmd == FUTEX_WAIT_BITSET).then(|| {
@@ -974,45 +978,11 @@ impl Syscall<'_> {
             // `futex_wake` wakes one before it compares the count
             // (`if (++ret >= nr_wake) break;`), so 0 or a negative `int`
             // wakes one, not none and not everybody.
-            FUTEX_WAKE | FUTEX_WAKE_BITSET => Ok(futex.wake(futex_wake_count(val))),
+            FUTEX_WAKE => Ok(futex.wake(futex_wake_count(val))),
+            FUTEX_WAKE_BITSET => Ok(futex.wake_bitset(futex_wake_count(val), val3)),
             // Old glibc condvars (before 2.25) signal through this one. It
             // used to be `ENOSYS`.
-            FUTEX_WAKE_OP => {
-                let (apply, test) = futex_wake_op_decode(val3)?;
-                if !uaddr2.is_multiple_of(core::mem::size_of::<u32>()) {
-                    return Err(LxError::EINVAL);
-                }
-                let second: UserInPtr<i32> = uaddr2.into();
-                // Loaded and stored below.
-                second.check_for(MMUFlags::READ | MMUFlags::WRITE)?;
-                let futex2 = match (op & FUTEX_PRIVATE_FLAG == 0)
-                    .then(|| self.shared_futex(uaddr2))
-                    .flatten()
-                {
-                    Some(futex) => futex,
-                    None => self
-                        .linux_process()
-                        .get_futex(uaddr2)
-                        .ok_or(LxError::EINVAL)?,
-                };
-                // `arch_futex_atomic_op_inuser`: one atomic step on the
-                // second word, which keeps the value it had.
-                let old = loop {
-                    let old = futex2.load().map_err(futex_err)?;
-                    if futex2
-                        .compare_exchange(old, apply(old))
-                        .map_err(futex_err)?
-                        .is_ok()
-                    {
-                        break old;
-                    }
-                };
-                let mut woken = futex.wake(futex_wake_count(val));
-                if test(old) {
-                    woken += futex2.wake(futex_wake_count(val2 as u32));
-                }
-                Ok(woken)
-            }
+            FUTEX_WAKE_OP => self.futex_wake_op(Some(&futex), op, val, val2, uaddr2, val3),
             FUTEX_REQUEUE | FUTEX_CMP_REQUEUE => {
                 // `futex_requeue`: either count negative as an `int` is
                 // `EINVAL`. They used to be read as huge unsigned counts.
@@ -1080,6 +1050,57 @@ impl Syscall<'_> {
                 Err(LxError::ENOSYS)
             }
         }
+    }
+
+    /// `FUTEX_WAKE_OP`: the atomic step on the second word, a wake on the
+    /// first (`first`, `None` for a private one that is not mapped, NULL
+    /// included, whose key finds nobody) and, if the test on the second
+    /// word's old value holds, a wake on the second. The step and the
+    /// second wake are done whatever the first word is: a NULL first word
+    /// skipped them both (gVisor `PrivateFutexTest.WakeOp0*`).
+    fn futex_wake_op(
+        &self,
+        first: Option<&Arc<zircon_object::signal::Futex>>,
+        op: u32,
+        val: u32,
+        val2: usize,
+        uaddr2: usize,
+        val3: u32,
+    ) -> SysResult {
+        let (apply, test) = futex_wake_op_decode(val3)?;
+        if !uaddr2.is_multiple_of(core::mem::size_of::<u32>()) {
+            return Err(LxError::EINVAL);
+        }
+        let second: UserInPtr<i32> = uaddr2.into();
+        // Loaded and stored below.
+        second.check_for(MMUFlags::READ | MMUFlags::WRITE)?;
+        let futex2 = match (op & FUTEX_PRIVATE_FLAG == 0)
+            .then(|| self.shared_futex(uaddr2))
+            .flatten()
+        {
+            Some(futex) => futex,
+            None => self
+                .linux_process()
+                .get_futex(uaddr2)
+                .ok_or(LxError::EINVAL)?,
+        };
+        // `arch_futex_atomic_op_inuser`: one atomic step on the
+        // second word, which keeps the value it had.
+        let old = loop {
+            let old = futex2.load().map_err(futex_err)?;
+            if futex2
+                .compare_exchange(old, apply(old))
+                .map_err(futex_err)?
+                .is_ok()
+            {
+                break old;
+            }
+        };
+        let mut woken = first.map_or(0, |futex| futex.wake(futex_wake_count(val)));
+        if test(old) {
+            woken += futex2.wake(futex_wake_count(val2 as u32));
+        }
+        Ok(woken)
     }
 
     /// Combines and extends the functionality of setrlimit() and getrlimit()
