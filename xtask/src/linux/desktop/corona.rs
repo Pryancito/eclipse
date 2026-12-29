@@ -13,7 +13,10 @@
 //!
 //! The roles Corona has no colour of its own for take the palette's meaning
 //! rather than a new hue, as `INK_CORONA` does in `tools/lunarbar`: success
-//! is the accent (the idle end of the load scale), gold is `AVISO`.
+//! is the accent (the idle end of the load scale), and `tecno`'s gold becomes
+//! `AVISO` where it says "warning" (GTK's warning colour) but the accent where
+//! it marks focus (a pressed button, the window Alt+Tab will raise): in
+//! Corona amber is only for warnings, see [`FOCO`].
 
 use std::{fs, path::Path};
 
@@ -50,6 +53,13 @@ fn roles() -> Vec<(&'static str, lunacolor::Rgb)> {
         ("#ffab88", mezcla(c::PELIGRO, c::TEXTO, 1.0 / 3.0)),
     ]
 }
+
+/// The frame keys where `tecno`'s gold marks focus rather than a warning.
+/// In Corona they take the accent, like the selected option everywhere else.
+const FOCO: [&str; 2] = [
+    "window.active.button.pressed.image.color",
+    "osd.window-switcher.preview.border.color",
+];
 
 /// `text` with every `tecno` role hex replaced by Corona's colour for it, in
 /// either case. One pass, so a colour already replaced cannot be matched a
@@ -105,6 +115,13 @@ fn write_theme(rootfs: &Path) {
          # from corona.claves (written by xtask/src/linux/desktop/corona.rs).",
         1,
     );
+    let rc: String = rc
+        .lines()
+        .map(|l| match l.split_once(':') {
+            Some((k, _)) if FOCO.contains(&k.trim()) => format!("{k}: {}\n", hex(c::ACENTO)),
+            _ => format!("{l}\n"),
+        })
+        .collect();
     fs::write(dir.join("themerc"), rc).unwrap();
     for name in super::rejilla::BOTONES {
         fs::write(dir.join(format!("{name}.xbm")), super::rejilla::xbm(name)).unwrap();
@@ -213,6 +230,13 @@ mod tests {
             "window.active.button.close.unpressed.image.color: {}",
             hex(c::PELIGRO)
         )));
+        for k in FOCO {
+            assert!(rc.contains(&format!("{k}: {}", hex(c::ACENTO))), "{k}");
+        }
+        assert!(
+            !rc.contains(&hex(c::AVISO)),
+            "amber in the frame is not a warning"
+        );
         // Same shape as tecno's: one line for each of its lines.
         assert_eq!(
             rc.lines().count(),

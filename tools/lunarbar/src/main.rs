@@ -266,11 +266,24 @@ const PAL_CORONA: Pal = {
     }
 };
 
-/// The focus brackets' colour: lunarbg's crescent gold in `tecno`, Corona's
-/// `AVISO` (its only warm colour, the elbow of the load scale) in Corona.
+/// The warm colour: lunarbg's crescent gold in `tecno`, Corona's `AVISO` in
+/// Corona. In Corona it is kept for what asks for attention (unread notices,
+/// a reboot, a loud volume) and nothing else, so amber always means "look".
 fn gold() -> Rgb {
     if look() == Look::Corona {
         lunarbar::corona::AVISO
+    } else {
+        TECNO_GOLD
+    }
+}
+
+/// Focus and emphasis -- the brackets round a popup, today in the calendar,
+/// the weekend columns, a calm reading: `tecno`'s gold, and in Corona the
+/// accent, like the selected option in Corona's mockup and in every other
+/// `lunar*` program, since there amber is only for warnings (see [`gold`]).
+fn realce() -> Rgb {
+    if look() == Look::Corona {
+        pal().accent
     } else {
         TECNO_GOLD
     }
@@ -3043,7 +3056,7 @@ fn draw_panel(cv: &mut Canvas, px: i32, py: i32, pw: i32, ph: i32, rad: i32) {
     plate_a(cv, px, py, pw, ph, rad, pal().menu_panel, glass);
     if tecno() {
         // Gold focus brackets (lunarbg's crescent), 3px out, inside the shadow.
-        cv.brackets(px, py, pw, ph, 12, 2, gold());
+        cv.brackets(px, py, pw, ph, 12, 2, realce());
     }
 }
 

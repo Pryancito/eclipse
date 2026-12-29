@@ -301,7 +301,7 @@ pub(crate) fn draw_info_tecno(
     // Right to left: TEMP, NET, MEM, CPU, then the battery if there is one.
     let hot = |v: Option<u32>, at: u32| if v.unwrap_or(0) >= at { p.warn } else { p.text };
     if let Some(t) = m.temp.filter(|_| on(Modulo::Temperatura)) {
-        let col = if t >= 85 { p.warn } else { gold() };
+        let col = if t >= 85 { p.warn } else { realce() };
         rx = readout(cv, rx, min_x, ty, hi, "TEMP", None, &format!("{t}°"), col).unwrap_or(rx);
     }
     if let Some(n) = m.net.as_ref().filter(|n| n.link && on(Modulo::Red)) {

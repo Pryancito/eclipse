@@ -60,8 +60,9 @@ pub const INK_TECNO: Ink = Ink {
 /// Corona has no green and no gold of its own, so the roles that were those
 /// colours in `tecno` take the palette's meaning instead of a new colour:
 /// `ok` is the bottom of the load scale (the accent: an idle machine is
-/// cyan), `gold` and `amber` are `AVISO` (the scale's elbow), and `warn` is
-/// `PELIGRO`. A well is halfway between the ground and the plate.
+/// cyan), `gold` -- focus brackets and emphasis -- is the accent too, because
+/// in Corona amber is only for warnings: `amber` is `AVISO` (the scale's
+/// elbow) and `warn` is `PELIGRO`. A well is halfway between the ground and the plate.
 pub const INK_CORONA: Ink = {
     use crate::corona::*;
     Ink {
@@ -73,7 +74,7 @@ pub const INK_CORONA: Ink = {
         muted: TEXTO_TENUE,
         dim: APAGADO,
         cyan: ACENTO,
-        gold: AVISO,
+        gold: ACENTO,
         warn: PELIGRO,
         ok: ACENTO,
         amber: AVISO,

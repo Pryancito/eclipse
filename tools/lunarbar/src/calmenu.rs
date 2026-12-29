@@ -109,7 +109,7 @@ pub fn draw(
     let wkd_h = CAL_WKD_H;
     draw_panel(cv, px, py, pw, ph, 12);
     cv.hline(px + 10, py + header_h - 1, pw - 20, pal().rule, 0.7);
-    let weekend = if tecno() { gold() } else { pal().dim };
+    let weekend = if tecno() { realce() } else { pal().dim };
 
     // Header: ◂ month year ▸.
     let ts = 10;
@@ -170,7 +170,7 @@ pub fn draw(
         if is_today && tecno() {
             // A's focus: the gold brackets, small, around today.
             plate(cv, x + 2, y + 1, cell_w - 4, cell_h - 2, 0, pal().btn_active);
-            cv.brackets(x + 2, y + 1, cell_w - 4, cell_h - 2, 4, 1, gold());
+            cv.brackets(x + 2, y + 1, cell_w - 4, cell_h - 2, 4, 1, realce());
             cv.text_bold(&s, tx, dy, pal().white);
         } else if is_today {
             plate(cv, x + 2, y + 1, cell_w - 4, cell_h - 2, 6, pal().rule);
