@@ -46,6 +46,7 @@
 //!    de trozos y un puñado de colores, y cada brocha nueva es un objeto de
 //!    FerroUI que hay que registrar en el servidor de composicion.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -62,7 +63,7 @@ use lunui::base::{ferro_class, ferro_impl_classes, instantiate, FerroObjectImpl,
 use lunui::controls::{
     Application, ApplicationImpl, Border, Control, NewApplication, StackPanel, TextBlock,
 };
-use lunui::plataforma::Tecla;
+use lunui::plataforma::{Puntero, Tecla};
 use lunui::sistema::{ConstructorDeLunUI, Opciones, VentanaMontada};
 use lunui::tema::de;
 
@@ -70,7 +71,7 @@ use crate::cajetin::{Cajetin, Hacer};
 use crate::motor::{Ajustes, Motor};
 use crate::pintura::{self, Trozo};
 use crate::teclado::{self, Atajo};
-use crate::vista::{Fila, Vista};
+use crate::vista::{self, Fila, Vista};
 
 /// La aplicacion de LunarTerm: la de FerroUI vestida con el tema de Eclipse.
 ///
@@ -139,6 +140,17 @@ pub enum Vuelta {
     Acabo,
 }
 
+/// Una fila de la pantalla, ya pintada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilaPintada {
+    /// Lo que se pinta.
+    pub trozos: Vec<Trozo>,
+    /// El bloque que se pliega al pulsar en ella, si se puede pulsar. Es la
+    /// fila de la orden de un bloque terminado, o la linea de resumen de uno ya
+    /// plegado.
+    pub plegable: Option<usize>,
+}
+
 /// El terminal con su ventana.
 pub struct Terminal {
     montada: VentanaMontada,
@@ -152,7 +164,7 @@ pub struct Terminal {
     /// Lo ultimo que se puso en la pantalla, para no repintar lo mismo. Sin
     /// esto cada vuelta del bucle marca el arbol como sucio y el hilo de
     /// render pinta 60 veces por segundo una pantalla que no ha cambiado.
-    ultimo: Vec<Vec<Trozo>>,
+    ultimo: Vec<FilaPintada>,
     /// Una brocha por color, para no fabricar una por trozo y fotograma.
     brochas: HashMap<(u8, u8, u8), Rc<dyn IBrush>>,
     /// El cajetin de la IA, que mientras se ve **se queda las teclas**.
@@ -165,6 +177,28 @@ pub struct Terminal {
     directorio: Option<String>,
     /// La caja del cajetin, para no rehacerla cuando no cambia.
     ultimo_cajetin: Vec<Vec<Trozo>>,
+    /// El control de cada fila, en el mismo orden que `puestos`: es por donde
+    /// un test pregunta **donde puso FerroUI** una fila, que es lo unico que
+    /// sabe de verdad donde esta.
+    contenedores: Vec<Ref<Control>>,
+    /// Los bloques en los que se ha pulsado y todavia no se han plegado.
+    ///
+    /// **Un manejador de FerroUI no puede tocar el terminal**: corre mientras
+    /// se reparte la entrada, o sea con la ventana prestada, asi que lo unico
+    /// que hace es apuntar aqui el bloque. Quien lo pliega es la vuelta del
+    /// bucle, un paso despues.
+    pulsados: Rc<RefCell<Vec<usize>>>,
+
+    /// Donde esta el raton DENTRO de la ventana, la ultima vez que se supo.
+    ///
+    /// **No es donde esta en la pantalla**: lo que el compositor manda son
+    /// coordenadas de la superficie, y la superficie no empieza donde empieza
+    /// la pantalla (con marco del servidor hay unas decenas de pixeles de
+    /// diferencia, y la ventana puede estar en cualquier sitio). Esa diferencia
+    /// no se puede preguntar, asi que un test que quiera pulsar en un sitio de
+    /// la ventana **la deduce**: mueve el raton a un punto de la pantalla que
+    /// sabe y mira aqui en que punto de la ventana cayo.
+    raton: Option<(f64, f64)>,
 }
 
 impl Terminal {
@@ -228,6 +262,9 @@ impl Terminal {
             ollama: helios::ollama::Config::default(),
             directorio,
             ultimo_cajetin: Vec::new(),
+            contenedores: Vec::new(),
+            raton: None,
+            pulsados: Rc::new(RefCell::new(Vec::new())),
         })
     }
 
@@ -259,6 +296,15 @@ impl Terminal {
         let punteros = self.montada.ventana().borrow_mut().eventos_del_puntero();
         self.montada.techo().repartir_entrada(&punteros);
 
+        // Y lo que se haya pulsado, **despues** de repartir: el manejador solo
+        // apunta el bloque, porque mientras se reparte no se puede tocar el
+        // terminal. El raton se apunta aqui mismo, que es lo que deja a un test
+        // saber el desfase del marco del servidor.
+        self.apuntar_el_raton(&punteros);
+        for bloque in self.pulsados.borrow_mut().drain(..) {
+            self.vista.alternar(bloque);
+        }
+
         // Las teclas NO van a FerroUI: van a la pty.
         let teclas = self.montada.ventana().borrow_mut().eventos_de_teclas();
         self.teclear(&teclas)?;
@@ -274,6 +320,8 @@ impl Terminal {
             return Ok(Vuelta::Acabo);
         }
 
+        // Y al final, pintar: rehacer la pantalla es lo que tira los controles
+        // viejos, asi que va cuando ya nadie los necesita.
         self.refrescar();
         Dispatcher::ui_thread().run_jobs(None);
         self.montada.presentar()?;
@@ -408,13 +456,16 @@ impl Terminal {
     /// entera (se desplaza la pantalla) mucho mas a menudo de lo que cambia un
     /// trozo suelto, asi que casar lo viejo con lo nuevo costaria mas de lo que
     /// ahorra. Lo que si se reusa es la brocha de cada color.
-    fn rehacer(&mut self, filas: &[Vec<Trozo>], caja: &[Vec<Trozo>]) {
+    fn rehacer(&mut self, filas: &[FilaPintada], caja: &[Vec<Trozo>]) {
         self.pantalla.children().clear();
         self.puestos.clear();
+        self.contenedores.clear();
 
-        let del_cajetin = filas.len();
-        for (numero, trozos) in filas.iter().chain(caja.iter()).enumerate() {
-            let es_del_cajetin = numero >= del_cajetin;
+        let de_la_pantalla = filas.iter().map(|f| (&f.trozos, f.plegable));
+        let del_cajetin = caja.iter().map(|t| (t, None));
+        let cuantas_de_la_pantalla = filas.len();
+        for (numero, (trozos, plegable)) in de_la_pantalla.chain(del_cajetin).enumerate() {
+            let es_del_cajetin = numero >= cuantas_de_la_pantalla;
             let fila = StackPanel::new();
             fila.set_orientation(Orientation::Horizontal);
             fila.set_spacing(0.0);
@@ -461,16 +512,68 @@ impl Terminal {
             }
 
             // El cajetin va sobre la **placa** del tema, para que se vea que
-            // es otra cosa que la salida del terminal, no una linea mas.
-            if es_del_cajetin {
-                let caja = Border::new();
-                caja.set_background(Some(self.brocha(tecno::PLACA)));
-                caja.set_child(fila.upcast::<Control>());
-                self.pantalla.children().add(caja.upcast::<Control>());
-            } else {
-                self.pantalla.children().add(fila.upcast::<Control>());
-            }
+            // es otra cosa que la salida del terminal, no una linea mas. Y la
+            // fila de la orden de un bloque va igual: es su cabecera, y asi se
+            // ve donde empieza cada bloque antes de pulsar en el.
+            let contenedor: Ref<Control> = match (es_del_cajetin, plegable) {
+                (true, _) => {
+                    let caja = Border::new();
+                    caja.set_background(Some(self.brocha(tecno::PLACA)));
+                    caja.set_child(fila.upcast::<Control>());
+                    caja.upcast::<Control>()
+                }
+                // La cabecera de un bloque lleva la placa del tema debajo: es
+                // donde se pulsa para plegarlo, y asi se ve donde empieza cada
+                // bloque antes de pulsar. **El fondo es ademas lo que la hace
+                // pulsable**: un control sin brocha de fondo no entra en la
+                // prueba de impacto y el clic se cuela hasta la ventana.
+                (false, Some(bloque)) => {
+                    let caja = Border::new();
+                    caja.set_background(Some(self.brocha(tecno::PLACA)));
+                    let pulsados = self.pulsados.clone();
+                    caja.pointer_pressed(move |_, _| pulsados.borrow_mut().push(bloque));
+                    caja.set_child(fila.upcast::<Control>());
+                    caja.upcast::<Control>()
+                }
+                (false, None) => fila.upcast::<Control>(),
+            };
+            self.pantalla.children().add(contenedor.clone());
+            self.contenedores.push(contenedor);
             self.puestos.push(textos);
+        }
+    }
+
+    /// Donde ha puesto FerroUI una fila, en coordenadas de la ventana: la
+    /// esquina y la medida, en pixeles logicos.
+    ///
+    /// Es lo unico honesto para un test que quiera **pulsar en una fila**: el
+    /// alto de una linea sale de la fuente, y la ventana que da un compositor
+    /// de mosaico es la pantalla entera, asi que dividir el alto entre las
+    /// filas da un punto que no esta ni cerca.
+    ///
+    /// `None` si esa fila no esta puesta, o si todavia no se ha medido.
+    pub fn donde_esta_la_fila(&self, fila: usize) -> Option<(f64, f64, f64, f64)> {
+        let caja = self.contenedores.get(fila)?.get_transformed_bounds()?;
+        let r = caja.bounds.transform_to_aabb(caja.transform);
+        Some((r.x, r.y, r.width, r.height))
+    }
+
+    /// Donde cayo el raton dentro de la ventana la ultima vez. Ver el campo.
+    pub fn donde_esta_el_raton(&self) -> Option<(f64, f64)> {
+        self.raton
+    }
+
+    /// Apunta donde cayo el raton dentro de la ventana. Ver el campo `raton`.
+    fn apuntar_el_raton(&mut self, punteros: &[Puntero]) {
+        for evento in punteros {
+            match evento {
+                Puntero::Entra { x, y }
+                | Puntero::Mueve { x, y }
+                | Puntero::Pulsa { x, y, .. }
+                | Puntero::Suelta { x, y, .. }
+                | Puntero::Rueda { x, y, .. } => self.raton = Some((*x, *y)),
+                Puntero::Sale => self.raton = None,
+            }
         }
     }
 
@@ -494,21 +597,29 @@ impl Terminal {
 
     /// La pantalla en trozos de color: las filas de la rejilla con su color, y
     /// una linea de resumen donde haya un bloque plegado.
-    pub fn en_color(&self) -> Vec<Vec<Trozo>> {
+    pub fn en_color(&self) -> Vec<FilaPintada> {
         let (desde, hasta) = self.motor.rango_visible();
         let filas = self.vista.filas(self.motor.registro(), desde, hasta);
-        let mut salida: Vec<Vec<Trozo>> = Vec::with_capacity(filas.len());
+        let mut salida: Vec<FilaPintada> = Vec::with_capacity(filas.len());
         for fila in filas {
-            match fila {
-                Fila::Rejilla(f) => salida.push(self.motor.trozos_de(f).unwrap_or_default()),
-                Fila::Resumen(r) => salida.push(pintura::trozos_de_resumen(&r)),
-            }
+            salida.push(match fila {
+                Fila::Rejilla(f) => FilaPintada {
+                    trozos: self.motor.trozos_de(f).unwrap_or_default(),
+                    plegable: vista::plegable_en_fila(self.motor.registro(), f),
+                },
+                // Un resumen SIEMPRE se puede pulsar: es como se despliega lo
+                // que se plego.
+                Fila::Resumen(r) => FilaPintada {
+                    trozos: pintura::trozos_de_resumen(&r),
+                    plegable: Some(r.bloque),
+                },
+            });
         }
         // Las filas vacias del final no se pintan: una pantalla de 24 filas con
         // dos de texto no tiene que empujar la ventana con 22 lineas en blanco.
         while salida
             .last()
-            .is_some_and(|t| pintura::texto_de(t).trim().is_empty())
+            .is_some_and(|f| pintura::texto_de(&f.trozos).trim().is_empty())
         {
             salida.pop();
         }
@@ -519,7 +630,7 @@ impl Terminal {
     pub fn pintado(&self) -> String {
         self.en_color()
             .iter()
-            .map(|t| pintura::texto_de(t))
+            .map(|f| pintura::texto_de(&f.trozos))
             .collect::<Vec<_>>()
             .join("\n")
     }

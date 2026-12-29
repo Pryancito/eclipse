@@ -15,6 +15,7 @@ y no pintaria con LunUI, asi que pareceria de otro sistema.
 | La lista de bloques con su codigo de salida | `src/bloques.rs`, puesto |
 | El guion de bash que emite las marcas | `src/interprete.rs`, puesto |
 | Los bloques plegables (que se pinta y que se resume) | `src/vista.rs`, puesto |
+| Plegar un bloque pulsando en su cabecera | `src/ventana.rs`, puesto y probado dentro de sway (raton virtual) |
 | gemma4: explica un error o PROPONE una orden | `src/ia.rs`, puesto |
 | El binario, con y sin ventana | `src/main.rs`, puesto (`--ventana` abre la de verdad) |
 | La ventana y las letras (LunUI) | `src/ventana.rs`, puesto y probado dentro de sway |
@@ -174,7 +175,42 @@ Mientras se ve, **las teclas son suyas y no de bash**. Sin eso, escribir «borra
 los .tmp» lo escribiria ademas en el indicador y el Enter de aceptar lo
 ejecutaria.
 
+## Plegar un bloque con el raton
+
+Cada bloque lleva **su orden sobre la placa del tema**: esa es su cabecera, y
+pulsando en ella el bloque se pliega en una linea de resumen («la orden, ok, 3
+lineas, 0,1 s»). Pulsando en el resumen se vuelve a abrir.
+
+El clic lo reparte FerroUI, como cualquier control. Dos cosas que hay que saber:
+
+- **El fondo es lo que hace pulsable la cabecera.** Un control sin brocha de
+  fondo no entra en la prueba de impacto, y el clic se cuela hasta la ventana
+  sin que se entere nadie. Quitandosela, el clic solo acierta donde hay letras:
+  en la linea de resumen, que es mas corta, ya falla.
+- **El manejador no puede tocar el terminal**: corre mientras se reparte la
+  entrada. Apunta el bloque en una lista y lo pliega la vuelta del bucle, un
+  paso despues.
+
+Y dos trampas que solo enseña un compositor, las dos del test:
+
+- **La superficie no empieza donde empieza la pantalla.** `motion_absolute` va
+  en coordenadas de la pantalla y las cajas de los controles en las de la
+  ventana; aqui sway le pone marco del servidor, asi que hay 2 px a la izquierda
+  y 25 arriba. Esa diferencia no se puede preguntar: se deduce moviendo el raton
+  a un punto conocido y mirando `Terminal::donde_esta_el_raton`. Sin eso, el
+  clic en la primera fila cae en la barra del titulo, lo unico que llega es un
+  `Sale`, y **parece que FerroUI no reparte los clics**. Una tarde se fue en
+  creerlo, hasta que el hilo de LunUI enseño su test del mismo boton pasando.
+  En su sway no hay marco, asi que los dos sistemas de coordenadas coinciden y
+  la cuenta sin corregir acierta: **el marco no es una constante del sitio, es
+  una medida**.
+- **El bucle de la plataforma no se llama desde la vuelta.** Meter
+  `lunui::sistema::bucle().atender()` en el bucle del terminal (probando a ver
+  si asi llegaban los clics) dejaba el fotograma **vacio**, y lo cazo el test de
+  color: el rectangulo de lo invertido no pintaba ni un pixel. Quien decide
+  cuando se pinta es el reloj de dibujo de LunUI.
+
 ## Lo que falta para que sea un terminal
 
-La ventana, el teclado, los colores y el cajetin ya estan (`--ventana`). Quedan
-plegar un bloque con el raton y los paneles de al lado.
+La ventana, el teclado, los colores, el cajetin y plegar con el raton ya estan
+(`--ventana`). Quedan los paneles de al lado.

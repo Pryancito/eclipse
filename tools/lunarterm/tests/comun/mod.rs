@@ -22,6 +22,7 @@
 #![allow(dead_code)]
 
 pub mod ollama;
+pub mod raton;
 pub mod teclado;
 
 use std::path::{Path, PathBuf};
