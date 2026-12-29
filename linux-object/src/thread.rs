@@ -199,6 +199,15 @@ pub struct LinuxThreadExt {
     /// the same reason: every system call of every thread asks, and almost
     /// none has one.
     seccomp: AtomicBool,
+    /// Whether the thread has an `rseq` registration, published the same
+    /// way: every return to user mode asks.
+    rseq_on: AtomicBool,
+    /// Something happened that a critical section must be aborted for --
+    /// an interrupt or exception taken in user mode, an `rseq` membarrier
+    /// -- and has not been looked at yet (`TIF_NOTIFY_RESUME`).
+    rseq_kick: AtomicBool,
+    /// The CPU last written into the `struct rseq`, plus one; 0 for none.
+    rseq_cpu: core::sync::atomic::AtomicU32,
     /// The state itself.
     inner: Mutex<LinuxThread>,
     /// The waker of the wait this thread is parked in, when the wait asked
@@ -425,9 +434,13 @@ impl LinuxThreadExt {
         let deliverable = AtomicU64::new(linux.deliverable_signals());
         // A forked child starts inside its parent's sandbox.
         let seccomp = AtomicBool::new(linux.seccomp.is_on());
+        let rseq_on = AtomicBool::new(linux.rseq.is_some());
         Self {
             deliverable,
             seccomp,
+            rseq_on,
+            rseq_kick: AtomicBool::new(true),
+            rseq_cpu: core::sync::atomic::AtomicU32::new(0),
             inner: Mutex::new(linux),
             waiter: Mutex::new(None),
             _charge: crate::kmem::Charge::none(),
@@ -530,6 +543,33 @@ impl LinuxThreadExt {
         self.deliverable.load(Ordering::Acquire)
     }
 
+    /// Whether the thread has an `rseq` registration.
+    pub fn rseq_is_on(&self) -> bool {
+        self.rseq_on.load(Ordering::Acquire)
+    }
+
+    /// Ask for the thread's critical section to be looked at, and its CPU
+    /// numbers written, before it next runs in user mode.
+    pub fn rseq_kick(&self) {
+        self.rseq_kick.store(true, Ordering::Release);
+    }
+
+    /// The CPU last written into the thread's `struct rseq`.
+    pub fn rseq_last_cpu(&self) -> Option<u32> {
+        self.rseq_cpu.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    /// Take the request [`Self::rseq_kick`] left.
+    pub fn take_rseq_kick(&self) -> bool {
+        self.rseq_kick.swap(false, Ordering::AcqRel)
+    }
+
+    /// Note `cpu` as the one written into the `struct rseq`, answering
+    /// whether it was another.
+    pub fn rseq_cpu_moved(&self, cpu: u32) -> bool {
+        self.rseq_cpu.swap(cpu + 1, Ordering::AcqRel) != cpu + 1
+    }
+
     /// Whether the thread has a seccomp mode, and so whether its system
     /// calls go through [`Self::seccomp_verdict`]. Takes no lock: what every
     /// system call of every thread pays.
@@ -581,6 +621,9 @@ impl Drop for LinuxThreadGuard<'_> {
         self.ext
             .seccomp
             .store(self.guard.seccomp.is_on(), Ordering::Release);
+        self.ext
+            .rseq_on
+            .store(self.guard.rseq.is_some(), Ordering::Release);
         // Something became deliverable that was not: a wait parked on this
         // thread is told here, whoever queued it and whether or not they
         // remembered to (`wake_signal_sleeper`).
@@ -901,23 +944,17 @@ fn release_robust_locks_of(thread: &Thread) {
                     }
                     if wake {
                         futex.wake(1);
-                        // A PI waiter is on whichever queue ITS flags chose,
-                        // and `FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG` on a word
-                        // in shared memory -- a non-pshared PI mutex that
-                        // happens to live in a `MAP_SHARED` page -- sleeps on
-                        // the per-process table, not the shared futex woken
-                        // above. Linux reaches it through the lock's
-                        // pi_state whatever the flags; with none here, wake
-                        // that queue too when it is a different one. A
+                        // A waiter is on whichever queue ITS flags chose:
+                        // `FUTEX_LOCK_PI | FUTEX_PRIVATE_FLAG` on a word in
+                        // shared memory -- a non-pshared PI mutex that
+                        // happens to live in a `MAP_SHARED` page -- sleeps
+                        // on the per-process table, not the shared futex
+                        // woken above (Linux reaches it through the lock's
+                        // pi_state whatever the flags), and so does a
+                        // private-flag wait on a private robust lock. A
                         // second woken waiter only loses the retry and
                         // sleeps again.
-                        if lock.pi {
-                            if let Some(private) = proc.linux().get_futex(lock.addr) {
-                                if !Arc::ptr_eq(&private, &futex) {
-                                    private.wake(1);
-                                }
-                            }
-                        }
+                        shared_futex::wake_private_kind_too(proc, lock.addr, &futex, 1);
                     }
                     break;
                 }
@@ -976,6 +1013,7 @@ impl CurrentThreadExt for CurrentThread {
                         // `futex_for_shared_op`.
                         if let Some(futex) = shared_futex::futex_for_shared_op(self.proc(), vaddr) {
                             futex.wake(1);
+                            shared_futex::wake_private_kind_too(self.proc(), vaddr, &futex, 1);
                         }
                     }
                 }
@@ -995,6 +1033,7 @@ impl CurrentThreadExt for CurrentThread {
                     let uaddr = clear_child_tid.as_addr();
                     if let Some(futex) = shared_futex::futex_for_shared_op(self.proc(), uaddr) {
                         futex.wake(1);
+                        shared_futex::wake_private_kind_too(self.proc(), uaddr, &futex, 1);
                     }
                 }
             }
@@ -1338,6 +1377,15 @@ pub struct LinuxThread {
     /// `get_task_ioprio` does. Recorded and read back: there is no I/O
     /// scheduler here to act on it, but `ionice` must see what it set.
     pub ioprio: u16,
+    /// The thread's memory policy (`set_mempolicy(2)`), `MPOL_DEFAULT` until
+    /// it sets one. With one memory node every policy allocates the same
+    /// way; it is kept so `get_mempolicy` reports what was set, and so a
+    /// child or a new thread inherits it (`mpol_dup` in `copy_process`).
+    pub mempolicy: crate::process::vm_attrs::MemPolicy,
+    /// Its `rseq(2)` registration. A forked child keeps it, as its copy of
+    /// the memory has the structure at the same place; a new thread starts
+    /// without one, and `execve` drops it.
+    pub rseq: Option<rseq::RseqArea>,
     /// The entries of the pending signals in `signals`: who sent a `kill`,
     /// which child a `SIGCHLD` is about, each `sigqueue` value of a real-time
     /// signal sent more than once. Read by [`Self::take_siginfo`].
@@ -1651,6 +1699,8 @@ impl LinuxThread {
             timerslack_ns: 0,
             timerslack_default_ns: 0,
             ioprio: 0,
+            mempolicy: Default::default(),
+            rseq: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
@@ -1709,6 +1759,12 @@ impl LinuxThread {
             // child of `ionice -c3 make` is idle-class too; with CLONE_IO it
             // shares the creator's, which reads the same.
             ioprio: self.ioprio,
+            mempolicy: self.mempolicy,
+            rseq: if shares_address_space {
+                None
+            } else {
+                self.rseq
+            },
             // `dup_task_struct()` copies the whole task, name included, and
             // nothing in `copy_process` resets it: a thread, or a child, is
             // called what its creator is called until it renames itself or
@@ -1798,6 +1854,10 @@ impl LinuxThread {
             // The io_context is not part of the image: `ionice -c3 cmd` is
             // an `ioprio_set` followed by an `execve`, and it must stick.
             ioprio: _,
+            // `numactl --membind=0 cmd` is a `set_mempolicy` and an
+            // `execve`: the policy is the task's, not the image's.
+            mempolicy: _,
+            rseq,
             // Pending signals survive `execve`, and what went with them too.
             queue: _,
             handling_info: _,
@@ -1808,6 +1868,8 @@ impl LinuxThread {
             seccomp: _,
         } = self;
         *restart_sleep = None;
+        // `rseq_execve`: the structure was in the image being replaced.
+        *rseq = None;
 
         // `mm_release()`: the address the kernel writes a 0 into, and
         // futex-wakes, when this thread dies. It points into the image being
@@ -2057,6 +2119,7 @@ impl LinuxThread {
 mod child_fresh_tests;
 
 pub mod io_acct;
+pub mod rseq;
 
 #[cfg(test)]
 mod deliverable_mirror_tests;
@@ -2109,6 +2172,8 @@ mod signal_delivery_tests {
             timerslack_ns: 0,
             timerslack_default_ns: 0,
             ioprio: IDLE_IOPRIO,
+            mempolicy: Default::default(),
+            rseq: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
@@ -3275,6 +3340,8 @@ mod exec_reset_tests {
             timerslack_ns: 1_234_567,
             timerslack_default_ns: 0,
             ioprio: IDLE_IOPRIO,
+            mempolicy: Default::default(),
+            rseq: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
@@ -3468,6 +3535,8 @@ mod clone_inheritance_tests {
             timerslack_ns: 1_234_567,
             timerslack_default_ns: 0,
             ioprio: IDLE_IOPRIO,
+            mempolicy: Default::default(),
+            rseq: None,
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,

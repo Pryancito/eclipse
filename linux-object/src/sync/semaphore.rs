@@ -50,6 +50,11 @@ struct SemaphoreInner {
     adj_epoch: u64,
     /// EventBus of this Semaphore
     eventbus: EventBus,
+    /// `semop` callers parked because an operation on this semaphore would
+    /// take it below zero (`semncnt`).
+    ncnt: usize,
+    /// `semop` callers parked waiting for it to be zero (`semzcnt`).
+    zcnt: usize,
 }
 
 impl SemaphoreInner {
@@ -71,6 +76,24 @@ impl SemaphoreInner {
     }
 }
 
+/// A waiter [`Semaphore::count_waiter`] counted; dropping it takes it off
+/// the count again.
+pub struct SemWaiter {
+    inner: Arc<Mutex<SemaphoreInner>>,
+    for_zero: bool,
+}
+
+impl Drop for SemWaiter {
+    fn drop(&mut self) {
+        let mut inner = self.inner.lock();
+        if self.for_zero {
+            inner.zcnt -= 1;
+        } else {
+            inner.ncnt -= 1;
+        }
+    }
+}
+
 /// An RAII guard which will release a resource acquired from a semaphore when
 /// dropped.
 pub struct SemaphoreGuard<'a> {
@@ -88,6 +111,8 @@ impl Semaphore {
             lock: Arc::new(Mutex::new(SemaphoreInner {
                 count,
                 removed: false,
+                ncnt: 0,
+                zcnt: 0,
                 pid: 0,
                 generation: 0,
                 adj_epoch: 0,
@@ -242,9 +267,29 @@ impl Semaphore {
         self.lock.lock().count
     }
 
-    /// Get the current eventbus callback length
+    /// `GETNCNT`: how many `semop` callers wait for the value to grow.
     pub fn get_ncnt(&self) -> usize {
-        self.lock.lock().eventbus.get_callback_len()
+        self.lock.lock().ncnt
+    }
+
+    /// `GETZCNT`: how many `semop` callers wait for the value to be zero.
+    pub fn get_zcnt(&self) -> usize {
+        self.lock.lock().zcnt
+    }
+
+    /// Count a `semop` caller as waiting on this semaphore, for zero or for
+    /// a larger value, until the returned guard is dropped.
+    pub fn count_waiter(&self, for_zero: bool) -> SemWaiter {
+        let mut inner = self.lock.lock();
+        if for_zero {
+            inner.zcnt += 1;
+        } else {
+            inner.ncnt += 1;
+        }
+        SemWaiter {
+            inner: self.lock.clone(),
+            for_zero,
+        }
     }
 
     /// Get the current pid
@@ -664,6 +709,21 @@ mod semop_primitive_tests {
         );
         sem.set(-2);
         assert!(!can_acquire(&sem));
+    }
+
+    /// `semncnt` and `semzcnt` count the waiters still parked.
+    #[test]
+    fn a_counted_waiter_is_on_its_own_count_until_dropped() {
+        let sem = Semaphore::new(0);
+        let z = sem.count_waiter(true);
+        let n = sem.count_waiter(false);
+        let n2 = sem.count_waiter(false);
+        assert_eq!((sem.get_ncnt(), sem.get_zcnt()), (2, 1));
+        drop(z);
+        drop(n);
+        assert_eq!((sem.get_ncnt(), sem.get_zcnt()), (1, 0));
+        drop(n2);
+        assert_eq!((sem.get_ncnt(), sem.get_zcnt()), (0, 0));
     }
 
     /// Every write to the value moves the generation on, whichever way it

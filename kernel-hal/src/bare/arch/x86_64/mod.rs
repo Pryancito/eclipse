@@ -157,6 +157,21 @@ pub fn primary_init() {
     unsafe {
         // enable global page
         Cr4::update(|f| f.insert(Cr4Flags::PAGE_GLOBAL));
+        // What the APs' trampoline sets and the firmware need not have set
+        // on the BSP (Linux sets both in `fpu__init_cpu`): an unmasked SSE
+        // exception is #XM (SIGFPE) and not #UD, and an unmasked x87 one is
+        // #MF (SIGFPE) and not the legacy FERR# line, which nothing listens
+        // to -- a program that unmasked divide-by-zero went on with a
+        // garbage result instead of being told.
+        Cr4::update(|f| f.insert(Cr4Flags::OSXMMEXCPT_ENABLE));
+        core::arch::asm!(
+            "mov {tmp}, cr0",
+            "or  {tmp}, {ne}",
+            "mov cr0, {tmp}",
+            tmp = out(reg) _,
+            ne = const 1u64 << 5,
+            options(nostack, preserves_flags),
+        );
     }
     // Scale the BSP's P-state and pick its idle C-state before bringing up the
     // APs (each AP runs the same per-CPU setup from `secondary_init`). This is

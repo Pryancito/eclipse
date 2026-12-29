@@ -124,6 +124,8 @@ const PR_SET_TIMERSLACK: i32 = 29;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_TIMERSLACK: i32 = 30;
 /// See [`PR_SET_PDEATHSIG`].
+const PR_SET_MM: i32 = 35;
+/// See [`PR_SET_PDEATHSIG`].
 const PR_SET_CHILD_SUBREAPER: i32 = 36;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_CHILD_SUBREAPER: i32 = 37;
@@ -137,6 +139,45 @@ const PR_GET_TID_ADDRESS: i32 = 40;
 const PR_SET_THP_DISABLE: i32 = 41;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_THP_DISABLE: i32 = 42;
+
+/// `PR_SET_MM_MAP`, the checkpoint/restore form that sets every field at
+/// once from a `struct prctl_mm_map`.
+const PR_SET_MM_MAP: usize = 14;
+/// `PR_SET_MM_MAP_SIZE`: the size of that structure.
+const PR_SET_MM_MAP_SIZE: usize = 15;
+/// `PR_SET_MM_AUXV`, the one other option with a fourth argument.
+const PR_SET_MM_AUXV: usize = 12;
+/// `sizeof(struct prctl_mm_map)`: thirteen `__u64`s, a `__u64 *`, a
+/// `__u32` and a `__u32` padded to eight.
+const PRCTL_MM_MAP_SIZE: u32 = 104;
+
+/// What `prctl_set_mm` does once its checks pass.
+#[derive(Debug, PartialEq, Eq)]
+enum SetMm {
+    /// `PR_SET_MM_MAP_SIZE`: write the structure's size.
+    MapSize,
+}
+
+/// `prctl_set_mm`: the checks in Linux's order. A fifth argument, or a
+/// fourth on an option that takes none, is `EINVAL`; the size query needs
+/// no privilege; everything else needs `CAP_SYS_RESOURCE` over the machine
+/// (`EPERM`, whatever user namespace the caller holds capabilities in).
+/// This kernel does not let a process rewrite where its own code, data,
+/// stack, arguments or auxiliary vector are, so what a privileged caller
+/// asks after that is `EINVAL`, which is what Linux answers for an option
+/// or an address it will not take.
+fn prctl_set_mm_verdict(opt: usize, a4: usize, a5: usize, capable: bool) -> LxResult<SetMm> {
+    if a5 != 0 || (a4 != 0 && !matches!(opt, PR_SET_MM_AUXV | PR_SET_MM_MAP | PR_SET_MM_MAP_SIZE)) {
+        return Err(LxError::EINVAL);
+    }
+    if opt == PR_SET_MM_MAP_SIZE {
+        return Ok(SetMm::MapSize);
+    }
+    if !capable {
+        return Err(LxError::EPERM);
+    }
+    Err(LxError::EINVAL)
+}
 
 /// Linux's default timer slack, 50 us (`init_task`'s `timer_slack_ns`), which
 /// is what `PR_SET_TIMERSLACK` restores for a non-positive argument and what
@@ -3190,6 +3231,17 @@ impl Syscall<'_> {
             PR_GET_THP_DISABLE => Ok(proc.thp_disable() as usize),
             PR_SET_KEEPCAPS | PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_SET_SECUREBITS
             | PR_CAP_AMBIENT => self.prctl_caps(option, a2, a3, a4, a5),
+            PR_SET_MM => {
+                let SetMm::MapSize = prctl_set_mm_verdict(
+                    a2,
+                    a4,
+                    a5,
+                    proc.capable(linux_object::process::CAP_SYS_RESOURCE),
+                )?;
+                let mut out: UserOutPtr<u32> = a3.into();
+                out.write(PRCTL_MM_MAP_SIZE)?;
+                Ok(0)
+            }
             _ => {
                 debug!("prctl: unknown option {}", option);
                 Err(LxError::EINVAL)
@@ -3769,67 +3821,7 @@ mod comm_from_path_tests {
 mod keepcaps_tests;
 
 #[cfg(test)]
-mod wait4_finish_tests {
-    //! `wait4(2)`'s out-pointers when `WNOHANG` finds nothing.
-
-    use super::*;
-    use linux_object::process::ChildCpu;
-
-    /// Nothing found is 0 and both out-pointers untouched: the status the
-    /// caller kept there stays.
-    #[test]
-    fn nothing_found_leaves_the_status_and_the_rusage_alone() {
-        let mut status: i32 = 0x1234;
-        let mut rusage = RUsage::default();
-        rusage.utime.sec = 9;
-        let ws = UserOutPtr::from(&mut status as *mut i32 as usize);
-        let ru = UserOutPtr::from(&mut rusage as *mut RUsage as usize);
-        assert_eq!(wait4_finish(ws, ru, None, false), Ok(0));
-        assert_eq!(status, 0x1234, "the status the caller kept");
-        assert_eq!(rusage.utime.sec, 9);
-        // Null pointers are fine either way.
-        assert_eq!(
-            wait4_finish(UserOutPtr::from(0), UserOutPtr::from(0), None, false),
-            Ok(0)
-        );
-    }
-
-    /// A child found is its pid, its status and its CPU time.
-    #[test]
-    fn a_child_found_is_its_pid_with_status_and_cpu_time_written() {
-        let mut status: i32 = 0x1234;
-        let mut rusage = RUsage::default();
-        let ws = UserOutPtr::from(&mut status as *mut i32 as usize);
-        let ru = UserOutPtr::from(&mut rusage as *mut RUsage as usize);
-        let cpu = ChildCpu {
-            utime_ns: 1_500_000_000,
-            stime_ns: 250_000,
-            ..Default::default()
-        };
-        assert_eq!(
-            wait4_finish(ws, ru, Some((4242, 7 << 8, cpu)), false),
-            Ok(4242)
-        );
-        assert_eq!(status, 7 << 8);
-        assert_eq!((rusage.utime.sec, rusage.utime.usec), (1, 500_000));
-        assert_eq!((rusage.stime.sec, rusage.stime.usec), (0, 250));
-        // With null pointers the pid still comes back.
-        let cpu = ChildCpu {
-            utime_ns: 0,
-            stime_ns: 0,
-            ..Default::default()
-        };
-        assert_eq!(
-            wait4_finish(
-                UserOutPtr::from(0),
-                UserOutPtr::from(0),
-                Some((5, 0, cpu)),
-                false
-            ),
-            Ok(5)
-        );
-    }
-}
+mod wait4_finish_tests;
 
 #[cfg(test)]
 mod waitid_report_tests;

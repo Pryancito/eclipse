@@ -137,11 +137,16 @@ pub(super) fn proc_task_status(proc: &Process, thread: Option<&Arc<Thread>>) -> 
         let sizes = layout::Sizes::of(&rows, layout::Mm::of(proc).as_ref());
         let _ = write!(
             out,
-            "VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\n\
+            "VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t{:8} kB\nVmPin:\t{:8} kB\n\
+             VmHWM:\t{:8} kB\nVmRSS:\t{:8} kB\n\
              VmData:\t{:8} kB\nVmStk:\t{:8} kB\nVmExe:\t{:8} kB\nVmLib:\t{:8} kB\n\
              VmPTE:\t{:8} kB\nVmSwap:\t{:8} kB\n",
             vm_peak_kb,
             vm_size_kb,
+            // `mm->locked_vm`: what `mlock`, `MAP_LOCKED` and `mlockall`
+            // locked; nothing pins pages (`pinned_vm`) here.
+            lp.map_or(0, |lp| lp.with_mm_attrs(|a| a.locked.total())) / 1024,
+            0,
             vm_hwm_kb,
             vm_rss_kb,
             sizes.data / 1024,

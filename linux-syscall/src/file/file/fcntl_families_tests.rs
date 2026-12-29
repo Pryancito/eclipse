@@ -202,20 +202,22 @@ fn the_seals_of_a_memfd_are_read_and_added_and_neither_command_does_the_other_s_
                 Err(LxError::EPERM)
             );
 
-            // Seals exist only on memfds. An ordinary file is a `File` just
-            // like a memfd is, so this is the pair that says the branch asks
-            // the inode and not the descriptor's class.
+            // An ordinary file is a `File` just like a memfd is, so this is
+            // the pair that says the branch asks the inode and not the
+            // descriptor's class. This one is on tmpfs, which is shmem as
+            // a memfd is: born with `F_SEAL_SEAL`, so it reports that and
+            // takes no other.
             let plain = FileDesc::from(an_ordinary_file(&lp, "/seals") as i32);
             assert_eq!(
                 sys.sys_fcntl(plain, F_GET_SEALS, 0).await,
-                Err(LxError::EINVAL),
-                "an ordinary file reported a seal word"
+                Ok(F_SEAL_SEAL as usize),
+                "a tmpfs file did not report F_SEAL_SEAL"
             );
             assert_eq!(
                 sys.sys_fcntl(plain, F_ADD_SEALS, F_SEAL_WRITE as usize)
                     .await,
-                Err(LxError::EINVAL),
-                "an ordinary file took a seal"
+                Err(LxError::EPERM),
+                "a tmpfs file took a seal"
             );
 
             // And a descriptor that is not a file at all is refused one

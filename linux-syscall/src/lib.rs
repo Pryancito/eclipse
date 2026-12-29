@@ -50,6 +50,7 @@ use self::file::{XattrOp, XattrTarget};
 pub use self::restart::{
     restart_number, restarts_after_handler, restarts_after_stop, restarts_whatever_the_handler,
 };
+pub use self::rseq::{rseq_before_user, RseqResume};
 pub use self::time::run_cpu_timers;
 
 mod consts {
@@ -444,6 +445,7 @@ mod net;
 mod on_a_thread;
 mod outparams;
 mod restart;
+mod rseq;
 mod signal;
 #[cfg(test)]
 mod table_tests;
@@ -1005,12 +1007,9 @@ impl Syscall<'_> {
             Sys::PRCTL => self.sys_prctl(a0 as i32, a1, a2, a3, a4),
             Sys::SECCOMP => self.sys_seccomp(a0, a1, a2),
             Sys::PERSONALITY => self.sys_personality(a0),
-            // `rseq` (restartable sequences) is optional: glibc probes it on
-            // every thread start and silently falls back when it is missing.
-            // Return ENOSYS quietly so we don't (a) advertise a feature we don't
-            // implement, nor (b) flood the log with "unknown syscall: RSEQ" on
-            // every process spawn (very visible under `perf`/exec-heavy loads).
-            Sys::RSEQ => Err(LxError::ENOSYS),
+            // Restartable sequences: see `rseq.rs`. Native callers only; the
+            // 32-bit table leaves `rseq` out and answers `ENOSYS`.
+            Sys::RSEQ => self.sys_rseq(a0, a1 as u32, a2 as u32, a3 as u32),
             // Same treatment: glibc/util-linux/wlroots stacks probe
             // name_to_handle_at on hotplug/device paths and handle ENOSYS
             // fine; the loud per-call ERROR line was pure log noise.
