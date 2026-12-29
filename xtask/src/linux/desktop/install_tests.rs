@@ -554,6 +554,9 @@ fn installed_elsewhere() -> String {
         // Helios: `helios` is named by Super+H and installed from
         // `linux/helios.rs`, which is where everything about it lives.
         + &source("xtask/src/linux/helios.rs")
+        // LunarAI: the binary `lunarai` is named by Super+J (through the box
+        // of Helios) and installed from `linux/lunarai.rs`, same as above.
+        + &source("xtask/src/linux/lunarai.rs")
 }
 
 /// And the other way round: a wrapper nothing names is dead weight in the

@@ -2467,12 +2467,15 @@ fn write_labwc_rc(rootfs: &Path) {
          would have been the obvious key and is taken by the desktop menu
          (above), so H, for Helios. Does nothing without `heliosd`. -->
     <keybind key="W-H"><action name="Execute"><command>/usr/local/bin/helios</command></action></keybind>
-    <!-- Super+G: LunarAI, the system agent. The SAME box as Helios, opened
-         opened for it: you write what you want from the system ("pon el tema
-         tecno") and LunarAI picks from its closed list of actions. G for
-         "aGente": Super+A is what anchors a window inside Helios, and Super+I
-         is the control panel above. Does nothing without `lunarai`. -->
-    <keybind key="W-G"><action name="Execute"><command>/usr/local/bin/helios --para /usr/local/bin/eclipse-lunarai</command></action></keybind>
+    <!-- Super+J: LunarAI, the system agent, in the SAME box as Helios, which
+         runs it with the box protocol over pipes: you write what you want
+         from the system ("pon el tema tecno") and LunarAI picks from its
+         closed list of actions. It names the BINARY, not `eclipse-lunarai`:
+         that wrapper opens a terminal, which is the other way in (the menu
+         entry). J because it is next to H and the rest is taken: Super+I is
+         the control panel above, and Super+A anchors a widget inside Helios.
+         Does nothing without `lunarai`. -->
+    <keybind key="W-J"><action name="Execute"><command>/usr/local/bin/helios --para /usr/local/bin/lunarai</command></action></keybind>
     <!-- Ctrl+Shift+Esc: the system monitor (lunarmon), as on other desktops. -->
     <keybind key="C-S-Escape"><action name="Execute"><command>/usr/local/bin/eclipse-monitor</command></action></keybind>
     <keybind key="A-Tab"><action name="NextWindow"/></keybind>
