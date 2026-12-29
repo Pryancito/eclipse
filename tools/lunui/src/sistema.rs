@@ -25,6 +25,8 @@ use crate::techo::Techo;
 use crate::ventana::{Marco, Ventana};
 use ferroui_base::input::platform::{KeyGestureFormatInfo, PlatformHotkeyConfiguration};
 use crate::bucle::Bucle;
+use crate::portapapeles::PortapapelesDeFerroUI;
+use ferroui_base::input::platform::{Clipboard, IClipboard, IClipboardImpl};
 use ferroui_base::input::StandardCursorType;
 use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 use ferroui_base::input::{IKeyboardDevice, KeyboardDevice};
@@ -172,6 +174,17 @@ impl Default for Opciones {
     }
 }
 
+/// Lo que una ventana o un menu de LunUI ofrece a FerroUI como rasgo opcional:
+/// hoy el portapapeles, que es por donde lo pide un `TextBox`.
+pub(crate) fn rasgo(tipo: std::any::TypeId) -> Option<Rc<dyn std::any::Any>> {
+    if tipo == std::any::TypeId::of::<dyn IClipboard>() {
+        use ferroui_base::LocatorExtensions;
+        let portapapeles = FerroLocator::current().get_service::<dyn IClipboard>()?;
+        return Some(Rc::new(portapapeles));
+    }
+    None
+}
+
 /// El bucle del hilo de la interfaz, o `None` si la plataforma no se ha
 /// iniciado.
 pub fn bucle() -> Option<Rc<Bucle>> {
@@ -223,6 +236,16 @@ fn iniciar(opciones: Opciones) {
     let bucle = Rc::new(Bucle::new().expect("un tubo para despertar el hilo de la interfaz"));
     Dispatcher::initialize_ui_thread_dispatcher(bucle.clone());
     BUCLE.with(|slot| *slot.borrow_mut() = Some(bucle));
+
+    // El portapapeles: FerroUI lo pide como servicio y como rasgo de la
+    // ventana ([`rasgo`]). La mitad de Wayland vive en cada concha.
+    let portapapeles: Rc<dyn IClipboardImpl> = Rc::new(PortapapelesDeFerroUI);
+    let envoltorio: Rc<dyn IClipboard> = Clipboard::new(portapapeles.clone());
+    FerroLocator::current_mutable()
+        .bind::<dyn IClipboardImpl>()
+        .to_constant(portapapeles)
+        .bind::<dyn IClipboard>()
+        .to_constant(envoltorio);
 
     let compositor = Compositor::new(None, false);
     COMPOSITOR.with(|slot| *slot.borrow_mut() = Some(compositor));
@@ -304,6 +327,8 @@ pub fn montar_con(
 ) -> Result<PanelMontado, Error> {
     let panel = Panel::abrir_con(nombre, borde, grosor, teclas)?;
     let techo = Techo::new(panel, compositor());
+    let concha: Rc<RefCell<dyn crate::techo::Concha>> = techo.concha().clone();
+    crate::portapapeles::usar(Rc::downgrade(&concha));
     let raiz = EmbeddableControlRoot::with_impl(techo.clone());
     raiz.prepare();
     // Sin esto el arbol esta montado y medido pero **nadie lo dibuja**: el que
@@ -405,6 +430,8 @@ pub fn montar_ventana_con(
 ) -> Result<VentanaMontada, Error> {
     let ventana = Ventana::abrir_con(titulo, id_app, ancho, alto, marco)?;
     let techo = Techo::new(ventana, compositor());
+    let concha: Rc<RefCell<dyn crate::techo::Concha>> = techo.concha().clone();
+    crate::portapapeles::usar(Rc::downgrade(&concha));
     let raiz = EmbeddableControlRoot::with_impl(techo.clone());
     raiz.prepare();
     // Igual que en el panel: sin esto el arbol esta montado y medido pero

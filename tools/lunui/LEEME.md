@@ -21,7 +21,8 @@ formas de **WinUI 3** y nuestra paleta encima. Lo que hay hoy y lo que falta:
 | Menus, desplegables y avisos emergentes (`xdg_popup`, con submenus) | `src/emergente.rs` |
 | Forma del puntero (`cursor-shape-v1`) | `src/sistema.rs` + `src/plataforma.rs` |
 | El bucle del hilo de la interfaz (temporizadores de FerroUI) | `src/bucle.rs` |
-| Portapapeles, teclas muertas | **falta**, es lo siguiente |
+| Copiar y pegar (`wl_data_device`, el `IClipboard` de FerroUI) | `src/portapapeles.rs`, probado contra `wl-copy` y `wl-paste` |
+| Teclas muertas y tecla Compose (´ + a = á) | `src/teclas.rs`, con la tabla de composicion del sistema |
 | El tema «Corona» | **falta** |
 | Pasar `lunarbar`, `lunarrun`, `lunarbg` y Helios | **falta**; `lunarbar` el ultimo, que esta siempre en pantalla |
 
@@ -79,9 +80,23 @@ el raton: el mapa llega al crear el objeto y el foco cuando el compositor
 decide, y **lo que se pulse antes del foco se pierde** sin error y sin rastro.
 `Panel::tiene_foco_de_teclas` lo dice.
 
+**Las teclas muertas** pasan por la tabla de composicion de kbvm (la
+caracteristica `compose`): la del idioma del entorno, que respeta
+`~/.XCompose`, luego la de `en_US.UTF-8`, y si el sistema no tiene
+`/usr/share/X11/locale` (un binario estatico en un sistema minimo), la de
+`src/composicion-de-respaldo.txt`, que va dentro del binario con los acentos de
+Europa occidental. La tecla muerta sola no escribe; la siguiente escribe la
+letra compuesta; una secuencia que no lleva a nada se tira.
+
+**El portapapeles** viaja por tuberias: cada lectura y cada escritura va en su
+hilo, para que un programa lento al otro lado no congele la interfaz. Cuando la
+seleccion es nuestra se lee de memoria, porque pedirsela al compositor y
+servirla desde el mismo hilo se bloquearia. `set_selection` necesita el numero
+de serie de una pulsacion de verdad, asi que solo se copia despues de una tecla
+o un clic.
+
 Lo que falta: la tecla **fisica** (la posicion, para un atajo que no mire la
-disposicion) es otra tabla y va en su tanda, y las teclas muertas (acentos)
-necesitan la tabla de composicion, que kbvm tambien trae.
+disposicion) es otra tabla y va en su tanda.
 
 ## Como se prueba aqui
 
@@ -95,7 +110,7 @@ tests lo levantan ellos solos; sin sway instalado se saltan, salvo con
 `LUNUI_EXIGE_COMPOSITOR=1`, que es como los corre la CI.
 
 ```
-sudo apt-get install -y sway fonts-dejavu-core
+sudo apt-get install -y sway wl-clipboard fonts-dejavu-core
 LUNUI_EXIGE_COMPOSITOR=1 cargo test --manifest-path tools/lunui/Cargo.toml -- --test-threads=1
 cargo build --manifest-path tools/lunui/Cargo.toml --target x86_64-unknown-linux-musl
 ```

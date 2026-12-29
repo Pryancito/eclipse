@@ -273,6 +273,8 @@ struct Estado {
     /// La ultima forma que se le pidio al compositor, para quien quiera
     /// comprobar que llego (un test). `None` es que no se ha pedido ninguna.
     forma_pedida: Cell<Option<Option<Shape>>>,
+    /// El portapapeles del escritorio, por `wl_data_device`.
+    portapapeles: crate::portapapeles::Portapapeles,
     /// El serial de la ultima pulsacion del raton. Es lo que `xdg_popup.grab`
     /// pide para saber que el menu lo abrio la persona y no el programa.
     ultima_pulsacion: Option<(wl_seat::WlSeat, u32)>,
@@ -331,6 +333,14 @@ impl Panel {
         let shell = LayerShell::bind(&globals, &qh)
             .map_err(|_| Error::SinProtocolo("zwlr_layer_shell_v1"))?;
         let shm = Shm::bind(&globals, &qh).map_err(|_| Error::SinProtocolo("wl_shm"))?;
+        // El portapapeles es opcional: sin el se copia y se pega dentro del
+        // programa y nada mas, pero la concha se abre.
+        let portapapeles = crate::portapapeles::Portapapeles::new(
+            smithay_client_toolkit::data_device_manager::DataDeviceManagerState::bind(
+                &globals, &qh,
+            )
+            .ok(),
+        );
         // `xdg_wm_base` a pelo y no `XdgShell` de sctk: ese trae de paso el
         // gestor de decoraciones, que pide manejadores de ventana que un panel
         // no tiene. Para un menu basta con la base.
@@ -380,6 +390,7 @@ impl Panel {
             raton_en: None,
             forma_pedida: Cell::new(None),
             ultima_pulsacion: None,
+            portapapeles,
             medida: None,
             escala: 1,
             cerrado: false,
@@ -952,6 +963,22 @@ impl Panel {
         self.estado.forma_pedida.get()
     }
 
+    /// Copia `datos` (tipo y bytes) al portapapeles del escritorio.
+    pub fn poner_portapapeles(
+        &mut self,
+        datos: Vec<(String, std::sync::Arc<[u8]>)>,
+    ) -> Result<(), &'static str> {
+        let qh = self.cola.handle();
+        let hecho = self.estado.portapapeles.poner(&qh, datos);
+        let _ = self.conexion.flush();
+        hecho
+    }
+
+    /// El portapapeles del panel, para preguntarle.
+    pub fn portapapeles(&self) -> &crate::portapapeles::Portapapeles {
+        &self.estado.portapapeles
+    }
+
     /// Si el compositor sirve `xdg_wm_base`, que es de donde salen los menus.
     pub fn sirve_emergentes(&self) -> bool {
         self.xdg.is_some()
@@ -1085,6 +1112,9 @@ impl SeatHandler for Estado {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        // El dispositivo de datos es del asiento, no del raton ni del teclado:
+        // se pide con la primera capacidad que llegue.
+        self.portapapeles.con_asiento(qh, &seat);
         if capability == Capability::Pointer && self.puntero.is_none() {
             self.puntero = self.seat_state.get_pointer(qh, &seat).ok();
             if let (Some(formas), Some(puntero)) = (&self.formas, &self.puntero) {
@@ -1140,6 +1170,12 @@ impl PointerHandler for Estado {
     ) {
         let nuestra = self.capa.wl_surface().clone();
         for evento in eventos {
+            match evento.kind {
+                PointerEventKind::Enter { serial } | PointerEventKind::Press { serial, .. } => {
+                    self.portapapeles.entrada(serial);
+                }
+                _ => {}
+            }
             if let PointerEventKind::Press { serial, .. } = evento.kind {
                 if let Some(seat) = self.seat_state.seats().next() {
                     self.ultima_pulsacion = Some((seat, serial));
@@ -1248,8 +1284,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, DatosDeTeclado> for Estado {
                     teclado.modificadores(mods_depressed, mods_latched, mods_locked, group);
                 }
             }
-            wl_keyboard::Event::Key { key, state, .. } => {
-                let Some(teclado) = &estado.teclado else {
+            wl_keyboard::Event::Key {
+                key, state, serial, ..
+            } => {
+                estado.portapapeles.entrada(serial);
+                let Some(teclado) = &mut estado.teclado else {
                     // Sin mapa no se sabe que tecla es: callarse es mejor que
                     // inventar una letra.
                     return;
@@ -1260,7 +1299,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, DatosDeTeclado> for Estado {
                     Ok(wl_keyboard::KeyState::Pressed) => Tecla::Pulsa {
                         codigo: key,
                         simbolo,
-                        texto: teclado.texto(key),
+                        // Por la tabla de composicion: una tecla muerta no
+                        // escribe, y la siguiente escribe la letra compuesta.
+                        texto: {
+                            let texto = teclado.texto(key);
+                            teclado.componer(simbolo, texto)
+                        },
                         modificadores,
                     },
                     Ok(wl_keyboard::KeyState::Released) => Tecla::Suelta {
@@ -1272,7 +1316,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, DatosDeTeclado> for Estado {
                 };
                 estado.teclas.push(apuntado);
             }
-            wl_keyboard::Event::Enter { .. } => {
+            wl_keyboard::Event::Enter { serial, .. } => {
+                estado.portapapeles.entrada(serial);
                 estado.foco_de_teclas = true;
                 estado.teclas.push(Tecla::Foco(true));
             }
@@ -1293,6 +1338,7 @@ impl ShmHandler for Estado {
 }
 
 delegate_registry!(Estado);
+crate::portapapeles_en!(Estado);
 smithay_client_toolkit::delegate_dispatch2!(Estado);
 
 impl ProvidesRegistryState for Estado {

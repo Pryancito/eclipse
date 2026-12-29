@@ -498,8 +498,8 @@ jobs:
           # en vez de tres tests saltados en silencio, que es como estos
           # agujeros se quedan abiertos. En serie, porque los tests ponen
           # `WAYLAND_DISPLAY` en el entorno del proceso.
-          sudo apt-get install -y sway fonts-dejavu-core \
-            || (sudo apt-get update && sudo apt-get install -y sway fonts-dejavu-core)
+          sudo apt-get install -y sway wl-clipboard fonts-dejavu-core \
+            || (sudo apt-get update && sudo apt-get install -y sway wl-clipboard fonts-dejavu-core)
           # lunacolor, los colores de los temas: la crate SIN DEPENDENCIAS de
           # la que salen las dos paletas (tecno y Corona) y la escala de color
           # de la carga. Vive aparte porque la leen a la vez `lunui`, que

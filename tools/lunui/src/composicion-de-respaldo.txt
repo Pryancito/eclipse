@@ -1,0 +1,165 @@
+# Las teclas muertas de los acentos de Europa occidental, sacadas de
+# /usr/share/X11/locale/en_US.UTF-8/Compose (libx11-data, licencia X11/MIT).
+# Es el respaldo de src/teclas.rs para un sistema sin ese fichero: se usa solo
+# si no se encuentra la tabla de composicion del sistema. No se edita a mano.
+<dead_tilde> <space>			: "~"	asciitilde # TILDE
+<dead_tilde> <dead_tilde>		: "~"	asciitilde # TILDE
+<dead_acute> <space>			: "'"	apostrophe # APOSTROPHE
+<dead_acute> <dead_acute>		: "´"	acute # ACUTE ACCENT
+<dead_grave> <space>			: "`"	grave # GRAVE ACCENT
+<dead_grave> <dead_grave>		: "`"	grave # GRAVE ACCENT
+<dead_circumflex> <space>		: "^"	asciicircum # CIRCUMFLEX ACCENT
+<dead_circumflex> <dead_circumflex>	: "^"	asciicircum # CIRCUMFLEX ACCENT
+<dead_abovering> <space>		: "°"	degree # DEGREE SIGN
+<dead_abovering> <dead_abovering>	: "°"	degree # DEGREE SIGN
+<dead_diaeresis> <dead_diaeresis>	: "¨"	diaeresis # DIAERESIS
+<dead_diaeresis> <space>		: "\""	quotedbl # QUOTATION MARK
+<dead_cedilla> <space>			: "¸"	cedilla # CEDILLA
+<dead_cedilla> <dead_cedilla>		: "¸"	cedilla # CEDILLA
+<dead_grave> <A>			: "À"	Agrave # LATIN CAPITAL LETTER A WITH GRAVE
+<dead_acute> <A>			: "Á"	Aacute # LATIN CAPITAL LETTER A WITH ACUTE
+<dead_circumflex> <A>			: "Â"	Acircumflex # LATIN CAPITAL LETTER A WITH CIRCUMFLEX
+<dead_tilde> <A>			: "Ã"	Atilde # LATIN CAPITAL LETTER A WITH TILDE
+<dead_diaeresis> <A>			: "Ä"	Adiaeresis # LATIN CAPITAL LETTER A WITH DIAERESIS
+<dead_abovering> <A>			: "Å"	Aring # LATIN CAPITAL LETTER A WITH RING ABOVE
+<dead_cedilla> <C>			: "Ç"	Ccedilla # LATIN CAPITAL LETTER C WITH CEDILLA
+<dead_grave> <E>			: "È"	Egrave # LATIN CAPITAL LETTER E WITH GRAVE
+<dead_acute> <E>			: "É"	Eacute # LATIN CAPITAL LETTER E WITH ACUTE
+<dead_circumflex> <E>			: "Ê"	Ecircumflex # LATIN CAPITAL LETTER E WITH CIRCUMFLEX
+<dead_diaeresis> <E>			: "Ë"	Ediaeresis # LATIN CAPITAL LETTER E WITH DIAERESIS
+<dead_grave> <I>			: "Ì"	Igrave # LATIN CAPITAL LETTER I WITH GRAVE
+<dead_acute> <I>			: "Í"	Iacute # LATIN CAPITAL LETTER I WITH ACUTE
+<dead_circumflex> <I>			: "Î"	Icircumflex # LATIN CAPITAL LETTER I WITH CIRCUMFLEX
+<dead_diaeresis> <I>			: "Ï"	Idiaeresis # LATIN CAPITAL LETTER I WITH DIAERESIS
+<dead_acute> <J>			: "J́"	# LATIN CAPITAL LETTER J plus COMBINING ACUTE
+<dead_tilde> <N>			: "Ñ"	Ntilde # LATIN CAPITAL LETTER N WITH TILDE
+<dead_grave> <O>			: "Ò"	Ograve # LATIN CAPITAL LETTER O WITH GRAVE
+<dead_acute> <O>			: "Ó"	Oacute # LATIN CAPITAL LETTER O WITH ACUTE
+<dead_circumflex> <O>			: "Ô"	Ocircumflex # LATIN CAPITAL LETTER O WITH CIRCUMFLEX
+<dead_tilde> <O>			: "Õ"	Otilde # LATIN CAPITAL LETTER O WITH TILDE
+<dead_diaeresis> <O>			: "Ö"	Odiaeresis # LATIN CAPITAL LETTER O WITH DIAERESIS
+<dead_grave> <U>			: "Ù"	Ugrave # LATIN CAPITAL LETTER U WITH GRAVE
+<dead_acute> <U>			: "Ú"	Uacute # LATIN CAPITAL LETTER U WITH ACUTE
+<dead_circumflex> <U>			: "Û"	Ucircumflex # LATIN CAPITAL LETTER U WITH CIRCUMFLEX
+<dead_diaeresis> <U>			: "Ü"	Udiaeresis # LATIN CAPITAL LETTER U WITH DIAERESIS
+<dead_acute> <Y>			: "Ý"	Yacute # LATIN CAPITAL LETTER Y WITH ACUTE
+<dead_grave> <a>			: "à"	agrave # LATIN SMALL LETTER A WITH GRAVE
+<dead_acute> <a>			: "á"	aacute # LATIN SMALL LETTER A WITH ACUTE
+<dead_circumflex> <a>			: "â"	acircumflex # LATIN SMALL LETTER A WITH CIRCUMFLEX
+<dead_tilde> <a>			: "ã"	atilde # LATIN SMALL LETTER A WITH TILDE
+<dead_diaeresis> <a>			: "ä"	adiaeresis # LATIN SMALL LETTER A WITH DIAERESIS
+<dead_abovering> <a>			: "å"	aring # LATIN SMALL LETTER A WITH RING ABOVE
+<dead_cedilla> <c>			: "ç"	ccedilla # LATIN SMALL LETTER C WITH CEDILLA
+<dead_grave> <e>			: "è"	egrave # LATIN SMALL LETTER E WITH GRAVE
+<dead_acute> <e>			: "é"	eacute # LATIN SMALL LETTER E WITH ACUTE
+<dead_circumflex> <e>			: "ê"	ecircumflex # LATIN SMALL LETTER E WITH CIRCUMFLEX
+<dead_diaeresis> <e>			: "ë"	ediaeresis # LATIN SMALL LETTER E WITH DIAERESIS
+<dead_grave> <i>			: "ì"	igrave # LATIN SMALL LETTER I WITH GRAVE
+<dead_acute> <i>			: "í"	iacute # LATIN SMALL LETTER I WITH ACUTE
+<dead_circumflex> <i>			: "î"	icircumflex # LATIN SMALL LETTER I WITH CIRCUMFLEX
+<dead_diaeresis> <i>			: "ï"	idiaeresis # LATIN SMALL LETTER I WITH DIAERESIS
+<dead_acute> <j>			: "j́"	# LATIN SMALL LETTER J plus COMBINING ACUTE
+<dead_tilde> <n>			: "ñ"	ntilde # LATIN SMALL LETTER N WITH TILDE
+<dead_grave> <o>			: "ò"	ograve # LATIN SMALL LETTER O WITH GRAVE
+<dead_acute> <o>			: "ó"	oacute # LATIN SMALL LETTER O WITH ACUTE
+<dead_circumflex> <o>			: "ô"	ocircumflex # LATIN SMALL LETTER O WITH CIRCUMFLEX
+<dead_tilde> <o>			: "õ"	otilde # LATIN SMALL LETTER O WITH TILDE
+<dead_diaeresis> <o>			: "ö"	odiaeresis # LATIN SMALL LETTER O WITH DIAERESIS
+<dead_grave> <u>			: "ù"	ugrave # LATIN SMALL LETTER U WITH GRAVE
+<dead_acute> <u>			: "ú"	uacute # LATIN SMALL LETTER U WITH ACUTE
+<dead_circumflex> <u>			: "û"	ucircumflex # LATIN SMALL LETTER U WITH CIRCUMFLEX
+<dead_diaeresis> <u>			: "ü"	udiaeresis # LATIN SMALL LETTER U WITH DIAERESIS
+<dead_acute> <y>			: "ý"	yacute # LATIN SMALL LETTER Y WITH ACUTE
+<dead_diaeresis> <y>			: "ÿ"	ydiaeresis # LATIN SMALL LETTER Y WITH DIAERESIS
+<dead_acute> <C>			: "Ć"	U0106 # LATIN CAPITAL LETTER C WITH ACUTE
+<dead_acute> <c>			: "ć"	U0107 # LATIN SMALL LETTER C WITH ACUTE
+<dead_circumflex> <C>			: "Ĉ"	U0108 # LATIN CAPITAL LETTER C WITH CIRCUMFLEX
+<dead_circumflex> <c>			: "ĉ"	U0109 # LATIN SMALL LETTER C WITH CIRCUMFLEX
+<dead_circumflex> <G>			: "Ĝ"	U011C # LATIN CAPITAL LETTER G WITH CIRCUMFLEX
+<dead_circumflex> <g>			: "ĝ"	U011D # LATIN SMALL LETTER G WITH CIRCUMFLEX
+<dead_cedilla> <G>			: "Ģ"	U0122 # LATIN CAPITAL LETTER G WITH CEDILLA
+<dead_cedilla> <g>			: "ģ"	U0123 # LATIN SMALL LETTER G WITH CEDILLA
+<dead_circumflex> <H>			: "Ĥ"	U0124 # LATIN CAPITAL LETTER H WITH CIRCUMFLEX
+<dead_circumflex> <h>			: "ĥ"	U0125 # LATIN SMALL LETTER H WITH CIRCUMFLEX
+<dead_tilde> <I>			: "Ĩ"	U0128 # LATIN CAPITAL LETTER I WITH TILDE
+<dead_tilde> <i>			: "ĩ"	U0129 # LATIN SMALL LETTER I WITH TILDE
+<dead_circumflex> <J>			: "Ĵ"	U0134 # LATIN CAPITAL LETTER J WITH CIRCUMFLEX
+<dead_circumflex> <j>			: "ĵ"	U0135 # LATIN SMALL LETTER J WITH CIRCUMFLEX
+<dead_cedilla> <K>			: "Ķ"	U0136 # LATIN CAPITAL LETTER K WITH CEDILLA
+<dead_cedilla> <k>			: "ķ"	U0137 # LATIN SMALL LETTER K WITH CEDILLA
+<dead_acute> <L>			: "Ĺ"	U0139 # LATIN CAPITAL LETTER L WITH ACUTE
+<dead_acute> <l>			: "ĺ"	U013A # LATIN SMALL LETTER L WITH ACUTE
+<dead_cedilla> <L>			: "Ļ"	U013B # LATIN CAPITAL LETTER L WITH CEDILLA
+<dead_cedilla> <l>			: "ļ"	U013C # LATIN SMALL LETTER L WITH CEDILLA
+<dead_acute> <N>			: "Ń"	U0143 # LATIN CAPITAL LETTER N WITH ACUTE
+<dead_acute> <n>			: "ń"	U0144 # LATIN SMALL LETTER N WITH ACUTE
+<dead_cedilla> <N>			: "Ņ"	U0145 # LATIN CAPITAL LETTER N WITH CEDILLA
+<dead_cedilla> <n>			: "ņ"	U0146 # LATIN SMALL LETTER N WITH CEDILLA
+<dead_acute> <R>			: "Ŕ"	U0154 # LATIN CAPITAL LETTER R WITH ACUTE
+<dead_acute> <r>			: "ŕ"	U0155 # LATIN SMALL LETTER R WITH ACUTE
+<dead_cedilla> <R>			: "Ŗ"	U0156 # LATIN CAPITAL LETTER R WITH CEDILLA
+<dead_cedilla> <r>			: "ŗ"	U0157 # LATIN SMALL LETTER R WITH CEDILLA
+<dead_acute> <S>			: "Ś"	U015A # LATIN CAPITAL LETTER S WITH ACUTE
+<dead_acute> <s>			: "ś"	U015B # LATIN SMALL LETTER S WITH ACUTE
+<dead_circumflex> <S>			: "Ŝ"	U015C # LATIN CAPITAL LETTER S WITH CIRCUMFLEX
+<dead_circumflex> <s>			: "ŝ"	U015D # LATIN SMALL LETTER S WITH CIRCUMFLEX
+<dead_cedilla> <S>			: "Ş"	U015E # LATIN CAPITAL LETTER S WITH CEDILLA
+<dead_cedilla> <s>			: "ş"	U015F # LATIN SMALL LETTER S WITH CEDILLA
+<dead_cedilla> <T>			: "Ţ"	U0162 # LATIN CAPITAL LETTER T WITH CEDILLA
+<dead_cedilla> <t>			: "ţ"	U0163 # LATIN SMALL LETTER T WITH CEDILLA
+<dead_tilde> <U>			: "Ũ"	U0168 # LATIN CAPITAL LETTER U WITH TILDE
+<dead_tilde> <u>			: "ũ"	U0169 # LATIN SMALL LETTER U WITH TILDE
+<dead_abovering> <U>			: "Ů"	U016E # LATIN CAPITAL LETTER U WITH RING ABOVE
+<dead_abovering> <u>			: "ů"	U016F # LATIN SMALL LETTER U WITH RING ABOVE
+<dead_circumflex> <W>			: "Ŵ"	U0174 # LATIN CAPITAL LETTER W WITH CIRCUMFLEX
+<dead_circumflex> <w>			: "ŵ"	U0175 # LATIN SMALL LETTER W WITH CIRCUMFLEX
+<dead_circumflex> <Y>			: "Ŷ"	U0176 # LATIN CAPITAL LETTER Y WITH CIRCUMFLEX
+<dead_circumflex> <y>			: "ŷ"	U0177 # LATIN SMALL LETTER Y WITH CIRCUMFLEX
+<dead_diaeresis> <Y>			: "Ÿ"	U0178 # LATIN CAPITAL LETTER Y WITH DIAERESIS
+<dead_acute> <Z>			: "Ź"	U0179 # LATIN CAPITAL LETTER Z WITH ACUTE
+<dead_acute> <z>			: "ź"	U017A # LATIN SMALL LETTER Z WITH ACUTE
+<dead_acute> <G>				: "Ǵ"	U01F4 # LATIN CAPITAL LETTER G WITH ACUTE
+<dead_acute> <g>				: "ǵ"	U01F5 # LATIN SMALL LETTER G WITH ACUTE
+<dead_grave> <N>				: "Ǹ"	U01F8 # LATIN CAPITAL LETTER N WITH GRAVE
+<dead_grave> <n>				: "ǹ"	U01F9 # LATIN SMALL LETTER N WITH GRAVE
+<dead_cedilla> <E>				: "Ȩ"	U0228 # LATIN CAPITAL LETTER E WITH CEDILLA
+<dead_cedilla> <e>				: "ȩ"	U0229 # LATIN SMALL LETTER E WITH CEDILLA
+<dead_cedilla> <D>				: "Ḑ"	U1E10 # LATIN CAPITAL LETTER D WITH CEDILLA
+<dead_cedilla> <d>				: "ḑ"	U1E11 # LATIN SMALL LETTER D WITH CEDILLA
+<dead_diaeresis> <H>				: "Ḧ"	U1E26 # LATIN CAPITAL LETTER H WITH DIAERESIS
+<dead_diaeresis> <h>				: "ḧ"	U1E27 # LATIN SMALL LETTER H WITH DIAERESIS
+<dead_cedilla> <H>				: "Ḩ"	U1E28 # LATIN CAPITAL LETTER H WITH CEDILLA
+<dead_cedilla> <h>				: "ḩ"	U1E29 # LATIN SMALL LETTER H WITH CEDILLA
+<dead_acute> <K>				: "Ḱ"	U1E30 # LATIN CAPITAL LETTER K WITH ACUTE
+<dead_acute> <k>				: "ḱ"	U1E31 # LATIN SMALL LETTER K WITH ACUTE
+<dead_acute> <M>				: "Ḿ"	U1E3E # LATIN CAPITAL LETTER M WITH ACUTE
+<dead_acute> <m>				: "ḿ"	U1E3F # LATIN SMALL LETTER M WITH ACUTE
+<dead_acute> <P>				: "Ṕ"	U1E54 # LATIN CAPITAL LETTER P WITH ACUTE
+<dead_acute> <p>				: "ṕ"	U1E55 # LATIN SMALL LETTER P WITH ACUTE
+<dead_tilde> <V>				: "Ṽ"	U1E7C # LATIN CAPITAL LETTER V WITH TILDE
+<dead_tilde> <v>				: "ṽ"	U1E7D # LATIN SMALL LETTER V WITH TILDE
+<dead_grave> <W>				: "Ẁ"	U1E80 # LATIN CAPITAL LETTER W WITH GRAVE
+<dead_grave> <w>				: "ẁ"	U1E81 # LATIN SMALL LETTER W WITH GRAVE
+<dead_acute> <W>				: "Ẃ"	U1E82 # LATIN CAPITAL LETTER W WITH ACUTE
+<dead_acute> <w>				: "ẃ"	U1E83 # LATIN SMALL LETTER W WITH ACUTE
+<dead_diaeresis> <W>				: "Ẅ"	U1E84 # LATIN CAPITAL LETTER W WITH DIAERESIS
+<dead_diaeresis> <w>				: "ẅ"	U1E85 # LATIN SMALL LETTER W WITH DIAERESIS
+<dead_diaeresis> <X>				: "Ẍ"	U1E8C # LATIN CAPITAL LETTER X WITH DIAERESIS
+<dead_diaeresis> <x>				: "ẍ"	U1E8D # LATIN SMALL LETTER X WITH DIAERESIS
+<dead_circumflex> <Z>				: "Ẑ"	U1E90 # LATIN CAPITAL LETTER Z WITH CIRCUMFLEX
+<dead_circumflex> <z>				: "ẑ"	U1E91 # LATIN SMALL LETTER Z WITH CIRCUMFLEX
+<dead_diaeresis> <t>				: "ẗ"	U1E97 # LATIN SMALL LETTER T WITH DIAERESIS
+<dead_abovering> <w>				: "ẘ"	U1E98 # LATIN SMALL LETTER W WITH RING ABOVE
+<dead_abovering> <y>				: "ẙ"	U1E99 # LATIN SMALL LETTER Y WITH RING ABOVE
+<dead_tilde> <E>				: "Ẽ"	U1EBC # LATIN CAPITAL LETTER E WITH TILDE
+<dead_tilde> <e>				: "ẽ"	U1EBD # LATIN SMALL LETTER E WITH TILDE
+<dead_grave> <Y>				: "Ỳ"	U1EF2 # LATIN CAPITAL LETTER Y WITH GRAVE
+<dead_grave> <y>				: "ỳ"	U1EF3 # LATIN SMALL LETTER Y WITH GRAVE
+<dead_tilde> <Y>				: "Ỹ"	U1EF8 # LATIN CAPITAL LETTER Y WITH TILDE
+<dead_tilde> <y>				: "ỹ"	U1EF9 # LATIN SMALL LETTER Y WITH TILDE
+<dead_acute> <V>			: "Ǘ"	U01D7 # LATIN CAPITAL LETTER U WITH DIAERESIS AND ACUTE
+<dead_acute> <v>			: "ǘ"	U01D8 # LATIN SMALL LETTER U WITH DIAERESIS AND ACUTE
+<dead_grave> <V>			: "Ǜ"	U01DB # LATIN CAPITAL LETTER U WITH DIAERESIS AND GRAVE
+<dead_grave> <v>			: "ǜ"	U01DC # LATIN SMALL LETTER U WITH DIAERESIS AND GRAVE
+<dead_grave> <m>			: "m̀" # LATIN SMALL LETTER M plus COMBINING GRAVE
+<dead_grave> <M>			: "M̀" # LATIN CAPITAL LETTER M plus COMBINING GRAVE

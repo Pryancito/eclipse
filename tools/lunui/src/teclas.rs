@@ -21,15 +21,21 @@
 
 use ferroui_base::input::{Key, RawInputModifiers};
 use kbvm::lookup::LookupTable;
+use kbvm::xkb::compose::{ComposeTable, FeedResult, State as ComposeState};
 use kbvm::xkb::diagnostic::Diagnostic;
 use kbvm::xkb::rmlvo::Group;
 use kbvm::xkb::Context;
 use kbvm::{Components, GroupIndex, Keycode, Keysym, ModifierMask};
+use std::sync::Arc;
 
 /// El teclado de un asiento: su mapa y el estado de sus modificadores.
 pub struct Teclado {
     tabla: LookupTable,
     estado: Components,
+    /// La tabla de composicion (teclas muertas y `Compose`) y por donde va la
+    /// secuencia de ahora. `None` si no hay ninguna tabla, y entonces una
+    /// tecla muerta no escribe nada.
+    composicion: Option<(Arc<ComposeTable>, ComposeState)>,
 }
 
 impl Teclado {
@@ -44,10 +50,44 @@ impl Teclado {
         // avisos funciona, y aqui no hay a quien enseñarselos.
         let mut avisos: Vec<Diagnostic> = Vec::new();
         let mapa = contexto.keymap_from_bytes(&mut avisos, None, bytes).ok()?;
+        let composicion = tabla_de_composicion(&contexto).map(|tabla| {
+            let estado = tabla.create_state();
+            (tabla, estado)
+        });
         Some(Teclado {
             tabla: mapa.to_builder().build_lookup_table(),
             estado: Components::default(),
+            composicion,
         })
+    }
+
+    /// Pasa una tecla pulsada por la tabla de composicion y dice que escribe
+    /// **de verdad**: `texto` es lo que escribiria ella sola
+    /// ([`Teclado::texto`]).
+    ///
+    /// Es lo que hace que `´` y luego `a` escriban `á`: la tecla muerta no
+    /// escribe nada y deja la secuencia abierta, y la siguiente la cierra con
+    /// la letra compuesta. Una secuencia que no lleva a nada (`´` y luego `q`)
+    /// se tira entera, que es lo que hace cualquier escritorio.
+    pub fn componer(&mut self, simbolo: Option<Keysym>, texto: Option<String>) -> Option<String> {
+        let (Some((tabla, estado)), Some(simbolo)) = (self.composicion.as_mut(), simbolo) else {
+            return texto;
+        };
+        match tabla.feed(estado, simbolo) {
+            None => texto,
+            Some(FeedResult::Pending) | Some(FeedResult::Aborted) => None,
+            Some(FeedResult::Composed { string, keysym }) => string
+                .map(str::to_string)
+                .or_else(|| keysym.and_then(|k| k.char()).map(|c| c.to_string())),
+        }
+    }
+
+    /// Si hay una secuencia de composicion a medias (una tecla muerta pulsada
+    /// y esperando la letra).
+    pub fn componiendo(&self) -> bool {
+        self.composicion
+            .as_ref()
+            .is_some_and(|(tabla, estado)| *estado != tabla.create_state())
     }
 
     /// Un mapa construido a partir de los nombres de XKB (`es`, `us`...), que es
@@ -114,6 +154,42 @@ impl Teclado {
         }
         Some(letra.to_string())
     }
+}
+
+ferroui_base::ferro_thread_local! {
+    /// La tabla de composicion se lee una vez por hilo: son miles de reglas, y
+    /// un mapa de teclado nuevo (al cambiar de disposicion) no la cambia.
+    static COMPOSICION: std::cell::OnceCell<Option<Arc<ComposeTable>>> = const { std::cell::OnceCell::new() };
+}
+
+/// El respaldo de las teclas muertas, para un sistema sin `libx11-data`.
+const COMPOSICION_DE_RESPALDO: &str = include_str!("composicion-de-respaldo.txt");
+
+/// La tabla de composicion del sistema, la misma que usan GTK y Qt.
+///
+/// Por orden: la del idioma del entorno (que respeta `~/.XCompose` y
+/// `XCOMPOSEFILE`), la de `en_US.UTF-8` si el idioma es `C` o no tiene tabla,
+/// y por ultimo la de respaldo que va dentro del binario. Sin la ultima, en un
+/// sistema sin `/usr/share/X11/locale` las teclas muertas no escribirian nada.
+fn tabla_de_composicion(contexto: &Context) -> Option<Arc<ComposeTable>> {
+    COMPOSICION.with(|celda| {
+        celda
+            .get_or_init(|| {
+                let del_entorno = contexto.compose_table_builder();
+                if let Some(tabla) = del_entorno.build(&mut Vec::<Diagnostic>::new()) {
+                    return Some(Arc::new(tabla));
+                }
+                let mut en_utf8 = contexto.compose_table_builder();
+                en_utf8.locale("en_US.UTF-8");
+                if let Some(tabla) = en_utf8.build(&mut Vec::<Diagnostic>::new()) {
+                    return Some(Arc::new(tabla));
+                }
+                let mut respaldo = contexto.compose_table_builder();
+                respaldo.buffer(COMPOSICION_DE_RESPALDO);
+                respaldo.build(&mut Vec::<Diagnostic>::new()).map(Arc::new)
+            })
+            .clone()
+    })
 }
 
 /// El texto de un mapa de teclado XKB, construido a partir de los nombres de
@@ -225,6 +301,61 @@ fn por_la_letra(simbolo: Keysym) -> Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pulsa una tecla como lo hace la plataforma: lo que escribe sola, y
+    /// despues por la tabla de composicion.
+    fn pulsar(teclado: &mut Teclado, codigo: u32) -> Option<String> {
+        let simbolo = teclado.simbolo(codigo);
+        let texto = teclado.texto(codigo);
+        teclado.componer(simbolo, texto)
+    }
+
+    /// La tecla muerta del acento de un teclado español: sola no escribe, y
+    /// con la `a` detras escribe `á`. 40 es `KEY_APOSTROPHE`, que en el mapa
+    /// `es` es la del acento agudo; con mayusculas, la de la dieresis.
+    #[test]
+    fn la_tecla_muerta_y_la_letra_escriben_la_letra_acentuada() {
+        let mut teclado = Teclado::de_nombres("es").expect("el mapa es");
+        assert_eq!(
+            pulsar(&mut teclado, 40),
+            None,
+            "la tecla muerta sola no escribe"
+        );
+        assert!(teclado.componiendo());
+        assert_eq!(pulsar(&mut teclado, 30).as_deref(), Some("á"));
+        assert!(!teclado.componiendo());
+
+        teclado.modificadores(1, 0, 0, 0);
+        assert_eq!(pulsar(&mut teclado, 40), None);
+        teclado.modificadores(0, 0, 0, 0);
+        assert_eq!(pulsar(&mut teclado, 22).as_deref(), Some("ü"));
+
+        // Una letra sin tecla muerta delante escribe lo de siempre.
+        assert_eq!(pulsar(&mut teclado, 30).as_deref(), Some("a"));
+    }
+
+    /// La tabla de respaldo, la que va dentro del binario, se lee y compone:
+    /// es la que queda en un sistema sin `libx11-data`.
+    #[test]
+    fn la_tabla_de_respaldo_compone_los_acentos() {
+        let contexto = Context::default();
+        let mut constructor = contexto.compose_table_builder();
+        constructor.buffer(COMPOSICION_DE_RESPALDO);
+        let tabla = constructor
+            .build(&mut Vec::<Diagnostic>::new())
+            .expect("la tabla de respaldo se lee");
+        let mut estado = tabla.create_state();
+        let muerta = Keysym::from_str("dead_tilde").expect("dead_tilde");
+        let n = Keysym::from_str("n").expect("n");
+        assert!(matches!(
+            tabla.feed(&mut estado, muerta),
+            Some(FeedResult::Pending)
+        ));
+        match tabla.feed(&mut estado, n) {
+            Some(FeedResult::Composed { string, .. }) => assert_eq!(string, Some("ñ")),
+            otro => panic!("dead_tilde n deberia dar ñ, y dio {otro:?}"),
+        }
+    }
 
     /// La ñ de un teclado español, que es justo lo que adivinar por el codigo de
     /// tecla no puede dar.
