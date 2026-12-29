@@ -95,13 +95,15 @@ impl INode for ProcNsRoot {
                 ns: self.ns.clone(),
                 thread: true,
             })),
-            name => match name.parse::<u32>() {
-                Ok(nr) => {
+            name => match super::proc_name_to_int(name)
+                .and_then(|n| <u32 as core::convert::TryFrom<u64>>::try_from(n).ok())
+            {
+                Some(nr) => {
                     let koid = self.ns.koid_of(nr).ok_or(FsError::EntryNotFound)?;
                     crate::process::find_task(koid).ok_or(FsError::EntryNotFound)?;
                     Ok(Arc::new(ProcPidDirINode { pid: koid }))
                 }
-                Err(_) => PROC_ROOT.find(name),
+                None => PROC_ROOT.find(name),
             },
         }
     }

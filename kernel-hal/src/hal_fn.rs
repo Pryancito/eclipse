@@ -46,6 +46,10 @@ hal_fn_def! {
         /// is none to read.
         pub fn cpu_vendor() -> String { String::new() }
 
+        /// CPUID leaf 1 `EAX` on x86 (family, model and stepping, packed),
+        /// or 0 where there is none.
+        pub fn cpu_signature() -> u32 { 0 }
+
         /// Space-separated `/proc/cpuinfo` `flags` tokens for this CPU: features
         /// the hardware has **and** the kernel has made usable in userspace.
         /// AVX/AVX2 appear only when XSAVE+XCR0 were enabled at boot (so a
