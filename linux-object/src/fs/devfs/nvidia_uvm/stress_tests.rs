@@ -428,15 +428,24 @@ fn no_write_is_lost_while_blocks_come_and_go() {
     let left = AtomicU64::new(4);
     std::thread::scope(|threads| {
         for who in 0..4u64 {
-            let (vmo, left) = (&vmo, &left);
+            let (vmo, left, process) = (&vmo, &left, &process);
             threads.spawn(move || {
                 // Two of them in each block, on pages of their own.
                 let at = (who * BLOCK / 2 + who * PAGE_4K) as usize;
-                for count in 0..COUNTS {
+                // At least `COUNTS`, and on until blocks have moved under
+                // the counting: on a loaded machine the counts could all be
+                // done before the prefetching threads were first scheduled,
+                // and then nothing was raced at all.
+                let mut count = 0;
+                while count < COUNTS
+                    || (count < 100 * COUNTS
+                        && (count % 64 != 0 || process.rm.state().moves.len() <= 2))
+                {
                     let mut bytes = [0u8; 8];
                     vmo.read(at, &mut bytes).unwrap();
                     assert_eq!(u64::from_le_bytes(bytes), count);
                     vmo.write(at, &(count + 1).to_le_bytes()).unwrap();
+                    count += 1;
                 }
                 left.fetch_sub(1, Ordering::SeqCst);
             });
