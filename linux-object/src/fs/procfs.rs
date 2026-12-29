@@ -3173,14 +3173,31 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
         );
         maps::end_row(&mut s, row, name);
         let mapping = vmar.find_mapping(m.start);
-        let resident = (m.start..m.end)
-            .step_by(PAGE_SIZE)
-            .filter(|&a| mapping.as_ref().is_some_and(|x| x.query_vaddr(a).is_ok()))
-            .count();
+        // Resident pages, those of them another process holds too (a flat
+        // copy-on-write fork), and the proportional set in bytes.
+        let (mut resident, mut shared, mut pss) = (0, 0, 0);
+        for a in (m.start..m.end).step_by(PAGE_SIZE) {
+            let Some(x) = mapping.as_ref().filter(|x| x.query_vaddr(a).is_ok()) else {
+                continue;
+            };
+            resident += 1;
+            let holders = x
+                .vmo_and_offset(a)
+                .map_or(1, |(vmo, off)| vmo.frame_holders(off / PAGE_SIZE).max(1));
+            if holders > 1 {
+                shared += 1;
+            }
+            pss += PAGE_SIZE / holders;
+        }
         let kb = |pages: usize| pages * PAGE_SIZE / 1024;
         let file = ino != 0;
         let dirty = !file || m.flags.contains(MMUFlags::WRITE);
-        let (clean, dirty) = if dirty { (0, resident) } else { (resident, 0) };
+        let own = resident - shared;
+        let (clean, dirty, shared_clean, shared_dirty) = if dirty {
+            (0, own, 0, shared)
+        } else {
+            (own, 0, shared, 0)
+        };
         let anon = if !file && !m.shared { resident } else { 0 };
         let (locked, dontdump) = lp.map_or((false, false), |lp| {
             lp.with_mm_attrs(|a| {
@@ -3196,10 +3213,10 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
             ("KernelPageSize:", 4),
             ("MMUPageSize:", 4),
             ("Rss:", kb(resident)),
-            ("Pss:", kb(resident)),
-            ("Pss_Dirty:", kb(dirty)),
-            ("Shared_Clean:", 0),
-            ("Shared_Dirty:", 0),
+            ("Pss:", pss / 1024),
+            ("Pss_Dirty:", if dirty + shared_dirty > 0 { pss / 1024 } else { 0 }),
+            ("Shared_Clean:", kb(shared_clean)),
+            ("Shared_Dirty:", kb(shared_dirty)),
             ("Private_Clean:", kb(clean)),
             ("Private_Dirty:", kb(dirty)),
             ("Referenced:", kb(resident)),
@@ -3219,7 +3236,7 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
             s,
             "{:<16}{:>8} kB",
             "Locked:",
-            if locked { kb(resident) } else { 0 }
+            if locked { pss / 1024 } else { 0 }
         );
         let _ = writeln!(s, "THPeligible:    0");
         let may_write = m.ceiling.contains(MMUFlags::WRITE);
