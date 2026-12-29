@@ -38,15 +38,17 @@ fn la_tecla_muerta_y_la_letra_llegan_al_campo_como_una_letra_acentuada() {
     montado
         .raiz
         .set_content(Some(Control::boxed(campo.clone().upcast::<Control>())));
-    esperar(&montado, || {
+    esperar(&montado, "el campo medido y el foco de teclas", || {
         campo.bounds().width > 0.0 && montado.techo().panel().borrow().tiene_foco_de_teclas()
     });
     campo.focus();
-    esperar(&montado, || campo.is_focused());
+    esperar(&montado, "que el campo coja el foco", || campo.is_focused());
 
     teclado.teclear(MUERTA);
     teclado.teclear(KEY_A);
-    esperar(&montado, || !campo.text().unwrap_or_default().is_empty());
+    esperar(&montado, "la letra con acento", || {
+        !campo.text().unwrap_or_default().is_empty()
+    });
     assert_eq!(
         campo.text().as_deref(),
         Some("á"),
@@ -57,20 +59,20 @@ fn la_tecla_muerta_y_la_letra_llegan_al_campo_como_una_letra_acentuada() {
     teclado.teclear(MUERTA);
     teclado.modificadores(0);
     teclado.teclear(KEY_U);
-    esperar(&montado, || {
+    esperar(&montado, "la segunda letra, con dieresis", || {
         campo.text().unwrap_or_default().chars().count() > 1
     });
     assert_eq!(campo.text().as_deref(), Some("áü"));
 }
 
-fn esperar(montado: &lunui::sistema::PanelMontado, listo: impl Fn() -> bool) {
+fn esperar(montado: &lunui::sistema::PanelMontado, que: &str, listo: impl Fn() -> bool) {
     let empezo = Instant::now();
     while !listo() {
         montado.atender(false).expect("el compositor sigue ahi");
         Dispatcher::ui_thread().run_jobs(None);
         assert!(
             empezo.elapsed() < Duration::from_secs(30),
-            "se acabo el plazo esperando"
+            "se acabo el plazo esperando {que}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }

@@ -12,7 +12,7 @@
 
 mod comun;
 
-use comun::raton::RatonVirtual;
+use comun::raton::{apuntar_en_la_ventana, RatonVirtual};
 use comun::teclado::TecladoVirtual;
 use comun::Sway;
 use lunui::plataforma::{Boton, Puntero, Tecla};
@@ -117,7 +117,9 @@ fn lo_que_se_teclea_llega_a_la_ventana() {
 
     // Una ventana no pide el teclado en exclusiva como un cajetin: lo recibe
     // porque tiene el foco. Hay que esperar a que el compositor lo diga.
-    esperar(&mut ventana, |v| v.tiene_foco_de_teclas());
+    esperar(&mut ventana, "el foco de teclas de la ventana", |v| {
+        v.tiene_foco_de_teclas()
+    });
     assert!(ventana.tiene_teclado(), "y con su mapa leido");
     // El `Foco(true)` tiene que haber salido tambien como evento, que es por
     // donde se entera quien pinta.
@@ -130,7 +132,9 @@ fn lo_que_se_teclea_llega_a_la_ventana() {
     // 39 es `KEY_SEMICOLON`: la tecla que en un teclado español lleva la `ñ`.
     // Es la letra que adivinar la tecla por su codigo **no puede dar**.
     teclado.teclear(39);
-    esperar(&mut ventana, |v| v.tiene_foco_de_teclas());
+    esperar(&mut ventana, "el foco de teclas de la ventana", |v| {
+        v.tiene_foco_de_teclas()
+    });
     let eventos = esperar_teclas(&mut ventana);
 
     let escrito: String = eventos
@@ -171,17 +175,30 @@ fn un_clic_llega_a_la_ventana() {
     ventana
         .pintar(|lienzo, _, _| lienzo.fill(0))
         .expect("el primer fotograma");
-    esperar(&mut ventana, |v| v.tiene_puntero());
+    esperar(&mut ventana, "que la ventana reciba el raton", |v| {
+        v.tiene_puntero()
+    });
     // Y hasta que el raton este **encima de la ventana**, que es otra cosa: la
     // capacidad dice que hay raton, el `Entra` dice que apunta aqui. Un boton
     // pulsado antes de eso se pierde, medido: llega el `Entra` y la pulsacion
     // no aparece nunca.
-    esperar_entrada(&mut ventana);
-
+    //
+    // Entrar es cosa del arnes y no de este test, porque **donde cae la ventana
+    // depende del compositor**: apuntar al centro de la pantalla y dar por
+    // hecho que cae dentro funciona aqui y no tiene por que funcionar en otra
+    // configuracion. `entrar_en_la_ventana` prueba puntos hasta que el
+    // compositor dice que el raton esta encima, y de paso devuelve el desfase.
     // **El raton tiene que MOVERSE de verdad**: pedir el mismo punto en el que
     // ya esta no manda nada, y medido aqui, el clic que va detras tampoco
-    // llega. Asi que el punto del clic es otro, no el de la entrada.
-    raton.mover_a(900, 500, 1920, 1080);
+    // llega. Asi que el punto del clic es otro, no el de la entrada: el centro
+    // de la ventana, ya en sus coordenadas.
+    let (ancho, alto) = ventana.medida();
+    apuntar_en_la_ventana(
+        &mut raton,
+        &mut ventana,
+        (ancho / 2, alto / 2),
+        (1920, 1080),
+    );
     raton.clic();
 
     let eventos = esperar_puntero(&mut ventana);
@@ -210,12 +227,12 @@ fn un_clic_llega_a_la_ventana() {
 /// Da vueltas a la cola hasta que se cumpla lo que se pide, o se acabe el
 /// plazo. Veinte segundos, que es lo que ya se le da a sway en los demas
 /// tests: un compositor sin pantalla en una maquina cargada va a su ritmo.
-fn esperar(ventana: &mut Ventana, condicion: impl Fn(&Ventana) -> bool) {
+fn esperar(ventana: &mut Ventana, que: &str, condicion: impl Fn(&Ventana) -> bool) {
     let empezo = Instant::now();
     while !condicion(ventana) {
         assert!(
             empezo.elapsed() < Duration::from_secs(20),
-            "la condicion no se cumplio"
+            "se acabo el plazo esperando {que}"
         );
         ventana.bombear(false).expect("la conexion sigue viva");
         std::thread::sleep(Duration::from_millis(20));
@@ -238,26 +255,6 @@ fn esperar_teclas(ventana: &mut Ventana) -> Vec<Tecla> {
         assert!(
             empezo.elapsed() < Duration::from_secs(20),
             "no llego ninguna tecla: {juntadas:?}"
-        );
-        ventana.bombear(false).expect("la conexion sigue viva");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Da vueltas hasta que el raton entra en la ventana.
-fn esperar_entrada(ventana: &mut Ventana) {
-    let empezo = Instant::now();
-    loop {
-        if ventana
-            .eventos_del_puntero()
-            .iter()
-            .any(|e| matches!(e, Puntero::Entra { .. }))
-        {
-            return;
-        }
-        assert!(
-            empezo.elapsed() < Duration::from_secs(20),
-            "el raton no entro en la ventana"
         );
         ventana.bombear(false).expect("la conexion sigue viva");
         std::thread::sleep(Duration::from_millis(20));

@@ -13,7 +13,7 @@
 mod comun;
 
 use comun::aplicacion;
-use comun::raton::RatonVirtual;
+use comun::raton::{apuntar_en_la_ventana, RatonVirtual};
 use comun::Sway;
 use ferroui_base::media::Color;
 use ferroui_base::threading::Dispatcher;
@@ -111,11 +111,24 @@ fn un_boton_de_lunui_se_pinta_y_se_pulsa_en_la_ventana() {
     let sitio = boton.bounds();
     let x = (sitio.x + sitio.width / 2.0) as u32;
     let y = (sitio.y + sitio.height / 2.0) as u32;
-    esperar(&montada, || montada.ventana().borrow().tiene_puntero());
-    raton.mover_a(x.max(1), y.max(1), 1920, 1080);
-    esperar(&montada, || boton.is_pointer_over());
+    esperar(&montada, "que la ventana reciba el raton", || {
+        montada.ventana().borrow().tiene_puntero()
+    });
+    // El arnes apunta por realimentacion: ni donde coloca el compositor la
+    // ventana ni el marco que le pone son cosas que este test pueda suponer.
+    apuntar_en_la_ventana(
+        &mut raton,
+        &mut montada.ventana().borrow_mut(),
+        (x.max(1), y.max(1)),
+        (1920, 1080),
+    );
+    esperar(&montada, "que el boton se sepa apuntado", || {
+        boton.is_pointer_over()
+    });
     raton.clic();
-    esperar(&montada, || pulsado.get() > 0);
+    esperar(&montada, "que el clic llegue al boton", || {
+        pulsado.get() > 0
+    });
     assert_eq!(pulsado.get(), 1, "un clic es una pulsacion, no dos");
 }
 
@@ -124,12 +137,12 @@ fn un_boton_de_lunui_se_pinta_y_se_pulsa_en_la_ventana() {
 /// Es `atender` lo que se llama, y no solo `bombear`: lo que hace falta es que
 /// el raton se reparta y que FerroUI haga su trabajo, que es justo lo que un
 /// `lunar*` llama en su bucle.
-fn esperar(montada: &lunui::sistema::VentanaMontada, condicion: impl Fn() -> bool) {
+fn esperar(montada: &lunui::sistema::VentanaMontada, que: &str, condicion: impl Fn() -> bool) {
     let empezo = Instant::now();
     while !condicion() {
         assert!(
             empezo.elapsed() < Duration::from_secs(30),
-            "la condicion no se cumplio"
+            "se acabo el plazo esperando {que}"
         );
         montada.atender(false).expect("la conexion sigue viva");
         std::thread::sleep(Duration::from_millis(10));
