@@ -91,6 +91,7 @@ pub(super) fn a_process() -> LinuxProcess {
         exit_path: Default::default(),
         exit_stage: Default::default(),
         exited_leader: Default::default(),
+        aio: Default::default(),
         perf: crate::perf::ProcPerf::new(),
         abi: Default::default(),
         _slot: crate::thread::ProcSlot::take(),

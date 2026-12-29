@@ -40,6 +40,19 @@ impl LinuxProcess {
         self.id_down(kind, id).unwrap_or(NO_ID)
     }
 
+    /// The id kernel id `kid` is in its user namespace (the overflow id
+    /// when it has none there).
+    pub fn id_up(&self, kind: IdKind, kid: u32) -> u32 {
+        if !self.in_own_user_ns() {
+            return kid;
+        }
+        self.inner
+            .lock()
+            .credentials
+            .user_ns
+            .up_or_overflow(kind, kid)
+    }
+
     /// Whether it is in a user namespace other than the initial one.
     pub fn in_own_user_ns(&self) -> bool {
         self.own_user_ns.load(Ordering::Relaxed)

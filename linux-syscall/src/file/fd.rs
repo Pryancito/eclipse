@@ -781,7 +781,8 @@ impl Syscall<'_> {
                             // left `S_IFREG` in the inode mode. `mknod` shares
                             // this mask; `mkdir` has a narrower one of its own
                             // (`mkdir_perm`), which also drops the set-id bits.
-                            let create_mode = proc.apply_umask(super::dir::create_perm(mode));
+                            let create_mode =
+                                proc.create_mode(&dir_metadata, super::dir::create_perm(mode));
                             // `lookup_open`: a directory with no `->create`
                             // (`/proc`, `/sys`) is `EACCES` to `O_CREAT`.
                             let inode = dir_inode
@@ -916,6 +917,21 @@ impl Syscall<'_> {
             {
                 return Err(LxError::EACCES);
             }
+            // `inode_permission` and `may_open`: an immutable file opens for
+            // reading only, an append-only one for writing only with
+            // `O_APPEND` and never with `O_TRUNC` (chattr +i / +a).
+            if !flags.is_path() && !created {
+                if let Some(fl) = inode.fs_flags() {
+                    let (_, writes) = open_needs(flags);
+                    let trunc = flags.contains(OpenFlags::TRUNCATE);
+                    if fl & 0x10 != 0 && (writes || trunc) {
+                        return Err(LxError::EPERM);
+                    }
+                    if fl & 0x20 != 0 && ((writes && !flags.contains(OpenFlags::APPEND)) || trunc) {
+                        return Err(LxError::EPERM);
+                    }
+                }
+            }
             // `may_open`: "O_NOATIME can only be set by the owner or
             // superuser", after the permission checks.
             if flags.contains(OpenFlags::NOATIME) {
@@ -930,6 +946,7 @@ impl Syscall<'_> {
                 if !linux_object::fs::memfd_resize_allowed(&inode, 0) {
                     return Err(LxError::EPERM);
                 }
+                linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
                 linux_object::fs::resize_cached(&inode, 0)?;
             }
             // A FIFO opens an end of the pipe its node stands for, and so does

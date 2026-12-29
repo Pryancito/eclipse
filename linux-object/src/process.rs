@@ -70,6 +70,7 @@ pub use orphan_group::*;
 mod capabilities;
 mod fd_table;
 pub use capabilities::*;
+mod acl_access;
 /// `oom_score_adj` and its floor, for `/proc/<pid>/oom_score_adj`.
 mod oom;
 pub use oom::*;
@@ -752,6 +753,7 @@ impl NewChild for Process {
             exit_path: ExitPathSummary::default(),
             exit_stage: Default::default(),
             exited_leader: Default::default(),
+            aio: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: abi::AbiCell::new(linux_parent.abi()),
             _slot: reserved
@@ -1469,6 +1471,8 @@ pub struct LinuxProcess {
     exit_stage: exit_handover::ExitStage,
     /// A leader that has exited before its group: see [`exited_leader`].
     exited_leader: exited_leader::ExitedLeader,
+    /// Its native AIO contexts ([`crate::aio`]).
+    aio: crate::aio::AioContexts,
     /// Per-process syscall accounting (surfaced at `/proc/<pid>/perf`).
     perf: crate::perf::ProcPerf,
     /// System-call personality, out of `inner`: see [`abi::AbiCell`]. Set by
@@ -2136,6 +2140,7 @@ impl LinuxProcess {
             exit_path: ExitPathSummary::default(),
             exit_stage: Default::default(),
             exited_leader: Default::default(),
+            aio: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: Default::default(),
             _slot: crate::thread::ProcSlot::take(),
@@ -3551,6 +3556,18 @@ impl LinuxProcess {
         if Self::check_requested_access(granted, requested) {
             return Ok(());
         }
+        Self::dac_override(creds, mode, is_dir, requested, use_effective)
+    }
+
+    /// The two capabilities past the bits (the second half of
+    /// `generic_permission`), once the bits or the ACL said no.
+    fn dac_override(
+        creds: &Credentials,
+        mode: u16,
+        is_dir: bool,
+        requested: u16,
+        use_effective: bool,
+    ) -> LxResult {
         let caps = creds.dac_caps(use_effective);
         let read_search = caps.has(CAP_DAC_READ_SEARCH);
         let overridden = if is_dir {
@@ -3574,8 +3591,12 @@ impl LinuxProcess {
         requested: u16,
         use_effective: bool,
     ) -> LxResult {
+        let creds = self.credentials();
+        if let Some(acl) = crate::fs::acl::access_acl(metadata.dev, metadata.inode) {
+            return Self::acl_verdict(&creds, &acl, metadata, requested, use_effective);
+        }
         Self::access_verdict(
-            &self.credentials(),
+            &creds,
             metadata.uid as u32,
             metadata.gid as u32,
             metadata.mode,
@@ -3925,8 +3946,22 @@ impl LinuxProcess {
                 final_mode |= MODE_SET_GID;
             }
         }
+        // `posix_acl_create()`: under a directory with a default ACL the new
+        // file's mode is the one it asked for (the caller skipped the umask,
+        // [`Self::create_mode`]) masked by that ACL, and the ACL is its own
+        // (a directory's default too).
+        let inherited = parent_metadata
+            .and_then(|p| crate::fs::acl::default_acl(p.dev, p.inode))
+            .filter(|_| inode.xattr(rcore_fs::vfs::XattrCall::List).is_some());
+        if let Some(def) = &inherited {
+            let perm = def.create_mode(final_mode & 0o777);
+            final_mode = (final_mode & !0o777) | perm;
+        }
         metadata.mode = (metadata.mode & !MODE_PERM_MASK | final_mode) as _;
         inode.set_metadata(&metadata)?;
+        if let Some(def) = inherited {
+            crate::fs::acl::inherit(inode, &metadata, &def, is_dir)?;
+        }
         Ok(())
     }
 
@@ -3974,6 +4009,8 @@ impl LinuxProcess {
     /// [`Self::reset_signal_actions_for_exec`] and, per thread,
     /// [`LinuxThread::reset_for_exec`](crate::thread::LinuxThread::reset_for_exec).
     pub fn reset_for_exec(&self, privileged: bool) {
+        // `exec_mmap` -> `exit_aio`: the old image's AIO contexts go with it.
+        self.aio.clear();
         // The old attachments come out under the lock and are dropped after
         // it: dropping them locks each segment (see `ShmProc`).
         let old_attachments = self.inner.lock().reset_for_exec(privileged);

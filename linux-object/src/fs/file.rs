@@ -18,6 +18,7 @@ mod append;
 mod atime;
 mod dirlist;
 mod fsize;
+pub mod setid;
 mod watch;
 pub use watch::FileWatch;
 pub(super) mod writeback;
@@ -1395,9 +1396,13 @@ fn write_to_inode(
             .write_pcm(buf, flags.non_block())
             .map_err(|e| fs_grow_error(inode, e));
     }
+    // `file_remove_privs`, before the data goes in.
+    if !buf.is_empty() {
+        setid::remove_privs_on_write(inode);
+    }
     // The write and its copy into the page cache, apart from a writeback.
     writeback::write_mirrored(inode, offset as usize, buf, |buf| {
-        inode.write_at(offset as usize, buf)
+        inode.write_at_dense(offset as usize, buf)
     })
     .map_err(|e| fs_grow_error(inode, e))
 }
