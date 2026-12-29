@@ -280,14 +280,6 @@ fn raw(version: IpVersion, room: usize) -> RawSocket<'static> {
 impl Own {
     /// A TCP segment that arrived: to its connection, its listener, or a RST.
     fn segment(&mut self, p: &[u8], now: When, has: impl Fn(IpAddress) -> bool) -> Touched {
-        if trace() {
-            println!(
-                "tcp-trace in {} us={} len={}",
-                udrivers::now_ns() / 1000,
-                now.0,
-                p.len()
-            );
-        }
         let Some((src, dst, bytes)) = split(p) else {
             return Touched::None;
         };
@@ -300,6 +292,17 @@ impl Own {
         let Ok(seg) = Segment::parse(bytes) else {
             return Touched::None;
         };
+        if trace() {
+            println!(
+                "tcp-trace in {} us={} seq={} ack={} flags={:x} len={}",
+                udrivers::now_ns() / 1000,
+                now.0,
+                seg.seq.0,
+                seg.ack.0,
+                seg.flags,
+                seg.payload.len()
+            );
+        }
         let local = IpEndpoint::new(dst, seg.dst_port);
         let remote = IpEndpoint::new(src, seg.src_port);
         let ours = has(dst);
@@ -583,8 +586,12 @@ fn put_link<D: for<'d> Device<'d>>(
     link.conn.output_each(now, |conn, out| {
         if trace {
             println!(
-                "tcp-trace out {} wnd={} rxq={} kwin={}",
+                "tcp-trace out {} seq={} ack={} flags={:x} len={} wnd={} rxq={} kwin={}",
                 udrivers::now_ns() / 1000,
+                out.seq.0,
+                out.ack.0,
+                out.flags,
+                out.len(),
                 out.window,
                 conn.recv_queue(),
                 window

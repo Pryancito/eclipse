@@ -1647,11 +1647,15 @@ impl Conn {
     }
 }
 
+/// The length of the `struct tcp_info` [`Info::bytes`] gives.
+pub const INFO_LEN: usize = 280;
+
 impl Info {
-    /// The bytes of a `struct tcp_info`, as far as `total_rto_time`
-    /// (248), in this machine's order.
+    /// The bytes of a `struct tcp_info`, as far as the accurate-ECN
+    /// counters after `total_rto_time` (280, net-next's, which
+    /// packetdrill asks for whole), in this machine's order.
     pub fn bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(248);
+        let mut b = Vec::with_capacity(INFO_LEN);
         b.extend_from_slice(&[
             self.state,
             self.ca_state,
@@ -1726,7 +1730,10 @@ impl Info {
         b.extend_from_slice(&self.total_rto.to_ne_bytes());
         b.extend_from_slice(&0u16.to_ne_bytes());
         u32s(&mut b, &[0]);
-        debug_assert_eq!(b.len(), 248);
+        // received_ce, the six accurate-ECN byte counters, and the ECN
+        // mode bits: no ECN yet.
+        u32s(&mut b, &[0; 8]);
+        debug_assert_eq!(b.len(), INFO_LEN);
         b
     }
 }

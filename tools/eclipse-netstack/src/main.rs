@@ -1057,7 +1057,12 @@ fn carried(host: &Arc<Host>, msgs: &[Msg], data: &mut Vec<u8>) -> bool {
         return false;
     }
     let mut shared = locked(&host.shared);
-    let hold = shared.answering && shared.stack.device().has_frames();
+    // The own TCP keeps the acknowledgement itself (delayed, to go with
+    // the answer, as Linux's ping-pong mode does): the turn holds as if
+    // it had one, or the next answer's turn waits on the card without a
+    // limit, which under QEMU left one echo in two 250 us late.
+    let kept = shared.stack.device().has_frames() || netstack::socks::own::on();
+    let hold = shared.answering && kept;
     // Until a program sends again.
     shared.answering &= !hold;
     hold

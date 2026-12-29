@@ -418,7 +418,7 @@ fn tcp_info_says_what_linux_says() {
     assert_eq!((i.unacked, i.bytes_acked), (0, 3001));
     assert_eq!(i.last_ack_recv, 10);
     let b = i.bytes();
-    assert_eq!(b.len(), 248);
+    assert_eq!(b.len(), INFO_LEN);
     assert_eq!(b[0], 1);
     assert_eq!(
         u32::from_ne_bytes(b[16..20].try_into().unwrap()),
