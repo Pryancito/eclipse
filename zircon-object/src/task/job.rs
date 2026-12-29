@@ -1051,16 +1051,25 @@ mod emptiness_tests {
     fn members_are_found_and_removed_by_koid() {
         let root = Job::root();
         let job = root.create_child().unwrap();
-        let procs: Vec<_> = (0..5).map(|i| Process::create(&job, &alloc::format!("p{}", i)).unwrap()).collect();
+        let procs: Vec<_> = (0..5)
+            .map(|i| Process::create(&job, &alloc::format!("p{}", i)).unwrap())
+            .collect();
         for p in &procs {
             assert!(Arc::ptr_eq(&job.find_process(p.id()).unwrap(), p));
         }
         procs[2].exit(0);
         assert!(job.find_process(procs[2].id()).is_none());
-        let ids: Vec<KoID> = procs.iter().map(|p| p.id()).filter(|&id| id != procs[2].id()).collect();
+        let ids: Vec<KoID> = procs
+            .iter()
+            .map(|p| p.id())
+            .filter(|&id| id != procs[2].id())
+            .collect();
         assert_eq!(job.process_ids(), ids);
         assert_eq!(job.processes().len(), 4);
-        assert!(root.find_process(procs[4].id()).is_some(), "found from above");
+        assert!(
+            root.find_process(procs[4].id()).is_some(),
+            "found from above"
+        );
     }
 
     #[test]

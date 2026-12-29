@@ -4,7 +4,7 @@ extern crate alloc;
 extern crate log;
 
 use alloc::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     sync::{Arc, Weak},
     vec::Vec,
@@ -334,6 +334,10 @@ impl Drop for RamBlock {
 #[derive(Default)]
 struct PagedBytes {
     blocks: BTreeMap<usize, RamBlock>,
+    /// Blocks `fallocate` gave room to that nothing has written yet: they
+    /// read as zeros and are holes to `SEEK_DATA` (an unwritten shmem
+    /// folio is not uptodate), but the room is taken.
+    unwritten: BTreeSet<usize>,
     len: usize,
     /// The ceiling of the mount the file is on, if it has one.
     limit: Option<Arc<Limit>>,
@@ -355,12 +359,16 @@ impl PagedBytes {
         }
         let first = offset / BLOCK;
         let at = if data {
-            let k = *self.blocks.range(first..).next()?.0;
+            let k = *self
+                .blocks
+                .range(first..)
+                .find(|(k, _)| !self.unwritten.contains(k))?
+                .0;
             k * BLOCK
         } else {
             let mut k = first;
             for (&key, _) in self.blocks.range(first..) {
-                if key != k {
+                if key != k || self.unwritten.contains(&key) {
                     break;
                 }
                 k += 1;
@@ -393,7 +401,11 @@ impl PagedBytes {
         };
         if first_full > last_full {
             // Inside one block.
-            zero(offset / BLOCK, offset % BLOCK, end - (offset / BLOCK) * BLOCK);
+            zero(
+                offset / BLOCK,
+                offset % BLOCK,
+                end - (offset / BLOCK) * BLOCK,
+            );
             return;
         }
         if offset % BLOCK != 0 {
@@ -402,16 +414,50 @@ impl PagedBytes {
         if end % BLOCK != 0 && end / BLOCK >= first_full {
             zero(end / BLOCK, 0, end % BLOCK);
         }
-        let gone: Vec<usize> = self.blocks.range(first_full..last_full).map(|(&k, _)| k).collect();
+        let gone: Vec<usize> = self
+            .blocks
+            .range(first_full..last_full)
+            .map(|(&k, _)| k)
+            .collect();
         for k in gone {
             self.blocks.remove(&k);
+            self.unwritten.remove(&k);
         }
+    }
+
+    /// `shmem_fallocate`: give room to every block of `[offset, offset +
+    /// len)` that has none, past the end too, as unwritten blocks. All or
+    /// nothing: on `NoDeviceSpace` the blocks this call took are given back.
+    fn preallocate(&mut self, offset: usize, len: usize) -> Result<()> {
+        let end = offset.checked_add(len).ok_or(FsError::NoDeviceSpace)?;
+        let mut taken = Vec::new();
+        for bi in offset / BLOCK..end.div_ceil(BLOCK) {
+            if self.blocks.contains_key(&bi) {
+                continue;
+            }
+            match RamBlock::alloc_zeroed(&self.limit) {
+                Ok(b) => {
+                    self.blocks.insert(bi, b);
+                    self.unwritten.insert(bi);
+                    taken.push(bi);
+                }
+                Err(e) => {
+                    for bi in taken {
+                        self.blocks.remove(&bi);
+                        self.unwritten.remove(&bi);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// An empty file charged to `limit`.
     fn limited(limit: Option<Arc<Limit>>) -> Self {
         Self {
             blocks: BTreeMap::new(),
+            unwritten: BTreeSet::new(),
             len: 0,
             limit,
         }
@@ -430,6 +476,7 @@ impl PagedBytes {
         let nblocks = new_len.div_ceil(BLOCK);
         // Everything from block `nblocks` on is past the end now.
         drop(self.blocks.split_off(&nblocks));
+        drop(self.unwritten.split_off(&nblocks));
         if new_len < self.len {
             let off = new_len % BLOCK;
             if off != 0 {
@@ -468,6 +515,15 @@ impl PagedBytes {
     /// [`FsError::NoDeviceSpace`] when the shared ramfs ceiling is hit or the
     /// page/heap backend cannot hold another page — never panic the machine.
     fn write_at(&mut self, offset: usize, buf: &[u8]) -> Result<usize> {
+        self.write_at_as(offset, buf, false)
+    }
+
+    /// [`Self::write_at`]; `dense` gives a block to zeros too, as a
+    /// `write(2)` of zeros takes room on a tmpfs (`shmem_write_begin`), so
+    /// a disk filled with `dd if=/dev/zero` is full and `SEEK_DATA` finds
+    /// what was written. Without it (writeback of a mapping) an all-zero
+    /// block into a hole stays a hole.
+    fn write_at_as(&mut self, offset: usize, buf: &[u8], dense: bool) -> Result<usize> {
         let end = offset
             .checked_add(buf.len())
             .ok_or(FsError::NoDeviceSpace)?;
@@ -480,13 +536,16 @@ impl PagedBytes {
             match self.blocks.get_mut(&bi) {
                 Some(b) => {
                     b.as_mut_slice()[bo..bo + chunk].copy_from_slice(&buf[done..done + chunk]);
+                    if !self.unwritten.is_empty() {
+                        self.unwritten.remove(&bi);
+                    }
                 }
                 None => {
                     // First write materializes the block. A fully covered block
                     // skips the zero-fill. An all-zero write into a hole stays a
                     // hole (no allocation) — matches sparse file semantics and
                     // avoids densification from zero writeback.
-                    if buf[done..done + chunk].iter().all(|&b| b == 0) {
+                    if !dense && buf[done..done + chunk].iter().all(|&b| b == 0) {
                         done += chunk;
                         continue;
                     }
@@ -617,6 +676,8 @@ impl RamFS {
                 rdev: 0,
             },
             fs: Weak::default(),
+            xattrs: BTreeMap::new(),
+            flags: 0,
             _counted: InodeCount::root(),
         })));
         let fs = Arc::new(RamFS {
@@ -660,8 +721,21 @@ struct RamFSINode {
     extra: Metadata,
     /// Reference to FS
     fs: Weak<RamFS>,
+    /// Extended attributes (`simple_xattrs` of a Linux tmpfs inode).
+    xattrs: BTreeMap<String, Vec<u8>>,
+    /// The `chattr` flags a tmpfs keeps (`FS_FL_USER_MODIFIABLE` of
+    /// `shmem_fileattr_set`): immutable, append-only, nodump, noatime.
+    flags: u32,
     /// Its place among [`RAMFS_INODES`], given back when it goes.
     _counted: InodeCount,
+}
+
+impl Drop for RamFSINode {
+    fn drop(&mut self) {
+        if !self.xattrs.is_empty() {
+            xattr_gone(self.extra.dev, self.extra.inode);
+        }
+    }
 }
 
 /// Inodes of every ramfs, files and directories. Each one is kernel heap (a
@@ -712,6 +786,39 @@ impl Drop for InodeCount {
 struct LockedINode(RwLock<RamFSINode>);
 
 impl LockedINode {
+    fn write_as(&self, offset: usize, buf: &[u8], dense: bool) -> Result<usize> {
+        let mut file = self.0.write();
+        if file.extra.type_ == FileType::Dir {
+            return Err(FsError::IsDir);
+        }
+        // Immutable: no write at all. Append-only: only at the end.
+        if file.immutable() || (file.locked() && offset != file.content.len()) {
+            return Err(FsError::NotPermitted);
+        }
+        let before = file.content.len();
+        let n = file.content.write_at_as(offset, buf, dense)?;
+        // `file_update_time()`; a write of nothing changes nothing.
+        if n > 0 {
+            modified(&mut file.extra, now());
+        }
+        // Growth telemetry: a ramfs file silently growing without bound is a
+        // kernel-heap leak (each 4 KiB block is a heap allocation) — the
+        // desktop OOM was ~456 MiB of such blocks with no obvious owner. Warn
+        // each time a file crosses another 32 MiB boundary, with its inode id
+        // so the writer can be identified.
+        let after = file.content.len();
+        const STEP: usize = 32 * 1024 * 1024;
+        if after / STEP > before / STEP {
+            log::warn!(
+                "[ramfs] inode={} grew to {} MiB (write_at offset={})",
+                file.extra.inode,
+                after >> 20,
+                offset
+            );
+        }
+        Ok(n)
+    }
+
     /// Move the directory `old_name` out of `self` and into `target` under
     /// `new_name`.
     ///
@@ -812,7 +919,99 @@ impl LockedINode {
     }
 }
 
+/// The most bytes (names and values) one inode keeps in extended
+/// attributes. Linux's tmpfs charges them to the inode's share of
+/// `nr_inodes` space; this is the same order, and it keeps a loop of
+/// `setxattr` from taking the kernel heap.
+pub const XATTR_SPACE_MAX: usize = 128 * 1024;
+
+/// `FS_IMMUTABLE_FL`, `FS_APPEND_FL`, `FS_NODUMP_FL`, `FS_NOATIME_FL`: the
+/// flags a tmpfs takes.
+pub const FS_IMMUTABLE_FL: u32 = 0x10;
+pub const FS_APPEND_FL: u32 = 0x20;
+pub const FS_NODUMP_FL: u32 = 0x40;
+pub const FS_NOATIME_FL: u32 = 0x80;
+pub const FS_FLAGS_KEPT: u32 = FS_IMMUTABLE_FL | FS_APPEND_FL | FS_NODUMP_FL | FS_NOATIME_FL;
+
+impl RamFSINode {
+    /// `IS_IMMUTABLE`.
+    fn immutable(&self) -> bool {
+        self.flags & FS_IMMUTABLE_FL != 0
+    }
+    /// `IS_IMMUTABLE || IS_APPEND`: nothing but an append, and no name of
+    /// it or in it taken away.
+    fn locked(&self) -> bool {
+        self.flags & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0
+    }
+}
+
 impl INode for LockedINode {
+    fn fs_flags(&self) -> Option<u32> {
+        Some(self.0.read().flags)
+    }
+
+    fn set_fs_flags(&self, flags: u32) -> Option<Result<()>> {
+        if flags & !FS_FLAGS_KEPT != 0 {
+            return Some(Err(FsError::OpNotSupported));
+        }
+        let mut file = self.0.write();
+        file.flags = flags;
+        file.extra.ctime = now();
+        Some(Ok(()))
+    }
+
+    fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
+        if matches!(call, XattrCall::Set { .. } | XattrCall::Remove(_)) && self.0.read().locked() {
+            return Some(Err(FsError::NotPermitted));
+        }
+        Some(match call {
+            XattrCall::Get(name) => {
+                let file = self.0.read();
+                file.xattrs
+                    .get(name)
+                    .map(|v| XattrOut::Value(v.clone()))
+                    .ok_or(FsError::EntryNotFound)
+            }
+            XattrCall::List => {
+                let file = self.0.read();
+                let mut out = Vec::new();
+                for name in file.xattrs.keys() {
+                    out.extend_from_slice(name.as_bytes());
+                    out.push(0);
+                }
+                Ok(XattrOut::Names(out))
+            }
+            XattrCall::Set { name, value, flags } => {
+                let mut file = self.0.write();
+                let old = file.xattrs.get(name).map(|v| v.len());
+                if old.is_some() && flags & 1 != 0 {
+                    return Some(Err(FsError::EntryExist));
+                }
+                if old.is_none() && flags & 2 != 0 {
+                    return Some(Err(FsError::EntryNotFound));
+                }
+                let used: usize = file.xattrs.iter().map(|(n, v)| n.len() + v.len()).sum();
+                let after = used - old.map_or(0, |o| o + name.len()) + name.len() + value.len();
+                if after > XATTR_SPACE_MAX {
+                    return Some(Err(FsError::NoDeviceSpace));
+                }
+                file.xattrs.insert(String::from(name), value.to_vec());
+                file.extra.ctime = now();
+                Ok(XattrOut::Done)
+            }
+            XattrCall::Remove(name) => {
+                let mut file = self.0.write();
+                match file.xattrs.remove(name) {
+                    Some(_) => {
+                        file.extra.ctime = now();
+                        Ok(XattrOut::Done)
+                    }
+                    None => Err(FsError::EntryNotFound),
+                }
+            }
+        })
+    }
+
     fn device_number(&self) -> Option<usize> {
         let file = self.0.read();
         match file.extra.type_ {
@@ -823,10 +1022,24 @@ impl INode for LockedINode {
         }
     }
 
+    fn preallocate(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        let mut file = self.0.write();
+        if file.extra.type_ != FileType::File {
+            return None;
+        }
+        if file.immutable() {
+            return Some(Err(FsError::NotPermitted));
+        }
+        Some(file.content.preallocate(offset, len))
+    }
+
     fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>> {
         let mut file = self.0.write();
         if file.extra.type_ != FileType::File {
             return None;
+        }
+        if file.locked() {
+            return Some(Err(FsError::NotPermitted));
         }
         file.content.punch(offset, len);
         let now = now();
@@ -860,6 +1073,7 @@ impl INode for LockedINode {
         // change.
         let at = now();
         let moves = match atime {
+            _ if file.flags & FS_NOATIME_FL != 0 => false,
             AtimeMode::Never => false,
             AtimeMode::Strict => file.extra.atime != at,
             AtimeMode::Relatime => read_moves_atime(&file.extra, at),
@@ -872,32 +1086,11 @@ impl INode for LockedINode {
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
-        let mut file = self.0.write();
-        if file.extra.type_ == FileType::Dir {
-            return Err(FsError::IsDir);
-        }
-        let before = file.content.len();
-        let n = file.content.write_at(offset, buf)?;
-        // `file_update_time()`; a write of nothing changes nothing.
-        if n > 0 {
-            modified(&mut file.extra, now());
-        }
-        // Growth telemetry: a ramfs file silently growing without bound is a
-        // kernel-heap leak (each 4 KiB block is a heap allocation) — the
-        // desktop OOM was ~456 MiB of such blocks with no obvious owner. Warn
-        // each time a file crosses another 32 MiB boundary, with its inode id
-        // so the writer can be identified.
-        let after = file.content.len();
-        const STEP: usize = 32 * 1024 * 1024;
-        if after / STEP > before / STEP {
-            log::warn!(
-                "[ramfs] inode={} grew to {} MiB (write_at offset={})",
-                file.extra.inode,
-                after >> 20,
-                offset
-            );
-        }
-        Ok(n)
+        self.write_as(offset, buf, false)
+    }
+
+    fn write_at_dense(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        self.write_as(offset, buf, true)
     }
 
     fn poll(&self) -> Result<PollStatus> {
@@ -929,6 +1122,17 @@ impl INode for LockedINode {
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
         let mut file = self.0.write();
+        // `notify_change`: an immutable or append-only inode keeps its
+        // mode, owner and group, and an immutable one its times too. The
+        // access time alone moves (a read does that).
+        if file.locked()
+            && (metadata.mode != file.extra.mode
+                || metadata.uid != file.extra.uid
+                || metadata.gid != file.extra.gid
+                || (file.immutable() && metadata.mtime != file.extra.mtime))
+        {
+            return Err(FsError::NotPermitted);
+        }
         file.extra.atime = metadata.atime;
         file.extra.mtime = metadata.mtime;
         file.extra.ctime = metadata.ctime;
@@ -948,6 +1152,9 @@ impl INode for LockedINode {
 
     fn resize(&self, len: usize) -> Result<()> {
         let mut file = self.0.write();
+        if file.locked() {
+            return Err(FsError::NotPermitted);
+        }
         if file.extra.type_ == FileType::File {
             // See write_at: name any file resized past each 32 MiB boundary.
             const STEP: usize = 32 * 1024 * 1024;
@@ -990,6 +1197,9 @@ impl INode for LockedINode {
             if file.children.contains_key(name) {
                 return Err(FsError::EntryExist);
             }
+            if file.immutable() {
+                return Err(FsError::NotPermitted);
+            }
             let counted = InodeCount::take()?;
             // `shmem_mknod()`: the new inode's three times, and the
             // directory's change, are one moment.
@@ -1017,6 +1227,8 @@ impl INode for LockedINode {
                     rdev: data,
                 },
                 fs: Weak::clone(&file.fs),
+                xattrs: BTreeMap::new(),
+                flags: 0,
                 _counted: counted,
             })));
             temp_file.0.write().this = Arc::downgrade(&temp_file);
@@ -1077,6 +1289,9 @@ impl INode for LockedINode {
         if file.children.contains_key(name) {
             return Err(FsError::EntryExist);
         }
+        if file.immutable() || other_l.locked() {
+            return Err(FsError::NotPermitted);
+        }
 
         file.children
             .insert(String::from(name), other_l.this.upgrade().unwrap());
@@ -1098,6 +1313,11 @@ impl INode for LockedINode {
             return Err(FsError::DirNotEmpty);
         }
         let other = file.children.get(name).ok_or(FsError::EntryNotFound)?;
+        // `may_delete`: not out of an append-only or immutable directory,
+        // and not an inode that is one.
+        if file.locked() || other.0.read().locked() {
+            return Err(FsError::NotPermitted);
+        }
         if !other.0.read().children.is_empty() {
             return Err(FsError::DirNotEmpty);
         }
@@ -1115,6 +1335,28 @@ impl INode for LockedINode {
 
     fn move_(&self, old_name: &str, target: &Arc<dyn INode>, new_name: &str) -> Result<()> {
         let elem = self.find(old_name)?;
+        // `may_delete` of both names and `may_create` in the target.
+        {
+            let locked = |i: &Arc<dyn INode>| {
+                i.downcast_ref::<LockedINode>()
+                    .map_or(false, |l| l.0.read().locked())
+            };
+            let target_imm = target
+                .downcast_ref::<LockedINode>()
+                .map_or(false, |l| l.0.read().immutable());
+            let replaced = target.find(new_name).ok();
+            if self.0.read().locked()
+                || target_imm
+                || locked(&elem)
+                || replaced.as_ref().map_or(false, |r| locked(r))
+                || (replaced.is_some()
+                    && target
+                        .downcast_ref::<LockedINode>()
+                        .map_or(false, |l| l.0.read().locked()))
+            {
+                return Err(FsError::NotPermitted);
+            }
+        }
         // EXDEV, for the same reason as in [`INode::link`] -- and here it is
         // worse, because the source name is removed once the destination is
         // linked, so `mv /tmp/x /run/x` did not copy the file across, it handed
@@ -1167,6 +1409,98 @@ impl INode for LockedINode {
             // recover
             target.unlink(new_name)?;
             return Err(err);
+        }
+        Ok(())
+    }
+
+    fn exchange(&self, name: &str, target: &Arc<dyn INode>, target_name: &str) -> Result<()> {
+        let target = target
+            .downcast_ref::<LockedINode>()
+            .ok_or(FsError::NotSameFs)?;
+        check_same_fs(self, target)?;
+        if target.0.read().extra.type_ != FileType::Dir {
+            return Err(FsError::NotDir);
+        }
+        // Against every other directory rename, as `move_dir` is.
+        let fs = self.0.read().fs.upgrade().ok_or(FsError::EntryNotFound)?;
+        let _rename = fs.rename.lock();
+        let a = self
+            .0
+            .read()
+            .children
+            .get(name)
+            .cloned()
+            .ok_or(FsError::EntryNotFound)?;
+        let b = target
+            .0
+            .read()
+            .children
+            .get(target_name)
+            .cloned()
+            .ok_or(FsError::EntryNotFound)?;
+        if Arc::ptr_eq(&a, &b) {
+            return Ok(());
+        }
+        if self.0.read().locked()
+            || target.0.read().locked()
+            || a.0.read().locked()
+            || b.0.read().locked()
+        {
+            return Err(FsError::NotPermitted);
+        }
+        // Neither may end up below itself: `a` must not be an ancestor of
+        // `target`, nor `b` of `self` (`lock_rename`'s trap, `EINVAL`).
+        let below = |dir: &LockedINode, of: &Arc<LockedINode>| {
+            let mut at = dir.0.read().this.upgrade();
+            while let Some(node) = at {
+                if Arc::ptr_eq(&node, of) {
+                    return true;
+                }
+                let parent = node.0.read().parent.upgrade();
+                at = match parent {
+                    Some(p) if !Arc::ptr_eq(&p, &node) => Some(p),
+                    _ => None,
+                };
+            }
+            false
+        };
+        if below(target, &a) || below(self, &b) {
+            return Err(FsError::InvalidParam);
+        }
+        let same_dir = core::ptr::eq(self, target);
+        let locks: Vec<&RwLock<RamFSINode>> = if same_dir {
+            alloc::vec![&self.0, &a.0, &b.0]
+        } else {
+            alloc::vec![&self.0, &target.0, &a.0, &b.0]
+        };
+        let mut guards = lock_multiple(&locks).into_iter();
+        let mut from = guards.next().unwrap();
+        let at = now();
+        if same_dir {
+            let mut ga = guards.next().unwrap();
+            let mut gb = guards.next().unwrap();
+            from.children.insert(String::from(name), Arc::clone(&b));
+            from.children
+                .insert(String::from(target_name), Arc::clone(&a));
+            modified(&mut from.extra, at);
+            ga.extra.ctime = at;
+            gb.extra.ctime = at;
+        } else {
+            let mut to = guards.next().unwrap();
+            let mut ga = guards.next().unwrap();
+            let mut gb = guards.next().unwrap();
+            if to.extra.nlinks == 0 || from.extra.nlinks == 0 {
+                return Err(FsError::DirRemoved);
+            }
+            from.children.insert(String::from(name), Arc::clone(&b));
+            to.children
+                .insert(String::from(target_name), Arc::clone(&a));
+            ga.parent = Weak::clone(&to.this);
+            gb.parent = Weak::clone(&from.this);
+            modified(&mut from.extra, at);
+            modified(&mut to.extra, at);
+            ga.extra.ctime = at;
+            gb.extra.ctime = at;
         }
         Ok(())
     }
@@ -1493,6 +1827,136 @@ mod tests {
 
     fn file_at(at: &Arc<dyn INode>, name: &str) -> Arc<dyn INode> {
         at.create(name, FileType::File, 0o644).unwrap()
+    }
+
+    #[test]
+    fn exchange_swaps_two_names_and_the_moved_directory_follows() {
+        let _g = shared();
+        let fs = RamFS::new();
+        let root = fs.root_inode();
+        let a = dir_at(&root, "a");
+        let b = dir_at(&root, "b");
+        let f = file_at(&a, "f");
+        let d = dir_at(&b, "d");
+        a.exchange("f", &b, "d").unwrap();
+        assert_eq!(ino(&a.find("f").unwrap()), ino(&d));
+        assert_eq!(ino(&b.find("d").unwrap()), ino(&f));
+        assert_eq!(ino(&d.find("..").unwrap()), ino(&a));
+        // Inside one directory too.
+        let g = file_at(&a, "g");
+        a.exchange("f", &a, "g").unwrap();
+        assert_eq!(ino(&a.find("f").unwrap()), ino(&g));
+        assert_eq!(ino(&a.find("g").unwrap()), ino(&d));
+        // A directory may not be swapped below itself, and both must exist.
+        assert_eq!(root.exchange("a", &a, "g"), Err(FsError::InvalidParam));
+        assert_eq!(a.exchange("f", &b, "nothing"), Err(FsError::EntryNotFound));
+    }
+
+    #[test]
+    fn an_immutable_or_append_only_inode_refuses_what_its_flag_forbids() {
+        let _g = shared();
+        let fs = RamFS::new();
+        let root = fs.root_inode();
+        let f = file_at(&root, "f");
+        f.write_at(0, b"abc").unwrap();
+        assert_eq!(f.set_fs_flags(0x1000), Some(Err(FsError::OpNotSupported)));
+        f.set_fs_flags(FS_APPEND_FL).unwrap().unwrap();
+        assert_eq!(f.fs_flags(), Some(FS_APPEND_FL));
+        assert_eq!(f.write_at(0, b"x"), Err(FsError::NotPermitted));
+        assert_eq!(f.write_at(3, b"d").unwrap(), 1, "an append goes in");
+        assert_eq!(f.resize(0), Err(FsError::NotPermitted));
+        assert_eq!(root.unlink("f"), Err(FsError::NotPermitted));
+        f.set_fs_flags(FS_IMMUTABLE_FL).unwrap().unwrap();
+        assert_eq!(f.write_at(4, b"e"), Err(FsError::NotPermitted));
+        let mut m = f.metadata().unwrap();
+        m.mode ^= 0o7;
+        assert_eq!(f.set_metadata(&m), Err(FsError::NotPermitted));
+        assert_eq!(root.link("g", &f), Err(FsError::NotPermitted));
+        f.set_fs_flags(0).unwrap().unwrap();
+        root.unlink("f").unwrap();
+        // An immutable directory takes no new name and loses none.
+        let d = root.create("d", FileType::Dir, 0o755).unwrap();
+        file_at(&d, "in");
+        d.set_fs_flags(FS_IMMUTABLE_FL).unwrap().unwrap();
+        assert_eq!(
+            d.create("new", FileType::File, 0o644).err(),
+            Some(FsError::NotPermitted)
+        );
+        assert_eq!(d.unlink("in"), Err(FsError::NotPermitted));
+    }
+
+    #[test]
+    fn preallocated_room_is_taken_reads_zero_and_stays_a_hole_until_written() {
+        let _g = shared();
+        let fs = RamFS::new_limited(4 * BLOCK);
+        let f = file_at(&fs.root_inode(), "f");
+        f.resize(3 * BLOCK).unwrap();
+        f.preallocate(0, 3 * BLOCK).unwrap().unwrap();
+        assert_eq!(f.seek_data_hole(true, 0), Some(None), "unwritten is a hole");
+        // Room for one more block only: a bigger ask takes nothing.
+        let g = file_at(&fs.root_inode(), "g");
+        assert_eq!(
+            g.preallocate(0, 2 * BLOCK),
+            Some(Err(FsError::NoDeviceSpace))
+        );
+        g.preallocate(0, BLOCK).unwrap().unwrap();
+        // The room is there for the writes it was taken for.
+        f.write_at_dense(BLOCK, &[7u8; BLOCK]).unwrap();
+        assert_eq!(f.seek_data_hole(true, 0), Some(Some(BLOCK)));
+        assert_eq!(f.seek_data_hole(false, BLOCK), Some(Some(2 * BLOCK)));
+        let mut buf = [1u8; 8];
+        f.read_at(0, &mut buf).unwrap();
+        assert_eq!(buf, [0u8; 8]);
+    }
+
+    #[test]
+    fn a_write_of_zeros_takes_room_but_their_writeback_does_not() {
+        let _g = shared();
+        let fs = RamFS::new();
+        let f = file_at(&fs.root_inode(), "f");
+        f.write_at(0, &[0u8; BLOCK]).unwrap();
+        assert_eq!(
+            f.seek_data_hole(true, 0),
+            Some(None),
+            "writeback stays a hole"
+        );
+        f.write_at_dense(BLOCK, &[0u8; BLOCK]).unwrap();
+        assert_eq!(
+            f.seek_data_hole(true, 0),
+            Some(Some(BLOCK)),
+            "write(2) is data"
+        );
+    }
+
+    #[test]
+    fn a_tmpfs_inode_keeps_its_attributes_and_refuses_past_its_room() {
+        let _g = shared();
+        let fs = RamFS::new();
+        let f = file_at(&fs.root_inode(), "f");
+        let set =
+            |name, value: &[u8], flags| f.xattr(XattrCall::Set { name, value, flags }).unwrap();
+        assert_eq!(set("user.a", b"1", 2), Err(FsError::EntryNotFound));
+        assert_eq!(set("user.a", b"1", 1), Ok(XattrOut::Done));
+        assert_eq!(set("user.a", b"2", 1), Err(FsError::EntryExist));
+        assert_eq!(set("user.a", b"22", 2), Ok(XattrOut::Done));
+        assert_eq!(
+            f.xattr(XattrCall::Get("user.a")).unwrap(),
+            Ok(XattrOut::Value(b"22".to_vec()))
+        );
+        assert_eq!(
+            f.xattr(XattrCall::List).unwrap(),
+            Ok(XattrOut::Names(b"user.a\0".to_vec()))
+        );
+        let big = alloc::vec![0u8; XATTR_SPACE_MAX];
+        assert_eq!(set("user.b", &big, 0), Err(FsError::NoDeviceSpace));
+        assert_eq!(
+            f.xattr(XattrCall::Remove("user.a")).unwrap(),
+            Ok(XattrOut::Done)
+        );
+        assert_eq!(
+            f.xattr(XattrCall::Remove("user.a")).unwrap(),
+            Err(FsError::EntryNotFound)
+        );
     }
 
     fn ino(n: &Arc<dyn INode>) -> usize {

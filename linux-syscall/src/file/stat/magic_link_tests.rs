@@ -352,9 +352,15 @@ fn a_descriptor_has_one_name_under_proc_self_fd() {
         Box::pin(async move {
             let fd = i32::from(open_at(sys, FileDesc::CWD, "/pm_canon/real/f", 0));
             let names = [format!("{}", fd), format!("0{}", fd), format!("+{}", fd)];
-            (fd, names.map(|n| readlink(sys, &format!("/proc/self/fd/{}", n)).map(|_| ())))
+            (
+                fd,
+                names.map(|n| readlink(sys, &format!("/proc/self/fd/{}", n)).map(|_| ())),
+            )
         })
     });
     assert!(fd > 0);
-    assert_eq!(answers, [Ok(()), Err(LxError::ENOENT), Err(LxError::ENOENT)]);
+    assert_eq!(
+        answers,
+        [Ok(()), Err(LxError::ENOENT), Err(LxError::ENOENT)]
+    );
 }

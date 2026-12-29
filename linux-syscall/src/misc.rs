@@ -1992,6 +1992,9 @@ fn capset_apply(caps: &mut Capabilities, new: &CapSets) -> LxResult {
     caps.effective = new.effective;
     caps.permitted = new.permitted;
     caps.inheritable = new.inheritable;
+    // `cap_capset`: `new->cap_ambient = cap_intersect(new->cap_ambient,
+    // cap_intersect(*permitted, *inheritable))`.
+    caps.trim_ambient();
     Ok(())
 }
 
@@ -2768,6 +2771,7 @@ mod capability_tests {
             permitted: 0x1ff_0000_0003,
             inheritable: 0x100_0000_0004,
             bounding: 0,
+            ambient: 0,
         };
         let out = cap_user_data(&caps);
         assert_eq!(

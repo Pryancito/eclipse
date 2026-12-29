@@ -43,6 +43,8 @@ use de_thread::de_thread;
 use de_thread::kill_siblings;
 /// `kcmp(2)`.
 mod kcmp;
+/// `ptrace(2)`.
+mod ptrace;
 /// `process_vm_readv(2)` and `process_vm_writev(2)`.
 mod process_vm;
 /// `struct sched_attr` in and out.
@@ -51,10 +53,13 @@ mod sched_task;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
 mod fork_start;
+/// The keep-caps, securebits and ambient `prctl` options.
+mod prctl_caps;
 /// `seccomp(2)`.
 mod seccomp;
 /// `unshare(2)` without namespaces.
 mod unshare;
+use prctl_caps::{PR_CAP_AMBIENT, PR_GET_SECUREBITS, PR_SET_SECUREBITS};
 use sched_attr::*;
 
 const P_ALL: i32 = 0;
@@ -94,6 +99,8 @@ const PR_SET_PDEATHSIG: i32 = 1;
 const PR_GET_PDEATHSIG: i32 = 2;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_DUMPABLE: i32 = 3;
+/// Yama: who may trace this process (`PR_SET_PTRACER`).
+const PR_SET_PTRACER: i32 = 0x5961_6d61;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_SET_DUMPABLE: i32 = 4;
 /// See [`PR_SET_PDEATHSIG`].
@@ -529,6 +536,17 @@ enum ChildOf {
     CallersParent,
 }
 
+impl ChildOf {
+    /// The clone flags `ptrace` tells a fork from a clone by: the exit
+    /// signal (`CSIGNAL`).
+    fn trace_flags(&self) -> u64 {
+        match *self {
+            ChildOf::Caller(sig) => sig as u64,
+            ChildOf::CallersParent => linux_object::signal::Signal::SIGCHLD as u64,
+        }
+    }
+}
+
 /// The words a fork-like clone writes into the caller's memory: the pidfd's
 /// number (`CLONE_PIDFD`) and the child's tid (`CLONE_PARENT_SETTID`).
 /// Linux writes both once the child exists and before it runs, in
@@ -784,6 +802,7 @@ impl Syscall<'_> {
             child_of,
             words,
             &mut reserved,
+            child_of.trace_flags(),
         )?;
         info!("fork: {} -> {}", self.zircon_process().id(), new_proc.id());
         Ok((new_proc, tid))
@@ -819,8 +838,14 @@ impl Syscall<'_> {
             child_of,
             words,
             &mut reserved,
+            child_of.trace_flags() | CloneFlags::VFORK.bits() as u64,
         )?;
         drop(reserved);
+        // The tracer hears of the child before this thread waits for it.
+        let traced = linux_object::process::ptrace::any_traced();
+        if traced {
+            linux_object::process::ptrace::clone_event_stop(&self.thread.inner()).await;
+        }
 
         let new_proc_obj: Arc<dyn KernelObject> = new_proc.clone();
         info!(
@@ -842,6 +867,10 @@ impl Syscall<'_> {
             new_proc_obj.wait_signal(Signal::USER_SIGNAL_0 | Signal::PROCESS_TERMINATED),
         )
         .await;
+        if traced {
+            let vpid = self.linux_process().pid_vnr(new_proc.id());
+            linux_object::process::ptrace::vfork_done_stop(&self.thread.inner(), vpid as KoID).await;
+        }
         Ok((new_proc, tid))
     }
 
@@ -1158,6 +1187,10 @@ impl Syscall<'_> {
         // put every thread in a sandbox between the copy above and here.
         self.linux_process().give_seccomp(self.thread, &new_thread);
         let tid = new_thread.id();
+        // `copy_creds`: the new thread starts with this thread's own
+        // credentials, which may not be the process's (`thread_creds`).
+        self.linux_process()
+            .thread_inherits_creds(self.thread.id(), tid);
         // Everything from here to `start` can fail, and every one of those
         // failures is on a pointer or a context userspace chose. A thread that
         // was created and never started is a thread nobody ever takes out of
@@ -1313,6 +1346,15 @@ impl Syscall<'_> {
         }
         if clone_flags.contains(CloneFlags::CHILD_CLEARTID) {
             new_thread.set_tid_address(child_tid);
+        }
+        // A tracer that follows clones has the new thread from its first
+        // instruction.
+        if linux_object::process::ptrace::any_traced() {
+            linux_object::process::ptrace::on_clone(
+                &self.thread.inner(),
+                new_thread,
+                clone_flags.bits() as u64,
+            );
         }
         new_thread.start(self.thread_fn).inspect_err(|_| {
             if let Some(fd) = pidfd {
@@ -2062,6 +2104,16 @@ impl Syscall<'_> {
         if self.thread.id() != self.zircon_process().id() {
             match self.thread.successor_as_leader() {
                 Ok(leader) => {
+                    // A tracer follows the image to the thread it runs in,
+                    // which goes by the pid (`de_thread`'s `exchange_tids`).
+                    if linux_object::process::ptrace::any_traced() {
+                        linux_object::process::ptrace::exec_successor(&self.thread.inner(), &leader);
+                    }
+                    linux_object::process::ptrace::yama::leader_replaced(
+                        self.zircon_process().id(),
+                        &self.thread.inner(),
+                        &leader,
+                    );
                     match leader.start_with(
                         |ctx| {
                             ctx.setup_uspace(entry, start_sp, &[arg0, 0, 0]);
@@ -3047,6 +3099,21 @@ impl Syscall<'_> {
                 out.write(proc.pdeathsig() as i32)?;
                 Ok(0)
             }
+            PR_SET_PTRACER => {
+                use linux_object::process::ptrace::yama;
+                let arg = match a2 {
+                    0 | yama::PR_SET_PTRACER_ANY => a2,
+                    pid => {
+                        let nr = self.vpid(pid as i32 as KoID);
+                        if nr == 0 {
+                            return Err(LxError::EINVAL);
+                        }
+                        nr as usize
+                    }
+                };
+                yama::set_ptracer(self.zircon_process().id(), arg)?;
+                Ok(0)
+            }
             PR_GET_DUMPABLE => Ok(proc.dumpable() as usize),
             PR_SET_DUMPABLE => {
                 // prctl(2): since Linux 2.6.13 only SUID_DUMP_DISABLE (0) and
@@ -3162,11 +3229,8 @@ impl Syscall<'_> {
                 Ok(0)
             }
             PR_GET_THP_DISABLE => Ok(proc.thp_disable() as usize),
-            PR_SET_KEEPCAPS => {
-                proc.set_keep_caps(keepcaps_arg(a2)?);
-                Ok(0)
-            }
-            PR_GET_KEEPCAPS => Ok(proc.keep_caps() as usize),
+            PR_SET_KEEPCAPS | PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_SET_SECUREBITS
+            | PR_CAP_AMBIENT => self.prctl_caps(option, a2, a3, a4, a5),
             PR_SET_MM => {
                 let SetMm::MapSize = prctl_set_mm_verdict(
                     a2,

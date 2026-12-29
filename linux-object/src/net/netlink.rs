@@ -7,8 +7,7 @@ use crate::{
     fs::FileLike,
     net::{
         AddressFamily, Endpoint, Socket, SocketType, SysResult, ARPHRD_ETHER, ARPHRD_LOOPBACK,
-        IFF_BROADCAST, IFF_CHANGE_ALL, IFF_LOOPBACK, IFF_LOWER_UP, IFF_MULTICAST, IFF_RUNNING,
-        IFF_UP,
+        IFF_CHANGE_ALL, IFF_UP,
     },
 };
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -324,19 +323,24 @@ impl Socket for NetlinkSocketState {
                         let ifi_type = if is_loopback {
                             ARPHRD_LOOPBACK
                         } else {
-                            ARPHRD_ETHER
+                            iface.hw_type()
                         };
-                        let ifi_flags = if is_loopback {
-                            // `loopback_setup`: `dev->flags = IFF_LOOPBACK`, no
-                            // NOARP, so `ip link` shows `<LOOPBACK,UP,LOWER_UP>`.
-                            IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP
+                        // `loopback_setup`: `dev->flags = IFF_LOOPBACK`, no
+                        // NOARP, so `ip link` shows `<LOOPBACK,UP,LOWER_UP>`.
+                        // A real card always reports RUNNING like v0.5.0:
+                        // gating on STATUS.LU made `ip link` show NO-CARRIER
+                        // while the PHY was still coming up, so udhcpc/`ip`
+                        // skipped the NIC that DHCP needs.
+                        let ifi_flags = crate::net::iface_flags(&**iface, true);
+                        let wanted = if header.nlmsg_flags.contains(NetlinkMessageFlags::ROOT) {
+                            0
                         } else {
-                            // Always report RUNNING like v0.5.0. Gating on
-                            // STATUS.LU made `ip link` show NO-CARRIER while
-                            // the PHY was still coming up, so udhcpc/`ip`
-                            // skipped the NIC that DHCP needs.
-                            IFF_UP | IFF_BROADCAST | IFF_MULTICAST | IFF_RUNNING | IFF_LOWER_UP
+                            read_struct::<IfaceInfoMsg>(data, size_of::<NetlinkMessageHeader>())
+                                .map_or(0, |m| m.ifi_index)
                         };
+                        if wanted > 0 && wanted != (i as i32) + 1 {
+                            continue;
+                        }
 
                         let if_info = IfaceInfoMsg {
                             ifi_family: (u16::from(AddressFamily::Unspecified)) as u8,
@@ -352,17 +356,20 @@ impl Socket for NetlinkSocketState {
                         let mut attrs = Vec::new();
 
                         let mac_addr = iface.get_mac();
-                        push_rtattr_bytes(
-                            &mut attrs,
-                            RouteAttrTypes::Address.into(),
-                            if is_loopback {
-                                &[0; 6]
-                            } else {
-                                mac_addr.as_bytes()
-                            },
-                        );
+                        let has_l2 = is_loopback || ifi_type == ARPHRD_ETHER;
+                        if has_l2 {
+                            push_rtattr_bytes(
+                                &mut attrs,
+                                RouteAttrTypes::Address.into(),
+                                if is_loopback {
+                                    &[0; 6]
+                                } else {
+                                    mac_addr.as_bytes()
+                                },
+                            );
+                        }
 
-                        if !is_loopback {
+                        if !is_loopback && has_l2 {
                             // Broadcast MAC for Ethernet.
                             push_rtattr_bytes(
                                 &mut attrs,
@@ -399,6 +406,21 @@ impl Socket for NetlinkSocketState {
 
                         push_netlink_rx(&mut buffer, msg);
                     }
+                }
+                NetlinkMessageType::NewLink | NetlinkMessageType::SetLink => {
+                    let errno =
+                        change_link(data, header, message_type == NetlinkMessageType::NewLink);
+                    push_ack(&mut buffer, header, reply_pid, errno);
+                }
+                NetlinkMessageType::DelLink => {
+                    let errno = match find_link(data) {
+                        Err(e) => e,
+                        Ok(iface) => match iface.delete() {
+                            Ok(()) => 0,
+                            Err(e) => errno_del_driver(e),
+                        },
+                    };
+                    push_ack(&mut buffer, header, reply_pid, errno);
                 }
                 NetlinkMessageType::GetAddr => {
                     let ifaces = get_net_device();
@@ -1427,6 +1449,111 @@ fn cidr_from_parts(addr: IpAddress, prefix_len: u8) -> Option<IpCidr> {
         )),
         _ => None,
     }
+}
+
+/// `IFLA_ADDRESS`, `IFLA_IFNAME`, `IFLA_MTU`.
+const IFLA_ADDRESS: u16 = 1;
+const IFLA_IFNAME: u16 = 3;
+const IFLA_MTU: u16 = 4;
+
+/// The interface a link request names: by `ifi_index`, or by `IFLA_IFNAME`
+/// when that is 0. The errno when there is none.
+fn find_link(data: &[u8]) -> Result<alloc::sync::Arc<dyn zcore_drivers::scheme::NetScheme>, i32> {
+    let off = size_of::<NetlinkMessageHeader>();
+    let msg: IfaceInfoMsg = read_struct(data, off).ok_or(errno::EINVAL)?;
+    if msg.ifi_index > 0 {
+        return crate::net::iface_by_linux_ifindex(msg.ifi_index as u32).map_err(|_| errno::ENODEV);
+    }
+    let mut name: Option<alloc::string::String> = None;
+    for_each_rtattr(data, off + size_of::<IfaceInfoMsg>(), |t, payload| {
+        if t == IFLA_IFNAME {
+            let end = payload
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(payload.len());
+            name = core::str::from_utf8(&payload[..end]).ok().map(Into::into);
+        }
+    });
+    let name = name.ok_or(errno::ENODEV)?;
+    crate::net::iface_by_name(&name).map_err(|_| errno::ENODEV)
+}
+
+/// `RTM_NEWLINK` and `RTM_SETLINK` on an interface the machine has
+/// (`do_setlink`): its flags (`IFF_UP`), its MTU and its hardware address.
+/// A new link of a kind (`IFLA_LINKINFO`) is not something this kernel
+/// makes (`EOPNOTSUPP`).
+fn change_link(data: &[u8], header: &NetlinkMessageHeader, new: bool) -> i32 {
+    let off = size_of::<NetlinkMessageHeader>();
+    let Some(msg) = read_struct::<IfaceInfoMsg>(data, off) else {
+        return errno::EINVAL;
+    };
+    let iface = match find_link(data) {
+        Ok(iface) => iface,
+        Err(e) if new && header.nlmsg_flags.contains(NetlinkMessageFlags::CREATE) => {
+            let _ = e;
+            return errno::EOPNOTSUPP;
+        }
+        Err(e) => return e,
+    };
+    if new
+        && header.nlmsg_flags.contains(NetlinkMessageFlags::CREATE)
+        && header.nlmsg_flags.contains(NetlinkMessageFlags::EXCL)
+    {
+        return errno::EEXIST;
+    }
+    let mut mtu = None;
+    let mut mac = None;
+    let mut bad = false;
+    for_each_rtattr(
+        data,
+        off + size_of::<IfaceInfoMsg>(),
+        |t, payload| match t {
+            IFLA_MTU => match payload.get(..4) {
+                Some(b) => mtu = Some(u32::from_ne_bytes([b[0], b[1], b[2], b[3]])),
+                None => bad = true,
+            },
+            IFLA_ADDRESS => match payload.get(..6) {
+                Some(b) if payload.len() == 6 => {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(b);
+                    mac = Some(m);
+                }
+                _ => bad = true,
+            },
+            _ => {}
+        },
+    );
+    if bad {
+        return errno::EINVAL;
+    }
+    if let Some(mtu) = mtu {
+        if mtu as usize != iface.get_mtu() {
+            if let Err(e) = iface.set_mtu(mtu as usize) {
+                return errno_del_driver(e);
+            }
+        }
+    }
+    if let Some(mac) = mac {
+        if mac != *iface.get_mac().as_bytes() {
+            if let Err(e) = iface.set_mac(mac) {
+                return errno_del_driver(e);
+            }
+        }
+    }
+    if msg.ifi_flags != 0 || msg.ifi_change != 0 {
+        let now = crate::net::iface_flags(&*iface, false);
+        let wanted = if msg.ifi_change != 0 {
+            (msg.ifi_flags & msg.ifi_change) | (now & !msg.ifi_change)
+        } else {
+            msg.ifi_flags
+        };
+        if (wanted ^ now) & IFF_UP != 0 {
+            if let Err(e) = iface.set_up(wanted & IFF_UP != 0) {
+                return errno_del_driver(e);
+            }
+        }
+    }
+    0
 }
 
 fn parse_ifaddr_cidr(data: &[u8]) -> Option<(u32, IpCidr)> {

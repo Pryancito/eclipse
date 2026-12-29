@@ -112,7 +112,7 @@ impl Syscall<'_> {
         proc.check_access(&dir_metadata, ACCESS_WRITE_SEARCH, true)?;
         // `unix_bind_bsd`: `SOCK_INODE(sock)->i_mode` less the umask, so a
         // socket `fchmod`ed before its `bind` gives the node that mode.
-        let mode = proc.apply_umask(perm);
+        let mode = proc.create_mode(&dir_metadata, perm);
         let created = match dir.create(file_name, FileType::Socket, mode as u32) {
             Ok(created) => created,
             Err(FsError::NotSupported) => return Ok((None, false)),

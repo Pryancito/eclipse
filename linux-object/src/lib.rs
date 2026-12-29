@@ -25,6 +25,7 @@ extern crate test;
 extern crate log;
 
 // layer 0
+pub mod aio;
 pub mod boot_trace;
 pub mod error;
 

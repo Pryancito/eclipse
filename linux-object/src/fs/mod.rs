@@ -1,5 +1,6 @@
 //! Linux file objects
 
+pub mod acl;
 mod block_mount;
 mod btrfs_mount;
 pub mod ctty;
@@ -316,6 +317,7 @@ pub use eclipsefs_mount::set_read_after_writers as set_eclipsefs_read_after_writ
 pub use eclipsefs_mount::set_stat_cache as set_eclipsefs_stat_cache;
 pub use eventfd::{wait_for_write_room, EventFd};
 pub(crate) use file::cache_overlay_read;
+pub use file::setid;
 #[cfg(test)]
 pub(crate) use file::store_through_mapping;
 #[cfg(test)]
@@ -1672,6 +1674,15 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     ))]
     if kvm::KvmDev::available() {
         devfs_mknod(&devfs_root, "kvm", Arc::new(kvm::KvmDev::new()));
+    }
+    // `/dev/net/tun`: TUN and TAP interfaces (`crate::net::tun`).
+    match devfs_root.add_dir("net") {
+        Ok(net_dir) => {
+            if let Err(e) = net_dir.add("tun", Arc::new(crate::net::tun::TunDev::new())) {
+                warn!("failed to mknod /dev/net/tun: {:?}", e);
+            }
+        }
+        Err(e) => warn!("failed to make /dev/net: {:?}", e),
     }
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));

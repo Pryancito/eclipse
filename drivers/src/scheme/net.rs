@@ -76,6 +76,52 @@ pub trait NetScheme: Scheme {
     fn lends_unasked(&self) -> bool {
         self.can_lend()
     }
+    /// Whether this card is a virtual one a program made (a TUN or TAP
+    /// device, `/dev/net/tun`): it is lent whenever it comes up, beyond
+    /// what the boot lends, and it stays in the kernel's list of
+    /// interfaces while lent, since the kernel keeps its name, its flags
+    /// and its index; the stack's word of its addresses is given to it
+    /// ([`adopt`](Self::adopt)) instead of being shown as a card of its
+    /// own.
+    fn is_virtual(&self) -> bool {
+        false
+    }
+    /// The card the stack that borrowed this one says it is (`Some`), or
+    /// none any more: where a [virtual](Self::is_virtual) card asks for
+    /// its addresses and routes from then on.
+    fn adopt(&self, _said: Option<Arc<dyn NetScheme>>) {}
+    /// Whether the interface is up (`IFF_UP`), as `ip link set up` or
+    /// `SIOCSIFFLAGS` left it. A real card is, from its probe on.
+    fn is_up(&self) -> bool {
+        true
+    }
+    /// Bring the interface up or down. What a real card did is what it
+    /// always did: look at its link again, or stop carrying.
+    fn set_up(&self, up: bool) -> DeviceResult {
+        if up {
+            let _ = self.refresh_link();
+            self.poll()
+        } else {
+            self.admin_down()
+        }
+    }
+    /// `ARPHRD_*` of the interface: Ethernet unless it says otherwise
+    /// (a TUN device is `ARPHRD_NONE`).
+    fn hw_type(&self) -> u16 {
+        1
+    }
+    /// Set the MTU (`SIOCSIFMTU`, `IFLA_MTU`).
+    fn set_mtu(&self, _mtu: usize) -> DeviceResult {
+        Err(DeviceError::NotSupported)
+    }
+    /// Set the hardware address (`SIOCSIFHWADDR`, `IFLA_ADDRESS`).
+    fn set_mac(&self, _mac: [u8; 6]) -> DeviceResult {
+        Err(DeviceError::NotSupported)
+    }
+    /// Take the interface away (`ip link del`): only a virtual card can be.
+    fn delete(&self) -> DeviceResult {
+        Err(DeviceError::NotSupported)
+    }
     fn get_mac(&self) -> EthernetAddress;
     /// Returns the interface name as a string slice without allocating heap memory.
     fn ifname(&self) -> &str {

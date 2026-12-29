@@ -310,13 +310,25 @@ fn a_tmpfs_is_a_new_filesystem_and_its_files_go_with_it() {
             let hidden = !open("/sf_t/n/f", 0);
             let made = open("/sf_t/n/new", O_CREAT);
             umount(sys, "/sf_t/n");
-            (mounted, hidden, made, open("/sf_t/n/f", 0), open("/sf_t/n/new", 0))
+            (
+                mounted,
+                hidden,
+                made,
+                open("/sf_t/n/f", 0),
+                open("/sf_t/n/new", 0),
+            )
         })
     });
     assert_eq!(got.0, Ok(0));
-    assert!(got.1, "the file under the mount point shows through the tmpfs");
+    assert!(
+        got.1,
+        "the file under the mount point shows through the tmpfs"
+    );
     assert!(got.2, "a file cannot be made in the tmpfs");
-    assert!(got.3, "the file under the mount point is gone after the umount");
+    assert!(
+        got.3,
+        "the file under the mount point is gone after the umount"
+    );
     assert!(!got.4, "the tmpfs's file outlived the umount");
 }
 

@@ -39,6 +39,7 @@ pub mod exec_gate;
 /// The thread a child was forked by, and what its exit tells the child.
 mod forking_thread;
 pub mod remote_memory;
+pub mod ptrace;
 /// Linux syscalls answered by a userspace server.
 pub mod syscall_redirect;
 pub use forking_thread::forget_forking_thread;
@@ -68,6 +69,7 @@ pub use orphan_group::*;
 /// The capability sets and the rules that move them.
 mod capabilities;
 mod fd_table;
+mod thread_creds;
 pub use capabilities::*;
 /// Locks and memory policies of address ranges.
 pub mod vm_attrs;
@@ -75,6 +77,7 @@ pub mod vm_attrs;
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
 pub use mm_knobs::CoredumpFilter;
+mod acl_access;
 /// `oom_score_adj` and its floor, for `/proc/<pid>/oom_score_adj`.
 mod oom;
 pub use oom::*;
@@ -307,227 +310,9 @@ fn run_process_exit_hooks(pid: KoID) {
     }
 }
 
-/// The `ext` fat pointer's DATA word has been overwritten, and a
-/// `downcast_ref` just handed out a reference built on it.
-///
-/// This is the half of the `ext` corruption that the report inside
-/// [`ProcessExt::linux`] enumerates (`DATA ONLY: one 8-byte store over the
-/// data word, vtable untouched`) and could never actually print. A downcast
-/// checks the `TypeId`, which lives in the VTABLE word; with the vtable
-/// untouched the downcast SUCCEEDS, so the failure arm never runs. The
-/// reference it returns points at whatever was written over the field, and the
-/// first field access through it faults there plus an offset -- seen on
-/// hardware as
-///
-/// ```text
-/// KERNEL NULL-RANGE PAGE FAULT cpu=6 vaddr=0x10 flags=WRITE
-/// rip=... (<lock::ticket::TicketMutex<[linux_object::time::ItimerSlot; 3]>>::lock+0x67)
-/// ```
-///
-/// i.e. a data word of 0 and the `itimers` mutex at offset 0x10 of a
-/// `LinuxProcess` that is not there. That fault halts the machine from inside
-/// a lock acquisition, naming the mutex and nothing about the process, the
-/// writer or the field. Comparing against the birth snapshot before the
-/// reference escapes turns it into a report that names all three.
-///
-/// Nothing here dereferences the ext: every value read belongs to the
-/// `Process` itself.
-#[cold]
-#[inline(never)]
-fn ext_data_word_overwritten(whose: &str, proc: &Process) -> ! {
-    let (data, vtable) = proc.ext_fat();
-    let (born_data, born_vtable) = proc.ext_born();
-    panic!(
-        "{}: pid={} name={:?} status={:?} -- the ext DATA word was overwritten and the \
-         downcast could not see it (the TypeId lives in the vtable word, which is \
-         {}). fat data={:#x} vtable={:#x}, at birth data={:#x} vtable={:#x} -> {}; \
-         canaries lo={:#x} hi={:#x} -> {}. Refusing to hand out &LinuxProcess at {:#x}: \
-         the first field access through it would fault at {:#x}+offset inside whatever \
-         lock it touches first, which is a halt that names the lock and not this process. \
-         ext is written once in the constructor and never again, so this is a wild write \
-         that landed on the field, not a construction path installing the wrong type",
-        whose,
-        proc.id(),
-        trace_name(proc),
-        proc.status(),
-        if vtable == born_vtable {
-            "intact"
-        } else {
-            "also moved"
-        },
-        data,
-        vtable,
-        born_data,
-        born_vtable,
-        proc.ext_drift().describe(),
-        proc.ext_canary_values().0,
-        proc.ext_canary_values().1,
-        match proc.ext_canaries() {
-            (true, true) => "both INTACT: a precise write to ext alone",
-            (false, true) => "LOW broken: overrun growing upward from below",
-            (true, false) => "HIGH broken: overrun growing downward from above",
-            (false, false) => "BOTH broken: wide overrun across the field",
-        },
-        data,
-        data,
-    )
-}
-
-/// [`ProcessExt::linux`] when the downcast fails: the report, out of line.
-///
-/// Kept out of `linux()` because it is the first thing every Linux syscall
-/// asks, several times: inlined, this formatting made that function reserve
-/// a 700-byte frame and save every callee-saved register on each call, for a
-/// path that never runs. `#[cold]` keeps the fast path a downcast and a
-/// compare; what this prints and when is unchanged.
-#[cold]
-#[inline(never)]
-fn linux_downcast_failed(this: &Process) -> &LinuxProcess {
-    // Enumeration says this is UNREACHABLE by construction in a
-    // `linux` build: process.rs:109 (create_with_fixed_id_ext) and
-    // :212 (create_with_ext, the fork path) are the only creators
-    // and both pass a LinuxProcess by value; `ext` is written once
-    // in the constructor, never replaced, and Process has no Drop.
-    // `Process::create` (ext = ()) is `zircon`-feature only. So a
-    // failure here is NOT "a kernel process wandered in" -- it is
-    // the ext fat pointer having been CORRUPTED. Dump both of its
-    // words: a plausible-looking vtable pointer means a structured
-    // overwrite by another allocation, zeros or garbage mean a
-    // spray. That distinction is what makes the next occurrence
-    // actionable, so print it before dying.
-    let fat: [usize; 2] = unsafe {
-        core::mem::transmute::<&dyn core::any::Any, [usize; 2]>(&**this.ext() as &dyn core::any::Any)
-    };
-    // What the field held when the process was built, snapshotted
-    // before it was published to its job. Comparing against it says
-    // which word moved -- and a match would mean the field was
-    // never a LinuxProcess, disproving corruption entirely.
-    let (born_data, born_vtable) = this.ext_born();
-    // The vtable's own header identifies the concrete type without
-    // a symbol table from a matching build: `size` and `align`
-    // belong to the type, not to the link.
-    let vt = zircon_object::task::vtable_info(fat[1]);
-    // The canonical `LinuxProcess` vtable IN THIS BUILD, built from
-    // a null thin pointer (never dereferenced -- only the vtable
-    // word is read). If this equals the observed vtable then the
-    // ext IS a LinuxProcess and the DOWNCAST is what is wrong, not
-    // the field; the two TypeIds below then say why.
-    let want_vtable: usize = {
-        let p: *const LinuxProcess = core::ptr::null();
-        let d: *const dyn core::any::Any = p;
-        unsafe { core::mem::transmute::<*const dyn core::any::Any, [usize; 2]>(d)[1] }
-    };
-    let want_id = core::any::TypeId::of::<LinuxProcess>();
-    let got_id = core::any::Any::type_id(&**this.ext());
-    // Ask again. `ext` is immutable, so a downcast that fails once
-    // and succeeds now would mean the first read was torn -- i.e.
-    // the object is being written concurrently, which is a
-    // different bug from a wrong type.
-    let retry = this.ext().downcast_ref::<LinuxProcess>();
-    let retry_ok = retry.is_some();
-    if let Some(lp) = retry {
-        // The field is written once at construction and never
-        // again, so a downcast that fails and then immediately
-        // succeeds did not see a different TYPE -- it saw an
-        // inconsistent READ of a 16-byte field. Killing the kernel
-        // over a transient read of a value we can now see is
-        // correct is strictly worse than continuing with it. Log
-        // loudly: this is a mitigation, and every line it prints is
-        // still the bug.
-        error!(
-            "[ext-glitch] Process::linux(): pid={} name={:?} downcast failed then \
-                         SUCCEEDED on retry -- ext read inconsistently, not a wrong type. \
-                         fat data={:#x} vtable={:#x}, at birth data={:#x} vtable={:#x}, \
-                         canaries lo={:#x} hi={:#x}",
-            this.id(),
-            // try_name: this diagnostic can be reached from inside
-            // the object layer's own signal callback (file teardown
-            // re-enters process accessors), where `name()` would
-            // wait on the lock that callback holds -- a deadlock
-            // that prints nothing, which is strictly worse than a
-            // corruption report missing one name.
-            trace_name(this),
-            fat[0],
-            fat[1],
-            born_data,
-            born_vtable,
-            this.ext_canary_values().0,
-            this.ext_canary_values().1,
-        );
-        return lp;
-    }
-    panic!(
-        "Process::linux(): pid={} name={:?} status={:?} has no LinuxProcess ext \
-                     (ext fat pointer: data={:#x} vtable={:#x} -> {:x?} (drop, size, align), \
-                     LinuxProcess would be size={} align={} vtable={:#x} -> {}; \
-                     TypeId want={:?} got={:?} -> {}; downcast retry={}; actual type: {}; \
-                     canaries lo={:#x} hi={:#x} -> {}; \
-                     at birth: data={:#x} vtable={:#x} -> {}) -- \
-                     ext is immutable and always installed for Linux processes, so \
-                     this means the ext was CORRUPTED, not that a kernel-internal \
-                     process leaked in",
-        this.id(),
-        trace_name(this),
-        this.status(),
-        fat[0],
-        fat[1],
-        vt,
-        core::mem::size_of::<LinuxProcess>(),
-        core::mem::align_of::<LinuxProcess>(),
-        want_vtable,
-        if want_vtable == fat[1] {
-            "SAME vtable: the ext IS a LinuxProcess and the downcast is what fails"
-        } else {
-            "DIFFERENT vtable: the ext really is another type"
-        },
-        want_id,
-        got_id,
-        if want_id == got_id {
-            "EQUAL: downcast_ref should have succeeded"
-        } else {
-            "DIFFERENT: two type identities for one type"
-        },
-        retry_ok,
-        // Name the type that is actually there. Across boots the
-        // vtable word has been CONSTANT (0xffffff0000a655e8) while
-        // `data` varied and stayed page-aligned -- so this is one
-        // specific type being written over the field, not a spray.
-        // A `Mutex<LinuxThread>` here would mean a Thread's ext
-        // landed on a Process's, i.e. the two objects overlap.
-        if this
-            .ext()
-            .downcast_ref::<Mutex<crate::thread::LinuxThread>>()
-            .is_some()
-        {
-            "Mutex<LinuxThread> -- a THREAD's ext on a PROCESS"
-        } else if this.ext().downcast_ref::<()>().is_some() {
-            "() -- a zircon-created process"
-        } else {
-            "unrecognised"
-        },
-        this.ext_canary_values().0,
-        this.ext_canary_values().1,
-        // Intact guards => the writer hit `ext` EXACTLY, so hunt
-        // something computing that field's address. Broken guards
-        // => a wider overrun, and the side names its direction.
-        match this.ext_canaries() {
-            (true, true) => "both INTACT: a precise write to ext alone",
-            (false, true) => "LOW broken: overrun growing upward from below",
-            (true, false) => "HIGH broken: overrun growing downward from above",
-            (false, false) => "BOTH broken: wide overrun across the field",
-        },
-        born_data,
-        born_vtable,
-        match (born_data == fat[0], born_vtable == fat[1]) {
-            (true, true) =>
-                "UNCHANGED: the ext was never a LinuxProcess -- not corruption, \
-                             a construction path installs the wrong type",
-            (true, false) => "VTABLE ONLY: one 8-byte store over the vtable word, data untouched",
-            (false, true) => "DATA ONLY: one 8-byte store over the data word, vtable untouched",
-            (false, false) => "BOTH words replaced: a whole fat pointer was assigned over ext",
-        },
-    )
-}
+/// What a corrupted `ext` is reported as.
+mod ext_corruption;
+use ext_corruption::{ext_data_word_overwritten, linux_downcast_failed};
 
 impl ProcessExt for Process {
     fn create_linux(
@@ -728,7 +513,7 @@ impl NewChild for Process {
         // there is provably nobody to race (see there): every other thread of
         // the parent that wants it waits for the whole copy.
         let mut aspace = Some(linux_parent.aspace_lock().lock());
-        let linux_parent_inner = linux_parent.inner.lock();
+        let linux_parent_inner = linux_parent.lock_creds();
         // Child joins the parent's process group: copy the parent's *effective*
         // pgid so the inherited value is concrete even if the parent never
         // called setpgid (raw 0 → own pid). This is what makes a Ctrl-C reach a
@@ -760,6 +545,7 @@ impl NewChild for Process {
             exit_path: ExitPathSummary::default(),
             exit_stage: Default::default(),
             exited_leader: Default::default(),
+            aio: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: abi::AbiCell::new(linux_parent.abi()),
             _slot: reserved
@@ -1194,6 +980,15 @@ pub async fn wait_child_reporting(
         park.prepare();
         check_signals()?;
         let seen = child_events_seen(proc);
+        match ptrace::wait_for_pid(proc, pid, reap) {
+            ptrace::PidWait::Report(status) => return Ok((status, ChildCpu::default(), 0)),
+            ptrace::PidWait::Hold if nonblock => return Err(LxError::EAGAIN),
+            ptrace::PidWait::Hold => {
+                park.sleep(proc, seen).await;
+                continue;
+            }
+            ptrace::PidWait::Go => {}
+        }
         // One hold of the lock for both looks: a death recorded between them
         // moves the child from `children` to `reaped_children`, and two
         // holds saw it in neither and answered ECHILD for a child that was
@@ -1281,8 +1076,20 @@ pub async fn wait_child_any_reporting(
         park.prepare();
         check_signals()?;
         let seen = child_events_seen(proc);
+        if pgid.is_none() {
+            if let Some((tid, status)) = ptrace::take_report(proc.id(), None, reap) {
+                return Ok((tid, status, ChildCpu::default(), 0));
+            }
+        }
         if let Some(result) = scan_waitable_children(proc, reap, interest, pgid) {
             return result;
+        }
+        if pgid.is_none() && ptrace::has_tracee(proc.id(), None) {
+            if nonblock {
+                return Err(LxError::EAGAIN);
+            }
+            park.sleep(proc, seen).await;
+            continue;
         }
         {
             let inner = proc.linux().inner.lock();
@@ -1326,9 +1133,10 @@ fn scan_waitable_children(
         let found = inner
             .reaped_children
             .iter()
-            .find(|(_, entry)| {
+            .find(|(&p, entry)| {
                 pgid.map(|want| entry.pgid == want).unwrap_or(true)
                     && interest.children.admits_clone_child(entry.clone_child)
+                    && !ptrace::death_held_from(p, proc.id())
             })
             .map(|(&p, entry)| (p, entry.code, entry.cpu, entry.ruid));
         if let Some((pid, code, cpu, ruid)) = found {
@@ -1351,7 +1159,7 @@ fn scan_waitable_children(
     drop(inner);
 
     for (pid, child) in kids {
-        if interest.exited {
+        if interest.exited && !ptrace::death_held_from(pid, proc.id()) {
             if let Some(code) = exit_handover::waitable_exit_code(&child) {
                 let cpu = child_cpu(&child);
                 if !reap || claim_exited_child(proc, pid, cpu) {
@@ -1466,6 +1274,8 @@ pub struct LinuxProcess {
     exit_stage: exit_handover::ExitStage,
     /// A leader that has exited before its group: see [`exited_leader`].
     exited_leader: exited_leader::ExitedLeader,
+    /// Its native AIO contexts ([`crate::aio`]).
+    aio: crate::aio::AioContexts,
     /// Per-process syscall accounting (surfaced at `/proc/<pid>/perf`).
     perf: crate::perf::ProcPerf,
     /// System-call personality, out of `inner`: see [`abi::AbiCell`]. Set by
@@ -1741,6 +1551,9 @@ struct LinuxProcessInner {
     /// asked for. ntpd, chrony and dumpcap (and libcap's `cap_setuid`) ask
     /// for it before they drop to their user.
     keep_caps: bool,
+    /// The other securebits (`PR_SET_SECUREBITS`), `SECBIT_KEEP_CAPS` being
+    /// `keep_caps`. Part of the thread's credentials (`thread_creds`).
+    securebits: u32,
     /// The `membarrier(MEMBARRIER_CMD_REGISTER_*)` commands this process
     /// has registered, as `GET_REGISTRATIONS` answers them: kept by `fork`
     /// (the mm is copied) and dropped by `execve` (`membarrier_exec_mmap`).
@@ -1776,6 +1589,8 @@ struct LinuxProcessInner {
     credentials: Credentials,
     /// What a path walk asks each directory, made for these credentials.
     searches: crate::fs::Searches,
+    /// The threads whose credentials moved on their own: see `thread_creds`.
+    thread_creds: thread_creds::ThreadCreds,
 }
 
 #[derive(Clone)]
@@ -2144,6 +1959,7 @@ impl LinuxProcess {
             exit_path: ExitPathSummary::default(),
             exit_stage: Default::default(),
             exited_leader: Default::default(),
+            aio: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: Default::default(),
             _slot: crate::thread::ProcSlot::take(),
@@ -2344,12 +2160,12 @@ impl LinuxProcess {
 
     /// `no_new_privs` flag (see Documentation/userspace-api/no_new_privs.rst).
     pub fn no_new_privs(&self) -> bool {
-        self.inner.lock().no_new_privs
+        self.lock_creds().no_new_privs
     }
 
     /// Set `no_new_privs`. One-way: the kernel never clears it once set.
     pub fn set_no_new_privs(&self) {
-        self.inner.lock().no_new_privs = true;
+        self.lock_creds_mut().no_new_privs = true;
     }
 
     /// Dumpable attribute (`prctl(PR_GET_DUMPABLE)`); defaults to
@@ -2386,12 +2202,12 @@ impl LinuxProcess {
 
     /// `prctl(PR_GET_KEEPCAPS)`.
     pub fn keep_caps(&self) -> bool {
-        self.inner.lock().keep_caps
+        self.lock_creds().keep_caps
     }
 
     /// Record `PR_SET_KEEPCAPS`.
     pub fn set_keep_caps(&self, on: bool) {
-        self.inner.lock().keep_caps = on;
+        self.lock_creds_mut().keep_caps = on;
     }
 
     /// Record `REGISTER_*` command bits for `membarrier`, and answer every
@@ -3282,19 +3098,19 @@ impl LinuxProcess {
 
     /// Get a snapshot of current credentials.
     pub fn credentials(&self) -> Credentials {
-        self.inner.lock().credentials.clone()
+        self.lock_creds().credentials.clone()
     }
 
     /// What a walk by this process asks each directory on its way, by its
     /// effective or its real ids: [`crate::fs::Searches::ask_as`].
     pub(crate) fn search_as(&self, use_effective: bool) -> Option<rcore_fs::vfs::Search> {
-        let inner = &mut *self.inner.lock();
+        let inner = &mut *self.lock_creds();
         inner.searches.ask_as(&inner.credentials, use_effective)
     }
 
     /// Get real uid.
     pub fn uid(&self) -> u32 {
-        self.inner.lock().credentials.ruid
+        self.lock_creds().credentials.ruid
     }
 
     /// This process's tasks in its real user's count ([`user_tasks`]).
@@ -3304,42 +3120,42 @@ impl LinuxProcess {
 
     /// Get effective uid.
     pub fn euid(&self) -> u32 {
-        self.inner.lock().credentials.euid
+        self.lock_creds().credentials.euid
     }
 
     /// Get saved uid.
     pub fn suid(&self) -> u32 {
-        self.inner.lock().credentials.suid
+        self.lock_creds().credentials.suid
     }
 
     /// Get real gid.
     pub fn gid(&self) -> u32 {
-        self.inner.lock().credentials.rgid
+        self.lock_creds().credentials.rgid
     }
 
     /// Get effective gid.
     pub fn egid(&self) -> u32 {
-        self.inner.lock().credentials.egid
+        self.lock_creds().credentials.egid
     }
 
     /// Get saved gid.
     pub fn sgid(&self) -> u32 {
-        self.inner.lock().credentials.sgid
+        self.lock_creds().credentials.sgid
     }
 
     /// Get the filesystem uid, the id every file access is checked against.
     pub fn fsuid(&self) -> u32 {
-        self.inner.lock().credentials.fsuid
+        self.lock_creds().credentials.fsuid
     }
 
     /// Get the filesystem gid.
     pub fn fsgid(&self) -> u32 {
-        self.inner.lock().credentials.fsgid
+        self.lock_creds().credentials.fsgid
     }
 
     /// Get supplementary groups.
     pub fn groups(&self) -> Vec<u32> {
-        self.inner.lock().credentials.groups.clone()
+        self.lock_creds().credentials.groups.clone()
     }
 
     /// Get umask.
@@ -3352,6 +3168,10 @@ impl LinuxProcess {
         let mut inner = self.inner.lock();
         let old = inner.credentials.umask;
         inner.credentials.umask = mask & 0o777;
+        // The `fs_struct`'s, shared by every thread (see `thread_creds`).
+        for c in inner.thread_creds.values_mut() {
+            c.credentials.umask = mask & 0o777;
+        }
         old
     }
 
@@ -3370,12 +3190,12 @@ impl LinuxProcess {
     /// `ping` it has no capabilities and rebooting for it anyway. So both
     /// read the one set the credentials keep.
     pub fn capable(&self, cap: u32) -> bool {
-        self.inner.lock().credentials.capable(cap)
+        self.lock_creds().credentials.capable(cap)
     }
 
     /// The capability sets, as `capget(2)` and `/proc/<pid>/status` show them.
     pub fn capabilities(&self) -> Capabilities {
-        self.inner.lock().credentials.caps
+        self.lock_creds().credentials.caps
     }
 
     /// Run `change` on the capability sets under the process lock, keeping
@@ -3385,7 +3205,7 @@ impl LinuxProcess {
         &self,
         change: impl FnOnce(&mut Capabilities) -> LxResult,
     ) -> LxResult {
-        capabilities::change(&mut self.inner.lock().credentials.caps, change)
+        capabilities::change(&mut self.lock_creds_mut().credentials.caps, change)
     }
 
     /// Apply umask to file creation mode.
@@ -3535,6 +3355,18 @@ impl LinuxProcess {
         if Self::check_requested_access(granted, requested) {
             return Ok(());
         }
+        Self::dac_override(creds, mode, is_dir, requested, use_effective)
+    }
+
+    /// The two capabilities past the bits (the second half of
+    /// `generic_permission`), once the bits or the ACL said no.
+    fn dac_override(
+        creds: &Credentials,
+        mode: u16,
+        is_dir: bool,
+        requested: u16,
+        use_effective: bool,
+    ) -> LxResult {
         let caps = creds.dac_caps(use_effective);
         let read_search = caps.has(CAP_DAC_READ_SEARCH);
         let overridden = if is_dir {
@@ -3558,8 +3390,12 @@ impl LinuxProcess {
         requested: u16,
         use_effective: bool,
     ) -> LxResult {
+        let creds = self.credentials();
+        if let Some(acl) = crate::fs::acl::access_acl(metadata.dev, metadata.inode) {
+            return Self::acl_verdict(&creds, &acl, metadata, requested, use_effective);
+        }
         Self::access_verdict(
-            &self.credentials(),
+            &creds,
             metadata.uid as u32,
             metadata.gid as u32,
             metadata.mode,
@@ -3909,8 +3745,22 @@ impl LinuxProcess {
                 final_mode |= MODE_SET_GID;
             }
         }
+        // `posix_acl_create()`: under a directory with a default ACL the new
+        // file's mode is the one it asked for (the caller skipped the umask,
+        // [`Self::create_mode`]) masked by that ACL, and the ACL is its own
+        // (a directory's default too).
+        let inherited = parent_metadata
+            .and_then(|p| crate::fs::acl::default_acl(p.dev, p.inode))
+            .filter(|_| inode.xattr(rcore_fs::vfs::XattrCall::List).is_some());
+        if let Some(def) = &inherited {
+            let perm = def.create_mode(final_mode & 0o777);
+            final_mode = (final_mode & !0o777) | perm;
+        }
         metadata.mode = (metadata.mode & !MODE_PERM_MASK | final_mode) as _;
         inode.set_metadata(&metadata)?;
+        if let Some(def) = inherited {
+            crate::fs::acl::inherit(inode, &metadata, &def, is_dir)?;
+        }
         Ok(())
     }
 
@@ -3923,7 +3773,7 @@ impl LinuxProcess {
     /// mount that was mounted `nosuid`, which is the whole of what that option
     /// buys and the reason `/tmp` and `/dev/shm` are mounted with it.
     pub fn apply_exec_metadata(&self, metadata: &Metadata, may_suid: bool) -> bool {
-        self.inner.lock().apply_exec_ids(
+        self.lock_creds_mut().apply_exec_ids(
             metadata.mode,
             metadata.uid as u32,
             metadata.gid as u32,
@@ -3947,7 +3797,7 @@ impl LinuxProcess {
     /// which of the three user ids `AT_UID` means (the real one -- `AT_EUID`
     /// is the effective one) or that the block has to agree with itself.
     pub fn aux_identity(&self, privileged: bool) -> AuxIdentity {
-        self.inner.lock().aux_identity(privileged)
+        self.lock_creds().aux_identity(privileged)
     }
 
     /// What `execve` must make the PROCESS forget, once the old address space
@@ -3958,15 +3808,17 @@ impl LinuxProcess {
     /// [`Self::reset_signal_actions_for_exec`] and, per thread,
     /// [`LinuxThread::reset_for_exec`](crate::thread::LinuxThread::reset_for_exec).
     pub fn reset_for_exec(&self, privileged: bool) {
+        // `exec_mmap` -> `exit_aio`: the old image's AIO contexts go with it.
+        self.aio.clear();
         // The old attachments come out under the lock and are dropped after
         // it: dropping them locks each segment (see `ShmProc`).
-        let old_attachments = self.inner.lock().reset_for_exec(privileged);
+        let old_attachments = self.lock_creds_mut().reset_for_exec(privileged);
         drop(old_attachments);
     }
 
     /// Set supplementary groups.
     pub fn set_groups(&self, groups: Vec<u32>) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         inner.credentials.groups = groups;
         // `kern_setgroups()` calls `setsugid(p)` unconditionally -- it does
         // not compare the lists first, and neither does this.
@@ -3975,7 +3827,7 @@ impl LinuxProcess {
 
     /// Set uid according to current privileges.
     pub fn set_uid(&self, uid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETUID);
         if privileged {
@@ -3997,7 +3849,7 @@ impl LinuxProcess {
 
     /// Set gid according to current privileges.
     pub fn set_gid(&self, gid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETGID);
         if privileged {
@@ -4018,7 +3870,7 @@ impl LinuxProcess {
 
     /// Set real/effective uid.
     pub fn set_reuid(&self, ruid: u32, euid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETUID);
         if !privileged {
@@ -4048,7 +3900,7 @@ impl LinuxProcess {
 
     /// Set real/effective gid.
     pub fn set_regid(&self, rgid: u32, egid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETGID);
         if !privileged {
@@ -4077,7 +3929,7 @@ impl LinuxProcess {
 
     /// Set real/effective/saved uid.
     pub fn set_resuid(&self, ruid: u32, euid: u32, suid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETUID);
         if !privileged {
@@ -4103,7 +3955,7 @@ impl LinuxProcess {
 
     /// Set real/effective/saved gid.
     pub fn set_resgid(&self, rgid: u32, egid: u32, sgid: u32) -> LxResult {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let before = inner.ids();
         let privileged = inner.credentials.own_capable(CAP_SETGID);
         if !privileged {
@@ -4139,7 +3991,7 @@ impl LinuxProcess {
     /// with the privilege it believes it just put down. That is what this
     /// used to do.
     pub fn set_fsuid(&self, uid: u32) -> u32 {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let c = inner.credentials.clone();
         // `if (!uid_valid(kuid)) return old_fsuid;` -- `(uid_t)-1` is not a
         // user id, so `setfsuid(-1)` is the pure query, and an id that is
@@ -4151,10 +4003,12 @@ impl LinuxProcess {
         if Self::setfsid_allowed(c.ruid, c.euid, c.suid, c.fsuid, uid) || c.own_capable(CAP_SETUID)
         {
             inner.credentials.fsuid = uid;
-            inner
-                .credentials
-                .caps
-                .follow_setfsuid(c.view_uid(c.fsuid), c.view_uid(uid));
+            if inner.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
+                inner
+                    .credentials
+                    .caps
+                    .follow_setfsuid(c.view_uid(c.fsuid), c.view_uid(uid));
+            }
             // `commit_creds()` treats a move of `fsuid` alone exactly like a
             // `set*id`: `if (!uid_eq(new->fsuid, old->fsuid) || ...)
             // set_dumpable(task->mm, suid_dumpable); task->pdeath_signal =
@@ -4170,7 +4024,7 @@ impl LinuxProcess {
     /// `setfsgid(2)`: the group half of [`Self::set_fsuid`], with
     /// `CAP_SETGID` in place of `CAP_SETUID`.
     pub fn set_fsgid(&self, gid: u32) -> u32 {
-        let mut inner = self.inner.lock();
+        let mut inner = self.lock_creds_mut();
         let c = inner.credentials.clone();
         if gid == NO_ID || gid == c.fsgid {
             return c.fsgid;
@@ -4736,9 +4590,11 @@ impl LinuxProcessInner {
         // Root is uid 0 of the image's own user namespace.
         let c = &self.credentials;
         let (ruid, euid) = (c.view_uid(c.ruid), c.view_uid(c.euid));
+        let setid = c.euid != c.ruid || c.egid != c.rgid;
+        let noroot = self.securebits & SECBIT_NOROOT != 0;
         self.credentials
             .caps
-            .follow_exec(ruid, euid, self.no_new_privs);
+            .follow_exec_with(ruid, euid, self.no_new_privs, noroot, setid);
 
         // `do_execve()` asks the same three questions to decide FreeBSD's
         // `P_SUGID`: `setsugid(p)` when the image granted an id, and
@@ -4782,7 +4638,9 @@ impl LinuxProcessInner {
             view([before[0], before[1], before[2]]),
             view([c.ruid, c.euid, c.suid]),
         );
-        c.caps.follow_setuid(old, new, self.keep_caps);
+        if self.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
+            c.caps.follow_setuid(old, new, self.keep_caps);
+        }
 
         // `commit_creds()`:
         //
@@ -5001,6 +4859,9 @@ impl LinuxProcessInner {
             signal_actions: self.signal_actions.clone(),
             credentials: self.credentials.clone(),
             searches: Default::default(),
+            // The child has one thread, with the forking thread's set, which
+            // the parent's lock put in `credentials` (`lock_creds`).
+            thread_creds: Default::default(),
             pgid,
             sid,
             ctty: self.ctty.forked(),
@@ -5015,6 +4876,7 @@ impl LinuxProcessInner {
             personality: self.personality,
             thp_disable: self.thp_disable,
             keep_caps: self.keep_caps,
+            securebits: self.securebits,
             membarrier: self.membarrier,
             // The heap. `fork` copies the address space, so the heap is there
             // in the child -- but the bookkeeping that says where it ends was
@@ -5586,6 +5448,10 @@ fn is_proc_exe_magic(path: &str) -> bool {
 /// parent dies. No-op when the dying process is INIT itself or nobody can
 /// adopt (the orphans' exits then auto-reap via [`reaper_for`]).
 fn reparent_live_children_to_init(dying: &Arc<Process>) {
+    // Its tracees go on untraced (`exit_ptrace`), whoever adopts its
+    // children.
+    ptrace::tracer_exited(dying.id());
+    ptrace::yama::process_gone(dying.id());
     if dying.id() == INIT_PID {
         return;
     }
@@ -5910,6 +5776,11 @@ pub fn check_signals_of(thread: &Arc<Thread>) -> LxResult<()> {
             if matches!(thread.proc().status(), Status::Exited(_)) {
                 return Err(LxError::EINTR);
             }
+            // A stop its tracer asked for (`PTRACE_INTERRUPT`) cuts a wait
+            // short as a signal does; the call is made again after it.
+            if ptrace::interrupt_owed(thread) {
+                return Err(LxError::EINTR);
+            }
             // Pull process-shared pending bits this thread can now take
             // (unblocked / sigwait) before scanning the per-thread set.
             if let Some(lp) = thread.proc().try_linux() {
@@ -5947,6 +5818,12 @@ pub fn check_signals_of(thread: &Arc<Thread>) -> LxResult<()> {
                     Some(lp) => lp,
                     None => return Ok(()),
                 };
+                // A traced thread is stopped for every signal, ignored or
+                // not, and its tracer decides (`sig_ignored` is false under
+                // ptrace): the wait gives way to any of them.
+                if ptrace::tracee_of(thread).is_some() {
+                    return Err(LxError::EINTR);
+                }
                 let init = proc.id() == INIT_PID;
                 let mut rest = pending;
                 let mut discard = Sigset::empty();
@@ -6526,7 +6403,7 @@ pub use hung_kill::{hung_text, kill_hung};
 mod job_stop;
 use job_stop::wake_for_job_control;
 mod pending_timer;
-pub use job_stop::{complete_signal_for_job_control, wait_while_job_stopped};
+pub use job_stop::{complete_signal_for_job_control, wait_while_job_stopped, wait_while_job_stopped_as};
 mod clone_parent;
 pub use clone_parent::give_to_callers_parent;
 pub use pending_timer::{drop_pending_timer_signal, with_pending_timer_signal};

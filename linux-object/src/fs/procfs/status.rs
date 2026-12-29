@@ -266,13 +266,12 @@ fn signal_lines(out: &mut String, lp: &LinuxProcess, task: Option<&Arc<Thread>>,
 }
 
 /// `CapInh:` to `CapAmb:`: the sets the process keeps, the ones `capget(2)`
-/// publishes and `prctl(PR_CAPBSET_READ)` reads. The ambient set is always
-/// empty (there is no `PR_CAP_AMBIENT`).
+/// publishes, `prctl(PR_CAPBSET_READ)` and `PR_CAP_AMBIENT_IS_SET` read.
 fn capability_lines(out: &mut String, caps: &crate::process::Capabilities) {
     let _ = write!(
         out,
         "CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\n",
-        caps.inheritable, caps.permitted, caps.effective, caps.bounding, 0
+        caps.inheritable, caps.permitted, caps.effective, caps.bounding, caps.ambient
     );
 }
 

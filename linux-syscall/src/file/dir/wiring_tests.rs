@@ -416,10 +416,9 @@ fn renameat2_closes_the_directory_trap_before_it_asks_anything() {
             let file = c("/x/file");
             let other = c("/x/other");
             for flags in [
-                RENAME_EXCHANGE,
-                RENAME_WHITEOUT,
                 A_RENAME_FLAG_OF_NOBODY,
                 RENAME_NOREPLACE | RENAME_EXCHANGE,
+                RENAME_WHITEOUT | RENAME_EXCHANGE,
             ] {
                 assert_eq!(
                     sys.sys_renameat2(
