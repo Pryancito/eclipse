@@ -27,6 +27,18 @@ en      = Processes and services
 ayuda   = Monitor del sistema (Ctrl+Mayús+Esc)
 ayuda.en = System monitor (Ctrl+Shift+Esc)
 
+# La misma página de dispositivos, escrita como fichero (XAML de LunUI) y
+# abierta en su ventana: /usr/share/eclipse/paginas/dispositivos.xaml, o una
+# copia en /etc/eclipse/paginas que la tape. Se rehace al guardar.
+[pagina-dispositivos]
+grupo   = sistema
+tipo    = abrir
+orden   = /usr/local/bin/eclipse-pagina dispositivos
+es      = Dispositivos y drivers (página LunUI)
+en      = Devices and drivers (LunUI page)
+ayuda   = La página escrita como fichero, en su ventana; se rehace al guardarlo
+ayuda.en = The page written as a file, in its own window; it rebuilds on save
+
 [seguridad]
 grupo   = sistema
 tipo    = abrir

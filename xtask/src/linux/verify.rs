@@ -1175,7 +1175,7 @@ mod cableado_tests {
     #[test]
     fn toda_cache_de_artefacto_pasa_por_la_puerta_del_arco() {
         let linux = crate::PROJECT_DIR.join("xtask").join("src").join("linux");
-        let src: String = ["mod.rs", "portal.rs", "i386.rs"]
+        let src: String = ["mod.rs", "portal.rs", "i386.rs", "panel/lunarpagina.rs"]
             .iter()
             .map(|f| std::fs::read_to_string(linux.join(f)).unwrap())
             .collect::<Vec<_>>()
@@ -1216,11 +1216,13 @@ mod cableado_tests {
         // cambie de forma. Si añades una cache nueva --con su puerta-- sube
         // este numero. (Eran 27; las cuatro de SilverSurfer se fueron con
         // el navegador el 26-nov-2026. La 24 es `eclipse-logind`, el cuarto
-        // binario del paquete del bus, el 21-dic-2026.)
+        // binario del paquete del bus, el 21-dic-2026. La 25 es
+        // `lunarpagina`, el primer programa de LunUI en la imagen, el
+        // 29-dic-2026; vive en panel/lunarpagina.rs y se cuenta aqui.)
         let puertas = src.matches("self.cached_for_target(").count();
         assert_eq!(
-            puertas, 24,
-            "las puertas del arco eran 24 y ahora son {puertas}: si has añadido \
+            puertas, 25,
+            "las puertas del arco eran 25 y ahora son {puertas}: si has añadido \
              una cache con la suya, sube el numero; si has quitado una puerta, no"
         );
 

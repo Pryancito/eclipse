@@ -547,6 +547,14 @@ jobs:
             -- --test-threads=1
           cargo build --manifest-path tools/lunarterm/Cargo.toml \
             --target x86_64-unknown-linux-musl
+          # lunarpagina (29-dic): a page written as a XAML file, in its own
+          # window, with the system's data; the panel opens the devices page
+          # with it. The page itself is tested in lunui (pagina_en_sway, with
+          # a real mouse); here, that the program builds, also for musl,
+          # because it is the first LunUI program the image ships.
+          cargo test --manifest-path tools/lunarpagina/Cargo.toml
+          cargo build --manifest-path tools/lunarpagina/Cargo.toml \
+            --target x86_64-unknown-linux-musl
           # eclipse-dbusd, the session message bus: another standalone package
           # in `tools/` that no cargo line named, and the one where it cost the
           # most -- it already had 34 tests and not one of them had ever run in

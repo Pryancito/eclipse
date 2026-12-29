@@ -147,6 +147,50 @@ impl Sway {
         std::env::set_var("WAYLAND_DISPLAY", &self.pantalla);
     }
 
+    /// Donde empieza en la pantalla el contenido de la ventana de `app_id`:
+    /// el `rect` de su nodo mas el `window_rect` de dentro, leidos del arbol
+    /// que da `swaymsg -t get_tree`. Para apuntar el raton a un control de una
+    /// ventana, que no tiene por que estar en el origen.
+    pub fn origen_de(&self, app_id: &str) -> Option<(i32, i32)> {
+        let socket = std::fs::read_dir(&self.directorio)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("sway-ipc."))
+            })?;
+        let salida = Command::new("swaymsg")
+            .arg("-s")
+            .arg(socket)
+            .args(["-t", "get_tree", "-r"])
+            .output()
+            .ok()?;
+        let arbol = String::from_utf8(salida.stdout).ok()?;
+        let fin = arbol.find(&format!("\"app_id\": \"{app_id}\""))?;
+        // El nodo de la ventana es el objeto que contiene a su `app_id`: su
+        // `rect` y su `window_rect` son los ultimos que aparecen antes.
+        let antes = &arbol[..fin];
+        let xy = |clave: &str| -> Option<(i32, i32)> {
+            let desde = antes.rfind(&format!("\"{clave}\": {{"))?;
+            let trozo = &antes[desde..];
+            let numero = |campo: &str| -> Option<i32> {
+                let i = trozo.find(&format!("\"{campo}\": "))? + campo.len() + 4;
+                trozo[i..]
+                    .split([',', '\n', '}'])
+                    .next()?
+                    .trim()
+                    .parse()
+                    .ok()
+            };
+            Some((numero("x")?, numero("y")?))
+        };
+        let (rx, ry) = xy("rect")?;
+        let (wx, wy) = xy("window_rect")?;
+        Some((rx + wx, ry + wy))
+    }
+
     /// Abre un panel contra este sway.
     pub fn panel(&self, borde: Borde, grosor: u32) -> Result<Panel, Error> {
         self.apuntar_el_entorno();

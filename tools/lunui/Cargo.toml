@@ -50,7 +50,8 @@ lunacolor = { path = "../lunacolor" }
 #     do. Our own platform goes in `src/plataforma/`, on the pure-Rust Wayland
 #     stack `lunarbar` already speaks.
 # ---------------------------------------------------------------------------
-ferroui-base = "~0.6"
+ferroui-base = { version = "~0.6", features = ["type-tables"] }
+ferroui-markup-xaml-loader = "~0.6"
 ferroui-controls = "~0.6"
 # The look Moebius chose for the controls: WinUI 3. `src/tecno.rs` repaints it
 # with Eclipse's palette instead of forking it.

@@ -11,8 +11,14 @@ use crate::PROJECT_DIR;
 use std::fs;
 use std::path::Path;
 
+mod lunarpagina;
+
 /// Where the panel looks for the shipped blocks (`claves::DIRS[0]`).
 const CLAVES_DIR: &str = "usr/share/eclipse/claves.d";
+
+/// Where `lunarpagina NOMBRE` finds the shipped pages (after
+/// `/etc/eclipse/paginas`, where a machine's own copy wins).
+const PAGINAS_DIR: &str = "usr/share/eclipse/paginas";
 
 pub(super) fn write_panel(rootfs: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -58,6 +64,11 @@ pub(super) fn write_panel(rootfs: &Path) {
         &PROJECT_DIR.join("tools/lunarbar/claves.d"),
         &rootfs.join(CLAVES_DIR),
     );
+    install_paginas(
+        &PROJECT_DIR.join("tools/lunarpagina/paginas"),
+        &rootfs.join(PAGINAS_DIR),
+    );
+    write_pagina(&localbin);
     write_entorno(&localbin);
     write_udriver(&localbin);
     write_faro(&localbin, &rootfs.join("etc/eclipse/services"));
@@ -204,6 +215,53 @@ fn write_entorno(localbin: &Path) {
 
 /// Every `*.claves` in `from` into `to`, and nothing else: a block that was
 /// removed from the tree must not linger in an image built over an old one.
+/// `eclipse-pagina NOMBRE`: a page written as a file, in its own window
+/// (`lunarpagina`, built by `LinuxRootfs::lunarpagina`). The panel's blocks
+/// open pages through it, so an image without the binary says why instead of
+/// doing nothing.
+fn write_pagina(localbin: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = localbin.join("eclipse-pagina");
+    fs::write(
+        &script,
+        b"#!/bin/sh\n\
+          # Eclipse OS: a page written as a file (LunUI XAML), in its own window.\n\
+          # Pages: /etc/eclipse/paginas, then /usr/share/eclipse/paginas.\n\
+          if command -v lunarpagina >/dev/null 2>&1; then\n\
+          \x20 exec lunarpagina \"$@\"\n\
+          fi\n\
+          echo 'eclipse-pagina: this image has no lunarpagina' >&2\n\
+          exit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Copy the pages (`tools/lunarpagina/paginas/*.xaml`) as they are: a page
+/// is data, read when it opens. Stale ones from an older image go first.
+fn install_paginas(from: &Path, to: &Path) {
+    let _ = fs::create_dir_all(to);
+    if let Ok(old) = fs::read_dir(to) {
+        for e in old.flatten() {
+            if e.path().extension().is_some_and(|x| x == "xaml") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let Ok(entries) = fs::read_dir(from) else {
+        eprintln!("warning: {} missing; lunarpagina has no pages", from.display());
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "xaml") {
+            if let Some(name) = p.file_name() {
+                fs::copy(&p, to.join(name)).unwrap();
+            }
+        }
+    }
+}
+
 fn install_claves(from: &Path, to: &Path) {
     let _ = fs::create_dir_all(to);
     if let Ok(old) = fs::read_dir(to) {
