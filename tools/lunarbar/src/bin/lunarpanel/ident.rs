@@ -619,7 +619,7 @@ fn barras(cv: &mut Canvas, h: &[u8], x: i32, y: i32, (paso, hueco): (i32, i32), 
 }
 
 fn foco(cv: &mut Canvas, r: Rect) {
-    cv.brackets(r.0 - 4, r.1 - 4, r.2 + 8, r.3 + 8, 8, 2, ink().gold);
+    forma::foco(cv, r.0, r.1, r.2, r.3, 4, 8);
 }
 
 /// `texto` without spaces, upper case, in groups of five: how a copy is
@@ -695,7 +695,9 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
             }
         }
     }
-    cv.brackets(qx - 4, qy - 4, qw + 8, qw + 8, 10, 2, ink().gold);
+    if forma::forma().corchetes {
+        cv.brackets(qx - 4, qy - 4, qw + 8, qw + 8, 10, 2, ink().gold);
+    }
     cv.text(&fit(&huella.codigo(), qw), qx, qy + qw + 12, ink().dim);
 
     // The column beside it.
@@ -729,8 +731,8 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
     let cy = r.1 + (r.3 - GLYPH_H) / 2;
     etiqueta(cv, Key::panel_id_visible, cy);
     let on = p.ident.visible;
-    let col = if on { ink().ok } else { ink().muted };
-    glass::cell(cv, r.0, r.1, r.2, r.3, ink().well, 1.0);
+    let col = if on { forma::encendido() } else { ink().muted };
+    forma::celda(cv, r.0, r.1, r.2, r.3, ink().well, 1.0);
     frame(cv, r, if on { col } else { ink().hairline });
     let kw = (r.2 - 4) / 2;
     let kx = if on { r.0 + r.2 - 2 - kw } else { r.0 + 2 };
@@ -890,8 +892,8 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel) {
             let r = celda_entra(*f, lang);
             let on = p.ident.entra(v);
             let col = if on { ink().ok } else { ink().muted };
-            glass::cell(cv, r.0, r.1, r.2, r.3, if on { col } else { ink().well }, if on { 0.14 } else { 1.0 });
-            glass::outline(cv, r.0, r.1, r.2, r.3, if on { col } else { ink().hairline });
+            forma::celda(cv, r.0, r.1, r.2, r.3, if on { col } else { ink().well }, if on { 0.14 } else { 1.0 });
+            forma::marco(cv, r.0, r.1, r.2, r.3, if on { col } else { ink().hairline });
             let t = lang.s(Key::panel_id_enter_caps);
             cv.text(t, r.0 + (r.2 - Canvas::text_width(t)) / 2, r.1 + (r.3 - GLYPH_H) / 2, col);
             r.0 - PAD

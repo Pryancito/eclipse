@@ -41,6 +41,8 @@ libc = "0.2"
 managed = { version = "0.8", default-features = false, features = ["std"] }
 # The system calls, the FIFO, the channel, and what a card's driver offers.
 udrivers = { package = "eclipse-udrivers", path = "../eclipse-udrivers" }
+# The stack's own TCP, which behaves as Linux's (`socks::own`).
+tcp = { package = "eclipse-tcp", path = "../eclipse-tcp" }
 # The kernel's own stack: the tree's copy, the same code the kernel links,
 # so that what runs here and what runs there differ in where, not in what.
 smoltcp = { path = "../../smoltcp", default-features = false, features = [

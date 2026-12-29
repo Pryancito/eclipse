@@ -29,6 +29,7 @@ pub fn kill_bits(type_: FileType, mode: u16, in_group: bool, cap_fsetid: bool) -
 
 /// Take them off `inode` (whose metadata is `meta`) for `proc`.
 pub fn remove_privs_of(proc: &LinuxProcess, inode: &Arc<dyn INode>, meta: &Metadata) -> LxResult {
+    kill_capability(inode, meta);
     if meta.mode & (S_ISUID | S_ISGID) == 0 {
         return Ok(());
     }
@@ -46,6 +47,18 @@ pub fn remove_privs_of(proc: &LinuxProcess, inode: &Arc<dyn INode>, meta: &Metad
     Ok(())
 }
 
+/// `security_inode_killpriv`: a write or a truncate of a regular file
+/// takes its file capabilities away, whoever does it and with whatever
+/// capabilities (`cap_inode_killpriv` removes the attribute outright), so
+/// a changed program never keeps the powers given to the old one
+/// (generic/093). A file without the attribute, or on a filesystem without
+/// attributes, is left as it is.
+fn kill_capability(inode: &Arc<dyn INode>, meta: &Metadata) {
+    if meta.type_ == FileType::File {
+        let _ = inode.xattr(rcore_fs::vfs::XattrCall::Remove("security.capability"));
+    }
+}
+
 /// The write path's: only for a filesystem whose metadata is kept here
 /// (a tmpfs: one that keeps its own inode flags), so that a write to a
 /// served file does not pay a round trip for it.
@@ -54,6 +67,7 @@ pub(super) fn remove_privs_on_write(inode: &Arc<dyn INode>) {
         return;
     }
     let Ok(meta) = inode.metadata() else { return };
+    kill_capability(inode, &meta);
     if meta.mode & (S_ISUID | S_ISGID) == 0 {
         return;
     }

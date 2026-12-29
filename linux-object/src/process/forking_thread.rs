@@ -36,6 +36,14 @@ pub fn forget_forking_thread(proc: &Process, tid: KoID) {
     let (Some(heir), Some(lp)) = (heir, proc.try_linux()) else {
         return;
     };
+    // A dead child of the thread becomes the heir's too, as
+    // `forget_original_parent` moves zombies with the living: a
+    // `__WNOTHREAD` wait of the heir sees it.
+    for zombie in lp.inner.lock().reaped_children.values_mut() {
+        if zombie.forker == tid {
+            zombie.forker = heir.id();
+        }
+    }
     let children: Vec<Arc<Process>> = lp
         .inner
         .lock()

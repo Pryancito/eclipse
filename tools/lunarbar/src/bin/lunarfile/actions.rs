@@ -48,6 +48,8 @@ pub enum Edit {
 pub const MENU_W: i32 = 256;
 pub const MENU_ROW_H: i32 = 28;
 pub const MENU_HEAD_H: i32 = 28;
+/// Corona's gap between groups of actions: two grid steps, the rule in the middle.
+pub const MENU_GAP: i32 = 8;
 
 /// The key that does `op` without the menu, as the keycap is printed.
 ///
@@ -273,28 +275,39 @@ impl State {
 pub fn draw_menu(cv: &mut Canvas, st: &State, lx: i32, lw: i32, y: i32, bottom: i32) -> Vec<(Rect, Op)> {
     let Some(sel) = st.menu else { return Vec::new() };
     let p = st.pal;
-    let hud = st.look == Look::Tecno;
-    let rad = |r: i32| if hud { 0 } else { r };
-    let mh = MENU_HEAD_H + OPS.len() as i32 * MENU_ROW_H + 8;
+    let hud = st.look.instrumento();
+    let tecno = st.look == Look::Tecno;
+    let corona = st.look == Look::Corona;
+    let rad = |r: i32| rad_of(st.look, r);
+    // Corona groups the actions by consequence, a gap between groups.
+    let gap = |i: usize| if corona { super::corona::SEPARA.iter().filter(|&&s| s <= i).count() as i32 * MENU_GAP } else { 0 };
+    let mh = MENU_HEAD_H + OPS.len() as i32 * MENU_ROW_H + 8 + gap(OPS.len());
     let mx = lx + (lw - MENU_W).clamp(0, 40);
     // Below the row when it fits, above it when it does not.
     let my = if y + mh <= bottom { y } else { (y - ROW_H - mh).max(0) };
-    cv.round_rect_a(mx - 1, my - 1, MENU_W + 2, mh + 2, rad(7), if hud { p.accent } else { p.border }, 0.9);
+    cv.round_rect_a(mx - 1, my - 1, MENU_W + 2, mh + 2, rad(7), if tecno { p.accent } else { p.border }, 0.9);
     cv.round_rect(mx, my, MENU_W, mh, rad(6), p.panel);
-    if hud {
+    if tecno {
         cv.brackets(mx - 1, my - 1, MENU_W + 2, mh + 2, 8, 1, GOLD);
     }
     let what = st.chosen().map(|c| c.rsplit('/').next().unwrap_or("").to_string()).unwrap_or_else(|| "..".into());
     let head = files::elide_middle(&what, ((MENU_W - 24) / GLYPH_W) as usize);
-    cv.text_bold(&head, mx + 12, my + (MENU_HEAD_H - GLYPH_H) / 2, if hud { GOLD } else { p.text });
+    cv.text_bold(&head, mx + 12, my + (MENU_HEAD_H - GLYPH_H) / 2, if tecno { GOLD } else { p.text });
     cv.hline(mx + 8, my + MENU_HEAD_H - 1, MENU_W - 16, p.border, 0.8);
     let mut hits = Vec::new();
     for (i, &op) in OPS.iter().enumerate() {
-        let ry = my + MENU_HEAD_H + 4 + i as i32 * MENU_ROW_H;
-        let c = op_colour(op, p);
+        let ry = my + MENU_HEAD_H + 4 + i as i32 * MENU_ROW_H + gap(i);
+        if corona && super::corona::SEPARA.contains(&i) {
+            cv.hline(mx + 12, ry - MENU_GAP / 2 - 1, MENU_W - 24, p.border, 1.0);
+        }
+        let c = if corona { super::corona::op_colour(op, p) } else { op_colour(op, p) };
         let ok = st.can(op);
         if i == sel {
-            cv.round_rect_a(mx + 4, ry, MENU_W - 8, MENU_ROW_H - 2, rad(5), c, 0.16);
+            if corona {
+                cv.round_rect_a(mx + 4, ry, MENU_W - 8, MENU_ROW_H - 2, rad(5), p.sel, 1.0);
+            } else {
+                cv.round_rect_a(mx + 4, ry, MENU_W - 8, MENU_ROW_H - 2, rad(5), c, 0.16);
+            }
             if hud {
                 cv.fill_rect_a(mx + 4, ry, 2, MENU_ROW_H - 2, c, 1.0);
             }
@@ -308,7 +321,10 @@ pub fn draw_menu(cv: &mut Canvas, st: &State, lx: i32, lw: i32, y: i32, bottom: 
         } else {
             op_label(op, st.lang).to_string()
         };
-        cv.text(&label, mx + 32, ty, if i == sel && ok { c } else { text });
+        // Corona: a neutral action's name stays text even when chosen; only
+        // opening (the accent) and the trash (the danger) say it in colour.
+        let lit = if corona { matches!(op, Op::Open | Op::Trash) } else { true };
+        cv.text(&label, mx + 32, ty, if i == sel && ok && lit { c } else { text });
         let k = op_key(op, st.lang);
         cv.text(k, mx + MENU_W - 12 - Canvas::text_width(k), ty, p.dim);
         hits.push(((mx + 4, ry, MENU_W - 8, MENU_ROW_H - 2), op));

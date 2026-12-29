@@ -173,6 +173,7 @@ mod registry {
             stopped: false,
             continued: false,
             children: crate::process::wait_children::WaitChildren::All,
+            thread: None,
         };
         let (status, _, _) = block_on(wait_child_reporting(
             &parent,

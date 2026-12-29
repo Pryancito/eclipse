@@ -59,6 +59,11 @@ struct Palette {
     hairline: Rgb,
     /// The tecno look's gold corner brackets; `None` elsewhere.
     gold: Option<Rgb>,
+    /// Corona's rule: the seconds gone are painted in the colour of the
+    /// machine's load (`lunacolor::color_de_carga`), with the reading beside
+    /// the session, so a locked screen still says whether the machine is
+    /// working behind it. Only this look reads `/proc/stat`.
+    carga: bool,
 }
 
 /// Mockup A: ground `#04070D`, text `#E6F1FF`, muted `#8AA4C2`, cyan
@@ -70,6 +75,7 @@ const PAL_TECNO: Palette = Palette {
     accent: (0x38, 0xe1, 0xff),
     hairline: (0x1d, 0x35, 0x50),
     gold: Some((0xf2, 0xc1, 0x4e)),
+    carga: false,
 };
 
 const PAL_ECLIPSE: Palette = Palette {
@@ -79,6 +85,7 @@ const PAL_ECLIPSE: Palette = Palette {
     accent: (0x6e, 0xa8, 0xff),
     hairline: (0x27, 0x5a, 0x9e),
     gold: None,
+    carga: false,
 };
 
 const PAL_KDE: Palette = Palette {
@@ -88,6 +95,7 @@ const PAL_KDE: Palette = Palette {
     accent: (0x3d, 0xae, 0xe9),
     hairline: (0x4d, 0x4d, 0x4d),
     gold: None,
+    carga: false,
 };
 
 const PAL_WIN11: Palette = Palette {
@@ -97,13 +105,35 @@ const PAL_WIN11: Palette = Palette {
     accent: (0x00, 0x78, 0xd4),
     hairline: (0x3d, 0x3d, 0x3d),
     gold: None,
+    carga: false,
+};
+
+/// Eclipse **Corona**: ningun color escrito aqui, todos de `lunacolor::corona`
+/// (calculados desde `corona.claves`). Sin oro: el oro no es una clave de
+/// Corona, y lo que aqui marcaba el oro (el segundo en curso) lo marca el
+/// texto, igual que en los demas aspectos.
+const PAL_CORONA: Palette = {
+    use lunacolor::corona as c;
+    Palette {
+        ground: c::FONDO.tupla(),
+        text: c::TEXTO.tupla(),
+        dim: c::TEXTO_TENUE.tupla(),
+        accent: c::ACENTO.tupla(),
+        hairline: c::BORDE.tupla(),
+        gold: None,
+        carga: true,
+    }
 };
 
 fn palette(look: Look) -> &'static Palette {
     match look {
-        Look::Tecno | Look::Corona => {
+        Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
             lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
+        }
+        Look::Corona => {
+            static C: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+            lunarbar::acento::tenida(&C, &PAL_CORONA, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
         Look::Eclipse => &PAL_ECLIPSE,
         Look::Kde => &PAL_KDE,
@@ -224,6 +254,9 @@ struct Face<'a> {
     since: Clock,
     locked_secs: i64,
     who: &'a str,
+    /// The machine's CPU load, 0..=100, when the look reads it and there have
+    /// been two samples to take a difference of. `None` paints as the accent.
+    cpu: Option<u32>,
 }
 
 /// The `[x0, x1)` of each of the 60 seconds of a meter `w` wide at `x`.
@@ -234,6 +267,15 @@ fn meter_cells(x: i32, w: i32) -> Vec<(i32, i32)> {
     let used = 60 * cell + 59 * gap;
     let x = x + (w - used) / 2;
     (0..60).map(|i| (x + i * (cell + gap), x + i * (cell + gap) + cell)).collect()
+}
+
+/// The colour of the seconds gone: the load's colour under Corona, else (or
+/// before there is a reading) the accent.
+fn lit_colour(p: &Palette, cpu: Option<u32>) -> Rgb {
+    match (p.carga, cpu) {
+        (true, Some(c)) => lunacolor::color_de_carga(f64::from(c.min(100)) / 100.0).tupla(),
+        _ => p.accent,
+    }
 }
 
 fn draw(cv: &mut Canvas, w: i32, h: i32, f: &Face) {
@@ -256,18 +298,27 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, f: &Face) {
     // accent where there is no gold), those to come a hairline.
     let my = y + ch + 16;
     let now_c = p.gold.unwrap_or(p.text);
+    let lit = lit_colour(p, f.cpu);
     for (i, (a, b)) in meter_cells(x, cw).into_iter().enumerate() {
         let sec = f.now.sec as usize;
         let (c, alpha) = match i.cmp(&sec) {
-            std::cmp::Ordering::Less => (p.accent, 1.0),
+            std::cmp::Ordering::Less => (lit, 1.0),
             std::cmp::Ordering::Equal => (now_c, 1.0),
             std::cmp::Ordering::Greater => (p.hairline, 1.0),
         };
         cv.fill_rect_a(a, my, b - a, METER_H, c, alpha);
     }
 
-    // The date, under the meter.
+    // The date, under the meter. Corona writes its labels in capitals, as the
+    // readings column of its wallpaper does.
     let dy = my + METER_H + 20;
+    let (date, date_w) = if p.carga {
+        let up = date.to_uppercase();
+        let uw = Canvas::text_width(&up);
+        (up, uw)
+    } else {
+        (date, date_w)
+    };
     cv.text(&date, (w - date_w) / 2, dy, p.dim);
 
     if let Some(gold) = p.gold {
@@ -291,9 +342,15 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, f: &Face) {
         .replacen("{}", &locked_for(f.locked_secs, f.lang), 1);
     cv.text(&since, tx + adv + 12, ty, p.dim);
 
-    // Top right: whose session this is.
+    // Top right: whose session this is, and under Corona the load the meter
+    // is painted in, as a number, so the colour has a key.
     let who_w = Canvas::text_width(f.who);
     cv.text(f.who, w - MARGIN - who_w, ty, p.dim);
+    if let (true, Some(cpu)) = (p.carga, f.cpu) {
+        let reading = format!("CPU {cpu}%");
+        let rw = Canvas::text_width(&reading);
+        cv.text(&reading, w - MARGIN - who_w - 24 - rw, ty, lit);
+    }
 
     // Bottom: how to come back, over a hairline.
     let hint = f.lang.s(Key::lock_hint);
@@ -351,6 +408,9 @@ struct State {
     mapped_at: Instant,
     /// The second last drawn, so the loop repaints once a second.
     shown: i64,
+    /// Corona's load reading, sampled once a second with the repaint.
+    cpu_meter: lunarbar::sysinfo::CpuMeter,
+    cpu: Option<u32>,
     done: bool,
 }
 
@@ -371,6 +431,8 @@ impl State {
             locked_at: now(),
             mapped_at: Instant::now(),
             shown: 0,
+            cpu_meter: Default::default(),
+            cpu: None,
             done: false,
         }
     }
@@ -383,6 +445,7 @@ impl State {
             since: local(self.locked_at),
             locked_secs: t - self.locked_at,
             who: &self.who,
+            cpu: self.cpu,
         }
     }
 
@@ -513,8 +576,20 @@ impl State {
             return;
         }
         self.shown = t;
+        self.sample_cpu();
         for i in 0..self.screens.len() {
             self.paint(i, t);
+        }
+    }
+
+    /// Take the load reading, only for a look that shows it. A sample that
+    /// fails keeps the last one rather than blanking it: one unreadable
+    /// `/proc/stat` is not the machine going idle.
+    fn sample_cpu(&mut self) {
+        if self.pal.carga {
+            if let Some(c) = self.cpu_meter.sample() {
+                self.cpu = Some(c);
+            }
         }
     }
 
@@ -683,6 +758,12 @@ fn dump(spec: &str) -> ! {
     let mut st = State::new();
     // A dump shows a screen locked a while ago, so the "since" reads.
     st.locked_at = now() - 754;
+    // And under Corona, a real load reading: two samples a moment apart.
+    st.sample_cpu();
+    if st.pal.carga {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        st.sample_cpu();
+    }
     let Some(mut cv) = Canvas::try_new(w, h) else {
         std::process::exit(1);
     };
@@ -811,7 +892,7 @@ mod tests {
 
     #[test]
     fn every_look_draws_a_whole_screen_without_leaving_it() {
-        for look in [Look::Tecno, Look::Eclipse, Look::Kde, Look::Win11] {
+        for look in [Look::Tecno, Look::Corona, Look::Eclipse, Look::Kde, Look::Win11] {
             for (w, h) in [(1920, 1080), (1280, 720), (640, 480)] {
                 let mut cv = Canvas::new(w, h);
                 let f = Face {
@@ -821,10 +902,35 @@ mod tests {
                     since: clock(23, 0, 0),
                     locked_secs: 3540,
                     who: "root@eclipse",
+                    cpu: Some(73),
                 };
                 draw(&mut cv, w as i32, h as i32, &f);
                 assert!(cv.width() as usize == w && cv.height() as usize == h);
             }
+        }
+    }
+
+    /// Corona is the theme lunacolor computes, colour for colour, and only it
+    /// paints the seconds by load. Before there is a reading the seconds are
+    /// the accent; with one, they are the load's colour on Corona's own scale,
+    /// the same the wallpaper's corona and the bar's meters use.
+    #[test]
+    fn corona_paints_the_seconds_by_the_machines_load() {
+        use lunacolor::corona as c;
+        let p = &PAL_CORONA;
+        assert_eq!(p.ground, c::FONDO.tupla());
+        assert_eq!(p.text, c::TEXTO.tupla());
+        assert_eq!(p.dim, c::TEXTO_TENUE.tupla());
+        assert_eq!(p.hairline, c::BORDE.tupla());
+        assert_eq!(p.gold, None, "gold is not one of Corona's claves");
+        assert!(p.carga);
+        assert_eq!(lit_colour(p, None), p.accent);
+        assert_eq!(lit_colour(p, Some(0)), c::ACENTO.tupla());
+        assert_eq!(lit_colour(p, Some(100)), c::PELIGRO.tupla());
+        assert_eq!(lit_colour(p, Some(250)), c::PELIGRO.tupla(), "a reading past 100 is clipped");
+        for other in [&PAL_TECNO, &PAL_ECLIPSE, &PAL_KDE, &PAL_WIN11] {
+            assert!(!other.carga);
+            assert_eq!(lit_colour(other, Some(100)), other.accent, "only Corona reads the load");
         }
     }
 }

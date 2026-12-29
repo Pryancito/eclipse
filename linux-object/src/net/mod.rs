@@ -2021,6 +2021,15 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn tcp_keepcnt(&self) -> Option<u32> {
         None
     }
+    /// `getsockopt` of an `IPPROTO_TCP` option the socket answers itself
+    /// (`TCP_INFO`, `TCP_MAXSEG`...): `None` for one it does not.
+    fn tcp_getsockopt(&self, _opt: usize) -> Option<LxResult<alloc::vec::Vec<u8>>> {
+        None
+    }
+    /// Have what [`tcp_getsockopt`](Self::tcp_getsockopt) says of the
+    /// connection be fresh: a socket whose connection is somewhere else
+    /// asks for it, and waits a little for the answer.
+    async fn tcp_refresh(&self) {}
     /// `getsockopt(IP_HDRINCL)`: whether the caller supplies the IPv4 header.
     /// Default false; raw AF_INET overrides.
     fn ip_hdrincl(&self) -> bool {

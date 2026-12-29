@@ -284,8 +284,8 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
         let focused = i == p.disp.foco;
         let (x, y, fw, fh) = *r;
         if focused {
-            glass::cell(cv, x - 6, y + 1, fw + 12, fh - 2, ink().cyan, 0.08);
-            cv.brackets(x - 8, y - 1, fw + 16, fh + 2, 8, 2, ink().gold);
+            forma::celda(cv, x - 6, y + 1, fw + 12, fh - 2, ink().cyan, 0.08);
+            forma::foco(cv, x - 6, y + 1, fw + 12, fh - 2, 2, 8);
         }
         let name_w = d.cols[1] - x - PAD;
         cv.text(
@@ -327,7 +327,7 @@ pub(super) fn draw(cv: &mut Canvas, l: &Layout, p: &Panel, ci: usize) {
 
     // The focused device, said in full.
     let dr = d.detalle;
-    glass::cell(cv, dr.0, dr.1, dr.2, dr.3, ink().well, 1.0);
+    forma::celda(cv, dr.0, dr.1, dr.2, dr.3, ink().well, 1.0);
     frame(cv, dr, ink().hairline);
     if let Some(f) = p.disp.filas.get(p.disp.foco) {
         // The whole name, which the row may have cut.
@@ -451,9 +451,12 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
     let (px, py, pw, ph) = l.panel;
     cv.fill_rect_a(px, py, pw, ph, ink().ground, 0.55);
     let (x, y, w, h) = il.caja;
-    glass::panel(cv, x, y, w, h, ink().surface);
+    forma::placa(cv, x, y, w, h, ink().surface);
     frame(cv, il.caja, ink().hairline);
-    cv.brackets(x - 3, y - 3, w + 6, h + 6, 12, 2, ink().gold);
+    // The dialog's gold brackets are tecno's; Corona's plate is its edge.
+    if forma::forma().corchetes {
+        cv.brackets(x - 3, y - 3, w + 6, h + 6, 12, 2, ink().gold);
+    }
     let lx = x + 3 * PAD / 2;
     let room = w - 3 * PAD;
     cv.text_bold(lang.s(Key::panel_inst_title), lx, y + 20, ink().gold);
@@ -469,7 +472,7 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
     let c = il.campo;
     let fty = c.1 + (INST_FIELD_H - GLYPH_H) / 2;
     cv.text(lang.s(Key::panel_inst_driver), lx, fty, ink().text);
-    glass::cell(cv, c.0, c.1, c.2, c.3, ink().well, 1.0);
+    forma::celda(cv, c.0, c.1, c.2, c.3, ink().well, 1.0);
     frame(cv, c, ink().cyan);
     let fw = c.2 - 2 * 10;
     match ins.candidatos.get(ins.elegido) {
@@ -493,7 +496,7 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
     let s = (c.0, sy, c.2, INST_FIELD_H);
     let sty = sy + (INST_FIELD_H - GLYPH_H) / 2;
     cv.text(lang.s(Key::panel_inst_service), lx, sty, ink().text);
-    glass::cell(cv, s.0, s.1, s.2, s.3, ink().well, 1.0);
+    forma::celda(cv, s.0, s.1, s.2, s.3, ink().well, 1.0);
     frame(cv, s, ink().hairline);
     cv.text(&name, s.0 + 10, sty, ink().text);
     cv.text(&fit(lang.s(Key::panel_inst_service_hint), s.2), s.0, sy + s.3 + 6, ink().dim);
@@ -533,7 +536,7 @@ fn draw_instala(cv: &mut Canvas, l: &Layout, p: &Panel) {
     // The warning.
     let ay = wy + 22 + steps.len() as i32 * 22 + 8;
     let a = (lx, ay, room, 2 * GLYPH_H + 20);
-    glass::cell(cv, a.0, a.1, a.2, a.3, ink().warn, 0.08);
+    forma::celda(cv, a.0, a.1, a.2, a.3, ink().warn, 0.08);
     frame(cv, a, ink().warn);
     cv.text(&fit(lang.s(Key::panel_inst_warn1), room - 24), lx + 12, ay + 8, ink().warn);
     cv.text(
