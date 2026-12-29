@@ -388,6 +388,9 @@ pub const OP_PING: u32 = 41;
 /// TAP interface that came up (`crate::net::tun`) -- and the stack borrows
 /// what it finds, as it did at its start.
 pub const OP_CARDS: u32 = 42;
+/// The knobs of `/proc/sys/net` that the stack's TCP reads, after one of
+/// them changed: `dir/name=value` lines.
+pub const OP_KNOBS: u32 = 43;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
@@ -1952,6 +1955,13 @@ pub fn serves() -> bool {
 
 pub fn cards_arrived() {
     let _ = machine().tell(header(OP_CARDS, 0, 0), true);
+}
+
+/// Tell the stack the knobs its TCP reads ([`OP_KNOBS`]).
+pub fn knobs(text: alloc::string::String) {
+    let mut m = header(OP_KNOBS, 0, text.len());
+    m.extend_from_slice(text.as_bytes());
+    let _ = machine().tell(m, true);
 }
 
 /// Tell the stack that serves this machine whether to say the frames its

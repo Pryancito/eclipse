@@ -32,6 +32,9 @@ pub struct RawSocket<'a> {
     ip_protocol: IpProtocol,
     rx_buffer: RawSocketBuffer<'a>,
     tx_buffer: RawSocketBuffer<'a>,
+    /// What reaches this socket is its alone: the interface does not
+    /// also handle it as its own (a TCP of the program's own, say).
+    claims: bool,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -53,11 +56,24 @@ impl<'a> RawSocket<'a> {
             ip_protocol,
             rx_buffer,
             tx_buffer,
+            claims: false,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+
+    /// Make what reaches this socket its alone, or not: a socket that
+    /// claims TCP has the interface leave every TCP segment to it, and
+    /// answer none of them itself.
+    pub fn set_claims(&mut self, claims: bool) {
+        self.claims = claims;
+    }
+
+    /// Whether what reaches this socket is its alone.
+    pub fn claims(&self) -> bool {
+        self.claims
     }
 
     /// Register a waker for receive operations.

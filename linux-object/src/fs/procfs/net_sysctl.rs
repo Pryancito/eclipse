@@ -116,6 +116,9 @@ impl INode for NetKnob {
             sysctl::Refused::NoSuch => FsError::EntryNotFound,
             sysctl::Refused::ReadOnly => FsError::NotPermitted,
         })?;
+        if sysctl::for_stack(self.0) {
+            crate::net::user_stack::knobs(sysctl::stack_text());
+        }
         Ok(buf.len())
     }
     fn resize(&self, _len: usize) -> Result<()> {

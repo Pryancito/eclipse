@@ -106,6 +106,7 @@ pub mod isn;
 pub mod lease;
 pub mod mld;
 pub mod more;
+pub mod own;
 pub mod neigh;
 pub mod raw;
 pub mod raw6;
@@ -309,6 +310,8 @@ pub struct Stack<D: for<'d> Device<'d> + crate::port::Listened> {
     /// hears, all of it goes to the kernel.
     ear: SocketHandle,
     streams: tcp::Streams,
+    /// The own TCP, when it is the one ([`own::on`]).
+    own: Option<own::Own>,
     /// When the last [`poll`](Self::poll) was.
     now: Instant,
     /// Whether [`arrived`](Self::arrived) has given the kernel bytes for a
@@ -346,6 +349,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     pub fn new(iface: Interface<'static, D>) -> Stack<D> {
         let mut set = SocketSet::new(vec![]);
         let ear = set.add(ear(iface.device().capabilities().ip_mtu()));
+        let own = own::on().then(|| own::Own::new(&mut set, iface.device().capabilities().ip_mtu()));
         Stack {
             iface,
             set,
@@ -353,6 +357,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             hearing: BTreeMap::new(),
             ear,
             streams: tcp::Streams::default(),
+            own,
             now: Instant::from_millis(0),
             brought: false,
             gateway: None,
@@ -409,6 +414,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             || self.raws.knows(sock)
             || self.raws6.knows(sock)
             || self.streams.knows(sock)
+            || self.own.as_ref().is_some_and(|own| own.knows(sock))
     }
 
     /// The longest ICMP message this stack carries: what fits one frame.
@@ -573,7 +579,12 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
 
     /// Whether `sock` is a connection or a listener here.
     pub fn has_stream(&self, sock: u64) -> bool {
-        self.streams.knows(sock)
+        self.streams.knows(sock) || self.own.as_ref().is_some_and(|own| own.knows(sock))
+    }
+
+    /// Whether no stream socket has anything here.
+    fn streams_empty(&self) -> bool {
+        self.streams.is_empty() && self.own.as_ref().is_none_or(|own| own.is_empty())
     }
 
     /// Do what a message from the kernel says. `Ok(true)` when that left
@@ -763,6 +774,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         // What poll has to say about a frame it did not understand is not
         // news.
         let _ = self.iface.poll(&mut self.set, now);
+        self.own_turn();
         self.lease_turn();
         self.six_turn();
         self.raw6_turn();
@@ -783,7 +795,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             Arrived::Nothing => match self.datagrams(m) {
                 Arrived::Nothing => self.events(m),
                 // The connections have not been asked yet.
-                Arrived::All if !self.streams.is_empty() => Arrived::More,
+                Arrived::All if !self.streams_empty() => Arrived::More,
                 arrived => arrived,
             },
         }
@@ -946,9 +958,14 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// when there is nothing of the kind.
     pub fn idle_for(&self, now: Instant) -> Option<Duration> {
         let sockets = self.iface.poll_delay(&self.set, now);
+        let own = self
+            .own
+            .as_ref()
+            .and_then(|own| own.poll_at())
+            .map(|at| if at > now { at - now } else { Duration::ZERO });
         let six = self.six_idle(now);
         let mld = self.mld_idle(now);
-        [sockets, six, mld].into_iter().flatten().min()
+        [sockets, own, six, mld].into_iter().flatten().min()
     }
 }
 
