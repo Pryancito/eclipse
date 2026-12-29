@@ -168,6 +168,14 @@ pub trait INode: Any + Sync + Send {
         None
     }
 
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE)` of `len` bytes at `offset`, for a
+    /// filesystem that can give the blocks back: the range then reads as
+    /// zeros and is a hole to `SEEK_HOLE`. `None` (the default) leaves the
+    /// caller to write zeros over it.
+    fn punch_hole(&self, _offset: usize, _len: usize) -> Option<Result<()>> {
+        None
+    }
+
     /// The device number of a node that only names a device (`mknod` on a
     /// filesystem that keeps the number and nothing else, as a tmpfs does):
     /// an open of it is an open of that device. `None` for every inode that

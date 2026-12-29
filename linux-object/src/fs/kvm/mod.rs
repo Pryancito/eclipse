@@ -1283,7 +1283,24 @@ impl VcpuFd {
                     continue;
                 }
             }
+            if split {
+                // The TPR is one register with two doors: CR8, which the
+                // guest moves without an exit, and the APIC page. The CPU
+                // gets the APIC's before an entry and the APIC the CPU's
+                // after (KVM's `sync_lapic_to_cr8` / `sync_cr8_to_lapic`):
+                // a `mov cr8` was invisible at 0xfee00080 and to the
+                // priority check (kvm-unit-tests apic_disable).
+                let tpr = self.apic.lock().read(lapic::reg::TPR, 0);
+                st.hw.set_cr8((tpr >> 4) as u64);
+            }
             let exit = st.hw.run(guest.root(), guest.tlb());
+            if split {
+                let cr8 = st.hw.cr8() as u32;
+                let mut a = self.apic.lock();
+                if a.read(lapic::reg::TPR, 0) >> 4 != cr8 {
+                    a.write(lapic::reg::TPR, cr8 << 4, now_ns());
+                }
+            }
             match self.step(st, &guest, exit)? {
                 Step::Exit => {
                     self.fill_common(st)?;
@@ -1541,6 +1558,15 @@ impl VcpuFd {
 
     fn step(&self, st: &mut VcpuState, guest: &Guest, exit: Exit) -> LxResult<Step> {
         if self.vm.lapic_in_kernel() {
+            // The guest may have moved or turned on its APIC in the trip
+            // that ended here (a `wrmsr` the vCPU handles without an exit),
+            // and the access that ended it be to the page it moved to: read
+            // the base from the vCPU now, not at the next entry. Stale, a
+            // disable / re-enable / SPIV write went to user space as an MSI
+            // write and came back as vector 0xff (kvm-unit-tests apic).
+            if let Some(b) = st.hw.get_msr(MSR_APIC_BASE) {
+                self.apic.lock().base = b;
+            }
             match exit {
                 Exit::Fault { gpa, .. } => {
                     let page = {

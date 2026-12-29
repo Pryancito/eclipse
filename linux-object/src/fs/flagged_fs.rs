@@ -165,6 +165,7 @@ impl INode for FlaggedINode {
             fn mmap(&self, area: MMapArea) -> Result<()>;
             fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>>;
             fn device_number(&self) -> Option<usize>;
+            fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>>;
         }
     }
 

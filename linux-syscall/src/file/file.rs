@@ -1275,6 +1275,15 @@ impl Syscall<'_> {
         if grows && end > meta.size {
             file.set_len(end as u64)?;
         }
+        // A punch gives the blocks back where the filesystem can (a tmpfs):
+        // zeros written over the range kept them, so it was still data to
+        // `SEEK_DATA` (xfstests generic/539).
+        if mode & FALLOC_FL_PUNCH_HOLE != 0 {
+            if let Some(res) = file.inode().punch_hole(offset, len) {
+                res?;
+                return Ok(0);
+            }
+        }
         if zeroing {
             // Where the file does not grow, only the part of the range that is
             // inside it can be made to read as zeros -- past the end it

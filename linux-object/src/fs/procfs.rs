@@ -64,6 +64,7 @@ mod ns;
 mod pid_ns_root;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
+mod locks;
 mod mqueue_sysctl;
 mod oom;
 pub(crate) mod owner;
@@ -95,7 +96,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 66] = [
+const PROC_ROOT_STATIC: [&str; 67] = [
     "net",
     "devices",
     "hung",
@@ -117,6 +118,7 @@ const PROC_ROOT_STATIC: [&str; 66] = [
     "thread-self",
     "stat",
     "loadavg",
+    "locks",
     "diskstats",
     "interrupts",
     "sys",
@@ -954,6 +956,7 @@ impl INode for ProcRootINode {
             "devices" => Ok(PROC_DEVICES.clone()),
             "stat" => Ok(PROC_STAT.clone()),
             "loadavg" => Ok(PROC_LOADAVG.clone()),
+            "locks" => Ok(Arc::new(ProcSeqINode { inode: 186, generate: locks::content })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
             "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),

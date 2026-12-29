@@ -57,6 +57,14 @@ pub const LEAF7_EDX_KEEP: u32 = bits(&[2, 3, 4, 8, 10, 11, 14, 16, 26, 27, 29, 3
 /// CPUID.7.1.EAX offered: AVX_VNNI (4), AVX512_BF16 (5).
 pub const LEAF7_1_EAX_KEEP: u32 = bits(&[4, 5]);
 
+/// CPUID.8000_0001.ECX offered (Linux's list): LAHF_LM, CMP_LEGACY,
+/// CR8_LEGACY, ABM, SSE4A, MISALIGNSSE, 3DNOWPREFETCH, OSVW, XOP, FMA4,
+/// TBM, TOPOEXT. Not SVM (2: no nested guests), IBS (10), SKINIT (12),
+/// WDT (13), LWP (15), or PERFCTR_CORE (23): with no virtual PMU its
+/// six counters (`MSR_F15H_PERF_CTL0`...) #GP, and kvm-unit-tests' own
+/// start-up wrote them in every test before running any.
+pub const LEAF8000_0001_ECX_KEEP: u32 = bits(&[0, 1, 4, 5, 6, 7, 8, 9, 11, 16, 21, 22]);
+
 /// XSAVE components (XCR0 bits) a guest may turn on: x87, SSE, AVX, the
 /// three AVX-512 ones and PKRU. Not MPX (3, 4: its CPUID bit is not
 /// offered) or AMX (17, 18).
@@ -98,8 +106,9 @@ pub fn mask_supported(leaf: u32, sub: u32, regs: &mut [u32; 4]) -> bool {
                 return false;
             }
         }
-        // SVM.
-        (0x8000_0001, _) => regs[2] &= !(1 << 2),
+        (0x8000_0001, _) => regs[2] &= LEAF8000_0001_ECX_KEEP,
+        // AMD's PMU v2 (`PerfMonV2`): no virtual PMU either.
+        (0x8000_0022, _) => *regs = [0; 4],
         _ => {}
     }
     true
@@ -179,6 +188,14 @@ mod tests {
         assert_eq!(r[2] & 4, 0);
         let mut r = [!0; 4];
         assert!(mask_supported(0xa, 0, &mut r));
+        assert_eq!(r, [0; 4]);
+        // AMD: no PERFCTR_CORE and no PerfMonV2 either.
+        let mut r = [0, 0, !0, 0];
+        assert!(mask_supported(0x8000_0001, 0, &mut r));
+        assert_eq!(r[2] & (1 << 23), 0);
+        assert_ne!(r[2] & (1 << 0), 0, "LAHF_LM stays");
+        let mut r = [!0; 4];
+        assert!(mask_supported(0x8000_0022, 0, &mut r));
         assert_eq!(r, [0; 4]);
     }
 }

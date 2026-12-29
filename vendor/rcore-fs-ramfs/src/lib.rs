@@ -375,6 +375,39 @@ impl PagedBytes {
         }
     }
 
+    /// Make `[offset, offset + len)` read as zeros, giving back every block
+    /// wholly inside it (`shmem_fallocate` with `FALLOC_FL_PUNCH_HOLE`):
+    /// the partial blocks at either edge are zeroed where they stand. Never
+    /// past the end, and the length does not change.
+    fn punch(&mut self, offset: usize, len: usize) {
+        let end = offset.saturating_add(len).min(self.len);
+        if offset >= end {
+            return;
+        }
+        let first_full = offset.div_ceil(BLOCK);
+        let last_full = end / BLOCK; // one past
+        let mut zero = |bi: usize, from: usize, to: usize| {
+            if let Some(b) = self.blocks.get_mut(&bi) {
+                b.as_mut_slice()[from..to].fill(0);
+            }
+        };
+        if first_full > last_full {
+            // Inside one block.
+            zero(offset / BLOCK, offset % BLOCK, end - (offset / BLOCK) * BLOCK);
+            return;
+        }
+        if offset % BLOCK != 0 {
+            zero(offset / BLOCK, offset % BLOCK, BLOCK);
+        }
+        if end % BLOCK != 0 && end / BLOCK >= first_full {
+            zero(end / BLOCK, 0, end % BLOCK);
+        }
+        let gone: Vec<usize> = self.blocks.range(first_full..last_full).map(|(&k, _)| k).collect();
+        for k in gone {
+            self.blocks.remove(&k);
+        }
+    }
+
     /// An empty file charged to `limit`.
     fn limited(limit: Option<Arc<Limit>>) -> Self {
         Self {
@@ -788,6 +821,18 @@ impl INode for LockedINode {
             }
             _ => None,
         }
+    }
+
+    fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        let mut file = self.0.write();
+        if file.extra.type_ != FileType::File {
+            return None;
+        }
+        file.content.punch(offset, len);
+        let now = now();
+        file.extra.mtime = now;
+        file.extra.ctime = now;
+        Some(Ok(()))
     }
 
     fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>> {
@@ -1407,6 +1452,30 @@ mod tests {
         let (_, bm, _) = times(&b);
         assert!(later(bm, bm0));
         assert_eq!(am, bm, "one moment for both");
+    }
+
+    #[test]
+    fn a_punched_hole_gives_its_blocks_back_and_reads_as_zeros() {
+        // xfstests generic/539 (seek_sanity_test 21): three blocks of 'a',
+        // the middle one punched, is data / hole / data.
+        let fs = RamFS::new();
+        let f = file_at(&fs.root_inode(), "punched");
+        f.write_at(0, &[b'a'; 3 * BLOCK]).unwrap();
+        f.punch_hole(BLOCK, BLOCK).unwrap().unwrap();
+        assert_eq!(f.seek_data_hole(false, 0), Some(Some(BLOCK)));
+        assert_eq!(f.seek_data_hole(true, BLOCK), Some(Some(2 * BLOCK)));
+        assert_eq!(f.metadata().unwrap().size, 3 * BLOCK, "the size stays");
+        let mut buf = [1u8; BLOCK];
+        f.read_at(BLOCK, &mut buf).unwrap();
+        assert!(buf.iter().all(|&b| b == 0));
+        // An edge that does not cover a whole block is zeroed in place.
+        f.punch_hole(2 * BLOCK + 10, 5).unwrap().unwrap();
+        let mut b = [1u8; 20];
+        f.read_at(2 * BLOCK, &mut b).unwrap();
+        assert_eq!(&b[..10], &[b'a'; 10]);
+        assert_eq!(&b[10..15], &[0; 5]);
+        assert_eq!(&b[15..], &[b'a'; 5]);
+        assert_eq!(f.seek_data_hole(true, 2 * BLOCK), Some(Some(2 * BLOCK)));
     }
 
     // ---------------------------------------------------------------- helpers

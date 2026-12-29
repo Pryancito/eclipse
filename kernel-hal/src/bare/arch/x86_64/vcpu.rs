@@ -310,6 +310,7 @@ fn storable_msr(msr: u32) -> bool {
         | 0x4b56_4d00..=0x4b56_4d07 // KVM paravirtual MSRs
         | 0x179..=0x17b // MCG_CAP, MCG_STATUS, MCG_CTL
         | 0x400..=0x47f // machine-check banks
+        | 0xc001_0140 | 0xc001_0141 // AMD OSVW_ID_LENGTH, OSVW_STATUS
     )
 }
 
@@ -480,6 +481,23 @@ impl Vcpu {
         self.pending_in = None;
     }
 
+    /// The guest's CR8, its task priority as the CPU keeps it: an in-kernel
+    /// local APIC mirrors it in its TPR (KVM's `sync_cr8_to_lapic`).
+    pub fn cr8(&self) -> u64 {
+        match &self.hw {
+            Hw::Svm(s) => s.cr8(),
+            Hw::Vmx(v) => v.cr8(),
+        }
+    }
+
+    /// Set the guest's CR8 (`sync_lapic_to_cr8`, before an entry).
+    pub fn set_cr8(&mut self, v: u64) {
+        match &mut self.hw {
+            Hw::Svm(s) => s.set_cr8(v),
+            Hw::Vmx(x) => x.set_cr8(v),
+        }
+    }
+
     pub fn get_sregs(&self) -> Sregs {
         let mut s = match &self.hw {
             Hw::Svm(s) => s.get_sregs(),
@@ -519,6 +537,7 @@ impl Vcpu {
         })
         .or_else(|| match msr {
             MSR_ARCH_CAPABILITIES => Some(guest_arch_capabilities()),
+            m if crate::common::hwvirt::legacy_pmu_msr(m) => Some(0),
             _ => storable_msr(msr).then_some(0),
         })
     }
@@ -543,6 +562,7 @@ impl Vcpu {
                 self.msrs.insert(m, value);
                 true
             }
+            m if crate::common::hwvirt::legacy_pmu_msr(m) => true,
             _ => false,
         }
     }
@@ -681,7 +701,16 @@ impl Vcpu {
                 Raw::Wrmsr => {
                     let msr = self.gprs.rcx as u32;
                     let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
-                    if self.set_msr(msr, v) {
+                    let allowed = msr != MSR_APIC_BASE || {
+                        let old = self.msrs.get(&MSR_APIC_BASE).copied().unwrap_or(0);
+                        let x2apic = self.cpuid_answer(1, 0).2 & (1 << 21) != 0;
+                        let maxphy = match self.cpuid_answer(0x8000_0008, 0).0 & 0xff {
+                            0 => 36,
+                            n => n,
+                        };
+                        crate::common::hwvirt::apic_base_write_ok(old, v, x2apic, maxphy)
+                    };
+                    if allowed && self.set_msr(msr, v) {
                         self.skip(2);
                         if pv_clock_msr(msr) {
                             return Exit::ClockMsr { msr, value: v };
@@ -712,6 +741,15 @@ impl Vcpu {
                     }
                 }
                 Raw::Ud => self.inject(6, None),
+                Raw::Hypercall => {
+                    // `kvm_emulate_hypercall`: the answer in RAX, past the
+                    // three-byte instruction. It was a #UD, which a guest
+                    // probing for KVM (kvm-unit-tests' vmexit vmcall, a
+                    // Linux guest's `kvm_para_available` users) died of.
+                    let nr = self.reg(Reg::Rax);
+                    self.set_reg(Reg::Rax, crate::common::hwvirt::hypercall_answer(nr));
+                    self.skip(3);
+                }
                 Raw::Window => {
                     if self.pending_irq.is_none() && self.want_window {
                         return Exit::InterruptWindow;
@@ -1003,6 +1041,8 @@ enum Raw {
     Xsetbv,
     /// An instruction the guest may not run here (MONITOR, VMRUN...): #UD.
     Ud,
+    /// VMCALL / VMMCALL: a KVM hypercall, number in RAX.
+    Hypercall,
     /// The guest opened its interrupt window.
     Window,
     /// Nothing to do: go back in (an exception injected, an NPF retried).
@@ -1515,6 +1555,15 @@ mod svm {
             }
         }
 
+        /// The guest's CR8 (`V_TPR`).
+        pub(super) fn cr8(&self) -> u64 {
+            self.r64(V_INTR) & 0xf
+        }
+
+        pub(super) fn set_cr8(&mut self, v: u64) {
+            self.w64(V_INTR, (self.r64(V_INTR) & !0xf) | (v & 0xf));
+        }
+
         pub(super) fn get_sregs(&self) -> Sregs {
             Sregs {
                 cs: self.get_seg(CS),
@@ -1746,8 +1795,9 @@ mod svm {
                     Raw::Done(Exit::Fault { gpa: info2, access })
                 }
                 EXIT_SHUTDOWN => Raw::Done(Exit::Shutdown),
-                EXIT_VMRUN | EXIT_VMMCALL | EXIT_VMLOAD | EXIT_VMSAVE | EXIT_STGI | EXIT_CLGI
-                | EXIT_SKINIT | EXIT_MONITOR | EXIT_MWAIT => Raw::Ud,
+                EXIT_VMMCALL => Raw::Hypercall,
+                EXIT_VMRUN | EXIT_VMLOAD | EXIT_VMSAVE | EXIT_STGI | EXIT_CLGI | EXIT_SKINIT
+                | EXIT_MONITOR | EXIT_MWAIT => Raw::Ud,
                 _ => Raw::Done(Exit::Unhandled { code, info: info1 }),
             }
         }

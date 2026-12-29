@@ -81,6 +81,7 @@ const EXIT_GETSEC: u32 = 11;
 const EXIT_HLT: u32 = 12;
 const EXIT_INVD: u32 = 13;
 const EXIT_VMCALL: u32 = 18;
+const EXIT_VMCLEAR: u32 = 19;
 const EXIT_VMXON: u32 = 27;
 const EXIT_CR_ACCESS: u32 = 28;
 const EXIT_IO: u32 = 30;
@@ -405,6 +406,14 @@ impl Vmx {
             event: None,
             irq_window: false,
         })
+    }
+
+    pub(super) fn cr8(&self) -> u64 {
+        self.st.cr8
+    }
+
+    pub(super) fn set_cr8(&mut self, v: u64) {
+        self.st.cr8 = v & 0xf;
     }
 
     pub(super) fn get_sregs(&self) -> Sregs {
@@ -825,8 +834,9 @@ impl Vmx {
             EXIT_RDMSR => Raw::Rdmsr,
             EXIT_WRMSR => Raw::Wrmsr,
             EXIT_XSETBV => Raw::Xsetbv,
+            EXIT_VMCALL => Raw::Hypercall,
             EXIT_GETSEC
-            | EXIT_VMCALL..=EXIT_VMXON
+            | EXIT_VMCLEAR..=EXIT_VMXON
             | EXIT_MWAIT
             | EXIT_MONITOR
             | EXIT_INVEPT

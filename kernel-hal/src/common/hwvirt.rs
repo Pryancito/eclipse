@@ -268,9 +268,101 @@ pub fn riscv_htinst_access(htinst: u64) -> Option<RvAccess> {
     Some(a)
 }
 
+/// `IA32_APIC_BASE` bits: BSP, x2APIC mode (EXTD), global enable (EN).
+pub const APIC_BASE_BSP: u64 = 1 << 8;
+pub const APIC_BASE_EXTD: u64 = 1 << 10;
+pub const APIC_BASE_EN: u64 = 1 << 11;
+
+/// Whether the guest's own `wrmsr(IA32_APIC_BASE, new)` over `old` is
+/// allowed (`kvm_apic_set_base` for a write not made by the host): no
+/// reserved bit (0-7, 9, past `maxphyaddr`, and EXTD without x2APIC in the
+/// guest's CPUID), not EXTD without EN, and neither x2APIC to xAPIC nor
+/// disabled to x2APIC in one step. Anything else is a #GP. All of it was
+/// taken, so a guest probing an x2APIC it was not offered found one, and
+/// one that wrote junk moved its APIC page to wherever the junk said.
+pub fn apic_base_write_ok(old: u64, new: u64, x2apic: bool, maxphyaddr: u32) -> bool {
+    let above = if maxphyaddr >= 64 { 0 } else { !0u64 << maxphyaddr };
+    let reserved = above | 0x2ff | if x2apic { 0 } else { APIC_BASE_EXTD };
+    if new & reserved != 0 {
+        return false;
+    }
+    let mode = |v: u64| v & (APIC_BASE_EN | APIC_BASE_EXTD);
+    let (from, to) = (mode(old), mode(new));
+    let x2 = APIC_BASE_EN | APIC_BASE_EXTD;
+    if to == APIC_BASE_EXTD {
+        return false; // EXTD without EN
+    }
+    !((from == x2 && to == APIC_BASE_EN) || (from == 0 && to == x2))
+}
+
+/// `KVM_HC_VAPIC_POLL_IRQ`: a no-op that answers 0.
+pub const KVM_HC_VAPIC_POLL_IRQ: u64 = 1;
+/// `-KVM_ENOSYS`: what a hypercall nobody implements answers.
+pub const KVM_ENOSYS: u64 = (-1000i64) as u64;
+
+/// RAX after the guest's hypercall `nr` (`kvm_emulate_hypercall`): none of
+/// the paravirtual services is offered here, so every one but the poll is
+/// `-KVM_ENOSYS`.
+pub fn hypercall_answer(nr: u64) -> u64 {
+    match nr {
+        KVM_HC_VAPIC_POLL_IRQ => 0,
+        _ => KVM_ENOSYS,
+    }
+}
+
+/// The counters every x86 CPU has whatever CPUID says, which Linux's KVM
+/// answers with no virtual PMU: reads 0, writes are dropped
+/// (`kvm_get_msr_common` / `kvm_set_msr_common`): AMD's K7 EVNTSEL0-3 and
+/// PERFCTR0-3, Intel's P6 PERFCTR0-1 and EVNTSEL0-1.
+pub fn legacy_pmu_msr(msr: u32) -> bool {
+    matches!(msr, 0xc001_0000..=0xc001_0007 | 0xc1 | 0xc2 | 0x186 | 0x187)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apic_base_writes_are_checked_as_kvm_checks_them() {
+        let base = 0xfee0_0000 | APIC_BASE_BSP;
+        let xapic = base | APIC_BASE_EN;
+        // Disable, re-enable: fine.
+        assert!(apic_base_write_ok(xapic, base, false, 39));
+        assert!(apic_base_write_ok(base, xapic, false, 39));
+        // x2APIC not offered: EXTD is reserved (kvm-unit-tests apic
+        // "enable unsupported x2apic").
+        assert!(!apic_base_write_ok(xapic, xapic | APIC_BASE_EXTD, false, 39));
+        assert!(apic_base_write_ok(xapic, xapic | APIC_BASE_EXTD, true, 39));
+        // Offered, but not from x2APIC back to xAPIC, nor disabled to x2APIC.
+        assert!(!apic_base_write_ok(xapic | APIC_BASE_EXTD, xapic, true, 39));
+        assert!(!apic_base_write_ok(base, xapic | APIC_BASE_EXTD, true, 39));
+        // EXTD alone; reserved low bits; an address past MAXPHYADDR.
+        assert!(!apic_base_write_ok(base, base | APIC_BASE_EXTD, true, 39));
+        assert!(!apic_base_write_ok(xapic, xapic | 1, false, 39));
+        assert!(!apic_base_write_ok(xapic, xapic | (1 << 9), false, 39));
+        assert!(!apic_base_write_ok(xapic, xapic | (1 << 39), false, 39));
+        assert!(apic_base_write_ok(xapic, xapic | (1 << 38), false, 39));
+    }
+
+    #[test]
+    fn a_hypercall_nobody_serves_is_kvm_enosys() {
+        assert_eq!(hypercall_answer(0), (-1000i64) as u64);
+        assert_eq!(hypercall_answer(5), KVM_ENOSYS, "KVM_HC_KICK_CPU");
+        assert_eq!(hypercall_answer(KVM_HC_VAPIC_POLL_IRQ), 0);
+    }
+
+    #[test]
+    fn the_legacy_pmu_counters_are_answered_without_a_pmu() {
+        // kvm-unit-tests' start-up zeroes them in every test.
+        for m in [0xc001_0000, 0xc001_0004, 0xc001_0007, 0xc1, 0xc2, 0x186, 0x187] {
+            assert!(legacy_pmu_msr(m), "{:#x}", m);
+        }
+        // PERFCTR_CORE's six (not offered) and the next AMD MSR are not.
+        for m in [0xc001_0008, 0xc001_0200, 0xc001_0201, 0xc3, 0x188] {
+            assert!(!legacy_pmu_msr(m), "{:#x}", m);
+        }
+    }
+
 
     #[test]
     fn guest_arch_capabilities_of_a_cascade_lake() {

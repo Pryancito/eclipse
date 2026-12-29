@@ -459,11 +459,18 @@ impl Lapic {
             }
             reg::ICR2 => self.regs[r(off)] = val & 0xff00_0000,
             reg::LVT_TIMER => {
-                let old_mode = self.timer_mode();
+                let was_deadline = self.timer_mode() == 2;
                 self.regs[r(off)] = (val & 0x700ff) | lvt_mask;
-                if self.timer_mode() != old_mode {
+                // Only a move into or out of TSC-deadline mode stops the
+                // count (and zeroes TMICT), as `apic_update_lvtt`: between
+                // one-shot and periodic it goes on, and a periodic timer
+                // reloads from TMICT at the end of the round in progress
+                // (kvm-unit-tests apic "TMCCT should be reset to the
+                // initial-count").
+                if (self.timer_mode() == 2) != was_deadline {
                     self.timer = None;
                     self.timer_gen += 1;
+                    self.regs[r(reg::TMICT)] = 0;
                 }
                 return Effect::Timer;
             }
@@ -679,6 +686,22 @@ mod tests {
         // Writing 0 to TMICT stops it.
         l.write(reg::TMICT, 0, 40_000);
         assert_eq!(l.timer_deadline(40_000), None);
+    }
+
+    #[test]
+    fn a_mode_change_between_one_shot_and_periodic_keeps_counting() {
+        let mut l = enabled(0);
+        l.write(reg::TDCR, 0xb, 0); // divide by 1
+        l.write(reg::LVT_TIMER, 0x20, 0); // one-shot, vector 0x20
+        l.write(reg::TMICT, 1_000_000, 0);
+        // Into periodic mid-round: still counting from the same start.
+        l.write(reg::LVT_TIMER, 0x20 | (1 << 17), 500_000);
+        assert_eq!(l.read(reg::TMCCT, 500_000), 500_000);
+        assert_eq!(l.read(reg::TMICT, 500_000), 1_000_000);
+        // Into TSC-deadline: stopped, TMICT cleared.
+        l.write(reg::LVT_TIMER, 0x20 | (2 << 17), 600_000);
+        assert_eq!(l.read(reg::TMCCT, 600_000), 0);
+        assert_eq!(l.read(reg::TMICT, 600_000), 0);
     }
 
     #[test]

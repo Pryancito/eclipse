@@ -816,6 +816,10 @@ impl INode for MNode {
         self.inode.device_number()
     }
 
+    fn punch_hole(&self, offset: usize, len: usize) -> Option<rcore_fs::vfs::Result<()>> {
+        self.inode.punch_hole(offset, len)
+    }
+
     /// A magic link leads where it leads from wherever it is mounted:
     /// `/proc/<pid>/fd/N` is reached through the mount of `/proc` by a link
     /// such as `/dev/stdin`.

@@ -173,6 +173,43 @@ static OFD_EVER_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 static POSIX_EVER_TAKEN: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
+/// One held record lock as `/proc/locks` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Listed {
+    /// The file.
+    pub key: FileKey,
+    /// The first byte.
+    pub start: u64,
+    /// One past the last byte; `u64::MAX` to EOF.
+    pub end: u64,
+    /// A write lock.
+    pub exclusive: bool,
+    /// The process, or the description's address when `ofd`.
+    pub owner: KoID,
+    /// An open-file-description lock.
+    pub ofd: bool,
+}
+
+/// Every record lock held, POSIX and OFD.
+pub fn listing() -> Vec<Listed> {
+    let locks = LOCKS.lock();
+    let mut all: Vec<Listed> = locks
+        .iter()
+        .flat_map(|(&key, held)| {
+            held.iter().map(move |h| Listed {
+                key,
+                start: h.start,
+                end: h.end,
+                exclusive: h.exclusive,
+                owner: h.owner,
+                ofd: h.ofd,
+            })
+        })
+        .collect();
+    all.sort_unstable();
+    all
+}
+
 /// `close(2)`'s share of `locks_remove_posix`: drop the locks `owner`
 /// holds on `file`. One load, and no `metadata()` and no table lock, while
 /// no process ever took a POSIX lock.

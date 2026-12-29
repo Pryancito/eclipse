@@ -1292,7 +1292,7 @@ impl Syscall<'_> {
             FlockCmd::Exclusive => true,
         };
         loop {
-            match flock::try_lock(key, owner, exclusive) {
+            match flock::try_lock_by(key, owner, exclusive, self.zircon_process().id()) {
                 Ok(()) => return Ok(0),
                 Err(since) => {
                     if nonblock {
