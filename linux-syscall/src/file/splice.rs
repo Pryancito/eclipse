@@ -27,6 +27,23 @@ pub(super) fn pipe_inode(f: &Arc<dyn FileLike>) -> Option<Arc<dyn rcore_fs::vfs:
     inode.downcast_ref::<Pipe>().is_some().then_some(inode)
 }
 
+/// Whether `f` has a `splice_read`/`splice_write` in Linux's terms: a file
+/// (regular, a device, a `/proc` file, a pipe) or a socket. Directories and
+/// the anonymous fds (epoll, eventfd, timerfd, signalfd, pidfd, inotify,
+/// perf, mqueue) have neither, and `do_splice_from`/`do_splice_read` answer
+/// `EINVAL` for them before anything waits: a splice from an empty pipe to
+/// an eventfd used to wait for data that would then be refused (LTP
+/// splice07 hung there), and a directory answered `EISDIR` from its read.
+fn spliceable(f: &Arc<dyn FileLike>) -> bool {
+    match f.downcast_ref::<File>() {
+        Some(file) => file
+            .inode()
+            .metadata()
+            .map_or(true, |m| m.type_ != rcore_fs::vfs::FileType::Dir),
+        None => f.is_socket(),
+    }
+}
+
 /// What `splice_bytes` moved and where the two sides now stand: the explicit
 /// offsets advanced by the bytes that actually reached the output, `None`
 /// where the caller gave none (that side used and moved its own position).
@@ -87,6 +104,9 @@ pub(super) async fn splice_bytes(
     };
     if !file_in.flags().readable() || !file_out.flags().writable() {
         return Err(LxError::EBADF);
+    }
+    if !spliceable(file_in) || !spliceable(file_out) {
+        return Err(LxError::EINVAL);
     }
     if len == 0 {
         return done(0, off_in, off_out);
@@ -871,6 +891,36 @@ mod tests {
         // The mask is those four and nothing else: it is what tells a flag
         // this kernel does not know from one it is right to ignore.
         assert_eq!(SPLICE_FLAGS_ALL, 0x0f);
+    }
+
+    /// An fd with no `splice_read`/`splice_write` is `EINVAL` before the
+    /// splice waits for anything (`do_splice_from` asks `f_op->splice_write`
+    /// first): from an empty pipe whose writer is alive to an eventfd the old
+    /// shape waited for data it would then have refused (LTP splice07 hung).
+    /// A directory into a pipe is `EINVAL` too, not its read's `EISDIR`.
+    #[async_std::test]
+    async fn a_splice_to_or_from_what_cannot_splice_is_einval_without_waiting() {
+        let (r, w, _) = pipe(OpenFlags::empty());
+        let efd: Arc<dyn FileLike> = linux_object::fs::EventFd::new(0, OpenFlags::RDWR);
+        let got = async_std::future::timeout(
+            core::time::Duration::from_secs(5),
+            splice(&r, None, &efd, None, 1, false),
+        )
+        .await
+        .expect("a splice from an empty pipe to an eventfd waited");
+        assert_eq!(got.unwrap_err(), LxError::EINVAL);
+
+        let fs = RamFS::new();
+        let dir = fs.root_inode().create("d", FileType::Dir, 0o755).unwrap();
+        let dir: Arc<dyn FileLike> = File::new(dir, OpenFlags::RDONLY, String::from("/d"));
+        assert_eq!(
+            splice(&dir, None, &w, None, 1, false).await.unwrap_err(),
+            LxError::EINVAL
+        );
+        // A file and the pipe still splice: the check is not a blanket no.
+        let f = file(b"x");
+        assert_eq!(splice(&f, None, &w, None, 1, false).await.unwrap().moved, 1);
+        drop(fs);
     }
 }
 

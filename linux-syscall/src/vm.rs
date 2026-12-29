@@ -1352,6 +1352,20 @@ impl Syscall<'_> {
     pub fn sys_mlock(&self, addr: usize, len: usize) -> SysResult {
         info!("mlock: addr={:#x}, len={:#x}", addr, len);
         self.may_lock_memory()?;
+        // `do_mlock`: what is asked for counts against `RLIMIT_MEMLOCK`
+        // before the range is looked at, `ENOMEM` past it without
+        // `CAP_IPC_LOCK` (LTP mlock02). What was locked before is not
+        // tracked here, so only this request is counted: never a refusal
+        // Linux would not make.
+        if let Some((start, end)) = mlock_args(addr, len)? {
+            let proc = self.linux_process();
+            let limit = proc.rlimit(RLIMIT_MEMLOCK, None, false)?;
+            mlock_within_limit(
+                (end - start) / PAGE_SIZE,
+                limit.cur,
+                proc.capable(CAP_IPC_LOCK),
+            )?;
+        }
         self.check_locked_range(addr, len)
     }
 
@@ -2618,6 +2632,16 @@ fn mlock_permitted(limit_cur: u64, cap_ipc_lock: bool) -> LxResult<()> {
         Ok(())
     } else {
         Err(LxError::EPERM)
+    }
+}
+
+/// `do_mlock`'s `locked > lock_limit && !capable(CAP_IPC_LOCK)`: `pages`
+/// against the limit in pages, which `RLIM_INFINITY` never reaches.
+fn mlock_within_limit(pages: usize, limit_cur: u64, cap_ipc_lock: bool) -> LxResult<()> {
+    if cap_ipc_lock || pages as u64 <= limit_cur / PAGE_SIZE as u64 {
+        Ok(())
+    } else {
+        Err(LxError::ENOMEM)
     }
 }
 

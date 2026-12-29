@@ -34,3 +34,23 @@ fn a_zero_memlock_limit_without_cap_ipc_lock_is_eperm() {
     assert_eq!(mlock_permitted(64 * 1024, false), Ok(()));
     assert_eq!(mlock_permitted(RLIM_INFINITY, false), Ok(()));
 }
+
+/// `do_mlock`: a request of more pages than `RLIMIT_MEMLOCK` holds is
+/// `ENOMEM` without `CAP_IPC_LOCK` (LTP mlock02 sets the limit one byte
+/// short of a page and asks for the page), and exactly the limit fits.
+#[test]
+fn a_request_past_the_memlock_limit_is_enomem_without_cap_ipc_lock() {
+    let page = PAGE_SIZE as u64;
+    assert_eq!(mlock_within_limit(1, page - 1, false), Err(LxError::ENOMEM));
+    assert_eq!(mlock_within_limit(1, page - 1, true), Ok(()));
+    assert_eq!(mlock_within_limit(1, page, false), Ok(()));
+    assert_eq!(mlock_within_limit(16, 16 * page, false), Ok(()));
+    assert_eq!(
+        mlock_within_limit(17, 16 * page, false),
+        Err(LxError::ENOMEM)
+    );
+    assert_eq!(
+        mlock_within_limit(usize::MAX / PAGE_SIZE, RLIM_INFINITY, false),
+        Ok(())
+    );
+}

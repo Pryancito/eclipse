@@ -94,6 +94,44 @@ impl Named {
     }
 }
 
+impl Named {
+    /// The process a `/proc/<pid>` directory fd names, as `tgid_pidfd_to_pid`
+    /// takes it: its thread group, gone once it is reaped.
+    fn of_proc_dir(pid: KoID) -> LxResult<Self> {
+        use linux_object::process::ProcessExt;
+        let (process, _) = pidfd_open_target(pid, false).map_err(|_| LxError::ESRCH)?;
+        let gone = process.try_linux().is_some_and(|l| l.is_reaped());
+        Ok(Named {
+            id: process.id(),
+            process,
+            thread: None,
+            own: Scope::Process,
+            gone,
+        })
+    }
+}
+
+/// The pid of a `/proc/<pid>` directory, the one other descriptor
+/// `pidfd_send_signal` takes (`pidfd_to_pid` -> `tgid_pidfd_to_pid`, whose
+/// `f_op` is `proc_tgid_base_operations`): not `/proc/<pid>/task/<tid>`, not
+/// a file in it. It was `EBADF` (LTP pidfd_send_signal01 signals through
+/// `open("/proc/self", O_DIRECTORY)`). The walk names `/proc/self` by the pid.
+fn proc_tgid_dir(file: &Arc<dyn FileLike>) -> Option<KoID> {
+    let file = file.downcast_ref::<linux_object::fs::File>()?;
+    let pid = proc_tgid_path(file.path())?;
+    let is_dir = file.inode().metadata().ok()?.type_ == rcore_fs::vfs::FileType::Dir;
+    is_dir.then_some(pid)
+}
+
+/// `/proc/<digits>` and nothing past it.
+fn proc_tgid_path(path: &str) -> Option<KoID> {
+    let digits = path.strip_prefix("/proc/")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
 /// `pidfd_send_signal(2)`'s scope flags (Linux 6.9): the thread the pid
 /// names, its thread group, or the process group it leads.
 const PIDFD_SIGNAL_THREAD: u32 = 1 << 0;
@@ -280,7 +318,11 @@ impl Syscall<'_> {
                 gone: false,
             }),
             _ => {
-                let pidfd = PidFd::from_file_like(self.linux_process().get_file_like(pidfd)?)?;
+                let file = self.linux_process().get_file_like(pidfd)?;
+                if let Some(pid) = proc_tgid_dir(&file) {
+                    return Named::of_proc_dir(pid);
+                }
+                let pidfd = PidFd::from_file_like(file)?;
                 Ok(Named::of(&pidfd))
             }
         }
@@ -520,6 +562,11 @@ mod self_tests;
 /// which argument each one rejects first.
 #[cfg(test)]
 mod wiring_tests;
+
+/// A `/proc/<pid>` directory fd as `pidfd_send_signal`'s pidfd. Fixed pids
+/// in 49_45x.
+#[cfg(test)]
+mod proc_dir_tests;
 
 /// `PIDFD_GET_INFO`: the pid/tgid/ppid and credentials a pidfd reports, and
 /// `ESRCH`/`ENOTTY` for a gone pid and an unknown request. Fixed pids in

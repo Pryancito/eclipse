@@ -21,6 +21,9 @@ mod hunter_firewall;
 /// permission to reach it.
 mod unix_path;
 
+/// `socketpair` of an inet family: `inet_create`'s refusal, or `EOPNOTSUPP`.
+mod inet_pair;
+
 /// `socket`/`socketpair` of a type or family that is not served.
 #[cfg(test)]
 mod socket_create_tests;
@@ -1954,9 +1957,16 @@ impl Syscall<'_> {
             // a type out of range is `EINVAL` before either.
             SocketType::try_from(_type & SOCKET_TYPE_MASK).map_err(|_| LxError::EINVAL)?;
             return Err(match Domain::try_from(domain) {
-                Ok(Domain::AF_INET | Domain::AF_INET6 | Domain::AF_NETLINK | Domain::AF_PACKET) => {
-                    LxError::EOPNOTSUPP
+                Ok(family @ (Domain::AF_INET | Domain::AF_INET6)) => {
+                    inet_pair::inet_socketpair_refusal(
+                        matches!(family, Domain::AF_INET6),
+                        _type & SOCKET_TYPE_MASK,
+                        protocol,
+                        self.linux_process()
+                            .capable(linux_object::process::CAP_NET_RAW),
+                    )
                 }
+                Ok(Domain::AF_NETLINK | Domain::AF_PACKET) => LxError::EOPNOTSUPP,
                 _ => LxError::EAFNOSUPPORT,
             });
         }

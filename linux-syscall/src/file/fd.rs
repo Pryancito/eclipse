@@ -903,6 +903,12 @@ impl Syscall<'_> {
             }
             if truncates_on_open(flags, metadata.type_, created) {
                 proc.check_access(&metadata, 0o2, true)?;
+                // `do_truncate` goes through `shmem_setattr`, which asks the
+                // seals: a memfd reopened by its `/proc/self/fd` link must
+                // not be emptied past `F_SEAL_SHRINK` (memfd_create01).
+                if !linux_object::fs::memfd_resize_allowed(&inode, 0) {
+                    return Err(LxError::EPERM);
+                }
                 linux_object::fs::resize_cached(&inode, 0)?;
             }
             // A FIFO opens an end of the pipe its node stands for, and so does
@@ -1600,6 +1606,8 @@ mod open_wiring_tests;
 
 #[cfg(test)]
 mod fifo_tests;
+#[cfg(test)]
+mod memfd_seal_open_tests;
 
 #[cfg(test)]
 mod dup_limit_tests {
