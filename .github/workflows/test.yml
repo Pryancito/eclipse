@@ -488,9 +488,20 @@ jobs:
           # runner for the text tests: without a font the font manager panics
           # rather than draw blanks, so a missing package is a red job here on
           # purpose.
-          sudo apt-get install -y fonts-dejavu-core \
-            || (sudo apt-get update && sudo apt-get install -y fonts-dejavu-core)
-          cargo test --manifest-path tools/lunui/Cargo.toml -- --test-threads=1
+          # El panel anclado se prueba contra un compositor DE VERDAD: sway sin
+          # pantalla (`WLR_BACKENDS=headless`), que es de donde sale
+          # `zwlr_layer_shell_v1`. Un simulacro de servidor no probaria lo que
+          # se quiere saber -- que el compositor que todos copian acepta
+          # nuestro anclaje, nuestra medida y nuestro buffer -- y un error de
+          # protocolo en Wayland cierra la conexion, asi que el test lo ve.
+          # `LUNUI_EXIGE_COMPOSITOR` hace que la falta de sway sea un job rojo
+          # en vez de tres tests saltados en silencio, que es como estos
+          # agujeros se quedan abiertos. En serie, porque los tests ponen
+          # `WAYLAND_DISPLAY` en el entorno del proceso.
+          sudo apt-get install -y sway fonts-dejavu-core \
+            || (sudo apt-get update && sudo apt-get install -y sway fonts-dejavu-core)
+          LUNUI_EXIGE_COMPOSITOR=1 \
+            cargo test --manifest-path tools/lunui/Cargo.toml -- --test-threads=1
           rustup target add x86_64-unknown-linux-musl
           cargo build --manifest-path tools/lunui/Cargo.toml \
             --target x86_64-unknown-linux-musl

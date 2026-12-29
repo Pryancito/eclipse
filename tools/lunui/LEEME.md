@@ -14,7 +14,10 @@ formas de **WinUI 3** y nuestra paleta encima. Lo que hay hoy y lo que falta:
 | Las letras | `src/letras.rs`: DejaVu del disco, sin fontconfig |
 | El moldeado de texto | `src/moldeado.rs`: rustybuzz, Rust puro |
 | El tema, como tabla de papeles | `src/tema.rs` + `src/tecno.rs` |
-| La plataforma Wayland con `wlr-layer-shell` | **falta**, y es lo siguiente |
+| El panel anclado (`wlr-layer-shell`) | `src/plataforma.rs`, sobre smithay-client-toolkit |
+| El `ITopLevelImpl` de FerroUI sobre ese panel | **falta**, y es lo siguiente |
+| Ventanas normales (`xdg-shell`) y decoracion del servidor | **falta**; las pide Helios |
+| Teclado y raton | **falta** |
 | El tema «Corona» | **falta** |
 | Pasar `lunarbar`, `lunarrun`, `lunarbg` y Helios | **falta**; `lunarbar` el ultimo, que esta siempre en pantalla |
 
@@ -29,8 +32,15 @@ formas de **WinUI 3** y nuestra paleta encima. Lo que hay hoy y lo que falta:
    `vendor/fontique/LEEME-ECLIPSE.md`.
 3. **`ferroui-wayland` no sirve para el panel.** Habla xdg-shell, no tiene
    `wlr-layer-shell` y carga libwayland con `dlopen`, que un musl estatico no
-   puede. La plataforma del panel es trabajo nuestro, sobre la pila Wayland de
-   Rust puro que `lunarbar` ya habla.
+   puede. La plataforma del panel es nuestra, sobre
+   **smithay-client-toolkit** con `default-features = false`: sus dos features
+   por defecto son `xkbcommon` (C, por pkg-config) y `calloop` (un bucle de
+   eventos que sobra). Y `smithay` a secas es la mitad de servidor, que es otra
+   cosa.
+4. **La feature `cliente-c`** cambia la pila de Wayland a libwayland por
+   `dlopen`. Solo la enciende quien pinta con wgpu -- Vulkan quiere punteros
+   `wl_display`/`wl_surface` de verdad --, y quien la enciende deja de poder
+   ser un musl estatico. Los `lunar*` no la encienden.
 
 ## Como se prueba aqui
 
@@ -38,10 +48,19 @@ Aqui no hay escritorio ni tarjeta, asi que el aspecto se comprueba
 **pintandolo**: la plataforma sin pantalla de FerroUI abre una ventana de
 verdad, Vello la rasteriza y los tests leen los pixeles.
 
+El panel se prueba contra un compositor de verdad: **sway sin pantalla**
+(`WLR_BACKENDS=headless`), que es de donde sale `zwlr_layer_shell_v1`. Los
+tests lo levantan ellos solos; sin sway instalado se saltan, salvo con
+`LUNUI_EXIGE_COMPOSITOR=1`, que es como los corre la CI.
+
 ```
-cargo test --manifest-path tools/lunui/Cargo.toml -- --test-threads=1
+sudo apt-get install -y sway fonts-dejavu-core
+LUNUI_EXIGE_COMPOSITOR=1 cargo test --manifest-path tools/lunui/Cargo.toml -- --test-threads=1
 cargo build --manifest-path tools/lunui/Cargo.toml --target x86_64-unknown-linux-musl
 ```
+
+**Sway no respeta `WAYLAND_DISPLAY`**: elige el primer `wayland-N` libre de su
+directorio de ejecucion, asi que el nombre del socket hay que descubrirlo.
 
 ## Al subir FerroUI de version
 

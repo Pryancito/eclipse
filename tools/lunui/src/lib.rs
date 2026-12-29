@@ -57,6 +57,7 @@
 
 pub mod letras;
 pub mod moldeado;
+pub mod plataforma;
 pub mod tecno;
 pub mod tema;
 

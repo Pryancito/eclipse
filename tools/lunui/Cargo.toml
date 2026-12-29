@@ -19,7 +19,14 @@ default = []
 # reaches on this hardware (NVK). OFF by default, because the bar and the
 # background must not pay for a Vulkan stack and because a static musl binary
 # cannot `dlopen` libvulkan -- see `tools/helios/Cargo.toml`.
-gpu = ["ferroui-vello/gpu"]
+gpu = ["ferroui-vello/gpu", "cliente-c"]
+# La pila de Wayland pasa del backend de Rust puro a **libwayland cargada con
+# dlopen**. No es una preferencia: `VK_KHR_wayland_surface` quiere un
+# `struct wl_display *` y un `struct wl_surface *` de verdad, y el backend de
+# Rust no tiene esos punteros que dar. Es lo que ya hace `tools/helios`, y por
+# eso su binario es gnu dinamico: un musl estatico no puede `dlopen`. Los
+# `lunar*` no encienden esta feature y siguen siendo estaticos.
+cliente-c = ["wayland-backend/client_system", "wayland-backend/dlopen"]
 
 [dependencies]
 # ---------------------------------------------------------------------------
@@ -48,6 +55,22 @@ ferroui-themes-winui = "~0.6"
 # the card's path without taking this one away.
 ferroui-vello = "~0.6"
 rustybuzz = "0.20.1"
+# La plataforma Wayland del panel. **`default-features = false` no es
+# cosmetico**: sus dos features por defecto son `xkbcommon`, que es
+# libxkbcommon por pkg-config -- C, y con ella se va el musl estatico -- y
+# `calloop`, un bucle de eventos que aqui sobra porque el que manda es el
+# despachador de FerroUI. Sin ellas la crate es Rust puro y **cruza a musl en
+# 26 s**, medido, con `wlr-layer-shell` dentro, que es justo lo que
+# `ferroui-wayland` no tiene. Del mismo equipo que smithay, que es lo que
+# Moebius pidio usar.
+smithay-client-toolkit = { version = "0.21.1", default-features = false }
+# El protocolo del panel anclado y los que lo acompañan; son los mismos que
+# `lunarbar` ya habla, y son bindings generados: ni C ni una biblioteca mas.
+wayland-client = "0.31"
+# Nombrado aqui solo para poder encender `client_system` desde la feature de
+# arriba; sin ella es el backend de Rust puro, que es el que ya trae
+# `wayland-client`.
+wayland-backend = "0.3"
 # Las colecciones de fuentes de FerroUI se nombran con una URL (`file:` al
 # directorio de DejaVu); ya esta en el arbol bajo `ferroui-base`.
 url = "2"
