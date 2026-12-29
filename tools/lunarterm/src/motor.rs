@@ -353,6 +353,25 @@ impl Motor {
         self.texto().get(fila - desde).cloned()
     }
 
+    /// Los trozos de color de una fila **absoluta**, si cae en lo que se ve.
+    ///
+    /// Es la hermana en color de [`Motor::texto_de`]: la misma fila, pero con
+    /// el color y las banderas de cada celda juntados en trozos por
+    /// [`crate::pintura`]. El texto llano sigue existiendo porque el modo sin
+    /// ventana y los tests viven de el.
+    pub fn trozos_de(&self, fila: usize) -> Option<Vec<crate::pintura::Trozo>> {
+        let (desde, hasta) = self.rango_visible();
+        if fila < desde || fila >= hasta {
+            return None;
+        }
+        let rejilla = self.term.grid();
+        let linea = &rejilla[alacritty_terminal::index::Line((fila - desde) as i32)];
+        Some(crate::pintura::trozos((0..rejilla.columns()).map(|c| {
+            let celda = &linea[alacritty_terminal::index::Column(c)];
+            (celda.c, celda.fg, celda.bg, celda.flags)
+        })))
+    }
+
     /// La pantalla visible en una sola cadena, para comparar de un vistazo.
     pub fn pantalla(&self) -> String {
         self.texto().join("\n")
