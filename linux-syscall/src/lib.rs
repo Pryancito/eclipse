@@ -648,6 +648,8 @@ impl Syscall<'_> {
             Sys::FALLOCATE => self.sys_fallocate(a0.into(), a1, a2, a3),
             Sys::SYNC_FILE_RANGE => self.sys_sync_file_range(a0.into(), a1, a2, a3),
             Sys::GETDENTS64 => self.sys_getdents64(a0.into(), a1.into(), a2),
+            #[cfg(target_arch = "x86_64")]
+            Sys::GETDENTS => self.sys_getdents(a0.into(), a1.into(), a2),
             Sys::GETCWD => self.sys_getcwd(a0.into(), a1),
             Sys::CHDIR => self.sys_chdir(a0.into()),
             Sys::FCHDIR => self.sys_fchdir(a0.into()),
