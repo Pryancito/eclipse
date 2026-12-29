@@ -951,6 +951,11 @@ impl Syscall<'_> {
             let dev_tty = !flags.is_path() && linux_object::fs::ctty::is_dev_tty(&*inode);
             let inode = if flags.is_path() {
                 inode
+            } else if metadata.type_ == FileType::Socket {
+                // A socket's name opens nothing: `sock_no_open` answers
+                // `ENXIO`, after the permission checks above. It used to
+                // open the bare inode (gVisor `SocketOpenTest.Unix`).
+                return Err(LxError::ENXIO);
             } else if dev_tty {
                 self.dev_tty_inode()?
             } else if let Some(served) = inode.downcast_ref::<linux_object::fs::devfs::ServedNode>()

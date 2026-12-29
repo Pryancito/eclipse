@@ -2073,7 +2073,8 @@ fn handle_signal(
     // handler reads: a thread cancelled in a restarted `read` is at the
     // syscall, inside `__cp_begin..__cp_end`, and is acted on there.
     Interrupted::enter_handler(interrupted, &action, &mut ctx);
-    let signal_context = SignalUserContext {
+    #[allow(unused_mut)]
+    let mut signal_context = SignalUserContext {
         stack: uc_stack,
         sig_mask: sigmask,
         // The registers the signal interrupted, not just the program counter:
@@ -2081,6 +2082,13 @@ fn handle_signal(
         context: MachineContext::from_context(&mut ctx),
         ..Default::default()
     };
+    // And the FPU it interrupted, in the frame's `fpregs_mem` (see
+    // `linux_object::signal::fpu`); `fpregs` is pointed at it below, once
+    // the frame's address is known.
+    #[cfg(target_arch = "x86_64")]
+    {
+        signal_context.fpregs_mem = linux_object::signal::FpregsMem::of_context(&ctx);
+    }
     // Where the frame goes. `SA_ONSTACK` is the reason `sigaltstack(2)` exists:
     // a handler for the signal a blown stack raises cannot run on that stack.
     // It was stored by the syscall and read by nobody, so every handler ran on
@@ -2204,6 +2212,14 @@ fn handle_signal(
     // for 1-argument handlers on SysV ABIs, and avoids crashing when flags are unset.
     sp = push_stack(sp & !0xF, signal_info); // & !0xF for 16 bytes aligned
     let siginfo_ptr = sp;
+    #[cfg(target_arch = "x86_64")]
+    {
+        // `uc_mcontext.fpregs`: the frame's own FPU image, where
+        // `push_stack` is about to put it.
+        let uctx_at = (sp & !0xF) - core::mem::size_of::<SignalUserContext>();
+        signal_context.context.fpstate =
+            uctx_at + core::mem::offset_of!(SignalUserContext, fpregs_mem);
+    }
     sp = push_stack(sp & !0xF, signal_context);
     let uctx_ptr = sp;
     // The return address is `action.restorer`, libc's trampoline into
@@ -2216,6 +2232,11 @@ fn handle_signal(
     // will be made with, which is how that `sigreturn` finds it again when
     // other handlers have been entered (and perhaps never left) since.
     thread.backup_context(*ctx, siginfo_ptr, uctx_ptr, sigreturn_sp(sp));
+    // The handler starts with a clean FPU, as Linux's do
+    // (`fpu__clear_user_states`); the interrupted one is in the backup and
+    // in the frame.
+    #[cfg(target_arch = "x86_64")]
+    linux_object::signal::fpu::clear_for_handler(&mut ctx);
     #[cfg(not(target_arch = "x86_64"))]
     ctx.set_ra(ra);
     // set trapframe

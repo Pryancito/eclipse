@@ -160,3 +160,13 @@ fn a_positional_window_past_llong_max_is_einval() {
     );
     assert_eq!(user_rw_window(4096, 4096).ok(), Some(4096));
 }
+
+/// `fstat` of a socket is `S_IFSOCK | 0777` (`sock_alloc`), of a pipe or an
+/// anonymous object `0600` (gVisor `SocketTest.Permission`).
+#[test]
+fn a_socket_inode_is_mode_0777_and_the_other_anonymous_ones_0600() {
+    use rcore_fs::vfs::FileType;
+    assert_eq!(anon_metadata(FileType::Socket, 1).mode, 0o777);
+    assert_eq!(anon_metadata(FileType::NamedPipe, 1).mode, 0o600);
+    assert_eq!(anon_metadata(FileType::File, 1).mode, 0o600);
+}

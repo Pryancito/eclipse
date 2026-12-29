@@ -1189,7 +1189,13 @@ pub fn anon_metadata(type_: FileType, inode: usize) -> rcore_fs::vfs::Metadata {
         mtime: Timespec { sec: 0, nsec: 0 },
         ctime: Timespec { sec: 0, nsec: 0 },
         type_,
-        mode: 0o600,
+        // `sock_alloc` makes a socket's inode `S_IFSOCK | S_IRWXUGO`; pipefs
+        // and anon_inodefs give theirs `S_IRUSR | S_IWUSR`.
+        mode: if type_ == FileType::Socket {
+            0o777
+        } else {
+            0o600
+        },
         nlinks: 1,
         uid: 0,
         gid: 0,

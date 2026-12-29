@@ -1707,8 +1707,17 @@ impl Syscall<'_> {
             // `size_t`, so for a 32-bit caller it is four bytes at offset 20,
             // and writing eight there carried half the answer into
             // `msg_flags`.
+            //
+            // What it reports is the room each message took, `CMSG_SPACE`
+            // and not `CMSG_LEN`, so the last one counts its padding too
+            // (`put_cmsg` and `scm_detach_fds` take `min(CMSG_SPACE(len),
+            // msg_controllen)` off the buffer and the call returns what was
+            // taken): one descriptor is 24 bytes natively, not 20 (gVisor
+            // `SocketTest.UnixSCMRightsOnlyPassedOnce`). The padding itself
+            // is not written.
             if !hdr.msg_control.is_null() {
-                self.write_msg_controllen(msg_addr, ctrl_written)?;
+                let reported = cmsg.align_up(ctrl_written).min(hdr.msg_controllen);
+                self.write_msg_controllen(msg_addr, reported)?;
             }
             if fds.len() > 0 {
                 ctrunc = true;
@@ -2854,6 +2863,12 @@ mod scm_rights_emfile_tests {
         let cmsg_len = u64::from_ne_bytes(ctrl[..8].try_into().unwrap()) as usize;
         assert_eq!(cmsg_len, CMSG_HDR_LEN + 4, "one descriptor went in");
         assert!(controllen >= cmsg_len);
+        // `CMSG_SPACE(sizeof(int))`, the padding of the last message
+        // included, as `scm_detach_fds` reports it.
+        assert_eq!(
+            controllen as usize, 24,
+            "msg_controllen is CMSG_SPACE, not CMSG_LEN"
+        );
         let fd = i32::from_ne_bytes(ctrl[16..20].try_into().unwrap());
         assert!(fd >= 0 && !sv.contains(&fd), "a new descriptor: {}", fd);
     }
