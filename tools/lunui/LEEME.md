@@ -17,7 +17,11 @@ formas de **WinUI 3** y nuestra paleta encima. Lo que hay hoy y lo que falta:
 | El panel anclado (`wlr-layer-shell`) | `src/plataforma.rs`, sobre smithay-client-toolkit |
 | El `ITopLevelImpl` de FerroUI sobre ese panel | **falta**, y es lo siguiente |
 | Ventanas normales (`xdg-shell`) y decoracion del servidor | `src/ventana.rs`, probado dentro de sway; falta montarle FerroUI encima |
-| Teclado y raton | **falta** |
+| Teclado y raton | `src/plataforma.rs`, `src/teclas.rs` (kbvm, con la ñ) |
+| Menus, desplegables y avisos emergentes (`xdg_popup`, con submenus) | `src/emergente.rs` |
+| Forma del puntero (`cursor-shape-v1`) | `src/sistema.rs` + `src/plataforma.rs` |
+| El bucle del hilo de la interfaz (temporizadores de FerroUI) | `src/bucle.rs` |
+| Portapapeles, teclas muertas | **falta**, es lo siguiente |
 | El tema «Corona» | **falta** |
 | Pasar `lunarbar`, `lunarrun`, `lunarbg` y Helios | **falta**; `lunarbar` el ultimo, que esta siempre en pantalla |
 
@@ -171,3 +175,39 @@ framebuffer de FerroUI) y `src/techo.rs` el contrato `ITopLevelImpl`. El
 reparto es el que pide Wayland: **el que pinta puede ser otro hilo**, pero el
 `wl_surface` y el pool solo los toca el hilo de la interfaz, asi que la
 superficie se queda el fotograma y `Techo::presentar` es quien lo entrega.
+
+## Los menus son superficies, no dibujos
+
+`src/emergente.rs` es el `IPopupImpl` de FerroUI sobre un `xdg_popup`. Sin el,
+FerroUI pinta un menu **dentro** del panel, y un menu que sale de una barra de
+32 pixeles se corta en su borde. Con el, el menu es otra superficie: el
+compositor la pone donde quepa y un submenu cuelga del menu.
+
+* **El cliente no sabe donde esta.** El menu pide «debajo de este boton» y el
+  compositor contesta donde lo puso, relativo al padre. Para FerroUI la
+  «pantalla» es la del panel: el panel en (0, 0) y cada menu suma lo suyo.
+* **Nada se pinta antes de la configuracion** y **los menus se cierran de
+  arriba abajo**: lo contrario son errores de protocolo que cortan la conexion.
+* El primer menu **agarra** el raton (`xdg_popup.grab`), y un clic fuera lo
+  cierra, como en cualquier escritorio.
+
+## El bucle: sin el, ningun temporizador vence
+
+El bucle de FerroUI duerme en una variable de condicion sin mirar Wayland, y el
+de un panel miraba Wayland sin saber de temporizadores. Asi que **ningun
+temporizador de FerroUI vencia**: ni el submenu que se abre al dejar el raton
+encima, ni el cursor que parpadea en un campo. `src/bucle.rs` es nuestro
+`IDispatcherImpl`: duerme en `poll` sobre el descriptor de Wayland y un tubo
+propio a la vez, con el plazo del siguiente temporizador. `PanelMontado::atender(true)`
+es esa espera.
+
+## La forma del puntero
+
+FerroUI dice que cursor quiere cada control y la plataforma se lo pide al
+compositor con `cursor-shape-v1`: el compositor lo pinta con su tema, asi que
+el puntero de un `lunar*` es el del resto del escritorio. Sin ese protocolo se
+queda la flecha del compositor.
+
+**Un aviso de FerroUI se suelta antes de llamarlo**: `if let Some(f) =
+self.aviso.borrow().clone()` mantiene el prestamo durante el cuerpo, y un aviso
+que se cambia a si mismo (`closed` lo hace) revienta con «already borrowed».

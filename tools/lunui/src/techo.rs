@@ -16,7 +16,10 @@
 //! tambien del hilo de la interfaz. Por eso el fotograma no viaja directo al
 //! compositor: se queda en la superficie y lo entrega [`Techo::presentar`].
 
-use crate::plataforma::{Boton, Error, Panel, Puntero, Tecla};
+use crate::emergente::{copiar, Emergente, PadreDeEmergente, Registro};
+use crate::plataforma::{
+    Boton, Colocacion, Configuracion, Error, IdEmergente, Padre, Panel, Puntero, Shape, Tecla,
+};
 use crate::superficie::Superficie;
 use crate::teclas;
 use ferroui_base::input::raw::{
@@ -39,7 +42,7 @@ use ferroui_controls::{
 };
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -91,6 +94,57 @@ pub trait Concha {
     /// usar el trait como objeto, y porque asi el techo no se vuelve generico
     /// en cada llamada.
     fn pintar(&mut self, pintor: &mut dyn FnMut(&mut [u8], u32, u32)) -> Result<(), Error>;
+
+    /// La forma que quiere una superficie de esta concha para el puntero
+    /// (`donde` es `None` para la concha y el menu para un menu; `forma` es
+    /// `None` para esconderlo). Una concha sin `cursor-shape-v1` la ignora.
+    fn poner_forma(&mut self, _donde: Option<IdEmergente>, _forma: Option<Shape>) {}
+
+    /// Si de esta concha pueden salir menus como superficies propias
+    /// (`xdg_popup`). Si no, FerroUI pinta los menus dentro de ella.
+    fn sirve_emergentes(&self) -> bool {
+        false
+    }
+
+    /// Abre un menu. Ver [`Panel::abrir_emergente`].
+    fn abrir_emergente(
+        &mut self,
+        _padre: Padre,
+        _colocacion: Colocacion,
+        _agarrar: bool,
+    ) -> Result<IdEmergente, Error> {
+        Err(Error::SinProtocolo("xdg_popup"))
+    }
+
+    fn recolocar_emergente(
+        &mut self,
+        _id: IdEmergente,
+        _colocacion: Colocacion,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn cerrar_emergente(&mut self, _id: IdEmergente) {}
+
+    fn configuracion_del_emergente(&self, _id: IdEmergente) -> Option<Configuracion> {
+        None
+    }
+
+    fn emergente_terminado(&self, _id: IdEmergente) -> bool {
+        true
+    }
+
+    fn eventos_del_emergente(&mut self, _id: IdEmergente) -> Vec<Puntero> {
+        Vec::new()
+    }
+
+    fn pintar_emergente(
+        &mut self,
+        _id: IdEmergente,
+        _pintor: &mut dyn FnMut(&mut [u8], u32, u32),
+    ) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 // Lo que NO esta en el trait, y es la mitad del motivo de que sea tan corto:
@@ -102,7 +156,10 @@ pub trait Concha {
 
 /// El techo de un panel.
 pub struct Techo<C: Concha = Panel> {
+    this: Weak<Techo<C>>,
     concha: Rc<RefCell<C>>,
+    /// Los menus abiertos sobre esta concha, los suyos y los de sus menus.
+    emergentes: Registro<C>,
     superficie: Arc<Superficie>,
     compositor: Option<Rc<Compositor>>,
     entrada: Aviso<dyn Fn(Rc<dyn IRawInputEventArgs>)>,
@@ -131,8 +188,10 @@ impl<C: Concha> Techo<C> {
     pub fn new(concha: C, compositor: Option<Rc<Compositor>>) -> Rc<Techo<C>> {
         let escala = f64::from(concha.escala());
         let medida = medida_logica(&concha);
-        Rc::new(Techo {
+        Rc::new_cyclic(|this| Techo {
+            this: this.clone(),
             concha: Rc::new(RefCell::new(concha)),
+            emergentes: Rc::new(RefCell::new(Vec::new())),
             superficie: Superficie::new(medida, escala),
             compositor,
             entrada: RefCell::new(None),
@@ -216,60 +275,16 @@ impl<C: Concha> Techo<C> {
         // queda las teclas, asi que el compositor no nos manda su estado.
         let modificadores = RawInputModifiers::NONE;
 
-        let mut repartidos = 0;
         for evento in eventos {
-            let args: Rc<dyn IRawInputEventArgs> = match *evento {
-                Puntero::Entra { x, y } | Puntero::Mueve { x, y } => {
-                    Rc::new(RawPointerEventArgs::new(
-                        device.clone(),
-                        tiempo,
-                        raiz.clone(),
-                        RawPointerEventType::Move,
-                        Point::new(x, y),
-                        modificadores,
-                    ))
-                }
-                // La posicion de una salida es la ultima que se supo, y FerroUI
-                // la ignora en este evento: lo que importa es que se fue.
-                Puntero::Sale => Rc::new(RawPointerEventArgs::new(
-                    device.clone(),
-                    tiempo,
-                    raiz.clone(),
-                    RawPointerEventType::LeaveWindow,
-                    Point::default(),
-                    modificadores,
-                )),
-                Puntero::Pulsa { x, y, boton } => Rc::new(RawPointerEventArgs::new(
-                    device.clone(),
-                    tiempo,
-                    raiz.clone(),
-                    pulsacion(boton, true),
-                    Point::new(x, y),
-                    modificadores,
-                )),
-                Puntero::Suelta { x, y, boton } => Rc::new(RawPointerEventArgs::new(
-                    device.clone(),
-                    tiempo,
-                    raiz.clone(),
-                    pulsacion(boton, false),
-                    Point::new(x, y),
-                    modificadores,
-                )),
-                // FerroUI cuenta la rueda al reves que Wayland: hacia arriba es
-                // positivo para el, y hacia abajo para el protocolo.
-                Puntero::Rueda { x, y, dx, dy } => Rc::new(RawMouseWheelEventArgs::new(
-                    device.clone(),
-                    tiempo,
-                    raiz.clone(),
-                    Point::new(x, y),
-                    Vector::new(-dx, -dy),
-                    modificadores,
-                )),
-            };
-            entrada(args);
-            repartidos += 1;
+            entrada(traducir_puntero(
+                *evento,
+                &device,
+                tiempo,
+                &raiz,
+                modificadores,
+            ));
         }
-        repartidos
+        eventos.len()
     }
 
     /// Reparte a FerroUI lo que el teclado ha hecho sobre el panel.
@@ -378,19 +393,39 @@ impl<C: Concha> Techo<C> {
             return Ok(false);
         };
         let mut concha = self.concha.borrow_mut();
-        concha.pintar(&mut |lienzo, ancho, alto| {
-            let paso_panel = ancho as usize * 4;
-            let paso_fotograma = fotograma.paso as usize;
-            let filas = (alto as usize).min(fotograma.medida.height.max(0) as usize);
-            let bytes = paso_panel.min(paso_fotograma);
-            for fila in 0..filas {
-                let destino = fila * paso_panel;
-                let origen = fila * paso_fotograma;
-                lienzo[destino..destino + bytes]
-                    .copy_from_slice(&fotograma.pixeles[origen..origen + bytes]);
-            }
-        })?;
+        concha.pintar(&mut |lienzo, ancho, alto| copiar(lienzo, ancho, alto, &fotograma))?;
         Ok(true)
+    }
+
+    /// Los menus abiertos sobre esta concha que siguen vivos.
+    pub fn emergentes(&self) -> Vec<Rc<Emergente<C>>> {
+        let mut registro = self.emergentes.borrow_mut();
+        registro.retain(|e| e.strong_count() > 0);
+        registro.iter().filter_map(Weak::upgrade).collect()
+    }
+}
+
+impl<C: Concha> PadreDeEmergente for Techo<C> {
+    fn padre(&self) -> Option<Padre> {
+        Some(Padre::Panel)
+    }
+
+    /// La concha es la «pantalla»: todo se cuenta desde su esquina.
+    fn posicion(&self) -> PixelPoint {
+        PixelPoint::default()
+    }
+
+    fn origen(&self) -> (i32, i32) {
+        (0, 0)
+    }
+
+    fn geometria(&self) -> (i32, i32) {
+        let medida = self.superficie.medida_logica();
+        (medida.width as i32, medida.height as i32)
+    }
+
+    fn escala(&self) -> f64 {
+        self.superficie.escala()
     }
 }
 
@@ -475,14 +510,26 @@ impl<C: Concha + 'static> ITopLevelImpl for Techo<C> {
         PixelPoint::new((punto.x * escala) as i32, (punto.y * escala) as i32)
     }
 
-    fn set_cursor(&self, _cursor: Option<Rc<dyn ICursorImpl>>) {
-        // El puntero sobre el panel llega con el raton, que es otra tanda.
+    fn set_cursor(&self, cursor: Option<Rc<dyn ICursorImpl>>) {
+        self.concha
+            .borrow_mut()
+            .poner_forma(None, crate::sistema::forma(cursor.as_ref()));
     }
 
+    /// Un menu que sale de la concha: un `xdg_popup` que puede salirse de
+    /// ella. Si la concha no sabe abrirlos, `None`, y FerroUI pinta el menu
+    /// dentro, en su capa de superposicion.
     fn create_popup(&self) -> Option<Rc<dyn IPopupImpl>> {
-        // Un menu que sale de la barra es un `xdg_popup` colgado de la
-        // superficie de capa. Llega con las ventanas.
-        None
+        if !self.concha.borrow().sirve_emergentes() {
+            return None;
+        }
+        let padre: Rc<dyn PadreDeEmergente> = self.this.upgrade()?;
+        Some(Emergente::new(
+            self.concha.clone(),
+            padre,
+            self.emergentes.clone(),
+            self.compositor.clone(),
+        ))
     }
 
     fn set_transparency_level_hint(&self, _niveles: &[WindowTransparencyLevel]) {}
@@ -530,6 +577,49 @@ impl<C: Concha> IDisposable for Techo<C> {
     }
 }
 
+/// Un evento del raton de Wayland, como lo quiere FerroUI.
+///
+/// Lo comparten la concha y sus menus: un clic tiene que ser el mismo clic
+/// sobre la barra que sobre un menu que sale de ella.
+pub(crate) fn traducir_puntero(
+    evento: Puntero,
+    device: &Rc<dyn IInputDevice>,
+    tiempo: u64,
+    raiz: &Rc<dyn IInputRoot>,
+    modificadores: RawInputModifiers,
+) -> Rc<dyn IRawInputEventArgs> {
+    let puntero = |tipo, x, y| -> Rc<dyn IRawInputEventArgs> {
+        Rc::new(RawPointerEventArgs::new(
+            device.clone(),
+            tiempo,
+            raiz.clone(),
+            tipo,
+            Point::new(x, y),
+            modificadores,
+        ))
+    };
+    match evento {
+        Puntero::Entra { x, y } | Puntero::Mueve { x, y } => {
+            puntero(RawPointerEventType::Move, x, y)
+        }
+        // La posicion de una salida es la ultima que se supo, y FerroUI la
+        // ignora en este evento: lo que importa es que se fue.
+        Puntero::Sale => puntero(RawPointerEventType::LeaveWindow, 0.0, 0.0),
+        Puntero::Pulsa { x, y, boton } => puntero(pulsacion(boton, true), x, y),
+        Puntero::Suelta { x, y, boton } => puntero(pulsacion(boton, false), x, y),
+        // FerroUI cuenta la rueda al reves que Wayland: hacia arriba es
+        // positivo para el, y hacia abajo para el protocolo.
+        Puntero::Rueda { x, y, dx, dy } => Rc::new(RawMouseWheelEventArgs::new(
+            device.clone(),
+            tiempo,
+            raiz.clone(),
+            Point::new(x, y),
+            Vector::new(-dx, -dy),
+            modificadores,
+        )),
+    }
+}
+
 /// El tipo de evento de un boton, pulsado o soltado.
 fn pulsacion(boton: Boton, pulsa: bool) -> RawPointerEventType {
     match (boton, pulsa) {
@@ -559,5 +649,54 @@ impl Concha for Panel {
 
     fn pintar(&mut self, pintor: &mut dyn FnMut(&mut [u8], u32, u32)) -> Result<(), Error> {
         Panel::pintar(self, |lienzo, ancho, alto| pintor(lienzo, ancho, alto))
+    }
+
+    fn poner_forma(&mut self, donde: Option<IdEmergente>, forma: Option<Shape>) {
+        Panel::poner_forma(self, donde, forma);
+    }
+
+    fn sirve_emergentes(&self) -> bool {
+        Panel::sirve_emergentes(self)
+    }
+
+    fn abrir_emergente(
+        &mut self,
+        padre: Padre,
+        colocacion: Colocacion,
+        agarrar: bool,
+    ) -> Result<IdEmergente, Error> {
+        Panel::abrir_emergente(self, padre, colocacion, agarrar)
+    }
+
+    fn recolocar_emergente(
+        &mut self,
+        id: IdEmergente,
+        colocacion: Colocacion,
+    ) -> Result<(), Error> {
+        Panel::recolocar_emergente(self, id, colocacion)
+    }
+
+    fn cerrar_emergente(&mut self, id: IdEmergente) {
+        Panel::cerrar_emergente(self, id);
+    }
+
+    fn configuracion_del_emergente(&self, id: IdEmergente) -> Option<Configuracion> {
+        Panel::configuracion_del_emergente(self, id)
+    }
+
+    fn emergente_terminado(&self, id: IdEmergente) -> bool {
+        Panel::emergente_terminado(self, id)
+    }
+
+    fn eventos_del_emergente(&mut self, id: IdEmergente) -> Vec<Puntero> {
+        Panel::eventos_del_emergente(self, id)
+    }
+
+    fn pintar_emergente(
+        &mut self,
+        id: IdEmergente,
+        pintor: &mut dyn FnMut(&mut [u8], u32, u32),
+    ) -> Result<(), Error> {
+        Panel::pintar_emergente(self, id, |lienzo, ancho, alto| pintor(lienzo, ancho, alto))
     }
 }

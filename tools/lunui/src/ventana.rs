@@ -332,6 +332,24 @@ impl Ventana {
         resultado.map_err(|e| Error::SinCompositor(e.to_string()))
     }
 
+    /// Duerme hasta que el compositor mande algo, avise otro hilo, venza un
+    /// temporizador de FerroUI o pase `tope`. Es la misma espera que la del
+    /// panel: sin ella, el cursor de un campo no parpadearia en una ventana
+    /// quieta.
+    pub fn esperar(
+        &mut self,
+        bucle: &crate::bucle::Bucle,
+        tope: Option<std::time::Duration>,
+    ) -> Result<(), Error> {
+        crate::plataforma::esperar_cola(
+            &mut self.cola,
+            &self.conexion,
+            &mut self.estado,
+            bucle,
+            tope,
+        )
+    }
+
     /// Si el asiento nos ha dado un raton.
     pub fn tiene_puntero(&self) -> bool {
         self.estado.puntero.is_some()
