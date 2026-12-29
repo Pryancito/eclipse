@@ -64,7 +64,7 @@ impl_kobject!(Job
         if let Some(job) = inner.children.iter().filter_map(|o|o.upgrade()).find(|o| o.id() == id) {
             return Ok(job);
         }
-        if let Some(proc) = inner.processes.iter().find(|o| o.id() == id) {
+        if let Some(proc) = inner.processes.get(&id) {
             return Ok(proc.clone());
         }
         Err(ZxError::NOT_FOUND)
@@ -79,7 +79,11 @@ define_count_helper!(Job);
 struct JobInner {
     policy: JobPolicy,
     children: Vec<Weak<Job>>,
-    processes: Vec<Arc<Process>>,
+    /// By KoID: `find_process` and `remove_process` ran on every process
+    /// exit (finding init, sending SIGCHLD, leaving the job), and on a Vec
+    /// each was a scan of every member. Ten thousand processes unwinding a
+    /// vfork chain took minutes (stress-ng `vforkmany`).
+    processes: alloc::collections::BTreeMap<KoID, Arc<Process>>,
     // if the job is killed, no more child creation should works
     killed: bool,
     timer_policy: TimerSlack,
@@ -95,7 +99,7 @@ impl Job {
     /// Find process by KoID recursively.
     pub fn find_process(&self, id: KoID) -> Option<Arc<Process>> {
         let inner = self.inner.lock();
-        if let Some(proc) = inner.processes.iter().find(|p| p.id() == id) {
+        if let Some(proc) = inner.processes.get(&id) {
             return Some(proc.clone());
         }
         for child_weak in &inner.children {
@@ -272,7 +276,7 @@ impl Job {
         if inner.killed {
             return Err(ZxError::BAD_STATE);
         }
-        inner.processes.push(process);
+        inner.processes.insert(process.id(), process);
         let signals = inner.emptiness_signals();
         drop(inner);
         self.publish_emptiness(signals);
@@ -283,7 +287,7 @@ impl Job {
     pub(super) fn remove_process(&self, id: KoID) {
         let _in_order = self.publishing.lock();
         let mut inner = self.inner.lock();
-        inner.processes.retain(|proc| proc.id() != id);
+        inner.processes.remove(&id);
         let signals = inner.emptiness_signals();
         let terminate = inner.killed && inner.is_empty();
         drop(inner);
@@ -309,13 +313,13 @@ impl Job {
 
     /// Get KoIDs of Processes.
     pub fn process_ids(&self) -> Vec<KoID> {
-        self.inner.lock().processes.iter().map(|p| p.id()).collect()
+        self.inner.lock().processes.keys().copied().collect()
     }
 
     /// Sum of per-process `ZX_INFO_TASK_RUNTIME` for this job (direct members).
     pub fn get_runtime_info(&self) -> crate::task::TaskRuntimeInfo {
         let mut total = crate::task::TaskRuntimeInfo::default();
-        for process in self.inner.lock().processes.iter() {
+        for process in self.inner.lock().processes.values() {
             total = total.saturating_add(process.get_runtime_info());
         }
         total
@@ -325,12 +329,11 @@ impl Job {
     ///
     /// [`process_ids`](Self::process_ids) followed by
     /// [`find_process`](Self::find_process) per id is the same answer for a
-    /// quadratic price: `find_process` scans `processes` linearly and takes
-    /// the lock again for each one, so a walk of a job with `n` members costs
-    /// `n` locks and `n^2/2` comparisons. Anything that wants every member
+    /// higher price: `find_process` takes the lock again for each one, so a
+    /// walk of a job with `n` members costs `n` locks and `n` lookups. Anything that wants every member
     /// wants this.
     pub fn processes(&self) -> Vec<Arc<Process>> {
-        self.inner.lock().processes.clone()
+        self.inner.lock().processes.values().cloned().collect()
     }
 
     /// The child Jobs themselves, under ONE lock, for the same reason
@@ -391,7 +394,10 @@ impl Task for Job {
                 return;
             }
             inner.killed = true;
-            (inner.children.clone(), inner.processes.clone())
+            (
+                inner.children.clone(),
+                inner.processes.values().cloned().collect::<Vec<_>>(),
+            )
         };
         if children.is_empty() && processes.is_empty() {
             self.terminate();
@@ -1037,6 +1043,24 @@ mod emptiness_tests {
         assert_eq!(job_signals(&job), Signal::JOB_NO_JOBS);
         proc.exit(0);
         assert_eq!(job_signals(&job), ALL);
+    }
+
+    /// The members are kept by KoID: each is found, a leaver is gone and
+    /// nobody else with it, and the list comes out in KoID order.
+    #[test]
+    fn members_are_found_and_removed_by_koid() {
+        let root = Job::root();
+        let job = root.create_child().unwrap();
+        let procs: Vec<_> = (0..5).map(|i| Process::create(&job, &alloc::format!("p{}", i)).unwrap()).collect();
+        for p in &procs {
+            assert!(Arc::ptr_eq(&job.find_process(p.id()).unwrap(), p));
+        }
+        procs[2].exit(0);
+        assert!(job.find_process(procs[2].id()).is_none());
+        let ids: Vec<KoID> = procs.iter().map(|p| p.id()).filter(|&id| id != procs[2].id()).collect();
+        assert_eq!(job.process_ids(), ids);
+        assert_eq!(job.processes().len(), 4);
+        assert!(root.find_process(procs[4].id()).is_some(), "found from above");
     }
 
     #[test]

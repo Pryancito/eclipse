@@ -105,6 +105,7 @@ impl DrmFileState {
     }
 
     fn blank(minor: u32, lessee: bool) -> Arc<Self> {
+        LIVE_FILES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Arc::new(Self {
             atomic_client: AtomicBool::new(false),
             universal_planes: AtomicBool::new(false),
@@ -334,8 +335,18 @@ pub enum EventRead {
     Read(usize),
 }
 
+/// How many [`DrmFileState`]s exist: DRM files open somewhere, or kept by
+/// something that still names them. With none, no exiting process can have
+/// left one behind in another, and the exit hook's search of every live
+/// process for one (`file_inherit`) is skipped. That search ran on every
+/// exit of every process: a chain of 5600 vfork children took 35 s to unwind
+/// (stress-ng `vforkmany` hung).
+pub(super) static LIVE_FILES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for DrmFileState {
     fn drop(&mut self) {
+        LIVE_FILES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         // Linux destroys pending events when the drm_file closes. Timer jobs
         // hold only a Weak to us; drain any that still name this file so a
         // later tick does not clear FLIP_EVENT_PENDING for a stranger's flip.
