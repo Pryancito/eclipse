@@ -20,6 +20,7 @@
 //! | [`motor`] | la rejilla de `alacritty_terminal` y la pty |
 //! | [`interprete`] | lo que hay que meterle a bash para que emita las marcas |
 //! | [`vista`] | que filas se pintan y cual es un bloque plegado |
+//! | [`ia`] | gemma4: explica un error o PROPONE una orden, que no se ejecuta sola |
 //!
 //! Lo que **no** hay todavia: ventana, letras, colores, paneles y la IA. Van en
 //! sus tandas, y las dos primeras dependen de que LunUI sepa abrir una ventana
@@ -34,12 +35,14 @@
 //! y escupe sus bloques, que es la unica demostracion que se puede enseñar hoy.
 
 pub mod bloques;
+pub mod ia;
 pub mod interprete;
 pub mod marcas;
 pub mod motor;
 pub mod vista;
 
 pub use bloques::{Bloque, Fase, Registro};
+pub use ia::{Pregunta, Propuesta, Respuesta};
 pub use marcas::{Escaner, Marca};
 pub use motor::{Ajustes, Motor, Tamano};
 pub use vista::{Fila, Resumen, Vista};

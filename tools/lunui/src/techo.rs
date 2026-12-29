@@ -16,18 +16,22 @@
 //! tambien del hilo de la interfaz. Por eso el fotograma no viaja directo al
 //! compositor: se queda en la superficie y lo entrega [`Techo::presentar`].
 
-use crate::plataforma::{Boton, Error, Panel, Puntero};
+use crate::plataforma::{Boton, Error, Panel, Puntero, Tecla};
 use crate::superficie::Superficie;
+use crate::teclas;
 use ferroui_base::input::raw::{
-    IRawInputEventArgs, RawMouseWheelEventArgs, RawPointerEventArgs, RawPointerEventType,
+    IRawInputEventArgs, RawKeyEventArgs, RawKeyEventType, RawMouseWheelEventArgs,
+    RawPointerEventArgs, RawPointerEventType, RawTextInputEventArgs,
 };
 use ferroui_base::input::{
-    IInputDevice, IInputRoot, MouseDevice, Pointer, PointerType, RawInputModifiers,
+    IInputDevice, IInputRoot, IKeyboardDevice, KeyDeviceType, MouseDevice, PhysicalKey, Pointer,
+    PointerType, RawInputModifiers,
 };
 use ferroui_base::platform::surfaces::IPlatformRenderSurface;
 use ferroui_base::platform::{ICursorImpl, IOptionalFeatureProvider};
 use ferroui_base::reactive::IDisposable;
 use ferroui_base::rendering::composition::Compositor;
+use ferroui_base::{FerroLocator, LocatorExtensions};
 use ferroui_base::{PixelPoint, Point, Rect, Size, Vector};
 use ferroui_controls::platform::{IPlatformHandle, IPopupImpl, ITopLevelImpl};
 use ferroui_controls::{
@@ -78,6 +82,9 @@ pub struct Techo {
     /// su puntero, como en las plataformas de escritorio, porque la captura y
     /// la cuenta de clics son de la ventana.
     raton: Rc<MouseDevice>,
+    /// El teclado tal como lo ve FerroUI, que es el del localizador: uno por
+    /// programa, como en cualquier escritorio.
+    teclado: RefCell<Option<Rc<dyn IKeyboardDevice>>>,
     /// Desde cuando se cuentan las marcas de tiempo de los eventos. FerroUI las
     /// quiere en milisegundos y crecientes, no en una hora del dia.
     empezo: Instant,
@@ -106,6 +113,7 @@ impl Techo {
                 PointerType::Mouse,
                 true,
             )),
+            teclado: RefCell::new(None),
             empezo: Instant::now(),
             soltado: Cell::new(false),
         })
@@ -218,6 +226,107 @@ impl Techo {
             repartidos += 1;
         }
         repartidos
+    }
+
+    /// Reparte a FerroUI lo que el teclado ha hecho sobre el panel.
+    ///
+    /// Cada tecla que escribe manda **dos** eventos, como en cualquier
+    /// plataforma: el de la tecla (que es lo que ve un atajo) y el del texto
+    /// (que es lo que acaba en un campo). Y el segundo solo si el primero no se
+    /// lo quedo nadie, o un `Ctrl+V` escribiria una `v`.
+    pub fn repartir_teclas(&self, eventos: &[Tecla]) -> usize {
+        let (Some(raiz), Some(entrada)) =
+            (self.raiz.borrow().clone(), self.entrada.borrow().clone())
+        else {
+            return 0;
+        };
+        let device = self.dispositivo_de_teclado();
+        let tiempo = self.empezo.elapsed().as_millis() as u64;
+
+        let mut repartidos = 0;
+        for evento in eventos {
+            match evento {
+                Tecla::Pulsa {
+                    simbolo,
+                    texto,
+                    modificadores,
+                    ..
+                } => {
+                    let tecla = simbolo.map(teclas::tecla_logica).unwrap_or_default();
+                    let args = Rc::new(RawKeyEventArgs::new(
+                        device.clone(),
+                        tiempo,
+                        raiz.clone(),
+                        RawKeyEventType::KeyDown,
+                        tecla,
+                        teclas::modificadores_de(*modificadores),
+                        // La tecla fisica (la posicion en el teclado, para un
+                        // atajo que no mire la disposicion) todavia no se
+                        // traduce: es otra tabla y va en su tanda.
+                        PhysicalKey::None,
+                        simbolo.map(|s| s.to_string()),
+                        KeyDeviceType::Keyboard,
+                    ));
+                    entrada(args.clone() as Rc<dyn IRawInputEventArgs>);
+                    repartidos += 1;
+                    // El texto solo si la tecla no se la quedo nadie: con
+                    // `Ctrl+V` atendido, mandar el texto escribiria una `v`.
+                    if let (Some(texto), false) = (texto, args.handled()) {
+                        let args: Rc<dyn IRawInputEventArgs> = Rc::new(RawTextInputEventArgs::new(
+                            device.clone(),
+                            tiempo,
+                            raiz.clone(),
+                            texto,
+                        ));
+                        entrada(args);
+                        repartidos += 1;
+                    }
+                }
+                Tecla::Suelta {
+                    simbolo,
+                    modificadores,
+                    ..
+                } => {
+                    let tecla = simbolo.map(teclas::tecla_logica).unwrap_or_default();
+                    let args: Rc<dyn IRawInputEventArgs> = Rc::new(RawKeyEventArgs::new(
+                        device.clone(),
+                        tiempo,
+                        raiz.clone(),
+                        RawKeyEventType::KeyUp,
+                        tecla,
+                        teclas::modificadores_de(*modificadores),
+                        PhysicalKey::None,
+                        simbolo.map(|s| s.to_string()),
+                        KeyDeviceType::Keyboard,
+                    ));
+                    entrada(args);
+                    repartidos += 1;
+                }
+                // Perder el teclado es perder el foco: si no se avisa, el
+                // cursor se queda parpadeando en un campo que ya no escribe.
+                Tecla::Foco(false) => {
+                    if let Some(perdido) = self.foco_perdido.borrow().clone() {
+                        perdido();
+                        repartidos += 1;
+                    }
+                }
+                Tecla::Foco(true) => {}
+            }
+        }
+        repartidos
+    }
+
+    /// El teclado del localizador, pedido la primera vez que hace falta.
+    ///
+    /// No se pide al construir el techo porque un techo se puede montar antes
+    /// de que la plataforma haya registrado sus servicios.
+    fn dispositivo_de_teclado(&self) -> Rc<dyn IInputDevice> {
+        let mut guardado = self.teclado.borrow_mut();
+        if guardado.is_none() {
+            *guardado = Some(FerroLocator::current().get_required_service::<dyn IKeyboardDevice>());
+        }
+        let teclado = guardado.clone().expect("acabamos de ponerlo");
+        teclado as Rc<dyn IInputDevice>
     }
 
     pub fn presentar(&self) -> Result<bool, Error> {

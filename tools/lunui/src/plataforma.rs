@@ -18,6 +18,7 @@
 //! `ITopLevelImpl` de FerroUI, para que lo que se pinte sean sus controles y no
 //! un color plano, es la tanda siguiente.
 
+use crate::teclas::Teclado;
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -32,10 +33,11 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use std::io::Read;
 use std::time::{Duration, Instant};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
-use wayland_client::{Connection, EventQueue, QueueHandle};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle};
 
 /// Que borde de la pantalla ocupa el panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +140,55 @@ pub enum Puntero {
     },
 }
 
+/// Si el panel quiere teclado, y con que ganas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Teclas {
+    /// Ninguno: un clic en la barra no le roba las teclas a la ventana en la
+    /// que se estaba escribiendo. Es lo que quiere `lunarbar`.
+    No,
+    /// El compositor le da el teclado **cuando se le pulsa**. Para una ventana
+    /// que ya esta ahi y a la que se va con el raton.
+    CuandoHagaFalta,
+    /// El panel se queda el teclado desde que aparece, y nadie mas escribe
+    /// mientras este. Es lo que hace un lanzador tipo dmenu, y lo que quiere
+    /// `lunarrun`: se abre, se escribe, se cierra.
+    Siempre,
+}
+
+impl Teclas {
+    fn interactividad(self) -> KeyboardInteractivity {
+        match self {
+            Teclas::No => KeyboardInteractivity::None,
+            Teclas::CuandoHagaFalta => KeyboardInteractivity::OnDemand,
+            Teclas::Siempre => KeyboardInteractivity::Exclusive,
+        }
+    }
+}
+
+/// Lo que el teclado hace sobre el panel.
+///
+/// El codigo es el de evdev, el mismo que usa `wl_keyboard.key`; el simbolo y el
+/// texto salen ya resueltos con el mapa del compositor
+/// ([`crate::teclas`]), porque resolverlos necesita los modificadores de **ese**
+/// momento y guardar el evento para luego los perderia.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tecla {
+    Pulsa {
+        codigo: u32,
+        simbolo: Option<kbvm::Keysym>,
+        /// Lo que escribe, si escribe algo.
+        texto: Option<String>,
+        modificadores: u32,
+    },
+    Suelta {
+        codigo: u32,
+        simbolo: Option<kbvm::Keysym>,
+        modificadores: u32,
+    },
+    /// El compositor nos ha dado o quitado el teclado.
+    Foco(bool),
+}
+
 /// Lo que puede salir mal al abrir un panel.
 #[derive(Debug)]
 pub enum Error {
@@ -174,6 +225,18 @@ struct Estado {
     shm: Shm,
     /// El raton del asiento, mientras el asiento tenga uno.
     puntero: Option<wl_pointer::WlPointer>,
+    /// El teclado del asiento, si el panel lo pidio.
+    teclado_wl: Option<wl_keyboard::WlKeyboard>,
+    /// El mapa de teclado que mando el compositor, ya leido.
+    teclado: Option<Teclado>,
+    /// Lo que el teclado ha hecho desde el ultimo bombeo.
+    teclas: Vec<Tecla>,
+    /// Si el panel pidio teclado.
+    quiere_teclas: bool,
+    /// Si el compositor nos ha dado **el teclado**, que no es lo mismo que
+    /// tener su mapa: el mapa llega al crear el objeto y el foco cuando el
+    /// compositor decide, y **una tecla pulsada sin foco se pierde**.
+    foco_de_teclas: bool,
     /// Lo que el raton ha hecho desde el ultimo bombeo, en orden. Lo vacia
     /// quien lo atiende: aqui solo se apunta, porque un manejador de sctk no
     /// puede llamar a FerroUI (no tiene el techo a mano, y FerroUI puede querer
@@ -206,6 +269,16 @@ impl Panel {
     /// alto de una barra horizontal o el ancho de una vertical, y la otra
     /// medida la pone la pantalla.
     pub fn abrir(nombre: &str, borde: Borde, grosor: u32) -> Result<Panel, Error> {
+        Panel::abrir_con(nombre, borde, grosor, Teclas::No)
+    }
+
+    /// Como [`Panel::abrir`], diciendo ademas si el panel quiere teclado.
+    pub fn abrir_con(
+        nombre: &str,
+        borde: Borde,
+        grosor: u32,
+        teclas: Teclas,
+    ) -> Result<Panel, Error> {
         let conexion =
             Connection::connect_to_env().map_err(|e| Error::SinCompositor(e.to_string()))?;
         let (globals, cola) = registry_queue_init::<Estado>(&conexion)
@@ -231,9 +304,10 @@ impl Panel {
         // La zona exclusiva es lo que hace que las ventanas maximizadas no se
         // metan debajo de la barra. Es el grosor, no la medida entera.
         capa.set_exclusive_zone(grosor as i32);
-        // El panel no se queda el teclado: un clic en la barra no debe robarle
-        // las teclas a la ventana en la que se estaba escribiendo.
-        capa.set_keyboard_interactivity(KeyboardInteractivity::None);
+        // Quien se queda el teclado lo decide el programa: una barra no debe
+        // robarle las teclas a la ventana en la que se estaba escribiendo, y un
+        // cajetin donde se escribe no sirve de nada sin ellas.
+        capa.set_keyboard_interactivity(teclas.interactividad());
         // Un primer commit SIN buffer es lo que mapea la superficie; el
         // compositor contesta con la configuracion, y solo entonces se pinta.
         capa.commit();
@@ -245,6 +319,11 @@ impl Panel {
             shm,
             puntero: None,
             puntero_eventos: Vec::new(),
+            teclado_wl: None,
+            teclado: None,
+            teclas: Vec::new(),
+            quiere_teclas: teclas != Teclas::No,
+            foco_de_teclas: false,
             capa,
             medida: None,
             escala: 1,
@@ -371,6 +450,28 @@ impl Panel {
         self.estado.puntero.is_some()
     }
 
+    /// Se lleva lo que el teclado ha hecho desde la ultima vez.
+    pub fn eventos_de_teclas(&mut self) -> Vec<Tecla> {
+        std::mem::take(&mut self.estado.teclas)
+    }
+
+    /// Si ya tenemos el mapa de teclado del compositor.
+    ///
+    /// Tener el mapa **no** es tener el teclado: para saber si las teclas van a
+    /// llegar, [`Panel::tiene_foco_de_teclas`].
+    pub fn tiene_teclado(&self) -> bool {
+        self.estado.teclado.is_some()
+    }
+
+    /// Si el compositor nos ha dado el teclado ahora mismo.
+    ///
+    /// Lo que se pulse antes de esto **se pierde**, sin error y sin rastro, asi
+    /// que un programa que abre una ventana para escribir tiene que esperar a
+    /// que esto sea cierto antes de dar por hecho que llega nada.
+    pub fn tiene_foco_de_teclas(&self) -> bool {
+        self.estado.foco_de_teclas
+    }
+
     /// Se lleva lo que el raton ha hecho desde la ultima vez.
     ///
     /// Se vacia: quien lo pide es quien lo va a repartir, y dejarlo detras solo
@@ -473,10 +574,14 @@ impl SeatHandler for Estado {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
-        // Solo el raton: el teclado de sctk pide xkbcommon, que es C, y el
-        // panel de todas formas no se queda las teclas.
         if capability == Capability::Pointer && self.puntero.is_none() {
             self.puntero = self.seat_state.get_pointer(qh, &seat).ok();
+        }
+        // El teclado NO se pide a sctk: su modulo de teclado va por xkbcommon,
+        // que es C. El objeto se pide pelado y el mapa lo lee `crate::teclas`
+        // con kbvm, que es Rust puro.
+        if capability == Capability::Keyboard && self.quiere_teclas && self.teclado_wl.is_none() {
+            self.teclado_wl = Some(seat.get_keyboard(qh, DatosDeTeclado));
         }
     }
 
@@ -487,6 +592,13 @@ impl SeatHandler for Estado {
         _: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        if capability == Capability::Keyboard {
+            if let Some(teclado) = self.teclado_wl.take() {
+                teclado.release();
+            }
+            self.teclado = None;
+            self.teclas.push(Tecla::Foco(false));
+        }
         if capability == Capability::Pointer {
             if let Some(puntero) = self.puntero.take() {
                 puntero.release();
@@ -540,6 +652,87 @@ impl PointerHandler for Estado {
             if let Some(apuntado) = apuntado {
                 self.puntero_eventos.push(apuntado);
             }
+        }
+    }
+}
+
+/// Los datos del objeto de teclado. Son un tipo propio para que el reparto de
+/// eventos de este objeto sea el de aqui abajo y no el generico de
+/// smithay-client-toolkit, que es el que pediria xkbcommon.
+struct DatosDeTeclado;
+
+impl Dispatch<wl_keyboard::WlKeyboard, DatosDeTeclado> for Estado {
+    fn event(
+        estado: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        evento: wl_keyboard::Event,
+        _: &DatosDeTeclado,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match evento {
+            wl_keyboard::Event::Keymap { format, fd, size } => {
+                // El unico formato que existe es el de XKB en texto; de
+                // `NoKeymap` no se puede sacar nada.
+                if !matches!(format.into_result(), Ok(wl_keyboard::KeymapFormat::XkbV1)) {
+                    return;
+                }
+                let mut mapa = vec![0u8; size as usize];
+                let mut fichero = std::fs::File::from(fd);
+                if fichero.read_exact(&mut mapa).is_err() {
+                    return;
+                }
+                // El mapa viene terminado en cero, y kbvm no quiere el cero.
+                while mapa.last() == Some(&0) {
+                    mapa.pop();
+                }
+                estado.teclado = Teclado::del_mapa(&mapa);
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                if let Some(teclado) = &mut estado.teclado {
+                    teclado.modificadores(mods_depressed, mods_latched, mods_locked, group);
+                }
+            }
+            wl_keyboard::Event::Key { key, state, .. } => {
+                let Some(teclado) = &estado.teclado else {
+                    // Sin mapa no se sabe que tecla es: callarse es mejor que
+                    // inventar una letra.
+                    return;
+                };
+                let simbolo = teclado.simbolo(key);
+                let modificadores = teclado.mascara();
+                let apuntado = match state.into_result() {
+                    Ok(wl_keyboard::KeyState::Pressed) => Tecla::Pulsa {
+                        codigo: key,
+                        simbolo,
+                        texto: teclado.texto(key),
+                        modificadores,
+                    },
+                    Ok(wl_keyboard::KeyState::Released) => Tecla::Suelta {
+                        codigo: key,
+                        simbolo,
+                        modificadores,
+                    },
+                    _ => return,
+                };
+                estado.teclas.push(apuntado);
+            }
+            wl_keyboard::Event::Enter { .. } => {
+                estado.foco_de_teclas = true;
+                estado.teclas.push(Tecla::Foco(true));
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                estado.foco_de_teclas = false;
+                estado.teclas.push(Tecla::Foco(false));
+            }
+            // El repetido de teclas lo lleva quien pinta, no esto.
+            _ => {}
         }
     }
 }

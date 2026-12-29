@@ -20,10 +20,14 @@
 //!   [`Techo::presentar`](crate::techo::Techo::presentar) desde el hilo de la
 //!   interfaz, que es el unico que puede tocar el `wl_surface`.
 
-use crate::plataforma::{Borde, Error, Panel};
+use crate::plataforma::{Borde, Error, Panel, Teclas};
 use crate::techo::Techo;
+use ferroui_base::input::platform::{KeyGestureFormatInfo, PlatformHotkeyConfiguration};
+use ferroui_base::input::StandardCursorType;
 use ferroui_base::input::{IKeyboardDevice, KeyboardDevice};
-use ferroui_base::platform::{DefaultPlatformSettings, IPlatformSettings};
+use ferroui_base::platform::{
+    DefaultPlatformSettings, ICursorFactory, ICursorImpl, IPlatformSettings,
+};
 use ferroui_base::rendering::composition::Compositor;
 use ferroui_base::rendering::{IRenderLoop, IRenderTimer, RenderLoop, SleepLoopRenderTimer};
 use ferroui_base::threading::Dispatcher;
@@ -81,6 +85,37 @@ impl IWindowingPlatform for PlataformaDeVentanas {
     }
 }
 
+/// Un cursor del raton, por ahora solo su nombre.
+///
+/// Cambiar la forma del puntero en Wayland es `wl_pointer.set_cursor` con una
+/// superficie pintada con la imagen del cursor, o el protocolo
+/// `cursor-shape-v1` donde lo haya. Ninguna de las dos esta hecha todavia, asi
+/// que el puntero se queda con la flecha del compositor; lo que importa es que
+/// un control que pide un cursor **no se caiga**, que es lo que pasaba.
+struct Cursor(
+    /// Que forma se pidio. No se usa todavia, y se guarda porque es lo que
+    /// habra que pintar cuando el puntero tenga forma.
+    #[allow(dead_code)]
+    StandardCursorType,
+);
+
+impl ICursorImpl for Cursor {
+    fn dispose(&self) {}
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// La fabrica de cursores de la plataforma.
+struct Cursores;
+
+impl ICursorFactory for Cursores {
+    fn get_cursor(&self, tipo: StandardCursorType) -> Rc<dyn ICursorImpl> {
+        Rc::new(Cursor(tipo))
+    }
+}
+
 /// Como se arranca la plataforma.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opciones {
@@ -108,6 +143,8 @@ fn iniciar(opciones: Opciones) {
     let plataforma: Rc<dyn IWindowingPlatform> = Rc::new(PlataformaDeVentanas);
 
     FerroLocator::current_mutable()
+        .bind::<dyn ICursorFactory>()
+        .to_constant(Rc::new(Cursores) as Rc<dyn ICursorFactory>)
         .bind::<dyn IPlatformSettings>()
         .to_singleton::<DefaultPlatformSettings>(|instancia| instancia)
         .bind::<dyn IKeyboardDevice>()
@@ -115,7 +152,20 @@ fn iniciar(opciones: Opciones) {
         .bind::<Arc<dyn IRenderLoop>>()
         .to_constant(Rc::new(reparto))
         .bind::<dyn IWindowingPlatform>()
-        .to_constant(plataforma);
+        .to_constant(plataforma)
+        // Los atajos del sistema (copiar, pegar, ir a la palabra siguiente) y
+        // como se escriben los nombres de las teclas. Sin esto un campo de
+        // texto se cae al construirse, porque los pide al nacer.
+        .bind_to_self_singleton::<PlatformHotkeyConfiguration>()
+        .bind_to_self(Rc::new(KeyGestureFormatInfo::new(
+            Some(std::collections::HashMap::new()),
+            // En Linux la tecla de «comando» es la de Windows, y los nombres
+            // son los de siempre.
+            "Super",
+            "Ctrl",
+            "Alt",
+            "Shift",
+        )));
 
     let compositor = Compositor::new(None, false);
     COMPOSITOR.with(|slot| *slot.borrow_mut() = Some(compositor));
@@ -148,6 +198,8 @@ impl PanelMontado {
         self.techo.panel().borrow_mut().bombear(bloquear)?;
         let eventos = self.techo.panel().borrow_mut().eventos_del_puntero();
         self.techo.repartir_entrada(&eventos);
+        let teclas = self.techo.panel().borrow_mut().eventos_de_teclas();
+        self.techo.repartir_teclas(&teclas);
         Dispatcher::ui_thread().run_jobs(None);
         self.presentar()
     }
@@ -165,7 +217,20 @@ impl PanelMontado {
 /// pixeles logicos, que es en los que piensa FerroUI, y el panel se abre ya
 /// configurado por el compositor.
 pub fn montar(nombre: &str, borde: Borde, grosor: u32) -> Result<PanelMontado, Error> {
-    let panel = Panel::abrir(nombre, borde, grosor)?;
+    montar_con(nombre, borde, grosor, Teclas::No)
+}
+
+/// Como [`montar`], diciendo ademas si el panel quiere teclado.
+///
+/// Una barra no lo quiere, porque le robaria las teclas a la ventana en la que
+/// se estaba escribiendo; un cajetin como el de `lunarrun` no sirve sin el.
+pub fn montar_con(
+    nombre: &str,
+    borde: Borde,
+    grosor: u32,
+    teclas: Teclas,
+) -> Result<PanelMontado, Error> {
+    let panel = Panel::abrir_con(nombre, borde, grosor, teclas)?;
     let techo = Techo::new(panel, compositor());
     let raiz = EmbeddableControlRoot::with_impl(techo.clone());
     raiz.prepare();
