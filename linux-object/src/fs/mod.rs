@@ -322,8 +322,8 @@ pub(crate) use file::store_through_mapping;
 #[cfg(test)]
 pub(crate) use file::{cache_overlay_write, REGISTRY_TEST_LOCK};
 pub use file::{
-    cache_truncate, fs_grow_error, resize_cached, sync_page_cache, sync_shared_file_vmo, File,
-    FileWatch, OpenFlags, PollEvents, SeekFrom, WriteTurn,
+    cache_truncate, fs_grow_error, punch_cached, resize_cached, sync_page_cache,
+    sync_shared_file_vmo, File, FileWatch, OpenFlags, PollEvents, SeekFrom, WriteTurn,
 };
 pub(crate) use file::{exec_cache_key, exec_cache_vmo, may_be_shared};
 pub use handle_fd::HandleFd;

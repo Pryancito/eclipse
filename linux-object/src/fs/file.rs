@@ -23,7 +23,7 @@ mod watch;
 pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
-pub use writeback::{resize_cached, sync_page_cache, sync_shared_file_vmo};
+pub use writeback::{punch_cached, resize_cached, sync_page_cache, sync_shared_file_vmo};
 
 bitflags::bitflags! {
     /// File open flags
