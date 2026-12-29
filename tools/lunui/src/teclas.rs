@@ -19,7 +19,7 @@
 //! preguntar que simbolos da una tecla con esos modificadores, y convertir el
 //! simbolo en texto.
 
-use ferroui_base::input::{Key, RawInputModifiers};
+use ferroui_base::input::{Key, PhysicalKey, RawInputModifiers};
 use kbvm::lookup::LookupTable;
 use kbvm::xkb::compose::{ComposeTable, FeedResult, State as ComposeState};
 use kbvm::xkb::diagnostic::Diagnostic;
@@ -298,9 +298,266 @@ fn por_la_letra(simbolo: Keysym) -> Key {
     }
 }
 
+/// La tecla **fisica**: la posicion en el teclado, sin mirar la disposicion.
+///
+/// Es la otra mitad de [`tecla_logica`], y hace falta para lo que pregunta por
+/// la POSICION y no por la letra: las WASD de un juego siguen siendo el rombo
+/// de la izquierda en AZERTY, y un atajo que se eligio por donde cae la tecla
+/// no debe moverse al cambiar de mapa.
+///
+/// El codigo es el de evdev, el mismo que manda `wl_keyboard.key`, y los
+/// nombres de FerroUI son **los codigos del W3C**
+/// (<https://www.w3.org/TR/uievents-code/>). La tabla se genero de
+/// `/usr/include/linux/input-event-codes.h`, asi que cada numero lleva al lado
+/// el `KEY_*` del que salio: si alguno baila, se ve leyendo.
+///
+/// **Una tecla que no este en la tabla es [`PhysicalKey::None`]**, igual que en
+/// `tecla_logica`: hacer pasar una posicion por otra es peor que no saberla,
+/// porque un atajo acabaria disparando con la tecla de al lado.
+///
+/// `KEY_KPCOMMA` y `KEY_KPJPCOMMA` dan los dos `NumPadComma`, y `KEY_WWW` y
+/// `KEY_HOMEPAGE` los dos `BrowserHome`: en el W3C esas parejas son una sola
+/// tecla, y los teclados que las traen no traen las dos.
+pub fn tecla_fisica(codigo: u32) -> PhysicalKey {
+    match codigo {
+        1 => PhysicalKey::Escape,               // KEY_ESC
+        2 => PhysicalKey::Digit1,               // KEY_1
+        3 => PhysicalKey::Digit2,               // KEY_2
+        4 => PhysicalKey::Digit3,               // KEY_3
+        5 => PhysicalKey::Digit4,               // KEY_4
+        6 => PhysicalKey::Digit5,               // KEY_5
+        7 => PhysicalKey::Digit6,               // KEY_6
+        8 => PhysicalKey::Digit7,               // KEY_7
+        9 => PhysicalKey::Digit8,               // KEY_8
+        10 => PhysicalKey::Digit9,              // KEY_9
+        11 => PhysicalKey::Digit0,              // KEY_0
+        12 => PhysicalKey::Minus,               // KEY_MINUS
+        13 => PhysicalKey::Equal,               // KEY_EQUAL
+        14 => PhysicalKey::Backspace,           // KEY_BACKSPACE
+        15 => PhysicalKey::Tab,                 // KEY_TAB
+        16 => PhysicalKey::Q,                   // KEY_Q
+        17 => PhysicalKey::W,                   // KEY_W
+        18 => PhysicalKey::E,                   // KEY_E
+        19 => PhysicalKey::R,                   // KEY_R
+        20 => PhysicalKey::T,                   // KEY_T
+        21 => PhysicalKey::Y,                   // KEY_Y
+        22 => PhysicalKey::U,                   // KEY_U
+        23 => PhysicalKey::I,                   // KEY_I
+        24 => PhysicalKey::O,                   // KEY_O
+        25 => PhysicalKey::P,                   // KEY_P
+        26 => PhysicalKey::BracketLeft,         // KEY_LEFTBRACE
+        27 => PhysicalKey::BracketRight,        // KEY_RIGHTBRACE
+        28 => PhysicalKey::Enter,               // KEY_ENTER
+        29 => PhysicalKey::ControlLeft,         // KEY_LEFTCTRL
+        30 => PhysicalKey::A,                   // KEY_A
+        31 => PhysicalKey::S,                   // KEY_S
+        32 => PhysicalKey::D,                   // KEY_D
+        33 => PhysicalKey::F,                   // KEY_F
+        34 => PhysicalKey::G,                   // KEY_G
+        35 => PhysicalKey::H,                   // KEY_H
+        36 => PhysicalKey::J,                   // KEY_J
+        37 => PhysicalKey::K,                   // KEY_K
+        38 => PhysicalKey::L,                   // KEY_L
+        39 => PhysicalKey::Semicolon,           // KEY_SEMICOLON
+        40 => PhysicalKey::Quote,               // KEY_APOSTROPHE
+        41 => PhysicalKey::Backquote,           // KEY_GRAVE
+        42 => PhysicalKey::ShiftLeft,           // KEY_LEFTSHIFT
+        43 => PhysicalKey::Backslash,           // KEY_BACKSLASH
+        44 => PhysicalKey::Z,                   // KEY_Z
+        45 => PhysicalKey::X,                   // KEY_X
+        46 => PhysicalKey::C,                   // KEY_C
+        47 => PhysicalKey::V,                   // KEY_V
+        48 => PhysicalKey::B,                   // KEY_B
+        49 => PhysicalKey::N,                   // KEY_N
+        50 => PhysicalKey::M,                   // KEY_M
+        51 => PhysicalKey::Comma,               // KEY_COMMA
+        52 => PhysicalKey::Period,              // KEY_DOT
+        53 => PhysicalKey::Slash,               // KEY_SLASH
+        54 => PhysicalKey::ShiftRight,          // KEY_RIGHTSHIFT
+        55 => PhysicalKey::NumPadMultiply,      // KEY_KPASTERISK
+        56 => PhysicalKey::AltLeft,             // KEY_LEFTALT
+        57 => PhysicalKey::Space,               // KEY_SPACE
+        58 => PhysicalKey::CapsLock,            // KEY_CAPSLOCK
+        59 => PhysicalKey::F1,                  // KEY_F1
+        60 => PhysicalKey::F2,                  // KEY_F2
+        61 => PhysicalKey::F3,                  // KEY_F3
+        62 => PhysicalKey::F4,                  // KEY_F4
+        63 => PhysicalKey::F5,                  // KEY_F5
+        64 => PhysicalKey::F6,                  // KEY_F6
+        65 => PhysicalKey::F7,                  // KEY_F7
+        66 => PhysicalKey::F8,                  // KEY_F8
+        67 => PhysicalKey::F9,                  // KEY_F9
+        68 => PhysicalKey::F10,                 // KEY_F10
+        69 => PhysicalKey::NumLock,             // KEY_NUMLOCK
+        70 => PhysicalKey::ScrollLock,          // KEY_SCROLLLOCK
+        71 => PhysicalKey::NumPad7,             // KEY_KP7
+        72 => PhysicalKey::NumPad8,             // KEY_KP8
+        73 => PhysicalKey::NumPad9,             // KEY_KP9
+        74 => PhysicalKey::NumPadSubtract,      // KEY_KPMINUS
+        75 => PhysicalKey::NumPad4,             // KEY_KP4
+        76 => PhysicalKey::NumPad5,             // KEY_KP5
+        77 => PhysicalKey::NumPad6,             // KEY_KP6
+        78 => PhysicalKey::NumPadAdd,           // KEY_KPPLUS
+        79 => PhysicalKey::NumPad1,             // KEY_KP1
+        80 => PhysicalKey::NumPad2,             // KEY_KP2
+        81 => PhysicalKey::NumPad3,             // KEY_KP3
+        82 => PhysicalKey::NumPad0,             // KEY_KP0
+        83 => PhysicalKey::NumPadDecimal,       // KEY_KPDOT
+        85 => PhysicalKey::Lang5,               // KEY_ZENKAKUHANKAKU
+        86 => PhysicalKey::IntlBackslash,       // KEY_102ND
+        87 => PhysicalKey::F11,                 // KEY_F11
+        88 => PhysicalKey::F12,                 // KEY_F12
+        89 => PhysicalKey::IntlRo,              // KEY_RO
+        90 => PhysicalKey::Lang3,               // KEY_KATAKANA
+        91 => PhysicalKey::Lang4,               // KEY_HIRAGANA
+        92 => PhysicalKey::Convert,             // KEY_HENKAN
+        93 => PhysicalKey::KanaMode,            // KEY_KATAKANAHIRAGANA
+        94 => PhysicalKey::NonConvert,          // KEY_MUHENKAN
+        95 => PhysicalKey::NumPadComma,         // KEY_KPJPCOMMA
+        96 => PhysicalKey::NumPadEnter,         // KEY_KPENTER
+        97 => PhysicalKey::ControlRight,        // KEY_RIGHTCTRL
+        98 => PhysicalKey::NumPadDivide,        // KEY_KPSLASH
+        99 => PhysicalKey::PrintScreen,         // KEY_SYSRQ
+        100 => PhysicalKey::AltRight,           // KEY_RIGHTALT
+        102 => PhysicalKey::Home,               // KEY_HOME
+        103 => PhysicalKey::ArrowUp,            // KEY_UP
+        104 => PhysicalKey::PageUp,             // KEY_PAGEUP
+        105 => PhysicalKey::ArrowLeft,          // KEY_LEFT
+        106 => PhysicalKey::ArrowRight,         // KEY_RIGHT
+        107 => PhysicalKey::End,                // KEY_END
+        108 => PhysicalKey::ArrowDown,          // KEY_DOWN
+        109 => PhysicalKey::PageDown,           // KEY_PAGEDOWN
+        110 => PhysicalKey::Insert,             // KEY_INSERT
+        111 => PhysicalKey::Delete,             // KEY_DELETE
+        113 => PhysicalKey::AudioVolumeMute,    // KEY_MUTE
+        114 => PhysicalKey::AudioVolumeDown,    // KEY_VOLUMEDOWN
+        115 => PhysicalKey::AudioVolumeUp,      // KEY_VOLUMEUP
+        116 => PhysicalKey::Power,              // KEY_POWER
+        117 => PhysicalKey::NumPadEqual,        // KEY_KPEQUAL
+        119 => PhysicalKey::Pause,              // KEY_PAUSE
+        121 => PhysicalKey::NumPadComma,        // KEY_KPCOMMA
+        122 => PhysicalKey::Lang1,              // KEY_HANGEUL
+        123 => PhysicalKey::Lang2,              // KEY_HANJA
+        124 => PhysicalKey::IntlYen,            // KEY_YEN
+        125 => PhysicalKey::MetaLeft,           // KEY_LEFTMETA
+        126 => PhysicalKey::MetaRight,          // KEY_RIGHTMETA
+        127 => PhysicalKey::ContextMenu,        // KEY_COMPOSE
+        128 => PhysicalKey::BrowserStop,        // KEY_STOP
+        129 => PhysicalKey::Again,              // KEY_AGAIN
+        130 => PhysicalKey::Props,              // KEY_PROPS
+        131 => PhysicalKey::Undo,               // KEY_UNDO
+        132 => PhysicalKey::Select,             // KEY_FRONT
+        133 => PhysicalKey::Copy,               // KEY_COPY
+        134 => PhysicalKey::Open,               // KEY_OPEN
+        135 => PhysicalKey::Paste,              // KEY_PASTE
+        136 => PhysicalKey::Find,               // KEY_FIND
+        137 => PhysicalKey::Cut,                // KEY_CUT
+        138 => PhysicalKey::Help,               // KEY_HELP
+        140 => PhysicalKey::LaunchApp2,         // KEY_CALC
+        142 => PhysicalKey::Sleep,              // KEY_SLEEP
+        143 => PhysicalKey::WakeUp,             // KEY_WAKEUP
+        150 => PhysicalKey::BrowserHome,        // KEY_WWW
+        155 => PhysicalKey::LaunchMail,         // KEY_MAIL
+        156 => PhysicalKey::BrowserFavorites,   // KEY_BOOKMARKS
+        157 => PhysicalKey::LaunchApp1,         // KEY_COMPUTER
+        158 => PhysicalKey::BrowserBack,        // KEY_BACK
+        159 => PhysicalKey::BrowserForward,     // KEY_FORWARD
+        161 => PhysicalKey::Eject,              // KEY_EJECTCD
+        163 => PhysicalKey::MediaTrackNext,     // KEY_NEXTSONG
+        164 => PhysicalKey::MediaPlayPause,     // KEY_PLAYPAUSE
+        165 => PhysicalKey::MediaTrackPrevious, // KEY_PREVIOUSSONG
+        166 => PhysicalKey::MediaStop,          // KEY_STOPCD
+        172 => PhysicalKey::BrowserHome,        // KEY_HOMEPAGE
+        173 => PhysicalKey::BrowserRefresh,     // KEY_REFRESH
+        179 => PhysicalKey::NumPadParenLeft,    // KEY_KPLEFTPAREN
+        180 => PhysicalKey::NumPadParenRight,   // KEY_KPRIGHTPAREN
+        183 => PhysicalKey::F13,                // KEY_F13
+        184 => PhysicalKey::F14,                // KEY_F14
+        185 => PhysicalKey::F15,                // KEY_F15
+        186 => PhysicalKey::F16,                // KEY_F16
+        187 => PhysicalKey::F17,                // KEY_F17
+        188 => PhysicalKey::F18,                // KEY_F18
+        189 => PhysicalKey::F19,                // KEY_F19
+        190 => PhysicalKey::F20,                // KEY_F20
+        191 => PhysicalKey::F21,                // KEY_F21
+        192 => PhysicalKey::F22,                // KEY_F22
+        193 => PhysicalKey::F23,                // KEY_F23
+        194 => PhysicalKey::F24,                // KEY_F24
+        217 => PhysicalKey::BrowserSearch,      // KEY_SEARCH
+        226 => PhysicalKey::MediaSelect,        // KEY_MEDIA
+        _ => PhysicalKey::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_tecla_fisica_es_la_posicion_y_no_la_letra() {
+        // Las WASD: en un teclado español y en uno AZERTY son los mismos
+        // codigos de evdev, y por eso un juego las pregunta asi.
+        assert_eq!(tecla_fisica(17), PhysicalKey::W);
+        assert_eq!(tecla_fisica(30), PhysicalKey::A);
+        assert_eq!(tecla_fisica(31), PhysicalKey::S);
+        assert_eq!(tecla_fisica(32), PhysicalKey::D);
+        // La tecla de la ñ es la de `;` de un teclado americano: la POSICION es
+        // Semicolon aunque escriba otra cosa, que es justo la diferencia con
+        // `tecla_logica`, que para esa misma tecla da `Key::None`.
+        assert_eq!(tecla_fisica(39), PhysicalKey::Semicolon);
+        // Y las dos de cada par se distinguen, que es lo que no puede hacer la
+        // tecla logica.
+        assert_eq!(tecla_fisica(29), PhysicalKey::ControlLeft);
+        assert_eq!(tecla_fisica(97), PhysicalKey::ControlRight);
+        assert_eq!(tecla_fisica(42), PhysicalKey::ShiftLeft);
+        assert_eq!(tecla_fisica(54), PhysicalKey::ShiftRight);
+        // El 1 de arriba no es el 1 del teclado numerico.
+        assert_eq!(tecla_fisica(2), PhysicalKey::Digit1);
+        assert_eq!(tecla_fisica(79), PhysicalKey::NumPad1);
+    }
+
+    #[test]
+    fn una_tecla_que_no_esta_en_la_tabla_no_se_hace_pasar_por_otra() {
+        // El 0 no es ninguna tecla (`KEY_RESERVED`), y los codigos de los
+        // botones del raton y de los mandos (0x100 en adelante) no son teclas
+        // del teclado: ninguno puede salir como una.
+        assert_eq!(tecla_fisica(0), PhysicalKey::None);
+        assert_eq!(tecla_fisica(0x110), PhysicalKey::None); // BTN_LEFT
+        assert_eq!(tecla_fisica(0x130), PhysicalKey::None); // BTN_SOUTH
+        assert_eq!(tecla_fisica(u32::MAX), PhysicalKey::None);
+    }
+
+    #[test]
+    fn ninguna_posicion_se_repite_salvo_las_dos_parejas_del_w3c() {
+        // Dos codigos distintos con la misma posicion serian dos teclas que un
+        // atajo no puede distinguir. Las unicas parejas que el W3C hace una
+        // sola tecla son las comas del numerico y las dos de inicio.
+        let mut vistas: std::collections::HashMap<PhysicalKey, Vec<u32>> =
+            std::collections::HashMap::new();
+        for codigo in 0..=0x2ff {
+            let p = tecla_fisica(codigo);
+            if p != PhysicalKey::None {
+                vistas.entry(p).or_default().push(codigo);
+            }
+        }
+        assert!(
+            vistas.len() >= 160,
+            "la tabla tiene {} posiciones",
+            vistas.len()
+        );
+        let mut repetidas: Vec<_> = vistas
+            .iter()
+            .filter(|(_, c)| c.len() > 1)
+            .map(|(p, c)| (*p, c.clone()))
+            .collect();
+        repetidas.sort();
+        let mut esperadas = vec![
+            (PhysicalKey::NumPadComma, vec![95, 121]),
+            (PhysicalKey::BrowserHome, vec![150, 172]),
+        ];
+        esperadas.sort();
+        assert_eq!(repetidas, esperadas);
+    }
 
     /// Pulsa una tecla como lo hace la plataforma: lo que escribe sola, y
     /// despues por la tabla de composicion.

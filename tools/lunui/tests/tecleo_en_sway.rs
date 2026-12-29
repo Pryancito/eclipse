@@ -15,9 +15,12 @@ mod comun;
 use comun::aplicacion;
 use comun::teclado::TecladoVirtual;
 use comun::Sway;
+use ferroui_base::input::PhysicalKey;
 use ferroui_base::threading::Dispatcher;
 use ferroui_controls::{Control, TextBox};
 use lunui::plataforma::{Borde, Teclas};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// Lo que se teclea llega al campo, con la ñ y con las mayusculas.
@@ -43,6 +46,15 @@ fn lo_que_se_teclea_llega_al_campo_con_la_ene() {
         .expect("sway lo acepta");
 
     let campo = TextBox::new();
+    // La POSICION de cada tecla, segun la recibe FerroUI. Es la otra mitad de
+    // lo que manda el teclado: la `ñ` prueba la letra, y esto prueba que la
+    // tecla que la escribio sigue siendo la de `;` de un teclado americano,
+    // que es por donde pregunta un atajo o un juego.
+    let posiciones: Rc<RefCell<Vec<PhysicalKey>>> = Rc::new(RefCell::new(Vec::new()));
+    {
+        let posiciones = posiciones.clone();
+        campo.key_down(move |_, e| posiciones.borrow_mut().push(e.physical_key));
+    }
     montado
         .raiz
         .set_content(Some(Control::boxed(campo.clone().upcast::<Control>())));
@@ -71,6 +83,14 @@ fn lo_que_se_teclea_llega_al_campo_con_la_ene() {
         campo.text().unwrap_or_default().chars().count() > 1
     });
     assert_eq!(campo.text().as_deref(), Some("ñÑ"));
+
+    // Y las dos pulsaciones llegaron con su posicion, no con `None`: la tecla
+    // de la `ñ` es `Semicolon` en los dos casos, lo escriba como lo escriba.
+    assert_eq!(
+        *posiciones.borrow(),
+        vec![PhysicalKey::Semicolon, PhysicalKey::Semicolon],
+        "la posicion de la tecla deberia llegar al control, y ser la misma con mayusculas"
+    );
 
     montado
         .techo()
