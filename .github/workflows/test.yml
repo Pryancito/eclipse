@@ -505,6 +505,31 @@ jobs:
           rustup target add x86_64-unknown-linux-musl
           cargo build --manifest-path tools/lunui/Cargo.toml \
             --target x86_64-unknown-linux-musl
+          # lunarterm, the main terminal (29-dic): Alacritty's terminal engine
+          # with each command in a BLOCK of its own, which is what OSC 133 --
+          # the semantic prompt the shell emits -- is for. Another standalone
+          # package in `tools/`, so no cargo line of this file reached it.
+          #
+          # What the tests cover is the half that has no window yet. The OSC
+          # 133 reader, byte by byte, because a pty read cuts wherever it
+          # wants and a mark split across two reads still has to be one mark
+          # -- that bug was real: the `ESC` was lost with the first half and
+          # the `[K` of the second appeared printed inside the command. The
+          # block log, which is where a command's exit code, its text and its
+          # grid rows come from. And `tests/sesion_real.rs`, which is the only
+          # one that proves the shell snippet WORKS: it starts a real bash in
+          # a real pty, types commands into it and reads the codes back.
+          # `LUNARTERM_EXIGE_BASH` makes a missing /bin/bash a red job instead
+          # of silently skipped tests, which is how these holes stay open.
+          #
+          # The musl line matters as much as the tests: the terminal is a
+          # static musl binary like every other lunar*, and `openpty` under
+          # static musl is exactly the kind of thing that compiles on gnu and
+          # stops here.
+          LUNARTERM_EXIGE_BASH=1 \
+            cargo test --manifest-path tools/lunarterm/Cargo.toml
+          cargo build --manifest-path tools/lunarterm/Cargo.toml \
+            --target x86_64-unknown-linux-musl
           # eclipse-dbusd, the session message bus: another standalone package
           # in `tools/` that no cargo line named, and the one where it cost the
           # most -- it already had 34 tests and not one of them had ever run in

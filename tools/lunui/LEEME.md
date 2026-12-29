@@ -67,3 +67,47 @@ directorio de ejecucion, asi que el nombre del socket hay que descubrirlo.
 Las crates van clavadas a `~0.6` a proposito: upstream avisa de que la
 **0.7.0 puede cambiar la API publica**. Subirla es una tanda suya, no un
 cambio de paso.
+
+## El tema es una tabla, y los alias no son opcionales
+
+`src/tema.rs` reparte una `Paleta` (diez papeles y un radio) entre los recursos
+de WinUI, y `src/tecno.rs` es solo la tabla de colores. Pero **cambiar los
+recursos comunes no basta**: las plantillas de WinUI no nombran
+`ControlFillColorDefaultBrush`, nombran `ButtonBackground`, y esa clave la
+define el propio tema con un `StaticResource` que se resuelve al cargarlo y
+dentro de el. Sin tocar esas claves los controles salen con el gris de
+Microsoft encima de nuestro fondo, que es justo lo que pasaba.
+
+Por eso esta `src/tema_alias.rs`: 1059 pares de «clave de control -> clave de
+la paleta», **sacados del propio tema** con `alias-winui.py`. No se edita a
+mano. Al subir FerroUI de version hay que volver a generarlo, y el test
+`cada_alias_apunta_a_un_color_de_la_paleta` avisa si algun destino desaparece.
+
+## La plataforma: como se pide un panel
+
+`src/sistema.rs` registra los servicios que FerroUI pide (quien dibuja, quien
+reparte fotogramas, el teclado, el compositor) y sirve **una sola forma de
+ventana: el panel**. Pedir una ventana con marco es un panico claro, porque eso
+es `xdg-shell` y lo pone otra pieza.
+
+```rust
+lunui::constructor::<MiApp>().use_lunar(Opciones::default()).start(..);
+let panel = lunui::sistema::montar("lunarbar", Borde::Arriba, 32)?;
+panel.raiz.set_content(Some(Control::boxed(mi_barra())));
+// y en el bucle de eventos, cuando haya algo pintado:
+panel.presentar()?;
+```
+
+El reloj de dibujo es de fondo, asi que quien pinta es el hilo de render y
+`presentar` lo entrega desde el de la interfaz. Y una raiz **no se apunta sola**
+al reparto de fotogramas: sin `start_rendering` el arbol esta montado y medido
+y no lo dibuja nadie (en una ventana normal eso lo hace `show`, que un panel no
+tiene).
+
+## El techo: una ventana de FerroUI sobre el panel
+
+`src/superficie.rs` es la superficie de dibujo (el `wl_shm` visto como
+framebuffer de FerroUI) y `src/techo.rs` el contrato `ITopLevelImpl`. El
+reparto es el que pide Wayland: **el que pinta puede ser otro hilo**, pero el
+`wl_surface` y el pool solo los toca el hilo de la interfaz, asi que la
+superficie se queda el fotograma y `Techo::presentar` es quien lo entrega.

@@ -1,0 +1,52 @@
+[package]
+name = "lunarterm"
+version = "0.1.0"
+edition = "2021"
+description = "Eclipse OS: el terminal principal, con cada orden en su bloque (motor de Alacritty + marcas OSC 133)"
+publish = false
+
+# Crate suelta, como `lunui`, `helios` y `lunarbar`: NO es miembro del espacio
+# de trabajo de zCore. Apunta a userspace (x86_64-unknown-linux-musl), no al
+# bare-metal, y se construye sola.
+[workspace]
+
+[lib]
+name = "lunarterm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lunarterm"
+path = "src/main.rs"
+
+[dependencies]
+# ---------------------------------------------------------------------------
+# El motor del terminal: el de Alacritty, Apache-2.0, Rust puro salvo libc.
+# Trae la rejilla, el interprete de secuencias (vte) y **la pty**, que es la
+# mitad del trabajo que no hay que escribir aqui.
+#
+# Lo que NO trae, y por eso existe `src/marcas.rs`: OSC 133. Su `Handler` no
+# tiene gancho para el indicador semantico y `vte` lo descarta, asi que el rio
+# de la pty pasa antes por nuestro lector.
+#
+# `default-features = false` quita `serde`, que aqui no se serializa nada.
+# ---------------------------------------------------------------------------
+alacritty_terminal = { version = "0.26.0", default-features = false }
+# El `Mutex` de la cola de eventos. No es una dependencia nueva: `alacritty_terminal`
+# ya la trae, y su `EventListener` tiene que ser `Send + Sync` para poder llevar
+# la pty a un hilo propio cuando llegue el dibujo.
+parking_lot = "0.12"
+# Para distinguir el EIO de una pty cuyo hijo murio, que en Linux no es un fin
+# de fichero limpio. Tambien viene ya con `alacritty_terminal`.
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Los `lunar*` abortan al panicar: no hay nadie que recoja el hilo.
+panic = "abort"
+# Simbolos y tablas de lineas, SIN quitar, por lo mismo que `lunarbar` y
+# `helios`: estos binarios fallan en hardware de verdad, donde lo unico que hay
+# es una foto de la pantalla.
+debug = 1
+strip = false
