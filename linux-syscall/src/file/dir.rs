@@ -360,8 +360,18 @@ impl Syscall<'_> {
             return Err(LxError::EEXIST);
         }
         missing_in_proc(&new_dir_inode)?;
-        proc.check_access(&new_dir_metadata, 0o3, true)?;
         let metadata = inode.metadata()?;
+        // `may_linkat` (protected hard links, `EPERM`) runs before
+        // `vfs_link`'s `may_create` (`EACCES` on the new parent), and
+        // `vfs_link` refuses a directory (`EPERM`) only after that. A
+        // directory is asked here as what `may_linkat` sees in it: something
+        // that is not a regular file, fine only for its owner.
+        let mut as_linkat = metadata.clone();
+        if as_linkat.type_ == FileType::Dir {
+            as_linkat.type_ = FileType::SymLink;
+        }
+        proc.check_link(&as_linkat)?;
+        proc.check_access(&new_dir_metadata, 0o3, true)?;
         proc.check_link(&metadata)?;
         // `vfs_link`: a file with no name left stays without one, unless it
         // is an `O_TMPFILE` that may still be named (`I_LINKABLE`).
@@ -412,14 +422,18 @@ impl Syscall<'_> {
         // has to say "No such file or directory", so every script with the
         // usual "already gone, fine" branch on `ENOENT` took the error branch.
         let file_inode = dir_inode.find(file_name)?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
         let file_metadata = file_inode.metadata()?;
-        unlinkat_type_check(
-            remove_dir,
-            file_metadata.type_ == FileType::Dir,
-            has_trailing_slash(path),
-        )?;
+        let is_dir = file_metadata.type_ == FileType::Dir;
+        // `unlink("f/")` is `do_unlinkat`'s `slashes:`, before `vfs_unlink`.
+        if !remove_dir && !is_dir && has_trailing_slash(path) {
+            return Err(LxError::ENOTDIR);
+        }
+        // `may_delete`: write permission, then the sticky bit, and only then
+        // the type (`EISDIR`/`ENOTDIR`): a stranger in `/tmp` is told `EPERM`
+        // whatever the name is.
+        proc.check_access(&dir_metadata, 0o3, true)?;
         proc.check_sticky(&dir_metadata, &file_metadata)?;
+        unlinkat_type_check(remove_dir, is_dir, has_trailing_slash(path))?;
         if !remove_dir {
             self.hunter_allows_unlink(&dir_walked, file_name)?;
         }
