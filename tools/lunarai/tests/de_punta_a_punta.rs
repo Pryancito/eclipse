@@ -164,7 +164,7 @@ fn una_orden_va_y_vuelve_entera() {
 #[test]
 fn un_no_puedo_va_y_vuelve_entero() {
     let respuesta =
-        r#"{"no_puedo":"Eclipse no sabe hacer cafe","porque":"eclipse_no_sabe_hacer_eso"}"#;
+        r#"{"lo_que_no_puedo":"Eclipse no sabe hacer cafe","porque":"eclipse_no_sabe_hacer_eso"}"#;
     let (dir, h) = ollama_de_mentira(troceada(respuesta));
     let r = modelo::pregunta(
         &config(&dir),

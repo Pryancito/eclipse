@@ -52,6 +52,18 @@ fn los_programas_se_nombran_y_sin_ellos_no_se_habla_de_abrir() {
         !sin.contains("«abre»"),
         "sin programas no se puede ofrecer abrir: {sin}"
     );
+    // **Y que un programa que no esta no se cambia por otro.** Con gemma4 de
+    // verdad, «abre firefox» en una maquina sin Firefox abria ImageMagick: la
+    // gramatica solo le deja nombrar los que HAY, asi que la salida honesta es
+    // la otra puerta, y hay que decirselo.
+    assert!(i.contains("ese_programa_no_esta_instalado"), "{i}");
+    assert!(
+        i.contains(
+            "do not open a \
+             different one"
+        ),
+        "{i}"
+    );
 }
 
 /// Lo que la persona pidio va dentro, tal cual.
@@ -89,9 +101,13 @@ fn se_le_dice_que_no_elija_lo_que_no_se_le_pidio() {
     assert!(i.contains("Pick nothing you were not asked for"), "{i}");
     // Y el tope de acciones, con su numero.
     assert!(i.contains(&MAX_ACCIONES.to_string()), "{i}");
-    // Y que ante lo imposible conteste «no_puedo» en vez de lo mas parecido.
-    assert!(i.contains("no_puedo"), "{i}");
+    // Y que ante lo imposible conteste que no puede en vez de lo mas parecido.
+    assert!(i.contains("lo_que_no_puedo"), "{i}");
     assert!(i.contains("do NOT pick"), "{i}");
+    // Y que esa clave es UNA FRASE y no una etiqueta, con su ejemplo: sin esa
+    // linea gemma4 escribia ahi el nombre del motivo.
+    assert!(i.contains("A SENTENCE for the person"), "{i}");
+    assert!(i.contains("No puedo cambiar el brillo"), "{i}");
 }
 
 /// Y que no escribe ordenes: es lo primero que tiene que quedar claro.

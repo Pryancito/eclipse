@@ -104,9 +104,13 @@ fn decide(peticion: &str, solo_dilo: bool, si: bool, lang: Lang) -> Result<(), S
     })?;
     let (acciones, entendido) = match r {
         Respuesta::NoPuedo { no_puedo, porque } => {
+            // La frase, que es lo que la persona tiene que leer...
             println!("{}", no_puedo.trim());
+            // ...y la etiqueta a la salida de errores, que es para nosotros:
+            // de los motivos, el que mas dice es «eclipse_no_sabe_hacer_eso»,
+            // porque es el que nombra lo que le falta al catalogo.
             if !porque.trim().is_empty() {
-                println!("({})", porque.trim());
+                eprintln!("lunarai: ({})", porque.trim());
             }
             return Ok(());
         }
