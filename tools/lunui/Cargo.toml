@@ -1,0 +1,76 @@
+[package]
+name = "lunui"
+version = "0.1.0"
+edition = "2021"
+description = "Eclipse OS: la libreria de dibujo de interfaz de los lunar* y de Helios (FerroUI + tema tecno)"
+
+# Standalone tool, like `lunarbar` and `helios`: NOT a workspace member. It
+# targets userspace (x86_64-unknown-linux-musl), not the zCore bare-metal
+# target, so `xtask` builds it on its own.
+[workspace]
+
+[lib]
+name = "lunui"
+path = "src/lib.rs"
+
+[features]
+default = []
+# The GPU painter of Vello: wgpu over Vulkan, the same backend Helios already
+# reaches on this hardware (NVK). OFF by default, because the bar and the
+# background must not pay for a Vulkan stack and because a static musl binary
+# cannot `dlopen` libvulkan -- see `tools/helios/Cargo.toml`.
+gpu = ["ferroui-vello/gpu"]
+
+[dependencies]
+# ---------------------------------------------------------------------------
+# FerroUI (MIT, wieslawsoltes/FerroUI). The four crates of the stack, pinned to
+# 0.6: upstream says 0.7.0 may change the public API, so the bound is `~0.6`
+# and a version bump is a batch of its own.
+#
+# What is NOT here is as much of the decision as what is:
+#   * `ferroui-skia` and `ferroui-harfbuzz` are C++ (Skia is downloaded
+#     prebuilt on the first build, HarfBuzz is compiled). They are optional
+#     everywhere in FerroUI and we take neither: `ferroui-vello` brings a
+#     painter and a text engine that are pure Rust.
+#   * `ferroui-wayland` is not here either, and cannot be: it speaks xdg-shell
+#     and has NO wlr-layer-shell, which is the one protocol the bar needs, and
+#     it loads libwayland through `dlopen`, which a static musl binary cannot
+#     do. Our own platform goes in `src/plataforma/`, on the pure-Rust Wayland
+#     stack `lunarbar` already speaks.
+# ---------------------------------------------------------------------------
+ferroui-base = "~0.6"
+ferroui-controls = "~0.6"
+# The look Moebius chose for the controls: WinUI 3. `src/tecno.rs` repaints it
+# with Eclipse's palette instead of forking it.
+ferroui-themes-winui = "~0.6"
+# The painter. Default features ON PURPOSE: that is `vello_cpu`, the CPU
+# rasterizer, with no wgpu, no Vulkan and no C. The `gpu` feature above adds
+# the card's path without taking this one away.
+ferroui-vello = "~0.6"
+rustybuzz = "0.20.1"
+# Las colecciones de fuentes de FerroUI se nombran con una URL (`file:` al
+# directorio de DejaVu); ya esta en el arbol bajo `ferroui-base`.
+url = "2"
+
+[dev-dependencies]
+# Windows with no screen, to see what a control painted from a test -- the only
+# way a look is verified in this container, which has no desktop and no card.
+# `default-features = false` drops HarfBuzz, which is the default there.
+ferroui-headless = { version = "~0.6", default-features = false }
+
+# fontique, which `ferroui-vello` reaches, must not drag fontconfig: see
+# `vendor/fontique/LEEME-ECLIPSE.md` for the measurements. Without this patch
+# the crate does not cross-compile to musl at all.
+[patch.crates-io]
+fontique = { path = "../../vendor/fontique" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+# Symbols + line tables, NOT stripped, for the same reason as `lunarbar` and
+# `helios`: these binaries fail on REAL HARDWARE where the only artifact is a
+# photo of the screen.
+debug = 1
+strip = false

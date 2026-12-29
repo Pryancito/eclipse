@@ -463,6 +463,37 @@ jobs:
                 libinput-dev libseat-dev libdrm-dev libgbm-dev libpixman-1-dev)
           cargo test --manifest-path tools/helios/Cargo.toml \
             --features sesion -- --test-threads=1
+          # lunui, the UI toolkit of the desktop (29-dic): FerroUI as its base,
+          # the WinUI 3 control shapes, Vello's CPU painter and a text shaper
+          # of our own on rustybuzz. A standalone package like the rest of
+          # `tools/`, so no cargo line of this file reached it either.
+          #
+          # What the tests cover is the LOOK, and they cover it by PAINTING:
+          # FerroUI's headless platform opens a real window, Vello rasterizes
+          # the frame and the assertions read its pixels. That is the only way
+          # a theme can be checked where there is no desktop and no card --
+          # asserting that a resource holds the colour it was just given
+          # proves nothing, because the bug that matters is the lookup order,
+          # and with the wrong one the dictionary is right and the window is
+          # still Microsoft blue.
+          #
+          # It also pins the two things that let the desktop keep its shape.
+          # Neither Skia nor HarfBuzz is built: both are C++, and HarfBuzz's
+          # `bundled` build stops at `failed to find tool
+          # "x86_64-linux-musl-g++"` when cross-compiling, which is why the
+          # shaper is ours. And the crate must keep cross-compiling to musl,
+          # because every lunar* is a static musl binary; the `--target` line
+          # below is what would catch a dependency dragging fontconfig back in
+          # (see `vendor/fontique/LEEME-ECLIPSE.md`). DejaVu has to be on the
+          # runner for the text tests: without a font the font manager panics
+          # rather than draw blanks, so a missing package is a red job here on
+          # purpose.
+          sudo apt-get install -y fonts-dejavu-core \
+            || (sudo apt-get update && sudo apt-get install -y fonts-dejavu-core)
+          cargo test --manifest-path tools/lunui/Cargo.toml -- --test-threads=1
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --manifest-path tools/lunui/Cargo.toml \
+            --target x86_64-unknown-linux-musl
           # eclipse-dbusd, the session message bus: another standalone package
           # in `tools/` that no cargo line named, and the one where it cost the
           # most -- it already had 34 tests and not one of them had ever run in
