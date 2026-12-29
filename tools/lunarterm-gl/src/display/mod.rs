@@ -422,6 +422,13 @@ pub struct Display {
     /// el indicador este pintado). Sin esto, la franja no sale hasta que algo
     /// mueva esa fila.
     franjas: Vec<Option<Franja>>,
+
+    /// **Lo de Eclipse**: el cajetin fijo de debajo del indicador.
+    ///
+    /// Vive aqui y no en `WindowContext` porque lo que hace es **quitarle una
+    /// fila a la rejilla** (`SizeInfo::reserve_lines`), y eso se decide al
+    /// medir la ventana, que es cosa del display.
+    pub barra_ia: crate::barra_ia::BarraIa,
 }
 
 impl Display {
@@ -553,6 +560,7 @@ impl Display {
             hint_state,
             size_info,
             franjas: Vec::new(),
+            barra_ia: crate::barra_ia::BarraIa::nueva(),
             font_size,
             window,
             pending_renderer_update: Default::default(),
@@ -729,7 +737,10 @@ impl Display {
         let search_active = search_state.history_index.is_some();
         let message_bar_lines = message_buffer.message().map_or(0, |m| m.text(&new_size).len());
         let search_lines = usize::from(search_active);
-        new_size.reserve_lines(message_bar_lines + search_lines);
+        // **Lo de Eclipse**: y la fila del cajetin de la IA, por el mismo sitio
+        // por el que Alacritty reserva las suyas. Asi el programa de dentro ve
+        // una fila menos y **la salida no queda debajo del cajetin**.
+        new_size.reserve_lines(message_bar_lines + search_lines + self.barra_ia.filas());
 
         // Update resize increments.
         if config.window.resize_increments {
@@ -1117,7 +1128,10 @@ impl Display {
             self.renderer.draw_rects(&size_info, &metrics, rects);
         }
 
-        // **Lo de Eclipse**: el cajetin de gemma4, encima de todo lo demas.
+        // **Lo de Eclipse**: el cajetin fijo de la IA, en la fila que se le
+        // quito a la rejilla, y encima de el el cajetin de las respuestas.
+        let lineas_de_mensaje = message_buffer.message().map_or(0, |m| m.text(&size_info).len());
+        self.draw_barra_ia(lineas_de_mensaje, usize::from(search_state.regex().is_some()));
         self.draw_cajetin(cajetin);
 
         self.draw_render_timer(config);
@@ -1448,6 +1462,66 @@ impl Display {
     /// su barra de busqueda, asi que lleva **un color por linea** y la negrita
     /// no se usa: lo que distingue al cajetin es el fondo, que es la placa del
     /// tema.
+    /// **Lo de Eclipse**: el cajetin fijo, en la fila de debajo de la rejilla.
+    ///
+    /// Va en la ultima de las filas reservadas, debajo de la busqueda y de la
+    /// barra de mensajes de Alacritty: las suyas son avisos que se van, y esta
+    /// se queda, asi que es la que se pega al borde.
+    ///
+    /// El cursor se pinta **repintando su celda con los colores al reves**, que
+    /// es una segunda llamada y no un rectangulo: lo que hay debajo es una
+    /// letra, y un rectangulo encima la taparia.
+    fn draw_barra_ia(&mut self, lineas_de_mensaje: usize, busqueda: usize) {
+        if !self.barra_ia.se_ve() {
+            return;
+        }
+        let columnas = self.size_info.columns();
+        let fila = self.size_info.screen_lines() + busqueda + lineas_de_mensaje;
+        let (linea, columna) = self.barra_ia.linea(columnas);
+        // **Su fila se marca como dañada en CADA fotograma.** El motor solo
+        // repinta lo dañado y va rotando buffers: lo que esta fuera de la
+        // rejilla no lo daña nadie, asi que el cajetin se pintaba en el primer
+        // buffer y **desaparecia al rotar al siguiente**. Medido con una sonda:
+        // estaba a los 0 y 1 segundos y a los 2 ya no, sin que nada lo tapara.
+        // Es lo mismo que hace Alacritty con su barra de mensajes.
+        let y = self.size_info.cell_height().mul_add(fila as f32, self.size_info.padding_y());
+        let alto = (self.size_info.height() - y) as i32;
+        let ancho = self.size_info.width() as i32;
+        self.damage_tracker.frame().add_viewport_rect(&self.size_info, 0, y as i32, ancho, alto);
+        let fondo = crate::eclipse::de(lunacolor::tecno::PLACA);
+        let frente = crate::eclipse::de(if self.barra_ia.se_queda_las_teclas() {
+            lunacolor::tecno::TEXTO
+        } else {
+            lunacolor::tecno::TEXTO_TENUE
+        });
+        // Rellenada hasta el borde: el fondo de la fila lo pintan las celdas,
+        // asi que una linea corta dejaria media fila sin cajetin.
+        let texto: String = linea.chars().chain(std::iter::repeat(' ')).take(columnas).collect();
+        let glyph_cache = &mut self.glyph_cache;
+        self.renderer.draw_string(
+            Point::new(fila, Column(0)),
+            frente,
+            fondo,
+            texto.chars(),
+            &self.size_info,
+            glyph_cache,
+        );
+        // El cursor, solo cuando las teclas son suyas: un cursor donde no se
+        // escribe dice que se escribe ahi.
+        if self.barra_ia.se_queda_las_teclas() && columna < columnas {
+            let debajo = texto.chars().nth(columna).unwrap_or(' ');
+            let glyph_cache = &mut self.glyph_cache;
+            self.renderer.draw_string(
+                Point::new(fila, Column(columna)),
+                fondo,
+                crate::eclipse::de(lunacolor::tecno::ACENTO),
+                std::iter::once(debajo),
+                &self.size_info,
+                glyph_cache,
+            );
+        }
+    }
+
     fn draw_cajetin(&mut self, cajetin: &Cajetin) {
         let lineas = cajetin.lineas();
         if lineas.is_empty() {
