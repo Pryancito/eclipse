@@ -30,6 +30,67 @@ pub use registry::{BindOwner, MAX_BOUND_PER_UID, MAX_BOUND_PRIVILEGED};
 /// in the fixed kernel heap. Linux bounds the same thing by `sk_sndbuf`.
 pub const UNIX_STREAM_BUF_MAX: usize = 4 * 1024 * 1024;
 
+const SO_SNDBUF: usize = 7;
+const SO_RCVBUF: usize = 8;
+const SO_NO_CHECK: usize = 11;
+const SO_LINGER: usize = 13;
+const SO_RCVLOWAT: usize = 18;
+const SO_SNDBUFFORCE: usize = 32;
+const SO_RCVBUFFORCE: usize = 33;
+
+/// `net.core.wmem_max` and `net.core.rmem_max`: the most a plain
+/// `SO_SNDBUF` or `SO_RCVBUF` asks for counts as.
+const SOCK_BUF_MAX: usize = 212_992;
+/// `SOCK_MIN_RCVBUF` (`2048 + sizeof(struct sk_buff)`) and
+/// `SOCK_MIN_SNDBUF`, twice that: the least either option sets.
+const SOCK_MIN_RCVBUF: usize = 2304;
+const SOCK_MIN_SNDBUF: usize = 2 * SOCK_MIN_RCVBUF;
+
+/// The `SOL_SOCKET` buffer and mark options as `getsockopt` reads them back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SockBufs {
+    /// `sk_sndbuf`: `net.core.wmem_default` until set.
+    pub sndbuf: usize,
+    /// `sk_rcvbuf`: `net.core.rmem_default` until set.
+    pub rcvbuf: usize,
+    /// `sk_rcvlowat`, 1 until set.
+    pub rcvlowat: u32,
+    /// `SO_LINGER`: on, and the time in seconds.
+    pub linger: (bool, i32),
+    /// `SO_NO_CHECK` (`sk_no_check_tx`).
+    pub no_check: bool,
+}
+
+impl Default for SockBufs {
+    fn default() -> Self {
+        SockBufs {
+            sndbuf: crate::net::MEM_DEFAULT,
+            rcvbuf: crate::net::MEM_DEFAULT,
+            rcvlowat: 1,
+            linger: (false, 0),
+            no_check: false,
+        }
+    }
+}
+
+impl SockBufs {
+    /// `__sock_set_sndbuf` / `__sock_set_rcvbuf`: twice what was asked, at
+    /// least the minimum. A plain option is first held to the `*mem_max`
+    /// sysctl (as an unsigned number, so a negative one is the most); a
+    /// `*FORCE` one only to `INT_MAX / 2`, a negative one being 0. Whether
+    /// the caller may force is the syscall's question.
+    pub fn set_size(&mut self, opt: usize, val: i32) {
+        let asked = match opt {
+            SO_SNDBUF | SO_RCVBUF => (val as u32 as usize).min(SOCK_BUF_MAX),
+            _ => (val.max(0) as usize).min(i32::MAX as usize / 2),
+        };
+        match opt {
+            SO_SNDBUF | SO_SNDBUFFORCE => self.sndbuf = (asked * 2).max(SOCK_MIN_SNDBUF),
+            _ => self.rcvbuf = (asked * 2).max(SOCK_MIN_RCVBUF),
+        }
+    }
+}
+
 /// What a writer (or a `POLLOUT` poller) needs to know about its peer's
 /// inbound queue, read under the *peer's* lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +183,14 @@ struct UnixInner {
     /// `sock_alloc`, changed by `fchmod(2)`, and the mode (less the umask)
     /// `unix_bind` gives the node it makes in the filesystem.
     perm: u16,
+    /// The `SOL_SOCKET` options a unix socket keeps beside its timeouts and
+    /// flags: see [`SockBufs`].
+    bufs: SockBufs,
+    /// The most this end's inbound stream queue holds: the `SO_SNDBUF` of
+    /// the peer that writes into it (`sock_alloc_send_pskb` waits while the
+    /// writer's `sk_wmem_alloc` is at its `sk_sndbuf`). A message socket's
+    /// queue keeps [`UNIX_STREAM_BUF_MAX`].
+    queue_cap: usize,
     /// The `type` argument this socket was created with. `sys_socket` routes
     /// EVERY AF_UNIX type here -- `(Domain::AF_UNIX, _, _)`. The bytes always
     /// travel through the peer's `buffer`; what the type changes is whether a
@@ -173,6 +242,10 @@ struct UnixInner {
     connected: bool,
     /// True when the peer has closed / disconnected
     peer_closed: bool,
+    /// `sk_err` = `ECONNRESET`: the peer of this stream or seqpacket end
+    /// went away with bytes it never read (`unix_release_sock`). The next
+    /// read that finds nothing queued, or `SO_ERROR`, takes it.
+    reset: bool,
     read_closed: bool,
     write_closed: bool,
     /// PID of the process that created this socket, reported to the *peer* via
@@ -306,6 +379,20 @@ const ROOM_RETRY: Duration = Duration::from_millis(10);
 const PENDING_CREDS_SOFT_MAX: usize = 16;
 
 /// `struct ucred` as its bytes: `pid`, `uid`, `gid`.
+/// The `struct ucred` of a message that carries none: pid 0, and the
+/// overflow uid and gid an invalid id reads as (`from_kuid_munged`).
+const NOBODY_CREDS: [u8; 12] = {
+    let mut rec = [0u8; 12];
+    let id = crate::process::OVERFLOW_ID.to_ne_bytes();
+    let mut i = 0;
+    while i < 4 {
+        rec[4 + i] = id[i];
+        rec[8 + i] = id[i];
+        i += 1;
+    }
+    rec
+};
+
 fn ucred_bytes((pid, uid, gid): (i32, u32, u32)) -> [u8; 12] {
     let mut rec = [0u8; 12];
     for (i, w) in [pid as u32, uid, gid].iter().enumerate() {
@@ -325,7 +412,12 @@ fn note_room_need(queue: &mut UnixInner, need: usize) {
 impl UnixInner {
     /// Room left in this end's inbound queue.
     fn send_space(&self) -> usize {
-        UNIX_STREAM_BUF_MAX.saturating_sub(self.buffer.len())
+        let cap = if self.sock_type == SocketType::SOCK_STREAM {
+            self.queue_cap.min(UNIX_STREAM_BUF_MAX)
+        } else {
+            UNIX_STREAM_BUF_MAX
+        };
+        cap.saturating_sub(self.buffer.len())
     }
 
     /// What a peer writing into this end wants to know.
@@ -391,8 +483,28 @@ impl UnixInner {
     /// `read_core`). Dropped by the caller with this lock released: the last
     /// reference to a passed socket may be in there, and its `Drop` locks
     /// its peer, which can be this very socket.
-    fn take_due_fds(&mut self) -> VecDeque<PendingFds> {
+    /// How far a stream read may go: what is queued, but no further than
+    /// the start of the second message with descriptors in it, so that no
+    /// read hands out two messages' descriptors at once
+    /// (`unix_stream_read_generic` stops after a skb that carried some:
+    /// gVisor `FDPassNotCoalesced`).
+    fn stream_read_limit(&self) -> usize {
+        let queued = self.buffer.len();
         let read = self.total_read;
+        let mut ahead = self
+            .pending_fds
+            .iter()
+            .map(|(offset, ..)| *offset)
+            .filter(|offset| *offset >= read && *offset < read + queued);
+        match (ahead.next(), ahead.next()) {
+            (Some(_), Some(second)) => second - read,
+            _ => queued,
+        }
+    }
+
+    /// The batches of descriptors that ride on bytes before offset `end`.
+    fn take_fds_before(&mut self, end: usize) -> VecDeque<PendingFds> {
+        let read = end;
         let due = self
             .pending_fds
             .iter()
@@ -435,6 +547,8 @@ impl Default for UnixSocketState {
             inner: Arc::new(Mutex::new(UnixInner {
                 flags: OpenFlags::RDWR,
                 perm: 0o777,
+                bufs: SockBufs::default(),
+                queue_cap: crate::net::MEM_DEFAULT,
                 sock_type: SocketType::SOCK_STREAM,
                 path: String::new(),
                 peer: None,
@@ -449,6 +563,7 @@ impl Default for UnixSocketState {
                 backlog: DEFAULT_BACKLOG,
                 connected: false,
                 peer_closed: false,
+                reset: false,
                 read_closed: false,
                 write_closed: false,
                 owner_pid: 0,
@@ -511,16 +626,18 @@ impl UnixSocketState {
     /// Wire two sockets together bidirectionally.
     /// Must be called while neither inner lock is held.
     pub fn connect_pair(a: &Arc<Self>, b: &Arc<Self>) {
-        let (a_name, a_cred) = {
+        let (a_name, a_cred, a_sndbuf) = {
             let ai = a.inner.lock();
-            (ai.path.clone(), ai.cred)
+            (ai.path.clone(), ai.cred, ai.bufs.sndbuf)
         };
-        let (b_name, b_cred) = {
+        let (b_name, b_cred, b_sndbuf) = {
             let bi = b.inner.lock();
-            (bi.path.clone(), bi.cred)
+            (bi.path.clone(), bi.cred, bi.bufs.sndbuf)
         };
         {
             let mut ai = a.inner.lock();
+            // `b` writes into this queue: its `SO_SNDBUF` is the bound.
+            ai.queue_cap = b_sndbuf;
             ai.peer_name = b_name;
             ai.peer_cred = b_cred;
             ai.peer = Some(Arc::downgrade(&b.inner));
@@ -534,6 +651,7 @@ impl UnixSocketState {
         }
         {
             let mut bi = b.inner.lock();
+            bi.queue_cap = a_sndbuf;
             bi.peer_name = a_name;
             bi.peer_cred = a_cred;
             bi.peer = Some(Arc::downgrade(&a.inner));
@@ -566,7 +684,10 @@ impl UnixSocketState {
         data: &[u8],
         sendto_endpoint: Option<Endpoint>,
         fds: &mut Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
     ) -> SysResult {
+        // Read before the peer's lock is taken, as everything of ours is.
+        let own_passcred = self.inner.lock().passcred;
         // Counted and charged before any lock: past the sender's
         // `RLIMIT_NOFILE` in flight is ETOOMANYREFS, as in Linux, and over
         // its kernel memory quota ENOMEM. Dropped (uncharged) on any error.
@@ -757,7 +878,19 @@ impl UnixSocketState {
                 _ => break,
             }
         }
-        if let Some(rec) = crate::process::current_ucred().map(ucred_bytes) {
+        // Who this message says it is from (`unix_scm_to_skb` and
+        // `maybe_add_creds`): the `SCM_CREDENTIALS` the writer sent, else
+        // the writer itself if either end has `SO_PASSCRED` now, else
+        // nobody -- pid 0 and the overflow ids, which is what a reader that
+        // turns `SO_PASSCRED` on later is told of bytes written before
+        // (gVisor `WriteBeforeSoPassCredRecvEnd`). The writer used to be
+        // named whatever the options said.
+        let rec = match creds {
+            Some(given) => Some(given),
+            None if own_passcred || pi.passcred => crate::process::current_ucred().map(ucred_bytes),
+            None => crate::process::current_ucred().map(|_| NOBODY_CREDS),
+        };
+        if let Some(rec) = rec {
             if pi.pending_creds.back().map(|(_, c)| *c) != Some(rec) {
                 pi.pending_creds.push_back((n_offset, rec));
             }
@@ -1052,6 +1185,11 @@ impl UnixSocketState {
             let server_side = Self::new();
             server_side.set_path(server.bound_path());
             server_side.set_socket_type(server.sock_type());
+            // `unix_stream_connect` copies the listener's `SO_PASSCRED`
+            // onto the new end (`unix_sock_inherit_flags`): what `accept`
+            // returns has it too (gVisor `InheritPasscred`).
+            let passcred = server.inner.lock().passcred;
+            server_side.inner.lock().passcred = passcred;
             // The client's SO_PEERCRED reads this end's owner. Left at 0 it
             // named no process, so the client saw uid -1: Abyss's ec-ipc
             // refuses a socket "owned by uid 4294967295, not 0".
@@ -1122,6 +1260,74 @@ impl UnixSocketState {
     /// The permission bits of the socket's own inode (see `UnixInner::perm`).
     pub fn perm(&self) -> u16 {
         self.inner.lock().perm
+    }
+
+    /// `setsockopt(SOL_SOCKET, opt)` for the options [`SockBufs`] keeps, or
+    /// `None` for another one. A new `SO_SNDBUF` becomes the bound of the
+    /// peer's stream queue at once, and a writer waiting for room is woken
+    /// to look at it.
+    fn set_buf_option(&self, opt: usize, data: &[u8]) -> Option<SysResult> {
+        let int = |data: &[u8]| -> LxResult<i32> {
+            data.get(..4)
+                .map(|b| i32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                .ok_or(LxError::EINVAL)
+        };
+        let mut inner = self.inner.lock();
+        let set = match opt {
+            SO_SNDBUF | SO_SNDBUFFORCE | SO_RCVBUF | SO_RCVBUFFORCE => match int(data) {
+                Ok(v) => {
+                    inner.bufs.set_size(opt, v);
+                    Ok(0)
+                }
+                Err(e) => Err(e),
+            },
+            SO_RCVLOWAT => int(data).map(|v| {
+                // `sock_setsockopt`: a negative mark is `INT_MAX`, zero is 1.
+                inner.bufs.rcvlowat = match v {
+                    v if v < 0 => i32::MAX as u32,
+                    0 => 1,
+                    v => v as u32,
+                };
+                0
+            }),
+            SO_NO_CHECK => int(data).map(|v| {
+                inner.bufs.no_check = v != 0;
+                0
+            }),
+            SO_LINGER => {
+                if data.len() < 8 {
+                    Err(LxError::EINVAL)
+                } else {
+                    let on = int(&data[..4]).unwrap_or(0) != 0;
+                    let secs = int(&data[4..8]).unwrap_or(0);
+                    // Turning it off leaves the time as it was.
+                    inner.bufs.linger = if on {
+                        (true, secs)
+                    } else {
+                        (false, inner.bufs.linger.1)
+                    };
+                    Ok(0)
+                }
+            }
+            _ => return None,
+        };
+        if set.is_ok() && matches!(opt, SO_SNDBUF | SO_SNDBUFFORCE) {
+            let sndbuf = inner.bufs.sndbuf;
+            let peer = inner.live_peer();
+            drop(inner);
+            if let Some(peer) = peer {
+                peer.lock().queue_cap = sndbuf;
+            }
+            pulse_writable(&mut self.inner.lock().eventbus);
+        }
+        Some(set)
+    }
+
+    /// The bytes in the live peer's queue, which on a connected pair are
+    /// the ones this end wrote and the peer has not read.
+    pub fn unread_by_peer(&self) -> usize {
+        let peer = self.inner.lock().live_peer();
+        peer.map_or(0, |peer| peer.lock().buffer.len())
     }
 
     /// `fchmod(2)` on the socket: the new permission bits of its inode.
@@ -1241,7 +1447,7 @@ impl UnixSocketState {
                 }
                 let available = match inner.records.front() {
                     Some(end) => (*end - inner.total_read).min(inner.buffer.len()),
-                    None => inner.buffer.len(),
+                    None => inner.stream_read_limit(),
                 };
                 let len = core::cmp::min(data.len(), available);
                 // `MSG_TRUNC` on a message: the answer is the whole
@@ -1316,21 +1522,29 @@ impl UnixSocketState {
                 // The descriptors of every message this read reached:
                 // Linux hands `UNIXCB(skb).fp` to the read that consumes
                 // the skb (`unix_detach_fds`).
+                // A stream read of no bytes still takes the descriptors of
+                // the message at the head, as `unix_stream_read_generic`
+                // detaches them from the skb it reaches whatever it copies
+                // (gVisor `ZeroLengthRecvReceivesFD`).
+                let reach = if len == 0 && inner.sock_type == SocketType::SOCK_STREAM {
+                    inner.total_read + 1
+                } else {
+                    inner.total_read
+                };
                 if inner
                     .pending_fds
                     .front()
-                    .is_some_and(|(offset, ..)| *offset < inner.total_read)
+                    .is_some_and(|(offset, ..)| *offset < reach)
                 {
                     // Sockets or epolls leaving a queue for this reader:
                     // the collector must not count them in both places.
-                    let read = inner.total_read;
                     let _change = inner
                         .pending_fds
                         .iter()
-                        .take_while(|(offset, ..)| *offset < read)
+                        .take_while(|(offset, ..)| *offset < reach)
                         .any(|(.., nodes)| nodes.is_some())
                         .then(gc::EdgeChange::begin);
-                    *due = inner.take_due_fds();
+                    *due = inner.take_fds_before(reach);
                 }
                 if inner.buffer.is_empty() {
                     inner.eventbus.clear(Event::READABLE);
@@ -1375,6 +1589,13 @@ impl UnixSocketState {
                     wake_room_waiters(waiters);
                 }
                 return (Ok(len), Endpoint::Unix(source));
+            }
+
+            // `sock_error` before `RCV_SHUTDOWN`, as
+            // `unix_stream_read_generic` asks them on an empty queue.
+            if inner.reset {
+                inner.reset = false;
+                return (Err(LxError::ECONNRESET), Endpoint::Unix(String::new()));
             }
 
             if inner.read_closed {
@@ -1458,10 +1679,15 @@ impl Drop for UnixSocketState {
         // are event-driven now, so without this they would never notice a peer
         // that vanished without calling shutdown().
         if Arc::strong_count(&self.inner) == 1 {
-            let (peer, waiters) = {
+            let (peer, waiters, unread) = {
                 let mut inner = self.inner.lock();
                 let waiters = core::mem::take(&mut inner.room_waiters);
-                (inner.peer.as_ref().and_then(|w| w.upgrade()), waiters)
+                let unread = !inner.is_dgram() && !inner.buffer.is_empty();
+                (
+                    inner.peer.as_ref().and_then(|w| w.upgrade()),
+                    waiters,
+                    unread,
+                )
             };
             // Only an end that points back at us loses its peer. A datagram
             // socket we merely sent to (a one-way `connect`) was never ours
@@ -1470,6 +1696,10 @@ impl Drop for UnixSocketState {
                 let mut pi = peer.lock();
                 if pi.peer_is(&self.inner) {
                     pi.peer_closed = true;
+                    // Closed with bytes it never read: the peer is reset.
+                    if unread {
+                        pi.reset = true;
+                    }
                     pi.eventbus.set(Event::READABLE | Event::CLOSED);
                 }
             }
@@ -1891,7 +2121,7 @@ impl Socket for UnixSocketState {
     fn write(&self, data: &[u8], sendto_endpoint: Option<Endpoint>) -> SysResult {
         // No descriptors: an empty `Vec` allocates nothing, so the plain
         // read/write path every Wayland message takes costs what it did.
-        self.write_inner(data, sendto_endpoint, &mut Vec::new())
+        self.write_inner(data, sendto_endpoint, &mut Vec::new(), None)
     }
 
     fn send_msg(
@@ -1900,7 +2130,17 @@ impl Socket for UnixSocketState {
         to: Option<Endpoint>,
         fds: &mut Vec<Arc<dyn FileLike>>,
     ) -> SysResult {
-        self.write_inner(data, to, fds)
+        self.write_inner(data, to, fds, None)
+    }
+
+    fn send_msg_as(
+        &self,
+        data: &[u8],
+        to: Option<Endpoint>,
+        fds: &mut Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
+    ) -> SysResult {
+        self.write_inner(data, to, fds, creds)
     }
 
     /// `POLLOUT` with the size of the message in it: a `SOCK_SEQPACKET` or
@@ -2224,6 +2464,15 @@ impl Socket for UnixSocketState {
         if let Some(kept) = self.inner.lock().patience.set(level, opt, data) {
             return kept;
         }
+        // A unix socket has no options of its own above `SOL_SOCKET`: its
+        // `proto_ops` has no `setsockopt`, which `__sys_setsockopt` answers
+        // with `EOPNOTSUPP`.
+        if level != SOL_SOCKET {
+            return Err(LxError::EOPNOTSUPP);
+        }
+        if let Some(kept) = self.set_buf_option(opt, data) {
+            return kept;
+        }
         let r = super::setsockopt_unstored(self, level, opt, data)?;
         if level == SOL_SOCKET
             && matches!(
@@ -2248,6 +2497,34 @@ impl Socket for UnixSocketState {
 
     fn so_reuseaddr(&self) -> bool {
         self.inner.lock().reuse_addr
+    }
+
+    /// `SO_ERROR` reads and clears the reset a peer left.
+    fn take_so_error(&self) -> i32 {
+        const ECONNRESET: i32 = 104;
+        let mut inner = self.inner.lock();
+        if core::mem::take(&mut inner.reset) {
+            ECONNRESET
+        } else {
+            0
+        }
+    }
+
+    fn get_buffer_capacity(&self) -> Option<(usize, usize)> {
+        let bufs = self.inner.lock().bufs;
+        Some((bufs.rcvbuf, bufs.sndbuf))
+    }
+
+    fn so_linger(&self) -> (bool, i32) {
+        self.inner.lock().bufs.linger
+    }
+
+    fn so_rcvlowat(&self) -> u32 {
+        self.inner.lock().bufs.rcvlowat
+    }
+
+    fn so_no_check(&self) -> bool {
+        self.inner.lock().bufs.no_check
     }
 
     fn so_keepalive(&self) -> bool {
@@ -2302,11 +2579,21 @@ impl Socket for UnixSocketState {
             kernel_hal::user::UserOutPtr::<i32>::from(arg1).write(0)?;
             return Ok(0);
         }
+        // `SIOCOUTQ` (`TIOCOUTQ`): what this end sent that its peer has not
+        // read yet (`unix_outq_len`, the writer's `sk_wmem_alloc`). Nothing
+        // once the peer is gone: its queue went with it.
+        const SIOCOUTQ: usize = 0x5411;
+        if request == SIOCOUTQ {
+            let unread = self.unread_by_peer();
+            kernel_hal::user::UserOutPtr::<i32>::from(arg1)
+                .write(unread.min(i32::MAX as usize) as i32)?;
+            return Ok(0);
+        }
         crate::net::handle_net_ioctl(request, arg1, arg2, arg3, false)
     }
 
     fn poll(&self, _events: PollEvents) -> (bool, bool, bool) {
-        let (listening, unconnected_dgram);
+        let (listening, unconnected_dgram, reset);
         let (readable, write_closed, peer, free_dgram) = {
             let inner = self.inner.lock();
             // `read_closed` counts as readable: a read would return immediately
@@ -2318,6 +2605,7 @@ impl Socket for UnixSocketState {
             let free_dgram = inner.may_send_by_address();
             listening = inner.is_listening;
             unconnected_dgram = inner.is_dgram() && inner.peer.is_none();
+            reset = inner.reset;
             (readable, inner.write_closed, inner.live_peer(), free_dgram)
         };
         // POLLOUT is "a write would not block": a live peer with room, or one
@@ -2334,7 +2622,7 @@ impl Socket for UnixSocketState {
                 }
                 None => !listening && !unconnected_dgram,
             };
-        (readable, writable, false)
+        (readable, writable, reset)
     }
 }
 

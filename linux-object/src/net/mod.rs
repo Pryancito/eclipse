@@ -658,6 +658,8 @@ numeric_enum! {
         KEEPALIVE = 9,
         /// `SO_OOBINLINE`: kept nowhere, read as Linux's default 0.
         OOBINLINE = 10,
+        /// `SO_NO_CHECK`: `sk_no_check_tx`, off unless set.
+        NOCHECK = 11,
         /// linger
         LINGER = 13,
         /// `SO_REUSEPORT` — allow multiple binds on the same port.
@@ -935,6 +937,9 @@ pub(crate) fn sockopt_deadline(tv: &[u8; 16]) -> Option<core::time::Duration> {
     sec.copy_from_slice(&tv[0..8]);
     usec.copy_from_slice(&tv[8..16]);
     let (sec, usec) = (i64::from_ne_bytes(sec), i64::from_ne_bytes(usec));
+    if sec == NO_WAIT_SEC {
+        return Some(kernel_hal::timer::timer_now());
+    }
     if sec <= 0 && usec <= 0 {
         return None;
     }
@@ -1848,6 +1853,21 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// `UNIXCB(skb).fp` before the skb is queued). A socket takes `fds` (leaves
     /// the Vec empty) only when it queued at least the first byte; on any
     /// error they are still the caller's, so a blocking retry sends them once.
+    /// [`Socket::send_msg`] with the `struct ucred` of an `SCM_CREDENTIALS`
+    /// message, already checked: what a socket that carries credentials
+    /// (AF_UNIX) gives the receiver in place of the writer's own. Others
+    /// take no credentials, as `__scm_send` checks them for any family and
+    /// only unix sockets keep them.
+    fn send_msg_as(
+        &self,
+        data: &[u8],
+        to: Option<Endpoint>,
+        fds: &mut alloc::vec::Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
+    ) -> SysResult {
+        let _ = creds;
+        self.send_msg(data, to, fds)
+    }
     fn send_msg(
         &self,
         data: &[u8],
@@ -1950,6 +1970,14 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// `getsockopt(SO_LINGER)`: `(l_onoff, l_linger)`. Default off.
     fn so_linger(&self) -> (bool, i32) {
         (false, 0)
+    }
+    /// `getsockopt(SO_RCVLOWAT)`: Linux's default `sk_rcvlowat`, 1.
+    fn so_rcvlowat(&self) -> u32 {
+        1
+    }
+    /// `getsockopt(SO_NO_CHECK)`: off by default.
+    fn so_no_check(&self) -> bool {
+        false
     }
     /// `getsockopt(SO_RCVTIMEO)`: 16-byte `struct timeval`. Default zero.
     fn so_rcvtimeo(&self) -> [u8; 16] {
@@ -2159,6 +2187,10 @@ impl StoredInetOpts {
     }
 }
 
+/// `net.core.wmem_default` and `net.core.rmem_default`: the `SO_SNDBUF` and
+/// `SO_RCVBUF` of a socket nothing has set them on.
+pub const MEM_DEFAULT: usize = 212_992;
+
 /// `setsockopt` for an option the socket keeps nowhere: the answers of
 /// [`Socket::setsockopt`] when a socket does not say otherwise, for one that
 /// keeps a few options itself and has this say the rest.
@@ -2225,7 +2257,28 @@ pub(crate) fn sockopt_timeval(data: &[u8]) -> LxResult<[u8; 16]> {
     if !(0..1_000_000).contains(&usec) {
         return Err(LxError::EDOM);
     }
+    // `sock_set_timeout`: a negative `tv_sec` is a timeout of nothing at
+    // all, so the wait ends at once with `EAGAIN`, where `{0, 0}` is no
+    // timeout. Kept as [`NO_WAIT_SEC`], and read back as `{0, 0}`
+    // ([`sockopt_timeval_out`]), as Linux reads back a zero timeout.
+    let sec = i64::from_ne_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
+    if sec < 0 {
+        tv[..8].copy_from_slice(&NO_WAIT_SEC.to_ne_bytes());
+        tv[8..].copy_from_slice(&0i64.to_ne_bytes());
+    }
     Ok(tv)
+}
+
+/// The `tv_sec` a stored timeout holds when it was set negative: no wait.
+const NO_WAIT_SEC: i64 = i64::MIN;
+
+/// A stored `SO_RCVTIMEO` / `SO_SNDTIMEO` as `getsockopt` reports it.
+pub fn sockopt_timeval_out(tv: [u8; 16]) -> [u8; 16] {
+    if tv[..8] == NO_WAIT_SEC.to_ne_bytes() {
+        [0; 16]
+    } else {
+        tv
+    }
 }
 
 /// Minimum `optlen` for a known sockopt before we accept it as a no-op.

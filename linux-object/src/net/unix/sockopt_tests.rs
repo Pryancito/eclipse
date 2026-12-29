@@ -190,3 +190,151 @@ fn with_no_timeout_a_wait_for_room_still_ends_on_room() {
     assert!(r.unwrap().write);
     drop(drain.join().unwrap());
 }
+
+fn int(v: i32) -> [u8; 4] {
+    v.to_ne_bytes()
+}
+
+/// `SO_SNDBUF` and `SO_RCVBUF` read back twice what was set, held to
+/// `net.core.*mem_max` and to the `SOCK_MIN_*BUF` floor, as Linux's
+/// `__sock_set_sndbuf` / `__sock_set_rcvbuf` keep them (gVisor
+/// `SetSocketSendBuf`, `GetSocketRcvbufOption`); they used to read
+/// 212992 whatever was set. The `*FORCE` ones skip the ceiling.
+#[test]
+fn buffer_sizes_read_back_doubled_between_the_floor_and_the_ceiling() {
+    let (a, _b) = pair();
+    let sizes = |s: &UnixSocketState| Socket::get_buffer_capacity(s).unwrap();
+    assert_eq!(sizes(&a), (212_992, 212_992));
+    a.setsockopt(SOL_SOCKET, SO_SNDBUF, &int(i32::MAX)).unwrap();
+    a.setsockopt(SOL_SOCKET, SO_RCVBUF, &int(-1)).unwrap();
+    assert_eq!(sizes(&a), (425_984, 425_984));
+    a.setsockopt(SOL_SOCKET, SO_SNDBUF, &int(0)).unwrap();
+    a.setsockopt(SOL_SOCKET, SO_RCVBUF, &int(0)).unwrap();
+    assert_eq!(sizes(&a), (2304, 4608));
+    a.setsockopt(SOL_SOCKET, SO_SNDBUF, &int(100_000)).unwrap();
+    assert_eq!(sizes(&a).1, 200_000);
+    a.setsockopt(SOL_SOCKET, SO_RCVBUFFORCE, &int(212_993))
+        .unwrap();
+    assert_eq!(sizes(&a).0, 425_986);
+    a.setsockopt(SOL_SOCKET, SO_SNDBUFFORCE, &int(-5)).unwrap();
+    assert_eq!(sizes(&a).1, 4608);
+}
+
+/// The writer's `SO_SNDBUF` bounds what it can have queued and unread:
+/// lowered below what is queued, a non-blocking write is `EAGAIN`
+/// (gVisor `SendBufferOverflow`); raised again, it goes in, and a writer
+/// waiting for room is told (`IncreasedSocketSendBufUnblocksWrites`). The
+/// queue used to hold 4 MiB whatever the option said.
+#[test]
+fn the_writers_sndbuf_bounds_its_queue_and_raising_it_makes_room() {
+    let (a, b) = pair();
+    assert_eq!(Socket::write(&*a, &[1u8; 16_384], None), Ok(16_384));
+    a.setsockopt(SOL_SOCKET, SO_SNDBUF, &int(4096)).unwrap();
+    assert_eq!(
+        Socket::write(&*a, &[1u8; 16_384], None),
+        Err(LxError::EAGAIN)
+    );
+    assert!(!Socket::poll(&*a, PollEvents::OUT).1);
+    a.setsockopt(SOL_SOCKET, SO_SNDBUF, &int(212_992)).unwrap();
+    assert!(Socket::poll(&*a, PollEvents::OUT).1);
+    assert_eq!(Socket::write(&*a, &[1u8; 16_384], None), Ok(16_384));
+    // The default bound is `net.core.wmem_default`: a write takes what fits.
+    let (c, _d) = pair();
+    assert_eq!(
+        Socket::write(&*c, &alloc::vec![0u8; 300_000], None),
+        Ok(crate::net::MEM_DEFAULT)
+    );
+    drop(b);
+}
+
+/// `SO_LINGER`, `SO_RCVLOWAT` and `SO_NO_CHECK` read back what was set
+/// (gVisor `SetAndGetSocketLinger`, `GetSetSocketRcvlowatOption`,
+/// `SetAndGetBooleanSocketOptions`), and a level above `SOL_SOCKET` is
+/// `EOPNOTSUPP`, a unix socket having no options of its own there
+/// (`InvalidSetSockOptLevel`).
+#[test]
+fn linger_rcvlowat_and_no_check_read_back_and_other_levels_are_refused() {
+    let (a, _b) = pair();
+    assert_eq!(Socket::so_linger(&*a), (false, 0));
+    let mut linger = [0u8; 8];
+    linger[..4].copy_from_slice(&int(1));
+    linger[4..].copy_from_slice(&int(5));
+    a.setsockopt(SOL_SOCKET, SO_LINGER, &linger).unwrap();
+    assert_eq!(Socket::so_linger(&*a), (true, 5));
+    assert_eq!(Socket::so_rcvlowat(&*a), 1);
+    a.setsockopt(SOL_SOCKET, SO_RCVLOWAT, &int(100)).unwrap();
+    assert_eq!(Socket::so_rcvlowat(&*a), 100);
+    a.setsockopt(SOL_SOCKET, SO_RCVLOWAT, &int(0)).unwrap();
+    assert_eq!(Socket::so_rcvlowat(&*a), 1);
+    assert!(!Socket::so_no_check(&*a));
+    a.setsockopt(SOL_SOCKET, SO_NO_CHECK, &int(1)).unwrap();
+    assert!(Socket::so_no_check(&*a));
+    // SOL_PACKET's PACKET_AUXDATA, and TCP_NODELAY.
+    assert_eq!(a.setsockopt(263, 16, &int(1)), Err(LxError::EOPNOTSUPP));
+    assert_eq!(a.setsockopt(6, 1, &int(1)), Err(LxError::EOPNOTSUPP));
+}
+
+/// A negative `tv_sec` is a timeout of nothing (`sock_set_timeout` stores
+/// 0): a read with nothing coming is `EAGAIN` at once, where it used to
+/// wait for good as if no timeout had been set (gVisor
+/// `RecvTimeoutNegSecRead`), and `getsockopt` reads `{0, 0}` back.
+#[test]
+fn a_negative_timeout_means_no_wait_at_all() {
+    let (a, b) = pair();
+    Socket::setsockopt(&*a, SOL_SOCKET, SO_RCVTIMEO, &timeval(-1, 0)).unwrap();
+    let mut buf = [0u8; 4];
+    let (r, _) = async_std::task::block_on(Socket::read(&*a, &mut buf));
+    assert_eq!(r, Err(LxError::EAGAIN));
+    assert_eq!(
+        crate::net::sockopt_timeval_out(Socket::so_rcvtimeo(&*a)),
+        [0; 16]
+    );
+    Socket::write(&*b, b"hi", None).unwrap();
+    let (r, _) = async_std::task::block_on(Socket::read(&*a, &mut buf));
+    assert_eq!(r, Ok(2));
+}
+
+/// `TIOCOUTQ` is what this end sent and its peer has not read yet, and 0
+/// once the peer is gone (gVisor `TIOCOUTQSucceeds`,
+/// `TIOCOUTQAfterPeerClose`). It was `ENOTTY`.
+#[test]
+fn outq_is_what_the_peer_has_not_read() {
+    let (a, b) = pair();
+    assert_eq!(a.unread_by_peer(), 0);
+    Socket::write(&*a, b"dangerzone\0", None).unwrap();
+    Socket::write(&*a, b"dangerzone\0", None).unwrap();
+    assert_eq!(a.unread_by_peer(), 22);
+    let mut buf = [0u8; 5];
+    async_std::task::block_on(Socket::read(&*b, &mut buf))
+        .0
+        .unwrap();
+    assert_eq!(a.unread_by_peer(), 17);
+    drop(b);
+    assert_eq!(a.unread_by_peer(), 0);
+}
+
+/// A stream end closed with bytes it never read resets its peer: the
+/// peer's next read that finds nothing is `ECONNRESET`, once, before the
+/// EOF (gVisor `ReadOneSideClosedWithUnreadData`). A close with nothing
+/// unread is a plain EOF.
+#[test]
+fn closing_with_unread_bytes_resets_the_peer_once() {
+    let (a, b) = pair();
+    Socket::write(&*b, &[0u8; 10], None).unwrap();
+    drop(a);
+    let mut buf = [0u8; 10];
+    let read =
+        |s: &UnixSocketState, buf: &mut [u8]| async_std::task::block_on(Socket::read(s, buf)).0;
+    assert!(Socket::poll(&*b, PollEvents::IN).2, "POLLERR");
+    assert_eq!(read(&b, &mut buf), Err(LxError::ECONNRESET));
+    assert_eq!(read(&b, &mut buf), Ok(0));
+
+    let (c, d) = pair();
+    Socket::write(&*d, &[0u8; 10], None).unwrap();
+    async_std::task::block_on(Socket::read(&*c, &mut buf))
+        .0
+        .unwrap();
+    drop(c);
+    assert_eq!(read(&d, &mut buf), Ok(0));
+    assert_eq!(Socket::take_so_error(&*d), 0);
+}

@@ -65,19 +65,6 @@ async fn a_batch_comes_out_whole_and_in_order() {
     }
 }
 
-#[async_std::test]
-async fn one_read_over_two_messages_takes_both_batches() {
-    let (a, b) = pair();
-    let first: Vec<Arc<dyn FileLike>> = (0..3).map(|_| a_file()).collect();
-    let second = a_file();
-    send_with(&a, first.clone(), b"uno");
-    send_with(&a, vec![second.clone()], b"dos");
-    let (n, got) = recv_msg(&b, 6).await;
-    assert_eq!((n, got.len()), (6, 4));
-    assert!(same(&got[0], &first[0]) && same(&got[2], &first[2]));
-    assert!(same(&got[3], &second));
-}
-
 /// A read that does not collect the descriptors of the message it
 /// reads into (a plain `read`, a `recvmsg` with no control buffer) is
 /// the end of them, as `scm_destroy` is on Linux, and at once: they
@@ -152,4 +139,40 @@ async fn a_message_without_descriptors_hands_back_none() {
     send_with(&a, Vec::new(), b"hola");
     let (n, got) = recv_msg(&b, 4).await;
     assert_eq!((n, got.len()), (4, 0));
+}
+
+/// Two messages with descriptors are two reads, however big the buffer:
+/// one read never hands out both batches (gVisor `FDPassNotCoalesced`).
+/// Bytes with no descriptors still run on into the next read's batch.
+#[async_std::test]
+async fn two_messages_with_descriptors_are_not_read_as_one() {
+    let (a, b) = pair();
+    let (f, g) = (a_file(), a_file());
+    send_with(&a, vec![f.clone()], &[1u8; 20]);
+    send_with(&a, vec![g.clone()], &[2u8; 20]);
+    let (n, got) = recv_msg(&b, 100).await;
+    assert_eq!((n, got.len()), (20, 1));
+    assert!(same(&got[0], &f));
+    let (n, got) = recv_msg(&b, 100).await;
+    assert_eq!((n, got.len()), (20, 1));
+    assert!(same(&got[0], &g));
+
+    send_with(&a, vec![], &[3u8; 10]);
+    send_with(&a, vec![f.clone()], &[4u8; 10]);
+    let (n, got) = recv_msg(&b, 100).await;
+    assert_eq!((n, got.len()), (20, 1));
+}
+
+/// A read of no bytes takes the descriptors of the message at the head,
+/// and leaves its bytes (gVisor `ZeroLengthRecvReceivesFD`).
+#[async_std::test]
+async fn a_read_of_no_bytes_takes_the_descriptors_at_the_head() {
+    let (a, b) = pair();
+    let f = a_file();
+    send_with(&a, vec![f.clone()], b"a");
+    let (n, got) = recv_msg(&b, 0).await;
+    assert_eq!((n, got.len()), (0, 1));
+    assert!(same(&got[0], &f));
+    let (n, got) = recv_msg(&b, 4).await;
+    assert_eq!((n, got.len()), (1, 0));
 }

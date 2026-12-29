@@ -230,7 +230,7 @@ fn the_queue_stops_at_its_bound_and_pollout_says_so() {
         "fresh pair is writable"
     );
     fill(&a);
-    assert_eq!(b.inner.lock().buffer.len(), UNIX_STREAM_BUF_MAX);
+    assert_eq!(b.inner.lock().buffer.len(), crate::net::MEM_DEFAULT);
     assert!(
         !Socket::poll(&*a, PollEvents::OUT).1,
         "POLLOUT on a full queue used to say writable"
@@ -393,7 +393,7 @@ async fn a_blocking_writer_gets_every_byte_through_a_slow_reader() {
 fn a_drained_queue_gives_its_big_block_back() {
     let (a, b) = pair();
     fill(&a);
-    assert!(b.inner.lock().buffer.capacity() >= UNIX_STREAM_BUF_MAX);
+    assert!(b.inner.lock().buffer.capacity() >= crate::net::MEM_DEFAULT);
     let mut buf = vec![0u8; 1 << 20];
     while !b.inner.lock().buffer.is_empty() {
         read_now(&b, &mut buf);
