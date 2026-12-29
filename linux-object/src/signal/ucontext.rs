@@ -24,6 +24,7 @@ use kernel_hal::context::UserContext;
 /// `struct __ucontext` for x86_64, which ends with the FPU save area.
 pub mod x86_64 {
     use super::{SignalStack, Sigset};
+    use core::convert::TryInto;
 
     #[repr(C)]
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,6 +35,153 @@ pub mod x86_64 {
     impl Default for FpregsMem {
         fn default() -> Self {
             Self { mem: [0; 64] }
+        }
+    }
+
+    /// What a handler is shown of the FPU and what `sigreturn` takes back:
+    /// the 512-byte FXSAVE image (`struct _fpstate`), found through
+    /// `uc_mcontext.fpregs`.
+    ///
+    /// Linux puts the XSAVE image of the interrupted thread on the signal
+    /// stack and points `fpregs` at it; a handler reads and may change the
+    /// registers there (gVisor `FPSigTest`), and the handler itself starts
+    /// with the FPU in its initial state. Here the legacy 512 bytes are
+    /// shown and taken back; the rest of the XSAVE state (AVX upper halves
+    /// and above) is not in the frame and comes back as it was. The
+    /// software-reserved words that would announce an XSAVE extension
+    /// (`FP_XSTATE_MAGIC1`) stay zero, which is how a reader knows the image
+    /// is plain FXSAVE.
+    #[cfg(target_arch = "x86_64")]
+    pub mod fpu {
+        use super::FpregsMem;
+        use core::convert::TryInto;
+        use kernel_hal::context::UserContext;
+
+        /// The FXSAVE image, the first part of every save area.
+        pub const LEGACY: usize = 512;
+        const FCW: usize = 0;
+        const MXCSR: usize = 24;
+        const MXCSR_MASK: usize = 28;
+        const ST: usize = 32;
+        const XMM: usize = 160;
+        const XMM_END: usize = 416;
+        const SW_RESERVED: usize = 464;
+        const XSTATE_BV: usize = 512;
+        const XSTATE_X87: u64 = 1 << 0;
+        const XSTATE_SSE: u64 = 1 << 1;
+        /// The x87 control word after `FNINIT`.
+        const FCW_INIT: u16 = 0x037f;
+        /// `MXCSR` at reset: every exception masked, round to nearest.
+        const MXCSR_INIT: u32 = 0x1f80;
+        /// The `MXCSR` bits every SSE CPU has, for a save area whose own
+        /// `mxcsr_mask` is zero.
+        const MXCSR_DEFAULT_MASK: u32 = 0xffbf;
+
+        fn xstate_bv(area: &[u8]) -> u64 {
+            u64::from_le_bytes(area[XSTATE_BV..XSTATE_BV + 8].try_into().unwrap())
+        }
+
+        fn set_xstate_bv(area: &mut [u8], bv: u64) {
+            area[XSTATE_BV..XSTATE_BV + 8].copy_from_slice(&bv.to_le_bytes());
+        }
+
+        /// The legacy image of `area`, with a component the save left in its
+        /// initial state (a clear `XSTATE_BV` bit, whose bytes `XSAVEOPT`
+        /// may not have written) shown as that state. `components` is zero
+        /// on the FXSAVE path, where the image is always whole.
+        pub fn legacy_image(area: &[u8], components: u32) -> [u8; LEGACY] {
+            let mut img = [0u8; LEGACY];
+            img.copy_from_slice(&area[..LEGACY]);
+            if components != 0 {
+                let bv = xstate_bv(area);
+                if bv & XSTATE_X87 == 0 {
+                    img[..MXCSR].fill(0);
+                    img[FCW..FCW + 2].copy_from_slice(&FCW_INIT.to_le_bytes());
+                    img[ST..XMM].fill(0);
+                }
+                if bv & XSTATE_SSE == 0 {
+                    img[XMM..XMM_END].fill(0);
+                }
+            }
+            img[SW_RESERVED..].fill(0);
+            img
+        }
+
+        /// Put a handler's legacy image back into `area`: every byte but the
+        /// `mxcsr_mask` the CPU wrote, with `MXCSR` held to that mask (a
+        /// reserved bit set there is a `#GP` on the `FXRSTOR`/`XRSTOR` of
+        /// the way out, in the kernel), and the x87 and SSE components
+        /// marked as present so the restore loads them.
+        pub fn put_legacy_image(area: &mut [u8], img: &[u8; LEGACY], components: u32) {
+            let mask =
+                match u32::from_le_bytes(area[MXCSR_MASK..MXCSR_MASK + 4].try_into().unwrap()) {
+                    0 => MXCSR_DEFAULT_MASK,
+                    m => m,
+                };
+            let mxcsr = u32::from_le_bytes(img[MXCSR..MXCSR + 4].try_into().unwrap()) & mask;
+            area[..MXCSR_MASK].copy_from_slice(&img[..MXCSR_MASK]);
+            area[MXCSR..MXCSR + 4].copy_from_slice(&mxcsr.to_le_bytes());
+            area[ST..SW_RESERVED].copy_from_slice(&img[ST..SW_RESERVED]);
+            if components != 0 {
+                let bv = xstate_bv(area) | XSTATE_X87 | XSTATE_SSE;
+                set_xstate_bv(area, bv & (u64::from(components) | XSTATE_X87 | XSTATE_SSE));
+            }
+        }
+
+        /// The FPU a handler starts with: the initial state (`FNINIT`, a
+        /// reset `MXCSR`, every register zero, no AVX state), as
+        /// `fpu__clear_user_states` leaves it.
+        pub fn init_state(area: &mut [u8], components: u32) {
+            let mut mask = [0u8; 4];
+            mask.copy_from_slice(&area[MXCSR_MASK..MXCSR_MASK + 4]);
+            area[..LEGACY].fill(0);
+            area[FCW..FCW + 2].copy_from_slice(&FCW_INIT.to_le_bytes());
+            area[MXCSR..MXCSR + 4].copy_from_slice(&MXCSR_INIT.to_le_bytes());
+            area[MXCSR_MASK..MXCSR_MASK + 4].copy_from_slice(&mask);
+            if components != 0 {
+                set_xstate_bv(area, 0);
+            }
+        }
+
+        impl FpregsMem {
+            /// The image of `ctx`'s FPU a handler is shown.
+            pub fn of_context(ctx: &UserContext) -> Self {
+                Self::from_bytes(&legacy_image(
+                    ctx.extended_state(),
+                    UserContext::xsave_components(),
+                ))
+            }
+
+            /// Put this image back as `ctx`'s FPU.
+            pub fn restore_into(&self, ctx: &mut UserContext) {
+                let components = UserContext::xsave_components();
+                put_legacy_image(ctx.extended_state_mut(), &self.to_bytes(), components);
+            }
+        }
+
+        /// Start `ctx`'s handler with the initial FPU state.
+        pub fn clear_for_handler(ctx: &mut UserContext) {
+            init_state(ctx.extended_state_mut(), UserContext::xsave_components());
+        }
+    }
+
+    impl FpregsMem {
+        /// The 512 bytes, as the CPU lays them out.
+        pub fn to_bytes(&self) -> [u8; 512] {
+            let mut out = [0u8; 512];
+            for (i, w) in self.mem.iter().enumerate() {
+                out[i * 8..i * 8 + 8].copy_from_slice(&w.to_ne_bytes());
+            }
+            out
+        }
+
+        /// From the 512 bytes the CPU lays out.
+        pub fn from_bytes(bytes: &[u8; 512]) -> Self {
+            let mut mem = [0usize; 64];
+            for (i, w) in mem.iter_mut().enumerate() {
+                *w = usize::from_ne_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+            }
+            Self { mem }
         }
     }
 
@@ -95,8 +243,8 @@ pub mod x86_64 {
         pub trapno: usize,
         pub oldmask: usize,
         pub cr2: usize,
-        // fpregs
-        // TODO
+        /// `fpregs`: where the FXSAVE image of the interrupted FPU is, the
+        /// frame's own `fpregs_mem` (see [`fpu`]).
         pub fpstate: usize,
         // reserved
         pub _reserved1: [usize; 8],
@@ -789,7 +937,7 @@ pub mod aarch64 {
 }
 
 #[cfg(target_arch = "x86_64")]
-pub use x86_64::{FpregsMem, MachineContext, SignalUserContext};
+pub use x86_64::{fpu, FpregsMem, MachineContext, SignalUserContext};
 
 #[cfg(target_arch = "riscv64")]
 pub use riscv64::{MachineContext, SignalUserContext};
@@ -1296,5 +1444,105 @@ mod ucontext_register_tests {
             0,
             "TF is not restorable: nothing here turns the #DB into a SIGTRAP"
         );
+    }
+}
+
+/// The FPU image of a signal frame (gVisor `FPSigTest.StateInFrame`): what a
+/// handler is shown, what `sigreturn` takes back, and the state the handler
+/// itself starts in.
+#[cfg(all(test, target_arch = "x86_64"))]
+mod fpu_image_tests {
+    use super::x86_64::fpu::{init_state, legacy_image, put_legacy_image, LEGACY};
+    use core::convert::TryInto;
+
+    const XMM0: usize = 160;
+    const MXCSR: usize = 24;
+    const MXCSR_MASK: usize = 28;
+    const XSTATE_BV: usize = 512;
+
+    fn area() -> [u8; 2688] {
+        let mut a = [0u8; 2688];
+        a[0..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        a[MXCSR..MXCSR + 4].copy_from_slice(&0x1f80u32.to_le_bytes());
+        a[MXCSR_MASK..MXCSR_MASK + 4].copy_from_slice(&0xffffu32.to_le_bytes());
+        a[XMM0..XMM0 + 8].copy_from_slice(&0xdeadbeeffacefeedu64.to_le_bytes());
+        a[XSTATE_BV] = 0b111;
+        a
+    }
+
+    fn xmm0(b: &[u8]) -> u64 {
+        u64::from_le_bytes(b[XMM0..XMM0 + 8].try_into().unwrap())
+    }
+
+    #[test]
+    fn the_handler_is_shown_the_interrupted_xmm_registers() {
+        let a = area();
+        assert_eq!(xmm0(&legacy_image(&a, 0b111)), 0xdeadbeeffacefeed);
+        assert_eq!(
+            xmm0(&legacy_image(&a, 0)),
+            0xdeadbeeffacefeed,
+            "FXSAVE path"
+        );
+    }
+
+    #[test]
+    fn a_component_left_in_its_initial_state_is_shown_as_that_state() {
+        // XSAVEOPT does not write a component whose XSTATE_BV bit is clear:
+        // the bytes may be anyone's.
+        let mut a = area();
+        a[XSTATE_BV] = 0b001;
+        assert_eq!(xmm0(&legacy_image(&a, 0b111)), 0);
+        a[XSTATE_BV] = 0b010;
+        a[2] = 0xff; // a stale fsw
+        let img = legacy_image(&a, 0b111);
+        assert_eq!(u16::from_le_bytes([img[0], img[1]]), 0x037f);
+        assert_eq!(img[2], 0);
+    }
+
+    #[test]
+    fn sigreturn_takes_back_what_the_handler_wrote_and_loads_it() {
+        let mut a = area();
+        a[XSTATE_BV] = 0b100; // only AVX in use: x87/SSE would load as init
+        let mut img = legacy_image(&a, 0b111);
+        img[XMM0..XMM0 + 8].copy_from_slice(&0xfacefeedbaad1deau64.to_le_bytes());
+        put_legacy_image(&mut a, &img, 0b111);
+        assert_eq!(xmm0(&a), 0xfacefeedbaad1dea);
+        assert_eq!(a[XSTATE_BV], 0b111, "x87 and SSE marked present, AVX kept");
+    }
+
+    #[test]
+    fn a_reserved_mxcsr_bit_from_the_handler_is_dropped() {
+        // An MXCSR bit outside the mask is a #GP on the restore, in the
+        // kernel's own FXRSTOR/XRSTOR.
+        let mut a = area();
+        a[MXCSR_MASK..MXCSR_MASK + 4].copy_from_slice(&0xffbfu32.to_le_bytes());
+        let mut img = legacy_image(&a, 0b111);
+        img[MXCSR..MXCSR + 4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        img[MXCSR_MASK..MXCSR_MASK + 4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        put_legacy_image(&mut a, &img, 0b111);
+        assert_eq!(
+            u32::from_le_bytes(a[MXCSR..MXCSR + 4].try_into().unwrap()),
+            0xffbf
+        );
+        assert_eq!(
+            u32::from_le_bytes(a[MXCSR_MASK..MXCSR_MASK + 4].try_into().unwrap()),
+            0xffbf,
+            "the CPU's mask is not the handler's to change"
+        );
+    }
+
+    #[test]
+    fn a_handler_starts_with_the_initial_fpu() {
+        let mut a = area();
+        init_state(&mut a, 0b111);
+        assert_eq!(xmm0(&a), 0);
+        assert_eq!(u16::from_le_bytes([a[0], a[1]]), 0x037f);
+        assert_eq!(
+            u32::from_le_bytes(a[MXCSR..MXCSR + 4].try_into().unwrap()),
+            0x1f80
+        );
+        assert_eq!(a[XSTATE_BV], 0, "every component initial");
+        assert_eq!(a[MXCSR_MASK..MXCSR_MASK + 4], 0xffffu32.to_le_bytes());
+        assert_eq!(a.len() >= LEGACY, true);
     }
 }

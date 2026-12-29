@@ -75,9 +75,12 @@ impl ProcInitInfo {
         // error -- so name the empty case rather than rely on the caller.
         let execfn: &str =
             execfn.unwrap_or_else(|| self.args.first().map(|s| s.as_str()).unwrap_or(""));
-        let table_entries = 1 + self.args.len() + 1 + self.envs.len() + 1 + self.auxv.len() * 2 + 6;
+        let platform = elf_platform(word);
+        let table_entries =
+            1 + self.args.len() + 1 + self.envs.len() + 1 + self.auxv.len() * 2 + 6 + 4;
         let strings: usize = execfn.len()
             + 1
+            + platform.map_or(0, |p| p.len() + 1)
             + self.args.iter().map(|s| s.len() + 1).sum::<usize>()
             + self.envs.iter().map(|s| s.len() + 1).sum::<usize>();
         let needed = 16 + strings + table_entries * 8 + 32;
@@ -110,6 +113,13 @@ impl ProcInitInfo {
         // 2. Program name for AT_EXECFN
         writer.push_str(execfn);
         let execfn_ptr = writer.sp;
+
+        // 2b. `AT_PLATFORM`, Linux's `ELF_PLATFORM` string, which glibc's
+        // loader expands as `$PLATFORM` in library search paths.
+        let platform_ptr = platform.map(|p| {
+            writer.push_str(p);
+            writer.sp
+        });
 
         // 3. Environment strings, then 4. argv strings, each list pushed in
         // reverse so that it reads upwards in order, as Linux lays them out:
@@ -173,6 +183,12 @@ impl ProcInitInfo {
         table.push(random_ptr);
         table.push(AT_EXECFN as usize);
         table.push(execfn_ptr);
+        table.push(AT_CLKTCK as usize);
+        table.push(USER_HZ);
+        if let Some(ptr) = platform_ptr {
+            table.push(AT_PLATFORM as usize);
+            table.push(ptr);
+        }
         table.push(0); // AT_NULL type
         table.push(0); // AT_NULL value
 
@@ -559,7 +575,23 @@ pub const AT_EUID: u8 = 12;
 pub const AT_GID: u8 = 13;
 pub const AT_EGID: u8 = 14;
 pub const AT_SECURE: u8 = 23;
+pub const AT_PLATFORM: u8 = 15;
+pub const AT_CLKTCK: u8 = 17;
 pub const AT_RANDOM: u8 = 25;
+/// The tick `times(2)` and `/proc` count in (`AT_CLKTCK`, `sysconf(_SC_CLK_TCK)`).
+pub const USER_HZ: usize = 100;
+
+/// Linux's `ELF_PLATFORM` for a process whose words are `word` bytes wide:
+/// what `AT_PLATFORM` points at, or `None` where Linux passes no such entry.
+pub fn elf_platform(word: usize) -> Option<&'static str> {
+    if cfg!(target_arch = "x86_64") {
+        Some(if word == 4 { "i686" } else { "x86_64" })
+    } else if cfg!(target_arch = "aarch64") {
+        Some(if word == 4 { "v8l" } else { "aarch64" })
+    } else {
+        None
+    }
+}
 pub const AT_EXECFN: u8 = 31;
 /// The smallest signal frame this kernel delivers, in bytes: what
 /// `sysconf(_SC_MINSIGSTKSZ)` reports and four times of which is
@@ -759,8 +791,8 @@ mod initial_stack_tests {
         words.extend([0, 0]);
         assert_eq!(
             words.len(),
-            2 * 4 + 2,
-            "two handed in, AT_RANDOM, AT_EXECFN"
+            2 * (5 + elf_platform(8).is_some() as usize) + 2,
+            "two handed in, AT_RANDOM, AT_EXECFN, AT_CLKTCK, AT_PLATFORM"
         );
         assert_eq!(stack.auxv(), &words[..]);
     }
@@ -1215,6 +1247,20 @@ mod initial_stack_tests {
     }
 
     #[test]
+    fn the_platform_and_the_clock_tick_are_in_the_aux_vector() {
+        // gVisor ProcSelfAuxv.EntryPresence/Platform: glibc's loader reads
+        // AT_PLATFORM for `$PLATFORM`, and `sysconf(_SC_CLK_TCK)` is AT_CLKTCK.
+        let img = Image::of(&["/bin/sh"], &[], auxv_of(&[(AT_PAGESZ, 4096)]));
+        let (_, _, _, auxv) = img.decode();
+        let value = |key: u8| auxv.iter().find(|(k, _)| *k == key as usize).map(|e| e.1);
+        assert_eq!(value(AT_CLKTCK), Some(100));
+        match elf_platform(8) {
+            Some(name) => assert_eq!(img.cstr(value(AT_PLATFORM).expect("AT_PLATFORM")), name),
+            None => assert_eq!(value(AT_PLATFORM), None),
+        }
+    }
+
+    #[test]
     fn the_identity_block_does_not_displace_the_rest_of_the_aux_vector() {
         // Five more entries is five more pairs of words between the envp NULL
         // and the AT_NULL terminator, and `push_at` sizes its buffer up
@@ -1306,9 +1352,9 @@ mod initial_stack_tests {
         assert_eq!(argc, args.len());
         assert_eq!(got_args[args.len() - 1], args[args.len() - 1]);
         assert_eq!(got_envs.len(), 200);
-        // The eleven handed in, plus the `AT_RANDOM` and `AT_EXECFN` the
-        // builder adds itself.
-        assert_eq!(auxv.len(), 13);
+        // The eleven handed in, plus the `AT_RANDOM`, `AT_EXECFN`,
+        // `AT_CLKTCK` and `AT_PLATFORM` the builder adds itself.
+        assert_eq!(auxv.len(), 14 + elf_platform(8).is_some() as usize);
         assert!(img.sp.is_multiple_of(16));
     }
 }

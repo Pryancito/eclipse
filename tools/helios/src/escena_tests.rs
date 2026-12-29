@@ -338,6 +338,15 @@ fn the_schema_and_the_element_type_hold_exactly_the_same_fields() {
         tipo: "rect".into(),
         // El que no se escribe cuando es cero.
         minimo: 1.0,
+        formula: "x".into(),
+        desde: 1.0,
+        hasta: 1.0,
+        abajo: 1.0,
+        arriba: 1.0,
+        formula_x: "u".into(),
+        formula_y: "u".into(),
+        vueltas: 1.0,
+        camino: "M0 0L1 1".into(),
         ..Default::default()
     })
     .unwrap();
@@ -740,6 +749,9 @@ fn una_barra_no_es_un_boton() {
                     | Tipo::Casilla
                     | Tipo::Deslizador
                     | Tipo::Tira
+                    | Tipo::Formula
+                    | Tipo::Curva
+                    | Tipo::Trazo
                     | Tipo::Barra
                     | Tipo::Grafica
                     | Tipo::Linea
@@ -2019,7 +2031,9 @@ fn cada_hoja_y_cada_caja_se_leen_con_todos_sus_campos() {
         "canal" => serde_json::json!("c"),
         "alfa" => serde_json::json!(1),
         "columnas" | "ocupa" => serde_json::json!(2),
-        "minimo" => serde_json::json!(1),
+        "minimo" | "desde" | "abajo" => serde_json::json!(1),
+        "formula" | "formula_x" | "formula_y" => serde_json::json!("t"),
+        "camino" => serde_json::json!("M0 0L9 9"),
         _ => serde_json::json!(20),
     };
     for t in crate::cajas::HOJAS {
@@ -2048,4 +2062,31 @@ fn cada_hoja_y_cada_caja_se_leen_con_todos_sus_campos() {
             assert_eq!(es.elementos.len(), 4, "{} en {caja}: {dicho:?}", t.nombre());
         }
     }
+}
+
+/// El valor de un deslizador es un numero, y el modelo lo escribe sin comillas.
+#[test]
+fn un_valor_se_puede_escribir_como_numero() {
+    let valor = |t: &str| {
+        let hoja = hojas_de_caja()
+            .into_iter()
+            .find(|f| f["properties"]["tipo"]["enum"][0] == t)
+            .expect(t);
+        hoja["properties"]["valor"].clone()
+    };
+    assert_eq!(valor("deslizador")["type"], "number");
+    assert_eq!(
+        valor("interruptor")["enum"],
+        serde_json::json!(["si", "no"])
+    );
+    let (es, _) = Escena::leer_tolerante(
+        r##"{"titulo":"t","fondo":"#000000","frente":"#ffffff","elementos":[{"tipo":"columna","hijos":[
+        {"tipo":"deslizador","nombre":"a","minimo":-5,"maximo":5,"valor":2},
+        {"tipo":"campo","nombre":"n","texto":"0"},
+        {"tipo":"boton","texto":"7","radio":4,"color":"#38e1ff","accion":"escribe","destino":"n","valor":7}
+        ]}],"ancho":300,"alto":200}"##,
+    )
+    .expect("se lee");
+    assert_eq!(es.elementos[0].inicio(), "2");
+    assert_eq!(es.elementos[2].valor, "7");
 }

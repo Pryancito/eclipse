@@ -384,6 +384,10 @@ hal_fn_impl! {
             cpuinfo_flags_string()
         }
 
+        fn cpu_signature() -> u32 {
+            core::arch::x86_64::__cpuid(1).eax
+        }
+
         fn cpu_count() -> u8 {
             super::smp::cpu_count() as u8
         }

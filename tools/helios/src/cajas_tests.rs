@@ -185,8 +185,8 @@ fn una_escena_de_cajas_cortada_se_rescata() {
     let j = escena::recorta_truncada(&entera[..corte]).expect("hay teclas enteras");
     let es = escena(&j);
     let teclas = es.elementos.iter().filter(|e| e.accion().is_some()).count();
-    // Las diez que llegaron enteras, y el «=» que iba despues del corte.
-    assert_eq!(teclas, 11);
+    // Las diez que llegaron enteras, y el «+» y el «=», que iban despues.
+    assert_eq!(teclas, 12);
 }
 
 /// Lo que escribio gemma4 el 29-dic por «calculadora»: el teclado, la pantalla
@@ -280,6 +280,31 @@ fn un_teclado_sin_pantalla_ni_igual_los_tiene() {
     assert!(de("=").ancho > de("1").ancho * 3.0);
     let (a, b, c) = (de("7").y, de("4").y, de("1").y);
     assert!((b - a - (c - b)).abs() <= 1.0);
+}
+
+/// Otra de la misma mañana: con todo menos el «+».
+#[test]
+fn a_una_calculadora_que_no_suma_se_le_pone_el_mas() {
+    let mut teclas: Vec<_> = "789/456*123-0."
+        .chars()
+        .map(|c| {
+            serde_json::json!({ "tipo": "boton", "texto": c.to_string(), "color": "#38e1ff",
+                "accion": "escribe", "destino": "n", "valor": c.to_string() })
+        })
+        .collect();
+    teclas.push(
+        serde_json::json!({ "tipo": "boton", "texto": "=", "color": "#38e1ff",
+        "accion": "calcula", "destino": "n" }),
+    );
+    let mut arbol: Vec<Elemento> = serde_json::from_value(serde_json::json!([
+        { "tipo": "campo", "nombre": "n", "texto": "0" },
+        { "tipo": "rejilla", "columnas": 4, "hijos": teclas }
+    ]))
+    .expect("se lee");
+    completa_los_teclados(&mut arbol);
+    let t: String = arbol[1].hijos.iter().map(|h| h.texto.as_str()).collect();
+    assert_eq!(t, "789/456*123-0.+=");
+    assert_eq!(arbol[1].hijos[14].valor, "+");
 }
 
 /// Un par de botones no es un teclado, y uno sin operaciones no se calcula.

@@ -213,6 +213,7 @@ fn the_senders_a_drain_wakes_are_cleared_and_pulsed() {
 fn a_socket_that_sends_through_a_peer_does_not_park_on_a_targets_list() {
     let target = UnixSocketState::new();
     target.set_socket_type(SocketType::SOCK_DGRAM);
+    target.make_roomy();
     // With room, the park is undone at once: this one is full.
     target.inner.lock().buffer.push_back(0);
 

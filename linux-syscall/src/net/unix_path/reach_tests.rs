@@ -210,10 +210,89 @@ fn a_socket_is_reached_through_another_path_to_its_node() {
             other.link("gone", &gone).unwrap();
             assert_eq!(s.sys_close(lone.into()), Ok(0));
             let c2 = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            // Linux finds the node, and nobody behind it: `ECONNREFUSED`,
+            // the answer PulseAudio unlinks a stale socket file on.
             assert_eq!(
                 connect(&mut s, c2, "/node-b/gone").await,
+                Err(LxError::ECONNREFUSED)
+            );
+        })
+    });
+}
+
+/// A socket's own inode takes `fchmod(2)` (it was `EBADF`, as for an fd
+/// that is no file), and `bind` gives the node it makes that mode less the
+/// umask, as `unix_bind_bsd` takes `SOCK_INODE(sock)->i_mode` (gVisor
+/// `SocketTest.UnixSocketStat`). An untouched socket still gives `0777`
+/// less the umask.
+#[test]
+fn bind_gives_the_node_the_sockets_own_mode_less_the_umask() {
+    let proc = a_process(43_491);
+    on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let mut s = own(sys);
+            let fd = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(s.sys_fchmod(FileDesc::from(fd), 0o765), Ok(0));
+            let p = s.linux_process();
+            let md = p
+                .get_file_like(FileDesc::from(fd))
+                .unwrap()
+                .metadata()
+                .unwrap();
+            assert_eq!(md.mode, 0o765);
+            s.sys_umask(0o123).unwrap();
+            assert_eq!(bind(&mut s, fd, "/mode.sock").await, Ok(0));
+            let node = |s: &Syscall<'_>, path: &str| {
+                s.linux_process()
+                    .lookup_inode_at(FileDesc::CWD, path, true)
+                    .unwrap()
+                    .metadata()
+                    .unwrap()
+            };
+            let md = node(&s, "/mode.sock");
+            assert_eq!(md.type_, rcore_fs::vfs::FileType::Socket);
+            assert_eq!(md.mode, 0o765 & !0o123);
+            let plain = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(bind(&mut s, plain, "/plain.sock").await, Ok(0));
+            assert_eq!(node(&s, "/plain.sock").mode, 0o777 & !0o123);
+        })
+    });
+}
+
+/// `unix_find_bsd`: a path that is there but is not a socket is
+/// `ECONNREFUSED`, as a missing one is `ENOENT` (gVisor
+/// `ConnectToFilePath`). And `unix_bind_bsd` makes the node before it asks
+/// whether the socket is bound: a second bind at a taken path is
+/// `EADDRINUSE`, at a free one `EINVAL` (os-test `unix/bind-bind-same`).
+#[test]
+fn a_path_that_is_no_socket_refuses_and_a_taken_one_is_in_use() {
+    let proc = a_process(43_492);
+    on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let mut s = own(sys);
+            mkdir(&s, "/notsock", 0o777);
+            let c = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(
+                connect(&mut s, c, "/notsock").await,
+                Err(LxError::ECONNREFUSED)
+            );
+            assert_eq!(
+                connect(&mut s, c, "/notsock/none").await,
                 Err(LxError::ENOENT)
             );
+
+            let fd = s.sys_socket(AF_UNIX, SOCK_STREAM, 0).unwrap();
+            assert_eq!(bind(&mut s, fd, "/twice.sock").await, Ok(0));
+            assert_eq!(
+                bind(&mut s, fd, "/twice.sock").await,
+                Err(LxError::EADDRINUSE)
+            );
+            assert_eq!(bind(&mut s, fd, "/other.sock").await, Err(LxError::EINVAL));
+            // The refused bind left no node behind.
+            assert!(s
+                .linux_process()
+                .lookup_inode_at(FileDesc::CWD, "/other.sock", true)
+                .is_err());
         })
     });
 }

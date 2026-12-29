@@ -2,7 +2,6 @@ use {
     super::*,
     crate::util::block_range::BlockIter,
     alloc::collections::VecDeque,
-    alloc::collections::{btree_map::Entry, BTreeMap},
     alloc::sync::{Arc, Weak},
     alloc::vec::Vec,
     core::cell::{Ref, RefCell, RefMut, UnsafeCell},
@@ -599,7 +598,7 @@ struct VMObjectPagedInner {
     /// The size in bytes.
     size: usize,
     /// Physical frames of this VMO.
-    frames: BTreeMap<usize, PageState>,
+    frames: PageMap<PageState>,
     /// All mappings to this VMO.
     mappings: Vec<Weak<VmMapping>>,
     /// Cache Policy
@@ -730,7 +729,7 @@ impl VMObjectPaged {
                 parent_offset: 0usize,
                 parent_limit: 0usize,
                 size: pages * PAGE_SIZE,
-                frames: BTreeMap::new(),
+                frames: PageMap::new(),
                 mappings: Vec::new(),
                 cache_policy: CachePolicy::Cached,
                 contiguous: false,
@@ -754,7 +753,7 @@ impl VMObjectPaged {
                 parent_offset: 0usize,
                 parent_limit: 0usize,
                 size: pages * PAGE_SIZE,
-                frames: BTreeMap::new(),
+                frames: PageMap::new(),
                 mappings: Vec::new(),
                 cache_policy: CachePolicy::Cached,
                 contiguous: false,
@@ -799,7 +798,7 @@ impl VMObjectPaged {
                 parent_offset: 0usize,
                 parent_limit: 0usize,
                 size: pages * PAGE_SIZE,
-                frames: BTreeMap::new(),
+                frames: PageMap::new(),
                 mappings: Vec::new(),
                 cache_policy: CachePolicy::Cached,
                 contiguous: false,
@@ -876,7 +875,7 @@ impl VMObjectPaged {
         } else {
             None
         };
-        let mut frames = BTreeMap::new();
+        let mut frames = PageMap::new();
         let mut next = 0;
         let (size, source, cache) = loop {
             let inner = self.get_inner();
@@ -884,7 +883,7 @@ impl VMObjectPaged {
             // come in while the lock was down.
             may_copy(&inner)?;
             let mut more = None;
-            for (copied, (&idx, state)) in inner.frames.range(next..).enumerate() {
+            for (copied, (idx, state)) in inner.frames.range(next..).enumerate() {
                 if copied == FORK_COPY_BATCH {
                     more = Some(idx);
                     break;
@@ -1727,7 +1726,10 @@ impl VMObjectTrait for VMObjectPaged {
             {
                 return Err(ZxError::BAD_STATE);
             }
-            while let Some(page) = inner.frames.range(range.clone()).next().map(|(k, _)| *k) {
+            while let Some(page) = {
+                let first = inner.frames.range(range.clone()).next().map(|(k, _)| k);
+                first
+            } {
                 inner.decommit(page, &mut graveyard);
             }
             // A page read from the source before this (a truncate, which
@@ -2099,7 +2101,7 @@ impl VMObjectTrait for VMObjectPaged {
         }
         let inner = self.get_inner();
         let mut n = 0;
-        for (&page, state) in inner.frames.range(start..end) {
+        for (page, state) in inner.frames.range(start..end) {
             if n == out.len() {
                 return (n, page);
             }
@@ -2961,7 +2963,7 @@ impl VMObjectPagedInner {
                 parent_offset: offset,
                 parent_limit: (offset + len).min(self.size),
                 size: len,
-                frames: BTreeMap::new(),
+                frames: PageMap::new(),
                 mappings: Vec::new(),
                 cache_policy: CachePolicy::Cached,
                 contiguous: false,
@@ -3408,7 +3410,8 @@ impl VMObjectPagedInner {
         if new_size == 0 && new_size < self.size {
             graveyard.extend(
                 core::mem::take(&mut self.frames)
-                    .into_values()
+                    .into_iter()
+                    .map(|(_, state)| state)
                     .map(PageState::take),
             );
             if let Some(parent) = self.parent.as_ref() {
@@ -3622,6 +3625,8 @@ const VM_PAGE_OBJECT_MAX_PIN_COUNT: u8 = 31;
 
 mod flat_cow;
 use flat_cow::PageFrame;
+mod page_map;
+use page_map::{Entry, PageMap};
 
 #[cfg(test)]
 mod tests;

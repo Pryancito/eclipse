@@ -978,3 +978,40 @@ fn una_traza_dibuja_los_numeros_que_le_llegan() {
     // salta en vez de tirar la traza entera.
     assert!(pinta("ayer 1, hoy 5\nmañana 2") > 0);
 }
+
+/// Una formula, una curva y un trazo, mirados por sus pixeles.
+#[test]
+fn las_formulas_y_los_trazos_se_pintan_donde_toca() {
+    let j = serde_json::json!({
+        "titulo": "t", "fondo": "#000000", "frente": "#ffffff", "ancho": 300, "alto": 100,
+        "elementos": [
+            { "tipo": "formula", "x": 0, "y": 0, "ancho": 100, "alto": 100, "formula": "x",
+              "desde": 0, "hasta": 1, "abajo": 0, "arriba": 1, "color": "#ff0000", "grosor": 4 },
+            { "tipo": "curva", "x": 100, "y": 0, "ancho": 100, "alto": 100, "formula_x": "cos(u)",
+              "formula_y": "sin(u)", "vueltas": 1, "grosor": 0, "color": "#00ff00" },
+            { "tipo": "trazo", "camino": "M200 0H300V100H200Z M230 30H270V70H230Z", "grosor": 0,
+              "color": "#0000ff" }
+        ]
+    });
+    let (es, dicho) = Escena::leer_tolerante(&j.to_string()).expect("se lee");
+    assert_eq!(es.elementos.len(), 3, "{dicho:?}");
+    let cv = pintada(&es);
+    let (w, h) = (cv.width() as usize, cv.height() as usize);
+    let mut buf = vec![0u8; w * h * 4];
+    assert!(cv.blit_argb(&mut buf));
+    let en = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        (buf[i + 2] > 128, buf[i + 1] > 128, buf[i] > 128)
+    };
+    const NADA: (bool, bool, bool) = (false, false, false);
+    // La recta sube hacia la derecha.
+    assert_eq!(en(25, 75), (true, false, false));
+    assert_eq!(en(75, 25), (true, false, false));
+    assert_eq!(en(25, 25), NADA);
+    // El circulo va lleno y no llega a las esquinas de su caja.
+    assert_eq!(en(150, 50), (false, true, false));
+    assert_eq!(en(104, 4), NADA);
+    // El cuadro tiene su agujero.
+    assert_eq!(en(210, 50), (false, false, true));
+    assert_eq!(en(250, 50), NADA);
+}

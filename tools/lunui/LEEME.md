@@ -1,0 +1,69 @@
+# LunUI
+
+La libreria de dibujo de interfaz de Eclipse: la que tienen que pintar todos
+los `lunar*` y Helios, para que un boton sea el mismo boton en todo el
+escritorio.
+
+**Base: [FerroUI](https://github.com/wieslawsoltes/FerroUI) (MIT)**, con las
+formas de **WinUI 3** y nuestra paleta encima. Lo que hay hoy y lo que falta:
+
+| pieza | estado |
+|---|---|
+| La pila (propiedades, arbol, reparto, entrada, controles, tema WinUI 3) | de FerroUI, puesta |
+| El pintor | `ferroui-vello`, rasterizador de CPU, Rust puro |
+| Las letras | `src/letras.rs`: DejaVu del disco, sin fontconfig |
+| El moldeado de texto | `src/moldeado.rs`: rustybuzz, Rust puro |
+| El tema, como tabla de papeles | `src/tema.rs` + `src/tecno.rs` |
+| El panel anclado (`wlr-layer-shell`) | `src/plataforma.rs`, sobre smithay-client-toolkit |
+| El `ITopLevelImpl` de FerroUI sobre ese panel | **falta**, y es lo siguiente |
+| Ventanas normales (`xdg-shell`) y decoracion del servidor | **falta**; las pide Helios |
+| Teclado y raton | **falta** |
+| El tema «Corona» | **falta** |
+| Pasar `lunarbar`, `lunarrun`, `lunarbg` y Helios | **falta**; `lunarbar` el ultimo, que esta siempre en pantalla |
+
+## Las tres cosas que no se pueden tocar sin medir otra vez
+
+1. **Ni Skia ni HarfBuzz.** Son las opciones por defecto de FerroUI y las dos
+   son C++. HarfBuzz, ademas, se para cruzando a musl: `failed to find tool
+   "x86_64-linux-musl-g++"`. Por eso el pintor es Vello y el moldeador es
+   nuestro.
+2. **`fontique` va vendorizada** para que no arrastre fontconfig; sin ese
+   parche de una linea la crate **no cruza a musl**. Ver
+   `vendor/fontique/LEEME-ECLIPSE.md`.
+3. **`ferroui-wayland` no sirve para el panel.** Habla xdg-shell, no tiene
+   `wlr-layer-shell` y carga libwayland con `dlopen`, que un musl estatico no
+   puede. La plataforma del panel es nuestra, sobre
+   **smithay-client-toolkit** con `default-features = false`: sus dos features
+   por defecto son `xkbcommon` (C, por pkg-config) y `calloop` (un bucle de
+   eventos que sobra). Y `smithay` a secas es la mitad de servidor, que es otra
+   cosa.
+4. **La feature `cliente-c`** cambia la pila de Wayland a libwayland por
+   `dlopen`. Solo la enciende quien pinta con wgpu -- Vulkan quiere punteros
+   `wl_display`/`wl_surface` de verdad --, y quien la enciende deja de poder
+   ser un musl estatico. Los `lunar*` no la encienden.
+
+## Como se prueba aqui
+
+Aqui no hay escritorio ni tarjeta, asi que el aspecto se comprueba
+**pintandolo**: la plataforma sin pantalla de FerroUI abre una ventana de
+verdad, Vello la rasteriza y los tests leen los pixeles.
+
+El panel se prueba contra un compositor de verdad: **sway sin pantalla**
+(`WLR_BACKENDS=headless`), que es de donde sale `zwlr_layer_shell_v1`. Los
+tests lo levantan ellos solos; sin sway instalado se saltan, salvo con
+`LUNUI_EXIGE_COMPOSITOR=1`, que es como los corre la CI.
+
+```
+sudo apt-get install -y sway fonts-dejavu-core
+LUNUI_EXIGE_COMPOSITOR=1 cargo test --manifest-path tools/lunui/Cargo.toml -- --test-threads=1
+cargo build --manifest-path tools/lunui/Cargo.toml --target x86_64-unknown-linux-musl
+```
+
+**Sway no respeta `WAYLAND_DISPLAY`**: elige el primer `wayland-N` libre de su
+directorio de ejecucion, asi que el nombre del socket hay que descubrirlo.
+
+## Al subir FerroUI de version
+
+Las crates van clavadas a `~0.6` a proposito: upstream avisa de que la
+**0.7.0 puede cambiar la API publica**. Subirla es una tanda suya, no un
+cambio de paso.

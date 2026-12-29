@@ -245,6 +245,14 @@ pub enum Tipo {
     /// The titles of some «pestanas», in a row. Nobody writes one: it is what
     /// [`crate::cajas`] makes of the box when it gives it a place.
     Tira,
+    /// A function drawn over its own axes, `sin(x + t)`: the model writes the
+    /// formula and Helios works out every point (ver [`crate::formula`]).
+    Formula,
+    /// A curve given by two formulas, one for each axis, that a point runs
+    /// along: hearts, spirals, orbits.
+    Curva,
+    /// A path, as the `d` of an SVG one (ver [`crate::trazo`]).
+    Trazo,
     Rect,
     Marco,
     Disco,
@@ -269,6 +277,9 @@ impl Tipo {
         Tipo::Casilla,
         Tipo::Deslizador,
         Tipo::Tira,
+        Tipo::Formula,
+        Tipo::Curva,
+        Tipo::Trazo,
         Tipo::Rect,
         Tipo::Marco,
         Tipo::Disco,
@@ -293,6 +304,9 @@ impl Tipo {
             Tipo::Casilla => "casilla",
             Tipo::Deslizador => "deslizador",
             Tipo::Tira => "tira",
+            Tipo::Formula => "formula",
+            Tipo::Curva => "curva",
+            Tipo::Trazo => "trazo",
             Tipo::Rect => "rect",
             Tipo::Marco => "marco",
             Tipo::Disco => "disco",
@@ -349,6 +363,25 @@ impl Tipo {
             // «canal» last, like «serie» on a graph: it is what the box
             // SHOWS, and it is decided after the box.
             Tipo::Traza => &["x", "y", "ancho", "alto", "canal"],
+            // The scale is required: worked out from the values, a slider that
+            // makes the wave taller would only move the numbers on the side.
+            Tipo::Formula => &[
+                "x", "y", "ancho", "alto", "formula", "desde", "hasta", "abajo", "arriba",
+            ],
+            // «grosor» is required on these two because 0 means something: it
+            // is how they are filled.
+            Tipo::Curva => &[
+                "x",
+                "y",
+                "ancho",
+                "alto",
+                "formula_x",
+                "formula_y",
+                "vueltas",
+                "grosor",
+                "color",
+            ],
+            Tipo::Trazo => &["camino", "grosor", "color"],
             Tipo::Rect | Tipo::Marco => &["x", "y", "ancho", "alto"],
             Tipo::Disco | Tipo::Anillo => &["x", "y", "diametro"],
             Tipo::Linea => &["x", "y", "x2", "y2"],
@@ -385,6 +418,10 @@ impl Tipo {
             // slider.
             Tipo::Interruptor | Tipo::Casilla | Tipo::Deslizador => &["valor", "color", "alfa"],
             Tipo::Traza => &["maximo", "muestras", "grosor", "radio", "color", "alfa"],
+            Tipo::Formula => &["grosor", "color", "alfa"],
+            Tipo::Curva | Tipo::Trazo => {
+                &["alfa", "giro", "centro", "vaiven", "amplitud", "periodo"]
+            }
             Tipo::Rect => &[
                 "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
             ],
@@ -432,6 +469,9 @@ impl Tipo {
             | Tipo::Juego
             // Una traza es una lectura, como una grafica.
             | Tipo::Traza
+            | Tipo::Formula
+            | Tipo::Curva
+            | Tipo::Trazo
             // Lo que hacen al tocarlos lo pone Helios.
             | Tipo::Entrada
             | Tipo::Interruptor
@@ -662,7 +702,8 @@ pub struct Elemento {
     pub accion: String,
     /// The `nombre` of the field the action works on.
     pub destino: String,
-    /// What `escribe` adds.
+    /// What `escribe` adds. A number is taken as what it says.
+    #[serde(deserialize_with = "lo_que_diga")]
     pub valor: String,
     /// `lista`: which file or folder it shows, absolute or hanging off
     /// Helios' own folder (see `crate::archivos`).
@@ -691,6 +732,36 @@ pub struct Elemento {
     /// `deslizador`: the value at its left end; `maximo` is the right one.
     #[serde(skip_serializing_if = "es_nada")]
     pub minimo: f32,
+    /// `formula`: what is drawn, a function of «x» and «t». Several go apart
+    /// with «;».
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub formula: String,
+    /// `formula`: the values of «x» at the left and at the right of the box,
+    /// and those of the function at the bottom and at the top.
+    #[serde(skip_serializing_if = "es_nada")]
+    pub desde: f32,
+    #[serde(skip_serializing_if = "es_nada")]
+    pub hasta: f32,
+    #[serde(skip_serializing_if = "es_nada")]
+    pub abajo: f32,
+    #[serde(skip_serializing_if = "es_nada")]
+    pub arriba: f32,
+    /// `curva`: where the point is, in «u» and «t», and how many turns of 2π
+    /// «u» gives.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub formula_x: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub formula_y: String,
+    #[serde(skip_serializing_if = "es_nada")]
+    pub vueltas: f32,
+    /// `trazo`: the `d` of an SVG path.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub camino: String,
+    /// `formula`: whether it has its axes drawn. Written by [`crate::trazo`],
+    /// never by the model: one among the things of a window is a graph, and one
+    /// in a drawing is part of the drawing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ejes: bool,
     /// Which page this belongs to: the `nombre` of some «pestanas» and the
     /// title of the one it is in. Empty for what is always in view. Written by
     /// [`crate::cajas`], never by the model.
@@ -704,6 +775,16 @@ pub struct Elemento {
     /// model wrote.
     #[serde(skip)]
     pub hoja: Option<usize>,
+}
+
+/// Una cadena, venga como cadena o como numero: ver [`campo_de`].
+fn lo_que_diga<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => s,
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::Bool(b) => (if b { SI } else { NO }).into(),
+        v => v.to_string(),
+    })
 }
 
 fn es_cero(n: &u32) -> bool {
@@ -753,8 +834,13 @@ impl Elemento {
     /// forma en vez de llevarla. `centro` tambien es un sitio, y un giro
     /// alrededor de un punto que no se movio sacaria la forma de su zona.
     pub fn mueve(&mut self, dx: f32, dy: f32) {
-        self.x += dx;
-        self.y += dy;
+        // Un trazo sin caja todavia lleva el sitio dentro.
+        if self.clase() == Some(Tipo::Trazo) && self.ancho <= 0.0 {
+            self.camino = crate::trazo::mueve(&self.camino, dx, dy);
+        } else {
+            self.x += dx;
+            self.y += dy;
+        }
         // `x2`/`y2` solo son un sitio en una linea; en lo demas son cero y
         // moverlos los convertiria en un punto que nadie puso.
         if self.clase() == Some(Tipo::Linea) {
@@ -794,6 +880,9 @@ impl Elemento {
             | Tipo::Deslizador
             | Tipo::Tira
             | Tipo::Boton
+            | Tipo::Formula
+            | Tipo::Curva
+            | Tipo::Trazo
             | Tipo::Rect
             | Tipo::Barra
             | Tipo::Grafica => Some((self.x, self.y, self.x + self.ancho, self.y + self.alto)),
@@ -1079,6 +1168,7 @@ impl Escena {
 
     pub fn sanear(&mut self) -> Vec<String> {
         if !crate::cajas::hay(&self.elementos) {
+            crate::trazo::a_su_sitio(&mut self.elementos, true);
             return self.sanea(true);
         }
         let (arbol, dicho) = self.sanea_el_arbol();
@@ -1098,6 +1188,7 @@ impl Escena {
     /// tecla repetida que se quitara despues dejaria su hueco en la rejilla.
     fn sanea_el_arbol(&mut self) -> (Escena, Vec<String>) {
         let mut arbol = std::mem::take(&mut self.elementos);
+        crate::trazo::a_su_sitio(&mut arbol, false);
         let mut subida = crate::cajas::completa_los_teclados(&mut arbol);
         subida.extend(crate::cajas::la_pantalla_de_un_teclado(&mut arbol));
         subida.extend(crate::cajas::nombra_las_pestanas(&mut arbol));
@@ -1154,6 +1245,7 @@ impl Escena {
             }
         }
         dicho.extend(self.nombres_sin_repetir());
+        dicho.extend(crate::formula::ata_a_su_entrada(&mut self.elementos));
         dicho.extend(self.listas_que_se_llenan());
         dicho.extend(self.la_tecla_de_sumar());
         dicho.extend(self.teclas_repetidas());
@@ -1930,6 +2022,12 @@ impl Escena {
                 || texto_con_medidas(&el.texto)
         })
     }
+
+    /// Lo mismo, contando las formulas: que una lleve la hora puede depender de
+    /// lo que haya escrito en un campo.
+    pub fn animada_con(&self, est: &crate::estado::Estado) -> bool {
+        self.animada() || crate::formula::se_mueve(self, est)
+    }
 }
 
 /// Whether a string has a `{serie}` hole in it.
@@ -2178,6 +2276,51 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
                 }
             }
         }
+        // Que la formula no se entienda NO la quita: lo dice la grafica, en su
+        // sitio, que es donde se esta escribiendo (ver `formula::rotas`).
+        Tipo::Formula => {
+            positivo("ancho", el.ancho)?;
+            positivo("alto", el.alto)?;
+            if el.formula.trim().is_empty() {
+                return Err("«formula» is empty".into());
+            }
+            for (campo, v) in [
+                ("desde", el.desde),
+                ("hasta", el.hasta),
+                ("abajo", el.abajo),
+                ("arriba", el.arriba),
+            ] {
+                finito(campo, v)?;
+            }
+            if el.hasta <= el.desde || el.arriba <= el.abajo {
+                return Err(format!(
+                    "a «formula» from {} to {} and from {} to {} has no size",
+                    el.desde, el.hasta, el.abajo, el.arriba
+                ));
+            }
+            if el.grosor != 0.0 {
+                positivo("grosor", el.grosor)?;
+            }
+        }
+        Tipo::Curva => {
+            positivo("ancho", el.ancho)?;
+            positivo("alto", el.alto)?;
+            if el.formula_x.trim().is_empty() || el.formula_y.trim().is_empty() {
+                return Err("a «curva» needs «formula_x» and «formula_y»".into());
+            }
+            if el.grosor != 0.0 {
+                positivo("grosor", el.grosor)?;
+            }
+            finito("vueltas", el.vueltas)?;
+        }
+        Tipo::Trazo => {
+            crate::trazo::lee(&el.camino)?;
+            positivo("ancho", el.ancho)?;
+            positivo("alto", el.alto)?;
+            if el.grosor != 0.0 {
+                positivo("grosor", el.grosor)?;
+            }
+        }
         Tipo::Rect | Tipo::Marco | Tipo::Barra | Tipo::Grafica => {
             positivo("ancho", el.ancho)?;
             positivo("alto", el.alto)?;
@@ -2420,8 +2563,16 @@ fn campo(nombre: &str) -> serde_json::Value {
         "giro" => json!({ "type": "number", "minimum": -MAX_GIRO, "maximum": MAX_GIRO }),
         "centro" => par(),
         "vaiven" => json!({ "type": "string", "enum": ["x", "y"] }),
-        "nombre" | "destino" | "valor" => json!({ "type": "string" }),
+        "valor" => json!({ "type": ["string", "number"] }),
+        "nombre" | "destino" => json!({ "type": "string" }),
         "de" => json!({ "type": "string", "maxLength": crate::archivos::MAX_RUTA }),
+        "formula" | "formula_x" | "formula_y" => {
+            json!({ "type": "string", "maxLength": crate::formula::MAX_FORMULA })
+        }
+        "camino" => json!({ "type": "string", "maxLength": 1200 }),
+        "vueltas" => {
+            json!({ "type": "integer", "minimum": 1, "maximum": crate::formula::MAX_VUELTAS })
+        }
         "canal" => json!({ "type": "string", "maxLength": crate::canal::MAX_NOMBRE }),
         "juego" => {
             let juegos: Vec<&str> = crate::juego::Cual::ALL.iter().map(|j| j.nombre()).collect();
@@ -2667,6 +2818,24 @@ fn formas(cuales: &[Tipo]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// El campo `c` de una forma `tipo`, cuando no es igual en todas.
+///
+/// **Donde el modelo quiere escribir un numero, la gramatica tiene que dejarle.**
+/// Con «valor» siempre entre comillas, el 29-dic gemma4 fue a poner el de un
+/// deslizador, `0`, y no podia: abrio unas comillas que no queria, metio en
+/// ellas el final de la ventana (`"></tipo>},{ "`) y la grafica que venia
+/// detras no llego a existir.
+fn campo_de(tipo: &str, c: &str) -> serde_json::Value {
+    let es = |t: Tipo| tipo == t.nombre();
+    match c {
+        "valor" if es(Tipo::Deslizador) => serde_json::json!({ "type": "number" }),
+        "valor" if es(Tipo::Interruptor) || es(Tipo::Casilla) => {
+            serde_json::json!({ "type": "string", "enum": [SI, NO] })
+        }
+        _ => campo(c),
+    }
+}
+
 /// Un objeto de la gramatica: su «tipo», lo que no puede faltar y lo que si.
 ///
 /// One value in «tipo», so the grammar settles which shape this is on the very
@@ -2681,7 +2850,7 @@ fn objeto(
     let mut props: Map<String, Value> = Map::new();
     props.insert("tipo".into(), json!({ "type": "string", "enum": [tipo] }));
     for c in obligatorios {
-        props.insert((*c).into(), campo(c));
+        props.insert((*c).into(), campo_de(tipo, c));
     }
     let mut req: Vec<&str> = vec!["tipo"];
     req.extend_from_slice(obligatorios);
@@ -2692,7 +2861,7 @@ fn objeto(
         req.push("hijos");
     }
     for c in opcionales {
-        props.insert((*c).into(), campo(c));
+        props.insert((*c).into(), campo_de(tipo, c));
     }
     json!({
         "type": "object",

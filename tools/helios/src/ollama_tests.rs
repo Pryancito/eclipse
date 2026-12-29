@@ -642,7 +642,11 @@ fn la_ventana_se_le_dice_y_el_tope_cabe_dentro() {
         razona: None,
         ve: Some(false),
     };
-    generar(&cfg, &Encargo::de("x"), &mut |_| {}).expect("no scene");
+    let enc = Encargo {
+        partes: vec![("Gráfica".into(), "la curva de la función".into())],
+        ..Encargo::de("x")
+    };
+    generar(&cfg, &enc, &mut |_| {}).expect("no scene");
     let _ = h.join();
 
     let peticiones = visto.lock().unwrap().clone();
@@ -657,6 +661,9 @@ fn la_ventana_se_le_dice_y_el_tope_cabe_dentro() {
         .expect("no se pidio una escena");
     let cuerpo: serde_json::Value =
         serde_json::from_str(gen.split("\n--\n").nth(1).unwrap()).unwrap();
+    // Y lo que planeo va en lo que se le pide, para que no se deje una parte.
+    let prompt = cuerpo["prompt"].as_str().unwrap();
+    assert!(prompt.contains("- Gráfica: la curva de la función"));
     // **La ventana es CTX o mas**, nunca menos y nunca mas de MAX_CTX: crece
     // con lo que ocupa el prompt, y la instruccion sola ya pasa de mil fichas,
     // asi que cada forma y cada accion nueva la empuja un poco.

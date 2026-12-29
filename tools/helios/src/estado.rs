@@ -939,6 +939,14 @@ impl Estado {
             .map(|c| c.ahora.as_str())
     }
 
+    /// What it started out as.
+    pub fn inicio(&self, nombre: &str) -> Option<&str> {
+        self.campos
+            .iter()
+            .find(|c| c.nombre == nombre)
+            .map(|c| c.inicio.as_str())
+    }
+
     /// What this element shows, when the element is a field: its field's
     /// value, which has taken the place of its own text.
     pub fn muestra<'a>(&'a self, el: &Elemento) -> Option<&'a str> {
@@ -1183,7 +1191,7 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
             (el.x, el.y, el.ancho, el.alto)
         }
         // Una traza es una lectura, como una grafica: no se pulsa.
-        Tipo::Traza => return None,
+        Tipo::Traza | Tipo::Formula | Tipo::Curva | Tipo::Trazo => return None,
         Tipo::Disco | Tipo::Anillo => (el.x, el.y, el.diametro, el.diametro),
         Tipo::Linea => return None,
         Tipo::Poligono => {

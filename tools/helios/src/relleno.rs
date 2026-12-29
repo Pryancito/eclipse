@@ -86,6 +86,60 @@ pub fn se_quedo_corta(es: &Escena, formas: Option<usize>) -> Option<String> {
         .map(|f| format!("it stops at {hay} elements, and the design you planned has about {f}"))
 }
 
+/// **Lo que se ve y no hace nada**, dicho para que el modelo lo arregle.
+///
+/// El 29-dic una graficadora salio con sus cajas de escribir, dos botones sin
+/// accion y ninguna grafica: todo en su sitio y nada que funcione. Y otra, sin
+/// botones siquiera, no usaba para nada lo que se escribia. Solo salta
+/// si TODOS los botones estan muertos; uno suelto entre otros que van es un
+/// descuido, y no vale otra composicion.
+pub fn no_hace_nada(es: &Escena) -> Option<String> {
+    let botones: Vec<_> = es
+        .elementos
+        .iter()
+        .filter(|e| e.clase() == Some(Tipo::Boton))
+        .collect();
+    if botones.iter().any(|e| e.accion().is_some()) {
+        return None;
+    }
+    let nombra = |e: &crate::escena::Elemento, n: &str| {
+        e.valor == n
+            || e.destino == n
+            || e.texto.contains(&format!("{{{n}}}"))
+            || [&e.formula, &e.formula_x, &e.formula_y]
+                .iter()
+                .any(|t| t.contains(n))
+    };
+    let sueltas = es.elementos.iter().filter(|e| {
+        e.clase() == Some(Tipo::Entrada)
+            && !es
+                .elementos
+                .iter()
+                .any(|o| o.nombre != e.nombre && nombra(o, &e.nombre))
+    });
+    let junta = |v: Vec<&str>| v.join("», «");
+    let sueltas: Vec<&str> = sueltas.map(|e| e.nombre.as_str()).take(4).collect();
+    if botones.is_empty() && sueltas.is_empty() {
+        return None;
+    }
+    let pulsa = format!(
+        "nothing happens when «{}» is pressed: a «boton» needs an «accion» whose «destino» is \
+         the name of something in the scene, and one that would do nothing is left out",
+        junta(botones.iter().take(4).map(|e| e.texto.trim()).collect())
+    );
+    let escribe = format!(
+        "nothing in it shows or uses what is typed in «{}»: «{{{}}}» in a «texto» shows it, and \
+         in a «formula» draws it if it is a function",
+        junta(sueltas.clone()),
+        sueltas.first().unwrap_or(&"")
+    );
+    Some(match (botones.is_empty(), sueltas.is_empty()) {
+        (true, _) => escribe,
+        (_, true) => pulsa,
+        _ => format!("{pulsa}; and {escribe}"),
+    })
+}
+
 /// Los rotulos de la escena, los que un humano lee: lo que lleva un `boton`, un
 /// `texto` o un `campo`. Lo demas no tiene palabras.
 fn rotulos(es: &Escena) -> Vec<String> {
