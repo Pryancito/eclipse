@@ -55,9 +55,9 @@ fn the_control_follows_from_the_data() {
     let p = panel();
     let c = |id: &str| p.cat.claves.iter().find(|c| c.id == id).unwrap();
     assert!(
-        matches!(control(c("aspecto"), 0, 0, 800, Lang::Es), Control::Fichas(ref r) if r.len() == 5)
+        matches!(control(c("aspecto"), 0, 0, 800, Lang::Es), Control::Fichas(ref r) if r.len() == 6)
     );
-    // The same five values in too little room become a stepper.
+    // The same six values in too little room become a stepper.
     assert!(matches!(
         control(c("aspecto"), 0, 0, 200, Lang::Es),
         Control::Lista { .. }
@@ -123,14 +123,14 @@ fn a_held_change_is_dropped_by_undo_and_by_choosing_the_old_value() {
     p.elige(i, "kde".into());
     assert_eq!(p.pendientes(), 1);
     assert_eq!(p.valor(i), "kde");
-    p.elige(i, "tecno".into());
+    p.elige(i, "corona".into());
     assert_eq!(p.pendientes(), 0);
     p.elige(i, "gnome".into());
     p.elige(i, "nope".into());
     assert_eq!(p.valor(i), "gnome");
     p.deshaz();
     assert_eq!(p.pendientes(), 0);
-    assert_eq!(p.valor(i), "tecno");
+    assert_eq!(p.valor(i), "corona");
 }
 
 #[test]
