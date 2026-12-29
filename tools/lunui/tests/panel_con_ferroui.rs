@@ -12,35 +12,14 @@
 
 mod comun;
 
+use comun::aplicacion;
 use comun::Sway;
 use ferroui_base::media::Color;
 use ferroui_base::threading::Dispatcher;
-use ferroui_base::{ferro_class, ferro_impl_classes, instantiate, FerroObjectImpl, Ref, Thickness};
-use ferroui_controls::{Application, ApplicationImpl, Button, Control, NewApplication, TextBlock};
+use ferroui_base::Thickness;
+use ferroui_controls::Control;
 use lunui::plataforma::Borde;
-use lunui::sistema::{ConstructorDeLunUI, Opciones};
 use std::time::{Duration, Instant};
-
-/// La aplicacion de la prueba: la misma que montara un lunar*.
-#[repr(C)]
-struct AppDePrueba {
-    base: Application,
-}
-
-ferro_class!(AppDePrueba: Application);
-ferro_impl_classes!(AppDePrueba: FerroObjectImpl);
-
-impl NewApplication for AppDePrueba {
-    fn new_application() -> Ref<Self> {
-        let app = instantiate(Self {
-            base: Application::construct(),
-        });
-        lunui::vestir(&app.clone().upcast::<Application>(), &lunui::tecno::PALETA);
-        app
-    }
-}
-
-impl ApplicationImpl for AppDePrueba {}
 
 /// Cuantos pixeles del fotograma estan a menos de `tolerancia` de `color`.
 ///
@@ -70,19 +49,13 @@ fn un_boton_de_lunui_llega_al_compositor_dentro_del_panel() {
     sway.apuntar_el_entorno();
 
     // La aplicacion vive en el hilo de la interfaz, que aqui es el del test.
-    let _ambito = Dispatcher::unit_test_scope();
-    lunui::constructor::<AppDePrueba>()
-        .use_lunar(Opciones::default())
-        .setup_without_starting();
+    let _ambito = aplicacion::arrancar();
 
     let montado = lunui::sistema::montar("lunui-test", Borde::Arriba, 32).expect("sway lo acepta");
     let (ancho, alto) = montado.techo().panel().borrow().medida();
     assert_eq!((ancho, alto), (1920, 32));
 
-    let boton = Button::new();
-    let etiqueta = TextBlock::new();
-    etiqueta.set_text(Some("Aceptar"));
-    boton.set_content(Some(Control::boxed(etiqueta.upcast::<Control>())));
+    let boton = aplicacion::boton("Aceptar");
     boton.set_margin(Thickness::uniform(4.0));
     montado
         .raiz

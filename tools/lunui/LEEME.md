@@ -42,6 +42,25 @@ formas de **WinUI 3** y nuestra paleta encima. Lo que hay hoy y lo que falta:
    `wl_display`/`wl_surface` de verdad --, y quien la enciende deja de poder
    ser un musl estatico. Los `lunar*` no la encienden.
 
+## El raton
+
+El asiento y el puntero estan en `src/plataforma.rs`, y la traduccion a eventos
+de FerroUI en `src/techo.rs`. Dos cosas que conviene saber:
+
+* Los eventos **se apuntan en la cola y se reparten despues**, en
+  `atender`, no dentro del manejador de Wayland: atender un clic puede acabar
+  pintando, y pintar en mitad del reparto de la cola es como se entra en una
+  reentrada o en un prestamo doble.
+* **Hasta que el compositor no anuncia que hay raton, los clics se pierden**, y
+  sin dejar rastro: no hay objeto al que mandarlos, y lo unico que llega luego
+  es el `Enter` de haber aparecido el puntero encima. `Panel::tiene_puntero` lo
+  dice. Esto costo media tarde de sondas.
+
+El **teclado no esta**, y no es olvido: el de smithay-client-toolkit va por
+xkbcommon, que es C, y con eso se cae el musl estatico. Helios lo resuelve con
+`xkbcommon-dl` por dlopen porque su binario es gnu dinamico; para un `lunar*`
+estatico la traduccion de teclas tiene que ser Rust puro, y es una tanda aparte.
+
 ## Como se prueba aqui
 
 Aqui no hay escritorio ni tarjeta, asi que el aspecto se comprueba
@@ -58,6 +77,13 @@ sudo apt-get install -y sway fonts-dejavu-core
 LUNUI_EXIGE_COMPOSITOR=1 cargo test --manifest-path tools/lunui/Cargo.toml -- --test-threads=1
 cargo build --manifest-path tools/lunui/Cargo.toml --target x86_64-unknown-linux-musl
 ```
+
+El raton de los tests es **un raton de verdad dentro de sway**
+(`zwlr_virtual_pointer_v1`, `tests/comun/raton.rs`): se mueve y se pulsa, y lo
+que llega al panel son eventos de `wl_pointer` salidos del compositor. Llamar a
+nuestro traductor con un evento inventado no probaria ni el protocolo ni el
+reparto. Con `LUNUI_LOG_SWAY=/ruta` se guarda el log de sway, que es por donde
+se mira lo que el compositor cree que esta pasando.
 
 **Sway no respeta `WAYLAND_DISPLAY`**: elige el primer `wayland-N` libre de su
 directorio de ejecucion, asi que el nombre del socket hay que descubrirlo.
