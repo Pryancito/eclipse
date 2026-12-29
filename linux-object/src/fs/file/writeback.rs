@@ -271,6 +271,39 @@ pub fn resize_cached(inode: &Arc<dyn INode>, len: usize) -> Result<(), FsError> 
     Ok(())
 }
 
+/// `fallocate(FALLOC_FL_PUNCH_HOLE)` of `inode` and of its cache with it:
+/// the cached pages of the range read as zeros too, or a read through
+/// the cache (and a writeback) brought the punched bytes back (xfstests
+/// generic/075, 091: fsx `PUNCH` then `READ BAD DATA`). `None` where the
+/// filesystem does not punch.
+pub fn punch_cached(inode: &Arc<dyn INode>, offset: usize, len: usize) -> Option<LxResult> {
+    let md = inode.metadata().ok();
+    let key = cache_key_from(&**inode, md.as_ref());
+    let cached = lookup(key);
+    let _held = cached.as_ref().map(|_| lock(key));
+    let _writing = crate::fs::exec_content::writing(md.as_ref());
+    if let Err(e) = inode.punch_hole(offset, len)? {
+        return Some(Err(e.into()));
+    }
+    forget_exec_image(md.as_ref());
+    if let Some(vmo) = cached {
+        let end = offset.saturating_add(len).min(vmo.len());
+        let zeros = [0u8; PAGE_SIZE];
+        let mut at = offset;
+        while at < end {
+            let page_end = (at / PAGE_SIZE + 1) * PAGE_SIZE;
+            let n = page_end.min(end) - at;
+            // Only a page that is in the cache: one that is not is read
+            // from the file, which has the hole now.
+            if vmo.committed_paddr(at / PAGE_SIZE).is_some() {
+                let _ = vmo.write(at, &zeros[..n]);
+            }
+            at += n;
+        }
+    }
+    Some(Ok(()))
+}
+
 /// Read `buf.len()` bytes of `inode` at `offset`, zeros past its end.
 /// `false` when the filesystem failed.
 fn read_page(inode: &Arc<dyn INode>, offset: usize, buf: &mut [u8]) -> bool {
@@ -500,7 +533,14 @@ pub(in crate::fs) fn before_umount(fss: &[Arc<dyn FileSystem>], force: bool) -> 
     let ptrs: Vec<usize> = fss.iter().map(fs_ptr).collect();
     let ours = |key: &Key| key.1 != usize::MAX && ptrs.contains(&key.0);
     let flushed = flush_where(&ours);
-    if flushed.is_err() && !force {
+    // A tmpfs that a store cannot be written back to is full (a fill test
+    // ran it to `ENOSPC`): on Linux those pages are the file and nothing
+    // can fail here, so a store that does not fit must not keep the mount
+    // up for good, which made every later test's `umount` `ENOSPC`.
+    let tmpfs = fss
+        .iter()
+        .any(|fs| fs.info().ftype == rcore_fs::vfs::TMPFS_MAGIC);
+    if flushed.is_err() && !force && !tmpfs {
         return flushed;
     }
     // The caches of its files that nothing maps, by key: asking each

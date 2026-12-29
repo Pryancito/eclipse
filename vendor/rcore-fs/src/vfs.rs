@@ -116,6 +116,19 @@ pub trait INode: Any + Sync + Send {
         None
     }
 
+    /// When the inode was made, for a filesystem that records it
+    /// (`STATX_BTIME`); `None` for one that does not.
+    fn birth_time(&self) -> Option<Timespec> {
+        None
+    }
+
+    /// The inode numbered `ino` in this one's filesystem, while anything
+    /// holds it (`open_by_handle_at`): `EntryNotFound` once nothing holds it,
+    /// `None` for a filesystem that cannot be exported.
+    fn find_by_ino(&self, _ino: usize) -> Option<Result<Arc<dyn INode>>> {
+        None
+    }
+
     /// The inode flags (`FS_IOC_GETFLAGS`) of a filesystem that keeps them
     /// itself (a tmpfs); `None` for one that does not.
     fn fs_flags(&self) -> Option<u32> {

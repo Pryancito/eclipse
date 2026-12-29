@@ -12,6 +12,7 @@ mod image;
 mod locales;
 mod logo;
 mod lunarai;
+mod lunarterm;
 mod monitor;
 mod network;
 mod nvctl_probe;
@@ -3567,6 +3568,8 @@ impl LinuxRootfs {
         }
         helios::install(bin, self.musl_rust_triple(), self.0.name());
         lunarai::construye_e_instala(bin, self.musl_rust_triple(), &self.cross_build_env());
+        // LunarTerm, el terminal de Eclipse: ver `linux/lunarterm.rs`.
+        lunarterm::construye_e_instala(bin, self.0.name());
 
         // lunarfile: the file browser behind Super+E, and -- through
         // `--pick` -- the file chooser the rest of the system has never had.
@@ -5725,26 +5728,5 @@ fn tracked_tool_out_for(arch: Arch, dir: &Path, file: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tracked_tool_out_tests {
-    use super::*;
-
-    #[test]
-    fn a_cross_build_never_writes_over_a_tracked_x86_64_helper() {
-        let dir = PROJECT_DIR.join("tools").join("edhcpc");
-        assert_eq!(
-            tracked_tool_out_for(Arch::X86_64, &dir, "edhcpc"),
-            dir.join("edhcpc")
-        );
-        for arch in [Arch::Riscv64, Arch::Aarch64] {
-            let out = tracked_tool_out_for(arch, &dir, "edhcpc");
-            assert!(!out.starts_with(PROJECT_DIR.join("tools")), "{out:?}");
-            assert_eq!(
-                out,
-                PROJECT_DIR
-                    .join("target")
-                    .join(arch.name())
-                    .join("tools/edhcpc/edhcpc")
-            );
-        }
-    }
-}
+#[path = "tracked_tool_out_tests.rs"]
+mod tracked_tool_out_tests;

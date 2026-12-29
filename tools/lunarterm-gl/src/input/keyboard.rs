@@ -61,6 +61,26 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             return;
         }
 
+        // **Lo de Eclipse**: mientras el cajetin de gemma4 se ve, **las teclas
+        // son suyas y no de la pty**. Si no, escribir «borra los .tmp» lo
+        // escribiria ademas en el indicador de bash y el Enter de aceptar lo
+        // ejecutaria. Va **detras** de los atajos, para que `Ctrl+Shift+E` y
+        // `Ctrl+Shift+P` sigan funcionando con el cajetin abierto.
+        if self.ctx.cajetin_se_queda_las_teclas() {
+            use crate::cajetin::Pulsacion;
+            let pulsacion = match key.logical_key.as_ref() {
+                Key::Named(NamedKey::Escape) => Some(Pulsacion::Escape),
+                Key::Named(NamedKey::Enter) => Some(Pulsacion::Entrar),
+                Key::Named(NamedKey::Backspace) => Some(Pulsacion::Retroceso),
+                _ if !text.is_empty() => Some(Pulsacion::Texto(text.to_owned())),
+                _ => None,
+            };
+            if let Some(pulsacion) = pulsacion {
+                self.ctx.tecla_del_cajetin(&pulsacion);
+            }
+            return;
+        }
+
         if self.ctx.search_active() {
             for character in text.chars() {
                 self.ctx.search_input(character);

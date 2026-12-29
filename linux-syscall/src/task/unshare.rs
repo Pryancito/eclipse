@@ -18,11 +18,12 @@
 //!   all is 0;
 //! * `CLONE_VM` takes `CLONE_SIGHAND` with it and `CLONE_SIGHAND` takes
 //!   `CLONE_THREAD`, and the three can only be "unshared" by a process with
-//!   one thread and an address space of its own -- `EINVAL` otherwise --
-//!   where there is nothing to do;
-//! * `CLONE_FS` and `CLONE_FILES` have nothing to do either: `clone` refuses
-//!   to share them with another process, so only the process's own threads
-//!   share them;
+//!   one thread, an address space and signal handlers of its own --
+//!   `EINVAL` otherwise -- where there is nothing to do;
+//! * `CLONE_FS` and `CLONE_FILES` leave what a `clone(CLONE_FS)` or
+//!   `clone(CLONE_FILES)` shares with another process: the root, working
+//!   directory and umask, and a copy of the descriptor table, become the
+//!   process's own;
 //! * `CLONE_SYSVSEM` is `exit_sem`: the `SEM_UNDO` adjustments the process
 //!   owes go back now, as at its exit, and the next `semop` with `SEM_UNDO`
 //!   starts a new list.
@@ -61,10 +62,12 @@ pub(super) struct Sharing {
     /// It has another thread.
     pub(super) threads: bool,
     /// Its address space is another process's too (a `vfork` child before
-    /// its `execve`).
+    /// its `execve`, a `clone(CLONE_VM)` one).
     pub(super) memory: bool,
     /// It has a `SEM_UNDO` list (a `semop` with `SEM_UNDO` made one).
     pub(super) undo_list: bool,
+    /// Its signal handlers are another process's too (`CLONE_SIGHAND`).
+    pub(super) sighand: bool,
 }
 
 /// What `unshare(flags)` comes to for a process that shares `sharing`:
@@ -113,6 +116,7 @@ pub(super) fn unshare_plan(flags: usize, sharing: Sharing) -> LxResult<bool> {
     let per_thread = CloneFlags::THREAD | CloneFlags::FS | CloneFlags::FILES | CloneFlags::SYSVSEM;
     if (f.intersects(per_thread) && sharing.threads)
         || (f.contains(CloneFlags::VM) && sharing.memory)
+        || (f.contains(CloneFlags::SIGHAND) && sharing.sighand)
     {
         return Err(LxError::EINVAL);
     }
@@ -127,6 +131,7 @@ impl Syscall<'_> {
             threads: proc.thread_count() > 1,
             memory: proc.shares_address_space(),
             undo_list: self.linux_process().semaphores_undo_list(),
+            sighand: self.linux_process().shares_signal_actions(),
         };
         let undo = unshare_plan(flags, sharing)?;
         let lp = self.linux_process();
@@ -151,6 +156,16 @@ impl Syscall<'_> {
                 .ns_capable(&lp.user_ns(), linux_object::process::CAP_SYS_ADMIN)
         {
             return Err(LxError::EPERM);
+        }
+        // `unshare_fs` and `unshare_fd`: what another process shares, the
+        // caller now has to itself. A mount namespace or a user namespace of
+        // its own takes a filesystem context of its own with it.
+        let fs_bits = CloneFlags::FS | CloneFlags::NEWNS | CloneFlags::NEWUSER;
+        if flags & fs_bits.bits() != 0 {
+            lp.leave_fs_group();
+        }
+        if flags & CloneFlags::FILES.bits() != 0 {
+            lp.unshare_files();
         }
         if let Some(ns) = user_ns {
             lp.enter_user_ns(ns);

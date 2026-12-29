@@ -7,16 +7,19 @@ const ALONE: Sharing = Sharing {
     threads: false,
     memory: false,
     undo_list: false,
+    sighand: false,
 };
 const THREADED: Sharing = Sharing {
     threads: true,
     memory: false,
     undo_list: false,
+    sighand: false,
 };
 const VFORKED: Sharing = Sharing {
     threads: false,
     memory: true,
     undo_list: false,
+    sighand: false,
 };
 
 #[test]

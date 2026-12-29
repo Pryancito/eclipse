@@ -893,7 +893,8 @@ impl Syscall<'_> {
         // mmap_lock (LinuxProcess::aspace_lock): shmat maps into the address
         // space — a layout mutation a concurrent fork must not race. Taken
         // before the `inner`-touching shm lookup (global lock order).
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         // Permissions and placement first, so a bad `addr` is rejected before
         // any lookup or mapping: read-only means read-only, a non-aligned
         // address without SHM_RND is EINVAL, and SHM_RND rounds down.
@@ -1010,7 +1011,8 @@ impl Syscall<'_> {
     /// buffers, every SysV-shm consumer, none of them ever unmapped a byte.
     pub fn sys_shmdt(&self, addr: VirtAddr) -> SysResult {
         // mmap_lock: shmdt unmaps the segment — a layout mutation (see shmat).
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         info!("shmdt: addr = {:#x}", addr);
         let proc = self.linux_process();
         // shmdt(2): an address nothing is attached at is EINVAL. It used to

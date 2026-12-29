@@ -233,6 +233,62 @@ pub(super) async fn signal_stop(
     (ctx, Some((new, info)))
 }
 
+/// The number of a call the tracer skipped at its entry stop (it set
+/// `orig_rax` to -1): seccomp judges it as -1, and nothing makes it.
+pub(super) const SKIPPED: usize = usize::MAX;
+
+/// Seccomp's say on the call `num` with `args`, made at `ip`, the context
+/// parked: the call to make, or `None` when it is not made (what happens
+/// instead has happened). A `SECCOMP_RET_TRACE` asks a tracer that wants
+/// it (`PTRACE_O_TRACESECCOMP`) in a `PTRACE_EVENT_SECCOMP` stop, and the
+/// call it leaves is judged again, where a second `RET_TRACE` lets it be
+/// made. A tracee its tracer set `PTRACE_O_SUSPEND_SECCOMP` on is not
+/// judged at all.
+pub(super) async fn seccomp(
+    thread: &CurrentThread,
+    num: usize,
+    args: [usize; 6],
+    ip: usize,
+) -> ZxResult<Option<(usize, [usize; 6])>> {
+    use linux_object::seccomp::Verdict;
+    let tracer = traced(thread).filter(|t| !t.state().detached);
+    let options = tracer.as_ref().map_or(0, |t| t.state().options);
+    if options & opt::SUSPEND_SECCOMP != 0 {
+        return Ok(Some((num, args)));
+    }
+    let (data, verdict) = seccomp_judge(thread, num, &args, ip);
+    let (Verdict::Trace(msg), Some(t)) =
+        (verdict, tracer.filter(|_| options & opt::TRACESECCOMP != 0))
+    else {
+        return Ok((!seccomp_act(thread, verdict, &data, num, ip)?).then_some((num, args)));
+    };
+    {
+        let mut s = t.state();
+        s.event_msg = msg as u64;
+        s.orig_syscall = num as i64;
+    }
+    let _ =
+        thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, -ENOSYS as usize));
+    let resumed = ptrace::stop(&thread.inner(), &t, StopKind::Event(event::SECCOMP)).await;
+    queue_resume_signal(thread, resumed);
+    if thread_should_stop(thread) {
+        return Ok(None);
+    }
+    let orig = core::mem::replace(&mut t.state().orig_syscall, -1);
+    if orig < 0 {
+        return Ok(None);
+    }
+    let num = orig as usize;
+    let args = thread.with_context(|ctx| syscall_args(ctx))?;
+    let (data, verdict) = seccomp_judge(thread, num, &args, ip);
+    let verdict = if let Verdict::Trace(_) = verdict {
+        Verdict::Allow
+    } else {
+        verdict
+    };
+    Ok((!seccomp_act(thread, verdict, &data, num, ip)?).then_some((num, args)))
+}
+
 /// A syscall is about to run, its context parked: the syscall-entry stop
 /// and the `PTRACE_EVENT_EXIT` stop. Returns the call to make, which the
 /// tracer may have changed, or `None` when it is not made at all
@@ -267,8 +323,9 @@ pub(super) async fn syscall_entry(
         }
         let orig = t.state().orig_syscall;
         if orig < 0 {
+            // Seccomp still judges it, as the number it is.
             t.state().orig_syscall = -1;
-            return None;
+            return Some((SKIPPED, args));
         }
         num = orig as usize;
         if let Ok(now) = thread.with_context(|ctx| syscall_args(ctx)) {

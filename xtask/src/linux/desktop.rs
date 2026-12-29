@@ -83,6 +83,7 @@ pub fn install(rootfs: &Path) {
     look::write_eclipse_look(rootfs);
     fondo::write_eclipse_fondo(rootfs);
     super::lunarai::instala_en_el_escritorio(rootfs);
+    super::lunarterm::instala_en_el_escritorio(rootfs);
     write_kde_helpers(rootfs);
 }
 
@@ -1382,6 +1383,19 @@ fn write_terminal_wrapper(rootfs: &Path) {
           # exports the display number Xwayland actually took, so a session\n\
           # that lands on :1 still works.\n\
           TLOG=\"${HOME:-/root}/.eclipse-terminal.log\"\n\
+          # ECLIPSE_TERMINAL: which terminal to prefer, with no rebuild.\n\
+          # LunarTerm -- Eclipse's own terminal, with the command blocks and\n\
+          # gemma4 inside -- ships in the image and has its own menu entry,\n\
+          # but it is NOT the terminal of the desktop until it is asked for:\n\
+          # the default below stays foot. Set ECLIPSE_TERMINAL=lunarterm in\n\
+          # the environment (or /etc/profile) to switch every keybind, menu\n\
+          # entry and launcher at once, and unset it to go back.\n\
+          # No fallback on purpose: a terminal that was asked for BY NAME and\n\
+          # then dies has to be seen dying, not covered up by foot opening.\n\
+          if [ -n \"${ECLIPSE_TERMINAL:-}\" ] && command -v \"$ECLIPSE_TERMINAL\" >/dev/null 2>&1; then\n\
+          \x20 echo \"[$(date '+%H:%M:%S')] $ECLIPSE_TERMINAL $* (ECLIPSE_TERMINAL)\" >>\"$TLOG\"\n\
+          \x20 exec \"$ECLIPSE_TERMINAL\" \"$@\"\n\
+          fi\n\
           if command -v foot >/dev/null 2>&1; then\n\
           \x20 echo \"[$(date '+%H:%M:%S')] foot $* (LANG=$LANG WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-UNSET} XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-UNSET})\" >>\"$TLOG\"\n\
           \x20 t0=$(date +%s)\n\

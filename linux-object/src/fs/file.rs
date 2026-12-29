@@ -23,7 +23,7 @@ mod watch;
 pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
-pub use writeback::{resize_cached, sync_page_cache, sync_shared_file_vmo};
+pub use writeback::{punch_cached, resize_cached, sync_page_cache, sync_shared_file_vmo};
 
 bitflags::bitflags! {
     /// File open flags
@@ -1583,7 +1583,7 @@ impl File {
         // `/proc/self/fdinfo/N` of this very descriptor reads its flags.
         if let SeekFrom::End(_) = pos {
             let inode = self.inner.read().inode.clone();
-            if inode.seq_text().is_some() {
+            if inode.seq_text().is_some() || super::procfs::is_pid_mem(&*inode) {
                 return Err(LxError::EINVAL);
             }
         }

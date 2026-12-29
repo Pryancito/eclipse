@@ -160,9 +160,8 @@ lazy_static! {
     pub(crate) static ref DEVFS_ROOT: Mutex<Option<Arc<DevINode>>> = Mutex::new(None);
 }
 
-#[cfg(test)]
 lazy_static! {
-    /// The one `/dev` of the whole test binary, kept alive. See
+    /// The one `/dev`, kept alive. See
     /// [`devfs_root_once`] for why there is only one.
     static ref TEST_DEVFS: Mutex<Option<(Arc<DevFS>, Arc<DevINode>)>> = Mutex::new(None);
 }
@@ -324,8 +323,8 @@ pub(crate) use file::store_through_mapping;
 #[cfg(test)]
 pub(crate) use file::{cache_overlay_write, REGISTRY_TEST_LOCK};
 pub use file::{
-    cache_truncate, fs_grow_error, resize_cached, sync_page_cache, sync_shared_file_vmo, File,
-    FileWatch, OpenFlags, PollEvents, SeekFrom, WriteTurn,
+    cache_truncate, fs_grow_error, punch_cached, resize_cached, sync_page_cache,
+    sync_shared_file_vmo, File, FileWatch, OpenFlags, PollEvents, SeekFrom, WriteTurn,
 };
 pub(crate) use file::{exec_cache_key, exec_cache_vmo, may_be_shared};
 pub use handle_fd::HandleFd;
@@ -380,9 +379,63 @@ lazy_static! {
     static ref DEV_SHM_FS: Arc<RamFS> = RamFS::new();
 }
 
-fn reset_mount_table() {
+/// The mounts [`dress_root`] makes on every root it dresses.
+const DRESSED_TARGETS: [&str; 11] = [
+    "/",
+    "/dev",
+    "/dev/shm",
+    "/dev/pts",
+    "/tmp",
+    "/run",
+    "/var/run/pulse",
+    "/var/lib/pulse",
+    "/var/cache/apk",
+    "/proc",
+    "/sys",
+];
+
+/// Whether [`create_root_fs`] has dressed a root already.
+static ROOT_DRESSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Start the table of a root being dressed with `root`, its line for `/`,
+/// in one hold of the lock, so that no reader finds the table without a `/`.
+///
+/// `whole`: every line goes, as on a boot or a switch of root. Otherwise
+/// only the lines of the mounts a dressing makes are replaced, and the
+/// rest stay: the case of a second root made in a machine that already
+/// has one, which only a test binary does (every `LinuxProcess::new` there
+/// dresses a root of its own while other tests' mounts are in the table).
+fn reset_mount_table(whole: bool, root: MountEntry) {
     mount_event();
-    MOUNT_TABLE.lock().clear();
+    let mut table = MOUNT_TABLE.lock();
+    if whole {
+        table.clear();
+        record_mount(&mut table, root);
+        return;
+    }
+    let gone: Vec<usize> = table
+        .iter()
+        .filter(|m| DRESSED_TARGETS.contains(&m.target.as_str()))
+        .map(|m| m.id)
+        .collect();
+    table.retain(|m| !gone.contains(&m.id));
+    record_mount(&mut table, root);
+    // A line that hung from a replaced one hangs from what is now there:
+    // the new `/` at the least, so that a lazy unmount of what is above it
+    // takes it too.
+    let parents: Vec<(usize, usize)> = table
+        .iter()
+        .filter(|m| gone.contains(&m.parent))
+        .map(|m| {
+            let others = table.iter().filter(|o| o.id != m.id);
+            (m.id, mountinfo::parent_of(&m.target, others))
+        })
+        .collect();
+    for (id, parent) in parents {
+        if let Some(m) = table.iter_mut().find(|m| m.id == id) {
+            m.parent = parent;
+        }
+    }
 }
 
 /// True for a root pivoted onto an installed block-device filesystem
@@ -1588,19 +1641,11 @@ fn tmpfs_mount_opts() -> String {
 /// climb out of -- which is `cwd::tests::a_working_directory_in_dev_or_proc...`
 /// reading `None` where it had just put `Some("/dev")`.
 ///
-/// So under `cfg(test)` there is ONE `/dev` for the whole binary, and every
-/// call after the first gets it back. The `Arc<DevFS>` goes with it because
+/// So there is ONE `/dev`, and every call after the first gets it back: the
+/// kernel makes only the one call, and a test binary -- this crate's or one
+/// that links it, like `linux-syscall`'s, where `cfg(test)` is not set here
+/// -- shares it. The `Arc<DevFS>` goes with it because
 /// `DevINode` holds its filesystem by `Weak`.
-#[cfg(not(test))]
-fn devfs_root_once() -> (Arc<DevFS>, Arc<DevINode>) {
-    let devfs = DevFS::new();
-    let root = devfs.root();
-    *DEVFS_ROOT.lock() = Some(root.clone());
-    (devfs, root)
-}
-
-/// See [`devfs_root_once`].
-#[cfg(test)]
 fn devfs_root_once() -> (Arc<DevFS>, Arc<DevINode>) {
     // The check and the store under ONE lock, or two threads both build.
     let mut kept = TEST_DEVFS.lock();
@@ -1616,23 +1661,10 @@ fn devfs_root_once() -> (Arc<DevFS>, Arc<DevINode>) {
 
 /// `mknod` into `/dev`, where a node that is already there is not an error.
 ///
-/// In a test build every `create_root_fs` after the first walks this list over
-/// the `/dev` the first one built ([`devfs_root_once`]), so it finds each node
-/// made. In the kernel it runs once and this never fires; anything else is
-/// still fatal, as it was.
-///
-/// In the kernel it keeps the old behaviour exactly: a node that is already
-/// there means `create_root_fs` ran twice, which it must not, so it still
-/// panics. Only the test build tolerates it, and only because there the
-/// second run is the point.
-#[cfg(not(test))]
-fn devfs_mknod(root: &DevINode, name: &str, dev: Arc<dyn INode>) {
-    root.add(name, dev)
-        .unwrap_or_else(|e| panic!("failed to mknod /dev/{}: {:?}", name, e));
-}
-
-/// See [`devfs_mknod`].
-#[cfg(test)]
+/// Every `create_root_fs` after the first -- a test binary's, the kernel
+/// makes one -- walks this list over the `/dev` the first one built
+/// ([`devfs_root_once`]), so it finds each node made. Anything else is
+/// still fatal.
 fn devfs_mknod(root: &DevINode, name: &str, dev: Arc<dyn INode>) {
     match root.add(name, dev) {
         Ok(()) | Err(rcore_fs::vfs::FsError::EntryExist) => {}
@@ -2196,6 +2228,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
         devfs.clone(),
         tmp_ramfs.clone(),
         run_ramfs.clone(),
+        !ROOT_DRESSED.swap(true, core::sync::atomic::Ordering::Relaxed),
     );
     if root_source == "rootfs" {
         late_root::note_boot_root(
@@ -2320,6 +2353,8 @@ fn fill_udev_db(run_ramfs: &Arc<RamFS>) {
 /// Mount on `root` (of `rootfs`, from `root_source`, of type `root_fstype`)
 /// what every root carries -- /dev, /tmp, /run, /proc, /sys and the rest --
 /// register it all in the mount table, and make it the VFS root.
+///
+/// `whole_table`: the table starts empty (see [`reset_mount_table`]).
 fn dress_root(
     rootfs: &Arc<MountFS>,
     root_source: &str,
@@ -2327,10 +2362,10 @@ fn dress_root(
     devfs: Arc<DevFS>,
     tmp_ramfs: Arc<RamFS>,
     run_ramfs: Arc<RamFS>,
+    whole_table: bool,
 ) -> Arc<MNode> {
     warn!("[boot] create_root_fs: root inode");
     let root = rootfs.mountpoint_root_inode();
-    reset_mount_table();
     // The root reports what its filesystem does with access times like
     // any other mount: the boot medium and an installed EclipseFS or btrfs
     // root keep none, and say `noatime`.
@@ -2338,7 +2373,10 @@ fn dress_root(
     if !rootfs.updates_atime() {
         root_state.set_keeps_no_atime();
     }
-    register_mount(root_source, "/", root_fstype, "rw", Some(root_state));
+    reset_mount_table(
+        whole_table,
+        new_mount_entry(root_source, "/", root_fstype, "rw", Some(root_state)),
+    );
 
     // mount DevFS at /dev
     let dev = resolve_mount_dir(rootfs, &root, root_fstype, "dev", 0o666);

@@ -115,6 +115,14 @@ pub enum Action {
     #[config(skip)]
     Mouse(MouseAction),
 
+    /// **Lo de Eclipse**: que gemma4 explique la ultima orden que fallo.
+    ExplicarConIa,
+
+    /// **Lo de Eclipse**: pedirle a gemma4 una orden para lo que se escriba.
+    ///
+    /// Lo que conteste **se escribe en el indicador, no se ejecuta**.
+    ProponerConIa,
+
     /// Paste contents of system clipboard.
     Paste,
 
@@ -458,6 +466,11 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         Backspace, ModifiersState::ALT,     ~BindingMode::VI, ~BindingMode::SEARCH, ~BindingMode::REPORT_ALL_KEYS_AS_ESC, ~BindingMode::DISAMBIGUATE_ESC_CODES; Action::Esc("\x1b\x7f".into());
         Backspace, ModifiersState::SHIFT,   ~BindingMode::VI, ~BindingMode::SEARCH, ~BindingMode::REPORT_ALL_KEYS_AS_ESC, ~BindingMode::DISAMBIGUATE_ESC_CODES; Action::Esc("\x7f".into());
         Enter => KeyLocation::Numpad, ~BindingMode::VI, ~BindingMode::SEARCH, ~BindingMode::REPORT_ALL_KEYS_AS_ESC, ~BindingMode::DISAMBIGUATE_ESC_CODES; Action::Esc("\n".into());
+        // **Lo de Eclipse**: el cajetin de gemma4. `Ctrl+Shift` y no `Ctrl` a
+        // secas, porque `Ctrl+E` y `Ctrl+P` ya significan algo en readline y
+        // quitarselos a un programa de dentro seria romperlo.
+        "e", ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::SEARCH; Action::ExplicarConIa;
+        "p", ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::SEARCH; Action::ProponerConIa;
         // Vi mode.
         Space, ModifiersState::SHIFT | ModifiersState::CONTROL, ~BindingMode::SEARCH; Action::ToggleViMode;
         Space, ModifiersState::SHIFT | ModifiersState::CONTROL, +BindingMode::VI, ~BindingMode::SEARCH; Action::ScrollToBottom;

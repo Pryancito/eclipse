@@ -93,59 +93,44 @@ fn the_refusal_names_what_was_asked_for_and_no_more() {
     assert_eq!(clone_namespaces_refused(asked), CloneFlags::NEWNET);
 }
 
-/// Sharing the descriptor table, the filesystem information, the signal
-/// handlers or the `SEM_UNDO` list is only implemented together with
+/// Sharing the `SEM_UNDO` list is only implemented together with
 /// `CLONE_THREAD`.
 ///
-/// Accepting any of them as a plain fork answered success and then did a
-/// fork: the caller held a descriptor table it believed was shared, so an
-/// `open` in the child was a descriptor the parent never saw.
+/// Accepting it as a plain fork answered success and then did a fork: a
+/// child's `semop(.., SEM_UNDO)` was undone when the child exited, where
+/// Linux keeps it until the last of the two does.
 #[test]
-fn sharing_state_without_clone_thread_is_refused() {
-    let named: [(usize, &str); 4] = [
+fn sharing_the_undo_list_without_clone_thread_is_refused() {
+    let f = CloneFlags::from_bits_truncate(1 << 18);
+    assert_eq!(
+        f,
+        CloneFlags::SYSVSEM,
+        "CLONE_SYSVSEM is not the bit this kernel names"
+    );
+    assert!(clone_shares_without_thread(f));
+    assert!(!clone_shares_without_thread(f | CloneFlags::THREAD));
+    assert_eq!(UNSUPPORTED_CLONE_SHARE, CloneFlags::SYSVSEM);
+}
+
+/// The memory, the descriptor table, the filesystem information and the
+/// signal handlers are shared by a process too, as gVisor's
+/// `CloneAndExit` and stress-ng's `vm-rw` ask: `CLONE_VM` on its own
+/// included, which is neither a thread nor a `vfork`.
+#[test]
+fn the_rest_is_shared_without_clone_thread() {
+    for (bits, name) in [
+        (1 << 8, "CLONE_VM"),
         (1 << 9, "CLONE_FS"),
         (1 << 10, "CLONE_FILES"),
         (1 << 11, "CLONE_SIGHAND"),
-        (1 << 18, "CLONE_SYSVSEM"),
-    ];
-    for (bits, name) in named.iter() {
-        let f = CloneFlags::from_bits_truncate(*bits);
-        assert_eq!(f.bits(), *bits, "{} is not the bit this kernel names", name);
-        assert!(
-            clone_shares_without_thread(f),
-            "{} without CLONE_THREAD has to be refused",
-            name
-        );
-        assert!(
-            !clone_shares_without_thread(f | CloneFlags::THREAD),
-            "{} is implemented for a thread",
-            name
-        );
+    ] {
+        let f = CloneFlags::from_bits_truncate(bits);
+        assert_eq!(f.bits(), bits, "{} is not the bit this kernel names", name);
+        assert!(!clone_shares_without_thread(f), "{} is implemented", name);
     }
-    assert_eq!(
-        UNSUPPORTED_CLONE_SHARE.bits(),
-        0x4_0E00,
-        "FS, FILES, SIGHAND and SYSVSEM"
-    );
-    assert_eq!(UNSUPPORTED_CLONE_SHARE.bits().count_ones(), 4);
-}
-
-/// `CLONE_VM` is the exception, and it needs the other half of the rule.
-///
-/// On its own it is a child sharing the parent's address space with
-/// neither of them suspended, which this kernel does not implement.
-/// Together with `CLONE_VFORK` it is an ordinary `vfork`, which it does,
-/// and `posix_spawn` is built on exactly that pair.
-#[test]
-fn clone_vm_needs_vfork_or_a_thread() {
-    assert!(clone_shares_without_thread(CloneFlags::VM));
     assert!(!clone_shares_without_thread(
         CloneFlags::VM | CloneFlags::VFORK
     ));
-    assert!(!clone_shares_without_thread(
-        CloneFlags::VM | CloneFlags::THREAD
-    ));
-    // And neither one alone asks for anything unimplemented.
     assert!(!clone_shares_without_thread(CloneFlags::VFORK));
     assert!(!clone_shares_without_thread(CloneFlags::empty()));
     assert!(!clone_shares_without_thread(CloneFlags::THREAD));
