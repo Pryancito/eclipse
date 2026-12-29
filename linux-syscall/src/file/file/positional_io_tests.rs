@@ -516,7 +516,11 @@ fn a_preadv_past_one_chunk_reads_the_whole_request() {
                 .await;
             assert_eq!(got, Ok(0x14000), "a short read of a file that holds it all");
             assert_eq!(&head[..], &content[..1000]);
-            assert_eq!(&tail[..], &content[1000..], "the bytes past the first chunk");
+            assert_eq!(
+                &tail[..],
+                &content[1000..],
+                "the bytes past the first chunk"
+            );
         })
     });
 }
@@ -537,8 +541,16 @@ fn seek_data_and_seek_hole_find_a_tmpfs_hole() {
             let file = lp.get_file(fd).unwrap();
             file.inode().write_at(8192, b"data").unwrap();
             assert_eq!(sys.sys_lseek(fd, 0, SEEK_DATA), Ok(8192), "past the hole");
-            assert_eq!(sys.sys_lseek(fd, 0, SEEK_HOLE), Ok(0), "the hole at the start");
-            assert_eq!(sys.sys_lseek(fd, 8192, SEEK_HOLE), Ok(8196), "the end is a hole");
+            assert_eq!(
+                sys.sys_lseek(fd, 0, SEEK_HOLE),
+                Ok(0),
+                "the hole at the start"
+            );
+            assert_eq!(
+                sys.sys_lseek(fd, 8192, SEEK_HOLE),
+                Ok(8196),
+                "the end is a hole"
+            );
             assert_eq!(sys.sys_lseek(fd, 8196, SEEK_DATA), Err(LxError::ENXIO));
         })
     });

@@ -1654,9 +1654,9 @@ mod open_wiring_tests;
 #[cfg(test)]
 mod fifo_tests;
 #[cfg(test)]
-mod mknod_device_tests;
-#[cfg(test)]
 mod memfd_seal_open_tests;
+#[cfg(test)]
+mod mknod_device_tests;
 
 #[cfg(test)]
 mod dup_limit_tests {

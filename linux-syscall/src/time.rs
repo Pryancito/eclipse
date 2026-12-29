@@ -897,16 +897,22 @@ impl Syscall<'_> {
             let rem_at = rem.as_addr();
             crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32).await?;
             let mut cpu_before = cpu_start;
-            while on_own_cpu {
-                let cpu = cpu_now();
-                match cpu_sleep_left(cpu_start, cpu_before, cpu, request) {
-                    Some(left) => {
-                        cpu_before = cpu;
-                        let deadline = timer::timer_now().saturating_add(left);
-                        let rem = UserOutPtr::from(rem_at);
-                        crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32).await?;
+            // `if` + `loop`, not `while on_own_cpu`: the flag never changes
+            // inside, so clippy reads that condition as a mistake. The shape
+            // says what this is -- enter only on the caller's own CPU clock,
+            // then go round until there is no CPU time left to wait for.
+            if on_own_cpu {
+                loop {
+                    let cpu = cpu_now();
+                    match cpu_sleep_left(cpu_start, cpu_before, cpu, request) {
+                        Some(left) => {
+                            cpu_before = cpu;
+                            let deadline = timer::timer_now().saturating_add(left);
+                            let rem = UserOutPtr::from(rem_at);
+                            crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32).await?;
+                        }
+                        None => break,
                     }
-                    None => break,
                 }
             }
         }

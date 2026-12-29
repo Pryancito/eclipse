@@ -18,6 +18,7 @@
 //! | [`marcas`] | separa las marcas OSC 133 del rio de la pty |
 //! | [`bloques`] | la lista de ordenes, cada una con su salida y su codigo |
 //! | [`motor`] | la rejilla de `alacritty_terminal` y la pty |
+//! | [`medida`] | de lo que mide la ventana a filas y columnas |
 //! | [`interprete`] | lo que hay que meterle a bash para que emita las marcas |
 //! | [`vista`] | que filas se pintan y cual es un bloque plegado |
 //! | [`ia`] | gemma4: explica un error o PROPONE una orden, que no se ejecuta sola |
@@ -45,6 +46,7 @@ pub mod cajetin;
 pub mod ia;
 pub mod interprete;
 pub mod marcas;
+pub mod medida;
 pub mod motor;
 pub mod pintura;
 pub mod teclado;

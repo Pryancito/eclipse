@@ -27,7 +27,11 @@ pub(crate) fn io_call(sys: Sys) -> Option<IoCall> {
 }
 
 /// Counts call `num`, which answered `ret`, in `counters`.
-pub(crate) fn count(counters: &linux_object::thread::io_acct::IoCounters, num: u32, ret: &crate::SysResult) {
+pub(crate) fn count(
+    counters: &linux_object::thread::io_acct::IoCounters,
+    num: u32,
+    ret: &crate::SysResult,
+) {
     let Some(kind) = Sys::try_from(num).ok().and_then(io_call) else {
         return;
     };

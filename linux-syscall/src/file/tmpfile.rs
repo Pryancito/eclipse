@@ -77,9 +77,8 @@ impl Syscall<'_> {
         dir.unlink(&name)?;
         linux_object::fs::dcache_invalidate_name(&dir, &name);
         let metadata = inode.metadata()?;
-        let open = OpenFlags::from_bits_truncate(
-            flags & !(O_TMPFILE_BIT | OpenFlags::DIRECTORY.bits()),
-        );
+        let open =
+            OpenFlags::from_bits_truncate(flags & !(O_TMPFILE_BIT | OpenFlags::DIRECTORY.bits()));
         if !open.contains(OpenFlags::EXCLUSIVE) {
             let mut linkable = LINKABLE.lock();
             linkable.retain(|_, w| w.strong_count() > 0);

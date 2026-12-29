@@ -748,7 +748,11 @@ impl Futex {
             // (gVisor `RequeueCountsWaiters`). Those that stay are counted
             // up to `requeue_count`, the live ones only. `requeue` wakes
             // none for a 0, where `wake` wakes nobody too.
-            let woken = if wake_count == 0 { 0 } else { self.wake(wake_count) };
+            let woken = if wake_count == 0 {
+                0
+            } else {
+                self.wake(wake_count)
+            };
             let staying = self
                 .inner
                 .lock()
@@ -1120,7 +1124,11 @@ mod tests {
         let futex = futex_with(0);
         let waiters: Vec<_> = (0..2).map(|_| queue_waiter(&futex, 0, None)).collect();
         assert_eq!(futex.requeue(0, 0, 7, &futex, None, false), Ok(2));
-        assert_eq!(waiters[0].1.count() + waiters[1].1.count(), 0, "one was woken");
+        assert_eq!(
+            waiters[0].1.count() + waiters[1].1.count(),
+            0,
+            "one was woken"
+        );
         assert_eq!(futex.inner.lock().waiter_queue.len(), 2);
         assert_eq!(futex.requeue(0, 0, 1, &futex, None, false), Ok(1));
     }
@@ -1148,10 +1156,18 @@ mod tests {
         assert_eq!(futex.wake_bitset(5, 0b0010_1000), 0, "no bit in common");
         assert_eq!(futex.inner.lock().waiter_queue.len(), 3);
         assert_eq!(futex.wake_bitset(1, 0b0000_0001), 1);
-        assert_eq!((a.1.count(), b.1.count(), c.1.count()), (1, 0, 0), "in order");
+        assert_eq!(
+            (a.1.count(), b.1.count(), c.1.count()),
+            (1, 0, 0),
+            "in order"
+        );
         assert_eq!(futex.wake_bitset(5, 0b0000_0001), 1);
         assert_eq!((a.1.count(), b.1.count(), c.1.count()), (1, 0, 1));
-        assert_eq!(futex.wake_bitset(5, FUTEX_MATCH_ANY), 1, "match-any is a plain wake");
+        assert_eq!(
+            futex.wake_bitset(5, FUTEX_MATCH_ANY),
+            1,
+            "match-any is a plain wake"
+        );
         assert_eq!(b.1.count(), 1);
         drop((a, b, c));
         let d = masked(0b1000);
