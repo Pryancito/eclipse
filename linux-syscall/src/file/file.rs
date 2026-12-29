@@ -1091,22 +1091,6 @@ impl Syscall<'_> {
         Ok(())
     }
 
-    /// `truncate(2)` as the dispatcher makes it: the leases on the file are
-    /// broken first (`vfs_truncate` -> `break_lease`), then
-    /// [`sys_truncate`](Self::sys_truncate).
-    pub async fn sys_truncate_waiting(&self, path: UserInPtr<u8>, len: usize) -> SysResult {
-        if super::lease::active() {
-            let p = &*path.as_c_path()?;
-            let inode = self.linux_process().lookup_inode(p)?;
-            let meta = inode.metadata()?;
-            if meta.type_ == FileType::File {
-                self.break_leases((meta.dev, meta.inode), None, true, false)
-                    .await?;
-            }
-        }
-        self.sys_truncate(path, len)
-    }
-
     /// cause the regular file named by path to be truncated to a size of precisely length bytes.
     pub fn sys_truncate(&self, path: UserInPtr<u8>, len: usize) -> SysResult {
         let path = &*path.as_c_path()?;
@@ -1307,13 +1291,7 @@ impl Syscall<'_> {
                 return Ok(0);
             }
         }
-        // `vfs_fallocate`: nothing on an immutable inode, and only a plain
-        // allocation on an append-only one.
-        if let Some(fl) = file.inode().fs_flags() {
-            if fl & 0x10 != 0 || (fl & 0x20 != 0 && mode & !FALLOC_FL_KEEP_SIZE != 0) {
-                return Err(LxError::EPERM);
-            }
-        }
+        fs_flags::fallocate_allowed(&file.inode(), mode)?;
         // A tmpfs takes the room now (`shmem_fallocate`), so writes into the
         // range cannot run out of it (xfstests generic/274), and it still
         // reads as a hole to `SEEK_DATA`.
@@ -3159,14 +3137,7 @@ impl Syscall<'_> {
             TimesToSet::Set { atime, mtime } => (atime, mtime, true),
         };
         let mut metadata = inode.metadata()?;
-        // `notify_change`: times set by hand on an immutable or
-        // append-only inode, and a touch of an immutable one
-        // (`inode_permission(MAY_WRITE)`), are `EPERM`.
-        if let Some(fl) = inode.fs_flags() {
-            if fl & 0x10 != 0 || (fl & 0x20 != 0 && explicit) {
-                return Err(LxError::EPERM);
-            }
-        }
+        fs_flags::utimes_allowed(inode, explicit)?;
         self.linux_process().check_utimes(&metadata, explicit)?;
         if let Some(t) = atime {
             metadata.atime = rcore_fs::vfs::Timespec {

@@ -1650,9 +1650,9 @@ fn the_descriptors_these_arms_hand_out_and_the_ones_they_ask_for() {
 
             // And one arm that reads nothing and refuses everything.
             assert_eq!(
-                by_number(sys, Sys::RSEQ, [A_DESCRIPTOR_OF_NOBODY; 6]).await,
+                by_number(sys, Sys::QUOTACTL, [A_DESCRIPTOR_OF_NOBODY; 6]).await,
                 errno(LxError::ENOSYS),
-                "rseq answered something other than ENOSYS"
+                "quotactl answered something other than ENOSYS"
             );
         })
     });

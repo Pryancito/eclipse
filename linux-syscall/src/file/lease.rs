@@ -82,6 +82,22 @@ pub(super) fn active() -> bool {
 }
 
 impl Syscall<'_> {
+    /// `truncate(2)` as the dispatcher makes it: the leases on the file are
+    /// broken first (`vfs_truncate` -> `break_lease`), then
+    /// [`sys_truncate`](Self::sys_truncate).
+    pub async fn sys_truncate_waiting(&self, path: UserInPtr<u8>, len: usize) -> SysResult {
+        if super::lease::active() {
+            let p = &*path.as_c_path()?;
+            let inode = self.linux_process().lookup_inode(p)?;
+            let meta = inode.metadata()?;
+            if meta.type_ == FileType::File {
+                self.break_leases((meta.dev, meta.inode), None, true, false)
+                    .await?;
+            }
+        }
+        self.sys_truncate(path, len)
+    }
+
     /// `F_SETLEASE` and `F_GETLEASE` on `fd`.
     pub(super) fn fcntl_lease(
         &self,
