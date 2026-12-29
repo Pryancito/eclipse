@@ -224,6 +224,9 @@ pub struct Conn {
     /// What the program wrote that the peer has not acknowledged, from
     /// `snd_una` (the SYN's place not counted).
     tx: VecDeque<u8>,
+    /// Where each write of the program ended: a segment that ends there
+    /// says PSH (`tcp_mark_push`, kept by the second part of a split).
+    push_at: VecDeque<Seq>,
     /// The program will write no more: a FIN goes after `tx`.
     fin_queued: bool,
     peer_mss: u16,
@@ -311,6 +314,7 @@ impl Conn {
             snd_wl2: Seq(0),
             snd_wscale: 0,
             tx: VecDeque::new(),
+            push_at: VecDeque::new(),
             fin_queued: false,
             peer_mss: MSS_DEFAULT,
             cwnd: cfg.init_cwnd,
@@ -409,7 +413,60 @@ impl Conn {
             return 0;
         }
         self.tx.extend(bytes);
+        if !bytes.is_empty() {
+            let end = self.data_start() + self.tx.len() as u32;
+            self.push_at.push_back(end);
+        }
         bytes.len()
+    }
+
+    /// Where the first byte of `tx` goes: after the SYN.
+    fn data_start(&self) -> Seq {
+        self.snd_una + (self.snd_una == self.iss) as u32
+    }
+
+    /// Whether a segment of data that ends at `end` says PSH.
+    fn pushes(&self, end: Seq) -> bool {
+        self.push_at.contains(&end)
+    }
+
+    /// Everything there is to send at `now`, as [`output`](Self::output)
+    /// gives it, with PSH where Linux says it: a run of segments that
+    /// Linux would have sent as one GSO packet says it on its last
+    /// (`__tcp_transmit_skb` sets it on every GSO packet), so that whoever
+    /// sees the run as one packet sees what Linux's says.
+    pub fn output_all(&mut self, now: Instant) -> Vec<Out> {
+        let mut outs: Vec<Out> = Vec::new();
+        while let Some(out) = self.output(now) {
+            outs.push(out);
+            if outs.len() > 4096 {
+                break;
+            }
+        }
+        let mss = self.send_mss() as usize;
+        let mut i = 0;
+        while i < outs.len() {
+            // A run: contiguous segments of data, all full but the last,
+            // as much as one GSO packet carries.
+            let mut j = i;
+            let mut bytes = outs[i].payload.len();
+            while j + 1 < outs.len()
+                && !outs[j].payload.is_empty()
+                && outs[j].payload.len() == mss
+                && !outs[j + 1].payload.is_empty()
+                && outs[j + 1].seq == outs[j].seq + outs[j].payload.len() as u32
+                && outs[j].flags & (FIN | RST | SYN) == 0
+                && bytes + outs[j + 1].payload.len() <= 65535
+            {
+                j += 1;
+                bytes += outs[j].payload.len();
+            }
+            if j > i {
+                outs[j].flags |= PSH;
+            }
+            i = j + 1;
+        }
+        outs
     }
 
     /// Whether the program may still write.
@@ -444,6 +501,11 @@ impl Conn {
         if self.state == State::Established && after >= 2 * mss && after >= 2 * before.max(1) {
             self.ack_now = true;
         }
+    }
+
+    /// `TCP_NODELAY`: short segments go at once, Nagle or not.
+    pub fn set_nodelay(&mut self, on: bool) {
+        self.cfg.nodelay = on;
     }
 
     /// The program closed its end: a FIN goes once what it wrote has.
@@ -785,6 +847,9 @@ impl Conn {
             let data = (acked as usize).min(self.tx.len());
             self.tx.drain(..data);
             self.snd_una = ack;
+            while self.push_at.front().is_some_and(|&p| !p.after(ack)) {
+                self.push_at.pop_front();
+            }
             if self.snd_nxt.before(ack) {
                 self.snd_nxt = ack;
             }
@@ -803,7 +868,10 @@ impl Conn {
             }
             self.backoff = 0;
             self.retries = 0;
-            self.grow_cwnd(acked);
+            if acked > 0 {
+                // Not for the SYN's place.
+                self.grow_cwnd(acked);
+            }
             self.dupacks = 0;
             if data > 0 {
                 self.events.push(Event::Acked(data as u32));
@@ -1159,7 +1227,7 @@ impl Conn {
         let seq = self.snd_nxt;
         let last = len == unsent;
         let mut flags = 0;
-        if len > 0 && last {
+        if len > 0 && self.pushes(seq + len as u32) {
             flags |= PSH;
         }
         let with_fin = self.fin_queued && last && (seq + len as u32) == self.fin_seq();
@@ -1196,7 +1264,11 @@ impl Conn {
             .min(mss as usize)
             .min((self.snd_max - seq) as usize);
         let payload: Vec<u8> = self.tx.range(..data).copied().collect();
-        let mut flags = if data > 0 { PSH } else { 0 };
+        let mut flags = if data > 0 && self.pushes(seq + data as u32) {
+            PSH
+        } else {
+            0
+        };
         if self.fin_queued
             && seq + data as u32 == self.fin_seq()
             && self.snd_max.after(seq + data as u32)

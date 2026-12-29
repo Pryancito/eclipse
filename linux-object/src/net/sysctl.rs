@@ -329,7 +329,6 @@ pub fn set(at: usize, text: &str) -> Result<(), Refused> {
     Ok(())
 }
 
-
 /// Whether the stack process wants to hear of a write to knob `at`: its
 /// TCP's ([`stack_text`]).
 pub fn for_stack(at: usize) -> bool {

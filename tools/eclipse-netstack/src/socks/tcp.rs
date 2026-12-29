@@ -409,7 +409,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         }
         if self.own.is_some() {
             let backlog = u16_at(m, 18) as usize;
-            self.own_listen(sock, IpEndpoint::new(at, port), only, backlog, u32_at(m, 20) as usize);
+            self.own_listen(
+                sock,
+                IpEndpoint::new(at, port),
+                only,
+                backlog,
+                u32_at(m, 20) as usize,
+            );
             return Ok(false);
         }
         let listener = Listener {
@@ -1681,7 +1687,6 @@ mod tests {
         nobody_can_tell_beforehand_where_a_connection_starts();
     }
 
-
     #[test]
     fn own_a_connect_to_a_neighbour_that_never_answers_ends_a() {
         super::super::own::testing::OWN.with(|own| own.set(true));
@@ -1723,7 +1728,6 @@ mod tests {
         super::super::own::testing::OWN.with(|own| own.set(true));
         a_listener_for_both_takes_what_arrives_as_ipv4();
     }
-
 
     #[test]
     fn own_what_a_turn_brings_that_does_not_fit_one_message_i() {

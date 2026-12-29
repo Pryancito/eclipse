@@ -106,8 +106,8 @@ pub mod isn;
 pub mod lease;
 pub mod mld;
 pub mod more;
-pub mod own;
 pub mod neigh;
+pub mod own;
 pub mod raw;
 pub mod raw6;
 pub mod six;
@@ -138,6 +138,8 @@ pub const OP_FRAMES: u32 = 28;
 /// watch of a stack that has said nothing for a while, to tell a quiet one
 /// from a hung one (frozen, deadlocked), which it kills.
 pub const OP_PING: u32 = 41;
+/// `linux-object/src/net/user_stack.rs` `OP_SOCKOPT`.
+pub const OP_SOCKOPT: u32 = 44;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
@@ -349,7 +351,8 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     pub fn new(iface: Interface<'static, D>) -> Stack<D> {
         let mut set = SocketSet::new(vec![]);
         let ear = set.add(ear(iface.device().capabilities().ip_mtu()));
-        let own = own::on().then(|| own::Own::new(&mut set, iface.device().capabilities().ip_mtu()));
+        let own =
+            own::on().then(|| own::Own::new(&mut set, iface.device().capabilities().ip_mtu()));
         Stack {
             iface,
             set,
@@ -601,6 +604,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             OP_WRITE => self.write(sock, m),
             OP_SHUTDOWN if m.len() == HEADER_LEN => self.shutdown(sock),
             OP_WINDOW => self.window(sock, m),
+            OP_SOCKOPT if self.own.is_some() => self.own_sockopt(sock, m),
+            // smoltcp's TCP follows none of them.
+            OP_SOCKOPT => Ok(false),
             OP_HEAR if m.len() == HEADER_LEN => self.hear(sock),
             OP_HEAR6 if m.len() == HEADER_LEN => self.hear6(sock),
             OP_JOIN => self.member(m, true),
@@ -958,11 +964,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// when there is nothing of the kind.
     pub fn idle_for(&self, now: Instant) -> Option<Duration> {
         let sockets = self.iface.poll_delay(&self.set, now);
-        let own = self
-            .own
-            .as_ref()
-            .and_then(|own| own.poll_at())
-            .map(|at| if at > now { at - now } else { Duration::ZERO });
+        let own = self.own.as_ref().and_then(|own| own.poll_at()).map(|at| {
+            if at > now {
+                at - now
+            } else {
+                Duration::ZERO
+            }
+        });
         let six = self.six_idle(now);
         let mld = self.mld_idle(now);
         [sockets, own, six, mld].into_iter().flatten().min()

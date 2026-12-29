@@ -354,3 +354,30 @@ fn the_window_scale_says_the_largest_buffer() {
     assert_eq!(initial_wscale(15 * 1024 * 1024), 8);
     assert_eq!(initial_wscale(65535), 0);
 }
+
+#[test]
+fn psh_where_linux_says_it() {
+    // tcp/fast_recovery/prr-ss-30pkt-lost-1_4-11_16.pkt: write(20000),
+    // > P. 1:10001(10000), and then single segments say no PSH.
+    let mut c = established(false);
+    c.send(&[0u8; 20000]);
+    let o = c.output_all(t(100));
+    assert_eq!(o.len(), 10, "the initial window");
+    assert!(o[..9].iter().all(|o| o.flags & PSH == 0));
+    assert_eq!(
+        o[9].flags & PSH,
+        PSH,
+        "the end of what Linux sends as one GSO packet"
+    );
+    c.input(
+        &seg(1, ACK, ISS + 1 + 1460, 257, Options::default(), &[]),
+        t(150),
+    );
+    let o = c.output_all(t(150));
+    assert!(!o.is_empty());
+    assert_eq!(o[0].flags & PSH, 0, "{:?}", o[0].flags);
+    // The end of the write says it, alone too.
+    let mut c = established(false);
+    c.send(&[0u8; 100]);
+    assert_eq!(c.output_all(t(100))[0].flags, PSH | ACK);
+}

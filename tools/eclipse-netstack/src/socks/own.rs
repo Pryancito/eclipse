@@ -16,8 +16,8 @@ use std::sync::{OnceLock, RwLock};
 use smoltcp::phy::Device;
 use smoltcp::socket::{RawPacketMetadata, RawSocket, RawSocketBuffer, SocketHandle, SocketSet};
 use smoltcp::time::{Duration, Instant};
-use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, IpProtocol, IpVersion, Ipv4Address};
 use smoltcp::wire::Ipv6Address;
+use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, IpProtocol, IpVersion, Ipv4Address};
 
 use tcp::conn::{rst_for, Config, Conn, Event, Out, State};
 use tcp::seq::Seq;
@@ -25,8 +25,8 @@ use tcp::time::Instant as When;
 use tcp::wire::{Pseudo, Segment};
 
 use super::tcp::{push_event, start_events};
-use super::tcp::{EV_ACCEPTED, EV_ACCEPTED6, EV_BYTES, EV_CONNECTED, EV_CREDIT, EV_EOF, EV_FAILED};
 use super::tcp::{ACCEPTED6_LEN, ACCEPTED_BIT, ACCEPTED_LEN};
+use super::tcp::{EV_ACCEPTED, EV_ACCEPTED6, EV_BYTES, EV_CONNECTED, EV_CREDIT, EV_EOF, EV_FAILED};
 use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACHABLE};
 use super::{Arrived, Refused, Stack, HEADER_LEN, MESSAGE_MAX, RECORD_LEN};
 
@@ -66,7 +66,9 @@ pub fn set_knobs(text: &[u8]) {
     let mut cfg = Config::default();
     let mut rmem_max = 0u32;
     let ints = |v: &str| -> Vec<u32> {
-        v.split_whitespace().filter_map(|w| w.parse().ok()).collect()
+        v.split_whitespace()
+            .filter_map(|w| w.parse().ok())
+            .collect()
     };
     for line in String::from_utf8_lossy(text).lines() {
         let Some((name, value)) = line.split_once('=') else {
@@ -117,6 +119,26 @@ fn when(now: Instant) -> When {
 
 fn instant(at: When) -> Instant {
     Instant::from_micros(at.0 as i64)
+}
+
+/// The socket options the TCP follows, as the kernel said them.
+#[derive(Clone, Copy, Default)]
+struct Opts {
+    nodelay: Option<bool>,
+    /// `SO_RCVBUF`, as Linux keeps it (doubled).
+    rcvbuf: Option<u32>,
+}
+
+impl Opts {
+    fn apply(&self, conn: &mut Conn) {
+        if let Some(on) = self.nodelay {
+            conn.set_nodelay(on);
+        }
+        if let Some(buf) = self.rcvbuf {
+            // `tcp_full_space`: half of it is the window (adv_win_scale 1).
+            conn.set_rcv_space(buf / 2);
+        }
+    }
 }
 
 /// A connection and what the kernel knows of it.
@@ -192,6 +214,8 @@ struct Listener {
     only: Option<IpVersion>,
     backlog: usize,
     window: usize,
+    /// What the connections it makes start with.
+    opts: Opts,
     /// Its connections that are not accepted yet: in the middle of the
     /// handshake, or made and not said.
     pending: Vec<Link>,
@@ -258,14 +282,22 @@ impl Own {
     fn count(&self) -> usize {
         self.conns.len()
             + self.closing.len()
-            + self.listeners.values().map(|l| l.pending.len()).sum::<usize>()
+            + self
+                .listeners
+                .values()
+                .map(|l| l.pending.len())
+                .sum::<usize>()
     }
 
     fn links(&mut self) -> impl Iterator<Item = &mut Link> {
         self.conns
             .values_mut()
             .chain(self.closing.iter_mut())
-            .chain(self.listeners.values_mut().flat_map(|l| l.pending.iter_mut()))
+            .chain(
+                self.listeners
+                    .values_mut()
+                    .flat_map(|l| l.pending.iter_mut()),
+            )
     }
 
     /// When a connection next has something to do.
@@ -433,11 +465,15 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             Some(from)
         };
         let Some(from) = from else {
-            self.own().owed.push((sock, EV_FAILED, WHY_UNREACHABLE, Vec::new()));
+            self.own()
+                .owed
+                .push((sock, EV_FAILED, WHY_UNREACHABLE, Vec::new()));
             return Ok(true);
         };
         if self.own().count() >= STREAMS_MAX {
-            self.own().owed.push((sock, EV_FAILED, WHY_NO_ROOM, Vec::new()));
+            self.own()
+                .owed
+                .push((sock, EV_FAILED, WHY_NO_ROOM, Vec::new()));
             return Ok(true);
         }
         let local = IpEndpoint::new(from, local);
@@ -448,15 +484,23 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         let cfg = config(own.mss_for(addr));
         // A connection between the same two ends that waits out its
         // TIME-WAIT gives way to the new one (`tcp_twsk_unique`).
-        own.closing
-            .retain(|l| !(l.local == local && l.remote == remote && l.conn.state() == State::TimeWait));
+        own.closing.retain(|l| {
+            !(l.local == local && l.remote == remote && l.conn.state() == State::TimeWait)
+        });
         let mut link = Link::new(Conn::connect(cfg, iss, now), local, remote, window);
         link.connecting = true;
         own.conns.insert(sock, link);
         Ok(true)
     }
 
-    pub(super) fn own_listen(&mut self, sock: u64, at: IpEndpoint, only: Option<IpVersion>, backlog: usize, window: usize) {
+    pub(super) fn own_listen(
+        &mut self,
+        sock: u64,
+        at: IpEndpoint,
+        only: Option<IpVersion>,
+        backlog: usize,
+        window: usize,
+    ) {
         self.own().listeners.insert(
             sock,
             Listener {
@@ -464,9 +508,39 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 only,
                 backlog: backlog.clamp(1, BACKLOG_MAX),
                 window,
+                opts: Opts::default(),
                 pending: Vec::new(),
             },
         );
+    }
+
+    /// `SOCKOPT`: an option of a connection or of a listener.
+    pub(super) fn own_sockopt(&mut self, sock: u64, m: &[u8]) -> Result<bool, Refused> {
+        if m.len() != HEADER_LEN + 12 {
+            return Err(Refused::Malformed);
+        }
+        let word = |at: usize| u32::from_le_bytes([m[at], m[at + 1], m[at + 2], m[at + 3]]);
+        let (level, opt, value) = (word(16), word(20), word(24) as i32);
+        let own = self.own();
+        let mut opts = Opts::default();
+        match (level, opt) {
+            (6, 1) => opts.nodelay = Some(value != 0),
+            (1, 8) => opts.rcvbuf = Some(value.max(0) as u32),
+            // What it does not follow yet.
+            _ => return Ok(false),
+        }
+        let merge = |into: &mut Opts| {
+            into.nodelay = opts.nodelay.or(into.nodelay);
+            into.rcvbuf = opts.rcvbuf.or(into.rcvbuf);
+        };
+        if let Some(listener) = own.listeners.get_mut(&sock) {
+            merge(&mut listener.opts);
+            return Ok(false);
+        }
+        let link = own.conns.get_mut(&sock).ok_or(Refused::NoSocket)?;
+        opts.apply(&mut link.conn);
+        // Something may go now that waited for Nagle.
+        Ok(true)
     }
 
     pub(super) fn own_write(&mut self, sock: u64, bytes: &[u8]) -> Result<bool, Refused> {
@@ -530,7 +604,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             return;
         };
         let found = own.conns.iter().find(|(_, l)| {
-            l.connecting && l.conn.state() == State::SynSent && l.local.port == local && l.remote == to
+            l.connecting
+                && l.conn.state() == State::SynSent
+                && l.local.port == local
+                && l.remote == to
         });
         if let Some((&sock, _)) = found {
             own.conns.remove(&sock);
@@ -588,7 +665,8 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         if !ours {
             return;
         }
-        let is_syn = seg.has(tcp::wire::SYN) && !seg.has(tcp::wire::ACK) && !seg.has(tcp::wire::RST);
+        let is_syn =
+            seg.has(tcp::wire::SYN) && !seg.has(tcp::wire::ACK) && !seg.has(tcp::wire::RST);
         let version = dst.version();
         let mss = own.mss_for(src);
         // The listener most particular to where it arrived.
@@ -612,15 +690,24 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 }
                 return;
             }
-            let made = listener.pending.iter().filter(|l| l.conn.state() != State::SynReceived).count();
-            if listener.pending.len() >= listener.backlog + HALF_MADE_MAX || made >= listener.backlog {
+            let made = listener
+                .pending
+                .iter()
+                .filter(|l| l.conn.state() != State::SynReceived)
+                .count();
+            if listener.pending.len() >= listener.backlog + HALF_MADE_MAX
+                || made >= listener.backlog
+            {
                 // A full queue drops the SYN (`tcp_conn_request`).
                 return;
             }
             let iss = Seq(super::isn::initial_seq(local, remote));
             let cfg = config(mss);
-            let conn = Conn::accept(cfg, iss, &seg, now);
-            listener.pending.push(Link::new(conn, local, remote, listener.window));
+            let mut conn = Conn::accept(cfg, iss, &seg, now);
+            listener.opts.apply(&mut conn);
+            listener
+                .pending
+                .push(Link::new(conn, local, remote, listener.window));
             return;
         }
         // Nobody: a RST, unless it is one.
@@ -638,7 +725,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             packets.extend(packet(local, remote, &out));
         }
         for link in own.links() {
-            while let Some(out) = link.conn.output(now) {
+            for out in link.conn.output_all(now) {
                 packets.extend(packet(link.local, link.remote, &out));
             }
             link.take_events();

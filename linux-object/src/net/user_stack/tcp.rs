@@ -814,6 +814,70 @@ struct TcpOpts {
     keepidle: Option<u32>,
     keepintvl: Option<u32>,
     keepcnt: Option<u32>,
+    /// `SO_SNDBUF` and `SO_RCVBUF` as set, doubled as Linux keeps them:
+    /// `None` for `tcp_wmem[1]` and `tcp_rmem[1]`.
+    sndbuf: Option<usize>,
+    rcvbuf: Option<usize>,
+}
+
+impl TcpOpts {
+    /// `sock_setsockopt` of `SO_SNDBUF`, `SO_RCVBUF` and their `FORCE`
+    /// kin: `None` for another option.
+    fn set_buf(&mut self, opt: usize, data: &[u8]) -> Option<SysResult> {
+        const SO_SNDBUF: usize = 7;
+        const SO_RCVBUF: usize = 8;
+        const SO_SNDBUFFORCE: usize = 32;
+        const SO_RCVBUFFORCE: usize = 33;
+        // `SOCK_MIN_SNDBUF` and `SOCK_MIN_RCVBUF` on 64 bits.
+        const MIN_SND: usize = 4608;
+        const MIN_RCV: usize = 2304;
+        if !matches!(opt, SO_SNDBUF | SO_RCVBUF | SO_SNDBUFFORCE | SO_RCVBUFFORCE) {
+            return None;
+        }
+        if data.len() < 4 {
+            return Some(Err(LxError::EINVAL));
+        }
+        let val = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]).max(0) as usize;
+        let most = |name: &str| super::sysctl::int("core", name).unwrap_or(212_992) as usize;
+        match opt {
+            SO_SNDBUF => self.sndbuf = Some((val.min(most("wmem_max")) * 2).max(MIN_SND)),
+            SO_SNDBUFFORCE => self.sndbuf = Some((val * 2).max(MIN_SND)),
+            SO_RCVBUF => self.rcvbuf = Some((val.min(most("rmem_max")) * 2).max(MIN_RCV)),
+            _ => self.rcvbuf = Some((val * 2).max(MIN_RCV)),
+        }
+        Some(Ok(0))
+    }
+
+    /// What the stack's TCP is told of these options: the level, the
+    /// option and its value, of each it follows.
+    fn for_stack(&self) -> Vec<(u32, u32, i32)> {
+        // What the stack has not been told is the default: nothing is
+        // said of those.
+        let mut said = Vec::new();
+        if self.nodelay {
+            said.push((6, 1, 1));
+        }
+        if let Some(rcv) = self.rcvbuf {
+            said.push((1, 8, rcv.min(i32::MAX as usize) as i32));
+        }
+        if let Some(snd) = self.sndbuf {
+            said.push((1, 7, snd.min(i32::MAX as usize) as i32));
+        }
+        said
+    }
+
+    /// The receive and send buffers, as `getsockopt` says them.
+    fn buffers(&self) -> (usize, usize) {
+        let second = |name: &str, or: usize| {
+            super::sysctl::get("ipv4", name)
+                .and_then(|v| v.split_whitespace().nth(1).and_then(|w| w.parse().ok()))
+                .unwrap_or(or)
+        };
+        (
+            self.rcvbuf.unwrap_or_else(|| second("tcp_rmem", 131_072)),
+            self.sndbuf.unwrap_or_else(|| second("tcp_wmem", 16_384)),
+        )
+    }
 }
 
 /// `TCP_KEEPIDLE` and `TCP_KEEPINTVL` (seconds) and `TCP_KEEPCNT` past
@@ -863,6 +927,15 @@ impl TcpOpts {
 }
 
 impl ServedTcpSocket {
+    /// Tell the stack the options its TCP follows ([`OP_SOCKOPT`]).
+    fn tell_opts(&self, said: Vec<(u32, u32, i32)>) {
+        for (level, opt, value) in said {
+            let _ = self
+                .link
+                .tell(sockopt_message(self.sock, level, opt, value), true);
+        }
+    }
+
     /// A socket of `link`, `AF_INET6` when `v6`.
     pub fn new(link: Arc<StackLink>, v6: bool) -> LxResult<Self> {
         let stream = Stream::new(Inner::new(Phase::Fresh), v6);
@@ -1195,6 +1268,7 @@ impl Socket for ServedTcpSocket {
             // Kept for the next stack, should this one die before it
             // answers.
             self.stream.inner.lock().redial = Some(connect.clone());
+            let opts = self.opts.lock().for_stack();
             // No stack, no way out of the machine: `ENETDOWN`, here and
             // not once more on what the socket does next.
             if let Err(e) = self.link.admit(connect) {
@@ -1206,6 +1280,7 @@ impl Socket for ServedTcpSocket {
                 self.stream.sync(&inner, Event::empty());
                 return Err(e);
             }
+            self.tell_opts(opts);
             if self
                 .stream
                 .inner
@@ -1372,6 +1447,8 @@ impl Socket for ServedTcpSocket {
             self.unlisten(waiting);
             return Err(LxError::ENOBUFS);
         }
+        let opts = self.opts.lock().for_stack();
+        self.tell_opts(opts);
         Ok(0)
     }
 
@@ -1544,15 +1621,35 @@ impl Socket for ServedTcpSocket {
         let mut opts = self.opts.lock();
         let kept = if level == IPPROTO_TCP {
             opts.set_tcp(opt, data)
+        } else if level == SOL_SOCKET {
+            opts.set_buf(opt, data)
+                .or_else(|| opts.inet.try_setsockopt(level, opt, data))
         } else {
             opts.inet.try_setsockopt(level, opt, data)
         };
+        let said = opts.for_stack();
         drop(opts);
-        kept.unwrap_or_else(|| setsockopt_unstored(self, level, opt, data))
+        let answer = kept.unwrap_or_else(|| setsockopt_unstored(self, level, opt, data));
+        // What the stack follows, for a socket the stack has.
+        let has = matches!(
+            self.stream.inner.lock().phase,
+            Phase::Connecting | Phase::Open | Phase::Listening
+        );
+        let followed = matches!((level, opt), (6, 1) | (1, 7) | (1, 8) | (1, 32) | (1, 33));
+        if answer.is_ok() && has && followed {
+            // Turned off is said too: it is no default then.
+            let off = (level, opt) == (6, 1) && !said.contains(&(6, 1, 1));
+            self.tell_opts(if off { vec![(6, 1, 0)] } else { said });
+        }
+        answer
     }
 
     fn so_reuseaddr(&self) -> bool {
         self.stream.inner.lock().reuse
+    }
+
+    fn get_buffer_capacity(&self) -> Option<(usize, usize)> {
+        Some(self.opts.lock().buffers())
     }
 
     fn so_broadcast(&self) -> bool {
@@ -3768,6 +3865,28 @@ mod tests {
     const SO_RCVTIMEO: usize = 20;
     const SO_SNDTIMEO: usize = 21;
     const SHORT: core::time::Duration = core::time::Duration::from_millis(30);
+
+    #[test]
+    fn so_sndbuf_and_so_rcvbuf_are_kept_doubled_as_linux_keeps_them() {
+        // tcp/blocking/blocking-write.pkt: 21000 is 42000 back.
+        let mut opts = TcpOpts::default();
+        assert_eq!(
+            opts.buffers(),
+            (131_072, 16_384),
+            "tcp_rmem[1], tcp_wmem[1]"
+        );
+        assert_eq!(opts.set_buf(7, &21000i32.to_ne_bytes()), Some(Ok(0)));
+        assert_eq!(opts.buffers().1, 42_000);
+        assert_eq!(opts.set_buf(8, &1i32.to_ne_bytes()), Some(Ok(0)));
+        assert_eq!(opts.buffers().0, 2304, "SOCK_MIN_RCVBUF");
+        // Past `rmem_max` it is `rmem_max`, unless forced.
+        opts.set_buf(8, &i32::MAX.to_ne_bytes());
+        assert_eq!(opts.buffers().0, 2 * 212_992);
+        opts.set_buf(33, &1_000_000i32.to_ne_bytes());
+        assert_eq!(opts.buffers().0, 2_000_000);
+        assert_eq!(opts.set_buf(7, &[1, 0]), Some(Err(LxError::EINVAL)));
+        assert_eq!(opts.set_buf(9, &1i32.to_ne_bytes()), None);
+    }
 
     #[test]
     fn a_read_and_an_accept_wait_as_long_as_so_rcvtimeo_says() {

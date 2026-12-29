@@ -391,6 +391,18 @@ pub const OP_CARDS: u32 = 42;
 /// The knobs of `/proc/sys/net` that the stack's TCP reads, after one of
 /// them changed: `dir/name=value` lines.
 pub const OP_KNOBS: u32 = 43;
+/// A socket option the stack's TCP follows, for a connection or a
+/// listener the stack has: `16 u32 level  20 u32 option  24 i32 value`.
+pub const OP_SOCKOPT: u32 = 44;
+
+/// `SOCKOPT`: socket `sock` was told `level`, `opt`, `value`.
+pub fn sockopt_message(sock: u64, level: u32, opt: u32, value: i32) -> Vec<u8> {
+    let mut m = header(OP_SOCKOPT, sock, 12);
+    m.extend_from_slice(&level.to_le_bytes());
+    m.extend_from_slice(&opt.to_le_bytes());
+    m.extend_from_slice(&value.to_le_bytes());
+    m
+}
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
