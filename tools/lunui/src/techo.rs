@@ -27,8 +27,8 @@ use ferroui_base::input::raw::{
     RawPointerEventArgs, RawPointerEventType, RawTextInputEventArgs,
 };
 use ferroui_base::input::{
-    IInputDevice, IInputRoot, IKeyboardDevice, KeyDeviceType, MouseDevice, PhysicalKey, Pointer,
-    PointerType, RawInputModifiers,
+    IInputDevice, IInputRoot, IKeyboardDevice, KeyDeviceType, MouseDevice, Pointer, PointerType,
+    RawInputModifiers,
 };
 use ferroui_base::platform::surfaces::IPlatformRenderSurface;
 use ferroui_base::platform::{ICursorImpl, IOptionalFeatureProvider};
@@ -326,10 +326,10 @@ impl<C: Concha> Techo<C> {
         for evento in eventos {
             match evento {
                 Tecla::Pulsa {
+                    codigo,
                     simbolo,
                     texto,
                     modificadores,
-                    ..
                 } => {
                     let tecla = simbolo.map(teclas::tecla_logica).unwrap_or_default();
                     let args = Rc::new(RawKeyEventArgs::new(
@@ -339,10 +339,7 @@ impl<C: Concha> Techo<C> {
                         RawKeyEventType::KeyDown,
                         tecla,
                         teclas::modificadores_de(*modificadores),
-                        // La tecla fisica (la posicion en el teclado, para un
-                        // atajo que no mire la disposicion) todavia no se
-                        // traduce: es otra tabla y va en su tanda.
-                        PhysicalKey::None,
+                        teclas::tecla_fisica(*codigo),
                         simbolo.map(|s| s.to_string()),
                         KeyDeviceType::Keyboard,
                     ));
@@ -362,9 +359,9 @@ impl<C: Concha> Techo<C> {
                     }
                 }
                 Tecla::Suelta {
+                    codigo,
                     simbolo,
                     modificadores,
-                    ..
                 } => {
                     let tecla = simbolo.map(teclas::tecla_logica).unwrap_or_default();
                     let args: Rc<dyn IRawInputEventArgs> = Rc::new(RawKeyEventArgs::new(
@@ -374,7 +371,7 @@ impl<C: Concha> Techo<C> {
                         RawKeyEventType::KeyUp,
                         tecla,
                         teclas::modificadores_de(*modificadores),
-                        PhysicalKey::None,
+                        teclas::tecla_fisica(*codigo),
                         simbolo.map(|s| s.to_string()),
                         KeyDeviceType::Keyboard,
                     ));
