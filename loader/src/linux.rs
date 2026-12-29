@@ -3232,9 +3232,6 @@ async fn handle_user_trap(
                 pid
             );
             let vmar = thread.proc().vmar();
-            let pc = thread
-                .with_context(|ctx| ctx.get_field(UserContextField::InstrPointer))
-                .unwrap_or(0);
             let mut fault_result = vmar.handle_page_fault(vaddr, flags);
             // Under test frame fault injection (`FAILPAGE`), a refused frame is
             // not a shortage: retry it before the OOM killer is asked, or the
@@ -3280,6 +3277,11 @@ async fn handle_user_trap(
                 thread.note_minor_fault();
             }
             if let Err(err) = fault_result {
+                // Only the reports below name it: read here, not on the
+                // faults that are served (every one of them paid for it).
+                let pc = thread
+                    .with_context(|ctx| ctx.get_field(UserContextField::InstrPointer))
+                    .unwrap_or(0);
                 let signal = page_fault_signal(err);
                 if !fault_kills(thread, signal) {
                     // The process asked for this fault: a handler is waiting
