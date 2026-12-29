@@ -306,6 +306,30 @@ pub fn getlk(key: FileKey, req: &LockRequest) -> Option<ConflictInfo> {
         })
 }
 
+/// `F_OFD_GETLK` of `F_UNLCK`: a lock of `req`'s own owner that overlaps
+/// its range, whatever its type (`posix_test_locks_conflict`, Linux 6.6).
+/// It is how a program asks what its own description holds.
+pub fn getlk_own(key: FileKey, req: &LockRequest) -> Option<ConflictInfo> {
+    let mut table = LOCKS.lock();
+    let locks = table.get_mut(&key)?;
+    prune_dead(locks);
+    locks
+        .iter()
+        .filter(|held| held.owner == req.owner && held.ofd == req.ofd)
+        .filter(|held| held.start < req.end && req.start < held.end)
+        .min_by_key(|held| held.start)
+        .map(|held| ConflictInfo {
+            type_: if held.exclusive { F_WRLCK } else { F_RDLCK },
+            start: held.start,
+            len: if held.end == u64::MAX {
+                0
+            } else {
+                held.end - held.start
+            },
+            pid: if held.ofd { OFD_PID } else { held.owner },
+        })
+}
+
 /// `F_SETLK` (one attempt): acquire, convert or release `req`'s range.
 /// `Ok(false)` on conflict -- the caller answers `EAGAIN` or, for
 /// `F_SETLKW`, retries. An acquisition first carves the owner's existing

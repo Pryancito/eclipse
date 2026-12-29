@@ -1710,6 +1710,10 @@ struct LinuxProcessInner {
     /// asked for. ntpd, chrony and dumpcap (and libcap's `cap_setuid`) ask
     /// for it before they drop to their user.
     keep_caps: bool,
+    /// The `membarrier(MEMBARRIER_CMD_REGISTER_*)` commands this process
+    /// has registered, as `GET_REGISTRATIONS` answers them: kept by `fork`
+    /// (the mm is copied) and dropped by `execve` (`membarrier_exec_mmap`).
+    membarrier: u32,
     /// Signal actions
     signal_actions: SignalActions,
     /// Process-directed signals that every thread currently has blocked.
@@ -2356,6 +2360,14 @@ impl LinuxProcess {
     /// Record `PR_SET_KEEPCAPS`.
     pub fn set_keep_caps(&self, on: bool) {
         self.inner.lock().keep_caps = on;
+    }
+
+    /// Record `REGISTER_*` command bits for `membarrier`, and answer every
+    /// one registered so far.
+    pub fn membarrier_register(&self, cmds: u32) -> u32 {
+        let mut inner = self.inner.lock();
+        inner.membarrier |= cmds;
+        inner.membarrier
     }
 
     /// Get futex object.
@@ -4886,6 +4898,7 @@ impl LinuxProcessInner {
         // `cap_bprm_creds_from_file`: `SECBIT_KEEP_CAPS` does not survive an
         // exec, privileged or not.
         self.keep_caps = false;
+        self.membarrier = 0;
 
         // `begin_new_exec()`, under the comment "Figure out dumpability":
         //
@@ -4989,6 +5002,7 @@ impl LinuxProcessInner {
             personality: self.personality,
             thp_disable: self.thp_disable,
             keep_caps: self.keep_caps,
+            membarrier: self.membarrier,
             // The heap. `fork` copies the address space, so the heap is there
             // in the child -- but the bookkeeping that says where it ends was
             // starting from zero, and `sys_brk` answers every call with the

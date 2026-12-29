@@ -368,7 +368,16 @@ impl Syscall<'_> {
         }
         missing_in_proc(&new_dir_inode)?;
         proc.check_access(&new_dir_metadata, 0o3, true)?;
-        proc.check_link(&inode.metadata()?)?;
+        let metadata = inode.metadata()?;
+        proc.check_link(&metadata)?;
+        // `vfs_link`: a file with no name left stays without one, unless it
+        // is an `O_TMPFILE` that may still be named (`I_LINKABLE`).
+        if metadata.type_ != FileType::Dir
+            && metadata.nlinks == 0
+            && !super::tmpfile::take_linkable(&inode)
+        {
+            return Err(LxError::ENOENT);
+        }
         new_dir_inode
             .link(new_file_name, &inode)
             .map_err(no_such_dir_op)?;

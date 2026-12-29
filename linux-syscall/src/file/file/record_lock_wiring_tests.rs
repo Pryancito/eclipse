@@ -636,18 +636,21 @@ fn a_lock_needs_the_mode_it_names_and_an_ofd_lock_belongs_to_its_description() {
             assert_eq!(probe.l_type, F_WRLCK);
             assert_eq!(probe.l_pid, -1, "an OFD lock has no pid");
             // `fcntl_getlk` takes an `F_UNLCK` probe from `F_OFD_GETLK`
-            // (os-test `io/ofd-getlk-un`): it finds a write lock as a read
-            // probe would, and with none says `F_UNLCK`. `F_GETLK` still
-            // refuses it.
+            // (os-test `io/ofd-getlk-un`): it asks what the description
+            // itself holds there (`posix_test_locks_conflict`, kselftest
+            // `ofdlocks`), so `a` finds its write lock and `b`, which holds
+            // none, hears `F_UNLCK`. `F_GETLK` still refuses it.
+            let mut own = a_lock(F_UNLCK, SEEK_SET, 5, 1);
+            assert_eq!(sys.sys_fcntl(a, F_OFD_GETLK, at(&own)).await, Ok(0));
+            own = as_written(&own);
+            assert_eq!(own.l_type, F_WRLCK, "a's own write lock");
+            assert_eq!((own.l_start, own.l_len), (0, 10), "the whole of it");
             let mut un = a_lock(F_UNLCK, SEEK_SET, 0, 10);
             assert_eq!(sys.sys_fcntl(b, F_OFD_GETLK, at(&un)).await, Ok(0));
             un = as_written(&un);
-            assert_eq!(
-                un.l_type, F_WRLCK,
-                "a's write lock conflicts with an unlock probe"
-            );
+            assert_eq!(un.l_type, F_UNLCK, "b holds nothing; a's lock is not b's");
             let mut free = a_lock(F_UNLCK, SEEK_SET, 20, 10);
-            assert_eq!(sys.sys_fcntl(b, F_OFD_GETLK, at(&free)).await, Ok(0));
+            assert_eq!(sys.sys_fcntl(a, F_OFD_GETLK, at(&free)).await, Ok(0));
             free = as_written(&free);
             assert_eq!(free.l_type, F_UNLCK, "nothing held past the lock");
             assert_eq!(

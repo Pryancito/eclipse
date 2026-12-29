@@ -2738,9 +2738,8 @@ impl Syscall<'_> {
         match fl.l_type {
             F_RDLCK | F_WRLCK => {}
             // `fcntl_getlk` refuses a probe for `F_UNLCK` except with
-            // `F_OFD_GETLK`, which asks whether anyone else holds a WRITE
-            // lock there (`locks_conflict` of an unlock is a conflict with a
-            // write lock only, the same as a read lock's).
+            // `F_OFD_GETLK`, which asks what the description itself holds
+            // there (`posix_test_locks_conflict`).
             F_UNLCK if !get || ofd => {}
             _ => return Err(LxError::EINVAL),
         }
@@ -2788,7 +2787,12 @@ impl Syscall<'_> {
                     ofd,
                 };
                 if get {
-                    match record_lock::getlk(key, &req) {
+                    let found = if fl.l_type == F_UNLCK {
+                        record_lock::getlk_own(key, &req)
+                    } else {
+                        record_lock::getlk(key, &req)
+                    };
+                    match found {
                         None => fl.l_type = F_UNLCK,
                         Some(c) => {
                             fl.l_type = c.type_;

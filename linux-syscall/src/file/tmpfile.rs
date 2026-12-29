@@ -1,0 +1,93 @@
+//! `open(dir, O_TMPFILE)`: a file with no name, in the filesystem of `dir`,
+//! that `linkat(fd, "", ..., AT_EMPTY_PATH)` can name later unless it was
+//! opened `O_EXCL` (`vfs_tmpfile`, `I_LINKABLE`). Only a tmpfs makes one
+//! here; anywhere else the open is `EOPNOTSUPP`, which glibc and systemd
+//! read as "use a named temporary file". Everything answered that before,
+//! so xfstests and kselftests that need one did not run (generic/389,
+//! mincore's tmpfs and file cases).
+
+use super::*;
+use alloc::collections::BTreeMap;
+use alloc::sync::Weak;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use linux_object::fs::OpenFlags;
+use lock::Mutex;
+use rcore_fs::vfs::{FileType, INode};
+
+/// `__O_TMPFILE`, the bit `O_TMPFILE` adds to `O_DIRECTORY`.
+pub(super) const O_TMPFILE_BIT: usize = 0o20000000;
+
+/// The unnamed files that may still be given a name, by `(dev, inode)`.
+static LINKABLE: Mutex<BTreeMap<(usize, usize), Weak<dyn INode>>> = Mutex::new(BTreeMap::new());
+
+/// A different name each time, for the moment the file has one.
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether an open asks for an unnamed file: `EINVAL` when it asks
+/// wrongly, as `build_open_flags` refuses `__O_TMPFILE` without
+/// `O_DIRECTORY`, with `O_CREAT`, or with no way to write.
+pub(super) fn wants_tmpfile(flags: usize) -> LxResult<bool> {
+    if flags & O_TMPFILE_BIT == 0 {
+        return Ok(false);
+    }
+    let tmpfile = O_TMPFILE_BIT | OpenFlags::DIRECTORY.bits();
+    if flags & (tmpfile | OpenFlags::CREATE.bits()) != tmpfile || flags & 0b11 == 0 {
+        return Err(LxError::EINVAL);
+    }
+    Ok(true)
+}
+
+/// May a file with no links be linked: only an `O_TMPFILE` one opened
+/// without `O_EXCL`, and only once (`I_LINKABLE` goes with the first link).
+pub(super) fn take_linkable(inode: &Arc<dyn INode>) -> bool {
+    let Ok(m) = inode.metadata() else {
+        return false;
+    };
+    LINKABLE.lock().remove(&(m.dev, m.inode)).is_some()
+}
+
+impl Syscall<'_> {
+    /// [`Syscall::sys_openat`] with `O_TMPFILE`: `path` names the directory.
+    pub(super) fn open_tmpfile(
+        &self,
+        dir_fd: FileDesc,
+        path: &str,
+        flags: usize,
+        mode: usize,
+    ) -> SysResult {
+        let proc = self.linux_process();
+        let (dir, walked) = proc.lookup_inode_walked(dir_fd, path, true)?;
+        let dir_metadata = dir.metadata()?;
+        if dir_metadata.type_ != FileType::Dir {
+            return Err(LxError::ENOTDIR);
+        }
+        // `may_open` of the directory for writing, then `vfs_tmpfile`.
+        proc.check_access(&dir_metadata, 0o3, true)?;
+        let at = walked.path();
+        if linux_object::fs::path_is_read_only(&at) {
+            return Err(LxError::EROFS);
+        }
+        if dir.fs().info().ftype != rcore_fs::vfs::TMPFS_MAGIC {
+            return Err(LxError::EOPNOTSUPP);
+        }
+        let name = alloc::format!(".#tmpfile.{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let create_mode = proc.apply_umask(super::dir::create_perm(mode));
+        let inode = dir.create(&name, FileType::File, create_mode as u32)?;
+        proc.initialize_created_metadata(&inode, Some(&dir_metadata), create_mode, false)?;
+        dir.unlink(&name)?;
+        linux_object::fs::dcache_invalidate_name(&dir, &name);
+        let metadata = inode.metadata()?;
+        let open = OpenFlags::from_bits_truncate(
+            flags & !(O_TMPFILE_BIT | OpenFlags::DIRECTORY.bits()),
+        );
+        if !open.contains(OpenFlags::EXCLUSIVE) {
+            let mut linkable = LINKABLE.lock();
+            linkable.retain(|_, w| w.strong_count() > 0);
+            linkable.insert((metadata.dev, metadata.inode), Arc::downgrade(&inode));
+        }
+        // `d_tmpfile` names it `#<ino>`, which `/proc/self/fd` shows.
+        let shown = alloc::format!("{}/#{}", at.trim_end_matches('/'), metadata.inode);
+        let fd = proc.add_file(File::new(inode, open, shown))?;
+        Ok(fd.into())
+    }
+}

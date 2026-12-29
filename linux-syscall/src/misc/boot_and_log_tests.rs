@@ -595,10 +595,18 @@ fn membarrier_answers_every_command_it_advertises_and_no_others() {
             // every command that works must be a bit the query set. The
             // two halves are written in different places and nothing made
             // them agree.
+            // A private barrier needs its registration, so they come first,
+            // and then `GET_REGISTRATIONS` answers the three of them.
+            let registrations = (1 << 2 | 1 << 4 | 1 << 6) as usize;
+            for reg in [1 << 2, 1 << 4, 1 << 6] {
+                assert_eq!(sys.sys_membarrier(reg, 0, 0), Ok(0));
+            }
             for bit in 0..31 {
                 let cmd = 1i32 << bit;
                 let answer = sys.sys_membarrier(cmd, 0, 0);
-                if advertised & cmd != 0 {
+                if cmd == 1 << 9 {
+                    assert_eq!(answer, Ok(registrations), "GET_REGISTRATIONS");
+                } else if advertised & cmd != 0 {
                     assert_eq!(answer, Ok(0), "an advertised command {:#x} failed", cmd);
                 } else {
                     assert_eq!(

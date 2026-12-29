@@ -653,6 +653,9 @@ impl Syscall<'_> {
         mut waits: Option<&mut Option<(Arc<File>, FifoPartner)>>,
     ) -> SysResult {
         let proc = self.linux_process();
+        if super::tmpfile::wants_tmpfile(flags & (OpenFlags::all().bits() | O_TMPFILE_BIT))? {
+            return self.open_tmpfile(dir_fd, path, flags, mode);
+        }
         let flags = openat_flags(flags)?;
         info!(
             "openat: dir_fd={:?}, path={:?}, flags={:?}, mode={:#o}",

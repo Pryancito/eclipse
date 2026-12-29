@@ -461,7 +461,12 @@ impl Syscall<'_> {
 
         info!("membarrier: cmd={:#x}, flags={:#x}", cmd, flags);
 
-        let (answer, barrier) = membarrier_verdict(cmd, flags)?;
+        let proc = self.linux_process();
+        let registered = proc.membarrier_register(0);
+        let (answer, barrier, register) = membarrier_verdict(cmd, flags, registered)?;
+        if register != 0 {
+            proc.membarrier_register(register);
+        }
         if barrier {
             fence(Ordering::SeqCst);
         }
@@ -1680,6 +1685,8 @@ const MEMBARRIER_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
 const MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
 /// See [`MEMBARRIER_QUERY`].
 const MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
+/// The `REGISTER_*` commands this process has made (Linux 6.3).
+const MEMBARRIER_GET_REGISTRATIONS: i32 = 1 << 9;
 
 /// The commands [`Syscall::sys_membarrier`] answers, which is what it reports
 /// for `MEMBARRIER_CMD_QUERY`.
@@ -1689,7 +1696,8 @@ const MEMBARRIER_SUPPORTED: i32 = MEMBARRIER_GLOBAL
     | MEMBARRIER_PRIVATE_EXPEDITED
     | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED
     | MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE
-    | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE;
+    | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE
+    | MEMBARRIER_GET_REGISTRATIONS;
 
 /// What `membarrier(2)` answers, and whether a fence has to be issued before
 /// it does. Pure, so the numbers and the three kinds of command are testable
@@ -1699,23 +1707,36 @@ const MEMBARRIER_SUPPORTED: i32 = MEMBARRIER_GLOBAL
 /// so an advertised command that then says `EINVAL` -- or one that works but
 /// is missing from the answer -- is a contradiction userspace cannot work
 /// around.
-fn membarrier_verdict(cmd: i32, flags: u32) -> LxResult<(usize, bool)> {
+///
+/// `registered` is what the process has registered so far; the third value
+/// is what this call registers. A private expedited barrier the process did
+/// not register for is `EPERM` (`membarrier_private_expedited`), which is
+/// how a library learns it has to register first; a global one is not.
+fn membarrier_verdict(cmd: i32, flags: u32, registered: u32) -> LxResult<(usize, bool, u32)> {
+    let needs = |reg: i32| {
+        if registered & reg as u32 == 0 {
+            Err(LxError::EPERM)
+        } else {
+            Ok((0, true, 0))
+        }
+    };
     // The only defined flag (MEMBARRIER_CMD_FLAG_CPU) applies to the RSEQ
     // command, which we don't advertise; reject any flag.
     if flags != 0 {
         return Err(LxError::EINVAL);
     }
     match cmd {
-        MEMBARRIER_QUERY => Ok((MEMBARRIER_SUPPORTED as usize, false)),
-        MEMBARRIER_GLOBAL
-        | MEMBARRIER_GLOBAL_EXPEDITED
-        | MEMBARRIER_PRIVATE_EXPEDITED
-        | MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE => Ok((0, true)),
-        // Registration is a no-op here: expedited membarrier is always
-        // permitted, so there is nothing to register and nothing to order.
+        MEMBARRIER_QUERY => Ok((MEMBARRIER_SUPPORTED as usize, false, 0)),
+        MEMBARRIER_GLOBAL | MEMBARRIER_GLOBAL_EXPEDITED => Ok((0, true, 0)),
+        MEMBARRIER_PRIVATE_EXPEDITED => needs(MEMBARRIER_REGISTER_PRIVATE_EXPEDITED),
+        MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE => {
+            needs(MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE)
+        }
+        // A registration orders nothing; it is remembered.
         MEMBARRIER_REGISTER_GLOBAL_EXPEDITED
         | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED
-        | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => Ok((0, false)),
+        | MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => Ok((0, false, cmd as u32)),
+        MEMBARRIER_GET_REGISTRATIONS => Ok((registered as usize, false, 0)),
         _ => Err(LxError::EINVAL),
     }
 }
@@ -2144,8 +2165,9 @@ mod abi_numbers_tests {
             MEMBARRIER_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE, 0x40,
             "REGISTER_PRIVATE_EXPEDITED_SYNC_CORE"
         );
-        // The query answers with the OR of exactly those seven.
-        assert_eq!(membarrier_verdict(0, 0), Ok((0x7f, false)));
+        assert_eq!(MEMBARRIER_GET_REGISTRATIONS, 0x200, "GET_REGISTRATIONS");
+        // The query answers with the OR of exactly those eight.
+        assert_eq!(membarrier_verdict(0, 0, 0), Ok((0x27f, false, 0)));
     }
 
     /// And every command the query advertises is one the call then accepts.
@@ -2154,12 +2176,13 @@ mod abi_numbers_tests {
     /// may be called afterwards.
     #[test]
     fn every_command_the_query_advertises_is_one_the_call_accepts() {
-        let (answer, barrier) = membarrier_verdict(MEMBARRIER_QUERY, 0).unwrap();
+        let (answer, barrier, _) = membarrier_verdict(MEMBARRIER_QUERY, 0, 0).unwrap();
         assert!(!barrier, "the query is not a barrier");
         for bit in 0..31 {
             let cmd = 1i32 << bit;
             let advertised = answer as i32 & cmd != 0;
-            let accepted = membarrier_verdict(cmd, 0).is_ok();
+            // Registered for everything, so a private barrier is not EPERM.
+            let accepted = membarrier_verdict(cmd, 0, u32::MAX).is_ok();
             assert_eq!(
                 advertised, accepted,
                 "command {:#x}: advertised {}, accepted {}",
@@ -2167,24 +2190,51 @@ mod abi_numbers_tests {
             );
         }
         // The barrier commands fence; registering one does not.
-        assert_eq!(membarrier_verdict(MEMBARRIER_GLOBAL, 0), Ok((0, true)));
+        assert_eq!(membarrier_verdict(MEMBARRIER_GLOBAL, 0, 0), Ok((0, true, 0)));
         assert_eq!(
-            membarrier_verdict(MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE, 0),
-            Ok((0, true))
+            membarrier_verdict(MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE, 0, u32::MAX),
+            Ok((0, true, 0))
         );
         assert_eq!(
-            membarrier_verdict(MEMBARRIER_REGISTER_GLOBAL_EXPEDITED, 0),
-            Ok((0, false))
+            membarrier_verdict(MEMBARRIER_REGISTER_GLOBAL_EXPEDITED, 0, 0),
+            Ok((0, false, MEMBARRIER_REGISTER_GLOBAL_EXPEDITED as u32))
         );
         // The one flag the uapi defines belongs to a command this kernel does
         // not advertise, so no command here takes a flag.
         assert_eq!(
-            membarrier_verdict(MEMBARRIER_GLOBAL, 1),
+            membarrier_verdict(MEMBARRIER_GLOBAL, 1, 0),
             Err(LxError::EINVAL)
         );
         assert_eq!(
-            membarrier_verdict(MEMBARRIER_QUERY, 1),
+            membarrier_verdict(MEMBARRIER_QUERY, 1, 0),
             Err(LxError::EINVAL)
+        );
+    }
+}
+
+#[cfg(test)]
+mod membarrier_registration_tests {
+    use super::*;
+
+    /// A private expedited barrier needs its registration first, a global
+    /// one does not, and `GET_REGISTRATIONS` answers what was registered
+    /// (kselftest membarrier_test_single_thread). Every command was
+    /// answered 0 before, so a library never learned to register.
+    #[test]
+    fn a_private_barrier_needs_its_registration_and_the_registrations_read_back() {
+        let pe = MEMBARRIER_PRIVATE_EXPEDITED;
+        let reg_pe = MEMBARRIER_REGISTER_PRIVATE_EXPEDITED as u32;
+        assert_eq!(membarrier_verdict(pe, 0, 0), Err(LxError::EPERM));
+        assert_eq!(
+            membarrier_verdict(MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE, 0, reg_pe),
+            Err(LxError::EPERM),
+            "each kind is registered on its own"
+        );
+        assert_eq!(membarrier_verdict(MEMBARRIER_GLOBAL_EXPEDITED, 0, 0), Ok((0, true, 0)));
+        assert_eq!(membarrier_verdict(pe, 0, reg_pe), Ok((0, true, 0)));
+        assert_eq!(
+            membarrier_verdict(MEMBARRIER_GET_REGISTRATIONS, 0, reg_pe),
+            Ok((reg_pe as usize, false, 0))
         );
     }
 }
