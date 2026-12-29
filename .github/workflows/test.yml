@@ -500,6 +500,14 @@ jobs:
           # `WAYLAND_DISPLAY` en el entorno del proceso.
           sudo apt-get install -y sway fonts-dejavu-core \
             || (sudo apt-get update && sudo apt-get install -y sway fonts-dejavu-core)
+          # lunacolor, los colores de los temas: la crate SIN DEPENDENCIAS de
+          # la que salen las dos paletas (tecno y Corona) y la escala de color
+          # de la carga. Vive aparte porque la leen a la vez `lunui`, que
+          # arrastra 119 crates de FerroUI, y `lunarbg`, un binario estatico de
+          # 1 MiB que no puede enlazar nada de eso: si cada uno se copiara la
+          # tabla, Corona pintaria dos cianes distintos en la misma pantalla.
+          # Sus tests son de las propiedades de la escala, no de los colores.
+          cargo test --manifest-path tools/lunacolor/Cargo.toml
           LUNUI_EXIGE_COMPOSITOR=1 \
             cargo test --manifest-path tools/lunui/Cargo.toml -- --test-threads=1
           rustup target add x86_64-unknown-linux-musl

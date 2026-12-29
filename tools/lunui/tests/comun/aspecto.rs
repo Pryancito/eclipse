@@ -109,6 +109,20 @@ impl Fotograma {
     }
 }
 
+impl Fotograma {
+    /// Guarda los pixeles crudos (RGBA, `ancho` x `alto`) en un fichero.
+    ///
+    /// Para mirar con los ojos lo que estos tests miran por pixeles: un test
+    /// dice que el relleno es `#08121c`, y eso no contesta a «¿se ve bien?».
+    /// Crudo y no PNG porque aqui no hay con que comprimir sin meter una
+    /// dependencia nueva en la libreria, y lo que mira la imagen es una
+    /// persona con una herramienta, no la suite.
+    pub fn volcar(&self, ruta: &str) {
+        std::fs::write(ruta, &self.pixeles).expect("se pudo escribir el volcado");
+        eprintln!("fotograma {}x{} -> {ruta}", self.ancho, self.alto);
+    }
+}
+
 /// Abre una ventana con `contenido` dentro, la pinta y devuelve el fotograma.
 pub fn pintar(contenido: fn() -> Ref<Control>) -> Fotograma {
     let session = HeadlessUnitTestSession::start_new(constructor);

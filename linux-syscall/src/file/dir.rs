@@ -49,6 +49,18 @@ mod cwd;
 /// that a second name is the same inode, the order each one judges its
 /// arguments in, and that the directory-into-itself trap closes before the
 /// filesystem is asked.
+/// A name `/proc` does not have cannot be made there: `ENOENT`, before any
+/// permission or read-only mount. Proc's lookups (`proc_root_lookup`,
+/// `proc_pid_lookup`, `proc_lookup_de`) answer a miss with `-ENOENT` rather
+/// than a negative dentry, so `filename_create` and `lookup_open` stop at
+/// the lookup and never reach `may_create` or `mnt_want_write`.
+pub(crate) fn missing_in_proc(dir: &Arc<dyn INode>) -> LxResult<()> {
+    match dir.fs().info().ftype == rcore_fs::vfs::PROC_SUPER_MAGIC {
+        true => Err(LxError::ENOENT),
+        false => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod wiring_tests;
 
@@ -157,6 +169,7 @@ impl Syscall<'_> {
         if inode.find(file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        missing_in_proc(&inode)?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         let create_mode = proc.apply_umask(mkdir_perm(mode));
         let created = inode
@@ -200,6 +213,7 @@ impl Syscall<'_> {
         if inode.find(file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        missing_in_proc(&inode)?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         // `vfs_mknod`: a character or block device node needs `CAP_MKNOD`,
         // asked after `may_create`. A character node of device 0 is a
@@ -326,6 +340,7 @@ impl Syscall<'_> {
         if new_dir_inode.find(new_file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        missing_in_proc(&new_dir_inode)?;
         proc.check_access(&new_dir_metadata, 0o3, true)?;
         proc.check_link(&inode.metadata()?)?;
         new_dir_inode
@@ -380,8 +395,12 @@ impl Syscall<'_> {
         if !remove_dir {
             self.hunter_allows_unlink(&dir_walked, file_name)?;
         }
+        let removal = super::inotify_hooks::Removal::of(&dir_inode, file_name);
         dir_inode.unlink(file_name).map_err(no_such_dir_op)?;
         linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
+        if let Some(removal) = removal {
+            removal.done(file_name);
+        }
         Ok(0)
     }
 
@@ -439,24 +458,40 @@ impl Syscall<'_> {
         // `may_delete`/`may_create` look at either parent, so a source that is
         // not there is `ENOENT` and not `EACCES`.
         let old_inode = old_dir_inode.find(old_file_name)?;
-        proc.check_access(&old_dir_metadata, 0o3, true)?;
-        proc.check_access(&new_dir_metadata, 0o3, true)?;
+        // Then the target's: in `/proc` a name that is not there is
+        // `ENOENT` from that lookup, and RENAME_NOREPLACE's `EEXIST`, the
+        // slash rules and the ancestor trap all come before `vfs_rename`
+        // asks about either parent's mode (`may_delete`, `may_create`).
+        let new_inode = new_dir_inode.find(new_file_name).ok();
+        if new_inode.is_none() {
+            missing_in_proc(&new_dir_inode)?;
+        }
+        if flags & RENAME_NOREPLACE != 0 && new_inode.is_some() {
+            return Err(LxError::EEXIST);
+        }
         let old_metadata = old_inode.metadata()?;
         rename_slash_check(
             old_metadata.type_ == FileType::Dir,
             has_trailing_slash(oldpath),
             has_trailing_slash(newpath),
         )?;
-        let new_inode = new_dir_inode.find(new_file_name).ok();
-        if flags & RENAME_NOREPLACE != 0 && new_inode.is_some() {
-            return Err(LxError::EEXIST);
-        }
         // `do_renameat2`: "source should not be an ancestor of target" is
         // EINVAL before any permission is asked (`lock_rename`'s trap).
         if old_metadata.type_ == FileType::Dir && is_same_or_below(&new_dir_inode, &old_metadata)? {
             return Err(LxError::EINVAL);
         }
         let new_metadata = new_inode.map(|i| i.metadata()).transpose()?;
+        // `vfs_rename`: "if (source == target) return 0;" -- a rename onto
+        // the name's own inode (itself, or another link to it) does nothing
+        // and asks no permission (gVisor `LinkAndRenameMissing`).
+        if new_metadata
+            .as_ref()
+            .is_some_and(|m| (m.dev, m.inode) == (old_metadata.dev, old_metadata.inode))
+        {
+            return Ok(0);
+        }
+        proc.check_access(&old_dir_metadata, 0o3, true)?;
+        proc.check_access(&new_dir_metadata, 0o3, true)?;
         proc.check_rename(
             &old_dir_metadata,
             &old_metadata,
@@ -469,11 +504,13 @@ impl Syscall<'_> {
             &new_dir_walked,
             new_file_name,
         )?;
+        let replaced = super::inotify_hooks::Removal::of(&new_dir_inode, new_file_name);
         old_dir_inode
             .move_(old_file_name, &new_dir_inode, new_file_name)
             .map_err(no_such_dir_op)?;
         linux_object::fs::dcache_invalidate_name(&old_dir_inode, old_file_name);
         linux_object::fs::dcache_invalidate_name(&new_dir_inode, new_file_name);
+        super::inotify_hooks::moved(&old_dir_inode, old_file_name, &new_dir_inode, new_file_name, replaced);
         Ok(0)
     }
 
@@ -595,6 +632,7 @@ impl Syscall<'_> {
         if inode.find(file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        missing_in_proc(&inode)?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         let mode = proc.apply_umask(0o777);
         let symlink_inode = inode
@@ -2819,3 +2857,5 @@ mod mknod_file_type_tests {
 }
 #[cfg(test)]
 mod no_such_op_tests;
+#[cfg(test)]
+mod proc_create_tests;

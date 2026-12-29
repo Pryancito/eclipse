@@ -827,17 +827,17 @@ mod queues {
 
     #[test]
     fn inotify_watches_are_charged_and_counted() {
-        use crate::fs::{inotify::watch_cost, Inotify, OpenFlags};
+        use crate::fs::{inotify::WATCH_COST, Inotify, OpenFlags};
         as_a_process_limited_to(45_206, 0, |acct| {
             let ino = Inotify::new(OpenFlags::empty());
-            let a = ino.add_watch("/tmp", 2).unwrap();
+            let a = ino.add_watch((7, 1), 2).unwrap();
             assert_eq!(
-                ino.add_watch("/tmp", 2),
+                ino.add_watch((7, 1), 2),
                 Ok(a),
-                "the same path, the same watch"
+                "the same inode, the same watch"
             );
-            ino.add_watch("/etc", 2).unwrap();
-            assert_eq!(charged(acct), watch_cost("/tmp") + watch_cost("/etc"));
+            ino.add_watch((7, 2), 2).unwrap();
+            assert_eq!(charged(acct), 2 * WATCH_COST);
             assert_eq!(acct.inotify_watches(), 2);
             ino.rm_watch(a as i32).unwrap();
             assert_eq!(acct.inotify_watches(), 1);

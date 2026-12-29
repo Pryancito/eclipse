@@ -1,0 +1,21 @@
+[package]
+name = "lunacolor"
+version = "0.1.0"
+edition = "2021"
+description = "Eclipse OS: los colores de los temas (tecno y Corona), en un solo sitio y sin dependencias"
+
+# Standalone tool, like `lunui`, `lunarbg` and `lunarbar`: NOT a workspace
+# member. It is `no_std`-friendly userspace code with ZERO dependencies, so it
+# builds anywhere any of them builds.
+[workspace]
+
+[lib]
+name = "lunacolor"
+path = "src/lib.rs"
+
+# Sin dependencias, a proposito: lo que hay aqui lo tienen que poder leer el
+# fondo (`lunarbg`, un binario estatico de 1 MiB) y la libreria de interfaz
+# (`lunui`, que arrastra 119 crates de FerroUI). Una sola de esas dos no puede
+# depender de la otra, y por eso los colores viven en un tercer sitio que no
+# depende de nadie.
+[dependencies]

@@ -342,3 +342,19 @@ fn dotdot_climbs_out_of_proc_sys_dev_and_dev_shm() {
         ]
     );
 }
+
+/// gVisor `ProcSelfFd.NoncanonicalNames`: `/proc/self/fd/05` and `+5` are
+/// no entries, though descriptor 5 is open (`name_to_int` in `fs/proc`).
+#[test]
+fn a_descriptor_has_one_name_under_proc_self_fd() {
+    let proc = a_process(45_871, "pm_canon");
+    let (fd, answers) = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let fd = i32::from(open_at(sys, FileDesc::CWD, "/pm_canon/real/f", 0));
+            let names = [format!("{}", fd), format!("0{}", fd), format!("+{}", fd)];
+            (fd, names.map(|n| readlink(sys, &format!("/proc/self/fd/{}", n)).map(|_| ())))
+        })
+    });
+    assert!(fd > 0);
+    assert_eq!(answers, [Ok(()), Err(LxError::ENOENT), Err(LxError::ENOENT)]);
+}

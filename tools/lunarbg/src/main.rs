@@ -8,6 +8,12 @@
 //! procedurally at each output's native resolution, over wlr-layer-shell +
 //! wl_shm.
 //!
+//! **Corona** (`origen=corona` en `/etc/eclipse/wallpaper`): el mismo eclipse
+//! con una corona que crece, tiembla y cambia de color con la carga de verdad
+//! de la maquina (ver `scene::corona`). Es el unico fondo que lee el sistema,
+//! y por eso es el unico con un techo de ritmo propio: 12 cuadros por segundo,
+//! que no se levanta ni con `--fps`.
+//!
 //! Animation model: the cosmic base (gradient, stars, grid) is rendered once
 //! per size; every animation tick re-renders only the logo region (crescent,
 //! orbiting text, arcs, rings, ticks) into one of two persistent shm buffers
@@ -70,6 +76,12 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 fn look_style() -> scene::Style {
     static STYLE: std::sync::OnceLock<scene::Style> = std::sync::OnceLock::new();
     *STYLE.get_or_init(|| {
+        // Corona no es un aspecto de `eclipse-look`, es un valor de la clave
+        // del fondo, y gana: lo que elige es QUE FONDO se pinta, y el aspecto
+        // de los controles lo sigue poniendo el look por su lado.
+        if fondo::actual() == fondo::Fondo::Corona {
+            return scene::Style::Corona;
+        }
         let file = std::fs::read_to_string("/etc/eclipse/look").ok();
         scene::style_from(
             std::env::var("ECLIPSE_LOOK").ok().as_deref(),
@@ -1509,6 +1521,19 @@ fn run_dump(spec: &str, t_ms: u64, aspect: Option<f32>) {
         std::process::exit(1);
     };
     let mut frame = base.clone();
+    // Con **Corona** se pinta DOS veces, con un segundo de por medio, y se
+    // guarda la segunda.
+    //
+    // El motivo es la lectura de CPU: la primera de un proceso no tiene con
+    // qué compararse, así que es la media desde el arranque de la máquina --
+    // un número verdadero que no es el de ahora. El fondo de verdad no tiene
+    // este problema porque lleva horas midiendo una vez por segundo; un volcado
+    // es un proceso que acaba de nacer, y guardar su primera lectura sería
+    // enseñar en una imagen una carga que no es la del momento.
+    if lay.style == scene::Style::Corona {
+        scene::render_frame(&mut frame, w, &base, &lay, t_ms.saturating_sub(1100));
+        std::thread::sleep(Duration::from_millis(1100));
+    }
     scene::render_frame(&mut frame, w, &base, &lay, t_ms);
     if let Err(e) = std::fs::write(&path, frame) {
         eprintln!("lunarbg: write dump failed: {e}");
@@ -1613,10 +1638,21 @@ fn animate_from(static_flag: bool, env: Option<&str>) -> bool {
 /// through no argument parser: the loop interval is `1_000_000 / fps` micros,
 /// so a 0 from the environment would divide by zero and an absurd value would
 /// spin this software renderer at a rate the compositor cannot composite.
-fn fps_from(cli: Option<u32>, env: Option<&str>) -> u32 {
+/// Con el fondo **Corona** hay además un TECHO, no sólo otro valor por
+/// defecto: `--fps 60` tampoco lo levanta. Es la segunda de las tres
+/// condiciones que Moebius puso para el fondo vivo -- un tope de gasto -- y un
+/// techo que cualquiera pueda subir no es un tope. La corona se mueve con una
+/// carga que se mide una vez por segundo, así que pintarla a 24 cuadros no
+/// enseña nada que no se vea a 12.
+fn fps_from(cli: Option<u32>, env: Option<&str>, style: scene::Style) -> u32 {
+    let (defecto, techo) = match style {
+        scene::Style::Corona => (scene::CORONA_FPS, scene::CORONA_FPS),
+        _ => (DEFAULT_FPS, 60),
+    };
     cli.or_else(|| env.and_then(|v| v.trim().parse().ok()))
         .filter(|f| (1..=60).contains(f))
-        .unwrap_or(DEFAULT_FPS)
+        .unwrap_or(defecto)
+        .min(techo)
 }
 
 fn main() {
@@ -1707,7 +1743,11 @@ fn main() {
 
     // Timer-paced animation loop; see `tick` for how frame callbacks keep the
     // real rate at or below what the compositor can composite.
-    let fps = fps_from(cli.fps, lunartext::entorno::var("LUNARBG_FPS").as_deref());
+    let fps = fps_from(
+        cli.fps,
+        lunartext::entorno::var("LUNARBG_FPS").as_deref(),
+        look_style(),
+    );
     let interval = Duration::from_micros(1_000_000 / fps as u64);
     let mut next_tick = Instant::now() + interval;
 
@@ -2013,30 +2053,59 @@ mod tests {
 
     #[test]
     fn the_frame_rate_stays_in_a_range_the_loop_can_divide_by() {
-        assert_eq!(fps_from(None, None), DEFAULT_FPS);
-        assert_eq!(fps_from(Some(30), None), 30);
-        assert_eq!(fps_from(None, Some("30")), 30);
-        assert_eq!(fps_from(None, Some(" 45 ")), 45);
-        assert_eq!(fps_from(Some(30), Some("60")), 30, "the flag wins");
+        let normal = scene::Style::Tecno;
+        assert_eq!(fps_from(None, None, normal), DEFAULT_FPS);
+        assert_eq!(fps_from(Some(30), None, normal), 30);
+        assert_eq!(fps_from(None, Some("30"), normal), 30);
+        assert_eq!(fps_from(None, Some(" 45 "), normal), 45);
+        assert_eq!(fps_from(Some(30), Some("60"), normal), 30, "the flag wins");
         // The env var goes through no argument parser: a 0 would divide by
         // zero in `1_000_000 / fps`, and an absurd value would spin this
         // software renderer faster than the compositor can composite.
         for bad in ["0", "61", "1000", "-5", "abc", "", "1.5"] {
             assert_eq!(
-                fps_from(None, Some(bad)),
+                fps_from(None, Some(bad), normal),
                 DEFAULT_FPS,
                 "LUNARBG_FPS={bad:?} should have fallen back"
             );
         }
         // The edges of the accepted range are accepted.
-        assert_eq!(fps_from(None, Some("1")), 1);
-        assert_eq!(fps_from(None, Some("60")), 60);
+        assert_eq!(fps_from(None, Some("1"), normal), 1);
+        assert_eq!(fps_from(None, Some("60"), normal), 60);
         // And whatever comes out can be divided into an interval.
         for env in ["0", "1", "24", "60", "9999"] {
-            let fps = fps_from(None, Some(env));
-            assert!((1..=60).contains(&fps));
-            assert!(1_000_000u64 / fps as u64 > 0);
+            for style in [
+                scene::Style::Cosmic,
+                scene::Style::Tecno,
+                scene::Style::Corona,
+            ] {
+                let fps = fps_from(None, Some(env), style);
+                assert!((1..=60).contains(&fps));
+                assert!(1_000_000u64 / fps as u64 > 0);
+            }
         }
+    }
+
+    /// Con **Corona** el ritmo esta CAPADO, no sólo rebajado: es la segunda de
+    /// las tres condiciones que puso Moebius para el fondo vivo -- un tope de
+    /// gasto -- y un tope que `--fps 60` levanta no es un tope.
+    #[test]
+    fn el_ritmo_de_corona_tiene_un_techo_que_nadie_levanta() {
+        let c = scene::Style::Corona;
+        assert_eq!(fps_from(None, None, c), scene::CORONA_FPS);
+        assert_eq!(
+            fps_from(Some(60), None, c),
+            scene::CORONA_FPS,
+            "ni la bandera"
+        );
+        assert_eq!(
+            fps_from(None, Some("60"), c),
+            scene::CORONA_FPS,
+            "ni la clave"
+        );
+        // Por debajo sí se puede bajar: gastar menos nunca es el problema.
+        assert_eq!(fps_from(Some(5), None, c), 5);
+        assert!(scene::CORONA_FPS < DEFAULT_FPS);
     }
 
     /// The offline modes must not kill the running wallpaper.

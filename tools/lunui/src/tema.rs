@@ -52,6 +52,17 @@ pub struct Paleta {
     pub radio: f64,
 }
 
+/// Un color de `lunacolor` como `Color` de FerroUI.
+///
+/// Los numeros de los temas viven en `lunacolor`, una crate sin dependencias,
+/// porque los leen a la vez esta libreria y gente que no puede enlazarla: el
+/// fondo (`lunarbg`) se pinta a mano y no puede pagar las 119 crates de
+/// FerroUI. Aqui solo se cambian de tipo, y por eso es `const`: una tabla de
+/// colores no se construye en tiempo de ejecucion.
+pub const fn de(c: lunacolor::Rgb) -> Color {
+    Color::from_rgb(c.r, c.g, c.b)
+}
+
 /// Negro y blanco, los dos extremos hacia los que se mezcla el acento.
 const NEGRO: Color = Color::from_rgb(0x00, 0x00, 0x00);
 const BLANCO: Color = Color::from_rgb(0xff, 0xff, 0xff);

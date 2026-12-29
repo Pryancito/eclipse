@@ -13,8 +13,11 @@
 mod comun;
 
 use comun::aspecto::{etiqueta, pintar, vestir_con};
+use ferroui_base::layout::{HorizontalAlignment, Orientation};
 use ferroui_base::Thickness;
-use ferroui_controls::{Button, Control};
+use ferroui_controls::{
+    Button, CheckBox, Control, ProgressBar, Slider, StackPanel, TextBlock, TextBox, ToggleSwitch,
+};
 
 fn corona() {
     vestir_con(lunui::corona::PALETA);
@@ -82,4 +85,73 @@ fn el_fondo_de_corona_es_su_cielo() {
         esquina.g,
         esquina.b
     );
+}
+
+/// Un retrato de Corona para mirarlo con los ojos: **no es un test**, es el
+/// mismo arnes usado para sacar una imagen.
+///
+/// Se salta salvo con `LUNUI_RETRATO=/ruta/al/volcado.raw`, porque lo que mide
+/// es nada: lo que hace es pintar una columna de controles con la paleta de
+/// Corona y volcar los pixeles para que alguien la mire. Un test que comprueba
+/// que un relleno es `#08121c` no contesta a «¿se ve bien?», y esa pregunta la
+/// contesta Moebius.
+#[test]
+fn retrato_de_corona() {
+    let Ok(ruta) = std::env::var("LUNUI_RETRATO") else {
+        return;
+    };
+    corona();
+    let frame = pintar(|| {
+        let col = StackPanel::new();
+        col.set_orientation(Orientation::Vertical);
+        col.set_spacing(10.0);
+        col.set_margin(Thickness::uniform(20.0));
+        col.set_width(360.0);
+
+        let titulo = TextBlock::new();
+        titulo.set_text(Some("CORONA"));
+        titulo.set_font_size(20.0);
+        col.children().add(titulo.upcast::<Control>());
+
+        let sub = TextBlock::new();
+        sub.set_text(Some("Eclipse OS - LunUI sobre FerroUI"));
+        col.children().add(sub.upcast::<Control>());
+
+        let fila = StackPanel::new();
+        fila.set_orientation(Orientation::Horizontal);
+        fila.set_spacing(8.0);
+        let acento = Button::new();
+        acento.set_content(Some(Control::boxed(etiqueta("Aceptar"))));
+        acento.classes().add("accent");
+        fila.children().add(acento.upcast::<Control>());
+        let normal = Button::new();
+        normal.set_content(Some(Control::boxed(etiqueta("Cancelar"))));
+        fila.children().add(normal.upcast::<Control>());
+        col.children().add(fila.upcast::<Control>());
+
+        let campo = TextBox::new();
+        campo.set_text(Some("Anadir una cuenta"));
+        col.children().add(campo.upcast::<Control>());
+
+        let casilla = CheckBox::new();
+        casilla.set_content(Some(Control::boxed(etiqueta("Arrancar con la sesion"))));
+        casilla.set_is_checked(Some(true));
+        col.children().add(casilla.upcast::<Control>());
+
+        let interruptor = ToggleSwitch::new();
+        interruptor.set_is_checked(Some(true));
+        col.children().add(interruptor.upcast::<Control>());
+
+        let desliza = Slider::new();
+        desliza.set_range_value(62.0);
+        col.children().add(desliza.upcast::<Control>());
+
+        let barra = ProgressBar::new();
+        barra.set_range_value(62.0);
+        col.children().add(barra.upcast::<Control>());
+
+        col.set_horizontal_alignment(HorizontalAlignment::Center);
+        col.upcast()
+    });
+    frame.volcar(&ruta);
 }

@@ -1,55 +1,120 @@
-//! Minimal `inotify(7)` implementation.
+//! `inotify(7)`: watches on inodes, and the events the filesystem calls
+//! report to them.
 //!
-//! labwc (and many GTK apps) create an inotify instance at startup to watch
-//! their config directory for live-reload. This kernel had no inotify, so the
-//! call returned `unknown syscall: INOTIFY_INIT1` (ENOSYS) — on a real-hardware
-//! bring-up that aborted labwc's config-watcher setup before the compositor
-//! ever came up.
-//!
-//! This is a *functional stub*: `inotify_init1` returns a real, pollable fd and
-//! `inotify_add_watch`/`inotify_rm_watch` hand out and track watch descriptors,
-//! but no filesystem here delivers change events, so the fd simply never
-//! becomes readable. That is exactly the "no events" state a quiescent inotify
-//! fd is already allowed to be in — the watcher exists and polls cleanly, the
-//! client runs, and config hot-reload is silently disabled rather than fatal.
+//! labwc, GTK's `GFileMonitor`, systemd path units and every editor that
+//! reloads a changed file watch through it. It used to be a stub that took
+//! watches and never had anything to say; now the calls that change or use
+//! a file report it ([`registry`]), each instance queues what its watches
+//! asked for, and a read hands out whole `struct inotify_event` records.
 
 use super::*;
 use crate::sync::{Event, EventBus};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use lock::Mutex;
 use zircon_object::object::*;
+
+pub mod registry;
+pub use registry::{WatchKey, What};
+
+/// The event bits, `<linux/inotify.h>`.
+pub const IN_ACCESS: u32 = 0x0000_0001;
+pub const IN_MODIFY: u32 = 0x0000_0002;
+pub const IN_ATTRIB: u32 = 0x0000_0004;
+pub const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+pub const IN_CLOSE_NOWRITE: u32 = 0x0000_0010;
+pub const IN_OPEN: u32 = 0x0000_0020;
+pub const IN_MOVED_FROM: u32 = 0x0000_0040;
+pub const IN_MOVED_TO: u32 = 0x0000_0080;
+pub const IN_CREATE: u32 = 0x0000_0100;
+pub const IN_DELETE: u32 = 0x0000_0200;
+pub const IN_DELETE_SELF: u32 = 0x0000_0400;
+pub const IN_MOVE_SELF: u32 = 0x0000_0800;
+pub const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+pub const IN_IGNORED: u32 = 0x0000_8000;
+
+/// `/proc/sys/fs/inotify/max_queued_events`: past it one `IN_Q_OVERFLOW`
+/// stands for everything that did not fit.
+pub const MAX_QUEUED_EVENTS: usize = 16384;
+
+/// `sizeof(struct inotify_event)`: `wd`, `mask`, `cookie`, `len`.
+const EVENT_HEADER: usize = 16;
 
 /// inotify instance backing an `inotify_init1(2)` fd.
 pub struct Inotify {
     base: KObjectBase,
+    /// Itself, for the registry's entries.
+    me: Weak<Inotify>,
     inner: Arc<Mutex<InotifyInner>>,
     eventbus: Arc<Mutex<EventBus>>,
     /// Behind a lock so `fcntl(F_SETFL)` can change it after creation.
     flags: Mutex<OpenFlags>,
 }
 
-#[derive(Default)]
+/// One watch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Watch {
+    key: WatchKey,
+    /// What it reports: events, `IN_ONESHOT` and `IN_EXCL_UNLINK`.
+    mask: u32,
+}
+
+/// One queued event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Queued {
+    wd: i32,
+    mask: u32,
+    cookie: u32,
+    name: Option<String>,
+}
+
+impl Queued {
+    /// Its `len` field: the name, NUL-padded to a whole header's size
+    /// (`round_event_name_len`), or 0.
+    fn name_len(&self) -> usize {
+        self.name
+            .as_ref()
+            .map_or(0, |n| (n.len() + 1 + EVENT_HEADER - 1) / EVENT_HEADER * EVENT_HEADER)
+    }
+
+    fn size(&self) -> usize {
+        EVENT_HEADER + self.name_len()
+    }
+
+    fn encode(&self, out: &mut [u8]) {
+        let len = self.name_len();
+        out[0..4].copy_from_slice(&self.wd.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.mask.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.cookie.to_ne_bytes());
+        out[12..16].copy_from_slice(&(len as u32).to_ne_bytes());
+        let name = &mut out[EVENT_HEADER..EVENT_HEADER + len];
+        name.fill(0);
+        if let Some(n) = &self.name {
+            name[..n.len()].copy_from_slice(n.as_bytes());
+        }
+    }
+}
+
 struct InotifyInner {
     /// Next watch descriptor to hand out. Linux watch descriptors are small
     /// positive ints, unique per inotify instance and monotonically assigned.
     next_wd: i32,
-    /// wd -> (pathname, mask). Kept so `inotify_add_watch` on an already
-    /// watched path returns the SAME wd (Linux semantics) and `inotify_rm_watch`
-    /// can validate the descriptor.
-    watches: BTreeMap<i32, (String, u32)>,
-    /// pathname -> wd of the same watches: the one `inotify_add_watch` asks
-    /// for, which went through every watch (a file manager or an IDE keeps
-    /// one per directory, thousands).
-    by_path: BTreeMap<String, i32>,
-    /// The process every watch is charged to, [`watch_cost`] each and one
+    /// wd -> watch.
+    watches: BTreeMap<i32, Watch>,
+    /// The same watches by inode: `inotify_add_watch` on an inode already
+    /// watched returns its wd, whatever path reached it.
+    by_key: BTreeMap<WatchKey, i32>,
+    /// The process every watch is charged to, [`WATCH_COST`] each and one
     /// of its [`MAX_USER_WATCHES`]: the one that made this instance, which
     /// is the one that calls `inotify_add_watch` unless the descriptor was
     /// passed on. Linux charges the mark to the caller's memory cgroup and
-    /// counts it against the user's `max_user_watches`; neither was here,
-    /// and a watch keeps a copy of a path of up to `PATH_MAX` bytes.
+    /// counts it against the user's `max_user_watches`.
     account: Option<Arc<crate::kmem::KmemAccount>>,
+    /// What has happened and not been read.
+    queue: VecDeque<Queued>,
+    /// The bytes a read of the whole queue would return (`FIONREAD`).
+    queued_bytes: usize,
 }
 
 /// `/proc/sys/fs/inotify/max_user_watches`: how many watches one process may
@@ -57,20 +122,24 @@ struct InotifyInner {
 /// `inotify_add_watch` is `ENOSPC`, as in Linux.
 pub const MAX_USER_WATCHES: usize = 65536;
 
-/// What a watch on `path` costs the kernel, as charged: the path it keeps
-/// and its entry.
-pub fn watch_cost(path: &str) -> usize {
-    path.len() + core::mem::size_of::<(i32, (String, u32))>()
-}
+/// What a watch costs the kernel, as charged: its entries here and in the
+/// registry.
+pub const WATCH_COST: usize = 2 * core::mem::size_of::<(i32, Watch)>() + 32;
 
 impl Drop for InotifyInner {
     fn drop(&mut self) {
         if let Some(acct) = &self.account {
-            for (path, _) in self.watches.values() {
-                acct.uncharge(watch_cost(path));
-            }
+            acct.uncharge(WATCH_COST * self.watches.len());
             acct.inotify_watches_put(self.watches.len());
         }
+    }
+}
+
+impl Drop for Inotify {
+    fn drop(&mut self) {
+        let keys: alloc::vec::Vec<WatchKey> =
+            self.inner.lock().watches.values().map(|w| w.key).collect();
+        registry::forget_instance(self as *const Inotify as usize, keys.into_iter());
     }
 }
 
@@ -92,7 +161,7 @@ pub const IN_MASK_CREATE: u32 = 0x1000_0000;
 /// `IN_MASK_ADD`: merge the events into an existing watch's mask.
 pub const IN_MASK_ADD: u32 = 0x2000_0000;
 /// `IN_ISDIR`: an event flag the kernel sets; harmless in a mask.
-const IN_ISDIR: u32 = 0x4000_0000;
+pub const IN_ISDIR: u32 = 0x4000_0000;
 /// `IN_ONESHOT`: remove the watch after its first event.
 pub const IN_ONESHOT: u32 = 0x8000_0000;
 /// `ALL_INOTIFY_BITS`: every bit `inotify_add_watch` knows. A mask with no
@@ -157,40 +226,38 @@ impl Inotify {
     /// Create an inotify instance. `flags` carries `IN_NONBLOCK`/`IN_CLOEXEC`,
     /// which share the `O_NONBLOCK`/`O_CLOEXEC` bit values.
     pub fn new(flags: OpenFlags) -> Arc<Self> {
-        Arc::new(Inotify {
+        Arc::new_cyclic(|me| Inotify {
             base: KObjectBase::new(),
+            me: me.clone(),
             inner: Arc::new(Mutex::new(InotifyInner {
                 next_wd: 1,
                 watches: BTreeMap::new(),
-                by_path: BTreeMap::new(),
+                by_key: BTreeMap::new(),
                 account: crate::kmem::current(),
+                queue: VecDeque::new(),
+                queued_bytes: 0,
             })),
             eventbus: EventBus::new(),
             flags: Mutex::new(flags),
         })
     }
 
-    /// Add or update a watch. Returns the watch descriptor. Re-watching an
-    /// existing path returns its existing wd, and what happens to its mask
-    /// is `inotify_update_existing_watch`'s: `IN_MASK_CREATE` refuses with
-    /// `EEXIST` (the caller asked for a new watch and there is one),
-    /// `IN_MASK_ADD` merges the events into the old mask, and neither
-    /// replaces it. What is stored is `inotify_arg_to_mask`'s share of the
-    /// word: the events, `IN_ONESHOT` and `IN_EXCL_UNLINK`; the lookup flags
-    /// (`IN_ONLYDIR`, `IN_DONT_FOLLOW`) and the two `IN_MASK_*` are consumed
-    /// by the call and never part of a watch.
-    ///
-    /// Both were ignored: `IN_MASK_CREATE` (which glib's file monitor and
-    /// systemd use to learn whether a path is already watched) got the old
-    /// watch back as if new, and `IN_MASK_ADD` replaced the mask it was
-    /// asked to extend, so the watch lost the events it had.
-    pub fn add_watch(&self, path: &str, mask: u32) -> LxResult<usize> {
+    /// Add or update the watch on the inode `key` names. Returns the watch
+    /// descriptor. Re-watching an inode already watched returns its wd, and
+    /// what happens to its mask is `inotify_update_existing_watch`'s:
+    /// `IN_MASK_CREATE` refuses with `EEXIST` (the caller asked for a new
+    /// watch and there is one), `IN_MASK_ADD` merges the events into the old
+    /// mask, and neither replaces it. What is stored is
+    /// `inotify_arg_to_mask`'s share of the word: the events, `IN_ONESHOT`
+    /// and `IN_EXCL_UNLINK`; the lookup flags (`IN_ONLYDIR`,
+    /// `IN_DONT_FOLLOW`) and the two `IN_MASK_*` are consumed by the call.
+    pub fn add_watch(&self, key: WatchKey, mask: u32) -> LxResult<usize> {
         let stored = mask & (IN_ALL_EVENTS | IN_ONESHOT | IN_EXCL_UNLINK);
         let mut inner = self.inner.lock();
         let existing = inner
-            .by_path
-            .get(path)
-            .and_then(|wd| Some((*wd, inner.watches.get(wd)?.1)));
+            .by_key
+            .get(&key)
+            .and_then(|wd| Some((*wd, inner.watches.get(wd)?.mask)));
         if let Some((wd, old)) = existing {
             if mask & IN_MASK_CREATE != 0 {
                 return Err(LxError::EEXIST);
@@ -201,38 +268,134 @@ impl Inotify {
                 stored
             };
             if let Some(watch) = inner.watches.get_mut(&wd) {
-                watch.1 = new;
+                watch.mask = new;
             }
             return Ok(wd as usize);
         }
         if let Some(acct) = &inner.account {
             acct.inotify_watches_get(MAX_USER_WATCHES)?;
-            if let Err(why) = acct.try_charge(watch_cost(path)) {
+            if let Err(why) = acct.try_charge(WATCH_COST) {
                 acct.inotify_watches_put(1);
                 return Err(why.into());
             }
         }
         let wd = inner.next_wd;
         inner.next_wd += 1;
-        inner.watches.insert(wd, (path.into(), stored));
-        inner.by_path.insert(path.into(), wd);
+        inner.watches.insert(wd, Watch { key, mask: stored });
+        inner.by_key.insert(key, wd);
+        drop(inner);
+        if let Some(me) = self.me.upgrade() {
+            registry::add(key, &me, wd);
+        }
         Ok(wd as usize)
     }
 
-    /// Remove a watch by descriptor. `EINVAL` if it is not a live descriptor,
-    /// as Linux does.
+    /// Remove a watch by descriptor, with the `IN_IGNORED` that says so.
+    /// `EINVAL` if it is not a live descriptor, as Linux does.
     pub fn rm_watch(&self, wd: i32) -> LxResult<usize> {
-        let mut inner = self.inner.lock();
-        if let Some((path, _)) = inner.watches.remove(&wd) {
-            inner.by_path.remove(&path);
-            if let Some(acct) = &inner.account {
-                acct.uncharge(watch_cost(&path));
-                acct.inotify_watches_put(1);
-            }
+        if self.drop_watch(wd) {
             Ok(0)
         } else {
             Err(LxError::EINVAL)
         }
+    }
+
+    /// Takes watch `wd` away and queues its `IN_IGNORED`; false if there
+    /// was none.
+    fn drop_watch(&self, wd: i32) -> bool {
+        let key = {
+            let mut inner = self.inner.lock();
+            let Some(watch) = inner.watches.remove(&wd) else {
+                return false;
+            };
+            inner.by_key.remove(&watch.key);
+            if let Some(acct) = &inner.account {
+                acct.uncharge(WATCH_COST);
+                acct.inotify_watches_put(1);
+            }
+            Self::queue(&mut inner, Queued { wd, mask: IN_IGNORED, cookie: 0, name: None });
+            watch.key
+        };
+        registry::remove(key, self as *const Inotify as usize, wd);
+        self.readable();
+        true
+    }
+
+    /// Queues `ev`, as `inotify_merge` and `fsnotify_insert_event` do: an
+    /// event the same as the last one queued is not queued twice, and a
+    /// full queue ends with one `IN_Q_OVERFLOW`.
+    fn queue(inner: &mut InotifyInner, ev: Queued) {
+        if inner.queue.back() == Some(&ev) {
+            return;
+        }
+        if inner.queue.len() >= MAX_QUEUED_EVENTS {
+            let overflow = Queued { wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: None };
+            if inner.queue.back() != Some(&overflow) {
+                inner.queued_bytes += overflow.size();
+                inner.queue.push_back(overflow);
+            }
+            return;
+        }
+        inner.queued_bytes += ev.size();
+        inner.queue.push_back(ev);
+    }
+
+    /// Tells the bus whether there is something to read.
+    fn readable(&self) {
+        let any = !self.inner.lock().queue.is_empty();
+        let mut bus = self.eventbus.lock();
+        if any {
+            bus.set(Event::READABLE);
+        } else {
+            bus.clear(Event::READABLE);
+        }
+    }
+
+    /// Watch `wd` saw `what`; queued if its mask asks for it. A one-shot
+    /// watch goes after its first event.
+    pub(crate) fn deliver(&self, wd: i32, what: &What<'_>) {
+        let oneshot = {
+            let mut inner = self.inner.lock();
+            let Some(watch) = inner.watches.get(&wd).copied() else {
+                return;
+            };
+            let events = what.mask & IN_ALL_EVENTS;
+            if events & watch.mask == 0 {
+                return;
+            }
+            if what.name.is_some() && what.unlinked && watch.mask & IN_EXCL_UNLINK != 0 {
+                return;
+            }
+            let mask = what.mask & (IN_ALL_EVENTS | IN_ISDIR) & (watch.mask | IN_ISDIR);
+            let ev = Queued { wd, mask, cookie: what.cookie, name: what.name.map(String::from) };
+            Self::queue(&mut inner, ev);
+            watch.mask & IN_ONESHOT != 0
+        };
+        if oneshot {
+            self.drop_watch(wd);
+        }
+        self.readable();
+    }
+
+    /// Moves whole events out of the queue into `buf`: `EINVAL` when the
+    /// first does not fit (`inotify_read`), what fits otherwise.
+    fn take_events(&self, buf: &mut [u8]) -> LxResult<usize> {
+        let mut inner = self.inner.lock();
+        let mut at = 0;
+        while let Some(ev) = inner.queue.front() {
+            let size = ev.size();
+            if at + size > buf.len() {
+                if at == 0 {
+                    return Err(LxError::EINVAL);
+                }
+                break;
+            }
+            ev.encode(&mut buf[at..at + size]);
+            at += size;
+            inner.queued_bytes -= size;
+            inner.queue.pop_front();
+        }
+        Ok(at)
     }
 }
 
@@ -252,22 +415,25 @@ impl FileLike for Inotify {
         Ok(())
     }
 
-    async fn read(&self, _buf: &mut [u8]) -> LxResult<usize> {
-        // No events are ever generated. A non-blocking reader gets EAGAIN
-        // (the normal "nothing pending" answer); a blocking reader parks on
-        // the eventbus that never fires — exactly how a real inotify fd with
-        // no pending events behaves.
-        if self.flags().non_block() {
-            return Err(LxError::EAGAIN);
+    async fn read(&self, buf: &mut [u8]) -> LxResult<usize> {
+        loop {
+            let n = self.take_events(buf)?;
+            self.readable();
+            if n > 0 {
+                return Ok(n);
+            }
+            if self.flags().non_block() {
+                return Err(LxError::EAGAIN);
+            }
+            let bus = self.eventbus.clone();
+            crate::sync::wait_for_event(bus, Event::READABLE).await?;
         }
-        let bus = self.eventbus.clone();
-        crate::sync::wait_for_event(bus, Event::READABLE).await?;
-        Err(LxError::EAGAIN)
     }
 
     fn write(&self, _buf: &[u8]) -> LxResult<usize> {
-        // inotify fds are read-only.
-        Err(LxError::EINVAL)
+        // inotify fds are opened `O_RDONLY`: `vfs_write` refuses a file
+        // without `FMODE_WRITE` with `EBADF` (gVisor `IllegalWrite`).
+        Err(LxError::EBADF)
     }
 
     fn write_at(&self, _offset: u64, _buf: &[u8]) -> LxResult<usize> {
@@ -281,29 +447,42 @@ impl FileLike for Inotify {
     }
 
     fn poll(&self, _events: PollEvents) -> LxResult<PollStatus> {
-        // Never readable (no events), never writable (read-only), no error.
         Ok(PollStatus {
-            read: false,
+            read: !self.inner.lock().queue.is_empty(),
             write: false,
             error: false,
             hangup: false,
         })
     }
 
-    async fn async_poll(&self, _events: PollEvents) -> LxResult<PollStatus> {
-        // Park until an event that never comes; epoll/poll treat this fd as
-        // simply not ready. Returning the synchronous status immediately would
-        // spin a caller that only cares about POLLIN, so wait on the (silent)
-        // eventbus like the blocking read does.
-        let bus = self.eventbus.clone();
-        crate::sync::wait_for_event(bus, Event::READABLE).await?;
-        self.poll(_events)
+    async fn async_poll(&self, events: PollEvents) -> LxResult<PollStatus> {
+        loop {
+            let status = self.poll(events)?;
+            if status.read {
+                return Ok(status);
+            }
+            let bus = self.eventbus.clone();
+            crate::sync::wait_for_event(bus, Event::READABLE).await?;
+        }
     }
 
-    /// A readiness subscription on the (silent) eventbus, as `EventFd` has:
-    /// without one, `poll`/`epoll_wait` on a set holding an inotify fd --
-    /// every GTK app and labwc have one -- kept the whole set on the 4 ms
-    /// re-scan tick, for an fd that never becomes ready.
+    /// `FIONREAD`: the bytes a read of the whole queue would return.
+    fn ioctl(&self, request: usize, arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {
+        match request {
+            super::ioctl::FIONREAD => {
+                let v = self.inner.lock().queued_bytes as i32;
+                kernel_hal::user::UserOutPtr::<i32>::from(arg1)
+                    .write(v)
+                    .map_err(|_| LxError::EFAULT)?;
+                Ok(0)
+            }
+            _ => Err(LxError::ENOTTY),
+        }
+    }
+
+    /// A readiness subscription on the eventbus, as `EventFd` has: without
+    /// one, `poll`/`epoll_wait` on a set holding an inotify fd -- every GTK
+    /// app and labwc have one -- kept the whole set on the 4 ms re-scan tick.
     fn subscribe_readiness(
         &self,
         events: PollEvents,
@@ -368,17 +547,19 @@ mod tests {
         assert_eq!(count.0.load(Ordering::SeqCst), 0);
     }
 
-    fn watched(i: &Inotify) -> alloc::vec::Vec<(i32, String, u32)> {
+    fn watched(i: &Inotify) -> alloc::vec::Vec<(i32, WatchKey, u32)> {
         i.inner
             .lock()
             .watches
             .iter()
-            .map(|(wd, (p, m))| (*wd, p.clone(), *m))
+            .map(|(wd, w)| (*wd, w.key, w.mask))
             .collect()
     }
 
-    const IN_MODIFY: u32 = 0x0000_0002;
-    const IN_CREATE: u32 = 0x0000_0100;
+    /// A made-up inode for a name: device 7, so no real one is touched.
+    fn k(path: &str) -> WatchKey {
+        (7, path.bytes().fold(5381usize, |h, b| h.wrapping_mul(33) ^ b as usize))
+    }
 
     #[test]
     fn watch_descriptors_start_at_one_and_never_repeat() {
@@ -386,24 +567,24 @@ mod tests {
         // Linux watch descriptors are small positive ints; zero is a valid fd
         // number and several clients treat a wd of 0 as "no watch", so the
         // first one handed out must be 1.
-        assert_eq!(i.add_watch("/etc", IN_MODIFY).unwrap(), 1);
-        assert_eq!(i.add_watch("/home", IN_MODIFY).unwrap(), 2);
-        assert_eq!(i.add_watch("/tmp", IN_MODIFY).unwrap(), 3);
+        assert_eq!(i.add_watch(k("/etc"), IN_MODIFY).unwrap(), 1);
+        assert_eq!(i.add_watch(k("/home"), IN_MODIFY).unwrap(), 2);
+        assert_eq!(i.add_watch(k("/tmp"), IN_MODIFY).unwrap(), 3);
         // Removing one does not put its number back in circulation: a client
         // holding the old wd would otherwise start seeing another path's
         // events.
         i.rm_watch(2).unwrap();
-        assert_eq!(i.add_watch("/var", IN_MODIFY).unwrap(), 4);
+        assert_eq!(i.add_watch(k("/var"), IN_MODIFY).unwrap(), 4);
     }
 
     #[test]
     fn re_watching_a_path_keeps_its_descriptor_and_takes_the_new_mask() {
         let i = inotify(OpenFlags::empty());
-        let wd = i.add_watch("/etc/labwc", IN_MODIFY).unwrap();
+        let wd = i.add_watch(k("/etc/labwc"), IN_MODIFY).unwrap();
         // `inotify_add_watch` on a path already watched updates the existing
         // watch rather than making a second one; a client that re-registers
         // on every config reload would otherwise leak a descriptor each time.
-        assert_eq!(i.add_watch("/etc/labwc", IN_CREATE).unwrap(), wd);
+        assert_eq!(i.add_watch(k("/etc/labwc"), IN_CREATE).unwrap(), wd);
         assert_eq!(watched(&i).len(), 1);
         // The mask is replaced, not merged, unless IN_MASK_ADD asks.
         assert_eq!(watched(&i)[0].2, IN_CREATE);
@@ -415,10 +596,10 @@ mod tests {
     #[test]
     fn mask_create_refuses_a_watched_path_and_mask_add_merges() {
         let i = inotify(OpenFlags::empty());
-        let wd = i.add_watch("/etc/labwc", IN_MODIFY | IN_ONLYDIR).unwrap();
+        let wd = i.add_watch(k("/etc/labwc"), IN_MODIFY | IN_ONLYDIR).unwrap();
         assert_eq!(watched(&i)[0].2, IN_MODIFY, "IN_ONLYDIR is a lookup flag");
         assert_eq!(
-            i.add_watch("/etc/labwc", IN_CREATE | IN_MASK_CREATE),
+            i.add_watch(k("/etc/labwc"), IN_CREATE | IN_MASK_CREATE),
             Err(LxError::EEXIST)
         );
         assert_eq!(
@@ -427,13 +608,13 @@ mod tests {
             "and the refusal changed nothing"
         );
         assert_eq!(
-            i.add_watch("/etc/labwc", IN_CREATE | IN_MASK_ADD).unwrap(),
+            i.add_watch(k("/etc/labwc"), IN_CREATE | IN_MASK_ADD).unwrap(),
             wd
         );
         assert_eq!(watched(&i)[0].2, IN_MODIFY | IN_CREATE);
         // A new path with IN_MASK_CREATE is simply created.
         assert_eq!(
-            i.add_watch("/etc/foot", IN_MODIFY | IN_MASK_CREATE | IN_ONESHOT)
+            i.add_watch(k("/etc/foot"), IN_MODIFY | IN_MASK_CREATE | IN_ONESHOT)
                 .unwrap(),
             wd + 1
         );
@@ -474,8 +655,8 @@ mod tests {
     #[test]
     fn distinct_paths_keep_distinct_watches() {
         let i = inotify(OpenFlags::empty());
-        let a = i.add_watch("/etc/labwc", IN_MODIFY).unwrap();
-        let b = i.add_watch("/etc/labwc/rc.xml", IN_MODIFY).unwrap();
+        let a = i.add_watch(k("/etc/labwc"), IN_MODIFY).unwrap();
+        let b = i.add_watch(k("/etc/labwc/rc.xml"), IN_MODIFY).unwrap();
         assert_ne!(a, b, "a path that merely shares a prefix is a new watch");
         assert_eq!(watched(&i).len(), 2);
     }
@@ -483,7 +664,7 @@ mod tests {
     #[test]
     fn removing_a_watch_twice_is_einval_and_so_is_one_never_handed_out() {
         let i = inotify(OpenFlags::empty());
-        let wd = i.add_watch("/etc", IN_MODIFY).unwrap() as i32;
+        let wd = i.add_watch(k("/etc"), IN_MODIFY).unwrap() as i32;
         assert_eq!(i.rm_watch(wd), Ok(0));
         assert!(watched(&i).is_empty());
         assert_eq!(i.rm_watch(wd), Err(LxError::EINVAL));
@@ -495,7 +676,7 @@ mod tests {
     #[test]
     fn a_quiescent_instance_polls_clean_and_never_goes_ready() {
         let i = inotify(OpenFlags::NON_BLOCK);
-        i.add_watch("/etc/labwc", IN_MODIFY).unwrap();
+        i.add_watch(k("/etc/labwc"), IN_MODIFY).unwrap();
         let s = i.poll(PollEvents::IN | PollEvents::OUT).unwrap();
         // Not readable (nothing happens), not writable (read-only), and above
         // all no error and no hangup: an event loop that saw either would tear
@@ -510,7 +691,7 @@ mod tests {
     #[test]
     fn an_inotify_fd_is_read_only() {
         let i = inotify(OpenFlags::NON_BLOCK);
-        assert_eq!(i.write(b"anything"), Err(LxError::EINVAL));
+        assert_eq!(i.write(b"anything"), Err(LxError::EBADF));
         let mut buf = [0u8; 256];
         assert_eq!(block_on(i.read_at(0, &mut buf)), Err(LxError::ESPIPE));
         assert_eq!(i.write_at(0, b"anything"), Err(LxError::ESPIPE));
@@ -520,7 +701,7 @@ mod tests {
     fn a_dup_shares_the_watch_table() {
         let i = inotify(OpenFlags::NON_BLOCK);
         let d = i.clone();
-        let wd = i.add_watch("/etc", IN_MODIFY).unwrap() as i32;
+        let wd = i.add_watch(k("/etc"), IN_MODIFY).unwrap() as i32;
         // Same instance underneath, so a watch added through one fd is
         // removable through the other.
         assert_eq!(watched(&d).len(), 1);

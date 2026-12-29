@@ -31,29 +31,29 @@
 //! | peligro | `#ff5c48` | el rojo del maximo |
 //! | seleccion | `#0b2b3a` | |
 
-use crate::tema::Paleta;
+use crate::tema::{de, Paleta};
 use ferroui_base::media::Color;
 
 /// El cielo del eclipse.
-pub const FONDO: Color = Color::from_rgb(0x03, 0x06, 0x0b);
+pub const FONDO: Color = de(lunacolor::corona::FONDO);
 /// Los paneles.
-pub const PLACA: Color = Color::from_rgb(0x08, 0x12, 0x1c);
+pub const PLACA: Color = de(lunacolor::corona::PLACA);
 /// El filo de un panel.
-pub const BORDE: Color = Color::from_rgb(0x1b, 0x2d, 0x38);
+pub const BORDE: Color = de(lunacolor::corona::BORDE);
 /// El acento, que es el de Eclipse y el mismo de `tecno`.
-pub const ACENTO: Color = Color::from_rgb(0x38, 0xe1, 0xff);
+pub const ACENTO: Color = de(lunacolor::corona::ACENTO);
 /// El texto.
-pub const TEXTO: Color = Color::from_rgb(0xe8, 0xf6, 0xfc);
+pub const TEXTO: Color = de(lunacolor::corona::TEXTO);
 /// El texto secundario.
-pub const TEXTO_TENUE: Color = Color::from_rgb(0x96, 0xb4, 0xc3);
+pub const TEXTO_TENUE: Color = de(lunacolor::corona::TEXTO_TENUE);
 /// Lo deshabilitado.
-pub const APAGADO: Color = Color::from_rgb(0x3a, 0x50, 0x61);
+pub const APAGADO: Color = de(lunacolor::corona::APAGADO);
 /// El ambar de la carga media, que es tambien el aviso.
-pub const AVISO: Color = Color::from_rgb(0xff, 0xd6, 0x8c);
+pub const AVISO: Color = de(lunacolor::corona::AVISO);
 /// El rojo del maximo, que es tambien el peligro.
-pub const PELIGRO: Color = Color::from_rgb(0xff, 0x5c, 0x48);
+pub const PELIGRO: Color = de(lunacolor::corona::PELIGRO);
 /// El fondo de lo seleccionado.
-pub const SELECCION: Color = Color::from_rgb(0x0b, 0x2b, 0x3a);
+pub const SELECCION: Color = de(lunacolor::corona::SELECCION);
 
 /// Corona, como tabla.
 pub const PALETA: Paleta = Paleta {
@@ -70,7 +70,7 @@ pub const PALETA: Paleta = Paleta {
     // Corona si redondea, y poco: 4 px es lo que tiene el boceto, y lo que
     // trae WinUI de serie. Aqui no delata nada, porque el escritorio entero va
     // a juego.
-    radio: 4.0,
+    radio: lunacolor::corona::PALETA.radio,
 };
 
 /// El color de una carga, de 0 a 1: **cian en reposo, ambar a media, rojo al
@@ -85,28 +85,7 @@ pub const PALETA: Paleta = Paleta {
 /// tranquilo -- y los dos tramos son lineales: del acento al aviso, y del aviso
 /// al peligro.
 pub fn color_de_carga(carga: f64) -> Color {
-    // `clamp` deja pasar el NaN, y un NaN pintaria negro: una lectura que no es
-    // un numero es «no se», y lo que se pinta al no saber es la calma.
-    let carga = if carga.is_nan() {
-        0.0
-    } else {
-        carga.clamp(0.0, 1.0)
-    };
-    const CODO: f64 = 0.6;
-    if carga < CODO {
-        mezclar(ACENTO, AVISO, carga / CODO)
-    } else {
-        mezclar(AVISO, PELIGRO, (carga - CODO) / (1.0 - CODO))
-    }
-}
-
-/// Dos colores mezclados, con `cuanto` de 0 (el primero) a 1 (el segundo).
-fn mezclar(a: Color, b: Color, cuanto: f64) -> Color {
-    let canal = |x: u8, y: u8| {
-        let x = f64::from(x);
-        (x + (f64::from(y) - x) * cuanto).round() as u8
-    };
-    Color::from_rgb(canal(a.r, b.r), canal(a.g, b.g), canal(a.b, b.b))
+    crate::tema::de(lunacolor::color_de_carga(carga))
 }
 
 #[cfg(test)]

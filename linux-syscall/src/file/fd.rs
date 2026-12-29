@@ -771,6 +771,7 @@ impl Syscall<'_> {
                             (file_inode, false, walked)
                         }
                         Err(FsError::EntryNotFound) => {
+                            super::dir::missing_in_proc(&dir_inode)?;
                             proc.check_access(&dir_metadata, 0o3, true)?;
                             // `build_open_flags`: `op->mode = mode & S_IALLUGO`.
                             // Without the mask, `open(..., O_CREAT, 0o100644)`
@@ -901,7 +902,8 @@ impl Syscall<'_> {
             if flags.contains(OpenFlags::NOATIME) {
                 proc.check_owner_or_capable(&metadata)?;
             }
-            if truncates_on_open(flags, metadata.type_, created) {
+            let truncated = truncates_on_open(flags, metadata.type_, created);
+            if truncated {
                 proc.check_access(&metadata, 0o2, true)?;
                 // `do_truncate` goes through `shmem_setattr`, which asks the
                 // seals: a memfd reopened by its `/proc/self/fd` link must
@@ -983,6 +985,9 @@ impl Syscall<'_> {
                 return Err(LxError::ENOENT);
             }
             let fd = proc.add_file(file.clone())?;
+            if !flags.is_path() {
+                super::inotify_hooks::opened(&file, &metadata, created, truncated);
+            }
             // A session leader with no terminal takes the first one it opens
             // (`tty_open_proc_set_tty`); `O_NOCTTY` and `O_PATH` take none.
             // Once the descriptor is in: an open that fails (`EMFILE`) must
@@ -1347,7 +1352,8 @@ impl Syscall<'_> {
             return Err(LxError::ENOTDIR);
         }
         proc.check_access(&metadata, 0o4, true)?; // MAY_READ
-        inotify.add_watch(path, mask)
+        let key = linux_object::fs::inotify::registry::key_of(&*inode).ok_or(LxError::ENOENT)?;
+        inotify.add_watch(key, mask)
     }
 
     /// `inotify_rm_watch(2)`: remove watch descriptor `wd` from inotify `fd`.
