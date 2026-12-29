@@ -877,6 +877,7 @@ impl Syscall<'_> {
                 self.sys_process_vm_writev(a0, a1.into(), a2, a3.into(), a4, a5)
             }
             Sys::KCMP => self.sys_kcmp(a0, a1, a2, a3, a4),
+            Sys::PTRACE => self.sys_ptrace(a0, a1, a2, a3),
 
             // time
             Sys::NANOSLEEP => self.sys_nanosleep(a0.into(), a1.into()).await,

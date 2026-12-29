@@ -66,6 +66,8 @@ pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
 mod locks;
 mod mqueue_sysctl;
+mod yama_sysctl;
+mod mem;
 mod oom;
 pub(crate) mod owner;
 #[cfg(test)]
@@ -1121,7 +1123,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 31] {
+    fn entries() -> [&'static str; 32] {
         [
             ".",
             "..",
@@ -1134,6 +1136,7 @@ impl ProcPidDirINode {
             "fdinfo",
             "comm",
             "environ",
+            "mem",
             "statm",
             "exe",
             "threads",
@@ -1259,6 +1262,7 @@ impl INode for ProcPidDirINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Environ,
             })),
+            "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
             "statm" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Statm,
@@ -1486,10 +1490,10 @@ struct ProcTidDirINode {
 }
 
 impl ProcTidDirINode {
-    fn entries() -> [&'static str; 13] {
+    fn entries() -> [&'static str; 14] {
         [
             ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-            "maps", "ns",
+            "maps", "ns", "mem",
         ]
     }
 
@@ -1537,6 +1541,8 @@ impl INode for ProcTidDirINode {
                 tid: self.tid,
             })),
             ".." => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
+            // One address space for every thread: the process's.
+            "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
             "comm" => Ok(Arc::new(ProcTidCommINode {
                 pid: self.pid,
                 tid: self.tid,
@@ -1996,6 +2002,7 @@ impl INode for ProcSysKernelDirINode {
             "seccomp" => Ok(PROC_SYS_KERNEL_SECCOMP_DIR.clone()),
             "cap_last_cap" => Ok(PROC_SYS_CAP_LAST_CAP.clone()),
             "randomize_va_space" => Ok(PROC_SYS_RANDOMIZE_VA_SPACE.clone()),
+            "yama" => Ok(Arc::new(yama_sysctl::ProcSysKernelYamaDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2019,6 +2026,7 @@ impl INode for ProcSysKernelDirINode {
             15 => Ok("seccomp".into()),
             16 => Ok("cap_last_cap".into()),
             17 => Ok("randomize_va_space".into()),
+            18 => Ok("yama".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -6196,7 +6204,7 @@ mod pid_task_dir_tests {
             names_of(&dir),
             alloc::vec![
                 ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-                "maps", "ns"
+                "maps", "ns", "mem"
             ]
         );
         for name in ["comm", "stat", "status"] {
