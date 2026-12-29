@@ -678,8 +678,10 @@ impl<C: Concha + 'static> IPopupPositioner for Posicionador<C> {
 }
 
 impl<C: Concha + 'static> IOptionalFeatureProvider for Emergente<C> {
-    fn try_get_feature(&self, _tipo: TypeId) -> Option<Rc<dyn Any>> {
-        None
+    /// El portapapeles, como el de la concha: un campo dentro de un menu
+    /// tambien copia y pega.
+    fn try_get_feature(&self, tipo: TypeId) -> Option<Rc<dyn Any>> {
+        crate::sistema::rasgo(tipo)
     }
 }
 
