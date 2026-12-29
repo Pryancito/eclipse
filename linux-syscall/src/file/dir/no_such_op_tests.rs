@@ -79,7 +79,10 @@ fn mknod_and_symlink_there_are_eperm_too() {
 }
 
 #[test]
-fn rename_in_proc_is_eperm() {
+fn rename_to_a_name_proc_lacks_is_enoent() {
+    // Proc's lookup answers a missing name with `-ENOENT` (gVisor
+    // `ProcTest.LinkAndRenameMissing`, which passes on Linux), before
+    // `vfs_rename` would find the directory has no `->rename`.
     assert_eq!(
         on_its_own(49_984, |s| s.sys_renameat2(
             FileDesc::CWD,
@@ -88,7 +91,7 @@ fn rename_in_proc_is_eperm() {
             at(&c("/proc/no_such_op")),
             0
         )),
-        Err(LxError::EPERM)
+        Err(LxError::ENOENT)
     );
 }
 

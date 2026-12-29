@@ -340,6 +340,7 @@ impl Syscall<'_> {
         if new_dir_inode.find(new_file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        missing_in_proc(&new_dir_inode)?;
         proc.check_access(&new_dir_metadata, 0o3, true)?;
         proc.check_link(&inode.metadata()?)?;
         new_dir_inode
@@ -453,23 +454,30 @@ impl Syscall<'_> {
         // `may_delete`/`may_create` look at either parent, so a source that is
         // not there is `ENOENT` and not `EACCES`.
         let old_inode = old_dir_inode.find(old_file_name)?;
-        proc.check_access(&old_dir_metadata, 0o3, true)?;
-        proc.check_access(&new_dir_metadata, 0o3, true)?;
+        // Then the target's: in `/proc` a name that is not there is
+        // `ENOENT` from that lookup, and RENAME_NOREPLACE's `EEXIST`, the
+        // slash rules and the ancestor trap all come before `vfs_rename`
+        // asks about either parent's mode (`may_delete`, `may_create`).
+        let new_inode = new_dir_inode.find(new_file_name).ok();
+        if new_inode.is_none() {
+            missing_in_proc(&new_dir_inode)?;
+        }
+        if flags & RENAME_NOREPLACE != 0 && new_inode.is_some() {
+            return Err(LxError::EEXIST);
+        }
         let old_metadata = old_inode.metadata()?;
         rename_slash_check(
             old_metadata.type_ == FileType::Dir,
             has_trailing_slash(oldpath),
             has_trailing_slash(newpath),
         )?;
-        let new_inode = new_dir_inode.find(new_file_name).ok();
-        if flags & RENAME_NOREPLACE != 0 && new_inode.is_some() {
-            return Err(LxError::EEXIST);
-        }
         // `do_renameat2`: "source should not be an ancestor of target" is
         // EINVAL before any permission is asked (`lock_rename`'s trap).
         if old_metadata.type_ == FileType::Dir && is_same_or_below(&new_dir_inode, &old_metadata)? {
             return Err(LxError::EINVAL);
         }
+        proc.check_access(&old_dir_metadata, 0o3, true)?;
+        proc.check_access(&new_dir_metadata, 0o3, true)?;
         let new_metadata = new_inode.map(|i| i.metadata()).transpose()?;
         proc.check_rename(
             &old_dir_metadata,

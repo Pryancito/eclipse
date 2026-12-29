@@ -55,6 +55,7 @@ mod layout;
 /// `/proc/<pid>/limits`, in its own file for the same reason.
 mod limits;
 mod io;
+mod tid_top;
 #[cfg(test)]
 mod mounts_tests;
 #[cfg(test)]
@@ -1006,8 +1007,7 @@ impl INode for ProcRootINode {
                     // A thread's tid is found too, though not listed
                     // (`proc_pid_lookup` looks up any task, not a leader).
                     if let Some((proc, _)) = crate::process::find_thread(pid as _) {
-                        let tid = pid as u64;
-                        return Ok(Arc::new(ProcTidDirINode { pid: proc.id(), tid }));
+                        return Ok(tid_top::of(proc.id(), pid));
                     }
                 }
                 Err(FsError::EntryNotFound)
@@ -1469,9 +1469,10 @@ struct ProcTidDirINode {
 }
 
 impl ProcTidDirINode {
-    fn entries() -> [&'static str; 11] {
+    fn entries() -> [&'static str; 13] {
         [
-            ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
+            ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io", "maps",
+            "ns",
         ]
     }
 
@@ -1538,7 +1539,10 @@ impl INode for ProcTidDirINode {
                 tid: self.tid,
                 kind: ProcTidFileKind::Io,
             })),
-            "fd" | "fdinfo" | "cwd" | "root" | "exe" => pid_dir_inode(self.pid).find(name),
+            // What the threads of a process share.
+            "fd" | "fdinfo" | "cwd" | "root" | "exe" | "maps" | "ns" => {
+                pid_dir_inode(self.pid).find(name)
+            }
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -6166,7 +6170,10 @@ mod pid_task_dir_tests {
         };
         assert_eq!(
             names_of(&dir),
-            alloc::vec![".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io"]
+            alloc::vec![
+                ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
+                "maps", "ns"
+            ]
         );
         for name in ["comm", "stat", "status"] {
             let file = dir.find(name).unwrap();

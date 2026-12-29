@@ -388,6 +388,17 @@ hal_fn_impl! {
             core::arch::x86_64::__cpuid(1).eax
         }
 
+        fn cpuid(leaf: u32) -> [u32; 4] {
+            // Past the highest leaf of its range, CPUID answers another
+            // leaf's data: anything out of range reads as zeros.
+            let top = core::arch::x86_64::__cpuid(leaf & 0x8000_0000).eax;
+            if leaf > top {
+                return [0; 4];
+            }
+            let r = core::arch::x86_64::__cpuid_count(leaf, 0);
+            [r.eax, r.ebx, r.ecx, r.edx]
+        }
+
         fn cpu_count() -> u8 {
             super::smp::cpu_count() as u8
         }

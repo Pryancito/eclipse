@@ -3232,7 +3232,11 @@ impl LinuxProcess {
         if fd_dir_path == "/proc/self/fd" {
             // A name that is no open descriptor is not in the directory:
             // `ENOENT`, as its listing and Linux say, not `EBADF` or `EINVAL`.
-            let fd = FileDesc::try_from(fd_name).map_err(|_| LxError::ENOENT)?;
+            // `05` and `+5` are no names there either (`name_to_int`).
+            let fd = procfs::proc_name_to_int(fd_name)
+                .and_then(|n| i32::try_from(n).ok())
+                .map(FileDesc::from)
+                .ok_or(LxError::ENOENT)?;
             let file = self.get_file_like(fd).map_err(|_| LxError::ENOENT)?;
             let pid = in_proc_self(walked, format_args!("fd/{}", i32::from(fd)));
             if !follow {

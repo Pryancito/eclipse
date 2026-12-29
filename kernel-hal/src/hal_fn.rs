@@ -50,6 +50,11 @@ hal_fn_def! {
         /// or 0 where there is none.
         pub fn cpu_signature() -> u32 { 0 }
 
+        /// CPUID leaf `leaf` (subleaf 0) on x86, as `[eax, ebx, ecx, edx]`;
+        /// zeros where there is none. `/proc/cpuinfo` reads its `cpuid
+        /// level`, `clflush size` and `address sizes` from it.
+        pub fn cpuid(_leaf: u32) -> [u32; 4] { [0; 4] }
+
         /// Space-separated `/proc/cpuinfo` `flags` tokens for this CPU: features
         /// the hardware has **and** the kernel has made usable in userspace.
         /// AVX/AVX2 appear only when XSAVE+XCR0 were enabled at boot (so a

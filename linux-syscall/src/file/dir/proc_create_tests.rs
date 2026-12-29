@@ -33,10 +33,13 @@ fn making_a_missing_name_in_proc_is_enoent_and_an_existing_one_eexist() {
                 sys.sys_mknodat(FileDesc::CWD, at(&missing), 0o010600, 0),
                 sys.sys_openat(FileDesc::CWD, at(&missing), O_CREAT, 0o600),
                 sys.sys_mkdirat(FileDesc::CWD, at(&version), 0o700),
+                // `link` looks the new name up first too (LinkDestinationLookup).
+                sys.sys_linkat(FileDesc::CWD, at(&version), FileDesc::CWD, at(&missing), 0),
             ]
         })
     });
     let enoent = Err(LxError::ENOENT);
     assert_eq!(answers[..5], [enoent, enoent, enoent, enoent, enoent]);
     assert_eq!(answers[5], Err(LxError::EEXIST));
+    assert_eq!(answers[6], enoent);
 }
