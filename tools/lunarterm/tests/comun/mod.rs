@@ -21,6 +21,7 @@
 // que lo que use solo uno de ellos sobra en los demas.
 #![allow(dead_code)]
 
+pub mod ollama;
 pub mod teclado;
 
 use std::path::{Path, PathBuf};
