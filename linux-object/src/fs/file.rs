@@ -23,7 +23,9 @@ mod watch;
 pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
-pub use writeback::{punch_cached, resize_cached, sync_page_cache, sync_shared_file_vmo};
+pub use writeback::{
+    flush_before_stat, punch_cached, resize_cached, sync_page_cache, sync_shared_file_vmo,
+};
 
 bitflags::bitflags! {
     /// File open flags
@@ -1079,6 +1081,33 @@ pub(crate) fn cache_forget(inode: &Arc<dyn INode>) {
 /// pages back while they stay there, and only then takes them out.
 type EvictedVmos = alloc::vec::Vec<((usize, usize), Arc<VmObject>)>;
 
+/// The last name of `inode` is gone: if nothing maps its page cache or
+/// holds it open any more, the cache goes now, and the file's room with it, as Linux frees an unlinked file at its last
+/// close. It used to wait for the next `mmap` anywhere to prune it, so a
+/// 256 MiB file removed after its mapping still filled a 512 MiB tmpfs
+/// for the `posix_fallocate` that came next (xfstests generic/354).
+pub fn release_removed_cache(inode: Arc<dyn INode>) {
+    let key = cache_key(&inode);
+    drop(inode);
+    // Nothing maps the cache and no descriptor or name reaches the file:
+    // nobody can read either again, so the pages need no writeback, and a
+    // private cache (the last `mmap` was `MAP_PRIVATE`, so `take_prunable`
+    // never picks it) goes too.
+    let taken = {
+        let mut registry = SHARED_FILE_VMOS.lock();
+        match registry.get(&key) {
+            Some((vmo, inode_weak, _))
+                if Arc::strong_count(vmo) <= 1 && inode_weak.strong_count() <= 1 =>
+            {
+                registry.take(&key)
+            }
+            _ => None,
+        }
+    };
+    // Dropped with the lock down: the inode's own drop frees its blocks.
+    drop(taken);
+}
+
 /// Pick unreachable `MAP_SHARED` entries for eviction, without touching them
 /// further: each comes back as its key and a clone of its VMO, and stays in
 /// the registry until [`finish_eviction`] has written it back.
@@ -1966,6 +1995,9 @@ impl FileLike for File {
     }
 
     fn metadata(&self) -> LxResult<Metadata> {
+        // `fstat`: see `flush_before_stat`.
+        let inode = self.inner.read().inode.clone();
+        writeback::flush_before_stat(&inode);
         File::metadata(self)
     }
 

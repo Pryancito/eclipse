@@ -523,3 +523,27 @@ fn read_as_vmo_rejects_mid_file_eof() {
         "a mid-file EOF must not yield a half-zero exec image"
     );
 }
+
+/// generic/354: a file written through a shared mapping, unmapped, closed
+/// and unlinked gives its blocks back at the unlink, not at the next `mmap`
+/// of anything (the cache and the inode keep each other alive until then).
+#[test]
+fn unlinking_an_unmapped_file_releases_its_cache() {
+    use alloc::sync::Arc;
+    use rcore_fs::vfs::{FileSystem, FileType};
+    use rcore_fs_ramfs::RamFS;
+
+    let fs = RamFS::new();
+    let root = fs.root_inode();
+    let file = root.create("big", FileType::File, 0o644).unwrap();
+    file.resize(16 * 4096).unwrap();
+    let (mapping, _lock) = super::store_through_mapping(&file, 0, &[0x5a; 4096]);
+    drop(mapping);
+    let gone = Arc::downgrade(&file);
+    root.unlink("big").unwrap();
+    super::release_removed_cache(file);
+    assert!(
+        gone.upgrade().is_none(),
+        "the unlinked inode outlived its unlink"
+    );
+}
