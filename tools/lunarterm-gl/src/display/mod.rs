@@ -1459,7 +1459,7 @@ impl Display {
         // De abajo arriba: el cajetin se pega al borde de abajo, que es donde
         // esta el indicador y donde ya se esta mirando.
         let primera = filas.saturating_sub(lineas.len());
-        let fondo = crate::eclipse::de(lunacolor::tecno::PLACA);
+        let fondo = crate::eclipse::de(crate::eclipse::paleta().placa);
 
         for (cuantas, linea) in lineas.iter().enumerate() {
             let fila = primera + cuantas;

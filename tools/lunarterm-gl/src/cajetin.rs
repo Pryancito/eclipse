@@ -28,7 +28,9 @@
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
-use lunacolor::{Rgb, tecno};
+use lunacolor::Rgb;
+
+use crate::eclipse::paleta;
 
 use crate::bloques::Bloque;
 use crate::ia::{self, Pregunta, Propuesta, Respuesta, Riesgo};
@@ -107,15 +109,15 @@ impl Linea {
     }
 
     fn titulo(texto: impl Into<String>) -> Self {
-        Self { texto: texto.into(), frente: tecno::ACENTO, negrita: true }
+        Self { texto: texto.into(), frente: paleta().acento, negrita: true }
     }
 
     fn llana(texto: impl Into<String>) -> Self {
-        Self::de(texto, tecno::TEXTO)
+        Self::de(texto, paleta().texto)
     }
 
     fn tenue(texto: impl Into<String>) -> Self {
-        Self::de(texto, tecno::TEXTO_TENUE)
+        Self::de(texto, paleta().texto_tenue)
     }
 }
 
@@ -352,7 +354,7 @@ impl Cajetin {
             },
             Estado::Fallo(dicho) => vec![
                 Linea::titulo("No se pudo preguntar"),
-                Linea::de(dicho, tecno::PELIGRO),
+                Linea::de(dicho, paleta().peligro),
                 Linea::tenue("Esc cierra"),
             ],
         }
@@ -366,14 +368,14 @@ impl Cajetin {
 /// que salta donde no toca enseña a no mirar los avisos.
 fn de_la_propuesta(p: &Propuesta) -> Vec<Linea> {
     let mut lineas =
-        vec![Linea { texto: format!("$ {}", p.orden), frente: tecno::ACENTO, negrita: true }];
+        vec![Linea { texto: format!("$ {}", p.orden), frente: paleta().acento, negrita: true }];
     if !p.que_hace.trim().is_empty() {
         lineas.push(Linea::llana(&p.que_hace));
     }
 
     let riesgo = Riesgo::de_la_orden(&p.orden);
     if riesgo != Riesgo::Ninguno {
-        lineas.push(Linea::de(riesgo.dicho(), tecno::AVISO));
+        lineas.push(Linea::de(riesgo.dicho(), paleta().aviso));
     }
 
     if p.sana() {
@@ -383,7 +385,7 @@ fn de_la_propuesta(p: &Propuesta) -> Vec<Linea> {
         // justo lo que podria venir metido en la salida de otro programa.
         lineas.push(Linea::de(
             "esta orden no se puede escribir: lleva bytes de control",
-            tecno::PELIGRO,
+            paleta().peligro,
         ));
     }
     lineas
