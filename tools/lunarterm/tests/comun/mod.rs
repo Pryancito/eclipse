@@ -151,6 +151,41 @@ impl Sway {
     /// `Connection::connect_to_env` lee el entorno del **proceso**, asi que los
     /// tests que usan esto corren **en serie**, que es como los corre la CI de
     /// todas formas.
+    /// Le dice algo a este sway por su IPC, con `swaymsg`.
+    ///
+    /// Es la unica forma de **cambiar la ventana desde fuera** en un test: aqui
+    /// no hay nadie que arrastre un borde, asi que lo que se hace es cambiar la
+    /// medida de la salida, y como sway es de mosaico la ventana la sigue.
+    ///
+    /// El socket no se adivina: sway lo abre en su directorio de ejecucion con
+    /// un nombre que lleva su pid dentro (`sway-ipc.<uid>.<pid>.sock`), asi que
+    /// se busca por el principio del nombre.
+    pub fn ordenar(&self, orden: &str) -> bool {
+        let Some(socket) = std::fs::read_dir(&self.directorio)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with("sway-ipc."))
+                    .unwrap_or(false)
+            })
+        else {
+            return false;
+        };
+        Command::new("swaymsg")
+            .arg("-s")
+            .arg(socket)
+            .arg(orden)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
     pub fn apuntar_el_entorno(&self) {
         std::env::set_var("XDG_RUNTIME_DIR", &self.directorio);
         std::env::set_var("WAYLAND_DISPLAY", &self.pantalla);

@@ -21,6 +21,7 @@ y no pintaria con LunUI, asi que pareceria de otro sistema.
 | La ventana y las letras (LunUI) | `src/ventana.rs`, puesto y probado dentro de sway |
 | El teclado (de la tecla a los bytes de la pty) | `src/teclado.rs`, puesto |
 | Los colores de la salida (celda a celda) | `src/pintura.rs`, puesto y probado dentro de sway |
+| La rejilla sigue a la ventana (filas y columnas de verdad) | `src/medida.rs`, puesto y probado dentro de sway |
 | Paneles al lado (imagenes, ficheros, carpetas) | **falta** |
 | El cajetin de la IA dentro de la ventana | `src/cajetin.rs`, puesto y probado dentro de sway |
 | Ponerlo de terminal por defecto | **falta a proposito**: hasta que Moebius lo pruebe en su maquina |
@@ -215,3 +216,33 @@ Y dos trampas que solo enseña un compositor, las dos del test:
 
 La ventana, el teclado, los colores, el cajetin y plegar con el raton ya estan
 (`--ventana`). Quedan los paneles de al lado.
+
+## La rejilla sigue a la ventana (`src/medida.rs`)
+
+Un terminal tiene que decirle al programa de dentro cuantas filas y cuantas
+columnas hay, porque es con eso con lo que `vim`, `htop` o `less` deciden donde
+va cada cosa. Hasta esta tanda la rejilla era la que se pedia al arrancar
+(24x80) **pasara lo que pasara con la ventana**, asi que lo que se veia era un
+dibujo hecho para otra pantalla.
+
+- **La letra se MIDE, no se sabe**: el alto de una linea lleva el interlineado
+  del tema y la familia la elige LunUI. La medida sale de una pieza de texto
+  **ya puesta** (`get_transformed_bounds`), dividiendo su caja entre sus letras,
+  y se queda con la mas larga: el ancho de una caja se redondea una vez, asi que
+  ese error repartido entre veinte letras pesa veinte veces menos que repartido
+  entre una. Para **pedir** el tamaño de la ventana al abrirla sigue valiendo el
+  9x18 de antes, porque eso es una peticion y el compositor hace lo que quiere.
+- **Solo texto de un solo ancho**: un emoji ocupa dos celdas, y dividir su caja
+  entre sus letras daria una celda del doble de ancha y la mitad de columnas.
+- **Va despues de que FerroUI haya trabajado**, que es cuando las cajas estan
+  medidas; antes del primer fotograma no hay ni una.
+- **Y no hay realimentacion que temer**: lo que mide la ventana lo manda el
+  compositor (`xdg_toplevel.configure`), no el contenido, asi que cambiar la
+  rejilla no cambia la ventana. Si lo mandara el contenido, esto seria un bucle
+  de crecer y encoger.
+- El test (`tests/rejilla_sigue_a_la_ventana.rs`, sway numero 34) **cambia la
+  medida de la salida por el IPC de sway**, porque aqui no hay nadie que
+  arrastre un borde y sway es de mosaico, asi que la ventana la sigue. Y lo que
+  de verdad cierra el camino es el ultimo paso: **`echo $COLUMNS` en bash**. Que
+  la rejilla de dentro diga 158 columnas no sirve de nada si el programa que
+  dibuja sigue creyendo que tiene 80, que es justo lo que pasaba.
