@@ -48,6 +48,8 @@ pub mod anidado;
 pub mod archivos;
 pub mod atlas;
 pub mod cache;
+/// Filas, columnas y rejillas, colocadas por taffy.
+pub mod cajas;
 /// Los canales: por donde se hablan dos ventanas.
 pub mod canal;
 /// Reading ollama's answer while it is still arriving, which is what a
@@ -93,6 +95,7 @@ pub mod revision;
 /// The device, the surface and the pipelines. Only with the `gpu` feature.
 #[cfg(feature = "gpu")]
 pub mod tarjeta;
-/// Una escena anclada al escritorio en vez de abierta como ventana.
+/// Cuadrar un teclado dibujado con coordenadas.
 pub mod teclas;
+/// Una escena anclada al escritorio en vez de abierta como ventana.
 pub mod widget;

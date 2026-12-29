@@ -278,7 +278,7 @@ fn a_scene_is_animated_when_and_only_when_something_in_it_moves() {
 
 /// Every shape in the schema, by name, with its object.
 fn formas_del_esquema() -> Vec<(String, serde_json::Value)> {
-    let e = esquema();
+    let e = esquema_suelto(MAX_ELEMENTOS);
     e["properties"]["elementos"]["items"]["anyOf"]
         .as_array()
         .expect("the schema offers no shapes at all")
@@ -1238,18 +1238,18 @@ fn un_rotulo_que_repite_el_del_boton_de_debajo_se_quita() {
 /// escribir el tamaño, o sea **una escena completa en vez de una cortada**.
 #[test]
 fn el_esquema_acota_los_elementos_a_los_que_caben() {
-    let e = esquema_de(40);
+    let e = esquema_suelto(40);
     assert_eq!(e["properties"]["elementos"]["maxItems"], 40);
     // Nunca por encima de lo que el formato admite, ni por debajo de uno.
     assert_eq!(
-        esquema_de(100_000)["properties"]["elementos"]["maxItems"],
+        esquema_suelto(100_000)["properties"]["elementos"]["maxItems"],
         MAX_ELEMENTOS
     );
-    assert_eq!(esquema_de(0)["properties"]["elementos"]["maxItems"], 1);
+    assert_eq!(esquema_suelto(0)["properties"]["elementos"]["maxItems"], 1);
     // Y lo demas del esquema no cambia por el tope: el orden de las claves es
     // la gramatica, y eso no depende de cuantas formas quepan.
-    let a = esquema_de(10);
-    let b = esquema_de(20);
+    let a = esquema_suelto(10);
+    let b = esquema_suelto(20);
     assert_eq!(a["required"], b["required"]);
     assert_eq!(
         a["properties"]["elementos"]["items"],
@@ -1292,7 +1292,12 @@ fn el_esquema_deja_contestar_una_escena_o_un_no_se() {
     assert_eq!(dos[1]["additionalProperties"], serde_json::json!(false));
     // El tope de elementos sigue valiendo dentro de la alternativa de escena:
     // una puerta nueva no puede soltar la que ya habia.
-    assert_eq!(dos[0]["properties"]["elementos"]["maxItems"], 64);
+    for via in dos[0]["properties"]["elementos"]["anyOf"]
+        .as_array()
+        .unwrap()
+    {
+        assert_eq!(via["maxItems"], 64);
+    }
 }
 
 /// Un «no se» se lee como tal, y **una escena nunca se confunde con uno**.
@@ -1552,7 +1557,7 @@ fn un_juego_nombra_su_juego_y_su_nombre_es_el_marcador() {
 /// un `enum`, o sea que la gramatica no le deja escribir otro.
 #[test]
 fn el_esquema_ofrece_los_juegos_como_un_enum() {
-    let e = esquema();
+    let e = esquema_suelto(MAX_ELEMENTOS);
     let formas = e["properties"]["elementos"]["items"]["anyOf"]
         .as_array()
         .unwrap();
@@ -1609,7 +1614,7 @@ fn una_traza_necesita_su_canal_y_una_grafica_su_serie() {
 
     // En el esquema, «canal» va el último de los obligatorios de una traza:
     // primero la caja, luego lo que enseña.
-    let esq = esquema();
+    let esq = esquema_suelto(MAX_ELEMENTOS);
     let formas = esq["properties"]["elementos"]["items"]["anyOf"]
         .as_array()
         .unwrap();
@@ -1940,4 +1945,91 @@ fn una_escena_en_corto_se_lee_igual() {
     assert_eq!(serde_json::from_str::<Escena>(&corto).unwrap(), es);
     assert!(!corto.contains("grosor"), "{corto}");
     assert!(corto.len() * 2 < serde_json::to_string(&es).unwrap().len());
+}
+
+/// Los tipos que se pueden escribir en esta lista de la gramatica.
+fn tipos_de(lista: &serde_json::Value) -> Vec<String> {
+    lista["items"]["anyOf"]
+        .as_array()
+        .expect("una lista de formas")
+        .iter()
+        .map(|f| f["properties"]["tipo"]["enum"][0].as_str().unwrap().into())
+        .collect()
+}
+
+/// **Un control no se puede escribir con coordenadas**: arriba del todo hay
+/// cajas o hay dibujo, y las teclas solo existen dentro de una caja, donde la
+/// gramatica no tiene ni «x» ni «y» que ofrecer.
+#[test]
+fn la_gramatica_solo_deja_los_controles_dentro_de_una_caja() {
+    let e = esquema_de(40);
+    let vias = e["properties"]["elementos"]["anyOf"].as_array().unwrap();
+    assert_eq!(tipos_de(&vias[0]), crate::cajas::CAJAS);
+    assert!(!tipos_de(&vias[1])
+        .iter()
+        .any(|t| t == "boton" || t == "campo"));
+
+    let mut lista = &vias[0];
+    for hondo in 0..crate::cajas::HONDO {
+        let cajas = lista["items"]["anyOf"].as_array().unwrap();
+        let columna = cajas
+            .iter()
+            .find(|f| f["properties"]["tipo"]["enum"][0] == "columna")
+            .unwrap_or_else(|| panic!("nivel {hondo}"));
+        let hijos = &columna["properties"]["hijos"];
+        let boton = hijos["items"]["anyOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["properties"]["tipo"]["enum"][0] == "boton")
+            .expect("un boton");
+        let suyo = boton["properties"].as_object().unwrap();
+        assert!(!suyo.contains_key("x") && suyo.contains_key("accion"));
+        lista = hijos;
+    }
+    // Y se acaba: en la mas honda ya no caben mas cajas.
+    assert!(!tipos_de(lista).iter().any(|t| t == "columna"));
+}
+
+/// Todo lo que la gramatica deja escribir se puede leer y colocar.
+#[test]
+fn cada_hoja_y_cada_caja_se_leen_con_todos_sus_campos() {
+    let valor = |c: &str| match c {
+        "texto" | "nombre" | "destino" | "valor" => serde_json::json!("n"),
+        "accion" => serde_json::json!("borra"),
+        "color" => serde_json::json!("#ff8800"),
+        "serie" => serde_json::json!("cpu"),
+        "juego" => serde_json::json!("buscaminas"),
+        "de" => serde_json::json!("notas.txt"),
+        "canal" => serde_json::json!("c"),
+        "alfa" => serde_json::json!(1),
+        "columnas" | "ocupa" => serde_json::json!(2),
+        _ => serde_json::json!(20),
+    };
+    for t in crate::cajas::HOJAS {
+        let (no, si) = campos_de_hoja(t);
+        let mut el = serde_json::json!({ "tipo": t.nombre() });
+        for c in no.iter().chain(&si) {
+            el[*c] = valor(c);
+        }
+        // Que tenga nombre propio, y un campo al que apuntar.
+        el["nombre"] = serde_json::json!(t.nombre());
+        if t == Tipo::Boton {
+            el.as_object_mut().unwrap().remove("nombre");
+        }
+        for caja in &crate::cajas::CAJAS[..3] {
+            let mut c = serde_json::json!({ "tipo": caja, "hijos": [el.clone()] });
+            for k in [campos_de_caja(caja).0, campos_de_caja(caja).1].concat() {
+                c[k] = valor(k);
+            }
+            let j = serde_json::json!({
+                "titulo": "t", "fondo": "#000000", "frente": "#ffffff", "ancho": 300, "alto": 300,
+                "elementos": [c, {"tipo":"fila","hijos":[{"tipo":"campo","nombre":"n","texto":""}]}]
+            });
+            let (es, dicho) = Escena::leer_tolerante(&j.to_string())
+                .unwrap_or_else(|e| panic!("{} en {caja}: {e}", t.nombre()));
+            // La tarjeta de la caja, la hoja y el campo.
+            assert_eq!(es.elementos.len(), 3, "{} en {caja}: {dicho:?}", t.nombre());
+        }
+    }
 }

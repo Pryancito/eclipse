@@ -537,7 +537,12 @@ fn revisa(
         palabra: palabra.to_string(),
         // La que se ha DIBUJADO, no la que escribio: con la suya delante y el
         // PNG de la saneada, ve teclas que el JSON no tiene y las «arregla».
-        sobre: es.en_corto().unwrap_or_else(|_| json.to_string()),
+        // Si son cajas, con sus cajas: los sitios los ha puesto Helios.
+        sobre: Escena::arbol(json)
+            .as_ref()
+            .unwrap_or(es)
+            .en_corto()
+            .unwrap_or_else(|_| json.to_string()),
         miradas: vec![mirada],
         revisando: true,
         ..Default::default()

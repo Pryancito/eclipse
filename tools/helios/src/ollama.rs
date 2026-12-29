@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::cajas;
 use crate::escena::{self, Escena, Tipo};
 use crate::plano::{self, Plano};
 
@@ -219,6 +220,24 @@ struct Cargado {
     model: String,
 }
 
+/// Como se le explican las cajas.
+const LAS_CAJAS: &str = "\
+    - **There are two ways to fill «elementos», and what the window IS decides which.** \
+    A window that is USED or READ -- keys, displays, forms, lists, readings -- is LAID \
+    OUT: «elementos» holds boxes, and boxes hold the rest in «hijos». You say what goes \
+    inside what and in which order, and HELIOS WORKS OUT every position and every size, \
+    so there are none to write. A PICTURE is DRAWN: «elementos» holds shapes with \
+    coordinates and no boxes.\n\
+    - The boxes: a «columna» puts its «hijos» one under another, a «fila» side by side, \
+    and a «rejilla» in rows of «columnas» cells, left to right and top to bottom. They go \
+    inside each other, up to three deep. A keypad is ONE «rejilla» with every key in it, \
+    in reading order, never a «fila» per row. «ocupa» makes a child take that many cells, \
+    like a wide key. A «color» on a box draws a card behind it, which is how things that \
+    belong together are shown to; choose one close to «fondo». A «dibujo» is a drawing \
+    among boxes, with coordinates of its own from 0,0.\n\
+    - Leave out «ancho», «alto», «tam», «hueco» and «margen» unless one thing has to be \
+    bigger than it would be: Helios has good ones.\n";
+
 /// The instruction the model works from.
 ///
 /// It names no words of its own. Moebius said on the 26th that «benchmark»,
@@ -227,10 +246,16 @@ struct Cargado {
 /// describes the scene format and hands over whatever was typed. What the
 /// person writes is the only subject.
 pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
+    instruccion_de(palabra, foco_titulo, foco_app, false)
+}
+
+/// `suelta` es para cambiar una escena que ya esta escrita con coordenadas, y
+/// entonces no se le habla de cajas: su gramatica no las tiene.
+fn instruccion_de(palabra: &str, foco_titulo: &str, foco_app: &str, suelta: bool) -> String {
     let mut p = String::new();
     p.push_str(
         "You compose SCENES for Helios, a Wayland client on Eclipse OS. A scene is a window: \
-         a background and a list of shapes. You do not write code and you cannot run anything; \
+         a background and what is in it. You do not write code and you cannot run anything; \
          you describe what is drawn.\n\n\
          Rules:\n\
          - Answer with the scene object alone, matching the schema. No prose, no comments.\n\
@@ -264,8 +289,13 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
         ". Write the unit in the label only if it is the one named here.\n\
          Bind one only where the scene is about measuring: a scene that is not needs no \
          measurement, and plain numbers in it are fine. What you must never do is invent a \
-         number and show it as a reading of this machine.\n\
-         - Coordinates are pixels from the top-left of the scene, and everything must fit \
+         number and show it as a reading of this machine.\n",
+    );
+    if !suelta {
+        p.push_str(LAS_CAJAS);
+    }
+    p.push_str(
+        "- Coordinates are pixels from the top-left of the scene, and everything must fit \
          inside «ancho» x «alto». «x» and «y» are a shape's top-left corner, except in a \
          «texto», where «y» is the BASELINE the letters sit on, as in SVG.\n\
          - **«ancho» and «alto» come LAST, after the elements, so lay the scene out first \
@@ -288,11 +318,17 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
          like the rest: things of one kind share a colour, and another kind has another. \
          Keys that write, keys that operate, the one that clears and the one that \
          finishes are four kinds, not one.\n\
-         - **Line things up.** Keys go in a GRID: every one the same size, the same gap \
-         between them, every row starting at the same «x» and complete, and the grid as \
-         wide as the display above it. No key is there twice. Leave \
-         the same margin on the four sides.\n\
-         - **A scene can be worked, not only looked at.** A «campo» is a DISPLAY: a BOX \
+         - No key is there twice.\n",
+    );
+    if suelta {
+        p.push_str(
+            "- **Line things up.** Keys go in a GRID: every one the same size, the same gap \
+             between them, every row starting at the same «x» and complete, and the grid as \
+             wide as the display above it. Leave the same margin on the four sides.\n",
+        );
+    }
+    p.push_str(
+        "- **A scene can be worked, not only looked at.** A «campo» is a DISPLAY: a BOX \
          that shows what the field called «nombre» holds, as large as fits it and against \
          its right edge, and its «texto» is what that field starts out as. **Write the starting value itself there, like «0»**: the display \
          shows itself, so it needs no hole. A «boton» is a key, with its label inside it, \
@@ -355,7 +391,32 @@ pub fn instruccion(palabra: &str, foco_titulo: &str, foco_app: &str) -> String {
     );
     // Straight from the painter's own tables, so the instruction cannot drift
     // from the schema the model is actually decoded under.
-    for t in Tipo::ALL {
+    let con_sitio: &[Tipo] = if suelta {
+        Tipo::ALL
+    } else {
+        p.push_str("Boxes, which hold others in «hijos»:\n");
+        for c in cajas::CAJAS {
+            let (no, si) = escena::campos_de_caja(c);
+            p.push_str(&format!(
+                "- «{c}»: {}",
+                [no, &["hijos"]].concat().join(", ")
+            ));
+            p.push_str(&format!("; then, if you want them: {}\n", si.join(", ")));
+        }
+        p.push_str("Inside a «columna», a «fila» or a «rejilla», with no coordinates:\n");
+        for t in cajas::HOJAS {
+            let (no, si) = escena::campos_de_hoja(t);
+            p.push_str(&format!(
+                "- «{}»: {}; then, if you want them: {}\n",
+                t.nombre(),
+                no.join(", "),
+                si.join(", ")
+            ));
+        }
+        p.push_str("In a «dibujo», or in a scene that is only a drawing, with coordinates:\n");
+        &cajas::DIBUJOS
+    };
+    for t in con_sitio {
         p.push_str(&format!(
             "- «{}»: {}",
             t.nombre(),
@@ -619,7 +680,15 @@ pub fn generar(
             no_sabe: None,
         });
     }
-    let mut prompt = instruccion(palabra, foco_titulo, foco_app);
+    let sobre_cajas = cajas::hay(&elementos_de(sobre));
+    // Una escena ya escrita con coordenadas y con controles se cambia tal como
+    // esta: la gramatica nueva no la dejaria escribir otra vez.
+    let suelta = !sobre.trim().is_empty() && !sobre_cajas;
+    // Lo que se señalo, si salio de una caja, se retoca en ella.
+    let hoja = retoca
+        .filter(|_| sobre_cajas)
+        .and_then(|c| hoja_de(sobre, c));
+    let mut prompt = instruccion_de(palabra, foco_titulo, foco_app, suelta);
     if !sobre.trim().is_empty() {
         if *revisando {
             prompt.push_str(&crate::revision::mirando_esto(sobre, palabra));
@@ -705,13 +774,17 @@ pub fn generar(
         // escribir escenas, y lo que sale es una etiqueta con la palabra
         // dentro. Una zona NO se puede rendir: lo que se reparte ya lo decidio
         // el plano, y una parte que se raja deja un hueco sin decir por que.
-        "format": if retoca.is_some() {
+        "format": if hoja.is_some() {
+            escena::esquema_de_una_hoja()
+        } else if retoca.is_some() {
             // **UN elemento por toda gramatica**: ver
             // [`escena::esquema_de_un_elemento`]. Asi el modelo no puede tocar
             // los demas ni volver a componer la escena entera.
             escena::esquema_de_un_elemento()
         } else if *rendirse && dentro.is_none() && !*revisando {
             escena::esquema_o_no_se(tope)
+        } else if suelta {
+            escena::esquema_suelto(tope)
         } else {
             // **La puerta del «no se» CERRADA**, que es lo normal: con ella
             // abierta de entrada el modelo se rendia ante «calculadora». La
@@ -1170,10 +1243,18 @@ pub const NO_CABE: &str = "this scene is too big";
 
 /// Cuantos elementos tiene una escena escrita.
 fn cuantos_elementos(json: &str) -> usize {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .and_then(|v| v["elementos"].as_array().map(Vec::len))
-        .unwrap_or(0)
+    cajas::cuantas(&elementos_de(json))
+}
+
+fn elementos_de(json: &str) -> Vec<escena::Elemento> {
+    serde_json::from_str::<Escena>(json).map_or_else(|_| Vec::new(), |es| es.elementos)
+}
+
+/// La hoja de la que salio el elemento `cual` de la escena ya colocada, que es
+/// el numero que manda la ventana al señalar.
+fn hoja_de(sobre: &str, cual: usize) -> Option<usize> {
+    let (es, _) = Escena::leer_tolerante(sobre).ok()?;
+    es.elementos.get(cual)?.hoja
 }
 
 pub fn fichas_de(texto: &str) -> u32 {
@@ -1358,10 +1439,16 @@ pub fn afinado(palabra: &str, sobre: &str) -> String {
 pub fn retoque(palabra: &str, sobre: &str, cual: usize) -> String {
     let paso = palabra.rsplit('|').next().unwrap_or(palabra).trim();
     let suyo = elemento_numero(sobre, cual).unwrap_or_default();
+    // En una escena de cajas el numero cuenta las formas ya colocadas, que no
+    // es como el la ve escrita.
+    let donde = if cajas::hay(&elementos_de(sobre)) {
+        String::new()
+    } else {
+        format!(", number {cual} counting from 0 in «elementos»")
+    };
     format!(
         "\n\nThis scene already exists and is what is on screen:\n\n{sobre}\n\n\
-         The person has POINTED AT one element of it, number {cual} counting \
-         from 0 in «elementos», which is this one:\n\n{suyo}\n\n\
+         The person has POINTED AT one element of it{donde}, which is this one:\n\n{suyo}\n\n\
          CHANGE THAT ELEMENT so that it is: «{paso}». Write THAT ONE ELEMENT \
          again, changed, and nothing else: not the scene, not a list, not the \
          other elements -- they stay exactly as they are and are not yours to \
@@ -1377,6 +1464,17 @@ pub fn retoque(palabra: &str, sobre: &str, cual: usize) -> String {
 /// otro espaciado, y contar llaves a mano es lo que hace
 /// [`escena::recorta_truncada`] porque alli no queda mas remedio.
 fn elemento_numero(sobre: &str, cual: usize) -> Option<String> {
+    if let (Some(mut arbol), Some(h)) = (Escena::arbol(sobre), hoja_de(sobre, cual)) {
+        let suya = cajas::hoja_mut(&mut arbol.elementos, h)?.clone();
+        // En una caja, para que se escriba como lo que es: sin sitio.
+        arbol.elementos = vec![escena::Elemento {
+            tipo: cajas::FILA.into(),
+            hijos: vec![suya],
+            ..Default::default()
+        }];
+        let v: serde_json::Value = serde_json::from_str(&arbol.en_corto().ok()?).ok()?;
+        return serde_json::to_string(&v["elementos"][0]["hijos"][0]).ok();
+    }
     let (es, _) = Escena::leer_tolerante(sobre).ok()?;
     let el = es.elementos.get(cual)?;
     serde_json::to_string(el).ok()
@@ -1390,6 +1488,9 @@ fn elemento_numero(sobre: &str, cual: usize) -> Option<String> {
 pub fn junta_el_retoque(sobre: &str, cual: usize, bruto: &str) -> Result<String, String> {
     let el: crate::escena::Elemento =
         serde_json::from_str(bruto.trim()).map_err(|e| format!("it is not one element: {e}"))?;
+    if let (Some(arbol), Some(h)) = (Escena::arbol(sobre), hoja_de(sobre, cual)) {
+        return arbol.retocada_en_su_caja(h, el);
+    }
     let (es, _) =
         Escena::leer_tolerante(sobre).map_err(|e| format!("the scene it changes: {e}"))?;
     let (nueva, dicho) = es.retocada(cual, el)?;

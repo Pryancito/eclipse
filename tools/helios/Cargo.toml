@@ -103,6 +103,11 @@ lunartext = { path = "../lunartext" }
 # imagenes que se le mandan al modelo (decode_png/encode_png): no es una
 # dependencia nueva en el arbol, es la que ya esta.
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
+# Where things go. The model says «a column: the display, then a grid of
+# four», and taffy works out the rectangles: flexbox and CSS grid, nothing
+# else -- no painter, no events, no platform -- so it builds the same for the
+# two triples this crate is built for.
+taffy = { version = "0.17", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }
 # Scenes in and out: what the model answers and what the cache keeps.
 serde = { version = "1.0", features = ["derive"] }
 # `preserve_order` is not a nicety: the schema in `escena::esquema()` is turned

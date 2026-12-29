@@ -614,6 +614,31 @@ pub struct Elemento {
     /// `crate::canal`). Empty for an element that talks to nobody.
     #[serde(default)]
     pub canal: String,
+    /// `rejilla`: how many cells a row has. See [`crate::cajas`].
+    #[serde(skip_serializing_if = "es_cero")]
+    pub columnas: u32,
+    /// Inside a `rejilla`, how many cells this takes; inside a `fila`, its
+    /// share of the width.
+    #[serde(skip_serializing_if = "es_cero")]
+    pub ocupa: u32,
+    /// `fila`, `columna`, `rejilla`: pixels between one child and the next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hueco: Option<f32>,
+    /// `fila`, `columna`, `rejilla`: pixels around the children.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margen: Option<f32>,
+    /// What a box holds, in order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hijos: Vec<Elemento>,
+    /// Which leaf of the tree this was before it was given a place. Only while
+    /// the scene is in memory: it is how a click on the window finds what the
+    /// model wrote.
+    #[serde(skip)]
+    pub hoja: Option<usize>,
+}
+
+fn es_cero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl Elemento {
@@ -894,7 +919,74 @@ impl Escena {
         Ok((es, dicho))
     }
 
+    /// Lo mismo cuando la escena son cajas: `cual` es la hoja, y lo que
+    /// vuelve es el JSON de la escena con sus cajas, para poder seguir
+    /// cambiandola.
+    pub fn retocada_en_su_caja(&self, cual: usize, mut nuevo: Elemento) -> Result<String, String> {
+        let mut es = self.clone();
+        let vieja = crate::cajas::hoja_mut(&mut es.elementos, cual)
+            .ok_or_else(|| format!("there is no part {cual}"))?;
+        if !vieja.nombre.is_empty() && nuevo.clase() == vieja.clase() {
+            nuevo.nombre.clone_from(&vieja.nombre);
+        }
+        *vieja = nuevo;
+        let json = serde_json::to_string(&es).map_err(|e| e.to_string())?;
+        Escena::leer_tolerante(&json)?;
+        // Lo que no se toco tiene que seguir entero, como en [`Self::retocada`].
+        let hace = |els: &[Elemento]| -> Vec<(String, String)> {
+            crate::cajas::hojas(els)
+                .into_iter()
+                .map(|h| (h.accion, h.destino))
+                .collect()
+        };
+        let (antes, ahora) = (
+            hace(&self.elementos),
+            hace(&Escena::arbol(&json).map_or_else(Vec::new, |a| a.elementos)),
+        );
+        let entera = antes.len() == ahora.len()
+            && (antes.iter().zip(&ahora).enumerate()).all(|(i, (a, b))| i == cual || a == b);
+        if !entera {
+            return Err("the change breaks other parts of the scene".into());
+        }
+        Ok(json)
+    }
+
     pub fn sanear(&mut self) -> Vec<String> {
+        if !crate::cajas::hay(&self.elementos) {
+            return self.sanea(true);
+        }
+        let (arbol, dicho) = self.sanea_el_arbol();
+        *self = crate::cajas::coloca(&arbol, crate::cajas::Medida::Suya);
+        dicho
+    }
+
+    /// Una escena de cajas, saneada **y todavia sin colocar**: es lo que se le
+    /// vuelve a enseñar al modelo y lo que se coloca otra vez cuando la
+    /// ventana cambia de tamaño. `None` si no tiene cajas.
+    pub fn arbol(json: &str) -> Option<Escena> {
+        let mut es: Escena = serde_json::from_str(json).ok()?;
+        crate::cajas::hay(&es.elementos).then(|| es.sanea_el_arbol().0)
+    }
+
+    /// Las hojas se sanean como una escena corriente **antes** de colocar: una
+    /// tecla repetida que se quitara despues dejaria su hueco en la rejilla.
+    fn sanea_el_arbol(&mut self) -> (Escena, Vec<String>) {
+        let mut arbol = std::mem::take(&mut self.elementos);
+        let subida = crate::cajas::la_pantalla_de_un_teclado(&mut arbol);
+        self.elementos = crate::cajas::hojas(&arbol);
+        let mut dicho = self.sanea(false);
+        dicho.extend(subida);
+        let elementos = crate::cajas::poda(arbol, &self.elementos);
+        let es = Escena {
+            elementos,
+            ..self.clone()
+        };
+        (es, dicho)
+    }
+
+    /// `sueltos` es si las formas traen sus coordenadas: las de un arbol no
+    /// las tienen todavia y no hay nada que cuadrarles.
+    fn sanea(&mut self, sueltos: bool) -> Vec<String> {
         let mut dicho = Vec::new();
         if self.titulo.trim().is_empty() {
             self.titulo = "Helios".into();
@@ -921,7 +1013,9 @@ impl Escena {
             ));
             self.elementos.truncate(MAX_ELEMENTOS);
         }
-        dicho.extend(self.quita_los_rotulos_repetidos());
+        if sueltos {
+            dicho.extend(self.quita_los_rotulos_repetidos());
+        }
         // Un nombre es lo que se compara para encontrar las cosas, asi que sin
         // los espacios de alrededor.
         for el in &mut self.elementos {
@@ -958,6 +1052,9 @@ impl Escena {
                 break;
             }
         }
+        if !sueltos {
+            return dicho;
+        }
         dicho.extend(crate::teclas::cuadra(&mut self.elementos));
         // La «y» de un texto es su linea base, y el modelo la usa a veces como
         // si fuera la de arriba: un titulo en y=10 salia cortado por la mitad.
@@ -987,15 +1084,31 @@ impl Escena {
     pub fn en_corto(&self) -> serde_json::Result<String> {
         let vacio = serde_json::to_value(serde_json::from_str::<Elemento>("{}")?)?;
         let mut todo = serde_json::to_value(self)?;
-        if let Some(els) = todo.get_mut("elementos").and_then(|e| e.as_array_mut()) {
+        // Las de dentro de una caja no tienen sitio: un «x» suyo seria un cero
+        // que el modelo creeria que significa algo.
+        fn corta(els: &mut serde_json::Value, vacio: &serde_json::Value, sitio: bool) {
+            let Some(els) = els.as_array_mut() else {
+                return;
+            };
             for el in els.iter_mut().filter_map(|e| e.as_object_mut()) {
+                let tipo = el.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
+                let caja = crate::cajas::CAJAS.contains(&tipo);
+                let dentro = tipo == crate::cajas::DIBUJO;
                 *el = std::mem::take(el)
                     .into_iter()
                     .filter(|(k, v)| {
-                        matches!(k.as_str(), "tipo" | "x" | "y") || vacio.get(k) != Some(v)
+                        k == "tipo"
+                            || (sitio && !caja && matches!(k.as_str(), "x" | "y"))
+                            || vacio.get(k) != Some(v)
                     })
                     .collect();
+                if let Some(h) = el.get_mut("hijos") {
+                    corta(h, vacio, dentro);
+                }
             }
+        }
+        if let Some(els) = todo.get_mut("elementos") {
+            corta(els, &vacio, !crate::cajas::hay(&self.elementos));
         }
         serde_json::to_string(&todo)
     }
@@ -1014,9 +1127,9 @@ impl Escena {
     /// Gemma4, 28-dic: una calculadora de 16 teclas que seguia con otras nueve
     /// a la derecha, todas repetidas; y otra con dos «+» y ningun «*». Por eso,
     /// antes de quitar un signo repetido se mira si falta alguno de los
-    /// cuatro: si falta, es ese.
+    /// cuatro, o la coma de los decimales: si falta, es ese.
     fn teclas_repetidas(&mut self) -> Vec<String> {
-        const SIGNOS: [&str; 4] = ["+", "-", "*", "/"];
+        const SIGNOS: [&str; 5] = ["+", "-", "*", "/", "."];
         let que_es = |el: &Elemento| {
             (el.clase() == Some(Tipo::Boton) && el.accion().is_some()).then(|| {
                 (
@@ -1052,16 +1165,35 @@ impl Escena {
                 .any(|el| el.accion() == Some(Accion::Calcula) && el.destino.trim() == esta.2);
             let falta = SIGNOS
                 .into_iter()
-                .find(|s| !self.elementos.iter().any(|el| escribe(el, s)));
+                .find(|s| {
+                    // La coma, solo hasta aqui: en un teclado escrito dos veces
+                    // la que falta en el primero esta en el segundo, y la suya
+                    // sobrara despues como todas las demas.
+                    let hasta = if *s == "." { n } else { self.elementos.len() };
+                    !self.elementos[..hasta].iter().any(|el| escribe(el, s))
+                })
+                // Sin el cero no es un teclado de numeros al que le falte.
+                .filter(|s| *s != "." || self.elementos.iter().any(|el| escribe(el, "0")));
             match falta {
                 Some(s) if calcula && SIGNOS.contains(&esta.0.as_str()) => {
                     dicho.push(format!(
                         "element {n} was a second «{}» and nothing wrote «{s}», so it is that",
                         esta.0
                     ));
+                    // La coma es una tecla de escribir numeros, y va del color
+                    // de los numeros y no del de las cuentas.
+                    let cifra = (s == ".").then(|| {
+                        self.elementos
+                            .iter()
+                            .find(|el| (0..10).any(|c| escribe(el, &c.to_string())))
+                            .map(|el| el.color.clone())
+                    });
                     let el = &mut self.elementos[n];
                     el.texto = s.into();
                     el.valor = s.into();
+                    if let Some(Some(c)) = cifra {
+                        el.color = c;
+                    }
                     vistas.extend(que_es(&self.elementos[n]));
                 }
                 _ => {
@@ -1991,11 +2123,11 @@ pub fn color(s: &str) -> Option<Rgb> {
 
 /// El contraste minimo entre lo escrito y su fondo: el que pide la WCAG 2.1
 /// (1.4.3) para letra grande, que es la de una ventana de Helios.
-const CONTRASTE: f32 = 3.0;
+pub(crate) const CONTRASTE: f32 = 3.0;
 
 /// El contraste de dos colores, de 1 (iguales) a 21 (negro y blanco), como lo
 /// define la WCAG 2.1.
-fn contraste(a: Rgb, b: Rgb) -> f32 {
+pub(crate) fn contraste(a: Rgb, b: Rgb) -> f32 {
     let luz = |(r, g, b): Rgb| {
         let c = |v: u8| {
             let v = v as f32 / 255.0;
@@ -2024,7 +2156,7 @@ fn signo(v: &str) -> String {
 
 /// `c` aclarado u oscurecido, lo justo para leerse sobre `fondo`: el tono que
 /// eligio el modelo se conserva.
-fn hasta_que_se_lea(c: Rgb, fondo: Rgb) -> Rgb {
+pub(crate) fn hasta_que_se_lea(c: Rgb, fondo: Rgb) -> Rgb {
     let (blanco, negro) = ((255, 255, 255), (0, 0, 0));
     let hacia: Rgb = if contraste(blanco, fondo) >= contraste(negro, fondo) {
         blanco
@@ -2072,6 +2204,7 @@ fn campo(nombre: &str) -> serde_json::Value {
             json!({ "type": "array", "minItems": 3, "maxItems": MAX_PUNTOS, "items": par() })
         }
         "serie" => json!({ "type": "string", "enum": series }),
+        "columnas" | "ocupa" => json!({ "type": "integer", "minimum": 1, "maximum": 12 }),
         "muestras" => json!({ "type": "integer", "minimum": 0, "maximum": MAX_MUESTRAS }),
         "giro" => json!({ "type": "number", "minimum": -MAX_GIRO, "maximum": MAX_GIRO }),
         "centro" => par(),
@@ -2133,11 +2266,13 @@ fn campo(nombre: &str) -> serde_json::Value {
 /// que acababa en `{"tipo": "boton", "x": 685, "y` y de la que no se dibujo
 /// nada.
 pub fn recorta_truncada(bruto: &str) -> Option<String> {
-    let mut hondo = 0i32;
+    // Lo que hay abierto, para cerrarlo en orden: una caja puede tener otras
+    // dentro, y el corte cae en la mas honda.
+    let mut abiertos: Vec<char> = Vec::new();
     let mut en_cadena = false;
     let mut escapado = false;
-    // El final del ultimo elemento entero: donde un objeto DENTRO del array
-    // de elementos se cerro. El raiz es 1, el array 2, cada elemento 3.
+    // El final del ultimo elemento entero (un objeto que se cerro DENTRO de un
+    // array) y lo que quedaba abierto entonces.
     let mut ultimo = None;
     for (i, c) in bruto.char_indices() {
         if en_cadena {
@@ -2152,18 +2287,20 @@ pub fn recorta_truncada(bruto: &str) -> Option<String> {
         }
         match c {
             '"' => en_cadena = true,
-            '{' | '[' => hondo += 1,
+            '{' => abiertos.push('}'),
+            '[' => abiertos.push(']'),
             '}' | ']' => {
-                if c == '}' && hondo == 3 {
-                    ultimo = Some(i + c.len_utf8());
+                abiertos.pop();
+                if c == '}' && abiertos.last() == Some(&']') {
+                    ultimo = Some((i + c.len_utf8(), abiertos.clone()));
                 }
-                hondo -= 1;
             }
             _ => {}
         }
     }
-    let corte = ultimo?;
-    Some(format!("{}]}}", &bruto[..corte]))
+    let (corte, abiertos) = ultimo?;
+    let cierres: String = abiertos.iter().rev().collect();
+    Some(format!("{}{cierres}", &bruto[..corte]))
 }
 
 /// El esquema con el tope de elementos que QUEPA en la ventana del modelo.
@@ -2308,35 +2445,116 @@ pub fn lee_no_se(bruto: &str) -> Option<Rendicion> {
 /// Es lo que va dentro de `elementos` en [`esquema_de`] **y, solo, el esquema
 /// con el que se le pide UN elemento** para retocar el que se señalo: ver
 /// [`esquema_de_un_elemento`].
-fn formas() -> Vec<serde_json::Value> {
-    use serde_json::{json, Map, Value};
+fn formas(cuales: &[Tipo]) -> Vec<serde_json::Value> {
+    cuales
+        .iter()
+        .map(|t| {
+            let sobran = [t.opcionales(), t.control()].concat();
+            objeto(t.nombre(), t.obligatorios(), &sobran, None)
+        })
+        .collect()
+}
 
-    let forma = |t: Tipo| -> Value {
-        let mut props: Map<String, Value> = Map::new();
-        // One value, so the grammar settles which shape this is on the very
-        // first key and the rest of the object is that shape's alone.
-        props.insert(
-            "tipo".into(),
-            json!({ "type": "string", "enum": [t.nombre()] }),
-        );
-        for c in t
-            .obligatorios()
-            .iter()
-            .chain(t.opcionales())
-            .chain(t.control())
-        {
-            props.insert((*c).into(), campo(c));
-        }
-        let mut req: Vec<&str> = vec!["tipo"];
-        req.extend_from_slice(t.obligatorios());
-        json!({
-            "type": "object",
-            "required": req,
-            "additionalProperties": false,
-            "properties": Value::Object(props)
+/// Un objeto de la gramatica: su «tipo», lo que no puede faltar y lo que si.
+///
+/// One value in «tipo», so the grammar settles which shape this is on the very
+/// first key and the rest of the object is that shape's alone.
+fn objeto(
+    tipo: &str,
+    obligatorios: &[&str],
+    opcionales: &[&str],
+    hijos: Option<serde_json::Value>,
+) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
+    let mut props: Map<String, Value> = Map::new();
+    props.insert("tipo".into(), json!({ "type": "string", "enum": [tipo] }));
+    for c in obligatorios {
+        props.insert((*c).into(), campo(c));
+    }
+    let mut req: Vec<&str> = vec!["tipo"];
+    req.extend_from_slice(obligatorios);
+    // Lo que lleva dentro va detras de lo suyo y delante de lo que puede
+    // faltar: la gramatica escribe antes lo obligatorio.
+    if let Some(h) = hijos {
+        props.insert("hijos".into(), h);
+        req.push("hijos");
+    }
+    for c in opcionales {
+        props.insert((*c).into(), campo(c));
+    }
+    json!({
+        "type": "object",
+        "required": req,
+        "additionalProperties": false,
+        "properties": Value::Object(props)
+    })
+}
+
+/// Lo que una hoja puede decir dentro de una caja: lo suyo **menos el sitio y
+/// el movimiento**, que ahi los pone Helios. El tamaño queda como opcion y es
+/// un minimo.
+pub fn campos_de_hoja(t: Tipo) -> (Vec<&'static str>, Vec<&'static str>) {
+    let ya_no = [
+        "x", "y", "ancho", "alto", "radio", "giro", "centro", "vaiven", "amplitud", "periodo",
+    ];
+    let queda = |v: &[&'static str]| -> Vec<&'static str> {
+        v.iter().copied().filter(|c| !ya_no.contains(c)).collect()
+    };
+    let mut sobran = queda(t.opcionales());
+    sobran.extend(queda(t.control()));
+    if t != Tipo::Texto {
+        sobran.extend(["ancho", "alto"]);
+    }
+    sobran.push("ocupa");
+    (queda(t.obligatorios()), sobran)
+}
+
+fn hojas_de_caja() -> Vec<serde_json::Value> {
+    crate::cajas::HOJAS
+        .iter()
+        .map(|&t| {
+            let (faltar_no, sobran) = campos_de_hoja(t);
+            objeto(t.nombre(), &faltar_no, &sobran, None)
+        })
+        .collect()
+}
+
+/// Lo que se puede decir de una caja, por su nombre.
+pub fn campos_de_caja(tipo: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match tipo {
+        crate::cajas::REJILLA => (
+            &["columnas"],
+            &["color", "radio", "hueco", "margen", "ocupa"],
+        ),
+        crate::cajas::DIBUJO => (&[], &["ocupa"]),
+        _ => (&[], &["color", "radio", "hueco", "margen", "ocupa"]),
+    }
+}
+
+/// Las cajas, con `hondo` niveles de cajas dentro. Escritas una dentro de otra
+/// y no con una referencia a si mismas: asi acaban, y la gramatica con ellas.
+fn cajas(hondo: usize, tope: usize) -> Vec<serde_json::Value> {
+    let mut dentro = hojas_de_caja();
+    if hondo > 1 {
+        dentro.extend(cajas(hondo - 1, tope));
+    }
+    let lista = |de: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "type": "array", "minItems": 1, "maxItems": tope, "items": { "anyOf": de }
         })
     };
-    Tipo::ALL.iter().map(|t| forma(*t)).collect()
+    crate::cajas::CAJAS
+        .iter()
+        .map(|&c| {
+            let hijos = if c == crate::cajas::DIBUJO {
+                formas(&crate::cajas::DIBUJOS)
+            } else {
+                dentro.clone()
+            };
+            let (no, si) = campos_de_caja(c);
+            objeto(c, no, si, Some(lista(hijos)))
+        })
+        .collect()
 }
 
 /// **La gramatica con la que se le pide UN SOLO elemento**, el que se señalo.
@@ -2352,13 +2570,50 @@ fn formas() -> Vec<serde_json::Value> {
 /// Y de paso es lo mas barato que hay: un elemento son unas 45 fichas, contra
 /// las dos mil de una escena.
 pub fn esquema_de_un_elemento() -> serde_json::Value {
-    serde_json::json!({ "anyOf": formas() })
+    serde_json::json!({ "anyOf": formas(Tipo::ALL) })
 }
 
-pub fn esquema_de(tope: usize) -> serde_json::Value {
-    use serde_json::{json, Map, Value};
+/// El de una hoja de una caja, que es lo que se escribe al retocar una.
+pub fn esquema_de_una_hoja() -> serde_json::Value {
+    serde_json::json!({ "anyOf": hojas_de_caja() })
+}
 
-    let formas: Vec<Value> = formas();
+/// La gramatica de una escena nueva: **o cajas, o un dibujo**.
+///
+/// Se distinguen en el primer «tipo», y no se mezclan arriba del todo: un
+/// dibujo con coordenadas al lado de unas cajas que todavia no tienen sitio
+/// caeria encima de ellas. Para eso esta «dibujo», que es una caja mas. Los
+/// controles SOLO existen dentro de una caja, asi que un teclado no se puede
+/// escribir con coordenadas aunque el modelo quiera.
+pub fn esquema_de(tope: usize) -> serde_json::Value {
+    let tope = tope.clamp(1, MAX_ELEMENTOS);
+    escena_con(serde_json::json!({
+        "anyOf": [
+            {
+                "type": "array", "minItems": 1, "maxItems": tope,
+                "items": { "anyOf": cajas(crate::cajas::HONDO, tope) }
+            },
+            {
+                "type": "array", "minItems": 1, "maxItems": tope,
+                "items": { "anyOf": formas(&crate::cajas::DIBUJOS) }
+            }
+        ]
+    }))
+}
+
+/// La de una escena que YA esta escrita con coordenadas, controles incluidos:
+/// una de varias zonas juntas, que se afina como esta.
+pub fn esquema_suelto(tope: usize) -> serde_json::Value {
+    escena_con(serde_json::json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": tope.clamp(1, MAX_ELEMENTOS),
+        "items": { "anyOf": formas(Tipo::ALL) }
+    }))
+}
+
+fn escena_con(elementos: serde_json::Value) -> serde_json::Value {
+    use serde_json::{json, Map, Value};
 
     let lado = || json!({ "type": "integer", "minimum": MIN_LADO, "maximum": MAX_LADO });
     let col = || json!({ "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" });
@@ -2372,15 +2627,7 @@ pub fn esquema_de(tope: usize) -> serde_json::Value {
     raiz.insert("titulo".into(), json!({ "type": "string" }));
     raiz.insert("fondo".into(), col());
     raiz.insert("frente".into(), col());
-    raiz.insert(
-        "elementos".into(),
-        json!({
-            "type": "array",
-            "minItems": 1,
-            "maxItems": tope.clamp(1, MAX_ELEMENTOS),
-            "items": { "anyOf": formas }
-        }),
-    );
+    raiz.insert("elementos".into(), elementos);
     raiz.insert("ancho".into(), lado());
     raiz.insert("alto".into(), lado());
     json!({
