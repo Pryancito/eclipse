@@ -3,7 +3,10 @@
 //! for room, and a writer with no reader gets `SIGPIPE` with its
 //! `EPIPE`.
 
-use super::{after_write_error, grows_past_fsize, sigpipe_due, AfterWriteError, LxError};
+use super::{
+    after_write_error, grows_past_fsize, sigpipe_after_partial, sigpipe_due, AfterWriteError,
+    LxError,
+};
 
 #[test]
 fn the_calls_that_write_a_file_send_sigxfsz_with_efbig() {
@@ -107,4 +110,28 @@ fn a_single_byte_already_out_is_still_a_partial_write() {
         after_write_error(LxError::EAGAIN, false, 0),
         AfterWriteError::Fail
     );
+}
+
+/// gVisor `PipeTest.BlockPartialWriteClosed`: a blocking write bigger than
+/// the pipe fills it, the reader closes, and the write returns what went in
+/// AND raises `SIGPIPE` (`pipe_write` signals on `!pipe->readers` before
+/// choosing between `-EPIPE` and the count). The next write is the plain
+/// `EPIPE` + `SIGPIPE`: two signals in all. Only a pipe: a unix or TCP
+/// stream that already sent some bytes returns them with no signal.
+#[test]
+fn a_pipe_write_cut_short_by_the_readers_leaving_still_sends_sigpipe() {
+    assert_eq!(
+        after_write_error(LxError::EPIPE, true, 65536),
+        AfterWriteError::Partial
+    );
+    assert!(sigpipe_after_partial(LxError::EPIPE, true));
+    assert!(
+        !sigpipe_after_partial(LxError::EPIPE, false),
+        "socket: no signal after bytes went"
+    );
+    assert!(
+        !sigpipe_after_partial(LxError::EAGAIN, true),
+        "a non-blocking short write is no broken pipe"
+    );
+    assert!(!sigpipe_after_partial(LxError::EINTR, true));
 }

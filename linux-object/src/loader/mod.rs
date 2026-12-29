@@ -580,12 +580,14 @@ impl LinuxElfLoader {
         path: String,
     ) -> LxResult<Loaded> {
         let view = KernelView::of(vmo)?;
+        let execfn = path.clone();
         self.load_impl(
             vmar,
             view.bytes(),
             args,
             envs,
             path,
+            &execfn,
             0,
             Some(vmo),
             None,
@@ -604,6 +606,7 @@ impl LinuxElfLoader {
         envs: Vec<String>,
         path: String,
     ) -> LxResult<Loaded> {
+        let execfn = path.clone();
         match &image.head {
             Some(head) => self.load_impl(
                 vmar,
@@ -611,6 +614,7 @@ impl LinuxElfLoader {
                 args,
                 envs,
                 path,
+                &execfn,
                 0,
                 Some(&image.vmo),
                 Some(image.len),
@@ -662,6 +666,9 @@ impl LinuxElfLoader {
         args: Vec<String>,
         envs: Vec<String>,
         path: String,
+        // What `AT_EXECFN` names: the file `execve` was given, the same at
+        // every level of a `#!` chain (see `ProcInitInfo::push_at_execfn`).
+        execfn: &str,
         recursion: u8,
         image: Option<&Arc<VmObject>>,
         file_len: Option<usize>,
@@ -759,6 +766,7 @@ impl LinuxElfLoader {
                 new_args,
                 envs,
                 interp_path,
+                execfn,
                 recursion + 1,
                 Some(&interp_vmo),
                 None,
@@ -1066,9 +1074,9 @@ impl LinuxElfLoader {
                 },
             };
             let init_stack = if abi.is_32bit() {
-                info.push_at_32(sp)
+                info.push_at_32_execfn(sp, execfn)
             } else {
-                info.push_at(sp)
+                info.push_at_execfn(sp, execfn)
             };
             stack_vmo.write(self.stack_pages * PAGE_SIZE - init_stack.len(), &init_stack)?;
             sp -= init_stack.len();
@@ -1269,8 +1277,8 @@ impl LinuxElfLoader {
                 info.push_at_freebsd(sp, &fbsd)
             }
             // A 32-bit program reads the same table in 4-byte words.
-            _ if abi.is_32bit() => info.push_at_32(sp),
-            _ => info.push_at(sp),
+            _ if abi.is_32bit() => info.push_at_32_execfn(sp, execfn),
+            _ => info.push_at_execfn(sp, execfn),
         };
         stack_vmo.write(self.stack_pages * PAGE_SIZE - init_stack.len(), &init_stack)?;
         sp -= init_stack.len();

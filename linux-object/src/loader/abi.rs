@@ -19,7 +19,21 @@ pub struct ProcInitInfo {
 impl ProcInitInfo {
     /// push process init information into stack
     pub fn push_at(&self, stack_top: usize) -> Stack {
-        self.push_at_width(stack_top, 8)
+        self.push_at_width(stack_top, 8, None)
+    }
+
+    /// [`Self::push_at`] with `AT_EXECFN` naming `execfn`, the pathname
+    /// `execve` was given (`bprm->filename`), rather than `argv[0]`.
+    ///
+    /// Linux copies the filename onto the new stack first and points
+    /// `AT_EXECFN` at that copy (`bprm->exec`); a `#!` script changes the
+    /// interpreter and the arguments but not `bprm->exec`, so a script's
+    /// `AT_EXECFN` is the script as the caller named it, never its
+    /// interpreter, and a program run with any `argv[0]` still sees the file
+    /// it was run from. `getauxval(AT_EXECFN)` is how a program finds itself
+    /// without `/proc` (gVisor `ExecTest.ExecFn`).
+    pub fn push_at_execfn(&self, stack_top: usize, execfn: &str) -> Stack {
+        self.push_at_width(stack_top, 8, Some(execfn))
     }
 
     /// The same initial stack for a 32-bit (i386) process: every word of
@@ -36,13 +50,15 @@ impl ProcInitInfo {
     /// loader, so the truncation to `u32` is a narrowing of the word and not
     /// of the value. The debug assertion in [`Stack::push_u32_slice`] is
     /// there to say so out loud if that ever stops being true.
-    pub fn push_at_32(&self, stack_top: usize) -> Stack {
-        self.push_at_width(stack_top, 4)
+    ///
+    /// `AT_EXECFN` names `execfn`, as in [`Self::push_at_execfn`].
+    pub fn push_at_32_execfn(&self, stack_top: usize, execfn: &str) -> Stack {
+        self.push_at_width(stack_top, 4, Some(execfn))
     }
 
-    /// [`Self::push_at`] and [`Self::push_at_32`]: `word` is the width of one
+    /// [`Self::push_at`] and [`Self::push_at_32_execfn`]: `word` is the width of one
     /// word of the pointer table, in bytes.
-    fn push_at_width(&self, stack_top: usize, word: usize) -> Stack {
+    fn push_at_width(&self, stack_top: usize, word: usize, execfn: Option<&str>) -> Stack {
         // We will build the stack from top to bottom.
         // The strings and random bytes go first (highest addresses).
         //
@@ -54,7 +70,8 @@ impl ProcInitInfo {
         // empty argv before it ever gets here, but this is a `pub fn` and
         // indexing `args[0]` on an empty vector is a kernel panic, not an
         // error -- so name the empty case rather than rely on the caller.
-        let execfn: &str = self.args.first().map(|s| s.as_str()).unwrap_or("");
+        let execfn: &str =
+            execfn.unwrap_or_else(|| self.args.first().map(|s| s.as_str()).unwrap_or(""));
         let table_entries = 1 + self.args.len() + 1 + self.envs.len() + 1 + self.auxv.len() * 2 + 6;
         let strings: usize = execfn.len()
             + 1
@@ -294,7 +311,7 @@ impl Stack {
     }
 
     /// The same table as [`Self::push_usize_slice`], as the 4-byte words a
-    /// 32-bit process reads: see [`ProcInitInfo::push_at_32`].
+    /// 32-bit process reads: see [`ProcInitInfo::push_at_32_execfn`].
     fn push_u32_slice(&mut self, vs: &[usize]) {
         let words: Vec<u32> = vs
             .iter()
@@ -984,6 +1001,37 @@ mod initial_stack_tests {
             .expect("AT_EXECFN must always be supplied")
             .1;
         assert_eq!(img.cstr(execfn), "/usr/bin/gzdoom");
+    }
+
+    /// gVisor `ExecTest.ExecFn`: `AT_EXECFN` is the pathname `execve` was
+    /// given (`bprm->exec`), not `argv[0]`. For a `#!` script the loader
+    /// hands the interpreter's stack an `argv` that starts with the
+    /// interpreter, and the script, as the caller named it, is what
+    /// `AT_EXECFN` must still say.
+    #[test]
+    fn at_execfn_is_the_file_execve_was_given_not_argv0() {
+        let info = ProcInitInfo {
+            args: ["/tmp/link", "PrintExecFn", "./script"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            envs: Vec::new(),
+            auxv: BTreeMap::new(),
+        };
+        let stack = info.push_at_execfn(TOP, "./script");
+        let bytes = stack.to_vec();
+        let img = Image {
+            sp: TOP - bytes.len(),
+            bytes,
+        };
+        let (_, args, _, auxv) = img.decode();
+        let execfn = auxv
+            .iter()
+            .find(|(k, _)| *k == AT_EXECFN as usize)
+            .unwrap()
+            .1;
+        assert_eq!(img.cstr(execfn), "./script");
+        assert_eq!(args[0], "/tmp/link", "argv is left as the loader built it");
     }
 
     #[test]
