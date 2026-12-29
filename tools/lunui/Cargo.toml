@@ -80,6 +80,10 @@ url = "2"
 # way a look is verified in this container, which has no desktop and no card.
 # `default-features = false` drops HarfBuzz, which is the default there.
 ferroui-headless = { version = "~0.6", default-features = false }
+# `zwlr_virtual_pointer_v1`, para mover y pulsar un raton **de verdad** dentro
+# de sway en los tests: sin esto un clic solo se podria simular llamando a
+# nuestro propio codigo, que es justo lo que no prueba nada.
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 # fontique, which `ferroui-vello` reaches, must not drag fontconfig: see
 # `vendor/fontique/LEEME-ECLIPSE.md` for the measurements. Without this patch

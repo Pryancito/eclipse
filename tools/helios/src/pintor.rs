@@ -185,6 +185,11 @@ pub fn pintar<L: Lienzo + ?Sized>(cv: &mut L, es: &Escena, m: &Medidas, est: &Es
         if !est.se_ve(el) {
             continue;
         }
+        // Los que hace LunUI van en su capa, encima de todo esto.
+        if est.son_de_lunui() && crate::controles::es_uno(el) {
+            crate::controles::debajo(cv, el, n, est, piel);
+            continue;
+        }
         let c = color(&el.color).unwrap_or(frente);
         let a = el.alfa.clamp(0.0, 1.0);
         let (dx, dy) = desplazamiento(el, t);

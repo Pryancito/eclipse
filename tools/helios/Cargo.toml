@@ -27,7 +27,12 @@ gpu = [
     "dep:bytemuck",
     "dep:raw-window-handle",
     "wayland-backend/client_system",
+    "lunui",
 ]
+# The controls of a scene made with LunUI, Eclipse's own interface library:
+# `src/mandos.rs`. Part of `gpu` because the two belong to the same binary, the
+# window; `heliosd` draws nothing and pays for neither.
+lunui = ["dep:lunui", "dep:ferroui-headless"]
 # Helios as a Wayland SERVER: the nested compositor, the other half of what
 # Moebius asked for («cliente/servidor de Wayland»). Off by default and in a
 # binary of its own, so the three do not drag each other's dependencies:
@@ -85,6 +90,12 @@ required-features = ["compositor"]
 [[bin]]
 name = "heliosd"
 path = "src/bin/heliosd.rs"
+
+# Los controles de LunUI, usados sin pantalla. Va en su propio programa porque
+# LunUI vive en el hilo que lo arranca.
+[[test]]
+name = "mandos"
+required-features = ["lunui"]
 
 [dependencies]
 libc = "0.2"
@@ -148,6 +159,12 @@ raw-window-handle = { version = "0.6", optional = true }
 # las mayusculas de una caja de escribir. Abre libxkbcommon con dlopen, asi que
 # no pide ningun `-dev` para compilar.
 xkbcommon-dl = "0.4"
+# LunUI (`tools/lunui`): the controls. And the windowless platform of FerroUI,
+# which is how they live INSIDE a Helios window: it paints them into memory and
+# takes the mouse and the keys Helios hands it. `default-features = false` drops
+# HarfBuzz, which is C++.
+lunui = { path = "../lunui", optional = true }
+ferroui-headless = { version = "~0.6", default-features = false, optional = true }
 # The Wayland protocols the client speaks: xdg-shell for the window,
 # wlr-layer-shell for the box, and foreign-toplevel to know what is focused.
 wayland-client = "0.31"
@@ -188,9 +205,16 @@ gbm = { version = "0.18", default-features = false, features = [
     "drm-support",
 ], optional = true }
 
+# LunUI needs it, and a patch only counts in the crate that is being built: see
+# `vendor/fontique/LEEME-ECLIPSE.md`.
+[patch.crates-io]
+fontique = { path = "../../vendor/fontique" }
+
 [profile.release]
 opt-level = 3
-lto = true
+# «thin» and not the whole program at once: with LunUI inside, the single-unit
+# build of `ferroui-base` alone went past 6 GB and the kernel killed it.
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 # Symbols + line tables, NOT stripped, for the same reason as lunarbar: these
@@ -198,3 +222,9 @@ panic = "abort"
 # screen, and an unsymbolizable address is a round trip lost.
 debug = 1
 strip = false
+
+# Ours keep one unit and their line tables; what comes from outside is compiled
+# in pieces and without them, for the same 6 GB.
+[profile.release.package."*"]
+codegen-units = 16
+debug = false

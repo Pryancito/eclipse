@@ -71,6 +71,7 @@ pub mod ajustes;
 pub mod catalogo;
 pub mod deshacer;
 pub mod esquema;
+pub mod fondos;
 pub mod instruccion;
 pub mod lentitud;
 pub mod modelo;

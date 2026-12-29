@@ -59,6 +59,11 @@ pub struct Grafico {
     buf_vertices: Buf,
     buf_letras: Buf,
     cuadro: Cuadro,
+    /// Los controles de LunUI, que llegan pintados: su tuberia, como se le da
+    /// una imagen y la que hay ahora, con lo que mide.
+    tuberia_capa: wgpu::RenderPipeline,
+    disposicion_capa: wgpu::BindGroupLayout,
+    capa: Option<(wgpu::Texture, wgpu::BindGroup, (u32, u32))>,
     /// What the card is, for the line Helios says when the window opens.
     pub nombre: String,
 }
@@ -368,19 +373,44 @@ impl Grafico {
             push_constant_ranges: &[],
         });
 
-        let mezcla = Some(wgpu::BlendState::ALPHA_BLENDING);
-        let destino = [Some(wgpu::ColorTargetState {
-            format: formato,
-            blend: mezcla,
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
+        let disposicion_capa =
+            dispositivo.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("capa"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+        let con_capa = dispositivo.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("capa"),
+            bind_group_layouts: &[&disposicion_vista, &disposicion_capa],
+            push_constant_ranges: &[],
+        });
+
         let tuberia = |etiqueta: &str,
                        disposicion: &wgpu::PipelineLayout,
                        vs: &str,
                        fs: &str,
                        paso: wgpu::VertexStepMode,
                        zancada: u64,
-                       atributos: &[wgpu::VertexAttribute]| {
+                       atributos: &[wgpu::VertexAttribute],
+                       mezcla: wgpu::BlendState| {
+            let destino = [Some(wgpu::ColorTargetState {
+                format: formato,
+                blend: Some(mezcla),
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            let vertices = [wgpu::VertexBufferLayout {
+                array_stride: zancada,
+                step_mode: paso,
+                attributes: atributos,
+            }];
             dispositivo.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(etiqueta),
                 layout: Some(disposicion),
@@ -388,11 +418,7 @@ impl Grafico {
                     module: &modulo,
                     entry_point: Some(vs),
                     compilation_options: Default::default(),
-                    buffers: &[wgpu::VertexBufferLayout {
-                        array_stride: zancada,
-                        step_mode: paso,
-                        attributes: atributos,
-                    }],
+                    buffers: if atributos.is_empty() { &[] } else { &vertices },
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -427,6 +453,7 @@ impl Grafico {
             wgpu::VertexStepMode::Instance,
             std::mem::size_of::<Forma>() as u64,
             &ATRIBUTOS_FORMA,
+            wgpu::BlendState::ALPHA_BLENDING,
         );
         let tuberia_malla = tuberia(
             "malla",
@@ -436,6 +463,7 @@ impl Grafico {
             wgpu::VertexStepMode::Vertex,
             std::mem::size_of::<Vertice>() as u64,
             &ATRIBUTOS_MALLA,
+            wgpu::BlendState::ALPHA_BLENDING,
         );
         let tuberia_letras = tuberia(
             "letras",
@@ -445,6 +473,18 @@ impl Grafico {
             wgpu::VertexStepMode::Instance,
             std::mem::size_of::<Letra>() as u64,
             &ATRIBUTOS_LETRA,
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+
+        let tuberia_capa = tuberia(
+            "capa",
+            &con_capa,
+            "vs_capa",
+            "fs_capa",
+            wgpu::VertexStepMode::Vertex,
+            0,
+            &[],
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
 
         let buf_formas = Buf::nuevo(&dispositivo, 64 * 1024);
@@ -470,6 +510,9 @@ impl Grafico {
             buf_vertices,
             buf_letras,
             cuadro: Cuadro::default(),
+            tuberia_capa,
+            disposicion_capa,
+            capa: None,
             nombre,
         };
         g.multimuestra = Some(g.crea_multimuestra());
@@ -568,6 +611,56 @@ impl Grafico {
         self.multimuestra = Some(self.crea_multimuestra());
     }
 
+    /// La capa de los controles, que va encima de todo lo demas hasta que
+    /// llegue otra: RGBA con el alfa ya multiplicado.
+    pub fn pon_la_capa(&mut self, capa: &[u8], w: u32, h: u32) {
+        let lado = self.dispositivo.limits().max_texture_dimension_2d;
+        if w == 0 || h == 0 || w.max(h) > lado || capa.len() < (w * h * 4) as usize {
+            return;
+        }
+        let tam = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        if self.capa.as_ref().is_none_or(|(_, _, t)| *t != (w, h)) {
+            let textura = self.dispositivo.create_texture(&wgpu::TextureDescriptor {
+                label: Some("capa"),
+                size: tam,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let vista = textura.create_view(&wgpu::TextureViewDescriptor::default());
+            let grupo = self
+                .dispositivo
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("capa"),
+                    layout: &self.disposicion_capa,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&vista),
+                    }],
+                });
+            self.capa = Some((textura, grupo, (w, h)));
+        }
+        if let Some((textura, _, _)) = &self.capa {
+            self.cola.write_texture(
+                textura.as_image_copy(),
+                capa,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                tam,
+            );
+        }
+    }
+
     /// Draw one frame of `es` and put it on screen.
     ///
     /// `false` means the frame was not drawn and the caller should fall back
@@ -654,6 +747,11 @@ impl Grafico {
                         paso.draw(0..6, a..b);
                     }
                 }
+            }
+            if let (Some((_, grupo, _)), true) = (&self.capa, est.son_de_lunui()) {
+                paso.set_pipeline(&self.tuberia_capa);
+                paso.set_bind_group(1, grupo, &[]);
+                paso.draw(0..3, 0..1);
             }
         }
         self.cola.submit(Some(orden.finish()));

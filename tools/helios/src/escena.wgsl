@@ -187,3 +187,26 @@ fn fs_letra(s: SalidaLetra) -> @location(0) vec4<f32> {
     }
     return vec4<f32>(s.color.rgb, s.color.a * cob);
 }
+
+// ------------------------------------------------------------------ capa ---
+
+// The controls, which LunUI hands over already painted: one texel per pixel,
+// alpha already multiplied. A triangle that covers the window and a fetch with
+// no sampler, so nothing is filtered and nothing can blur.
+
+@group(1) @binding(0) var capa: texture_2d<f32>;
+
+@vertex
+fn vs_capa(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let u = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(u.x * 2.0 - 1.0, 1.0 - u.y * 2.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_capa(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let q = vec2<i32>(p.xy);
+    if (any(q >= vec2<i32>(textureDimensions(capa)))) {
+        discard;
+    }
+    return textureLoad(capa, q, 0);
+}

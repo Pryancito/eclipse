@@ -23,7 +23,7 @@ use crate::esquema::MOTIVOS;
 /// `programas` son los nombres instalados, los mismos que van en la gramatica.
 /// `lang` es el idioma de la sesion, que decide en que lengua tiene que
 /// escribir lo que ha entendido.
-pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
+pub fn de(peticion: &str, programas: &[String], imagenes: &[String], lang: Lang) -> String {
     let mut s = String::new();
     s.push_str(
         "You are LunarAI, the assistant of the Eclipse OS desktop. The person \
@@ -40,6 +40,40 @@ pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
          labwc's own theme.\n",
         TEMAS.join(", ")
     ));
+    s.push_str(
+        // La frontera entre «tema» y los tres «fondo»: sin decirla, «ponlo
+        // oscuro» y «pon el fondo azul» acaban en la misma accion. El tema
+        // cambia el escritorio entero (y con el el fondo); un fondo propio
+        // cambia SOLO el fondo y lo deja puesto con cualquier tema.
+        // **«escrito como #rrggbb» se lee como «solo valen los colores que se
+        // dicen en hexadecimal»**: con esa frase sola, gemma4 contesto a «pon
+        // el fondo blanco» que no podia, «solo colores hexadecimales o
+        // imagenes predefinidas». Cualquier color se puede: lo que hay que
+        // decirle no es la forma, es que lo TRADUZCA el, y con ejemplos.
+        "- «fondo_de_color»: paint the background a FLAT COLOUR. Any colour \
+         they name works: YOU write it in hexadecimal, as «#rrggbb» and \
+         nothing else. White is «#ffffff», black «#000000», dark blue \
+         «#102030». If they name a colour, this is the action: never say you \
+         cannot do a colour.\n",
+    );
+    if !imagenes.is_empty() {
+        s.push_str(&format!(
+            "- «fondo_de_imagen»: put one of the pictures THIS MACHINE HAS on \
+             the background. Only these, spelled exactly like this: {}.\n  \
+             **If the picture they name is not in that list, do not use a \
+             different one.** Answer «lo_que_no_puedo» with \
+             «esa_imagen_no_esta_en_la_maquina». A background they did not \
+             ask for is worse than no background.\n",
+            imagenes.join(", ")
+        ));
+    }
+    s.push_str(
+        "- «fondo_del_tema»: put the background back to the one the look \
+         draws, which is what the machine ships with.\n\
+         \x20 A request about how the desktop LOOKS in general («make it \
+         dark», «make it pretty») is «tema», not a background: the look \
+         changes the panel, the windows and the background together.\n",
+    );
     s.push_str(&format!(
         "- «idioma»: the language of the session. One of: {}.\n",
         IDIOMAS.join(", ")
@@ -57,14 +91,23 @@ pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
     if !programas.is_empty() {
         s.push_str(&format!(
             "- «abre»: start one of the programs INSTALLED on this machine. \
-             Only these, spelled exactly like this: {}.\n",
+             Only these, spelled exactly like this: {}.\n  \
+             **If the program they name is not in that list, do not open a \
+             different one.** Answer «lo_que_no_puedo» with \
+             «ese_programa_no_esta_instalado». Opening something else is \
+             worse than opening nothing.\n",
             programas.join(", ")
         ));
     }
     s.push_str(
-        "- «por_que_va_lento»: look at why the machine is slow. Pick this one \
-         for any question about speed, load, memory or what is eating the \
-         processor. It changes nothing.\n\
+        // **Ni una palabra de que esta no cambia nada**, que es lo que la
+        // convertia en la salida barata: con «it changes nothing» escrito aqui,
+        // gemma4 la elegia para «hazme un cafe» y para «sube el brillo». Es la
+        // leccion de Helios otra vez -- lo que sale barato de ofrecer, no se
+        // ofrece -- y aqui la ofrecia la propia instruccion.
+        "- «por_que_va_lento»: ONLY for a question about the machine being \
+         slow, or about load, memory or what is eating the processor. Never \
+         for anything else.\n\
          - «apaga»: shut down (reinicia false) or reboot (reinicia true). The \
          person is asked before this happens.\n\n",
     );
@@ -76,8 +119,11 @@ pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
          - **Pick nothing you were not asked for.** Changing a setting is not \
          free: the person's desktop changes.\n\
          - If what is asked cannot be done with the list above, do NOT pick \
-         the closest thing. Answer with «no_puedo» instead, and say which of \
-         these it is: {}.\n",
+         the closest thing: answer with «lo_que_no_puedo» instead.\n\
+         \x20 «lo_que_no_puedo» is A SENTENCE for the person, never one of the \
+         names below: «No puedo cambiar el brillo de la pantalla».\n\
+         \x20 «porque» is where one of those names goes, and only there. One \
+         of: {}.\n",
         MOTIVOS.join(", ")
     ));
     s.push_str(match lang {
@@ -95,6 +141,16 @@ pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
              «I am going to set the tecno look».\n"
         }
     });
+    // **La ultima regla, y la mas concreta: de que clave empieza.** La rama la
+    // decide la PRIMERA clave que escribe, antes de haber razonado nada, asi
+    // que de poco vale decirselo en abstracto a mitad de la instruccion. Se
+    // mide: sin esta linea, «hazme un cafe» salia por la rama de acciones con
+    // la disculpa metida en «entendido».
+    s.push_str(
+        "- If nothing above does what they asked, the FIRST key you write is \
+         «lo_que_no_puedo». Do not start with «acciones» and apologise inside \
+         «entendido»: that would change settings nobody asked for.\n",
+    );
     s.push_str("\nWhat the person asked for:\n");
     s.push_str(peticion.trim());
     s.push('\n');

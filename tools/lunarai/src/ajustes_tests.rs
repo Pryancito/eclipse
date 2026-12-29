@@ -64,8 +64,11 @@ fn cada_ajuste_lo_aplica_su_guion_de_siempre() {
 #[test]
 fn el_volumen_usa_la_cadena_de_lunarbar() {
     let o = orden_de(&Accion::Volumen { por_ciento: 35 });
-    let Orden::Consola(linea) = &o else {
-        panic!("el volumen es una cadena de tres herramientas: {o:?}");
+    // **Esperada, no lanzada y olvidada**: un ajuste que no se espera es un
+    // «hecho» dicho antes de que sea verdad, y eso fue lo que vio Moebius con
+    // el volumen.
+    let Orden::ConsolaEspera(linea) = &o else {
+        panic!("el volumen es una cadena de tres herramientas, esperada: {o:?}");
     };
     assert_eq!(linea, &lunarbar::sysinfo::set_volume_cmd(35));
     assert!(linea.contains("35"), "{linea}");
@@ -74,7 +77,7 @@ fn el_volumen_usa_la_cadena_de_lunarbar() {
         assert!(linea.contains(h), "falta {h}: {linea}");
     }
     let o = orden_de(&Accion::Silencio { activa: true });
-    let Orden::Consola(linea) = &o else {
+    let Orden::ConsolaEspera(linea) = &o else {
         panic!("{o:?}");
     };
     assert_eq!(linea, &lunarbar::sysinfo::set_mute_cmd(true));
@@ -212,20 +215,118 @@ fn lo_que_no_es_un_ajuste_no_tiene_donde() {
 fn donde_y_antes_de_miran_el_mismo_sitio() {
     let dir = temporal("acuerdo");
     std::fs::create_dir_all(&dir).unwrap();
-    for (a, valor) in [
-        (Accion::Tema { nombre: "x".into() }, "kde"),
-        (Accion::Idioma { cual: "x".into() }, "es"),
-        (Accion::Teclado { cual: "x".into() }, "us"),
-        (Accion::ZonaHoraria { cual: "x".into() }, "UTC"),
+    // El tercer campo es lo que se espera leer: en el fondo el valor guardado
+    // lleva ademas la FORMA (`color:`, `imagen:`), que es la que decide cual
+    // de las tres acciones vuelve.
+    for (a, valor, trozo) in [
+        (Accion::Tema { nombre: "x".into() }, "kde", "kde"),
+        (Accion::Idioma { cual: "x".into() }, "es", "es"),
+        (Accion::Teclado { cual: "x".into() }, "us", "us"),
+        (Accion::ZonaHoraria { cual: "x".into() }, "UTC", "UTC"),
+        (Accion::FondoDelTema, "color:#ff8800", "#ff8800"),
     ] {
         let (fichero, clave) = donde(&a).unwrap();
         std::fs::write(dir.join(fichero), format!("{clave}={valor}\n")).unwrap();
         let leido = antes_de(&a, &dir).expect("se escribio donde `donde` dice");
         assert!(
-            format!("{leido:?}").contains(valor),
+            format!("{leido:?}").contains(trozo),
             "{a:?}: se escribio {valor} en {fichero}/{clave} y se leyo {leido:?}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **El fondo pasa por `eclipse-fondo`, y el valor va con su forma puesta.**
+///
+/// LunarAI no escribe `/etc/eclipse/wallpaper`: si lo hiciera, el ajuste
+/// quedaria guardado y la pantalla sin cambiar, que es justo la mitad que hace
+/// el guion.
+#[test]
+fn el_fondo_lo_pone_el_guion_del_fondo() {
+    assert_eq!(
+        orden_de(&Accion::FondoDelTema).dicha(),
+        "eclipse-fondo tema"
+    );
+    assert_eq!(
+        orden_de(&Accion::FondoDeColor {
+            color: "#102030".into()
+        })
+        .dicha(),
+        "eclipse-fondo color:#102030"
+    );
+}
+
+/// Y una imagen se nombra por su NOMBRE: la ruta sale de la tabla del escaneo.
+///
+/// Un nombre que no esta en la maquina no se vuelve una orden — se queda en
+/// `Nada` — porque lo contrario seria mandarle al guion una ruta inventada.
+#[test]
+fn una_imagen_se_nombra_y_la_ruta_sale_del_escaneo() {
+    // Aqui no hay escaneo que valga (depende de la maquina), asi que lo que se
+    // mira es las dos puntas: un nombre que no existe no da orden, y una ruta
+    // absoluta -- que solo la escribimos nosotros, al deshacer -- pasa tal
+    // cual.
+    assert_eq!(
+        orden_de(&Accion::FondoDeImagen {
+            imagen: "no-existe-esta-imagen-en-ninguna-maquina".into()
+        }),
+        Orden::Nada
+    );
+    assert_eq!(
+        orden_de(&Accion::FondoDeImagen {
+            imagen: "/fondos/montana.png".into()
+        })
+        .dicha(),
+        "eclipse-fondo imagen:/fondos/montana.png"
+    );
+}
+
+/// **Las tres formas del ajuste se leen igual que las lee lunarbg**, que es lo
+/// que hace que deshacer deje la pantalla como estaba y no «parecida».
+#[test]
+fn el_origen_guardado_se_vuelve_la_accion_que_lo_puso() {
+    assert_eq!(de_origen("tema"), Accion::FondoDelTema);
+    assert_eq!(
+        de_origen(" color:#ff8800 "),
+        Accion::FondoDeColor {
+            color: "#ff8800".into()
+        }
+    );
+    assert_eq!(
+        de_origen("imagen:/fondos/playa.png"),
+        Accion::FondoDeImagen {
+            imagen: "/fondos/playa.png".into()
+        }
+    );
+    // Y lo que no es ninguna de las tres es el fondo del tema, porque es lo
+    // que lunarbg pinta cuando no entiende el valor: deshacer tiene que dejar
+    // lo que se estaba VIENDO.
+    for raro in ["", "color:morado", "imagen:relativa.png", "corona"] {
+        assert_eq!(de_origen(raro), Accion::FondoDelTema, "«{raro}»");
+    }
+}
+
+/// **El fondo es el unico ajuste que tiene deshacer sin fichero.**
+///
+/// Sin esto, poner un color en una maquina recien instalada (donde el fichero
+/// puede no estar todavia) dejaria el color puesto para siempre: no habria
+/// nada que apuntar en el diario. Se puede hacer aqui, y solo aqui, porque el
+/// valor por defecto es conocido y es el mismo en el guion y en lunarbg.
+#[test]
+fn deshacer_un_fondo_sin_fichero_vuelve_al_fondo_del_tema() {
+    let dir = temporal("fondo-sin-fichero");
+    std::fs::create_dir_all(&dir).unwrap();
+    let puesto = Accion::FondoDeColor {
+        color: "#102030".into(),
+    };
+    assert_eq!(antes_de(&puesto, &dir), Some(Accion::FondoDelTema));
+    std::fs::write(dir.join("wallpaper"), "origen=imagen:/f/playa.png\n").unwrap();
+    assert_eq!(
+        antes_de(&puesto, &dir),
+        Some(Accion::FondoDeImagen {
+            imagen: "/f/playa.png".into()
+        })
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -233,4 +334,86 @@ fn donde_y_antes_de_miran_el_mismo_sitio() {
 /// que compartan `/tmp/lunarai` se pisan el fichero.
 fn temporal(que: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("lunarai-ajustes-{que}-{}", std::process::id()))
+}
+
+/// **Un «hecho» se comprueba.**
+///
+/// Es el fallo que vio Moebius: `lunarai "pon el volumen a la mitad"` dijo
+/// «hecho: poner el volumen al 50 %» y la barra siguio marcando 75 %. Una
+/// orden que vuelve con un cero no es un ajuste que cambio.
+#[test]
+fn un_ajuste_que_no_cambio_no_cuela_como_hecho() {
+    let dir = temporal("comprobado");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("look"), "look=kde\n").unwrap();
+    // Se pidio tecno y el fichero dice kde: no se hizo.
+    let pedido = Accion::Tema {
+        nombre: "tecno".into(),
+    };
+    assert_eq!(
+        quedo_hecho(&pedido, &dir),
+        Err(Accion::Tema {
+            nombre: "kde".into()
+        })
+    );
+    std::fs::write(dir.join("look"), "look=tecno\n").unwrap();
+    assert_eq!(quedo_hecho(&pedido, &dir), Ok(()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lo que no se puede leer no se puede desmentir.
+///
+/// En una maquina sin `pactl`, sin `amixer` y sin `wpctl` no hay con que
+/// saber el volumen, y gritar «no cambio» ahi seria mentir del otro lado.
+#[test]
+fn lo_que_no_se_puede_leer_no_se_desmiente() {
+    let dir = temporal("sin-nada");
+    std::fs::create_dir_all(&dir).unwrap();
+    // No hay fichero `locale`, asi que no hay valor que leer.
+    assert_eq!(
+        quedo_hecho(&Accion::Idioma { cual: "es".into() }, &dir),
+        Ok(())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **El mezclador redondea**: se pide 50 y `pactl` contesta 49. Eso es hecho,
+/// no un fallo; 75 cuando se pidio 50, no.
+#[test]
+fn el_volumen_se_compara_con_el_redondeo_del_mezclador() {
+    let pedido = Accion::Volumen { por_ciento: 50 };
+    for v in [47, 49, 50, 51, 53] {
+        assert!(
+            cuadra(&pedido, &Accion::Volumen { por_ciento: v }),
+            "{v} esta dentro del redondeo"
+        );
+    }
+    for v in [0, 40, 75, 100] {
+        assert!(
+            !cuadra(&pedido, &Accion::Volumen { por_ciento: v }),
+            "{v} no es la mitad"
+        );
+    }
+}
+
+/// Y una imagen se pide por NOMBRE y se guarda por RUTA: comparar las dos
+/// cadenas a secas diria «no cambio» cada vez que se pone una foto.
+#[test]
+fn una_imagen_pedida_por_nombre_cuadra_con_la_ruta_guardada() {
+    assert!(cuadra(
+        &Accion::FondoDeImagen {
+            imagen: "/f/playa.png".into()
+        },
+        &Accion::FondoDeImagen {
+            imagen: "/f/playa.png".into()
+        }
+    ));
+    assert!(!cuadra(
+        &Accion::FondoDeImagen {
+            imagen: "montana".into()
+        },
+        &Accion::FondoDeImagen {
+            imagen: "/f/playa.png".into()
+        }
+    ));
 }

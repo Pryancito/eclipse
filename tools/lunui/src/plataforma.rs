@@ -23,6 +23,8 @@ use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
     LayerSurfaceConfigure,
@@ -32,7 +34,7 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use std::time::{Duration, Instant};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, EventQueue, QueueHandle};
 
 /// Que borde de la pantalla ocupa el panel.
@@ -61,6 +63,79 @@ impl Borde {
     fn es_horizontal(self) -> bool {
         matches!(self, Borde::Arriba | Borde::Abajo)
     }
+}
+
+/// Un boton del raton, con los nombres de Wayland traducidos.
+///
+/// Wayland los numera con los codigos de `linux/input-event-codes.h`
+/// (`BTN_LEFT` es 0x110), que no son los de ningun otro sitio, asi que se
+/// traducen aqui una vez.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boton {
+    Izquierdo,
+    Central,
+    Derecho,
+    /// El de «atras» del lateral.
+    Atras,
+    /// El de «adelante» del lateral.
+    Adelante,
+}
+
+impl Boton {
+    const IZQUIERDO: u32 = 0x110;
+    const DERECHO: u32 = 0x111;
+    const CENTRAL: u32 = 0x112;
+    const ATRAS: u32 = 0x113;
+    const ADELANTE: u32 = 0x114;
+
+    /// El boton de un codigo de Wayland, o `None` si es uno que no usamos (un
+    /// raton de juegos puede tener diez).
+    fn de_codigo(codigo: u32) -> Option<Boton> {
+        match codigo {
+            Self::IZQUIERDO => Some(Boton::Izquierdo),
+            Self::DERECHO => Some(Boton::Derecho),
+            Self::CENTRAL => Some(Boton::Central),
+            Self::ATRAS => Some(Boton::Atras),
+            Self::ADELANTE => Some(Boton::Adelante),
+            _ => None,
+        }
+    }
+}
+
+/// Lo que el raton hace sobre el panel.
+///
+/// Las posiciones vienen en **pixeles logicos**, que es como las manda el
+/// compositor y como las quiere FerroUI; el panel no las escala.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Puntero {
+    /// El raton entra en el panel.
+    Entra {
+        x: f64,
+        y: f64,
+    },
+    /// El raton se va a otra superficie. No trae posicion: ya no esta aqui.
+    Sale,
+    Mueve {
+        x: f64,
+        y: f64,
+    },
+    Pulsa {
+        x: f64,
+        y: f64,
+        boton: Boton,
+    },
+    Suelta {
+        x: f64,
+        y: f64,
+        boton: Boton,
+    },
+    /// La rueda, en pasos logicos: `dy` positivo es hacia abajo.
+    Rueda {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+    },
 }
 
 /// Lo que puede salir mal al abrir un panel.
@@ -95,7 +170,15 @@ impl std::error::Error for Error {}
 struct Estado {
     registry_state: RegistryState,
     output_state: OutputState,
+    seat_state: SeatState,
     shm: Shm,
+    /// El raton del asiento, mientras el asiento tenga uno.
+    puntero: Option<wl_pointer::WlPointer>,
+    /// Lo que el raton ha hecho desde el ultimo bombeo, en orden. Lo vacia
+    /// quien lo atiende: aqui solo se apunta, porque un manejador de sctk no
+    /// puede llamar a FerroUI (no tiene el techo a mano, y FerroUI puede querer
+    /// pintar, que es justo lo que no se puede hacer en mitad de la cola).
+    puntero_eventos: Vec<Puntero>,
     capa: LayerSurface,
     /// La medida que el compositor ha dicho, en pixeles. `None` hasta la
     /// primera configuracion, que es lo que hay que esperar antes de pintar:
@@ -158,7 +241,10 @@ impl Panel {
         let estado = Estado {
             registry_state: RegistryState::new(&globals),
             output_state: OutputState::new(&globals, &qh),
+            seat_state: SeatState::new(&globals, &qh),
             shm,
+            puntero: None,
+            puntero_eventos: Vec::new(),
             capa,
             medida: None,
             escala: 1,
@@ -274,6 +360,24 @@ impl Panel {
         };
         resultado.map_err(|e| Error::SinCompositor(e.to_string()))
     }
+
+    /// Si el asiento nos ha dado un raton.
+    ///
+    /// En un escritorio es que si desde el principio, pero no se puede dar por
+    /// hecho: un compositor anuncia la capacidad cuando hay un raton, y hasta
+    /// que no llega ese anuncio **los clics se pierden**, porque no hay objeto
+    /// al que mandarlos. Por eso se puede preguntar.
+    pub fn tiene_puntero(&self) -> bool {
+        self.estado.puntero.is_some()
+    }
+
+    /// Se lleva lo que el raton ha hecho desde la ultima vez.
+    ///
+    /// Se vacia: quien lo pide es quien lo va a repartir, y dejarlo detras solo
+    /// serviria para repartir dos veces el mismo clic.
+    pub fn eventos_del_puntero(&mut self) -> Vec<Puntero> {
+        std::mem::take(&mut self.estado.puntero_eventos)
+    }
 }
 
 impl CompositorHandler for Estado {
@@ -355,6 +459,91 @@ impl LayerShellHandler for Estado {
     }
 }
 
+impl SeatHandler for Estado {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        // Solo el raton: el teclado de sctk pide xkbcommon, que es C, y el
+        // panel de todas formas no se queda las teclas.
+        if capability == Capability::Pointer && self.puntero.is_none() {
+            self.puntero = self.seat_state.get_pointer(qh, &seat).ok();
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            if let Some(puntero) = self.puntero.take() {
+                puntero.release();
+            }
+            // Sin raton no hay quien suelte el boton: se avisa de que se fue,
+            // o un control se queda pulsado para siempre.
+            self.puntero_eventos.push(Puntero::Sale);
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl PointerHandler for Estado {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        eventos: &[PointerEvent],
+    ) {
+        let nuestra = self.capa.wl_surface().clone();
+        for evento in eventos {
+            // Un raton puede estar sobre otra superficie nuestra (un menu) y
+            // los eventos llegan por el mismo sitio.
+            if evento.surface != nuestra {
+                continue;
+            }
+            let (x, y) = evento.position;
+            let apuntado = match evento.kind {
+                PointerEventKind::Enter { .. } => Some(Puntero::Entra { x, y }),
+                PointerEventKind::Leave { .. } => Some(Puntero::Sale),
+                PointerEventKind::Motion { .. } => Some(Puntero::Mueve { x, y }),
+                PointerEventKind::Press { button, .. } => {
+                    Boton::de_codigo(button).map(|boton| Puntero::Pulsa { x, y, boton })
+                }
+                PointerEventKind::Release { button, .. } => {
+                    Boton::de_codigo(button).map(|boton| Puntero::Suelta { x, y, boton })
+                }
+                PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    ..
+                } => Some(Puntero::Rueda {
+                    x,
+                    y,
+                    dx: horizontal.discrete as f64,
+                    dy: vertical.discrete as f64,
+                }),
+            };
+            if let Some(apuntado) = apuntado {
+                self.puntero_eventos.push(apuntado);
+            }
+        }
+    }
+}
+
 impl ShmHandler for Estado {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -369,5 +558,5 @@ impl ProvidesRegistryState for Estado {
         &mut self.registry_state
     }
 
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }

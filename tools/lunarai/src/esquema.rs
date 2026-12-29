@@ -38,7 +38,7 @@ use crate::catalogo::{IDIOMAS, MAX_ACCIONES, TEMAS};
 ///
 /// Cerrada y no prosa por lo mismo que en Helios: la cura de cada uno es
 /// distinta, y una frase libre hay que leerla para saber cual es.
-pub const MOTIVOS: [&str; 3] = [
+pub const MOTIVOS: [&str; 5] = [
     // No ha entendido la frase. Se arregla diciendoselo de otra manera.
     "no_entiendo_lo_que_pides",
     // Lo ha entendido y Eclipse no sabe hacerlo todavia. Es lo que hay que
@@ -46,6 +46,20 @@ pub const MOTIVOS: [&str; 3] = [
     "eclipse_no_sabe_hacer_eso",
     // Lo haria, pero le falta un dato (que tema, que idioma, que programa).
     "me_falta_un_dato",
+    // **Le pidieron un programa que no esta instalado.** Tiene motivo propio
+    // porque se vio pasar con gemma4 de verdad: con «abre firefox» en una
+    // maquina sin Firefox, la gramatica solo le deja nombrar programas que
+    // HAY, asi que abrio otro. No es que no entienda la peticion ni que
+    // Eclipse no sepa abrir programas: es que ESE no esta, y la cura es
+    // instalarlo.
+    "ese_programa_no_esta_instalado",
+    // **Y lo mismo con una imagen de fondo**, que se vio igual de claro con
+    // gemma4 de verdad: a «pon de fondo la foto de mi perro», en una maquina
+    // sin esa foto, puso «montana». Es el mismo mecanismo que con Firefox --
+    // la gramatica solo le deja nombrar lo que HAY, asi que nombra lo mas
+    // parecido -- y la misma cura: un motivo propio al que irse. Sin motivo
+    // donde caer, la salida que la gramatica si permite es poner otra cosa.
+    "esa_imagen_no_esta_en_la_maquina",
 ];
 
 /// El esquema entero: **o una lista de acciones, o un «no puedo»**.
@@ -56,9 +70,9 @@ pub const MOTIVOS: [&str; 3] = [
 /// maquina**: ni un nombre inventado ni una ruta. Vacio (una maquina sin
 /// `.desktop`, que es lo que pasa en este contenedor), la accion `abre` **no
 /// aparece en la gramatica**: no se puede abrir lo que no hay.
-pub fn esquema(programas: &[String]) -> Value {
+pub fn esquema(programas: &[String], imagenes: &[String]) -> Value {
     json!({
-        "anyOf": [de_acciones(programas), de_no_puedo()],
+        "anyOf": [de_acciones(programas, imagenes), de_no_puedo()],
     })
 }
 
@@ -70,7 +84,7 @@ pub fn esquema(programas: &[String]) -> Value {
 /// no se puede escribir antes que ellas. Puesta delante, el modelo tendria que
 /// decir lo que ha entendido antes de haber decidido que hace, que es la misma
 /// trampa por la que en Helios el tamano de la ventana iba adivinado.
-fn de_acciones(programas: &[String]) -> Value {
+fn de_acciones(programas: &[String], imagenes: &[String]) -> Value {
     json!({
         "type": "object",
         "properties": {
@@ -82,7 +96,7 @@ fn de_acciones(programas: &[String]) -> Value {
                 // esto es una frase que no se ha entendido.
                 "maxItems": MAX_ACCIONES,
                 "minItems": 1,
-                "items": { "anyOf": variantes(programas) }
+                "items": { "anyOf": variantes(programas, imagenes) }
             },
             "entendido": { "type": "string" }
         },
@@ -99,19 +113,39 @@ fn de_no_puedo() -> Value {
         "type": "object",
         "properties": {
             // Primero QUE no puede, con sus palabras, y despues CUAL de los
-            // tres motivos: clasificar despues de explicar sale mejor que al
-            // reves, que es lo que se midio en Helios.
-            "no_puedo": { "type": "string" },
+            // motivos: clasificar despues de explicar sale mejor que al reves,
+            // que es lo que se midio en Helios.
+            //
+            // **Y la clave se llama asi, y no `no_puedo`, por algo que se vio
+            // con gemma4 de verdad**: llamandola `no_puedo`, con la lista de
+            // motivos nombrada al lado en la instruccion, lo que escribia
+            // dentro era UNA DE LAS ETIQUETAS («eclipse_no_sabe_hacer_eso»), y
+            // eso es lo que acababa leyendo la persona. Es la leccion de Helios
+            // («el nombre de una accion pesa mas que su explicacion») en una
+            // clave de texto: un nombre que suena a la etiqueta se llena con la
+            // etiqueta. Esta pide una frase, y `porque` es la unica que admite
+            // una etiqueta porque es la unica cerrada.
+            "lo_que_no_puedo": { "type": "string" },
             "porque": { "type": "string", "enum": MOTIVOS },
         },
-        "required": ["no_puedo", "porque"]
+        "required": ["lo_que_no_puedo", "porque"]
     })
 }
 
 /// Un objeto por accion, con su nombre fijado en la primera clave.
-fn variantes(programas: &[String]) -> Vec<Value> {
+fn variantes(programas: &[String], imagenes: &[String]) -> Vec<Value> {
     let mut v = vec![
         una("tema", &[("nombre", enumerado(&TEMAS))]),
+        // **Un color va con `pattern`, no como cadena libre**: llama.cpp
+        // convierte la expresion en gramatica (`_visit_pattern`), asi que el
+        // modelo no puede escribir «morado oscuro» ni «#fff» aunque quiera —
+        // tiene que escribir seis digitos hexadecimales detras de la
+        // almohadilla. Es la forma barata de cerrar un campo cuyos valores son
+        // 16 millones y no caben en un `enum`.
+        una(
+            "fondo_de_color",
+            &[("color", json!({ "type": "string", "pattern": COLOR }))],
+        ),
         una("idioma", &[("cual", enumerado(&IDIOMAS))]),
         una("teclado", &[("cual", enumerado(&IDIOMAS))]),
         // La zona horaria es la unica cadena libre del catalogo, porque las
@@ -128,6 +162,15 @@ fn variantes(programas: &[String]) -> Vec<Value> {
         ),
         una("silencio", &[("activa", json!({ "type": "boolean" }))]),
     ];
+    // Sin imagenes en la maquina, poner una de fondo no se puede pedir: la
+    // accion no entra en la gramatica, igual que `abre` sin `.desktop`.
+    if !imagenes.is_empty() {
+        v.push(una(
+            "fondo_de_imagen",
+            &[("imagen", enumerado_de(imagenes))],
+        ));
+    }
+    v.push(una("fondo_del_tema", &[]));
     if !programas.is_empty() {
         v.push(una("abre", &[("programa", enumerado_de(programas))]));
     }
@@ -156,6 +199,10 @@ fn una(nombre: &str, campos: &[(&str, Value)]) -> Value {
     }
     json!({ "type": "object", "properties": props, "required": req })
 }
+
+/// La forma de un color, **anclada**: llama.cpp exige que el patron empiece
+/// por `^` y acabe en `$`, y sin eso no lo convierte.
+pub const COLOR: &str = "^#[0-9a-fA-F]{6}$";
 
 fn enumerado(vals: &[&str]) -> Value {
     json!({ "type": "string", "enum": vals })

@@ -15,7 +15,7 @@ use lunarai::ajustes::{self, Orden};
 use lunarai::catalogo::{Accion, Nivel};
 use lunarai::deshacer::{self, Paso};
 use lunarai::modelo::{self, Respuesta};
-use lunarai::{lentitud, programas};
+use lunarai::{fondos, lentitud, programas};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,6 +35,7 @@ fn manda(args: &[String], lang: Lang) -> Result<(), String> {
     let mut solo_dilo = false;
     let mut deshaz = false;
     let mut si = false;
+    let mut detallado = false;
     for a in args {
         match a.as_str() {
             "-h" | "--help" => {
@@ -46,6 +47,12 @@ fn manda(args: &[String], lang: Lang) -> Result<(), String> {
                 return Ok(());
             }
             "--dilo" => solo_dilo = true,
+            // **Las lineas internas, calladas salvo que se pidan.** En
+            // `heliosd` van a un fichero de log; aqui van a la pantalla de
+            // quien pidio otra cosa, y la primera que vio Moebius fue
+            // «helios: «gemma4» says it can do: ...» encima de «Voy a poner el
+            // tema tecno».
+            "--detallado" => detallado = true,
             "--deshaz" => deshaz = true,
             "--si" => si = true,
             "--que-puedes" => {
@@ -61,6 +68,7 @@ fn manda(args: &[String], lang: Lang) -> Result<(), String> {
             }
         }
     }
+    helios::ollama::calla(!detallado);
     if deshaz {
         return vuelve_atras(lang);
     }
@@ -76,6 +84,7 @@ fn decide(peticion: &str, solo_dilo: bool, si: bool, lang: Lang) -> Result<(), S
     let cfg = helios::ollama::Config::default();
     let instalados = programas::instalados();
     let nombres = programas::nombres(&instalados);
+    let imagenes = fondos::nombres(&fondos::instaladas());
     // El avance por la salida de errores, para que la salida normal sea solo
     // lo que paso. Se reescribe la misma linea: son cientos de avisos.
     let mut ultimo = 0u8;
@@ -87,7 +96,7 @@ fn decide(peticion: &str, solo_dilo: bool, si: bool, lang: Lang) -> Result<(), S
             let _ = std::io::stderr().flush();
         }
     };
-    let r = modelo::pregunta(&cfg, peticion, &nombres, lang, &mut avisa);
+    let r = modelo::pregunta(&cfg, peticion, &nombres, &imagenes, lang, &mut avisa);
     eprint!("\r                                        \r");
     let _ = std::io::stderr().flush();
     let r = r.map_err(|f| {
@@ -104,9 +113,13 @@ fn decide(peticion: &str, solo_dilo: bool, si: bool, lang: Lang) -> Result<(), S
     })?;
     let (acciones, entendido) = match r {
         Respuesta::NoPuedo { no_puedo, porque } => {
+            // La frase, que es lo que la persona tiene que leer...
             println!("{}", no_puedo.trim());
+            // ...y la etiqueta a la salida de errores, que es para nosotros:
+            // de los motivos, el que mas dice es «eclipse_no_sabe_hacer_eso»,
+            // porque es el que nombra lo que le falta al catalogo.
             if !porque.trim().is_empty() {
-                println!("({})", porque.trim());
+                eprintln!("lunarai: ({})", porque.trim());
             }
             return Ok(());
         }
@@ -162,7 +175,34 @@ fn haz(a: &Accion, si: bool, lang: Lang) -> Result<(), String> {
         .cambia_un_ajuste()
         .then(|| ajustes::antes_de(a, &ajustes::etc()))
         .flatten();
-    ajustes::ejecuta(&ajustes::orden_de(a))?;
+    let orden = ajustes::orden_de(a);
+    ajustes::ejecuta(&orden)?;
+    // **Y se mira si de verdad cambio, antes de decir que si.** Moebius pidio
+    // «pon el volumen a la mitad», la orden volvio con un cero, se dijo
+    // «hecho» y la barra siguio marcando 75 %: una orden que no falla no es lo
+    // mismo que un ajuste que cambia, y la unica forma de saberlo es volver a
+    // leerlo por donde lo lee el panel.
+    if a.cambia_un_ajuste() {
+        if let Err(ahora) = ajustes::quedo_hecho(a, &ajustes::etc()) {
+            println!(
+                "  {} {}",
+                match lang {
+                    Lang::Es => "NO ha cambiado:",
+                    _ => "did NOT change:",
+                },
+                ahora.estado(lang)
+            );
+            // La orden, para que se pueda probar a mano: es lo unico que
+            // distingue «esa herramienta no esta» de «esta y no hizo nada».
+            if !matches!(orden, Orden::Nada) {
+                println!("    $ {}", orden.dicha());
+            }
+            // Y no se apunta para deshacer: deshacer un cambio que no se hizo
+            // volveria a poner un valor que ya estaba, y el diario diria que
+            // paso algo que no paso.
+            return Ok(());
+        }
+    }
     println!("  {} {}", hecho(lang), a.dicho(lang));
     if let Some(antes) = antes {
         let paso = Paso {
@@ -279,6 +319,10 @@ fn que_puede(lang: Lang) -> String {
         Accion::Tema {
             nombre: "tecno".into(),
         },
+        Accion::FondoDeColor {
+            color: "#102030".into(),
+        },
+        Accion::FondoDelTema,
         Accion::Idioma { cual: "es".into() },
         Accion::Teclado { cual: "es".into() },
         Accion::ZonaHoraria { cual: "ES".into() },
@@ -322,6 +366,27 @@ fn que_puede(lang: Lang) -> String {
             format!("open one of the {} installed programs", instalados.len())
         }
     ));
+    let imagenes = fondos::instaladas();
+    s.push_str(&format!(
+        "  {:<16} {} {}\n",
+        "fondo_de_imagen",
+        if es {
+            "[lo hace]      "
+        } else {
+            "[does it]      "
+        },
+        if es {
+            format!(
+                "poner de fondo una de las {} imagenes que hay",
+                imagenes.len()
+            )
+        } else {
+            format!(
+                "set one of the {} pictures here as the background",
+                imagenes.len()
+            )
+        }
+    ));
     s.push_str(if es {
         "\nNo toca el nucleo, el arranque, las particiones ni las contrasenas:\n\
          no estan en la lista, asi que no hay nada que elegir.\n"
@@ -346,6 +411,7 @@ fn ayuda() -> String {
          \x20 --dilo         dice lo que haria, sin hacerlo\n\
          \x20 --deshaz       vuelve atras el ultimo cambio\n\
          \x20 --si           no pregunta en lo que pregunta antes\n\
+         \x20 --detallado    ensena ademas las lineas internas\n\
          \x20 --que-puedes   la lista de lo que puede hacer, con su nivel\n\
          \x20 -h, --help     esto\n\
          \n\

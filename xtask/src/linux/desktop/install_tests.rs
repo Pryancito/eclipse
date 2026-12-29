@@ -587,7 +587,12 @@ fn every_wrapper_the_desktop_installs_is_reached_from_somewhere() {
         + &source("tools/lunarbar/src/open.rs")
         // The panel's devices page runs the driver installer by its path.
         + &source("tools/lunarbar/src/dispositivos.rs")
-        + &source("tools/eclipse-init/src/main.rs");
+        + &source("tools/eclipse-init/src/main.rs")
+        // And LunarAI, which is the one that runs `eclipse-fondo`: the
+        // background is a setting nobody had before it, so the agent is its
+        // only caller for now. It names it in the one place that turns an
+        // action into a command.
+        + &source("tools/lunarai/src/ajustes.rs");
     for name in d.wrappers() {
         if by_path.contains_key(name) {
             continue;
