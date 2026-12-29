@@ -2336,6 +2336,10 @@ impl Syscall<'_> {
                 return ret;
             }
         }
+        // `/dev/loopN` and `/dev/loop-control`: a backing file by fd.
+        if let Some(ret) = self.sys_loop_ioctl(&file_like, request, arg1) {
+            return ret;
+        }
         // `/dev/net/tun`: making an interface is the administrator's, which
         // only this layer knows (`tun_set_iff`).
         if let Some(tun) = file_like.downcast_ref::<linux_object::net::tun::TunFile>() {

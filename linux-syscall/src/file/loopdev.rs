@@ -1,0 +1,50 @@
+//! The ioctls of `/dev/loopN` and `/dev/loop-control`, which name a backing
+//! file by descriptor: the fd table is here, the device in
+//! `linux_object::fs::loopdev`.
+
+use super::*;
+use linux_object::fs::devfs::BlockDev;
+use linux_object::fs::loopdev::{self, BackingFile, FdLookup, LoopControl};
+
+/// The caller's fd table, as `loopdev` asks it.
+struct Fds<'a>(&'a linux_object::process::LinuxProcess);
+
+impl FdLookup for Fds<'_> {
+    fn backing(&self, fd: u32) -> LxResult<BackingFile> {
+        let like = self.0.get_open_file_like(FileDesc::from(fd as i32))?;
+        // A socket, a pipe, an epoll: not something to see as a disk.
+        let file = like.downcast_ref::<File>().ok_or(LxError::EINVAL)?;
+        Ok(BackingFile {
+            inode: file.inode(),
+            path: file.path().clone(),
+            writable: file.flags().writable(),
+        })
+    }
+}
+
+impl Syscall<'_> {
+    /// `Some` when `file_like` is a loop device or its control node and
+    /// `request` one of theirs; `None` sends the ioctl down the ordinary
+    /// path (the node's `BLK*` ioctls).
+    pub(super) fn sys_loop_ioctl(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        request: usize,
+        arg: usize,
+    ) -> Option<SysResult> {
+        let file = file_like.downcast_ref::<File>()?;
+        let inode = file.inode();
+        if inode.downcast_ref::<LoopControl>().is_some() {
+            return Some(loopdev::control_ioctl(request as u32, arg));
+        }
+        let dev = inode.downcast_ref::<BlockDev>()?.loop_device()?;
+        let proc = self.linux_process();
+        loopdev::device_ioctl(
+            &dev,
+            file.flags().writable(),
+            request as u32,
+            arg,
+            &Fds(&proc),
+        )
+    }
+}

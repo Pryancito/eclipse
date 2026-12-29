@@ -169,7 +169,13 @@ mod ino {
     /// [`super::usb::MAX_BUSES`] = 64 buses, so the slices neither overlap
     /// each other nor reach past this range into the next.
     pub const USB_DEV: usize = 0x10000;
+    /// Plus three times the loop device's index (`/sys/block/loopN`, its
+    /// `queue/` and its `loop/`), for up to `loopdev::MAX_DEVICES`.
+    pub const LOOP_DEV: usize = 0x20000;
 }
+
+/// `/sys/block/loopN`.
+mod loopdev;
 
 /// `/sys/module`, the `nvidia.*` boot parameters as Linux publishes them.
 mod module;
@@ -614,6 +620,8 @@ impl INode for SysBlockDirINode {
             _ => {
                 if let Some(index) = block_index_by_name(name) {
                     Ok(Arc::new(SysBlockDevINode { index }))
+                } else if let Some(dir) = loopdev::find(name) {
+                    Ok(dir)
                 } else {
                     Err(FsError::EntryNotFound)
                 }
@@ -622,7 +630,7 @@ impl INode for SysBlockDirINode {
     }
 
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &list_block_devices())
+        nth_entry(id, &block_and_loop_names())
     }
 }
 
@@ -826,7 +834,7 @@ impl INode for SysClassBlockDirINode {
             "." => Ok(Arc::new(SysClassBlockDirINode)),
             ".." => Ok(Arc::new(SysClassINode)),
             _ => {
-                if block_index_by_name(name).is_some() {
+                if block_index_by_name(name).is_some() || loopdev::find(name).is_some() {
                     Ok(Arc::new(Pseudo::new(
                         &format!("../../block/{}", name),
                         FileType::SymLink,
@@ -839,8 +847,15 @@ impl INode for SysClassBlockDirINode {
     }
 
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &list_block_devices())
+        nth_entry(id, &block_and_loop_names())
     }
+}
+
+/// What `/sys/block` lists: the disks, then the loop devices.
+fn block_and_loop_names() -> Vec<String> {
+    let mut names = list_block_devices();
+    names.extend(loopdev::names());
+    names
 }
 
 struct SysBusDirINode;

@@ -57,9 +57,9 @@ mod fork_start;
 mod prctl_caps;
 /// `seccomp(2)`.
 mod seccomp;
-mod thread_start;
 /// `unshare(2)` without namespaces.
 mod setns;
+mod thread_start;
 mod unshare;
 use prctl_caps::{PR_CAP_AMBIENT, PR_GET_SECUREBITS, PR_SET_SECUREBITS};
 use sched_attr::*;
@@ -1164,7 +1164,8 @@ impl Syscall<'_> {
                     return Err(LxError::EPERM);
                 }
                 let now: &Thread = self.thread;
-                let now = linux_object::process::thread_nsproxy(now).unwrap_or_else(|| proc.nsproxy());
+                let now =
+                    linux_object::process::thread_nsproxy(now).unwrap_or_else(|| proc.nsproxy());
                 Some(now.copied(
                     (
                         clone_flags.contains(CloneFlags::NEWUTS),

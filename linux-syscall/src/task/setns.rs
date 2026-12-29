@@ -65,8 +65,8 @@ impl Syscall<'_> {
                 alloc::vec![ns]
             }
             None => {
-                let pidfd = linux_object::fs::PidFd::from_file_like(file)
-                    .map_err(|_| LxError::EINVAL)?;
+                let pidfd =
+                    linux_object::fs::PidFd::from_file_like(file).map_err(|_| LxError::EINVAL)?;
                 if nstype == 0 || nstype & !NS_FLAGS != 0 {
                     return Err(LxError::EINVAL);
                 }
@@ -91,10 +91,9 @@ impl Syscall<'_> {
         let lp = self.linux_process();
         let threads = self.zircon_process().thread_count() > 1;
         let own_admin = || lp.credentials().ns_capable(&lp.user_ns(), CAP_SYS_ADMIN);
-        let admin_over =
-            |owner: &Arc<linux_object::process::UserNamespace>| {
-                lp.credentials().ns_capable(owner, CAP_SYS_ADMIN)
-            };
+        let admin_over = |owner: &Arc<linux_object::process::UserNamespace>| {
+            lp.credentials().ns_capable(owner, CAP_SYS_ADMIN)
+        };
         match ns {
             NsRef::User(ns) => {
                 // `userns_install`: not the one it is in, not with other
@@ -178,9 +177,13 @@ mod tests {
 
     #[test]
     fn a_pidfd_needs_namespace_flags_and_joins_the_user_one_first() {
-        let all = || alloc::vec![NsRef::Net, NsRef::Cgroup(7), NsRef::User(
-            linux_object::process::UserNamespace::initial(),
-        )];
+        let all = || {
+            alloc::vec![
+                NsRef::Net,
+                NsRef::Cgroup(7),
+                NsRef::User(linux_object::process::UserNamespace::initial(),)
+            ]
+        };
         assert_eq!(pidfd_selection(0, all()).err(), Some(LxError::EINVAL));
         assert_eq!(
             pidfd_selection(u32::MAX, all()).err(),
