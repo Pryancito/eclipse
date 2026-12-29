@@ -41,6 +41,7 @@
 //! enseña.
 
 pub mod bloques;
+pub mod cajetin;
 pub mod ia;
 pub mod interprete;
 pub mod marcas;

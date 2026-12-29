@@ -51,7 +51,10 @@ mod mascara {
 /// Los simbolos de XKB que nos importan. Son los numeros del protocolo, los
 /// mismos que `kbvm::syms`; se nombran aqui para que este modulo **no dependa
 /// de nadie** y se pueda probar con un numero.
-mod simbolos {
+///
+/// Publico porque el cajetin de la IA mira las mismas teclas (Enter, Esc,
+/// retroceso) y nombrar dos veces los mismos numeros es tener dos.
+pub mod simbolos {
     pub const RETROCESO: u32 = 0xff08;
     pub const TABULADOR: u32 = 0xff09;
     pub const RETORNO: u32 = 0xff0d;
@@ -70,6 +73,38 @@ mod simbolos {
     pub const RETORNO_NUMERICO: u32 = 0xff8d;
     pub const F1: u32 = 0xffbe;
     pub const F12: u32 = 0xffc9;
+}
+
+/// Un atajo del terminal, de los que **no se mandan a la pty**.
+///
+/// Son `Ctrl+Shift+<letra>` a proposito: `Ctrl+<letra>` a secas ya significa
+/// algo dentro del terminal desde siempre (`Ctrl+C` corta, `Ctrl+E` va al final
+/// de la linea en readline, `Ctrl+P` sube por el historial), y quitarselo a un
+/// programa que corre dentro seria romperlo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Atajo {
+    /// `Ctrl+Shift+E`: que gemma4 explique el ultimo bloque que fallo.
+    Explicar,
+    /// `Ctrl+Shift+P`: pedirle una orden.
+    Proponer,
+}
+
+/// El atajo de una tecla, si lo es.
+///
+/// Se pregunta **antes** que [`bytes_de_tecla`]: lo que es un atajo no llega a
+/// la pty. Los simbolos de las letras en XKB son su ASCII, y con mayusculas
+/// llega la mayuscula, asi que se miran las dos.
+pub fn atajo(simbolo: Option<u32>, modificadores: u32) -> Option<Atajo> {
+    let control = modificadores & mascara::CONTROL != 0;
+    let mayusculas = modificadores & mascara::MAYUSCULAS != 0;
+    if !control || !mayusculas {
+        return None;
+    }
+    match simbolo? {
+        0x45 | 0x65 => Some(Atajo::Explicar), // E, e
+        0x50 | 0x70 => Some(Atajo::Proponer), // P, p
+        _ => None,
+    }
 }
 
 /// Los bytes que una tecla pulsada manda por la pty, o `None` si esa tecla no
