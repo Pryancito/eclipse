@@ -567,6 +567,58 @@ pub fn volume() -> Option<u32> {
     volume_amixer()
 }
 
+/// Whether the default sink is muted, by whichever tool the machine has.
+///
+/// Here and not in `volmenu` (the bar's volume control, which is where it used
+/// to be) because `volmenu` is a child of the bar's `main.rs` and nothing
+/// outside that binary can reach it: lunarai needs the same answer, and the
+/// alternative was a second copy of these three queries. Reading the volume
+/// already lives here.
+pub fn muted() -> bool {
+    if let Some(s) = tool_says("pactl", &["get-sink-mute", "@DEFAULT_SINK@"]) {
+        return s.contains("yes");
+    }
+    if let Some(s) = tool_says("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]) {
+        return s.contains("MUTED");
+    }
+    tool_says("amixer", &["get", "Master"]).is_some_and(|s| s.contains("[off]"))
+}
+
+/// What `cmd` printed, or `None` if it is not there or failed.
+fn tool_says(cmd: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(cmd).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The shell line that sets the level to `v`, on whichever tool exists.
+///
+/// A line for `sh -c` and not three `Command`s because the three are
+/// ALTERNATIVES -- a machine has PulseAudio, or PipeWire, or plain ALSA -- and
+/// `||` is what tries the next one. It lives here, next to the reader, for the
+/// same reason [`muted`] does: the bar's popup and lunarai set the volume the
+/// same way, and two copies are two places to fix the day a machine has only
+/// `wpctl`.
+pub fn set_volume_cmd(v: u32) -> String {
+    let v = v.min(100);
+    format!(
+        "pactl set-sink-volume @DEFAULT_SINK@ {v}% >/dev/null 2>&1 || amixer set Master {v}% >/dev/null 2>&1 || wpctl set-volume @DEFAULT_AUDIO_SINK@ {v}%"
+    )
+}
+
+/// The same, for mute.
+pub fn set_mute_cmd(on: bool) -> String {
+    let (p, a, w) = if on {
+        ("1", "mute", "1")
+    } else {
+        ("0", "unmute", "0")
+    };
+    format!(
+        "pactl set-sink-mute @DEFAULT_SINK@ {p} >/dev/null 2>&1 || amixer set Master {a} >/dev/null 2>&1 || wpctl set-mute @DEFAULT_AUDIO_SINK@ {w}"
+    )
+}
+
 fn volume_pactl() -> Option<u32> {
     let out = std::process::Command::new("pactl")
         .args(["get-sink-volume", "@DEFAULT_SINK@"])

@@ -1,0 +1,106 @@
+//! Lo que se le dice al modelo, construido **de las mismas tablas que la
+//! gramatica**.
+//!
+//! Que el esquema y la instruccion salgan de un sitio no es tidiness: en
+//! Helios se separaron una vez y el resultado fue una instruccion que pedia
+//! campos que la gramatica ya no permitia, lo cual no se ve desde fuera — lo
+//! que se ve es un modelo que «no obedece». Aqui los temas, los idiomas y los
+//! programas se nombran una sola vez, en [`crate::catalogo`] y
+//! [`crate::programas`], y de ahi salen los dos.
+//!
+//! El idioma de la instruccion es ingles **a proposito**, como la de Helios:
+//! es la lengua en la que estos modelos siguen instrucciones mejor. Lo que
+//! tiene que salir en castellano es `entendido`, que es lo que lee la persona,
+//! y eso se le pide explicitamente.
+
+use eclipse_i18n::Lang;
+
+use crate::catalogo::{IDIOMAS, MAX_ACCIONES, TEMAS};
+use crate::esquema::MOTIVOS;
+
+/// La instruccion entera.
+///
+/// `programas` son los nombres instalados, los mismos que van en la gramatica.
+/// `lang` es el idioma de la sesion, que decide en que lengua tiene que
+/// escribir lo que ha entendido.
+pub fn de(peticion: &str, programas: &[String], lang: Lang) -> String {
+    let mut s = String::new();
+    s.push_str(
+        "You are LunarAI, the assistant of the Eclipse OS desktop. The person \
+         asks for something and you decide WHICH SETTINGS TO CHANGE.\n\n\
+         You do not write commands and you do not write code. You pick actions \
+         from a fixed list, and the desktop carries them out. Answer with JSON \
+         and nothing else.\n\n",
+    );
+    s.push_str("The actions, and what each one takes:\n");
+    s.push_str(&format!(
+        "- «tema»: the desktop look, which is also the WALLPAPER. One of: {}. \
+         `tecno` is dark with cyan instruments, `eclipse` is the dark blue \
+         default, `kde` and `win11` imitate those two desktops, `gnome` is \
+         labwc's own theme.\n",
+        TEMAS.join(", ")
+    ));
+    s.push_str(&format!(
+        "- «idioma»: the language of the session. One of: {}.\n",
+        IDIOMAS.join(", ")
+    ));
+    s.push_str(&format!(
+        "- «teclado»: the keyboard layout. One of: {}.\n",
+        IDIOMAS.join(", ")
+    ));
+    s.push_str(
+        "- «zona_horaria»: the timezone, as a country («ES», «US») or as an \
+         area and a city («Europe/Madrid»).\n\
+         - «volumen»: the output volume, 0 to 100.\n\
+         - «silencio»: mute (true) or unmute (false).\n",
+    );
+    if !programas.is_empty() {
+        s.push_str(&format!(
+            "- «abre»: start one of the programs INSTALLED on this machine. \
+             Only these, spelled exactly like this: {}.\n",
+            programas.join(", ")
+        ));
+    }
+    s.push_str(
+        "- «por_que_va_lento»: look at why the machine is slow. Pick this one \
+         for any question about speed, load, memory or what is eating the \
+         processor. It changes nothing.\n\
+         - «apaga»: shut down (reinicia false) or reboot (reinicia true). The \
+         person is asked before this happens.\n\n",
+    );
+    s.push_str(&format!(
+        "Rules:\n\
+         - At most {MAX_ACCIONES} actions, and only the ones that were asked \
+         for. «Make it dark and the keyboard Spanish» is two actions; one \
+         request is usually one.\n\
+         - **Pick nothing you were not asked for.** Changing a setting is not \
+         free: the person's desktop changes.\n\
+         - If what is asked cannot be done with the list above, do NOT pick \
+         the closest thing. Answer with «no_puedo» instead, and say which of \
+         these it is: {}.\n",
+        MOTIVOS.join(", ")
+    ));
+    s.push_str(match lang {
+        // `entendido` es lo unico que lee la persona, asi que va en su lengua.
+        // Y se le dice con un ejemplo, no solo con el nombre del idioma:
+        // «in Spanish» a secas lo cumplen a medias.
+        Lang::Es => {
+            "- «entendido» is the one sentence the person reads. Write it IN \
+             SPANISH, in the first person, saying what you are about to do: \
+             «Voy a poner el tema tecno».\n"
+        }
+        _ => {
+            "- «entendido» is the one sentence the person reads. Write it in \
+             English, in the first person, saying what you are about to do: \
+             «I am going to set the tecno look».\n"
+        }
+    });
+    s.push_str("\nWhat the person asked for:\n");
+    s.push_str(peticion.trim());
+    s.push('\n');
+    s
+}
+
+#[cfg(test)]
+#[path = "instruccion_tests.rs"]
+mod tests;
