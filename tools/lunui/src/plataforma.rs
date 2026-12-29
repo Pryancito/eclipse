@@ -1,0 +1,373 @@
+//! El panel anclado: la superficie de Wayland sobre la que pinta un `lunar*`.
+//!
+//! Esto es lo que `ferroui-wayland` **no** puede darnos. Su plataforma habla
+//! `xdg-shell`, que son ventanas y menus, y una barra de escritorio no es una
+//! ventana: es una superficie de **`wlr-layer-shell`**, anclada a un borde de
+//! la pantalla, con su zona exclusiva, y el compositor le reserva ese sitio y
+//! no la deja mover. Ademas carga libwayland con `dlopen`, que un musl
+//! estatico no puede hacer.
+//!
+//! Lo de aqui esta sobre **smithay-client-toolkit**, del mismo equipo que
+//! smithay -- que es lo que Moebius pidio usar --, sin sus features por
+//! defecto: `xkbcommon` es C y `calloop` es un bucle de eventos que sobra,
+//! porque el que manda es el despachador de FerroUI. Asi la crate es Rust puro
+//! y cruza a musl.
+//!
+//! Esta tanda llega hasta **pintar el panel**: la conexion, el anclaje, el
+//! buffer de memoria compartida y el bombeo de eventos. Colgar de aqui el
+//! `ITopLevelImpl` de FerroUI, para que lo que se pinte sean sus controles y no
+//! un color plano, es la tanda siguiente.
+
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::delegate_registry;
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::registry_handlers;
+use smithay_client_toolkit::shell::wlr_layer::{
+    Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+    LayerSurfaceConfigure,
+};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use std::time::{Duration, Instant};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
+use wayland_client::{Connection, EventQueue, QueueHandle};
+
+/// Que borde de la pantalla ocupa el panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Borde {
+    Arriba,
+    Abajo,
+    Izquierda,
+    Derecha,
+}
+
+impl Borde {
+    /// El anclaje de layer-shell: el borde propio **y los dos de al lado**, que
+    /// es lo que hace que la barra mida todo el ancho (o todo el alto) en vez
+    /// de quedarse del tamaño que pida.
+    fn anclaje(self) -> Anchor {
+        match self {
+            Borde::Arriba => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+            Borde::Abajo => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            Borde::Izquierda => Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM,
+            Borde::Derecha => Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM,
+        }
+    }
+
+    /// Si el grosor del panel es su alto (bordes horizontales) o su ancho.
+    fn es_horizontal(self) -> bool {
+        matches!(self, Borde::Arriba | Borde::Abajo)
+    }
+}
+
+/// Lo que puede salir mal al abrir un panel.
+#[derive(Debug)]
+pub enum Error {
+    /// No hay compositor al que conectarse (`WAYLAND_DISPLAY` sin socket).
+    SinCompositor(String),
+    /// El compositor no ofrece un protocolo que el panel necesita. El caso que
+    /// importa es `zwlr_layer_shell_v1`: GNOME no lo sirve, asi que ahi un
+    /// `lunar*` no puede anclar su barra y hay que decirlo, no fallar raro.
+    SinProtocolo(&'static str),
+    /// El compositor no contesto a tiempo.
+    SinRespuesta,
+    /// Memoria compartida: no se pudo reservar o mapear el buffer.
+    Memoria(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::SinCompositor(e) => write!(f, "no hay compositor de Wayland: {e}"),
+            Error::SinProtocolo(p) => write!(f, "el compositor no ofrece {p}"),
+            Error::SinRespuesta => write!(f, "el compositor no contesto a tiempo"),
+            Error::Memoria(e) => write!(f, "la memoria compartida del panel: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// El estado que los manejadores de smithay-client-toolkit van rellenando.
+struct Estado {
+    registry_state: RegistryState,
+    output_state: OutputState,
+    shm: Shm,
+    capa: LayerSurface,
+    /// La medida que el compositor ha dicho, en pixeles. `None` hasta la
+    /// primera configuracion, que es lo que hay que esperar antes de pintar:
+    /// el panel pide un grosor y el ancho lo pone la pantalla.
+    medida: Option<(u32, u32)>,
+    /// La escala de la salida, para una pantalla densa.
+    escala: i32,
+    cerrado: bool,
+}
+
+/// Un panel anclado a un borde de la pantalla.
+pub struct Panel {
+    conexion: Connection,
+    cola: EventQueue<Estado>,
+    estado: Estado,
+    pool: Option<SlotPool>,
+    borde: Borde,
+}
+
+impl Panel {
+    /// Abre el panel y **espera a que el compositor lo configure**, que es
+    /// cuando se sabe cuanto mide.
+    ///
+    /// `nombre` es el que el compositor enseña en sus registros; `grosor` es el
+    /// alto de una barra horizontal o el ancho de una vertical, y la otra
+    /// medida la pone la pantalla.
+    pub fn abrir(nombre: &str, borde: Borde, grosor: u32) -> Result<Panel, Error> {
+        let conexion =
+            Connection::connect_to_env().map_err(|e| Error::SinCompositor(e.to_string()))?;
+        let (globals, cola) = registry_queue_init::<Estado>(&conexion)
+            .map_err(|e| Error::SinCompositor(e.to_string()))?;
+        let qh = cola.handle();
+
+        let compositor = CompositorState::bind(&globals, &qh)
+            .map_err(|_| Error::SinProtocolo("wl_compositor"))?;
+        let shell = LayerShell::bind(&globals, &qh)
+            .map_err(|_| Error::SinProtocolo("zwlr_layer_shell_v1"))?;
+        let shm = Shm::bind(&globals, &qh).map_err(|_| Error::SinProtocolo("wl_shm"))?;
+
+        let superficie = compositor.create_surface(&qh);
+        // `Layer::Top`, no `Overlay`: una barra se tapa con una ventana a
+        // pantalla completa, y `Overlay` se quedaria encima del video.
+        let capa = shell.create_layer_surface(&qh, superficie, Layer::Top, Some(nombre), None);
+        capa.set_anchor(borde.anclaje());
+        if borde.es_horizontal() {
+            capa.set_size(0, grosor);
+        } else {
+            capa.set_size(grosor, 0);
+        }
+        // La zona exclusiva es lo que hace que las ventanas maximizadas no se
+        // metan debajo de la barra. Es el grosor, no la medida entera.
+        capa.set_exclusive_zone(grosor as i32);
+        // El panel no se queda el teclado: un clic en la barra no debe robarle
+        // las teclas a la ventana en la que se estaba escribiendo.
+        capa.set_keyboard_interactivity(KeyboardInteractivity::None);
+        // Un primer commit SIN buffer es lo que mapea la superficie; el
+        // compositor contesta con la configuracion, y solo entonces se pinta.
+        capa.commit();
+
+        let estado = Estado {
+            registry_state: RegistryState::new(&globals),
+            output_state: OutputState::new(&globals, &qh),
+            shm,
+            capa,
+            medida: None,
+            escala: 1,
+            cerrado: false,
+        };
+
+        let mut panel = Panel {
+            conexion,
+            cola,
+            estado,
+            pool: None,
+            borde,
+        };
+        panel.esperar_configuracion(Duration::from_secs(5))?;
+        Ok(panel)
+    }
+
+    /// Da vueltas a la cola de eventos hasta que llega la primera
+    /// configuracion, o se acaba el plazo.
+    fn esperar_configuracion(&mut self, plazo: Duration) -> Result<(), Error> {
+        let empezo = Instant::now();
+        while self.estado.medida.is_none() {
+            if empezo.elapsed() > plazo {
+                return Err(Error::SinRespuesta);
+            }
+            self.cola
+                .blocking_dispatch(&mut self.estado)
+                .map_err(|e| Error::SinCompositor(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Lo que mide el panel en pixeles, ya con la escala de la pantalla
+    /// aplicada: es el tamaño del buffer que hay que pintar.
+    pub fn medida(&self) -> (u32, u32) {
+        let (ancho, alto) = self.estado.medida.unwrap_or((0, 0));
+        let escala = self.estado.escala.max(1) as u32;
+        (ancho * escala, alto * escala)
+    }
+
+    /// La escala de la pantalla donde esta el panel.
+    pub fn escala(&self) -> i32 {
+        self.estado.escala.max(1)
+    }
+
+    /// El borde al que esta anclado.
+    pub fn borde(&self) -> Borde {
+        self.borde
+    }
+
+    /// Si el compositor ha pedido cerrarlo.
+    pub fn cerrado(&self) -> bool {
+        self.estado.cerrado
+    }
+
+    /// Pinta el panel y lo presenta.
+    ///
+    /// `pintor` recibe los pixeles del buffer en **BGRA premultiplicado**, que
+    /// es lo que `wl_shm` llama `Argb8888` y lo que ya pinta `lunarbar`: en
+    /// memoria el byte 0 es el azul. El buffer se pide del tamaño que el
+    /// compositor dijo, asi que `pintor` puede contar con que mide
+    /// [`Panel::medida`].
+    pub fn pintar(&mut self, pintor: impl FnOnce(&mut [u8], u32, u32)) -> Result<(), Error> {
+        let (ancho, alto) = self.medida();
+        if ancho == 0 || alto == 0 {
+            return Ok(());
+        }
+        let paso = ancho as i32 * 4;
+        let falta = (paso * alto as i32) as usize;
+
+        // El pool se reserva una vez y crece solo si el panel crece: una barra
+        // se repinta muchas veces por segundo y reservar memoria compartida en
+        // cada fotograma seria un syscall por fotograma.
+        let pool = match self.pool.as_mut() {
+            Some(pool) => pool,
+            None => {
+                let pool = SlotPool::new(falta, &self.estado.shm)
+                    .map_err(|e| Error::Memoria(e.to_string()))?;
+                self.pool.insert(pool)
+            }
+        };
+        pool.resize(falta.max(pool.len()))
+            .map_err(|e| Error::Memoria(e.to_string()))?;
+
+        let (buffer, lienzo) = pool
+            .create_buffer(ancho as i32, alto as i32, paso, wl_shm::Format::Argb8888)
+            .map_err(|e| Error::Memoria(e.to_string()))?;
+
+        pintor(lienzo, ancho, alto);
+
+        let superficie = self.estado.capa.wl_surface();
+        superficie.damage_buffer(0, 0, ancho as i32, alto as i32);
+        buffer
+            .attach_to(superficie)
+            .map_err(|e| Error::Memoria(e.to_string()))?;
+        self.estado.capa.commit();
+        self.conexion
+            .flush()
+            .map_err(|e| Error::SinCompositor(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Atiende lo que el compositor haya mandado sin quedarse esperando.
+    ///
+    /// Es lo que hay que llamar desde el bucle del programa; `bloquear` espera
+    /// a que llegue algo, que es lo que se quiere cuando no hay nada que
+    /// repintar.
+    pub fn bombear(&mut self, bloquear: bool) -> Result<(), Error> {
+        let resultado = if bloquear {
+            self.cola.blocking_dispatch(&mut self.estado).map(|_| ())
+        } else {
+            self.cola.roundtrip(&mut self.estado).map(|_| ())
+        };
+        resultado.map_err(|e| Error::SinCompositor(e.to_string()))
+    }
+}
+
+impl CompositorHandler for Estado {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        nueva: i32,
+    ) {
+        self.escala = nueva.max(1);
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl OutputHandler for Estado {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl LayerShellHandler for Estado {
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
+        self.cerrado = true;
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &LayerSurface,
+        configuracion: LayerSurfaceConfigure,
+        _serial: u32,
+    ) {
+        // El compositor puede contestar 0 en una dimension: significa «la que
+        // tu quieras». Para un panel anclado a sus tres bordes eso no pasa en
+        // la larga, pero en la corta es justo lo que pedimos, asi que un cero
+        // se queda con lo que ya hubiera.
+        let (ancho, alto) = configuracion.new_size;
+        let (antes_ancho, antes_alto) = self.medida.unwrap_or((0, 0));
+        self.medida = Some((
+            if ancho == 0 { antes_ancho } else { ancho },
+            if alto == 0 { antes_alto } else { alto },
+        ));
+    }
+}
+
+impl ShmHandler for Estado {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+delegate_registry!(Estado);
+smithay_client_toolkit::delegate_dispatch2!(Estado);
+
+impl ProvidesRegistryState for Estado {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+
+    registry_handlers![OutputState];
+}
