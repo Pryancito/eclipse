@@ -217,6 +217,8 @@ impl linux_object::fs::FsIoctlContext for FsIoctlCtx<'_> {
     }
 }
 
+mod fs_flags;
+use fs_flags::fs_flags_ioctl;
 #[cfg(test)]
 mod drm_ioctl_layout_tests;
 #[cfg(test)]
@@ -418,6 +420,14 @@ impl Syscall<'_> {
                 })
             );
         })?;
+        // A TUN or TAP device says what an empty packet is (`EINVAL`).
+        if len == 0
+            && file_like
+                .downcast_ref::<linux_object::net::tun::TunFile>()
+                .is_some()
+        {
+            return file_like.write(&[]);
+        }
         let chunk_size = len.min(crate::net::message_io_cap_for(&file_like, true));
         let waits = self.waits_for_room(&file_like);
         let dsp = blocking_dsp(&file_like);
@@ -1092,6 +1102,10 @@ impl Syscall<'_> {
         Self::truncate_type(metadata.type_)?;
         proc.check_access(&metadata, 0o2, true)?;
         self.check_fsize_growth(metadata.size as u64, len as u64)?;
+        if inode.fs_flags().map_or(false, |f| f & 0x30 != 0) {
+            return Err(LxError::EPERM);
+        }
+        linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
         linux_object::fs::resize_cached(&inode, len)
             .map_err(|e| linux_object::fs::fs_grow_error(&inode, e))?;
         Ok(0)
@@ -1132,6 +1146,7 @@ impl Syscall<'_> {
         if !linux_object::fs::memfd_resize_allowed(&file.inode(), len as u64) {
             return Err(LxError::EPERM);
         }
+        linux_object::fs::setid::remove_privs_of(proc, &file.inode(), &metadata)?;
         file.set_len(len as u64)?;
         // Leak telemetry: the desktop OOM is unfreed memfd content, and
         // ftruncate is the call that sizes memfds — every 64th call, log the
@@ -1274,6 +1289,21 @@ impl Syscall<'_> {
             {
                 res?;
                 return Ok(0);
+            }
+        }
+        // `vfs_fallocate`: nothing on an immutable inode, and only a plain
+        // allocation on an append-only one.
+        if let Some(fl) = file.inode().fs_flags() {
+            if fl & 0x10 != 0 || (fl & 0x20 != 0 && mode & !FALLOC_FL_KEEP_SIZE != 0) {
+                return Err(LxError::EPERM);
+            }
+        }
+        // A tmpfs takes the room now (`shmem_fallocate`), so writes into the
+        // range cannot run out of it (xfstests generic/274), and it still
+        // reads as a hole to `SEEK_DATA`.
+        if matches!(op, FallocateOp::Allocate { .. }) && resizable {
+            if let Some(res) = file.inode().preallocate(offset, len) {
+                res.map_err(|e| linux_object::fs::fs_grow_error(&file.inode(), e))?;
             }
         }
         if grows && end > meta.size {
@@ -2166,6 +2196,9 @@ impl Syscall<'_> {
             if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, request as u32, arg1, &ctx) {
                 return res;
             }
+            if let Some(res) = fs_flags_ioctl(proc, file, request as u32, arg1) {
+                return res;
+            }
             // FICLONE family and FS_IOC_FIEMAP are answered at the VFS layer on Linux.
             // Without a supporting mount, falling through hits sfs's unknown-cmd
             // → EINVAL, which `cp`/`apt`/`dpkg` do not treat as "copy instead" (they want EOPNOTSUPP).
@@ -2308,6 +2341,14 @@ impl Syscall<'_> {
             if let Some(ret) = self.sys_nvidia_ioctl(&file_like, request, arg1) {
                 return ret;
             }
+        }
+        // `/dev/net/tun`: making an interface is the administrator's, which
+        // only this layer knows (`tun_set_iff`).
+        if let Some(tun) = file_like.downcast_ref::<linux_object::net::tun::TunFile>() {
+            let admin = self
+                .linux_process()
+                .capable(linux_object::process::CAP_NET_ADMIN);
+            return tun.ioctl_as(request as u32, arg1, admin);
         }
         // `/dev/kvm` and its VM and vCPU fds: new fds, and `KVM_RUN`, which
         // has to be able to yield and stop for a signal (see `kvm.rs`).
@@ -2611,7 +2652,22 @@ impl Syscall<'_> {
             // Linux does for a filesystem without sealing support.
             let file = file_like.downcast_ref::<File>().ok_or(LxError::EINVAL)?;
             let inode = file.inode();
-            let seals = linux_object::fs::memfd_seals(&inode).ok_or(LxError::EINVAL)?;
+            let Some(seals) = linux_object::fs::memfd_seals(&inode) else {
+                // A tmpfs file is shmem too: sealable, and created with
+                // `F_SEAL_SEAL` (only a memfd starts without it), so it
+                // reports that and refuses any more.
+                const F_SEAL_SEAL: usize = 1;
+                if inode.fs().info().ftype == rcore_fs::vfs::TMPFS_MAGIC
+                    && inode.metadata()?.type_ == rcore_fs::vfs::FileType::File
+                {
+                    return if cmd == F_GET_SEALS {
+                        Ok(F_SEAL_SEAL)
+                    } else {
+                        Err(LxError::EPERM)
+                    };
+                }
+                return Err(LxError::EINVAL);
+            };
             return if cmd == F_GET_SEALS {
                 Ok(seals as usize)
             } else if !file.flags().writable() {
@@ -3084,6 +3140,14 @@ impl Syscall<'_> {
             TimesToSet::Set { atime, mtime } => (atime, mtime, true),
         };
         let mut metadata = inode.metadata()?;
+        // `notify_change`: times set by hand on an immutable or
+        // append-only inode, and a touch of an immutable one
+        // (`inode_permission(MAY_WRITE)`), are `EPERM`.
+        if let Some(fl) = inode.fs_flags() {
+            if fl & 0x10 != 0 || (fl & 0x20 != 0 && explicit) {
+                return Err(LxError::EPERM);
+            }
+        }
         self.linux_process().check_utimes(&metadata, explicit)?;
         if let Some(t) = atime {
             metadata.atime = rcore_fs::vfs::Timespec {

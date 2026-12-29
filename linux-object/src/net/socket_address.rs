@@ -137,6 +137,12 @@ pub struct LinkLevelEndpoint {
     pub halen: u8,
     /// Protocol (host-endian)
     pub protocol: u16,
+    /// `sll_pkttype` of a frame received: `PACKET_HOST` (0), or
+    /// `PACKET_OUTGOING` (4) for one this machine sent.
+    pub pkttype: u8,
+    /// `sll_hatype`, when the interface says (`ARPHRD_NONE` for a TUN
+    /// device); 0 lets the address tell Ethernet from the loopback.
+    pub hatype: u16,
 }
 
 impl LinkLevelEndpoint {
@@ -147,6 +153,8 @@ impl LinkLevelEndpoint {
             addr: [0; 8],
             halen: 0,
             protocol: 0,
+            pkttype: 0,
+            hatype: 0,
         }
     }
 }
@@ -216,7 +224,9 @@ impl From<Endpoint> for SockAddr {
             // whatever its index: on a machine whose card is listed
             // first, every frame `arping` read off `eth0` said it came by
             // a loopback, and it counted no answer.
-            let hatype = if link_level.halen == 0 && link_level.interface_index == 1 {
+            let hatype = if link_level.hatype != 0 {
+                link_level.hatype
+            } else if link_level.halen == 0 && link_level.interface_index == 1 {
                 ARPHRD_LOOPBACK
             } else {
                 ARPHRD_ETHER
@@ -227,7 +237,7 @@ impl From<Endpoint> for SockAddr {
                     sll_protocol: link_level.protocol.to_be(),
                     sll_ifindex: link_level.interface_index as u32,
                     sll_hatype: hatype,
-                    sll_pkttype: 0,
+                    sll_pkttype: link_level.pkttype,
                     sll_halen: link_level.halen,
                     sll_addr,
                 },

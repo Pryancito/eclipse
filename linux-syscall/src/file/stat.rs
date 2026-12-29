@@ -171,6 +171,13 @@ impl Syscall<'_> {
         {
             x.set_atomic_write_unit(unit);
         }
+        // `shmem_getattr`: the chattr flags a tmpfs keeps, in the
+        // `STATX_ATTR_*` bits that share their values (immutable 0x10,
+        // append 0x20, nodump 0x40).
+        if let Some(fl) = inode.as_ref().and_then(|i| i.fs_flags()) {
+            x.stx_attributes |= (fl & 0x70) as u64;
+            x.stx_attributes_mask |= 0x70;
+        }
         // `struct statx` is the same 256 bytes in both ABIs --- it was
         // designed that way --- but on i386 a `long long` is aligned to 4,
         // so a 32-bit program's `struct statx *` is 4-aligned and the typed

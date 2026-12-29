@@ -302,6 +302,30 @@ impl MsgQueue {
         Ok((mtype, data))
     }
 
+    /// `MSG_COPY`: a copy of the message at `index` in queue order, which
+    /// stays queued. A negative index or one past the last is
+    /// [`MsgRecvError::NoMsg`], a message larger than `max_size` is
+    /// [`MsgRecvError::TooBig`] (`MSG_NOERROR` does not truncate a copy:
+    /// the caller answers `EINVAL` for it).
+    pub fn try_copy(
+        &self,
+        index: isize,
+        max_size: usize,
+    ) -> Result<(isize, Vec<u8>), MsgRecvError> {
+        let inner = self.inner.lock();
+        if inner.removed {
+            return Err(MsgRecvError::Removed);
+        }
+        let msg = (index >= 0)
+            .then(|| inner.messages.get(index as usize))
+            .flatten()
+            .ok_or(MsgRecvError::NoMsg(inner.generation))?;
+        if msg.data.len() > max_size {
+            return Err(MsgRecvError::TooBig);
+        }
+        Ok((msg.mtype, msg.data.clone()))
+    }
+
     /// Park until this queue may have changed since `since`, the generation a
     /// failed [`try_send`](Self::try_send) or [`try_recv`](Self::try_recv)
     /// carried: a message landed, one left, or the queue was removed
@@ -343,18 +367,24 @@ impl MsgQueue {
     /// `usize::MAX` turns the queue into unbounded pinned kernel memory, eight
     /// kilobytes per `msgsnd`.
     pub fn set(&self, new: &MsqidDs, euid: u32) -> Result<(), LxError> {
+        self.set_with(new, euid, euid == 0)
+    }
+
+    /// [`Self::set`] with `may_raise` saying whether the caller holds
+    /// `CAP_SYS_RESOURCE`: a `msg_qbytes` past `MSGMNB` without it is
+    /// `EPERM`, and nothing is changed (`msgctl_down`).
+    pub fn set_with(&self, new: &MsqidDs, euid: u32, may_raise: bool) -> Result<(), LxError> {
         let mut inner = self.inner.lock();
         if !inner.ds.perm.may_control(euid) {
+            return Err(LxError::EPERM);
+        }
+        if new.qbytes > MSGMNB && !may_raise {
             return Err(LxError::EPERM);
         }
         inner.ds.perm.uid = new.perm.uid;
         inner.ds.perm.gid = new.perm.gid;
         inner.ds.perm.mode = new.perm.mode & 0o777;
-        inner.ds.qbytes = if euid == 0 {
-            new.qbytes
-        } else {
-            new.qbytes.min(MSGMNB)
-        };
+        inner.ds.qbytes = new.qbytes;
         inner.ds.ctime = TimeSpec::now().sec;
         Ok(())
     }
@@ -927,6 +957,20 @@ mod msg_control_tests {
         assert_eq!(queue.set(&back, STRANGER), Err(LxError::EPERM));
     }
 
+    /// `MSG_COPY` reads by position and leaves the queue as it was.
+    #[test]
+    fn a_copy_takes_the_message_at_an_index_and_leaves_it() {
+        let queue = owned_by(OWNER);
+        for t in 1..=3 {
+            assert!(queue.try_send(t, &[t as u8; 4], PID).is_ok());
+        }
+        assert_eq!(queue.try_copy(1, 4).ok(), Some((2, alloc::vec![2u8; 4])));
+        assert!(matches!(queue.try_copy(3, 4), Err(MsgRecvError::NoMsg(_))));
+        assert!(matches!(queue.try_copy(-3, 4), Err(MsgRecvError::NoMsg(_))));
+        assert!(matches!(queue.try_copy(0, 3), Err(MsgRecvError::TooBig)));
+        assert_eq!(queue.stat().qnum, 3);
+    }
+
     // -------------------------------------------------------------- qbytes
 
     /// `try_send` measures the queue against `qbytes`, so an `IPC_SET` with
@@ -938,8 +982,14 @@ mod msg_control_tests {
         let queue = owned_by(OWNER);
         let mut ds = queue.stat();
         ds.qbytes = usize::MAX;
-        assert_eq!(queue.set(&ds, OWNER), Ok(()));
+        assert_eq!(queue.set(&ds, OWNER), Err(LxError::EPERM));
         assert_eq!(queue.stat().qbytes, MSGMNB);
+        // gVisor's `MsgCtlIpcSetMaxBytes`: root without `CAP_SYS_RESOURCE`.
+        ds.qbytes = MSGMNB + 10;
+        assert_eq!(queue.set_with(&ds, ROOT, false), Err(LxError::EPERM));
+        ds.qbytes = MSGMNB - 10;
+        assert_eq!(queue.set_with(&ds, ROOT, false), Ok(()));
+        assert_eq!(queue.stat().qbytes, MSGMNB - 10);
     }
 
     #[test]
@@ -1193,7 +1243,7 @@ mod msg_control_tests {
         let queue = owned_by(ALMOST_ROOT);
         let mut up = queue.stat();
         up.qbytes = MSGMNB * 4;
-        assert_eq!(queue.set(&up, ALMOST_ROOT), Ok(()));
+        assert_eq!(queue.set(&up, ALMOST_ROOT), Err(LxError::EPERM));
         assert_eq!(
             queue.stat().qbytes,
             MSGMNB,

@@ -43,6 +43,8 @@ use de_thread::de_thread;
 use de_thread::kill_siblings;
 /// `kcmp(2)`.
 mod kcmp;
+/// `ptrace(2)`.
+mod ptrace;
 /// `process_vm_readv(2)` and `process_vm_writev(2)`.
 mod process_vm;
 /// `struct sched_attr` in and out.
@@ -51,10 +53,13 @@ mod sched_task;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
 mod fork_start;
+/// The keep-caps, securebits and ambient `prctl` options.
+mod prctl_caps;
 /// `seccomp(2)`.
 mod seccomp;
 /// `unshare(2)` without namespaces.
 mod unshare;
+use prctl_caps::{PR_CAP_AMBIENT, PR_GET_SECUREBITS, PR_SET_SECUREBITS};
 use sched_attr::*;
 
 const P_ALL: i32 = 0;
@@ -94,6 +99,8 @@ const PR_SET_PDEATHSIG: i32 = 1;
 const PR_GET_PDEATHSIG: i32 = 2;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_DUMPABLE: i32 = 3;
+/// Yama: who may trace this process (`PR_SET_PTRACER`).
+const PR_SET_PTRACER: i32 = 0x5961_6d61;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_SET_DUMPABLE: i32 = 4;
 /// See [`PR_SET_PDEATHSIG`].
@@ -117,6 +124,8 @@ const PR_SET_TIMERSLACK: i32 = 29;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_TIMERSLACK: i32 = 30;
 /// See [`PR_SET_PDEATHSIG`].
+const PR_SET_MM: i32 = 35;
+/// See [`PR_SET_PDEATHSIG`].
 const PR_SET_CHILD_SUBREAPER: i32 = 36;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_CHILD_SUBREAPER: i32 = 37;
@@ -130,6 +139,45 @@ const PR_GET_TID_ADDRESS: i32 = 40;
 const PR_SET_THP_DISABLE: i32 = 41;
 /// See [`PR_SET_PDEATHSIG`].
 const PR_GET_THP_DISABLE: i32 = 42;
+
+/// `PR_SET_MM_MAP`, the checkpoint/restore form that sets every field at
+/// once from a `struct prctl_mm_map`.
+const PR_SET_MM_MAP: usize = 14;
+/// `PR_SET_MM_MAP_SIZE`: the size of that structure.
+const PR_SET_MM_MAP_SIZE: usize = 15;
+/// `PR_SET_MM_AUXV`, the one other option with a fourth argument.
+const PR_SET_MM_AUXV: usize = 12;
+/// `sizeof(struct prctl_mm_map)`: thirteen `__u64`s, a `__u64 *`, a
+/// `__u32` and a `__u32` padded to eight.
+const PRCTL_MM_MAP_SIZE: u32 = 104;
+
+/// What `prctl_set_mm` does once its checks pass.
+#[derive(Debug, PartialEq, Eq)]
+enum SetMm {
+    /// `PR_SET_MM_MAP_SIZE`: write the structure's size.
+    MapSize,
+}
+
+/// `prctl_set_mm`: the checks in Linux's order. A fifth argument, or a
+/// fourth on an option that takes none, is `EINVAL`; the size query needs
+/// no privilege; everything else needs `CAP_SYS_RESOURCE` over the machine
+/// (`EPERM`, whatever user namespace the caller holds capabilities in).
+/// This kernel does not let a process rewrite where its own code, data,
+/// stack, arguments or auxiliary vector are, so what a privileged caller
+/// asks after that is `EINVAL`, which is what Linux answers for an option
+/// or an address it will not take.
+fn prctl_set_mm_verdict(opt: usize, a4: usize, a5: usize, capable: bool) -> LxResult<SetMm> {
+    if a5 != 0 || (a4 != 0 && !matches!(opt, PR_SET_MM_AUXV | PR_SET_MM_MAP | PR_SET_MM_MAP_SIZE)) {
+        return Err(LxError::EINVAL);
+    }
+    if opt == PR_SET_MM_MAP_SIZE {
+        return Ok(SetMm::MapSize);
+    }
+    if !capable {
+        return Err(LxError::EPERM);
+    }
+    Err(LxError::EINVAL)
+}
 
 /// Linux's default timer slack, 50 us (`init_task`'s `timer_slack_ns`), which
 /// is what `PR_SET_TIMERSLACK` restores for a non-positive argument and what
@@ -488,6 +536,17 @@ enum ChildOf {
     CallersParent,
 }
 
+impl ChildOf {
+    /// The clone flags `ptrace` tells a fork from a clone by: the exit
+    /// signal (`CSIGNAL`).
+    fn trace_flags(&self) -> u64 {
+        match *self {
+            ChildOf::Caller(sig) => sig as u64,
+            ChildOf::CallersParent => linux_object::signal::Signal::SIGCHLD as u64,
+        }
+    }
+}
+
 /// The words a fork-like clone writes into the caller's memory: the pidfd's
 /// number (`CLONE_PIDFD`) and the child's tid (`CLONE_PARENT_SETTID`).
 /// Linux writes both once the child exists and before it runs, in
@@ -743,6 +802,7 @@ impl Syscall<'_> {
             child_of,
             words,
             &mut reserved,
+            child_of.trace_flags(),
         )?;
         info!("fork: {} -> {}", self.zircon_process().id(), new_proc.id());
         Ok((new_proc, tid))
@@ -778,8 +838,14 @@ impl Syscall<'_> {
             child_of,
             words,
             &mut reserved,
+            child_of.trace_flags() | CloneFlags::VFORK.bits() as u64,
         )?;
         drop(reserved);
+        // The tracer hears of the child before this thread waits for it.
+        let traced = linux_object::process::ptrace::any_traced();
+        if traced {
+            linux_object::process::ptrace::clone_event_stop(&self.thread.inner()).await;
+        }
 
         let new_proc_obj: Arc<dyn KernelObject> = new_proc.clone();
         info!(
@@ -801,6 +867,10 @@ impl Syscall<'_> {
             new_proc_obj.wait_signal(Signal::USER_SIGNAL_0 | Signal::PROCESS_TERMINATED),
         )
         .await;
+        if traced {
+            let vpid = self.linux_process().pid_vnr(new_proc.id());
+            linux_object::process::ptrace::vfork_done_stop(&self.thread.inner(), vpid as KoID).await;
+        }
         Ok((new_proc, tid))
     }
 
@@ -1117,6 +1187,10 @@ impl Syscall<'_> {
         // put every thread in a sandbox between the copy above and here.
         self.linux_process().give_seccomp(self.thread, &new_thread);
         let tid = new_thread.id();
+        // `copy_creds`: the new thread starts with this thread's own
+        // credentials, which may not be the process's (`thread_creds`).
+        self.linux_process()
+            .thread_inherits_creds(self.thread.id(), tid);
         // Everything from here to `start` can fail, and every one of those
         // failures is on a pointer or a context userspace chose. A thread that
         // was created and never started is a thread nobody ever takes out of
@@ -1272,6 +1346,15 @@ impl Syscall<'_> {
         }
         if clone_flags.contains(CloneFlags::CHILD_CLEARTID) {
             new_thread.set_tid_address(child_tid);
+        }
+        // A tracer that follows clones has the new thread from its first
+        // instruction.
+        if linux_object::process::ptrace::any_traced() {
+            linux_object::process::ptrace::on_clone(
+                &self.thread.inner(),
+                new_thread,
+                clone_flags.bits() as u64,
+            );
         }
         new_thread.start(self.thread_fn).inspect_err(|_| {
             if let Some(fd) = pidfd {
@@ -2021,6 +2104,16 @@ impl Syscall<'_> {
         if self.thread.id() != self.zircon_process().id() {
             match self.thread.successor_as_leader() {
                 Ok(leader) => {
+                    // A tracer follows the image to the thread it runs in,
+                    // which goes by the pid (`de_thread`'s `exchange_tids`).
+                    if linux_object::process::ptrace::any_traced() {
+                        linux_object::process::ptrace::exec_successor(&self.thread.inner(), &leader);
+                    }
+                    linux_object::process::ptrace::yama::leader_replaced(
+                        self.zircon_process().id(),
+                        &self.thread.inner(),
+                        &leader,
+                    );
                     match leader.start_with(
                         |ctx| {
                             ctx.setup_uspace(entry, start_sp, &[arg0, 0, 0]);
@@ -3006,6 +3099,21 @@ impl Syscall<'_> {
                 out.write(proc.pdeathsig() as i32)?;
                 Ok(0)
             }
+            PR_SET_PTRACER => {
+                use linux_object::process::ptrace::yama;
+                let arg = match a2 {
+                    0 | yama::PR_SET_PTRACER_ANY => a2,
+                    pid => {
+                        let nr = self.vpid(pid as i32 as KoID);
+                        if nr == 0 {
+                            return Err(LxError::EINVAL);
+                        }
+                        nr as usize
+                    }
+                };
+                yama::set_ptracer(self.zircon_process().id(), arg)?;
+                Ok(0)
+            }
             PR_GET_DUMPABLE => Ok(proc.dumpable() as usize),
             PR_SET_DUMPABLE => {
                 // prctl(2): since Linux 2.6.13 only SUID_DUMP_DISABLE (0) and
@@ -3121,11 +3229,19 @@ impl Syscall<'_> {
                 Ok(0)
             }
             PR_GET_THP_DISABLE => Ok(proc.thp_disable() as usize),
-            PR_SET_KEEPCAPS => {
-                proc.set_keep_caps(keepcaps_arg(a2)?);
+            PR_SET_KEEPCAPS | PR_GET_KEEPCAPS | PR_GET_SECUREBITS | PR_SET_SECUREBITS
+            | PR_CAP_AMBIENT => self.prctl_caps(option, a2, a3, a4, a5),
+            PR_SET_MM => {
+                let SetMm::MapSize = prctl_set_mm_verdict(
+                    a2,
+                    a4,
+                    a5,
+                    proc.capable(linux_object::process::CAP_SYS_RESOURCE),
+                )?;
+                let mut out: UserOutPtr<u32> = a3.into();
+                out.write(PRCTL_MM_MAP_SIZE)?;
                 Ok(0)
             }
-            PR_GET_KEEPCAPS => Ok(proc.keep_caps() as usize),
             _ => {
                 debug!("prctl: unknown option {}", option);
                 Err(LxError::EINVAL)
@@ -3705,67 +3821,7 @@ mod comm_from_path_tests {
 mod keepcaps_tests;
 
 #[cfg(test)]
-mod wait4_finish_tests {
-    //! `wait4(2)`'s out-pointers when `WNOHANG` finds nothing.
-
-    use super::*;
-    use linux_object::process::ChildCpu;
-
-    /// Nothing found is 0 and both out-pointers untouched: the status the
-    /// caller kept there stays.
-    #[test]
-    fn nothing_found_leaves_the_status_and_the_rusage_alone() {
-        let mut status: i32 = 0x1234;
-        let mut rusage = RUsage::default();
-        rusage.utime.sec = 9;
-        let ws = UserOutPtr::from(&mut status as *mut i32 as usize);
-        let ru = UserOutPtr::from(&mut rusage as *mut RUsage as usize);
-        assert_eq!(wait4_finish(ws, ru, None, false), Ok(0));
-        assert_eq!(status, 0x1234, "the status the caller kept");
-        assert_eq!(rusage.utime.sec, 9);
-        // Null pointers are fine either way.
-        assert_eq!(
-            wait4_finish(UserOutPtr::from(0), UserOutPtr::from(0), None, false),
-            Ok(0)
-        );
-    }
-
-    /// A child found is its pid, its status and its CPU time.
-    #[test]
-    fn a_child_found_is_its_pid_with_status_and_cpu_time_written() {
-        let mut status: i32 = 0x1234;
-        let mut rusage = RUsage::default();
-        let ws = UserOutPtr::from(&mut status as *mut i32 as usize);
-        let ru = UserOutPtr::from(&mut rusage as *mut RUsage as usize);
-        let cpu = ChildCpu {
-            utime_ns: 1_500_000_000,
-            stime_ns: 250_000,
-            ..Default::default()
-        };
-        assert_eq!(
-            wait4_finish(ws, ru, Some((4242, 7 << 8, cpu)), false),
-            Ok(4242)
-        );
-        assert_eq!(status, 7 << 8);
-        assert_eq!((rusage.utime.sec, rusage.utime.usec), (1, 500_000));
-        assert_eq!((rusage.stime.sec, rusage.stime.usec), (0, 250));
-        // With null pointers the pid still comes back.
-        let cpu = ChildCpu {
-            utime_ns: 0,
-            stime_ns: 0,
-            ..Default::default()
-        };
-        assert_eq!(
-            wait4_finish(
-                UserOutPtr::from(0),
-                UserOutPtr::from(0),
-                Some((5, 0, cpu)),
-                false
-            ),
-            Ok(5)
-        );
-    }
-}
+mod wait4_finish_tests;
 
 #[cfg(test)]
 mod waitid_report_tests;

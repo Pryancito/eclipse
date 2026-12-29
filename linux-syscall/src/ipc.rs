@@ -2,7 +2,7 @@ use super::*;
 use crate::narrow::ipcbuf;
 use alloc::vec::Vec;
 use bitflags::*;
-use linux_object::process::CAP_IPC_OWNER;
+use linux_object::process::{CAP_IPC_OWNER, CAP_SYS_RESOURCE};
 use linux_object::time::TimeSpec;
 use numeric_enum_macro::numeric_enum;
 use zircon_object::vm::*;
@@ -398,12 +398,12 @@ impl Syscall<'_> {
                         let nowait = sem_flags(ops[op_index].flags)
                             .unwrap()
                             .contains(SemFlags::IPC_NOWAIT);
-                        (sem_num, snapshot[sem_num].1, nowait)
+                        (sem_num, snapshot[sem_num].1, nowait, ops[op_index].op == 0)
                     }
                 }
             };
 
-            let (sem_num, generation, nowait) = blocked_on;
+            let (sem_num, generation, nowait, for_zero) = blocked_on;
             if nowait {
                 // semop(2): with IPC_NOWAIT the call "fails with errno set to
                 // EAGAIN" rather than blocking. It used to answer ENOSYS,
@@ -412,11 +412,11 @@ impl Syscall<'_> {
                 // semaphores" and gave up for good.
                 return Err(LxError::EAGAIN);
             }
-            sem_array
-                .get_sem(sem_num)
-                .ok_or(LxError::EFBIG)?
-                .wait_for_change_until(generation, deadline)
-                .await?;
+            let sem = sem_array.get_sem(sem_num).ok_or(LxError::EFBIG)?;
+            // `semncnt`/`semzcnt` count the caller on the semaphore of the
+            // operation it is blocked on, for as long as it waits.
+            let _waiting = sem.count_waiter(for_zero);
+            sem.wait_for_change_until(generation, deadline).await?;
         }
     }
 
@@ -566,7 +566,7 @@ impl Syscall<'_> {
                     SemctlCmds::GETPID => Ok(sem.get_pid()),
                     SemctlCmds::GETVAL => Ok(sem.get() as usize),
                     SemctlCmds::GETNCNT => Ok(sem.get_ncnt()),
-                    SemctlCmds::GETZCNT => Ok(0),
+                    SemctlCmds::GETZCNT => Ok(sem.get_zcnt()),
                     SemctlCmds::SETVAL => {
                         let value = setval.ok_or(LxError::ERANGE)?;
                         // Under the set-wide lock, as `semctl_main` holds
@@ -737,7 +737,7 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let msgsz = msgrcv_bufsz(msgsz)?;
-        msgrcv_copy_flags(msgflg)?;
+        let copy = msgrcv_copy_flags(msgflg)?;
         let queue = msg_queue(id).ok_or(LxError::EINVAL)?;
         let proc = self.linux_process();
         if !queue.may_access_cap(
@@ -749,8 +749,23 @@ impl Syscall<'_> {
         ) {
             return Err(LxError::EACCES);
         }
-        let receiver = self.zircon_process().id() as u32;
         let noerror = msgflg & MSG_NOERROR != 0;
+        if copy {
+            // `copy_msg` into a buffer of `msgsz`: a longer message is
+            // E2BIG, and with MSG_NOERROR EINVAL, as it is never cut.
+            return match queue.try_copy(msgtyp, msgsz) {
+                Ok((mtype, data)) => {
+                    write_mtype(msgp, mtype, abi32)?;
+                    UserOutPtr::<u8>::from(msgp + mtype_len(abi32)).write_array(&data)?;
+                    Ok(data.len())
+                }
+                Err(MsgRecvError::Removed) => Err(LxError::EIDRM),
+                Err(MsgRecvError::TooBig) if noerror => Err(LxError::EINVAL),
+                Err(MsgRecvError::TooBig) => Err(LxError::E2BIG),
+                Err(MsgRecvError::NoMsg(_)) => Err(LxError::ENOMSG),
+            };
+        }
+        let receiver = self.zircon_process().id() as u32;
         let except = msgflg & MSG_EXCEPT != 0;
         loop {
             // Same shape as `msgsnd`: park on the queue's own generation
@@ -789,7 +804,8 @@ impl Syscall<'_> {
                 // in first (EFAULT before EINVAL).
                 let ds = ipcbuf::get_msqid_ds(self.narrow_abi(), buf)?;
                 let queue = msg_queue(id).ok_or(LxError::EINVAL)?;
-                queue.set(&ds, self.linux_process().euid())?;
+                let proc = self.linux_process();
+                queue.set_with(&ds, proc.euid(), proc.capable(CAP_SYS_RESOURCE))?;
                 Ok(0)
             }
             IPC_STAT | MSG_STAT | MSG_STAT_ANY => {
@@ -1791,22 +1807,19 @@ const MSG_NOERROR: usize = 0o10000;
 /// *different* type.
 const MSG_EXCEPT: usize = 0o20000;
 /// msgrcv(2) `MSG_COPY`: nondestructive peek by ordinal (checkpoint/restore).
-/// This kernel has no C/R support; the flag must still be recognised so it
-/// is not silently turned into a destructive receive.
 const MSG_COPY: usize = 0o40000;
 
-/// Refuse `MSG_COPY` the way Linux does without `CONFIG_CHECKPOINT_RESTORE`:
-/// `EINVAL` for the illegal combinations first, then `ENOSYS`. Leaving the
-/// bit unchecked used to dequeue the message and answer success.
-fn msgrcv_copy_flags(msgflg: usize) -> Result<(), LxError> {
+/// Whether `msgflg` asks for a `MSG_COPY`, which must come with
+/// `IPC_NOWAIT` and without `MSG_EXCEPT` (`EINVAL`, before the queue is
+/// looked up).
+fn msgrcv_copy_flags(msgflg: usize) -> Result<bool, LxError> {
     if msgflg & MSG_COPY == 0 {
-        return Ok(());
+        return Ok(false);
     }
-    // Linux 3.14+: COPY without NOWAIT, or COPY|EXCEPT, before the ENOSYS.
     if msgflg & IPC_NOWAIT == 0 || msgflg & MSG_EXCEPT != 0 {
         return Err(LxError::EINVAL);
     }
-    Err(LxError::ENOSYS)
+    Ok(true)
 }
 
 /// `do_msgrcv`: `(long)bufsz < 0` is `EINVAL`. As `usize`, that is the high
@@ -2462,13 +2475,12 @@ mod shmat_place_tests {
         );
     }
 
-    /// `MSG_COPY` peeks without consuming. Without checkpoint/restore support
-    /// Linux answers ENOSYS (after EINVAL for the illegal combinations);
-    /// truncating the bit used to dequeue the message and say success.
+    /// `MSG_COPY` peeks without consuming, and only with `IPC_NOWAIT` and
+    /// without `MSG_EXCEPT`.
     #[test]
     fn msg_copy_is_refused_not_turned_into_a_destructive_recv() {
-        assert_eq!(msgrcv_copy_flags(0), Ok(()));
-        assert_eq!(msgrcv_copy_flags(MSG_NOERROR | MSG_EXCEPT), Ok(()));
+        assert_eq!(msgrcv_copy_flags(0), Ok(false));
+        assert_eq!(msgrcv_copy_flags(MSG_NOERROR | MSG_EXCEPT), Ok(false));
         assert_eq!(
             msgrcv_copy_flags(MSG_COPY),
             Err(LxError::EINVAL),
@@ -2479,11 +2491,7 @@ mod shmat_place_tests {
             Err(LxError::EINVAL),
             "COPY|EXCEPT"
         );
-        assert_eq!(
-            msgrcv_copy_flags(MSG_COPY | IPC_NOWAIT),
-            Err(LxError::ENOSYS),
-            "supported shape, unsupported feature"
-        );
+        assert_eq!(msgrcv_copy_flags(MSG_COPY | IPC_NOWAIT), Ok(true), "a copy");
     }
 
     /// `msgrcv(..., (size_t)-1, …)` must be `EINVAL`, not an unlimited buffer.

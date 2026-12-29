@@ -18,6 +18,7 @@ mod append;
 mod atime;
 mod dirlist;
 mod fsize;
+pub mod setid;
 mod watch;
 pub use watch::FileWatch;
 pub(super) mod writeback;
@@ -1044,6 +1045,8 @@ pub fn cache_truncate(inode: &Arc<dyn INode>, new_len: usize) {
 
 /// [`cache_truncate`] of a cache already found.
 fn truncate_cache_vmo(vmo: &VmObject, new_len: usize) {
+    // A fault past the new end is `SIGBUS` from now on.
+    vmo.note_eof(new_len);
     let keep = new_len.div_ceil(PAGE_SIZE) * PAGE_SIZE;
     // A file made longer is cached as long, as by a write past its end.
     grow_cache_vmo(vmo, keep);
@@ -1291,6 +1294,13 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
         size.saturating_sub(self.file_offset).min(self.max_len)
     }
 
+    /// A file mapping is `SIGBUS` past the file's end. Not past the window
+    /// (`max_len`): that is the end of the object, not of the file.
+    fn eof(&self) -> Option<usize> {
+        let size = self.inode.metadata().ok()?.size;
+        Some(size.saturating_sub(self.file_offset))
+    }
+
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {
         self.fill_range(offset, buf);
     }
@@ -1395,9 +1405,13 @@ fn write_to_inode(
             .write_pcm(buf, flags.non_block())
             .map_err(|e| fs_grow_error(inode, e));
     }
+    // `file_remove_privs`, before the data goes in.
+    if !buf.is_empty() {
+        setid::remove_privs_on_write(inode);
+    }
     // The write and its copy into the page cache, apart from a writeback.
     writeback::write_mirrored(inode, offset as usize, buf, |buf| {
-        inode.write_at(offset as usize, buf)
+        inode.write_at_dense(offset as usize, buf)
     })
     .map_err(|e| fs_grow_error(inode, e))
 }

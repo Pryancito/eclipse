@@ -39,6 +39,9 @@ pub enum Addressing {
     Written(Ipv4Cidr, Option<Ipv4Address>),
     /// Asked of a DHCP server.
     Leased,
+    /// None until somebody on the machine sets one (`ip addr`): a card a
+    /// program made (a TUN or TAP interface), on whose link no server is.
+    Unset,
 }
 
 impl Addressing {

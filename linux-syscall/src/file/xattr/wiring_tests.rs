@@ -303,8 +303,9 @@ fn the_l_forms_stop_at_the_final_symlink_and_the_others_follow_it() {
                 errno(LxError::ENOENT)
             );
 
-            // Stopping at the link reaches the link, which is a file like
-            // any other to a filesystem with no attributes to give.
+            // Stopping at the link reaches the link, and a `user.*`
+            // attribute of a link is none to read (ENODATA) and none to
+            // change (EPERM), as `xattr_permission` says.
             assert_eq!(
                 by_number(sys, crate::Sys::LGETXATTR, [l, n, 0, 0, 0, 0]).await,
                 errno(LxError::ENODATA),
@@ -312,7 +313,7 @@ fn the_l_forms_stop_at_the_final_symlink_and_the_others_follow_it() {
             );
             assert_eq!(
                 by_number(sys, crate::Sys::LREMOVEXATTR, [l, n, 0, 0, 0, 0]).await,
-                errno(LxError::ENODATA),
+                errno(LxError::EPERM),
                 "lremovexattr followed the link"
             );
             assert_eq!(
@@ -327,7 +328,7 @@ fn the_l_forms_stop_at_the_final_symlink_and_the_others_follow_it() {
                     [l, n, at(A_SHORT_VALUE), A_SHORT_VALUE.len(), 0, 0]
                 )
                 .await,
-                errno(LxError::EOPNOTSUPP),
+                errno(LxError::EPERM),
                 "lsetxattr followed the link"
             );
 
@@ -437,11 +438,9 @@ fn a_descriptor_with_no_inode_behind_it_takes_the_no_attribute_answers() {
 }
 
 #[test]
-fn a_file_that_is_there_gets_the_answers_of_a_filesystem_without_attributes() {
-    // RamFS keeps no attributes, so every one of the twelve reaches the
-    // same four answers once the file is known to exist -- and reaching
-    // them is the point: before, they were given without the file being
-    // looked up at all.
+fn a_tmpfs_file_keeps_the_attributes_it_is_given() {
+    // A tmpfs keeps `user.*` attributes (`shmem_xattr_handlers`): every one
+    // of the twelve reaches the store once the file is known to exist.
     let proc = a_process(48_105, "xattr-plain");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
@@ -456,16 +455,6 @@ fn a_file_that_is_there_gets_the_answers_of_a_filesystem_without_attributes() {
                 (crate::Sys::GETXATTR, p),
                 (crate::Sys::LGETXATTR, p),
                 (crate::Sys::FGETXATTR, fd),
-            ] {
-                let named_it = format!("{:?}", which);
-                assert_eq!(
-                    by_number(sys, which, [target, n, 0, 0, 0, 0]).await,
-                    errno(LxError::ENODATA),
-                    "{}",
-                    named_it
-                );
-            }
-            for (which, target) in [
                 (crate::Sys::REMOVEXATTR, p),
                 (crate::Sys::LREMOVEXATTR, p),
                 (crate::Sys::FREMOVEXATTR, fd),
@@ -478,57 +467,73 @@ fn a_file_that_is_there_gets_the_answers_of_a_filesystem_without_attributes() {
                     named_it
                 );
             }
-            // A list of no attributes is zero bytes long, with a buffer or
-            // without one: nothing is copied, so nothing can be copied
-            // wrong.
-            let mut list = [0xaau8; 8];
+            // A list of no attributes is zero bytes long, and nothing is
+            // copied into the buffer.
+            let mut list = [0xaau8; 16];
             for (which, target) in [
                 (crate::Sys::LISTXATTR, p),
                 (crate::Sys::LLISTXATTR, p),
                 (crate::Sys::FLISTXATTR, fd),
             ] {
-                let named_it = format!("{:?}", which);
                 let num = which as u32;
                 assert_eq!(by_raw(sys, num, [target, 0, 0, 0, 0, 0]).await, 0);
-                assert_eq!(
-                    by_raw(
-                        sys,
-                        num,
-                        [target, list.as_mut_ptr() as usize, list.len(), 0, 0, 0]
-                    )
-                    .await,
-                    0,
-                    "{} with a buffer",
-                    named_it
-                );
             }
-            assert_eq!(list, [0xaa; 8], "an empty list wrote into the buffer");
+            assert_eq!(list, [0xaa; 16]);
 
+            // XATTR_CREATE makes it once; the other two forms then find it.
+            let set = |which, target| {
+                let args = [
+                    target,
+                    n,
+                    at(A_SHORT_VALUE),
+                    A_SHORT_VALUE.len(),
+                    XATTR_CREATE,
+                    0,
+                ];
+                by_number(sys, which, args)
+            };
+            assert_eq!(set(crate::Sys::SETXATTR, p).await, 0);
+            assert_eq!(set(crate::Sys::LSETXATTR, p).await, errno(LxError::EEXIST));
+            assert_eq!(set(crate::Sys::FSETXATTR, fd).await, errno(LxError::EEXIST));
+
+            let mut value = [0u8; 8];
             for (which, target) in [
-                (crate::Sys::SETXATTR, p),
-                (crate::Sys::LSETXATTR, p),
-                (crate::Sys::FSETXATTR, fd),
+                (crate::Sys::GETXATTR, p),
+                (crate::Sys::LGETXATTR, p),
+                (crate::Sys::FGETXATTR, fd),
             ] {
-                let named_it = format!("{:?}", which);
+                let num = which as u32;
+                assert_eq!(by_raw(sys, num, [target, n, 0, 0, 0, 0]).await, 3);
                 assert_eq!(
-                    by_number(
-                        sys,
-                        which,
-                        [
-                            target,
-                            n,
-                            at(A_SHORT_VALUE),
-                            A_SHORT_VALUE.len(),
-                            XATTR_CREATE,
-                            0
-                        ]
-                    )
-                    .await,
-                    errno(LxError::EOPNOTSUPP),
-                    "{}",
-                    named_it
+                    by_raw(sys, num, [target, n, value.as_mut_ptr() as usize, 2, 0, 0]).await,
+                    errno(LxError::ERANGE)
                 );
+                assert_eq!(
+                    by_raw(sys, num, [target, n, value.as_mut_ptr() as usize, 8, 0, 0]).await,
+                    3
+                );
+                assert_eq!(&value[..3], A_SHORT_VALUE);
             }
+            let num = crate::Sys::LISTXATTR as u32;
+            assert_eq!(
+                by_raw(
+                    sys,
+                    num,
+                    [p, list.as_mut_ptr() as usize, list.len(), 0, 0, 0]
+                )
+                .await,
+                9
+            );
+            assert_eq!(&list[..9], b"user.one\0");
+
+            assert_eq!(
+                by_number(sys, crate::Sys::FREMOVEXATTR, [fd, n, 0, 0, 0, 0]).await,
+                0
+            );
+            assert_eq!(
+                by_number(sys, crate::Sys::GETXATTR, [p, n, 0, 0, 0, 0]).await,
+                errno(LxError::ENODATA)
+            );
         })
     });
 }
@@ -595,6 +600,11 @@ fn the_arguments_arrive_in_the_order_the_syscall_table_names_them() {
             a_file_named(sys.linux_process(), "file");
             let path = c("/x/file");
             let name = c("user.one");
+            // A namespace no filesystem here takes: a set of it is
+            // EOPNOTSUPP on a tmpfs too, which keeps an answer apart from
+            // EINVAL without storing anything.
+            let nobody = c("nobody.one");
+            let o = at(&nobody);
             let empty = c("");
             let p = at(&path);
             let n = at(&name);
@@ -643,7 +653,7 @@ fn the_arguments_arrive_in_the_order_the_syscall_table_names_them() {
                     crate::Sys::SETXATTR,
                     [
                         p,
-                        n,
+                        o,
                         at(A_SHORT_VALUE),
                         A_SHORT_VALUE.len(),
                         XATTR_CREATE,
@@ -688,7 +698,7 @@ fn the_arguments_arrive_in_the_order_the_syscall_table_names_them() {
                 by_number(
                     sys,
                     crate::Sys::LSETXATTR,
-                    [p, n, at(A_SHORT_VALUE), A_SHORT_VALUE.len(), 0, 0]
+                    [p, o, at(A_SHORT_VALUE), A_SHORT_VALUE.len(), 0, 0]
                 )
                 .await,
                 errno(LxError::EOPNOTSUPP)
@@ -705,7 +715,7 @@ fn the_arguments_arrive_in_the_order_the_syscall_table_names_them() {
                 by_number(
                     sys,
                     crate::Sys::FSETXATTR,
-                    [fd, n, at(A_SHORT_VALUE), A_SHORT_VALUE.len(), 0, 0]
+                    [fd, o, at(A_SHORT_VALUE), A_SHORT_VALUE.len(), 0, 0]
                 )
                 .await,
                 errno(LxError::EOPNOTSUPP)

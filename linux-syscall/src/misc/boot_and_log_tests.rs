@@ -596,9 +596,9 @@ fn membarrier_answers_every_command_it_advertises_and_no_others() {
             // two halves are written in different places and nothing made
             // them agree.
             // A private barrier needs its registration, so they come first,
-            // and then `GET_REGISTRATIONS` answers the three of them.
-            let registrations = (1 << 2 | 1 << 4 | 1 << 6) as usize;
-            for reg in [1 << 2, 1 << 4, 1 << 6] {
+            // and then `GET_REGISTRATIONS` answers the four of them.
+            let registrations = (1 << 2 | 1 << 4 | 1 << 6 | 1 << 8) as usize;
+            for reg in [1 << 2, 1 << 4, 1 << 6, 1 << 8] {
                 assert_eq!(sys.sys_membarrier(reg, 0, 0), Ok(0));
             }
             for bit in 0..31 {
@@ -618,10 +618,8 @@ fn membarrier_answers_every_command_it_advertises_and_no_others() {
                 }
             }
 
-            // A flag: the only one defined belongs to a command this
-            // kernel does not advertise, so any flag at all is refused --
-            // and refused before the command is looked at, which is why
-            // the query itself is refused with one.
+            // A flag: the only one defined belongs to the rseq barrier,
+            // so on any other command it is refused -- the query too.
             assert_eq!(
                 sys.sys_membarrier(MEMBARRIER_QUERY, 1, 0),
                 Err(LxError::EINVAL),

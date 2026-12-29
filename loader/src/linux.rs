@@ -876,6 +876,13 @@ fn show_stack_card(
             .with_more(more)
             .through(wire),
     );
+    // A card a program made (TUN, TAP) shows itself, and asks this one.
+    if linux_object::net::user_stack::cards::adopt_virtual(
+        [mac[2], mac[3], mac[4], mac[5], mac[6], mac[7]],
+        &card,
+    ) {
+        return Some(card);
+    }
     if !kernel_hal::drivers::hotplug::add(kernel_hal::drivers::prelude::Device::Net(card.clone())) {
         return None;
     }
@@ -1256,12 +1263,6 @@ fn eclipse_gateway_call(proc: &Arc<Process>, num: u32, args: &[usize; 6]) -> isi
             Ok(()) => 0,
             Err(e) => status(e),
         },
-        // Only the cards the boot lends (`user_stack::boot::lends_cards`,
-        // which `net_borrow` counts): a boot that lends none keeps its
-        // cards for the kernel's stack whoever asks.
-        ECLIPSE_NET_BORROW if !linux_object::net::user_stack::boot::lends_some() => {
-            status(ZxError::ACCESS_DENIED)
-        }
         ECLIPSE_NET_BORROW => match net_lend::net_borrow(proc, args) {
             Ok(name) => {
                 // The card the stack shows as its own is the first it
@@ -1620,6 +1621,9 @@ async fn run_user(thread: CurrentThread) {
         if thread_should_stop(&thread) {
             break;
         }
+        if linux_object::process::ptrace::any_traced() {
+            ctx = ptrace_stops::owed_stop(&thread, ctx, &mut interrupted).await;
+        }
 
         // check the signal and handle
         //
@@ -1648,8 +1652,40 @@ async fn run_user(thread: CurrentThread) {
         } else {
             None
         };
-        if let Some((signal, sigmask, info)) = pending_signal {
-            ctx = handle_signal(&thread, ctx, signal, sigmask, info, &mut interrupted);
+        if let Some((signal, mut sigmask, info)) = pending_signal {
+            // A traced thread stops first, and its tracer says what is
+            // delivered (`ptrace_signal`).
+            let (back, taken) = if linux_object::process::ptrace::any_traced() {
+                ptrace_stops::signal_stop(&thread, ctx, signal, info, &mut sigmask).await
+            } else {
+                (ctx, Some((signal, info)))
+            };
+            ctx = back;
+            match taken {
+                Some((signal, info)) => {
+                    // `rseq_signal_deliver`: a signal ends a critical
+                    // section, and the frame saves the abort handler as
+                    // where it was.
+                    if let Some(ext) = thread.inner().linux_ext() {
+                        ext.rseq_kick();
+                    }
+                    if !rseq_resume(&thread, &mut ctx) {
+                        thread.put_context(ctx);
+                        continue;
+                    }
+                    ctx = handle_signal(&thread, ctx, signal, sigmask, info, &mut interrupted)
+                }
+                None => {
+                    taken_without_handler(&thread, sigmask, &mut interrupted);
+                    // The tracer took the signal away, and may have changed
+                    // the mask in the stop: what is deliverable now is
+                    // looked at again before the thread runs.
+                    if linux_object::process::ptrace::any_traced() {
+                        resume = Some(ctx);
+                        continue;
+                    }
+                }
+            }
         }
         if thread_should_stop(&thread) {
             break;
@@ -1660,6 +1696,8 @@ async fn run_user(thread: CurrentThread) {
             .try_linux()
             .map(|lp| lp.is_job_stopped())
             .unwrap_or(false)
+            && !(linux_object::process::ptrace::any_traced()
+                && ptrace_stops::runs_through_job_stop(&thread))
         {
             // Park the context back on the thread BEFORE stopping. This path is
             // the only one that goes round the loop to `wait_for_run` again
@@ -1672,8 +1710,24 @@ async fn run_user(thread: CurrentThread) {
             // observable: `/proc/<pid>/stat`, a debugger and `zx_task_suspend`
             // all read the saved context, and a thread stopped by SIGTSTP/
             // SIGTTIN/SIGTTOU can sit here for as long as the job is stopped.
+            // A traced thread stops for its tracer instead, which can let
+            // it go on while the job stays stopped.
+            let ctx = if linux_object::process::ptrace::any_traced() {
+                match ptrace_stops::group_stop(&thread, ctx).await {
+                    Ok(ctx) => {
+                        if thread_should_stop(&thread) {
+                            break;
+                        }
+                        resume = Some(ctx);
+                        continue;
+                    }
+                    Err(ctx) => ctx,
+                }
+            } else {
+                ctx
+            };
             thread.put_context(ctx);
-            linux_object::process::wait_while_job_stopped(thread.proc()).await;
+            linux_object::process::wait_while_job_stopped_as(thread.proc(), Some(thread.id())).await;
             if thread_should_stop(&thread) {
                 break;
             }
@@ -1688,6 +1742,12 @@ async fn run_user(thread: CurrentThread) {
         // taken it in the meantime (`Interrupted::leave`); anything else left
         // in the slot goes back to the program as the `EINTR` it is.
         Interrupted::leave(&mut interrupted, &mut ctx);
+        // `rseq_handle_notify_resume`, last: the CPU it is written for is
+        // the one the thread enters user mode on.
+        if !rseq_resume(&thread, &mut ctx) {
+            thread.put_context(ctx);
+            continue;
+        }
         trace!(
             "go to user: tid = {} pc = {:x} sp = {:x}",
             thread.id(),
@@ -1764,6 +1824,12 @@ async fn run_user(thread: CurrentThread) {
     // it clears it -- and after an `exit(2)` the list is already taken, so
     // this is a no-op.
     thread.release_robust_locks();
+    // Its tracer, if it has one, hears of the death: first the exit stop it
+    // asked for, then the death itself.
+    if linux_object::process::ptrace::any_traced() {
+        ptrace_stops::exit_event(&thread).await;
+    }
+    ptrace_stops::exited(&thread);
     // And the children it forked are told, as `exit_linux` tells them: a
     // thread killed by a sibling's `execve` (`de_thread`) never passes
     // through `exit_linux`, and its children's `PR_SET_PDEATHSIG` was lost.
@@ -1775,6 +1841,29 @@ async fn run_user(thread: CurrentThread) {
     // something still held kept its user's `RLIMIT_SIGPENDING` spent.
     thread.inner().lock_linux().flush_pending();
     kernel_hal::thread::set_current_thread(None);
+}
+
+/// What a thread with an `rseq` registration needs before it resumes at
+/// `ctx` (see [`linux_syscall::rseq_before_user`]): `false` when it gets
+/// `SIGSEGV` for a broken registration or critical section instead
+/// (`force_sigsegv`), which the next pass of the run loop delivers.
+fn rseq_resume(thread: &CurrentThread, ctx: &mut UserContext) -> bool {
+    let ip = ctx.get_field(UserContextField::InstrPointer);
+    match linux_syscall::rseq_before_user(&thread.inner(), ip) {
+        linux_syscall::RseqResume::Continue => true,
+        linux_syscall::RseqResume::At(to) => {
+            ctx.set_field(UserContextField::InstrPointer, to);
+            true
+        }
+        linux_syscall::RseqResume::Segv => {
+            force_fault_signal(
+                thread,
+                Signal::SIGSEGV,
+                SigInfo::from_kernel(Signal::SIGSEGV),
+            );
+            false
+        }
+    }
 }
 
 /// `handle_signal` is done with a signal it ran no handler for: the ones it
@@ -2922,6 +3011,16 @@ async fn handle_user_trap(
     resume: &mut Option<Box<UserContext>>,
 ) -> ZxResult<Option<Interrupted>> {
     let reason = ctx.trap_reason();
+    // An interrupt or exception taken in user mode -- a tick, a
+    // preemption, a fault -- is what ends an `rseq` critical section
+    // (`rseq_preempt`); a syscall is not.
+    if !matches!(reason, TrapReason::Syscall) {
+        if let Some(ext) = thread.inner().linux_ext() {
+            if ext.rseq_is_on() {
+                ext.rseq_kick();
+            }
+        }
+    }
     if let TrapReason::Syscall = reason {
         let num = syscall_num(&ctx);
         let args = syscall_args(&ctx);
@@ -2943,6 +3042,19 @@ async fn handle_user_trap(
         if refused {
             return Ok(None);
         }
+        // The syscall-entry stop of a traced thread, where its tracer may
+        // change the call or skip it.
+        #[cfg(target_arch = "x86_64")]
+        let (num, args) = if linux_object::process::ptrace::any_traced()
+            && thread.proc().linux().abi() == Abi::Linux
+        {
+            match ptrace_stops::syscall_entry(thread, num, args).await {
+                Some(call) => call,
+                None => return Ok(None),
+            }
+        } else {
+            (num, args)
+        };
         let mut syscall = linux_syscall::Syscall {
             thread,
             thread_fn,
@@ -3128,11 +3240,21 @@ async fn handle_user_trap(
         // context back for user mode: see `syscall_exit_is_quiet`. `run_user`
         // then skips `wait_for_run`, which would have taken the lock again
         // only to answer the same. Otherwise the long way, as before.
-        if syscall_exit_is_quiet(thread) {
+        let traced = linux_object::process::ptrace::any_traced();
+        if !traced && syscall_exit_is_quiet(thread) {
             *resume = thread
                 .with_context_then_take(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
         } else {
             thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret))?;
+            if traced {
+                // The tracer sees a cut-short call as Linux shows it, with
+                // the restart code in `rax`, and one it gives another value
+                // there is not made again.
+                let shown = Interrupted::after(num, &args, ret).map(|cut| cut.restart_code(num));
+                if !ptrace_stops::syscall_exit(thread, num, ret, shown).await {
+                    return Ok(None);
+                }
+            }
             #[cfg(not(feature = "libos"))]
             honour_wake_preempt_on_syscall_exit(thread).await;
         }
@@ -3359,6 +3481,9 @@ async fn handle_user_trap(
             Ok(())
         }
         TrapReason::SoftwareBreakpoint | TrapReason::HardwareBreakpoint => {
+            if ptrace_stops::breakpoint(thread, reason) {
+                return Ok(None);
+            }
             warn!("breakpoint from user mode, pid={}", pid);
             thread.inner().lock_linux().signals.insert(Signal::SIGTRAP);
             Ok(())
@@ -3529,6 +3654,22 @@ impl Interrupted {
         })
     }
 
+    /// The code Linux leaves in `rax` for a syscall cut short like this one,
+    /// where only a tracer sees it: `ERESTART_RESTARTBLOCK` for a sleep made
+    /// again as `restart_syscall`, else `ERESTARTNOINTR`, `ERESTARTSYS` or
+    /// `ERESTARTNOHAND` as a handler leaves it to be made again always,
+    /// with `SA_RESTART`, or never.
+    fn restart_code(&self, num: usize) -> isize {
+        if self.num != num {
+            return 516;
+        }
+        match self.by_handler {
+            ByHandler::Always => 513,
+            ByHandler::WithSaRestart => 512,
+            ByHandler::Never => 514,
+        }
+    }
+
     /// [`Self::after`] for a 32-bit process's syscall: the rules are asked
     /// in native numbers, and what is made again is the i386 number (0 for
     /// `restart_syscall`), which is what goes back in `eax`. It used to be
@@ -3665,6 +3806,8 @@ fn syscall_args(ctx: &UserContext) -> [usize; 6] {
 // `linux_object::signal::ucontext`, so their tests still run on any host.
 #[cfg(target_arch = "x86_64")]
 mod sigframe32;
+/// The stops of a traced thread (`ptrace(2)`).
+mod ptrace_stops;
 
 #[cfg(feature = "zircon-gateway")]
 mod device_claim;
@@ -3722,92 +3865,7 @@ mod serve_tests;
 mod park_tests;
 
 #[cfg(test)]
-mod init_pid_and_backtrace_bounds_tests {
-    //! The pid init is born with, and the two bounds on the stack dump.
-    //!
-    //! All three used to be written inside a function body, where nothing
-    //! could name them. `INIT_PID` was the worse of the two cases: the same
-    //! `= 1` was written out **four times in three crates** --- once in
-    //! `zircon_object::task` (which creates the process with that koid), once
-    //! as `linux_object::process::INIT_PID`, and twice more here, in `run`
-    //! and in `run_init_if_present` --- while the signal path in this very
-    //! file already read the personality's. Only the `linux-object` copy had
-    //! a test, so renumbering it left the two local ones reporting the old
-    //! value with every suite green. The two local copies are gone and the
-    //! personality now derives from the crate that assigns the koid, so there
-    //! is one number left.
-
-    use super::*;
-    use core::mem::size_of;
-
-    /// The pid is 1, and that is an ABI number rather than a label: `getppid`
-    /// answering 1 is how a daemon learns it was reparented, `kill(1, sig)`
-    /// is how a shutdown is asked for, and `/proc/1` is what every process
-    /// manager reads first. An init born with any other koid is one nothing
-    /// can address.
-    #[test]
-    fn init_is_spawned_with_the_pid_userspace_addresses() {
-        assert_eq!(INIT_PID, 1);
-    }
-
-    /// And the number this file spawns with is the number the object layer
-    /// assigns, not a copy that agrees with it today.
-    ///
-    /// This is the test that the four copies really did collapse into one: it
-    /// fails the moment anyone writes the literal back into
-    /// `linux_object::process`.
-    #[test]
-    fn the_pid_spawned_with_is_the_one_the_object_layer_assigns() {
-        assert_eq!(INIT_PID, zircon_object::task::INIT_PID);
-    }
-
-    /// The frame cap has to be reachable, or it is not a cap.
-    ///
-    /// A frame is a word that was looked at, so at most
-    /// `BACKTRACE_SCAN_WORDS` of them can ever be rendered. Raise the cap
-    /// above that and the "bounded in lines printed" half of the promise
-    /// quietly becomes the other half.
-    #[test]
-    fn the_frame_cap_is_low_enough_to_ever_bind() {
-        assert!(BACKTRACE_MAX_FRAMES >= 1);
-        assert!(
-            BACKTRACE_MAX_FRAMES <= BACKTRACE_SCAN_WORDS,
-            "{} > {}",
-            BACKTRACE_MAX_FRAMES,
-            BACKTRACE_SCAN_WORDS
-        );
-    }
-
-    /// The scan is a whole number of words, so no tail is dropped.
-    ///
-    /// The loop walks the buffer with `chunks_exact(word)`, which skips the
-    /// remainder; the deepest frames are the ones at the end of the buffer,
-    /// so a remainder is the part of the trace that would have been most
-    /// worth having.
-    #[test]
-    fn the_scan_is_a_whole_number_of_words_so_no_tail_is_skipped() {
-        assert_eq!(BACKTRACE_SCAN_BYTES % size_of::<usize>(), 0);
-        assert_eq!(
-            BACKTRACE_SCAN_BYTES / size_of::<usize>(),
-            BACKTRACE_SCAN_WORDS
-        );
-    }
-
-    /// And the buffer it puts on the kernel stack fits in a page.
-    ///
-    /// It is a plain array in a function on the fault-report path, so its
-    /// size is kernel stack spent while a fault is being described. A
-    /// backtrace helper that overflows the stack turns a diagnosable fault
-    /// into an undiagnosable one, which is the opposite of the job.
-    #[test]
-    fn the_buffer_this_puts_on_the_kernel_stack_fits_in_a_page() {
-        assert!(
-            BACKTRACE_SCAN_BYTES <= 4096,
-            "{} bytes of stack",
-            BACKTRACE_SCAN_BYTES
-        );
-    }
-}
+mod init_pid_and_backtrace_bounds_tests;
 
 #[cfg(test)]
 mod syscall_restart_tests;

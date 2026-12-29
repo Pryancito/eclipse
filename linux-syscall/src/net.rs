@@ -420,6 +420,14 @@ pub(crate) fn message_io_cap(file_like: &Arc<dyn FileLike>) -> usize {
 
 /// [`message_io_cap`] for a read (`writing` false) or a write.
 pub(crate) fn message_io_cap_for(file_like: &Arc<dyn FileLike>, writing: bool) -> usize {
+    // A TUN or TAP packet is one write and one read, whole: the largest
+    // with its headers is under 128 KiB.
+    if file_like
+        .downcast_ref::<linux_object::net::tun::TunFile>()
+        .is_some()
+    {
+        return super::SYSCALL_IO_MAX.max(1 << 17);
+    }
     let Some(unix) = file_like.downcast_ref::<UnixSocketState>() else {
         return super::SYSCALL_IO_MAX;
     };
@@ -669,6 +677,9 @@ fn build_recv_cmsgs(cmsg: CmsgLayout, fds: &[i32], creds: Option<&[u8; 12]>) -> 
     ctl.buf
 }
 
+/// `NETLINK_AUDIT` (`include/uapi/linux/netlink.h`).
+const NETLINK_AUDIT: usize = 9;
+
 impl Syscall<'_> {
     /// creates an endpoint for communication and returns a file descriptor that refers to that endpoint.
     pub fn sys_socket(&mut self, domain: usize, _type: usize, protocol: usize) -> SysResult {
@@ -804,6 +815,17 @@ impl Syscall<'_> {
             {
                 Arc::new(linux_object::net::uevent::UeventSocket::new(socket_type))
             }
+            // `NETLINK_AUDIT`: there is no audit subsystem, and a kernel built
+            // without one answers `EPROTONOSUPPORT` (`netlink_create` finds no
+            // such protocol). libaudit takes exactly that as "no audit here";
+            // the route socket this used to fall into answered its first
+            // message `EOPNOTSUPP`, which libpam took for a failure and every
+            // `su` was "System error".
+            (Domain::AF_NETLINK, SocketType::SOCK_RAW | SocketType::SOCK_DGRAM, _)
+                if protocol_num == NETLINK_AUDIT =>
+            {
+                return Err(LxError::EPROTONOSUPPORT);
+            }
             // AF_NETLINK sockets for interface/address discovery (iproute-style)
             (Domain::AF_NETLINK, SocketType::SOCK_RAW, _)
             | (Domain::AF_NETLINK, SocketType::SOCK_DGRAM, _) => {
@@ -879,6 +901,8 @@ impl Syscall<'_> {
             "sys_connect: sockfd:{}, addr:{:?}, addrlen:{}",
             sockfd, addr, addrlen
         );
+        // An interface a program just brought up is the stack's first.
+        linux_object::net::tun::settle().await;
         // `__sys_connect` in its order: the fd, the address copied in, then
         // whether the fd is a socket at all, then the family's own checks.
         let proc = self.linux_process();
@@ -1932,6 +1956,9 @@ impl Syscall<'_> {
             "sys_bind: sockfd:{:?}, addr:{:?}, addrlen:{}",
             sockfd, addr, addrlen
         );
+        // An address on an interface a program just brought up is one
+        // once the stack has the interface.
+        linux_object::net::tun::settle().await;
         // `__sys_bind`: the socket before the address.
         self.linux_process()
             .get_file_like(sockfd.into())?

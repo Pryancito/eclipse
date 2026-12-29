@@ -358,6 +358,29 @@ pub(crate) async fn sigtimedwait_on(
             if let Some(lp) = thread.proc().try_linux() {
                 lp.pull_shared_pending_locked(&mut lt);
             }
+            // A waited-for signal the thread does not block and whose
+            // disposition ignores it was dropped when sent on Linux
+            // (`sig_ignored`: `blocked` and `real_blocked` hold the mask from
+            // before the wait), so it is not one to return.
+            if let Some(lp) = thread.proc().try_linux() {
+                let mut dropped = Sigset::empty();
+                let pending = Sigset::new(lt.signals.val() & waitset.val());
+                let mut rest = pending;
+                while let Some(sig) = rest.find_first_signal() {
+                    rest.remove(sig);
+                    if !lt.signal_mask().contains(sig)
+                        && linux_object::process::ignored_when_unblocked(
+                            &lp.signal_action(sig),
+                            sig,
+                        )
+                    {
+                        dropped.insert(sig);
+                    }
+                }
+                if !dropped.is_empty() {
+                    lt.discard_signals(dropped);
+                }
+            }
             let ready = Sigset::new(lt.signals.val() & waitset.val());
             if let Some(sig) = ready.find_first_signal() {
                 let si = lt.take_siginfo(sig);

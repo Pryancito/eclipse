@@ -29,6 +29,64 @@ const ETH_FRAME_MAX: usize = 1518;
 /// Shared RX frame storage — one heap copy per frame, refcounted across sockets.
 type PacketFrame = Arc<[u8]>;
 
+/// `PACKET_HOST`: a frame for this machine.
+pub const PACKET_HOST: u8 = 0;
+/// `PACKET_OUTGOING`: a frame this machine sent.
+pub const PACKET_OUTGOING: u8 = 4;
+/// `ARPHRD_NONE`: an interface with no link layer (a TUN device).
+pub const ARPHRD_NONE: u16 = 0xfffe;
+
+/// What a socket is told of a frame beside its bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameMeta {
+    /// The bytes of its link-layer header: 0 for a frame of an interface
+    /// with none, whose bytes start with the IP header.
+    pub l2: usize,
+    /// Its protocol (`ETH_P_*`), for one with no link layer to say it.
+    pub proto: u16,
+    /// `PACKET_HOST` or `PACKET_OUTGOING`.
+    pub pkttype: u8,
+    /// `sll_hatype`, 0 to let the address say.
+    pub hatype: u16,
+    /// The interface, as Linux numbers them; 0 when nobody can say.
+    pub on: u32,
+}
+
+impl FrameMeta {
+    /// An Ethernet frame that arrived on `on`.
+    pub fn ethernet(on: u32, pkttype: u8) -> Self {
+        FrameMeta {
+            l2: usize::MAX,
+            proto: 0,
+            pkttype,
+            hatype: 0,
+            on,
+        }
+    }
+}
+
+/// A frame on a socket's queue, with what it is told of it.
+#[derive(Clone, Debug)]
+struct QueuedFrame {
+    frame: PacketFrame,
+    meta: FrameMeta,
+    /// When it was put on the queue, as the wall clock says it
+    /// (`SIOCGSTAMP`).
+    at: crate::time::TimeSpec,
+}
+
+#[cfg(test)]
+impl QueuedFrame {
+    /// An Ethernet frame that arrived on no interface in particular.
+    fn test(frame: PacketFrame) -> Self {
+        QueuedFrame {
+            frame,
+            meta: FrameMeta::ethernet(0, PACKET_HOST),
+            at: crate::time::TimeSpec::default(),
+        }
+    }
+}
+
 lazy_static! {
     static ref PACKET_SOCKETS: Mutex<Vec<Weak<PacketSocketInner>>> = Mutex::new(Vec::new());
 }
@@ -160,6 +218,35 @@ pub fn push_packet(packet: &[u8]) {
 /// 0 where nobody can say: a socket bound to another interface does not
 /// hear it, and one bound to none hears every card's.
 pub fn deliver_tapped_frame(packet: &[u8], on: u32) {
+    deliver_frame(packet, FrameMeta::ethernet(on, PACKET_HOST));
+}
+
+/// A frame of an interface with no link layer (a TUN device), its bytes
+/// an IP packet: `outgoing` when this machine sent it.
+pub fn deliver_ip_packet(packet: &[u8], on: u32, outgoing: bool) {
+    let proto = match packet.first().map(|b| b >> 4) {
+        Some(6) => 0x86dd,
+        _ => 0x0800,
+    };
+    deliver_frame(
+        packet,
+        FrameMeta {
+            l2: 0,
+            proto,
+            pkttype: if outgoing {
+                PACKET_OUTGOING
+            } else {
+                PACKET_HOST
+            },
+            hatype: ARPHRD_NONE,
+            on,
+        },
+    );
+}
+
+/// [`deliver_tapped_frame`], for a frame `meta` says more of.
+pub fn deliver_frame(packet: &[u8], meta: FrameMeta) {
+    let on = meta.on;
     let mut sockets = PACKET_SOCKETS.lock();
     if !sockets.iter().any(|w| w.strong_count() > 0) {
         purge_dead_sockets(&mut sockets);
@@ -167,7 +254,12 @@ pub fn deliver_tapped_frame(packet: &[u8], on: u32) {
     }
     let mut to_remove = Vec::new();
     let mut shared: Option<PacketFrame> = None;
-    let ethertype = frame_ethertype(packet);
+    let mut at = crate::time::TimeSpec::default();
+    let ethertype = if meta.l2 == 0 {
+        Some(meta.proto)
+    } else {
+        frame_ethertype(packet)
+    };
 
     for (i, weak) in sockets.iter().enumerate() {
         if let Some(inner) = weak.upgrade() {
@@ -187,9 +279,14 @@ pub fn deliver_tapped_frame(packet: &[u8], on: u32) {
                 }
                 if shared.is_none() {
                     shared = frame_arc(packet);
+                    at = crate::time::TimeSpec::now();
                 }
                 if let Some(arc) = &shared {
-                    queue.push_back(Arc::clone(arc));
+                    queue.push_back(QueuedFrame {
+                        frame: Arc::clone(arc),
+                        meta,
+                        at,
+                    });
                 }
                 drop(queue);
                 wake_readers(&inner);
@@ -283,6 +380,9 @@ pub struct PacketSocketState {
     /// Last recvmsg flags (`MSG_TRUNC`, …); cleared by [`Socket::take_msg_flags`].
     /// Per-fd (not on the shared queue) so dup'd descriptors keep their own.
     last_msg_flags: Mutex<i32>,
+    /// When the frame last read arrived (`SIOCGSTAMP`): none before the
+    /// first.
+    last_stamp: Mutex<Option<crate::time::TimeSpec>>,
 }
 
 #[derive(Debug)]
@@ -291,7 +391,7 @@ struct PacketSocketInner {
     ifindex: Mutex<u32>,
     socket_type: SocketType,
     protocol: Mutex<u16>,
-    packet_queue: Mutex<VecDeque<PacketFrame>>,
+    packet_queue: Mutex<VecDeque<QueuedFrame>>,
     /// All file descriptors sharing this queue (original + dup).
     fds: Mutex<Vec<Weak<PacketSocketState>>>,
 }
@@ -316,6 +416,7 @@ impl PacketSocketState {
             base: KObjectBase::with_signal(Signal::WRITABLE),
             inner: inner.clone(),
             last_msg_flags: Mutex::new(0),
+            last_stamp: Mutex::new(None),
         });
         register_fd(&inner, &state);
         let first = !registry.iter().any(|w| w.strong_count() > 0);
@@ -352,8 +453,36 @@ impl Socket for PacketSocketState {
             kernel_hal::deferred_job::drain_deferred_jobs();
 
             let pkt = self.inner.packet_queue.lock().pop_front();
-            if let Some(internal_buf) = pkt {
+            if let Some(QueuedFrame {
+                frame: internal_buf,
+                meta,
+                at,
+            }) = pkt
+            {
+                *self.last_stamp.lock() = Some(at);
                 let n = internal_buf.len();
+                if let Endpoint::LinkLevel(ref mut ll) = endpoint {
+                    ll.pkttype = meta.pkttype;
+                    ll.hatype = meta.hatype;
+                    if meta.on != 0 {
+                        ll.interface_index = meta.on as usize;
+                    }
+                }
+                if meta.l2 == 0 {
+                    // No link layer: the bytes are the IP packet, for a
+                    // raw socket as for a datagram one.
+                    if let Endpoint::LinkLevel(ref mut ll) = endpoint {
+                        ll.protocol = meta.proto;
+                        ll.halen = 0;
+                    }
+                    let copy_len = n.min(data.len());
+                    data[..copy_len].copy_from_slice(&internal_buf[..copy_len]);
+                    *self.last_msg_flags.lock() = if n > data.len() { 0x20 } else { 0 };
+                    if self.inner.packet_queue.lock().is_empty() {
+                        self.base.signal_clear(Signal::READABLE);
+                    }
+                    return (Ok(copy_len), endpoint);
+                }
                 if let Some((_, et)) = eth_l2_header_len(&internal_buf[..n]) {
                     if let Endpoint::LinkLevel(ref mut ll) = endpoint {
                         ll.addr[..6].copy_from_slice(&internal_buf[6..12]);
@@ -552,6 +681,20 @@ impl Socket for PacketSocketState {
             request,
             arg1
         );
+        // When the frame last read arrived: as a timeval, and as a
+        // timespec.
+        const SIOCGSTAMP: usize = 0x8906;
+        const SIOCGSTAMPNS: usize = 0x8907;
+        if request == SIOCGSTAMP || request == SIOCGSTAMPNS {
+            let at = (*self.last_stamp.lock()).ok_or(LxError::ENOENT)?;
+            let words = if request == SIOCGSTAMP {
+                [at.sec as u64, (at.nsec / 1000) as u64]
+            } else {
+                [at.sec as u64, at.nsec as u64]
+            };
+            kernel_hal::user::UserOutPtr::<[u64; 2]>::from(arg1).write(words)?;
+            return Ok(0);
+        }
         handle_net_ioctl(request, arg1, arg2, arg3, false)
     }
 
@@ -660,7 +803,7 @@ impl FileLike for PacketSocketState {
                 .packet_queue
                 .lock()
                 .front()
-                .map(|f| f.len())
+                .map(|f| f.frame.len())
                 .unwrap_or(0),
         )
     }
@@ -721,7 +864,7 @@ mod tests {
         s.inner
             .packet_queue
             .lock()
-            .push_back(Arc::from(f.into_boxed_slice()));
+            .push_back(QueuedFrame::test(Arc::from(f.into_boxed_slice())));
         let mut buf = [0u8; 16];
         let (n, _) = Socket::read(&*s, &mut buf).await;
         assert_eq!(n, Ok(8));
@@ -872,7 +1015,10 @@ mod tests {
         let s = PacketSocketState::new(SocketType::SOCK_RAW, 0x0800).unwrap();
         FileLike::set_flags(&*s, OpenFlags::RDWR | OpenFlags::NON_BLOCK).unwrap();
         let frame: PacketFrame = Arc::from(alloc::vec![0xAAu8; 64].into_boxed_slice());
-        s.inner.packet_queue.lock().push_back(frame);
+        s.inner
+            .packet_queue
+            .lock()
+            .push_back(QueuedFrame::test(frame));
         let mut buf = [0u8; 16];
         let (n, _) = Socket::read(&*s, &mut buf).await;
         assert_eq!(n, Ok(16));

@@ -782,6 +782,27 @@ impl INode for MNode {
         self.inode.move_(old_name, target, new_name)
     }
 
+    fn exchange(&self, name: &str, target: &Arc<dyn INode>, target_name: &str) -> Result<()> {
+        self.inode.exchange(name, target, target_name)
+    }
+
+    fn preallocate(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        self.inode.preallocate(offset, len)
+    }
+
+    fn fs_flags(&self) -> Option<u32> {
+        self.inode.fs_flags()
+    }
+
+    fn set_fs_flags(&self, flags: u32) -> Option<Result<()>> {
+        self.inode.set_fs_flags(flags)
+    }
+
+    fn write_at_dense(&self, offset: usize, buf: &[u8]) -> Result<usize> {
+        self.check_poison("write_at")?;
+        self.inode.write_at_dense(offset, buf)
+    }
+
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         self.check_poison("find")?;
         Ok(self.find(false, name)?)
@@ -818,6 +839,13 @@ impl INode for MNode {
 
     fn punch_hole(&self, offset: usize, len: usize) -> Option<rcore_fs::vfs::Result<()>> {
         self.inode.punch_hole(offset, len)
+    }
+
+    fn xattr(
+        &self,
+        call: rcore_fs::vfs::XattrCall<'_>,
+    ) -> Option<rcore_fs::vfs::Result<rcore_fs::vfs::XattrOut>> {
+        self.inode.xattr(call)
     }
 
     /// A magic link leads where it leads from wherever it is mounted:

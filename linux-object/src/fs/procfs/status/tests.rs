@@ -147,6 +147,8 @@ fn the_file_has_linux_s_lines_in_linux_s_order() {
             "Kthread",
             "VmPeak",
             "VmSize",
+            "VmLck",
+            "VmPin",
             "VmHWM",
             "VmRSS",
             "VmData",

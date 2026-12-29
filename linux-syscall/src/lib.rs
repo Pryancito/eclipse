@@ -50,6 +50,7 @@ use self::file::{XattrOp, XattrTarget};
 pub use self::restart::{
     restart_number, restarts_after_handler, restarts_after_stop, restarts_whatever_the_handler,
 };
+pub use self::rseq::{rseq_before_user, RseqResume};
 pub use self::time::run_cpu_timers;
 
 mod consts {
@@ -444,6 +445,7 @@ mod net;
 mod on_a_thread;
 mod outparams;
 mod restart;
+mod rseq;
 mod signal;
 #[cfg(test)]
 mod table_tests;
@@ -722,6 +724,18 @@ impl Syscall<'_> {
                     .await
             }
             Sys::EVENTFD2 => self.sys_eventfd2(a0 as u32, a1),
+            Sys::IO_SETUP => self.sys_io_setup(a0 as u32, a1.into()),
+            Sys::IO_DESTROY => self.sys_io_destroy(a0),
+            Sys::IO_SUBMIT => self.sys_io_submit(a0, a1 as isize, a2).await,
+            Sys::IO_CANCEL => self.sys_io_cancel(a0, a1, a2),
+            Sys::IO_GETEVENTS => {
+                self.sys_io_getevents(a0, a1 as isize, a2 as isize, a3, a4)
+                    .await
+            }
+            Sys::IO_PGETEVENTS => {
+                self.sys_io_getevents(a0, a1 as isize, a2 as isize, a3, a4)
+                    .await
+            }
             // Legacy `inotify_init` exists only in the x86_64 table; the generic
             // ABI (aarch64/riscv64) provides only `inotify_init1`.
             #[cfg(target_arch = "x86_64")]
@@ -877,6 +891,7 @@ impl Syscall<'_> {
                 self.sys_process_vm_writev(a0, a1.into(), a2, a3.into(), a4, a5)
             }
             Sys::KCMP => self.sys_kcmp(a0, a1, a2, a3, a4),
+            Sys::PTRACE => self.sys_ptrace(a0, a1, a2, a3),
 
             // time
             Sys::NANOSLEEP => self.sys_nanosleep(a0.into(), a1.into()).await,
@@ -992,12 +1007,9 @@ impl Syscall<'_> {
             Sys::PRCTL => self.sys_prctl(a0 as i32, a1, a2, a3, a4),
             Sys::SECCOMP => self.sys_seccomp(a0, a1, a2),
             Sys::PERSONALITY => self.sys_personality(a0),
-            // `rseq` (restartable sequences) is optional: glibc probes it on
-            // every thread start and silently falls back when it is missing.
-            // Return ENOSYS quietly so we don't (a) advertise a feature we don't
-            // implement, nor (b) flood the log with "unknown syscall: RSEQ" on
-            // every process spawn (very visible under `perf`/exec-heavy loads).
-            Sys::RSEQ => Err(LxError::ENOSYS),
+            // Restartable sequences: see `rseq.rs`. Native callers only; the
+            // 32-bit table leaves `rseq` out and answers `ENOSYS`.
+            Sys::RSEQ => self.sys_rseq(a0, a1 as u32, a2 as u32, a3 as u32),
             // Same treatment: glibc/util-linux/wlroots stacks probe
             // name_to_handle_at on hotplug/device paths and handle ENOSYS
             // fine; the loud per-call ERROR line was pure log noise.
