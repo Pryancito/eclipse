@@ -645,6 +645,8 @@ pub(crate) struct WaitOptions {
     pub interest: (bool, bool, bool),
     /// Which children are seen at all: `__WCLONE` and `__WALL`.
     pub children: WaitChildren,
+    /// `__WNOTHREAD`: only the children the calling thread forked.
+    pub nothread: bool,
 }
 
 /// `__WCLONE` and `__WALL`, which `eligible_child` reads before it looks at
@@ -686,6 +688,7 @@ pub(crate) fn wait4_options(options: u32) -> Result<WaitOptions, LxError> {
             options & wait_opts::WCONTINUED != 0,
         ),
         children: wait_children(options),
+        nothread: options & wait_opts::WNOTHREAD != 0,
     })
 }
 
@@ -707,6 +710,7 @@ pub(crate) fn waitid_options(options: u32) -> Result<WaitOptions, LxError> {
             options & wait_opts::WCONTINUED != 0,
         ),
         children: wait_children(options),
+        nothread: options & wait_opts::WNOTHREAD != 0,
     })
 }
 
@@ -1459,12 +1463,14 @@ impl Syscall<'_> {
             reap,
             interest: (exited, stopped, continued),
             children,
+            nothread,
         } = opts;
         let interest = WaitInterest {
             exited,
             stopped,
             continued,
             children,
+            thread: nothread.then(|| self.thread.id()),
         };
         // Hot path (shells, fork+exec, sysbench worker reaping): keep at debug
         // so a default `LOG=warn` boot doesn't pay a synchronous serial write
@@ -1524,12 +1530,14 @@ impl Syscall<'_> {
             reap,
             interest: (exited, stopped, continued),
             children,
+            nothread,
         } = waitid_options(options)?;
         let interest = WaitInterest {
             exited,
             stopped,
             continued,
             children,
+            thread: nothread.then(|| self.thread.id()),
         };
         let caller = self.zircon_process();
 

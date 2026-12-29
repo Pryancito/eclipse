@@ -34,6 +34,7 @@ const STOPS_ONLY: WaitInterest = WaitInterest {
     stopped: true,
     continued: false,
     children: WaitChildren::Sigchld,
+    thread: None,
 };
 
 const CONTINUES_ONLY: WaitInterest = WaitInterest {
@@ -41,6 +42,7 @@ const CONTINUES_ONLY: WaitInterest = WaitInterest {
     stopped: false,
     continued: true,
     children: WaitChildren::Sigchld,
+    thread: None,
 };
 
 /// A stop clears any continue that was still waiting to be reported: the
