@@ -112,7 +112,9 @@ impl Syscall<'_> {
                 proc.get_file_like(dirfd)?.metadata()
             }
         } else {
-            Ok(proc.lookup_inode_at(dirfd, path, follow)?.metadata()?)
+            let inode = proc.lookup_inode_at(dirfd, path, follow)?;
+            linux_object::fs::flush_before_stat(&inode);
+            Ok(inode.metadata()?)
         }
     }
 
@@ -160,6 +162,7 @@ impl Syscall<'_> {
             }
         } else {
             let inode = proc.lookup_inode_at(dirfd, path, follow)?;
+            linux_object::fs::flush_before_stat(&inode);
             (inode.metadata()?, Some(inode))
         };
         let mut meta = meta;
