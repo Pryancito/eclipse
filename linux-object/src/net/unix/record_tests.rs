@@ -35,16 +35,6 @@ async fn a_datagram_pair_keeps_boundaries_too() {
 }
 
 #[async_std::test]
-async fn a_short_read_leaves_the_rest_of_the_record_and_stops_there() {
-    let (a, b) = pair(SocketType::SOCK_SEQPACKET);
-    Socket::write(&*a, b"abcdef", None).unwrap();
-    Socket::write(&*a, b"XYZ", None).unwrap();
-    assert_eq!(read(&b, 4).await, b"abcd");
-    assert_eq!(read(&b, 64).await, b"ef");
-    assert_eq!(read(&b, 64).await, b"XYZ");
-}
-
-#[async_std::test]
 async fn a_stream_still_reads_across_writes() {
     let (a, b) = pair(SocketType::SOCK_STREAM);
     Socket::write(&*a, b"ab", None).unwrap();
@@ -55,13 +45,17 @@ async fn a_stream_still_reads_across_writes() {
 #[test]
 fn a_message_never_goes_in_half() {
     let (a, b) = pair(SocketType::SOCK_SEQPACKET);
+    a.make_roomy();
+    b.make_roomy();
     let filler = vec![0u8; UNIX_STREAM_BUF_MAX - 10];
     Socket::write(&*a, &filler, None).unwrap();
     // Ten bytes of room, twenty asked: nothing goes in.
     assert_eq!(Socket::write(&*a, &[1u8; 20], None), Err(LxError::EAGAIN));
     assert_eq!(b.inner.lock().buffer.len(), filler.len());
     // Bigger than the queue could ever hold.
-    let (c, _d) = pair(SocketType::SOCK_SEQPACKET);
+    let (c, d) = pair(SocketType::SOCK_SEQPACKET);
+    c.make_roomy();
+    d.make_roomy();
     assert_eq!(
         Socket::write(&*c, &vec![0u8; UNIX_STREAM_BUF_MAX + 1], None),
         Err(LxError::EMSGSIZE)
@@ -75,6 +69,8 @@ fn a_message_never_goes_in_half() {
 fn a_message_too_big_ever_is_emsgsize_on_a_full_queue_too() {
     for ty in [SocketType::SOCK_SEQPACKET, SocketType::SOCK_DGRAM] {
         let (a, b) = pair(ty);
+        a.make_roomy();
+        b.make_roomy();
         Socket::write(&*a, &vec![0u8; UNIX_STREAM_BUF_MAX], None).unwrap();
         assert_eq!(
             Socket::write(&*a, &vec![0u8; UNIX_STREAM_BUF_MAX + 1], None),
@@ -110,4 +106,84 @@ fn the_credential_record_is_pid_then_uid_then_gid() {
         (field(0), field(1), field(2)),
         (0x0102_0304, 0x1112_1314, 0x2122_2324)
     );
+}
+
+/// A message read into less room than it has is cut: the rest is gone,
+/// not left for the next read, and the read says so with `MSG_TRUNC`. A
+/// peek cuts nothing but says so too (gVisor `SplitRecv`,
+/// `RecvmsgMsghdrFlagMsgTrunc`).
+#[async_std::test]
+async fn a_short_read_of_a_message_drops_the_rest_and_says_so() {
+    let a = UnixSocketState::new();
+    let b = UnixSocketState::new();
+    a.set_socket_type(SocketType::SOCK_SEQPACKET);
+    b.set_socket_type(SocketType::SOCK_SEQPACKET);
+    UnixSocketState::connect_pair(&a, &b);
+    Socket::write(&*a, &[1u8; 10], None).unwrap();
+    Socket::write(&*a, &[2u8; 3], None).unwrap();
+    let mut buf = [0u8; 4];
+    let peek = RecvFlags {
+        peek: true,
+        ..RecvFlags::NONE
+    };
+    assert_eq!(Socket::recv_msg(&*b, &mut buf, peek).await.0, Ok(4));
+    assert_eq!(Socket::take_msg_flags(&*b), 0x20);
+    assert_eq!(
+        Socket::recv_msg(&*b, &mut buf, RecvFlags::NONE).await.0,
+        Ok(4)
+    );
+    assert_eq!(Socket::take_msg_flags(&*b), 0x20);
+    assert_eq!(Socket::take_msg_flags(&*b), 0, "taken once");
+    let mut big = [0u8; 16];
+    assert_eq!(
+        Socket::recv_msg(&*b, &mut big, RecvFlags::NONE).await.0,
+        Ok(3)
+    );
+    assert_eq!(&big[..3], &[2u8; 3]);
+    assert_eq!(Socket::take_msg_flags(&*b), 0);
+}
+
+/// A message of no bytes is a message: the reader gets 0 for it, in its
+/// place in the queue, with the descriptors sent with it, and then the
+/// next message (gVisor `ZeroLengthSend`, `ZeroLengthSendWithFD`). A
+/// stream's empty write is nothing.
+#[async_std::test]
+async fn a_message_of_no_bytes_is_read_as_one() {
+    for ty in [SocketType::SOCK_SEQPACKET, SocketType::SOCK_DGRAM] {
+        let (a, b) = pair(ty);
+        assert_eq!(Socket::poll(&*b, PollEvents::IN).0, false);
+        let f: Arc<dyn FileLike> = UnixSocketState::new();
+        let mut fds = vec![f.clone()];
+        Socket::send_msg(&*a, b"", None, &mut fds).unwrap();
+        Socket::write(&*a, b"luego", None).unwrap();
+        assert!(
+            Socket::poll(&*b, PollEvents::IN).0,
+            "readable for the empty message"
+        );
+        let mut buf = [0u8; 16];
+        let (n, _, got) = Socket::recv_msg(&*b, &mut buf, RecvFlags::NONE).await;
+        assert_eq!((n, got.len()), (Ok(0), 1));
+        assert_eq!(read(&b, 16).await, b"luego");
+        assert_eq!(Socket::poll(&*b, PollEvents::IN).0, false);
+    }
+    let (a, b) = pair(SocketType::SOCK_STREAM);
+    Socket::write(&*a, b"", None).unwrap();
+    assert_eq!(Socket::poll(&*b, PollEvents::IN).0, false);
+}
+
+/// A stream read stops where the writer's credentials change, as
+/// `unix_skb_scm_eq` stops one (gVisor `CredsNotCoalescedUp`).
+#[async_std::test]
+async fn a_stream_read_stops_where_the_credentials_change() {
+    let (a, b) = pair(SocketType::SOCK_STREAM);
+    Socket::write(&*a, &[1u8; 20], None).unwrap();
+    {
+        let mut inner = b.inner.lock();
+        let at = inner.total_written;
+        inner.pending_creds.push_back((at, [9u8; 12]));
+    }
+    b.inner.lock().buffer.extend([2u8; 20]);
+    b.inner.lock().total_written += 20;
+    assert_eq!(read(&b, 40).await, [1u8; 20]);
+    assert_eq!(read(&b, 40).await, [2u8; 20]);
 }

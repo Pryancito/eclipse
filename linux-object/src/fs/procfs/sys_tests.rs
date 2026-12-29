@@ -159,6 +159,11 @@ fn the_values_linux_gives_by_default() {
         ("sys/vm/drop_caches", "0\n"),
         ("sys/fs/nr_open", "1048576\n"),
         ("sys/fs/pipe-max-size", "1048576\n"),
+        ("sys/fs/file-max", "1048576\n"),
+        // gVisor `ReadCapLastCap`, `RandomizeVaSpace`, `ProcSysVmMmapMinAddr`.
+        ("sys/kernel/cap_last_cap", "40\n"),
+        ("sys/kernel/randomize_va_space", "0\n"),
+        ("sys/vm/mmap_min_addr", "65536\n"),
     ] {
         assert_eq!(read(path), want, "/proc/{}", path);
     }
@@ -316,4 +321,45 @@ fn proc_version_is_the_systems_name_version_and_release() {
     assert!(v.starts_with(&opens), "{:?}", v);
     assert!(v.ends_with('\n'));
     assert!(read("cmdline").ends_with('\n'));
+}
+
+/// `fs.file-nr` is the open files, 0 free and `file-max` (gVisor
+/// `ProcSysFsFileNr`).
+#[test]
+fn file_nr_is_open_free_and_max() {
+    assert_eq!(file_nr_text(7), "7\t0\t1048576\n");
+    let fields: Vec<u64> = read("sys/fs/file-nr")
+        .split_whitespace()
+        .map(|f| f.parse().unwrap())
+        .collect();
+    assert_eq!(fields.len(), 3);
+    assert_eq!((fields[1], fields[2]), (0, 1_048_576));
+}
+
+/// `/proc/devices` opens with the character majors, `1 mem` among them,
+/// then a blank line and the block majors (gVisor `ProcDevices`); the
+/// last line of `/proc/stat` is `softirq` (gVisor `ContainsBasicFields`);
+/// `/proc/mounts` is a link to `self/mounts` (gVisor `ProcMounts.IsSymlink`).
+#[test]
+fn devices_softirq_and_the_mounts_link() {
+    let devices = read("devices");
+    assert!(devices.starts_with("Character devices:\n"));
+    let mem = devices.find("1 mem\n").unwrap();
+    assert!(mem < devices.find("\n\nBlock devices:\n").unwrap());
+    assert!(read("stat").lines().any(|l| l.starts_with("softirq ")));
+    let mounts = root().find("mounts").unwrap();
+    assert_eq!(mounts.metadata().unwrap().type_, FileType::SymLink);
+    assert_eq!(read_all(&mounts), "self/mounts");
+}
+
+/// A number in a `/proc` name is decimal with no leading zero and no
+/// sign, as `name_to_int` reads it (gVisor `InvalidTaskNames`,
+/// `NoncanonicalNames`).
+#[test]
+fn a_number_in_a_proc_name_is_canonical() {
+    assert_eq!(proc_name_to_int("4978"), Some(4978));
+    assert_eq!(proc_name_to_int("0"), Some(0));
+    for bad in ["04978", "+5", "", "5a", " 5", "-1"] {
+        assert_eq!(proc_name_to_int(bad), None, "{:?}", bad);
+    }
 }

@@ -136,7 +136,9 @@ impl INode for ProcSelfFdDir {
             })),
             ".." => Ok(super::procfs::pid_dir_inode(self.process.id())),
             _ => {
-                let fd = name.parse::<i32>().map_err(|_| FsError::EntryNotFound)?;
+                let fd = super::procfs::proc_name_to_int(name)
+                    .and_then(|n| <i32 as core::convert::TryFrom<u64>>::try_from(n).ok())
+                    .ok_or(FsError::EntryNotFound)?;
                 super::procfs::check_innards_of(&self.process)?;
                 let file = self
                     .process

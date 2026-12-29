@@ -81,7 +81,10 @@ impl INode for ProcFdInfoDir {
             })),
             ".." => Ok(crate::fs::procfs::pid_dir_inode(self.process.id())),
             _ => {
-                let fd = FileDesc::try_from(name).map_err(|_| FsError::EntryNotFound)?;
+                let fd = crate::fs::procfs::proc_name_to_int(name)
+                    .and_then(|n| <i32 as core::convert::TryFrom<u64>>::try_from(n).ok())
+                    .map(FileDesc::from)
+                    .ok_or(FsError::EntryNotFound)?;
                 crate::fs::procfs::check_innards_of(&self.process)?;
                 self.process
                     .try_linux()

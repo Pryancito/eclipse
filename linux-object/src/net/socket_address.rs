@@ -532,6 +532,120 @@ impl SockAddr {
     }
 }
 
+/// A socket address on its way out to user space, with the length Linux
+/// reports for it (`getsockname`, `getpeername`, `accept`, `recvfrom`,
+/// `recvmsg`).
+///
+/// A [`SockAddr`] cannot carry that length for an AF_UNIX name: an
+/// abstract name is as long as the `addrlen` it was bound with, trailing
+/// NULs and all (`unix_bind_abstract` keeps `addr_len`), so counting to the
+/// last non-zero byte gave 47 for gVisor's 110-byte names. And a nameless
+/// unix socket is `sizeof(sa_family_t)` to `getsockname` but nothing at all
+/// to `recvfrom` (`unix_copy_addr` sets `msg_namelen = 0`).
+pub struct SockName {
+    addr: SockAddr,
+    len: usize,
+}
+
+impl SockName {
+    /// The name of a socket itself or of its peer: a nameless unix socket
+    /// is the 2-byte family alone (`unix_getname`).
+    pub fn of(endpoint: Endpoint) -> LxResult<Self> {
+        Self::with_nameless(endpoint, 2)
+    }
+
+    /// The sender of what was received: a nameless unix sender is no name
+    /// at all, length 0 (`unix_copy_addr`).
+    pub fn of_sender(endpoint: Endpoint) -> LxResult<Self> {
+        Self::with_nameless(endpoint, 0)
+    }
+
+    fn with_nameless(endpoint: Endpoint, nameless: usize) -> LxResult<Self> {
+        let unix_len = match &endpoint {
+            Endpoint::Unix(path) => Some(unix_name_len(path, nameless)),
+            _ => None,
+        };
+        let addr = SockAddr::from(endpoint);
+        let len = match unix_len {
+            Some(len) => len,
+            None => addr.output_len()?,
+        };
+        Ok(SockName { addr, len })
+    }
+
+    /// The length the caller is told.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether that length is zero (a nameless sender).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// `move_addr_to_user`: at most `*addr_len` bytes of the name, and the
+    /// whole length back in `*addr_len`. A negative `*addr_len` is `EINVAL`.
+    pub fn write_to(
+        &self,
+        addr: UserOutPtr<SockAddr>,
+        mut addr_len: UserInOutPtr<u32>,
+    ) -> SysResult {
+        if addr.is_null() {
+            return Ok(0);
+        }
+        let max = addr_len.read()? as i32;
+        if max < 0 {
+            return Err(LxError::EINVAL);
+        }
+        let mut name: UserOutPtr<u8> = addr.as_addr().into();
+        self.write_bytes(&mut name, max as usize)?;
+        addr_len.write(self.len as u32)?;
+        Ok(0)
+    }
+
+    /// [`SockAddr::write_name_to`] with this length: the bytes into a
+    /// `recvmsg` caller's `msg_name`, and the length to report.
+    pub fn write_name_to(&self, name: UserInOutPtr<SockAddr>, max_len: usize) -> LxResult<u32> {
+        if !name.is_null() {
+            let mut name: UserOutPtr<u8> = name.as_addr().into();
+            self.write_bytes(&mut name, max_len)?;
+        }
+        Ok(self.len as u32)
+    }
+
+    fn write_bytes(&self, name: &mut UserOutPtr<u8>, max: usize) -> LxResult<()> {
+        let n = min(min(max, self.len), size_of::<SockAddr>());
+        if n > 0 {
+            // Every byte of the union is initialised: `From<Endpoint>`
+            // writes its variant whole, and no variant has padding (see
+            // `SockAddr::write_name_to`).
+            #[allow(unsafe_code)]
+            let source = unsafe {
+                core::slice::from_raw_parts(&self.addr as *const SockAddr as *const u8, n)
+            };
+            name.write_array(source)?;
+        }
+        Ok(())
+    }
+}
+
+/// The length Linux gives an AF_UNIX name `path` (as [`Endpoint::Unix`]
+/// carries it): the family and every byte of an abstract name, the family
+/// and a pathname with its NUL, or `nameless` for no name.
+pub fn unix_name_len(path: &str, nameless: usize) -> usize {
+    const SUN_PATH_OFF: usize = 2;
+    let bytes = kernel_hal::user_path::path_to_bytes(path);
+    if bytes.is_empty() {
+        return nameless;
+    }
+    let len = if bytes[0] == 0 {
+        bytes.len()
+    } else {
+        bytes.len() + 1
+    };
+    SUN_PATH_OFF + len.min(108)
+}
+
 /// missing documentation
 #[macro_export]
 macro_rules! enum_with_unknown {
@@ -857,6 +971,29 @@ mod sockaddr_tests {
             Err(LxError::EINVAL)
         ));
         assert!(sockaddr_to_endpoint(inet, size_of::<SockAddrIn>()).is_ok());
+    }
+
+    /// gVisor `GetRemoteAddress`/`UnboundSenderAddr`: an abstract name is
+    /// as long as it was bound, trailing NULs too; a pathname counts its
+    /// NUL; no name is the family to `getsockname` and nothing to `recvfrom`.
+    #[test]
+    fn a_unix_name_is_as_long_as_linux_says() {
+        let mut sa = [0u8; 110];
+        sa[..2].copy_from_slice(&u16::from(AddressFamily::Unix).to_ne_bytes());
+        sa[3..7].copy_from_slice(b"name");
+        #[allow(unsafe_code)]
+        let addr: SockAddr = unsafe { core::ptr::read_unaligned(sa.as_ptr() as *const SockAddr) };
+        let ep = sockaddr_to_endpoint(addr, 110).unwrap();
+        assert_eq!(SockName::of(ep.clone()).unwrap().len(), 110);
+        assert_eq!(SockName::of_sender(ep).unwrap().len(), 110);
+        let ep = sockaddr_to_endpoint(addr, 7).unwrap();
+        assert_eq!(SockName::of(ep).unwrap().len(), 7);
+
+        let path = Endpoint::Unix("/tmp/s".into());
+        assert_eq!(SockName::of(path).unwrap().len(), 2 + 6 + 1);
+        let none = Endpoint::Unix(String::new());
+        assert_eq!(SockName::of(none.clone()).unwrap().len(), 2);
+        assert!(SockName::of_sender(none).unwrap().is_empty());
     }
 
     #[test]

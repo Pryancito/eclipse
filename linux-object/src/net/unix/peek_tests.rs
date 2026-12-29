@@ -166,10 +166,10 @@ async fn a_peek_that_stops_short_of_a_message_does_not_copy_its_descriptors() {
 #[test]
 fn a_peek_neither_wakes_a_writer_nor_hands_back_the_charge() {
     let (a, b) = pair(SocketType::SOCK_STREAM);
-    let filler = vec![7u8; UNIX_STREAM_BUF_MAX];
+    let filler = vec![7u8; crate::net::MEM_DEFAULT];
     assert_eq!(
         Socket::write(&*a, &filler, None).unwrap(),
-        UNIX_STREAM_BUF_MAX
+        crate::net::MEM_DEFAULT
     );
     let mut buf = [0u8; 16];
     let (n, _, _) = async_std::task::block_on(Socket::recv_msg(&*b, &mut buf, RecvFlags::PEEK));

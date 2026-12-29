@@ -562,13 +562,36 @@ pub enum SleepPlan {
     AlreadyPast,
 }
 
+/// The part of `clock_nanosleep`'s checks Linux makes before it reads the
+/// request: `clockid_to_kclock` (`EINVAL` for a clock that does not exist)
+/// and `kc->nsleep` (`EOPNOTSUPP` for one that cannot sleep). A negative id
+/// that is not a CLOCKFD one is `clock_posix_cpu`, which can sleep: which
+/// task it names, and whether that is allowed, is `posix_cpu_nsleep`'s
+/// question, asked only after the request was copied in, so
+/// `clock_nanosleep(-1, NULL)` is `EFAULT`, not `EINVAL` (gVisor
+/// `ClockNanosleepTest.BadRequest`).
+pub fn clock_nanosleep_can_sleep(clock: usize) -> crate::error::LxResult<()> {
+    use crate::error::LxError;
+    let id = clock as u32 as i32;
+    if id < 0 {
+        // CLOCKFD (`(id & 7) == 3`) is `clock_posix_dynamic`: no `nsleep`.
+        return if id & 7 == 3 {
+            Err(LxError::EOPNOTSUPP)
+        } else {
+            Ok(())
+        };
+    }
+    clock_nanosleep_base(clock).map(|_| ())
+}
+
 /// Which timeline `clock_nanosleep` counts `clock` on, or why it cannot sleep
 /// on it at all.
 ///
 /// Linux answers this with `clockid_to_kclock` and then `kc->nsleep`, and it
 /// has three different answers: a clock it does not know is `EINVAL`, one it
-/// knows but whose `k_clock` has no `nsleep` is `EOPNOTSUPP`, and
-/// `CLOCK_THREAD_CPUTIME_ID`'s own `nsleep` returns `EINVAL`. This used to be
+/// knows but whose `k_clock` has no `nsleep` is `EOPNOTSUPP` (the thread CPU
+/// clock among them), and a CPU clock of the caller's own thread spelled as
+/// a negative id is `posix_cpu_nsleep`'s `EINVAL`. This used to be
 /// `ClockId::from`, an infallible `From` ending in `unreachable!()`, so
 /// `clock_nanosleep(99, ...)` was a kernel panic from an ordinary syscall.
 pub fn clock_nanosleep_base(clock: usize) -> crate::error::LxResult<ClockBase> {
@@ -582,6 +605,15 @@ pub fn clock_nanosleep_base(clock: usize) -> crate::error::LxResult<ClockBase> {
     // Another task's CPU clock would need that task looked up, which this
     // pure decision cannot do, and stays `EINVAL`, Linux's answer for a pid
     // that names nobody.
+    //
+    // `CLOCK_THREAD_CPUTIME_ID` itself (3) is not one of those: it maps to
+    // `clock_thread`, whose `k_clock` has no `nsleep`, so it is
+    // `EOPNOTSUPP` like the coarse clocks (gVisor
+    // `ClockNanosleepTest.UnsupportedClock`). Only a negative per-thread id
+    // reaches `posix_cpu_nsleep` and its `EINVAL`.
+    if clock as u32 as i32 == ClockId::ClockThreadCpuTimeId as i32 {
+        return Err(LxError::EOPNOTSUPP);
+    }
     match CpuClock::from_raw(clock) {
         Ok(Some(CpuClock {
             owner: CpuClockOwner::Process(0),
@@ -605,17 +637,10 @@ pub fn clock_nanosleep_base(clock: usize) -> crate::error::LxResult<ClockBase> {
         // are, down to a process with nothing else running, whose sleep
         // Linux never ends.
         ClockId::ClockProcessCpuTimeId => ClockBase::Monotonic,
-        // `thread_cpu_nsleep` is `return -EINVAL`.
-        //
-        // UNREACHABLE, and kept for the same reason the match has no
-        // catch-all: clock 3 is a CPU clock, so `CpuClock::from_raw` above
-        // has already answered `EINVAL` for it through its `Ok(Some(_))`
-        // arm, and nothing reaches this one. Measured, not assumed: replacing
-        // the arm with `unreachable!()` survives all 5261 tests of the crate.
-        // It answers what Linux answers, so a later reader who moves the CPU
-        // decode has the right answer already written here rather than a
-        // clock that quietly starts sleeping.
-        ClockId::ClockThreadCpuTimeId => return Err(LxError::EINVAL),
+        // `clock_thread` has no `nsleep`. UNREACHABLE, answered first
+        // thing above, and kept for the same reason the match has no
+        // catch-all.
+        ClockId::ClockThreadCpuTimeId => return Err(LxError::EOPNOTSUPP),
         // These three carry no `nsleep` in their `k_clock` at all, which is
         // a different answer from one Linux has never heard of.
         ClockId::ClockMonotonicRaw
@@ -1167,8 +1192,14 @@ mod time_tests {
             clock_nanosleep_base((!3i32 << 3 | 3) as usize),
             Err(LxError::EOPNOTSUPP)
         );
-        // CLOCK_THREAD_CPUTIME_ID has an `nsleep` and it says EINVAL.
-        assert_eq!(clock_nanosleep_base(3), Err(LxError::EINVAL));
+        // CLOCK_THREAD_CPUTIME_ID's `clock_thread` has no `nsleep`; only a
+        // negative id of the caller's own thread reaches `posix_cpu_nsleep`
+        // and its EINVAL.
+        assert_eq!(clock_nanosleep_base(3), Err(LxError::EOPNOTSUPP));
+        assert_eq!(
+            clock_nanosleep_base((!0i32 << 3 | 4 | 2) as usize),
+            Err(LxError::EINVAL)
+        );
         // These three have no `nsleep` at all, which is a different answer.
         for clock in [4, 5, 6] {
             assert_eq!(
@@ -1903,9 +1934,28 @@ mod time_tests {
             posix_timer_clock((!43i32 << 3 | 4 | 3) as usize),
             Err(LxError::EINVAL)
         );
-        // `clock_nanosleep` is the one that says EINVAL for the thread CPU
-        // clock; the two answers are different on purpose.
-        assert_eq!(clock_nanosleep_base(3), Err(LxError::EINVAL));
+        // `clock_nanosleep` has no sleep on the thread CPU clock at all.
+        assert_eq!(clock_nanosleep_base(3), Err(LxError::EOPNOTSUPP));
+    }
+
+    /// Linux asks only "does this clock exist, and can it sleep?" before it
+    /// copies the request in. A negative CPU clock id can sleep as far as
+    /// that goes, so a bad request pointer beside it is `EFAULT`, and the
+    /// id's own `EINVAL` comes later (gVisor `ClockNanosleepTest.BadRequest`
+    /// with clock -1).
+    #[test]
+    fn a_negative_cpu_clock_id_is_not_refused_before_the_request_is_read() {
+        use crate::error::LxError;
+        assert_eq!(clock_nanosleep_can_sleep(NEG_ONE), Ok(()));
+        assert!(clock_nanosleep_base(NEG_ONE).is_err());
+        // A CLOCKFD id (`clock_posix_dynamic`) has no `nsleep`.
+        assert_eq!(
+            clock_nanosleep_can_sleep((!3i32 << 3 | 3) as u32 as usize),
+            Err(LxError::EOPNOTSUPP)
+        );
+        assert_eq!(clock_nanosleep_can_sleep(3), Err(LxError::EOPNOTSUPP));
+        assert_eq!(clock_nanosleep_can_sleep(99), Err(LxError::EINVAL));
+        assert_eq!(clock_nanosleep_can_sleep(1), Ok(()));
     }
 
     /// The bug this whole vein is about: `timerfd_settime(TFD_TIMER_ABSTIME)`

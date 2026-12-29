@@ -49,7 +49,7 @@ fn a_writable_only_pulse_does_not_re_report_an_already_reported_readable_level()
     Socket::write(&*b, b"0123456789", None).unwrap();
     // Fill B's queue: a drain from full is the one that pulses A's bus.
     let chunk = alloc::vec![0u8; 256 * 1024];
-    while b.inner.lock().buffer.len() < UNIX_STREAM_BUF_MAX {
+    while b.inner.lock().buffer.len() < crate::net::MEM_DEFAULT {
         match Socket::write(&*a, &chunk, None) {
             Ok(n) if n > 0 => {}
             _ => break,
@@ -57,7 +57,7 @@ fn a_writable_only_pulse_does_not_re_report_an_already_reported_readable_level()
     }
     assert_eq!(
         b.inner.lock().buffer.len(),
-        UNIX_STREAM_BUF_MAX,
+        crate::net::MEM_DEFAULT,
         "the drain must be a drain from full, the only one that pulses"
     );
 

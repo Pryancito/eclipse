@@ -1397,10 +1397,8 @@ fn unmodified_check(siginfo: &SigInfo, delivered: &SigInfo, user_ctx: &SignalUse
     // a struct holding only the program counter, so every ordinary signal
     // logged "unsupported signal fields" at `error!` -- and once the registers
     // were actually filled in, every single one would have.
-    #[cfg(target_arch = "x86_64")]
-    {
-        check |= ((user_ctx.fpregs_mem != default_ctx.fpregs_mem) as usize) << 6;
-    }
+    // Nor is the FPU image in `fpregs_mem`: the kernel fills it and
+    // `sigreturn` takes back what the handler left there.
     check
 }
 
@@ -1442,6 +1440,15 @@ impl LinuxThread {
         // handler that rewrote a register in its `ucontext` asked for the
         // interrupted code to resume with it (`MachineContext::restore_into`).
         user_ctx.context.restore_into(ctx);
+        // And the FPU image `fpregs` points at, wherever the handler left it
+        // pointing (`restore_fpregs_from_user`). A null `fpregs` keeps the
+        // interrupted FPU as it was.
+        #[cfg(target_arch = "x86_64")]
+        if user_ctx.context.fpstate != 0 {
+            let img = UserInPtr::<[u8; crate::signal::fpu::LEGACY]>::from(user_ctx.context.fpstate)
+                .read_unaligned()?;
+            crate::signal::FpregsMem::from_bytes(&img).restore_into(ctx);
+        }
         // The ucontext is userland's to modify between the handler running
         // and `sigreturn`, so this mask is untrusted input like any other:
         // without the filter a handler could return with SIGKILL blocked.
@@ -3867,10 +3874,12 @@ mod siginfo_tests {
         );
     }
 
-    /// The FPU save area, which is the x86_64 frame's own tail.
+    /// The FPU save area, which is the x86_64 frame's own tail: the kernel
+    /// fills it and `sigreturn` takes it back, so a changed one is not
+    /// "unsupported".
     #[test]
     #[cfg(target_arch = "x86_64")]
-    fn a_changed_fpu_save_area_gets_the_top_bit() {
+    fn a_changed_fpu_save_area_is_honoured_not_counted() {
         let t = LinuxThread::initial();
         let ctx = SignalUserContext {
             fpregs_mem: crate::signal::FpregsMem::scribbled(),
@@ -3878,7 +3887,7 @@ mod siginfo_tests {
         };
         assert_eq!(
             unmodified_check(&t.handling_info, &t.handling_info, &ctx),
-            1 << 6
+            0
         );
     }
 }

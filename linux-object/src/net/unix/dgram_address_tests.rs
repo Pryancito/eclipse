@@ -156,6 +156,8 @@ async fn a_stream_end_names_its_peer() {
 async fn a_full_target_holds_pollout_until_it_drains() {
     let rx = bound("/run/dgram-test-h", SocketType::SOCK_DGRAM);
     let tx = dgram();
+    rx.make_roomy();
+    tx.make_roomy();
     let big = vec![7u8; UNIX_STREAM_BUF_MAX - 8];
     assert_eq!(
         Socket::write(&*tx, &big, to("/run/dgram-test-h")),
@@ -207,4 +209,87 @@ async fn a_nameless_read_builds_no_name_and_keeps_the_senders_in_step() {
     let (n, who) = Socket::read(&*rx, &mut buf).await;
     assert_eq!(n, Ok(1));
     assert!(matches!(who, Endpoint::Unix(ref p) if p == "/run/dgram-test-m"));
+}
+
+fn name_of(ep: Option<Endpoint>) -> String {
+    match ep {
+        Some(Endpoint::Unix(name)) => name,
+        _ => panic!("not a unix name"),
+    }
+}
+
+/// A stream end bound after it connected (or after it was accepted) is
+/// known to its peer by that name from then on: `getpeername` and the
+/// sender `recvfrom` reports read the address when asked (gVisor
+/// `BindAfterConnectSenderAddr`, `BindAfterAcceptSenderAddr`).
+#[async_std::test]
+async fn binding_after_connect_renames_the_end_to_its_peer() {
+    let listener = UnixSocketState::new();
+    listener
+        .bind_path_at("/run/addr-test-l".into(), BindOwner::KERNEL, None)
+        .unwrap();
+    Socket::listen(&*listener).unwrap();
+    let client = UnixSocketState::new();
+    UnixSocketState::connect_stream(&client, "/run/addr-test-l")
+        .await
+        .unwrap();
+    let (server, _) = Socket::accept(&*listener).await.unwrap();
+    let server = server.downcast_arc::<UnixSocketState>().ok().unwrap();
+    assert_eq!(name_of(Socket::remote_endpoint(&*server)), "");
+    client
+        .bind_path_at("/run/addr-test-c".into(), BindOwner::KERNEL, None)
+        .unwrap();
+    assert_eq!(
+        name_of(Socket::remote_endpoint(&*server)),
+        "/run/addr-test-c"
+    );
+    Socket::write(&*client, b"x", None).unwrap();
+    let mut buf = [0u8; 4];
+    let (got, from, _) = Socket::recv_msg(&*server, &mut buf, RecvFlags::NONE).await;
+    assert_eq!(got, Ok(1));
+    assert_eq!(name_of(Some(from)), "/run/addr-test-c");
+}
+
+/// An abstract name is looked up with its socket type: one of another
+/// type is not found, `ECONNREFUSED`; a pathname of another type is
+/// `EPROTOTYPE` (gVisor `ConnectWithWrongType`).
+#[async_std::test]
+async fn an_abstract_name_of_another_type_is_not_there() {
+    for (name, want) in [
+        ("\0addr-test-abs", LxError::ECONNREFUSED),
+        ("/run/addr-test-path", LxError::EPROTOTYPE),
+    ] {
+        let listener = UnixSocketState::new();
+        listener.set_socket_type(SocketType::SOCK_SEQPACKET);
+        listener
+            .bind_path_at(name.into(), BindOwner::KERNEL, None)
+            .unwrap();
+        Socket::listen(&*listener).unwrap();
+        let client = UnixSocketState::new();
+        assert_eq!(
+            UnixSocketState::connect_stream(&client, name).await,
+            Err(want)
+        );
+    }
+}
+
+/// A bind to the family alone takes an abstract name of five hex digits
+/// that nobody holds, which another bind then cannot take (gVisor
+/// `AutoBindSuccess`, `AutoBindAddrInUse`).
+#[test]
+fn autobind_takes_a_free_abstract_name_of_five_hex_digits() {
+    let a = UnixSocketState::new();
+    let name = a.autobind(BindOwner::KERNEL).unwrap();
+    assert_eq!(name.len(), 6);
+    assert!(name.starts_with('\0'));
+    assert!(name[1..]
+        .bytes()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert_eq!(a.bound_path(), name);
+    let b = UnixSocketState::new();
+    assert_eq!(
+        b.bind_path_at(name.clone(), BindOwner::KERNEL, None),
+        Err(LxError::EADDRINUSE)
+    );
+    assert_ne!(b.autobind(BindOwner::KERNEL).unwrap(), name);
 }

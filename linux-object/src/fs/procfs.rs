@@ -80,6 +80,9 @@ mod stat_tests;
 mod status;
 #[cfg(test)]
 mod sys_tests;
+
+mod fixed_files;
+use fixed_files::*;
 #[cfg(test)]
 mod zombie_tests;
 use hunter_feed_proc::ProcHunterFeedINode;
@@ -89,8 +92,9 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 65] = [
+const PROC_ROOT_STATIC: [&str; 66] = [
     "net",
+    "devices",
     "hung",
     "gpuready",
     "gpulink",
@@ -156,6 +160,21 @@ const PROC_ROOT_STATIC: [&str; 65] = [
     "udevices",
     "switch_root",
 ];
+
+/// A number as `/proc` takes one in a name (`name_to_int`): decimal digits
+/// only, and no leading zero. `/proc/05` and `/proc/self/fd/05` are no
+/// entries on Linux (gVisor `InvalidTaskNames`, `NoncanonicalNames`), and
+/// neither is `+5`, which `str::parse` takes.
+pub(crate) fn proc_name_to_int(name: &str) -> Option<u64> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || !bytes.iter().all(u8::is_ascii_digit)
+        || (bytes[0] == b'0' && bytes.len() > 1)
+    {
+        return None;
+    }
+    name.parse().ok()
+}
 
 /// The machine's live processes. The census itself is
 /// `process::live_processes` (`for_each_process`), which the OOM killer walks
@@ -662,9 +681,20 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     // `do_task_stat` calls `proc_task_name(m, task, false)`: field 2 is the
     // name as it is, unescaped (only `status` escapes it). A reader splits
     // after the last `)`, which is what makes that work.
+    // Field 25 (rsslim) is `RLIMIT_RSS` in bytes, and unsigned: no limit
+    // is `RLIM_INFINITY`, all ones, where 0 is what this said (gVisor
+    // `ProcPidStatTest.HasBasicFields`).
+    let rsslim = proc
+        .try_linux()
+        .and_then(|l| l.rlimit(crate::process::RLIMIT_RSS, None, false).ok())
+        .map_or(u64::MAX, |l| l.cur);
     let mut out = format!("{} ({}) {} {}", pid, comm, state, ppid);
-    for v in rest.iter() {
-        let _ = write!(out, " {}", v);
+    for (i, v) in rest.iter().enumerate() {
+        if i == 25 - 5 {
+            let _ = write!(out, " {}", rsslim);
+        } else {
+            let _ = write!(out, " {}", v);
+        }
     }
     out.push('\n');
     out
@@ -906,7 +936,13 @@ impl INode for ProcRootINode {
             "cpuinfo" => Ok(PROC_CPUINFO.clone()),
             "swaps" => Ok(PROC_SWAPS.clone()),
             "uptime" => Ok(PROC_UPTIME.clone()),
-            "mounts" => Ok(PROC_MOUNTS.clone()),
+            // A link to `self/mounts`, as on Linux since 2.6.25: each
+            // process sees its own mount namespace (gVisor `IsSymlink`).
+            "mounts" => Ok(Arc::new(ProcFixedLinkINode {
+                inode: 1005,
+                target: "self/mounts",
+            })),
+            "devices" => Ok(PROC_DEVICES.clone()),
             "stat" => Ok(PROC_STAT.clone()),
             "loadavg" => Ok(PROC_LOADAVG.clone()),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
@@ -962,7 +998,7 @@ impl INode for ProcRootINode {
             "self" => Ok(PROC_SELF_SYM.clone()),
             "thread-self" => Ok(Arc::new(ProcSelfSymINode { thread: true })),
             name => {
-                if let Ok(pid) = name.parse::<u64>() {
+                if let Some(pid) = proc_name_to_int(name) {
                     if crate::process::find_task(pid as _).is_some() {
                         return Ok(Arc::new(ProcPidDirINode { pid }));
                     }
@@ -1379,7 +1415,7 @@ impl INode for ProcPidTaskDirINode {
             "." => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
             ".." => Ok(pid_dir_inode(self.pid)),
             _ => {
-                let tid = name.parse::<u64>().map_err(|_| FsError::EntryNotFound)?;
+                let tid = proc_name_to_int(name).ok_or(FsError::EntryNotFound)?;
                 if !self.tids().contains(&tid) {
                     return Err(FsError::EntryNotFound);
                 }
@@ -1917,6 +1953,8 @@ impl INode for ProcSysKernelDirINode {
             "overflowgid" => Ok(PROC_SYS_OVERFLOWGID.clone()),
             "random" => Ok(PROC_SYS_KERNEL_RANDOM_DIR.clone()),
             "seccomp" => Ok(PROC_SYS_KERNEL_SECCOMP_DIR.clone()),
+            "cap_last_cap" => Ok(PROC_SYS_CAP_LAST_CAP.clone()),
+            "randomize_va_space" => Ok(PROC_SYS_RANDOMIZE_VA_SPACE.clone()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -1938,6 +1976,8 @@ impl INode for ProcSysKernelDirINode {
             13 => Ok("overflowgid".into()),
             14 => Ok("random".into()),
             15 => Ok("seccomp".into()),
+            16 => Ok("cap_last_cap".into()),
+            17 => Ok("randomize_va_space".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2071,6 +2111,7 @@ impl INode for ProcSysVmDirINode {
             "overcommit_memory" => Ok(PROC_SYS_OVERCOMMIT.clone()),
             "max_map_count" => Ok(PROC_SYS_MAX_MAP_COUNT.clone()),
             "drop_caches" => Ok(PROC_SYS_DROP_CACHES.clone()),
+            "mmap_min_addr" => Ok(PROC_SYS_MMAP_MIN_ADDR.clone()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2081,6 +2122,7 @@ impl INode for ProcSysVmDirINode {
             2 => Ok("overcommit_memory".into()),
             3 => Ok("max_map_count".into()),
             4 => Ok("drop_caches".into()),
+            5 => Ok("mmap_min_addr".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2121,6 +2163,7 @@ impl INode for ProcSysFsDirINode {
             "nr_open" => Ok(PROC_SYS_NR_OPEN.clone()),
             "pipe-max-size" => Ok(PROC_SYS_PIPE_MAX_SIZE.clone()),
             "inotify" => Ok(PROC_SYS_FS_INOTIFY_DIR.clone()),
+            "file-nr" => Ok(PROC_SYS_FILE_NR.clone()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2132,6 +2175,7 @@ impl INode for ProcSysFsDirINode {
             3 => Ok("nr_open".into()),
             4 => Ok("pipe-max-size".into()),
             5 => Ok("inotify".into()),
+            6 => Ok("file-nr".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2652,11 +2696,7 @@ fn store_drop_caches(value: &str) -> Result<()> {
 }
 
 fn proc_sys_file_max_content() -> String {
-    String::from("1048576\n")
-}
-
-fn proc_sys_nr_open_content() -> String {
-    String::from("1048576\n")
+    format!("{}\n", FILE_MAX)
 }
 
 /// fs.pipe-max-size: upper bound for fcntl(F_SETPIPE_SZ), Linux default 1 MiB.
@@ -3410,7 +3450,8 @@ fn proc_stat_content() -> String {
          btime {btime}\n\
          processes {forks}\n\
          procs_running {}\n\
-         procs_blocked 0\n",
+         procs_blocked 0\n\
+         softirq 0 0 0 0 0 0 0 0 0 0 0\n",
         running
     )
 }
@@ -4385,10 +4426,6 @@ fn proc_swaps_content() -> String {
     "Filename\t\tType\t\tSize\t\tUsed\t\tPriority\n".into()
 }
 
-fn proc_mounts_content() -> String {
-    super::proc_mounts_content()
-}
-
 /// `/proc/filesystems` — the filesystem types the kernel can mount. Each line is
 /// an optional `nodev` (the fs needs no backing block device) followed by a TAB
 /// and the type name. Userland (`mount`, `grep`, init scripts) probes this
@@ -4779,10 +4816,6 @@ lazy_static! {
         inode: 13,
         generate: proc_uptime_content,
     });
-    static ref PROC_MOUNTS: Arc<dyn INode> = Arc::new(ProcSeqINode {
-        inode: 14,
-        generate: proc_mounts_content,
-    });
     static ref PROC_STAT: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 15,
         generate: proc_stat_content,
@@ -4794,6 +4827,10 @@ lazy_static! {
     static ref PROC_DISKSTATS: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 164,
         generate: diskstats::proc_diskstats_content,
+    });
+    static ref PROC_DEVICES: Arc<dyn INode> = Arc::new(ProcSeqINode {
+        inode: 1006,
+        generate: proc_devices_content,
     });
     static ref PROC_FILESYSTEMS: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 49,
@@ -4922,6 +4959,23 @@ lazy_static! {
     static ref PROC_SYS_OVERCOMMIT: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
         inode: 63,
         generate: proc_sys_overcommit_content,
+    }));
+    static ref PROC_SYS_CAP_LAST_CAP: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
+        inode: 1001,
+        generate: proc_sys_cap_last_cap_content,
+    }));
+    static ref PROC_SYS_RANDOMIZE_VA_SPACE: Arc<dyn INode> =
+        Arc::new(ProcSysValueINode(ProcSeqINode {
+            inode: 1002,
+            generate: proc_sys_randomize_va_space_content,
+        }));
+    static ref PROC_SYS_MMAP_MIN_ADDR: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
+        inode: 1003,
+        generate: proc_sys_mmap_min_addr_content,
+    }));
+    static ref PROC_SYS_FILE_NR: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
+        inode: 1004,
+        generate: proc_sys_file_nr_content,
     }));
     static ref PROC_SYS_MAX_MAP_COUNT: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
         inode: 64,

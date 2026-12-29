@@ -288,7 +288,7 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let file_like = proc.get_file_like(fd)?;
 
-        let chunk_size = len.min(super::SYSCALL_IO_MAX);
+        let chunk_size = len.min(crate::net::message_io_cap_for(&file_like, false));
         // `is_seekable` only changes the outcome for a multi-chunk request: it
         // decides whether to keep refilling the buffer past one `chunk_size`
         // slice. For a single-chunk read (`len <= chunk_size`, the overwhelming
@@ -417,7 +417,7 @@ impl Syscall<'_> {
                 })
             );
         })?;
-        let chunk_size = len.min(super::SYSCALL_IO_MAX);
+        let chunk_size = len.min(crate::net::message_io_cap_for(&file_like, true));
         let waits = self.waits_for_room(&file_like);
         let dsp = blocking_dsp(&file_like);
         let tty = console_tty(&file_like);
@@ -619,8 +619,9 @@ impl Syscall<'_> {
             fd, base, len, offset
         );
         // `off_t` is signed: a negative offset is EINVAL, not an offset of
-        // 2^64 - 1 handed to the filesystem.
-        let offset = linux_object::fs::user_offset(offset)?;
+        // 2^64 - 1 handed to the filesystem, and so is a window that ends
+        // past `LLONG_MAX` (`rw_verify_area`).
+        let offset = linux_object::fs::user_rw_window(offset, len)?;
         let proc = self.linux_process();
         let file_like = proc.get_file_like(fd)?;
 
@@ -663,7 +664,8 @@ impl Syscall<'_> {
             "pwrite: fd={:?}, base={:?}, len={}, offset={}",
             fd, base, len, offset
         );
-        let offset = linux_object::fs::user_offset(offset)?;
+        // `rw_verify_area`, as for `pread`.
+        let offset = linux_object::fs::user_rw_window(offset, len)?;
         let file_like = self.linux_process().get_file_like(fd)?;
         // Zero bytes still has to reach the file: that is where a descriptor
         // not open for writing answers EBADF.
@@ -729,7 +731,9 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let file_like = proc.get_file_like(fd)?;
         let mut iovs = self.read_iovecs(iov_ptr, iov_count)?;
-        let total_len = iovs.total_len().min(super::SYSCALL_IO_MAX);
+        let total_len = iovs
+            .total_len()
+            .min(crate::net::message_io_cap_for(&file_like, false));
         // Mirror the sys_read hybrid buffer: many readv callers (e.g. socket
         // headers + payload split into two small iovecs) request totals well
         // under 512 B, so keep those alloc-free.
@@ -787,7 +791,8 @@ impl Syscall<'_> {
             .downcast_ref::<linux_object::fs::File>()
             .filter(|file| file.is_block_dev());
         let _turn = served_write_turn(&file_like).await;
-        let mut buf = crate::try_zeroed_buf(total.min(super::SYSCALL_IO_MAX))?;
+        let mut buf =
+            crate::try_zeroed_buf(total.min(crate::net::message_io_cap_for(&file_like, true)))?;
         let mut written = 0usize;
         while written < total {
             let n = iovs.read_bytes_at(written, &mut buf)?;
@@ -2951,6 +2956,17 @@ impl Syscall<'_> {
     /// Change file mode by descriptor.
     pub fn sys_fchmod(&self, fd: FileDesc, mode: usize) -> SysResult {
         let proc = self.linux_process();
+        // A unix socket's inode is its sockfs one, which `fchmod` changes
+        // like any other (`notify_change`), and whose mode a later `bind`
+        // gives the node it makes (gVisor `SocketTest.UnixSocketStat`). It
+        // was `EBADF`, the answer for an fd that is not a file at all.
+        let file_like = proc.get_file_like(fd)?;
+        if let Some(unix) = file_like.downcast_ref::<linux_object::net::UnixSocketState>() {
+            let mut metadata = unix.metadata()?;
+            proc.chmod_metadata(&mut metadata, mode as u16)?;
+            unix.set_perm(metadata.mode);
+            return Ok(0);
+        }
         let inode = proc.get_open_file(fd)?.inode();
         let mut metadata = inode.metadata()?;
         proc.chmod_metadata(&mut metadata, mode as u16)?;

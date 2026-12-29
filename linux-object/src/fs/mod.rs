@@ -181,6 +181,24 @@ pub fn user_offset(raw: u64) -> LxResult<u64> {
     }
 }
 
+/// `rw_verify_area` for a positional read or write of `count` bytes at
+/// `offset`: `EINVAL` for a negative count, a negative offset, or a window
+/// whose end does not fit in an `loff_t`
+/// (`check_add_overflow(pos, (loff_t)count, &end)`). Only a file with
+/// `FMODE_UNSIGNED_OFFSET` (`/dev/mem`, `/proc/<pid>/mem`) skips the offset
+/// half, and those already take only non-negative offsets here.
+///
+/// `pread(fd, buf, 10, LLONG_MAX)` used to read 0 bytes instead (gVisor
+/// `Pread64Test.Overflow`).
+pub fn user_rw_window(offset: u64, count: usize) -> LxResult<u64> {
+    let offset = user_offset(offset)?;
+    let count = user_len(count)?;
+    (offset as i64)
+        .checked_add(count as i64)
+        .map(|_| offset)
+        .ok_or(LxError::EINVAL)
+}
+
 /// A file length as userspace supplied it, or `EINVAL`. Same reasoning as
 /// [`user_offset`]: `ftruncate(fd, -1)` would otherwise ask the filesystem
 /// to grow the file to sixteen exabytes.
@@ -1171,7 +1189,13 @@ pub fn anon_metadata(type_: FileType, inode: usize) -> rcore_fs::vfs::Metadata {
         mtime: Timespec { sec: 0, nsec: 0 },
         ctime: Timespec { sec: 0, nsec: 0 },
         type_,
-        mode: 0o600,
+        // `sock_alloc` makes a socket's inode `S_IFSOCK | S_IRWXUGO`; pipefs
+        // and anon_inodefs give theirs `S_IRUSR | S_IWUSR`.
+        mode: if type_ == FileType::Socket {
+            0o777
+        } else {
+            0o600
+        },
         nlinks: 1,
         uid: 0,
         gid: 0,

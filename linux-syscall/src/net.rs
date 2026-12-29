@@ -31,6 +31,12 @@ mod socket_create_tests;
 /// `recvfrom` takes a whole message as big as `recvmsg` does.
 #[cfg(test)]
 mod recvfrom_cap_tests;
+/// `SCM_CREDENTIALS` sent, checked and received as Linux does.
+#[cfg(test)]
+mod scm_credentials_tests;
+/// `sendmsg` on a stream sends past one 64 KiB kernel copy.
+#[cfg(test)]
+mod sendmsg_stream_chunk_tests;
 #[cfg(test)]
 mod sockopt_roundtrip_tests;
 /// `MSG_OOB` on a unix socket is refused (Linux CVE-2025-38236).
@@ -392,7 +398,7 @@ const SO_PEERGROUPS: usize = 59;
 /// so what is fixed about it is that it is a whole number of pages and never
 /// zero: a caller that sizes its writes by the answer, as Firefox does for
 /// its own IPC channels, would write nothing at all.
-const MEM_DEFAULT: usize = 212_992;
+const MEM_DEFAULT: usize = linux_object::net::MEM_DEFAULT;
 
 /// The most one `sendmsg`/`recvmsg` moves in a single call on `file_like`.
 ///
@@ -402,20 +408,33 @@ const MEM_DEFAULT: usize = 212_992;
 /// IPC) cuts fragments of `SO_SNDBUF` minus the control-message reserve,
 /// about 207 KiB. With a 64 KiB gather every message past 64 KiB came back
 /// `EMSGSIZE`, which ipc-channel treats as fatal, while Linux takes it.
-fn message_io_cap(file_like: &Arc<dyn FileLike>) -> usize {
-    let message = file_like
-        .downcast_ref::<UnixSocketState>()
-        .is_some_and(|unix| {
-            matches!(
-                unix.sock_type(),
-                SocketType::SOCK_SEQPACKET | SocketType::SOCK_DGRAM
-            )
-        });
-    if message {
-        MEM_DEFAULT.max(super::SYSCALL_IO_MAX)
-    } else {
-        super::SYSCALL_IO_MAX
+///
+/// `read`, `write`, `readv` and `writev` ask too: one message is one call
+/// whichever way it goes, and a 64 KiB chunk cut a bigger one in two (gVisor
+/// `RecvMsgTooLarge`). A write moves at most the writer's own `SO_SNDBUF`,
+/// the biggest message it may send; a read at most the biggest a peer may
+/// send without `SO_SNDBUFFORCE`, twice `wmem_max`.
+pub(crate) fn message_io_cap(file_like: &Arc<dyn FileLike>) -> usize {
+    message_io_cap_for(file_like, true)
+}
+
+/// [`message_io_cap`] for a read (`writing` false) or a write.
+pub(crate) fn message_io_cap_for(file_like: &Arc<dyn FileLike>, writing: bool) -> usize {
+    let Some(unix) = file_like.downcast_ref::<UnixSocketState>() else {
+        return super::SYSCALL_IO_MAX;
+    };
+    if !matches!(
+        unix.sock_type(),
+        SocketType::SOCK_SEQPACKET | SocketType::SOCK_DGRAM
+    ) {
+        return super::SYSCALL_IO_MAX;
     }
+    let cap = if writing {
+        Socket::get_buffer_capacity(unix).map_or(MEM_DEFAULT, |(_, snd)| snd)
+    } else {
+        2 * MEM_DEFAULT
+    };
+    cap.max(MEM_DEFAULT).max(super::SYSCALL_IO_MAX)
 }
 
 /// The two `SOL_SOCKET` options whose `ENOPROTOOPT` is the answer mainline
@@ -488,12 +507,53 @@ fn parse_scm_rights_fds(cmsg: CmsgLayout, ctrl: &[u8]) -> Result<Vec<i32>, LxErr
     Ok(fds)
 }
 
+/// The `struct ucred` of the last `SCM_CREDENTIALS` message in a `sendmsg`
+/// control buffer, if there is one. A message whose length is not exactly
+/// `CMSG_LEN(sizeof(struct ucred))` is `EINVAL` (`__scm_send`; gVisor
+/// `NoDataCredPass`). The walk is [`parse_scm_rights_fds`]'s, which has
+/// already refused a malformed buffer by the time this one matters.
+fn parse_scm_credentials(cmsg: CmsgLayout, ctrl: &[u8]) -> LxResult<Option<[u8; 12]>> {
+    let mut off = 0usize;
+    let mut found = None;
+    while off + cmsg.hdr_len <= ctrl.len() {
+        let cmsg_len = match cmsg.read_len(&ctrl[off..]) {
+            Some(len) => len,
+            None => break,
+        };
+        let ints = off + cmsg.len_width;
+        let level = i32::from_ne_bytes(ctrl[ints..ints + 4].try_into().unwrap());
+        let typ = i32::from_ne_bytes(ctrl[ints + 4..ints + 8].try_into().unwrap());
+        let end = match off.checked_add(cmsg_len) {
+            Some(end) if cmsg_len >= cmsg.hdr_len && end <= ctrl.len() => end,
+            _ => return Err(LxError::EINVAL),
+        };
+        if level == SOL_SOCKET_LEVEL && typ == SCM_CREDENTIALS {
+            if cmsg_len != cmsg.hdr_len + 12 {
+                return Err(LxError::EINVAL);
+            }
+            let mut rec = [0u8; 12];
+            rec.copy_from_slice(&ctrl[off + cmsg.hdr_len..end]);
+            found = Some(rec);
+        }
+        let step = match cmsg.align_up_checked(cmsg_len) {
+            Some(s) if s > 0 => s,
+            _ => break,
+        };
+        off = match off.checked_add(step) {
+            Some(n) => n,
+            None => break,
+        };
+    }
+    Ok(found)
+}
+
 /// Build the single `SCM_RIGHTS` control message `recvmsg` hands back for
 /// `fds`, in the layout [`parse_scm_rights_fds`] reads.
 ///
 /// The two are the same 16-byte header written twice, once in each direction,
 /// which is why the tests below round-trip them against each other rather than
 /// each against a hand-written blob.
+#[cfg(test)]
 fn build_scm_rights_cmsg(cmsg: CmsgLayout, fds: &[i32]) -> Vec<u8> {
     build_cmsg(
         cmsg,
@@ -511,12 +571,14 @@ fn build_scm_rights_cmsg(cmsg: CmsgLayout, fds: &[i32]) -> Vec<u8> {
 /// over to reach the next message. Writing the padded length into the header
 /// instead would make a lone message look longer than it is and a reader
 /// walking two of them land past the second.
+#[cfg(test)]
 fn build_cmsg(cmsg: CmsgLayout, typ: i32, payload: &[u8]) -> Vec<u8> {
     build_cmsg_at(cmsg, SOL_SOCKET_LEVEL, typ, payload)
 }
 
 /// Build one control message of `level` around `payload`, as
 /// [`build_cmsg`] builds one of the socket's own.
+#[cfg(test)]
 fn build_cmsg_at(cmsg: CmsgLayout, level: i32, typ: i32, payload: &[u8]) -> Vec<u8> {
     let cmsg_len = cmsg.hdr_len + payload.len();
     let mut buf = Vec::with_capacity(cmsg.align_up(cmsg_len));
@@ -527,46 +589,84 @@ fn build_cmsg_at(cmsg: CmsgLayout, level: i32, typ: i32, payload: &[u8]) -> Vec<
     buf
 }
 
-/// `said` after what `buf` holds of control messages, each an `int` of
-/// its level and type: as many of them as `room` bytes hold whole, in
-/// their order. `false` when one was left out.
-fn push_int_cmsgs(
+/// The control buffer `recvmsg` fills, one message after another, as
+/// Linux's `put_cmsg` and `scm_detach_fds` fill the caller's: `room` is
+/// `msg_controllen` (0 for a NULL buffer), `used` what the messages took
+/// (the `msg_controllen` the call reports) and `buf` the bytes to write
+/// from the start of the buffer.
+struct RecvControl {
     cmsg: CmsgLayout,
-    buf: &mut Vec<u8>,
-    said: &[(i32, i32, i32)],
     room: usize,
-) -> bool {
-    for &(level, typ, value) in said {
-        let at = cmsg.align_up(buf.len());
-        let one = build_cmsg_at(cmsg, level, typ, &value.to_ne_bytes());
-        if at + one.len() > room {
-            return false;
-        }
-        buf.resize(at, 0);
-        buf.extend(one);
-    }
-    true
+    used: usize,
+    buf: Vec<u8>,
+    /// Something did not fit whole: `MSG_CTRUNC`.
+    ctrunc: bool,
 }
 
-/// The control buffer `recvmsg` hands back: the descriptors the peer attached,
-/// then -- when `SO_PASSCRED` is on -- the sender's credentials.
-///
-/// The second message only exists because the first may be short: a message of
-/// 20 bytes is followed by 4 bytes of padding before the next header, and a
-/// reader that walked without it would read the credentials out of the middle
-/// of the descriptors.
-fn build_recv_cmsgs(cmsg: CmsgLayout, fds: &[i32], creds: Option<&[u8; 12]>) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if !fds.is_empty() {
-        buf.extend(build_scm_rights_cmsg(cmsg, fds));
-    }
-    if let Some(creds) = creds {
-        if !buf.is_empty() {
-            buf.resize(cmsg.align_up(buf.len()), 0);
+impl RecvControl {
+    fn new(cmsg: CmsgLayout, room: usize) -> Self {
+        RecvControl {
+            cmsg,
+            room,
+            used: 0,
+            buf: Vec::new(),
+            ctrunc: false,
         }
-        buf.extend(build_cmsg(cmsg, SCM_CREDENTIALS, creds));
     }
-    buf
+
+    /// `put_cmsg`: no room for a header is nothing written, and
+    /// `MSG_CTRUNC`; room for less than the whole message is the message
+    /// cut there, its `cmsg_len` saying how much of it there is, and
+    /// `MSG_CTRUNC`. The message takes `CMSG_SPACE` of the room, or what
+    /// is left of it. The padding before it is written as zeros.
+    fn put(&mut self, level: i32, typ: i32, payload: &[u8]) {
+        let left = self.room - self.used;
+        let full = self.cmsg.hdr_len + payload.len();
+        if left < self.cmsg.hdr_len {
+            self.ctrunc = true;
+            return;
+        }
+        let cmlen = if left < full {
+            self.ctrunc = true;
+            left
+        } else {
+            full
+        };
+        let mut one = Vec::with_capacity(cmlen);
+        self.cmsg.push_len(&mut one, cmlen);
+        one.extend_from_slice(&level.to_ne_bytes());
+        one.extend_from_slice(&typ.to_ne_bytes());
+        one.extend_from_slice(&payload[..cmlen - self.cmsg.hdr_len]);
+        self.buf.resize(self.used, 0);
+        self.buf.extend(one);
+        self.used += self.cmsg.align_up(full).min(left);
+    }
+
+    /// How many descriptors `scm_detach_fds` installs with what is left:
+    /// none unless there is room past a header.
+    fn fd_room(&self) -> usize {
+        let left = self.room - self.used;
+        if left > self.cmsg.hdr_len {
+            (left - self.cmsg.hdr_len) / 4
+        } else {
+            0
+        }
+    }
+}
+
+/// The control buffer `recvmsg` hands back with room for everything: the
+/// sender's credentials when given, then the descriptors.
+#[cfg(test)]
+fn build_recv_cmsgs(cmsg: CmsgLayout, fds: &[i32], creds: Option<&[u8; 12]>) -> Vec<u8> {
+    let mut ctl = RecvControl::new(cmsg, usize::MAX / 2);
+    if let Some(creds) = creds {
+        ctl.put(SOL_SOCKET_LEVEL, SCM_CREDENTIALS, creds);
+    }
+    if !fds.is_empty() {
+        let bytes: Vec<u8> = fds.iter().flat_map(|fd| fd.to_ne_bytes()).collect();
+        ctl.put(SOL_SOCKET_LEVEL, SCM_RIGHTS, &bytes);
+    }
+    ctl.buf
 }
 
 impl Syscall<'_> {
@@ -865,6 +965,18 @@ impl Syscall<'_> {
         // and the matching `getsockopt` below has to read back exactly what
         // this stored. See `Socket::set_passcred` for why every family takes
         // it and only AF_UNIX acts on it.
+        // `SO_SNDBUFFORCE` / `SO_RCVBUFFORCE` go past `net.core.*mem_max`,
+        // which `sockopt_capable(CAP_NET_ADMIN)` keeps to a holder of the
+        // capability in the initial user namespace: one gained by making a
+        // namespace of one's own does not count.
+        if level == SOL_SOCKET && matches!(optname, 32 | 33) {
+            let proc = self.linux_process();
+            if !(proc.capable(linux_object::process::CAP_NET_ADMIN)
+                && proc.credentials().user_ns.is_initial())
+            {
+                return Err(LxError::EPERM);
+            }
+        }
         if level == SOL_SOCKET && optname == SO_PASSCRED {
             // `sock_setsockopt` reads the value as an `int` and refuses a
             // shorter one -- unlike the IP level, which falls back to a byte.
@@ -1024,8 +1136,16 @@ impl Syscall<'_> {
                     SolOptname::DEBUG | SolOptname::DONTROUTE | SolOptname::OOBINLINE => {
                         write_sockopt_out(out, optval, optlen, &0u32.to_ne_bytes())
                     }
-                    SolOptname::RCVLOWAT | SolOptname::SNDLOWAT => {
+                    SolOptname::SNDLOWAT => {
                         write_sockopt_out(out, optval, optlen, &1u32.to_ne_bytes())
+                    }
+                    SolOptname::RCVLOWAT => {
+                        let mark = file_like.clone().as_socket()?.so_rcvlowat();
+                        write_sockopt_out(out, optval, optlen, &mark.to_ne_bytes())
+                    }
+                    SolOptname::NOCHECK => {
+                        let on = file_like.clone().as_socket()?.so_no_check();
+                        write_sockopt_out(out, optval, optlen, &u32::from(on).to_ne_bytes())
                     }
                     SolOptname::BINDTODEVICE => write_sockopt_out(out, optval, optlen, &[]),
                     SolOptname::TYPE => {
@@ -1077,11 +1197,15 @@ impl Syscall<'_> {
                         write_sockopt_out(out, optval, optlen, &(u32::from(on)).to_ne_bytes())
                     }
                     SolOptname::RCVTIMEO => {
-                        let tv = file_like.clone().as_socket()?.so_rcvtimeo();
+                        let tv = linux_object::net::sockopt_timeval_out(
+                            file_like.clone().as_socket()?.so_rcvtimeo(),
+                        );
                         write_sockopt_out(out, optval, optlen, &tv)
                     }
                     SolOptname::SNDTIMEO => {
-                        let tv = file_like.clone().as_socket()?.so_sndtimeo();
+                        let tv = linux_object::net::sockopt_timeval_out(
+                            file_like.clone().as_socket()?.so_sndtimeo(),
+                        );
                         write_sockopt_out(out, optval, optlen, &tv)
                     }
                     SolOptname::ACCEPTCONN => {
@@ -1223,12 +1347,13 @@ impl Syscall<'_> {
         endpoint: Option<Endpoint>,
         mode: SendMode,
         fds: &mut Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
     ) -> SysResult {
         use crate::file::{after_write_error, sigpipe_due, AfterWriteError};
         let socket = file_like.as_socket()?;
         let mut sent = 0usize;
         loop {
-            match socket.send_msg(&data[sent..], endpoint.clone(), fds) {
+            match socket.send_msg_as(&data[sent..], endpoint.clone(), fds, creds) {
                 Ok(n) => {
                     sent += n;
                     if !mode.wait || n == 0 || sent >= data.len() {
@@ -1346,7 +1471,7 @@ impl Syscall<'_> {
         // it). Fallible: `len` is the caller's.
         let data = buf.read_array(len)?;
         let written = self
-            .send_all(&file_like, &data, endpoint, mode, &mut Vec::new())
+            .send_all(&file_like, &data, endpoint, mode, &mut Vec::new(), None)
             .await?;
         Ok(written)
     }
@@ -1371,7 +1496,7 @@ impl Syscall<'_> {
         // The same cap as `recvmsg`: a datagram or seqpacket message up to
         // `SO_SNDBUF` comes out whole. At 64 KiB a `recv` of a bigger one
         // got its first 64 KiB and the rest came out as a second message.
-        let cap_len = len.min(message_io_cap(&file_like));
+        let cap_len = len.min(message_io_cap_for(&file_like, false));
         // Fallible: same ceiling as `sys_read`. `vec![0; n]` here took the
         // machine down under heap pressure from a multi-GB download.
         let mut data = crate::RecvBuf::new(cap_len)?;
@@ -1391,8 +1516,7 @@ impl Syscall<'_> {
         let (result, endpoint, _fds) = socket.recv_msg(data.buf(), want).await;
         if let Ok(received) = result {
             if !src_addr.is_null() {
-                let sockaddr_in = SockAddr::from(endpoint);
-                sockaddr_in.write_to(src_addr, addrlen)?;
+                SockName::of_sender(endpoint)?.write_to(src_addr, addrlen)?;
             }
             // `received` can be the size of a datagram that did not fit
             // (`MSG_TRUNC`): what was written is at most the buffer.
@@ -1413,6 +1537,33 @@ impl Syscall<'_> {
     /// fd array with no indication, so a protocol that pairs the Nth fd with
     /// the Nth request — every one of them: DRI3, `wl_shm`, `wl_buffer` —
     /// silently pairs each fd with somebody else's request from there on.
+    /// `scm_check_creds`, then the pid lookup of `__scm_send`: a process
+    /// may say it is itself, and one with `CAP_SYS_ADMIN` any process there
+    /// is (`ESRCH` for one there is not); the uid must be one of its real,
+    /// effective and saved ones unless it has `CAP_SETUID`, and the gid
+    /// likewise with `CAP_SETGID`. Anything else is `EPERM` (gVisor
+    /// `CredPassDifferentPIDUnprivileged`, `CredPassNonexistentPID`).
+    fn check_scm_credentials(&self, creds: &[u8; 12]) -> LxResult<()> {
+        use linux_object::process::{CAP_SETGID, CAP_SETUID, CAP_SYS_ADMIN};
+        let word = |at: usize| {
+            u32::from_ne_bytes([creds[at], creds[at + 1], creds[at + 2], creds[at + 3]])
+        };
+        let (pid, uid, gid) = (word(0) as i32, word(4), word(8));
+        let proc = self.linux_process();
+        let c = proc.credentials();
+        let own = pid as i64 == self.zircon_process().id() as i64;
+        let pid_ok = own || proc.capable(CAP_SYS_ADMIN);
+        let uid_ok = [c.ruid, c.euid, c.suid].contains(&uid) || proc.capable(CAP_SETUID);
+        let gid_ok = [c.rgid, c.egid, c.sgid].contains(&gid) || proc.capable(CAP_SETGID);
+        if !(pid_ok && uid_ok && gid_ok) {
+            return Err(LxError::EPERM);
+        }
+        if !own && (pid <= 0 || linux_object::process::find_process(pid as u64).is_none()) {
+            return Err(LxError::ESRCH);
+        }
+        Ok(())
+    }
+
     fn collect_scm_rights_fds(&self, ctrl: &[u8]) -> Result<Vec<Arc<dyn FileLike>>, LxError> {
         let raw_fds = parse_scm_rights_fds(self.cmsg_layout(), ctrl)?;
         let proc = self.linux_process();
@@ -1505,15 +1656,23 @@ impl Syscall<'_> {
         };
 
         // SCM_RIGHTS: resolve any attached fds before queueing the bytes.
-        let mut passed_fds = if scm_control_action(
+        let (mut passed_fds, creds) = if scm_control_action(
             self.cmsg_layout(),
             hdr.msg_control.is_null(),
             hdr.msg_controllen,
         )? {
             let ctrl = hdr.msg_control.read_array(hdr.msg_controllen)?;
-            self.collect_scm_rights_fds(&ctrl)?
+            // `__scm_send` walks the messages in order and gives up on the
+            // first bad one: the credentials are checked before any
+            // descriptor is looked at only when they come first, which is
+            // the order callers write them in.
+            let creds = parse_scm_credentials(self.cmsg_layout(), &ctrl)?;
+            if let Some(creds) = creds.as_ref() {
+                self.check_scm_credentials(creds)?;
+            }
+            (self.collect_scm_rights_fds(&ctrl)?, creds)
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
 
         let endpoint = if !hdr.msg_name.is_null() {
@@ -1548,8 +1707,59 @@ impl Syscall<'_> {
         // to EAGAIN) delivers them once. On a socket that is not unix,
         // SCM_RIGHTS fails the whole `sendmsg` with `EINVAL`.
         let mode = self.send_mode_for(&file_like, flags);
-        self.send_all(&file_like, &data, endpoint, mode, &mut passed_fds)
-            .await
+        let mut sent = self
+            .send_all(
+                &file_like,
+                &data,
+                endpoint.clone(),
+                mode,
+                &mut passed_fds,
+                creds,
+            )
+            .await?;
+        // A stream message past one kernel copy goes on in further copies of
+        // at most `io_cap`, as `unix_stream_sendmsg` and `tcp_sendmsg` loop
+        // until the whole message is in (waiting for room on a blocking
+        // socket) or the socket takes no more. It used to stop at the first
+        // 64 KiB: a blocking `sendmsg` of 1 MiB returned 65536, which is no
+        // error but is not what a blocking stream send promises (gVisor
+        // `SocketTest.UnixSCMRightsOnlyPassedOnce`). The descriptors went
+        // with the first byte; what comes later carries none. A later copy
+        // that fails, or is cut short by a signal or a timeout, ends the call
+        // with what went in before it, and without `SIGPIPE`, which Linux
+        // sends only when nothing was sent.
+        let mut taken = data.len();
+        let mut chunk = data;
+        while sent == taken && sent < total {
+            let want = (total - sent).min(io_cap);
+            chunk.resize(want, 0);
+            match iovs.read_bytes_at(sent, &mut chunk) {
+                Ok(n) if n > 0 => chunk.truncate(n),
+                _ => break,
+            }
+            let later = SendMode {
+                sigpipe: false,
+                ..mode
+            };
+            match self
+                .send_all(
+                    &file_like,
+                    &chunk,
+                    endpoint.clone(),
+                    later,
+                    &mut Vec::new(),
+                    creds,
+                )
+                .await
+            {
+                Ok(n) => {
+                    sent += n;
+                    taken += chunk.len();
+                }
+                Err(_) => break,
+            }
+        }
+        Ok(sent)
     }
 
     /// receive messages from a socket
@@ -1577,7 +1787,7 @@ impl Syscall<'_> {
         let mut iovs = self.read_iovecs(iov_ptr, iovlen)?;
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         Self::refuse_unix_oob(&file_like, flags)?;
-        let total_len = iovs.total_len().min(message_io_cap(&file_like));
+        let total_len = iovs.total_len().min(message_io_cap_for(&file_like, false));
         let mut data = crate::RecvBuf::new(total_len)?;
 
         let socket = file_like.as_socket()?;
@@ -1595,7 +1805,7 @@ impl Syscall<'_> {
         if let Ok(len) = result {
             iovs.write_from_buf(data.wrote(len))?;
             if !addr.is_null() {
-                let sockaddr_in = SockAddr::from(endpoint);
+                let sockaddr_in = SockName::of_sender(endpoint)?;
                 // The address bytes, and then the length at the offset the
                 // CALLER's ABI puts `msg_namelen` at --- which for a 32-bit
                 // caller is 4 and not 8, and which the old whole-structure
@@ -1605,7 +1815,6 @@ impl Syscall<'_> {
             }
             // SCM_RIGHTS: install any fds the peer attached, and SCM_CREDENTIALS
             // when this end asked for credentials, and emit the cmsgs.
-            let mut ctrl_written = 0usize;
             let mut ctrunc = false;
             // The descriptors that came with what was just read are taken
             // whether or not this call has room for them, as Linux detaches
@@ -1615,12 +1824,17 @@ impl Syscall<'_> {
             // small a one). Left on the socket they came out with the next
             // read's, beside the wrong message, and stayed open meanwhile.
             let mut fds = fds.into_iter();
-            if !hdr.msg_control.is_null() && hdr.msg_controllen >= cmsg.hdr_len {
-                // Credentials, when wanted, are reserved out of the control
-                // buffer BEFORE the descriptors are counted: they are the
-                // kernel's own word about who sent this, so dropping them to
-                // fit one more fd would quietly answer the receiver's question
-                // wrong.
+            // `scm_recv`'s order: the credentials first (`put_cmsg`), then
+            // the descriptors in the room that is left (`scm_detach_fds`),
+            // then what the socket itself says of what was read. No control
+            // buffer is no room at all.
+            let room = if hdr.msg_control.is_null() {
+                0
+            } else {
+                hdr.msg_controllen
+            };
+            let mut ctl = RecvControl::new(cmsg, room);
+            {
                 let creds = if socket.passcred() {
                     // The record stamped when the message was WRITTEN, which
                     // is the only one that answers "who sent this": the writer
@@ -1635,9 +1849,10 @@ impl Syscall<'_> {
                 } else {
                     None
                 };
-                let creds_room = creds.map_or(0, |_| cmsg.align_up(cmsg.hdr_len + 12));
-                let fd_room = hdr.msg_controllen.saturating_sub(creds_room);
-                let max_fds = fd_room.saturating_sub(cmsg.hdr_len) / 4;
+                if let Some(creds) = creds.as_ref() {
+                    ctl.put(SOL_SOCKET_LEVEL, SCM_CREDENTIALS, creds);
+                }
+                let max_fds = ctl.fd_room();
                 let mut installed: Vec<i32> = Vec::with_capacity(fds.len().min(max_fds));
                 if fds.len() > 0 {
                     let proc = self.linux_process();
@@ -1663,53 +1878,35 @@ impl Syscall<'_> {
                         }
                     }
                 }
-                let mut cbuf = build_recv_cmsgs(cmsg, &installed, creds.as_ref());
-                if cbuf.len() <= hdr.msg_controllen {
-                    // What the socket itself says of what was read (how
-                    // many hops an ICMPv6 message had left), after those:
-                    // what does not fit whole is left out and said so.
-                    let said = socket.recv_cmsgs();
-                    if !push_int_cmsgs(cmsg, &mut cbuf, &said, hdr.msg_controllen) {
-                        ctrunc = true;
-                    }
-                    ctrl_written = cbuf.len();
-                    if ctrl_written > 0 {
-                        hdr.msg_control.write_array(&cbuf[..ctrl_written])?;
-                    }
-                } else {
-                    // The credentials are what did not fit -- the descriptors
-                    // were counted against the room left over for them, and
-                    // `recv_fds` honoured that budget. Writing the cmsg
-                    // half-way would hand the reader a header whose
-                    // `cmsg_len` runs off the end of its own buffer, which is
-                    // how a strict parser walks into garbage. So drop the
-                    // credentials whole and say so with `MSG_CTRUNC`, as
-                    // Linux does.
-                    ctrunc = true;
-                    let fitting = build_recv_cmsgs(cmsg, &installed, None);
-                    ctrl_written = fitting.len();
-                    if ctrl_written > 0 {
-                        hdr.msg_control.write_array(&fitting[..ctrl_written])?;
-                    }
+                if !installed.is_empty() {
+                    let bytes: Vec<u8> = installed.iter().flat_map(|fd| fd.to_ne_bytes()).collect();
+                    ctl.put(SOL_SOCKET_LEVEL, SCM_RIGHTS, &bytes);
+                }
+                // What the socket itself says of what was read (how many
+                // hops an ICMPv6 message had left), after those.
+                for (level, typ, value) in socket.recv_cmsgs() {
+                    ctl.put(level, typ, &value.to_ne_bytes());
+                }
+                ctrunc |= ctl.ctrunc;
+                if !ctl.buf.is_empty() {
+                    hdr.msg_control.write_array(&ctl.buf)?;
                 }
             }
             // Linux ALWAYS reports how much ancillary data it wrote through
-            // msg_controllen — 0 when there is none. Leaving the caller's IN
-            // value (the buffer CAPACITY) there handed strict cmsg parsers a
-            // buffer's worth of stale user memory to walk as if it were
-            // kernel-written control headers: rustix (wayland-rs / lunarbg)
-            // read a garbage cmsg_len there and panicked with
-            // "range start index 18446744069414584321 out of range for slice
-            // of length 136" — 136 being exactly the untouched capacity.
-            // libwayland's C macros merely skidded over the same garbage.
+            // msg_controllen -- 0 when there is none, a NULL buffer included
+            // (`____sys_recvmsg` writes back how far the control pointer
+            // moved). Leaving the caller's IN value (the buffer CAPACITY)
+            // there handed strict cmsg parsers a buffer's worth of stale user
+            // memory to walk as if it were kernel-written control headers:
+            // rustix (wayland-rs / lunarbg) read a garbage cmsg_len there and
+            // panicked.
             //
             // At the caller's offset AND width: `msg_controllen` is a
             // `size_t`, so for a 32-bit caller it is four bytes at offset 20,
             // and writing eight there carried half the answer into
-            // `msg_flags`.
-            if !hdr.msg_control.is_null() {
-                self.write_msg_controllen(msg_addr, ctrl_written)?;
-            }
+            // `msg_flags`. What it reports is the room each message took
+            // ([`RecvControl::put`]).
+            self.write_msg_controllen(msg_addr, ctl.used)?;
             if fds.len() > 0 {
                 ctrunc = true;
                 drop(fds);
@@ -1755,6 +1952,22 @@ impl Syscall<'_> {
 
         let proc = self.linux_process();
         if let Endpoint::Unix(path) = &endpoint {
+            // An address of the family alone is `unix_autobind`: an abstract
+            // name of five hex digits nobody holds (gVisor `AutoBindSuccess`,
+            // `AutoBindAddrInUse`). Already bound is `EINVAL`, as for any bind.
+            if path.is_empty() {
+                let file_like = proc.get_file_like(sockfd.into())?;
+                if let Ok(unix) = file_like.clone().downcast_arc::<UnixSocketState>() {
+                    if !unix.bound_path().is_empty() {
+                        return Err(LxError::EINVAL);
+                    }
+                    let owner = BindOwner {
+                        uid: proc.euid(),
+                        privileged: proc.capable(linux_object::process::CAP_SYS_ADMIN),
+                    };
+                    return unix.autobind(owner).map(|_| 0);
+                }
+            }
             if !path.is_empty() {
                 // A pathname is keyed from the root, whatever the working
                 // directory, and gets its node in the filesystem; an
@@ -1763,16 +1976,25 @@ impl Syscall<'_> {
                 let key = self.unix_key(path);
                 let file_like = proc.get_file_like(sockfd.into())?;
                 if let Ok(unix) = file_like.clone().downcast_arc::<UnixSocketState>() {
-                    // `unix_bind`: already bound is `EINVAL`, before a node
-                    // is made for a name it will not get.
-                    if !unix.bound_path().is_empty() {
+                    // Already bound is `EINVAL`. `unix_bind_abstract` asks
+                    // first; `unix_bind_bsd` makes the node first, so a
+                    // taken path is `EADDRINUSE` even for a bound socket,
+                    // and a node made for a name it will not get goes again.
+                    let abstract_name = path.starts_with('\0');
+                    if abstract_name && !unix.bound_path().is_empty() {
                         return Err(LxError::EINVAL);
                     }
-                    let (node, made) = if path.starts_with('\0') {
+                    let (node, made) = if abstract_name {
                         (None, false)
                     } else {
-                        self.unix_bind_node(&key)?
+                        self.unix_bind_node(&key, unix.perm())?
                     };
+                    if !unix.bound_path().is_empty() {
+                        if made {
+                            self.unix_unbind_node(&key);
+                        }
+                        return Err(LxError::EINVAL);
+                    }
                     // Checked, registered and recorded as one step, so two
                     // concurrent binds of one socket cannot both take a
                     // name; counted to the binder's user (`BindOwner`).
@@ -1881,8 +2103,7 @@ impl Syscall<'_> {
         // accepted fd into the process table (Linux copies the address out
         // before fd_install).
         if !addr.is_null() {
-            let sockaddr_in = SockAddr::from(remote_endpoint);
-            sockaddr_in.write_to(addr, addrlen)?;
+            SockName::of(remote_endpoint)?.write_to(addr, addrlen)?;
         }
         let new_fd = self.linux_process().add_socket(new_socket)?;
         Ok(new_fd.into())
@@ -1909,7 +2130,7 @@ impl Syscall<'_> {
             .as_socket()?
             .endpoint()
             .ok_or(LxError::EINVAL)?;
-        SockAddr::from(endpoint).write_to(addr, addrlen)?;
+        SockName::of(endpoint)?.write_to(addr, addrlen)?;
         Ok(0)
     }
 
@@ -1932,7 +2153,7 @@ impl Syscall<'_> {
         }
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         let remote_endpoint = peer_endpoint(file_like.clone().as_socket()?.remote_endpoint())?;
-        SockAddr::from(remote_endpoint).write_to(addr, addrlen)?;
+        SockName::of(remote_endpoint)?.write_to(addr, addrlen)?;
         Ok(0)
     }
 
@@ -2348,65 +2569,75 @@ mod scm_rights_tests {
         assert!(build_recv_cmsgs(NATIVE, &[], None).is_empty());
     }
 
-    /// Both messages in one buffer. The descriptor message is 20 bytes for one
-    /// fd, so the credentials start at 24, not 20: a reader stepping by
-    /// `CMSG_ALIGN(cmsg_len)` lands on the header, and one stepping by
-    /// `cmsg_len` lands in the middle of it.
+    /// Both messages in one buffer, in `scm_recv`'s order: the credentials
+    /// (28 bytes, so 32 with their padding), then the descriptors at 32. A
+    /// reader stepping by `CMSG_ALIGN(cmsg_len)` lands on the second
+    /// header, and gVisor's `CredAndFDPass` reads the credentials first.
     #[test]
-    fn descriptors_and_credentials_sit_on_the_alignment_a_reader_steps_by() {
+    fn credentials_come_first_and_descriptors_sit_on_the_alignment() {
         let creds = ucred_of(7);
         let buf = build_recv_cmsgs(NATIVE, &[9], Some(&creds));
-        assert_eq!(buf.len(), 24 + CMSG_HDR_LEN + 12);
-        // The fd walk finds the descriptor and stops there.
-        assert_eq!(parse_scm_rights_fds(NATIVE, &buf), Ok(vec![9]));
-        // The second header begins at the aligned offset.
+        assert_eq!(buf.len(), 32 + CMSG_HDR_LEN + 4);
         assert_eq!(
-            i32::from_ne_bytes(buf[24 + 12..24 + 16].try_into().unwrap()),
+            i32::from_ne_bytes(buf[12..16].try_into().unwrap()),
             SCM_CREDENTIALS
         );
-        assert_eq!(buf[24 + 16..], creds[..]);
+        assert_eq!(buf[16..28], creds[..]);
         // The padding the alignment introduced is zero, not whatever the
         // kernel stack held.
-        assert_eq!(&buf[20..24], &[0, 0, 0, 0]);
+        assert_eq!(&buf[28..32], &[0, 0, 0, 0]);
+        // The fd walk skips the credentials and finds the descriptor.
+        assert_eq!(parse_scm_rights_fds(NATIVE, &buf), Ok(vec![9]));
+    }
+
+    /// `put_cmsg` with less room than a message: what fits of it, its
+    /// `cmsg_len` the length written, `MSG_CTRUNC`, and the room used up;
+    /// with less than a header, nothing and `MSG_CTRUNC` (gVisor
+    /// `CredPassTruncated`, `CredPassNoSpaceMsgCtrunc`). With room, the
+    /// message takes its `CMSG_SPACE` (`CredPassNoMsgCtrunc`: 32, not 28).
+    #[test]
+    fn a_message_without_room_is_cut_where_the_room_ends() {
+        let creds = ucred_of(7);
+        let put = |room: usize| {
+            let mut ctl = RecvControl::new(NATIVE, room);
+            ctl.put(SOL_SOCKET_LEVEL, SCM_CREDENTIALS, &creds);
+            ctl
+        };
+        let whole = put(32);
+        assert_eq!((whole.used, whole.ctrunc, whole.buf.len()), (32, false, 28));
+        let cut = put(20);
+        assert_eq!((cut.used, cut.ctrunc, cut.buf.len()), (20, true, 20));
+        assert_eq!(u64::from_ne_bytes(cut.buf[0..8].try_into().unwrap()), 20);
+        assert_eq!(cut.buf[16..20], creds[..4]);
+        let header = put(16);
+        assert_eq!(
+            (header.used, header.ctrunc, header.buf.len()),
+            (16, true, 16)
+        );
+        let none = put(15);
+        assert_eq!((none.used, none.ctrunc, none.buf.len()), (0, true, 0));
+        // Descriptors go in the room past a header that is left.
+        let mut ctl = RecvControl::new(NATIVE, 32 + 16 + 8);
+        ctl.put(SOL_SOCKET_LEVEL, SCM_CREDENTIALS, &creds);
+        assert_eq!(ctl.fd_room(), 2);
+        assert_eq!(RecvControl::new(NATIVE, 16).fd_room(), 0);
+        // And a NULL buffer is no room at all.
+        assert_eq!(RecvControl::new(NATIVE, 0).fd_room(), 0);
     }
 
     /// What a socket says of what was read (the hops an ICMPv6 message had
-    /// left) goes after the socket level's messages, each on the alignment
-    /// a reader steps by, and one that does not fit whole is left out.
+    /// left) goes after the socket level's messages, each on the alignment a
+    /// reader steps by.
     #[test]
-    fn what_the_socket_says_follows_on_the_alignment_or_is_left_out() {
-        const HOPS: [(i32, i32, i32); 2] = [(41, 52, 57), (41, 8, 57)];
+    fn what_the_socket_says_follows_on_the_alignment() {
         let one = CMSG_HDR_LEN + 4;
-        // Alone: two messages of 20 bytes, the second at 24.
-        let mut buf = Vec::new();
-        assert!(push_int_cmsgs(NATIVE, &mut buf, &HOPS, 256));
+        let mut ctl = RecvControl::new(NATIVE, 256);
+        ctl.put(41, 52, &57i32.to_ne_bytes());
+        ctl.put(41, 8, &57i32.to_ne_bytes());
         let mut said = cmsg(41, 52, &57i32.to_ne_bytes());
         said.extend_from_slice(&cmsg(41, 8, &57i32.to_ne_bytes())[..one]);
-        assert_eq!(buf, said);
-        assert_eq!(
-            u64::from_ne_bytes(buf[0..8].try_into().unwrap()) as usize,
-            one
-        );
-        // Room for one and not quite two: the first whole, and no more.
-        let mut buf = Vec::new();
-        assert!(!push_int_cmsgs(NATIVE, &mut buf, &HOPS, 24 + one - 1));
-        assert_eq!(buf, said[..one]);
-        let mut buf = Vec::new();
-        assert!(push_int_cmsgs(NATIVE, &mut buf, &HOPS, 24 + one));
-        assert_eq!(buf, said);
-        // After the credentials, past their padding.
-        let creds = ucred_of(7);
-        let mut buf = build_recv_cmsgs(NATIVE, &[], Some(&creds));
-        let before = buf.clone();
-        assert_eq!(before.len(), CMSG_HDR_LEN + 12);
-        assert!(push_int_cmsgs(NATIVE, &mut buf, &HOPS[..1], 256));
-        assert_eq!(buf[..before.len()], before[..]);
-        assert_eq!(buf[before.len()..32], [0, 0, 0, 0]);
-        assert_eq!(buf[32..], said[..one]);
-        // Nothing to say changes nothing.
-        let mut buf = before.clone();
-        assert!(push_int_cmsgs(NATIVE, &mut buf, &[], 0));
-        assert_eq!(buf, before);
+        assert_eq!(ctl.buf, said);
+        assert_eq!(ctl.used, 48);
     }
 
     #[test]
@@ -2854,6 +3085,12 @@ mod scm_rights_emfile_tests {
         let cmsg_len = u64::from_ne_bytes(ctrl[..8].try_into().unwrap()) as usize;
         assert_eq!(cmsg_len, CMSG_HDR_LEN + 4, "one descriptor went in");
         assert!(controllen >= cmsg_len);
+        // `CMSG_SPACE(sizeof(int))`, the padding of the last message
+        // included, as `scm_detach_fds` reports it.
+        assert_eq!(
+            controllen as usize, 24,
+            "msg_controllen is CMSG_SPACE, not CMSG_LEN"
+        );
         let fd = i32::from_ne_bytes(ctrl[16..20].try_into().unwrap());
         assert!(fd >= 0 && !sv.contains(&fd), "a new descriptor: {}", fd);
     }

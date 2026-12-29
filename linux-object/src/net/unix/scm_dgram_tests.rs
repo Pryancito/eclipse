@@ -106,6 +106,8 @@ async fn connected_dgram_sendto_other_address_sends_fds_there() {
 async fn full_target_keeps_fds_for_retry() {
     let rx = bound("/run/scm-dgram-d");
     let tx = dgram();
+    rx.make_roomy();
+    tx.make_roomy();
     let big = vec![0u8; UNIX_STREAM_BUF_MAX - 4];
     assert_eq!(
         Socket::write(&*tx, &big, to("/run/scm-dgram-d")),
@@ -274,7 +276,7 @@ async fn a_stream_hands_its_fds_to_the_first_part_only() {
     let a = UnixSocketState::new();
     let b = UnixSocketState::new();
     UnixSocketState::connect_pair(&a, &b);
-    let filler = vec![0u8; UNIX_STREAM_BUF_MAX - 2];
+    let filler = vec![0u8; crate::net::MEM_DEFAULT - 2];
     assert_eq!(Socket::write(&*a, &filler, None), Ok(filler.len()));
     let mut fds = vec![tagged(5)];
     assert_eq!(Socket::send_msg(&*a, b"wxyz", None, &mut fds), Ok(2));

@@ -862,6 +862,13 @@ impl Syscall<'_> {
             clockid, flags, req, rem, abi32
         );
         use kernel_hal::timer;
+        // The clock before the request, as `SYSCALL_DEFINE4(clock_nanosleep)`
+        // orders it: `clockid_to_kclock` (`EINVAL`) and `kc->nsleep`
+        // (`EOPNOTSUPP`) before `get_timespec64` (`EFAULT`) and
+        // `timespec64_valid` (`EINVAL`). Reading the request first answered
+        // `EFAULT` or `EINVAL` for a clock that cannot sleep at all (gVisor
+        // `ClockNanosleepTest.UnsupportedClock`, `InvalidClock`).
+        linux_object::time::clock_nanosleep_can_sleep(clockid)?;
         // Same rule as `nanosleep`: reject an out-of-range `timespec`
         // instead of sleeping for whatever it happens to convert to.
         let request: Duration = crate::narrow::narrow_get(abi32, &req)?.try_into_duration()?;
@@ -886,8 +893,38 @@ impl Syscall<'_> {
         } else {
             rem
         };
+        // A relative sleep on the caller's own process CPU clock runs on
+        // elapsed time (see `clock_nanosleep_base`), and the CPU time the
+        // process is charged lags behind it by up to a tick: the sleep ended
+        // a few milliseconds short of the CPU time asked for (gVisor
+        // `ClockNanosleepProcessTest.SleepFiveSeconds`). So it sleeps again
+        // for what is left, as long as the process's CPU time still moves.
+        let on_own_cpu = flags & TIMER_ABSTIME == 0 && sleeps_on_own_process_cpu(clockid);
+        let cpu_now = || {
+            let (user, sys) = self.zircon_process().cpu_time_ns();
+            Duration::from_nanos(user.saturating_add(sys))
+        };
+        let cpu_start = if on_own_cpu {
+            cpu_now()
+        } else {
+            Duration::ZERO
+        };
         if let SleepPlan::Until(deadline) = plan {
+            let rem_at = rem.as_addr();
             crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32).await?;
+            let mut cpu_before = cpu_start;
+            while on_own_cpu {
+                let cpu = cpu_now();
+                match cpu_sleep_left(cpu_start, cpu_before, cpu, request) {
+                    Some(left) => {
+                        cpu_before = cpu;
+                        let deadline = timer::timer_now().saturating_add(left);
+                        let rem = UserOutPtr::from(rem_at);
+                        crate::task::sleep_or_eintr(self.thread, deadline, rem, abi32).await?;
+                    }
+                    None => break,
+                }
+            }
         }
         Ok(0)
     }
@@ -3842,5 +3879,80 @@ mod benches {
     #[bench]
     fn getrusage_arg_check(b: &mut Bencher) {
         b.iter(|| black_box(getrusage_args(black_box(0), black_box(false))));
+    }
+}
+
+/// Whether `clockid` is the caller's own process CPU clock:
+/// `CLOCK_PROCESS_CPUTIME_ID`, or `MAKE_PROCESS_CPUCLOCK(0, kind)`.
+fn sleeps_on_own_process_cpu(clockid: usize) -> bool {
+    use linux_object::time::{CpuClock, CpuClockOwner};
+    const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+    clockid as u32 as i32 == CLOCK_PROCESS_CPUTIME_ID
+        || matches!(
+            CpuClock::from_raw(clockid),
+            Ok(Some(CpuClock {
+                owner: CpuClockOwner::Process(0),
+                ..
+            }))
+        )
+}
+
+/// What is left of a sleep of `request` CPU time that began when the process
+/// had used `start`, now that it has used `now` and had used `before` when
+/// the last leg of the sleep began. `None` once the request is used up, and
+/// also when the last leg used no CPU at all: nothing else in the process
+/// runs, so its CPU time would never reach the end (Linux sleeps for ever
+/// there; this ends the sleep instead).
+fn cpu_sleep_left(
+    start: Duration,
+    before: Duration,
+    now: Duration,
+    request: Duration,
+) -> Option<Duration> {
+    let used = now.saturating_sub(start);
+    if used >= request || now <= before {
+        return None;
+    }
+    Some(request - used)
+}
+
+#[cfg(test)]
+mod cpu_sleep_left_tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A sleep whose elapsed time ran out a little before the CPU time did
+    /// goes on for the difference.
+    #[test]
+    fn a_sleep_short_of_its_cpu_time_goes_on_for_the_rest() {
+        assert_eq!(
+            cpu_sleep_left(100 * MS, 100 * MS, 5096 * MS, 5000 * MS),
+            Some(4 * MS)
+        );
+    }
+
+    #[test]
+    fn a_sleep_that_has_had_its_cpu_time_ends() {
+        assert_eq!(cpu_sleep_left(0 * MS, 0 * MS, 5000 * MS, 5000 * MS), None);
+        assert_eq!(cpu_sleep_left(0 * MS, 0 * MS, 6000 * MS, 5000 * MS), None);
+    }
+
+    /// No CPU used during the last leg: the clock is not moving and the
+    /// sleep would never end.
+    #[test]
+    fn a_process_whose_cpu_time_stands_still_is_not_slept_for_ever() {
+        assert_eq!(cpu_sleep_left(0 * MS, 10 * MS, 10 * MS, 5000 * MS), None);
+    }
+
+    #[test]
+    fn only_the_callers_own_process_clock_sleeps_on_cpu_time() {
+        assert!(sleeps_on_own_process_cpu(2));
+        // MAKE_PROCESS_CPUCLOCK(0, CPUCLOCK_SCHED) = -6.
+        assert!(sleeps_on_own_process_cpu((-6i32) as u32 as usize));
+        assert!(!sleeps_on_own_process_cpu(1));
+        assert!(!sleeps_on_own_process_cpu(0));
+        // Another process's clock (pid 7, SCHED).
+        assert!(!sleeps_on_own_process_cpu((!7i32 << 3 | 2) as u32 as usize));
     }
 }
