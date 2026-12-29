@@ -897,14 +897,15 @@ fn volcar(
     est.lee_los_archivos();
     // Usar la ventana antes de mirarla: es como se ve un control pulsado, o una
     // lista con cosas, en una maquina sin escritorio.
+    #[cfg(feature = "lunui")]
+    let mandos = ventana_mandos::capa_de_un_volcado(es, &mut est, &m, gestos);
+    let gestos = if est.son_de_lunui() { &[] } else { gestos };
     for (que, valor) in gestos {
         if que == "--teclea" {
             est.teclea(es, helios::estado::Tecleo::Letras(valor));
             continue;
         }
-        let punto = valor
-            .split_once(',')
-            .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
+        let punto = ventana_mandos::punto_de(valor);
         est.apunta(es, punto);
         let (Some((x, y)), "--clic") = (punto, que.as_str()) else {
             continue;
@@ -926,6 +927,10 @@ fn volcar(
     if !cv.blit_argb(&mut buf) {
         eprintln!("helios: the frame did not fit its buffer");
         std::process::exit(1);
+    }
+    #[cfg(feature = "lunui")]
+    if let Some(c) = &mandos {
+        c.pega(&mut buf, w);
     }
     match std::fs::File::create(&ruta).and_then(|mut f| f.write_all(&buf)) {
         Ok(()) => eprintln!("helios: {w}x{h} ARGB8888 written to {ruta}"),
@@ -1956,6 +1961,9 @@ wayland_client::delegate_noop!(Caja: ignore ZwlrLayerShellV1);
 
 // ── the scene's window ───────────────────────────────────────────────────────
 
+#[path = "../ventana_mandos.rs"]
+mod ventana_mandos;
+
 struct Ventana {
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -2053,6 +2061,14 @@ struct Ventana {
     /// La capa del escritorio y su superficie, cuando es un widget.
     capa: Option<ZwlrLayerShellV1>,
     capa_sup: Option<ZwlrLayerSurfaceV1>,
+    /// Los controles, hechos con LunUI: ver [`helios::mandos`].
+    #[cfg(feature = "lunui")]
+    mandos: Option<helios::mandos::Mandos>,
+    /// Cuando se miraron por ultima vez sus rotulos.
+    #[cfg(feature = "lunui")]
+    rotulos: Instant,
+    /// Si las mayusculas estan pulsadas.
+    mayus: bool,
     /// Si el Control esta pulsado: **con el, un clic SEÑALA en vez de pulsar**.
     ctrl: bool,
     /// **El elemento señalado**, por su sitio en la lista, cuando hay uno.
@@ -2110,6 +2126,11 @@ impl Ventana {
             capa_sup: None,
             logo: false,
             ctrl: false,
+            mayus: false,
+            #[cfg(feature = "lunui")]
+            mandos: None,
+            #[cfg(feature = "lunui")]
+            rotulos: Instant::now(),
             senalado: None,
             permiso: None,
             creciendo: creciendo.map(|f| {
@@ -2203,7 +2224,8 @@ impl Ventana {
         if pinta {
             self.animada = self.es.animada_con(&self.estado);
         }
-        pinta || self.animada
+        let capa = self.vuelta_de_los_mandos(pinta);
+        pinta || capa || self.animada
     }
 
     /// Llevar los relojes de la escena hasta la hora `t`.
@@ -2262,6 +2284,7 @@ impl Ventana {
         // SAFETY: `map` is the `len` bytes mapped for this surface's buffer.
         let datos = unsafe { std::slice::from_raw_parts_mut(self.map, self.len) };
         if cv.blit_argb(datos) {
+            self.pega_los_mandos(datos);
             sup.attach(Some(&buf), 0, 0);
             sup.damage_buffer(0, 0, self.w as i32, self.h as i32);
             sup.commit();
@@ -2373,8 +2396,9 @@ impl Ventana {
 
     /// El raton se ha movido, o se ha ido de la ventana.
     fn mueve_el_raton(&mut self, donde: Option<(f32, f32)>) {
+        self.donde = donde.unwrap_or(self.donde);
+        self.raton_a_los_mandos(donde);
         if let Some((x, y)) = donde {
-            self.donde = (x, y);
             // La bola de un deslizador sigue al raton aunque se salga del rail.
             let arrastrado = self.estado.arrastrado();
             if let Some(el) = arrastrado.and_then(|n| self.puesta.elementos.get(n)) {
@@ -2390,6 +2414,7 @@ impl Ventana {
 
     /// Se solto el boton del raton.
     fn suelta(&mut self) {
+        self.boton_a_los_mandos(false);
         if self.estado.arrastrado().is_some() {
             self.estado.aprieta(false);
             self.repinta = true;
@@ -2662,6 +2687,7 @@ impl Ventana {
         if hoja.is_some() {
             self.senalado = sitio_de_la_hoja(&self.puesta, hoja);
         }
+        self.pon_los_mandos();
     }
 
     /// El señalado, contado en la escena tal como la ve el servidor, que la
@@ -2675,6 +2701,9 @@ impl Ventana {
     }
 
     fn pulsa_tecla(&mut self, code: u32) {
+        if self.tecla_a_los_mandos(code) {
+            return;
+        }
         if self.estado.escribiendo() {
             self.escribe(code);
             return;
@@ -2947,6 +2976,7 @@ impl Ventana {
         // se calculaba con el de antes, que la primera vez es cero, y ningun
         // boton de un widget se podia pulsar.
         self.region_de_clics(qh);
+        self.vuelta_de_los_mandos(false);
         self.pintar();
     }
 }
@@ -3275,7 +3305,7 @@ fn ventana(
     while !st.hecho && !SE_VA.load(std::sync::atomic::Ordering::Relaxed) {
         let espera = if st.animada {
             16
-        } else if st.estado.en_marcha() {
+        } else if st.estado.en_marcha() || st.mandos_en_marcha() {
             // Un control encendiendose: 83 ms, que a este paso son diez pasos.
             8
         } else if st.repite.is_some() {
@@ -3557,6 +3587,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ventana {
                 value,
                 ..
             } => {
+                if st.rueda_a_los_mandos(value as f32 / 15.0) {
+                    return;
+                }
                 let (x, y) = st.donde;
                 let el = helios::estado::pulsado(&st.puesta, &st.estado, x, y).cloned();
                 let lineas = (value / 5.0).round() as i32;
@@ -3576,6 +3609,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ventana {
                 if st.ctrl {
                     st.senala_en(x, y);
                 } else {
+                    if st.boton_a_los_mandos(true) {
+                        return;
+                    }
                     st.estado.aprieta(true);
                     st.repinta = true;
                     st.pulsa_en(x, y);
@@ -3619,6 +3655,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
         {
             st.logo = mods_depressed & MOD_LOGO != 0;
             st.ctrl = mods_depressed & MOD_CTRL != 0;
+            st.mayus = mods_depressed & ventana_mandos::MOD_MAYUS != 0;
             if let Some(t) = st.letras.as_mut() {
                 t.modificadores(mods_depressed, mods_latched, mods_locked, group);
             }
@@ -3651,6 +3688,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
             }
             // Con el Control o el Super puestos una tecla no se escribe.
             if st.estado.escribiendo() && !st.logo && st.ctrl {
+                st.tecla_a_los_mandos(key);
                 return;
             }
             if st.estado.escribiendo() && !st.logo && ![KEY_ENTER_WL, KEY_TAB_WL].contains(&key) {

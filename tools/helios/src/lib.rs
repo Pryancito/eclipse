@@ -78,6 +78,9 @@ pub mod imagen;
 #[cfg(feature = "compositor")]
 pub mod importa;
 pub mod juego;
+/// Los controles hechos con LunUI.
+#[cfg(feature = "lunui")]
+pub mod mandos;
 pub mod medidas;
 /// Lo que una ventana se acuerda de una vez para la siguiente.
 pub mod memoria;

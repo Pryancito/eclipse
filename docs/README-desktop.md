@@ -595,6 +595,16 @@ colores, el filo que se enciende y la letra son los del aspecto `tecno`. Hay:
   `borra` la vacía. La rueda la recorre, y lo que tiene vuelve al reabrirla.
 - `pestanas`: varias partes en el mismo sitio, cada una en su `pestana`.
 
+**Los hace LunUI** (`tools/lunui`), la librería de interfaz de Eclipse, así que
+son los mismos que los del resto del escritorio. Viven dentro de la ventana de
+Helios: LunUI los pinta en memoria, y Helios les pasa el ratón y las teclas y
+pone el resultado encima de su dibujo. De ella vienen el cursor que se mueve por
+el texto, elegir, copiar, pegar y deshacer (`Ctrl` con `A`, `C`, `X`, `V`, `Z` e
+`Y`), y llegar a todo con `Tab`. Lo que se copia se queda en la ventana: aún no
+va al portapapeles del escritorio. Un dibujo no puede taparlos, porque van
+siempre encima. `HELIOS_LUNUI=0` vuelve, sin recompilar, a los que Helios pinta
+él solo. Lo que hay entre los dos está en `tools/helios/src/mandos.rs`.
+
 Para mirarlos sin escritorio, `--dump` acepta gestos antes de pintar:
 `--teclea TEXTO`, `--clic X,Y` y `--raton X,Y`.
 

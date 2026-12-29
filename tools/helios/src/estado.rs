@@ -149,6 +149,9 @@ struct Vivo {
     en_marcha: bool,
     /// Segundos desde la ultima tecla, que es lo que hace parpadear el cursor.
     parpadeo: f32,
+    /// Los controles los hace LunUI, que los pinta en una capa aparte: ver
+    /// `crate::mandos`.
+    de_lunui: bool,
 }
 
 /// Lo que tarda un control en encenderse: el `ControlFasterAnimationDuration`
@@ -415,6 +418,36 @@ impl Estado {
 
     pub fn con_foco(&self, nombre: &str) -> bool {
         self.vivo.foco.as_deref() == Some(nombre)
+    }
+
+    /// Los controles los hace, o los deja de hacer, LunUI.
+    pub fn los_hace_lunui(&mut self, si: bool) {
+        self.vivo.de_lunui = si;
+    }
+
+    pub fn son_de_lunui(&self) -> bool {
+        self.vivo.de_lunui
+    }
+
+    /// Se escribe en la caja de este nombre, o en ninguna.
+    pub fn enfoca(&mut self, nombre: Option<&str>) {
+        self.vivo.foco = nombre.map(str::to_string);
+        self.vivo.parpadeo = 0.0;
+    }
+
+    /// Un control dice que ahora vale `v`. Dice si cambio algo.
+    pub fn dice(&mut self, nombre: &str, v: String) -> bool {
+        let suyo = |c: &&mut Campo| c.nombre == nombre && c.admite(&v);
+        self.campos.iter_mut().find(suyo).is_some_and(|c| c.pon(v))
+    }
+
+    /// La linea `i` de una lista queda marcada o sin marcar.
+    pub fn marca(&mut self, nombre: &str, i: usize, si: bool) -> bool {
+        let l = self.listas.iter_mut().find(|l| l.nombre == nombre);
+        let Some(h) = l.and_then(|l| l.hechas.get_mut(i)) else {
+            return false;
+        };
+        std::mem::replace(h, si) != si
     }
 
     pub fn cursor_a_la_vista(&self) -> bool {
