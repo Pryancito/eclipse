@@ -334,7 +334,8 @@ impl Syscall<'_> {
 
         let proc = self.linux_process();
         let (new_dir_path, new_last) = last_component(newpath)?;
-        let new_file_name = new_last.to_create(has_trailing_slash(newpath))?;
+        let trailing_slash = has_trailing_slash(newpath);
+        let new_file_name = new_last.to_mkdir()?;
         let follow = flags.contains(AtFlags::SYMLINK_FOLLOW);
         // `AT_EMPTY_PATH`: the file `olddirfd` is open on (`LOOKUP_EMPTY`).
         // Linux asks that the descriptor's opening credentials be the
@@ -346,7 +347,7 @@ impl Syscall<'_> {
         } else {
             proc.lookup_inode_at(olddirfd, oldpath, follow)?
         };
-        let new_dir_inode = proc.lookup_parent_at(newdirfd, new_dir_path)?;
+        let (new_dir_inode, new_dir_walked) = proc.lookup_parent_walked(newdirfd, new_dir_path)?;
         let new_dir_metadata = new_dir_inode.metadata()?;
         // `do_linkat`: the new name is looked up (`filename_create`, EEXIST)
         // before the parent's mode and before `may_linkat` and `vfs_link`
@@ -356,7 +357,23 @@ impl Syscall<'_> {
         if new_dir_inode.find(new_file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        // `filename_create`: a trailing slash on a new name is `ENOENT`, then
+        // `mnt_want_write` is `EROFS`; and `do_linkat` refuses another mount
+        // (`EXDEV`) before `may_create` looks at the directory's mode.
+        if trailing_slash {
+            return Err(LxError::ENOENT);
+        }
         missing_in_proc(&new_dir_inode)?;
+        if linux_object::fs::path_is_read_only(&new_dir_walked.path()) {
+            return Err(LxError::EROFS);
+        }
+        let (from_mnt, to_mnt) = (
+            linux_object::fs::mount_id_of(&inode),
+            linux_object::fs::mount_id_of(&new_dir_inode),
+        );
+        if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
+            return Err(LxError::EXDEV);
+        }
         let metadata = inode.metadata()?;
         // `may_linkat` (protected hard links, `EPERM`) runs before
         // `vfs_link`'s `may_create` (`EACCES` on the new parent), and
@@ -405,12 +422,20 @@ impl Syscall<'_> {
 
         let proc = self.linux_process();
         let (dir_path, last) = last_component(path)?;
+        // `filename_parentat` walks to the parent before the last name's
+        // kind is judged: `file/.` is `ENOTDIR` (the walk), not `EISDIR`.
+        let parent = proc.lookup_parent_walked(dirfd, dir_path);
+        if let Ok((dir, _)) = &parent {
+            if !matches!(last, LastComponent::Root) && dir.metadata()?.type_ != FileType::Dir {
+                return Err(LxError::ENOTDIR);
+            }
+        }
         let file_name = if remove_dir {
             last.to_rmdir()?
         } else {
             last.to_unlink()?
         };
-        let (dir_inode, dir_walked) = proc.lookup_parent_walked(dirfd, dir_path)?;
+        let (dir_inode, dir_walked) = parent?;
         let dir_metadata = dir_inode.metadata()?;
         // The name first, the parent's mode after: `do_unlinkat` resolves it
         // with search permission alone and answers `ENOENT` from the lookup,

@@ -238,6 +238,12 @@ pub(super) fn owner(file: &Arc<dyn FileLike>) -> i32 {
 /// process group when negative, nobody when 0. `exists` says whether a pid
 /// names a task, which is `f_setown`'s `find_vpid`: one that names nobody
 /// is `ESRCH`, and `INT_MIN`, which has no positive, is `EINVAL`.
+/// The signal of a lease being broken, to the owner of `file` (`lease_break_callback`
+/// -> `kill_fasync(.., SIGIO, POLL_MSG)`).
+pub(super) fn lease_break_signal(file: &Arc<dyn FileLike>, fd: i32) {
+    sigio::send(&get(file), fd, linux_object::signal::SignalCode::POLL_MSG);
+}
+
 pub(super) fn set_owner(
     file: &Arc<dyn FileLike>,
     who: i32,

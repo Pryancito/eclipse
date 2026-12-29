@@ -263,6 +263,15 @@ impl INode for FlaggedINode {
         self.inner.preallocate(offset, len)
     }
 
+    fn birth_time(&self) -> Option<rcore_fs::vfs::Timespec> {
+        self.inner.birth_time()
+    }
+
+    fn find_by_ino(&self, ino: usize) -> Option<Result<Arc<dyn INode>>> {
+        let found = self.inner.find_by_ino(ino)?;
+        Some(found.map(|n| self.wrap(n)))
+    }
+
     fn fs_flags(&self) -> Option<u32> {
         self.inner.fs_flags()
     }

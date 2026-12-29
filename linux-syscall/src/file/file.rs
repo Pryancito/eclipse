@@ -1291,13 +1291,7 @@ impl Syscall<'_> {
                 return Ok(0);
             }
         }
-        // `vfs_fallocate`: nothing on an immutable inode, and only a plain
-        // allocation on an append-only one.
-        if let Some(fl) = file.inode().fs_flags() {
-            if fl & 0x10 != 0 || (fl & 0x20 != 0 && mode & !FALLOC_FL_KEEP_SIZE != 0) {
-                return Err(LxError::EPERM);
-            }
-        }
+        fs_flags::fallocate_allowed(&file.inode(), mode)?;
         // A tmpfs takes the room now (`shmem_fallocate`), so writes into the
         // range cannot run out of it (xfstests generic/274), and it still
         // reads as a hole to `SEEK_DATA`.
@@ -1313,7 +1307,7 @@ impl Syscall<'_> {
         // zeros written over the range kept them, so it was still data to
         // `SEEK_DATA` (xfstests generic/539).
         if mode & FALLOC_FL_PUNCH_HOLE != 0 {
-            if let Some(res) = file.inode().punch_hole(offset, len) {
+            if let Some(res) = linux_object::fs::punch_cached(&file.inode(), offset, len) {
                 res?;
                 return Ok(0);
             }
@@ -2690,6 +2684,9 @@ impl Syscall<'_> {
                 .fcntl_record_lock(&file_like, get, wait, ofd, arg)
                 .await;
         }
+        if cmd == super::lease::F_SETLEASE || cmd == super::lease::F_GETLEASE {
+            return self.fcntl_lease(fd, &file_like, cmd, arg);
+        }
         if let Some(done) = super::fown::fcntl(&file_like, proc, cmd, arg) {
             return done;
         }
@@ -3140,14 +3137,7 @@ impl Syscall<'_> {
             TimesToSet::Set { atime, mtime } => (atime, mtime, true),
         };
         let mut metadata = inode.metadata()?;
-        // `notify_change`: times set by hand on an immutable or
-        // append-only inode, and a touch of an immutable one
-        // (`inode_permission(MAY_WRITE)`), are `EPERM`.
-        if let Some(fl) = inode.fs_flags() {
-            if fl & 0x10 != 0 || (fl & 0x20 != 0 && explicit) {
-                return Err(LxError::EPERM);
-            }
-        }
+        fs_flags::utimes_allowed(inode, explicit)?;
         self.linux_process().check_utimes(&metadata, explicit)?;
         if let Some(t) = atime {
             metadata.atime = rcore_fs::vfs::Timespec {

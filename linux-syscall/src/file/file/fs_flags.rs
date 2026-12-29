@@ -1,9 +1,11 @@
 //! `chattr` and `xfs_io -c chattr` on a tmpfs.
 
+use alloc::sync::Arc;
 use kernel_hal::user::{UserInPtr, UserOutPtr};
 use linux_object::error::{LxError, LxResult};
 use linux_object::fs::File;
 use linux_object::process::LinuxProcess;
+use rcore_fs::vfs::INode;
 
 /// `FS_IOC_GETFLAGS`/`SETFLAGS` (`chattr`) and `FS_IOC_FSGETXATTR`/
 /// `FSSETXATTR` (`xfs_io -c chattr`) on a filesystem that keeps the flags
@@ -109,4 +111,23 @@ pub(super) fn fs_flags_ioctl(
             None => Err(LxError::ENOTTY),
         }
     })())
+}
+
+/// `vfs_fallocate`: nothing on an immutable inode, and only a plain
+/// allocation (`FALLOC_FL_KEEP_SIZE` at most) on an append-only one.
+pub(super) fn fallocate_allowed(inode: &Arc<dyn INode>, mode: usize) -> LxResult<()> {
+    match inode.fs_flags() {
+        Some(fl) if fl & 0x10 != 0 || (fl & 0x20 != 0 && mode & !0x01 != 0) => Err(LxError::EPERM),
+        _ => Ok(()),
+    }
+}
+
+/// `notify_change`: times set by hand on an immutable or append-only
+/// inode, and a touch of an immutable one (`inode_permission(MAY_WRITE)`),
+/// are `EPERM`.
+pub(super) fn utimes_allowed(inode: &Arc<dyn INode>, explicit: bool) -> LxResult<()> {
+    match inode.fs_flags() {
+        Some(fl) if fl & 0x10 != 0 || (fl & 0x20 != 0 && explicit) => Err(LxError::EPERM),
+        _ => Ok(()),
+    }
 }
