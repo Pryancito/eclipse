@@ -71,6 +71,7 @@ mod maps;
 mod mqueue_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
+mod pagemap;
 pub(crate) use mem::is_pid_mem;
 mod net_sysctl;
 mod oom;
@@ -1129,7 +1130,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 34] {
+    fn entries() -> [&'static str; 35] {
         [
             ".",
             "..",
@@ -1165,6 +1166,7 @@ impl ProcPidDirINode {
             "io",
             "coredump_filter",
             "smaps",
+            "pagemap",
         ]
     }
 }
@@ -1275,6 +1277,7 @@ impl INode for ProcPidDirINode {
                 kind: ProcPidFileKind::Environ,
             })),
             "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
+            "pagemap" => Ok(Arc::new(pagemap::ProcPidPagemapINode { pid: self.pid })),
             "statm" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Statm,

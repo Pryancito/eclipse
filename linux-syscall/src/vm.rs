@@ -277,6 +277,9 @@ impl Syscall<'_> {
         let end = at + roundup_pages(len);
         let lock = self.linux_process().with_mm_attrs(|a| {
             a.mapped(at, end, map_locked);
+            if flags & (MAP_GROWSDOWN | MMAP_ANONYMOUS) == MAP_GROWSDOWN | MMAP_ANONYMOUS {
+                a.grows_down.set(at, end, Some(()));
+            }
             a.locked.get(at)
         });
         // `mm_populate`: a locked mapping (not `MCL_ONFAULT`) and a

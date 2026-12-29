@@ -78,6 +78,8 @@ pub use mm_share::AspaceLock;
 /// The per-process knobs of the address space: core dump filter, range
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
+mod grows_down;
+pub use grows_down::grow_down_to;
 /// Locks and memory policies of address ranges.
 pub mod vm_attrs;
 pub use mm_knobs::CoredumpFilter;
