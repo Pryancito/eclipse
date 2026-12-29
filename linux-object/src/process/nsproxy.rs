@@ -79,5 +79,15 @@ pub fn current_nsproxy() -> Option<NsProxy> {
     let thread = kernel_hal::thread::get_current_thread()?
         .downcast::<Thread>()
         .ok()?;
+    Some(thread_nsproxy(&thread)?)
+}
+
+/// The namespaces `thread` is in: its own, if it unshared them alone, or
+/// its process's.
+pub fn thread_nsproxy(thread: &Thread) -> Option<NsProxy> {
+    use crate::thread::ThreadExt;
+    if let Some(ns) = thread.try_lock_linux().and_then(|t| t.nsproxy.clone()) {
+        return Some(ns);
+    }
     Some(thread.proc().try_linux()?.nsproxy())
 }

@@ -257,3 +257,14 @@ fn the_group_the_dying_process_is_in_is_a_candidate_too() {
         "the group of a child it still holds was not named"
     );
 }
+
+/// `kill_orphaned_pgrp` only looks at a group the death was the link out
+/// of: a parent in another group of the same session. A member leaving a
+/// group that its own group leader holds (a new session's) orphans nothing
+/// new (gVisor `ExitFromOrphanedGroupDoesNotSignalStoppedMembers`).
+#[test]
+fn only_a_parent_in_another_group_of_the_session_is_a_link_out() {
+    assert!(is_link_out((10, 1), (20, 1)), "shell -> job");
+    assert!(!is_link_out((20, 1), (20, 1)), "same group");
+    assert!(!is_link_out((10, 2), (20, 1)), "another session");
+}

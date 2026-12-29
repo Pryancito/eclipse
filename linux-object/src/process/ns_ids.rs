@@ -136,6 +136,17 @@ impl LinuxProcess {
             .unwrap_or_else(|| self.pid_ns().clone())
     }
 
+    /// Send its next children into `ns`, one at or under its own
+    /// (`setns(CLONE_NEWPID)`); `EINVAL` for any other.
+    pub fn set_pid_ns_for_children(&self, ns: Arc<PidNamespace>) -> LxResult<()> {
+        if !self.pid_ns().is_ancestor_of(&ns) {
+            return Err(LxError::EINVAL);
+        }
+        let own = Arc::ptr_eq(&ns, self.pid_ns());
+        *self.pid_ns_for_children.write() = (!own).then_some(ns);
+        Ok(())
+    }
+
     /// Send its next children into a new PID namespace under its own
     /// (`unshare(CLONE_NEWPID)`), belonging to its user namespace. `EINVAL`
     /// once it has done so (Linux allows only one, until it has a child).

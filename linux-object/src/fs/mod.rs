@@ -254,6 +254,7 @@ use crate::process::LinuxProcess;
 use devfs::RandomINode;
 /// What opening a `/proc/<pid>` file asks beyond its mode.
 pub use procfs::open_check as proc_open_check;
+pub use procfs::{namespaces_of, nsfs_target, NsRef};
 use procfs::ProcFS;
 use pseudo::Pseudo;
 use sysfs::SysFS;
