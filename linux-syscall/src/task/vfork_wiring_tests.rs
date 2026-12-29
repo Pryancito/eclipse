@@ -215,29 +215,31 @@ fn the_two_vfork_shapes_both_wait_and_the_plain_fork_does_not() {
 }
 
 /// `CLONE_VM` on its own, with no `CLONE_THREAD` to make it a thread and no
-/// `CLONE_VFORK` to make it a `vfork`, is the shape this kernel does not
-/// implement, and it is refused rather than half-done.
-///
-/// The pair matters: the same bit is accepted the moment `CLONE_VFORK` joins
-/// it, so the refusal is about the combination and not about `CLONE_VM`.
+/// `CLONE_VFORK` to make it a `vfork`, is a process in its parent's memory,
+/// with neither of them suspended: gVisor's `CloneAndExit`, stress-ng's
+/// `vm-rw`. It is made, as is the same bit with `CLONE_VFORK`; shared signal
+/// handlers without it are not (`copy_process`).
 #[test]
-fn clone_vm_without_a_thread_or_a_vfork_is_refused() {
+fn clone_vm_without_a_thread_or_a_vfork_makes_a_sharing_child() {
+    const CLONE_SIGHAND: usize = 1 << 11;
     let parent = a_process(48_503, "lonevm");
-    let (alone, with_vfork) = on_a_thread(&parent, move |sys| {
+    let (alone, with_vfork, sighand_alone) = on_a_thread(&parent, move |sys| {
         Box::pin(async move {
             let alone = clone(sys, CLONE_VM | SIGCHLD).await;
             let with_vfork = clone(sys, CLONE_VM | CLONE_VFORK | SIGCHLD).await;
-            (alone, with_vfork)
+            let sighand_alone = clone(sys, CLONE_SIGHAND | SIGCHLD).await;
+            (alone, with_vfork, sighand_alone)
         })
     });
-    assert_eq!(
-        alone, EINVAL,
-        "a shared address space with nobody to share it"
-    );
+    assert!(alone > 0, "a process in its parent's memory: {}", alone);
     assert!(
         with_vfork > 0,
         "the same bit with CLONE_VFORK is a vfork: {}",
         with_vfork
+    );
+    assert_eq!(
+        sighand_alone, EINVAL,
+        "handlers whose addresses mean nothing"
     );
     parent.exit(0);
 }

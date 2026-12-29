@@ -66,10 +66,9 @@ pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
 mod ipc_sysctl;
 mod locks;
-mod mqueue_sysctl;
 mod mem;
+mod mqueue_sysctl;
 mod net_sysctl;
-mod yama_sysctl;
 mod oom;
 pub(crate) mod owner;
 #[cfg(test)]
@@ -88,6 +87,7 @@ mod stat_tests;
 mod status;
 #[cfg(test)]
 mod sys_tests;
+mod yama_sysctl;
 
 mod fixed_files;
 use fixed_files::*;

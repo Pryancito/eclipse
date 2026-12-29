@@ -6,14 +6,17 @@ use super::*;
 const ALONE: Sharing = Sharing {
     threads: false,
     memory: false,
+    sighand: false,
 };
 const THREADED: Sharing = Sharing {
     threads: true,
     memory: false,
+    sighand: false,
 };
 const VFORKED: Sharing = Sharing {
     threads: false,
     memory: true,
+    sighand: false,
 };
 
 #[test]

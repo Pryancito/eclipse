@@ -225,6 +225,16 @@ impl LinuxProcess {
         }
     }
 
+    /// `SECCOMP_FILTER_FLAG_TSYNC` from a thread with `no_new_privs`: every
+    /// thread gets it too, as `seccomp_sync_threads` does.
+    pub fn tsync_no_new_privs(&self) {
+        let mut inner = self.inner.lock();
+        inner.no_new_privs = true;
+        for c in inner.thread_creds.values_mut() {
+            c.no_new_privs = true;
+        }
+    }
+
     /// How many threads hold a set of their own: for `/proc` and tests.
     pub fn diverged_threads(&self) -> usize {
         self.inner.lock().thread_creds.len()
@@ -357,5 +367,19 @@ mod tests {
         assert_eq!(inner.securebits, SECBIT_NOROOT);
         inner.swap_out(11);
         assert!(!inner.no_new_privs);
+    }
+
+    #[test]
+    fn a_tsync_gives_no_new_privs_to_every_thread() {
+        let lp = LinuxProcess::new(rcore_fs_ramfs::RamFS::new(), 0);
+        {
+            let mut inner = lp.inner.lock();
+            let c = inner.shared_cred();
+            inner.thread_creds.insert(11, c);
+        }
+        lp.tsync_no_new_privs();
+        let inner = lp.inner.lock();
+        assert!(inner.no_new_privs);
+        assert!(inner.thread_creds[&11].no_new_privs);
     }
 }
