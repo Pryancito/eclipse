@@ -1763,7 +1763,7 @@ pub fn run_cpu_timers(thread: &Thread) {
     };
     let itimers = lp.itimers();
     if itimers.cpu_armed() {
-        run_process_cpu_timers(proc, lp, itimers);
+        run_process_cpu_timers(proc, thread, lp, itimers);
     }
     if itimers.posix_cpu_armed() {
         run_posix_cpu_timers(proc, thread, itimers);
@@ -1777,7 +1777,7 @@ pub fn run_cpu_timers(thread: &Thread) {
 /// getting it while it waited. And `RLIMIT_CPU` was stored and nothing
 /// looked at it: no SIGXCPU at the soft limit, no SIGKILL at the hard one,
 /// so `ulimit -t` let a runaway loop run for ever.
-fn run_process_cpu_timers(proc: &Process, lp: &LinuxProcess, itimers: &Itimers) {
+fn run_process_cpu_timers(proc: &Process, thread: &Thread, lp: &LinuxProcess, itimers: &Itimers) {
     let cpu = proc.cpu_time_ns();
     let mut due = [None; 3];
     {
@@ -1814,8 +1814,11 @@ fn run_process_cpu_timers(proc: &Process, lp: &LinuxProcess, itimers: &Itimers) 
     }
     for signal in due.iter().flatten().copied() {
         let info = SigInfo::from_kernel(signal);
-        let _ = linux_object::process::send_signal_to_process_with_info(
+        // To the process, from the thread whose CPU time crossed the line:
+        // it takes it when it can, so SIGPROF samples the threads that run.
+        let _ = linux_object::process::send_signal_to_process_from_thread(
             proc.id() as usize,
+            thread.id(),
             signal,
             Some(info),
         );

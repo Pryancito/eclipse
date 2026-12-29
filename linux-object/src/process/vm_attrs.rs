@@ -191,6 +191,8 @@ pub struct MmAttrs {
     /// `VM_DONTDUMP`: the ranges `MADV_DONTDUMP` keeps out of a core dump,
     /// the `dd` of `/proc/<pid>/smaps`. A forked child keeps them.
     pub dontdump: RangeMap<()>,
+    /// `VM_SEALED`: the ranges `mseal(2)` sealed. A forked child keeps them.
+    pub sealed: RangeMap<()>,
 }
 
 impl MmAttrs {
@@ -205,6 +207,7 @@ impl MmAttrs {
             policy: self.policy.clone(),
             dontfork: RangeMap::default(),
             dontdump: self.dontdump.clone(),
+            sealed: self.sealed.clone(),
         }
     }
 

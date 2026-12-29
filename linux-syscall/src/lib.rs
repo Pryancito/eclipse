@@ -777,6 +777,7 @@ impl Syscall<'_> {
             Sys::MINCORE => self.sys_mincore(a0, a1, a2.into()),
             Sys::MLOCK => self.sys_mlock(a0, a1),
             Sys::MLOCK2 => self.sys_mlock2(a0, a1, a2),
+            Sys::MSEAL => self.sys_mseal(a0, a1, a2),
             Sys::MUNLOCK => self.sys_munlock(a0, a1),
             Sys::MLOCKALL => self.sys_mlockall(a0),
             Sys::MUNLOCKALL => self.sys_munlockall(),
