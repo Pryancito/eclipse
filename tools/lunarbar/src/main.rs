@@ -846,6 +846,15 @@ struct State {
     /// drags the slider, never re-read per tick. None hides the module.
     vol: Option<u32>,
     vol_muted: bool,
+    /// When the saved level was last written, as the bar last saw it.
+    ///
+    /// **Es como la barra se entera de un cambio de fuera**: LunarAI (o quien
+    /// sea) escribe `~/.local/state/lunar/volume`, y aqui basta un `stat` por
+    /// tick para ver que la fecha cambio y releerlo. Preguntarle al mezclador
+    /// cada segundo seria lanzar `pactl` sesenta veces por minuto, y por eso
+    /// el nivel estaba cacheado desde el arranque: Moebius cambio el volumen
+    /// con LunarAI y la barra siguio marcando 75 %.
+    vol_visto: Option<std::time::SystemTime>,
     /// Cached XDG application list, and whether the scan has run (see
     /// toggle_apps: the walk is far too expensive to repeat per click).
     apps_cache: Vec<apps::AppEntry>,
@@ -880,8 +889,23 @@ struct State {
 }
 
 impl State {
+    /// Releer el nivel **solo si alguien lo dejo escrito despues de la ultima
+    /// vez**. Un `stat` por tick, ningun proceso lanzado.
+    fn lee_el_volumen_si_cambio(&mut self) {
+        let cuando = sysinfo::vol_state_mtime();
+        if cuando.is_none() || cuando == self.vol_visto {
+            return;
+        }
+        self.vol_visto = cuando;
+        if let Some((v, m)) = sysinfo::vol_saved() {
+            self.vol = Some(v);
+            self.vol_muted = m;
+        }
+    }
+
     /// One metrics pass per tick, shared by every bar render until the next.
     fn refresh_metrics(&mut self) {
+        self.lee_el_volumen_si_cambio();
         let (cpu, mem, net) = (self.cpu.sample(), sysinfo::mem_percent(), self.net.sample());
         self.hist.0.push_pct(cpu);
         self.hist.1.push_pct(mem);

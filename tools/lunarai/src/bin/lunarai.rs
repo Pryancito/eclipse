@@ -203,6 +203,11 @@ fn haz(a: &Accion, si: bool, lang: Lang) -> Result<(), String> {
             return Ok(());
         }
     }
+    // El sonido se apunta donde lo mira la barra: es lo que la hace enterarse
+    // y lo que repone la sesion siguiente.
+    if matches!(a, Accion::Volumen { .. } | Accion::Silencio { .. }) {
+        ajustes::apunta_el_volumen();
+    }
     println!("  {} {}", hecho(lang), a.dicho(lang));
     if let Some(antes) = antes {
         let paso = Paso {

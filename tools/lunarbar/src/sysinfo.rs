@@ -592,6 +592,69 @@ fn tool_says(cmd: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Donde se guarda el nivel y el silencio entre sesiones.
+///
+/// **Y de paso, el canal por el que la barra se entera de un cambio de
+/// fuera.** Esto vivia dentro de `volmenu`, que es hijo del `main.rs` de la
+/// barra y no se alcanza desde ningun otro programa; LunarAI tenia que poder
+/// escribirlo, porque si no, el nivel que repone la sesion siguiente es el
+/// que dejo la barra y el cambio de LunarAI se pierde al entrar.
+pub fn vol_state_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| format!("{h}/.local/state"))
+        })?;
+    Some(std::path::Path::new(&base).join("lunar").join("volume"))
+}
+
+/// El texto del fichero para el nivel `v` y `muted`.
+pub fn vol_encode(v: u32, muted: bool) -> String {
+    format!("level={v}\nmuted={}\n", u8::from(muted))
+}
+
+/// El nivel y el silencio de un fichero guardado; `None` si no dice nada util.
+pub fn vol_decode(s: &str) -> Option<(u32, bool)> {
+    let mut level = None;
+    let mut muted = false;
+    for l in s.lines() {
+        match l.split_once('=') {
+            Some(("level", v)) => level = v.trim().parse::<u32>().ok().filter(|v| *v <= 100),
+            Some(("muted", v)) => muted = v.trim() == "1",
+            _ => {}
+        }
+    }
+    level.map(|v| (v, muted))
+}
+
+/// Lo que dejo escrito quien cambio el volumen la ultima vez.
+pub fn vol_saved() -> Option<(u32, bool)> {
+    vol_decode(&std::fs::read_to_string(vol_state_path()?).ok()?)
+}
+
+/// Dejar escrito `v` y `muted`, para la sesion siguiente y para la barra.
+pub fn vol_remember(v: u32, muted: bool) {
+    if let Some(p) = vol_state_path() {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, vol_encode(v.min(100), muted));
+    }
+}
+
+/// Cuando se escribio por ultima vez.
+///
+/// **Es un `stat`, no un `fork`**: preguntarle al mezclador cada segundo
+/// cuesta lanzar `pactl` sesenta veces por minuto, y por eso la barra tenia el
+/// nivel cacheado desde el arranque. Mirar la fecha de un fichero no cuesta
+/// nada, asi que la barra puede releer **solo cuando alguien lo cambio**.
+pub fn vol_state_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(vol_state_path()?).ok()?.modified().ok()
+}
+
 /// The shell line that sets the level to `v`, on whichever tool exists.
 ///
 /// A line for `sh -c` and not three `Command`s because the three are
@@ -689,6 +752,58 @@ fn volume_amixer() -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+
+    /// **El fichero del volumen es el canal entre LunarAI y la barra.**
+    ///
+    /// Moebius bajo el volumen con LunarAI, el mezclador obedecio y la barra
+    /// siguio marcando 75 %: el nivel estaba cacheado desde el arranque,
+    /// porque preguntarle al mezclador cada segundo cuesta lanzar `pactl`
+    /// sesenta veces por minuto. Lo que se relee es ESTO, y solo cuando su
+    /// fecha cambia.
+    #[test]
+    fn el_nivel_guardado_va_y_vuelve() {
+        use super::{vol_decode, vol_encode};
+        assert_eq!(vol_decode(&vol_encode(42, true)), Some((42, true)));
+        assert_eq!(vol_decode(&vol_encode(0, false)), Some((0, false)));
+        // El tope se respeta al escribir, que es por donde entra un numero de
+        // fuera (LunarAI lo escribe con lo que diga el mezclador).
+        assert_eq!(vol_decode(&vol_encode(300, false)), None);
+        // Un fichero a medias no dice nada: mejor dejar el nivel que hay que
+        // poner uno inventado.
+        assert_eq!(vol_decode("muted=1\n"), None);
+        assert_eq!(vol_decode(""), None);
+        // Y el silencio por defecto es «no», no «se desconoce».
+        assert_eq!(vol_decode("level=30\n"), Some((30, false)));
+    }
+
+    /// Lo escrito se lee, y **la fecha cambia**, que es lo que mira la barra.
+    #[test]
+    fn lo_escrito_se_lee_y_la_fecha_cambia() {
+        let dir = std::env::temp_dir().join(format!("lunarbar-vol-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("volume");
+        std::fs::write(&p, super::vol_encode(35, false)).unwrap();
+        let antes = std::fs::metadata(&p).unwrap().modified().unwrap();
+        assert_eq!(
+            super::vol_decode(&std::fs::read_to_string(&p).unwrap()),
+            Some((35, false))
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&p, super::vol_encode(35, true)).unwrap();
+        let ahora = std::fs::metadata(&p).unwrap().modified().unwrap();
+        assert!(ahora > antes, "la fecha no cambio: {antes:?} -> {ahora:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Y el sitio es el de siempre, debajo del estado de la sesion: el mismo
+    /// que ya usaba la barra, porque lo que se movio fue el codigo, no el
+    /// fichero.
+    #[test]
+    fn el_fichero_del_volumen_esta_donde_estaba() {
+        if let Some(p) = super::vol_state_path() {
+            assert!(p.ends_with("lunar/volume"), "{}", p.display());
+        }
+    }
 
     #[test]
     fn the_clock_reads_on_24_or_12_hours() {

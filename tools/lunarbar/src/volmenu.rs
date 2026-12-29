@@ -420,46 +420,24 @@ pub fn draw(
 }
 
 /// Where the last level and mute are kept between sessions.
+///
+/// In `sysinfo` now, like [`muted`] and the two setters: **LunarAI writes this
+/// same file** when it changes the volume, and `volmenu` is a child of the
+/// bar's `main.rs` that nothing outside the binary can reach. One copy, not
+/// two -- and the file is also how the bar hears about a change made from
+/// outside it, without asking the mixer every second.
 fn saved_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var("XDG_STATE_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOME").ok().map(|h| format!("{h}/.local/state")))?;
-    Some(std::path::Path::new(&base).join("lunar").join("volume"))
-}
-
-/// The saved file's text for level `v` and `muted`.
-fn encode(v: u32, muted: bool) -> String {
-    format!("level={v}\nmuted={}\n", u8::from(muted))
-}
-
-/// The level and mute in a saved file; `None` when it says nothing usable.
-fn decode(s: &str) -> Option<(u32, bool)> {
-    let mut level = None;
-    let mut muted = false;
-    for l in s.lines() {
-        match l.split_once('=') {
-            Some(("level", v)) => level = v.trim().parse::<u32>().ok().filter(|v| *v <= 100),
-            Some(("muted", v)) => muted = v.trim() == "1",
-            _ => {}
-        }
-    }
-    level.map(|v| (v, muted))
+    crate::sysinfo::vol_state_path()
 }
 
 /// Remember `v` and `muted` for the next session.
 fn save(v: u32, muted: bool) {
-    if let Some(p) = saved_path() {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(p, encode(v, muted));
-    }
+    crate::sysinfo::vol_remember(v, muted);
 }
 
 /// What the last session left, if anything.
 pub fn saved() -> Option<(u32, bool)> {
-    decode(&std::fs::read_to_string(saved_path()?).ok()?)
+    crate::sysinfo::vol_saved()
 }
 
 /// The commands that set level `v` and mute `on` on whichever tool exists.
@@ -678,6 +656,9 @@ mod tests {
 
     #[test]
     fn the_saved_volume_reads_back_and_refuses_nonsense() {
+        // El lector vive en `sysinfo` desde que LunarAI escribe este mismo
+        // fichero; el test se queda aqui, que es donde se usa.
+        use crate::sysinfo::{vol_decode as decode, vol_encode as encode};
         assert_eq!(decode(&encode(42, true)), Some((42, true)));
         assert_eq!(decode(&encode(0, false)), Some((0, false)));
         assert_eq!(decode("level=250\n"), None);
