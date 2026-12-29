@@ -42,7 +42,10 @@ impl NewApplication for AppDePagina {
         let app = instantiate(Self {
             base: Application::construct(),
         });
-        lunui::vestir(&app.clone().upcast::<Application>(), paleta_de(Look::current()));
+        lunui::vestir(
+            &app.clone().upcast::<Application>(),
+            paleta_de(Look::current()),
+        );
         app
     }
 }
