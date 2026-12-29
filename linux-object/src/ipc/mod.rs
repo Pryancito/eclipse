@@ -148,9 +148,26 @@ impl IpcPerm {
     /// like `0066` refuses its own owner. Linux is deliberate about that, and
     /// so is every other `mode`-based check in Unix.
     ///
-    /// euid 0 passes, standing in for `CAP_IPC_OWNER`.
+    /// euid 0 passes, standing in for `CAP_IPC_OWNER`: see
+    /// [`may_access_cap`](Self::may_access_cap) for the real question.
     pub fn may_access(&self, euid: u32, egid: u32, groups: &[u32], want: u32) -> bool {
-        if euid == 0 {
+        self.may_access_cap(euid == 0, euid, egid, groups, want)
+    }
+
+    /// [`may_access`](Self::may_access), with whether the caller holds
+    /// `CAP_IPC_OWNER` said rather than guessed from `euid`: a root that
+    /// dropped it is held to the mode like anybody else (gVisor
+    /// `SemaphoreTest.SemIpcSet`), and an ordinary user who was given it
+    /// passes.
+    pub fn may_access_cap(
+        &self,
+        ipc_owner: bool,
+        euid: u32,
+        egid: u32,
+        groups: &[u32],
+        want: u32,
+    ) -> bool {
+        if ipc_owner {
             return true;
         }
         // `in_group_p`, and not `egid ==`: a caller is in a group if that

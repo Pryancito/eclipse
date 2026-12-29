@@ -68,7 +68,7 @@ mod tests {
     fn swapon_is_einval_for_a_file_eperm_for_a_user_and_enoent_for_nothing() {
         let proc = Process::create_with_fixed_id_ext(
             &ROOT_JOB,
-            47_290,
+            49_913,
             "swapon",
             LinuxProcess::new(RamFS::new(), 0),
         )

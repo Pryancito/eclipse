@@ -374,6 +374,23 @@ impl MsgQueue {
             .may_access(euid, egid, groups, want)
     }
 
+    /// [`may_access`](Self::may_access), with `CAP_IPC_OWNER` said: see
+    /// [`IpcPerm::may_access_cap`].
+    pub fn may_access_cap(
+        &self,
+        ipc_owner: bool,
+        euid: u32,
+        egid: u32,
+        groups: &[u32],
+        want: u32,
+    ) -> bool {
+        self.inner
+            .lock()
+            .ds
+            .perm
+            .may_access_cap(ipc_owner, euid, egid, groups, want)
+    }
+
     fn mark_removed(&self) {
         let mut inner = self.inner.lock();
         inner.removed = true;

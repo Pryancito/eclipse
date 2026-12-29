@@ -1921,7 +1921,7 @@ fn a_wake_op_changes_the_second_word_atomically() {
 /// `PrivateFutexTest.WakeOp0Set`, `...Add`: the word stayed 1).
 #[test]
 fn a_wake_op_with_a_null_first_word_still_changes_the_second() {
-    let proc = a_process(47_280, "futex-wake-op-null");
+    let proc = a_process(49_911, "futex-wake-op-null");
     let second_word = a_futex_word(1);
     let second = addr_of(second_word);
     // op SET (0), oparg 2, cmp EQ (0), cmparg 0.
@@ -1944,7 +1944,7 @@ fn a_wake_op_with_a_null_first_word_still_changes_the_second() {
 /// share wakes nobody; one it shares wakes it.
 #[test]
 fn a_bitset_wake_reaches_only_a_waiter_whose_mask_it_shares() {
-    let proc = a_process(47_281, "futex-bitset");
+    let proc = a_process(49_912, "futex-bitset");
     let word = addr_of(a_futex_word(1));
     let waiter = {
         let proc = proc.clone();
