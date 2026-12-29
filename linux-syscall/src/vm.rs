@@ -1360,7 +1360,11 @@ impl Syscall<'_> {
         if let Some((start, end)) = mlock_args(addr, len)? {
             let proc = self.linux_process();
             let limit = proc.rlimit(RLIMIT_MEMLOCK, None, false)?;
-            mlock_within_limit((end - start) / PAGE_SIZE, limit.cur, proc.capable(CAP_IPC_LOCK))?;
+            mlock_within_limit(
+                (end - start) / PAGE_SIZE,
+                limit.cur,
+                proc.capable(CAP_IPC_LOCK),
+            )?;
         }
         self.check_locked_range(addr, len)
     }

@@ -118,7 +118,7 @@ impl Named {
 /// `open("/proc/self", O_DIRECTORY)`). The walk names `/proc/self` by the pid.
 fn proc_tgid_dir(file: &Arc<dyn FileLike>) -> Option<KoID> {
     let file = file.downcast_ref::<linux_object::fs::File>()?;
-    let pid = proc_tgid_path(&file.path())?;
+    let pid = proc_tgid_path(file.path())?;
     let is_dir = file.inode().metadata().ok()?.type_ == rcore_fs::vfs::FileType::Dir;
     is_dir.then_some(pid)
 }

@@ -50,7 +50,10 @@ fn reopen_truncating(pid: KoID, seals: u32) -> (LxResult<usize>, usize) {
 fn a_memfd_sealed_against_shrinking_is_not_emptied_by_an_open_with_o_trunc() {
     let (got, len) = reopen_truncating(46_901, F_SEAL_SHRINK);
     assert_eq!(got, Err(LxError::EPERM), "O_TRUNC got past F_SEAL_SHRINK");
-    assert_eq!(len, 8192, "the refused open emptied the sealed memfd anyway");
+    assert_eq!(
+        len, 8192,
+        "the refused open emptied the sealed memfd anyway"
+    );
 
     let (got, len) = reopen_truncating(46_902, F_SEAL_SHRINK | F_SEAL_GROW);
     assert_eq!(got, Err(LxError::EPERM));

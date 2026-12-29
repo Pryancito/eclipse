@@ -45,6 +45,12 @@ fn a_request_past_the_memlock_limit_is_enomem_without_cap_ipc_lock() {
     assert_eq!(mlock_within_limit(1, page - 1, true), Ok(()));
     assert_eq!(mlock_within_limit(1, page, false), Ok(()));
     assert_eq!(mlock_within_limit(16, 16 * page, false), Ok(()));
-    assert_eq!(mlock_within_limit(17, 16 * page, false), Err(LxError::ENOMEM));
-    assert_eq!(mlock_within_limit(usize::MAX / PAGE_SIZE, RLIM_INFINITY, false), Ok(()));
+    assert_eq!(
+        mlock_within_limit(17, 16 * page, false),
+        Err(LxError::ENOMEM)
+    );
+    assert_eq!(
+        mlock_within_limit(usize::MAX / PAGE_SIZE, RLIM_INFINITY, false),
+        Ok(())
+    );
 }

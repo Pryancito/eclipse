@@ -19,7 +19,14 @@ const SIGUSR1: usize = 10;
 #[test]
 fn only_a_bare_proc_pid_names_a_thread_group() {
     assert_eq!(proc_tgid_path("/proc/42"), Some(42));
-    for not in ["/proc/self", "/proc/42/task/42", "/proc/", "/proc/4x", "/tmp/42", "/proc/42/"] {
+    for not in [
+        "/proc/self",
+        "/proc/42/task/42",
+        "/proc/",
+        "/proc/4x",
+        "/tmp/42",
+        "/proc/42/",
+    ] {
         assert_eq!(proc_tgid_path(not), None, "{}", not);
     }
 }

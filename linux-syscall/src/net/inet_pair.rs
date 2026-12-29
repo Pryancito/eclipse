@@ -91,8 +91,17 @@ mod tests {
         }
         // A raw socket of a protocol, without the capability: `EPERM`, and
         // the protocol is asked first.
-        assert_eq!(inet_socketpair_refusal(false, SOCK_RAW, IPPROTO_UDP, false), LxError::EPERM);
-        assert_eq!(inet_socketpair_refusal(false, SOCK_RAW, 0, false), LxError::EPROTONOSUPPORT);
-        assert_eq!(inet_socketpair_refusal(true, 5, 0, true), LxError::ESOCKTNOSUPPORT);
+        assert_eq!(
+            inet_socketpair_refusal(false, SOCK_RAW, IPPROTO_UDP, false),
+            LxError::EPERM
+        );
+        assert_eq!(
+            inet_socketpair_refusal(false, SOCK_RAW, 0, false),
+            LxError::EPROTONOSUPPORT
+        );
+        assert_eq!(
+            inet_socketpair_refusal(true, 5, 0, true),
+            LxError::ESOCKTNOSUPPORT
+        );
     }
 }
