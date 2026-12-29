@@ -35,6 +35,15 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            // Para mirar que se le manda al modelo sin gastar una generacion:
+            // es lo primero que se quiere ver cuando contesta algo raro.
+            "--instruccion" => match args.next() {
+                Some(v) => {
+                    print!("{}", ia::instruccion(Pregunta::Proponer, None, &v));
+                    return ExitCode::SUCCESS;
+                }
+                None => return error("a --instruccion le falta la frase"),
+            },
             "--guion" => {
                 print!("{}", lunarterm::interprete::GUION_BASH);
                 return ExitCode::SUCCESS;

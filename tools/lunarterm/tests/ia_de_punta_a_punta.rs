@@ -122,7 +122,7 @@ fn bloque_fallado() -> lunarterm::bloques::Bloque {
 
 #[test]
 fn explicar_un_bloque_va_y_vuelve_entero() {
-    let respuesta = r#"{"causa":"cargo no tiene el subcomando buil","arreglo":"escribe cargo build","orden":"cargo build","riesgo":"ninguno"}"#;
+    let respuesta = r#"{"causa":"cargo no tiene el subcomando buil","arreglo":"escribe cargo build","orden":"cargo build"}"#;
     let (dir, h) = ollama_de_mentira(troceada(respuesta));
     let bloque = bloque_fallado();
     let mut avances = Vec::new();
@@ -184,7 +184,7 @@ fn una_orden_propuesta_con_un_salto_dentro_no_se_teclea() {
     // El caso que importa: la salida de una orden la escribe cualquiera, va
     // dentro del prompt, y si el modelo devuelve un salto dentro de la orden,
     // teclearla seria EJECUTARLA.
-    let respuesta = "{\"orden\":\"ls\\nrm -rf /\",\"que_hace\":\"lista\",\"riesgo\":\"ninguno\"}";
+    let respuesta = "{\"orden\":\"ls\\nrm -rf /\",\"que_hace\":\"lista\"}";
     let (dir, h) = ollama_de_mentira(troceada(respuesta));
 
     let r = ia::preguntar(
