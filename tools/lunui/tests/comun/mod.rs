@@ -8,6 +8,7 @@
 
 pub mod aplicacion;
 pub mod raton;
+pub mod teclado;
 
 use lunui::plataforma::{Borde, Error, Panel};
 use std::path::{Path, PathBuf};

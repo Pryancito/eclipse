@@ -74,12 +74,14 @@ wayland-backend = "0.3"
 # Las colecciones de fuentes de FerroUI se nombran con una URL (`file:` al
 # directorio de DejaVu); ya esta en el arbol bajo `ferroui-base`.
 url = "2"
+kbvm = "0.2"
 
 [dev-dependencies]
 # Windows with no screen, to see what a control painted from a test -- the only
 # way a look is verified in this container, which has no desktop and no card.
 # `default-features = false` drops HarfBuzz, which is the default there.
 ferroui-headless = { version = "~0.6", default-features = false }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 # `zwlr_virtual_pointer_v1`, para mover y pulsar un raton **de verdad** dentro
 # de sway en los tests: sin esto un clic solo se podria simular llamando a
 # nuestro propio codigo, que es justo lo que no prueba nada.
@@ -93,7 +95,12 @@ fontique = { path = "../../vendor/fontique" }
 
 [profile.release]
 opt-level = 3
-lto = true
+# `lto = "thin"` y no `true`, con las dependencias en 16 unidades: medido por el
+# hilo de Helios, con LTO entera y una sola unidad **rustc pasa de 6 GB solo en
+# `ferroui-base`** y el sistema lo mata. Un perfil solo cuenta en la crate que
+# se compila, asi que **cada `lunar*` que use LunUI tiene que poner lo mismo en
+# el suyo**, o se lo encuentra al construir release.
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 # Symbols + line tables, NOT stripped, for the same reason as `lunarbar` and
@@ -101,3 +108,9 @@ panic = "abort"
 # photo of the screen.
 debug = 1
 strip = false
+
+# Las dependencias no necesitan ni simbolos ni una sola unidad: lo que se
+# depura con una foto de una pantalla es NUESTRO codigo.
+[profile.release.package."*"]
+codegen-units = 16
+debug = false

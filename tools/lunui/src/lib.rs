@@ -61,6 +61,7 @@ pub mod plataforma;
 pub mod sistema;
 pub mod superficie;
 pub mod techo;
+pub mod teclas;
 pub mod tecno;
 pub mod tema;
 mod tema_alias;

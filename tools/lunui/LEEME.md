@@ -56,10 +56,28 @@ de FerroUI en `src/techo.rs`. Dos cosas que conviene saber:
   es el `Enter` de haber aparecido el puntero encima. `Panel::tiene_puntero` lo
   dice. Esto costo media tarde de sondas.
 
-El **teclado no esta**, y no es olvido: el de smithay-client-toolkit va por
-xkbcommon, que es C, y con eso se cae el musl estatico. Helios lo resuelve con
-`xkbcommon-dl` por dlopen porque su binario es gnu dinamico; para un `lunar*`
-estatico la traduccion de teclas tiene que ser Rust puro, y es una tanda aparte.
+## El teclado, sin xkbcommon
+
+`src/teclas.rs` lee el mapa de teclado que manda el compositor con **kbvm**
+(MIT/Apache, la especificacion XKB implementada en Rust), y no con
+`libxkbcommon`, que es C y con la que se acaba el musl estatico. Asi la `ñ`, los
+acentos y la puntuacion de un teclado español salen **del mapa de verdad**, y no
+de adivinar por el codigo de tecla, que es lo que hace `lunarbar::keys` y por lo
+que ahi no hay ñ.
+
+Un panel dice si quiere teclado al abrirse (`Teclas`): `No` para una barra, que
+no debe robarle las teclas a la ventana en la que se estaba escribiendo;
+`CuandoHagaFalta` para una ventana a la que se va con el raton; `Siempre` para un
+lanzador tipo dmenu, que se queda el teclado desde que aparece.
+
+**Tener el mapa no es tener el teclado**, y esto costo encontrarlo igual que con
+el raton: el mapa llega al crear el objeto y el foco cuando el compositor
+decide, y **lo que se pulse antes del foco se pierde** sin error y sin rastro.
+`Panel::tiene_foco_de_teclas` lo dice.
+
+Lo que falta: la tecla **fisica** (la posicion, para un atajo que no mire la
+disposicion) es otra tabla y va en su tanda, y las teclas muertas (acentos)
+necesitan la tabla de composicion, que kbvm tambien trae.
 
 ## Como se prueba aqui
 
