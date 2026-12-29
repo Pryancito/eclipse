@@ -6,6 +6,9 @@
 //! llamadas esten bien escritas, sino que **un compositor de verdad las
 //! acepta**. Un simulacro de servidor no probaria eso.
 
+pub mod aplicacion;
+pub mod raton;
+
 use lunui::plataforma::{Borde, Error, Panel};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -75,12 +78,22 @@ impl Sway {
                 .expect("los permisos");
         }
 
+        // `LUNUI_LOG_SWAY=/ruta` guarda ahi el log de sway, que es por donde se
+        // mira lo que el compositor cree que esta pasando.
+        let registro = std::env::var("LUNUI_LOG_SWAY").ok();
+
         let config = directorio.join("config");
         // Sin `exec` de nada: no hace falta ningun cliente dentro, y un sway sin
         // clientes se queda quieto esperando, que es lo que se quiere.
         std::fs::write(&config, "output HEADLESS-1 mode 1920x1080\n").expect("la configuracion");
 
-        let proceso = Command::new("sway")
+        // `-d` solo cuando se quiere el log: en modo depuracion sway escribe
+        // mucho, y lo normal es tirarlo.
+        let mut orden = Command::new("sway");
+        if registro.is_some() {
+            orden.arg("-d");
+        }
+        let proceso = orden
             .arg("-c")
             .arg(&config)
             .env("XDG_RUNTIME_DIR", &directorio)
@@ -90,7 +103,10 @@ impl Sway {
             // salida de error; arranca igual, pero ensucia el log del test.
             .env("XDG_CURRENT_DESKTOP", "sway")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(match &registro {
+                Some(ruta) => Stdio::from(std::fs::File::create(ruta).expect("el log de sway")),
+                None => Stdio::null(),
+            })
             .spawn()
             .expect("sway arranca");
 

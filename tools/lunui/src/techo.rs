@@ -16,15 +16,19 @@
 //! tambien del hilo de la interfaz. Por eso el fotograma no viaja directo al
 //! compositor: se queda en la superficie y lo entrega [`Techo::presentar`].
 
-use crate::plataforma::{Error, Panel};
+use crate::plataforma::{Boton, Error, Panel, Puntero};
 use crate::superficie::Superficie;
-use ferroui_base::input::raw::IRawInputEventArgs;
-use ferroui_base::input::IInputRoot;
+use ferroui_base::input::raw::{
+    IRawInputEventArgs, RawMouseWheelEventArgs, RawPointerEventArgs, RawPointerEventType,
+};
+use ferroui_base::input::{
+    IInputDevice, IInputRoot, MouseDevice, Pointer, PointerType, RawInputModifiers,
+};
 use ferroui_base::platform::surfaces::IPlatformRenderSurface;
 use ferroui_base::platform::{ICursorImpl, IOptionalFeatureProvider};
 use ferroui_base::reactive::IDisposable;
 use ferroui_base::rendering::composition::Compositor;
-use ferroui_base::{PixelPoint, Point, Rect, Size};
+use ferroui_base::{PixelPoint, Point, Rect, Size, Vector};
 use ferroui_controls::platform::{IPlatformHandle, IPopupImpl, ITopLevelImpl};
 use ferroui_controls::{
     AcrylicPlatformCompensationLevels, WindowResizeReason, WindowTransparencyLevel,
@@ -33,6 +37,7 @@ use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Declara el par de metodos de un aviso de la plataforma: el que lo lee y el
 /// que lo pone.
@@ -69,6 +74,13 @@ pub struct Techo {
     cerrado: Aviso<dyn Fn()>,
     foco_perdido: Aviso<dyn Fn()>,
     raiz: Aviso<dyn IInputRoot>,
+    /// El raton tal como lo ve FerroUI. Es **uno por panel**: cada techo tiene
+    /// su puntero, como en las plataformas de escritorio, porque la captura y
+    /// la cuenta de clics son de la ventana.
+    raton: Rc<MouseDevice>,
+    /// Desde cuando se cuentan las marcas de tiempo de los eventos. FerroUI las
+    /// quiere en milisegundos y crecientes, no en una hora del dia.
+    empezo: Instant,
     soltado: Cell<bool>,
 }
 
@@ -89,6 +101,12 @@ impl Techo {
             cerrado: RefCell::new(None),
             foco_perdido: RefCell::new(None),
             raiz: RefCell::new(None),
+            raton: MouseDevice::with_pointer(Pointer::new(
+                Pointer::get_next_free_id(),
+                PointerType::Mouse,
+                true,
+            )),
+            empezo: Instant::now(),
             soltado: Cell::new(false),
         })
     }
@@ -125,6 +143,83 @@ impl Techo {
     /// La copia va fila a fila y no de golpe porque **el paso del fotograma no
     /// tiene por que ser el del panel**: el que pinta redondea sus filas a
     /// cuatro bytes por su cuenta.
+    /// Reparte a FerroUI lo que el raton ha hecho sobre el panel.
+    ///
+    /// Los eventos de Wayland se apuntan en el panel y se reparten aqui, y no
+    /// en el manejador de la cola, por una razon practica: atender un clic
+    /// puede acabar pintando, y pintar en mitad del reparto de la cola de
+    /// Wayland es como se entra en un prestamo doble o en una reentrada.
+    ///
+    /// Devuelve cuantos eventos ha repartido. Si FerroUI no ha dicho aun quien
+    /// es la raiz de entrada, no reparte ninguno: no hay a quien.
+    pub fn repartir_entrada(&self, eventos: &[Puntero]) -> usize {
+        let (Some(raiz), Some(entrada)) =
+            (self.raiz.borrow().clone(), self.entrada.borrow().clone())
+        else {
+            return 0;
+        };
+        let device: Rc<dyn IInputDevice> = self.raton.clone();
+        let tiempo = self.empezo.elapsed().as_millis() as u64;
+        // Sin teclado no hay modificadores que contar todavia: una barra no se
+        // queda las teclas, asi que el compositor no nos manda su estado.
+        let modificadores = RawInputModifiers::NONE;
+
+        let mut repartidos = 0;
+        for evento in eventos {
+            let args: Rc<dyn IRawInputEventArgs> = match *evento {
+                Puntero::Entra { x, y } | Puntero::Mueve { x, y } => {
+                    Rc::new(RawPointerEventArgs::new(
+                        device.clone(),
+                        tiempo,
+                        raiz.clone(),
+                        RawPointerEventType::Move,
+                        Point::new(x, y),
+                        modificadores,
+                    ))
+                }
+                // La posicion de una salida es la ultima que se supo, y FerroUI
+                // la ignora en este evento: lo que importa es que se fue.
+                Puntero::Sale => Rc::new(RawPointerEventArgs::new(
+                    device.clone(),
+                    tiempo,
+                    raiz.clone(),
+                    RawPointerEventType::LeaveWindow,
+                    Point::default(),
+                    modificadores,
+                )),
+                Puntero::Pulsa { x, y, boton } => Rc::new(RawPointerEventArgs::new(
+                    device.clone(),
+                    tiempo,
+                    raiz.clone(),
+                    pulsacion(boton, true),
+                    Point::new(x, y),
+                    modificadores,
+                )),
+                Puntero::Suelta { x, y, boton } => Rc::new(RawPointerEventArgs::new(
+                    device.clone(),
+                    tiempo,
+                    raiz.clone(),
+                    pulsacion(boton, false),
+                    Point::new(x, y),
+                    modificadores,
+                )),
+                // FerroUI cuenta la rueda al reves que Wayland: hacia arriba es
+                // positivo para el, y hacia abajo para el protocolo.
+                Puntero::Rueda { x, y, dx, dy } => Rc::new(RawMouseWheelEventArgs::new(
+                    device.clone(),
+                    tiempo,
+                    raiz.clone(),
+                    Point::new(x, y),
+                    Vector::new(-dx, -dy),
+                    modificadores,
+                )),
+            };
+            entrada(args);
+            repartidos += 1;
+        }
+        repartidos
+    }
+
     pub fn presentar(&self) -> Result<bool, Error> {
         let Some(fotograma) = self.superficie.tomar_fotograma() else {
             return Ok(false);
@@ -279,5 +374,21 @@ impl IDisposable for Techo {
         if let Some(cerrado) = self.cerrado.borrow().clone() {
             cerrado();
         }
+    }
+}
+
+/// El tipo de evento de un boton, pulsado o soltado.
+fn pulsacion(boton: Boton, pulsa: bool) -> RawPointerEventType {
+    match (boton, pulsa) {
+        (Boton::Izquierdo, true) => RawPointerEventType::LeftButtonDown,
+        (Boton::Izquierdo, false) => RawPointerEventType::LeftButtonUp,
+        (Boton::Central, true) => RawPointerEventType::MiddleButtonDown,
+        (Boton::Central, false) => RawPointerEventType::MiddleButtonUp,
+        (Boton::Derecho, true) => RawPointerEventType::RightButtonDown,
+        (Boton::Derecho, false) => RawPointerEventType::RightButtonUp,
+        (Boton::Atras, true) => RawPointerEventType::XButton1Down,
+        (Boton::Atras, false) => RawPointerEventType::XButton1Up,
+        (Boton::Adelante, true) => RawPointerEventType::XButton2Down,
+        (Boton::Adelante, false) => RawPointerEventType::XButton2Up,
     }
 }

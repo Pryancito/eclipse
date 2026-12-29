@@ -26,6 +26,7 @@ use ferroui_base::input::{IKeyboardDevice, KeyboardDevice};
 use ferroui_base::platform::{DefaultPlatformSettings, IPlatformSettings};
 use ferroui_base::rendering::composition::Compositor;
 use ferroui_base::rendering::{IRenderLoop, IRenderTimer, RenderLoop, SleepLoopRenderTimer};
+use ferroui_base::threading::Dispatcher;
 use ferroui_base::FerroLocator;
 use ferroui_base::Ref;
 use ferroui_controls::embedding::EmbeddableControlRoot;
@@ -131,6 +132,24 @@ impl PanelMontado {
     /// El techo, por si hace falta el panel de debajo.
     pub fn techo(&self) -> &Rc<Techo> {
         &self.techo
+    }
+
+    /// Una vuelta del bucle del programa: atiende al compositor, reparte lo
+    /// que haya hecho el raton, deja que FerroUI haga su trabajo y entrega el
+    /// fotograma si hay uno.
+    ///
+    /// Es lo que un `lunar*` llama en su bucle, y el orden importa: primero se
+    /// escucha, despues se reparte (fuera de la cola de Wayland, que no admite
+    /// reentradas), y pintar es lo ultimo.
+    ///
+    /// Con `bloquear` la espera del compositor duerme hasta que haya algo, que
+    /// es lo que quiere una barra; sin el, da una vuelta y vuelve.
+    pub fn atender(&self, bloquear: bool) -> Result<bool, Error> {
+        self.techo.panel().borrow_mut().bombear(bloquear)?;
+        let eventos = self.techo.panel().borrow_mut().eventos_del_puntero();
+        self.techo.repartir_entrada(&eventos);
+        Dispatcher::ui_thread().run_jobs(None);
+        self.presentar()
     }
 
     /// Entrega al compositor el ultimo fotograma pintado, si hay alguno.
