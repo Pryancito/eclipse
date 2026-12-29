@@ -232,7 +232,7 @@ pub(crate) fn after(sys: &Syscall<'_>, num: u32, args: &[usize; 6], ret: &SysRes
         Sys::FCHMODAT => sys.path_event(a0, a1, true, IN_ATTRIB),
         Sys::FCHMODAT2 | Sys::FCHOWNAT => {
             let flags = if call == Sys::FCHOWNAT { a4 } else { a3 };
-            if flags & EMPTY_PATH != 0 && crate::UserInPtr::<u8>::from(a1).as_c_path().map_or(false, |p| p.is_empty()) {
+            if flags & EMPTY_PATH != 0 && crate::UserInPtr::<u8>::from(a1).as_c_path().is_ok_and(|p| p.is_empty()) {
                 sys.fd_event(a0, IN_ATTRIB)
             } else {
                 sys.path_event(a0, a1, flags & NOFOLLOW == 0, IN_ATTRIB)
