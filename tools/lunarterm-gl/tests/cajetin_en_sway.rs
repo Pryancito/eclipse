@@ -114,15 +114,20 @@ fn el_cajetin_pide_una_orden_y_la_deja_escrita_en_la_pty() {
         sway.preguntar("get_tree").contains("\"app_id\": \"lunarterm\"")
     });
 
+    // Lo que pinta el cajetin FIJO de debajo del indicador, que esta desde el
+    // arranque (ver `barra_en_sway.rs`): es la vara de medir de aqui, porque
+    // tambien es placa y hay que descontarlo.
+    let fija = cuantos(&sway.foto(PANTALLA).expect("hay foto"), placa);
+
     // 1. El atajo abre el cajetin, y **no llega a la pty**.
     teclado.modificadores(CONTROL_Y_MAYUSCULAS);
     teclado.teclear(teclas::P);
     teclado.modificadores(0);
     esperar(&mut hijo, "el atajo abre el cajetin", || {
-        sway.foto(PANTALLA).is_some_and(|f| cuantos(&f, placa) > 1_000)
+        sway.foto(PANTALLA).is_some_and(|f| cuantos(&f, placa) > fija + 1_000)
     });
-    // Lo que mide el cajetin pidiendo la frase: tres lineas de placa. Sirve de
-    // vara para lo de despues, que es que **crezca**.
+    // Lo que mide el cajetin pidiendo la frase: tres lineas de placa, mas la
+    // fila fija. Sirve de vara para lo de despues, que es que **crezca**.
     let pidiendo = cuantos(&sway.foto(PANTALLA).expect("hay foto"), placa);
 
     // 2. Lo que se escribe es del cajetin: se teclea «ls» y Enter pregunta.
@@ -139,7 +144,7 @@ fn el_cajetin_pide_una_orden_y_la_deja_escrita_en_la_pty() {
     //    color exacto, y eso no distingue un rotulo de otro. El fondo si: es el
     //    mismo color en miles de pixeles.
     esperar(&mut hijo, "el modelo contesta y el cajetin crece con la propuesta", || {
-        sway.foto(PANTALLA).is_some_and(|f| cuantos(&f, placa) > pidiendo + pidiendo / 4)
+        sway.foto(PANTALLA).is_some_and(|f| cuantos(&f, placa) > pidiendo + fija / 2)
     });
 
     // 4. Y aceptarla **escribe la orden en la pty**, que es lo que lee el `dd`.
@@ -149,8 +154,9 @@ fn el_cajetin_pide_una_orden_y_la_deja_escrita_en_la_pty() {
     });
 
     // Y el cajetin se cierra al aceptar: la siguiente tecla es del terminal.
+    // Queda la fila fija, que no se cierra nunca.
     esperar(&mut hijo, "el cajetin se cierra al aceptar", || {
-        sway.foto(PANTALLA).is_some_and(|f| cuantos(&f, placa) < 100)
+        sway.foto(PANTALLA).is_some_and(|f| cuantos(&f, placa) < fija + 100)
     });
 
     let _ = hijo.kill();

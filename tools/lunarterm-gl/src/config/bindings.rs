@@ -123,6 +123,12 @@ pub enum Action {
     /// Lo que conteste **se escribe en el indicador, no se ejecuta**.
     ProponerConIa,
 
+    /// **Lo de Eclipse**: pasar el foco al cajetin fijo de la IA, y volver.
+    ///
+    /// La misma tecla en los dos sentidos, que es como lo pidio Moebius, y
+    /// `Escape` tambien devuelve el foco al indicador.
+    EnfocarBarraIa,
+
     /// Paste contents of system clipboard.
     Paste,
 
@@ -471,6 +477,7 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         // quitarselos a un programa de dentro seria romperlo.
         "e", ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::SEARCH; Action::ExplicarConIa;
         "p", ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::SEARCH; Action::ProponerConIa;
+        "i", ModifiersState::CONTROL | ModifiersState::SHIFT, ~BindingMode::SEARCH; Action::EnfocarBarraIa;
         // Vi mode.
         Space, ModifiersState::SHIFT | ModifiersState::CONTROL, ~BindingMode::SEARCH; Action::ToggleViMode;
         Space, ModifiersState::SHIFT | ModifiersState::CONTROL, +BindingMode::VI, ~BindingMode::SEARCH; Action::ScrollToBottom;

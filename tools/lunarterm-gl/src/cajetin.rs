@@ -176,6 +176,23 @@ impl Cajetin {
         Hacer::Nada
     }
 
+    /// **Pregunta ya una frase que viene de fuera**, sin pasar por el estado
+    /// de escribir.
+    ///
+    /// Es por donde entra lo que se escribe en el cajetin fijo de debajo del
+    /// indicador (`crate::barra_ia`): ahi la frase ya esta escrita, y lo que
+    /// hace falta del cajetin es lo que sabe hacer con la respuesta.
+    pub fn preguntar(&mut self, frase: impl Into<String>) -> Hacer {
+        let frase = frase.into().trim().to_string();
+        if frase.is_empty() {
+            return Hacer::Nada;
+        }
+        self.canal = None;
+        self.desde = Some(Instant::now());
+        self.estado = Estado::Pensando { que: Pregunta::Proponer, fichas: 0, de: 0 };
+        Hacer::Preguntar { que: Pregunta::Proponer, frase }
+    }
+
     /// Lo cierra.
     pub fn cerrar(&mut self) {
         self.estado = Estado::Oculto;

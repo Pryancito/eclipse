@@ -170,6 +170,26 @@ Cuatro mutaciones lo sujetan: sin el aviso la pantalla se para (0 pixeles), sin
 teñir no hay placa, sin rellenar las celdas vacias la franja se queda en 1410, y
 sin barra no hay pixeles de peligro.
 
+## EL CAJETIN FIJO DE DEBAJO DEL INDICADOR (`src/barra_ia.rs`)
+
+Lo que se le escribe a gemma4 sin abrir nada: esta siempre, en **una fila que
+es suya**. `Ctrl+Mayus+I` le pasa el foco y lo devuelve, `Escape` tambien lo
+devuelve, y mientras no lo tenga **todas las teclas son de la pty**.
+
+- **La fila se le QUITA A LA REJILLA** (`SizeInfo::reserve_lines`, por donde
+  Alacritty reserva las de su busqueda y su barra de mensajes): el programa de
+  dentro ve una fila menos, asi que la salida no queda nunca debajo.
+- **Con un programa ocupando la pantalla entera** (la pantalla alternativa:
+  `vim`, `htop`) **el cajetin se va y le devuelve la fila**, y suelta el foco.
+  Eso se mira **en el pintado**, no al atender eventos: la pantalla alternativa
+  la enciende el programa de dentro, que no manda ningun evento de ventana.
+- **Su fila se marca como dañada en cada fotograma.** Esta fuera de la rejilla,
+  asi que ninguna celda la daña, y sin eso **lo que se teclea en el cajetin no
+  aparece**: medido quitando esa linea, con el cursor del cajetin como testigo.
+- Lo que se manda con Enter se le pregunta al modelo **por el cajetin de las
+  respuestas**, que es el que ya sabe enseñarlas y el que guarda la regla:
+  aceptar **escribe la orden en el indicador y no la ejecuta**.
+
 ## LOS BLOQUES SALEN SOLOS: EL TERMINAL LE DA A BASH SU GUION
 
 Las marcas OSC 133 **no las inventa el terminal**, las emite el interprete, y

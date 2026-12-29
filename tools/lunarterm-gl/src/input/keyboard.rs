@@ -81,6 +81,31 @@ impl<T: EventListener, A: ActionContext<T>> Processor<T, A> {
             return;
         }
 
+        // **Lo de Eclipse**: y lo mismo con el cajetin fijo de debajo del
+        // indicador, mientras tenga el foco. Va **detras del cajetin de las
+        // respuestas**, que es el que manda mientras se ve: con una propuesta
+        // delante, el Enter que la acepta es suyo. Y detras de los atajos, para
+        // que `Ctrl+Mayus+I` suelte el foco desde dentro.
+        if self.ctx.barra_de_ia_se_queda_las_teclas() {
+            use crate::barra_ia::Tecla;
+            let tecla = match key.logical_key.as_ref() {
+                Key::Named(NamedKey::Escape) => Some(Tecla::Escape),
+                Key::Named(NamedKey::Enter) => Some(Tecla::Entrar),
+                Key::Named(NamedKey::Backspace) => Some(Tecla::Retroceso),
+                Key::Named(NamedKey::Delete) => Some(Tecla::Suprimir),
+                Key::Named(NamedKey::ArrowLeft) => Some(Tecla::Izquierda),
+                Key::Named(NamedKey::ArrowRight) => Some(Tecla::Derecha),
+                Key::Named(NamedKey::Home) => Some(Tecla::Inicio),
+                Key::Named(NamedKey::End) => Some(Tecla::Fin),
+                _ if !text.is_empty() => Some(Tecla::Texto(text.to_owned())),
+                _ => None,
+            };
+            if let Some(tecla) = tecla {
+                self.ctx.tecla_de_la_barra_de_ia(&tecla);
+            }
+            return;
+        }
+
         if self.ctx.search_active() {
             for character in text.chars() {
                 self.ctx.search_input(character);

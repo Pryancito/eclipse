@@ -1233,6 +1233,30 @@ impl<'a, N: Notify + 'a, T: EventListener> input::ActionContext<T> for ActionCon
         self.atender_al_cajetin(hacer, None);
     }
 
+    /// **Lo de Eclipse**: el foco del cajetin fijo, en los dos sentidos.
+    fn enfocar_la_barra_de_ia(&mut self) {
+        if self.display.barra_ia.alternar_foco() {
+            *self.dirty = true;
+        }
+    }
+
+    fn barra_de_ia_se_queda_las_teclas(&self) -> bool {
+        self.display.barra_ia.se_queda_las_teclas()
+    }
+
+    /// **Lo de Eclipse**: una tecla del cajetin fijo.
+    ///
+    /// Lo que se manda con Enter se le pregunta al modelo **por el cajetin de
+    /// al lado**, que es el que ya sabe enseñar una respuesta y el que guarda
+    /// la regla: aceptar escribe la orden en el indicador y no la ejecuta.
+    fn tecla_de_la_barra_de_ia(&mut self, tecla: &crate::barra_ia::Tecla) {
+        if let crate::barra_ia::Hacer::Preguntar(frase) = self.display.barra_ia.tecla(tecla) {
+            let hacer = self.cajetin.preguntar(frase);
+            self.atender_al_cajetin(hacer, None);
+        }
+        *self.dirty = true;
+    }
+
     fn search_active(&self) -> bool {
         self.search_state.history_index.is_some()
     }
