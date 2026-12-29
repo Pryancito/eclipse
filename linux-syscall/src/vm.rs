@@ -379,7 +379,8 @@ impl Syscall<'_> {
         // may go in is still `mmap_heap_admit`'s answer, below, in the
         // order Linux gives its errors.
         self.wait_for_heap_room(MMAP_HEAP_COST).await;
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         // `MAP_FIXED_NOREPLACE` is placed like `MAP_FIXED` and replaces
         // nothing. The range is read under `aspace_lock`, which every layout
         // mutation holds (see above), so nothing can take the hole between
@@ -801,8 +802,9 @@ impl Syscall<'_> {
     /// stored on the process via `LinuxProcess::set_brk`.  A value of 0 means not yet
     /// initialized (e.g. the process called `brk` before any ELF was loaded).
     pub fn sys_brk(&self, new_brk: usize) -> SysResult {
-        // mmap_lock: brk grows/shrinks the heap mapping — a layout mutation.
-        let _aspace = self.linux_process().aspace_lock().lock();
+        // mmap_lock: brk grows/shrinks the heap mapping (see sys_mmap).
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         // Reserve heap pages in 1 MiB chunks instead of issuing one VMO per
         // user-visible call. Glibc malloc typically calls `brk` in 4–32 KiB
         // increments, which the old code translated into a fresh VMO + VMAR
@@ -1081,7 +1083,8 @@ impl Syscall<'_> {
         // mmap_lock: mprotect SPLITS mappings (`cut`) — the exact mutation
         // that, racing a fork's copy loop, gave the child an address space
         // that never existed (llvmpipe's W^X churn vs the Xwayland fork).
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         info!(
             "mprotect: addr={:#x}, size={:#x}, prot={:#x}",
             addr, len, prot
@@ -1161,8 +1164,8 @@ impl Syscall<'_> {
     /// Both `addr` and `len` must be aligned to the page size, additionally, `len` must greater than 0.
     /// Otherwise, an [`EINVAL`](LxError::EINVAL) is returned.
     pub fn sys_munmap(&self, addr: usize, len: usize) -> SysResult {
-        // mmap_lock: removal is a layout mutation (see sys_mmap).
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         info!("munmap: addr={:#x}, size={:#x}", addr, len);
         // Linux UAPI: addr must be page-aligned; len is rounded up to pages.
         let len = munmap_args(addr, len)?;
@@ -1201,8 +1204,8 @@ impl Syscall<'_> {
         flags: usize,
         new_addr: usize,
     ) -> SysResult {
-        // mmap_lock: remap moves/resizes mappings (see sys_mmap).
-        let _aspace = self.linux_process().aspace_lock().lock();
+        let mm = self.linux_process().aspace_lock();
+        let _aspace = mm.lock();
         info!(
             "mremap: old_addr={:#x}, old_len={:#x}, new_len={:#x}, flags={:#x}, new_addr={:#x}",
             old_addr, old_len, new_len, flags, new_addr

@@ -3,7 +3,7 @@
 //!
 //! A module of its own because `process.rs` is at its size ceiling
 //! (`xtask tamano`), and because these four methods are one subject: they are
-//! the only code that reads or writes `LinuxProcessInner::next_fd`, the lower
+//! the only code that reads or writes `FdTable::next_fd`, the lower
 //! bound on the lowest free descriptor that the field's own documentation
 //! states the invariant for. Everything else in the crate goes through
 //! `add_file`, `close_file` and their neighbours.
@@ -26,7 +26,7 @@
 //! costs the probes it saved; too high would hand out a number that is not
 //! the lowest free one, which is a visible ABI difference -- a shell writes
 //! `exec 3<file` and then talks about fd 3. So every removal lowers it
-//! ([`LinuxProcessInner::note_fd_freed`]) and nothing raises it except
+//! ([`FdTable::note_fd_freed`]) and nothing raises it except
 //! walking over descriptors found to be occupied.
 //!
 //! ## `epoll_fds`, which descriptors are an epoll
@@ -61,7 +61,7 @@
 //! counted here can be freed, so no address in the map can be reused by a
 //! different description while it is in it. The count reaching zero and the
 //! entry leaving are the same event, which is what lets
-//! [`LinuxProcessInner::holds_description`] be a plain `contains_key`.
+//! [`FdTable::holds_description`] be a plain `contains_key`.
 //!
 //! ## `fork_shared`, which descriptions another table holds too
 //!
@@ -76,8 +76,8 @@
 //! `SCM_RIGHTS` or `pidfd_getfd`; those close as before.
 //!
 //! All four are kept in step by the same two hooks,
-//! [`LinuxProcessInner::note_fd_inserted`] and
-//! [`LinuxProcessInner::note_fd_freed`]: the two places a descriptor appears
+//! [`FdTable::note_fd_inserted`] and
+//! [`FdTable::note_fd_freed`]: the two places a descriptor appears
 //! in or leaves `files`.
 
 use super::*;
@@ -166,7 +166,7 @@ impl Drop for ForkShared {
 }
 
 /// What a close has to tell this process's epolls, decided under the table
-/// lock and delivered after it: [`LinuxProcessInner::epoll_forget_plan`].
+/// lock and delivered after it: [`FdTable::epoll_forget_plan`].
 pub(crate) struct EpollForgetPlan {
     epolls: Vec<Arc<crate::fs::Epoll>>,
     gone: Vec<(FileDesc, Arc<dyn FileLike>)>,
@@ -225,7 +225,7 @@ static DEFERRED_DUE: AtomicBool = AtomicBool::new(false);
 /// end, and say so; `false` when no table holds it any more, so the caller
 /// tells the epolls itself.
 fn defer_forget(file: &Arc<dyn FileLike>, epolls: &[Arc<crate::fs::Epoll>]) -> bool {
-    let key = LinuxProcessInner::description_key(file);
+    let key = FdTable::description_key(file);
     let tables = FORK_TABLES.lock();
     if !tables.contains_key(&key) {
         return false;
@@ -287,7 +287,86 @@ fn forget_deferred() {
     }
 }
 
-impl LinuxProcessInner {
+/// A descriptor table: one process's, or several's after
+/// `clone(CLONE_FILES)` ([`SharedFds`]). Everything in it is one subject,
+/// kept in step by [`FdTable::note_fd_inserted`] and
+/// [`FdTable::note_fd_freed`].
+#[derive(Default)]
+pub(super) struct FdTable {
+    /// Opened files
+    pub(super) files: HashMap<FileDesc, Arc<dyn FileLike>>,
+    /// How many descriptors of this table hold each open file description,
+    /// keyed by the description's address as a NUMBER. See
+    /// [`fd_table`][mod@self] for what it is for, why the address
+    /// is a safe key, and the invariant.
+    pub(super) holders: HashMap<usize, usize>,
+    /// The descriptors of this table whose open file description is an
+    /// `epoll`. See [`fd_table`][mod@self].
+    pub(super) epoll_fds: HashSet<FileDesc>,
+    /// The descriptions this table holds and has shared with another table
+    /// through a `fork`. See [`fd_table`][mod@self].
+    pub(super) fork_shared: ForkShared,
+    /// A LOWER BOUND on the lowest free descriptor, which is where
+    /// `get_free_fd_from` starts its search instead of zero. The bound is
+    /// ONE-SIDED, and that is load-bearing: see
+    /// [`fd_table`][mod@self].
+    pub(super) next_fd: usize,
+    /// Per-descriptor `FD_CLOEXEC` state — the set of fds the next `execve`
+    /// must close. POSIX makes this a property of the DESCRIPTOR, not the open
+    /// file description: `fork` copies it per-process and plain `dup` clears it
+    /// on the new fd. It therefore CANNOT live in the `File` object, which is
+    /// shared via `Arc` between parent and child after `fork` — storing it
+    /// there let one process's `fcntl(F_SETFD)` retag another process's fd,
+    /// and the execve sweep then closed fds that should have survived
+    /// (observed: dbus-daemon's `--print-address` pipe dying with EBADF).
+    /// Creation-time registration happens in `insert_file`/`replace_file` from
+    /// the newly built object's flags; after that, only `set_fd_cloexec`
+    /// (fcntl) mutates membership.
+    pub(super) cloexec_fds: HashSet<FileDesc>,
+}
+
+/// The table as a process holds it: shared by `clone(CLONE_FILES)`, copied
+/// by `fork` ([`FdTable::forked`]) and by an `execve` that leaves a shared
+/// one (`unshare_files`).
+pub(super) type SharedFds = Arc<Mutex<FdTable>>;
+
+/// A process's end: its share of `fds` goes, leaving it an empty table.
+/// The last share empties the table and hands back what was in it, for the
+/// caller to drop with no lock held; a table another process still uses is
+/// left to it.
+pub(super) fn release(fds: &mut SharedFds) -> Option<HashMap<FileDesc, Arc<dyn FileLike>>> {
+    let mine = core::mem::take(fds);
+    Arc::into_inner(mine).map(|table| table.into_inner().take_all_files())
+}
+
+/// `unshare_files()`: a table another process uses too is swapped for a
+/// copy of its own.
+pub(super) fn unshare(fds: &mut SharedFds) {
+    if Arc::strong_count(fds) > 1 {
+        let copy = fds.lock().forked();
+        *fds = Arc::new(Mutex::new(copy));
+    }
+}
+
+impl FdTable {
+    /// A table of its own with what this one holds: `dup_fd()`. The same
+    /// descriptors hold the same epolls, and the lower bound on the lowest
+    /// free descriptor holds for the copy too.
+    pub(super) fn forked(&self) -> FdTable {
+        FdTable {
+            files: self.files.clone(),
+            next_fd: self.next_fd,
+            epoll_fds: self.epoll_fds.clone(),
+            holders: self.holders.clone(),
+            // Every description of this table is now held by two tables.
+            fork_shared: self.fork_shared.fork(self.holders.keys().copied()),
+            // POSIX fork(2): the child gets its own COPY of each fd's
+            // FD_CLOEXEC flag -- later fcntl(F_SETFD) in either process
+            // must not affect the other.
+            cloexec_fds: self.cloexec_fds.clone(),
+        }
+    }
+
     pub(super) fn get_free_fd(&mut self) -> FileDesc {
         self.get_free_fd_from(0)
     }
@@ -403,7 +482,7 @@ impl LinuxProcessInner {
 
     /// Record that `file` is about to go into `files` under `fd`. The other
     /// half of [`Self::note_fd_freed`]: it keeps
-    /// `LinuxProcessInner::epoll_fds` exactly the set of descriptors whose
+    /// `FdTable::epoll_fds` exactly the set of descriptors whose
     /// file is an epoll.
     ///
     /// Call it BEFORE the insert, with the file that is going in. It has to

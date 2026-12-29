@@ -105,7 +105,7 @@ impl Syscall<'_> {
         }
         let verdict = proc.check_access(&info, 0o1, true);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
-        proc.enter_directory(inode, &cwd::physical_dir(proc, path));
+        proc.enter_directory_shared(inode, &cwd::physical_dir(proc, path));
         Ok(0)
     }
 
@@ -128,10 +128,7 @@ impl Syscall<'_> {
         let verdict = proc.check_access(&info, 0o1, true);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
 
-        proc.set_root_inode(inode);
-        if path == "." || proc.current_working_directory() == path {
-            proc.change_directory("/");
-        }
+        proc.set_root_inode_shared(inode, path);
         linux_object::fs::dcache_invalidate();
         Ok(0)
     }
@@ -637,7 +634,7 @@ impl Syscall<'_> {
         linux_object::fs::fd_permission(verdict, &file.inode(), self.zircon_process())?;
         // The directory the descriptor holds, even one that has been removed
         // since, which its path no longer leads to.
-        proc.enter_directory(file.inode(), &cwd::physical_dir(proc, file.path()));
+        proc.enter_directory_shared(file.inode(), &cwd::physical_dir(proc, file.path()));
         Ok(0)
     }
 

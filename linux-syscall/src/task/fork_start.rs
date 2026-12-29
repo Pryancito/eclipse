@@ -26,6 +26,33 @@
 
 use super::*;
 
+/// What a `clone` without `CLONE_THREAD` shares with its caller instead of
+/// copying: the memory (`CLONE_VM`), the descriptor table (`CLONE_FILES`),
+/// the root, working directory and umask (`CLONE_FS`) and the signal
+/// handlers (`CLONE_SIGHAND`). A plain `fork` shares none of them, and a
+/// `vfork` the memory.
+#[derive(Default, Clone, Copy)]
+pub(super) struct CloneShare {
+    pub(super) vm: bool,
+    files: bool,
+    fs: bool,
+    sighand: bool,
+    /// `CLONE_CLEAR_SIGHAND`: the copy's caught signals go back to default.
+    clear_sighand: bool,
+}
+
+impl CloneShare {
+    pub(super) fn of(f: CloneFlags) -> Self {
+        CloneShare {
+            vm: f.contains(CloneFlags::VM),
+            files: f.contains(CloneFlags::FILES),
+            fs: f.contains(CloneFlags::FS),
+            sighand: f.contains(CloneFlags::SIGHAND),
+            clear_sighand: f.contains(CloneFlags::CLEAR_SIGHAND),
+        }
+    }
+}
+
 impl Syscall<'_> {
     /// The child process of a `fork` or `vfork` (`shares_memory`), in the
     /// places `reserved` took for it, inside the namespaces `words` asked
@@ -50,6 +77,20 @@ impl Syscall<'_> {
         }
         if let Some(ns) = words.nsproxy.take() {
             new_proc.linux().set_nsproxy(ns);
+        }
+        // Before the child's first thread exists: it runs with them shared
+        // from its first instruction.
+        let parent = self.linux_process();
+        if words.share.files {
+            new_proc.linux().share_files_of(parent);
+        }
+        if words.share.sighand {
+            new_proc.linux().share_signal_actions_of(parent);
+        } else if words.share.clear_sighand {
+            new_proc.linux().clear_signal_handlers();
+        }
+        if words.share.fs {
+            LinuxProcess::join_fs_of(self.zircon_process(), &new_proc);
         }
         Ok(new_proc)
     }

@@ -507,6 +507,8 @@ struct ParentWords {
     pid_ns: Option<Arc<linux_object::process::PidNamespace>>,
     /// The UTS and IPC namespaces of a `CLONE_NEWUTS`/`CLONE_NEWIPC` child.
     nsproxy: Option<linux_object::process::NsProxy>,
+    /// What the child shares with the caller instead of copying.
+    share: fork_start::CloneShare,
 }
 
 impl ParentWords {
@@ -730,7 +732,8 @@ impl Syscall<'_> {
         info!("fork: newsp={:#x} newtls={:#x}", newsp, newtls);
         let mut reserved = self.linux_process().reserve_task(NewTask::Process)?;
         words.check(self.linux_process())?;
-        let new_proc = self.new_child_process(false, &mut words, &mut reserved)?;
+        let shares_memory = words.share.vm;
+        let new_proc = self.new_child_process(shares_memory, &mut words, &mut reserved)?;
         let path = new_proc.linux().execute_path();
         if !path.is_empty() {
             new_proc.set_name(comm_from_path(&path));
@@ -937,8 +940,16 @@ impl Syscall<'_> {
         if clone_shares_without_thread(clone_flags) {
             warn!(
                 "clone: rejecting unimplemented share flags {:#x}",
-                (clone_flags & (UNSUPPORTED_CLONE_SHARE | CloneFlags::VM)).bits()
+                (clone_flags & UNSUPPORTED_CLONE_SHARE).bits()
             );
+            return Err(LxError::EINVAL);
+        }
+        // `copy_process`: shared signal handlers need shared memory, as the
+        // handlers' addresses mean something only there; and handlers cannot
+        // be both shared and cleared (`clone3_args_valid`).
+        if (clone_flags.contains(CloneFlags::SIGHAND) && !clone_flags.contains(CloneFlags::VM))
+            || clone_flags.contains(CloneFlags::SIGHAND | CloneFlags::CLEAR_SIGHAND)
+        {
             return Err(LxError::EINVAL);
         }
         // Linux: CLONE_THREAD requires CLONE_SIGHAND, which requires CLONE_VM.
@@ -1085,6 +1096,7 @@ impl Syscall<'_> {
                 user_ns,
                 pid_ns,
                 nsproxy,
+                share: fork_start::CloneShare::of(clone_flags),
             };
             let (process, _) = if clone_flags.contains(CloneFlags::VFORK) {
                 info!("sys_clone: dispatching to sys_vfork for flags {:#x}", flags);
@@ -1868,12 +1880,16 @@ impl Syscall<'_> {
         // parent while that child has not exec'd: the new image goes into one
         // of this process's own, which leaves the other its program.
         let vmar = self.zircon_process().try_own_address_space()?;
+        // And its `mm_struct` with it (`exec_mmap`): the mmap lock, futexes
+        // and break of the memory it leaves stay with whoever still runs there.
+        proc.unshare_mm();
         let (load, privileged) = {
             // mmap_lock across the whole swap: tearing down the old image and
             // loading the new one is one layout mutation — a sibling thread's
             // concurrent fork must never clone the half-empty in-between state
             // (see LinuxProcess::aspace_lock).
-            let _aspace = proc.aspace_lock().lock();
+            let mm = proc.aspace_lock();
+            let _aspace = mm.lock();
             vmar.clear()?;
             // `bprm->secureexec`: whether the image about to run is more
             // privileged than whoever asked for it. It has to be decided
@@ -2841,7 +2857,7 @@ impl Syscall<'_> {
 
     /// `umask` updates and returns the previous creation mask.
     pub fn sys_umask(&self, mask: usize) -> SysResult {
-        Ok(self.linux_process().set_umask(mask as u16) as usize)
+        Ok(self.linux_process().set_umask_shared(mask as u16) as usize)
     }
 
     /// `setuid` changes the calling process user identity.
@@ -3267,11 +3283,14 @@ bitflags! {
         const NEWNET =          1 << 30;
         /// the new process shares an I/O context with the calling process.
         const IO =              1 << 31;
+        /// `clone3` only: the child's caught signals start at their default
+        /// (ignored ones stay ignored), as after an `execve`.
+        const CLEAR_SIGHAND =   1 << 32;
     }
 }
 
 /// Decode a legacy `clone`/`clone3` flag word, or `EINVAL` for any bit this
-/// kernel does not name (e.g. `CLONE_CLEAR_SIGHAND`). Truncating used to
+/// kernel does not name (e.g. `CLONE_INTO_CGROUP`). Truncating used to
 /// answer success while leaving the requested work undone.
 fn clone_flags_from_word(flags: usize) -> Result<CloneFlags, LxError> {
     if flags & !CloneFlags::all().bits() != 0 {
@@ -3533,7 +3552,7 @@ pub(crate) fn clone3_to_clone(words: [u64; 8]) -> LxResult<Clone3Args> {
     } else {
         0
     };
-    // Unknown flag bits (CLONE_CLEAR_SIGHAND = 1<<32, CLONE_INTO_CGROUP, …)
+    // Unknown flag bits (CLONE_INTO_CGROUP = 1<<33, …)
     // must be EINVAL so callers like glibc/`posix_spawn` fall back and do
     // the work in userspace. `from_bits_truncate` used to drop them and
     // answer success — a silent lie that left signal handlers uncleared.
@@ -3836,17 +3855,13 @@ pub(super) const NSPROXY_FLAGS: CloneFlags = CloneFlags::from_bits_truncate(
 
 /// The sharing flags that are only implemented together with `CLONE_THREAD`.
 ///
-/// Accepting them as a plain fork lied about sharing the descriptor table,
-/// the filesystem information, the signal handlers and the `SEM_UNDO`
-/// list: a child's `semop(.., SEM_UNDO)` was undone when the child exited,
-/// where Linux keeps it until the last of the two does. (`CLONE_PARENT` is
-/// implemented, see [`ChildOf`].)
-const UNSUPPORTED_CLONE_SHARE: CloneFlags = CloneFlags::from_bits_truncate(
-    CloneFlags::FILES.bits()
-        | CloneFlags::FS.bits()
-        | CloneFlags::SIGHAND.bits()
-        | CloneFlags::SYSVSEM.bits(),
-);
+/// Accepting one as a plain fork lies about what it shares: a child's
+/// `semop(.., SEM_UNDO)` was undone when the child exited, where Linux
+/// keeps it until the last of the two does. The memory, the descriptor
+/// table, the filesystem information and the signal handlers are shared
+/// by a process too ([`fork_start::CloneShare`]); `CLONE_PARENT` is
+/// implemented, see [`ChildOf`].
+const UNSUPPORTED_CLONE_SHARE: CloneFlags = CloneFlags::SYSVSEM;
 
 /// Which of `f`'s namespace flags this kernel refuses, if any.
 ///
@@ -3860,14 +3875,8 @@ fn clone_namespaces_refused(f: CloneFlags) -> CloneFlags {
 }
 
 /// Does `f` ask to share state that is only implemented for a thread?
-///
-/// `CLONE_VM` is the exception that needs the other half of the rule:
-/// together with `CLONE_VFORK` it is an ordinary `vfork`, which is
-/// implemented, and on its own it is not.
 fn clone_shares_without_thread(f: CloneFlags) -> bool {
-    !f.contains(CloneFlags::THREAD)
-        && (f.intersects(UNSUPPORTED_CLONE_SHARE)
-            || (f.contains(CloneFlags::VM) && !f.contains(CloneFlags::VFORK)))
+    !f.contains(CloneFlags::THREAD) && f.intersects(UNSUPPORTED_CLONE_SHARE)
 }
 
 /// `CLONE_PARENT` from init: `EINVAL`, as for Linux's `SIGNAL_UNKILLABLE`
