@@ -263,6 +263,13 @@ impl INode for FlaggedINode {
         self.inner.preallocate(offset, len)
     }
 
+    fn grow(&self, len: usize) -> Option<Result<()>> {
+        if let Err(e) = self.check_write() {
+            return Some(Err(e));
+        }
+        self.inner.grow(len)
+    }
+
     fn birth_time(&self) -> Option<rcore_fs::vfs::Timespec> {
         self.inner.birth_time()
     }

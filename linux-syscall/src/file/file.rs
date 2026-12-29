@@ -1301,8 +1301,13 @@ impl Syscall<'_> {
                 res.map_err(|e| linux_object::fs::fs_grow_error(&file.inode(), e))?;
             }
         }
+        // Judged again by the filesystem when it can: an `O_APPEND` or AIO
+        // write that grew the file since `meta` was read must not be cut
+        // back to `end` (xfstests generic/586).
         if grows && end > meta.size {
-            file.set_len(end as u64)?;
+            let inode = file.inode();
+            linux_object::fs::grow_cached(&inode, end)
+                .map_err(|e| linux_object::fs::fs_grow_error(&inode, e))?;
         }
         // A punch gives the blocks back where the filesystem can (a tmpfs):
         // zeros written over the range kept them, so it was still data to

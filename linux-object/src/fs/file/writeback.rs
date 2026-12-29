@@ -271,6 +271,32 @@ pub fn resize_cached(inode: &Arc<dyn INode>, len: usize) -> Result<(), FsError> 
     Ok(())
 }
 
+/// `fallocate(2)` growing `inode` to `len` when it is shorter, and its
+/// cache with it: [`INode::grow`] where the filesystem judges and sets the
+/// length in one step, else a compare and [`resize_cached`].
+pub fn grow_cached(inode: &Arc<dyn INode>, len: usize) -> Result<(), FsError> {
+    let md = inode.metadata().ok();
+    let key = cache_key_from(&**inode, md.as_ref());
+    let cached = lookup(key);
+    let _held = cached.as_ref().map(|_| lock(key));
+    match inode.grow(len) {
+        Some(res) => res?,
+        None => {
+            drop(_held);
+            if md.map_or(true, |m| len > m.size) {
+                return resize_cached(inode, len);
+            }
+            return Ok(());
+        }
+    }
+    if let Some(vmo) = cached {
+        // To the length the file has now: a write may have grown it further.
+        let now = inode.metadata().map_or(len, |m| m.size.max(len));
+        super::truncate_cache_vmo(&vmo, now);
+    }
+    Ok(())
+}
+
 /// `fallocate(FALLOC_FL_PUNCH_HOLE)` of `inode` and of its cache with it:
 /// the cached pages of the range read as zeros too, or a read through
 /// the cache (and a writeback) brought the punched bytes back (xfstests
