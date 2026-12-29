@@ -70,6 +70,9 @@ pub const DIBUJOS: [Tipo; 10] = [
 /// Cuantas cajas caben una dentro de otra, contando la de fuera.
 pub const HONDO: usize = 3;
 
+/// Con cuantas teclas es un teclado y no un par de botones.
+const TECLADO: usize = 6;
+
 const HUECO: f32 = 10.0;
 const MARGEN: f32 = 20.0;
 /// El margen de una caja con color, que es una tarjeta: sin el, lo de dentro
@@ -174,6 +177,131 @@ pub fn poda(arbol: Vec<Elemento>, saneadas: &[Elemento]) -> Vec<Elemento> {
     anda(arbol, saneadas, &mut 0)
 }
 
+/// Lo que le falta a un teclado para servir: su pantalla y su «=».
+///
+/// El 29-dic gemma4 escribio dieciseis teclas que apuntaban a «display», en
+/// cuatro rejillas, sin ningun «display» y sin «=». No hay nada que adivinar:
+/// el nombre lo dicen las teclas, y el sitio de una pantalla es encima.
+pub fn completa_los_teclados(els: &mut Vec<Elemento>) -> Vec<String> {
+    use escena::Accion;
+    fn anda<'a>(els: &'a [Elemento], v: &mut Vec<&'a Elemento>) {
+        for el in els {
+            v.push(el);
+            anda(&el.hijos, v);
+        }
+    }
+    /// Una rejilla por fila es una rejilla: separadas, cada una es una tarjeta.
+    fn junta(els: &mut Vec<Elemento>) {
+        let teclas = |el: &Elemento| {
+            el.tipo == REJILLA
+                && el.columnas > 1
+                && el.hijos.iter().all(|h| h.tipo == Tipo::Boton.nombre())
+        };
+        let llena = |el: &Elemento| {
+            let n: u32 = el.hijos.iter().map(|h| h.ocupa.max(1)).sum();
+            n.is_multiple_of(el.columnas)
+        };
+        let mut n = 1;
+        while n < els.len() {
+            let (a, b) = (&els[n - 1], &els[n]);
+            if teclas(a) && teclas(b) && a.columnas == b.columnas && llena(a) {
+                let otra = els.remove(n);
+                els[n - 1].hijos.extend(otra.hijos);
+            } else {
+                n += 1;
+            }
+        }
+        els.iter_mut().for_each(|el| junta(&mut el.hijos));
+    }
+    fn lleva(el: &Elemento, d: &str) -> bool {
+        (el.tipo == Tipo::Boton.nombre() && el.destino.trim() == d)
+            || el.hijos.iter().any(|h| lleva(h, d))
+    }
+    /// La caja mas honda que tiene teclas de `d`, para poner una mas al final.
+    fn la_de_las_teclas<'a>(els: &'a mut Vec<Elemento>, d: &str) -> Option<&'a mut Vec<Elemento>> {
+        let n = els.iter().rposition(|el| lleva(el, d))?;
+        if els[n].hijos.is_empty() {
+            return Some(els);
+        }
+        la_de_las_teclas(&mut els[n].hijos, d)
+    }
+
+    junta(els);
+    let mut dicho = Vec::new();
+    let mut todos = Vec::new();
+    anda(els, &mut todos);
+    let hay: Vec<&str> = todos.iter().map(|el| el.nombre.trim()).collect();
+    let escriben = |d: &str| {
+        let suya = |el: &&&Elemento| el.accion() == Some(Accion::Escribe) && el.destino.trim() == d;
+        let v = todos.iter().filter(suya);
+        v.map(|el| el.valor.trim()).collect::<Vec<_>>()
+    };
+    let mut destinos: Vec<String> = Vec::new();
+    for el in &todos {
+        let d = el.destino.trim();
+        if !d.is_empty() && !destinos.iter().any(|x| x == d) && escriben(d).len() >= TECLADO {
+            destinos.push(d.to_string());
+        }
+    }
+    let mut faltan = Vec::new();
+    for d in destinos {
+        let v = escriben(&d);
+        let cifras = v
+            .iter()
+            .filter(|v| v.len() == 1 && v.as_bytes()[0].is_ascii_digit());
+        let signos = v
+            .iter()
+            .filter(|v| matches!(**v, "+" | "-" | "−" | "*" | "×" | "/" | "÷"));
+        let calcula = todos
+            .iter()
+            .any(|el| el.accion() == Some(Accion::Calcula) && el.destino.trim() == d);
+        let igual = cifras.count() >= 8 && signos.count() >= 2 && !calcula;
+        faltan.push((!hay.contains(&d.as_str()), igual, d));
+    }
+    for (pantalla, igual, d) in faltan {
+        if igual {
+            let tecla = Elemento {
+                tipo: Tipo::Boton.nombre().into(),
+                texto: "=".into(),
+                color: "#38e1ff".into(),
+                accion: Accion::Calcula.nombre().into(),
+                destino: d.clone(),
+                alfa: 1.0,
+                ..Default::default()
+            };
+            if let Some(v) = la_de_las_teclas(els, &d) {
+                // La que ya lo pone y hace otra cosa, es esa.
+                v.retain(|el| el.texto.trim() != "=");
+                v.push(tecla);
+                dicho.push(format!("«{d}» had no «calcula» key, so it has one"));
+            }
+        }
+        if pantalla {
+            let campo = Elemento {
+                tipo: Tipo::Campo.nombre().into(),
+                nombre: d.clone(),
+                texto: "0".into(),
+                alfa: 1.0,
+                ..Default::default()
+            };
+            let n = els.iter().position(|el| lleva(el, &d)).unwrap_or(0);
+            // Si las teclas estan en una columna, dentro de ella; y si van
+            // sueltas arriba, encima.
+            match els.get_mut(n) {
+                Some(c) if c.tipo == COLUMNA => {
+                    let n = c.hijos.iter().position(|el| lleva(el, &d)).unwrap_or(0);
+                    c.hijos.insert(n, campo);
+                }
+                _ => els.insert(n, campo),
+            }
+            dicho.push(format!(
+                "the keys write in «{d}», which was missing: it is above them"
+            ));
+        }
+    }
+    dicho
+}
+
 /// Una pantalla va encima de su teclado, y gemma4 la escribio debajo (29-dic):
 /// primero la rejilla entera y despues el campo en el que escribe.
 ///
@@ -184,7 +312,6 @@ pub fn poda(arbol: Vec<Elemento>, saneadas: &[Elemento]) -> Vec<Elemento> {
 /// Solo si son muchas teclas: un campo con su boton de «añadir» debajo o
 /// encima es cosa de quien lo diseña.
 pub fn la_pantalla_de_un_teclado(els: &mut Vec<Elemento>) -> Vec<String> {
-    const TECLADO: usize = 6;
     fn destinos<'a>(el: &'a Elemento, v: &mut Vec<&'a str>) {
         if el.tipo == Tipo::Boton.nombre() {
             v.push(el.destino.trim());

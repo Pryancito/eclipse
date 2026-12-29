@@ -1098,7 +1098,8 @@ impl Escena {
     /// tecla repetida que se quitara despues dejaria su hueco en la rejilla.
     fn sanea_el_arbol(&mut self) -> (Escena, Vec<String>) {
         let mut arbol = std::mem::take(&mut self.elementos);
-        let mut subida = crate::cajas::la_pantalla_de_un_teclado(&mut arbol);
+        let mut subida = crate::cajas::completa_los_teclados(&mut arbol);
+        subida.extend(crate::cajas::la_pantalla_de_un_teclado(&mut arbol));
         subida.extend(crate::cajas::nombra_las_pestanas(&mut arbol));
         self.elementos = crate::cajas::hojas(&arbol);
         let mut dicho = self.sanea(false);
