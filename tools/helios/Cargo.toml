@@ -138,6 +138,10 @@ pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
 # The two C pointers Vulkan wants for a Wayland window.
 raw-window-handle = { version = "0.6", optional = true }
+# Lo que escribe cada tecla, con el mapa del escritorio: la «ñ», los acentos y
+# las mayusculas de una caja de escribir. Abre libxkbcommon con dlopen, asi que
+# no pide ningun `-dev` para compilar.
+xkbcommon-dl = "0.4"
 # The Wayland protocols the client speaks: xdg-shell for the window,
 # wlr-layer-shell for the box, and foreign-toplevel to know what is focused.
 wayland-client = "0.31"

@@ -148,7 +148,8 @@ fn una_fila_reparte_y_una_tarjeta_se_lee() {
         r##"{"titulo":"c","fondo":"#000000","frente":"#ffffff","ancho":500,"alto":10,"elementos":[
       {"tipo":"fila","color":"#f0f0f0","hijos":[{"tipo":"texto","texto":"Nombre"},{"tipo":"campo","nombre":"n","texto":""}]}]}"##,
     );
-    let [tarjeta, rotulo, campo] = &es.elementos[..] else {
+    // El filo de la tarjeta, que es otra igual debajo, y ella.
+    let [_, tarjeta, rotulo, campo] = &es.elementos[..] else {
         panic!("{:?}", es.elementos)
     };
     assert_eq!(tarjeta.clase(), Some(Tipo::Rect));

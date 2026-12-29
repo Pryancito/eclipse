@@ -235,6 +235,22 @@ const LAS_CAJAS: &str = "\
     like a wide key. A «color» on a box draws a card behind it, which is how things that \
     belong together are shown to; choose one close to «fondo». A «dibujo» is a drawing \
     among boxes, with coordinates of its own from 0,0.\n\
+    - The controls have a look of their own, the same in every window: you name one and \
+    give it its label in «texto», and Helios draws it, lights it under the pointer and \
+    works it. An «entrada» is a box to WRITE in with the keyboard, and its «texto» is \
+    the grey hint shown while it is empty; an «interruptor» is a switch and a «casilla» \
+    a tick box («valor» «si» starts it on); a «deslizador» picks a number from «minimo» \
+    to «maximo». None of them takes an «accion», and «{nombre}» in a text shows its \
+    value. Whatever a person has to type goes in an «entrada», never in a «campo».\n\
+    - A list a person FILLS is a «lista» with no «de», an «entrada», and a key «anade» \
+    whose «destino» is the list and whose «valor» is the name of the «entrada». Its \
+    lines come with a tick box, a «quita» key takes the ticked ones off, and Helios \
+    remembers them.\n\
+    - «pestanas» is for a window with several parts that are not needed at once: each \
+    «pestana» has its title in «texto» and its own «hijos». It goes straight in \
+    «elementos», not inside another box. Do not use it for one part.\n\
+    - Unless the subject has colours of its own, use the house ones: «fondo» «#060b14», \
+    «frente» «#d6e6f5», «#38e1ff» for the main key and «#0e1726» for a card.\n\
     - Leave out «ancho», «alto», «tam», «hueco» and «margen» unless one thing has to be \
     bigger than it would be: Helios has good ones.\n";
 
@@ -342,8 +358,7 @@ fn instruccion_de(palabra: &str, foco_titulo: &str, foco_app: &str, suelta: bool
          «accion» is a key with nothing written on it.\n\
          - **A scene can also REMEMBER and COUNT.** A tally is one «campo» starting at \
          «0» with two keys on it: a «suma» with «1» in «valor» and another with «-1». A \
-         list that can be worked is one «campo» per line, each starting empty, with an \
-         «alterna» key beside it whose «valor» is the mark it puts there.\n\
+         fixed list to tick off is one «casilla» per line.\n\
          - **A «reloj» is a stopwatch**: a box like a «campo», except that what it shows is \
          TIME, written by Helios, so it has no «texto» and starts at zero. A «cuenta» key \
          starts it and stops it, and a «borra» key puts it back to zero. Nothing else can \
@@ -354,8 +369,7 @@ fn instruccion_de(palabra: &str, foco_titulo: &str, foco_app: &str, suelta: bool
          the window opens. You do not see what is inside and you do not need to: say where \
          to look. A «relee» key reads it again, for a file that changes.\n\
          - **And a key can SAVE**: a «guarda» writes what the field «destino» holds into \
-         the file «de». So a notepad is one «campo» to type in and one «boton» that saves \
-         it, and a shopping list is that plus a «lista» showing the same file.\n\
+         the file «de», so a note is one «entrada» and one «boton» that saves it.\n\
          - **A «juego» is a BOARD whose rules Helios brings**: «juego» says which one \
          (the schema lists them), and the squares, the turns and who has won are Helios' \
          business, not yours. You draw where the board goes and how big -- it is square \
@@ -395,13 +409,19 @@ fn instruccion_de(palabra: &str, foco_titulo: &str, foco_app: &str, suelta: bool
         Tipo::ALL
     } else {
         p.push_str("Boxes, which hold others in «hijos»:\n");
-        for c in cajas::CAJAS {
+        for c in cajas::CAJAS
+            .into_iter()
+            .chain([cajas::PESTANAS, cajas::PESTANA])
+        {
             let (no, si) = escena::campos_de_caja(c);
             p.push_str(&format!(
                 "- «{c}»: {}",
                 [no, &["hijos"]].concat().join(", ")
             ));
-            p.push_str(&format!("; then, if you want them: {}\n", si.join(", ")));
+            if !si.is_empty() {
+                p.push_str(&format!("; then, if you want them: {}", si.join(", ")));
+            }
+            p.push('\n');
         }
         p.push_str("Inside a «columna», a «fila» or a «rejilla», with no coordinates:\n");
         for t in cajas::HOJAS {

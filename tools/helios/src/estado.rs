@@ -13,7 +13,7 @@
 //! shows what its field holds; everything else in the scene is drawn exactly
 //! as before.
 
-use crate::escena::{paso_de, Accion, Elemento, Escena, Tipo, MAX_CAMPO};
+use crate::escena::{paso_de, Accion, Elemento, Escena, Tipo, MAX_CAMPO, NO, SI};
 
 /// One named field of a scene.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +49,34 @@ pub struct Campo {
     /// un campo que vuelve de la memoria con su valor de ayer tambien es
     /// distinto, y publicarlo pisaria lo que otra ventana dijo hoy.
     pub por_decir: bool,
+    /// El control que lo guarda, si es uno: es lo que dice que valores puede
+    /// tener.
+    control: Option<Elemento>,
+}
+
+impl Campo {
+    /// Si este valor es uno que el control puede tener. Un campo sin control
+    /// guarda lo que sea.
+    fn admite(&self, v: &str) -> bool {
+        let Some(el) = &self.control else {
+            return true;
+        };
+        match el.clase() {
+            Some(Tipo::Interruptor | Tipo::Casilla) => v == SI || v == NO,
+            Some(Tipo::Deslizador) => {
+                paso_de(v).is_some_and(|n| n >= f64::from(el.minimo) && n <= f64::from(el.maximo))
+            }
+            Some(Tipo::Tira) => el.titulos().any(|t| t == v),
+            _ => true,
+        }
+    }
+
+    fn pon(&mut self, v: String) -> bool {
+        let cambio = self.ahora != v;
+        self.ahora = v;
+        self.fresco = false;
+        cambio
+    }
 }
 
 /// The seconds a clock has counted, written the way a stopwatch writes them.
@@ -87,6 +115,55 @@ pub struct Lista {
     /// Whether it has been read at all. An empty file and an unread one look
     /// the same otherwise, and only one of the two is worth reading again.
     pub leida: bool,
+    /// Which lines are ticked, on a list that is filled in the window (one with
+    /// no «de»).
+    pub hechas: Vec<bool>,
+    /// The first line in view.
+    pub desde: usize,
+}
+
+impl Lista {
+    /// Whether it is filled in the window and not read from the disk.
+    pub fn propia(&self) -> bool {
+        self.de.trim().is_empty()
+    }
+}
+
+/// How many lines a list filled in the window may hold.
+pub const MAX_LINEAS: usize = 200;
+
+/// Donde esta el raton y por donde van las animaciones.
+///
+/// Los sitios son los de la escena TAL COMO SE VE: al recolocarla cambian, y
+/// quien la recoloca lo dice con [`Estado::olvida_el_raton`].
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Vivo {
+    raton: Option<(f32, f32)>,
+    encima: Option<usize>,
+    apretado: Option<usize>,
+    /// La `entrada` en la que se escribe.
+    foco: Option<String>,
+    /// De 0 a 1 por elemento: raton encima, pulsado, encendido.
+    tintes: Vec<[f32; 3]>,
+    /// Si alguno va todavia de camino.
+    en_marcha: bool,
+    /// Segundos desde la ultima tecla, que es lo que hace parpadear el cursor.
+    parpadeo: f32,
+}
+
+/// Lo que tarda un control en encenderse: el `ControlFasterAnimationDuration`
+/// de WinUI, 83 ms.
+const ENCENDERSE: f32 = 0.083;
+/// Lo que el cursor esta a la vista y lo que no.
+const PARPADEO: f32 = 0.53;
+
+/// Una tecla en una `entrada`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tecleo<'a> {
+    Letras(&'a str),
+    Atras,
+    /// Pasar a la siguiente caja de escribir.
+    Tabulador,
 }
 
 /// Un canal que esta escena escucha, y lo ultimo que se vio en el.
@@ -123,6 +200,7 @@ pub struct Estado {
     /// two frames. Taking the scene's own clock as the stopwatch's would make
     /// every clock read the same thing: how long the window has been open.
     ultimo: Option<f32>,
+    vivo: Vivo,
 }
 
 impl Estado {
@@ -156,6 +234,11 @@ impl Estado {
                         segundos: 0.0,
                         canal: canal_del_campo(es, &nombre),
                         por_decir: false,
+                        control: es
+                            .elementos
+                            .iter()
+                            .find(|el| el.es_control() && el.nombre == nombre)
+                            .cloned(),
                         nombre,
                     }
                 })
@@ -170,6 +253,8 @@ impl Estado {
                     lineas: Vec::new(),
                     queja: None,
                     leida: false,
+                    hechas: Vec::new(),
+                    desde: 0,
                 })
                 .collect(),
             partidas: es
@@ -189,6 +274,335 @@ impl Estado {
                 .collect(),
             canales: canales_de(es),
             ultimo: None,
+            vivo: Vivo {
+                // Una ventana con donde escribir se abre lista para escribir.
+                foco: es
+                    .elementos
+                    .iter()
+                    .find(|el| el.clase() == Some(Tipo::Entrada))
+                    .map(|el| el.nombre.clone()),
+                ..Vivo::default()
+            },
+        }
+    }
+
+    /// Lo que se le puede hacer a un elemento con el raton, sea cual sea.
+    fn responde(&self, el: &Elemento) -> bool {
+        self.se_ve(el)
+            && (el.accion().is_some()
+                || el.clase() == Some(Tipo::Juego)
+                || el.es_control()
+                || (el.clase() == Some(Tipo::Lista) && el.de.trim().is_empty()))
+    }
+
+    /// Si este elemento esta a la vista: el de una pestaña cerrada no.
+    pub fn se_ve(&self, el: &Elemento) -> bool {
+        match el.pagina.as_slice() {
+            [tira, titulo] => self.valor(tira).is_none_or(|v| v == titulo),
+            _ => true,
+        }
+    }
+
+    /// El raton esta en `donde`, o se ha ido. Dice si hay que repintar.
+    pub fn apunta(&mut self, es: &Escena, donde: Option<(f32, f32)>) -> bool {
+        self.vivo.raton = donde;
+        let ahora = donde.and_then(|(x, y)| cual_se_pulsa(es, self, x, y));
+        let cambio = ahora != self.vivo.encima;
+        self.vivo.encima = ahora;
+        self.vivo.en_marcha |= cambio;
+        // Dentro de una lista o de una tira importa en que linea se esta.
+        let por_partes = ahora
+            .and_then(|n| es.elementos.get(n))
+            .is_some_and(|el| matches!(el.clase(), Some(Tipo::Lista | Tipo::Tira)));
+        cambio || por_partes
+    }
+
+    pub fn raton(&self) -> Option<(f32, f32)> {
+        self.vivo.raton
+    }
+
+    /// Se acaba de pulsar, o de soltar, lo que hay bajo el raton.
+    pub fn aprieta(&mut self, si: bool) {
+        self.vivo.apretado = self.vivo.encima.filter(|_| si);
+        self.vivo.en_marcha = true;
+    }
+
+    /// El control que se esta arrastrando.
+    pub fn arrastrado(&self) -> Option<usize> {
+        self.vivo.apretado
+    }
+
+    /// La escena se ha recolocado: los sitios de antes ya no son los de ahora.
+    pub fn olvida_el_raton(&mut self) {
+        self.vivo.encima = None;
+        self.vivo.apretado = None;
+        self.vivo.tintes.clear();
+    }
+
+    /// Mueve las animaciones `dt` segundos y dice si algo cambio de aspecto.
+    pub fn anima(&mut self, es: &Escena, dt: f32) -> bool {
+        let mut cambio = false;
+        if self.vivo.foco.is_some() {
+            let antes = self.cursor_a_la_vista();
+            self.vivo.parpadeo = (self.vivo.parpadeo + dt) % (2.0 * PARPADEO);
+            cambio |= antes != self.cursor_a_la_vista();
+        }
+        let encendido = |est: &Estado, el: &Elemento| -> f32 {
+            let suyo = matches!(el.clase(), Some(Tipo::Interruptor | Tipo::Casilla));
+            f32::from(suyo && est.valor(&el.nombre) == Some(SI))
+        };
+        if self.vivo.tintes.len() != es.elementos.len() {
+            // La primera vez se empieza donde se acaba: abrir una ventana no
+            // enciende sus interruptores uno a uno.
+            self.vivo.tintes = es
+                .elementos
+                .iter()
+                .map(|el| [0.0, 0.0, encendido(self, el)])
+                .collect();
+            self.vivo.en_marcha = true;
+        }
+        if !self.vivo.en_marcha {
+            return cambio;
+        }
+        self.vivo.en_marcha = false;
+        // Lo que se llevaba parado no es tiempo de animacion.
+        let paso = (dt / ENCENDERSE).clamp(0.0, 0.5);
+        for (n, el) in es.elementos.iter().enumerate() {
+            let quiere = [
+                f32::from(self.vivo.encima == Some(n)),
+                f32::from(self.vivo.apretado == Some(n)),
+                encendido(self, el),
+            ];
+            for (k, q) in quiere.into_iter().enumerate() {
+                let t = &mut self.vivo.tintes[n][k];
+                if *t == q {
+                    continue;
+                }
+                *t = if q > *t {
+                    (*t + paso).min(q)
+                } else {
+                    (*t - paso).max(q)
+                };
+                cambio = true;
+                self.vivo.en_marcha |= *t != q;
+            }
+        }
+        cambio
+    }
+
+    /// Si hay algo moviendose por si solo: la ventana no puede esperar.
+    pub fn en_marcha(&self) -> bool {
+        self.vivo.en_marcha
+    }
+
+    /// Si hay un cursor parpadeando.
+    pub fn escribiendo(&self) -> bool {
+        self.vivo.foco.is_some()
+    }
+
+    pub fn encima(&self, n: usize) -> f32 {
+        self.vivo.tintes.get(n).map_or(0.0, |t| t[0])
+    }
+
+    pub fn apretado(&self, n: usize) -> f32 {
+        self.vivo.tintes.get(n).map_or(0.0, |t| t[1])
+    }
+
+    /// Cuanto lleva encendido, o `si` cuando nadie anima (un volcado).
+    pub fn puesto(&self, n: usize, si: bool) -> f32 {
+        self.vivo.tintes.get(n).map_or(f32::from(si), |t| t[2])
+    }
+
+    pub fn con_foco(&self, nombre: &str) -> bool {
+        self.vivo.foco.as_deref() == Some(nombre)
+    }
+
+    pub fn cursor_a_la_vista(&self) -> bool {
+        self.vivo.parpadeo < PARPADEO
+    }
+
+    /// Una pulsacion en `(x, y)` sobre un control que se toca solo, o el
+    /// arrastre que la sigue. Dice si cambio algo.
+    pub fn toca(&mut self, el: &Elemento, x: f32, y: f32) -> bool {
+        // Marcar una linea o mover un deslizador no quita de donde se estaba
+        // escribiendo: lo siguiente suele ser seguir escribiendo.
+        let mut cambio = false;
+        if el.clase() == Some(Tipo::Entrada) && !self.con_foco(&el.nombre) {
+            self.vivo.foco = Some(el.nombre.clone());
+            cambio = true;
+        }
+        self.vivo.parpadeo = 0.0;
+        let nuevo = match el.clase() {
+            Some(Tipo::Interruptor | Tipo::Casilla) => {
+                let si = self.valor(&el.nombre) == Some(SI);
+                Some(if si { NO } else { SI }.to_string())
+            }
+            Some(Tipo::Deslizador) => Some(crate::controles::valor_en(el, x)),
+            Some(Tipo::Tira) => crate::controles::titulo_en(el, x).map(str::to_string),
+            Some(Tipo::Lista) => {
+                let l = self.listas.iter_mut().find(|l| l.nombre == el.nombre);
+                if let (Some(l), Some(n)) = (l, crate::controles::linea_en(el, y)) {
+                    if let Some(h) = l.hechas.get_mut(l.desde + n) {
+                        *h = !*h;
+                        cambio = true;
+                    }
+                }
+                None
+            }
+            _ => None,
+        };
+        if let (Some(v), Some(c)) = (
+            nuevo,
+            self.campos.iter_mut().find(|c| c.nombre == el.nombre),
+        ) {
+            cambio |= c.pon(v);
+        }
+        self.vivo.en_marcha |= cambio;
+        cambio
+    }
+
+    /// Una tecla en la caja donde se escribe. `false` si no hay ninguna o no
+    /// cambia nada.
+    pub fn teclea(&mut self, es: &Escena, t: Tecleo<'_>) -> bool {
+        let Some(foco) = self.vivo.foco.clone() else {
+            return false;
+        };
+        self.vivo.parpadeo = 0.0;
+        if t == Tecleo::Tabulador {
+            let cajas: Vec<&str> = es
+                .elementos
+                .iter()
+                .filter(|el| el.clase() == Some(Tipo::Entrada) && self.se_ve(el))
+                .map(|el| el.nombre.as_str())
+                .collect();
+            let n = cajas.iter().position(|c| *c == foco).map_or(0, |n| n + 1);
+            let sig = cajas.get(n % cajas.len().max(1)).map(|s| s.to_string());
+            let cambio = sig.as_deref() != Some(foco.as_str());
+            self.vivo.foco = sig;
+            return cambio;
+        }
+        let Some(c) = self.campos.iter_mut().find(|c| c.nombre == foco) else {
+            return false;
+        };
+        match t {
+            Tecleo::Letras(s) => {
+                let s: String = s.chars().filter(|c| !c.is_control()).collect();
+                if s.is_empty() || c.ahora.chars().count() + s.chars().count() > MAX_CAMPO {
+                    return false;
+                }
+                c.ahora.push_str(&s);
+            }
+            _ => {
+                if c.ahora.pop().is_none() {
+                    return false;
+                }
+            }
+        }
+        c.fresco = false;
+        true
+    }
+
+    /// El boton que aprieta Intro mientras se escribe: el que usa esta caja.
+    pub fn boton_de_intro<'a>(&self, es: &'a Escena) -> Option<&'a Elemento> {
+        let foco = self.vivo.foco.as_deref()?;
+        let suyo = |el: &&Elemento| {
+            el.accion() == Some(Accion::Anade)
+                && self.se_ve(el)
+                && self.de_donde(&el.valor) == Some(foco)
+        };
+        es.elementos.iter().find(suyo).or_else(|| {
+            es.elementos.iter().find(|el| {
+                matches!(el.accion(), Some(Accion::Guarda | Accion::Calcula))
+                    && el.destino == foco
+                    && self.se_ve(el)
+            })
+        })
+    }
+
+    /// La caja de escribir de la que toma un «anade»: la que dice, o la que
+    /// haya.
+    fn de_donde(&self, valor: &str) -> Option<&str> {
+        let caja = |c: &&Campo| {
+            let el = c.control.as_ref();
+            el.is_some_and(|el| el.clase() == Some(Tipo::Entrada))
+        };
+        let de = valor.trim().trim_matches(|c| c == '{' || c == '}');
+        self.campos
+            .iter()
+            .find(|c| c.nombre == de)
+            .or_else(|| self.campos.iter().find(caja))
+            .map(|c| c.nombre.as_str())
+    }
+
+    /// La rueda sobre una lista que se llena.
+    pub fn rueda(&mut self, el: &Elemento, lineas: i32) -> bool {
+        let caben = crate::controles::lineas_que_caben(el);
+        let Some(l) = self.listas.iter_mut().find(|l| l.nombre == el.nombre) else {
+            return false;
+        };
+        let tope = l.lineas.len().saturating_sub(caben) as i32;
+        let desde = (l.desde as i32 + lineas).clamp(0, tope) as usize;
+        let cambio = desde != l.desde;
+        l.desde = desde;
+        cambio
+    }
+
+    pub fn lista(&self, nombre: &str) -> Option<&Lista> {
+        self.listas.iter().find(|l| l.nombre == nombre)
+    }
+
+    /// Las lineas de una lista de la ventana, tal como se guardaron.
+    pub fn restaura_lista(&mut self, nombre: &str, lineas: Vec<(String, bool)>) -> bool {
+        let suya = |l: &&mut Lista| l.nombre == nombre && l.propia();
+        let Some(l) = self.listas.iter_mut().find(suya) else {
+            return false;
+        };
+        (l.lineas, l.hechas) = lineas.into_iter().take(MAX_LINEAS).unzip();
+        true
+    }
+
+    /// Lo que un boton le hace a una lista de la ventana.
+    fn a_la_lista(&mut self, i: usize, a: Accion, valor: &str) -> bool {
+        match a {
+            Accion::Anade => {
+                let de = self.de_donde(valor).map(str::to_string);
+                let caja = self
+                    .campos
+                    .iter_mut()
+                    .find(|c| Some(&c.nombre) == de.as_ref());
+                let texto = match &caja {
+                    Some(c) => c.ahora.trim().to_string(),
+                    None => valor.trim().to_string(),
+                };
+                let l = &mut self.listas[i];
+                if texto.is_empty() || !l.propia() || l.lineas.len() >= MAX_LINEAS {
+                    return false;
+                }
+                l.lineas.push(texto);
+                l.hechas.push(false);
+                if let Some(c) = caja {
+                    c.ahora.clone_from(&c.inicio);
+                    c.fresco = true;
+                }
+                true
+            }
+            Accion::Quita | Accion::Borra => {
+                let l = &mut self.listas[i];
+                if !l.propia() {
+                    return false;
+                }
+                let antes = l.lineas.len();
+                let quedan: Vec<(String, bool)> = l
+                    .lineas
+                    .drain(..)
+                    .zip(l.hechas.drain(..))
+                    .filter(|(_, hecha)| a == Accion::Quita && !hecha)
+                    .collect();
+                (l.lineas, l.hechas) = quedan.into_iter().unzip();
+                l.desde = l.desde.min(l.lineas.len().saturating_sub(1));
+                antes != l.lineas.len()
+            }
+            _ => false,
         }
     }
 
@@ -324,7 +738,7 @@ impl Estado {
             } else {
                 a.ahora != a.inicio || !a.fresco
             };
-            if tocado {
+            if tocado && c.admite(&a.ahora) {
                 c.ahora.clone_from(&a.ahora);
                 c.fresco = a.fresco;
                 c.marcha = a.marcha;
@@ -332,6 +746,25 @@ impl Estado {
                 c.por_decir = a.por_decir;
             }
         }
+        for l in self.listas.iter_mut().filter(|l| l.propia()) {
+            if let Some(a) = antes
+                .listas
+                .iter()
+                .find(|a| a.nombre == l.nombre && a.propia())
+            {
+                l.clone_from(a);
+            }
+        }
+        if let Some(f) = &antes.vivo.foco {
+            if self
+                .campos
+                .iter()
+                .any(|c| c.nombre == *f && c.control.is_some())
+            {
+                self.vivo.foco = Some(f.clone());
+            }
+        }
+        self.vivo.raton = antes.vivo.raton;
         for p in &mut self.partidas {
             if let Some(a) = antes
                 .partidas
@@ -410,6 +843,9 @@ impl Estado {
         let Some(l) = self.listas.get(i) else {
             return false;
         };
+        if l.propia() {
+            return false;
+        }
         let (lineas, queja) = match crate::archivos::lineas(&l.de) {
             Ok(v) => (v, None),
             Err(e) => (Vec::new(), Some(e)),
@@ -442,7 +878,7 @@ impl Estado {
             c.ahora = reloj_escrito(segundos);
             return true;
         }
-        if valor.chars().count() > MAX_CAMPO {
+        if valor.chars().count() > MAX_CAMPO || !c.admite(valor) {
             return false;
         }
         c.ahora = valor.to_string();
@@ -492,7 +928,7 @@ impl Estado {
 
     /// Whether this scene has any field at all.
     pub fn hay(&self) -> bool {
-        !self.campos.is_empty()
+        !self.campos.is_empty() || self.listas.iter().any(Lista::propia)
     }
 
     /// What the field called `nombre` holds.
@@ -556,6 +992,9 @@ impl Estado {
             };
             return self.relee(i);
         }
+        if let Some(i) = self.listas.iter().position(|l| l.nombre == el.destino) {
+            return self.a_la_lista(i, a, &el.valor);
+        }
         // **Un `borra` apuntado a un tablero empieza otra partida**, que es lo
         // que esa palabra quiere decir de un juego: no hay nada que vaciar en
         // el, y «otra» es el unico boton que un juego acabado necesita.
@@ -575,6 +1014,27 @@ impl Estado {
         // that plainly does nothing.
         if c.reloj && !matches!(a, Accion::Cuenta | Accion::Borra) {
             return false;
+        }
+        // Un control solo puede quedar en algo que el sepa enseñar.
+        if let Some(suyo) = &c.control {
+            let v = match (suyo.clase(), a) {
+                (Some(Tipo::Entrada), _) => None,
+                (_, Accion::Borra) => Some(c.inicio.clone()),
+                (Some(Tipo::Interruptor | Tipo::Casilla), Accion::Alterna) => {
+                    Some(if c.ahora == SI { NO } else { SI }.to_string())
+                }
+                (Some(Tipo::Deslizador), Accion::Suma) => paso_de(&el.valor)
+                    .zip(paso_de(&c.ahora))
+                    .map(|(p, n)| suyo.en_su_paso((n + p) as f32)),
+                (Some(Tipo::Tira), Accion::Escribe) if c.admite(&el.valor) => {
+                    Some(el.valor.clone())
+                }
+                _ => return false,
+            };
+            if let Some(v) = v {
+                self.vivo.en_marcha = true;
+                return c.pon(v);
+            }
         }
         let cambio = aplica(c, a, &el.valor);
         c.por_decir |= cambio && !c.canal.is_empty();
@@ -687,6 +1147,8 @@ fn aplica(c: &mut Campo, a: Accion, valor: &str) -> bool {
         // la que puede pedir permiso para pisar un fichero y esperar la
         // respuesta sin dejar de dibujar. Aqui no cambia nada.
         Accion::Guarda => false,
+        // Tambien arriba: son de una lista.
+        Accion::Anade | Accion::Quita => false,
         Accion::Calcula => {
             // The one sum a scene can ask for, worked out by lunarrun's
             // own evaluator. A field that is not an expression is left
@@ -736,7 +1198,15 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
             let y1 = ys.fold(f32::NEG_INFINITY, f32::max);
             (x0, y0, x1 - x0, y1 - y0)
         }
-        Tipo::Campo | Tipo::Reloj | Tipo::Lista | Tipo::Juego => (el.x, el.y, el.ancho, el.alto),
+        Tipo::Campo
+        | Tipo::Reloj
+        | Tipo::Lista
+        | Tipo::Juego
+        | Tipo::Entrada
+        | Tipo::Interruptor
+        | Tipo::Casilla
+        | Tipo::Deslizador
+        | Tipo::Tira => (el.x, el.y, el.ancho, el.alto),
         Tipo::Texto => {
             // «y» is the baseline, as in SVG, so the letters stand above it;
             // a quarter of the cap height below is where the tails go.
@@ -757,13 +1227,28 @@ pub fn caja(el: &Elemento, est: &Estado) -> Option<(f32, f32, f32, f32)> {
 /// the `rect` that carries the action, and a label that swallowed the press
 /// would make every key on screen dead.
 pub fn pulsado<'a>(es: &'a Escena, est: &Estado, x: f32, y: f32) -> Option<&'a Elemento> {
-    es.elementos.iter().rev().find(|el| {
-        // Un tablero responde a una pulsacion aunque no lleve «accion»: lo que
-        // hace una casilla no cabe en la lista cerrada de acciones.
-        (el.accion().is_some() || el.clase() == Some(Tipo::Juego))
+    cual_se_pulsa(es, est, x, y).and_then(|n| es.elementos.get(n))
+}
+
+/// Lo mismo, diciendo cual es.
+fn cual_se_pulsa(es: &Escena, est: &Estado, x: f32, y: f32) -> Option<usize> {
+    // Un tablero responde a una pulsacion aunque no lleve «accion»: lo que hace
+    // una casilla no cabe en la lista cerrada de acciones. Y los controles
+    // tampoco la llevan: lo que hacen es suyo.
+    es.elementos.iter().rposition(|el| {
+        est.responde(el)
             && caja(el, est)
                 .is_some_and(|(cx, cy, w, h)| x >= cx && y >= cy && x <= cx + w && y <= cy + h)
     })
+}
+
+/// Los elementos que responden al raton, con su caja.
+pub fn los_que_responden<'a>(
+    es: &'a Escena,
+    est: &'a Estado,
+) -> impl Iterator<Item = (f32, f32, f32, f32)> + 'a {
+    let vivos = es.elementos.iter().filter(|el| est.responde(el));
+    vivos.filter_map(|el| caja(el, est))
 }
 
 /// **El elemento que se SEÑALO al pinchar en `(x, y)`**, por su sitio en la
@@ -784,9 +1269,10 @@ pub fn pulsado<'a>(es: &'a Escena, est: &Estado, x: f32, y: f32) -> Option<&'a E
 /// De arriba abajo, como `pulsado`, que es el orden en que se ven apilados.
 pub fn senalado(es: &Escena, est: &Estado, x: f32, y: f32) -> Option<usize> {
     es.elementos.iter().enumerate().rev().find_map(|(i, el)| {
-        caja(el, est)
-            .is_some_and(|(cx, cy, w, h)| x >= cx && y >= cy && x <= cx + w && y <= cy + h)
-            .then_some(i)
+        (est.se_ve(el)
+            && caja(el, est)
+                .is_some_and(|(cx, cy, w, h)| x >= cx && y >= cy && x <= cx + w && y <= cy + h))
+        .then_some(i)
     })
 }
 

@@ -228,6 +228,23 @@ pub enum Tipo {
     /// cannot come out without its channel, and the grammar is what makes both
     /// impossible to forget.
     Traza,
+    /// A box to WRITE in, with the keyboard.
+    ///
+    /// Los controles los pidio Moebius el 29-dic, «formas de WinUI con nuestro
+    /// estilo tecno»: el modelo nombra el control y Helios pone el aspecto, el
+    /// raton y el teclado (ver [`crate::controles`]). Un `campo` es una
+    /// pantalla, que solo se llena pulsando teclas dibujadas, y por eso una
+    /// lista de la compra salia sin sitio donde escribir.
+    Entrada,
+    /// A switch: on or off, with its label beside it.
+    Interruptor,
+    /// A tick box with its label beside it.
+    Casilla,
+    /// A value between two others, dragged along a rail.
+    Deslizador,
+    /// The titles of some «pestanas», in a row. Nobody writes one: it is what
+    /// [`crate::cajas`] makes of the box when it gives it a place.
+    Tira,
     Rect,
     Marco,
     Disco,
@@ -247,6 +264,11 @@ impl Tipo {
         Tipo::Lista,
         Tipo::Juego,
         Tipo::Traza,
+        Tipo::Entrada,
+        Tipo::Interruptor,
+        Tipo::Casilla,
+        Tipo::Deslizador,
+        Tipo::Tira,
         Tipo::Rect,
         Tipo::Marco,
         Tipo::Disco,
@@ -266,6 +288,11 @@ impl Tipo {
             Tipo::Lista => "lista",
             Tipo::Juego => "juego",
             Tipo::Traza => "traza",
+            Tipo::Entrada => "entrada",
+            Tipo::Interruptor => "interruptor",
+            Tipo::Casilla => "casilla",
+            Tipo::Deslizador => "deslizador",
+            Tipo::Tira => "tira",
             Tipo::Rect => "rect",
             Tipo::Marco => "marco",
             Tipo::Disco => "disco",
@@ -305,9 +332,14 @@ impl Tipo {
             // No «texto»: a clock starts at zero, and what it shows is
             // written by Helios, not chosen by the model.
             Tipo::Reloj => &["x", "y", "ancho", "alto", "nombre"],
-            // «de» goes last of the required ones: first what the box is and
-            // what it is called, then what it shows.
-            Tipo::Lista => &["x", "y", "ancho", "alto", "nombre", "de"],
+            // «de» is NOT required: while it was, a gemma4 asked for a
+            // shopping list invented a file that did not exist (29-dic). A
+            // list with no file is one that is filled in the window.
+            Tipo::Lista => &["x", "y", "ancho", "alto", "nombre"],
+            Tipo::Entrada | Tipo::Interruptor | Tipo::Casilla | Tipo::Tira => {
+                &["x", "y", "ancho", "alto", "nombre", "texto"]
+            }
+            Tipo::Deslizador => &["x", "y", "ancho", "alto", "nombre", "minimo", "maximo"],
             // «juego» goes last of the required ones, like «de» on a list:
             // first the box and what it is called, then WHICH game it is. The
             // name is required for the same reason a clock's is -- it is the
@@ -347,7 +379,11 @@ impl Tipo {
             // field holds goes out on it, and what comes in on it goes into
             // the field. Last, because it is decided after the display is.
             Tipo::Campo => &["tam", "color", "alfa", "canal"],
-            Tipo::Reloj | Tipo::Lista | Tipo::Juego => &["tam", "color", "alfa"],
+            Tipo::Reloj | Tipo::Juego | Tipo::Entrada | Tipo::Tira => &["tam", "color", "alfa"],
+            Tipo::Lista => &["de", "tam", "color", "alfa"],
+            // «valor» is where it starts: «si» on a switch, a number on a
+            // slider.
+            Tipo::Interruptor | Tipo::Casilla | Tipo::Deslizador => &["valor", "color", "alfa"],
             Tipo::Traza => &["maximo", "muestras", "grosor", "radio", "color", "alfa"],
             Tipo::Rect => &[
                 "radio", "color", "alfa", "giro", "centro", "vaiven", "amplitud", "periodo",
@@ -395,7 +431,13 @@ impl Tipo {
             // round.
             | Tipo::Juego
             // Una traza es una lectura, como una grafica.
-            | Tipo::Traza => &[],
+            | Tipo::Traza
+            // Lo que hacen al tocarlos lo pone Helios.
+            | Tipo::Entrada
+            | Tipo::Interruptor
+            | Tipo::Casilla
+            | Tipo::Deslizador
+            | Tipo::Tira => &[],
             // A key is never a field -- a field is a «texto» -- so it is not
             // offered a «nombre» it could do nothing with.
             Tipo::Boton => &CONTROL[1..],
@@ -473,10 +515,15 @@ pub enum Accion {
     /// fichero nuevo no se lleva nada por delante, y pisar uno que ya esta si.
     /// Quien pregunta es la ventana, no esto.
     Guarda,
+    /// Put what an `entrada` holds at the end of the `lista` in `destino`, and
+    /// empty the `entrada` for the next one.
+    Anade,
+    /// Take the ticked lines off the `lista` in `destino`.
+    Quita,
 }
 
 impl Accion {
-    pub const ALL: [Accion; 9] = [
+    pub const ALL: [Accion; 11] = [
         Accion::Escribe,
         Accion::Borra,
         Accion::Retrocede,
@@ -486,6 +533,8 @@ impl Accion {
         Accion::Cuenta,
         Accion::Relee,
         Accion::Guarda,
+        Accion::Anade,
+        Accion::Quita,
     ];
 
     pub fn nombre(self) -> &'static str {
@@ -499,11 +548,18 @@ impl Accion {
             Accion::Cuenta => "cuenta",
             Accion::Relee => "relee",
             Accion::Guarda => "guarda",
+            Accion::Anade => "anade",
+            Accion::Quita => "quita",
         }
     }
 
     pub fn de(nombre: &str) -> Option<Accion> {
         Accion::ALL.into_iter().find(|a| a.nombre() == nombre)
+    }
+
+    /// Las que apuntan a una lista y no a un campo.
+    pub fn es_de_lista(self) -> bool {
+        matches!(self, Accion::Relee | Accion::Anade | Accion::Quita)
     }
 
     /// What it does, for the instruction the model is given.
@@ -529,6 +585,11 @@ impl Accion {
                 "writes what the field «destino» holds into the file «de» (overwriting one \
                  that is already there asks first)"
             }
+            Accion::Anade => {
+                "puts what is written in the «entrada» named in «valor» at the end of the \
+                 «lista» called «destino», and empties the «entrada»"
+            }
+            Accion::Quita => "takes the ticked lines off the «lista» called «destino»",
         }
     }
 }
@@ -627,6 +688,14 @@ pub struct Elemento {
     /// `fila`, `columna`, `rejilla`: pixels around the children.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub margen: Option<f32>,
+    /// `deslizador`: the value at its left end; `maximo` is the right one.
+    #[serde(skip_serializing_if = "es_nada")]
+    pub minimo: f32,
+    /// Which page this belongs to: the `nombre` of some «pestanas» and the
+    /// title of the one it is in. Empty for what is always in view. Written by
+    /// [`crate::cajas`], never by the model.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pagina: Vec<String>,
     /// What a box holds, in order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hijos: Vec<Elemento>,
@@ -640,6 +709,15 @@ pub struct Elemento {
 fn es_cero(n: &u32) -> bool {
     *n == 0
 }
+
+fn es_nada(n: &f32) -> bool {
+    *n == 0.0
+}
+
+/// Lo que guarda un interruptor encendido, y lo que guarda apagado. Es lo que
+/// pone su hueco en un texto.
+pub const SI: &str = "si";
+pub const NO: &str = "no";
 
 impl Elemento {
     /// The shape this element is, as a type.
@@ -710,6 +788,11 @@ impl Elemento {
             | Tipo::Lista
             | Tipo::Juego
             | Tipo::Traza
+            | Tipo::Entrada
+            | Tipo::Interruptor
+            | Tipo::Casilla
+            | Tipo::Deslizador
+            | Tipo::Tira
             | Tipo::Boton
             | Tipo::Rect
             | Tipo::Barra
@@ -758,8 +841,51 @@ impl Elemento {
         match self.clase() {
             Some(Tipo::Campo) | Some(Tipo::Reloj) => true,
             Some(Tipo::Texto) => !self.nombre.is_empty(),
-            _ => false,
+            _ => self.es_control(),
         }
+    }
+
+    /// Si es uno de los controles que se tocan solos, sin «accion».
+    pub fn es_control(&self) -> bool {
+        matches!(
+            self.clase(),
+            Some(Tipo::Entrada | Tipo::Interruptor | Tipo::Casilla | Tipo::Deslizador | Tipo::Tira)
+        )
+    }
+
+    /// Lo que un campo guarda al abrir la ventana.
+    pub fn inicio(&self) -> String {
+        match self.clase() {
+            // Su «texto» es la pista gris de cuando esta vacia.
+            Some(Tipo::Entrada) => String::new(),
+            Some(Tipo::Interruptor | Tipo::Casilla) => {
+                let v = self.valor.trim().to_lowercase();
+                let no = ["", NO, "0", "off", "false", "apagado"].contains(&v.as_str());
+                if no { NO } else { SI }.into()
+            }
+            Some(Tipo::Deslizador) => {
+                let v = paso_de(&self.valor).unwrap_or(f64::from(self.minimo));
+                self.en_su_paso(v as f32)
+            }
+            Some(Tipo::Tira) => self.titulos().next().unwrap_or("").to_string(),
+            _ => self.texto.clone(),
+        }
+    }
+
+    /// Los titulos de una tira de pestañas.
+    pub fn titulos(&self) -> impl Iterator<Item = &str> {
+        self.texto.split('\n')
+    }
+
+    /// Un valor de este deslizador, dentro de sus dos extremos y en numeros
+    /// redondos: de uno en uno si hay sitio, y si no en centesimas del total.
+    pub fn en_su_paso(&self, v: f32) -> String {
+        let largo = self.maximo - self.minimo;
+        let paso = if largo >= 10.0 { 1.0 } else { largo / 100.0 };
+        let v = v.clamp(self.minimo, self.maximo.max(self.minimo));
+        let v = self.minimo + ((v - self.minimo) / paso.max(f32::MIN_POSITIVE)).round() * paso;
+        let v = format!("{v:.2}");
+        v.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
@@ -972,7 +1098,8 @@ impl Escena {
     /// tecla repetida que se quitara despues dejaria su hueco en la rejilla.
     fn sanea_el_arbol(&mut self) -> (Escena, Vec<String>) {
         let mut arbol = std::mem::take(&mut self.elementos);
-        let subida = crate::cajas::la_pantalla_de_un_teclado(&mut arbol);
+        let mut subida = crate::cajas::la_pantalla_de_un_teclado(&mut arbol);
+        subida.extend(crate::cajas::nombra_las_pestanas(&mut arbol));
         self.elementos = crate::cajas::hojas(&arbol);
         let mut dicho = self.sanea(false);
         dicho.extend(subida);
@@ -1026,6 +1153,7 @@ impl Escena {
             }
         }
         dicho.extend(self.nombres_sin_repetir());
+        dicho.extend(self.listas_que_se_llenan());
         dicho.extend(self.la_tecla_de_sumar());
         dicho.extend(self.teclas_repetidas());
         // **Hasta que no se caiga nada mas.** Un elemento que se quita puede
@@ -1092,7 +1220,7 @@ impl Escena {
             };
             for el in els.iter_mut().filter_map(|e| e.as_object_mut()) {
                 let tipo = el.get("tipo").and_then(|t| t.as_str()).unwrap_or("");
-                let caja = crate::cajas::CAJAS.contains(&tipo);
+                let caja = crate::cajas::es_nombre_de_caja(tipo);
                 let dentro = tipo == crate::cajas::DIBUJO;
                 *el = std::mem::take(el)
                     .into_iter()
@@ -1120,6 +1248,42 @@ impl Escena {
         self.elementos
             .iter()
             .find(|el| el.accion().is_some() && !otra.elementos.iter().any(|o| hace(o) == hace(el)))
+    }
+
+    /// Una lista a la que se le añade o se le quita es de la ventana, no de un
+    /// fichero: el que dijera se pisaria al releerlo, y casi siempre es uno que
+    /// el modelo se ha inventado.
+    fn listas_que_se_llenan(&mut self) -> Vec<String> {
+        let llenan: Vec<String> = (self.elementos.iter())
+            .filter(|el| matches!(el.accion(), Some(Accion::Anade | Accion::Quita)))
+            .map(|el| el.destino.trim().to_string())
+            .collect();
+        let mut dicho = Vec::new();
+        let una = self
+            .elementos
+            .iter()
+            .filter(|el| el.clase() == Some(Tipo::Lista));
+        let sola = una.count() == 1 && !llenan.is_empty();
+        for el in &mut self.elementos {
+            if el.clase() == Some(Tipo::Lista)
+                && !el.de.is_empty()
+                && (sola || llenan.contains(&el.nombre))
+            {
+                dicho.push(format!(
+                    "«{}» is filled in the window, so it does not read «{}»",
+                    el.nombre, el.de
+                ));
+                el.de.clear();
+            }
+        }
+        // Y sin fichero no hay nada que releer: esa tecla no haria nada.
+        let propias: Vec<String> = (self.elementos.iter())
+            .filter(|el| el.clase() == Some(Tipo::Lista) && el.de.trim().is_empty())
+            .map(|el| el.nombre.clone())
+            .collect();
+        self.elementos
+            .retain(|el| el.accion() != Some(Accion::Relee) || !propias.contains(&el.destino));
+        dicho
     }
 
     /// Dos teclas que ponen lo mismo y hacen lo mismo son una de mas.
@@ -1394,7 +1558,7 @@ impl Escena {
             .elementos
             .iter()
             // Un «relee» apunta a una lista, no a una pantalla que falte.
-            .filter(|el| el.accion().is_some_and(|a| a != Accion::Relee))
+            .filter(|el| el.accion().is_some_and(|a| !a.es_de_lista()))
             .map(|el| el.destino.trim().to_string())
             .filter(|d| !d.is_empty() && !suyos.contains(d) && !listas.contains(d))
             .fold(Vec::new(), |mut v, d| {
@@ -1462,14 +1626,30 @@ impl Escena {
                 el.giro = 0.0;
                 el.vaiven.clear();
             }
-            if el.accion() == Some(Accion::Relee) {
+            if let Some(a) = el.accion().filter(|a| a.es_de_lista()) {
+                // Con una lista sola no hay nada que adivinar.
+                if a != Accion::Relee
+                    && listas.len() == 1
+                    && !listas.contains(&el.destino.trim().to_string())
+                {
+                    dicho.push(format!(
+                        "element {n} aimed its «accion» at «{}» and now aims at «{}»",
+                        el.destino, listas[0]
+                    ));
+                    el.destino.clone_from(&listas[0]);
+                }
                 // Un «relee» que no apunta a ninguna lista no tiene a donde
                 // apuntar: lo que se quita es la accion, no el elemento, igual
                 // que con un hueco desconocido.
                 if !listas.contains(&el.destino.trim().to_string()) {
                     dicho.push(format!(
-                        "element {n} wanted to reread «{}», which is no «lista» of this \
+                        "element {n} wanted to {} «{}», which is no «lista» of this \
                          scene, so it does nothing now",
+                        if a == Accion::Relee {
+                            "reread"
+                        } else {
+                            "change"
+                        },
                         el.destino
                     ));
                     el.accion.clear();
@@ -1479,7 +1659,10 @@ impl Escena {
             }
             // Un «borra» que apunta a un tablero esta bien puesto: es «otra
             // partida».
-            if el.accion() == Some(Accion::Borra) && juegos.contains(&el.destino.trim().to_string())
+            // Y el que apunta a una lista la vacia.
+            let suyo = el.destino.trim().to_string();
+            if el.accion() == Some(Accion::Borra)
+                && (juegos.contains(&suyo) || listas.contains(&suyo))
             {
                 continue;
             }
@@ -1683,21 +1866,23 @@ impl Escena {
         }
         for (i, el) in self.elementos.iter().enumerate() {
             let Some(a) = el.accion() else { continue };
-            let hay = if a == Accion::Relee {
+            let hay = if a.es_de_lista() {
                 listas.contains(&el.destino)
             } else {
                 suyos.iter().any(|(n, _)| *n == el.destino)
                     // Un «borra» puede apuntar a un tablero: es «otra
                     // partida», el unico boton que un juego acabado necesita.
-                    || (a == Accion::Borra && juegos.contains(&el.destino))
+                    // Y a una lista de la ventana, que es vaciarla.
+                    || (a == Accion::Borra
+                        && (juegos.contains(&el.destino) || listas.contains(&el.destino)))
             };
             if !hay {
                 return Err(format!(
                     "element {i}: «{}» is not {} of this scene",
                     el.destino,
                     match a {
-                        Accion::Relee => "a «lista»",
-                        Accion::Borra => "a field or a «juego»",
+                        _ if a.es_de_lista() => "a «lista»",
+                        Accion::Borra => "a field, a «lista» or a «juego»",
                         _ => "a field",
                     }
                 ));
@@ -1712,7 +1897,7 @@ impl Escena {
         self.elementos
             .iter()
             .filter(|el| el.es_campo())
-            .map(|el| (el.nombre.clone(), el.texto.clone()))
+            .map(|el| (el.nombre.clone(), el.inicio()))
             .collect()
     }
 
@@ -1730,7 +1915,7 @@ impl Escena {
         // Un tablero no lleva «accion» y se pulsa: ver `estado::pulsado`.
         self.elementos
             .iter()
-            .any(|el| el.accion().is_some() || el.clase() == Some(Tipo::Juego))
+            .any(|el| el.accion().is_some() || el.clase() == Some(Tipo::Juego) || el.es_control())
     }
 
     /// Whether anything in the scene moves. A still scene is drawn once and
@@ -1960,11 +2145,36 @@ fn revisar_elemento(el: &Elemento, campos: &[String]) -> Result<(), String> {
             if el.nombre.trim().is_empty() {
                 return Err("a «lista» needs a «nombre», so a key can refresh it".into());
             }
-            crate::archivos::resuelve(&el.de)?;
+            if !el.de.trim().is_empty() {
+                crate::archivos::resuelve(&el.de)?;
+            }
             positivo("ancho", el.ancho)?;
             positivo("alto", el.alto)?;
             if el.tam != 0.0 && !(MIN_TAM..=MAX_TAM).contains(&el.tam) {
                 return Err(format!("«tam» is {}, outside {MIN_TAM}..{MAX_TAM}", el.tam));
+            }
+        }
+        Tipo::Entrada | Tipo::Interruptor | Tipo::Casilla | Tipo::Deslizador | Tipo::Tira => {
+            if el.nombre.trim().is_empty() {
+                return Err(format!(
+                    "a «{}» needs a «nombre» to keep its value under",
+                    t.nombre()
+                ));
+            }
+            positivo("ancho", el.ancho)?;
+            positivo("alto", el.alto)?;
+            if el.texto.chars().count() > 240 {
+                return Err("«texto» is longer than 240 characters".into());
+            }
+            if t == Tipo::Deslizador {
+                finito("minimo", el.minimo)?;
+                finito("maximo", el.maximo)?;
+                if el.maximo <= el.minimo {
+                    return Err(format!(
+                        "a «deslizador» from {} to {} has nowhere to go",
+                        el.minimo, el.maximo
+                    ));
+                }
             }
         }
         Tipo::Rect | Tipo::Marco | Tipo::Barra | Tipo::Grafica => {
@@ -2448,6 +2658,7 @@ pub fn lee_no_se(bruto: &str) -> Option<Rendicion> {
 fn formas(cuales: &[Tipo]) -> Vec<serde_json::Value> {
     cuales
         .iter()
+        .filter(|t| **t != Tipo::Tira)
         .map(|t| {
             let sobran = [t.opcionales(), t.control()].concat();
             objeto(t.nombre(), t.obligatorios(), &sobran, None)
@@ -2527,6 +2738,8 @@ pub fn campos_de_caja(tipo: &str) -> (&'static [&'static str], &'static [&'stati
             &["color", "radio", "hueco", "margen", "ocupa"],
         ),
         crate::cajas::DIBUJO => (&[], &["ocupa"]),
+        crate::cajas::PESTANAS => (&["nombre"], &[]),
+        crate::cajas::PESTANA => (&["texto"], &["hueco"]),
         _ => (&[], &["color", "radio", "hueco", "margen", "ocupa"]),
     }
 }
@@ -2555,6 +2768,26 @@ fn cajas(hondo: usize, tope: usize) -> Vec<serde_json::Value> {
             objeto(c, no, si, Some(lista(hijos)))
         })
         .collect()
+}
+
+/// Las cajas que pueden ir arriba del todo: las de siempre y las pestañas, que
+/// reparten la ventana entera y dentro de otra caja no harian mas que liar.
+fn cajas_de_arriba(tope: usize) -> Vec<serde_json::Value> {
+    let hondo = crate::cajas::HONDO;
+    let mut v = cajas(hondo, tope);
+    let mut dentro = hojas_de_caja();
+    dentro.extend(cajas(hondo - 1, tope));
+    let (no, si) = campos_de_caja(crate::cajas::PESTANA);
+    let hojas = serde_json::json!({
+        "type": "array", "minItems": 1, "maxItems": tope, "items": { "anyOf": dentro }
+    });
+    let una = objeto(crate::cajas::PESTANA, no, si, Some(hojas));
+    let (no, si) = campos_de_caja(crate::cajas::PESTANAS);
+    let todas = serde_json::json!({
+        "type": "array", "minItems": 2, "maxItems": crate::cajas::MAX_PESTANAS, "items": una
+    });
+    v.push(objeto(crate::cajas::PESTANAS, no, si, Some(todas)));
+    v
 }
 
 /// **La gramatica con la que se le pide UN SOLO elemento**, el que se señalo.
@@ -2591,7 +2824,7 @@ pub fn esquema_de(tope: usize) -> serde_json::Value {
         "anyOf": [
             {
                 "type": "array", "minItems": 1, "maxItems": tope,
-                "items": { "anyOf": cajas(crate::cajas::HONDO, tope) }
+                "items": { "anyOf": cajas_de_arriba(tope) }
             },
             {
                 "type": "array", "minItems": 1, "maxItems": tope,

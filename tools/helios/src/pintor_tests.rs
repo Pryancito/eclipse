@@ -624,6 +624,7 @@ fn un_boton_pinta_su_rotulo_dentro() {
             ancho: 100.0,
             alto: 60.0,
             texto: texto.into(),
+            color: "#ffffff".into(),
             alfa: 1.0,
             ..Default::default()
         }],

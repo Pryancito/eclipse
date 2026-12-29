@@ -22,15 +22,29 @@ pub const REJILLA: &str = "rejilla";
 /// cosa: un reloj de agujas encima de sus botones.
 pub const DIBUJO: &str = "dibujo";
 
-/// Todas, en el orden en que se le cuentan al modelo.
+/// Las que valen a cualquier altura, en el orden en que se le cuentan al
+/// modelo.
 pub const CAJAS: [&str; 4] = [COLUMNA, FILA, REJILLA, DIBUJO];
+/// Varias paginas en el mismo sitio, con sus titulos encima. Solo arriba del
+/// todo, y dentro solo lleva [`PESTANA`].
+pub const PESTANAS: &str = "pestanas";
+/// Una de esas paginas: una columna con titulo.
+pub const PESTANA: &str = "pestana";
+pub const MAX_PESTANAS: usize = 6;
+/// Las paginas de unas pestañas, una encima de otra. Es de aqui dentro: nadie
+/// la escribe.
+const PAGINAS: &str = "paginas";
 
 /// Las formas que se ponen dentro de una caja diciendo solo que son: el sitio
 /// y el tamaño los pone Helios.
-pub const HOJAS: [Tipo; 9] = [
+pub const HOJAS: [Tipo; 13] = [
     Tipo::Texto,
     Tipo::Campo,
     Tipo::Boton,
+    Tipo::Entrada,
+    Tipo::Interruptor,
+    Tipo::Casilla,
+    Tipo::Deslizador,
     Tipo::Reloj,
     Tipo::Lista,
     Tipo::Juego,
@@ -61,7 +75,10 @@ const MARGEN: f32 = 20.0;
 /// El margen de una caja con color, que es una tarjeta: sin el, lo de dentro
 /// tocaria su borde.
 const MARGEN_TARJETA: f32 = 14.0;
-const RADIO: f32 = 10.0;
+/// Las esquinas de una tarjeta y las de un control, las de WinUI 3
+/// (`OverlayCornerRadius` y `ControlCornerRadius`).
+const RADIO_TARJETA: f32 = 8.0;
+const RADIO: f32 = 4.0;
 /// Lo que mide una linea de texto respecto de su letra.
 const LINEA: f32 = 1.35;
 /// Un texto mas largo que esto se parte en lineas en vez de ensanchar la
@@ -74,7 +91,36 @@ const ANCHO_MINIMO: f32 = 220.0;
 
 /// Si este elemento es una caja.
 pub fn es_caja(el: &Elemento) -> bool {
-    CAJAS.contains(&el.tipo.as_str())
+    es_nombre_de_caja(&el.tipo)
+}
+
+pub fn es_nombre_de_caja(tipo: &str) -> bool {
+    CAJAS.contains(&tipo) || [PESTANAS, PESTANA, PAGINAS].contains(&tipo)
+}
+
+/// Unas pestañas guardan cual esta abierta bajo su nombre, asi que necesitan
+/// uno que no lleve nadie mas, y cada pagina un titulo distinto.
+pub fn nombra_las_pestanas(els: &mut [Elemento]) -> Vec<String> {
+    let mut cogidos: Vec<String> = hojas(els).into_iter().map(|h| h.nombre).collect();
+    let mut dicho = Vec::new();
+    for el in els.iter_mut().filter(|el| el.tipo == PESTANAS) {
+        let suyo = el.nombre.trim().to_string();
+        if suyo.is_empty() || cogidos.contains(&suyo) {
+            el.nombre = escena::nombre_libre(PESTANAS, &cogidos);
+            dicho.push(format!("some «pestanas» are now called «{}»", el.nombre));
+        }
+        cogidos.push(el.nombre.clone());
+        let mut titulos: Vec<String> = Vec::new();
+        for (n, p) in el.hijos.iter_mut().enumerate() {
+            let limpio = p.texto.split_whitespace().collect::<Vec<_>>().join(" ");
+            p.texto = limpio.chars().take(24).collect();
+            if p.texto.is_empty() || titulos.contains(&p.texto) {
+                p.texto = format!("{} {}", p.texto, n + 1).trim().to_string();
+            }
+            titulos.push(p.texto.clone());
+        }
+    }
+    dicho
 }
 
 /// Si hay alguna caja que colocar.
@@ -331,15 +377,23 @@ fn natural(el: &Elemento) -> (f32, f32) {
         Some(Tipo::Boton) => {
             let t = tam(20.0);
             // Entre 0.8 y 0.5, que es lo que el pintor deja al rotulo.
-            let h = (t / 0.5).max(48.0);
-            ((n * t / 0.8).ceil().max(h), h)
+            let h = (t / 0.5).max(40.0);
+            ((n * t / 0.8).ceil().max(48.0), h)
+        }
+        Some(Tipo::Entrada) => (240.0, (tam(16.0) / 0.4).max(36.0)),
+        Some(Tipo::Interruptor) => (n * 16.0 + 52.0, 32.0),
+        Some(Tipo::Casilla) => (n * 16.0 + 30.0, 32.0),
+        Some(Tipo::Deslizador) => (220.0, 32.0),
+        Some(Tipo::Tira) => {
+            let letras = el.titulos().map(crate::controles::ancho_de_titulo);
+            (letras.sum(), 36.0)
         }
         Some(Tipo::Campo) => {
             let t = tam(30.0);
             ((n * t / 0.8).ceil().max(180.0), (t / 0.5).max(56.0))
         }
         Some(Tipo::Reloj) => (220.0, (tam(36.0) / 0.5).max(56.0)),
-        Some(Tipo::Lista) => (240.0, tam(16.0) * 1.4 * 7.0),
+        Some(Tipo::Lista) => (260.0, tam(16.0) * 14.0),
         Some(Tipo::Juego) => (260.0, 260.0),
         Some(Tipo::Barra) => (200.0, 18.0),
         Some(Tipo::Grafica | Tipo::Traza) => (260.0, 100.0),
@@ -356,6 +410,8 @@ fn natural(el: &Elemento) -> (f32, f32) {
     // en lo que lleva letras.
     match el.clase() {
         Some(Tipo::Boton | Tipo::Campo | Tipo::Reloj) => (suyo(el.ancho, w), suyo(el.alto, h)),
+        // Un control es del alto de un control.
+        _ if el.es_control() => (suyo(el.ancho, w), h),
         _ => (
             if el.ancho > 0.0 {
                 suyo(el.ancho, 1.0)
@@ -371,7 +427,9 @@ fn natural(el: &Elemento) -> (f32, f32) {
 fn crece(el: &Elemento) -> f32 {
     match el.tipo.as_str() {
         REJILLA => 1.0,
-        FILA | COLUMNA => el.hijos.iter().map(crece).fold(0.0, f32::max),
+        FILA | COLUMNA | PESTANAS | PESTANA | PAGINAS => {
+            el.hijos.iter().map(crece).fold(0.0, f32::max)
+        }
         _ => match el.clase() {
             Some(Tipo::Lista | Tipo::Juego | Tipo::Traza | Tipo::Grafica) => 1.0,
             _ => 0.0,
@@ -436,6 +494,30 @@ impl Arbol {
 
     /// `en` es la caja que lo lleva, con las casillas que le tocan.
     fn nodo(&mut self, el: &Elemento, en: Option<(&Elemento, usize)>) -> NodeId {
+        if el.tipo == PESTANAS {
+            // Los titulos encima y las paginas debajo, todas en el mismo sitio.
+            let titulos: Vec<&str> = el.hijos.iter().map(|p| p.texto.as_str()).collect();
+            let tira = Elemento {
+                tipo: Tipo::Tira.nombre().into(),
+                nombre: el.nombre.clone(),
+                texto: titulos.join("\n"),
+                alfa: 1.0,
+                ..Elemento::default()
+            };
+            let paginas = Elemento {
+                tipo: PAGINAS.into(),
+                nombre: el.nombre.clone(),
+                hijos: el.hijos.clone(),
+                ..Elemento::default()
+            };
+            let todo = Elemento {
+                tipo: COLUMNA.into(),
+                hijos: vec![tira, paginas],
+                hueco: Some(MARGEN_TARJETA),
+                ..Elemento::default()
+            };
+            return self.nodo(&todo, en);
+        }
         let mut s = Style::default();
         let dentro_de = en.map_or(COLUMNA, |(c, _)| c.tipo.as_str());
         let casillas_mias = en.map_or(1, |(_, n)| n);
@@ -445,7 +527,15 @@ impl Arbol {
                     en.is_some_and(|(c, _)| c.hijos.iter().all(|h| h.clase() == Some(Tipo::Texto)));
                 let texto = el.clase() == Some(Tipo::Texto);
                 // Un rotulo ocupa lo suyo y lo de al lado se reparte el resto.
-                s.flex_grow = if texto && !solo_textos {
+                // Y al lado de una caja de escribir, un boton tambien: el sitio
+                // es para lo que se escribe.
+                let con_entrada = en.is_some_and(|(c, _)| {
+                    c.hijos
+                        .iter()
+                        .any(|h| matches!(h.clase(), Some(Tipo::Entrada | Tipo::Deslizador)))
+                });
+                let boton = el.clase() == Some(Tipo::Boton);
+                s.flex_grow = if (texto && !solo_textos) || (boton && con_entrada) {
                     0.0
                 } else {
                     el.ocupa.max(1) as f32
@@ -462,6 +552,10 @@ impl Arbol {
                     start: span(casillas_mias as u16),
                     end: auto(),
                 };
+            }
+            PAGINAS => {
+                s.grid_column = line(1);
+                s.grid_row = line(1);
             }
             _ => s.flex_grow = crece(el),
         }
@@ -521,6 +615,11 @@ impl Arbol {
                 s.display = Display::Grid;
                 s.grid_template_columns = vec![fr(1.0); columnas];
                 s.grid_auto_rows = vec![fr(1.0)];
+            }
+            PAGINAS => {
+                s.display = Display::Grid;
+                s.grid_template_columns = vec![fr(1.0)];
+                s.grid_template_rows = vec![fr(1.0)];
             }
             tipo => {
                 s.display = Display::Flex;
@@ -609,21 +708,46 @@ impl Arbol {
             let mut fondo = fondo;
             if let Some(c) = escena::color(&el.color) {
                 fondo = c;
-                v.push(Elemento {
+                // El filo de un pixel de una tarjeta de WinUI: la misma forma
+                // debajo, un poco mas clara.
+                let filo = crate::controles::filo_de_tarjeta(c, frente);
+                let forma = Elemento {
                     tipo: Tipo::Rect.nombre().into(),
                     color: el.color.clone(),
-                    radio: if el.radio > 0.0 { el.radio } else { RADIO },
+                    radio: if el.radio > 0.0 {
+                        el.radio
+                    } else {
+                        RADIO_TARJETA
+                    },
                     alfa: 1.0,
                     x,
                     y,
                     ancho: w,
                     alto: h,
                     ..Elemento::default()
+                };
+                v.push(Elemento {
+                    color: format!("#{:02x}{:02x}{:02x}", filo.0, filo.1, filo.2),
+                    ..forma.clone()
+                });
+                v.push(Elemento {
+                    x: x + 1.0,
+                    y: y + 1.0,
+                    ancho: (w - 2.0).max(1.0),
+                    alto: (h - 2.0).max(1.0),
+                    radio: (forma.radio - 1.0).max(0.0),
+                    ..forma
                 });
             }
             let de_aqui = v.len();
-            for hijo in self.t.children(id).expect("sus hijos") {
-                self.aplana(hijo, (x, y), (fondo, frente), v);
+            for (n, hijo) in self.t.children(id).expect("sus hijos").iter().enumerate() {
+                let suyos = v.len();
+                self.aplana(*hijo, (x, y), (fondo, frente), v);
+                if el.tipo == PAGINAS {
+                    for s in &mut v[suyos..] {
+                        s.pagina = vec![el.nombre.clone(), el.hijos[n].texto.clone()];
+                    }
+                }
             }
             iguala_los_rotulos(&mut v[de_aqui..]);
             return;
@@ -631,7 +755,7 @@ impl Arbol {
         let mut el = el.clone();
         (el.x, el.y, el.ancho, el.alto) = (x, y, w, h);
         match el.clase() {
-            Some(Tipo::Boton) if el.radio == 0.0 => el.radio = RADIO.min(h / 4.0),
+            Some(Tipo::Boton) if el.radio == 0.0 => el.radio = RADIO,
             Some(Tipo::Boton) => el.radio = el.radio.min(h / 2.0),
             Some(Tipo::Texto) => {
                 que_se_lea_sobre(&mut el, fondo, frente);
@@ -653,6 +777,7 @@ impl Arbol {
                 return;
             }
             Some(Tipo::Juego) => {}
+            _ if el.es_control() => {}
             _ => que_se_lea_sobre(&mut el, fondo, frente),
         }
         v.push(el);
@@ -747,8 +872,10 @@ fn iguala_los_rotulos(els: &mut [Elemento]) {
     let Some(menor) = teclas().map(suya).reduce(f32::min) else {
         return;
     };
-    // Sin crecer con la ventana hasta parecer un cartel.
-    let menor = menor.min(34.0);
+    // Sin crecer con la ventana hasta parecer un cartel, y una palabra va del
+    // tamaño del resto de las palabras de la ventana: grande es una tecla.
+    let palabra = teclas().any(|el| el.texto.chars().count() > 3);
+    let menor = menor.min(if palabra { 17.0 } else { 34.0 });
     for el in els {
         if el.clase() == Some(Tipo::Boton) && el.tam == 0.0 {
             el.tam = menor;

@@ -131,10 +131,7 @@ pub fn donde_se_pulsa(
     es: &crate::escena::Escena,
     est: &crate::estado::Estado,
 ) -> Vec<(i32, i32, i32, i32)> {
-    es.elementos
-        .iter()
-        .filter(|el| el.accion().is_some() || el.clase() == Some(crate::escena::Tipo::Juego))
-        .filter_map(|el| crate::estado::caja(el, est))
+    crate::estado::los_que_responden(es, est)
         .map(|(x, y, w, h)| {
             (
                 x.floor() as i32,

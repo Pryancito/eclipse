@@ -21,6 +21,7 @@
 //!                              needed, which is how a scene is checked on a
 //!                              machine with no screen.
 //!   helios --instante SEGUNDOS which frame of the animation --dump renders
+//!   helios --clic X,Y, --raton X,Y, --teclea TEXTO  use it before --dump
 //!   helios --estado            what the server says
 //!   helios --cache             the words the cache holds
 //!   helios --olvidar PALABRA   forget one word, so the next ask composes anew
@@ -43,7 +44,7 @@ use lunarbar::draw::{Canvas, Rgb};
 use lunarbar::fill_guard;
 use lunarbar::i18n::{Key, Lang};
 use lunarbar::keys::{
-    key_char, BTN_LEFT, KEY_BACKSPACE_WL, KEY_ENTER_WL, KEY_ESC_WL, KEY_KPENTER_WL,
+    key_char, BTN_LEFT, KEY_BACKSPACE_WL, KEY_ENTER_WL, KEY_ESC_WL, KEY_KPENTER_WL, KEY_TAB_WL,
 };
 use lunarbar::look::Look;
 use lunarbar::proc::{map_shm_pool, pool_geometry};
@@ -444,6 +445,7 @@ fn ayuda() {
     eprintln!(
         "usage: helios [--palabra PALABRA | --ventana FICHERO]\n\
                        [--dump SALIDA[:WxH]] [--instante SEGUNDOS]\n\
+                       [--clic X,Y] [--raton X,Y] [--teclea TEXTO]\n\
                        [--widget RINCON] [--estado | --cache | --olvidar PALABRA | --gpu]\n\
          \n\
          With no argument it opens the box: type a word and its window appears."
@@ -622,6 +624,7 @@ fn main() {
     let mut fichero: Option<String> = None;
     let mut volcado: Option<String> = None;
     let mut instante = 0.0f32;
+    let mut gestos: Vec<(String, String)> = Vec::new();
     let mut creciendo = false;
     let mut de_paso = false;
     let mut de_nuevo = false;
@@ -643,6 +646,7 @@ fn main() {
             "--ventana" => fichero = Some(valor()),
             "--dump" => volcado = Some(valor()),
             "--instante" => instante = valor().parse().unwrap_or(0.0),
+            "--clic" | "--raton" | "--teclea" => gestos.push((a.to_string(), valor())),
             // La ventana nace con la primera zona y sigue mirando su fichero:
             // ver `Caja::crece`.
             "--creciendo" => creciendo = true,
@@ -753,7 +757,7 @@ fn main() {
             }
         };
         if let Some(v) = volcado {
-            return volcar(&es, Escena::arbol(&j).as_ref(), &v, instante);
+            return volcar(&es, Escena::arbol(&j).as_ref(), &v, instante, &gestos);
         }
         // `--salida` es «dame la escena y no abras nada»: es como una ventana
         // pide la suya afinada, sin que aparezca una segunda ventana.
@@ -865,7 +869,13 @@ fn listar_cache() {
 ///
 /// The scene's own size by default, because a scene checked at another size is
 /// not the scene that was composed.
-fn volcar(es: &Escena, arbol: Option<&Escena>, arg: &str, instante: f32) {
+fn volcar(
+    es: &Escena,
+    arbol: Option<&Escena>,
+    arg: &str,
+    instante: f32,
+    gestos: &[(String, String)],
+) {
     let (ruta, w, h) = partir_volcado(arg, es.ancho as usize, es.alto as usize);
     // Como la ventana a ese tamaño, no la escena en la esquina de un lienzo.
     let es = &a_medida(es, arbol, w as u32, h as u32);
@@ -885,6 +895,32 @@ fn volcar(es: &Escena, arbol: Option<&Escena>, arg: &str, instante: f32) {
     m.simular(instante, 60.0);
     let mut est = Estado::nueva(es);
     est.lee_los_archivos();
+    // Usar la ventana antes de mirarla: es como se ve un control pulsado, o una
+    // lista con cosas, en una maquina sin escritorio.
+    for (que, valor) in gestos {
+        if que == "--teclea" {
+            est.teclea(es, helios::estado::Tecleo::Letras(valor));
+            continue;
+        }
+        let punto = valor
+            .split_once(',')
+            .and_then(|(x, y)| Some((x.trim().parse().ok()?, y.trim().parse().ok()?)));
+        est.apunta(es, punto);
+        let (Some((x, y)), "--clic") = (punto, que.as_str()) else {
+            continue;
+        };
+        if let Some(el) = helios::estado::pulsado(es, &est, x, y) {
+            if el.accion().is_some() {
+                est.pulsa(el);
+            } else {
+                est.toca(el, x, y);
+            }
+        }
+    }
+    est.anima(es, 0.0);
+    while est.en_marcha() {
+        est.anima(es, 1.0);
+    }
     pintor::pintar(&mut cv, es, &m, &est);
     let mut buf = vec![0u8; w * h * 4];
     if !cv.blit_argb(&mut buf) {
@@ -1956,6 +1992,14 @@ struct Ventana {
     raton: Option<wl_pointer::WlPointer>,
     /// Where the pointer is, in this window's pixels.
     donde: (f32, f32),
+    /// Lo que escribe cada tecla, cuando el compositor ha mandado su mapa.
+    letras: Option<helios::teclado::Teclado>,
+    /// La tecla que se mantiene pulsada en una caja de escribir, y cuando le
+    /// toca repetirse.
+    repite: Option<(u32, Instant)>,
+    /// La hora de la ultima vuelta, para que las animaciones midan tiempo y no
+    /// cuadros.
+    hora: f32,
     /// Set by a press that changed something. A still scene is drawn once and
     /// then only when the window changes, so without this the calculator
     /// would work perfectly and show nothing.
@@ -2099,6 +2143,9 @@ impl Ventana {
             es,
             m: Medidas::new(muestras),
             raton: None,
+            letras: None,
+            repite: None,
+            hora: 0.0,
             donde: (-1.0, -1.0),
             repinta: false,
             maquina: Instant::now() - Duration::from_secs(2),
@@ -2141,6 +2188,12 @@ impl Ventana {
         self.recoge_el_permiso();
         self.recoge_lo_que_crece();
         self.escucha();
+        if let Some((tecla, cuando)) = self.repite {
+            if Instant::now() >= cuando {
+                self.repite = Some((tecla, Instant::now() + Duration::from_millis(35)));
+                self.pulsa_tecla(tecla);
+            }
+        }
         // The clocks move on whatever the frame is for, so that the time a
         // stopwatch counts is the time that passed and not the frames drawn.
         self.avanza(t);
@@ -2149,6 +2202,11 @@ impl Ventana {
 
     /// Llevar los relojes de la escena hasta la hora `t`.
     fn avanza(&mut self, t: f32) {
+        let dt = (t - self.hora).max(0.0);
+        self.hora = t;
+        if self.estado.anima(&self.puesta, dt) {
+            self.repinta = true;
+        }
         if self.estado.avanza(t) {
             self.repinta = true;
             self.sucio = true;
@@ -2283,7 +2341,19 @@ impl Ventana {
             }
             return;
         }
-        if self.estado.pulsa(&el) {
+        // Un control, o una lista que se llena: lo que hacen es suyo.
+        if el.accion().is_none() {
+            if self.estado.toca(&el, x, y) {
+                self.repinta = true;
+                self.recuerda();
+            }
+            return;
+        }
+        self.pulsa_el_boton(&el);
+    }
+
+    fn pulsa_el_boton(&mut self, el: &helios::escena::Elemento) {
+        if self.estado.pulsa(el) {
             self.repinta = true;
             self.recuerda();
             self.habla_por_los_canales();
@@ -2291,8 +2361,36 @@ impl Ventana {
         // Escribir en el disco lo hace la VENTANA, no el estado: es la que
         // puede pedir permiso para pisar un fichero y seguir dibujando.
         if el.accion() == Some(helios::escena::Accion::Guarda) {
-            self.guarda_en_archivo(&el);
+            self.guarda_en_archivo(el);
         }
+    }
+
+    /// El raton se ha movido, o se ha ido de la ventana.
+    fn mueve_el_raton(&mut self, donde: Option<(f32, f32)>) {
+        if let Some((x, y)) = donde {
+            self.donde = (x, y);
+            // La bola de un deslizador sigue al raton aunque se salga del rail.
+            let arrastrado = self.estado.arrastrado();
+            if let Some(el) = arrastrado.and_then(|n| self.puesta.elementos.get(n)) {
+                if el.clase() == Some(helios::escena::Tipo::Deslizador) {
+                    let el = el.clone();
+                    self.repinta |= self.estado.toca(&el, x, y);
+                    return;
+                }
+            }
+        }
+        self.repinta |= self.estado.apunta(&self.puesta, donde);
+    }
+
+    /// Se solto el boton del raton.
+    fn suelta(&mut self) {
+        if self.estado.arrastrado().is_some() {
+            self.estado.aprieta(false);
+            self.repinta = true;
+            self.recuerda();
+        }
+        let donde = Some(self.donde);
+        self.repinta |= self.estado.apunta(&self.puesta, donde);
     }
 
     /// Work the control a key stands for, if the scene drew one.
@@ -2552,6 +2650,9 @@ impl Ventana {
             .senalado
             .and_then(|c| self.puesta.elementos.get(c)?.hoja);
         self.puesta = a_medida(&self.es, self.arbol.as_ref(), self.w, self.h);
+        self.estado.olvida_el_raton();
+        let donde = self.estado.raton();
+        self.estado.apunta(&self.puesta, donde);
         if hoja.is_some() {
             self.senalado = sitio_de_la_hoja(&self.puesta, hoja);
         }
@@ -2568,18 +2669,47 @@ impl Ventana {
     }
 
     fn pulsa_tecla(&mut self, code: u32) {
+        if self.estado.escribiendo() {
+            self.escribe(code);
+            return;
+        }
         let Some(el) = helios::estado::tecla_a_control(&self.es, code).cloned() else {
             return;
         };
-        if self.estado.pulsa(&el) {
+        self.pulsa_el_boton(&el);
+    }
+
+    /// Una tecla con una caja de escribir abierta.
+    fn escribe(&mut self, code: u32) {
+        use helios::estado::Tecleo;
+        let letras = match code {
+            KEY_ENTER_WL | KEY_KPENTER_WL => {
+                let es = &self.puesta;
+                if let Some(el) = self.estado.boton_de_intro(es).cloned() {
+                    self.pulsa_el_boton(&el);
+                }
+                return;
+            }
+            KEY_BACKSPACE_WL | KEY_TAB_WL => None,
+            _ => {
+                let suyas = match self.letras.as_mut() {
+                    Some(t) => t.escribe(code),
+                    None => helios::estado::tecla(code).map(String::from),
+                };
+                match suyas {
+                    Some(s) => Some(s),
+                    None => return,
+                }
+            }
+        };
+        let tecleo = match &letras {
+            Some(s) => Tecleo::Letras(s),
+            None if code == KEY_TAB_WL => Tecleo::Tabulador,
+            None => Tecleo::Atras,
+        };
+        if self.estado.teclea(&self.puesta, tecleo) {
             self.repinta = true;
-            self.recuerda();
-            self.habla_por_los_canales();
-        }
-        // Escribir en el disco lo hace la VENTANA, no el estado: es la que
-        // puede pedir permiso para pisar un fichero y seguir dibujando.
-        if el.accion() == Some(helios::escena::Accion::Guarda) {
-            self.guarda_en_archivo(&el);
+            self.sucio = true;
         }
     }
 
@@ -3139,7 +3269,13 @@ fn ventana(
     while !st.hecho && !SE_VA.load(std::sync::atomic::Ordering::Relaxed) {
         let espera = if st.animada {
             16
+        } else if st.estado.en_marcha() {
+            // Un control encendiendose: 83 ms, que a este paso son diez pasos.
+            8
+        } else if st.repite.is_some() {
+            10
         } else if st.estado.andando()
+            || st.estado.escribiendo()
             || st.creciendo.is_some()
             || st.estado.escucha_algo()
             || st.hijo.is_some()
@@ -3353,6 +3489,21 @@ impl Dispatch<wl_seat::WlSeat, ()> for Ventana {
             capabilities: WEnum::Value(caps),
         } = ev
         {
+            // **Un raton que se desenchufa se lleva el suyo**: el de antes no
+            // vuelve a decir nada aunque se enchufe otro, y una ventana que
+            // guardara el viejo se quedaria sorda hasta cerrarla.
+            if !caps.contains(wl_seat::Capability::Keyboard) {
+                if let Some(t) = st.teclado.take() {
+                    t.release();
+                }
+                st.repite = None;
+            }
+            if !caps.contains(wl_seat::Capability::Pointer) {
+                if let Some(r) = st.raton.take() {
+                    r.release();
+                    st.mueve_el_raton(None);
+                }
+            }
             if caps.contains(wl_seat::Capability::Keyboard) && st.teclado.is_none() {
                 st.teclado = Some(seat.get_keyboard(qh, ()));
             }
@@ -3388,7 +3539,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ventana {
                 surface_x,
                 surface_y,
                 ..
-            } => st.donde = (surface_x as f32, surface_y as f32),
+            } => st.mueve_el_raton(Some((surface_x as f32, surface_y as f32))),
+            wl_pointer::Event::Leave { .. } => st.mueve_el_raton(None),
+            wl_pointer::Event::Button {
+                button,
+                state: WEnum::Value(wl_pointer::ButtonState::Released),
+                ..
+            } if button == BTN_LEFT => st.suelta(),
+            wl_pointer::Event::Axis {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value,
+                ..
+            } => {
+                let (x, y) = st.donde;
+                let el = helios::estado::pulsado(&st.puesta, &st.estado, x, y).cloned();
+                let lineas = (value / 5.0).round() as i32;
+                if let Some(el) = el {
+                    st.repinta |= st.estado.rueda(&el, lineas);
+                }
+            }
             wl_pointer::Event::Button {
                 button,
                 state: WEnum::Value(wl_pointer::ButtonState::Pressed),
@@ -3401,12 +3570,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Ventana {
                 if st.ctrl {
                     st.senala_en(x, y);
                 } else {
+                    st.estado.aprieta(true);
+                    st.repinta = true;
                     st.pulsa_en(x, y);
                 }
             }
             _ => {}
         }
     }
+}
+
+/// El mapa de teclas que manda el compositor, que llega como un fichero.
+fn mapa_de(fd: &std::os::fd::OwnedFd, tam: u32) -> Option<String> {
+    // Mas que esto no es un mapa de teclas.
+    let tam = (tam as usize).min(4 << 20);
+    let mut b = vec![0u8; tam];
+    // SAFETY: `b` mide `tam`. Se lee por sitio, sin mover el cursor de un
+    // descriptor que comparten todos los clientes.
+    let n = unsafe { libc::pread(fd.as_raw_fd(), b.as_mut_ptr().cast(), tam, 0) };
+    b.truncate(usize::try_from(n).ok()?);
+    String::from_utf8(b).ok()
 }
 
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
@@ -3420,9 +3603,32 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
     ) {
         // El Super no es una tecla mas: la ventana tiene que SABER si esta
         // pulsado, y eso lo dice `modifiers`, que llega aparte de las teclas.
-        if let wl_keyboard::Event::Modifiers { mods_depressed, .. } = ev {
+        if let wl_keyboard::Event::Modifiers {
+            mods_depressed,
+            mods_latched,
+            mods_locked,
+            group,
+            ..
+        } = ev
+        {
             st.logo = mods_depressed & MOD_LOGO != 0;
             st.ctrl = mods_depressed & MOD_CTRL != 0;
+            if let Some(t) = st.letras.as_mut() {
+                t.modificadores(mods_depressed, mods_latched, mods_locked, group);
+            }
+            return;
+        }
+        if let wl_keyboard::Event::Keymap {
+            format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+            fd,
+            size,
+        } = &ev
+        {
+            st.letras = mapa_de(fd, *size).and_then(|m| helios::teclado::Teclado::nuevo(&m));
+            return;
+        }
+        if let wl_keyboard::Event::Leave { .. } = ev {
+            st.repite = None;
             return;
         }
         if let wl_keyboard::Event::Key {
@@ -3431,6 +3637,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for Ventana {
             ..
         } = ev
         {
+            if s == wl_keyboard::KeyState::Released {
+                if st.repite.is_some_and(|(k, _)| k == key) {
+                    st.repite = None;
+                }
+                return;
+            }
+            // Con el Control o el Super puestos una tecla no se escribe.
+            if st.estado.escribiendo() && !st.logo && st.ctrl {
+                return;
+            }
+            if st.estado.escribiendo() && !st.logo && ![KEY_ENTER_WL, KEY_TAB_WL].contains(&key) {
+                st.repite = Some((key, Instant::now() + Duration::from_millis(450)));
+            }
             if s == wl_keyboard::KeyState::Pressed {
                 match (st.logo, afina_o_deshace(key)) {
                     (true, Some(1)) => st.afina(),

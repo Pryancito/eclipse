@@ -296,8 +296,10 @@ fn formas_del_esquema() -> Vec<(String, serde_json::Value)> {
 #[test]
 fn the_schema_offers_every_shape_and_every_series_there_is() {
     let formas = formas_del_esquema();
-    assert_eq!(formas.len(), Tipo::ALL.len());
-    for t in Tipo::ALL {
+    // Todas menos la «tira», que la escribe Helios.
+    let suyas = || Tipo::ALL.iter().filter(|t| **t != Tipo::Tira);
+    assert_eq!(formas.len(), suyas().count());
+    for t in suyas() {
         assert!(
             formas.iter().any(|(n, _)| n == t.nombre()),
             "«{}» is not in the schema",
@@ -334,6 +336,8 @@ fn the_schema_and_the_element_type_hold_exactly_the_same_fields() {
     }
     let json = serde_json::to_value(Elemento {
         tipo: "rect".into(),
+        // El que no se escribe cuando es cero.
+        minimo: 1.0,
         ..Default::default()
     })
     .unwrap();
@@ -729,8 +733,14 @@ fn una_barra_no_es_un_boton() {
                 // A reading, a reading, a line too thin to aim at, and the
                 // boxes that are read and not pressed: a display, a clock, a
                 // list, which carry their «nombre» themselves, and a board,
-                // whose press is a square and not an «accion».
-                Tipo::Barra
+                // whose press is a square and not an «accion». And the
+                // controls, whose press is theirs.
+                Tipo::Entrada
+                    | Tipo::Interruptor
+                    | Tipo::Casilla
+                    | Tipo::Deslizador
+                    | Tipo::Tira
+                    | Tipo::Barra
                     | Tipo::Grafica
                     | Tipo::Linea
                     | Tipo::Campo
@@ -742,6 +752,9 @@ fn una_barra_no_es_un_boton() {
             "«{}»",
             t.nombre()
         );
+        if *t == Tipo::Tira {
+            continue;
+        }
         // And the schema says the same, which is what the model is held to.
         let (_, f) = formas_del_esquema()
             .into_iter()
@@ -1416,10 +1429,11 @@ fn el_esquema_de_un_elemento_no_deja_escribir_una_escena() {
     assert!(e["properties"].is_null(), "{e}");
     assert!(e["type"].is_null(), "{e}");
     let formas = e["anyOf"].as_array().expect("sin formas");
-    assert_eq!(formas.len(), Tipo::ALL.len());
+    let suyas = || Tipo::ALL.iter().filter(|t| **t != Tipo::Tira);
+    assert_eq!(formas.len(), suyas().count());
     // Cada una fija su forma en la primera clave, igual que dentro de una
     // escena: es la misma tabla, no otra copia que se pueda separar de ella.
-    for (f, t) in formas.iter().zip(Tipo::ALL) {
+    for (f, t) in formas.iter().zip(suyas()) {
         assert_eq!(f["properties"]["tipo"]["enum"][0], t.nombre());
     }
 }
@@ -1964,7 +1978,8 @@ fn tipos_de(lista: &serde_json::Value) -> Vec<String> {
 fn la_gramatica_solo_deja_los_controles_dentro_de_una_caja() {
     let e = esquema_de(40);
     let vias = e["properties"]["elementos"]["anyOf"].as_array().unwrap();
-    assert_eq!(tipos_de(&vias[0]), crate::cajas::CAJAS);
+    let arriba = [&crate::cajas::CAJAS[..], &[crate::cajas::PESTANAS]].concat();
+    assert_eq!(tipos_de(&vias[0]), arriba);
     assert!(!tipos_de(&vias[1])
         .iter()
         .any(|t| t == "boton" || t == "campo"));
@@ -2004,6 +2019,7 @@ fn cada_hoja_y_cada_caja_se_leen_con_todos_sus_campos() {
         "canal" => serde_json::json!("c"),
         "alfa" => serde_json::json!(1),
         "columnas" | "ocupa" => serde_json::json!(2),
+        "minimo" => serde_json::json!(1),
         _ => serde_json::json!(20),
     };
     for t in crate::cajas::HOJAS {
@@ -2028,8 +2044,8 @@ fn cada_hoja_y_cada_caja_se_leen_con_todos_sus_campos() {
             });
             let (es, dicho) = Escena::leer_tolerante(&j.to_string())
                 .unwrap_or_else(|e| panic!("{} en {caja}: {e}", t.nombre()));
-            // La tarjeta de la caja, la hoja y el campo.
-            assert_eq!(es.elementos.len(), 3, "{} en {caja}: {dicho:?}", t.nombre());
+            // La tarjeta de la caja con su filo, la hoja y el campo.
+            assert_eq!(es.elementos.len(), 4, "{} en {caja}: {dicho:?}", t.nombre());
         }
     }
 }
