@@ -21,6 +21,11 @@
 // que lo que use solo uno de ellos sobra en los demas.
 #![allow(dead_code)]
 
+#[path = "ollama.rs"]
+pub mod ollama;
+#[path = "teclado.rs"]
+pub mod teclado;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};

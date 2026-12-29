@@ -39,6 +39,7 @@ use alacritty_terminal::vte::ansi::{CursorShape, NamedColor};
 
 use crate::bloques::Registro;
 use crate::cabeceras::{self, Franja};
+use crate::cajetin::Cajetin;
 use crate::config::UiConfig;
 use crate::config::debug::RendererPreference;
 use crate::config::font::Font;
@@ -339,6 +340,18 @@ impl DisplayUpdate {
         self.cursor_dirty = true;
         self.dirty = true;
     }
+}
+
+/// **Lo de Eclipse que `Display::draw` necesita**, en una pieza.
+///
+/// Van juntos porque van juntos de verdad (los bloques y el cajetin son la
+/// misma funcion del terminal) y porque asi la firma de `draw` no crece con
+/// cada tanda: Alacritty ya le pasa cinco cosas.
+pub struct Eclipse<'a> {
+    /// Los bloques, de donde salen las cabeceras.
+    pub registro: &'a FairMutex<Registro>,
+    /// El cajetin de gemma4, que se pinta encima.
+    pub cajetin: &'a Cajetin,
 }
 
 /// The display wraps a window, font rasterizer, and GPU renderer.
@@ -792,8 +805,9 @@ impl Display {
         message_buffer: &MessageBuffer,
         config: &UiConfig,
         search_state: &mut SearchState,
-        registro: &FairMutex<Registro>,
+        eclipse: Eclipse<'_>,
     ) {
+        let Eclipse { registro, cajetin } = eclipse;
         // Collect renderable content before the terminal is dropped.
         let mut content = RenderableContent::new(config, self, &terminal, search_state);
         let mut grid_cells = Vec::new();
@@ -891,7 +905,11 @@ impl Display {
 
         let requires_full_damage = self.visual_bell.intensity() != 0.
             || self.hint_state.active()
-            || search_state.regex().is_some();
+            || search_state.regex().is_some()
+            // **Lo de Eclipse**: el cajetin se pinta encima de la rejilla, asi
+            // que mientras se ve, lo que hay debajo hay que repintarlo entero
+            // o quedan trozos suyos pegados al cerrarlo.
+            || cajetin.se_ve();
         if requires_full_damage {
             self.damage_tracker.frame().mark_fully_damaged();
             self.damage_tracker.next_frame().mark_fully_damaged();
@@ -1098,6 +1116,9 @@ impl Display {
             // Draw rectangles.
             self.renderer.draw_rects(&size_info, &metrics, rects);
         }
+
+        // **Lo de Eclipse**: el cajetin de gemma4, encima de todo lo demas.
+        self.draw_cajetin(cajetin);
 
         self.draw_render_timer(config);
 
@@ -1414,6 +1435,55 @@ impl Display {
             &self.size_info,
             &mut self.glyph_cache,
         );
+    }
+
+    /// **Lo de Eclipse**: pinta el cajetin de gemma4 sobre las ultimas filas.
+    ///
+    /// Encima de la rejilla y **sin cambiar la medida del terminal**: reservarle
+    /// filas obligaria a redimensionar la pty cada vez que se abre, y eso
+    /// recoloca lo que el programa de dentro tenga pintado. Es un cajetin, no
+    /// un panel.
+    ///
+    /// Cada linea se pinta con el mismo `draw_string` con el que Alacritty pinta
+    /// su barra de busqueda, asi que lleva **un color por linea** y la negrita
+    /// no se usa: lo que distingue al cajetin es el fondo, que es la placa del
+    /// tema.
+    fn draw_cajetin(&mut self, cajetin: &Cajetin) {
+        let lineas = cajetin.lineas();
+        if lineas.is_empty() {
+            return;
+        }
+
+        let columnas = self.size_info.columns();
+        let filas = self.size_info.screen_lines();
+        // De abajo arriba: el cajetin se pega al borde de abajo, que es donde
+        // esta el indicador y donde ya se esta mirando.
+        let primera = filas.saturating_sub(lineas.len());
+        let fondo = crate::eclipse::de(lunacolor::tecno::PLACA);
+
+        for (cuantas, linea) in lineas.iter().enumerate() {
+            let fila = primera + cuantas;
+            if fila >= filas {
+                break;
+            }
+            // Un espacio por delante como margen, y la linea rellenada hasta el
+            // borde: lo que pinta el fondo de la fila entera son las celdas, asi
+            // que una linea corta dejaria el cajetin a medio pintar.
+            let texto: String = format!(" {}", linea.texto)
+                .chars()
+                .chain(std::iter::repeat(' '))
+                .take(columnas)
+                .collect();
+            let glyph_cache = &mut self.glyph_cache;
+            self.renderer.draw_string(
+                Point::new(fila, Column(0)),
+                crate::eclipse::de(linea.frente),
+                fondo,
+                texto.chars(),
+                &self.size_info,
+                glyph_cache,
+            );
+        }
     }
 
     /// Draw render timer.

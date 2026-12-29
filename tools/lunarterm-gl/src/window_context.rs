@@ -54,6 +54,8 @@ pub struct WindowContext {
     /// Los bloques de este terminal: cada orden con su salida y su codigo de
     /// salida, tal como los va apuntando el lector de marcas que envuelve la
     /// pty. Es lo que hace falta para plegarlos, que es lo propio de LunarTerm.
+    /// El cajetin de gemma4 de esta ventana.
+    cajetin: crate::cajetin::Cajetin,
     /// Los bloques de esta ventana: los apunta el lector de marcas que envuelve
     /// la pty y los pinta `Display::draw`.
     registro: Arc<FairMutex<crate::bloques::Registro>>,
@@ -266,6 +268,7 @@ impl WindowContext {
             message_buffer: Default::default(),
             window_config: Default::default(),
             search_state: Default::default(),
+            cajetin: crate::cajetin::Cajetin::nuevo(),
             event_queue: Default::default(),
             modifiers: Default::default(),
             occluded: Default::default(),
@@ -404,6 +407,11 @@ impl WindowContext {
             }
         }
 
+        // **Lo de Eclipse**: recoger lo que haya mandado el hilo del modelo.
+        // Va aqui, justo antes de pintar, y **sin bloquear**: lo que haya
+        // llegado se ve en este mismo fotograma, y lo que no, en el siguiente.
+        self.cajetin.atender();
+
         // Redraw the window.
         let terminal = self.terminal.lock();
         self.display.draw(
@@ -412,7 +420,7 @@ impl WindowContext {
             &self.message_buffer,
             &self.config,
             &mut self.search_state,
-            &self.registro,
+            crate::display::Eclipse { registro: &self.registro, cajetin: &self.cajetin },
         );
     }
 
@@ -451,6 +459,8 @@ impl WindowContext {
             message_buffer: &mut self.message_buffer,
             inline_search_state: &mut self.inline_search_state,
             search_state: &mut self.search_state,
+            cajetin: &mut self.cajetin,
+            registro: &self.registro,
             modifiers: &mut self.modifiers,
             notifier: &mut self.notifier,
             display: &mut self.display,

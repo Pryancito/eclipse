@@ -170,11 +170,93 @@ Cuatro mutaciones lo sujetan: sin el aviso la pantalla se para (0 pixeles), sin
 teñir no hay placa, sin rellenar las celdas vacias la franja se queda en 1410, y
 sin barra no hay pixeles de peligro.
 
+## EL CAJETIN DE GEMMA4: `Ctrl+Shift+E` Y `Ctrl+Shift+P`
+
+`Ctrl+Shift+E` le pide a gemma4 que explique **la ultima orden que fallo**, y
+`Ctrl+Shift+P` le pide una orden para lo que se escriba. `Ctrl+Shift` y no
+`Ctrl` a secas: `Ctrl+E` y `Ctrl+P` ya significan algo en readline, y
+quitarselos a un programa de dentro seria romperlo. Son dos acciones mas de las
+de Alacritty (`ExplicarConIa` y `ProponerConIa`), asi que se pueden cambiar
+desde el fichero de ajustes como cualquier otro atajo suyo.
+
+**Lo que el modelo contesta se enseña, no se ejecuta.** Aceptar una propuesta
+con Enter **escribe la orden en el indicador y nada mas**: los bytes salen de
+`ia::Propuesta::teclear`, que no lleva salto de linea y rechaza cualquier byte
+de control. La ejecuta el Enter de quien esta delante, cuando la ha leido. Y el
+riesgo que se enseña **lo mira el codigo** (`Riesgo::de_la_orden`), no el
+modelo: medido con gemma4 de verdad, contestaba «borra datos» para un `free -h`,
+y un aviso que salta donde no toca enseña a no mirar los avisos.
+
+- **El modelo va en otro hilo, y eso no es optativo**: una pregunta cuesta
+  quince o veinte segundos. Lo que vuelve son noticias por un canal que se
+  recogen **sin bloquear** antes de cada fotograma. Y el hilo **despierta al
+  bucle de la ventana** al mandar cada noticia: sin eso, lo que conteste el
+  modelo no se ve hasta que algo mas mueva la ventana.
+- **Mientras se ve, las teclas son suyas y no de la pty**, detras de los
+  atajos. Si no, escribir «borra los .tmp» lo escribiria ademas en el indicador
+  de bash y el Enter de aceptar lo ejecutaria.
+- Se pinta **encima de las ultimas filas**, sin cambiar la medida del terminal:
+  reservarle filas obligaria a redimensionar la pty cada vez que se abre, y eso
+  recoloca lo que el programa de dentro tenga pintado.
+- `src/ia.rs` esta portado tal cual del otro lunarterm (el esquema que se le
+  manda a ollama es **la gramatica con la que decodifica**, y el orden de las
+  claves importa); `src/cajetin.rs` es el hermano del suyo con la mitad que
+  dibuja cambiada, porque aqui no hay FerroUI.
+
+### El test teclea de verdad y mira la foto
+
+`tests/cajetin_en_sway.rs`: un teclado virtual dentro de sway teclea
+`Ctrl+Shift+P`, escribe `ls`, y un ollama de mentira (que trocea como el
+servidor en Go de ollama y contesta tambien a `/api/show`) devuelve una
+propuesta. Lo que se mira son las dos unicas ventanas que hay a otro proceso:
+**la foto del compositor** y **lo que llega a la pty**.
+
+- Que la propuesta se pinto se mide porque **el cajetin crece** (de tres lineas
+  a cuatro), no contando pixeles del color del texto: las letras van suavizadas
+  y de un rotulo entero salen ochenta pixeles del color exacto, que no distingue
+  un rotulo de otro. El fondo si: es el mismo color en miles de pixeles.
+- El programa de dentro hace `stty raw` antes de leer. **Una pty nace en modo
+  canonico**, o sea que el nucleo se guarda lo que llega hasta que haya un salto
+  de linea, y la orden se escribe sin salto a proposito. En el uso de verdad no
+  importa: al otro lado esta bash, que ya pone la pty en crudo para readline.
+- Mutaciones que lo cazan: sin el atajo no se abre el cajetin; sin quedarse las
+  teclas, lo tecleado se va a la pty y el modelo no contesta nunca.
+
+## SI LA CONSTRUCCION SE CAE EN `yeslogic-fontconfig-sys`
+
+El fallo dice **«pkg-config has not been configured to support cross-compilation»**
+y las variables que nombra llevan `x86_64-unknown-linux-musl` detras. No es de
+fontconfig: es que **el destino que cargo esta usando no es el de la maquina**.
+
+`crossfont` enlaza FreeType y fontconfig, que son C, y la crate que las busca lo
+hace con `pkg-config`, que **se niega en seco cuando el destino no es el
+anfitrion**. Casi todo Eclipse se construye para `x86_64-unknown-linux-musl`
+(binarios estaticos), asi que basta con que eso este puesto en el entorno para
+que esta crate no se pueda construir. Es la misma frontera que ya tenia Helios,
+que tampoco puede ser estatico: `xtask/src/linux/helios.rs` le pasa el triple
+gnu a mano.
+
+Medido, por orden de peso:
+
+- **`CARGO_BUILD_TARGET=x86_64-unknown-linux-musl` en el entorno**: se cae. Una
+  variable de entorno pesa mas que cualquier fichero de configuracion, asi que
+  la cura es quitarla (`unset CARGO_BUILD_TARGET`) o pasar el destino a mano:
+  `cargo build --release --target x86_64-unknown-linux-gnu`. **Ojo**: con
+  `--target`, el binario sale en `target/x86_64-unknown-linux-gnu/release/`.
+- **Un `[build] target = "...musl"` en un `.cargo/config.toml` de mas arriba**
+  (el del arbol, o el de `~`): tambien se cae, y ahi si lo arregla un
+  `.cargo/config.toml` en esta crate con el triple gnu (el de dentro gana).
+  **No se deja puesto a proposito**: cambiaria la ruta del binario para todo el
+  mundo, y sin nada de eso puesto la construccion normal ya sale al triple de la
+  maquina.
+
+Sin nada raro en el entorno, lo de abajo funciona tal cual.
+
 ## Como se prueba aqui
 
 ```
 cd tools/lunarterm-gl
-cargo test                                  # 138 tests, sin compositor
+cargo test                                  # 174 tests, sin compositor
 LUNUI_EXIGE_COMPOSITOR=1 cargo test -- --test-threads=1   # y el de sway
 ```
 
