@@ -1149,6 +1149,12 @@ impl Syscall<'_> {
         // await, and with unsynchronised TSCs the end can read before the start,
         // which would panic on a plain `Duration` subtraction.
         self.thread.set_current_syscall(None);
+        if let Some(ext) = linux_object::thread::ThreadExt::linux_ext(&***self.thread) {
+            file::io_count::count(&ext.io, num, &ret);
+        }
+        if linux_object::fs::inotify::registry::active() {
+            file::inotify_hooks::after(self, num, &args, &ret);
+        }
         self.check_ext_intact("after", num);
         if matches!(ret, Err(LxError::EFBIG))
             && Sys::try_from(num).is_ok_and(|sys| file::writes_a_file(&sys))
