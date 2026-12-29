@@ -82,7 +82,23 @@ fn abre_la_ventana_y_corre_el_programa() {
     // Y con la ventana abierta, lo que el compositor dice que es: el `app_id`
     // es por donde labwc la empareja con su `.desktop` y con su icono, asi que
     // tiene que ser el del fichero y no el rotulo con mayuscula.
-    let arbol = sway.preguntar("get_tree");
+    //
+    // Se pregunta en bucle y no una sola vez: **el programa de dentro escribe
+    // su fichero antes de que la ventana este en el arbol** (el terminal
+    // arranca la pty y mapea la superficie a la vez), asi que con una sola
+    // pregunta el test gana o pierde la carrera segun lo cargada que este la
+    // maquina. El plazo no comprueba nada; solo evita acusar al cambio.
+    let empezo = Instant::now();
+    let arbol = loop {
+        let arbol = sway.preguntar("get_tree");
+        if arbol.contains("\"app_id\": \"lunarterm\"") {
+            break arbol;
+        }
+        if empezo.elapsed() >= Duration::from_secs(30) {
+            break arbol;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     let _ = hijo.kill();
     let _ = hijo.wait();
     let _ = std::fs::remove_file(&testigo);

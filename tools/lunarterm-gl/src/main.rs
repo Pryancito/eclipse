@@ -34,18 +34,40 @@ mod daemon;
 mod display;
 // Lo unico que este fork le añade a Alacritty por su cuenta: el nombre, la
 // paleta de Eclipse y la fuente del escritorio, todo en un sitio.
+#[allow(
+    dead_code,
+    reason = "la mitad pura de los bloques, portada entera de tools/lunarterm: lo que falta por \
+              llamar (pintar un bloque, plegarlo, instalar el guion de bash) llega en la tanda \
+              siguiente, y partirla seria portar media pieza"
+)]
+mod bloques;
 mod eclipse;
 mod event;
 mod input;
+#[allow(
+    dead_code,
+    reason = "la mitad pura de los bloques, portada entera de tools/lunarterm: lo que falta por \
+              llamar (pintar un bloque, plegarlo, instalar el guion de bash) llega en la tanda \
+              siguiente, y partirla seria portar media pieza"
+)]
+mod interprete;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
+#[allow(
+    dead_code,
+    reason = "la mitad pura de los bloques, portada entera de tools/lunarterm: lo que falta por \
+              llamar (pintar un bloque, plegarlo, instalar el guion de bash) llega en la tanda \
+              siguiente, y partirla seria portar media pieza"
+)]
+mod marcas;
 mod message_bar;
 mod migrate;
 #[cfg(windows)]
 mod panic;
 #[cfg(unix)]
 mod polling;
+mod pty_marcado;
 mod renderer;
 mod scheduler;
 mod string;

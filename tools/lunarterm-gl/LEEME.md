@@ -90,11 +90,49 @@ Alacritty que lo usan lo nombran y nada mas.
   `~/.config/lunarterm/`, `~/.lunarterm.toml` o `/etc/lunarterm/`), el socket y
   el log llevan el nombre nuevo.
 
+## LOS BLOQUES: LA PTY PASA POR UN LECTOR DE MARCAS
+
+`alacritty_terminal` **no entiende OSC 133** y no hay por donde metérselo: su
+`Handler` no tiene gancho y `vte` 0.15 manda esas secuencias a `unhandled()`.
+Añadirlo seria forkear dos crates mas.
+
+**No hace falta: el motor lee la pty por el trait `EventedPty`, asi que basta
+con envolver la pty.** Eso es `src/pty_marcado.rs`: `PtyMarcada` se pone entre
+la pty de verdad y `PtyEventLoop`, se queda las marcas y le pasa al motor los
+datos pelados. El motor no se entera de nada.
+
+Las tres cosas que tiene que respetar, y cada una tiene su test:
+
+1. **No entrega ni un byte de detras de una marca sin apuntar.** Al llegar una
+   marca se le pregunta a la rejilla por que fila va el cursor, y esa fila es el
+   ancla del bloque. Si se entregaran los bytes de detras, el cursor ya estaria
+   lineas mas abajo cuando se preguntase, y el bloque empezaria donde no es.
+   Lo sujeta `la_fila_es_la_de_la_marca_y_no_la_de_despues`.
+2. **Mirar la rejilla se hace con `try_lock_unfair`, NUNCA con `lock`.**
+   `event_loop::pty_read` tiene cogido un `lease()` del `FairMutex` mientras
+   lee: pedir el cerrojo desde dentro de la lectura seria esperarse a uno mismo.
+   Si no se puede mirar, se devuelve `WouldBlock`, que corta la vuelta del motor
+   y suelta los cerrojos; se reintenta en la siguiente.
+3. **El registro ve los datos cuando SALEN hacia la rejilla, no cuando se leen
+   de la pty.** Apuntarlos al leer pone el texto de detras de una marca antes
+   que la marca: se midio, y salian **dos** bloques de una orden, con el texto
+   en el que no era. El orden es lo unico que distingue un bloque del siguiente.
+
+Una lectura de la pty corta por donde quiere, asi que el escaner tiene memoria
+entre llamadas: `una_marca_partida_en_dos_lecturas_sigue_siendo_una_marca` lo
+prueba con un bufer de tres bytes.
+
+`src/marcas.rs`, `src/bloques.rs` y `src/interprete.rs` estan portados tal cual
+de `tools/lunarterm`: son la mitad pura y no hacia falta reescribirlos. Lo que
+todavia no llama a nadie (pintar un bloque, plegarlo, instalar el guion de bash)
+llega en la tanda siguiente, y por eso esos tres modulos llevan un
+`#[allow(dead_code)]` con su motivo.
+
 ## Como se prueba aqui
 
 ```
 cd tools/lunarterm-gl
-cargo test                                  # 79 tests suyos, sin compositor
+cargo test                                  # 131 tests, sin compositor
 LUNUI_EXIGE_COMPOSITOR=1 cargo test -- --test-threads=1   # y el de sway
 ```
 

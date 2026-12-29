@@ -51,6 +51,11 @@ pub struct WindowContext {
     pub dirty: bool,
     event_queue: Vec<WinitEvent<Event>>,
     terminal: Arc<FairMutex<Term<EventProxy>>>,
+    /// Los bloques de este terminal: cada orden con su salida y su codigo de
+    /// salida, tal como los va apuntando el lector de marcas que envuelve la
+    /// pty. Es lo que hace falta para plegarlos, que es lo propio de LunarTerm.
+    #[allow(dead_code, reason = "lo lee la tanda que los pinta")]
+    registro: Arc<FairMutex<crate::bloques::Registro>>,
     cursor_blink_timed_out: bool,
     prev_bell_cmd: Option<Instant>,
     modifiers: Modifiers,
@@ -211,6 +216,17 @@ impl WindowContext {
         // renderer and input processing. Note that access to the terminal state is
         // synchronized since the I/O loop updates the state, and the display
         // consumes it periodically.
+        // Y la pty pasa por el lector de marcas OSC 133, que es lo que convierte
+        // el rio de bytes en BLOQUES: cada orden con su salida, su codigo y las
+        // filas que ocupa. Es lo propio de LunarTerm; el motor no entiende esas
+        // marcas y no hace falta que las entienda (ver `crate::pty_marcado`).
+        let registro = Arc::new(FairMutex::new(crate::bloques::Registro::nuevo()));
+        let pty = crate::pty_marcado::PtyMarcada::nueva(
+            pty,
+            Arc::clone(&terminal),
+            Arc::clone(&registro),
+        );
+
         let event_loop = PtyEventLoop::new(
             Arc::clone(&terminal),
             event_proxy.clone(),
@@ -233,6 +249,7 @@ impl WindowContext {
 
         // Create context for the Alacritty window.
         Ok(WindowContext {
+            registro,
             preserve_title,
             terminal,
             display,
