@@ -639,7 +639,7 @@ impl Syscall<'_> {
             Sys::FLOCK => self.sys_flock(a0.into(), a1).await,
             Sys::FSYNC => self.sys_fsync(a0.into()).await,
             Sys::FDATASYNC => self.sys_fdatasync(a0.into()).await,
-            Sys::TRUNCATE => self.sys_truncate(a0.into(), a1),
+            Sys::TRUNCATE => self.sys_truncate_waiting(a0.into(), a1).await,
             Sys::FTRUNCATE => self.sys_ftruncate(a0.into(), a1),
             Sys::FADVISE64 => self.sys_fadvise64(a0.into(), a1, a2, a3),
             // `sys_readahead` has the man page's checks (EBADF for a
@@ -1013,7 +1013,8 @@ impl Syscall<'_> {
             // Same treatment: glibc/util-linux/wlroots stacks probe
             // name_to_handle_at on hotplug/device paths and handle ENOSYS
             // fine; the loud per-call ERROR line was pure log noise.
-            Sys::NAME_TO_HANDLE_AT => Err(LxError::ENOSYS),
+            Sys::NAME_TO_HANDLE_AT => self.sys_name_to_handle_at(a0.into(), a1.into(), a2, a3, a4),
+            Sys::OPEN_BY_HANDLE_AT => self.sys_open_by_handle_at(a0.into(), a1, a2),
             // Disk quotas are not compiled in. udisks, PAM and util-linux
             // probe `quotactl` once per mount and read ENOSYS as "this kernel
             // has no quotas" — the answer Linux gives with `CONFIG_QUOTA`
@@ -1040,6 +1041,7 @@ impl Syscall<'_> {
             // (`CLONE_FS`, `CLONE_FILES`, `CLONE_SYSVSEM` and the rest) is what
             // Linux answers: see `task/unshare.rs`.
             Sys::UNSHARE => self.sys_unshare(a0),
+            Sys::SETNS => self.sys_setns(a0.into(), a1),
             Sys::PIVOT_ROOT => self.sys_pivot_root(a0.into(), a1.into()),
             Sys::MEMBARRIER => self.sys_membarrier(a0 as i32, a1 as u32, a2 as i32),
             #[cfg(target_arch = "riscv64")]

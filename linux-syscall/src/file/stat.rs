@@ -174,6 +174,12 @@ impl Syscall<'_> {
         // `shmem_getattr`: the chattr flags a tmpfs keeps, in the
         // `STATX_ATTR_*` bits that share their values (immutable 0x10,
         // append 0x20, nodump 0x40).
+        // A birth time where the filesystem keeps one (a tmpfs).
+        if let Some(t) = inode.as_ref().and_then(|i| i.birth_time()) {
+            x.stx_btime.tv_sec = t.sec;
+            x.stx_btime.tv_nsec = t.nsec as u32;
+            x.stx_mask |= 0x800; // STATX_BTIME
+        }
         if let Some(fl) = inode.as_ref().and_then(|i| i.fs_flags()) {
             x.stx_attributes |= (fl & 0x70) as u64;
             x.stx_attributes_mask |= 0x70;

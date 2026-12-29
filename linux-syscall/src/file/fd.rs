@@ -573,6 +573,9 @@ impl Syscall<'_> {
         let mut waits = None;
         let ret = self.openat_path(dir_fd, path, flags, mode, Some(&mut waits));
         let Some((file, partner)) = waits else {
+            if let Ok(fd) = ret {
+                self.break_leases_of_open(FileDesc::from(fd), flags).await?;
+            }
             return ret;
         };
         let inode = file.inode();
@@ -581,6 +584,40 @@ impl Syscall<'_> {
         linux_object::process::interruptible(end.partner(partner)).await?;
         let fd = self.linux_process().add_file(file)?;
         Ok(fd.into())
+    }
+
+    /// `break_lease` of `do_dentry_open`, for the file just opened as `fd`:
+    /// on failure the descriptor is closed again.
+    async fn break_leases_of_open(&self, fd: FileDesc, flags: usize) -> LxResult<()> {
+        if !super::lease::active() {
+            return Ok(());
+        }
+        let proc = self.linux_process();
+        let file_like = proc.get_file_like(fd)?;
+        let open = file_like.flags();
+        if open.is_path() {
+            return Ok(());
+        }
+        let Some(file) = file_like.downcast_ref::<File>() else {
+            return Ok(());
+        };
+        let meta = file.inode().metadata()?;
+        if meta.type_ != FileType::File {
+            return Ok(());
+        }
+        let writes = open.writable() || flags & OpenFlags::TRUNCATE.bits() != 0;
+        let res = self
+            .break_leases(
+                (meta.dev, meta.inode),
+                Some(&file_like),
+                writes,
+                open.non_block(),
+            )
+            .await;
+        if res.is_err() {
+            let _ = proc.close_file(fd);
+        }
+        res
     }
 
     /// open file relative to directory file descriptor

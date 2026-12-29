@@ -23,7 +23,7 @@ mod watch;
 pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
-pub use writeback::{resize_cached, sync_page_cache, sync_shared_file_vmo};
+pub use writeback::{punch_cached, resize_cached, sync_page_cache, sync_shared_file_vmo};
 
 bitflags::bitflags! {
     /// File open flags
@@ -2435,6 +2435,9 @@ impl FileLike for File {
             // evdev's string and bitmap ioctls (`EVIOCGNAME`, `EVIOCGBIT`,
             // `EVIOCGKEY`, ...) return the bytes they copied (`str_to_user`,
             // `bits_to_user`), and libevdev reads that length.
+            return Ok(inner.inode.io_control(request as u32, arg1)?);
+        } else if super::procfs::nsfs_target(&inner.inode).is_some() {
+            // nsfs answers in the return value (`NS_GET_NSTYPE`).
             return Ok(inner.inode.io_control(request as u32, arg1)?);
         } else {
             inner.inode.io_control(request as u32, arg1)?;

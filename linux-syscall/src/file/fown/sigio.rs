@@ -289,6 +289,10 @@ fn reasons(file: &dyn FileLike, (moved_in, moved_out): (bool, bool)) -> Vec<Sign
 
 /// `send_sigio`: the owner is one thread, one process, or every process of
 /// a group, each passed through `sigio_perm` on its own.
+pub(super) fn send(fown: &Fown, fd: i32, code: SignalCode) {
+    send_sigio(fown, fd, code)
+}
+
 fn send_sigio(fown: &Fown, fd: i32, code: SignalCode) {
     let id = fown.id as u64;
     match fown.kind {

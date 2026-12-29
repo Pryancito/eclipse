@@ -740,6 +740,16 @@ fn the_struct_each_stat_fills_is_the_one_the_table_names() {
                 UserOutPtr::from(fs_name.as_mut_ptr() as usize),
             )
             .expect("fstatfs by name");
+            // `f_bfree`, `f_bavail` and `f_ffree` are of the one ramfs pool
+            // every test's files come out of, which the tests running beside
+            // this one fill and empty between the two calls: they are only
+            // asked to be written. Every other word has to agree.
+            const LIVE: [core::ops::Range<usize>; 2] = [24..40, 48..56];
+            for range in LIVE {
+                assert_ne!(fs_num[range.clone()], [0u8; 16][..range.len()]);
+                fs_num[range.clone()].fill(0);
+                fs_name[range].fill(0);
+            }
             assert_eq!(fs_num[..], fs_name[..]);
         })
     });
@@ -1650,9 +1660,9 @@ fn the_descriptors_these_arms_hand_out_and_the_ones_they_ask_for() {
 
             // And one arm that reads nothing and refuses everything.
             assert_eq!(
-                by_number(sys, Sys::NAME_TO_HANDLE_AT, [A_DESCRIPTOR_OF_NOBODY; 6]).await,
+                by_number(sys, Sys::QUOTACTL, [A_DESCRIPTOR_OF_NOBODY; 6]).await,
                 errno(LxError::ENOSYS),
-                "name_to_handle_at answered something other than ENOSYS"
+                "quotactl answered something other than ENOSYS"
             );
         })
     });
