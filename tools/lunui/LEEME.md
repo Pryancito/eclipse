@@ -16,7 +16,7 @@ formas de **WinUI 3** y nuestra paleta encima. Lo que hay hoy y lo que falta:
 | El tema, como tabla de papeles | `src/tema.rs` + `src/tecno.rs` |
 | El panel anclado (`wlr-layer-shell`) | `src/plataforma.rs`, sobre smithay-client-toolkit |
 | El `ITopLevelImpl` de FerroUI sobre ese panel | **falta**, y es lo siguiente |
-| Ventanas normales (`xdg-shell`) y decoracion del servidor | **falta**; las pide Helios |
+| Ventanas normales (`xdg-shell`) y decoracion del servidor | `src/ventana.rs`, probado dentro de sway; falta montarle FerroUI encima |
 | Teclado y raton | **falta** |
 | El tema «Corona» | **falta** |
 | Pasar `lunarbar`, `lunarrun`, `lunarbg` y Helios | **falta**; `lunarbar` el ultimo, que esta siempre en pantalla |

@@ -66,6 +66,7 @@ pub mod teclas;
 pub mod tecno;
 pub mod tema;
 mod tema_alias;
+pub mod ventana;
 
 // La pila, re-exportada: un lunar* nombra `lunui` y nada mas, para que subir
 // FerroUI de version sea un solo sitio. Upstream avisa de que la 0.7.0 puede
