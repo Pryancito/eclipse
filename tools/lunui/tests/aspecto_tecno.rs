@@ -1,132 +1,18 @@
-//! Que un control de WinUI sale con los colores de Eclipse, **pintado**.
+//! Que un control de WinUI sale con los colores de **Eclipse**, pintado.
 //!
-//! Aqui no hay escritorio ni tarjeta, asi que la unica forma de ver un aspecto
-//! es la plataforma sin pantalla de FerroUI: abre una ventana de verdad, la
-//! pinta con Vello en un mapa de bits y lo devuelve. Lo que se comprueba son
-//! los pixeles, no que un recurso tenga el valor que se le acaba de poner, que
-//! no probaria nada: si el orden de busqueda fuera el contrario, el recurso
-//! estaria bien puesto y la ventana saldria azul Microsoft igual.
+//! El arnes esta en `comun::aspecto`, que es quien abre la ventana sin pantalla
+//! y lee sus pixeles.
 
+mod comun;
+
+use comun::aspecto::{etiqueta, pintar, vestir_con};
 use ferroui_base::layout::{HorizontalAlignment, VerticalAlignment};
-use ferroui_base::media::Color;
-use ferroui_base::threading::CancellationToken;
-use ferroui_base::{
-    ferro_class, ferro_impl_classes, instantiate, FerroObjectImpl, PixelRect, Ref, Thickness,
-};
-use ferroui_controls::{
-    AppBuilder, Application, ApplicationImpl, Button, Control, NewApplication, SizeToContent,
-    TextBlock, Window,
-};
-use ferroui_headless::{
-    FerroHeadlessPlatformExtensions, FerroHeadlessPlatformOptions, HeadlessUnitTestSession,
-    HeadlessWindowExtensions,
-};
-use std::time::Duration;
+use ferroui_base::Thickness;
+use ferroui_controls::{Button, Control};
 
-/// La aplicacion de los tests: exactamente la que un lunar* construira.
-#[repr(C)]
-struct AppDePrueba {
-    base: Application,
-}
-
-ferro_class!(AppDePrueba: Application);
-ferro_impl_classes!(AppDePrueba: FerroObjectImpl);
-
-impl NewApplication for AppDePrueba {
-    fn new_application() -> Ref<Self> {
-        let app = instantiate(Self {
-            base: Application::construct(),
-        });
-        lunui::vestir(&app.clone().upcast::<Application>(), &lunui::tecno::PALETA);
-        app
-    }
-}
-
-impl ApplicationImpl for AppDePrueba {}
-
-fn constructor() -> AppBuilder {
-    lunui::constructor::<AppDePrueba>().use_headless(FerroHeadlessPlatformOptions {
-        // Lo que hace el test un test: con `true` la plataforma no dibuja nada
-        // y el mapa de bits sale en blanco, que es como pasaria sin mirarlo.
-        use_headless_drawing: false,
-        ..FerroHeadlessPlatformOptions::default()
-    })
-}
-
-/// El contenido de un boton: una linea de texto.
-fn etiqueta(texto: &str) -> Ref<TextBlock> {
-    let block = TextBlock::new();
-    block.set_text(Some(texto));
-    block
-}
-
-/// Un fotograma de una ventana: sus pixeles en BGRA y su ancho en pixeles.
-struct Fotograma {
-    pixeles: Vec<u8>,
-    ancho: i32,
-    alto: i32,
-}
-
-impl Fotograma {
-    fn en(&self, x: i32, y: i32) -> Color {
-        let i = ((y * self.ancho + x) * 4) as usize;
-        // La plataforma sin pantalla entrega **RGBA**, no BGRA: comprobado
-        // leyendo la esquina de una ventana y viendo salir `#140b06` donde la
-        // paleta dice `#060b14`.
-        Color::from_argb(
-            self.pixeles[i + 3],
-            self.pixeles[i],
-            self.pixeles[i + 1],
-            self.pixeles[i + 2],
-        )
-    }
-
-    /// Cuantos pixeles de la ventana estan a menos de `tolerancia` de `color`
-    /// en cada canal. El antialias de Vello mueve los bordes un punto o dos,
-    /// asi que la comparacion no puede ser exacta salvo en una zona plana.
-    fn cuantos(&self, color: Color, tolerancia: i32) -> usize {
-        let cerca = |a: u8, b: u8| (a as i32 - b as i32).abs() <= tolerancia;
-        (0..self.alto)
-            .flat_map(|y| (0..self.ancho).map(move |x| (x, y)))
-            .filter(|(x, y)| {
-                let p = self.en(*x, *y);
-                cerca(p.r, color.r) && cerca(p.g, color.g) && cerca(p.b, color.b)
-            })
-            .count()
-    }
-}
-
-/// Abre una ventana con `contenido` dentro, la pinta y devuelve el fotograma.
-fn pintar(contenido: fn() -> Ref<Control>) -> Fotograma {
-    let session = HeadlessUnitTestSession::start_new(constructor);
-    let fotograma = session
-        .dispatch_result(
-            move || {
-                let window = Window::new();
-                window.set_content(Some(Control::boxed(contenido())));
-                window.set_size_to_content(SizeToContent::WIDTH_AND_HEIGHT);
-                window.show();
-
-                let frame = window
-                    .capture_rendered_frame()
-                    .expect("la ventana pinto un fotograma");
-                let size = frame.pixel_size();
-                let (ancho, alto) = (size.width, size.height);
-                let stride = ancho * 4;
-                let mut pixeles = vec![0u8; (stride * alto) as usize];
-                frame.copy_pixels(PixelRect::new(0, 0, ancho, alto), &mut pixeles, stride);
-                Fotograma {
-                    pixeles,
-                    ancho,
-                    alto,
-                }
-            },
-            CancellationToken::none(),
-        )
-        .wait_timeout(Duration::from_secs(60))
-        .expect("el pintado no se cancelo");
-    session.dispose();
-    fotograma
+/// Antes de nada, la paleta de este binario.
+fn tecno() {
+    vestir_con(lunui::tecno::PALETA);
 }
 
 /// El fondo de una ventana es el `#060b14` de Eclipse, no el gris de WinUI.
@@ -135,6 +21,7 @@ fn pintar(contenido: fn() -> Ref<Control>) -> Fotograma {
 /// decir que es fondo pase lo que pase con el contenido.
 #[test]
 fn el_fondo_de_la_ventana_es_el_de_eclipse() {
+    tecno();
     let frame = pintar(|| {
         let button = Button::new();
         button.set_content(Some(Control::boxed(etiqueta("Aceptar"))));
@@ -165,6 +52,7 @@ fn el_fondo_de_la_ventana_es_el_de_eclipse() {
 /// recursos que reescribe `tecno`.
 #[test]
 fn un_boton_de_acento_sale_cian() {
+    tecno();
     let frame = pintar(|| {
         let button = Button::new();
         button.set_content(Some(Control::boxed(etiqueta("Aceptar"))));
@@ -207,6 +95,7 @@ fn un_boton_de_acento_sale_cian() {
 /// mayusculas, que es donde un moldeado mal numerado se nota.
 #[test]
 fn el_texto_se_pinta_con_el_color_del_tema() {
+    tecno();
     let frame = pintar(|| {
         let block = etiqueta("AcentuaciOn");
         block.set_margin(Thickness::uniform(8.0));
@@ -244,6 +133,7 @@ fn el_texto_se_pinta_con_el_color_del_tema() {
 /// Lo arregla la tabla de `tema_alias.rs`, sacada del propio tema.
 #[test]
 fn un_boton_normal_sale_con_la_placa_y_el_texto_del_tema() {
+    tecno();
     let frame = pintar(|| {
         let button = Button::new();
         button.set_content(Some(Control::boxed(etiqueta("Aceptar"))));
