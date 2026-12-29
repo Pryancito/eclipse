@@ -890,6 +890,8 @@ pub fn umount_fs(target: &str, flags: usize) -> LxResult<()> {
         return Ok(());
     }
     umount_from(&root, ns.table(), target, flags)?;
+    // A path found through the filesystem that went is not one now.
+    super::dcache::invalidate();
     super::served::unmounted(&normalize_target(target));
     hunter::media::note_umount(&normalize_target(target));
     Ok(())

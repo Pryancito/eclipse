@@ -379,6 +379,11 @@ impl Drop for PagedBytes {
 }
 
 impl PagedBytes {
+    /// How many blocks hold data: the length less its holes.
+    fn resident_blocks(&self) -> usize {
+        self.blocks.iter().filter(|b| b.is_some()).count()
+    }
+
     /// An empty file charged to `limit`.
     fn limited(limit: Option<Arc<Limit>>) -> Self {
         Self {
@@ -897,6 +902,13 @@ impl INode for LockedINode {
         let file = self.0.read();
         let mut metadata = file.extra.clone();
         metadata.size = file.content.len();
+        // `st_blksize` and `st_blocks` as a tmpfs gives them: a page, and the
+        // 512-byte units of the pages the file really holds (a hole holds
+        // none). Both were 0, and gdbm sizes its buckets by `st_blksize`:
+        // a database made on a tmpfs was "Malformed bucket header" at its
+        // first store (xfstests generic/010).
+        metadata.blk_size = BLOCK;
+        metadata.blocks = file.content.resident_blocks() * (BLOCK / 512);
         Ok(metadata)
     }
 
@@ -2740,5 +2752,18 @@ mod tests {
         drop(f);
         root.unlink("f").unwrap();
         assert_eq!(fs.info().bfree, 8, "the removed file's blocks came back");
+    }
+
+    /// `stat` on a tmpfs file: a page for `st_blksize`, and `st_blocks` the
+    /// 512-byte units of the pages it holds, holes not counted.
+    #[test]
+    fn stat_gives_a_page_for_blksize_and_counts_only_written_pages() {
+        let fs = RamFS::new();
+        let f = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
+        f.write_at(0, b"abc").unwrap();
+        f.write_at(10 * BLOCK, b"x").unwrap();
+        let m = f.metadata().unwrap();
+        assert_eq!(m.blk_size, 4096);
+        assert_eq!(m.blocks, 2 * (BLOCK / 512), "two pages written, nine holes");
     }
 }
