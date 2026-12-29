@@ -58,6 +58,34 @@ pub fn parece_relleno(es: &Escena, palabra: &str, foco_titulo: &str) -> Option<R
     None
 }
 
+/// **Lo que le falta a una escena que se quedo en el principio**, dicho para
+/// que el modelo la componga otra vez.
+///
+/// El 29-dic una calculadora salio con su pantalla y nada mas: una escena
+/// valida, que se dibuja, y que no sirve. Son dos señales y ninguna mira la
+/// palabra: una pantalla en la que no hay nada que pueda escribir, y una escena
+/// que no llega a la cuarta parte de las formas que el propio modelo dijo en su
+/// plano (`formas`), que siempre dice de menos.
+pub fn se_quedo_corta(es: &Escena, formas: Option<usize>) -> Option<String> {
+    let suya = |e: &&crate::escena::Elemento| {
+        e.clase() == Some(Tipo::Campo) && e.canal.is_empty() && !e.nombre.is_empty()
+    };
+    let manda = es
+        .elementos
+        .iter()
+        .any(|e| e.accion().is_some() || e.es_control());
+    if let Some(c) = es.elementos.iter().find(suya).filter(|_| !manda) {
+        return Some(format!(
+            "it has the display «{}» and nothing that works it: the keys are missing",
+            c.nombre
+        ));
+    }
+    let hay = es.elementos.len();
+    formas
+        .filter(|f| hay * 4 <= *f)
+        .map(|f| format!("it stops at {hay} elements, and the design you planned has about {f}"))
+}
+
 /// Los rotulos de la escena, los que un humano lee: lo que lleva un `boton`, un
 /// `texto` o un `campo`. Lo demas no tiene palabras.
 fn rotulos(es: &Escena) -> Vec<String> {

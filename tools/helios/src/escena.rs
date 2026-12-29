@@ -2751,9 +2751,9 @@ fn cajas(hondo: usize, tope: usize) -> Vec<serde_json::Value> {
     if hondo > 1 {
         dentro.extend(cajas(hondo - 1, tope));
     }
-    let lista = |de: Vec<serde_json::Value>| {
+    let lista = |de: Vec<serde_json::Value>, menos: usize| {
         serde_json::json!({
-            "type": "array", "minItems": 1, "maxItems": tope, "items": { "anyOf": de }
+            "type": "array", "minItems": menos, "maxItems": tope, "items": { "anyOf": de }
         })
     };
     crate::cajas::CAJAS
@@ -2764,8 +2764,15 @@ fn cajas(hondo: usize, tope: usize) -> Vec<serde_json::Value> {
             } else {
                 dentro.clone()
             };
+            // **Una fila de uno no es una fila.** El 29-dic gemma4 metio la
+            // pantalla de una calculadora sola en una, cerro la fila, y con
+            // ella la columna y la escena: sin una tecla.
+            let menos = match c {
+                crate::cajas::FILA | crate::cajas::REJILLA => 2,
+                _ => 1,
+            };
             let (no, si) = campos_de_caja(c);
-            objeto(c, no, si, Some(lista(hijos)))
+            objeto(c, no, si, Some(lista(hijos, menos)))
         })
         .collect()
 }

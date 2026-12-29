@@ -121,3 +121,45 @@ fn copiar_el_titulo_de_la_ventana_enfocada_es_un_no_se() {
     // Y sin foco no hay nada que copiar.
     assert!(parece_relleno(&e, "hjklsblhsjkbhjbsjhsshvsjh", "").is_none());
 }
+
+fn con(elementos: serde_json::Value) -> Escena {
+    let j = serde_json::json!({
+        "titulo": "x", "fondo": "#060b14", "frente": "#d6e6f5",
+        "elementos": elementos, "ancho": 350, "alto": 500
+    });
+    Escena::leer_tolerante(&j.to_string()).expect("se lee").0
+}
+
+/// Lo que compuso gemma4 el 29-dic con «calculadora»: la pantalla, y se acabo.
+#[test]
+fn una_pantalla_sin_nada_que_la_llene_se_pide_otra_vez() {
+    let sola = con(serde_json::json!([{ "tipo": "columna", "hijos": [
+        { "tipo": "campo", "nombre": "pantalla", "texto": "0" }
+    ]}]));
+    let que = se_quedo_corta(&sola, None).expect("paso por entera");
+    assert!(que.contains("pantalla") && que.contains("keys"), "{que}");
+
+    let con_tecla = con(serde_json::json!([{ "tipo": "columna", "hijos": [
+        { "tipo": "campo", "nombre": "cuenta", "texto": "0" },
+        { "tipo": "boton", "texto": "+1", "radio": 4, "color": "#38e1ff",
+          "accion": "suma", "destino": "cuenta", "valor": "1" }
+    ]}]));
+    assert_eq!(se_quedo_corta(&con_tecla, Some(4)), None);
+
+    // La que habla con otra ventana se llena desde fuera.
+    let de_fuera = con(serde_json::json!([{ "tipo": "columna", "hijos": [
+        { "tipo": "campo", "nombre": "total", "texto": "0", "canal": "cuenta" }
+    ]}]));
+    assert_eq!(se_quedo_corta(&de_fuera, None), None);
+}
+
+/// Un reloj son pocas formas y esta entero: solo cuenta lo que dijo el plano.
+#[test]
+fn una_escena_que_no_llega_a_la_cuarta_parte_de_su_plano_se_quedo_corta() {
+    let una = con(serde_json::json!([
+        { "tipo": "disco", "x": 10, "y": 10, "diametro": 100, "color": "#38e1ff" }
+    ]));
+    assert_eq!(se_quedo_corta(&una, None), None);
+    assert_eq!(se_quedo_corta(&una, Some(3)), None);
+    assert!(se_quedo_corta(&una, Some(11)).is_some_and(|q| q.contains("11")));
+}
