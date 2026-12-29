@@ -67,7 +67,7 @@ impl INode for ProcNsRoot {
     }
 
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(10, 4 + self.pids().len()))
+        Ok(dir_metadata(PROC_ROOT_INO, 4 + self.pids().len()))
     }
 
     fn as_any_ref(&self) -> &dyn Any {

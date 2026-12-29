@@ -215,6 +215,8 @@ pub struct LinuxThreadExt {
     /// Its tid in its process's PID namespace, when that is not the
     /// machine's and it is not the leader (whose tid is the pid).
     pid: crate::process::PidNumber,
+    /// What it has read and written (`/proc/<pid>/task/<tid>/io`).
+    pub io: io_acct::IoCounters,
 }
 
 /// Linux threads that exist, machine-wide: Linux's `nr_threads`.
@@ -432,6 +434,7 @@ impl LinuxThreadExt {
             _slot: slot,
             _user: None,
             pid: crate::process::PidNumber::new(crate::process::PidNamespace::initial()),
+            io: Default::default(),
         }
     }
 
@@ -464,6 +467,7 @@ impl LinuxThreadExt {
             _charge: charge,
             _user: user,
             pid: crate::process::PidNumber::new(ns),
+            io: Default::default(),
             ..Self::with_slot(linux, slot)
         })
     }
@@ -2051,6 +2055,9 @@ impl LinuxThread {
 
 #[cfg(test)]
 mod child_fresh_tests;
+
+pub mod io_acct;
+
 #[cfg(test)]
 mod deliverable_mirror_tests;
 #[cfg(test)]

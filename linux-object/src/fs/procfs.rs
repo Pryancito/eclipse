@@ -54,6 +54,7 @@ mod kmem;
 mod layout;
 /// `/proc/<pid>/limits`, in its own file for the same reason.
 mod limits;
+mod io;
 #[cfg(test)]
 mod mounts_tests;
 #[cfg(test)]
@@ -912,7 +913,7 @@ impl INode for ProcRootINode {
         // `net`, `sysvipc`, `sys` and `perf`, plus a `/proc/<pid>` per live
         // process -- which is why Linux's `/proc` nlink moves as processes come
         // and go (`proc_root_getattr`: `nlink + nr_processes()`).
-        Ok(dir_metadata(10, 4 + pid_dir_processes().len()))
+        Ok(dir_metadata(PROC_ROOT_INO, 4 + pid_dir_processes().len()))
     }
 
     fn as_any_ref(&self) -> &dyn Any {
@@ -1001,6 +1002,12 @@ impl INode for ProcRootINode {
                 if let Some(pid) = proc_name_to_int(name) {
                     if crate::process::find_task(pid as _).is_some() {
                         return Ok(Arc::new(ProcPidDirINode { pid }));
+                    }
+                    // A thread's tid is found too, though not listed
+                    // (`proc_pid_lookup` looks up any task, not a leader).
+                    if let Some((proc, _)) = crate::process::find_thread(pid as _) {
+                        let tid = pid as u64;
+                        return Ok(Arc::new(ProcTidDirINode { pid: proc.id(), tid }));
                     }
                 }
                 Err(FsError::EntryNotFound)
@@ -1097,7 +1104,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 30] {
+    fn entries() -> [&'static str; 31] {
         [
             ".",
             "..",
@@ -1129,6 +1136,7 @@ impl ProcPidDirINode {
             "uid_map",
             "gid_map",
             "setgroups",
+            "io",
         ]
     }
 }
@@ -1245,6 +1253,10 @@ impl INode for ProcPidDirINode {
             "limits" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Limits,
+            })),
+            "io" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Io,
             })),
             "auxv" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
@@ -1457,9 +1469,9 @@ struct ProcTidDirINode {
 }
 
 impl ProcTidDirINode {
-    fn entries() -> [&'static str; 10] {
+    fn entries() -> [&'static str; 11] {
         [
-            ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe",
+            ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
         ]
     }
 
@@ -1521,6 +1533,11 @@ impl INode for ProcTidDirINode {
                 tid: self.tid,
                 kind: ProcTidFileKind::Status,
             })),
+            "io" => Ok(Arc::new(ProcTidFileINode {
+                pid: self.pid,
+                tid: self.tid,
+                kind: ProcTidFileKind::Io,
+            })),
             "fd" | "fdinfo" | "cwd" | "root" | "exe" => pid_dir_inode(self.pid).find(name),
             _ => Err(FsError::EntryNotFound),
         }
@@ -1540,6 +1557,7 @@ impl INode for ProcTidDirINode {
 enum ProcTidFileKind {
     Stat,
     Status,
+    Io,
 }
 
 impl ProcTidFileKind {
@@ -1549,6 +1567,7 @@ impl ProcTidFileKind {
         match self {
             Self::Stat => 2,
             Self::Status => 3,
+            Self::Io => io::TID_IO_SLOT,
         }
     }
 }
@@ -1565,6 +1584,7 @@ impl ProcTidFileINode {
         Ok(match self.kind {
             ProcTidFileKind::Stat => proc_task_stat(&proc, Some(&thread)).into_bytes(),
             ProcTidFileKind::Status => proc_task_status(&proc, Some(&thread)).into_bytes(),
+            ProcTidFileKind::Io => io::thread_text(&thread).into_bytes(),
         })
     }
 }
@@ -2974,6 +2994,7 @@ enum ProcPidFileKind {
     MountInfo,
     Kmem,
     KmemLimit,
+    Io,
 }
 
 impl ProcPidFileKind {
@@ -3001,6 +3022,7 @@ impl ProcPidFileKind {
             Self::MountInfo => 22,
             Self::Kmem => 23,
             Self::KmemLimit => 24,
+            Self::Io => io::PID_IO_SLOT,
         }
     }
 
@@ -3152,6 +3174,7 @@ impl ProcPidFileINode {
             ProcPidFileKind::OomScore => oom::score_text(&proc).into_bytes(),
             ProcPidFileKind::Kmem => kmem::text(&proc).into_bytes(),
             ProcPidFileKind::KmemLimit => kmem::limit_text(&proc).into_bytes(),
+            ProcPidFileKind::Io => io::process_text(&proc).into_bytes(),
             // One namespace: every process's is the machine's.
             ProcPidFileKind::Mounts => super::proc_mounts_content().into_bytes(),
             ProcPidFileKind::MountInfo => super::mountinfo::content(proc.try_linux()).into_bytes(),
@@ -6143,7 +6166,7 @@ mod pid_task_dir_tests {
         };
         assert_eq!(
             names_of(&dir),
-            alloc::vec![".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe"]
+            alloc::vec![".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io"]
         );
         for name in ["comm", "stat", "status"] {
             let file = dir.find(name).unwrap();

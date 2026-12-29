@@ -49,6 +49,18 @@ mod cwd;
 /// that a second name is the same inode, the order each one judges its
 /// arguments in, and that the directory-into-itself trap closes before the
 /// filesystem is asked.
+/// A name `/proc` does not have cannot be made there: `ENOENT`, before any
+/// permission or read-only mount. Proc's lookups (`proc_root_lookup`,
+/// `proc_pid_lookup`, `proc_lookup_de`) answer a miss with `-ENOENT` rather
+/// than a negative dentry, so `filename_create` and `lookup_open` stop at
+/// the lookup and never reach `may_create` or `mnt_want_write`.
+pub(crate) fn missing_in_proc(dir: &Arc<dyn INode>) -> LxResult<()> {
+    match dir.fs().info().ftype == rcore_fs::vfs::PROC_SUPER_MAGIC {
+        true => Err(LxError::ENOENT),
+        false => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod wiring_tests;
 
@@ -157,6 +169,7 @@ impl Syscall<'_> {
         if inode.find(file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        missing_in_proc(&inode)?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         let create_mode = proc.apply_umask(mkdir_perm(mode));
         let created = inode
@@ -200,6 +213,7 @@ impl Syscall<'_> {
         if inode.find(file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        missing_in_proc(&inode)?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         // `vfs_mknod`: a character or block device node needs `CAP_MKNOD`,
         // asked after `may_create`. A character node of device 0 is a
@@ -595,6 +609,7 @@ impl Syscall<'_> {
         if inode.find(file_name).is_ok() {
             return Err(LxError::EEXIST);
         }
+        missing_in_proc(&inode)?;
         proc.check_access(&dir_metadata, 0o3, true)?;
         let mode = proc.apply_umask(0o777);
         let symlink_inode = inode
@@ -2819,3 +2834,5 @@ mod mknod_file_type_tests {
 }
 #[cfg(test)]
 mod no_such_op_tests;
+#[cfg(test)]
+mod proc_create_tests;

@@ -771,6 +771,7 @@ impl Syscall<'_> {
                             (file_inode, false, walked)
                         }
                         Err(FsError::EntryNotFound) => {
+                            super::dir::missing_in_proc(&dir_inode)?;
                             proc.check_access(&dir_metadata, 0o3, true)?;
                             // `build_open_flags`: `op->mode = mode & S_IALLUGO`.
                             // Without the mask, `open(..., O_CREAT, 0o100644)`

@@ -91,3 +91,8 @@ pub(super) fn proc_sys_mmap_min_addr_content() -> String {
 pub(super) fn proc_sys_nr_open_content() -> String {
     String::from("1048576\n")
 }
+
+/// `/proc`'s own inode number: `PROC_ROOT_INO`, 1, which `stat /proc` shows
+/// and gVisor's `RootInodeNumber` checks. Nothing else in `/proc` has it:
+/// the fixed numbers start at 10.
+pub(super) const PROC_ROOT_INO: usize = 1;

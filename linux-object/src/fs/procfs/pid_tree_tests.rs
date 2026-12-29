@@ -57,7 +57,7 @@ fn every_entry_of_a_process_directory_is_there() {
     assert_eq!(dir.find(".").unwrap().metadata().unwrap().inode, md.inode);
     assert_eq!(
         dir.find("..").unwrap().metadata().unwrap().inode,
-        10,
+        PROC_ROOT_INO,
         "/proc"
     );
     assert_eq!(dir.find("nope").err(), Some(FsError::EntryNotFound));
@@ -153,5 +153,5 @@ fn every_name_of_proc_net_opens() {
     }
     assert!(net.find("nope").is_err());
     assert!(net.write_at(0, b"x").is_err());
-    assert_eq!(net.find("..").unwrap().metadata().unwrap().inode, 10);
+    assert_eq!(net.find("..").unwrap().metadata().unwrap().inode, PROC_ROOT_INO);
 }
