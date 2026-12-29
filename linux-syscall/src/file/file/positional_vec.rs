@@ -36,7 +36,10 @@ impl Syscall<'_> {
         let mut done = 0usize;
         while done < total {
             let want = (total - done).min(buf.len());
-            let n = match file_like.read_at(offset + done as u64, &mut buf[..want]).await {
+            let n = match file_like
+                .read_at(offset + done as u64, &mut buf[..want])
+                .await
+            {
                 Ok(n) => n,
                 Err(_) if done > 0 => break,
                 Err(e) => return Err(e),

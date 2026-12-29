@@ -2190,7 +2190,10 @@ mod abi_numbers_tests {
             );
         }
         // The barrier commands fence; registering one does not.
-        assert_eq!(membarrier_verdict(MEMBARRIER_GLOBAL, 0, 0), Ok((0, true, 0)));
+        assert_eq!(
+            membarrier_verdict(MEMBARRIER_GLOBAL, 0, 0),
+            Ok((0, true, 0))
+        );
         assert_eq!(
             membarrier_verdict(MEMBARRIER_PRIVATE_EXPEDITED_SYNC_CORE, 0, u32::MAX),
             Ok((0, true, 0))
@@ -2230,7 +2233,10 @@ mod membarrier_registration_tests {
             Err(LxError::EPERM),
             "each kind is registered on its own"
         );
-        assert_eq!(membarrier_verdict(MEMBARRIER_GLOBAL_EXPEDITED, 0, 0), Ok((0, true, 0)));
+        assert_eq!(
+            membarrier_verdict(MEMBARRIER_GLOBAL_EXPEDITED, 0, 0),
+            Ok((0, true, 0))
+        );
         assert_eq!(membarrier_verdict(pe, 0, reg_pe), Ok((0, true, 0)));
         assert_eq!(
             membarrier_verdict(MEMBARRIER_GET_REGISTRATIONS, 0, reg_pe),
@@ -3714,13 +3720,13 @@ mod sysinfo_layout_tests {
 #[cfg(test)]
 mod rlimit_wiring_tests;
 
+mod reboot_ns;
+mod swap;
 /// The machine a program asks about: the two names it can set and the
 /// `utsname` it reads them back from, its execution domain, which CPU it is
 /// on, and the numbers `uptime` and `top` print.
 #[cfg(test)]
 mod uts_and_machine_tests;
-mod reboot_ns;
-mod swap;
 
 /// What a program asks about its own privilege and what priority the disk
 /// serves it at: the two capability sets through their version

@@ -393,7 +393,11 @@ impl PagedBytes {
         };
         if first_full > last_full {
             // Inside one block.
-            zero(offset / BLOCK, offset % BLOCK, end - (offset / BLOCK) * BLOCK);
+            zero(
+                offset / BLOCK,
+                offset % BLOCK,
+                end - (offset / BLOCK) * BLOCK,
+            );
             return;
         }
         if offset % BLOCK != 0 {
@@ -402,7 +406,11 @@ impl PagedBytes {
         if end % BLOCK != 0 && end / BLOCK >= first_full {
             zero(end / BLOCK, 0, end % BLOCK);
         }
-        let gone: Vec<usize> = self.blocks.range(first_full..last_full).map(|(&k, _)| k).collect();
+        let gone: Vec<usize> = self
+            .blocks
+            .range(first_full..last_full)
+            .map(|(&k, _)| k)
+            .collect();
         for k in gone {
             self.blocks.remove(&k);
         }
