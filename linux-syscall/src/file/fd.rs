@@ -886,6 +886,22 @@ impl Syscall<'_> {
             if nodev_blocks(flags, metadata.type_) && linux_object::fs::path_is_nodev(&opened) {
                 return Err(LxError::EACCES);
             }
+            // `sb_permission` and `mnt_want_write`: a file, a directory or a
+            // link on a read-only mount opens for reading only. The write
+            // used to be refused later, so `touch` there got a descriptor
+            // and then failed to set the times (xfstests generic/294).
+            // Devices, fifos and sockets are not the mount's to refuse.
+            if !flags.is_path()
+                && !created
+                && (open_needs(flags).1 || flags.contains(OpenFlags::TRUNCATE))
+                && matches!(
+                    metadata.type_,
+                    FileType::File | FileType::Dir | FileType::SymLink
+                )
+                && linux_object::fs::path_is_read_only(&opened)
+            {
+                return Err(LxError::EROFS);
+            }
             // `kernfs_fop_open` and `proc_sys_permission`: on `/sys` and
             // `/proc/sys` a file with no write bit cannot be opened for
             // writing at all, root included (`CAP_DAC_OVERRIDE` does not

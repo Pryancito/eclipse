@@ -3077,6 +3077,14 @@ impl Syscall<'_> {
                 nsec: t.nsec as i32,
             };
         }
+        // `notify_change` stamps the change time on every attribute change,
+        // a time set by hand included: ctime is the one time a caller cannot
+        // choose (xfstests generic/221 looks for it after a `futimens`).
+        let now = TimeSpec::now();
+        metadata.ctime = rcore_fs::vfs::Timespec {
+            sec: now.sec as i64,
+            nsec: now.nsec as i32,
+        };
         inode.set_metadata(&metadata)?;
         Ok(0)
     }

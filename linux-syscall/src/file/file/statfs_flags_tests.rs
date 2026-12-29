@@ -319,3 +319,41 @@ fn a_tmpfs_is_a_new_filesystem_and_its_files_go_with_it() {
     assert!(got.3, "the file under the mount point is gone after the umount");
     assert!(!got.4, "the tmpfs's file outlived the umount");
 }
+
+/// `open(path, flags)`, closed again: only the answer matters.
+fn open_answer(sys: &Syscall<'_>, path: &str, flags: usize) -> LxResult<()> {
+    let path = Some(c(path));
+    let fd = FileDesc::from(sys.sys_openat(FileDesc::CWD, ptr(&path), flags, 0)?);
+    sys.sys_close(fd)?;
+    Ok(())
+}
+
+#[test]
+fn a_file_on_a_read_only_mount_does_not_open_for_writing() {
+    // `sb_permission`: EROFS at the open, so `touch` says "cannot touch"
+    // (xfstests generic/294). The open used to succeed and only the write
+    // or the time it set was refused.
+    const O_WRONLY: usize = 1;
+    const O_RDWR: usize = 2;
+    const O_TRUNC: usize = 0o1000;
+    let proc = a_process(49_919, "sf_rofile");
+    let got = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            tmpfs(sys, "/sf_rofile/r", MS_RDONLY).await;
+            let got = (
+                open_answer(sys, "/sf_rofile/r/f", O_WRONLY),
+                open_answer(sys, "/sf_rofile/r/f", O_RDWR),
+                open_answer(sys, "/sf_rofile/r/f", O_TRUNC),
+                open_answer(sys, "/sf_rofile/r/f", 0),
+                open_answer(sys, "/sf_rofile/n/f", O_WRONLY),
+            );
+            umount(sys, "/sf_rofile/r");
+            got
+        })
+    });
+    assert_eq!(got.0, Err(LxError::EROFS), "O_WRONLY");
+    assert_eq!(got.1, Err(LxError::EROFS), "O_RDWR");
+    assert_eq!(got.2, Err(LxError::EROFS), "O_TRUNC");
+    assert_eq!(got.3, Ok(()), "for reading it opens");
+    assert_eq!(got.4, Ok(()), "off the mount it opens for writing");
+}
