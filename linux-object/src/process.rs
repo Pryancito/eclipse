@@ -39,6 +39,7 @@ pub mod exec_gate;
 /// The thread a child was forked by, and what its exit tells the child.
 mod forking_thread;
 pub mod remote_memory;
+pub mod ptrace;
 /// Linux syscalls answered by a userspace server.
 pub mod syscall_redirect;
 pub use forking_thread::forget_forking_thread;
@@ -1174,6 +1175,15 @@ pub async fn wait_child_reporting(
         park.prepare();
         check_signals()?;
         let seen = child_events_seen(proc);
+        match ptrace::wait_for_pid(proc, pid, reap) {
+            ptrace::PidWait::Report(status) => return Ok((status, ChildCpu::default(), 0)),
+            ptrace::PidWait::Hold if nonblock => return Err(LxError::EAGAIN),
+            ptrace::PidWait::Hold => {
+                park.sleep(proc, seen).await;
+                continue;
+            }
+            ptrace::PidWait::Go => {}
+        }
         // One hold of the lock for both looks: a death recorded between them
         // moves the child from `children` to `reaped_children`, and two
         // holds saw it in neither and answered ECHILD for a child that was
@@ -1261,8 +1271,20 @@ pub async fn wait_child_any_reporting(
         park.prepare();
         check_signals()?;
         let seen = child_events_seen(proc);
+        if pgid.is_none() {
+            if let Some((tid, status)) = ptrace::take_report(proc.id(), None, reap) {
+                return Ok((tid, status, ChildCpu::default(), 0));
+            }
+        }
         if let Some(result) = scan_waitable_children(proc, reap, interest, pgid) {
             return result;
+        }
+        if pgid.is_none() && ptrace::has_tracee(proc.id(), None) {
+            if nonblock {
+                return Err(LxError::EAGAIN);
+            }
+            park.sleep(proc, seen).await;
+            continue;
         }
         {
             let inner = proc.linux().inner.lock();
@@ -1306,9 +1328,10 @@ fn scan_waitable_children(
         let found = inner
             .reaped_children
             .iter()
-            .find(|(_, entry)| {
+            .find(|(&p, entry)| {
                 pgid.map(|want| entry.pgid == want).unwrap_or(true)
                     && interest.children.admits_clone_child(entry.clone_child)
+                    && !ptrace::death_held_from(p, proc.id())
             })
             .map(|(&p, entry)| (p, entry.code, entry.cpu, entry.ruid));
         if let Some((pid, code, cpu, ruid)) = found {
@@ -1331,7 +1354,7 @@ fn scan_waitable_children(
     drop(inner);
 
     for (pid, child) in kids {
-        if interest.exited {
+        if interest.exited && !ptrace::death_held_from(pid, proc.id()) {
             if let Some(code) = exit_handover::waitable_exit_code(&child) {
                 let cpu = child_cpu(&child);
                 if !reap || claim_exited_child(proc, pid, cpu) {
@@ -5573,6 +5596,10 @@ fn is_proc_exe_magic(path: &str) -> bool {
 /// parent dies. No-op when the dying process is INIT itself or nobody can
 /// adopt (the orphans' exits then auto-reap via [`reaper_for`]).
 fn reparent_live_children_to_init(dying: &Arc<Process>) {
+    // Its tracees go on untraced (`exit_ptrace`), whoever adopts its
+    // children.
+    ptrace::tracer_exited(dying.id());
+    ptrace::yama::process_gone(dying.id());
     if dying.id() == INIT_PID {
         return;
     }
@@ -5890,6 +5917,11 @@ pub fn check_signals_of(thread: &Arc<Thread>) -> LxResult<()> {
             if matches!(thread.proc().status(), Status::Exited(_)) {
                 return Err(LxError::EINTR);
             }
+            // A stop its tracer asked for (`PTRACE_INTERRUPT`) cuts a wait
+            // short as a signal does; the call is made again after it.
+            if ptrace::interrupt_owed(thread) {
+                return Err(LxError::EINTR);
+            }
             // Pull process-shared pending bits this thread can now take
             // (unblocked / sigwait) before scanning the per-thread set.
             if let Some(lp) = thread.proc().try_linux() {
@@ -5927,6 +5959,12 @@ pub fn check_signals_of(thread: &Arc<Thread>) -> LxResult<()> {
                     Some(lp) => lp,
                     None => return Ok(()),
                 };
+                // A traced thread is stopped for every signal, ignored or
+                // not, and its tracer decides (`sig_ignored` is false under
+                // ptrace): the wait gives way to any of them.
+                if ptrace::tracee_of(thread).is_some() {
+                    return Err(LxError::EINTR);
+                }
                 let init = proc.id() == INIT_PID;
                 let mut rest = pending;
                 let mut discard = Sigset::empty();
@@ -6506,7 +6544,7 @@ pub use hung_kill::{hung_text, kill_hung};
 mod job_stop;
 use job_stop::wake_for_job_control;
 mod pending_timer;
-pub use job_stop::{complete_signal_for_job_control, wait_while_job_stopped};
+pub use job_stop::{complete_signal_for_job_control, wait_while_job_stopped, wait_while_job_stopped_as};
 mod clone_parent;
 pub use clone_parent::give_to_callers_parent;
 pub use pending_timer::{drop_pending_timer_signal, with_pending_timer_signal};
