@@ -408,20 +408,33 @@ const MEM_DEFAULT: usize = linux_object::net::MEM_DEFAULT;
 /// IPC) cuts fragments of `SO_SNDBUF` minus the control-message reserve,
 /// about 207 KiB. With a 64 KiB gather every message past 64 KiB came back
 /// `EMSGSIZE`, which ipc-channel treats as fatal, while Linux takes it.
-fn message_io_cap(file_like: &Arc<dyn FileLike>) -> usize {
-    let message = file_like
-        .downcast_ref::<UnixSocketState>()
-        .is_some_and(|unix| {
-            matches!(
-                unix.sock_type(),
-                SocketType::SOCK_SEQPACKET | SocketType::SOCK_DGRAM
-            )
-        });
-    if message {
-        MEM_DEFAULT.max(super::SYSCALL_IO_MAX)
-    } else {
-        super::SYSCALL_IO_MAX
+///
+/// `read`, `write`, `readv` and `writev` ask too: one message is one call
+/// whichever way it goes, and a 64 KiB chunk cut a bigger one in two (gVisor
+/// `RecvMsgTooLarge`). A write moves at most the writer's own `SO_SNDBUF`,
+/// the biggest message it may send; a read at most the biggest a peer may
+/// send without `SO_SNDBUFFORCE`, twice `wmem_max`.
+pub(crate) fn message_io_cap(file_like: &Arc<dyn FileLike>) -> usize {
+    message_io_cap_for(file_like, true)
+}
+
+/// [`message_io_cap`] for a read (`writing` false) or a write.
+pub(crate) fn message_io_cap_for(file_like: &Arc<dyn FileLike>, writing: bool) -> usize {
+    let Some(unix) = file_like.downcast_ref::<UnixSocketState>() else {
+        return super::SYSCALL_IO_MAX;
+    };
+    if !matches!(
+        unix.sock_type(),
+        SocketType::SOCK_SEQPACKET | SocketType::SOCK_DGRAM
+    ) {
+        return super::SYSCALL_IO_MAX;
     }
+    let cap = if writing {
+        Socket::get_buffer_capacity(unix).map_or(MEM_DEFAULT, |(_, snd)| snd)
+    } else {
+        2 * MEM_DEFAULT
+    };
+    cap.max(MEM_DEFAULT).max(super::SYSCALL_IO_MAX)
 }
 
 /// The two `SOL_SOCKET` options whose `ENOPROTOOPT` is the answer mainline
@@ -1483,7 +1496,7 @@ impl Syscall<'_> {
         // The same cap as `recvmsg`: a datagram or seqpacket message up to
         // `SO_SNDBUF` comes out whole. At 64 KiB a `recv` of a bigger one
         // got its first 64 KiB and the rest came out as a second message.
-        let cap_len = len.min(message_io_cap(&file_like));
+        let cap_len = len.min(message_io_cap_for(&file_like, false));
         // Fallible: same ceiling as `sys_read`. `vec![0; n]` here took the
         // machine down under heap pressure from a multi-GB download.
         let mut data = crate::RecvBuf::new(cap_len)?;
@@ -1503,8 +1516,7 @@ impl Syscall<'_> {
         let (result, endpoint, _fds) = socket.recv_msg(data.buf(), want).await;
         if let Ok(received) = result {
             if !src_addr.is_null() {
-                let sockaddr_in = SockAddr::from(endpoint);
-                sockaddr_in.write_to(src_addr, addrlen)?;
+                SockName::of_sender(endpoint)?.write_to(src_addr, addrlen)?;
             }
             // `received` can be the size of a datagram that did not fit
             // (`MSG_TRUNC`): what was written is at most the buffer.
@@ -1775,7 +1787,7 @@ impl Syscall<'_> {
         let mut iovs = self.read_iovecs(iov_ptr, iovlen)?;
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         Self::refuse_unix_oob(&file_like, flags)?;
-        let total_len = iovs.total_len().min(message_io_cap(&file_like));
+        let total_len = iovs.total_len().min(message_io_cap_for(&file_like, false));
         let mut data = crate::RecvBuf::new(total_len)?;
 
         let socket = file_like.as_socket()?;
@@ -1793,7 +1805,7 @@ impl Syscall<'_> {
         if let Ok(len) = result {
             iovs.write_from_buf(data.wrote(len))?;
             if !addr.is_null() {
-                let sockaddr_in = SockAddr::from(endpoint);
+                let sockaddr_in = SockName::of_sender(endpoint)?;
                 // The address bytes, and then the length at the offset the
                 // CALLER's ABI puts `msg_namelen` at --- which for a 32-bit
                 // caller is 4 and not 8, and which the old whole-structure
@@ -1948,16 +1960,25 @@ impl Syscall<'_> {
                 let key = self.unix_key(path);
                 let file_like = proc.get_file_like(sockfd.into())?;
                 if let Ok(unix) = file_like.clone().downcast_arc::<UnixSocketState>() {
-                    // `unix_bind`: already bound is `EINVAL`, before a node
-                    // is made for a name it will not get.
-                    if !unix.bound_path().is_empty() {
+                    // Already bound is `EINVAL`. `unix_bind_abstract` asks
+                    // first; `unix_bind_bsd` makes the node first, so a
+                    // taken path is `EADDRINUSE` even for a bound socket,
+                    // and a node made for a name it will not get goes again.
+                    let abstract_name = path.starts_with('\0');
+                    if abstract_name && !unix.bound_path().is_empty() {
                         return Err(LxError::EINVAL);
                     }
-                    let (node, made) = if path.starts_with('\0') {
+                    let (node, made) = if abstract_name {
                         (None, false)
                     } else {
                         self.unix_bind_node(&key, unix.perm())?
                     };
+                    if !unix.bound_path().is_empty() {
+                        if made {
+                            self.unix_unbind_node(&key);
+                        }
+                        return Err(LxError::EINVAL);
+                    }
                     // Checked, registered and recorded as one step, so two
                     // concurrent binds of one socket cannot both take a
                     // name; counted to the binder's user (`BindOwner`).
@@ -2066,8 +2087,7 @@ impl Syscall<'_> {
         // accepted fd into the process table (Linux copies the address out
         // before fd_install).
         if !addr.is_null() {
-            let sockaddr_in = SockAddr::from(remote_endpoint);
-            sockaddr_in.write_to(addr, addrlen)?;
+            SockName::of(remote_endpoint)?.write_to(addr, addrlen)?;
         }
         let new_fd = self.linux_process().add_socket(new_socket)?;
         Ok(new_fd.into())
@@ -2094,7 +2114,7 @@ impl Syscall<'_> {
             .as_socket()?
             .endpoint()
             .ok_or(LxError::EINVAL)?;
-        SockAddr::from(endpoint).write_to(addr, addrlen)?;
+        SockName::of(endpoint)?.write_to(addr, addrlen)?;
         Ok(0)
     }
 
@@ -2117,7 +2137,7 @@ impl Syscall<'_> {
         }
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         let remote_endpoint = peer_endpoint(file_like.clone().as_socket()?.remote_endpoint())?;
-        SockAddr::from(remote_endpoint).write_to(addr, addrlen)?;
+        SockName::of(remote_endpoint)?.write_to(addr, addrlen)?;
         Ok(0)
     }
 

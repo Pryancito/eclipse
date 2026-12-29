@@ -110,18 +110,15 @@ fn a_reader_that_ends_or_is_dropped_leaves_the_thread_free() {
     assert_eq!(test_interrupt::parked_wait(), None);
 }
 
-/// A zero-length send queues no byte, so it must not say READABLE: a
-/// blocked reader woke on it, found nothing, parked on a bus still
-/// saying READABLE and went round for ever, deaf to signals.
+/// A zero-length write on a stream queues nothing, so it must not say
+/// READABLE: a blocked reader woke on it, found nothing, parked on a bus
+/// still saying READABLE and went round for ever, deaf to signals. (On a
+/// message socket it is a message the read returns, `record_tests`.)
 #[test]
 fn a_zero_length_send_leaves_a_blocked_reader_parked() {
     let _restore = Restore;
     test_interrupt::clear();
-    for ty in [
-        SocketType::SOCK_STREAM,
-        SocketType::SOCK_SEQPACKET,
-        SocketType::SOCK_DGRAM,
-    ] {
+    for ty in [SocketType::SOCK_STREAM] {
         let (a, b) = (UnixSocketState::new(), UnixSocketState::new());
         a.set_socket_type(ty);
         b.set_socket_type(ty);

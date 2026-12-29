@@ -21,8 +21,11 @@ async fn a_sender_the_full_target_could_not_list_still_sends_again() {
         s.set_socket_type(SocketType::SOCK_DGRAM);
         s
     };
+    rx.make_roomy();
     let big = vec![7u8; UNIX_STREAM_BUF_MAX - 8];
-    assert_eq!(Socket::write(&*dgram(), &big, to()), Ok(big.len()));
+    let filler = dgram();
+    filler.make_roomy();
+    assert_eq!(Socket::write(&*filler, &big, to()), Ok(big.len()));
     let senders: Vec<_> = (0..ROOM_WAITERS_MAX + 1).map(|_| dgram()).collect();
     for tx in &senders {
         assert_eq!(Socket::write(&**tx, &[1u8; 16], to()), Err(LxError::EAGAIN));

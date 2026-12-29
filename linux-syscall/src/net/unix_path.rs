@@ -188,12 +188,16 @@ impl Syscall<'_> {
         let Ok(inode) = proc.lookup_inode_at(FileDesc::CWD, path, true) else {
             return Ok(key);
         };
+        // Something is there, but no bound socket: a file that is not a
+        // socket (`unix_find_bsd`: `!S_ISSOCK` is `ECONNREFUSED`, gVisor
+        // `ConnectToFilePath`) or a socket node nobody listens behind any
+        // more, which is the stale file PulseAudio unlinks on that answer.
         let md = inode.metadata()?;
         if md.type_ != FileType::Socket {
-            return Ok(key);
+            return Err(LxError::ECONNREFUSED);
         }
         let Some(name) = UnixSocketState::name_of_node((md.dev, md.inode)) else {
-            return Ok(key);
+            return Err(LxError::ECONNREFUSED);
         };
         proc.check_access(&md, ACCESS_WRITE, true)?;
         Ok(name)

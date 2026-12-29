@@ -153,6 +153,8 @@ fn seqpacket_pair() -> (Arc<UnixSocketState>, Arc<UnixSocketState>) {
     let (a, b) = pair();
     a.set_socket_type(SocketType::SOCK_SEQPACKET);
     b.set_socket_type(SocketType::SOCK_SEQPACKET);
+    a.make_roomy();
+    b.make_roomy();
     (a, b)
 }
 

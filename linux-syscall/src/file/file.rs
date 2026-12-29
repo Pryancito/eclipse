@@ -288,7 +288,7 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let file_like = proc.get_file_like(fd)?;
 
-        let chunk_size = len.min(super::SYSCALL_IO_MAX);
+        let chunk_size = len.min(crate::net::message_io_cap_for(&file_like, false));
         // `is_seekable` only changes the outcome for a multi-chunk request: it
         // decides whether to keep refilling the buffer past one `chunk_size`
         // slice. For a single-chunk read (`len <= chunk_size`, the overwhelming
@@ -417,7 +417,7 @@ impl Syscall<'_> {
                 })
             );
         })?;
-        let chunk_size = len.min(super::SYSCALL_IO_MAX);
+        let chunk_size = len.min(crate::net::message_io_cap_for(&file_like, true));
         let waits = self.waits_for_room(&file_like);
         let dsp = blocking_dsp(&file_like);
         let tty = console_tty(&file_like);
@@ -731,7 +731,9 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let file_like = proc.get_file_like(fd)?;
         let mut iovs = self.read_iovecs(iov_ptr, iov_count)?;
-        let total_len = iovs.total_len().min(super::SYSCALL_IO_MAX);
+        let total_len = iovs
+            .total_len()
+            .min(crate::net::message_io_cap_for(&file_like, false));
         // Mirror the sys_read hybrid buffer: many readv callers (e.g. socket
         // headers + payload split into two small iovecs) request totals well
         // under 512 B, so keep those alloc-free.
@@ -789,7 +791,8 @@ impl Syscall<'_> {
             .downcast_ref::<linux_object::fs::File>()
             .filter(|file| file.is_block_dev());
         let _turn = served_write_turn(&file_like).await;
-        let mut buf = crate::try_zeroed_buf(total.min(super::SYSCALL_IO_MAX))?;
+        let mut buf =
+            crate::try_zeroed_buf(total.min(crate::net::message_io_cap_for(&file_like, true)))?;
         let mut written = 0usize;
         while written < total {
             let n = iovs.read_bytes_at(written, &mut buf)?;

@@ -247,6 +247,28 @@ fn the_writers_sndbuf_bounds_its_queue_and_raising_it_makes_room() {
     drop(b);
 }
 
+/// A message socket is bounded by the writer's `SO_SNDBUF` too: a message
+/// bigger than it is `EMSGSIZE`, a full queue `EAGAIN` until the bound is
+/// raised (gVisor `IncreasedSocketSendBufUnblocksWrites`).
+#[test]
+fn the_writers_sndbuf_bounds_a_message_socket_too() {
+    let (a, b) = pair();
+    a.set_socket_type(SocketType::SOCK_SEQPACKET);
+    b.set_socket_type(SocketType::SOCK_SEQPACKET);
+    let msg = alloc::vec![1u8; 53_248];
+    // Four fill the default 212992 exactly.
+    for _ in 0..4 {
+        assert_eq!(Socket::write(&*a, &msg, None), Ok(msg.len()));
+    }
+    assert_eq!(Socket::write(&*a, &msg, None), Err(LxError::EAGAIN));
+    assert_eq!(
+        Socket::write(&*a, &alloc::vec![0u8; crate::net::MEM_DEFAULT], None),
+        Err(LxError::EMSGSIZE)
+    );
+    a.setsockopt(SOL_SOCKET, SO_SNDBUF, &int(212_992)).unwrap();
+    assert_eq!(Socket::write(&*a, &msg, None), Ok(msg.len()));
+}
+
 /// `SO_LINGER`, `SO_RCVLOWAT` and `SO_NO_CHECK` read back what was set
 /// (gVisor `SetAndGetSocketLinger`, `GetSetSocketRcvlowatOption`,
 /// `SetAndGetBooleanSocketOptions`), and a level above `SOL_SOCKET` is

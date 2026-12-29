@@ -106,6 +106,8 @@ async fn connected_dgram_sendto_other_address_sends_fds_there() {
 async fn full_target_keeps_fds_for_retry() {
     let rx = bound("/run/scm-dgram-d");
     let tx = dgram();
+    rx.make_roomy();
+    tx.make_roomy();
     let big = vec![0u8; UNIX_STREAM_BUF_MAX - 4];
     assert_eq!(
         Socket::write(&*tx, &big, to("/run/scm-dgram-d")),
