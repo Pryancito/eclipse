@@ -327,6 +327,12 @@ fn supported_cpuid() -> Vec<CpuidEntry> {
     for leaf in 0x8000_0000..=max_ext {
         push(leaf, 0, false);
     }
+    // SVM's own leaf, for a nested guest (AMD-V hosts only).
+    if __cpuid_count(0x8000_0000, 0).eax >= 0x8000_000a
+        && __cpuid_count(0x8000_0001, 0).ecx & (1 << 2) != 0
+    {
+        push(0x8000_000a, 0, false);
+    }
     // Only what this kernel virtualizes (no Intel PT, SGX, MPX, AMX, ...):
     // see `x86_cpuid`.
     out.retain_mut(|e| {
@@ -526,6 +532,9 @@ impl VmFd {
                 clock_version: 0,
                 emul_log: Vec::new(),
                 mmio_writes: Vec::new(),
+                nested_exit: false,
+                vmcb_buf: Vec::new(),
+                vmcb12: Vec::new(),
             })),
             run,
             run_sigmask: Mutex::new(None),
@@ -1147,6 +1156,16 @@ struct VcpuState {
     emul_log: Vec<crate::fs::x86_emul::MmioRec>,
     /// MMIO writes still to go out (gpa, data, length), the last first.
     mmio_writes: Vec<(u64, u64, u8)>,
+    /// An interrupt or NMI for L1 ends L2 before the next entry (the exit
+    /// is made, the #VMEXIT into L1's VMCB still to do).
+    nested_exit: bool,
+    /// A page for L1's VMCB on its way in or out (kept: one per VMRUN
+    /// and #VMEXIT otherwise).
+    vmcb_buf: Vec<u8>,
+    /// L1's VMCB for the L2 that runs, as VMRUN read it: the #VMEXIT
+    /// writes into it and back only what it changes (L1 must leave it
+    /// alone meanwhile, APM 15.5).
+    vmcb12: Vec<u8>,
 }
 
 /// Let go of a reference a timer callback took, in interrupt context.
@@ -1510,11 +1529,13 @@ impl VcpuFd {
         st.user_window = self.get8(run::REQUEST_INTERRUPT_WINDOW)? != 0;
         st.hw.set_window_request(st.user_window);
         let split = self.vm.lapic_in_kernel();
+        // Looked at once, on entry, as KVM does: a signal ends the loop
+        // below.
+        if self.get8(run::IMMEDIATE_EXIT)? != 0 {
+            self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
+            return Err(LxError::EINTR);
+        }
         loop {
-            if self.get8(run::IMMEDIATE_EXIT)? != 0 {
-                self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
-                return Err(LxError::EINTR);
-            }
             if let Err(e) = crate::process::check_signals() {
                 self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
                 return Err(e);
@@ -1545,6 +1566,10 @@ impl VcpuFd {
                 // priority check (kvm-unit-tests apic_disable).
                 let tpr = self.apic.lock().read(lapic::reg::TPR, 0);
                 st.hw.set_cr8((tpr >> 4) as u64);
+            }
+            if core::mem::take(&mut st.nested_exit) {
+                self.nested_vmexit(st, &guest);
+                continue;
             }
             let exit = st.hw.run(guest.root(), guest.tlb());
             if split {
@@ -1665,7 +1690,7 @@ impl VcpuFd {
         match a.mp_state {
             lapic::mp::UNINITIALIZED | lapic::mp::INIT_RECEIVED => return Prep::Wait,
             lapic::mp::HALTED => {
-                let iflag = st.hw.get_regs().rflags & (1 << 9) != 0;
+                let iflag = st.hw.intr_if();
                 if !(a.nmi > 0 || (iflag && (ext || a.deliverable().is_some()))) {
                     return Prep::Wait;
                 }
@@ -1676,6 +1701,22 @@ impl VcpuFd {
         // While one is being handled only one more can wait.
         if st.hw.nmi_masked() {
             a.nmi = a.nmi.min(1);
+        }
+        // L2 runs: what L1 intercepts ends L2 (a #VMEXIT for L1 to see)
+        // instead of going in.
+        if st.hw.in_l2() {
+            let intr = ext || a.deliverable().is_some();
+            if st.hw.nested_event_exit(intr, a.nmi > 0) {
+                st.nested_exit = true;
+                return Prep::Run;
+            }
+            if st.hw.nested_holds_intr() {
+                if a.nmi > 0 && st.hw.inject_nmi() {
+                    a.nmi -= 1;
+                }
+                st.hw.set_window_request(false);
+                return Prep::Run;
+            }
         }
         if a.nmi > 0 && st.hw.inject_nmi() {
             a.nmi -= 1;
@@ -1713,6 +1754,105 @@ impl VcpuFd {
         let user = st.user_window && st.ext.is_none() && a.accepts_pic();
         st.hw.set_window_request(user || waiting);
         Prep::Run
+    }
+
+    /// The page of a VMRUN, VMLOAD or VMSAVE (at RAX): `None` after the
+    /// #GP for CPL > 0 or a misaligned address.
+    fn svm_page(&self, st: &mut VcpuState) -> Option<u64> {
+        let (cpl, long) = st.hw.svm_cpl_long()?;
+        let rax = st.hw.get_regs().rax;
+        let rax = if long { rax } else { rax & 0xffff_ffff };
+        if cpl != 0 || rax & 0xfff != 0 {
+            st.hw.queue_exception(13, Some(0));
+            return None;
+        }
+        Some(rax)
+    }
+
+    /// VMRUN: enter L2 as the VMCB at RAX says (the nested part of AMD-V,
+    /// done here: L2 runs on its own VMCB with L1's intercepts and ours).
+    fn vmrun(&self, st: &mut VcpuState, guest: &Guest) {
+        let Some(gpa) = self.svm_page(st) else {
+            return;
+        };
+        let mem = guest.vmar();
+        let mut v12 = core::mem::take(&mut st.vmcb_buf);
+        v12.resize(4096, 0);
+        if mem.read_memory(gpa as usize, &mut v12).is_err() {
+            st.hw.queue_exception(13, Some(0));
+            return;
+        }
+        // L2 starts in PAE paging (no nested paging here): its PDPTEs are
+        // loaded, and checked, at VMRUN.
+        let rd = |o: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&v12[o..o + 8]);
+            u64::from_le_bytes(b)
+        };
+        let (cr0, cr3, cr4, efer) = (rd(0x558), rd(0x550), rd(0x548), rd(0x4d0));
+        let pdptes =
+            (cr0 & (1 << 31) != 0 && cr4 & (1 << 5) != 0 && efer & (1 << 10) == 0).then(|| {
+                let mut b = [0u8; 32];
+                let _ = mem.read_memory((cr3 & 0xffff_ffe0) as usize, &mut b);
+                let mut p = [0u64; 4];
+                for (i, e) in p.iter_mut().enumerate() {
+                    let mut w = [0u8; 8];
+                    w.copy_from_slice(&b[i * 8..i * 8 + 8]);
+                    *e = u64::from_le_bytes(w);
+                }
+                p
+            });
+        if st.hw.nested_vmrun(&v12, gpa, pdptes) {
+            st.vmcb_buf = core::mem::replace(&mut st.vmcb12, v12);
+            return;
+        }
+        // VMEXIT_INVALID: L1 goes on after its VMRUN.
+        v12[0x70..0x78].copy_from_slice(&u64::MAX.to_le_bytes());
+        v12[0x78..0x90].fill(0);
+        let _ = mem.write_memory(gpa as usize + 0x70, &v12[0x70..0x90]);
+        st.hw.skip_insn(3);
+        st.vmcb_buf = v12;
+    }
+
+    /// VMLOAD / VMSAVE of the VMCB at RAX.
+    fn vmloadsave(&self, st: &mut VcpuState, guest: &Guest, save: bool) {
+        let Some(gpa) = self.svm_page(st) else {
+            return;
+        };
+        let mem = guest.vmar();
+        let mut page = core::mem::take(&mut st.vmcb_buf);
+        page.resize(4096, 0);
+        if mem.read_memory(gpa as usize, &mut page).is_err() {
+            st.hw.queue_exception(13, Some(0));
+            return;
+        }
+        if save {
+            st.hw.vmsave(&mut page);
+            let _ = mem.write_memory(gpa as usize, &page);
+        } else {
+            st.hw.vmload(&page);
+        }
+        st.hw.skip_insn(3);
+        st.vmcb_buf = page;
+    }
+
+    /// #VMEXIT from L2: its state and the exit go into L1's VMCB, and L1
+    /// runs on from its VMRUN.
+    fn nested_vmexit(&self, st: &mut VcpuState, guest: &Guest) {
+        let Some(gpa) = st.hw.nested_gpa() else {
+            return;
+        };
+        let mem = guest.vmar();
+        let mut v12 = core::mem::take(&mut st.vmcb12);
+        if v12.len() != 4096 {
+            v12.resize(4096, 0);
+            let _ = mem.read_memory(gpa as usize, &mut v12);
+        }
+        st.hw.nested_vmexit(&mut v12);
+        // From the control fields the exit fills (V_TPR on) to the end of
+        // the save area's registers, in one write.
+        let _ = mem.write_memory(gpa as usize + 0x60, &v12[0x60..0x648]);
+        st.vmcb12 = v12;
     }
 
     /// The guest moved a register into CR4 (AMD-V intercepts it): decode
@@ -2315,6 +2455,46 @@ impl VcpuFd {
                 Step::Again
             }
             Exit::Cr4Write => return self.cr4_write(st, guest),
+            Exit::Vmrun => {
+                self.vmrun(st, guest);
+                Step::Again
+            }
+            Exit::VmLoadSave { save } => {
+                self.vmloadsave(st, guest, save);
+                Step::Again
+            }
+            Exit::NestedExit => {
+                self.nested_vmexit(st, guest);
+                Step::Again
+            }
+            Exit::GifSet => Step::Again,
+            Exit::NestedMap {
+                map,
+                io,
+                info1,
+                msr,
+            } => {
+                use kernel_hal::hwvirt as hw;
+                let mem = guest.vmar();
+                let byte = |i: usize| {
+                    let mut b = [0u8];
+                    mem.read_memory(map as usize + i, &mut b).ok().map(|_| b[0])
+                };
+                let hit = if io {
+                    hw::svm_iopm_hit_at(byte, info1)
+                } else {
+                    hw::svm_msrpm_hit_at(byte, msr, info1 & 1 != 0)
+                };
+                if hit {
+                    self.nested_vmexit(st, guest);
+                    Step::Again
+                } else {
+                    match st.hw.nested_pass() {
+                        Some(exit) => return self.step(st, guest, exit),
+                        None => Step::Again,
+                    }
+                }
+            }
             Exit::HvMsr { msr, write } => return self.hv_msr(st, msr, write),
             Exit::HvHypercall => return self.hv_hypercall(st, guest),
             Exit::Ud => {

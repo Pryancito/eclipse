@@ -481,9 +481,320 @@ pub fn legacy_pmu_msr(msr: u32) -> bool {
     matches!(msr, 0xc001_0000..=0xc001_0007 | 0xc1 | 0xc2 | 0x186 | 0x187)
 }
 
+/// Nested SVM: the intercepts L1 asked for in its VMCB (control area
+/// words 0-5: CR, DR, exceptions, three of instructions and events).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SvmIntercepts {
+    pub cr: u32,
+    pub dr: u32,
+    pub exc: u32,
+    pub misc: [u32; 3],
+}
+
+impl SvmIntercepts {
+    /// From the first 24 bytes of a VMCB.
+    pub fn from_vmcb(ctl: &[u8]) -> Self {
+        let w = |o: usize| u32::from_le_bytes([ctl[o], ctl[o + 1], ctl[o + 2], ctl[o + 3]]);
+        SvmIntercepts {
+            cr: w(0),
+            dr: w(4),
+            exc: w(8),
+            misc: [w(12), w(16), w(20)],
+        }
+    }
+
+    /// Physical interrupts (INTR).
+    pub fn intr(&self) -> bool {
+        self.misc[0] & 1 != 0
+    }
+
+    pub fn nmi(&self) -> bool {
+        self.misc[0] & 2 != 0
+    }
+
+    pub fn vmrun(&self) -> bool {
+        self.misc[1] & 1 != 0
+    }
+}
+
+/// A port access (`info1` of an IOIO exit) is in an SVM I/O map: one bit
+/// per port, every byte of the access counts.
+pub fn svm_iopm_hit(iopm: &[u8], info1: u64) -> bool {
+    svm_iopm_hit_at(|i| iopm.get(i).copied(), info1)
+}
+
+/// [`svm_iopm_hit`] reading the map's bytes with `byte` (`None`: unreadable,
+/// which counts as set).
+pub fn svm_iopm_hit_at(mut byte: impl FnMut(usize) -> Option<u8>, info1: u64) -> bool {
+    let port = (info1 >> 16) as usize & 0xffff;
+    let size = if info1 & 0x10 != 0 {
+        1
+    } else if info1 & 0x20 != 0 {
+        2
+    } else {
+        4
+    };
+    (port..port + size).any(|p| byte(p / 8).map_or(true, |b| b & (1 << (p % 8)) != 0))
+}
+
+/// An MSR access is in an SVM MSR map: two bits (read, write) per MSR in
+/// three ranges; any other MSR always exits.
+pub fn svm_msrpm_hit(msrpm: &[u8], msr: u32, write: bool) -> bool {
+    svm_msrpm_hit_at(|i| msrpm.get(i).copied(), msr, write)
+}
+
+/// [`svm_msrpm_hit`] reading the map's bytes with `byte`.
+pub fn svm_msrpm_hit_at(mut byte: impl FnMut(usize) -> Option<u8>, msr: u32, write: bool) -> bool {
+    let off = match msr {
+        0..=0x1fff => 0,
+        0xc000_0000..=0xc000_1fff => 0x800,
+        0xc001_0000..=0xc001_1fff => 0x1000,
+        _ => return true,
+    };
+    let bit = 2 * (msr as usize & 0x1fff) + write as usize;
+    byte(off + bit / 8).map_or(true, |b| b & (1 << (bit % 8)) != 0)
+}
+
+/// Whether exit `code` of L2 goes to L1 (`nested_svm_exit_handled`):
+/// physical interrupts and the second-stage faults of L1's own memory are
+/// the host's; the rest L1 takes when it intercepts them. `ecx` is the
+/// MSR of an MSR exit.
+pub fn svm_l1_wants(
+    i: &SvmIntercepts,
+    code: u64,
+    info1: u64,
+    ecx: u32,
+    iopm: &[u8],
+    msrpm: &[u8],
+) -> bool {
+    let bit = |w: u32, n: u64| w & (1 << n) != 0;
+    match code {
+        0x00..=0x1f => bit(i.cr, code),
+        0x20..=0x3f => bit(i.dr, code - 0x20),
+        0x40..=0x5f => bit(i.exc, code - 0x40),
+        0x60..=0x63 => false,
+        0x7b => bit(i.misc[0], 27) && svm_iopm_hit(iopm, info1),
+        0x7c => bit(i.misc[0], 28) && svm_msrpm_hit(msrpm, ecx, info1 & 1 != 0),
+        0x64..=0x7f => bit(i.misc[0], code - 0x60),
+        0x80..=0x9f => bit(i.misc[1], code - 0x80),
+        0xa0..=0xbf => bit(i.misc[2], code - 0xa0),
+        0x400 => false,
+        _ => true,
+    }
+}
+
+/// PAE paging's four PDPTEs, as loaded by a MOV to CR3 or a VMRUN into
+/// PAE mode without nested paging: a present one with a reserved bit set
+/// (1, 2, 5-8, or at or above MAXPHYADDR, NX included) is refused.
+pub fn pae_pdptes_ok(pdptes: &[u64; 4], maxphyaddr: u32) -> bool {
+    let rsvd = 0x1e6 | !((1u64 << maxphyaddr) - 1);
+    pdptes.iter().all(|&e| e & 1 == 0 || e & rsvd == 0)
+}
+
+/// An SVM I/O (`len` 0x2001, two pages and a byte) or MSR (0x2000) map at
+/// `base` (low 12 bits ignored) lies wholly below MAXPHYADDR.
+pub fn svm_map_ok(base: u64, len: u64, maxphyaddr: u32) -> bool {
+    (base & !0xfff)
+        .checked_add(len)
+        .map_or(false, |end| end < (1u64 << maxphyaddr))
+}
+
+/// EVENTINJ of a nested VMRUN is one hardware takes: none, or a valid
+/// type (0 INTR, 2 NMI, 3 exception below 32 but not 2, 4 software
+/// interrupt) with no reserved bits; anything else is VMEXIT_INVALID.
+pub fn svm_event_inj_ok(ev: u64) -> bool {
+    if ev & (1 << 31) == 0 {
+        return true;
+    }
+    let vector = ev & 0xff;
+    // Bits 30:12 are reserved.
+    if ev & 0x7fff_f000 != 0 {
+        return false;
+    }
+    match (ev >> 8) & 7 {
+        0 | 4 => true,
+        2 => true,
+        3 => vector < 32 && vector != 2,
+        _ => false,
+    }
+}
+
+/// The guest state of a nested VMRUN that real hardware (and KVM's
+/// `__nested_vmcb_check_save`) refuses with VMEXIT_INVALID. `cr4_ok` is
+/// CR4 against the guest's CPUID ([`cr4_write_ok`]).
+#[allow(clippy::too_many_arguments)]
+pub fn svm_vmrun_state_ok(
+    efer: u64,
+    cr0: u64,
+    cr3: u64,
+    cr4_ok: bool,
+    cr4: u64,
+    dr6: u64,
+    dr7: u64,
+    cs_attrib: u16,
+    maxphyaddr: u32,
+) -> bool {
+    const SVME: u64 = 1 << 12;
+    const LME: u64 = 1 << 8;
+    // SCE, LME, LMA, NXE, SVME, LMSLE, FFXSR.
+    const EFER_OK: u64 = 1 | 1 << 8 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14;
+    const CD: u64 = 1 << 30;
+    const NW: u64 = 1 << 29;
+    const PG: u64 = 1 << 31;
+    if efer & SVME == 0 || efer & !EFER_OK != 0 {
+        return false;
+    }
+    if (cr0 & CD == 0 && cr0 & NW != 0) || cr0 >> 32 != 0 {
+        return false;
+    }
+    if dr6 >> 32 != 0 || dr7 >> 32 != 0 || !cr4_ok {
+        return false;
+    }
+    if efer & LME != 0 && cr0 & PG != 0 {
+        let cs_l = cs_attrib & (1 << 9) != 0;
+        let cs_d = cs_attrib & (1 << 10) != 0;
+        if cr4 & (1 << 5) == 0 || cr0 & 1 == 0 || cr3 >> maxphyaddr != 0 || (cs_l && cs_d) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn svm_pdptes_and_maps() {
+        assert!(pae_pdptes_ok(
+            &[0x1001, 0, 0x2001, 0x3000_0000_0000_0002],
+            40
+        ));
+        assert!(!pae_pdptes_ok(&[0x1001 | (1 << 7), 0, 0, 0], 40));
+        assert!(!pae_pdptes_ok(&[0x1001 | (1 << 40), 0, 0, 0], 40));
+        assert!(!pae_pdptes_ok(&[0x1001 | (1 << 63), 0, 0, 0], 52));
+        let lim = 1u64 << 40;
+        assert!(
+            !svm_map_ok(lim - 0x2000, 0x2000, 40),
+            "MSRPM up to the limit"
+        );
+        assert!(!svm_map_ok(lim - 0x1000, 0x2000, 40));
+        assert!(
+            svm_map_ok(lim - 0x3000, 0x2001, 40),
+            "IOPM three pages below"
+        );
+        assert!(svm_map_ok(lim - 0x2002, 0x2001, 40));
+        assert!(!svm_map_ok(lim - 0x2000, 0x2001, 40));
+        assert!(svm_map_ok(0x41_3fff, 0x2000, 40));
+    }
+
+    #[test]
+    fn svm_event_inj() {
+        use super::svm_event_inj_ok as ok;
+        assert!(ok(0));
+        assert!(ok(0x8000_0300), "#DE");
+        assert!(!ok(0x8000_0302), "exception with vector 2");
+        assert!(!ok(0x8000_0320), "exception 32");
+        assert!(ok(0x8000_0202), "NMI");
+        assert!(!ok(0x8000_0100), "reserved type 1");
+        assert!(ok(0x8000_00f1), "interrupt 0xf1");
+        assert!(ok(0x8000_0b0e | (4 << 32)), "#PF with error code");
+    }
+
     use super::*;
+
+    #[test]
+    fn svm_maps_and_intercepts_decide_what_l1_takes() {
+        let mut msrpm = alloc::vec![0u8; 8192];
+        let mut iopm = alloc::vec![0u8; 12288];
+        // MSR 0x10 write, 0xc0000080 read; port 0x80.
+        msrpm[(2 * 0x10 + 1) / 8] |= 1 << ((2 * 0x10 + 1) % 8);
+        msrpm[0x800 + (2 * 0x80) / 8] |= 1 << ((2 * 0x80) % 8);
+        iopm[0x80 / 8] |= 1 << (0x80 % 8);
+        assert!(svm_msrpm_hit(&msrpm, 0x10, true));
+        assert!(!svm_msrpm_hit(&msrpm, 0x10, false));
+        assert!(svm_msrpm_hit(&msrpm, 0xc000_0080, false));
+        assert!(
+            svm_msrpm_hit(&msrpm, 0x4000_0000, false),
+            "outside the ranges"
+        );
+        let byte = |port: u64| port << 16 | 0x10;
+        assert!(svm_iopm_hit(&iopm, byte(0x80)));
+        assert!(!svm_iopm_hit(&iopm, byte(0x81)));
+        // A 4-byte access from 0x7e covers 0x80.
+        assert!(svm_iopm_hit(&iopm, 0x7e << 16 | 0x40));
+        let mut i = SvmIntercepts::default();
+        assert!(
+            !svm_l1_wants(&i, 0x7c, 1, 0x10, &iopm, &msrpm),
+            "MSR intercept off"
+        );
+        i.misc[0] = 1 << 28 | 1 << 27 | 1 << 18;
+        assert!(svm_l1_wants(&i, 0x7c, 1, 0x10, &iopm, &msrpm));
+        assert!(svm_l1_wants(&i, 0x7b, byte(0x80), 0, &iopm, &msrpm));
+        assert!(svm_l1_wants(&i, 0x72, 0, 0, &iopm, &msrpm), "CPUID");
+        assert!(
+            !svm_l1_wants(&i, 0x78, 0, 0, &iopm, &msrpm),
+            "HLT not asked"
+        );
+        // Physical interrupts and NPFs stay the host's.
+        i.misc[0] |= 1;
+        assert!(!svm_l1_wants(&i, 0x60, 0, 0, &iopm, &msrpm));
+        assert!(!svm_l1_wants(&i, 0x400, 0, 0, &iopm, &msrpm));
+        i.misc[1] = 1 << 1;
+        assert!(svm_l1_wants(&i, 0x81, 0, 0, &iopm, &msrpm), "VMMCALL");
+        i.exc = 1 << 14;
+        assert!(svm_l1_wants(&i, 0x4e, 0, 0, &iopm, &msrpm), "#PF");
+        assert!(!svm_l1_wants(&i, 0x46, 0, 0, &iopm, &msrpm), "#UD");
+        let ctl = [
+            1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let f = SvmIntercepts::from_vmcb(&ctl);
+        assert!(f.intr() && f.vmrun() && f.cr == 1);
+    }
+
+    #[test]
+    fn svm_vmrun_state_checks_match_the_hardware() {
+        let efer = 1 << 12 | 1 << 8 | 1 << 10;
+        let cr0 = 0x8000_0011;
+        let ok = |efer, cr0, cr3, cr4, dr6, dr7, cs| {
+            svm_vmrun_state_ok(efer, cr0, cr3, true, cr4, dr6, dr7, cs, 48)
+        };
+        assert!(ok(efer, cr0, 0x1000, 0x20, 0xffff_0ff0, 0x400, 0x29b));
+        assert!(
+            !ok(efer & !(1 << 12), cr0, 0x1000, 0x20, 0, 0x400, 0x29b),
+            "SVME"
+        );
+        assert!(
+            !ok(efer | 1 << 2, cr0, 0x1000, 0x20, 0, 0x400, 0x29b),
+            "EFER reserved"
+        );
+        assert!(
+            !ok(efer, cr0 | 1 << 29, 0x1000, 0x20, 0, 0x400, 0x29b),
+            "NW without CD"
+        );
+        assert!(
+            ok(efer, cr0 | 3 << 29, 0x1000, 0x20, 0, 0x400, 0x29b),
+            "CD and NW"
+        );
+        assert!(!ok(efer, cr0 | 1 << 32, 0x1000, 0x20, 0, 0x400, 0x29b));
+        assert!(!ok(efer, cr0, 0x1000, 0x20, 1 << 32, 0x400, 0x29b), "DR6");
+        assert!(!ok(efer, cr0, 0x1000, 0x20, 0, 1 << 40, 0x29b), "DR7");
+        assert!(
+            !ok(efer, cr0, 0x1000, 0, 0, 0x400, 0x29b),
+            "long mode without PAE"
+        );
+        assert!(
+            !ok(efer, cr0, 1 << 60, 0x20, 0, 0x400, 0x29b),
+            "CR3 above MAXPHYADDR"
+        );
+        assert!(
+            !ok(efer, cr0, 0x1000, 0x20, 0, 0x400, 0x69b),
+            "CS.L and CS.D"
+        );
+        // Outside long mode those do not count.
+        assert!(ok(1 << 12, 0x11, 1 << 60, 0, 0, 0x400, 0x69b));
+        assert!(!svm_vmrun_state_ok(
+            efer, cr0, 0x1000, false, 0x20, 0, 0x400, 0x29b, 48
+        ));
+    }
 
     #[test]
     fn an_nmi_stays_masked_until_the_step_over_its_iret() {
