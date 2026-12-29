@@ -1,0 +1,171 @@
+//! El **sistema**: la plataforma de LunUI vista desde FerroUI.
+//!
+//! Un programa de FerroUI no crea sus ventanas a mano, se las pide a la
+//! plataforma, y la plataforma es un puñado de servicios registrados en el
+//! localizador: quien dibuja, quien reparte los fotogramas, quien sabe de
+//! pantallas y de teclado. Esto es ese puñado para el escritorio de Eclipse,
+//! con una sola forma de ventana: el **panel anclado** del
+//! [`crate::plataforma`], servido como el techo del [`crate::techo`].
+//!
+//! Lo que hay y lo que no, a proposito:
+//!
+//! * **No hay `IWindowImpl`.** Una ventana de verdad (xdg-shell, decoracion de
+//!   servidor) no la sirve esta plataforma, y pedirla es un panico claro en vez
+//!   de una ventana a medias. Un panel se pide con [`montar`], que es la unica
+//!   puerta.
+//! * **El reloj de fotogramas es de fondo** (`SleepLoopRenderTimer`), asi que
+//!   quien pinta es el hilo de render y no el de la interfaz. Es justo el
+//!   reparto para el que esta hecha la [`Superficie`](crate::superficie):
+//!   el fotograma se queda en ella y lo entrega
+//!   [`Techo::presentar`](crate::techo::Techo::presentar) desde el hilo de la
+//!   interfaz, que es el unico que puede tocar el `wl_surface`.
+
+use crate::plataforma::{Borde, Error, Panel};
+use crate::techo::Techo;
+use ferroui_base::input::{IKeyboardDevice, KeyboardDevice};
+use ferroui_base::platform::{DefaultPlatformSettings, IPlatformSettings};
+use ferroui_base::rendering::composition::Compositor;
+use ferroui_base::rendering::{IRenderLoop, IRenderTimer, RenderLoop, SleepLoopRenderTimer};
+use ferroui_base::FerroLocator;
+use ferroui_base::Ref;
+use ferroui_controls::embedding::EmbeddableControlRoot;
+use ferroui_controls::platform::{ITopLevelImpl, ITrayIconImpl, IWindowImpl, IWindowingPlatform};
+use ferroui_controls::AppBuilder;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+ferroui_base::ferro_thread_local! {
+    /// El compositor de la plataforma, que es del hilo que la inicio.
+    static COMPOSITOR: RefCell<Option<Rc<Compositor>>> = const { RefCell::new(None) };
+}
+
+/// La plataforma de ventanas de LunUI.
+///
+/// No crea nada: esta para que FerroUI tenga a quien preguntar, y para que
+/// pedir lo que no servimos falle fuerte y pronto.
+struct PlataformaDeVentanas;
+
+impl IWindowingPlatform for PlataformaDeVentanas {
+    /// # Panics
+    /// Siempre. Las ventanas con marco son `xdg-shell`, que esta plataforma no
+    /// habla; lo que sirve son paneles, con [`montar`].
+    fn create_window(&self) -> Rc<dyn IWindowImpl> {
+        panic!("LunUI sirve paneles anclados, no ventanas: usa lunui::sistema::montar.");
+    }
+
+    /// # Panics
+    /// Siempre: un panel necesita saber a que borde se ancla y cuanto mide, y
+    /// eso no cabe en esta llamada. Se pide con [`montar`].
+    fn create_embeddable_top_level(&self) -> Rc<dyn ITopLevelImpl> {
+        panic!("Un panel se pide con lunui::sistema::montar, que necesita borde y grosor.");
+    }
+
+    /// # Panics
+    /// Siempre, como la anterior.
+    fn create_embeddable_window(&self) -> Rc<dyn IWindowImpl> {
+        self.create_window()
+    }
+
+    /// No hay bandeja de iconos en este escritorio: los avisos los lleva
+    /// `avisos` y la barra es `lunarbar`.
+    fn create_tray_icon(&self) -> Option<Rc<dyn ITrayIconImpl>> {
+        None
+    }
+
+    /// En Wayland un cliente no sabe en que orden estan las ventanas, ni
+    /// siquiera las suyas: eso lo decide el compositor y no lo cuenta.
+    fn get_windows_z_order(&self, _windows: &[Rc<dyn IWindowImpl>], z_order: &mut [i64]) {
+        z_order.fill(0);
+    }
+}
+
+/// Como se arranca la plataforma.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opciones {
+    /// Fotogramas por segundo del reloj de dibujo. 60 por defecto.
+    pub fps: i32,
+}
+
+impl Default for Opciones {
+    fn default() -> Self {
+        Self { fps: 60 }
+    }
+}
+
+/// El compositor de la plataforma de este hilo, o `None` si no se ha iniciado.
+pub fn compositor() -> Option<Rc<Compositor>> {
+    COMPOSITOR.with(|compositor| compositor.borrow().clone())
+}
+
+/// Registra los servicios de la plataforma. La llama el constructor, no se
+/// llama a mano.
+fn iniciar(opciones: Opciones) {
+    let reloj: Arc<dyn IRenderTimer> = Arc::new(SleepLoopRenderTimer::new(opciones.fps));
+    let reparto: Arc<dyn IRenderLoop> = RenderLoop::from_timer(reloj);
+    let teclado: Rc<dyn IKeyboardDevice> = KeyboardDevice::new();
+    let plataforma: Rc<dyn IWindowingPlatform> = Rc::new(PlataformaDeVentanas);
+
+    FerroLocator::current_mutable()
+        .bind::<dyn IPlatformSettings>()
+        .to_singleton::<DefaultPlatformSettings>(|instancia| instancia)
+        .bind::<dyn IKeyboardDevice>()
+        .to_constant(teclado)
+        .bind::<Arc<dyn IRenderLoop>>()
+        .to_constant(Rc::new(reparto))
+        .bind::<dyn IWindowingPlatform>()
+        .to_constant(plataforma);
+
+    let compositor = Compositor::new(None, false);
+    COMPOSITOR.with(|slot| *slot.borrow_mut() = Some(compositor));
+}
+
+/// El panel con el arbol de FerroUI montado encima.
+pub struct PanelMontado {
+    /// La raiz del arbol visual: a su `content` se le cuelgan los controles.
+    pub raiz: Ref<EmbeddableControlRoot>,
+    techo: Rc<Techo>,
+}
+
+impl PanelMontado {
+    /// El techo, por si hace falta el panel de debajo.
+    pub fn techo(&self) -> &Rc<Techo> {
+        &self.techo
+    }
+
+    /// Entrega al compositor el ultimo fotograma pintado, si hay alguno.
+    /// Devuelve si habia algo que entregar.
+    pub fn presentar(&self) -> Result<bool, Error> {
+        self.techo.presentar()
+    }
+}
+
+/// Abre un panel anclado y le monta encima una raiz de FerroUI.
+///
+/// Es la unica forma de pedir una ventana a esta plataforma. El grosor va en
+/// pixeles logicos, que es en los que piensa FerroUI, y el panel se abre ya
+/// configurado por el compositor.
+pub fn montar(nombre: &str, borde: Borde, grosor: u32) -> Result<PanelMontado, Error> {
+    let panel = Panel::abrir(nombre, borde, grosor)?;
+    let techo = Techo::new(panel, compositor());
+    let raiz = EmbeddableControlRoot::with_impl(techo.clone());
+    raiz.prepare();
+    // Sin esto el arbol esta montado y medido pero **nadie lo dibuja**: el que
+    // reparte fotogramas es el contexto de medios, y una raiz no se apunta
+    // sola. En una ventana normal lo hace `show`, que un panel no tiene.
+    raiz.start_rendering();
+    Ok(PanelMontado { raiz, techo })
+}
+
+/// El `use_lunar` del constructor de la aplicacion.
+pub trait ConstructorDeLunUI {
+    /// Usa la plataforma de LunUI: sus servicios y el reloj de dibujo.
+    fn use_lunar(&self, opciones: Opciones) -> AppBuilder;
+}
+
+impl ConstructorDeLunUI for AppBuilder {
+    fn use_lunar(&self, opciones: Opciones) -> AppBuilder {
+        self.use_standard_runtime_platform_subsystem()
+            .use_windowing_subsystem(move || iniciar(opciones), "LunUI")
+    }
+}
