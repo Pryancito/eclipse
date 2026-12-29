@@ -2683,6 +2683,7 @@ mod capability_tests {
             permitted: 0x1ff_0000_0003,
             inheritable: 0x100_0000_0004,
             bounding: 0,
+            ambient: 0,
         };
         let out = cap_user_data(&caps);
         assert_eq!(

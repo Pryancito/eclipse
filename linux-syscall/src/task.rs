@@ -51,12 +51,12 @@ mod sched_task;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
 mod fork_start;
+/// The keep-caps, securebits and ambient `prctl` options.
+mod prctl_caps;
 /// `seccomp(2)`.
 mod seccomp;
 /// `unshare(2)` without namespaces.
 mod unshare;
-/// The keep-caps, securebits and ambient `prctl` options.
-mod prctl_caps;
 use prctl_caps::{PR_CAP_AMBIENT, PR_GET_SECUREBITS, PR_SET_SECUREBITS};
 use sched_attr::*;
 
@@ -1122,7 +1122,8 @@ impl Syscall<'_> {
         let tid = new_thread.id();
         // `copy_creds`: the new thread starts with this thread's own
         // credentials, which may not be the process's (`thread_creds`).
-        self.linux_process().thread_inherits_creds(self.thread.id(), tid);
+        self.linux_process()
+            .thread_inherits_creds(self.thread.id(), tid);
         // Everything from here to `start` can fail, and every one of those
         // failures is on a pointer or a context userspace chose. A thread that
         // was created and never started is a thread nobody ever takes out of

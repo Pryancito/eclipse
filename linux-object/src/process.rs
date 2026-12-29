@@ -67,8 +67,8 @@ pub use child_usage::ChildCpu;
 pub use orphan_group::*;
 /// The capability sets and the rules that move them.
 mod capabilities;
-mod thread_creds;
 mod fd_table;
+mod thread_creds;
 pub use capabilities::*;
 /// `oom_score_adj` and its floor, for `/proc/<pid>/oom_score_adj`.
 mod oom;

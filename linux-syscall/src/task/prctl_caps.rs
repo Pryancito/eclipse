@@ -107,10 +107,12 @@ mod tests {
         assert_eq!(ambient_op(1, 5, 0, 0), Ok(AmbientOp::IsSet(5)));
         assert_eq!(ambient_op(2, 5, 0, 0), Ok(AmbientOp::Raise(5)));
         assert_eq!(ambient_op(3, 5, 0, 0), Ok(AmbientOp::Lower(5)));
-        assert_eq!(ambient_op(2, CAP_LAST_CAP as usize + 1, 0, 0), Err(LxError::EINVAL));
+        assert_eq!(
+            ambient_op(2, CAP_LAST_CAP as usize + 1, 0, 0),
+            Err(LxError::EINVAL)
+        );
         assert_eq!(ambient_op(2, 5, 1, 0), Err(LxError::EINVAL));
         assert_eq!(ambient_op(5, 5, 0, 0), Err(LxError::EINVAL));
         assert_eq!(ambient_op(0, 0, 0, 0), Err(LxError::EINVAL));
     }
-
 }

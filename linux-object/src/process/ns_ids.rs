@@ -71,6 +71,10 @@ impl LinuxProcess {
         };
         self.own_user_ns.store(!ns.is_initial(), Ordering::Relaxed);
         c.user_ns = ns;
+        // `set_cred_user_ns`: `cred->securebits = SECUREBITS_DEFAULT`, so
+        // KEEP_CAPS too.
+        inner.keep_caps = false;
+        inner.securebits = 0;
     }
 
     /// A user namespace under its own, owned by its effective ids

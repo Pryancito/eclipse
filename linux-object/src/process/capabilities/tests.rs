@@ -855,7 +855,13 @@ fn securebits_follow_cap_task_prctl() {
     assert_eq!(securebits_verdict(0, 1 << 12, true), Err(LxError::EPERM));
     // A locked bit may not move, and a lock may not be released.
     let locked = SECBIT_NOROOT | (SECBIT_NOROOT << 1);
-    assert_eq!(securebits_verdict(locked, (SECBIT_NOROOT << 1) as u64, true), Err(LxError::EPERM));
-    assert_eq!(securebits_verdict(locked, SECBIT_NOROOT as u64, true), Err(LxError::EPERM));
+    assert_eq!(
+        securebits_verdict(locked, (SECBIT_NOROOT << 1) as u64, true),
+        Err(LxError::EPERM)
+    );
+    assert_eq!(
+        securebits_verdict(locked, SECBIT_NOROOT as u64, true),
+        Err(LxError::EPERM)
+    );
     assert_eq!(securebits_verdict(locked, locked as u64, true), Ok(()));
 }
