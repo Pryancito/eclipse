@@ -90,6 +90,7 @@ mod pidfd;
 mod pipe;
 mod proc_self;
 mod procfs;
+mod propagation;
 pub(crate) use procfs::{proc_comm, thread_comm, thread_comm_unlocked};
 mod pseudo;
 pub mod pty;

@@ -13,17 +13,14 @@
 //!
 //! What is not here yet, and what it means:
 //!
-//! * Propagation. Every namespace's mounts are private: a mount made in the
-//!   initial namespace after a copy is not seen in the copy, as if every
-//!   mount were `MS_PRIVATE`. `MS_SHARED`, `MS_SLAVE` and `MS_PRIVATE` are
-//!   accepted and change nothing (bubblewrap marks `/` slave and its old root
-//!   private, and asks for nothing that needs a peer).
+//! * Propagation is in [`super::propagation`]: every mount is private until
+//!   it is made shared, and a copy of a shared one is its peer.
 //! * Filesystems served by a process (FAT, NFS, served btrfs and EclipseFS)
 //!   are mounted in the initial namespace only: their mount helper is a
 //!   process of its own, in its own namespace. In another one they are
 //!   `EPERM`.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -71,6 +68,24 @@ lazy_static! {
         user_ns: UserNamespace::initial(),
         own: None,
     });
+    /// Every namespace but the initial one that may still be alive: where a
+    /// mount propagates to (see [`super::propagation`]).
+    static ref OTHERS: Mutex<Vec<Weak<MountNamespace>>> = Mutex::new(Vec::new());
+}
+
+/// Every mount namespace alive, the initial one first.
+pub(crate) fn all() -> Vec<Arc<MountNamespace>> {
+    let mut out = Vec::new();
+    out.push(MountNamespace::initial());
+    let mut others = OTHERS.lock();
+    others.retain(|w| match w.upgrade() {
+        Some(ns) => {
+            out.push(ns);
+            true
+        }
+        None => false,
+    });
+    out
 }
 
 impl MountNamespace {
@@ -179,6 +194,7 @@ impl MountNamespace {
                 table: Mutex::new(table),
             }),
         });
+        OTHERS.lock().push(Arc::downgrade(&ns));
         Ok(NsCopy { ns, map })
     }
 }
@@ -190,6 +206,14 @@ impl MountNamespace {
 pub struct NsCopy {
     pub(crate) ns: Arc<MountNamespace>,
     pub(crate) map: TreeCopy,
+}
+
+impl NsCopy {
+    /// The copy itself, for a process to join whole
+    /// ([`crate::process::LinuxProcess::join_mnt_ns`]).
+    pub fn into_namespace(self) -> Arc<MountNamespace> {
+        self.ns
+    }
 }
 
 /// The table of a copied namespace: every line again, with a number of its

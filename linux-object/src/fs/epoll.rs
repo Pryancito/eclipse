@@ -1268,6 +1268,11 @@ impl Epoll {
                 if event.events & PollEvents::RDHUP.bits() as u32 != 0 && file.read_hangup() {
                     ready |= PollEvents::RDHUP.bits() as u32;
                 }
+                // Urgent data, a pty packet's status, a changed cgroup file
+                // or mount table (`mounts_poll`): asked for by name only.
+                if event.events & PollEvents::PRI.bits() as u32 != 0 && file.urgent() {
+                    ready |= PollEvents::PRI.bits() as u32;
+                }
                 if !edge_triggered {
                     // Armed only when the poll found nothing, since only a
                     // quiet entry is ever passed, and AFTER the poll: the bus

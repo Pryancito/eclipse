@@ -27,6 +27,7 @@ use super::mount_state::{
     self, build_options_string, flags_read_only, MNT_DETACH, MNT_FORCE, MS_BIND, MS_MOVE,
     MS_PROPAGATION, MS_REC, MS_REMOUNT,
 };
+use super::propagation;
 use super::MountEntry;
 
 /// The mount table, the kernel's or one a test built.
@@ -276,19 +277,26 @@ pub fn mount_fs(
         if flags & MS_REC == 0 && super::has_locked_below(&ns.table().lock(), &source) {
             return Err(LxError::EINVAL);
         }
+        // `do_loopback`: `IS_MNT_UNBINDABLE(old)`.
+        if propagation::unbindable_at(&ns, &source) {
+            return Err(LxError::EINVAL);
+        }
+        let parent = propagation::shared_parent(&ns, &target_norm);
         let state = bind_from(&root, ns.table(), &source, &target_norm)?;
         state.unlock_mount();
         if flags & MS_REC != 0 {
             bind_submounts(&root, ns.table(), &source, &target_norm)?;
         }
+        if let Some(parent) = parent {
+            propagation::after_mount(&ns, &parent, &target_norm);
+        }
         super::dcache::invalidate();
         return Ok(());
     }
 
-    // `do_change_type`: a propagation type, which every mount here already
-    // has the only one of (see `mnt_ns`). The target has been looked up.
+    // `do_change_type`. The target has been looked up.
     if flags & MS_PROPAGATION != 0 {
-        return Ok(());
+        return propagation::change_type(&ns, &target_norm, flags);
     }
 
     // `do_move_mount_old`.
@@ -306,9 +314,19 @@ pub fn mount_fs(
         return Ok(());
     }
 
-    if let Some(done) =
-        cgroup_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data)
-    {
+    // What the new mount goes on, if that is shared: it is made on its
+    // peers and slaves too (`propagate_mnt`).
+    let parent = propagation::shared_parent(&ns, &target_norm);
+    let propagate = |done: LxResult<()>| {
+        if done.is_ok() {
+            if let Some(parent) = &parent {
+                propagation::after_mount(&ns, parent, &target_norm);
+            }
+        }
+        done
+    };
+
+    if let Some(done) = cgroup_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data) {
         return done;
     }
 
@@ -329,7 +347,7 @@ pub fn mount_fs(
         return Err(LxError::EPERM);
     }
     if !ns.is_initial() && is_virtual_fstype(fstype) {
-        mount_pseudo_in(
+        propagate(mount_pseudo_in(
             &ns,
             proc,
             source.unwrap_or("none"),
@@ -337,7 +355,7 @@ pub fn mount_fs(
             fstype,
             flags,
             data,
-        )?;
+        ))?;
         super::dcache::invalidate();
         return Ok(());
     }
@@ -370,7 +388,7 @@ pub fn mount_fs(
         || new_proc)
         && resolve_in(&ns, &target_norm).is_ok()
     {
-        mount_pseudo_in(
+        propagate(mount_pseudo_in(
             &ns,
             proc,
             source.unwrap_or("none"),
@@ -378,7 +396,7 @@ pub fn mount_fs(
             fstype,
             flags,
             data,
-        )?;
+        ))?;
         super::dcache::invalidate();
         return Ok(());
     }
@@ -468,6 +486,7 @@ pub fn mount_fs(
         &mut ns.table().lock(),
         super::new_mount_entry(source, &target_norm, fstype, &opts, Some(state)),
     );
+    propagate(Ok(()))?;
     super::dcache::invalidate();
     // A filesystem on a device, mounted after boot: a USB stick, a card, an
     // external disk, a loop image. hunter queues it for an antivirus scan
@@ -838,6 +857,9 @@ fn bind_from(
     ) {
         state.take_atime_from(&from);
         state.take_locks_from(&from);
+        // `clone_mnt`: a bind of a shared mount is its peer, and one of a
+        // slave a slave of the same master.
+        state.set_propagation(from.shared(), from.master(), false);
     }
     let fs = wrap_fs_at(
         source_node.backing_fs(),
@@ -907,15 +929,25 @@ pub fn umount_fs(target: &str, flags: usize) -> LxResult<()> {
     }
     let target_cg = normalize_target(target);
     let _detach = cgroup_mount::Detaching::at(&ns, &target_cg);
+    // What goes, and the shared mount it is on: it goes from that one's
+    // peers and slaves too (`propagate_umount`).
+    let shared = propagation::before_umount(&ns, &target_cg);
+    let propagate = || {
+        if let Some((gone, parent)) = &shared {
+            propagation::after_umount(gone, parent);
+        }
+    };
     if !ns.is_initial() {
         // The filesystems of a namespace's copies are still mounted where
         // they were copied from, and are synced there: a copy is taken off
         // its tree and nothing else (`umount_tree` drops a reference).
         detach_from(&root, ns.table(), target, flags)?;
+        propagate();
         super::dcache::invalidate();
         return Ok(());
     }
     umount_from(&root, ns.table(), target, flags)?;
+    propagate();
     // A path found through the filesystem that went is not one now.
     super::dcache::invalidate();
     super::served::unmounted(&normalize_target(target));
@@ -1036,6 +1068,46 @@ fn exe_busy(root: &Arc<MNode>, target: &str, flags: usize) -> LxResult<()> {
         return Err(LxError::EBUSY);
     }
     Ok(())
+}
+
+/// A copy of the mount `new` of `from_ns` made at `at` in `to_ns` by
+/// propagation: the same filesystem from the same root, with flags of its
+/// own, in the peer group `shared` and a slave of `master`.
+pub(super) fn mount_copy_of(
+    from_ns: &MountNamespace,
+    new: &MountEntry,
+    to_ns: &MountNamespace,
+    at: &str,
+    shared: u32,
+    master: u32,
+) -> LxResult<()> {
+    let state = if new.backed {
+        let inner = resolve_in(from_ns, &new.target)?.vfs().inner_fs();
+        let (fs, state) = match super::flagged_fs::copy_with_own_state(&inner) {
+            Some((copy, _, state)) => (copy, state),
+            None => (inner, Arc::new(new.state.duplicate())),
+        };
+        resolve_in(to_ns, at)?.mount(fs).map_err(LxError::from)?;
+        state
+    } else {
+        Arc::new(new.state.duplicate())
+    };
+    state.set_propagation(shared, master, false);
+    let entry = MountEntry {
+        id: super::mountinfo::next_id(),
+        target: String::from(at),
+        state,
+        ..new.clone()
+    };
+    super::record_mount(&mut to_ns.table().lock(), entry);
+    Ok(())
+}
+
+/// The top mount at `at` in `ns` taken off, by propagation: its filesystem
+/// went down where the unmount was asked.
+pub(super) fn detach_in(ns: &MountNamespace, at: &str) -> LxResult<()> {
+    let root = ns.root().ok_or(LxError::EINVAL)?;
+    detach_from(&root, ns.table(), at, 0)
 }
 
 fn detach_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> LxResult<()> {
@@ -1218,6 +1290,11 @@ fn bind_submounts(root: &Arc<MNode>, table: &Table, source: &str, target: &str) 
             .filter(|m| m.target == at)
             .cloned()
             .collect();
+        // `copy_tree` with `CL_COPY_UNBINDABLE` unset: an unbindable mount
+        // and what is under it are left out.
+        if here.iter().any(|m| m.state.is_unbindable()) {
+            continue;
+        }
         if here.iter().any(|m| m.backed) {
             // A place the copy has nothing at (a mount on a directory the
             // filesystem under the bind does not have) is left out, where

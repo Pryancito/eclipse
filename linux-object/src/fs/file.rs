@@ -324,6 +324,10 @@ pub struct File {
     /// for the log of a later refusal (`landlock_file_security::deny_masks`
     /// and the opener's credentials).
     landlock_denied: lock::Mutex<Option<Arc<crate::landlock::fs::OptionalDenied>>>,
+    /// The mount table changes this open file has been told about
+    /// (`seq_file::poll_event`), for `/proc/<pid>/mounts` and `mountinfo`:
+    /// a poll after a change says `POLLPRI` once (`mounts_poll`).
+    mount_seen: core::sync::atomic::AtomicU64,
 }
 
 impl_kobject!(File);
@@ -1611,6 +1615,7 @@ impl File {
             watch: lock::Mutex::new(None),
             landlock_allowed: core::sync::atomic::AtomicU32::new(u32::MAX),
             landlock_denied: lock::Mutex::new(None),
+            mount_seen: core::sync::atomic::AtomicU64::new(super::mount_events()),
         })
     }
 
@@ -2052,6 +2057,12 @@ impl FileLike for File {
             || inode
                 .downcast_ref::<super::cgroupfs::CgFile>()
                 .is_some_and(|f| f.pending())
+            || super::procfs::mount_table_seq(&*inode).is_some_and(|now| {
+                // Told once per change, as `mounts_poll` moves `poll_event`.
+                self.mount_seen
+                    .swap(now, core::sync::atomic::Ordering::AcqRel)
+                    != now
+            })
     }
 
     /// A regular file or a directory has no `poll` operation on any disk
@@ -2069,7 +2080,12 @@ impl FileLike for File {
         }
         self.path.starts_with("/proc/")
             || self.path.starts_with("/sys/")
-            || self.inner.read().inode.downcast_ref::<super::cgroupfs::CgFile>().is_some()
+            || self
+                .inner
+                .read()
+                .inode
+                .downcast_ref::<super::cgroupfs::CgFile>()
+                .is_some()
     }
 
     fn set_flags(&self, f: OpenFlags) -> LxResult {

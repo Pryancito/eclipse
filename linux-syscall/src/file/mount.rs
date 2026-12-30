@@ -199,6 +199,9 @@ mod bind_tests;
 mod ns_tests;
 #[cfg(test)]
 mod pidns_tests;
+/// Shared, slave, private and unbindable mounts across namespaces.
+#[cfg(test)]
+mod propagation_tests;
 #[cfg(test)]
 mod userns_tests;
 #[cfg(test)]

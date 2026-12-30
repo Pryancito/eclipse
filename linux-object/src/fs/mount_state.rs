@@ -1,6 +1,6 @@
 //! Per-mount flags shared between the mount table and mounted filesystems.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use lock::Mutex;
 
 /// Linux mount(2) flag bits used by Eclipse.
@@ -13,8 +13,7 @@ pub const MS_BIND: usize = 4096;
 pub const MS_MOVE: usize = 8192;
 #[allow(dead_code)]
 pub const MS_REC: usize = 16384;
-/// The propagation types (`do_change_type`). Every mount here is private (no
-/// peer groups), so asking for any of them changes nothing: see `mnt_ns`.
+/// The propagation types (`do_change_type`): see `propagation`.
 pub const MS_UNBINDABLE: usize = 1 << 17;
 pub const MS_PRIVATE: usize = 1 << 18;
 pub const MS_SLAVE: usize = 1 << 19;
@@ -130,6 +129,13 @@ pub struct MountState {
     /// What a less privileged mount namespace may not undo
     /// ([`MountState::lock`]): the `LOCK_*` bits.
     locks: AtomicU8,
+    /// The peer group it is in (`mnt_group_id`), 0 for none: a shared mount.
+    /// See `propagation`.
+    shared: AtomicU32,
+    /// The peer group it receives from (`mnt_master`), 0 for none: a slave.
+    master: AtomicU32,
+    /// `MS_UNBINDABLE`: it cannot be bound anywhere.
+    unbindable: AtomicBool,
 }
 
 /// `MNT_LOCK_READONLY` and friends: the flag was set when the mount was
@@ -163,6 +169,9 @@ impl MountState {
             nodiratime: Mutex::new(flags_nodiratime(flags, data)),
             keeps_no_atime: AtomicBool::new(false),
             locks: AtomicU8::new(0),
+            shared: AtomicU32::new(0),
+            master: AtomicU32::new(0),
+            unbindable: AtomicBool::new(false),
         }
     }
 
@@ -180,7 +189,52 @@ impl MountState {
             nodiratime: Mutex::new(self.is_nodiratime()),
             keeps_no_atime: AtomicBool::new(self.keeps_no_atime()),
             locks: AtomicU8::new(self.locks()),
+            // A copy into a new namespace is a peer of a shared mount and a
+            // slave of what it is a slave of (`clone_mnt` with `CL_COPY_ALL`
+            // keeps both); an unbindable one stays unbindable.
+            shared: AtomicU32::new(self.shared()),
+            master: AtomicU32::new(self.master()),
+            unbindable: AtomicBool::new(self.is_unbindable()),
         }
+    }
+
+    /// Its peer group, 0 when it is not shared.
+    pub fn shared(&self) -> u32 {
+        self.shared.load(Ordering::Acquire)
+    }
+
+    /// The peer group it is a slave of, 0 when it is none's.
+    pub fn master(&self) -> u32 {
+        self.master.load(Ordering::Acquire)
+    }
+
+    /// Whether it may not be bound (`MS_UNBINDABLE`).
+    pub fn is_unbindable(&self) -> bool {
+        self.unbindable.load(Ordering::Acquire)
+    }
+
+    /// Put it in the peer group `group` (0: none) as a slave of `master`
+    /// (0: none's).
+    pub fn set_propagation(&self, group: u32, master: u32, unbindable: bool) {
+        self.shared.store(group, Ordering::Release);
+        self.master.store(master, Ordering::Release);
+        self.unbindable.store(unbindable, Ordering::Release);
+    }
+
+    /// What `show_mountinfo` prints between the mount's options and the
+    /// `-`: `shared:N`, `master:N`, `unbindable`, each with a space before.
+    pub fn propagation_fields(&self) -> alloc::string::String {
+        let mut out = alloc::string::String::new();
+        if self.shared() != 0 {
+            out.push_str(&alloc::format!(" shared:{}", self.shared()));
+        }
+        if self.master() != 0 {
+            out.push_str(&alloc::format!(" master:{}", self.master()));
+        }
+        if self.is_unbindable() {
+            out.push_str(" unbindable");
+        }
+        out
     }
 
     /// The `LOCK_*` bits.
