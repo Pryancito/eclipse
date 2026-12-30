@@ -4,7 +4,9 @@
 
 use super::*;
 use core::convert::TryInto;
-use linux_object::seccomp::notify::{AddFd, Listener, ADDFD_FLAG_SEND, ADDFD_FLAG_SETFD, ADDFD_SIZE};
+use linux_object::seccomp::notify::{
+    AddFd, Listener, ADDFD_FLAG_SEND, ADDFD_FLAG_SETFD, ADDFD_SIZE,
+};
 
 /// `SECCOMP_IOCTL_NOTIF_RECV`: `_IOWR('!', 0, struct seccomp_notif)`.
 pub(crate) const NOTIF_RECV: u32 = 0xc050_2100;

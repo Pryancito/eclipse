@@ -7,7 +7,9 @@ extern crate std;
 use super::*;
 use crate::fs::EventFd;
 use crate::kmem::Charge;
-use crate::seccomp::{op, Filter, Insn, Seccomp, Verdict, ARCH_NATIVE, RET_ALLOW, RET_ERRNO, RET_USER_NOTIF};
+use crate::seccomp::{
+    op, Filter, Insn, Seccomp, Verdict, ARCH_NATIVE, RET_ALLOW, RET_ERRNO, RET_USER_NOTIF,
+};
 use alloc::vec;
 use async_std::task::block_on;
 
@@ -49,7 +51,10 @@ fn a_call_is_posted_read_and_answered() {
 
     n.send(got.id, i32::MAX as i64, 0, 0).unwrap();
     assert!(t.wait_ready());
-    assert_eq!(t.step(&mut no_install), Step::Done(Answer::Return(i32::MAX as isize)));
+    assert_eq!(
+        t.step(&mut no_install),
+        Step::Done(Answer::Return(i32::MAX as isize))
+    );
     drop(t);
     assert_eq!(n.len(), 0, "the thread took its notification back");
     assert_eq!(n.id_valid(got.id), Err(LxError::ENOENT));
@@ -88,14 +93,30 @@ fn send_refuses_what_linux_refuses() {
     let n = plain();
     let _t = n.post(1, call(1)).unwrap();
     let id = n.state.lock().slots[0].id;
-    assert_eq!(n.send(id, 0, 0, 0), Err(LxError::EINPROGRESS), "not read yet");
+    assert_eq!(
+        n.send(id, 0, 0, 0),
+        Err(LxError::EINPROGRESS),
+        "not read yet"
+    );
     n.try_recv().unwrap().unwrap();
     assert_eq!(n.send(id, 0, 0, 2), Err(LxError::EINVAL), "unknown flag");
-    assert_eq!(n.send(id, 1, 0, FLAG_CONTINUE), Err(LxError::EINVAL), "continue with a value");
-    assert_eq!(n.send(id, 0, 1, FLAG_CONTINUE), Err(LxError::EINVAL), "continue with an error");
+    assert_eq!(
+        n.send(id, 1, 0, FLAG_CONTINUE),
+        Err(LxError::EINVAL),
+        "continue with a value"
+    );
+    assert_eq!(
+        n.send(id, 0, 1, FLAG_CONTINUE),
+        Err(LxError::EINVAL),
+        "continue with an error"
+    );
     assert_eq!(n.send(id + 1, 0, 0, 0), Err(LxError::ENOENT));
     n.send(id, 0, 0, 0).unwrap();
-    assert_eq!(n.send(id, 0, 0, 0), Err(LxError::EINPROGRESS), "one answer only");
+    assert_eq!(
+        n.send(id, 0, 0, 0),
+        Err(LxError::EINPROGRESS),
+        "one answer only"
+    );
 }
 
 #[test]
@@ -128,8 +149,13 @@ fn a_closed_listener_answers_enosys_now_and_for_ever() {
 #[test]
 fn a_filter_nobody_has_hangs_the_listener_up() {
     let n = plain();
-    let f = Filter::with_notifier(vec![ret(RET_USER_NOTIF)], None, Charge::none(), Some(n.clone()))
-        .unwrap();
+    let f = Filter::with_notifier(
+        vec![ret(RET_USER_NOTIF)],
+        None,
+        Charge::none(),
+        Some(n.clone()),
+    )
+    .unwrap();
     let child = Filter::new(vec![ret(RET_ALLOW)], Some(f.clone()), Charge::none()).unwrap();
     drop(f);
     assert!(!n.poll().hangup, "the newer filter still holds it");
@@ -137,17 +163,27 @@ fn a_filter_nobody_has_hangs_the_listener_up() {
     drop(child);
     assert!(n.poll().hangup);
     assert_eq!(n.try_recv(), Err(LxError::ENOENT));
-    assert_eq!(block_on(n.recv()), Err(LxError::ENOENT), "a reader is not left waiting");
+    assert_eq!(
+        block_on(n.recv()),
+        Err(LxError::ENOENT),
+        "a reader is not left waiting"
+    );
 }
 
 #[test]
 fn a_chain_has_one_listener() {
-    let f = Filter::with_notifier(vec![ret(RET_ALLOW)], None, Charge::none(), Some(plain())).unwrap();
+    let f =
+        Filter::with_notifier(vec![ret(RET_ALLOW)], None, Charge::none(), Some(plain())).unwrap();
     let plain_on_top = Filter::new(vec![ret(RET_ALLOW)], Some(f), Charge::none()).unwrap();
     assert!(plain_on_top.has_listener());
     assert_eq!(
-        Filter::with_notifier(vec![ret(RET_ALLOW)], Some(plain_on_top), Charge::none(), Some(plain()))
-            .err(),
+        Filter::with_notifier(
+            vec![ret(RET_ALLOW)],
+            Some(plain_on_top),
+            Charge::none(),
+            Some(plain())
+        )
+        .err(),
         Some(LxError::EBUSY)
     );
 }
@@ -164,8 +200,13 @@ const fn ret(k: u32) -> Insn {
 #[test]
 fn the_listener_asked_is_the_one_of_the_filter_that_answered() {
     let n = plain();
-    let notif = Filter::with_notifier(vec![ret(RET_USER_NOTIF)], None, Charge::none(), Some(n.clone()))
-        .unwrap();
+    let notif = Filter::with_notifier(
+        vec![ret(RET_USER_NOTIF)],
+        None,
+        Charge::none(),
+        Some(n.clone()),
+    )
+    .unwrap();
     let mode = Seccomp::Filter(notif.clone());
     assert_eq!(mode.verdict(&call(1)), Verdict::UserNotif);
     assert!(Arc::ptr_eq(&mode.listener_for(&call(1)).unwrap(), &n));
@@ -187,14 +228,23 @@ fn the_listener_asked_is_the_one_of_the_filter_that_answered() {
 fn a_signal_before_the_read_restarts_as_the_filter_says() {
     let n = plain();
     let t = n.post(1, call(1)).unwrap();
-    assert_eq!(t.interrupted(false), Some(Answer::Interrupted { always: false }));
+    assert_eq!(
+        t.interrupted(false),
+        Some(Answer::Interrupted { always: false })
+    );
     let n = Notifier::new(false, true);
     let t = n.post(1, call(1)).unwrap();
-    assert_eq!(t.interrupted(false), Some(Answer::Interrupted { always: true }));
+    assert_eq!(
+        t.interrupted(false),
+        Some(Answer::Interrupted { always: true })
+    );
     // Once read, the supervisor has seen it: SA_RESTART decides.
     let t = n.post(1, call(1)).unwrap();
     n.try_recv().unwrap().unwrap();
-    assert_eq!(t.interrupted(false), Some(Answer::Interrupted { always: false }));
+    assert_eq!(
+        t.interrupted(false),
+        Some(Answer::Interrupted { always: false })
+    );
 }
 
 #[test]
@@ -215,14 +265,25 @@ fn a_killable_wait_starts_when_the_supervisor_reads() {
     let n = Notifier::new(true, false);
     let t = n.post(1, call(1)).unwrap();
     assert_eq!(t.step(&mut no_install), Step::Wait { killable: false });
-    assert_eq!(t.interrupted(false), Some(Answer::Interrupted { always: false }));
+    assert_eq!(
+        t.interrupted(false),
+        Some(Answer::Interrupted { always: false })
+    );
     let t = n.post(1, call(1)).unwrap();
     assert_eq!(t.step(&mut no_install), Step::Wait { killable: false });
     n.try_recv().unwrap().unwrap();
     assert!(t.wait_ready(), "told to look again, and wait killably");
     assert_eq!(t.step(&mut no_install), Step::Wait { killable: true });
-    assert_eq!(t.interrupted(false), None, "read while it was interrupted: wait on");
-    assert_eq!(t.interrupted(true), Some(Answer::Interrupted { always: false }), "a kill");
+    assert_eq!(
+        t.interrupted(false),
+        None,
+        "read while it was interrupted: wait on"
+    );
+    assert_eq!(
+        t.interrupted(true),
+        Some(Answer::Interrupted { always: false }),
+        "a kill"
+    );
 }
 
 #[test]
@@ -245,7 +306,11 @@ fn descriptors_go_in_before_the_answer() {
     let t = n.post(1, call(1)).unwrap();
     let id = t.id();
     let early = AddFd::new(a_file(), None, false, false);
-    assert_eq!(n.queue_addfd(id, &early), Err(LxError::EINPROGRESS), "not read yet");
+    assert_eq!(
+        n.queue_addfd(id, &early),
+        Err(LxError::EINPROGRESS),
+        "not read yet"
+    );
     assert_eq!(n.queue_addfd(id + 9, &early), Err(LxError::ENOENT));
     n.try_recv().unwrap().unwrap();
 
@@ -263,7 +328,11 @@ fn descriptors_go_in_before_the_answer() {
     // SEND: the descriptor is the answer, and nothing may be queued after.
     let send = AddFd::new(a_file(), None, false, true);
     n.queue_addfd(id, &send).unwrap();
-    assert_eq!(n.send(id, 0, 0, 0), Err(LxError::EINPROGRESS), "answered by the descriptor");
+    assert_eq!(
+        n.send(id, 0, 0, 0),
+        Err(LxError::EINPROGRESS),
+        "answered by the descriptor"
+    );
     let late = AddFd::new(a_file(), None, false, false);
     assert_eq!(n.queue_addfd(id, &late), Err(LxError::EINPROGRESS));
     assert_eq!(t.step(&mut install), Step::Done(Answer::Return(5)));
@@ -291,7 +360,8 @@ fn a_send_after_queued_descriptors_is_busy() {
     let n = plain();
     let t = n.post(1, call(1)).unwrap();
     n.try_recv().unwrap().unwrap();
-    n.queue_addfd(t.id(), &AddFd::new(a_file(), None, false, false)).unwrap();
+    n.queue_addfd(t.id(), &AddFd::new(a_file(), None, false, false))
+        .unwrap();
     assert_eq!(
         n.queue_addfd(t.id(), &AddFd::new(a_file(), None, false, true)),
         Err(LxError::EBUSY)
@@ -310,7 +380,10 @@ fn a_withdrawn_send_can_be_tried_again() {
     assert!(!n.withdraw_addfd(t.id(), &send), "only once");
     assert_eq!(t.step(&mut no_install), Step::Wait { killable: false });
     n.queue_addfd(t.id(), &send).unwrap();
-    assert_eq!(t.step(&mut |r: &AddFd| Ok(r.at.unwrap())), Step::Done(Answer::Return(42)));
+    assert_eq!(
+        t.step(&mut |r: &AddFd| Ok(r.at.unwrap())),
+        Step::Done(Answer::Return(42))
+    );
 }
 
 #[test]
@@ -380,4 +453,17 @@ fn the_notification_has_linux_layout() {
     assert_eq!(&b[24..32], &0x1122_3344_5566_7788u64.to_ne_bytes());
     assert_eq!(&b[32..40], &0x10u64.to_ne_bytes());
     assert_eq!(&b[72..80], &0xffff_ffff_ffff_fffeu64.to_ne_bytes());
+}
+
+#[test]
+fn a_faulted_read_lets_a_killable_wait_be_interrupted_again() {
+    let n = Notifier::new(true, false);
+    let t = n.post(1, call(1)).unwrap();
+    let id = n.try_recv().unwrap().unwrap().id;
+    assert!(t.wait_ready());
+    assert_eq!(t.step(&mut no_install), Step::Wait { killable: true });
+    n.unrecv(id);
+    assert!(t.wait_ready(), "not told to look again: stuck killable");
+    assert_eq!(t.step(&mut no_install), Step::Wait { killable: false });
+    assert_eq!(t.interrupted(false), Some(Answer::Interrupted { always: false }));
 }
