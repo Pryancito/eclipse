@@ -30,6 +30,7 @@ pub const CSUM_TREE: u64 = 7;
 pub const UUID_TREE: u64 = 9;
 pub const DATA_RELOC_TREE: u64 = 0xFFFF_FFFF_FFFF_FFF7; // -9
 pub const DEV_ITEMS_OBJECTID: u64 = 1;
+pub const ORPHAN_OBJECTID: u64 = 0xFFFF_FFFF_FFFF_FFFB; // -5
 pub const EXTENT_CSUM_OBJECTID: u64 = 0xFFFF_FFFF_FFFF_FFF6; // -10
 pub const FIRST_CHUNK_TREE_OBJECTID: u64 = 256;
 pub const FIRST_FREE_OBJECTID: u64 = 256;
@@ -38,6 +39,7 @@ pub const LAST_FREE_OBJECTID: u64 = 0xFFFF_FFFF_FFFF_FEFF; // -256
 // Item types.
 pub const INODE_ITEM_KEY: u8 = 1;
 pub const INODE_REF_KEY: u8 = 12;
+pub const ORPHAN_ITEM_KEY: u8 = 48;
 pub const XATTR_ITEM_KEY: u8 = 24;
 pub const DIR_ITEM_KEY: u8 = 84;
 pub const DIR_INDEX_KEY: u8 = 96;

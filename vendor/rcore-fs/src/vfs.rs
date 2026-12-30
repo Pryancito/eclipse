@@ -1064,6 +1064,20 @@ pub trait FileSystem: Sync + Send {
         false
     }
 
+    /// `FS_IOC_SHUTDOWN` (`XFS_IOC_GOINGDOWN`): from now on every operation
+    /// on the filesystem fails `EIO` until it is unmounted. `flags` is
+    /// 0 (flush first), 1 (flush the log) or 2 (flush nothing).
+    /// `NotSupported` (the default) for one that cannot.
+    fn shutdown(&self, _flags: u32) -> Result<()> {
+        Err(FsError::NotSupported)
+    }
+
+    /// Whether [`Self::shutdown`] took it down: its unmount drops what
+    /// cannot be written any more.
+    fn is_shut_down(&self) -> bool {
+        false
+    }
+
     /// The filesystem as `Any`, for a wrapper that has to find itself among
     /// filesystems (a mount namespace's copy of a mount re-wraps the flags
     /// it carries). `None` for every filesystem that does not need it.

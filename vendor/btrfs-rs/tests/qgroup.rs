@@ -326,11 +326,11 @@ fn a_write_past_the_limit_is_edquot() {
     qgroup_report(&img.0);
 }
 
-/// A write far past the end needs the whole gap filled first (this driver has
-/// no sparse files): past the limit that is `EDQUOT` too, never `ENOSPC`, and
-/// the file can still be removed.
+/// A write far past the end leaves a hole that costs nothing; one bigger
+/// than the room left is `EDQUOT` after what fits, never `ENOSPC`, and the
+/// file can still be removed (btrfs/193).
 #[test]
-fn a_write_past_the_end_beyond_the_limit_is_edquot() {
+fn a_sparse_write_costs_only_its_own_bytes() {
     if !have_progs() {
         return;
     }
@@ -343,9 +343,20 @@ fn a_write_past_the_end_beyond_the_limit_is_edquot() {
             .create(fs.root_ino(), "file", FileKind::Regular, 0o644, 0)
             .unwrap();
         assert_eq!(fs.write(ino, 0, &[1; 4096]), Ok(4096));
-        assert_eq!(
-            fs.write(ino, 8 << 20, &[1; 4096]),
-            Err(Error::QuotaExceeded)
+        assert_eq!(fs.write(ino, 8 << 20, &[1; 4096]), Ok(4096));
+        let big = vec![2u8; 2 << 20];
+        let mut off = 16u64 << 20;
+        let err = loop {
+            match fs.write(ino, off, &big[..]) {
+                Ok(n) => off += n as u64,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, Error::QuotaExceeded);
+        assert!(
+            off - (16 << 20) < 1 << 20,
+            "wrote {} bytes",
+            off - (16 << 20)
         );
         fs.unlink(fs.root_ino(), "file").unwrap();
         fs.sync().unwrap();
