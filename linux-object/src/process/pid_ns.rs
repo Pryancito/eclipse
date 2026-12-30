@@ -159,7 +159,12 @@ impl PidNamespace {
     /// [`Self::attach`] with the numbers `clone3`'s `set_tid` asks for:
     /// `wanted[0]` here, `wanted[1]` in the parent, and so on; a level past
     /// the end gets the next free one. `EEXIST` for a number taken.
-    pub fn attach_at(self: &Arc<Self>, koid: KoID, is_process: bool, wanted: &[u32]) -> LxResult<()> {
+    pub fn attach_at(
+        self: &Arc<Self>,
+        koid: KoID,
+        is_process: bool,
+        wanted: &[u32],
+    ) -> LxResult<()> {
         let mut done: alloc::vec::Vec<&Arc<PidNamespace>> = alloc::vec::Vec::new();
         let mut ns = self;
         let mut level = 0;

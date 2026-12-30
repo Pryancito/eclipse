@@ -71,6 +71,8 @@ impl LinuxProcess {
             metadata.gid = gid as _;
         }
         metadata.mode = new_mode;
+        // `chown_common` asks `ATTR_CTIME` whatever else it changes.
+        metadata.ctime = crate::time::TimeSpec::now().into();
         Ok(())
     }
 }

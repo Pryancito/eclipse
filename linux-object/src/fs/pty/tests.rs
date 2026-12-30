@@ -1745,7 +1745,10 @@ fn a_raw_write_longer_than_the_input_queue_waits_in_the_flip_buffer() {
     assert_eq!(p.inner.lock().pending.len(), 512);
     // Bounded all the same: the loop of a caller is no way to keep
     // allocating.
-    assert_eq!(p.master_write(&vec![b'x'; PTY_FLIP_CAP]), PTY_FLIP_CAP - 512);
+    assert_eq!(
+        p.master_write(&vec![b'x'; PTY_FLIP_CAP]),
+        PTY_FLIP_CAP - 512
+    );
     assert_eq!(p.master_write(b"x"), 0);
     assert_eq!(p.inner.lock().input.len(), N_TTY_HELD);
 }
@@ -1754,7 +1757,10 @@ fn a_raw_write_longer_than_the_input_queue_waits_in_the_flip_buffer() {
 fn what_did_not_fit_goes_in_once_the_program_has_read() {
     let p = pty();
     raw(&p, 1, 0);
-    assert_eq!(p.master_write(&vec![b'x'; N_TTY_HELD + 500]), N_TTY_HELD + 500);
+    assert_eq!(
+        p.master_write(&vec![b'x'; N_TTY_HELD + 500]),
+        N_TTY_HELD + 500
+    );
     let mut buf = [0u8; 100];
     assert_eq!(p.slave_read(&mut buf), Ok(100));
     // Exactly the room that was freed, and in the order written.
@@ -1953,7 +1959,10 @@ fn poll_stops_promising_writable_once_the_queue_is_full() {
     assert!(master.poll().unwrap().write);
 
     p.master_write(&vec![b'y'; N_TTY_HELD]);
-    assert!(master.poll().unwrap().write, "the flip buffer still has room");
+    assert!(
+        master.poll().unwrap().write,
+        "the flip buffer still has room"
+    );
     p.master_write(&vec![b'y'; PTY_FLIP_CAP]);
     assert!(!master.poll().unwrap().write);
 

@@ -1152,6 +1152,12 @@ impl Superblock {
     pub fn set_chunk_root_level(&mut self, v: u8) {
         self.raw[sb::OFF_CHUNK_ROOT_LEVEL] = v
     }
+    pub fn chunk_root_generation(&self) -> u64 {
+        get_u64(&self.raw, sb::OFF_CHUNK_ROOT_GENERATION)
+    }
+    pub fn set_chunk_root_generation(&mut self, v: u64) {
+        put_u64(&mut self.raw, sb::OFF_CHUNK_ROOT_GENERATION, v)
+    }
     pub fn log_root(&self) -> u64 {
         get_u64(&self.raw, sb::OFF_LOG_ROOT)
     }

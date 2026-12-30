@@ -363,8 +363,8 @@ pub fn mount_fs(
     let new_devpts = fstype == "devpts" && super::pty::devpts::wants_new_instance(data);
     // A procfs anywhere but `/proc`, or one with options the machine's
     // `/proc` does not have, is a mount of its own too.
-    let new_proc = fstype == "proc"
-        && (target_norm != "/proc" || super::procfs::ViewOptions::wanted(data));
+    let new_proc =
+        fstype == "proc" && (target_norm != "/proc" || super::procfs::ViewOptions::wanted(data));
     if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
         || new_devpts
         || new_proc)
