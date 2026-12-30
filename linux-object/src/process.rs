@@ -1315,7 +1315,7 @@ pub struct LinuxProcess {
     /// each with what wakes it: the child it waits for, and the signals that
     /// end the wait. A `LANDLOCK_RESTRICT_SELF_TSYNC` waits for them, as the
     /// task work it queues on such a sibling only runs once it is back.
-    vfork_waits: Mutex<Vec<(KoID, Arc<dyn KernelObject>, Signal)>>,
+    vfork_waits: Mutex<Vec<VforkSleeper>>,
     /// The PID namespace it is in, for its whole life ([`PidNamespace`]).
     pid: pid_ns::PidNumber,
     /// Where its children go once `unshare(CLONE_NEWPID)` said so; `None`
@@ -1382,6 +1382,10 @@ pub struct LinuxProcess {
     /// Where it is in the cgroup hierarchy.
     cgroup: crate::cgroup::Link,
 }
+
+/// A thread asleep in `vfork`: its id, the child it waits for and the
+/// signals that end the wait.
+type VforkSleeper = (KoID, Arc<dyn KernelObject>, Signal);
 
 /// Linux process mut inner data
 #[derive(Default)]

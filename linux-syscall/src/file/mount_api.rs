@@ -149,7 +149,7 @@ impl Syscall<'_> {
                 return Err(LxError::ENOENT);
             }
             let file_like = proc.get_file_like(dfd)?;
-            if let Some(file) = file_like.clone().downcast_arc::<File>().ok() {
+            if let Ok(file) = file_like.clone().downcast_arc::<File>() {
                 return Ok((file.path().clone(), Some(file_like)));
             }
             return Ok((String::new(), Some(file_like)));

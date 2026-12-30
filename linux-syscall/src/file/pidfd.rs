@@ -369,7 +369,7 @@ impl Syscall<'_> {
                 target_proc.id() == self.zircon_process().id(),
                 target_linux.dumpable(),
             ) || (target_proc.id() != self.zircon_process().id()
-                && !linux_object::landlock::may_ptrace_process(&target_proc))
+                && !linux_object::landlock::may_ptrace_process(target_proc))
             {
                 return Err(LxError::EPERM);
             }
