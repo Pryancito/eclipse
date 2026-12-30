@@ -41,6 +41,13 @@ impl Conn {
         (goal / mss).max(1) * mss
     }
 
+    /// `tcp_wnd_end`: where the peer's window ends. A child that sends
+    /// before its SYN-ACK is acknowledged (Fast Open) counts it from
+    /// after the SYN, as Linux's child starts with `snd_una` there.
+    pub(super) fn wnd_end(&self) -> Seq {
+        self.data_start() + self.snd_wnd
+    }
+
     /// The largest window the peer offered (`tp->max_window`).
     pub(super) fn saw_window(&mut self) {
         self.max_window = self.max_window.max(self.snd_wnd);
@@ -100,7 +107,7 @@ impl Conn {
             packets_out: self.book.packets_out(),
             taken: 0,
         };
-        let wnd_end = self.snd_una + self.snd_wnd;
+        let wnd_end = self.wnd_end();
         let start = |k: &Walk| if k.t.after(k.s) { k.t } else { k.s };
         // Bounded: each turn takes bytes or ends.
         while k.taken < most {

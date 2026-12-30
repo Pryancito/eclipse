@@ -971,7 +971,10 @@ impl Conn {
         }
         let bytes = bytes.min(GSO_MAX);
         let tso = ((bytes / self.send_mss() as u64) as u32).max(self.cfg.min_tso_segs.max(1));
-        quota.min(tso) as usize
+        // An skb holds no more than the size goal (half the largest
+        // window): no GSO packet is longer.
+        let goal = self.size_goal() / self.send_mss();
+        quota.min(tso).min(goal.max(1)) as usize
     }
 
     /// `tcp_slow_start_after_idle_check` with `tcp_cwnd_restart`, for
@@ -1265,7 +1268,7 @@ impl Conn {
             self.book.rexmit = false;
             return None;
         }
-        let wnd_end = self.snd_una + self.snd_wnd;
+        let wnd_end = self.wnd_end();
         let i = b
             .skbs
             .iter()

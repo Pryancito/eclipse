@@ -1762,7 +1762,7 @@ impl Conn {
             self.chrono_stop(Chrono::RwndLimited, now);
             return None;
         }
-        let wnd_end = self.snd_una + self.snd_wnd;
+        let wnd_end = self.wnd_end();
         let room = if wnd_end.after(self.snd_nxt) {
             (wnd_end - self.snd_nxt) as usize
         } else {
@@ -1772,6 +1772,18 @@ impl Conn {
         if !self.eor_at.is_empty() {
             len = len.min(self.to_eor());
         }
+        // The data of a SYN the peer did not take goes again as it was.
+        let resent_syn_data = match self.fo.resend_to {
+            Some(end) if self.snd_nxt.before(end) => {
+                len = len.min((end - self.snd_nxt) as usize);
+                true
+            }
+            Some(_) => {
+                self.fo.resend_to = None;
+                false
+            }
+            None => false,
+        };
         if len > room {
             // `tcp_snd_wnd_test`: a segment goes whole into the window or
             // waits; a probe takes what fits.
@@ -1814,7 +1826,9 @@ impl Conn {
         let seq = self.snd_nxt;
         let last = len == unsent;
         let mut flags = 0;
-        if len > 0 && self.pushes(seq + len as u32) {
+        // Its skb's PSH, on the segment that ends it.
+        let syn_data_end = resent_syn_data && self.fo.resend_to == Some(seq + len as u32);
+        if len > 0 && (syn_data_end || self.pushes(seq + len as u32)) {
             flags |= PSH;
         }
         let with_fin = self.fin_queued && last && (seq + len as u32) == self.fin_seq();
@@ -1822,7 +1836,8 @@ impl Conn {
             flags |= FIN;
         }
         let end = seq + len as u32 + with_fin as u32;
-        if len < mss as usize {
+        // `tcp_minshall_update` is of new data: not of a retransmission.
+        if len < mss as usize && !resent_syn_data {
             self.snd_sml = end;
         }
         let was_empty = self.book.skbs.is_empty();
