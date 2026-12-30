@@ -11,6 +11,9 @@ use crate::tree::{RootCache, Tree};
 use crate::volume::Volume;
 use crate::{Error, Result};
 
+mod reflink;
+pub use reflink::{hash_extent_data_ref, MAX_DEDUPE_LEN};
+
 /// Reserved physical area at the start of the device (contains the primary
 /// superblock at 64 KiB).
 const DEV_RESERVED: u64 = 0x10_0000; // 1 MiB
@@ -78,6 +81,9 @@ pub struct Btrfs {
     open_inodes: alloc::collections::BTreeSet<u64>,
     /// Open inodes with no name left: purged at their last close.
     orphans: alloc::collections::BTreeSet<u64>,
+    /// Data extents with more than one reference: never written in place
+    /// (see `reflink`).
+    shared: alloc::collections::BTreeSet<u64>,
     /// The caller's own answer to "is this inode open?", asked when one
     /// loses its last name, in place of [`Btrfs::set_open`] calls.
     open_check: Option<alloc::boxed::Box<dyn Fn(u64) -> bool + Send + Sync>>,
@@ -214,6 +220,7 @@ impl Btrfs {
             fst_enabled: false,
             open_inodes: Default::default(),
             orphans: Default::default(),
+            shared: Default::default(),
             open_check: None,
             sb_dirty: false,
             deferred_sb_commits: 0,
@@ -379,6 +386,7 @@ impl Btrfs {
         let nodesize = self.vol.nodesize as u64;
         let mut bgs: Vec<(u64, u64, BlockGroupItem)> = Vec::new();
         let mut used: Vec<(u64, u64)> = Vec::new();
+        let mut shared: Vec<u64> = Vec::new();
         {
             let mut t = self.tree();
             t.iter_from(EXTENT_TREE, Key::MIN, |key, data| {
@@ -387,13 +395,19 @@ impl Btrfs {
                         let item = BlockGroupItem::parse(data).ok_or(Error::Corrupt("bg item"))?;
                         bgs.push((key.objectid, key.offset, item));
                     }
-                    EXTENT_ITEM_KEY => used.push((key.objectid, key.offset)),
+                    EXTENT_ITEM_KEY => {
+                        used.push((key.objectid, key.offset));
+                        if reflink::shared_item(data) {
+                            shared.push(key.objectid);
+                        }
+                    }
                     METADATA_ITEM_KEY => used.push((key.objectid, nodesize)),
                     _ => {}
                 }
                 Ok(true)
             })?;
         }
+        self.shared.extend(shared);
         for (start, len, item) in &bgs {
             self.alloc.bgs.insert(
                 *start,
@@ -1475,11 +1489,16 @@ impl Btrfs {
                     if let Some(FileExtent::Regular {
                         disk_bytenr,
                         disk_num_bytes,
+                        offset,
                         ..
                     }) = FileExtent::parse(data)
                     {
                         if disk_bytenr != 0 {
-                            extents.push((disk_bytenr, disk_num_bytes, key.offset));
+                            extents.push((
+                                disk_bytenr,
+                                disk_num_bytes,
+                                key.offset.wrapping_sub(offset),
+                            ));
                         }
                     }
                 }
@@ -1490,11 +1509,8 @@ impl Btrfs {
             let mut t = self.tree();
             t.delete(FS_TREE, key)?;
         }
-        for (bytenr, len, file_off) in extents {
-            self.alloc.free_data(bytenr, len, FS_TREE, ino, file_off)?;
-            if had_csums {
-                self.remove_csum_range(bytenr, bytenr + len)?;
-            }
+        for (bytenr, len, backref) in extents {
+            self.drop_data_ref(bytenr, len, ino, backref, had_csums)?;
         }
         self.apply_pending()
     }
@@ -2038,7 +2054,9 @@ impl Btrfs {
                 pos += got;
             }
             if !data.is_empty() {
-                self.write_extents(ino, 0, &data)?;
+                if !self.write_extents(ino, 0, &data)? {
+                    return Err(Error::Corrupt("uncovered write range"));
+                }
             }
             return Ok(pos);
         }
@@ -2129,10 +2147,15 @@ impl Btrfs {
         Ok(())
     }
 
-    /// Write `data` into already-covered extents.
-    fn write_extents(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<()> {
+    /// Write `data` into already-covered extents, in place. `false`, with
+    /// nothing written, when some of the range may not be written in place
+    /// (see [`Btrfs::writable_in_place`]).
+    fn write_extents(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<bool> {
         let end = offset + data.len() as u64;
         let extents = self.extents_in_range(ino, offset, end)?;
+        if !self.writable_in_place(&extents, offset, end) {
+            return Ok(false);
+        }
         let extent_count = extents.len();
         let mut done = offset;
         for (file_off, ext, _) in extents {
@@ -2187,7 +2210,7 @@ impl Btrfs {
             );
             return Err(Error::Corrupt("uncovered write range"));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<usize> {
@@ -2233,7 +2256,15 @@ impl Btrfs {
             self.commit(false)?;
             return Err(Error::NoSpace);
         }
-        if let Err(e) = self.write_extents(ino, offset, &data[..(write_end - offset) as usize]) {
+        let part = &data[..(write_end - offset) as usize];
+        let written = match self.write_extents(ino, offset, part) {
+            Ok(true) => Ok(()),
+            // A shared extent, a hole or a compressed extent under the
+            // write: new extents for those sectors (see `reflink`).
+            Ok(false) => self.cow_write(ino, &mut inode, offset, part),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
             warn!(
                 "btrfs: write ino={} off={:#x} len={} write_extents failed: {:?}",
                 ino,
@@ -2241,6 +2272,8 @@ impl Btrfs {
                 data.len(),
                 e,
             );
+            let _ = self.write_inode(ino, &inode);
+            let _ = self.commit(false);
             return Err(e);
         }
         if write_end > inode.size {
@@ -2298,7 +2331,9 @@ impl Btrfs {
             if self.vol.sb.incompat_flags() & INCOMPAT_NO_HOLES == 0 {
                 self.set_nodatasum(ino, &mut inode)?;
                 let sector = self.vol.sectorsize as u64;
-                let start = inode.size.div_ceil(sector) * sector;
+                // Past whatever is mapped already: a speculative tail
+                // beyond the old size, or a hole an earlier grow left.
+                let start = (inode.size.div_ceil(sector) * sector).max(self.mapped_end(ino)?);
                 let end = new_size.div_ceil(sector) * sector;
                 if end > start {
                     let mut hole = [0u8; FILE_EXTENT_REG_LEN];
@@ -2337,6 +2372,7 @@ impl Btrfs {
                     FileExtent::Regular {
                         disk_bytenr,
                         disk_num_bytes,
+                        offset: ext_off,
                         num_bytes,
                         compression,
                         ..
@@ -2348,15 +2384,18 @@ impl Btrfs {
                                 t.delete(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, file_off))?;
                             }
                             if disk_bytenr != 0 {
-                                self.alloc.free_data(
+                                self.drop_data_ref(
                                     disk_bytenr,
                                     disk_num_bytes,
-                                    FS_TREE,
                                     ino,
-                                    file_off,
+                                    file_off.wrapping_sub(ext_off),
+                                    false,
                                 )?;
                             }
-                            inode.nbytes = inode.nbytes.saturating_sub(num_bytes);
+                            // A hole maps no bytes: `nbytes` never counted it.
+                            if disk_bytenr != 0 {
+                                inode.nbytes = inode.nbytes.saturating_sub(num_bytes);
+                            }
                         } else if file_off + num_bytes > keep {
                             // Straddling: shrink the mapping (the disk extent
                             // stays allocated in full). Only sound when the
@@ -2375,12 +2414,13 @@ impl Btrfs {
                             t.update_in_place(
                                 FS_TREE,
                                 Key::new(ino, EXTENT_DATA_KEY, file_off),
-                                |d| {
-                                    put_u64(d, 8, new_len); // ram_bytes
-                                    put_u64(d, 45, new_len); // num_bytes
-                                },
+                                // ram_bytes stays the whole extent's: it is
+                                // where an offset into it is checked against.
+                                |d| put_u64(d, 45, new_len), // num_bytes
                             )?;
-                            inode.nbytes = inode.nbytes.saturating_sub(num_bytes - new_len);
+                            if disk_bytenr != 0 {
+                                inode.nbytes = inode.nbytes.saturating_sub(num_bytes - new_len);
+                            }
                         }
                     }
                 }
