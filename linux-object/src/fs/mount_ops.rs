@@ -1407,7 +1407,12 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
                 holder.umount()
             }
             .map_err(LxError::from)?;
-            forget_unmounted(&fss);
+            // A lazy unmount leaves the filesystem to what holds it, and a
+            // mount of the disk meanwhile finds it, as `sget` finds a live
+            // superblock.
+            if flags & MNT_DETACH == 0 {
+                forget_unmounted(&fss);
+            }
         }
     }
     super::mount_event();
