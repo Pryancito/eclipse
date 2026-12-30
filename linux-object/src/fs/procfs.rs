@@ -72,6 +72,8 @@ mod mqueue_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
+mod view;
+pub use view::{ProcViewFS, ViewOptions};
 pub(crate) use mem::is_pid_mem;
 mod net_sysctl;
 mod oom;
