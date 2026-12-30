@@ -344,9 +344,7 @@ pub fn mount_fs(
         return Ok(());
     }
 
-    if let Some(done) =
-        cgroup_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data)
-    {
+    if let Some(done) = cgroup_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data) {
         return done;
     }
 
@@ -517,6 +515,11 @@ pub fn mount_fs(
             }
             fs
         }
+    };
+    let fs = if fstype == "btrfs" {
+        super::btrfs_subvol_mount::subvol_view(fs, data)?
+    } else {
+        fs
     };
     let (fs, state) = prepare_fs(fs, flags, data);
     mount_node.mount(fs).map_err(LxError::from)?;

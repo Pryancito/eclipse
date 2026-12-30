@@ -242,7 +242,7 @@ impl eclipsefs::BlockDevice for DevAdapter {
     }
 }
 
-fn map_err(e: BtrfsError) -> FsError {
+pub(super) fn map_err(e: BtrfsError) -> FsError {
     match e {
         BtrfsError::Io => FsError::DeviceError,
         BtrfsError::BadSuperblock => FsError::WrongFs,
@@ -657,6 +657,20 @@ impl BtrfsMountFs {
     /// or removed one, in `dir` or (`SNAP_DESTROY_V2` by id) elsewhere.
     pub(super) fn forget_dirs(&self) {
         self.dir_cache.lock().clear();
+    }
+}
+
+impl BtrfsMountFs {
+    /// The volume, with what was let go reaped first.
+    pub(super) fn locked(&self) -> impl core::ops::DerefMut<Target = Btrfs> + '_ {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        fs
+    }
+
+    /// The node of handle `ino` (a subvolume mount's root).
+    pub(super) fn inode_of(&self, ino: u64) -> Arc<dyn INode> {
+        self.inode(ino)
     }
 }
 
@@ -2407,14 +2421,14 @@ mod mount_glue_tests {
 }
 
 #[cfg(test)]
-mod byte_name_tests {
+pub(super) mod byte_name_tests {
     //! A name that is not UTF-8, through the VFS onto a btrfs disk and back.
 
     use super::*;
     use crate::fs::eclipsefs_mount::testdisk::RamDisk;
     use kernel_hal::user_path::bytes_to_path;
 
-    struct Formatter(Arc<RamDisk>);
+    pub(crate) struct Formatter(pub(crate) Arc<RamDisk>);
 
     impl btrfs::device::BlockDevice for Formatter {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> btrfs::Result<()> {

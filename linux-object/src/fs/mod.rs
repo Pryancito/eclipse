@@ -7,6 +7,7 @@ mod btrfs_fiemap;
 mod btrfs_ioctl;
 mod btrfs_mount;
 mod btrfs_remap;
+mod btrfs_subvol_mount;
 pub use btrfs_fiemap::btrfs_fiemap_ioctl;
 pub mod cgroupfs;
 pub mod ctty;
