@@ -157,6 +157,10 @@ pub const EV_FASTOPEN: u16 = 11;
 /// kernel marked with a `SOCKOPT` of [`SOCKOPT_ZEROCOPY`] after it.
 pub const EV_ZEROCOPY: u16 = 12;
 pub const SOCKOPT_ZEROCOPY: u32 = 0x7e03;
+/// `TCP_NOTSENT_LOWAT`: `number` is what a write may take now, as of the
+/// byte written `0 u64`; `8 u8` whether `poll` says writable. A `number`
+/// of `u32::MAX` says there is no mark any more.
+pub const EV_ROOM: u16 = 13;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets

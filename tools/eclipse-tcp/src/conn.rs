@@ -36,6 +36,7 @@ use chrono::{Chrono, Chronos};
 mod chrono;
 mod ecn;
 mod fastopen;
+mod lowat;
 mod pmtu;
 mod rxsack;
 mod sender;
@@ -104,6 +105,8 @@ pub struct Config {
     /// `tcp_ecn`: 1 asks for ECN and agrees to it, 2 only agrees, 0
     /// neither.
     pub ecn: u8,
+    /// `tcp_notsent_lowat`: `u32::MAX` for none.
+    pub notsent_lowat: u32,
 }
 
 impl Default for Config {
@@ -127,6 +130,7 @@ impl Default for Config {
             dsack: true,
             reordering: 3,
             min_tso_segs: 2,
+            notsent_lowat: u32::MAX,
             slow_start_after_idle: true,
             ecn: 2,
         }
@@ -277,6 +281,13 @@ pub struct Conn {
     /// The furthest sent, which a timeout sends again up to.
     snd_max: Seq,
     snd_wnd: u32,
+    /// The largest window the peer offered (`max_window`).
+    max_window: u32,
+    /// Where the last skb of what was written begins (the write queue's
+    /// tail, `tcp_write_queue_tail`).
+    tail_at: Seq,
+    /// `TCP_NOTSENT_LOWAT`, when the socket has its own.
+    lowat: Option<u32>,
     snd_wl1: Seq,
     snd_wl2: Seq,
     snd_wscale: u8,
@@ -401,6 +412,9 @@ impl Conn {
             snd_nxt: iss,
             snd_max: iss,
             snd_wnd: 0,
+            max_window: 0,
+            tail_at: iss,
+            lowat: None,
             snd_wl1: Seq(0),
             snd_wl2: Seq(0),
             snd_wscale: 0,
@@ -529,6 +543,7 @@ impl Conn {
         if self.fin_queued || !self.may_send() {
             return 0;
         }
+        self.note_written(bytes.len() as u32);
         self.tx.extend(bytes);
         // `tcp_skb_entail` asks whether the window was idle: at the next
         // output, which has the time.
@@ -902,6 +917,7 @@ impl Conn {
         }
         // The window of a SYN is never scaled.
         self.snd_wnd = syn.window as u32;
+        self.saw_window();
         self.snd_wl1 = syn.seq;
     }
 
@@ -1250,6 +1266,7 @@ impl Conn {
             // with the connection.
             self.lsndtime = now;
             self.snd_wnd = (seg.window as u32) << self.snd_wscale;
+            self.saw_window();
             self.snd_wl1 = seg.seq;
             self.snd_wl2 = seg.ack;
             self.events.push(Event::Connected);
@@ -1288,6 +1305,7 @@ impl Conn {
             flag.win_update = true;
             if wnd != self.snd_wnd {
                 self.snd_wnd = wnd;
+                self.saw_window();
                 // A window that opens after a long wait is a window idle.
                 self.idle_restart_check(now);
             }

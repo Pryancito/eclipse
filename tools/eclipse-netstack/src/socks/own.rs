@@ -34,7 +34,7 @@ use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACH
 use super::undelivered::{Undelivered, Undelivered6, LAST_CODE, TOO_LONG, UNREACHABLE};
 use super::undelivered::{PARAMETER6, TOO_BIG6, UNREACHABLE6};
 use super::{
-    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_ZEROCOPY, HEADER_LEN, MESSAGE_MAX,
+    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_ROOM, EV_ZEROCOPY, HEADER_LEN, MESSAGE_MAX,
     RECORD_LEN, SOCKOPT_ZEROCOPY,
 };
 use std::collections::VecDeque;
@@ -110,6 +110,7 @@ pub fn set_knobs(text: &[u8]) {
             ("ipv4/tcp_early_retrans", Some(n)) => cfg.tlp = n == 3 || n == 4,
             ("ipv4/tcp_dsack", Some(n)) => cfg.dsack = n != 0,
             ("ipv4/tcp_ecn", Some(n)) => cfg.ecn = n.min(2) as u8,
+            ("ipv4/tcp_notsent_lowat", Some(n)) => cfg.notsent_lowat = n,
             ("ipv4/tcp_min_tso_segs", Some(n)) => cfg.min_tso_segs = n.max(1),
             ("ipv4/tcp_slow_start_after_idle", Some(n)) => cfg.slow_start_after_idle = n != 0,
             ("tcp_cubic/beta", Some(n)) => cfg.cubic.beta = n.clamp(1, 1023),
@@ -191,6 +192,8 @@ struct Opts {
     maxseg: Option<u16>,
     /// `TCP_SYNCNT`: how often the SYN goes again.
     syn_retries: Option<u32>,
+    /// `TCP_NOTSENT_LOWAT`: 0 is the machine's.
+    lowat: Option<u32>,
 }
 
 impl Opts {
@@ -200,6 +203,7 @@ impl Opts {
         into.rcvbuf = self.rcvbuf.or(into.rcvbuf);
         into.maxseg = self.maxseg.or(into.maxseg);
         into.syn_retries = self.syn_retries.or(into.syn_retries);
+        into.lowat = self.lowat.or(into.lowat);
     }
 
     /// `cfg` with the MSS `TCP_MAXSEG` leaves (`tcp_connect_init`).
@@ -223,6 +227,9 @@ impl Opts {
         }
         if let Some(n) = self.syn_retries {
             conn.set_syn_retries(n);
+        }
+        if let Some(mark) = self.lowat {
+            conn.set_notsent_lowat((mark != 0).then_some(mark));
         }
     }
 }
@@ -322,6 +329,9 @@ struct Link {
     written: u64,
     taken: u64,
     zerocopy: VecDeque<(u64, u32)>,
+    /// The last [`EV_ROOM`] said: as of which byte written, what a write
+    /// may take, whether it is writable.
+    room_said: Option<(u64, u32, bool)>,
 }
 
 impl Link {
@@ -348,6 +358,7 @@ impl Link {
             written: 0,
             taken: 0,
             zerocopy: VecDeque::new(),
+            room_said: None,
         }
     }
 
@@ -1136,6 +1147,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             (1, 8) => opts.rcvbuf = Some(value.max(0) as u32),
             (6, 2) => opts.maxseg = (value > 0).then(|| value.min(u16::MAX as i32) as u16),
             (6, 7) => opts.syn_retries = Some(value.clamp(1, 127) as u32),
+            (6, 25) => opts.lowat = Some(value as u32),
             // What it does not follow yet.
             _ => return Ok(false),
         }
@@ -1153,6 +1165,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             return Ok(false);
         };
         opts.apply(&mut link.conn);
+        if opt == 25 {
+            // Said again at once, even if the same: the kernel waits.
+            link.room_said = Some((u64::MAX, 0, false));
+        }
         // Something may go now that waited for Nagle.
         Ok(true)
     }
@@ -1555,6 +1571,28 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                     push_event(m, sock, EV_CREDIT, grant as u32, &[]);
                     link.credit += grant;
                     link.acked = 0;
+                }
+            }
+            // `TCP_NOTSENT_LOWAT`: what a write may take, once there is a
+            // mark (and once more when it is gone).
+            if link.conn.notsent_lowat() != u32::MAX || link.room_said.is_some() {
+                let now = if link.conn.notsent_lowat() == u32::MAX {
+                    (link.written, u32::MAX, true)
+                } else {
+                    let (room, writable) = link.conn.write_room(TX_BYTES as u32);
+                    (link.written, room, writable)
+                };
+                let gone = now.1 == u32::MAX;
+                if link.room_said != Some(now) && !(gone && link.room_said.is_none()) {
+                    if !fits(m, 9) {
+                        more = true;
+                        break;
+                    }
+                    let mut said = [0u8; 9];
+                    said[..8].copy_from_slice(&now.0.to_le_bytes());
+                    said[8] = now.2 as u8;
+                    push_event(m, sock, EV_ROOM, now.1, &said);
+                    link.room_said = (!gone).then_some(now);
                 }
             }
         }

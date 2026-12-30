@@ -867,3 +867,34 @@ fn https_client_pushes_each_gso_packet() {
     let got: Vec<(usize, bool)> = o.iter().map(|o| (o.len(), o.flags & PSH != 0)).collect();
     assert_eq!(got, [(974, false), (974, true), (54, true)]);
 }
+
+#[test]
+fn a_write_takes_what_the_unsent_mark_lets_it() {
+    // notsent_lowat/notsent-lowat-setsockopt.pkt
+    let syn_opts = Options {
+        mss: Some(1000),
+        wscale: Some(7),
+        sack_perm: true,
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 32792, syn_opts, &[]);
+    let mut c = Conn::accept(cfg(), Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, ISS + 1, 257, Options::default(), &[]), t(10));
+    c.set_notsent_lowat(Some(4000));
+    // write(4, ..., 59000) = 26000; > P. 1:10001(10000)
+    let (room, writable) = c.write_room(59000);
+    assert_eq!((room, writable), (26000, true));
+    c.send(&[0u8; 26000]);
+    let sent: usize = outs(&mut c, t(10)).iter().map(|o| o.len()).sum();
+    assert_eq!(sent, 10000);
+    assert_eq!(c.write_room(59000), (0, false));
+    // Each ACK of 2000 lets 4000 more go; below 2000 unsent it is writable.
+    for (i, ack) in [2001u32, 4001, 6001, 8001].into_iter().enumerate() {
+        let now = t(20 + 10 * i as u64);
+        c.input(&seg(1, ACK, ISS + ack, 257, Options::default(), &[]), now);
+        let sent: usize = outs(&mut c, now).iter().map(|o| o.len()).sum();
+        assert_eq!(sent, 4000);
+        assert_eq!(c.write_room(59000).1, ack == 8001);
+    }
+}

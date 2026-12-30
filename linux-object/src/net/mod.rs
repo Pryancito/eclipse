@@ -2134,6 +2134,10 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// connection be fresh: a socket whose connection is somewhere else
     /// asks for it, and waits a little for the answer.
     async fn tcp_refresh(&self) {}
+    /// After a `setsockopt` of TCP at `level` and `opt`: wait a little
+    /// for a socket whose connection is somewhere else to hear what the
+    /// option makes of it (`TCP_NOTSENT_LOWAT`: what a write may take).
+    async fn tcp_settle(&self, _level: usize, _opt: usize) {}
     /// A send of TCP that opens the connection (`tcp_sendmsg_fastopen`):
     /// one with `MSG_FASTOPEN` (`fastopen`), or the first of a socket
     /// whose `TCP_FASTOPEN_CONNECT` connect waits for it. `Some` with how

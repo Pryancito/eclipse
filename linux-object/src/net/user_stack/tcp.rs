@@ -86,6 +86,11 @@ struct Inner {
     /// The bytes written to the stack that it has not given back as
     /// credit yet: sent and not acknowledged, or not sent (`SIOCOUTQ`).
     outq: usize,
+    /// Every byte written to the stack, and what it last said of
+    /// `TCP_NOTSENT_LOWAT` (`EV_ROOM`).
+    written: u64,
+    room: Option<own_opts::Room>,
+    rooms: u64,
     /// The most credit it holds at once: to another program of this
     /// machine, what its `SO_SNDBUF` and the peer's receive window let
     /// wait unread.
@@ -201,6 +206,9 @@ impl Inner {
             unsaid: 0,
             credit: 0,
             outq: 0,
+            written: 0,
+            room: None,
+            rooms: 0,
             limit: CREDIT_MAX,
             say_at: usize::MAX,
             eof: false,
@@ -315,7 +323,11 @@ fn readable(inner: &Inner) -> bool {
 /// is not "wait".
 fn writable(inner: &Inner) -> bool {
     match inner.phase {
-        Phase::Open => inner.credit > 0 || inner.write_closed,
+        Phase::Open => {
+            let credit = own_opts::Room::bound(inner.room, inner.credit, inner.written);
+            (credit > 0 && own_opts::Room::writable(inner.room, inner.written))
+                || inner.write_closed
+        }
         // `tcp_poll`: a connect that waits for the write that sends its
         // SYN says it may be written.
         Phase::Connecting if inner.deferred.is_some() => true,
@@ -699,6 +711,11 @@ impl StackLink {
                 }
                 // `__msg_zerocopy_callback`: one that follows the newest
                 // notice joins it; each wakes whoever waits for errors.
+                (own_opts::EV_ROOM, Phase::Open) => {
+                    inner.room = own_opts::Room::of(number, bytes);
+                    inner.rooms += 1;
+                    stream.sync(&inner, Event::WRITABLE);
+                }
                 (EV_ZEROCOPY, _) => {
                     match inner.errq.back_mut() {
                         Some(last) if last.1.wrapping_add(1) == number => last.1 = number,
@@ -1053,6 +1070,9 @@ impl TcpOpts {
         }
         if self.fo_no_cookie {
             said.push((6, 34, 1));
+        }
+        if let Some(mark) = self.notsent_lowat {
+            said.push((6, 25, mark as i32));
         }
         said
     }
@@ -1771,9 +1791,11 @@ impl Socket for ServedTcpSocket {
             if data.is_empty() {
                 return Ok(0);
             }
-            let n = data.len().min(inner.credit);
+            let room = own_opts::Room::bound(inner.room, inner.credit, inner.written);
+            let n = data.len().min(room);
             inner.credit -= n;
             inner.outq += n;
+            inner.written += n as u64;
             self.stream.sync(&inner, Event::empty());
             n
         };
@@ -1791,6 +1813,7 @@ impl Socket for ServedTcpSocket {
                 let mut inner = self.stream.inner.lock();
                 inner.credit += n - done;
                 inner.outq -= n - done;
+                inner.written -= (n - done) as u64;
                 return if done > 0 { Ok(done) } else { Err(e) };
             }
         }
@@ -2231,13 +2254,17 @@ impl Socket for ServedTcpSocket {
         }
         let followed = matches!(
             (level, opt),
-            (6, 1) | (6, 3) | (6, 7) | (1, 7) | (1, 8) | (1, 32) | (1, 33)
+            (6, 1) | (6, 3) | (6, 7) | (6, 25) | (1, 7) | (1, 8) | (1, 32) | (1, 33)
         );
         if answer.is_ok() && has && followed {
             // Turned off is said too: it is no default then. Each of the
             // two is said alone, as what it does is at once.
             let tcp_flag = matches!((level, opt), (6, 1) | (6, 3));
-            if tcp_flag {
+            if (level, opt) == (6, 25) {
+                // Back to the machine's is said too, as 0.
+                let mark = said.iter().find(|s| (s.0, s.1) == (6, 25));
+                self.tell_opts(vec![(6, 25, mark.map_or(0, |s| s.2))]);
+            } else if tcp_flag {
                 let on = said.contains(&(6, opt as u32, 1));
                 self.tell_opts(vec![(6, opt as u32, on as i32)]);
             } else {
@@ -2331,6 +2358,30 @@ impl Socket for ServedTcpSocket {
         nonblock: bool,
     ) -> Option<SysResult> {
         self.fastopen_send_of(data, to, fastopen, nonblock).await
+    }
+
+    async fn tcp_settle(&self, level: usize, opt: usize) {
+        // `TCP_NOTSENT_LOWAT` on a connection: the next write takes what
+        // the stack says the mark lets it (`EV_ROOM`), which it says at
+        // once.
+        if (level, opt) != (6, 25) || self.stream.inner.lock().phase != Phase::Open {
+            return;
+        }
+        let mark = self.opts.lock().notsent_lowat;
+        let mark = mark.unwrap_or_else(|| {
+            super::sysctl::int("ipv4", "tcp_notsent_lowat").map_or(u32::MAX, |n| n as u32)
+        });
+        if mark == u32::MAX {
+            return;
+        }
+        let before = self.stream.inner.lock().rooms;
+        for _ in 0..200 {
+            if self.stream.inner.lock().rooms != before {
+                return;
+            }
+            let at = kernel_hal::timer::timer_now() + core::time::Duration::from_micros(500);
+            kernel_hal::thread::sleep_until(at).await;
+        }
     }
 
     async fn tcp_refresh(&self) {
