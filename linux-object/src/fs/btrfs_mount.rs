@@ -410,8 +410,12 @@ impl BtrfsMountFs {
             seen.lock().contains_key(&ino)
         }));
         // Auto-expand to the partition size (the installer writes a small
-        // image onto a larger partition and relies on this).
-        if !read_only {
+        // image onto a larger partition and relies on this). Not on a loop
+        // device: its size is the backing file's, and a filesystem made
+        // smaller on it (`mkfs.btrfs -b`, xfstests' `_scratch_mkfs_sized`)
+        // is meant to stay that size (generic/427 must fill it).
+        let on_loop = matches!(backend, MountBackend::Block(b) if b.name().starts_with("loop"));
+        if !read_only && !on_loop {
             match fs.grow_to_device() {
                 Ok(true) => warn!("btrfs: filesystem expanded to device size"),
                 Ok(false) => warn!("btrfs: NOT expanded (FS dev size >= partition size)"),
