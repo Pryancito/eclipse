@@ -225,6 +225,15 @@ impl btrfs::BlockDevice for DevAdapter {
     fn size(&self) -> u64 {
         self.size
     }
+
+    /// Past the buffer cache: a `mkfs` through the device node wrote the
+    /// disk, not this mount's cache, and the old superblock kept there made
+    /// a mount after it take the old volume back (btrfs/004 then 024).
+    fn read_fresh(&self, offset: u64, buf: &mut [u8]) -> btrfs::Result<()> {
+        let start = self.check_span(offset, buf.len(), "read_fresh")?;
+        self.inner.forget(start, buf.len());
+        btrfs::BlockDevice::read_at(self, offset, buf)
+    }
 }
 
 impl eclipsefs::BlockDevice for DevAdapter {

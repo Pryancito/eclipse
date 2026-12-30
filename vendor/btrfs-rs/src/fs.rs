@@ -361,12 +361,7 @@ impl Btrfs {
     /// mounts of the device makes it another volume.
     pub fn device_superblock_is_ours(&self) -> bool {
         let mut raw = alloc::vec![0u8; SUPERBLOCK_SIZE];
-        if self
-            .vol
-            .dev
-            .read_at(SUPERBLOCK_OFFSETS[0], &mut raw)
-            .is_err()
-        {
+        if self.vol.dev.read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw).is_err() {
             return false;
         }
         let disk = Superblock { raw };
@@ -475,7 +470,7 @@ impl Btrfs {
     /// was not written is dropped.
     fn still_on_device(&mut self) -> Result<()> {
         let mut raw = alloc::vec![0u8; SUPERBLOCK_SIZE];
-        let ours = self.vol.dev.read_at(SUPERBLOCK_OFFSETS[0], &mut raw).is_ok()
+        let ours = self.vol.dev.read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw).is_ok()
             && Superblock { raw }.fsid() == self.vol.sb.fsid();
         if ours {
             return Ok(());
