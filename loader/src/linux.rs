@@ -718,7 +718,7 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let card = if ns.is_initial() {
         show_stack_card(address, args, link.carried(), link.sixes(), link.more())
     } else {
-        ns_card(address, args, link)
+        netns_stack::card(address, args, link)
     };
     // What the stack says of its first card from here on is that one's.
     let mac = (args[5] as u64).to_be_bytes();
@@ -913,32 +913,6 @@ fn show_stack_card(
     kernel_hal::klog_info!(
         "stack card: {} is the card of the stack that runs as a process",
         called
-    );
-    Some(card)
-}
-
-/// The first card of the stack of a network namespace that is not the
-/// machine's: one that is in it, a virtual one, which shows itself and is
-/// given the stack's word of its addresses (by the caller, once the link
-/// has it as its first). It is not put among the machine's interfaces:
-/// those are not the namespace's.
-#[cfg(feature = "zircon-gateway")]
-fn ns_card(
-    address: [u8; 4],
-    args: &[usize; 6],
-    link: &Arc<linux_object::net::user_stack::StackLink>,
-) -> Option<Arc<kernel_hal::drivers::net::stack_card::StackCard>> {
-    use kernel_hal::drivers::net::stack_card::StackCard;
-    let mac = (args[5] as u64).to_be_bytes();
-    let mac = [mac[2], mac[3], mac[4], mac[5], mac[6], mac[7]];
-    let called = linux_object::net::user_stack::cards::name_for(mac)
-        .unwrap_or_else(kernel_hal::drivers::net::next_eth_ifname);
-    let said = StackCard::said(called, address, args[3], args[4], args[5])?;
-    let card = Arc::new(
-        said.counting(link.carried())
-            .with_sixes(link.sixes())
-            .with_more(link.more())
-            .through(link.wire()),
     );
     Some(card)
 }

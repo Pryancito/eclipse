@@ -1100,6 +1100,12 @@ fn net_ioctl_arg(request: usize, ipv6: bool) -> Option<(usize, bool)> {
     })
 }
 
+/// [`net_ioctl_changes`], and an `ethtool` request that sets something
+/// ([`ethtool::changes`], `arg` its `ifreq`).
+pub fn ioctl_changes(request: usize, arg: usize) -> bool {
+    net_ioctl_changes(request) || (request == ethtool::SIOCETHTOOL && ethtool::changes(arg))
+}
+
 /// Whether a `SIOC*` request changes the machine's network (an address,
 /// a flag, a route, a neighbour): those are for `CAP_NET_ADMIN`, which the
 /// caller of [`handle_net_ioctl`] asks, since only it knows who calls.
