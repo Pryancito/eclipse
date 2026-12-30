@@ -389,6 +389,21 @@ fn apply_sb_csum_option() {
     }
 }
 
+/// The device number of the volume `fsid`, the same each time it is
+/// mounted: a file handle (`name_to_handle_at`) names the device, and one
+/// made before an unmount still opens the file after the next mount
+/// (generic/477), as a btrfs on Linux keeps its fsid.
+fn stable_dev(fsid: [u8; 16]) -> usize {
+    static DEVS: Mutex<Vec<([u8; 16], usize)>> = Mutex::new(Vec::new());
+    let mut devs = DEVS.lock();
+    if let Some((_, d)) = devs.iter().find(|(f, _)| *f == fsid) {
+        return *d;
+    }
+    let d = rcore_fs::vfs::anon_dev();
+    devs.push((fsid, d));
+    d
+}
+
 impl BtrfsMountFs {
     pub fn open(backend: &MountBackend, read_only: bool) -> Result<Arc<Self>> {
         apply_sb_csum_option();
@@ -422,12 +437,13 @@ impl BtrfsMountFs {
                 Err(e) => warn!("btrfs: grow_to_device failed: {:?}", e),
             }
         }
+        let fsid = fs.volume_fsid();
         let arc = Arc::new(Self {
             inner: YieldingMutex::new(fs),
             this: Mutex::new(Weak::new()),
             dir_cache: Mutex::new(BTreeMap::new()),
             write_buf: Mutex::new(None),
-            dev: rcore_fs::vfs::anon_dev(),
+            dev: stable_dev(fsid),
             live,
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),

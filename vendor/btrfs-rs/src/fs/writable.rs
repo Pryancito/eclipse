@@ -19,3 +19,10 @@ impl Btrfs {
         self.reap_left_orphans()
     }
 }
+
+impl Btrfs {
+    /// The volume's fsid, from the superblock.
+    pub fn volume_fsid(&self) -> [u8; 16] {
+        self.vol.sb.fsid()
+    }
+}
