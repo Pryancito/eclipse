@@ -1006,6 +1006,8 @@ impl Syscall<'_> {
             Sys::GETPRIORITY => self.sys_getpriority(a0, a1),
             Sys::PRCTL => self.sys_prctl(a0 as i32, a1, a2, a3, a4),
             Sys::SECCOMP => self.sys_seccomp(a0, a1, a2),
+            // eBPF maps and programs: see `misc/bpf.rs`.
+            Sys::BPF => self.sys_bpf(a0, a1, a2),
             Sys::PERSONALITY => self.sys_personality(a0),
             // Restartable sequences: see `rseq.rs`. Native callers only; the
             // 32-bit table leaves `rseq` out and answers `ENOSYS`.

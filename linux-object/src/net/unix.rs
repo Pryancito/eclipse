@@ -335,6 +335,11 @@ struct UnixInner {
     /// of the skb's socket); it used to name the receiver itself.
     /// Consecutive messages from one path share an entry.
     dgram_sources: VecDeque<(usize, String)>,
+    /// `SO_ATTACH_BPF`: the program every message into this end runs
+    /// through (`sk_filter`, datagrams and seqpackets as in Linux).
+    filter: Option<crate::bpf::SocketFilter>,
+    /// `SO_COOKIE` / `bpf_get_socket_cookie`.
+    cookie: u64,
     /// The peer's bound path when `connect_pair` wired it, which `recvfrom`
     /// on a stream or seqpacket end reports. Kept here so a read clones one
     /// string under its own lock, as it always did, instead of locking the
@@ -613,6 +618,8 @@ impl Default for UnixSocketState {
                 dgram_sources: VecDeque::new(),
                 peer_name: String::new(),
                 msg_room_need: 0,
+                filter: None,
+                cookie: crate::bpf::new_socket_cookie(),
             })),
         }
     }
@@ -716,9 +723,9 @@ impl UnixSocketState {
         creds: Option<[u8; 12]>,
     ) -> SysResult {
         // Read before the peer's lock is taken, as everything of ours is.
-        let (own_passcred, own_sndbuf) = {
+        let (own_passcred, own_sndbuf, own_cookie) = {
             let me = self.inner.lock();
-            (me.passcred, me.bufs.sndbuf)
+            (me.passcred, me.bufs.sndbuf, me.cookie)
         };
         // Counted and charged before any lock: past the sender's
         // `RLIMIT_NOFILE` in flight is ETOOMANYREFS, as in Linux, and over
@@ -805,6 +812,33 @@ impl UnixSocketState {
             fds.clear();
             return Ok(0);
         }
+        // `sk_filter(other, skb)`: the receiver's program sees a message
+        // before it is queued, after the size check (`unix_dgram_sendmsg`
+        // refuses an oversized one before it finds the receiver). It runs
+        // with no lock held: these are spinlocks with interrupts off, and a
+        // program takes its maps' locks. Dropped means dropped silently:
+        // the sender is told it went, and descriptors riding along are
+        // closed with it, as freeing the skb closes them.
+        let filter = if message {
+            peer.lock().filter.clone()
+        } else {
+            None
+        };
+        let data = match filter {
+            None => data,
+            Some(f) => {
+                if data.len() > own_sndbuf.saturating_sub(32).min(UNIX_STREAM_BUF_MAX) {
+                    return Err(LxError::EMSGSIZE);
+                }
+                match f.keep(data, own_cookie) {
+                    Some(n) => &data[..n],
+                    None => {
+                        fds.clear();
+                        return Ok(data.len());
+                    }
+                }
+            }
+        };
         let mut pi = peer.lock();
         if pi.read_closed {
             return Err(LxError::EPIPE);
@@ -1418,6 +1452,34 @@ impl UnixSocketState {
 
     /// The bytes in the live peer's queue, which on a connected pair are
     /// the ones this end wrote and the peer has not read.
+    /// `SO_ATTACH_BPF` (an `int`, the fd of a socket filter program) and
+    /// `SO_DETACH_BPF` (= `SO_DETACH_FILTER`). `None` for another option.
+    /// Classic `SO_ATTACH_FILTER` is not taken: `ENOPROTOOPT`, so that a
+    /// caller knows its filter is not running rather than believing it is.
+    fn set_filter_option(&self, opt: usize, data: &[u8]) -> Option<SysResult> {
+        const SO_ATTACH_FILTER: usize = 26;
+        const SO_DETACH_FILTER: usize = 27;
+        const SO_LOCK_FILTER: usize = 44;
+        const SO_ATTACH_BPF: usize = 50;
+        match opt {
+            SO_ATTACH_BPF => Some((|| {
+                if data.len() < 4 {
+                    return Err(LxError::EINVAL);
+                }
+                let fd = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                let prog = crate::bpf::socket_filter_by_fd(fd)?;
+                self.inner.lock().filter = Some(prog);
+                Ok(0)
+            })()),
+            SO_DETACH_FILTER => Some(match self.inner.lock().filter.take() {
+                Some(_) => Ok(0),
+                None => Err(LxError::ENOENT),
+            }),
+            SO_ATTACH_FILTER | SO_LOCK_FILTER => Some(Err(LxError::ENOPROTOOPT)),
+            _ => None,
+        }
+    }
+
     pub fn unread_by_peer(&self) -> usize {
         let peer = self.inner.lock().live_peer();
         peer.map_or(0, |peer| peer.lock().buffer.len())
@@ -2612,6 +2674,9 @@ impl Socket for UnixSocketState {
         if let Some(kept) = self.set_buf_option(opt, data) {
             return kept;
         }
+        if let Some(done) = self.set_filter_option(opt, data) {
+            return done;
+        }
         let r = super::setsockopt_unstored(self, level, opt, data)?;
         if level == SOL_SOCKET
             && matches!(
@@ -3009,3 +3074,8 @@ mod registry_tests;
 /// blocking one. It used to take every connection.
 #[cfg(test)]
 mod backlog_tests;
+
+/// `SO_ATTACH_BPF`: the receiver's socket filter drops, trims or keeps
+/// each message (LTP `bpf_prog01`-`07` send through one).
+#[cfg(test)]
+mod bpf_filter_tests;

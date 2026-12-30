@@ -2021,6 +2021,19 @@ impl INode for ProcSysKernelDirINode {
             "cap_last_cap" => Ok(PROC_SYS_CAP_LAST_CAP.clone()),
             "randomize_va_space" => Ok(PROC_SYS_RANDOMIZE_VA_SPACE.clone()),
             "yama" => Ok(Arc::new(yama_sysctl::ProcSysKernelYamaDirINode)),
+            "unprivileged_bpf_disabled" => Ok(Arc::new(ProcSysWritableINode {
+                inode: 320,
+                generate: || format!("{}\n", crate::bpf::unprivileged_disabled()),
+                store: |t| {
+                    let v = t.trim().parse().map_err(|_| FsError::InvalidParam)?;
+                    crate::bpf::set_unprivileged_disabled(v).map_err(|_| FsError::InvalidParam)
+                },
+            })),
+            // No taint source exists here: LTP reads it to catch kernel warnings.
+            "tainted" => Ok(Arc::new(ProcSysValueINode(ProcSeqINode {
+                inode: 321,
+                generate: || "0\n".into(),
+            }))),
             _ => ipc_sysctl::find(name).ok_or(FsError::EntryNotFound),
         }
     }
@@ -2045,8 +2058,10 @@ impl INode for ProcSysKernelDirINode {
             16 => Ok("cap_last_cap".into()),
             17 => Ok("randomize_va_space".into()),
             18 => Ok("yama".into()),
+            19 => Ok("unprivileged_bpf_disabled".into()),
+            20 => Ok("tainted".into()),
             _ => ipc_sysctl::FILES
-                .get(id - 19)
+                .get(id - 21)
                 .map(|(n, _)| String::from(*n))
                 .ok_or(FsError::EntryNotFound),
         }
