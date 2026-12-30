@@ -190,11 +190,16 @@ fn mmap_placement_decision(b: &mut Bencher) {
     b.iter(|| black_box(mmap_placement(black_box(MmapFlags::empty()))));
 }
 
-/// `MAP_HUGETLB`, which this kernel refuses rather than silently
-/// ignoring.
+/// The checks a `MAP_HUGETLB` mapping passes before the pool is asked.
 #[bench]
 fn mmap_hugetlb_check(b: &mut Bencher) {
-    b.iter(|| black_box(mmap_no_hugetlb(black_box(MAP_PRIVATE))));
+    b.iter(|| {
+        black_box(hugetlb::hugetlb_args(
+            0,
+            black_box(4096),
+            MAP_PRIVATE | MMAP_ANONYMOUS | MAP_HUGETLB,
+        ))
+    });
 }
 
 /// How much of a file a mapping covers, given the object's length and

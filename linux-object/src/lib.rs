@@ -34,6 +34,7 @@ pub mod error;
 
 // layer 1
 pub mod fs;
+pub mod hugetlb;
 
 // layer 2
 pub mod ipc;
