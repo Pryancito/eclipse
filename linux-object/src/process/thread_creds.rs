@@ -241,6 +241,42 @@ impl LinuxProcess {
     }
 }
 
+/// A thread's whole credential set, kept aside: what io_uring's
+/// `IORING_REGISTER_PERSONALITY` saves (`get_current_cred`) and runs a
+/// request with later.
+#[derive(Clone, Debug)]
+pub struct SavedCreds(ThreadCred);
+
+impl LinuxProcess {
+    /// The calling thread's credentials, to run with again later.
+    pub fn save_creds(&self) -> SavedCreds {
+        SavedCreds(self.lock_creds().shared_cred())
+    }
+
+    /// Give thread `tid` the set `c` (`override_creds`) until
+    /// [`revert_creds`](Self::revert_creds) is handed what this returns.
+    pub fn override_creds(&self, tid: KoID, c: &SavedCreds) -> Option<SavedCreds> {
+        self.inner
+            .lock()
+            .thread_creds
+            .insert(tid, c.0.clone())
+            .map(SavedCreds)
+    }
+
+    /// Undo [`override_creds`](Self::override_creds).
+    pub fn revert_creds(&self, tid: KoID, old: Option<SavedCreds>) {
+        let mut inner = self.inner.lock();
+        match old {
+            Some(c) => {
+                inner.thread_creds.insert(tid, c.0);
+            }
+            None => {
+                inner.thread_creds.remove(&tid);
+            }
+        }
+    }
+}
+
 impl LinuxProcess {
     /// `PR_GET_SECUREBITS`: the caller's securebits, `SECBIT_KEEP_CAPS`
     /// included.

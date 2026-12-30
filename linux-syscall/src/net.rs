@@ -45,6 +45,7 @@ mod unix_oob_tests;
 use hunter::firewall::Direction as NetDirection;
 
 const MSG_DONTWAIT: usize = 0x40;
+const MSG_WAITALL: usize = 0x100;
 /// `MSG_OOB`: out-of-band data.
 const MSG_OOB: usize = 0x1;
 /// `MSG_WAITFORONE`: `recvmmsg` stops waiting once one datagram is in.
@@ -1538,13 +1539,35 @@ impl Syscall<'_> {
             ..RecvFlags::from_msg_flags(flags)
         };
         let (result, endpoint, _fds) = socket.recv_msg(data.buf(), want).await;
-        if let Ok(received) = result {
+        if let Ok(mut received) = result {
             if !src_addr.is_null() {
                 SockName::of_sender(endpoint)?.write_to(src_addr, addrlen)?;
             }
             // `received` can be the size of a datagram that did not fit
             // (`MSG_TRUNC`): what was written is at most the buffer.
             buf.write_array(data.wrote(received))?;
+            // `MSG_WAITALL` on a stream: keep reading until the buffer is
+            // full, the peer is done, or an error or signal comes, which
+            // then leave what was read (`tcp_recvmsg`'s target is `len`).
+            if flags & MSG_WAITALL != 0
+                && !want.peek
+                && !want.dontwait
+                && !file_like.flags().non_block()
+                && received > 0
+                && matches!(socket.socket_type(), Some(SocketType::SOCK_STREAM))
+            {
+                while received < len {
+                    let rest = (len - received).min(cap_len);
+                    let mut more = crate::RecvBuf::new(rest)?;
+                    match socket.recv_msg(more.buf(), want).await.0 {
+                        Ok(n) if n > 0 => {
+                            buf.add(received).write_array(more.wrote(n))?;
+                            received += n;
+                        }
+                        _ => break,
+                    }
+                }
+            }
             Ok(received)
         } else {
             result
@@ -1625,7 +1648,12 @@ impl Syscall<'_> {
     }
 
     /// Core of `sendmsg` for an already-read header (shared with `sendmmsg`).
-    async fn sendmsg_hdr(&mut self, sockfd: usize, hdr: &MsgHdr, flags: usize) -> SysResult {
+    pub(crate) async fn sendmsg_hdr(
+        &mut self,
+        sockfd: usize,
+        hdr: &MsgHdr,
+        flags: usize,
+    ) -> SysResult {
         let iov_ptr: UserInPtr<IoVecIn> = hdr.msg_iov.as_addr().into();
         let iovlen = hdr.msg_iovlen;
         let iovs = self.read_iovecs(iov_ptr, iovlen)?;
@@ -1803,12 +1831,22 @@ impl Syscall<'_> {
             .get_file_like(sockfd.into())?
             .as_socket()?;
         // At the CALLER's width, as `sendmsg` does.
-        let mut hdr = self.read_msghdr(msg_addr)?;
-        let cmsg = self.cmsg_layout();
+        let hdr = self.read_msghdr(msg_addr)?;
+        let iovs = self.read_iovecs(hdr.msg_iov.as_addr().into(), hdr.msg_iovlen)?;
+        self.recvmsg_into(sockfd, msg_addr, hdr, iovs, flags).await
+    }
 
-        let iov_ptr = hdr.msg_iov;
-        let iovlen = hdr.msg_iovlen;
-        let mut iovs = self.read_iovecs(iov_ptr, iovlen)?;
+    /// The rest of `recvmsg`, for a header already read and the buffers its
+    /// bytes go to (the header's own, or a buffer io_uring picked).
+    pub(crate) async fn recvmsg_into(
+        &mut self,
+        sockfd: usize,
+        msg_addr: usize,
+        mut hdr: MsgHdr,
+        mut iovs: kernel_hal::user::IoVecs<kernel_hal::user::Out>,
+        flags: usize,
+    ) -> SysResult {
+        let cmsg = self.cmsg_layout();
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         Self::refuse_unix_oob(&file_like, flags)?;
         let total_len = iovs.total_len().min(message_io_cap_for(&file_like, false));
@@ -1823,7 +1861,25 @@ impl Syscall<'_> {
             nameless: hdr.msg_name.is_null(),
             ..RecvFlags::from_msg_flags(flags)
         };
-        let (result, endpoint, fds) = socket.recv_msg(data.buf(), want).await;
+        let (mut result, endpoint, fds) = socket.recv_msg(data.buf(), want).await;
+        // `MSG_WAITALL` on a stream, as in `sys_recvfrom`.
+        if let Ok(mut got) = result {
+            if flags & MSG_WAITALL != 0
+                && !want.peek
+                && !want.dontwait
+                && !file_like.flags().non_block()
+                && got > 0
+                && matches!(socket.socket_type(), Some(SocketType::SOCK_STREAM))
+            {
+                while got < total_len {
+                    match socket.recv_msg(&mut data.buf()[got..], want).await.0 {
+                        Ok(n) if n > 0 => got += n,
+                        _ => break,
+                    }
+                }
+                result = Ok(got);
+            }
+        }
 
         let addr = hdr.msg_name;
         if let Ok(len) = result {

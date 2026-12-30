@@ -39,6 +39,11 @@ impl LinuxProcess {
         &self.aio
     }
 
+    /// Its registered io_uring descriptors (`IORING_REGISTER_RING_FDS`).
+    pub fn io_uring_rings(&self) -> &crate::fs::io_uring::RegisteredRings {
+        &self.io_uring_rings
+    }
+
     /// `in_group_p()`: whether the caller acts as group `gid`.
     pub fn in_group(&self, gid: u32) -> bool {
         Self::acts_as_group(&self.credentials(), gid, true)

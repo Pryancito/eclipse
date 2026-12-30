@@ -73,6 +73,7 @@ mod fd_table;
 mod fs_share;
 mod mm_share;
 mod thread_creds;
+pub use thread_creds::SavedCreds;
 pub use capabilities::*;
 pub use mm_share::AspaceLock;
 /// The per-process knobs of the address space: core dump filter, range
@@ -547,6 +548,7 @@ impl NewChild for Process {
             exit_stage: Default::default(),
             exited_leader: Default::default(),
             aio: Default::default(),
+            io_uring_rings: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: abi::AbiCell::new(linux_parent.abi()),
             _slot: reserved
@@ -1272,6 +1274,9 @@ pub struct LinuxProcess {
     exited_leader: exited_leader::ExitedLeader,
     /// Its native AIO contexts ([`crate::aio`]).
     aio: crate::aio::AioContexts,
+    /// Its rings registered with `IORING_REGISTER_RING_FDS`
+    /// ([`crate::fs::io_uring::RegisteredRings`]).
+    io_uring_rings: crate::fs::io_uring::RegisteredRings,
     /// Per-process syscall accounting (surfaced at `/proc/<pid>/perf`).
     perf: crate::perf::ProcPerf,
     /// System-call personality, out of `inner`: see [`abi::AbiCell`]. Set by
@@ -1862,6 +1867,7 @@ impl LinuxProcess {
             exit_stage: Default::default(),
             exited_leader: Default::default(),
             aio: Default::default(),
+            io_uring_rings: Default::default(),
             perf: crate::perf::ProcPerf::new(),
             abi: Default::default(),
             _slot: crate::thread::ProcSlot::take(),
@@ -2841,6 +2847,12 @@ impl LinuxProcess {
 
     /// Get the `FileLike` with given `fd`.
     pub fn get_file_like(&self, fd: FileDesc) -> LxResult<Arc<dyn FileLike>> {
+        // A registered io_uring file an operation of this process is using
+        // (`fs::io_uring::AliasGuard`): never a number `open` hands out.
+        if crate::fs::io_uring::is_alias(fd) {
+            return crate::fs::io_uring::alias_lookup(self as *const Self as usize, fd)
+                .ok_or(LxError::EBADF);
+        }
         let inner = self.inner.lock();
         let t = inner.fds.lock();
         trace!("get_file_like: {:x?}", t.files);
@@ -3720,6 +3732,9 @@ impl LinuxProcess {
     pub fn reset_for_exec(&self, privileged: bool) {
         // `exec_mmap` -> `exit_aio`: the old image's AIO contexts go with it.
         self.aio.clear();
+        // `io_uring_task_cancel` -> `io_uring_unreg_ringfd`: so do the rings
+        // registered by number.
+        self.io_uring_rings.clear();
         // The old attachments come out under the lock and are dropped after
         // it: dropping them locks each segment (see `ShmProc`).
         let old_attachments = self.lock_creds_mut().reset_for_exec(privileged);

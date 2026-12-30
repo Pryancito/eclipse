@@ -29,6 +29,7 @@ mod handle_fd;
 pub mod hunter_config;
 pub mod hunter_feeds;
 pub mod inotify;
+pub mod io_uring;
 pub mod ioctl;
 mod kbd_layout;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
@@ -254,8 +255,8 @@ use crate::process::LinuxProcess;
 use devfs::RandomINode;
 /// What opening a `/proc/<pid>` file asks beyond its mode.
 pub use procfs::open_check as proc_open_check;
-pub use procfs::{namespaces_of, nsfs_target, NsRef};
 use procfs::ProcFS;
+pub use procfs::{namespaces_of, nsfs_target, NsRef};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 

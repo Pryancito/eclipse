@@ -181,6 +181,12 @@ pub enum LxError {
     /// Required key not available -- an encrypted file or directory whose
     /// key has not been added (fscrypt).
     ENOKEY = 126,
+    /// Operation canceled -- an io_uring request that was cancelled, or
+    /// whose link failed before it.
+    ECANCELED = 125,
+    /// Owner died -- an io_uring with `IORING_SETUP_SQPOLL` whose SQ thread
+    /// is gone.
+    EOWNERDEAD = 130,
     /// Operation already in progress
     EALREADY = 114,
     /// Stale file handle -- the handle was valid and the object it named is
@@ -274,6 +280,8 @@ impl LxError {
             89 => EDESTADDRREQ,
             90 => EMSGSIZE,
             126 => ENOKEY,
+            125 => ECANCELED,
+            130 => EOWNERDEAD,
             114 => EALREADY,
             116 => ESTALE,
             122 => EDQUOT,
@@ -362,6 +370,8 @@ impl fmt::Display for LxError {
             EMSGSIZE => "Message too long",
             EALREADY => "Operation already in progress",
             ENOKEY => "Required key not available",
+            ECANCELED => "Operation canceled",
+            EOWNERDEAD => "Owner died",
             EREMOTE => "Object is remote",
             ESTALE => "Stale file handle",
             EDQUOT => "Quota exceeded",
@@ -588,6 +598,8 @@ mod errno_tests {
         (LxError::ESTALE, 116),
         (LxError::EDQUOT, 122),
         (LxError::ENOKEY, 126),
+        (LxError::ECANCELED, 125),
+        (LxError::EOWNERDEAD, 130),
     ];
 
     #[test]
@@ -684,7 +696,9 @@ mod errno_tests {
                 | LxError::EINPROGRESS
                 | LxError::ESTALE
                 | LxError::EDQUOT
-                | LxError::ENOKEY => true,
+                | LxError::ENOKEY
+                | LxError::ECANCELED
+                | LxError::EOWNERDEAD => true,
             };
             assert!(named, "{:?}", err);
         }

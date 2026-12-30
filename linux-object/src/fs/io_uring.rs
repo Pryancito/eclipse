@@ -1,0 +1,1300 @@
+//! io_uring: the rings a process and the kernel share (`io_uring/io_uring.c`).
+//!
+//! What lives here is the object behind an io_uring descriptor: the two
+//! regions the process maps (the rings, at `IORING_OFF_SQ_RING` and
+//! `IORING_OFF_CQ_RING`, which are one region as `IORING_FEAT_SINGLE_MMAP`
+//! promises, and the submission entries at `IORING_OFF_SQES`), the kernel's
+//! side of both rings, what was registered on the ring, and the requests
+//! that are still running. Reading a submission and carrying it out is
+//! `linux-syscall`'s `file/io_uring.rs`.
+//!
+//! The regions are pages committed and pinned when the ring is made, so the
+//! kernel reaches them through the direct map, with the same atomic loads and
+//! stores the process does on its side: the head and tail words are the
+//! whole protocol between the two, as in Linux.
+
+use super::*;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::any::Any;
+use core::future::Future;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use core::task::{Context, Poll, Waker};
+use kernel_hal::PhysAddr;
+use zircon_object::object::*;
+
+/// The constants and layouts of `include/uapi/linux/io_uring.h`.
+pub mod uapi {
+    pub const IORING_SETUP_IOPOLL: u32 = 1 << 0;
+    pub const IORING_SETUP_SQPOLL: u32 = 1 << 1;
+    pub const IORING_SETUP_SQ_AFF: u32 = 1 << 2;
+    pub const IORING_SETUP_CQSIZE: u32 = 1 << 3;
+    pub const IORING_SETUP_CLAMP: u32 = 1 << 4;
+    pub const IORING_SETUP_ATTACH_WQ: u32 = 1 << 5;
+    pub const IORING_SETUP_R_DISABLED: u32 = 1 << 6;
+    pub const IORING_SETUP_SUBMIT_ALL: u32 = 1 << 7;
+    pub const IORING_SETUP_COOP_TASKRUN: u32 = 1 << 8;
+    pub const IORING_SETUP_TASKRUN_FLAG: u32 = 1 << 9;
+    pub const IORING_SETUP_SQE128: u32 = 1 << 10;
+    pub const IORING_SETUP_CQE32: u32 = 1 << 11;
+    pub const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+    pub const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
+    pub const IORING_SETUP_NO_MMAP: u32 = 1 << 14;
+    pub const IORING_SETUP_REGISTERED_FD_ONLY: u32 = 1 << 15;
+    pub const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
+    /// The setup flags this kernel takes. `NO_MMAP` (rings in the caller's
+    /// memory) and the hybrid/mixed-size ones are refused with `EINVAL`, as
+    /// a kernel older than them refuses them.
+    pub const SETUP_FLAGS: u32 = IORING_SETUP_IOPOLL
+        | IORING_SETUP_SQPOLL
+        | IORING_SETUP_SQ_AFF
+        | IORING_SETUP_CQSIZE
+        | IORING_SETUP_CLAMP
+        | IORING_SETUP_ATTACH_WQ
+        | IORING_SETUP_R_DISABLED
+        | IORING_SETUP_SUBMIT_ALL
+        | IORING_SETUP_COOP_TASKRUN
+        | IORING_SETUP_TASKRUN_FLAG
+        | IORING_SETUP_SQE128
+        | IORING_SETUP_CQE32
+        | IORING_SETUP_SINGLE_ISSUER
+        | IORING_SETUP_DEFER_TASKRUN
+        | IORING_SETUP_REGISTERED_FD_ONLY
+        | IORING_SETUP_NO_SQARRAY;
+
+    pub const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
+    pub const IORING_FEAT_NODROP: u32 = 1 << 1;
+    pub const IORING_FEAT_SUBMIT_STABLE: u32 = 1 << 2;
+    pub const IORING_FEAT_RW_CUR_POS: u32 = 1 << 3;
+    pub const IORING_FEAT_CUR_PERSONALITY: u32 = 1 << 4;
+    pub const IORING_FEAT_FAST_POLL: u32 = 1 << 5;
+    pub const IORING_FEAT_POLL_32BITS: u32 = 1 << 6;
+    pub const IORING_FEAT_SQPOLL_NONFIXED: u32 = 1 << 7;
+    pub const IORING_FEAT_EXT_ARG: u32 = 1 << 8;
+    pub const IORING_FEAT_NATIVE_WORKERS: u32 = 1 << 9;
+    pub const IORING_FEAT_RSRC_TAGS: u32 = 1 << 10;
+    pub const IORING_FEAT_CQE_SKIP: u32 = 1 << 11;
+    pub const IORING_FEAT_LINKED_FILE: u32 = 1 << 12;
+    pub const IORING_FEAT_REG_REG_RING: u32 = 1 << 13;
+    /// What `io_uring_setup` reports in `features`.
+    pub const FEATURES: u32 = IORING_FEAT_SINGLE_MMAP
+        | IORING_FEAT_NODROP
+        | IORING_FEAT_SUBMIT_STABLE
+        | IORING_FEAT_RW_CUR_POS
+        | IORING_FEAT_CUR_PERSONALITY
+        | IORING_FEAT_FAST_POLL
+        | IORING_FEAT_POLL_32BITS
+        | IORING_FEAT_SQPOLL_NONFIXED
+        | IORING_FEAT_EXT_ARG
+        | IORING_FEAT_NATIVE_WORKERS
+        | IORING_FEAT_RSRC_TAGS
+        | IORING_FEAT_CQE_SKIP
+        | IORING_FEAT_LINKED_FILE
+        | IORING_FEAT_REG_REG_RING;
+
+    pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
+    pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
+    pub const IORING_SQ_TASKRUN: u32 = 1 << 2;
+    pub const IORING_CQ_EVENTFD_DISABLED: u32 = 1 << 0;
+
+    pub const IORING_OFF_SQ_RING: u64 = 0;
+    pub const IORING_OFF_CQ_RING: u64 = 0x800_0000;
+    pub const IORING_OFF_SQES: u64 = 0x1000_0000;
+    pub const IORING_OFF_PBUF_RING: u64 = 0x8000_0000;
+    pub const IORING_OFF_PBUF_SHIFT: u64 = 16;
+    pub const IORING_OFF_MMAP_MASK: u64 = 0xf800_0000;
+
+    pub const IORING_MAX_ENTRIES: u32 = 32768;
+    pub const IORING_MAX_CQ_ENTRIES: u32 = 2 * IORING_MAX_ENTRIES;
+
+    pub const IOSQE_FIXED_FILE: u8 = 1 << 0;
+    pub const IOSQE_IO_DRAIN: u8 = 1 << 1;
+    pub const IOSQE_IO_LINK: u8 = 1 << 2;
+    pub const IOSQE_IO_HARDLINK: u8 = 1 << 3;
+    pub const IOSQE_ASYNC: u8 = 1 << 4;
+    pub const IOSQE_BUFFER_SELECT: u8 = 1 << 5;
+    pub const IOSQE_CQE_SKIP_SUCCESS: u8 = 1 << 6;
+    pub const IOSQE_ALL: u8 = 0x7f;
+
+    pub const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+    pub const IORING_CQE_F_MORE: u32 = 1 << 1;
+    pub const IORING_CQE_F_SOCK_NONEMPTY: u32 = 1 << 2;
+    pub const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
+    pub const IORING_CQE_BUFFER_SHIFT: u32 = 16;
+}
+
+use uapi::*;
+
+/// `struct io_sqring_offsets` / `struct io_cqring_offsets`: ten 32-bit
+/// words and a 64-bit one, 40 bytes.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RingOffsets {
+    pub head: u32,
+    pub tail: u32,
+    pub ring_mask: u32,
+    pub ring_entries: u32,
+    /// `flags` of the SQ ring; `overflow` of the CQ ring.
+    pub a: u32,
+    /// `dropped` of the SQ ring; `cqes` of the CQ ring.
+    pub b: u32,
+    /// `array` of the SQ ring; `flags` of the CQ ring.
+    pub c: u32,
+    pub resv1: u32,
+    pub user_addr: u64,
+}
+
+/// `struct io_uring_params`, 120 bytes.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct IoUringParams {
+    pub sq_entries: u32,
+    pub cq_entries: u32,
+    pub flags: u32,
+    pub sq_thread_cpu: u32,
+    pub sq_thread_idle: u32,
+    pub features: u32,
+    pub wq_fd: u32,
+    pub resv: [u32; 3],
+    pub sq_off: RingOffsets,
+    pub cq_off: RingOffsets,
+}
+
+/// Where everything is in the rings region: the layout of Linux's
+/// `struct io_rings` (each index on a cache line of its own), the CQEs from
+/// byte 320, and the SQ index array after them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    pub sq_entries: u32,
+    pub cq_entries: u32,
+    pub sqe_size: usize,
+    pub cqe_size: usize,
+    /// `None` with `IORING_SETUP_NO_SQARRAY`: entry `i` is SQE `i`.
+    pub sq_array: Option<usize>,
+    pub rings_len: usize,
+    pub sqes_len: usize,
+}
+
+pub const SQ_HEAD: usize = 0;
+pub const SQ_TAIL: usize = 64;
+pub const CQ_HEAD: usize = 128;
+pub const CQ_TAIL: usize = 192;
+pub const SQ_MASK: usize = 256;
+pub const CQ_MASK: usize = 260;
+pub const SQ_ENTRIES: usize = 264;
+pub const CQ_ENTRIES: usize = 268;
+pub const SQ_DROPPED: usize = 272;
+pub const SQ_FLAGS: usize = 276;
+pub const CQ_FLAGS: usize = 280;
+pub const CQ_OVERFLOW: usize = 284;
+pub const CQES: usize = 320;
+
+impl Layout {
+    /// The layout for rings of these sizes and these setup flags.
+    pub fn new(sq_entries: u32, cq_entries: u32, flags: u32) -> Self {
+        let sqe_size = if flags & IORING_SETUP_SQE128 != 0 {
+            128
+        } else {
+            64
+        };
+        let cqe_size = if flags & IORING_SETUP_CQE32 != 0 {
+            32
+        } else {
+            16
+        };
+        let cqes_end = CQES + cq_entries as usize * cqe_size;
+        let (sq_array, rings_len) = if flags & IORING_SETUP_NO_SQARRAY != 0 {
+            (None, cqes_end)
+        } else {
+            let at = (cqes_end + 63) & !63;
+            (Some(at), at + sq_entries as usize * 4)
+        };
+        Layout {
+            sq_entries,
+            cq_entries,
+            sqe_size,
+            cqe_size,
+            sq_array,
+            rings_len,
+            sqes_len: sq_entries as usize * sqe_size,
+        }
+    }
+
+    /// The offsets `io_uring_setup` hands back.
+    pub fn offsets(&self) -> (RingOffsets, RingOffsets) {
+        let sq = RingOffsets {
+            head: SQ_HEAD as u32,
+            tail: SQ_TAIL as u32,
+            ring_mask: SQ_MASK as u32,
+            ring_entries: SQ_ENTRIES as u32,
+            a: SQ_FLAGS as u32,
+            b: SQ_DROPPED as u32,
+            c: self.sq_array.unwrap_or(0) as u32,
+            resv1: 0,
+            user_addr: 0,
+        };
+        let cq = RingOffsets {
+            head: CQ_HEAD as u32,
+            tail: CQ_TAIL as u32,
+            ring_mask: CQ_MASK as u32,
+            ring_entries: CQ_ENTRIES as u32,
+            a: CQ_OVERFLOW as u32,
+            b: CQES as u32,
+            c: CQ_FLAGS as u32,
+            resv1: 0,
+            user_addr: 0,
+        };
+        (sq, cq)
+    }
+}
+
+/// Pages committed and pinned for as long as the ring lives, reached by the
+/// kernel through the direct map and by the process through a mapping of
+/// [`vmo`](Self::vmo).
+pub struct RingMem {
+    vmo: Arc<VmObject>,
+    pages: Vec<PhysAddr>,
+    len: usize,
+}
+
+const PAGE: usize = 4096;
+
+impl RingMem {
+    /// `len` zero bytes. `ENOMEM` when the pages are not there.
+    pub fn new(len: usize) -> LxResult<Self> {
+        let n = len.div_ceil(PAGE).max(1);
+        let vmo = VmObject::new_paged(n);
+        vmo.commit(0, n * PAGE).map_err(|_| LxError::ENOMEM)?;
+        vmo.pin(0, n * PAGE).map_err(|_| LxError::ENOMEM)?;
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(n).map_err(|_| LxError::ENOMEM)?;
+        for i in 0..n {
+            match vmo.committed_paddr(i) {
+                Some(p) => pages.push(p),
+                None => {
+                    let _ = vmo.unpin(0, n * PAGE);
+                    return Err(LxError::ENOMEM);
+                }
+            }
+        }
+        vmo.set_share_on_fork();
+        Ok(RingMem { vmo, pages, len })
+    }
+
+    /// The object a mapping of this region maps.
+    pub fn vmo(&self) -> &Arc<VmObject> {
+        &self.vmo
+    }
+
+    /// Bytes in the region (what a mapping may cover, rounded up to pages).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    fn ptr(&self, off: usize) -> *mut u8 {
+        let va = kernel_hal::mem::phys_to_virt(self.pages[off / PAGE]);
+        (va + off % PAGE) as *mut u8
+    }
+
+    /// The 32-bit word at `off`, which must be 4-aligned and in the region.
+    pub fn word(&self, off: usize) -> &AtomicU32 {
+        assert!(off % 4 == 0 && off + 4 <= self.pages.len() * PAGE);
+        // SAFETY: the page is pinned for the life of `self`, the word is
+        // aligned and inside one page, and every access to it is atomic.
+        unsafe { &*(self.ptr(off) as *const AtomicU32) }
+    }
+
+    /// Copy `buf.len()` bytes out from `off`.
+    pub fn read(&self, mut off: usize, buf: &mut [u8]) {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (PAGE - off % PAGE).min(buf.len() - done);
+            // SAFETY: inside one pinned page of this region.
+            unsafe { core::ptr::copy_nonoverlapping(self.ptr(off), buf[done..].as_mut_ptr(), n) };
+            done += n;
+            off += n;
+        }
+    }
+
+    /// Copy `buf` in at `off`.
+    pub fn write(&self, mut off: usize, buf: &[u8]) {
+        let mut done = 0;
+        while done < buf.len() {
+            let n = (PAGE - off % PAGE).min(buf.len() - done);
+            // SAFETY: inside one pinned page of this region.
+            unsafe { core::ptr::copy_nonoverlapping(buf[done..].as_ptr(), self.ptr(off), n) };
+            done += n;
+            off += n;
+        }
+    }
+}
+
+impl Drop for RingMem {
+    fn drop(&mut self) {
+        let _ = self.vmo.unpin(0, self.pages.len() * PAGE);
+    }
+}
+
+/// A generation counter tasks can wait on: every [`notify`](Self::notify)
+/// moves it and wakes whoever waits for it to move.
+#[derive(Default)]
+pub struct Notify {
+    gen: AtomicU64,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl Notify {
+    pub fn gen(&self) -> u64 {
+        self.gen.load(Ordering::Acquire)
+    }
+
+    pub fn notify(&self) {
+        self.gen.fetch_add(1, Ordering::AcqRel);
+        let wakers = core::mem::take(&mut *self.wakers.lock());
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    /// Park `waker` for the next notify. Returns whether one came since
+    /// `seen` (and then nothing is parked).
+    pub fn register(&self, seen: u64, waker: &Waker) -> bool {
+        if self.gen() != seen {
+            return true;
+        }
+        {
+            let mut ws = self.wakers.lock();
+            if !ws.iter().any(|w| w.will_wake(waker)) {
+                ws.push(waker.clone());
+            }
+        }
+        self.gen() != seen
+    }
+
+    /// Resolves once the counter is past `seen`.
+    pub fn changed(&self, seen: u64) -> NotifyFuture<'_> {
+        NotifyFuture { n: self, seen }
+    }
+}
+
+pub struct NotifyFuture<'a> {
+    n: &'a Notify,
+    seen: u64,
+}
+
+impl Future for NotifyFuture<'_> {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.n.register(self.seen, cx.waker()) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// One completion: `struct io_uring_cqe`, and the 16 more bytes of a
+/// `CQE32` ring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Cqe {
+    pub user_data: u64,
+    pub res: i32,
+    pub flags: u32,
+    pub big: [u64; 2],
+}
+
+/// A submission entry as the process wrote it, copied out of the ring
+/// (`IORING_FEAT_SUBMIT_STABLE`). The accessors name the union members of
+/// `struct io_uring_sqe` by the offsets they live at.
+#[derive(Clone, Copy)]
+pub struct Sqe(pub [u8; 128]);
+
+impl core::fmt::Debug for Sqe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "Sqe{{op={} flags={:#x} fd={} off={:#x} addr={:#x} len={} opf={:#x} ud={:#x}}}",
+            self.opcode(),
+            self.flags(),
+            self.fd(),
+            self.off(),
+            self.addr(),
+            self.len(),
+            self.op_flags(),
+            self.user_data()
+        )
+    }
+}
+
+impl Sqe {
+    fn u16_at(&self, at: usize) -> u16 {
+        u16::from_le_bytes([self.0[at], self.0[at + 1]])
+    }
+    fn u32_at(&self, at: usize) -> u32 {
+        u32::from_le_bytes(<[u8; 4]>::try_from(&self.0[at..at + 4]).unwrap())
+    }
+    fn u64_at(&self, at: usize) -> u64 {
+        u64::from_le_bytes(<[u8; 8]>::try_from(&self.0[at..at + 8]).unwrap())
+    }
+    pub fn opcode(&self) -> u8 {
+        self.0[0]
+    }
+    pub fn flags(&self) -> u8 {
+        self.0[1]
+    }
+    pub fn ioprio(&self) -> u16 {
+        self.u16_at(2)
+    }
+    pub fn fd(&self) -> i32 {
+        self.u32_at(4) as i32
+    }
+    /// `off` / `addr2` / `cmd_op`.
+    pub fn off(&self) -> u64 {
+        self.u64_at(8)
+    }
+    /// `addr` / `splice_off_in`.
+    pub fn addr(&self) -> u64 {
+        self.u64_at(16)
+    }
+    pub fn len(&self) -> u32 {
+        self.u32_at(24)
+    }
+    /// `rw_flags`, `fsync_flags`, `poll32_events`, `timeout_flags`, ...
+    pub fn op_flags(&self) -> u32 {
+        self.u32_at(28)
+    }
+    pub fn user_data(&self) -> u64 {
+        self.u64_at(32)
+    }
+    /// `buf_index` / `buf_group`.
+    pub fn buf_index(&self) -> u16 {
+        self.u16_at(40)
+    }
+    pub fn personality(&self) -> u16 {
+        self.u16_at(42)
+    }
+    /// `splice_fd_in` / `file_index` / `optlen` / (`addr_len`, pad).
+    pub fn splice_fd_in(&self) -> i32 {
+        self.u32_at(44) as i32
+    }
+    pub fn file_index(&self) -> u32 {
+        self.u32_at(44)
+    }
+    pub fn addr_len(&self) -> u16 {
+        self.u16_at(44)
+    }
+    pub fn addr3(&self) -> u64 {
+        self.u64_at(48)
+    }
+    pub fn pad2(&self) -> u64 {
+        self.u64_at(56)
+    }
+    /// The `cmd` area of a 128-byte entry, or `addr3`/`pad2` of a short one.
+    pub fn tail(&self) -> &[u8] {
+        &self.0[48..]
+    }
+}
+
+/// A request that is still running, as `IORING_OP_ASYNC_CANCEL`,
+/// `IORING_OP_POLL_REMOVE` and `IORING_OP_TIMEOUT_REMOVE` find it.
+pub struct Inflight {
+    pub user_data: AtomicU64,
+    pub opcode: u8,
+    /// Its descriptor, `-1` for none; `fixed` when it is a registered one.
+    pub fd: i32,
+    pub fixed: bool,
+    /// What the request completes with once cancelled (`0` while it is not):
+    /// `-ECANCELED`, or [`SILENT`] for a request a poll or timeout update
+    /// replaced, which posts nothing.
+    pub cancelled: AtomicI32,
+    /// Fires when the request is cancelled or updated.
+    pub notify: Notify,
+    /// A pending update: new values for a poll (`events`, `user_data`) or a
+    /// timeout (`timespec` words and flags).
+    pub update: Mutex<Option<[u64; 4]>>,
+    /// The order it was submitted in, for `IOSQE_IO_DRAIN`.
+    pub seq: u64,
+    /// The worker has started it, or it is over: see [`Inflight::arm`].
+    pub armed: AtomicBool,
+}
+
+/// [`Inflight::cancelled`] for a request that ends without a completion.
+pub const SILENT: i32 = i32::MIN;
+/// [`Inflight::cancelled`] for a request whose completion something else
+/// already posted (a poll of a ring, completed where that ring posted).
+pub const POSTED: i32 = i32::MIN + 1;
+
+/// What runs each time a ring posts a completion: a poll of that ring's
+/// descriptor, which completes in the poster's context, as Linux's
+/// `io_poll_wake` does. It answers whether it is done.
+pub type Watcher = Arc<dyn Fn() -> bool + Send + Sync>;
+
+impl Inflight {
+    /// What a request that must be in place when its submission returns (a
+    /// futex wait, which checks the word then) waits for on the submitter.
+    pub fn arm(&self) {
+        if !self.armed.swap(true, Ordering::AcqRel) {
+            self.notify.notify();
+        }
+    }
+    pub fn cancel(&self, res: i32) -> bool {
+        let won = self
+            .cancelled
+            .compare_exchange(0, res, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        self.notify.notify();
+        won
+    }
+    pub fn is_cancelled(&self) -> Option<i32> {
+        match self.cancelled.load(Ordering::Acquire) {
+            0 => None,
+            r => Some(r),
+        }
+    }
+}
+
+/// What a worker of one process runs, in the order it was handed over.
+/// Opaque here: the request type is `linux-syscall`'s.
+pub type Job = Box<dyn Any + Send>;
+
+/// The worker a process has on a ring (`io-wq`): a thread of that process
+/// that carries out the requests which have to wait.
+#[derive(Default)]
+pub struct Worker {
+    pub queue: Mutex<VecDeque<Job>>,
+    pub notify: Notify,
+    /// Whether its thread is alive; a worker that finds nothing to do for a
+    /// while ends, and the next request that needs one starts another.
+    pub alive: AtomicBool,
+    /// The id of its thread, for tests and `/proc`.
+    pub tid: AtomicU64,
+}
+
+/// A registered buffer (`IORING_REGISTER_BUFFERS`): a range of the process's
+/// memory the `*_FIXED` operations must stay inside.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FixedBuf {
+    pub addr: u64,
+    pub len: u64,
+}
+
+/// Where a buffer ring (`IORING_REGISTER_PBUF_RING`) lives: pages the
+/// kernel made for the process to map (`IOU_PBUF_RING_MMAP`), or the
+/// process's own memory at an address.
+pub enum BufMem {
+    Kernel(RingMem),
+    User(u64),
+}
+
+/// A ring of provided buffers: `entries` `struct io_uring_buf` the process
+/// fills, the tail it moves in the `resv` of the first, and the head the
+/// kernel moves as it takes them.
+pub struct BufRing {
+    pub entries: u32,
+    pub head: u16,
+    /// `IOU_PBUF_RING_INC`: a buffer is used up a piece at a time.
+    pub inc: bool,
+    /// With `inc`: a use takes its length rounded up to this, and a rest
+    /// shorter than `min_left` is let go.
+    pub inc_align: u32,
+    pub min_left: u32,
+    pub mem: BufMem,
+}
+
+impl BufRing {
+    fn at(&self, off: usize, n: usize) -> LxResult<[u8; 16]> {
+        let mut b = [0u8; 16];
+        match &self.mem {
+            BufMem::Kernel(m) => m.read(off, &mut b[..n]),
+            BufMem::User(a) => {
+                let v = kernel_hal::user::UserInPtr::<u8>::from(*a as usize + off)
+                    .read_array(n)
+                    .map_err(|_| LxError::EFAULT)?;
+                b[..n].copy_from_slice(&v);
+            }
+        }
+        Ok(b)
+    }
+
+    /// The tail the process published.
+    pub fn tail(&self) -> LxResult<u16> {
+        let b = self.at(14, 2)?;
+        Ok(u16::from_ne_bytes([b[0], b[1]]))
+    }
+
+    /// Entry `idx` (taken modulo the size): address, length and buffer id.
+    pub fn get(&self, idx: u16) -> LxResult<(u64, u32, u16)> {
+        let off = (idx as u32 & (self.entries - 1)) as usize * 16;
+        let b = self.at(off, 16)?;
+        let addr = u64::from_ne_bytes(<[u8; 8]>::try_from(&b[0..8]).unwrap());
+        let len = u32::from_ne_bytes(<[u8; 4]>::try_from(&b[8..12]).unwrap());
+        let bid = u16::from_ne_bytes([b[12], b[13]]);
+        Ok((addr, len, bid))
+    }
+
+    /// Write back what is left of entry `idx` (`IOU_PBUF_RING_INC`).
+    pub fn set(&self, idx: u16, addr: u64, len: u32) -> LxResult<()> {
+        let off = (idx as u32 & (self.entries - 1)) as usize * 16;
+        let mut b = [0u8; 12];
+        b[0..8].copy_from_slice(&addr.to_ne_bytes());
+        b[8..12].copy_from_slice(&len.to_ne_bytes());
+        match &self.mem {
+            BufMem::Kernel(m) => m.write(off, &b),
+            BufMem::User(a) => kernel_hal::user::UserOutPtr::<u8>::from(*a as usize + off)
+                .write_array(&b)
+                .map_err(|_| LxError::EFAULT)?,
+        }
+        Ok(())
+    }
+}
+
+/// One buffer handed to the kernel with `IORING_OP_PROVIDE_BUFFERS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProvidedBuf {
+    pub addr: u64,
+    pub len: u32,
+    pub bid: u16,
+}
+
+/// `IORING_REGISTER_RESTRICTIONS`: what a disabled ring will allow once it
+/// is enabled.
+#[derive(Debug, Clone)]
+pub struct Restrictions {
+    pub register_op: [bool; 256],
+    pub sqe_op: [bool; 256],
+    pub sqe_flags_allowed: u8,
+    pub sqe_flags_required: u8,
+}
+
+impl Default for Restrictions {
+    fn default() -> Self {
+        Restrictions {
+            register_op: [false; 256],
+            sqe_op: [false; 256],
+            sqe_flags_allowed: 0,
+            sqe_flags_required: 0,
+        }
+    }
+}
+
+/// The kernel's side of the completion ring.
+#[derive(Default)]
+struct CqState {
+    /// Where the next CQE goes: the kernel owns the tail.
+    tail: u32,
+    /// What did not fit (`IORING_FEAT_NODROP`), in order.
+    overflow: VecDeque<Cqe>,
+}
+
+/// One io_uring.
+/// Most completions a ring keeps past a full CQ (`IORING_FEAT_NODROP`).
+/// Linux keeps them while its allocations succeed; here a program that
+/// never reaps cannot take the kernel heap with it: past this many the
+/// rest are counted in the CQ's overflow word, as a failed allocation is.
+pub const OVERFLOW_MAX: usize = 1 << 16;
+
+pub struct Ring {
+    pub layout: Layout,
+    /// The setup flags.
+    pub flags: u32,
+    pub sq_thread_idle_ms: u32,
+    pub rings: RingMem,
+    pub sqes: RingMem,
+    /// The kernel's copy of the SQ head: the next entry to take.
+    sq_head: Mutex<u32>,
+    cq: Mutex<CqState>,
+    /// CQEs posted by anything but a timeout (Linux's `cached_cq_tail -
+    /// cq_timeouts`), which an `IORING_OP_TIMEOUT` with a count waits on.
+    pub completions: AtomicU64,
+    /// Timeout requests that fired, which end a wait for completions.
+    pub cq_timeouts: AtomicU64,
+    /// Every completion posted, and every request that ends.
+    pub posted: Notify,
+    /// The SQ side moved: an SQPOLL thread to wake, a submitter waiting for
+    /// room (`IORING_ENTER_SQ_WAIT`).
+    pub sq_moved: Notify,
+    pub eventfd: Mutex<Option<(Arc<EventFd>, bool)>>,
+    pub files: Mutex<Vec<Option<Arc<dyn FileLike>>>>,
+    /// `IORING_REGISTER_FILE_ALLOC_RANGE`: where `IORING_FILE_INDEX_ALLOC`
+    /// looks for a free slot.
+    pub file_alloc: Mutex<(u32, u32)>,
+    pub buffers: Mutex<Vec<FixedBuf>>,
+    pub provided: Mutex<BTreeMap<u16, VecDeque<ProvidedBuf>>>,
+    /// The buffer rings, by group.
+    pub buf_rings: Mutex<BTreeMap<u16, BufRing>>,
+    pub personalities: Mutex<BTreeMap<u16, crate::process::SavedCreds>>,
+    pub restrictions: Mutex<Option<Restrictions>>,
+    pub enabled: AtomicBool,
+    /// `IORING_SETUP_SINGLE_ISSUER`: the one thread that may submit
+    /// (`submitter_task`), 0 until it is known.
+    pub submitter: AtomicU64,
+    pub next_seq: AtomicU64,
+    pub inflight: Mutex<BTreeMap<u64, Arc<Inflight>>>,
+    /// Requests deferred behind an `IOSQE_IO_DRAIN` one, oldest first.
+    pub drain: Mutex<VecDeque<Job>>,
+    pub workers: Mutex<BTreeMap<u64, Arc<Worker>>>,
+    pub iowq_max: Mutex<[u32; 2]>,
+    /// The SQPOLL thread's: whether it is alive and the id of its process.
+    pub sqpoll: Mutex<Option<u64>>,
+    pub closed: AtomicBool,
+    watchers: Mutex<Vec<(u64, Watcher)>>,
+    watching: AtomicBool,
+    watch_again: AtomicBool,
+    next_watch: AtomicU64,
+}
+
+impl Ring {
+    /// A ring with `layout`, its regions zeroed and its constant words in.
+    pub fn new(layout: Layout, flags: u32, sq_thread_idle_ms: u32) -> LxResult<Arc<Self>> {
+        let rings = RingMem::new(layout.rings_len)?;
+        let sqes = RingMem::new(layout.sqes_len)?;
+        rings
+            .word(SQ_MASK)
+            .store(layout.sq_entries - 1, Ordering::Relaxed);
+        rings
+            .word(CQ_MASK)
+            .store(layout.cq_entries - 1, Ordering::Relaxed);
+        rings
+            .word(SQ_ENTRIES)
+            .store(layout.sq_entries, Ordering::Relaxed);
+        rings
+            .word(CQ_ENTRIES)
+            .store(layout.cq_entries, Ordering::Relaxed);
+        Ok(Arc::new(Ring {
+            layout,
+            flags,
+            sq_thread_idle_ms,
+            rings,
+            sqes,
+            sq_head: Mutex::new(0),
+            cq: Mutex::new(CqState::default()),
+            completions: AtomicU64::new(0),
+            cq_timeouts: AtomicU64::new(0),
+            posted: Notify::default(),
+            sq_moved: Notify::default(),
+            eventfd: Mutex::new(None),
+            files: Mutex::new(Vec::new()),
+            file_alloc: Mutex::new((0, 0)),
+            buffers: Mutex::new(Vec::new()),
+            provided: Mutex::new(BTreeMap::new()),
+            buf_rings: Mutex::new(BTreeMap::new()),
+            personalities: Mutex::new(BTreeMap::new()),
+            restrictions: Mutex::new(None),
+            enabled: AtomicBool::new(flags & IORING_SETUP_R_DISABLED == 0),
+            submitter: AtomicU64::new(0),
+            next_seq: AtomicU64::new(1),
+            inflight: Mutex::new(BTreeMap::new()),
+            drain: Mutex::new(VecDeque::new()),
+            workers: Mutex::new(BTreeMap::new()),
+            iowq_max: Mutex::new([0, 0]),
+            sqpoll: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            watchers: Mutex::new(Vec::new()),
+            watching: AtomicBool::new(false),
+            watch_again: AtomicBool::new(false),
+            next_watch: AtomicU64::new(1),
+        }))
+    }
+
+    pub fn word(&self, off: usize) -> &AtomicU32 {
+        self.rings.word(off)
+    }
+
+    /// Set or clear bits of the SQ ring's `flags` word.
+    pub fn sq_flags(&self, set: u32, clear: u32) {
+        let w = self.word(SQ_FLAGS);
+        if set != 0 {
+            w.fetch_or(set, Ordering::AcqRel);
+        }
+        if clear != 0 {
+            w.fetch_and(!clear, Ordering::AcqRel);
+        }
+    }
+
+    /// Entries the process has put in the SQ and the kernel not taken yet.
+    pub fn sq_pending(&self) -> u32 {
+        let tail = self.word(SQ_TAIL).load(Ordering::Acquire);
+        tail.wrapping_sub(*self.sq_head.lock())
+    }
+
+    /// Take up to `max` submissions off the SQ, in order. An index past the
+    /// SQ array is dropped and counted in `dropped`, as Linux does.
+    pub fn take_sqes(&self, max: u32) -> Vec<Sqe> {
+        let mut head = self.sq_head.lock();
+        let tail = self.word(SQ_TAIL).load(Ordering::Acquire);
+        let n = tail
+            .wrapping_sub(*head)
+            .min(max)
+            .min(self.layout.sq_entries);
+        let mut out = Vec::with_capacity(n as usize);
+        let mask = self.layout.sq_entries - 1;
+        for _ in 0..n {
+            let slot = *head & mask;
+            let idx = match self.layout.sq_array {
+                Some(arr) => self
+                    .rings
+                    .word(arr + slot as usize * 4)
+                    .load(Ordering::Relaxed),
+                None => slot,
+            };
+            *head = head.wrapping_add(1);
+            if idx >= self.layout.sq_entries {
+                self.word(SQ_DROPPED).fetch_add(1, Ordering::AcqRel);
+                continue;
+            }
+            let mut sqe = Sqe([0; 128]);
+            let size = self.layout.sqe_size;
+            self.sqes.read(idx as usize * size, &mut sqe.0[..size]);
+            out.push(sqe);
+        }
+        self.word(SQ_HEAD).store(*head, Ordering::Release);
+        drop(head);
+        if n > 0 {
+            self.sq_moved.notify();
+        }
+        out
+    }
+
+    /// CQEs the process has not reaped, overflowed ones included.
+    pub fn cq_ready(&self) -> u32 {
+        let cq = self.cq.lock();
+        let head = self.word(CQ_HEAD).load(Ordering::Acquire);
+        cq.tail.wrapping_sub(head) + cq.overflow.len() as u32
+    }
+
+    fn write_cqe(&self, cq: &mut CqState, cqe: &Cqe) -> bool {
+        let head = self.word(CQ_HEAD).load(Ordering::Acquire);
+        if cq.tail.wrapping_sub(head) >= self.layout.cq_entries {
+            return false;
+        }
+        let at = CQES + (cq.tail & (self.layout.cq_entries - 1)) as usize * self.layout.cqe_size;
+        let mut raw = [0u8; 32];
+        raw[0..8].copy_from_slice(&cqe.user_data.to_le_bytes());
+        raw[8..12].copy_from_slice(&cqe.res.to_le_bytes());
+        raw[12..16].copy_from_slice(&cqe.flags.to_le_bytes());
+        raw[16..24].copy_from_slice(&cqe.big[0].to_le_bytes());
+        raw[24..32].copy_from_slice(&cqe.big[1].to_le_bytes());
+        self.rings.write(at, &raw[..self.layout.cqe_size]);
+        cq.tail = cq.tail.wrapping_add(1);
+        self.word(CQ_TAIL).store(cq.tail, Ordering::Release);
+        true
+    }
+
+    /// Move what overflowed into the CQ, as much as fits now. Returns
+    /// whether anything moved.
+    pub fn flush_overflow(&self) -> bool {
+        let mut cq = self.cq.lock();
+        let mut moved = false;
+        while let Some(c) = cq.overflow.front().copied() {
+            if !self.write_cqe(&mut cq, &c) {
+                break;
+            }
+            cq.overflow.pop_front();
+            moved = true;
+        }
+        if cq.overflow.is_empty() {
+            self.sq_flags(0, IORING_SQ_CQ_OVERFLOW);
+        }
+        moved
+    }
+
+    /// Post one completion. `timeout` for a timeout's own, which a counting
+    /// timeout does not count; `async_` for one that did not complete inline
+    /// (what `IORING_REGISTER_EVENTFD_ASYNC` signals for).
+    pub fn post(&self, cqe: Cqe, timeout: bool, async_: bool) {
+        {
+            let mut cq = self.cq.lock();
+            let fits = cq.overflow.is_empty() && self.write_cqe(&mut cq, &cqe);
+            if !fits {
+                if cq.overflow.len() < OVERFLOW_MAX && cq.overflow.try_reserve(1).is_ok() {
+                    cq.overflow.push_back(cqe);
+                } else {
+                    self.word(CQ_OVERFLOW).fetch_add(1, Ordering::AcqRel);
+                }
+                self.sq_flags(IORING_SQ_CQ_OVERFLOW, 0);
+            }
+        }
+        if !timeout {
+            self.completions.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.cq_timeouts.fetch_add(1, Ordering::AcqRel);
+        }
+        let efd = self.eventfd.lock().clone();
+        if let Some((efd, only_async)) = efd {
+            let disabled =
+                self.word(CQ_FLAGS).load(Ordering::Acquire) & IORING_CQ_EVENTFD_DISABLED != 0;
+            if !disabled && (!only_async || async_) {
+                efd.signal(1);
+            }
+        }
+        self.posted.notify();
+        self.run_watchers();
+    }
+
+    /// Run `w` after every completion this ring posts, until it answers
+    /// that it is done or [`unwatch`](Self::unwatch) takes it away.
+    pub fn watch(&self, w: Watcher) -> u64 {
+        let id = self.next_watch.fetch_add(1, Ordering::Relaxed);
+        self.watchers.lock().push((id, w));
+        id
+    }
+
+    pub fn unwatch(&self, id: u64) {
+        self.watchers.lock().retain(|(i, _)| *i != id);
+    }
+
+    /// Run the watchers once per completion. Not reentrant: a watcher that
+    /// posts on this same ring (a ring polling itself) or another CPU's post
+    /// meanwhile asks for one more round instead of a nested one, so a
+    /// thousand polls of a ring on itself do not nest a thousand frames.
+    fn run_watchers(&self) {
+        if self.watchers.lock().is_empty() {
+            return;
+        }
+        loop {
+            if self.watching.swap(true, Ordering::AcqRel) {
+                self.watch_again.store(true, Ordering::Release);
+                return;
+            }
+            loop {
+                self.watch_again.store(false, Ordering::Release);
+                let ws: Vec<(u64, Watcher)> = self.watchers.lock().clone();
+                for (id, w) in ws {
+                    if w() {
+                        self.unwatch(id);
+                    }
+                }
+                if !self.watch_again.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            self.watching.store(false, Ordering::Release);
+            if !self.watch_again.load(Ordering::Acquire) {
+                return;
+            }
+        }
+    }
+
+    /// A number for the next request, in submission order.
+    pub fn seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::AcqRel)
+    }
+
+    pub fn add_inflight(&self, seq: u64, i: Arc<Inflight>) {
+        self.inflight.lock().insert(seq, i);
+    }
+
+    pub fn remove_inflight(&self, seq: u64) {
+        self.inflight.lock().remove(&seq);
+        self.posted.notify();
+    }
+
+    /// Whether a request submitted before `seq` is still running.
+    pub fn older_inflight(&self, seq: u64) -> bool {
+        self.inflight.lock().range(..seq).next().is_some()
+    }
+
+    /// The worker of process `pid`, made if there is none.
+    pub fn worker(&self, pid: u64) -> Arc<Worker> {
+        self.workers.lock().entry(pid).or_default().clone()
+    }
+
+    /// The ring is gone: cancel what runs, wake every worker so it ends.
+    pub fn shut_down(&self) {
+        self.closed.store(true, Ordering::Release);
+        let all: Vec<Arc<Inflight>> = self.inflight.lock().values().cloned().collect();
+        for i in all {
+            i.cancel(SILENT);
+        }
+        let workers: Vec<Arc<Worker>> = self.workers.lock().values().cloned().collect();
+        for w in workers {
+            w.queue.lock().clear();
+            w.notify.notify();
+        }
+        self.drain.lock().clear();
+        self.watchers.lock().clear();
+        self.files.lock().clear();
+        self.provided.lock().clear();
+        self.buf_rings.lock().clear();
+        *self.eventfd.lock() = None;
+        self.sq_moved.notify();
+        self.posted.notify();
+    }
+}
+
+/// An io_uring descriptor.
+pub struct IoUring {
+    base: KObjectBase,
+    pub ring: Arc<Ring>,
+}
+
+impl_kobject!(IoUring);
+
+impl IoUring {
+    pub fn new(ring: Arc<Ring>) -> Arc<Self> {
+        Arc::new(IoUring {
+            base: KObjectBase::new(),
+            ring,
+        })
+    }
+
+    /// The region a mapping at `offset` of `len` bytes maps: `EINVAL` for an
+    /// offset that names none and for a length past the region
+    /// (`io_uring_validate_mmap_request`).
+    fn region(&self, offset: usize, len: usize) -> LxResult<Arc<VmObject>> {
+        let fits = |mem: &RingMem| {
+            if len > mem.len().div_ceil(PAGE) * PAGE {
+                Err(LxError::EINVAL)
+            } else {
+                Ok(mem.vmo().clone())
+            }
+        };
+        let off = offset as u64;
+        match off {
+            IORING_OFF_SQ_RING | IORING_OFF_CQ_RING => fits(&self.ring.rings),
+            IORING_OFF_SQES => fits(&self.ring.sqes),
+            _ if off & IORING_OFF_MMAP_MASK == IORING_OFF_PBUF_RING => {
+                // A buffer ring the kernel made (`IOU_PBUF_RING_MMAP`).
+                let bgid = ((off & !IORING_OFF_MMAP_MASK) >> IORING_OFF_PBUF_SHIFT) as u16;
+                let rings = self.ring.buf_rings.lock();
+                match rings.get(&bgid).map(|b| &b.mem) {
+                    Some(BufMem::Kernel(m)) => fits(m),
+                    _ => Err(LxError::EINVAL),
+                }
+            }
+            _ => Err(LxError::EINVAL),
+        }
+    }
+}
+
+impl Drop for IoUring {
+    fn drop(&mut self) {
+        self.ring.shut_down();
+    }
+}
+
+#[async_trait]
+impl FileLike for IoUring {
+    fn flags(&self) -> OpenFlags {
+        OpenFlags::RDWR
+    }
+
+    fn link_name(&self) -> String {
+        String::from("anon_inode:[io_uring]")
+    }
+
+    fn fdinfo(&self) -> String {
+        let r = &self.ring;
+        alloc::format!(
+            "SqMask:\t{:#x}\nSqHead:\t{}\nSqTail:\t{}\nCqMask:\t{:#x}\nCqHead:\t{}\nCqTail:\t{}\n",
+            r.layout.sq_entries - 1,
+            r.word(SQ_HEAD).load(Ordering::Relaxed),
+            r.word(SQ_TAIL).load(Ordering::Relaxed),
+            r.layout.cq_entries - 1,
+            r.word(CQ_HEAD).load(Ordering::Relaxed),
+            r.word(CQ_TAIL).load(Ordering::Relaxed),
+        )
+    }
+
+    fn set_flags(&self, _f: OpenFlags) -> LxResult {
+        Ok(())
+    }
+
+    async fn read(&self, _buf: &mut [u8]) -> LxResult<usize> {
+        Err(LxError::EINVAL)
+    }
+
+    fn write(&self, _buf: &[u8]) -> LxResult<usize> {
+        Err(LxError::EINVAL)
+    }
+
+    async fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> LxResult<usize> {
+        Err(LxError::EINVAL)
+    }
+
+    /// `io_uring_poll`: readable while the CQ holds something, writable
+    /// while the SQ has room.
+    fn poll(&self, _events: PollEvents) -> LxResult<PollStatus> {
+        let r = &self.ring;
+        Ok(PollStatus {
+            read: r.cq_ready() > 0,
+            write: r.sq_pending() < r.layout.sq_entries,
+            error: false,
+            hangup: false,
+        })
+    }
+
+    async fn async_poll(&self, events: PollEvents) -> LxResult<PollStatus> {
+        loop {
+            let seen = self.ring.posted.gen();
+            let st = self.poll(events)?;
+            if (events.wants_read() && st.read) || (events.wants_write() && st.write) {
+                return Ok(st);
+            }
+            crate::process::interruptible(self.ring.posted.changed(seen)).await?;
+        }
+    }
+
+    fn subscribe_readiness(
+        &self,
+        events: PollEvents,
+        waker: &Waker,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let seen = self.ring.posted.gen();
+        if let Ok(st) = self.poll(events) {
+            if (events.wants_read() && st.read) || (events.wants_write() && st.write) {
+                waker.wake_by_ref();
+                return Some(crate::sync::ReadinessSub::noop());
+            }
+        }
+        if self.ring.posted.register(seen, waker) {
+            waker.wake_by_ref();
+        }
+        Some(crate::sync::ReadinessSub::noop())
+    }
+
+    fn get_vmo(&self, offset: usize, len: usize) -> LxResult<Arc<VmObject>> {
+        self.region(offset, len)
+    }
+
+    fn get_vmo_shared(&self, offset: usize, len: usize) -> LxResult<(Arc<VmObject>, usize)> {
+        Ok((self.region(offset, len)?, 0))
+    }
+}
+
+/// `IORING_REGISTER_RING_FDS`: io_uring descriptors a process reaches by
+/// index (`IORING_ENTER_REGISTERED_RING`), held whether or not their numbers
+/// stay open. Linux keeps them per task; here they are per process, which
+/// differs only for a ring registered by one thread and used by another.
+#[derive(Default)]
+pub struct RegisteredRings(Mutex<BTreeMap<u32, Arc<IoUring>>>);
+
+/// `IO_RINGFD_REG_MAX`.
+pub const RINGFD_REG_MAX: u32 = 16;
+
+impl RegisteredRings {
+    pub fn get(&self, idx: u32) -> Option<Arc<IoUring>> {
+        self.0.lock().get(&idx).cloned()
+    }
+    /// Put `ring` at `idx`, or at the first free index when `idx` is `None`.
+    pub fn insert(&self, idx: Option<u32>, ring: Arc<IoUring>) -> LxResult<u32> {
+        let mut m = self.0.lock();
+        let at = match idx {
+            Some(i) if i < RINGFD_REG_MAX => {
+                if m.contains_key(&i) {
+                    return Err(LxError::EBUSY);
+                }
+                i
+            }
+            Some(_) => return Err(LxError::EINVAL),
+            None => (0..RINGFD_REG_MAX)
+                .find(|i| !m.contains_key(i))
+                .ok_or(LxError::EBUSY)?,
+        };
+        m.insert(at, ring);
+        Ok(at)
+    }
+    pub fn remove(&self, idx: u32) -> Option<Arc<IoUring>> {
+        self.0.lock().remove(&idx)
+    }
+    pub fn clear(&self) {
+        let old = core::mem::take(&mut *self.0.lock());
+        drop(old);
+    }
+}
+
+/// Registered files used by descriptor number: while an operation on a
+/// registered file runs through the ordinary syscall code, which looks files
+/// up by number, the file is reachable under a number of its own from
+/// [`FIXED_FD_BASE`] up, for the process that runs it and for no other.
+pub const FIXED_FD_BASE: i32 = 0x7f00_0000;
+
+struct Alias {
+    proc: usize,
+    file: Arc<dyn FileLike>,
+}
+
+lazy_static! {
+    static ref ALIASES: Mutex<BTreeMap<i32, Alias>> = Mutex::new(BTreeMap::new());
+}
+
+static NEXT_ALIAS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a number is one of the [`FIXED_FD_BASE`] ones.
+#[inline]
+pub fn is_alias(fd: FileDesc) -> bool {
+    i32::from(fd) >= FIXED_FD_BASE
+}
+
+/// The file under alias `fd` for the process at `proc`.
+pub fn alias_lookup(proc: usize, fd: FileDesc) -> Option<Arc<dyn FileLike>> {
+    let a = ALIASES.lock();
+    a.get(&i32::from(fd))
+        .filter(|a| a.proc == proc)
+        .map(|a| a.file.clone())
+}
+
+/// A number for `file` in process `proc` until the guard goes.
+pub struct AliasGuard(i32);
+
+impl AliasGuard {
+    pub fn new(proc: usize, file: Arc<dyn FileLike>) -> Self {
+        let mut a = ALIASES.lock();
+        loop {
+            let n =
+                FIXED_FD_BASE + (NEXT_ALIAS.fetch_add(1, Ordering::Relaxed) & 0x00ff_ffff) as i32;
+            if let alloc::collections::btree_map::Entry::Vacant(e) = a.entry(n) {
+                e.insert(Alias { proc, file });
+                return AliasGuard(n);
+            }
+        }
+    }
+    pub fn fd(&self) -> FileDesc {
+        FileDesc::from(self.0)
+    }
+}
+
+impl Drop for AliasGuard {
+    fn drop(&mut self) {
+        ALIASES.lock().remove(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_uapi_structs_have_their_sizes() {
+        assert_eq!(core::mem::size_of::<RingOffsets>(), 40);
+        assert_eq!(core::mem::size_of::<IoUringParams>(), 120);
+    }
+
+    #[test]
+    fn the_layout_puts_the_array_after_the_cqes() {
+        let l = Layout::new(8, 16, 0);
+        assert_eq!(l.sq_array, Some(CQES + 16 * 16));
+        assert_eq!(l.rings_len, CQES + 16 * 16 + 8 * 4);
+        assert_eq!(l.sqes_len, 8 * 64);
+        let l = Layout::new(
+            8,
+            16,
+            IORING_SETUP_SQE128 | IORING_SETUP_CQE32 | IORING_SETUP_NO_SQARRAY,
+        );
+        assert_eq!(l.sq_array, None);
+        assert_eq!(l.rings_len, CQES + 16 * 32);
+        assert_eq!(l.sqes_len, 8 * 128);
+    }
+
+    #[test]
+    fn a_notify_wakes_only_after_it_moves() {
+        let n = Notify::default();
+        let seen = n.gen();
+        let w = futures::task::noop_waker();
+        assert!(!n.register(seen, &w));
+        n.notify();
+        assert!(n.register(seen, &w));
+    }
+}

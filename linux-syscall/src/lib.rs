@@ -725,6 +725,15 @@ impl Syscall<'_> {
             }
             Sys::EVENTFD2 => self.sys_eventfd2(a0 as u32, a1),
             Sys::IO_SETUP => self.sys_io_setup(a0 as u32, a1.into()),
+            Sys::IO_URING_SETUP => self.sys_io_uring_setup(a0 as u32, a1.into()).await,
+            Sys::IO_URING_ENTER => {
+                self.sys_io_uring_enter(a0, a1 as u32, a2 as u32, a3 as u32, a4, a5)
+                    .await
+            }
+            Sys::IO_URING_REGISTER => {
+                self.sys_io_uring_register(a0, a1 as u32, a2, a3 as u32)
+                    .await
+            }
             Sys::IO_DESTROY => self.sys_io_destroy(a0),
             Sys::IO_SUBMIT => self.sys_io_submit(a0, a1 as isize, a2).await,
             Sys::IO_CANCEL => self.sys_io_cancel(a0, a1, a2),
