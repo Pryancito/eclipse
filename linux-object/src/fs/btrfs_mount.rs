@@ -593,7 +593,9 @@ impl BtrfsMountFs {
             off += n as u64;
             done += n;
         }
-        Ok(())
+        // The write happened when it went into the buffer, and `stat` has
+        // said so since (generic/392, 474 compare it across a shutdown).
+        fs.stamp_write_time(pw.ino, pw.at).map_err(map_err)
     }
 
     /// Flush the buffer iff it belongs to `ino`.

@@ -12,6 +12,7 @@ use crate::volume::Volume;
 use crate::{Error, Result};
 
 mod flags;
+mod times;
 mod trim;
 mod xattr;
 pub use flags::*;
