@@ -721,6 +721,9 @@ fn mount_fs_in(
         None => {
             let backend = MountBackend::from_inode(source_inode).map_err(|_| LxError::ENOTBLK)?;
             let fs = open_filesystem(backend, fstype, read_only, data)?;
+            if let Some((o, _)) = &btrfs_opts {
+                super::btrfs_opts::apply_space_cache(&fs, o)?;
+            }
             if let Some(d) = disk {
                 note_opened(d, fstype, read_only, &fs);
             }

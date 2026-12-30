@@ -13,7 +13,9 @@ use crate::{Error, Result};
 
 pub mod balance;
 pub mod compress;
+mod backref;
 mod defrag;
+pub mod encoded;
 mod flags;
 mod inline;
 mod prealloc;
@@ -130,6 +132,9 @@ pub struct Btrfs {
     next_ino: alloc::collections::BTreeMap<u64, u64>,
     /// The mount's `compress=` (`compress::Compression`): off unless asked.
     pub(crate) compression: Option<compress::Compression>,
+    /// The algorithm and level a `defrag -c` in progress writes with
+    /// (`inode->defrag_compress`): above the file's and the mount's.
+    pub(crate) defrag_compress: Option<(u8, u8)>,
     pub(crate) generation: u64,
     pub(crate) read_only: bool,
     /// Quota groups, when quotas are on (`crate::qgroup`).
@@ -192,30 +197,11 @@ const MAX_SYMLINK_LEN: u64 = 4096;
 /// `ram_bytes` is what the extent item claims the result is, and doubles as
 /// the output ceiling: a stream that wants to produce more than its own item
 /// admits to is not something we should be allocating for.
-fn inflate(compression: u8, src: &[u8], ram_bytes: u64) -> Result<Vec<u8>> {
+fn inflate(compression: u8, src: &[u8], ram_bytes: u64, sectorsize: usize) -> Result<Vec<u8>> {
     if ram_bytes > MAX_COMPRESSED_EXTENT {
         return Err(Error::Corrupt("compressed extent too large"));
     }
-    match compression {
-        COMPRESS_ZLIB => {
-            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(src, ram_bytes as usize)
-                .map_err(|e| {
-                    warn!(
-                        "btrfs: zlib inflate failed: {:?} ({} compressed bytes, {} expected)",
-                        e.status,
-                        src.len(),
-                        ram_bytes,
-                    );
-                    Error::Corrupt("zlib inflate failed")
-                })
-        }
-        // Both carry an incompat flag, so `Volume::open` already refused the
-        // mount; this arm only exists so that a hand-built item cannot reach
-        // the `_` arm and be reported as corruption.
-        COMPRESS_LZO => Err(Error::Unsupported("lzo-compressed extent")),
-        COMPRESS_ZSTD => Err(Error::Unsupported("zstd-compressed extent")),
-        _ => Err(Error::Corrupt("unknown extent compression")),
-    }
+    crate::codec::unpack(compression, src, ram_bytes as usize, sectorsize)
 }
 
 struct ReadCacheEntry {
@@ -264,6 +250,7 @@ impl Btrfs {
             next_ino: Default::default(),
             generation,
             compression: None,
+            defrag_compress: None,
             read_only,
             quota: None,
             fst_enabled: false,
@@ -2342,7 +2329,7 @@ impl Btrfs {
                 // offset 0, so the decompressed buffer is indexed by file
                 // offset directly. They are at most one sector, so there is
                 // nothing worth caching.
-                let plain = inflate(compression, &raw[data_off..], ram_bytes)?;
+                let plain = inflate(compression, &raw[data_off..], ram_bytes, self.vol.sectorsize)?;
                 let lo = offset.max(file_off) as usize;
                 let hi = (end as usize).min(plain.len());
                 if lo < hi {
@@ -2382,7 +2369,7 @@ impl Btrfs {
                     }
                     let mut raw_extent = alloc::vec![0u8; disk_num_bytes as usize];
                     self.vol.read_logical(disk_bytenr, &mut raw_extent)?;
-                    let data = inflate(compression, &raw_extent, ram_bytes)?;
+                    let data = inflate(compression, &raw_extent, ram_bytes, self.vol.sectorsize)?;
                     self.decompressed = Some(DecompressedExtent {
                         epoch,
                         disk_bytenr,

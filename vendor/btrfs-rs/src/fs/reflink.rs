@@ -698,8 +698,20 @@ impl Btrfs {
             if let Some((0, FileExtent::Inline { .. }, _)) =
                 self.extents_in_range(dst, 0, 1)?.first()
             {
-                let size = di.size;
-                self.ensure_coverage(dst, &mut di, size, 0, 0)?;
+                // One with checksums gets them on its new extent too
+                // (btrfs/149: "some csum missing" otherwise).
+                let done = if di.flags & INODE_NODATASUM == 0 && self.writes_csummed(dst, &di)? {
+                    let mut head =
+                        alloc::vec![0u8; di.size.min(self.vol.sectorsize as u64) as usize];
+                    self.read(dst, 0, &mut head)?;
+                    self.csummed_write(dst, &mut di, 0, &head)?
+                } else {
+                    false
+                };
+                if !done {
+                    let size = di.size;
+                    self.ensure_coverage(dst, &mut di, size, 0, 0)?;
+                }
                 self.write_inode(dst, &di)?;
             }
         }
