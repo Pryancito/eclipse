@@ -1,0 +1,114 @@
+//! `MSG_ZEROCOPY` sends and the `MSG_ERRQUEUE` that tells of them on IP
+//! sockets (`ip_recv_error`), and reads into buffers that cannot be
+//! written.
+
+use super::*;
+use linux_object::net::MsgHdr;
+
+/// A read from a socket into `len` bytes at `addr`: `Ok` when they can
+/// be written (or there are none), else the read's error. Linux copies out
+/// of the queue and faults on the copy, so the bytes stay there for the
+/// next read: `EFAULT` once something can be read, and until then what any
+/// read waits for (`EAGAIN` when it does not wait;
+/// `syscall-invalid-buf-ptr.pkt`). Consumed first, they were lost, and the
+/// next read waited for bytes that had come.
+pub(crate) async fn recv_buf_ok(
+    file_like: &Arc<dyn FileLike>,
+    addr: usize,
+    len: usize,
+    dontwait: bool,
+) -> LxResult<()> {
+    if len == 0 || file_like.as_socket().is_err() {
+        return Ok(());
+    }
+    if kernel_hal::user::user_range_ok_to_write(addr, len) {
+        return Ok(());
+    }
+    let status = file_like.poll(PollEvents::IN)?;
+    if !(status.read || status.error || status.hangup) {
+        if dontwait || file_like.flags().contains(OpenFlags::NON_BLOCK) {
+            return Err(LxError::EAGAIN);
+        }
+        file_like.async_poll(PollEvents::IN).await?;
+    }
+    Err(LxError::EFAULT)
+}
+
+/// `MSG_ERRQUEUE`.
+const MSG_ERRQUEUE: usize = 0x2000;
+
+impl Syscall<'_> {
+    /// `MSG_ZEROCOPY` on a socket that takes it: a send that queued
+    /// something is told of once the peer has it (`tcp_sendmsg_locked`
+    /// gives it its number only then).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn send_opening(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        data: &[u8],
+        endpoint: Option<Endpoint>,
+        mode: SendMode,
+        flags: usize,
+        fds: &mut Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
+    ) -> SysResult {
+        const MSG_ZEROCOPY: usize = 0x400_0000;
+        let sent = self
+            .send_opening_now(file_like, data, endpoint, mode, flags, fds, creds)
+            .await;
+        if flags & MSG_ZEROCOPY != 0 && matches!(sent, Ok(n) if n > 0) {
+            file_like.as_socket()?.send_zerocopy();
+        }
+        sent
+    }
+
+    /// `recvmsg` with `MSG_ERRQUEUE` on an IPv4 or IPv6 socket
+    /// (`ip_recv_error`): the error queue's oldest, as a control message
+    /// and no bytes; `EAGAIN` when it is empty. `None` for any other
+    /// `recvmsg`.
+    pub(super) fn recv_errqueue(
+        &self,
+        socket: &dyn Socket,
+        msg_addr: Option<usize>,
+        hdr: &mut MsgHdr,
+        cmsg: CmsgLayout,
+        flags: usize,
+        rec: &mut [usize; 3],
+    ) -> Option<SysResult> {
+        if flags & MSG_ERRQUEUE == 0 || !matches!(socket.so_domain(), Some(2) | Some(10)) {
+            return None;
+        }
+        Some(self.recv_errqueue_now(socket, msg_addr, hdr, cmsg, rec))
+    }
+
+    fn recv_errqueue_now(
+        &self,
+        socket: &dyn Socket,
+        msg_addr: Option<usize>,
+        hdr: &mut MsgHdr,
+        cmsg: CmsgLayout,
+        rec: &mut [usize; 3],
+    ) -> SysResult {
+        let Some((level, typ, bytes)) = socket.recv_err() else {
+            return Err(LxError::EAGAIN);
+        };
+        let room = if hdr.msg_control.is_null() {
+            0
+        } else {
+            hdr.msg_controllen
+        };
+        let mut ctl = RecvControl::new(cmsg, room);
+        ctl.put(level, typ, &bytes);
+        if !ctl.buf.is_empty() {
+            hdr.msg_control.write_array(&ctl.buf)?;
+        }
+        let ctrunc = if ctl.ctrunc { MSG_CTRUNC } else { 0 };
+        let msg_flags = MSG_ERRQUEUE as i32 | ctrunc;
+        (rec[1], rec[2]) = (ctl.used, msg_flags as usize);
+        if let Some(m) = msg_addr {
+            self.write_msg_controllen(m, ctl.used)?;
+            self.write_msg_flags(m, msg_flags)?;
+        }
+        Ok(0)
+    }
+}

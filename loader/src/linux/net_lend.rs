@@ -23,7 +23,9 @@
 //!   turn: it gives the kernel its messages -- `OP_RX`, a receive slot the
 //!   borrower has read; `OP_TX`, a frame to send, which goes to the card
 //!   there and then -- and takes the kernel's: `OP_TX`, the card has that
-//!   frame and the slot is free; `OP_RX`, a frame is in that receive slot.
+//!   frame and the slot is free; `OP_RX`, a frame is in that receive slot
+//!   (or ends there, after the `OP_RX_PART`s of the slots it began in, for
+//!   one longer than a slot, which only a TUN card brings).
 //!
 //! A frame the card has no room for waits here and goes out when the card
 //! says it is through with something (an interrupt), or at the next look at
@@ -48,8 +50,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use core::time::Duration;
-use kernel_hal::drivers::net::lent::frame_len_ok;
 use kernel_hal::drivers::net::lent::FrameTaker;
+use kernel_hal::drivers::net::lent::{frame_len_ok, MAX_FRAME};
 use kernel_hal::drivers::prelude::{Device, DeviceError};
 use kernel_hal::drivers::scheme::NetScheme;
 use kernel_hal::user::{UserInPtr, UserOutPtr};
@@ -58,7 +60,9 @@ use zircon_object::object::*;
 use zircon_object::task::Process;
 use zircon_object::{ZxError, ZxResult};
 
-use super::net_wire::{decode, encode, MAX_TX_SLOTS, NET_MSG, OP_RX, OP_TX, SLOT};
+use super::net_wire::{
+    decode, encode, MAX_LONG_FRAME, MAX_TX_SLOTS, NET_MSG, OP_RX, OP_RX_PART, OP_TX, SLOT,
+};
 
 /// [`ECLIPSE_NET_LENT_TURN`](super::ECLIPSE_NET_LENT_TURN) flag: sleep
 /// until there is a message to answer with.
@@ -260,6 +264,19 @@ pub(super) enum Answer {
     Sent(u32),
     /// A frame for this receive slot.
     Frame(u32, Vec<u8>),
+    /// A frame longer than a slot, for these receive slots in order.
+    Parts(Vec<u32>, Vec<u8>),
+}
+
+/// How many receive slots a frame of `len` bytes takes: one for any a card
+/// brings, and one per [`MAX_FRAME`] bytes for the longer ones a TUN card
+/// has from its program; `None` for one no borrower is given.
+fn parts_of(len: usize) -> Option<usize> {
+    if frame_len_ok(len) {
+        Some(1)
+    } else {
+        (len <= MAX_LONG_FRAME).then(|| len.div_ceil(MAX_FRAME))
+    }
 }
 
 /// A card of the kernel's that a process has borrowed.
@@ -323,7 +340,8 @@ impl LentCard {
     /// A frame from the card.
     fn arrived(&self, frame: Vec<u8>) {
         let mut state = self.state.lock();
-        if frame_len_ok(frame.len()) && state.incoming.len() < RX_BACKLOG {
+        let fits = parts_of(frame.len()).is_some_and(|n| n <= self.rx_slots);
+        if fits && state.incoming.len() < RX_BACKLOG {
             state.incoming.push_back(frame);
         } else {
             state.dropped += 1;
@@ -462,11 +480,31 @@ impl LentCard {
 
     /// The next thing to tell the borrower: a transmit slot that is free
     /// again, or with `frames` a frame for a receive slot.
-    pub(super) fn next(&self, frames: bool) -> Option<Answer> {
+    pub(super) fn next(&self, frames: bool, room: usize) -> Option<Answer> {
         let mut state = self.state.lock();
         if let Some(slot) = state.tx_done.pop_front() {
             state.tx_busy &= !(1 << slot);
             return Some(Answer::Sent(slot));
+        }
+        let parts = state
+            .incoming
+            .front()
+            .and_then(|f| parts_of(f.len()))
+            .unwrap_or(1);
+        if frames && parts > 1 {
+            // All its slots at once, and all its messages in this turn; or it
+            // waits for a turn with them.
+            if state.rx_free.len() < parts || room < parts {
+                return None;
+            }
+            let at = state.rx_free.len() - parts;
+            let slots: Vec<u32> = state.rx_free.drain(at..).rev().collect();
+            for &slot in &slots {
+                state.rx_held[slot as usize] = true;
+            }
+            let frame = state.incoming.pop_front().expect("not empty");
+            state.handed += 1;
+            return Some(Answer::Parts(slots, frame));
         }
         if frames && !state.incoming.is_empty() {
             if let Some(slot) = state.rx_free.pop() {
@@ -497,7 +535,10 @@ impl LentCard {
         // A look owed is something too: the interrupt that owes it may have
         // come between that turn's look and this.
         let ready = !state.tx_done.is_empty()
-            || (!state.incoming.is_empty() && !state.rx_free.is_empty())
+            || state
+                .incoming
+                .front()
+                .is_some_and(|f| state.rx_free.len() >= parts_of(f.len()).unwrap_or(1))
             || self.owed.load(Ordering::Acquire);
         if ready {
             self.base.signal_set(Signal::READABLE);
@@ -867,7 +908,8 @@ impl Turn {
                 slots = UserWindow::checked(self.card.window, self.card.rx_slots * SLOT, true);
             }
             while out.len() < self.room * NET_MSG {
-                match self.card.next(frames) {
+                let room = self.room - out.len() / NET_MSG;
+                match self.card.next(frames, room) {
                     Some(Answer::Sent(slot)) => out.push(encode(OP_TX, slot, 0, 0)),
                     Some(Answer::Frame(slot, frame)) => {
                         let at = slot as usize * SLOT;
@@ -878,6 +920,25 @@ impl Turn {
                             return Err(ZxError::INVALID_ARGS);
                         }
                         out.push(encode(OP_RX, slot, frame.len() as u32, 0));
+                    }
+                    Some(Answer::Parts(parts, frame)) => {
+                        let mut put = true;
+                        let last = parts.len() - 1;
+                        for (i, (&slot, piece)) in
+                            parts.iter().zip(frame.chunks(MAX_FRAME)).enumerate()
+                        {
+                            let at = slot as usize * SLOT;
+                            put &= slots.as_ref().is_some_and(|slots| slots.put(at, piece));
+                            let op = if i == last { OP_RX } else { OP_RX_PART };
+                            out.push(encode(op, slot, piece.len() as u32, 0));
+                        }
+                        if !put {
+                            for &slot in &parts {
+                                self.card.unheld(slot);
+                            }
+                            self.card.tell();
+                            return Err(ZxError::INVALID_ARGS);
+                        }
                     }
                     None => break,
                 }
@@ -1037,18 +1098,24 @@ mod tests {
         let wire = Wire::with_room(0);
         let card = lent(&wire, 2, 1);
         assert!(!ready(&card));
-        assert_eq!(card.next(true), None);
+        assert_eq!(card.next(true, usize::MAX), None);
         for mark in 1..=3 {
             card.arrived(frame(mark, 60));
         }
         assert!(ready(&card));
         // A turn that takes no frames is told of none.
-        assert_eq!(card.next(false), None);
-        assert_eq!(card.next(true), Some(Answer::Frame(0, frame(1, 60))));
-        assert_eq!(card.next(true), Some(Answer::Frame(1, frame(2, 60))));
+        assert_eq!(card.next(false, usize::MAX), None);
+        assert_eq!(
+            card.next(true, usize::MAX),
+            Some(Answer::Frame(0, frame(1, 60)))
+        );
+        assert_eq!(
+            card.next(true, usize::MAX),
+            Some(Answer::Frame(1, frame(2, 60)))
+        );
         // Both slots are with the borrower: the third frame waits, and
         // nobody is called for it.
-        assert_eq!(card.next(true), None);
+        assert_eq!(card.next(true, usize::MAX), None);
         assert!(!ready(&card));
         // A slot given back is where it goes.
         //
@@ -1060,8 +1127,36 @@ mod tests {
         // `zircon-gateway` on and with it this file.
         card.given((OP_RX, 1, 0, 0), None::<&[u8]>);
         assert!(ready(&card));
-        assert_eq!(card.next(true), Some(Answer::Frame(1, frame(3, 60))));
+        assert_eq!(
+            card.next(true, usize::MAX),
+            Some(Answer::Frame(1, frame(3, 60)))
+        );
         assert!(!ready(&card));
+    }
+
+    #[test]
+    fn a_frame_longer_than_a_slot_takes_all_its_slots_at_once() {
+        let wire = Wire::with_room(0);
+        let card = lent(&wire, 3, 1);
+        let big = frame(7, 2 * MAX_FRAME + 100);
+        card.arrived(big.clone());
+        card.arrived(frame(8, 60));
+        // Not in a turn with room for fewer messages than its parts.
+        assert_eq!(card.next(true, 2), None);
+        assert_eq!(
+            card.next(true, 3),
+            Some(Answer::Parts(alloc::vec![0, 1, 2], big))
+        );
+        assert_eq!(card.next(true, usize::MAX), None);
+        card.given((OP_RX, 1, 0, 0), None::<&[u8]>);
+        assert_eq!(
+            card.next(true, usize::MAX),
+            Some(Answer::Frame(1, frame(8, 60)))
+        );
+        // One longer than all the slots never comes.
+        card.arrived(frame(9, 3 * MAX_FRAME + 1));
+        assert!(!ready(&card));
+        assert_eq!(card.dropped(), 1);
     }
 
     #[test]
@@ -1074,14 +1169,23 @@ mod tests {
         card.arrived(frame(1, 60));
         card.arrived(frame(2, 60));
         card.arrived(frame(3, 60));
-        assert_eq!(card.next(true), Some(Answer::Frame(0, frame(1, 60))));
-        assert_eq!(card.next(true), Some(Answer::Frame(1, frame(2, 60))));
+        assert_eq!(
+            card.next(true, usize::MAX),
+            Some(Answer::Frame(0, frame(1, 60)))
+        );
+        assert_eq!(
+            card.next(true, usize::MAX),
+            Some(Answer::Frame(1, frame(2, 60)))
+        );
         // Given back twice: one frame goes there, not two.
         card.given((OP_RX, 0, 0, 0), None::<&[u8]>);
         card.given((OP_RX, 0, 0, 0), None::<&[u8]>);
-        assert_eq!(card.next(true), Some(Answer::Frame(0, frame(3, 60))));
+        assert_eq!(
+            card.next(true, usize::MAX),
+            Some(Answer::Frame(0, frame(3, 60)))
+        );
         card.arrived(frame(4, 60));
-        assert_eq!(card.next(true), None);
+        assert_eq!(card.next(true, usize::MAX), None);
     }
 
     #[test]
@@ -1096,8 +1200,8 @@ mod tests {
         assert_eq!(*wire.sent.lock(), [frame(7, 100)]);
         assert!(ready(&card));
         // A turn that takes no frames is still told of its slots.
-        assert_eq!(card.next(false), Some(Answer::Sent(3)));
-        assert_eq!(card.next(false), None);
+        assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(3)));
+        assert_eq!(card.next(false, usize::MAX), None);
         assert!(!ready(&card));
         // And the slot can be used again.
         put(&card, &mut window, 3, 8, 60);
@@ -1115,8 +1219,8 @@ mod tests {
         card.flush();
         // One went; the other waits, and its slot is not free.
         assert_eq!(*wire.sent.lock(), [frame(0, 60)]);
-        assert_eq!(card.next(false), Some(Answer::Sent(0)));
-        assert_eq!(card.next(false), None);
+        assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(0)));
+        assert_eq!(card.next(false, usize::MAX), None);
         // What waits was copied: the borrower may write over its slot.
         put(&card, &mut window, 1, 0xee, 60);
         // A slot whose frame waits cannot be given again.
@@ -1132,9 +1236,9 @@ mod tests {
             *wire.sent.lock(),
             [frame(0, 60), frame(1, 60), frame(2, 60)]
         );
-        assert_eq!(card.next(false), Some(Answer::Sent(1)));
-        assert_eq!(card.next(false), Some(Answer::Sent(2)));
-        assert_eq!(card.next(false), None);
+        assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(1)));
+        assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(2)));
+        assert_eq!(card.next(false, usize::MAX), None);
     }
 
     #[test]
@@ -1149,7 +1253,7 @@ mod tests {
         card.given((7, 0, 60, 16), at);
         card.flush();
         assert!(wire.sent.lock().is_empty());
-        assert_eq!(card.next(false), None);
+        assert_eq!(card.next(false, usize::MAX), None);
         // A slot the kernel has, with a length or a place that does not fit
         // in it: nothing is sent, and the slot comes back each time, as for
         // a frame the card refuses. The borrower reuses a slot only once
@@ -1160,16 +1264,16 @@ mod tests {
             card.flush();
             assert!(wire.sent.lock().is_empty());
             assert_eq!(
-                card.next(false),
+                card.next(false, usize::MAX),
                 Some(Answer::Sent(0)),
                 "slot 0 kept for {len}+{off}"
             );
-            assert_eq!(card.next(false), None);
+            assert_eq!(card.next(false, usize::MAX), None);
         }
         // And it is free: a good frame in it goes.
         card.given((OP_TX, 0, 60, 16), at);
         assert_eq!(*wire.sent.lock(), [frame(1, 60)]);
-        assert_eq!(card.next(false), Some(Answer::Sent(0)));
+        assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(0)));
         wire.sent.lock().clear();
         // A frame that cannot be read is not sent, and its slot comes back:
         // no window, or one too short for the slot.
@@ -1177,8 +1281,8 @@ mod tests {
         card.given((OP_TX, 0, 60, 16), Some(&window[..SLOT + 40]));
         card.flush();
         assert!(wire.sent.lock().is_empty());
-        assert_eq!(card.next(false), Some(Answer::Sent(1)));
-        assert_eq!(card.next(false), Some(Answer::Sent(0)));
+        assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(1)));
+        assert_eq!(card.next(false, usize::MAX), Some(Answer::Sent(0)));
     }
 
     #[test]
@@ -1193,7 +1297,10 @@ mod tests {
         card.arrived(Vec::new());
         card.arrived(frame(0, 1515));
         assert_eq!(card.dropped(), 7);
-        assert_eq!(card.next(true), Some(Answer::Frame(0, frame(0, 60))));
+        assert_eq!(
+            card.next(true, usize::MAX),
+            Some(Answer::Frame(0, frame(0, 60)))
+        );
     }
 
     #[test]

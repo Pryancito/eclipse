@@ -13,6 +13,14 @@ use alloc::sync::Arc;
 pub(super) const NET_MSG: usize = 16;
 pub(super) const OP_RX: u32 = 1;
 pub(super) const OP_TX: u32 = 2;
+/// To the borrower: the first part of a frame longer than a slot is in this
+/// receive slot; the next `OP_RX_PART`s and the `OP_RX` after them hold the
+/// rest, in order (a packet a program wrote into a TUN card, which needs no
+/// MTU).
+pub(super) const OP_RX_PART: u32 = 3;
+/// The longest frame a borrower is given: an IP packet of 64 KiB and its
+/// Ethernet header, in parts of a card's longest frame.
+pub(super) const MAX_LONG_FRAME: usize = 65535 + 14;
 /// A slot of the window: a frame and the card's header, with room.
 pub(super) const SLOT: usize = 2048;
 /// The most transmit slots: one bit each in a `u32`.

@@ -15,6 +15,9 @@ use crate::wire::Segment;
 /// What a connection keeps of Fast Open.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Fo {
+    /// A writer waits for the connection (`sk_write_pending`): the
+    /// SYN-ACK is not answered at once, its ACK goes with the data.
+    pub write_pending: bool,
     /// The bytes at the front of what was written that the first SYN
     /// carries.
     pub(super) syn_len: usize,
@@ -77,6 +80,12 @@ impl Conn {
             c.fo.syn_data = true;
         }
         c
+    }
+
+    /// The send that opens the connection waits for it
+    /// (`sk_write_pending`).
+    pub fn set_write_pending(&mut self, waits: bool) {
+        self.fo.write_pending = waits;
     }
 
     /// A child of a listener that takes the data of its SYN at once:

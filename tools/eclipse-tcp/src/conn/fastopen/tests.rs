@@ -271,3 +271,40 @@ fn an_echo_of_a_time_never_said_resets() {
     assert_eq!((o[0].flags, o[0].seq), (RST, Seq(ISS + 1)));
     assert_eq!(c.state(), State::SynSent);
 }
+
+/// `client/simultaneous-fast-open.pkt`: SYNs with data cross; the
+/// SYN-ACK of all we sent ends the handshake, its SYN D-SACKed.
+#[test]
+fn crossed_syns_with_data() {
+    let cookie = vec![0xab, 0xcd, 0x12, 0x34];
+    let data = vec![7u8; 1000];
+    let mut c = Conn::connect_fastopen(cfg(), Seq(ISS), t(0), Some((cookie, false)), &data);
+    let syn = outs(&mut c, t(0));
+    assert_eq!(syn[0].len(), 1000);
+    let opts = Options {
+        mss: Some(1040),
+        sack_perm: true,
+        wscale: Some(6),
+        fastopen: Some(vec![0x87, 0x65, 0x43, 0x21]),
+        ..Options::default()
+    };
+    c.input(&seg(1234, SYN, 0, opts.clone(), &[1u8; 500]), t(5));
+    let synack = outs(&mut c, t(5));
+    assert_eq!(synack.len(), 1);
+    assert_eq!(synack[0].flags & (SYN | ACK), SYN | ACK);
+    assert_eq!(synack[0].len(), 0);
+    assert_eq!(synack[0].ack, Seq(1235));
+    let opts = Options {
+        mss: Some(940),
+        sack_perm: true,
+        wscale: Some(6),
+        ..Options::default()
+    };
+    c.input(&seg(1234, SYN | ACK, ISS + 1001, opts, &[]), t(50));
+    assert_eq!(c.state(), State::Established);
+    let ack = outs(&mut c, t(50));
+    assert_eq!(ack.len(), 1, "{ack:?}");
+    assert_eq!(ack[0].seq, Seq(ISS + 1001));
+    assert_eq!(ack[0].ack, Seq(1235));
+    assert_eq!(ack[0].options.sack.first(), Some(&(Seq(1234), Seq(1235))));
+}
