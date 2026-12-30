@@ -401,6 +401,13 @@ fn primary_main(config: kernel_hal::KernelConfig) {
         if behind {
             klog_info!("Eclipse: preempted threads behind the woken ones (PREEMPTBEHIND=1)");
         }
+        // Sync hand-off (see `executor::wake_sync`): a wake raised by code
+        // that blocks right after asks no preemption of it. `SYNCHANDOFF=0`
+        // turns it off.
+        if kernel_hal::cmdline::is_off(&options.cmdline, "SYNCHANDOFF") {
+            executor::set_sync_handoff(false);
+            klog_info!("Eclipse: sync hand-off DISABLED (SYNCHANDOFF=0)");
+        }
         // Direct hand-off (see `executor::set_handoff`): off by default until
         // it is shown to pay off on real hardware; under QEMU/TCG it made no
         // measurable difference to `eclipse.ipcbench`.

@@ -70,10 +70,10 @@ impl Drop for Charge {
     fn drop(&mut self) {
         let mut queued = QUEUED.lock();
         if let Some(n) = queued.get_mut(&self.uid) {
+            // A count back at 0 keeps its node: the tree's one leaf, freed
+            // and allocated again at every signal a user sends, was one of
+            // the allocations each `SIGALRM` of an interval timer paid.
             *n -= 1;
-            if *n == 0 {
-                queued.remove(&self.uid);
-            }
         }
     }
 }
@@ -254,8 +254,12 @@ impl SigQueue {
     pub fn take(&mut self, pending: &mut Sigset, signal: Signal) -> SigInfo {
         let key = signal as u8;
         let first = self.by_signal.get_mut(&key).and_then(VecDeque::pop_front);
+        // An emptied list stays, with its buffer, for the next send of the
+        // same signal: freeing it here and the map's node with it made a
+        // signal sent over and over (an interval timer's) two allocations
+        // and two frees per delivery. An empty list means nothing pending,
+        // to every reader of the map.
         if self.by_signal.get(&key).is_none_or(VecDeque::is_empty) {
-            self.by_signal.remove(&key);
             pending.remove(signal);
         }
         first.map_or_else(|| SigInfo::bare(signal), |q| q.info)
@@ -326,24 +330,26 @@ impl SigQueue {
             return;
         }
         pending.remove(signal);
-        let mut moved = self.by_signal.remove(&(signal as u8)).unwrap_or_default();
-        // Everything on the process's own queue was sent to the process: it
-        // stays the process's on the thread it moves to, so that it can go
-        // back if that thread leaves first. A bit with no entry gets a bare
-        // one for the same reason.
-        if moved.is_empty() {
-            moved.push_back(Queued::bare_shared(signal));
-        }
-        for entry in moved.iter_mut() {
-            entry.shared = true;
-        }
         let both = into_pending.contains(signal);
         into_pending.insert(signal);
         let entries = into.by_signal.entry(signal as u8).or_default();
         if both && entries.is_empty() {
             entries.push_back(Queued::bare(signal));
         }
-        entries.extend(moved);
+        // Everything on the process's own queue was sent to the process: it
+        // stays the process's on the thread it moves to, so that it can go
+        // back if that thread leaves first. A bit with no entry gets a bare
+        // one for the same reason. Drained, not taken out of the map: both
+        // lists keep their buffers (see `take`).
+        match self.by_signal.get_mut(&(signal as u8)) {
+            Some(moved) if !moved.is_empty() => {
+                entries.extend(moved.drain(..).map(|mut entry| {
+                    entry.shared = true;
+                    entry
+                }));
+            }
+            _ => entries.push_back(Queued::bare_shared(signal)),
+        }
     }
 
     /// What a thread that leaves owes its process: every entry here that was

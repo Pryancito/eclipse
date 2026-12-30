@@ -189,13 +189,21 @@ fn send_to_process(
                 sname
             );
         }
-        let mut threads = process.threads();
+        // One thread, the common case, is looked at without building the
+        // list (an allocation per signal).
+        let sole = process.sole_thread();
+        let mut threads = if sole.is_some() {
+            alloc::vec::Vec::new()
+        } else {
+            process.threads()
+        };
         if let Some(tid) = prefer {
             if let Some(at) = threads.iter().position(|t| t.id() == tid) {
                 let t = threads.remove(at);
                 threads.insert(0, t);
             }
         }
+        let threads = sole.into_iter().chain(threads);
         prepare_signal(&process, signal);
         let to = process.try_linux().map(LinuxProcess::signal_receiver);
         // Prefer a thread that has the signal *unblocked* — it can act on it

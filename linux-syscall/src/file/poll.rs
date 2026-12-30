@@ -501,6 +501,8 @@ impl Syscall<'_> {
             /// (pipes, unix sockets, ptys, eventfd/timerfd, DRM). Refreshed
             /// each pass; RAII-unsubscribed on drop.
             subs: Vec<linux_object::sync::ReadinessSub>,
+            /// The buffer each pass resolves the descriptors into.
+            files_buf: Vec<Option<Arc<dyn FileLike>>>,
             /// The place this wait has on its thread to be woken by a
             /// signal.
             signal: linux_object::sync::SignalWake,
@@ -516,8 +518,24 @@ impl Syscall<'_> {
             type Output = SysResult;
 
             fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-                use PollEvents as PE;
                 let this = self.get_mut();
+                // The pass's open files, in a buffer kept across passes (two
+                // allocations a call, a sleeping `poll` making two passes),
+                // and let go before the wait as before.
+                let mut files = core::mem::take(&mut this.files_buf);
+                let answer = PollFuture::pass(this, cx, &mut files);
+                files.clear();
+                this.files_buf = files;
+                answer
+            }
+        }
+        impl<'a> PollFuture<'a> {
+            fn pass(
+                this: &mut Self,
+                cx: &mut Context,
+                files: &mut Vec<Option<Arc<dyn FileLike>>>,
+            ) -> Poll<SysResult> {
+                use PollEvents as PE;
                 // Unsubscribe last pass's readiness wakers before re-scanning;
                 // fresh ones are parked below if we wait again.
                 this.subs.clear();
@@ -528,13 +546,15 @@ impl Syscall<'_> {
                 // times per fd.
                 // An `O_PATH` descriptor is no open file to `do_pollfd`
                 // (`fdget` refuses it), so it is `POLLNVAL` like a closed one.
-                let files: Vec<_> = this
-                    .syscall
+                this.syscall
                     .linux_process()
-                    .get_file_likes(this.polls.iter().map(|p| p.fd))
-                    .into_iter()
-                    .map(|f| f.filter(|f| !f.flags().is_path()))
-                    .collect();
+                    .get_file_likes_into(this.polls.iter().map(|p| p.fd), files);
+                for f in files.iter_mut() {
+                    if f.as_ref().is_some_and(|f| f.flags().is_path()) {
+                        *f = None;
+                    }
+                }
+                let files: &[Option<Arc<dyn FileLike>>] = files;
                 // Asked of the FILE and not of the fd number. Sockets are
                 // handed out from `SOCKET_FD` only while the process may
                 // hold a descriptor that high (see
@@ -549,7 +569,7 @@ impl Syscall<'_> {
                     // made a list of nothing but ignored entries ask for the
                     // interactive path, and a plain timeout then woke on
                     // every tty interrupt.
-                    let sockets = this.polls.iter().zip(&files).filter_map(|(p, f)| {
+                    let sockets = this.polls.iter().zip(files).filter_map(|(p, f)| {
                         poll_entry_kind(p.fd.into(), || {
                             f.as_ref().map(|f| f.is_socket()).unwrap_or(false)
                         })
@@ -579,7 +599,7 @@ impl Syscall<'_> {
                 let mut events = 0;
 
                 // iterate each poll to check whether it is ready
-                for (poll, file_like) in this.polls.iter_mut().zip(&files) {
+                for (poll, file_like) in this.polls.iter_mut().zip(files) {
                     poll.revents = PE::empty();
                     if let Some(file_like) = file_like {
                         debug!("get file like: {:?}", file_like);
@@ -666,7 +686,7 @@ impl Syscall<'_> {
                     // way (`covered &= any_watched`).
                     let mut any_watched = false;
                     covered = true;
-                    for (p, f) in this.polls.iter().zip(&files) {
+                    for (p, f) in this.polls.iter().zip(files) {
                         if <FileDesc as Into<i32>>::into(p.fd) < 0 {
                             continue; // ignored slot (POSIX): nothing to wake on
                         }
@@ -701,13 +721,13 @@ impl Syscall<'_> {
                         // that returns at once (a ready fd, a zero timeout)
                         // has no wait to choose for. Each question takes the
                         // file's lock and a chain of downcasts per fd.
-                        let watch_hid = this.polls.iter().zip(&files).any(|(p, f)| {
+                        let watch_hid = this.polls.iter().zip(files).any(|(p, f)| {
                             <FileDesc as Into<i32>>::into(p.fd) >= 0
                                 && f.as_ref().map(|f| f.is_input_device()).unwrap_or(false)
                         });
                         this.watch_hid = watch_hid;
                         let terminal_only =
-                            only_terminals(this.polls.iter().zip(&files).map(|(p, f)| {
+                            only_terminals(this.polls.iter().zip(files).map(|(p, f)| {
                                 if <FileDesc as Into<i32>>::into(p.fd) < 0 {
                                     None
                                 } else {
@@ -767,6 +787,7 @@ impl Syscall<'_> {
 
             io_waker: None,
             subs: Vec::new(),
+            files_buf: Vec::new(),
             signal: linux_object::sync::SignalWake::new(),
         };
         let result = future.await;
