@@ -67,6 +67,8 @@ pub struct InodeStat {
     pub atime: (u64, u32),
     pub mtime: (u64, u32),
     pub ctime: (u64, u32),
+    /// When the inode was made (`otime`, statx's `btime`).
+    pub otime: (u64, u32),
 }
 
 /// statfs-style numbers.
@@ -901,6 +903,7 @@ impl Btrfs {
             atime: i.atime,
             mtime: i.mtime,
             ctime: i.ctime,
+            otime: i.otime,
         })
     }
 
