@@ -48,6 +48,8 @@ pub mod freeze;
 mod fstab_line;
 pub mod fuse;
 mod handle_fd;
+/// hugetlbfs: files whose pages are 2 MiB pages of the huge page pool.
+pub mod hugetlbfs;
 pub mod hunter_config;
 pub mod hunter_feeds;
 pub mod idmap;
@@ -100,8 +102,6 @@ pub(crate) mod kvm_state;
 #[path = "kvm/tables.rs"]
 pub(crate) mod kvm_tables;
 mod late_root;
-/// hugetlbfs: files whose pages are 2 MiB pages of the huge page pool.
-pub mod hugetlbfs;
 /// `/dev/loop-control` and `/dev/loopN`.
 pub mod loopdev;
 mod memfd;
