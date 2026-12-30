@@ -530,7 +530,21 @@ fn many_snapshots_of_a_fragmented_file() {
         }
         let mut snaps = Vec::new();
         for i in 0..=50 {
-            snaps.push(fs.subvol_snapshot(5, top, &format!("snap_{i}"), true).unwrap());
+            match fs.subvol_snapshot(5, top, &format!("snap_{i}"), true) {
+                Ok(s) => snaps.push(s),
+                Err(e) => {
+                    drop(fs);
+                    let out = Command::new("sh")
+                        .arg("-c")
+                        .arg(format!(
+                            "btrfs inspect-internal dump-tree -t 2 {} | grep -A1 BLOCK_GROUP_ITEM",
+                            img.0.display()
+                        ))
+                        .output()
+                        .unwrap();
+                    panic!("snapshot {i}: {e:?}\n{}", String::from_utf8_lossy(&out.stdout));
+                }
+            }
         }
         fs.sync().unwrap();
         let _ = send(&mut fs, snaps[1], None);

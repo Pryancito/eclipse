@@ -617,6 +617,11 @@ impl Btrfs {
         let id = self.next_subvol_id()?;
         let generation = self.generation;
         let (root, level) = self.tree().root(src)?;
+        // Room for the copy and for the extent tree it grows (a backref per
+        // data extent): btrfs/033 ran the metadata chunk full part way
+        // through its 51 snapshots of a 10240-extent file.
+        let blocks = self.count_tree_blocks(root, level)?;
+        self.ensure_metadata_for(2 * blocks * self.vol.nodesize as u64)?;
         let mut data = Vec::new();
         let new_root = self.copy_tree_block(root, level, id, &mut data)?;
         let mut item = src_item.clone();
@@ -670,6 +675,26 @@ impl Btrfs {
     /// blocks of tree `owner`: the copy's bytenr. The data extents the
     /// copied leaves map go into `data`, as [`Self::walk_tree_blocks`] lists
     /// them.
+    /// How many blocks the tree under `bytenr` has: its leaves are counted
+    /// from their parents, so only the nodes are read.
+    fn count_tree_blocks(&mut self, bytenr: u64, level: u8) -> Result<u64> {
+        if level == 0 {
+            return Ok(1);
+        }
+        let b = self.vol.read_block(bytenr)?;
+        let n = header::nritems(&b) as usize;
+        if level == 1 {
+            return Ok(1 + n as u64);
+        }
+        let kids: Vec<u64> = (0..n).map(|slot| node::blockptr(&b, slot)).collect();
+        drop(b);
+        let mut total = 1;
+        for k in kids {
+            total += self.count_tree_blocks(k, level - 1)?;
+        }
+        Ok(total)
+    }
+
     fn copy_tree_block(
         &mut self,
         bytenr: u64,

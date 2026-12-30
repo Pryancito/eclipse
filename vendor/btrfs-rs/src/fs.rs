@@ -831,6 +831,23 @@ impl Btrfs {
         }
     }
 
+    /// Make room for `bytes` of new tree blocks in one go (a snapshot copies
+    /// a whole tree): new metadata chunks until they fit or the device is
+    /// full. Running short then is `NoSpace` before anything changed.
+    pub(crate) fn ensure_metadata_for(&mut self, bytes: u64) -> Result<()> {
+        let nodesize = self.vol.nodesize as u64;
+        let want = bytes + META_RESERVE_BLOCKS * nodesize;
+        while self.alloc.meta_free() < want {
+            let before = self.alloc.meta_free();
+            match self.create_chunk(BLOCK_GROUP_METADATA, META_CHUNK_SIZE) {
+                Ok(()) if self.alloc.meta_free() > before => {}
+                Ok(()) | Err(Error::NoSpace) => return Err(Error::NoSpace),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_data_space(&mut self, want: u64) -> Result<()> {
         if self.alloc.data_free() >= want {
             return Ok(());
