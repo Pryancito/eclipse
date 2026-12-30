@@ -362,6 +362,11 @@ mod pid_pool {
         pub(super) fn release(&mut self, id: u32) {
             self.live.remove(&id);
         }
+
+        /// Take `id` itself, if nobody wears it (`set_tid`).
+        pub(super) fn claim(&mut self, id: u32) -> bool {
+            (self.floor..self.ceil).contains(&id) && self.live.insert(id)
+        }
     }
 
     static POOL: Mutex<Pool> = Mutex::new(Pool::new(FLOOR as u32, CEIL as u32));
@@ -370,6 +375,10 @@ mod pid_pool {
     /// once (the caller falls back to a high monotonic id rather than fail).
     pub(super) fn alloc() -> Option<u64> {
         POOL.lock().alloc().map(u64::from)
+    }
+
+    pub(super) fn claim(id: u64) -> bool {
+        id < CEIL && POOL.lock().claim(id as u32)
     }
 
     pub(super) fn release(id: u64) {
@@ -609,6 +618,31 @@ impl KObjectBase {
         // process with a big (non-pid_t) id beats failing the spawn.
         log::error!("[pid] pool exhausted (>4M live tasks); falling back to a high monotonic id");
         Self::with_name(name)
+    }
+
+    /// [`Self::with_name_pooled`] for the pid `id` itself, as `clone3`'s
+    /// `set_tid` asks: `None` when somebody wears it. One below the pool
+    /// (the fixed ids' range) is not the pool's to give, and is given as a
+    /// fixed id: the caller has made sure nobody wears it.
+    pub fn with_name_pooled_at(name: &str, id: KoID) -> Option<Self> {
+        if id < pid_pool::FLOOR {
+            return Some(Self::with_id(id, name, Signal::empty()));
+        }
+        if !pid_pool::claim(id) {
+            return None;
+        }
+        let base = KObjectBase {
+            id,
+            pooled: true,
+            inner: Mutex::new(KObjectBaseInner {
+                name: String::from(name),
+                ..Default::default()
+            }),
+            signal_now: AtomicU32::new(0),
+            handles: Default::default(),
+        };
+        watch_name_if_requested(&base.inner.lock().name);
+        Some(base)
     }
 
     /// Generate a new KoID.
@@ -1723,6 +1757,18 @@ mod tests {
                 base.id
             );
         }
+    }
+
+    #[test]
+    fn a_pid_asked_for_is_given_once_and_comes_back_when_freed() {
+        let mut pool = pid_pool::Pool::new(100, 108);
+        assert!(pool.claim(105));
+        assert!(!pool.claim(105), "worn");
+        assert!(!pool.claim(99) && !pool.claim(108), "outside the pool");
+        let given: alloc::vec::Vec<u32> = (0..7).filter_map(|_| pool.alloc()).collect();
+        assert!(!given.contains(&105));
+        pool.release(105);
+        assert!(pool.claim(105));
     }
 
     #[test]

@@ -270,6 +270,8 @@ pub fn prefix_len_from_netmask(addr: Ipv4Address) -> LxResult<u8> {
     Ok(prefix_len)
 }
 
+/// Network namespaces.
+pub mod netns;
 /// Sockets served by a network stack that runs as a process.
 pub mod user_stack;
 
@@ -286,6 +288,8 @@ pub use netlink::*;
 pub mod unix;
 pub use unix::*;
 
+/// `NETLINK_AUDIT`: the audit socket and its records.
+pub mod audit;
 /// `NETLINK_KOBJECT_UEVENT`: device events (hotplug) for udev and libudev.
 pub mod uevent;
 
@@ -421,6 +425,10 @@ pub const IFF_CHANGE_ALL: u32 = 0xFFFF_FFFF;
 /// `running` false, `dev->flags` alone, as sysfs prints it.
 pub fn iface_flags(iface: &dyn zcore_drivers::scheme::NetScheme, running: bool) -> u32 {
     if iface.is_loopback() {
+        // The `lo` of a network namespace of its own starts down.
+        if !crate::net::netns::current().lo_up() {
+            return IFF_LOOPBACK;
+        }
         let lo = IFF_UP | IFF_LOOPBACK;
         return if running {
             lo | IFF_RUNNING | IFF_LOWER_UP
@@ -1818,6 +1826,11 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn peer_pid(&self) -> Option<i32> {
         None
     }
+    /// The thread on the other end when the two were wired
+    /// (`SO_PEERPIDFD_THREAD`). Only AF_UNIX records it.
+    fn peer_tid(&self) -> Option<u64> {
+        None
+    }
     /// `SO_PEERCRED`'s `struct ucred` as this socket took it when it was
     /// wired to its peer (`sk_peer_cred`), if it took one. Only AF_UNIX does.
     /// A snapshot and not the peer's credentials now: a process that
@@ -2106,6 +2119,12 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// of each (the hops an ICMPv6 message had left, for a socket that
     /// was asked to say).
     fn recv_cmsgs(&self) -> alloc::vec::Vec<(i32, i32, i32)> {
+        alloc::vec::Vec::new()
+    }
+    /// The same, of messages that are no `int`: the level, the type and
+    /// the bytes of each (`IP_PKTINFO`'s `struct in_pktinfo`,
+    /// `IP_ORIGDSTADDR`'s `struct sockaddr_in`), after those.
+    fn recv_cmsg_bytes(&self) -> alloc::vec::Vec<(i32, i32, alloc::vec::Vec<u8>)> {
         alloc::vec::Vec::new()
     }
     /// What the socket says an option is, of a level that only sockets

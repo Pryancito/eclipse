@@ -65,6 +65,7 @@ mod pid_ns_root;
 mod tid_top;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
+mod coredump_sysctl;
 mod ipc_sysctl;
 mod locks;
 mod maps;
@@ -72,7 +73,9 @@ mod mqueue_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
+mod view;
 pub(crate) use mem::is_pid_mem;
+pub use view::{ProcViewFS, ViewOptions};
 mod net_sysctl;
 mod oom;
 pub(crate) mod owner;
@@ -278,7 +281,7 @@ fn may_read_innards_between(caller: Option<&Arc<Process>>, target: &Process) -> 
         &target_linux.credentials(),
         false,
         target_linux.dumpable(),
-    )
+    ) && crate::landlock::may_ptrace_process(target)
 }
 
 /// A name as `/proc` carries it once it is a name: cut to what Linux stores,
@@ -514,8 +517,27 @@ fn exe_basename_comm(proc: &Process) -> String {
     }
 }
 
+/// [`thread_comm`] without the process's lock (the executable's path from
+/// its leaf copy): for an audit record, which can be written under it.
+pub(crate) fn thread_comm_unlocked(proc: &Process, thread: &Arc<Thread>) -> String {
+    use crate::thread::ThreadExt;
+    thread
+        .try_lock_linux()
+        .map(|lt| lt.comm.clone())
+        .filter(|c| !c.is_empty())
+        .map(|c| set_comm(&c))
+        .unwrap_or_else(|| {
+            let path = proc.try_linux().map(|l| l.exe_path_leaf()).unwrap_or_default();
+            if path.is_empty() {
+                exec_comm(&proc.name())
+            } else {
+                exec_comm(&path)
+            }
+        })
+}
+
 /// A thread's own name, or the executable's basename if it never set one.
-fn thread_comm(proc: &Process, thread: &Arc<Thread>) -> String {
+pub(crate) fn thread_comm(proc: &Process, thread: &Arc<Thread>) -> String {
     use crate::thread::ThreadExt;
     // try_lock: a thread tearing down may hold its own lock, and a /proc read
     // must never block on it.
@@ -699,6 +721,12 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     rest[40 - 5] = rt_priority;
     rest[41 - 5] = policy;
     layout::fill_stat(&mut rest, layout::Mm::of(proc), may_read_innards_of(proc));
+    // `kstkesp`/`kstkeip`, which Linux shows only for a task in a core dump.
+    let held = proc.try_linux().and_then(|l| l.core.stack_of(pid));
+    if let Some((sp, pc)) = held.filter(|_| may_read_innards_of(proc)) {
+        rest[29 - 5] = sp as i64;
+        rest[30 - 5] = pc as i64;
+    }
 
     // `do_task_stat` calls `proc_task_name(m, task, false)`: field 2 is the
     // name as it is, unescaped (only `status` escapes it). A reader splits
@@ -801,6 +829,18 @@ fn proc_pid_cmdline(proc: &Process) -> Vec<u8> {
     let mut out = path.into_bytes();
     out.push(0);
     out
+}
+
+lazy_static! {
+    static ref PROC_FS: Arc<ProcFS> = Arc::new(ProcFS);
+}
+
+/// The one procfs object every node answers for `fs()`: a fresh `Arc` of the
+/// unit struct each time named a node by an allocation that came and went,
+/// so a Landlock rule on a /proc node (keyed by its filesystem and number)
+/// never met the same node reached again.
+pub fn proc_fs() -> Arc<dyn FileSystem> {
+    PROC_FS.clone()
 }
 
 /// A minimal `procfs` with a few common files.
@@ -945,7 +985,7 @@ impl INode for ProcRootINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1135,7 +1175,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 35] {
+    fn entries() -> [&'static str; 36] {
         [
             ".",
             "..",
@@ -1162,6 +1202,7 @@ impl ProcPidDirINode {
             "oom_score",
             "mounts",
             "mountinfo",
+            "cgroup",
             "kmem",
             "kmem_limit",
             "ns",
@@ -1223,7 +1264,7 @@ impl INode for ProcPidDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1339,6 +1380,10 @@ impl INode for ProcPidDirINode {
                     },
                 }))
             }
+            "cgroup" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Cgroup,
+            })),
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
             "ns" => Ok(Arc::new(ns::NsDir::new(self.pid))),
             "uid_map" | "gid_map" | "setgroups" => Ok(Arc::new(
@@ -1461,7 +1506,7 @@ impl INode for ProcPidTaskDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1554,7 +1599,7 @@ impl INode for ProcTidDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1674,7 +1719,7 @@ impl INode for ProcTidFileINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -1794,7 +1839,7 @@ impl INode for ProcTidCommINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -1842,7 +1887,7 @@ impl INode for ProcNetDirINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
@@ -1905,7 +1950,7 @@ impl INode for ProcSysvipcDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -1952,7 +1997,7 @@ impl INode for ProcSysDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2005,7 +2050,7 @@ impl INode for ProcSysKernelDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2042,7 +2087,9 @@ impl INode for ProcSysKernelDirINode {
                 inode: 321,
                 generate: || "0\n".into(),
             }))),
-            _ => ipc_sysctl::find(name).ok_or(FsError::EntryNotFound),
+            _ => ipc_sysctl::find(name)
+                .or_else(|| coredump_sysctl::find(name))
+                .ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2070,7 +2117,9 @@ impl INode for ProcSysKernelDirINode {
             20 => Ok("tainted".into()),
             _ => ipc_sysctl::FILES
                 .get(id - 21)
-                .map(|(n, _)| String::from(*n))
+                .map(|(n, _)| *n)
+                .or_else(|| coredump_sysctl::name(id - 21 - ipc_sysctl::FILES.len()))
+                .map(String::from)
                 .ok_or(FsError::EntryNotFound),
         }
     }
@@ -2102,7 +2151,7 @@ impl INode for ProcSysKernelRandomDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2150,7 +2199,7 @@ impl INode for ProcSysKernelSeccompDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2195,7 +2244,7 @@ impl INode for ProcSysVmDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2246,7 +2295,7 @@ impl INode for ProcSysFsDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2316,7 +2365,7 @@ impl INode for ProcSysFsInotifyDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2518,7 +2567,7 @@ impl INode for ProcPerfDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
@@ -2864,7 +2913,7 @@ impl INode for ProcSeqINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -2949,7 +2998,7 @@ impl INode for ProcSysWritableINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -3045,7 +3094,7 @@ impl INode for ProcSelfSymINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 
@@ -3072,6 +3121,7 @@ enum ProcPidFileKind {
     KmemLimit,
     Io,
     CoredumpFilter,
+    Cgroup,
 }
 
 impl ProcPidFileKind {
@@ -3102,6 +3152,7 @@ impl ProcPidFileKind {
             Self::Io => io::PID_IO_SLOT,
             Self::CoredumpFilter => 41,
             Self::Smaps => 42,
+            Self::Cgroup => 43,
         }
     }
 
@@ -3238,7 +3289,14 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
             ("MMUPageSize:", 4),
             ("Rss:", kb(resident)),
             ("Pss:", pss / 1024),
-            ("Pss_Dirty:", if dirty + shared_dirty > 0 { pss / 1024 } else { 0 }),
+            (
+                "Pss_Dirty:",
+                if dirty + shared_dirty > 0 {
+                    pss / 1024
+                } else {
+                    0
+                },
+            ),
             ("Shared_Clean:", kb(shared_clean)),
             ("Shared_Dirty:", kb(shared_dirty)),
             ("Private_Clean:", kb(clean)),
@@ -3339,6 +3397,7 @@ impl ProcPidFileINode {
                 .map(|lp| limits::proc_pid_limits(lp).into_bytes())
                 .unwrap_or_default(),
             ProcPidFileKind::Auxv => arg_area::auxv(&proc),
+            ProcPidFileKind::Cgroup => crate::cgroup::proc_cgroup_text(&proc).into_bytes(),
             ProcPidFileKind::OomScoreAdj => oom::adj_text(&proc).into_bytes(),
             ProcPidFileKind::OomAdj => oom::legacy_text(&proc).into_bytes(),
             ProcPidFileKind::OomScore => oom::score_text(&proc).into_bytes(),
@@ -3487,7 +3546,7 @@ impl INode for ProcPidFileINode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
 }
 

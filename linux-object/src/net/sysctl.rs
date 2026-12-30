@@ -214,6 +214,16 @@ pub static KNOBS: &[Knob] = &[
     k("ipv6", "bindv6only", "0", BOOL),
     k("ipv6", "flowlabel_consistency", "1", BOOL),
     k("ipv6", "ip_nonlocal_bind", "0", BOOL),
+    // `tcp_cubic`'s module parameters (`/sys/module/tcp_cubic/parameters`),
+    // not under `/proc/sys/net`.
+    k("tcp_cubic", "beta", "717", Kind::Int(1, 1023)),
+    k("tcp_cubic", "bic_scale", "41", Kind::Int(1, I32)),
+    k("tcp_cubic", "fast_convergence", "1", INT),
+    k("tcp_cubic", "hystart", "1", INT),
+    k("tcp_cubic", "hystart_ack_delta_us", "2000", INT),
+    k("tcp_cubic", "hystart_detect", "3", Kind::Int(0, 3)),
+    k("tcp_cubic", "hystart_low_window", "16", INT),
+    k("tcp_cubic", "tcp_friendliness", "1", INT),
 ];
 
 /// The directories under `/proc/sys/net`, in the order Linux lists them.
@@ -343,6 +353,7 @@ pub fn set(at: usize, text: &str) -> Result<(), Refused> {
 pub fn for_stack(at: usize) -> bool {
     let knob = &KNOBS[at];
     (knob.dir == "ipv4" && knob.name.starts_with("tcp_"))
+        || knob.dir == "tcp_cubic"
         || (knob.dir == "core" && matches!(knob.name, "rmem_max" | "wmem_max"))
 }
 

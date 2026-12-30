@@ -389,7 +389,9 @@ impl Pty {
         let keep = (bytes.len() - done).min(PTY_FLIP_CAP.max(before));
         if keep > 0 {
             let mut inner = self.inner.lock();
-            inner.pending.extend(bytes[done..done + keep].iter().copied());
+            inner
+                .pending
+                .extend(bytes[done..done + keep].iter().copied());
         }
         (done + keep).saturating_sub(before)
     }
@@ -1833,10 +1835,15 @@ pub async fn wait_master_writable(file: &dyn crate::fs::FileLike) -> crate::erro
     let Some(master) = inode.downcast_ref::<PtyMaster>() else {
         return Ok(());
     };
-    readable_future(&master.pty, master.pty.master_bus.clone(), Pty::master_writable, false)
-        .await
-        .map(|_| ())
-        .map_err(Into::into)
+    readable_future(
+        &master.pty,
+        master.pty.master_bus.clone(),
+        Pty::master_writable,
+        false,
+    )
+    .await
+    .map(|_| ())
+    .map_err(Into::into)
 }
 
 impl PtyMaster {
@@ -1941,7 +1948,7 @@ impl INode for PtySlave {
         devpts::set_slave_metadata(&self.pty, metadata)
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(devpts::DevPtsFs)
+        crate::fs::pty::devpts::devpts_fs()
     }
     fn as_any_ref(&self) -> &dyn Any {
         self

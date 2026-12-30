@@ -239,7 +239,7 @@ pub(super) fn lock(key: Key) -> Held {
 pub(super) fn zero_past_eof(vmo: &VmObject, eof: usize) {
     let page = eof / PAGE_SIZE;
     let end = ((page + 1) * PAGE_SIZE).min(vmo.len());
-    if eof % PAGE_SIZE == 0 || eof >= end || vmo.committed_paddr(page).is_none() {
+    if eof.is_multiple_of(PAGE_SIZE) || eof >= end || vmo.committed_paddr(page).is_none() {
         return;
     }
     let zeros = [0u8; PAGE_SIZE];
@@ -355,7 +355,7 @@ pub fn grow_cached(inode: &Arc<dyn INode>, len: usize) -> Result<(), FsError> {
         Some(res) => res?,
         None => {
             drop(_held);
-            if md.map_or(true, |m| len > m.size) {
+            if md.is_none_or(|m| len > m.size) {
                 return resize_cached(inode, len);
             }
             return Ok(());
@@ -653,7 +653,15 @@ pub(in crate::fs) fn before_umount(fss: &[Arc<dyn FileSystem>], force: bool) -> 
     let tmpfs = fss
         .iter()
         .any(|fs| fs.info().ftype == rcore_fs::vfs::TMPFS_MAGIC);
-    if flushed.is_err() && !force && !tmpfs {
+    // Nor does a full disk: Linux reserved the room at write(2) and its
+    // writeback cannot fail ENOSPC, so its umount never does (generic/013 on
+    // a btrfs fsstress filled). What does not fit is lost, as the write that
+    // Linux would have refused; an I/O error still keeps the mount.
+    let full = matches!(flushed, Err(LxError::ENOSPC));
+    if full {
+        warn!("umount: writeback found the filesystem full; dropping what did not fit");
+    }
+    if flushed.is_err() && !force && !tmpfs && !full {
         return flushed;
     }
     // The caches of its files that nothing maps, by key: asking each

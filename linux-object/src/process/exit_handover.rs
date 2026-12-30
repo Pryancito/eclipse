@@ -32,34 +32,24 @@ use super::*;
 use core::sync::atomic::AtomicU8;
 
 /// How far a process is on its way out, as Linux's pid table sees it: alive,
-/// a zombie a `wait*` may collect, or reaped.
-#[derive(Debug, Default)]
-pub(super) struct ExitStage(AtomicU8);
+/// a zombie a `wait*` may collect, or reaped. And the pidfds to tell when it
+/// becomes a zombie: `pidfd_poll` is readable from there, not from the
+/// `Exited` status, or a `poll` on a pidfd followed by a
+/// `waitpid(WNOHANG)` -- the kselftest harness's every test -- lands in the
+/// gap and collects nothing.
+#[derive(Default)]
+pub(super) struct ExitStage(
+    AtomicU8,
+    Mutex<Vec<Weak<lock::Mutex<crate::sync::EventBus>>>>,
+);
 
-const ZOMBIE: u8 = 1;
-
-/// Set on a process once a `wait*` may collect it: what a pidfd of it waits
-/// for, since `pidfd_poll` says readable only once the process is a zombie,
-/// not when its last thread is gone (that is before its teardown).
-pub const ZOMBIE_SIGNAL: Signal = Signal::USER_SIGNAL_7;
-
-/// The signal `proc` asserts once [`exit_waitable`] holds: a process with no
-/// Linux side has no teardown to wait for.
-pub fn waitable_signal(proc: &Process) -> Signal {
-    if proc.try_linux().is_some() {
-        ZOMBIE_SIGNAL
-    } else {
-        Signal::PROCESS_TERMINATED
+impl core::fmt::Debug for ExitStage {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("ExitStage").field(&self.0).finish()
     }
 }
 
-/// Whether `proc` has exited and a `wait*` may collect it now (or has).
-pub fn exit_waitable(proc: &Process) -> bool {
-    matches!(proc.status(), Status::Exited(_))
-        && proc
-            .try_linux()
-            .is_none_or(|lp| lp.exit_stage.0.load(Ordering::Acquire) >= ZOMBIE)
-}
+const ZOMBIE: u8 = 1;
 const REAPED: u8 = 2;
 
 impl LinuxProcess {
@@ -68,6 +58,32 @@ impl LinuxProcess {
     pub(super) fn mark_exit_handed_over(&self) {
         // `fetch_max`: never back from reaped.
         self.exit_stage.0.fetch_max(ZOMBIE, Ordering::AcqRel);
+        let buses = core::mem::take(&mut *self.exit_stage.1.lock());
+        for bus in buses.iter().filter_map(Weak::upgrade) {
+            bus.lock().set(crate::sync::Event::READABLE);
+        }
+    }
+
+    /// Have `bus` told `READABLE` when this process becomes a zombie.
+    /// `false`, and nothing kept, when it already is one.
+    pub fn watch_exit_handover(&self, bus: Weak<lock::Mutex<crate::sync::EventBus>>) -> bool {
+        let mut buses = self.exit_stage.1.lock();
+        // Under the lock the handover takes the list with: either this
+        // sees the stage it stored first, or the list it takes has `bus`.
+        if self.exit_handed_over() {
+            return false;
+        }
+        buses.retain(|b| b.strong_count() > 0);
+        buses.push(bus);
+        true
+    }
+
+    /// Whether this process has become a zombie (or been reaped): its
+    /// teardown handed over, so a `wait*` finds it. `pidfd_poll` says
+    /// readable from here and not before, or a poller woken by it found
+    /// nothing to collect with `WNOHANG`.
+    pub fn exit_handed_over(&self) -> bool {
+        self.exit_stage.0.load(Ordering::Acquire) >= ZOMBIE
     }
 
     /// Whether this process's exit has been collected (or let go of by a

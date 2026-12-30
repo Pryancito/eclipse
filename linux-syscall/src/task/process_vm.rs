@@ -87,7 +87,9 @@ impl Syscall<'_> {
             &target_linux.credentials(),
             target.id() == self.zircon_process().id(),
             target_linux.dumpable(),
-        ) {
+        ) || (target.id() != self.zircon_process().id()
+            && !linux_object::landlock::may_ptrace_process(&target))
+        {
             return Err(LxError::EPERM);
         }
         // hunter: writing into a process that is not the caller's own

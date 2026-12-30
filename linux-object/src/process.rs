@@ -57,7 +57,7 @@ mod pid_ns;
 pub use pid_ns::{PidNamespace, PidNumber};
 mod nsproxy;
 mod pid_ns_reaper;
-pub use nsproxy::{current_nsproxy, thread_nsproxy, NsProxy};
+pub use nsproxy::{current_nsproxy, thread_nsproxy, NsProxy, CGROUP_INIT_INUM};
 use pid_ns_reaper::{live_init, nearest_live_subreaper, ns_reaper, reaper_for, zap_pid_ns_if_init};
 mod user_ns;
 pub use user_ns::{IdKind, UserNamespace, OVERFLOW_ID};
@@ -75,12 +75,13 @@ mod mm_share;
 mod thread_creds;
 pub use capabilities::*;
 pub use mm_share::AspaceLock;
+pub mod acct;
+mod grows_down;
+pub mod keys;
 /// The per-process knobs of the address space: core dump filter, range
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
-mod grows_down;
-pub mod acct;
-pub mod keys;
+pub mod core_state;
 pub use grows_down::grow_down_to;
 /// Locks and memory policies of address ranges.
 pub mod vm_attrs;
@@ -370,6 +371,7 @@ impl ProcessExt for Process {
                     crate::syscall_stats::forget(proc.id());
                     // And so does what the layers above keep by pid (the
                     // POSIX timers); see `register_process_exit_hook`.
+                    crate::cgroup::exited(&proc);
                     run_process_exit_hooks(proc.id());
                     // try_linux (not linux): this callback runs from the
                     // object layer on PROCESS_TERMINATED, concurrently with
@@ -538,9 +540,12 @@ impl NewChild for Process {
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
-            nsproxy: RwLock::new(linux_parent.nsproxy()),
+            nsproxy: RwLock::new(linux_parent.nsproxy().forked()),
+            core: Default::default(),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),
+            exe_leaf: Mutex::new(linux_parent.exe_leaf.lock().clone()),
+            vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(
                 pid_ns.unwrap_or_else(|| linux_parent.pid_ns_for_children()),
             ),
@@ -568,6 +573,7 @@ impl NewChild for Process {
             seccomp_sync: Mutex::new(()),
             kmem: linux_parent.kmem.forked(),
             child_events: Default::default(),
+            cgroup: Default::default(),
             inner: Mutex::new(linux_parent_inner.forked_child(
                 parent_pgid,
                 parent_sid,
@@ -607,9 +613,15 @@ impl NewChild for Process {
         // The parent's address-space LAYOUT stays frozen across the copy
         // regardless: that is `aspace_lock`'s job, and it is still held.
         drop(linux_parent_inner);
+        // `set_tid`'s last number is the machine's pid when it reaches that
+        // far (one per level, the child's own namespace first).
+        let set_tid = core::mem::take(&mut reserved.set_tid);
+        let levels = new_linux_proc.pid.ns().level() as usize + 1;
+        let koid = (set_tid.len() == levels).then(|| set_tid[levels - 1] as KoID);
         let new_proc = match memory {
             ChildMemory::Copy => {
-                let new_proc = Process::create_with_ext(&parent.job(), "", new_linux_proc)?;
+                let new_proc =
+                    Process::create_with_ext_at(&parent.job(), "", new_linux_proc, koid)?;
                 // Read UNDER `aspace`, which is what makes the answer keep
                 // being true for the copy below rather than being a sample.
                 let alone = alone_in_its_address_space(parent);
@@ -651,15 +663,27 @@ impl NewChild for Process {
             // a child that moved the break before its `execve` would leave
             // the parent's behind; vfork(2) allows it only `execve` and
             // `_exit`, and no libc's `posix_spawn` child calls anything else.
-            ChildMemory::Parents => {
-                Process::create_sharing_address_space(&parent.job(), "", parent, new_linux_proc)?
-            }
+            ChildMemory::Parents => Process::create_sharing_address_space_at(
+                &parent.job(),
+                "",
+                parent,
+                new_linux_proc,
+                koid,
+            )?,
         };
         // Its number in its PID namespace and the ones above it (`alloc_pid`):
-        // refused (`ENOMEM`) in one whose init has died.
-        if new_proc.linux().pid.attach(new_proc.id(), true).is_err() {
+        // refused (`ENOMEM`) in one whose init has died, `EEXIST` for a
+        // `set_tid` number somebody has.
+        if let Err(e) = new_proc
+            .linux()
+            .pid
+            .attach_at(new_proc.id(), true, &set_tid)
+        {
             new_proc.exit(0);
-            return Err(ZxError::NO_MEMORY);
+            return Err(match e {
+                LxError::EEXIST => ZxError::ALREADY_EXISTS,
+                _ => ZxError::NO_MEMORY,
+            });
         }
         // The child runs the parent's program until it execs another.
         new_proc.set_cache_prog(parent.cache_prog());
@@ -731,6 +755,7 @@ impl NewChild for Process {
                     crate::fs::record_lock::release_owner(child.id());
                     // And what the layers above keep by pid (the POSIX
                     // timers); see `register_process_exit_hook`.
+                    crate::cgroup::exited(&child);
                     run_process_exit_hooks(child.id());
                     // try_linux (not linux): this callback fires from the object
                     // layer on PROCESS_TERMINATED, concurrently with SMP teardown
@@ -770,8 +795,6 @@ impl NewChild for Process {
                         fd_table::forget_released();
                         // Only now may a `wait*` take it (`exit_handover`).
                         lp.mark_exit_handed_over();
-                        // And a pidfd of it is readable from now on.
-                        child.signal_set(exit_handover::ZOMBIE_SIGNAL);
                     }
                     // The parent it has NOW, which after an adoption is the
                     // adopter. Working it out again from the parent it was
@@ -914,6 +937,12 @@ pub const fn exit_code_killed_by(sig: u8) -> i64 {
     -(sig as i64)
 }
 
+/// [`exit_code_killed_by`] for a process that left a core behind: the
+/// status word's `WCOREDUMP` bit (`0x80`) rides along with the signal.
+pub const fn exit_code_killed_by_core(sig: u8) -> i64 {
+    -((sig as i64 & 0x7f) | 0x80)
+}
+
 /// The `wait(2)` status word for a child that has finished: `WIFEXITED` with
 /// `WEXITSTATUS`, or `WIFSIGNALED` with `WTERMSIG`.
 ///
@@ -925,8 +954,8 @@ pub const fn exit_code_killed_by(sig: u8) -> i64 {
 /// an interrupted one, and a shell never prints "Killed".
 pub fn wait_status_exited(raw: i64) -> i32 {
     if raw < 0 {
-        // Killed by `-raw`. No core-dump bit: this kernel dumps no cores.
-        (-raw as i32) & 0x7f
+        // Killed by `-raw`, with `WCOREDUMP` (0x80) when it left a core.
+        (-raw as i32) & 0xff
     } else {
         // exit(2) takes an int and the parent sees only its low byte, which
         // is why `exit(256)` is `exit(0)`.
@@ -974,6 +1003,16 @@ fn ruid_of_child(child: &Arc<Process>) -> u32 {
         .try_linux()
         .map(|lp| lp.credentials().ruid)
         .unwrap_or(0)
+}
+
+/// A thread's `vfork` sleep, on file while it lasts: [`LinuxProcess::vfork_wait`].
+pub struct VforkWait(Arc<Process>, KoID);
+
+impl Drop for VforkWait {
+    fn drop(&mut self) {
+        let tid = self.1;
+        self.0.linux().vfork_waits.lock().retain(|(t, _, _)| *t != tid);
+    }
 }
 
 /// [`wait_child_interest`], with the real uid of the child it found as the
@@ -1251,6 +1290,8 @@ pub struct LinuxProcess {
     mnt_ns: RwLock<Arc<crate::fs::MountNamespace>>,
     /// Its UTS and IPC namespaces.
     nsproxy: RwLock<NsProxy>,
+    /// Its core dump, while one is written, and what it left.
+    pub core: core_state::CoreState,
     /// Its credentials are in a user namespace other than the initial one,
     /// so the ids it is shown are translated ([`Self::view_metadata`]).
     /// Kept beside them so a `stat` outside one asks no lock.
@@ -1260,6 +1301,16 @@ pub struct LinuxProcess {
     /// swap, so of two threads that `execve` at once exactly one kills;
     /// see [`Self::claim_exec`].
     exec_claimed: AtomicBool,
+    /// The executable's path again, behind a lock of its own that nothing
+    /// is taken under: what an audit record names while the caller may
+    /// hold the process's own lock (a capability check inside
+    /// [`Self::lock_creds`]).
+    exe_leaf: Mutex<String>,
+    /// The threads of this process asleep in `vfork` (`wait_for_vfork_done`),
+    /// each with what wakes it: the child it waits for, and the signals that
+    /// end the wait. A `LANDLOCK_RESTRICT_SELF_TSYNC` waits for them, as the
+    /// task work it queues on such a sibling only runs once it is back.
+    vfork_waits: Mutex<Vec<(KoID, Arc<dyn KernelObject>, Signal)>>,
     /// The PID namespace it is in, for its whole life ([`PidNamespace`]).
     pid: pid_ns::PidNumber,
     /// Where its children go once `unshare(CLONE_NEWPID)` said so; `None`
@@ -1323,6 +1374,8 @@ pub struct LinuxProcess {
     kmem: Arc<crate::kmem::KmemAccount>,
     /// What a blocked `wait*` of this process sleeps on: see [`child_event`].
     child_events: child_event::ChildEvents,
+    /// Where it is in the cgroup hierarchy.
+    cgroup: crate::cgroup::Link,
 }
 
 /// Linux process mut inner data
@@ -1884,8 +1937,11 @@ impl LinuxProcess {
             root_inode: RwLock::new(root_inode),
             mnt_ns: RwLock::new(crate::fs::MountNamespace::initial()),
             nsproxy: RwLock::new(NsProxy::initial()),
+            core: Default::default(),
             own_user_ns: AtomicBool::new(false),
             exec_claimed: AtomicBool::new(false),
+            exe_leaf: Mutex::new(String::new()),
+            vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(PidNamespace::initial()),
             pid_ns_for_children: RwLock::new(None),
             parent: Mutex::new(Weak::default()),
@@ -1906,6 +1962,7 @@ impl LinuxProcess {
             seccomp_sync: Mutex::new(()),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
+            cgroup: Default::default(),
             inner: Mutex::new(LinuxProcessInner {
                 fds: Arc::new(spin::Mutex::new(fd_table::FdTable {
                     files,
@@ -3135,6 +3192,11 @@ impl LinuxProcess {
         self.lock_creds().credentials.capable(cap)
     }
 
+    /// [`Self::capable`], logging no refusal (`ns_capable_noaudit`).
+    pub fn capable_noaudit(&self, cap: u32) -> bool {
+        self.lock_creds().credentials.capable_noaudit(cap)
+    }
+
     /// The capability sets, as `capget(2)` and `/proc/<pid>/status` show them.
     pub fn capabilities(&self) -> Capabilities {
         self.lock_creds().credentials.caps
@@ -3500,6 +3562,9 @@ impl LinuxProcess {
             metadata.mode,
             mode,
         )?;
+        // `chmod_common`: `ATTR_MODE | ATTR_CTIME` (pjdfstest chmod/00.t:
+        // a tmpfs kept the ctime the metadata was read with).
+        metadata.ctime = crate::time::TimeSpec::now().into();
         Ok(())
     }
 
@@ -4041,6 +4106,37 @@ impl LinuxProcess {
             return;
         }
         inner.execute_path = String::from(path);
+        drop(inner);
+        *self.exe_leaf.lock() = String::from(path);
+    }
+
+    /// The executable's path, taking no lock but a leaf one: for the audit
+    /// records, which can be written under the process's own lock.
+    pub fn exe_path_leaf(&self) -> String {
+        self.exe_leaf.lock().clone()
+    }
+
+    /// Note that thread `tid` sleeps in `vfork` until `child` raises one of
+    /// `signals`, for as long as the guard lives (a wait cut short by a kill
+    /// drops it too).
+    pub fn vfork_wait(
+        proc: &Arc<Process>,
+        tid: KoID,
+        child: Arc<dyn KernelObject>,
+        signals: Signal,
+    ) -> VforkWait {
+        proc.linux().vfork_waits.lock().push((tid, child, signals));
+        VforkWait(proc.clone(), tid)
+    }
+
+    /// What the threads other than `tid` asleep in `vfork` wait for.
+    pub fn vfork_waits_of_others(&self, tid: KoID) -> Vec<(Arc<dyn KernelObject>, Signal)> {
+        self.vfork_waits
+            .lock()
+            .iter()
+            .filter(|(t, _, _)| *t != tid)
+            .map(|(_, o, s)| (o.clone(), *s))
+            .collect()
     }
 
     /// The process's system-call personality (Linux or FreeBSD).
@@ -4367,6 +4463,20 @@ impl LinuxProcess {
     /// See [`SemProc::has_undo_list`].
     pub fn semaphores_undo_list(&self) -> bool {
         self.inner.lock().semaphores.has_undo_list()
+    }
+
+    /// See [`SemProc::undo_list_id`].
+    pub fn semaphores_undo_list_id(&self) -> Option<usize> {
+        self.inner.lock().semaphores.undo_list_id()
+    }
+
+    /// `clone(CLONE_SYSVSEM)`: this new process takes `parent`'s `SEM_UNDO`
+    /// list, which goes back when the last of the two lets go of it.
+    pub fn share_undo_list_of(&self, parent: &LinuxProcess) {
+        let theirs = parent.inner.lock().semaphores.shared();
+        let mine = self.inner.lock().semaphores.join_undo_list(&theirs);
+        drop(theirs);
+        drop(mine);
     }
 
     /// Remove an `SemArray` by ID
@@ -6345,7 +6455,7 @@ pub use pending_timer::{drop_pending_timer_signal, with_pending_timer_signal};
 mod exit_path;
 use exit_path::ExitPathSummary;
 
-pub(crate) mod exit_handover;
+mod exit_handover;
 
 mod child_event;
 mod exited_leader;

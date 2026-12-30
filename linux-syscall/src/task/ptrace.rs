@@ -161,6 +161,9 @@ impl Syscall<'_> {
         if !ptrace::yama::may_traceme(parent_cap) {
             return Err(LxError::EPERM);
         }
+        if !linux_object::landlock::may_be_traced_by(&parent) {
+            return Err(LxError::EPERM);
+        }
         let thread = self.thread.inner();
         let t = ptrace::attach(&thread, parent.id(), false, 0)?;
         t.state().cap_at_attach = parent_cap;
@@ -194,7 +197,8 @@ impl Syscall<'_> {
             &target_linux.credentials(),
             false,
             target_linux.dumpable(),
-        ) {
+        ) || !linux_object::landlock::may_ptrace_process(&target)
+        {
             return Err(LxError::EPERM);
         }
         let creds = self.linux_process().credentials();
@@ -334,6 +338,8 @@ impl Syscall<'_> {
             }
             req::GET_SYSCALL_INFO => syscall_info_request(thread, t, addr, data),
             req::SET_SYSCALL_INFO => set_syscall_info(thread, t, addr, data),
+            super::sud::PTRACE_GET_CONFIG => super::sud::ptrace_get_config(thread, addr, data),
+            super::sud::PTRACE_SET_CONFIG => super::sud::ptrace_set_config(thread, addr, data),
             _ => self.ptrace_regs(thread, t, request, addr, data),
         }
     }

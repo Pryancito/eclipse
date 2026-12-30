@@ -734,7 +734,19 @@ impl Process {
         vmar: Arc<VmAddressRegion>,
         ext: impl Any + Send + Sync,
     ) -> ZxResult<Arc<Self>> {
-        Self::create_in(job, name, Space::own(vmar), ext)
+        Self::create_in(job, name, Space::own(vmar), ext, None)
+    }
+
+    /// [`Self::create_with_ext`] with the pid `id` (`clone3`'s `set_tid`):
+    /// `ALREADY_EXISTS` when somebody wears it.
+    pub fn create_with_ext_at(
+        job: &Arc<Job>,
+        name: &str,
+        ext: impl Any + Send + Sync,
+        id: Option<KoID>,
+    ) -> ZxResult<Arc<Self>> {
+        let vmar = VmAddressRegion::try_new_root()?;
+        Self::create_in(job, name, Space::own(vmar), ext, id)
     }
 
     /// Create a new process that runs in `lender`'s address space until it
@@ -748,6 +760,17 @@ impl Process {
         lender: &Process,
         ext: impl Any + Send + Sync,
     ) -> ZxResult<Arc<Self>> {
+        Self::create_sharing_address_space_at(job, name, lender, ext, None)
+    }
+
+    /// [`Self::create_sharing_address_space`] with the pid `id`.
+    pub fn create_sharing_address_space_at(
+        job: &Arc<Job>,
+        name: &str,
+        lender: &Process,
+        ext: impl Any + Send + Sync,
+        id: Option<KoID>,
+    ) -> ZxResult<Arc<Self>> {
         let space = {
             let lent = lender.space.lock();
             Space {
@@ -755,7 +778,7 @@ impl Process {
                 hold: Some(lent.hold.clone().ok_or(ZxError::BAD_STATE)?),
             }
         };
-        Self::create_in(job, name, space, ext)
+        Self::create_in(job, name, space, ext, id)
     }
 
     fn create_in(
@@ -763,9 +786,14 @@ impl Process {
         name: &str,
         space: Space,
         ext: impl Any + Send + Sync,
+        id: Option<KoID>,
     ) -> ZxResult<Arc<Self>> {
+        let base = match id {
+            Some(id) => KObjectBase::with_name_pooled_at(name, id).ok_or(ZxError::ALREADY_EXISTS)?,
+            None => KObjectBase::with_name_pooled(name),
+        };
         let proc = Arc::new(Process {
-            base: KObjectBase::with_name_pooled(name),
+            base,
             _counter: CountHelper::new(),
             cache_prog: core::sync::atomic::AtomicU16::new(0),
             job: job.clone(),

@@ -3358,6 +3358,7 @@ name = "zcore-loader"
 version = "0.1.0"
 dependencies = [
  "async-std",
+ "async-trait",
  "cfg-if 1.0.0",
  "env_logger",
  "executor",

@@ -1,6 +1,5 @@
 //! `clone` without `CLONE_VM`, through the syscall: a `CLONE_PARENT` child
-//! is the caller's sibling, and `CLONE_SYSVSEM` is refused like the other
-//! sharing a plain fork cannot do.
+//! is the caller's sibling, and `CLONE_SYSVSEM` shares the `SEM_UNDO` list.
 //!
 //! Fixed pids live in 44_41x.
 
@@ -67,21 +66,29 @@ fn a_plain_fork_is_still_the_callers() {
     });
 }
 
-/// A child's `semop(.., SEM_UNDO)` was undone when the child exited, where
-/// Linux keeps it on the list it shares with its parent.
+/// `clone(CLONE_SYSVSEM | SIGCHLD)`, as xfstests' `t_ofd_locks` does: a
+/// process, with its parent's `SEM_UNDO` list (`kcmp(KCMP_SYSVSEM)` sees
+/// one list), where a plain fork gets a list of its own.
 #[test]
-fn clone_sysvsem_without_a_thread_is_refused() {
+fn clone_sysvsem_without_a_thread_shares_the_undo_list() {
     let proc = a_process(44_413, "sysvsem");
     on_a_thread(&proc, move |sys| {
         Box::pin(async move {
-            assert_eq!(
-                clone(
-                    sys,
-                    CloneFlags::SYSVSEM.bits() | LinuxSignal::SIGCHLD as usize
-                )
-                .await,
-                Err(LxError::EINVAL)
-            );
+            sys.linux_process().semaphores_make_undo_list();
+            let mine = sys.linux_process().semaphores_undo_list_id();
+            assert!(mine.is_some());
+            let pid = clone(
+                sys,
+                CloneFlags::SYSVSEM.bits() | LinuxSignal::SIGCHLD as usize,
+            )
+            .await
+            .expect("CLONE_SYSVSEM is a fork that shares the undo list");
+            let child = linux_object::process::find_task(pid as KoID).unwrap();
+            assert!(sys.linux_process().has_child(pid as KoID));
+            assert_eq!(child.linux().semaphores_undo_list_id(), mine);
+            let pid = clone(sys, LinuxSignal::SIGCHLD as usize).await.unwrap();
+            let plain = linux_object::process::find_task(pid as KoID).unwrap();
+            assert_eq!(plain.linux().semaphores_undo_list_id(), None);
         })
     });
 }

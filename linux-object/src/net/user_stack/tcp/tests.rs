@@ -158,7 +158,7 @@ fn a_connect_is_told_and_is_done_when_the_stack_says_so() {
     let now = status(&s);
     assert!(!now.read && now.write && !now.error && !now.hangup);
     assert_eq!(Socket::take_so_error(&s), 0);
-    assert_eq!(connect(&s, at(HOST, 80)), Err(LxError::EISCONN));
+    assert_eq!(connect(&s, at(HOST, 80)), Ok(0));
     assert_eq!(ip(Socket::endpoint(&s).unwrap()), at(STACK_ADDR, port));
     assert_eq!(ip(Socket::remote_endpoint(&s).unwrap()), at(HOST, 80));
     assert_eq!(Socket::socket_type(&s), Some(SocketType::SOCK_STREAM));
@@ -524,7 +524,7 @@ fn both_ends_of_a_connection_within_this_machine_are_listed() {
     assert_eq!(Socket::bind(&l, Endpoint::Ip(at(here, 8090))), Ok(0));
     assert_eq!(Socket::listen(&l), Ok(0));
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(here, 8090)), Ok(0));
+    assert_eq!(connect(&c, at(here, 8090)), Err(LxError::EINPROGRESS));
     let port = ip(Socket::endpoint(&c).unwrap()).port;
     let mut listed = stack.link.listed_streams();
     listed.sort_by_key(|row| (row.state, row.local.port));
@@ -931,7 +931,7 @@ fn a_tcp_socket_keeps_its_options_and_a_connection_has_the_listeners() {
     while stack.told().is_some() {}
 
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8090)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8090)), Err(LxError::EINPROGRESS));
     let (s, _) = accepted(&l);
     for sock in [&l, &*s] {
         assert!(sock.so_keepalive() && sock.so_broadcast() && sock.so_reuseport());
@@ -989,7 +989,7 @@ fn two_programs_of_this_machine_are_joined_and_the_stack_is_not_told() {
     // Made by the time connect returns, also for a socket that does
     // not wait: there is nobody to wait for.
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     assert!(status(&c).write);
     assert!(status(&l).read);
     let (s, from) = accepted(&l);
@@ -1024,7 +1024,10 @@ fn two_programs_of_this_machine_are_joined_and_the_stack_is_not_told() {
     // The whole of 127.0.0.0/8 is this machine, and so is the stack's
     // own address, which is then each end's.
     let other = stream(&stack);
-    assert_eq!(connect(&other, at([127, 0, 0, 53], 8080)), Ok(0));
+    assert_eq!(
+        connect(&other, at([127, 0, 0, 53], 8080)),
+        Err(LxError::EINPROGRESS)
+    );
     let (s2, from) = accepted(&l);
     assert_eq!(from.addr, IpAddress::v4(127, 0, 0, 1));
     assert_eq!(
@@ -1032,7 +1035,10 @@ fn two_programs_of_this_machine_are_joined_and_the_stack_is_not_told() {
         at([127, 0, 0, 53], 8080)
     );
     let own = stream(&stack);
-    assert_eq!(connect(&own, at(STACK_ADDR, 8080)), Ok(0));
+    assert_eq!(
+        connect(&own, at(STACK_ADDR, 8080)),
+        Err(LxError::EINPROGRESS)
+    );
     let (s3, from) = accepted(&l);
     assert_eq!(from.addr, IpAddress::Ipv4(Ipv4Address(STACK_ADDR)));
     assert_eq!(ip(Socket::endpoint(&*s3).unwrap()), at(STACK_ADDR, 8080));
@@ -1047,6 +1053,43 @@ fn two_programs_of_this_machine_are_joined_and_the_stack_is_not_told() {
     assert_eq!(stack.told(), Some(close_message(closed)));
 }
 
+/// `listen(fd, 0)` still holds one connection (`sk_acceptq_is_full`
+/// is `>`, not `>=`); a connect past that is not answered, and stays
+/// under way, until an accept makes room (liburing's connect.t).
+#[test]
+fn a_full_queue_leaves_a_connect_of_this_machine_under_way() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let l = stream(&stack);
+    assert_eq!(Socket::bind(&l, any(8085)), Ok(0));
+    assert_eq!(Socket::listen_backlog(&l, 0), Ok(0));
+    while stack.told().is_some() {}
+
+    let first = stream(&stack);
+    assert_eq!(connect(&first, at(HERE, 8085)), Err(LxError::EINPROGRESS));
+    assert!(status(&first).write);
+    let second = stream(&stack);
+    assert_eq!(connect(&second, at(HERE, 8085)), Err(LxError::EINPROGRESS));
+    assert!(!status(&second).write);
+    assert_eq!(connect(&second, at(HERE, 8085)), Err(LxError::EALREADY));
+
+    // The first is taken, and the second is let in.
+    let (_s, from) = accepted(&l);
+    assert_eq!(from, ip(Socket::endpoint(&first).unwrap()));
+    assert!(status(&second).write);
+    let (_s2, from) = accepted(&l);
+    assert_eq!(from, ip(Socket::endpoint(&second).unwrap()));
+
+    // One still waiting when the listener goes is refused.
+    let third = stream(&stack);
+    let fourth = stream(&stack);
+    assert_eq!(connect(&third, at(HERE, 8085)), Err(LxError::EINPROGRESS));
+    assert_eq!(connect(&fourth, at(HERE, 8085)), Err(LxError::EINPROGRESS));
+    assert!(!status(&fourth).write);
+    drop(l);
+    assert_eq!(connect(&fourth, at(HERE, 8085)), Err(LxError::ECONNREFUSED));
+}
+
 /// What two joined sockets write is what `lo` shows: a packet for
 /// each write, of what was written and the headers a segment has.
 #[test]
@@ -1055,7 +1098,7 @@ fn what_joined_sockets_write_is_counted_on_lo() {
     let stack = stack();
     let l = listener(&stack, any(8081));
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8081)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8081)), Err(LxError::EINPROGRESS));
     let (s, _) = accepted(&l);
 
     // The connection itself is no packet of data.
@@ -1076,7 +1119,7 @@ fn a_connection_within_this_machine_holds_a_window_and_no_more() {
     let stack = stack();
     let l = listener(&stack, any(8080));
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     let (s, _) = accepted(&l);
 
     // The writer is taken from until the reader holds a window, and
@@ -1092,23 +1135,23 @@ fn a_connection_within_this_machine_holds_a_window_and_no_more() {
             }
         }
     }
-    assert_eq!(written, STREAM_WINDOW);
+    // As much as Linux lets a connection on `lo` hold, autotuned.
+    assert_eq!(written, JOINED_WINDOW);
     assert!(!status(&c).write);
 
     // Reading less than half a window gives no room back yet; past
     // half, all that was read.
-    let mut buf = alloc::vec![0u8; STREAM_WINDOW / 2 - 1];
+    let mut buf = alloc::vec![0u8; JOINED_WINDOW / 2 - 1];
     assert_eq!(read(&s, &mut buf), Ok(buf.len()));
     assert!(buf.iter().all(|&b| b == 7));
     assert!(!status(&c).write);
     assert_eq!(read(&s, &mut buf[..1]), Ok(1));
     assert!(status(&c).write);
-    assert_eq!(Socket::write(&c, &chunk, None), Ok(60000));
-    assert_eq!(Socket::write(&c, &chunk, None), Ok(60000));
-    assert_eq!(
-        Socket::write(&c, &chunk, None),
-        Ok(STREAM_WINDOW / 2 - 120000)
-    );
+    let mut again = 0;
+    while let Ok(n) = Socket::write(&c, &chunk, None) {
+        again += n;
+    }
+    assert_eq!(again, JOINED_WINDOW / 2);
     assert_eq!(Socket::write(&c, &chunk, None), Err(LxError::EAGAIN));
     assert_eq!(stack.told(), None);
 }
@@ -1126,7 +1169,7 @@ fn nobody_listening_on_this_machine_is_a_connection_refused() {
         IpAddress::v4(0, 0, 0, 0)
     );
     let l = listener(&stack, any(8080));
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     let (s, _) = accepted(&l);
 
     // A listener that stops is nobody again, and the connection it
@@ -1147,7 +1190,7 @@ fn an_end_that_closes_is_the_end_and_then_a_reset() {
     let stack = stack();
     let l = listener(&stack, any(8080));
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     let (s, _) = accepted(&l);
     assert_eq!(Socket::write(&*s, b"ultimo", None), Ok(6));
     drop(s);
@@ -1166,7 +1209,7 @@ fn an_end_that_closes_is_the_end_and_then_a_reset() {
     // A connection nobody accepted, closed by who made it: there to
     // accept, with what was written and the end.
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     assert_eq!(Socket::write(&c, b"prisa", None), Ok(5));
     drop(c);
     let (s, _) = accepted(&l);
@@ -1177,7 +1220,7 @@ fn an_end_that_closes_is_the_end_and_then_a_reset() {
     // And one nobody accepted when the listener closes: the end, for
     // who made it.
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     let closed = l.sock;
     drop(l);
     assert_eq!(read(&c, &mut buf), Ok(0));
@@ -1213,7 +1256,7 @@ fn an_ipv6_socket_carries_ipv4() {
     // come from the IPv4 address it has, the way such a socket says
     // one. What is accepted is a socket like its listener.
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     let (s, from) = accepted(&l);
     assert_eq!(from, at6("::ffff:127.0.0.1", from.port));
     assert_eq!(
@@ -1235,15 +1278,12 @@ fn an_ipv6_socket_carries_ipv4() {
     assert_eq!(listed.iter().filter(|row| row.v6).count(), 2);
     assert_eq!(listed[0].local, at([0, 0, 0, 0], 8080));
 
-    // `::1` is this machine too.
+    // `::1` is this machine too, and is said so.
     let c6 = stream6();
-    assert_eq!(connect(&c6, at6("::1", 8080)), Ok(0));
-    assert_eq!(
-        ip(Socket::remote_endpoint(&c6).unwrap()),
-        at6("::ffff:127.0.0.1", 8080)
-    );
+    assert_eq!(connect(&c6, at6("::1", 8080)), Err(LxError::EINPROGRESS));
+    assert_eq!(ip(Socket::remote_endpoint(&c6).unwrap()), at6("::1", 8080));
     let (_s6, from) = accepted(&l);
-    assert_eq!(from, at6("::ffff:127.0.0.1", from.port));
+    assert_eq!(from, at6("::1", from.port));
     assert_eq!(stack.told(), None);
 
     // An IPv4 address elsewhere goes to the stack as what it is.
@@ -1451,7 +1491,7 @@ fn an_ipv6_socket_carries_ipv6() {
     // An address of the card's own is this machine: the two are
     // joined, each with that address, and the stack is not told.
     let c = stream6();
-    assert_eq!(connect(&c, at6("fec0::7", 8080)), Ok(0));
+    assert_eq!(connect(&c, at6("fec0::7", 8080)), Err(LxError::EINPROGRESS));
     let (sc, from) = accepted(&l);
     assert_eq!(from, at6("fec0::7", from.port));
     assert_eq!(ip(Socket::endpoint(&c).unwrap()), from);
@@ -1581,18 +1621,18 @@ fn a_socket_for_ipv6_only_listens_beside_one_of_ipv4() {
     // which is told it came from there, and who connects to
     // 127.0.0.1 the other.
     let c6 = stream6();
-    assert_eq!(connect(&c6, at6("::1", 8080)), Ok(0));
+    assert_eq!(connect(&c6, at6("::1", 8080)), Err(LxError::EINPROGRESS));
     let (s6, from) = accepted(&l6);
     assert_eq!(from, at6("::1", from.port));
     assert_eq!(ip(Socket::endpoint(&*s6).unwrap()), at6("::1", 8080));
     assert_eq!(accept(&l4).err(), Some(LxError::EAGAIN));
     let c4 = stream(&stack);
-    assert_eq!(connect(&c4, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c4, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     assert_eq!(accepted(&l4).1.addr, at(HERE, 0).addr);
     assert_eq!(accept(&l6).err(), Some(LxError::EAGAIN));
     // And at an address of the card's own.
     let c = stream6();
-    assert_eq!(connect(&c, at6("fec0::7", 8080)), Ok(0));
+    assert_eq!(connect(&c, at6("fec0::7", 8080)), Err(LxError::EINPROGRESS));
     assert_eq!(accepted(&l6).1.addr, at6("fec0::7", 0).addr);
     assert_eq!(stack.told(), None);
 
@@ -1640,7 +1680,7 @@ fn a_listener_bound_to_this_machine_is_not_the_stacks() {
 
     // The address it is bound to, and no other of this machine's.
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     let (s, _) = accepted(&l);
     assert_eq!(ip(Socket::endpoint(&*s).unwrap()), at(HERE, 8080));
     for other in [[127, 0, 0, 2], STACK_ADDR] {
@@ -1652,7 +1692,7 @@ fn a_listener_bound_to_this_machine_is_not_the_stacks() {
     let b = stream(&stack);
     assert_eq!(Socket::bind(&b, Endpoint::Ip(at(HERE, 0))), Ok(0));
     assert_eq!(connect(&b, at(HOST, 80)), Err(LxError::EINVAL));
-    assert_eq!(connect(&b, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&b, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     // An address that is neither the stack's nor this machine's is
     // not one to bind to.
     let no = stream(&stack);
@@ -1802,7 +1842,7 @@ fn a_stack_that_dies_takes_its_connections_and_leaves_the_rest() {
     assert_eq!(Socket::bind(&local, Endpoint::Ip(at(HERE, 8081))), Ok(0));
     assert_eq!(Socket::listen(&local), Ok(0));
     let c = stream(&stack);
-    assert_eq!(connect(&c, at(HERE, 8081)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8081)), Err(LxError::EINPROGRESS));
     let (s, _) = accepted(&local);
     while stack.told().is_some() {}
 
@@ -1849,7 +1889,7 @@ fn a_stack_that_dies_takes_its_connections_and_leaves_the_rest() {
     assert_eq!(read(&s, &mut buf), Ok(4));
     let fresh = ServedTcpSocket::new(link.clone(), false).unwrap();
     FileLike::set_flags(&fresh, OpenFlags::NON_BLOCK).unwrap();
-    assert_eq!(connect(&fresh, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&fresh, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     let (lost, _) = accepted(&listening);
     assert!(status(&lost).error, "the one that came in and waited");
     let (found, _) = accepted(&listening);
@@ -1902,7 +1942,7 @@ fn a_machine_alone_joins_its_programs_and_has_no_way_out() {
     // Its programs find each other with no stack, now and for good.
     let c = ServedTcpSocket::new(link.clone(), false).unwrap();
     FileLike::set_flags(&c, OpenFlags::NON_BLOCK).unwrap();
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     // What would leave has no way to: not a network that is down
     // for now, and nothing is left on the socket for later.
     let out = ServedTcpSocket::new(link.clone(), false).unwrap();
@@ -1925,7 +1965,7 @@ fn a_listener_from_before_the_stack_is_told_when_it_comes() {
     // It listens for the programs of this machine meanwhile.
     let c = ServedTcpSocket::new(link.clone(), false).unwrap();
     FileLike::set_flags(&c, OpenFlags::NON_BLOCK).unwrap();
-    assert_eq!(connect(&c, at(HERE, 8080)), Ok(0));
+    assert_eq!(connect(&c, at(HERE, 8080)), Err(LxError::EINPROGRESS));
     // Nothing leaves the machine yet.
     let out = ServedTcpSocket::new(link.clone(), false).unwrap();
     FileLike::set_flags(&out, OpenFlags::NON_BLOCK).unwrap();
@@ -2023,6 +2063,28 @@ fn so_sndbuf_and_so_rcvbuf_are_kept_doubled_as_linux_keeps_them() {
     assert_eq!(opts.buffers().0, 2_000_000);
     assert_eq!(opts.set_buf(7, &[1, 0]), Some(Err(LxError::EINVAL)));
     assert_eq!(opts.set_buf(9, &1i32.to_ne_bytes()), None);
+}
+
+/// `TCP_USER_TIMEOUT` reads back what was set (liburing's
+/// socket-getsetsock-cmd.t), and a negative one is refused.
+#[test]
+fn the_user_timeout_reads_back_as_set() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let (s, _) = connected(&stack, 1000);
+    assert_eq!(
+        Socket::tcp_getsockopt(&s, 18),
+        Some(Ok(0u32.to_ne_bytes().to_vec()))
+    );
+    assert_eq!(Socket::setsockopt(&s, 6, 18, &int(5000)), Ok(0));
+    assert_eq!(
+        Socket::tcp_getsockopt(&s, 18),
+        Some(Ok(5000u32.to_ne_bytes().to_vec()))
+    );
+    assert_eq!(
+        Socket::setsockopt(&s, 6, 18, &int(-1)),
+        Err(LxError::EINVAL)
+    );
 }
 
 #[test]
@@ -2148,7 +2210,7 @@ fn a_connect_and_a_write_wait_as_long_as_so_sndtimeo_says() {
     // says so.
     assert_eq!(stack.told(), None);
     events(&stack, &[(sock, EV_CONNECTED, 4, &[])]);
-    assert_eq!(connect(&s, at(HOST, 80)), Err(LxError::EISCONN));
+    assert_eq!(connect(&s, at(HOST, 80)), Ok(0));
 
     // The stack takes four bytes and no more: the wait for room, which
     // is what a write that blocks does next, ends with the time.
@@ -2239,7 +2301,7 @@ fn a_connect_to_af_unspec_resets_the_connection_and_leaves_a_new_socket() {
     let (op, again) = parse_header(&stack.told().unwrap()).unwrap();
     assert_eq!((op, again), (OP_CONNECT, sock));
     events(&stack, &[(sock, EV_CONNECTED, 1000, &[])]);
-    assert_eq!(connect(&s, at(HOST, 80)), Err(LxError::EISCONN));
+    assert_eq!(connect(&s, at(HOST, 80)), Ok(0));
 
     // A port bind asked for by number stays.
     let b = stream(&stack);
@@ -2251,4 +2313,42 @@ fn a_connect_to_af_unspec_resets_the_connection_and_leaves_a_new_socket() {
     assert_eq!(ip(Socket::endpoint(&b).unwrap()).port, 40123);
     // A new socket has nothing to disconnect.
     assert_eq!(Socket::disconnect(&stream(&stack)), Ok(0));
+}
+
+#[test]
+fn a_connect_to_any_address_is_to_this_machine() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let l = listener(&stack, any(8080));
+    let c = stream(&stack);
+    assert_eq!(
+        connect(&c, at([0, 0, 0, 0], 8080)),
+        Err(LxError::EINPROGRESS)
+    );
+    let (s, _) = accepted(&l);
+    assert_eq!(ip(Socket::remote_endpoint(&c).unwrap()), at(HERE, 8080));
+    // The connect that finds it made is done; the next is told so.
+    assert_eq!(connect(&c, at([0, 0, 0, 0], 8080)), Ok(0));
+    assert_eq!(connect(&c, at([0, 0, 0, 0], 8080)), Err(LxError::EISCONN));
+    drop((c, s, l));
+}
+
+#[test]
+fn a_socket_of_ipv6_said_to_be_at_the_loopback_says_so() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let six = |port| IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::LOOPBACK), port);
+    let l = ServedTcpSocket::new(stack.link.clone(), true).unwrap();
+    FileLike::set_flags(&l, OpenFlags::NON_BLOCK).unwrap();
+    assert_eq!(Socket::bind(&l, Endpoint::Ip(six(1024))), Ok(0));
+    assert_eq!(ip(Socket::endpoint(&l).unwrap()), six(1024));
+    assert_eq!(Socket::listen(&l), Ok(0));
+    let c = ServedTcpSocket::new(stack.link.clone(), true).unwrap();
+    FileLike::set_flags(&c, OpenFlags::NON_BLOCK).unwrap();
+    assert_eq!(connect(&c, six(1024)), Err(LxError::EINPROGRESS));
+    assert_eq!(ip(Socket::remote_endpoint(&c).unwrap()), six(1024));
+    assert_eq!(ip(Socket::endpoint(&c).unwrap()).addr, six(0).addr);
+    let (s, from) = accepted(&l);
+    assert_eq!(from.addr, six(0).addr);
+    assert_eq!(ip(Socket::endpoint(&*s).unwrap()), six(1024));
 }

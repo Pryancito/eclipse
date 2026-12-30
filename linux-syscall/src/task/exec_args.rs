@@ -202,3 +202,11 @@ pub(super) fn argv_for_log(args: &[String]) -> String {
 mod abi_tests;
 #[cfg(test)]
 mod tests;
+
+/// Where [`Syscall::exec_path`] takes `argv` and `envp` from.
+pub enum ExecArrays {
+    /// The caller's own arrays of string pointers.
+    User(UserInPtr<UserInPtr<u8>>, UserInPtr<UserInPtr<u8>>),
+    /// Strings the kernel made: `call_usermodehelper`'s.
+    Kernel(Vec<String>, Vec<String>),
+}

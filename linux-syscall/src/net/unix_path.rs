@@ -165,14 +165,22 @@ impl Syscall<'_> {
         let Some(node) = sock.fs_node() else {
             return Ok(key);
         };
-        drop(sock);
         let proc = self.linux_process();
-        let inode = proc.lookup_inode_at(FileDesc::CWD, path, true)?;
+        let (inode, walked) = proc.lookup_inode_walked(FileDesc::CWD, path, true)?;
         let md = inode.metadata()?;
         if md.type_ != FileType::Socket || (md.dev, md.inode) != node {
             return Err(LxError::ECONNREFUSED);
         }
         proc.check_access(&md, ACCESS_WRITE, true)?;
+        // `security_unix_find`.
+        let server = sock.landlock_domain().cloned();
+        drop(sock);
+        linux_object::landlock::fs::unix_find(
+            &proc.root_inode(),
+            &walked.path(),
+            &inode,
+            server.as_deref(),
+        )?;
         Ok(key)
     }
 
@@ -185,7 +193,7 @@ impl Syscall<'_> {
     /// walk ends at no bound socket node (the caller's `ENOENT`).
     fn unix_reach_by_node(&self, path: &str, key: String) -> LxResult<String> {
         let proc = self.linux_process();
-        let Ok(inode) = proc.lookup_inode_at(FileDesc::CWD, path, true) else {
+        let Ok((inode, walked)) = proc.lookup_inode_walked(FileDesc::CWD, path, true) else {
             return Ok(key);
         };
         // Something is there, but no bound socket: a file that is not a
@@ -200,6 +208,13 @@ impl Syscall<'_> {
             return Err(LxError::ECONNREFUSED);
         };
         proc.check_access(&md, ACCESS_WRITE, true)?;
+        let server = UnixSocketState::lookup(&name).and_then(|s| s.landlock_domain().cloned());
+        linux_object::landlock::fs::unix_find(
+            &proc.root_inode(),
+            &walked.path(),
+            &inode,
+            server.as_deref(),
+        )?;
         Ok(name)
     }
 
