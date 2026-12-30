@@ -206,6 +206,8 @@ mod ino {
     pub const DM_DEV: usize = 0x24000;
 }
 
+/// What `/sys/fs/btrfs/features` lists besides `verity`.
+mod btrfs;
 /// `/sys/block/dm-N`.
 mod dm;
 /// `/sys/kernel/mm/hugepages`.
@@ -465,7 +467,7 @@ impl SysFsDirINode {
     fn names(self) -> &'static [&'static str] {
         match self {
             SysFsDirINode::Btrfs => &["features"],
-            SysFsDirINode::BtrfsFeatures => &["verity"],
+            SysFsDirINode::BtrfsFeatures => btrfs::NAMES,
         }
     }
 
@@ -513,6 +515,7 @@ impl INode for SysFsDirINode {
             (BtrfsFeatures, "verity") => Ok(Arc::new(
                 Pseudo::new("0\n", FileType::File).numbered(ino::FS_BTRFS_VERITY),
             )),
+            (BtrfsFeatures, n) => btrfs::feature(n).ok_or(FsError::EntryNotFound),
             _ => Err(FsError::EntryNotFound),
         }
     }

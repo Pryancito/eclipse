@@ -286,6 +286,16 @@ impl Volume {
         Ok((phys, avail))
     }
 
+    /// Forget the chunk at `logical` (balance removed it), and every cached
+    /// block in it: nothing maps there any more.
+    pub fn unregister_chunk(&mut self, logical: u64) {
+        if let Ok(i) = self.chunks.binary_search_by_key(&logical, |c| c.logical) {
+            let end = logical + self.chunks[i].length;
+            self.chunks.remove(i);
+            self.cache.retain(|&l, _| l < logical || l >= end);
+        }
+    }
+
     pub fn chunks(&self) -> &[ChunkMapping] {
         &self.chunks
     }
@@ -417,6 +427,12 @@ impl Volume {
             }
         }
         Ok(())
+    }
+
+    /// Forget every block not written yet: the device is not this
+    /// volume's any more.
+    pub fn drop_dirty(&mut self) {
+        self.cache.retain(|_, b| !b.dirty);
     }
 
     /// Forget a cached block (after freeing it).

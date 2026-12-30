@@ -225,6 +225,15 @@ impl btrfs::BlockDevice for DevAdapter {
     fn size(&self) -> u64 {
         self.size
     }
+
+    /// Past the buffer cache: a `mkfs` through the device node wrote the
+    /// disk, not this mount's cache, and the old superblock kept there made
+    /// a mount after it take the old volume back (btrfs/004 then 024).
+    fn read_fresh(&self, offset: u64, buf: &mut [u8]) -> btrfs::Result<()> {
+        let start = self.check_span(offset, buf.len(), "read_fresh")?;
+        self.inner.forget(start, buf.len());
+        btrfs::BlockDevice::read_at(self, offset, buf)
+    }
 }
 
 impl eclipsefs::BlockDevice for DevAdapter {
@@ -1063,6 +1072,15 @@ fn stat_to_metadata(st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
 }
 
 impl INode for BtrfsMountINode {
+    /// Which inode this is, subvolume included: every subvolume's top
+    /// directory says inode 256, as Linux's do, but they are not the
+    /// volume's top directory (`sv1/..` is the directory holding `sv1`, not
+    /// what the volume is mounted on: btrfs/048).
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        let fs = self.fs();
+        Some((Arc::as_ptr(&fs) as *const () as usize, self.ino as usize))
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);

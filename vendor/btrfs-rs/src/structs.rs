@@ -882,6 +882,46 @@ pub fn parse_inode_refs(b: &[u8]) -> Vec<(core::ops::Range<usize>, u64, Vec<u8>)
     out
 }
 
+/// `INODE_EXTREF` key type: a name of an inode kept apart from its
+/// directory's `INODE_REF` item.
+pub const INODE_EXTREF_KEY: u8 = 13;
+
+/// Offset of an `INODE_EXTREF` key: `crc32c(parent, name)` (Linux's
+/// `btrfs_extref_hash`, the seed cut to 32 bits).
+pub fn extref_hash(parent: u64, name: &[u8]) -> u64 {
+    crate::crc::crc32c_update(parent as u32, name) as u64
+}
+
+/// One `btrfs_inode_extref`: parent u64, index u64, name_len u16, name.
+pub fn encode_inode_extref(parent: u64, index: u64, name: &[u8]) -> Vec<u8> {
+    let mut b = alloc::vec![0u8; 18 + name.len()];
+    put_u64(&mut b, 0, parent);
+    put_u64(&mut b, 8, index);
+    put_u16(&mut b, 16, name.len() as u16);
+    b[18..].copy_from_slice(name);
+    b
+}
+
+/// The entries of an `INODE_EXTREF` item: (range, parent, index, name).
+pub fn parse_inode_extrefs(b: &[u8]) -> Vec<(core::ops::Range<usize>, u64, u64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 18 <= b.len() {
+        let n = get_u16(b, off + 16) as usize;
+        if off + 18 + n > b.len() {
+            break;
+        }
+        out.push((
+            off..off + 18 + n,
+            get_u64(b, off),
+            get_u64(b, off + 8),
+            b[off + 18..off + 18 + n].to_vec(),
+        ));
+        off += 18 + n;
+    }
+    out
+}
+
 pub fn encode_inode_ref(index: u64, name: &[u8]) -> Vec<u8> {
     let mut b = alloc::vec![0u8; 10 + name.len()];
     put_u64(&mut b, 0, index);

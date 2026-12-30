@@ -77,7 +77,7 @@ impl<'a> Tree<'a> {
     /// item's `generation`/`generation_v2` and the superblock's chunk root
     /// generation. The root tree's root is checked against the superblock
     /// generation itself, so there the block is restamped instead.
-    fn set_tree_root(&mut self, tree: u64, bytenr: u64, level: u8) -> Result<()> {
+    pub(crate) fn set_tree_root(&mut self, tree: u64, bytenr: u64, level: u8) -> Result<()> {
         self.roots.insert(tree, (bytenr, level));
         let block_gen = {
             let b = self.vol.read_block(bytenr)?;
@@ -424,7 +424,7 @@ impl<'a> Tree<'a> {
         items.iter().map(|(_, d)| ITEM_SIZE + d.len()).sum()
     }
 
-    fn leaf_capacity(&self) -> usize {
+    pub(crate) fn leaf_capacity(&self) -> usize {
         self.vol.nodesize - HEADER_SIZE
     }
 

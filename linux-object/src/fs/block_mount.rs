@@ -942,6 +942,17 @@ impl Device for CachedDevice {
         // sufficient.
         self.inner.sync()
     }
+
+    /// Write-through: nothing kept here is newer than the device, so it can
+    /// go. Someone else may have written the device since (a `mkfs`).
+    fn forget(&self, offset: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let first = (offset / SECTOR) as u64;
+        let last = ((offset + len - 1) / SECTOR) as u64;
+        self.cache.lock().invalidate_span(first, last);
+    }
 }
 
 /// Size in bytes of a mount's backing store.
@@ -1167,6 +1178,24 @@ mod block_byte_tests {
     fn cached(dev: Arc<MockBlock>, cap_sectors: usize) -> CachedDevice {
         let size = dev.block_count() * 512;
         CachedDevice::with_capacity(Arc::new(BlockByteDevice::new(dev)), size, cap_sectors)
+    }
+
+    /// What another writer put on the disk behind the cache (a `mkfs`
+    /// through the device node) is read once the range is forgotten.
+    #[test]
+    fn forget_reads_what_someone_else_wrote() {
+        let dev = MockBlock::new(64);
+        let raw = BlockByteDevice::new(dev.clone());
+        raw.write_at(0, &[1u8; 4096]).unwrap();
+        let cache = cached(dev.clone(), 64);
+        let mut b = [0u8; 4096];
+        cache.read_at(0, &mut b).unwrap();
+        raw.write_at(0, &[2u8; 4096]).unwrap();
+        cache.read_at(0, &mut b).unwrap();
+        assert_eq!(b[0], 1, "the cache keeps what it read");
+        cache.forget(0, 4096);
+        cache.read_at(0, &mut b).unwrap();
+        assert!(b.iter().all(|&x| x == 2));
     }
 
     /// Read-ahead is gated on a PROVEN sequential stream (see `StreamTable`):
