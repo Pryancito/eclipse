@@ -37,7 +37,8 @@ fn tmp(name: &str) -> Tmp {
 fn mkfs(name: &str) -> Tmp {
     let p = tmp(name);
     let f = fs::File::create(&p.0).unwrap();
-    f.set_len(512 << 20).unwrap();
+    f.set_len(std::env::var("IMG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(512u64) << 20)
+        .unwrap();
     drop(f);
     let out = Command::new("mkfs.btrfs").arg("-q").arg(&p.0).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -197,7 +198,9 @@ fn shape_of_btrfs(fs: &mut Btrfs, dir: u64, prefix: &str, out: &mut Shape) {
             FileKind::Symlink => ('l', fs.read_link(e.ino).unwrap()),
             FileKind::Regular => {
                 let mut b = vec![0u8; st.size as usize];
-                let n = fs.read(e.ino, 0, &mut b).unwrap();
+                let n = fs.read(e.ino, 0, &mut b).unwrap_or_else(|x| {
+                    panic!("read {path} ino {:#x} size {}: {x:?}", e.ino, st.size)
+                });
                 b.truncate(n);
                 ('f', b)
             }
@@ -504,4 +507,100 @@ fn set_fslabel_reaches_the_disk() {
     }
     let out = Command::new("btrfs").args(["filesystem", "label"]).arg(&img.0).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "foobar");
+}
+
+/// btrfs/033: a file written backwards 4 KiB at a time, under many
+/// snapshots, sent; `btrfs check` takes the volume.
+#[test]
+#[ignore = "slow: SEND_033=1 cargo test -- --ignored"]
+fn many_snapshots_of_a_fragmented_file() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("033");
+    {
+        let mut fs = mount(&img.0);
+        let top = fs.root_ino();
+        let foo = fs.create(top, "foo", FileKind::Regular, 0o644, 0).unwrap();
+        let n: u64 = std::env::var("N033").ok().and_then(|v| v.parse().ok()).unwrap_or(10240);
+        let buf = vec![0xcdu8; 4096];
+        for i in (1..=n).rev() {
+            fs.write(foo, i * 4096, &buf).unwrap();
+            fs.sync().unwrap();
+        }
+        let mut snaps = Vec::new();
+        for i in 0..=50 {
+            snaps.push(fs.subvol_snapshot(5, top, &format!("snap_{i}"), true).unwrap());
+        }
+        fs.sync().unwrap();
+        let _ = send(&mut fs, snaps[1], None);
+    }
+    let out = Command::new("btrfs").args(["check", "--readonly"]).arg(&img.0).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// btrfs/283: a 128 KiB extent shared by three files, one of which wrote
+/// over its second half: the other two take the first half from that one
+/// and the second half from each other.
+#[test]
+fn partly_shared_extents_clone_piece_by_piece() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("partial");
+    let mut fs = mount(&img.0);
+    let top = fs.root_ino();
+    let sv = fs.subvol_create(top, "sv").unwrap();
+    let r = fs.subvol_root_ino(sv);
+    let foo = file(&mut fs, r, "foo", &vec![0xab; 128 << 10]);
+    fs.sync().unwrap();
+    for n in ["bar", "baz"] {
+        let f = fs.create(r, n, FileKind::Regular, 0o644, 0).unwrap();
+        fs.clone_range(foo, 0, f, 0, 0).unwrap();
+    }
+    fs.write(foo, 64 << 10, &vec![0xcd; 64 << 10]).unwrap();
+    for n in ["foo", "bar", "baz"] {
+        let i = fs.lookup(r, n).unwrap();
+        let mut b = vec![0u8; 128 << 10];
+        fs.read(i, 0, &mut b).unwrap_or_else(|e| panic!("read {n} before snapshot: {e:?}"));
+    }
+    fs.sync().unwrap();
+    for n in ["foo", "bar", "baz"] {
+        let i = fs.lookup(r, n).unwrap();
+        let mut b = vec![0u8; 128 << 10];
+        fs.read(i, 0, &mut b).unwrap_or_else(|e| panic!("read {n} after sync: {e:?}"));
+    }
+    let s = fs.subvol_snapshot(sv, top, "snap", true).unwrap();
+    let sr = fs.subvol_root_ino(s);
+    for n in ["foo", "bar", "baz"] {
+        let i = fs.lookup(sr, n).unwrap();
+        let mut b = vec![0u8; 128 << 10];
+        fs.read(i, 0, &mut b).unwrap_or_else(|e| panic!("read snap/{n}: {e:?}"));
+    }
+    fs.sync().unwrap();
+    let rd = |fs: &mut Btrfs, at: &str| {
+        for n in ["foo", "bar", "baz"] {
+            let i = fs.lookup(sr, n).unwrap();
+            let mut b = vec![0u8; 128 << 10];
+            fs.read(i, 0, &mut b).unwrap_or_else(|e| panic!("read snap/{n} {at}: {e:?}"));
+        }
+    };
+    rd(&mut fs, "after sync");
+    let full = send(&mut fs, s, None);
+    rd(&mut fs, "after send");
+    let d = dump(&full, "partial-stream");
+    if std::env::var("SEND_SHOW").is_ok() {
+        eprintln!("{d}");
+    }
+    let clones: Vec<&str> = d.lines().filter(|l| l.starts_with("clone")).collect();
+    assert_eq!(clones.len(), 3, "{d}");
+    let out = tmp("recv-partial");
+    fs::create_dir_all(&out.0).unwrap();
+    let got = receive(&full, &out.0);
+    same_shape(&mut fs, s, &got);
 }

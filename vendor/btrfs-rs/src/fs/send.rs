@@ -855,28 +855,39 @@ impl Btrfs {
             }
             if d[20] == FILE_EXTENT_REG {
                 let (bytenr, eoff) = (get_u64(d, 21), get_u64(d, 37));
-                if let Some((c, n)) =
-                    self.clone_source(clones, names, ino, start, bytenr, eoff, end - start)
-                {
+                // Piece by piece: each part a file the receiver has holds
+                // goes as a clone of it, the rest as data (Linux's
+                // `send_extent_data` after `find_extent_clone`).
+                let mut at = start;
+                while at < end {
+                    let e = eoff + (at - start);
+                    let Some((c, n)) =
+                        self.clone_source(clones, names, ino, at, bytenr, e, end - at)
+                    else {
+                        break;
+                    };
                     flush(&mut ranges, ops);
                     ops.push_back(Op::Cmd(
-                        c.path(A_PATH, path).u64(A_FILE_OFFSET, start).u64(A_CLONE_LEN, n).finish(),
+                        c.path(A_PATH, path).u64(A_FILE_OFFSET, at).u64(A_CLONE_LEN, n).finish(),
                     ));
-                    if start + n == end {
-                        continue;
-                    }
-                    // The source ends inside the extent: the rest is data.
-                    ranges.push((start + n, end));
+                    at += n;
+                }
+                if at == end {
                     continue;
                 }
                 clones.at.entry(bytenr).or_default().push((
                     false,
                     ino,
-                    start,
-                    eoff,
-                    end - start,
+                    at,
+                    eoff + (at - start),
+                    end - at,
                     size,
                 ));
+                match ranges.last_mut() {
+                    Some(last) if last.1 >= at => last.1 = last.1.max(end),
+                    _ => ranges.push((at, end)),
+                }
+                continue;
             }
             match ranges.last_mut() {
                 Some(last) if last.1 >= start => last.1 = last.1.max(end),
@@ -906,36 +917,43 @@ impl Btrfs {
         if start % sector != 0 {
             return None;
         }
+        let mut best: Option<(bool, u64, u64, u64)> = None; // (in parent, inode, from, len)
         for &(in_parent, src, soff, seoff, slen, ssize) in clones.at.get(&bytenr)? {
-            if eoff < seoff || eoff + len > seoff + slen {
+            // The source must hold the first byte asked for.
+            if eoff < seoff || eoff >= seoff + slen {
                 continue;
             }
             let from = soff + (eoff - seoff);
-            // Never past the source's end (`EINVAL`): what is past it goes
-            // as data.
-            let len = len.min(ssize.saturating_sub(from));
-            if len == 0 || from % sector != 0 || (len % sector != 0 && from + len != ssize) {
+            // As much as it holds, never past its end of file (`EINVAL`).
+            let mut n = len.min(seoff + slen - eoff).min(ssize.saturating_sub(from));
+            if n % sector != 0 && from + n != ssize {
+                n -= n % sector;
+            }
+            if n == 0 || from % sector != 0 {
                 continue;
             }
             // Not over itself.
-            if !in_parent && src == ino && from + len > start && start + len > from {
+            if !in_parent && src == ino && from + n > start && start + n > from {
                 continue;
             }
-            let (ids, path) = if in_parent {
-                (clones.parent?, clones.parent_names.path(src))
-            } else {
-                (clones.me, names.path(src))
-            };
-            return Some((
-                Cmd::new(C_CLONE)
-                    .attr(A_CLONE_UUID, &ids.0)
-                    .u64(A_CLONE_CTRANSID, ids.1)
-                    .path(A_CLONE_PATH, &path)
-                    .u64(A_CLONE_OFFSET, from),
-                len,
-            ));
+            if best.is_none_or(|b| n > b.3) {
+                best = Some((in_parent, src, from, n));
+            }
         }
-        None
+        let (in_parent, src, from, n) = best?;
+        let (ids, path) = if in_parent {
+            (clones.parent?, clones.parent_names.path(src))
+        } else {
+            (clones.me, names.path(src))
+        };
+        Some((
+            Cmd::new(C_CLONE)
+                .attr(A_CLONE_UUID, &ids.0)
+                .u64(A_CLONE_CTRANSID, ids.1)
+                .path(A_CLONE_PATH, &path)
+                .u64(A_CLONE_OFFSET, from),
+            n,
+        ))
     }
 
     pub fn send_next(&mut self, s: &mut SendStream, max: usize) -> Result<Vec<u8>> {
