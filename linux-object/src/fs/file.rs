@@ -1663,6 +1663,14 @@ impl File {
     }
 
     /// seek from given type and offset
+    /// Whether a seek leaves this file's position to its device, which
+    /// answers any offset and whence (`null_lseek`, `noop_llseek`): then a
+    /// negative absolute offset is no `EINVAL` either.
+    pub fn seek_ignores_offset(&self) -> bool {
+        let inner = self.inner.read();
+        super::seeks_to_zero(&*inner.inode) || super::seeks_nowhere(&*inner.inode)
+    }
+
     pub fn seek(&self, pos: SeekFrom) -> LxResult<u64> {
         // Pipes and FIFOs are not seekable (`ESPIPE`); `fallocate` already
         // refuses them the same way. Without this, `lseek(pipe_fd, 0, SEEK_SET)`
@@ -1674,9 +1682,16 @@ impl File {
         if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
-        if super::seeks_to_zero(&*self.inner.read().inode) {
-            self.inner.write().offset = 0;
-            return Ok(0);
+        {
+            let inner = self.inner.read();
+            if super::seeks_nowhere(&*inner.inode) {
+                return Ok(inner.offset);
+            }
+            if super::seeks_to_zero(&*inner.inode) {
+                drop(inner);
+                self.inner.write().offset = 0;
+                return Ok(0);
+            }
         }
         // A file written out when it is read has no end to seek from
         // (`seq_lseek`). Asked with no lock held: writing out

@@ -121,6 +121,35 @@ const NOBODY: Fown = Fown {
     setter_pid: 0,
 };
 
+/// `sock_do_ioctl`'s owner requests, on a socket only: `FIOSETOWN` and
+/// `SIOCSPGRP` read an int and are `f_setown`, `FIOGETOWN` and `SIOCGPGRP`
+/// write `f_getown`. `None` for any other request or file.
+pub(super) fn socket_ioctl(
+    file: &Arc<dyn FileLike>,
+    proc: &LinuxProcess,
+    request: usize,
+    arg: usize,
+) -> Option<LxResult<usize>> {
+    const FIOSETOWN: usize = 0x8901;
+    const SIOCSPGRP: usize = 0x8902;
+    const FIOGETOWN: usize = 0x8903;
+    const SIOCGPGRP: usize = 0x8904;
+    if !matches!(request, FIOSETOWN | SIOCSPGRP | FIOGETOWN | SIOCGPGRP) || !file.is_socket() {
+        return None;
+    }
+    Some(if matches!(request, FIOGETOWN | SIOCGPGRP) {
+        UserOutPtr::<i32>::from(arg)
+            .write(owner(file))
+            .map(|_| 0)
+            .map_err(Into::into)
+    } else {
+        UserInPtr::<i32>::from(arg)
+            .read()
+            .map_err(Into::into)
+            .and_then(|who| fcntl(file, proc, F_SETOWN, who as isize as usize).unwrap_or(Err(LxError::EINVAL)))
+    })
+}
+
 /// `fcntl`'s owner and signal commands: `None` when `cmd` is none of them,
 /// so the caller goes on with its own.
 pub(super) fn fcntl(

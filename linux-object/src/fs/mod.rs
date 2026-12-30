@@ -3624,6 +3624,13 @@ mod auto_root_tests;
 /// `drivers/char/mem.c` puts the position back to 0 and answers 0, whatever
 /// the offset and whence. They checked it as on a file, and a seek to a
 /// negative offset was `EINVAL` (stress-ng `full` failed).
+/// `/dev/random` and `/dev/urandom`: `noop_llseek` answers the position the
+/// file is at and moves nothing, whatever the offset and whence (gVisor
+/// `LseekDevUrandom`: a seek to -10 succeeds).
+pub(crate) fn seeks_nowhere(inode: &dyn INode) -> bool {
+    inode.downcast_ref::<RandomINode>().is_some()
+}
+
 pub(crate) fn seeks_to_zero(inode: &dyn INode) -> bool {
     inode.downcast_ref::<NullINode>().is_some()
         || inode.downcast_ref::<ZeroINode>().is_some()

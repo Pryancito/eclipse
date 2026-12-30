@@ -977,6 +977,10 @@ impl Syscall<'_> {
         let file_like = proc.get_open_file_like(fd)?;
         if whence == SEEK_DATA || whence == SEEK_HOLE {
             let file = file_like.downcast_ref::<File>().ok_or(LxError::EINVAL)?;
+            // `null_lseek`/`noop_llseek` answer every whence `ksys_lseek` lets by.
+            if file.seek_ignores_offset() {
+                return Ok(file.seek(SeekFrom::Current(0))? as usize);
+            }
             // A pipe or a FIFO has no `llseek` at all, so `vfs_llseek` fails
             // before the `whence` is looked at and all five answer ESPIPE.
             // Asking the file where it is now is how `File::seek` already
@@ -2260,6 +2264,9 @@ impl Syscall<'_> {
         // numbers come from `linux_object::fs::ioctl`, which is the one place
         // this kernel writes them: they used to be declared again right here,
         // and a second copy of an ABI number is a copy that can drift.
+        if let Some(res) = super::fown::socket_ioctl(&file_like, proc, request, arg1) {
+            return res;
+        }
         match request {
             // FIONREAD/SIOCINQ: bytes waiting to be read. Legal on sockets and
             // pipes, and answered per object kind (see `FileLike::

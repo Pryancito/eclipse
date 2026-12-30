@@ -32,6 +32,16 @@ pub(super) fn espipe_first(
         Err(_) if whence <= SEEK_END && file.seek(SeekFrom::Current(0)) == Err(LxError::ESPIPE) => {
             Err(LxError::ESPIPE)
         }
+        // A device that answers every seek itself (`/dev/null`,
+        // `/dev/urandom`) never reaches `vfs_setpos`'s negative check.
+        Err(_)
+            if whence <= SEEK_END
+                && file
+                    .downcast_ref::<linux_object::fs::File>()
+                    .is_some_and(|f| f.seek_ignores_offset()) =>
+        {
+            Ok(SeekFrom::Current(0))
+        }
         other => other,
     }
 }
