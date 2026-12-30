@@ -194,7 +194,7 @@ pub(super) fn defers(server: IpAddress, no_cookie: bool) -> bool {
 pub fn key_text(key: &[u8]) -> alloc::string::String {
     use core::fmt::Write;
     let mut s = alloc::string::String::new();
-    for (i, w) in key.chunks_exact(4).enumerate() {
+    for (i, w) in key.as_chunks::<4>().0.iter().enumerate() {
         let n = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         if i % 4 == 0 && i > 0 {
             s.push(',');
