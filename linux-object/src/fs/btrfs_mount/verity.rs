@@ -111,6 +111,11 @@ impl VerityFiles {
         self.refused.lock().get(&ino).copied()
     }
 
+    /// Whether any verity file of the mount was seen.
+    pub(super) fn seen_any(&self) -> bool {
+        self.any.load(Ordering::Acquire)
+    }
+
     /// The file is gone.
     pub(super) fn forget(&self, ino: u64) {
         if self.any.load(Ordering::Acquire) {
@@ -327,6 +332,7 @@ impl BtrfsVerity {
             let mut fs = self.fs.inner.lock();
             fs.verity_finish(self.ino, desc).map_err(map_err)
         };
+        self.fs.forget_flags(self.ino);
         match res {
             Ok(()) => {
                 self.fs.verity.insert(self.ino, info, Ok(()));

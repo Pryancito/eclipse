@@ -282,6 +282,10 @@ pub struct BtrfsMountFs {
     dev: usize,
     /// Its fs-verity files (see [`verity`]).
     verity: verity::VerityFiles,
+    /// The inode flags the last `metadata` read, by inode number: what the
+    /// `fs_flags` an open or a `statx` asks right after costs, instead of a
+    /// second tree lookup. Every change of flags here writes it.
+    last_flags: Mutex<Option<(u64, u64)>>,
     /// How many inode objects of each inode number are alive: an inode
     /// that loses its last name while one is (an open file) stays, as an
     /// orphan, until the last goes (`Btrfs::set_open_check`).
@@ -378,6 +382,14 @@ fn apply_sb_csum_option() {
 }
 
 impl BtrfsMountFs {
+    /// `ino`'s flags changed: [`Self::last_flags`] no longer holds them.
+    pub(super) fn forget_flags(&self, ino: u64) {
+        let mut last = self.last_flags.lock();
+        if last.is_some_and(|(i, _)| i == ino) {
+            *last = None;
+        }
+    }
+
     pub fn open(backend: &MountBackend, read_only: bool) -> Result<Arc<Self>> {
         apply_sb_csum_option();
         let size = backend_size(backend)?;
@@ -413,6 +425,7 @@ impl BtrfsMountFs {
             write_buf: Mutex::new(None),
             dev: rcore_fs::vfs::anon_dev(),
             verity: verity::VerityFiles::default(),
+            last_flags: Mutex::new(None),
             live,
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),
@@ -981,6 +994,7 @@ impl INode for BtrfsMountINode {
             st.mtime = st.mtime.max(at);
             st.ctime = st.ctime.max(at);
         }
+        *self.fs.last_flags.lock() = Some((self.ino, st.flags));
         let mut metadata = stat_to_metadata(&st, fs.sectorsize());
         metadata.dev = self.fs.dev;
         Ok(metadata)
@@ -1087,7 +1101,12 @@ impl INode for BtrfsMountINode {
             self.fs.reap(&mut fs);
             self.fs.up()?;
             self.fs.flush_any(&mut fs)?;
-            let child = fs.lookup(self.ino, &*on_disk(name)).ok();
+            let child = self
+                .fs
+                .verity
+                .seen_any()
+                .then(|| fs.lookup(self.ino, &*on_disk(name)).ok())
+                .flatten();
             fs.unlink(self.ino, &*on_disk(name)).map_err(map_err)?;
             if let Some(child) = child {
                 if fs.stat(child).is_err() {
@@ -1199,6 +1218,11 @@ impl INode for BtrfsMountINode {
 
     /// `btrfs_fileattr_get`: the inode's flags as chattr names them.
     fn fs_flags(&self) -> Option<u32> {
+        if let Some((ino, flags)) = *self.fs.last_flags.lock() {
+            if ino == self.ino {
+                return Some(fs_flags_of(flags));
+            }
+        }
         let mut fs = self.fs.inner.lock();
         let flags = fs.inode_flags(self.ino).ok()?;
         Some(fs_flags_of(flags))
@@ -1242,7 +1266,9 @@ impl INode for BtrfsMountINode {
         if new == old as u32 {
             return Some(Ok(()));
         }
-        Some(fs.set_inode_flags(self.ino, new).map_err(map_err))
+        let res = fs.set_inode_flags(self.ino, new).map_err(map_err);
+        self.fs.forget_flags(self.ino);
+        Some(res)
     }
 
     fn as_any_ref(&self) -> &dyn Any {
