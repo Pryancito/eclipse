@@ -508,6 +508,10 @@ impl INode for OvlNode {
         if self.child(name).is_ok() {
             return Err(FsError::EntryExist);
         }
+        // `ovl_create_object` makes it with the overlay's credentials.
+        if matches!(type_, FileType::CharDevice | FileType::BlockDevice) && !fs.may_mknod() {
+            return Err(FsError::NotPermitted);
+        }
         let upper = self.upper_for_change()?;
         let over_whiteout = Self::remove_whiteout(&upper, name)?;
         let made = upper.create2(name, type_, mode, data)?;

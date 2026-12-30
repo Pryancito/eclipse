@@ -418,6 +418,13 @@ fn options_are_read_as_overlayfs_reads_them() {
         (2, &["/d1".into()][..])
     );
     assert!(parse("lowerdir=/l,nooverride_creds").is_some());
+    assert_eq!(
+        parse("lowerdir=/l,override_creds=8000000")
+            .unwrap()
+            .creds_caps,
+        Some(1 << 27)
+    );
+    assert_eq!(parse("lowerdir=/l,override_creds=zz"), None);
     // `::` starts the data-only layers, one after each `::`.
     let o = parse("lowerdir=/a:/b::/d1::/d2").unwrap();
     assert_eq!(
@@ -483,4 +490,19 @@ fn a_copied_up_object_keeps_its_number_once_looked_up_again() {
     assert!(r.upper.find("sub").is_ok() && r.upper.find("f").is_ok());
     assert_eq!(numbers("sub"), dir);
     assert_eq!(numbers("f"), f);
+}
+
+#[test]
+fn device_nodes_need_the_overlays_own_mknod_right() {
+    let r = rig();
+    let ovl = mount(&r);
+    let root = ovl.root_inode();
+    root.create2("null", FileType::CharDevice, 0o644, 0x103).unwrap();
+    ovl.set_may_mknod(false);
+    assert_eq!(
+        root.create2("zero", FileType::CharDevice, 0o644, 0x105).err(),
+        Some(FsError::NotPermitted)
+    );
+    assert!(r.upper.find("zero").is_err());
+    root.create("file", FileType::File, 0o644).unwrap();
 }

@@ -26,6 +26,10 @@ pub struct OvlOptions {
     /// it changes is only what it refuses: lower layers of one filesystem
     /// idmapped in different ways (`ovl_get_layers`).
     pub index: bool,
+    /// The effective capabilities `override_creds` recorded, when the mount
+    /// API hands them over as `override_creds=<hex>` (the credentials of
+    /// the `fsconfig` caller); without, the mounter's own.
+    pub creds_caps: Option<u64>,
 }
 
 /// The options split at the commas that are not escaped (`\,`).
@@ -116,6 +120,9 @@ pub fn parse(data: &str) -> Option<OvlOptions> {
             ("userxattr", None) => o.userxattr = true,
             ("metacopy", Some("on")) => o.metacopy = true,
             ("index", Some("on")) => o.index = true,
+            ("override_creds", Some(v)) => {
+                o.creds_caps = Some(u64::from_str_radix(v, 16).ok()?);
+            }
             // Accepted, and what this overlay does anyway or does not
             // need: there is no index and no NFS export; with metacopy on,
             // a copy-up still copies the data along with the metadata.
