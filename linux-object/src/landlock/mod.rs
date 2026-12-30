@@ -46,10 +46,11 @@ pub mod net;
 /// The ABI this kernel has: `landlock_create_ruleset(NULL, 0,
 /// LANDLOCK_CREATE_RULESET_VERSION)`.
 pub const ABI_VERSION: usize = 12;
-/// The errata fixed here (`LANDLOCK_CREATE_RULESET_ERRATA`): all three
-/// Linux has, by construction (TCP-only checks of a socket, the signal scope
-/// of a thread's own process, the domain of the creator of a socket).
-pub const ERRATA: usize = 0b111;
+/// The errata fixed here (`LANDLOCK_CREATE_RULESET_ERRATA`): all five
+/// Linux has (TCP-only checks of a socket, the signal scope of a thread's
+/// own process, disconnected directories, whiteouts made under
+/// `MAKE_REG`, `REFER` denials in layered domains).
+pub const ERRATA: usize = 0b1_1111;
 
 /// `LANDLOCK_CREATE_RULESET_VERSION`.
 pub const CREATE_RULESET_VERSION: u32 = 1 << 0;
