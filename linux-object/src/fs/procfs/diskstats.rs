@@ -98,6 +98,18 @@ pub(super) fn proc_partitions_content() -> String {
             ));
         }
     }
+    for dev in crate::fs::dm::devices() {
+        use zcore_drivers::scheme::BlockScheme;
+        let sectors = dev.block_count();
+        if sectors > 0 {
+            rows.push((
+                crate::fs::dm::DM_MAJOR,
+                dev.minor(),
+                sectors,
+                String::from(dev.node_name()),
+            ));
+        }
+    }
     partitions_text(&rows)
 }
 

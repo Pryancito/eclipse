@@ -5,9 +5,7 @@
 
 use super::super::mount_state::{MS_BIND, MS_RDONLY, MS_REMOUNT};
 use super::super::{line_entry, new_mount_entry, record_mount, remount_entry, MountEntry};
-use super::{
-    bind_from, mount_holder_from, move_from, resolve_from, umount_from, MNT_DETACH, MNT_FORCE,
-};
+use super::{bind_from, mount_holder_from, move_from, resolve_from, umount_from, MNT_DETACH};
 use crate::error::LxError;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -271,14 +269,12 @@ impl FileSystem for Unsyncable {
 }
 
 #[test]
-fn an_umount_that_cannot_write_out_leaves_the_mount_and_its_line() {
+fn an_umount_that_cannot_write_out_still_takes_the_mount_and_its_line() {
+    // Linux's umount cannot fail on a write error: what could not be
+    // written is lost (generic/475 and 753 unmount a disk that answers EIO).
     let w = world();
     w.mount("disk", "/a", Arc::new(Unsyncable(fs_with("x"))));
-    assert_eq!(umount_from(&w.root, &w.table, "/a", 0), Err(LxError::EIO));
-    assert!(w.shows("/a", "x"));
-    assert_eq!(w.at("/a"), ["disk"], "the line went and the mount stayed");
-    // `umount -f` takes it down all the same, as Linux takes it without.
-    umount_from(&w.root, &w.table, "/a", MNT_FORCE).unwrap();
+    umount_from(&w.root, &w.table, "/a", 0).unwrap();
     assert!(!w.shows("/a", "x"));
     assert!(w.at("/a").is_empty());
 }

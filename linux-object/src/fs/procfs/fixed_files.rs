@@ -45,8 +45,22 @@ impl INode for ProcFixedLinkINode {
 /// for; the rest are the majors this kernel's nodes carry.
 pub(super) fn proc_devices_content() -> String {
     String::from(
-        "Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n 10 misc\n 13 input\n 29 fb\n116 alsa\n136 pts\n226 drm\n\nBlock devices:\n  7 loop\n  8 sd\n259 blkext\n",
+        "Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n 10 misc\n 13 input\n 29 fb\n116 alsa\n136 pts\n226 drm\n\nBlock devices:\n  7 loop\n  8 sd\n253 device-mapper\n259 blkext\n",
     )
+}
+
+/// `/proc/misc`: the minors of the misc char major (10) this kernel's
+/// nodes carry. `libdevmapper` finds `/dev/mapper/control`'s here.
+fn proc_misc_content() -> String {
+    String::from("236 device-mapper\n237 loop-control\n")
+}
+
+/// The `/proc/misc` node.
+pub(super) fn proc_misc() -> Arc<dyn INode> {
+    Arc::new(ProcSeqINode {
+        inode: 188,
+        generate: proc_misc_content,
+    })
 }
 
 /// `fs.file-max`, which `file-nr` repeats as its third field.

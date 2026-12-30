@@ -193,8 +193,14 @@ mod ino {
     /// `queue/` and its `loop/`), for up to `loopdev::MAX_DEVICES`.
     pub const LOOP_DEV: usize = 0x20000;
     pub const DEV_BLOCK: usize = 29;
+    /// Plus four times the mapped device's minor (`/sys/block/dm-N`, its
+    /// `queue/`, `dm/`, `holders/`), for up to `dm::MAX_DEVICES`; past
+    /// `LOOP_DEV + 3 * loopdev::MAX_DEVICES`.
+    pub const DM_DEV: usize = 0x24000;
 }
 
+/// `/sys/block/dm-N`.
+mod dm;
 /// `/sys/block/loopN`.
 mod loopdev;
 
@@ -690,7 +696,7 @@ impl INode for SysBlockDirINode {
             _ => {
                 if let Some(index) = block_index_by_name(name) {
                     Ok(Arc::new(SysBlockDevINode { index }))
-                } else if let Some(dir) = loopdev::find(name) {
+                } else if let Some(dir) = loopdev::find(name).or_else(|| dm::find(name)) {
                     Ok(dir)
                 } else {
                     Err(FsError::EntryNotFound)
@@ -904,7 +910,10 @@ impl INode for SysClassBlockDirINode {
             "." => Ok(Arc::new(SysClassBlockDirINode)),
             ".." => Ok(Arc::new(SysClassINode)),
             _ => {
-                if block_index_by_name(name).is_some() || loopdev::find(name).is_some() {
+                if block_index_by_name(name).is_some()
+                    || loopdev::find(name).is_some()
+                    || dm::find(name).is_some()
+                {
                     Ok(Arc::new(Pseudo::new(
                         &format!("../../block/{}", name),
                         FileType::SymLink,
@@ -925,6 +934,7 @@ impl INode for SysClassBlockDirINode {
 fn block_and_loop_names() -> Vec<String> {
     let mut names = list_block_devices();
     names.extend(loopdev::names());
+    names.extend(dm::names());
     names
 }
 

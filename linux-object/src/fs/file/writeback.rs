@@ -656,7 +656,8 @@ pub(in crate::fs) fn before_umount(fss: &[Arc<dyn FileSystem>], force: bool) -> 
     // Nor does a full disk: Linux reserved the room at write(2) and its
     // writeback cannot fail ENOSPC, so its umount never does (generic/013 on
     // a btrfs fsstress filled). What does not fit is lost, as the write that
-    // Linux would have refused; an I/O error still keeps the mount.
+    // Linux would have refused. An I/O error is returned: `umount_from`
+    // then drops what could not be written, as Linux does.
     let full = matches!(flushed, Err(LxError::ENOSPC));
     if full {
         warn!("umount: writeback found the filesystem full; dropping what did not fit");

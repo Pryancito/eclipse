@@ -243,20 +243,32 @@ impl INode for SysDevBlockDir {
             ".." => return Ok(Arc::new(super::SysDevDirINode)),
             _ => {}
         }
-        let minor = name
-            .strip_prefix(&format!("{}:", loopdev::LOOP_MAJOR))
-            .ok_or(FsError::EntryNotFound)?;
-        let dev = loopdev::by_name(&format!("loop{minor}")).ok_or(FsError::EntryNotFound)?;
+        let node = if let Some(minor) = name.strip_prefix(&format!("{}:", loopdev::LOOP_MAJOR)) {
+            let dev = loopdev::by_name(&format!("loop{minor}")).ok_or(FsError::EntryNotFound)?;
+            String::from(dev.node_name())
+        } else {
+            let minor = name
+                .strip_prefix(&format!("{}:", crate::fs::dm::DM_MAJOR))
+                .ok_or(FsError::EntryNotFound)?;
+            let dev = crate::fs::dm::by_node_name(&format!("dm-{minor}"))
+                .ok_or(FsError::EntryNotFound)?;
+            String::from(dev.node_name())
+        };
         Ok(Arc::new(Pseudo::new(
-            &format!("../../block/{}", dev.node_name()),
+            &format!("../../block/{node}"),
             FileType::SymLink,
         )))
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        let names: Vec<String> = loopdev::devices()
+        let mut names: Vec<String> = loopdev::devices()
             .iter()
             .map(|d| format!("{}:{}", loopdev::LOOP_MAJOR, d.index()))
             .collect();
+        names.extend(
+            crate::fs::dm::devices()
+                .iter()
+                .map(|d| format!("{}:{}", crate::fs::dm::DM_MAJOR, d.minor())),
+        );
         nth_entry(id, &names)
     }
 }

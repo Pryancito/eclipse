@@ -23,15 +23,18 @@ impl FdLookup for Fds<'_> {
 }
 
 impl Syscall<'_> {
-    /// `Some` when `file_like` is a loop device or its control node and
-    /// `request` one of theirs; `None` sends the ioctl down the ordinary
-    /// path (the node's `BLK*` ioctls).
+    /// `Some` when `file_like` is a loop device or its control node, or
+    /// `/dev/mapper/control`, and `request` one of theirs; `None` sends the
+    /// ioctl down the ordinary path (the node's `BLK*` ioctls).
     pub(super) fn sys_loop_ioctl(
         &self,
         file_like: &Arc<dyn FileLike>,
         request: usize,
         arg: usize,
     ) -> Option<SysResult> {
+        if let Some(ret) = self.sys_dm_ioctl(file_like, request, arg) {
+            return Some(ret);
+        }
         let file = file_like.downcast_ref::<File>()?;
         let inode = file.inode();
         if inode.downcast_ref::<LoopControl>().is_some() {
