@@ -2015,6 +2015,7 @@ mod direct_sigkill_tests {
             stopped: true,
             continued: true,
             children: WaitChildren::Sigchld,
+            thread: None,
         };
         assert_eq!(
             target.linux().take_wait_notification(any_change, false),

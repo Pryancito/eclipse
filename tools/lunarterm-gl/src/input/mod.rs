@@ -137,6 +137,17 @@ pub trait ActionContext<T: EventListener> {
     }
     /// **Lo de Eclipse**: una tecla para el cajetin.
     fn tecla_del_cajetin(&mut self, _pulsacion: &crate::cajetin::Pulsacion) {}
+
+    /// **Lo de Eclipse**: pasa el foco al cajetin fijo de la IA, o lo suelta.
+    fn enfocar_la_barra_de_ia(&mut self) {}
+
+    /// **Lo de Eclipse**: si el cajetin fijo se queda las teclas.
+    fn barra_de_ia_se_queda_las_teclas(&self) -> bool {
+        false
+    }
+
+    /// **Lo de Eclipse**: una tecla para el cajetin fijo.
+    fn tecla_de_la_barra_de_ia(&mut self, _tecla: &crate::barra_ia::Tecla) {}
     fn on_typing_start(&mut self) {}
     fn toggle_vi_mode(&mut self) {}
     fn inline_search_state(&mut self) -> &mut InlineSearchState;
@@ -194,6 +205,7 @@ impl<T: EventListener> Execute<T> for Action {
             // **Lo de Eclipse**: el cajetin de gemma4.
             Action::ExplicarConIa => ctx.explicar_con_ia(),
             Action::ProponerConIa => ctx.proponer_con_ia(),
+            Action::EnfocarBarraIa => ctx.enfocar_la_barra_de_ia(),
             action @ (Action::ViMotion(_) | Action::Vi(_))
                 if !ctx.terminal().mode().contains(TermMode::VI) =>
             {

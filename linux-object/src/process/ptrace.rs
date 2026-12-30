@@ -275,6 +275,34 @@ static TRACEES: Mutex<BTreeMap<KoID, Arc<Tracee>>> = Mutex::new(BTreeMap::new())
 /// at this first, and with nothing traced pay one relaxed load.
 static TRACED: AtomicUsize = AtomicUsize::new(0);
 
+/// The pids of the processes that died traced by their parent, until the
+/// parent files the death: its zombie stays one of the tracer's, which any
+/// of its waits may see (`eligible_child`: `if (ptrace || (wo->wo_flags &
+/// __WALL)) return 1;`), `__WCLONE` or not.
+static DIED_TRACED: Mutex<alloc::collections::BTreeSet<KoID>> =
+    Mutex::new(alloc::collections::BTreeSet::new());
+
+/// Process `pid` died traced by its parent ([`DIED_TRACED`]).
+pub(super) fn mark_died_traced(pid: KoID) {
+    DIED_TRACED.lock().insert(pid);
+}
+
+/// Whether process `pid` died traced by its parent ([`DIED_TRACED`]),
+/// forgetting it.
+pub fn take_died_traced(pid: KoID) -> bool {
+    DIED_TRACED.lock().remove(&pid)
+}
+
+/// Whether the leading thread of process `pid` is traced by `tracer`: a
+/// child its tracer's waits see whatever the signal it dies with.
+pub fn leader_traced_by(pid: KoID, tracer: KoID) -> bool {
+    any_traced()
+        && TRACEES
+            .lock()
+            .values()
+            .any(|t| t.pid == pid && t.tid == pid && t.tracer == tracer && !t.state.lock().detached)
+}
+
 /// Whether any thread on the machine is traced.
 pub fn any_traced() -> bool {
     TRACED.load(Ordering::Relaxed) != 0
@@ -361,6 +389,9 @@ pub fn detach(t: &Arc<Tracee>, signal: u8) {
 
 /// [`detach`], or the tracer's death (`exit_ptrace`) when `!asked`.
 fn let_go(t: &Arc<Tracee>, signal: u8, asked: bool) {
+    // Only the x86_64 single step is told apart below.
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = asked;
     {
         let mut s = t.state.lock();
         // `PTRACE_DETACH` ends a single step (`ptrace_disable`). The
@@ -650,13 +681,12 @@ pub fn thread_exited(thread: &Thread, status: i32) {
     // Asked of the thread's own process, not looked up by pid: by now the
     // parent may have reaped it already, and a second report of the death
     // of a pid it no longer knows is what crashed `strace -f`.
-    let parent_of_leader = t.tid == t.pid
-        && thread
-            .proc()
-            .try_linux()
-            .and_then(|lp| lp.parent())
-            .is_some_and(|parent| parent.id() == t.tracer);
+    let parent = thread.proc().try_linux().and_then(|lp| lp.parent());
+    let parent_of_leader = t.tid == t.pid && parent.as_ref().is_some_and(|p| p.id() == t.tracer);
     if parent_of_leader {
+        if let Some(lp) = parent.as_ref().and_then(|p| p.try_linux()) {
+            lp.note_traced_death(t.pid);
+        }
         forget_and_tell(&t);
         return;
     }

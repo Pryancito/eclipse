@@ -1408,8 +1408,11 @@ mod tests {
     use super::*;
 
     /// The tests that switch [`READ_AFTER_WRITERS`], one at a time: it is
-    /// one static for the whole test binary.
-    static READ_WAIT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// one static for the whole test binary. `cache_tests` switches it too,
+    /// under this same lock: with a lock of its own there, one of its tests
+    /// turned the wait back on under `a_waiting_writer_is_counted_...`,
+    /// whose reader then waited for a writer that waited for it.
+    pub(super) static READ_WAIT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Two mounts are two devices: a file of each with one inode number is
     /// not one file to whatever is keyed by `(st_dev, st_ino)`.

@@ -252,7 +252,10 @@ impl Syscall<'_> {
             // and almost everything else is an `int` and the same in both.
             // One table, both directions: [`crate::narrow::sockopt`].
             14 => self.sys_setsockopt(a[0], a[1], a[2], a[3].into(), a[4]),
-            15 => self.sys_getsockopt(a[0], a[1], a[2], a[3].into(), a[4].into()),
+            15 => {
+                self.tcp_refresh(a[0], a[1], a[2]).await;
+                self.sys_getsockopt(a[0], a[1], a[2], a[3].into(), a[4].into())
+            }
             // The envelope and the control messages inside it are converted
             // by asking the process its width ([`crate::narrow::msghdr`]), so these
             // two are the native handlers unchanged, like `readv`/`writev`.

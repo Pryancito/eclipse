@@ -26,6 +26,8 @@ pub struct Job {
     /// The folder it is going into, so the listing is re-read only if that is
     /// still the one on screen when it ends.
     pub dir: String,
+    /// When it started: the rate and the time left are measured from here.
+    pub t0: std::time::Instant,
 }
 
 impl Job {
@@ -33,16 +35,36 @@ impl Job {
         self.handle.as_ref().is_none_or(|h| !h.is_finished())
     }
 
-    /// The footer line: `Copiando foto.iso · 45% · 120 M de 260 M · Esc cancela`.
+    /// The footer line: `Copiando foto.iso · 45% · 120 M de 260 M · Esc cancela`,
+    /// with `· 96 M/s · quedan 24 s` before the Esc once it has run a second.
     pub fn line(&self, lang: Lang) -> String {
+        self.line_at(lang, self.t0.elapsed().as_secs_f64())
+    }
+
+    /// [`Self::line`] after `secs` seconds of copying.
+    pub fn line_at(&self, lang: Lang, secs: f64) -> String {
         let (d, t) = (self.prog.done.load(Ordering::Relaxed), self.prog.total.load(Ordering::Relaxed));
         let verb = lang.s(match (self.cut, self.prog.cancel.load(Ordering::Relaxed)) {
             (_, true) => Key::file_job_cancelling,
             (true, _) => Key::file_job_moving,
             (false, _) => Key::file_job_copying,
         });
+        // The rate is the average since the start, not the last tick's: a
+        // disk's write cache makes the first seconds of a copy several times
+        // faster than the rest, and a per-tick rate would jump about with it.
+        // Under a second there is no rate worth printing yet.
+        let rate = if secs >= 1.0 && d > 0 { Some(d as f64 / secs) } else { None };
+        let pace = rate
+            .map(|r| {
+                let (rest, word) = (left(t.saturating_sub(d) as f64 / r), lang.s(Key::file_job_left));
+                // `quedan 11 s` but `11 s left`: the word goes where each
+                // language puts it.
+                let rest = if lang == Lang::En { format!("{rest} {word}") } else { format!("{word} {rest}") };
+                format!(" · {}/s · {rest}", files::human_size(r as u64, lang))
+            })
+            .unwrap_or_default();
         format!(
-            "{verb} {} · {}% · {} {} {} · {}",
+            "{verb} {} · {}% · {} {} {}{pace} · {}",
             self.name,
             (self.prog.frac() * 100.0).floor() as u32,
             files::human_size(d, lang),
@@ -50,6 +72,16 @@ impl Job {
             files::human_size(t, lang),
             lang.s(Key::file_job_esc)
         )
+    }
+}
+
+/// The time left, the way a clock reads it: `24 s`, `3:05`, `1:02:40`.
+pub fn left(secs: f64) -> String {
+    let s = if secs.is_finite() { secs.ceil().max(0.0) as u64 } else { 0 };
+    match s {
+        0..=59 => format!("{s} s"),
+        60..=3599 => format!("{}:{:02}", s / 60, s % 60),
+        _ => format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60),
     }
 }
 
@@ -77,7 +109,7 @@ impl State {
         });
         let name = src.rsplit('/').next().unwrap_or(&src).to_string();
         self.note.clear();
-        self.job = Some(Job { handle: Some(handle), prog, name, cut, dir });
+        self.job = Some(Job { handle: Some(handle), prog, name, cut, dir, t0: std::time::Instant::now() });
     }
 
     /// Esc while a paste runs: ask it to stop.
@@ -131,6 +163,14 @@ impl State {
 /// copy has got, warning-coloured while it is being cancelled.
 pub fn draw_bar(cv: &mut Canvas, st: &State, job: &Job, x: i32, y: i32) -> i32 {
     let p = st.pal;
+    if st.look == Look::Corona {
+        // Corona reads a copy like any other reading: ticks, 2 px + 1 px,
+        // the same count of pixels as the segments so the text does not move.
+        let n = (SEGMENTS * (SEG_W + 1) + 1) / 3;
+        let on = if job.prog.cancel.load(Ordering::Relaxed) { super::corona::aviso() } else { p.accent };
+        super::corona::tics(cv, x, y, n, GLYPH_H - 4, job.prog.frac() as f64, on);
+        return SEGMENTS * (SEG_W + 1);
+    }
     let lit = (job.prog.frac() * SEGMENTS as f32).floor() as i32;
     let on = if job.prog.cancel.load(Ordering::Relaxed) { WARN } else { p.accent };
     for i in 0..SEGMENTS {
@@ -174,7 +214,7 @@ mod tests {
         let prog = Arc::new(Progress::default());
         prog.total.store(200 << 20, Ordering::Relaxed);
         prog.done.store(90 << 20, Ordering::Relaxed);
-        let j = Job { handle: None, prog: prog.clone(), name: "disco.iso".into(), cut: false, dir: "/".into() };
+        let j = Job { handle: None, prog: prog.clone(), name: "disco.iso".into(), cut: false, dir: "/".into(), t0: std::time::Instant::now() };
         assert!(j.running());
         assert_eq!(
             j.line(Lang::Es),
@@ -184,6 +224,19 @@ mod tests {
             j.line(Lang::En),
             "Copying disco.iso · 45% · 90 M of 200 M · Esc cancels"
         );
+        // After 9 s at 10 M/s: the rate and what is left, before the Esc.
+        assert_eq!(
+            j.line_at(Lang::Es, 9.0),
+            "Copiando disco.iso · 45% · 90 M de 200 M · 10 M/s · quedan 11 s · Esc cancela"
+        );
+        assert_eq!(
+            j.line_at(Lang::En, 9.0),
+            "Copying disco.iso · 45% · 90 M of 200 M · 10 M/s · 11 s left · Esc cancels"
+        );
+        assert_eq!(left(0.2), "1 s");
+        assert_eq!(left(185.0), "3:05");
+        assert_eq!(left(3760.0), "1:02:40");
+        assert_eq!(left(f64::INFINITY), "0 s");
         prog.cancel.store(true, Ordering::Relaxed);
         assert!(j.line(Lang::Es).starts_with("Cancelando"));
         assert!(j.line(Lang::En).starts_with("Cancelling"));

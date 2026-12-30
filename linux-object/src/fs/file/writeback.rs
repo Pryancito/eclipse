@@ -445,6 +445,16 @@ pub fn sync_shared_file_vmo(vmo: &Arc<VmObject>) -> LxResult {
     }
 }
 
+/// `stat` of a file mapped `MAP_SHARED`: the stores made through the mapping
+/// reach the file first, so its size, blocks and (through the write)
+/// `mtime`/`ctime` say they happened. Linux stamps the times at the first
+/// write fault (`file_update_time` from `page_mkwrite`); this kernel has no
+/// such fault, and a `stat` is the first place anyone can look (generic/080).
+/// Cheap when nothing is mapped shared; an error is left for `msync`/`fsync`.
+pub fn flush_before_stat(inode: &Arc<dyn INode>) {
+    let _ = flush_inode(inode);
+}
+
 /// `fsync`/`fdatasync`: the stores made through `MAP_SHARED` mappings of
 /// `inode` go to it first (`lld` writes its output so).
 pub(super) fn flush_inode(inode: &Arc<dyn INode>) -> LxResult {

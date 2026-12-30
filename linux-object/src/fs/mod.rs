@@ -75,6 +75,8 @@ pub(crate) mod kvm_state;
 #[path = "kvm/tables.rs"]
 pub(crate) mod kvm_tables;
 mod late_root;
+/// `/dev/loop-control` and `/dev/loopN`.
+pub mod loopdev;
 mod memfd;
 mod mnt_ns;
 mod mount_ops;
@@ -256,8 +258,8 @@ use crate::process::LinuxProcess;
 use devfs::RandomINode;
 /// What opening a `/proc/<pid>` file asks beyond its mode.
 pub use procfs::open_check as proc_open_check;
-pub use procfs::{namespaces_of, nsfs_target, NsRef};
 use procfs::ProcFS;
+pub use procfs::{namespaces_of, nsfs_target, NsRef};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
@@ -319,13 +321,14 @@ pub use eclipsefs_mount::set_read_after_writers as set_eclipsefs_read_after_writ
 pub use eclipsefs_mount::set_stat_cache as set_eclipsefs_stat_cache;
 pub use eventfd::{wait_for_write_room, EventFd};
 pub(crate) use file::cache_overlay_read;
+pub use file::release_removed_cache;
 pub use file::setid;
 #[cfg(test)]
 pub(crate) use file::store_through_mapping;
 #[cfg(test)]
 pub(crate) use file::{cache_overlay_write, REGISTRY_TEST_LOCK};
 pub use file::{
-    cache_truncate, fs_grow_error, punch_cached, resize_cached, sync_page_cache,
+    cache_truncate, flush_before_stat, fs_grow_error, punch_cached, resize_cached, sync_page_cache,
     sync_shared_file_vmo, File, FileWatch, OpenFlags, PollEvents, SeekFrom, WriteTurn,
 };
 pub(crate) use file::{exec_cache_key, exec_cache_vmo, may_be_shared};
@@ -1719,6 +1722,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
         }
         Err(e) => warn!("failed to make /dev/net: {:?}", e),
     }
+    // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
+    loopdev::init_nodes(&devfs_root);
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:

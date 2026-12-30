@@ -49,6 +49,8 @@ mod actions;
 use actions::{Edit, Op};
 #[path = "lunarfile/job.rs"]
 mod job;
+#[path = "lunarfile/corona.rs"]
+mod corona;
 use std::os::fd::AsRawFd;
 
 use lunarbar::draw::{Canvas, Rgb, GLYPH_H, GLYPH_W};
@@ -171,10 +173,64 @@ fn palette(look: Look) -> &'static Palette {
         Look::Win11 => &PAL_WIN11,
         Look::Kde => &PAL_KDE,
         Look::Eclipse => &PAL_ECLIPSE,
-        Look::Tecno | Look::Corona => {
+        Look::Tecno => {
             static T: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
             lunarbar::acento::tenida(&T, &PAL_TECNO, |p| p.accent = lunarbar::acento::tinta(p.accent))
         }
+        Look::Corona => {
+            static BASE: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+            static C: std::sync::OnceLock<Palette> = std::sync::OnceLock::new();
+            let base = BASE.get_or_init(corona::paleta);
+            lunarbar::acento::tenida(&C, base, |p| p.accent = lunarbar::acento::tinta(p.accent))
+        }
+    }
+}
+
+/// A corner of `r` px as this look draws it: square in tecno, Corona's one
+/// grid step, the given radius elsewhere.
+fn rad_of(look: Look, r: i32) -> i32 {
+    match look {
+        Look::Tecno => 0,
+        Look::Corona => corona::radio().min(r),
+        _ => r,
+    }
+}
+
+/// The warning colour and the ink on it, in this look.
+fn warn_of(look: Look) -> (Rgb, Rgb) {
+    if look == Look::Corona {
+        (corona::aviso(), corona::paleta().field)
+    } else {
+        (WARN, ON_WARN)
+    }
+}
+
+/// A folder's marker and its name: gold in tecno (mockup A), the accent mark
+/// and plain text in Corona, where the only gold-like colour is the warning.
+fn folder_of(st: &State, selected: bool) -> (Rgb, Rgb) {
+    let p = st.pal;
+    match st.look {
+        Look::Tecno => (GOLD, GOLD),
+        _ if selected => (p.sel_text, p.sel_text),
+        _ => (p.accent, p.text),
+    }
+}
+
+/// A section label: spaced capitals in Corona, `cased` text elsewhere.
+/// Returns its width.
+fn section(cv: &mut Canvas, st: &State, key: Key, x: i32, y: i32, c: Rgb) -> i32 {
+    if st.look == Look::Corona {
+        corona::rotulo(cv, st.lang.s(key), x, y, c)
+    } else {
+        cv.text(&cased(st, key), x, y, c)
+    }
+}
+
+fn label_w(st: &State, key: Key) -> i32 {
+    if st.look == Look::Corona {
+        corona::rotulo_w(st.lang.s(key))
+    } else {
+        Canvas::text_width(&cased(st, key))
     }
 }
 
@@ -201,6 +257,8 @@ const COLS_H: i32 = 20;
 const RAIL_W: i32 = 168;
 const RAIL_MIN_PANEL: i32 = 620;
 const PLACE_H: i32 = 28;
+/// The ticks of a place's disk meter in Corona: 16 × 3 px, a sixth of the rail.
+const RAIL_TICS: i32 = 16;
 /// The preview column, right of the list, on a panel wide enough to give it
 /// up: see `preview_w`.
 const PREVIEW_W: i32 = 272;
@@ -1082,9 +1140,9 @@ fn selected_path(st: &State) -> Option<String> {
 /// name, what it holds in a framed box, and its details under it.
 fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
     let p = st.pal;
-    let hud = st.look == Look::Tecno;
-    let rad = |r: i32| if hud { 0 } else { r };
-    cv.text(&cased(st, Key::file_preview), x + 8, y + 2, p.dim);
+    let hud = st.look.instrumento();
+    let rad = |r: i32| rad_of(st.look, r);
+    section(cv, st, Key::file_preview, x + 8, y + 2, p.dim);
     let line = GLYPH_H + 4;
     let info_h = 4 * line + 4;
     let (bx, by) = (x, y + GLYPH_H + 10 + line + 4);
@@ -1102,13 +1160,13 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
     let Some((_, _, pv)) = cache.as_ref() else { return };
 
     // The name, the way the list writes it.
-    let nc = if pv.is_dir && hud { GOLD } else { p.text };
+    let nc = if pv.is_dir { folder_of(st, false).1 } else { p.text };
     cv.text_bold(&files::elide_middle(&pv.name, chars(w - 16)), x + 8, y + GLYPH_H + 10, nc);
 
     // The box.
     cv.round_rect(bx, by, bw, bh, rad(6), p.border);
     cv.round_rect(bx + 1, by + 1, bw - 2, bh - 2, rad(5), p.field);
-    if hud {
+    if st.look == Look::Tecno {
         cv.brackets(bx, by, bw, bh, 6, 1, p.accent);
     }
     let (ix, iy) = (bx + 8, by + 8);
@@ -1138,7 +1196,13 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
                     cv.text(&format!("+{} {}", total - k, st.lang.s(Key::file_more)), ix, ly, p.dim);
                     break;
                 }
-                let c = if *d { if hud { GOLD } else { p.accent } } else { p.text };
+                let c = if !*d {
+                    p.text
+                } else if st.look == Look::Tecno {
+                    GOLD
+                } else {
+                    p.accent
+                };
                 if *d {
                     cv.triangle_h(ix, ly + 4, 7, false, c);
                 }
@@ -1159,7 +1223,7 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
             } else {
                 Key::file_no_preview
             });
-            let lc = if matches!(pv.body, Body::Unreadable) { WARN } else { p.dim };
+            let lc = if matches!(pv.body, Body::Unreadable) { warn_of(st.look).0 } else { p.dim };
             cv.text(label, bx + (bw - Canvas::text_width(label)) / 2, cy + s + 12, lc);
         }
     }
@@ -1223,6 +1287,22 @@ fn draw_preview(cv: &mut Canvas, st: &State, x: i32, y: i32, w: i32, h: i32) {
         let s = if hud && *caps { s.to_uppercase() } else { s };
         cv.text(&s, x + 8, iy + k as i32 * line, if k == 0 { p.text } else { p.dim });
     }
+}
+
+/// Does a place get a disk meter? Home does (it is where the user's files
+/// fill up), and so does every place that is a filesystem of its own: `/` and
+/// what is mounted. The usual folders under home share its disk, and seven
+/// identical meters in a column say nothing the first one did not.
+fn corona_meter(st: &State, pl: &files::Place) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &str| std::fs::metadata(p).ok().map(|m| m.dev());
+    let parent = match pl.path.rsplit_once('/') {
+        Some(("", _)) if pl.path != "/" => "/".to_string(),
+        Some((a, _)) => a.to_string(),
+        None => return false,
+    };
+    let home = st.places.first().map(|h| h.path.as_str());
+    Some(pl.path.as_str()) == home || pl.path == "/" || (dev(&pl.path).is_some() && dev(&pl.path) != dev(&parent))
 }
 
 /// Does a list column `avail` px wide (after the icon) show the date column?
@@ -1292,7 +1372,7 @@ fn mode_chip(st: &State) -> Option<&'static str> {
 /// `Tamaño.to_uppercase()` gives in Rust.
 fn cased(st: &State, key: Key) -> String {
     let s = st.lang.s(key);
-    if st.look == Look::Tecno {
+    if st.look.instrumento() {
         s.to_uppercase()
     } else {
         s.to_string()
@@ -1315,9 +1395,11 @@ fn primary_label(st: &State) -> String {
 /// Paint the scrim and the centred browser, and say where everything went.
 fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
     let p = st.pal;
-    // Tecno is mockup A: square plates, caps labels, gold folders.
-    let hud = st.look == Look::Tecno;
-    let rad = |r: i32| if hud { 0 } else { r };
+    // Tecno is mockup A: square plates, caps labels, gold folders. Corona
+    // shares its readout shape with its own corner, palette and readings.
+    let hud = st.look.instrumento();
+    let rad = |r: i32| rad_of(st.look, r);
+    let (warn, on_warn) = warn_of(st.look);
     cv.fill_rect_a(0, 0, w as i32, h as i32, p.scrim, p.scrim_a);
 
     let (px, py, pw, ph) = panel_rect(w as i32, h as i32, st.rows.len());
@@ -1382,7 +1464,7 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
     if rail > 0 {
         let rx = px + PAD;
         let rw = rail - 12;
-        cv.text(&cased(st, Key::file_places), rx + 8, body_y + 2, p.dim);
+        section(cv, st, Key::file_places, rx + 8, body_y + 2, p.dim);
         let mut y = body_y + GLYPH_H + 10;
         let chars = ((rw - 16 - 14 - 8) / GLYPH_W).max(1) as usize;
         for pl in &st.places {
@@ -1408,7 +1490,20 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
             }
             let ty = y + (PLACE_H - 2 - GLYPH_H) / 2;
             let tx = if hud { rx + 12 } else { rx + 30 };
+            // Corona: how full the place's disk is, in the load scale, on
+            // the places that are a disk of their own (and home).
+            let meter = if st.look == Look::Corona && corona_meter(st, pl) {
+                corona::llenado(&pl.path)
+            } else {
+                None
+            };
+            let chars = if meter.is_some() { chars.saturating_sub(6).max(4) } else { chars };
             cv.text(&files::elide_middle(&pl.label, chars), tx, ty, tc);
+            if let Some(f) = meter {
+                let n = RAIL_TICS;
+                let mx = rx + rw - 8 - corona::tics_w(n);
+                corona::tics(cv, mx, y + (PLACE_H - 2 - 8) / 2, n, 8, f, lunarbar::corona::color_de_carga(f));
+            }
             places.push((rx, y, rw, PLACE_H - 2));
             y += PLACE_H;
         }
@@ -1434,7 +1529,7 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
 
     let field_y = body_y;
     let field_c = if st.armed() {
-        WARN
+        warn
     } else if st.edit.is_some() {
         p.accent
     } else {
@@ -1479,10 +1574,12 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
         let cy = row0_y - cols;
         let [nom, tam, modi] = [Key::file_col_name, Key::file_col_size, Key::file_col_modified]
             .map(|k| cased(st, k));
-        cv.text(&nom, name_x, cy, p.dim);
-        cv.text(&tam, size_r - Canvas::text_width(&tam), cy, p.dim);
+        let _ = (nom, modi);
+        section(cv, st, Key::file_col_name, name_x, cy, p.dim);
+        let tw = if st.look == Look::Corona { label_w(st, Key::file_col_size) } else { Canvas::text_width(&tam) };
+        section(cv, st, Key::file_col_size, size_r - tw, cy, p.dim);
         if dates {
-            cv.text(&modi, date_x, cy, p.dim);
+            section(cv, st, Key::file_col_modified, date_x, cy, p.dim);
         }
     }
 
@@ -1494,7 +1591,12 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
         let y = row0_y + n as i32 * ROW_H;
         let selected = row == st.sel;
         let hovered = st.hover == Some(row);
-        if selected && hud {
+        if selected && st.look == Look::Corona {
+            // Corona's selected row: the selection plate with the accent
+            // as its left edge, the way the wallpaper's alarm is marked.
+            cv.round_rect_a(lx, y, lw, ROW_H - 2, rad(5), p.sel, 1.0);
+            cv.fill_rect_a(lx, y + 2, 2, ROW_H - 6, p.accent, 1.0);
+        } else if selected && hud {
             // A's selected row: the plate, framed in a cyan hairline.
             cv.fill_rect_a(lx, y, lw, ROW_H - 2, p.accent, 0.9);
             cv.fill_rect_a(lx + 1, y + 1, lw - 2, ROW_H - 4, p.sel, 1.0);
@@ -1534,8 +1636,8 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
                     }
                 }
                 if e.is_dir && hud {
-                    // `▸ name`, both gold: a folder is somewhere to go.
-                    cv.triangle_h(ix + 5, y + (ROW_H - 2 - 8) / 2, 8, false, GOLD);
+                    // `▸ name`: a folder is somewhere to go (gold in tecno).
+                    cv.triangle_h(ix + 5, y + (ROW_H - 2 - 8) / 2, 8, false, folder_of(st, selected).0);
                 } else if e.is_dir {
                     let c = if selected { p.sel_text } else { p.accent };
                     folder_icon(cv, ix + 2, iy, ICON - 4, c);
@@ -1549,7 +1651,7 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
                 if e.link {
                     name.push('@');
                 }
-                let tc = if hud && e.is_dir { GOLD } else { tc };
+                let tc = if hud && e.is_dir { folder_of(st, selected).1 } else { tc };
                 cv.text(&name, name_x, ty, tc);
                 // The size column, right-aligned. A directory has no
                 // meaningful one.
@@ -1584,7 +1686,7 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
         // Only when the hints keep room to be read beside them.
         if cx - (px + PAD) >= 24 * GLYPH_W {
             let (fill, on) = if st.armed() {
-                (WARN, ON_WARN)
+                (warn, on_warn)
             } else {
                 (p.accent, p.on_accent)
             };
@@ -1627,10 +1729,13 @@ fn draw_browser(cv: &mut Canvas, w: usize, h: usize, st: &State) -> Frame {
         )
     } else {
         let files_n = st.rows.iter().filter(|r| !matches!(r, Row::Parent)).count();
-        format!("{files_n} {}", st.lang.s(Key::file_items))
+        match corona::libre(&st.dir, st.lang) {
+            Some(free) => format!("{files_n} {} · {free}", st.lang.s(Key::file_items)),
+            None => format!("{files_n} {}", st.lang.s(Key::file_items)),
+        }
     };
     let c = if st.armed() {
-        WARN
+        warn
     } else if st.note.is_empty() {
         p.dim
     } else {
@@ -2330,7 +2435,9 @@ fn main() {
             let prog = std::sync::Arc::new(lunarbar::fileops::Progress::default());
             prog.total.store(4_300_000_000, std::sync::atomic::Ordering::Relaxed);
             prog.done.store((4_300_000_000.0 * f) as u64, std::sync::atomic::Ordering::Relaxed);
-            st.job = Some(job::Job { handle: None, prog, name: "eclipse.iso".into(), cut: false, dir: st.dir.clone() });
+            // 18 s in, so the rate and the time left show too.
+            let t0 = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(18)).unwrap_or_else(std::time::Instant::now);
+            st.job = Some(job::Job { handle: None, prog, name: "eclipse.iso".into(), cut: false, dir: st.dir.clone(), t0 });
         }
         // LUNARFILE_DUMP_KEYS=60: those key codes pressed first (F2 renames...).
         for k in std::env::var("LUNARFILE_DUMP_KEYS").unwrap_or_default().split(',').filter_map(|k| k.parse().ok()) {

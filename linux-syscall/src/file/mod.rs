@@ -6,6 +6,7 @@ use linux_object::fs::vfs::{FileType, FsError};
 use linux_object::fs::*;
 
 mod aio;
+mod copy_checks;
 mod ctty;
 mod dir;
 mod drm_prime;
@@ -17,6 +18,7 @@ mod hunter_gate;
 pub(crate) mod inotify_hooks;
 pub(crate) mod io_count;
 mod lease;
+mod loopdev;
 mod openat2;
 mod tmpfile;
 /// The `struct itimerspec` of the `timerfd` calls, shared with the i386

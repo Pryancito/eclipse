@@ -840,7 +840,10 @@ impl Syscall<'_> {
             Sys::GETSOCKNAME => self.sys_getsockname(a0, a1.into(), a2.into()),
             Sys::GETPEERNAME => self.sys_getpeername(a0, a1.into(), a2.into()),
             Sys::SETSOCKOPT => self.sys_setsockopt(a0, a1, a2, a3.into(), a4),
-            Sys::GETSOCKOPT => self.sys_getsockopt(a0, a1, a2, a3.into(), a4.into()),
+            Sys::GETSOCKOPT => {
+                self.tcp_refresh(a0, a1, a2).await;
+                self.sys_getsockopt(a0, a1, a2, a3.into(), a4.into())
+            }
 
             // process
             Sys::EXECVE => self.sys_execve(a0.into(), a1.into(), a2.into()).await,
@@ -1015,6 +1018,8 @@ impl Syscall<'_> {
             Sys::MOVE_MOUNT => self.sys_move_mount(a0.into(), a1.into(), a2.into(), a3.into(), a4),
             Sys::LANDLOCK_ADD_RULE => self.sys_landlock_add_rule(a0, a1, a2, a3),
             Sys::LANDLOCK_RESTRICT_SELF => self.sys_landlock_restrict_self(a0, a1).await,
+            // eBPF maps and programs: see `misc/bpf.rs`.
+            Sys::BPF => self.sys_bpf(a0, a1, a2),
             Sys::PERSONALITY => self.sys_personality(a0),
             // Restartable sequences: see `rseq.rs`. Native callers only; the
             // 32-bit table leaves `rseq` out and answers `ENOSYS`.
@@ -1181,8 +1186,15 @@ impl Syscall<'_> {
             file::inotify_hooks::after(self, num, &args, &ret);
         }
         self.check_ext_intact("after", num);
+        // Only the `RLIMIT_FSIZE` refusal sends the signal: with no limit
+        // the `EFBIG` is the filesystem's largest file (`s_maxbytes`, a
+        // `copy_file_range` towards 8 EiB), which comes without one.
         if matches!(ret, Err(LxError::EFBIG))
             && Sys::try_from(num).is_ok_and(|sys| file::writes_a_file(&sys))
+            && self
+                .linux_process()
+                .rlimit(linux_object::process::RLIMIT_FSIZE, None, false)
+                .is_ok_and(|l| l.cur != linux_object::process::RLIM_INFINITY)
         {
             self.raise_sigxfsz();
         }

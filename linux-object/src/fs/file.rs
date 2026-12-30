@@ -23,7 +23,9 @@ mod watch;
 pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
-pub use writeback::{punch_cached, resize_cached, sync_page_cache, sync_shared_file_vmo};
+pub use writeback::{
+    flush_before_stat, punch_cached, resize_cached, sync_page_cache, sync_shared_file_vmo,
+};
 
 bitflags::bitflags! {
     /// File open flags
@@ -786,6 +788,29 @@ fn cache_vmo_of_ref(inode: &dyn INode) -> Option<Arc<VmObject>> {
 /// `MAP_SHARED` mapping (`lld` does by default) leaves the program in the
 /// page cache, and the inode alone still held the zeros of the `ftruncate`,
 /// so the exec answered ENOEXEC and the shell ran the binary as a script.
+/// A read of `inode` that sees what a `read(2)` of it would: the inode, and
+/// over it the stores a `MAP_SHARED` mapping left in the page cache. What a
+/// loop device reads its backing file with (`fs::loopdev`).
+pub(crate) fn backing_read(
+    inode: &Arc<dyn INode>,
+    offset: usize,
+    buf: &mut [u8],
+) -> Result<usize, FsError> {
+    let n = inode.read_at(offset, buf)?;
+    cache_overlay_read(&**inode, offset, &mut buf[..n]);
+    Ok(n)
+}
+
+/// The write of a `pwrite(2)` to `inode`, page cache copy included, with no
+/// open file around it: what a loop device writes its backing file with.
+pub(crate) fn backing_write(
+    inode: &Arc<dyn INode>,
+    offset: usize,
+    buf: &[u8],
+) -> Result<usize, FsError> {
+    writeback::write_mirrored(inode, offset, buf, |buf| inode.write_at_dense(offset, buf))
+}
+
 pub(crate) fn cache_overlay_read(inode: &dyn INode, offset: usize, buf: &mut [u8]) {
     if buf.is_empty() {
         return;
@@ -1083,6 +1108,33 @@ pub(crate) fn cache_forget(inode: &Arc<dyn INode>) {
 /// They are still IN the registry. [`finish_eviction`] writes their dirty
 /// pages back while they stay there, and only then takes them out.
 type EvictedVmos = alloc::vec::Vec<((usize, usize), Arc<VmObject>)>;
+
+/// The last name of `inode` is gone: if nothing maps its page cache or
+/// holds it open any more, the cache goes now, and the file's room with it, as Linux frees an unlinked file at its last
+/// close. It used to wait for the next `mmap` anywhere to prune it, so a
+/// 256 MiB file removed after its mapping still filled a 512 MiB tmpfs
+/// for the `posix_fallocate` that came next (xfstests generic/354).
+pub fn release_removed_cache(inode: Arc<dyn INode>) {
+    let key = cache_key(&inode);
+    drop(inode);
+    // Nothing maps the cache and no descriptor or name reaches the file:
+    // nobody can read either again, so the pages need no writeback, and a
+    // private cache (the last `mmap` was `MAP_PRIVATE`, so `take_prunable`
+    // never picks it) goes too.
+    let taken = {
+        let mut registry = SHARED_FILE_VMOS.lock();
+        match registry.get(&key) {
+            Some((vmo, inode_weak, _))
+                if Arc::strong_count(vmo) <= 1 && inode_weak.strong_count() <= 1 =>
+            {
+                registry.take(&key)
+            }
+            _ => None,
+        }
+    };
+    // Dropped with the lock down: the inode's own drop frees its blocks.
+    drop(taken);
+}
 
 /// Pick unreachable `MAP_SHARED` entries for eviction, without touching them
 /// further: each comes back as its key and a clone of its VMO, and stays in
@@ -1983,6 +2035,9 @@ impl FileLike for File {
     }
 
     fn metadata(&self) -> LxResult<Metadata> {
+        // `fstat`: see `flush_before_stat`.
+        let inode = self.inner.read().inode.clone();
+        writeback::flush_before_stat(&inode);
         File::metadata(self)
     }
 

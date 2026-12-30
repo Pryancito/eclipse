@@ -22,7 +22,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use lunarbar::claves::{self, Catalogo, Clave, Tipo};
 use lunarbar::draw::{Canvas, Rgb, GLYPH_H, GLYPH_W};
 use lunarbar::fill_guard;
-use lunarbar::glass::{self, ink};
+use lunarbar::glass::ink;
 use lunarbar::i18n::{Key, Lang};
 use lunarbar::keys::{
     key_char, BTN_LEFT, KEY_BACKSPACE_WL, KEY_DOWN_WL, KEY_ENTER_WL, KEY_ESC_WL, KEY_KPENTER_WL,
@@ -43,6 +43,8 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 
 #[path = "lunarpanel/disp.rs"]
 mod disp;
+#[path = "lunarpanel/forma.rs"]
+mod forma;
 #[path = "lunarpanel/ident.rs"]
 mod ident;
 #[path = "lunarpanel/tablas.rs"]
@@ -469,7 +471,7 @@ impl Panel {
 // ── drawing ──────────────────────────────────────────────────────────────────
 
 fn frame(cv: &mut Canvas, r: Rect, c: Rgb) {
-    glass::outline(cv, r.0, r.1, r.2, r.3, c);
+    forma::marco(cv, r.0, r.1, r.2, r.3, c);
 }
 
 fn chip(cv: &mut Canvas, r: Rect, label: &str, on: bool, held: bool) {
@@ -480,15 +482,14 @@ fn chip(cv: &mut Canvas, r: Rect, label: &str, on: bool, held: bool) {
     } else {
         ink().hairline
     };
-    glass::cell(
-        cv,
-        r.0,
-        r.1,
-        r.2,
-        r.3,
-        if on { edge } else { ink().well },
-        if on { 0.16 } else { 1.0 },
-    );
+    // Corona's selected chip sits on the selection plate (the mockup's
+    // "Corona" chip); tecno's is its own edge colour, tinted.
+    let (fill, alpha) = match (on, forma::forma().acento_en_todo) {
+        (false, _) => (ink().well, 1.0),
+        (true, true) => (ink().sel, 1.0),
+        (true, false) => (edge, 0.16),
+    };
+    forma::celda(cv, r.0, r.1, r.2, r.3, fill, alpha);
     frame(cv, r, edge);
     let t = fit(label, r.2 - 8);
     let tx = r.0 + (r.2 - Canvas::text_width(&t)) / 2;
@@ -501,8 +502,17 @@ fn chip(cv: &mut Canvas, r: Rect, label: &str, on: bool, held: bool) {
 }
 
 fn button(cv: &mut Canvas, r: Rect, label: &str, lit: bool) {
+    if lit && forma::forma().boton_lleno {
+        // Corona: the button that acts is filled with the accent and says so
+        // in the ground colour (white on the cyan would be 1.7:1).
+        forma::celda(cv, r.0, r.1, r.2, r.3, ink().cyan, 1.0);
+        let tx = r.0 + (r.2 - Canvas::text_width(label)) / 2;
+        let ty = r.1 + (r.3 - GLYPH_H) / 2;
+        cv.text_bold(label, tx, ty, ink().ground);
+        return;
+    }
     let c = if lit { ink().gold } else { ink().well };
-    glass::cell(cv, r.0, r.1, r.2, r.3, c, if lit { 0.14 } else { 1.0 });
+    forma::celda(cv, r.0, r.1, r.2, r.3, c, if lit { 0.14 } else { 1.0 });
     frame(cv, r, if lit { ink().gold } else { ink().hairline });
     let tx = r.0 + (r.2 - Canvas::text_width(label)) / 2;
     let ty = r.1 + (r.3 - GLYPH_H) / 2;
@@ -526,7 +536,7 @@ fn draw_control(cv: &mut Canvas, f: &Fila, c: &Clave, v: &str, held: bool, lang:
         Control::Lista { prev, caja, next } => {
             chip(cv, *prev, "‹", false, false);
             chip(cv, *next, "›", false, false);
-            glass::cell(cv, caja.0, caja.1, caja.2, caja.3, ink().well, 1.0);
+            forma::celda(cv, caja.0, caja.1, caja.2, caja.3, ink().well, 1.0);
             frame(cv, *caja, accent);
             let at = c.valores.iter().position(|x| x.v == v).unwrap_or(0);
             let count = format!("{}/{}", at + 1, c.valores.len());
@@ -545,11 +555,11 @@ fn draw_control(cv: &mut Canvas, f: &Fila, c: &Clave, v: &str, held: bool, lang:
             let col = if held {
                 ink().gold
             } else if on {
-                ink().ok
+                forma::encendido()
             } else {
                 ink().muted
             };
-            glass::cell(cv, r.0, r.1, r.2, r.3, ink().well, 1.0);
+            forma::celda(cv, r.0, r.1, r.2, r.3, ink().well, 1.0);
             frame(cv, *r, if on || held { col } else { ink().hairline });
             let kw = (r.2 - 4) / 2;
             let kx = if on { r.0 + r.2 - 2 - kw } else { r.0 + 2 };
@@ -571,7 +581,7 @@ fn draw_control(cv: &mut Canvas, f: &Fila, c: &Clave, v: &str, held: bool, lang:
                 let col = if k < lit { accent } else { ink().well };
                 cv.fill_rect_a(r.0, r.1, r.2, r.3, col, 1.0);
             }
-            glass::cell(cv, caja.0, caja.1, caja.2, caja.3, ink().well, 1.0);
+            forma::celda(cv, caja.0, caja.1, caja.2, caja.3, ink().well, 1.0);
             frame(cv, *caja, ink().hairline);
             let tw = Canvas::text_width(v);
             cv.text(
@@ -610,15 +620,17 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, p: &Panel) {
     let l = layout(w, h, &p.cat, &shown, p.top, p.lang);
     let (px, py, pw, ph) = l.panel;
     cv.fill_rect_a(0, 0, w, h, ink().ground, ink().veil);
-    glass::panel(cv, px, py, pw, ph, ink().surface);
+    forma::placa(cv, px, py, pw, ph, ink().surface);
     frame(cv, l.panel, ink().hairline);
-    cv.brackets(px, py, pw, ph, 16, 2, ink().gold);
+    if forma::forma().corchetes {
+        cv.brackets(px, py, pw, ph, 16, 2, ink().gold);
+    }
 
     // Head: the crescent, the title, the keys.
     let hy = py + (HEAD_H - GLYPH_H) / 2;
     let mx = px + PAD + 6;
     let my = py + HEAD_H / 2;
-    cv.crescent(mx - 6, my - 6, 12, ink().gold);
+    forma::marca(cv, mx - 6, my - 6, 12);
     let tw = cv.text_bold(p.lang.s(Key::panel_title), px + PAD + 20, hy, ink().cyan);
     cv.text("eclipse os", px + PAD + 32 + tw, hy, ink().dim);
     let keys = p.lang.s(Key::panel_keys);
@@ -630,7 +642,7 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, p: &Panel) {
 
     // Search.
     let s = l.search;
-    glass::cell(cv, s.0, s.1, s.2, s.3, ink().well, 1.0);
+    forma::celda(cv, s.0, s.1, s.2, s.3, ink().well, 1.0);
     frame(
         cv,
         s,
@@ -659,7 +671,7 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, p: &Panel) {
     for (g, r) in l.nav.iter().enumerate() {
         let on = g == p.grupo && p.busca.is_empty();
         if on {
-            glass::cell(cv, r.0, r.1, r.2, r.3, ink().cyan, 0.08);
+            forma::celda(cv, r.0, r.1, r.2, r.3, ink().cyan, 0.08);
             cv.fill_rect_a(r.0, r.1, 2, r.3, ink().cyan, 1.0);
         }
         let ty = r.1 + (NAV_ROW_H - GLYPH_H) / 2;
@@ -779,7 +791,7 @@ fn draw(cv: &mut Canvas, w: i32, h: i32, p: &Panel) {
             if held { ink().gold } else { ink().dim },
         );
         if focused {
-            cv.brackets(cb.0 - 4, cb.1 - 4, cb.2 + 8, cb.3 + 8, 8, 2, ink().gold);
+            forma::foco(cv, cb.0, cb.1, cb.2, cb.3, 4, 8);
         }
         cv.hline(x, y + fh - 1, fw, ink().hairline, 0.5);
     }
@@ -944,7 +956,7 @@ impl State {
         let Some(mut cv) = Canvas::try_new(self.w as usize, self.h as usize) else {
             return;
         };
-        cv.set_square(true);
+        cv.set_square(forma::forma().radio == 0);
         draw(&mut cv, self.w as i32, self.h as i32, &self.panel);
         // SAFETY: `map` is the `len` bytes mapped for this surface's buffer.
         let data = unsafe { std::slice::from_raw_parts_mut(self.map, self.len) };
@@ -1371,7 +1383,7 @@ fn dump(spec: &str, grupo: Option<&str>) -> ! {
     }
     let p = sample(grupo);
     let mut cv = Canvas::try_new(w, h).unwrap_or_else(|| std::process::exit(1));
-    cv.set_square(true);
+    cv.set_square(forma::forma().radio == 0);
     draw(&mut cv, w as i32, h as i32, &p);
     let mut buf = vec![0u8; w * h * 4];
     if !cv.blit_argb(&mut buf) || std::fs::write(path, &buf).is_err() {

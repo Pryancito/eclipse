@@ -829,12 +829,29 @@ impl Syscall<'_> {
                                 proc.create_mode(&dir_metadata, super::dir::create_perm(mode));
                             // `lookup_open`: a directory with no `->create`
                             // (`/proc`, `/sys`) is `EACCES` to `O_CREAT`.
-                            let inode = dir_inode
-                                .create(file_name, FileType::File, create_mode as u32)
-                                .map_err(|e| match e {
-                                    rcore_fs::vfs::FsError::NotSupported => LxError::EACCES,
-                                    e => e.into(),
-                                })?;
+                            let inode = match dir_inode.create(
+                                file_name,
+                                FileType::File,
+                                create_mode as u32,
+                            ) {
+                                Ok(inode) => inode,
+                                // Another open made the name between the
+                                // `find` and here (two threads opening one
+                                // new path `O_CREAT`, generic/209): without
+                                // `O_EXCL` that is the file to open, as
+                                // `lookup_open` finds it under the
+                                // directory's lock. Looked up again, a
+                                // bounded number of times.
+                                Err(FsError::EntryExist)
+                                    if !flags.contains(OpenFlags::EXCLUSIVE)
+                                        && hops < FOLLOW_MAX_LINKS =>
+                                {
+                                    hops += 1;
+                                    continue;
+                                }
+                                Err(FsError::NotSupported) => return Err(LxError::EACCES),
+                                Err(e) => return Err(e.into()),
+                            };
                             linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
                             proc.initialize_created_metadata(
                                 &inode,

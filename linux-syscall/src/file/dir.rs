@@ -502,6 +502,9 @@ impl Syscall<'_> {
         if let Some(removal) = removal {
             removal.done(file_name);
         }
+        if file_metadata.type_ == FileType::File && file_metadata.nlinks <= 1 {
+            linux_object::fs::release_removed_cache(file_inode);
+        }
         Ok(0)
     }
 

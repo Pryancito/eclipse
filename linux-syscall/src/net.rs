@@ -1078,6 +1078,23 @@ impl Syscall<'_> {
         socket.setsockopt(level, optname, data)
     }
 
+    /// Before a `getsockopt` that says how a TCP connection is doing
+    /// (`TCP_INFO`, `TCP_MAXSEG`): have the socket ask where the
+    /// connection is, so the answer is of now.
+    pub async fn tcp_refresh(&self, sockfd: usize, level: usize, optname: usize) {
+        const TCP_MAXSEG: usize = 2;
+        const TCP_INFO: usize = 11;
+        if level != 6 || !matches!(optname, TCP_MAXSEG | TCP_INFO) {
+            return;
+        }
+        let Ok(file_like) = self.linux_process().get_file_like(sockfd.into()) else {
+            return;
+        };
+        if let Ok(sock) = file_like.as_socket() {
+            sock.tcp_refresh().await;
+        }
+    }
+
     /// get options for the socket referred to by the file descriptor sockfd.
     pub fn sys_getsockopt(
         &mut self,
@@ -1163,6 +1180,21 @@ impl Syscall<'_> {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
                     let on = u32::from(file_like.as_socket()?.passcred());
                     return write_sockopt_out(out, optval, optlen, &on.to_ne_bytes());
+                }
+                // SO_MEMINFO (55): `u32 [SK_MEMINFO_VARS]`, nine counters of
+                // the socket's memory. Ours are not counted that way; the
+                // answer is the shape, of zeros, and the buffer sizes.
+                if optname == 55 {
+                    let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                    let sock = file_like.as_socket()?;
+                    let mut v = [0u32; 9];
+                    if let Some((snd, rcv)) = sock.get_buffer_capacity() {
+                        v[1] = rcv as u32; // SK_MEMINFO_RCVBUF
+                        v[3] = snd as u32; // SK_MEMINFO_SNDBUF
+                    }
+                    let bytes: alloc::vec::Vec<u8> =
+                        v.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                    return write_sockopt_out(out, optval, optlen, &bytes);
                 }
                 if optname == SO_TYPE {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
@@ -1330,6 +1362,9 @@ impl Syscall<'_> {
                 // its family refuses the level first ([`level_not_handled`]).
                 if !sock.is_tcp() {
                     return Err(level_not_handled(sock, Level::IPPROTO_TCP as usize));
+                }
+                if let Some(said) = sock.tcp_getsockopt(optname) {
+                    return write_sockopt_out(out, optval, optlen, &said?);
                 }
                 let optname = match TcpOptname::try_from(optname) {
                     Ok(optname) => optname,

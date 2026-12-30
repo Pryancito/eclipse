@@ -187,8 +187,7 @@ impl Syscall<'_> {
         }
         if new_uts || new_ipc || new_cgroup || new_net {
             let thread: &Thread = self.thread;
-            let now = linux_object::process::thread_nsproxy(thread)
-                .unwrap_or_else(|| lp.nsproxy());
+            let now = linux_object::process::thread_nsproxy(thread).unwrap_or_else(|| lp.nsproxy());
             let copy = now.copied((new_uts, new_ipc, new_cgroup, new_net), &lp.user_ns());
             if sharing.threads {
                 thread.lock_linux().nsproxy = Some(copy);
