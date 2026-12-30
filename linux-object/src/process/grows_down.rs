@@ -41,7 +41,9 @@ pub fn grow_down_to(proc: &Arc<Process>, addr: usize) -> bool {
     if gap_start < page && !vmar.range_is_free(gap_start, page - gap_start) {
         return false;
     }
-    let limit = lp.rlimit(RLIMIT_STACK, None, false).map_or(u64::MAX, |l| l.cur);
+    let limit = lp
+        .rlimit(RLIMIT_STACK, None, false)
+        .map_or(u64::MAX, |l| l.cur);
     if (top - page) as u64 > limit {
         return false;
     }
@@ -54,7 +56,17 @@ pub fn grow_down_to(proc: &Arc<Process>, addr: usize) -> bool {
     let vmo = VmObject::new_paged(len / PAGE_SIZE);
     vmo.set_anon_private();
     if vmar
-        .map_ext(Some(page - vmar.addr()), vmo, 0, len, ceiling, flags, false, false, false)
+        .map_ext(
+            Some(page - vmar.addr()),
+            vmo,
+            0,
+            len,
+            ceiling,
+            flags,
+            false,
+            false,
+            false,
+        )
         .is_err()
     {
         return false;
@@ -108,7 +120,8 @@ mod tests {
             .handle_page_fault(fault, MMUFlags::WRITE | MMUFlags::USER)
             .is_ok());
         assert_eq!(
-            proc.linux().with_mm_attrs(|a| a.grows_down.pieces(0, usize::MAX)),
+            proc.linux()
+                .with_mm_attrs(|a| a.grows_down.pieces(0, usize::MAX)),
             alloc::vec![(at - 3 * PAGE_SIZE, at + 2 * PAGE_SIZE, ())]
         );
     }

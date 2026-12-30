@@ -89,7 +89,15 @@ fn put_attr(msg: &mut Vec<u8>, ty: u16, payload: &[u8]) {
 
 /// A message of family `ty` answering `req`, genl command `cmd`, with the
 /// attributes `body` (already laid out).
-fn reply(req: &NetlinkMessageHeader, nl_pid: u32, ty: u16, flags: u16, cmd: u8, version: u8, body: &[u8]) -> Vec<u8> {
+fn reply(
+    req: &NetlinkMessageHeader,
+    nl_pid: u32,
+    ty: u16,
+    flags: u16,
+    cmd: u8,
+    version: u8,
+    body: &[u8],
+) -> Vec<u8> {
     let mut msg = Vec::new();
     msg.push_ext(NetlinkMessageHeader {
         nlmsg_len: 0,
@@ -119,7 +127,12 @@ fn family_attrs(f: &Family) -> Vec<u8> {
 
 /// One message `data` (header included) to a `NETLINK_GENERIC` socket: its
 /// answers go on `buffer`.
-pub(super) fn handle(header: &NetlinkMessageHeader, data: &[u8], nl_pid: u32, buffer: &mut Vec<Vec<u8>>) {
+pub(super) fn handle(
+    header: &NetlinkMessageHeader,
+    data: &[u8],
+    nl_pid: u32,
+    buffer: &mut Vec<Vec<u8>>,
+) {
     let hdr = size_of::<NetlinkMessageHeader>();
     if data.len() < hdr + GENL_HDRLEN {
         return push_ack(buffer, header, nl_pid, errno::EINVAL);
@@ -138,14 +151,28 @@ pub(super) fn handle(header: &NetlinkMessageHeader, data: &[u8], nl_pid: u32, bu
     }
 }
 
-fn control(header: &NetlinkMessageHeader, cmd: u8, body: &[u8], nl_pid: u32, buffer: &mut Vec<Vec<u8>>) -> Result<(), i32> {
+fn control(
+    header: &NetlinkMessageHeader,
+    cmd: u8,
+    body: &[u8],
+    nl_pid: u32,
+    buffer: &mut Vec<Vec<u8>>,
+) -> Result<(), i32> {
     if cmd != CTRL_CMD_GETFAMILY {
         return Err(errno::EOPNOTSUPP);
     }
     if header.nlmsg_flags.contains(NetlinkMessageFlags::DUMP) {
         let multi = NetlinkMessageFlags::MULTI.bits();
         for f in FAMILIES.iter() {
-            let msg = reply(header, nl_pid, GENL_ID_CTRL, multi, CTRL_CMD_NEWFAMILY, 2, &family_attrs(f));
+            let msg = reply(
+                header,
+                nl_pid,
+                GENL_ID_CTRL,
+                multi,
+                CTRL_CMD_NEWFAMILY,
+                2,
+                &family_attrs(f),
+            );
             push_netlink_rx(buffer, msg);
         }
         let mut done = Vec::new();
@@ -180,12 +207,26 @@ fn control(header: &NetlinkMessageHeader, cmd: u8, body: &[u8], nl_pid: u32, buf
         }
     }
     let f = found.ok_or(errno::EINVAL)?;
-    let msg = reply(header, nl_pid, GENL_ID_CTRL, 0, CTRL_CMD_NEWFAMILY, 2, &family_attrs(f));
+    let msg = reply(
+        header,
+        nl_pid,
+        GENL_ID_CTRL,
+        0,
+        CTRL_CMD_NEWFAMILY,
+        2,
+        &family_attrs(f),
+    );
     push_netlink_rx(buffer, msg);
     Ok(())
 }
 
-fn taskstats(header: &NetlinkMessageHeader, cmd: u8, body: &[u8], nl_pid: u32, buffer: &mut Vec<Vec<u8>>) -> Result<(), i32> {
+fn taskstats(
+    header: &NetlinkMessageHeader,
+    cmd: u8,
+    body: &[u8],
+    nl_pid: u32,
+    buffer: &mut Vec<Vec<u8>>,
+) -> Result<(), i32> {
     if cmd != TASKSTATS_CMD_GET {
         return Err(errno::EOPNOTSUPP);
     }
@@ -217,7 +258,15 @@ fn taskstats(header: &NetlinkMessageHeader, cmd: u8, body: &[u8], nl_pid: u32, b
     put_attr(&mut nested, TASKSTATS_TYPE_STATS, &stats);
     let mut body = Vec::new();
     put_attr(&mut body, aggr | NLA_F_NESTED, &nested);
-    let msg = reply(header, nl_pid, TASKSTATS_FAMILY_ID, 0, TASKSTATS_CMD_NEW, 1, &body);
+    let msg = reply(
+        header,
+        nl_pid,
+        TASKSTATS_FAMILY_ID,
+        0,
+        TASKSTATS_CMD_NEW,
+        1,
+        &body,
+    );
     push_netlink_rx(buffer, msg);
     Ok(())
 }
@@ -314,7 +363,12 @@ mod tests {
 
     #[test]
     fn the_controller_names_taskstats_and_nothing_it_does_not_have() {
-        let out = ask(GENL_ID_CTRL, 1, CTRL_CMD_GETFAMILY, &[(CTRL_ATTR_FAMILY_NAME, b"TASKSTATS\0")]);
+        let out = ask(
+            GENL_ID_CTRL,
+            1,
+            CTRL_CMD_GETFAMILY,
+            &[(CTRL_ATTR_FAMILY_NAME, b"TASKSTATS\0")],
+        );
         assert_eq!(out.len(), 1);
         let body = &out[0][16 + GENL_HDRLEN..];
         assert_eq!(out[0][16], CTRL_CMD_NEWFAMILY);
@@ -323,7 +377,12 @@ mod tests {
             .find(|(t, _)| *t == CTRL_ATTR_FAMILY_ID)
             .map(|(_, p)| u16::from_ne_bytes([p[0], p[1]]));
         assert_eq!(id, Some(TASKSTATS_FAMILY_ID));
-        let out = ask(GENL_ID_CTRL, 1, CTRL_CMD_GETFAMILY, &[(CTRL_ATTR_FAMILY_NAME, b"nope\0")]);
+        let out = ask(
+            GENL_ID_CTRL,
+            1,
+            CTRL_CMD_GETFAMILY,
+            &[(CTRL_ATTR_FAMILY_NAME, b"nope\0")],
+        );
         assert_eq!(error_of(&out[0]), Some(-errno::ENOENT));
         let out = ask(GENL_ID_CTRL, 1 | 0x300, CTRL_CMD_GETFAMILY, &[]);
         assert_eq!(out.len(), 3, "two families and DONE");
@@ -331,7 +390,12 @@ mod tests {
 
     #[test]
     fn taskstats_without_a_task_is_esrch_and_without_a_pid_einval() {
-        let out = ask(TASKSTATS_FAMILY_ID, 1, TASKSTATS_CMD_GET, &[(TASKSTATS_CMD_ATTR_PID, &0x7fff_fff0u32.to_ne_bytes())]);
+        let out = ask(
+            TASKSTATS_FAMILY_ID,
+            1,
+            TASKSTATS_CMD_GET,
+            &[(TASKSTATS_CMD_ATTR_PID, &0x7fff_fff0u32.to_ne_bytes())],
+        );
         assert_eq!(error_of(&out[0]), Some(-errno::ESRCH));
         let out = ask(TASKSTATS_FAMILY_ID, 1, TASKSTATS_CMD_GET, &[]);
         assert_eq!(error_of(&out[0]), Some(-errno::EINVAL));

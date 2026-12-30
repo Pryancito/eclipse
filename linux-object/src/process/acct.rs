@@ -120,11 +120,7 @@ impl Record {
 ///
 /// The file it stops writing gets one last record, of the caller, as it
 /// stands (`acct_pin_kill` runs `do_acct_process` on `current`).
-pub fn set_file(
-    caller: &Process,
-    lp: &LinuxProcess,
-    file: Option<Arc<dyn INode>>,
-) -> LxResult<()> {
+pub fn set_file(caller: &Process, lp: &LinuxProcess, file: Option<Arc<dyn INode>>) -> LxResult<()> {
     if let Some(inode) = &file {
         let metadata = inode.metadata()?;
         match metadata.type_ {
@@ -252,7 +248,10 @@ mod tests {
         assert_eq!(&b[..4], &[AFORK, 3, 0x01, 0x88]);
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 0x100);
         assert_eq!(u32::from_le_bytes(b[16..20].try_into().unwrap()), 42);
-        assert_eq!(f32::from_bits(u32::from_le_bytes(b[28..32].try_into().unwrap())), 200.0);
+        assert_eq!(
+            f32::from_bits(u32::from_le_bytes(b[28..32].try_into().unwrap())),
+            200.0
+        );
         assert_eq!(u16::from_le_bytes(b[32..34].try_into().unwrap()), 3);
         assert_eq!(&b[48..52], b"true");
     }

@@ -75,12 +75,12 @@ mod mm_share;
 mod thread_creds;
 pub use capabilities::*;
 pub use mm_share::AspaceLock;
+pub mod acct;
+mod grows_down;
+pub mod keys;
 /// The per-process knobs of the address space: core dump filter, range
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
-mod grows_down;
-pub mod acct;
-pub mod keys;
 pub use grows_down::grow_down_to;
 /// Locks and memory policies of address ranges.
 pub mod vm_attrs;
@@ -614,7 +614,8 @@ impl NewChild for Process {
         let koid = (set_tid.len() == levels).then(|| set_tid[levels - 1] as KoID);
         let new_proc = match memory {
             ChildMemory::Copy => {
-                let new_proc = Process::create_with_ext_at(&parent.job(), "", new_linux_proc, koid)?;
+                let new_proc =
+                    Process::create_with_ext_at(&parent.job(), "", new_linux_proc, koid)?;
                 // Read UNDER `aspace`, which is what makes the answer keep
                 // being true for the copy below rather than being a sample.
                 let alone = alone_in_its_address_space(parent);
@@ -656,14 +657,22 @@ impl NewChild for Process {
             // a child that moved the break before its `execve` would leave
             // the parent's behind; vfork(2) allows it only `execve` and
             // `_exit`, and no libc's `posix_spawn` child calls anything else.
-            ChildMemory::Parents => {
-                Process::create_sharing_address_space_at(&parent.job(), "", parent, new_linux_proc, koid)?
-            }
+            ChildMemory::Parents => Process::create_sharing_address_space_at(
+                &parent.job(),
+                "",
+                parent,
+                new_linux_proc,
+                koid,
+            )?,
         };
         // Its number in its PID namespace and the ones above it (`alloc_pid`):
         // refused (`ENOMEM`) in one whose init has died, `EEXIST` for a
         // `set_tid` number somebody has.
-        if let Err(e) = new_proc.linux().pid.attach_at(new_proc.id(), true, &set_tid) {
+        if let Err(e) = new_proc
+            .linux()
+            .pid
+            .attach_at(new_proc.id(), true, &set_tid)
+        {
             new_proc.exit(0);
             return Err(match e {
                 LxError::EEXIST => ZxError::ALREADY_EXISTS,
@@ -3494,6 +3503,9 @@ impl LinuxProcess {
             metadata.mode,
             mode,
         )?;
+        // `chmod_common`: `ATTR_MODE | ATTR_CTIME` (pjdfstest chmod/00.t:
+        // a tmpfs kept the ctime the metadata was read with).
+        metadata.ctime = crate::time::TimeSpec::now().into();
         Ok(())
     }
 

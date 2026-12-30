@@ -73,8 +73,8 @@ use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
 mod view;
-pub use view::{ProcViewFS, ViewOptions};
 pub(crate) use mem::is_pid_mem;
+pub use view::{ProcViewFS, ViewOptions};
 mod net_sysctl;
 mod oom;
 pub(crate) mod owner;
@@ -3240,7 +3240,14 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
             ("MMUPageSize:", 4),
             ("Rss:", kb(resident)),
             ("Pss:", pss / 1024),
-            ("Pss_Dirty:", if dirty + shared_dirty > 0 { pss / 1024 } else { 0 }),
+            (
+                "Pss_Dirty:",
+                if dirty + shared_dirty > 0 {
+                    pss / 1024
+                } else {
+                    0
+                },
+            ),
             ("Shared_Clean:", kb(shared_clean)),
             ("Shared_Dirty:", kb(shared_dirty)),
             ("Private_Clean:", kb(clean)),

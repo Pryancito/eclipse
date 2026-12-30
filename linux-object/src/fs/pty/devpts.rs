@@ -113,9 +113,7 @@ impl Instance {
         if self.id == 0 {
             return root();
         }
-        Arc::new(DevPts {
-            inst: self.clone(),
-        })
+        Arc::new(DevPts { inst: self.clone() })
     }
 }
 
