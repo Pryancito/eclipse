@@ -53,5 +53,6 @@ pub mod syscall_stats;
 pub mod thread;
 pub mod time;
 pub mod uname;
+pub mod uprobe;
 pub mod vdso;
 pub mod vsyscall;

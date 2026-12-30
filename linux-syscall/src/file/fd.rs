@@ -10,7 +10,7 @@ use crate::outparams::{commit_and_report_old_with, hand_out_pair};
 use alloc::string::String;
 use alloc::sync::Arc;
 use linux_object::error::LxResult;
-use linux_object::fs::{FdObject, SignalFd, TimerFd};
+use linux_object::fs::{FdObject, SignalFd, TimerFd, UprobeFile};
 use linux_object::time::{timerfd_clock_base, TimeSpec};
 use rcore_fs::vfs::INode;
 
@@ -1577,7 +1577,7 @@ impl Syscall<'_> {
         // quietly reading a different struct than the one the caller built.
         let attr_size = perf_attr_size(UserInPtr::<u32>::from(attr_ptr + 4).read()?)?;
         let attr_bytes = UserInPtr::<u8>::from(attr_ptr).read_array(attr_size)?;
-        if !crate::extensible_tail_is_empty(&attr_bytes[PERF_ATTR_SIZE_VER0..]) {
+        if !crate::extensible_tail_is_empty(attr_bytes.get(PERF_ATTR_SIZE_VER1..).unwrap_or(&[])) {
             return Err(LxError::E2BIG);
         }
         let plan = perf_open_plan(flags, pid, cpu, group_fd, kernel_hal::online_cpu_count())?;
@@ -1611,9 +1611,52 @@ impl Syscall<'_> {
         if pid != -1 && !perf_target_is_alive(pid) {
             return Err(LxError::ESRCH);
         }
+        let uprobe = self.uprobe_target(&attr_bytes)?;
         let event = PerfEvent::new(&attr_bytes, pid, cpu, plan.open_flags | OpenFlags::RDWR);
+        if let Some((file, offset, ret)) = uprobe {
+            event.attach_uprobe(&perf_uprobe_targets(pid), file, offset, ret)?;
+        }
         let fd = self.linux_process().add_file(event)?;
         Ok(fd.into())
+    }
+
+    /// What a `uprobe` PMU event (`perf_uprobe_init`) is on: the file
+    /// `config1` names, the offset in it in `config2`, and whether
+    /// `config` asks for the return (`format/retprobe`, bit 0). `None` for
+    /// any other PMU.
+    fn uprobe_target(&self, attr: &[u8]) -> LxResult<Option<(UprobeFile, u64, bool)>> {
+        let word = |at: usize| {
+            let mut w = [0u8; 8];
+            if let Some(b) = attr.get(at..at + 8) {
+                w.copy_from_slice(b);
+            }
+            u64::from_ne_bytes(w)
+        };
+        let pmu = word(0) as u32;
+        if !cfg!(target_arch = "x86_64") || pmu != linux_object::uprobe::PMU_TYPE {
+            return Ok(None);
+        }
+        let (config, path, offset) = (word(8), word(56), word(64));
+        let path = UserInPtr::<u8>::from(path as usize).as_c_str()?;
+        let meta = self.linux_process().lookup_inode(&path)?.metadata()?;
+        // `uprobe_register`: a regular file, and an offset inside it.
+        if meta.type_ != rcore_fs::vfs::FileType::File || offset > meta.size as u64 {
+            return Err(LxError::EINVAL);
+        }
+        let ret = config & (1 << linux_object::uprobe::RETPROBE_BIT) != 0;
+        Ok(Some(((meta.dev as u64, meta.inode as u64), offset, ret)))
+    }
+}
+
+/// The processes a `uprobe` event for `pid` puts its probe into: that
+/// one (`pid` may be any of its threads), or every one for -1.
+fn perf_uprobe_targets(pid: i32) -> alloc::vec::Vec<Arc<Process>> {
+    match u64::try_from(pid) {
+        Ok(id) => linux_object::process::find_task(id)
+            .or_else(|| linux_object::process::find_thread(id).map(|(p, _)| p))
+            .into_iter()
+            .collect(),
+        Err(_) => linux_object::process::all_live_processes(),
     }
 }
 
@@ -1701,9 +1744,11 @@ pub(crate) fn perf_open_plan(
 
 use kernel_hal::PAGE_SIZE;
 
-/// Size of `struct perf_event_attr` version 0 (Linux `PERF_ATTR_SIZE_VER0`),
-/// and the whole of what this kernel reads of it.
+/// Size of `struct perf_event_attr` version 0 (Linux `PERF_ATTR_SIZE_VER0`).
 pub(crate) const PERF_ATTR_SIZE_VER0: usize = 64;
+/// Version 1 (`PERF_ATTR_SIZE_VER1`), which adds `config2`, the offset of a
+/// `uprobe`: the whole of what this kernel reads of the struct.
+pub(crate) const PERF_ATTR_SIZE_VER1: usize = 72;
 
 /// How many bytes of `struct perf_event_attr` `perf_event_open` will read, or
 /// the errno Linux answers for that `size`.

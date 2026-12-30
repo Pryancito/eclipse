@@ -328,7 +328,7 @@ fn the_attr_size_the_caller_wrote_decides_how_much_is_read() {
 }
 
 #[test]
-fn a_tail_past_version_zero_that_is_not_empty_is_e2big() {
+fn a_tail_past_version_one_that_is_not_empty_is_e2big() {
     // `perf_copy_attr` ends by requiring that everything past what this
     // kernel understands be zero: a caller that set a field the kernel does
     // not know about asked for something it is not getting, and an event
@@ -346,12 +346,17 @@ fn a_tail_past_version_zero_that_is_not_empty_is_e2big() {
                 "a zero tail is a caller asking for nothing new"
             );
 
+            // `config2` (version 1) is read: a `uprobe`'s offset.
+            let mut config2 = empty_tail.clone();
+            config2[PERF_ATTR_SIZE_VER0] = 1;
+            assert!(perf_open(sys, &config2, own, ANY_CPU, NO_GROUP, 0).is_ok());
+
             let mut first_byte = empty_tail.clone();
-            first_byte[PERF_ATTR_SIZE_VER0] = 1;
+            first_byte[PERF_ATTR_SIZE_VER1] = 1;
             assert_eq!(
                 perf_open(sys, &first_byte, own, ANY_CPU, NO_GROUP, 0),
                 Err(LxError::E2BIG),
-                "the first byte past version 0 was set and ignored"
+                "the first byte past version 1 was set and ignored"
             );
 
             let mut last_byte = empty_tail;

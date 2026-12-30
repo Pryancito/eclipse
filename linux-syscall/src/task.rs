@@ -2031,6 +2031,8 @@ impl Syscall<'_> {
             let mm = proc.aspace_lock();
             let _aspace = mm.lock();
             vmar.clear()?;
+            // The probes went with the old image (`uprobe_clear_state`).
+            linux_object::uprobe::exec_cleared(&vmar);
             // `bprm->secureexec`: whether the image about to run is more
             // privileged than whoever asked for it. It has to be decided
             // HERE, before the stack is built, because the C library reads

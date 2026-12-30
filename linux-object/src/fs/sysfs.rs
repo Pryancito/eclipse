@@ -151,6 +151,8 @@ mod ino {
     pub const MODULE: usize = 26;
     pub const KERNEL: usize = 30;
     pub const KERNEL_NOTES: usize = 31;
+    /// `/sys/bus/event_source`, then its `devices`, `uprobe` and `format`.
+    pub const BUS_EVENT_SOURCE: usize = 32;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;
@@ -195,6 +197,9 @@ mod ino {
 
 /// `/sys/block/loopN`.
 mod loopdev;
+
+/// `/sys/bus/event_source`, the `uprobe` PMU.
+mod event_source;
 
 /// `/sys/module`, the `nvidia.*` boot parameters as Linux publishes them.
 mod module;
@@ -955,11 +960,12 @@ impl INode for SysBusDirINode {
             ".." => Ok(Arc::new(SysRootINode)),
             "pci" => Ok(Arc::new(SysBusPciDirINode)),
             "usb" => Ok(Arc::new(usb::SysBusUsbDirINode)),
+            "event_source" => Ok(Arc::new(event_source::Node(event_source::Dir::Bus))),
             _ => Err(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &["pci", "usb"])
+        nth_entry(id, &["pci", "usb", "event_source"])
     }
 }
 

@@ -226,6 +226,17 @@ impl Syscall<'_> {
                 let vtid = self.linux_process().pid_vnr(new_thread.id());
                 let _ = slot.write_if_not_null(vtid as i32);
             }
+            // The probes in the copied memory, and the returns this thread
+            // owes, are the child's too (`uprobe_dup_mmap`,
+            // `uprobe_copy_process`).
+            if linux_object::uprobe::any() {
+                linux_object::uprobe::forked(
+                    &self.zircon_process().vmar(),
+                    &new_proc.vmar(),
+                    self.thread.id(),
+                    new_thread.id(),
+                );
+            }
             // A tracer that follows forks has the child from its first
             // instruction (`ptrace_init_task`, in `copy_process`).
             if linux_object::process::ptrace::any_traced() {
