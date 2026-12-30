@@ -154,8 +154,9 @@ impl OvlFs {
         if layers.lowers.is_empty() {
             return Err(LayerError::Invalid);
         }
-        // Without an upper layer there have to be two lowers to merge.
-        if layers.upper.is_none() && layers.lowers.len() < 2 {
+        // Without an upper layer there have to be two layers below, data
+        // ones counted (`ovl_fs_params_verify` counts every lower).
+        if layers.upper.is_none() && layers.lowers.len() + opts.data.len() < 2 {
             return Err(LayerError::Invalid);
         }
         let all = layers.lowers.iter().chain(layers.upper.iter());

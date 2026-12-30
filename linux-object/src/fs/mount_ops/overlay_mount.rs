@@ -65,34 +65,58 @@ fn mount_overlay(
     data: &str,
 ) -> LxResult<()> {
     let opts = overlayfs::parse(data).ok_or(LxError::EINVAL)?;
+    // Layers are judged in the mounter's own namespace, not the target's:
+    // a filesystem context's mount is built in an anonymous one.
+    let caller_ns = proc.mnt_ns();
     let node = resolve_in(ns, target)?;
     let lowers = opts
         .lowers
         .iter()
-        .map(|p| layer(ns, proc, p))
+        .map(|p| layer(&caller_ns, proc, p))
         .collect::<LxResult<Vec<_>>>()?;
     // Data-only layers are never merged in (see `OvlOptions::data`), but
     // they must be directories that exist.
+    let mut data_layers = Vec::new();
     for p in &opts.data {
-        let d = layer(ns, proc, p)?;
+        let d = layer(&caller_ns, proc, p)?;
         if d.metadata()?.type_ != rcore_fs::vfs::FileType::Dir {
             return Err(LxError::ENOTDIR);
         }
+        data_layers.push(d);
     }
     let upper = opts
         .upper
         .as_deref()
-        .map(|p| layer(ns, proc, p))
+        .map(|p| layer(&caller_ns, proc, p))
         .transpose()?;
     let work = match &upper {
         Some(_) => opts
             .work
             .as_deref()
-            .map(|p| layer(ns, proc, p))
+            .map(|p| layer(&caller_ns, proc, p))
             .transpose()?,
         None => None,
     };
     if upper.is_some() && work.is_none() {
+        return Err(LxError::EINVAL);
+    }
+    // `ovl_check_layer` on a pseudo filesystem (procfs, sysfs): never an
+    // upper or data layer, and a lower one only in a legacy overlay, one
+    // with no data layers and no metacopy.
+    let pseudo = |i: &Arc<dyn INode>| {
+        matches!(
+            i.fs().info().ftype,
+            rcore_fs::vfs::PROC_SUPER_MAGIC | rcore_fs::vfs::SYSFS_MAGIC
+        )
+    };
+    let legacy = opts.data.is_empty() && !opts.metacopy;
+    if upper
+        .iter()
+        .chain(work.iter())
+        .chain(data_layers.iter())
+        .any(pseudo)
+        || (!legacy && lowers.iter().any(pseudo))
+    {
         return Err(LxError::EINVAL);
     }
     let creds = proc.credentials();

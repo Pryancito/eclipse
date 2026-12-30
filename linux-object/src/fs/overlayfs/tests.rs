@@ -418,6 +418,23 @@ fn options_are_read_as_overlayfs_reads_them() {
         (2, &["/d1".into()][..])
     );
     assert!(parse("lowerdir=/l,nooverride_creds").is_some());
+    // `::` starts the data-only layers, one after each `::`.
+    let o = parse("lowerdir=/a:/b::/d1::/d2").unwrap();
+    assert_eq!(
+        (o.lowers.as_slice(), o.data.as_slice()),
+        (
+            &["/a".into(), "/b".into()][..],
+            &["/d1".into(), "/d2".into()][..]
+        )
+    );
+    for bad in [
+        "lowerdir=::/d",
+        "lowerdir=/a::",
+        "lowerdir=/a:::/d",
+        "lowerdir=/a::/d1:/d2",
+    ] {
+        assert_eq!(parse(bad), None, "{bad}");
+    }
     let mut many = String::from("lowerdir=/l");
     for _ in 0..500 {
         many.push_str(",datadir+=/d");

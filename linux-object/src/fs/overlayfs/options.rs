@@ -20,6 +20,8 @@ pub struct OvlOptions {
     /// writes no redirects, so nothing is ever looked up there: they are
     /// checked as layers and kept out of the merge.
     pub data: Vec<String>,
+    /// `metacopy=on`.
+    pub metacopy: bool,
 }
 
 /// The options split at the commas that are not escaped (`\,`).
@@ -76,14 +78,31 @@ pub fn parse(data: &str) -> Option<OvlOptions> {
         };
         match (key, value) {
             ("lowerdir", Some(v)) => {
-                // `lowerdir=` replaces what was named before; `::` names
-                // data-only layers, which this does not have.
+                // `lowerdir=` replaces what was named before; after a `::`
+                // come data-only layers, each after its own `::`
+                // (`ovl_parse_param_split_lowerdirs`).
                 o.lowers.clear();
-                for l in split_unescaped(v, ':') {
+                o.data.clear();
+                let parts = split_unescaped(v, ':');
+                let (mut in_data, mut after_gap) = (false, false);
+                for (i, l) in parts.iter().enumerate() {
                     if l.is_empty() {
+                        // A gap needs a layer on each side, and only one.
+                        if i == 0 || i + 1 == parts.len() || after_gap {
+                            return None;
+                        }
+                        in_data = true;
+                        after_gap = true;
+                        continue;
+                    }
+                    if in_data && !after_gap {
                         return None;
                     }
-                    o.lowers.push(unescape(&l));
+                    after_gap = false;
+                    match in_data {
+                        false => o.lowers.push(unescape(l)),
+                        true => o.data.push(unescape(l)),
+                    }
                 }
             }
             ("lowerdir+", Some(v)) if !v.is_empty() => o.lowers.push(unescape(v)),
@@ -91,13 +110,14 @@ pub fn parse(data: &str) -> Option<OvlOptions> {
             ("upperdir", Some(v)) if !v.is_empty() => o.upper = Some(unescape(v)),
             ("workdir", Some(v)) if !v.is_empty() => o.work = Some(unescape(v)),
             ("userxattr", None) => o.userxattr = true,
+            ("metacopy", Some("on")) => o.metacopy = true,
             // Accepted, and what this overlay does anyway or does not
             // need: there is no index and no NFS export; with metacopy on,
             // a copy-up still copies the data along with the metadata.
             ("redirect_dir", Some("off" | "nofollow" | "follow"))
             | ("index", Some("off"))
             | ("nfs_export", Some("off"))
-            | ("metacopy", Some("off" | "on"))
+            | ("metacopy", Some("off"))
             | ("override_creds", None)
             | ("nooverride_creds", None)
             | ("xino", Some("off" | "auto" | "on"))
