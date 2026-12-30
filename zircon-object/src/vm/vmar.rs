@@ -3550,6 +3550,20 @@ impl VmMapping {
             if !self.vmo.decommit_seq_intact(decommit_seq) {
                 return Ok(());
             }
+            // The zero frame of a page another mapping has written since
+            // (a KVM slot and QEMU's RAM over one object): that write's
+            // unmap of this mapping ran before this PTE exists, and needs
+            // this lock, so either it comes after and tears this down, or
+            // the page is committed by now and the retry maps it.
+            let zero = kernel_hal::mem::ZERO_FRAME.paddr();
+            if paddr == zero
+                && self
+                    .vmo
+                    .committed_paddr(vmo_offset / PAGE_SIZE)
+                    .is_some_and(|p| p != zero)
+            {
+                return Ok(());
+            }
             let mut pg_table = self.page_table.lock();
             let mut res = pg_table.map(Page::new_aligned(vaddr, PageSize::Size4K), paddr, flags);
             if let Err(PagingError::AlreadyMapped) = res {
@@ -4163,6 +4177,9 @@ mod fork_name_tests;
 
 #[cfg(test)]
 mod fork_writers_tests;
+
+#[cfg(test)]
+mod two_mappings_zero_tests;
 
 #[cfg(test)]
 mod range_allows_tests;
