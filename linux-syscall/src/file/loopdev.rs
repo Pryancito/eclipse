@@ -44,7 +44,7 @@ impl Syscall<'_> {
             file.flags().writable(),
             request as u32,
             arg,
-            &Fds(&proc),
+            &Fds(proc),
         )
     }
 }

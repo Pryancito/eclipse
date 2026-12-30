@@ -1103,7 +1103,7 @@ impl Syscall<'_> {
         Self::truncate_type(metadata.type_)?;
         proc.check_access(&metadata, 0o2, true)?;
         self.check_fsize_growth(metadata.size as u64, len as u64)?;
-        if inode.fs_flags().map_or(false, |f| f & 0x30 != 0) {
+        if inode.fs_flags().is_some_and(|f| f & 0x30 != 0) {
             return Err(LxError::EPERM);
         }
         linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;

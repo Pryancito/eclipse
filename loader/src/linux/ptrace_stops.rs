@@ -378,7 +378,7 @@ pub(super) async fn syscall_exit(
             (s.options, s.seized)
         };
         if options & opt::TRACEEXEC != 0 {
-            t.state().event_msg = t.tid as u64;
+            t.state().event_msg = t.tid;
             let resumed = ptrace::stop(&thread.inner(), &t, StopKind::Event(event::EXEC)).await;
             queue_resume_signal(thread, resumed);
         } else if !seized {

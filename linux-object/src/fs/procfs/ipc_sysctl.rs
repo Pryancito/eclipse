@@ -47,8 +47,11 @@ fn msgmni() -> String {
     format!("{}\n", crate::ipc::MSGMNI)
 }
 
+/// A file's name and what reading it gives.
+type File = (&'static str, fn() -> String);
+
 /// The files, in the order Linux lists them under `/proc/sys/kernel`.
-pub(super) const FILES: [(&str, fn() -> String); 7] = [
+pub(super) const FILES: [File; 7] = [
     ("msgmax", msgmax),
     ("msgmnb", msgmnb),
     ("msgmni", msgmni),

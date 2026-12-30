@@ -1278,7 +1278,6 @@ impl Syscall<'_> {
     /// context, honour the TID bookkeeping flags, and start it.
     ///
     /// Split out so that every `?` in it is a failure the caller can undo --
-
     /// see there for what a created-but-never-started thread costs.
     #[allow(clippy::too_many_arguments)]
     fn clone_start(

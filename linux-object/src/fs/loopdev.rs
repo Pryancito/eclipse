@@ -625,8 +625,8 @@ impl LoopBlock {
     fn locate(b: &Bound, block_id: usize, len: usize) -> DeviceResult<usize> {
         let nsec = len / SECTOR;
         if len == 0
-            || len % SECTOR != 0
-            || block_id.checked_add(nsec).map_or(true, |e| e > b.sectors)
+            || !len.is_multiple_of(SECTOR)
+            || block_id.checked_add(nsec).is_none_or(|e| e > b.sectors)
         {
             return Err(DeviceError::InvalidParam);
         }
