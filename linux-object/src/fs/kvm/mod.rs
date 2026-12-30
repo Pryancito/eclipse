@@ -535,6 +535,7 @@ impl VmFd {
                 nested_exit: false,
                 vmcb_buf: Vec::new(),
                 vmcb12: Vec::new(),
+                retry_rip: None,
             })),
             run,
             run_sigmask: Mutex::new(None),
@@ -1166,6 +1167,8 @@ struct VcpuState {
     /// writes into it and back only what it changes (L1 must leave it
     /// alone meanwhile, APM 15.5).
     vmcb12: Vec<u8>,
+    /// The instruction the emulator did not know, left to the CPU once.
+    retry_rip: Option<u64>,
 }
 
 /// Let go of a reference a timer callback took, in interrupt context.
@@ -1535,11 +1538,18 @@ impl VcpuFd {
             self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
             return Err(LxError::EINTR);
         }
+        // Signals are looked at after every host interrupt (a signal's kick
+        // is one) and every 16th entry otherwise: the look is a few hundred
+        // instructions, and nested guests exit a lot.
+        let mut since_check = 0u32;
         loop {
-            if let Err(e) = crate::process::check_signals() {
-                self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
-                return Err(e);
+            if since_check == 0 {
+                if let Err(e) = crate::process::check_signals() {
+                    self.put32(run::EXIT_REASON, run::EXIT_INTR)?;
+                    return Err(e);
+                }
             }
+            since_check = (since_check + 1) % 16;
             if split {
                 self.kick.store(false, Ordering::SeqCst);
                 if let Prep::Wait = self.prepare(st) {
@@ -1554,6 +1564,7 @@ impl VcpuFd {
                             return Err(e);
                         }
                     }
+                    since_check = 0;
                     continue;
                 }
             }
@@ -1585,7 +1596,10 @@ impl VcpuFd {
                     return Ok(0);
                 }
                 Step::Again => {}
-                Step::Yield => kernel_hal::thread::yield_now().await,
+                Step::Yield => {
+                    since_check = 0;
+                    kernel_hal::thread::yield_now().await
+                }
             }
         }
     }
@@ -2226,6 +2240,15 @@ impl VcpuFd {
                     } else {
                         s.cs.base.wrapping_add(r.rip) & 0xffff_ffff
                     };
+                    // The instruction may have changed under the exit (another
+                    // vCPU wrote it, kvm-unit-tests' cr3 intercept bypass):
+                    // let the CPU run it once more, as KVM retries, before
+                    // giving up on it.
+                    if st.retry_rip != Some(lin) {
+                        st.retry_rip = Some(lin);
+                        return Ok(Step::Again);
+                    }
+                    st.retry_rip = None;
                     let mut b = [0u8; 15];
                     let n = emulate::read_linear(guest, &s, lin, &mut b);
                     warn!(
