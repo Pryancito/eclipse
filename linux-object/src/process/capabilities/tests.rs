@@ -888,7 +888,7 @@ fn a_nested_root_overrides_the_bits_of_an_inode_whose_owner_it_maps() {
         ..Credentials::default()
     };
     assert_eq!(
-        creds.dac_caps_over(true, 0, 0).effective,
+        creds.dac_caps_over(true, Some((0, 0))).effective,
         0,
         "nothing mapped yet"
     );
@@ -896,14 +896,17 @@ fn a_nested_root_overrides_the_bits_of_an_inode_whose_owner_it_maps() {
         ns.write_map(kind, "0 0 1", &parent, (0, 0), true, true)
             .expect("root maps itself");
     }
-    assert_eq!(creds.dac_caps_over(true, 0, 0).effective, CAP_FULL_SET);
     assert_eq!(
-        creds.dac_caps_over(true, 1000, 0).effective,
+        creds.dac_caps_over(true, Some((0, 0))).effective,
+        CAP_FULL_SET
+    );
+    assert_eq!(
+        creds.dac_caps_over(true, Some((1000, 0))).effective,
         0,
         "an owner the namespace does not map"
     );
     assert_eq!(
-        creds.dac_caps_over(true, 0, 1000).effective,
+        creds.dac_caps_over(true, Some((0, 1000))).effective,
         0,
         "nor its group"
     );

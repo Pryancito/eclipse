@@ -379,6 +379,10 @@ impl Syscall<'_> {
             XattrRequest::Set { name, value, flags } => {
                 may_set()?;
                 let stored = fcaps_to_store(value, ns)?;
+                let stored = match linux_object::fs::idmap::idmap_of(inode) {
+                    Some(map) => fcaps_through_mount_store(&stored, &map)?,
+                    None => stored,
+                };
                 call(XattrCall::Set {
                     name,
                     value: &stored,
@@ -392,7 +396,13 @@ impl Syscall<'_> {
                 Ok(0)
             }
             XattrRequest::Get(name) => match call(XattrCall::Get(name))? {
-                XattrOut::Value(v) => xattr_copy_out(&fcaps_for_reader(v, ns)?, buf, size),
+                XattrOut::Value(v) => {
+                    let v = match linux_object::fs::idmap::idmap_of(inode) {
+                        Some(map) => fcaps_through_mount_show(v, &map)?,
+                        None => v,
+                    };
+                    xattr_copy_out(&fcaps_for_reader(v, ns)?, buf, size)
+                }
                 XattrOut::Names(v) => xattr_copy_out(&v, buf, size),
                 XattrOut::Done => Ok(0),
             },
@@ -425,13 +435,22 @@ impl Syscall<'_> {
                 // The owner, mask and other entries are the mode's bits, and
                 // the named ids are the caller's namespace's.
                 let proc = self.linux_process();
+                // Through an idmapped mount, as the mount shows the ids.
+                let map = linux_object::fs::idmap::idmap_of(inode);
                 let up = |tag, id| {
                     let kind = if tag == acl::USER {
                         IdKind::Uid
                     } else {
                         IdKind::Gid
                     };
-                    proc.id_up(kind, id)
+                    // `posix_acl_to_xattr` names an id nobody here maps
+                    // `-1` (`from_kuid`), not the overflow id.
+                    let id = match &map {
+                        Some(m) => m.to_vfs(kind, id),
+                        None => Some(id),
+                    };
+                    id.and_then(|id| proc.credentials().user_ns.up(kind, id))
+                        .unwrap_or(u32::MAX)
                 };
                 let v = match Acl::parse(&v) {
                     Ok(Some(a)) if access => a.with_mode(meta.mode & 0o777).to_xattr_mapped(up),
@@ -453,13 +472,18 @@ impl Syscall<'_> {
             None => None,
             Some(v) => {
                 let proc = self.linux_process();
+                let map = linux_object::fs::idmap::idmap_of(inode);
                 let down = |tag, id| {
                     let kind = if tag == acl::USER {
                         IdKind::Uid
                     } else {
                         IdKind::Gid
                     };
-                    proc.id_down(kind, id).ok()
+                    let id = proc.id_down(kind, id).ok()?;
+                    match &map {
+                        Some(m) => m.from_vfs(kind, id),
+                        None => Some(id),
+                    }
                 };
                 Acl::parse_mapped(v, down)
             }
@@ -622,6 +646,60 @@ fn fcaps_for_reader(
         }
         None => Err(LxError::EOVERFLOW),
     }
+}
+
+/// The root id of a stored file capability value (v2: 0), and its bytes
+/// without one.
+fn fcaps_root(v: &[u8]) -> Option<(u32, u32)> {
+    if v.len() < VFS_CAP_SZ_2 {
+        return None;
+    }
+    let rev = le32(v, 0) & VFS_CAP_REVISION_MASK;
+    match (rev, v.len()) {
+        (VFS_CAP_REVISION_3, VFS_CAP_SZ_3) => Some((le32(v, VFS_CAP_SZ_2), le32(v, 0))),
+        (VFS_CAP_REVISION_2, VFS_CAP_SZ_2) => Some((0, le32(v, 0))),
+        _ => None,
+    }
+}
+
+/// A v3 file capability value of `v` (its first 20 bytes) whose root is
+/// `root`.
+fn fcaps_v3(v: &[u8], magic: u32, root: u32) -> Vec<u8> {
+    let mut out = v[..VFS_CAP_SZ_2].to_vec();
+    let magic = (magic & !VFS_CAP_REVISION_MASK) | VFS_CAP_REVISION_3;
+    out[..4].copy_from_slice(&magic.to_le_bytes());
+    out.extend_from_slice(&root.to_le_bytes());
+    out
+}
+
+/// `cap_convert_nscap` through an idmapped mount: the root id of `value`
+/// (as the mount shows it) as the filesystem stores it. One the mount
+/// cannot store is `EINVAL`.
+fn fcaps_through_mount_store(
+    value: &[u8],
+    map: &linux_object::fs::idmap::MntIdmap,
+) -> LxResult<Vec<u8>> {
+    let Some((root, magic)) = fcaps_root(value) else {
+        return Ok(value.to_vec());
+    };
+    let kroot = map.from_vfs(IdKind::Uid, root).ok_or(LxError::EINVAL)?;
+    if kroot == 0 && value.len() == VFS_CAP_SZ_2 {
+        return Ok(value.to_vec());
+    }
+    Ok(fcaps_v3(value, magic, kroot))
+}
+
+/// `cap_inode_getsecurity` through an idmapped mount: the stored root id as
+/// the mount shows it. One it does not map is `EOVERFLOW`.
+fn fcaps_through_mount_show(
+    stored: Vec<u8>,
+    map: &linux_object::fs::idmap::MntIdmap,
+) -> LxResult<Vec<u8>> {
+    let Some((kroot, magic)) = fcaps_root(&stored) else {
+        return Ok(stored);
+    };
+    let root = map.to_vfs(IdKind::Uid, kroot).ok_or(LxError::EOVERFLOW)?;
+    Ok(fcaps_v3(&stored, magic, root))
 }
 
 /// `CAP_FOWNER`, which lets a caller set `user.*` attributes on another's

@@ -228,6 +228,11 @@ impl Built {
         built
     }
 
+    /// The mount itself, wherever it is now.
+    pub(crate) fn mount_fs(&self) -> Arc<MountFS> {
+        self.at.clone()
+    }
+
     /// Its root.
     fn root(&self) -> LxResult<Arc<dyn INode>> {
         Ok(self.root_node())

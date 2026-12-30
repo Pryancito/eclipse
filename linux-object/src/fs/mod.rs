@@ -50,6 +50,7 @@ pub mod fuse;
 mod handle_fd;
 pub mod hunter_config;
 pub mod hunter_feeds;
+pub mod idmap;
 pub mod inotify;
 pub mod io_uring;
 pub mod ioctl;

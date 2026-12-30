@@ -104,6 +104,9 @@ fn mount_overlay(
     if upper.is_some() && work.is_none() {
         return Err(LxError::EINVAL);
     }
+    if opts.index {
+        crate::fs::idmap::check_index_layers(&lowers)?;
+    }
     // `ovl_check_layer` on a pseudo filesystem (procfs, sysfs): never an
     // upper or data layer, and a lower one only in a legacy overlay, one
     // with no data layers and no metacopy.

@@ -499,6 +499,7 @@ impl From<&FsError> for LxError {
             FsError::StaleHandle => LxError::ESTALE,
             FsError::ProtocolNotAvailable => LxError::ENOPROTOOPT,
             FsError::NoSuchProcess => LxError::ESRCH,
+            FsError::ValueOverflow => LxError::EOVERFLOW,
             FsError::Errno(n) => LxError::from_errno(*n),
             FsError::QuotaExceeded => LxError::EDQUOT,
         }

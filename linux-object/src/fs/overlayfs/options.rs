@@ -22,6 +22,10 @@ pub struct OvlOptions {
     pub data: Vec<String>,
     /// `metacopy=on`.
     pub metacopy: bool,
+    /// `index=on`. Hard links are not kept across a copy-up here, so what
+    /// it changes is only what it refuses: lower layers of one filesystem
+    /// idmapped in different ways (`ovl_get_layers`).
+    pub index: bool,
     /// The effective capabilities `override_creds` recorded, when the mount
     /// API hands them over as `override_creds=<hex>` (the credentials of
     /// the `fsconfig` caller); without, the mounter's own.
@@ -115,6 +119,7 @@ pub fn parse(data: &str) -> Option<OvlOptions> {
             ("workdir", Some(v)) if !v.is_empty() => o.work = Some(unescape(v)),
             ("userxattr", None) => o.userxattr = true,
             ("metacopy", Some("on")) => o.metacopy = true,
+            ("index", Some("on")) => o.index = true,
             ("override_creds", Some(v)) => {
                 o.creds_caps = Some(u64::from_str_radix(v, 16).ok()?);
             }

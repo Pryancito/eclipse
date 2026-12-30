@@ -154,10 +154,8 @@ fn read_mount_attr(uattr: UserInPtr<u8>, size: usize) -> LxResult<SetAttr> {
     if (set | clr) >> 32 != 0 {
         return Err(LxError::EINVAL);
     }
-    // Idmapped mounts are not kept here.
-    if (set | clr) & MOUNT_ATTR_IDMAP != 0 {
-        return Err(LxError::EINVAL);
-    }
+    // `MOUNT_ATTR_IDMAP` is set by itself (`mount_idmap.rs`).
+    let set = set & !MOUNT_ATTR_IDMAP;
     // An atime mode is set only where the old one is cleared, the whole
     // field at once, and is one mode (`build_attr_flags`).
     let (set_atime, clr_atime) = (
@@ -356,6 +354,11 @@ impl Syscall<'_> {
                 if inner.phase != Phase::Config {
                     return Err(LxError::EBUSY);
                 }
+                linux_object::fs::idmap::check_overlay_create(
+                    self.linux_process(),
+                    &ctx.fstype,
+                    &inner.options,
+                )?;
                 inner.phase = Phase::Created;
                 Ok(0)
             }
@@ -572,9 +575,11 @@ impl Syscall<'_> {
         if flags & !(AT_EMPTY_PATH | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0 {
             return Err(LxError::EINVAL);
         }
+        let idmap_at = UserInPtr::<u8>::from(uattr.as_addr());
         let attrs = read_mount_attr(uattr, usize_)?;
+        let idmap = super::mount_idmap::read_idmap(self, idmap_at, usize_)?;
         // `do_mount_setattr` is not reached for a request of nothing.
-        if attrs.is_empty() {
+        if attrs.is_empty() && idmap.is_none() {
             return Ok(0);
         }
         self.may_mount_api()?;
@@ -585,6 +590,12 @@ impl Syscall<'_> {
             flags & AT_EMPTY_PATH != 0,
             flags & AT_SYMLINK_NOFOLLOW == 0,
         )?;
+        if let Some(map) = idmap {
+            self.idmap_on(&target, file.as_ref(), map, flags & AT_RECURSIVE != 0)?;
+            if attrs.is_empty() {
+                return Ok(0);
+            }
+        }
         self.setattr_on(&target, file.as_ref(), attrs, flags & AT_RECURSIVE != 0)?;
         Ok(0)
     }
@@ -599,18 +610,31 @@ impl Syscall<'_> {
         uattr: UserInPtr<u8>,
         usize_: usize,
     ) -> SysResult {
-        let attrs = if uattr.is_null() {
-            SetAttr::default()
+        let (attrs, idmap) = if uattr.is_null() {
+            (SetAttr::default(), None)
         } else {
-            read_mount_attr(uattr, usize_)?
+            let idmap_at = UserInPtr::<u8>::from(uattr.as_addr());
+            let attrs = read_mount_attr(uattr, usize_)?;
+            (
+                attrs,
+                super::mount_idmap::read_idmap(self, idmap_at, usize_)?,
+            )
         };
         // Attributes go on a copy only.
-        if !attrs.is_empty() && flags & OPEN_TREE_CLONE == 0 {
+        if (!attrs.is_empty() || idmap.is_some()) && flags & OPEN_TREE_CLONE == 0 {
             return Err(LxError::EINVAL);
         }
         let fd = self.sys_open_tree(dfd, filename, flags)?;
+        let proc = self.linux_process();
+        if let Some(map) = idmap {
+            let file = proc.get_file_like(FileDesc::from(fd))?;
+            let recursive = flags & AT_RECURSIVE != 0;
+            if let Err(e) = self.idmap_on("", Some(&file), map, recursive) {
+                let _ = proc.close_file(FileDesc::from(fd));
+                return Err(e);
+            }
+        }
         if !attrs.is_empty() {
-            let proc = self.linux_process();
             let file = proc.get_file_like(FileDesc::from(fd))?;
             if let Err(e) = self.setattr_on("", Some(&file), attrs, flags & AT_RECURSIVE != 0) {
                 let _ = proc.close_file(FileDesc::from(fd));

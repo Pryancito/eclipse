@@ -65,6 +65,7 @@ pub(crate) use file::{F_OFD_SETLKW, F_SETLKW};
 mod kvm;
 mod mount;
 mod mount_api;
+mod mount_idmap;
 #[cfg(target_arch = "x86_64")]
 mod nvidia;
 mod pidfd;
