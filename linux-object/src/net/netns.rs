@@ -221,6 +221,7 @@ impl Drop for NetNamespace {
         if self.is_initial() {
             return;
         }
+        info!("netns: {:?} is gone", self);
         let pid = self.stack_pid.swap(0, Ordering::AcqRel);
         if pid != 0 {
             SERVES.lock().remove(&pid);

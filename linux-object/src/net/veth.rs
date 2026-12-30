@@ -89,23 +89,35 @@ pub fn valid_name(name: &str) -> bool {
 
 /// Whether an interface of the machine is called `name` now, in any
 /// namespace: names are the machine's here.
-fn taken(name: &str) -> bool {
+/// Whether an interface of the namespace `netns` ([`NetScheme::netns`]) is
+/// called `name`: names are a namespace's own (`__dev_get_by_name` on its
+/// list), and every one has its `lo`.
+pub fn taken(name: &str, netns: u64) -> bool {
     kernel_hal::net::get_net_device()
         .iter()
-        .any(|iface| iface.get_ifname() == name)
+        .any(|iface| iface.get_ifname() == name && (iface.is_loopback() || iface.netns() == netns))
 }
 
-/// The first `vethN` no interface is called.
-pub fn free_name() -> String {
+/// The first `vethN` no interface of the namespace `netns` is called, other
+/// than `but`.
+pub fn free_name(netns: u64, but: &str) -> String {
     (0..)
         .map(|n| alloc::format!("veth{n}"))
-        .find(|name| !taken(name))
+        .find(|name| name != but && !taken(name, netns))
         .expect("some vethN is free")
 }
 
-/// Make the pair `name`, `peer`, in the namespace `netns`, both down: the
-/// first end. `EEXIST` when a name is taken, `EINVAL` when it is none.
-pub fn make_pair(name: &str, peer: &str, netns: u64) -> Result<Arc<VethCard>, i32> {
+/// Make the pair `name`, `peer`, in the namespace `netns`, both down, for
+/// `name` to go to the namespace `here` and `peer` to `there`: the two ends.
+/// `EEXIST` when a name is taken where its end goes, `EINVAL` when it is
+/// none.
+pub fn make_pair(
+    name: &str,
+    peer: &str,
+    netns: u64,
+    here: u64,
+    there: u64,
+) -> Result<(Arc<VethCard>, Arc<VethCard>), i32> {
     mod errno {
         pub const EEXIST: i32 = 17;
         pub const ENOMEM: i32 = 12;
@@ -114,7 +126,7 @@ pub fn make_pair(name: &str, peer: &str, netns: u64) -> Result<Arc<VethCard>, i3
     if !valid_name(name) || !valid_name(peer) || name == peer {
         return Err(errno::EINVAL);
     }
-    if taken(name) || taken(peer) {
+    if taken(name, here) || taken(peer, there) {
         return Err(errno::EEXIST);
     }
     let a = VethCard::new(name.into(), netns);
@@ -130,12 +142,7 @@ pub fn make_pair(name: &str, peer: &str, netns: u64) -> Result<Arc<VethCard>, i3
         ENDS.lock().push(end.clone());
     }
     info!("veth: {name} and {peer} are made");
-    Ok(a)
-}
-
-/// The end called `name`, if there is one.
-pub fn named(name: &str) -> Option<Arc<VethCard>> {
-    ENDS.lock().iter().find(|end| end.name == name).cloned()
+    Ok((a, b))
 }
 
 impl VethCard {

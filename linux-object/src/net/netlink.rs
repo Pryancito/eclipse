@@ -1659,21 +1659,6 @@ fn new_link(data: &[u8], kind: &str, info: &[u8]) -> i32 {
     });
     let peer_attrs = size_of::<IfaceInfoMsg>();
     let peer_name = peer.as_deref().and_then(|p| link_name(p, peer_attrs));
-    let name = link_name(data, off).unwrap_or_else(crate::net::veth::free_name);
-    let peer_name = match peer_name {
-        Some(peer_name) => peer_name,
-        None => {
-            // Not the same as the first, which may have been free a moment ago.
-            let mut n = 0;
-            loop {
-                let candidate = alloc::format!("veth{n}");
-                if candidate != name && crate::net::iface_by_name(&candidate).is_err() {
-                    break candidate;
-                }
-                n += 1;
-            }
-        }
-    };
     let (here, there) = match (
         link_target_ns(data, off),
         peer.as_deref().map_or(Ok(None), |p| link_target_ns(p, peer_attrs)),
@@ -1682,14 +1667,18 @@ fn new_link(data: &[u8], kind: &str, info: &[u8]) -> i32 {
         (Err(e), _) | (_, Err(e)) => return e,
     };
     let ns = crate::net::netns::current().card_id();
-    let a = match crate::net::veth::make_pair(&name, &peer_name, ns) {
-        Ok(a) => a,
+    let to_here = here.as_ref().map_or(ns, |to| to.card_id());
+    let to_there = there.as_ref().map_or(ns, |to| to.card_id());
+    let name = link_name(data, off).unwrap_or_else(|| crate::net::veth::free_name(to_here, ""));
+    // Not the same as the first, which may have been free a moment ago.
+    let peer_name = peer_name.unwrap_or_else(|| crate::net::veth::free_name(to_there, &name));
+    let (a, b) = match crate::net::veth::make_pair(&name, &peer_name, ns, to_here, to_there) {
+        Ok(pair) => pair,
         Err(e) => return e,
     };
-    let b = crate::net::veth::named(&peer_name);
-    for (end, to) in [(Some(a), here), (b, there)] {
-        if let (Some(end), Some(to)) = (end, to) {
-            let _ = zcore_drivers::scheme::NetScheme::set_netns(&*end, to.card_id());
+    for (end, to) in [(a, to_here), (b, to_there)] {
+        if to != ns {
+            let _ = zcore_drivers::scheme::NetScheme::set_netns(&*end, to);
         }
     }
     0
@@ -1728,6 +1717,12 @@ fn change_link(data: &[u8], header: &NetlinkMessageHeader, new: bool) -> i32 {
         Ok(Some(to)) => {
             if iface.is_loopback() {
                 return errno::EINVAL;
+            }
+            // `__dev_change_net_namespace`: a name the namespace has.
+            if iface.netns() != to.card_id()
+                && crate::net::veth::taken(&iface.get_ifname(), to.card_id())
+            {
+                return errno::EEXIST;
             }
             if let Err(e) = iface.set_netns(to.card_id()) {
                 return match e {

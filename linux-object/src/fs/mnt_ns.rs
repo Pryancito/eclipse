@@ -183,6 +183,18 @@ impl MountNamespace {
     }
 }
 
+impl Drop for MountNamespace {
+    /// The last process in it is gone (`put_mnt_ns`): its mounts go, and
+    /// with them what they held, such as a network namespace bound to a
+    /// file in it (`ip netns exec` copies `/run/netns`).
+    fn drop(&mut self) {
+        if let Some(own) = &self.own {
+            own.table.lock().clear();
+            own.root.read().vfs().top().dismantle();
+        }
+    }
+}
+
 /// A copy of a namespace that no process is in yet, and how the nodes of the
 /// one it was copied from are found in it: what a process moves into
 /// ([`crate::process::LinuxProcess::enter_mnt_ns`]). Made before a
