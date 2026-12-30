@@ -760,6 +760,10 @@ impl FileSystem for MountFS {
     fn is_shut_down(&self) -> bool {
         self.inner.is_shut_down()
     }
+
+    fn make_writable(&self) -> Result<()> {
+        self.inner.make_writable()
+    }
 }
 
 impl INode for MNode {

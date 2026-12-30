@@ -472,3 +472,31 @@ fn fstrim_counts_the_free_space_and_refuses_a_wrapping_range() {
     drop(fs);
     check(&img.0);
 }
+
+#[test]
+fn a_read_only_mount_can_be_made_writable() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("rw", 256 << 20, &[]);
+    {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&img.0)
+            .unwrap();
+        let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(f).unwrap());
+        let mut fs = Btrfs::mount(dev, true).unwrap();
+        let root = fs.root_ino();
+        assert!(fs.create(root, "a", FileKind::Regular, 0o644, 0).is_err());
+        fs.make_writable().unwrap();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(a, 0, b"written after remount").unwrap();
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    assert!(fs.lookup(root, "a").is_ok());
+}

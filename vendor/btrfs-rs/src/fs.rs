@@ -14,6 +14,7 @@ use crate::{Error, Result};
 mod flags;
 mod times;
 mod trim;
+mod writable;
 mod xattr;
 pub use flags::*;
 pub use xattr::{XATTR_CREATE, XATTR_REPLACE};

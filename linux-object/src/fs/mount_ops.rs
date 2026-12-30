@@ -193,6 +193,55 @@ fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSys
     });
 }
 
+/// `mount -o remount,rw` of a mount whose filesystem was opened read-only:
+/// the filesystem is asked to take writes (`reconfigure_super`), and if it
+/// can, the mount no longer counts as opened read-only. One that cannot
+/// stays as it is, and the remount is then `EROFS`.
+pub(super) fn reopen_writable(
+    ns: &Arc<MountNamespace>,
+    target: &str,
+    flags: usize,
+    data: &str,
+) -> LxResult<()> {
+    if flags & super::mount_state::MS_BIND != 0 || flags_read_only(flags, data) {
+        return Ok(());
+    }
+    let target = normalize_target(target);
+    let Some(state) = (ns.table().lock().iter().rev())
+        .find(|m| m.target == target)
+        .map(|m| m.state.clone())
+    else {
+        return Ok(());
+    };
+    if !state.is_opened_read_only() {
+        return Ok(());
+    }
+    let root = ns.root().ok_or(LxError::EINVAL)?;
+    let Some(fs) = mount_holder_from(&root, &target)?
+        .and_then(|h| h.mounted_root())
+        .map(|r| r.fs())
+    else {
+        return Ok(());
+    };
+    match fs.make_writable() {
+        Ok(()) => {
+            state.clear_opened_read_only();
+            let inner = super::flagged_fs::inner_fs(&fs);
+            for o in OPENED_DISKS.lock().iter_mut() {
+                let same = o.fs.upgrade().is_some_and(|f| {
+                    inner.as_ref().is_some_and(|i| Arc::ptr_eq(i, &f)) || Arc::ptr_eq(&f, &fs)
+                });
+                if same {
+                    o.read_only = false;
+                }
+            }
+            Ok(())
+        }
+        Err(rcore_fs::vfs::FsError::NotSupported) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Open `backend` as a filesystem of type `fstype`. `data` is mount(2)'s
 /// option string; only EclipseFS reads options of its own from it.
 pub(crate) fn open_filesystem(

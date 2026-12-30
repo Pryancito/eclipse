@@ -653,6 +653,13 @@ impl FileSystem for BtrfsMountFs {
         self.down.load(Ordering::Acquire)
     }
 
+    fn make_writable(&self) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        fs.make_writable().map_err(map_err)
+    }
+
     /// Reads move access times (relatime by default), as btrfs does.
     fn updates_atime(&self) -> bool {
         true
