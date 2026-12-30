@@ -52,6 +52,7 @@ mod sched_attr;
 mod sched_task;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
+mod clone_into;
 mod fork_start;
 mod set_tid;
 /// The keep-caps, securebits and ambient `prctl` options.
@@ -1407,30 +1408,28 @@ impl Syscall<'_> {
             }
             false => Vec::new(),
         };
-        if size > CLONE_ARGS_SIZE_VER1 {
-            let tail = UserInPtr::<u8>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER1)
-                .read_array(size - CLONE_ARGS_SIZE_VER1)?;
-            if !extensible_tail_is_empty(&tail) {
-                return Err(LxError::E2BIG);
-            }
-        }
         let words = uargs.read_array(CLONE_ARGS_SIZE_VER0 / 8)?;
-        let words = <[u64; 8]>::try_from(words).unwrap();
-        let args = clone3_to_clone(words)?;
+        let mut words = <[u64; 8]>::try_from(words).unwrap();
+        // Past version 1: `cgroup` is read, anything after it must be zero.
+        self.clone3_tail(uargs.as_addr(), size, &mut words[0])?;
+        let args = clone3_to_clone(words).inspect_err(|_| self.clone3_done())?;
         info!(
             "clone3: flags={:#x} exit_signal={} stack={:#x} stack_size={:#x}",
             words[0], words[4], words[5], words[6]
         );
-        self.clone_with(
-            args.flags,
-            args.newsp,
-            args.parent_tid.into(),
-            args.pidfd.into(),
-            args.tls,
-            args.child_tid.into(),
-            set_tid,
-        )
-        .await
+        let done = self
+            .clone_with(
+                args.flags,
+                args.newsp,
+                args.parent_tid.into(),
+                args.pidfd.into(),
+                args.tls,
+                args.child_tid.into(),
+                set_tid,
+            )
+            .await;
+        self.clone3_done();
+        done
     }
 
     /// `sys_wait4` suspends execution of the calling thread

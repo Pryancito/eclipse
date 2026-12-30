@@ -306,6 +306,7 @@ fn a_forked_child_sees_its_parent_hole() {
             seccomp_sync: Mutex::new(()),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
+            cgroup: Default::default(),
             inner: Mutex::new(forked),
         }
     };

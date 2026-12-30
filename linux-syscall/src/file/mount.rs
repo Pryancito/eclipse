@@ -106,6 +106,14 @@ impl Syscall<'_> {
                     return Err(LxError::EINVAL);
                 }
                 path_source = mount_path(proc, name, true)?;
+                // `check_mnt`: a cgroup mount taken off its tree (named
+                // through a descriptor still open on it) is nobody's to bind.
+                if proc
+                    .lookup_inode(name)
+                    .is_ok_and(|i| linux_object::fs::cgroupfs::on_detached(&i))
+                {
+                    return Err(LxError::EINVAL);
+                }
                 Some(path_source.as_str())
             }
             source => source,
