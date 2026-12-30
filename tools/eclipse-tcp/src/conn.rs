@@ -283,6 +283,16 @@ pub struct Conn {
     /// Where each write of the program ended: a segment that ends there
     /// says PSH (`tcp_mark_push`, kept by the second part of a split).
     push_at: VecDeque<Seq>,
+    /// Where a send with `MSG_EOR` ended: no segment goes past one
+    /// (`TCP_SKB_CB(skb)->eor`, so nothing is added to its skb).
+    eor_at: VecDeque<Seq>,
+    /// `TCP_CORK`: a segment shorter than the MSS waits for more.
+    cork: bool,
+    /// `MSG_MORE` of the sends under way: as the cork, and no PSH.
+    more: bool,
+    /// What a push takes out whatever the cork (`TCP_NAGLE_PUSH`): the
+    /// bytes written before it.
+    push_through: Option<Seq>,
     /// The program will write no more: a FIN goes after `tx`.
     fin_queued: bool,
     peer_mss: u16,
@@ -384,6 +394,10 @@ impl Conn {
             snd_wscale: 0,
             tx: VecDeque::new(),
             push_at: VecDeque::new(),
+            eor_at: VecDeque::new(),
+            cork: false,
+            more: false,
+            push_through: None,
             fin_queued: false,
             peer_mss: MSS_DEFAULT,
             cwnd: cfg.init_cwnd,
@@ -500,7 +514,8 @@ impl Conn {
             return 0;
         }
         self.tx.extend(bytes);
-        if !bytes.is_empty() {
+        // `tcp_push`: a send with `MSG_MORE` is not marked to push.
+        if !bytes.is_empty() && !self.more {
             let end = self.data_start() + self.tx.len() as u32;
             self.push_at.push_back(end);
         }
@@ -510,6 +525,27 @@ impl Conn {
     /// Where the first byte of `tx` goes: after the SYN.
     fn data_start(&self) -> Seq {
         self.snd_una + (self.snd_una == self.iss) as u32
+    }
+
+    /// `MSG_EOR`: what was written so far ends a record, which no later
+    /// write joins in a segment.
+    pub fn mark_eor(&mut self) {
+        if self.tx.is_empty() {
+            return;
+        }
+        let end = self.data_start() + self.tx.len() as u32;
+        if self.eor_at.back() != Some(&end) {
+            self.eor_at.push_back(end);
+        }
+    }
+
+    /// How much of the unsent may go in a segment that starts at
+    /// `snd_nxt` before the end of a record.
+    fn to_eor(&self) -> usize {
+        self.eor_at
+            .iter()
+            .find(|&&b| b.after(self.snd_nxt))
+            .map_or(usize::MAX, |&b| (b - self.snd_nxt) as usize)
     }
 
     /// Whether a segment of data that ends at `end` says PSH.
@@ -685,7 +721,9 @@ impl Conn {
         } else {
             self.rcv_adv - self.rcv_nxt
         };
-        let now = self.window_now();
+        // `__tcp_select_window`: no more than the field can say.
+        let most = 65535u32 << self.rcv_wscale;
+        let now = self.window_now().min(most);
         let mss = self.rcv_mss as u32;
         if now >= 2 * mss && now >= 2 * told {
             self.ack_now = true;
@@ -695,9 +733,10 @@ impl Conn {
     /// How much more the program can take, which the window says. A
     /// window that opens by a lot is said at once (`tcp_cleanup_rbuf`).
     pub fn set_rcv_space(&mut self, space: u32) {
-        let before = self.window_now();
+        let most = 65535u32 << self.rcv_wscale;
+        let before = self.window_now().min(most);
         self.rcv_space = space;
-        let after = self.window_now();
+        let after = self.window_now().min(most);
         let mss = self.rcv_mss as u32;
         if self.state == State::Established && after >= 2 * mss && after >= 2 * before.max(1) {
             self.ack_now = true;
@@ -707,6 +746,31 @@ impl Conn {
     /// `TCP_NODELAY`: short segments go at once, Nagle or not.
     pub fn set_nodelay(&mut self, on: bool) {
         self.cfg.nodelay = on;
+        // `TCP_NAGLE_PUSH`: what waits goes now, corked or not.
+        if on {
+            self.push_now();
+        }
+    }
+
+    /// `TCP_CORK`: on, a segment shorter than the MSS waits for more;
+    /// off, what waited goes (`tcp_push_pending_frames`).
+    pub fn set_cork(&mut self, on: bool) {
+        self.cork = on;
+        if !on && self.cfg.nodelay {
+            self.push_now();
+        }
+    }
+
+    /// `MSG_MORE` of the sends that follow, until one without it.
+    pub fn set_more(&mut self, on: bool) {
+        self.more = on;
+    }
+
+    /// Everything written so far goes, short segments too.
+    fn push_now(&mut self) {
+        if !self.tx.is_empty() {
+            self.push_through = Some(self.data_start() + self.tx.len() as u32);
+        }
     }
 
     /// The program closed its end: a FIN goes once what it wrote has.
@@ -1086,6 +1150,11 @@ impl Conn {
         if !seg.has(ACK) {
             return;
         }
+        // `tcp_ack`: an ACK of what was never sent drops the segment, its
+        // timestamp, data and FIN with it (`TCP_ACK_UNSENT_DATA`).
+        if self.state != State::SynReceived && seg.ack.after(self.snd_max) {
+            return;
+        }
         if let Some((v, _)) = seg.options.timestamp.filter(|_| self.ts_ok) {
             if !seg.seq.after(self.rcv_nxt) {
                 self.ts_recent = v;
@@ -1163,6 +1232,9 @@ impl Conn {
             let data = (acked as usize).min(self.tx.len());
             self.tx.drain(..data);
             self.snd_una = ack;
+            while self.eor_at.front().is_some_and(|&p| !p.after(ack)) {
+                self.eor_at.pop_front();
+            }
             while self.push_at.front().is_some_and(|&p| !p.after(ack)) {
                 self.push_at.pop_front();
             }
@@ -1579,7 +1651,7 @@ impl Conn {
         } else {
             0
         };
-        let mut len = unsent.min(mss as usize);
+        let mut len = unsent.min(mss as usize).min(self.to_eor());
         if len > room {
             // `tcp_snd_wnd_test`: a segment goes whole into the window or
             // waits; a probe takes what fits.
@@ -1594,6 +1666,20 @@ impl Conn {
             len = room;
         }
         let in_flight = self.snd_nxt - self.snd_una;
+        // `TCP_NAGLE_CORK` (`TCP_CORK`, `MSG_MORE`): a short segment
+        // waits for more, unless pushed or the FIN follows it.
+        let pushed = self
+            .push_through
+            .is_some_and(|p| !p.before(self.snd_nxt + len as u32));
+        if !probe
+            && len < mss as usize
+            && len == unsent
+            && (self.cork || self.more)
+            && !pushed
+            && !self.fin_queued
+        {
+            return None;
+        }
         // Nagle (`tcp_nagle_check` with Minshall's rule): a short
         // segment waits while another short one is unacknowledged, unless
         // it is the last before the FIN or NODELAY.
@@ -1601,6 +1687,7 @@ impl Conn {
             && len < mss as usize
             && len == unsent
             && !self.cfg.nodelay
+            && !pushed
             && in_flight > 0
             && self.snd_sml.after(self.snd_una)
             && !self.fin_queued

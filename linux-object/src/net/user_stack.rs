@@ -437,6 +437,15 @@ pub fn sockopt_bytes_message(sock: u64, level: u32, opt: u32, bytes: &[u8]) -> V
     m
 }
 
+/// `SOCKOPT` of the stack's own, at `SOL_TCP`: the bytes written so far
+/// end a record (`MSG_EOR`), which no later write joins in a segment.
+pub const SOCKOPT_EOR: u32 = 0x7e01;
+/// `SOCKOPT` of the stack's own, at `SOL_TCP`: `MSG_MORE` of the sends
+/// that follow, until one says otherwise.
+pub const SOCKOPT_MORE: u32 = 0x7e02;
+/// `SOL_TCP`.
+pub const SOL_TCP_LEVEL: u32 = 6;
+
 /// `SOCKOPT`: socket `sock` was told `level`, `opt`, `value`.
 pub fn sockopt_message(sock: u64, level: u32, opt: u32, value: i32) -> Vec<u8> {
     let mut m = header(OP_SOCKOPT, sock, 12);

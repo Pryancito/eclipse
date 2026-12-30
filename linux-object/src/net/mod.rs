@@ -1995,6 +1995,9 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// what it is given until a send without it (`UDP_CORK` for one
     /// send).
     fn send_more(&self, _more: bool) {}
+    /// `MSG_EOR` of the send that just queued all it was given: a stream
+    /// adds nothing more to the segment that ends it (`tcp_eor_send`).
+    fn send_eor(&self) {}
     /// Wait until a send of a `need`-byte message would not block, for a
     /// blocking `sendmsg` that got `EAGAIN`. `None`: the socket has no wait
     /// of its own, and `POLLOUT` is the answer.

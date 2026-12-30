@@ -1016,6 +1016,18 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 _ => {}
             }
         }
+        // `MSG_EOR`: the record written so far ends; `MSG_MORE` of the
+        // sends that follow; `TCP_CORK`.
+        if matches!((level, opt), (6, 0x7e01) | (6, 0x7e02) | (6, 3)) {
+            if let Some(link) = own.conns.get_mut(&sock) {
+                match opt {
+                    0x7e01 => link.conn.mark_eor(),
+                    0x7e02 => link.conn.set_more(value != 0),
+                    _ => link.conn.set_cork(value != 0),
+                }
+            }
+            return Ok(true);
+        }
         // `SO_LINGER` of no time: the close that comes resets.
         if (level, opt) == (1, 13) {
             if let Some(link) = own.conns.get_mut(&sock) {

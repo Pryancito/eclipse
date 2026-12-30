@@ -58,6 +58,7 @@ const MSG_WAITFORONE: usize = 0x1_0000;
 const MSG_PEEK: usize = 0x2;
 const MSG_NOSIGNAL: usize = 0x4000;
 const MSG_MORE: usize = 0x8000;
+const MSG_EOR: usize = 0x80;
 /// Close-on-exec for fds installed from `SCM_RIGHTS` (`linux/socket.h`).
 const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
 
@@ -85,6 +86,8 @@ struct SendMode {
     sigpipe: bool,
     /// `MSG_MORE`: more of the same datagram follows.
     more: bool,
+    /// `MSG_EOR`: what this send queues ends a record.
+    eor: bool,
 }
 
 /// `sock_sendmsg` flag handling. Waiting is for a socket whose `write`
@@ -100,6 +103,7 @@ fn send_mode(flags: usize, fd_non_block: bool, bounded_queue: bool) -> SendMode 
         wait: bounded_queue && !fd_non_block && flags & MSG_DONTWAIT == 0,
         sigpipe: flags & MSG_NOSIGNAL == 0,
         more: flags & MSG_MORE != 0,
+        eor: flags & MSG_EOR != 0,
     }
 }
 
@@ -1719,6 +1723,9 @@ impl Syscall<'_> {
             match socket.send_msg_as(&data[sent..], endpoint.clone(), fds, creds) {
                 Ok(n) => {
                     sent += n;
+                    if mode.eor && n > 0 && sent >= data.len() {
+                        socket.send_eor();
+                    }
                     if !mode.wait || n == 0 || sent >= data.len() {
                         return Ok(sent);
                     }

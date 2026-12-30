@@ -556,3 +556,116 @@ fn a_window_idle_for_less_than_an_rto_is_kept() {
     c.output_all(t(60));
     assert_eq!(c.cwnd, 36);
 }
+
+/// `eor/no-coalesce-small.pkt`: a send with `MSG_EOR` ends its segment;
+/// the next write starts a new one.
+#[test]
+fn a_record_ends_its_segment() {
+    let syn_opts = Options {
+        mss: Some(1000),
+        wscale: Some(10),
+        sack_perm: true,
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 32792, syn_opts, &[]);
+    let mut c = Conn::accept(cfg(), Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, ISS + 1, 514, Options::default(), &[]), t(10));
+    c.send(&vec![0u8; 10400]);
+    c.send(&vec![0u8; 400]);
+    c.mark_eor();
+    c.send(&vec![0u8; 10000]);
+    let first = c.output_all(t(10));
+    assert_eq!(first.iter().map(|o| o.len()).sum::<usize>(), 10000);
+    c.input(
+        &seg(1, ACK, ISS + 10001, 514, Options::default(), &[]),
+        t(11),
+    );
+    let next = c.output_all(t(11));
+    assert_eq!(next[0].len(), 800, "the record, alone");
+    assert_eq!(next[0].seq, Seq(ISS + 10001));
+    assert_eq!(next[1].seq, Seq(ISS + 10801));
+}
+
+/// `ioctl/ioctl-siocinq-fin.pkt`: data with the FIN, after data read.
+#[test]
+fn data_with_the_fin_is_taken() {
+    let syn_opts = Options {
+        mss: Some(1000),
+        sack_perm: true,
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 20000, syn_opts, &[]);
+    let mut c = Conn::accept(cfg(), Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(
+        &seg(1, ACK, ISS + 1, 20000, Options::default(), &[]),
+        t(100),
+    );
+    c.input(
+        &seg(1, ACK | PSH, ISS + 1, 257, Options::default(), &[1u8; 1000]),
+        t(100),
+    );
+    let a = outs(&mut c, t(100));
+    assert_eq!(a.last().unwrap().ack, Seq(1001), "{a:?}");
+    let mut buf = [0u8; 1000];
+    assert_eq!(c.recv(&mut buf), 1000);
+    let w = outs(&mut c, t(120));
+    assert!(w.is_empty(), "no window update: {w:?}");
+    c.input(
+        &seg(
+            1001,
+            ACK | PSH | FIN,
+            ISS + 1,
+            257,
+            Options::default(),
+            &[2u8; 1000],
+        ),
+        t(190),
+    );
+    let b = outs(&mut c, t(190));
+    assert_eq!(b.last().unwrap().ack, Seq(2002), "{b:?}");
+}
+
+/// `nagle/sockopt_cork_nodelay.pkt`.
+#[test]
+fn the_cork_holds_short_segments_until_taken_off_or_pushed() {
+    let syn_opts = Options {
+        mss: Some(1000),
+        wscale: Some(7),
+        ..Options::default()
+    };
+    let syn = seg(0, SYN, 0, 32792, syn_opts, &[]);
+    let mut c = Conn::accept(cfg(), Seq(ISS), &syn, t(0));
+    outs(&mut c, t(0));
+    c.input(&seg(1, ACK, ISS + 1, 257, Options::default(), &[]), t(10));
+    c.set_cork(true);
+    c.send(&[0u8; 40]);
+    assert!(outs(&mut c, t(10)).is_empty());
+    c.send(&[0u8; 40]);
+    assert!(outs(&mut c, t(60)).is_empty());
+    c.set_cork(false);
+    let o = outs(&mut c, t(70));
+    assert_eq!((o.len(), o[0].len()), (1, 80));
+    assert!(o[0].flags & PSH != 0);
+    c.input(&seg(1, ACK, ISS + 81, 257, Options::default(), &[]), t(80));
+    c.set_cork(true);
+    c.send(&[0u8; 40]);
+    c.send(&[0u8; 40]);
+    assert!(outs(&mut c, t(130)).is_empty());
+    c.set_nodelay(true);
+    let o = outs(&mut c, t(140));
+    assert_eq!((o.len(), o[0].len()), (1, 80));
+    c.input(
+        &seg(1, ACK, ISS + 161, 257, Options::default(), &[]),
+        t(150),
+    );
+    c.set_more(true);
+    c.send(&[0u8; 40]);
+    c.send(&[0u8; 40]);
+    assert!(outs(&mut c, t(200)).is_empty());
+    c.set_nodelay(true);
+    let o = outs(&mut c, t(210));
+    assert_eq!((o.len(), o[0].len()), (1, 80));
+    assert_eq!(o[0].flags & PSH, 0, "MSG_MORE marks no push");
+}

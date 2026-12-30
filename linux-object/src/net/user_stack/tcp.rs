@@ -968,6 +968,10 @@ struct TcpOpts {
     /// The send that opens the connection waits for it
     /// (`sk_write_pending` while the SYN is out).
     fo_waits: bool,
+    /// `TCP_CORK`.
+    cork: bool,
+    /// The `MSG_MORE` the stack was last told of.
+    more_said: bool,
 }
 
 impl TcpOpts {
@@ -1006,6 +1010,9 @@ impl TcpOpts {
         let mut said = Vec::new();
         if self.nodelay {
             said.push((6, 1, 1));
+        }
+        if self.cork {
+            said.push((6, 3, 1));
         }
         if let Some(rcv) = self.rcvbuf {
             said.push((1, 8, rcv.min(i32::MAX as usize) as i32));
@@ -1063,9 +1070,11 @@ impl TcpOpts {
         const TCP_KEEPCNT: usize = 6;
         const TCP_MAXSEG: usize = 2;
         const TCP_NOTSENT_LOWAT: usize = 25;
+        const TCP_CORK: usize = 3;
         if !matches!(
             opt,
             TCP_NODELAY
+                | TCP_CORK
                 | TCP_KEEPIDLE
                 | TCP_KEEPINTVL
                 | TCP_KEEPCNT
@@ -1106,6 +1115,10 @@ impl TcpOpts {
             }
             TCP_NODELAY => {
                 self.nodelay = val != 0;
+                Ok(())
+            }
+            TCP_CORK => {
+                self.cork = val != 0;
                 Ok(())
             }
             TCP_KEEPIDLE => within(MAX_TCP_KEEPIDLE).map(|v| self.keepidle = Some(v)),
@@ -2131,21 +2144,34 @@ impl Socket for ServedTcpSocket {
             opts.inet.try_setsockopt(level, opt, data)
         };
         let said = opts.for_stack();
+        let for_listener = opts.for_listener();
         drop(opts);
         let answer = kept.unwrap_or_else(|| setsockopt_unstored(self, level, opt, data));
         if answer.is_ok() && level == SOL_SOCKET && matches!(opt, 7 | 32) {
             self.limit_joined();
         }
         // What the stack follows, for a socket the stack has.
-        let has = matches!(
-            self.stream.inner.lock().phase,
-            Phase::Connecting | Phase::Open | Phase::Listening
+        let phase = self.stream.inner.lock().phase;
+        let has = matches!(phase, Phase::Connecting | Phase::Open | Phase::Listening);
+        // A listener's `TCP_MAXSEG` is what its connections offer.
+        if answer.is_ok() && phase == Phase::Listening && (level, opt) == (6, 2) {
+            self.tell_opts(for_listener);
+            return answer;
+        }
+        let followed = matches!(
+            (level, opt),
+            (6, 1) | (6, 3) | (1, 7) | (1, 8) | (1, 32) | (1, 33)
         );
-        let followed = matches!((level, opt), (6, 1) | (1, 7) | (1, 8) | (1, 32) | (1, 33));
         if answer.is_ok() && has && followed {
-            // Turned off is said too: it is no default then.
-            let off = (level, opt) == (6, 1) && !said.contains(&(6, 1, 1));
-            self.tell_opts(if off { vec![(6, 1, 0)] } else { said });
+            // Turned off is said too: it is no default then. Each of the
+            // two is said alone, as what it does is at once.
+            let tcp_flag = matches!((level, opt), (6, 1) | (6, 3));
+            if tcp_flag {
+                let on = said.contains(&(6, opt as u32, 1));
+                self.tell_opts(vec![(6, opt as u32, on as i32)]);
+            } else {
+                self.tell_opts(said);
+            }
         }
         answer
     }
@@ -2163,6 +2189,10 @@ impl Socket for ServedTcpSocket {
         const TCP_INFO: usize = 11;
         const TCP_NOTSENT_LOWAT: usize = 25;
         const TCP_CC_INFO: usize = 26;
+        const TCP_CORK: usize = 3;
+        if opt == TCP_CORK {
+            return Some(Ok((self.opts.lock().cork as i32).to_ne_bytes().to_vec()));
+        }
         let (phase, info) = {
             let inner = self.stream.inner.lock();
             (inner.phase, inner.info.clone())
@@ -2256,6 +2286,29 @@ impl Socket for ServedTcpSocket {
 
     fn so_reuseport(&self) -> bool {
         self.opts.lock().inet.reuse_port
+    }
+
+    fn send_more(&self, more: bool) {
+        // Said when it changes: most sends say what the last did.
+        {
+            let mut opts = self.opts.lock();
+            if opts.more_said == more {
+                return;
+            }
+            opts.more_said = more;
+        }
+        if self.link.joined(self.sock).is_none() {
+            let m = sockopt_message(self.sock, SOL_TCP_LEVEL, SOCKOPT_MORE, more as i32);
+            let _ = self.link.tell(m, true);
+        }
+    }
+
+    fn send_eor(&self) {
+        // A joined connection has no segments to keep apart.
+        if self.link.joined(self.sock).is_none() {
+            let m = sockopt_message(self.sock, SOL_TCP_LEVEL, SOCKOPT_EOR, 1);
+            let _ = self.link.tell(m, true);
+        }
     }
 
     fn so_linger(&self) -> (bool, i32) {
