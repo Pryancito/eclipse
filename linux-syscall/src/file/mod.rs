@@ -14,6 +14,7 @@ mod drm_prime;
 mod fd;
 mod fills_read;
 mod fown;
+pub(crate) use fown::{run_sigio_due, sigio_due};
 mod handle;
 mod hunter_gate;
 pub(crate) mod inotify_hooks;

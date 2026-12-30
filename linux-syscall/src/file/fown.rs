@@ -33,6 +33,7 @@ use linux_object::process::LinuxProcess;
 use lock::Mutex;
 
 mod sigio;
+pub(crate) use sigio::{any_due as sigio_due, run_due as run_sigio_due};
 
 /// `F_SETOWN`.
 pub(super) const F_SETOWN: usize = 8;

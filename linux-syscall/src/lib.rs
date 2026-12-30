@@ -1188,6 +1188,9 @@ impl Syscall<'_> {
         if linux_object::fs::inotify::registry::active() {
             file::inotify_hooks::after(self, num, &args, &ret);
         }
+        if file::sigio_due() {
+            file::run_sigio_due();
+        }
         self.check_ext_intact("after", num);
         // Only the `RLIMIT_FSIZE` refusal sends the signal: with no limit
         // the `EFBIG` is the filesystem's largest file (`s_maxbytes`, a
