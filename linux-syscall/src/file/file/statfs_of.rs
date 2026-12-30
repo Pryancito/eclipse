@@ -60,6 +60,10 @@ pub(super) fn pseudo_statfs(magic: u64) -> StatFs {
 pub(super) fn statfs_at(inode: &Arc<dyn INode>, path: &str) -> StatFs {
     StatFs {
         f_flags: linux_object::fs::statfs_flags_at(path) as isize,
-        ..inode.fs().info().into()
+        // A FUSE mount's numbers are its server's (`STATFS`).
+        ..match linux_object::fs::fuse::statfs(inode) {
+            Some(Ok(info)) => info.into(),
+            _ => inode.fs().info().into(),
+        }
     }
 }

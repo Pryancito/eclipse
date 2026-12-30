@@ -1296,6 +1296,13 @@ impl Syscall<'_> {
         if grows {
             self.check_fsize_growth(meta.size as u64, end as u64)?;
         }
+        // A FUSE file's server does it (`FALLOCATE`), or says it cannot.
+        if let Some(res) =
+            linux_object::fs::fuse::fallocate(&file.inode(), mode as u32, offset as u64, len as u64)
+        {
+            res?;
+            return Ok(0);
+        }
         // EclipseFS has an extent map: real preallocation, and a punched
         // hole that gives its blocks back instead of a write of zeros.
         if resizable {
@@ -2970,6 +2977,11 @@ impl Syscall<'_> {
         } else {
             proc.lookup_inode_at_by(dirfd, path, follow, walker)?
         };
+        // `fuse_permission` without `default_permissions`: the server says.
+        if let Some(r) = linux_object::fs::fuse::access(&inode, requested as u32 & 7) {
+            r?;
+            return Ok(0);
+        }
         let metadata = inode.metadata()?;
         let verdict = proc.check_access(&metadata, requested, use_effective);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;

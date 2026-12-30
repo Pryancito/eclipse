@@ -150,6 +150,9 @@ pub enum LxError {
     ENETDOWN = 100,
     /// Network is unreachable
     ENETUNREACH = 101,
+    /// Software caused connection abort -- a FUSE request whose server
+    /// went away while it was out.
+    ECONNABORTED = 103,
     /// Connection reset by peer
     ECONNRESET = 104,
     /// No buffer space available
@@ -260,6 +263,7 @@ impl LxError {
             97 => EAFNOSUPPORT,
             100 => ENETDOWN,
             101 => ENETUNREACH,
+            103 => ECONNABORTED,
             104 => ECONNRESET,
             105 => ENOBUFS,
             106 => EISCONN,
@@ -347,6 +351,7 @@ impl fmt::Display for LxError {
             EAFNOSUPPORT => "Address family not supported by protocol",
             ENETDOWN => "Network is down",
             ENETUNREACH => "Network is unreachable",
+            ECONNABORTED => "Software caused connection abort",
             ECONNRESET => "Connection reset by peer",
             ENOBUFS => "No buffer space available",
             EISCONN => "Transport endpoint is already connected",
@@ -472,6 +477,7 @@ impl From<&FsError> for LxError {
             FsError::StaleHandle => LxError::ESTALE,
             FsError::ProtocolNotAvailable => LxError::ENOPROTOOPT,
             FsError::NoSuchProcess => LxError::ESRCH,
+            FsError::Errno(n) => LxError::from_errno(*n),
         }
     }
 }
@@ -510,7 +516,7 @@ mod errno_tests {
     /// difference between a socket that is connected and one that is not --
     /// passed every test of `linux-object` and of `linux-syscall`. So did
     /// swapping `EADDRINUSE` with `EADDRNOTAVAIL`.
-    const EVERY_ERRNO: [(LxError, isize); 78] = [
+    const EVERY_ERRNO: [(LxError, isize); 79] = [
         (LxError::EUNDEF, 0),
         (LxError::EPERM, 1),
         (LxError::ENOENT, 2),
@@ -576,6 +582,7 @@ mod errno_tests {
         (LxError::EADDRNOTAVAIL, 99),
         (LxError::ENETDOWN, 100),
         (LxError::ENETUNREACH, 101),
+        (LxError::ECONNABORTED, 103),
         (LxError::ECONNRESET, 104),
         (LxError::ENOBUFS, 105),
         (LxError::EISCONN, 106),
@@ -673,6 +680,7 @@ mod errno_tests {
                 | LxError::EADDRNOTAVAIL
                 | LxError::ENETDOWN
                 | LxError::ENETUNREACH
+                | LxError::ECONNABORTED
                 | LxError::ECONNRESET
                 | LxError::ENOBUFS
                 | LxError::EISCONN
@@ -691,7 +699,7 @@ mod errno_tests {
         }
         assert_eq!(
             EVERY_ERRNO.len(),
-            78,
+            79,
             "an error was added to EVERY_ERRNO without a number of its own"
         );
     }

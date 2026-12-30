@@ -25,6 +25,7 @@ pub mod exec_content;
 mod file;
 mod flagged_fs;
 pub mod flock;
+pub mod fuse;
 mod fstab_line;
 mod handle_fd;
 pub mod hunter_config;
@@ -1728,6 +1729,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     if kvm::KvmDev::available() {
         devfs_mknod(&devfs_root, "kvm", Arc::new(kvm::KvmDev::new()));
     }
+    // `/dev/fuse`: filesystems served by a program (`fuse`).
+    devfs_mknod(&devfs_root, "fuse", Arc::new(fuse::dev::FuseDev::new()));
     // `/dev/net/tun`: TUN and TAP interfaces (`crate::net::tun`).
     match devfs_root.add_dir("net") {
         Ok(net_dir) => {
