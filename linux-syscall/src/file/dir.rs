@@ -632,7 +632,10 @@ impl Syscall<'_> {
             );
         }
         if flags & RENAME_WHITEOUT != 0
-            && old_dir_inode.fs().info().ftype != rcore_fs::vfs::TMPFS_MAGIC
+            && !matches!(
+                old_dir_inode.fs().info().ftype,
+                rcore_fs::vfs::TMPFS_MAGIC | rcore_fs::vfs::BTRFS_SUPER_MAGIC
+            )
         {
             // Only a filesystem that can hold a whiteout takes one.
             return Err(LxError::EINVAL);

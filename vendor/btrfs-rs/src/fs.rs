@@ -1520,6 +1520,34 @@ impl Btrfs {
         self.apply_pending()
     }
 
+    /// `renameat2(RENAME_EXCHANGE)`: `dir_a/name_a` and `dir_b/name_b`,
+    /// both there, trade what they name. Three renames under the one lock
+    /// the caller holds, through a name nothing else can see in between.
+    pub fn exchange(
+        &mut self,
+        dir_a: u64,
+        name_a: &(impl AsRef<[u8]> + ?Sized),
+        dir_b: u64,
+        name_b: &(impl AsRef<[u8]> + ?Sized),
+    ) -> Result<()> {
+        let (name_a, name_b) = (name_a.as_ref(), name_b.as_ref());
+        let a = self.lookup(dir_a, name_a)?;
+        self.lookup(dir_b, name_b)?;
+        if dir_a == dir_b && name_a == name_b {
+            return Ok(());
+        }
+        let tmp = alloc::format!(".~exchange~{}", a);
+        if self.lookup(dir_b, tmp.as_bytes()).is_ok() {
+            return Err(Error::Exists);
+        }
+        self.rename(dir_a, name_a, dir_b, tmp.as_bytes())?;
+        if let Err(e) = self.rename(dir_b, name_b, dir_a, name_a) {
+            let _ = self.rename(dir_b, tmp.as_bytes(), dir_a, name_a);
+            return Err(e);
+        }
+        self.rename(dir_b, tmp.as_bytes(), dir_b, name_b)
+    }
+
     pub fn rename(
         &mut self,
         old_dir: u64,

@@ -336,3 +336,30 @@ fn extended_attributes_are_kept_as_linux_keeps_them() {
     }
     check(&img.0);
 }
+
+#[test]
+fn an_exchange_trades_two_names() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("xchg", 256 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        let f = fs.create(root, "f", FileKind::Regular, 0o644, 0).unwrap();
+        let d = fs.create(root, "d", FileKind::Dir, 0o755, 0).unwrap();
+        let g = fs.create(d, "g", FileKind::Regular, 0o644, 0).unwrap();
+        fs.exchange(root, "f", d, "g").unwrap();
+        assert_eq!(fs.lookup(root, "f").unwrap(), g);
+        assert_eq!(fs.lookup(d, "g").unwrap(), f);
+        // A directory with a file, across directories.
+        let e = fs.create(root, "e", FileKind::Dir, 0o755, 0).unwrap();
+        fs.exchange(root, "e", d, "g").unwrap();
+        assert_eq!(fs.lookup(d, "g").unwrap(), e);
+        assert_eq!(fs.lookup(root, "e").unwrap(), f);
+        assert!(fs.exchange(root, "nope", d, "g").is_err());
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+}

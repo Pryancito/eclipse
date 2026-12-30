@@ -1015,6 +1015,30 @@ impl INode for BtrfsMountINode {
         Ok(())
     }
 
+    fn exchange(&self, name: &str, target: &Arc<dyn INode>, target_name: &str) -> Result<()> {
+        let target = target
+            .downcast_ref::<BtrfsMountINode>()
+            .ok_or(FsError::NotSameFs)?;
+        if !Arc::ptr_eq(&self.fs, &target.fs) {
+            return Err(FsError::NotSameFs);
+        }
+        {
+            let mut fs = self.fs.inner.lock();
+            self.fs.reap(&mut fs);
+            self.fs.flush_any(&mut fs)?;
+            fs.exchange(
+                self.ino,
+                &*on_disk(name),
+                target.ino,
+                &*on_disk(target_name),
+            )
+            .map_err(map_err)?;
+        }
+        self.fs.invalidate_dir(self.ino);
+        self.fs.invalidate_dir(target.ino);
+        Ok(())
+    }
+
     fn move_(&self, old_name: &str, target: &Arc<dyn INode>, new_name: &str) -> Result<()> {
         let target = target
             .downcast_ref::<BtrfsMountINode>()
