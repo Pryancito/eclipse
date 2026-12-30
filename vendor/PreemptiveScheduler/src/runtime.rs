@@ -284,6 +284,65 @@ pub fn wakeup_preempt_enabled() -> bool {
     WAKEUP_PREEMPT.load(Ordering::Relaxed)
 }
 
+/// Per CPU: how deep the code running there is in [`wake_sync`].
+static SYNC_WAKE_DEPTH: [AtomicUsize; MAX_CORE_NUM] = [const { AtomicUsize::new(0) }; MAX_CORE_NUM];
+/// Wakes raised inside [`wake_sync`] that asked nothing of their own CPU.
+static SYNC_WAKES_QUIET: AtomicU64 = AtomicU64::new(0);
+/// Whether [`wake_sync`] does anything; `SYNCHANDOFF=0` turns it off.
+static SYNC_WAKE_QUIET_ON: AtomicBool = AtomicBool::new(true);
+
+/// Run `f`, whose wakes are *sync* wakes (`WF_SYNC`): the task that raises
+/// them blocks right after, or the task they wake has nothing to do but wait
+/// again. A wake of a task owned by this CPU then asks for no preemption of
+/// the waker; the hand-off hint it leaves (`waker_page::HANDOFF_PAGE`) still
+/// has the woken task polled next once the waker blocks. Wakes of tasks on
+/// other CPUs, and every wake while a real-time rank is live, are unchanged.
+///
+/// Why: a waker preempted a moment before it blocks pays two task switches
+/// for nothing, the one to the woken task and the one back, and the woken
+/// task often only parks again. Two processes answering each other through a
+/// seccomp listener changed hands eight times per call where four do.
+///
+/// Interrupts are off inside `f`, so a wake from an interrupt is never taken
+/// for one of these.
+pub fn wake_sync<R>(f: impl FnOnce() -> R) -> R {
+    if !SYNC_WAKE_QUIET_ON.load(Ordering::Relaxed) {
+        return f();
+    }
+    let was_on = crate::arch::intr_get();
+    crate::arch::intr_off();
+    let cpu = crate::arch::cpu_id() as usize;
+    let depth = SYNC_WAKE_DEPTH.get(cpu);
+    if let Some(d) = depth {
+        d.fetch_add(1, Ordering::Relaxed);
+    }
+    let r = f();
+    if let Some(d) = depth {
+        d.fetch_sub(1, Ordering::Relaxed);
+    }
+    if was_on {
+        crate::arch::intr_on();
+    }
+    r
+}
+
+/// Turn [`wake_sync`] off (`SYNCHANDOFF=0`) or back on.
+pub fn set_sync_handoff(on: bool) {
+    SYNC_WAKE_QUIET_ON.store(on, Ordering::Relaxed);
+}
+
+/// `(wakes that [`wake_sync`] kept from asking for a preemption)` since boot.
+pub fn sync_handoff_stats() -> u64 {
+    SYNC_WAKES_QUIET.load(Ordering::Relaxed)
+}
+
+/// Whether a wake of a task owned by `owner`, raised now on CPU `here`, is
+/// one [`wake_sync`] keeps quiet: same CPU, inside the scope, and no
+/// real-time rank anywhere that a quiet wake could leave waiting.
+fn sync_wake_is_quiet(owner: usize, here: usize, depth: usize, ranked: bool) -> bool {
+    owner == here && depth != 0 && !ranked
+}
+
 /// Direct hand-off: a task woken by code running on its own CPU is polled
 /// next there (see `waker_page::HANDOFF_PAGE`), up to
 /// `task_collection::HANDOFF_LIMIT` times in a row. Off by default:
@@ -2017,6 +2076,19 @@ pub(crate) fn request_resched(owner: u8) {
     let bit = 1u64 << owner;
     // Same as the plain kick: something is runnable on this CPU now.
     note_stealable(owner);
+    let here = crate::arch::cpu_id() as usize;
+    if sync_wake_is_quiet(
+        owner,
+        here,
+        SYNC_WAKE_DEPTH[owner].load(Ordering::Relaxed),
+        crate::rt_rank::ranked_live(),
+    ) {
+        // The waker is about to block (`wake_sync`): it runs on this CPU, so
+        // nothing has to be woken from a halt, and the hand-off hint has the
+        // task polled next.
+        SYNC_WAKES_QUIET.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if !WAKEUP_PREEMPT.load(Ordering::Relaxed) {
         // Disabled: fall back to the pre-change behaviour — kick a CPU that is
         // halted so it leaves `hlt`, and leave a busy one to finish its slice.
@@ -4128,6 +4200,24 @@ fn keeping_interrupt_state<R>(f: impl FnOnce() -> R) -> R {
         crate::arch::intr_off();
     }
     r
+}
+
+#[cfg(test)]
+mod sync_wake_quiet_tests {
+    use super::sync_wake_is_quiet;
+
+    /// Only a wake of a task on the waker's own CPU, inside the scope, with no
+    /// real-time rank live, is kept from asking for the CPU.
+    #[test]
+    fn only_a_local_wake_inside_the_scope_is_quiet() {
+        assert!(sync_wake_is_quiet(1, 1, 1, false));
+        assert!(!sync_wake_is_quiet(1, 1, 0, false), "outside the scope");
+        assert!(!sync_wake_is_quiet(2, 1, 1, false), "another CPU's task");
+        assert!(
+            !sync_wake_is_quiet(1, 1, 1, true),
+            "a real-time rank is live"
+        );
+    }
 }
 
 #[cfg(test)]

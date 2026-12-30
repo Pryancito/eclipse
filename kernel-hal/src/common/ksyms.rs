@@ -184,7 +184,22 @@ fn name_at(strtab_off: usize, name_off: usize) -> Option<&'static str> {
 /// `None` when there is no table, when `addr` is outside the kernel image, or
 /// when the nearest symbol starts more than [`MAX_SYM_SPAN`] below it.
 pub fn lookup(addr: u64) -> Option<(&'static str, u64)> {
-    let (count, strtab_off, base) = header()?;
+    let (lo, off) = locate(addr)?;
+    let (_, strtab_off, _) = header()?;
+    let name_off = u32_at(HEADER_LEN + lo * 8 + 4) as usize;
+    Some((name_at(strtab_off, name_off)?, off))
+}
+
+/// Where the symbol holding `addr` starts: [`lookup`]'s answer without the
+/// name, which costs a scan of its bytes (long, for Rust's) that the tick
+/// profiler, folding every frame of every timer interrupt, never reads.
+pub fn start_of(addr: u64) -> Option<u64> {
+    locate(addr).map(|(_, off)| addr - off)
+}
+
+/// The index of the symbol holding `addr`, and the offset into it.
+fn locate(addr: u64) -> Option<(usize, u64)> {
+    let (count, _, base) = header()?;
     if count == 0 || addr < entry_addr(base, 0) {
         return None;
     }
@@ -212,8 +227,7 @@ pub fn lookup(addr: u64) -> Option<(&'static str, u64)> {
     if off >= span.min(MAX_SYM_SPAN) {
         return None;
     }
-    let name_off = u32_at(HEADER_LEN + lo * 8 + 4) as usize;
-    Some((name_at(strtab_off, name_off)?, off))
+    Some((lo, off))
 }
 
 /// A kernel address that prints as `0x…` alone, or as `0x… <name+0x…>` when the

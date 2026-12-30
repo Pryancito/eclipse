@@ -63,11 +63,15 @@ fn prefault_writable(
 ) -> ZxResult {
     const PAGE: usize = 4096;
     let mut page = base & !(PAGE - 1);
+    let want = kernel_hal::MMUFlags::WRITE | kernel_hal::MMUFlags::USER;
     while page < end {
-        vmar.handle_page_fault(
-            page,
-            kernel_hal::MMUFlags::WRITE | kernel_hal::MMUFlags::USER,
-        )?;
+        // A page the table already maps writable is one the stores below
+        // cannot fault on: asking the address space anyway re-mapped it,
+        // with a TLB flush, at every signal delivered on a warm stack.
+        let mapped = matches!(vmar.query_vaddr(page), Ok((_, flags, _)) if flags.contains(want));
+        if !mapped {
+            vmar.handle_page_fault(page, want)?;
+        }
         page += PAGE;
     }
     Ok(())
