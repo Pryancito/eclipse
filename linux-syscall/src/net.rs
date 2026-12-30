@@ -2012,6 +2012,9 @@ impl Syscall<'_> {
                 for (level, typ, value) in socket.recv_cmsgs() {
                     ctl.put(level, typ, &value.to_ne_bytes());
                 }
+                for (level, typ, bytes) in socket.recv_cmsg_bytes() {
+                    ctl.put(level, typ, &bytes);
+                }
                 ctrunc |= ctl.ctrunc;
                 if !ctl.buf.is_empty() {
                     hdr.msg_control.write_array(&ctl.buf)?;
