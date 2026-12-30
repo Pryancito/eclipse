@@ -42,6 +42,13 @@ impl Btrfs {
             let size = inode.size;
             self.ensure_coverage(ino, &mut inode, size.max(1), 0, 0)?;
         }
+        // Speculative room past the end (never written) is no one's data:
+        // what is asked for there becomes preallocated room like a hole
+        // would (generic/094: a later FIEMAP finds it unwritten).
+        let eof = inode.size.div_ceil(sector) * sector;
+        if b > eof {
+            self.trim_room(ino, &mut inode, a.max(eof), b)?;
+        }
         let mut gaps: Vec<(u64, u64)> = Vec::new();
         let mut pos = a;
         for (fo, ext, _) in self.extents_in_range(ino, a, b)? {
