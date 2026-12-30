@@ -260,3 +260,28 @@ fn a_volume_whose_device_was_reformatted_writes_nothing() {
     drop(old);
     progs(&["check", "--readonly"], &img.0);
 }
+
+/// btrfs/059: `chattr +c` is the `btrfs.compression` property too, and a
+/// file made in the directory gets it; `chattr -c` takes it away again.
+#[test]
+fn chattr_c_sets_the_compression_property() {
+    if !have_progs() {
+        return;
+    }
+    const INODE_COMPRESS: u64 = 1 << 11;
+    let img = mkfs("chattr");
+    let mut fs = mount(&img.0);
+    let top = fs.root_ino();
+    let d = fs.create(top, "testdir", FileKind::Dir, 0o755, 0).unwrap();
+    let fl = fs.inode_flags(d).unwrap();
+    fs.set_inode_flags(d, fl | INODE_COMPRESS).unwrap();
+    assert_eq!(fs.get_xattr(d, b"btrfs.compression").unwrap().as_deref(), Some(&b"zlib"[..]));
+    let f1 = fs.create(d, "file1", FileKind::Regular, 0o644, 0).unwrap();
+    assert_eq!(fs.get_xattr(f1, b"btrfs.compression").unwrap().as_deref(), Some(&b"zlib"[..]));
+    let fl = fs.inode_flags(d).unwrap();
+    fs.set_inode_flags(d, fl & !INODE_COMPRESS).unwrap();
+    assert_eq!(fs.get_xattr(d, b"btrfs.compression").unwrap(), None);
+    let f2 = fs.create(d, "file2", FileKind::Regular, 0o644, 0).unwrap();
+    assert_eq!(fs.get_xattr(f2, b"btrfs.compression").unwrap(), None);
+    assert!(fs.get_xattr(f1, b"btrfs.compression").unwrap().is_some());
+}
