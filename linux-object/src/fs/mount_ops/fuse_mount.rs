@@ -65,6 +65,38 @@ pub(super) fn mount(
     Some(mount_fuse(ns, proc, source.unwrap_or(""), target, fstype, subtype, flags, data))
 }
 
+/// `mount -t fusectl` at a directory of a filesystem (the kernel's
+/// `/sys/fs/fuse/connections` already is the tree, and stays a line).
+pub(super) fn mount_ctl(
+    ns: &MountNamespace,
+    source: Option<&str>,
+    target: &str,
+    fstype: &str,
+    flags: usize,
+    data: &str,
+) -> Option<LxResult<()>> {
+    if !fstype.eq_ignore_ascii_case("fusectl") || super::super::virtual_fs_top(target).is_some() {
+        return None;
+    }
+    Some((|| {
+        let node = resolve_in(ns, target)?;
+        let opts = build_options_string(flags, data);
+        let fs: Arc<dyn FileSystem> = crate::fs::fuse::ctl::fs();
+        let (wrapped, state) = prepare_fs(fs, flags, data);
+        node.mount(wrapped).map_err(LxError::from)?;
+        let entry = super::super::new_mount_entry(
+            source.unwrap_or("fusectl"),
+            target,
+            "fusectl",
+            &opts,
+            Some(state),
+        );
+        super::super::record_mount(&mut ns.table().lock(), entry);
+        super::super::dcache::invalidate();
+        Ok(())
+    })())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mount_fuse(
     ns: &MountNamespace,

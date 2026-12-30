@@ -153,6 +153,9 @@ mod ino {
     pub const KERNEL_NOTES: usize = 31;
     /// `/sys/bus/event_source`, then its `devices`, `uprobe` and `format`.
     pub const BUS_EVENT_SOURCE: usize = 32;
+    /// `/sys/fs` and its `fuse`.
+    pub const FS: usize = 36;
+    pub const FS_FUSE: usize = 37;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;
@@ -197,6 +200,9 @@ mod ino {
 
 /// `/sys/block/loopN`.
 mod loopdev;
+
+/// `/sys/fs`.
+mod fs_dir;
 
 /// `/sys/bus/event_source`, the `uprobe` PMU.
 mod event_source;
@@ -369,9 +375,10 @@ fn cpumap_text(cpu_count: usize) -> String {
 struct SysRootINode;
 
 impl SysRootINode {
-    fn entries() -> [&'static str; 9] {
+    fn entries() -> [&'static str; 10] {
         [
             "class", "block", "bus", "dev", "devices", "power", "firmware", "kernel", "module",
+            "fs",
         ]
     }
 }
@@ -418,6 +425,7 @@ impl INode for SysRootINode {
             "firmware" => Ok(Arc::new(SysFirmwareDirINode)),
             "kernel" => Ok(Arc::new(SysKernelDirINode)),
             "module" => Ok(Arc::new(module::ModuleDirINode(module::ModuleDir::Root))),
+            "fs" => Ok(Arc::new(fs_dir::SysFsDir::Fs)),
             _ => Err(FsError::EntryNotFound),
         }
     }

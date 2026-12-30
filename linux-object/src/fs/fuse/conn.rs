@@ -153,6 +153,10 @@ pub struct Conn {
     pub fs: Mutex<Weak<super::node::FuseFs>>,
     /// Interrupts the server was told about, for the tests.
     pub interrupts_sent: AtomicU64,
+    /// `fusectl`'s `max_background` and `congestion_threshold`: kept and
+    /// shown, as the limits Linux applies to background requests.
+    pub max_background: AtomicU32,
+    pub congestion_threshold: AtomicU32,
 }
 
 /// How many connections there are, for `fusectl` and the path cache.
@@ -270,6 +274,9 @@ impl Conn {
             waiting: AtomicU32::new(0),
             fs: Mutex::new(Weak::new()),
             interrupts_sent: AtomicU64::new(0),
+            // `FUSE_DEFAULT_MAX_BACKGROUND` and three quarters of it.
+            max_background: AtomicU32::new(12),
+            congestion_threshold: AtomicU32::new(9),
         });
         CONNS.lock().insert(dev, Arc::downgrade(&conn));
         LIVE.fetch_add(1, Ordering::Relaxed);

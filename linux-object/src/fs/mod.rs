@@ -392,7 +392,7 @@ lazy_static! {
 }
 
 /// The mounts [`dress_root`] makes on every root it dresses.
-const DRESSED_TARGETS: [&str; 11] = [
+const DRESSED_TARGETS: [&str; 12] = [
     "/",
     "/dev",
     "/dev/shm",
@@ -404,6 +404,7 @@ const DRESSED_TARGETS: [&str; 11] = [
     "/var/cache/apk",
     "/proc",
     "/sys",
+    "/sys/fs/fuse/connections",
 ];
 
 /// Whether [`create_root_fs`] has dressed a root already.
@@ -2509,6 +2510,15 @@ fn dress_root(
             "sysfs",
             "/sys",
             "sysfs",
+            "rw,nosuid,nodev,noexec,relatime",
+            None,
+        );
+        // `/sys/fs/fuse/connections` is the `fusectl` tree, where
+        // systemd mounts it on Linux.
+        register_mount(
+            "fusectl",
+            "/sys/fs/fuse/connections",
+            "fusectl",
             "rw,nosuid,nodev,noexec,relatime",
             None,
         );

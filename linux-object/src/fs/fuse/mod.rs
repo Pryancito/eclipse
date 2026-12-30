@@ -20,6 +20,7 @@
 
 pub mod abi;
 pub mod conn;
+pub mod ctl;
 pub mod dev;
 pub mod node;
 mod notify;
