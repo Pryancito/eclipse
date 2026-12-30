@@ -94,9 +94,9 @@ mod seq_tests;
 mod stat_tests;
 /// `/proc/<pid>/status`, in its own file for the same reason.
 mod status;
+mod syscall;
 #[cfg(test)]
 mod sys_tests;
-mod syscall;
 mod yama_sysctl;
 
 mod fixed_files;
@@ -532,10 +532,7 @@ pub(crate) fn thread_comm_unlocked(proc: &Process, thread: &Arc<Thread>) -> Stri
         .filter(|c| !c.is_empty())
         .map(|c| set_comm(&c))
         .unwrap_or_else(|| {
-            let path = proc
-                .try_linux()
-                .map(|l| l.exe_path_leaf())
-                .unwrap_or_default();
+            let path = proc.try_linux().map(|l| l.exe_path_leaf()).unwrap_or_default();
             if path.is_empty() {
                 exec_comm(&proc.name())
             } else {
@@ -2267,7 +2264,7 @@ impl INode for ProcSysVmDirINode {
             "max_map_count" => Ok(PROC_SYS_MAX_MAP_COUNT.clone()),
             "drop_caches" => Ok(PROC_SYS_DROP_CACHES.clone()),
             "mmap_min_addr" => Ok(PROC_SYS_MMAP_MIN_ADDR.clone()),
-            _ => hugetlb_sysctl::find(name).ok_or(FsError::EntryNotFound),
+            _ => hugetlb_sysctl::find(name),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2278,9 +2275,7 @@ impl INode for ProcSysVmDirINode {
             3 => Ok("max_map_count".into()),
             4 => Ok("drop_caches".into()),
             5 => Ok("mmap_min_addr".into()),
-            _ => hugetlb_sysctl::name(id - 6)
-                .map(Into::into)
-                .ok_or(FsError::EntryNotFound),
+            _ => hugetlb_sysctl::entry(id - 6),
         }
     }
 }
@@ -3851,25 +3846,8 @@ fn proc_meminfo_content() -> String {
     let cached = kernel_hal::shrinker::reclaimable()
         .saturating_add(kernel_hal::shrinker::deferred_reclaimable_recent());
     let reserve = kernel_hal::mem::memory_reserve();
-    let mut s = meminfo_text(used, total, kheap_used, kheap_total, cached, reserve);
-    s.push_str(&hugetlb_meminfo_text(crate::hugetlb::counters()));
-    s
-}
-
-/// The hugetlb lines of `/proc/meminfo`, in Linux's layout
-/// (`hugetlb_report_meminfo`). liburing reads `Hugepagesize:` to size the
-/// rings it places in huge pages itself.
-fn hugetlb_meminfo_text(c: crate::hugetlb::Counters) -> String {
-    let kb = crate::hugetlb::HPAGE_SIZE / 1024;
-    format!(
-        "HugePages_Total: {:>5}\nHugePages_Free:  {:>5}\nHugePages_Rsvd:  {:>5}\nHugePages_Surp:  {:>5}\nHugepagesize:   {:>8} kB\nHugetlb:        {:>8} kB\n",
-        c.total,
-        c.free,
-        c.rsvd,
-        c.surp,
-        kb,
-        c.total * kb
-    )
+    meminfo_text(used, total, kheap_used, kheap_total, cached, reserve)
+        + &hugetlb_sysctl::meminfo_text(crate::hugetlb::counters())
 }
 
 /// The text of `/proc/meminfo` for a given set of counters.
