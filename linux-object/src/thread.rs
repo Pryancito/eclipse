@@ -1035,8 +1035,11 @@ impl CurrentThreadExt for CurrentThread {
         // the IRQ-off Linux lock BEFORE touching user memory: the page fault
         // below may read a page from a served disk and park, which must not
         // happen with the lock held (see `release_robust_locks_of`).
-        let mut clear_child_tid =
-            core::mem::replace(&mut self.lock_linux().clear_child_tid, 0.into());
+        let mut clear_child_tid = {
+            let mut me = self.lock_linux();
+            me.set_exiting();
+            core::mem::replace(&mut me.clear_child_tid, 0.into())
+        };
         // perform futex wake 1
         // ref: http://man7.org/linux/man-pages/man2/set_tid_address.2.html
         if !clear_child_tid.is_null() {
@@ -1365,6 +1368,9 @@ pub struct LinuxThread {
     /// Kernel performs futex wake when thread exits.
     /// Ref: <http://man7.org/linux/man-pages/man2/set_tid_address.2.html>
     clear_child_tid: UserOutPtr<i32>,
+    /// On its way out (`PF_EXITING`): set as the exit starts, before the
+    /// `clear_child_tid` wake that tells `pthread_join` it is gone.
+    exiting: bool,
     /// Linux signals
     pub signals: Sigset,
     /// Signal mask.
@@ -1762,6 +1768,7 @@ impl LinuxThread {
     pub fn initial() -> LinuxThread {
         LinuxThread {
             clear_child_tid: 0.into(),
+            exiting: false,
             signals: Sigset::default(),
             signal_mask: Sigset::default(),
             saved_sigmask: None,
@@ -1898,6 +1905,7 @@ impl LinuxThread {
             // child_tidptr : NULL`. The clone path installs it afterwards
             // when the flag is there; a plain fork leaves it null.
             clear_child_tid: 0.into(),
+            exiting: false,
             // A `fork` from inside a handler does leave the child inside it,
             // but what keeps a second signal out of a running handler is the
             // MASK above -- sigaction(2) blocks the handler's own signal for
@@ -1960,6 +1968,7 @@ impl LinuxThread {
             // seccomp(2): "If execve(2) is allowed, the existing mode and
             // constraint filters are preserved across a call to execve(2)".
             seccomp: _,
+            exiting: _,
             // The domain survives `execve`; only which program put each
             // layer on changes (`hook_bprm_creds_for_exec`).
             landlock,
@@ -2021,6 +2030,17 @@ impl LinuxThread {
     /// Give it a Syscall User Dispatch, or (`None`) take it away.
     pub fn set_sud(&mut self, to: Option<crate::sud::Sud>) {
         self.sud = to;
+    }
+
+    /// Whether it has begun to exit (`PF_EXITING`): what seccomp's TSYNC
+    /// skips, as `seccomp_can_sync_threads` does.
+    pub fn exiting(&self) -> bool {
+        self.exiting
+    }
+
+    /// Mark it as on its way out. Set by the exit path; never cleared.
+    pub fn set_exiting(&mut self) {
+        self.exiting = true;
     }
 
     /// Its seccomp mode.
@@ -2283,6 +2303,7 @@ mod signal_delivery_tests {
     fn thread() -> LinuxThread {
         LinuxThread {
             clear_child_tid: 0.into(),
+            exiting: false,
             signals: Sigset::default(),
             signal_mask: Sigset::default(),
             saved_sigmask: None,
@@ -2993,6 +3014,7 @@ mod clone_inheritance_tests {
         saved.insert(Signal::SIGWINCH);
         LinuxThread {
             clear_child_tid: 0x7fff_0000.into(),
+            exiting: false,
             signals,
             signal_mask,
             saved_sigmask: Some(saved),
