@@ -163,3 +163,56 @@ fn a_child_nobody_will_wait_for_lets_it_go_at_death() {
     );
     assert!(let_go(&weak), "an autoreaped child kept its pid");
 }
+
+/// `release_task()` frees the pid even while something keeps the dead
+/// task: a pidfd, an open `/proc/<pid>`. Only the number goes back; the
+/// object stays for whoever holds it, and says it has been reaped.
+#[test]
+fn a_reaped_child_gives_its_pid_back_while_a_holder_keeps_the_object() {
+    use zircon_object::object::pid_numbers;
+    let parent = Process::create_linux(&ROOT_JOB, RamFS::new(), 0, None, 45_121).unwrap();
+    let child = Process::fork_from(&parent).unwrap();
+    let pid = child.id();
+    child.exit(0);
+    assert!(pid_numbers::is_held(pid), "a zombie wears its pid");
+    assert_eq!(
+        block_on(wait_child(&parent, pid, true, true)).map(|(status, _)| status),
+        Ok(wait_status_exited(0))
+    );
+    // `child` is still held here, as a pidfd would hold it.
+    assert!(child.linux().is_reaped());
+    assert!(
+        !pid_numbers::is_held(pid),
+        "the number of a reaped child stayed with the object that kept it"
+    );
+    drop(child);
+    assert!(!pid_numbers::is_held(pid));
+}
+
+/// The leader of a process group is reaped while a member is still in its
+/// group: the number stays the group's (`free_pid` waits for the last task
+/// attached to it as `PIDTYPE_PGID`), so a new process never leads it.
+#[test]
+fn a_reaped_group_leader_leaves_its_number_to_its_group() {
+    use zircon_object::object::pid_numbers;
+    let top = Process::create_linux(&ROOT_JOB, RamFS::new(), 0, None, 45_122).unwrap();
+    let leader = Process::fork_from(&top).unwrap();
+    let pgid = leader.id();
+    leader.linux().set_pgid_raw(pgid);
+    let member = Process::fork_from(&leader).unwrap();
+    assert_eq!(member.linux().pgid_raw(), pgid);
+    leader.exit(0);
+    assert_eq!(
+        block_on(wait_child(&top, pgid, true, true)).map(|(status, _)| status),
+        Ok(wait_status_exited(0))
+    );
+    assert!(
+        pid_numbers::is_held(pgid),
+        "a live group's number went back to the pool with its leader"
+    );
+    member.exit(0);
+    // Whoever adopted it reaps it: that is the last hold on the number.
+    exit_handover::released(Some(member.clone()));
+    assert!(!pid_numbers::is_held(pgid));
+    top.exit(0);
+}

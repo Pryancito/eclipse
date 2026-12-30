@@ -97,13 +97,50 @@ impl LinuxProcess {
 /// kept: from here its pid names nothing, even while the object is still
 /// tearing down in its job.
 pub(super) fn released(child: Option<Arc<Process>>) -> Option<Arc<Process>> {
-    if let Some(lp) = child.as_ref().and_then(|child| child.try_linux()) {
-        lp.exit_stage.0.store(REAPED, Ordering::Release);
-        // `release_task()` gives the task back to its user's count.
-        lp.user_tasks.release();
+    if let Some(proc) = child.as_ref() {
+        if let Some(lp) = proc.try_linux() {
+            lp.exit_stage.0.store(REAPED, Ordering::Release);
+            // `release_task()` gives the task back to its user's count.
+            lp.user_tasks.release();
+            // ...and its numbers back (`free_pid`): in the PID namespaces
+            // it was in, and the hold it had on its group's and session's.
+            lp.pid.release_now();
+            lp.groups.release();
+            // Its own pid last, once it is out of its job: whoever keeps
+            // the object (a pidfd, an open `/proc/<pid>`) does not keep the
+            // number, and a write of `ns_last_pid` can hand it out again.
+            proc.release_pid_once_reaped();
+        }
     }
     child
 }
+
+/// After a `wait*` reaped `pid`: let the last of its teardown finish, so
+/// that the pid the reap gave back names nothing when the `wait*` returns,
+/// as after Linux's `release_task()`.
+///
+/// A `wait*` may take a dead child while its last thread is still running
+/// down (the status is on file from the `exit_group`), and the pid goes
+/// back to the pool only once the process is out of its job
+/// ([`Process::release_pid_once_reaped`]): microseconds later. A program
+/// that writes `ns_last_pid` and forks right after its `waitpid` (LTP
+/// `pidfd_send_signal03`, CRIU) was given the next number instead. Only a
+/// reaped process still in its job is waited for, and not for ever.
+pub(super) async fn settle_reaped(pid: KoID) {
+    for _ in 0..SETTLE_ROUNDS {
+        let in_job = ROOT_JOB.find_process(pid);
+        let settling = in_job.is_some_and(|p| p.try_linux().is_some_and(|lp| lp.is_reaped()));
+        if !settling {
+            return;
+        }
+        kernel_hal::thread::yield_now().await;
+    }
+}
+
+/// How many times [`settle_reaped`] gives its CPU away before it stops
+/// waiting: a teardown that is still going after that many turns of every
+/// other runnable thread is one that waits for something else.
+const SETTLE_ROUNDS: usize = 256;
 
 /// [`released`], for a zombie that was on file.
 pub(super) fn released_zombie(zombie: Option<ReapedChild>) -> Option<ReapedChild> {

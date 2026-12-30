@@ -45,7 +45,7 @@ fn files(proc: &Process) -> Vec<(String, Arc<dyn INode>)> {
             .unwrap(),
     );
     let tid = proc.thread_ids()[0];
-    let dir = ProcPidDirINode { pid };
+    let dir = ProcPidDirINode::new(pid);
     let task = ProcTidDirINode { pid, tid };
     let mut all: Vec<(String, Arc<dyn INode>)> = [
         "stat", "status", "statm", "cmdline", "comm", "environ", "maps", "limits", "perf",
@@ -73,11 +73,11 @@ fn files(proc: &Process) -> Vec<(String, Arc<dyn INode>)> {
 fn world_dirs(proc: &Process) -> Vec<(String, Arc<dyn INode>)> {
     let pid = proc.id();
     let tid = proc.thread_ids()[0];
-    let dir = ProcPidDirINode { pid };
+    let dir = ProcPidDirINode::new(pid);
     alloc::vec![
         (
             String::from("."),
-            Arc::new(ProcPidDirINode { pid }) as Arc<dyn INode>
+            Arc::new(ProcPidDirINode::new(pid)) as Arc<dyn INode>
         ),
         (String::from("fdinfo"), dir.find("fdinfo").unwrap()),
         (String::from("task"), dir.find("task").unwrap()),
@@ -150,7 +150,7 @@ fn a_zombie_keeps_only_its_0555_directories() {
     let (files, dirs) = (files(&child), world_dirs(&child));
     assert_owned(&files, 1001, 2001);
     child.exit(0);
-    let dir = ProcPidDirINode { pid: child.id() };
+    let dir = ProcPidDirINode::new(child.id());
     let still: Vec<_> = files
         .into_iter()
         .filter(|(name, _)| ["stat", "status", "cmdline", "environ"].contains(&name.as_str()))

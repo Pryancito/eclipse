@@ -55,8 +55,10 @@ struct Table {
     next: u32,
     /// The last numbers given back, still answered for the KoID that had
     /// them: a `wait` reports the pid of the child it has just reaped, and
-    /// the reap is what gave the number back. A KoID is never used again, so
-    /// an old entry can only ever answer for its own task.
+    /// the reap is what gave the number back. A KoID comes back from the pid
+    /// pool only once the count has gone round it (or `ns_last_pid` is
+    /// written), so an old entry answers for its own task the moment after
+    /// the reap, which is when it is asked.
     retired: VecDeque<(KoID, u32)>,
 }
 
@@ -227,14 +229,30 @@ impl PidNamespace {
         Ok(n)
     }
 
-    /// The last number handed out here (`idr_get_cursor() - 1`), whether its
-    /// task is still alive or not; 0 before the first. `None` for the
-    /// machine's namespace, whose numbers are KoIDs.
-    pub fn last_number(&self) -> Option<u32> {
+    /// The last number handed out here (`idr_get_cursor() - 1`, what
+    /// `ns_last_pid` and the fifth field of `/proc/loadavg` say), whether
+    /// its task is still alive or not; 0 before the first. In the machine's
+    /// namespace, whose numbers are KoIDs, the pid pool's.
+    pub fn last_number(&self) -> u32 {
         if self.is_initial() {
-            return None;
+            return zircon_object::object::pid_numbers::last() as u32;
         }
-        Some(self.table.lock().next.saturating_sub(1))
+        self.table.lock().next.saturating_sub(1)
+    }
+
+    /// A write of `ns_last_pid` (`idr_set_cursor(&ns->idr, last + 1)`): the
+    /// next number handed out here is the first free one after `last`.
+    /// `EINVAL` past `pid_max`, as `proc_dointvec_minmax` answers.
+    pub fn set_last_number(&self, last: u32) -> LxResult<()> {
+        if last >= PID_MAX {
+            return Err(LxError::EINVAL);
+        }
+        if self.is_initial() {
+            zircon_object::object::pid_numbers::set_last(KoID::from(last));
+        } else {
+            self.table.lock().next = last + 1;
+        }
+        Ok(())
     }
 
     /// Take `koid`'s numbers back, here and above (`free_pid`).
@@ -345,12 +363,22 @@ impl PidNumber {
     }
 }
 
-impl Drop for PidNumber {
-    fn drop(&mut self) {
-        let koid = *self.koid.get_mut();
+impl PidNumber {
+    /// Give the numbers back now (`free_pid` at `release_task()`), not when
+    /// the object that holds them drops: a pidfd or an open `/proc/<pid>`
+    /// keeps the dead task, not its numbers. Once; the drop then does
+    /// nothing, so a KoID given to somebody else in between keeps its own.
+    pub fn release_now(&self) {
+        let koid = self.koid.swap(0, Ordering::AcqRel);
         if koid != 0 {
             self.ns.detach(koid);
         }
+    }
+}
+
+impl Drop for PidNumber {
+    fn drop(&mut self) {
+        self.release_now();
     }
 }
 

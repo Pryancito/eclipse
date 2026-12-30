@@ -94,6 +94,9 @@ pub const CAP_SYSLOG: u32 = 34;
 /// `CAP_LAST_CAP` (`CAP_CHECKPOINT_RESTORE`); `capget`, `prctl`'s bounding
 /// set and [`Capabilities::has`] all measure against this one number.
 pub const CAP_LAST_CAP: u32 = 40;
+/// `CAP_CHECKPOINT_RESTORE` (5.9): what a write of `ns_last_pid` and
+/// `clone3`'s `set_tid` take, besides `CAP_SYS_ADMIN`.
+pub const CAP_CHECKPOINT_RESTORE: u32 = 40;
 
 /// Every capability there is, `CAP_VALID_MASK`: root's permitted set, and
 /// the bounding set of a process nothing has narrowed. `capset(2)` keeps

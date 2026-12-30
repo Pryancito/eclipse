@@ -97,9 +97,20 @@ impl Named {
 impl Named {
     /// The process a `/proc/<pid>` directory fd names, as `tgid_pidfd_to_pid`
     /// takes it: its thread group, gone once it is reaped.
-    fn of_proc_dir(pid: KoID) -> LxResult<Self> {
+    ///
+    /// The process is the one the directory was looked up for, not whoever
+    /// has its number now: LTP pidfd_send_signal03 reaps the first child,
+    /// forks a second one under the same pid through `ns_last_pid`, and the
+    /// first one's open directory must answer `ESRCH`.
+    fn of_proc_dir(pid: KoID, file: &Arc<dyn FileLike>) -> LxResult<Self> {
         use linux_object::process::ProcessExt;
-        let (process, _) = pidfd_open_target(pid, false).map_err(|_| LxError::ESRCH)?;
+        let kept = file
+            .downcast_ref::<linux_object::fs::File>()
+            .and_then(|f| linux_object::fs::pid_dir_target(&f.inode()));
+        let process = match kept {
+            Some(whose) => whose.upgrade().ok_or(LxError::ESRCH)?,
+            None => pidfd_open_target(pid, false).map_err(|_| LxError::ESRCH)?.0,
+        };
         let gone = process.try_linux().is_some_and(|l| l.is_reaped());
         Ok(Named {
             id: process.id(),
@@ -320,7 +331,7 @@ impl Syscall<'_> {
             _ => {
                 let file = self.linux_process().get_file_like(pidfd)?;
                 if let Some(pid) = proc_tgid_dir(&file) {
-                    return Named::of_proc_dir(pid);
+                    return Named::of_proc_dir(pid, &file);
                 }
                 let pidfd = PidFd::from_file_like(file)?;
                 Ok(Named::of(&pidfd))

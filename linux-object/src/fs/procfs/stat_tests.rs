@@ -36,7 +36,7 @@ fn read(inode: &dyn INode) -> Vec<u8> {
 fn the_files_of_a_process_say_size_0_and_are_read_whole() {
     let proc = a_process(45_551);
     proc.linux().set_cmdline(alloc::vec![String::from("stat")]);
-    let dir = ProcPidDirINode { pid: proc.id() };
+    let dir = ProcPidDirINode::new(proc.id());
     for name in [
         "stat", "status", "cmdline", "environ", "comm", "limits", "maps", "statm",
     ] {
@@ -76,7 +76,7 @@ fn a_file_of_a_process_that_is_gone_is_not_there() {
     let thread = Thread::create_linux(&parent).unwrap();
     let child = Process::fork_from(&parent).unwrap();
     let pid = child.id();
-    let stat = ProcPidDirINode { pid }.find("stat").unwrap();
+    let stat = ProcPidDirINode::new(pid).find("stat").unwrap();
     assert!(stat.metadata().is_ok());
     child.exit(0);
     drop(child);
@@ -100,7 +100,7 @@ fn a_file_of_a_process_that_is_gone_is_not_there() {
 #[test]
 fn the_links_say_size_0_and_have_numbers_of_their_own() {
     let proc = a_process(45_554);
-    let dir = ProcPidDirINode { pid: proc.id() };
+    let dir = ProcPidDirINode::new(proc.id());
     let mut seen = Vec::new();
     for name in ["exe", "cwd", "root", "stat"] {
         let meta = dir.find(name).unwrap().metadata().unwrap();
@@ -195,7 +195,7 @@ fn the_directories_of_proc_have_blocks_of_1024() {
     let thread = Thread::create_linux(&proc).unwrap();
     let pid = proc.id();
     let dirs: [Arc<dyn INode>; 6] = [
-        Arc::new(ProcPidDirINode { pid }),
+        Arc::new(ProcPidDirINode::new(pid)),
         Arc::new(ProcPidTaskDirINode { pid }),
         Arc::new(ProcTidDirINode {
             pid,

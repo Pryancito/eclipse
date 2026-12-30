@@ -28,7 +28,7 @@ fn listing(node: &Arc<dyn INode>) -> Vec<String> {
 fn every_entry_of_a_process_directory_is_there() {
     let proc = a_process(45_801);
     let _thread = Thread::create_linux(&proc).unwrap();
-    let dir: Arc<dyn INode> = Arc::new(ProcPidDirINode { pid: proc.id() });
+    let dir: Arc<dyn INode> = Arc::new(ProcPidDirINode::new(proc.id()));
     let names = listing(&dir);
     assert_eq!(&names[..2], [".", ".."]);
     for name in &names[2..] {
@@ -73,7 +73,7 @@ fn the_task_directory_has_one_entry_per_thread() {
     let proc = a_process(45_802);
     let a = Thread::create_linux(&proc).unwrap();
     let b = Thread::create_linux(&proc).unwrap();
-    let pid_dir: Arc<dyn INode> = Arc::new(ProcPidDirINode { pid: proc.id() });
+    let pid_dir: Arc<dyn INode> = Arc::new(ProcPidDirINode::new(proc.id()));
     let task = pid_dir.find("task").unwrap();
     let names = listing(&task);
     assert_eq!(&names[..2], [".", ".."]);

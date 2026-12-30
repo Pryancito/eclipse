@@ -109,6 +109,7 @@ pub(super) fn a_process() -> LinuxProcess {
         kmem: crate::kmem::KmemAccount::with_limit(0),
         child_events: Default::default(),
         cgroup: Default::default(),
+        groups: Default::default(),
         inner: Mutex::new(LinuxProcessInner::default()),
     }
 }

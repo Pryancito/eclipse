@@ -241,7 +241,7 @@ pub struct KObjectBase {
     /// only) and must be returned to it on drop. `with_id` and plain-object
     /// constructors never set this, so fixed ids (init=1, shells 101..) and
     /// high monotonic ids are never fed back into the pool.
-    pooled: bool,
+    pooled: AtomicBool,
     inner: Mutex<KObjectBaseInner>,
     /// `inner.signal`, readable without the lock: stored under it at every
     /// change, before anybody is told. A wait looks at the signals far more
@@ -296,7 +296,7 @@ const FIRST_ON_LOST_SWEEP: usize = 32;
 /// one beside the first; a `kill` of a pid read from a file a moment too late
 /// landed on a stranger.
 mod pid_pool {
-    use alloc::collections::BTreeSet;
+    use alloc::collections::BTreeMap;
     use lock::Mutex;
 
     /// First pooled pid. Everything below is reserved for fixed ids
@@ -306,10 +306,27 @@ mod pid_pool {
     /// value `/proc/sys/kernel/pid_max` reports.
     pub(super) const CEIL: u64 = 4_194_304;
 
+    /// Who keeps one number from being handed out again: the task that
+    /// wears it, and the process groups and sessions it names.
+    ///
+    /// Linux frees a pid (`free_pid`) once no task is attached to it under
+    /// any type: `PIDTYPE_PID`, but also `PIDTYPE_PGID` and `PIDTYPE_SID`.
+    /// A group leader that has been reaped leaves its number to the members
+    /// still in its group, so a new process can never be given the number of
+    /// a live group and find itself leading strangers (or `setsid` refused).
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub(super) struct Holds {
+        /// The task wears it (its object, until reaped or dropped).
+        task: bool,
+        /// How many other tasks have it as their pgid or sid.
+        groups: u32,
+    }
+
     pub(super) struct Pool {
-        /// The ids somebody wears.
-        live: BTreeSet<u32>,
-        /// Where the search for the next one starts: one past the last given.
+        /// The ids somebody holds.
+        live: BTreeMap<u32, Holds>,
+        /// Where the search for the next one starts: one past the last given
+        /// (`pid_ns->idr`'s cursor, which `ns_last_pid` sets).
         next: u32,
         floor: u32,
         ceil: u32,
@@ -318,23 +335,23 @@ mod pid_pool {
     impl Pool {
         pub(super) const fn new(floor: u32, ceil: u32) -> Pool {
             Pool {
-                live: BTreeSet::new(),
+                live: BTreeMap::new(),
                 next: floor,
                 floor,
                 ceil,
             }
         }
 
-        /// The next id round the circle that nobody wears, or `None` when
-        /// every one is worn.
+        /// The next id round the circle that nobody holds, or `None` when
+        /// every one is held.
         pub(super) fn alloc(&mut self) -> Option<u32> {
             if self.live.len() as u64 >= (self.ceil - self.floor) as u64 {
                 return None;
             }
-            // The first gap at or after `next`: the worn ids from there on
+            // The first gap at or after `next`: the held ids from there on
             // are in order, so the gap is where they stop being consecutive.
             let mut id = self.next;
-            for worn in self.live.range(self.next..) {
+            for worn in self.live.keys().filter(|&&k| k >= self.next) {
                 if *worn != id {
                     break;
                 }
@@ -343,14 +360,20 @@ mod pid_pool {
             if id >= self.ceil {
                 // Round: the same from the floor, where a gap is sure now.
                 id = self.floor;
-                for worn in self.live.range(self.floor..) {
+                for worn in self.live.keys() {
                     if *worn != id {
                         break;
                     }
                     id += 1;
                 }
             }
-            self.live.insert(id);
+            self.live.insert(
+                id,
+                Holds {
+                    task: true,
+                    groups: 0,
+                },
+            );
             self.next = if id + 1 >= self.ceil {
                 self.floor
             } else {
@@ -359,13 +382,84 @@ mod pid_pool {
             Some(id)
         }
 
+        /// The task that wore `id` lets it go: free unless a group or a
+        /// session still has it.
         pub(super) fn release(&mut self, id: u32) {
-            self.live.remove(&id);
+            if let Some(h) = self.live.get_mut(&id) {
+                h.task = false;
+                if h.groups == 0 {
+                    self.live.remove(&id);
+                }
+            }
         }
 
-        /// Take `id` itself, if nobody wears it (`set_tid`).
+        /// Take `id` itself, if nobody holds it (`set_tid`).
         pub(super) fn claim(&mut self, id: u32) -> bool {
-            (self.floor..self.ceil).contains(&id) && self.live.insert(id)
+            if !(self.floor..self.ceil).contains(&id) || self.live.contains_key(&id) {
+                return false;
+            }
+            self.live.insert(
+                id,
+                Holds {
+                    task: true,
+                    groups: 0,
+                },
+            );
+            true
+        }
+
+        /// One more task has `id` as its pgid or sid. Only a number somebody
+        /// already holds can be: a group is named after a task that exists.
+        pub(super) fn hold_group(&mut self, id: u32) -> bool {
+            match self.live.get_mut(&id) {
+                Some(h) => {
+                    h.groups = h.groups.saturating_add(1);
+                    true
+                }
+                None => false,
+            }
+        }
+
+        /// A task that had `id` as its pgid or sid no longer does.
+        pub(super) fn unhold_group(&mut self, id: u32) {
+            if let Some(h) = self.live.get_mut(&id) {
+                h.groups = h.groups.saturating_sub(1);
+                if h.groups == 0 && !h.task {
+                    self.live.remove(&id);
+                }
+            }
+        }
+
+        /// The last id handed out round the circle (`ns_last_pid`): one
+        /// below the cursor.
+        pub(super) fn last(&self) -> u32 {
+            if self.next == self.floor {
+                // The cursor came round (or never moved): what was last given
+                // is the top of the circle, or nothing yet.
+                if self.live.keys().next_back() == Some(&(self.ceil - 1)) {
+                    return self.ceil - 1;
+                }
+                return self.floor - 1;
+            }
+            self.next - 1
+        }
+
+        /// Make `last` the one the next search starts after (a write of
+        /// `ns_last_pid`: `idr_set_cursor(&ns->idr, last + 1)`). A number
+        /// below the pool starts the search at its floor; one at or past its
+        /// top, round at the floor again.
+        pub(super) fn set_last(&mut self, last: u32) {
+            let next = last.saturating_add(1);
+            self.next = if next < self.floor || next >= self.ceil {
+                self.floor
+            } else {
+                next
+            };
+        }
+
+        #[cfg(test)]
+        pub(super) fn holds(&self, id: u32) -> Option<Holds> {
+            self.live.get(&id).copied()
         }
     }
 
@@ -385,11 +479,75 @@ mod pid_pool {
         debug_assert!((FLOOR..CEIL).contains(&id));
         POOL.lock().release(id as u32);
     }
+
+    pub(super) fn hold_group(id: u64) -> bool {
+        (FLOOR..CEIL).contains(&id) && POOL.lock().hold_group(id as u32)
+    }
+
+    pub(super) fn unhold_group(id: u64) {
+        if (FLOOR..CEIL).contains(&id) {
+            POOL.lock().unhold_group(id as u32);
+        }
+    }
+
+    pub(super) fn is_held(id: u64) -> bool {
+        id < CEIL && POOL.lock().live.contains_key(&(id as u32))
+    }
+
+    pub(super) fn last() -> u64 {
+        POOL.lock().last().into()
+    }
+
+    pub(super) fn set_last(last: u64) {
+        POOL.lock().set_last(last.min(u32::MAX as u64) as u32);
+    }
+}
+
+/// The pids of the machine's PID namespace, as Linux's pid table sees them.
+///
+/// A process's pid is its KoID, drawn from the pool ([`KObjectBase::with_name_pooled`]),
+/// and the number goes back to the pool when Linux's `release_task()` would
+/// free it -- when the process is reaped, and has left its job -- rather
+/// than when the last `Arc` of its object drops: a pidfd, an open
+/// `/proc/<pid>` or anything else that keeps the dead object does not keep
+/// its number ([`KObjectBase::release_pooled_id`]).
+pub mod pid_numbers {
+    use super::{pid_pool, KoID};
+
+    /// `/proc/sys/kernel/ns_last_pid` of the machine's namespace: the last
+    /// pid handed out.
+    pub fn last() -> KoID {
+        pid_pool::last()
+    }
+
+    /// Writing `/proc/sys/kernel/ns_last_pid`: the next pid is the first one
+    /// free after `last`.
+    pub fn set_last(last: KoID) {
+        pid_pool::set_last(last)
+    }
+
+    /// One more process has `pid` as its process group or session
+    /// (`attach_pid(PIDTYPE_PGID)`): the number stays out of the pool until
+    /// [`unhold_group`]. `false`, and nothing kept, for a number that is not
+    /// the pool's or that nobody holds.
+    pub fn hold_group(pid: KoID) -> bool {
+        pid_pool::hold_group(pid)
+    }
+
+    /// The other half of a [`hold_group`] that answered `true`.
+    pub fn unhold_group(pid: KoID) {
+        pid_pool::unhold_group(pid)
+    }
+
+    /// Whether `pid` is somebody's now (a task's, a group's or a session's).
+    pub fn is_held(pid: KoID) -> bool {
+        pid_pool::is_held(pid)
+    }
 }
 
 impl Drop for KObjectBase {
     fn drop(&mut self) {
-        if self.pooled {
+        if *self.pooled.get_mut() {
             pid_pool::release(self.id);
         }
     }
@@ -537,7 +695,7 @@ impl Default for KObjectBase {
     fn default() -> Self {
         KObjectBase {
             id: Self::new_koid(),
-            pooled: false,
+            pooled: AtomicBool::new(false),
             inner: Default::default(),
             signal_now: AtomicU32::new(0),
             handles: Default::default(),
@@ -565,7 +723,7 @@ impl KObjectBase {
     pub fn with(name: &str, signal: Signal) -> Self {
         let base = KObjectBase {
             id: Self::new_koid(),
-            pooled: false,
+            pooled: AtomicBool::new(false),
             inner: Mutex::new(KObjectBaseInner {
                 name: String::from(name),
                 signal,
@@ -582,7 +740,7 @@ impl KObjectBase {
     pub fn with_id(id: KoID, name: &str, signal: Signal) -> Self {
         KObjectBase {
             id,
-            pooled: false,
+            pooled: AtomicBool::new(false),
             inner: Mutex::new(KObjectBaseInner {
                 name: String::from(name),
                 signal,
@@ -603,7 +761,7 @@ impl KObjectBase {
         if let Some(id) = pid_pool::alloc() {
             let base = KObjectBase {
                 id,
-                pooled: true,
+                pooled: AtomicBool::new(true),
                 inner: Mutex::new(KObjectBaseInner {
                     name: String::from(name),
                     ..Default::default()
@@ -620,6 +778,24 @@ impl KObjectBase {
         Self::with_name(name)
     }
 
+    /// Give the pooled id back now rather than when this object drops
+    /// (Linux's `release_task()` freeing the pid of a reaped process while
+    /// pidfds and open `/proc/<pid>` directories still keep the task). Once:
+    /// the drop then gives nothing back, so a number handed out again in
+    /// between is never freed from under its new owner. Nothing for an id
+    /// that is not the pool's.
+    pub fn release_pooled_id(&self) {
+        if self.pooled.swap(false, Ordering::AcqRel) {
+            pid_pool::release(self.id);
+        }
+    }
+
+    /// Whether this object's id is still its own in the pid pool: `false`
+    /// for a fixed or plain id, and once [`Self::release_pooled_id`] ran.
+    pub fn wears_pooled_id(&self) -> bool {
+        self.pooled.load(Ordering::Acquire)
+    }
+
     /// [`Self::with_name_pooled`] for the pid `id` itself, as `clone3`'s
     /// `set_tid` asks: `None` when somebody wears it. One below the pool
     /// (the fixed ids' range) is not the pool's to give, and is given as a
@@ -633,7 +809,7 @@ impl KObjectBase {
         }
         let base = KObjectBase {
             id,
-            pooled: true,
+            pooled: AtomicBool::new(true),
             inner: Mutex::new(KObjectBaseInner {
                 name: String::from(name),
                 ..Default::default()
@@ -1757,6 +1933,59 @@ mod tests {
                 base.id
             );
         }
+    }
+
+    #[test]
+    fn a_number_a_group_still_has_is_not_given_again() {
+        let mut pool = pid_pool::Pool::new(100, 104);
+        let leader = pool.alloc().unwrap();
+        assert!(pool.hold_group(leader), "a member joins the leader's group");
+        assert!(!pool.hold_group(103), "nobody holds 103: no group of it");
+        pool.release(leader);
+        assert_eq!(
+            pool.holds(leader).map(|_| ()),
+            Some(()),
+            "the reaped leader's number is its group's"
+        );
+        for _ in 0..3 {
+            assert_ne!(pool.alloc(), Some(leader));
+        }
+        assert_eq!(pool.alloc(), None, "the group's number is not free");
+        pool.unhold_group(leader);
+        assert_eq!(pool.holds(leader), None);
+        assert_eq!(pool.alloc(), Some(leader));
+    }
+
+    #[test]
+    fn ns_last_pid_moves_where_the_next_search_starts() {
+        let mut pool = pid_pool::Pool::new(100, 108);
+        for want in 100..104 {
+            assert_eq!(pool.alloc(), Some(want));
+        }
+        assert_eq!(pool.last(), 103);
+        pool.release(101);
+        // LTP pidfd_send_signal03: write `pid - 1`, fork, get `pid`.
+        pool.set_last(100);
+        assert_eq!(pool.last(), 100);
+        assert_eq!(pool.alloc(), Some(101));
+        // A number below the pool starts at its floor; past its top, round.
+        pool.set_last(5);
+        assert_eq!(pool.alloc(), Some(104));
+        pool.set_last(500);
+        assert_eq!(pool.alloc(), Some(105));
+    }
+
+    #[test]
+    fn a_pid_given_back_early_is_not_given_back_again_by_the_drop() {
+        let first = KObjectBase::with_name_pooled("first");
+        let id = first.id;
+        first.release_pooled_id();
+        assert!(!first.wears_pooled_id());
+        // Somebody else gets the number while the old object lives on.
+        assert!(pid_pool::claim(id));
+        drop(first);
+        assert!(!pid_pool::claim(id), "the new owner still has it");
+        pid_pool::release(id);
     }
 
     #[test]
