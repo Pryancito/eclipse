@@ -7,7 +7,7 @@
 //! page tables (32-bit, PAE, 4- and 5-level), as KVM's emulator does.
 
 use super::*;
-use crate::fs::x86_insn::{self, AluKind, Extend, Mode, Op, RegId, Src};
+use crate::fs::x86_insn::Mode;
 
 /// What the last exit left for the next `KVM_RUN` to finish.
 #[derive(Debug, Clone, Copy)]
@@ -15,32 +15,24 @@ pub(super) enum Pending {
     None,
     /// An `in` of this many bytes: its data is in the I/O page.
     IoIn(u8),
-    /// A `mov` from MMIO: user space put the data in `kvm_run.mmio.data`.
-    MmioRead {
-        dst: RegId,
-        dst_size: u8,
-        size: u8,
-        extend: Extend,
-    },
-    /// A read-modify-write of MMIO at `gpa`: combine the data with `src`,
-    /// set the flags, and write the result back.
-    MmioRmw {
-        gpa: u64,
-        size: u8,
-        kind: AluKind,
-        src: u64,
-    },
-    /// An ALU instruction reading MMIO: combine the data with `reg`.
-    MmioAlu {
-        reg: RegId,
-        size: u8,
-        kind: AluKind,
-        mem_first: bool,
-    },
     /// An INS: `bytes` of the I/O page go to guest-linear `lin`.
     StringIn {
         lin: u64,
         bytes: usize,
+    },
+    /// The instruction emulator stopped at an access to MMIO that user
+    /// space does: a write (done once user space comes back), or a read
+    /// whose data is in `kvm_run.mmio.data`. The instruction runs again with
+    /// the accesses done so far (`VcpuState::emul_log`); `skip` is the
+    /// force-emulation prefix in front of it.
+    Emul {
+        skip: u8,
+        read: Option<crate::fs::x86_emul::MmioRec>,
+    },
+    /// A Hyper-V hypercall user space does: its result is in
+    /// `kvm_run.hyperv.u.hcall.result`.
+    HvHcall {
+        long: bool,
     },
 }
 
@@ -191,152 +183,33 @@ pub(super) fn read_linear(guest: &Guest, s: &Sregs, lin: u64, buf: &mut [u8]) ->
     done
 }
 
-pub(super) fn write_linear(guest: &Guest, s: &Sregs, lin: u64, buf: &[u8]) -> bool {
+/// Write guest-linear memory, RAM directly; the parts that are not RAM
+/// come back as MMIO writes of at most 8 bytes (gpa, data, length), in
+/// reverse order (to pop). `None` when some page is not mapped.
+pub(super) fn write_linear_split(
+    guest: &Guest,
+    s: &Sregs,
+    lin: u64,
+    buf: &[u8],
+) -> Option<Vec<(u64, u64, u8)>> {
+    let mut out = Vec::new();
     let mut done = 0;
     while done < buf.len() {
         let at = lin.wrapping_add(done as u64);
         let n = (PAGE_SIZE - (at as usize & (PAGE_SIZE - 1))).min(buf.len() - done);
-        let Some(gpa) = translate(guest, s, at) else {
-            return false;
-        };
-        if guest
-            .vmar()
-            .write_memory(gpa as usize, &buf[done..done + n])
-            .is_err()
-        {
-            return false;
+        let gpa = translate(guest, s, at)?;
+        let part = &buf[done..done + n];
+        if guest.vmar().write_memory(gpa as usize, part).is_err() {
+            for (k, c) in part.chunks(8).enumerate() {
+                let mut d = [0u8; 8];
+                d[..c.len()].copy_from_slice(c);
+                out.push((gpa + 8 * k as u64, u64::from_le_bytes(d), c.len() as u8));
+            }
         }
         done += n;
     }
-    true
-}
-
-/// What an MMIO access turned into.
-pub(super) enum Mmio {
-    /// Write `len` bytes of `data` at the fault's address.
-    Write { data: u64, len: u8 },
-    /// Read `len` bytes; [`Pending::MmioRead`] finishes it.
-    Read { len: u8, pending: Pending },
-}
-
-/// Decode the instruction at the guest's RIP that touched MMIO at `gpa`,
-/// move RIP past it, and say what user space must do. `None` when it is
-/// not one the decoder knows (the caller reports an emulation failure).
-pub(super) fn mmio(guest: &Guest, hw: &mut Vcpu, gpa: u64) -> Option<Mmio> {
-    let mut regs = hw.get_regs();
-    let s = hw.get_sregs();
-    let m = mode(&s);
-    let lin = if m.long {
-        regs.rip
-    } else {
-        s.cs.base.wrapping_add(regs.rip) & 0xffff_ffff
-    };
-    let mut bytes = [0u8; 15];
-    let n = read_linear(guest, &s, lin, &mut bytes);
-    let insn = x86_insn::decode(&bytes[..n], m)?;
-    let g = gprs(&regs);
-    let r = match insn.op {
-        Op::Store { size, src } => Mmio::Write {
-            data: match src {
-                Src::Reg(r) => x86_insn::read_reg(&g, r, size),
-                Src::Imm(v) => v,
-            },
-            len: size,
-        },
-        Op::Load {
-            size,
-            dst,
-            dst_size,
-            extend,
-        } => Mmio::Read {
-            len: size,
-            pending: Pending::MmioRead {
-                dst,
-                dst_size,
-                size,
-                extend,
-            },
-        },
-        Op::Alu {
-            size,
-            reg,
-            kind,
-            mem_first,
-        } => Mmio::Read {
-            len: size,
-            pending: Pending::MmioAlu {
-                reg,
-                size,
-                kind,
-                mem_first,
-            },
-        },
-        Op::Rmw { size, kind, src } => Mmio::Read {
-            len: size,
-            pending: Pending::MmioRmw {
-                gpa,
-                size,
-                kind,
-                src: match src {
-                    Src::Reg(r) => x86_insn::read_reg(&g, r, size),
-                    Src::Imm(v) => v,
-                },
-            },
-        },
-    };
-    regs.rip = advance(&s, regs.rip, insn.len as u64);
-    hw.set_regs(&regs);
-    hw.set_interrupt_shadow(0);
-    Some(r)
-}
-
-/// Finish an MMIO read with the `data` user space supplied. A
-/// read-modify-write returns what to write back (to the same address, at
-/// the same size).
-pub(super) fn finish_mmio_read(hw: &mut Vcpu, p: Pending, data: u64) -> Option<u64> {
-    match p {
-        Pending::MmioRead {
-            dst,
-            dst_size,
-            size,
-            extend,
-        } => {
-            let mut regs = hw.get_regs();
-            let mut g = gprs(&regs);
-            x86_insn::write_load(&mut g, dst, dst_size, size, extend, data);
-            set_gprs(&mut regs, &g);
-            hw.set_regs(&regs);
-        }
-        Pending::MmioAlu {
-            reg,
-            size,
-            kind,
-            mem_first,
-        } => {
-            let mut regs = hw.get_regs();
-            let mut g = gprs(&regs);
-            let r = x86_insn::read_reg(&g, reg, size);
-            let (a, b) = if mem_first { (data, r) } else { (r, data) };
-            let (result, flags) = x86_insn::alu(kind, a, b, size);
-            if kind.writes() {
-                x86_insn::write_load(&mut g, reg, size, size, Extend::None, result);
-                set_gprs(&mut regs, &g);
-            }
-            regs.rflags = (regs.rflags & !x86_insn::ALU_FLAGS) | flags;
-            hw.set_regs(&regs);
-        }
-        Pending::MmioRmw {
-            size, kind, src, ..
-        } => {
-            let mut regs = hw.get_regs();
-            let (result, flags) = x86_insn::alu(kind, data, src, size);
-            regs.rflags = (regs.rflags & !x86_insn::ALU_FLAGS) | flags;
-            hw.set_regs(&regs);
-            return kind.writes().then_some(result);
-        }
-        _ => {}
-    }
-    None
+    out.reverse();
+    Some(out)
 }
 
 /// One chunk of INS / OUTS.

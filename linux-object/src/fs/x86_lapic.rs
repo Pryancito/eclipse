@@ -125,6 +125,10 @@ pub enum Effect {
     Timer,
 }
 
+/// The shortest period a periodic APIC timer gets (KVM's default
+/// `min_timer_period_us`, 200 us).
+const MIN_PERIODIC_NS: u64 = 200_000;
+
 /// One local APIC.
 #[derive(Clone)]
 pub struct Lapic {
@@ -150,6 +154,9 @@ pub struct Lapic {
     /// The vCPU's own ID: what the APIC ID goes back to when the APIC is
     /// enabled again, or enters x2APIC mode (as KVM does).
     vcpu_id: u32,
+    /// Vectors taken without going in service (Hyper-V SynIC auto-EOI
+    /// SINTs): the guest writes no EOI for them.
+    pub auto_eoi: [u64; 4],
 }
 
 fn r(off: usize) -> usize {
@@ -174,6 +181,7 @@ impl Lapic {
             nmi: 0,
             init: false,
             sipi: false,
+            auto_eoi: [0; 4],
         };
         l.reset(id);
         l
@@ -196,7 +204,6 @@ impl Lapic {
             reg::LVT_LINT0,
             reg::LVT_LINT1,
             reg::LVT_ERROR,
-            reg::LVT_CMCI,
         ] {
             self.regs[r(off)] = LVT_MASKED;
         }
@@ -292,7 +299,9 @@ impl Lapic {
     /// The guest is taking `vector`: from requested to in service.
     pub fn ack(&mut self, vector: u8) {
         self.set_bit(reg::IRR, vector, false);
-        self.set_bit(reg::ISR, vector, true);
+        if self.auto_eoi[vector as usize / 64] & (1 << (vector % 64)) == 0 {
+            self.set_bit(reg::ISR, vector, true);
+        }
         self.update_ppr();
     }
 
@@ -394,7 +403,6 @@ impl Lapic {
                 | reg::LDR
                 | reg::SVR
                 | reg::ESR
-                | reg::LVT_CMCI
                 | reg::ICR
                 | reg::LVT_TIMER..=reg::TMCCT | reg::TDCR
         ) || (reg::ISR..reg::ESR).contains(&off);
@@ -425,7 +433,9 @@ impl Lapic {
                     e => Some(e),
                 }
             }
-            // SELF IPI: a fixed interrupt to this APIC.
+            // SELF IPI: a fixed interrupt to this APIC; bits 63:8 are
+            // reserved (#GP).
+            0x3f0 if val >> 8 != 0 => None,
             0x3f0 => Some(Effect::Ipi(Message {
                 vector: val as u8,
                 mode: mode::FIXED,
@@ -437,13 +447,9 @@ impl Lapic {
             })),
             _ if val >> 32 != 0 => None,
             reg::EOI | reg::ESR if val != 0 => None,
-            reg::TPR
-            | reg::EOI
-            | reg::SVR
-            | reg::ESR
-            | reg::LVT_CMCI
-            | reg::LVT_TIMER..=reg::TMICT
-            | reg::TDCR => Some(self.write(off, val as u32, now)),
+            reg::TPR | reg::EOI | reg::SVR | reg::ESR | reg::LVT_TIMER..=reg::TMICT | reg::TDCR => {
+                Some(self.write(off, val as u32, now))
+            }
             _ => None,
         }
     }
@@ -486,8 +492,10 @@ impl Lapic {
         if self.timer_mode() == 1 {
             // Next round from the deadline, not from now, so the period does
             // not drift; rounds missed while the host was busy are dropped.
+            // A one-shot count turned periodic gets the periodic floor.
             let rounds = (now - start) / period;
-            self.timer = Some((start + rounds * period, period));
+            let next = start + rounds * period;
+            self.timer = Some((next, period.max(MIN_PERIODIC_NS)));
         } else {
             self.timer = None;
         }
@@ -504,9 +512,19 @@ impl Lapic {
         self.timer = if count == 0 || self.timer_mode() == 2 {
             None
         } else {
-            // At least 1 us, as KVM's lower bound against a guest that
-            // programs a period it cannot be given.
-            Some((now, (count * self.divide()).max(1000)))
+            // At least 1 us, and a periodic timer at least 200 us: KVM's
+            // floors (`min_timer_period_us`) against a guest that programs
+            // a period it cannot be given. Without the periodic one a
+            // 1-us timer storms the vCPU, and a guest takes more than one
+            // interrupt where it expects one (kvm-unit-tests svm
+            // reg_corruption counts them up to exactly 10000).
+            let ns = count * self.divide();
+            let floor = if self.timer_mode() == 1 {
+                MIN_PERIODIC_NS
+            } else {
+                1000
+            };
+            Some((now, ns.max(floor)))
         };
     }
 
@@ -569,7 +587,6 @@ impl Lapic {
                         reg::LVT_LINT0,
                         reg::LVT_LINT1,
                         reg::LVT_ERROR,
-                        reg::LVT_CMCI,
                     ] {
                         self.regs[r(o)] |= LVT_MASKED;
                     }
@@ -608,9 +625,10 @@ impl Lapic {
                 }
                 return Effect::Timer;
             }
-            reg::LVT_THERMAL | reg::LVT_PERF | reg::LVT_CMCI => {
-                self.regs[r(off)] = (val & 0x107ff) | lvt_mask
-            }
+            reg::LVT_THERMAL | reg::LVT_PERF => self.regs[r(off)] = (val & 0x107ff) | lvt_mask,
+            // No CMCI here (MCG_CAP.CMCI_P is never offered): the version
+            // register counts 6 LVT entries, and KVM drops this one.
+            reg::LVT_CMCI => {}
             reg::LVT_LINT0 | reg::LVT_LINT1 => self.regs[r(off)] = (val & 0x1a7ff) | lvt_mask,
             reg::LVT_ERROR => self.regs[r(off)] = (val & 0x100ff) | lvt_mask,
             reg::TMICT => {
@@ -813,22 +831,53 @@ mod tests {
         let mut l = enabled(0);
         l.write(reg::TDCR, 0x3, 0); // divide by 16
         l.write(reg::LVT_TIMER, (1 << 17) | 0xef, 0);
-        l.write(reg::TMICT, 1000, 0); // 16 us
-        assert_eq!(l.timer_deadline(0), Some(16_000));
-        assert_eq!(l.read(reg::TMCCT, 8_000), 500);
+        l.write(reg::TMICT, 100_000, 0); // 1.6 ms
+        assert_eq!(l.timer_deadline(0), Some(1_600_000));
+        assert_eq!(l.read(reg::TMCCT, 800_000), 50_000);
         let gen = l.timer_gen;
-        assert!(l.timer_fire(gen, 16_500));
-        assert_eq!(l.timer_deadline(16_500), Some(32_000));
-        assert_eq!(l.read(reg::TMCCT, 24_000), 500);
+        assert!(l.timer_fire(gen, 1_650_000));
+        assert_eq!(l.timer_deadline(1_650_000), Some(3_200_000));
+        assert_eq!(l.read(reg::TMCCT, 2_400_000), 50_000);
         // A masked timer still counts but raises nothing.
         l.write(reg::LVT_TIMER, (1 << 17) | LVT_MASKED | 0xef, 0);
         l.ack(0xef);
         l.write(reg::EOI, 0, 0);
-        assert!(!l.timer_fire(gen, 32_000));
+        assert!(!l.timer_fire(gen, 3_200_000));
         assert_eq!(l.deliverable(), None);
         // Writing 0 to TMICT stops it.
-        l.write(reg::TMICT, 0, 40_000);
-        assert_eq!(l.timer_deadline(40_000), None);
+        l.write(reg::TMICT, 0, 4_000_000);
+        assert_eq!(l.timer_deadline(4_000_000), None);
+    }
+
+    #[test]
+    fn x2apic_has_no_cmci_and_a_byte_wide_self_ipi() {
+        let mut l = enabled(0);
+        l.set_base(DEFAULT_BASE | BASE_ENABLE | BASE_X2APIC);
+        assert_eq!(l.x2apic_read(0x82f, 0), None);
+        assert!(l.x2apic_write(0x82f, 0, 0).is_none());
+        for v in [0x100, 0xff00, 0xff00_0000, u64::MAX] {
+            assert!(l.x2apic_write(0x83f, v, 0).is_none(), "{:#x}", v);
+        }
+        assert!(l.x2apic_write(0x83f, 0xff, 0).is_some());
+        assert_eq!(l.read(reg::LVT_CMCI, 0), 0);
+    }
+
+    #[test]
+    fn a_periodic_timer_runs_no_faster_than_200_us() {
+        let mut l = enabled(0);
+        l.write(reg::TDCR, 0xb, 0); // divide by 1
+        l.write(reg::LVT_TIMER, (1 << 17) | 0xef, 0);
+        l.write(reg::TMICT, 1000, 0); // 1 us asked
+        assert_eq!(l.timer_deadline(0), Some(MIN_PERIODIC_NS));
+        // A one-shot keeps its short count (1 us floor only).
+        l.write(reg::LVT_TIMER, 0xef, 0);
+        l.write(reg::TMICT, 10, 0);
+        assert_eq!(l.timer_deadline(0), Some(1000));
+        // Turned periodic, its next round takes the floor.
+        l.write(reg::LVT_TIMER, (1 << 17) | 0xef, 0);
+        let gen = l.timer_gen;
+        assert!(l.timer_fire(gen, 1000));
+        assert_eq!(l.timer_deadline(1000), Some(1000 + MIN_PERIODIC_NS));
     }
 
     #[test]
