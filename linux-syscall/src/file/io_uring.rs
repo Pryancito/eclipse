@@ -1670,6 +1670,7 @@ impl Syscall<'_> {
         let req = &link.req;
         let inf = req.inflight.clone().unwrap();
         let Some(t) = &link.timeout else {
+            let pid = self.zircon_process().id();
             let work = Armed(self.run_one(ring, req, false), inf.clone());
             futures::pin_mut!(work);
             let stop = cancelled(&inf);
@@ -1677,7 +1678,24 @@ impl Syscall<'_> {
             return match select(work, stop).await {
                 Either::Left((Issued::Done(r, f), _)) => (r, f),
                 Either::Left((Issued::WouldBlock, _)) => (neg(LxError::EAGAIN), 0),
-                Either::Right((r, _)) => (r, 0),
+                Either::Right((r, work)) => {
+                    // A cancelled futex wait leaves its futex from task work
+                    // (`io_futex_complete`): a wake later in the same
+                    // submission still finds it. Kept queued until the
+                    // submission lets the worker go.
+                    if matches!(req.op(), op::FUTEX_WAIT | op::FUTEX_WAITV) {
+                        let w = ring.worker(pid);
+                        loop {
+                            let seen = w.notify.gen();
+                            if w.hold.load(Ordering::Acquire) == 0 {
+                                break;
+                            }
+                            w.notify.changed(seen).await;
+                        }
+                    }
+                    drop(work);
+                    (r, 0)
+                }
             };
         };
         let ts = match t.fail {
@@ -1701,14 +1719,29 @@ impl Syscall<'_> {
         let stop = cancelled(&inf);
         futures::pin_mut!(stop);
         let work = select(work, stop);
+        // `IORING_LINK_TIMEOUT_UPDATE` moves the deadline, before the
+        // request reached the worker or while it waits here
+        // (`io_linked_timeout_update`).
         let expire = async {
-            let sleep = kernel_hal::thread::sleep_until(deadline);
-            futures::pin_mut!(sleep);
-            let tstop = cancelled(&tinf);
-            futures::pin_mut!(tstop);
-            match select(sleep, tstop).await {
-                Either::Left(_) => None,
-                Either::Right((r, _)) => Some(r),
+            let (mut deadline, mut tflags) = (deadline, t.sqe.op_flags());
+            loop {
+                let seen = tinf.notify.gen();
+                if let Some(r) = tinf.is_cancelled() {
+                    return Some(r);
+                }
+                if let Some(u) = tinf.update.lock().take() {
+                    tflags = (tflags & !(IORING_TIMEOUT_ABS | IORING_TIMEOUT_CLOCK_MASK))
+                        | u[2] as u32;
+                    deadline = deadline_of(Duration::new(u[0], u[1] as u32), tflags);
+                }
+                if kernel_hal::timer::timer_now() >= deadline {
+                    return None;
+                }
+                let sleep = kernel_hal::thread::sleep_until(deadline);
+                futures::pin_mut!(sleep);
+                if let Either::Left(_) = select(sleep, tinf.notify.changed(seen)).await {
+                    return None;
+                }
             }
         };
         futures::pin_mut!(expire);
