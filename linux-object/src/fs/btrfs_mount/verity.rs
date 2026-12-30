@@ -50,6 +50,10 @@ pub(super) struct VerityFiles {
     files: Mutex<BTreeMap<u64, Arc<VerityFile>>>,
     enabling: Mutex<BTreeSet<u64>>,
     writers: Mutex<BTreeMap<u64, usize>>,
+    /// Verity files whose descriptor was refused (`fsverity_create_info`
+    /// failed): they do not open, with this error, and are never read
+    /// unverified.
+    refused: Mutex<BTreeMap<u64, LxError>>,
 }
 
 impl VerityFiles {
@@ -63,15 +67,26 @@ impl VerityFiles {
     /// What a `stat` of `ino` says about it (its flags): a verity file is
     /// loaded the first time it is seen, as `fsverity_file_open` does.
     pub(super) fn note_flags(&self, fs: &mut Btrfs, ino: u64, size: u64, flags: u64) -> Result<()> {
-        if flags & INODE_RO_VERITY == 0 || self.get(ino).is_some() {
+        if flags & INODE_RO_VERITY == 0 || self.get(ino).is_some() || self.refused(ino).is_some() {
             return Ok(());
         }
         let desc = fs.verity_descriptor(ino).map_err(map_err)?;
         let bits = fs.sectorsize().trailing_zeros();
-        let info = Info::from_descriptor(&desc, size, bits, PAGE_SHIFT).map_err(|e| {
-            warn!("btrfs: verity descriptor of inode {} refused: {:?}", ino, e);
-            FsError::DeviceError
-        })?;
+        let info = match Info::from_descriptor(&desc, size, bits, PAGE_SHIFT) {
+            Ok(i) => i,
+            Err(e) => {
+                warn!("btrfs: verity descriptor of inode {} refused: {:?}", ino, e);
+                let errno = match e {
+                    fsverity::Error::MsgSize => LxError::EMSGSIZE,
+                    fsverity::Error::TooBig => LxError::EFBIG,
+                    fsverity::Error::Overflow => LxError::EOVERFLOW,
+                    _ => LxError::EINVAL,
+                };
+                self.refused.lock().insert(ino, errno);
+                self.any.store(true, Ordering::Release);
+                return Ok(());
+            }
+        };
         let signature = crate::fs::verity_sig::check(&info);
         self.insert(ino, info, signature);
         Ok(())
@@ -87,10 +102,20 @@ impl VerityFiles {
         self.any.store(true, Ordering::Release);
     }
 
+    /// Why `ino`, a verity file, does not open, when its descriptor was
+    /// refused.
+    pub(super) fn refused(&self, ino: u64) -> Option<LxError> {
+        if !self.any.load(Ordering::Acquire) {
+            return None;
+        }
+        self.refused.lock().get(&ino).copied()
+    }
+
     /// The file is gone.
     pub(super) fn forget(&self, ino: u64) {
         if self.any.load(Ordering::Acquire) {
             self.files.lock().remove(&ino);
+            self.refused.lock().remove(&ino);
         }
     }
 
@@ -209,6 +234,9 @@ impl BtrfsVerity {
         let mut fs = self.fs.inner.lock();
         let st = fs.stat(self.ino).map_err(map_err)?;
         self.fs.verity.note_flags(&mut fs, self.ino, st.size, st.flags)?;
+        if let Some(e) = self.fs.verity.refused(self.ino) {
+            return Err(e);
+        }
         Ok(self.fs.verity.get(self.ino))
     }
 

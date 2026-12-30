@@ -754,6 +754,9 @@ impl INode for BtrfsMountINode {
                 if let Some(file) = self.fs.verity.get(self.ino) {
                     return verity::read_verified(&mut fs, &file, self.ino, offset, buf);
                 }
+                if self.fs.verity.refused(self.ino).is_some() {
+                    return Err(FsError::DeviceError);
+                }
                 fs.read(self.ino, offset as u64, buf).map_err(|e| {
                 // Surface the exact failing operation in dmesg (klog bypasses the
                 // log-level filter), so an "I/O error" can be pinned to a btrfs
