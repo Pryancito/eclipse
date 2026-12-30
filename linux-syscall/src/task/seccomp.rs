@@ -4,6 +4,7 @@
 use super::*;
 use linux_object::kmem::Charge;
 use linux_object::process::CAP_SYS_ADMIN;
+use linux_object::seccomp::notify::{Listener, Notifier, DATA_SIZE, NOTIF_SIZE, RESP_SIZE};
 use linux_object::seccomp::{self, Filter, Insn, Seccomp, MODE_FILTER, MODE_STRICT};
 use linux_object::thread::ThreadExt;
 
@@ -13,6 +14,8 @@ const SET_MODE_STRICT: usize = 0;
 const SET_MODE_FILTER: usize = 1;
 /// `SECCOMP_GET_ACTION_AVAIL`.
 const GET_ACTION_AVAIL: usize = 2;
+/// `SECCOMP_GET_NOTIF_SIZES`.
+const GET_NOTIF_SIZES: usize = 3;
 
 /// `SECCOMP_FILTER_FLAG_TSYNC`: put every thread of the process in it.
 const FLAG_TSYNC: usize = 1 << 0;
@@ -21,13 +24,26 @@ const FLAG_TSYNC: usize = 1 << 0;
 const FLAG_LOG: usize = 1 << 1;
 /// `SECCOMP_FILTER_FLAG_SPEC_ALLOW`: leave speculation on. It is.
 const FLAG_SPEC_ALLOW: usize = 1 << 2;
+/// `SECCOMP_FILTER_FLAG_NEW_LISTENER`: answer a listener descriptor, which
+/// hears of every call the filter answers `SECCOMP_RET_USER_NOTIF`.
+const FLAG_NEW_LISTENER: usize = 1 << 3;
 /// `SECCOMP_FILTER_FLAG_TSYNC_ESRCH`: when a thread cannot be synced, answer
 /// `ESRCH` and not its tid.
 const FLAG_TSYNC_ESRCH: usize = 1 << 4;
-/// The flags this kernel has. Left out, and so `EINVAL`, are the listener's
-/// (`NEW_LISTENER`, `WAIT_KILLABLE_RECV`): a supervisor that asked for one
-/// must hear that there is none, not wait on a descriptor for ever.
-const FLAGS: usize = FLAG_TSYNC | FLAG_LOG | FLAG_SPEC_ALLOW | FLAG_TSYNC_ESRCH;
+/// `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`: once the supervisor has read a
+/// notification, only a kill ends the wait for its answer.
+const FLAG_WAIT_KILLABLE_RECV: usize = 1 << 5;
+/// `SECCOMP_FILTER_FLAG_RESTART_BEFORE_RECV`: a call a signal cuts short
+/// before the supervisor read it is made again after any handler.
+const FLAG_RESTART_BEFORE_RECV: usize = 1 << 6;
+/// The flags this kernel has.
+const FLAGS: usize = FLAG_TSYNC
+    | FLAG_LOG
+    | FLAG_SPEC_ALLOW
+    | FLAG_NEW_LISTENER
+    | FLAG_TSYNC_ESRCH
+    | FLAG_WAIT_KILLABLE_RECV
+    | FLAG_RESTART_BEFORE_RECV;
 
 // The instructions are read as 8-byte chunks.
 const _: () = assert!(size_of::<Insn>() == 8);
@@ -51,6 +67,12 @@ impl Syscall<'_> {
                 } else {
                     Err(LxError::EOPNOTSUPP)
                 }
+            }
+            // `struct seccomp_notif_sizes`: three `__u16`.
+            GET_NOTIF_SIZES if flags == 0 => {
+                let sizes = [NOTIF_SIZE as u16, RESP_SIZE as u16, DATA_SIZE as u16];
+                UserOutPtr::<[u16; 3]>::from(uargs).write(sizes)?;
+                Ok(0)
             }
             _ => Err(LxError::EINVAL),
         }
@@ -78,6 +100,20 @@ impl Syscall<'_> {
 
     fn seccomp_filter(&self, flags: usize, uargs: usize) -> SysResult {
         if flags & !FLAGS != 0 {
+            return Err(LxError::EINVAL);
+        }
+        // A listener's fd and a sibling's tid would both be a positive
+        // answer: together only with `TSYNC_ESRCH`, which answers no tid.
+        if flags & FLAG_TSYNC != 0
+            && flags & FLAG_NEW_LISTENER != 0
+            && flags & FLAG_TSYNC_ESRCH == 0
+        {
+            return Err(LxError::EINVAL);
+        }
+        // How to wait for a listener, without one.
+        if flags & (FLAG_WAIT_KILLABLE_RECV | FLAG_RESTART_BEFORE_RECV) != 0
+            && flags & FLAG_NEW_LISTENER == 0
+        {
             return Err(LxError::EINVAL);
         }
         let proc = self.linux_process();
@@ -109,7 +145,22 @@ impl Syscall<'_> {
         } else {
             Default::default()
         };
-        let filter = Filter::new(prog, mine.filter_to_extend()?, charge)?;
+        // The descriptor is made sure of first, as Linux reserves it before
+        // it installs anything: a filter must not go on with no listener
+        // for it.
+        let notifier = if flags & FLAG_NEW_LISTENER != 0 {
+            if !proc.can_add_file() {
+                return Err(LxError::EMFILE);
+            }
+            Some(Notifier::new(
+                flags & FLAG_WAIT_KILLABLE_RECV != 0,
+                flags & FLAG_RESTART_BEFORE_RECV != 0,
+            ))
+        } else {
+            None
+        };
+        let filter =
+            Filter::with_notifier(prog, mine.filter_to_extend()?, charge, notifier.clone())?;
         // All or none: one thread with a filter this one does not have, and
         // nobody changes.
         for t in &siblings {
@@ -134,7 +185,11 @@ impl Syscall<'_> {
             }
         }
         self.thread.lock_linux().set_seccomp(to);
-        Ok(0)
+        match notifier {
+            // Close-on-exec, as `seccomp_set_mode_filter` makes it.
+            Some(n) => Ok(proc.add_file_cloexec(Listener::new(n), true)?.into()),
+            None => Ok(0),
+        }
     }
 
     /// `struct sock_fprog`: how many instructions, and where. A 32-bit
@@ -150,6 +205,8 @@ impl Syscall<'_> {
         }
     }
 }
+
+mod notify;
 
 #[cfg(test)]
 mod tests;

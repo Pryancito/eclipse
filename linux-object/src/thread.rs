@@ -631,6 +631,31 @@ impl LinuxThreadExt {
         let mode = self.inner.lock().seccomp.clone();
         mode.verdict(data)
     }
+
+    /// The supervisor to ask about the call `data` describes, which
+    /// [`Self::seccomp_verdict`] answered `UserNotif`: `None` is `ENOSYS`.
+    pub fn seccomp_listener(&self, data: &seccomp::Data) -> Option<Arc<seccomp::notify::Notifier>> {
+        let mode = self.inner.lock().seccomp.clone();
+        mode.listener_for(data)
+    }
+
+    /// The thread is dead: it lets go of its filters, as Linux's
+    /// `seccomp_filter_release` in `do_exit`, so that a supervisor whose
+    /// filter nobody has any more hears `POLLHUP` now and not when the
+    /// zombie is reaped. Out of the lock: the last filter may go with it.
+    pub fn release_seccomp(&self) {
+        let old = {
+            let mut t = LinuxThreadGuard {
+                guard: self.inner.lock(),
+                ext: self,
+            };
+            match t.seccomp {
+                Seccomp::Filter(_) => core::mem::take(&mut t.seccomp),
+                _ => return,
+            }
+        };
+        drop(old);
+    }
 }
 
 /// A locked [`LinuxThread`] that republishes

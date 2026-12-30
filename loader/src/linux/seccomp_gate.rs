@@ -86,7 +86,7 @@ pub(super) fn seccomp_act(
         Verdict::Errno(e) => e as usize,
         // No tracer that asked for it (`PTRACE_O_TRACESECCOMP`) to decide:
         // see `ptrace_stops::seccomp` for one that did.
-        Verdict::Trace(_) | Verdict::NobodyToAsk => LxError::ENOSYS as usize,
+        Verdict::Trace(_) | Verdict::UserNotif => LxError::ENOSYS as usize,
         // `force_sig_seccomp`, with the registers as they went in: the
         // handler finds the call's number where its result would be, and
         // what it leaves there is the result.
