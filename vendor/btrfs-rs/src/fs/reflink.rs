@@ -81,7 +81,7 @@ pub(super) fn shared_item(item: &[u8]) -> bool {
     if refs <= 1 {
         return false;
     }
-    let p = EXTENT_ITEM_LEN;
+    let p = crate::squota::data_refs_start(item);
     !(item.len() == p + INLINE_DATA_REF_LEN
         && item[p] == EXTENT_DATA_REF_KEY
         && get_u32(item, p + 25) as u64 == refs)
@@ -222,6 +222,7 @@ impl Btrfs {
                 let mut t = self.tree();
                 t.delete(EXTENT_TREE, key)?;
             }
+            self.squota_data_freed(&item, len);
             self.drop_keyed_data_ref(bytenr, ino, off)?;
             self.shared.remove(&bytenr);
             self.alloc.unreserve_data(bytenr, len)?;

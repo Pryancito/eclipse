@@ -27,6 +27,7 @@ pub mod fst;
 pub mod ioctl;
 pub mod mkfs;
 pub mod qgroup;
+mod squota;
 pub mod structs;
 pub mod tree;
 pub mod volume;

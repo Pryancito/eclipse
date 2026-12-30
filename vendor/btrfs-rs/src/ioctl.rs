@@ -353,7 +353,7 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Resul
             match get_u64(arg, 0) {
                 QUOTA_CTL_ENABLE => fs.quota_enable().map_err(e)?,
                 QUOTA_CTL_DISABLE => fs.quota_disable().map_err(e)?,
-                QUOTA_CTL_ENABLE_SIMPLE_QUOTA => return Err(EOPNOTSUPP),
+                QUOTA_CTL_ENABLE_SIMPLE_QUOTA => fs.quota_enable_simple().map_err(e)?,
                 _ => return Err(EINVAL),
             }
             put_u64(arg, 8, fs.quota_flags());
@@ -373,6 +373,11 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Resul
                 return Err(EINVAL);
             }
             if get_u64(arg, 0) != 0 {
+                // A subvolume's own qgroup is made with it (Linux forbids
+                // making one by hand: `EINVAL`).
+                if qgroup::qgroup_level(id) == 0 && qgroup::is_fstree(id) {
+                    return Err(EINVAL);
+                }
                 fs.qgroup_create(id)
             } else {
                 fs.qgroup_destroy(id)

@@ -617,8 +617,16 @@ impl Btrfs {
                     (Key::new(bytenr, EXTENT_ITEM_KEY, nodesize), d)
                 };
                 t.insert(EXTENT_TREE, key, &data)?;
+                drop(t);
+                if skinny {
+                    self.squota_delta(owner, generation, nodesize, true);
+                }
             }
-            PendingOp::DelMeta { bytenr, level, .. } => {
+            PendingOp::DelMeta {
+                bytenr,
+                level,
+                owner,
+            } => {
                 let key = if skinny {
                     Key::new(bytenr, METADATA_ITEM_KEY, level as u64)
                 } else {
@@ -631,7 +639,14 @@ impl Btrfs {
                             put_u64(d, 0, refs - 1);
                         })?;
                     }
-                    Some(_) => t.delete(EXTENT_TREE, key)?,
+                    Some(data) => {
+                        t.delete(EXTENT_TREE, key)?;
+                        drop(t);
+                        // `btrfs check` counts skinny items only.
+                        if skinny {
+                            self.squota_delta(owner, get_u64(&data, 8), nodesize, false);
+                        }
+                    }
                     None => warn!("btrfs: freed tree block {} has no extent item", bytenr),
                 }
             }
@@ -642,16 +657,13 @@ impl Btrfs {
                 objectid,
                 offset,
             } => {
-                let mut d = alloc::vec![0u8; EXTENT_ITEM_LEN + 1 + 28];
-                put_u64(&mut d, 0, 1); // refs
-                put_u64(&mut d, 8, generation);
-                put_u64(&mut d, 16, EXTENT_FLAG_DATA);
-                d[24] = EXTENT_DATA_REF_KEY;
-                put_u64(&mut d, 25, root);
-                put_u64(&mut d, 33, objectid);
-                put_u64(&mut d, 41, offset);
-                put_u32(&mut d, 49, 1); // count
-                t.insert(EXTENT_TREE, Key::new(bytenr, EXTENT_ITEM_KEY, len), &d)?;
+                drop(t);
+                let d = self.new_data_extent_item(generation, root, objectid, offset);
+                self.tree()
+                    .insert(EXTENT_TREE, Key::new(bytenr, EXTENT_ITEM_KEY, len), &d)?;
+                if crate::squota::data_owner(&d).is_some() {
+                    self.squota_delta(root, generation, len, true);
+                }
             }
             PendingOp::DelData { bytenr, len, .. } => {
                 let key = Key::new(bytenr, EXTENT_ITEM_KEY, len);
@@ -659,19 +671,23 @@ impl Btrfs {
                     Some(data) if get_u64(&data, 0) > 1 => {
                         // Another mapping still refers to it (a punched
                         // extent cut in two): one ref less, the space stays.
-                        let one_inline = data.len() == EXTENT_ITEM_LEN + 1 + 28
-                            && data[24] == EXTENT_DATA_REF_KEY;
+                        let p = crate::squota::data_refs_start(&data);
+                        let one_inline =
+                            data.len() == p + 1 + 28 && data[p] == EXTENT_DATA_REF_KEY;
                         t.update_in_place(EXTENT_TREE, key, |d| {
                             let refs = get_u64(d, 0);
                             put_u64(d, 0, refs - 1);
                             if one_inline {
-                                put_u32(d, 49, get_u32(d, 49).saturating_sub(1));
+                                put_u32(d, p + 25, get_u32(d, p + 25).saturating_sub(1));
                             }
                         })?;
                         false
                     }
-                    Some(_) => {
+                    Some(data) => {
                         t.delete(EXTENT_TREE, key)?;
+                        drop(t);
+                        self.squota_data_freed(&data, len);
+                        t = self.tree();
                         true
                     }
                     None => {

@@ -44,7 +44,7 @@ pub const QGROUP_LIMIT_KEY: u8 = 244;
 pub const QGROUP_RELATION_KEY: u8 = 246;
 /// The simple-quota owner ref (`btrfs quota enable --simple`): not a
 /// reference, skipped when roots are gathered.
-const EXTENT_OWNER_REF_KEY: u8 = 172;
+pub(crate) const EXTENT_OWNER_REF_KEY: u8 = 172;
 
 pub const STATUS_FLAG_ON: u64 = 1 << 0;
 pub const STATUS_FLAG_RESCAN: u64 = 1 << 1;
@@ -114,22 +114,22 @@ pub struct QgroupState {
 }
 
 #[derive(Debug, Clone, Default)]
-struct Qgroup {
-    rfer: u64,
-    excl: u64,
+pub(crate) struct Qgroup {
+    pub(crate) rfer: u64,
+    pub(crate) excl: u64,
     limit: QgroupLimit,
     parents: BTreeSet<u64>,
     members: BTreeSet<u64>,
     /// The info item differs from the counters.
-    dirty: bool,
+    pub(crate) dirty: bool,
 }
 
 /// What a mount keeps while quotas are on.
 #[derive(Debug, Default)]
 pub(crate) struct Quota {
-    flags: u64,
-    enable_gen: u64,
-    groups: BTreeMap<u64, Qgroup>,
+    pub(crate) flags: u64,
+    pub(crate) enable_gen: u64,
+    pub(crate) groups: BTreeMap<u64, Qgroup>,
     /// Extents changed since the last accounting, with the fs-tree roots
     /// that referenced them before the first change (and their size, when
     /// they existed then).
@@ -228,15 +228,13 @@ impl Btrfs {
                 q.groups.get_mut(&parent).unwrap().members.insert(child);
             }
         }
-        // Simple quotas count by owner, not by reference: not kept here.
-        if q.flags & STATUS_FLAG_SIMPLE_MODE != 0 {
-            warn!("btrfs: simple quotas are not kept by this driver; leaving them off");
-            return Ok(());
-        }
+        let simple = q.flags & STATUS_FLAG_SIMPLE_MODE != 0;
         self.quota = Some(Box::new(q));
         // A volume Linux left mid-rescan, or marked inconsistent, is
-        // recounted now: the counters are exact again from here on.
+        // recounted now: the counters are exact again from here on. Simple
+        // quotas are never rescanned: what they count is in the extents.
         if !self.read_only
+            && !simple
             && self.quota_flags() & (STATUS_FLAG_RESCAN | STATUS_FLAG_INCONSISTENT) != 0
         {
             self.quota_rescan()?;
@@ -251,9 +249,24 @@ impl Btrfs {
     /// `btrfs quota enable`: create the quota tree, a level-0 qgroup for
     /// every subvolume, and count them.
     pub fn quota_enable(&mut self) -> Result<()> {
+        self.quota_enable_mode(false)
+    }
+
+    /// `btrfs quota enable --simple`: quotas that count each extent to the
+    /// subvolume that wrote it (its owner) from now on, as Linux's squota:
+    /// a data extent made from here carries an owner ref, a tree block
+    /// counts to the tree it is in, and extents older than the enabling
+    /// generation count to no one.
+    pub fn quota_enable_simple(&mut self) -> Result<()> {
+        self.quota_enable_mode(true)
+    }
+
+    fn quota_enable_mode(&mut self, simple: bool) -> Result<()> {
         self.prepare_mutation()?;
         if self.quota.is_some() {
-            return Ok(());
+            // Linux refuses to switch an enabled volume between the modes.
+            let on_simple = self.quota_flags() & STATUS_FLAG_SIMPLE_MODE != 0;
+            return if on_simple == simple { Ok(()) } else { Err(Error::Invalid) };
         }
         let generation = self.generation;
         if self.tree().root(QUOTA_TREE).is_err() {
@@ -272,7 +285,7 @@ impl Btrfs {
             self.clear_quota_tree()?;
         }
         let mut q = Quota {
-            flags: STATUS_FLAG_ON,
+            flags: STATUS_FLAG_ON | if simple { STATUS_FLAG_SIMPLE_MODE } else { 0 },
             enable_gen: generation,
             status_dirty: true,
             ..Default::default()
@@ -282,7 +295,13 @@ impl Btrfs {
         }
         self.quota = Some(Box::new(q));
         self.write_limit_items_all()?;
-        self.quota_rescan()?;
+        if simple {
+            let flags = self.vol.sb.incompat_flags();
+            self.vol.sb.set_incompat_flags(flags | INCOMPAT_SIMPLE_QUOTA);
+            self.squota_count()?;
+        } else {
+            self.quota_rescan()?;
+        }
         self.commit(true)
     }
 
@@ -301,6 +320,10 @@ impl Btrfs {
             self.tree()
                 .delete(ROOT_TREE, Key::new(QUOTA_TREE, ROOT_ITEM_KEY, 0))?;
             self.roots.remove(&QUOTA_TREE);
+        }
+        let flags = self.vol.sb.incompat_flags();
+        if flags & INCOMPAT_SIMPLE_QUOTA != 0 {
+            self.vol.sb.set_incompat_flags(flags & !INCOMPAT_SIMPLE_QUOTA);
         }
         self.apply_pending()?;
         self.commit(true)
@@ -388,6 +411,14 @@ impl Btrfs {
         }
         if qgroup_level(qgid) == 0 && self.subvolume_ids()?.contains(&qgid) {
             return Err(Error::Busy);
+        }
+        // A simple-quota qgroup still counting extents its subvolume left
+        // behind (shared into another one) would get them back on a free.
+        if self.squota_enable_gen().is_some() && qgroup_level(qgid) == 0 {
+            let g = &self.quota.as_ref().unwrap().groups[&qgid];
+            if g.rfer != 0 || g.excl != 0 {
+                return Err(Error::Busy);
+            }
         }
         for p in parents {
             self.qgroup_relation(qgid, p, false)?;
@@ -602,6 +633,7 @@ impl Btrfs {
     /// BEFORE the change. Nothing with quotas off.
     pub(crate) fn note_extent_touched(&mut self, bytenr: u64) -> Result<()> {
         match self.quota.as_ref() {
+            Some(q) if q.flags & STATUS_FLAG_SIMPLE_MODE != 0 => return Ok(()),
             Some(q) if !q.touched.contains_key(&bytenr) => {}
             _ => return Ok(()),
         }
@@ -710,7 +742,7 @@ impl Btrfs {
 
     /// The qgroups `root` counts in: its level-0 qgroup and every one
     /// above it.
-    fn qgroups_of(q: &Quota, root: u64) -> BTreeSet<u64> {
+    pub(crate) fn qgroups_of(q: &Quota, root: u64) -> BTreeSet<u64> {
         let mut out = BTreeSet::new();
         let mut todo = alloc::vec![qgroupid(0, root)];
         while let Some(id) = todo.pop() {
@@ -768,6 +800,10 @@ impl Btrfs {
         let Some(q) = self.quota.as_mut() else {
             return Err(Error::NotConfigured);
         };
+        // Linux's `EINVAL`: simple quotas have nothing to rescan from.
+        if q.flags & STATUS_FLAG_SIMPLE_MODE != 0 {
+            return Err(Error::Invalid);
+        }
         for g in q.groups.values_mut() {
             g.rfer = 0;
             g.excl = 0;
