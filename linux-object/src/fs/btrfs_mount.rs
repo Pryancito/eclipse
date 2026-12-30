@@ -435,7 +435,9 @@ impl BtrfsMountFs {
         while done < pw.data.len() {
             let n = fs.write(pw.ino, off, &pw.data[done..]).map_err(map_err)?;
             if n == 0 {
-                return Err(FsError::DeviceError);
+                // The code writes nothing only when it found no room: the
+                // disk is full, not broken (generic/015, 027 saw EIO).
+                return Err(FsError::NoDeviceSpace);
             }
             off += n as u64;
             done += n;
@@ -662,7 +664,7 @@ impl INode for BtrfsMountINode {
             });
             return Ok(buf.len());
         }
-        fs.write(self.ino, off, buf).map_err(|e| {
+        let wrote = fs.write(self.ino, off, buf).map_err(|e| {
             zcore_drivers::klog_err!(
                 "btrfs: write ino={} off={:#x} len={} -> {:?}",
                 self.ino,
@@ -671,7 +673,13 @@ impl INode for BtrfsMountINode {
                 e,
             );
             map_err(e)
-        })
+        })?;
+        // Nothing written of a non-empty write: no room (write(2) answers
+        // ENOSPC, not a 0 that a caller would retry for ever).
+        if wrote == 0 {
+            return Err(FsError::NoDeviceSpace);
+        }
+        Ok(wrote)
     }
 
     fn poll(&self) -> Result<PollStatus> {
