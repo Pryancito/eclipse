@@ -125,6 +125,10 @@ pub enum Effect {
     Timer,
 }
 
+/// The shortest period a periodic APIC timer gets (KVM's default
+/// `min_timer_period_us`, 200 us).
+const MIN_PERIODIC_NS: u64 = 200_000;
+
 /// One local APIC.
 #[derive(Clone)]
 pub struct Lapic {
@@ -492,8 +496,10 @@ impl Lapic {
         if self.timer_mode() == 1 {
             // Next round from the deadline, not from now, so the period does
             // not drift; rounds missed while the host was busy are dropped.
+            // A one-shot count turned periodic gets the periodic floor.
             let rounds = (now - start) / period;
-            self.timer = Some((start + rounds * period, period));
+            let next = start + rounds * period;
+            self.timer = Some((next, period.max(MIN_PERIODIC_NS)));
         } else {
             self.timer = None;
         }
@@ -510,9 +516,15 @@ impl Lapic {
         self.timer = if count == 0 || self.timer_mode() == 2 {
             None
         } else {
-            // At least 1 us, as KVM's lower bound against a guest that
-            // programs a period it cannot be given.
-            Some((now, (count * self.divide()).max(1000)))
+            // At least 1 us, and a periodic timer at least 200 us: KVM's
+            // floors (`min_timer_period_us`) against a guest that programs
+            // a period it cannot be given. Without the periodic one a
+            // 1-us timer storms the vCPU, and a guest takes more than one
+            // interrupt where it expects one (kvm-unit-tests svm
+            // reg_corruption counts them up to exactly 10000).
+            let ns = count * self.divide();
+            let floor = if self.timer_mode() == 1 { MIN_PERIODIC_NS } else { 1000 };
+            Some((now, ns.max(floor)))
         };
     }
 
@@ -819,22 +831,40 @@ mod tests {
         let mut l = enabled(0);
         l.write(reg::TDCR, 0x3, 0); // divide by 16
         l.write(reg::LVT_TIMER, (1 << 17) | 0xef, 0);
-        l.write(reg::TMICT, 1000, 0); // 16 us
-        assert_eq!(l.timer_deadline(0), Some(16_000));
-        assert_eq!(l.read(reg::TMCCT, 8_000), 500);
+        l.write(reg::TMICT, 100_000, 0); // 1.6 ms
+        assert_eq!(l.timer_deadline(0), Some(1_600_000));
+        assert_eq!(l.read(reg::TMCCT, 800_000), 50_000);
         let gen = l.timer_gen;
-        assert!(l.timer_fire(gen, 16_500));
-        assert_eq!(l.timer_deadline(16_500), Some(32_000));
-        assert_eq!(l.read(reg::TMCCT, 24_000), 500);
+        assert!(l.timer_fire(gen, 1_650_000));
+        assert_eq!(l.timer_deadline(1_650_000), Some(3_200_000));
+        assert_eq!(l.read(reg::TMCCT, 2_400_000), 50_000);
         // A masked timer still counts but raises nothing.
         l.write(reg::LVT_TIMER, (1 << 17) | LVT_MASKED | 0xef, 0);
         l.ack(0xef);
         l.write(reg::EOI, 0, 0);
-        assert!(!l.timer_fire(gen, 32_000));
+        assert!(!l.timer_fire(gen, 3_200_000));
         assert_eq!(l.deliverable(), None);
         // Writing 0 to TMICT stops it.
-        l.write(reg::TMICT, 0, 40_000);
-        assert_eq!(l.timer_deadline(40_000), None);
+        l.write(reg::TMICT, 0, 4_000_000);
+        assert_eq!(l.timer_deadline(4_000_000), None);
+    }
+
+    #[test]
+    fn a_periodic_timer_runs_no_faster_than_200_us() {
+        let mut l = enabled(0);
+        l.write(reg::TDCR, 0xb, 0); // divide by 1
+        l.write(reg::LVT_TIMER, (1 << 17) | 0xef, 0);
+        l.write(reg::TMICT, 1000, 0); // 1 us asked
+        assert_eq!(l.timer_deadline(0), Some(MIN_PERIODIC_NS));
+        // A one-shot keeps its short count (1 us floor only).
+        l.write(reg::LVT_TIMER, 0xef, 0);
+        l.write(reg::TMICT, 10, 0);
+        assert_eq!(l.timer_deadline(0), Some(1000));
+        // Turned periodic, its next round takes the floor.
+        l.write(reg::LVT_TIMER, (1 << 17) | 0xef, 0);
+        let gen = l.timer_gen;
+        assert!(l.timer_fire(gen, 1000));
+        assert_eq!(l.timer_deadline(1000), Some(1000 + MIN_PERIODIC_NS));
     }
 
     #[test]

@@ -442,6 +442,46 @@ pub fn debugctl_ok(value: u64) -> bool {
     value & !0x3f == 0
 }
 
+/// A WRMSR of one of the MSRs that hold a linear address (LSTAR, CSTAR,
+/// FS_BASE, GS_BASE, KERNEL_GS_BASE): the value must be canonical for the
+/// guest's address width (57 bits with LA57 in its CPUID, else 48), or it
+/// is a #GP (KVM's `is_noncanonical_msr_address`). Any other MSR passes.
+pub fn msr_address_ok(msr: u32, value: u64, la57: bool) -> bool {
+    if !matches!(msr, 0xc000_0082 | 0xc000_0083 | 0xc000_0100..=0xc000_0102) {
+        return true;
+    }
+    let bits = if la57 { 57 } else { 48 };
+    (((value << (64 - bits)) as i64) >> (64 - bits)) as u64 == value
+}
+
+/// A guest's RDMSR (`write` `None`) or WRMSR of a machine-check MSR, as
+/// KVM's `get_msr_mce` / `set_msr_mce` allow it: MCG_CAP is read-only,
+/// MCG_CTL exists only with MCG_CTL_P (and takes 0 or all ones), a bank
+/// past MCG_CAP's count is a #GP, MCi_CTL takes 0 or all ones (bits 10
+/// and 0 aside, for old guests), and MCi_STATUS takes only 0 unless an
+/// AMD guest set HWCR.McStatusWrEn (bit 18). Any other MSR passes.
+pub fn mce_msr_ok(msr: u32, write: Option<u64>, mcg_cap: u64, hwcr: u64, amd: bool) -> bool {
+    match msr {
+        0x179 => write.is_none(),
+        0x17a => true,
+        0x17b => {
+            mcg_cap & (1 << 8) != 0 && write.map_or(true, |v| v == 0 || v == u64::MAX)
+        }
+        0x400..=0x47f => {
+            let off = msr - 0x400;
+            if off / 4 >= (mcg_cap & 0xff) as u32 {
+                return false;
+            }
+            match (off & 3, write) {
+                (0, Some(v)) => v == 0 || v | (1 << 10) | 1 == u64::MAX,
+                (1, Some(v)) => v == 0 || (amd && hwcr & (1 << 18) != 0),
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
+
 /// CPUID.1.EDX as the guest reads it: APIC (bit 9) is clear while
 /// IA32_APIC_BASE has the APIC disabled (`kvm_update_cpuid_runtime`).
 pub fn cpuid1_edx_for_apic_base(edx: u32, apic_base: u64) -> u32 {
@@ -831,6 +871,48 @@ pub fn scale_tsc(tsc: u64, ratio: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mce_msrs_as_kvm() {
+        use super::mce_msr_ok;
+        let cap = 10 | (1 << 8);
+        assert!(mce_msr_ok(0x179, None, cap, 0, false));
+        assert!(!mce_msr_ok(0x179, Some(0), cap, 0, false));
+        assert!(mce_msr_ok(0x17b, Some(u64::MAX), cap, 0, false));
+        assert!(!mce_msr_ok(0x17b, Some(5), cap, 0, false));
+        assert!(!mce_msr_ok(0x17b, None, 10, 0, false));
+        // Bank 9 exists, bank 10 does not.
+        assert!(mce_msr_ok(0x400 + 9 * 4 + 2, Some(1), cap, 0, false));
+        assert!(!mce_msr_ok(0x400 + 10 * 4, None, cap, 0, false));
+        assert!(!mce_msr_ok(0x400 + 10 * 4 + 3, Some(0), cap, 0, false));
+        // CTL: 0 or all ones, bits 10 and 0 may be clear.
+        assert!(mce_msr_ok(0x400, Some(0), cap, 0, false));
+        assert!(mce_msr_ok(0x400, Some(!(1 << 10)), cap, 0, false));
+        assert!(!mce_msr_ok(0x400, Some(0xaaaa_aaaa_aaaa_aaaa), cap, 0, false));
+        // STATUS: 0 only, unless AMD with HWCR bit 18.
+        assert!(!mce_msr_ok(0x401, Some(1), cap, 0, false));
+        assert!(!mce_msr_ok(0x401, Some(1), cap, 1 << 18, false));
+        assert!(mce_msr_ok(0x401, Some(1), cap, 1 << 18, true));
+        assert!(mce_msr_ok(0x401, Some(0), cap, 0, false));
+        assert!(mce_msr_ok(0x10, Some(1), 0, 0, false));
+    }
+
+    #[test]
+    fn msr_address_canonical() {
+        use super::msr_address_ok;
+        let gs = 0xc000_0101;
+        assert!(msr_address_ok(gs, 0x0000_7fff_ffff_f000, false));
+        assert!(msr_address_ok(gs, 0xffff_8000_0000_0000, false));
+        assert!(!msr_address_ok(gs, 0x0000_8000_0000_0000, false));
+        assert!(!msr_address_ok(gs, 0x8000_0000_0000_0000, false));
+        assert!(msr_address_ok(gs, 0x0000_8000_0000_0000, true));
+        assert!(!msr_address_ok(gs, 0x0100_0000_0000_0000, true));
+        for m in [0xc000_0082, 0xc000_0083, 0xc000_0100, 0xc000_0102] {
+            assert!(!msr_address_ok(m, 0x8000_0000_0000_0000, false));
+        }
+        // Not an address MSR: anything goes here.
+        assert!(msr_address_ok(0xc000_0081, 0x8000_0000_0000_0000, false));
+    }
+
     #[test]
     fn svm_pdptes_and_maps() {
         assert!(pae_pdptes_ok(

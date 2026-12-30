@@ -314,6 +314,7 @@ const MSR_PAT: u32 = 0x277;
 const MSR_TSC: u32 = 0x10;
 const MSR_TSC_ADJUST: u32 = 0x3b;
 const MSR_APIC_BASE: u32 = 0x1b;
+const MSR_MCG_CAP: u32 = 0x179;
 const MSR_DEBUGCTL: u32 = 0x1d9;
 const MSR_TSC_AUX: u32 = 0xc000_0103;
 /// AMD TSC_RATIO: L1's TSC scale for L2 (8.32 fixed point), 1.0 at reset.
@@ -674,9 +675,29 @@ impl Vcpu {
         }
     }
 
+    /// The guest's RDMSR / WRMSR of a machine-check MSR is allowed (the
+    /// rest always are here): [`hwvirt::mce_msr_ok`](crate::common::hwvirt::mce_msr_ok)
+    /// with this guest's MCG_CAP, HWCR and CPU vendor.
+    fn mce_ok(&self, msr: u32, write: Option<u64>) -> bool {
+        if !matches!(msr, 0x179..=0x17b | 0x400..=0x47f) {
+            return true;
+        }
+        let cap = self.msrs.get(&MSR_MCG_CAP).copied().unwrap_or(0);
+        let hwcr = self.msrs.get(&0xc001_0015).copied().unwrap_or(0);
+        let amd = self.cpuid_answer(0, 0).1 == 0x6874_7541; // "Auth"
+        crate::common::hwvirt::mce_msr_ok(msr, write, cap, hwcr, amd)
+    }
+
     /// Set an MSR as the guest's `wrmsr` would: `false` when the guest may
     /// not (a #GP for the guest).
     pub fn set_msr(&mut self, msr: u32, value: u64) -> bool {
+        // An address MSR takes only a canonical value: a #GP, never a
+        // value that would fail the next entry or fault the host's own
+        // WRMSR of it (VT-x swaps KERNEL_GS_BASE by hand).
+        let la57 = self.cpuid_answer(7, 0).2 & (1 << 16) != 0;
+        if !crate::common::hwvirt::msr_address_ok(msr, value, la57) {
+            return false;
+        }
         let done = match &mut self.hw {
             Hw::Svm(s) => s.set_msr(msr, value),
             Hw::Vmx(v) => v.set_msr(msr, value),
@@ -1146,7 +1167,8 @@ impl Vcpu {
                 if hv_msr(msr) {
                     return Some(Exit::HvMsr { msr, write: None });
                 }
-                match self.get_msr(msr) {
+                let v = if self.mce_ok(msr, None) { self.get_msr(msr) } else { None };
+                match v {
                     Some(v) => {
                         self.set_reg(Reg::Rax, v & 0xffff_ffff);
                         self.gprs.rdx = v >> 32;
@@ -1170,19 +1192,27 @@ impl Vcpu {
                         write: Some(v),
                     });
                 }
-                let allowed = msr != MSR_APIC_BASE || {
-                    let old = self.msrs.get(&MSR_APIC_BASE).copied().unwrap_or(0);
-                    let x2apic = self.cpuid_answer(1, 0).2 & (1 << 21) != 0;
-                    let maxphy = match self.cpuid_answer(0x8000_0008, 0).0 & 0xff {
-                        0 => 36,
-                        n => n,
-                    };
-                    crate::common::hwvirt::apic_base_write_ok(old, v, x2apic, maxphy)
-                };
+                let allowed = self.mce_ok(msr, Some(v))
+                    && (msr != MSR_APIC_BASE || {
+                        let old = self.msrs.get(&MSR_APIC_BASE).copied().unwrap_or(0);
+                        let x2apic = self.cpuid_answer(1, 0).2 & (1 << 21) != 0;
+                        let maxphy = match self.cpuid_answer(0x8000_0008, 0).0 & 0xff {
+                            0 => 36,
+                            n => n,
+                        };
+                        crate::common::hwvirt::apic_base_write_ok(old, v, x2apic, maxphy)
+                    });
                 if allowed && self.set_msr(msr, v) {
                     self.skip(2);
                     if pv_clock_msr(msr) {
                         return Some(Exit::ClockMsr { msr, value: v });
+                    }
+                    // The caller's APIC follows the base before the next
+                    // entry: a disable and re-enable back to back would
+                    // otherwise look like no change (the xAPIC ID must go
+                    // back to the vCPU's: kvm-unit-tests apic_id).
+                    if msr == MSR_APIC_BASE {
+                        return Some(Exit::Interrupt);
                     }
                 } else {
                     self.inject_gp();
