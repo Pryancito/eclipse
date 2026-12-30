@@ -235,6 +235,25 @@ fn edge_step_rearm(
     now: core::time::Duration,
     rearm: bool,
 ) -> (bool, EdgeState) {
+    // A file whose counter sees every edge it has (`rearm` off) has had
+    // none while the counter stands, whatever its level does now: a bit
+    // that rose without a publication rose on no wait queue the entry is
+    // on (a `/dev/fuse` file attached to its connection after the entry
+    // was taken, which Linux's entry never hears of).
+    if !rearm {
+        if let Some(p) = prev {
+            if p.seq == seq {
+                return (
+                    false,
+                    EdgeState {
+                        seq,
+                        quiet: p.quiet & ready,
+                        since: p.since,
+                    },
+                );
+            }
+        }
+    }
     let quiet = match prev {
         Some(p) if p.seq == seq && (!rearm || now.saturating_sub(p.since) < EDGE_REARM) => {
             p.quiet & ready
@@ -3024,6 +3043,13 @@ mod edge_trigger_tests {
         let (report, st) = edge_step_rearm(Some(st), 4, IN, T0 + EDGE_REARM * 40, false);
         assert!(!report, "a counter that sees every edge needs no insurance");
         let (report, _) = edge_step_rearm(Some(st), 5, IN, T0 + EDGE_REARM * 40, false);
+        assert!(report);
+        // With the counter standing, a bit that rises is no edge either.
+        let err = PollEvents::ERR.bits() as u32;
+        let (_, st) = edge_step_rearm(None, 4, err, T0, false);
+        let (report, _) = edge_step_rearm(Some(st), 4, err | IN, T0, false);
+        assert!(!report);
+        let (report, _) = edge_step_rearm(Some(st), 5, IN, T0, false);
         assert!(report);
     }
 

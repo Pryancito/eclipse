@@ -1021,6 +1021,9 @@ pub enum FsError {
     /// E_SRCH (3): the process the request names is not there -- a pid
     /// written to a cgroup's `cgroup.procs` that no live process has.
     NoSuchProcess,
+    /// An `errno` no other variant names, as the process that serves a
+    /// filesystem said it (FUSE): `ENOTCONN`, `ECONNABORTED`, ... (positive).
+    Errno(i32),
 }
 
 impl fmt::Display for FsError {

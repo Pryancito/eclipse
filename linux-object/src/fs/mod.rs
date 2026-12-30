@@ -28,6 +28,7 @@ mod file;
 mod flagged_fs;
 pub mod flock;
 pub mod freeze;
+pub mod fuse;
 mod fstab_line;
 mod handle_fd;
 pub mod hunter_config;
@@ -395,7 +396,7 @@ lazy_static! {
 }
 
 /// The mounts [`dress_root`] makes on every root it dresses.
-const DRESSED_TARGETS: [&str; 11] = [
+const DRESSED_TARGETS: [&str; 12] = [
     "/",
     "/dev",
     "/dev/shm",
@@ -407,6 +408,7 @@ const DRESSED_TARGETS: [&str; 11] = [
     "/var/cache/apk",
     "/proc",
     "/sys",
+    "/sys/fs/fuse/connections",
 ];
 
 /// Whether [`create_root_fs`] has dressed a root already.
@@ -1756,6 +1758,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     if kvm::KvmDev::available() {
         devfs_mknod(&devfs_root, "kvm", Arc::new(kvm::KvmDev::new()));
     }
+    // `/dev/fuse`: filesystems served by a program (`fuse`).
+    devfs_mknod(&devfs_root, "fuse", Arc::new(fuse::dev::FuseDev::new()));
     // `/dev/net/tun`: TUN and TAP interfaces (`crate::net::tun`).
     match devfs_root.add_dir("net") {
         Ok(net_dir) => {
@@ -2535,6 +2539,15 @@ fn dress_root(
             "sysfs",
             "/sys",
             "sysfs",
+            "rw,nosuid,nodev,noexec,relatime",
+            None,
+        );
+        // `/sys/fs/fuse/connections` is the `fusectl` tree, where
+        // systemd mounts it on Linux.
+        register_mount(
+            "fusectl",
+            "/sys/fs/fuse/connections",
+            "fusectl",
             "rw,nosuid,nodev,noexec,relatime",
             None,
         );
@@ -3650,6 +3663,13 @@ mod auto_root_tests;
 /// `drivers/char/mem.c` puts the position back to 0 and answers 0, whatever
 /// the offset and whence. They checked it as on a file, and a seek to a
 /// negative offset was `EINVAL` (stress-ng `full` failed).
+/// `/dev/random` and `/dev/urandom`: `noop_llseek` answers the position the
+/// file is at and moves nothing, whatever the offset and whence (gVisor
+/// `LseekDevUrandom`: a seek to -10 succeeds).
+pub(crate) fn seeks_nowhere(inode: &dyn INode) -> bool {
+    inode.downcast_ref::<RandomINode>().is_some()
+}
+
 pub(crate) fn seeks_to_zero(inode: &dyn INode) -> bool {
     inode.downcast_ref::<NullINode>().is_some()
         || inode.downcast_ref::<ZeroINode>().is_some()

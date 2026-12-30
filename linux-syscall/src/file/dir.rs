@@ -598,7 +598,16 @@ impl Syscall<'_> {
         // `ENOENT` from that lookup, and RENAME_NOREPLACE's `EEXIST`, the
         // slash rules and the ancestor trap all come before `vfs_rename`
         // asks about either parent's mode (`may_delete`, `may_create`).
-        let new_inode = new_dir_inode.find(new_file_name).ok();
+        // An error a FUSE server answers that lookup with is the rename's,
+        // before Landlock or the modes are asked about (`lookup_one_qstr_excl`).
+        let new_inode = match new_dir_inode.find(new_file_name) {
+            Ok(inode) => Some(inode),
+            Err(FsError::EntryNotFound) => None,
+            Err(e) if linux_object::fs::fuse::is_fuse_inode(&new_dir_inode) => {
+                return Err(e.into())
+            }
+            Err(_) => None,
+        };
         if new_inode.is_none() {
             missing_in_proc(&new_dir_inode)?;
             // The filesystem's lookup refuses a name past `NAME_MAX`
@@ -898,6 +907,16 @@ impl Syscall<'_> {
             linux_object::landlock::access_fs::MAKE_SYM,
         )?;
         proc.check_access(&dir_metadata, 0o3, true)?;
+        // A FUSE server makes a link with its target in one request.
+        if let Some(r) = linux_object::fs::fuse::symlink(
+            &inode,
+            file_name,
+            &alloc::string::String::from_utf8_lossy(&kernel_hal::user_path::path_to_bytes(target)),
+        ) {
+            r?;
+            linux_object::fs::dcache_invalidate_name(&inode, file_name);
+            return Ok(0);
+        }
         let mode = proc.apply_umask(0o777);
         let symlink_inode = inode
             .create(file_name, FileType::SymLink, mode as u32)

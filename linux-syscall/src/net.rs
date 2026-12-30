@@ -601,6 +601,14 @@ pub(crate) fn message_io_cap_for(file_like: &Arc<dyn FileLike>, writing: bool) -
     {
         return super::SYSCALL_IO_MAX.max(1 << 17);
     }
+    // A FUSE request is one read and an answer one write, whole: up to the
+    // largest `max_write` and `max_read` (1 MiB) with their headers.
+    if file_like
+        .downcast_ref::<linux_object::fs::fuse::dev::FuseDevFile>()
+        .is_some()
+    {
+        return (1 << 20) + 4096;
+    }
     let Some(unix) = file_like.downcast_ref::<UnixSocketState>() else {
         return super::SYSCALL_IO_MAX;
     };

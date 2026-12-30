@@ -740,6 +740,9 @@ impl Syscall<'_> {
             }
 
             // `walked` is where the walk ended: what the file is named.
+            // A creation in a FUSE directory is its server's `CREATE`,
+            // which opens the file too: kept until the open takes it.
+            let mut fuse_create = None;
             let (inode, created, walked) = if flags.contains(OpenFlags::CREATE) {
                 // A dangling link names the file to create: the name the walk
                 // goes on with, once one was followed, and how many were.
@@ -759,6 +762,10 @@ impl Syscall<'_> {
                     // Only a name to make needs `w` on the directory: `lookup_open`
                     // keeps `may_o_create`'s error for a name that is not there,
                     // so `O_CREAT` opens one that is, and `O_EXCL` is EEXIST.
+                    // `O_EXCL`: what the server says now, not what was kept.
+                    if flags.contains(OpenFlags::EXCLUSIVE) {
+                        linux_object::fs::fuse::forget_name(&dir_inode, file_name);
+                    }
                     break match dir_inode.find(file_name) {
                         Ok(file_inode) => {
                             if flags.contains(OpenFlags::EXCLUSIVE) {
@@ -833,6 +840,11 @@ impl Syscall<'_> {
                                 proc.create_mode(&dir_metadata, super::dir::create_perm(mode));
                             // `lookup_open`: a directory with no `->create`
                             // (`/proc`, `/sys`) is `EACCES` to `O_CREAT`.
+                            fuse_create = Some(linux_object::fs::fuse::creating(
+                                &dir_inode,
+                                flags.bits() as u32,
+                                proc.umask() as u32,
+                            ));
                             let inode = match dir_inode.create(
                                 file_name,
                                 FileType::File,
@@ -857,12 +869,17 @@ impl Syscall<'_> {
                                 Err(e) => return Err(e.into()),
                             };
                             linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
-                            proc.initialize_created_metadata(
-                                &inode,
-                                Some(&dir_metadata),
-                                create_mode,
-                                false,
-                            )?;
+                            // A FUSE server makes the file as it was asked
+                            // (`CREATE` carries the mode and the caller's
+                            // ids): nothing to set after.
+                            if !linux_object::fs::fuse::is_fuse_inode(&inode) {
+                                proc.initialize_created_metadata(
+                                    &inode,
+                                    Some(&dir_metadata),
+                                    create_mode,
+                                    false,
+                                )?;
+                            }
                             walked.enter(String::from(file_name));
                             (inode, true, walked)
                         }
@@ -1143,6 +1160,23 @@ impl Syscall<'_> {
                 let fd = proc.add_file(tun)?;
                 return Ok(fd.into());
             }
+            // `/dev/fuse`: every open is a file of its own, attached to no
+            // connection until a mount or `FUSE_DEV_IOC_CLONE`.
+            if !flags.is_path() {
+                if let Some(dev) = inode.downcast_ref::<linux_object::fs::fuse::dev::FuseDev>() {
+                    let f = linux_object::fs::fuse::dev::FuseDevFile::new(flags, dev);
+                    let fd = proc.add_file(f)?;
+                    return Ok(fd.into());
+                }
+            }
+            // A FUSE file is opened on its server (`OPEN`), or was by the
+            // `CREATE` that made it.
+            let inode = if flags.is_path() {
+                inode
+            } else {
+                linux_object::fs::fuse::opened(inode, flags.bits() as u32)?
+            };
+            drop(fuse_create);
             let file = File::new(inode, flags, abs_path.clone());
             if let Some(g) = &landlock_allowed {
                 file.set_landlock_grant(g);
@@ -1201,7 +1235,15 @@ impl Syscall<'_> {
         // stale-fd DRM ioctl can be traced to whoever closed it. debug level:
         // closing card0 is normal application behavior (X and every DRM client
         // probe-and-close at startup); available under LOG=debug when hunting.
+        let mut flushed = Ok(());
         if let Ok(f) = proc.get_file_like(fd) {
+            // `filp_close`: a FUSE file's server hears of every close
+            // (`FLUSH`), and its error is the close's.
+            if linux_object::fs::fuse::any_mounted() {
+                if let Some(file) = f.downcast_ref::<File>() {
+                    flushed = linux_object::fs::fuse::flush(&file.inode());
+                }
+            }
             if linux_object::fs::record_lock::posix_ever_taken() {
                 for owner in proc.fd_table_sharers(self.zircon_process().id()) {
                     linux_object::fs::record_lock::release_on_close(&*f, owner);
@@ -1219,6 +1261,7 @@ impl Syscall<'_> {
         }
 
         proc.close_file(fd)?;
+        flushed?;
         Ok(0)
     }
 

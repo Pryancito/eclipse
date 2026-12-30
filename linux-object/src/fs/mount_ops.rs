@@ -427,6 +427,12 @@ pub fn mount_fs(
     {
         return done;
     }
+    if let Some(done) = fuse_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data) {
+        return done;
+    }
+    if let Some(done) = fuse_mount::mount_ctl(&ns, source, &target_norm, fstype, flags, data) {
+        return done;
+    }
 
     // A namespace of its own makes the pseudo-filesystems it is asked for:
     // there is no kernel tree under its paths to stand in for them.
@@ -1847,6 +1853,7 @@ mod move_tests {
 }
 
 mod cgroup_mount;
+mod fuse_mount;
 #[cfg(test)]
 mod mount_tree_tests;
 

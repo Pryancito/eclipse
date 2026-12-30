@@ -395,7 +395,7 @@ pub fn note_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked
     if path.is_empty() || walked.jumped || walked.top() == Some("proc") {
         return;
     }
-    if on_cgroupfs(walked, None) {
+    if on_cgroupfs(walked, None) || on_fuse(walked, None) {
         return;
     }
     // A miss keeps no gates to ask each walker again, as a found entry does,
@@ -481,6 +481,19 @@ fn on_cgroupfs(walked: &Walked, inode: Option<&Arc<dyn INode>>) -> bool {
             .is_some_and(|m| is_cgroup_dev(m.dev))
 }
 
+/// Whether a walk went through a FUSE mount, or ends on one: only its
+/// server knows its names, and for how long they hold (`entry_valid`).
+fn on_fuse(walked: &Walked, inode: Option<&Arc<dyn INode>>) -> bool {
+    if !super::fuse::any_mounted() {
+        return false;
+    }
+    walked
+        .deps
+        .as_ref()
+        .is_some_and(|d| d.iter().any(|(dev, _, _)| super::fuse::conn::is_fuse_dev(dev)))
+        || inode.is_some_and(|i| super::fuse::is_fuse_inode(i))
+}
+
 fn store_found(
     seen: Option<u64>,
     root: &Arc<dyn INode>,
@@ -491,7 +504,7 @@ fn store_found(
     if walked.jumped || walked.top() == Some("proc") {
         return;
     }
-    if on_cgroupfs(walked, Some(inode)) {
+    if on_fuse(walked, Some(inode)) || on_cgroupfs(walked, Some(inode)) {
         return;
     }
     // A walk that did not say what it looked up could never be dropped;

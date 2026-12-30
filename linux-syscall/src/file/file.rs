@@ -978,6 +978,10 @@ impl Syscall<'_> {
         let file_like = proc.get_open_file_like(fd)?;
         if whence == SEEK_DATA || whence == SEEK_HOLE {
             let file = file_like.downcast_ref::<File>().ok_or(LxError::EINVAL)?;
+            // `null_lseek`/`noop_llseek` answer every whence `ksys_lseek` lets by.
+            if file.seek_ignores_offset() {
+                return Ok(file.seek(SeekFrom::Current(0))? as usize);
+            }
             // A pipe or a FIFO has no `llseek` at all, so `vfs_llseek` fails
             // before the `whence` is looked at and all five answer ESPIPE.
             // Asking the file where it is now is how `File::seek` already
@@ -1296,6 +1300,13 @@ impl Syscall<'_> {
         // new end is past `i_size`), and before anything is allocated.
         if grows {
             self.check_fsize_growth(meta.size as u64, end as u64)?;
+        }
+        // A FUSE file's server does it (`FALLOCATE`), or says it cannot.
+        if let Some(res) =
+            linux_object::fs::fuse::fallocate(&file.inode(), mode as u32, offset as u64, len as u64)
+        {
+            res?;
+            return Ok(0);
         }
         // EclipseFS has an extent map: real preallocation, and a punched
         // hole that gives its blocks back instead of a write of zeros.
@@ -2253,6 +2264,9 @@ impl Syscall<'_> {
         // numbers come from `linux_object::fs::ioctl`, which is the one place
         // this kernel writes them: they used to be declared again right here,
         // and a second copy of an ABI number is a copy that can drift.
+        if let Some(res) = super::fown::socket_ioctl(&file_like, proc, request, arg1) {
+            return res;
+        }
         match request {
             // FIONREAD/SIOCINQ: bytes waiting to be read. Legal on sockets and
             // pipes, and answered per object kind (see `FileLike::
@@ -2969,6 +2983,11 @@ impl Syscall<'_> {
         } else {
             proc.lookup_inode_at_by(dirfd, path, follow, walker)?
         };
+        // `fuse_permission` without `default_permissions`: the server says.
+        if let Some(r) = linux_object::fs::fuse::access(&inode, requested as u32 & 7) {
+            r?;
+            return Ok(0);
+        }
         let metadata = inode.metadata()?;
         let verdict = proc.check_access(&metadata, requested, use_effective);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
@@ -3494,27 +3513,8 @@ numeric_enum_macro::numeric_enum! {
     }
 }
 
-/// `struct flock` from `<fcntl.h>` (x86-64/generic 64-bit layout: the i16
-/// pair, 4 bytes padding, two i64s, an i32 and tail padding — 32 bytes).
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Flock {
-    /// F_RDLCK / F_WRLCK / F_UNLCK.
-    pub l_type: i16,
-    /// SEEK_SET / SEEK_CUR / SEEK_END base for `l_start`.
-    pub l_whence: i16,
-    /// The alignment hole before `l_start`, spelt out so `F_GETLK` copies
-    /// zeros out and not kernel stack bytes. Always zeros.
-    pub _pad: [u8; 4],
-    /// Offset relative to `l_whence`.
-    pub l_start: i64,
-    /// Byte count; 0 = to EOF and beyond, negative = the range before start.
-    pub l_len: i64,
-    /// Owner pid, filled in by F_GETLK.
-    pub l_pid: i32,
-    /// Tail padding, zeroed like `_pad`.
-    pub _tail: [u8; 4],
-}
+mod flock_abi;
+pub use flock_abi::Flock;
 
 mod pipe_size;
 mod sync_all;

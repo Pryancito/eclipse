@@ -136,6 +136,7 @@ pub fn lx_to_freebsd(err: LxError) -> i32 {
         LxError::ENETDOWN => bsd::ENETDOWN,
         LxError::ENETUNREACH => bsd::ENETUNREACH,
         LxError::ECONNRESET => bsd::ECONNRESET,
+        LxError::ECONNABORTED => bsd::ECONNABORTED,
         LxError::ENOBUFS => bsd::ENOBUFS,
         LxError::EISCONN => bsd::EISCONN,
         LxError::ENOTCONN => bsd::ENOTCONN,

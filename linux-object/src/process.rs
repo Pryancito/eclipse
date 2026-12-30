@@ -3744,6 +3744,11 @@ impl LinuxProcess {
         mode: u16,
         is_dir: bool,
     ) -> LxResult {
+        // A FUSE server made the node with the caller's ids and the mode it
+        // was asked (in the request): what it says is the node.
+        if crate::fs::fuse::is_fuse_inode(inode) {
+            return Ok(());
+        }
         let creds = self.credentials();
         let mut metadata = inode.metadata()?;
         // `inode_init_owner()`: `inode_fsuid_set()` / `inode_fsgid_set()`,
