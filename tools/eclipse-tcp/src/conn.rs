@@ -18,7 +18,12 @@
 //!   connection, `tcp_incr_quickack`), for every second full segment,
 //!   and otherwise after the delayed-ACK timer (40 ms to 200 ms);
 //! - Nagle's rule as `tcp_nagle_check` has it; an initial congestion
-//!   window of ten segments; slow start and congestion avoidance.
+//!   window of ten segments; CUBIC (or Reno) as `crate::cc` has it;
+//! - SACK both ways, losses found by RACK (or by duplicate ACKs from a
+//!   peer without SACK), proportional rate reduction in recovery, the
+//!   tail loss probe and the RTO's `tcp_enter_loss` (`sender`);
+//! - GSO packets as large as `tcp_tso_autosize` makes them, each saying
+//!   PSH.
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
@@ -28,7 +33,12 @@ use crate::time::{Duration, Instant};
 use crate::wire::{Options, Segment, ACK, FIN, PSH, RST, SYN};
 
 mod fastopen;
+mod rxsack;
+mod sender;
 pub use fastopen::SynAck;
+use sender::{Book, Flags, Timer};
+
+use crate::cc::{Algo, Cc, CubicParams};
 
 /// `TCP_TIMEOUT_INIT`.
 pub const RTO_INIT: Duration = Duration::from_secs(1);
@@ -73,6 +83,17 @@ pub struct Config {
     /// What timestamps of this connection start from (Linux makes it up
     /// per connection, `secure_tcp_ts_off`).
     pub ts_offset: u32,
+    /// `tcp_congestion_control`, and CUBIC's parameters.
+    pub cc: Algo,
+    pub cubic: CubicParams,
+    /// `tcp_early_retrans` 3 or 4: tail loss probes.
+    pub tlp: bool,
+    /// `tcp_dsack`.
+    pub dsack: bool,
+    /// `tcp_reordering`.
+    pub reordering: u32,
+    /// `tcp_min_tso_segs`.
+    pub min_tso_segs: u32,
 }
 
 impl Default for Config {
@@ -90,6 +111,12 @@ impl Default for Config {
             nodelay: false,
             rcv_space: 256 * 1024,
             ts_offset: 0,
+            cc: Algo::Cubic,
+            cubic: CubicParams::default(),
+            tlp: true,
+            dsack: true,
+            reordering: 3,
+            min_tso_segs: 2,
         }
     }
 }
@@ -250,18 +277,9 @@ pub struct Conn {
     peer_mss: u16,
     cwnd: u32,
     ssthresh: u32,
-    dupacks: u32,
-    /// Three duplicate ACKs: the first unacknowledged segment goes again
-    /// before anything new (RFC 5681 section 3.2).
-    fast_rtx: bool,
     /// The end of the last short segment sent (Minshall's Nagle, as
     /// `tcp_minshall_check`).
     snd_sml: Seq,
-    /// ACKed segments toward the next growth in congestion avoidance.
-    cwnd_count: u32,
-    /// What is sent again because of a timeout or a fast retransmit
-    /// until `snd_max` is reached again.
-    recover: Seq,
     // What we receive.
     irs: Seq,
     rcv_nxt: Seq,
@@ -316,6 +334,20 @@ pub struct Conn {
     syn_opts: Options,
     /// A RST to send, then nothing more.
     rst: Option<Out>,
+    /// What was sent and is not acknowledged, and the recovery state.
+    book: Book,
+    cc: Cc,
+    /// The loss probe is to go at the next output.
+    probe_pending: bool,
+    /// The RTO's retransmission of the head is to go.
+    head_due: bool,
+    /// A zero-window probe is to go.
+    probe0_due: bool,
+    /// When data last went (`lsndtime`).
+    lsndtime: Instant,
+    /// The SACK blocks said to the peer, newest first, and a D-SACK.
+    rx_sacks: Vec<(Seq, Seq)>,
+    rx_dsack: Option<(Seq, Seq)>,
     /// Fast Open, of either side ([`fastopen`]).
     fo: fastopen::Fo,
 }
@@ -344,11 +376,7 @@ impl Conn {
             peer_mss: MSS_DEFAULT,
             cwnd: cfg.init_cwnd,
             ssthresh: u32::MAX,
-            dupacks: 0,
-            cwnd_count: 0,
-            fast_rtx: false,
             snd_sml: iss,
-            recover: iss,
             irs: Seq(0),
             rcv_nxt: Seq(0),
             rcv_wscale,
@@ -386,6 +414,22 @@ impl Conn {
             rst: None,
             fo: fastopen::Fo::default(),
             state: State::Closed,
+            book: {
+                let mut b = Book::new(iss);
+                b.reordering = cfg.reordering.max(1);
+                b
+            },
+            cc: {
+                let mut c = Cc::new(cfg.cc, cfg.cubic);
+                c.init(iss, now);
+                c
+            },
+            probe_pending: false,
+            head_due: false,
+            probe0_due: false,
+            lsndtime: now,
+            rx_sacks: Vec::new(),
+            rx_dsack: None,
             cfg,
         }
     }
@@ -466,57 +510,43 @@ impl Conn {
     /// sees the run as one packet sees what Linux's says.
     pub fn output_all(&mut self, now: Instant) -> Vec<Out> {
         let mut outs: Vec<Out> = Vec::new();
-        while let Some(out) = self.output(now) {
-            outs.push(out);
-            if outs.len() > 4096 {
-                break;
-            }
-        }
-        let mss = self.send_mss() as usize;
-        let mut i = 0;
-        while i < outs.len() {
-            // A run: contiguous segments of data, all full but the last,
-            // as much as one GSO packet carries.
-            let mut j = i;
-            let mut bytes = outs[i].len();
-            while j + 1 < outs.len()
-                && outs[j].len() != 0
-                && outs[j].len() == mss
-                && outs[j + 1].len() != 0
-                && outs[j + 1].seq == outs[j].seq + outs[j].len() as u32
-                && outs[j].flags & (FIN | RST | SYN) == 0
-                && bytes + outs[j + 1].len() <= 65535
-            {
-                j += 1;
-                bytes += outs[j].len();
-            }
-            if j > i {
-                outs[j].flags |= PSH;
-            }
-            i = j + 1;
-        }
+        self.output_each(now, |_, o| outs.push(o.clone()));
         outs
+    }
+
+    /// Whether `next` goes in the same GSO packet as `held`, which a
+    /// run of `run` segments and `bytes` bytes ends.
+    fn joins(held: &Out, next: &Out, mss: usize, run: usize, cap: usize, bytes: usize) -> bool {
+        held.len() != 0
+            && held.len() == mss
+            && next.len() != 0
+            && next.seq == held.seq + held.len() as u32
+            && held.flags & (FIN | RST | SYN) == 0
+            && bytes + next.len() <= 65535
+            && run < cap
     }
 
     /// [`output_all`](Self::output_all), each segment given to `f` as it
     /// is made (with the connection, for [`payload_of`](Self::payload_of))
     /// instead of all of them in a vector: one segment held back to know
-    /// whether it ends a run, which gets the PSH.
+    /// whether it ends a run, which gets the PSH. A run is as long as
+    /// Linux's GSO packet would be ([`gso_cap`](Self::gso_cap)).
     pub fn output_each(&mut self, now: Instant, mut f: impl FnMut(&Conn, &Out)) {
         let mss = self.send_mss() as usize;
         let mut pending: Option<Out> = None;
-        let (mut run, mut bytes, mut made) = (0usize, 0usize, 0usize);
-        while let Some(out) = self.output(now) {
+        let (mut run, mut bytes, mut made, mut cap) = (0usize, 0usize, 0usize, 1usize);
+        let mut held_fresh = false;
+        loop {
+            let next_cap = self.gso_cap();
+            let max_before = self.snd_max;
+            let Some(out) = self.output(now) else { break };
+            // Only new data goes in GSO packets that say PSH: a segment
+            // sent again says what it said (`tcp_retransmit_skb`).
+            let fresh = !out.seq.before(max_before);
             made += 1;
             match pending.take() {
                 Some(mut held) => {
-                    let joins = held.len() != 0
-                        && held.len() == mss
-                        && out.len() != 0
-                        && out.seq == held.seq + held.len() as u32
-                        && held.flags & (FIN | RST | SYN) == 0
-                        && bytes + out.len() <= 65535;
-                    if joins {
+                    if fresh && held_fresh && Self::joins(&held, &out, mss, run, cap, bytes) {
                         run += 1;
                         bytes += out.len();
                     } else {
@@ -525,15 +555,18 @@ impl Conn {
                         }
                         run = 1;
                         bytes = out.len();
+                        cap = next_cap;
                     }
                     f(self, &held);
                 }
                 None => {
                     run = 1;
                     bytes = out.len();
+                    cap = next_cap;
                 }
             }
             pending = Some(out);
+            held_fresh = fresh;
             if made > 4096 {
                 break;
             }
@@ -783,7 +816,11 @@ impl Conn {
         }
         if self.rto_at.is_some_and(|t| t <= now) {
             self.rto_at = None;
-            self.on_timeout(now);
+            match self.book.timer {
+                Timer::Rto => self.on_timeout(now),
+                Timer::Reo => self.rack_reo_timeout(now),
+                Timer::Tlp => self.loss_probe_due(now),
+            }
         }
     }
 
@@ -800,28 +837,34 @@ impl Conn {
             return;
         }
         self.retries += 1;
-        self.stats.total_rto += 1;
-        self.backoff += 1;
         self.timed = None;
-        if !matches!(self.state, State::SynSent | State::SynReceived) {
-            // `tcp_enter_loss`: everything in flight is lost.
-            let flight = self.snd_max - self.snd_una;
-            let mss = self.send_mss();
-            self.ssthresh = (flight / mss / 2).max(2);
-            self.cwnd = 1;
-            self.dupacks = 0;
+        if matches!(self.state, State::SynSent | State::SynReceived) && self.snd_una == self.iss {
+            // The SYN (or SYN-ACK) again.
+            self.stats.total_rto += 1;
+            self.backoff += 1;
+            self.snd_nxt = self.snd_una;
+            return;
         }
-        self.recover = self.snd_max;
-        self.snd_nxt = self.snd_una;
-        let _ = now;
+        if self.book.skbs.is_empty() {
+            // Nothing in flight: the window is shut, and a probe asks
+            // whether it opened (`tcp_probe_timer`).
+            if self.send_queue() > 0 || self.fin_queued {
+                self.probe0_due = true;
+                self.backoff += 1;
+                self.arm_rto(now);
+            }
+            return;
+        }
+        // `tcp_retransmit_timer`.
+        self.stats.total_rto += 1;
+        self.enter_loss(now);
+        self.backoff += 1;
+        self.arm_rto(now);
     }
 
     fn arm_rto(&mut self, now: Instant) {
-        let rto = self
-            .rto
-            .saturating_mul(1 << self.backoff.min(16))
-            .min(RTO_MAX);
-        self.rto_at = Some(now + rto);
+        self.book.timer = Timer::Rto;
+        self.rto_at = Some(now + self.backed_off_rto());
     }
 
     /// A segment for this connection arrived at `now`.
@@ -905,8 +948,7 @@ impl Conn {
             self.backoff = 0;
             self.retries = 0;
             if let Some((_, sent)) = self.timed.take() {
-                self.rtt.sample(now - sent);
-                self.rto = self.rtt.rto();
+                self.syn_rtt(now - sent);
             } else if let Some((_, ecr)) = seg.options.timestamp.filter(|_| self.ts_ok) {
                 self.sample_ts(ecr, now);
             }
@@ -965,8 +1007,13 @@ impl Conn {
         if !self.acceptable(seg) {
             if !seg.has(RST) {
                 // RFC 9293: an unacceptable segment is answered with an
-                // ACK, and dropped.
+                // ACK, and dropped; what came again is D-SACKed
+                // (`tcp_send_dupack`).
                 self.ack_now = true;
+                let end = seg.seq + seg.seq_len();
+                if seg.seq_len() > 0 && seg.seq.before(self.rcv_nxt) {
+                    self.dsack_set(seg.seq, end.min(self.rcv_nxt));
+                }
             }
             return;
         }
@@ -1034,17 +1081,39 @@ impl Conn {
             self.ack_now = true;
             return;
         }
+        let prior_una = self.snd_una;
+        let mut flag = Flags {
+            data: !seg.payload.is_empty(),
+            ..Flags::default()
+        };
+        if ack.before(prior_una) {
+            self.ack_sender(seg, prior_una, flag, now);
+            return;
+        }
+        // `tcp_ack_update_window`.
         let wnd = (seg.window as u32) << self.snd_wscale;
-        if self.snd_wl1.before(seg.seq) || (self.snd_wl1 == seg.seq && !self.snd_wl2.after(ack)) {
+        if ack.after(self.snd_una)
+            || seg.seq.after(self.snd_wl1)
+            || (seg.seq == self.snd_wl1 && (wnd > self.snd_wnd || wnd == 0))
+        {
+            flag.win_update = true;
             self.snd_wnd = wnd;
             self.snd_wl1 = seg.seq;
             self.snd_wl2 = ack;
         }
         if ack.after(self.snd_una) {
+            flag.una_advanced = true;
             let mut acked = ack - self.snd_una;
             // The SYN's place.
             if self.snd_una == self.iss {
                 acked -= 1;
+                flag.syn_acked = true;
+                if let Some((end, sent)) = self.timed {
+                    if !end.after(ack) && self.retries == 0 {
+                        self.timed = None;
+                        self.syn_rtt(now - sent);
+                    }
+                }
             }
             let fin_acked = self.fin_queued && ack == self.fin_seq() + 1;
             let data = (acked as usize).min(self.tx.len());
@@ -1056,34 +1125,19 @@ impl Conn {
             if self.snd_nxt.before(ack) {
                 self.snd_nxt = ack;
             }
-            // RTT: from the timestamp echoed, else from the timed segment
-            // if it was not sent again (Karn).
-            if let Some((_, ecr)) = seg.options.timestamp.filter(|_| self.ts_ok) {
-                if ecr != 0 {
-                    self.sample_ts(ecr, now);
-                }
-            } else if let Some((end, sent)) = self.timed {
-                if !end.after(ack) {
-                    self.timed = None;
-                    self.rtt.sample(now - sent);
-                    self.rto = self.rtt.rto();
-                }
-            }
-            self.backoff = 0;
             self.retries = 0;
-            if acked > 0 {
-                // Not for the SYN's place.
-                self.grow_cwnd(acked);
-            }
-            self.dupacks = 0;
+            self.probe0_due = false;
             if data > 0 {
                 self.events.push(Event::Acked(data as u32));
             }
-            self.rto_at = if self.snd_una == self.snd_max {
-                None
-            } else {
-                Some(now + self.rto)
-            };
+            self.ack_sender(seg, prior_una, flag, now);
+            if self.book.skbs.is_empty() && self.snd_una == self.snd_max {
+                self.backoff = 0;
+                self.rto_at = None;
+                self.book.timer = Timer::Rto;
+            } else if self.rto_at.is_none() {
+                self.rearm_rto(now);
+            }
             if fin_acked {
                 match self.state {
                     State::FinWait1 => self.state = State::FinWait2,
@@ -1095,45 +1149,18 @@ impl Conn {
                     _ => {}
                 }
             }
-        } else if ack == self.snd_una
-            && seg.payload.is_empty()
-            && !seg.has(FIN)
-            && self.snd_max.after(self.snd_una)
-            && wnd == self.snd_wnd
-        {
-            // A duplicate ACK (RFC 5681 section 2).
-            self.dupacks += 1;
-            if self.dupacks == 3 {
-                let flight = self.snd_max - self.snd_una;
-                let mss = self.send_mss();
-                self.ssthresh = (flight / mss / 2).max(2);
-                self.cwnd = self.ssthresh + 3;
-                self.recover = self.snd_max;
-                self.fast_rtx = true;
-                self.timed = None;
-            } else if self.dupacks > 3 {
-                self.cwnd += 1;
-            }
+        } else if self.snd_max.after(self.snd_una) || !self.book.skbs.is_empty() {
+            self.ack_sender(seg, prior_una, flag, now);
         }
     }
 
-    fn grow_cwnd(&mut self, acked: u32) {
-        let mss = self.send_mss();
-        let segs = acked.div_ceil(mss).max(1);
-        if self.dupacks >= 3 {
-            // The end of fast recovery: down to ssthresh.
-            self.cwnd = self.ssthresh;
-            return;
-        }
-        if self.cwnd < self.ssthresh {
-            self.cwnd += segs;
-        } else {
-            // Congestion avoidance: about one segment a round trip.
-            self.cwnd_count += segs;
-            if self.cwnd_count >= self.cwnd {
-                self.cwnd_count = 0;
-                self.cwnd += 1;
-            }
+    /// The round trip of the handshake (`tcp_synack_rtt_meas`).
+    fn syn_rtt(&mut self, d: Duration) {
+        self.rtt.sample(d);
+        self.rto = self.rtt.rto();
+        let us = d.micros().max(1);
+        if self.book.min_rtt_us == 0 || us < self.book.min_rtt_us {
+            self.book.min_rtt_us = us;
         }
     }
 
@@ -1157,6 +1184,8 @@ impl Conn {
         if !payload.is_empty() {
             // What was already had is cut off the front.
             if seq.before(self.rcv_nxt) {
+                let had = (seq + payload.len() as u32).min(self.rcv_nxt);
+                self.dsack_set(seq, had);
                 let skip = (self.rcv_nxt - seq) as usize;
                 if skip >= payload.len() {
                     payload = &[];
@@ -1176,6 +1205,7 @@ impl Conn {
             .then(|| seg.seq + seg.has(SYN) as u32 + seg.payload.len() as u32);
         if seq == self.rcv_nxt {
             if !payload.is_empty() {
+                let holes = !self.ooo.is_empty();
                 self.measure_rcv_mss(payload.len());
                 self.rx.extend(payload);
                 self.rcv_nxt = self.rcv_nxt + payload.len() as u32;
@@ -1192,8 +1222,13 @@ impl Conn {
                         self.rcv_nxt = self.rcv_nxt + (bytes.len() - skip) as u32;
                     }
                 }
+                self.sack_remove();
                 self.events.push(Event::Readable);
                 self.data_arrived(payload.len(), now);
+                if holes {
+                    // RFC 5681 4.2: a filled hole is acknowledged at once.
+                    self.ack_now = true;
+                }
             }
             if fin_at == Some(self.rcv_nxt) && !self.fin_received {
                 self.fin_received = true;
@@ -1212,10 +1247,29 @@ impl Conn {
             }
         } else if seq.after(self.rcv_nxt) && !payload.is_empty() {
             // Out of order: kept, and a duplicate ACK at once (RFC 5681).
-            self.ooo.entry(seq.0).or_insert_with(|| payload.to_vec());
+            let end = seq + payload.len() as u32;
+            let had = self.ooo.iter().any(|(&at, b)| {
+                let at = Seq(at);
+                !at.after(seq) && !(at + b.len() as u32).before(end)
+            });
+            if had {
+                self.dsack_set(seq, end);
+            } else {
+                let longer = self
+                    .ooo
+                    .get(&seq.0)
+                    .map_or(true, |b| b.len() < payload.len());
+                if longer {
+                    self.ooo.insert(seq.0, payload.to_vec());
+                }
+            }
+            self.sack_new_ofo(seq, end);
             self.ack_now = true;
         } else if seg.seq_len() > 0 {
             // All of it had already arrived: an ACK says so.
+            if !payload.is_empty() {
+                self.dsack_set(seg.seq, seg.seq + seg.payload.len() as u32);
+            }
             self.ack_now = true;
         }
     }
@@ -1355,6 +1409,10 @@ impl Conn {
         if self.snd_max.before(self.snd_nxt) {
             self.snd_max = self.snd_nxt;
         }
+        if let Some(last) = self.book.skbs.back() {
+            // A Fast Open child's data stays where it went.
+            self.snd_nxt = self.snd_nxt.max(last.end);
+        }
         if self.backoff == 0 && self.timed.is_none() {
             self.timed = Some((self.iss + 1, now));
         }
@@ -1381,6 +1439,7 @@ impl Conn {
         if self.ts_ok {
             options.timestamp = Some((self.tsval(now), self.ts_recent));
         }
+        options.sack = self.sack_blocks();
         let window = self.window_field(false);
         self.ack_now = false;
         self.delack_at = None;
@@ -1398,8 +1457,8 @@ impl Conn {
         }
     }
 
-    /// The next segment of data (or the FIN), as much as the windows and
-    /// Nagle allow.
+    /// The next segment of data (or the FIN): a lost one again, else a
+    /// new one, as much as the windows and Nagle allow.
     fn data_out(&mut self, now: Instant) -> Option<Out> {
         // A Fast Open child sends before the handshake is done, once its
         // SYN-ACK went (`tcp_passive_fastopen`).
@@ -1416,45 +1475,76 @@ impl Conn {
         {
             return None;
         }
-        let mss = self.send_mss();
-        if self.fast_rtx {
-            self.fast_rtx = false;
-            return self.fast_retransmit(now, mss);
+        if let Some(out) = self.retransmit_out(now) {
+            return Some(out);
         }
+        if self.probe_pending {
+            if let Some(out) = self.loss_probe_out(now) {
+                return Some(out);
+            }
+        }
+        if let Some(out) = self.new_data_out(now, false, false) {
+            return Some(out);
+        }
+        if self.probe0_due {
+            self.probe0_due = false;
+            // `tcp_write_wakeup`: what of the next segment the window
+            // takes, else (`tcp_xmit_probe_skb`) an old sequence, which
+            // the peer answers with its window.
+            if let Some(out) = self.new_data_out(now, true, true) {
+                return Some(out);
+            }
+            return Some(self.ack_out(now, self.snd_una - 1, 0, Vec::new()));
+        }
+        None
+    }
+
+    /// The next segment of new data (or the FIN). A `probe` goes
+    /// whatever the congestion window and Nagle say, and a `partial` one
+    /// with what of a segment the peer's window takes.
+    fn new_data_out(&mut self, now: Instant, probe: bool, partial: bool) -> Option<Out> {
+        let mss = self.send_mss();
         // Where in `tx` the next byte to send is.
-        let base = self.snd_una + (self.snd_una == self.iss) as u32;
+        let base = self.data_start();
         let off = if self.snd_nxt.before(base) {
             0
         } else {
             (self.snd_nxt - base) as usize
         };
         let unsent = self.tx.len().saturating_sub(off);
-        let in_flight = self.snd_nxt - self.snd_una;
-        let cwnd_bytes = self.cwnd.saturating_mul(mss);
-        let wnd = self.snd_wnd.min(cwnd_bytes);
-        let room = wnd.saturating_sub(in_flight) as usize;
         let fin_due = self.fin_queued && self.snd_nxt == self.fin_seq();
-        let retransmit = self.snd_nxt.before(self.snd_max);
         if unsent == 0 && !fin_due {
             return None;
         }
-        let mut len = unsent.min(mss as usize).min(room);
-        if retransmit {
-            // What was sent before goes again as it was cut, one segment
-            // at a time.
-            len = len.min((self.snd_max - self.snd_nxt) as usize);
-        }
-        if len == 0 && !(fin_due && unsent == 0) {
-            if unsent > 0 && self.snd_wnd == 0 && self.rto_at.is_none() {
-                // The peer's window is shut: probe it later (persist).
-                self.rto_at = Some(now + self.rto);
-            }
+        if !probe && self.book.in_flight() >= self.cwnd {
+            self.book.is_cwnd_limited = true;
             return None;
         }
+        let wnd_end = self.snd_una + self.snd_wnd;
+        let room = if wnd_end.after(self.snd_nxt) {
+            (wnd_end - self.snd_nxt) as usize
+        } else {
+            0
+        };
+        let mut len = unsent.min(mss as usize);
+        if len > room {
+            // `tcp_snd_wnd_test`: a segment goes whole into the window or
+            // waits; a probe takes what fits.
+            if !partial || room == 0 {
+                if self.book.skbs.is_empty() && self.rto_at.is_none() {
+                    // Nothing in flight to bring an ACK: the persist
+                    // timer (`tcp_check_probe_timer`).
+                    self.arm_rto(now);
+                }
+                return None;
+            }
+            len = room;
+        }
+        let in_flight = self.snd_nxt - self.snd_una;
         // Nagle (`tcp_nagle_check` with Minshall's rule): a short
         // segment waits while another short one is unacknowledged, unless
         // it is the last before the FIN or NODELAY.
-        if !retransmit
+        if !probe
             && len < mss as usize
             && len == unsent
             && !self.cfg.nodelay
@@ -1476,58 +1566,39 @@ impl Conn {
             flags |= FIN;
         }
         let end = seq + len as u32 + with_fin as u32;
-        if self.timed.is_none() && !retransmit && end.after(seq) {
-            self.timed = Some((end, now));
-        }
         if len < mss as usize {
             self.snd_sml = end;
         }
+        let was_empty = self.book.skbs.is_empty();
+        if self.book.in_flight() == 0 {
+            let idle = (now - self.lsndtime).millis() as u32;
+            self.cc.tx_start(idle, now);
+        }
+        self.record_sent(seq, end, with_fin, flags & PSH != 0, now);
+        self.lsndtime = now;
         self.snd_nxt = end;
         if self.snd_max.before(end) {
             self.snd_max = end;
         }
-        if self.rto_at.is_none() {
-            self.arm_rto(now);
+        // `tcp_event_new_data_sent`, then the loss probe.
+        if was_empty || self.rto_at.is_none() || self.book.timer == Timer::Tlp {
+            self.rearm_rto(now);
+        }
+        if !probe {
+            self.schedule_loss_probe(now, false);
+            let limited = self.book.in_flight() >= self.cwnd;
+            self.cwnd_validate(limited);
         }
         // `tcp_event_data_sent`: new data within the ACK timeout of the
         // last that arrived is an answer, and the connection interactive
         // (`tcp_pingpong_thresh` 1): its ACKs wait to go with the next
         // answer instead of each going alone.
         let answers = self.lrcvtime.is_some_and(|t| now - t < self.ato);
-        if len > 0 && !retransmit && !self.pingpong && answers {
+        if len > 0 && !self.pingpong && answers {
             self.pingpong = true;
         }
         let mut out = self.ack_out(now, seq, flags, payload);
         out.data = data;
-        Some(out)
-    }
-}
-
-impl Conn {
-    /// The first unacknowledged segment again, `snd_nxt` left where it is.
-    fn fast_retransmit(&mut self, now: Instant, mss: u32) -> Option<Out> {
-        let seq = self.snd_una;
-        let data = (self.tx.len())
-            .min(mss as usize)
-            .min((self.snd_max - seq) as usize);
-        let (payload, by_ref) = self.payload(0, data);
-        let mut flags = if data > 0 && self.pushes(seq + data as u32) {
-            PSH
-        } else {
-            0
-        };
-        if self.fin_queued
-            && seq + data as u32 == self.fin_seq()
-            && self.snd_max.after(seq + data as u32)
-        {
-            flags |= FIN;
-        }
-        if data == 0 && flags & FIN == 0 {
-            return None;
-        }
-        self.arm_rto(now);
-        let mut out = self.ack_out(now, seq, flags, payload);
-        out.data = by_ref;
         Some(out)
     }
 }
@@ -1570,6 +1641,10 @@ pub struct Info {
     pub snd_mss: u32,
     pub rcv_mss: u32,
     pub unacked: u32,
+    pub sacked: u32,
+    pub lost: u32,
+    pub retrans: u32,
+    pub reord_seen: u32,
     pub last_data_sent: u32,
     pub last_data_recv: u32,
     pub last_ack_recv: u32,
@@ -1619,12 +1694,7 @@ impl Conn {
             | (self.sack_ok as u8) << 1
             | (self.ws_ok as u8) << 2
             | (self.fo.syn_data_acked as u8) << 5;
-        let sent = self.snd_una.before(self.snd_nxt);
-        let in_flight = if sent {
-            (self.snd_nxt - self.snd_una).div_ceil(self.send_mss())
-        } else {
-            0
-        };
+        let in_flight = self.book.packets_out();
         let notsent = {
             let base = self.data_start();
             let off = if self.snd_nxt.before(base) {
@@ -1637,13 +1707,7 @@ impl Conn {
         let st = &self.stats;
         Info {
             state,
-            ca_state: if self.dupacks >= 3 {
-                3
-            } else if self.backoff > 0 {
-                4
-            } else {
-                0
-            },
+            ca_state: self.book.ca as u8,
             retransmits: self.retries.min(255) as u8,
             backoff: self.backoff.min(255) as u8,
             options,
@@ -1662,6 +1726,10 @@ impl Conn {
             snd_mss: self.send_mss(),
             rcv_mss: self.rcv_mss as u32,
             unacked: in_flight,
+            sacked: self.book.sacked_out,
+            lost: self.book.lost_out,
+            retrans: self.book.retrans_out,
+            reord_seen: self.book.reord_seen,
             last_data_sent: since(st.last_data_sent),
             last_data_recv: since(st.last_data_recv),
             last_ack_recv: since(st.last_ack_recv),
@@ -1672,7 +1740,7 @@ impl Conn {
             snd_ssthresh: self.ssthresh.min(0x7fff_ffff),
             snd_cwnd: self.cwnd,
             advmss: self.cfg.mss as u32 - if self.ts_ok { TS_LEN as u32 } else { 0 },
-            reordering: 3,
+            reordering: self.book.reordering,
             rcv_space: self.rcv_space.min(initial_window(&self.cfg)),
             total_retrans: st.total_retrans,
             bytes_acked: st.bytes_acked,
@@ -1729,9 +1797,9 @@ impl Info {
                 self.snd_mss,
                 self.rcv_mss,
                 self.unacked,
-                0,
-                0,
-                0,
+                self.sacked,
+                self.lost,
+                self.retrans,
                 0,
                 self.last_data_sent,
                 0,
@@ -1776,7 +1844,10 @@ impl Info {
         u32s(&mut b, &[self.delivered, 0]);
         u64s(&mut b, &[self.bytes_sent, self.bytes_retrans]);
         // dsack_dups, reord_seen, rcv_ooopack.
-        u32s(&mut b, &[0, 0, 0, self.snd_wnd, self.rcv_wnd, 0]);
+        u32s(
+            &mut b,
+            &[0, self.reord_seen, 0, self.snd_wnd, self.rcv_wnd, 0],
+        );
         b.extend_from_slice(&self.total_rto.to_ne_bytes());
         b.extend_from_slice(&0u16.to_ne_bytes());
         u32s(&mut b, &[0]);

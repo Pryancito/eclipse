@@ -64,12 +64,6 @@ impl LinuxProcess {
         }
     }
 
-    /// Whether this process is a zombie a `wait*` may collect, or already
-    /// collected: what a pidfd of it says `POLLIN` for.
-    pub fn exit_handed_over(&self) -> bool {
-        self.exit_stage.0.load(Ordering::Acquire) >= ZOMBIE
-    }
-
     /// Have `bus` told `READABLE` when this process becomes a zombie.
     /// `false`, and nothing kept, when it already is one.
     pub fn watch_exit_handover(&self, bus: Weak<lock::Mutex<crate::sync::EventBus>>) -> bool {
