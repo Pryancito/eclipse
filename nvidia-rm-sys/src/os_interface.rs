@@ -20,7 +20,7 @@ use crate::types::*;
 use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::boxed::Box;
 use alloc::string::String;
-use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use lock::Mutex;
 
 // ---------------------------------------------------------------------
@@ -78,6 +78,18 @@ const MAX_SANE_TOTAL: usize = 256 * 1024 * 1024;
 /// second free is refused even when the first word still reads like a size.
 const LIVE: usize = 0x4543_4c49_5053_4521;
 
+/// Bytes of the kernel heap the RM holds through [`os_alloc_mem`] (and
+/// `nvkms_alloc`, which goes through it), headers included. Nothing charges
+/// them to a process: a CUDA context, a Vulkan device or a GL context costs
+/// the RM bookkeeping that is no program's kernel memory, so a heap refused
+/// "into its reserve" names the RM only through this.
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// What [`HELD`] counts now.
+pub fn rm_heap_bytes() -> usize {
+    HELD.load(Ordering::Relaxed)
+}
+
 #[no_mangle]
 pub extern "C" fn os_alloc_mem(p_address: *mut *mut c_void, size: NvU64) -> NV_STATUS {
     if p_address.is_null() {
@@ -127,6 +139,7 @@ pub extern "C" fn os_alloc_mem(p_address: *mut *mut c_void, size: NvU64) -> NV_S
         (raw as *mut usize).add(1).write(LIVE);
         *p_address = raw.add(HEADER_PAD) as *mut c_void;
     }
+    HELD.fetch_add(total, Ordering::Relaxed);
     NV_OK
 }
 
@@ -168,6 +181,7 @@ pub extern "C" fn os_free_mem(p_address: *mut c_void) {
             return;
         }
         (raw as *mut usize).add(1).write(0);
+        HELD.fetch_sub(total, Ordering::Relaxed);
         let layout = Layout::from_size_align_unchecked(total, ALLOC_ALIGN);
         dealloc(raw, layout);
     }
