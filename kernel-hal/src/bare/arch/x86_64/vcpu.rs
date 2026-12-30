@@ -2047,6 +2047,10 @@ mod svm {
         /// L1's TSC_RATIO for L2 (8.32 fixed point): not 1.0, L2's RDTSC
         /// and RDTSCP exit, to be scaled here (no TSC scaling under us).
         tsc_ratio: u64,
+        /// L1's PAUSE filter count, and PAUSEs left before the exit (on a
+        /// host without the filter).
+        pause_filter: u16,
+        pause_left: u16,
         /// L1's V_INTR_MASKING: its own IF (at VMRUN) masks its interrupts.
         vintr_masking: bool,
         /// Intercepts (words 4 and 5) of instructions the guest's CPUID
@@ -2063,6 +2067,11 @@ mod svm {
         /// L1 turned on vNMI for L2: V_NMI_PENDING / V_NMI_BLOCKING in
         /// VMCB02 are ours to act on (an NMI in, blocking until L2's IRET).
         vnmi: bool,
+    }
+
+    /// The host's PAUSE filter (CPUID 0x8000000A EDX bit 10).
+    fn host_pause_filter() -> bool {
+        core::arch::x86_64::__cpuid(0x8000_000a).edx & (1 << 10) != 0
     }
 
     extern "C" {
@@ -2490,6 +2499,25 @@ mod svm {
             self.flush = true;
         }
 
+        /// An L2 PAUSE that L1 intercepts with a PAUSE filter, on a host
+        /// without one: counted, and let through (`true`) until the count
+        /// runs out. (L1's threshold needs the hardware's: a gap of a few
+        /// cycles cannot be told from the cost of our own exit.)
+        fn pause_filtered(&mut self) -> bool {
+            let Some(n) = self.nested.as_mut() else {
+                return false;
+            };
+            if host_pause_filter() || n.l1.misc[0] & (1 << 23) == 0 || n.pause_filter == 0 {
+                return false;
+            }
+            n.pause_left = n.pause_left.saturating_sub(1);
+            if n.pause_left != 0 {
+                return true;
+            }
+            n.pause_left = n.pause_filter;
+            false
+        }
+
         /// L1's TSC_RATIO for the L2 that runs (1.0 otherwise).
         pub(super) fn l2_tsc_ratio(&self) -> u64 {
             match (&self.nested, self.l2) {
@@ -2615,6 +2643,11 @@ mod svm {
             let info1 = self.r64(EXITINFO1);
             let info2 = self.r64(EXITINFO2);
             let own = code == EXIT_VINTR && self.own_window;
+            // L1's PAUSE filter for L2 (done here: none under us).
+            if code == 0x77 && self.l2 && !self.skip_l1 && !own && self.pause_filtered() {
+                self.skip(2);
+                return Raw::Again;
+            }
             if let (Some(n), true, false, false) = (&self.nested, self.l2, self.skip_l1, own) {
                 // L1's maps are in its memory: the caller looks.
                 match code {
@@ -2991,6 +3024,8 @@ mod svm {
                 msrpm: rd64(v12, MSRPM_BASE) & !0xfff,
                 tsc_offset: rd64(v12, TSC_OFFSET),
                 tsc_ratio,
+                pause_filter: (rd32(v12, 0x3c) >> 16) as u16,
+                pause_left: (rd32(v12, 0x3c) >> 16) as u16,
                 vintr_masking: rd32(v12, V_INTR) & (1 << 24) != 0,
                 absent,
                 l1_virq: rd32(v12, V_INTR) & (1 << 8) != 0,
@@ -3019,6 +3054,10 @@ mod svm {
                 l1.misc[0] | (rd32(s, INTERCEPT_MISC1) & !(MISC1_VINTR | MISC1_IRET)),
             );
             put32(d, INTERCEPT_MISC2, l1.misc[1] | MISC2 | absent[0]);
+            // L1's PAUSE filter count and threshold, on a host with them.
+            if host_pause_filter() {
+                put32(d, 0x3c, rd32(v12, 0x3c));
+            }
             // A scaled TSC for L2: its RDTSC and RDTSCP come here.
             if tsc_ratio != super::TSC_RATIO_ONE {
                 let m1 = rd32(d, INTERCEPT_MISC1);
