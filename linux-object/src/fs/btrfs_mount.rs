@@ -273,6 +273,13 @@ pub struct BtrfsMountFs {
     /// `st_dev` of every file of this mount: an anonymous device of its
     /// own, as EclipseFS's (see there).
     dev: usize,
+    /// How many inode objects of each inode number are alive: an inode
+    /// that loses its last name while one is (an open file) stays, as an
+    /// orphan, until the last goes (`Btrfs::set_open_check`).
+    live: Arc<Mutex<BTreeMap<u64, usize>>>,
+    /// Inode numbers whose last object went, for `reap` to tell the code:
+    /// an object can go while the code's lock is held, so not at once.
+    let_go: Mutex<Vec<u64>>,
 }
 
 /// Pending tail of buffered, not-yet-committed writes for a single inode.
@@ -367,6 +374,11 @@ impl BtrfsMountFs {
         );
         let mut fs = Btrfs::mount(adapter, read_only).map_err(map_err)?;
         fs.set_clock(wall_clock);
+        let live: Arc<Mutex<BTreeMap<u64, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let seen = live.clone();
+        fs.set_open_check(alloc::boxed::Box::new(move |ino| {
+            seen.lock().contains_key(&ino)
+        }));
         // Auto-expand to the partition size (the installer writes a small
         // image onto a larger partition and relies on this).
         if !read_only {
@@ -382,6 +394,8 @@ impl BtrfsMountFs {
             dir_cache: Mutex::new(BTreeMap::new()),
             write_buf: Mutex::new(None),
             dev: rcore_fs::vfs::anon_dev(),
+            live,
+            let_go: Mutex::new(Vec::new()),
         });
         *arc.this.lock() = Arc::downgrade(&arc);
         Ok(arc)
@@ -391,7 +405,22 @@ impl BtrfsMountFs {
         self.this.lock().upgrade().expect("BtrfsMountFs dropped")
     }
 
+    /// Tell the code of the inodes whose last object went: an orphan among
+    /// them is purged now.
+    fn reap(&self, fs: &mut Btrfs) {
+        let gone = core::mem::take(&mut *self.let_go.lock());
+        for ino in gone {
+            if self.live.lock().contains_key(&ino) {
+                continue;
+            }
+            if let Err(e) = fs.set_open(ino, false) {
+                warn!("btrfs: freeing unlinked inode {} failed: {:?}", ino, e);
+            }
+        }
+    }
+
     fn inode(&self, ino: u64) -> Arc<BtrfsMountINode> {
+        *self.live.lock().entry(ino).or_insert(0) += 1;
         Arc::new(BtrfsMountINode {
             fs: self.arc(),
             ino,
@@ -405,6 +434,7 @@ impl BtrfsMountFs {
         }
         let entries = {
             let mut fs = self.inner.lock();
+            self.reap(&mut fs);
             let entries = fs.readdir(dir).map_err(map_err)?;
             let mut cached = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -483,6 +513,7 @@ impl BtrfsMountFs {
 impl FileSystem for BtrfsMountFs {
     fn sync(&self) -> Result<()> {
         let mut fs = self.inner.lock();
+        self.reap(&mut fs);
         self.flush_any(&mut fs)?;
         fs.sync().map_err(map_err)
     }
@@ -505,6 +536,27 @@ impl FileSystem for BtrfsMountFs {
             ffree: 0,
             namemax: 255,
             ftype: rcore_fs::vfs::BTRFS_SUPER_MAGIC,
+        }
+    }
+}
+
+impl Drop for BtrfsMountINode {
+    fn drop(&mut self) {
+        let mut live = self.fs.live.lock();
+        let last = match live.get_mut(&self.ino) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            Some(_) => {
+                live.remove(&self.ino);
+                true
+            }
+            None => false,
+        };
+        drop(live);
+        if last {
+            self.fs.let_go.lock().push(self.ino);
         }
     }
 }
@@ -588,6 +640,7 @@ fn stat_to_metadata(st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
 impl INode for BtrfsMountINode {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
         // A read must observe everything written so far: flush this inode's
         // coalescing buffer before serving it.
         self.fs.flush_inode(&mut fs, self.ino)?;
@@ -618,6 +671,7 @@ impl INode for BtrfsMountINode {
             return Ok(0);
         }
         let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
         let off = offset as u64;
 
         // Fast path: a contiguous append to the already-buffered file. The file
@@ -685,6 +739,7 @@ impl INode for BtrfsMountINode {
     fn poll(&self) -> Result<PollStatus> {
         let st = {
             let mut fs = self.fs.inner.lock();
+            self.fs.reap(&mut fs);
             fs.stat(self.ino).map_err(map_err)?
         };
         Ok(PollStatus {
@@ -697,6 +752,7 @@ impl INode for BtrfsMountINode {
 
     fn metadata(&self) -> Result<Metadata> {
         let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
         let mut st = fs.stat(self.ino).map_err(map_err)?;
         // Reflect not-yet-flushed buffered writes in the reported size without
         // forcing a flush (keeps buffering effective when callers `fstat`).
@@ -713,6 +769,7 @@ impl INode for BtrfsMountINode {
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
         let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
         // Flush first: a later flush would otherwise overwrite mtime/ctime with
         // "now" and clobber the times being set here (apk sets archive mtimes
         // right after extracting a file).
@@ -738,6 +795,7 @@ impl INode for BtrfsMountINode {
             ".." => {
                 let parent = {
                     let mut fs = self.fs.inner.lock();
+                    self.fs.reap(&mut fs);
                     fs.parent(self.ino).map_err(map_err)?
                 };
                 Ok(self.fs.inode(parent))
@@ -745,6 +803,7 @@ impl INode for BtrfsMountINode {
             name => {
                 let ino = {
                     let mut fs = self.fs.inner.lock();
+                    self.fs.reap(&mut fs);
                     fs.lookup(self.ino, &*on_disk(name)).map_err(map_err)?
                 };
                 Ok(self.fs.inode(ino))
@@ -766,6 +825,7 @@ impl INode for BtrfsMountINode {
                 let entry = entries.get(i - 2).ok_or(FsError::EntryNotFound)?;
                 let metadata = {
                     let mut fs = self.fs.inner.lock();
+                    self.fs.reap(&mut fs);
                     let st = fs.stat(entry.ino).map_err(map_err)?;
                     let mut metadata = stat_to_metadata(&st, fs.sectorsize());
                     metadata.dev = self.fs.dev;
@@ -786,6 +846,7 @@ impl INode for BtrfsMountINode {
         let kind = btrfs_kind(type_)?;
         let ino = {
             let mut fs = self.fs.inner.lock();
+            self.fs.reap(&mut fs);
             // Flush any buffered file before mutating the namespace, so its data
             // is durable before another file/operation depends on it.
             self.fs.flush_any(&mut fs)?;
@@ -799,6 +860,7 @@ impl INode for BtrfsMountINode {
     fn unlink(&self, name: &str) -> Result<()> {
         {
             let mut fs = self.fs.inner.lock();
+            self.fs.reap(&mut fs);
             self.fs.flush_any(&mut fs)?;
             fs.unlink(self.ino, &*on_disk(name)).map_err(map_err)?;
         }
@@ -815,6 +877,7 @@ impl INode for BtrfsMountINode {
         }
         {
             let mut fs = self.fs.inner.lock();
+            self.fs.reap(&mut fs);
             self.fs.flush_any(&mut fs)?;
             fs.link(self.ino, &*on_disk(name), other.ino)
                 .map_err(map_err)?;
@@ -832,6 +895,7 @@ impl INode for BtrfsMountINode {
         }
         {
             let mut fs = self.fs.inner.lock();
+            self.fs.reap(&mut fs);
             self.fs.flush_any(&mut fs)?;
             fs.rename(
                 self.ino,
@@ -848,6 +912,7 @@ impl INode for BtrfsMountINode {
 
     fn resize(&self, len: usize) -> Result<()> {
         let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
         // Pending writes must land before the truncate so the final size/extents
         // are correct.
         self.fs.flush_inode(&mut fs, self.ino)?;
@@ -856,6 +921,7 @@ impl INode for BtrfsMountINode {
 
     fn sync_all(&self) -> Result<()> {
         let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
         self.fs.flush_any(&mut fs)?;
         fs.sync().map_err(map_err)
     }

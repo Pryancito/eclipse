@@ -74,6 +74,13 @@ pub struct Btrfs {
     /// The volume has a free space tree and this mount keeps it in step
     /// (see `crate::fst`).
     pub(crate) fst_enabled: bool,
+    /// Inodes the caller has open ([`Btrfs::set_open`]).
+    open_inodes: alloc::collections::BTreeSet<u64>,
+    /// Open inodes with no name left: purged at their last close.
+    orphans: alloc::collections::BTreeSet<u64>,
+    /// The caller's own answer to "is this inode open?", asked when one
+    /// loses its last name, in place of [`Btrfs::set_open`] calls.
+    open_check: Option<alloc::boxed::Box<dyn Fn(u64) -> bool + Send + Sync>>,
     next_ino: u64,
     generation: u64,
     read_only: bool,
@@ -205,6 +212,9 @@ impl Btrfs {
             generation,
             read_only,
             fst_enabled: false,
+            open_inodes: Default::default(),
+            orphans: Default::default(),
+            open_check: None,
             sb_dirty: false,
             deferred_sb_commits: 0,
             commit_interval: SUPERBLOCK_COMMIT_INTERVAL,
@@ -217,6 +227,9 @@ impl Btrfs {
         fs.load_space_info()?;
         fs.load_next_ino()?;
         fs.fst_enabled = !read_only && fs.has_free_space_tree();
+        if !read_only {
+            fs.reap_left_orphans()?;
+        }
         Ok(fs)
     }
 
@@ -1340,9 +1353,99 @@ impl Btrfs {
             inode.ctime = self.now();
             self.write_inode(ino, &inode)?;
         } else {
-            self.purge_inode(ino, &inode)?;
+            self.drop_last_link(ino, &inode)?;
         }
         self.commit(false)
+    }
+
+    /// The caller has `ino` open (`true`) or no longer (`false`). An inode
+    /// that loses its last name while open stays, with no link and an
+    /// orphan item, until it is let go here: `fstat` and I/O through an
+    /// open descriptor keep working, as on Linux (generic/035).
+    pub fn set_open(&mut self, ino: u64, open: bool) -> Result<()> {
+        if open {
+            self.open_inodes.insert(ino);
+            return Ok(());
+        }
+        self.open_inodes.remove(&ino);
+        if !self.orphans.remove(&ino) || self.read_only {
+            return Ok(());
+        }
+        self.prepare_mutation()?;
+        self.reap_orphan(ino)?;
+        self.commit(false)
+    }
+
+    /// Ask `f` whether an inode is open when it loses its last name; the
+    /// caller then reports each last close with `set_open(ino, false)`.
+    pub fn set_open_check(&mut self, f: alloc::boxed::Box<dyn Fn(u64) -> bool + Send + Sync>) {
+        self.open_check = Some(f);
+    }
+
+    /// Whether `ino` has lost its last name and waits for its last close.
+    pub fn is_orphan(&self, ino: u64) -> bool {
+        self.orphans.contains(&ino)
+    }
+
+    fn drop_last_link(&mut self, ino: u64, inode: &InodeItem) -> Result<()> {
+        let open =
+            self.open_inodes.contains(&ino) || self.open_check.as_ref().is_some_and(|f| f(ino));
+        if !open {
+            return self.purge_inode(ino, inode);
+        }
+        let mut i = inode.clone();
+        i.nlink = 0;
+        i.ctime = self.now();
+        self.write_inode(ino, &i)?;
+        let mut t = self.tree();
+        match t.insert(
+            FS_TREE,
+            Key::new(ORPHAN_OBJECTID, ORPHAN_ITEM_KEY, ino),
+            &[],
+        ) {
+            Ok(()) | Err(Error::Exists) => {}
+            Err(e) => return Err(e),
+        }
+        self.orphans.insert(ino);
+        Ok(())
+    }
+
+    fn reap_orphan(&mut self, ino: u64) -> Result<()> {
+        let mut t = self.tree();
+        match t.delete(FS_TREE, Key::new(ORPHAN_OBJECTID, ORPHAN_ITEM_KEY, ino)) {
+            Ok(()) | Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        match self.read_inode(ino) {
+            Ok(inode) if inode.nlink == 0 => self.purge_inode(ino, &inode),
+            Ok(_) | Err(Error::NotFound) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Orphans a previous mount left (it ended with them open): gone now,
+    /// as Linux's orphan cleanup does at mount.
+    fn reap_left_orphans(&mut self) -> Result<()> {
+        let mut left = Vec::new();
+        self.tree().iter_from(
+            FS_TREE,
+            Key::new(ORPHAN_OBJECTID, ORPHAN_ITEM_KEY, 0),
+            |k, _| {
+                if k.objectid != ORPHAN_OBJECTID || k.item_type != ORPHAN_ITEM_KEY {
+                    return Ok(false);
+                }
+                left.push(k.offset);
+                Ok(true)
+            },
+        )?;
+        if left.is_empty() {
+            return Ok(());
+        }
+        self.prepare_mutation()?;
+        for ino in left {
+            self.reap_orphan(ino)?;
+        }
+        self.commit(true)
     }
 
     /// Remove every item belonging to `ino`, freeing its data extents.
@@ -1415,7 +1518,7 @@ impl Btrfs {
                 t2.nlink -= 1;
                 self.write_inode(existing, &t2)?;
             } else {
-                self.purge_inode(existing, &target)?;
+                self.drop_last_link(existing, &target)?;
             }
         }
         // Write the new name first and only then drop the old one. Adding is

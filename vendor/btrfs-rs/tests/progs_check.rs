@@ -133,3 +133,48 @@ fn a_volume_without_free_space_tree_passes_check_after_churn() {
     }
     check(&img.0);
 }
+
+/// A file that loses its last name while open stays readable through the
+/// open descriptor, with an orphan item that `btrfs check` accepts, and is
+/// gone at its last close; one left open at unmount goes at the next mount.
+#[test]
+fn an_open_file_outlives_its_last_name() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("orphan", 256 << 20, &[]);
+    let kept;
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(a, 0, &vec![5u8; 100_000]).unwrap();
+        fs.set_open(a, true).unwrap();
+        fs.unlink(root, "a").unwrap();
+        assert!(fs.is_orphan(a));
+        assert_eq!(fs.stat(a).unwrap().size, 100_000);
+        let mut buf = vec![0u8; 10];
+        fs.read(a, 50_000, &mut buf).unwrap();
+        assert_eq!(buf, vec![5u8; 10]);
+        // Over-written by rename, while open, too.
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        fs.create(root, "c", FileKind::Regular, 0o644, 0).unwrap();
+        fs.set_open(b, true).unwrap();
+        fs.rename(root, "c", root, "b").unwrap();
+        assert!(fs.stat(b).is_ok());
+        fs.sync().unwrap();
+        check(&img.0);
+        fs.set_open(a, false).unwrap();
+        assert!(fs.stat(a).is_err());
+        fs.sync().unwrap();
+        kept = b;
+    }
+    check(&img.0);
+    {
+        let mut fs = mount(&img.0);
+        assert!(fs.stat(kept).is_err(), "an orphan survived the next mount");
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+}
