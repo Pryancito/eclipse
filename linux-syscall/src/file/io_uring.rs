@@ -955,6 +955,12 @@ impl Syscall<'_> {
         if flags & IORING_SETUP_R_DISABLED == 0 {
             claim_submitter(&ring, self.thread.id());
         }
+        // `io_ctx_restriction_clone`: the task's restrictions are the ring's.
+        if let Some(r) = self.linux_process().io_uring_restrict() {
+            let mut r = (*r).clone();
+            r.inherited = r.reg_registered;
+            *ring.restrictions.lock() = Some(r);
+        }
         let (sq_off, cq_off) = layout.offsets();
         p.sq_entries = sq;
         p.cq_entries = cq;
@@ -1329,7 +1335,8 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         if let Some(r) = ring.restrictions.lock().as_ref() {
-            if ring.enabled.load(Ordering::Acquire)
+            if r.op_registered
+                && (ring.enabled.load(Ordering::Acquire) || r.inherited)
                 && (!r.sqe_op[opcode as usize]
                     || sqe.flags() & !r.sqe_flags_allowed & !r.sqe_flags_required != 0
                     || sqe.flags() & r.sqe_flags_required != r.sqe_flags_required)

@@ -814,6 +814,13 @@ pub struct Restrictions {
     pub sqe_op: [bool; 256],
     pub sqe_flags_allowed: u8,
     pub sqe_flags_required: u8,
+    /// SQEs are restricted (`IO_RING_F_OP_RESTRICTED`).
+    pub op_registered: bool,
+    /// Registrations are (`IO_RING_F_REG_RESTRICTED`).
+    pub reg_registered: bool,
+    /// From the task (`IO_RING_F_RESTRICT_INHERITED`): they hold while the
+    /// ring is still disabled too.
+    pub inherited: bool,
 }
 
 impl Default for Restrictions {
@@ -823,6 +830,9 @@ impl Default for Restrictions {
             sqe_op: [false; 256],
             sqe_flags_allowed: 0,
             sqe_flags_required: 0,
+            op_registered: false,
+            reg_registered: false,
+            inherited: false,
         }
     }
 }

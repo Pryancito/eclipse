@@ -15,8 +15,16 @@ impl Syscall<'_> {
         let registered = opcode & IORING_REGISTER_USE_REGISTERED_RING != 0;
         let opcode = opcode & !IORING_REGISTER_USE_REGISTERED_RING;
         if fd as i32 == -1 && !registered {
-            // No ring: `io_uring_register_blind`.
+            // No ring: `io_uring_register_blind`, under the task's own
+            // register restrictions.
+            if let Some(r) = self.linux_process().io_uring_restrict() {
+                if r.reg_registered && (opcode as usize >= 256 || !r.register_op[opcode as usize])
+                {
+                    return Err(LxError::EACCES);
+                }
+            }
             return match opcode {
+                11 => self.task_restrictions(arg, nr),
                 IORING_REGISTER_SEND_MSG_RING => self.sync_msg_ring(arg, nr),
                 IORING_REGISTER_QUERY => query(arg, nr),
                 _ => Err(LxError::EINVAL),
@@ -33,7 +41,10 @@ impl Syscall<'_> {
         })?;
         let ring = file.ring.clone();
         if let Some(r) = ring.restrictions.lock().as_ref() {
-            if ring.enabled.load(Ordering::Acquire)
+            // A disabled ring is exempt from its own register restrictions,
+            // not from those of its task.
+            if r.reg_registered
+                && (ring.enabled.load(Ordering::Acquire) || r.inherited)
                 && (opcode as usize >= 256 || !r.register_op[opcode as usize])
             {
                 return Err(LxError::EACCES);
@@ -1028,11 +1039,20 @@ pub(super) fn register_restrictions(ring: &Arc<Ring>, arg: usize, nr: u32) -> Sy
         return Err(LxError::EBADFD);
     }
     let mut slot = ring.restrictions.lock();
-    if slot.is_some() {
+    // Only one registration; restrictions the ring has from its task
+    // count as one.
+    if slot.as_ref().is_some_and(|r| r.op_registered || r.reg_registered) {
         return Err(LxError::EBUSY);
     }
-    // None at all is allowed: then nothing is (`io_parse_restrictions`).
-    if arg == 0 || nr > 256 {
+    let mut r = slot.clone().unwrap_or_default();
+    parse_restrictions(&mut r, arg, nr)?;
+    *slot = Some(r);
+    Ok(0)
+}
+
+/// `io_parse_restrictions` into `r`. None at all is allowed: then nothing is.
+fn parse_restrictions(r: &mut Restrictions, arg: usize, nr: u32) -> LxResult<()> {
+    if arg == 0 || nr > 1024 {
         return Err(LxError::EINVAL);
     }
     let raw = if nr == 0 {
@@ -1040,18 +1060,61 @@ pub(super) fn register_restrictions(ring: &Arc<Ring>, arg: usize, nr: u32) -> Sy
     } else {
         UserInPtr::<[u64; 2]>::from(arg).read_array(nr as usize)?
     };
-    let mut r = Restrictions::default();
     for w in raw {
         let opcode = w[0] as u16;
         let v = (w[0] >> 16) as u8;
         match opcode {
-            0 => r.register_op[v as usize] = true,
-            1 => r.sqe_op[v as usize] = true,
-            2 => r.sqe_flags_allowed = v,
-            3 => r.sqe_flags_required = v,
+            0 if (v as u32) < REGISTER_LAST => {
+                r.register_op[v as usize] = true;
+                r.reg_registered = true;
+            }
+            1 if v <= op::LAST => {
+                r.sqe_op[v as usize] = true;
+                r.op_registered = true;
+            }
+            2 => {
+                r.sqe_flags_allowed = v;
+                r.op_registered = true;
+            }
+            3 => {
+                r.sqe_flags_required = v;
+                r.op_registered = true;
+            }
             _ => return Err(LxError::EINVAL),
         }
     }
-    *slot = Some(r);
-    Ok(0)
+    if nr == 0 {
+        r.op_registered = true;
+        r.reg_registered = true;
+    }
+    Ok(())
+}
+
+impl Syscall<'_> {
+    /// `IORING_REGISTER_RESTRICTIONS` with no ring
+    /// (`io_register_restrictions_task`): restrictions for every ring the
+    /// task creates from now on. Once, and only with `no_new_privs` or
+    /// `CAP_SYS_ADMIN`, as for a seccomp filter.
+    pub(super) fn task_restrictions(&self, arg: usize, nr: u32) -> SysResult {
+        let lp = self.linux_process();
+        if lp.io_uring_restrict().is_some() {
+            return Err(LxError::EPERM);
+        }
+        if !lp.no_new_privs() && !lp.credentials().capable(linux_object::process::CAP_SYS_ADMIN) {
+            return Err(LxError::EACCES);
+        }
+        if nr != 1 {
+            return Err(LxError::EINVAL);
+        }
+        // `struct io_uring_task_restriction`: flags, nr_res, resv[3], then
+        // the restrictions.
+        let h = UserInPtr::<[u32; 4]>::from(arg).read()?;
+        if h[0] & 0xffff != 0 || h[1] != 0 || h[2] != 0 || h[3] != 0 {
+            return Err(LxError::EINVAL);
+        }
+        let mut r = Restrictions::default();
+        parse_restrictions(&mut r, arg + 16, h[0] >> 16)?;
+        lp.set_io_uring_restrict(r)?;
+        Ok(0)
+    }
 }
