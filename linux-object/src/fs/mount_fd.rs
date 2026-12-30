@@ -148,38 +148,45 @@ impl DetachedMount {
     /// make before it is put somewhere (an `open_tree` clone, a filesystem
     /// served by a process), which is what such a walk answered before.
     pub fn dir(&self, proc: &LinuxProcess) -> LxResult<(Arc<dyn INode>, String)> {
-        if let Some(built) = self.built.lock().clone() {
-            return built
-                .root()
-                .map(|root| (root, detached_root_name(built.id)));
-        }
         // Made where it went: the descriptor is that mount's root.
-        if let Some(at) = self.placed.lock().clone() {
-            return Ok((proc.lookup_inode(&at)?, at));
+        if self.built.lock().is_none() {
+            if let Some(at) = self.placed.lock().clone() {
+                return Ok((proc.lookup_inode(&at)?, at));
+            }
         }
-        let pending = self.pending.lock().clone().ok_or(LxError::ENOTDIR)?;
-        let Pending::New {
+        match self.build(proc) {
+            Ok(Some(built)) => built.root().map(|root| (root, detached_root_name(built.id))),
+            _ => Err(LxError::ENOTDIR),
+        }
+    }
+
+    /// Make the mount now, nowhere yet, if it is not made: what the mount
+    /// itself says of it (an overlay whose layers cannot be one), or `None`
+    /// where this cannot make it before it is put somewhere (an `open_tree`
+    /// clone, a filesystem served by a process, one already attached).
+    pub fn build(&self, proc: &LinuxProcess) -> LxResult<Option<Arc<Built>>> {
+        if let Some(built) = self.built.lock().clone() {
+            return Ok(Some(built));
+        }
+        let Some(Pending::New {
             fstype,
             source,
             data,
             flags,
             ..
-        } = pending
+        }) = self.pending.lock().clone()
         else {
-            return Err(LxError::ENOTDIR);
+            return Ok(None);
         };
-        let built =
-            super::mount_ops::build_detached(proc, source.as_deref(), &fstype, flags, &data)
-                .map_err(|_| LxError::ENOTDIR)?
-                .ok_or(LxError::ENOTDIR)?;
+        let Some(built) =
+            super::mount_ops::build_detached(proc, source.as_deref(), &fstype, flags, &data)?
+        else {
+            return Ok(None);
+        };
         let built = Arc::new(built);
         let mut slot = self.built.lock();
         // Two walks at once: the first one's mount is the one.
-        let built = slot.get_or_insert(built).clone();
-        drop(slot);
-        built
-            .root()
-            .map(|root| (root, detached_root_name(built.id)))
+        Ok(Some(slot.get_or_insert(built).clone()))
     }
 }
 
@@ -329,6 +336,18 @@ const MARK: &str = "/\0mnt:";
 pub fn note_attached(id: u64, target: &str) {
     if let Some((_, at)) = KNOWN.lock().get_mut(&id) {
         *at = Some(String::from(target));
+    }
+}
+
+/// The path the kernel keeps for the file at `path` (an overlay's layer):
+/// where it is now if that is somewhere, else the path the kernel finds it
+/// by from its detached mount ([`lookup_detached`]).
+pub fn kept_path(path: &str) -> String {
+    match detached_id(path) {
+        Some(id) if KNOWN.lock().get(&id).is_some_and(|(_, at)| at.is_none()) => {
+            String::from(path)
+        }
+        _ => path_now(path),
     }
 }
 

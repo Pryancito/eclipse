@@ -361,7 +361,7 @@ impl Syscall<'_> {
                         let dfd = FileDesc::from(aux as usize);
                         drop(inner);
                         let (_, path) = self.linux_process().dir_of_fd(dfd)?;
-                        let path = path_now(&path);
+                        let path = linux_object::fs::mount_fd::kept_path(&path);
                         let mut inner = ctx.inner.lock();
                         if inner.phase != Phase::Config {
                             return Err(LxError::EBUSY);
@@ -406,6 +406,11 @@ impl Syscall<'_> {
             flags: ms,
             attrs: SetAttr::default(),
         }));
+        // `vfs_get_tree`: an overlay is made here, and layers that cannot be
+        // one are this call's error, not a later `move_mount`'s.
+        if ctx.fstype.eq_ignore_ascii_case("overlay") {
+            mnt.build(self.linux_process())?;
+        }
         let fd = self
             .linux_process()
             .add_file_cloexec(mnt, flags & FSMOUNT_CLOEXEC != 0)?;
