@@ -575,3 +575,36 @@ fn random_sharing_matches_a_model() {
         }
     }
 }
+
+static STOP_AFTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+fn stop_soon() -> bool {
+    use std::sync::atomic::Ordering;
+    STOP_AFTER.fetch_sub(1, Ordering::SeqCst) == 0
+}
+
+#[test]
+fn an_interrupted_clone_keeps_what_it_did_and_the_volume_checks() {
+    each_layout("intr", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        // 200 extents: every other sector cut by a punch.
+        fs.write(a, 0, &pattern(1, 400 * 4096)).unwrap();
+        for i in 0..200u64 {
+            fs.punch_hole(a, (2 * i + 1) * 4096, 4096).unwrap();
+        }
+        STOP_AFTER.store(3, std::sync::atomic::Ordering::SeqCst);
+        fs.set_interrupt(stop_soon);
+        assert_eq!(fs.clone_range(a, 0, b, 0, 0), Err(Error::Interrupted));
+        STOP_AFTER.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+        // What came over matches the source; the rest reads zeros.
+        let (wa, wb) = (whole(fs, a), whole(fs, b));
+        assert!(!wb.is_empty() && wb.len() < wa.len());
+        for (i, (x, y)) in wa.iter().zip(&wb).enumerate() {
+            assert!(x == y || *y == 0, "byte {i}");
+        }
+        assert_eq!(fs.clone_range(a, 0, b, 0, 0), Ok(400 * 4096));
+        assert_eq!(whole(fs, b), wa);
+    });
+}

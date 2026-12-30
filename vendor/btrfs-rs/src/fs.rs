@@ -2505,16 +2505,18 @@ impl Btrfs {
             return Err(Error::NoSpace);
         }
         let part = &data[..(write_end - offset) as usize];
-        if let Err(e) = self.convert_prealloc(ino, &mut inode, offset, write_end) {
-            let _ = self.write_inode(ino, &inode);
-            let _ = self.commit(false);
-            return Err(e);
-        }
         let written = match self.write_extents(ino, offset, part) {
             Ok(true) => Ok(()),
-            // A shared extent, a hole or a compressed extent under the
-            // write: new extents for those sectors (see `reflink`).
-            Ok(false) => self.cow_write(ino, &mut inode, offset, part),
+            // Preallocated room under the write becomes data in place;
+            // what is still not writable there (a shared extent, a hole, a
+            // compressed extent) gets new extents (see `reflink`).
+            Ok(false) => self
+                .convert_prealloc(ino, &mut inode, offset, write_end)
+                .and_then(|()| self.write_extents(ino, offset, part))
+                .and_then(|done| match done {
+                    true => Ok(()),
+                    false => self.cow_write(ino, &mut inode, offset, part),
+                }),
             Err(e) => Err(e),
         };
         if let Err(e) = written {
