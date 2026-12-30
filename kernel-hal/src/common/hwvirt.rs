@@ -821,6 +821,14 @@ pub fn svm_ctl_exit(
     None
 }
 
+/// A TSC value through an AMD TSC_RATIO (8.32 fixed point).
+pub fn scale_tsc(tsc: u64, ratio: u64) -> u64 {
+    if ratio == 1 << 32 {
+        return tsc;
+    }
+    ((tsc as u128 * ratio as u128) >> 32) as u64
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -862,6 +870,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn tsc_ratio_scales() {
+        assert_eq!(scale_tsc(1000, 1 << 32), 1000);
+        assert_eq!(scale_tsc(1000, 3 << 31), 1500);
+        assert_eq!(scale_tsc(1 << 40, 255 << 32), 255 << 40);
+        assert_eq!(scale_tsc(u64::MAX, 1 << 31), u64::MAX >> 1);
+    }
 
     #[test]
     fn svm_ctl_exits() {

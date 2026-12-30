@@ -309,6 +309,9 @@ const MSR_TSC_ADJUST: u32 = 0x3b;
 const MSR_APIC_BASE: u32 = 0x1b;
 const MSR_DEBUGCTL: u32 = 0x1d9;
 const MSR_TSC_AUX: u32 = 0xc000_0103;
+/// AMD TSC_RATIO: L1's TSC scale for L2 (8.32 fixed point), 1.0 at reset.
+const MSR_TSC_RATIO: u32 = 0xc000_0104;
+const TSC_RATIO_ONE: u64 = 1 << 32;
 const MSR_ARCH_CAPABILITIES: u32 = 0x10a;
 
 /// What a guest reads from `IA32_ARCH_CAPABILITIES` until user space sets
@@ -609,11 +612,14 @@ impl Vcpu {
             Hw::Vmx(v) => v.get_msr(msr),
         }
         .or_else(|| match msr {
-            // L2's TSC in L2 (L1's offset for it on top); a write sets L1's.
-            MSR_TSC => Some(self.guest_tsc().wrapping_add(match &self.hw {
-                Hw::Svm(s) => s.l2_tsc_offset(),
-                Hw::Vmx(_) => 0,
-            })),
+            // L2's TSC in L2 (L1's ratio and offset for it on top); a
+            // write sets L1's.
+            MSR_TSC => Some(match &self.hw {
+                Hw::Svm(s) => crate::common::hwvirt::scale_tsc(self.guest_tsc(), s.l2_tsc_ratio())
+                    .wrapping_add(s.l2_tsc_offset()),
+                Hw::Vmx(_) => self.guest_tsc(),
+            }),
+            MSR_TSC_RATIO => Some(TSC_RATIO_ONE),
             MSR_TSC_ADJUST => Some(self.tsc_adjust),
             _ => self.msrs.get(&msr).copied(),
         })
@@ -689,6 +695,12 @@ impl Vcpu {
                 true
             }
             0x1d9 if !crate::common::hwvirt::debugctl_ok(value) => false,
+            // Bits 63:40 reserved.
+            MSR_TSC_RATIO if value >> 40 != 0 => false,
+            MSR_TSC_RATIO => {
+                self.msrs.insert(msr, value);
+                true
+            }
             MSR_APIC_BASE => {
                 self.msrs.insert(msr, value);
                 true
@@ -798,9 +810,12 @@ impl Vcpu {
         let cr4 = u64::from_le_bytes(v12[0x548..0x550].try_into().unwrap());
         let cr4_ok = cr4_write_ok(cr4, cr4, f, false, 0);
         let next = self.get_regs().rip + 3;
+        let ratio = self.msrs.get(&MSR_TSC_RATIO).copied().unwrap_or(TSC_RATIO_ONE);
         match &mut self.hw {
             // L2's vGIF is ours, with or without the host's.
-            Hw::Svm(s) => s.nested_enter(v12, gpa, next, cr4_ok, maxphy, absent, pdptes, npt_root, true),
+            Hw::Svm(s) => s.nested_enter(
+                v12, gpa, next, cr4_ok, maxphy, absent, pdptes, npt_root, true, ratio,
+            ),
             Hw::Vmx(_) => false,
         }
     }
@@ -1106,6 +1121,15 @@ impl Vcpu {
                 self.gprs.rcx = c as u64;
                 self.gprs.rdx = d as u64;
                 self.skip(2);
+            }
+            Raw::Tsc { aux } => {
+                let v = self.get_msr(MSR_TSC).unwrap_or(0);
+                self.set_reg(Reg::Rax, v & 0xffff_ffff);
+                self.gprs.rdx = v >> 32;
+                if aux {
+                    self.gprs.rcx = self.get_msr(MSR_TSC_AUX).unwrap_or(0) & 0xffff_ffff;
+                }
+                self.skip(if aux { 3 } else { 2 });
             }
             Raw::Rdmsr => {
                 let msr = self.gprs.rcx as u32;
@@ -1622,6 +1646,10 @@ enum Raw {
     Rdmsr,
     Wrmsr,
     Xsetbv,
+    /// RDTSC / RDTSCP (`aux`) of L2's on a scaled TSC (L1's TSC_RATIO).
+    Tsc {
+        aux: bool,
+    },
     /// An instruction the guest may not run here (MONITOR, VMRUN...): #UD.
     Ud,
     /// VMCALL / VMMCALL: a KVM hypercall, number in RAX.
@@ -2016,6 +2044,9 @@ mod svm {
         msrpm: u64,
         /// L1's TSC offset for L2.
         tsc_offset: u64,
+        /// L1's TSC_RATIO for L2 (8.32 fixed point): not 1.0, L2's RDTSC
+        /// and RDTSCP exit, to be scaled here (no TSC scaling under us).
+        tsc_ratio: u64,
         /// L1's V_INTR_MASKING: its own IF (at VMRUN) masks its interrupts.
         vintr_masking: bool,
         /// Intercepts (words 4 and 5) of instructions the guest's CPUID
@@ -2459,6 +2490,14 @@ mod svm {
             self.flush = true;
         }
 
+        /// L1's TSC_RATIO for the L2 that runs (1.0 otherwise).
+        pub(super) fn l2_tsc_ratio(&self) -> u64 {
+            match (&self.nested, self.l2) {
+                (Some(n), true) => n.tsc_ratio,
+                _ => super::TSC_RATIO_ONE,
+            }
+        }
+
         pub(super) fn l2_tsc_offset(&self) -> u64 {
             match (&self.nested, self.l2) {
                 (Some(n), true) => n.tsc_offset,
@@ -2731,6 +2770,9 @@ mod svm {
                     Raw::Done(Exit::Fault { gpa: info2, access })
                 }
                 EXIT_SHUTDOWN => Raw::Done(Exit::Shutdown),
+                // L2's, on L1's scaled TSC (L1 does not intercept them).
+                0x6e if self.l2 => Raw::Tsc { aux: false },
+                0x87 if self.l2 => Raw::Tsc { aux: true },
                 EXIT_VMMCALL => Raw::Hypercall,
                 // SVM for the guest (nested): its own EFER.SVME on, from
                 // L1 (an L2's are L1's to intercept, or undefined here).
@@ -2890,6 +2932,7 @@ mod svm {
             pdptes: Option<[u64; 4]>,
             npt: Option<PhysAddr>,
             vgif_ok: bool,
+            tsc_ratio: u64,
         ) -> bool {
             use crate::common::hwvirt::{svm_vmrun_state_ok, SvmIntercepts};
             let mut l1 = SvmIntercepts::from_vmcb(v12);
@@ -2947,6 +2990,7 @@ mod svm {
                 iopm: rd64(v12, IOPM_BASE) & !0xfff,
                 msrpm: rd64(v12, MSRPM_BASE) & !0xfff,
                 tsc_offset: rd64(v12, TSC_OFFSET),
+                tsc_ratio,
                 vintr_masking: rd32(v12, V_INTR) & (1 << 24) != 0,
                 absent,
                 l1_virq: rd32(v12, V_INTR) & (1 << 8) != 0,
@@ -2975,6 +3019,13 @@ mod svm {
                 l1.misc[0] | (rd32(s, INTERCEPT_MISC1) & !(MISC1_VINTR | MISC1_IRET)),
             );
             put32(d, INTERCEPT_MISC2, l1.misc[1] | MISC2 | absent[0]);
+            // A scaled TSC for L2: its RDTSC and RDTSCP come here.
+            if tsc_ratio != super::TSC_RATIO_ONE {
+                let m1 = rd32(d, INTERCEPT_MISC1);
+                put32(d, INTERCEPT_MISC1, m1 | 1 << 14);
+                let m2 = rd32(d, INTERCEPT_MISC2);
+                put32(d, INTERCEPT_MISC2, m2 | 1 << 7);
+            }
             put32(d, INTERCEPT_MISC2 + 4, l1.misc[2] | absent[1]);
             put64(d, IOPM_BASE, self.iopm as u64);
             put64(d, MSRPM_BASE, self.msrpm as u64);
