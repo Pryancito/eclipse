@@ -2380,8 +2380,7 @@ impl Syscall<'_> {
                 .capable(linux_object::process::CAP_NET_ADMIN);
             return tun.ioctl_as(request as u32, arg1, admin);
         }
-        // A seccomp listener: its reads wait, and its `ADDFD` waits for the
-        // thread it sends to.
+        // A seccomp listener: its RECV and ADDFD wait.
         if let Some(l) = file_like.downcast_ref::<linux_object::seccomp::notify::Listener>() {
             return self.sys_seccomp_notify_ioctl(l, request, arg1).await;
         }
