@@ -17,6 +17,7 @@ use linux_object::{
 /// and `sendmsg` before they touch the socket.
 mod hunter_firewall;
 
+mod peer_pidfd;
 /// AF_UNIX pathnames: absolute registry keys, the socket's node, and the
 /// permission to reach it.
 mod unix_path;
@@ -1257,6 +1258,12 @@ impl Syscall<'_> {
                 // ("invalid optname: 17") and seatd refused the client. The uid
                 // and gid are the peer's own, not a constant: dbus-daemon,
                 // polkit and logind decide who a client IS from this answer.
+                if matches!(
+                    optname,
+                    peer_pidfd::SO_PEERPIDFD | peer_pidfd::SO_PEERPIDFD_THREAD
+                ) {
+                    return self.get_peer_pidfd(sockfd, optname, optval, optlen);
+                }
                 if optname == SO_PEERCRED {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
                     let peer = file_like.as_socket().ok().and_then(peer_cred_of);

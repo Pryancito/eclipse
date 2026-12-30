@@ -281,6 +281,7 @@ fn a_forked_child_sees_its_parent_hole() {
             root_inode: kernel_hal::sync::RwLock::new(parent.root_inode()),
             mnt_ns: kernel_hal::sync::RwLock::new(parent.mnt_ns()),
             nsproxy: kernel_hal::sync::RwLock::new(parent.nsproxy()),
+            core: Default::default(),
             exec_claimed: core::sync::atomic::AtomicBool::new(false),
             exe_leaf: Mutex::new(String::new()),
             vfork_waits: Mutex::new(Vec::new()),
