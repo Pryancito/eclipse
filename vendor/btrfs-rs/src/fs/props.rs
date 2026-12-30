@@ -36,6 +36,11 @@ impl Btrfs {
         if !matches!(inode.kind(), FileKind::Regular | FileKind::Dir) {
             return Err(Error::Invalid);
         }
+        // A `chattr +C` file is never compressed: no value, not even `no`,
+        // is taken (`btrfs_inode_can_compress`, btrfs/264).
+        if !value.is_empty() && inode.flags & crate::structs::INODE_NODATACOW != 0 {
+            return Err(Error::Invalid);
+        }
         self.prepare_mutation()?;
         self.check_subvol_writable(ino)?;
         if value.is_empty() {

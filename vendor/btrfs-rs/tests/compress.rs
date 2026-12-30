@@ -285,3 +285,32 @@ fn chattr_c_sets_the_compression_property() {
     assert_eq!(fs.get_xattr(f2, b"btrfs.compression").unwrap(), None);
     assert!(fs.get_xattr(f1, b"btrfs.compression").unwrap().is_some());
 }
+
+/// btrfs/109: a reflink copy of a compressed file shares extents with
+/// checksums, so the copy has them too.
+#[test]
+fn reflink_of_a_compressed_file_keeps_checksums() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("reflink");
+    {
+        let mut fs = mount(&img.0);
+        fs.set_compression(Some(Compression {
+            kind: btrfs::structs::COMPRESS_ZLIB,
+            level: 0,
+            force: false,
+        }));
+        let top = fs.root_ino();
+        let foo = fs.create(top, "foo", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(foo, 0, &vec![0xaa; 100 << 10]).unwrap();
+        fs.sync().unwrap();
+        fs.write(foo, 0, &vec![0xbb; 40 << 10]).unwrap();
+        fs.write(foo, 100 << 10, &vec![0xcc; 100 << 10]).unwrap();
+        let bar = fs.create(top, "bar", FileKind::Regular, 0o644, 0).unwrap();
+        fs.clone_range(foo, 0, bar, 0, 0).unwrap();
+        assert!(read_all(&mut fs, bar) == read_all(&mut fs, foo));
+        fs.sync().unwrap();
+    }
+    progs(&["check", "--readonly", "--check-data-csum"], &img.0);
+}

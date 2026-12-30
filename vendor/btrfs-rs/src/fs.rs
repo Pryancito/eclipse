@@ -1459,14 +1459,20 @@ impl Btrfs {
         self.next_ino.insert(tr, obj + 1);
         let ino = ino_handle(tr, obj);
         let now = self.now();
-        let flags = if kind == FileKind::Regular {
-            INODE_NODATASUM | INODE_NODATACOW
-        } else {
-            0
-        };
-        // What the directory says of compression, its files and
-        // directories say too (Linux's `btrfs_inherit_iflags`).
+        // Without checksums (this driver writes in place), but not
+        // NODATACOW: that one is `chattr +C`, the user's to set, and what
+        // `lsattr` shows as `C` (btrfs/264).
+        let flags = if kind == FileKind::Regular { INODE_NODATASUM } else { 0 };
+        // What the directory says of compression and of copy-on-write, its
+        // files and directories say too (Linux's `btrfs_inherit_iflags`).
         let flags = flags | parent.flags & (flags::INODE_COMPRESS | flags::INODE_NOCOMPRESS);
+        let flags = if parent.flags & INODE_NODATACOW != 0 {
+            flags
+                | INODE_NODATACOW
+                | if kind == FileKind::Regular { INODE_NODATASUM } else { 0 }
+        } else {
+            flags
+        };
         let inode = InodeItem {
             generation: self.generation,
             transid: self.generation,
@@ -2635,7 +2641,7 @@ impl Btrfs {
         Ok(pos)
     }
 
-    /// Set NODATASUM/NODATACOW on the inode, dropping any stale checksums.
+    /// Set NODATASUM on the inode, dropping any stale checksums.
     fn set_nodatasum(&mut self, ino: u64, inode: &mut InodeItem) -> Result<()> {
         // A file written with checksums (it compresses, or has compressed
         // extents) keeps them: its writes go through `csummed_write`, and a
@@ -2653,7 +2659,7 @@ impl Btrfs {
         if inode.flags & INODE_NODATASUM != 0 {
             return Ok(());
         }
-        inode.flags |= INODE_NODATASUM | INODE_NODATACOW;
+        inode.flags |= INODE_NODATASUM;
         let extents = self.extents_in_range(ino, 0, u64::MAX)?;
         for (_, ext, _) in extents {
             if let FileExtent::Regular {
