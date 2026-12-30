@@ -11,7 +11,9 @@ use crate::tree::{RootCache, Tree};
 use crate::volume::Volume;
 use crate::{Error, Result};
 
+mod flags;
 mod xattr;
+pub use flags::*;
 pub use xattr::{XATTR_CREATE, XATTR_REPLACE};
 
 /// One mapping of a file as [`Btrfs::file_extents`] reports it.
