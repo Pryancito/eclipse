@@ -123,6 +123,8 @@ pub struct DetachedMount {
     base: KObjectBase,
     pub pending: Mutex<Option<Pending>>,
     pub built: Mutex<Option<Arc<Built>>>,
+    /// Where `move_mount` made it, when it was not built first.
+    pub placed: Mutex<Option<String>>,
     flags: Mutex<OpenFlags>,
 }
 
@@ -135,6 +137,7 @@ impl DetachedMount {
             base: KObjectBase::new(),
             pending: Mutex::new(Some(pending)),
             built: Mutex::new(None),
+            placed: Mutex::new(None),
             flags: Mutex::new(OpenFlags::PATH),
         }
     }
@@ -146,7 +149,13 @@ impl DetachedMount {
     /// served by a process), which is what such a walk answered before.
     pub fn dir(&self, proc: &LinuxProcess) -> LxResult<(Arc<dyn INode>, String)> {
         if let Some(built) = self.built.lock().clone() {
-            return built.root().map(|root| (root, detached_root_name(built.id)));
+            return built
+                .root()
+                .map(|root| (root, detached_root_name(built.id)));
+        }
+        // Made where it went: the descriptor is that mount's root.
+        if let Some(at) = self.placed.lock().clone() {
+            return Ok((proc.lookup_inode(&at)?, at));
         }
         let pending = self.pending.lock().clone().ok_or(LxError::ENOTDIR)?;
         let Pending::New {
@@ -159,15 +168,18 @@ impl DetachedMount {
         else {
             return Err(LxError::ENOTDIR);
         };
-        let built = super::mount_ops::build_detached(proc, source.as_deref(), &fstype, flags, &data)
-            .map_err(|_| LxError::ENOTDIR)?
-            .ok_or(LxError::ENOTDIR)?;
+        let built =
+            super::mount_ops::build_detached(proc, source.as_deref(), &fstype, flags, &data)
+                .map_err(|_| LxError::ENOTDIR)?
+                .ok_or(LxError::ENOTDIR)?;
         let built = Arc::new(built);
         let mut slot = self.built.lock();
         // Two walks at once: the first one's mount is the one.
         let built = slot.get_or_insert(built).clone();
         drop(slot);
-        built.root().map(|root| (root, detached_root_name(built.id)))
+        built
+            .root()
+            .map(|root| (root, detached_root_name(built.id)))
     }
 }
 
@@ -188,8 +200,8 @@ impl Built {
         let id = NEXT_DETACHED.fetch_add(1, Ordering::Relaxed);
         let mut known = KNOWN.lock();
         // The ones no file holds any longer go.
-        known.retain(|_, (mount, _)| mount.strong_count() > 0);
-        known.insert(id, (Arc::downgrade(&mount), None));
+        known.retain(|_, (root, _)| root.alive());
+        known.insert(id, (Root::Mount(Arc::downgrade(&mount)), None));
         drop(known);
         Built {
             id,
@@ -218,8 +230,68 @@ impl Built {
 lazy_static! {
     /// Each mount `fsmount` made, by its number, and where it was put: for
     /// as long as anything (its descriptor, a file opened in it) holds it.
-    static ref KNOWN: Mutex<BTreeMap<u64, (alloc::sync::Weak<MountFS>, Option<String>)>> =
+    static ref KNOWN: Mutex<BTreeMap<u64, (Root, Option<String>)>> =
         Mutex::new(BTreeMap::new());
+}
+
+/// What a detached mount's paths start from.
+enum Root {
+    /// A mount `fsmount` made.
+    Mount(alloc::sync::Weak<MountFS>),
+    /// The root of a tree `open_tree(OPEN_TREE_CLONE)` copied: the copy
+    /// is made only when it is attached, so until then it is the directory
+    /// it copies.
+    Node(alloc::sync::Weak<dyn INode>),
+}
+
+impl Root {
+    fn alive(&self) -> bool {
+        match self {
+            Root::Mount(m) => m.strong_count() > 0,
+            Root::Node(n) => n.strong_count() > 0,
+        }
+    }
+
+    fn get(&self) -> Option<Arc<dyn INode>> {
+        match self {
+            Root::Mount(m) => Some(m.upgrade()?.mountpoint_root_inode()),
+            Root::Node(n) => n.upgrade(),
+        }
+    }
+}
+
+/// The path the root of a tree `open_tree(OPEN_TREE_CLONE)` copied goes by,
+/// `root` being the directory it copies: the files found from it are named
+/// from it (`/upper`), as Linux names those of a detached mount, until
+/// [`note_attached`] says where the copy went.
+pub fn note_clone(root: &Arc<dyn INode>) -> (u64, String) {
+    let id = NEXT_DETACHED.fetch_add(1, Ordering::Relaxed);
+    let mut known = KNOWN.lock();
+    known.retain(|_, (root, _)| root.alive());
+    known.insert(id, (Root::Node(Arc::downgrade(root)), None));
+    (id, detached_root_name(id))
+}
+
+/// The id of a detached root path, `/\0mnt:<id>` and anything below.
+pub fn detached_id(path: &str) -> Option<u64> {
+    let rest = path.strip_prefix(MARK)?;
+    rest.split('/').next()?.parse().ok()
+}
+
+/// `options` with every path of a detached mount in it named from where
+/// that mount is now, for the table's line.
+pub fn shown(options: &str) -> alloc::borrow::Cow<'_, str> {
+    if !options.contains(MARK) {
+        return alloc::borrow::Cow::Borrowed(options);
+    }
+    let words: Vec<String> = options
+        .split(',')
+        .map(|w| match w.find(MARK) {
+            Some(i) => format!("{}{}", &w[..i], path_now(&w[i..])),
+            None => String::from(w),
+        })
+        .collect();
+    alloc::borrow::Cow::Owned(words.join(","))
 }
 
 /// Whether `path` names a file found from a mount `fsmount` made.
@@ -236,8 +308,7 @@ pub fn lookup_detached(path: &str) -> Option<Arc<dyn INode>> {
         Some(i) => (&rest[..i], &rest[i + 1..]),
         None => (rest, ""),
     };
-    let mount = KNOWN.lock().get(&id.parse::<u64>().ok()?)?.0.upgrade()?;
-    let root: Arc<dyn INode> = mount.mountpoint_root_inode();
+    let root = KNOWN.lock().get(&id.parse::<u64>().ok()?)?.0.get()?;
     if below.is_empty() {
         return Some(root);
     }
@@ -255,7 +326,7 @@ fn detached_root_name(id: u64) -> String {
 const MARK: &str = "/\0mnt:";
 
 /// Built `id` is now at `target`.
-pub(crate) fn note_attached(id: u64, target: &str) {
+pub fn note_attached(id: u64, target: &str) {
     if let Some((_, at)) = KNOWN.lock().get_mut(&id) {
         *at = Some(String::from(target));
     }

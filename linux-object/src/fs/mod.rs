@@ -769,7 +769,7 @@ fn new_mount_entry(
         // are written `rw,nosuid,nodev,...` and Linux prints `relatime` on
         // every one of them; one whose filesystem keeps no access times says
         // `noatime` (`MountState::line`).
-        options: state.line(options),
+        options: state.line(&mount_fd::shown(options)),
         state,
         backed: true,
     }
@@ -3332,6 +3332,13 @@ impl LinuxProcess {
         }
 
         let follow_max_depth = if follow { FOLLOW_MAX_DEPTH } else { 0 };
+        // A path the kernel keeps of a file of a detached mount (an overlay
+        // layer given by its descriptor): no walk from a root reaches it,
+        // so it is found from the mount. No path from a user has a NUL in it.
+        if mount_fd::is_detached_path(path) {
+            walked.set(path);
+            return mount_fd::lookup_detached(path).ok_or(LxError::ENOENT);
+        }
         if path.starts_with('/') {
             // The fast path leads to the kernel's own `/proc`, `/sys` and
             // `/dev`, which are what the initial mount namespace has there.

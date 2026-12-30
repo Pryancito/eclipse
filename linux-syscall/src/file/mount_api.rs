@@ -441,7 +441,7 @@ impl Syscall<'_> {
         let empty = flags & AT_EMPTY_PATH != 0;
         let proc = self.linux_process();
         // What the descriptor is: an `O_PATH` one of the tree's root.
-        let file_like: Arc<dyn FileLike> = if name.is_empty() {
+        let mut file_like: Arc<dyn FileLike> = if name.is_empty() {
             if !empty {
                 return Err(LxError::ENOENT);
             }
@@ -460,6 +460,15 @@ impl Syscall<'_> {
         if detached {
             let (path, _) = self.mount_api_path(dfd, &name, empty, follow)?;
             linux_object::landlock::check_ns(0x0002_0000)?;
+            // A copy is a mount of its own, nowhere yet: what is found from
+            // it is named from its root, not from the tree it copies.
+            file_like = match file_like.clone().downcast_arc::<File>() {
+                Ok(file) => {
+                    let (_, root) = linux_object::fs::mount_fd::note_clone(&file.inode());
+                    File::new(file.inode(), OpenFlags::PATH, root) as Arc<dyn FileLike>
+                }
+                Err(_) => file_like,
+            };
             let mut clones = CLONES.lock();
             clones.retain(|(w, _)| w.strong_count() > 0);
             clones.push((
@@ -643,6 +652,12 @@ impl Syscall<'_> {
             })) => {
                 mount_fs(proc, source.as_deref(), &to_name, &fstype, ms, &data)?;
                 apply_kept(&to_name, attrs, false)?;
+                if let Some(d) = from_file
+                    .as_ref()
+                    .and_then(|f| f.clone().downcast_arc::<DetachedMount>().ok())
+                {
+                    *d.placed.lock() = Some(to_name.clone());
+                }
             }
             Some(Ok(Pending::Tree {
                 path,
@@ -652,6 +667,14 @@ impl Syscall<'_> {
                 let ms = MS_BIND | if recursive { MS_REC } else { 0 };
                 mount_fs(proc, Some(&path), &to_name, "", ms, "")?;
                 apply_kept(&to_name, attrs, recursive)?;
+                // What was opened in the copy is named from where it went.
+                let id = from_file
+                    .as_ref()
+                    .and_then(|f| f.clone().downcast_arc::<File>().ok())
+                    .and_then(|f| linux_object::fs::mount_fd::detached_id(f.path()));
+                if let Some(id) = id {
+                    linux_object::fs::mount_fd::note_attached(id, &to_name);
+                }
             }
             None => {
                 if from_name.is_empty() {

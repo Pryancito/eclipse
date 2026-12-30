@@ -98,7 +98,10 @@ fn fsmount_descriptor_is_a_directory_until_it_is_moved() {
     let (made, again, before, inner, moved, after, seen, twice, set_fd, listed) = got;
     assert_eq!(made, Ok(0));
     assert_eq!(again, Err(LxError::EEXIST));
-    assert_eq!(before, "/w", "named from the mount's own root while it is nowhere");
+    assert_eq!(
+        before, "/w",
+        "named from the mount's own root while it is nowhere"
+    );
     assert_eq!(inner, Ok(0));
     assert_eq!(moved, Ok(0));
     assert_eq!(after, "/fsmd/run/b/w", "named from where the mount went");
@@ -107,4 +110,52 @@ fn fsmount_descriptor_is_a_directory_until_it_is_moved() {
     assert_eq!(set_fd, Err(LxError::EINVAL));
     assert_eq!(listed.len(), 1, "{:?}", listed);
     assert!(listed[0].contains(" - tmpfs "), "{:?}", listed);
+}
+
+const OPEN_TREE_CLONE: usize = 1;
+const O_PATH: usize = 0o10000000;
+
+#[test]
+fn open_tree_clone_names_its_files_from_its_own_root() {
+    let top = "otcl";
+    let proc = a_process(48_796, top);
+    let got = on_a_thread(&proc, move |sys| {
+        Box::pin(async move {
+            sys.sys_unshare(CLONE_NEWNS).unwrap();
+            let src = c(&format!("/{}/src", top));
+            let t = FileDesc::from(
+                sys.sys_open_tree(FileDesc::from(AT_FDCWD), at(&Some(src)), OPEN_TREE_CLONE)
+                    .unwrap(),
+            );
+            let d = FileDesc::from(
+                sys.sys_openat(t, at(&Some(c("d"))), O_DIRECTORY | O_PATH, 0)
+                    .unwrap(),
+            );
+            let before = path_of(sys, d);
+            // The kernel finds it again by the path it keeps.
+            let kept = sys.linux_process().get_file(d).unwrap().path().clone();
+            let found = sys
+                .linux_process()
+                .lookup_inode(&format!("{}/mark", kept))
+                .map(|i| i.metadata().unwrap().type_);
+            let line =
+                linux_object::fs::mount_fd::shown(&format!("lowerdir+={}", kept)).into_owned();
+            let target = format!("/{}/run/c", top);
+            let moved = sys.sys_move_mount(
+                t,
+                at(&Some(c(""))),
+                FileDesc::from(AT_FDCWD),
+                at(&Some(c(&target))),
+                MOVE_MOUNT_F_EMPTY_PATH,
+            );
+            let after = path_of(sys, d);
+            (before, found, line, moved, after)
+        })
+    });
+    let (before, found, line, moved, after) = got;
+    assert_eq!(before, "/d");
+    assert_eq!(found, Ok(FileType::File));
+    assert_eq!(line, "lowerdir+=/d");
+    assert_eq!(moved, Ok(0));
+    assert_eq!(after, "/otcl/run/c/d");
 }
