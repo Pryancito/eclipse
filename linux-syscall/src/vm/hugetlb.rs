@@ -24,6 +24,9 @@ pub(super) fn huge_len(len: usize) -> Option<usize> {
 
 /// The open file `file_like` when it is a file of a hugetlbfs mount: its
 /// mappings are huge pages whatever the flags say (`is_file_hugepages`).
+/// A hugetlbfs file to map: the open file, its inode, the offset.
+pub(super) type HugeFileMap = (Arc<dyn FileLike>, Arc<dyn INode>, usize);
+
 pub(super) fn huge_file_of(file_like: &Arc<dyn FileLike>) -> Option<Arc<dyn INode>> {
     hugetlbfs::huge_inode(&file_like.downcast_ref::<linux_object::fs::File>()?.inode())
 }
@@ -102,7 +105,7 @@ impl Syscall<'_> {
         prot: MmapProt,
         flags: usize,
         shared: bool,
-        file: Option<(Arc<dyn FileLike>, Arc<dyn INode>, usize)>,
+        file: Option<HugeFileMap>,
     ) -> SysResult {
         let len = hugetlb_args(addr, len, flags, file.is_some())?;
         let want_write = prot.contains(MmapProt::WRITE);
