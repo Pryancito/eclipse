@@ -95,7 +95,10 @@ pub fn siginfo_layout(signo: i32, code: SignalCode) -> SiginfoLayout {
     {
         return SiginfoLayout::Fault;
     }
-    if signo == Signal::SIGSYS as i32 && code == SignalCode::SYS_SECCOMP {
+    // `NSIGSYS` is 2: both `SYS_SECCOMP` and `SYS_USER_DISPATCH`.
+    if signo == Signal::SIGSYS as i32
+        && (code == SignalCode::SYS_SECCOMP || code == SignalCode::SYS_USER_DISPATCH)
+    {
         return SiginfoLayout::Sys;
     }
     // `SIGIO`, and a real-time signal, with a `POLL_*` code: Linux's filter

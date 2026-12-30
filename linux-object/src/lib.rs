@@ -46,6 +46,7 @@ pub mod perf;
 pub mod process;
 pub mod seccomp;
 pub mod signal;
+pub mod sud;
 pub mod sync;
 pub mod syscall_stats;
 pub mod thread;

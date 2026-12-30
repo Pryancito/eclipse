@@ -195,3 +195,45 @@ fn a_process_with_no_linux_side_is_waitable_as_soon_as_it_has_exited() {
         "a process with no handover of its own was made to wait for one"
     );
 }
+
+/// A pidfd of the dying child says `POLLIN` once a `waitpid(WNOHANG)`
+/// collects it, never in the gap before: the kselftest harness polls each
+/// test's pidfd and then reaps with `WNOHANG`, and inside the gap it read
+/// an uninitialized status and called a passing test failed. And a
+/// readiness subscription made before the exit is woken by the handover.
+#[test]
+fn a_pidfd_is_readable_only_once_the_dying_child_is_waitable() {
+    use crate::fs::{FileLike, OpenFlags, PidFd, PollEvents};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    struct Count(AtomicUsize);
+    impl alloc::task::Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let [reaper, parent, _orphan] = a_subreaper_its_child_and_grandchild(45_106);
+    let fd = PidFd::new(parent.clone(), OpenFlags::empty());
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = core::task::Waker::from(count.clone());
+    let sub = fd.subscribe_readiness(PollEvents::IN, &waker);
+    let (r, pid, f) = (reaper.clone(), parent.id(), fd.clone());
+    let seen = before_the_teardown_of(&parent, move || {
+        (
+            f.poll(PollEvents::IN).unwrap().read,
+            waitpid_nohang(&r, pid),
+        )
+    });
+
+    parent.exit(0);
+
+    let (readable, waited) = seen.lock().unwrap().take().expect("never in the gap");
+    assert!(!readable, "POLLIN before the child could be collected");
+    assert_ne!(waited, Ok(pid));
+    assert!(
+        count.0.load(Ordering::SeqCst) > 0,
+        "the handover woke nobody"
+    );
+    assert!(fd.poll(PollEvents::IN).unwrap().read);
+    assert_eq!(waitpid_nohang(&reaper, pid), Ok(pid));
+    drop(sub);
+}
