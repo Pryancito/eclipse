@@ -61,8 +61,12 @@ pub(super) async fn emulate(
     if thread
         .linux_ext()
         .is_some_and(LinuxThreadExt::seccomp_is_on)
-        && seccomp_refuses(thread, num, &args, addr)?
+        && seccomp_refuses(thread, num, &args, addr).await?
     {
+        // A vsyscall cut short by a signal is not made again: `EINTR`.
+        if let Some(ext) = thread.linux_ext() {
+            ext.take_seccomp_cut();
+        }
         // An errno (or `SECCOMP_RET_TRACE` with nobody to ask) is the
         // call's answer, returned to the caller; a trap or a kill left the
         // number where it was and the thread at the entry.

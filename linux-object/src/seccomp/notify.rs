@@ -212,9 +212,17 @@ pub enum Answer {
 /// `ENOSYS` as a result register: what a call nobody can answer gets.
 const ENOSYS_RET: isize = -(LxError::ENOSYS as isize);
 
+/// Whether the thread that asked has been doomed by a fatal signal, so the
+/// supervisor no longer sees what it asked. A closure rather than the
+/// thread, so the notifier's futures do not carry the whole `Thread` type,
+/// which proving the syscall futures `Send` would have to walk through.
+type Doomed = Box<dyn Fn() -> bool + Send + Sync>;
+
 struct Slot {
     id: u64,
     tid: u64,
+    /// The waiting thread, when there is one to ask whether it is dying.
+    thread: Option<Doomed>,
     data: Data,
     stage: Stage,
     error: i32,
@@ -233,9 +241,21 @@ struct State {
     flags: u64,
 }
 
+impl Slot {
+    /// Whether its thread still waits for an answer. A killed one is about
+    /// to take its notification back, and Linux has taken it back before a
+    /// `waitpid` can report the death: to the supervisor it is gone now.
+    fn alive(&self) -> bool {
+        self.thread
+            .as_ref()
+            .map_or(true, |doomed| !doomed())
+    }
+}
+
 impl State {
+    /// The notification `id`, while its thread waits for it.
     fn slot(&mut self, id: u64) -> Option<&mut Slot> {
-        self.slots.iter_mut().find(|s| s.id == id)
+        self.slots.iter_mut().find(|s| s.id == id).filter(|s| s.alive())
     }
 }
 
@@ -299,6 +319,11 @@ impl Notifier {
         self.publish(&st);
     }
 
+    /// Whether the listener is still open.
+    pub fn is_attached(&self) -> bool {
+        self.state.lock().attached
+    }
+
     /// Whether [`Self::orphan`] has happened.
     pub fn is_orphaned(&self) -> bool {
         self.orphaned.load(Ordering::Acquire)
@@ -322,6 +347,26 @@ impl Notifier {
     /// The thread `tid` asks about the call `data`: `None` when nobody is
     /// listening any more, which is `ENOSYS`.
     pub fn post(self: &Arc<Self>, tid: u64, data: Data) -> Option<Ticket> {
+        self.post_from(tid, None, data)
+    }
+
+    /// [`Self::post`] by `thread`, which the supervisor stops seeing the
+    /// moment it is killed.
+    pub fn post_by(self: &Arc<Self>, thread: &Arc<zircon_object::task::Thread>, data: Data) -> Option<Ticket> {
+        let weak = Arc::downgrade(thread);
+        let doomed: Doomed = Box::new(move || {
+            weak.upgrade()
+                .map_or(true, |t| crate::process::fatal_signal_pending(&t))
+        });
+        self.post_from(thread.id(), Some(doomed), data)
+    }
+
+    fn post_from(
+        self: &Arc<Self>,
+        tid: u64,
+        thread: Option<Doomed>,
+        data: Data,
+    ) -> Option<Ticket> {
         let mut st = self.state.lock();
         if !st.attached {
             return None;
@@ -335,6 +380,7 @@ impl Notifier {
         st.slots.push(Slot {
             id,
             tid,
+            thread,
             data,
             stage: Stage::Init,
             error: 0,
@@ -356,7 +402,7 @@ impl Notifier {
     /// there is none and nobody can post one.
     pub fn try_recv(&self) -> LxResult<Option<Notif>> {
         let mut st = self.state.lock();
-        let found = st.slots.iter_mut().find(|s| s.stage == Stage::Init).map(|s| {
+        let found = st.slots.iter_mut().find(|s| s.stage == Stage::Init && s.alive()).map(|s| {
             s.stage = Stage::Sent;
             // A thread that waits killably once read waits so from here:
             // it is told to look again.
@@ -550,7 +596,7 @@ impl Ticket {
                 let mut st = n.state.lock();
                 self.bell.silence();
                 let killable = n.wait_killable;
-                let Some(s) = st.slot(self.id) else {
+                let Some(s) = st.slots.iter_mut().find(|s| s.id == self.id) else {
                     return Step::Done(Answer::Return(ENOSYS_RET));
                 };
                 match s.addfd.pop_front() {
@@ -575,7 +621,8 @@ impl Ticket {
             let r = install(&req);
             {
                 let mut st = n.state.lock();
-                if let (Some(s), true) = (st.slot(self.id), req.send) {
+                let s = st.slots.iter_mut().find(|s| s.id == self.id);
+                if let (Some(s), true) = (s, req.send) {
                     match r {
                         Ok(fd) => {
                             s.flags = 0;
@@ -596,16 +643,29 @@ impl Ticket {
     /// A signal (`killed`: a kill) ended a wait that [`Self::step`] asked
     /// for with `was_killable`. `None`: keep waiting, killably now -- the
     /// supervisor read it in the meantime and the filter wants that.
+    ///
+    /// Otherwise the notification goes, in the same lock that decided it
+    /// (`interrupted:` in `seccomp_do_user_notification`): a supervisor
+    /// that read it after the decision would answer a call that is being
+    /// made again, and its restart would be read twice.
     pub fn interrupted(&self, was_killable: bool) -> Option<Answer> {
         let n = &self.notifier;
-        let mut st = n.state.lock();
-        let stage = st.slot(self.id).map_or(Stage::Replied, |s| s.stage);
-        if !was_killable && n.wait_killable && stage >= Stage::Sent {
-            return None;
+        let (answer, left) = {
+            let mut st = n.state.lock();
+            let at = st.slots.iter().position(|s| s.id == self.id);
+            let stage = at.map_or(Stage::Replied, |at| st.slots[at].stage);
+            if !was_killable && n.wait_killable && stage >= Stage::Sent {
+                return None;
+            }
+            let left = at.map(|at| st.slots.remove(at).addfd);
+            n.publish(&st);
+            let always = n.restart_before_recv && stage == Stage::Init;
+            (Answer::Interrupted { always }, left)
+        };
+        for req in left.into_iter().flatten() {
+            req.finish(Err(LxError::ESRCH));
         }
-        Some(Answer::Interrupted {
-            always: n.restart_before_recv && stage == Stage::Init,
-        })
+        Some(answer)
     }
 
     /// Until there is something new for [`Self::step`].
@@ -622,7 +682,7 @@ impl Drop for Ticket {
             let Some(at) = st.slots.iter().position(|s| s.id == self.id) else {
                 return;
             };
-            let s = st.slots.swap_remove(at);
+            let s = st.slots.remove(at);
             n.publish(&st);
             s.addfd
         };
@@ -643,7 +703,7 @@ pub async fn ask(
     data: Data,
 ) -> Answer {
     use crate::process::{interruptible_on, killable_on, ProcessExt};
-    let Some(ticket) = notifier.post(thread.id(), data) else {
+    let Some(ticket) = notifier.post_by(thread, data) else {
         return Answer::Return(ENOSYS_RET);
     };
     let proc = thread.proc().linux();
@@ -652,7 +712,12 @@ pub async fn ask(
             Step::Done(a) => return a,
             Step::Wait { killable } => {
                 let ended = if killable {
-                    killable_on(thread, ticket.wait()).await.is_none()
+                    use crate::thread::ThreadExt;
+                    let ext = thread.linux_ext();
+                    ext.inspect(|e| e.set_killable_wait(true));
+                    let killed = killable_on(thread, ticket.wait()).await.is_none();
+                    ext.inspect(|e| e.set_killable_wait(false));
+                    killed
                 } else {
                     interruptible_on(thread, ticket.wait()).await.is_err()
                 };

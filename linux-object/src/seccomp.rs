@@ -539,9 +539,11 @@ impl Filter {
         }))
     }
 
-    /// Whether a filter of the chain has a listener.
+    /// Whether a filter of the chain has a listener, still open: one that
+    /// was closed is gone, as Linux frees `filter->notif` then.
     pub fn has_listener(&self) -> bool {
-        self.chain().any(|f| f.notifier.is_some())
+        self.chain()
+            .any(|f| f.notifier.as_ref().is_some_and(|n| n.is_attached()))
     }
 
     /// Every filter of the chain, the newest first.

@@ -192,8 +192,22 @@ fn a_signal_before_the_read_restarts_as_the_filter_says() {
     let t = n.post(1, call(1)).unwrap();
     assert_eq!(t.interrupted(false), Some(Answer::Interrupted { always: true }));
     // Once read, the supervisor has seen it: SA_RESTART decides.
+    let t = n.post(1, call(1)).unwrap();
     n.try_recv().unwrap().unwrap();
     assert_eq!(t.interrupted(false), Some(Answer::Interrupted { always: false }));
+}
+
+#[test]
+fn an_interrupted_notification_is_gone_before_the_supervisor_can_read_it() {
+    let n = plain();
+    let t = n.post(1, call(1)).unwrap();
+    let id = t.id();
+    assert!(t.interrupted(false).is_some());
+    // The call is being made again; this one must not be read, or the
+    // supervisor would answer it twice.
+    assert!(n.try_recv().unwrap().is_none());
+    assert!(!n.poll().read);
+    assert_eq!(n.id_valid(id), Err(LxError::ENOENT));
 }
 
 #[test]
@@ -202,6 +216,8 @@ fn a_killable_wait_starts_when_the_supervisor_reads() {
     let t = n.post(1, call(1)).unwrap();
     assert_eq!(t.step(&mut no_install), Step::Wait { killable: false });
     assert_eq!(t.interrupted(false), Some(Answer::Interrupted { always: false }));
+    let t = n.post(1, call(1)).unwrap();
+    assert_eq!(t.step(&mut no_install), Step::Wait { killable: false });
     n.try_recv().unwrap().unwrap();
     assert!(t.wait_ready(), "told to look again, and wait killably");
     assert_eq!(t.step(&mut no_install), Step::Wait { killable: true });
@@ -309,9 +325,18 @@ fn the_supervisor_gets_what_the_thread_installed() {
             n.addfd(id, AddFd::new(a_file(), None, false, false)).await
         })
     };
-    // The thread: wake, install, wait for the answer.
-    block_on(t.wait());
-    assert_eq!(t.step(&mut |_: &AddFd| Ok(9)), Step::Wait { killable: false });
+    // The thread: wake, install, wait for the answer. The bell may still
+    // ring from the read before the supervisor queues its descriptor, so
+    // the thread steps until it has installed one, as the real one does.
+    let mut installed = false;
+    while !installed {
+        block_on(t.wait());
+        let step = t.step(&mut |_: &AddFd| {
+            installed = true;
+            Ok(9)
+        });
+        assert_eq!(step, Step::Wait { killable: false });
+    }
     assert_eq!(block_on(sup), Ok(9));
 }
 

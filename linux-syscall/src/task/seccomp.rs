@@ -125,7 +125,9 @@ impl Syscall<'_> {
         // runs it, it could answer "done" to the `setuid` that was to drop
         // root. So either the exec can raise nothing, or it is the
         // administrator who asks.
-        if !proc.no_new_privs() && !proc.capable(CAP_SYS_ADMIN) {
+        // In its own user namespace (`ns_capable(current_user_ns())`): a
+        // process that made one for itself may.
+        if !proc.no_new_privs() && !proc.credentials().own_capable(CAP_SYS_ADMIN) {
             return Err(LxError::EACCES);
         }
         let bytes = len * size_of::<Insn>();
