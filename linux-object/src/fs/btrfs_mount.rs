@@ -14,7 +14,8 @@ use lock::Mutex;
 
 use super::yielding::YieldingMutex;
 use rcore_fs::vfs::{
-    AtimeMode, FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
+    AtimeMode, FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result,
+    Timespec, XattrCall, XattrOut,
 };
 use zcore_drivers::scheme::BlockScheme;
 
@@ -277,6 +278,10 @@ pub struct BtrfsMountFs {
     /// that loses its last name while one is (an open file) stays, as an
     /// orphan, until the last goes (`Btrfs::set_open_check`).
     live: Arc<Mutex<BTreeMap<u64, usize>>>,
+    /// Inode numbers that got their first object, for `reap` to read their
+    /// POSIX ACLs into the registry permission checks consult (a volume
+    /// keeps them across mounts, a tmpfs never has to).
+    acl_load: Mutex<Vec<u64>>,
     /// Inode numbers whose last object went, for `reap` to tell the code:
     /// an object can go while the code's lock is held, so not at once.
     let_go: Mutex<Vec<u64>>,
@@ -398,6 +403,7 @@ impl BtrfsMountFs {
             write_buf: Mutex::new(None),
             dev: rcore_fs::vfs::anon_dev(),
             live,
+            acl_load: Mutex::new(Vec::new()),
             let_go: Mutex::new(Vec::new()),
         });
         *arc.this.lock() = Arc::downgrade(&arc);
@@ -411,6 +417,15 @@ impl BtrfsMountFs {
     /// Tell the code of the inodes whose last object went: an orphan among
     /// them is purged now.
     fn reap(&self, fs: &mut Btrfs) {
+        let fresh = core::mem::take(&mut *self.acl_load.lock());
+        for ino in fresh {
+            for name in [super::acl::ACL_ACCESS, super::acl::ACL_DEFAULT] {
+                if let Ok(Some(v)) = fs.get_xattr(ino, name.as_bytes()) {
+                    let acl = super::acl::Acl::parse(&v).ok().flatten();
+                    super::acl::remember(self.dev, ino as usize, name, acl);
+                }
+            }
+        }
         let gone = core::mem::take(&mut *self.let_go.lock());
         for ino in gone {
             if self.live.lock().contains_key(&ino) {
@@ -423,7 +438,15 @@ impl BtrfsMountFs {
     }
 
     fn inode(&self, ino: u64) -> Arc<BtrfsMountINode> {
-        *self.live.lock().entry(ino).or_insert(0) += 1;
+        let first = {
+            let mut live = self.live.lock();
+            let n = live.entry(ino).or_insert(0);
+            *n += 1;
+            *n == 1
+        };
+        if first {
+            self.acl_load.lock().push(ino);
+        }
         Arc::new(BtrfsMountINode {
             fs: self.arc(),
             ino,
@@ -673,6 +696,35 @@ impl INode for BtrfsMountINode {
                 map_err(e)
             }),
         }
+    }
+
+    /// Extended attributes, in the volume's own `XATTR_ITEM`s.
+    fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        Some(match call {
+            XattrCall::Get(name) => match fs.get_xattr(self.ino, name.as_bytes()) {
+                Ok(Some(v)) => Ok(XattrOut::Value(v)),
+                Ok(None) => Err(FsError::EntryNotFound),
+                Err(e) => Err(map_err(e)),
+            },
+            XattrCall::List => fs.list_xattrs(self.ino).map_err(map_err).map(|names| {
+                let mut out = Vec::new();
+                for n in names {
+                    out.extend_from_slice(&n);
+                    out.push(0);
+                }
+                XattrOut::Names(out)
+            }),
+            XattrCall::Set { name, value, flags } => fs
+                .set_xattr(self.ino, name.as_bytes(), value, flags)
+                .map(|_| XattrOut::Done)
+                .map_err(map_err),
+            XattrCall::Remove(name) => fs
+                .remove_xattr(self.ino, name.as_bytes())
+                .map(|_| XattrOut::Done)
+                .map_err(map_err),
+        })
     }
 
     /// `FALLOC_FL_PUNCH_HOLE` frees the range's extents (generic/539);

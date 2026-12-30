@@ -293,3 +293,46 @@ fn a_punched_hole_reads_zeros_and_is_a_hole() {
     }
     check(&img.0);
 }
+
+#[test]
+fn extended_attributes_are_kept_as_linux_keeps_them() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("xattr", 256 << 20, &[]);
+    let a;
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.set_xattr(a, b"user.one", b"1", 0).unwrap();
+        fs.set_xattr(a, b"user.two", &[2u8; 3000], 0).unwrap();
+        assert_eq!(
+            fs.set_xattr(a, b"user.one", b"x", btrfs::fs::XATTR_CREATE),
+            Err(btrfs::Error::Exists)
+        );
+        assert_eq!(
+            fs.set_xattr(a, b"user.nope", b"x", btrfs::fs::XATTR_REPLACE),
+            Err(btrfs::Error::NotFound)
+        );
+        fs.set_xattr(a, b"user.one", b"uno", btrfs::fs::XATTR_REPLACE).unwrap();
+        assert!(fs.set_xattr(a, b"user.big", &vec![0u8; 20000], 0).is_err());
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+    {
+        let mut fs = mount(&img.0);
+        assert_eq!(fs.get_xattr(a, b"user.one").unwrap(), Some(b"uno".to_vec()));
+        let mut names = fs.list_xattrs(a).unwrap();
+        names.sort();
+        assert_eq!(names, vec![b"user.one".to_vec(), b"user.two".to_vec()]);
+        fs.remove_xattr(a, b"user.two").unwrap();
+        assert_eq!(fs.get_xattr(a, b"user.two").unwrap(), None);
+        assert_eq!(fs.remove_xattr(a, b"user.two"), Err(btrfs::Error::NotFound));
+        let root = fs.root_ino();
+        fs.unlink(root, "a").unwrap();
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+}

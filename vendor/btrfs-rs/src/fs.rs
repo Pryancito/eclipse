@@ -11,6 +11,9 @@ use crate::tree::{RootCache, Tree};
 use crate::volume::Volume;
 use crate::{Error, Result};
 
+mod xattr;
+pub use xattr::{XATTR_CREATE, XATTR_REPLACE};
+
 /// Reserved physical area at the start of the device (contains the primary
 /// superblock at 64 KiB).
 const DEV_RESERVED: u64 = 0x10_0000; // 1 MiB
