@@ -338,6 +338,10 @@ fn supported_cpuid() -> Vec<CpuidEntry> {
     out.retain_mut(|e| {
         let mut r = [e.eax, e.ebx, e.ecx, e.edx];
         let keep = super::x86_cpuid::mask_supported(e.function, e.index, &mut r);
+        // The virtual PMU, only when the host has a PMU of its own.
+        if let Some(caps) = kernel_hal::vcpu::vpmu_caps() {
+            super::x86_cpuid::offer_pmu(e.function, &mut r, &caps);
+        }
         [e.eax, e.ebx, e.ecx, e.edx] = r;
         keep
     });
@@ -1682,6 +1686,11 @@ impl VcpuFd {
                 continue;
             }
             let exit = st.hw.run(guest.root(), guest.tlb());
+            // A guest counter overflowed: its LVTPC interrupt (the PMU is
+            // only offered with the APIC in the kernel's hands).
+            if st.hw.take_pmi() && split {
+                self.apic.lock().perf_irq();
+            }
             if split {
                 let cr8 = st.hw.cr8() as u32;
                 let mut a = self.apic.lock();

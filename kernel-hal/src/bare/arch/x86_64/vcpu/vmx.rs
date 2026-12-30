@@ -57,6 +57,9 @@ const PROC_CR3_STORE: u32 = 1 << 16;
 const PROC_CR8_LOAD: u32 = 1 << 19;
 const PROC_CR8_STORE: u32 = 1 << 20;
 const PROC_MWAIT: u32 = 1 << 10;
+/// RDPMC exits: the virtual PMU answers it (or #GP), never the host's
+/// counters.
+const PROC_RDPMC: u32 = 1 << 11;
 const PROC_MONITOR: u32 = 1 << 29;
 const PROC_UNCOND_IO: u32 = 1 << 24;
 const PROC2_RDTSCP: u32 = 1 << 3;
@@ -80,6 +83,7 @@ const EXIT_EXT_INTR: u32 = 1;
 const EXIT_TRIPLE_FAULT: u32 = 2;
 const EXIT_IRQ_WINDOW: u32 = 7;
 const EXIT_CPUID: u32 = 10;
+const EXIT_RDPMC: u32 = 15;
 const EXIT_GETSEC: u32 = 11;
 const EXIT_HLT: u32 = 12;
 const EXIT_INVD: u32 = 13;
@@ -168,6 +172,7 @@ impl Controls {
                 | PROC_TSC_OFFSET
                 | PROC_UNCOND_IO
                 | PROC_MWAIT
+                | PROC_RDPMC
                 | PROC_MONITOR
                 | PROC_CR8_LOAD
                 | PROC_CR8_STORE
@@ -852,6 +857,7 @@ impl Vmx {
             }
             EXIT_TRIPLE_FAULT => Raw::Done(Exit::Shutdown),
             EXIT_CPUID => Raw::Cpuid,
+            EXIT_RDPMC => Raw::Rdpmc,
             EXIT_HLT => {
                 self.skip();
                 Raw::Done(Exit::Hlt)
