@@ -2731,7 +2731,12 @@ impl Syscall<'_> {
                 };
             }
             let (f, empty) = commit_bundle(ring, &picks, sent);
-            if !bundle || empty || err.is_some() || inline {
+            // A bundle goes on while its group has buffers (`io_send_finish`):
+            // what went out is posted with `IORING_CQE_F_MORE`, and the rest
+            // waits for room in the socket, in the worker when this ran
+            // inline.
+            let again = matches!(err, None | Some(LxError::EAGAIN));
+            if !bundle || empty || !again {
                 return Issued::Done(sent as i32, f);
             }
             let more = ring.post_more(Cqe {
@@ -2742,6 +2747,9 @@ impl Syscall<'_> {
             });
             if !more {
                 return Issued::Done(sent as i32, f);
+            }
+            if inline {
+                return Issued::WouldBlock;
             }
         }
     }
