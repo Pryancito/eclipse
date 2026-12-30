@@ -661,6 +661,14 @@ impl Syscall<'_> {
         if old_metadata.type_ == FileType::Dir && is_same_or_below(&new_dir_inode, &old_metadata)? {
             return Err(LxError::EINVAL);
         }
+        // And "target should not be an ancestor of source": `ENOTEMPTY`,
+        // the other half of the same trap, also before Landlock asks.
+        if let Some(new_inode) = new_inode.as_ref() {
+            let new_meta = new_inode.metadata()?;
+            if new_meta.type_ == FileType::Dir && is_same_or_below(&old_dir_inode, &new_meta)? {
+                return Err(LxError::ENOTEMPTY);
+            }
+        }
         // `security_path_rename`: Landlock's refer rules, before
         // `vfs_rename` looks at whether anything moves at all.
         if linux_object::landlock::current().is_some() {
