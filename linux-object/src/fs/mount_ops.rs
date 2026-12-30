@@ -507,9 +507,7 @@ fn mount_fs_in(
     if in_user_ns && !userns_mountable {
         return Err(LxError::EPERM);
     }
-    if let Some(done) =
-        overlay_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data)
-    {
+    if let Some(done) = overlay_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data) {
         if done.is_ok() {
             super::dcache::invalidate();
         }
@@ -2346,9 +2344,9 @@ mod move_tests {
 
 mod cgroup_mount;
 mod fuse_mount;
-mod overlay_mount;
 #[cfg(test)]
 mod mount_tree_tests;
+mod overlay_mount;
 
 #[cfg(test)]
 mod tmpfs_size_tests {

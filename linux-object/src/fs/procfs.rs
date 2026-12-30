@@ -50,7 +50,6 @@ mod hunter_proc;
 #[cfg(test)]
 mod hunter_proc_tests;
 mod id_map;
-mod timens_offsets;
 /// `/proc/interrupts`: each interrupt's count on each CPU.
 mod interrupts;
 mod io;
@@ -66,23 +65,24 @@ mod mounts_tests;
 #[cfg(test)]
 mod net_arp_tests;
 mod ns;
-pub use ns::{namespaces_of, nsfs_target, NsRef};
+mod timens_offsets;
 pub use checkpoint::{register_timers_reporter, TimerShown};
+pub use ns::{namespaces_of, nsfs_target, NsRef};
 mod pid_ns_root;
 mod tid_top;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
 mod coredump_sysctl;
+mod fanotify_sysctl;
 mod hugetlb_sysctl;
 mod ipc_sysctl;
 mod locks;
 mod maps;
 mod mqueue_sysctl;
-mod vm_dirty_sysctl;
-mod verity_sysctl;
-mod fanotify_sysctl;
-mod user_sysctl;
 mod ns_last_pid;
+mod user_sysctl;
+mod verity_sysctl;
+mod vm_dirty_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
@@ -123,7 +123,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 69] = [
+const PROC_ROOT_STATIC: [&str; 71] = [
     "net",
     "devices",
     "hung",
@@ -1503,6 +1503,7 @@ impl INode for ProcPidDirINode {
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
             "timers" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
+                whose: self.whose.clone(),
                 kind: ProcPidFileKind::Timers,
             })),
             "map_files" => Ok(Arc::new(checkpoint::MapFilesDir::new(self.pid))),
@@ -2258,7 +2259,8 @@ impl INode for ProcSysKernelDirINode {
                 .map(|(n, _, _)| *n)
                 .or_else(|| coredump_sysctl::name(id - 22 - ipc_sysctl::FILES.len()))
                 .or_else(|| {
-                    let i = (id - 22 - ipc_sysctl::FILES.len()).checked_sub(coredump_sysctl::COUNT)?;
+                    let i =
+                        (id - 22 - ipc_sysctl::FILES.len()).checked_sub(coredump_sysctl::COUNT)?;
                     tunables::KERNEL_FILES.get(i).copied()
                 })
                 .map(String::from)

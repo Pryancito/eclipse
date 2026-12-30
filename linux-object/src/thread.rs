@@ -749,7 +749,9 @@ impl Drop for LinuxThreadGuard<'_> {
         self.ext
             .sud
             .store(self.guard.sud.is_some(), Ordering::Release);
-        self.ext.io_seq.store(self.guard.ioports.seq(), Ordering::Release);
+        self.ext
+            .io_seq
+            .store(self.guard.ioports.seq(), Ordering::Release);
         // Something became deliverable that was not: a wait parked on this
         // thread is told here, whoever queued it and whether or not they
         // remembered to (`wake_signal_sleeper`).

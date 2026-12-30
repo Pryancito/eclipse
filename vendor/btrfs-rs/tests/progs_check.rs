@@ -521,20 +521,34 @@ fn verity_items_are_linux_s() {
         ino = fs.create(root, "v", FileKind::Regular, 0o644, 0).unwrap();
         fs.write(ino, 0, &vec![7u8; 9000]).unwrap();
         let tree: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
-        fs.verity_write(ino, VerityItems::MerkleTree, 0, &tree[..4096]).unwrap();
-        fs.verity_write(ino, VerityItems::MerkleTree, 4096, &tree[4096..]).unwrap();
+        fs.verity_write(ino, VerityItems::MerkleTree, 0, &tree[..4096])
+            .unwrap();
+        fs.verity_write(ino, VerityItems::MerkleTree, 4096, &tree[4096..])
+            .unwrap();
         let desc = vec![1u8; 256];
         fs.verity_finish(ino, &desc).unwrap();
         assert!(fs.is_verity(ino).unwrap());
         assert_eq!(fs.verity_descriptor(ino).unwrap(), desc);
         let mut back = vec![0u8; 5000];
-        assert_eq!(fs.verity_read(ino, VerityItems::MerkleTree, 0, &mut back).unwrap(), 5000);
+        assert_eq!(
+            fs.verity_read(ino, VerityItems::MerkleTree, 0, &mut back)
+                .unwrap(),
+            5000
+        );
         assert_eq!(back, tree);
         let mut mid = vec![0u8; 100];
-        assert_eq!(fs.verity_read(ino, VerityItems::MerkleTree, 2000, &mut mid).unwrap(), 100);
+        assert_eq!(
+            fs.verity_read(ino, VerityItems::MerkleTree, 2000, &mut mid)
+                .unwrap(),
+            100
+        );
         assert_eq!(&mid[..], &tree[2000..2100]);
         // Past the end: nothing.
-        assert_eq!(fs.verity_read(ino, VerityItems::MerkleTree, 5000, &mut mid).unwrap(), 0);
+        assert_eq!(
+            fs.verity_read(ino, VerityItems::MerkleTree, 5000, &mut mid)
+                .unwrap(),
+            0
+        );
         fs.sync().unwrap();
     }
     check(&img.0);

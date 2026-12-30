@@ -497,10 +497,12 @@ fn device_nodes_need_the_overlays_own_mknod_right() {
     let r = rig();
     let ovl = mount(&r);
     let root = ovl.root_inode();
-    root.create2("null", FileType::CharDevice, 0o644, 0x103).unwrap();
+    root.create2("null", FileType::CharDevice, 0o644, 0x103)
+        .unwrap();
     ovl.set_may_mknod(false);
     assert_eq!(
-        root.create2("zero", FileType::CharDevice, 0o644, 0x105).err(),
+        root.create2("zero", FileType::CharDevice, 0o644, 0x105)
+            .err(),
         Some(FsError::NotPermitted)
     );
     assert!(r.upper.find("zero").is_err());

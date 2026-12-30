@@ -46,24 +46,7 @@ impl VerityItems {
     }
 }
 
-
 impl Btrfs {
-    /// The whole `btrfs_inode_item::flags`, `ro_flags` in its top half.
-    pub fn inode_flags(&mut self, ino: u64) -> Result<u64> {
-        Ok(self.read_inode(ino)?.flags)
-    }
-
-    /// Replace the bottom half of the inode's flags (`flags`, what chattr
-    /// changes), keeping `ro_flags` as they are.
-    pub fn set_inode_flags(&mut self, ino: u64, flags: u32) -> Result<()> {
-        self.begin_write()?;
-        let mut inode = self.read_inode(ino)?;
-        inode.flags = (inode.flags & !0xffff_ffff) | flags as u64;
-        inode.ctime = self.now();
-        self.write_inode(ino, &inode)?;
-        self.commit(false)
-    }
-
     /// Whether the file has fs-verity.
     pub fn is_verity(&mut self, ino: u64) -> Result<bool> {
         Ok(self.inode_flags(ino)? & INODE_RO_VERITY != 0)
@@ -96,7 +79,13 @@ impl Btrfs {
     }
 
     /// `write_key_bytes`: `data` as items of `kind` from byte `offset`.
-    pub fn verity_write(&mut self, ino: u64, kind: VerityItems, offset: u64, data: &[u8]) -> Result<()> {
+    pub fn verity_write(
+        &mut self,
+        ino: u64,
+        kind: VerityItems,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -117,7 +106,13 @@ impl Btrfs {
 
     /// `read_key_bytes`: as many bytes of `kind` from byte `offset` as there
     /// are without a gap, up to `buf.len()`. Returns how many it copied.
-    pub fn verity_read(&mut self, ino: u64, kind: VerityItems, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    pub fn verity_read(
+        &mut self,
+        ino: u64,
+        kind: VerityItems,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }

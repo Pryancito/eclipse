@@ -504,5 +504,9 @@ fn a_sysfs_away_from_sys_is_the_tree_and_takes_a_tmpfs_on_kernel() {
     assert_eq!(on_kernel, Ok(0), "mount -t tmpfs on run/b/kernel");
     assert_eq!(made, Ok(()), "a file in that tmpfs");
     assert_eq!(gone, (Ok(0), Ok(0)), "umount both");
-    assert_eq!(left, Err(LxError::ENOENT), "run/b is the plain directory again");
+    assert_eq!(
+        left,
+        Err(LxError::ENOENT),
+        "run/b is the plain directory again"
+    );
 }

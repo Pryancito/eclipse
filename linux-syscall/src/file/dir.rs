@@ -636,9 +636,7 @@ impl Syscall<'_> {
         let new_inode = match new_dir_inode.find(new_file_name) {
             Ok(inode) => Some(inode),
             Err(FsError::EntryNotFound) => None,
-            Err(e) if linux_object::fs::fuse::is_fuse_inode(&new_dir_inode) => {
-                return Err(e.into())
-            }
+            Err(e) if linux_object::fs::fuse::is_fuse_inode(&new_dir_inode) => return Err(e.into()),
             Err(_) => None,
         };
         if new_inode.is_none() {

@@ -107,8 +107,8 @@ impl INode for Node {
 #[cfg(test)]
 mod tests {
     use super::super::SYS_ROOT;
-    use alloc::vec::Vec;
     use alloc::string::String;
+    use alloc::vec::Vec;
 
     fn read(path: &str) -> String {
         let node = SYS_ROOT.lookup(path).unwrap();

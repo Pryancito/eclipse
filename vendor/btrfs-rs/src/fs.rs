@@ -340,7 +340,12 @@ impl Btrfs {
     /// mounts of the device makes it another volume.
     pub fn device_superblock_is_ours(&self) -> bool {
         let mut raw = alloc::vec![0u8; SUPERBLOCK_SIZE];
-        if self.vol.dev.read_at(SUPERBLOCK_OFFSETS[0], &mut raw).is_err() {
+        if self
+            .vol
+            .dev
+            .read_at(SUPERBLOCK_OFFSETS[0], &mut raw)
+            .is_err()
+        {
             return false;
         }
         let disk = Superblock { raw };
@@ -696,8 +701,7 @@ impl Btrfs {
                         // Another mapping still refers to it (a punched
                         // extent cut in two): one ref less, the space stays.
                         let p = crate::squota::data_refs_start(&data);
-                        let one_inline =
-                            data.len() == p + 1 + 28 && data[p] == EXTENT_DATA_REF_KEY;
+                        let one_inline = data.len() == p + 1 + 28 && data[p] == EXTENT_DATA_REF_KEY;
                         t.update_in_place(EXTENT_TREE, key, |d| {
                             let refs = get_u64(d, 0);
                             put_u64(d, 0, refs - 1);

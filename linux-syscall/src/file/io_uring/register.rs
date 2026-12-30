@@ -18,8 +18,7 @@ impl Syscall<'_> {
             // No ring: `io_uring_register_blind`, under the task's own
             // register restrictions.
             if let Some(r) = self.linux_process().io_uring_restrict() {
-                if r.reg_registered && (opcode as usize >= 256 || !r.register_op[opcode as usize])
-                {
+                if r.reg_registered && (opcode as usize >= 256 || !r.register_op[opcode as usize]) {
                     return Err(LxError::EACCES);
                 }
             }
@@ -1044,7 +1043,10 @@ pub(super) fn register_restrictions(ring: &Arc<Ring>, arg: usize, nr: u32) -> Sy
     let mut slot = ring.restrictions.lock();
     // Only one registration; restrictions the ring has from its task
     // count as one.
-    if slot.as_ref().is_some_and(|r| r.op_registered || r.reg_registered) {
+    if slot
+        .as_ref()
+        .is_some_and(|r| r.op_registered || r.reg_registered)
+    {
         return Err(LxError::EBUSY);
     }
     let mut r = slot.clone().unwrap_or_default();
@@ -1083,7 +1085,11 @@ fn register_mem_region(ring: &Arc<Ring>, arg: usize, nr: u32) -> SysResult {
     // Memory the kernel allocates and the process maps is not offered:
     // only the process's own.
     if rflags & 1 == 0 {
-        return Err(if addr != 0 { LxError::EFAULT } else { LxError::EINVAL });
+        return Err(if addr != 0 {
+            LxError::EFAULT
+        } else {
+            LxError::EINVAL
+        });
     }
     if addr == 0 {
         return Err(LxError::EFAULT);
@@ -1159,7 +1165,11 @@ impl Syscall<'_> {
         if lp.io_uring_restrict().is_some() {
             return Err(LxError::EPERM);
         }
-        if !lp.no_new_privs() && !lp.credentials().capable(linux_object::process::CAP_SYS_ADMIN) {
+        if !lp.no_new_privs()
+            && !lp
+                .credentials()
+                .capable(linux_object::process::CAP_SYS_ADMIN)
+        {
             return Err(LxError::EACCES);
         }
         if nr != 1 {

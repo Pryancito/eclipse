@@ -18,8 +18,10 @@ fn have_squota_progs() -> bool {
     Command::new("btrfstune")
         .arg("--help")
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("--enable-simple-quota")
-            || String::from_utf8_lossy(&o.stderr).contains("--enable-simple-quota"))
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout).contains("--enable-simple-quota")
+                || String::from_utf8_lossy(&o.stderr).contains("--enable-simple-quota")
+        })
         .unwrap_or(false)
 }
 
@@ -35,13 +37,25 @@ fn mkfs(name: &str) -> Img {
     let f = fs::File::create(&p).unwrap();
     f.set_len(512 << 20).unwrap();
     drop(f);
-    let out = Command::new("mkfs.btrfs").arg("-q").arg(&p).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("mkfs.btrfs")
+        .arg("-q")
+        .arg(&p)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Img(p)
 }
 
 fn mount(img: &Path) -> Btrfs {
-    let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)
+        .unwrap();
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(f).unwrap());
     Btrfs::mount(dev, false).unwrap()
 }
@@ -59,7 +73,11 @@ fn run(cmd: &str, args: &[&str], img: &Path) -> String {
 
 /// `btrfs check` passes, and its squota recount agrees with ours.
 fn check(img: &Path) {
-    let text = run("btrfs", &["check", "--force", "--readonly", "--qgroup-report"], img);
+    let text = run(
+        "btrfs",
+        &["check", "--force", "--readonly", "--qgroup-report"],
+        img,
+    );
     if std::env::var("QG_SHOW").is_ok() {
         eprintln!("{text}");
     }
@@ -197,7 +215,8 @@ fn subvolumes_snapshots_and_limits() {
         let r = fs.subvol_root_ino(boom);
         file(&mut fs, r, "y", 50000);
         for i in 0..5 {
-            fs.subvol_snapshot(boom, root, &format!("BOOM.{i}"), false).unwrap();
+            fs.subvol_snapshot(boom, root, &format!("BOOM.{i}"), false)
+                .unwrap();
         }
         s = fs.lookup(root, "BOOM.0").map(btrfs::ino_root).unwrap();
         let rs = fs.subvol_root_ino(s);
@@ -214,7 +233,10 @@ fn subvolumes_snapshots_and_limits() {
         // What fits goes in; the next write is refused.
         n = fs.write(big, 0, &vec![1u8; 1 << 20]).unwrap();
         assert!(n < 1 << 20, "{n}");
-        assert_eq!(fs.write(big, n as u64, &vec![1u8; 1 << 20]), Err(Error::QuotaExceeded));
+        assert_eq!(
+            fs.write(big, n as u64, &vec![1u8; 1 << 20]),
+            Err(Error::QuotaExceeded)
+        );
         fs.sync().unwrap();
     }
     check(&img.0);

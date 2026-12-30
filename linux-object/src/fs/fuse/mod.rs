@@ -224,5 +224,9 @@ pub fn refresh_file(file: &Arc<dyn crate::fs::FileLike>) -> LxResult<()> {
 /// `symlink(2)` in a FUSE directory: one `SYMLINK`.
 pub fn symlink(dir: &Arc<dyn INode>, name: &str, target: &str) -> Option<LxResult<()>> {
     let node = any_mounted().then(|| node_of(&**dir)).flatten()?;
-    Some(node.symlink(name, target).map(|_| ()).map_err(LxError::from))
+    Some(
+        node.symlink(name, target)
+            .map(|_| ())
+            .map_err(LxError::from),
+    )
 }

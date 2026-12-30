@@ -1271,7 +1271,11 @@ impl Syscall<'_> {
             // What a submission returns is SQ slots: a 128-byte entry of a
             // mixed ring is two (`io_submit_sqes`'s `left`).
             let mixed = ring.flags & IORING_SETUP_SQE_MIXED != 0;
-            taken += if mixed && linux_object::fs::io_uring::is_128_op(sqe.opcode()) { 2 } else { 1 };
+            taken += if mixed && linux_object::fs::io_uring::is_128_op(sqe.opcode()) {
+                2
+            } else {
+                1
+            };
             let mut req = self.prep(ring, sqe);
             let failed = req.fail.is_some();
             if chain_failed && req.fail.is_none() {
@@ -1737,8 +1741,8 @@ impl Syscall<'_> {
                     return Some(r);
                 }
                 if let Some(u) = tinf.update.lock().take() {
-                    tflags = (tflags & !(IORING_TIMEOUT_ABS | IORING_TIMEOUT_CLOCK_MASK))
-                        | u[2] as u32;
+                    tflags =
+                        (tflags & !(IORING_TIMEOUT_ABS | IORING_TIMEOUT_CLOCK_MASK)) | u[2] as u32;
                     deadline = deadline_of(Duration::new(u[0], u[1] as u32), tflags);
                 }
                 if kernel_hal::timer::timer_now() >= deadline {

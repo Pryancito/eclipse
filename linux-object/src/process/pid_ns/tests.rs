@@ -108,7 +108,7 @@ fn a_write_of_ns_last_pid_makes_the_next_number_the_one_after_it() {
     ns.set_last_number(0).unwrap();
     ns.attach(9211, true).unwrap();
     assert_eq!(ns.number_of(9211), Some(6));
-    assert_eq!(ns.set_last_number(PID_MAX), Err(LxError::EINVAL));
+    assert_eq!(ns.set_last_number(pid_max()), Err(LxError::EINVAL));
 }
 
 #[test]

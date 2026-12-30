@@ -152,7 +152,9 @@ mod tests {
         let limits = crate::ipc::IpcLimits::default();
         assert_eq!(limits.next_id(crate::ipc::IpcKind::Shm), -1);
         assert!(limits.set_next_id(crate::ipc::IpcKind::Shm, "-2").is_err());
-        limits.set_next_id(crate::ipc::IpcKind::Shm, "4242\n").unwrap();
+        limits
+            .set_next_id(crate::ipc::IpcKind::Shm, "4242\n")
+            .unwrap();
         assert_eq!(limits.take_next_id(crate::ipc::IpcKind::Shm), Some(4242));
         assert_eq!(limits.next_id(crate::ipc::IpcKind::Shm), -1);
         assert_eq!(limits.take_next_id(crate::ipc::IpcKind::Msg), None);

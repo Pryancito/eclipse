@@ -34,25 +34,27 @@ mod eclipsefs_pending;
 pub(crate) mod epoll;
 /// System-wide `epoll_wait(2)` usage counters, for `/proc/perf/kernel`.
 pub use epoll::stats as epoll_stats;
+/// Device-mapper: `/dev/mapper/control` and `/dev/dm-N`.
+pub mod dm;
+pub mod dnotify;
 mod drm_bring_up;
 mod eventfd;
 pub mod exec_content;
+pub mod fanotify;
 mod file;
 mod flagged_fs;
 pub mod flock;
 pub mod freeze;
-pub mod fuse;
 mod fstab_line;
+pub mod fuse;
 mod handle_fd;
 pub mod hunter_config;
 pub mod hunter_feeds;
-pub mod dnotify;
-pub mod fanotify;
 pub mod inotify;
 pub mod io_uring;
-pub mod kmsg;
 pub mod ioctl;
 mod kbd_layout;
+pub mod kmsg;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub mod kvm;
 /// `/dev/kvm` on aarch64 (EL2) and riscv64 (H extension).
@@ -99,8 +101,6 @@ pub(crate) mod kvm_tables;
 mod late_root;
 /// `/dev/loop-control` and `/dev/loopN`.
 pub mod loopdev;
-/// Device-mapper: `/dev/mapper/control` and `/dev/dm-N`.
-pub mod dm;
 mod memfd;
 mod mnt_ns;
 pub mod mount_fd;
@@ -329,7 +329,10 @@ pub fn is_mount_root(inode: &Arc<dyn INode>, ino: usize) -> bool {
     if let Some(m) = (&**inode as &dyn core::any::Any).downcast_ref::<MNode>() {
         return m.is_mount_root_numbered(ino);
     }
-    match (inode.node_identity(), inode.fs().root_inode().node_identity()) {
+    match (
+        inode.node_identity(),
+        inode.fs().root_inode().node_identity(),
+    ) {
         (Some(a), Some(b)) => a == b,
         _ => false,
     }
@@ -1816,7 +1819,11 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
-    devfs_mknod(&devfs_root, "btrfs-control", devfs::btrfs_control::BtrfsControl::new());
+    devfs_mknod(
+        &devfs_root,
+        "btrfs-control",
+        devfs::btrfs_control::BtrfsControl::new(),
+    );
     // `/dev/mapper/control`.
     dm::init_nodes(&devfs_root);
     // `/dev/ublk-control` (`fs::ublk`).

@@ -128,6 +128,7 @@ const NOBODY: Fown = Fown {
 pub(super) fn socket_ioctl(
     file: &Arc<dyn FileLike>,
     proc: &LinuxProcess,
+    fd: linux_object::fs::FileDesc,
     request: usize,
     arg: usize,
 ) -> Option<LxResult<usize>> {
@@ -147,7 +148,10 @@ pub(super) fn socket_ioctl(
         UserInPtr::<i32>::from(arg)
             .read()
             .map_err(Into::into)
-            .and_then(|who| fcntl(file, proc, F_SETOWN, who as isize as usize).unwrap_or(Err(LxError::EINVAL)))
+            .and_then(|who| {
+                fcntl(file, proc, fd, F_SETOWN, who as isize as usize)
+                    .unwrap_or(Err(LxError::EINVAL))
+            })
     })
 }
 

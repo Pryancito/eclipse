@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn timers_and_map_files_are_in_the_pid_directory() {
         let proc = a_process(9_310_002);
-        let dir = ProcPidDirINode { pid: proc.id() };
+        let dir = ProcPidDirINode::new(proc.id());
         register_timers_reporter(two_timers);
         let timers = dir.find("timers").unwrap();
         let mut buf = [0u8; 256];

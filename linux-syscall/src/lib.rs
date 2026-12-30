@@ -51,8 +51,8 @@ pub use self::restart::{
     restart_number, restarts_after_handler, restarts_after_stop, restarts_whatever_the_handler,
 };
 pub use self::rseq::{rseq_before_user, RseqResume};
-pub use self::time::run_cpu_timers;
 pub use self::task::ExecArrays;
+pub use self::time::run_cpu_timers;
 
 mod consts {
     // generated from syscall.h.in

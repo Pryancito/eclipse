@@ -2167,9 +2167,10 @@ fn handle_signal(
         // `code` above is the number a SHELL prints for a signal death
         // (128 + n); the STATUS a `wait` reads is a different shape entirely.
         // Store "killed by this signal", so `WIFSIGNALED` can be true.
-        thread
-            .proc()
-            .exit_from(thread.id(), linux_object::process::exit_code_killed_by(signal as u8));
+        thread.proc().exit_from(
+            thread.id(),
+            linux_object::process::exit_code_killed_by(signal as u8),
+        );
         return ctx;
     }
     // The set the handler runs under: what the thread already had blocked,
@@ -2287,11 +2288,10 @@ fn handle_signal(
                 signal,
                 user_sp,
             );
-            thread
-                .proc()
-                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
-                    Signal::SIGSEGV as u8,
-                ));
+            thread.proc().exit_from(
+                thread.id(),
+                linux_object::process::exit_code_killed_by(Signal::SIGSEGV as u8),
+            );
             return ctx;
         }
     };
@@ -2311,11 +2311,10 @@ fn handle_signal(
             sp,
             err,
         );
-        thread
-            .proc()
-            .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
-                Signal::SIGSEGV as u8,
-            ));
+        thread.proc().exit_from(
+            thread.id(),
+            linux_object::process::exit_code_killed_by(Signal::SIGSEGV as u8),
+        );
         return ctx;
     }
     // Work out the return address before anything is pushed: a handler we
@@ -2335,11 +2334,10 @@ fn handle_signal(
                 thread.proc().id(),
                 signal,
             );
-            thread
-                .proc()
-                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
-                    Signal::SIGSEGV as u8,
-                ));
+            thread.proc().exit_from(
+                thread.id(),
+                linux_object::process::exit_code_killed_by(Signal::SIGSEGV as u8),
+            );
             return ctx;
         }
     };
@@ -2437,11 +2435,10 @@ fn setup_i386_frame(
                 signal,
                 frame_top,
             );
-            thread
-                .proc()
-                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
-                    Signal::SIGSEGV as u8,
-                ));
+            thread.proc().exit_from(
+                thread.id(),
+                linux_object::process::exit_code_killed_by(Signal::SIGSEGV as u8),
+            );
             return ctx;
         }
     };
@@ -2521,11 +2518,10 @@ fn setup_old_i386_frame(
                 signal,
                 frame_top,
             );
-            thread
-                .proc()
-                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
-                    Signal::SIGSEGV as u8,
-                ));
+            thread.proc().exit_from(
+                thread.id(),
+                linux_object::process::exit_code_killed_by(Signal::SIGSEGV as u8),
+            );
             return ctx;
         }
     };

@@ -38,7 +38,10 @@ const COMMON: &[(&str, &str)] = &[
         "io_setup, io_submit, io_getevents (linux-syscall file/aio.rs)",
     ),
     ("CONFIG_INOTIFY_USER", "inotify_*"),
-    ("CONFIG_FANOTIFY", "fanotify_init, fanotify_mark (fs/fanotify)"),
+    (
+        "CONFIG_FANOTIFY",
+        "fanotify_init, fanotify_mark (fs/fanotify)",
+    ),
     (
         "CONFIG_FANOTIFY_ACCESS_PERMISSIONS",
         "FAN_OPEN_PERM, FAN_ACCESS_PERM (fanotify/perm.rs)",
@@ -84,7 +87,10 @@ const COMMON: &[(&str, &str)] = &[
     ),
     ("CONFIG_BLK_DEV_LOOP", "/dev/loop-control, /dev/loopN"),
     ("CONFIG_KVM", "/dev/kvm"),
-    ("CONFIG_IO_URING", "io_uring_setup, io_uring_enter (linux-syscall file/io_uring.rs)"),
+    (
+        "CONFIG_IO_URING",
+        "io_uring_setup, io_uring_enter (linux-syscall file/io_uring.rs)",
+    ),
     (
         "CONFIG_TIME_NS",
         "CLONE_NEWTIME, /proc/<pid>/timens_offsets",
