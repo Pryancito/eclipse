@@ -461,11 +461,28 @@ impl Btrfs {
         // the first allocation reaching disk and the next commit would leave a
         // volume whose extent tree moved while `VALID` still claimed the free
         // space tree described it. This runs once per mount.
+        self.still_on_device()?;
         self.vol.flush_dirty()?;
         self.vol.write_superblock()?;
         self.sb_dirty = false;
         self.deferred_sb_commits = 0;
         Ok(())
+    }
+
+    /// `Io` once the device holds another filesystem (a `mkfs` over it while
+    /// this one was still alive, unmounted with files open): its trees and
+    /// superblock would go over the new one's (btrfs/004 then 024). What
+    /// was not written is dropped.
+    fn still_on_device(&mut self) -> Result<()> {
+        let mut raw = alloc::vec![0u8; SUPERBLOCK_SIZE];
+        let ours = self.vol.dev.read_at(SUPERBLOCK_OFFSETS[0], &mut raw).is_ok()
+            && Superblock { raw }.fsid() == self.vol.sb.fsid();
+        if ours {
+            return Ok(());
+        }
+        warn!("btrfs: the device holds another filesystem now; nothing more is written");
+        self.vol.drop_dirty();
+        Err(Error::Io)
     }
 
     pub(crate) fn tree(&mut self) -> Tree<'_> {
@@ -802,6 +819,7 @@ impl Btrfs {
             self.sb_dirty = true;
         }
         if force_sb || (self.sb_dirty && self.deferred_sb_commits >= self.commit_interval) {
+            self.still_on_device()?;
             // Write-back invariant: every dirty tree block must reach the device
             // before the superblock that references it, otherwise a crash would
             // leave the SB pointing at unwritten blocks.

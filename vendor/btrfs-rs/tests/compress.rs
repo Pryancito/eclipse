@@ -236,3 +236,27 @@ fn forced_writes_split_extents_read_back() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert!(fs::read(out.0.join("foo")).unwrap() == want, "restored data differs");
 }
+
+/// A volume still alive after a `mkfs` over its device writes nothing more
+/// there: the new filesystem stays whole (btrfs/004 then 024).
+#[test]
+fn a_volume_whose_device_was_reformatted_writes_nothing() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("reformat");
+    let mut old = mount(&img.0);
+    let top = old.root_ino();
+    let f = old.create(top, "f", FileKind::Regular, 0o644, 0).unwrap();
+    old.write(f, 0, b"before").unwrap();
+    old.sync().unwrap();
+    let out = Command::new("mkfs.btrfs").args(["-q", "-f"]).arg(&img.0).output().unwrap();
+    assert!(out.status.success());
+    for i in 0..64u64 {
+        let _ = old.create(top, &format!("late{i}"), FileKind::Regular, 0o644, 0);
+        let _ = old.write(f, i * 4096, &[7u8; 4096]);
+    }
+    assert!(old.sync().is_err(), "the old volume wrote over the new one");
+    drop(old);
+    progs(&["check", "--readonly"], &img.0);
+}

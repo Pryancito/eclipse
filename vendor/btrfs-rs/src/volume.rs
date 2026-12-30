@@ -429,6 +429,12 @@ impl Volume {
         Ok(())
     }
 
+    /// Forget every block not written yet: the device is not this
+    /// volume's any more.
+    pub fn drop_dirty(&mut self) {
+        self.cache.retain(|_, b| !b.dirty);
+    }
+
     /// Forget a cached block (after freeing it).
     pub fn forget_block(&mut self, logical: u64) {
         self.cache.remove(&logical);
