@@ -3369,19 +3369,29 @@ impl LinuxProcess {
         if Self::check_requested_access(granted, requested) {
             return Ok(());
         }
-        Self::dac_override(creds, mode, is_dir, requested, use_effective)
+        Self::dac_override(
+            creds,
+            owner_uid,
+            owner_gid,
+            mode,
+            is_dir,
+            requested,
+            use_effective,
+        )
     }
 
     /// The two capabilities past the bits (the second half of
     /// `generic_permission`), once the bits or the ACL said no.
     fn dac_override(
         creds: &Credentials,
+        owner_uid: u32,
+        owner_gid: u32,
         mode: u16,
         is_dir: bool,
         requested: u16,
         use_effective: bool,
     ) -> LxResult {
-        let caps = creds.dac_caps(use_effective);
+        let caps = creds.dac_caps_over(use_effective, owner_uid, owner_gid);
         let read_search = caps.has(CAP_DAC_READ_SEARCH);
         let overridden = if is_dir {
             (requested & ACCESS_WRITE == 0 && read_search) || caps.has(CAP_DAC_OVERRIDE)
@@ -4135,7 +4145,8 @@ impl LinuxProcess {
     /// ([`crate::fs::mount_id_of`]).
     pub fn exe_on_mount(&self, mount: usize) -> bool {
         let node = self.exe_node.lock();
-        node.as_ref().is_some_and(|n| crate::fs::mount_id_of(n) == mount)
+        node.as_ref()
+            .is_some_and(|n| crate::fs::mount_id_of(n) == mount)
     }
 
     /// Note that thread `tid` sleeps in `vfork` until `child` raises one of
