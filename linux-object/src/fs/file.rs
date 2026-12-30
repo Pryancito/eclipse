@@ -2407,6 +2407,17 @@ impl FileLike for File {
             .map(|pipe| pipe.subscribe_edge(events, waker, seen))
     }
 
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let inode = self.inner.read().inode.clone();
+        inode
+            .downcast_ref::<super::pipe::Pipe>()
+            .and_then(|pipe| pipe.listen_events(events, l))
+    }
+
     fn ioctl(&self, request: usize, arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {
         // ioctl syscall
         // A served node's `ioctl` returns what its server answers, which

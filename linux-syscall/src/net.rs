@@ -1833,18 +1833,23 @@ impl Syscall<'_> {
         // At the CALLER's width, as `sendmsg` does.
         let hdr = self.read_msghdr(msg_addr)?;
         let iovs = self.read_iovecs(hdr.msg_iov.as_addr().into(), hdr.msg_iovlen)?;
-        self.recvmsg_into(sockfd, msg_addr, hdr, iovs, flags).await
+        self.recvmsg_into(sockfd, Some(msg_addr), hdr, iovs, flags, &mut [0; 3])
+            .await
     }
 
     /// The rest of `recvmsg`, for a header already read and the buffers its
     /// bytes go to (the header's own, or a buffer io_uring picked).
+    /// `recvmsg` into `hdr`'s buffers and `iovs`. What it reports (the full
+    /// name length, the control bytes used, `msg_flags`) goes to `rec`, and
+    /// to the caller's `msghdr` at `msg_addr` if there is one.
     pub(crate) async fn recvmsg_into(
         &mut self,
         sockfd: usize,
-        msg_addr: usize,
+        msg_addr: Option<usize>,
         mut hdr: MsgHdr,
         mut iovs: kernel_hal::user::IoVecs<kernel_hal::user::Out>,
         flags: usize,
+        rec: &mut [usize; 3],
     ) -> SysResult {
         let cmsg = self.cmsg_layout();
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
@@ -1891,7 +1896,10 @@ impl Syscall<'_> {
                 // caller is 4 and not 8, and which the old whole-structure
                 // write-back could not have got right.
                 let full = sockaddr_in.write_name_to(addr, hdr.msg_namelen as usize)?;
-                self.write_msg_namelen(msg_addr, full)?;
+                rec[0] = full as usize;
+                if let Some(m) = msg_addr {
+                    self.write_msg_namelen(m, full)?;
+                }
             }
             // SCM_RIGHTS: install any fds the peer attached, and SCM_CREDENTIALS
             // when this end asked for credentials, and emit the cmsgs.
@@ -1986,7 +1994,10 @@ impl Syscall<'_> {
             // and writing eight there carried half the answer into
             // `msg_flags`. What it reports is the room each message took
             // ([`RecvControl::put`]).
-            self.write_msg_controllen(msg_addr, ctl.used)?;
+            rec[1] = ctl.used as usize;
+            if let Some(m) = msg_addr {
+                self.write_msg_controllen(m, ctl.used)?;
+            }
             if fds.len() > 0 {
                 ctrunc = true;
                 drop(fds);
@@ -1995,7 +2006,10 @@ impl Syscall<'_> {
             // at offset 24 for a 32-bit caller, where the native 48 is twenty
             // bytes past the end of its structure.
             let msg_flags = socket.take_msg_flags() | if ctrunc { MSG_CTRUNC } else { 0 };
-            self.write_msg_flags(msg_addr, msg_flags)?;
+            rec[2] = msg_flags as usize;
+            if let Some(m) = msg_addr {
+                self.write_msg_flags(m, msg_flags)?;
+            }
         }
 
         result

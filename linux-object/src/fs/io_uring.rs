@@ -78,6 +78,8 @@ pub mod uapi {
     pub const IORING_FEAT_CQE_SKIP: u32 = 1 << 11;
     pub const IORING_FEAT_LINKED_FILE: u32 = 1 << 12;
     pub const IORING_FEAT_REG_REG_RING: u32 = 1 << 13;
+    pub const IORING_FEAT_MIN_TIMEOUT: u32 = 1 << 15;
+    pub const IORING_FEAT_NO_IOWAIT: u32 = 1 << 17;
     /// What `io_uring_setup` reports in `features`.
     pub const FEATURES: u32 = IORING_FEAT_SINGLE_MMAP
         | IORING_FEAT_NODROP
@@ -92,7 +94,9 @@ pub mod uapi {
         | IORING_FEAT_RSRC_TAGS
         | IORING_FEAT_CQE_SKIP
         | IORING_FEAT_LINKED_FILE
-        | IORING_FEAT_REG_REG_RING;
+        | IORING_FEAT_REG_REG_RING
+        | IORING_FEAT_MIN_TIMEOUT
+        | IORING_FEAT_NO_IOWAIT;
 
     pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
     pub const IORING_SQ_CQ_OVERFLOW: u32 = 1 << 1;
@@ -518,6 +522,11 @@ pub struct Inflight {
     pub seq: u64,
     /// The worker has started it, or it is over: see [`Inflight::arm`].
     pub armed: AtomicBool,
+    /// The process that submitted it.
+    pub owner: u64,
+    /// A plain TIMEOUT's deadline (nanoseconds of the kernel clock), 0 for
+    /// anything else: it still fires once its process is gone.
+    pub deadline: AtomicU64,
 }
 
 /// [`Inflight::cancelled`] for a request that ends without a completion.
@@ -695,6 +704,35 @@ struct CqState {
 /// rest are counted in the CQ's overflow word, as a failed allocation is.
 pub const OVERFLOW_MAX: usize = 1 << 16;
 
+/// A registered resource's tag (`io_rsrc_node`): its completion is posted
+/// when the last holder lets go, the table slot or a request that runs on
+/// the resource.
+pub struct RsrcTag {
+    ring: alloc::sync::Weak<Ring>,
+    tag: u64,
+}
+
+impl Drop for RsrcTag {
+    fn drop(&mut self) {
+        if let Some(r) = self.ring.upgrade() {
+            if r.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let cqe = Cqe {
+                user_data: self.tag,
+                res: 0,
+                flags: 0,
+                big: [0; 2],
+            };
+            r.post(cqe, false, false);
+        }
+    }
+}
+
+/// The tags of a table, by slot.
+pub type Tags = Mutex<Vec<Option<Arc<RsrcTag>>>>;
+
+
 pub struct Ring {
     pub layout: Layout,
     /// The setup flags.
@@ -721,6 +759,16 @@ pub struct Ring {
     /// looks for a free slot.
     pub file_alloc: Mutex<(u32, u32)>,
     pub buffers: Mutex<Vec<FixedBuf>>,
+    /// The tags of the registered files and buffers, by slot (0: none): a
+    /// tagged resource posts a completion with its tag once it leaves its
+    /// slot (`io_rsrc_node` tags).
+    pub file_tags: Tags,
+    /// `IORING_SETUP_DEFER_TASKRUN`: completions of work that finished away
+    /// from the submitter, which reach the CQ only when the submitter asks
+    /// for completions (`io_run_local_work`), with whether each is a
+    /// TIMEOUT's.
+    pub deferred: Mutex<VecDeque<(Cqe, bool)>>,
+    pub buf_tags: Tags,
     pub provided: Mutex<BTreeMap<u16, VecDeque<ProvidedBuf>>>,
     /// The buffer rings, by group.
     pub buf_rings: Mutex<BTreeMap<u16, BufRing>>,
@@ -778,6 +826,9 @@ impl Ring {
             files: Mutex::new(Vec::new()),
             file_alloc: Mutex::new((0, 0)),
             buffers: Mutex::new(Vec::new()),
+            file_tags: Mutex::new(Vec::new()),
+            deferred: Mutex::new(VecDeque::new()),
+            buf_tags: Mutex::new(Vec::new()),
             provided: Mutex::new(BTreeMap::new()),
             buf_rings: Mutex::new(BTreeMap::new()),
             personalities: Mutex::new(BTreeMap::new()),
@@ -822,6 +873,12 @@ impl Ring {
     /// Take up to `max` submissions off the SQ, in order. An index past the
     /// SQ array is dropped and counted in `dropped`, as Linux does.
     pub fn take_sqes(&self, max: u32) -> Vec<Sqe> {
+        self.take_sqes_at(max).into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// [`take_sqes`](Self::take_sqes), each entry with the SQ head just past
+    /// it, for [`rewind_sq`](Self::rewind_sq).
+    pub fn take_sqes_at(&self, max: u32) -> Vec<(u32, Sqe)> {
         let mut head = self.sq_head.lock();
         let tail = self.word(SQ_TAIL).load(Ordering::Acquire);
         let n = tail
@@ -847,7 +904,7 @@ impl Ring {
             let mut sqe = Sqe([0; 128]);
             let size = self.layout.sqe_size;
             self.sqes.read(idx as usize * size, &mut sqe.0[..size]);
-            out.push(sqe);
+            out.push((*head, sqe));
         }
         self.word(SQ_HEAD).store(*head, Ordering::Release);
         drop(head);
@@ -855,6 +912,18 @@ impl Ring {
             self.sq_moved.notify();
         }
         out
+    }
+
+    /// A submission stopped early: the entries past `to` stay in the SQ
+    /// for the next one (`io_submit_sqes` consumes only what it
+    /// submitted), unless another submission took entries meanwhile.
+    pub fn rewind_sq(&self, from: u32, to: u32) {
+        let mut head = self.sq_head.lock();
+        if *head == from && from != to {
+            *head = to;
+            self.word(SQ_HEAD).store(to, Ordering::Release);
+            self.sq_moved.notify();
+        }
     }
 
     /// CQEs the process has not reaped, overflowed ones included.
@@ -903,11 +972,116 @@ impl Ring {
     /// Post one completion. `timeout` for a timeout's own, which a counting
     /// timeout does not count; `async_` for one that did not complete inline
     /// (what `IORING_REGISTER_EVENTFD_ASYNC` signals for).
+    /// A resource left slot `slot` of `tags`: its tag is posted once no
+    /// request holds it either.
+    pub fn release_tag(&self, tags: &Tags, slot: usize) {
+        let t = tags.lock().get_mut(slot).and_then(Option::take);
+        drop(t);
+    }
+
+    /// Every resource of `tags` left.
+    pub fn release_all_tags(&self, tags: &Tags) {
+        let all = core::mem::take(&mut *tags.lock());
+        drop(all);
+    }
+
+    /// Tag slot `slot` of `tags` with `tag` (0: none).
+    pub fn set_tag(self: &Arc<Self>, tags: &Tags, slot: usize, tag: u64) {
+        let node = self.tag_node(tag);
+        let old = tags.lock().get_mut(slot).map(|t| core::mem::replace(t, node));
+        drop(old);
+    }
+
+    /// A whole table's tags, `n` slots, from `tags` (none: all 0).
+    pub fn set_tags(self: &Arc<Self>, which: &Tags, n: usize, tags: Option<&[u64]>) {
+        let v = (0..n)
+            .map(|i| self.tag_node(tags.map_or(0, |t| t[i])))
+            .collect();
+        let old = core::mem::replace(&mut *which.lock(), v);
+        drop(old);
+    }
+
+    fn tag_node(self: &Arc<Self>, tag: u64) -> Option<Arc<RsrcTag>> {
+        (tag != 0).then(|| {
+            Arc::new(RsrcTag {
+                ring: Arc::downgrade(self),
+                tag,
+            })
+        })
+    }
+
+    /// A hold on slot `slot`'s tag, for a request that uses the resource.
+    pub fn hold_tag(&self, tags: &Tags, slot: usize) -> Option<Arc<RsrcTag>> {
+        tags.lock().get(slot).and_then(|t| t.clone())
+    }
+
     pub fn post(&self, cqe: Cqe, timeout: bool, async_: bool) {
+        self.post_inner(cqe, timeout, async_, true);
+    }
+
+    /// Post one of a multishot request's completions only if the CQ has
+    /// room for it: `false` when it has none, and then the request ends
+    /// with a last completion instead (`io_req_post_cqe`, which does not
+    /// overflow).
+    pub fn post_more(&self, cqe: Cqe) -> bool {
+        self.post_inner(cqe, false, true, false)
+    }
+
+    fn post_inner(&self, cqe: Cqe, timeout: bool, async_: bool, overflow: bool) -> bool {
+        if async_ && self.flags & IORING_SETUP_DEFER_TASKRUN != 0 {
+            // `io_req_local_work_add`: queued for the submitter, which the
+            // eventfd and any waiter hear of now.
+            self.deferred.lock().push_back((cqe, timeout));
+            if self.flags & IORING_SETUP_TASKRUN_FLAG != 0 {
+                self.sq_flags(IORING_SQ_TASKRUN, 0);
+            }
+            self.signal_eventfd(true);
+            self.posted.notify();
+            self.run_watchers();
+            return true;
+        }
+        self.commit(cqe, timeout, async_, overflow, true)
+    }
+
+    /// `io_run_local_work`: move the deferred completions to the CQ.
+    /// Returns how many there were.
+    pub fn run_deferred(&self) -> usize {
+        let mut n = 0;
+        loop {
+            let Some((cqe, timeout)) = self.deferred.lock().pop_front() else {
+                if n > 0 && self.flags & IORING_SETUP_TASKRUN_FLAG != 0 {
+                    self.sq_flags(0, IORING_SQ_TASKRUN);
+                }
+                return n;
+            };
+            self.commit(cqe, timeout, true, true, false);
+            n += 1;
+        }
+    }
+
+    pub fn has_deferred(&self) -> bool {
+        !self.deferred.lock().is_empty()
+    }
+
+    fn signal_eventfd(&self, async_: bool) {
+        let efd = self.eventfd.lock().clone();
+        if let Some((efd, only_async)) = efd {
+            let disabled =
+                self.word(CQ_FLAGS).load(Ordering::Acquire) & IORING_CQ_EVENTFD_DISABLED != 0;
+            if !disabled && (!only_async || async_) {
+                efd.signal(1);
+            }
+        }
+    }
+
+    fn commit(&self, cqe: Cqe, timeout: bool, async_: bool, overflow: bool, signal: bool) -> bool {
         {
             let mut cq = self.cq.lock();
             let fits = cq.overflow.is_empty() && self.write_cqe(&mut cq, &cqe);
             if !fits {
+                if !overflow {
+                    return false;
+                }
                 if cq.overflow.len() < OVERFLOW_MAX && cq.overflow.try_reserve(1).is_ok() {
                     cq.overflow.push_back(cqe);
                 } else {
@@ -921,16 +1095,12 @@ impl Ring {
         } else {
             self.cq_timeouts.fetch_add(1, Ordering::AcqRel);
         }
-        let efd = self.eventfd.lock().clone();
-        if let Some((efd, only_async)) = efd {
-            let disabled =
-                self.word(CQ_FLAGS).load(Ordering::Acquire) & IORING_CQ_EVENTFD_DISABLED != 0;
-            if !disabled && (!only_async || async_) {
-                efd.signal(1);
-            }
+        if signal {
+            self.signal_eventfd(async_);
         }
         self.posted.notify();
         self.run_watchers();
+        true
     }
 
     /// Run `w` after every completion this ring posts, until it answers
@@ -1016,6 +1186,7 @@ impl Ring {
         self.drain.lock().clear();
         self.watchers.lock().clear();
         self.files.lock().clear();
+        self.deferred.lock().clear();
         self.provided.lock().clear();
         self.buf_rings.lock().clear();
         *self.eventfd.lock() = None;
@@ -1119,7 +1290,7 @@ impl FileLike for IoUring {
     fn poll(&self, _events: PollEvents) -> LxResult<PollStatus> {
         let r = &self.ring;
         Ok(PollStatus {
-            read: r.cq_ready() > 0,
+            read: r.cq_ready() > 0 || r.has_deferred(),
             write: r.sq_pending() < r.layout.sq_entries,
             error: false,
             hangup: false,

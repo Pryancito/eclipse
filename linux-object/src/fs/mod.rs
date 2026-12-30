@@ -1398,6 +1398,19 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
         let _ = (events, waker, seen);
         None
     }
+    /// Run `l` at each event the file publishes for `events`, with what was
+    /// published and the flags after it, in the publisher's context: once
+    /// per event, as a callback on Linux's wait queue (`io_poll_wake`) is.
+    /// `l` runs under the file's own locks and must not touch the file.
+    /// `None`: the file has no such source.
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let _ = (events, l);
+        None
+    }
     /// manipulates the underlying device parameters of special files
     fn ioctl(&self, _request: usize, _arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {
         Err(LxError::ENOSYS)

@@ -94,15 +94,24 @@ mod op {
     pub const FTRUNCATE: u8 = 55;
     pub const BIND: u8 = 56;
     pub const LISTEN: u8 = 57;
+    pub const EPOLL_WAIT: u8 = 59;
+    pub const PIPE: u8 = 62;
     /// The highest opcode `IORING_REGISTER_PROBE` describes.
-    pub const LAST: u8 = LISTEN;
+    pub const LAST: u8 = PIPE;
 }
 
 /// Whether this kernel carries out `opcode` (`IO_URING_OP_SUPPORTED`).
 fn supported(opcode: u8) -> bool {
     matches!(
         opcode,
-        0..=45 | op::READ_MULTISHOT | op::WAITID | op::FUTEX_WAIT | op::FUTEX_WAKE | 54..=57
+        0..=45
+            | op::READ_MULTISHOT
+            | op::WAITID
+            | op::FUTEX_WAIT
+            | op::FUTEX_WAKE
+            | 54..=57
+            | op::EPOLL_WAIT
+            | op::PIPE
     )
 }
 
@@ -113,6 +122,7 @@ fn needs_file(opcode: u8) -> bool {
         opcode,
         READV
             | READ_MULTISHOT
+            | EPOLL_WAIT
             | WRITEV
             | FSYNC
             | READ_FIXED
@@ -149,6 +159,8 @@ const MSG_WAITALL: usize = 0x100;
 const SPLICE_F_NONBLOCK: usize = 2;
 const IORING_TIMEOUT_ABS: u32 = 1 << 0;
 const IORING_TIMEOUT_UPDATE: u32 = 1 << 1;
+/// `O_CLOEXEC`, which a direct descriptor cannot carry.
+const O_CLOEXEC: usize = 0o2000000;
 const IORING_TIMEOUT_BOOTTIME: u32 = 1 << 2;
 const IORING_TIMEOUT_REALTIME: u32 = 1 << 3;
 const IORING_LINK_TIMEOUT_UPDATE: u32 = 1 << 4;
@@ -192,7 +204,10 @@ const ENTER_FLAGS: u32 = IORING_ENTER_GETEVENTS
     | IORING_ENTER_SQ_WAIT
     | IORING_ENTER_EXT_ARG
     | IORING_ENTER_REGISTERED_RING
-    | IORING_ENTER_ABS_TIMER;
+    | IORING_ENTER_ABS_TIMER
+    | IORING_ENTER_NO_IOWAIT;
+/// The wait is not counted as I/O wait: nothing counts it here anyway.
+const IORING_ENTER_NO_IOWAIT: u32 = 1 << 7;
 
 const IORING_REGISTER_USE_REGISTERED_RING: u32 = 1 << 31;
 /// `IORING_MAX_REG_BUFFERS`.
@@ -224,6 +239,9 @@ struct Req {
     /// it runs (`io_assign_file`): a request may use a slot an earlier one
     /// of the same submission fills.
     lazy: Option<(i32, bool)>,
+    /// The tags of the registered file and buffer it uses: theirs are
+    /// posted only once it is done with them.
+    holds: Vec<Arc<linux_object::fs::io_uring::RsrcTag>>,
 }
 
 impl Req {
@@ -290,6 +308,10 @@ lazy_static::lazy_static! {
 /// Ids of the threads that are io_uring workers, which never count as the
 /// process's own threads.
 static WORKER_COUNT: AtomicU64 = AtomicU64::new(0);
+/// The kernel's own threads in processes (workers and SQPOLL threads), which
+/// do not keep their process alive.
+static IO_THREADS: Mutex<alloc::collections::BTreeSet<KoID>> =
+    Mutex::new(alloc::collections::BTreeSet::new());
 
 fn neg(e: LxError) -> i32 {
     -(e as i32)
@@ -374,6 +396,143 @@ impl Future for Ready<'_> {
                     continue;
                 }
                 Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+/// Resolves once `file` has published an event for `events` past `seen`
+/// ([`FileLike::readiness_seq`]), whatever its flags say now.
+struct Edge<'a> {
+    file: &'a Arc<dyn FileLike>,
+    events: PollEvents,
+    seen: u64,
+    sub: Option<linux_object::sync::ReadinessSub>,
+    tick: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+impl Future for Edge<'_> {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = &mut *self;
+        loop {
+            if this.file.readiness_seq(this.events) != Some(this.seen) {
+                return Poll::Ready(());
+            }
+            this.sub = this.file.subscribe_edge(this.events, cx.waker(), this.seen);
+            if this.file.readiness_seq(this.events) != Some(this.seen) {
+                return Poll::Ready(());
+            }
+            let ms = if this.sub.is_some() { 200 } else { 5 };
+            if this.tick.is_none() {
+                let at = kernel_hal::timer::timer_now() + Duration::from_millis(ms);
+                this.tick = Some(Box::pin(kernel_hal::thread::sleep_until(at)));
+            }
+            match this.tick.as_mut().unwrap().as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    this.tick = None;
+                    continue;
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+/// A multishot `POLL_ADD`: one completion with `IORING_CQE_F_MORE` for each
+/// event the file publishes, as each wakeup of Linux's `io_poll_wake` posts
+/// one, until a cancel, or until the CQ has no room, which ends it with a
+/// last completion (`io_poll_check_events`).
+async fn poll_multishot(
+    ring: &Arc<Ring>,
+    req: &Req,
+    file: &Arc<dyn FileLike>,
+    mut events: PollEvents,
+    inf: &Arc<Inflight>,
+) -> Issued {
+    let mut last = file.readiness_seq(events);
+    let mut first = true;
+    // For a file with no publication counter: posted for this stretch of
+    // readiness already.
+    let mut fired = false;
+    loop {
+        let seen = inf.notify.gen();
+        if let Some(r) = inf.is_cancelled() {
+            return Issued::Done(r, 0);
+        }
+        if let Some(u) = inf.update.lock().take() {
+            if u[2] & 1 != 0 {
+                events = poll_events(u[0] as u32);
+                last = file.readiness_seq(events);
+                first = true;
+            }
+        }
+        let now = ready_now(file, events);
+        let n = match (last, file.readiness_seq(events)) {
+            (Some(l), Some(s)) => {
+                last = Some(s);
+                let moved = s.wrapping_sub(l).min(64) as usize;
+                if first && !now.is_empty() {
+                    moved.max(1)
+                } else {
+                    moved
+                }
+            }
+            _ => {
+                if now.is_empty() {
+                    fired = false;
+                    0
+                } else if fired {
+                    0
+                } else {
+                    fired = true;
+                    1
+                }
+            }
+        };
+        first = false;
+        let mask = if now.is_empty() {
+            events & !(PollEvents::ERR | PollEvents::HUP)
+        } else {
+            now
+        };
+        for _ in 0..n {
+            let cqe = Cqe {
+                user_data: req.user_data(),
+                res: mask.bits() as i32,
+                flags: IORING_CQE_F_MORE,
+                big: [0; 2],
+            };
+            if !ring.post_more(cqe) {
+                return Issued::Done(mask.bits() as i32, 0);
+            }
+        }
+        if n > 0 {
+            continue;
+        }
+        match last {
+            Some(l) => {
+                let wait = Edge {
+                    file,
+                    events,
+                    seen: l,
+                    sub: None,
+                    tick: None,
+                };
+                futures::pin_mut!(wait);
+                let _ = select(wait, inf.notify.changed(seen)).await;
+            }
+            None if fired => {
+                let sleep = kernel_hal::thread::sleep_until(
+                    kernel_hal::timer::timer_now() + Duration::from_millis(5),
+                );
+                futures::pin_mut!(sleep);
+                let _ = select(sleep, inf.notify.changed(seen)).await;
+            }
+            None => {
+                let wait = Ready::new(file, events);
+                futures::pin_mut!(wait);
+                let _ = select(wait, inf.notify.changed(seen)).await;
             }
         }
     }
@@ -571,10 +730,10 @@ impl Syscall<'_> {
         } else if to_submit > 0 {
             submitted = self.submit(&ring, to_submit).await;
         }
-        if let Some((deadline, sigmask, sigsz)) = wait {
+        if let Some((deadline, min_wait, sigmask, sigsz)) = wait {
             let min = min_complete.min(ring.layout.cq_entries);
             let mut guard = self.install_temp_sigmask(sigmask.into(), sigsz)?;
-            let r = self.wait_cqes(&ring, min, deadline).await;
+            let r = self.wait_cqes(&ring, min, deadline, min_wait).await;
             if let Err(e) = r {
                 if e == LxError::EINTR {
                     if let Some(g) = guard.as_mut() {
@@ -597,13 +756,13 @@ impl Syscall<'_> {
         flags: u32,
         arg: usize,
         argsz: usize,
-    ) -> LxResult<(Option<Duration>, usize, usize)> {
+    ) -> LxResult<(Option<Duration>, Option<Duration>, usize, usize)> {
         if flags & IORING_ENTER_EXT_ARG == 0 {
             // `arg` is a signal mask of `argsz` bytes.
-            return Ok((None, arg, argsz));
+            return Ok((None, None, arg, argsz));
         }
         if arg == 0 {
-            return Ok((None, 0, 0));
+            return Ok((None, None, 0, 0));
         }
         // `struct io_uring_getevents_arg`.
         if argsz != 24 {
@@ -612,6 +771,11 @@ impl Syscall<'_> {
         let words = UserInPtr::<[u64; 3]>::from(arg).read()?;
         let sigmask = words[0] as usize;
         let sigsz = (words[1] & 0xffff_ffff) as usize;
+        // `min_wait_usec` (`IORING_FEAT_MIN_TIMEOUT`).
+        let min_wait = match words[1] >> 32 {
+            0 => None,
+            us => Some(kernel_hal::timer::timer_now() + Duration::from_micros(us)),
+        };
         let ts = words[2] as usize;
         let deadline = if ts == 0 {
             None
@@ -623,36 +787,55 @@ impl Syscall<'_> {
                 kernel_hal::timer::timer_now() + d
             })
         };
-        Ok((deadline, sigmask, sigsz))
+        Ok((deadline, min_wait, sigmask, sigsz))
     }
 
     /// Wait for `min` completions in the CQ: `ETIME` at the deadline,
     /// `EINTR` for a signal.
+    /// With `min_wait`, once that instant has passed one completion is
+    /// enough (`IORING_FEAT_MIN_TIMEOUT`).
     async fn wait_cqes(
         &self,
         ring: &Arc<Ring>,
         min: u32,
         deadline: Option<Duration>,
+        min_wait: Option<Duration>,
     ) -> LxResult<()> {
         // A timeout request that fires ends the wait however few entries
         // there are (`io_should_wake`, `cq_timeouts`).
         let timeouts = ring.cq_timeouts.load(Ordering::Acquire);
         loop {
             let seen = ring.posted.gen();
+            // `io_run_local_work`: a DEFER_TASKRUN ring's completions reach
+            // the CQ as its submitter waits for them.
+            ring.run_deferred();
             ring.flush_overflow();
             if ring.cq_ready() >= min || ring.cq_timeouts.load(Ordering::Acquire) != timeouts {
                 return Ok(());
             }
-            let r = if let Some(d) = deadline {
-                if kernel_hal::timer::timer_now() >= d {
-                    Err(LxError::ETIME)
-                } else {
-                    let sleep = kernel_hal::thread::sleep_until(d);
-                    futures::pin_mut!(sleep);
-                    linux_object::process::interruptible(select(ring.posted.changed(seen), sleep))
-                        .await
-                        .map(|_| ())
+            let now = kernel_hal::timer::timer_now();
+            let short = match min_wait {
+                Some(m) if now >= m => {
+                    if ring.cq_ready() > 0 {
+                        return Ok(());
+                    }
+                    None
                 }
+                m => m,
+            };
+            // Wake at the min-wait instant too, to look again.
+            let wake = match (short, deadline) {
+                (Some(m), Some(d)) => Some(m.min(d)),
+                (m, d) => m.or(d),
+            };
+            let r = if deadline.is_some_and(|d| now >= d) {
+                Err(LxError::ETIME)
+            } else if let Some(w) = wake {
+                let sleep = kernel_hal::thread::sleep_until(w);
+                futures::pin_mut!(sleep);
+                linux_object::process::interruptible(select(ring.posted.changed(seen), sleep))
+                    .await
+                    .map(|_| ())
             } else {
                 linux_object::process::interruptible(ring.posted.changed(seen)).await
             };
@@ -668,14 +851,20 @@ impl Syscall<'_> {
     /// Take up to `n` entries off the SQ and carry them out. Returns how many
     /// were taken (`io_submit_sqes`).
     async fn submit(&mut self, ring: &Arc<Ring>, n: u32) -> usize {
-        let sqes = ring.take_sqes(n);
+        let sqes = ring.take_sqes_at(n);
+        let end = sqes.last().map(|e| e.0);
         let mut taken = 0;
         let mut chain: Option<Chain> = None;
+        // The open link has a request that failed its preparation.
+        let mut chain_failed = false;
         let submit_all = ring.flags & IORING_SETUP_SUBMIT_ALL != 0;
-        for sqe in sqes {
+        for (at, sqe) in sqes {
             taken += 1;
             let mut req = self.prep(ring, sqe);
             let failed = req.fail.is_some();
+            if chain_failed && req.fail.is_none() {
+                req.fail = Some(neg(LxError::ECANCELED));
+            }
             let links = sqe.flags() & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK) != 0;
             match chain.as_mut() {
                 Some(c) if sqe.opcode() == op::LINK_TIMEOUT => {
@@ -700,7 +889,9 @@ impl Syscall<'_> {
             }
             if failed {
                 // A request that fails its preparation fails the link it is
-                // in (`io_submit_fail_init`), and stops the submission.
+                // in (`io_submit_fail_init`): the rest of the link is still
+                // taken, and fails too. The submission stops where the
+                // failed request ends its link, or is alone.
                 let mut c = chain.take().unwrap();
                 let n = c.links.len();
                 for (i, l) in c.links.iter_mut().enumerate() {
@@ -708,18 +899,24 @@ impl Syscall<'_> {
                         l.req.fail = Some(neg(LxError::ECANCELED));
                     }
                 }
-                if links && submit_all {
-                    // The rest of this link fails as well.
+                if links {
                     chain = Some(c);
+                    chain_failed = true;
                     continue;
                 }
-                self.queue_chain(ring, c).await;
+                chain_failed = false;
                 if !submit_all {
+                    if let Some(end) = end {
+                        ring.rewind_sq(end, at);
+                    }
+                    self.queue_chain(ring, c).await;
                     break;
                 }
+                self.queue_chain(ring, c).await;
                 continue;
             }
             if !links {
+                chain_failed = false;
                 let c = chain.take().unwrap();
                 self.queue_chain(ring, c).await;
             }
@@ -742,6 +939,7 @@ impl Syscall<'_> {
             cq_base: ring.completions.load(Ordering::Acquire),
             watch: Mutex::new(None),
             lazy: None,
+            holds: Vec::new(),
         };
         if let Err(e) = self.prep_check(ring, &mut req) {
             req.fail = Some(neg(e));
@@ -776,6 +974,23 @@ impl Syscall<'_> {
         {
             return Err(LxError::EINVAL);
         }
+        if matches!(
+            opcode,
+            op::READ
+                | op::WRITE
+                | op::READV
+                | op::WRITEV
+                | op::READ_FIXED
+                | op::WRITE_FIXED
+                | op::READ_MULTISHOT
+        ) {
+            // `io_prep_rw`: `ioprio_check_cap`.
+            let prio = sqe.ioprio();
+            let (class, level) = (prio >> 13, prio & 7);
+            if class > 3 || (class == 0 && level != 0) {
+                return Err(LxError::EINVAL);
+            }
+        }
         let p = sqe.personality();
         if p != 0 && !ring.personalities.lock().contains_key(&p) {
             return Err(LxError::EINVAL);
@@ -792,6 +1007,11 @@ impl Syscall<'_> {
             // `needs_file` is false: the flag is refused for such an op only
             // where Linux refuses it.
         }
+        if matches!(opcode, op::READ_FIXED | op::WRITE_FIXED) {
+            if let Some(t) = ring.hold_tag(&ring.buf_tags, sqe.buf_index() as usize) {
+                req.holds.push(t);
+            }
+        }
         if matches!(opcode, op::SPLICE | op::TEE) {
             let fixed = sqe.op_flags() & SPLICE_F_FD_IN_FIXED != 0;
             req.file_in = Some(self.file_of(ring, sqe.splice_fd_in(), fixed)?);
@@ -805,7 +1025,14 @@ impl Syscall<'_> {
         if let Some((fd, fixed)) = req.lazy.take() {
             if req.fail.is_none() {
                 match self.file_of(ring, fd, fixed) {
-                    Ok(f) => req.file = Some(f),
+                    Ok(f) => {
+                        req.file = Some(f);
+                        if fixed {
+                            if let Some(t) = ring.hold_tag(&ring.file_tags, fd as u32 as usize) {
+                                req.holds.push(t);
+                            }
+                        }
+                    }
                     Err(e) => req.fail = Some(neg(e)),
                 }
             }
@@ -835,13 +1062,13 @@ impl Syscall<'_> {
             for l in chain.links.iter() {
                 let _ = l;
             }
-            let chain = register_chain(ring, chain);
+            let chain = register_chain(ring, chain, self.zircon_process().id());
             ring.drain.lock().push_back(Box::new(Work::Chain(chain)));
             self.hand_to_worker(ring, Work::Drain);
             return;
         }
         if let Some(rest) = self.run_chain_inline(ring, chain).await {
-            let rest = register_chain(ring, rest);
+            let rest = register_chain(ring, rest, self.zircon_process().id());
             // Watch a polled ring now, before anything else can post on it:
             // the poll then completes where that ring posts.
             let mut arm = None;
@@ -1009,7 +1236,13 @@ impl Syscall<'_> {
         let opcode = sqe.opcode();
         match opcode {
             op::TIMEOUT | op::WAITID | op::FUTEX_WAIT | op::READ_MULTISHOT => return true,
-            op::RECV if sqe.ioprio() as u32 & IORING_RECV_MULTISHOT != 0 => return true,
+            op::RECV | op::RECVMSG if sqe.ioprio() as u32 & IORING_RECV_MULTISHOT != 0 => {
+                return true
+            }
+            op::EPOLL_WAIT => {
+                let file = req.file.as_ref().unwrap();
+                return ready_now(file, PollEvents::IN).is_empty();
+            }
             op::POLL_ADD => {
                 if sqe.len() & IORING_POLL_ADD_MULTI != 0 {
                     return true;
@@ -1147,7 +1380,7 @@ impl Syscall<'_> {
                 }
                 self.issue_multishot(ring, req, fdn()).await
             }
-            op::RECV if sqe.ioprio() as u32 & IORING_RECV_MULTISHOT != 0 => {
+            op::RECV | op::RECVMSG if sqe.ioprio() as u32 & IORING_RECV_MULTISHOT != 0 => {
                 if sqe.flags() & IOSQE_BUFFER_SELECT == 0
                     || sqe.op_flags() as usize & MSG_WAITALL != 0
                     || sqe.ioprio() as u32 & !(IORING_RECVSEND_POLL_FIRST | IORING_RECV_MULTISHOT)
@@ -1292,11 +1525,47 @@ impl Syscall<'_> {
                 let r = self.sys_socket(sqe.fd() as usize, off as usize, len);
                 self.direct_install(ring, sqe.file_index(), r)
             }
+            op::EPOLL_WAIT => {
+                if off != 0 || opf != 0 || sqe.buf_index() != 0 || sqe.splice_fd_in() != 0 {
+                    return Issued::Done(neg(LxError::EINVAL), 0);
+                }
+                // `epoll_sendevents`: what is ready now; nothing yet waits
+                // for the epoll file to be readable.
+                let file = req.file.clone().unwrap();
+                loop {
+                    match self.sys_epoll_wait(fdn(), addr.into(), len, 0).await {
+                        Ok(0) if !inline => {
+                            let _ = Ready::new(&file, PollEvents::IN).await;
+                        }
+                        Ok(0) => return Issued::WouldBlock,
+                        r => return done(r),
+                    }
+                }
+            }
+            op::PIPE => {
+                if sqe.fd() != 0 || off != 0 || sqe.addr3() != 0 {
+                    return Issued::Done(neg(LxError::EINVAL), 0);
+                }
+                done(self.pipe_op(ring, addr, opf as usize, sqe.file_index()))
+            }
             op::OPENAT => {
+                // `io_openat_prep`: a direct descriptor has no close-on-exec.
+                if sqe.file_index() != 0 && opf as usize & O_CLOEXEC != 0 {
+                    return Issued::Done(neg(LxError::EINVAL), 0);
+                }
                 let r = self.sys_openat(sqe.fd().into(), addr.into(), opf as usize, len);
                 self.direct_install(ring, sqe.file_index(), r)
             }
             op::OPENAT2 => {
+                if sqe.file_index() != 0 {
+                    match UserInPtr::<u64>::from(addr2).read() {
+                        Ok(f) if f as usize & O_CLOEXEC != 0 => {
+                            return Issued::Done(neg(LxError::EINVAL), 0)
+                        }
+                        Ok(_) => {}
+                        Err(e) => return Issued::Done(neg(e.into()), 0),
+                    }
+                }
                 let r = self
                     .sys_openat2(sqe.fd().into(), addr.into(), addr2.into(), len)
                     .await;
@@ -1316,6 +1585,8 @@ impl Syscall<'_> {
                     return match files.get_mut(slot as usize - 1) {
                         Some(s) if s.is_some() => {
                             *s = None;
+                            drop(files);
+                            ring.release_tag(&ring.file_tags, slot as usize - 1);
                             Issued::Done(0, 0)
                         }
                         Some(_) => Issued::Done(neg(LxError::EBADF), 0),
@@ -1405,8 +1676,16 @@ impl Syscall<'_> {
             op::MSG_RING => Issued::Done(res_of(self.msg_ring(ring, req)), 0),
             op::FIXED_FD_INSTALL => {
                 // `IORING_FIXED_FD_NO_CLOEXEC` is the one flag.
-                if sqe.flags() & IOSQE_FIXED_FILE == 0 || opf & !1 != 0 {
+                // `io_install_fixed_fd_prep`: a plain fd is EBADF.
+                if sqe.flags() & IOSQE_FIXED_FILE == 0 {
+                    return Issued::Done(neg(LxError::EBADF), 0);
+                }
+                if opf & !1 != 0 {
                     return Issued::Done(neg(LxError::EINVAL), 0);
+                }
+                // Not with other credentials (`REQ_F_CREDS`): EPERM.
+                if sqe.personality() != 0 {
+                    return Issued::Done(neg(LxError::EPERM), 0);
                 }
                 let f = req.file.clone().unwrap();
                 done(
@@ -1625,7 +1904,51 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let iovs = kernel_hal::user::IoVecs::single(addr, len);
-        self.recvmsg_into(fd.into(), msg, hdr, iovs, flags).await
+        self.recvmsg_into(fd.into(), Some(msg), hdr, iovs, flags, &mut [0; 3])
+            .await
+    }
+
+    /// One shot of a multishot `RECVMSG` into the picked buffer at `buf`:
+    /// `struct io_uring_recvmsg_out { u32 namelen, controllen, payloadlen,
+    /// flags; }`, then `namelen` bytes of room for the name, `controllen` of
+    /// room for the control messages, then the payload
+    /// (`io_recvmsg_multishot`). The byte count of all of it and whether no
+    /// payload came (which ends the multishot), or the error.
+    async fn recvmsg_out(
+        &mut self,
+        fd: FileDesc,
+        user: &linux_object::net::MsgHdr,
+        buf: usize,
+        len: usize,
+        flags: usize,
+    ) -> LxResult<(usize, bool)> {
+        let (nl, cl) = (user.msg_namelen as usize, user.msg_controllen);
+        let hdr = 16 + nl + cl;
+        if len < hdr {
+            return Err(LxError::EFAULT);
+        }
+        let name = if nl > 0 { buf + 16 } else { 0 };
+        let ctl = if cl > 0 { buf + 16 + nl } else { 0 };
+        let h = linux_object::net::MsgHdr::from_parts(name, nl as u32, 0, 0, ctl, cl, 0);
+        let iovs = kernel_hal::user::IoVecs::single(buf + hdr, len - hdr);
+        let mut rec = [0usize; 3];
+        let n = self
+            .recvmsg_into(fd.into(), None, h, iovs, flags, &mut rec)
+            .await?;
+        let out: [u32; 4] = [
+            if nl > 0 { rec[0] as u32 } else { 0 },
+            rec[1] as u32,
+            n as u32,
+            rec[2] as u32,
+        ];
+        // Bytes: what is left of an incrementally used buffer need not be
+        // aligned.
+        let mut bytes = [0u8; 16];
+        for (i, w) in out.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        UserOutPtr::<u8>::from(buf).write_array(&bytes)?;
+        Ok((hdr + n.min(len - hdr), n == 0))
     }
 
     /// `IORING_RECV_MULTISHOT` and `IORING_OP_READ_MULTISHOT`: a picked buffer
@@ -1636,7 +1959,19 @@ impl Syscall<'_> {
         let file = req.file.clone().unwrap();
         let inf = req.inflight.clone().unwrap();
         let recv = sqe.opcode() == op::RECV;
-        let want = sqe.len() as usize;
+        let msg = if sqe.opcode() == op::RECVMSG {
+            // The caller's `msghdr` is read once (`io_recvmsg_prep_setup`):
+            // its name and control lengths size each shot's header. Its iov
+            // has no part in a selected buffer.
+            match self.read_msghdr(sqe.addr() as usize) {
+                Ok(h) if h.msg_iovlen <= 1 => Some(h),
+                Ok(_) => return Issued::Done(neg(LxError::EINVAL), 0),
+                Err(e) => return Issued::Done(neg(e), 0),
+            }
+        } else {
+            None
+        };
+        let want = if msg.is_some() { 0 } else { sqe.len() as usize };
         loop {
             {
                 let seen = inf.notify.gen();
@@ -1649,12 +1984,22 @@ impl Syscall<'_> {
                     continue;
                 }
             }
-            let pick = match pick_buffer(ring, sqe.buf_index(), want) {
+            let min = msg
+                .as_ref()
+                .map_or(0, |h| 16 + h.msg_namelen as usize + h.msg_controllen);
+            let pick = match pick_buffer_min(ring, sqe.buf_index(), want, min) {
                 Ok(p) => p,
                 Err(e) => return Issued::Done(neg(e), 0),
             };
             let (addr, len) = (pick.addr as usize, pick.len as usize);
-            let r = if recv {
+            let mut last = false;
+            let r = if let Some(h) = msg.as_ref() {
+                let flags = sqe.op_flags() as usize | MSG_DONTWAIT;
+                self.recvmsg_out(fd, h, addr, len, flags).await.map(|(n, end)| {
+                    last = end;
+                    n
+                })
+            } else if recv {
                 let flags = sqe.op_flags() as usize | MSG_DONTWAIT;
                 self.sys_recvfrom(fd.into(), addr.into(), len, flags, 0.into(), 0.into())
                     .await
@@ -1670,16 +2015,20 @@ impl Syscall<'_> {
                 }
                 Ok(n) => {
                     let f = commit_buffer(ring, &pick, n);
-                    ring.post(
-                        Cqe {
-                            user_data: req.user_data(),
-                            res: n as i32,
-                            flags: f | IORING_CQE_F_MORE,
-                            big: [0; 2],
-                        },
-                        false,
-                        true,
-                    );
+                    // The last shot, or one the CQ has no room for, is the
+                    // request's own completion (`io_recv_finish`).
+                    if last {
+                        return Issued::Done(n as i32, f);
+                    }
+                    let more = ring.post_more(Cqe {
+                        user_data: req.user_data(),
+                        res: n as i32,
+                        flags: f | IORING_CQE_F_MORE,
+                        big: [0; 2],
+                    });
+                    if !more {
+                        return Issued::Done(n as i32, f);
+                    }
                 }
                 Err(LxError::EAGAIN) => recycle_buffer(ring, pick),
                 Err(e) => {
@@ -1745,6 +2094,9 @@ impl Syscall<'_> {
         let multi = flags & IORING_POLL_ADD_MULTI != 0;
         let pre = req.watch.lock().take();
         let _watch = pre.or_else(|| watch_ring(ring, req));
+        if multi {
+            return poll_multishot(ring, req, &file, events, &inf).await;
+        }
         loop {
             let seen = inf.notify.gen();
             if let Some(u) = inf.update.lock().take() {
@@ -1760,45 +2112,11 @@ impl Syscall<'_> {
                     Either::Right(_) => continue,
                 }
             };
-            if !multi {
-                if _watch.is_some() && !inf.cancel(POSTED) {
-                    // The watcher posted it first, or a cancel came.
-                    return Issued::Done(inf.is_cancelled().unwrap_or(POSTED), 0);
-                }
-                return Issued::Done(r.bits() as i32, 0);
+            if _watch.is_some() && !inf.cancel(POSTED) {
+                // The watcher posted it first, or a cancel came.
+                return Issued::Done(inf.is_cancelled().unwrap_or(POSTED), 0);
             }
-            ring.post(
-                Cqe {
-                    user_data: req.user_data(),
-                    res: r.bits() as i32,
-                    flags: IORING_CQE_F_MORE,
-                    big: [0; 2],
-                },
-                false,
-                true,
-            );
-            // The next completion is for the next change: wait for this
-            // readiness to go and come back, or for the file to report a new
-            // event.
-            let mark = file.readiness_seq(events);
-            loop {
-                let seen = inf.notify.gen();
-                if inf.is_cancelled().is_some() {
-                    break;
-                }
-                if let Some(m) = mark {
-                    if file.readiness_seq(events) != Some(m) {
-                        break;
-                    }
-                } else if ready_now(&file, events).is_empty() {
-                    break;
-                }
-                let sleep = kernel_hal::thread::sleep_until(
-                    kernel_hal::timer::timer_now() + Duration::from_millis(5),
-                );
-                futures::pin_mut!(sleep);
-                let _ = select(sleep, inf.notify.changed(seen)).await;
-            }
+            return Issued::Done(r.bits() as i32, 0);
         }
     }
 
@@ -1840,6 +2158,10 @@ impl Syscall<'_> {
                 ts = Duration::new(u[0], u[1] as u32);
                 flags = (flags & !(IORING_TIMEOUT_ABS | IORING_TIMEOUT_CLOCK_MASK)) | u[2] as u32;
                 deadline = deadline_of(ts, flags);
+            }
+            if !multi && count == 0 {
+                let ns = deadline.as_nanos().min(u64::MAX as u128) as u64;
+                inf.deadline.store(ns.max(1), Ordering::Release);
             }
             let seen_cq = ring.posted.gen();
             if count > 0 && !multi && ring.completions.load(Ordering::Acquire) >= target {
@@ -1895,6 +2217,31 @@ impl Syscall<'_> {
         }
     }
 
+    /// `IORING_OP_PIPE`: a pipe's two ends as descriptors, or with a slot
+    /// as registered files, the write end in the slot after the read end's
+    /// (`io_pipe_fixed`).
+    fn pipe_op(&self, ring: &Arc<Ring>, fds: usize, flags: usize, slot: u32) -> SysResult {
+        // O_CLOEXEC, O_NONBLOCK, O_DIRECT (and O_NOTIFICATION_PIPE, which
+        // `pipe2` refuses here as it has no watch queues).
+        self.sys_pipe2(fds.into(), flags)?;
+        if slot == 0 {
+            return Ok(0);
+        }
+        let mut out = UserOutPtr::<[i32; 2]>::from(fds);
+        let got = UserInPtr::<[i32; 2]>::from(fds).read()?;
+        let proc = self.linux_process();
+        let mut files = [None, None];
+        for (i, fd) in got.iter().enumerate() {
+            files[i] = Some(proc.get_file_like((*fd).into())?);
+            let _ = proc.close_file((*fd).into());
+        }
+        let r0 = install_fixed(ring, slot, files[0].take().unwrap())?;
+        let second = if slot == IORING_FILE_INDEX_ALLOC { slot } else { slot + 1 };
+        let r1 = install_fixed(ring, second, files[1].take().unwrap())?;
+        out.write([r0 as i32, r1 as i32])?;
+        Ok(0)
+    }
+
     /// `IORING_OP_FILES_UPDATE`.
     fn files_update_op(&self, ring: &Arc<Ring>, sqe: &Sqe) -> SysResult {
         if sqe.flags() & IOSQE_FIXED_FILE != 0 || sqe.splice_fd_in() != 0 || sqe.op_flags() != 0 {
@@ -1923,12 +2270,18 @@ impl Syscall<'_> {
             }
             return Ok(done);
         }
-        self.update_files(ring, sqe.off() as u32, &fds)
+        self.update_files(ring, sqe.off() as u32, &fds, None)
     }
 
     /// Replace the registered files from `offset` with `fds` (-1 empties a
     /// slot, `IORING_REGISTER_FILES_SKIP` leaves it).
-    fn update_files(&self, ring: &Arc<Ring>, offset: u32, fds: &[i32]) -> SysResult {
+    fn update_files(
+        &self,
+        ring: &Arc<Ring>,
+        offset: u32,
+        fds: &[i32],
+        tags: Option<&[u64]>,
+    ) -> SysResult {
         let len = ring.files.lock().len();
         if len == 0 {
             return Err(LxError::ENXIO);
@@ -1939,6 +2292,10 @@ impl Syscall<'_> {
         let mut done = 0;
         for (i, &fd) in fds.iter().enumerate() {
             let slot = offset as usize + i;
+            let tag = tags.map_or(0, |t| t[i]);
+            if tag != 0 && fd == IORING_REGISTER_FILES_SKIP {
+                return if done > 0 { Ok(done) } else { Err(LxError::EINVAL) };
+            }
             let file = match fd {
                 IORING_REGISTER_FILES_SKIP => {
                     done += 1;
@@ -1950,7 +2307,15 @@ impl Syscall<'_> {
                     Err(e) => return if done > 0 { Ok(done) } else { Err(e) },
                 },
             };
+            let had = ring.files.lock()[slot].is_some();
+            if had {
+                ring.release_tag(&ring.file_tags, slot);
+            }
+            let some = file.is_some();
             ring.files.lock()[slot] = file;
+            if some {
+                ring.set_tag(&ring.file_tags, slot, tag);
+            }
             done += 1;
         }
         Ok(done)
@@ -2165,6 +2530,7 @@ impl Syscall<'_> {
         };
         t.set_name(&name);
         w.tid.store(t.id(), Ordering::Release);
+        IO_THREADS.lock().insert(t.id());
         STARTS.lock().insert(
             t.id(),
             Start {
@@ -2177,6 +2543,7 @@ impl Syscall<'_> {
         );
         if let Err(e) = t.start(worker_main) {
             STARTS.lock().remove(&t.id());
+            IO_THREADS.lock().remove(&t.id());
             t.terminate_abandoned();
             return Err(e.into());
         }
@@ -2228,7 +2595,7 @@ impl Syscall<'_> {
             }
         }
         match opcode {
-            0 => self.register_buffers(&ring, arg, nr, false),
+            0 => self.register_buffers(&ring, arg, nr, None),
             1 => {
                 if arg != 0 || nr != 0 {
                     return Err(LxError::EINVAL);
@@ -2238,12 +2605,14 @@ impl Syscall<'_> {
                     return Err(LxError::ENXIO);
                 }
                 b.clear();
+                drop(b);
+                ring.release_all_tags(&ring.buf_tags);
                 Ok(0)
             }
             2 => {
                 self.files_limits(&ring, nr)?;
                 let fds = UserInPtr::<i32>::from(arg).read_array(nr as usize)?;
-                self.register_files(&ring, Some(&fds), nr)
+                self.register_files(&ring, Some(&fds), nr, None)
             }
             3 => {
                 if arg != 0 || nr != 0 {
@@ -2254,7 +2623,9 @@ impl Syscall<'_> {
                     return Err(LxError::ENXIO);
                 }
                 f.clear();
+                drop(f);
                 *ring.file_alloc.lock() = (0, 0);
+                ring.release_all_tags(&ring.file_tags);
                 Ok(0)
             }
             4 | 7 => {
@@ -2291,7 +2662,7 @@ impl Syscall<'_> {
                 }
                 update_bounds(ring.files.lock().len(), w[0] as u32, nr)?;
                 let fds = UserInPtr::<i32>::from(w[1] as usize).read_array(nr as usize)?;
-                self.update_files(&ring, w[0] as u32, &fds)
+                self.update_files(&ring, w[0] as u32, &fds, None)
             }
             8 => probe(arg, nr),
             9 => {
@@ -2341,9 +2712,14 @@ impl Syscall<'_> {
                     return Err(LxError::EINVAL);
                 }
                 let sparse = flags & 1 != 0;
-                if sparse && w[2] != 0 {
+                if sparse && (w[2] != 0 || w[3] != 0) {
                     return Err(LxError::EINVAL);
                 }
+                let tags = if w[3] != 0 && n != 0 && n <= MAX_FIXED_FILES {
+                    Some(UserInPtr::<u64>::from(w[3] as usize).read_array(n as usize)?)
+                } else {
+                    None
+                };
                 if opcode == 13 {
                     self.files_limits(&ring, n)?;
                     let fds = if sparse {
@@ -2351,7 +2727,7 @@ impl Syscall<'_> {
                     } else {
                         Some(UserInPtr::<i32>::from(w[2] as usize).read_array(n as usize)?)
                     };
-                    self.register_files(&ring, fds.as_deref(), n)
+                    self.register_files(&ring, fds.as_deref(), n, tags.as_deref())
                 } else if sparse {
                     let mut b = ring.buffers.lock();
                     if !b.is_empty() {
@@ -2361,9 +2737,10 @@ impl Syscall<'_> {
                         return Err(LxError::EINVAL);
                     }
                     *b = vec![FixedBuf::default(); n as usize];
+                    ring.set_tags(&ring.buf_tags, n as usize, None);
                     Ok(0)
                 } else {
-                    self.register_buffers(&ring, w[2] as usize, n, false)
+                    self.register_buffers(&ring, w[2] as usize, n, tags.as_deref())
                 }
             }
             14 | 16 => {
@@ -2378,12 +2755,17 @@ impl Syscall<'_> {
                 if w[0] >> 32 != 0 || w[3] >> 32 != 0 {
                     return Err(LxError::EINVAL);
                 }
+                let tags = if w[2] != 0 {
+                    Some(UserInPtr::<u64>::from(w[2] as usize).read_array(n as usize)?)
+                } else {
+                    None
+                };
                 if opcode == 14 {
                     update_bounds(ring.files.lock().len(), offset, n)?;
                     let fds = UserInPtr::<i32>::from(w[1] as usize).read_array(n as usize)?;
-                    self.update_files(&ring, offset, &fds)
+                    self.update_files(&ring, offset, &fds, tags.as_deref())
                 } else {
-                    self.update_buffers(&ring, offset, w[1] as usize, n)
+                    self.update_buffers(&ring, offset, w[1] as usize, n, tags.as_deref())
                 }
             }
             17 => {
@@ -2464,6 +2846,10 @@ impl Syscall<'_> {
                 }
                 let (off, len) = (w[0] as u32, (w[0] >> 32) as u32);
                 let files = ring.files.lock().len() as u64;
+                // `io_register_file_alloc_range`: a sum past u32 is EOVERFLOW.
+                if off.checked_add(len).is_none() {
+                    return Err(LxError::EOVERFLOW);
+                }
                 if off as u64 + len as u64 > files {
                     return Err(LxError::EINVAL);
                 }
@@ -2474,13 +2860,23 @@ impl Syscall<'_> {
         }
     }
 
-    fn register_buffers(&self, ring: &Arc<Ring>, arg: usize, nr: u32, _tags: bool) -> SysResult {
+    fn register_buffers(
+        &self,
+        ring: &Arc<Ring>,
+        arg: usize,
+        nr: u32,
+        tags: Option<&[u64]>,
+    ) -> SysResult {
         if nr == 0 || nr > MAX_REG_BUFFERS {
             return Err(LxError::EINVAL);
         }
         let iovs = UserInPtr::<[u64; 2]>::from(arg).read_array(nr as usize)?;
         let mut bufs = Vec::with_capacity(nr as usize);
-        for v in iovs {
+        for (i, v) in iovs.into_iter().enumerate() {
+            // `io_sqe_buffers_register`: no tag on an empty slot.
+            if v[0] == 0 && tags.map_or(0, |t| t[i]) != 0 {
+                return Err(LxError::EINVAL);
+            }
             bufs.push(check_buffer(v[0], v[1])?);
         }
         let mut b = ring.buffers.lock();
@@ -2488,16 +2884,38 @@ impl Syscall<'_> {
             return Err(LxError::EBUSY);
         }
         *b = bufs;
+        ring.set_tags(&ring.buf_tags, nr as usize, tags);
         Ok(0)
     }
 
-    fn update_buffers(&self, ring: &Arc<Ring>, offset: u32, data: usize, n: u32) -> SysResult {
+    fn update_buffers(
+        &self,
+        ring: &Arc<Ring>,
+        offset: u32,
+        data: usize,
+        n: u32,
+        tags: Option<&[u64]>,
+    ) -> SysResult {
         update_bounds(ring.buffers.lock().len(), offset, n)?;
         let iovs = UserInPtr::<[u64; 2]>::from(data).read_array(n as usize)?;
         let mut done = 0;
         for (i, v) in iovs.into_iter().enumerate() {
-            let b = check_buffer(v[0], v[1])?;
-            ring.buffers.lock()[offset as usize + i] = b;
+            let tag = tags.map_or(0, |t| t[i]);
+            let fail = |e| if done > 0 { Ok(done) } else { Err(e) };
+            if v[0] == 0 && tag != 0 {
+                return fail(LxError::EINVAL);
+            }
+            let b = match check_buffer(v[0], v[1]) {
+                Ok(b) => b,
+                Err(e) => return fail(e),
+            };
+            let slot = offset as usize + i;
+            let had = ring.buffers.lock()[slot].len != 0;
+            if had {
+                ring.release_tag(&ring.buf_tags, slot);
+            }
+            ring.buffers.lock()[slot] = b;
+            ring.set_tag(&ring.buf_tags, slot, tag);
             done += 1;
         }
         Ok(done)
@@ -2518,7 +2936,13 @@ impl Syscall<'_> {
         Ok(())
     }
 
-    fn register_files(&self, ring: &Arc<Ring>, fds: Option<&[i32]>, n: u32) -> SysResult {
+    fn register_files(
+        &self,
+        ring: &Arc<Ring>,
+        fds: Option<&[i32]>,
+        n: u32,
+        tags: Option<&[u64]>,
+    ) -> SysResult {
         self.files_limits(ring, n)?;
         let mut table: Vec<Option<Arc<dyn FileLike>>> = Vec::new();
         table
@@ -2526,6 +2950,10 @@ impl Syscall<'_> {
             .map_err(|_| LxError::ENOMEM)?;
         for i in 0..n as usize {
             let fd = fds.map_or(-1, |f| f[i]);
+            // `io_sqe_files_register`: no tag on an empty slot.
+            if fd == -1 && tags.map_or(0, |t| t[i]) != 0 {
+                return Err(LxError::EINVAL);
+            }
             let file = match fd {
                 -1 => None,
                 fd => Some(self.registrable(fd)?),
@@ -2537,6 +2965,7 @@ impl Syscall<'_> {
             return Err(LxError::EBUSY);
         }
         *f = table;
+        ring.set_tags(&ring.file_tags, n as usize, tags);
         *ring.file_alloc.lock() = (0, n);
         Ok(0)
     }
@@ -2603,7 +3032,7 @@ impl Syscall<'_> {
     /// `IORING_REGISTER_SYNC_CANCEL`: cancel and wait until what matched is
     /// gone.
     async fn sync_cancel(&self, ring: &Arc<Ring>, arg: usize, nr: u32) -> SysResult {
-        if nr != 0 {
+        if arg == 0 || nr != 1 {
             return Err(LxError::EINVAL);
         }
         // `struct io_uring_sync_cancel_reg { u64 addr; s32 fd; u32 flags;
@@ -2748,7 +3177,12 @@ fn fixed_range(ring: &Arc<Ring>, idx: u16, addr: usize, len: usize) -> LxResult<
 fn install_fixed(ring: &Arc<Ring>, slot: u32, file: Arc<dyn FileLike>) -> LxResult<u32> {
     let mut files = ring.files.lock();
     if files.is_empty() {
-        return Err(LxError::ENXIO);
+        // `io_file_bitmap_get` with no table is ENFILE.
+        return Err(if slot == IORING_FILE_INDEX_ALLOC {
+            LxError::ENFILE
+        } else {
+            LxError::ENXIO
+        });
     }
     if slot == IORING_FILE_INDEX_ALLOC {
         let (lo, hi) = *ring.file_alloc.lock();
@@ -2761,7 +3195,11 @@ fn install_fixed(ring: &Arc<Ring>, slot: u32, file: Arc<dyn FileLike>) -> LxResu
     }
     let i = slot as usize - 1;
     let s = files.get_mut(i).ok_or(LxError::EINVAL)?;
-    *s = Some(file);
+    let had = s.replace(file).is_some();
+    drop(files);
+    if had {
+        ring.release_tag(&ring.file_tags, i);
+    }
     Ok(0)
 }
 
@@ -2857,10 +3295,25 @@ struct Pick {
 /// are used up a piece at a time, so a request that waits does not leave
 /// its buffer to the next one.
 fn pick_buffer(ring: &Ring, group: u16, want: usize) -> LxResult<Pick> {
+    pick_buffer_min(ring, group, want, 0)
+}
+
+/// [`pick_buffer`] for a shot that needs `min` bytes at least: what is
+/// left of an incrementally used buffer that is shorter is retired, and the
+/// next one taken (`io_recvmsg_prep_multishot` and the INC ring).
+fn pick_buffer_min(ring: &Ring, group: u16, want: usize, min: usize) -> LxResult<Pick> {
     if let Some(b) = ring.buf_rings.lock().get_mut(&group) {
         let tail = b.tail()?;
-        if b.head == tail {
-            return Err(LxError::ENOBUFS);
+        loop {
+            if b.head == tail {
+                return Err(LxError::ENOBUFS);
+            }
+            let (_, len, _) = b.get(b.head)?;
+            if b.inc && (len as usize) < min {
+                b.head = b.head.wrapping_add(1);
+                continue;
+            }
+            break;
         }
         let at = b.head;
         let (addr, mut len, bid) = b.get(at)?;
@@ -3114,6 +3567,22 @@ fn timeout_remove(ring: &Arc<Ring>, sqe: &Sqe) -> SysResult {
         return Err(LxError::EINVAL);
     }
     let update = flags & (IORING_TIMEOUT_UPDATE | IORING_LINK_TIMEOUT_UPDATE) != 0;
+    // `io_timeout_remove_prep`: flags are checked before any lookup.
+    if !update && flags != 0 {
+        return Err(LxError::EINVAL);
+    }
+    if update {
+        let known = IORING_TIMEOUT_UPDATE
+            | IORING_LINK_TIMEOUT_UPDATE
+            | IORING_TIMEOUT_ABS
+            | IORING_TIMEOUT_CLOCK_MASK;
+        if flags & !known != 0
+            || (flags & IORING_TIMEOUT_UPDATE != 0) == (flags & IORING_LINK_TIMEOUT_UPDATE != 0)
+            || (flags & IORING_TIMEOUT_CLOCK_MASK).count_ones() > 1
+        {
+            return Err(LxError::EINVAL);
+        }
+    }
     let target = sqe.addr();
     let want_op = if flags & IORING_LINK_TIMEOUT_UPDATE != 0 {
         op::LINK_TIMEOUT
@@ -3185,10 +3654,15 @@ fn register_restrictions(ring: &Arc<Ring>, arg: usize, nr: u32) -> SysResult {
     if slot.is_some() {
         return Err(LxError::EBUSY);
     }
-    if nr == 0 || nr > 256 {
+    // None at all is allowed: then nothing is (`io_parse_restrictions`).
+    if arg == 0 || nr > 256 {
         return Err(LxError::EINVAL);
     }
-    let raw = UserInPtr::<[u64; 2]>::from(arg).read_array(nr as usize)?;
+    let raw = if nr == 0 {
+        Vec::new()
+    } else {
+        UserInPtr::<[u64; 2]>::from(arg).read_array(nr as usize)?
+    };
     let mut r = Restrictions::default();
     for w in raw {
         let opcode = w[0] as u16;
@@ -3377,7 +3851,9 @@ fn done_inflight(ring: &Arc<Ring>, req: &Req) {
 /// What follows a failed link completes with `-ECANCELED`.
 fn cancel_rest(ring: &Arc<Ring>, chain: Chain, async_: bool) {
     for l in chain.links {
-        complete(ring, &l.req, neg(LxError::ECANCELED), 0, async_);
+        // One that failed its own preparation reports that (`io_fail_links`).
+        let res = l.req.fail.unwrap_or(neg(LxError::ECANCELED));
+        complete(ring, &l.req, res, 0, async_);
         if let Some(t) = &l.timeout {
             complete(ring, t, neg(LxError::ECANCELED), 0, async_);
         }
@@ -3396,12 +3872,28 @@ fn fail_chain(ring: &Arc<Ring>, chain: Chain, res: i32) {
 
 /// Give each request of `chain` its place in the in-flight table, where
 /// cancellation finds it.
-fn register_chain(ring: &Arc<Ring>, mut chain: Chain) -> Chain {
-    for l in chain.links.iter_mut() {
+fn register_chain(ring: &Arc<Ring>, mut chain: Chain, owner: u64) -> Chain {
+    for (at, l) in chain.links.iter_mut().enumerate() {
         for r in core::iter::once(&mut l.req).chain(l.timeout.as_mut()) {
             if r.inflight.is_some() {
                 continue;
             }
+            // A plain TIMEOUT at the head of its chain is armed at its
+            // submission: its deadline counts from then.
+            let sqe = r.sqe;
+            let tflags = sqe.op_flags();
+            let deadline = if at == 0
+                && sqe.opcode() == op::TIMEOUT
+                && sqe.off() == 0
+                && tflags & IORING_TIMEOUT_MULTISHOT == 0
+            {
+                timeout_arg(&sqe).map_or(0, |ts| {
+                    let d = deadline_of(ts, tflags).as_nanos().min(u64::MAX as u128) as u64;
+                    d.max(1)
+                })
+            } else {
+                0
+            };
             let fixed = r.sqe.flags() & IOSQE_FIXED_FILE != 0;
             let i = Arc::new(Inflight {
                 user_data: AtomicU64::new(r.sqe.user_data()),
@@ -3417,12 +3909,62 @@ fn register_chain(ring: &Arc<Ring>, mut chain: Chain) -> Chain {
                 update: Mutex::new(None),
                 seq: r.seq,
                 armed: AtomicBool::new(false),
+                owner,
+                deadline: AtomicU64::new(deadline),
             });
             ring.add_inflight(r.seq, i.clone());
             r.inflight = Some(i);
         }
     }
     chain
+}
+
+/// The requests process `pid` left running on `ring` as it died: each
+/// completes with `-ECANCELED` (`io_uring_cancel_generic`), but a plain
+/// TIMEOUT, which no task holds, fires as it would have
+/// (`io_timeout_fn` runs off a timer).
+fn orphan_requests(ring: &Arc<Ring>, pid: u64) {
+    let mine: Vec<(u64, Arc<Inflight>)> = ring
+        .inflight
+        .lock()
+        .iter()
+        .filter(|(_, i)| i.owner == pid)
+        .map(|(s, i)| (*s, i.clone()))
+        .collect();
+    for (seq, inf) in mine {
+        ring.remove_inflight(seq);
+        inf.arm();
+        let user_data = inf.user_data.load(Ordering::Acquire);
+        let cancelled = inf.is_cancelled();
+        if matches!(cancelled, Some(SILENT) | Some(POSTED)) {
+            continue;
+        }
+        let deadline = inf.deadline.load(Ordering::Acquire);
+        if cancelled.is_none() && inf.opcode == op::TIMEOUT && deadline != 0 {
+            let ring = ring.clone();
+            kernel_hal::thread::spawn(async move {
+                kernel_hal::thread::sleep_until(Duration::from_nanos(deadline)).await;
+                if ring.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                let cqe = Cqe {
+                    user_data,
+                    res: neg(LxError::ETIME),
+                    flags: 0,
+                    big: [0; 2],
+                };
+                ring.post(cqe, true, true);
+            });
+            continue;
+        }
+        let cqe = Cqe {
+            user_data,
+            res: cancelled.unwrap_or(neg(LxError::ECANCELED)),
+            flags: 0,
+            big: [0; 2],
+        };
+        ring.post(cqe, false, true);
+    }
 }
 
 /// The body of a worker thread.
@@ -3438,6 +3980,7 @@ fn worker_main(thread: CurrentThread) -> Pin<Box<dyn Future<Output = ()> + Send 
             }
         }
         WORKER_COUNT.fetch_sub(1, Ordering::Relaxed);
+        IO_THREADS.lock().remove(&thread.id());
         thread.release_robust_locks();
         kernel_hal::thread::set_current_thread(None);
     })
@@ -3454,18 +3997,9 @@ fn worker_should_stop(thread: &CurrentThread, ring: &Ring) -> bool {
         return true;
     }
     let me = thread.id();
-    let others = thread.proc().thread_ids().into_iter().filter(|&t| t != me);
-    let tids: Vec<KoID> = others.collect();
-    let workers: Vec<KoID> = ring
-        .workers
-        .lock()
-        .values()
-        .map(|w| w.tid.load(Ordering::Acquire))
-        .collect();
-    tids.iter().all(|t| workers.contains(t)) && {
-        // An SQPOLL thread does not count either.
-        true
-    }
+    let tids = thread.proc().thread_ids();
+    let io = IO_THREADS.lock();
+    tids.iter().all(|t| *t == me || io.contains(t))
 }
 
 async fn worker_loop(thread: &CurrentThread, s: Start) {
@@ -3474,6 +4008,8 @@ async fn worker_loop(thread: &CurrentThread, s: Start) {
     let mut running: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send + '_>>> =
         FuturesUnordered::new();
     let mut idle_since = kernel_hal::timer::timer_now();
+    // Its process is going: what it ran is done for.
+    let mut stopping = false;
     loop {
         let seen = w.notify.gen();
         let jobs: Vec<Job> = w.queue.lock().drain(..).collect();
@@ -3498,6 +4034,7 @@ async fn worker_loop(thread: &CurrentThread, s: Start) {
             }));
         }
         if worker_should_stop(thread, &ring) {
+            stopping = true;
             break;
         }
         let now = kernel_hal::timer::timer_now();
@@ -3530,6 +4067,7 @@ async fn worker_loop(thread: &CurrentThread, s: Start) {
                 .map(|_| ())
         };
         if r.is_err() {
+            stopping = true;
             break;
         }
         if running.is_empty() {
@@ -3537,6 +4075,9 @@ async fn worker_loop(thread: &CurrentThread, s: Start) {
         }
     }
     drop(running);
+    if stopping && !ring.closed.load(Ordering::Acquire) {
+        orphan_requests(&ring, thread.proc().id());
+    }
     if w.alive.swap(false, Ordering::AcqRel) {
         // Died with work queued: it fails.
         let jobs: Vec<Job> = w.queue.lock().drain(..).collect();
@@ -3604,6 +4145,7 @@ async fn sqpoll_loop(thread: &CurrentThread, s: Start) {
         if matches!(thread.state(), ThreadState::Dying | ThreadState::Dead)
             || thread.proc().has_exited()
             || ring.closed.load(Ordering::Acquire)
+            || worker_should_stop(thread, &ring)
         {
             break;
         }
