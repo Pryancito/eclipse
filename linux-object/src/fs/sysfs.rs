@@ -149,8 +149,8 @@ mod ino {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub const FIRMWARE_EFI: usize = 25;
     pub const MODULE: usize = 26;
-    pub const KERNEL: usize = 27;
-    pub const KERNEL_NOTES: usize = 28;
+    pub const KERNEL: usize = 30;
+    pub const KERNEL_NOTES: usize = 31;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;

@@ -77,8 +77,7 @@ pub(super) fn unshare_plan(flags: usize, sharing: Sharing) -> LxResult<bool> {
     if flags & !UNSHARE_KNOWN != 0 {
         return Err(LxError::EINVAL);
     }
-    if flags & (UNSUPPORTED_CLONE_NS.bits() | NEWTIME) != 0 {
-        // Only `CLONE_NEWTIME` is left here.
+    if flags & UNSUPPORTED_CLONE_NS.bits() != 0 {
         return Err(LxError::ENOSYS);
     }
     let mut f = CloneFlags::from_bits_truncate(flags);
@@ -154,11 +153,22 @@ impl Syscall<'_> {
         let new_ipc = flags & CloneFlags::NEWIPC.bits() != 0;
         let new_cgroup = flags & CloneFlags::NEWCGROUP.bits() != 0;
         let new_net = flags & CloneFlags::NEWNET.bits() != 0;
-        if (new_ns || new_pid || new_uts || new_ipc || new_cgroup || new_net)
+        let new_time = flags & NEWTIME != 0;
+        if (new_ns || new_pid || new_uts || new_ipc || new_cgroup || new_net || new_time)
             && user_ns.is_none()
             && !lp
                 .credentials()
                 .ns_capable(&lp.user_ns(), linux_object::process::CAP_SYS_ADMIN)
+        {
+            return Err(LxError::EPERM);
+        }
+        // In a user namespace it has just made, the caller holds every
+        // capability, and `ns_capable` grants `CAP_SYS_ADMIN`; but the
+        // check is still made, and Landlock's `hook_capable` may refuse it.
+        // Nothing has been put in place yet, so the whole call fails.
+        if (new_ns || new_pid || new_uts || new_ipc || new_cgroup || new_net || new_time)
+            && user_ns.is_some()
+            && !linux_object::landlock::cap_allowed(linux_object::process::CAP_SYS_ADMIN)
         {
             return Err(LxError::EPERM);
         }
@@ -185,10 +195,14 @@ impl Syscall<'_> {
             // Out of the old namespace's sets, before leaving it.
             self.linux_process().semaphores_unshare();
         }
-        if new_uts || new_ipc || new_cgroup || new_net {
+        if new_uts || new_ipc || new_cgroup || new_net || new_time {
             let thread: &Thread = self.thread;
             let now = linux_object::process::thread_nsproxy(thread).unwrap_or_else(|| lp.nsproxy());
-            let copy = now.copied((new_uts, new_ipc, new_cgroup, new_net), &lp.user_ns());
+            let mut copy = now.copied((new_uts, new_ipc, new_cgroup, new_net), &lp.user_ns());
+            // `unshare(CLONE_NEWTIME)` moves its children, not the caller.
+            if new_time {
+                copy = copy.with_new_time_for_children();
+            }
             if sharing.threads {
                 thread.lock_linux().nsproxy = Some(copy);
             } else {

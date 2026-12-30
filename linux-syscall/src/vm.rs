@@ -89,7 +89,7 @@ const BRK_CHUNK: usize = 1 << 20;
 /// pointer and every syscall null-check bounces it with EFAULT (observed:
 /// `dd bs=4096` failing "Bad address" because glibc placed its I/O buffer
 /// there). Also restores NULL-dereference protection for user processes.
-/// MAP_FIXED requests are exempt, matching Linux for privileged tooling.
+/// A fixed placement below it needs `CAP_SYS_RAWIO` (`cap_mmap_addr`).
 pub(crate) const MMAP_MIN_ADDR: usize = 0x1_0000;
 
 /// Where a 32-bit process's address space ENDS: the mirror of
@@ -403,6 +403,18 @@ impl Syscall<'_> {
                 task_max.min(vmar.end_addr())
             );
             return Err(LxError::ENOMEM);
+        }
+        // `security_mmap_addr` on the address `get_unmapped_area` settled
+        // on: below `vm.mmap_min_addr` only with `CAP_SYS_RAWIO`
+        // (`cap_mmap_addr`, then Landlock's `hook_mmap_addr`). A hint below
+        // it is never taken, so only a fixed placement can land there.
+        if placement != Placement::Hint
+            && addr < MMAP_MIN_ADDR
+            && !self
+                .linux_process()
+                .capable(linux_object::process::CAP_SYS_RAWIO)
+        {
+            return Err(LxError::EPERM);
         }
         let want_write = prot.contains(MmapProt::WRITE);
 

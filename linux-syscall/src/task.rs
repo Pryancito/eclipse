@@ -1120,7 +1120,9 @@ impl Syscall<'_> {
             // process may make; the child holds every capability in it.
             let proc = self.linux_process();
             // `hook_namespace_init`, for each namespace the child gets.
-            linux_object::landlock::check_ns_flags(clone_flags.bits() as u64)?;
+            let ns_bits = (clone_flags - CloneFlags::NEWTIME - CloneFlags::CSIGNAL).bits() as u64
+                | if clone_flags.contains(CloneFlags::NEWTIME) { 0x80 } else { 0 };
+            linux_object::landlock::check_ns_flags(ns_bits)?;
             let user_ns = if clone_flags.contains(CloneFlags::NEWUSER) {
                 Some(proc.new_user_ns()?)
             } else {
@@ -1173,7 +1175,7 @@ impl Syscall<'_> {
                 let now: &Thread = self.thread;
                 let now =
                     linux_object::process::thread_nsproxy(now).unwrap_or_else(|| proc.nsproxy());
-                Some(now.copied(
+                let copy = now.copied(
                     (
                         clone_flags.contains(CloneFlags::NEWUTS),
                         clone_flags.contains(CloneFlags::NEWIPC),
@@ -1181,7 +1183,14 @@ impl Syscall<'_> {
                         clone_flags.contains(CloneFlags::NEWNET),
                     ),
                     &in_ns,
-                ))
+                );
+                // `copy_time_ns`: the child's own, as it is forked into
+                // the one for children (`timens_on_fork`).
+                Some(if clone_flags.contains(CloneFlags::NEWTIME) {
+                    copy.with_new_time_for_children()
+                } else {
+                    copy
+                })
             } else {
                 // A thread that unshared its own namespaces forks into
                 // them.
@@ -3422,6 +3431,10 @@ bitflags! {
         /// `clone3` only: the child's caught signals start at their default
         /// (ignored ones stay ignored), as after an `execve`.
         const CLEAR_SIGHAND =   1 << 32;
+        /// `clone3` only: `CLONE_NEWTIME`, whose own bit (0x80) is in the
+        /// signal byte of a legacy word. Moved up here so that the word
+        /// `clone_with` takes can carry it beside an exit signal.
+        const NEWTIME =         1 << 40;
     }
 }
 
@@ -3668,9 +3681,19 @@ pub(crate) fn clone3_to_clone(words: [u64; 8]) -> LxResult<Clone3Args> {
     let [flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls] = words;
     // The exit signal lives in its own field; flags carrying low-byte bits
     // is invalid here, as is an out-of-range signal number.
-    if flags & 0xff != 0 || exit_signal > 64 {
+    if flags & 0x7f != 0 || exit_signal > 64 {
         return Err(LxError::EINVAL);
     }
+    // `CLONE_NEWTIME` is a `clone3` flag (its bit is the signal byte's to a
+    // legacy `clone`); 1 << 40 is no `clone3` flag of Linux's.
+    if flags & CloneFlags::NEWTIME.bits() as u64 != 0 {
+        return Err(LxError::EINVAL);
+    }
+    let flags = if flags & 0x80 != 0 {
+        (flags & !0x80) | CloneFlags::NEWTIME.bits() as u64
+    } else {
+        flags
+    };
     // Linux's `clone3_stack_valid`: both zero, or neither.
     if (stack == 0) != (stack_size == 0) {
         return Err(LxError::EINVAL);
@@ -3888,7 +3911,8 @@ pub(super) const NSPROXY_FLAGS: CloneFlags = CloneFlags::from_bits_truncate(
     CloneFlags::NEWUTS.bits()
         | CloneFlags::NEWIPC.bits()
         | CloneFlags::NEWCGROUP.bits()
-        | CloneFlags::NEWNET.bits(),
+        | CloneFlags::NEWNET.bits()
+        | CloneFlags::NEWTIME.bits(),
 );
 
 /// The sharing flags that are only implemented together with `CLONE_THREAD`.

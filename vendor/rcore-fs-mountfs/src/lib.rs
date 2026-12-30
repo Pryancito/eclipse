@@ -148,6 +148,33 @@ impl MNode {
 }
 
 impl MountFS {
+    /// `path_connected`: whether `node`, reached by climbing `..` in the
+    /// filesystem, is still beneath this mount's root. Only a bind of a
+    /// directory below its filesystem's root can lose a node that way (it
+    /// was renamed out from under the bind), so a mount whose root has no
+    /// parent answers at once. Linux's `follow_dotdot` then says `ENOENT`.
+    pub fn reaches_root(&self, node: &Arc<dyn INode>) -> bool {
+        let root = self.inner.root_inode();
+        let Some(root_id) = root.node_identity() else { return true };
+        match root.find("..").ok().and_then(|p| p.node_identity()) {
+            Some(up) if up != root_id => {}
+            _ => return true,
+        }
+        let mut at = node.clone();
+        for _ in 0..4096 {
+            let Some(id) = at.node_identity() else { return true };
+            if id == root_id {
+                return true;
+            }
+            let Ok(up) = at.find("..") else { return true };
+            if up.node_identity() == Some(id) {
+                return false;
+            }
+            at = up;
+        }
+        true
+    }
+
     /// The filesystem mounted at this mount point (not nested children).
     pub fn inner_fs(&self) -> Arc<dyn FileSystem> {
         self.inner.clone()
@@ -602,9 +629,13 @@ impl MNode {
                         None => Ok(self.self_ref.upgrade().unwrap()),
                     }
                 } else {
+                    let parent = self.inode.find(name)?;
+                    if !self.vfs.reaches_root(&parent) {
+                        return Err(FsError::EntryNotFound);
+                    }
                     Ok(MNode {
                         poison: MNODE_POISON,
-                        inode: self.inode.find(name)?,
+                        inode: parent,
                         vfs: self.vfs.clone(),
                         self_ref: Weak::default(),
                     }

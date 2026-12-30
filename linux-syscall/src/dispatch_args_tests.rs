@@ -1068,13 +1068,13 @@ fn each_setting_answers_what_it_was_set_to() {
             );
 
             // `unshare(flags)`: nothing to unshare is 0, a time namespace is
-            // still `ENOSYS` and a bit nobody has is `EINVAL`, so the flags
-            // are the first word.
+            // made and a bit nobody has is `EINVAL`, so the flags are the
+            // first word.
             assert_eq!(by_number(sys, Sys::UNSHARE, [0, 0, 0, 0, 0, 0]).await, 0);
             assert_eq!(
                 by_number(sys, Sys::UNSHARE, [0x80, 0, 0, 0, 0, 0]).await,
-                errno(LxError::ENOSYS),
-                "a new time namespace is not ENOSYS any more"
+                0,
+                "a new time namespace was refused"
             );
             assert_eq!(
                 by_number(sys, Sys::UNSHARE, [0, 1 << 28, 0, 0, 0, 0]).await,

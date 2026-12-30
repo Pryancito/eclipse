@@ -24,7 +24,7 @@ use crate::process::ProcessExt;
 /// machine's namespace of each kind (`include/linux/proc_ns.h`; `net` and
 /// the initial `mnt` are not fixed there, and these are the numbers a Linux
 /// boot gives them).
-const KINDS: [(&str, u64); 7] = [
+const KINDS: [(&str, u64); 9] = [
     ("cgroup", 0xEFFF_FFFB),
     ("ipc", 0xEFFF_FFFF),
     ("mnt", 0),
@@ -32,7 +32,20 @@ const KINDS: [(&str, u64); 7] = [
     ("pid", 0xEFFF_FFFC),
     ("user", 0xEFFF_FFFD),
     ("uts", 0xEFFF_FFFE),
+    // After the seven older ones, so their inode slots stay where they were.
+    ("time", 0xEFFF_FFFA),
+    ("time_for_children", 0xEFFF_FFFA),
 ];
+
+/// The inode slot of the link of `KINDS[i]`: the seven first right after
+/// the directory, the two time ones past the id maps.
+fn link_slot(i: usize) -> usize {
+    if i < 7 {
+        PID_NS_DIR_SLOT + 1 + i
+    } else {
+        PID_NS_DIR_SLOT + 11 + (i - 7)
+    }
+}
 
 /// `/proc/<pid>/ns`.
 pub(super) struct NsDir {
@@ -56,6 +69,8 @@ pub enum NsRef {
     Pid(Arc<crate::process::PidNamespace>),
     User(Arc<crate::process::UserNamespace>),
     Uts(Arc<crate::uname::UtsNamespace>),
+    /// A time namespace, which is only its number here.
+    Time(u64),
 }
 
 impl NsRef {
@@ -69,6 +84,7 @@ impl NsRef {
             NsRef::Pid(_) => 0x2000_0000,
             NsRef::User(_) => 0x1000_0000,
             NsRef::Uts(_) => 0x0400_0000,
+            NsRef::Time(_) => 0x0000_0080,
         }
     }
 
@@ -81,6 +97,7 @@ impl NsRef {
             NsRef::Pid(ns) => ns.inum(),
             NsRef::User(ns) => ns.inum(),
             NsRef::Uts(ns) => ns.inum(),
+            NsRef::Time(n) => *n,
         }
     }
 }
@@ -106,6 +123,8 @@ pub fn namespaces_of(pid: u64) -> Option<alloc::vec::Vec<NsRef>> {
         NsRef::Pid(lp.pid_ns().clone()),
         NsRef::User(lp.user_ns()),
         NsRef::Uts(proxy.uts),
+        NsRef::Time(proxy.time),
+        NsRef::Time(proxy.time_for_children),
     ])
 }
 
@@ -172,7 +191,7 @@ impl INode for NsDir {
                 Ok(Arc::new(NsLink {
                     pid: self.pid,
                     name: KINDS[slot].0,
-                    slot: PID_NS_DIR_SLOT + 1 + slot,
+                    slot: link_slot(slot),
                 }))
             }
         }
@@ -206,7 +225,9 @@ struct NsLink {
 impl NsLink {
     fn text(&self) -> Result<String> {
         let inum = inum_of(self.pid, self.name).ok_or(FsError::EntryNotFound)?;
-        Ok(format!("{}:[{}]", self.name, inum))
+        // `time_for_children` names a time namespace like `time` does.
+        let kind = self.name.strip_suffix("_for_children").unwrap_or(self.name);
+        Ok(format!("{}:[{}]", kind, inum))
     }
 }
 
@@ -280,10 +301,19 @@ impl INode for NsFile {
     /// `NS_GET_NSTYPE` answers the kind; the other nsfs requests
     /// (`NS_GET_USERNS`, `NS_GET_PARENT`, ...) are not here, and anything
     /// else is not an nsfs request (`ENOTTY`).
-    fn io_control(&self, cmd: u32, _data: usize) -> Result<usize> {
+    fn io_control(&self, cmd: u32, data: usize) -> Result<usize> {
         const NS_GET_NSTYPE: u32 = 0xb703;
+        // `_IOR(0xb7, 0xd, __u64)`: the namespace's id, as the audit
+        // records name it (its inode number here, unique as Linux's is).
+        const NS_GET_ID: u32 = 0x8008_b70d;
         match (cmd, &self.ns) {
             (NS_GET_NSTYPE, Some(ns)) => Ok(ns.clone_flag() as usize),
+            (NS_GET_ID, Some(ns)) => {
+                kernel_hal::user::UserOutPtr::<u64>::from(data)
+                    .write(ns.inum())
+                    .map_err(|_| FsError::InvalidParam)?;
+                Ok(0)
+            }
             _ => Err(FsError::NotSupported),
         }
     }
@@ -299,10 +329,17 @@ mod tests {
     #[test]
     fn the_links_are_the_seven_kinds_with_linuxs_fixed_numbers() {
         let names: alloc::vec::Vec<&str> = KINDS.iter().map(|(n, _)| *n).collect();
-        assert_eq!(names, ["cgroup", "ipc", "mnt", "net", "pid", "user", "uts"]);
+        assert_eq!(
+            names,
+            ["cgroup", "ipc", "mnt", "net", "pid", "user", "uts", "time", "time_for_children"]
+        );
         assert_eq!(KINDS[5].1, 4026531837, "user: PROC_USER_INIT_INO");
         assert_eq!(KINDS[4].1, 4026531836, "pid: PROC_PID_INIT_INO");
         // The dir and the seven links fit in a process's inode slots.
-        assert!(PID_NS_DIR_SLOT + KINDS.len() < super::super::PID_INODE_SLOTS);
+        assert!(PID_NS_DIR_SLOT + 7 < super::super::PID_INODE_SLOTS);
+        // The time ones between the id maps (dir + 8 ..= dir + 10) and the
+        // io file.
+        assert_eq!(link_slot(7), PID_NS_DIR_SLOT + 11);
+        assert!(link_slot(8) < crate::fs::procfs::io::PID_IO_SLOT);
     }
 }

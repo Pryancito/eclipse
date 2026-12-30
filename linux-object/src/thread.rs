@@ -1073,6 +1073,10 @@ impl CurrentThreadExt for CurrentThread {
         // The children this thread forked are told now, if they asked for
         // it, and not only once the whole process has gone.
         crate::process::forget_forking_thread(self.proc(), self.id());
+        // `exit_creds`: the thread lets go of its Landlock domain as it
+        // dies, so the last one out frees the domain (and logs that) now,
+        // not whenever the thread object itself goes.
+        self.lock_linux().set_landlock(crate::landlock::Subject::default());
         // A group whose threads leave one by one with `exit(2)` ends with
         // the code of the LAST thread out. Linux has done so since 6.0:
         // `do_exit` -> `synchronize_group_exit` drops `quick_threads`, and

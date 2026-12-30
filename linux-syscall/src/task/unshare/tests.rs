@@ -52,28 +52,19 @@ fn a_flag_it_does_not_know_is_einval_before_anything_else() {
     }
 }
 
-/// The answer bubblewrap and glycin are built on (see the `Sys::UNSHARE`
-/// arm): the time namespace is still `ENOSYS`, alone or with other flags.
+/// A time namespace of its own is the one the children will have
+/// (`timens_on_fork`), which a thread of several may ask for too, alone or
+/// with other flags.
 #[test]
-fn a_time_namespace_is_still_enosys() {
+fn a_time_namespace_is_granted() {
     for bits in [
         CloneFlags::NEWUTS.bits() | 0x80,
-        CloneFlags::NEWPID.bits() | 0x80,
         CloneFlags::NEWNET.bits() | 0x80,
         0x80,
     ] {
-        assert_eq!(
-            unshare_plan(bits, ALONE),
-            Err(LxError::ENOSYS),
-            "{:#x}",
-            bits
-        );
-        assert_eq!(
-            unshare_plan(bits, THREADED),
-            Err(LxError::ENOSYS),
-            "{:#x}",
-            bits
-        );
+        for sharing in [ALONE, THREADED] {
+            assert!(unshare_plan(bits, sharing).is_ok(), "{:#x}", bits);
+        }
     }
 }
 
@@ -210,7 +201,7 @@ mod through_the_syscall {
     }
 
     #[test]
-    fn the_table_reaches_it_and_a_namespace_is_still_enosys() {
+    fn the_table_reaches_it_and_a_time_namespace_is_made() {
         let proc = a_process(44_421);
         on_a_thread(&proc, move |sys| {
             Box::pin(async move {
@@ -219,7 +210,7 @@ mod through_the_syscall {
                     unshare(sys, CloneFlags::FS.bits() | CloneFlags::FILES.bits()).await,
                     0
                 );
-                assert_eq!(unshare(sys, 0x80).await, -(LxError::ENOSYS as isize));
+                assert_eq!(unshare(sys, 0x80).await, 0);
                 assert_eq!(unshare(sys, 0x8000_0000).await, -(LxError::EINVAL as isize));
             })
         });

@@ -113,10 +113,14 @@ fn landlock_proto(socket: &dyn Socket) -> Option<(linux_object::landlock::net::P
     if family != 2 && family != 10 {
         return None;
     }
+    let protocol = socket.so_protocol().unwrap_or(0);
+    // `sk_is_tcp`: an MPTCP socket is not one.
+    if protocol == 262 {
+        return None;
+    }
     if socket.is_tcp() {
         return Some((Proto::Tcp, family as u16));
     }
-    let protocol = socket.so_protocol().unwrap_or(0);
     match socket.socket_type()? {
         SocketType::SOCK_STREAM if matches!(protocol, 0 | 6) => Some((Proto::Tcp, family as u16)),
         SocketType::SOCK_DGRAM if matches!(protocol, 0 | 17 | 136) => Some((Proto::Udp, family as u16)),
@@ -163,6 +167,62 @@ fn landlock_send(
         name.map(|(sa, len)| (sockaddr_bytes(sa), len)),
         flags & MSG_FASTOPEN != 0,
     )
+}
+
+/// What a send's name is to the socket's family, before it is read as an
+/// address: `None` when the family ignores it, as if no name had been given.
+///
+/// - An IP stream takes a name only for Fast Open (`tcp_sendmsg`), so any
+///   other name, short or of any family, is not looked at.
+/// - UDP over IPv4 wants a whole `sockaddr_in` and reads `AF_UNSPEC` as
+///   `AF_INET` (`udp_sendmsg`); over IPv6 `AF_UNSPEC` is no name at all
+///   (`udpv6_sendmsg`).
+/// - A unix stream refuses any name: `EISCONN` connected, `EOPNOTSUPP` not
+///   (`unix_stream_sendmsg`), however short.
+fn send_name(
+    file_like: &Arc<dyn FileLike>,
+    mut sa: SockAddr,
+    len: usize,
+    flags: usize,
+) -> LxResult<Option<SockAddr>> {
+    const MSG_FASTOPEN: usize = 0x2000_0000;
+    let Ok(socket) = file_like.as_socket() else { return Ok(Some(sa)) };
+    #[allow(unsafe_code)]
+    let family = unsafe { sa.family };
+    let protocol = socket.so_protocol().unwrap_or(0);
+    let udp = matches!(protocol, 0 | 17 | 136);
+    match (socket.so_domain(), socket.socket_type()) {
+        (Some(2) | Some(10), Some(SocketType::SOCK_STREAM)) if socket.is_tcp() || matches!(protocol, 0 | 6 | 262) => {
+            Ok((flags & MSG_FASTOPEN != 0).then_some(sa))
+        }
+        (Some(2), Some(SocketType::SOCK_DGRAM)) if udp => {
+            if len < 16 {
+                return Err(LxError::EINVAL);
+            }
+            if family == AF_UNSPEC {
+                sa.family = AF_INET;
+            }
+            Ok(Some(sa))
+        }
+        (Some(10), Some(SocketType::SOCK_DGRAM)) if udp => {
+            if len < 2 {
+                return Err(LxError::EINVAL);
+            }
+            Ok((family != AF_UNSPEC).then_some(sa))
+        }
+        (Some(1), Some(SocketType::SOCK_STREAM)) if len > 0 => {
+            let connected = file_like
+                .clone()
+                .downcast_arc::<UnixSocketState>()
+                .is_ok_and(|u| u.is_connected());
+            Err(if connected {
+                LxError::EISCONN
+            } else {
+                LxError::EOPNOTSUPP
+            })
+        }
+        _ => Ok(Some(sa)),
+    }
 }
 
 /// Read a `sockaddr` from user space, honoring the user-supplied `addrlen`.
@@ -225,6 +285,8 @@ const SOCKADDR_STORAGE_LEN: i32 = 128;
 
 /// `AF_UNSPEC`: to `connect(2)`, "dissolve the association".
 const AF_UNSPEC: u16 = 0;
+/// `AF_INET`, which `bind(2)` reads an any-address `AF_UNSPEC` as.
+const AF_INET: u16 = 2;
 
 /// Copy an option value out to a `getsockopt` caller.
 ///
@@ -792,6 +854,16 @@ impl Syscall<'_> {
         }
 
         let socket: Arc<dyn FileLike> = match (domain, socket_type, protocol) {
+            // `IPPROTO_MPTCP`: one TCP subflow, which is what a multipath
+            // socket is to a peer that offers no more.
+            (Domain::AF_INET | Domain::AF_INET6, SocketType::SOCK_STREAM, None)
+                if protocol_num == 262 =>
+            {
+                use linux_object::net::user_stack;
+                let link = linux_object::net::netns::current().link();
+                let v6 = matches!(domain, Domain::AF_INET6);
+                Arc::new(user_stack::ServedTcpSocket::new_mptcp(link, v6)?)
+            }
             // Stream and datagram sockets are the stack's that runs as a
             // process, whether one runs yet or not: the kernel has none
             // of its own. The `AF_INET6` ones too, which carry IPv4 there.
@@ -998,6 +1070,11 @@ impl Syscall<'_> {
         self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
 
         if let Endpoint::Unix(path) = &endpoint {
+            // `unix_validate_addr`: the family alone names nobody to
+            // connect to (it is only `bind(2)` that makes up a name).
+            if path.is_empty() {
+                return Err(LxError::EINVAL);
+            }
             if let Ok(client) = file_like.clone().downcast_arc::<UnixSocketState>() {
                 // The name as the registry keys it, once the caller may
                 // reach the socket's node (`unix_find_bsd`).
@@ -1557,6 +1634,39 @@ impl Syscall<'_> {
         Ok(())
     }
 
+    /// `MSG_FASTOPEN` on an IP stream (`tcp_sendmsg_fastopen`): the send
+    /// connects to its name first, and then goes on it. No name is `EINVAL`
+    /// (`tcp_v4_connect` given none), `AF_UNSPEC` `EOPNOTSUPP`. Here the
+    /// connection is made before the bytes go rather than with them in the
+    /// SYN, which no caller can tell from the outside.
+    async fn fast_open(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        endpoint: Option<Endpoint>,
+        flags: usize,
+    ) -> LxResult<Option<Endpoint>> {
+        const MSG_FASTOPEN: usize = 0x2000_0000;
+        if flags & MSG_FASTOPEN == 0 {
+            return Ok(endpoint);
+        }
+        let Ok(socket) = file_like.as_socket() else { return Ok(endpoint) };
+        let ip_stream = matches!(socket.so_domain(), Some(2) | Some(10))
+            && socket.socket_type() == Some(SocketType::SOCK_STREAM);
+        if !ip_stream {
+            return Ok(endpoint);
+        }
+        match endpoint {
+            None => Err(LxError::EINVAL),
+            Some(Endpoint::Ip(ip)) if ip.addr.is_unspecified() && ip.port == 0 => {
+                Err(LxError::EOPNOTSUPP)
+            }
+            Some(endpoint) => {
+                socket.connect(endpoint).await?;
+                Ok(None)
+            }
+        }
+    }
+
     /// transmit a message to another socket
     pub async fn sys_sendto(
         &mut self,
@@ -1579,11 +1689,17 @@ impl Syscall<'_> {
         } else {
             let sa = read_sockaddr(dest_addr.as_addr(), addrlen)?;
             landlock_send(&file_like, Some((&sa, addrlen)), flags)?;
-            let endpoint = sockaddr_to_endpoint(sa, addrlen)?;
-            info!("sys_sendto: sockfd:{:?}, endpoint:{:?}", sockfd, endpoint);
-            self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
-            Some(self.unix_reach_endpoint(endpoint)?)
+            match send_name(&file_like, sa, addrlen, flags)? {
+                Some(sa) => {
+                    let endpoint = sockaddr_to_endpoint(sa, addrlen)?;
+                    info!("sys_sendto: sockfd:{:?}, endpoint:{:?}", sockfd, endpoint);
+                    self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
+                    Some(self.unix_reach_endpoint(endpoint)?)
+                }
+                None => None,
+            }
         };
+        let endpoint = self.fast_open(&file_like, endpoint, flags).await?;
         // Return the socket's ACTUAL queued byte count, not the full requested
         // `len`. TCP `write()` can perform a short write (queues min(len, free TX
         // space)); reporting `len` regardless makes the caller believe bytes it
@@ -1805,14 +1921,20 @@ impl Syscall<'_> {
             let namelen = hdr.msg_namelen as usize;
             let sa = read_sockaddr(hdr.msg_name.as_addr(), namelen)?;
             landlock_send(&file_like, Some((&sa, namelen)), flags)?;
-            let endpoint = sockaddr_to_endpoint(sa, namelen)?;
-            self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
-            Some(self.unix_reach_endpoint(endpoint)?)
+            match send_name(&file_like, sa, namelen, flags)? {
+                Some(sa) => {
+                    let endpoint = sockaddr_to_endpoint(sa, namelen)?;
+                    self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
+                    Some(self.unix_reach_endpoint(endpoint)?)
+                }
+                None => None,
+            }
         } else {
             landlock_send(&file_like, None, flags)?;
             None
         };
 
+        let endpoint = self.fast_open(&file_like, endpoint, flags).await?;
         // Return the actual queued byte count (a TCP short write can queue less
         // than `data.len()`); reporting the full length silently drops the tail.
         //
@@ -2075,6 +2197,35 @@ impl Syscall<'_> {
                 sockaddr_bytes(&sa),
                 addrlen,
             )?;
+        }
+        #[allow(unsafe_code)]
+        let family = unsafe { sa.family };
+        let mut sa = sa;
+        if family == AF_UNSPEC {
+            match bind_socket.so_domain() {
+                // `inet_bind_sk`: an address too short for an IPv4 one is
+                // `EINVAL`; then `AF_UNSPEC` stands for `AF_INET` when it
+                // names no address at all, for the programs of old.
+                Some(2) => {
+                    if addrlen < 16 {
+                        return Err(LxError::EINVAL);
+                    }
+                    let raw = sockaddr_bytes(&sa);
+                    if raw[4..8] != [0, 0, 0, 0] {
+                        return Err(LxError::EAFNOSUPPORT);
+                    }
+                    sa.family = AF_INET;
+                }
+                // `inet6_bind_sk`: past the length check, only `AF_INET6`.
+                Some(10) => {
+                    return Err(if addrlen < 24 {
+                        LxError::EINVAL
+                    } else {
+                        LxError::EAFNOSUPPORT
+                    });
+                }
+                _ => {}
+            }
         }
         let endpoint = sockaddr_to_endpoint(sa, addrlen)?;
         debug!("sys_bind: fd:{} bind to {:?}", sockfd, endpoint);

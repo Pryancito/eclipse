@@ -466,6 +466,15 @@ pub struct Domain {
     pub layers: Vec<Arc<Layer>>,
 }
 
+impl Drop for Domain {
+    /// The youngest layer first, as `landlock_put_hierarchy` walks from the
+    /// child up: a stack freed at once logs its deallocations innermost
+    /// first.
+    fn drop(&mut self) {
+        while self.layers.pop().is_some() {}
+    }
+}
+
 /// One unfulfilled access mask per layer, as a walk clears them
 /// (`struct layer_masks`). The quiet bit says a quiet rule was on the way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -756,10 +765,24 @@ pub fn may_signal(subject: &Subject, target: &zircon_object::task::Process) -> b
 /// capability the credentials already grant, as `security_capable` runs
 /// after `cap_capable`.
 pub fn cap_allowed(cap: u32) -> bool {
+    cap_allowed_as(cap, true)
+}
+
+/// [`cap_allowed`] for a check made with `CAP_OPT_NOAUDIT`: refused alike,
+/// but never logged (`ns_capable_noaudit`, a probe that only chooses what to
+/// show).
+pub fn cap_allowed_noaudit(cap: u32) -> bool {
+    cap_allowed_as(cap, false)
+}
+
+fn cap_allowed_as(cap: u32, audit: bool) -> bool {
     let Some(sub) = current() else { return true };
     let Some(d) = sub.domain.as_ref() else { return true };
     for (i, l) in d.layers.iter().enumerate().rev() {
         if !l.allows_cap(cap as usize) {
+            if !audit {
+                return false;
+            }
             log::denied(
                 &sub,
                 i,

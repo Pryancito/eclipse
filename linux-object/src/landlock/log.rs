@@ -211,14 +211,23 @@ pub fn denied_scope(subject: &Subject, req: Request) {
     if d.layers.is_empty() {
         return;
     }
-    let layer = d.layers.len() - 1;
-    let quiet = match req {
-        Request::Signal { .. } => d.layers[layer].quiet.scope & scope::SIGNAL != 0,
-        Request::AbstractUnix { .. } => {
-            d.layers[layer].quiet.scope & scope::ABSTRACT_UNIX_SOCKET != 0
-        }
-        _ => false,
+    // A scope's denial is the youngest layer's that has the scope
+    // (`landlock_get_applicable_subject`'s `handle_layer`); ptrace's is the
+    // youngest of all (`num_layers`).
+    let bit = match req {
+        Request::Signal { .. } => scope::SIGNAL,
+        Request::AbstractUnix { .. } => scope::ABSTRACT_UNIX_SOCKET,
+        _ => 0,
     };
+    let layer = if bit == 0 {
+        d.layers.len() - 1
+    } else {
+        match d.layers.iter().rposition(|l| l.handled.scope & bit != 0) {
+            Some(i) => i,
+            None => return,
+        }
+    };
+    let quiet = d.layers[layer].quiet.scope & bit != 0;
     denied(subject, layer, quiet, req);
 }
 

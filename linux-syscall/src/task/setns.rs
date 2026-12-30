@@ -38,6 +38,16 @@ pub(super) fn pidfd_selection(flags: u32, all: Vec<NsRef>) -> LxResult<Vec<NsRef
         .into_iter()
         .filter(|ns| flags & ns.clone_flag() != 0)
         .collect();
+    // The target's own time namespace, and not the one for its children
+    // too, which the list names after it.
+    if let Some(first) = picked.iter().position(|ns| matches!(ns, NsRef::Time(_))) {
+        let mut i = 0;
+        picked.retain(|ns| {
+            let keep = !matches!(ns, NsRef::Time(_)) || i == first;
+            i += 1;
+            keep
+        });
+    }
     picked.sort_by_key(|ns| !matches!(ns, NsRef::User(_)));
     Ok(picked)
 }
@@ -126,6 +136,21 @@ impl Syscall<'_> {
                     return Err(LxError::EPERM);
                 }
                 lp.set_pid_ns_for_children(ns)?;
+            }
+            NsRef::Time(n) => {
+                // `timens_install`: only a process of one thread, which
+                // then is in it and makes its children there too.
+                if threads {
+                    return Err(LxError::EUSERS);
+                }
+                if !admin_over(&lp.user_ns()) || !own_admin() {
+                    return Err(LxError::EPERM);
+                }
+                let mut proxy = lp.nsproxy();
+                proxy.time = n;
+                proxy.time_for_children = n;
+                self.thread.lock_linux().nsproxy = None;
+                lp.set_nsproxy(proxy);
             }
             ns @ (NsRef::Uts(_) | NsRef::Ipc(_) | NsRef::Cgroup(_) | NsRef::Net(_)) => {
                 let thread: &Thread = self.thread;

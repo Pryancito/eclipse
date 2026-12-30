@@ -534,7 +534,7 @@ impl NewChild for Process {
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
-            nsproxy: RwLock::new(linux_parent.nsproxy()),
+            nsproxy: RwLock::new(linux_parent.nsproxy().forked()),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),
             exe_leaf: Mutex::new(linux_parent.exe_leaf.lock().clone()),
@@ -3138,6 +3138,11 @@ impl LinuxProcess {
     /// read the one set the credentials keep.
     pub fn capable(&self, cap: u32) -> bool {
         self.lock_creds().credentials.capable(cap)
+    }
+
+    /// [`Self::capable`], logging no refusal (`ns_capable_noaudit`).
+    pub fn capable_noaudit(&self, cap: u32) -> bool {
+        self.lock_creds().credentials.capable_noaudit(cap)
     }
 
     /// The capability sets, as `capget(2)` and `/proc/<pid>/status` show them.

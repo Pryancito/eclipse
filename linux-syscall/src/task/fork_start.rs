@@ -76,7 +76,7 @@ impl Syscall<'_> {
             new_proc.linux().enter_mnt_ns(copy);
         }
         if let Some(ns) = words.nsproxy.take() {
-            new_proc.linux().set_nsproxy(ns);
+            new_proc.linux().set_nsproxy(ns.forked());
         }
         // Before the child's first thread exists: it runs with them shared
         // from its first instruction.
