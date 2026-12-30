@@ -428,7 +428,9 @@ impl Syscall<'_> {
             // /proc/uptime).
             // Rounded up, as `do_sysinfo` does (`tv_sec + !!tv_nsec`), so
             // it is never behind a `CLOCK_BOOTTIME` read before the call.
-            uptime: uptime_secs(timer_now()),
+            // On the caller's boot clock, which a time namespace moves
+            // (`timens_add_boottime`).
+            uptime: uptime_secs(linux_object::process::time_ns::from_host(7, timer_now())),
             // Approximate 1/5/15-minute run-queue load averages, in the
             // fixed point sysinfo expects (value << 16).
             loads: linux_object::loadavg::loadavg_sysinfo(),

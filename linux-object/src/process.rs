@@ -56,6 +56,7 @@ mod ns_ids;
 mod pid_ns;
 pub use pid_ns::{PidNamespace, PidNumber};
 mod nsproxy;
+pub mod time_ns;
 mod pid_ns_reaper;
 pub use nsproxy::{current_nsproxy, thread_nsproxy, NsProxy, CGROUP_INIT_INUM};
 use pid_ns_reaper::{live_init, nearest_live_subreaper, ns_reaper, reaper_for, zap_pid_ns_if_init};
@@ -538,10 +539,11 @@ impl NewChild for Process {
         } else {
             linux_parent_inner.sid
         };
+        let shares_memory = matches!(memory, ChildMemory::Parents);
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
-            nsproxy: RwLock::new(linux_parent.nsproxy().forked()),
+            nsproxy: RwLock::new(linux_parent.nsproxy().forked(shares_memory)),
             core: Default::default(),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),

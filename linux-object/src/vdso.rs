@@ -93,6 +93,98 @@ fn vdso() -> Option<&'static Vdso> {
 }
 
 fn build() -> Option<Vdso> {
+    build_image("imagen")
+}
+
+/// The second copy of the image, for the processes in a time namespace
+/// other than the machine's: its clock is never published, so every clock
+/// call it gets answers `-ENOSYS` and the C library asks the kernel, which
+/// knows the namespace's offsets. Linux gives such a process a vvar page of
+/// its namespace instead (`vdso_join_timens`); here reading the clock in a
+/// container costs a syscall, and is right. Built with the first one, in
+/// [`init`], so a process never has to wait for frames to change clocks.
+static VDSO_TIMENS: Once<Option<Vdso>> = Once::new();
+
+fn vdso_timens() -> Option<&'static Vdso> {
+    VDSO_TIMENS
+        .call_once(|| {
+            let image = build_image("imagen de los espacios de tiempo")?;
+            // SAFETY: see `publish_getcpu`; the frames are this image's own.
+            unsafe {
+                core::ptr::write_volatile(
+                    core::ptr::addr_of_mut!((*image.data).getcpu_enabled),
+                    u32::from(kernel_hal::cpu::getcpu_usable()),
+                );
+            }
+            Some(image)
+        })
+        .as_ref()
+}
+
+/// Make the vDSO `vmar` has mapped the one for a process reading its clocks
+/// in `ns` (`vdso_join_timens`): the machine's image for the machine's
+/// namespace, the one that always falls back to the syscall for any other.
+///
+/// Called when a process enters a time namespace without an `exec`: a
+/// child forked into the one for its parent's children, and `setns`. The
+/// image is found by what is mapped, at the address it is mapped at, so the
+/// `AT_SYSINFO_EHDR` the C library already holds stays good. Nothing is done
+/// to an address space with no vDSO, or with the right one already.
+pub fn follow_time_ns(vmar: &Arc<VmAddressRegion>, ns: &crate::process::time_ns::TimeNamespace) {
+    // Never built: no process was ever given one.
+    let Some(Some(root)) = VDSO.get() else { return };
+    let (from, to) = if ns.is_initial() {
+        match VDSO_TIMENS.get() {
+            Some(Some(timens)) => (timens, root),
+            _ => return,
+        }
+    } else {
+        match vdso_timens() {
+            Some(timens) => (root, timens),
+            None => {
+                warn!("vdso: sin imagen para un espacio de tiempo; el reloj del vDSO no lleva sus desfases");
+                return;
+            }
+        }
+    };
+    let Some(rows) = vmar.try_mappings_dump() else {
+        return;
+    };
+    let Some(row) = rows
+        .iter()
+        .find(|m| m.vmo_id == from.vmo.id() && m.vmo_offset == 0 && m.end - m.start == from.len)
+    else {
+        return;
+    };
+    let Some(offset) = row.start.checked_sub(vmar.addr()) else {
+        return;
+    };
+    if let Err(e) = vmar.unmap(row.start, from.len) {
+        warn!(
+            "vdso: no se pudo quitar la imagen en {:#x}: {:?}",
+            row.start, e
+        );
+        return;
+    }
+    if let Err(e) = vmar.map_ext(
+        Some(offset),
+        to.vmo.clone(),
+        0,
+        to.len,
+        MAPPING_FLAGS,
+        MAPPING_FLAGS,
+        false,
+        true,
+        false,
+    ) {
+        warn!(
+            "vdso: no se pudo poner la imagen en {:#x}: {:?}",
+            row.start, e
+        );
+    }
+}
+
+fn build_image(what: &str) -> Option<Vdso> {
     if !linux_vdso::AVAILABLE {
         warn!(
             "vdso: esta compilacion no incluye imagen ({}); clock_gettime seguira siendo un syscall",
@@ -158,7 +250,8 @@ fn build() -> Option<Vdso> {
     };
 
     info!(
-        "vdso: imagen en {:#x} ({} paginas), _vdso_data en {:#x}",
+        "vdso: {} en {:#x} ({} paginas), _vdso_data en {:#x}",
+        what,
         paddr,
         pages(len),
         base + linux_vdso::DATA_OFFSET
@@ -310,6 +403,7 @@ pub fn init() {
     static REGISTERED: Once<()> = Once::new();
     REGISTERED.call_once(|| kernel_hal::timer::set_clock_observer(publish));
     publish_getcpu();
+    vdso_timens();
 }
 
 /// Publish whether userspace may answer `getcpu` from the CPU itself.
@@ -437,6 +531,14 @@ pub fn map_into(vmar: &Arc<VmAddressRegion>, stack_bottom: VirtAddr) -> Option<V
     // -ENOSYS contract.
     // SAFETY: see `publish`.
     if unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*vdso.data).enabled)) } == 0 {
+        return None;
+    }
+
+    // A program started in a time namespace of its own gets none: the image
+    // knows nothing of the namespace's offsets, so every clock read would
+    // be an indirect call that ends in the syscall anyway (see
+    // `VDSO_TIMENS`).
+    if !crate::process::time_ns::current().is_initial() {
         return None;
     }
 

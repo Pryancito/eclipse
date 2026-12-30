@@ -508,7 +508,10 @@ impl Syscall<'_> {
         // here, the answer for a clock that does not exist.
         let ts = match clock_gettime_source(clock)? {
             ClockSource::Wall => TimeSpec::now(),
-            ClockSource::Monotonic => TimeSpec::now_monotonic(),
+            // As a process in a time namespace reads it (`timens_add_*`).
+            ClockSource::Monotonic => TimeSpec::from_duration(
+                linux_object::process::time_ns::from_host(clock, kernel_hal::timer::timer_now()),
+            ),
             ClockSource::Tai => tai_time(TimeSpec::now(), NTP_STATE.lock().tai),
             ClockSource::Cpu(cpu) => {
                 TimeSpec::from_duration(Duration::from_nanos(self.cpu_clock_ns(cpu)?))
@@ -855,6 +858,13 @@ impl Syscall<'_> {
         // Same rule as `nanosleep`: reject an out-of-range `timespec`
         // instead of sleeping for whatever it happens to convert to.
         let request: Duration = crate::narrow::narrow_get(abi32, &req)?.try_into_duration()?;
+        // An absolute deadline is on the caller's clock, which a time
+        // namespace moves (`timens_ktime_to_host`).
+        let request = if flags & TIMER_ABSTIME != 0 {
+            linux_object::process::time_ns::to_host(clockid, request)
+        } else {
+            request
+        };
         // Every decision this call makes, taken before anything sleeps. The
         // clock id and the flag word both used to go through an infallible
         // `From<usize>` ending in `unreachable!()`, so an id or a flag this
@@ -1059,6 +1069,7 @@ impl Syscall<'_> {
             owner: self.zircon_process().id(),
             notify,
             clock,
+            timens: linux_object::process::time_ns::TimensClock::of(clockid),
             interval: Duration::ZERO,
             next: Duration::ZERO,
             generation: 0,
@@ -1102,6 +1113,11 @@ impl Syscall<'_> {
         abi32: bool,
     ) -> SysResult {
         let owner = self.zircon_process().id();
+        // `SYSCALL_DEFINE4(timer_settime)`: no new value at all is `EINVAL`,
+        // before anything is read (`EFAULT` is for one that cannot be).
+        if new_value.is_null() {
+            return Err(LxError::EINVAL);
+        }
         let spec = crate::narrow::narrow_get(abi32, &new_value)?;
         // Linux validates both timespecs of the itimerspec before arming.
         if !spec.interval.valid() || !spec.value.valid() {
@@ -1113,6 +1129,17 @@ impl Syscall<'_> {
         let abs = timer_settime_abs(flags)?;
         let interval = timespec_to_duration(spec.interval);
         let init = timespec_to_duration(spec.value);
+        // `common_timer_set`: an absolute expiry on a clock a time
+        // namespace moves is on the caller's clock (`timens_ktime_to_host`),
+        // and never so far back that it reads as a disarm.
+        let init = match POSIX_TIMERS.lock().get(&id).filter(|t| t.owner == owner) {
+            Some(t) if abs && !init.is_zero() && t.timens.is_some() => {
+                linux_object::process::time_ns::current()
+                    .to_host(t.timens, init)
+                    .max(Duration::from_nanos(1))
+            }
+            _ => init,
+        };
         let base = match posix_timer_clock_of(id, owner)? {
             PosixTimerClock::Base(base) => base,
             PosixTimerClock::Cpu(cpu) => {
@@ -1543,6 +1570,9 @@ struct PosixTimer {
     /// never fired. A CPU clock's owner is a pid or a tid, never the 0 that
     /// means the caller.
     clock: PosixTimerClock,
+    /// Which of the clocks a time namespace moves the id names, if one:
+    /// an absolute `timer_settime` on it is a time on the caller's clock.
+    timens: Option<linux_object::process::time_ns::TimensClock>,
     /// Period for a periodic timer; `ZERO` = one-shot.
     interval: Duration,
     /// The next expiry; `ZERO` = disarmed. An absolute monotonic deadline,
@@ -3211,6 +3241,7 @@ mod exec_timer_tests {
                 owner,
                 notify: TimerNotify::SIGALRM_TO_PROCESS,
                 clock: PosixTimerClock::Base(ClockBase::Monotonic),
+                timens: None,
                 interval: Duration::from_secs(1),
                 next: Duration::from_secs(1),
                 generation: 0,
@@ -3279,6 +3310,7 @@ mod exec_timer_tests {
             owner,
             notify: TimerNotify::SIGALRM_TO_PROCESS,
             clock: PosixTimerClock::Base(ClockBase::Monotonic),
+            timens: None,
             interval: Duration::ZERO,
             next: Duration::ZERO,
             generation: 0,
@@ -3345,6 +3377,7 @@ mod exit_timer_tests {
                 owner,
                 notify: TimerNotify::SIGALRM_TO_PROCESS,
                 clock: PosixTimerClock::Base(ClockBase::Monotonic),
+                timens: None,
                 interval: Duration::from_secs(1),
                 next: Duration::from_secs(1),
                 generation: 0,
