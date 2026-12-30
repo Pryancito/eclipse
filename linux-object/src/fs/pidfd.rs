@@ -242,15 +242,15 @@ impl PidFd {
     /// `exit_state`), not merely a status that says `Exited`, which comes
     /// before its teardown has handed it over (`exit_handover`).
     pub(crate) fn exited(&self) -> bool {
-        use crate::process::ProcessExt;
         match &self.thread {
             Some(thread) => thread.state() == ThreadState::Dead,
             None => {
+                use crate::process::ProcessExt;
                 matches!(self.process.status(), Status::Exited(_))
                     && self
                         .process
                         .try_linux()
-                        .is_none_or(|lp| lp.exit_handed_over())
+                        .is_none_or(|l| l.exit_handed_over())
             }
         }
     }

@@ -46,6 +46,7 @@ fn a_thread_in_full_swing() -> LinuxThread {
         handling_info: SigInfo::default(),
         restart_sleep: None,
         seccomp: Seccomp::Strict,
+        landlock: Default::default(),
         sud: Some(crate::sud::Sud {
             offset: 0x40_0000,
             len: 0x1000,

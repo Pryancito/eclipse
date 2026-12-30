@@ -199,6 +199,13 @@ pub struct LinuxThreadExt {
     /// the same reason: every system call of every thread asks, and almost
     /// none has one.
     seccomp: AtomicBool,
+    /// Whether the thread is in a Landlock domain, published the same way:
+    /// every open, connect and signal of every thread asks.
+    landlock: AtomicBool,
+    /// A copy of the thread's Landlock subject, published with the flag:
+    /// the checks read it under this leaf lock, never the thread's own,
+    /// which the caller of a check may hold.
+    landlock_subject: Mutex<crate::landlock::Subject>,
     /// Whether the thread has a Syscall User Dispatch
     /// ([`LinuxThread::sud`]), published the same way and for the same
     /// reason.
@@ -450,6 +457,8 @@ impl LinuxThreadExt {
         Self {
             deliverable,
             seccomp,
+            landlock,
+            landlock_subject,
             sud,
             rseq_on,
             rseq_kick: AtomicBool::new(true),
@@ -589,6 +598,22 @@ impl LinuxThreadExt {
     #[inline]
     pub fn seccomp_is_on(&self) -> bool {
         self.seccomp.load(Ordering::Acquire)
+    }
+
+    /// Whether the thread is in a Landlock domain. Takes no lock.
+    #[inline]
+    pub fn landlock_is_on(&self) -> bool {
+        self.landlock.load(Ordering::Acquire)
+    }
+
+    /// The thread's Landlock subject as last published, `None` when it is
+    /// in no domain. Takes only the leaf lock of the copy.
+    pub fn landlock_subject(&self) -> Option<crate::landlock::Subject> {
+        if !self.landlock_is_on() {
+            return None;
+        }
+        let sub = self.landlock_subject.lock().clone();
+        sub.is_on().then_some(sub)
     }
 
     /// Whether the thread has a Syscall User Dispatch, and so whether its
@@ -1451,6 +1476,9 @@ pub struct LinuxThread {
     /// [`Self::set_seccomp`]'s callers, which hold the process's
     /// `seccomp_sync`, write it.
     seccomp: Seccomp,
+    /// Its Landlock domain ([`crate::landlock`]). Like `seccomp` it only
+    /// tightens, and only `landlock_restrict_self(2)` writes it.
+    landlock: crate::landlock::Subject,
     /// Its Syscall User Dispatch ([`crate::sud`]): per thread, and gone in
     /// a new task and at `execve`, as `clear_syscall_work_syscall_user_dispatch`
     /// in `dup_task_struct` and `begin_new_exec` leave it.
@@ -1754,6 +1782,7 @@ impl LinuxThread {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            landlock: Default::default(),
             sud: None,
         }
     }
@@ -1833,6 +1862,9 @@ impl LinuxThread {
             // any child processes will be constrained to the same system
             // call filters as the parent", and a thread the same.
             seccomp: self.seccomp.clone(),
+            // `landlock_cred_prepare`: a child and a thread are in the
+            // domain of whoever made them.
+            landlock: self.landlock.clone(),
             // `dup_task_struct`: a new task, thread or process, starts
             // without its creator's dispatch.
             sud: None,
@@ -1928,6 +1960,9 @@ impl LinuxThread {
             // seccomp(2): "If execve(2) is allowed, the existing mode and
             // constraint filters are preserved across a call to execve(2)".
             seccomp: _,
+            // The domain survives `execve`; only which program put each
+            // layer on changes (`hook_bprm_creds_for_exec`).
+            landlock,
             sud,
         } = self;
         landlock.exec();
@@ -2268,6 +2303,7 @@ mod signal_delivery_tests {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            landlock: Default::default(),
             sud: None,
         }
     }
@@ -2982,6 +3018,7 @@ mod clone_inheritance_tests {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Strict,
+            landlock: Default::default(),
             sud: None,
         }
     }
