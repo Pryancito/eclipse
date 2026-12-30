@@ -54,7 +54,7 @@ mod cwd;
 mod mnt_ns;
 mod ns_ids;
 mod pid_ns;
-pub use pid_ns::{PidNamespace, PidNumber};
+pub use pid_ns::{pid_max, PidNamespace, PidNumber};
 mod nsproxy;
 pub mod time_ns;
 mod pid_ns_reaper;
@@ -2667,7 +2667,7 @@ impl LinuxProcess {
         if new.cur > new.max {
             return Err(LxError::EINVAL);
         }
-        if resource == RLIMIT_NOFILE && new.max > NR_OPEN {
+        if resource == RLIMIT_NOFILE && new.max > crate::sysctl::nr_open() {
             return Err(LxError::EPERM);
         }
         if new.max > old.max && !may_raise_hard {
@@ -4483,8 +4483,9 @@ impl LinuxProcess {
             // close-on-exec pipe is refused by `setpgid`. See `has_execed`.
             inner.has_execed = true;
             // `unshare_files()`: a table shared by `CLONE_FILES` is copied
-            // first, and the close-on-exec sweep is the copy's.
-            fd_table::unshare(&mut inner.fds);
+            // first, and the close-on-exec sweep is the copy's. Past the
+            // point of no return: copied whatever `fs.nr_open` says now.
+            let _ = fd_table::unshare_within(&mut inner.fds, u64::MAX);
             let mut t = inner.fds.lock();
             // Per-fd state is authoritative — NOT the flag inside the (possibly
             // fork-shared) `File` objects, which is only a creation-time record.

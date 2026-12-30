@@ -649,7 +649,7 @@ impl Syscall<'_> {
         // `ksys_msgsnd` reads `mtype` (EFAULT) before `do_msgsnd` judges
         // the size.
         let mtype = read_mtype(msgp, abi32)?;
-        if msgsz > MSGMAX {
+        if msgsz > linux_object::ipc::current_ns().limits.msgmax() {
             return Err(LxError::EINVAL);
         }
         // msgsnd(2): the type must be strictly positive.
@@ -1124,7 +1124,16 @@ impl Syscall<'_> {
             IpcSubject::Id(id) => (
                 id,
                 linux_object::ipc::shm_lookup(id)
-                    .or_else(|| self.linux_process().shm_get(id).map(|i| i.guard))
+                    // One this process still has attached. A segment that
+                    // `IPC_RMID` destroyed with nobody attached is gone,
+                    // and its id `EINVAL`, though `shmget` left it in the
+                    // process's own list (LTP shmctl02).
+                    .or_else(|| {
+                        self.linux_process()
+                            .shm_get(id)
+                            .map(|i| i.guard)
+                            .filter(|g| g.lock().shmid_ds.lock().nattch > 0)
+                    })
                     .ok_or(LxError::EINVAL)?,
             ),
         };
@@ -1196,9 +1205,11 @@ impl Syscall<'_> {
             // like an unknown cmd to anything that probes them (busybox
             // `ipcrm`, postgres startup). Ownership still gates them.
             ShmctlCmds::SHM_LOCK | ShmctlCmds::SHM_UNLOCK => {
-                if !guard.lock().may_control(self.linux_process().euid()) {
+                let shm_guard = guard.lock();
+                if !shm_guard.may_control(self.linux_process().euid()) {
                     return Err(LxError::EPERM);
                 }
+                shm_guard.set_locked(cmd == ShmctlCmds::SHM_LOCK);
                 Ok(0)
             }
             _ => {
@@ -1443,17 +1454,22 @@ impl MsgInfo {
     /// a reader that is told one number and refused at another has no way to
     /// size itself.
     fn linux_limits(for_msg_info: bool, queues: usize, bytes: usize, messages: usize) -> Self {
-        const MSGMNI: i32 = linux_object::ipc::MSGMNI as i32;
-        const MSGMAX: i32 = linux_object::ipc::MSGMAX as i32;
-        const MSGMNB: i32 = linux_object::ipc::MSGMNB as i32;
+        // This namespace's, as `kernel.msg*` set them.
+        let ns = linux_object::ipc::current_ns();
+        let int = |v: usize| v.min(i32::MAX as usize) as i32;
+        let (msgmni, msgmax, msgmnb) = (
+            int(ns.limits.msgmni()),
+            int(ns.limits.msgmax()),
+            int(ns.limits.msgmnb()),
+        );
         let mut info = MsgInfo {
-            msgpool: MSGMNI * MSGMNB / 1024,
-            msgmap: MSGMNB,
-            msgmax: MSGMAX,
-            msgmnb: MSGMNB,
-            msgmni: MSGMNI,
+            msgpool: (msgmni as i64 * msgmnb as i64 / 1024).min(i32::MAX as i64) as i32,
+            msgmap: msgmnb,
+            msgmax,
+            msgmnb,
+            msgmni,
             msgssz: 16,
-            msgtot: MSGMNB,
+            msgtot: msgmnb,
             msgseg: 0xffff,
             _tail: Default::default(),
         };
@@ -1780,12 +1796,14 @@ impl ShmInfo64 {
     /// `include/uapi/linux/shm.h` defaults: `SHMMAX` and `SHMALL` are
     /// `ULONG_MAX - (1UL << 24)`, `SHMMIN` 1, `SHMMNI` and `SHMSEG` 4096.
     pub(crate) fn linux_defaults() -> Self {
+        // This namespace's, as `kernel.shm*` set them.
+        let ns = linux_object::ipc::current_ns();
         ShmInfo64 {
-            shmmax: linux_object::ipc::SHMMAX,
+            shmmax: ns.limits.shmmax(),
             shmmin: linux_object::ipc::SHMMIN,
-            shmmni: 4096,
+            shmmni: ns.limits.shmmni(),
             shmseg: 4096,
-            shmall: linux_object::ipc::SHMMAX,
+            shmall: ns.limits.shmall(),
             unused: [0; 4],
         }
     }

@@ -160,7 +160,7 @@ fn unshare_files_gives_a_copy() {
     let child = Process::fork_from(&parent).unwrap();
     child.linux().share_files_of(parent.linux());
     let fd = parent.linux().add_file(a_file()).unwrap();
-    child.linux().unshare_files();
+    child.linux().unshare_files().unwrap();
     assert!(child.linux().get_file_like(fd).is_ok(), "a copy, not empty");
     parent.linux().close_file(fd).unwrap();
     assert!(child.linux().get_file_like(fd).is_ok());

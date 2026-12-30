@@ -143,9 +143,9 @@ pub fn sem_register(array: &Arc<SemArray>) -> Result<SemId, LxError> {
         return Err(LxError::ENOSPC);
     }
     let ipc_ns = crate::ipc::ns::current();
+    let want = ipc_ns.limits.take_next_id(crate::ipc::ns::IpcKind::Sem);
     let mut next = ipc_ns.next_semid.lock();
-    let id = *next;
-    *next += 1;
+    let id = crate::ipc::ns::pick_id(want, &mut next, |i| table.contains_key(&i))?;
     table.insert(id, array.clone());
     Ok(id)
 }

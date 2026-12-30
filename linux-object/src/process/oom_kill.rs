@@ -677,7 +677,28 @@ pub struct JobMember {
 /// it shares its group when the shell has no job control, and the leader is
 /// not the job. Never a process the killer may not take. Not the victim,
 /// who is killed already.
+///
+/// And only a group of at least [`OOM_GROUP_MIN`] such members besides the
+/// victim: the kill is for a program that has spread itself over many
+/// processes. A few processes that share a group -- a test that forks a
+/// child to fill memory and another to watch it, a pipeline -- are not that
+/// program, and Linux, whose `memory.oom.group` is off by default, takes the
+/// victim alone there (LTP `min_free_kbytes` waits for both of its children
+/// and fails when the watcher is killed with the filler).
 pub fn job_of(victim: KoID, members: impl IntoIterator<Item = JobMember>) -> Vec<KoID> {
+    job_at_least(victim, members, OOM_GROUP_MIN)
+}
+
+/// Members of the victim's group besides it that make it a spread program,
+/// whose group [`job_of`] kills.
+pub const OOM_GROUP_MIN: usize = 8;
+
+/// [`job_of`] with the least group it takes as `min`.
+fn job_at_least(
+    victim: KoID,
+    members: impl IntoIterator<Item = JobMember>,
+    min: usize,
+) -> Vec<KoID> {
     let members: Vec<JobMember> = members.into_iter().collect();
     let own = |id: KoID, pid: KoID| if id == 0 { pid } else { id };
     let Some(group) = members
@@ -687,12 +708,16 @@ pub fn job_of(victim: KoID, members: impl IntoIterator<Item = JobMember>) -> Vec
     else {
         return Vec::new();
     };
-    members
+    let job = members
         .iter()
         .filter(|m| m.pid != victim && m.killable)
         .filter(|m| own(m.pgid, m.pid) == group && own(m.sid, m.pid) != m.pid)
         .map(|m| m.pid)
-        .collect()
+        .collect::<Vec<_>>();
+    if job.len() < min {
+        return Vec::new();
+    }
+    job
 }
 
 #[cfg(test)]

@@ -1195,7 +1195,9 @@ impl CurrentThreadExt for CurrentThread {
         let leader = self.id() == self.proc().id();
         self.proc().hint_exit_code(exit_code as i64);
         if last_thread_of(self.proc().thread_count()) {
-            self.proc().exit(exit_code as i64);
+            // By this thread, the last: the process is a zombie once it is
+            // gone and its memory with it (`Process::exit_from`).
+            self.proc().exit_from(self.id(), exit_code as i64);
         } else if leader {
             // The leader, leaving before the rest of its group: it stays a
             // task, a zombie, until they have gone (`exited_leader`).

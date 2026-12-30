@@ -255,6 +255,27 @@ const BASE_TIMESLICE_NS: u64 = 20_000_000;
 /// Timeslice for `SCHED_RR` tasks: 100 ms, matching Linux's default RR quantum.
 const RR_TIMESLICE_NS: u64 = 100_000_000;
 
+/// The `SCHED_RR` quantum now, `kernel.sched_rr_timeslice_ms`.
+static RR_TIMESLICE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(RR_TIMESLICE_NS);
+
+/// The `SCHED_RR` quantum in nanoseconds: what `sched_rr_get_interval`
+/// reports and what the tick gives a round-robin thread.
+pub fn rr_timeslice_ns() -> u64 {
+    RR_TIMESLICE.load(Ordering::Relaxed)
+}
+
+/// `sched_rr_handler`: a positive number of milliseconds is the new
+/// quantum; zero or less puts back the default (`RR_TIMESLICE`).
+pub fn set_rr_timeslice_ms(ms: i64) {
+    let ns = if ms <= 0 {
+        RR_TIMESLICE_NS
+    } else {
+        (ms as u64).saturating_mul(1_000_000)
+    };
+    RR_TIMESLICE.store(ns, Ordering::Relaxed);
+}
+
 /// The longest a `SCHED_FIFO` thread runs before the tick takes the CPU
 /// from it: Linux's real-time throttling, `sched_rt_runtime_us` (950 ms of
 /// every second). Never sliced at all, two FIFO busy loops on a two-CPU
@@ -1316,7 +1337,7 @@ impl Thread {
     fn timeslice_ns(&self) -> u64 {
         match self.sched_policy() {
             SCHED_FIFO => u64::MAX,
-            SCHED_RR => RR_TIMESLICE_NS,
+            SCHED_RR => rr_timeslice_ns(),
             SCHED_IDLE => MIN_TIMESLICE_NS,
             _ => {
                 let w = nice_to_weight(self.sched_nice()) as u64;

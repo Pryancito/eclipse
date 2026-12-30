@@ -51,6 +51,7 @@ pub mod seccomp;
 pub mod signal;
 pub mod sud;
 pub mod sync;
+pub mod sysctl;
 pub mod syscall_stats;
 pub mod thread;
 pub mod time;

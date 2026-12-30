@@ -400,6 +400,22 @@ impl Syscall<'_> {
             self.linux_process().capable(CAP_SYSLOG) || self.linux_process().capable(CAP_SYS_ADMIN);
         match syslog_plan(type_, buf.is_null(), len, privileged)? {
             SyslogPlan::Nothing => Ok(0),
+            SyslogPlan::Clear => {
+                linux_object::fs::kmsg::clear();
+                Ok(0)
+            }
+            SyslogPlan::ConsoleOff => {
+                linux_object::sysctl::console_off();
+                Ok(0)
+            }
+            SyslogPlan::ConsoleOn => {
+                linux_object::sysctl::console_on();
+                Ok(0)
+            }
+            SyslogPlan::ConsoleLevel(level) => {
+                linux_object::sysctl::set_console_loglevel(level);
+                Ok(0)
+            }
             SyslogPlan::BufferSize | SyslogPlan::Unread => Ok(kernel_hal::console::klog_buf_size()),
             SyslogPlan::Read(len) => {
                 let cap = len.min(kernel_hal::console::klog_buf_size().max(1));
@@ -1699,9 +1715,16 @@ fn process_of_task(pid: KoID) -> Option<Arc<zircon_object::task::Process>> {
 /// refuses.
 #[derive(Debug, PartialEq, Eq)]
 enum SyslogPlan {
-    /// Answer 0 and touch nothing: open, close, the console switches, a
-    /// clear (this log has no clear), a level change, or a read of zero bytes.
+    /// Answer 0 and touch nothing: open, close, or a read of zero bytes.
     Nothing,
+    /// `SYSLOG_ACTION_CLEAR`: what `/dev/kmsg`'s `SEEK_DATA` finds starts
+    /// after what is logged now.
+    Clear,
+    /// `SYSLOG_ACTION_CONSOLE_OFF` and `_ON` (`kernel.printk`).
+    ConsoleOff,
+    ConsoleOn,
+    /// `SYSLOG_ACTION_CONSOLE_LEVEL`: `kernel.printk`'s first number.
+    ConsoleLevel(i32),
     /// Copy up to this many bytes of the log out.
     Read(usize),
     /// `SYSLOG_ACTION_SIZE_UNREAD`: how much is unread.
@@ -1862,11 +1885,10 @@ fn syslog_plan(type_: i32, buf_is_null: bool, len: i32, privileged: bool) -> LxR
         return Err(LxError::EPERM);
     }
     match type_ {
-        SYSLOG_ACTION_CLOSE
-        | SYSLOG_ACTION_OPEN
-        | SYSLOG_ACTION_CLEAR
-        | SYSLOG_ACTION_CONSOLE_OFF
-        | SYSLOG_ACTION_CONSOLE_ON => Ok(SyslogPlan::Nothing),
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => Ok(SyslogPlan::Nothing),
+        SYSLOG_ACTION_CLEAR => Ok(SyslogPlan::Clear),
+        SYSLOG_ACTION_CONSOLE_OFF => Ok(SyslogPlan::ConsoleOff),
+        SYSLOG_ACTION_CONSOLE_ON => Ok(SyslogPlan::ConsoleOn),
         SYSLOG_ACTION_READ | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {
             // A negative `len` would sign-extend to a huge `usize`, letting
             // the read write past the (smaller) user buffer.
@@ -1882,7 +1904,7 @@ fn syslog_plan(type_: i32, buf_is_null: bool, len: i32, privileged: bool) -> LxR
             if !(1..=8).contains(&len) {
                 return Err(LxError::EINVAL);
             }
-            Ok(SyslogPlan::Nothing)
+            Ok(SyslogPlan::ConsoleLevel(len))
         }
         SYSLOG_ACTION_SIZE_UNREAD => Ok(SyslogPlan::Unread),
         SYSLOG_ACTION_SIZE_BUFFER => Ok(SyslogPlan::BufferSize),
@@ -2565,7 +2587,7 @@ mod syslog_tests {
         for level in 1..=8 {
             assert_eq!(
                 syslog_plan(SYSLOG_ACTION_CONSOLE_LEVEL, true, level, true),
-                Ok(SyslogPlan::Nothing)
+                Ok(SyslogPlan::ConsoleLevel(level))
             );
         }
         for level in [0, 9, -1, 99, i32::MAX] {

@@ -335,6 +335,7 @@ impl Syscall<'_> {
         let map_32bit = flags & MAP_32BIT != 0;
         #[cfg(not(target_arch = "x86_64"))]
         let map_32bit = false;
+        let noreserve = flags & MAP_NORESERVE != 0;
         let flags = MmapFlags::from_bits_truncate(flags);
         info!(
             "mmap: addr={:#x}, size={:#x}, prot={:?}, flags={:?}, fd={:?}, offset={:#x}",
@@ -380,6 +381,17 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let len = roundup_pages(len);
+        // `vm.overcommit_memory` (`__vm_enough_memory`): a private writable
+        // mapping is a commitment of memory, and one with `MAP_NORESERVE`
+        // only under `OVERCOMMIT_NEVER`.
+        if !shared
+            && prot.contains(MmapProt::WRITE)
+            && (!noreserve || linux_object::sysctl::overcommit_memory() == 2)
+        {
+            let (used, total) = kernel_hal::mem::memory_usage();
+            let used = used.saturating_sub(kernel_hal::shrinker::reclaimable());
+            linux_object::sysctl::enough_memory(len, used, total)?;
+        }
         // `offset` is the sixth raw machine word from userspace, and nothing
         // below treats it as anything but a trustworthy byte offset -- see
         // `validate_mmap_offset` for what that cost.

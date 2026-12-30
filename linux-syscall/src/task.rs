@@ -2234,7 +2234,7 @@ impl Syscall<'_> {
         // hunter state is released centrally in zircon Process::terminate so it
         // covers every teardown path (signal-kill, exception, _exit), not just
         // exit_group — see zircon-object/src/task/process.rs.
-        proc.exit(exit_code_of(exit_code));
+        proc.exit_from(self.thread.id(), exit_code_of(exit_code));
         self.thread.exit_linux(exit_code_of(exit_code) as i32);
         Ok(0)
     }
@@ -2636,9 +2636,11 @@ impl Syscall<'_> {
     ) -> SysResult {
         let thread = self.sched_target(crate::intarg::sched_pid(pid)?)?;
         let ts = if thread.sched_policy() == SCHED_RR {
+            // `kernel.sched_rr_timeslice_ms`.
+            let ns = zircon_object::task::rr_timeslice_ns();
             TimeSpec {
-                sec: 0,
-                nsec: 100_000_000,
+                sec: (ns / 1_000_000_000) as _,
+                nsec: (ns % 1_000_000_000) as _,
             }
         } else {
             TimeSpec { sec: 0, nsec: 0 }

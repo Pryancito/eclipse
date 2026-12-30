@@ -9,8 +9,6 @@ use linux_object::process::{PidNamespace, CAP_SYS_ADMIN};
 
 /// `MAX_PID_NS_LEVEL`.
 const MAX_PID_NS_LEVEL: u64 = 32;
-/// `pid_max`: what `/proc/sys/kernel/pid_max` reports.
-const PID_MAX: i32 = 4_194_304;
 
 /// `set_tid` and `set_tid_size` of `struct clone_args`, read: `EINVAL`
 /// for a size past the deepest nesting, or for one of the two without the
@@ -41,7 +39,7 @@ pub(super) fn check(caller: &LinuxProcess, ns: &Arc<PidNamespace>, tids: &[u32])
     for &tid in tids {
         let here = level.ok_or(LxError::EINVAL)?;
         let tid = tid as i32;
-        if !(1..PID_MAX).contains(&tid) {
+        if !(1..linux_object::process::pid_max() as i32).contains(&tid) {
             return Err(LxError::EINVAL);
         }
         if !here.is_initial() && tid != 1 && here.init().is_none() {

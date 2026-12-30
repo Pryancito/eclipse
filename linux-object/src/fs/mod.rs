@@ -45,6 +45,7 @@ pub mod hunter_config;
 pub mod hunter_feeds;
 pub mod inotify;
 pub mod io_uring;
+pub mod kmsg;
 pub mod ioctl;
 mod kbd_layout;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
@@ -1775,6 +1776,10 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     devfs_mknod(&devfs_root, "null", Arc::new(NullINode::new()));
     devfs_mknod(&devfs_root, "zero", Arc::new(ZeroINode::new()));
     devfs_mknod(&devfs_root, "full", Arc::new(FullINode::new()));
+    // `/dev/kmsg`: the kernel log as records (`kmsg`); kernel lines reach it
+    // from here on.
+    devfs_mknod(&devfs_root, "kmsg", Arc::new(kmsg::KmsgDev::new()));
+    kmsg::install_tap();
     // `/dev/kvm` only where guests can run, as on Linux without kvm-intel /
     // kvm-amd loaded.
     #[cfg(all(

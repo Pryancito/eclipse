@@ -189,7 +189,7 @@ impl MsgQueue {
                     ctime: TimeSpec::now().sec,
                     cbytes: 0,
                     qnum: 0,
-                    qbytes: MSGMNB,
+                    qbytes: crate::ipc::ns::current().limits.msgmnb(),
                     lspid: 0,
                     lrpid: 0,
                     __unused: [0; 2],
@@ -378,7 +378,7 @@ impl MsgQueue {
         if !inner.ds.perm.may_control(euid) {
             return Err(LxError::EPERM);
         }
-        if new.qbytes > MSGMNB && !may_raise {
+        if new.qbytes > crate::ipc::ns::current().limits.msgmnb() && !may_raise {
             return Err(LxError::EPERM);
         }
         inner.ds.perm.uid = new.perm.uid;
@@ -594,7 +594,8 @@ pub fn msg_get(
             return Err(LxError::ENOENT);
         }
     }
-    if queues.len() >= MSGMNI {
+    // `msg_ctlmni`, `kernel.msgmni` of this namespace (LTP msgget03).
+    if queues.len() >= ipc_ns.limits.msgmni() {
         return Err(LxError::ENOSPC);
     }
     // A queue outlives its maker until `IPC_RMID`, so it is charged to the
@@ -602,7 +603,10 @@ pub fn msg_get(
     // (`GFP_KERNEL_ACCOUNT` in newque). msgget(2) lists ENOMEM.
     let charge = Charge::try_new(MSG_QUEUE_COST)?;
     let ipc_ns = crate::ipc::ns::current();
-    let id = ipc_ns.next_msg_id.fetch_add(1, Ordering::Relaxed);
+    let want = ipc_ns.limits.take_next_id(crate::ipc::ns::IpcKind::Msg);
+    let mut counter = ipc_ns.next_msg_id.load(Ordering::Relaxed);
+    let id = crate::ipc::ns::pick_id(want, &mut counter, |i| queues.contains_key(&i))?;
+    ipc_ns.next_msg_id.store(counter, Ordering::Relaxed);
     queues.insert(
         id,
         Arc::new(MsgQueue::with_charge(key, flags as u32, uid, gid, charge)),

@@ -1492,7 +1492,14 @@ mod quarantine {
 /// victim, and the kernel keeps the RAM it needs to do that.
 #[allow(dead_code)]
 pub fn frame_reserve() -> usize {
-    reserve_for(TOTAL_MEMORY.load(Ordering::Relaxed))
+    tuned_reserve_for(TOTAL_MEMORY.load(Ordering::Relaxed))
+}
+
+/// [`reserve_for`], unless `/proc/sys/vm/min_free_kbytes` was written: then
+/// what was written.
+#[allow(dead_code)]
+pub fn tuned_reserve_for(total: usize) -> usize {
+    kernel_hal::mem::min_free::bytes().unwrap_or_else(|| reserve_for(total))
 }
 
 /// [`frame_reserve`] for `total` bytes of RAM; reclaimd sizes its

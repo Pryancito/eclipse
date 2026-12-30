@@ -328,26 +328,28 @@ mod pid_pool {
         /// The next id round the circle that nobody wears, or `None` when
         /// every one is worn.
         pub(super) fn alloc(&mut self) -> Option<u32> {
-            if self.live.len() as u64 >= (self.ceil - self.floor) as u64 {
-                return None;
-            }
             // The first gap at or after `next`: the worn ids from there on
             // are in order, so the gap is where they stop being consecutive.
-            let mut id = self.next;
-            for worn in self.live.range(self.next..) {
+            let mut id = self.next.clamp(self.floor, self.ceil);
+            for worn in self.live.range(id..) {
                 if *worn != id {
                     break;
                 }
                 id += 1;
             }
             if id >= self.ceil {
-                // Round: the same from the floor, where a gap is sure now.
+                // Round: the same from the floor.
                 id = self.floor;
                 for worn in self.live.range(self.floor..) {
                     if *worn != id {
                         break;
                     }
                     id += 1;
+                }
+                // Every id under the ceiling is worn. Ids above it (worn
+                // since before `pid_max` was lowered) do not count as room.
+                if id >= self.ceil {
+                    return None;
                 }
             }
             self.live.insert(id);
@@ -367,9 +369,45 @@ mod pid_pool {
         pub(super) fn claim(&mut self, id: u32) -> bool {
             (self.floor..self.ceil).contains(&id) && self.live.insert(id)
         }
+
+        /// Move the ceiling (`kernel.pid_max`). Ids already worn above it
+        /// stay worn until they are let go; new ones come from under it.
+        pub(super) fn set_ceil(&mut self, ceil: u32) {
+            self.ceil = ceil.max(self.floor + 1);
+            if self.next >= self.ceil {
+                self.next = self.floor;
+            }
+        }
     }
 
     static POOL: Mutex<Pool> = Mutex::new(Pool::new(FLOOR as u32, CEIL as u32));
+
+    /// What `kernel.pid_max` was last set to (`CEIL` until then).
+    static PID_MAX: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(CEIL as u32);
+
+    /// `kernel.pid_max`.
+    pub fn pid_max() -> u32 {
+        PID_MAX.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set `kernel.pid_max` to `max`, which must be in Linux's range
+    /// (`RESERVED_PIDS + 1` = 301 to `PID_MAX_LIMIT` = 4194304, `false`
+    /// otherwise). The pooled ids start at [`FLOOR`], below which the fixed
+    /// ids live, so the pool keeps at least [`MIN_POOLED`] numbers however
+    /// low the ceiling is set: a `pid_max` of 301 is read back as written,
+    /// and processes keep starting.
+    pub fn set_pid_max(max: u32) -> bool {
+        if !(301..=CEIL as u32).contains(&max) {
+            return false;
+        }
+        PID_MAX.store(max, core::sync::atomic::Ordering::Relaxed);
+        POOL.lock().set_ceil(max.max(FLOOR as u32 + MIN_POOLED));
+        true
+    }
+
+    /// The fewest numbers the pool keeps for itself whatever `pid_max` says.
+    pub(super) const MIN_POOLED: u32 = 1024;
 
     /// A pooled pid, or `None` when over 4M processes/threads are alive at
     /// once (the caller falls back to a high monotonic id rather than fail).
@@ -386,6 +424,8 @@ mod pid_pool {
         POOL.lock().release(id as u32);
     }
 }
+
+pub use pid_pool::{pid_max, set_pid_max};
 
 impl Drop for KObjectBase {
     fn drop(&mut self) {
@@ -1704,6 +1744,38 @@ mod tests {
             Poll::Ready(vec![Signal::READABLE, Signal::empty()])
         );
         assert_eq!((callbacks(&a), callbacks(&b)), (0, 0));
+    }
+
+    #[test]
+    fn a_lowered_pid_max_wraps_new_pids_under_it() {
+        // `echo 32768 > /proc/sys/kernel/pid_max` with pids above it worn
+        // (LTP fork13): the next ones come from under the new ceiling, and
+        // the worn ones above it are not counted as room.
+        let mut pool = pid_pool::Pool::new(100, 120);
+        for id in 100..110 {
+            assert_eq!(pool.alloc(), Some(id));
+        }
+        pool.set_ceil(104);
+        for id in 100..104 {
+            pool.release(id);
+        }
+        assert_eq!(pool.alloc(), Some(100), "the search went round under 104");
+        for id in 101..104 {
+            assert_eq!(pool.alloc(), Some(id));
+        }
+        assert_eq!(pool.alloc(), None, "105..109 are worn but past pid_max");
+        pool.release(102);
+        assert_eq!(pool.alloc(), Some(102));
+        // Raised again: the room above comes back.
+        pool.set_ceil(120);
+        assert_eq!(pool.alloc(), Some(110));
+    }
+
+    #[test]
+    fn pid_max_takes_linux_range_only() {
+        assert!(!pid_pool::set_pid_max(300));
+        assert!(!pid_pool::set_pid_max(4_194_305));
+        assert_eq!(pid_pool::pid_max(), 4_194_304);
     }
 
     #[test]
