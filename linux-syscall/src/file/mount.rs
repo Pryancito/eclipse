@@ -202,6 +202,9 @@ mod pidns_tests;
 /// Shared, slave, private and unbindable mounts across namespaces.
 #[cfg(test)]
 mod propagation_tests;
+/// `mount_setattr(2)`.
+#[cfg(test)]
+mod setattr_tests;
 #[cfg(test)]
 mod userns_tests;
 #[cfg(test)]

@@ -1070,6 +1070,99 @@ fn exe_busy(root: &Arc<MNode>, target: &str, flags: usize) -> LxResult<()> {
     Ok(())
 }
 
+/// The atime bits of a `mount(2)` flag word: one of them says the mode.
+const MS_ATIME: usize =
+    mount_state::MS_NOATIME | mount_state::MS_STRICTATIME | mount_state::MS_RELATIME;
+
+/// `mount_setattr(2)` of the mount at `target` (and with `recursive` of every
+/// mount under it): the flags in `clear` taken off and those in `set` put on,
+/// as `mount(2)` bits (`clear` with any atime bit clears the atime mode, and
+/// `set` then says the new one), and then the propagation type, if one is
+/// asked (`MS_SHARED` and the rest, 0 for none).
+///
+/// `target` must be where a mount is (`EINVAL`), as `do_mount_setattr` asks
+/// `path->dentry == path->mnt->mnt_root`. Nothing changes unless every mount
+/// may take it: a flag the namespace was handed locked stays (`EPERM`).
+pub fn mount_setattr(
+    target: &str,
+    set: usize,
+    clear: usize,
+    propagation: usize,
+    recursive: bool,
+) -> LxResult<()> {
+    let target = normalize_target(target);
+    let ns = mnt_ns::current();
+    {
+        let mut table = ns.table().lock();
+        let top = table
+            .iter()
+            .rposition(|m| m.target == target)
+            .ok_or(LxError::EINVAL)?;
+        let mut picked = alloc::vec![top];
+        if recursive {
+            picked.extend(table.iter().enumerate().filter_map(|(i, m)| {
+                (m.target != target && super::path_is_under(&m.target, &target)).then_some(i)
+            }));
+        }
+        let new_flags = |m: &MountEntry| {
+            let clear = match clear & MS_ATIME {
+                0 => clear,
+                _ => clear | MS_ATIME,
+            };
+            let mut flags = m.state.ms_flags() & !clear;
+            if set & MS_ATIME != 0 || clear & MS_ATIME != 0 {
+                flags &= !MS_ATIME;
+            }
+            flags | set
+        };
+        // `mount_setattr_prepare`: all or none.
+        for &i in &picked {
+            if !table[i].state.remount_permitted(new_flags(&table[i]), "") {
+                return Err(LxError::EPERM);
+            }
+        }
+        if set != 0 || clear != 0 {
+            for &i in &picked {
+                let flags = new_flags(&table[i]);
+                let m = &mut table[i];
+                // The filesystem's own words stay: only the mount's change.
+                let own: Vec<&str> = m
+                    .options
+                    .split(',')
+                    .filter(|w| !is_mount_flag_word(w))
+                    .collect();
+                let data = own.join(",");
+                m.state.apply_options(flags, "");
+                m.options = m.state.line(&build_options_string(flags, &data));
+            }
+            super::mount_event();
+        }
+    }
+    if propagation != 0 {
+        let rec = if recursive { MS_REC } else { 0 };
+        propagation::change_type(&ns, &target, propagation | rec)?;
+    }
+    super::dcache::invalidate();
+    Ok(())
+}
+
+/// Whether `word` of a mount's line is one of the mount's own flags, which
+/// `mount_setattr` rewrites, and not the filesystem's.
+fn is_mount_flag_word(word: &str) -> bool {
+    matches!(
+        word,
+        "rw" | "ro"
+            | "nosuid"
+            | "nodev"
+            | "noexec"
+            | "noatime"
+            | "relatime"
+            | "strictatime"
+            | "nodiratime"
+            | "nosymfollow"
+    ) || word.is_empty()
+}
+
 /// A copy of the mount `new` of `from_ns` made at `at` in `to_ns` by
 /// propagation: the same filesystem from the same root, with flags of its
 /// own, in the peer group `shared` and a slave of `master`.

@@ -196,6 +196,13 @@ pub trait INode: Any + Sync + Send {
         None
     }
 
+    /// Whether a walk may not follow this symlink: it is on a mount that
+    /// says `nosymfollow` (`MNT_NOSYMFOLLOW`), and a walk that meets it is
+    /// `SymLoop` (`ELOOP`). `readlink` still reads it.
+    fn follow_denied(&self) -> bool {
+        false
+    }
+
     /// The whole of a file that is written out when it is read, as a
     /// `seq_file` of `/proc` is on Linux: an open file reads one copy of it
     /// until a read starts elsewhere than where the last one ended, and it
@@ -678,7 +685,7 @@ fn lookup_with_budget(
         // rather than the link where the walk stopped.
         let found = inode.metadata()?;
         if found.type_ == FileType::SymLink && (on_the_way || follow_last) {
-            if budget == 0 {
+            if budget == 0 || inode.follow_denied() {
                 return Err(FsError::SymLoop);
             }
             // A magic link leads to an inode, and the walk goes on from it.

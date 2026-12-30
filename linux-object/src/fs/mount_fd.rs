@@ -19,9 +19,48 @@ pub enum Pending {
         source: Option<String>,
         data: String,
         flags: usize,
+        attrs: SetAttr,
     },
     /// A copy of the tree at `path` (`open_tree(OPEN_TREE_CLONE)`).
-    Tree { path: String, recursive: bool },
+    Tree {
+        path: String,
+        recursive: bool,
+        attrs: SetAttr,
+    },
+}
+
+impl Pending {
+    /// What `mount_setattr` asked of it so far, made when it is attached.
+    pub fn attrs_mut(&mut self) -> &mut SetAttr {
+        match self {
+            Pending::New { attrs, .. } | Pending::Tree { attrs, .. } => attrs,
+        }
+    }
+}
+
+/// A `mount_setattr(2)` kept for a mount that is nowhere yet: the `mount(2)`
+/// flags put on and taken off, and the propagation type (0 for none).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct SetAttr {
+    pub set: usize,
+    pub clear: usize,
+    pub propagation: usize,
+}
+
+impl SetAttr {
+    /// Another `mount_setattr` on top of this one.
+    pub fn and_then(&mut self, next: SetAttr) {
+        self.set = (self.set & !next.clear) | next.set;
+        self.clear = (self.clear & !next.set) | next.clear;
+        if next.propagation != 0 {
+            self.propagation = next.propagation;
+        }
+    }
+
+    /// Whether it asks for nothing.
+    pub fn is_empty(&self) -> bool {
+        *self == SetAttr::default()
+    }
 }
 
 /// Where a filesystem context is.

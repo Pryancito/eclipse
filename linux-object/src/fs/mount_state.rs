@@ -25,6 +25,8 @@ pub const MS_PROPAGATION: usize = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHA
 /// for `MS_NOATIME` or `MS_STRICTATIME`, so the bit itself changes nothing.
 pub const MS_NOATIME: usize = 1024;
 pub const MS_NODIRATIME: usize = 2048;
+/// `MS_NOSYMFOLLOW`: a walk follows no symlink of the mount.
+pub const MS_NOSYMFOLLOW: usize = 256;
 #[allow(dead_code)]
 pub const MS_RELATIME: usize = 1 << 21;
 pub const MS_STRICTATIME: usize = 1 << 24;
@@ -50,6 +52,8 @@ pub const ST_NOEXEC: usize = 0x0008;
 pub const ST_NOATIME: usize = 0x0400;
 pub const ST_NODIRATIME: usize = 0x0800;
 pub const ST_RELATIME: usize = 0x1000;
+/// And `ST_NOSYMFOLLOW`.
+pub const ST_NOSYMFOLLOW: usize = 0x2000;
 /// `f_flags` is filled in. Without it glibc's `statvfs` does not believe the
 /// word and looks for the mount's line in `/proc/mounts` instead.
 pub const ST_VALID: usize = 0x0020;
@@ -122,6 +126,9 @@ pub struct MountState {
     /// `MS_NODIRATIME`. Nothing here moves a directory's access time (ramfs
     /// does not on a listing), so it is only reported.
     nodiratime: Mutex<bool>,
+    /// `MS_NOSYMFOLLOW`: a path walk does not follow a symlink on this
+    /// mount (`ELOOP`); `readlink` still reads it.
+    nosymfollow: AtomicBool,
     /// The filesystem under this mount never writes an access time back
     /// (`FileSystem::updates_atime`), so the mount is `noatime` whatever
     /// it is asked: that is what it does, and what it says.
@@ -167,6 +174,7 @@ impl MountState {
             opened_read_only: AtomicBool::new(false),
             atime: Mutex::new(flags_atime(flags, data)),
             nodiratime: Mutex::new(flags_nodiratime(flags, data)),
+            nosymfollow: AtomicBool::new(flags_nosymfollow(flags, data)),
             keeps_no_atime: AtomicBool::new(false),
             locks: AtomicU8::new(0),
             shared: AtomicU32::new(0),
@@ -187,6 +195,7 @@ impl MountState {
             opened_read_only: AtomicBool::new(self.is_opened_read_only()),
             atime: Mutex::new(*self.atime.lock()),
             nodiratime: Mutex::new(self.is_nodiratime()),
+            nosymfollow: AtomicBool::new(self.is_nosymfollow()),
             keeps_no_atime: AtomicBool::new(self.keeps_no_atime()),
             locks: AtomicU8::new(self.locks()),
             // A copy into a new namespace is a peer of a shared mount and a
@@ -389,6 +398,7 @@ impl MountState {
             | bit(self.is_nodev(), ST_NODEV)
             | bit(self.is_noexec(), ST_NOEXEC)
             | bit(self.is_nodiratime(), ST_NODIRATIME)
+            | bit(self.is_nosymfollow(), ST_NOSYMFOLLOW)
             | match self.atime() {
                 AtimeMode::Never => ST_NOATIME,
                 AtimeMode::Relatime => ST_RELATIME,
@@ -409,7 +419,36 @@ impl MountState {
         self.set_nodev(flags_nodev(flags, data));
         *self.atime.lock() = flags_atime(flags, data);
         *self.nodiratime.lock() = flags_nodiratime(flags, data);
+        self.nosymfollow
+            .store(flags_nosymfollow(flags, data), Ordering::Release);
     }
+
+    /// Whether a walk may not follow a symlink on this mount.
+    pub fn is_nosymfollow(&self) -> bool {
+        self.nosymfollow.load(Ordering::Acquire)
+    }
+
+    /// The flags this mount has now, as `mount(2)` bits: what a
+    /// `mount_setattr` starts from.
+    pub fn ms_flags(&self) -> usize {
+        let bit = |set: bool, bit: usize| if set { bit } else { 0 };
+        bit(self.is_read_only(), MS_RDONLY)
+            | bit(self.is_nosuid(), MS_NOSUID)
+            | bit(self.is_nodev(), MS_NODEV)
+            | bit(self.is_noexec(), MS_NOEXEC)
+            | bit(self.is_nodiratime(), MS_NODIRATIME)
+            | bit(self.is_nosymfollow(), MS_NOSYMFOLLOW)
+            | match *self.atime.lock() {
+                AtimeMode::Never => MS_NOATIME,
+                AtimeMode::Strict => MS_STRICTATIME,
+                AtimeMode::Relatime => MS_RELATIME,
+            }
+    }
+}
+
+/// `MS_NOSYMFOLLOW`, from the flag word or the data string.
+pub fn flags_nosymfollow(flags: usize, data: &str) -> bool {
+    flags & MS_NOSYMFOLLOW != 0 || parse_option_flag(data, "nosymfollow")
 }
 
 /// The access-time mode a `mount(2)` asks for, from the bits or the words,
@@ -550,6 +589,9 @@ pub fn build_options_string(flags: usize, data: &str) -> alloc::string::String {
     }
     if flags_noexec(flags, data) {
         opts.push_str(",noexec");
+    }
+    if flags_nosymfollow(flags, data) {
+        opts.push_str(",nosymfollow");
     }
     // `MS_BIND` is what a call does, not what a mount is: Linux keeps no
     // word for it, and the line of a bind is the line of what it took.

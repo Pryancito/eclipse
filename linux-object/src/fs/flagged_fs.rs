@@ -193,6 +193,11 @@ impl INode for FlaggedINode {
         self.inner.node_identity()
     }
 
+    /// `nosymfollow`: no symlink of this mount is followed by a walk.
+    fn follow_denied(&self) -> bool {
+        self.state.is_nosymfollow() || self.inner.follow_denied()
+    }
+
     // `async_poll` ties the returned future's lifetime to `&self`; kept explicit
     // rather than delegated so the borrow plumbing stays obvious.
     fn async_poll<'a>(

@@ -2891,7 +2891,8 @@ async fn mount_fstab(root: &Arc<MNode>) {
 }
 
 pub use mount_ops::{
-    fstype_known, mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option,
+    fstype_known, mount_fs, mount_setattr, nfs_host_to_resolve, pivot_root, umount_fs,
+    with_addr_option,
     with_resolved_addr,
 };
 pub use mount_state::{

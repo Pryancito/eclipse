@@ -19,8 +19,8 @@ use super::*;
 use alloc::string::String;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
-use linux_object::fs::mount_fd::{ContextInner, DetachedMount, FsContext, Pending, Phase};
-use linux_object::fs::{mount_fs, MS_BIND, MS_MOVE};
+use linux_object::fs::mount_fd::{ContextInner, DetachedMount, FsContext, Pending, Phase, SetAttr};
+use linux_object::fs::{mount_fs, mount_setattr, MS_BIND, MS_MOVE};
 use linux_object::process::CAP_SYS_ADMIN;
 use lock::Mutex;
 
@@ -85,6 +85,74 @@ lazy_static::lazy_static! {
 
 fn same_file(a: &Arc<dyn FileLike>, b: &Weak<dyn FileLike>) -> bool {
     core::ptr::eq(Arc::as_ptr(a) as *const u8, Weak::as_ptr(b) as *const u8)
+}
+
+/// `struct mount_attr`'s first version: `attr_set`, `attr_clr`,
+/// `propagation`, `userns_fd`.
+const MOUNT_ATTR_SIZE_VER0: usize = 32;
+const MOUNT_ATTR_IDMAP: u64 = 0x0010_0000;
+const PROPAGATION_TYPES: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20);
+
+/// `struct mount_attr` from user memory, as `build_mount_kattr` reads it:
+/// `copy_struct_from_user` (`EINVAL` below the first version, `E2BIG` for
+/// bytes past what this kernel knows that are not zero, or past a page),
+/// at most one propagation type, and no bit nobody has.
+fn read_mount_attr(uattr: UserInPtr<u8>, size: usize) -> LxResult<SetAttr> {
+    if size < MOUNT_ATTR_SIZE_VER0 {
+        return Err(LxError::EINVAL);
+    }
+    if size > 4096 {
+        return Err(LxError::E2BIG);
+    }
+    let bytes = uattr.read_array(size)?;
+    if bytes[MOUNT_ATTR_SIZE_VER0..].iter().any(|&b| b != 0) {
+        return Err(LxError::E2BIG);
+    }
+    let word = |i: usize| {
+        u64::from_ne_bytes(core::convert::TryInto::try_into(&bytes[i * 8..i * 8 + 8]).unwrap())
+    };
+    let (set, clr, propagation) = (word(0), word(1), word(2));
+    if propagation & !PROPAGATION_TYPES != 0 || propagation.count_ones() > 1 {
+        return Err(LxError::EINVAL);
+    }
+    if (set | clr) >> 32 != 0 {
+        return Err(LxError::EINVAL);
+    }
+    // Idmapped mounts are not kept here.
+    if (set | clr) & MOUNT_ATTR_IDMAP != 0 {
+        return Err(LxError::EINVAL);
+    }
+    // An atime mode is set only where the old one is cleared.
+    if set as usize & MOUNT_ATTR__ATIME != 0
+        && clr as usize & MOUNT_ATTR__ATIME != MOUNT_ATTR__ATIME
+    {
+        return Err(LxError::EINVAL);
+    }
+    let set_ms = attr_to_ms(set as usize)?;
+    let mut clear_ms = attr_to_ms(clr as usize & !MOUNT_ATTR__ATIME)? & !MS_RELATIME;
+    if clr as usize & MOUNT_ATTR__ATIME != 0 {
+        clear_ms |= MS_NOATIME | MS_STRICTATIME | MS_RELATIME;
+    }
+    // A plain `attr_set` with no atime word: the mode is left alone.
+    let set_ms = if clr as usize & MOUNT_ATTR__ATIME == 0 {
+        set_ms & !MS_RELATIME
+    } else {
+        set_ms
+    };
+    Ok(SetAttr {
+        set: set_ms,
+        clear: clear_ms,
+        propagation: propagation as usize,
+    })
+}
+
+/// What `mount_setattr` asked of a detached mount, made once it is at
+/// `target`.
+fn apply_kept(target: &str, attrs: SetAttr, recursive: bool) -> LxResult<()> {
+    if attrs.is_empty() {
+        return Ok(());
+    }
+    mount_setattr(target, attrs.set, attrs.clear, attrs.propagation, recursive)
 }
 
 /// The flags of a `mount(2)` the attribute bits of `fsmount` stand for.
@@ -153,6 +221,15 @@ impl Syscall<'_> {
                 return Ok((file.path().clone(), Some(file_like)));
             }
             return Ok((String::new(), Some(file_like)));
+        }
+        // A name under a filesystem `fsmount` made and nobody attached yet:
+        // its root is a directory with nothing in it yet.
+        if !path.starts_with('/')
+            && proc
+                .get_file_like(dfd)
+                .is_ok_and(|f| f.downcast_arc::<DetachedMount>().is_ok())
+        {
+            return Err(LxError::ENOENT);
         }
         let (_, walked) = proc.lookup_inode_walked(dfd, path, follow)?;
         Ok((walked.path(), None))
@@ -318,6 +395,7 @@ impl Syscall<'_> {
             source,
             data,
             flags: ms,
+            attrs: SetAttr::default(),
         }));
         let fd = self
             .linux_process()
@@ -380,11 +458,102 @@ impl Syscall<'_> {
                 Pending::Tree {
                     path,
                     recursive: flags & AT_RECURSIVE != 0,
+                    attrs: SetAttr::default(),
                 },
             ));
         }
         let fd = proc.add_file_cloexec(file_like, flags & cloexec != 0)?;
         Ok(fd.into())
+    }
+
+    /// `mount_setattr(2)`: change the flags and the propagation of the mount
+    /// at `dfd` + `path` (and with `AT_RECURSIVE` of every mount under it),
+    /// or of a detached one, whose change is kept until it is attached.
+    pub fn sys_mount_setattr(
+        &self,
+        dfd: FileDesc,
+        path: UserInPtr<u8>,
+        flags: usize,
+        uattr: UserInPtr<u8>,
+        usize_: usize,
+    ) -> SysResult {
+        if flags & !(AT_EMPTY_PATH | AT_RECURSIVE | AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT) != 0 {
+            return Err(LxError::EINVAL);
+        }
+        let attrs = read_mount_attr(uattr, usize_)?;
+        // `do_mount_setattr` is not reached for a request of nothing.
+        if attrs.is_empty() {
+            return Ok(0);
+        }
+        self.may_mount_api()?;
+        let name = path.as_c_path()?;
+        let (target, file) = self.mount_api_path(
+            dfd,
+            &name,
+            flags & AT_EMPTY_PATH != 0,
+            flags & AT_SYMLINK_NOFOLLOW == 0,
+        )?;
+        self.setattr_on(&target, file.as_ref(), attrs, flags & AT_RECURSIVE != 0)?;
+        Ok(0)
+    }
+
+    /// `open_tree_attr(2)`: `open_tree(OPEN_TREE_CLONE)` with a
+    /// `mount_setattr` of the copy before anyone has it.
+    pub fn sys_open_tree_attr(
+        &self,
+        dfd: FileDesc,
+        filename: UserInPtr<u8>,
+        flags: usize,
+        uattr: UserInPtr<u8>,
+        usize_: usize,
+    ) -> SysResult {
+        let attrs = if uattr.is_null() {
+            SetAttr::default()
+        } else {
+            read_mount_attr(uattr, usize_)?
+        };
+        // Attributes go on a copy only.
+        if !attrs.is_empty() && flags & OPEN_TREE_CLONE == 0 {
+            return Err(LxError::EINVAL);
+        }
+        let fd = self.sys_open_tree(dfd, filename, flags)?;
+        if !attrs.is_empty() {
+            let proc = self.linux_process();
+            let file = proc.get_file_like(FileDesc::from(fd))?;
+            if let Err(e) = self.setattr_on("", Some(&file), attrs, flags & AT_RECURSIVE != 0) {
+                let _ = proc.close_file(FileDesc::from(fd));
+                return Err(e);
+            }
+        }
+        Ok(fd)
+    }
+
+    /// The change `attrs` of a detached mount (`file`, kept with it) or of
+    /// the mount at `target`.
+    fn setattr_on(
+        &self,
+        target: &str,
+        file: Option<&Arc<dyn FileLike>>,
+        attrs: SetAttr,
+        recursive: bool,
+    ) -> LxResult<()> {
+        if let Some(f) = file {
+            if let Ok(d) = f.clone().downcast_arc::<DetachedMount>() {
+                let mut pending = d.pending.lock();
+                let pending = pending.as_mut().ok_or(LxError::EINVAL)?;
+                pending.attrs_mut().and_then(attrs);
+                return Ok(());
+            }
+            let mut clones = CLONES.lock();
+            if let Some((_, pending)) = clones.iter_mut().find(|(w, _)| same_file(f, w)) {
+                pending.attrs_mut().and_then(attrs);
+                return Ok(());
+            }
+        }
+        if target.is_empty() {
+            return Err(LxError::EINVAL);
+        }
+        mount_setattr(target, attrs.set, attrs.clear, attrs.propagation, recursive)
     }
 
     /// `move_mount(2)`.
@@ -442,12 +611,19 @@ impl Syscall<'_> {
                 source,
                 data,
                 flags: ms,
+                attrs,
             })) => {
                 mount_fs(proc, source.as_deref(), &to_name, &fstype, ms, &data)?;
+                apply_kept(&to_name, attrs, false)?;
             }
-            Some(Ok(Pending::Tree { path, recursive })) => {
+            Some(Ok(Pending::Tree {
+                path,
+                recursive,
+                attrs,
+            })) => {
                 let ms = MS_BIND | if recursive { MS_REC } else { 0 };
                 mount_fs(proc, Some(&path), &to_name, "", ms, "")?;
+                apply_kept(&to_name, attrs, recursive)?;
             }
             None => {
                 if from_name.is_empty() {
