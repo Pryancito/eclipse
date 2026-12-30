@@ -263,6 +263,8 @@ fn btrfstune_simple_quotas_are_kept() {
     check(&img.0);
     run("btrfstune", &["--remove-simple-quota"], &img.0);
     check(&img.0);
+    let dump = run("btrfs", &["inspect-internal", "dump-tree"], &img.0);
+    assert!(!dump.contains("bad eb"), "{dump}");
     let mut fs = mount(&img.0);
     assert!(!fs.quota_enabled());
     let root = fs.root_ino();
