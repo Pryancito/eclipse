@@ -46,18 +46,6 @@ impl VerityItems {
     }
 }
 
-/// One mapping of a file range onto the volume, as `FIEMAP` reports it:
-/// `physical` is the btrfs logical address of the bytes, which is what Linux
-/// btrfs gives as `fe_physical`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MappedExtent {
-    pub logical: u64,
-    pub physical: u64,
-    pub len: u64,
-    /// Not plain bytes on the disk (compressed, or preallocated).
-    pub encoded: bool,
-    pub unwritten: bool,
-}
 
 impl Btrfs {
     /// The whole `btrfs_inode_item::flags`, `ro_flags` in its top half.
@@ -208,48 +196,5 @@ impl Btrfs {
             return Err(Error::Io);
         }
         Ok(desc)
-    }
-
-    /// The file's extents overlapping `[start, start + len)`, in order,
-    /// holes left out (`FIEMAP`).
-    pub fn extent_map(&mut self, ino: u64, start: u64, len: u64) -> Result<Vec<MappedExtent>> {
-        let end = start.saturating_add(len);
-        let mut out = Vec::new();
-        for (off, ext, raw) in self.extents_in_range(ino, start, end)? {
-            match ext {
-                FileExtent::Regular {
-                    disk_bytenr,
-                    offset,
-                    num_bytes,
-                    compression,
-                    ..
-                } => {
-                    if disk_bytenr == 0 || num_bytes == 0 {
-                        continue; // a hole
-                    }
-                    if off + num_bytes <= start || off >= end {
-                        continue;
-                    }
-                    let compressed = compression != COMPRESS_NONE;
-                    out.push(MappedExtent {
-                        logical: off,
-                        physical: if compressed { disk_bytenr } else { disk_bytenr + offset },
-                        len: num_bytes,
-                        encoded: compressed,
-                        unwritten: raw.get(20) == Some(&FILE_EXTENT_PREALLOC),
-                    });
-                }
-                FileExtent::Inline { ram_bytes, .. } => {
-                    out.push(MappedExtent {
-                        logical: off,
-                        physical: 0,
-                        len: ram_bytes,
-                        encoded: true,
-                        unwritten: false,
-                    });
-                }
-            }
-        }
-        Ok(out)
     }
 }

@@ -1,7 +1,7 @@
 //! The fs-verity ioctls (`FS_IOC_ENABLE_VERITY`, `FS_IOC_MEASURE_VERITY`,
-//! `FS_IOC_READ_VERITY_METADATA`) and `FS_IOC_FIEMAP` on a btrfs file:
-//! Linux's `fs/verity/{enable,measure,read_metadata}.c` and
-//! `btrfs_fiemap`, with the checks in their order.
+//! `FS_IOC_READ_VERITY_METADATA`) on a btrfs file: Linux's
+//! `fs/verity/{enable,measure,read_metadata}.c`, with the checks in their
+//! order.
 //!
 //! The tree and the digests are the `fsverity` crate's, where each block of
 //! the file goes is the mount's (`linux_object::fs::BtrfsVerity`); here are
@@ -11,7 +11,6 @@
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::convert::TryInto;
 
 use fsverity::{
     EnableArg, Info, Params, ReadMetadataArg, TreeBuilder, ENABLE_ARG_SIZE,
@@ -25,18 +24,6 @@ use linux_object::fs::{BtrfsVerity, File, FileLike};
 use linux_object::process::LinuxProcess;
 use rcore_fs::vfs::{FileType, INode};
 use zircon_object::task::Thread;
-
-/// `FS_IOC_FIEMAP`.
-const FS_IOC_FIEMAP: u32 = 0xc020_660b;
-const FIEMAP_HEADER: usize = 32;
-const FIEMAP_EXTENT: usize = 56;
-const FIEMAP_MAX_EXTENTS: usize = 1 << 16;
-const FIEMAP_FLAG_SYNC: u32 = 0x1;
-const FIEMAP_EXTENT_LAST: u32 = 0x1;
-const FIEMAP_EXTENT_ENCODED: u32 = 0x8;
-const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x200;
-const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x100;
-const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x800;
 
 /// Data blocks read (and hashed) in one go while building a tree.
 const BUILD_CHUNK: usize = 64 * 1024;
@@ -55,7 +42,7 @@ fn errno(e: fsverity::Error) -> LxError {
 pub(super) fn is_btrfs_file_ioctl(cmd: u32) -> bool {
     matches!(
         cmd,
-        FS_IOC_ENABLE_VERITY | FS_IOC_MEASURE_VERITY | FS_IOC_READ_VERITY_METADATA | FS_IOC_FIEMAP
+        FS_IOC_ENABLE_VERITY | FS_IOC_MEASURE_VERITY | FS_IOC_READ_VERITY_METADATA
     )
 }
 
@@ -75,7 +62,6 @@ pub(super) async fn btrfs_ioctl(
         FS_IOC_ENABLE_VERITY => enable(proc, thread, file, &inode, &target, arg).await,
         FS_IOC_MEASURE_VERITY => measure(&target, arg),
         FS_IOC_READ_VERITY_METADATA => read_metadata(&target, arg),
-        FS_IOC_FIEMAP => fiemap(&inode, &target, arg),
         _ => return None,
     })
 }
@@ -251,75 +237,4 @@ fn read_metadata(target: &BtrfsVerity, arg: usize) -> LxResult<usize> {
         }
         _ => Err(LxError::EINVAL),
     }
-}
-
-fn get32(b: &[u8], off: usize) -> u32 {
-    u32::from_ne_bytes(b[off..off + 4].try_into().unwrap())
-}
-
-fn get64(b: &[u8], off: usize) -> u64 {
-    u64::from_ne_bytes(b[off..off + 8].try_into().unwrap())
-}
-
-/// `btrfs_fiemap`: the file's extents, `fe_physical` the btrfs logical
-/// address as Linux gives it.
-fn fiemap(inode: &Arc<dyn INode>, target: &BtrfsVerity, arg: usize) -> LxResult<usize> {
-    let mut head = UserInPtr::<u8>::from(arg).read_array(FIEMAP_HEADER)?;
-    let start = get64(&head, 0);
-    let len = get64(&head, 8);
-    let flags = get32(&head, 16);
-    let room = (get32(&head, 24) as usize).min(FIEMAP_MAX_EXTENTS);
-    head[20..24].fill(0);
-    if flags & !FIEMAP_FLAG_SYNC != 0 {
-        head[16..20].copy_from_slice(&(flags & !FIEMAP_FLAG_SYNC).to_ne_bytes());
-        UserOutPtr::<u8>::from(arg).write_array(&head)?;
-        return Err(LxError::EBADR);
-    }
-    if len == 0 {
-        return Err(LxError::EINVAL);
-    }
-    let meta = inode.metadata()?;
-    // What is only in the page cache is mapped once written down.
-    linux_object::fs::flush_cached_pages(inode);
-    if flags & FIEMAP_FLAG_SYNC != 0 {
-        target.sync()?;
-    }
-    let map = if meta.type_ == FileType::File {
-        target.extents(start, len)?
-    } else {
-        Vec::new()
-    };
-    let count = map.len();
-    if room == 0 {
-        head[20..24].copy_from_slice(&(count as u32).to_ne_bytes());
-        UserOutPtr::<u8>::from(arg).write_array(&head)?;
-        return Ok(0);
-    }
-    let n = count.min(room);
-    let mut out = vec![0u8; FIEMAP_HEADER + n * FIEMAP_EXTENT];
-    out[..FIEMAP_HEADER].copy_from_slice(&head);
-    out[20..24].copy_from_slice(&(n as u32).to_ne_bytes());
-    for (i, m) in map.iter().take(n).enumerate() {
-        let e = &mut out[FIEMAP_HEADER + i * FIEMAP_EXTENT..][..FIEMAP_EXTENT];
-        e[0..8].copy_from_slice(&m.logical.to_ne_bytes());
-        e[8..16].copy_from_slice(&m.physical.to_ne_bytes());
-        e[16..24].copy_from_slice(&m.len.to_ne_bytes());
-        let mut fl = 0u32;
-        if m.encoded {
-            fl |= FIEMAP_EXTENT_ENCODED;
-            if m.physical == 0 {
-                fl |= FIEMAP_EXTENT_DATA_INLINE | FIEMAP_EXTENT_NOT_ALIGNED;
-            }
-        }
-        if m.unwritten {
-            fl |= FIEMAP_EXTENT_UNWRITTEN;
-        }
-        // The last extent of the file (not just of the range).
-        if i + 1 == count && m.logical + m.len >= meta.size as u64 {
-            fl |= FIEMAP_EXTENT_LAST;
-        }
-        e[40..44].copy_from_slice(&fl.to_ne_bytes());
-    }
-    UserOutPtr::<u8>::from(arg).write_array(&out)?;
-    Ok(0)
 }

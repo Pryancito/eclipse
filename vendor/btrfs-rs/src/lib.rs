@@ -36,7 +36,7 @@ mod kani_proofs;
 
 pub use device::BlockDevice;
 pub use fs::{Btrfs, DirEntry, FsStat, InodeStat};
-pub use verity::{MappedExtent, VerityItems};
+pub use verity::VerityItems;
 pub use structs::FileKind;
 
 /// Crate-wide error type.

@@ -12,11 +12,10 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use btrfs::structs::INODE_RO_VERITY;
-use btrfs::{Btrfs, MappedExtent, VerityItems};
+use btrfs::{Btrfs, VerityItems};
 use fsverity::{Info, VerifiedBlocks, VerifyError};
 use lock::Mutex;
 use rcore_fs::vfs::{FsError, INode, Result};
@@ -320,18 +319,4 @@ impl BtrfsVerity {
             .map_err(|e| map_err(e).into())
     }
 
-    /// The file's extents (`FIEMAP`), after any buffered write is down.
-    pub fn extents(&self, start: u64, len: u64) -> LxResult<Vec<MappedExtent>> {
-        let mut fs = self.fs.inner.lock();
-        self.fs.flush_inode(&mut fs, self.ino)?;
-        fs.extent_map(self.ino, start, len)
-            .map_err(|e| map_err(e).into())
-    }
-
-    /// Write everything down (`FIEMAP_FLAG_SYNC`).
-    pub fn sync(&self) -> LxResult<()> {
-        let mut fs = self.fs.inner.lock();
-        self.fs.flush_any(&mut fs)?;
-        fs.sync().map_err(|e| map_err(e).into())
-    }
 }
