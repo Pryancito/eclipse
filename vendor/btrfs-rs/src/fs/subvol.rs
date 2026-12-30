@@ -463,6 +463,9 @@ impl Btrfs {
         self.link_subvol(dir, name, id)?;
         self.apply_pending()?;
         self.on_subvol_create(id)?;
+        // Its top directory takes the properties of the one it is made in.
+        let root = self.subvol_root_ino(id);
+        self.inherit_props(dir, root)?;
         self.commit(true)?;
         Ok(id)
     }

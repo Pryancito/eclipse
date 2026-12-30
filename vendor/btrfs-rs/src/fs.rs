@@ -12,9 +12,11 @@ use crate::volume::Volume;
 use crate::{Error, Result};
 
 pub mod balance;
+pub mod compress;
 mod defrag;
 mod flags;
 mod inline;
+pub mod props;
 mod prealloc;
 mod reflink;
 pub mod send;
@@ -126,6 +128,8 @@ pub struct Btrfs {
     open_check: Option<alloc::boxed::Box<dyn Fn(u64) -> bool + Send + Sync>>,
     /// Next free inode number of each subvolume tree, found on first use.
     next_ino: alloc::collections::BTreeMap<u64, u64>,
+    /// The mount's `compress=` (`compress::Compression`): off unless asked.
+    pub(crate) compression: Option<compress::Compression>,
     pub(crate) generation: u64,
     pub(crate) read_only: bool,
     /// Quota groups, when quotas are on (`crate::qgroup`).
@@ -259,6 +263,7 @@ impl Btrfs {
             alloc: FreeSpace::default(),
             next_ino: Default::default(),
             generation,
+            compression: None,
             read_only,
             quota: None,
             fst_enabled: false,
@@ -1446,6 +1451,9 @@ impl Btrfs {
         } else {
             0
         };
+        // What the directory says of compression, its files and
+        // directories say too (Linux's `btrfs_inherit_iflags`).
+        let flags = flags | parent.flags & (flags::INODE_COMPRESS | flags::INODE_NOCOMPRESS);
         let inode = InodeItem {
             generation: self.generation,
             transid: self.generation,
@@ -1480,6 +1488,9 @@ impl Btrfs {
             }
             self.next_ino.insert(tr, obj);
             return Err(e);
+        }
+        if matches!(kind, FileKind::Regular | FileKind::Dir) {
+            self.inherit_props(dir, ino)?;
         }
         self.commit(false)?;
         Ok(ino)
@@ -2712,10 +2723,17 @@ impl Btrfs {
             _ => return Err(Error::Invalid),
         }
         let end = offset + data.len() as u64;
-        // Any write through this driver invalidates pre-existing data
-        // checksums (we do not maintain the csum tree), so make the inode
+        // A file that compresses is written as new extents with checksums
+        // (`csummed_write`); it has them from its first write on.
+        let csummed = self.writes_csummed(ino, &inode)?;
+        if csummed && inode.flags & INODE_NODATASUM != 0 {
+            inode.flags &= !(INODE_NODATASUM | INODE_NODATACOW);
+            self.write_inode(ino, &inode)?;
+        }
+        // Any other write through this driver invalidates pre-existing data
+        // checksums (in place, we do not keep them up), so make the inode
         // NODATASUM up front.
-        if inode.flags & INODE_NODATASUM == 0 {
+        if !csummed && inode.flags & INODE_NODATASUM == 0 {
             self.set_nodatasum(ino, &mut inode)?;
             self.write_inode(ino, &inode)?;
         }
@@ -2730,6 +2748,23 @@ impl Btrfs {
         );
         if skip_to > eof {
             self.trim_room(ino, &mut inode, eof, skip_to)?;
+        }
+        // Compressed when asked for (`compress=`, `chattr +c`, the
+        // `btrfs.compression` property): new extents, never in place.
+        if csummed && self.csummed_write(ino, &mut inode, offset, data)? {
+            if end > inode.size {
+                inode.size = end;
+            }
+            let now = self.now();
+            inode.mtime = now;
+            inode.ctime = now;
+            self.write_inode(ino, &inode)?;
+            self.commit(false)?;
+            return Ok(data.len());
+        }
+        if csummed {
+            // No room in one piece: written in place after all.
+            self.set_nodatasum(ino, &mut inode)?;
         }
         let covered = match self.ensure_coverage(ino, &mut inode, end, offset, end) {
             Ok(covered) => covered,
@@ -2864,7 +2899,11 @@ impl Btrfs {
                 }
             }
         } else {
-            self.set_nodatasum(ino, &mut inode)?;
+            // Shrinking keeps what stays as it was: a file written with
+            // checksums keeps them (and its compressed extents).
+            if !self.writes_csummed(ino, &inode)? {
+                self.set_nodatasum(ino, &mut inode)?;
+            }
             let sector = self.vol.sectorsize as u64;
             let keep = new_size.div_ceil(sector) * sector;
             let extents = self.extents_in_range(ino, 0, u64::MAX)?;
@@ -2956,7 +2995,7 @@ impl Btrfs {
     // ------------------------------------------------------------------
 
     /// Remove EXTENT_CSUM coverage for the logical byte range `[start, end)`.
-    fn remove_csum_range(&mut self, start: u64, end: u64) -> Result<()> {
+    pub(crate) fn remove_csum_range(&mut self, start: u64, end: u64) -> Result<()> {
         let sector = self.vol.sectorsize as u64;
         loop {
             // Find a csum item overlapping the range.
