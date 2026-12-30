@@ -153,6 +153,11 @@ hal_fn_def! {
         pub fn kernel_heap_report() -> alloc::string::String {
             alloc::string::String::new()
         }
+
+        /// The kernel heap in a few lines: see `KernelHandler::kernel_heap_brief`.
+        pub fn kernel_heap_brief() -> alloc::string::String {
+            alloc::string::String::new()
+        }
     }
 
     /// Virtual memory operations.

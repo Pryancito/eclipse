@@ -566,6 +566,80 @@ impl KernelHandler for ZcoreKernelHandler {
         memory::heap_limit()
     }
 
+    /// The heap in four lines, for the screen: see the trait. Allocates a
+    /// string of a few hundred bytes, which a heap in its reserve still has.
+    #[cfg(all(target_arch = "x86_64", not(feature = "libos")))]
+    fn kernel_heap_brief(&self) -> alloc::string::String {
+        use core::fmt::Write;
+        const MIB: usize = 1024 * 1024;
+        let mut s = alloc::string::String::with_capacity(768);
+        let (used, total) = (memory::heap_used_approx(), memory::heap_total());
+        let (ram_used, ram) = memory::stats();
+        let (refused, why, _, _, ceiling) = memory::heap_grow_status();
+        let (vlive, _, _, _, _) = kernel_hal::vmalloc::stats();
+        let _ = writeln!(
+            s,
+            "  heap {}/{} MiB held, reach {} MiB (emergency {}, ceiling {}), vmalloc {} MiB",
+            used / MIB,
+            total / MIB,
+            memory::heap_limit() / MIB,
+            memory::heap_limit_emergency() / MIB,
+            ceiling / MIB,
+            vlive / MIB,
+        );
+        let _ = writeln!(
+            s,
+            "  RAM {}/{} MiB used, caches could give {} MiB; heap growth refused {}x, last: {}",
+            ram_used / MIB,
+            ram / MIB,
+            kernel_hal::shrinker::reclaimable_hint() / MIB,
+            refused,
+            why,
+        );
+        // The two frames past the allocator itself name the holder; a whole
+        // symbol is a line on its own, so each keeps only its end (the
+        // function and the offset), without the address in front.
+        let short = |f: usize| {
+            let t = alloc::format!("{}", kernel_hal::ksyms::Addr(f as u64));
+            let sym = t.find('<').map_or(t.as_str(), |i| &t[i..]);
+            let mut start = sym.len().saturating_sub(56);
+            while !sym.is_char_boundary(start) {
+                start += 1;
+            }
+            alloc::string::String::from(&sym[start..])
+        };
+        let (rows, _, scale) = memory::heap_alloc_sites();
+        let mut shown = 0;
+        for (live, bytes, frames) in rows.iter().filter(|r| r.0 > 0).take(3) {
+            let _ = write!(
+                s,
+                "  holder ~{} MiB in ~{} blocks:",
+                (bytes * scale) / MIB,
+                live * scale
+            );
+            for f in frames.iter().filter(|f| **f != 0).take(2) {
+                let _ = write!(s, " {}", short(*f));
+            }
+            let _ = writeln!(s);
+            shown += 1;
+        }
+        let (big, _) = memory::heap_big_blocks();
+        let big_bytes: usize = big.iter().map(|b| b.0).sum();
+        if let Some(top) = big.iter().max_by_key(|b| b.0).filter(|b| b.0 > 0) {
+            let _ = writeln!(
+                s,
+                "  blocks >= 2 MiB: {} MiB, biggest {} MiB at {}",
+                big_bytes / MIB,
+                top.0 / MIB,
+                short(top.1[0]),
+            );
+        }
+        if shown == 0 {
+            let _ = writeln!(s, "  holders: none sampled yet (`cat /proc/kheap`)");
+        }
+        s
+    }
+
     /// `/proc/kheap`: where the heap went, by size class, live right now —
     /// the same attribution the OOM handler prints, readable before the OOM.
     /// Read it twice a few minutes apart: the class that grew is the leak.
