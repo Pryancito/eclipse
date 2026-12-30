@@ -3543,45 +3543,6 @@ impl LinuxProcess {
         self.check_access_through(metadata, None, requested, use_effective)
     }
 
-    /// [`Self::check_access`] of a file reached as `inode`: an idmapped
-    /// mount shows the ACL's ids the way it shows the owner's.
-    pub fn check_access_of(
-        &self,
-        inode: &Arc<dyn INode>,
-        metadata: &Metadata,
-        requested: u16,
-        use_effective: bool,
-    ) -> LxResult {
-        let map = crate::fs::idmap::idmap_of(inode);
-        self.check_access_through(metadata, map.as_deref(), requested, use_effective)
-    }
-
-    fn check_access_through(
-        &self,
-        metadata: &Metadata,
-        map: Option<&crate::fs::idmap::MntIdmap>,
-        requested: u16,
-        use_effective: bool,
-    ) -> LxResult {
-        let creds = self.credentials();
-        if let Some(acl) = crate::fs::acl::access_acl(metadata.dev, metadata.inode) {
-            let acl = match map {
-                Some(m) => Arc::new(acl.through(m)),
-                None => acl,
-            };
-            return Self::acl_verdict(&creds, &acl, metadata, requested, use_effective);
-        }
-        Self::access_verdict(
-            &creds,
-            metadata.uid as u32,
-            metadata.gid as u32,
-            metadata.mode,
-            metadata.type_ == FileType::Dir,
-            requested,
-            use_effective,
-        )
-    }
-
     /// Check inode access by fetching metadata first.
     pub fn check_inode_access(
         &self,
