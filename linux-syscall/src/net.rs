@@ -438,6 +438,10 @@ const SOL_IPV6: usize = 41;
 const SOL_ICMPV6: usize = 58;
 /// And the one of a raw socket's own (`IPV6_CHECKSUM`).
 const SOL_RAW: usize = 255;
+/// `SOL_RDS`: the options of an `AF_RDS` socket.
+const SOL_RDS: usize = linux_object::net::rds::SOL_RDS;
+/// `AF_RDS`, as [`Socket::so_domain`] says it.
+const RDS_DOMAIN: u32 = linux_object::net::rds::AF_RDS as u32;
 /// UDP's own level, which `udp_getsockopt` keeps for itself.
 const SOL_UDP: usize = 17;
 
@@ -568,6 +572,16 @@ pub(crate) fn message_io_cap_for(file_like: &Arc<dyn FileLike>, writing: bool) -
     {
         return super::SYSCALL_IO_MAX.max(1 << 17);
     }
+    // An RDS message is one call, up to `RDS_MAX_MSG_SIZE`, and no more
+    // than half the writer's `SO_SNDBUF` (`EMSGSIZE` past either).
+    if let Some(rds) = file_like.downcast_ref::<linux_object::net::rds::RdsSocket>() {
+        let max = linux_object::net::rds::MAX_MSG;
+        if !writing {
+            return max;
+        }
+        let snd = Socket::get_buffer_capacity(rds).map_or(MEM_DEFAULT, |(_, snd)| snd);
+        return (snd / 2).min(max);
+    }
     let Some(unix) = file_like.downcast_ref::<UnixSocketState>() else {
         return super::SYSCALL_IO_MAX;
     };
@@ -693,6 +707,33 @@ fn parse_scm_credentials(cmsg: CmsgLayout, ctrl: &[u8]) -> LxResult<Option<[u8; 
         };
     }
     Ok(found)
+}
+
+/// Every control message of `ctrl`, as `(level, type, data)`: the walk of
+/// [`parse_scm_credentials`], for a family that reads messages of its own
+/// level (`for_each_cmsghdr` with `CMSG_OK`: one that runs past the buffer
+/// is `EINVAL`).
+fn control_messages(cmsg: CmsgLayout, ctrl: &[u8]) -> LxResult<Vec<(i32, i32, Vec<u8>)>> {
+    let mut off = 0usize;
+    let mut out = Vec::new();
+    while off + cmsg.hdr_len <= ctrl.len() {
+        let Some(cmsg_len) = cmsg.read_len(&ctrl[off..]) else {
+            break;
+        };
+        let ints = off + cmsg.len_width;
+        let level = i32::from_ne_bytes(ctrl[ints..ints + 4].try_into().unwrap());
+        let typ = i32::from_ne_bytes(ctrl[ints + 4..ints + 8].try_into().unwrap());
+        let end = match off.checked_add(cmsg_len) {
+            Some(end) if cmsg_len >= cmsg.hdr_len && end <= ctrl.len() => end,
+            _ => return Err(LxError::EINVAL),
+        };
+        out.push((level, typ, ctrl[off + cmsg.hdr_len..end].to_vec()));
+        match cmsg.align_up_checked(cmsg_len).filter(|&s| s > 0) {
+            Some(step) => off = off.saturating_add(step),
+            None => break,
+        }
+    }
+    Ok(out)
 }
 
 /// Build the single `SCM_RIGHTS` control message `recvmsg` hands back for
@@ -995,6 +1036,8 @@ impl Syscall<'_> {
             | (Domain::AF_PACKET, SocketType::SOCK_DGRAM, _) => {
                 PacketSocketState::new(socket_type, u16::from_be(protocol_num as u16))?
             }
+            // `AF_RDS`: between the sockets of this machine.
+            (Domain::AF_RDS, _, _) => linux_object::net::rds::create(socket_type, protocol_num)?,
             // AF_UNIX sockets
             (Domain::AF_UNIX, _, _) => {
                 // Same gate as `socketpair`: only STREAM/DGRAM/SEQPACKET.
@@ -1233,7 +1276,7 @@ impl Syscall<'_> {
                 // A level only sockets of some family have (IPv6's,
                 // ICMPv6's, a raw socket's): the socket says what its option is, when it
                 // has it.
-                if matches!(level, SOL_IPV6 | SOL_ICMPV6 | SOL_RAW) {
+                if matches!(level, SOL_IPV6 | SOL_ICMPV6 | SOL_RAW | SOL_RDS) {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
                     let said = file_like.as_socket()?.getsockopt_own(level, optname);
                     if let Some(value) = said {
@@ -1617,6 +1660,11 @@ impl Syscall<'_> {
                     }
                     AfterWriteError::Partial => return Ok(sent),
                     AfterWriteError::Fail => {
+                        let e = if e == LxError::EAGAIN {
+                            socket.send_full_errno()
+                        } else {
+                            e
+                        };
                         if sigpipe_due(e, mode.sigpipe) {
                             self.thread
                                 .lock_linux()
@@ -1706,6 +1754,32 @@ impl Syscall<'_> {
         Ok(())
     }
 
+    /// The flags and control messages of a `sendmsg` to a family that
+    /// takes some of its own ([`Socket::send_control`]: RDS), before the
+    /// bytes are gathered, as `rds_sendmsg` checks them.
+    fn family_send_control(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        hdr: &MsgHdr,
+        flags: usize,
+    ) -> LxResult<()> {
+        let socket = file_like.as_socket()?;
+        if socket.so_domain() != Some(RDS_DOMAIN) {
+            return Ok(());
+        }
+        let cmsgs = if scm_control_action(
+            self.cmsg_layout(),
+            hdr.msg_control.is_null(),
+            hdr.msg_controllen,
+        )? {
+            let ctrl = hdr.msg_control.read_array(hdr.msg_controllen)?;
+            control_messages(self.cmsg_layout(), &ctrl)?
+        } else {
+            Vec::new()
+        };
+        socket.send_control(flags, &cmsgs).map(|_| ())
+    }
+
     /// transmit a message to another socket
     pub async fn sys_sendto(
         &mut self,
@@ -1752,6 +1826,12 @@ impl Syscall<'_> {
         // space)); reporting `len` regardless makes the caller believe bytes it
         // never sent were delivered, silently truncating the stream.
         Self::refuse_unix_oob(&file_like, flags)?;
+        if file_like.as_socket()?.so_domain() == Some(RDS_DOMAIN) {
+            file_like.as_socket()?.send_control(flags, &[])?;
+            if len > linux_object::net::rds::MAX_MSG {
+                return Err(LxError::EMSGSIZE);
+            }
+        }
         let mode = self.send_mode_for(&file_like, flags);
         // Copied into the kernel first, as `sendmsg` copies its iovecs: the
         // socket used to be handed a `'static` slice of the caller's memory,
@@ -1910,6 +1990,7 @@ impl Syscall<'_> {
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         Self::refuse_unix_oob(&file_like, flags)?;
         let sock_type = file_like.as_socket()?.socket_type();
+        self.family_send_control(&file_like, hdr, flags)?;
 
         // A message longer than the bounded kernel buffer is NOT an error on a
         // stream socket. `sendmsg` may return a short count exactly like
@@ -2291,8 +2372,10 @@ impl Syscall<'_> {
         debug!("sys_bind: fd:{} bind to {:?}", sockfd, endpoint);
         self.hunter_net_gate(NetDirection::In, &endpoint).await?;
         // `inet_bind`: a port below 1024 is for `CAP_NET_BIND_SERVICE`.
+        // Not `rds_bind`'s: an RDS port is no inet one.
         if let Endpoint::Ip(ip) = &endpoint {
             if (1..1024).contains(&ip.port)
+                && bind_socket.so_domain() != Some(RDS_DOMAIN)
                 && !self
                     .linux_process()
                     .capable(linux_object::process::CAP_NET_BIND_SERVICE)

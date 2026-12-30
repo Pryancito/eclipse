@@ -19,6 +19,10 @@ use crate::process::ProcessExt;
 
 /// `/proc/<pid>/cmdline` and `environ` out of the process's memory.
 mod arg_area;
+/// `/proc/config.gz`: the options of Linux's that Eclipse has.
+mod config_gz;
+mod sys_kernel_dirs;
+use sys_kernel_dirs::{ProcSysKernelRandomDirINode, ProcSysKernelSeccompDirINode};
 #[cfg(test)]
 mod comm_field_tests;
 #[cfg(test)]
@@ -93,9 +97,9 @@ mod seq_tests;
 mod stat_tests;
 /// `/proc/<pid>/status`, in its own file for the same reason.
 mod status;
-mod syscall;
 #[cfg(test)]
 mod sys_tests;
+mod syscall;
 mod yama_sysctl;
 
 mod fixed_files;
@@ -109,7 +113,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 68] = [
+const PROC_ROOT_STATIC: [&str; 69] = [
     "net",
     "devices",
     "hung",
@@ -137,6 +141,7 @@ const PROC_ROOT_STATIC: [&str; 68] = [
     "interrupts",
     "sys",
     "version",
+    "config.gz",
     "perf",
     "hunter",
     "hunter_scan",
@@ -531,7 +536,10 @@ pub(crate) fn thread_comm_unlocked(proc: &Process, thread: &Arc<Thread>) -> Stri
         .filter(|c| !c.is_empty())
         .map(|c| set_comm(&c))
         .unwrap_or_else(|| {
-            let path = proc.try_linux().map(|l| l.exe_path_leaf()).unwrap_or_default();
+            let path = proc
+                .try_linux()
+                .map(|l| l.exe_path_leaf())
+                .unwrap_or_default();
             if path.is_empty() {
                 exec_comm(&proc.name())
             } else {
@@ -1026,6 +1034,7 @@ impl INode for ProcRootINode {
             "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),
             "version" => Ok(PROC_VERSION.clone()),
+            "config.gz" => Ok(Arc::new(config_gz::ProcConfigGzINode)),
             "perf" => Ok(PROC_PERF_DIR.clone()),
             "hunter" => Ok(PROC_HUNTER.clone()),
             "hunter_scan" => Ok(PROC_HUNTER_SCAN.clone()),
@@ -2091,10 +2100,10 @@ impl INode for ProcSysKernelDirINode {
                     crate::bpf::set_unprivileged_disabled(v).map_err(|_| FsError::InvalidParam)
                 },
             })),
-            // No taint source exists here: LTP reads it to catch kernel warnings.
+            // `D` per contained oops, `W` per warning (`kernel_hal::taint`).
             "tainted" => Ok(Arc::new(ProcSysValueINode(ProcSeqINode {
                 inode: 321,
-                generate: || "0\n".into(),
+                generate: || format!("{}\n", kernel_hal::taint::get()),
             }))),
             _ => ipc_sysctl::find(name)
                 .or_else(|| coredump_sysctl::find(name))
@@ -2130,100 +2139,6 @@ impl INode for ProcSysKernelDirINode {
                 .or_else(|| coredump_sysctl::name(id - 21 - ipc_sysctl::FILES.len()))
                 .map(String::from)
                 .ok_or(FsError::EntryNotFound),
-        }
-    }
-}
-
-/// `/proc/sys/kernel/random` — `boot_id` (stable for this boot; D-Bus and
-/// systemd-alikes use it to tell boots apart) and `uuid` (fresh per read).
-struct ProcSysKernelRandomDirINode;
-
-impl INode for ProcSysKernelRandomDirINode {
-    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
-        Ok(0)
-    }
-    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
-    }
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-            hangup: false,
-        })
-    }
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(59, 0))
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        crate::fs::procfs::proc_fs()
-    }
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
-        match name {
-            "." => Ok(PROC_SYS_KERNEL_RANDOM_DIR.clone()),
-            ".." => Ok(PROC_SYS_KERNEL_DIR.clone()),
-            "boot_id" => Ok(PROC_SYS_BOOT_ID.clone()),
-            "uuid" => Ok(PROC_SYS_UUID.clone()),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-    fn get_entry(&self, id: usize) -> Result<String> {
-        match id {
-            0 => Ok(".".into()),
-            1 => Ok("..".into()),
-            2 => Ok("boot_id".into()),
-            3 => Ok("uuid".into()),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-}
-
-/// `/proc/sys/kernel/seccomp` — `actions_avail`, what a filter may answer.
-/// No `actions_logged`: nothing chooses here what is written down.
-struct ProcSysKernelSeccompDirINode;
-
-impl INode for ProcSysKernelSeccompDirINode {
-    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
-        Ok(0)
-    }
-    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
-    }
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-            hangup: false,
-        })
-    }
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(114, 0))
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        crate::fs::procfs::proc_fs()
-    }
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
-        match name {
-            "." => Ok(PROC_SYS_KERNEL_SECCOMP_DIR.clone()),
-            ".." => Ok(PROC_SYS_KERNEL_DIR.clone()),
-            "actions_avail" => Ok(PROC_SYS_SECCOMP_ACTIONS.clone()),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-    fn get_entry(&self, id: usize) -> Result<String> {
-        match id {
-            0 => Ok(".".into()),
-            1 => Ok("..".into()),
-            2 => Ok("actions_avail".into()),
-            _ => Err(FsError::EntryNotFound),
         }
     }
 }
