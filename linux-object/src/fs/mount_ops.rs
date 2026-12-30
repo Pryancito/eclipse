@@ -365,9 +365,14 @@ pub fn mount_fs(
     // `/proc` does not have, is a mount of its own too.
     let new_proc =
         fstype == "proc" && (target_norm != "/proc" || super::procfs::ViewOptions::wanted(data));
+    // A sysfs anywhere but `/sys` is a mount of its own over the same
+    // tree, so what is mounted inside it stays its own (gVisor's
+    // LockedMountStopsOverlayOfSysfs puts a tmpfs on `<it>/kernel`).
+    let new_sysfs = fstype == "sysfs" && target_norm != "/sys";
     if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
         || new_devpts
-        || new_proc)
+        || new_proc
+        || new_sysfs)
         && resolve_in(&ns, &target_norm).is_ok()
     {
         mount_pseudo_in(
