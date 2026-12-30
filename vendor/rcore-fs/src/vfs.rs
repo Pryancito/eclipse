@@ -246,6 +246,16 @@ pub trait INode: Any + Sync + Send {
         None
     }
 
+    /// Whether a store through a shared mapping into the page at `offset`
+    /// can be given room on the volume when it is written back: Linux's
+    /// `page_mkwrite`, which a filesystem that writes shared data elsewhere
+    /// (a reflinked extent) fails with `ENOSPC` on a full volume, and the
+    /// store is then `SIGBUS` (xfstests generic/173). `true` (the default)
+    /// for one where a page written back always has its place.
+    fn may_write_page(&self, _offset: usize) -> bool {
+        true
+    }
+
     /// The extended attributes a filesystem keeps itself (a tmpfs keeps them
     /// in memory beside the inode, as `simple_xattr` does): `None` (the
     /// default) is a filesystem without them. The caller has judged the

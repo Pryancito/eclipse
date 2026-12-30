@@ -1131,6 +1131,18 @@ impl INode for BtrfsMountINode {
         })
     }
 
+    /// `page_mkwrite`: a store through a shared mapping into a reflinked
+    /// range needs new room, and on a full volume there is none: `SIGBUS`
+    /// (generic/173). Answered `true` when it cannot be asked, and when the
+    /// volume is busy: the fault may come from a copy made with it held.
+    fn may_write_page(&self, offset: usize) -> bool {
+        let Some(mut fs) = self.fs.inner.try_lock() else {
+            return true;
+        };
+        self.fs.reap(&mut fs);
+        fs.can_store(self.ino, offset as u64, 4096).unwrap_or(true)
+    }
+
     /// `FALLOC_FL_PUNCH_HOLE` frees the range's extents (generic/539);
     /// what the volume cannot cut is left to the caller's zeros.
     fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>> {

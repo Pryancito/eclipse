@@ -1386,6 +1386,10 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
         Some(size.saturating_sub(self.file_offset))
     }
 
+    fn may_write(&self, offset: usize) -> bool {
+        self.inode.may_write_page(self.file_offset.saturating_add(offset))
+    }
+
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {
         self.fill_range_checked(offset, buf);
     }
