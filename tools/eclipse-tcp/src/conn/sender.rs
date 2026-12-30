@@ -896,6 +896,11 @@ impl Conn {
 
     /// `tcp_update_pacing_rate`, bytes a second.
     fn pacing_rate(&self) -> u64 {
+        self.pacing_rate_at(self.book.packets_out())
+    }
+
+    /// [`pacing_rate`](Self::pacing_rate) with `packets_out` segments out.
+    fn pacing_rate_at(&self, packets_out: u32) -> u64 {
         let srtt = self.rtt.srtt8 >> 3;
         if srtt == 0 {
             return 0;
@@ -906,21 +911,22 @@ impl Conn {
             120
         };
         let mss = self.send_mss() as u64;
-        mss * self.cwnd.max(self.book.packets_out()) as u64 * 1_000_000 * ratio / 100 / srtt
+        mss * self.cwnd.max(packets_out) as u64 * 1_000_000 * ratio / 100 / srtt
     }
 
     /// How many segments the next GSO packet of new data may carry
     /// (`tcp_cwnd_test` and `tcp_tso_autosize`): what Linux would hand
     /// the device as one packet, and mark PSH on.
-    pub(super) fn gso_cap(&self) -> usize {
-        let in_flight = self.book.in_flight();
+    /// It is worked out with `in_flight` segments in flight and
+    /// `packets_out` out: as they were before the segments sent since.
+    pub(super) fn gso_cap_at(&self, in_flight: u32, packets_out: u32) -> usize {
         let quota = (self.cwnd >> 1)
             .max(1)
             .min(self.cwnd.saturating_sub(in_flight))
             .max(1);
         // `sk_gso_max_size`: the device's 64 KiB less `MAX_TCP_HEADER`.
         const GSO_MAX: u64 = 65536 - 321;
-        let mut bytes = self.pacing_rate() >> 10;
+        let mut bytes = self.pacing_rate_at(packets_out) >> 10;
         let r = self.book.min_rtt_us >> 9;
         if r < 32 {
             bytes += GSO_MAX >> r;

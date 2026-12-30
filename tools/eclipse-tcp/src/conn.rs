@@ -540,14 +540,16 @@ impl Conn {
     /// is made (with the connection, for [`payload_of`](Self::payload_of))
     /// instead of all of them in a vector: one segment held back to know
     /// whether it ends a run, which gets the PSH. A run is as long as
-    /// Linux's GSO packet would be ([`gso_cap`](Self::gso_cap)).
+    /// Linux's GSO packet would be ([`gso_cap_at`](Self::gso_cap_at)).
     pub fn output_each(&mut self, now: Instant, mut f: impl FnMut(&Conn, &Out)) {
         let mss = self.send_mss() as usize;
         let mut pending: Option<Out> = None;
         let (mut run, mut bytes, mut made, mut cap) = (0usize, 0usize, 0usize, 1usize);
         let mut held_fresh = false;
         loop {
-            let next_cap = self.gso_cap();
+            // What the cap of a run that begins with the next segment is:
+            // worked out only when one does.
+            let before = (self.book.in_flight(), self.book.packets_out());
             let max_before = self.snd_max;
             let Some(out) = self.output(now) else { break };
             // Only new data goes in GSO packets that say PSH: a segment
@@ -565,14 +567,14 @@ impl Conn {
                         }
                         run = 1;
                         bytes = out.len();
-                        cap = next_cap;
+                        cap = self.gso_cap_at(before.0, before.1);
                     }
                     f(self, &held);
                 }
                 None => {
                     run = 1;
                     bytes = out.len();
-                    cap = next_cap;
+                    cap = self.gso_cap_at(before.0, before.1);
                 }
             }
             pending = Some(out);
