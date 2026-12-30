@@ -476,8 +476,8 @@ impl Syscall<'_> {
 #[derive(Clone, Copy)]
 pub(super) struct Pick {
     group: u16,
-    addr: u64,
-    len: u32,
+    pub(super) addr: u64,
+    pub(super) len: u32,
     bid: u16,
     /// Its place in a buffer ring; `None` for a classic buffer.
     at: Option<u16>,

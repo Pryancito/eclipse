@@ -40,6 +40,7 @@ use zircon_object::task::Thread;
 
 mod bufs;
 mod register;
+mod waitid;
 mod worker;
 use bufs::*;
 use register::*;
@@ -1405,7 +1406,13 @@ impl Syscall<'_> {
         if sqe.flags() & IOSQE_BUFFER_SELECT != 0
             && !matches!(
                 opcode,
-                op::READ | op::READV | op::RECV | op::RECVMSG | op::READ_MULTISHOT | op::SEND
+                op::READ
+                    | op::READV
+                    | op::RECV
+                    | op::RECVMSG
+                    | op::READ_MULTISHOT
+                    | op::SEND
+                    | op::WAITID
             )
         {
             return Err(LxError::EINVAL);
@@ -2621,34 +2628,7 @@ impl Syscall<'_> {
             }
             op::POLL_ADD => self.issue_poll(ring, req, inline).await,
             op::TIMEOUT => self.issue_timeout(ring, req).await,
-            op::WAITID => {
-                // `io_waitid_prep`: no `waitid_flags` (nor the fields it
-                // does not use).
-                if opf != 0 || addr != 0 || sqe.buf_index() != 0 || sqe.addr3() != 0 {
-                    return Issued::Done(neg(LxError::EINVAL), 0);
-                }
-                let r = self
-                    .sys_waitid(
-                        sqe.len() as i32,
-                        sqe.fd() as usize,
-                        addr2.into(),
-                        sqe.file_index(),
-                        0.into(),
-                    )
-                    .await;
-                // `io_waitid_finish` copies the siginfo out whatever the
-                // answer: a failed wait leaves `si_signo`, `si_code`,
-                // `si_pid`, `si_uid` and `si_status` zero.
-                if let Err(e) = r {
-                    if e != LxError::EFAULT && addr2 != 0 {
-                        let mut si = UserOutPtr::<u8>::from(addr2);
-                        if si.write_array(&[0u8; 28]).is_err() {
-                            return Issued::Done(neg(LxError::EFAULT), 0);
-                        }
-                    }
-                }
-                done(r.map(|_| 0))
-            }
+            op::WAITID => self.issue_waitid(ring, req).await,
             op::FUTEX_WAITV => {
                 // `struct futex_waitv` array at `addr`, `len` of them; no
                 // `futex_flags`. Completes with the index of the one woken.
