@@ -21,6 +21,7 @@ pub(crate) mod inotify_hooks;
 pub(crate) mod io_count;
 pub(crate) mod io_uring;
 mod lease;
+mod dm;
 mod loopdev;
 mod openat2;
 mod tmpfile;

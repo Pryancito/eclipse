@@ -279,10 +279,18 @@ pub(crate) fn open_filesystem(
     data: &str,
 ) -> LxResult<Arc<dyn FileSystem>> {
     match fstype {
+        // Linux's btrfs has no DAX: `dax` is an option it does not know
+        // (generic/470 then knows it cannot test MAP_SYNC on it).
+        "btrfs" if data.split(',').any(is_dax) => Err(LxError::EINVAL),
         "btrfs" => open_btrfs(&backend, read_only).map_err(LxError::from),
         "eclipsefs" => open_eclipsefs(&backend, read_only, data).map_err(LxError::from),
         _ => Err(LxError::ENODEV),
     }
+}
+
+/// `dax` or `dax=...`, a mount option.
+fn is_dax(option: &str) -> bool {
+    option.trim().split('=').next() == Some("dax")
 }
 
 /// Pseudo-filesystems the Eclipse kernel already provides (procfs at `/proc`,
@@ -609,6 +617,13 @@ fn mount_fs_in(
     }
 
     let source_inode = proc.lookup_inode(source)?;
+    // A disk a device-mapper table sits on is held by it: `EBUSY`, as
+    // Linux's exclusive claim answers.
+    if let Ok(m) = source_inode.metadata() {
+        if m.type_ == FileType::BlockDevice && super::dm::claimed(m.rdev) {
+            return Err(LxError::EBUSY);
+        }
+    }
     // btrfs and EclipseFS are served by a process (`eclipse-btrfs`,
     // `eclipse-eclipsefs`) too. ENODEV is the helper saying the kernel's
     // own code is the volume's: no helper, a volume its server does not
@@ -1803,13 +1818,30 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
                 .into_iter()
                 .chain(holder.mounted_inner_fs())
                 .collect();
-            super::file::writeback::before_umount(&fss, flags & MNT_FORCE != 0)?;
-            if flags & MNT_FORCE != 0 {
-                holder.force_umount()
-            } else {
-                holder.umount()
+            // The path cache pins the inodes it found, and those are what
+            // keeps a file's cache from going with the mount: drop it now,
+            // not at its next use, or the filesystem (and the disk it
+            // holds: a mapped device could not be removed) outlives the
+            // umount until memory runs short.
+            super::dcache::forget_where(&|_| true);
+            // A write that the device refuses is lost, and the mount goes
+            // all the same: Linux's `generic_shutdown_super` cannot fail, and
+            // a disk that answers EIO (a dm-error or dm-flakey table, a disk
+            // that died) must not keep its filesystem mounted for good
+            // (generic/475, 484, 753).
+            if let Err(e) = super::file::writeback::before_umount(&fss, false) {
+                warn!("umount {}: writeback failed ({:?}), lost", target, e);
+                super::file::writeback::before_umount(&fss, true)?;
             }
-            .map_err(LxError::from)?;
+            let gone = match flags & MNT_FORCE != 0 {
+                true => holder.force_umount(),
+                false => holder.umount(),
+            };
+            if let Err(e) = gone {
+                warn!("umount {}: sync failed ({:?}), lost", target, e);
+                holder.force_umount().map_err(LxError::from)?;
+            }
+            super::file::writeback::forget_unmounted(&fss);
             // A lazy unmount leaves the filesystem to what holds it, and a
             // mount of the disk meanwhile finds it, as `sget` finds a live
             // superblock.
