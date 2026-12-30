@@ -1559,6 +1559,9 @@ struct LinuxProcessInner {
     /// has registered, as `GET_REGISTRATIONS` answers them: kept by `fork`
     /// (the mm is copied) and dropped by `execve` (`membarrier_exec_mmap`).
     membarrier: u32,
+    /// io_uring restrictions of the task (`IORING_REGISTER_RESTRICTIONS` with
+    /// no ring): every ring it creates starts with them; kept by fork and exec.
+    io_uring_restrict: Option<Arc<crate::fs::io_uring::Restrictions>>,
     /// Signal actions, shared by `clone(CLONE_SIGHAND)` (`sighand_struct`).
     signal_actions: Arc<Mutex<SignalActions>>,
     /// Process-directed signals that every thread currently has blocked.
@@ -2218,6 +2221,39 @@ impl LinuxProcess {
         let mut inner = self.inner.lock();
         inner.membarrier |= cmds;
         inner.membarrier
+    }
+
+    /// The task's io_uring restrictions, if it registered any.
+    pub fn io_uring_restrict(&self) -> Option<Arc<crate::fs::io_uring::Restrictions>> {
+        self.inner.lock().io_uring_restrict.clone()
+    }
+
+    /// Set them, once: `EPERM` if they are set already.
+    pub fn set_io_uring_restrict(&self, r: crate::fs::io_uring::Restrictions) -> LxResult<()> {
+        let mut inner = self.inner.lock();
+        if inner.io_uring_restrict.is_some() {
+            return Err(LxError::EPERM);
+        }
+        inner.io_uring_restrict = Some(Arc::new(r));
+        Ok(())
+    }
+
+    /// Change them, starting from none (`IORING_REGISTER_BPF_FILTER` with
+    /// no ring): the change goes into a copy, so a child that shares them
+    /// keeps its own.
+    pub fn update_io_uring_restrict(
+        &self,
+        f: impl FnOnce(&mut crate::fs::io_uring::Restrictions) -> LxResult<()>,
+    ) -> LxResult<()> {
+        let mut inner = self.inner.lock();
+        let mut r = inner
+            .io_uring_restrict
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        f(&mut r)?;
+        inner.io_uring_restrict = Some(Arc::new(r));
+        Ok(())
     }
 
     /// Get lowest free fd
@@ -4972,6 +5008,7 @@ impl LinuxProcessInner {
             keep_caps: self.keep_caps,
             securebits: self.securebits,
             membarrier: self.membarrier,
+            io_uring_restrict: self.io_uring_restrict.clone(),
             // shmat(2): the attachments come along with the copied address
             // space, so the child must be able to `shmdt` them. Without the
             // record it cannot, and the mapping stays for the child's life.

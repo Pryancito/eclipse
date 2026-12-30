@@ -87,6 +87,50 @@ impl BlockDev {
             || READ_ONLY_DISKS.lock().contains(&self.name)
     }
 
+    /// `bdev_read_only`: read-only by `BLKROSET`, or a loop device bound
+    /// read-only.
+    pub fn read_only(&self) -> bool {
+        self.is_read_only()
+    }
+
+    /// `BLKROSET`, which the caller has checked `CAP_SYS_ADMIN` for.
+    pub fn set_policy_read_only(&self, ro: bool) {
+        let mut disks = READ_ONLY_DISKS.lock();
+        match ro {
+            true => disks.insert(self.name.clone()),
+            false => disks.remove(&self.name),
+        };
+    }
+
+    /// `BLOCK_URING_CMD_DISCARD` of `len` bytes from byte `start`
+    /// (`blkdev_cmd_discard`), on a node opened for writing if
+    /// `writable`. Only a loop device discards, by punching a hole in its
+    /// backing file as Linux's loop driver does; every other disk here
+    /// has no discard to give and says EOPNOTSUPP, as a disk with no
+    /// `max_discard_sectors` does.
+    pub fn discard(&self, writable: bool, start: u64, len: u64) -> crate::error::LxResult {
+        use crate::error::LxError;
+        let Some(dev) = self.looped.as_ref() else {
+            return Err(LxError::EOPNOTSUPP);
+        };
+        if !writable {
+            return Err(LxError::EBADF);
+        }
+        if self.read_only() {
+            return Err(LxError::EPERM);
+        }
+        // `blk_validate_byte_range`: whole logical blocks, inside the disk.
+        let lbs = device_block_size(&self.block) as u64;
+        let size = (self.block.block_count() as u64).saturating_mul(512);
+        if (start | len) & (lbs - 1) != 0 || start.checked_add(len).is_none_or(|e| e > size) {
+            return Err(LxError::EINVAL);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        dev.discard(start, len)
+    }
+
     /// The loop device behind this node, if it is one.
     pub fn loop_device(&self) -> Option<Arc<LoopBlock>> {
         self.looped.clone()

@@ -47,6 +47,12 @@ pub mod uapi {
     /// 16-byte CQEs, with 32-byte ones (`IORING_CQE_F_32`) where a request
     /// has more to say.
     pub const IORING_SETUP_CQE_MIXED: u32 = 1 << 18;
+    /// 64-byte SQEs, with 128-byte ops (`NOP128`, `URING_CMD128`) taking
+    /// two slots.
+    pub const IORING_SETUP_SQE_MIXED: u32 = 1 << 19;
+    /// Each submission takes its SQEs from slot 0, head and tail unused
+    /// (`NO_SQARRAY` only, not with SQPOLL).
+    pub const IORING_SETUP_SQ_REWIND: u32 = 1 << 20;
     /// The setup flags this kernel takes. `NO_MMAP` (rings in the caller's
     /// memory) and the hybrid/mixed-size ones are refused with `EINVAL`, as
     /// a kernel older than them refuses them.
@@ -67,7 +73,9 @@ pub mod uapi {
         | IORING_SETUP_REGISTERED_FD_ONLY
         | IORING_SETUP_NO_SQARRAY
         | IORING_SETUP_NO_MMAP
-        | IORING_SETUP_CQE_MIXED;
+        | IORING_SETUP_CQE_MIXED
+        | IORING_SETUP_SQE_MIXED
+        | IORING_SETUP_SQ_REWIND;
 
     pub const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
     pub const IORING_FEAT_NODROP: u32 = 1 << 1;
@@ -491,6 +499,12 @@ pub struct Cqe {
 #[derive(Clone, Copy)]
 pub struct Sqe(pub [u8; 128]);
 
+/// The 128-byte ops (`io_issue_def.is_128`): `IORING_OP_NOP128` and
+/// `IORING_OP_URING_CMD128`.
+pub fn is_128_op(opcode: u8) -> bool {
+    matches!(opcode, 63 | 64)
+}
+
 impl core::fmt::Debug for Sqe {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
@@ -602,6 +616,9 @@ pub struct Inflight {
     pub seq: u64,
     /// The worker has started it, or it is over: see [`Inflight::arm`].
     pub armed: AtomicBool,
+    /// It is being carried out on a worker and cannot be taken off a queue
+    /// (a copy under way): a cancel asks it to stop and answers `-EALREADY`.
+    pub running: AtomicBool,
     /// The process that submitted it.
     pub owner: u64,
     /// It was sent to the workers by `IOSQE_ASYNC` (Linux's io-wq), and not
@@ -696,6 +713,11 @@ pub struct Worker {
     pub alive: AtomicBool,
     /// The id of its thread, for tests and `/proc`.
     pub tid: AtomicU64,
+    /// Submissions of several requests in progress: the worker takes what
+    /// they hand over only once each is done, so that the requests of one
+    /// `io_uring_enter` start together and in order, as Linux's task work
+    /// runs them.
+    pub hold: AtomicU32,
 }
 
 /// A registered buffer (`IORING_REGISTER_BUFFERS`): a range of the process's
@@ -792,6 +814,27 @@ pub struct Restrictions {
     pub sqe_op: [bool; 256],
     pub sqe_flags_allowed: u8,
     pub sqe_flags_required: u8,
+    /// SQEs are restricted (`IO_RING_F_OP_RESTRICTED`).
+    pub op_registered: bool,
+    /// Registrations are (`IO_RING_F_REG_RESTRICTED`).
+    pub reg_registered: bool,
+    /// From the task (`IO_RING_F_RESTRICT_INHERITED`): they hold while the
+    /// ring is still disabled too.
+    pub inherited: bool,
+    /// `IORING_REGISTER_BPF_FILTER`: the filters of each opcode; empty
+    /// until one is registered. A copy shares the programs, and what is
+    /// added to one copy (a child's, a ring's) is not in the others
+    /// (`io_bpf_filter_cow`).
+    pub bpf: Vec<OpFilter>,
+}
+
+/// The classic-BPF filters of one opcode, newest first, and whether
+/// `IO_URING_BPF_FILTER_DENY_REST` closed it (`dummy_filter`), which still
+/// denies after any filter put on it later.
+#[derive(Debug, Clone, Default)]
+pub struct OpFilter {
+    pub progs: Vec<Arc<[crate::seccomp::Insn]>>,
+    pub deny: bool,
 }
 
 impl Default for Restrictions {
@@ -801,6 +844,10 @@ impl Default for Restrictions {
             sqe_op: [false; 256],
             sqe_flags_allowed: 0,
             sqe_flags_required: 0,
+            op_registered: false,
+            reg_registered: false,
+            inherited: false,
+            bpf: Vec::new(),
         }
     }
 }
@@ -931,6 +978,10 @@ pub struct Ring {
     pub buf_rings: Mutex<BTreeMap<u16, BufRing>>,
     pub personalities: Mutex<BTreeMap<u16, crate::process::SavedCreds>>,
     pub restrictions: Mutex<Option<Restrictions>>,
+    /// The parameter region (`IORING_REGISTER_MEM_REGION`), in the process's
+    /// memory: its address and size, and whether it holds the registered
+    /// wait arguments (`IORING_MEM_REGION_REG_WAIT_ARG`).
+    pub param_region: Mutex<Option<(usize, usize, bool)>>,
     pub enabled: AtomicBool,
     /// `IORING_SETUP_SINGLE_ISSUER`: the one thread that may submit
     /// (`submitter_task`), 0 until it is known.
@@ -939,6 +990,11 @@ pub struct Ring {
     pub inflight: Mutex<BTreeMap<u64, Arc<Inflight>>>,
     /// Requests deferred behind an `IOSQE_IO_DRAIN` one, oldest first.
     pub drain: Mutex<VecDeque<Job>>,
+    /// The files a hashed request (`io_wq_hash_work`: a copy into a regular
+    /// file) is running on: one at a time for each, the rest queued, and
+    /// `hash_free` told when one ends.
+    pub hashed: Mutex<alloc::collections::BTreeSet<usize>>,
+    pub hash_free: Notify,
     /// A drain inside a link drains the request after that link too.
     pub drain_next: AtomicBool,
     pub workers: Mutex<BTreeMap<u64, Arc<Worker>>>,
@@ -1012,11 +1068,14 @@ impl Ring {
             buf_rings: Mutex::new(BTreeMap::new()),
             personalities: Mutex::new(BTreeMap::new()),
             restrictions: Mutex::new(None),
+            param_region: Mutex::new(None),
             enabled: AtomicBool::new(flags & IORING_SETUP_R_DISABLED == 0),
             submitter: AtomicU64::new(0),
             next_seq: AtomicU64::new(1),
             inflight: Mutex::new(BTreeMap::new()),
             drain: Mutex::new(VecDeque::new()),
+            hashed: Mutex::new(alloc::collections::BTreeSet::new()),
+            hash_free: Notify::default(),
             drain_next: AtomicBool::new(false),
             workers: Mutex::new(BTreeMap::new()),
             iowq_max: Mutex::new([0, 0]),
@@ -1153,11 +1212,21 @@ impl Ring {
     pub fn take_sqes_at(&self, max: u32) -> Vec<(u32, Sqe)> {
         let mut head = self.sq_head.lock();
         let g = self.regs();
-        let tail = self.word(SQ_TAIL).load(Ordering::Acquire);
-        let n = tail.wrapping_sub(*head).min(max).min(g.layout.sq_entries);
+        let rewind = self.flags & IORING_SETUP_SQ_REWIND != 0;
+        if rewind {
+            *head = 0;
+        }
+        let n = if rewind {
+            max.min(g.layout.sq_entries)
+        } else {
+            let tail = self.word(SQ_TAIL).load(Ordering::Acquire);
+            tail.wrapping_sub(*head).min(max).min(g.layout.sq_entries)
+        };
         let mut out = Vec::with_capacity(n as usize);
         let mask = g.layout.sq_entries - 1;
-        for _ in 0..n {
+        let mut taken = 0;
+        while taken < n {
+            taken += 1;
             let slot = *head & mask;
             let idx = match g.layout.sq_array {
                 Some(arr) => g
@@ -1174,9 +1243,28 @@ impl Ring {
             let mut sqe = Sqe([0; 128]);
             let size = g.layout.sqe_size;
             g.sqes.read(idx as usize * size, &mut sqe.0[..size]);
+            if size == 64 && is_128_op(sqe.opcode()) {
+                // `io_init_req`: two slots in a row, and two entries of the
+                // submission. One that cannot have them fails with
+                // `-EINVAL` (an opcode no kernel has) and takes one entry.
+                if self.flags & IORING_SETUP_SQE_MIXED == 0
+                    || idx >= g.layout.sq_entries - 1
+                    || taken >= n
+                {
+                    sqe.0[0] = u8::MAX;
+                } else {
+                    g.sqes.read((idx as usize + 1) * size, &mut sqe.0[64..]);
+                    *head = head.wrapping_add(1);
+                    taken += 1;
+                }
+            }
             out.push((*head, sqe));
         }
-        self.word(SQ_HEAD).store(*head, Ordering::Release);
+        if rewind {
+            *head = 0;
+        } else {
+            self.word(SQ_HEAD).store(*head, Ordering::Release);
+        }
         drop(head);
         if n > 0 {
             self.sq_moved.notify();

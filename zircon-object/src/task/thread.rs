@@ -735,8 +735,17 @@ struct ThreadInner {
     suspend_count: usize,
     /// The waker of task when suspending.
     waker: Option<Waker>,
-    /// A token used to kill blocking thread
-    killer: Option<Sender<()>>,
+    /// The tokens that kill the thread's blocking waits, one for each
+    /// [`Thread::blocking_run`] in progress. More than one runs at a time on
+    /// a thread that serves several waits at once (an io_uring worker): a
+    /// single slot let each new wait drop the one before's token, and a
+    /// dropped token is a kill (`STOP`, ESRCH) for the wait that held it.
+    killers: alloc::vec::Vec<(u64, Sender<()>)>,
+    /// Names the next wait's entry in `killers`.
+    kill_seq: u64,
+    /// The state the first of the waits in `killers` found the thread in,
+    /// put back when the last of them ends.
+    blocked_from: Option<ThreadState>,
     /// Thread state
     ///
     /// NOTE: This variable will never be `Suspended`. On suspended, the
@@ -1421,7 +1430,11 @@ impl Thread {
                 // Already dying: only the killer, and only for a kill.
                 (
                     None,
-                    if killed { inner.killer.take() } else { None },
+                    if killed {
+                        core::mem::take(&mut inner.killers)
+                    } else {
+                        alloc::vec::Vec::new()
+                    },
                     false,
                     false,
                 )
@@ -1445,13 +1458,18 @@ impl Thread {
                 }
                 inner.change_state(ThreadState::Dying, &self.base);
                 // For a blocking thread, the killer is what gets it out.
-                (inner.waker.take(), inner.killer.take(), true, never_started)
+                (
+                    inner.waker.take(),
+                    core::mem::take(&mut inner.killers),
+                    true,
+                    never_started,
+                )
             }
         };
         if let Some(waker) = waker {
             waker.wake_by_ref();
         }
-        if let Some(killer) = killer {
+        for (_, killer) in killer {
             // It's ok to ignore the error since the other end could be closed
             killer.send(()).ok();
         }
@@ -1942,27 +1960,32 @@ impl CurrentThread {
         F: Future<Output = FT> + Unpin,
         FT: IntoResult<T>,
     {
-        let (old_state, killed) = {
+        let (id, killed) = {
             let mut inner = self.lock_inner();
             if inner.state() == ThreadState::Dying {
                 return Err(ZxError::STOP);
             }
+            // Kept between waits (`swap_remove` keeps the capacity): only a
+            // thread's first wait, or its first second-at-once, allocates.
+            if inner.killers.try_reserve(1).is_err() {
+                return Err(ZxError::NO_MEMORY);
+            }
             let (sender, receiver) = channel();
-            inner.killer = Some(sender);
-            let old_state = inner.state;
+            let id = inner.kill_seq;
+            inner.kill_seq = id.wrapping_add(1);
+            inner.killers.push((id, sender));
+            if inner.blocked_from.is_none() {
+                inner.blocked_from = Some(inner.state);
+            }
             inner.change_state(state, &self.base);
-            (old_state, receiver)
+            (id, receiver)
         };
         // Put back on every way out, a drop of this future in mid-wait
         // included: a caller that races the wait against something else
         // (`interruptible()` around a Zircon syscall made through the Linux
         // gateway) drops it when the other side wins, and the thread was
         // left in `state` for good, with a killer nobody would answer.
-        let _restore = BlockingRunRestore {
-            thread: self,
-            state,
-            old_state,
-        };
+        let _restore = BlockingRunRestore { thread: self, id };
         let mut future = future.fuse();
         let ret = if let Some(cancel_token) = cancel_token {
             select_biased! {
@@ -2111,38 +2134,48 @@ impl CurrentThread {
                 return Err(ZxError::STOP);
             }
             let (sender, receiver) = channel::<()>();
-            inner.killer = Some(sender);
-            receiver
+            let id = inner.kill_seq;
+            inner.kill_seq = id.wrapping_add(1);
+            inner.killers.push((id, sender));
+            (id, receiver)
         };
-        select_biased! {
+        let (id, killed) = killed;
+        let ret = select_biased! {
             ret = future.fuse() => ret.into_result(),
             _ = killed.fuse() => Err(ZxError::STOP),
+        };
+        let mut inner = self.lock_inner();
+        if let Some(i) = inner.killers.iter().position(|(k, _)| *k == id) {
+            inner.killers.swap_remove(i);
         }
+        ret
     }
 }
 
-/// What [`Thread::blocking_run`] undoes when it ends, however it ends: the
-/// killer goes, and the thread is back in the state it was in before the
-/// wait, unless it started dying meanwhile.
+/// What [`Thread::blocking_run`] undoes when it ends, however it ends: its
+/// killer goes, and once no other wait is left the thread is back in the
+/// state it was in before the first, unless it started dying meanwhile.
 struct BlockingRunRestore<'a> {
     thread: &'a Thread,
-    state: ThreadState,
-    old_state: ThreadState,
+    id: u64,
 }
 
 impl Drop for BlockingRunRestore<'_> {
     fn drop(&mut self) {
         let mut inner = self.thread.lock_inner();
-        inner.killer = None;
+        if let Some(i) = inner.killers.iter().position(|(id, _)| *id == self.id) {
+            inner.killers.swap_remove(i);
+        }
+        if !inner.killers.is_empty() {
+            return;
+        }
+        let Some(old_state) = inner.blocked_from.take() else {
+            return;
+        };
         if inner.state() == ThreadState::Dying {
             return;
         }
-        // Only the wait's own state is put back: a drop is no place to
-        // panic, and anything else is a change this wait did not make.
-        debug_assert_eq!(inner.state, self.state);
-        if inner.state == self.state {
-            inner.change_state(self.old_state, &self.thread.base);
-        }
+        inner.change_state(old_state, &self.thread.base);
     }
 }
 

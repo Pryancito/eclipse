@@ -37,7 +37,22 @@ impl Syscall<'_> {
         if inode.downcast_ref::<LoopControl>().is_some() {
             return Some(loopdev::control_ioctl(request as u32, arg));
         }
-        let dev = inode.downcast_ref::<BlockDev>()?.loop_device()?;
+        let node = inode.downcast_ref::<BlockDev>()?;
+        // `BLKROSET`, `_IO(0x12, 93)`: any disk's read-only policy
+        // (`blkdev_roset`), for `CAP_SYS_ADMIN` only.
+        if request as u32 == 0x0000_125d {
+            let proc = self.linux_process();
+            if !proc.capable(linux_object::process::CAP_SYS_ADMIN) {
+                return Some(Err(LxError::EACCES));
+            }
+            let ro = match UserInPtr::<i32>::from(arg).read() {
+                Ok(v) => v,
+                Err(_) => return Some(Err(LxError::EFAULT)),
+            };
+            node.set_policy_read_only(ro != 0);
+            return Some(Ok(0));
+        }
+        let dev = node.loop_device()?;
         let proc = self.linux_process();
         loopdev::device_ioctl(
             &dev,

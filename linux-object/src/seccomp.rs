@@ -267,6 +267,13 @@ pub mod op {
 /// length, with an answer, having read nothing but [`Data`], its registers
 /// and scratch words it wrote.
 pub fn check(prog: &[Insn]) -> LxResult {
+    check_ctx(prog, DATA_LEN)
+}
+
+/// [`check`] for a program that reads a context of `ctx_len` bytes instead
+/// of a `struct seccomp_data`: io_uring's `struct io_uring_bpf_ctx`
+/// (`io_uring_check_cbpf_filter` allows the same instructions).
+pub fn check_ctx(prog: &[Insn], ctx_len: u32) -> LxResult {
     let len = prog.len();
     if len == 0 || len > MAX_INSNS {
         return Err(LxError::EINVAL);
@@ -274,7 +281,7 @@ pub fn check(prog: &[Insn]) -> LxResult {
     let target = |pc: usize, skip: usize| pc + 1 + skip < len;
     for (pc, i) in prog.iter().enumerate() {
         let ok = match i.code {
-            op::LD_W_ABS => i.k < DATA_LEN && i.k % 4 == 0,
+            op::LD_W_ABS => i.k < ctx_len && i.k % 4 == 0,
             op::LD_MEM | op::LDX_MEM | op::ST | op::STX => (i.k as usize) < MEM_WORDS,
             op::DIV_K => i.k != 0,
             op::LSH_K | op::RSH_K => i.k < 32,
@@ -369,7 +376,8 @@ fn check_scratch(prog: &[Insn]) -> LxResult {
 
 /// Run a program [`check`] accepted. Anything that could not happen in one
 /// is answered with the strictest answer, never with a panic.
-fn execute(prog: &[Insn], data: &[u32; DATA_WORDS]) -> u32 {
+fn execute(prog: &[Insn], data: &[u32]) -> u32 {
+    let data_len = (data.len() * 4) as u32;
     let (mut a, mut x) = (0u32, 0u32);
     let mut mem = [0u32; MEM_WORDS];
     let mut pc = 0usize;
@@ -382,8 +390,8 @@ fn execute(prog: &[Insn], data: &[u32; DATA_WORDS]) -> u32 {
                 Some(w) => a = *w,
                 None => return RET_KILL_PROCESS,
             },
-            op::LD_W_LEN => a = DATA_LEN,
-            op::LDX_W_LEN => x = DATA_LEN,
+            op::LD_W_LEN => a = data_len,
+            op::LDX_W_LEN => x = data_len,
             op::LD_IMM => a = k,
             op::LDX_IMM => x = k,
             op::LD_MEM => a = mem[k as usize % MEM_WORDS],
@@ -431,6 +439,11 @@ fn execute(prog: &[Insn], data: &[u32; DATA_WORDS]) -> u32 {
         }
     }
     RET_KILL_PROCESS
+}
+
+/// Run a program [`check_ctx`] accepted over the words of its context.
+pub fn run_ctx(prog: &[Insn], ctx: &[u32]) -> u32 {
+    execute(prog, ctx)
 }
 
 /// What the kernel does with a call.

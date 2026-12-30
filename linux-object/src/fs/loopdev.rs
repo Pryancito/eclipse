@@ -394,6 +394,18 @@ impl LoopBlock {
             .is_some_and(|b| b.flags & LO_FLAGS_READ_ONLY != 0)
     }
 
+    /// Discard `len` bytes from byte `start` of the device, a range its
+    /// node has checked: a hole punched in the backing file
+    /// (`lo_fallocate` with `FALLOC_FL_PUNCH_HOLE`), its cached pages
+    /// with it. A backing file that cannot punch has no discard
+    /// (EOPNOTSUPP).
+    pub fn discard(&self, start: u64, len: u64) -> LxResult {
+        let b = self.snapshot().ok_or(LxError::ENXIO)?;
+        let at = b.offset.checked_add(start).ok_or(LxError::EINVAL)?;
+        super::file::writeback::punch_cached(&b.file.inode, at as usize, len as usize)
+            .unwrap_or(Err(LxError::EOPNOTSUPP))
+    }
+
     /// The backing file's path, for `/sys/block/loopN/loop/backing_file`.
     pub fn backing_path(&self) -> Option<String> {
         self.state.lock().as_ref().map(|b| b.file.path.clone())
