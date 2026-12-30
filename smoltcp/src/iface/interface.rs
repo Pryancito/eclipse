@@ -1280,6 +1280,24 @@ impl<'a> InterfaceInner<'a> {
         handled_by_raw_socket
     }
 
+    /// Whether a raw socket claims what `ip_repr` carries, so that it is
+    /// left to that socket alone.
+    #[cfg(feature = "socket-tcp")]
+    fn claimed(sockets: &mut SocketSet, ip_repr: &IpRepr) -> bool {
+        #[cfg(feature = "socket-raw")]
+        {
+            sockets
+                .iter_mut()
+                .filter_map(RawSocket::downcast)
+                .any(|raw| raw.claims() && raw.accepts(ip_repr))
+        }
+        #[cfg(not(feature = "socket-raw"))]
+        {
+            let _ = (sockets, ip_repr);
+            false
+        }
+    }
+
     #[cfg(feature = "proto-ipv6")]
     fn process_ipv6<'frame, T: AsRef<[u8]> + ?Sized>(
         &mut self,
@@ -1345,6 +1363,8 @@ impl<'a> InterfaceInner<'a> {
                 ip_payload,
             ),
 
+            #[cfg(feature = "socket-tcp")]
+            IpProtocol::Tcp if Self::claimed(sockets, &ipv6_repr.into()) => Ok(None),
             #[cfg(feature = "socket-tcp")]
             IpProtocol::Tcp => self.process_tcp(cx, sockets, ipv6_repr.into(), ip_payload),
 
@@ -1478,6 +1498,8 @@ impl<'a> InterfaceInner<'a> {
                 self.process_udp(cx, sockets, ip_repr, handled_by_raw_socket, ip_payload)
             }
 
+            #[cfg(feature = "socket-tcp")]
+            IpProtocol::Tcp if Self::claimed(sockets, &ip_repr) => Ok(None),
             #[cfg(feature = "socket-tcp")]
             IpProtocol::Tcp => self.process_tcp(cx, sockets, ip_repr, ip_payload),
 

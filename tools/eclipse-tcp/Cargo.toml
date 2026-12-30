@@ -1,0 +1,19 @@
+[package]
+name = "eclipse-tcp"
+version = "0.1.0"
+edition = "2021"
+description = "Eclipse OS's TCP, as Linux has it: the engine the network stack process runs"
+
+# Standalone, like eclipse-netstack, which links it: userspace, not the
+# zCore bare-metal target. No I/O and no clock of its own: segments in,
+# segments out, the time given. That is what the tests drive.
+[workspace]
+
+[lib]
+name = "tcp"
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2

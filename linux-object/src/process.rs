@@ -799,6 +799,7 @@ impl NewChild for Process {
                             // when SIGCHLD is ignored.
                             child_event(&reaper);
                             if policy.autoreap {
+                                ptrace::take_died_traced(child.id());
                                 reaper_lp.forget_child(child.id());
                             } else {
                                 reaper_lp.record_child_exit_with(
@@ -865,6 +866,17 @@ pub struct WaitInterest {
     pub continued: bool,
     /// Which children the wait may see at all, by the signal they die with.
     pub children: WaitChildren,
+    /// `__WNOTHREAD`: only the children this thread forked (the calling
+    /// thread's own, whose `real_parent` it is), not its siblings'.
+    pub thread: Option<KoID>,
+}
+
+impl ReapedChild {
+    /// Whether a wait with `interest` sees this zombie at all.
+    fn seen_by(&self, interest: WaitInterest) -> bool {
+        interest.thread.is_none_or(|t| self.forker == t)
+            && (self.traced || interest.children.admits_clone_child(self.clone_child))
+    }
 }
 
 impl WaitInterest {
@@ -874,6 +886,7 @@ impl WaitInterest {
         stopped: false,
         continued: false,
         children: WaitChildren::Sigchld,
+        thread: None,
     };
 }
 
@@ -993,7 +1006,7 @@ pub async fn wait_child_reporting(
             let mut inner = proc.linux().inner.lock();
             if interest.exited {
                 if let Some(entry) = inner.reaped_children.get(&pid) {
-                    if !interest.children.admits_clone_child(entry.clone_child) {
+                    if !entry.seen_by(interest) {
                         return Err(LxError::ECHILD);
                     }
                     let (code, cpu, ruid) = (entry.code, entry.cpu, entry.ruid);
@@ -1009,7 +1022,7 @@ pub async fn wait_child_reporting(
             }
             inner.children.get(&pid).cloned().ok_or(LxError::ECHILD)?
         };
-        if !eligible_child(&child, interest) {
+        if !eligible_child(&child, interest, proc.id()) {
             return Err(LxError::ECHILD);
         }
         if interest.exited {
@@ -1095,11 +1108,11 @@ pub async fn wait_child_any_reporting(
             // Nor is a child of the kind the wait did not ask for
             // (`WaitChildren`).
             let has_candidate = inner.children.values().any(|c| {
-                pgid.is_none_or(|want| effective_pgid(c) == want) && eligible_child(c, interest)
+                pgid.is_none_or(|want| effective_pgid(c) == want)
+                    && eligible_child(c, interest, proc.id())
             }) || interest.exited
                 && inner.reaped_children.values().any(|entry| {
-                    pgid.is_none_or(|want| entry.pgid == want)
-                        && interest.children.admits_clone_child(entry.clone_child)
+                    pgid.is_none_or(|want| entry.pgid == want) && entry.seen_by(interest)
                 });
             if !has_candidate {
                 return Err(LxError::ECHILD);
@@ -1131,7 +1144,7 @@ fn scan_waitable_children(
             .iter()
             .find(|(&p, entry)| {
                 pgid.map(|want| entry.pgid == want).unwrap_or(true)
-                    && interest.children.admits_clone_child(entry.clone_child)
+                    && entry.seen_by(interest)
                     && !ptrace::death_held_from(p, proc.id())
             })
             .map(|(&p, entry)| (p, entry.code, entry.cpu, entry.ruid));
@@ -1149,7 +1162,7 @@ fn scan_waitable_children(
         .children
         .iter()
         .filter(|(_, c)| pgid.map(|want| effective_pgid(c) == want).unwrap_or(true))
-        .filter(|(_, c)| eligible_child(c, interest))
+        .filter(|(_, c)| eligible_child(c, interest, proc.id()))
         .map(|(&pid, c)| (pid, c.clone()))
         .collect();
     drop(inner);
@@ -5040,6 +5053,12 @@ struct ReapedChild {
     /// Whether it died with a signal other than `SIGCHLD`, which decides the
     /// waits that may see it ([`WaitChildren`]).
     clone_child: bool,
+    /// Whether it died traced by its parent: then every wait of its parent
+    /// sees it ([`ptrace::take_died_traced`]).
+    traced: bool,
+    /// The thread that forked it, or the one standing in for it, at death:
+    /// a `__WNOTHREAD` wait of another thread does not see it.
+    forker: KoID,
     /// The child object, kept only for its pid: the pid goes back to the
     /// pool when the object drops, and Linux hands a zombie's pid to no one
     /// until it is reaped. Let go of with the lock released, since the last

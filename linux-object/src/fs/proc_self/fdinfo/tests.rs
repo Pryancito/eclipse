@@ -48,10 +48,10 @@ fn info_of(proc: &Arc<Process>, file: Arc<dyn FileLike>) -> String {
 #[test]
 fn a_file_s_lines_are_its_offset_its_status_flags_and_its_inode() {
     let proc = a_process(7721);
-    let inode = RamFS::new()
-        .root_inode()
-        .create("f", FileType::File, 0o644)
-        .unwrap();
+    // Kept: the inode's `fs()` is a weak reference, and `fstat` asks it for
+    // the page-cache key once any test has mapped a file shared.
+    let fs = RamFS::new();
+    let inode = fs.root_inode().create("f", FileType::File, 0o644).unwrap();
     inode.write_at(0, b"0123456789").unwrap();
     let ino = inode.metadata().unwrap().inode;
     // The creation flags went into `F_GETFL` here; Linux keeps none of them.

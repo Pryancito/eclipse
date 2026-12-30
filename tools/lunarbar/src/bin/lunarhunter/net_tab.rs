@@ -9,7 +9,7 @@ use lunarbar::draw::GLYPH_W;
 use lunarbar::hunter_net::{NetTable, Verdict};
 use lunarbar::i18n::Key;
 
-use super::{fit, fit_left, Act, JobKind, Paint, Rect, Style, BTN_H, CRIT, OK, ROW_H, WARN};
+use super::{fit, fit_left, Act, JobKind, Paint, Rect, Style, BTN_H, ROW_H};
 
 /// A table with a little of everything, for `--dump` with no hunter.
 pub(super) const SAMPLE: &str = "hunter netmon\n\
@@ -33,7 +33,7 @@ pub(super) fn tab_network(g: &mut Paint, (x, y, w, h): Rect, sealed: bool) -> (R
     let st = g.st;
     let p = g.p;
     let Some(t) = &st.net else {
-        g.bold(st.lang.s(Key::hunt_net_no_network_monitor), x, y, CRIT);
+        g.bold(st.lang.s(Key::hunt_net_no_network_monitor), x, y, g.p.crit);
         g.text(
             st.lang.s(Key::hunt_net_no_netmon_proc_file),
             x,
@@ -47,7 +47,7 @@ pub(super) fn tab_network(g: &mut Paint, (x, y, w, h): Rect, sealed: bool) -> (R
     let gap = 10;
     let cw = (w - 3 * gap) / 4;
     let unexpected = t.unexpected();
-    let alert_c = if unexpected > 0 { CRIT } else { OK };
+    let alert_c = if unexpected > 0 { g.p.crit } else { g.p.ok };
     let stats = [
         (
             st.lang.s(Key::hunt_net_listening),
@@ -140,13 +140,13 @@ pub(super) fn tab_network(g: &mut Paint, (x, y, w, h): Rect, sealed: bool) -> (R
         let ry = cy + row as i32 * row_h;
         let ty = ry + (ROW_H - GLYPH_H) / 2 + 2;
         let (tag, c) = match s.verdict {
-            Verdict::Alert => (st.lang.s(Key::hunt_net_alert), CRIT),
-            Verdict::Listen => (st.lang.s(Key::hunt_net_listen), OK),
+            Verdict::Alert => (st.lang.s(Key::hunt_net_alert), g.p.crit),
+            Verdict::Listen => (st.lang.s(Key::hunt_net_listen), g.p.ok),
             Verdict::Connected => (st.lang.s(Key::hunt_net_connected), p.dim),
             Verdict::Idle => ("-", p.dim),
         };
         if s.verdict == Verdict::Alert {
-            g.cv.round_rect_a(x - 6, ry, w + 12, ROW_H + 4, 6, CRIT, 0.18);
+            g.cv.round_rect_a(x - 6, ry, w + 12, ROW_H + 4, 6, g.p.crit, 0.18);
         } else if row % 2 == 0 {
             g.cv.round_rect(x - 6, ry, w + 12, ROW_H + 4, 6, p.field);
         }
@@ -216,7 +216,7 @@ pub(super) fn tab_network(g: &mut Paint, (x, y, w, h): Rect, sealed: bool) -> (R
         );
         let sw = lunarbar::draw::Canvas::text_width(&s);
         if t.rules.len() <= 4 {
-            g.text(&s, x + w - sw, ry0, WARN);
+            g.text(&s, x + w - sw, ry0, g.p.warn);
         }
     }
     if show_console {

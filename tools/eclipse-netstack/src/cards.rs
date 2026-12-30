@@ -69,7 +69,7 @@ use crate::socks::raw::OP_PACKET;
 use crate::socks::raw6::OP_PACKET6;
 use crate::socks::tcp::{OP_CONNECT, OP_CONNECT6, OP_SHUTDOWN, OP_WINDOW, OP_WRITE};
 use crate::socks::{parse_header, Refused, Stack, HEADER_LEN};
-use crate::socks::{OP_FRAME, OP_ICMP, OP_SEND, OP_SEND6};
+use crate::socks::{OP_FRAME, OP_ICMP, OP_INFO, OP_SEND, OP_SEND6};
 
 /// The most cards one process has stacks for: a bit each in what
 /// [`request`] answers.
@@ -200,7 +200,7 @@ pub fn whom(m: &[u8]) -> Whom {
         OP_PACKET => to(four(32), false),
         OP_SEND6 | OP_ICMP6 | OP_PACKET6 => to6(sixteen(16), false),
         OP_CONNECT6 => to6(sixteen(16), true),
-        OP_WRITE | OP_SHUTDOWN | OP_WINDOW => Whom::Owner(sock),
+        OP_WRITE | OP_SHUTDOWN | OP_WINDOW | OP_INFO => Whom::Owner(sock),
         OP_FRAME => Whom::Card(sock),
         _ => Whom::All,
     }

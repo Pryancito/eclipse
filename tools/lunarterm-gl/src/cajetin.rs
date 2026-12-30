@@ -28,7 +28,9 @@
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
-use lunacolor::{Rgb, tecno};
+use lunacolor::Rgb;
+
+use crate::eclipse::paleta;
 
 use crate::bloques::Bloque;
 use crate::ia::{self, Pregunta, Propuesta, Respuesta, Riesgo};
@@ -107,15 +109,15 @@ impl Linea {
     }
 
     fn titulo(texto: impl Into<String>) -> Self {
-        Self { texto: texto.into(), frente: tecno::ACENTO, negrita: true }
+        Self { texto: texto.into(), frente: paleta().acento, negrita: true }
     }
 
     fn llana(texto: impl Into<String>) -> Self {
-        Self::de(texto, tecno::TEXTO)
+        Self::de(texto, paleta().texto)
     }
 
     fn tenue(texto: impl Into<String>) -> Self {
-        Self::de(texto, tecno::TEXTO_TENUE)
+        Self::de(texto, paleta().texto_tenue)
     }
 }
 
@@ -174,6 +176,23 @@ impl Cajetin {
         self.desde = None;
         self.estado = Estado::Escribiendo(String::new());
         Hacer::Nada
+    }
+
+    /// **Pregunta ya una frase que viene de fuera**, sin pasar por el estado
+    /// de escribir.
+    ///
+    /// Es por donde entra lo que se escribe en el cajetin fijo de debajo del
+    /// indicador (`crate::barra_ia`): ahi la frase ya esta escrita, y lo que
+    /// hace falta del cajetin es lo que sabe hacer con la respuesta.
+    pub fn preguntar(&mut self, frase: impl Into<String>) -> Hacer {
+        let frase = frase.into().trim().to_string();
+        if frase.is_empty() {
+            return Hacer::Nada;
+        }
+        self.canal = None;
+        self.desde = Some(Instant::now());
+        self.estado = Estado::Pensando { que: Pregunta::Proponer, fichas: 0, de: 0 };
+        Hacer::Preguntar { que: Pregunta::Proponer, frase }
     }
 
     /// Lo cierra.
@@ -352,7 +371,7 @@ impl Cajetin {
             },
             Estado::Fallo(dicho) => vec![
                 Linea::titulo("No se pudo preguntar"),
-                Linea::de(dicho, tecno::PELIGRO),
+                Linea::de(dicho, paleta().peligro),
                 Linea::tenue("Esc cierra"),
             ],
         }
@@ -366,14 +385,14 @@ impl Cajetin {
 /// que salta donde no toca enseña a no mirar los avisos.
 fn de_la_propuesta(p: &Propuesta) -> Vec<Linea> {
     let mut lineas =
-        vec![Linea { texto: format!("$ {}", p.orden), frente: tecno::ACENTO, negrita: true }];
+        vec![Linea { texto: format!("$ {}", p.orden), frente: paleta().acento, negrita: true }];
     if !p.que_hace.trim().is_empty() {
         lineas.push(Linea::llana(&p.que_hace));
     }
 
     let riesgo = Riesgo::de_la_orden(&p.orden);
     if riesgo != Riesgo::Ninguno {
-        lineas.push(Linea::de(riesgo.dicho(), tecno::AVISO));
+        lineas.push(Linea::de(riesgo.dicho(), paleta().aviso));
     }
 
     if p.sana() {
@@ -383,7 +402,7 @@ fn de_la_propuesta(p: &Propuesta) -> Vec<Linea> {
         // justo lo que podria venir metido en la salida de otro programa.
         lineas.push(Linea::de(
             "esta orden no se puede escribir: lleva bytes de control",
-            tecno::PELIGRO,
+            paleta().peligro,
         ));
     }
     lineas

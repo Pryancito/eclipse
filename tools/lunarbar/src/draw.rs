@@ -76,9 +76,11 @@ fn color(c: Rgb, a: f32) -> Color {
 /// (embedded-graphics), blitted to XRGB8888 when the frame is complete.
 pub struct Canvas {
     pix: Pixmap,
-    /// Every rounded rect drawn square: how a whole app takes the tecno
-    /// look's straight plates without touching each call site.
-    square: bool,
+    /// The largest corner a rounded rect may have, whatever the call site
+    /// asked for: `Some(0)` is tecno's straight plates, `Some(4)` Corona's
+    /// one step of the grid. How a whole app takes a look's corners without
+    /// touching each call site. `None`: as asked.
+    radio_max: Option<i32>,
 }
 
 impl Canvas {
@@ -86,7 +88,7 @@ impl Canvas {
     /// (`panic = "abort"` in release).
     pub fn try_new(w: usize, h: usize) -> Option<Self> {
         let pix = Pixmap::new(w.max(1) as u32, h.max(1) as u32)?;
-        Some(Self { pix, square: false })
+        Some(Self { pix, radio_max: None })
     }
 
     pub fn new(w: usize, h: usize) -> Self {
@@ -140,13 +142,23 @@ impl Canvas {
     /// A filled rounded rectangle, corner radius `rad`. Used for the clock and
     /// date pills and the active taskbar button, matching waybar's
     /// `border-radius: 6px` — now genuinely round thanks to tiny-skia's AA.
-    /// See [`Canvas::square`]. Off by default.
+    /// Every rounded rect drawn square, or as asked. Off by default.
     pub fn set_square(&mut self, on: bool) {
-        self.square = on;
+        self.radio_max = on.then_some(0);
+    }
+
+    /// See [`Canvas::radio_max`]. `None` by default.
+    pub fn set_radio_max(&mut self, max: Option<i32>) {
+        self.radio_max = max;
+    }
+
+    /// `rad`, clipped to [`Canvas::radio_max`].
+    fn radio(&self, rad: i32) -> i32 {
+        self.radio_max.map_or(rad, |m| rad.min(m.max(0)))
     }
 
     pub fn round_rect(&mut self, x: i32, y: i32, rw: i32, rh: i32, rad: i32, c: Rgb) {
-        let rad = if self.square { 0 } else { rad };
+        let rad = self.radio(rad);
         if let Some(p) = rounded_rect_path(x as f32, y as f32, rw as f32, rh as f32, rad as f32) {
             self.fill(&p, c, 1.0);
         }
@@ -833,6 +845,7 @@ impl Canvas {
 
     /// A 1px outline of a rounded rectangle, inside `x, y, w, h`.
     pub fn round_frame(&mut self, x: i32, y: i32, w: i32, h: i32, rad: i32, c: Rgb) {
+        let rad = self.radio(rad);
         let Some(p) = rounded_rect_path(x as f32 + 0.5, y as f32 + 0.5, (w - 1).max(1) as f32, (h - 1).max(1) as f32, rad as f32) else {
             return;
         };
@@ -1018,7 +1031,7 @@ impl Canvas {
 
     /// Filled rounded rect with explicit alpha.
     pub fn round_rect_a(&mut self, x: i32, y: i32, rw: i32, rh: i32, rad: i32, c: Rgb, a: f32) {
-        let rad = if self.square { 0 } else { rad };
+        let rad = self.radio(rad);
         if let Some(p) = rounded_rect_path(x as f32, y as f32, rw as f32, rh as f32, rad as f32) {
             self.fill(&p, c, a);
         }
@@ -1982,6 +1995,38 @@ mod tests {
         let corner = ink(&little, 10, 0, 0);
         assert!(corner < 64, "a radius of three rounds the corner: {corner}");
         assert_eq!(ink(&little, 10, 5, 5), 255, "but the middle stays solid");
+    }
+
+    #[test]
+    fn a_looks_corner_caps_what_the_call_site_asks_for() {
+        // Corona: one step of the grid. A call site that asks for 8 gets 4,
+        // so its corner keeps more ink than a true radius of 8 leaves.
+        let big = drawn(24, 24, |cv| cv.round_rect(0, 0, 24, 24, 8, (255, 255, 255)));
+        let capped = drawn(24, 24, |cv| {
+            cv.set_radio_max(Some(4));
+            cv.round_rect(0, 0, 24, 24, 8, (255, 255, 255))
+        });
+        let four = drawn(24, 24, |cv| cv.round_rect(0, 0, 24, 24, 4, (255, 255, 255)));
+        assert_eq!(capped, four, "a radius of 8 under a cap of 4 is a radius of 4");
+        assert_ne!(capped, big);
+        // A smaller radius than the cap is left alone.
+        let two = drawn(24, 24, |cv| {
+            cv.set_radio_max(Some(4));
+            cv.round_rect(0, 0, 24, 24, 2, (255, 255, 255))
+        });
+        assert_eq!(two, drawn(24, 24, |cv| cv.round_rect(0, 0, 24, 24, 2, (255, 255, 255))));
+        // tecno's square is a cap of 0, and taking the cap off restores it.
+        let sq = drawn(10, 10, |cv| {
+            cv.set_square(true);
+            cv.round_rect(0, 0, 10, 10, 6, (255, 255, 255))
+        });
+        assert_eq!(count(&sq, 10, 0, 0, 10, 10), 100);
+        let back = drawn(10, 10, |cv| {
+            cv.set_square(true);
+            cv.set_radio_max(None);
+            cv.round_rect(0, 0, 10, 10, 6, (255, 255, 255))
+        });
+        assert!(count(&back, 10, 0, 0, 10, 10) < 100);
     }
 
     /// The box the ink actually landed in: `(x, y, width, height)`, or `None`
