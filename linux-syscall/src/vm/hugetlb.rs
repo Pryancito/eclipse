@@ -36,28 +36,6 @@ pub(super) fn hugetlb_args(addr: usize, len: usize, flags: usize) -> LxResult<us
     Ok(len)
 }
 
-/// Where an anonymous mapping of a whole number of huge pages goes when the
-/// caller named no address: on a huge page, as Linux places it
-/// (`__get_unmapped_area` hands such a request to `thp_get_unmapped_area`
-/// since 6.7). Only the address changes; the memory is the same demand-paged
-/// anonymous memory. Programs count on it: liburing's `fixed-hugepage`
-/// reserves 4 MiB and puts a huge page at its start with `MAP_FIXED`, which
-/// a base off a huge page refuses. `None` (the region chooses as before)
-/// for a hint, a `MAP_32BIT` request, any other length, or no aligned room.
-pub(super) fn pmd_aligned_offset(
-    vmar: &VmAddressRegion,
-    addr: usize,
-    len: usize,
-    map_32bit: bool,
-    task_max: usize,
-) -> Option<usize> {
-    if addr != 0 || map_32bit || len == 0 || !len.is_multiple_of(HPAGE_SIZE) {
-        return None;
-    }
-    vmar.free_offset_aligned(len, HPAGE_SIZE, MMAP_MIN_ADDR, task_max)
-        .ok()
-}
-
 impl Syscall<'_> {
     /// The `MAP_HUGETLB` arm of [`Self::mmap_map`], once the flags common to
     /// every mapping were judged.

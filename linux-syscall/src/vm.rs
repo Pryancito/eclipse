@@ -505,8 +505,6 @@ impl Syscall<'_> {
             if !self.heap_reserve_is_ours() {
                 mmap_heap_admit(len)?;
             }
-            let vmar_offset = vmar_offset
-                .or_else(|| hugetlb::pmd_aligned_offset(&vmar, addr, len, map_32bit, task_max));
             let vmo = VmObject::new_paged(pages(len));
             // MAP_SHARED | MAP_ANONYMOUS: the region must be one object shared
             // with every future child, not a per-process copy. Without the
