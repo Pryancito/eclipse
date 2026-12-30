@@ -218,6 +218,7 @@ impl linux_object::fs::FsIoctlContext for FsIoctlCtx<'_> {
 }
 
 mod fs_flags;
+mod landlock_ioctl;
 use fs_flags::fs_flags_ioctl;
 #[cfg(test)]
 mod drm_ioctl_layout_tests;
@@ -274,29 +275,6 @@ fn is_a_memory_device(file: &Arc<dyn FileLike>) -> bool {
 /// bare `matches!(request, 0x541B | 0x5421 | ...)` whose last arm was
 /// `0x545E` -- a number `<asm-generic/ioctls.h>` has never assigned -- while
 /// the comment beside it called that arm `FIOQSIZE`, which is 0x5460.
-/// `is_masked_device_ioctl`: the requests `do_vfs_ioctl` answers for every
-/// file, which Landlock lets through on a device opened without
-/// `IOCTL_DEV`.
-fn landlock_ioctl_unmasked(request: u32) -> bool {
-    matches!(
-        request,
-        0x5451 // FIOCLEX
-            | 0x5450 // FIONCLEX
-            | 0x5421 // FIONBIO
-            | 0x5452 // FIOASYNC
-            | 0x5460 // FIOQSIZE
-            | 0xC004_5877 // FIFREEZE
-            | 0xC004_5878 // FITHAW
-            | 0xC020_660B // FS_IOC_FIEMAP
-            | 2 // FIGETBSZ
-            | 0x4004_9409 // FICLONE
-            | 0x4020_940D // FICLONERANGE
-            | 0xC018_9436 // FIDEDUPERANGE
-            | 0x8011_1500 // FS_IOC_GETFSUUID
-            | 0x8081_1501 // FS_IOC_GETFSSYSFSPATH
-    )
-}
-
 pub(crate) fn tty_block_wants_enotty(request: usize) -> bool {
     ((0x5400..=FIOQSIZE).contains(&request)
         || matches!(request, TCGETS2 | TCSETS2 | TCSETSW2 | TCSETSF2))
@@ -2080,20 +2058,7 @@ impl Syscall<'_> {
                 return Err(e);
             }
         };
-        // `hook_file_ioctl`: a device opened without `IOCTL_DEV` answers
-        // only the requests every file answers at the VFS layer.
-        if let Some(file) = file_like.downcast_ref::<File>() {
-            let ioctl_dev = linux_object::landlock::access_fs::IOCTL_DEV;
-            if file.landlock_allowed() & ioctl_dev == 0
-                && !landlock_ioctl_unmasked(request as u32)
-                && file.inode().metadata().is_ok_and(|m| {
-                    matches!(m.type_, FileType::CharDevice | FileType::BlockDevice)
-                })
-                && !file.landlock_optional(ioctl_dev, Some(request as u32))
-            {
-                return Err(LxError::EACCES);
-            }
-        }
+        landlock_ioctl::check(&file_like, request as u32)?;
         // `[x11-pace]`: the wall time of every DRM ioctl, sleeps included,
         // while an X11 client is flipping (one relaxed load otherwise).
         let _pace = drm_pace_span(&file_like, request as u32, self.zircon_process().id());
@@ -2326,18 +2291,7 @@ impl Syscall<'_> {
                     return Ok(0);
                 }
             }
-            // `FIGETBSZ`: the block size of the filesystem the file is on,
-            // as an `int`; what is on no filesystem (a pipe, a socket) is
-            // on one of a page.
-            2 => {
-                let size = file_like
-                    .downcast_ref::<File>()
-                    .and_then(|f| f.inode().metadata().ok())
-                    .map_or(4096, |m| if m.blk_size == 0 { 4096 } else { m.blk_size });
-                let mut out: UserOutPtr<i32> = arg1.into();
-                out.write(size.min(i32::MAX as usize) as i32)?;
-                return Ok(0);
-            }
+            landlock_ioctl::FIGETBSZ => return landlock_ioctl::figetbsz(&file_like, arg1),
             // `FIOQSIZE`: the bytes a directory, a regular file or a
             // symlink occupies (`inode_get_bytes`, not `i_size`), as a
             // `loff_t`; anything else goes on to `ENOTTY`.

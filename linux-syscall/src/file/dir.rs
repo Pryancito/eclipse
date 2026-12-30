@@ -644,16 +644,18 @@ impl Syscall<'_> {
         }
         // `security_path_rename`: Landlock's refer rules, before
         // `vfs_rename` looks at whether anything moves at all.
-        linux_object::landlock::fs::refer_check(
-            &proc.root_inode(),
-            (&old_dir_walked.path(), Some(&old_dir_inode)),
-            &old_inode,
-            (&new_dir_walked.path(), Some(&new_dir_inode)),
-            new_dir_inode.find(new_file_name).ok().as_ref(),
-            true,
-            false,
-            flags & RENAME_WHITEOUT != 0,
-        )?;
+        if linux_object::landlock::current().is_some() {
+            linux_object::landlock::fs::refer_check(
+                &proc.root_inode(),
+                (&old_dir_walked.path(), Some(&old_dir_inode)),
+                &old_inode,
+                (&new_dir_walked.path(), Some(&new_dir_inode)),
+                new_dir_inode.find(new_file_name).ok().as_ref(),
+                true,
+                false,
+                flags & RENAME_WHITEOUT != 0,
+            )?;
+        }
         let new_metadata = new_inode.map(|i| i.metadata()).transpose()?;
         // `vfs_rename`: "if (source == target) return 0;" -- a rename onto
         // the name's own inode (itself, or another link to it) does nothing
