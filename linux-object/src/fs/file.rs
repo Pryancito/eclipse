@@ -345,6 +345,7 @@ impl Drop for File {
         crate::fs::flock::release_owner(self as *const File as usize);
         crate::fs::record_lock::release_description(self as *const File as usize);
         super::served::closed(&*self.inner.get_mut().inode);
+        super::ublk::closed(&*self.inner.get_mut().inode);
     }
 }
 
@@ -1596,6 +1597,7 @@ impl File {
     /// create a file struct
     pub fn new(inode: Arc<dyn INode>, flags: OpenFlags, path: String) -> Arc<Self> {
         super::served::opened(&*inode);
+        super::ublk::opened(&*inode);
         Arc::new(File {
             base: KObjectBase::new(),
             path,
@@ -2712,6 +2714,8 @@ impl FileLike for File {
                     fbdev.get_vmo(offset, len)
                 } else if let Some(drmdev) = inode.downcast_ref::<DrmDev>() {
                     drmdev.get_vmo(offset, len).map_err(Into::into)
+                } else if let Some(ublkc) = inode.downcast_ref::<super::ublk::UblkChar>() {
+                    ublkc.get_vmo(offset, len)
                 } else {
                     #[cfg(target_arch = "x86_64")]
                     if let Some(nvidia) = inode.downcast_ref::<super::devfs::NvidiaOpen>() {

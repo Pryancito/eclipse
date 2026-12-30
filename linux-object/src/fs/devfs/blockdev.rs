@@ -2370,6 +2370,8 @@ pub fn block_major(name: &str) -> usize {
         NVME
     } else if name.starts_with("vd") {
         VIRTBLK
+    } else if name.starts_with("ublkb") {
+        crate::fs::ublk::UBLKB_MAJOR
     } else {
         SD
     }

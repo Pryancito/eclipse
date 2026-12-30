@@ -103,6 +103,7 @@ pub mod served;
 pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
+pub mod ublk;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is
 /// where `lsusb` looks. Published by whoever drives the controller, which by
 /// default is a userspace driver (`loader/src/linux/usb_announce.rs`).
@@ -1760,6 +1761,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
+    // `/dev/ublk-control` (`fs::ublk`).
+    ublk::init_nodes(&devfs_root);
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:

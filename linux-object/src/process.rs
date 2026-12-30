@@ -409,6 +409,12 @@ impl ProcessExt for Process {
                             (files, sems, shm, futexes, leader, sigq)
                         };
                         drop(dropped);
+                        // `io_uring_files_cancel` -> `io_uring_unreg_ringfd`:
+                        // the rings registered by number go with the files,
+                        // or a ring of a zombie nobody reaps kept its
+                        // registered files open (a killed ublk server held
+                        // its `/dev/ublkcN`, and its device never stopped).
+                        lp.io_uring_rings.clear();
                         fd_table::forget_released();
                     }
                 }
@@ -795,6 +801,12 @@ impl NewChild for Process {
                             (files, sems, shm, futexes, leader, sigq)
                         };
                         drop(dropped);
+                        // `io_uring_files_cancel` -> `io_uring_unreg_ringfd`:
+                        // the rings registered by number go with the files,
+                        // or a ring of a zombie nobody reaps kept its
+                        // registered files open (a killed ublk server held
+                        // its `/dev/ublkcN`, and its device never stopped).
+                        lp.io_uring_rings.clear();
                         fd_table::forget_released();
                         // Only now may a `wait*` take it (`exit_handover`).
                         lp.mark_exit_handed_over();
