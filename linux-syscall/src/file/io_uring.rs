@@ -272,6 +272,21 @@ fn nb_pipe(req: &Req) -> bool {
 /// descriptor is O_NONBLOCK: a pipe, a FIFO, a socket. The ring tries it
 /// without blocking and, on `EAGAIN`, arms a poll and tries again; only
 /// `MSG_DONTWAIT` (or `IORING_ACCEPT_DONTWAIT`) asks for the `EAGAIN`.
+/// An I/O wait counted on the CPU it began on, until dropped.
+struct IoWait(usize);
+
+impl IoWait {
+    fn begin() -> Self {
+        IoWait(kernel_hal::kstats::iowait_begin())
+    }
+}
+
+impl Drop for IoWait {
+    fn drop(&mut self) {
+        kernel_hal::kstats::iowait_end(self.0);
+    }
+}
+
 /// `IORING_ACCEPT_DONTWAIT` (in `ioprio`).
 const IORING_ACCEPT_DONTWAIT: u32 = 1 << 1;
 /// `IORING_ACCEPT_MULTISHOT`, `IORING_ACCEPT_POLL_FIRST` (in `ioprio`).
@@ -924,6 +939,10 @@ impl Syscall<'_> {
         if let Some((deadline, min_wait, sigmask, sigsz)) = wait {
             let min = min_complete.min(ring.layout.cq_entries);
             let mut guard = self.install_temp_sigmask(sigmask.into(), sigsz)?;
+            // The wait is an I/O wait while requests are in flight, unless
+            // the caller says not (`io_cqring_wait`: `current_pending_io`).
+            let io = flags & IORING_ENTER_NO_IOWAIT == 0 && !ring.inflight.lock().is_empty();
+            let _io = io.then(IoWait::begin);
             let r = self.wait_cqes(&ring, min, deadline, min_wait).await;
             if let Err(e) = r {
                 if e == LxError::EINTR {

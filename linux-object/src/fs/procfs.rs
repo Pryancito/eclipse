@@ -73,8 +73,8 @@ use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
 mod view;
-pub use view::{ProcViewFS, ViewOptions};
 pub(crate) use mem::is_pid_mem;
+pub use view::{ProcViewFS, ViewOptions};
 mod net_sysctl;
 mod oom;
 pub(crate) mod owner;
@@ -3240,7 +3240,14 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
             ("MMUPageSize:", 4),
             ("Rss:", kb(resident)),
             ("Pss:", pss / 1024),
-            ("Pss_Dirty:", if dirty + shared_dirty > 0 { pss / 1024 } else { 0 }),
+            (
+                "Pss_Dirty:",
+                if dirty + shared_dirty > 0 {
+                    pss / 1024
+                } else {
+                    0
+                },
+            ),
             ("Shared_Clean:", kb(shared_clean)),
             ("Shared_Dirty:", kb(shared_dirty)),
             ("Private_Clean:", kb(clean)),
@@ -3672,11 +3679,11 @@ fn proc_stat_content() -> String {
     // permanently idle, which is precisely the picture of a machine "running on
     // fewer cores than it has".
     let online = kernel_hal::cpu_online_mask();
-    let times: Vec<(usize, (u64, u64, u64))> = (0..64)
+    let times: Vec<(usize, (u64, u64, u64, u64))> = (0..64)
         .filter(|cpu| online & (1u64 << cpu) != 0)
-        .map(|cpu| (cpu, kernel_hal::kstats::cpu_times_jiffies(cpu)))
+        .map(|cpu| (cpu, kernel_hal::kstats::cpu_times_jiffies_iowait(cpu)))
         .collect();
-    let cpu_lines = cpu_times_text(&times);
+    let cpu_lines = cpu_times_text_iowait(&times);
 
     format!(
         "{cpu_lines}\
@@ -3701,17 +3708,28 @@ fn proc_stat_content() -> String {
 /// scheduler this build does not run: on the host every column is 0, and two
 /// columns can be swapped, or the sum taken over the wrong one, without a
 /// single test changing its answer.
+#[cfg(test)]
 fn cpu_times_text(times: &[(usize, (u64, u64, u64))]) -> String {
-    let (mut total_user, mut total_sys, mut total_idle) = (0u64, 0u64, 0u64);
+    let t: Vec<(usize, (u64, u64, u64, u64))> = times
+        .iter()
+        .map(|&(c, (u, s, i))| (c, (u, s, i, 0)))
+        .collect();
+    cpu_times_text_iowait(&t)
+}
+
+/// [`cpu_times_text`] with each CPU's `iowait` column too.
+fn cpu_times_text_iowait(times: &[(usize, (u64, u64, u64, u64))]) -> String {
+    let (mut total_user, mut total_sys, mut total_idle, mut total_io) = (0u64, 0u64, 0u64, 0u64);
     let mut per_cpu = String::new();
-    for &(cpu, (user, sys, idle)) in times.iter() {
+    for &(cpu, (user, sys, idle, io)) in times.iter() {
         total_user += user;
         total_sys += sys;
         total_idle += idle;
+        total_io += io;
         // "cpuN user nice system idle iowait irq softirq steal guest guest_nice"
-        let _ = writeln!(per_cpu, "cpu{cpu} {user} 0 {sys} {idle} 0 0 0 0 0 0");
+        let _ = writeln!(per_cpu, "cpu{cpu} {user} 0 {sys} {idle} {io} 0 0 0 0 0");
     }
-    format!("cpu  {total_user} 0 {total_sys} {total_idle} 0 0 0 0 0 0\n{per_cpu}")
+    format!("cpu  {total_user} 0 {total_sys} {total_idle} {total_io} 0 0 0 0 0\n{per_cpu}")
 }
 
 /// The `btime` of `/proc/stat`: when the machine booted, in seconds since

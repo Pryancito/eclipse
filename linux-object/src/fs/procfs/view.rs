@@ -59,7 +59,8 @@ impl ViewOptions {
 
     /// Whether `data` asks for anything a shared `/proc` cannot give.
     pub fn wanted(data: &str) -> bool {
-        data.split(',').any(|o| o.starts_with("hidepid=") || o.starts_with("subset="))
+        data.split(',')
+            .any(|o| o.starts_with("hidepid=") || o.starts_with("subset="))
     }
 }
 
@@ -116,7 +117,10 @@ fn caller() -> (u32, bool) {
     match proc.as_ref().and_then(|p| p.try_linux()) {
         Some(lp) => {
             let euid = lp.credentials().euid;
-            (euid, euid == 0 || lp.capable(19) || lp.capable(CAP_SYS_ADMIN))
+            (
+                euid,
+                euid == 0 || lp.capable(19) || lp.capable(CAP_SYS_ADMIN),
+            )
         }
         None => (0, true),
     }
@@ -187,7 +191,8 @@ impl INode for View {
     }
     fn async_poll<'a>(
         &'a self,
-    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<PollStatus>> + Send + Sync + 'a>> {
+    ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<PollStatus>> + Send + Sync + 'a>>
+    {
         self.inner.async_poll()
     }
     fn metadata(&self) -> Result<Metadata> {
@@ -276,18 +281,33 @@ mod tests {
         assert!(ViewOptions::parse("subset=net").is_none());
         assert!(ViewOptions::wanted("hidepid=2"));
         assert!(!ViewOptions::wanted("rw,nosuid"));
-        assert_ne!(ViewOptions::parse("").unwrap().dev, ViewOptions::parse("").unwrap().dev);
+        assert_ne!(
+            ViewOptions::parse("").unwrap().dev,
+            ViewOptions::parse("").unwrap().dev
+        );
     }
 
     #[test]
     fn subset_pid_leaves_the_processes_and_self_and_its_device_is_its_own() {
-        let fs = ProcViewFS::new(Arc::new(ProcFS::new()), ViewOptions::parse("subset=pid").unwrap());
+        let fs = ProcViewFS::new(
+            Arc::new(ProcFS::new()),
+            ViewOptions::parse("subset=pid").unwrap(),
+        );
         let root = fs.root_inode();
         assert!(root.find("cpuinfo").is_err());
         assert!(root.find("self").is_ok());
         let names = root.root_listing();
-        assert!(names.iter().all(|n| is_pid(n) || n == "self" || n == "thread-self"), "{:?}", names);
-        assert_ne!(root.metadata().unwrap().dev, ProcFS::new().root_inode().metadata().unwrap().dev);
+        assert!(
+            names
+                .iter()
+                .all(|n| is_pid(n) || n == "self" || n == "thread-self"),
+            "{:?}",
+            names
+        );
+        assert_ne!(
+            root.metadata().unwrap().dev,
+            ProcFS::new().root_inode().metadata().unwrap().dev
+        );
     }
 
     trait Listing {
