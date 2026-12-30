@@ -158,7 +158,6 @@ fn needs_file(opcode: u8) -> bool {
 const IORING_FSYNC_DATASYNC: u32 = 1;
 const MSG_DONTWAIT: usize = 0x40;
 const MSG_WAITALL: usize = 0x100;
-const SPLICE_F_NONBLOCK: usize = 2;
 const IORING_TIMEOUT_ABS: u32 = 1 << 0;
 const IORING_TIMEOUT_UPDATE: u32 = 1 << 1;
 /// `O_CLOEXEC`, which a direct descriptor cannot carry.
@@ -298,6 +297,14 @@ impl Drop for IoWait {
 
 /// `IORING_ACCEPT_DONTWAIT` (in `ioprio`).
 const IORING_ACCEPT_DONTWAIT: u32 = 1 << 1;
+/// The request's file (a listening socket) is readable still.
+fn sock_nonempty(req: &Req) -> u32 {
+    match req.file.as_ref().map(|f| f.poll(PollEvents::IN)) {
+        Some(Ok(s)) if s.read => IORING_CQE_F_SOCK_NONEMPTY,
+        _ => 0,
+    }
+}
+
 /// `IORING_ACCEPT_MULTISHOT`, `IORING_ACCEPT_POLL_FIRST` (in `ioprio`).
 const IORING_ACCEPT_MULTISHOT: u32 = 1 << 0;
 const IORING_ACCEPT_POLL_FIRST: u32 = 1 << 2;
@@ -895,6 +902,10 @@ impl Syscall<'_> {
         } else {
             self.linux_process().add_file_cloexec(file, true)?.into()
         };
+        if flags & IORING_SETUP_SQ_AFF != 0 {
+            ring.sq_aff
+                .store(1u64 << p.sq_thread_cpu, Ordering::Release);
+        }
         if flags & IORING_SETUP_SQPOLL != 0 && ring.enabled.load(Ordering::Acquire) {
             self.start_sqpoll(&ring);
         }
@@ -1569,20 +1580,9 @@ impl Syscall<'_> {
             // A non-blocking connect too: `io_connect` takes its
             // `EINPROGRESS` as a cue to poll, and completes with the result.
             op::CONNECT => return true,
-            op::SPLICE | op::TEE => {
-                let fin = req.file_in.as_ref().unwrap();
-                let nb = sqe.op_flags() as usize & SPLICE_F_NONBLOCK != 0;
-                if nb {
-                    return false;
-                }
-                let in_wait = can_wait(fin)
-                    && !fin.flags().non_block()
-                    && ready_now(fin, PollEvents::IN).is_empty();
-                let out_wait = can_wait(file)
-                    && !file.flags().non_block()
-                    && ready_now(file, PollEvents::OUT).is_empty();
-                return in_wait || out_wait;
-            }
+            // `io_splice_prep`, `io_tee_prep`: always on io-wq
+            // (`REQ_F_FORCE_ASYNC`).
+            op::SPLICE | op::TEE => return true,
             _ => return false,
         };
         // A pipe or FIFO read or written through the ring waits for its
@@ -1974,7 +1974,7 @@ impl Syscall<'_> {
                     let cqe = Cqe {
                         user_data: req.user_data(),
                         res,
-                        flags: IORING_CQE_F_MORE,
+                        flags: IORING_CQE_F_MORE | sock_nonempty(req),
                         big: [0; 2],
                     };
                     if !ring.post_more(cqe) {
@@ -1995,7 +1995,13 @@ impl Syscall<'_> {
                     }
                     break r;
                 };
-                self.direct_install(ring, sqe.file_index(), r)
+                let ok = r.is_ok();
+                match self.direct_install(ring, sqe.file_index(), r) {
+                    Issued::Done(res, f) if ok && res >= 0 => {
+                        Issued::Done(res, f | sock_nonempty(req))
+                    }
+                    other => other,
+                }
             }
             op::URING_CMD => self.socket_cmd(req, fdu()),
             op::CONNECT => {
@@ -3278,6 +3284,16 @@ impl Syscall<'_> {
             alloc::format!("iou-wrk-{}", self.thread.id())
         };
         t.set_name(&name);
+        // What `/proc/<tid>/comm` shows (Linux names its io threads so).
+        t.lock_linux().comm = name.clone();
+        let aff = if sqpoll {
+            ring.sq_aff.load(Ordering::Acquire)
+        } else {
+            ring.iowq_aff.load(Ordering::Acquire)
+        };
+        if aff != 0 {
+            let _ = t.set_affinity(aff);
+        }
         w.tid.store(t.id(), Ordering::Release);
         IO_THREADS.lock().insert(t.id());
         STARTS.lock().insert(
@@ -3298,6 +3314,21 @@ impl Syscall<'_> {
         }
         WORKER_COUNT.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Move the ring's live workers (not its SQPOLL thread) to `mask`.
+    fn apply_iowq_aff(&self, ring: &Arc<Ring>, mask: u64) {
+        let tids: Vec<u64> = ring
+            .workers
+            .lock()
+            .values()
+            .map(|w| w.tid.load(Ordering::Acquire))
+            .collect();
+        for t in self.zircon_process().threads() {
+            if tids.contains(&t.id()) {
+                let _ = t.set_affinity(mask);
+            }
+        }
     }
 
     fn start_sqpoll(&self, ring: &Arc<Ring>) {
@@ -3323,6 +3354,7 @@ impl Syscall<'_> {
             // No ring: `io_uring_register_blind`.
             return match opcode {
                 IORING_REGISTER_SEND_MSG_RING => self.sync_msg_ring(arg, nr),
+                IORING_REGISTER_QUERY => query(arg, nr),
                 _ => Err(LxError::EINVAL),
             };
         }
@@ -3518,15 +3550,30 @@ impl Syscall<'_> {
                 }
             }
             17 => {
+                // `IORING_REGISTER_IOWQ_AFF`: `arg` is a CPU mask of `nr`
+                // bytes for the ring's workers.
                 if arg == 0 || nr == 0 {
                     return Err(LxError::EINVAL);
                 }
+                let bytes = UserInPtr::<u8>::from(arg).read_array((nr as usize).min(8))?;
+                let mut mask = 0u64;
+                for (i, b) in bytes.iter().enumerate() {
+                    mask |= (*b as u64) << (i * 8);
+                }
+                let mask = mask & kernel_hal::cpu_online_mask();
+                if mask == 0 {
+                    return Err(LxError::EINVAL);
+                }
+                ring.iowq_aff.store(mask, Ordering::Release);
+                self.apply_iowq_aff(&ring, mask);
                 Ok(0)
             }
             18 => {
                 if arg != 0 || nr != 0 {
                     return Err(LxError::EINVAL);
                 }
+                ring.iowq_aff.store(0, Ordering::Release);
+                self.apply_iowq_aff(&ring, kernel_hal::cpu_online_mask());
                 Ok(0)
             }
             19 => {
@@ -3605,6 +3652,7 @@ impl Syscall<'_> {
                 *ring.file_alloc.lock() = (off, off + len);
                 Ok(0)
             }
+            IORING_REGISTER_QUERY => query(arg, nr),
             33 => {
                 // `IORING_REGISTER_RESIZE_RINGS`: `arg` is a `struct
                 // io_uring_params` with the new sizes (`CQSIZE`, `CLAMP`),
@@ -4518,6 +4566,95 @@ fn timeout_remove(ring: &Arc<Ring>, sqe: &Sqe) -> SysResult {
 /// `IORING_REGISTER_PROBE`: `struct io_uring_probe { u8 last_op; u8 ops_len;
 /// u16 resv; u32 resv2[3]; struct io_uring_probe_op ops[]; }`, 16 bytes and
 /// 8 per op.
+/// `IORING_REGISTER_QUERY`, with or without a ring.
+const IORING_REGISTER_QUERY: u32 = 35;
+/// Register opcodes there are (`IORING_REGISTER_LAST`), past the query.
+const REGISTER_LAST: u32 = 36;
+/// `IO_MAX_QUERY_ENTRIES`: a longer chain is taken for a loop.
+const MAX_QUERY_ENTRIES: usize = 1000;
+/// `IO_MAX_QUERY_SIZE`: the largest answer, `struct io_uring_query_opcode`.
+const MAX_QUERY_SIZE: usize = 48;
+
+/// `io_query`: a chain of `struct io_uring_query_hdr`, each answered in
+/// place (`result`, `size`) with its data written to `query_data`.
+fn query(arg: usize, nr: u32) -> SysResult {
+    if nr != 0 {
+        return Err(LxError::EINVAL);
+    }
+    let mut at = arg;
+    let mut n = 0;
+    while at != 0 {
+        let raw = UserInPtr::<[u8; 40]>::from(at).read()?;
+        let u64_at = |o: usize| {
+            u64::from_ne_bytes(core::convert::TryInto::try_into(&raw[o..o + 8]).unwrap())
+        };
+        let u32_at = |o: usize| {
+            u32::from_ne_bytes(core::convert::TryInto::try_into(&raw[o..o + 4]).unwrap())
+        };
+        let (next, data, op, usize_, result) = (
+            u64_at(0),
+            u64_at(8) as usize,
+            u32_at(16),
+            u32_at(20),
+            u32_at(24),
+        );
+        let resv = raw[28..40].iter().any(|&b| b != 0);
+        let size = (usize_ as usize).min(MAX_QUERY_SIZE);
+        let mut buf = [0u8; MAX_QUERY_SIZE];
+        let ret: i32 = if op > 2 {
+            neg(LxError::EOPNOTSUPP)
+        } else if resv || result != 0 || size == 0 {
+            neg(LxError::EINVAL)
+        } else {
+            UserInPtr::<u8>::from(data)
+                .read_array(size)
+                .map(|v| buf[..size].copy_from_slice(&v))?;
+            match op {
+                0 => {
+                    // `struct io_uring_query_opcode`.
+                    buf[0..4].copy_from_slice(&(op::LAST as u32 + 1).to_ne_bytes());
+                    buf[4..8].copy_from_slice(&REGISTER_LAST.to_ne_bytes());
+                    buf[8..16].copy_from_slice(&(FEATURES as u64).to_ne_bytes());
+                    buf[16..24].copy_from_slice(&(SETUP_FLAGS as u64).to_ne_bytes());
+                    buf[24..32].copy_from_slice(&(ENTER_FLAGS as u64).to_ne_bytes());
+                    buf[32..40].copy_from_slice(&(IOSQE_ALL as u64).to_ne_bytes());
+                    buf[40..44].copy_from_slice(&3u32.to_ne_bytes());
+                    buf[44..48].fill(0);
+                    48
+                }
+                // `IO_URING_QUERY_ZCRX`: no zero-copy receive here.
+                1 => neg(LxError::EOPNOTSUPP),
+                _ => {
+                    // `struct io_uring_query_scq`: the rings' header ends
+                    // where the CQEs start, on a cache line.
+                    buf[..16].fill(0);
+                    buf[0..8]
+                        .copy_from_slice(&(linux_object::fs::io_uring::CQES as u64).to_ne_bytes());
+                    buf[8..16].copy_from_slice(&64u64.to_ne_bytes());
+                    16
+                }
+            }
+        };
+        let out_size = if ret >= 0 {
+            let w = size.min(ret as usize);
+            UserOutPtr::<u8>::from(data).write_array(&buf[..w])?;
+            w as u32
+        } else {
+            usize_
+        };
+        let mut hdr = raw;
+        hdr[20..24].copy_from_slice(&out_size.to_ne_bytes());
+        hdr[24..28].copy_from_slice(&(if ret >= 0 { 0 } else { ret }).to_ne_bytes());
+        UserOutPtr::<[u8; 40]>::from(at).write(hdr)?;
+        at = next as usize;
+        n += 1;
+        if n >= MAX_QUERY_ENTRIES {
+            return Err(LxError::ERANGE);
+        }
+    }
+    Ok(0)
+}
+
 fn probe(arg: usize, nr: u32) -> SysResult {
     let nr = nr.min(256) as usize;
     let size = 16 + nr * 8;

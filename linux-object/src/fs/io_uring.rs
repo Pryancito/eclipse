@@ -932,6 +932,10 @@ pub struct Ring {
     pub drain_next: AtomicBool,
     pub workers: Mutex<BTreeMap<u64, Arc<Worker>>>,
     pub iowq_max: Mutex<[u32; 2]>,
+    /// `IORING_REGISTER_IOWQ_AFF`: the CPUs its workers run on (0: any).
+    pub iowq_aff: AtomicU64,
+    /// `IORING_SETUP_SQ_AFF`: the SQPOLL thread's CPUs (0: any).
+    pub sq_aff: AtomicU64,
     /// The SQPOLL thread's: whether it is alive and the id of its process.
     pub sqpoll: Mutex<Option<u64>>,
     pub closed: AtomicBool,
@@ -1005,6 +1009,8 @@ impl Ring {
             drain_next: AtomicBool::new(false),
             workers: Mutex::new(BTreeMap::new()),
             iowq_max: Mutex::new([0, 0]),
+            iowq_aff: AtomicU64::new(0),
+            sq_aff: AtomicU64::new(0),
             sqpoll: Mutex::new(None),
             closed: AtomicBool::new(false),
             watchers: Mutex::new(Vec::new()),
