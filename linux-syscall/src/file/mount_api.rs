@@ -20,7 +20,7 @@ use alloc::string::String;
 use alloc::sync::Weak;
 use alloc::vec::Vec;
 use linux_object::fs::mount_fd::{ContextInner, DetachedMount, FsContext, Pending, Phase, SetAttr};
-use linux_object::fs::{mount_fs, mount_setattr, MS_BIND, MS_MOVE};
+use linux_object::fs::{mount_fs, mount_setattr, path_now, MS_BIND, MS_MOVE};
 use linux_object::process::CAP_SYS_ADMIN;
 use lock::Mutex;
 
@@ -218,21 +218,12 @@ impl Syscall<'_> {
             }
             let file_like = proc.get_file_like(dfd)?;
             if let Ok(file) = file_like.clone().downcast_arc::<File>() {
-                return Ok((file.path().clone(), Some(file_like)));
+                return Ok((path_now(file.path()), Some(file_like)));
             }
             return Ok((String::new(), Some(file_like)));
         }
-        // A name under a filesystem `fsmount` made and nobody attached yet:
-        // its root is a directory with nothing in it yet.
-        if !path.starts_with('/')
-            && proc
-                .get_file_like(dfd)
-                .is_ok_and(|f| f.downcast_arc::<DetachedMount>().is_ok())
-        {
-            return Err(LxError::ENOENT);
-        }
         let (_, walked) = proc.lookup_inode_walked(dfd, path, follow)?;
-        Ok((walked.path(), None))
+        Ok((path_now(&walked.path()), None))
     }
 
     /// `fsopen(2)`.
@@ -340,6 +331,7 @@ impl Syscall<'_> {
                             }
                             inner.source = Some(value);
                         } else {
+                            layer_room(&ctx.fstype, &key, &inner.options)?;
                             inner.options.push(alloc::format!("{}={}", key, value));
                         }
                     }
@@ -356,11 +348,28 @@ impl Syscall<'_> {
                             }
                             inner.source = Some(path);
                         } else {
+                            layer_room(&ctx.fstype, &key, &inner.options)?;
                             inner.options.push(alloc::format!("{}={}", key, path));
                         }
                     }
-                    // No filesystem here takes a binary blob or a
-                    // descriptor as an option.
+                    // `fsparam_fd`: a place given by a descriptor, for the
+                    // options that take one.
+                    FSCONFIG_SET_FD => {
+                        if !fd_param(&ctx.fstype, &key) {
+                            return Err(LxError::EINVAL);
+                        }
+                        let dfd = FileDesc::from(aux as usize);
+                        drop(inner);
+                        let (_, path) = self.linux_process().dir_of_fd(dfd)?;
+                        let path = path_now(&path);
+                        let mut inner = ctx.inner.lock();
+                        if inner.phase != Phase::Config {
+                            return Err(LxError::EBUSY);
+                        }
+                        layer_room(&ctx.fstype, &key, &inner.options)?;
+                        inner.options.push(alloc::format!("{}={}", key, path));
+                    }
+                    // No filesystem here takes a binary blob as an option.
                     _ => return Err(LxError::EINVAL),
                 }
                 Ok(0)
@@ -595,6 +604,25 @@ impl Syscall<'_> {
             return Ok(0);
         }
         let proc = self.linux_process();
+        // A detached mount that was used as a directory is a mount already:
+        // that one goes there, with the files opened in it.
+        let detached = from_file
+            .as_ref()
+            .and_then(|f| f.clone().downcast_arc::<DetachedMount>().ok());
+        if let Some(d) = detached {
+            let built = d.built.lock().clone();
+            if let Some(built) = built {
+                let attrs = match d.pending.lock().clone() {
+                    Some(Pending::New { attrs, .. }) | Some(Pending::Tree { attrs, .. }) => attrs,
+                    None => return Err(LxError::EINVAL),
+                };
+                linux_object::fs::attach_detached(&built, &to_name)?;
+                d.pending.lock().take();
+                apply_kept(&to_name, attrs, false)?;
+                linux_object::fs::dcache_invalidate();
+                return Ok(0);
+            }
+        }
         // A detached mount is attached; a mounted one is moved.
         let pending = from_file.as_ref().and_then(|f| {
             if let Ok(d) = f.clone().downcast_arc::<DetachedMount>() {
@@ -635,4 +663,30 @@ impl Syscall<'_> {
         linux_object::fs::dcache_invalidate();
         Ok(0)
     }
+}
+
+/// Whether option `key` of a `fstype` context takes a descriptor
+/// (`FSCONFIG_SET_FD`): overlayfs's layers do (`fsparam_fd` in
+/// `ovl_parameter_spec`), all but `lowerdir`, which is a string only.
+fn fd_param(fstype: &str, key: &str) -> bool {
+    fstype.eq_ignore_ascii_case("overlay")
+        && matches!(key, "upperdir" | "workdir" | "lowerdir+" | "datadir+")
+}
+
+/// `OVL_MAX_STACK`: an overlay takes 500 lower layers, data layers
+/// included, and the one after that is `EINVAL` when it is given
+/// (`ovl_ctx_realloc_lower`).
+fn layer_room(fstype: &str, key: &str, options: &[String]) -> LxResult<()> {
+    const OVL_MAX_STACK: usize = 500;
+    if !fstype.eq_ignore_ascii_case("overlay") || !matches!(key, "lowerdir+" | "datadir+") {
+        return Ok(());
+    }
+    let layers = options
+        .iter()
+        .filter(|o| o.starts_with("lowerdir+=") || o.starts_with("datadir+="))
+        .count();
+    if layers >= OVL_MAX_STACK {
+        return Err(LxError::EINVAL);
+    }
+    Ok(())
 }

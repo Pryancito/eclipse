@@ -2890,8 +2890,9 @@ async fn mount_fstab(root: &Arc<MNode>) {
     }
 }
 
+pub use mount_fd::path_now;
 pub use mount_ops::{
-    fstype_known, mount_fs, mount_setattr, nfs_host_to_resolve, pivot_root, umount_fs,
+    attach_detached, fstype_known, mount_fs, mount_setattr, nfs_host_to_resolve, pivot_root, umount_fs,
     with_addr_option,
     with_resolved_addr,
 };
@@ -3412,8 +3413,7 @@ impl LinuxProcess {
         } else {
             // `path_init`: a `dirfd` open on a socket or an eventfd is
             // `ENOTDIR`, as one open on a regular file is.
-            let file = self.get_file_or(dirfd, LxError::ENOTDIR)?;
-            (file.inode(), file.path().clone())
+            self.dir_of_fd(dirfd)?
         };
         walked.set_owned(from);
         Ok(start.lookup_walked(path, follow_max_depth, Some(walked))?)

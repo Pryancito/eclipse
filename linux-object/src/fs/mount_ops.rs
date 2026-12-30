@@ -254,8 +254,20 @@ pub fn mount_fs(
     flags: usize,
     data: &str,
 ) -> LxResult<()> {
+    mount_fs_in(proc, mnt_ns::current(), source, target, fstype, flags, data)
+}
+
+/// [`mount_fs`] in the namespace `ns`.
+fn mount_fs_in(
+    proc: &LinuxProcess,
+    ns: Arc<MountNamespace>,
+    source: Option<&str>,
+    target: &str,
+    fstype: &str,
+    flags: usize,
+    data: &str,
+) -> LxResult<()> {
     let target_norm = normalize_target(target);
-    let ns = mnt_ns::current();
     // A process in a user namespace other than the machine's mounts only
     // what Linux marks `FS_USERNS_MOUNT` and this kernel can make: a tmpfs
     // and a devpts. procfs, sysfs and mqueue also need the pid, network or
@@ -1161,6 +1173,62 @@ fn is_mount_flag_word(word: &str) -> bool {
             | "nodiratime"
             | "nosymfollow"
     ) || word.is_empty()
+}
+
+/// A new mount of `fstype` made nowhere yet: what `fsmount(2)` hands back
+/// once it is used as a directory (`openat(fsmfd, ...)`), before
+/// `move_mount` puts it anywhere. It is made in a namespace of its own
+/// that nobody else finds, as Linux makes it in an anonymous one, and taken
+/// off it again; `None` where the mount is not one this can hold (a
+/// filesystem served by a process, which only its helper mounts, or a line
+/// of the table with nothing under it).
+pub fn build_detached(
+    proc: &LinuxProcess,
+    source: Option<&str>,
+    fstype: &str,
+    flags: usize,
+    data: &str,
+) -> LxResult<Option<super::mount_fd::Built>> {
+    let anon = MountNamespace::anonymous(mnt_ns::current().user_ns().clone());
+    mount_fs_in(proc, anon.clone(), source, "/", fstype, flags, data)?;
+    let Some(base) = anon.root() else {
+        return Ok(None);
+    };
+    let entry = anon.table().lock().iter().find(|m| m.target == "/").cloned();
+    let Some(entry) = entry.filter(|m| m.backed) else {
+        return Ok(None);
+    };
+    let mount = match base.detach_mounted() {
+        Ok(mount) => mount,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(super::mount_fd::Built::new(mount, entry)))
+}
+
+/// Put `built` ([`build_detached`]) at `target` of the caller's namespace,
+/// as `move_mount` does with a mount that is nowhere: the files opened in it
+/// are in it still, and find their way up from where it now is.
+pub fn attach_detached(built: &super::mount_fd::Built, target: &str) -> LxResult<()> {
+    let ns = mnt_ns::current();
+    let target_norm = normalize_target(target);
+    let node = resolve_in(&ns, &target_norm)?;
+    let parent = propagation::shared_parent(&ns, &target_norm);
+    let mount = built.take_mount().ok_or(LxError::EINVAL)?;
+    if let Err(e) = node.attach(mount.clone()) {
+        built.put_back(mount);
+        return Err(e.into());
+    }
+    let entry = MountEntry {
+        target: target_norm.clone(),
+        ..built.entry.clone()
+    };
+    super::record_mount(&mut ns.table().lock(), entry);
+    if let Some(parent) = parent {
+        propagation::after_mount(&ns, &parent, &target_norm);
+    }
+    super::mount_fd::note_attached(built.id, &target_norm);
+    super::dcache::invalidate();
+    Ok(())
 }
 
 /// A copy of the mount `new` of `from_ns` made at `at` in `to_ns` by

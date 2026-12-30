@@ -148,6 +148,23 @@ impl MountNamespace {
         }
     }
 
+    /// An empty namespace of `user_ns` that no process is in and nobody
+    /// finds: a directory of nothing for a mount to be made on, and taken
+    /// away from again ([`mount_ops::build_detached`]). What `fsmount(2)`
+    /// makes lives in one like it (Linux's anonymous namespace) until
+    /// `move_mount` puts it somewhere.
+    pub(crate) fn anonymous(user_ns: Arc<UserNamespace>) -> Arc<Self> {
+        let base = rcore_fs_mountfs::MountFS::new(rcore_fs_ramfs::RamFS::new());
+        Arc::new(MountNamespace {
+            inum: NEXT_INUM.fetch_add(1, Ordering::Relaxed),
+            user_ns,
+            own: Some(Own {
+                root: RwLock::new(base.mountpoint_root_inode()),
+                table: Mutex::new(Vec::new()),
+            }),
+        })
+    }
+
     /// A namespace of its own with a copy of this one's mounts, as
     /// `copy_mnt_ns` makes it, and how a node of this one's tree is found in
     /// the copy ([`TreeCopy::translate`]): the root and working directory of

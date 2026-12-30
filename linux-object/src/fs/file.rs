@@ -2105,9 +2105,11 @@ impl FileLike for File {
     /// open, and a memfd, which no directory holds.
     fn link_name(&self) -> String {
         let inode = self.inner.read().inode.clone();
+        // Named from where it is now, for a file of a mount `fsmount` made.
+        let path = super::mount_fd::path_now(&self.path);
         match inode.metadata() {
-            Ok(m) if m.nlinks == 0 => alloc::format!("{} (deleted)", self.path),
-            _ => self.path.clone(),
+            Ok(m) if m.nlinks == 0 => alloc::format!("{} (deleted)", path),
+            _ => path,
         }
     }
 
