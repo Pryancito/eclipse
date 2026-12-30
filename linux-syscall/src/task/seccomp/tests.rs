@@ -182,19 +182,13 @@ fn tsync_puts_every_thread_in_or_none() {
             assert_eq!(tsync(0), Ok(free.id() as usize), "its tid, and not 0");
             assert_eq!(tsync(FLAG_TSYNC_ESRCH), Err(LxError::ESRCH));
             assert_eq!(mode(sys), (MODE_FILTER, 1), "nobody changed");
-            // Unless that thread is on its way out (`PF_EXITING`): a leader
-            // that called `pthread_exit` is still listed when the sibling
-            // its exit woke tries to sync (`tsync_vs_dead_thread_leader`).
-            free.lock_linux().set_exiting();
-            assert_eq!(tsync(0), Ok(0), "an exiting thread does not block it");
-            assert_eq!(mode(sys), (MODE_FILTER, 2));
 
             // A thread made while its creator was being synced: it copied
             // the old mode, and takes the new one once it is in the list.
             let late = Thread::create_linux(&it).unwrap();
             assert!(!late.linux_ext().unwrap().seccomp_is_on());
             it.linux().give_seccomp(sys.thread, &late);
-            assert_eq!(late.lock_linux().seccomp().filters(), 2);
+            assert_eq!(late.lock_linux().seccomp().filters(), 1);
 
             free.terminate_abandoned();
             late.terminate_abandoned();

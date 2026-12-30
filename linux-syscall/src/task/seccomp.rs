@@ -113,12 +113,9 @@ impl Syscall<'_> {
         // All or none: one thread with a filter this one does not have, and
         // nobody changes.
         for t in &siblings {
-            // A thread on its way out is skipped, as Linux skips
-            // `PF_EXITING`: `pthread_join` on a leader that called
-            // `pthread_exit` returns before the leader leaves the list.
             let stays = t
                 .try_lock_linux()
-                .is_some_and(|t| !t.exiting() && !t.seccomp().may_be_replaced_by(&mine));
+                .is_some_and(|t| !t.seccomp().may_be_replaced_by(&mine));
             if stays {
                 return if flags & FLAG_TSYNC_ESRCH != 0 {
                     Err(LxError::ESRCH)
