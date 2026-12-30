@@ -2969,6 +2969,18 @@ impl LinuxProcess {
         out
     }
 
+    /// [`Self::get_file_likes`] into `out`, emptied first: for a caller that
+    /// asks again and again (each pass of a `poll`) and keeps the buffer.
+    pub fn get_file_likes_into<I>(&self, fds: I, out: &mut Vec<Option<Arc<dyn FileLike>>>)
+    where
+        I: IntoIterator<Item = FileDesc>,
+    {
+        out.clear();
+        let inner = self.inner.lock();
+        let t = inner.fds.lock();
+        out.extend(fds.into_iter().map(|fd| t.files.get(&fd).cloned()));
+    }
+
     /// get all files
     pub fn get_files(&self) -> LxResult<HashMap<FileDesc, Arc<dyn FileLike>>> {
         let inner = self.inner.lock();
