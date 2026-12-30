@@ -1874,13 +1874,15 @@ async fn run_user(thread: CurrentThread) {
 /// (`force_sigsegv`), which the next pass of the run loop delivers.
 fn rseq_resume(thread: &CurrentThread, ctx: &mut UserContext) -> bool {
     let ip = ctx.get_field(UserContextField::InstrPointer);
-    match linux_syscall::rseq_before_user(&thread.inner(), ip) {
+    match linux_syscall::rseq_before_user(thread, ip) {
         linux_syscall::RseqResume::Continue => true,
         linux_syscall::RseqResume::At(to) => {
             ctx.set_field(UserContextField::InstrPointer, to);
             true
         }
         linux_syscall::RseqResume::Segv => {
+            // Not going out: the ports armed for this trip are not used.
+            kernel_hal::ioport::disarm();
             force_fault_signal(
                 thread,
                 Signal::SIGSEGV,

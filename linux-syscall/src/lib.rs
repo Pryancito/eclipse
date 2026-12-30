@@ -434,6 +434,7 @@ mod dispatch_tests;
 mod file;
 mod heap_room;
 mod intarg;
+mod ioport;
 mod ipc;
 mod misc;
 /// Structures whose 32-bit image is the native one with every word
@@ -1336,6 +1337,8 @@ impl Syscall<'_> {
             Sys::CREAT => self.sys_creat(a0.into(), a1).await,
             Sys::LCHOWN => self.sys_lchown(a0.into(), a1, a2),
             Sys::ARCH_PRCTL => self.sys_arch_prctl(a0 as _, a1),
+            Sys::IOPL => self.sys_iopl(a0),
+            Sys::IOPERM => self.sys_ioperm(a0, a1, a2),
             Sys::TIME => self.sys_time(a0.into()),
             Sys::CLONE => {
                 self.after_heap_oom(
