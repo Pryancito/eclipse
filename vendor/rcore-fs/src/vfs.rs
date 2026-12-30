@@ -393,6 +393,12 @@ pub struct Walked {
     /// of each one before a name is looked up in it. Without it the walk
     /// searches every directory, as the kernel's own walks do.
     pub search: Option<Search>,
+    /// Whether whoever walks may follow a symlink met in a sticky
+    /// directory everybody may write to (`may_follow_link`, the
+    /// `fs.protected_symlinks` sysctl), asked with the directory's and the
+    /// link's metadata. A link followed there is never a walk to remember,
+    /// as the answer depends on who walked.
+    pub follow: Option<FollowCheck>,
     /// The directories on the way that not everybody may search, which a
     /// walk remembered by its path has to ask again for each walker.
     pub gates: Vec<Arc<dyn INode>>,
@@ -463,6 +469,10 @@ impl Deps {
 /// The question [`Walked::search`] asks: whether a directory, with that
 /// metadata, may be searched.
 pub type Search = Arc<dyn Fn(&dyn INode, &Metadata) -> Result<()> + Send + Sync>;
+
+/// The question [`Walked::follow`] asks: the directory's metadata, then
+/// the link's.
+pub type FollowCheck = Arc<dyn Fn(&Metadata, &Metadata) -> Result<()> + Send + Sync>;
 
 impl Walked {
     /// `may_lookup`: whether a name may be looked up in `dir`, whose
@@ -712,6 +722,16 @@ fn lookup_with_budget(
         if found.type_ == FileType::SymLink && (on_the_way || follow_last) {
             if budget == 0 || inode.follow_denied() {
                 return Err(FsError::SymLoop);
+            }
+            // In a sticky directory everybody may write to (`/tmp`), the
+            // link may be one an attacker planted.
+            if here.mode & 0o1002 == 0o1002 {
+                if let Some(walked) = walked.as_deref_mut() {
+                    walked.jumped = true;
+                    if let Some(may) = &walked.follow {
+                        may(&here, &found)?;
+                    }
+                }
             }
             // A magic link leads to an inode, and the walk goes on from it.
             if let Some(jump) = inode.jump() {

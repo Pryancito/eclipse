@@ -81,6 +81,7 @@ mod locks;
 mod maps;
 mod mqueue_sysctl;
 mod ns_last_pid;
+mod protected_sysctl;
 mod user_sysctl;
 mod verity_sysctl;
 mod vm_dirty_sysctl;
@@ -2382,7 +2383,9 @@ impl INode for ProcSysFsDirINode {
             "mqueue" => Ok(Arc::new(mqueue_sysctl::ProcSysFsMqueueDirINode)),
             "verity" => Ok(Arc::new(verity_sysctl::ProcSysFsVerityDirINode)),
             "fanotify" => Ok(Arc::new(fanotify_sysctl::ProcSysFsFanotifyDirINode)),
-            _ => tunables::pipe_user_pages(name).ok_or(FsError::EntryNotFound),
+            _ => tunables::pipe_user_pages(name)
+                .or_else(|| protected_sysctl::find(name))
+                .ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2399,7 +2402,9 @@ impl INode for ProcSysFsDirINode {
             9 => Ok("fanotify".into()),
             10 => Ok("pipe-user-pages-hard".into()),
             11 => Ok("pipe-user-pages-soft".into()),
-            _ => Err(FsError::EntryNotFound),
+            n => protected_sysctl::name(n - 12)
+                .map(Into::into)
+                .ok_or(FsError::EntryNotFound),
         }
     }
 }

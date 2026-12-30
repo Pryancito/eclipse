@@ -9,6 +9,7 @@ mod btrfs_opts;
 mod btrfs_props;
 mod btrfs_remap;
 mod btrfs_subvol_mount;
+pub mod protected;
 pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
 pub use fsverity::FS_VERITY_FL;
 pub mod verity_sig;
