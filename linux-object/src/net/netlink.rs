@@ -2,6 +2,7 @@
 
 use super::socket_address::*;
 use crate::fs::{OpenFlags, PollEvents, PollStatus};
+use crate::net::get_net_device;
 use crate::{
     error::{LxError, LxResult},
     fs::FileLike,
@@ -14,7 +15,6 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core::{mem::size_of, slice};
-use crate::net::get_net_device;
 use kernel_hal::thread;
 use lock::Mutex;
 use zcore_drivers::scheme::RouteInfo;
@@ -1552,8 +1552,7 @@ fn find_link(data: &[u8]) -> Result<alloc::sync::Arc<dyn zcore_drivers::scheme::
     let off = size_of::<NetlinkMessageHeader>();
     let msg: IfaceInfoMsg = read_struct(data, off).ok_or(errno::EINVAL)?;
     if msg.ifi_index > 0 {
-        return crate::net::iface_by_linux_ifindex(msg.ifi_index as u32)
-            .map_err(|_| errno::ENODEV);
+        return crate::net::iface_by_linux_ifindex(msg.ifi_index as u32).map_err(|_| errno::ENODEV);
     }
     let name = link_name(data, off + size_of::<IfaceInfoMsg>()).ok_or(errno::ENODEV)?;
     crate::net::iface_by_name(&name).map_err(|_| errno::ENODEV)
@@ -1661,7 +1660,8 @@ fn new_link(data: &[u8], kind: &str, info: &[u8]) -> i32 {
     let peer_name = peer.as_deref().and_then(|p| link_name(p, peer_attrs));
     let (here, there) = match (
         link_target_ns(data, off),
-        peer.as_deref().map_or(Ok(None), |p| link_target_ns(p, peer_attrs)),
+        peer.as_deref()
+            .map_or(Ok(None), |p| link_target_ns(p, peer_attrs)),
     ) {
         (Ok(here), Ok(there)) => (here, there),
         (Err(e), _) | (_, Err(e)) => return e,

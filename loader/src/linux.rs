@@ -3874,9 +3874,9 @@ mod mount_help;
 #[cfg(feature = "zircon-gateway")]
 mod net_lend;
 #[cfg(feature = "zircon-gateway")]
-mod netns_stack;
-#[cfg(feature = "zircon-gateway")]
 mod net_wire;
+#[cfg(feature = "zircon-gateway")]
+mod netns_stack;
 #[cfg(feature = "zircon-gateway")]
 mod syncobj_serve;
 #[cfg(feature = "zircon-gateway")]

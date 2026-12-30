@@ -275,13 +275,13 @@ pub mod netns;
 /// Sockets served by a network stack that runs as a process.
 pub mod user_stack;
 
+pub mod ethtool;
 /// missing documentation
 pub mod packet;
 /// `/dev/net/tun`: TUN and TAP interfaces.
 pub mod sysctl;
 pub mod tun;
 pub mod veth;
-pub mod ethtool;
 pub use packet::*;
 
 /// missing documentation
@@ -2625,12 +2625,18 @@ fn proc_net_peer(
 /// and state 01 when they are connected, and the bytes they hold unread.
 /// The sockets of the other family are [`proc_net_udp6_content`]'s.
 pub fn proc_net_udp_content() -> alloc::string::String {
-    proc_net_udp_of(ProcNetFamily::V4, &netns::current().link().listed_datagrams())
+    proc_net_udp_of(
+        ProcNetFamily::V4,
+        &netns::current().link().listed_datagrams(),
+    )
 }
 
 /// `/proc/net/udp6`: as [`proc_net_tcp6_content`].
 pub fn proc_net_udp6_content() -> alloc::string::String {
-    proc_net_udp_of(ProcNetFamily::V6, &netns::current().link().listed_datagrams())
+    proc_net_udp_of(
+        ProcNetFamily::V6,
+        &netns::current().link().listed_datagrams(),
+    )
 }
 
 /// One of the two tables of UDP, with `served` the sockets of the stack

@@ -225,10 +225,7 @@ impl Drop for NetNamespace {
         let pid = self.stack_pid.swap(0, Ordering::AcqRel);
         if pid != 0 {
             SERVES.lock().remove(&pid);
-            let _ = crate::process::send_signal_to_process(
-                pid,
-                crate::signal::Signal::SIGKILL,
-            );
+            let _ = crate::process::send_signal_to_process(pid, crate::signal::Signal::SIGKILL);
         }
         let id = self.inum;
         let cards: Vec<_> = kernel_hal::net::get_net_device()

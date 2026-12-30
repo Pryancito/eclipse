@@ -13,9 +13,9 @@
 use crate::error::{LxError, LxResult};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use core::convert::TryInto;
 use kernel_hal::user::{UserInOutPtr, UserInPtr};
 use lock::Mutex;
-use core::convert::TryInto;
 
 /// `SIOCETHTOOL`.
 pub const SIOCETHTOOL: usize = 0x8946;
