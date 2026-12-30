@@ -331,7 +331,9 @@ impl Syscall<'_> {
         // does not refuse it, and `from_bits_truncate` below would drop the
         // bit and hand back a normal mapping.
         if flags & MAP_HUGETLB != 0 || huge_file.is_some() {
-            return self.mmap_hugetlb(addr, len, prot, flags, shared, huge_file).await;
+            return self
+                .mmap_hugetlb(addr, len, prot, flags, shared, huge_file)
+                .await;
         }
         // An x86_64 flag: elsewhere `MAP_32BIT` is 0 and nothing asks for it.
         #[cfg(target_arch = "x86_64")]

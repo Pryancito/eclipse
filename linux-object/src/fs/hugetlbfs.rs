@@ -107,7 +107,8 @@ impl Options {
                 }
                 "nr_inodes" => o.max_inodes = Some(memparse(val).ok_or(LxError::EINVAL)?),
                 "mode" => {
-                    o.mode = Some(u16::from_str_radix(val, 8).map_err(|_| LxError::EINVAL)? & 0o7777)
+                    o.mode =
+                        Some(u16::from_str_radix(val, 8).map_err(|_| LxError::EINVAL)? & 0o7777)
                 }
                 "uid" => o.uid = Some(val.parse().map_err(|_| LxError::EINVAL)?),
                 "gid" => o.gid = Some(val.parse().map_err(|_| LxError::EINVAL)?),
@@ -217,7 +218,10 @@ impl FileSystem for HugeFs {
 
     fn info(&self) -> FsInfo {
         let (blocks, free) = match self.max_pages {
-            Some(max) => (max, max.saturating_sub(self.used_pages.load(Ordering::Relaxed))),
+            Some(max) => (
+                max,
+                max.saturating_sub(self.used_pages.load(Ordering::Relaxed)),
+            ),
             None => (0, 0),
         };
         let (files, ffree) = match self.max_inodes {
@@ -316,7 +320,13 @@ impl INode for HugeDir {
         m.ctime = metadata.ctime;
         Ok(())
     }
-    fn create2(&self, name: &str, type_: FileType, mode: u32, _data: usize) -> Result<Arc<dyn INode>> {
+    fn create2(
+        &self,
+        name: &str,
+        type_: FileType,
+        mode: u32,
+        _data: usize,
+    ) -> Result<Arc<dyn INode>> {
         let fs = self.hfs()?;
         if self.entries.lock().contains_key(name) {
             return Err(FsError::EntryExist);
@@ -417,10 +427,18 @@ impl INode for HugeDir {
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match name {
-            "." => self.me.upgrade().map(|d| d as Arc<dyn INode>).ok_or(FsError::DirRemoved),
+            "." => self
+                .me
+                .upgrade()
+                .map(|d| d as Arc<dyn INode>)
+                .ok_or(FsError::DirRemoved),
             ".." => match self.parent.lock().as_ref().and_then(|p| p.upgrade()) {
                 Some(p) => Ok(p),
-                None => self.me.upgrade().map(|d| d as Arc<dyn INode>).ok_or(FsError::DirRemoved),
+                None => self
+                    .me
+                    .upgrade()
+                    .map(|d| d as Arc<dyn INode>)
+                    .ok_or(FsError::DirRemoved),
             },
             _ => self
                 .entries
@@ -497,6 +515,22 @@ impl HugeFile {
         self.drop_pages(first, end);
     }
 
+    /// [`Self::fill`], again for a moment when the pool is short: a page
+    /// this file just let go of can still be held by a fault that was
+    /// reading it out of a mapping as it left; that fault lets go as soon
+    /// as it is done. Waits with no lock held.
+    fn fill_settling(&self, first: usize, end: usize) -> LxResult<()> {
+        let until = kernel_hal::timer::timer_now() + core::time::Duration::from_millis(200);
+        loop {
+            match self.fill(first, end) {
+                Err(LxError::ENOMEM) if kernel_hal::timer::timer_now() < until => {
+                    core::hint::spin_loop()
+                }
+                r => return r,
+            }
+        }
+    }
+
     /// [`Self::fill`] (with `fill`) for a caller that may wait (an
     /// `mmap`), then `then` with the pages still held, so no drop comes in
     /// between: when the pool is short while pages of this file are still
@@ -512,7 +546,11 @@ impl HugeFile {
     ) -> LxResult<R> {
         loop {
             let changing = self.changing.lock();
-            match if fill { self.fill_held(first, end) } else { Ok(()) } {
+            match if fill {
+                self.fill_held(first, end)
+            } else {
+                Ok(())
+            } {
                 Err(LxError::ENOMEM) if self.dropping.load(Ordering::Acquire) != 0 => {
                     drop(changing);
                     while self.dropping.load(Ordering::Acquire) != 0 {
@@ -529,7 +567,9 @@ impl HugeFile {
         let dropped: Vec<_> = {
             let mut pages = self.pages.lock();
             let end = end.min(pages.len());
-            (first.min(end)..end).filter_map(|i| pages[i].take()).collect()
+            (first.min(end)..end)
+                .filter_map(|i| pages[i].take())
+                .collect()
         };
         if let Ok(fs) = self.hfs() {
             fs.give_back(dropped.len());
@@ -677,7 +717,9 @@ impl INode for HugeFile {
     fn preallocate(&self, offset: usize, len: usize) -> Option<Result<()>> {
         let first = offset / HPAGE_SIZE;
         let end = offset.checked_add(len)?.div_ceil(HPAGE_SIZE);
-        let r = self.fill(first, end).map_err(|_| FsError::NoDeviceSpace);
+        let r = self
+            .fill_settling(first, end)
+            .map_err(|_| FsError::NoDeviceSpace);
         // Allocated, not reserved: `hugetlbfs_fallocate` faults them in.
         let pages: Vec<_> = {
             let pages = self.pages.lock();

@@ -130,7 +130,11 @@ impl VMObjectRuns {
             let i = at / run_len;
             let in_run = at % run_len;
             let n = (run_len - in_run).min(len - done);
-            let run = if use_ { Some(self.used(i)?) } else { self.present(i) };
+            let run = if use_ {
+                Some(self.used(i)?)
+            } else {
+                self.present(i)
+            };
             if let Some(run) = run {
                 f(&run, in_run, done, n)?;
             }
@@ -255,10 +259,7 @@ impl VMObjectTrait for VMObjectRuns {
         // Whole runs only: the first that starts in the range, to the last
         // that ends in it.
         let first = page_idx.div_ceil(self.run_pages);
-        let end = page_idx
-            .saturating_add(count)
-            .min(self.size() / PAGE_SIZE)
-            / self.run_pages;
+        let end = page_idx.saturating_add(count).min(self.size() / PAGE_SIZE) / self.run_pages;
         if first >= end {
             return;
         }
@@ -284,7 +285,9 @@ impl VMObjectTrait for VMObjectRuns {
     }
 
     fn complete_info(&self, info: &mut VmoInfo) {
-        let present = (0..self.runs.len()).filter(|&i| self.present(i).is_some()).count();
+        let present = (0..self.runs.len())
+            .filter(|&i| self.present(i).is_some())
+            .count();
         info.committed_bytes = (present * self.run_pages * PAGE_SIZE) as u64;
     }
 

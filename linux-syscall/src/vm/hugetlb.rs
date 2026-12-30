@@ -163,11 +163,9 @@ impl Syscall<'_> {
         // A sealed memfd (`MFD_HUGETLB`): as `seal_check_write` in the file
         // arm of `mmap_map`.
         let memfd_map = match &file {
-            Some((_, inode, _)) if shared => Some(linux_object::fs::memfd_shared_map(
-                inode,
-                want_write,
-                true,
-            )?),
+            Some((_, inode, _)) if shared => {
+                Some(linux_object::fs::memfd_shared_map(inode, want_write, true)?)
+            }
             _ => None,
         };
         let ceiling = match memfd_map.as_ref().is_some_and(|m| m.write_sealed) {

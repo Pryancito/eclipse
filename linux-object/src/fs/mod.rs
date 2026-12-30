@@ -76,8 +76,9 @@ pub(crate) mod kvm_state;
 #[path = "kvm/tables.rs"]
 pub(crate) mod kvm_tables;
 mod late_root;
-/// `/dev/loop-control` and `/dev/loopN`.
+/// hugetlbfs: files whose pages are 2 MiB pages of the huge page pool.
 pub mod hugetlbfs;
+/// `/dev/loop-control` and `/dev/loopN`.
 pub mod loopdev;
 mod memfd;
 mod mnt_ns;

@@ -407,7 +407,8 @@ pub const MFD_NAME_MAX_LEN: usize = 255 - "memfd:".len();
 /// `unsigned int`: the bits above it never reached `memfd_create` on Linux, so
 /// they cannot be rejected here either.
 pub fn memfd_args(name: &str, flags: usize) -> LxResult<usize> {
-    const MFD_ALL_FLAGS: usize = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC | MFD_HUGETLB;
+    const MFD_ALL_FLAGS: usize =
+        MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC | MFD_HUGETLB;
 
     let flags = flags & u32::MAX as usize;
     // The size encoding in bits 26..31 only goes with `MFD_HUGETLB`, and
