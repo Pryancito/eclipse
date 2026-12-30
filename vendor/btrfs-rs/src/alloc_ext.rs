@@ -228,9 +228,18 @@ impl FreeSpace {
     /// `flags` (METADATA, SYSTEM, or mixed).
     pub fn alloc_tree_block(&mut self, owner: u64, level: u8, flags: u64) -> Result<u64> {
         let nodesize = self.nodesize;
-        let bytenr = self
-            .alloc_range(flags, nodesize, nodesize)
-            .ok_or(Error::NoSpace)?;
+        let Some(bytenr) = self.alloc_range(flags, nodesize, nodesize) else {
+            warn!(
+                "btrfs: no room for a tree block of tree {} (flags {:#x}): {:?}",
+                owner,
+                flags,
+                self.bgs
+                    .values()
+                    .map(|bg| (bg.start, bg.len, bg.flags, bg.used))
+                    .collect::<Vec<_>>()
+            );
+            return Err(Error::NoSpace);
+        };
         self.account(bytenr, nodesize, 1)?;
         self.pending.push(PendingOp::AddMeta {
             bytenr,

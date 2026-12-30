@@ -64,6 +64,9 @@ pub struct FsStat {
     pub bytes_used: u64,
 }
 
+/// Commit rounds after which the free space tree is given up (see `commit`).
+const FST_MAX_ROUNDS: u32 = 64;
+
 pub struct Btrfs {
     pub(crate) vol: Volume,
     roots: RootCache,
@@ -264,6 +267,12 @@ impl Btrfs {
             total_bytes: self.vol.sb.total_bytes(),
             bytes_used: (self.vol.sb.bytes_used() as i64 + self.alloc.bytes_used_delta) as u64,
         }
+    }
+
+    /// Bytes still free in DATA block groups, and what new chunks could
+    /// add: what a write that allocates can count on.
+    pub fn data_room(&self) -> u64 {
+        self.alloc.data_free() + self.alloc.dev_free.iter().map(|(_, l)| l).sum::<u64>()
     }
 
     fn writable(&self) -> Result<()> {
@@ -577,9 +586,19 @@ impl Btrfs {
     /// Flush dirty block-group items and (when needed) the superblock.
     fn commit(&mut self, force_sb: bool) -> Result<()> {
         self.apply_pending()?;
+        let mut rounds = 0u32;
         loop {
             // Free space tree edits allocate and free blocks of their own:
             // run them inside the loop so that what they touch is written too.
+            rounds += 1;
+            if rounds > FST_MAX_ROUNDS && self.fst_enabled {
+                // Never spin here: give the tree up as Linux would find a
+                // stale one, marked for rebuild.
+                warn!("btrfs: free space tree did not settle; marking it for rebuild");
+                self.fst_enabled = false;
+                self.alloc.fst_touched = Default::default();
+                self.invalidate_free_space_tree()?;
+            }
             if self.sync_free_space_tree()? {
                 self.apply_pending()?;
             }

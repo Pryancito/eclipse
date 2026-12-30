@@ -15,6 +15,7 @@
 //! the first time they are touched; Linux reads either form and converts
 //! back when it sees fit.
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use crate::fs::Btrfs;
@@ -101,7 +102,10 @@ impl Btrfs {
             Some(_) => return Err(Error::Corrupt("free space info")),
             None => (0, 0, false),
         };
+        let old_count = count;
         let (mut a, mut b) = (a, b);
+        // The tree's extent items in the range being rewritten.
+        let mut old_ext: Vec<(u64, u64)> = Vec::new();
         if flags & USING_BITMAPS != 0 || !existed {
             // Rewrite the whole group as extents.
             a = bg;
@@ -143,7 +147,6 @@ impl Btrfs {
                     _ => break,
                 }
             }
-            let mut old = Vec::new();
             let mut hi = b;
             self.tree().iter_from(
                 FREE_SPACE_TREE,
@@ -154,16 +157,12 @@ impl Btrfs {
                     }
                     if k.item_type == FREE_SPACE_EXTENT_KEY {
                         hi = hi.max(k.objectid + k.offset);
-                        old.push(*k);
+                        old_ext.push((k.objectid, k.offset));
                     }
                     Ok(true)
                 },
             )?;
             b = hi.min(bg_end);
-            count -= old.len() as i64;
-            for k in old {
-                self.tree().delete(FREE_SPACE_TREE, k)?;
-            }
         }
         // What the extent tree leaves free in [a, b): the allocator's free
         // map plus the superblock stripes it keeps for itself (Linux's tree
@@ -181,15 +180,27 @@ impl Btrfs {
             .filter(|&(s, e)| e > s)
             .map(|(s, e)| (s, e - s))
             .collect();
-        for &(s, l) in &fresh {
+        // Only what differs is edited: an unchanged range costs no tree
+        // edit, so the commit's loop (edits that allocate touch ranges in
+        // turn) ends.
+        let old_set: BTreeSet<(u64, u64)> = old_ext.iter().copied().collect();
+        let fresh_set: BTreeSet<(u64, u64)> = fresh.iter().copied().collect();
+        for &(s, l) in old_set.difference(&fresh_set) {
+            self.tree()
+                .delete(FREE_SPACE_TREE, Key::new(s, FREE_SPACE_EXTENT_KEY, l))?;
+            count -= 1;
+        }
+        for &(s, l) in fresh_set.difference(&old_set) {
             self.tree()
                 .insert(FREE_SPACE_TREE, Key::new(s, FREE_SPACE_EXTENT_KEY, l), &[])?;
+            count += 1;
         }
-        count += fresh.len() as i64;
         let mut info = [0u8; 8];
         put_u32(&mut info, 0, count.max(0) as u32);
         put_u32(&mut info, 4, 0);
-        self.tree().set_item(FREE_SPACE_TREE, info_key, &info)?;
+        if !existed || count != old_count || flags != 0 {
+            self.tree().set_item(FREE_SPACE_TREE, info_key, &info)?;
+        }
         Ok(())
     }
 }
