@@ -206,3 +206,90 @@ fn a_cut_inside_a_sector_does_not_bring_back_old_bytes() {
     }
     check(&img.0);
 }
+
+#[test]
+fn seek_finds_the_holes_and_the_data() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("seek", 256 << 20, &[]);
+    let mut fs = mount(&img.0);
+    let root = fs.root_ino();
+    let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+    // Data in [8K, 16K) and [32K, 36K), file 64K long.
+    fs.write(a, 8192, &[1u8; 8192]).unwrap();
+    fs.write(a, 32768, &[1u8; 4096]).unwrap();
+    fs.truncate(a, 65536).unwrap();
+    assert_eq!(fs.seek_data_hole(a, true, 0).unwrap(), Some(8192));
+    assert_eq!(fs.seek_data_hole(a, false, 0).unwrap(), Some(0));
+    assert_eq!(fs.seek_data_hole(a, false, 9000).unwrap(), Some(16384));
+    assert_eq!(fs.seek_data_hole(a, true, 16384).unwrap(), Some(32768));
+    assert_eq!(fs.seek_data_hole(a, true, 36864).unwrap(), None);
+    assert_eq!(fs.seek_data_hole(a, false, 36000).unwrap(), Some(36864));
+    assert_eq!(fs.seek_data_hole(a, false, 65536).unwrap(), None);
+    // A small file is inline: data from 0, the hole at its end.
+    let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+    fs.write(b, 0, b"hello").unwrap();
+    assert_eq!(fs.seek_data_hole(b, true, 0).unwrap(), Some(0));
+    assert_eq!(fs.seek_data_hole(b, false, 0).unwrap(), Some(5));
+    fs.sync().unwrap();
+    drop(fs);
+    check(&img.0);
+}
+
+#[test]
+fn a_punched_hole_reads_zeros_and_is_a_hole() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("punch", 256 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(a, 0, &vec![7u8; 5 * 4096]).unwrap();
+        fs.sync().unwrap();
+        // The middle of one extent: it becomes two.
+        fs.punch_hole(a, 4096, 4096).unwrap();
+        assert_eq!(fs.seek_data_hole(a, false, 0).unwrap(), Some(4096));
+        assert_eq!(fs.seek_data_hole(a, true, 4096).unwrap(), Some(8192));
+        // Unaligned: the edges are zeroed, the whole sector between freed.
+        fs.punch_hole(a, 12000, 6000).unwrap();
+        let mut buf = vec![9u8; 5 * 4096];
+        fs.read(a, 0, &mut buf).unwrap();
+        for (i, &b) in buf.iter().enumerate() {
+            let zero = (4096..8192).contains(&i) || (12000..18000).contains(&i);
+            assert_eq!(b, if zero { 0 } else { 7 }, "byte {}", i);
+        }
+        assert_eq!(fs.stat(a).unwrap().size, 5 * 4096);
+        // A write back into the hole gets room again.
+        fs.write(a, 4096, &[3u8; 100]).unwrap();
+        fs.read(a, 4096, &mut buf[..200]).unwrap();
+        assert_eq!(&buf[..100], &[3u8; 100][..]);
+        assert!(buf[100..200].iter().all(|&b| b == 0));
+        // All of a second file: its extent is freed.
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(b, 0, &vec![1u8; 8192]).unwrap();
+        fs.punch_hole(b, 0, 8192).unwrap();
+        assert_eq!(fs.seek_data_hole(b, true, 0).unwrap(), None);
+        // A cut inside the tail a punch left: it must still end inside
+        // its extent.
+        let c = fs.create(root, "c", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(c, 0, &vec![2u8; 5 * 4096]).unwrap();
+        fs.punch_hole(c, 4096, 4096).unwrap();
+        fs.truncate(c, 3 * 4096 + 100).unwrap();
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        fs.unlink(root, "a").unwrap();
+        fs.unlink(root, "b").unwrap();
+        fs.unlink(root, "c").unwrap();
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+}

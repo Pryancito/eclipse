@@ -12,7 +12,7 @@ use crate::volume::Volume;
 use crate::{Error, Result};
 
 mod reflink;
-pub use reflink::{hash_extent_data_ref, MAX_DEDUPE_LEN};
+pub use reflink::hash_extent_data_ref;
 
 /// Reserved physical area at the start of the device (contains the primary
 /// superblock at 64 KiB).
@@ -595,15 +595,33 @@ impl Btrfs {
             }
             PendingOp::DelData { bytenr, len, .. } => {
                 let key = Key::new(bytenr, EXTENT_ITEM_KEY, len);
-                match t.get(EXTENT_TREE, key)? {
+                let last = match t.get(EXTENT_TREE, key)? {
                     Some(data) if get_u64(&data, 0) > 1 => {
+                        // Another mapping still refers to it (a punched
+                        // extent cut in two): one ref less, the space stays.
+                        let one_inline = data.len() == EXTENT_ITEM_LEN + 1 + 28
+                            && data[24] == EXTENT_DATA_REF_KEY;
                         t.update_in_place(EXTENT_TREE, key, |d| {
                             let refs = get_u64(d, 0);
                             put_u64(d, 0, refs - 1);
+                            if one_inline {
+                                put_u32(d, 49, get_u32(d, 49).saturating_sub(1));
+                            }
                         })?;
+                        false
                     }
-                    Some(_) => t.delete(EXTENT_TREE, key)?,
-                    None => warn!("btrfs: freed data extent {} has no extent item", bytenr),
+                    Some(_) => {
+                        t.delete(EXTENT_TREE, key)?;
+                        true
+                    }
+                    None => {
+                        warn!("btrfs: freed data extent {} has no extent item", bytenr);
+                        true
+                    }
+                };
+                drop(t);
+                if last {
+                    self.alloc.release_data(bytenr, len)?;
                 }
             }
         }
@@ -1588,6 +1606,98 @@ impl Btrfs {
 
     /// All file extents of `ino` overlapping `[start, end)` as
     /// (file_offset, extent).
+    /// `fallocate(FALLOC_FL_PUNCH_HOLE)`: `[offset, offset + len)` reads
+    /// as zeros, its whole sectors become a hole and give their space back
+    /// when nothing else maps it (a shared extent stays for its other
+    /// sharers); the size stays. `Unsupported` (nothing changed) for an
+    /// inline extent in the range.
+    pub fn punch_hole(&mut self, ino: u64, offset: u64, len: u64) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.prepare_mutation()?;
+        let size = self.read_inode(ino)?.size;
+        let end = offset.saturating_add(len).min(size);
+        if offset >= end {
+            return Ok(());
+        }
+        let sector = self.vol.sectorsize as u64;
+        let a = offset.div_ceil(sector) * sector;
+        // A cut that reaches the end takes the end's partial sector too.
+        let b = if end == size {
+            end.div_ceil(sector) * sector
+        } else {
+            end / sector * sector
+        };
+        if a < b {
+            for (file_off, ext, _) in self.extents_in_range(ino, a, b)? {
+                if let FileExtent::Inline { ram_bytes, .. } = ext {
+                    if file_off + ram_bytes > a {
+                        return Err(Error::Unsupported("punch into an inline extent"));
+                    }
+                }
+            }
+        }
+        // The partial sectors at the edges: zeros, where there are bytes.
+        for (lo, hi) in [(offset, a.min(end)), (b.max(offset).max(a), end)] {
+            if lo < hi && self.has_disk_bytes_at(ino, lo)? {
+                self.write(ino, lo, &alloc::vec![0u8; (hi - lo) as usize])?;
+            }
+        }
+        let mut inode = self.read_inode(ino)?;
+        if a < b {
+            self.unmap_range(ino, &mut inode, a, b)?;
+            self.insert_hole(ino, a, b)?;
+        }
+        let now = self.now();
+        inode.mtime = now;
+        inode.ctime = now;
+        self.write_inode(ino, &inode)?;
+        self.commit(false)
+    }
+
+    /// `lseek(SEEK_DATA)` (`data`) or `lseek(SEEK_HOLE)` from `offset`:
+    /// where the next data or hole starts, or `None` (`ENXIO`) at or past
+    /// the end. Data is what an extent with bytes maps (inline included);
+    /// the end of the file is always a hole.
+    pub fn seek_data_hole(&mut self, ino: u64, data: bool, offset: u64) -> Result<Option<u64>> {
+        let size = self.read_inode(ino)?.size;
+        if offset >= size {
+            return Ok(None);
+        }
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for (start, ext, _) in self.extents_in_range(ino, offset, size)? {
+            let end = match ext {
+                FileExtent::Inline { ram_bytes, .. } => start + ram_bytes,
+                FileExtent::Regular {
+                    disk_bytenr,
+                    num_bytes,
+                    ..
+                } if disk_bytenr != 0 => start + num_bytes,
+                _ => continue,
+            };
+            let end = end.min(size);
+            if end <= offset || start >= end {
+                continue;
+            }
+            match ranges.last_mut() {
+                Some(last) if last.1 >= start => last.1 = last.1.max(end),
+                _ => ranges.push((start, end)),
+            }
+        }
+        if data {
+            return Ok(ranges.first().map(|&(start, _)| start.max(offset)));
+        }
+        let mut pos = offset;
+        for &(start, end) in &ranges {
+            if start > pos {
+                break;
+            }
+            pos = pos.max(end);
+        }
+        Ok(Some(pos.min(size)))
+    }
+
     /// Whether a regular extent with bytes on disk maps file offset `off`
     /// (a hole or an inline extent does not).
     fn has_disk_bytes_at(&mut self, ino: u64, off: u64) -> Result<bool> {
@@ -2064,24 +2174,6 @@ impl Btrfs {
             return Ok(covered);
         }
         self.set_nodatasum(ino, inode)?;
-        // Remove hole extents (disk_bytenr == 0) that the truncate-up path
-        // may have left in [covered, target).  We must delete them before
-        // calling install_data_extent so that the B-tree insert does not fail
-        // with Error::Exists on the same key offset.
-        {
-            let holes: Vec<u64> = self
-                .extents_in_range(ino, covered, target)?
-                .into_iter()
-                .filter_map(|(file_off, ext, _)| match ext {
-                    FileExtent::Regular { disk_bytenr: 0, .. } => Some(file_off),
-                    _ => None,
-                })
-                .collect();
-            for file_off in holes {
-                let mut t = self.tree();
-                t.delete(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, file_off))?;
-            }
-        }
         // Linux-style speculative preallocation. A naive driver records one
         // extent — and runs one synchronous metadata commit — per write(), so
         // extracting a big package in 4 KiB chunks (libarchive) costs tens of
@@ -2099,11 +2191,23 @@ impl Btrfs {
             let want = covered.saturating_add((target - covered).max(prealloc));
             (want.div_ceil(sector) * sector).max(target)
         };
-        let _ = self.ensure_data_space(alloc_target.saturating_sub(covered));
-        let mut pos = covered;
+        // A write past the end of the data leaves what lies between as a
+        // hole, as Linux does: a NO_HOLES volume needs no item for it, so
+        // `SEEK_HOLE` finds it and it costs no space (generic/285). Older
+        // layouts keep every byte up to the end mapped.
+        let from = if self.vol.sb.incompat_flags() & INCOMPAT_NO_HOLES != 0 {
+            covered.max(write_start / sector * sector)
+        } else {
+            covered
+        };
+        let _ = self.ensure_data_space(alloc_target.saturating_sub(from));
+        let mut pos = from;
         while pos < alloc_target {
             match self.alloc.alloc_data(alloc_target - pos) {
                 Ok((bytenr, got)) => {
+                    // Hole items there (a grow by truncate, a clone of a
+                    // hole) give way, cut where they reach past it.
+                    self.unmap_range(ino, inode, pos, pos + got)?;
                     self.install_data_extent(
                         ino,
                         inode,
@@ -2414,8 +2518,9 @@ impl Btrfs {
                             t.update_in_place(
                                 FS_TREE,
                                 Key::new(ino, EXTENT_DATA_KEY, file_off),
-                                // ram_bytes stays the whole extent's: it is
-                                // where an offset into it is checked against.
+                                // ram_bytes stays the whole extent's: a
+                                // mapping that starts inside it (a punch's
+                                // tail) must still end within it.
                                 |d| put_u64(d, 45, new_len), // num_bytes
                             )?;
                             if disk_bytenr != 0 {
@@ -2796,7 +2901,7 @@ mod compressed_tests {
     }
 
     #[test]
-    fn writing_over_a_compressed_extent_is_refused() {
+    fn writing_over_a_compressed_extent_lands_in_a_new_one() {
         let path = tmpfile("rw", 64 * 1024 * 1024);
         let dev = open_dev(&path);
         mkfs::format(&*dev, &opts()).unwrap();
@@ -2807,20 +2912,28 @@ mod compressed_tests {
 
         let mut fs = Btrfs::mount(open_dev(&path), false).unwrap();
         // Overwriting in place would scribble plaintext into the middle of
-        // the deflate stream and destroy the whole extent.
-        assert_eq!(
-            fs.write(ino, 8192, b"hello"),
-            Err(Error::Unsupported("write to a compressed extent"))
-        );
-        // Truncating inside it would leave a ram_bytes that lies.
-        assert_eq!(
-            fs.truncate(ino, 40_000),
-            Err(Error::Unsupported("truncate inside a compressed extent"))
-        );
-        // ...and the data is still intact after both refusals.
+        // the deflate stream and destroy the whole extent: the sector goes
+        // to a new extent, the rest still maps the compressed one.
+        assert_eq!(fs.write(ino, 8192, b"hello").unwrap(), 5);
+        let mut want = plain.clone();
+        want[8192..8197].copy_from_slice(b"hello");
         let mut got = alloc::vec![0u8; plain.len()];
         assert_eq!(fs.read(ino, 0, &mut got).unwrap(), plain.len());
-        assert_eq!(got, plain);
+        let bad = got.iter().zip(&want).position(|(a, b)| a != b);
+        assert_eq!(bad, None, "first differing byte");
+        // A cut inside it zeroes the rest of its sector the same way.
+        fs.truncate(ino, 40_000).unwrap();
+        let mut got = alloc::vec![0u8; 40_000];
+        assert_eq!(fs.read(ino, 0, &mut got).unwrap(), 40_000);
+        let bad = got.iter().zip(&want).position(|(a, b)| a != b);
+        assert_eq!(bad, None, "first differing byte after the cut");
+        fs.sync().unwrap();
+        drop(fs);
+        let mut fs = Btrfs::mount(open_dev(&path), false).unwrap();
+        let mut got = alloc::vec![0u8; 40_000];
+        assert_eq!(fs.read(ino, 0, &mut got).unwrap(), 40_000);
+        let bad = got.iter().zip(&want).position(|(a, b)| a != b);
+        assert_eq!(bad, None, "first differing byte after a mount");
         let _ = std::fs::remove_file(&path);
     }
 

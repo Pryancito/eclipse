@@ -21,10 +21,6 @@
 
 use super::*;
 
-/// The most `FIDEDUPERANGE` compares and shares in one call, as btrfs
-/// (`BTRFS_MAX_DEDUPE_LEN`): a longer request is shortened, not refused.
-pub const MAX_DEDUPE_LEN: u64 = 16 * 1024 * 1024;
-
 /// Size of an inline `EXTENT_DATA_REF` (type byte included).
 const INLINE_DATA_REF_LEN: usize = 1 + 28;
 /// Size of a keyed `EXTENT_DATA_REF` item.
@@ -463,7 +459,7 @@ impl Btrfs {
 
     /// An explicit hole item for `[start, end)` of `ino`, on a volume that
     /// needs them.
-    fn insert_hole(&mut self, ino: u64, start: u64, end: u64) -> Result<()> {
+    pub(crate) fn insert_hole(&mut self, ino: u64, start: u64, end: u64) -> Result<()> {
         if self.no_holes() || end <= start {
             return Ok(());
         }
@@ -563,9 +559,8 @@ impl Btrfs {
     /// `FIDEDUPERANGE` for one destination: if `[src_off, src_off + len)`
     /// of `src` and `[dst_off, dst_off + len)` of `dst` hold the same
     /// bytes, `dst` shares the extents of `src` there. `len` is cut to
-    /// [`MAX_DEDUPE_LEN`] and to whole sectors (unless both ranges run to
-    /// their file's end). Returns the bytes deduplicated, `None` if they
-    /// differ.
+    /// whole sectors (unless both ranges run to their file's end). Returns
+    /// the bytes deduplicated, `None` if they differ.
     pub fn dedupe_range(
         &mut self,
         src: u64,
@@ -574,7 +569,6 @@ impl Btrfs {
         dst_off: u64,
         len: u64,
     ) -> Result<Option<u64>> {
-        let len = len.min(MAX_DEDUPE_LEN);
         let (si, di) = (self.read_inode(src)?, self.read_inode(dst)?);
         regular(&si)?;
         regular(&di)?;
@@ -720,3 +714,4 @@ fn regular(inode: &InodeItem) -> Result<()> {
         _ => Err(Error::Invalid),
     }
 }
+

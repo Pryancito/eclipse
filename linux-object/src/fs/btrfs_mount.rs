@@ -514,6 +514,46 @@ impl BtrfsMountFs {
     }
 }
 
+/// The kernel's btrfs mount and the inode number behind `inode`, if it is
+/// a file of one.
+pub(super) fn btrfs_of(inode: &Arc<dyn INode>) -> Option<(Arc<BtrfsMountFs>, u64)> {
+    let b = inode.as_any_ref().downcast_ref::<BtrfsMountINode>()?;
+    Some((b.fs.clone(), b.ino))
+}
+
+impl BtrfsMountFs {
+    /// The volume's sector size: what reflink offsets are aligned to.
+    pub(super) fn sector_size(&self) -> u64 {
+        self.inner.lock().sectorsize() as u64
+    }
+
+    /// Share `[src_off, src_off + len)` of file `src` into `dst` at
+    /// `dst_off` (`FICLONE`, `FICLONERANGE`; `len` 0 runs to the end of
+    /// `src`), or with `dedupe` only if both ranges hold the same bytes
+    /// (`FIDEDUPERANGE`: `None` when they differ). Buffered writes of both
+    /// files go down first. Returns the bytes shared.
+    pub(super) fn remap(
+        &self,
+        src: u64,
+        src_off: u64,
+        dst: u64,
+        dst_off: u64,
+        len: u64,
+        dedupe: bool,
+    ) -> Result<Option<u64>> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.flush_inode(&mut fs, src)?;
+        self.flush_inode(&mut fs, dst)?;
+        if dedupe {
+            fs.dedupe_range(src, src_off, dst, dst_off, len)
+        } else {
+            fs.clone_range(src, src_off, dst, dst_off, len).map(Some)
+        }
+        .map_err(map_err)
+    }
+}
+
 impl FileSystem for BtrfsMountFs {
     /// Reads move access times (relatime by default), as btrfs does.
     fn updates_atime(&self) -> bool {
@@ -672,6 +712,43 @@ impl INode for BtrfsMountINode {
                 );
                 map_err(e)
             }),
+        }
+    }
+
+    /// `FALLOC_FL_PUNCH_HOLE` frees the range's extents (generic/539);
+    /// what the volume cannot cut is left to the caller's zeros.
+    fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        if let Err(e) = self.fs.flush_inode(&mut fs, self.ino) {
+            return Some(Err(e));
+        }
+        match fs.punch_hole(self.ino, offset as u64, len as u64) {
+            Err(BtrfsError::Unsupported(_)) => None,
+            r => Some(r.map_err(map_err)),
+        }
+    }
+
+    /// btrfs knows its holes: `SEEK_DATA`/`SEEK_HOLE` answer from the
+    /// extents (generic/285).
+    fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        self.fs.flush_inode(&mut fs, self.ino).ok()?;
+        if !matches!(fs.stat(self.ino).ok()?.kind, FileKind::Regular) {
+            return None;
+        }
+        let found = fs.seek_data_hole(self.ino, data, offset as u64).ok()?;
+        Some(found.map(|at| at as usize))
+    }
+
+    /// A device node opens the device its number names (generic/306).
+    fn device_number(&self) -> Option<usize> {
+        let mut fs = self.fs.inner.lock();
+        let st = fs.stat(self.ino).ok()?;
+        match st.kind {
+            FileKind::CharDevice | FileKind::BlockDevice if st.rdev != 0 => Some(st.rdev as usize),
+            _ => None,
         }
     }
 

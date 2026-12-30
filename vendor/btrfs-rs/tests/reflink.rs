@@ -53,8 +53,13 @@ fn mount(img: &Path) -> Btrfs {
 }
 
 fn check(img: &Path) {
+    check_mode(img, "--mode=original");
+    check_mode(img, "--mode=lowmem");
+}
+
+fn check_mode(img: &Path, mode: &str) {
     let out = Command::new("btrfs")
-        .args(["check", "--force", "--readonly"])
+        .args(["check", "--force", "--readonly", mode])
         .arg(img)
         .output()
         .unwrap();
@@ -354,6 +359,10 @@ fn random_sharing_matches_a_model() {
     }
     for (layout, args) in LAYOUTS.iter().enumerate() {
         for seed in 1..=std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3u64) {
+            if std::env::var("ONLY").map_or(false, |o| o != format!("{layout}-{seed}")) {
+                continue;
+            }
+            eprintln!("model layout {layout} seed {seed}");
             let img = mkfs(&format!("model-{layout}-{seed}"), 512 << 20, args);
             let mut rng = seed * 0x9e37_79b9_7f4a_7c15;
             let mut next = |n: u64| {
@@ -435,6 +444,18 @@ fn random_sharing_matches_a_model() {
                         let same = model[f].as_ref().unwrap()[..n as usize] == model[g].as_ref().unwrap()[..n as usize];
                         let r = fs.dedupe_range(inos[g], 0, inos[f], 0, n).unwrap();
                         assert_eq!(r, same.then_some(n), "step {step}");
+                    }
+                    7 if next(2) == 0 => {
+                        let size = model[f].as_ref().unwrap().len() as u64;
+                        let off = next(size + 1);
+                        let len = 1 + next(0x20000);
+                        if std::env::var_os("TRACE").is_some() { eprintln!("punch f{f} {off:#x}+{len:#x} size {size:#x}"); }
+                        fs.punch_hole(inos[f], off, len).unwrap();
+                        let m = model[f].as_mut().unwrap();
+                        let e = ((off + len) as usize).min(m.len());
+                        if (off as usize) < e {
+                            m[off as usize..e].fill(0);
+                        }
                     }
                     7 | 8 => {
                         let size = model[f].as_ref().unwrap().len() as u64;
