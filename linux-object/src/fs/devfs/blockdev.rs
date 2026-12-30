@@ -27,6 +27,9 @@ pub struct BlockDev {
     name: alloc::string::String,
     /// The loop device this node is, for `/dev/loopN` (`fs::loopdev`).
     looped: Option<Arc<LoopBlock>>,
+    /// `BLKROSET`: the disk is read-only by policy (`bd_read_only`), on
+    /// top of whatever the disk itself says.
+    policy_ro: core::sync::atomic::AtomicBool,
 }
 
 impl BlockDev {
@@ -37,6 +40,7 @@ impl BlockDev {
             inode_id: DevFS::new_inode_id(),
             name,
             looped: None,
+            policy_ro: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -48,7 +52,50 @@ impl BlockDev {
             block: dev.clone(),
             inode_id: DevFS::new_inode_id(),
             looped: Some(dev),
+            policy_ro: core::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// `bdev_read_only`: read-only by `BLKROSET`, or a loop device bound
+    /// read-only.
+    pub fn read_only(&self) -> bool {
+        self.policy_ro.load(core::sync::atomic::Ordering::Relaxed)
+            || self.looped.as_ref().is_some_and(|l| l.read_only())
+    }
+
+    /// `BLKROSET`, which the caller has checked `CAP_SYS_ADMIN` for.
+    pub fn set_policy_read_only(&self, ro: bool) {
+        self.policy_ro
+            .store(ro, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `BLOCK_URING_CMD_DISCARD` of `len` bytes from byte `start`
+    /// (`blkdev_cmd_discard`), on a node opened for writing if
+    /// `writable`. Only a loop device discards, by punching a hole in its
+    /// backing file as Linux's loop driver does; every other disk here
+    /// has no discard to give and says EOPNOTSUPP, as a disk with no
+    /// `max_discard_sectors` does.
+    pub fn discard(&self, writable: bool, start: u64, len: u64) -> crate::error::LxResult {
+        use crate::error::LxError;
+        let Some(dev) = self.looped.as_ref() else {
+            return Err(LxError::EOPNOTSUPP);
+        };
+        if !writable {
+            return Err(LxError::EBADF);
+        }
+        if self.read_only() {
+            return Err(LxError::EPERM);
+        }
+        // `blk_validate_byte_range`: whole logical blocks, inside the disk.
+        let lbs = device_block_size(&self.block) as u64;
+        let size = (self.block.block_count() as u64).saturating_mul(512);
+        if (start | len) & (lbs - 1) != 0 || start.checked_add(len).is_none_or(|e| e > size) {
+            return Err(LxError::EINVAL);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        dev.discard(start, len)
     }
 
     /// The loop device behind this node, if it is one.
@@ -250,7 +297,7 @@ impl INode for BlockDev {
         let mut temp_buf = AlignedBuf([0u8; 512]);
         let mut done = 0usize;
         // A read-only disk refuses a write with EPERM (`blkdev_write_iter`).
-        if self.looped.as_ref().is_some_and(|l| l.read_only()) {
+        if self.read_only() {
             return Err(FsError::NotPermitted);
         }
         // And one past its end is ENOSPC, not a short write.
@@ -369,7 +416,7 @@ impl INode for BlockDev {
                 if data == 0 {
                     return Err(FsError::InvalidParam);
                 }
-                let ro = self.looped.as_ref().is_some_and(|l| l.read_only()) as i32;
+                let ro = self.read_only() as i32;
                 let mut out_ptr = kernel_hal::user::UserOutPtr::<i32>::from(data);
                 out_ptr.write(ro).map_err(|_| FsError::InvalidParam)?;
                 Ok(0)

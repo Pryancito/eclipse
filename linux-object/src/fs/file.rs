@@ -1970,6 +1970,9 @@ impl File {
             (inner.flags, inner.inode.clone())
         };
         let dev = inode.downcast_ref::<super::devfs::BlockDev>()?;
+        if dev.read_only() && flags.writable() {
+            return Some(Err(LxError::EPERM));
+        }
         // Whole sectors in one transfer; anything else (a GPT header, an odd
         // `dd bs`) as the read-modify-write, asleep all the same: the
         // synchronous `write_at` waits with this file's lock held.
