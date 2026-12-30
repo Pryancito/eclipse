@@ -32,6 +32,7 @@ use crate::seq::Seq;
 use crate::time::{Duration, Instant};
 use crate::wire::{Options, Segment, ACK, FIN, PSH, RST, SYN};
 
+mod ecn;
 mod fastopen;
 mod rxsack;
 mod sender;
@@ -94,6 +95,9 @@ pub struct Config {
     pub reordering: u32,
     /// `tcp_min_tso_segs`.
     pub min_tso_segs: u32,
+    /// `tcp_ecn`: 1 asks for ECN and agrees to it, 2 only agrees, 0
+    /// neither.
+    pub ecn: u8,
 }
 
 impl Default for Config {
@@ -117,6 +121,7 @@ impl Default for Config {
             dsack: true,
             reordering: 3,
             min_tso_segs: 2,
+            ecn: 2,
         }
     }
 }
@@ -171,6 +176,8 @@ pub struct Out {
     /// where in what was written the payload is, `payload` left empty.
     /// Good until the connection is next told anything.
     pub data: Option<(usize, usize)>,
+    /// The ECN field of its IP header ([`ecn::ECT0`] or not ECT).
+    pub ecn: u8,
 }
 
 impl Out {
@@ -348,6 +355,7 @@ pub struct Conn {
     /// The SACK blocks said to the peer, newest first, and a D-SACK.
     rx_sacks: Vec<(Seq, Seq)>,
     rx_dsack: Option<(Seq, Seq)>,
+    ecn: ecn::Ecn,
     /// Fast Open, of either side ([`fastopen`]).
     fo: fastopen::Fo,
 }
@@ -430,6 +438,7 @@ impl Conn {
             lsndtime: now,
             rx_sacks: Vec::new(),
             rx_dsack: None,
+            ecn: ecn::Ecn::default(),
             cfg,
         }
     }
@@ -448,6 +457,7 @@ impl Conn {
         let mut c = Conn::new(cfg, iss, now);
         c.state = State::SynReceived;
         c.take_syn(syn);
+        c.ecn_syn_in(syn);
         c.syn_opts = c.our_syn_options(Some(&syn.options), now);
         c
     }
@@ -731,6 +741,7 @@ impl Conn {
                 options: Options::default(),
                 payload: Vec::new(),
                 data: None,
+                ecn: 0,
             });
         }
         let _ = now;
@@ -932,6 +943,7 @@ impl Conn {
         }
         self.take_syn(seg);
         if seg.has(ACK) {
+            self.ecn_synack_in(seg);
             // What the SYN carried and the peer took.
             let took = ((seg.ack - self.iss) as usize)
                 .saturating_sub(1)
@@ -1182,6 +1194,9 @@ impl Conn {
             seq = seq + 1;
         }
         if !payload.is_empty() {
+            self.ecn_data_in(seg);
+        }
+        if !payload.is_empty() {
             // What was already had is cut off the front.
             if seq.before(self.rcv_nxt) {
                 let had = (seq + payload.len() as u32).min(self.rcv_nxt);
@@ -1423,14 +1438,16 @@ impl Conn {
             self.last_ack_sent = self.rcv_nxt;
         }
         let (payload, data) = self.payload(0, data);
+        let ecn_flags = self.ecn_syn_flags(synack);
         Out {
             seq: self.iss,
             ack: if synack { self.rcv_nxt } else { Seq(0) },
-            flags: if synack { SYN | ACK } else { SYN },
+            flags: (if synack { SYN | ACK } else { SYN }) | ecn_flags,
             window,
             options,
             payload,
             data,
+            ecn: 0,
         }
     }
 
@@ -1446,7 +1463,7 @@ impl Conn {
         self.unacked_segs = 0;
         self.last_ack_sent = self.rcv_nxt;
         self.last_sent = now;
-        Out {
+        let mut out = Out {
             seq,
             ack: self.rcv_nxt,
             flags: flags | ACK,
@@ -1454,7 +1471,10 @@ impl Conn {
             options,
             payload,
             data: None,
-        }
+            ecn: 0,
+        };
+        self.ecn_out(&mut out, false);
+        out
     }
 
     /// The next segment of data (or the FIN): a lost one again, else a
@@ -1599,6 +1619,9 @@ impl Conn {
         }
         let mut out = self.ack_out(now, seq, flags, payload);
         out.data = data;
+        if len > 0 {
+            self.ecn_out(&mut out, true);
+        }
         Some(out)
     }
 }
@@ -1693,6 +1716,8 @@ impl Conn {
         let options = (self.ts_ok as u8)
             | (self.sack_ok as u8) << 1
             | (self.ws_ok as u8) << 2
+            | (self.ecn.ok as u8) << 3
+            | (self.ecn.seen as u8) << 4
             | (self.fo.syn_data_acked as u8) << 5;
         let in_flight = self.book.packets_out();
         let notsent = {
@@ -1872,6 +1897,7 @@ pub fn rst_for(seg: &Segment) -> (Out, bool) {
             options: Options::default(),
             payload: Vec::new(),
             data: None,
+            ecn: 0,
         }
     } else {
         Out {
@@ -1882,6 +1908,7 @@ pub fn rst_for(seg: &Segment) -> (Out, bool) {
             options: Options::default(),
             payload: Vec::new(),
             data: None,
+            ecn: 0,
         }
     };
     (out, send)

@@ -72,6 +72,8 @@ pub(super) struct Flags {
     pub lost_retrans: bool,
     /// Data in the segment that carried the ACK (`FLAG_DATA`).
     pub data: bool,
+    /// `FLAG_ECE`: the peer saw congestion.
+    pub ece: bool,
 }
 
 impl Flags {
@@ -370,10 +372,22 @@ impl Conn {
         b.prr_delivered = 0;
         b.prr_out = 0;
         self.ssthresh = self.cc.ssthresh(self.cwnd);
+        self.ecn_queue_cwr();
     }
 
-    /// `tcp_cwnd_reduction`.
-    fn cwnd_reduction(&mut self, newly_acked_sacked: u32, newly_lost: u32, una_advanced: bool) {
+    /// `tcp_enter_cwr`.
+    fn enter_cwr(&mut self) {
+        if self.book.ca < Ca::Cwr {
+            self.init_cwnd_reduction();
+            self.book.ca = Ca::Cwr;
+        }
+    }
+
+    /// `tcp_cwnd_reduction`: PRR, with the slow start reduction bound
+    /// (`ssrb`) when what was sent again is acknowledged and none of it
+    /// was lost again, else the conservative one (Linux before 5.12,
+    /// what packetdrill's scripts hold to).
+    fn cwnd_reduction(&mut self, newly_acked_sacked: u32, newly_lost: u32, ssrb: bool) {
         let b = &mut self.book;
         if newly_acked_sacked == 0 || b.prior_cwnd == 0 {
             return;
@@ -384,13 +398,13 @@ impl Conn {
         let mut sndcnt: i64 = if delta < 0 {
             let dividend = self.ssthresh as u64 * b.prr_delivered as u64 + b.prior_cwnd as u64 - 1;
             (dividend / b.prior_cwnd as u64) as i64 - b.prr_out as i64
+        } else if ssrb {
+            let n = (b.prr_delivered as i64 - b.prr_out as i64).max(newly_acked_sacked as i64);
+            (n + 1).min(delta)
         } else {
-            let mut n = (b.prr_delivered as i64 - b.prr_out as i64).max(newly_acked_sacked as i64);
-            if una_advanced && newly_lost == 0 {
-                n += 1;
-            }
-            n.min(delta)
+            (newly_acked_sacked as i64).min(delta)
         };
+        let _ = newly_lost;
         // A fast retransmit goes as recovery starts.
         sndcnt = sndcnt.max(if b.prr_out > 0 { 0 } else { 1 });
         self.cwnd = (in_flight + sndcnt).max(1) as u32;
@@ -431,7 +445,10 @@ impl Conn {
     }
 
     /// `tcp_try_to_open`.
-    fn try_to_open(&mut self) {
+    fn try_to_open(&mut self, ece: bool) {
+        if ece {
+            self.enter_cwr();
+        }
         if self.book.ca != Ca::Cwr {
             self.try_keep_open();
         }
@@ -522,7 +539,7 @@ impl Conn {
         }
         self.identify_loss(flag, now);
         if !self.time_to_recover() {
-            self.try_to_open();
+            self.try_to_open(flag.ece);
             return;
         }
         self.enter_recovery();
@@ -774,6 +791,7 @@ impl Conn {
         let prior_delivered = self.book.delivered;
         let prior_lost = self.book.lost;
         let prior_fack = self.highest_sack_seq(prior_una);
+        flag.ece = self.ecn_echo(seg);
         let (_, sack_t) = self.sacktag(&seg.options.sack, ack, &mut flag, now);
         if old {
             // An old ACK: only its SACKs count.
@@ -799,7 +817,11 @@ impl Conn {
         if self.book.tlp_high_seq.is_some() {
             self.process_tlp_ack(ack, &flag);
         }
-        let dubious = !flag.not_dup() || flag.data_sacked || flag.dsack || self.book.ca != Ca::Open;
+        let dubious = !flag.not_dup()
+            || flag.data_sacked
+            || flag.dsack
+            || flag.ece
+            || self.book.ca != Ca::Open;
         if dubious {
             let dupacks = if !(flag.una_advanced || flag.not_dup() || flag.dsack) {
                 1
@@ -831,7 +853,11 @@ impl Conn {
         }
         // `tcp_cong_control`.
         if self.book.in_reduction() {
-            self.cwnd_reduction(delivered, lost, flag.una_advanced);
+            self.cwnd_reduction(
+                delivered,
+                lost,
+                flag.retrans_data_acked && !flag.lost_retrans,
+            );
         } else if self.may_raise_cwnd(&flag) {
             let (cwnd_limited, pacing) = (self.cwnd_limited(), self.pacing_rate());
             let mut s = Sock {
@@ -1107,6 +1133,7 @@ impl Conn {
             self.book.reordering = self.book.reordering.min(3);
         }
         self.book.ca = Ca::Loss;
+        self.ecn_queue_cwr();
         self.cc.on_loss(self.snd_nxt, now);
         self.book.high_seq = self.snd_nxt;
         self.book.tlp_high_seq = None;
