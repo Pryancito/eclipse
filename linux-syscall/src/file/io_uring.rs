@@ -1020,8 +1020,11 @@ impl Syscall<'_> {
                 e
             }
         })?;
+        // The descriptor is held for the whole call (`fdget`): a close of
+        // it from another thread meanwhile does not end the ring under a
+        // waiter, whose completions would be lost.
         let ring = file.ring.clone();
-        drop(file);
+        let _file = file;
         if !ring.enabled.load(Ordering::Acquire) {
             return Err(LxError::EBADFD);
         }
@@ -1258,7 +1261,10 @@ impl Syscall<'_> {
         let _hold =
             (sqes.len() > 1).then(|| HoldWorker::new(ring.worker(self.zircon_process().id())));
         for (at, sqe) in sqes {
-            taken += 1;
+            // What a submission returns is SQ slots: a 128-byte entry of a
+            // mixed ring is two (`io_submit_sqes`'s `left`).
+            let mixed = ring.flags & IORING_SETUP_SQE_MIXED != 0;
+            taken += if mixed && linux_object::fs::io_uring::is_128_op(sqe.opcode()) { 2 } else { 1 };
             let mut req = self.prep(ring, sqe);
             let failed = req.fail.is_some();
             if chain_failed && req.fail.is_none() {
