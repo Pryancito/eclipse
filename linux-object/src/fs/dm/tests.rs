@@ -585,9 +585,17 @@ fn thin_devices_fill_their_blocks_on_write_share_them_with_snapshots_and_persist
         &[0x11; 512][..],
         "the copy has the rest of the block"
     );
-    assert!(pool
-        .status(false)
-        .starts_with("0 2/1024 2/16 - rw discard_passdown queue_if_no_space - 256"));
+    let st = pool.status(false);
+    let meta: Vec<&str> = st.split(' ').nth(1).unwrap().split('/').collect();
+    assert_eq!(meta[1], "1024");
+    assert!(meta[0].parse::<u64>().unwrap() > 1, "{}", st);
+    assert!(
+        st.ends_with(" 2/16 - rw discard_passdown queue_if_no_space - 256 "),
+        "{}",
+        st
+    );
+    pool.flush().unwrap();
+    thin_check(&m);
     assert_eq!(pool.message(&["delete", "2"]), Err(LxError::EBUSY));
 
     // Out of space: the write fails and the pool says so.
@@ -622,6 +630,7 @@ fn thin_devices_fill_their_blocks_on_write_share_them_with_snapshots_and_persist
     assert_eq!(buf, vec![0x11; 1024]);
     drop(t2);
     pool.message(&["delete", "2"]).unwrap();
+    thin_check(&m);
     assert!(
         pool.status(false).contains(" 15/32 "),
         "{}",
@@ -786,4 +795,90 @@ fn a_mapped_disk_with_no_live_table_yet_is_sized_at_resume_not_at_load() {
         target::check_table_areas(&t.slots).err(),
         Some(LxError::EINVAL)
     );
+}
+
+/// `thin_check` of the host, if it has one, passes the metadata disk `m`:
+/// Linux's tools read what the pool wrote.
+fn thin_check(m: &MemDisk) {
+    extern crate std;
+    use std::process::Command;
+    if Command::new("thin_check").arg("-V").output().is_err() {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("eclipse-thin-{}", std::process::id()));
+    std::fs::write(&path, &*m.data.lock()).unwrap();
+    let out = Command::new("thin_check").arg(&path).output().unwrap();
+    if std::env::var_os("ECLIPSE_THIN_KEEP").is_none() {
+        let _ = std::fs::remove_file(&path);
+    }
+    assert!(
+        out.status.success(),
+        "thin_check: {}{}",
+        std::string::String::from_utf8_lossy(&out.stdout),
+        std::string::String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn a_pool_reads_the_metadata_linux_tools_wrote_with_shared_snapshot_nodes() {
+    extern crate std;
+    use super::thin::{ThinDev, ThinPool};
+    use std::process::Command;
+    if Command::new("thin_restore").arg("-V").output().is_err() {
+        return;
+    }
+    // Device 2 is a snapshot of 1 that then wrote block 10 of its own:
+    // thin_restore shares the nodes the two have in common, as Linux does.
+    let xml = r#"<superblock uuid="" time="1" transaction="7" flags="0" version="2" data_block_size="128" nr_data_blocks="16">
+  <device dev_id="1" mapped_blocks="5" transaction="3" creation_time="0" snap_time="1">
+    <range_mapping origin_begin="0" data_begin="0" length="5" time="0"/>
+  </device>
+  <device dev_id="2" mapped_blocks="6" transaction="5" creation_time="1" snap_time="1">
+    <range_mapping origin_begin="0" data_begin="0" length="5" time="0"/>
+    <single_mapping origin_block="10" data_block="9" time="1"/>
+  </device>
+</superblock>
+"#;
+    let dir = std::env::temp_dir();
+    let (x, f) = (
+        dir.join(format!("eclipse-thin-xml-{}", std::process::id())),
+        dir.join(format!("eclipse-thin-rst-{}", std::process::id())),
+    );
+    std::fs::write(&x, xml).unwrap();
+    std::fs::write(&f, vec![0u8; 4 << 20]).unwrap();
+    let out = Command::new("thin_restore")
+        .arg("-i")
+        .arg(&x)
+        .arg("-o")
+        .arg(&f)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        std::string::String::from_utf8_lossy(&out.stderr)
+    );
+    let m = MemDisk::new(8192);
+    *m.data.lock() = std::fs::read(&f).unwrap();
+    let _ = (std::fs::remove_file(&x), std::fs::remove_file(&f));
+    // Numbers of their own, apart from the other pool tests' (pools are
+    // found again by their metadata disk's number).
+    let mut v: Vec<(&'static str, Arc<MemDisk>)> =
+        (0..12).map(|_| ("-", MemDisk::new(8))).collect();
+    v.push(("m", m.clone()));
+    v.push(("d", MemDisk::new(128 * 16)));
+    v.push(("p", MemDisk::new(8)));
+    let disks = ThinDisks(v);
+    let pool = ThinPool::new(&["m", "d", "128", "0"], 128 * 16, &disks).unwrap();
+    pool.preresume(disks.rdev("p")).unwrap();
+    let st = pool.status(false);
+    assert!(st.starts_with("7 ") && st.contains(" 6/16 "), "{}", st);
+    let t1 = ThinDev::new(&["p", "1"], &disks).unwrap();
+    let t2 = ThinDev::new(&["p", "2"], &disks).unwrap();
+    assert_eq!(t1.status(false), "640 639");
+    assert_eq!(t2.status(false), "768 1407");
+    drop((t1, t2));
+    // What it writes back, Linux's checker takes.
+    pool.message(&["delete", "1"]).unwrap();
+    thin_check(&m);
 }

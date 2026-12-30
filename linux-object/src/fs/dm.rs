@@ -52,6 +52,8 @@ use zcore_drivers::{DeviceError, DeviceResult};
 use super::devfs::BlockDev;
 use crate::error::{LxError, LxResult};
 
+#[path = "dm/thin_meta.rs"]
+pub mod thin_meta;
 #[path = "dm/snap.rs"]
 pub mod snap;
 #[path = "dm/target.rs"]
