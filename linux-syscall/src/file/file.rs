@@ -193,33 +193,13 @@ fn sync_file_range_flags(register: usize) -> u32 {
     register as u32
 }
 
-/// What an EclipseFS ioctl needs from the calling process: its descriptors,
-/// its view of the tree and its credentials.
-struct FsIoctlCtx<'a> {
-    proc: &'a LinuxProcess,
-}
-
-impl linux_object::fs::FsIoctlContext for FsIoctlCtx<'_> {
-    fn file(&self, fd: i32) -> LxResult<Arc<File>> {
-        self.proc.get_file(FileDesc::from(fd))
-    }
-
-    fn lookup(&self, path: &str) -> LxResult<Arc<dyn INode>> {
-        self.proc.lookup_inode(path)
-    }
-
-    fn capable(&self, cap: u32) -> bool {
-        self.proc.capable(cap)
-    }
-
-    fn euid(&self) -> u32 {
-        self.proc.euid()
-    }
-}
-
+mod fs_ioctl_ctx;
+use fs_ioctl_ctx::FsIoctlCtx;
 mod fs_flags;
 mod landlock_ioctl;
+mod verity;
 use fs_flags::fs_flags_ioctl;
+use linux_object::fs::FS_VERITY_FL;
 #[cfg(test)]
 mod drm_ioctl_layout_tests;
 #[cfg(test)]
@@ -1113,7 +1093,11 @@ impl Syscall<'_> {
             )?;
         }
         self.check_fsize_growth(metadata.size as u64, len as u64)?;
-        if inode.fs_flags().is_some_and(|f| f & 0x30 != 0) {
+        // Immutable, append-only, or verity (`fsverity_prepare_setattr`).
+        if inode
+            .fs_flags()
+            .is_some_and(|f| f & (0x30 | FS_VERITY_FL) != 0)
+        {
             return Err(LxError::EPERM);
         }
         linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
@@ -2216,6 +2200,9 @@ impl Syscall<'_> {
         // The filesystem ioctls of an EclipseFS mount (chattr, reflink,
         // snapshots, quotas, scrub, devices): some carry another descriptor
         // or a device path, which only the process can resolve.
+        if let Some(res) = verity::ioctl(self, proc, &file_like, request as u32, arg1).await {
+            return res;
+        }
         if let Some(file) = file_like.downcast_ref::<File>() {
             let ctx = FsIoctlCtx { proc };
             if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, request as u32, arg1, &ctx) {
@@ -3668,8 +3655,8 @@ pub(super) struct DrmModeCreateLease {
 
 /// The two syncobj-fd ioctls, the `sync_file` merge, and their UABI structs.
 mod syncobj_fd;
-pub(crate) use syncobj_fd::{is_sync_ioc_merge, SyncMergeData};
 use syncobj_fd::*;
+pub(crate) use syncobj_fd::{is_sync_ioc_merge, SyncMergeData};
 
 #[cfg(test)]
 mod sync_file_ioctl_tests;

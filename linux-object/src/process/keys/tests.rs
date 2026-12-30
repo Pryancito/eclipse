@@ -523,3 +523,100 @@ fn an_encrypted_key_is_made_read_and_loaded_like_linux() {
         Some(LxError::EINVAL)
     );
 }
+
+/// What `keyctl padd asymmetric '' %keyring:.fs-verity < cert.der` and
+/// `keyctl clear %keyring:.fs-verity` do (xfstests' common/verity).
+#[test]
+fn a_certificate_goes_into_the_fs_verity_keyring_and_out() {
+    let mut root = caller(0);
+    let ring = fs_verity_keyring();
+    assert_eq!(ring.describe(), "keyring;0;0;082f0000;.fs-verity");
+    assert!(ring.permits(&root.creds, false, KeyNeed::Write));
+    assert!(!ring.permits(&creds(1000, 1000), false, KeyNeed::View));
+    assert!(all_keys().iter().any(|k| k.serial() == ring.serial()));
+    let asym = type_lookup("asymmetric").unwrap();
+    let der = include_bytes!("../../../../fsverity/tests/data/ca.der");
+    assert_eq!(
+        root.add_key(asym, None, b"foobarbaz", &ring, false).err(),
+        Some(LxError::EBADMSG)
+    );
+    let key = root.add_key(asym, None, der, &ring, false).unwrap();
+    assert!(key.description().starts_with("Internet Widgits Pty Ltd: "));
+    assert!(key.describe().starts_with("asymmetric;0;0;39010000;"));
+    assert_eq!(ring.certificates().len(), 1);
+    // keyctl05: an asymmetric key cannot be updated.
+    assert_eq!(key.update(der, &root), Err(LxError::EOPNOTSUPP));
+    // The same certificate again takes the old one's place.
+    root.add_key(asym, None, der, &ring, false).unwrap();
+    assert_eq!(ring.certificates().len(), 1);
+    ring.clear().unwrap();
+    assert!(ring.certificates().is_empty());
+}
+
+#[test]
+fn pkey_query_answers_for_a_certificate_and_a_private_key() {
+    // keyctl29 and keyctl30.
+    let mut c = caller(2020);
+    let der = include_bytes!("../../../../fsverity/tests/data/ca.der");
+    let cert = add(&mut c, "asymmetric", "cert", der).unwrap();
+    let q = asymmetric::pkey_query(&cert).unwrap();
+    assert_eq!(
+        q.supported_ops,
+        asymmetric::SUPPORTS_ENCRYPT | asymmetric::SUPPORTS_VERIFY
+    );
+    assert_eq!(q.max_sig_size as u32 * 8, q.key_size);
+    let pk8 = include_bytes!("testdata/rsa2048.pk8");
+    let private = add(&mut c, "asymmetric", "priv", pk8).unwrap();
+    let q = asymmetric::pkey_query(&private).unwrap();
+    assert_eq!(q.key_size, 2048);
+    assert_eq!(q.max_dec_size, 256);
+    assert!(q.supported_ops & asymmetric::SUPPORTS_DECRYPT != 0);
+    assert!(q.supported_ops & asymmetric::SUPPORTS_SIGN != 0);
+    let u = add(&mut c, "user", "u", b"x").unwrap();
+    assert_eq!(asymmetric::pkey_query(&u).err(), Some(LxError::EOPNOTSUPP));
+}
+
+#[test]
+fn asymmetric_restrictions_follow_keyctl23_and_keyctl24() {
+    let mut c = caller(0);
+    let asym = type_lookup("asymmetric").unwrap();
+    assert_eq!(
+        asym.lookup_restriction(Some("bogus")).err(),
+        Some(LxError::EINVAL)
+    );
+    assert_eq!(
+        asym.lookup_restriction(Some("key_or_keyring:2147483647"))
+            .err(),
+        Some(LxError::ENOKEY)
+    );
+    let ring = add(&mut c, "keyring", "builtin", b"").unwrap();
+    ring.restrict(asym.lookup_restriction(Some("builtin_trusted")).unwrap())
+        .unwrap();
+    let u = add(&mut c, "user", "k", b"p").unwrap();
+    assert_eq!(ring.link(u), Err(LxError::EOPNOTSUPP));
+    let der = include_bytes!("../../../../fsverity/tests/data/ca.der");
+    assert_eq!(
+        c.add_key(asym, Some("cert"), der, &ring, true).err(),
+        Some(LxError::ENOKEY)
+    );
+    // A keyring restricted by a chain through itself.
+    let fresh = add(&mut c, "keyring", "fresh", b"").unwrap();
+    let r = asym
+        .lookup_restriction(Some(&alloc::format!(
+            "key_or_keyring:{}:chain",
+            fresh.serial()
+        )))
+        .unwrap();
+    assert_eq!(fresh.restrict(r), Err(LxError::EDEADLK));
+}
+/// keyctl05's certificate: 512-bit RSA, passed with the NUL that ends
+/// its C string, as Linux's parser takes it.
+#[test]
+fn a_small_certificate_with_a_trailing_nul_is_an_asymmetric_key() {
+    let mut c = caller(2021);
+    let mut der = include_bytes!("testdata/rsa512-ltp.der").to_vec();
+    der.push(0);
+    let k = add(&mut c, "asymmetric", "desc", &der).unwrap();
+    assert_eq!(asymmetric::pkey_query(&k).unwrap().key_size, 512);
+    assert_eq!(k.update(&der, &c), Err(LxError::EOPNOTSUPP));
+}

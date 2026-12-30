@@ -1,5 +1,6 @@
 //! The key types every kernel has: `keyring`, `user`, `logon`, `big_key`,
-//! `dns_resolver`, and `encrypted` (in [`super::encrypted`]).
+//! `dns_resolver`, `encrypted` (in [`super::encrypted`]) and `asymmetric`
+//! (in [`super::asymmetric`]).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -178,7 +179,7 @@ impl KeyType for DnsResolver {
 }
 
 /// The types every kernel has, in the order `add_key` meets them.
-pub fn builtin() -> [&'static dyn KeyType; 6] {
+pub fn builtin() -> [&'static dyn KeyType; 7] {
     [
         &KEYRING,
         &USER,
@@ -186,5 +187,6 @@ pub fn builtin() -> [&'static dyn KeyType; 6] {
         &BIG_KEY,
         &DNS_RESOLVER,
         &super::encrypted::ENCRYPTED,
+        &super::asymmetric::ASYMMETRIC,
     ]
 }

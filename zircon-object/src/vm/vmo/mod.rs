@@ -75,6 +75,22 @@ pub trait FrameFiller: Send + Sync {
     fn eof(&self) -> Option<usize> {
         None
     }
+
+    /// [`fill_page`](Self::fill_page), and whether the source could read
+    /// it: `false` (a read error, a block that failed its check) leaves the
+    /// page out of the object and the fault `SIGBUS`, as `filemap_fault`'s
+    /// `VM_FAULT_SIGBUS` after a failed read.
+    fn fill_page_checked(&self, offset: usize, buf: &mut [u8]) -> bool {
+        self.fill_page(offset, buf);
+        true
+    }
+
+    /// [`fill_range`](Self::fill_range), and whether the source could read
+    /// all of it.
+    fn fill_range_checked(&self, offset: usize, buf: &mut [u8]) -> bool {
+        self.fill_range(offset, buf);
+        true
+    }
 }
 
 /// Virtual Memory Object Trait

@@ -40,6 +40,7 @@ const KEYCTL_INVALIDATE: usize = 21;
 const KEYCTL_GET_PERSISTENT: usize = 22;
 const KEYCTL_DH_COMPUTE: usize = 23;
 const KEYCTL_PKEY_QUERY: usize = 24;
+const KEYCTL_PKEY_ENCRYPT: usize = 25;
 const KEYCTL_PKEY_VERIFY: usize = 28;
 const KEYCTL_RESTRICT_KEYRING: usize = 29;
 const KEYCTL_MOVE: usize = 30;
@@ -404,8 +405,38 @@ impl Syscall<'_> {
                     Ok(0)
                 })
             }
-            // Only `asymmetric` keys answer these, and there are none here.
-            KEYCTL_PKEY_QUERY..=KEYCTL_PKEY_VERIFY => self.with_keys(|c| {
+            // `keyctl_pkey_query(id, info, result)`: `a3` is reserved.
+            KEYCTL_PKEY_QUERY => {
+                if a3 != 0 {
+                    return Err(LxError::EINVAL);
+                }
+                if a4 != 0 {
+                    string_from_user(a4, PAGE_SIZE)?;
+                }
+                let q = self.with_keys(|c| {
+                    let (key, _) = c.lookup(id, PLAIN, Some(KeyNeed::Search))?;
+                    keys::asymmetric::pkey_query(&key)
+                })?;
+                // `struct keyctl_pkey_query`: two u32, four u16, ten u32 spare.
+                let mut out = [0u8; 48];
+                out[0..4].copy_from_slice(&q.supported_ops.to_ne_bytes());
+                out[4..8].copy_from_slice(&q.key_size.to_ne_bytes());
+                for (i, v) in [
+                    q.max_data_size,
+                    q.max_sig_size,
+                    q.max_enc_size,
+                    q.max_dec_size,
+                ]
+                .iter()
+                .enumerate()
+                {
+                    out[8 + 2 * i..10 + 2 * i].copy_from_slice(&v.to_ne_bytes());
+                }
+                UserOutPtr::<u8>::from(a5).write_array(&out)?;
+                Ok(0)
+            }
+            // Encrypting, decrypting, signing and verifying: not yet here.
+            KEYCTL_PKEY_ENCRYPT..=KEYCTL_PKEY_VERIFY => self.with_keys(|c| {
                 c.lookup(id, PLAIN, Some(KeyNeed::Search))?;
                 Err(LxError::EOPNOTSUPP)
             }),

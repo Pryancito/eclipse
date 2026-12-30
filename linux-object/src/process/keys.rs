@@ -38,12 +38,14 @@ use lock::Mutex;
 use super::Credentials;
 use crate::error::{LxError, LxResult};
 
+pub mod asymmetric;
 pub mod dh;
 mod encrypted;
 pub mod proc;
 #[cfg(test)]
 mod tests;
 pub mod types;
+pub use asymmetric::fs_verity_keyring;
 
 /// `KEY_POS_VIEW` ... `KEY_OTH_ALL`.
 pub const KEY_POS_VIEW: u32 = 0x0100_0000;
@@ -1008,6 +1010,8 @@ pub fn find_key(serial: i32) -> Option<Arc<Key>> {
 
 /// Every key alive, by serial.
 pub fn all_keys() -> Vec<Arc<Key>> {
+    // The kernel's own keyrings are there from boot on Linux.
+    fs_verity_keyring();
     let weaks: Vec<_> = KEYS.lock().values().cloned().collect();
     weaks
         .iter()

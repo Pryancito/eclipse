@@ -239,8 +239,12 @@ impl FillNeed {
                     let buf =
                         unsafe { core::slice::from_raw_parts_mut(vaddr as *mut u8, PAGE_SIZE) };
                     let since = kernel_hal::timer::timer_now();
-                    source.fill_page(page * PAGE_SIZE, buf);
+                    let read = source.fill_page_checked(page * PAGE_SIZE, buf);
                     note_file_read(PAGE_SIZE, since);
+                    if !read {
+                        // Not kept: the next access reads it again.
+                        return Err(ZxError::IO);
+                    }
                     Some(frame)
                 } else {
                     None
@@ -1869,8 +1873,13 @@ impl VMObjectTrait for VMObjectPaged {
         let mut buf = alloc::vec![0u8; span * PAGE_SIZE];
         FILLS_UNLOCKED.fetch_add(1, Ordering::Relaxed);
         let since = kernel_hal::timer::timer_now();
-        source.fill_range(first * PAGE_SIZE, &mut buf);
+        let read = source.fill_range_checked(first * PAGE_SIZE, &mut buf);
         note_file_read(buf.len(), since);
+        if !read {
+            // Each page is then read on its own by its commit, and the bad
+            // ones fail there.
+            return;
+        }
         let mut inner = self.get_inner_mut();
         if self.fill_epoch.load(Ordering::Acquire) != epoch {
             FILLS_STALE.fetch_add(1, Ordering::Relaxed);

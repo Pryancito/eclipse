@@ -153,6 +153,11 @@ mod ino {
     pub const KERNEL_NOTES: usize = 31;
     /// `/sys/bus/event_source`, then its `devices`, `uprobe` and `format`.
     pub const BUS_EVENT_SOURCE: usize = 32;
+    /// `/sys/fs`, `fs/btrfs`, `fs/btrfs/features` and its `verity`.
+    pub const FS: usize = 36;
+    pub const FS_BTRFS: usize = 37;
+    pub const FS_BTRFS_FEATURES: usize = 38;
+    pub const FS_BTRFS_VERITY: usize = 39;
 
     /// Plus the device's index on the bus.
     pub const PCI_DEV: usize = 0x1000;
@@ -369,9 +374,10 @@ fn cpumap_text(cpu_count: usize) -> String {
 struct SysRootINode;
 
 impl SysRootINode {
-    fn entries() -> [&'static str; 9] {
+    fn entries() -> [&'static str; 10] {
         [
             "class", "block", "bus", "dev", "devices", "power", "firmware", "kernel", "module",
+            "fs",
         ]
     }
 }
@@ -418,12 +424,87 @@ impl INode for SysRootINode {
             "firmware" => Ok(Arc::new(SysFirmwareDirINode)),
             "kernel" => Ok(Arc::new(SysKernelDirINode)),
             "module" => Ok(Arc::new(module::ModuleDirINode(module::ModuleDir::Root))),
+            "fs" => Ok(Arc::new(SysFsDirINode::Fs)),
             _ => Err(FsError::EntryNotFound),
         }
     }
 
     fn get_entry(&self, id: usize) -> Result<String> {
         nth_entry(id, &Self::entries())
+    }
+}
+
+/// `/sys/fs`: what the filesystems say of themselves. Only btrfs's
+/// `features/verity` (`BTRFS_FEAT_ATTR_COMPAT_RO(verity, VERITY)`), whose
+/// presence is how a program learns that this kernel's btrfs has fs-verity.
+#[derive(Clone, Copy)]
+enum SysFsDirINode {
+    Fs,
+    Btrfs,
+    BtrfsFeatures,
+}
+
+impl SysFsDirINode {
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            SysFsDirINode::Fs => &["btrfs"],
+            SysFsDirINode::Btrfs => &["features"],
+            SysFsDirINode::BtrfsFeatures => &["verity"],
+        }
+    }
+
+    fn ino(self) -> usize {
+        match self {
+            SysFsDirINode::Fs => ino::FS,
+            SysFsDirINode::Btrfs => ino::FS_BTRFS,
+            SysFsDirINode::BtrfsFeatures => ino::FS_BTRFS_FEATURES,
+        }
+    }
+}
+
+impl INode for SysFsDirINode {
+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
+        Ok(0)
+    }
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
+        Err(FsError::NotSupported)
+    }
+    fn poll(&self) -> Result<PollStatus> {
+        Ok(PollStatus {
+            read: true,
+            write: false,
+            error: false,
+            hangup: false,
+        })
+    }
+    fn metadata(&self) -> Result<Metadata> {
+        Ok(dir_metadata(self.ino()))
+    }
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        crate::fs::sysfs::sys_fs()
+    }
+    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
+        use SysFsDirINode::*;
+        match (*self, name) {
+            (_, ".") => Ok(Arc::new(*self)),
+            (Fs, "..") => Ok(SYS_ROOT.clone()),
+            (Btrfs, "..") => Ok(Arc::new(Fs)),
+            (BtrfsFeatures, "..") => Ok(Arc::new(Btrfs)),
+            (Fs, "btrfs") => Ok(Arc::new(Btrfs)),
+            (Btrfs, "features") => Ok(Arc::new(BtrfsFeatures)),
+            // Linux's feature files read "0": the kernel can, the volume
+            // need not.
+            (BtrfsFeatures, "verity") => Ok(Arc::new(
+                Pseudo::new("0\n", FileType::File).numbered(ino::FS_BTRFS_VERITY),
+            )),
+            _ => Err(FsError::EntryNotFound),
+        }
+    }
+    fn get_entry(&self, id: usize) -> Result<String> {
+        nth_entry(id, self.names())
     }
 }
 

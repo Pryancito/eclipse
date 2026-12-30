@@ -71,6 +71,7 @@ mod ipc_sysctl;
 mod locks;
 mod maps;
 mod mqueue_sysctl;
+mod verity_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
@@ -2329,6 +2330,7 @@ impl INode for ProcSysFsDirINode {
             "inotify" => Ok(PROC_SYS_FS_INOTIFY_DIR.clone()),
             "file-nr" => Ok(PROC_SYS_FILE_NR.clone()),
             "mqueue" => Ok(Arc::new(mqueue_sysctl::ProcSysFsMqueueDirINode)),
+            "verity" => Ok(Arc::new(verity_sysctl::ProcSysFsVerityDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2342,6 +2344,7 @@ impl INode for ProcSysFsDirINode {
             5 => Ok("inotify".into()),
             6 => Ok("file-nr".into()),
             7 => Ok("mqueue".into()),
+            8 => Ok("verity".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
