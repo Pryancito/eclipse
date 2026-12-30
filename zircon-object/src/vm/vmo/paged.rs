@@ -2424,6 +2424,7 @@ impl VMObjectPagedInner {
                     let frame = PhysFrame::new_user_zero().ok_or(ZxError::NO_MEMORY)?;
                     let paddr = frame.paddr();
                     slot.insert(PageState::new(frame));
+                    self.unmap_zero_readers(page_idx, range_changes);
                     return Ok(CommitResult::Ref(paddr));
                 }
                 Entry::Occupied(page)
@@ -2537,6 +2538,9 @@ impl VMObjectPagedInner {
                     // pages). Hand it back here instead.
                     let paddr = target_frame.paddr();
                     self.frames.insert(page_idx, PageState::new(target_frame));
+                    if !from_source {
+                        self.unmap_zero_readers(page_idx, range_changes);
+                    }
                     return Ok(CommitResult::Ref(paddr));
                 }
             } else {
@@ -2707,6 +2711,22 @@ impl VMObjectPagedInner {
 
     fn decommit(&mut self, page_idx: usize, graveyard: &mut Graveyard) {
         graveyard.extend(self.frames.remove(&page_idx).map(PageState::take));
+    }
+
+    /// A page of demand-zero memory just got its own frame. A READ of it
+    /// before handed the shared zero frame out without recording anything,
+    /// and a mapping that took it still shows zeros: the one that wrote is
+    /// about to map the new frame, any other must fault again and find it.
+    /// Only an object shown by more than one mapping can have such a reader
+    /// (a KVM memory slot over QEMU's RAM: the guest wrote a page table the
+    /// emulated IOMMU then read as zeros through QEMU's own view; or the
+    /// other way round, QEMU loading what the guest had read as zeros). A
+    /// mapping with no PTE there is skipped without a flush
+    /// (`apply_range_change_locked`), so the writer itself costs nothing.
+    fn unmap_zero_readers(&self, page_idx: usize, range_changes: &mut Deferred) {
+        if self.mappings.len() > 1 {
+            self.collect_mapping_range_changes(page_idx, 1, RangeChangeOp::Unmap, range_changes);
+        }
     }
 
     fn collect_mapping_range_changes(
