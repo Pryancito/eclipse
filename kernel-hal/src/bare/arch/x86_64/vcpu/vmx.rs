@@ -39,6 +39,7 @@ const HOST_PAT: u64 = 0x2c00;
 const ENTRY_EXCEPTION_ERRCODE: u64 = 0x4018;
 const ENTRY_INSTR_LEN: u64 = 0x401a;
 const EXIT_INTR_INFO: u64 = 0x4404;
+const EXIT_INTR_ERROR: u64 = 0x4406;
 const IDT_VECTORING_INFO: u64 = 0x4408;
 const IDT_VECTORING_ERRCODE: u64 = 0x440a;
 const EXIT_INSTR_LEN: u64 = 0x440c;
@@ -263,7 +264,7 @@ pub(super) struct Vmx {
     exit_len: u64,
     /// An event to deliver on the next entry: (interruption info, error
     /// code, instruction length).
-    event: Option<(u32, u32, u32)>,
+    pub(super) event: Option<(u32, u32, u32)>,
     /// Exit as soon as the guest can take an interrupt.
     pub(super) irq_window: bool,
     /// TSC_OFFSET (with "use TSC offsetting").
@@ -578,8 +579,12 @@ impl Vmx {
             (vmcs::ENTRY_CONTROLS, entry as u64),
             (
                 vmcs::EXCEPTION_BITMAP,
-                if super::super::virt::force_emulation_prefix() {
+                (if super::super::virt::force_emulation_prefix() {
                     1 << 6
+                } else {
+                    0
+                }) | if super::super::virt::vmware_backdoor() {
+                    1 << 13
                 } else {
                     0
                 },
@@ -834,6 +839,10 @@ impl Vmx {
                     Raw::Done(Exit::Interrupt)
                 } else if info & 0xff == 6 {
                     Raw::Done(Exit::Ud)
+                } else if info & 0xff == 13 {
+                    Raw::Done(Exit::Gp {
+                        error: vmread(EXIT_INTR_ERROR) as u32,
+                    })
                 } else {
                     Raw::Done(Exit::Unhandled {
                         code: reason,

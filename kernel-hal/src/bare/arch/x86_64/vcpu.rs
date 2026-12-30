@@ -210,6 +210,13 @@ pub enum Exit {
     /// against the guest's CPUID): the caller decodes the instruction at
     /// RIP and calls [`Vcpu::write_cr4`].
     Cr4Write,
+    /// A #GP (error code `error`), intercepted only with
+    /// `kvm.enable_vmware_backdoor`; RDPMC on AMD-V too. The caller looks
+    /// for a backdoor access at RIP (still at the instruction), or gives
+    /// the guest its #GP.
+    Gp {
+        error: u32,
+    },
     /// A #UD, intercepted only with `kvm.force_emulation_prefix`: the
     /// caller looks for the prefix at RIP (still at the instruction) and
     /// emulates, or gives the guest its #UD ([`Vcpu::queue_exception`]).
@@ -1419,6 +1426,20 @@ impl Vcpu {
         unsafe { core::slice::from_raw_parts_mut(phys_to_virt(self.fpu.paddr()) as *mut u8, 4096) }
     }
 
+    /// INIT: no event is left to go in (an interrupt queued, or one whose
+    /// delivery an exit cut short, would otherwise be delivered through the
+    /// real-mode IVT at the SIPI vector), no interrupt shadow, GIF set, and
+    /// an L2 that ran is gone (L1 restarts from scratch).
+    pub fn init_events(&mut self) {
+        self.pending_irq = None;
+        self.pending_in = None;
+        self.want_window = false;
+        match &mut self.hw {
+            Hw::Svm(s) => s.init_events(),
+            Hw::Vmx(v) => v.event = None,
+        }
+    }
+
     /// An exception for the guest on the next entry (one the instruction
     /// emulator raised).
     pub fn queue_exception(&mut self, vector: u8, error: Option<u32>) {
@@ -2200,7 +2221,12 @@ mod svm {
             } else {
                 0
             };
-            s.w32(INTERCEPT_EXCEPTIONS, (1 << 18) | ud);
+            let gp = if super::super::virt::vmware_backdoor() {
+                1 << 13
+            } else {
+                0
+            };
+            s.w32(INTERCEPT_EXCEPTIONS, (1 << 18) | ud | gp);
             s.w64(IOPM_BASE, s.iopm as u64);
             s.w64(MSRPM_BASE, s.msrpm as u64);
             s.w32(GUEST_ASID, 1);
@@ -2518,6 +2544,19 @@ mod svm {
             false
         }
 
+        /// See [`super::Vcpu::init_events`].
+        pub(super) fn init_events(&mut self) {
+            if self.l2 {
+                self.l2 = false;
+                self.own_window = false;
+            }
+            self.nested = None;
+            self.w64(EVENTINJ, 0);
+            self.w64(INT_STATE, 0);
+            self.set_gif(true);
+            self.flush = true;
+        }
+
         /// L1's TSC_RATIO for the L2 that runs (1.0 otherwise).
         pub(super) fn l2_tsc_ratio(&self) -> u64 {
             match (&self.nested, self.l2) {
@@ -2702,6 +2741,9 @@ mod svm {
                 EXIT_WRITE_CR4 => Raw::Done(Exit::Cr4Write),
                 // No virtual PMU: no counter RDPMC may read (KVM's
                 // `kvm_emulate_rdpmc` without one is a #GP).
+                EXIT_RDPMC if super::super::virt::vmware_backdoor() => {
+                    Raw::Done(Exit::Gp { error: 0 })
+                }
                 EXIT_RDPMC => {
                     self.inject_exception(13, Some(0));
                     Raw::Again
@@ -2739,6 +2781,10 @@ mod svm {
                     Raw::Done(Exit::Interrupt)
                 }
                 EXIT_EXCP_UD => Raw::Done(Exit::Ud),
+                // A #GP of L1's (L2's go back to it, below the caller).
+                0x4d => Raw::Done(Exit::Gp {
+                    error: info1 as u32,
+                }),
                 EXIT_INTR | EXIT_NMI | EXIT_SMI | EXIT_INIT => Raw::Done(Exit::Interrupt),
                 EXIT_CPUID => Raw::Cpuid,
                 EXIT_MSR if info1 == 0 => Raw::Rdmsr,

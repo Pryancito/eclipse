@@ -1775,6 +1775,8 @@ impl VcpuFd {
             a.reset(id);
             a.mp_state = lapic::mp::INIT_RECEIVED;
             st.ext = None;
+            st.pending = Pending::None;
+            st.hw.init_events();
             init_reset(&mut st.hw);
             self.arm_timer(&a);
         }
@@ -2043,6 +2045,70 @@ impl VcpuFd {
             warn!("[kvm] no memory for L2's shadow page table");
         }
         Ok(Step::Again)
+    }
+
+    /// A #GP with `kvm.enable_vmware_backdoor`: IN / OUT of the backdoor
+    /// ports go through whatever the guest's IOPL and I/O map say, and
+    /// RDPMC of VMware's pseudo counters is answered (KVM's
+    /// `is_vmware_backdoor_opcode`, `kvm_pmu_rdpmc_vmware`). Anything else
+    /// is the guest's #GP.
+    fn vmware_backdoor(&self, st: &mut VcpuState, guest: &Guest, error: u32) -> LxResult<Step> {
+        const PORT: u16 = 0x5658;
+        const PORT_HB: u16 = 0x5659;
+        let gp = |st: &mut VcpuState| {
+            st.hw.queue_exception(13, Some(error));
+            Ok(Step::Again)
+        };
+        if st.hw.in_l2() {
+            return gp(st);
+        }
+        let mut r = st.hw.get_regs();
+        let s = st.hw.get_sregs();
+        let lin = if emulate::long_code(&s) {
+            r.rip
+        } else {
+            s.cs.base.wrapping_add(r.rip) & 0xffff_ffff
+        };
+        let mut b = [0u8; 4];
+        let n = emulate::read_linear(guest, &s, lin, &mut b);
+        let (opsize16, at) = if n > 0 && b[0] == 0x66 { (true, 1) } else { (false, 0) };
+        // 16-bit code: 0x66 means 32-bit operands.
+        let big = if s.cs.db != 0 || emulate::long_code(&s) {
+            !opsize16
+        } else {
+            opsize16
+        };
+        let wide = if big { 4 } else { 2 };
+        let (port, size, out, len) = match b.get(at..n.max(at)).unwrap_or(&[]) {
+            [0xe4, imm, ..] => (*imm as u16, 1, false, 2),
+            [0xe5, imm, ..] => (*imm as u16, wide, false, 2),
+            [0xe6, imm, ..] => (*imm as u16, 1, true, 2),
+            [0xe7, imm, ..] => (*imm as u16, wide, true, 2),
+            [0xec, ..] => (r.rdx as u16, 1, false, 1),
+            [0xed, ..] => (r.rdx as u16, wide, false, 1),
+            [0xee, ..] => (r.rdx as u16, 1, true, 1),
+            [0xef, ..] => (r.rdx as u16, wide, true, 1),
+            [0x0f, 0x33, ..] if at == 0 => {
+                let v = match r.rcx as u32 {
+                    0x10000 => unsafe { core::arch::x86_64::_rdtsc() },
+                    0x10001 => now_ns(),
+                    0x10002 => now_ns(),
+                    _ => return gp(st),
+                };
+                r.rax = v & 0xffff_ffff;
+                r.rdx = v >> 32;
+                st.hw.set_regs(&r);
+                st.hw.skip_insn(2);
+                return Ok(Step::Again);
+            }
+            _ => return gp(st),
+        };
+        if port != PORT && port != PORT_HB {
+            return gp(st);
+        }
+        st.hw.skip_insn(len + at as u64);
+        let value = (r.rax & 0xffff_ffff) as u32;
+        self.step(st, guest, Exit::Io { port, size, out, value })
     }
 
     /// VMLOAD / VMSAVE of the VMCB at RAX.
@@ -2792,6 +2858,7 @@ impl VcpuFd {
             }
             Exit::HvMsr { msr, write } => return self.hv_msr(st, msr, write),
             Exit::HvHypercall => return self.hv_hypercall(st, guest),
+            Exit::Gp { error } => return self.vmware_backdoor(st, guest, error),
             Exit::Ud => {
                 let r = st.hw.get_regs();
                 let s = st.hw.get_sregs();
@@ -2852,7 +2919,12 @@ impl VcpuFd {
         st.clock_version = st.clock_version.wrapping_add(2) & !1;
         let version = st.clock_version;
         match msr {
-            // Wall clock: the wall time when the guest's clock read 0.
+            // Wall clock: the wall time when the guest's clock read 0. At
+            // address 0 nothing is written, as KVM's `kvm_write_wall_clock`
+            // (a guest writing back what it read, 0, would otherwise lose
+            // its real-mode page: kvm-unit-tests msr_intercept_check, then
+            // svm_init_startup_test's SIPI at vector 0).
+            0x11 | 0x4b56_4d00 if value == 0 => {}
             0x11 | 0x4b56_4d00 => {
                 let wall = kernel_hal::timer::wall_clock_now().as_nanos() as u64;
                 let at_zero = wall.saturating_sub(self.guest_clock_ns());
