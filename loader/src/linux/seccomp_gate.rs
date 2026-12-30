@@ -9,14 +9,14 @@ use super::*;
 /// Out of line: no thread without a mode comes here.
 #[cold]
 #[inline(never)]
-pub(super) fn seccomp_refuses(
+pub(super) async fn seccomp_refuses(
     thread: &CurrentThread,
     num: usize,
     args: &[usize; 6],
     ip: usize,
 ) -> ZxResult<bool> {
     let (data, verdict) = seccomp_judge(thread, num, args, ip);
-    seccomp_act(thread, verdict, &data, num, ip)
+    seccomp_act(thread, verdict, &data, num, ip).await
 }
 
 /// The call as seccomp sees it, and what the thread's filters say of it.
@@ -57,7 +57,7 @@ pub(super) fn seccomp_judge(
 }
 
 /// What [`seccomp_refuses`] does with the verdict it got for `data`.
-pub(super) fn seccomp_act(
+pub(super) async fn seccomp_act(
     thread: &CurrentThread,
     verdict: linux_object::seccomp::Verdict,
     data: &linux_object::seccomp::Data,
@@ -84,9 +84,10 @@ pub(super) fn seccomp_act(
             return Ok(false);
         }
         Verdict::Errno(e) => e as usize,
+        Verdict::UserNotif => return seccomp_user_notif(thread, data).await,
         // No tracer that asked for it (`PTRACE_O_TRACESECCOMP`) to decide:
         // see `ptrace_stops::seccomp` for one that did.
-        Verdict::Trace(_) | Verdict::NobodyToAsk => LxError::ENOSYS as usize,
+        Verdict::Trace(_) => LxError::ENOSYS as usize,
         // `force_sig_seccomp`, with the registers as they went in: the
         // handler finds the call's number where its result would be, and
         // what it leaves there is the result.
@@ -115,6 +116,34 @@ pub(super) fn seccomp_act(
         }
         ctx.set_field(UserContextField::ReturnValue, errno.wrapping_neg());
     })?;
+    Ok(true)
+}
+
+/// A filter answered `SECCOMP_RET_USER_NOTIF`: ask its listener and wait
+/// for the answer. Whether the call is not to be made, as for
+/// [`seccomp_act`]; when a signal cut the wait short, the run loop hears of
+/// it from `take_seccomp_cut`, to make the call again as the filter says.
+async fn seccomp_user_notif(
+    thread: &CurrentThread,
+    data: &linux_object::seccomp::Data,
+) -> ZxResult<bool> {
+    use linux_object::error::LxError;
+    use linux_object::seccomp::notify::{self, Answer};
+    let Some(ext) = thread.linux_ext() else {
+        return Ok(false);
+    };
+    let ret = match ext.seccomp_listener(data) {
+        None => -(LxError::ENOSYS as isize),
+        Some(n) => match notify::ask(&n, &thread.inner(), *data).await {
+            Answer::Continue => return Ok(false),
+            Answer::Return(v) => v,
+            Answer::Interrupted { always } => {
+                ext.set_seccomp_cut(always);
+                -(LxError::EINTR as isize)
+            }
+        },
+    };
+    thread.with_context(|ctx| ctx.set_field(UserContextField::ReturnValue, ret as usize))?;
     Ok(true)
 }
 

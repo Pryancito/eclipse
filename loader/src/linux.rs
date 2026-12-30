@@ -1840,6 +1840,11 @@ async fn run_user(thread: CurrentThread) {
     // and all (`coredump_wait`).
     coredump::park(&thread).await;
     thread.release_robust_locks();
+    // And its seccomp filters: a supervisor whose filter nobody has any more
+    // hears `POLLHUP` now, not when the zombie is reaped.
+    if let Some(ext) = thread.linux_ext() {
+        ext.release_seccomp();
+    }
     // Its tracer, if it has one, hears of the death: first the exit stop it
     // asked for, then the death itself.
     if linux_object::process::ptrace::any_traced() {
@@ -2966,11 +2971,11 @@ async fn handle_user_trap(
             #[cfg(target_arch = "x86_64")]
             match ptrace_stops::seccomp(thread, num, args, ip).await? {
                 Some(call) => (num, args) = call,
-                None => return Ok(None),
+                None => return Ok(Interrupted::seccomp_cut(thread, num, &args)),
             }
             #[cfg(not(target_arch = "x86_64"))]
-            if seccomp_refuses(thread, num, &args, ip)? {
-                return Ok(None);
+            if seccomp_refuses(thread, num, &args, ip).await? {
+                return Ok(Interrupted::seccomp_cut(thread, num, &args));
             }
         }
         // Skipped by its tracer (`orig_rax` -1): the answer is what the
@@ -3581,6 +3586,25 @@ impl Interrupted {
                 ByHandler::WithSaRestart
             } else {
                 ByHandler::Never
+            },
+            stopped: false,
+        })
+    }
+
+    /// The call `num` the thread made with `args` was not made because a
+    /// signal cut short its wait for a seccomp supervisor
+    /// (`seccomp_do_user_notification`): made again like a `-ERESTARTSYS`,
+    /// or like a `-ERESTARTNOINTR` when the filter asked for it and the
+    /// supervisor had not read it. Whatever the call is.
+    fn seccomp_cut(thread: &CurrentThread, num: usize, args: &[usize; 6]) -> Option<Self> {
+        let always = thread.linux_ext()?.take_seccomp_cut()?;
+        Some(Self {
+            num,
+            arg0: args[0],
+            by_handler: if always {
+                ByHandler::Always
+            } else {
+                ByHandler::WithSaRestart
             },
             stopped: false,
         })

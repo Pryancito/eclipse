@@ -24,15 +24,18 @@
 //!   [`Data`], cannot read scratch memory it did not write, and cannot end
 //!   without an answer. [`check`] refuses one that might.
 //!
-//! Not here: `SECCOMP_RET_USER_NOTIF` (a listener descriptor). Asking for one
-//! is `EINVAL`, and a filter that answers it gets `ENOSYS`, what Linux does
-//! with no listener. Nor is there `ptrace`, so `SECCOMP_RET_TRACE` is
-//! `ENOSYS` too, what Linux does with no tracer.
+//! A filter can also hand the call to a supervisor in userspace
+//! (`SECCOMP_RET_USER_NOTIF`): see [`notify`]. With no listener, or with the
+//! listener closed, that is `ENOSYS`, as `SECCOMP_RET_TRACE` is with no
+//! tracer that asked for it.
 
 use crate::error::{LxError, LxResult};
 use crate::kmem::Charge;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+pub mod notify;
+use notify::Notifier;
 
 /// `prctl(PR_GET_SECCOMP)`: no seccomp.
 pub const MODE_DISABLED: usize = 0;
@@ -123,6 +126,16 @@ impl Data {
             w[5 + 2 * i] = (*a >> 32) as u32;
         }
         w
+    }
+
+    /// `struct seccomp_data` as the bytes userspace reads it in
+    /// (`SECCOMP_IOCTL_NOTIF_RECV`).
+    pub fn to_bytes(&self) -> [u8; DATA_LEN as usize] {
+        let mut b = [0u8; DATA_LEN as usize];
+        for (i, w) in self.words().iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&w.to_ne_bytes());
+        }
+        b
     }
 }
 
@@ -425,8 +438,9 @@ pub enum Verdict {
     /// message: a `PTRACE_EVENT_SECCOMP` stop if it asked for them, else
     /// `ENOSYS`.
     Trace(u16),
-    /// Do not: what was to decide (a listener) is not there. `ENOSYS`.
-    NobodyToAsk,
+    /// Ask the supervisor listening to the filter that answered it
+    /// ([`Seccomp::listener_for`]); `ENOSYS` when there is none.
+    UserNotif,
     /// The thread dies of `SIGSYS`, and the process if it was the last.
     KillThread,
     /// The process dies of `SIGSYS`.
@@ -446,7 +460,7 @@ impl Verdict {
             RET_ERRNO => Verdict::Errno(data.min(MAX_ERRNO)),
             RET_TRAP => Verdict::Trap(data),
             RET_TRACE => Verdict::Trace(data),
-            RET_USER_NOTIF => Verdict::NobodyToAsk,
+            RET_USER_NOTIF => Verdict::UserNotif,
             RET_KILL_THREAD => Verdict::KillThread,
             _ => Verdict::KillProcess,
         }
@@ -458,13 +472,20 @@ impl Verdict {
 pub fn action_available(action: u32) -> bool {
     matches!(
         action,
-        RET_KILL_PROCESS | RET_KILL_THREAD | RET_TRAP | RET_ERRNO | RET_TRACE | RET_LOG | RET_ALLOW
+        RET_KILL_PROCESS
+            | RET_KILL_THREAD
+            | RET_TRAP
+            | RET_ERRNO
+            | RET_USER_NOTIF
+            | RET_TRACE
+            | RET_LOG
+            | RET_ALLOW
     )
 }
 
 /// `/proc/sys/kernel/seccomp/actions_avail`: [`action_available`] by name,
 /// strictest first.
-pub const ACTIONS_AVAIL: &str = "kill_process kill_thread trap errno trace log allow";
+pub const ACTIONS_AVAIL: &str = "kill_process kill_thread trap errno user_notif trace log allow";
 
 /// A filter a thread installed, and those it had before.
 ///
@@ -478,6 +499,8 @@ pub struct Filter {
     insns: usize,
     /// How many filters the chain has.
     count: usize,
+    /// Its listener's notifications (`SECCOMP_FILTER_FLAG_NEW_LISTENER`).
+    notifier: Option<Arc<Notifier>>,
     /// The program's bytes, charged to the process that installed it.
     _charge: Charge,
 }
@@ -486,7 +509,21 @@ impl Filter {
     /// `prog` in front of `prev`. `EINVAL` for a program [`check`] refuses,
     /// `ENOMEM` for a chain that would be too long.
     pub fn new(prog: Vec<Insn>, prev: Option<Arc<Filter>>, charge: Charge) -> LxResult<Arc<Self>> {
+        Self::with_notifier(prog, prev, charge, None)
+    }
+
+    /// [`Self::new`] for a filter with a listener. `EBUSY` when the chain
+    /// already has one: a call could not say which to ask.
+    pub fn with_notifier(
+        prog: Vec<Insn>,
+        prev: Option<Arc<Filter>>,
+        charge: Charge,
+        notifier: Option<Arc<Notifier>>,
+    ) -> LxResult<Arc<Self>> {
         check(&prog)?;
+        if notifier.is_some() && prev.as_ref().is_some_and(|p| p.has_listener()) {
+            return Err(LxError::EBUSY);
+        }
         let (insns, count) = prev.as_ref().map_or((0, 0), |p| (p.insns, p.count));
         let insns = insns + prog.len() + if count == 0 { 0 } else { INSNS_PER_FILTER };
         if insns > MAX_INSNS_PER_PATH {
@@ -497,8 +534,16 @@ impl Filter {
             prev,
             insns,
             count: count + 1,
+            notifier,
             _charge: charge,
         }))
+    }
+
+    /// Whether a filter of the chain has a listener, still open: one that
+    /// was closed is gone, as Linux frees `filter->notif` then.
+    pub fn has_listener(&self) -> bool {
+        self.chain()
+            .any(|f| f.notifier.as_ref().is_some_and(|n| n.is_attached()))
     }
 
     /// Every filter of the chain, the newest first.
@@ -513,16 +558,23 @@ impl Filter {
     /// `KILL_PROCESS`, the only one with the top bit, is below
     /// `KILL_THREAD`, which is 0.
     pub fn run(&self, data: &Data) -> Verdict {
+        Verdict::of(self.run_matched(data).0)
+    }
+
+    /// [`Self::run`]'s answer, and the filter that gave it.
+    fn run_matched(&self, data: &Data) -> (u32, &Filter) {
         let words = data.words();
         let rank = |answer: u32| (answer & RET_ACTION) as i32;
         let mut strictest = RET_ALLOW;
+        let mut matched = self;
         for f in self.chain() {
             let answer = execute(&f.prog, &words);
             if rank(answer) < rank(strictest) {
                 strictest = answer;
+                matched = f;
             }
         }
-        Verdict::of(strictest)
+        (strictest, matched)
     }
 
     /// Whether `older` is this filter or one of those it was put in front of.
@@ -539,6 +591,11 @@ impl Drop for Filter {
     /// and not `try_unwrap`: of two threads that let go of the same filter
     /// at once, exactly one gets it.
     fn drop(&mut self) {
+        // The last thread that could post to its listener is gone
+        // (`seccomp_filter_release`): the supervisor hears `POLLHUP`.
+        if let Some(n) = &self.notifier {
+            n.orphan();
+        }
         let mut next = self.prev.take();
         while let Some(mut f) = next.and_then(Arc::into_inner) {
             next = f.prev.take();
@@ -605,6 +662,21 @@ impl Seccomp {
             (Seccomp::Disabled, _) => true,
             (Seccomp::Filter(mine), Seccomp::Filter(theirs)) => theirs.descends_from(mine),
             _ => false,
+        }
+    }
+
+    /// Who to ask about the call `data` describes, which the filters
+    /// answered [`Verdict::UserNotif`]: the listener of the filter that
+    /// answered it, if it has one.
+    pub fn listener_for(&self, data: &Data) -> Option<Arc<Notifier>> {
+        match self {
+            Seccomp::Filter(f) => {
+                let (answer, matched) = f.run_matched(data);
+                (answer & RET_ACTION == RET_USER_NOTIF)
+                    .then(|| matched.notifier.clone())
+                    .flatten()
+            }
+            _ => None,
         }
     }
 

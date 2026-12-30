@@ -265,7 +265,7 @@ pub(super) async fn seccomp(
     let (Verdict::Trace(msg), Some(t)) =
         (verdict, tracer.filter(|_| options & opt::TRACESECCOMP != 0))
     else {
-        return Ok((!seccomp_act(thread, verdict, &data, num, ip)?).then_some((num, args)));
+        return Ok((!seccomp_act(thread, verdict, &data, num, ip).await?).then_some((num, args)));
     };
     {
         let mut s = t.state();
@@ -291,7 +291,7 @@ pub(super) async fn seccomp(
     } else {
         verdict
     };
-    Ok((!seccomp_act(thread, verdict, &data, num, ip)?).then_some((num, args)))
+    Ok((!seccomp_act(thread, verdict, &data, num, ip).await?).then_some((num, args)))
 }
 
 /// A syscall is about to run, its context parked: the syscall-entry stop
