@@ -419,6 +419,9 @@ fn apply_sb_csum_option() {
     }
 }
 
+/// The extents of a range, and the part of it a buffered write still holds.
+type MappedRange = (Vec<btrfs::fs::MappedExtent>, Option<(u64, u64)>);
+
 /// The device number of the volume `fsid`, the same each time it is
 /// mounted: a file handle (`name_to_handle_at`) names the device, and one
 /// made before an unmount still opens the file after the next mount
@@ -896,7 +899,7 @@ impl BtrfsMountINode {
         start: u64,
         end: u64,
         sync: bool,
-    ) -> Result<(Vec<btrfs::fs::MappedExtent>, Option<(u64, u64)>)> {
+    ) -> Result<MappedRange> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
