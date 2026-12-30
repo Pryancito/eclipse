@@ -1485,6 +1485,13 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
     fn readable_bytes(&self) -> Option<usize> {
         None
     }
+    /// Bytes sent and not yet out of this end's send queue, for an inet
+    /// socket's `SIOCOUTQ` (`sk_wmem_alloc`; unacknowledged for TCP).
+    /// `None`: no protocol `ioctl` answers it (what io_uring's
+    /// `SOCKET_URING_OP_SIOCINQ`/`SIOCOUTQ` take as `EOPNOTSUPP`).
+    fn unsent_bytes(&self) -> Option<usize> {
+        None
+    }
     /// Whether the peer will send no more: what `EPOLLRDHUP` / `POLLRDHUP`
     /// report (`sk_shutdown & RCV_SHUTDOWN` in Linux's `tcp_poll` and
     /// `unix_poll`). Only stream sockets know; everything else says no, as

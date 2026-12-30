@@ -87,6 +87,8 @@ mod op {
     pub const GETXATTR: u8 = 44;
     pub const SOCKET: u8 = 45;
     pub const URING_CMD: u8 = 46;
+    pub const SEND_ZC: u8 = 47;
+    pub const SENDMSG_ZC: u8 = 48;
     pub const READ_MULTISHOT: u8 = 49;
     pub const WAITID: u8 = 50;
     pub const FUTEX_WAIT: u8 = 51;
@@ -105,7 +107,7 @@ mod op {
 fn supported(opcode: u8) -> bool {
     matches!(
         opcode,
-        0..=46
+        0..=48
             | op::READ_MULTISHOT
             | op::WAITID
             | op::FUTEX_WAIT
@@ -132,6 +134,8 @@ fn needs_file(opcode: u8) -> bool {
             | POLL_ADD
             | SYNC_FILE_RANGE
             | SENDMSG
+            | SENDMSG_ZC
+            | SEND_ZC
             | RECVMSG
             | ACCEPT
             | CONNECT
@@ -172,6 +176,15 @@ const IORING_RECVSEND_POLL_FIRST: u32 = 1 << 0;
 const IORING_RECV_MULTISHOT: u32 = 1 << 1;
 const IORING_REGISTER_SEND_MSG_RING: u32 = 31;
 const IORING_SEND_VECTORIZED: u32 = 1 << 5;
+/// `IORING_RECVSEND_FIXED_BUF`: a zero-copy send from a registered buffer.
+const IORING_RECVSEND_FIXED_BUF: u32 = 1 << 2;
+/// `IORING_SEND_ZC_REPORT_USAGE`: the notification says whether the data
+/// was copied (`IORING_NOTIF_USAGE_ZC_COPIED`), as it always is here.
+const IORING_SEND_ZC_REPORT_USAGE: u32 = 1 << 3;
+const IORING_NOTIF_USAGE_ZC_COPIED: i32 = 1 << 31;
+/// `IORING_CQE_F_NOTIF`.
+const IORING_CQE_F_NOTIF: u32 = 1 << 3;
+const MSG_NOSIGNAL: usize = 0x4000;
 /// `IORING_RECVSEND_BUNDLE`: a send or receive over as many provided
 /// buffers as there are, one completion for them all.
 const IORING_RECVSEND_BUNDLE: u32 = 1 << 4;
@@ -258,6 +271,14 @@ struct Req {
     /// The 16 more bytes of a 32-byte completion (`io_req_set_res32`'s
     /// `extra1`, `extra2`), on a `CQE32` or `CQE_MIXED` ring.
     big: Mutex<Option<[u64; 2]>>,
+    /// A zero-copy send's notification (`IORING_CQE_F_NOTIF`), posted
+    /// right after its completion with this `res`.
+    notif: Mutex<Option<i32>>,
+    /// What a send that goes on in the worker already sent (`done_io`).
+    done_io: core::sync::atomic::AtomicUsize,
+    /// A `SEND`/`SEND_ZC`'s destination, copied when it was handed to the
+    /// worker (`io_send_setup` copies it at prep).
+    dest: Mutex<Option<(linux_object::net::SockAddr, usize)>>,
 }
 
 /// A poll armed on its file's events (`io_poll_add`, then `io_poll_wake`
@@ -297,6 +318,18 @@ impl Drop for IoWait {
 
 /// `IORING_ACCEPT_DONTWAIT` (in `ioprio`).
 const IORING_ACCEPT_DONTWAIT: u32 = 1 << 1;
+/// A send's destination: the copy taken at submission, or `addr2` now.
+fn req_dest(req: &Req) -> LxResult<Option<(linux_object::net::SockAddr, usize)>> {
+    if let Some(d) = *req.dest.lock() {
+        return Ok(Some(d));
+    }
+    let (at, len) = (req.sqe.off() as usize, req.sqe.addr_len() as usize);
+    if at == 0 {
+        return Ok(None);
+    }
+    Ok(Some((crate::net::read_sockaddr(at, len)?, len)))
+}
+
 /// The request's file (a listening socket) is readable still.
 fn sock_nonempty(req: &Req) -> u32 {
     match req.file.as_ref().map(|f| f.poll(PollEvents::IN)) {
@@ -317,7 +350,7 @@ fn nb_retry(req: &Req, inline: bool, r: &LxResult<usize>) -> bool {
     }
     let sqe = &req.sqe;
     match sqe.opcode() {
-        op::SEND | op::RECV | op::SENDMSG | op::RECVMSG => {
+        op::SEND | op::RECV | op::SENDMSG | op::RECVMSG | op::SEND_ZC | op::SENDMSG_ZC => {
             sqe.op_flags() as usize & MSG_DONTWAIT == 0
         }
         op::ACCEPT => sqe.ioprio() as u32 & IORING_ACCEPT_DONTWAIT == 0,
@@ -1211,6 +1244,9 @@ impl Syscall<'_> {
             arm: Mutex::new(None),
             iovs: Mutex::new(None),
             big: Mutex::new(None),
+            notif: Mutex::new(None),
+            done_io: core::sync::atomic::AtomicUsize::new(0),
+            dest: Mutex::new(None),
         };
         if let Err(e) = self.prep_check(ring, &mut req) {
             req.fail = Some(neg(e));
@@ -1570,13 +1606,22 @@ impl Syscall<'_> {
         let Some(file) = req.file.as_ref() else {
             return false;
         };
-        let msg_dontwait = matches!(opcode, op::SEND | op::RECV | op::SENDMSG | op::RECVMSG)
+        let msg_dontwait = matches!(
+            opcode,
+            op::SEND | op::RECV | op::SENDMSG | op::RECVMSG | op::SEND_ZC | op::SENDMSG_ZC
+        )
             && sqe.op_flags() as usize & MSG_DONTWAIT != 0;
         let dir = match opcode {
             op::READ | op::READV | op::READ_FIXED | op::RECV | op::RECVMSG | op::ACCEPT => {
                 PollEvents::IN
             }
-            op::WRITE | op::WRITEV | op::WRITE_FIXED | op::SEND | op::SENDMSG => PollEvents::OUT,
+            op::WRITE
+            | op::WRITEV
+            | op::WRITE_FIXED
+            | op::SEND
+            | op::SENDMSG
+            | op::SEND_ZC
+            | op::SENDMSG_ZC => PollEvents::OUT,
             // A non-blocking connect too: `io_connect` takes its
             // `EINPROGRESS` as a cue to poll, and completes with the result.
             op::CONNECT => return true,
@@ -1606,7 +1651,86 @@ impl Syscall<'_> {
     /// the low half of `off`, `level` and `optname` in `addr`, `optlen` in
     /// `file_index`'s place, `optval` in `addr3`. A file with no command of
     /// its own is `EOPNOTSUPP`.
+    /// A `SEND`, `SENDMSG` or zero-copy one. In the submitter it does not
+    /// wait (`MSG_DONTWAIT`, as Linux issues it `IO_URING_F_NONBLOCK`):
+    /// `None` hands it to the worker, which goes on from what went out
+    /// already when `MSG_WAITALL` on a stream wants the rest
+    /// (`io_net_retry`, `done_io`).
+    async fn send_any(
+        &mut self,
+        req: &Req,
+        inline: bool,
+        fd: usize,
+        flags: usize,
+    ) -> Option<LxResult<usize>> {
+        let sqe = &req.sqe;
+        let (addr, len) = (sqe.addr() as usize, sqe.len() as usize);
+        let user_dontwait = flags & MSG_DONTWAIT != 0;
+        let try_flags = if inline { flags | MSG_DONTWAIT } else { flags };
+        let skip = req.done_io.load(Ordering::Relaxed);
+        let msg = matches!(sqe.opcode(), op::SENDMSG | op::SENDMSG_ZC);
+        let vectored = !msg && sqe.ioprio() as u32 & IORING_SEND_VECTORIZED != 0;
+        let mut whole = 0;
+        let r = loop {
+            let r = if msg || vectored {
+                let hdr = if msg {
+                    match self.read_msghdr(addr) {
+                        Ok(h) => h,
+                        Err(e) => break Err(e),
+                    }
+                } else {
+                    // `addr` is an iovec array of `len` entries.
+                    linux_object::net::MsgHdr::from_parts(
+                        sqe.off() as usize,
+                        sqe.addr_len() as u32,
+                        addr,
+                        len,
+                        0,
+                        0,
+                        0,
+                    )
+                };
+                self.sendmsg_hdr_from(fd, &hdr, try_flags, skip, &mut whole)
+                    .await
+            } else {
+                whole = len.saturating_sub(skip);
+                match req_dest(req) {
+                    Ok(d) => {
+                        self.sendto_addr(fd, (addr + skip).into(), whole, try_flags, d)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            if nb_retry(req, inline, &r) {
+                let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::OUT).await;
+                continue;
+            }
+            break r;
+        };
+        let stream = req.file.as_ref().and_then(|f| f.as_socket().ok()).is_some_and(|s| {
+            matches!(
+                s.socket_type(),
+                Some(linux_object::net::SocketType::SOCK_STREAM)
+                    | Some(linux_object::net::SocketType::SOCK_SEQPACKET)
+            )
+        });
+        let waitall = flags & MSG_WAITALL != 0 && stream;
+        match r {
+            Err(LxError::EAGAIN) if inline && !user_dontwait => None,
+            Ok(n) if inline && waitall && n < whole => {
+                req.done_io.store(skip + n, Ordering::Relaxed);
+                None
+            }
+            Ok(n) => Some(Ok(skip + n)),
+            Err(_) if skip > 0 => Some(Ok(skip)),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     fn socket_cmd(&mut self, req: &Req, fd: usize) -> Issued {
+        const SIOCINQ: u32 = 0;
+        const SIOCOUTQ: u32 = 1;
         const GETSOCKOPT: u32 = 2;
         const SETSOCKOPT: u32 = 3;
         const GETSOCKNAME: u32 = 5;
@@ -1621,6 +1745,21 @@ impl Syscall<'_> {
         let optlen = sqe.file_index();
         let optval = sqe.addr3() as usize;
         let r = match cmd {
+            // `SOCKET_URING_OP_SIOCINQ`, `SOCKET_URING_OP_SIOCOUTQ`: the
+            // protocol's `ioctl` answers, in the CQE (inet sockets only).
+            SIOCINQ | SIOCOUTQ => {
+                let f = req.file.as_ref().unwrap();
+                let Some(out) = f.unsent_bytes() else {
+                    return Issued::Done(neg(LxError::EOPNOTSUPP), 0);
+                };
+                if cmd == SIOCOUTQ {
+                    Ok(out.min(i32::MAX as usize))
+                } else if f.as_socket().is_ok_and(|s| s.is_listening()) {
+                    Err(LxError::EINVAL)
+                } else {
+                    Ok(f.readable_bytes().unwrap_or(0).min(i32::MAX as usize))
+                }
+            }
             GETSOCKOPT => {
                 if level != SOL_SOCKET {
                     return Issued::Done(neg(LxError::EOPNOTSUPP), 0);
@@ -1887,14 +2026,64 @@ impl Syscall<'_> {
                 }
                 done(self.sys_ftruncate(fdn(), off as usize))
             }
-            op::SENDMSG => loop {
-                let r = self.sys_sendmsg(fdu(), addr.into(), opf as usize).await;
-                if nb_retry(req, inline, &r) {
-                    let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::OUT).await;
-                    continue;
-                }
-                return done(r);
+            op::SENDMSG => match self.send_any(req, inline, fdu(), opf as usize).await {
+                Some(r) => done(r),
+                None => Issued::WouldBlock,
             },
+            op::SEND_ZC | op::SENDMSG_ZC => {
+                // `io_send_zc_prep`: the data is copied here, so the
+                // notification follows at once, saying so with
+                // `IORING_SEND_ZC_REPORT_USAGE`.
+                let rflags = sqe.ioprio() as u32;
+                if rflags
+                    & !(IORING_RECVSEND_POLL_FIRST
+                        | IORING_RECVSEND_FIXED_BUF
+                        | IORING_SEND_ZC_REPORT_USAGE
+                        | IORING_SEND_VECTORIZED)
+                    != 0
+                    || sqe.flags() & IOSQE_CQE_SKIP_SUCCESS != 0
+                    || (sqe.opcode() == op::SENDMSG_ZC && rflags & IORING_SEND_VECTORIZED != 0)
+                {
+                    return Issued::Done(neg(LxError::EINVAL), 0);
+                }
+                if rflags & IORING_RECVSEND_FIXED_BUF == 0 && sqe.buf_index() != 0 {
+                    return Issued::Done(neg(LxError::EINVAL), 0);
+                }
+                if !req
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| f.as_socket().is_ok())
+                {
+                    return Issued::Done(neg(LxError::ENOTSOCK), 0);
+                }
+                if rflags & IORING_RECVSEND_FIXED_BUF != 0 {
+                    let r = if sqe.opcode() == op::SEND_ZC && rflags & IORING_SEND_VECTORIZED == 0 {
+                        fixed_range(ring, sqe.buf_index(), addr, len as usize)
+                    } else if (sqe.buf_index() as usize) < ring.buffers.lock().len() {
+                        Ok(())
+                    } else {
+                        Err(LxError::EFAULT)
+                    };
+                    if let Err(e) = r {
+                        return Issued::Done(neg(e), 0);
+                    }
+                }
+                let flags = opf as usize | MSG_NOSIGNAL;
+                let Some(r) = self.send_any(req, inline, fdu(), flags).await else {
+                    return Issued::WouldBlock;
+                };
+                let usage = if rflags & IORING_SEND_ZC_REPORT_USAGE != 0 {
+                    IORING_NOTIF_USAGE_ZC_COPIED
+                } else {
+                    0
+                };
+                *req.notif.lock() = Some(usage);
+                let (res, _) = match r {
+                    Ok(n) => (n as i32, 0),
+                    Err(e) => (neg(e), 0),
+                };
+                Issued::Done(res, IORING_CQE_F_MORE)
+            }
             op::RECVMSG => loop {
                 let r = self.sys_recvmsg(fdu(), addr.into(), opf as usize).await;
                 if nb_retry(req, inline, &r) {
@@ -1911,28 +2100,10 @@ impl Syscall<'_> {
                 if rflags & !(IORING_RECVSEND_POLL_FIRST | IORING_SEND_VECTORIZED) != 0 {
                     return Issued::Done(neg(LxError::EINVAL), 0);
                 }
-                if rflags & IORING_SEND_VECTORIZED != 0 {
-                    // `addr` is an iovec array of `len` entries.
-                    let hdr = linux_object::net::MsgHdr::from_parts(
-                        dest,
-                        dlen as u32,
-                        addr,
-                        len,
-                        0,
-                        0,
-                        0,
-                    );
-                    return done(self.sendmsg_hdr(fdu(), &hdr, opf as usize).await);
-                }
-                loop {
-                    let r = self
-                        .sys_sendto(fdu(), addr.into(), len, opf as usize, dest.into(), dlen)
-                        .await;
-                    if nb_retry(req, inline, &r) {
-                        let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::OUT).await;
-                        continue;
-                    }
-                    return done(r);
+                let _ = (dest, dlen);
+                match self.send_any(req, inline, fdu(), opf as usize).await {
+                    Some(r) => done(r),
+                    None => Issued::WouldBlock,
                 }
             }
             op::RECV => loop {
@@ -3653,6 +3824,7 @@ impl Syscall<'_> {
                 Ok(0)
             }
             IORING_REGISTER_QUERY => query(arg, nr),
+            30 => self.clone_buffers(&ring, arg, nr),
             33 => {
                 // `IORING_REGISTER_RESIZE_RINGS`: `arg` is a `struct
                 // io_uring_params` with the new sizes (`CQSIZE`, `CLAMP`),
@@ -3731,6 +3903,76 @@ impl Syscall<'_> {
         }
         *b = bufs;
         ring.set_tags(&ring.buf_tags, nr as usize, tags);
+        Ok(0)
+    }
+
+    /// `IORING_REGISTER_CLONE_BUFFERS` (`io_register_clone_buffers`):
+    /// `struct io_uring_clone_buffers { u32 src_fd, flags, src_off, dst_off,
+    /// nr, pad[3]; }` copies `nr` of another ring's registered buffers
+    /// (all with `nr` 0) to `dst_off` of this one's table, which grows as
+    /// needed; with `IORING_REGISTER_DST_REPLACE` the table may have
+    /// buffers already, and those in the range give way.
+    fn clone_buffers(&self, ring: &Arc<Ring>, arg: usize, nr: u32) -> SysResult {
+        const SRC_REGISTERED: u32 = 1 << 0;
+        const DST_REPLACE: u32 = 1 << 1;
+        if nr != 1 {
+            return Err(LxError::EINVAL);
+        }
+        let a = UserInPtr::<[u32; 8]>::from(arg).read()?;
+        let (src_fd, flags, src_off, dst_off, mut n) = (a[0], a[1], a[2], a[3], a[4]);
+        if flags & !(SRC_REGISTERED | DST_REPLACE) != 0 || a[5..].iter().any(|&w| w != 0) {
+            return Err(LxError::EINVAL);
+        }
+        if ring.buffers.lock().len() != 0 && flags & DST_REPLACE == 0 {
+            return Err(LxError::EBUSY);
+        }
+        let src = ring_of(self.linux_process(), src_fd as usize, flags & SRC_REGISTERED != 0)
+            .map_err(|e| if e == LxError::EINVAL && flags & SRC_REGISTERED == 0 { LxError::EBADF } else { e })?;
+        let from: Vec<FixedBuf> = src.ring.buffers.lock().clone();
+        if n == 0 && (dst_off != 0 || src_off != 0) {
+            return Err(LxError::EINVAL);
+        }
+        let nbufs = from.len() as u32;
+        if nbufs == 0 {
+            return Err(LxError::ENXIO);
+        }
+        if n == 0 {
+            n = nbufs;
+        } else if n > nbufs || n > MAX_REG_BUFFERS {
+            return Err(LxError::EINVAL);
+        }
+        let end = n.checked_add(dst_off).ok_or(LxError::EOVERFLOW)?;
+        if end > MAX_REG_BUFFERS {
+            return Err(LxError::EINVAL);
+        }
+        match n.checked_add(src_off) {
+            Some(e) if e <= nbufs => {}
+            _ => return Err(LxError::EOVERFLOW),
+        }
+        let mut b = ring.buffers.lock();
+        if b.len() != 0 && flags & DST_REPLACE == 0 {
+            return Err(LxError::EBUSY);
+        }
+        let size = (end as usize).max(b.len());
+        let mut table = b.clone();
+        table.try_reserve(size - table.len()).map_err(|_| LxError::ENOMEM)?;
+        table.resize(size, FixedBuf::default());
+        for i in 0..n as usize {
+            table[dst_off as usize + i] = from[src_off as usize + i];
+        }
+        let grow = size > b.len();
+        *b = table;
+        drop(b);
+        // The replaced slots lose their tags; the copies carry none.
+        let mut t = ring.buf_tags.lock();
+        if grow {
+            t.resize_with(size, || None);
+        }
+        let gone: Vec<_> = (dst_off as usize..end as usize)
+            .filter_map(|i| t.get_mut(i).and_then(Option::take))
+            .collect();
+        drop(t);
+        drop(gone);
         Ok(0)
     }
 
@@ -4875,6 +5117,20 @@ fn complete(ring: &Arc<Ring>, req: &Req, res: i32, cflags: u32, async_: bool) {
             async_,
         );
     }
+    if let Some(nres) = req.notif.lock().take() {
+        if res != SILENT && !ring.closed.load(Ordering::Acquire) {
+            ring.post(
+                Cqe {
+                    user_data: req.user_data(),
+                    res: nres,
+                    flags: IORING_CQE_F_NOTIF,
+                    big: [0; 2],
+                },
+                false,
+                async_,
+            );
+        }
+    }
     done_inflight(ring, req);
 }
 
@@ -4953,6 +5209,16 @@ fn register_chain(ring: &Arc<Ring>, mut chain: Chain, owner: u64) -> Chain {
                     UserInPtr::<[u64; 2]>::from(sqe.addr() as usize).read_array(sqe.len() as usize)
                 {
                     *r.iovs.lock() = Some(v);
+                }
+            }
+            if matches!(sqe.opcode(), op::SEND | op::SEND_ZC)
+                && sqe.off() != 0
+                && sqe.ioprio() as u32 & IORING_SEND_VECTORIZED == 0
+            {
+                if let Ok(sa) =
+                    crate::net::read_sockaddr(sqe.off() as usize, sqe.addr_len() as usize)
+                {
+                    *r.dest.lock() = Some((sa, sqe.addr_len() as usize));
                 }
             }
             // A plain TIMEOUT at the head of its chain is armed at its

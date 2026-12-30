@@ -127,7 +127,7 @@ pub(crate) fn signals_epipe(socket: &dyn Socket) -> bool {
 /// 1-byte alignment, into a zeroed buffer instead, matching Linux
 /// `move_addr_to_kernel` semantics.
 #[allow(unsafe_code)]
-fn read_sockaddr(addr: usize, addrlen: usize) -> Result<SockAddr, LxError> {
+pub(crate) fn read_sockaddr(addr: usize, addrlen: usize) -> Result<SockAddr, LxError> {
     // `move_addr_to_kernel`: a length that is negative as an `int` or longer
     // than a `sockaddr_storage` is `EINVAL`, and none at all copies nothing
     // -- the family's own check then refuses it (`sockaddr_to_endpoint`).
@@ -1602,24 +1602,44 @@ impl Syscall<'_> {
             sockfd, buf, len, flags, dest_addr, addrlen
         );
         // `__sys_sendto`: the fd before the address.
-        let file_like = self.linux_process().get_file_like(sockfd.into())?;
-        // `tcp_sendmsg_fastopen`: no Fast Open to nowhere in particular.
-        if flags & MSG_FASTOPEN != 0 && !dest_addr.is_null() && addrlen >= size_of::<u16>() {
-            let sa = read_sockaddr(dest_addr.as_addr(), addrlen)?;
-            #[allow(unsafe_code)]
-            let family = unsafe { sa.family };
-            if family == AF_UNSPEC && file_like.as_socket()?.is_tcp() {
-                return Err(LxError::EOPNOTSUPP);
-            }
-        }
-        let endpoint = if dest_addr.is_null() {
+        self.linux_process().get_file_like(sockfd.into())?;
+        let dest = if dest_addr.is_null() {
             None
         } else {
-            let endpoint =
-                sockaddr_to_endpoint(read_sockaddr(dest_addr.as_addr(), addrlen)?, addrlen)?;
-            info!("sys_sendto: sockfd:{:?}, endpoint:{:?}", sockfd, endpoint);
-            self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
-            Some(self.unix_reach_endpoint(endpoint)?)
+            Some((read_sockaddr(dest_addr.as_addr(), addrlen)?, addrlen))
+        };
+        self.sendto_addr(sockfd, buf, len, flags, dest).await
+    }
+
+    /// [`sys_sendto`](Self::sys_sendto) with the destination already
+    /// copied in: io_uring copies it when the request is submitted.
+    pub(crate) async fn sendto_addr(
+        &mut self,
+        sockfd: usize,
+        buf: UserInPtr<u8>,
+        len: usize,
+        flags: usize,
+        dest: Option<(SockAddr, usize)>,
+    ) -> SysResult {
+        let file_like = self.linux_process().get_file_like(sockfd.into())?;
+        // `tcp_sendmsg_fastopen`: no Fast Open to nowhere in particular.
+        if let Some((sa, addrlen)) = dest {
+            if flags & MSG_FASTOPEN != 0 && addrlen >= size_of::<u16>() {
+                #[allow(unsafe_code)]
+                let family = unsafe { sa.family };
+                if family == AF_UNSPEC && file_like.as_socket()?.is_tcp() {
+                    return Err(LxError::EOPNOTSUPP);
+                }
+            }
+        }
+        let endpoint = match dest {
+            None => None,
+            Some((sa, addrlen)) => {
+                let endpoint = sockaddr_to_endpoint(sa, addrlen)?;
+                info!("sys_sendto: sockfd:{:?}, endpoint:{:?}", sockfd, endpoint);
+                self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
+                Some(self.unix_reach_endpoint(endpoint)?)
+            }
         };
         // Return the socket's ACTUAL queued byte count, not the full requested
         // `len`. TCP `write()` can perform a short write (queues min(len, free TX
@@ -1809,10 +1829,25 @@ impl Syscall<'_> {
         hdr: &MsgHdr,
         flags: usize,
     ) -> SysResult {
+        self.sendmsg_hdr_from(sockfd, hdr, flags, 0, &mut 0).await
+    }
+
+    /// [`sendmsg_hdr`](Self::sendmsg_hdr) without the first `skip` bytes of
+    /// the message (what an io_uring send already sent), saying in `whole`
+    /// how many bytes that leaves to send.
+    pub(crate) async fn sendmsg_hdr_from(
+        &mut self,
+        sockfd: usize,
+        hdr: &MsgHdr,
+        flags: usize,
+        skip: usize,
+        whole: &mut usize,
+    ) -> SysResult {
         let iov_ptr: UserInPtr<IoVecIn> = hdr.msg_iov.as_addr().into();
         let iovlen = hdr.msg_iovlen;
         let iovs = self.read_iovecs(iov_ptr, iovlen)?;
-        let total = iovs.total_len();
+        let total = iovs.total_len().saturating_sub(skip);
+        *whole = total;
 
         // Resolve the fd before gathering, so the socket's type can decide what
         // an oversized message means (and so EBADF/ENOTSOCK wins over a size
@@ -1857,7 +1892,7 @@ impl Syscall<'_> {
                 total
             };
             let mut buf = crate::try_zeroed_buf(want)?;
-            let n = iovs.read_bytes_at(0, &mut buf)?;
+            let n = iovs.read_bytes_at(skip, &mut buf)?;
             buf.truncate(n);
             buf
         };
@@ -1941,7 +1976,7 @@ impl Syscall<'_> {
         while sent == taken && sent < total {
             let want = (total - sent).min(io_cap);
             chunk.resize(want, 0);
-            match iovs.read_bytes_at(sent, &mut chunk) {
+            match iovs.read_bytes_at(skip + sent, &mut chunk) {
                 Ok(n) if n > 0 => chunk.truncate(n),
                 _ => break,
             }
