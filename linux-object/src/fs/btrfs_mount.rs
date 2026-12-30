@@ -688,9 +688,6 @@ impl BtrfsMountFs {
         Ok(())
     }
 
-    /// Size contributed by a buffered tail for `ino`, if any (so `stat` reflects
-    /// not-yet-flushed writes without forcing a flush).
-    /// The end and time of `ino`'s buffered tail, if it has one.
     /// Where the write buffered for `ino` starts.
     fn buffered_start(&self, ino: u64) -> Option<u64> {
         match &*self.write_buf.lock() {
@@ -699,6 +696,9 @@ impl BtrfsMountFs {
         }
     }
 
+    /// Size contributed by a buffered tail for `ino`, if any (so `stat` reflects
+    /// not-yet-flushed writes without forcing a flush).
+    /// The end and time of `ino`'s buffered tail, if it has one.
     fn buffered(&self, ino: u64) -> Option<(u64, (u64, u32))> {
         let wb = self.write_buf.lock();
         match &*wb {
@@ -894,12 +894,7 @@ impl BtrfsMountINode {
     /// still only in memory (`[from, to)`, delayed allocation), unless
     /// `sync` asks for it to go to the disk first (`FIEMAP_FLAG_SYNC`).
     #[allow(clippy::type_complexity)]
-    pub(super) fn mapped_extents(
-        &self,
-        start: u64,
-        end: u64,
-        sync: bool,
-    ) -> Result<MappedRange> {
+    pub(super) fn mapped_extents(&self, start: u64, end: u64, sync: bool) -> Result<MappedRange> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;

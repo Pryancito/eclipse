@@ -1174,7 +1174,12 @@ pub fn path_is_read_only(path: &str) -> bool {
 pub fn mount_options_at(path: &str) -> Option<String> {
     let ns = mnt_ns::current();
     let mounts = ns.table().lock();
-    mount_at(path, mounts.iter().map(|m| (m.target.as_str(), m.options.clone())))
+    mount_at(
+        path,
+        mounts
+            .iter()
+            .map(|m| (m.target.as_str(), m.options.clone())),
+    )
 }
 
 /// Whether `execve` must refuse an image at `path`: `path_noexec()`, which
