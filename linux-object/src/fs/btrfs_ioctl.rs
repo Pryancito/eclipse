@@ -53,6 +53,12 @@ pub fn btrfs_ioctl(
             None
         };
         let inherit = qgroup_inherit(cmd, &buf)?;
+        // A snapshot holds what was written before it, `MAP_SHARED` stores
+        // in the page cache too, as Linux's `btrfs_start_delalloc_snapshot`
+        // writes them out first (btrfs/320: fsstress `mwrite`s).
+        if src.is_some() {
+            super::sync_page_cache(Some(&inode.fs()))?;
+        }
         let who = Caller {
             admin: ctx.capable(CAP_SYS_ADMIN),
             root: btrfs::ino_root(ino),
