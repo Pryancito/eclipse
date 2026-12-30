@@ -30,7 +30,7 @@ impl Node {
         let mount_root = (inode as &dyn core::any::Any)
             .downcast_ref::<MNode>()
             .is_some_and(MNode::is_mount_root);
-        let is_dir = inode.metadata().map_or(false, |m| m.type_ == FileType::Dir);
+        let is_dir = inode.metadata().is_ok_and(|m| m.type_ == FileType::Dir);
         Node {
             key: node_key(inode),
             mount_root,
@@ -189,7 +189,7 @@ impl Walk {
     }
 
     /// The part of this walk from its mount root up.
-    fn from_mount_root(&self) -> (&[Node], &[Node]) {
+    fn split_at_mount_root(&self) -> (&[Node], &[Node]) {
         match self.nodes.iter().position(|n| n.mount_root) {
             Some(i) => (&self.nodes[..=i], &self.nodes[i..]),
             None => (
@@ -396,7 +396,7 @@ pub fn check_refer(domain: &Domain, r: &Refer) -> Result<(), (LxError, Vec<(bool
     parent1 |= access_fs::REFER;
     parent2 |= access_fs::REFER;
 
-    let (new_to_root, mnt) = r.new_dir.from_mount_root();
+    let (new_to_root, mnt) = r.new_dir.split_at_mount_root();
     // The old parent's walk up to the same mount root.
     let old_to_root: &[Node] = {
         let nodes = &r.old_dir.nodes;
@@ -422,7 +422,7 @@ pub fn check_refer(domain: &Domain, r: &Refer) -> Result<(), (LxError, Vec<(bool
         None
     };
     let child1_dir = r.old.is_dir;
-    let child2_dir = r.new.map_or(true, |n| n.is_dir);
+    let child2_dir = r.new.is_none_or(|n| n.is_dir);
 
     let mut allowed1 = lm1.allowed();
     let mut allowed2 = lm2.allowed();
@@ -733,13 +733,17 @@ pub fn refer_check(
     }
 }
 
+/// What [`topology_check`] names: a path, its node when there is one, and
+/// whether it is the dentry of the mount that goes.
+pub type TopologyAt<'a> = (&'a str, Option<&'a Arc<dyn INode>>, bool);
+
 /// `hook_sb_mount` and the rest of the mount-topology hooks: a thread in a
 /// domain that handles any file system access may not change what is
 /// mounted where.
 ///
 /// `at` is the path the log names and its node, when there is one:
 /// `dentry` for an unmount, which names the root of the mount that goes.
-pub fn topology_check(at: Option<(&str, Option<&Arc<dyn INode>>, bool)>) -> LxResult {
+pub fn topology_check(at: Option<TopologyAt<'_>>) -> LxResult {
     let Some(subject) = current() else {
         return Ok(());
     };

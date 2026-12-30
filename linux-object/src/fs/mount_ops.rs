@@ -13,7 +13,7 @@ use rcore_fs::vfs::{FileSystem, FileType, INode};
 use rcore_fs_mountfs::MNode;
 
 use crate::error::{LxError, LxResult};
-use crate::process::LinuxProcess;
+use crate::process::{LinuxProcess, ProcessExt};
 
 use super::block_mount::MountBackend;
 use super::btrfs_mount::open_btrfs;
@@ -1016,6 +1016,28 @@ pub fn pivot_root(proc: &LinuxProcess, new_root: &str, put_old: &str) -> LxResul
 /// The one place `/` can be unmounted from: where another mount is stacked
 /// on the namespace's root, which is what `pivot_root(".", ".")` leaves, and
 /// what bubblewrap takes off with `umount2(".", MNT_DETACH)`.
+/// `EBUSY` when a running program's image was read from the mount at
+/// `target`: on Linux its `mm->exe_file` holds the mount. `MNT_DETACH` takes
+/// it off the tree anyway, as Linux does; nothing else here (open files, a
+/// working directory) counts yet.
+fn exe_busy(root: &Arc<MNode>, target: &str, flags: usize) -> LxResult<()> {
+    if flags & MNT_DETACH != 0 {
+        return Ok(());
+    }
+    let Ok(top) = resolve_from(root, target) else {
+        return Ok(());
+    };
+    let mount = top.mount_id();
+    let busy = crate::process::all_live_processes()
+        .iter()
+        .filter_map(|p| p.try_linux())
+        .any(|lp| lp.exe_on_mount(mount));
+    if busy {
+        return Err(LxError::EBUSY);
+    }
+    Ok(())
+}
+
 fn detach_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> LxResult<()> {
     let target = normalize_target(target);
     // `can_umount`: a locked mount goes only with its parent.
@@ -1023,6 +1045,7 @@ fn detach_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
         return Err(LxError::EINVAL);
     }
     let plan = super::unmount_in_stacked(&table.lock(), &target, flags & MNT_DETACH != 0)?;
+    exe_busy(root, &target, flags)?;
     if plan.backed {
         let holder = if target == "/" {
             stack_top_holder(root)
@@ -1228,6 +1251,7 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
     let target = normalize_target(target);
     resolve_from(root, &target)?;
     let plan = super::unmount_in(&table.lock(), &target, flags & MNT_DETACH != 0)?;
+    exe_busy(root, &target, flags)?;
     if plan.backed {
         // Whatever is mounted inside it goes with it, as a lazy unmount
         // takes it on Linux. What they wrote reaches the device first, and if

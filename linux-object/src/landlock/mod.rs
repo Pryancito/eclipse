@@ -865,7 +865,7 @@ pub fn check_ns_as(clone_bit: u64, ns_id: Option<u64>) -> LxResult<()> {
 pub fn check_ns_flags(flags: u64) -> LxResult<()> {
     let mut rest = flags & CLONE_NS_ALL;
     while rest != 0 {
-        let bit = rest & rest.wrapping_neg();
+        let bit = rest.isolate_lowest_one();
         check_ns(bit)?;
         rest &= !bit;
     }
