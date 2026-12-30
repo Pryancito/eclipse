@@ -623,7 +623,7 @@ impl Conn {
                     } else {
                         if run > 1 {
                             held.flags |= PSH;
-                            self.book.pushed_at(held.seq);
+                            self.book.mark_run(held.seq, run);
                         }
                         run = 1;
                         bytes = out.len();
@@ -646,7 +646,7 @@ impl Conn {
         if let Some(mut held) = pending {
             if run > 1 {
                 held.flags |= PSH;
-                self.book.pushed_at(held.seq);
+                self.book.mark_run(held.seq, run);
             }
             f(self, &held);
         }

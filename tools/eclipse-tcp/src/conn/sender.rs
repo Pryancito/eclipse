@@ -45,6 +45,9 @@ pub(super) struct Skb {
     pub retrans: bool,
     /// Ever sent again (`TCPCB_EVER_RETRANS`).
     pub ever_retrans: bool,
+    /// The GSO packet it went in, when that had more than it (0 for
+    /// none): Linux's skb, which goes again whole.
+    pub chunk: u32,
 }
 
 /// `tp->rack`.
@@ -93,6 +96,8 @@ const TIMEOUT_MIN: Duration = Duration::from_millis(2);
 #[derive(Clone, Debug)]
 pub(super) struct Book {
     pub skbs: VecDeque<Skb>,
+    /// The last number given a GSO packet ([`Skb::chunk`]).
+    pub chunks: u32,
     pub sacked_out: u32,
     pub lost_out: u32,
     pub retrans_out: u32,
@@ -126,6 +131,7 @@ pub(super) struct Book {
 impl Book {
     pub fn new(iss: Seq) -> Book {
         Book {
+            chunks: 0,
             skbs: VecDeque::new(),
             sacked_out: 0,
             lost_out: 0,
@@ -166,13 +172,36 @@ impl Book {
         matches!(self.ca, Ca::Cwr | Ca::Recovery)
     }
 
-    /// The segment at `seq` ended a GSO packet, which said PSH: so does
-    /// the segment, sent again (`__tcp_transmit_skb` sets it in the
-    /// skb's own flags).
-    pub(super) fn pushed_at(&mut self, seq: Seq) {
-        if let Some(s) = self.skbs.iter_mut().rev().take(64).find(|s| s.seq == seq) {
-            s.psh = true;
+    /// The `run` segments up to the one at `seq` went in one GSO packet.
+    pub(super) fn mark_run(&mut self, seq: Seq, run: usize) {
+        let Some(end) = self.skbs.iter().rposition(|s| s.seq == seq) else {
+            return;
+        };
+        self.chunks = self.chunks.wrapping_add(1).max(1);
+        let chunk = self.chunks;
+        for s in self.skbs.range_mut(end + 1 - run.min(end + 1)..=end) {
+            s.chunk = chunk;
         }
+    }
+
+    /// Whether the segment `i`, sent again at `now`, ends a GSO packet of
+    /// more than it: what went with it at first and goes again with it
+    /// (`tcp_retransmit_skb` of a whole skb, which `__tcp_transmit_skb`
+    /// sends with PSH).
+    fn ends_resent_chunk(&self, i: usize, now: Instant) -> bool {
+        let s = &self.skbs[i];
+        if s.chunk == 0 || i == 0 {
+            return false;
+        }
+        let p = &self.skbs[i - 1];
+        if p.chunk != s.chunk || p.sent != now || !p.retrans {
+            return false;
+        }
+        let next_goes = self
+            .skbs
+            .get(i + 1)
+            .is_some_and(|n| n.chunk == s.chunk && n.lost && !n.retrans && !n.sacked);
+        !next_goes
     }
 
     pub(super) fn mark_lost(&mut self, i: usize) {
@@ -1202,7 +1231,7 @@ impl Conn {
         let len = len.min(self.tx.len().saturating_sub(off));
         let (payload, data) = self.payload(off, len);
         let mut flags = 0;
-        if s.psh {
+        if s.psh || self.book.ends_resent_chunk(i, now) {
             flags |= PSH;
         }
         if s.fin {
@@ -1290,6 +1319,7 @@ impl Conn {
             lost: false,
             retrans: false,
             ever_retrans: false,
+            chunk: 0,
         });
         if self.book.in_reduction() {
             self.book.prr_out += 1;
