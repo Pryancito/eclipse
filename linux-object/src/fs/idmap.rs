@@ -285,7 +285,8 @@ pub fn idmap_tree(
     recursive: bool,
     map: Arc<UserNamespace>,
 ) -> LxResult<()> {
-    if built.is_attached() || !built.made_here() {
+    // A copy nowhere yet may be idmapped from any namespace (`is_anon_ns`).
+    if built.is_attached() {
         return Err(LxError::EINVAL);
     }
     let below = super::mount_ops::normalize_target(below);
