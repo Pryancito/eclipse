@@ -893,16 +893,15 @@ impl Syscall<'_> {
             domain, socket_type, protocol
         );
         // `inet_create` and `packet_create`: a socket that writes its own
-        // packets, or hears everybody's, is for `CAP_NET_RAW`. The socket
-        // that only pings (`SOCK_DGRAM` of ICMP) is not one of them.
+        // packets, or hears everybody's, is for `CAP_NET_RAW` over the
+        // network namespace (`ns_capable(net->user_ns, ...)`: root of a
+        // user namespace that made its own, as LTP's `tst_setup_netns`
+        // does, has it). The socket that only pings (`SOCK_DGRAM` of
+        // ICMP) is not one of them.
         let raw = matches!(domain, Domain::AF_PACKET)
             || (matches!(domain, Domain::AF_INET | Domain::AF_INET6)
                 && matches!(socket_type, SocketType::SOCK_RAW));
-        if raw
-            && !self
-                .linux_process()
-                .capable(linux_object::process::CAP_NET_RAW)
-        {
+        if raw && !self.net_raw_capable() {
             return Err(LxError::EPERM);
         }
 
@@ -1018,9 +1017,7 @@ impl Syscall<'_> {
             | (Domain::AF_NETLINK, SocketType::SOCK_DGRAM, _) => {
                 // What it may change is decided by who opens it, as
                 // `netlink_ns_capable` asks of the socket's opener.
-                let admin = self
-                    .linux_process()
-                    .capable(linux_object::process::CAP_NET_ADMIN);
+                let admin = self.net_capable(linux_object::process::CAP_NET_ADMIN);
                 Arc::new(NetlinkSocketState::new_of(socket_type, admin))
             }
             // AF_PACKET sockets (used by udhcpc for raw ethernet operations)
@@ -1266,6 +1263,22 @@ impl Syscall<'_> {
                 // A level only sockets of some family have (IPv6's,
                 // ICMPv6's, a raw socket's): the socket says what its option is, when it
                 // has it.
+                // `packet_getsockopt`: of a packet socket, with what the
+                // caller's buffer holds (`PACKET_HDRLEN` reads a version).
+                if level == linux_object::net::packet::SOL_PACKET {
+                    let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                    let sock = file_like.as_socket()?;
+                    if sock.so_domain() == Some(Domain::AF_PACKET as u32) {
+                        let len = (optlen.read()? as usize).min(4);
+                        let input = if len == 0 {
+                            alloc::vec::Vec::new()
+                        } else {
+                            UserInPtr::<u8>::from(optval.as_addr()).read_array(len)?
+                        };
+                        let value = sock.getsockopt_packet(optname, &input)?;
+                        return write_sockopt_out(out, optval, optlen, &value);
+                    }
+                }
                 if matches!(level, SOL_IPV6 | SOL_ICMPV6 | SOL_RAW) {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
                     let said = file_like.as_socket()?.getsockopt_own(level, optname);
@@ -1622,6 +1635,21 @@ impl Syscall<'_> {
     /// `fds` (`SCM_RIGHTS`) go with the first part of `data` that is queued,
     /// in the same call (`Socket::send_msg`); an attempt that queued nothing
     /// leaves them here for the next one.
+    /// `ns_capable(net->user_ns, CAP_NET_RAW)` for the caller's network
+    /// namespace.
+    fn net_raw_capable(&self) -> bool {
+        self.net_capable(linux_object::process::CAP_NET_RAW)
+    }
+
+    /// `ns_capable(net->user_ns, cap)`: `cap` over the caller's network
+    /// namespace, which root of a user namespace that made its own holds.
+    pub(crate) fn net_capable(&self, cap: u32) -> bool {
+        let net = linux_object::net::netns::current();
+        self.linux_process()
+            .credentials()
+            .ns_capable(net.user_ns(), cap)
+    }
+
     async fn send_all(
         &self,
         file_like: &Arc<dyn FileLike>,
@@ -2696,8 +2724,7 @@ impl Syscall<'_> {
                         matches!(family, Domain::AF_INET6),
                         _type & SOCKET_TYPE_MASK,
                         protocol,
-                        self.linux_process()
-                            .capable(linux_object::process::CAP_NET_RAW),
+                        self.net_raw_capable(),
                     )
                 }
                 Ok(Domain::AF_NETLINK | Domain::AF_PACKET) => LxError::EOPNOTSUPP,

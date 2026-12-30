@@ -10,12 +10,15 @@
 use super::user_stack::{self, StackLink};
 use crate::process::UserNamespace;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use lazy_static::lazy_static;
 
 /// The number of the machine's in `/proc/<pid>/ns/net` (what a Linux boot
 /// gives `init_net`).
 pub const INIT_INUM: u64 = 0xF000_0000;
+
+/// What `lo` is made with (`gen_lo_setup(dev, 64 * 1024, ...)`).
+const LO_MTU: usize = 64 * 1024;
 
 static NEXT_INUM: AtomicU64 = AtomicU64::new(0xF600_0000);
 
@@ -28,6 +31,8 @@ pub struct NetNamespace {
     /// `ip link set dev lo up` was said (`IFF_UP` of its `lo`). The
     /// machine's `lo` is always up.
     lo_up: AtomicBool,
+    /// The MTU `SIOCSIFMTU` gave its `lo` (`gen_lo_setup`: 64 KiB).
+    lo_mtu: AtomicUsize,
 }
 
 lazy_static! {
@@ -36,6 +41,7 @@ lazy_static! {
         inum: INIT_INUM,
         user_ns: UserNamespace::initial(),
         lo_up: AtomicBool::new(true),
+        lo_mtu: AtomicUsize::new(LO_MTU),
     });
 }
 
@@ -54,6 +60,7 @@ impl NetNamespace {
             inum: NEXT_INUM.fetch_add(1, Ordering::Relaxed),
             user_ns,
             lo_up: AtomicBool::new(false),
+            lo_mtu: AtomicUsize::new(LO_MTU),
         })
     }
 
@@ -83,6 +90,19 @@ impl NetNamespace {
     /// Whether its `lo` is up.
     pub fn lo_up(&self) -> bool {
         self.lo_up.load(Ordering::Acquire)
+    }
+
+    /// The MTU of its `lo`.
+    pub fn lo_mtu(&self) -> usize {
+        self.lo_mtu.load(Ordering::Acquire)
+    }
+
+    /// The MTU of its `lo`, as `SIOCSIFMTU` sets it (`lo` has no
+    /// `min_mtu` or `max_mtu`). The machine's `lo` keeps 64 KiB.
+    pub fn set_lo_mtu(&self, mtu: usize) {
+        if !self.is_initial() {
+            self.lo_mtu.store(mtu, Ordering::Release);
+        }
     }
 
     /// `IFF_UP` of its `lo`, as `RTM_NEWLINK` or `SIOCSIFFLAGS` set it.

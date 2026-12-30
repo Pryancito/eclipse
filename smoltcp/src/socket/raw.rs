@@ -262,13 +262,13 @@ impl<'a> RawSocket<'a> {
 
     pub(crate) fn dispatch<F>(&mut self, cx: &Context, emit: F) -> Result<()>
     where
-        F: FnOnce((IpRepr, &[u8])) -> Result<()>,
+        F: FnOnce((IpRepr, &[u8], u8)) -> Result<()>,
     {
         fn prepare<'a>(
             protocol: IpProtocol,
             buffer: &'a mut [u8],
             _checksum_caps: &ChecksumCapabilities,
-        ) -> Result<(IpRepr, &'a [u8])> {
+        ) -> Result<(IpRepr, &'a [u8], u8)> {
             match IpVersion::of_packet(buffer)? {
                 #[cfg(feature = "proto-ipv4")]
                 IpVersion::Ipv4 => {
@@ -281,7 +281,11 @@ impl<'a> RawSocket<'a> {
                     // again; checksumming it to read it back was two sums
                     // of every header for nothing.
                     let ipv4_repr = Ipv4Repr::parse(&packet, &ChecksumCapabilities::ignored())?;
-                    Ok((IpRepr::Ipv4(ipv4_repr), packet.payload()))
+                    // Eclipse: and the type of service the writer gave it
+                    // (its ECN codepoint, of TCP), which the representation
+                    // does not keep.
+                    let tos = (packet.dscp() << 2) | packet.ecn();
+                    Ok((IpRepr::Ipv4(ipv4_repr), packet.payload(), tos))
                 }
                 #[cfg(feature = "proto-ipv6")]
                 IpVersion::Ipv6 => {
@@ -291,7 +295,8 @@ impl<'a> RawSocket<'a> {
                     }
                     let packet = Ipv6Packet::new_unchecked(&*packet.into_inner());
                     let ipv6_repr = Ipv6Repr::parse(&packet)?;
-                    Ok((IpRepr::Ipv6(ipv6_repr), packet.payload()))
+                    let class = packet.traffic_class();
+                    Ok((IpRepr::Ipv6(ipv6_repr), packet.payload(), class))
                 }
                 IpVersion::Unspecified => unreachable!(),
             }
@@ -302,7 +307,7 @@ impl<'a> RawSocket<'a> {
         let ip_version = self.ip_version;
         self.tx_buffer.dequeue_with(|&mut (), packet_buf| {
             match prepare(ip_protocol, packet_buf, &cx.caps.checksum) {
-                Ok((ip_repr, raw_packet)) => {
+                Ok((ip_repr, raw_packet, tos)) => {
                     net_trace!(
                         "{}:{}:{}: sending {} octets",
                         handle,
@@ -310,7 +315,7 @@ impl<'a> RawSocket<'a> {
                         ip_protocol,
                         ip_repr.buffer_len() + raw_packet.len()
                     );
-                    emit((ip_repr, raw_packet))
+                    emit((ip_repr, raw_packet, tos))
                 }
                 Err(error) => {
                     net_debug!(
@@ -461,7 +466,7 @@ mod test {
                     assert!(!socket.can_send());
 
                     assert_eq!(
-                        socket.dispatch(&Context::DUMMY, |(ip_repr, ip_payload)| {
+                        socket.dispatch(&Context::DUMMY, |(ip_repr, ip_payload, _)| {
                             assert_eq!(ip_repr, $hdr);
                             assert_eq!(ip_payload, &$payload);
                             Err(Error::Unaddressable)
@@ -471,7 +476,7 @@ mod test {
                     assert!(!socket.can_send());
 
                     assert_eq!(
-                        socket.dispatch(&Context::DUMMY, |(ip_repr, ip_payload)| {
+                        socket.dispatch(&Context::DUMMY, |(ip_repr, ip_payload, _)| {
                             assert_eq!(ip_repr, $hdr);
                             assert_eq!(ip_payload, &$payload);
                             Ok(())

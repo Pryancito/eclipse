@@ -17,6 +17,9 @@ use zcore_drivers::scheme::NetScheme;
 use zcore_drivers::wire::EthernetAddress;
 use zircon_object::object::*;
 
+mod opts;
+pub use opts::SOL_PACKET;
+
 /// Per-socket RX queue depth. udhcpc stays bound for the lease lifetime and
 /// sees every IPv4 frame; a 16-deep queue overflowed on a noisy LAN and dropped
 /// DHCPOFFER/DHCPACK (and, after bind, TCP segments copied to the tap).
@@ -273,10 +276,17 @@ pub fn deliver_frame(packet: &[u8], meta: FrameMeta) {
                     continue;
                 }
 
+                // `PACKET_IGNORE_OUTGOING`: what this machine sent is not
+                // heard.
+                if meta.pkttype == 4 && inner.opts.lock().ignores_outgoing() {
+                    continue;
+                }
                 let mut queue = inner.packet_queue.lock();
-                if queue.len() >= PACKET_QUEUE_MAX {
+                let full = queue.len() >= PACKET_QUEUE_MAX;
+                if full {
                     queue.pop_front();
                 }
+                inner.opts.lock().count(full);
                 if shared.is_none() {
                     shared = frame_arc(packet);
                     at = crate::time::TimeSpec::now();
@@ -394,6 +404,8 @@ struct PacketSocketInner {
     packet_queue: Mutex<VecDeque<QueuedFrame>>,
     /// All file descriptors sharing this queue (original + dup).
     fds: Mutex<Vec<Weak<PacketSocketState>>>,
+    /// Its `SOL_PACKET` options.
+    opts: Mutex<opts::PacketOpts>,
 }
 
 impl PacketSocketState {
@@ -411,6 +423,7 @@ impl PacketSocketState {
             protocol: Mutex::new(protocol),
             packet_queue: Mutex::new(VecDeque::new()),
             fds: Mutex::new(Vec::new()),
+            opts: Mutex::new(opts::PacketOpts::default()),
         });
         let state = Arc::new(Self {
             base: KObjectBase::with_signal(Signal::WRITABLE),
@@ -713,6 +726,20 @@ impl Socket for PacketSocketState {
 
     fn take_msg_flags(&self) -> i32 {
         core::mem::replace(&mut *self.last_msg_flags.lock(), 0)
+    }
+
+    fn setsockopt(&self, level: usize, opt: usize, data: &[u8]) -> SysResult {
+        if level == SOL_PACKET {
+            let raw = self.inner.socket_type == SocketType::SOCK_RAW;
+            if self.inner.opts.lock().set(opt, data, raw)? {
+                return Ok(0);
+            }
+        }
+        crate::net::setsockopt_unstored(self, level, opt, data)
+    }
+
+    fn getsockopt_packet(&self, opt: usize, input: &[u8]) -> LxResult<Vec<u8>> {
+        self.inner.opts.lock().get(opt, input)
     }
 }
 
