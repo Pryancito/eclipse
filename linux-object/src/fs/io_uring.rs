@@ -78,6 +78,7 @@ pub mod uapi {
     pub const IORING_FEAT_CQE_SKIP: u32 = 1 << 11;
     pub const IORING_FEAT_LINKED_FILE: u32 = 1 << 12;
     pub const IORING_FEAT_REG_REG_RING: u32 = 1 << 13;
+    pub const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
     pub const IORING_FEAT_MIN_TIMEOUT: u32 = 1 << 15;
     pub const IORING_FEAT_NO_IOWAIT: u32 = 1 << 17;
     /// What `io_uring_setup` reports in `features`.
@@ -95,6 +96,7 @@ pub mod uapi {
         | IORING_FEAT_CQE_SKIP
         | IORING_FEAT_LINKED_FILE
         | IORING_FEAT_REG_REG_RING
+        | IORING_FEAT_RECVSEND_BUNDLE
         | IORING_FEAT_MIN_TIMEOUT
         | IORING_FEAT_NO_IOWAIT;
 

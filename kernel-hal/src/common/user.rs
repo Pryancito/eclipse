@@ -1169,6 +1169,18 @@ impl<P: Policy> IoVecs<P> {
         Self { vec }
     }
 
+    /// Buffers the kernel picked, in order (an io_uring bundle).
+    pub fn parts(parts: &[(usize, usize)]) -> Self {
+        let vec = parts
+            .iter()
+            .map(|&(addr, len)| IoVec {
+                ptr: addr.into(),
+                len,
+            })
+            .collect();
+        Self { vec }
+    }
+
     pub fn total_len(&self) -> usize {
         self.vec.iter().map(|vec| vec.len).sum()
     }

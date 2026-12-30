@@ -173,6 +173,9 @@ const IORING_RECVSEND_POLL_FIRST: u32 = 1 << 0;
 const IORING_RECV_MULTISHOT: u32 = 1 << 1;
 const IORING_REGISTER_SEND_MSG_RING: u32 = 31;
 const IORING_SEND_VECTORIZED: u32 = 1 << 5;
+/// `IORING_RECVSEND_BUNDLE`: a send or receive over as many provided
+/// buffers as there are, one completion for them all.
+const IORING_RECVSEND_BUNDLE: u32 = 1 << 4;
 const IORING_TIMEOUT_CLOCK_MASK: u32 = IORING_TIMEOUT_BOOTTIME | IORING_TIMEOUT_REALTIME;
 const IORING_POLL_ADD_MULTI: u32 = 1 << 0;
 const IORING_POLL_UPDATE_EVENTS: u32 = 1 << 1;
@@ -1195,9 +1198,18 @@ impl Syscall<'_> {
         if sqe.flags() & IOSQE_BUFFER_SELECT != 0
             && !matches!(
                 opcode,
-                op::READ | op::READV | op::RECV | op::RECVMSG | op::READ_MULTISHOT
+                op::READ | op::READV | op::RECV | op::RECVMSG | op::READ_MULTISHOT | op::SEND
             )
         {
+            return Err(LxError::EINVAL);
+        }
+        if matches!(opcode, op::SEND | op::RECV | op::RECVMSG | op::SENDMSG)
+            && sqe.ioprio() as u32 & IORING_RECVSEND_BUNDLE != 0
+            && (matches!(opcode, op::RECVMSG | op::SENDMSG)
+                || sqe.flags() & IOSQE_BUFFER_SELECT == 0)
+        {
+            // `io_sendmsg_prep`, `io_recvmsg_prep`: bundles are for
+            // `SEND` and `RECV` with selected buffers.
             return Err(LxError::EINVAL);
         }
         if matches!(
@@ -1710,12 +1722,24 @@ impl Syscall<'_> {
             op::RECV | op::RECVMSG if sqe.ioprio() as u32 & IORING_RECV_MULTISHOT != 0 => {
                 if sqe.flags() & IOSQE_BUFFER_SELECT == 0
                     || sqe.op_flags() as usize & MSG_WAITALL != 0
-                    || sqe.ioprio() as u32 & !(IORING_RECVSEND_POLL_FIRST | IORING_RECV_MULTISHOT)
+                    || sqe.ioprio() as u32
+                        & !(IORING_RECVSEND_POLL_FIRST
+                            | IORING_RECV_MULTISHOT
+                            | IORING_RECVSEND_BUNDLE)
                         != 0
                 {
                     return Issued::Done(neg(LxError::EINVAL), 0);
                 }
                 self.issue_multishot(ring, req, fdn()).await
+            }
+            op::SEND if sqe.flags() & IOSQE_BUFFER_SELECT != 0 => {
+                self.issue_send_selected(ring, req, fdu(), inline).await
+            }
+            op::RECV
+                if sqe.flags() & IOSQE_BUFFER_SELECT != 0
+                    && sqe.ioprio() as u32 & IORING_RECVSEND_BUNDLE != 0 =>
+            {
+                self.issue_recv_bundle(ring, req, fdn(), inline).await
             }
             op::READ | op::READ_FIXED | op::READV | op::RECV | op::RECVMSG
                 if sqe.flags() & IOSQE_BUFFER_SELECT != 0 =>
@@ -2359,6 +2383,155 @@ impl Syscall<'_> {
         }
     }
 
+    /// Receive into the buffers of a bundle, in order, as one `recvmsg`.
+    async fn recv_into_bundle(&mut self, fd: FileDesc, picks: &[Pick], flags: usize) -> SysResult {
+        let parts: Vec<(usize, usize)> = picks
+            .iter()
+            .map(|p| (p.addr as usize, p.len as usize))
+            .collect();
+        let iovs = kernel_hal::user::IoVecs::parts(&parts);
+        let h = linux_object::net::MsgHdr::from_parts(0, 0, 0, 0, 0, 0, 0);
+        self.recvmsg_into(fd.into(), None, h, iovs, flags, &mut [0; 3])
+            .await
+    }
+
+    /// A `RECV` bundle (`IORING_RECVSEND_BUNDLE`): one receive into every
+    /// buffer the group has, the first's id in the completion.
+    async fn issue_recv_bundle(
+        &mut self,
+        ring: &Arc<Ring>,
+        req: &Req,
+        fd: FileDesc,
+        inline: bool,
+    ) -> Issued {
+        let sqe = req.sqe;
+        let file = req.file.clone().unwrap();
+        let dontwait = sqe.op_flags() as usize & MSG_DONTWAIT != 0;
+        loop {
+            // On the worker, wait for data first, holding no buffer; an
+            // O_NONBLOCK socket waits too, only MSG_DONTWAIT does not.
+            if !inline && !dontwait && can_wait(&file) {
+                let _ = Ready::new(&file, PollEvents::IN).await;
+            }
+            let picks = match pick_bundle(ring, sqe.buf_index(), sqe.len() as usize) {
+                Ok(p) => p,
+                Err(e) => return Issued::Done(neg(e), 0),
+            };
+            let flags = sqe.op_flags() as usize | MSG_DONTWAIT;
+            return match self.recv_into_bundle(fd, &picks, flags).await {
+                Ok(n) => {
+                    let (f, _) = commit_bundle(ring, &picks, n);
+                    Issued::Done(n as i32, f)
+                }
+                Err(LxError::EAGAIN) if !dontwait => {
+                    recycle_bundle(ring, picks);
+                    if inline {
+                        Issued::WouldBlock
+                    } else {
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    recycle_bundle(ring, picks);
+                    Issued::Done(neg(e), 0)
+                }
+            };
+        }
+    }
+
+    /// `SEND` with a selected buffer: the buffer's bytes, its id in the
+    /// completion. A bundle (`IORING_RECVSEND_BUNDLE`) sends every buffer
+    /// the group has, whole (`MSG_WAITALL`), and goes on, flagged
+    /// `IORING_CQE_F_MORE`, while more are put in; the completion without
+    /// it comes when the group is empty (`io_send_finish`).
+    async fn issue_send_selected(
+        &mut self,
+        ring: &Arc<Ring>,
+        req: &Req,
+        fd: usize,
+        inline: bool,
+    ) -> Issued {
+        let sqe = req.sqe;
+        let bundle = sqe.ioprio() as u32 & IORING_RECVSEND_BUNDLE != 0;
+        let rflags = sqe.ioprio() as u32;
+        if rflags & !(IORING_RECVSEND_POLL_FIRST | IORING_RECVSEND_BUNDLE) != 0 || sqe.addr() != 0 {
+            return Issued::Done(neg(LxError::EINVAL), 0);
+        }
+        let group = sqe.buf_index();
+        let mut flags = sqe.op_flags() as usize;
+        if bundle {
+            flags |= MSG_WAITALL;
+        }
+        if inline {
+            flags |= MSG_DONTWAIT;
+        }
+        let (dest, dlen) = (sqe.off() as usize, sqe.addr_len() as usize);
+        loop {
+            let picks = if bundle {
+                pick_bundle(ring, group, sqe.len() as usize)
+            } else {
+                pick_buffer(ring, group, sqe.len() as usize).map(|p| alloc::vec![p])
+            };
+            let picks = match picks {
+                Ok(p) => p,
+                Err(e) => return Issued::Done(neg(e), 0),
+            };
+            let mut sent = 0usize;
+            let mut err = None;
+            for p in picks.iter() {
+                let mut off = 0usize;
+                while off < p.len as usize {
+                    let r = self
+                        .sys_sendto(
+                            fd,
+                            (p.addr as usize + off).into(),
+                            p.len as usize - off,
+                            flags,
+                            dest.into(),
+                            dlen,
+                        )
+                        .await;
+                    match r {
+                        Ok(n) if n > 0 => off += n,
+                        Ok(_) => break,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                    if !bundle {
+                        break;
+                    }
+                }
+                sent += off;
+                if err.is_some() || off < p.len as usize {
+                    break;
+                }
+            }
+            if sent == 0 {
+                recycle_bundle(ring, picks);
+                return match err {
+                    Some(LxError::EAGAIN) if inline => Issued::WouldBlock,
+                    Some(e) => Issued::Done(neg(e), 0),
+                    None => Issued::Done(0, 0),
+                };
+            }
+            let (f, empty) = commit_bundle(ring, &picks, sent);
+            if !bundle || empty || err.is_some() || inline {
+                return Issued::Done(sent as i32, f);
+            }
+            let more = ring.post_more(Cqe {
+                user_data: req.user_data(),
+                res: sent as i32,
+                flags: f | IORING_CQE_F_MORE,
+                big: [0; 2],
+            });
+            if !more {
+                return Issued::Done(sent as i32, f);
+            }
+        }
+    }
+
     /// A `recvmsg` whose bytes go to a picked buffer: the header is the
     /// caller's (name, control, flags), its iovec at most one entry whose
     /// address is not used.
@@ -2454,6 +2627,42 @@ impl Syscall<'_> {
                     }
                     continue;
                 }
+            }
+            if recv && sqe.ioprio() as u32 & IORING_RECVSEND_BUNDLE != 0 {
+                let picks = match pick_bundle(ring, sqe.buf_index(), want) {
+                    Ok(p) => p,
+                    Err(e) => return Issued::Done(neg(e), 0),
+                };
+                let flags = sqe.op_flags() as usize | MSG_DONTWAIT;
+                match self.recv_into_bundle(fd, &picks, flags).await {
+                    Ok(0) => {
+                        recycle_bundle(ring, picks);
+                        return Issued::Done(0, 0);
+                    }
+                    Ok(n) => {
+                        let (f, empty) = commit_bundle(ring, &picks, n);
+                        // A bundle with no buffers left to go on with is
+                        // the request's last (`REQ_F_BL_EMPTY`).
+                        if empty {
+                            return Issued::Done(n as i32, f);
+                        }
+                        let more = ring.post_more(Cqe {
+                            user_data: req.user_data(),
+                            res: n as i32,
+                            flags: f | IORING_CQE_F_MORE,
+                            big: [0; 2],
+                        });
+                        if !more {
+                            return Issued::Done(n as i32, f);
+                        }
+                    }
+                    Err(LxError::EAGAIN) => recycle_bundle(ring, picks),
+                    Err(e) => {
+                        recycle_bundle(ring, picks);
+                        return Issued::Done(neg(e), 0);
+                    }
+                }
+                continue;
             }
             let min = msg
                 .as_ref()
@@ -3788,6 +3997,7 @@ fn register_buf_ring(ring: &Arc<Ring>, arg: usize, nr: u32) -> SysResult {
 }
 
 /// A buffer taken from a group for one request.
+#[derive(Clone, Copy)]
 struct Pick {
     group: u16,
     addr: u64,
@@ -3913,6 +4123,95 @@ fn recycle_buffer(ring: &Ring, p: Pick) {
                     b.head = at;
                 }
             }
+        }
+    }
+}
+
+/// The buffers a bundle takes: every one a ring group has, from its head,
+/// up to `max` bytes (`0` for no limit), without moving the head
+/// (`io_ring_buffers_peek`); a classic group gives one. `ENOBUFS` when
+/// there is none.
+fn pick_bundle(ring: &Ring, group: u16, max: usize) -> LxResult<Vec<Pick>> {
+    let mut out = Vec::new();
+    if let Some(b) = ring.buf_rings.lock().get_mut(&group) {
+        let tail = b.tail()?;
+        let mut at = b.head;
+        let mut left = if max == 0 { usize::MAX } else { max };
+        while at != tail && left > 0 && out.len() < 1024 {
+            let (addr, len, bid) = b.get(at)?;
+            if len == 0 && b.inc {
+                at = at.wrapping_add(1);
+                continue;
+            }
+            let len = (len as usize).min(left) as u32;
+            left -= len as usize;
+            out.push(Pick {
+                group,
+                addr,
+                len,
+                bid,
+                at: Some(at),
+            });
+            at = at.wrapping_add(1);
+        }
+        if out.is_empty() {
+            return Err(LxError::ENOBUFS);
+        }
+        return Ok(out);
+    }
+    Ok(alloc::vec![pick_buffer(ring, group, max)?])
+}
+
+/// `used` bytes went into the bundle `picks`: the buffers they filled are
+/// used up, what is left of the last of an incrementally used ring stays
+/// (`io_kbuf_commit`). The completion's buffer flags (the first buffer's
+/// id), and whether the group has no buffer left (`REQ_F_BL_EMPTY`).
+fn commit_bundle(ring: &Ring, picks: &[Pick], used: usize) -> (u32, bool) {
+    let first = picks[0];
+    let mut f = IORING_CQE_F_BUFFER | (first.bid as u32) << IORING_CQE_BUFFER_SHIFT;
+    if first.at.is_none() {
+        let empty = ring
+            .provided
+            .lock()
+            .get(&first.group)
+            .map_or(true, |q| q.is_empty());
+        return (f, empty);
+    }
+    let mut rings = ring.buf_rings.lock();
+    let Some(b) = rings.get_mut(&first.group) else {
+        return (f, true);
+    };
+    let mut left = used;
+    for p in picks {
+        let at = p.at.unwrap();
+        if left == 0 {
+            break;
+        }
+        let take = left.min(p.len as usize);
+        left -= take;
+        if b.inc {
+            let Ok((addr, len, _)) = b.get(at) else {
+                break;
+            };
+            if (take as u32) < len {
+                let _ = b.set(at, addr + take as u64, len - take as u32);
+                b.head = at;
+                f |= IORING_CQE_F_BUF_MORE;
+                break;
+            }
+            let _ = b.set(at, addr + len as u64, 0);
+        }
+        b.head = at.wrapping_add(1);
+    }
+    let empty = b.tail().map_or(true, |t| t == b.head);
+    (f, empty)
+}
+
+/// A bundle went unused: its buffers stay for the next request.
+fn recycle_bundle(ring: &Ring, picks: Vec<Pick>) {
+    for p in picks.into_iter().rev() {
+        if p.at.is_none() {
+            recycle_buffer(ring, p);
         }
     }
 }
