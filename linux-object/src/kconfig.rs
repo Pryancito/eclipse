@@ -11,7 +11,7 @@
 //! test that needs it runs, and fails if it is not true. So every line below
 //! names what backs it, and what Eclipse has in part only (keys without
 //! `add_key`, cgroup limits that are kept but not enforced, `swapon` with no
-//! swap, time namespaces with no `timens_offsets`) is left out, which is
+//! swap) is left out, which is
 //! "not set" to whoever reads it. A feature that lands adds its line here
 //! with it.
 //!
@@ -38,6 +38,12 @@ const COMMON: &[(&str, &str)] = &[
         "io_setup, io_submit, io_getevents (linux-syscall file/aio.rs)",
     ),
     ("CONFIG_INOTIFY_USER", "inotify_*"),
+    ("CONFIG_FANOTIFY", "fanotify_init, fanotify_mark (fs/fanotify)"),
+    (
+        "CONFIG_FANOTIFY_ACCESS_PERMISSIONS",
+        "FAN_OPEN_PERM, FAN_ACCESS_PERM (fanotify/perm.rs)",
+    ),
+    ("CONFIG_DNOTIFY", "F_NOTIFY (fs/dnotify.rs)"),
     ("CONFIG_SYSVIPC", "msg*, sem*, shm*"),
     ("CONFIG_POSIX_MQUEUE", "mq_* (linux-object ipc)"),
     ("CONFIG_SYSCTL", "/proc/sys"),
@@ -78,6 +84,15 @@ const COMMON: &[(&str, &str)] = &[
     ),
     ("CONFIG_BLK_DEV_LOOP", "/dev/loop-control, /dev/loopN"),
     ("CONFIG_KVM", "/dev/kvm"),
+    ("CONFIG_IO_URING", "io_uring_setup, io_uring_enter (linux-syscall file/io_uring.rs)"),
+    (
+        "CONFIG_TIME_NS",
+        "CLONE_NEWTIME, /proc/<pid>/timens_offsets",
+    ),
+    (
+        "CONFIG_CHECKPOINT_RESTORE",
+        "/proc/sys/kernel/ns_last_pid and the checkpoint files of /proc",
+    ),
 ];
 
 #[cfg(target_arch = "x86_64")]
@@ -227,9 +242,6 @@ mod tests {
             "CONFIG_HUGETLBFS=",
             "CONFIG_NUMA=",
             "CONFIG_MODULES=",
-            "CONFIG_CHECKPOINT_RESTORE=",
-            // CLONE_NEWTIME without /proc/<pid>/timens_offsets.
-            "CONFIG_TIME_NS=",
         ] {
             assert!(!t.contains(absent), "{}", absent);
         }

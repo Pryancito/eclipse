@@ -32,8 +32,8 @@ pub(super) fn mount(
 
 /// The layer `path` names, as `ovl_mount_dir` and `clone_private_mount`
 /// take it: a layer of a mount in another namespace (reached through a
-/// descriptor of another process's tree) or one with a locked mount below
-/// it, which the overlay would uncover, is `EINVAL`.
+/// descriptor of another process's tree), one with a locked mount below
+/// it, which the overlay would uncover, or an unbindable one is `EINVAL`.
 fn layer(ns: &MountNamespace, proc: &LinuxProcess, path: &str) -> LxResult<Arc<dyn INode>> {
     let (inode, walked) = proc.lookup_inode_walked(crate::fs::FileDesc::CWD, path, true)?;
     if let (Some(node), Some(root)) = (
@@ -43,7 +43,7 @@ fn layer(ns: &MountNamespace, proc: &LinuxProcess, path: &str) -> LxResult<Arc<d
         if !Arc::ptr_eq(&node.vfs().top(), &root.vfs().top()) {
             // A tree `open_tree(OPEN_TREE_CLONE)` copied may be a layer,
             // but not for a caller in another user namespace.
-            match crate::fs::mount_fd::clone_root_owner(&inode) {
+            match crate::fs::mount_fd::tree_of(node).map(|t| t.user_ns()) {
                 Some(owner) if Arc::ptr_eq(&owner, &proc.credentials().user_ns) => {}
                 Some(_) => return Err(LxError::EPERM),
                 None => return Err(LxError::EINVAL),
@@ -51,6 +51,10 @@ fn layer(ns: &MountNamespace, proc: &LinuxProcess, path: &str) -> LxResult<Arc<d
         }
     }
     if super::super::has_locked_below(&ns.table().lock(), &walked.path()) {
+        return Err(LxError::EINVAL);
+    }
+    // `clone_private_mount`: an unbindable mount is no layer either.
+    if propagation::unbindable_at(ns, &walked.path()) {
         return Err(LxError::EINVAL);
     }
     Ok(inode)

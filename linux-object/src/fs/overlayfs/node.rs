@@ -410,6 +410,12 @@ impl OvlNode {
 }
 
 impl INode for OvlNode {
+    /// The real file its reads and writes go to: watches on it hear of
+    /// them, as `backing_file_open` with events makes it on Linux.
+    fn notify_backing(&self) -> Option<Arc<dyn INode>> {
+        Some(self.top())
+    }
+
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
         self.read_at_atime(offset, buf, AtimeMode::Relatime)
     }
