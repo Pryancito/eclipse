@@ -66,6 +66,7 @@ pub mod uapi {
         | IORING_SETUP_DEFER_TASKRUN
         | IORING_SETUP_REGISTERED_FD_ONLY
         | IORING_SETUP_NO_SQARRAY
+        | IORING_SETUP_NO_MMAP
         | IORING_SETUP_CQE_MIXED;
 
     pub const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
@@ -269,7 +270,10 @@ impl Layout {
 /// kernel through the direct map and by the process through a mapping of
 /// [`vmo`](Self::vmo).
 pub struct RingMem {
-    vmo: Arc<VmObject>,
+    vmo: Option<Arc<VmObject>>,
+    /// The process's own pages (`IORING_SETUP_NO_MMAP`), each pinned in its
+    /// object at an offset.
+    pins: Vec<(Arc<VmObject>, usize)>,
     pages: Vec<PhysAddr>,
     len: usize,
 }
@@ -295,12 +299,63 @@ impl RingMem {
             }
         }
         vmo.set_share_on_fork();
-        Ok(RingMem { vmo, pages, len })
+        Ok(RingMem {
+            vmo: Some(vmo),
+            pins: Vec::new(),
+            pages,
+            len,
+        })
     }
 
-    /// The object a mapping of this region maps.
-    pub fn vmo(&self) -> &Arc<VmObject> {
-        &self.vmo
+    /// `len` bytes of the process's memory at `addr`, page-aligned, its
+    /// pages committed and pinned for as long as the region lives
+    /// (`io_pin_pages`, for `IORING_SETUP_NO_MMAP` and the regions a
+    /// process hands in). `EFAULT` for memory that is not mapped writable.
+    pub fn from_user(
+        vmar: &Arc<zircon_object::vm::VmAddressRegion>,
+        addr: usize,
+        len: usize,
+    ) -> LxResult<Self> {
+        if addr % PAGE != 0 {
+            return Err(LxError::EINVAL);
+        }
+        if addr == 0 || len == 0 {
+            return Err(LxError::EFAULT);
+        }
+        let n = len.div_ceil(PAGE);
+        let mut mem = RingMem {
+            vmo: None,
+            pins: Vec::new(),
+            pages: Vec::new(),
+            len,
+        };
+        mem.pins.try_reserve_exact(n).map_err(|_| LxError::ENOMEM)?;
+        mem.pages
+            .try_reserve_exact(n)
+            .map_err(|_| LxError::ENOMEM)?;
+        for i in 0..n {
+            let at = addr.checked_add(i * PAGE).ok_or(LxError::EFAULT)?;
+            let (vmo, off, _, ceiling) = vmar
+                .find_mapping(at)
+                .and_then(|m| m.vmo_span(at))
+                .ok_or(LxError::EFAULT)?;
+            if !ceiling.contains(kernel_hal::MMUFlags::WRITE) {
+                return Err(LxError::EFAULT);
+            }
+            let off = off & !(PAGE - 1);
+            vmo.commit(off, PAGE).map_err(|_| LxError::ENOMEM)?;
+            vmo.pin(off, PAGE).map_err(|_| LxError::ENOMEM)?;
+            mem.pins.push((vmo.clone(), off));
+            let pa = vmo.committed_paddr(off / PAGE).ok_or(LxError::EFAULT)?;
+            mem.pages.push(pa);
+        }
+        Ok(mem)
+    }
+
+    /// The object a mapping of this region maps; `None` for the process's
+    /// own memory, which is not mapped again.
+    pub fn vmo(&self) -> Option<&Arc<VmObject>> {
+        self.vmo.as_ref()
     }
 
     /// Bytes in the region (what a mapping may cover, rounded up to pages).
@@ -348,7 +403,12 @@ impl RingMem {
 
 impl Drop for RingMem {
     fn drop(&mut self) {
-        let _ = self.vmo.unpin(0, self.pages.len() * PAGE);
+        if let Some(vmo) = &self.vmo {
+            let _ = vmo.unpin(0, self.pages.len() * PAGE);
+        }
+        for (vmo, off) in self.pins.drain(..) {
+            let _ = vmo.unpin(off, PAGE);
+        }
     }
 }
 
@@ -850,8 +910,31 @@ pub struct Ring {
 impl Ring {
     /// A ring with `layout`, its regions zeroed and its constant words in.
     pub fn new(layout: Layout, flags: u32, sq_thread_idle_ms: u32) -> LxResult<Arc<Self>> {
-        let rings = RingMem::new(layout.rings_len)?;
-        let sqes = RingMem::new(layout.sqes_len)?;
+        Self::new_in(layout, flags, sq_thread_idle_ms, None)
+    }
+
+    /// [`new`](Self::new), the rings and the SQEs in the process's own
+    /// memory at `user` (`(rings, sqes)` addresses) for
+    /// `IORING_SETUP_NO_MMAP`.
+    pub fn new_in(
+        layout: Layout,
+        flags: u32,
+        sq_thread_idle_ms: u32,
+        user: Option<(&Arc<zircon_object::vm::VmAddressRegion>, usize, usize)>,
+    ) -> LxResult<Arc<Self>> {
+        let (rings, sqes) = match user {
+            Some((vmar, r, q)) => {
+                let rings = RingMem::from_user(vmar, r, layout.rings_len)?;
+                let sqes = RingMem::from_user(vmar, q, layout.sqes_len)?;
+                // The kernel's words start from zero, as in its own pages.
+                rings.write(0, &alloc::vec![0u8; CQES]);
+                (rings, sqes)
+            }
+            None => (
+                RingMem::new(layout.rings_len)?,
+                RingMem::new(layout.sqes_len)?,
+            ),
+        };
         rings
             .word(SQ_MASK)
             .store(layout.sq_entries - 1, Ordering::Relaxed);
@@ -1404,7 +1487,7 @@ impl IoUring {
             if len > mem.len().div_ceil(PAGE) * PAGE {
                 Err(LxError::EINVAL)
             } else {
-                Ok(mem.vmo().clone())
+                mem.vmo().cloned().ok_or(LxError::EINVAL)
             }
         };
         let off = offset as u64;

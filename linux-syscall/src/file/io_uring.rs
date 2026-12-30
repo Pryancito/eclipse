@@ -857,7 +857,23 @@ impl Syscall<'_> {
         } else {
             p.sq_thread_idle
         };
-        let ring = Ring::new(layout, flags, idle)?;
+        let ring = if flags & IORING_SETUP_NO_MMAP != 0 {
+            // The rings and the SQEs in the caller's memory, at the
+            // addresses it gives (`io_create_region` with user memory).
+            let vmar = self.zircon_process().vmar();
+            Ring::new_in(
+                layout,
+                flags,
+                idle,
+                Some((
+                    &vmar,
+                    p.cq_off.user_addr as usize,
+                    p.sq_off.user_addr as usize,
+                )),
+            )?
+        } else {
+            Ring::new(layout, flags, idle)?
+        };
         if flags & IORING_SETUP_R_DISABLED == 0 {
             claim_submitter(&ring, self.thread.id());
         }
@@ -865,8 +881,13 @@ impl Syscall<'_> {
         p.sq_entries = sq;
         p.cq_entries = cq;
         p.features = FEATURES;
+        let (sq_user, cq_user) = (p.sq_off.user_addr, p.cq_off.user_addr);
         p.sq_off = sq_off;
         p.cq_off = cq_off;
+        if flags & IORING_SETUP_NO_MMAP != 0 {
+            p.sq_off.user_addr = sq_user;
+            p.cq_off.user_addr = cq_user;
+        }
         params.write(p)?;
         let file = IoUring::new(ring.clone());
         let fd = if flags & IORING_SETUP_REGISTERED_FD_ONLY != 0 {
