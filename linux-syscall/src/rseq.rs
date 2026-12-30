@@ -51,11 +51,18 @@ pub enum RseqResume {
 /// that happened or the thread is on another CPU than the one last
 /// written, the CPU numbers are written.
 ///
+/// It also arms this CPU's I/O bitmap for the thread
+/// ([`kernel_hal::ioport`]): the caller goes to user mode right after, or,
+/// on [`RseqResume::Segv`], calls [`kernel_hal::ioport::disarm`].
+///
 /// [`LinuxThreadExt::rseq_kick`]: linux_object::thread::LinuxThreadExt::rseq_kick
 pub fn rseq_before_user(thread: &Arc<Thread>, ip: usize) -> RseqResume {
     let Some(ext) = thread.linux_ext() else {
         return RseqResume::Continue;
     };
+    // The thread's `ioperm`/`iopl` ports, for this one trip out: here
+    // because this is the last stop before it and already holds `ext`.
+    crate::ioport::arm_for(thread, ext);
     if !ext.rseq_is_on() {
         return RseqResume::Continue;
     }

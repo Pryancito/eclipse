@@ -31,6 +31,7 @@ pub mod guard_band;
 pub mod hart_walk;
 pub mod hwvirt;
 pub mod iommu;
+pub mod ioport;
 pub mod ipi;
 pub mod irq_inflight;
 pub mod kaddr;
