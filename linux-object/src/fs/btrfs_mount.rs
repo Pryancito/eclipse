@@ -1184,7 +1184,21 @@ impl INode for BtrfsMountINode {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
-        self.fs.no_change(self.ino)?;
+        // An append-only file takes new times (`utime(path, NULL)`; the
+        // syscall refuses explicit ones) but not a new mode or owner.
+        let f = self.fs.chattr_of(self.ino);
+        if f & btrfs::fs::INODE_IMMUTABLE != 0 {
+            return Err(FsError::NotPermitted);
+        }
+        if f & btrfs::fs::INODE_APPEND != 0 {
+            let st = fs.stat(self.ino).map_err(map_err)?;
+            let same = st.mode & 0o7777 == metadata.mode as u32 & 0o7777
+                && st.uid == metadata.uid as u32
+                && st.gid == metadata.gid as u32;
+            if !same {
+                return Err(FsError::NotPermitted);
+            }
+        }
         // Flush first: a later flush would otherwise overwrite mtime/ctime with
         // "now" and clobber the times being set here (apk sets archive mtimes
         // right after extracting a file).
