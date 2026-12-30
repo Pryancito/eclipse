@@ -592,8 +592,21 @@ impl Syscall<'_> {
         // syscall it records, so it overrides the sampler while it is armed.
         let perf_timed = linux_object::perf::should_time_syscall(self.linux_process().perf());
         let perf_start = perf_timed.then(kernel_hal::timer::timer_now);
+        // fanotify's `FAN_ACCESS_PERM` (`rw_verify_area`): a listener's
+        // refusal is the call's answer before it reads a byte.
+        let denied = if linux_object::fs::fanotify::marks::perm_active() {
+            // Boxed: its future is proved `Send` on its own, not as one more
+            // level of the dispatcher's.
+            let hook: core::pin::Pin<
+                alloc::boxed::Box<dyn core::future::Future<Output = LxResult<()>> + Send + '_>,
+            > = alloc::boxed::Box::pin(file::inotify_hooks::before(self, sys_type, &args));
+            hook.await.err()
+        } else {
+            None
+        };
         let ret = match sys_type {
-            Sys::READ => self.sys_read(a0.into(), a1.into(), a2).await,
+            _ if denied.is_some() => Err(denied.unwrap_or(LxError::EPERM)),
+            Sys::READ => self.sys_read_or_fanotify(a0.into(), a1.into(), a2).await,
             // A write that fails for want of heap waits for the killer
             // (`heap_room`): one that fails has written nothing.
             Sys::WRITE => {
@@ -752,6 +765,10 @@ impl Syscall<'_> {
             #[cfg(target_arch = "x86_64")]
             Sys::INOTIFY_INIT => self.sys_inotify_init1(0),
             Sys::INOTIFY_INIT1 => self.sys_inotify_init1(a0),
+            Sys::FANOTIFY_INIT => self.sys_fanotify_init(a0, a1),
+            Sys::FANOTIFY_MARK => {
+                self.sys_fanotify_mark(a0.into(), a1, a2 as u64, a3.into(), a4.into())
+            }
             Sys::INOTIFY_ADD_WATCH => self.sys_inotify_add_watch(a0, a1.into(), a2 as u32),
             Sys::INOTIFY_RM_WATCH => self.sys_inotify_rm_watch(a0, a1 as i32),
             Sys::MEMFD_CREATE => self.sys_memfd_create(a0.into(), a1),
@@ -1399,7 +1416,7 @@ impl Syscall<'_> {
     }
 
     /// A syscall the table names with nothing behind it (`io_uring_*`,
-    /// `bpf`, `keyctl`, `pkey_*`, `userfaultfd`, `fanotify_*`,
+    /// `bpf`, `keyctl`, `pkey_*`, `userfaultfd`,
     /// ...): `ENOSYS`, as a number outside the table gets. Reported once per
     /// number ([`first_report_of_unknown`]): the `error!` it printed on every
     /// call cost ~1.3 ms on the serial console, each time a libc or a

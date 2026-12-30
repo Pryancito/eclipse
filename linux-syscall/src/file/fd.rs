@@ -588,6 +588,11 @@ impl Syscall<'_> {
         let ret = self.openat_path(dir_fd, path, flags, mode, Some(&mut waits));
         let Some((file, partner)) = waits else {
             if let Ok(fd) = ret {
+                // `do_dentry_open`: the permission listeners, then the leases.
+                // An open defers its `IN_OPEN` only while one listens.
+                if super::inotify_hooks::defers_open() {
+                    self.open_permission_of(FileDesc::from(fd)).await?;
+                }
                 self.break_leases_of_open(FileDesc::from(fd), flags).await?;
             }
             return ret;
@@ -598,6 +603,23 @@ impl Syscall<'_> {
         linux_object::process::interruptible(end.partner(partner)).await?;
         let fd = self.linux_process().add_file(file)?;
         Ok(fd.into())
+    }
+
+    /// fanotify's `FAN_OPEN_PERM` for the file just opened as `fd`, and its
+    /// `FAN_OPEN`: on a refusal the descriptor is closed again.
+    async fn open_permission_of(&self, fd: FileDesc) -> LxResult<()> {
+        let proc = self.linux_process();
+        let Ok(file) = proc.get_file_like(fd)?.downcast_arc::<File>() else {
+            return Ok(());
+        };
+        let hook: core::pin::Pin<
+            alloc::boxed::Box<dyn core::future::Future<Output = LxResult<()>> + Send + '_>,
+        > = alloc::boxed::Box::pin(super::inotify_hooks::open_permission(&file));
+        let res = hook.await;
+        if res.is_err() {
+            let _ = proc.close_file(fd);
+        }
+        res
     }
 
     /// `break_lease` of `do_dentry_open`, for the file just opened as `fd`:
@@ -1246,7 +1268,8 @@ impl Syscall<'_> {
             }
             let fd = proc.add_file(file.clone())?;
             if !flags.is_path() {
-                super::inotify_hooks::opened(&file, &metadata, created, truncated);
+                let defer = waits.is_some() && super::inotify_hooks::defers_open();
+                super::inotify_hooks::opened(&file, &metadata, created, truncated, defer);
             }
             // A session leader with no terminal takes the first one it opens
             // (`tty_open_proc_set_tty`); `O_NOCTTY` and `O_PATH` take none.

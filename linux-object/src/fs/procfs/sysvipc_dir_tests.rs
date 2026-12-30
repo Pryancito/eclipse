@@ -1,3 +1,5 @@
+//! `ipcs` walks `/proc/sysvipc/{msg,sem,shm}`; a table that is not there is
+//! a mechanism whose objects nobody can list or clean up.
 use super::*;
 
 fn read_all(inode: &Arc<dyn INode>) -> String {

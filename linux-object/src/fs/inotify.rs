@@ -32,6 +32,8 @@ pub const IN_DELETE: u32 = 0x0000_0200;
 pub const IN_DELETE_SELF: u32 = 0x0000_0400;
 pub const IN_MOVE_SELF: u32 = 0x0000_0800;
 pub const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+/// `IN_UNMOUNT`: the filesystem of the watched inode was unmounted.
+pub const IN_UNMOUNT: u32 = 0x0000_2000;
 pub const IN_IGNORED: u32 = 0x0000_8000;
 
 /// `/proc/sys/fs/inotify/max_queued_events`: past it one `IN_Q_OVERFLOW`
@@ -415,14 +417,17 @@ impl Inotify {
             let Some(watch) = inner.watches.get(&wd).copied() else {
                 return;
             };
-            let events = what.mask & IN_ALL_EVENTS;
-            if events & watch.mask == 0 {
+            // `IN_UNMOUNT` reaches every watch (`inotify_arg_to_mask`
+            // always adds `FS_UNMOUNT`).
+            let wanted = watch.mask | IN_UNMOUNT;
+            let events = what.mask & (IN_ALL_EVENTS | IN_UNMOUNT);
+            if events & wanted == 0 {
                 return;
             }
             if what.name.is_some() && what.unlinked && watch.mask & IN_EXCL_UNLINK != 0 {
                 return;
             }
-            let mask = what.mask & (IN_ALL_EVENTS | IN_ISDIR) & (watch.mask | IN_ISDIR);
+            let mask = what.mask & (IN_ALL_EVENTS | IN_UNMOUNT | IN_ISDIR) & (wanted | IN_ISDIR);
             let ev = Queued {
                 wd,
                 mask,
@@ -469,6 +474,39 @@ impl FileLike for Inotify {
     /// `inotify_init1` names it `anon_inode_getfd("inotify", ...)`, without brackets.
     fn link_name(&self) -> String {
         String::from("anon_inode:inotify")
+    }
+
+    /// `inotify_show_fdinfo`: a line per watch, with the handle
+    /// `name_to_handle_at` would give its inode.
+    fn fdinfo(&self) -> String {
+        use core::fmt::Write;
+        let watches: alloc::vec::Vec<(i32, Watch)> = self
+            .inner
+            .lock()
+            .watches
+            .iter()
+            .map(|(wd, w)| (*wd, *w))
+            .collect();
+        let mut out = String::new();
+        for (wd, w) in watches {
+            let (dev, ino) = w.key;
+            let fh = crate::fs::fanotify::handle_of(w.key);
+            let _ = write!(
+                out,
+                "inotify wd:{:x} ino:{:x} sdev:{:x} mask:{:x} ignored_mask:0 fhandle-bytes:{:x} fhandle-type:{:x} f_handle:",
+                wd,
+                ino,
+                dev,
+                w.mask,
+                crate::fs::fanotify::HANDLE_BYTES,
+                fh.ty
+            );
+            for b in fh.bytes.iter() {
+                let _ = write!(out, "{:02x}", b);
+            }
+            out.push('\n');
+        }
+        out
     }
 
     fn set_flags(&self, f: OpenFlags) -> LxResult {
@@ -718,6 +756,28 @@ mod tests {
         assert!(inotify_watch_lookup(IN_ONLYDIR).is_ok());
         assert!(inotify_watch_lookup(IN_MASK_CREATE).is_ok());
         assert_eq!(ALL_INOTIFY_BITS, 0xf700_efff);
+    }
+
+    /// `umount` of the filesystem a watch is on: `IN_UNMOUNT` even though
+    /// the watch did not ask for it, then `IN_IGNORED`, and the watch is
+    /// gone; a watch on another device hears nothing (LTP `inotify03`).
+    #[test]
+    fn an_unmount_says_so_and_ends_the_watches_on_that_device() {
+        let i = inotify(OpenFlags::NON_BLOCK);
+        let wd = i.add_watch((0x7e57_0001, 12), IN_MODIFY).unwrap() as i32;
+        i.add_watch((0x7e57_0002, 12), IN_MODIFY).unwrap();
+        registry::unmounted(0x7e57_0001);
+        let mut buf = [0u8; 256];
+        let n = block_on(i.read(&mut buf)).unwrap();
+        assert_eq!(n, 32, "two bare events");
+        let ev = |at: usize| {
+            let w = i32::from_ne_bytes(core::convert::TryInto::try_into(&buf[at..at + 4]).unwrap());
+            let m = u32::from_ne_bytes(core::convert::TryInto::try_into(&buf[at + 4..at + 8]).unwrap());
+            (w, m)
+        };
+        assert_eq!(ev(0), (wd, IN_UNMOUNT));
+        assert_eq!(ev(16), (wd, IN_IGNORED));
+        assert_eq!(watched(&i).len(), 1);
     }
 
     #[test]

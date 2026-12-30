@@ -1788,6 +1788,12 @@ impl Syscall<'_> {
                 | linux_object::landlock::access_fs::READ_FILE,
             false,
         )?;
+        // The file is open from here on (`do_open_execat`): fanotify's
+        // `FAN_OPEN_EXEC_PERM` and `FAN_OPEN_PERM`, then `FAN_OPEN_EXEC`.
+        let hook: core::pin::Pin<
+            alloc::boxed::Box<dyn core::future::Future<Output = LxResult<()>> + Send + '_>,
+        > = alloc::boxed::Box::pin(crate::file::inotify_hooks::exec_opened(inode, absolute));
+        hook.await?;
         // `mnt_may_suid(bprm->file->f_path.mnt)`: a set-user-ID bit on a file
         // that lives on a `nosuid` mount grants nothing.
         let may_suid = !linux_object::fs::path_is_nosuid(&target.mount_at);

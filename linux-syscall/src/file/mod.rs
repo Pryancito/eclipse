@@ -11,6 +11,7 @@ mod core_open;
 mod ctty;
 mod dir;
 mod drm_prime;
+mod fanotify;
 mod fd;
 mod fills_read;
 mod fown;

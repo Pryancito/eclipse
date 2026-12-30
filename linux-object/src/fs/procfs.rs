@@ -80,6 +80,8 @@ mod maps;
 mod mqueue_sysctl;
 mod vm_dirty_sysctl;
 mod verity_sysctl;
+mod fanotify_sysctl;
+mod user_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
@@ -2043,7 +2045,7 @@ impl INode for ProcSysDirINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(40, 4))
+        Ok(dir_metadata(40, 5))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -2059,6 +2061,7 @@ impl INode for ProcSysDirINode {
             "vm" => Ok(PROC_SYS_VM_DIR.clone()),
             "fs" => Ok(PROC_SYS_FS_DIR.clone()),
             "net" => Ok(Arc::new(net_sysctl::ProcSysNetDirINode)),
+            "user" => Ok(Arc::new(user_sysctl::ProcSysUserDirINode)),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2070,6 +2073,7 @@ impl INode for ProcSysDirINode {
             3 => Ok("vm".into()),
             4 => Ok("fs".into()),
             5 => Ok("net".into()),
+            6 => Ok("user".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2217,6 +2221,7 @@ impl INode for ProcSysVmDirINode {
             "max_map_count" => Ok(PROC_SYS_MAX_MAP_COUNT.clone()),
             "drop_caches" => Ok(PROC_SYS_DROP_CACHES.clone()),
             "mmap_min_addr" => Ok(PROC_SYS_MMAP_MIN_ADDR.clone()),
+            "vfs_cache_pressure" => Ok(fanotify_sysctl::vfs_cache_pressure()),
             _ => match vm_dirty_sysctl::find(name).or_else(|| tunables::vm(name)) {
                 Some(f) => Ok(f),
                 None => hugetlb_sysctl::find(name),
@@ -2231,8 +2236,9 @@ impl INode for ProcSysVmDirINode {
             3 => Ok("max_map_count".into()),
             4 => Ok("drop_caches".into()),
             5 => Ok("mmap_min_addr".into()),
+            6 => Ok("vfs_cache_pressure".into()),
             _ => {
-                let i = id - 6;
+                let i = id - 7;
                 let after_dirty = i.checked_sub(vm_dirty_sysctl::COUNT);
                 if let Some(n) = vm_dirty_sysctl::name(i) {
                     Ok(n.into())
@@ -2265,7 +2271,7 @@ impl INode for ProcSysFsDirINode {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(65, 2))
+        Ok(dir_metadata(65, 3))
     }
     fn as_any_ref(&self) -> &dyn Any {
         self
@@ -2284,6 +2290,7 @@ impl INode for ProcSysFsDirINode {
             "file-nr" => Ok(PROC_SYS_FILE_NR.clone()),
             "mqueue" => Ok(Arc::new(mqueue_sysctl::ProcSysFsMqueueDirINode)),
             "verity" => Ok(Arc::new(verity_sysctl::ProcSysFsVerityDirINode)),
+            "fanotify" => Ok(Arc::new(fanotify_sysctl::ProcSysFsFanotifyDirINode)),
             _ => tunables::pipe_user_pages(name).ok_or(FsError::EntryNotFound),
         }
     }
@@ -2298,8 +2305,9 @@ impl INode for ProcSysFsDirINode {
             6 => Ok("file-nr".into()),
             7 => Ok("mqueue".into()),
             8 => Ok("verity".into()),
-            9 => Ok("pipe-user-pages-hard".into()),
-            10 => Ok("pipe-user-pages-soft".into()),
+            9 => Ok("fanotify".into()),
+            10 => Ok("pipe-user-pages-hard".into()),
+            11 => Ok("pipe-user-pages-soft".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2778,6 +2786,8 @@ fn store_drop_caches(value: &str) -> Result<()> {
     }
     if others {
         freed = freed.saturating_add(kernel_hal::shrinker::shrink(usize::MAX));
+        // The inodes reclaim lets go take their evictable fanotify marks.
+        crate::fs::fanotify::marks::drop_evictable();
     }
     use core::sync::atomic::Ordering;
     if value.trim() == "4" {
@@ -5627,8 +5637,6 @@ mod stat_file_tests {
     }
 }
 
-/// `ipcs` walks `/proc/sysvipc/{msg,sem,shm}`; a table that is not there is
-/// a mechanism whose objects nobody can list or clean up.
 #[cfg(test)]
 mod sysvipc_dir_tests;
 
@@ -5695,7 +5703,7 @@ mod dir_shape_tests {
     }
 
     /// And a directory that holds directories says so: `/proc/sys` has
-    /// `kernel`, `vm`, `fs` and `net` under it, so 2 + 4.
+    /// `kernel`, `vm`, `fs`, `net` and `user` under it, so 2 + 5.
     /// `0o555`, not `0o755`: nothing creates a file in `/proc`, and the write
     /// bit is what makes `cp -r`, `rsync` and `rm -r` try before being told
     /// no by the directory itself.
@@ -5710,7 +5718,7 @@ mod dir_shape_tests {
 
     #[test]
     fn a_directory_counts_its_subdirectories_in_its_links() {
-        assert_eq!(PROC_SYS_DIR.metadata().unwrap().nlinks, 6);
+        assert_eq!(PROC_SYS_DIR.metadata().unwrap().nlinks, 7);
         assert_eq!(
             PROC_SYS_DIR
                 .find("kernel")

@@ -981,6 +981,10 @@ impl INode for MNode {
         self.inode.node_identity()
     }
 
+    fn notify_backing(&self) -> Option<Arc<dyn INode>> {
+        self.inode.notify_backing()
+    }
+
     fn as_any_ref(&self) -> &dyn Any {
         self.inode.as_any_ref()
     }

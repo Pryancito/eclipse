@@ -1846,6 +1846,10 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
                 warn!("umount {}: writeback failed ({:?}), lost", target, e);
                 super::file::writeback::before_umount(&fss, true)?;
             }
+            let devs: Vec<usize> = fss
+                .iter()
+                .filter_map(|fs| fs.root_inode().metadata().ok().map(|m| m.dev))
+                .collect();
             let gone = match flags & MNT_FORCE != 0 {
                 true => holder.force_umount(),
                 false => holder.umount(),
@@ -1853,6 +1857,9 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
             if let Err(e) = gone {
                 warn!("umount {}: sync failed ({:?}), lost", target, e);
                 holder.force_umount().map_err(LxError::from)?;
+            }
+            for dev in devs {
+                super::inotify::registry::unmounted(dev);
             }
             super::file::writeback::forget_unmounted(&fss);
             // A lazy unmount leaves the filesystem to what holds it, and a

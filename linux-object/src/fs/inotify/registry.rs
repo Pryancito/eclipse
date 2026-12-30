@@ -9,6 +9,7 @@
 
 use super::Inotify;
 use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -37,6 +38,13 @@ static COOKIE: AtomicU32 = AtomicU32::new(0);
 /// Whether any watch exists: hooks that would have to look something up
 /// to report an event ask this first.
 pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed) != 0
+        || crate::fs::fanotify::marks::active()
+        || crate::fs::dnotify::active()
+}
+
+/// Whether any inotify watch exists (fanotify's marks aside).
+fn inotify_active() -> bool {
     ACTIVE.load(Ordering::Relaxed) != 0
 }
 
@@ -129,7 +137,9 @@ pub struct What<'a> {
 
 /// Tells every watch on `key` that `what` happened.
 pub fn notify(key: WatchKey, what: What<'_>) {
-    if !active() {
+    // dnotify hears of the same events, on the same inodes.
+    crate::fs::dnotify::event(key, crate::fs::dnotify::from_inotify(what.mask));
+    if !inotify_active() {
         return;
     }
     for (inst, wd) in targets(key) {
@@ -144,6 +154,10 @@ pub fn inode_event(inode: &dyn INode, mask: u32) {
     }
     if let Some(key) = key_of(inode) {
         let isdir = if is_dir(inode) { super::IN_ISDIR } else { 0 };
+        crate::fs::fanotify::fsnotify(crate::fs::fanotify::Source::Inode {
+            obj: crate::fs::fanotify::Obj::of(inode, key, None),
+            mask,
+        });
         notify(
             key,
             What {
@@ -163,6 +177,14 @@ pub fn file_event(inode: &dyn INode, parent: Option<WatchKey>, name: &str, mask:
     let isdir = if is_dir(inode) { super::IN_ISDIR } else { 0 };
     let unlinked = inode.metadata().map(|m| m.nlinks == 0).unwrap_or(false);
     let key = key_of(inode);
+    if let Some(k) = key {
+        crate::fs::fanotify::fsnotify(crate::fs::fanotify::Source::Child {
+            obj: crate::fs::fanotify::Obj::of(inode, k, None),
+            parent,
+            name,
+            mask,
+        });
+    }
     // The directory first, then the inode, as `fsnotify_parent` and then
     // `fsnotify` report them (gVisor `NestedWatches`).
     if let Some(parent) = parent.filter(|p| Some(*p) != key) {
@@ -189,10 +211,11 @@ pub fn file_event(inode: &dyn INode, parent: Option<WatchKey>, name: &str, mask:
 
 /// `inode` lost its last name: `IN_DELETE_SELF`, then every watch on it
 /// goes with `IN_IGNORED` (`fsnotify_inoderemove`).
-pub fn inode_removed(key: WatchKey) {
+pub fn inode_removed(key: WatchKey, dir: bool) {
     if !active() {
         return;
     }
+    crate::fs::fanotify::inode_removed(key, dir);
     for (inst, wd) in targets(key) {
         inst.deliver(
             wd,
@@ -205,6 +228,32 @@ pub fn inode_removed(key: WatchKey) {
     }
 }
 
+/// The filesystem of device `dev` was unmounted: every watch on one of
+/// its inodes hears `IN_UNMOUNT` and goes with `IN_IGNORED`
+/// (`fsnotify_unmount_inodes`).
+pub fn unmounted(dev: usize) {
+    if !inotify_active() {
+        return;
+    }
+    let keys: Vec<WatchKey> = WATCHES
+        .lock()
+        .range((dev, 0)..=(dev, usize::MAX))
+        .map(|(k, _)| *k)
+        .collect();
+    for key in keys {
+        for (inst, wd) in targets(key) {
+            inst.deliver(
+                wd,
+                &What {
+                    mask: super::IN_UNMOUNT,
+                    ..Default::default()
+                },
+            );
+            inst.drop_watch(wd);
+        }
+    }
+}
+
 /// How many open files each inode has, in shards: an inode that lost its
 /// last name says `IN_DELETE_SELF` only once the last of them closes, as
 /// Linux's does when it is finally evicted (gVisor `ExcludeUnlink`,
@@ -212,28 +261,78 @@ pub fn inode_removed(key: WatchKey) {
 /// counts here, watches or not: a file opened before the watch was made
 /// keeps the inode just the same.
 const SHARDS: usize = 16;
-static OPEN: [Mutex<BTreeMap<WatchKey, u32>>; SHARDS] =
+/// Each inode's open files, and how many of them write.
+static OPEN: [Mutex<BTreeMap<WatchKey, (u32, u32)>>; SHARDS] =
     [const { Mutex::new(BTreeMap::new()) }; SHARDS];
-/// Inodes with no name left and a file still open on them.
-static DOOMED: Mutex<BTreeMap<WatchKey, ()>> = Mutex::new(BTreeMap::new());
+/// Inodes with no name left and a file still open on them, and whether
+/// each is a directory.
+static DOOMED: Mutex<BTreeMap<WatchKey, bool>> = Mutex::new(BTreeMap::new());
 
-fn shard(key: WatchKey) -> &'static Mutex<BTreeMap<WatchKey, u32>> {
+fn shard(key: WatchKey) -> &'static Mutex<BTreeMap<WatchKey, (u32, u32)>> {
     &OPEN[(key.0 ^ key.1.wrapping_mul(0x9e37_79b9)) % SHARDS]
 }
 
-/// A file was opened on `key`.
-pub fn opened(key: WatchKey) {
-    *shard(key).lock().entry(key).or_insert(0) += 1;
+/// Open inodes a `rename` moved since: their directory and name now,
+/// which their open files report under (`d_name` of the dentry).
+static RENAMED: Mutex<BTreeMap<WatchKey, (Option<WatchKey>, String)>> = Mutex::new(BTreeMap::new());
+/// How many entries [`RENAMED`] has, so the usual case takes no lock.
+static RENAMED_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// `key` is now `name` in `parent`: remembered while a file is open on it.
+pub fn renamed(key: WatchKey, parent: Option<WatchKey>, name: &str) {
+    if !shard(key).lock().contains_key(&key) {
+        return;
+    }
+    if RENAMED
+        .lock()
+        .insert(key, (parent, String::from(name)))
+        .is_none()
+    {
+        RENAMED_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Where a `rename` moved the open inode `key`, if one did.
+pub fn renamed_to(key: WatchKey) -> Option<(Option<WatchKey>, String)> {
+    if RENAMED_COUNT.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    RENAMED.lock().get(&key).cloned()
+}
+
+fn forget_rename(key: WatchKey) {
+    if RENAMED_COUNT.load(Ordering::Relaxed) != 0 && RENAMED.lock().remove(&key).is_some() {
+        RENAMED_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A file was opened on `key`, for writing if `writes`.
+pub fn opened(key: WatchKey, writes: bool) {
+    let mut map = shard(key).lock();
+    let e = map.entry(key).or_insert((0, 0));
+    e.0 += 1;
+    e.1 += writes as u32;
+}
+
+/// Whether any file is open on `key`.
+pub fn is_open(key: WatchKey) -> bool {
+    shard(key).lock().contains_key(&key)
+}
+
+/// Whether a file open for writing is on `key` (`inode_is_open_for_write`).
+pub fn open_for_write(key: WatchKey) -> bool {
+    shard(key).lock().get(&key).is_some_and(|e| e.1 > 0)
 }
 
 /// A file on `key` closed: the deferred `IN_DELETE_SELF` if it was the
 /// last and the inode has no name left.
-pub fn closed(key: WatchKey) {
+pub fn closed(key: WatchKey, writes: bool) {
     let last = {
         let mut map = shard(key).lock();
         match map.get_mut(&key) {
-            Some(n) if *n > 1 => {
-                *n -= 1;
+            Some(n) if n.0 > 1 => {
+                n.0 -= 1;
+                n.1 = n.1.saturating_sub(writes as u32);
                 false
             }
             Some(_) => {
@@ -243,18 +342,21 @@ pub fn closed(key: WatchKey) {
             None => false,
         }
     };
-    if last && DOOMED.lock().remove(&key).is_some() {
-        inode_removed(key);
+    if last {
+        forget_rename(key);
+        if let Some(dir) = DOOMED.lock().remove(&key) {
+            inode_removed(key, dir);
+        }
     }
 }
 
 /// `key` lost its last name: `IN_DELETE_SELF` now, or at the last close of
 /// a file still open on it.
-pub fn last_name_gone(key: WatchKey) {
+pub fn last_name_gone(key: WatchKey, dir: bool) {
     if shard(key).lock().contains_key(&key) {
-        DOOMED.lock().insert(key, ());
+        DOOMED.lock().insert(key, dir);
     } else {
-        inode_removed(key);
+        inode_removed(key, dir);
     }
 }
 
@@ -267,17 +369,19 @@ mod tests {
     #[test]
     fn a_nameless_inode_goes_with_its_last_open_file() {
         let key = (0x7e57, 41);
-        opened(key);
-        opened(key);
-        last_name_gone(key);
+        opened(key, false);
+        opened(key, true);
+        assert!(open_for_write(key));
+        last_name_gone(key, false);
         assert!(DOOMED.lock().contains_key(&key));
-        closed(key);
+        closed(key, true);
+        assert!(!open_for_write(key));
         assert!(DOOMED.lock().contains_key(&key));
-        closed(key);
+        closed(key, false);
         assert!(!DOOMED.lock().contains_key(&key));
         assert!(!shard(key).lock().contains_key(&key));
         // With nothing open, at once.
-        last_name_gone(key);
+        last_name_gone(key, false);
         assert!(!DOOMED.lock().contains_key(&key));
     }
 }

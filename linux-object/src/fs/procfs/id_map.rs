@@ -94,6 +94,11 @@ impl INode for IdMapFile {
 
     /// Only from the start, all of it in one `write` (`map_write` refuses a
     /// write at an offset with `EINVAL`).
+    /// `O_TRUNC` changes nothing: the map is written once, whole.
+    fn resize(&self, _len: usize) -> Result<()> {
+        Ok(())
+    }
+
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
         if offset != 0 || buf.len() >= MAX_WRITE {
             return Err(FsError::InvalidParam);
