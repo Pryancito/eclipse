@@ -40,7 +40,7 @@ pub(super) fn protocol_of(packet: &[u8]) -> Option<u8> {
 }
 
 /// Write the sum of the IPv4 header `packet` starts with.
-fn seal(packet: &mut [u8]) {
+pub(super) fn seal(packet: &mut [u8]) {
     let header = usize::from(packet[0] & 0x0f) * 4;
     packet[10..12].copy_from_slice(&[0, 0]);
     let sum = icmp::checksum(&packet[..header]);
@@ -66,7 +66,7 @@ fn packet(from: Ipv4Address, to: Ipv4Address, protocol: u8, hop_limit: u8, data:
 /// The packet a program made, header and all, as it leaves
 /// (`raw_send_hdrinc`): what is no IPv4 header is `EINVAL`, and so is a
 /// packet with no hops to travel, which no stack carries.
-fn included(data: &[u8]) -> LxResult<Vec<u8>> {
+pub(super) fn included(data: &[u8]) -> LxResult<Vec<u8>> {
     if data.len() < IP_HEADER || data[0] >> 4 != 4 {
         return Err(LxError::EINVAL);
     }

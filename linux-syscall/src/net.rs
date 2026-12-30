@@ -984,9 +984,7 @@ impl Syscall<'_> {
             | (Domain::AF_NETLINK, SocketType::SOCK_DGRAM, _) => {
                 // What it may change is decided by who opens it, as
                 // `netlink_ns_capable` asks of the socket's opener.
-                let admin = self
-                    .linux_process()
-                    .capable(linux_object::process::CAP_NET_ADMIN);
+                let admin = self.net_capable(linux_object::process::CAP_NET_ADMIN);
                 Arc::new(NetlinkSocketState::new_of(socket_type, admin))
             }
             // AF_PACKET sockets (used by udhcpc for raw ethernet operations)
@@ -1232,6 +1230,22 @@ impl Syscall<'_> {
                 // A level only sockets of some family have (IPv6's,
                 // ICMPv6's, a raw socket's): the socket says what its option is, when it
                 // has it.
+                // `packet_getsockopt`: of a packet socket, with what the
+                // caller's buffer holds (`PACKET_HDRLEN` reads a version).
+                if level == linux_object::net::packet::SOL_PACKET {
+                    let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                    let sock = file_like.as_socket()?;
+                    if sock.so_domain() == Some(Domain::AF_PACKET as u32) {
+                        let len = (optlen.read()? as usize).min(4);
+                        let input = if len == 0 {
+                            alloc::vec::Vec::new()
+                        } else {
+                            UserInPtr::<u8>::from(optval.as_addr()).read_array(len)?
+                        };
+                        let value = sock.getsockopt_packet(optname, &input)?;
+                        return write_sockopt_out(out, optval, optlen, &value);
+                    }
+                }
                 if matches!(level, SOL_IPV6 | SOL_ICMPV6 | SOL_RAW) {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
                     let said = file_like.as_socket()?.getsockopt_own(level, optname);
@@ -1577,10 +1591,16 @@ impl Syscall<'_> {
     /// `ns_capable(net->user_ns, CAP_NET_RAW)` for the caller's network
     /// namespace.
     fn net_raw_capable(&self) -> bool {
+        self.net_capable(linux_object::process::CAP_NET_RAW)
+    }
+
+    /// `ns_capable(net->user_ns, cap)`: `cap` over the caller's network
+    /// namespace, which root of a user namespace that made its own holds.
+    pub(crate) fn net_capable(&self, cap: u32) -> bool {
         let net = linux_object::net::netns::current();
         self.linux_process()
             .credentials()
-            .ns_capable(net.user_ns(), linux_object::process::CAP_NET_RAW)
+            .ns_capable(net.user_ns(), cap)
     }
 
     async fn send_all(

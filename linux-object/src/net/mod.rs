@@ -352,6 +352,8 @@ pub const SIOCGIFNETMASK: usize = 0x891b;
 pub const SIOCSIFNETMASK: usize = 0x891c;
 pub const SIOCGIFMETRIC: usize = 0x891d;
 pub const SIOCGIFMTU: usize = 0x8921;
+/// Set the MTU of an interface.
+pub const SIOCSIFMTU: usize = 0x8922;
 pub const SIOCGIFHWADDR: usize = 0x8927;
 pub const SIOCGIFINDEX: usize = 0x8933;
 pub const SIOCGIFTXQLEN: usize = 0x8942;
@@ -1076,7 +1078,9 @@ fn net_ioctl_arg(request: usize, ipv6: bool) -> Option<(usize, bool)> {
         SIOCGIFINDEX | SIOCGIFFLAGS | SIOCGIFADDR | SIOCGIFBRDADDR | SIOCGIFDSTADDR
         | SIOCGIFNETMASK | SIOCGIFHWADDR | SIOCGIFTXQLEN | SIOCGIFMAP | SIOCGIFMTU
         | SIOCGIFMETRIC => (size_of::<IfReq>(), true),
-        SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFBRDADDR | SIOCSIFNETMASK => (size_of::<IfReq>(), false),
+        SIOCSIFFLAGS | SIOCSIFADDR | SIOCSIFBRDADDR | SIOCSIFNETMASK | SIOCSIFMTU => {
+            (size_of::<IfReq>(), false)
+        }
         SIOCADDRT | SIOCDELRT if ipv6 => (size_of::<In6RtMsg>(), false),
         SIOCADDRT | SIOCDELRT => (size_of::<RtEntry>(), false),
         SIOCGARP => (ARPREQ_LEN, true),
@@ -1092,6 +1096,7 @@ pub fn net_ioctl_changes(request: usize) -> bool {
     matches!(
         request,
         SIOCSIFFLAGS
+            | SIOCSIFMTU
             | SIOCSIFADDR
             | SIOCSIFBRDADDR
             | SIOCSIFNETMASK
@@ -1307,6 +1312,12 @@ fn net_ioctl_held(
                 }
             );
             let iface = iface_by_name(ifname)?;
+            // The `lo` of a namespace of its own is only its `IFF_UP`.
+            let ns = crate::net::netns::current();
+            if !ns.is_initial() && iface.is_loopback() {
+                ns.set_lo_up(new_flags & IFF_UP != 0);
+                return Ok(0);
+            }
             let _ = iface.set_promiscuous(new_flags & IFF_PROMISC != 0);
             let _ = iface.set_allmulti(new_flags & IFF_ALLMULTI != 0);
             // Do not soft-reset the PHY (that used to drop RX on every `ifconfig up`).
@@ -1459,9 +1470,31 @@ fn net_ioctl_held(
             let ifr = unsafe { &mut *(arg1 as *mut IfReq) };
             let ifname = ifreq_name(&ifr.ifr_name)?;
             let iface = iface_by_name(ifname)?;
-            ifr.ifr_ifru = IfReqUnion {
-                ifmtu: iface.get_mtu() as i32,
+            let mtu = if iface.is_loopback() {
+                crate::net::netns::current().lo_mtu()
+            } else {
+                iface.get_mtu()
             };
+            ifr.ifr_ifru = IfReqUnion { ifmtu: mtu as i32 };
+            Ok(0)
+        }
+
+        // SIOCSIFMTU: `dev_set_mtu`. A negative one is `EINVAL`; the `lo`
+        // of a namespace of its own keeps what it is given, a card takes
+        // it if its driver can.
+        SIOCSIFMTU => {
+            #[allow(unsafe_code)]
+            let ifr = unsafe { &*(arg1 as *const IfReq) };
+            let iface = iface_by_name(ifreq_name(&ifr.ifr_name)?)?;
+            #[allow(unsafe_code)]
+            let mtu = unsafe { ifr.ifr_ifru.ifmtu };
+            let mtu = core::convert::TryFrom::try_from(mtu).map_err(|_| LxError::EINVAL)?;
+            let ns = crate::net::netns::current();
+            if iface.is_loopback() {
+                ns.set_lo_mtu(mtu);
+                return Ok(0);
+            }
+            iface.set_mtu(mtu).map_err(|_| LxError::EOPNOTSUPP)?;
             Ok(0)
         }
 
@@ -2137,6 +2170,11 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// option (`ENOPROTOOPT`).
     fn getsockopt_own(&self, _level: usize, _opt: usize) -> Option<alloc::vec::Vec<u8>> {
         None
+    }
+    /// `getsockopt(SOL_PACKET, opt)` of a packet socket, `input` being what
+    /// the caller's buffer held (`PACKET_HDRLEN` reads a version there).
+    fn getsockopt_packet(&self, _opt: usize, _input: &[u8]) -> LxResult<alloc::vec::Vec<u8>> {
+        Err(LxError::ENOPROTOOPT)
     }
 }
 

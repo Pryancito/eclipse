@@ -2375,9 +2375,7 @@ impl Syscall<'_> {
         // `/dev/net/tun`: making an interface is the administrator's, which
         // only this layer knows (`tun_set_iff`).
         if let Some(tun) = file_like.downcast_ref::<linux_object::net::tun::TunFile>() {
-            let admin = self
-                .linux_process()
-                .capable(linux_object::process::CAP_NET_ADMIN);
+            let admin = self.net_capable(linux_object::process::CAP_NET_ADMIN);
             return tun.ioctl_as(request as u32, arg1, admin);
         }
         // A seccomp listener: its RECV and ADDFD wait.
@@ -2553,10 +2551,11 @@ impl Syscall<'_> {
         // `PcmDev::writei_sleeping`. Its answer goes through the same
         // errno normalisation and logging as every other ioctl below.
         // The `SIOC*` requests that change the network are the
-        // administrator's (`dev_ioctl`, `ip_rt_ioctl`, `arp_ioctl`).
+        // administrator's of its namespace (`dev_ioctl`, `ip_rt_ioctl`,
+        // `arp_ioctl`: `ns_capable(net->user_ns, CAP_NET_ADMIN)`).
         if linux_object::net::net_ioctl_changes(request)
             && file_like.as_socket().is_ok()
-            && !proc.capable(linux_object::process::CAP_NET_ADMIN)
+            && !self.net_capable(linux_object::process::CAP_NET_ADMIN)
         {
             return Err(LxError::EPERM);
         }
@@ -3668,8 +3667,8 @@ pub(super) struct DrmModeCreateLease {
 
 /// The two syncobj-fd ioctls, the `sync_file` merge, and their UABI structs.
 mod syncobj_fd;
-pub(crate) use syncobj_fd::{is_sync_ioc_merge, SyncMergeData};
 use syncobj_fd::*;
+pub(crate) use syncobj_fd::{is_sync_ioc_merge, SyncMergeData};
 
 #[cfg(test)]
 mod sync_file_ioctl_tests;

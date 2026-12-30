@@ -120,6 +120,13 @@ impl INode for IdMapFile {
         Ok(buf.len())
     }
 
+    /// `O_TRUNC` does nothing to a proc file (`proc_notify_change` sets no
+    /// size): `fopen(path, "w")`, which LTP's `tst_setup_netns` uses, opens
+    /// these as it does any other.
+    fn resize(&self, _len: usize) -> Result<()> {
+        Ok(())
+    }
+
     fn poll(&self) -> Result<PollStatus> {
         Ok(PollStatus {
             read: true,
