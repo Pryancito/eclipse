@@ -1916,6 +1916,10 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
         }
         self.write(data, to)
     }
+    /// `MSG_MORE` of the send that follows: a datagram socket keeps
+    /// what it is given until a send without it (`UDP_CORK` for one
+    /// send).
+    fn send_more(&self, _more: bool) {}
     /// Wait until a send of a `need`-byte message would not block, for a
     /// blocking `sendmsg` that got `EAGAIN`. `None`: the socket has no wait
     /// of its own, and `POLLOUT` is the answer.

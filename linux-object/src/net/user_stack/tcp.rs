@@ -73,6 +73,9 @@ struct Inner {
     unsaid: usize,
     /// The bytes the stack still takes.
     credit: usize,
+    /// The bytes written to the stack that it has not given back as
+    /// credit yet: sent and not acknowledged, or not sent (`SIOCOUTQ`).
+    outq: usize,
     /// The peer will send no more.
     eof: bool,
     /// This end said that it sends no more before the peer did: the
@@ -176,6 +179,7 @@ impl Inner {
             backlog: LISTEN_BACKLOG,
             unsaid: 0,
             credit: 0,
+            outq: 0,
             eof: false,
             first: false,
             error: None,
@@ -686,6 +690,7 @@ impl StackLink {
                 }
                 (EV_CREDIT, Phase::Open) => {
                     inner.credit = (inner.credit + number as usize).min(CREDIT_MAX);
+                    inner.outq = inner.outq.saturating_sub(number as usize);
                     stream.sync(&inner, Event::WRITABLE);
                 }
                 // A connection for a socket that does not listen (any
@@ -1362,6 +1367,21 @@ impl ServedTcpSocket {
 }
 
 impl ServedTcpSocket {
+    /// `SIOCOUTQ` (`tcp_ioctl`: `write_seq - snd_una`): what was written
+    /// and the peer has not acknowledged. To a socket of this machine
+    /// it went onto the peer's queue at once, as `lo` acknowledges it
+    /// at once: none. A listener has none either.
+    pub(crate) fn unsent(&self) -> usize {
+        if self.link.joined(self.sock).is_some() {
+            return 0;
+        }
+        let inner = self.stream.inner.lock();
+        match inner.phase {
+            Phase::Open | Phase::Over => inner.outq,
+            _ => 0,
+        }
+    }
+
     /// Tell the stack the options its TCP follows ([`OP_SOCKOPT`]).
     fn tell_opts(&self, said: Vec<(u32, u32, i32)>) {
         for (level, opt, value) in said {
@@ -1619,6 +1639,7 @@ impl Socket for ServedTcpSocket {
             }
             let n = data.len().min(inner.credit).min(WRITE_MAX);
             inner.credit -= n;
+            inner.outq += n;
             self.stream.sync(&inner, Event::empty());
             n
         };
@@ -2330,6 +2351,9 @@ impl FileLike for ServedTcpSocket {
     /// What `ifconfig` and `ip` ask of any socket: the interfaces are
     /// still the kernel's to list, whichever stack the socket is of.
     fn ioctl(&self, request: usize, arg1: usize, arg2: usize, arg3: usize) -> LxResult<usize> {
+        if request == super::SIOCOUTQ {
+            return super::say_outq(arg1, self.unsent());
+        }
         crate::net::handle_net_ioctl(request, arg1, arg2, arg3, false)
     }
 

@@ -2065,6 +2065,30 @@ fn so_sndbuf_and_so_rcvbuf_are_kept_doubled_as_linux_keeps_them() {
     assert_eq!(opts.set_buf(9, &1i32.to_ne_bytes()), None);
 }
 
+/// `SIOCOUTQ`: what was written and the stack has not given back as
+/// credit (acknowledged); of a connection within this machine, none.
+#[test]
+fn the_out_queue_is_what_the_stack_has_not_given_back() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let (s, sock) = connected(&stack, 1000);
+    assert_eq!(s.unsent(), 0);
+    assert_eq!(Socket::write(&s, &[7u8; 300], None), Ok(300));
+    assert_eq!(s.unsent(), 300);
+    events(&stack, &[(sock, EV_CREDIT, 200, &[])]);
+    assert_eq!(s.unsent(), 100);
+    events(&stack, &[(sock, EV_CREDIT, 500, &[])]);
+    assert_eq!(s.unsent(), 0);
+
+    let l = listener(&stack, any(8086));
+    let c = stream(&stack);
+    assert_eq!(connect(&c, at(HERE, 8086)), Err(LxError::EINPROGRESS));
+    let (_a, _) = accepted(&l);
+    assert_eq!(Socket::write(&c, b"hola", None), Ok(4));
+    assert_eq!(c.unsent(), 0);
+    assert_eq!(l.unsent(), 0);
+}
+
 /// `TCP_USER_TIMEOUT` reads back what was set (liburing's
 /// socket-getsetsock-cmd.t), and a negative one is refused.
 #[test]

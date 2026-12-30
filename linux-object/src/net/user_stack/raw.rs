@@ -488,6 +488,10 @@ impl FileLike for ServedRawSocket {
     /// What `ifconfig` and `ip` ask of any socket: the interfaces are
     /// still the kernel's to list, whichever stack the socket is of.
     fn ioctl(&self, request: usize, arg1: usize, arg2: usize, arg3: usize) -> LxResult<usize> {
+        // What is sent goes at once: `sk_wmem_alloc` is 0.
+        if request == super::SIOCOUTQ {
+            return super::say_outq(arg1, 0);
+        }
         handle_net_ioctl(request, arg1, arg2, arg3, false)
     }
 

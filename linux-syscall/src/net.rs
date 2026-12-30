@@ -56,6 +56,7 @@ const MSG_WAITFORONE: usize = 0x1_0000;
 #[cfg_attr(not(test), allow(dead_code))]
 const MSG_PEEK: usize = 0x2;
 const MSG_NOSIGNAL: usize = 0x4000;
+const MSG_MORE: usize = 0x8000;
 /// Close-on-exec for fds installed from `SCM_RIGHTS` (`linux/socket.h`).
 const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
 
@@ -81,6 +82,8 @@ struct SendMode {
     wait: bool,
     /// Pair `EPIPE` with `SIGPIPE`.
     sigpipe: bool,
+    /// `MSG_MORE`: more of the same datagram follows.
+    more: bool,
 }
 
 /// `sock_sendmsg` flag handling. Waiting is for a socket whose `write`
@@ -95,6 +98,7 @@ fn send_mode(flags: usize, fd_non_block: bool, bounded_queue: bool) -> SendMode 
     SendMode {
         wait: bounded_queue && !fd_non_block && flags & MSG_DONTWAIT == 0,
         sigpipe: flags & MSG_NOSIGNAL == 0,
+        more: flags & MSG_MORE != 0,
     }
 }
 
@@ -1582,6 +1586,7 @@ impl Syscall<'_> {
     ) -> SysResult {
         use crate::file::{after_write_error, sigpipe_due, AfterWriteError};
         let socket = file_like.as_socket()?;
+        socket.send_more(mode.more);
         let mut sent = 0usize;
         loop {
             match socket.send_msg_as(&data[sent..], endpoint.clone(), fds, creds) {
