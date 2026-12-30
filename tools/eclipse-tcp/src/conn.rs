@@ -34,6 +34,7 @@ use crate::wire::{Options, Segment, ACK, FIN, PSH, RST, SYN};
 
 mod ecn;
 mod fastopen;
+mod pmtu;
 mod rxsack;
 mod sender;
 pub use fastopen::SynAck;
@@ -299,6 +300,8 @@ pub struct Conn {
     /// The program will write no more: a FIN goes after `tx`.
     fin_queued: bool,
     peer_mss: u16,
+    /// The MSS the way carries, as ICMP said ([`Conn::path_mss`]).
+    pmtu_mss: u16,
     cwnd: u32,
     ssthresh: u32,
     /// The end of the last short segment sent (Minshall's Nagle, as
@@ -404,6 +407,7 @@ impl Conn {
             push_through: None,
             fin_queued: false,
             peer_mss: MSS_DEFAULT,
+            pmtu_mss: u16::MAX,
             cwnd: cfg.init_cwnd,
             ssthresh: u32::MAX,
             snd_sml: iss,
@@ -496,7 +500,7 @@ impl Conn {
     /// The MSS segments go out with: the peer's and ours, less the
     /// timestamps when they go in every segment (`tcp_current_mss`).
     pub fn send_mss(&self) -> u32 {
-        let mss = self.peer_mss.min(self.cfg.mss);
+        let mss = self.peer_mss.min(self.cfg.mss).min(self.pmtu_mss);
         let opts = if self.ts_ok { TS_LEN } else { 0 };
         mss.saturating_sub(opts).max(1) as u32
     }
@@ -1947,7 +1951,7 @@ impl Conn {
             last_data_sent: since(st.last_data_sent),
             last_data_recv: since(st.last_data_recv),
             last_ack_recv: since(st.last_ack_recv),
-            pmtu: self.cfg.mss as u32 + 40,
+            pmtu: self.cfg.mss.min(self.pmtu_mss) as u32 + 40,
             rcv_ssthresh: self.rcv_ssthresh,
             rtt: (self.rtt.srtt8 >> 3) as u32,
             rttvar: (self.rtt.mdev4 >> 2) as u32,

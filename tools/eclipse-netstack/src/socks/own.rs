@@ -26,10 +26,13 @@ use tcp::seq::Seq;
 use tcp::time::Instant as When;
 use tcp::wire::{Pseudo, Segment};
 
+use super::tcp::WHY_UNREACHABLE6;
 use super::tcp::{push_event, start_events};
 use super::tcp::{ACCEPTED6_LEN, ACCEPTED_BIT, ACCEPTED_LEN};
 use super::tcp::{EV_ACCEPTED, EV_ACCEPTED6, EV_BYTES, EV_CONNECTED, EV_CREDIT, EV_EOF, EV_FAILED};
 use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACHABLE};
+use super::undelivered::{Undelivered, Undelivered6, LAST_CODE, TOO_LONG, UNREACHABLE};
+use super::undelivered::{PARAMETER6, TOO_BIG6, UNREACHABLE6};
 use super::{
     Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_ZEROCOPY, HEADER_LEN, MESSAGE_MAX,
     RECORD_LEN, SOCKOPT_ZEROCOPY,
@@ -225,6 +228,67 @@ impl Opts {
 }
 
 /// A connection and what the kernel knows of it.
+/// What an ICMP message says to the own TCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Icmp {
+    /// Nothing it acts on.
+    Nothing,
+    /// The way carries segments of this MSS at most.
+    TooBig(u16),
+    /// No way there: a connect under way ends, and says `why` and the
+    /// message's type and code; and a connection half made on a listener
+    /// is forgotten if `drops`.
+    Error {
+        why: u32,
+        bytes: [u8; 2],
+        drops: bool,
+    },
+}
+
+impl Icmp {
+    /// Of a message of ICMP (`tcp_v4_err`): a "too long" lowers the MSS
+    /// to the MTU it says less the headers, at least to Linux's least
+    /// MTU (`ip_rt_min_pmtu`, 552); a code that means nothing is
+    /// nothing; no way to the net or to the host, a time exceeded and a
+    /// parameter problem forget a half made connection (`tcp_req_err`).
+    pub fn of(said: &Undelivered) -> Icmp {
+        if said.kind == UNREACHABLE && said.code == TOO_LONG {
+            if said.mtu == 0 {
+                return Icmp::Nothing;
+            }
+            return Icmp::TooBig((said.mtu.clamp(552, 65535) - 40) as u16);
+        }
+        if said.kind == UNREACHABLE && said.code > LAST_CODE {
+            return Icmp::Nothing;
+        }
+        let drops = said.kind != UNREACHABLE || said.code <= 1;
+        let bytes = [said.kind, said.code];
+        Icmp::Error {
+            why: WHY_UNREACHABLE,
+            bytes,
+            drops,
+        }
+    }
+
+    /// Of a message of ICMPv6 (`tcp_v6_err`): a "packet too big" lowers
+    /// the MSS to what IPv6 carries at least (1280) less the headers;
+    /// the errors that do not mend (`icmpv6_err_convert`'s `fatal`:
+    /// prohibited, no port, a parameter problem) forget a half made
+    /// connection.
+    pub fn of6(said: &Undelivered6) -> Icmp {
+        if said.kind == TOO_BIG6 {
+            return Icmp::TooBig((said.mtu.clamp(1280, 65535) - 60) as u16);
+        }
+        let drops =
+            said.kind == PARAMETER6 || (said.kind == UNREACHABLE6 && matches!(said.code, 1 | 4));
+        Icmp::Error {
+            why: WHY_UNREACHABLE6,
+            bytes: [said.kind, said.code],
+            drops,
+        }
+    }
+}
+
 struct Link {
     conn: Conn,
     local: IpEndpoint,
@@ -1158,6 +1222,57 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         link.until = Some(now + LINGER);
         own.push_closing(link);
         Some(true)
+    }
+
+    /// What an ICMP message said of a segment of the own TCP's, from the
+    /// port `local` to `to`, that started at `seq` (`tcp_v4_err`,
+    /// `tcp_v6_err`).
+    pub(super) fn own_icmp(&mut self, local: u16, to: IpEndpoint, seq: u32, says: Icmp) {
+        let now = when(self.now);
+        let Some(own) = self.own.as_mut() else {
+            return;
+        };
+        let ours = |l: &Link| l.local.port == local && l.remote == to;
+        let (why, bytes, drops) = match says {
+            Icmp::Nothing => return,
+            Icmp::TooBig(mss) => {
+                // The way is narrower than thought: what goes on it is
+                // cut to it, half made or not.
+                let links = own.conns.values_mut().chain(
+                    own.listeners
+                        .values_mut()
+                        .flat_map(|l| l.pending.iter_mut()),
+                );
+                for link in links.filter(|l| ours(l)) {
+                    if link.conn.icmp_in_window(seq) {
+                        link.conn.path_mss(mss, now);
+                    }
+                }
+                // What goes again goes now, not at the next timer.
+                self.own_send(now);
+                return;
+            }
+            Icmp::Error { why, bytes, drops } => (why, bytes, drops),
+        };
+        // A connection half made on a listener, not yet a socket of its
+        // own (no Fast Open child), is forgotten when the message is of
+        // no way there (`tcp_req_err`); it was never said to anybody.
+        for listener in own.listeners.values_mut() {
+            listener.pending.retain(|l| {
+                !(drops
+                    && ours(l)
+                    && l.fo_of.is_none()
+                    && l.conn.state() == State::SynReceived
+                    && l.conn.icmp_in_window(seq))
+            });
+        }
+        let in_window = own
+            .conns
+            .values()
+            .any(|l| ours(l) && l.conn.icmp_in_window(seq));
+        if in_window {
+            self.own_unreachable(local, to, why, bytes);
+        }
     }
 
     /// End the connect under way from `local` to `to` with `why`.

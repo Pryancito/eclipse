@@ -166,7 +166,7 @@ impl Book {
         matches!(self.ca, Ca::Cwr | Ca::Recovery)
     }
 
-    fn mark_lost(&mut self, i: usize) {
+    pub(super) fn mark_lost(&mut self, i: usize) {
         let s = &mut self.skbs[i];
         if s.sacked {
             return;

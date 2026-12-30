@@ -685,3 +685,65 @@ fn data_after_the_program_closed_resets() {
     assert_eq!(r[0].seq, Seq(ISS + 1));
     assert_eq!(c.state(), State::Closed);
 }
+
+#[test]
+fn a_syn_with_data_too_long_for_the_way_goes_again_plain() {
+    // fastopen/client/syn-data-icmp-unreach-frag-needed.pkt
+    let cfg = Config {
+        timestamps: false,
+        ..cfg()
+    };
+    let mut c = Conn::connect_fastopen(
+        cfg,
+        Seq(ISS),
+        t(0),
+        Some((vec![0xab; 4], false)),
+        &[7u8; 1000],
+    );
+    let o = outs(&mut c, t(0));
+    assert_eq!(
+        (o.len(), o[0].len(), o[0].options.mss),
+        (1, 1000, Some(1460))
+    );
+    assert!(c.icmp_in_window(ISS));
+    assert!(!c.icmp_in_window(ISS + 5000));
+    // mtu 800: the SYN goes again at once, plain, saying the MSS of the way.
+    c.path_mss(800 - 40, t(10));
+    let o = outs(&mut c, t(10));
+    assert_eq!(o.len(), 1);
+    assert_eq!(
+        (o[0].flags, o[0].len(), o[0].options.mss),
+        (SYN, 0, Some(760))
+    );
+    assert_eq!(o[0].options.fastopen, None);
+    // The SYN-ACK takes none of the data: it goes, cut to the way.
+    let synack = Options {
+        mss: Some(1040),
+        wscale: Some(6),
+        sack_perm: true,
+        ..Options::default()
+    };
+    c.input(&seg(0, SYN | ACK, ISS + 1, 5840, synack, &[]), t(30));
+    let o = outs(&mut c, t(30));
+    let lens: Vec<usize> = o.iter().map(|o| o.len()).collect();
+    assert_eq!(lens, [760, 240]);
+    assert_eq!(o[0].seq, Seq(ISS + 1));
+}
+
+#[test]
+fn a_segment_too_long_for_the_way_goes_again_cut() {
+    let mut c = established(false);
+    c.cfg.tlp = false;
+    c.send(&[1u8; 2920]);
+    let o = outs(&mut c, t(100));
+    assert_eq!(o.len(), 2);
+    // Too long for a way of 1000 bytes: both go again, in four.
+    assert!(c.icmp_in_window(ISS + 1));
+    c.path_mss(960, t(110));
+    let o = outs(&mut c, t(110));
+    let lens: Vec<(u32, usize)> = o.iter().map(|o| (o.seq.0 - ISS, o.len())).collect();
+    assert_eq!(lens, [(1, 960), (961, 500), (1461, 960), (2421, 500)]);
+    // Wider is no news.
+    c.path_mss(1400, t(120));
+    assert_eq!(c.send_mss(), 960);
+}

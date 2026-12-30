@@ -58,6 +58,7 @@ use smoltcp::socket::{SocketHandle, TcpSocket, TcpSocketBuffer, TcpState};
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion, Ipv4Address, Ipv6Address};
 
+use super::own::Icmp;
 use super::undelivered::{Undelivered, Undelivered6, LAST_CODE, TOO_BIG6, TOO_LONG, UNREACHABLE};
 use super::{Arrived, Refused, Stack, HEADER_LEN, MESSAGE_MAX, RECORD_LEN};
 
@@ -571,6 +572,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// nothing more is sent it. A connection that is made goes on, and
     /// sends again what was lost.
     pub(super) fn connect_undelivered(&mut self, said: &Undelivered) {
+        if self.own.is_some() {
+            let to = IpEndpoint::new(IpAddress::Ipv4(said.to), said.port);
+            let says = Icmp::of(said);
+            return self.own_icmp(said.local, to, said.seq, says);
+        }
         // Too long for the way is not no way, and a code that means
         // nothing ends nothing (`tcp_v4_err`).
         if said.kind == UNREACHABLE && (said.code == TOO_LONG || said.code > LAST_CODE) {
@@ -585,6 +591,11 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// it ends the connect, unless it was that it is too big for the
     /// way (`tcp_v6_err`).
     pub(super) fn connect_undelivered6(&mut self, said: &Undelivered6) {
+        if self.own.is_some() {
+            let to = IpEndpoint::new(IpAddress::Ipv6(said.to), said.port);
+            let says = Icmp::of6(said);
+            return self.own_icmp(said.local, to, said.seq, says);
+        }
         if said.kind == TOO_BIG6 {
             return;
         }
@@ -1397,8 +1408,11 @@ mod tests {
         let mut wire = Wire::new();
         let (sent, _) = wire.asked(&connect(5, THEIR_IP, 81, 50000, 1000));
         assert_eq!(sent.len(), 1);
-        let says = |wire: &mut Wire, kind: u8, code: u8, local: u16, port: u16| {
-            let said = undelivered_frame(kind, code, IpProtocol::Tcp, local, THEIR_IP, port);
+        // What it quotes is the SYN, from its number on.
+        let iss_of = |syn: &Segment| syn.seq.to_be_bytes();
+        let mut iss = iss_of(&sent[0]);
+        let says = |wire: &mut Wire, kind: u8, code: u8, local: u16, port: u16, at: [u8; 4]| {
+            let said = undelivered_frame_at(kind, code, IpProtocol::Tcp, local, THEIR_IP, port, at);
             wire.window.deliver(wire.stack.device(), 0, &said);
             wire.turn()
         };
@@ -1411,12 +1425,12 @@ mod tests {
             (4, 50000, 81),
             (16, 50000, 81),
         ] {
-            assert_eq!(says(&mut wire, 3, code, local, port), (vec![], vec![]));
+            assert_eq!(says(&mut wire, 3, code, local, port, iss), (vec![], vec![]));
         }
         // No way to the host: it ends, with the type and the code heard,
         // and nothing more is sent.
         assert_eq!(
-            says(&mut wire, 3, 1, 50000, 81),
+            says(&mut wire, 3, 1, 50000, 81, iss),
             (vec![], vec![told(5, EV_FAILED, WHY_UNREACHABLE, &[3, 1])])
         );
         // Said once, and the socket is forgotten.
@@ -1426,15 +1440,16 @@ mod tests {
         assert_eq!(wire.stack.idle_for(Instant::from_millis(wire.ms)), None);
 
         // The time a segment may travel ran out on the way: the same.
-        wire.asked(&connect(5, THEIR_IP, 81, 50000, 1000));
+        let (sent, _) = wire.asked(&connect(5, THEIR_IP, 81, 50000, 1000));
+        iss = iss_of(&sent[0]);
         assert_eq!(
-            says(&mut wire, 11, 0, 50000, 81).1,
+            says(&mut wire, 11, 0, 50000, 81, iss).1,
             [told(5, EV_FAILED, WHY_UNREACHABLE, &[11, 0])]
         );
 
         // A connection that is made is told nothing, and goes on.
         let mut peer = connected(&mut wire, 6, 1000);
-        assert_eq!(says(&mut wire, 3, 1, 50000, 80), (vec![], vec![]));
+        assert_eq!(says(&mut wire, 3, 1, 50000, 80, iss), (vec![], vec![]));
         let (_, events) = wire.hears(&peer.segment(TcpControl::Psh, b"still here"));
         assert_eq!(events, [told(6, EV_BYTES, 0, b"still here")]);
     }

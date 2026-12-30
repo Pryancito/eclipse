@@ -843,6 +843,21 @@ pub(crate) mod testing {
         to: Ipv4Address,
         port: u16,
     ) -> Vec<u8> {
+        // A datagram's length, or a segment's first number: 8, or 8.
+        undelivered_frame_at(kind, code, protocol, local, to, port, [0, 8, 0, 0])
+    }
+
+    /// [`undelivered_frame`] of what quoted `after` behind its ports: of
+    /// a TCP segment, its sequence number.
+    pub fn undelivered_frame_at(
+        kind: u8,
+        code: u8,
+        protocol: IpProtocol,
+        local: u16,
+        to: Ipv4Address,
+        port: u16,
+        after: [u8; 4],
+    ) -> Vec<u8> {
         let ip = Ipv4Repr {
             src_addr: OUR_IP,
             dst_addr: to,
@@ -857,8 +872,7 @@ pub(crate) mod testing {
         );
         quoted[20..22].copy_from_slice(&local.to_be_bytes());
         quoted[22..24].copy_from_slice(&port.to_be_bytes());
-        // A datagram's length, or a segment's first number: 8, or 8.
-        quoted[24..28].copy_from_slice(&[0, 8, 0, 0]);
+        quoted[24..28].copy_from_slice(&after);
         icmp_frame(&undelivered_message(kind, code, &quoted))
     }
 
