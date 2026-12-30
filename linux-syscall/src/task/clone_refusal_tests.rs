@@ -93,23 +93,20 @@ fn the_refusal_names_what_was_asked_for_and_no_more() {
     assert_eq!(clone_namespaces_refused(asked), CloneFlags::NEWNET);
 }
 
-/// Sharing the `SEM_UNDO` list is only implemented together with
-/// `CLONE_THREAD`.
-///
-/// Accepting it as a plain fork answered success and then did a fork: a
-/// child's `semop(.., SEM_UNDO)` was undone when the child exited, where
-/// Linux keeps it until the last of the two does.
+/// The `SEM_UNDO` list is shared by a process too (`clone(CLONE_SYSVSEM)`):
+/// a child's `semop(.., SEM_UNDO)` stays on the list until the last of the
+/// two lets go of it, as on Linux.
 #[test]
-fn sharing_the_undo_list_without_clone_thread_is_refused() {
+fn sharing_the_undo_list_without_clone_thread_is_accepted() {
     let f = CloneFlags::from_bits_truncate(1 << 18);
     assert_eq!(
         f,
         CloneFlags::SYSVSEM,
         "CLONE_SYSVSEM is not the bit this kernel names"
     );
-    assert!(clone_shares_without_thread(f));
+    assert!(!clone_shares_without_thread(f));
     assert!(!clone_shares_without_thread(f | CloneFlags::THREAD));
-    assert_eq!(UNSUPPORTED_CLONE_SHARE, CloneFlags::SYSVSEM);
+    assert_eq!(UNSUPPORTED_CLONE_SHARE, CloneFlags::empty());
 }
 
 /// The memory, the descriptor table, the filesystem information and the

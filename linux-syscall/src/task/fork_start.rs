@@ -37,6 +37,8 @@ pub(super) struct CloneShare {
     files: bool,
     fs: bool,
     sighand: bool,
+    /// `CLONE_SYSVSEM`: the `SEM_UNDO` list.
+    sysvsem: bool,
     /// `CLONE_CLEAR_SIGHAND`: the copy's caught signals go back to default.
     clear_sighand: bool,
 }
@@ -48,6 +50,7 @@ impl CloneShare {
             files: f.contains(CloneFlags::FILES),
             fs: f.contains(CloneFlags::FS),
             sighand: f.contains(CloneFlags::SIGHAND),
+            sysvsem: f.contains(CloneFlags::SYSVSEM),
             clear_sighand: f.contains(CloneFlags::CLEAR_SIGHAND),
         }
     }
@@ -96,6 +99,9 @@ impl Syscall<'_> {
             new_proc.linux().share_signal_actions_of(parent);
         } else if words.share.clear_sighand {
             new_proc.linux().clear_signal_handlers();
+        }
+        if words.share.sysvsem {
+            new_proc.linux().share_undo_list_of(parent);
         }
         if words.share.fs {
             LinuxProcess::join_fs_of(self.zircon_process(), &new_proc);
