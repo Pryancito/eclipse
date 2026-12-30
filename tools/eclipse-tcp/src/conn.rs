@@ -288,6 +288,9 @@ pub struct Conn {
     eor_at: VecDeque<Seq>,
     /// `TCP_CORK`: a segment shorter than the MSS waits for more.
     cork: bool,
+    /// The program closed the socket (`RCV_SHUTDOWN` of `tcp_close`):
+    /// new data is answered with a reset.
+    orphan: bool,
     /// `MSG_MORE` of the sends under way: as the cork, and no PSH.
     more: bool,
     /// What a push takes out whatever the cork (`TCP_NAGLE_PUSH`): the
@@ -396,6 +399,7 @@ impl Conn {
             push_at: VecDeque::new(),
             eor_at: VecDeque::new(),
             cork: false,
+            orphan: false,
             more: false,
             push_through: None,
             fin_queued: false,
@@ -771,6 +775,13 @@ impl Conn {
         if !self.tx.is_empty() {
             self.push_through = Some(self.data_start() + self.tx.len() as u32);
         }
+    }
+
+    /// The program closed the socket, not only its sending side
+    /// (`tcp_close`): the FIN goes, and data that still arrives resets.
+    pub fn close_orphan(&mut self) {
+        self.orphan = true;
+        self.close();
     }
 
     /// The program closed its end: a FIN goes once what it wrote has.
@@ -1282,6 +1293,19 @@ impl Conn {
 
     /// The bytes and the FIN of `seg`, once its ACK was taken.
     fn after_data(&mut self, seg: &Segment, now: Instant) {
+        // `tcp_rcv_state_process`, FIN-WAIT: new data for a socket the
+        // program closed is aborted on (`TCPAbortOnData`) with a reset.
+        if self.orphan
+            && matches!(self.state, State::FinWait1 | State::FinWait2)
+            && !seg.payload.is_empty()
+            && (seg.seq + seg.payload.len() as u32).after(self.rcv_nxt)
+        {
+            self.send_rst_for(seg);
+            self.state = State::Closed;
+            self.events.push(Event::Reset);
+            self.events.push(Event::Closed);
+            return;
+        }
         if !matches!(
             self.state,
             State::Established | State::FinWait1 | State::FinWait2

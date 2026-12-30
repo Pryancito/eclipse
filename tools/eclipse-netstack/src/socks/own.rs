@@ -1120,7 +1120,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         if link.conn.recv_queue() > 0 || link.resets {
             link.conn.abort(when(now));
         } else {
-            link.conn.close();
+            link.conn.close_orphan();
         }
         link.until = Some(now + LINGER);
         own.push_closing(link);

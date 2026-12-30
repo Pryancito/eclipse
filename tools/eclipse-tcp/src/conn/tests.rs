@@ -669,3 +669,19 @@ fn the_cork_holds_short_segments_until_taken_off_or_pushed() {
     assert_eq!((o.len(), o[0].len()), (1, 80));
     assert_eq!(o[0].flags & PSH, 0, "MSG_MORE marks no push");
 }
+
+/// `user_timeout/user_timeout.pkt`: data for a socket the program closed
+/// is answered with a reset.
+#[test]
+fn data_after_the_program_closed_resets() {
+    let mut c = established(false);
+    c.close_orphan();
+    let fin = outs(&mut c, t(100));
+    assert!(fin[0].flags & FIN != 0);
+    c.input(&seg(1, ACK, ISS + 1, 257, Options::default(), b"x"), t(200));
+    let r = outs(&mut c, t(200));
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].flags, RST);
+    assert_eq!(r[0].seq, Seq(ISS + 1));
+    assert_eq!(c.state(), State::Closed);
+}

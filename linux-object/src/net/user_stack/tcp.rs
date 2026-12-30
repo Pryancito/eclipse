@@ -572,7 +572,6 @@ impl StackLink {
             }
             return;
         };
-        let mut say = None;
         let mut refuse = None;
         {
             let mut inner = stream.inner.lock();
@@ -676,11 +675,11 @@ impl StackLink {
                         inner.error = Some(LxError::ECONNRESET);
                         refuse = Some(close_message(sock));
                         stream.sync(&inner, Event::READABLE | Event::WRITABLE | Event::ERROR);
-                    } else if inner.read_closed {
-                        // `shutdown(SHUT_RD)`: taken and thrown away, so
-                        // the peer is not left waiting for room.
-                        say = inner.consumed(bytes.len());
                     } else {
+                        // After `shutdown(SHUT_RD)` too: Linux takes what
+                        // arrives into the queue, and `read` gets it
+                        // (`tcp_recvmsg` copies before it looks at
+                        // `RCV_SHUTDOWN`).
                         inner.queue(bytes);
                         stream.sync(&inner, Event::READABLE);
                     }
@@ -718,9 +717,6 @@ impl StackLink {
                 // finds it: a CREDIT after a reset, a second CONNECTED.
                 _ => {}
             }
-        }
-        if let Some(bytes) = say {
-            self.stream_window(sock, bytes);
         }
         if let Some(close) = refuse {
             let _ = self.tell(close, true);
