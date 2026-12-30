@@ -307,8 +307,11 @@ pub fn ioctl(arg: usize) -> LxResult<usize> {
             }
             let said = UserInPtr::<u8>::from(data + 8).read_array(FEATURE_WORDS * 8)?;
             let word = |at: usize| u32::from_ne_bytes(said[at..at + 4].try_into().unwrap()) as u64;
-            let valid = word(0) | word(8) << 32;
-            let requested = word(4) | word(12) << 32;
+            let (mut valid, mut requested) = (0u64, 0u64);
+            for block in 0..FEATURE_WORDS {
+                valid |= word(block * 8) << (32 * block);
+                requested |= word(block * 8 + 4) << (32 * block);
+            }
             let now = wanted(&name);
             set_wanted(&name, (now & !valid) | (requested & valid));
             Ok(if valid & !CHANGEABLE != 0 {
