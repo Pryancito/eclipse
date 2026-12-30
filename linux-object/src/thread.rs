@@ -1516,10 +1516,11 @@ pub struct LinuxThread {
     /// thread starts in its creator's; a forked child's process is put in
     /// them.
     pub nsproxy: Option<crate::process::NsProxy>,
-    /// Its session keyring (`cred->session_keyring`): `None` until it
-    /// joins one, when its user's is used. A new thread and a forked child
-    /// start with their creator's (`crate::process::keys`).
-    pub session_keyring: Option<Arc<crate::process::keys::Key>>,
+    /// Its keyrings (`cred->session_keyring`, `thread_keyring`,
+    /// `process_keyring`, `jit_keyring`): see
+    /// [`crate::process::keys::ThreadKeys`] for what a new thread, a forked
+    /// child and `execve` keep.
+    pub keys: crate::process::keys::ThreadKeys,
     /// The entries of the pending signals in `signals`: who sent a `kill`,
     /// which child a `SIGCHLD` is about, each `sigqueue` value of a real-time
     /// signal sent more than once. Read by [`Self::take_siginfo`].
@@ -1844,7 +1845,7 @@ impl LinuxThread {
             mempolicy: Default::default(),
             rseq: None,
             nsproxy: None,
-            session_keyring: None,
+            keys: Default::default(),
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
@@ -1916,7 +1917,11 @@ impl LinuxThread {
             } else {
                 None
             },
-            session_keyring: self.session_keyring.clone(),
+            keys: if shares_address_space {
+                self.keys.for_new_thread()
+            } else {
+                self.keys.for_fork()
+            },
             // `dup_task_struct()` copies the whole task, name included, and
             // nothing in `copy_process` resets it: a thread, or a child, is
             // called what its creator is called until it renames itself or
@@ -2021,7 +2026,7 @@ impl LinuxThread {
             rseq,
             // `execve` keeps the task's namespaces.
             nsproxy: _,
-            session_keyring: _,
+            keys,
             // Pending signals survive `execve`, and what went with them too.
             queue: _,
             handling_info: _,
@@ -2042,6 +2047,9 @@ impl LinuxThread {
         *sud = None;
         // `rseq_execve`: the structure was in the image being replaced.
         *rseq = None;
+        // `prepare_exec_creds`: the thread and process keyrings go, the
+        // session keyring stays.
+        keys.reset_for_exec();
 
         // `mm_release()`: the address the kernel writes a 0 into, and
         // futex-wakes, when this thread dies. It points into the image being
@@ -2376,7 +2384,7 @@ mod signal_delivery_tests {
             mempolicy: Default::default(),
             rseq: None,
             nsproxy: None,
-            session_keyring: None,
+            keys: Default::default(),
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
@@ -3092,7 +3100,7 @@ mod clone_inheritance_tests {
             mempolicy: Default::default(),
             rseq: None,
             nsproxy: None,
-            session_keyring: None,
+            keys: Default::default(),
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,

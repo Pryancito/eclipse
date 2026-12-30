@@ -181,6 +181,12 @@ pub enum LxError {
     /// Required key not available -- an encrypted file or directory whose
     /// key has not been added (fscrypt).
     ENOKEY = 126,
+    /// Key has expired
+    EKEYEXPIRED = 127,
+    /// Key has been revoked
+    EKEYREVOKED = 128,
+    /// Key was rejected by service
+    EKEYREJECTED = 129,
     /// Operation already in progress
     EALREADY = 114,
     /// Stale file handle -- the handle was valid and the object it named is
@@ -274,6 +280,9 @@ impl LxError {
             89 => EDESTADDRREQ,
             90 => EMSGSIZE,
             126 => ENOKEY,
+            127 => EKEYEXPIRED,
+            128 => EKEYREVOKED,
+            129 => EKEYREJECTED,
             114 => EALREADY,
             116 => ESTALE,
             122 => EDQUOT,
@@ -362,6 +371,9 @@ impl fmt::Display for LxError {
             EMSGSIZE => "Message too long",
             EALREADY => "Operation already in progress",
             ENOKEY => "Required key not available",
+            EKEYEXPIRED => "Key has expired",
+            EKEYREVOKED => "Key has been revoked",
+            EKEYREJECTED => "Key was rejected by service",
             EREMOTE => "Object is remote",
             ESTALE => "Stale file handle",
             EDQUOT => "Quota exceeded",
@@ -510,7 +522,7 @@ mod errno_tests {
     /// difference between a socket that is connected and one that is not --
     /// passed every test of `linux-object` and of `linux-syscall`. So did
     /// swapping `EADDRINUSE` with `EADDRNOTAVAIL`.
-    const EVERY_ERRNO: [(LxError, isize); 78] = [
+    const EVERY_ERRNO: [(LxError, isize); 81] = [
         (LxError::EUNDEF, 0),
         (LxError::EPERM, 1),
         (LxError::ENOENT, 2),
@@ -589,6 +601,9 @@ mod errno_tests {
         (LxError::ESTALE, 116),
         (LxError::EDQUOT, 122),
         (LxError::ENOKEY, 126),
+        (LxError::EKEYEXPIRED, 127),
+        (LxError::EKEYREVOKED, 128),
+        (LxError::EKEYREJECTED, 129),
     ];
 
     #[test]
@@ -685,13 +700,16 @@ mod errno_tests {
                 | LxError::EINPROGRESS
                 | LxError::ESTALE
                 | LxError::EDQUOT
-                | LxError::ENOKEY => true,
+                | LxError::ENOKEY
+                | LxError::EKEYEXPIRED
+                | LxError::EKEYREVOKED
+                | LxError::EKEYREJECTED => true,
             };
             assert!(named, "{:?}", err);
         }
         assert_eq!(
             EVERY_ERRNO.len(),
-            78,
+            81,
             "an error was added to EVERY_ERRNO without a number of its own"
         );
     }

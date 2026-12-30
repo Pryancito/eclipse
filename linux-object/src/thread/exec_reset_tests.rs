@@ -42,7 +42,7 @@ fn a_thread_in_full_swing() -> LinuxThread {
         mempolicy: Default::default(),
         rseq: None,
         nsproxy: None,
-        session_keyring: None,
+        keys: Default::default(),
         queue: SigQueue::default(),
         handling_info: SigInfo::default(),
         restart_sleep: None,
