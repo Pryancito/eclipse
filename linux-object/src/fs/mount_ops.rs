@@ -704,7 +704,9 @@ fn mount_fs_in(
         fs
     };
     let opts = match &btrfs_opts {
-        Some((o, rest)) => build_options_string(flags, &super::btrfs_opts::line_words(&fs, o, rest)),
+        Some((o, rest)) => {
+            build_options_string(flags, &super::btrfs_opts::line_words(&fs, o, rest))
+        }
         None => build_options_string(flags, data),
     };
     let (fs, state) = prepare_fs(fs, flags, data);

@@ -192,11 +192,14 @@ pub fn btrfs_send_begin(
         }
         let flags = flags & !btrfs::fs::send::SEND_FLAG_VERSION;
         let root = btrfs::ino_root(ino);
-        let stream = super::btrfs_mount::with_volume(&*inode, |fs| {
-            fs.send_begin(root, parent, flags)
+        let stream =
+            super::btrfs_mount::with_volume(&*inode, |fs| fs.send_begin(root, parent, flags))
+                .ok_or(LxError::EIO)?
+                .map_err(|e| LxError::from_errno(shared::errno(e)))?;
+        Ok(BtrfsSend {
+            inode: inode.clone(),
+            stream,
+            fd,
         })
-        .ok_or(LxError::EIO)?
-        .map_err(|e| LxError::from_errno(shared::errno(e)))?;
-        Ok(BtrfsSend { inode: inode.clone(), stream, fd })
     })())
 }

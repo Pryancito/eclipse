@@ -30,8 +30,11 @@ impl Btrfs {
         if name != PROP_COMPRESSION {
             return Err(Error::Invalid);
         }
-        let new =
-            if value.is_empty() { 0 } else { compression_flags(value).ok_or(Error::Invalid)? };
+        let new = if value.is_empty() {
+            0
+        } else {
+            compression_flags(value).ok_or(Error::Invalid)?
+        };
         let inode = self.read_inode(ino)?;
         if !matches!(inode.kind(), FileKind::Regular | FileKind::Dir) {
             return Err(Error::Invalid);

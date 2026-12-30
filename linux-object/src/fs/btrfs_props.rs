@@ -22,7 +22,11 @@ pub enum PropRequest<'a> {
 ///
 /// `name` (a `btrfs.` one) of `inode`: `Some(value)` for a get, `None`
 /// once set or removed. Whether the caller may change it is the caller's.
-pub fn btrfs_prop(inode: &Arc<dyn INode>, name: &str, req: PropRequest<'_>) -> LxResult<Option<Vec<u8>>> {
+pub fn btrfs_prop(
+    inode: &Arc<dyn INode>,
+    name: &str,
+    req: PropRequest<'_>,
+) -> LxResult<Option<Vec<u8>>> {
     let (_, ino) = super::btrfs_mount::btrfs_of(inode).ok_or(LxError::EOPNOTSUPP)?;
     let errno = |e| LxError::from(super::btrfs_mount::map_err(e));
     super::btrfs_mount::with_volume(&**inode, |fs| match req {
@@ -30,12 +34,17 @@ pub fn btrfs_prop(inode: &Arc<dyn INode>, name: &str, req: PropRequest<'_>) -> L
             Some(v) => Ok(Some(v)),
             None => Err(LxError::ENODATA),
         },
-        PropRequest::Set(v) => fs.set_prop(ino, name.as_bytes(), v).map(|()| None).map_err(errno),
+        PropRequest::Set(v) => fs
+            .set_prop(ino, name.as_bytes(), v)
+            .map(|()| None)
+            .map_err(errno),
         PropRequest::Remove => {
             if fs.get_xattr(ino, name.as_bytes()).map_err(errno)?.is_none() {
                 return Err(LxError::ENODATA);
             }
-            fs.set_prop(ino, name.as_bytes(), b"").map(|()| None).map_err(errno)
+            fs.set_prop(ino, name.as_bytes(), b"")
+                .map(|()| None)
+                .map_err(errno)
         }
     })
     .unwrap_or(Err(LxError::EIO))

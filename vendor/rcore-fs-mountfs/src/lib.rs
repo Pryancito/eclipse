@@ -588,9 +588,10 @@ impl MNode {
     fn is_mountpoint_root(&self) -> bool {
         // An inode number need not tell inodes apart (a btrfs's subvolumes
         // each have a top directory 256): what the inode says it is does.
-        if let (Some(root), Some(here)) =
-            (self.inode.fs().root_inode().node_identity(), self.inode.node_identity())
-        {
+        if let (Some(root), Some(here)) = (
+            self.inode.fs().root_inode().node_identity(),
+            self.inode.node_identity(),
+        ) {
             return root == here;
         }
         match (

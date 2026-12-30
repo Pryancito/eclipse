@@ -342,13 +342,14 @@ impl Btrfs {
     /// The name subvolume `id` has in its parent directory.
     fn send_subvol_name(&mut self, id: u64) -> Result<Vec<u8>> {
         let mut name = None;
-        self.tree().iter_from(ROOT_TREE, Key::new(id, ROOT_BACKREF_KEY, 0), |k, d| {
-            if k.objectid == id && k.item_type == ROOT_BACKREF_KEY && d.len() >= 18 {
-                let n = get_u16(d, 16) as usize;
-                name = d.get(18..18 + n).map(|s| s.to_vec());
-            }
-            Ok(false)
-        })?;
+        self.tree()
+            .iter_from(ROOT_TREE, Key::new(id, ROOT_BACKREF_KEY, 0), |k, d| {
+                if k.objectid == id && k.item_type == ROOT_BACKREF_KEY && d.len() >= 18 {
+                    let n = get_u16(d, 16) as usize;
+                    name = d.get(18..18 + n).map(|s| s.to_vec());
+                }
+                Ok(false)
+            })?;
         Ok(name.unwrap_or_default())
     }
 
@@ -455,7 +456,11 @@ impl Btrfs {
                 for (off, bytenr, eoff, len) in
                     regular_extents(&self.send_items(p, ino, EXTENT_DATA_KEY)?)
                 {
-                    clones.at.entry(bytenr).or_default().push((true, ino, off, eoff, len, i.size));
+                    clones
+                        .at
+                        .entry(bytenr)
+                        .or_default()
+                        .push((true, ino, off, eoff, len, i.size));
                 }
             }
         }
@@ -530,7 +535,10 @@ impl Btrfs {
                 let from = names.path(k);
                 let to_name = orphan_name(ino, oi.generation);
                 let to = names.path_of(FIRST_FREE_OBJECTID, &to_name);
-                push(ops, Cmd::new(C_RENAME).path(A_PATH, &from).path(A_PATH_TO, &to));
+                push(
+                    ops,
+                    Cmd::new(C_RENAME).path(A_PATH, &from).path(A_PATH_TO, &to),
+                );
                 let r = names.refs.entry(k).or_default();
                 r.retain(|x| !gone.contains(x));
                 // The orphan name goes first: it is the one paths use.
@@ -608,7 +616,10 @@ impl Btrfs {
                     if kind == S_IFREG && flags & SEND_FLAG_NO_FILE_DATA == 0 {
                         self.send_data(root, ino, i.size, &path, &names, clones, ops)?;
                         if i.size > 0 {
-                            push(ops, Cmd::new(C_TRUNCATE).path(A_PATH, &path).u64(A_SIZE, i.size));
+                            push(
+                                ops,
+                                Cmd::new(C_TRUNCATE).path(A_PATH, &path).u64(A_SIZE, i.size),
+                            );
                         }
                     }
                     for (n, v) in self.send_xattrs(root, ino)? {
@@ -630,14 +641,18 @@ impl Btrfs {
                         if orphaned {
                             push(
                                 ops,
-                                Cmd::new(C_RENAME).path(A_PATH, &from).path(A_PATH_TO, &path),
+                                Cmd::new(C_RENAME)
+                                    .path(A_PATH, &from)
+                                    .path(A_PATH_TO, &path),
                             );
                             orphans.retain(|o| o.0 != ino);
                             names.refs.insert(ino, alloc::vec![r]);
                         } else {
                             push(
                                 ops,
-                                Cmd::new(C_LINK).path(A_PATH, &path).path(A_PATH_LINK, &from),
+                                Cmd::new(C_LINK)
+                                    .path(A_PATH, &path)
+                                    .path(A_PATH_LINK, &from),
                             );
                             names.refs.entry(ino).or_default().push(r);
                         }
@@ -715,7 +730,9 @@ impl Btrfs {
         // 4. Owner, mode, times: children before their directory.
         for &ino in order.iter().rev() {
             let i = &now[&ino];
-            let o = old.get(&ino).filter(|_| kept(ino) && !created.contains(&ino));
+            let o = old
+                .get(&ino)
+                .filter(|_| kept(ino) && !created.contains(&ino));
             let path = names.path(ino);
             let link = i.mode & S_IFMT == S_IFLNK;
             if o.is_none_or(|o| o.uid != i.uid || o.gid != i.gid) {
@@ -730,7 +747,9 @@ impl Btrfs {
             if !link && o.is_none_or(|o| o.mode != i.mode || o.uid != i.uid || o.gid != i.gid) {
                 push(
                     ops,
-                    Cmd::new(C_CHMOD).path(A_PATH, &path).u64(A_MODE, (i.mode & 0o7777) as u64),
+                    Cmd::new(C_CHMOD)
+                        .path(A_PATH, &path)
+                        .u64(A_MODE, (i.mode & 0o7777) as u64),
                 );
             }
             // A name in or out of a directory, or of the inode itself,
@@ -780,13 +799,19 @@ impl Btrfs {
             let b = self.send_items(root, ino, EXTENT_DATA_KEY)?;
             if a != b && flags & SEND_FLAG_NO_FILE_DATA == 0 {
                 ops.push_back(Op::Cmd(
-                    Cmd::new(C_TRUNCATE).path(A_PATH, &path).u64(A_SIZE, 0).finish(),
+                    Cmd::new(C_TRUNCATE)
+                        .path(A_PATH, &path)
+                        .u64(A_SIZE, 0)
+                        .finish(),
                 ));
                 self.send_data(root, ino, i.size, &path, names, clones, ops)?;
             }
             if a != b || o.size != i.size {
                 ops.push_back(Op::Cmd(
-                    Cmd::new(C_TRUNCATE).path(A_PATH, &path).u64(A_SIZE, i.size).finish(),
+                    Cmd::new(C_TRUNCATE)
+                        .path(A_PATH, &path)
+                        .u64(A_SIZE, i.size)
+                        .finish(),
                 ));
             }
         }
@@ -806,7 +831,10 @@ impl Btrfs {
         for n in xa.keys() {
             if !xb.contains_key(n) {
                 ops.push_back(Op::Cmd(
-                    Cmd::new(C_REMOVE_XATTR).path(A_PATH, &path).attr(A_XATTR_NAME, n).finish(),
+                    Cmd::new(C_REMOVE_XATTR)
+                        .path(A_PATH, &path)
+                        .attr(A_XATTR_NAME, n)
+                        .finish(),
                 ));
             }
         }
@@ -831,7 +859,12 @@ impl Btrfs {
         let mut ranges: Vec<(u64, u64)> = Vec::new();
         let flush = |ranges: &mut Vec<(u64, u64)>, ops: &mut VecDeque<Op>| {
             for (off, end) in ranges.drain(..) {
-                ops.push_back(Op::Data { path: path.to_vec(), handle, off, end });
+                ops.push_back(Op::Data {
+                    path: path.to_vec(),
+                    handle,
+                    off,
+                    end,
+                });
             }
         };
         for (k, d) in &items {
@@ -868,7 +901,10 @@ impl Btrfs {
                     };
                     flush(&mut ranges, ops);
                     ops.push_back(Op::Cmd(
-                        c.path(A_PATH, path).u64(A_FILE_OFFSET, at).u64(A_CLONE_LEN, n).finish(),
+                        c.path(A_PATH, path)
+                            .u64(A_FILE_OFFSET, at)
+                            .u64(A_CLONE_LEN, n)
+                            .finish(),
                     ));
                     at += n;
                 }
@@ -965,7 +1001,12 @@ impl Btrfs {
             };
             match op {
                 Op::Cmd(c) => out.extend_from_slice(&c),
-                Op::Data { path, handle, off, end } => {
+                Op::Data {
+                    path,
+                    handle,
+                    off,
+                    end,
+                } => {
                     let n = ((end - off) as usize).min(SEND_READ_SIZE);
                     let got = self.read(handle, off, &mut buf[..n])?;
                     if got > 0 && buf[..got].iter().any(|&b| b != 0) {
@@ -977,7 +1018,12 @@ impl Btrfs {
                     }
                     let next = off + got.max(1) as u64;
                     if got > 0 && next < end {
-                        s.ops.push_front(Op::Data { path, handle, off: next, end });
+                        s.ops.push_front(Op::Data {
+                            path,
+                            handle,
+                            off: next,
+                            end,
+                        });
                     }
                 }
             }

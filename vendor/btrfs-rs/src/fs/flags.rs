@@ -38,7 +38,10 @@ impl Btrfs {
         // `chattr +c` is the `btrfs.compression` property too, set to the
         // mount's compression (zlib if none); `-c` or `+m` takes it away
         // (`btrfs_fileattr_set`: btrfs/059).
-        if matches!(inode.kind(), crate::FileKind::Regular | crate::FileKind::Dir) {
+        if matches!(
+            inode.kind(),
+            crate::FileKind::Regular | crate::FileKind::Dir
+        ) {
             let prop = super::props::PROP_COMPRESSION;
             if inode.flags & INODE_COMPRESS != 0 && inode.flags & INODE_NOCOMPRESS == 0 {
                 let name: &[u8] = match self.compression().map(|c| c.kind) {

@@ -16,8 +16,8 @@ pub mod compress;
 mod defrag;
 mod flags;
 mod inline;
-pub mod props;
 mod prealloc;
+pub mod props;
 mod reflink;
 pub mod send;
 mod shift;
@@ -361,7 +361,12 @@ impl Btrfs {
     /// mounts of the device makes it another volume.
     pub fn device_superblock_is_ours(&self) -> bool {
         let mut raw = alloc::vec![0u8; SUPERBLOCK_SIZE];
-        if self.vol.dev.read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw).is_err() {
+        if self
+            .vol
+            .dev
+            .read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw)
+            .is_err()
+        {
             return false;
         }
         let disk = Superblock { raw };
@@ -470,7 +475,11 @@ impl Btrfs {
     /// was not written is dropped.
     fn still_on_device(&mut self) -> Result<()> {
         let mut raw = alloc::vec![0u8; SUPERBLOCK_SIZE];
-        let ours = self.vol.dev.read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw).is_ok()
+        let ours = self
+            .vol
+            .dev
+            .read_fresh(SUPERBLOCK_OFFSETS[0], &mut raw)
+            .is_ok()
             && Superblock { raw }.fsid() == self.vol.sb.fsid();
         if ours {
             return Ok(());
@@ -1301,9 +1310,7 @@ impl Btrfs {
                         Err(e) => Err(e),
                     }
                 }
-                Some(existing) if existing.len() + ref_entry.len() > room => {
-                    Err(Error::Invalid)
-                }
+                Some(existing) if existing.len() + ref_entry.len() > room => Err(Error::Invalid),
                 Some(existing) => {
                     let mut grown = existing.clone();
                     grown.extend_from_slice(&ref_entry);
@@ -1462,14 +1469,22 @@ impl Btrfs {
         // Without checksums (this driver writes in place), but not
         // NODATACOW: that one is `chattr +C`, the user's to set, and what
         // `lsattr` shows as `C` (btrfs/264).
-        let flags = if kind == FileKind::Regular { INODE_NODATASUM } else { 0 };
+        let flags = if kind == FileKind::Regular {
+            INODE_NODATASUM
+        } else {
+            0
+        };
         // What the directory says of compression and of copy-on-write, its
         // files and directories say too (Linux's `btrfs_inherit_iflags`).
         let flags = flags | parent.flags & (flags::INODE_COMPRESS | flags::INODE_NOCOMPRESS);
         let flags = if parent.flags & INODE_NODATACOW != 0 {
             flags
                 | INODE_NODATACOW
-                | if kind == FileKind::Regular { INODE_NODATASUM } else { 0 }
+                | if kind == FileKind::Regular {
+                    INODE_NODATASUM
+                } else {
+                    0
+                }
         } else {
             flags
         };

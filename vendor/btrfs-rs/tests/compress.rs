@@ -38,27 +38,44 @@ fn mkfs(name: &str) -> Tmp {
     let f = fs::File::create(&p.0).unwrap();
     f.set_len(512 << 20).unwrap();
     drop(f);
-    let out = Command::new("mkfs.btrfs").arg("-q").arg(&p.0).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("mkfs.btrfs")
+        .arg("-q")
+        .arg(&p.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     p
 }
 
 fn mount(img: &Path) -> Btrfs {
-    let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)
+        .unwrap();
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(f).unwrap());
     Btrfs::mount(dev, false).unwrap()
 }
 
 fn progs(args: &[&str], img: &Path) -> String {
     let out = Command::new("btrfs").args(args).arg(img).output().unwrap();
-    let text =
-        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(out.status.success(), "btrfs {args:?}: {text}");
     text
 }
 
 fn compressible(n: usize, seed: u8) -> Vec<u8> {
-    (0..n).map(|i| b"the quick brown fox "[(i / 7) % 20].wrapping_add(seed)).collect()
+    (0..n)
+        .map(|i| b"the quick brown fox "[(i / 7) % 20].wrapping_add(seed))
+        .collect()
 }
 
 fn read_all(fs: &mut Btrfs, ino: u64) -> Vec<u8> {
@@ -113,7 +130,12 @@ fn compress_mount_option_writes_zlib_extents_linux_reads() {
     progs(&["check", "--readonly", "--check-data-csum"], &img.0);
     let out = tmp("restore");
     fs::create_dir_all(&out.0).unwrap();
-    let r = Command::new("btrfs").args(["restore", "-i"]).arg(&img.0).arg(&out.0).output().unwrap();
+    let r = Command::new("btrfs")
+        .args(["restore", "-i"])
+        .arg(&img.0)
+        .arg(&out.0)
+        .output()
+        .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     let mut want = a.clone();
     want[200_000..200_021].copy_from_slice(b"PATCHED IN THE MIDDLE");
@@ -134,21 +156,35 @@ fn compression_property_is_validated_inherited_and_compresses() {
         let top = fs.root_ino();
         let d = fs.create(top, "d", FileKind::Dir, 0o755, 0).unwrap();
         for bad in [&b"foo"[..], b"lz", b"zli", b"zst", b"zl:9"] {
-            assert!(matches!(fs.set_prop(d, b"btrfs.compression", bad), Err(Error::Invalid)));
+            assert!(matches!(
+                fs.set_prop(d, b"btrfs.compression", bad),
+                Err(Error::Invalid)
+            ));
         }
-        assert!(matches!(fs.set_prop(d, b"btrfs.nothing", b"zlib"), Err(Error::Invalid)));
+        assert!(matches!(
+            fs.set_prop(d, b"btrfs.nothing", b"zlib"),
+            Err(Error::Invalid)
+        ));
         fs.set_prop(d, b"btrfs.compression", b"lzo").unwrap();
         fs.set_prop(d, b"btrfs.compression", b"zlib:3").unwrap();
         fs.set_prop(d, b"btrfs.compression", b"lzo").unwrap();
         let sub = fs.create(d, "sub", FileKind::Dir, 0o755, 0).unwrap();
         let f = fs.create(sub, "f", FileKind::Regular, 0o644, 0).unwrap();
-        assert_eq!(fs.get_xattr(f, b"btrfs.compression").unwrap().as_deref(), Some(&b"lzo"[..]));
+        assert_eq!(
+            fs.get_xattr(f, b"btrfs.compression").unwrap().as_deref(),
+            Some(&b"lzo"[..])
+        );
         let sv = fs.subvol_create(d, "sv").unwrap();
         let svr = fs.subvol_root_ino(sv);
-        assert_eq!(fs.get_xattr(svr, b"btrfs.compression").unwrap().as_deref(), Some(&b"lzo"[..]));
+        assert_eq!(
+            fs.get_xattr(svr, b"btrfs.compression").unwrap().as_deref(),
+            Some(&b"lzo"[..])
+        );
         fs.write(f, 0, &data).unwrap();
         // Nobody asked for the top directory: written as before.
-        let plain = fs.create(top, "plain", FileKind::Regular, 0o644, 0).unwrap();
+        let plain = fs
+            .create(top, "plain", FileKind::Regular, 0o644, 0)
+            .unwrap();
         fs.write(plain, 0, &data).unwrap();
         fs.set_prop(d, b"btrfs.compression", b"").unwrap();
         assert_eq!(fs.get_xattr(d, b"btrfs.compression").unwrap(), None);
@@ -158,7 +194,9 @@ fn compression_property_is_validated_inherited_and_compresses() {
     let n = zlib_items(&img.0);
     assert!(n >= 4 && n <= 4, "zlib items {n}: only f's 4 pieces");
     progs(&["check", "--readonly", "--check-data-csum"], &img.0);
-    let props = Command::new("btrfs").args(["property", "get", "-t", "f"]).output();
+    let props = Command::new("btrfs")
+        .args(["property", "get", "-t", "f"])
+        .output();
     let _ = props;
 }
 
@@ -178,7 +216,9 @@ fn forced_write_then_falloc_then_truncate_checks() {
             force: true,
         }));
         let top = fs.root_ino();
-        let f = fs.create(top, "foobar", FileKind::Regular, 0o644, 0).unwrap();
+        let f = fs
+            .create(top, "foobar", FileKind::Regular, 0o644, 0)
+            .unwrap();
         fs.write(f, 266978, &vec![6u8; 18670]).unwrap();
         if std::env::var("STEP").map_or(true, |v| v != "1") {
             fs.fallocate(f, 26450, 665194, false).unwrap();
@@ -188,7 +228,11 @@ fn forced_write_then_falloc_then_truncate_checks() {
         }
         fs.sync().unwrap();
     }
-    let out = Command::new("btrfs").args(["check", "--readonly"]).arg(&img.0).output().unwrap();
+    let out = Command::new("btrfs")
+        .args(["check", "--readonly"])
+        .arg(&img.0)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}{}",
@@ -232,9 +276,17 @@ fn forced_writes_split_extents_read_back() {
     progs(&["check", "--readonly", "--check-data-csum"], &img.0);
     let out = tmp("split-restore");
     fs::create_dir_all(&out.0).unwrap();
-    let r = Command::new("btrfs").args(["restore"]).arg(&img.0).arg(&out.0).output().unwrap();
+    let r = Command::new("btrfs")
+        .args(["restore"])
+        .arg(&img.0)
+        .arg(&out.0)
+        .output()
+        .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
-    assert!(fs::read(out.0.join("foo")).unwrap() == want, "restored data differs");
+    assert!(
+        fs::read(out.0.join("foo")).unwrap() == want,
+        "restored data differs"
+    );
 }
 
 /// A volume still alive after a `mkfs` over its device writes nothing more
@@ -250,7 +302,11 @@ fn a_volume_whose_device_was_reformatted_writes_nothing() {
     let f = old.create(top, "f", FileKind::Regular, 0o644, 0).unwrap();
     old.write(f, 0, b"before").unwrap();
     old.sync().unwrap();
-    let out = Command::new("mkfs.btrfs").args(["-q", "-f"]).arg(&img.0).output().unwrap();
+    let out = Command::new("mkfs.btrfs")
+        .args(["-q", "-f"])
+        .arg(&img.0)
+        .output()
+        .unwrap();
     assert!(out.status.success());
     for i in 0..64u64 {
         let _ = old.create(top, &format!("late{i}"), FileKind::Regular, 0o644, 0);
@@ -275,9 +331,15 @@ fn chattr_c_sets_the_compression_property() {
     let d = fs.create(top, "testdir", FileKind::Dir, 0o755, 0).unwrap();
     let fl = fs.inode_flags(d).unwrap();
     fs.set_inode_flags(d, fl | INODE_COMPRESS).unwrap();
-    assert_eq!(fs.get_xattr(d, b"btrfs.compression").unwrap().as_deref(), Some(&b"zlib"[..]));
+    assert_eq!(
+        fs.get_xattr(d, b"btrfs.compression").unwrap().as_deref(),
+        Some(&b"zlib"[..])
+    );
     let f1 = fs.create(d, "file1", FileKind::Regular, 0o644, 0).unwrap();
-    assert_eq!(fs.get_xattr(f1, b"btrfs.compression").unwrap().as_deref(), Some(&b"zlib"[..]));
+    assert_eq!(
+        fs.get_xattr(f1, b"btrfs.compression").unwrap().as_deref(),
+        Some(&b"zlib"[..])
+    );
     let fl = fs.inode_flags(d).unwrap();
     fs.set_inode_flags(d, fl & !INODE_COMPRESS).unwrap();
     assert_eq!(fs.get_xattr(d, b"btrfs.compression").unwrap(), None);

@@ -28,7 +28,11 @@ pub struct Compression {
 /// zlib's level for one asked for: 3 by default (Linux's), at most 9.
 fn zlib_level(c: Option<Compression>) -> u8 {
     match c {
-        Some(Compression { kind: COMPRESS_ZLIB, level, .. }) if level > 0 => level.min(9),
+        Some(Compression {
+            kind: COMPRESS_ZLIB,
+            level,
+            ..
+        }) if level > 0 => level.min(9),
         _ => 3,
     }
 }
@@ -169,7 +173,8 @@ impl Btrfs {
             };
             self.vol.write_logical(bytenr, &out)?;
             self.insert_csums(bytenr, &out)?;
-            self.alloc.note_data_extent(bytenr, dlen, rt(ino), ob(ino), pos);
+            self.alloc
+                .note_data_extent(bytenr, dlen, rt(ino), ob(ino), pos);
             {
                 let mut t = self.tree();
                 t.insert(rt(ino), Key::new(ob(ino), EXTENT_DATA_KEY, pos), &item)?;

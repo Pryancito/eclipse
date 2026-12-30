@@ -206,12 +206,12 @@ mod ino {
     pub const DM_DEV: usize = 0x24000;
 }
 
+/// What `/sys/fs/btrfs/features` lists besides `verity`.
+mod btrfs;
 /// `/sys/block/dm-N`.
 mod dm;
 /// `/sys/kernel/mm/hugepages`.
 mod hugepages;
-/// What `/sys/fs/btrfs/features` lists besides `verity`.
-mod btrfs;
 /// `/sys/block/loopN`.
 mod loopdev;
 

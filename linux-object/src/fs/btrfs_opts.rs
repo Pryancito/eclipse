@@ -131,7 +131,10 @@ fn parse_compress(v: Option<&str>, force: bool) -> LxResult<Option<Compression>>
 }
 
 fn number<T: core::str::FromStr>(v: Option<&str>) -> LxResult<T> {
-    v.ok_or(LxError::EINVAL)?.trim().parse().map_err(|_| LxError::EINVAL)
+    v.ok_or(LxError::EINVAL)?
+        .trim()
+        .parse()
+        .map_err(|_| LxError::EINVAL)
 }
 
 /// A size as `memparse` reads it: digits and an optional k/m/g.
@@ -318,7 +321,11 @@ impl BtrfsOpts {
             put(&format!("thread_pool={}", n));
         }
         if let Some(c) = self.compress {
-            let word = if c.force { "compress-force" } else { "compress" };
+            let word = if c.force {
+                "compress-force"
+            } else {
+                "compress"
+            };
             put(&match c.kind {
                 COMPRESS_LZO => format!("{}=lzo", word),
                 COMPRESS_ZSTD => format!("{}=zstd:{}", word, c.level),
@@ -364,7 +371,11 @@ impl BtrfsOpts {
         if self.noacl {
             put("noacl");
         }
-        put(if self.nospace_cache { "nospace_cache" } else { "space_cache=v2" });
+        put(if self.nospace_cache {
+            "nospace_cache"
+        } else {
+            "space_cache=v2"
+        });
         for (on, name) in [
             (self.rescan_uuid_tree, "rescan_uuid_tree"),
             (self.clear_cache, "clear_cache"),
@@ -408,20 +419,36 @@ mod tests {
         assert_eq!(shown("compress"), "compress=zlib:3,space_cache=v2");
         assert_eq!(shown("compress=zlib:20"), "compress=zlib:9,space_cache=v2");
         assert_eq!(shown("compress=zstd:16"), "compress=zstd:15,space_cache=v2");
-        assert_eq!(shown("compress-force=lzo"), "compress-force=lzo,space_cache=v2");
+        assert_eq!(
+            shown("compress-force=lzo"),
+            "compress-force=lzo,space_cache=v2"
+        );
         assert_eq!(shown("compress=no"), "space_cache=v2");
         assert_eq!(shown("nodatacow"), "nodatasum,nodatacow,space_cache=v2");
         assert_eq!(shown("nodatacow,datasum"), "space_cache=v2");
-        assert_eq!(shown("compress-force,nodatacow"), "nodatasum,nodatacow,space_cache=v2");
+        assert_eq!(
+            shown("compress-force,nodatacow"),
+            "nodatasum,nodatacow,space_cache=v2"
+        );
         assert_eq!(shown("commit=0"), "space_cache=v2");
         assert_eq!(shown("max_inline=2048"), "space_cache=v2");
         assert_eq!(shown("ssd_spread"), "ssd_spread,space_cache=v2");
         assert_eq!(shown("discard=sync"), "discard,space_cache=v2");
         assert_eq!(shown("acl,barrier"), "space_cache=v2");
-        for bad in ["compress=invalid", "commit=-10", "thread_pool=0", "fatal_errors=pani", "discard=x", "fragment=all", "rescue=invalid"] {
+        for bad in [
+            "compress=invalid",
+            "commit=-10",
+            "thread_pool=0",
+            "fatal_errors=pani",
+            "discard=x",
+            "fragment=all",
+            "rescue=invalid",
+        ] {
             assert!(BtrfsOpts::default().apply(bad, false).is_err(), "{}", bad);
         }
-        assert!(BtrfsOpts::default().apply("rescue=nologreplay", false).is_err());
+        assert!(BtrfsOpts::default()
+            .apply("rescue=nologreplay", false)
+            .is_err());
         let mut o = BtrfsOpts::default();
         o.apply("rescue=nologreplay", true).unwrap();
         assert_eq!(o.show(), "rescue=nologreplay,space_cache=v2");

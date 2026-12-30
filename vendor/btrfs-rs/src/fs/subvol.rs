@@ -764,13 +764,16 @@ impl Btrfs {
                 break;
             }
             let mut found = None;
-            self.tree().iter_from(ROOT_TREE, Key::new(cur, ROOT_BACKREF_KEY, 0), |k, d| {
-                if k.objectid == cur && k.item_type == ROOT_BACKREF_KEY && d.len() >= 18 {
-                    let n = get_u16(d, 16) as usize;
-                    found = d.get(18..18 + n).map(|name| (k.offset, get_u64(d, 0), name.to_vec()));
-                }
-                Ok(false)
-            })?;
+            self.tree()
+                .iter_from(ROOT_TREE, Key::new(cur, ROOT_BACKREF_KEY, 0), |k, d| {
+                    if k.objectid == cur && k.item_type == ROOT_BACKREF_KEY && d.len() >= 18 {
+                        let n = get_u16(d, 16) as usize;
+                        found = d
+                            .get(18..18 + n)
+                            .map(|name| (k.offset, get_u64(d, 0), name.to_vec()));
+                    }
+                    Ok(false)
+                })?;
             let (parent, dirid, name) = found.ok_or(Error::NotFound)?;
             let dir = self.path_in_subvol(ino_handle(parent, dirid))?;
             parts.push(alloc::format!("{}{}", dir, String::from_utf8_lossy(&name)));

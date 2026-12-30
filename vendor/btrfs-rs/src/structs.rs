@@ -911,7 +911,12 @@ pub fn parse_inode_extrefs(b: &[u8]) -> Vec<(core::ops::Range<usize>, u64, u64, 
         if off + 18 + n > b.len() {
             break;
         }
-        out.push((off..off + 18 + n, get_u64(b, off), get_u64(b, off + 8), b[off + 18..off + 18 + n].to_vec()));
+        out.push((
+            off..off + 18 + n,
+            get_u64(b, off),
+            get_u64(b, off + 8),
+            b[off + 18..off + 18 + n].to_vec(),
+        ));
         off += 18 + n;
     }
     out

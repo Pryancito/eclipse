@@ -64,6 +64,8 @@ mod tests {
         assert_eq!(read("fs/btrfs/features/verity"), "0\n");
         assert_eq!(read("fs/btrfs/features/send_stream_version"), "1\n");
         assert!(SYS_ROOT.lookup("fs/btrfs/features/raid56").is_err());
-        assert!(SYS_ROOT.lookup("fs/btrfs/features/block_group_tree").is_err());
+        assert!(SYS_ROOT
+            .lookup("fs/btrfs/features/block_group_tree")
+            .is_err());
     }
 }

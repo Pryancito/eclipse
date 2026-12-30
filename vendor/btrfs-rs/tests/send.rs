@@ -37,16 +37,34 @@ fn tmp(name: &str) -> Tmp {
 fn mkfs(name: &str) -> Tmp {
     let p = tmp(name);
     let f = fs::File::create(&p.0).unwrap();
-    f.set_len(std::env::var("IMG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(512u64) << 20)
-        .unwrap();
+    f.set_len(
+        std::env::var("IMG_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(512u64)
+            << 20,
+    )
+    .unwrap();
     drop(f);
-    let out = Command::new("mkfs.btrfs").arg("-q").arg(&p.0).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("mkfs.btrfs")
+        .arg("-q")
+        .arg(&p.0)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     p
 }
 
 fn mount(img: &Path) -> Btrfs {
-    let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)
+        .unwrap();
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(f).unwrap());
     Btrfs::mount(dev, false).unwrap()
 }
@@ -68,7 +86,11 @@ fn send(fs: &mut Btrfs, root: u64, parent: Option<u64>) -> Vec<u8> {
 fn dump(stream: &[u8], name: &str) -> String {
     let f = tmp(name);
     fs::write(&f.0, stream).unwrap();
-    let out = Command::new("btrfs").args(["receive", "--dump", "-f"]).arg(&f.0).output().unwrap();
+    let out = Command::new("btrfs")
+        .args(["receive", "--dump", "-f"])
+        .arg(&f.0)
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(
         out.status.success(),
@@ -117,17 +139,29 @@ fn receive(stream: &[u8], base: &Path) -> PathBuf {
                 // The parent is the one directory received before.
                 let parent = fs::read_dir(base).unwrap().next().unwrap().unwrap().path();
                 root = base.join(name);
-                let ok = Command::new("cp").arg("-a").arg(&parent).arg(&root).status().unwrap();
+                let ok = Command::new("cp")
+                    .arg("-a")
+                    .arg(&parent)
+                    .arg(&root)
+                    .status()
+                    .unwrap();
                 assert!(ok.success());
                 me = attrs[&1].clone();
                 parent_root = parent;
             }
             16 => {
                 use std::os::unix::fs::FileExt;
-                let from = if attrs[&20] == me { root.clone() } else { parent_root.clone() };
+                let from = if attrs[&20] == me {
+                    root.clone()
+                } else {
+                    parent_root.clone()
+                };
                 let src = from.join(String::from_utf8(attrs[&22].clone()).unwrap());
                 let mut buf = vec![0u8; u64a(24) as usize];
-                let n = fs::File::open(&src).unwrap().read_at(&mut buf, u64a(23)).unwrap();
+                let n = fs::File::open(&src)
+                    .unwrap()
+                    .read_at(&mut buf, u64a(23))
+                    .unwrap();
                 assert_eq!(n, buf.len(), "clone from {src:?} past its end");
                 let f = fs::OpenOptions::new().write(true).open(path(15)).unwrap();
                 f.write_all_at(&buf, u64a(18)).unwrap();
@@ -177,7 +211,11 @@ fn crc32c(data: &[u8]) -> u32 {
     for &b in data {
         crc ^= b as u32;
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
         }
     }
     crc
@@ -224,14 +262,21 @@ fn shape_of_dir(dir: &Path, prefix: &str, out: &mut Shape) {
         let (kind, content) = if ft.is_dir() {
             ('d', Vec::new())
         } else if ft.is_symlink() {
-            ('l', fs::read_link(e.path()).unwrap().into_os_string().into_vec())
+            (
+                'l',
+                fs::read_link(e.path()).unwrap().into_os_string().into_vec(),
+            )
         } else if ft.is_file() {
             ('f', fs::read(e.path()).unwrap())
         } else {
             ('p', Vec::new())
         };
         let links = if kind == 'd' { 0 } else { md.nlink() };
-        let mode = if kind == 'l' { 0o777 } else { md.mode() & 0o7777 };
+        let mode = if kind == 'l' {
+            0o777
+        } else {
+            md.mode() & 0o7777
+        };
         out.insert(path.clone(), (kind, mode, content, links));
         if kind == 'd' {
             shape_of_dir(&e.path(), &format!("{path}/"), out);
@@ -252,11 +297,20 @@ fn same_shape(fs: &mut Btrfs, subvol: u64, dir: &Path) {
             m.1 = 0o777;
         }
     }
-    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "names differ");
+    assert_eq!(
+        a.keys().collect::<Vec<_>>(),
+        b.keys().collect::<Vec<_>>(),
+        "names differ"
+    );
     for (k, v) in &a {
         let w = &b[k];
         assert_eq!((v.0, v.1, v.3), (w.0, w.1, w.3), "{k}");
-        assert!(v.2 == w.2, "{k}: contents differ ({} vs {} bytes)", v.2.len(), w.2.len());
+        assert!(
+            v.2 == w.2,
+            "{k}: contents differ ({} vs {} bytes)",
+            v.2.len(),
+            w.2.len()
+        );
     }
 }
 
@@ -307,7 +361,8 @@ fn whole_and_incremental_streams_rebuild_the_snapshots() {
     fs.link(n, "h2", f1).unwrap();
     let st = fs.stat(f1).unwrap();
     let _ = st;
-    fs.set_attr(f1, Some(0o100600), None, None, None, None).unwrap();
+    fs.set_attr(f1, Some(0o100600), None, None, None, None)
+        .unwrap();
     fs.unlink(b, "h").unwrap();
     let s2 = fs.subvol_snapshot(sv, top, "s2", true).unwrap();
     fs.sync().unwrap();
@@ -361,7 +416,11 @@ fn inode_numbers_used_again_are_other_inodes() {
     let r = fs.subvol_root_ino(sv);
     let f = file(&mut fs, r, "file258", b"");
     let n = fs.create(r, "new_dir259", FileKind::Dir, 0o755, 0).unwrap();
-    assert_eq!((f & 0xffff, n & 0xffff), (258, 259), "numbers not used again");
+    assert_eq!(
+        (f & 0xffff, n & 0xffff),
+        (258, 259),
+        "numbers not used again"
+    );
     fs.rename(r, "dir257", n, "dir257").unwrap();
     let s2 = fs.subvol_snapshot(sv, top, "s2", true).unwrap();
     fs.sync().unwrap();
@@ -400,13 +459,20 @@ fn thousands_of_links_use_extended_refs() {
         for i in (1..=3000).step_by(7) {
             fs.unlink(r, &i.to_string()).unwrap();
         }
-        assert_eq!(fs.stat(foo).unwrap().nlink as usize, 1 + 3000 - (3000 + 6) / 7);
+        assert_eq!(
+            fs.stat(foo).unwrap().nlink as usize,
+            1 + 3000 - (3000 + 6) / 7
+        );
         let s2 = fs.subvol_snapshot(sv, top, "s2", true).unwrap();
         fs.sync().unwrap();
         (sv, s1, s2)
     };
     let _ = sv;
-    let out = Command::new("btrfs").args(["check", "--readonly"]).arg(&img.0).output().unwrap();
+    let out = Command::new("btrfs")
+        .args(["check", "--readonly"])
+        .arg(&img.0)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}{}",
@@ -499,13 +565,20 @@ fn set_fslabel_reaches_the_disk() {
         let mut back = vec![0u8; 256];
         btrfs::ioctl::ioctl(&mut fs, btrfs::ioctl::BTRFS_IOC_GET_FSLABEL, &mut back, who).unwrap();
         assert_eq!(&back[..7], b"foobar\0");
-        let no = btrfs::ioctl::Caller { admin: false, ..who };
+        let no = btrfs::ioctl::Caller {
+            admin: false,
+            ..who
+        };
         assert_eq!(
             btrfs::ioctl::ioctl(&mut fs, btrfs::ioctl::BTRFS_IOC_SET_FSLABEL, &mut arg, no),
             Err(1)
         );
     }
-    let out = Command::new("btrfs").args(["filesystem", "label"]).arg(&img.0).output().unwrap();
+    let out = Command::new("btrfs")
+        .args(["filesystem", "label"])
+        .arg(&img.0)
+        .output()
+        .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "foobar");
 }
 
@@ -522,7 +595,10 @@ fn many_snapshots_of_a_fragmented_file() {
         let mut fs = mount(&img.0);
         let top = fs.root_ino();
         let foo = fs.create(top, "foo", FileKind::Regular, 0o644, 0).unwrap();
-        let n: u64 = std::env::var("N033").ok().and_then(|v| v.parse().ok()).unwrap_or(10240);
+        let n: u64 = std::env::var("N033")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10240);
         let buf = vec![0xcdu8; 4096];
         for i in (1..=n).rev() {
             fs.write(foo, i * 4096, &buf).unwrap();
@@ -542,14 +618,21 @@ fn many_snapshots_of_a_fragmented_file() {
                         ))
                         .output()
                         .unwrap();
-                    panic!("snapshot {i}: {e:?}\n{}", String::from_utf8_lossy(&out.stdout));
+                    panic!(
+                        "snapshot {i}: {e:?}\n{}",
+                        String::from_utf8_lossy(&out.stdout)
+                    );
                 }
             }
         }
         fs.sync().unwrap();
         let _ = send(&mut fs, snaps[1], None);
     }
-    let out = Command::new("btrfs").args(["check", "--readonly"]).arg(&img.0).output().unwrap();
+    let out = Command::new("btrfs")
+        .args(["check", "--readonly"])
+        .arg(&img.0)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}{}",
@@ -581,27 +664,31 @@ fn partly_shared_extents_clone_piece_by_piece() {
     for n in ["foo", "bar", "baz"] {
         let i = fs.lookup(r, n).unwrap();
         let mut b = vec![0u8; 128 << 10];
-        fs.read(i, 0, &mut b).unwrap_or_else(|e| panic!("read {n} before snapshot: {e:?}"));
+        fs.read(i, 0, &mut b)
+            .unwrap_or_else(|e| panic!("read {n} before snapshot: {e:?}"));
     }
     fs.sync().unwrap();
     for n in ["foo", "bar", "baz"] {
         let i = fs.lookup(r, n).unwrap();
         let mut b = vec![0u8; 128 << 10];
-        fs.read(i, 0, &mut b).unwrap_or_else(|e| panic!("read {n} after sync: {e:?}"));
+        fs.read(i, 0, &mut b)
+            .unwrap_or_else(|e| panic!("read {n} after sync: {e:?}"));
     }
     let s = fs.subvol_snapshot(sv, top, "snap", true).unwrap();
     let sr = fs.subvol_root_ino(s);
     for n in ["foo", "bar", "baz"] {
         let i = fs.lookup(sr, n).unwrap();
         let mut b = vec![0u8; 128 << 10];
-        fs.read(i, 0, &mut b).unwrap_or_else(|e| panic!("read snap/{n}: {e:?}"));
+        fs.read(i, 0, &mut b)
+            .unwrap_or_else(|e| panic!("read snap/{n}: {e:?}"));
     }
     fs.sync().unwrap();
     let rd = |fs: &mut Btrfs, at: &str| {
         for n in ["foo", "bar", "baz"] {
             let i = fs.lookup(sr, n).unwrap();
             let mut b = vec![0u8; 128 << 10];
-            fs.read(i, 0, &mut b).unwrap_or_else(|e| panic!("read snap/{n} {at}: {e:?}"));
+            fs.read(i, 0, &mut b)
+                .unwrap_or_else(|e| panic!("read snap/{n} {at}: {e:?}"));
         }
     };
     rd(&mut fs, "after sync");
