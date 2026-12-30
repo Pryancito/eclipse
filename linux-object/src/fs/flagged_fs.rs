@@ -118,10 +118,20 @@ struct FlaggedINode {
     fs: Weak<FlaggedFs>,
 }
 
+/// The filesystem under a mount's wrapper, for one that is wrapped.
+pub(crate) fn inner_fs(fs: &Arc<dyn FileSystem>) -> Option<Arc<dyn FileSystem>> {
+    let flagged = fs.as_any_ref()?.downcast_ref::<FlaggedFs>()?;
+    Some(flagged.inner.clone())
+}
+
 impl FlaggedINode {
     fn check_write(&self) -> Result<()> {
         if self.state.is_read_only() {
             return Err(ro_err());
+        }
+        // A frozen filesystem holds the change (`sb_start_write`).
+        if let Some(fs) = self.fs.upgrade() {
+            super::freeze::may_change(Arc::as_ptr(&fs.inner) as *const () as usize)?;
         }
         Ok(())
     }

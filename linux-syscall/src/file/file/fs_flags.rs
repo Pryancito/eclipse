@@ -41,6 +41,17 @@ pub(super) fn fs_flags_ioctl(
     if cmd == 0x8004_587d {
         return Some(shutdown(proc, file, arg));
     }
+    // FIFREEZE and FITHAW (`_IOWR('X', 119/120, int)`): `CAP_SYS_ADMIN`.
+    if cmd == 0xc004_5877 || cmd == 0xc004_5878 {
+        if !proc.capable(linux_object::process::CAP_SYS_ADMIN) {
+            return Some(Err(LxError::EPERM));
+        }
+        let fs = file.inode().fs();
+        return Some(match cmd {
+            0xc004_5877 => linux_object::fs::freeze::freeze(&fs).map(|()| 0),
+            _ => linux_object::fs::freeze::thaw(&fs).map(|()| 0),
+        });
+    }
     if ![
         FS_IOC_GETFLAGS,
         FS_IOC_SETFLAGS,
