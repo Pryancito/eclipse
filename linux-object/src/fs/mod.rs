@@ -4,7 +4,7 @@ pub mod acl;
 mod block_mount;
 mod btrfs_fiemap;
 mod btrfs_mount;
-pub use btrfs_fiemap::btrfs_fiemap_ioctl;
+pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
 pub mod cgroupfs;
 pub mod ctty;
 pub(crate) mod dcache;

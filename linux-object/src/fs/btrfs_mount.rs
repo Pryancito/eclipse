@@ -726,6 +726,16 @@ impl BtrfsMountINode {
     }
 }
 
+impl BtrfsMountINode {
+    /// `FITRIM` on the filesystem of this inode: the bytes trimmed.
+    pub(super) fn trim(&self, start: u64, len: u64, minlen: u64) -> Result<u64> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        self.fs.up()?;
+        fs.trim(start, len, minlen).map_err(map_err)
+    }
+}
+
 /// The btrfs inode behind `inode`, if it is one.
 pub(super) fn btrfs_inode_of(inode: &Arc<dyn INode>) -> Option<&BtrfsMountINode> {
     inode.as_any_ref().downcast_ref::<BtrfsMountINode>()

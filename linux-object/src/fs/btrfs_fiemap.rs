@@ -115,3 +115,15 @@ pub fn btrfs_fiemap_ioctl(file: &File, cmd: u32, arg: usize) -> Option<LxResult<
         Ok(0)
     })())
 }
+
+/// `FITRIM` on `file`'s filesystem when it is btrfs, else `None`:
+/// `(start, len, minlen)` in, the bytes trimmed out (`btrfs_ioctl_fitrim`).
+pub fn btrfs_trim(file: &File, start: u64, len: u64, minlen: u64) -> Option<LxResult<u64>> {
+    let inode = file.inode();
+    let node = btrfs_inode_of(&inode)?;
+    // Shorter than a sector is EINVAL, before anything is looked at.
+    if len < 4096 {
+        return Some(Err(LxError::EINVAL));
+    }
+    Some(node.trim(start, len, minlen).map_err(LxError::from))
+}

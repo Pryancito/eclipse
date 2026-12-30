@@ -12,6 +12,7 @@ use crate::volume::Volume;
 use crate::{Error, Result};
 
 mod flags;
+mod trim;
 mod xattr;
 pub use flags::*;
 pub use xattr::{XATTR_CREATE, XATTR_REPLACE};
