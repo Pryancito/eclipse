@@ -39,6 +39,7 @@ const HOST_PAT: u64 = 0x2c00;
 const ENTRY_EXCEPTION_ERRCODE: u64 = 0x4018;
 const ENTRY_INSTR_LEN: u64 = 0x401a;
 const EXIT_INTR_INFO: u64 = 0x4404;
+const EXIT_INTR_ERROR: u64 = 0x4406;
 const IDT_VECTORING_INFO: u64 = 0x4408;
 const IDT_VECTORING_ERRCODE: u64 = 0x440a;
 const EXIT_INSTR_LEN: u64 = 0x440c;
@@ -46,6 +47,8 @@ const EXIT_INSTR_INFO: u64 = 0x440e;
 
 // Controls not in `virt::vmcs`.
 const PROC_IRQ_WINDOW: u32 = 1 << 2;
+const PROC_TSC_OFFSET: u32 = 1 << 3;
+const TSC_OFFSET_FIELD: u64 = 0x2010;
 const PROC_CR3_LOAD: u32 = 1 << 15;
 const PROC_CR3_STORE: u32 = 1 << 16;
 /// MOV to/from CR8 exit. Without them (and with no TPR shadow) the guest's
@@ -162,6 +165,7 @@ impl Controls {
         );
         let proc1 = hwvirt::vmx_adjust(
             vmcs::PROC_HLT
+                | PROC_TSC_OFFSET
                 | PROC_UNCOND_IO
                 | PROC_MWAIT
                 | PROC_MONITOR
@@ -260,9 +264,11 @@ pub(super) struct Vmx {
     exit_len: u64,
     /// An event to deliver on the next entry: (interruption info, error
     /// code, instruction length).
-    event: Option<(u32, u32, u32)>,
+    pub(super) event: Option<(u32, u32, u32)>,
     /// Exit as soon as the guest can take an interrupt.
     pub(super) irq_window: bool,
+    /// TSC_OFFSET (with "use TSC offsetting").
+    tsc_offset: u64,
 }
 
 extern "C" {
@@ -405,6 +411,7 @@ impl Vmx {
             exit_len: 0,
             event: None,
             irq_window: false,
+            tsc_offset: 0,
         })
     }
 
@@ -534,6 +541,10 @@ impl Vmx {
         (self.st.interruptibility & 3) as u8
     }
 
+    pub(super) fn set_tsc_offset(&mut self, off: u64) {
+        self.tsc_offset = off;
+    }
+
     pub(super) fn set_shadow(&mut self, shadow: u8) {
         self.st.interruptibility = (self.st.interruptibility & !3) | (shadow as u64 & 3);
     }
@@ -566,8 +577,20 @@ impl Vmx {
             (vmcs::PROC_CONTROLS2, c.proc2 as u64),
             (vmcs::EXIT_CONTROLS, c.exit as u64),
             (vmcs::ENTRY_CONTROLS, entry as u64),
-            (vmcs::EXCEPTION_BITMAP, 0),
+            (
+                vmcs::EXCEPTION_BITMAP,
+                (if super::super::virt::force_emulation_prefix() {
+                    1 << 6
+                } else {
+                    0
+                }) | if super::super::virt::vmware_backdoor() {
+                    1 << 13
+                } else {
+                    0
+                },
+            ),
             (vmcs::CR3_TARGET_COUNT, 0),
+            (TSC_OFFSET_FIELD, self.tsc_offset),
             (vmcs::EXIT_MSR_STORE_COUNT, 0),
             (vmcs::EXIT_MSR_LOAD_COUNT, 0),
             (vmcs::ENTRY_MSR_LOAD_COUNT, 0),
@@ -814,6 +837,12 @@ impl Vmx {
                     // A host NMI: hand it to the host's own handler.
                     core::arch::asm!("int 2");
                     Raw::Done(Exit::Interrupt)
+                } else if info & 0xff == 6 {
+                    Raw::Done(Exit::Ud)
+                } else if info & 0xff == 13 {
+                    Raw::Done(Exit::Gp {
+                        error: vmread(EXIT_INTR_ERROR) as u32,
+                    })
                 } else {
                     Raw::Done(Exit::Unhandled {
                         code: reason,

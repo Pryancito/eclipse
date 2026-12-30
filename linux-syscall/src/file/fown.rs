@@ -91,7 +91,7 @@ impl Kind {
 /// no entry and reads as `{Tid, 0, 0}`: Linux's `fown_struct` starts zeroed,
 /// and a zero `pid_type` is `PIDTYPE_PID`, which `f_getown_ex` reports as
 /// `F_OWNER_TID`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 struct Fown {
     kind: Kind,
     /// The pid, tid or group; 0 for nobody.
@@ -104,6 +104,11 @@ struct Fown {
     /// signal on the first user's behalf.
     uid: u32,
     euid: u32,
+    /// The Landlock domain of whoever set the owner (`hook_file_set_fowner`):
+    /// a signal it scopes reaches only processes in that domain.
+    landlock: Option<linux_object::landlock::Subject>,
+    /// The process that set the owner: its own threads are always reached.
+    setter_pid: u64,
 }
 
 const NOBODY: Fown = Fown {
@@ -112,6 +117,8 @@ const NOBODY: Fown = Fown {
     signum: 0,
     uid: 0,
     euid: 0,
+    landlock: None,
+    setter_pid: 0,
 };
 
 /// `fcntl`'s owner and signal commands: `None` when `cmd` is none of them,
@@ -202,7 +209,7 @@ fn get(file: &Arc<dyn FileLike>) -> Fown {
         .lock()
         .iter()
         .find(|(entry, _)| entry.strong_count() > 0 && same(entry, file))
-        .map_or(NOBODY, |&(_, fown)| fown)
+        .map_or(NOBODY, |(_, fown)| fown.clone())
 }
 
 /// Changes `file`'s entry with `change`, making one if there is none, and
@@ -213,7 +220,7 @@ fn update(file: &Arc<dyn FileLike>, change: impl FnOnce(&mut Fown)) {
     let mut fown = owners
         .iter()
         .find(|(entry, _)| entry.strong_count() > 0 && same(entry, file))
-        .map_or(NOBODY, |&(_, fown)| fown);
+        .map_or(NOBODY, |(_, fown)| fown.clone());
     change(&mut fown);
     owners.retain(|(entry, _)| entry.strong_count() > 0 && !same(entry, file));
     let owned = fown.id != 0;
@@ -264,6 +271,8 @@ pub(super) fn set_owner(
         fown.id = who.abs();
         fown.uid = uid;
         fown.euid = euid;
+        fown.landlock = linux_object::landlock::current().filter(|s| s.is_on());
+        fown.setter_pid = linux_object::landlock::current_pid();
     });
     Ok(())
 }
@@ -288,6 +297,8 @@ fn set_owner_ex(
         fown.id = ex.pid;
         fown.uid = uid;
         fown.euid = euid;
+        fown.landlock = linux_object::landlock::current().filter(|s| s.is_on());
+        fown.setter_pid = linux_object::landlock::current_pid();
     });
     Ok(())
 }

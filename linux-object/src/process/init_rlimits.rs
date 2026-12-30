@@ -25,8 +25,8 @@ pub(super) const INIT_RLIMITS: [RLimit; RLIM_NLIMITS] = {
         cur: USER_STACK_SIZE,
         max: RLIM_INFINITY,
     };
-    // No core is ever written, so a soft limit of zero is not a policy
-    // this kernel is choosing: it is the size of the dump.
+    // Linux's default: no core file unless the shell raises it (`ulimit -c`).
+    // A `|` or `@` core pattern does not look at it.
     table[RLIMIT_CORE] = RLimit {
         cur: 0,
         max: RLIM_INFINITY,

@@ -10,7 +10,7 @@ use crate::outparams::{commit_and_report_old_with, hand_out_pair};
 use alloc::string::String;
 use alloc::sync::Arc;
 use linux_object::error::LxResult;
-use linux_object::fs::{FdObject, SignalFd, TimerFd};
+use linux_object::fs::{FdObject, SignalFd, TimerFd, UprobeFile};
 use linux_object::time::{timerfd_clock_base, TimeSpec};
 use rcore_fs::vfs::INode;
 
@@ -815,6 +815,14 @@ impl Syscall<'_> {
                         }
                         Err(FsError::EntryNotFound) => {
                             super::dir::missing_in_proc(&dir_inode)?;
+                            // `lookup_open`: `security_path_mknod` of a
+                            // regular file, before `may_o_create`.
+                            super::dir::landlock_in_dir(
+                                proc,
+                                &walked,
+                                &dir_inode,
+                                linux_object::landlock::access_fs::MAKE_REG,
+                            )?;
                             proc.check_access(&dir_metadata, 0o3, true)?;
                             // `build_open_flags`: `op->mode = mode & S_IALLUGO`.
                             // Without the mask, `open(..., O_CREAT, 0o100644)`
@@ -994,7 +1002,51 @@ impl Syscall<'_> {
             if flags.contains(OpenFlags::NOATIME) {
                 proc.check_owner_or_capable(&metadata)?;
             }
+            // `hook_file_open`, after the permission checks, and the
+            // `TRUNCATE` of `O_TRUNC` it remembers (`hook_file_truncate`).
+            let landlock_allowed = if flags.is_path() {
+                None
+            } else {
+                let (read, write) = open_needs(flags);
+                let mut request = 0;
+                if read {
+                    request |= if metadata.type_ == FileType::Dir {
+                        linux_object::landlock::access_fs::READ_DIR
+                    } else {
+                        linux_object::landlock::access_fs::READ_FILE
+                    };
+                }
+                if write && !(read && metadata.type_ == FileType::Dir) {
+                    request |= linux_object::landlock::access_fs::WRITE_FILE;
+                }
+                let device = matches!(metadata.type_, FileType::CharDevice | FileType::BlockDevice);
+                // The directory the file was found in, for a walk that has
+                // to go by parents (its name no longer leads to it).
+                let parent = (linux_object::landlock::current().is_some()
+                    && metadata.type_ != FileType::Dir)
+                    .then(|| proc.lookup_inode_at(dir_fd, linux_object::fs::split_path(path).0, true).ok())
+                    .flatten();
+                linux_object::landlock::fs::open_check(
+                    &proc.root_inode(),
+                    &opened,
+                    &inode,
+                    parent.as_ref(),
+                    request,
+                    device,
+                )?
+            };
             let truncated = truncates_on_open(flags, metadata.type_, created);
+            if truncated {
+                if let Some(g) = landlock_allowed.as_ref() {
+                    let trunc = linux_object::landlock::access_fs::TRUNCATE;
+                    if g.allowed & trunc == 0 {
+                        if let Some(d) = &g.denied {
+                            d.log(trunc, &opened, None);
+                        }
+                        return Err(LxError::EACCES);
+                    }
+                }
+            }
             if truncated {
                 proc.check_access(&metadata, 0o2, true)?;
                 // `do_truncate` goes through `shmem_setattr`, which asks the
@@ -1017,6 +1069,9 @@ impl Syscall<'_> {
             if let Some(node) = fifo.filter(|_| !flags.is_path()) {
                 let (end, partner) = Pipe::open_fifo(node, flags)?;
                 let file = File::new(Arc::new(end), flags, opened);
+                if let Some(g) = &landlock_allowed {
+                    file.set_landlock_grant(g);
+                }
                 if let (Some(partner), Some(waits)) = (partner, waits.as_deref_mut()) {
                     *waits = Some((file, partner));
                     return Ok(0);
@@ -1089,6 +1144,9 @@ impl Syscall<'_> {
                 return Ok(fd.into());
             }
             let file = File::new(inode, flags, abs_path.clone());
+            if let Some(g) = &landlock_allowed {
+                file.set_landlock_grant(g);
+            }
             // A served file being removed while this opened it: the open
             // waited for the removal (`served::holds`), and comes after it.
             if linux_object::fs::served::removed(&*file.inode()) {
@@ -1144,7 +1202,11 @@ impl Syscall<'_> {
         // closing card0 is normal application behavior (X and every DRM client
         // probe-and-close at startup); available under LOG=debug when hunting.
         if let Ok(f) = proc.get_file_like(fd) {
-            linux_object::fs::record_lock::release_on_close(&*f, self.zircon_process().id());
+            if linux_object::fs::record_lock::posix_ever_taken() {
+                for owner in proc.fd_table_sharers(self.zircon_process().id()) {
+                    linux_object::fs::record_lock::release_on_close(&*f, owner);
+                }
+            }
             self.mq_flush(&f);
             if let Some(desc) = linux_object::fs::drm_fd_desc(&f) {
                 debug!(
@@ -1514,7 +1576,7 @@ impl Syscall<'_> {
         // quietly reading a different struct than the one the caller built.
         let attr_size = perf_attr_size(UserInPtr::<u32>::from(attr_ptr + 4).read()?)?;
         let attr_bytes = UserInPtr::<u8>::from(attr_ptr).read_array(attr_size)?;
-        if !crate::extensible_tail_is_empty(&attr_bytes[PERF_ATTR_SIZE_VER0..]) {
+        if !crate::extensible_tail_is_empty(attr_bytes.get(PERF_ATTR_SIZE_VER1..).unwrap_or(&[])) {
             return Err(LxError::E2BIG);
         }
         let plan = perf_open_plan(flags, pid, cpu, group_fd, kernel_hal::online_cpu_count())?;
@@ -1548,9 +1610,52 @@ impl Syscall<'_> {
         if pid != -1 && !perf_target_is_alive(pid) {
             return Err(LxError::ESRCH);
         }
+        let uprobe = self.uprobe_target(&attr_bytes)?;
         let event = PerfEvent::new(&attr_bytes, pid, cpu, plan.open_flags | OpenFlags::RDWR);
+        if let Some((file, offset, ret)) = uprobe {
+            event.attach_uprobe(&perf_uprobe_targets(pid), file, offset, ret)?;
+        }
         let fd = self.linux_process().add_file(event)?;
         Ok(fd.into())
+    }
+
+    /// What a `uprobe` PMU event (`perf_uprobe_init`) is on: the file
+    /// `config1` names, the offset in it in `config2`, and whether
+    /// `config` asks for the return (`format/retprobe`, bit 0). `None` for
+    /// any other PMU.
+    fn uprobe_target(&self, attr: &[u8]) -> LxResult<Option<(UprobeFile, u64, bool)>> {
+        let word = |at: usize| {
+            let mut w = [0u8; 8];
+            if let Some(b) = attr.get(at..at + 8) {
+                w.copy_from_slice(b);
+            }
+            u64::from_ne_bytes(w)
+        };
+        let pmu = word(0) as u32;
+        if !cfg!(target_arch = "x86_64") || pmu != linux_object::uprobe::PMU_TYPE {
+            return Ok(None);
+        }
+        let (config, path, offset) = (word(8), word(56), word(64));
+        let path = UserInPtr::<u8>::from(path as usize).as_c_str()?;
+        let meta = self.linux_process().lookup_inode(&path)?.metadata()?;
+        // `uprobe_register`: a regular file, and an offset inside it.
+        if meta.type_ != rcore_fs::vfs::FileType::File || offset > meta.size as u64 {
+            return Err(LxError::EINVAL);
+        }
+        let ret = config & (1 << linux_object::uprobe::RETPROBE_BIT) != 0;
+        Ok(Some(((meta.dev as u64, meta.inode as u64), offset, ret)))
+    }
+}
+
+/// The processes a `uprobe` event for `pid` puts its probe into: that
+/// one (`pid` may be any of its threads), or every one for -1.
+fn perf_uprobe_targets(pid: i32) -> alloc::vec::Vec<Arc<Process>> {
+    match u64::try_from(pid) {
+        Ok(id) => linux_object::process::find_task(id)
+            .or_else(|| linux_object::process::find_thread(id).map(|(p, _)| p))
+            .into_iter()
+            .collect(),
+        Err(_) => linux_object::process::all_live_processes(),
     }
 }
 
@@ -1638,9 +1743,11 @@ pub(crate) fn perf_open_plan(
 
 use kernel_hal::PAGE_SIZE;
 
-/// Size of `struct perf_event_attr` version 0 (Linux `PERF_ATTR_SIZE_VER0`),
-/// and the whole of what this kernel reads of it.
+/// Size of `struct perf_event_attr` version 0 (Linux `PERF_ATTR_SIZE_VER0`).
 pub(crate) const PERF_ATTR_SIZE_VER0: usize = 64;
+/// Version 1 (`PERF_ATTR_SIZE_VER1`), which adds `config2`, the offset of a
+/// `uprobe`: the whole of what this kernel reads of the struct.
+pub(crate) const PERF_ATTR_SIZE_VER1: usize = 72;
 
 /// How many bytes of `struct perf_event_attr` `perf_event_open` will read, or
 /// the errno Linux answers for that `size`.

@@ -4,7 +4,7 @@ use crate::{MMUFlags, VirtAddr};
 use core::fmt;
 use trapframe::UserContext as UserContextInner;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub use trapframe::FpRegs;
 pub use trapframe::GeneralRegs;
 
@@ -1401,6 +1401,15 @@ impl UserContext {
                 unsafe {
                     core::arch::asm!("msr daifset, #2");
                 }
+                // A single step (`PTRACE_SINGLESTEP`): the thread goes out
+                // with PSTATE.SS set, and the software-step exception comes
+                // after its one instruction only while MDSCR_EL1.SS is on.
+                // On for this trip exactly when the thread's own SS says so:
+                // a thread that is not stepping, with SS clear, would take
+                // the exception before its first instruction. The kernel
+                // never takes one itself (MDSCR_EL1.KDE is clear).
+                #[cfg(target_arch = "aarch64")]
+                crate::arch::set_user_step(self.0.spsr & (1 << 21) != 0);
                 // The vector register file is the one piece of user state
                 // that neither `trap.S` nor the trip out touches: it is
                 // switched here, around `run`, and only for the threads that
@@ -1728,6 +1737,20 @@ impl UserContext {
     /// thread runs with next. See [`trapframe::FpRegs`].
     #[cfg(target_arch = "aarch64")]
     pub fn vector_state_mut(&mut self) -> &mut FpRegs {
+        &mut self.0.fp
+    }
+
+    /// The thread's `f0`-`f31` and `fcsr`, as the trap path saved them.
+    /// See [`trapframe::FpRegs`].
+    #[cfg(target_arch = "riscv64")]
+    pub fn fp_state(&self) -> &FpRegs {
+        &self.0.fp
+    }
+
+    /// The thread's floating-point registers, to write registers into:
+    /// what the thread runs with next.
+    #[cfg(target_arch = "riscv64")]
+    pub fn fp_state_mut(&mut self) -> &mut FpRegs {
         &mut self.0.fp
     }
 

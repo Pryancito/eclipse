@@ -178,7 +178,7 @@ fn out_of_memory(used: usize, total: usize, freed: usize) -> bool {
 }
 
 /// Above this share of RAM free the caches' reclaimable figure is not
-/// counted: the heap's growth (which keeps a quarter of RAM free ahead of
+/// counted: the heap's growth (which keeps a few percent of RAM free ahead of
 /// demand) and the `mmap` gate have room without it, and counting walks the
 /// whole page cache. Half, not a third: with a third, a machine at 35 % free
 /// published nothing while the heap had already stopped growing at 25 %.

@@ -21,6 +21,7 @@ fn a_thread_in_full_swing() -> LinuxThread {
     saved.insert(Signal::SIGWINCH);
     LinuxThread {
         clear_child_tid: 0x7fff_0000.into(),
+        exiting: false,
         signals,
         signal_mask,
         saved_sigmask: Some(saved),
@@ -46,7 +47,22 @@ fn a_thread_in_full_swing() -> LinuxThread {
         handling_info: SigInfo::default(),
         restart_sleep: None,
         seccomp: Seccomp::Strict,
+        landlock: Default::default(),
+        sud: Some(crate::sud::Sud {
+            offset: 0x40_0000,
+            len: 0x1000,
+            selector: 0x7000_0000,
+        }),
     }
+}
+
+/// `begin_new_exec` clears the Syscall User Dispatch: its range and its
+/// selector were addresses in the image being replaced.
+#[test]
+fn a_thread_that_execs_has_no_syscall_user_dispatch() {
+    let mut t = a_thread_in_full_swing();
+    t.reset_for_exec();
+    assert_eq!(t.sud(), None);
 }
 
 /// seccomp(2): "the existing mode and constraint filters are preserved

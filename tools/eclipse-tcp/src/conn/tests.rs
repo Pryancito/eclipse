@@ -268,13 +268,16 @@ fn timestamps_are_echoed_and_time_the_round_trip() {
         t(1100),
     );
     assert_eq!(c.take_events(), [Event::Acked(100)]);
-    // srtt 100 ms: rto = 100 + 200.
-    assert_eq!(c.rto, Duration::from_millis(300));
+    // The handshake's 50 ms (`tcp_synack_rtt_meas`), then 100 ms:
+    // srtt 50 + 50/8, rto = srtt + 200.
+    assert_eq!(c.rto, Duration::from_micros(256_250));
 }
 
 #[test]
 fn a_lost_segment_goes_again_after_the_timeout_and_the_window_shrinks() {
     let mut c = established(false);
+    // No loss probe before the timeout.
+    c.cfg.tlp = false;
     c.send(&[1u8; 3000]);
     let o = outs(&mut c, t(100));
     assert_eq!(o.len(), 3);
@@ -288,15 +291,17 @@ fn a_lost_segment_goes_again_after_the_timeout_and_the_window_shrinks() {
 }
 
 #[test]
-fn three_duplicate_acks_send_the_hole_again() {
+fn three_sacks_above_a_hole_send_it_again() {
     let mut c = established(false);
     c.send(&[1u8; 1460 * 5]);
     assert_eq!(outs(&mut c, t(100)).len(), 5);
-    for _ in 0..4 {
-        c.input(
-            &seg(1, ACK, ISS + 1 + 1460, 257, Options::default(), &[]),
-            t(150),
-        );
+    for i in 3..=5 {
+        let sack = vec![(Seq(ISS + 1 + 1460 * 2), Seq(ISS + 1 + 1460 * i))];
+        let opts = Options {
+            sack,
+            ..Options::default()
+        };
+        c.input(&seg(1, ACK, ISS + 1 + 1460, 257, opts, &[]), t(150));
     }
     let o = outs(&mut c, t(150));
     assert_eq!(o.len(), 1, "the hole, and nothing new: cwnd is full");
@@ -363,12 +368,11 @@ fn psh_where_linux_says_it() {
     c.send(&[0u8; 20000]);
     let o = c.output_all(t(100));
     assert_eq!(o.len(), 10, "the initial window");
-    assert!(o[..9].iter().all(|o| o.flags & PSH == 0));
-    assert_eq!(
-        o[9].flags & PSH,
-        PSH,
-        "the end of what Linux sends as one GSO packet"
-    );
+    // At this rate `tcp_tso_autosize` makes GSO packets of
+    // `tcp_min_tso_segs` (2): each says PSH on its last segment.
+    for (i, o) in o.iter().enumerate() {
+        assert_eq!(o.flags & PSH != 0, i % 2 == 1, "segment {i}");
+    }
     c.input(
         &seg(1, ACK, ISS + 1 + 1460, 257, Options::default(), &[]),
         t(150),
@@ -517,3 +521,6 @@ fn output_each_says_what_output_all_says() {
         }
     }
 }
+
+#[path = "sack_tests.rs"]
+mod sack_tests;

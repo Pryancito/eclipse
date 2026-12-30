@@ -1,0 +1,462 @@
+//! The mount API of file descriptors (`fs/fsopen.c`, `fs/namespace.c`):
+//! `fsopen(2)`, `fsconfig(2)`, `fsmount(2)`, `open_tree(2)` and
+//! `move_mount(2)`.
+//!
+//! A filesystem context (`fsopen`) gathers the type, the source and the
+//! options of a mount one `fsconfig` at a time, and `FSCONFIG_CMD_CREATE`
+//! closes it. `fsmount` turns it into a detached mount: a descriptor for a
+//! mount that is nowhere yet, which `move_mount` attaches at a path.
+//! `open_tree(OPEN_TREE_CLONE)` is the same for a copy of a tree that is
+//! already mounted (a bind that has not been put anywhere yet), and
+//! `move_mount` of a path moves a mount, as `mount(MS_MOVE)` does.
+//!
+//! The mount table here names mounts by path, so a detached mount is kept
+//! as what it will become: the `mount(2)` it stands for, made when it is
+//! attached. A cloned tree's descriptor is an `O_PATH` one of its root, so
+//! that what is under it can be reached through it in the meantime.
+
+use super::*;
+use alloc::string::String;
+use alloc::sync::Weak;
+use alloc::vec::Vec;
+use linux_object::fs::mount_fd::{ContextInner, DetachedMount, FsContext, Pending, Phase};
+use linux_object::fs::{mount_fs, MS_BIND, MS_MOVE};
+use linux_object::process::CAP_SYS_ADMIN;
+use lock::Mutex;
+
+const FSOPEN_CLOEXEC: usize = 0x1;
+const FSMOUNT_CLOEXEC: usize = 0x1;
+const FSMOUNT_NAMESPACE: usize = 0x2;
+
+const FSCONFIG_SET_FLAG: usize = 0;
+const FSCONFIG_SET_STRING: usize = 1;
+const FSCONFIG_SET_BINARY: usize = 2;
+const FSCONFIG_SET_PATH: usize = 3;
+const FSCONFIG_SET_PATH_EMPTY: usize = 4;
+const FSCONFIG_SET_FD: usize = 5;
+const FSCONFIG_CMD_CREATE: usize = 6;
+const FSCONFIG_CMD_RECONFIGURE: usize = 7;
+const FSCONFIG_CMD_CREATE_EXCL: usize = 8;
+
+const OPEN_TREE_CLONE: usize = 0x1;
+const OPEN_TREE_NAMESPACE: usize = 0x2;
+const AT_SYMLINK_NOFOLLOW: usize = 0x100;
+const AT_NO_AUTOMOUNT: usize = 0x800;
+const AT_EMPTY_PATH: usize = 0x1000;
+const AT_RECURSIVE: usize = 0x8000;
+
+const MOVE_MOUNT_F_SYMLINKS: usize = 0x1;
+const MOVE_MOUNT_F_AUTOMOUNTS: usize = 0x2;
+const MOVE_MOUNT_F_EMPTY_PATH: usize = 0x4;
+const MOVE_MOUNT_T_SYMLINKS: usize = 0x10;
+const MOVE_MOUNT_T_AUTOMOUNTS: usize = 0x20;
+const MOVE_MOUNT_T_EMPTY_PATH: usize = 0x40;
+const MOVE_MOUNT_SET_GROUP: usize = 0x100;
+const MOVE_MOUNT_BENEATH: usize = 0x200;
+const MOVE_MOUNT_MASK: usize = 0x377;
+
+const MOUNT_ATTR_RDONLY: usize = 0x1;
+const MOUNT_ATTR_NOSUID: usize = 0x2;
+const MOUNT_ATTR_NODEV: usize = 0x4;
+const MOUNT_ATTR_NOEXEC: usize = 0x8;
+const MOUNT_ATTR__ATIME: usize = 0x70;
+const MOUNT_ATTR_RELATIME: usize = 0x0;
+const MOUNT_ATTR_NOATIME: usize = 0x10;
+const MOUNT_ATTR_STRICTATIME: usize = 0x20;
+const MOUNT_ATTR_NODIRATIME: usize = 0x80;
+const MOUNT_ATTR_NOSYMFOLLOW: usize = 0x20_0000;
+
+const MS_RDONLY: usize = 1;
+const MS_NOSUID: usize = 2;
+const MS_NODEV: usize = 4;
+const MS_NOEXEC: usize = 8;
+const MS_NOATIME: usize = 0x400;
+const MS_NODIRATIME: usize = 0x800;
+const MS_REC: usize = 0x4000;
+const MS_RELATIME: usize = 0x20_0000;
+const MS_STRICTATIME: usize = 1 << 24;
+const MS_NOSYMFOLLOW: usize = 0x100;
+
+lazy_static::lazy_static! {
+    /// The `O_PATH` descriptors `open_tree(OPEN_TREE_CLONE)` handed out,
+    /// with the tree each stands for, until `move_mount` attaches it.
+    static ref CLONES: Mutex<Vec<(Weak<dyn FileLike>, Pending)>> = Mutex::new(Vec::new());
+}
+
+fn same_file(a: &Arc<dyn FileLike>, b: &Weak<dyn FileLike>) -> bool {
+    core::ptr::eq(Arc::as_ptr(a) as *const u8, Weak::as_ptr(b) as *const u8)
+}
+
+/// The flags of a `mount(2)` the attribute bits of `fsmount` stand for.
+fn attr_to_ms(attr: usize) -> LxResult<usize> {
+    let known = MOUNT_ATTR_RDONLY
+        | MOUNT_ATTR_NOSUID
+        | MOUNT_ATTR_NODEV
+        | MOUNT_ATTR_NOEXEC
+        | MOUNT_ATTR__ATIME
+        | MOUNT_ATTR_NODIRATIME
+        | MOUNT_ATTR_NOSYMFOLLOW;
+    if attr & !known != 0 {
+        return Err(LxError::EINVAL);
+    }
+    let mut ms = 0;
+    for (a, m) in [
+        (MOUNT_ATTR_RDONLY, MS_RDONLY),
+        (MOUNT_ATTR_NOSUID, MS_NOSUID),
+        (MOUNT_ATTR_NODEV, MS_NODEV),
+        (MOUNT_ATTR_NOEXEC, MS_NOEXEC),
+        (MOUNT_ATTR_NODIRATIME, MS_NODIRATIME),
+        (MOUNT_ATTR_NOSYMFOLLOW, MS_NOSYMFOLLOW),
+    ] {
+        if attr & a != 0 {
+            ms |= m;
+        }
+    }
+    ms |= match attr & MOUNT_ATTR__ATIME {
+        MOUNT_ATTR_RELATIME => MS_RELATIME,
+        MOUNT_ATTR_NOATIME => MS_NOATIME,
+        MOUNT_ATTR_STRICTATIME => MS_STRICTATIME,
+        _ => return Err(LxError::EINVAL),
+    };
+    Ok(ms)
+}
+
+impl Syscall<'_> {
+    fn may_mount_api(&self) -> LxResult<()> {
+        let proc = self.linux_process();
+        if proc
+            .credentials()
+            .ns_capable(proc.mnt_ns().user_ns(), CAP_SYS_ADMIN)
+        {
+            Ok(())
+        } else {
+            Err(LxError::EPERM)
+        }
+    }
+
+    /// The path `dfd` + `path` names, `""` with `empty` meaning `dfd`
+    /// itself; and the descriptor, when it was one.
+    fn mount_api_path(
+        &self,
+        dfd: FileDesc,
+        path: &str,
+        empty: bool,
+        follow: bool,
+    ) -> LxResult<(String, Option<Arc<dyn FileLike>>)> {
+        let proc = self.linux_process();
+        if path.is_empty() {
+            if !empty {
+                return Err(LxError::ENOENT);
+            }
+            let file_like = proc.get_file_like(dfd)?;
+            if let Ok(file) = file_like.clone().downcast_arc::<File>() {
+                return Ok((file.path().clone(), Some(file_like)));
+            }
+            return Ok((String::new(), Some(file_like)));
+        }
+        let (_, walked) = proc.lookup_inode_walked(dfd, path, follow)?;
+        Ok((walked.path(), None))
+    }
+
+    /// `fsopen(2)`.
+    pub fn sys_fsopen(&self, fsname: UserInPtr<u8>, flags: usize) -> SysResult {
+        if flags & !FSOPEN_CLOEXEC != 0 {
+            return Err(LxError::EINVAL);
+        }
+        self.may_mount_api()?;
+        let fstype = fsname.as_c_str()?;
+        if !linux_object::fs::fstype_known(&fstype) {
+            return Err(LxError::ENODEV);
+        }
+        let ctx = Arc::new(FsContext::new(
+            fstype,
+            ContextInner {
+                source: None,
+                options: Vec::new(),
+                phase: Phase::Config,
+            },
+        ));
+        let fd = self
+            .linux_process()
+            .add_file_cloexec(ctx, flags & FSOPEN_CLOEXEC != 0)?;
+        Ok(fd.into())
+    }
+
+    /// `fsconfig(2)`.
+    pub fn sys_fsconfig(
+        &self,
+        fd: FileDesc,
+        cmd: usize,
+        key: UserInPtr<u8>,
+        value: UserInPtr<u8>,
+        aux: usize,
+    ) -> SysResult {
+        // `SYSCALL_DEFINE5(fsconfig)`: the arguments each command takes.
+        let aux = aux as i32;
+        match cmd {
+            FSCONFIG_SET_FLAG => {
+                if key.is_null() || !value.is_null() || aux != 0 {
+                    return Err(LxError::EINVAL);
+                }
+            }
+            FSCONFIG_SET_STRING => {
+                if key.is_null() || value.is_null() || aux != 0 {
+                    return Err(LxError::EINVAL);
+                }
+            }
+            FSCONFIG_SET_BINARY => {
+                if key.is_null() || value.is_null() || aux <= 0 || aux > 1024 * 1024 {
+                    return Err(LxError::EINVAL);
+                }
+            }
+            FSCONFIG_SET_PATH | FSCONFIG_SET_PATH_EMPTY => {
+                if key.is_null() || value.is_null() {
+                    return Err(LxError::EINVAL);
+                }
+            }
+            FSCONFIG_SET_FD => {
+                if key.is_null() || !value.is_null() || aux < 0 {
+                    return Err(LxError::EINVAL);
+                }
+            }
+            FSCONFIG_CMD_CREATE | FSCONFIG_CMD_RECONFIGURE | FSCONFIG_CMD_CREATE_EXCL => {
+                if !key.is_null() || !value.is_null() || aux != 0 {
+                    return Err(LxError::EINVAL);
+                }
+            }
+            _ => return Err(LxError::EOPNOTSUPP),
+        }
+        let file_like = self.linux_process().get_file_like(fd)?;
+        let ctx = file_like
+            .downcast_arc::<FsContext>()
+            .map_err(|_| LxError::EINVAL)?;
+        let mut inner = ctx.inner.lock();
+        match cmd {
+            FSCONFIG_CMD_CREATE | FSCONFIG_CMD_CREATE_EXCL => {
+                if inner.phase != Phase::Config {
+                    return Err(LxError::EBUSY);
+                }
+                inner.phase = Phase::Created;
+                Ok(0)
+            }
+            FSCONFIG_CMD_RECONFIGURE => Err(LxError::EOPNOTSUPP),
+            _ => {
+                if inner.phase == Phase::Failed {
+                    return Err(LxError::EBUSY);
+                }
+                if inner.phase != Phase::Config {
+                    return Err(LxError::EBUSY);
+                }
+                let key = key.as_c_str()?;
+                if key.is_empty() {
+                    return Err(LxError::EINVAL);
+                }
+                match cmd {
+                    FSCONFIG_SET_FLAG => {
+                        inner.options.push(key);
+                    }
+                    FSCONFIG_SET_STRING => {
+                        let value = value.as_c_str()?;
+                        if key == "source" {
+                            if inner.source.is_some() {
+                                return Err(LxError::EINVAL);
+                            }
+                            inner.source = Some(value);
+                        } else {
+                            inner.options.push(alloc::format!("{}={}", key, value));
+                        }
+                    }
+                    FSCONFIG_SET_PATH | FSCONFIG_SET_PATH_EMPTY => {
+                        let value = value.as_c_path()?;
+                        let dfd = FileDesc::from(aux as i64 as usize);
+                        let empty = cmd == FSCONFIG_SET_PATH_EMPTY;
+                        drop(inner);
+                        let (path, _) = self.mount_api_path(dfd, &value, empty, true)?;
+                        let mut inner = ctx.inner.lock();
+                        if key == "source" {
+                            if inner.source.is_some() {
+                                return Err(LxError::EINVAL);
+                            }
+                            inner.source = Some(path);
+                        } else {
+                            inner.options.push(alloc::format!("{}={}", key, path));
+                        }
+                    }
+                    // No filesystem here takes a binary blob or a
+                    // descriptor as an option.
+                    _ => return Err(LxError::EINVAL),
+                }
+                Ok(0)
+            }
+        }
+    }
+
+    /// `fsmount(2)`.
+    pub fn sys_fsmount(&self, fs_fd: FileDesc, flags: usize, attr_flags: usize) -> SysResult {
+        self.may_mount_api()?;
+        if flags & !(FSMOUNT_CLOEXEC | FSMOUNT_NAMESPACE) != 0 {
+            return Err(LxError::EINVAL);
+        }
+        let ms = attr_to_ms(attr_flags)?;
+        let file_like = self.linux_process().get_file_like(fs_fd)?;
+        let ctx = file_like
+            .downcast_arc::<FsContext>()
+            .map_err(|_| LxError::EINVAL)?;
+        let (source, data) = {
+            let inner = ctx.inner.lock();
+            if inner.phase != Phase::Created {
+                return Err(LxError::EINVAL);
+            }
+            (inner.source.clone(), inner.options.join(","))
+        };
+        // The mount is held by a mount namespace of its own
+        // (`hook_namespace_init`, `CLONE_NEWNS`).
+        linux_object::landlock::check_ns(0x0002_0000)?;
+        ctx.inner.lock().phase = Phase::Mounted;
+        let mnt = Arc::new(DetachedMount::new(Pending::New {
+            fstype: ctx.fstype.clone(),
+            source,
+            data,
+            flags: ms,
+        }));
+        let fd = self
+            .linux_process()
+            .add_file_cloexec(mnt, flags & FSMOUNT_CLOEXEC != 0)?;
+        Ok(fd.into())
+    }
+
+    /// `open_tree(2)`.
+    pub fn sys_open_tree(&self, dfd: FileDesc, filename: UserInPtr<u8>, flags: usize) -> SysResult {
+        let cloexec = OpenFlags::CLOEXEC.bits();
+        let known = AT_EMPTY_PATH
+            | AT_NO_AUTOMOUNT
+            | AT_RECURSIVE
+            | AT_SYMLINK_NOFOLLOW
+            | OPEN_TREE_CLONE
+            | OPEN_TREE_NAMESPACE
+            | cloexec;
+        if flags & !known != 0 {
+            return Err(LxError::EINVAL);
+        }
+        let detached = flags & (OPEN_TREE_CLONE | OPEN_TREE_NAMESPACE) != 0;
+        if flags & (OPEN_TREE_CLONE | OPEN_TREE_NAMESPACE) == OPEN_TREE_CLONE | OPEN_TREE_NAMESPACE
+        {
+            return Err(LxError::EINVAL);
+        }
+        if flags & AT_RECURSIVE != 0 && !detached {
+            return Err(LxError::EINVAL);
+        }
+        if detached {
+            self.may_mount_api()?;
+        }
+        let name = filename.as_c_path()?;
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let empty = flags & AT_EMPTY_PATH != 0;
+        let proc = self.linux_process();
+        // What the descriptor is: an `O_PATH` one of the tree's root.
+        let file_like: Arc<dyn FileLike> = if name.is_empty() {
+            if !empty {
+                return Err(LxError::ENOENT);
+            }
+            proc.get_file_like(dfd)?
+        } else {
+            let mut oflags = OpenFlags::PATH;
+            if !follow {
+                oflags |= OpenFlags::NOFOLLOW;
+            }
+            let fd = self.openat_path(dfd, &name, oflags.bits(), 0, None)?;
+            let fd = FileDesc::from(fd);
+            let f = proc.get_file_like(fd)?;
+            proc.close_file(fd)?;
+            f
+        };
+        if detached {
+            let (path, _) = self.mount_api_path(dfd, &name, empty, follow)?;
+            linux_object::landlock::check_ns(0x0002_0000)?;
+            let mut clones = CLONES.lock();
+            clones.retain(|(w, _)| w.strong_count() > 0);
+            clones.push((
+                Arc::downgrade(&file_like),
+                Pending::Tree {
+                    path,
+                    recursive: flags & AT_RECURSIVE != 0,
+                },
+            ));
+        }
+        let fd = proc.add_file_cloexec(file_like, flags & cloexec != 0)?;
+        Ok(fd.into())
+    }
+
+    /// `move_mount(2)`.
+    pub fn sys_move_mount(
+        &self,
+        from_dfd: FileDesc,
+        from_path: UserInPtr<u8>,
+        to_dfd: FileDesc,
+        to_path: UserInPtr<u8>,
+        flags: usize,
+    ) -> SysResult {
+        if flags & !MOVE_MOUNT_MASK != 0 {
+            return Err(LxError::EINVAL);
+        }
+        if flags & (MOVE_MOUNT_BENEATH | MOVE_MOUNT_SET_GROUP)
+            == MOVE_MOUNT_BENEATH | MOVE_MOUNT_SET_GROUP
+        {
+            return Err(LxError::EINVAL);
+        }
+        self.may_mount_api()?;
+        let from = from_path.as_c_path()?;
+        let to = to_path.as_c_path()?;
+        let (from_name, from_file) = self.mount_api_path(
+            from_dfd,
+            &from,
+            flags & MOVE_MOUNT_F_EMPTY_PATH != 0,
+            flags & MOVE_MOUNT_F_SYMLINKS != 0,
+        )?;
+        let (to_name, _) = self.mount_api_path(
+            to_dfd,
+            &to,
+            flags & MOVE_MOUNT_T_EMPTY_PATH != 0,
+            flags & MOVE_MOUNT_T_SYMLINKS != 0,
+        )?;
+        let _ = (MOVE_MOUNT_F_AUTOMOUNTS, MOVE_MOUNT_T_AUTOMOUNTS);
+        super::mount::landlock_topology(self.linux_process(), &to_name, false)?;
+        if flags & MOVE_MOUNT_SET_GROUP != 0 {
+            // Every mount here is in the one peer group there is.
+            return Ok(0);
+        }
+        let proc = self.linux_process();
+        // A detached mount is attached; a mounted one is moved.
+        let pending = from_file.as_ref().and_then(|f| {
+            if let Ok(d) = f.clone().downcast_arc::<DetachedMount>() {
+                return Some(d.pending.lock().take().ok_or(LxError::EINVAL));
+            }
+            let mut clones = CLONES.lock();
+            let i = clones.iter().position(|(w, _)| same_file(f, w))?;
+            Some(Ok(clones.remove(i).1))
+        });
+        match pending {
+            Some(Err(e)) => return Err(e),
+            Some(Ok(Pending::New {
+                fstype,
+                source,
+                data,
+                flags: ms,
+            })) => {
+                mount_fs(proc, source.as_deref(), &to_name, &fstype, ms, &data)?;
+            }
+            Some(Ok(Pending::Tree { path, recursive })) => {
+                let ms = MS_BIND | if recursive { MS_REC } else { 0 };
+                mount_fs(proc, Some(&path), &to_name, "", ms, "")?;
+            }
+            None => {
+                if from_name.is_empty() {
+                    return Err(LxError::EINVAL);
+                }
+                mount_fs(proc, Some(&from_name), &to_name, "", MS_MOVE, "")?;
+            }
+        }
+        linux_object::fs::dcache_invalidate();
+        Ok(0)
+    }
+}

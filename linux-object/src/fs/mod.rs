@@ -3,6 +3,7 @@
 pub mod acl;
 mod block_mount;
 mod btrfs_mount;
+pub mod cgroupfs;
 pub mod ctty;
 pub(crate) mod dcache;
 pub mod devfs;
@@ -80,6 +81,7 @@ mod late_root;
 pub mod loopdev;
 mod memfd;
 mod mnt_ns;
+pub mod mount_fd;
 mod mount_ops;
 mod mount_state;
 mod mountinfo;
@@ -89,7 +91,7 @@ mod pidfd;
 mod pipe;
 mod proc_self;
 mod procfs;
-pub(crate) use procfs::proc_comm;
+pub(crate) use procfs::{proc_comm, thread_comm, thread_comm_unlocked};
 mod pseudo;
 pub mod pty;
 pub mod rcore_fs_wrapper;
@@ -117,6 +119,10 @@ mod timerfd;
 pub mod vgic_v2;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub mod x86_cpuid;
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+pub mod x86_emul;
+#[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
+pub mod x86_hyperv;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
 pub mod x86_insn;
 #[cfg(any(test, all(target_os = "none", target_arch = "x86_64")))]
@@ -337,7 +343,7 @@ pub use handle_fd::HandleFd;
 pub use inotify::{inotify_mask_contradiction, inotify_watch_lookup, Inotify, WatchLookup};
 pub use memfd::*;
 pub use mnt_ns::{MountNamespace, NsCopy};
-pub use perf::{sample_user as perf_sample_user, PerfEvent};
+pub use perf::{sample_user as perf_sample_user, PerfEvent, UprobeFile};
 pub use pidfd::{PidFd, PIDFD_THREAD};
 pub use pipe::{FifoPartner, Pipe, PIPE_BUF, PIPE_DEFAULT_CAPACITY};
 pub use rcore_fs::vfs::{self, PollStatus};
@@ -2905,7 +2911,8 @@ async fn mount_fstab(root: &Arc<MNode>) {
 }
 
 pub use mount_ops::{
-    mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option, with_resolved_addr,
+    fstype_known, mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option,
+    with_resolved_addr,
 };
 pub use mount_state::{
     check_umount_flags, MS_BIND, MS_MOVE, MS_PROPAGATION, MS_REMOUNT, ST_VALID, UMOUNT_NOFOLLOW,

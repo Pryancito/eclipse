@@ -1053,6 +1053,43 @@ fn two_programs_of_this_machine_are_joined_and_the_stack_is_not_told() {
     assert_eq!(stack.told(), Some(close_message(closed)));
 }
 
+/// `listen(fd, 0)` still holds one connection (`sk_acceptq_is_full`
+/// is `>`, not `>=`); a connect past that is not answered, and stays
+/// under way, until an accept makes room (liburing's connect.t).
+#[test]
+fn a_full_queue_leaves_a_connect_of_this_machine_under_way() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let l = stream(&stack);
+    assert_eq!(Socket::bind(&l, any(8085)), Ok(0));
+    assert_eq!(Socket::listen_backlog(&l, 0), Ok(0));
+    while stack.told().is_some() {}
+
+    let first = stream(&stack);
+    assert_eq!(connect(&first, at(HERE, 8085)), Err(LxError::EINPROGRESS));
+    assert!(status(&first).write);
+    let second = stream(&stack);
+    assert_eq!(connect(&second, at(HERE, 8085)), Err(LxError::EINPROGRESS));
+    assert!(!status(&second).write);
+    assert_eq!(connect(&second, at(HERE, 8085)), Err(LxError::EALREADY));
+
+    // The first is taken, and the second is let in.
+    let (_s, from) = accepted(&l);
+    assert_eq!(from, ip(Socket::endpoint(&first).unwrap()));
+    assert!(status(&second).write);
+    let (_s2, from) = accepted(&l);
+    assert_eq!(from, ip(Socket::endpoint(&second).unwrap()));
+
+    // One still waiting when the listener goes is refused.
+    let third = stream(&stack);
+    let fourth = stream(&stack);
+    assert_eq!(connect(&third, at(HERE, 8085)), Err(LxError::EINPROGRESS));
+    assert_eq!(connect(&fourth, at(HERE, 8085)), Err(LxError::EINPROGRESS));
+    assert!(!status(&fourth).write);
+    drop(l);
+    assert_eq!(connect(&fourth, at(HERE, 8085)), Err(LxError::ECONNREFUSED));
+}
+
 /// What two joined sockets write is what `lo` shows: a packet for
 /// each write, of what was written and the headers a segment has.
 #[test]
@@ -2026,6 +2063,52 @@ fn so_sndbuf_and_so_rcvbuf_are_kept_doubled_as_linux_keeps_them() {
     assert_eq!(opts.buffers().0, 2_000_000);
     assert_eq!(opts.set_buf(7, &[1, 0]), Some(Err(LxError::EINVAL)));
     assert_eq!(opts.set_buf(9, &1i32.to_ne_bytes()), None);
+}
+
+/// `SIOCOUTQ`: what was written and the stack has not given back as
+/// credit (acknowledged); of a connection within this machine, none.
+#[test]
+fn the_out_queue_is_what_the_stack_has_not_given_back() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let (s, sock) = connected(&stack, 1000);
+    assert_eq!(s.unsent(), 0);
+    assert_eq!(Socket::write(&s, &[7u8; 300], None), Ok(300));
+    assert_eq!(s.unsent(), 300);
+    events(&stack, &[(sock, EV_CREDIT, 200, &[])]);
+    assert_eq!(s.unsent(), 100);
+    events(&stack, &[(sock, EV_CREDIT, 500, &[])]);
+    assert_eq!(s.unsent(), 0);
+
+    let l = listener(&stack, any(8086));
+    let c = stream(&stack);
+    assert_eq!(connect(&c, at(HERE, 8086)), Err(LxError::EINPROGRESS));
+    let (_a, _) = accepted(&l);
+    assert_eq!(Socket::write(&c, b"hola", None), Ok(4));
+    assert_eq!(c.unsent(), 0);
+    assert_eq!(l.unsent(), 0);
+}
+
+/// `TCP_USER_TIMEOUT` reads back what was set (liburing's
+/// socket-getsetsock-cmd.t), and a negative one is refused.
+#[test]
+fn the_user_timeout_reads_back_as_set() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let (s, _) = connected(&stack, 1000);
+    assert_eq!(
+        Socket::tcp_getsockopt(&s, 18),
+        Some(Ok(0u32.to_ne_bytes().to_vec()))
+    );
+    assert_eq!(Socket::setsockopt(&s, 6, 18, &int(5000)), Ok(0));
+    assert_eq!(
+        Socket::tcp_getsockopt(&s, 18),
+        Some(Ok(5000u32.to_ne_bytes().to_vec()))
+    );
+    assert_eq!(
+        Socket::setsockopt(&s, 6, 18, &int(-1)),
+        Err(LxError::EINVAL)
+    );
 }
 
 #[test]

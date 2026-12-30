@@ -556,6 +556,109 @@ fn an_ipv6_datagram_socket_carries_ipv4() {
     assert_eq!(ip(Socket::endpoint(&other).unwrap()), at6("::1", 5354));
 }
 
+/// `MSG_MORE` and `UDP_CORK`: the parts go as one datagram, where the
+/// first said, at the first send without either (liburing's
+/// send-zerocopy).
+#[test]
+fn the_parts_of_a_corked_datagram_go_as_one() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let server = stack.socket();
+    assert_eq!(Socket::bind(&server, any(5355)), Ok(0));
+    let client = stack.socket();
+    while stack.told().is_some() {}
+    let mut buf = [0u8; 16];
+
+    client.send_more(true);
+    assert_eq!(
+        Socket::write(&client, b"ab", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert!(!readable(&server));
+    client.send_more(true);
+    assert_eq!(
+        Socket::write(&client, b"cd", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert_eq!(
+        Socket::write(&client, b"ef", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert_eq!(recv(&server, &mut buf).0, Ok(6));
+    assert_eq!(&buf[..6], b"abcdef");
+
+    assert_eq!(
+        Socket::setsockopt(&client, 17, 1, &1i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(
+        Socket::write(&client, b"gh", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert_eq!(
+        Socket::write(&client, b"ij", to([127, 0, 0, 1], 5355)),
+        Ok(2)
+    );
+    assert!(!readable(&server));
+    assert_eq!(
+        Socket::setsockopt(&client, 17, 1, &0i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(recv(&server, &mut buf).0, Ok(4));
+    assert_eq!(&buf[..4], b"ghij");
+}
+
+/// `IP_PKTINFO` and `IP_RECVORIGDSTADDR`: a read says where the
+/// datagram was sent to, as liburing's recv tests read it.
+#[test]
+fn a_datagram_read_says_where_it_was_sent_when_asked() {
+    let _g = LOCK.lock();
+    let stack = stack();
+    let server = stack.socket();
+    assert_eq!(Socket::bind(&server, any(5354)), Ok(0));
+    let client = stack.socket();
+    while stack.told().is_some() {}
+    let mut buf = [0u8; 16];
+
+    // Nothing unless asked.
+    assert_eq!(
+        Socket::write(&client, b"uno", to([127, 0, 0, 7], 5354)),
+        Ok(3)
+    );
+    assert_eq!(recv(&server, &mut buf).0, Ok(3));
+    assert!(server.recv_cmsg_bytes().is_empty());
+
+    assert_eq!(
+        Socket::setsockopt(&server, 0, 8, &1i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(
+        Socket::setsockopt(&server, 0, 20, &1i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(
+        Socket::write(&client, b"dos", to([127, 0, 0, 7], 5354)),
+        Ok(3)
+    );
+    assert_eq!(recv(&server, &mut buf).0, Ok(3));
+    let said = server.recv_cmsg_bytes();
+    assert_eq!(said.len(), 2);
+    let (level, typ, info) = &said[0];
+    assert_eq!((*level, *typ, info.len()), (0, 8, 12));
+    assert_eq!(&info[4..], &[127, 0, 0, 7, 127, 0, 0, 7]);
+    let (level, typ, addr) = &said[1];
+    assert_eq!((*level, *typ, addr.len()), (0, 20, 16));
+    assert_eq!(&addr[..8], &[2, 0, 0x14, 0xea, 127, 0, 0, 7]);
+
+    // Off again.
+    assert_eq!(
+        Socket::setsockopt(&server, 0, 8, &0i32.to_ne_bytes()),
+        Ok(0)
+    );
+    assert_eq!(Socket::setsockopt(&server, 0, 20, &[0u8]), Ok(0));
+    assert!(server.recv_cmsg_bytes().is_empty());
+}
+
 #[test]
 fn a_datagram_socket_bound_to_this_machine_is_not_the_stacks() {
     let _g = LOCK.lock();

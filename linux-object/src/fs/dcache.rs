@@ -395,6 +395,9 @@ pub fn note_absent(seen: u64, root: &Arc<dyn INode>, path: &str, walked: &Walked
     if path.is_empty() || walked.jumped || walked.top() == Some("proc") {
         return;
     }
+    if on_cgroupfs(walked, None) {
+        return;
+    }
     // A miss keeps no gates to ask each walker again, as a found entry does,
     // and `is_absent` is asked before the walk: one behind a directory not
     // everybody may search would answer `ENOENT` to a walker the directory
@@ -462,6 +465,22 @@ impl Inner {
     }
 }
 
+/// Whether a walk went through a cgroup filesystem, or ends on one: its
+/// files are made per lookup, and come and go with the controllers.
+fn on_cgroupfs(walked: &Walked, inode: Option<&Arc<dyn INode>>) -> bool {
+    use super::cgroupfs::{any_mounted, is_cgroup_dev};
+    if !any_mounted() {
+        return false;
+    }
+    walked
+        .deps
+        .as_ref()
+        .is_some_and(|d| d.iter().any(|(dev, _, _)| is_cgroup_dev(dev)))
+        || inode
+            .and_then(|i| i.metadata().ok())
+            .is_some_and(|m| is_cgroup_dev(m.dev))
+}
+
 fn store_found(
     seen: Option<u64>,
     root: &Arc<dyn INode>,
@@ -470,6 +489,9 @@ fn store_found(
     walked: &Walked,
 ) {
     if walked.jumped || walked.top() == Some("proc") {
+        return;
+    }
+    if on_cgroupfs(walked, Some(inode)) {
         return;
     }
     // A walk that did not say what it looked up could never be dropped;

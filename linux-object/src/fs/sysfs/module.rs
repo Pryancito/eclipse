@@ -79,12 +79,68 @@ impl INode for UvmMigrateFile {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 }
 
 /// The modules this tree has a directory for.
-const MODULES: &[&str] = &["nvidia"];
+const MODULES: &[&str] = &["nvidia", "tcp_cubic"];
+
+/// `tcp_cubic`'s parameters: the network's knobs of that name
+/// ([`crate::net::sysctl`]), which the stack's TCP reads.
+const CUBIC_PARAMS: &[&str] = &[
+    "beta",
+    "bic_scale",
+    "fast_convergence",
+    "hystart",
+    "hystart_ack_delta_us",
+    "hystart_detect",
+    "hystart_low_window",
+    "tcp_friendliness",
+];
+
+/// `/sys/module/tcp_cubic/parameters/<param>`: an `int` parameter of
+/// `0644`, read and written as the knob of that name.
+struct CubicParamFile(usize);
+
+impl INode for CubicParamFile {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
+        let mut text = crate::net::sysctl::value(self.0);
+        text.push('\n');
+        Pseudo::new(&text, FileType::File).read_at(offset, buf)
+    }
+    fn write_at(&self, _offset: usize, buf: &[u8]) -> Result<usize> {
+        let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidParam)?;
+        crate::net::sysctl::set(self.0, text).map_err(|_| FsError::InvalidParam)?;
+        crate::net::user_stack::knobs(crate::net::sysctl::stack_text());
+        Ok(buf.len())
+    }
+    fn poll(&self) -> Result<PollStatus> {
+        Ok(PollStatus {
+            read: true,
+            write: true,
+            error: false,
+            hangup: false,
+        })
+    }
+    fn metadata(&self) -> Result<Metadata> {
+        let mut metadata = Pseudo::new("", FileType::File).metadata()?;
+        metadata.mode = 0o644;
+        Ok(metadata)
+    }
+    fn set_metadata(&self, _metadata: &Metadata) -> Result<()> {
+        Ok(())
+    }
+    fn resize(&self, _len: usize) -> Result<()> {
+        Ok(())
+    }
+    fn as_any_ref(&self) -> &dyn Any {
+        self
+    }
+    fn fs(&self) -> Arc<dyn FileSystem> {
+        Arc::new(SysFS)
+    }
+}
 
 /// The `nvidia` parameters, in the order `ls` shows them.
 const NVIDIA_PARAMS: &[&str] = &[
@@ -191,6 +247,7 @@ impl ModuleDir {
         match self {
             Self::Root => MODULES,
             Self::Module(_) => &["parameters"],
+            Self::Parameters(1) => CUBIC_PARAMS,
             Self::Parameters(_) => NVIDIA_PARAMS,
         }
     }
@@ -220,7 +277,7 @@ impl INode for ModuleDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match (self.0, name) {
@@ -235,6 +292,12 @@ impl INode for ModuleDirINode {
                 Ok(Arc::new(ModuleDirINode(ModuleDir::Parameters(i))))
             }
             (ModuleDir::Module(_), _) => Err(FsError::EntryNotFound),
+            (ModuleDir::Parameters(1), p) => CUBIC_PARAMS
+                .contains(&p)
+                .then(|| crate::net::sysctl::find("tcp_cubic", p))
+                .flatten()
+                .map(|at| Arc::new(CubicParamFile(at)) as Arc<dyn INode>)
+                .ok_or(FsError::EntryNotFound),
             (ModuleDir::Parameters(_), "uvm_migrate") => Ok(Arc::new(UvmMigrateFile)),
             (ModuleDir::Parameters(_), p) => read_nvidia_param(p)
                 .map(|v| Arc::new(Pseudo::new(&v, FileType::File)) as Arc<dyn INode>)
@@ -313,6 +376,31 @@ mod tests {
             assert!(p.read(name).is_some(), "{} listed but has no value", name);
         }
         assert!(p.read("modeset").is_none());
+    }
+
+    #[test]
+    fn tcp_cubic_parameters_are_the_knobs_the_stack_reads() {
+        let f = SYS_ROOT
+            .lookup_follow("module/tcp_cubic/parameters/hystart_low_window", 4)
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = f.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"16\n");
+        f.write_at(0, b"8\n").unwrap();
+        assert_eq!(
+            crate::net::sysctl::get("tcp_cubic", "hystart_low_window").unwrap(),
+            "8"
+        );
+        assert!(f.write_at(0, b"many").is_err());
+        f.write_at(0, b"16").unwrap();
+        let dir = SYS_ROOT
+            .lookup_follow("module/tcp_cubic/parameters", 4)
+            .unwrap();
+        for (i, name) in CUBIC_PARAMS.iter().enumerate() {
+            assert_eq!(dir.get_entry(i + 2).unwrap(), *name);
+            assert!(dir.find(name).is_ok(), "{}", name);
+        }
+        assert!(dir.find("modeset").is_err());
     }
 
     #[test]

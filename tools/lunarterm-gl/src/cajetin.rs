@@ -1,10 +1,12 @@
 //! El **cajetin de la IA** dentro de la ventana del terminal.
 //!
 //! `Ctrl+Shift+E` explica el ultimo bloque que fallo y `Ctrl+Shift+P` pide una
-//! orden para lo que se escriba. Lo que vuelve **se enseña, no se ejecuta**: una
-//! propuesta se acepta con Enter y lo unico que hace es **escribir la orden en
-//! el indicador**, sin salto de linea. La ejecuta el Enter de Moebius, cuando la
-//! ha leido. Esa regla es de [`crate::ia::Propuesta`] y aqui no se afloja.
+//! orden para lo que se escriba. **Cuanto se ejecuta de lo que vuelve lo decide
+//! el codigo y nunca el modelo**, en los tres niveles que eligio Moebius y que
+//! reparte [`crate::permiso::de_la_orden`]: lo que **solo mira** se ejecuta
+//! solo, lo que **cambia algo** espera el Enter, y lo que **borra** pide ademas
+//! que se escriba [`PALABRA`]. Los bytes salen siempre de
+//! [`crate::ia::Propuesta`], que rechaza cualquier byte de control.
 //!
 //! **`Ctrl+Shift` y no `Ctrl` a secas**: `Ctrl+E` y `Ctrl+P` ya significan algo
 //! en readline, y quitarselos a un programa de dentro seria romperlo.
@@ -34,6 +36,7 @@ use crate::eclipse::paleta;
 
 use crate::bloques::Bloque;
 use crate::ia::{self, Pregunta, Propuesta, Respuesta, Riesgo};
+use crate::permiso::{self, Permiso};
 
 /// Lo que el hilo del modelo manda de vuelta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +63,12 @@ pub enum Estado {
     Contesto(Box<Respuesta>),
     /// Lo que salio mal.
     Fallo(String),
+    /// **Lo que borra, esperando a que se escriba «si».**
+    ///
+    /// Un segundo Enter no vale de confirmacion: con Enter se acepta todo lo
+    /// demas, y quien viene dandole a Enter lo daria tambien aqui. Hay que
+    /// escribir la palabra.
+    Confirmando { propuesta: Box<Propuesta>, escrito: String },
 }
 
 /// Lo que el cajetin le pide al programa, que el no puede hacer solo.
@@ -69,9 +78,13 @@ pub enum Hacer {
     Nada,
     /// Preguntar al modelo esto, en otro hilo.
     Preguntar { que: Pregunta, frase: String },
-    /// **Escribir estos bytes en la pty**, que es lo unico que hace aceptar una
-    /// propuesta: dejar la orden en el indicador. Nunca lleva salto de linea.
-    Teclear(Vec<u8>),
+    /// **Ejecutar la orden**: los mismos bytes con un retorno detras.
+    ///
+    /// Solo sale de aqui cuando [`crate::permiso::de_la_orden`] ha dicho de que
+    /// nivel es la orden: sola si solo mira, con un Enter si cambia algo, y con
+    /// una confirmacion escrita si borra. **El nivel lo decide ese codigo, no el
+    /// modelo.**
+    Ejecutar(Vec<u8>),
 }
 
 /// Una tecla, ya traducida a lo poco que el cajetin entiende.
@@ -218,9 +231,14 @@ impl Cajetin {
     }
 
     /// Recoge lo que haya mandado el hilo del modelo, **sin bloquear**.
-    pub fn atender(&mut self) {
+    ///
+    /// Devuelve [`Hacer::Ejecutar`] cuando lo que contesto el modelo es del
+    /// primer nivel (**solo mira**): eso se ejecuta solo, sin esperar a nadie,
+    /// que es lo que eligio Moebius. Todo lo demas se queda enseñado.
+    #[must_use = "lo que solo mira se ejecuta solo, y estos son sus bytes"]
+    pub fn atender(&mut self) -> Hacer {
         let Some(canal) = &self.canal else {
-            return;
+            return Hacer::Nada;
         };
         loop {
             match canal.try_recv() {
@@ -231,16 +249,21 @@ impl Cajetin {
                     }
                 },
                 Ok(Noticia::Contesto(r)) => {
-                    self.estado = Estado::Contesto(r);
                     self.canal = None;
-                    return;
+                    // Lo que solo mira se ejecuta solo. La propuesta se deja
+                    // enseñada igual, para que se vea QUE se ejecuto.
+                    let sola = propuesta_de(&r)
+                        .filter(|p| permiso::de_la_orden(&p.orden) == Permiso::SoloMira)
+                        .and_then(Propuesta::ejecutar);
+                    self.estado = Estado::Contesto(r);
+                    return sola.map_or(Hacer::Nada, Hacer::Ejecutar);
                 },
                 Ok(Noticia::Fallo(f)) => {
                     self.estado = Estado::Fallo(f);
                     self.canal = None;
-                    return;
+                    return Hacer::Nada;
                 },
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => return Hacer::Nada,
                 // El hilo se acabo sin decir nada: **es un fallo, no un
                 // silencio**. Sin esto el cajetin se queda «pensando» para
                 // siempre.
@@ -250,7 +273,7 @@ impl Cajetin {
                             Estado::Fallo("el hilo del modelo se acabo sin contestar".into());
                     }
                     self.canal = None;
-                    return;
+                    return Hacer::Nada;
                 },
             }
         }
@@ -265,17 +288,28 @@ impl Cajetin {
             },
             Pulsacion::Entrar => self.aceptar(),
             Pulsacion::Retroceso => {
-                if let Estado::Escribiendo(frase) = &mut self.estado {
-                    frase.pop();
+                match &mut self.estado {
+                    Estado::Escribiendo(frase) => {
+                        frase.pop();
+                    },
+                    Estado::Confirmando { escrito, .. } => {
+                        escrito.pop();
+                    },
+                    _ => {},
                 }
                 Hacer::Nada
             },
             // Lo que escribe, **solo mientras se escribe la frase**: una tecla
             // sobre una respuesta no la cambia.
             Pulsacion::Texto(t) => {
-                if let Estado::Escribiendo(frase) = &mut self.estado {
+                let donde = match &mut self.estado {
+                    Estado::Escribiendo(frase) => Some(frase),
+                    Estado::Confirmando { escrito, .. } => Some(escrito),
+                    _ => None,
+                };
+                if let Some(donde) = donde {
                     for c in t.chars().filter(|c| !c.is_control()) {
-                        frase.push(c);
+                        donde.push(c);
                     }
                 }
                 Hacer::Nada
@@ -301,22 +335,47 @@ impl Cajetin {
                 Hacer::Preguntar { que: Pregunta::Proponer, frase }
             },
             Estado::Contesto(respuesta) => {
-                let propuesta = match respuesta.as_ref() {
-                    Respuesta::Orden(p) => Some(p),
-                    Respuesta::Explicacion { propuesta, .. } => propuesta.as_ref(),
-                    Respuesta::NoPuedo { .. } => None,
+                let Some(propuesta) = propuesta_de(respuesta).cloned() else {
+                    // Sin orden, Enter solo cierra.
+                    self.cerrar();
+                    return Hacer::Nada;
                 };
-                match propuesta.and_then(|p| p.teclear()) {
-                    Some(bytes) => {
-                        self.cerrar();
-                        Hacer::Teclear(bytes)
-                    },
-                    // Sin orden que teclear, Enter solo cierra.
-                    None => {
+                match permiso::de_la_orden(&propuesta.orden) {
+                    // Ya se ejecuto sola al llegar: Enter solo cierra.
+                    Permiso::SoloMira => {
                         self.cerrar();
                         Hacer::Nada
                     },
+                    // **Lo que cambia algo esperaba este Enter.**
+                    Permiso::Cambia => match propuesta.ejecutar() {
+                        Some(bytes) => {
+                            self.cerrar();
+                            Hacer::Ejecutar(bytes)
+                        },
+                        None => {
+                            self.cerrar();
+                            Hacer::Nada
+                        },
+                    },
+                    // Lo que borra pide otra confirmacion, y esta no es un
+                    // Enter: hay que escribir la palabra.
+                    Permiso::SinVuelta => {
+                        self.estado = Estado::Confirmando {
+                            propuesta: Box::new(propuesta),
+                            escrito: String::new(),
+                        };
+                        Hacer::Nada
+                    },
                 }
+            },
+            Estado::Confirmando { propuesta, escrito } => {
+                if !escrito.trim().eq_ignore_ascii_case(PALABRA) {
+                    // Ni se ejecuta ni se cierra: lo escrito no es la palabra.
+                    return Hacer::Nada;
+                }
+                let bytes = propuesta.ejecutar();
+                self.cerrar();
+                bytes.map_or(Hacer::Nada, Hacer::Ejecutar)
             },
             _ => Hacer::Nada,
         }
@@ -369,12 +428,34 @@ impl Cajetin {
                     Linea::tenue("Esc cierra"),
                 ],
             },
+            Estado::Confirmando { propuesta, escrito } => vec![
+                Linea::de("Esto no tiene vuelta atras", paleta().peligro),
+                Linea {
+                    texto: format!("$ {}", propuesta.orden),
+                    frente: paleta().acento,
+                    negrita: true,
+                },
+                Linea::llana(format!("Escribe «{PALABRA}» y Enter para ejecutarla: {escrito}_")),
+                Linea::tenue("Esc la deja sin hacer"),
+            ],
             Estado::Fallo(dicho) => vec![
                 Linea::titulo("No se pudo preguntar"),
                 Linea::de(dicho, paleta().peligro),
                 Linea::tenue("Esc cierra"),
             ],
         }
+    }
+}
+
+/// Lo que hay que escribir para confirmar lo que no tiene vuelta atras.
+pub const PALABRA: &str = "si";
+
+/// La propuesta que trae una respuesta, si trae alguna.
+fn propuesta_de(respuesta: &Respuesta) -> Option<&Propuesta> {
+    match respuesta {
+        Respuesta::Orden(p) => Some(p),
+        Respuesta::Explicacion { propuesta, .. } => propuesta.as_ref(),
+        Respuesta::NoPuedo { .. } => None,
     }
 }
 
@@ -396,7 +477,13 @@ fn de_la_propuesta(p: &Propuesta) -> Vec<Linea> {
     }
 
     if p.sana() {
-        lineas.push(Linea::tenue("Enter la escribe en el indicador (no la ejecuta) · Esc cierra"));
+        // **Lo que dice tiene que ser lo que pasa**: los tres niveles los
+        // decide `permiso::de_la_orden`, no el modelo ni esta linea.
+        lineas.push(Linea::tenue(match permiso::de_la_orden(&p.orden) {
+            Permiso::SoloMira => "solo mira: ya se esta ejecutando · Esc cierra",
+            Permiso::Cambia => "Enter la ejecuta · Esc cierra",
+            Permiso::SinVuelta => "Enter pide confirmacion (esto borra) · Esc cierra",
+        }));
     } else {
         // Una orden con bytes de control no se teclea de ninguna manera: es
         // justo lo que podria venir metido en la salida de otro programa.
@@ -529,7 +616,7 @@ mod tests {
                 let (manda, recibe) = std::sync::mpsc::channel();
                 c.escuchar(recibe);
                 manda.send(Noticia::Contesto(Box::new(propuesta("ls")))).unwrap();
-                c.atender();
+                let _ = c.atender();
             }),
         ] {
             let mut c = Cajetin::nuevo();
@@ -540,24 +627,78 @@ mod tests {
         }
     }
 
+    /// **Primer nivel: lo que solo mira se ejecuta solo**, en cuanto contesta
+    /// el modelo y sin que nadie pulse nada. Lo eligio asi Moebius.
     #[test]
-    fn aceptar_una_propuesta_escribe_la_orden_sin_salto_de_linea() {
+    fn lo_que_solo_mira_se_ejecuta_solo_al_llegar() {
         let mut c = Cajetin::nuevo();
         c.explicar();
         let (manda, recibe) = std::sync::mpsc::channel();
         c.escuchar(recibe);
-        manda.send(Noticia::Contesto(Box::new(propuesta("rm /tmp/x.tmp")))).unwrap();
-        c.atender();
-
-        let Hacer::Teclear(bytes) = c.tecla(&Pulsacion::Entrar) else {
-            panic!("aceptar escribe la orden; estado: {:?}", c.estado());
+        manda.send(Noticia::Contesto(Box::new(propuesta("ls -la /tmp")))).unwrap();
+        let Hacer::Ejecutar(bytes) = c.atender() else {
+            panic!("lo que solo mira se ejecuta solo; estado: {:?}", c.estado());
         };
-        assert_eq!(bytes, b"rm /tmp/x.tmp".to_vec());
-        assert!(
-            !bytes.contains(&b'\n') && !bytes.contains(&b'\r'),
-            "**sin salto de linea**: la ejecuta el Enter de Moebius, no esto"
-        );
+        // **El retorno de carro es la diferencia entre enseñar y ejecutar.**
+        assert_eq!(bytes, b"ls -la /tmp\r".to_vec());
+        // Y la propuesta se queda enseñada, para que se vea QUE se ejecuto.
+        assert!(visto(&c).contains("ls -la /tmp"), "{}", visto(&c));
+        assert!(visto(&c).contains("ya se esta ejecutando"), "{}", visto(&c));
+    }
+
+    /// **Segundo nivel: lo que cambia algo espera un Enter.**
+    #[test]
+    fn lo_que_cambia_algo_se_ejecuta_con_un_enter() {
+        let mut c = Cajetin::nuevo();
+        c.explicar();
+        let (manda, recibe) = std::sync::mpsc::channel();
+        c.escuchar(recibe);
+        manda.send(Noticia::Contesto(Box::new(propuesta("touch /tmp/x")))).unwrap();
+        assert_eq!(c.atender(), Hacer::Nada, "esta no se ejecuta sola");
+        assert!(visto(&c).contains("Enter la ejecuta"), "{}", visto(&c));
+        let Hacer::Ejecutar(bytes) = c.tecla(&Pulsacion::Entrar) else {
+            panic!("el Enter la ejecuta; estado: {:?}", c.estado());
+        };
+        assert_eq!(bytes, b"touch /tmp/x\r".to_vec());
         assert!(!c.se_ve(), "y el cajetin suelta las teclas");
+    }
+
+    /// **Tercer nivel: lo que borra pide otra confirmacion**, y no es un Enter:
+    /// con Enter se acepta todo lo demas, y quien viene dandole a Enter lo
+    /// daria tambien aqui. Hay que escribir la palabra.
+    #[test]
+    fn lo_que_borra_pide_que_se_escriba_la_palabra() {
+        let preparar = || {
+            let mut c = Cajetin::nuevo();
+            c.explicar();
+            let (manda, recibe) = std::sync::mpsc::channel();
+            c.escuchar(recibe);
+            manda.send(Noticia::Contesto(Box::new(propuesta("rm -rf /tmp/x")))).unwrap();
+            assert_eq!(c.atender(), Hacer::Nada, "esta no se ejecuta sola");
+            assert_eq!(c.tecla(&Pulsacion::Entrar), Hacer::Nada, "el Enter solo pide confirmacion");
+            c
+        };
+
+        // Lo que se escribe tiene que ser la palabra.
+        let mut c = preparar();
+        assert!(visto(&c).contains("no tiene vuelta atras"), "{}", visto(&c));
+        c.tecla(&Pulsacion::Texto("no".into()));
+        assert_eq!(c.tecla(&Pulsacion::Entrar), Hacer::Nada, "«no» no la ejecuta");
+        assert!(c.se_ve(), "y sigue preguntando");
+
+        // Y con la palabra, se ejecuta.
+        let mut c = preparar();
+        c.tecla(&Pulsacion::Texto(PALABRA.into()));
+        let Hacer::Ejecutar(bytes) = c.tecla(&Pulsacion::Entrar) else {
+            panic!("con la palabra se ejecuta; estado: {:?}", c.estado());
+        };
+        assert_eq!(bytes, b"rm -rf /tmp/x\r".to_vec());
+
+        // Escape la deja sin hacer.
+        let mut c = preparar();
+        c.tecla(&Pulsacion::Texto(PALABRA.into()));
+        assert_eq!(c.tecla(&Pulsacion::Escape), Hacer::Nada);
+        assert!(!c.se_ve());
     }
 
     #[test]
@@ -567,7 +708,7 @@ mod tests {
         let (manda, recibe) = std::sync::mpsc::channel();
         c.escuchar(recibe);
         manda.send(Noticia::Contesto(Box::new(propuesta("rm x\nreboot")))).unwrap();
-        c.atender();
+        let _ = c.atender();
         assert!(visto(&c).contains("bytes de control"), "lo que enseña: {}", visto(&c));
         assert_eq!(c.tecla(&Pulsacion::Entrar), Hacer::Nada, "y Enter no escribe nada");
     }
@@ -579,7 +720,7 @@ mod tests {
         let (manda, recibe) = std::sync::mpsc::channel();
         c.escuchar(recibe);
         manda.send(Noticia::Contesto(Box::new(propuesta("rm -rf /tmp/x")))).unwrap();
-        c.atender();
+        let _ = c.atender();
         assert!(
             visto(&c).contains(Riesgo::BorraDatos.dicho()),
             "el aviso lo pone `Riesgo::de_la_orden`, no el modelo: {}",
@@ -591,7 +732,7 @@ mod tests {
         let (manda, recibe) = std::sync::mpsc::channel();
         c.escuchar(recibe);
         manda.send(Noticia::Contesto(Box::new(propuesta("free -h")))).unwrap();
-        c.atender();
+        let _ = c.atender();
         assert!(
             !visto(&c).contains(Riesgo::BorraDatos.dicho()),
             "y no salta donde no toca: {}",
@@ -608,12 +749,12 @@ mod tests {
         assert!(visto(&c).contains("pensando"), "{}", visto(&c));
 
         manda.send(Noticia::Avance { fichas: 40, de: 120 }).unwrap();
-        c.atender();
+        let _ = c.atender();
         assert!(visto(&c).contains("40 de 120"), "{}", visto(&c));
         assert!(c.pensando_desde_ms().is_some());
 
         manda.send(Noticia::Contesto(Box::new(propuesta("ls")))).unwrap();
-        c.atender();
+        let _ = c.atender();
         assert!(matches!(c.estado(), Estado::Contesto(_)));
         assert!(visto(&c).contains("ls"));
     }
@@ -625,7 +766,7 @@ mod tests {
         let (manda, recibe) = std::sync::mpsc::channel::<Noticia>();
         c.escuchar(recibe);
         drop(manda);
-        c.atender();
+        let _ = c.atender();
         assert!(
             matches!(c.estado(), Estado::Fallo(_)),
             "sin esto se queda «pensando» para siempre: {:?}",
@@ -641,7 +782,7 @@ mod tests {
         c.escuchar(recibe);
         let empezo = Instant::now();
         for _ in 0..1000 {
-            c.atender();
+            let _ = c.atender();
         }
         assert!(
             empezo.elapsed() < std::time::Duration::from_millis(500),
@@ -658,7 +799,7 @@ mod tests {
         let (manda, recibe) = std::sync::mpsc::channel();
         c.escuchar(recibe);
         manda.send(Noticia::Contesto(Box::new(propuesta("ls")))).unwrap();
-        c.atender();
+        let _ = c.atender();
         let antes = visto(&c);
         escribir(&mut c, "hola");
         assert_eq!(visto(&c), antes);

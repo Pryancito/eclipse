@@ -2392,6 +2392,7 @@ pub fn take_need_resched() -> bool {
     let taken = NEED_RESCHED.fetch_and(!bit, Ordering::AcqRel) & bit != 0;
     if taken {
         RESCHED_TAKEN.fetch_add(1, Ordering::Relaxed);
+        crate::rt_rank::clear_woken(cpu);
     }
     taken
 }
@@ -2580,11 +2581,22 @@ impl ExecutorRuntime {
         future: F,
         affinity: Option<Arc<AtomicU64>>,
     ) -> Key {
+        self.add_task_ranked(priority, future, affinity, None)
+    }
+
+    /// [`add_task`](Self::add_task) in the scheduling class `rank` names.
+    fn add_task_ranked<F: Future<Output = ()> + 'static + Send>(
+        &self,
+        priority: usize,
+        future: F,
+        affinity: Option<Arc<AtomicU64>>,
+        rank: Option<Arc<AtomicU8>>,
+    ) -> Key {
         debug_assert_eq!(
             priority, DEFAULT_PRIORITY,
             "only DEFAULT_PRIORITY is scanned by the generator"
         );
-        self.task_collection.add_task(future, affinity)
+        self.task_collection.add_task_ranked(future, affinity, rank)
     }
 
     fn remove_task(&self, key: Key) {
@@ -3401,6 +3413,19 @@ pub fn spawn_with_affinity(
     }
 }
 
+/// [`spawn_with_affinity`] of a thread whose scheduling class is `rank`
+/// (shared, so `sched_setscheduler` is seen by the run queue at once; see
+/// [`crate::rt_rank`]).
+pub fn spawn_ranked(
+    future: impl Future<Output = ()> + Send + 'static,
+    affinity: Arc<AtomicU64>,
+    rank: Arc<AtomicU8>,
+) {
+    super::run_with_intr_saved_off! {
+        spawn_task_ranked(future, None, None, Some(affinity), Some(rank))
+    }
+}
+
 /// Spawn a coroutine with `priority`, `cpu_id` and an optional affinity mask.
 /// Default priority: DEFAULT_PRIORITY
 /// Default cpu_id: the least-loaded CPU allowed by `affinity`
@@ -3409,6 +3434,17 @@ pub fn spawn_task(
     priority: Option<usize>,
     cpu_id: Option<usize>,
     affinity: Option<Arc<AtomicU64>>,
+) {
+    spawn_task_ranked(future, priority, cpu_id, affinity, None)
+}
+
+/// [`spawn_task`] in the scheduling class `rank` names (`None`: fair).
+pub fn spawn_task_ranked(
+    future: impl Future<Output = ()> + Send + 'static,
+    priority: Option<usize>,
+    cpu_id: Option<usize>,
+    affinity: Option<Arc<AtomicU64>>,
+    rank: Option<Arc<AtomicU8>>,
 ) {
     debug!("try to spawn {:?} {:?}", priority, cpu_id);
     let priority = priority.unwrap_or(DEFAULT_PRIORITY);
@@ -3498,7 +3534,7 @@ pub fn spawn_task(
         best = park_cpu_if_cold(best, executor_ready_mask());
         (GLOBAL_RUNTIME.force(best), best)
     };
-    crate::diag::diag_lock(runtime).add_task(priority, future, affinity);
+    crate::diag::diag_lock(runtime).add_task_ranked(priority, future, affinity, rank);
     // A new task is born `notified` on `target_cpu`'s queue, which is the same
     // situation as a wake: if that CPU is halted it would not notice until its
     // next tick, and if it is busy the new task would not get to run until the

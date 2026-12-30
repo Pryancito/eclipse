@@ -1096,12 +1096,13 @@ impl Hears {
 /// its length: a loop of empty datagrams added nothing to `queued_bytes`, so
 /// a socket nobody read queued them without end, a heap entry each.
 /// `queued_bytes` stays the payload, which is what `/proc/net/udp` shows.
-const DATAGRAM_COST: usize = core::mem::size_of::<(IpEndpoint, Vec<u8>, u8)>();
+const DATAGRAM_COST: usize = core::mem::size_of::<(IpEndpoint, Vec<u8>, u8, Ipv4Address)>();
 
 struct Inner {
-    /// What arrived: who sent it, the bytes, and the hops it had left
-    /// when that is known (ICMPv6), else 0.
-    queue: VecDeque<(IpEndpoint, Vec<u8>, u8)>,
+    /// What arrived: who sent it, the bytes, the hops it had left when
+    /// that is known (ICMPv6), else 0, and the address of IPv4 it was
+    /// sent to when that is known, else 0.0.0.0.
+    queue: VecDeque<(IpEndpoint, Vec<u8>, u8, Ipv4Address)>,
     queued_bytes: usize,
     /// The port, once bound.
     port: Option<u16>,
@@ -1121,6 +1122,9 @@ struct Inner {
     last_msg_flags: i32,
     /// The hops of the last read, for `recvmsg`.
     last_hops: u8,
+    /// Where the last read was sent to, for `recvmsg` (`IP_PKTINFO`):
+    /// 0.0.0.0 when not known.
+    last_to: Ipv4Address,
     /// The types of ICMPv6 a raw socket does not want (`ICMP6_FILTER`):
     /// a bit each, set for one that is not, as the program wrote them
     /// (words of 32 bits, the lowest byte first on every machine this
@@ -1167,6 +1171,15 @@ impl Shared {
 
     /// [`deliver`](Self::deliver), of what had `hops` left.
     fn deliver_with(&self, from: IpEndpoint, data: &[u8], hops: u8) -> bool {
+        self.deliver_all(from, data, hops, Ipv4Address::UNSPECIFIED)
+    }
+
+    /// [`deliver`](Self::deliver), of what was sent to `to`.
+    fn deliver_to(&self, from: IpEndpoint, to: Ipv4Address, data: &[u8]) -> bool {
+        self.deliver_all(from, data, 0, to)
+    }
+
+    fn deliver_all(&self, from: IpEndpoint, data: &[u8], hops: u8, to: Ipv4Address) -> bool {
         let mut inner = self.inner.lock();
         if self.hears == Hears::Datagrams && !hears_from(inner.remote, from) {
             return false;
@@ -1186,7 +1199,7 @@ impl Shared {
         }
         copy.extend_from_slice(data);
         inner.queued_bytes += data.len();
-        inner.queue.push_back((from, copy, hops));
+        inner.queue.push_back((from, copy, hops, to));
         self.bus.lock().set(Event::READABLE);
         true
     }
@@ -1209,6 +1222,7 @@ impl Shared {
                 flags: OpenFlags::RDWR,
                 last_msg_flags: 0,
                 last_hops: 0,
+                last_to: Ipv4Address::UNSPECIFIED,
                 blocked: [0; 32],
                 read_closed: false,
                 write_closed: false,
@@ -1349,17 +1363,18 @@ impl Shared {
                 // A connected socket hears its peer and nobody else. One of
                 // datagrams is told so as they arrive (`compute_score`),
                 // and what was queued before the connect stays to be read.
-                while matches!((inner.queue.front(), remote), (Some((from, _, _)), Some(peer)) if *from != peer)
+                while matches!((inner.queue.front(), remote), (Some((from, ..)), Some(peer)) if *from != peer)
                 {
-                    if let Some((_, dropped, _)) = inner.queue.pop_front() {
+                    if let Some((_, dropped, ..)) = inner.queue.pop_front() {
                         inner.queued_bytes -= dropped.len();
                     }
                 }
-                if let Some((from, datagram, hops)) = inner.queue.front() {
-                    let (from, len, hops) = (*from, datagram.len(), *hops);
+                if let Some((from, datagram, hops, to)) = inner.queue.front() {
+                    let (from, len, hops, to) = (*from, datagram.len(), *hops, *to);
                     let n = data.len().min(len);
                     data[..n].copy_from_slice(&datagram[..n]);
                     inner.last_hops = hops;
+                    inner.last_to = to;
                     // MSG_TRUNC = 0x20: the datagram was longer than the buffer.
                     inner.last_msg_flags = if len > n { 0x20 } else { 0 };
                     if take {
@@ -1417,7 +1432,7 @@ impl Shared {
         if !here.is_none_or(|here| here == to) || !hears_from(remote, from) {
             return false;
         }
-        self.deliver(from, data);
+        self.deliver_to(from, to, data);
         true
     }
 
@@ -2945,6 +2960,15 @@ impl StackLink {
     }
 }
 
+/// `SIOCOUTQ` (`TIOCOUTQ`): what a socket sent that has not left, or not
+/// been acknowledged.
+pub(crate) const SIOCOUTQ: usize = 0x5411;
+
+/// Write `SIOCOUTQ`'s answer, an `int`, to `at`.
+pub(crate) fn say_outq(at: usize, bytes: usize) -> LxResult<usize> {
+    kernel_hal::user::UserOutPtr::<i32>::from(at).write(bytes.min(i32::MAX as usize) as i32)?;
+    Ok(0)
+}
 /// A datagram socket whose stack is a process.
 pub struct ServedUdpSocket {
     base: KObjectBase,
@@ -2959,9 +2983,150 @@ pub struct ServedUdpSocket {
     /// The same, of the options that are IPv6's: how many hops what
     /// travels as IPv6 may (`IPV6_UNICAST_HOPS`, `IPV6_MULTICAST_HOPS`).
     six: Mutex<icmp6::Opts>,
+    /// What each read says beside its bytes, as the program asked:
+    /// `IP_PKTINFO` and `IP_RECVORIGDSTADDR`.
+    says: Mutex<Says>,
+    /// A datagram being put together (`up->pending`): where it goes, as
+    /// the first part said, and its bytes so far.
+    corked: Mutex<Option<(Option<Endpoint>, Vec<u8>)>>,
+    /// `UDP_CORK`: every send is part of a datagram until it is taken
+    /// off.
+    cork: core::sync::atomic::AtomicBool,
+    /// `MSG_MORE` of the send under way.
+    more: core::sync::atomic::AtomicBool,
 }
 
+/// `SOL_UDP`, and its option that holds what is sent to go as one
+/// datagram.
+const SOL_UDP: usize = 17;
+const UDP_CORK: usize = 1;
+
+/// The control messages of IPv4 a datagram socket was asked for
+/// (`ip_cmsg_recv_offset`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Says {
+    pktinfo: bool,
+    origdst: bool,
+}
+
+/// `IPPROTO_IP` options that ask a datagram socket to say where what it
+/// reads was sent to.
+const IP_PKTINFO: usize = 8;
+const IP_RECVORIGDSTADDR: usize = 20;
+
 impl ServedUdpSocket {
+    /// A datagram of `data`, sent now.
+    fn write_now(&self, data: &[u8], sendto_endpoint: Option<Endpoint>) -> SysResult {
+        // Where to, and whether that was said as an address of IPv6.
+        let (to, six) = match sendto_endpoint {
+            Some(Endpoint::Ip(mut to)) => {
+                // `udp_sendmsg`: port 0 is nobody's.
+                if to.port == 0 {
+                    return Err(LxError::EINVAL);
+                }
+                let six = said_as_six(to.addr);
+                to.addr = self.way(to.addr, LxError::ENETUNREACH)?;
+                to.addr = self.anywhere_is_here(to.addr);
+                (to, six)
+            }
+            Some(_) => return Err(LxError::EAFNOSUPPORT),
+            None => {
+                let inner = self.shared.inner.lock();
+                (inner.remote.ok_or(LxError::EDESTADDRREQ)?, inner.remote_six)
+            }
+        };
+        if let IpAddress::Ipv4(addr) = to.addr {
+            // `ip_route_output`: everybody is not written to by accident.
+            if addr.is_broadcast() && !self.opts.lock().broadcast {
+                return Err(LxError::EACCES);
+            }
+        }
+        // From an address of one version of IP there is no way to one of
+        // the other.
+        let bound = self.shared.inner.lock().bound;
+        let addr = match (to.addr, bound) {
+            (IpAddress::Ipv4(_), Some(IpAddress::Ipv6(_)))
+            | (IpAddress::Ipv6(_), Some(IpAddress::Ipv4(_))) => {
+                return Err(LxError::ENETUNREACH);
+            }
+            (IpAddress::Ipv4(addr), _) => addr,
+            (IpAddress::Ipv6(addr), _) => return self.write6(addr, to.port, data),
+            _ => return Err(LxError::EAFNOSUPPORT),
+        };
+        let (here, source, shut) = {
+            let mut inner = self.shared.inner.lock();
+            // What was said of a datagram before this one is told first,
+            // and this one is not sent (`sock_error`).
+            if let Some(error) = Shared::told(&self.shared.bus, &mut inner) {
+                return Err(error);
+            }
+            (inner.here, inner.source, inner.write_closed)
+        };
+        if self.link.is_here(addr) {
+            if shut {
+                return Err(LxError::EPIPE);
+            }
+            // No card, so no frame to fit: the longest datagram there is.
+            if data.len() > MAX_DATAGRAM {
+                return Err(LxError::EMSGSIZE);
+            }
+            let port = self.autobind()?;
+            // To a program of this machine too, from the address the
+            // socket was bound to.
+            let from = match (here, bound) {
+                (Some(here), _) => here,
+                (None, Some(IpAddress::Ipv4(bound))) => bound,
+                _ => source.unwrap_or_else(|| self.link.here_for(addr)),
+            };
+            let from = IpEndpoint::new(IpAddress::Ipv4(from), port);
+            if !self.link.send_here(from, addr, to.port, data, six) {
+                // Nobody at the port, said as the ICMP message that
+                // would have come back says it.
+                self.shared.undelivered(to, LxError::ECONNREFUSED);
+            }
+            return Ok(data.len());
+        }
+        // `ip_route_output`: nothing leaves the machine from an address
+        // that is only the machine's.
+        if here.is_some() || source.is_some_and(|s| s.is_loopback()) {
+            return Err(LxError::EINVAL);
+        }
+        // Nothing leaves the machine while no stack serves.
+        if self.link.is_down() {
+            return Err(self.link.down());
+        }
+        if data.len() > self.link.max_datagram.load(Ordering::Acquire) {
+            return Err(LxError::EMSGSIZE);
+        }
+        if shut {
+            return Err(LxError::EPIPE);
+        }
+        let port = self.autobind()?;
+        let said = send_message(self.sock, addr.0, to.port, self.hop_limit(addr), data);
+        self.link.tell(said, false)?;
+        if addr.is_multicast() {
+            self.loop_back(port, to, data);
+        }
+        Ok(data.len())
+    }
+
+    /// `UDP_CORK`: taken off, the datagram put together so far goes
+    /// (`udp_push_pending_frames`).
+    fn set_cork(&self, data: &[u8]) -> SysResult {
+        let on = match data.len() {
+            0..=3 => return Err(LxError::EINVAL),
+            _ => i32::from_ne_bytes([data[0], data[1], data[2], data[3]]) != 0,
+        };
+        self.cork.store(on, Ordering::Release);
+        if !on {
+            let pending = self.corked.lock().take();
+            if let Some((to, whole)) = pending {
+                self.write_now(&whole, to)?;
+            }
+        }
+        Ok(0)
+    }
+
     /// A socket of `link`, `AF_INET6` when `v6`.
     pub fn new(link: Arc<StackLink>, v6: bool) -> LxResult<Self> {
         let shared = Shared::new(Hears::Datagrams, v6);
@@ -2980,7 +3145,45 @@ impl ServedUdpSocket {
             shared,
             opts: Mutex::new(StoredInetOpts::default()),
             six: Mutex::new(icmp6::Opts::default()),
+            says: Mutex::new(Says::default()),
+            corked: Mutex::new(None),
+            cork: core::sync::atomic::AtomicBool::new(false),
+            more: core::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// `IP_PKTINFO`, `IP_RECVORIGDSTADDR`: an `int`, or a byte, that
+    /// turns the message on or off (`do_ip_setsockopt`).
+    fn set_says(&self, opt: usize, data: &[u8]) -> SysResult {
+        let on = match data.len() {
+            0 => return Err(LxError::EINVAL),
+            1..=3 => data[0] != 0,
+            _ => i32::from_ne_bytes([data[0], data[1], data[2], data[3]]) != 0,
+        };
+        let mut says = self.says.lock();
+        if opt == IP_PKTINFO {
+            says.pktinfo = on;
+        } else {
+            says.origdst = on;
+        }
+        Ok(0)
+    }
+
+    /// Where the last datagram read went: the address it was sent to,
+    /// or, of one from the stack, which does not say, the address the
+    /// socket has, and the port.
+    fn last_destination(&self) -> (Ipv4Address, u16) {
+        let inner = self.shared.inner.lock();
+        let to = if !inner.last_to.is_unspecified() {
+            inner.last_to
+        } else if let Some(here) = inner.here {
+            here
+        } else if let Some(IpAddress::Ipv4(bound)) = inner.bound {
+            bound
+        } else {
+            self.link.address()
+        };
+        (to, inner.port.unwrap_or(0))
     }
 
     /// How many hops a datagram for `to` may travel: `IP_TTL`, or
@@ -3210,98 +3413,71 @@ impl Socket for ServedUdpSocket {
         (read, from, Vec::new())
     }
 
-    fn write(&self, data: &[u8], sendto_endpoint: Option<Endpoint>) -> SysResult {
-        // Where to, and whether that was said as an address of IPv6.
-        let (to, six) = match sendto_endpoint {
-            Some(Endpoint::Ip(mut to)) => {
-                // `udp_sendmsg`: port 0 is nobody's.
-                if to.port == 0 {
-                    return Err(LxError::EINVAL);
-                }
-                let six = said_as_six(to.addr);
-                to.addr = self.way(to.addr, LxError::ENETUNREACH)?;
-                to.addr = self.anywhere_is_here(to.addr);
-                (to, six)
-            }
-            Some(_) => return Err(LxError::EAFNOSUPPORT),
-            None => {
-                let inner = self.shared.inner.lock();
-                (inner.remote.ok_or(LxError::EDESTADDRREQ)?, inner.remote_six)
-            }
-        };
-        if let IpAddress::Ipv4(addr) = to.addr {
-            // `ip_route_output`: everybody is not written to by accident.
-            if addr.is_broadcast() && !self.opts.lock().broadcast {
-                return Err(LxError::EACCES);
-            }
+    /// `ip_cmsg_recv_offset`, of a datagram of IPv4: `IP_PKTINFO` first,
+    /// then `IP_ORIGDSTADDR`, as each was asked for.
+    fn recv_cmsg_bytes(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        let says = *self.says.lock();
+        if !says.pktinfo && !says.origdst {
+            return Vec::new();
         }
-        // From an address of one version of IP there is no way to one of
-        // the other.
-        let bound = self.shared.inner.lock().bound;
-        let addr = match (to.addr, bound) {
-            (IpAddress::Ipv4(_), Some(IpAddress::Ipv6(_)))
-            | (IpAddress::Ipv6(_), Some(IpAddress::Ipv4(_))) => {
-                return Err(LxError::ENETUNREACH);
-            }
-            (IpAddress::Ipv4(addr), _) => addr,
-            (IpAddress::Ipv6(addr), _) => return self.write6(addr, to.port, data),
-            _ => return Err(LxError::EAFNOSUPPORT),
-        };
-        let (here, source, shut) = {
-            let mut inner = self.shared.inner.lock();
-            // What was said of a datagram before this one is told first,
-            // and this one is not sent (`sock_error`).
-            if let Some(error) = Shared::told(&self.shared.bus, &mut inner) {
-                return Err(error);
-            }
-            (inner.here, inner.source, inner.write_closed)
-        };
-        if self.link.is_here(addr) {
-            if shut {
-                return Err(LxError::EPIPE);
-            }
-            // No card, so no frame to fit: the longest datagram there is.
-            if data.len() > MAX_DATAGRAM {
-                return Err(LxError::EMSGSIZE);
-            }
-            let port = self.autobind()?;
-            // To a program of this machine too, from the address the
-            // socket was bound to.
-            let from = match (here, bound) {
-                (Some(here), _) => here,
-                (None, Some(IpAddress::Ipv4(bound))) => bound,
-                _ => source.unwrap_or_else(|| self.link.here_for(addr)),
+        let (to, port) = self.last_destination();
+        let mut said = Vec::new();
+        if says.pktinfo {
+            // `struct in_pktinfo`: the interface it came in by, the
+            // address this end has there, and the one it was sent to.
+            let index = if to.is_loopback() {
+                let cards = crate::net::get_net_device();
+                let lo = cards.iter().position(|card| card.is_loopback());
+                lo.map_or(1, |at| at as u32 + 1)
+            } else {
+                crate::net::link_scope_index()
             };
-            let from = IpEndpoint::new(IpAddress::Ipv4(from), port);
-            if !self.link.send_here(from, addr, to.port, data, six) {
-                // Nobody at the port, said as the ICMP message that
-                // would have come back says it.
-                self.shared.undelivered(to, LxError::ECONNREFUSED);
-            }
-            return Ok(data.len());
+            let mut info = Vec::with_capacity(12);
+            info.extend_from_slice(&index.to_ne_bytes());
+            info.extend_from_slice(&to.0);
+            info.extend_from_slice(&to.0);
+            said.push((0, IP_PKTINFO as i32, info));
         }
-        // `ip_route_output`: nothing leaves the machine from an address
-        // that is only the machine's.
-        if here.is_some() || source.is_some_and(|s| s.is_loopback()) {
-            return Err(LxError::EINVAL);
+        if says.origdst {
+            // `struct sockaddr_in` of where it went.
+            let mut addr = Vec::with_capacity(16);
+            addr.extend_from_slice(&2u16.to_ne_bytes());
+            addr.extend_from_slice(&port.to_be_bytes());
+            addr.extend_from_slice(&to.0);
+            addr.extend_from_slice(&[0; 8]);
+            said.push((0, IP_RECVORIGDSTADDR as i32, addr));
         }
-        // Nothing leaves the machine while no stack serves.
-        if self.link.is_down() {
-            return Err(self.link.down());
+        said
+    }
+
+    /// `udp_sendmsg` with `MSG_MORE` or `UDP_CORK`: the bytes join the
+    /// datagram being put together, which goes where its first part
+    /// said, as one, at the first send without either.
+    fn write(&self, data: &[u8], sendto_endpoint: Option<Endpoint>) -> SysResult {
+        let more = self.more.swap(false, Ordering::AcqRel) || self.cork.load(Ordering::Acquire);
+        let mut corked = self.corked.lock();
+        if corked.is_none() && !more {
+            drop(corked);
+            return self.write_now(data, sendto_endpoint);
         }
-        if data.len() > self.link.max_datagram.load(Ordering::Acquire) {
+        let (_, bytes) = corked.get_or_insert_with(|| (sendto_endpoint, Vec::new()));
+        if bytes.len() + data.len() > MAX_DATAGRAM {
             return Err(LxError::EMSGSIZE);
         }
-        if shut {
-            return Err(LxError::EPIPE);
+        bytes
+            .try_reserve(data.len())
+            .map_err(|_| LxError::ENOBUFS)?;
+        bytes.extend_from_slice(data);
+        if more {
+            return Ok(data.len());
         }
-        let port = self.autobind()?;
-        let said = send_message(self.sock, addr.0, to.port, self.hop_limit(addr), data);
-        self.link.tell(said, false)?;
-        if addr.is_multicast() {
-            self.loop_back(port, to, data);
-        }
-        Ok(data.len())
+        let (to, whole) = corked.take().unwrap_or_default();
+        drop(corked);
+        self.write_now(&whole, to).map(|_| data.len())
+    }
+
+    fn send_more(&self, more: bool) {
+        self.more.store(more, Ordering::Release);
     }
 
     fn poll(&self, _events: PollEvents) -> (bool, bool, bool) {
@@ -3556,6 +3732,12 @@ impl Socket for ServedUdpSocket {
         if let Some(kept) = self.shared.inner.lock().patience.set(level, opt, data) {
             return kept;
         }
+        if level == 0 && matches!(opt, IP_PKTINFO | IP_RECVORIGDSTADDR) {
+            return self.set_says(opt, data);
+        }
+        if level == SOL_UDP && opt == UDP_CORK {
+            return self.set_cork(data);
+        }
         if let Some(done) = self.membership(level, opt, data) {
             return done;
         }
@@ -3747,13 +3929,22 @@ impl FileLike for ServedUdpSocket {
     /// What `ifconfig` and `ip` ask of any socket: the interfaces are
     /// still the kernel's to list, whichever stack the socket is of.
     fn ioctl(&self, request: usize, arg1: usize, arg2: usize, arg3: usize) -> LxResult<usize> {
+        // `udp_ioctl`: what is sent goes at once, `sk_wmem_alloc` is 0.
+        if request == SIOCOUTQ {
+            return say_outq(arg1, 0);
+        }
         super::handle_net_ioctl(request, arg1, arg2, arg3, false)
+    }
+
+    /// `SIOCOUTQ` for io_uring's `SOCKET_URING_OP_SIOCOUTQ`.
+    fn unsent_bytes(&self) -> Option<usize> {
+        Some(0)
     }
 
     /// `FIONREAD`: the size of the next datagram, 0 when there is none.
     fn readable_bytes(&self) -> Option<usize> {
         let inner = self.shared.inner.lock();
-        Some(inner.queue.front().map_or(0, |(_, d, _)| d.len()))
+        Some(inner.queue.front().map_or(0, |(_, d, ..)| d.len()))
     }
 
     fn as_socket(&self) -> LxResult<&dyn Socket> {

@@ -181,7 +181,7 @@ fn a_32_bit_call_is_i386s_with_32_bit_arguments() {
         ];
         let filter = Filter::new(prog, None, Charge::none()).unwrap();
         ct.lock_linux().set_seccomp(Seccomp::Filter(filter));
-        assert!(seccomp_refuses(&ct, 20, &[usize::MAX; 6], AT).unwrap());
+        assert!(async_std::task::block_on(seccomp_refuses(&ct, 20, &[usize::MAX; 6], AT)).unwrap());
         assert!(take_pending(&ct, Signal::SIGSYS) == SigInfo::seccomp(0, AT, 20, ARCH_I386));
         done(ct)
     }

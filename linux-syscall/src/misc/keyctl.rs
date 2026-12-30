@@ -12,6 +12,7 @@ const KEYCTL_GET_KEYRING_ID: usize = 0;
 const KEYCTL_JOIN_SESSION_KEYRING: usize = 1;
 const KEYCTL_SETPERM: usize = 5;
 const KEYCTL_DESCRIBE: usize = 6;
+const KEYCTL_SESSION_TO_PARENT: usize = 18;
 
 const KEY_SPEC_THREAD_KEYRING: i32 = -1;
 const KEY_SPEC_PROCESS_KEYRING: i32 = -2;
@@ -54,6 +55,33 @@ impl Syscall<'_> {
                     UserOutPtr::<u8>::from(a3).write_array(&text)?;
                 }
                 Ok(text.len())
+            }
+            // `keyctl_session_to_parent`: the parent's thread takes this
+            // thread's session keyring, and nothing else of its
+            // credentials (its Landlock domain stays its own,
+            // `hook_cred_transfer`). Init, or a parent of other ids, is
+            // `EPERM`.
+            KEYCTL_SESSION_TO_PARENT => {
+                let parent = self.linux_process().parent().ok_or(LxError::EPERM)?;
+                if parent.id() == 1 {
+                    return Err(LxError::EPERM);
+                }
+                let mine = self.linux_process().credentials();
+                let theirs = parent.linux().credentials();
+                if theirs.euid != mine.euid
+                    || theirs.ruid != mine.euid
+                    || theirs.suid != mine.euid
+                    || theirs.egid != mine.egid
+                    || theirs.rgid != mine.egid
+                    || theirs.sgid != mine.egid
+                {
+                    return Err(LxError::EPERM);
+                }
+                let key = self.thread.lock_linux().session_keyring.clone();
+                if let Some(t) = parent.threads().first() {
+                    t.lock_linux().session_keyring = key;
+                }
+                Ok(0)
             }
             _ => Err(LxError::EOPNOTSUPP),
         }

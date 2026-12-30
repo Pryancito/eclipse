@@ -22,8 +22,16 @@ use linux_object::process::LinuxProcess;
 use rcore_fs::vfs::{FileType, INode};
 
 /// What `execveat` accepts (`do_open_execat`, `fs/exec.c`: `if ((flags &
-/// ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) != 0) return ERR_PTR(-EINVAL);`).
-const EXECVEAT_FLAGS: usize = AtFlags::SYMLINK_NOFOLLOW.bits() | AtFlags::EMPTY_PATH.bits();
+/// ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_EXECVE_CHECK)) != 0) return
+/// ERR_PTR(-EINVAL);`).
+const EXECVEAT_FLAGS: usize =
+    AtFlags::SYMLINK_NOFOLLOW.bits() | AtFlags::EMPTY_PATH.bits() | AT_EXECVE_CHECK;
+
+/// `AT_EXECVE_CHECK`: only say whether the file would be run, with every
+/// check an exec makes up to the new credentials, and run nothing
+/// (`bprm->is_check`). A script interpreter asks it of the script it was
+/// handed before it reads it.
+pub(crate) const AT_EXECVE_CHECK: usize = 0x10000;
 
 /// `MAXSYMLINKS`: how many links [`real_path`] follows before it gives up on
 /// the walk and keeps the path it was given.

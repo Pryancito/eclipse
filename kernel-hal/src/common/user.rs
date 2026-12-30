@@ -141,7 +141,7 @@ fn range_within(addr: usize, bytes: usize, max: usize) -> bool {
 /// `libos` builds run in a host process where "user" addresses are ordinary
 /// host addresses, so the bound does not apply there.
 #[inline]
-fn in_user_half(addr: usize, bytes: usize) -> bool {
+pub fn in_user_half(addr: usize, bytes: usize) -> bool {
     // `cfg!` rather than `#[cfg]` so the bare-metal arm is type-checked in
     // every configuration -- including the only one that builds on a
     // developer's host and in the unit-test job, which is `libos`. The

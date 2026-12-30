@@ -115,7 +115,7 @@ impl INode for ProcSelfFdDir {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(crate::fs::procfs::ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     /// `.` is this directory again and `..` is `/proc/<pid>`.
     ///

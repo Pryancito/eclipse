@@ -119,7 +119,7 @@ fn now_ns() -> u64 {
 
 struct PerfInner {
     /// `type` field of `perf_event_attr` (PERF_TYPE_*).
-    _type: u32,
+    type_: u32,
     /// `config` field (which event).
     _config: u64,
     sample_type: u64,
@@ -184,9 +184,24 @@ pub struct PerfEvent {
     flags: Mutex<OpenFlags>,
     eventbus: Arc<Mutex<EventBus>>,
     inner: Arc<Mutex<PerfInner>>,
+    /// The counter of a `uprobe` event's probe, taken off it when the
+    /// event goes ([`uprobe_event`]).
+    probe: Mutex<Option<Arc<dyn crate::uprobe::Consumer>>>,
 }
 
 impl_kobject!(PerfEvent);
+
+impl Drop for PerfEvent {
+    fn drop(&mut self) {
+        if let Some(hits) = self.probe.lock().take() {
+            crate::uprobe::unregister(&hits);
+        }
+    }
+}
+
+/// `uprobe` events.
+mod uprobe_event;
+pub use uprobe_event::FileId as UprobeFile;
 
 impl PerfEvent {
     /// Build an event from a raw `perf_event_attr` byte image.
@@ -225,8 +240,9 @@ impl PerfEvent {
             pid,
             flags: Mutex::new(flags),
             eventbus: EventBus::new(),
+            probe: Mutex::new(None),
             inner: Arc::new(Mutex::new(PerfInner {
-                _type: type_,
+                type_,
                 _config: config,
                 sample_type,
                 read_format,
@@ -711,7 +727,12 @@ pub fn sample_user(pid: i32, tid: i32, cpu: u32, ip: u64) {
         let (matches, enabled) = {
             let inner = ev.inner.lock();
             any_enabled |= inner.enabled;
-            (event_matches(ev.cpu, ev.pid, cpu, pid), inner.enabled)
+            // A probe's event counts its hits, not the clock.
+            let clocked = inner.type_ != crate::uprobe::PMU_TYPE;
+            (
+                clocked && event_matches(ev.cpu, ev.pid, cpu, pid),
+                inner.enabled,
+            )
         };
         if matches && enabled {
             ev.record_sample(pid, tid, cpu, ip, time_ns);
@@ -1354,8 +1375,8 @@ mod tests {
             "no flags word, no disabled bit"
         );
         // `type` is the one u32, bytes 0..4.
-        assert_eq!(read(4, 0, 0xab).inner.lock()._type, 0xab);
-        assert_eq!(read(3, 0, 0xab).inner.lock()._type, 0);
+        assert_eq!(read(4, 0, 0xab).inner.lock().type_, 0xab);
+        assert_eq!(read(3, 0, 0xab).inner.lock().type_, 0);
     }
 
     #[test]

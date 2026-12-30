@@ -629,13 +629,22 @@ impl FileLike for ServedIcmpSocket {
     /// What `ifconfig` and `ip` ask of any socket: the interfaces are
     /// still the kernel's to list, whichever stack the socket is of.
     fn ioctl(&self, request: usize, arg1: usize, arg2: usize, arg3: usize) -> LxResult<usize> {
+        // What is sent goes at once: `sk_wmem_alloc` is 0.
+        if request == super::SIOCOUTQ {
+            return super::say_outq(arg1, 0);
+        }
         handle_net_ioctl(request, arg1, arg2, arg3, false)
+    }
+
+    /// `SIOCOUTQ` for io_uring's `SOCKET_URING_OP_SIOCOUTQ`.
+    fn unsent_bytes(&self) -> Option<usize> {
+        Some(0)
     }
 
     /// `FIONREAD`: the size of what is read next, 0 when there is nothing.
     fn readable_bytes(&self) -> Option<usize> {
         let inner = self.shared.inner.lock();
-        Some(inner.queue.front().map_or(0, |(_, d, _)| d.len()))
+        Some(inner.queue.front().map_or(0, |(_, d, ..)| d.len()))
     }
 
     fn as_socket(&self) -> LxResult<&dyn Socket> {

@@ -68,16 +68,36 @@ impl<'a> Tree<'a> {
     }
 
     /// Persist a new root pointer for `tree`.
+    ///
+    /// Whatever points at a root also records the generation the root block
+    /// carries, and readers (Linux, `btrfs check`) refuse a root whose header
+    /// says otherwise ("parent transid verify failed"). A new root (the tree
+    /// grew a level) is stamped with the current generation and a collapsed
+    /// one keeps its own, so the pointer's copy follows the block: the root
+    /// item's `generation`/`generation_v2` and the superblock's chunk root
+    /// generation. The root tree's root is checked against the superblock
+    /// generation itself, so there the block is restamped instead.
     fn set_tree_root(&mut self, tree: u64, bytenr: u64, level: u8) -> Result<()> {
         self.roots.insert(tree, (bytenr, level));
+        let block_gen = {
+            let b = self.vol.read_block(bytenr)?;
+            header::generation(&b)
+        };
         match tree {
             ROOT_TREE => {
                 self.vol.sb.set_root(bytenr);
                 self.vol.sb.set_root_level(level);
+                let sb_gen = self.vol.sb.generation();
+                if block_gen != sb_gen {
+                    let mut b = (*self.vol.read_block(bytenr)?).clone();
+                    header::set_generation(&mut b, sb_gen);
+                    self.vol.write_block(bytenr, b)?;
+                }
             }
             CHUNK_TREE => {
                 self.vol.sb.set_chunk_root(bytenr);
                 self.vol.sb.set_chunk_root_level(level);
+                self.vol.sb.set_chunk_root_generation(block_gen);
             }
             _ => {
                 let key = self
@@ -89,8 +109,13 @@ impl<'a> Tree<'a> {
                     .ok_or(Error::Corrupt("missing root item"))?
                     .0;
                 self.update_in_place(ROOT_TREE, key, |data| {
+                    put_u64(data, 160, block_gen);
                     put_u64(data, 176, bytenr);
                     data[238] = level;
+                    // generation_v2 (only in the full-size item).
+                    if data.len() >= 247 {
+                        put_u64(data, 239, block_gen);
+                    }
                 })?;
             }
         }

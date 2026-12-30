@@ -210,6 +210,50 @@ pub enum Exit {
     /// against the guest's CPUID): the caller decodes the instruction at
     /// RIP and calls [`Vcpu::write_cr4`].
     Cr4Write,
+    /// A #GP (error code `error`), intercepted only with
+    /// `kvm.enable_vmware_backdoor`; RDPMC on AMD-V too. The caller looks
+    /// for a backdoor access at RIP (still at the instruction), or gives
+    /// the guest its #GP.
+    Gp { error: u32 },
+    /// A #UD, intercepted only with `kvm.force_emulation_prefix`: the
+    /// caller looks for the prefix at RIP (still at the instruction) and
+    /// emulates, or gives the guest its #UD ([`Vcpu::queue_exception`]).
+    Ud,
+    /// RDMSR (`write` none) or WRMSR of a Hyper-V MSR (0x40000000 -
+    /// 0x400000ff): answered as [`Exit::X2apicMsr`] is. RIP is still at
+    /// the instruction.
+    HvMsr { msr: u32, write: Option<u64> },
+    /// VMCALL / VMMCALL while Hyper-V hypercalls are on
+    /// ([`Vcpu::set_hv_hypercalls`]): the caller does it and puts the
+    /// result in RAX (EDX:EAX outside long mode). RIP is past it.
+    HvHypercall,
+    /// VMRUN by a guest using SVM (EFER.SVME): the caller reads the VMCB
+    /// at RAX and calls [`Vcpu::nested_vmrun`]. RIP is at the instruction.
+    Vmrun,
+    /// VMLOAD or VMSAVE (`save`) by a guest using SVM: the caller moves
+    /// the VMCB at RAX ([`Vcpu::vmload`], [`Vcpu::vmsave`]). RIP is at the
+    /// instruction.
+    VmLoadSave { save: bool },
+    /// STGI: what GIF held back may go in now (the caller looks again
+    /// before the next entry).
+    GifSet,
+    /// L2 exited for something L1 intercepts: the caller does the #VMEXIT
+    /// ([`Vcpu::nested_vmexit`]).
+    NestedExit,
+    /// L2 faulted on the shadow of L1's nested page table (`info1` the
+    /// hardware's #NPF error code, `gpa` L2's address): the caller walks
+    /// L1's table, then fills the shadow ([`Vcpu::nested_set_ncr3`] for a
+    /// new one) or reflects the #NPF ([`Vcpu::nested_npf_exit`]).
+    NestedNpf { gpa: u64, info1: u64 },
+    /// L2's port (`io`) or MSR access exited, and L1 intercepts some: the
+    /// caller reads L1's map at guest-physical `map` and does the #VMEXIT
+    /// when it says so, or else [`Vcpu::nested_pass`].
+    NestedMap {
+        map: u64,
+        io: bool,
+        info1: u64,
+        msr: u32,
+    },
     /// The hardware refused the entry, or the guest did something not
     /// handled yet: the vendor's exit code and one more word.
     Unhandled { code: u64, info: u64 },
@@ -263,9 +307,14 @@ const MSR_SYSENTER_ESP: u32 = 0x175;
 const MSR_SYSENTER_EIP: u32 = 0x176;
 const MSR_PAT: u32 = 0x277;
 const MSR_TSC: u32 = 0x10;
+const MSR_TSC_ADJUST: u32 = 0x3b;
 const MSR_APIC_BASE: u32 = 0x1b;
+const MSR_MCG_CAP: u32 = 0x179;
 const MSR_DEBUGCTL: u32 = 0x1d9;
 const MSR_TSC_AUX: u32 = 0xc000_0103;
+/// AMD TSC_RATIO: L1's TSC scale for L2 (8.32 fixed point), 1.0 at reset.
+const MSR_TSC_RATIO: u32 = 0xc000_0104;
+const TSC_RATIO_ONE: u64 = 1 << 32;
 const MSR_ARCH_CAPABILITIES: u32 = 0x10a;
 
 /// What a guest reads from `IA32_ARCH_CAPABILITIES` until user space sets
@@ -311,6 +360,8 @@ fn storable_msr(msr: u32) -> bool {
         | 0x3a // FEATURE_CONTROL
         | 0xc000_0103 // TSC_AUX
         | 0x48 // SPEC_CTRL
+        | 0x49 // PRED_CMD (write-only: what reads back is never seen)
+        | 0x10b // FLUSH_CMD (likewise)
         | 0x10a // ARCH_CAPABILITIES
         | 0xc001_0015 // AMD HWCR
         | 0xc001_1029 // AMD DE_CFG
@@ -321,14 +372,24 @@ fn storable_msr(msr: u32) -> bool {
         | 0x400..=0x47f // machine-check banks
         | 0xc001_0140 | 0xc001_0141 // AMD OSVW_ID_LENGTH, OSVW_STATUS
         | 0x1d9 // DEBUGCTL: kept, not acted on (no LBR virtualization)
+        | 0xc001_0114 // AMD VM_CR (0: SVM not locked)
+        | 0xc001_0117 // AMD VM_HSAVE_PA: kept (L1's state lives in the VMCB here)
     )
 }
 
 /// KVM's paravirtual clock MSRs: the new and old wall clock and system
 /// time (`MSR_KVM_WALL_CLOCK_NEW` 0x4b564d00, `MSR_KVM_SYSTEM_TIME_NEW`
 /// 0x4b564d01, and 0x11 / 0x12): a write ends in [`Exit::ClockMsr`].
+///
+/// Also `MSR_KVM_ASYNC_PF_EN` (0x4b564d02): its "wake up all" event is the
+/// caller's to send.
 pub fn pv_clock_msr(msr: u32) -> bool {
-    matches!(msr, 0x11 | 0x12 | 0x4b56_4d00 | 0x4b56_4d01)
+    matches!(msr, 0x11 | 0x12 | 0x4b56_4d00 | 0x4b56_4d01 | 0x4b56_4d02)
+}
+
+/// The Hyper-V MSR range: the caller's ([`Exit::HvMsr`]).
+pub fn hv_msr(msr: u32) -> bool {
+    (0x4000_0000..=0x4000_00ff).contains(&msr)
 }
 
 /// One guest CPU. Use it from one thread at a time.
@@ -359,6 +420,15 @@ pub struct Vcpu {
     kick: Option<alloc::sync::Arc<core::sync::atomic::AtomicBool>>,
     /// The guest's DR0-DR3 and DR6: see [`dr_enter`].
     dr: GuestDr,
+    /// The guest's TSC minus the host's (wrapping).
+    tsc_offset: u64,
+    /// IA32_TSC_ADJUST.
+    tsc_adjust: u64,
+    /// What VMRUN checks against the guest's CPUID, worked out once per
+    /// `KVM_SET_CPUID2`: CR4 features, MAXPHYADDR, absent instructions.
+    nested_caps: Option<(crate::common::hwvirt::Cr4Features, u32, [u32; 2])>,
+    /// VMCALL / VMMCALL are Hyper-V hypercalls ([`Exit::HvHypercall`]).
+    hv_hypercalls: bool,
 }
 
 enum Hw {
@@ -405,7 +475,11 @@ impl Vcpu {
             pending_irq: None,
             want_window: false,
             kick: None,
+            hv_hypercalls: false,
             dr: GuestDr::RESET,
+            tsc_offset: 0,
+            tsc_adjust: 0,
+            nested_caps: None,
         };
         vcpu.msrs
             .insert(MSR_APIC_BASE, 0xfee0_0000 | (1 << 11) | (1 << 8));
@@ -528,6 +602,7 @@ impl Vcpu {
     /// `KVM_SET_CPUID2`: what CPUID answers in this guest.
     pub fn set_cpuid(&mut self, entries: &[CpuidEntry]) {
         self.cpuid = entries.to_vec();
+        self.nested_caps = None;
     }
 
     /// What `KVM_SET_CPUID2` last set.
@@ -542,7 +617,15 @@ impl Vcpu {
             Hw::Vmx(v) => v.get_msr(msr),
         }
         .or_else(|| match msr {
-            MSR_TSC => Some(unsafe { core::arch::x86_64::_rdtsc() }),
+            // L2's TSC in L2 (L1's ratio and offset for it on top); a
+            // write sets L1's.
+            MSR_TSC => Some(match &self.hw {
+                Hw::Svm(s) => crate::common::hwvirt::scale_tsc(self.guest_tsc(), s.l2_tsc_ratio())
+                    .wrapping_add(s.l2_tsc_offset()),
+                Hw::Vmx(_) => self.guest_tsc(),
+            }),
+            MSR_TSC_RATIO => Some(TSC_RATIO_ONE),
+            MSR_TSC_ADJUST => Some(self.tsc_adjust),
             _ => self.msrs.get(&msr).copied(),
         })
         .or_else(|| match msr {
@@ -552,9 +635,72 @@ impl Vcpu {
         })
     }
 
+    /// The guest's TSC now.
+    pub fn guest_tsc(&self) -> u64 {
+        unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(self.tsc_offset)
+    }
+
+    /// The guest's TSC minus the host's.
+    pub fn tsc_offset(&self) -> u64 {
+        self.tsc_offset
+    }
+
+    /// Make the guest's TSC the host's plus `off`; IA32_TSC_ADJUST stays
+    /// (a write from user space, `KVM_SET_MSRS`).
+    pub fn set_tsc_offset(&mut self, off: u64) {
+        self.tsc_offset = off;
+        match &mut self.hw {
+            Hw::Svm(s) => s.set_tsc_offset(off),
+            Hw::Vmx(v) => v.set_tsc_offset(off),
+        }
+    }
+
+    /// An MSR write from user space (`KVM_SET_MSRS`): as [`Self::set_msr`]
+    /// but IA32_TSC and IA32_TSC_ADJUST only set their value, as KVM does
+    /// for host-initiated writes.
+    pub fn set_msr_from_host(&mut self, msr: u32, value: u64) -> bool {
+        match msr {
+            MSR_TSC => {
+                self.set_tsc_offset(value.wrapping_sub(unsafe { core::arch::x86_64::_rdtsc() }));
+                true
+            }
+            MSR_TSC_ADJUST => {
+                self.tsc_adjust = value;
+                true
+            }
+            _ => self.set_msr(msr, value),
+        }
+    }
+
+    /// The guest's RDMSR / WRMSR of a machine-check or speculation-control
+    /// MSR is allowed (the rest always are here): [`hwvirt::mce_msr_ok`](crate::common::hwvirt::mce_msr_ok)
+    /// with this guest's MCG_CAP, HWCR and CPU vendor, and
+    /// [`hwvirt::spec_msr_ok`](crate::common::hwvirt::spec_msr_ok) with its CPUID.
+    fn mce_ok(&self, msr: u32, write: Option<u64>) -> bool {
+        if matches!(msr, 0x48 | 0x49 | 0x10b) {
+            let edx = self.cpuid_answer(7, 0).3;
+            let ebx = self.cpuid_answer(0x8000_0008, 0).1;
+            return crate::common::hwvirt::spec_msr_ok(msr, write, edx, ebx).unwrap_or(true);
+        }
+        if !matches!(msr, 0x179..=0x17b | 0x400..=0x47f) {
+            return true;
+        }
+        let cap = self.msrs.get(&MSR_MCG_CAP).copied().unwrap_or(0);
+        let hwcr = self.msrs.get(&0xc001_0015).copied().unwrap_or(0);
+        let amd = self.cpuid_answer(0, 0).1 == 0x6874_7541; // "Auth"
+        crate::common::hwvirt::mce_msr_ok(msr, write, cap, hwcr, amd)
+    }
+
     /// Set an MSR as the guest's `wrmsr` would: `false` when the guest may
     /// not (a #GP for the guest).
     pub fn set_msr(&mut self, msr: u32, value: u64) -> bool {
+        // An address MSR takes only a canonical value: a #GP, never a
+        // value that would fail the next entry or fault the host's own
+        // WRMSR of it (VT-x swaps KERNEL_GS_BASE by hand).
+        let la57 = self.cpuid_answer(7, 0).2 & (1 << 16) != 0;
+        if !crate::common::hwvirt::msr_address_ok(msr, value, la57) {
+            return false;
+        }
         let done = match &mut self.hw {
             Hw::Svm(s) => s.set_msr(msr, value),
             Hw::Vmx(v) => v.set_msr(msr, value),
@@ -563,8 +709,29 @@ impl Vcpu {
             return true;
         }
         match msr {
-            MSR_TSC => true, // the guest's TSC follows the host's for now
+            // A write by the guest moves IA32_TSC_ADJUST by as much (SDM
+            // 17.17.3; KVM's `kvm_set_msr_common`).
+            MSR_TSC => {
+                let off = value.wrapping_sub(unsafe { core::arch::x86_64::_rdtsc() });
+                self.tsc_adjust = self
+                    .tsc_adjust
+                    .wrapping_add(off.wrapping_sub(self.tsc_offset));
+                self.set_tsc_offset(off);
+                true
+            }
+            MSR_TSC_ADJUST => {
+                let delta = value.wrapping_sub(self.tsc_adjust);
+                self.set_tsc_offset(self.tsc_offset.wrapping_add(delta));
+                self.tsc_adjust = value;
+                true
+            }
             0x1d9 if !crate::common::hwvirt::debugctl_ok(value) => false,
+            // Bits 63:40 reserved.
+            MSR_TSC_RATIO if value >> 40 != 0 => false,
+            MSR_TSC_RATIO => {
+                self.msrs.insert(msr, value);
+                true
+            }
             MSR_APIC_BASE => {
                 self.msrs.insert(msr, value);
                 true
@@ -588,6 +755,266 @@ impl Vcpu {
     /// The WRMSR of an [`Exit::X2apicMsr`] was taken.
     pub fn finish_msr_write(&mut self) {
         self.skip(2);
+    }
+
+    /// L2 (a nested guest) runs now (AMD-V).
+    pub fn in_l2(&self) -> bool {
+        matches!(&self.hw, Hw::Svm(s) if s.in_l2())
+    }
+
+    /// L2 runs and L1 intercepts INTR: L1's interrupts wait for (or make)
+    /// the #VMEXIT, and never go into L2.
+    pub fn nested_holds_intr(&self) -> bool {
+        matches!(&self.hw, Hw::Svm(s) if s.l1_holds_intr())
+    }
+
+    /// The guest-physical address of the VMCB of the L2 that runs.
+    pub fn nested_gpa(&self) -> Option<u64> {
+        match &self.hw {
+            Hw::Svm(s) if s.in_l2() => s.nested_gpa(),
+            _ => None,
+        }
+    }
+
+    /// AMD-V: the guest's CPL and whether it runs 64-bit code (EFER.LMA
+    /// and CS.L), read straight from the VMCB.
+    pub fn svm_efer_cr4(&self) -> (u64, u64) {
+        match &self.hw {
+            Hw::Svm(s) => (s.r64(svm::EFER), s.r64(svm::CR4)),
+            _ => (0, 0),
+        }
+    }
+
+    /// AMD-V: the guest's EFER and CR4, read straight from the VMCB.
+    #[doc(hidden)]
+    pub fn svm_cpl_long(&self) -> Option<(u8, bool)> {
+        match &self.hw {
+            Hw::Svm(s) => {
+                let cpl = (s.r64(svm::CPL & !7) >> ((svm::CPL & 7) * 8)) as u8 & 3;
+                let cs_attr = (s.r64(svm::CS) >> 16) as u16;
+                let lma = s.r64(svm::EFER) & (1 << 10) != 0;
+                Some((cpl, lma && cs_attr & (1 << 9) != 0))
+            }
+            Hw::Vmx(_) => None,
+        }
+    }
+
+    /// Step over an instruction done by the caller (VMRUN, VMLOAD...).
+    pub fn skip_insn(&mut self, len: u64) {
+        self.skip(len);
+    }
+
+    /// Finish an [`Exit::VmLoadSave`]: VMLOAD from `page`.
+    pub fn vmload(&mut self, page: &[u8]) {
+        if let Hw::Svm(s) = &mut self.hw {
+            s.vmload(page);
+        }
+    }
+
+    /// Finish an [`Exit::VmLoadSave`]: VMSAVE into `page`.
+    pub fn vmsave(&self, page: &mut [u8]) {
+        if let Hw::Svm(s) = &self.hw {
+            s.vmsave(page);
+        }
+    }
+
+    /// Finish an [`Exit::Vmrun`]: enter L2 as `v12` (L1's VMCB at `gpa`)
+    /// says; `pdptes`: the four at L2's CR3 when it starts in PAE paging. `false`: a state hardware refuses
+    /// (the caller writes VMEXIT_INVALID into it); RIP is then still at the
+    /// VMRUN.
+    pub fn nested_vmrun(
+        &mut self,
+        v12: &[u8],
+        gpa: u64,
+        pdptes: Option<[u64; 4]>,
+        npt_root: Option<PhysAddr>,
+    ) -> bool {
+        use crate::common::hwvirt::cr4_write_ok;
+        let (f, maxphy, absent) = match self.nested_caps {
+            Some(c) => c,
+            None => {
+                let c = self.nested_caps_now();
+                self.nested_caps = Some(c);
+                c
+            }
+        };
+        let cr4 = u64::from_le_bytes(v12[0x548..0x550].try_into().unwrap());
+        let cr4_ok = cr4_write_ok(cr4, cr4, f, false, 0);
+        let next = self.get_regs().rip + 3;
+        let ratio = self
+            .msrs
+            .get(&MSR_TSC_RATIO)
+            .copied()
+            .unwrap_or(TSC_RATIO_ONE);
+        match &mut self.hw {
+            // L2's vGIF is ours, with or without the host's.
+            Hw::Svm(s) => s.nested_enter(
+                v12, gpa, next, cr4_ok, maxphy, absent, pdptes, npt_root, true, ratio,
+            ),
+            Hw::Vmx(_) => false,
+        }
+    }
+
+    /// An [`Exit::NestedMap`] L1's map lets through: the exit is the
+    /// host's own, as without L1 (`None`: done here, run again).
+    pub fn nested_pass(&mut self) -> Option<Exit> {
+        let ecx = self.gprs.rcx as u32;
+        let raw = match &mut self.hw {
+            Hw::Svm(s) => {
+                s.skip_l1 = true;
+                let raw = s.decode(ecx);
+                s.skip_l1 = false;
+                raw
+            }
+            Hw::Vmx(_) => return None,
+        };
+        self.finish(raw)
+    }
+
+    fn nested_caps_now(&self) -> (crate::common::hwvirt::Cr4Features, u32, [u32; 2]) {
+        let (_, _, leaf1_ecx, _) = self.cpuid_answer(1, 0);
+        let (_, leaf7_ebx, leaf7_ecx, leaf7_edx) = self.cpuid_answer(7, 0);
+        let (leaf7_1_eax, _, _, _) = self.cpuid_answer(7, 1);
+        let f = crate::common::hwvirt::Cr4Features {
+            leaf1_ecx,
+            leaf7_ebx,
+            leaf7_ecx,
+            leaf7_edx,
+            leaf7_1_eax,
+        };
+        let maxphy = match self.cpuid_answer(0x8000_0008, 0).0 & 0xff {
+            0 => 36,
+            n => n,
+        };
+        // Instructions the guest's CPUID lacks: RDTSCP, SKINIT, XSETBV
+        // (XSAVE), RDPRU, INVPCID.
+        let (_, _, e1_ecx, e1_edx) = self.cpuid_answer(0x8000_0001, 0);
+        let (_, e8_ebx, _, _) = self.cpuid_answer(0x8000_0008, 0);
+        let mut absent = [0u32; 2];
+        if e1_edx & (1 << 27) == 0 {
+            absent[0] |= 1 << 7;
+        }
+        if e1_ecx & (1 << 12) == 0 {
+            absent[0] |= 1 << 6;
+        }
+        if leaf1_ecx & (1 << 26) == 0 {
+            absent[0] |= 1 << 13;
+        }
+        if e8_ebx & (1 << 4) == 0 {
+            absent[0] |= 1 << 14;
+        }
+        if leaf7_ebx & (1 << 10) == 0 {
+            absent[1] |= 1 << 2;
+        }
+        (f, maxphy, absent)
+    }
+
+    /// #VMEXIT to L1: L2's state and exit into `v12` (L1's VMCB, read
+    /// from [`Self::nested_gpa`], for the caller to write back).
+    pub fn nested_vmexit(&mut self, v12: &mut [u8]) {
+        if let Hw::Svm(s) = &mut self.hw {
+            s.nested_leave(v12);
+        }
+    }
+
+    /// Before an entry into L2: an interrupt (or NMI) for L1 that L1
+    /// intercepts ends L2 instead; make its exit (the caller then does
+    /// [`Self::nested_vmexit`]). Whether it did.
+    /// What L1's NPT walks need of the guest's CPUID: nested paging
+    /// offered (0x8000_000A EDX bit 0), 1 GiB pages, MAXPHYADDR.
+    pub fn guest_npt_caps(&self) -> (bool, bool, u32) {
+        let (_, _, e1_ecx, e1_edx) = self.cpuid_answer(0x8000_0001, 0);
+        let npt = e1_ecx & (1 << 2) != 0 && self.cpuid_answer(0x8000_000a, 0).3 & 1 != 0;
+        let maxphy = match self.cpuid_answer(0x8000_0008, 0).0 & 0xff {
+            0 => 36,
+            n => n,
+        };
+        (npt, e1_edx & (1 << 26) != 0, maxphy)
+    }
+
+    /// L2 runs now, on L1's nested page table (through a shadow).
+    pub fn nested_npt(&self) -> bool {
+        match &self.hw {
+            Hw::Svm(s) => s.in_l2() && s.nested.as_ref().is_some_and(|n| n.npt),
+            _ => false,
+        }
+    }
+
+    /// L2 runs on L1's nested page table through the shadow at `root`
+    /// (a new one: the old is gone).
+    pub fn nested_set_ncr3(&mut self, root: PhysAddr) {
+        if let Hw::Svm(s) = &mut self.hw {
+            if let Some(d) = s.page02() {
+                d[svm::N_CR3..svm::N_CR3 + 8].copy_from_slice(&(root as u64).to_le_bytes());
+            }
+        }
+    }
+
+    /// An emulated access of L2's to a control or debug register that L1
+    /// intercepts: the #VMEXIT code (the caller then makes the exit with
+    /// [`Self::nested_exit_with`]).
+    pub fn nested_ctl_exit(
+        &self,
+        dr: bool,
+        n: u8,
+        write: bool,
+        kind: crate::common::hwvirt::CtlKind,
+        old_cr0: u64,
+        new_cr0: u64,
+    ) -> Option<u64> {
+        match &self.hw {
+            Hw::Svm(s) if s.in_l2() => {
+                let l1 = &s.nested.as_ref()?.l1;
+                crate::common::hwvirt::svm_ctl_exit(l1, dr, n, write, kind, old_cr0, new_cr0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Make L2's exit one with `code` and its two words, for the caller's
+    /// #VMEXIT.
+    pub fn nested_exit_with(&mut self, code: u64, info1: u64, info2: u64) {
+        if let Hw::Svm(s) = &mut self.hw {
+            s.nested_set_exit(code, info1, info2);
+        }
+    }
+
+    /// Reflect an #NPF of L2's to L1 (error code `info1`, L2's `gpa`):
+    /// the caller then does the #VMEXIT.
+    pub fn nested_npf_exit(&mut self, info1: u64, gpa: u64) {
+        if let Hw::Svm(s) = &mut self.hw {
+            s.nested_set_exit(0x400, info1, gpa);
+        }
+    }
+
+    pub fn nested_event_exit(&mut self, intr: bool, nmi: bool) -> bool {
+        let Hw::Svm(s) = &mut self.hw else {
+            return false;
+        };
+        let code = if nmi && s.l1_nmi_exit() {
+            0x61
+        } else if intr && s.l1_intr_exit() {
+            0x60
+        } else {
+            return false;
+        };
+        s.nested_set_exit(code, 0, 0);
+        true
+    }
+
+    /// VMCALL / VMMCALL go to the caller as [`Exit::HvHypercall`] (the
+    /// guest set a Hyper-V guest OS id) or are KVM's own.
+    pub fn set_hv_hypercalls(&mut self, on: bool) {
+        self.hv_hypercalls = on;
+    }
+
+    /// The hypercall instruction of this CPU's vendor: VMMCALL on AMD-V,
+    /// VMCALL on VT-x (what KVM writes in a Hyper-V hypercall page).
+    pub fn hypercall_insn(&self) -> [u8; 3] {
+        match &self.hw {
+            Hw::Svm(_) => [0x0f, 0x01, 0xd9],
+            Hw::Vmx(_) => [0x0f, 0x01, 0xc1],
+        }
     }
 
     /// The x2APIC access of an [`Exit::X2apicMsr`] is refused: a #GP.
@@ -628,7 +1055,13 @@ impl Vcpu {
                     self.pending_irq = None;
                 }
             }
-            let window = self.pending_irq.is_some() || self.want_window;
+            // GIF clear (CLGI): nothing gets in until STGI, which exits;
+            // a window exit now would come back before every instruction.
+            let wanted = self.pending_irq.is_some() || self.want_window;
+            let window = wanted && self.intr_gate();
+            if let Hw::Svm(s) = &mut self.hw {
+                s.want_gif(wanted && !s.gif());
+            }
             match &mut self.hw {
                 Hw::Svm(s) => s.set_irq_window(window),
                 Hw::Vmx(v) => v.irq_window = window,
@@ -696,49 +1129,82 @@ impl Vcpu {
             });
             // Interrupts are on again: a host interrupt that ended the trip
             // has been taken by now.
-            match raw {
-                Raw::Done(exit) => {
-                    if let Exit::Io {
-                        out: false, size, ..
-                    } = exit
-                    {
-                        self.pending_in = Some(size);
-                    }
-                    return exit;
+            if let Some(exit) = self.finish(raw) {
+                return exit;
+            }
+        }
+    }
+
+    /// What one exit (`raw`) comes to: an exit for the caller, or `None`
+    /// when it was handled here and the guest goes on.
+    fn finish(&mut self, raw: Raw) -> Option<Exit> {
+        match raw {
+            Raw::Done(exit) => {
+                if let Exit::Io {
+                    out: false, size, ..
+                } = exit
+                {
+                    self.pending_in = Some(size);
                 }
-                Raw::Cpuid => {
-                    let (leaf, sub) = (self.reg(Reg::Rax) as u32, self.gprs.rcx as u32);
-                    let (a, b, c, d) = self.cpuid_dynamic(leaf, sub);
-                    self.set_reg(Reg::Rax, a as u64);
-                    self.gprs.rbx = b as u64;
-                    self.gprs.rcx = c as u64;
-                    self.gprs.rdx = d as u64;
-                    self.skip(2);
+                return Some(exit);
+            }
+            Raw::Cpuid => {
+                let (leaf, sub) = (self.reg(Reg::Rax) as u32, self.gprs.rcx as u32);
+                let (a, b, c, d) = self.cpuid_dynamic(leaf, sub);
+                self.set_reg(Reg::Rax, a as u64);
+                self.gprs.rbx = b as u64;
+                self.gprs.rcx = c as u64;
+                self.gprs.rdx = d as u64;
+                self.skip(2);
+            }
+            Raw::Tsc { aux } => {
+                let v = self.get_msr(MSR_TSC).unwrap_or(0);
+                self.set_reg(Reg::Rax, v & 0xffff_ffff);
+                self.gprs.rdx = v >> 32;
+                if aux {
+                    self.gprs.rcx = self.get_msr(MSR_TSC_AUX).unwrap_or(0) & 0xffff_ffff;
                 }
-                Raw::Rdmsr => {
-                    let msr = self.gprs.rcx as u32;
-                    if crate::common::hwvirt::x2apic_msr(msr) {
-                        return Exit::X2apicMsr { msr, write: None };
-                    }
-                    match self.get_msr(msr) {
-                        Some(v) => {
-                            self.set_reg(Reg::Rax, v & 0xffff_ffff);
-                            self.gprs.rdx = v >> 32;
-                            self.skip(2);
-                        }
-                        None => self.inject_gp(),
-                    }
+                self.skip(if aux { 3 } else { 2 });
+            }
+            Raw::Rdmsr => {
+                let msr = self.gprs.rcx as u32;
+                if crate::common::hwvirt::x2apic_msr(msr) {
+                    return Some(Exit::X2apicMsr { msr, write: None });
                 }
-                Raw::Wrmsr => {
-                    let msr = self.gprs.rcx as u32;
-                    let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
-                    if crate::common::hwvirt::x2apic_msr(msr) {
-                        return Exit::X2apicMsr {
-                            msr,
-                            write: Some(v),
-                        };
+                if hv_msr(msr) {
+                    return Some(Exit::HvMsr { msr, write: None });
+                }
+                let v = if self.mce_ok(msr, None) {
+                    self.get_msr(msr)
+                } else {
+                    None
+                };
+                match v {
+                    Some(v) => {
+                        self.set_reg(Reg::Rax, v & 0xffff_ffff);
+                        self.gprs.rdx = v >> 32;
+                        self.skip(2);
                     }
-                    let allowed = msr != MSR_APIC_BASE || {
+                    None => self.inject_gp(),
+                }
+            }
+            Raw::Wrmsr => {
+                let msr = self.gprs.rcx as u32;
+                let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
+                if crate::common::hwvirt::x2apic_msr(msr) {
+                    return Some(Exit::X2apicMsr {
+                        msr,
+                        write: Some(v),
+                    });
+                }
+                if hv_msr(msr) {
+                    return Some(Exit::HvMsr {
+                        msr,
+                        write: Some(v),
+                    });
+                }
+                let allowed = self.mce_ok(msr, Some(v))
+                    && (msr != MSR_APIC_BASE || {
                         let old = self.msrs.get(&MSR_APIC_BASE).copied().unwrap_or(0);
                         let x2apic = self.cpuid_answer(1, 0).2 & (1 << 21) != 0;
                         let maxphy = match self.cpuid_answer(0x8000_0008, 0).0 & 0xff {
@@ -746,55 +1212,70 @@ impl Vcpu {
                             n => n,
                         };
                         crate::common::hwvirt::apic_base_write_ok(old, v, x2apic, maxphy)
-                    };
-                    if allowed && self.set_msr(msr, v) {
-                        self.skip(2);
-                        if pv_clock_msr(msr) {
-                            return Exit::ClockMsr { msr, value: v };
-                        }
-                    } else {
-                        self.inject_gp();
+                    });
+                if allowed && self.set_msr(msr, v) {
+                    self.skip(2);
+                    if pv_clock_msr(msr) {
+                        return Some(Exit::ClockMsr { msr, value: v });
                     }
-                }
-                Raw::Xsetbv => {
-                    let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
-                    let host = host_xcr0();
-                    // XCR0[0] must stay set, AVX needs SSE, and only what
-                    // the host has may be turned on.
-                    // Nor what the guest's CPUID does not offer (leaf 0xd),
-                    // as in Linux (`guest_supported_xcr0`).
-                    let (lo, _, _, hi) = self.cpuid_answer(0xd, 0);
-                    let offered = (hi as u64) << 32 | lo as u64 | 1;
-                    if self.gprs.rcx as u32 == 0
-                        && v & 1 != 0
-                        && v & !host == 0
-                        && v & !offered == 0
-                        && (v & 4 == 0 || v & 2 != 0)
-                    {
-                        self.xcr0 = v;
-                        self.skip(3);
-                    } else {
-                        self.inject_gp();
+                    // The caller's APIC follows the base before the next
+                    // entry: a disable and re-enable back to back would
+                    // otherwise look like no change (the xAPIC ID must go
+                    // back to the vCPU's: kvm-unit-tests apic_id).
+                    if msr == MSR_APIC_BASE {
+                        return Some(Exit::Interrupt);
                     }
+                } else {
+                    self.inject_gp();
                 }
-                Raw::Ud => self.inject(6, None),
-                Raw::Hypercall => {
-                    // `kvm_emulate_hypercall`: the answer in RAX, past the
-                    // three-byte instruction. It was a #UD, which a guest
-                    // probing for KVM (kvm-unit-tests' vmexit vmcall, a
-                    // Linux guest's `kvm_para_available` users) died of.
-                    let nr = self.reg(Reg::Rax);
-                    self.set_reg(Reg::Rax, crate::common::hwvirt::hypercall_answer(nr));
-                    self.skip(3);
-                }
-                Raw::Window => {
-                    if self.pending_irq.is_none() && self.want_window {
-                        return Exit::InterruptWindow;
-                    }
-                }
-                Raw::Again => {}
             }
+            // XSETBV with CR4.OSXSAVE clear is a #UD, which comes before
+            // the intercept on hardware but not under every nested
+            // hypervisor (kvm-unit-tests xsave, QEMU TCG).
+            Raw::Xsetbv if self.get_sregs().cr4 & (1 << 18) == 0 => self.inject(6, None),
+            Raw::Xsetbv => {
+                let v = (self.gprs.rdx << 32) | (self.reg(Reg::Rax) & 0xffff_ffff);
+                let host = host_xcr0();
+                // XCR0[0] must stay set, AVX needs SSE, and only what
+                // the host has may be turned on.
+                // Nor what the guest's CPUID does not offer (leaf 0xd),
+                // as in Linux (`guest_supported_xcr0`).
+                let (lo, _, _, hi) = self.cpuid_answer(0xd, 0);
+                let offered = (hi as u64) << 32 | lo as u64 | 1;
+                if self.gprs.rcx as u32 == 0
+                    && v & 1 != 0
+                    && v & !host == 0
+                    && v & !offered == 0
+                    && (v & 4 == 0 || v & 2 != 0)
+                {
+                    self.xcr0 = v;
+                    self.skip(3);
+                } else {
+                    self.inject_gp();
+                }
+            }
+            Raw::Ud => self.inject(6, None),
+            Raw::Hypercall if self.hv_hypercalls => {
+                self.skip(3);
+                return Some(Exit::HvHypercall);
+            }
+            Raw::Hypercall => {
+                // `kvm_emulate_hypercall`: the answer in RAX, past the
+                // three-byte instruction. It was a #UD, which a guest
+                // probing for KVM (kvm-unit-tests' vmexit vmcall, a
+                // Linux guest's `kvm_para_available` users) died of.
+                let nr = self.reg(Reg::Rax);
+                self.set_reg(Reg::Rax, crate::common::hwvirt::hypercall_answer(nr));
+                self.skip(3);
+            }
+            Raw::Window => {
+                if self.pending_irq.is_none() && self.want_window {
+                    return Some(Exit::InterruptWindow);
+                }
+            }
+            Raw::Again => {}
         }
+        None
     }
 
     /// `KVM_INTERRUPT`: raise external interrupt `vector`; it is delivered
@@ -858,7 +1339,7 @@ impl Vcpu {
         };
         // Any interrupt shadow (STI or MOV SS) holds an NMI back too, as
         // KVM's `svm_nmi_blocked` / `vmx_nmi_blocked`.
-        if pending || blocked || self.interrupt_shadow() != 0 {
+        if pending || blocked || self.interrupt_shadow() != 0 || !self.gif() {
             return false;
         }
         match &mut self.hw {
@@ -980,6 +1461,50 @@ impl Vcpu {
         true
     }
 
+    /// The guest's XSAVE area, to change in place (the instruction
+    /// emulator's SSE and MMX moves). The caller keeps XSTATE_BV right.
+    pub fn fpu_area_mut(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(phys_to_virt(self.fpu.paddr()) as *mut u8, 4096) }
+    }
+
+    /// INIT: no event is left to go in (an interrupt queued, or one whose
+    /// delivery an exit cut short, would otherwise be delivered through the
+    /// real-mode IVT at the SIPI vector), no interrupt shadow, GIF set, and
+    /// an L2 that ran is gone (L1 restarts from scratch).
+    pub fn init_events(&mut self) {
+        self.pending_irq = None;
+        self.pending_in = None;
+        self.want_window = false;
+        match &mut self.hw {
+            Hw::Svm(s) => s.init_events(),
+            Hw::Vmx(v) => v.event = None,
+        }
+    }
+
+    /// An exception for the guest on the next entry (one the instruction
+    /// emulator raised).
+    pub fn queue_exception(&mut self, vector: u8, error: Option<u32>) {
+        self.inject(vector, error)
+    }
+
+    /// The single-step #DB after an instruction emulated here: DR6.BS set
+    /// (`kvm_vcpu_do_singlestep`).
+    pub fn single_step_trap(&mut self) {
+        let (mut d, dr7) = self.debug_regs();
+        d.dr6 |= 1 << 14;
+        self.set_debug_regs(d, dr7);
+        self.inject(1, None)
+    }
+
+    /// The guest's own translations went stale (an INVLPG emulated here):
+    /// drop them before the next entry. VT-x runs without VPIDs, where
+    /// every entry already does.
+    pub fn flush_guest_tlb(&mut self) {
+        if let Hw::Svm(s) = &mut self.hw {
+            s.flush_next();
+        }
+    }
+
     /// The XSAVE components the area holds (what XSTATE_BV may name).
     pub fn xsave_mask(&self) -> u64 {
         trapframe::xsave_components() as u64
@@ -1012,7 +1537,41 @@ impl Vcpu {
             Hw::Svm(s) => s.event_pending(),
             Hw::Vmx(v) => v.event_pending(),
         };
-        self.rflags() & (1 << 9) != 0 && self.interrupt_shadow() == 0 && !pending
+        let iflag = match &self.hw {
+            Hw::Svm(s) => s.l1_if_masks(),
+            Hw::Vmx(_) => None,
+        }
+        .unwrap_or(self.rflags() & (1 << 9) != 0);
+        iflag && self.interrupt_shadow() == 0 && !pending && self.gif()
+    }
+
+    /// The IF that lets interrupts in: the guest's, or L1's in L2 with
+    /// V_INTR_MASKING.
+    pub fn intr_if(&self) -> bool {
+        match &self.hw {
+            Hw::Svm(s) => s.l1_if_masks(),
+            Hw::Vmx(_) => None,
+        }
+        .unwrap_or(self.rflags() & (1 << 9) != 0)
+    }
+
+    /// Whether an interrupt could ever get in now, not counting a shadow
+    /// or an event already on its way: GIF, and in L2 with V_INTR_MASKING
+    /// L1's IF (L2's own does not count then).
+    fn intr_gate(&self) -> bool {
+        self.gif()
+            && match &self.hw {
+                Hw::Svm(s) => s.l1_if_masks().unwrap_or(true),
+                Hw::Vmx(_) => true,
+            }
+    }
+
+    /// The global interrupt flag (always set without SVM in the guest).
+    fn gif(&self) -> bool {
+        match &self.hw {
+            Hw::Svm(s) => s.gif(),
+            Hw::Vmx(_) => true,
+        }
     }
 
     fn hw_inject_irq(&mut self, vector: u8) {
@@ -1149,6 +1708,10 @@ enum Raw {
     Rdmsr,
     Wrmsr,
     Xsetbv,
+    /// RDTSC / RDTSCP (`aux`) of L2's on a scaled TSC (L1's TSC_RATIO).
+    Tsc {
+        aux: bool,
+    },
     /// An instruction the guest may not run here (MONITOR, VMRUN...): #UD.
     Ud,
     /// VMCALL / VMMCALL: a KVM hypercall, number in RAX.
@@ -1399,6 +1962,7 @@ mod svm {
     const INTERCEPT_MISC2: usize = 0x010;
     const IOPM_BASE: usize = 0x040;
     const MSRPM_BASE: usize = 0x048;
+    const TSC_OFFSET: usize = 0x050;
     const GUEST_ASID: usize = 0x058;
     const TLB_CONTROL: usize = 0x05c;
     const V_INTR: usize = 0x060;
@@ -1407,11 +1971,11 @@ mod svm {
     const EXITINFO2: usize = 0x080;
     const NP_ENABLE: usize = 0x090;
     const EVENTINJ: usize = 0x0a8;
-    const N_CR3: usize = 0x0b0;
+    pub(super) const N_CR3: usize = 0x0b0;
     const NRIP: usize = 0x0c8;
     // Save area.
     const ES: usize = 0x400;
-    const CS: usize = 0x410;
+    pub(super) const CS: usize = 0x410;
     const SS: usize = 0x420;
     const DS: usize = 0x430;
     const FS: usize = 0x440;
@@ -1420,9 +1984,9 @@ mod svm {
     const LDTR: usize = 0x470;
     const IDTR: usize = 0x480;
     const TR: usize = 0x490;
-    const CPL: usize = 0x4cb;
-    const EFER: usize = 0x4d0;
-    const CR4: usize = 0x548;
+    pub(super) const CPL: usize = 0x4cb;
+    pub(super) const EFER: usize = 0x4d0;
+    pub(super) const CR4: usize = 0x548;
     const CR3: usize = 0x550;
     const CR0: usize = 0x558;
     pub(super) const DR7: usize = 0x560;
@@ -1459,6 +2023,15 @@ mod svm {
     const MISC1_SHUTDOWN: u32 = 1 << 31;
     /// VMRUN VMMCALL VMLOAD VMSAVE STGI CLGI SKINIT, MONITOR MWAIT, XSETBV.
     const MISC2: u32 = 0x7f | (1 << 10) | (1 << 11) | (1 << 13);
+    /// V_INTR (int_ctl) bits of vGIF: V_GIF, V_GIF_ENABLE.
+    const VGIF: u32 = 1 << 9;
+    const VGIF_ENABLE: u32 = 1 << 25;
+    /// V_INTR bits of vNMI: pending, blocking, enable.
+    const VNMI_PENDING: u32 = 1 << 11;
+    const VNMI_BLOCKING: u32 = 1 << 12;
+    const VNMI_ENABLE: u32 = 1 << 26;
+    /// LBR virtualization and (bit 1) virtual VMLOAD/VMSAVE.
+    const VIRT_EXT: usize = 0xb8;
 
     const EXIT_INTR: u64 = 0x60;
     const EXIT_NMI: u64 = 0x61;
@@ -1466,6 +2039,7 @@ mod svm {
     const EXIT_INIT: u64 = 0x63;
     const EXIT_WRITE_CR4: u64 = 0x14;
     const EXIT_EXCP_DB: u64 = 0x41;
+    const EXIT_EXCP_UD: u64 = 0x46;
     const EXIT_RDPMC: u64 = 0x6f;
     const EXIT_CPUID: u64 = 0x72;
     const EXIT_IRET: u64 = 0x74;
@@ -1499,6 +2073,67 @@ mod svm {
         nmi: crate::common::hwvirt::NmiTrack,
         /// Flush the guest's TLB on the next entry (an emulated CR4 write).
         flush: bool,
+        /// The guest's own EFER.SVME (the VMCB's is always set).
+        svme: bool,
+        /// The global interrupt flag (CLGI / STGI) of a guest using SVM,
+        /// without vGIF.
+        gif: bool,
+        /// The host's vGIF: the guest's GIF is VMCB01's V_GIF, and STGI /
+        /// CLGI run without an exit.
+        vgif: bool,
+        /// The host's virtual VMLOAD/VMSAVE: L1's run without an exit, on
+        /// addresses through the nested page tables.
+        vls: bool,
+        /// Nested SVM: the VMCB L2 runs on, and what L1 asked for.
+        pub(super) nested: Option<Nested>,
+        /// L2 runs: `nested`'s VMCB is the current one.
+        l2: bool,
+        /// The interrupt window asked for in L2's VMCB is the host's.
+        own_window: bool,
+        /// Decode L2's exit as the host's own (L1's map said no).
+        pub(super) skip_l1: bool,
+    }
+
+    /// A nested guest (L2) of the guest (L1).
+    pub(super) struct Nested {
+        vmcb02: PhysFrame,
+        /// Guest-physical address of L1's VMCB for it.
+        pub(super) gpa: u64,
+        pub(super) l1: crate::common::hwvirt::SvmIntercepts,
+        /// Guest-physical addresses of L1's I/O and MSR maps (read at
+        /// each exit that needs them: L2 may change them while it runs).
+        iopm: u64,
+        msrpm: u64,
+        /// L1's TSC offset for L2.
+        tsc_offset: u64,
+        /// L1's TSC_RATIO for L2 (8.32 fixed point): not 1.0, L2's RDTSC
+        /// and RDTSCP exit, to be scaled here (no TSC scaling under us).
+        tsc_ratio: u64,
+        /// L1's PAUSE filter count, and PAUSEs left before the exit (on a
+        /// host without the filter).
+        pause_filter: u16,
+        pause_left: u16,
+        /// L1's V_INTR_MASKING: its own IF (at VMRUN) masks its interrupts.
+        vintr_masking: bool,
+        /// Intercepts (words 4 and 5) of instructions the guest's CPUID
+        /// does not offer: they are #UD in L2, whatever L1 asked for.
+        absent: [u32; 2],
+        /// L1 gave L2 a virtual interrupt (V_IRQ): VMCB02's V_IRQ is L1's.
+        l1_virq: bool,
+        /// L2 runs on L1's nested page table (through a shadow).
+        pub(super) npt: bool,
+        /// L1 turned on vGIF for L2: L2's STGI / CLGI (that L1 does not
+        /// intercept) set and clear V_GIF in VMCB02 (bit 9 of V_INTR,
+        /// handed back at #VMEXIT).
+        vgif: bool,
+        /// L1 turned on vNMI for L2: V_NMI_PENDING / V_NMI_BLOCKING in
+        /// VMCB02 are ours to act on (an NMI in, blocking until L2's IRET).
+        vnmi: bool,
+    }
+
+    /// The host's PAUSE filter (CPUID 0x8000000A EDX bit 10).
+    fn host_pause_filter() -> bool {
+        core::arch::x86_64::__cpuid(0x8000_000a).edx & (1 << 10) != 0
     }
 
     extern "C" {
@@ -1595,6 +2230,14 @@ mod svm {
                 msrpm,
                 nmi: Default::default(),
                 flush: false,
+                svme: false,
+                gif: true,
+                vgif: core::arch::x86_64::__cpuid(0x8000_000a).edx & (1 << 16) != 0,
+                vls: core::arch::x86_64::__cpuid(0x8000_000a).edx & (1 << 15) != 0,
+                nested: None,
+                l2: false,
+                skip_l1: false,
+                own_window: false,
             };
             // CR4 writes exit, to be checked against the guest's CPUID.
             s.w32(INTERCEPT_CR, 1 << (16 + 4));
@@ -1612,8 +2255,19 @@ mod svm {
                     | MISC1_SHUTDOWN,
             );
             s.w32(INTERCEPT_MISC2, MISC2);
-            // #MC goes to the host.
-            s.w32(INTERCEPT_EXCEPTIONS, 1 << 18);
+            // #MC goes to the host; #UD comes here for the force-emulation
+            // prefix.
+            let ud = if super::super::virt::force_emulation_prefix() {
+                1 << 6
+            } else {
+                0
+            };
+            let gp = if super::super::virt::vmware_backdoor() {
+                1 << 13
+            } else {
+                0
+            };
+            s.w32(INTERCEPT_EXCEPTIONS, (1 << 18) | ud | gp);
             s.w64(IOPM_BASE, s.iopm as u64);
             s.w64(MSRPM_BASE, s.msrpm as u64);
             s.w32(GUEST_ASID, 1);
@@ -1629,7 +2283,18 @@ mod svm {
             Ok(s)
         }
 
+        /// The current VMCB (L2's while it runs).
         fn base(&self) -> usize {
+            phys_to_virt(self.paddr())
+        }
+        fn paddr(&self) -> PhysAddr {
+            match (&self.nested, self.l2) {
+                (Some(n), true) => n.vmcb02.paddr(),
+                _ => self.vmcb.paddr(),
+            }
+        }
+        /// L1's VMCB, whoever runs.
+        fn base01(&self) -> usize {
             phys_to_virt(self.vmcb.paddr())
         }
         pub(super) fn r64(&self, off: usize) -> u64 {
@@ -1682,11 +2347,94 @@ mod svm {
 
         /// The guest's CR8 (`V_TPR`).
         pub(super) fn cr8(&self) -> u64 {
-            self.r64(V_INTR) & 0xf
+            unsafe { ((self.base01() + V_INTR) as *const u64).read_volatile() & 0xf }
         }
 
         pub(super) fn set_cr8(&mut self, v: u64) {
-            self.w64(V_INTR, (self.r64(V_INTR) & !0xf) | (v & 0xf));
+            let p = (self.base01() + V_INTR) as *mut u64;
+            unsafe { p.write_volatile((p.read_volatile() & !0xf) | (v & 0xf)) };
+        }
+
+        /// The EFER the guest sees.
+        fn efer(&self) -> u64 {
+            let e = self.r64(EFER);
+            if self.l2 || self.svme {
+                e
+            } else {
+                e & !EFER_SVME
+            }
+        }
+
+        fn set_efer(&mut self, v: u64) {
+            if !self.l2 {
+                let on = v & EFER_SVME != 0;
+                if on != self.svme && self.vgif {
+                    // GIF in VMCB01 (V_GIF_ENABLE, V_GIF set); STGI and CLGI
+                    // stay intercepted without SVME, for their #UD.
+                    let b = self.base01();
+                    let ic = unsafe { ((b + V_INTR) as *const u32).read_volatile() };
+                    let ic = if on {
+                        ic | VGIF_ENABLE | VGIF
+                    } else {
+                        ic & !VGIF_ENABLE
+                    };
+                    unsafe { ((b + V_INTR) as *mut u32).write_volatile(ic) };
+                    self.stgi_exit(!on);
+                    self.clgi_exit(!on);
+                }
+                if on != self.svme && self.vls {
+                    let b = self.base01();
+                    let v = unsafe { ((b + VIRT_EXT) as *const u64).read_volatile() };
+                    let v = if on { v | 2 } else { v & !2 };
+                    unsafe { ((b + VIRT_EXT) as *mut u64).write_volatile(v) };
+                    self.misc2_bit(1 << 2 | 1 << 3, !on);
+                }
+                self.svme = on;
+            }
+            self.w64(EFER, v | EFER_SVME);
+        }
+
+        fn misc2_bit(&mut self, bit: u32, on: bool) {
+            let b = self.base01();
+            let m = unsafe { ((b + INTERCEPT_MISC2) as *const u32).read_volatile() };
+            let m = if on { m | bit } else { m & !bit };
+            unsafe { ((b + INTERCEPT_MISC2) as *mut u32).write_volatile(m) };
+        }
+
+        fn stgi_exit(&mut self, on: bool) {
+            self.misc2_bit(1 << 4, on);
+        }
+
+        fn clgi_exit(&mut self, on: bool) {
+            self.misc2_bit(1 << 5, on);
+        }
+
+        /// L1's GIF (always set while L2 runs).
+        pub(super) fn gif(&self) -> bool {
+            if self.l2 {
+                return true;
+            }
+            if self.vgif && self.svme {
+                return rd32(self.page01(), V_INTR) & VGIF != 0;
+            }
+            self.gif
+        }
+
+        pub(super) fn set_gif(&mut self, on: bool) {
+            self.gif = on;
+            if self.vgif && self.svme {
+                let b = self.base01();
+                let ic = unsafe { ((b + V_INTR) as *const u32).read_volatile() };
+                let ic = if on { ic | VGIF } else { ic & !VGIF };
+                unsafe { ((b + V_INTR) as *mut u32).write_volatile(ic) };
+            }
+        }
+
+        /// Something waits for GIF: STGI exits (with vGIF it would not).
+        pub(super) fn want_gif(&mut self, want: bool) {
+            if self.vgif && self.svme && !self.l2 {
+                self.stgi_exit(want);
+            }
         }
 
         pub(super) fn get_sregs(&self) -> Sregs {
@@ -1706,7 +2454,7 @@ mod svm {
                 cr3: self.r64(CR3),
                 cr4: self.r64(CR4),
                 cr8: self.r64(V_INTR) & 0xf,
-                efer: self.r64(EFER) & !EFER_SVME,
+                efer: self.efer(),
                 ..Sregs::default()
             }
         }
@@ -1730,12 +2478,12 @@ mod svm {
             self.w64(CR3, s.cr3);
             self.w64(CR4, s.cr4);
             self.w64(V_INTR, (self.r64(V_INTR) & !0xf) | (s.cr8 & 0xf));
-            self.w64(EFER, s.efer | EFER_SVME);
+            self.set_efer(s.efer);
         }
 
         pub(super) fn get_msr(&self, msr: u32) -> Option<u64> {
             Some(match msr {
-                MSR_EFER => self.r64(EFER) & !EFER_SVME,
+                MSR_EFER => self.efer(),
                 MSR_STAR => self.r64(STAR),
                 MSR_LSTAR => self.r64(LSTAR),
                 MSR_CSTAR => self.r64(CSTAR),
@@ -1754,7 +2502,7 @@ mod svm {
         pub(super) fn set_msr(&mut self, msr: u32, v: u64) -> bool {
             let off = match msr {
                 MSR_EFER => {
-                    self.w64(EFER, v | EFER_SVME);
+                    self.set_efer(v);
                     return true;
                 }
                 MSR_STAR => STAR,
@@ -1818,6 +2566,61 @@ mod svm {
             self.flush = true;
         }
 
+        /// An L2 PAUSE that L1 intercepts with a PAUSE filter, on a host
+        /// without one: counted, and let through (`true`) until the count
+        /// runs out. (L1's threshold needs the hardware's: a gap of a few
+        /// cycles cannot be told from the cost of our own exit.)
+        fn pause_filtered(&mut self) -> bool {
+            let Some(n) = self.nested.as_mut() else {
+                return false;
+            };
+            if host_pause_filter() || n.l1.misc[0] & (1 << 23) == 0 || n.pause_filter == 0 {
+                return false;
+            }
+            n.pause_left = n.pause_left.saturating_sub(1);
+            if n.pause_left != 0 {
+                return true;
+            }
+            n.pause_left = n.pause_filter;
+            false
+        }
+
+        /// See [`super::Vcpu::init_events`].
+        pub(super) fn init_events(&mut self) {
+            if self.l2 {
+                self.l2 = false;
+                self.own_window = false;
+            }
+            self.nested = None;
+            self.w64(EVENTINJ, 0);
+            self.w64(INT_STATE, 0);
+            self.set_gif(true);
+            self.flush = true;
+        }
+
+        /// L1's TSC_RATIO for the L2 that runs (1.0 otherwise).
+        pub(super) fn l2_tsc_ratio(&self) -> u64 {
+            match (&self.nested, self.l2) {
+                (Some(n), true) => n.tsc_ratio,
+                _ => super::TSC_RATIO_ONE,
+            }
+        }
+
+        pub(super) fn l2_tsc_offset(&self) -> u64 {
+            match (&self.nested, self.l2) {
+                (Some(n), true) => n.tsc_offset,
+                _ => 0,
+            }
+        }
+
+        pub(super) fn set_tsc_offset(&mut self, off: u64) {
+            unsafe { ((self.base01() + TSC_OFFSET) as *mut u64).write_volatile(off) };
+            if let (Some(n), true) = (&self.nested, self.l2) {
+                let v = off.wrapping_add(n.tsc_offset);
+                self.w64(TSC_OFFSET, v);
+            }
+        }
+
         /// NMIs are masked: one went in and its IRET has not run yet.
         pub(super) fn nmi_blocked(&self) -> bool {
             self.nmi.blocked()
@@ -1851,6 +2654,19 @@ mod svm {
         /// could take an interrupt.
         pub(super) fn set_irq_window(&mut self, on: bool) {
             const BITS: u64 = (1 << 8) | (0xf << 16) | (1 << 20);
+            // In L2: the window is ours only while L1 has no virtual
+            // interrupt of its own waiting there (then L2 exits to L1 soon
+            // enough), and L1's VINTR intercept stays.
+            let (l1_virq, l1_vintr) = match (&self.nested, self.l2) {
+                (Some(n), true) => (n.l1_virq, n.l1.misc[0] & MISC1_VINTR != 0),
+                _ => (false, false),
+            };
+            if l1_virq {
+                return;
+            }
+            if self.l2 {
+                self.own_window = on;
+            }
             let v = self.r64(V_INTR);
             let misc = unsafe { ((self.base() + INTERCEPT_MISC1) as *const u32).read_volatile() };
             if on {
@@ -1858,7 +2674,9 @@ mod svm {
                 self.w32(INTERCEPT_MISC1, misc | MISC1_VINTR);
             } else {
                 self.w64(V_INTR, v & !BITS);
-                self.w32(INTERCEPT_MISC1, misc & !MISC1_VINTR);
+                if !l1_vintr {
+                    self.w32(INTERCEPT_MISC1, misc & !MISC1_VINTR);
+                }
             }
         }
 
@@ -1880,7 +2698,7 @@ mod svm {
         }
 
         pub(super) fn enter(&mut self, gprs: &mut Gprs, flush: bool) -> Raw {
-            let flush = flush || core::mem::take(&mut self.flush);
+            let flush = flush || core::mem::take(&mut self.flush) || self.l2;
             unsafe { ((self.base() + TLB_CONTROL) as *mut u8).write_volatile(flush as u8) };
             self.w64(NRIP, 0);
             unsafe {
@@ -1893,16 +2711,66 @@ mod svm {
                 // the caller's `without_interrupts` end. Linux's
                 // `__svm_vcpu_run` does the same.
                 core::arch::asm!("clgi", "sti");
-                eclipse_svm_run(gprs, self.vmcb.paddr() as u64, self.host.paddr() as u64);
+                eclipse_svm_run(gprs, self.paddr() as u64, self.host.paddr() as u64);
                 core::arch::asm!("cli", "stgi");
             }
-            self.decode()
+            let ecx = gprs.rcx as u32;
+            self.decode(ecx)
         }
 
-        fn decode(&mut self) -> Raw {
+        pub(super) fn decode(&mut self, ecx: u32) -> Raw {
             let code = self.r64(EXITCODE);
             let info1 = self.r64(EXITINFO1);
             let info2 = self.r64(EXITINFO2);
+            let own = code == EXIT_VINTR && self.own_window;
+            // L1's PAUSE filter for L2 (done here: none under us).
+            if code == 0x77 && self.l2 && !self.skip_l1 && !own && self.pause_filtered() {
+                self.skip(2);
+                return Raw::Again;
+            }
+            if let (Some(n), true, false, false) = (&self.nested, self.l2, self.skip_l1, own) {
+                // L1's maps are in its memory: the caller looks.
+                match code {
+                    0x7b if n.l1.misc[0] & (1 << 27) != 0 => {
+                        return Raw::Done(Exit::NestedMap {
+                            map: n.iopm,
+                            io: true,
+                            info1,
+                            msr: ecx,
+                        })
+                    }
+                    0x7c if n.l1.misc[0] & (1 << 28) != 0 => {
+                        return Raw::Done(Exit::NestedMap {
+                            map: n.msrpm,
+                            io: false,
+                            info1,
+                            msr: ecx,
+                        })
+                    }
+                    _ => {}
+                }
+                if crate::common::hwvirt::svm_l1_wants(&n.l1, code, info1, ecx, &[], &[]) {
+                    return Raw::Done(Exit::NestedExit);
+                }
+                let absent = match code {
+                    0x80..=0x9f => n.absent[0] & (1 << (code - 0x80)) != 0,
+                    0xa0..=0xbf => n.absent[1] & (1 << (code - 0xa0)) != 0,
+                    _ => false,
+                };
+                let ud_to_l1 = n.l1.exc & (1 << 6) != 0;
+                if absent {
+                    // #UD in L2: to L1 if it intercepts #UD.
+                    if ud_to_l1 {
+                        self.w64(EXITCODE, 0x46);
+                        self.w64(EXITINFO1, 0);
+                        self.w64(EXITINFO2, 0);
+                        self.w64(EXITINTINFO, 0);
+                        return Raw::Done(Exit::NestedExit);
+                    }
+                    self.inject_exception(6, None);
+                    return Raw::Again;
+                }
+            }
             // An event whose delivery the exit interrupted is delivered
             // again on the next entry (same layout as EVENTINJ).
             let interrupted = self.r64(EXITINTINFO);
@@ -1914,8 +2782,27 @@ mod svm {
                 EXIT_WRITE_CR4 => Raw::Done(Exit::Cr4Write),
                 // No virtual PMU: no counter RDPMC may read (KVM's
                 // `kvm_emulate_rdpmc` without one is a #GP).
+                EXIT_RDPMC if super::super::virt::vmware_backdoor() => {
+                    Raw::Done(Exit::Gp { error: 0 })
+                }
                 EXIT_RDPMC => {
                     self.inject_exception(13, Some(0));
+                    Raw::Again
+                }
+                // L2's IRET ends the blocking of L1's virtual NMI for it.
+                EXIT_IRET if self.l2 && self.nested.as_ref().is_some_and(|n| n.vnmi) => {
+                    let ic = self.r64(V_INTR) & !(VNMI_BLOCKING as u64);
+                    self.w64(V_INTR, ic);
+                    let wants = self
+                        .nested
+                        .as_ref()
+                        .is_some_and(|n| n.l1.misc[0] & MISC1_IRET != 0);
+                    if !wants && !self.nmi.wants_iret() {
+                        let misc = unsafe {
+                            ((self.base() + INTERCEPT_MISC1) as *const u32).read_volatile()
+                        };
+                        self.w32(INTERCEPT_MISC1, misc & !MISC1_IRET);
+                    }
                     Raw::Again
                 }
                 EXIT_IRET => {
@@ -1939,6 +2826,11 @@ mod svm {
                     // An NMI may be waiting for exactly this.
                     Raw::Done(Exit::Interrupt)
                 }
+                EXIT_EXCP_UD => Raw::Done(Exit::Ud),
+                // A #GP of L1's (L2's go back to it, below the caller).
+                0x4d => Raw::Done(Exit::Gp {
+                    error: info1 as u32,
+                }),
                 EXIT_INTR | EXIT_NMI | EXIT_SMI | EXIT_INIT => Raw::Done(Exit::Interrupt),
                 EXIT_CPUID => Raw::Cpuid,
                 EXIT_MSR if info1 == 0 => Raw::Rdmsr,
@@ -1989,6 +2881,9 @@ mod svm {
                         value,
                     })
                 }
+                EXIT_NPF if self.l2 && self.nested.as_ref().is_some_and(|n| n.npt) => {
+                    Raw::Done(Exit::NestedNpf { gpa: info2, info1 })
+                }
                 EXIT_NPF => {
                     let access = if info1 & 2 != 0 {
                         MMUFlags::READ | MMUFlags::WRITE
@@ -2000,10 +2895,396 @@ mod svm {
                     Raw::Done(Exit::Fault { gpa: info2, access })
                 }
                 EXIT_SHUTDOWN => Raw::Done(Exit::Shutdown),
+                // L2's, on L1's scaled TSC (L1 does not intercept them).
+                0x6e if self.l2 => Raw::Tsc { aux: false },
+                0x87 if self.l2 => Raw::Tsc { aux: true },
                 EXIT_VMMCALL => Raw::Hypercall,
+                // SVM for the guest (nested): its own EFER.SVME on, from
+                // L1 (an L2's are L1's to intercept, or undefined here).
+                EXIT_VMRUN if self.svme && !self.l2 => Raw::Done(Exit::Vmrun),
+                // In L2 (L1 lets it through) on L2's own VMCB, as KVM.
+                EXIT_VMLOAD | EXIT_VMSAVE if self.svme => Raw::Done(Exit::VmLoadSave {
+                    save: code == EXIT_VMSAVE,
+                }),
+                EXIT_STGI | EXIT_CLGI if self.svme && !self.l2 => {
+                    self.set_gif(code == EXIT_STGI);
+                    self.skip(3);
+                    // An interrupt held back by GIF may go in now; after
+                    // CLGI nothing changes.
+                    if self.gif {
+                        Raw::Done(Exit::GifSet)
+                    } else {
+                        Raw::Again
+                    }
+                }
+                // L2's own, with L1's vGIF for it: its V_GIF.
+                EXIT_STGI | EXIT_CLGI
+                    if self.l2 && self.nested.as_ref().is_some_and(|n| n.vgif) =>
+                {
+                    let ic = self.r64(V_INTR);
+                    let ic = if code == EXIT_STGI {
+                        ic | VGIF as u64
+                    } else {
+                        ic & !(VGIF as u64)
+                    };
+                    self.w64(V_INTR, ic);
+                    self.skip(3);
+                    Raw::Again
+                }
                 EXIT_VMRUN | EXIT_VMLOAD | EXIT_VMSAVE | EXIT_STGI | EXIT_CLGI | EXIT_SKINIT
                 | EXIT_MONITOR | EXIT_MWAIT => Raw::Ud,
                 _ => Raw::Done(Exit::Unhandled { code, info: info1 }),
+            }
+        }
+    }
+
+    /// The VMCB fields VMLOAD and VMSAVE move: FS, GS, LDTR and TR with
+    /// their hidden parts, and STAR, LSTAR, CSTAR, SFMASK, KERNEL_GS_BASE,
+    /// SYSENTER_CS/ESP/EIP.
+    const LOADSAVE: [(usize, usize); 4] = [(FS, 0x20), (LDTR, 0x10), (TR, 0x10), (STAR, 0x40)];
+    /// The guest state VMRUN loads from L1's VMCB and #VMEXIT gives back:
+    /// ES, CS, SS, DS, GDTR, IDTR, and the single registers.
+    const SEGS12: [usize; 6] = [ES, CS, SS, DS, GDTR, IDTR];
+    const REGS12: [usize; 10] = [CR4, CR3, CR0, DR7, DR6, RFLAGS, RIP, RSP, RAX, CR2];
+
+    fn rd64(p: &[u8], o: usize) -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&p[o..o + 8]);
+        u64::from_le_bytes(b)
+    }
+
+    fn rd32(p: &[u8], o: usize) -> u32 {
+        rd64(p, o) as u32
+    }
+
+    impl Svm {
+        fn page01(&self) -> &mut [u8] {
+            unsafe { core::slice::from_raw_parts_mut(self.base01() as *mut u8, 4096) }
+        }
+
+        /// The VMCB in use (L2's while it runs).
+        fn page_now(&self) -> &mut [u8] {
+            unsafe { core::slice::from_raw_parts_mut(self.base() as *mut u8, 4096) }
+        }
+
+        pub(super) fn page02(&self) -> Option<&mut [u8]> {
+            self.nested.as_ref().map(|n| unsafe {
+                core::slice::from_raw_parts_mut(phys_to_virt(n.vmcb02.paddr()) as *mut u8, 4096)
+            })
+        }
+
+        pub(super) fn in_l2(&self) -> bool {
+            self.l2
+        }
+
+        pub(super) fn nested_gpa(&self) -> Option<u64> {
+            self.nested.as_ref().map(|n| n.gpa)
+        }
+
+        /// VMLOAD from L1's `page`.
+        pub(super) fn vmload(&mut self, page: &[u8]) {
+            let d = self.page_now();
+            for (o, l) in LOADSAVE {
+                d[o..o + l].copy_from_slice(&page[o..o + l]);
+            }
+        }
+
+        /// VMSAVE into L1's `page`.
+        pub(super) fn vmsave(&self, page: &mut [u8]) {
+            let s = self.page_now();
+            for (o, l) in LOADSAVE {
+                page[o..o + l].copy_from_slice(&s[o..o + l]);
+            }
+        }
+
+        /// L1's interrupt would end L2 now: L1 intercepts INTR and its own
+        /// IF (at VMRUN, with V_INTR_MASKING) lets it in.
+        pub(super) fn l1_intr_exit(&self) -> bool {
+            match (&self.nested, self.l2) {
+                (Some(n), true) if n.l1.intr() => {
+                    let rflags = if n.vintr_masking {
+                        rd64(self.page01(), RFLAGS)
+                    } else {
+                        self.r64(RFLAGS)
+                    };
+                    rflags & (1 << 9) != 0
+                }
+                _ => false,
+            }
+        }
+
+        /// In L2 with V_INTR_MASKING: L1's IF (at its VMRUN), which alone
+        /// lets L1's interrupts in.
+        pub(super) fn l1_if_masks(&self) -> Option<bool> {
+            match (&self.nested, self.l2) {
+                (Some(n), true) if n.vintr_masking => {
+                    Some(rd64(self.page01(), RFLAGS) & (1 << 9) != 0)
+                }
+                _ => None,
+            }
+        }
+
+        pub(super) fn l1_holds_intr(&self) -> bool {
+            self.l2 && self.nested.as_ref().map_or(false, |n| n.l1.intr())
+        }
+
+        pub(super) fn l1_nmi_exit(&self) -> bool {
+            matches!((&self.nested, self.l2), (Some(n), true) if n.l1.nmi())
+        }
+
+        /// Make L2's exit look like `code` (an interrupt for L1 that L1
+        /// intercepts): an event still to go into L2 is reported as
+        /// interrupted.
+        pub(super) fn nested_set_exit(&mut self, code: u64, info1: u64, info2: u64) {
+            self.w64(EXITCODE, code);
+            self.w64(EXITINFO1, info1);
+            self.w64(EXITINFO2, info2);
+            let ev = self.r64(EVENTINJ);
+            self.w64(EXITINTINFO, if ev & (1 << 31) != 0 { ev } else { 0 });
+            self.w64(EVENTINJ, 0);
+        }
+
+        /// VMRUN of `v12` (L1's VMCB at `gpa`): build L2's VMCB and run it
+        /// from the next entry. `false` when the state is one hardware
+        /// refuses (VMEXIT_INVALID for L1), or no memory.
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn nested_enter(
+            &mut self,
+            v12: &[u8],
+            gpa: u64,
+            next_rip: u64,
+            cr4_ok: bool,
+            maxphyaddr: u32,
+            absent: [u32; 2],
+            pdptes: Option<[u64; 4]>,
+            npt: Option<PhysAddr>,
+            vgif_ok: bool,
+            tsc_ratio: u64,
+        ) -> bool {
+            use crate::common::hwvirt::{svm_vmrun_state_ok, SvmIntercepts};
+            let mut l1 = SvmIntercepts::from_vmcb(v12);
+            if !l1.vmrun()
+                || rd32(v12, GUEST_ASID) == 0
+                || !crate::common::hwvirt::svm_event_inj_ok(rd64(v12, EVENTINJ))
+                || (l1.misc[0] & (1 << 28) != 0
+                    && !crate::common::hwvirt::svm_map_ok(
+                        rd64(v12, MSRPM_BASE),
+                        0x2000,
+                        maxphyaddr,
+                    ))
+                || (l1.misc[0] & (1 << 27) != 0
+                    && !crate::common::hwvirt::svm_map_ok(rd64(v12, IOPM_BASE), 0x2001, maxphyaddr))
+                || pdptes.map_or(false, |p| {
+                    !crate::common::hwvirt::pae_pdptes_ok(&p, maxphyaddr)
+                })
+            {
+                return false;
+            }
+            let cs_attrib = rd32(v12, CS + 2) as u16;
+            if !svm_vmrun_state_ok(
+                rd64(v12, EFER),
+                rd64(v12, CR0),
+                rd64(v12, CR3),
+                cr4_ok,
+                rd64(v12, CR4),
+                rd64(v12, DR6),
+                rd64(v12, DR7),
+                cs_attrib,
+                maxphyaddr,
+            ) {
+                return false;
+            }
+            // vNMI without intercepting real NMIs is refused (APM 15.21.10).
+            let vnmi = rd32(v12, V_INTR) & VNMI_ENABLE != 0;
+            if vnmi && l1.misc[0] & 2 == 0 {
+                return false;
+            }
+            // VMRUN itself stays (L1 must have asked for it).
+            let absent = [absent[0] & !1, absent[1]];
+            l1.misc[1] &= !absent[0];
+            l1.misc[2] &= !absent[1];
+            let frame = match self.nested.take() {
+                Some(n) => n.vmcb02,
+                None => match PhysFrame::new_zero() {
+                    Some(f) => f,
+                    None => return false,
+                },
+            };
+            self.nested = Some(Nested {
+                vmcb02: frame,
+                gpa,
+                l1,
+                iopm: rd64(v12, IOPM_BASE) & !0xfff,
+                msrpm: rd64(v12, MSRPM_BASE) & !0xfff,
+                tsc_offset: rd64(v12, TSC_OFFSET),
+                tsc_ratio,
+                pause_filter: (rd32(v12, 0x3c) >> 16) as u16,
+                pause_left: (rd32(v12, 0x3c) >> 16) as u16,
+                vintr_masking: rd32(v12, V_INTR) & (1 << 24) != 0,
+                absent,
+                l1_virq: rd32(v12, V_INTR) & (1 << 8) != 0,
+                npt: npt.is_some(),
+                vgif: vgif_ok && rd32(v12, V_INTR) & VGIF_ENABLE != 0,
+                vnmi,
+            });
+            let s = self.page01();
+            let d = self.page02().unwrap();
+            d.fill(0);
+            let put64 =
+                |d: &mut [u8], o: usize, v: u64| d[o..o + 8].copy_from_slice(&v.to_le_bytes());
+            let put32 =
+                |d: &mut [u8], o: usize, v: u32| d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            // Control: L1's intercepts and ours.
+            put32(d, INTERCEPT_CR, l1.cr | rd32(s, INTERCEPT_CR));
+            put32(d, INTERCEPT_CR + 4, l1.dr);
+            put32(
+                d,
+                INTERCEPT_EXCEPTIONS,
+                l1.exc | (rd32(s, INTERCEPT_EXCEPTIONS) & !2),
+            );
+            put32(
+                d,
+                INTERCEPT_MISC1,
+                l1.misc[0] | (rd32(s, INTERCEPT_MISC1) & !(MISC1_VINTR | MISC1_IRET)),
+            );
+            put32(d, INTERCEPT_MISC2, l1.misc[1] | MISC2 | absent[0]);
+            // L1's PAUSE filter count and threshold, on a host with them.
+            if host_pause_filter() {
+                put32(d, 0x3c, rd32(v12, 0x3c));
+            }
+            // A scaled TSC for L2: its RDTSC and RDTSCP come here.
+            if tsc_ratio != super::TSC_RATIO_ONE {
+                let m1 = rd32(d, INTERCEPT_MISC1);
+                put32(d, INTERCEPT_MISC1, m1 | 1 << 14);
+                let m2 = rd32(d, INTERCEPT_MISC2);
+                put32(d, INTERCEPT_MISC2, m2 | 1 << 7);
+            }
+            put32(d, INTERCEPT_MISC2 + 4, l1.misc[2] | absent[1]);
+            put64(d, IOPM_BASE, self.iopm as u64);
+            put64(d, MSRPM_BASE, self.msrpm as u64);
+            put64(
+                d,
+                TSC_OFFSET,
+                rd64(s, TSC_OFFSET).wrapping_add(rd64(v12, TSC_OFFSET)),
+            );
+            put32(d, GUEST_ASID, 2);
+            // V_TPR, V_IRQ, V_INTR_PRIO, V_IGN_TPR, V_INTR_MASKING (always:
+            // the host's interrupts must end L2), and V_INTR_VECTOR.
+            let mut ic = rd32(v12, V_INTR) & (0xff | 1 << 8 | 0xf << 16 | 1 << 20);
+            if vgif_ok && rd32(v12, V_INTR) & VGIF_ENABLE != 0 {
+                ic |= rd32(v12, V_INTR) & VGIF;
+            }
+            // A virtual NMI L1 left pending goes in now, unless blocked
+            // (or another event goes in): blocked then until L2's IRET.
+            let mut vnmi_in = false;
+            if vnmi {
+                ic |= rd32(v12, V_INTR) & (VNMI_PENDING | VNMI_BLOCKING);
+                if ic & VNMI_PENDING != 0
+                    && ic & VNMI_BLOCKING == 0
+                    && rd64(v12, EVENTINJ) & (1 << 31) == 0
+                {
+                    ic = (ic & !VNMI_PENDING) | VNMI_BLOCKING;
+                    vnmi_in = true;
+                }
+            }
+            put64(
+                d,
+                V_INTR,
+                (rd32(v12, V_INTR + 4) as u64) << 32 | (ic | 1 << 24) as u64,
+            );
+            put64(d, INT_STATE, rd64(v12, INT_STATE) & 1);
+            put64(d, EVENTINJ, rd64(v12, EVENTINJ));
+            if vnmi_in {
+                put64(d, EVENTINJ, 2 | (2 << 8) | (1 << 31));
+            }
+            if vnmi && ic & VNMI_BLOCKING != 0 {
+                let m = rd32(d, INTERCEPT_MISC1);
+                put32(d, INTERCEPT_MISC1, m | MISC1_IRET);
+            }
+            put64(d, NP_ENABLE, 1);
+            put64(d, N_CR3, npt.map_or(rd64(s, N_CR3), |r| r as u64));
+            // Save area: L2's from L1's VMCB, what VMLOAD loaded from L1's.
+            for o in SEGS12 {
+                d[o..o + 16].copy_from_slice(&v12[o..o + 16]);
+            }
+            for (o, l) in LOADSAVE {
+                d[o..o + l].copy_from_slice(&s[o..o + l]);
+            }
+            for o in REGS12 {
+                put64(d, o, rd64(v12, o));
+            }
+            d[CPL] = v12[CPL];
+            put64(d, EFER, rd64(v12, EFER) | EFER_SVME);
+            put64(
+                d,
+                G_PAT,
+                if npt.is_some() {
+                    rd64(v12, G_PAT)
+                } else {
+                    rd64(s, G_PAT)
+                },
+            );
+            put64(d, 0x670, rd64(s, 0x670));
+            // L1 goes on after its VMRUN when L2 exits.
+            put64(s, RIP, next_rip);
+            self.own_window = false;
+            self.l2 = true;
+            self.gif = true;
+            true
+        }
+
+        /// #VMEXIT from L2 to L1: L2's state and the exit into `v12`,
+        /// then L1 runs again from after its VMRUN, GIF clear.
+        pub(super) fn nested_leave(&mut self, v12: &mut [u8]) {
+            let Some(d) = self.page02() else {
+                return;
+            };
+            let s = self.page01();
+            for o in SEGS12 {
+                v12[o..o + 16].copy_from_slice(&d[o..o + 16]);
+            }
+            for o in REGS12 {
+                v12[o..o + 8].copy_from_slice(&d[o..o + 8]);
+            }
+            v12[CPL] = d[CPL];
+            v12[EFER..EFER + 8].copy_from_slice(&d[EFER..EFER + 8]);
+            // V_TPR and V_IRQ back; L1's other bits stay.
+            v12[V_INTR] = d[V_INTR];
+            if !self.own_window {
+                v12[V_INTR + 1] = (v12[V_INTR + 1] & !1) | (d[V_INTR + 1] & 1);
+            }
+            if self.nested.as_ref().is_some_and(|n| n.vgif) {
+                v12[V_INTR + 1] = (v12[V_INTR + 1] & !2) | (d[V_INTR + 1] & 2);
+            }
+            // V_NMI_PENDING and V_NMI_BLOCKING (bits 11, 12).
+            if self.nested.as_ref().is_some_and(|n| n.vnmi) {
+                v12[V_INTR + 1] = (v12[V_INTR + 1] & !0x18) | (d[V_INTR + 1] & 0x18);
+            }
+            v12[INT_STATE..INT_STATE + 8].copy_from_slice(&d[INT_STATE..INT_STATE + 8]);
+            // EXITCODE, EXITINFO1, EXITINFO2, EXITINTINFO.
+            v12[EXITCODE..EXITCODE + 32].copy_from_slice(&d[EXITCODE..EXITCODE + 32]);
+            v12[NRIP..NRIP + 8].copy_from_slice(&d[NRIP..NRIP + 8]);
+            v12[EVENTINJ..EVENTINJ + 8].copy_from_slice(&[0; 8]);
+            // What L2 left in FS, GS, TR, LDTR and the syscall MSRs is
+            // the CPU's now: L1's (it reads them with VMSAVE).
+            for (o, l) in LOADSAVE {
+                s[o..o + l].copy_from_slice(&d[o..o + l]);
+            }
+            s[DR7..DR7 + 8].copy_from_slice(&0x400u64.to_le_bytes());
+            s[CPL] = 0;
+            s[EVENTINJ..EVENTINJ + 8].copy_from_slice(&[0; 8]);
+            s[INT_STATE..INT_STATE + 8].copy_from_slice(&[0; 8]);
+            self.l2 = false;
+            self.own_window = false;
+            self.set_gif(false);
+            self.flush = true;
+            // VMRUN finishes now, on L1's side: a single-step trap of L1
+            // (TF at its VMRUN) comes after it, at the next instruction.
+            let trap =
+                crate::common::hwvirt::single_step_trap(self.r64(RFLAGS), false, self.r64(DR6));
+            if let Some(dr6) = trap {
+                self.w64(DR6, dr6);
+                self.inject_exception(1, None);
             }
         }
     }

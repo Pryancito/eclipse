@@ -23,6 +23,26 @@ hal_fn_impl! {
             executor::spawn_with_affinity(future, affinity);
         }
 
+        fn spawn_ranked(
+            future: impl Future<Output = ()> + Send + 'static,
+            affinity: Arc<core::sync::atomic::AtomicU64>,
+            rank: Arc<core::sync::atomic::AtomicU8>,
+        ) {
+            executor::spawn_ranked(future, affinity, rank);
+        }
+
+        fn set_sched_rank(cell: &core::sync::atomic::AtomicU8, rank: u8) {
+            executor::set_rank(cell, rank);
+        }
+
+        fn woken_rank_above(own: u8) -> bool {
+            executor::woken_rank_above(own)
+        }
+
+        fn rt_tick(now_ns: u64) -> bool {
+            executor::rt_tick(now_ns)
+        }
+
         fn affinity_changed(mask: u64) {
             executor::affinity_changed(mask);
         }

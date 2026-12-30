@@ -1619,10 +1619,17 @@ async fn run_user(thread: CurrentThread) {
             None => thread.wait_for_run().await,
         };
         if thread_should_stop(&thread) {
+            thread.put_context(ctx);
             break;
         }
         if linux_object::process::ptrace::any_traced() {
             ctx = ptrace_stops::owed_stop(&thread, ctx, &mut interrupted).await;
+        }
+        // A frozen cgroup (`cgroup.freeze`): parked before any signal is taken.
+        if linux_object::cgroup::freezer::must_park(thread.proc()) {
+            thread.put_context(ctx);
+            linux_object::cgroup::freezer::park(&thread).await;
+            continue;
         }
 
         // check the signal and handle
@@ -1673,7 +1680,11 @@ async fn run_user(thread: CurrentThread) {
                         thread.put_context(ctx);
                         continue;
                     }
-                    ctx = handle_signal(&thread, ctx, signal, sigmask, info, &mut interrupted)
+                    ctx = if coredump::takes(&thread, signal) {
+                        coredump::dump(&thread, ctx, signal, info).await
+                    } else {
+                        handle_signal(&thread, ctx, signal, sigmask, info, &mut interrupted)
+                    }
                 }
                 None => {
                     taken_without_handler(&thread, sigmask, &mut interrupted);
@@ -1688,6 +1699,7 @@ async fn run_user(thread: CurrentThread) {
             }
         }
         if thread_should_stop(&thread) {
+            thread.put_context(ctx);
             break;
         }
         // Job-control stop: do not re-enter uspace until SIGCONT (or death).
@@ -1824,13 +1836,25 @@ async fn run_user(thread: CurrentThread) {
     // thread is gone, and `execve` waits for every sibling to be gone before
     // it clears it -- and after an `exit(2)` the list is already taken, so
     // this is a no-op.
+    // A sibling of a thread that dumps core waits for the dump, registers
+    // and all (`coredump_wait`).
+    coredump::park(&thread).await;
     thread.release_robust_locks();
+    // And its seccomp filters: a supervisor whose filter nobody has any more
+    // hears `POLLHUP` now, not when the zombie is reaped.
+    if let Some(ext) = thread.linux_ext() {
+        ext.release_seccomp();
+    }
     // Its tracer, if it has one, hears of the death: first the exit stop it
     // asked for, then the death itself.
     if linux_object::process::ptrace::any_traced() {
         ptrace_stops::exit_event(&thread).await;
     }
     ptrace_stops::exited(&thread);
+    // The returns its uretprobes were waiting for will not come.
+    if linux_object::uprobe::any() {
+        linux_object::uprobe::thread_exited(&thread.proc().vmar(), thread.id());
+    }
     // And the children it forked are told, as `exit_linux` tells them: a
     // thread killed by a sibling's `execve` (`de_thread`) never passes
     // through `exit_linux`, and its children's `PR_SET_PDEATHSIG` was lost.
@@ -2066,7 +2090,11 @@ fn handle_signal(
             // single physmap read per word is safe.
             let rd = |va: usize| -> Option<u64> {
                 pt.query(va & !0xfff).ok().map(|(pa, _, _)| {
-                    let kv = 0xffff_8000_0000_0000usize + (pa & !0xfff) + (va & 0xfff);
+                    // The physmap of this architecture: x86_64's base was
+                    // written here, and on riscv64 (aarch64 too) every crash
+                    // dump read an address no table maps -- the kernel's own
+                    // page fault, on a program that merely died.
+                    let kv = kernel_hal::mem::phys_to_virt(pa & !0xfff) + (va & 0xfff);
                     unsafe { core::ptr::read_volatile(kv as *const u64) }
                 })
             };
@@ -2678,6 +2706,7 @@ fn fault_code_name(signal: Signal, code: SignalCode) -> &'static str {
         (Signal::SIGILL, SignalCode::ILL_ILLOPC) => "ILL_ILLOPC",
         (Signal::SIGFPE, SignalCode::FPE_INTDIV) => "FPE_INTDIV",
         (Signal::SIGSYS, SignalCode::SYS_SECCOMP) => "SYS_SECCOMP",
+        (Signal::SIGSYS, SignalCode::SYS_USER_DISPATCH) => "SYS_USER_DISPATCH",
         _ => "si_code",
     }
 }
@@ -2686,7 +2715,11 @@ fn force_fault_signal(thread: &CurrentThread, signal: Signal, info: SigInfo) {
     let action = thread.proc().linux().signal_action(signal);
     let inner = thread.inner();
     let undeliverable = fault_signal_kills(&inner.lock_linux(), signal, action.handler);
-    if undeliverable {
+    // `force_sig_info_to_task`: a fault signal it cannot deliver goes back
+    // to its default, unblocked, and a default that dumps core is the run
+    // loop's to carry out.
+    let dumps = undeliverable && coredump::forced(thread, signal);
+    if undeliverable && !dumps {
         // error!, not warn!, and for the same reason the sibling path above
         // spells out: this is a process DYING, and at `LOG=error` — what a
         // desktop actually boots with — a warn! line is not printed at all.
@@ -2883,6 +2916,7 @@ fn syscall_exit_is_quiet(thread: &CurrentThread) -> bool {
 
 mod seccomp_gate;
 use seccomp_gate::*;
+mod sud_gate;
 
 async fn handle_user_trap(
     thread: &CurrentThread,
@@ -2906,19 +2940,41 @@ async fn handle_user_trap(
             return vsyscall::emulate(thread, ctx, vaddr).await;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if let TrapReason::SoftwareBreakpoint = reason {
+        if uprobe_trap::hit(thread, &mut ctx) {
+            thread.put_context(ctx);
+            return Ok(None);
+        }
+    }
     if let TrapReason::Syscall = reason {
         let num = syscall_num(&ctx);
         let args = syscall_args(&ctx);
         ctx.advance_pc(reason);
+        // `syscall(-1)` is the number a tracer skips a call with, and it
+        // comes back with what the answer register holds: `-ENOSYS` for one
+        // the program made itself (`el0_svc_common` puts it there).
+        if num == ptrace_stops::SKIPPED {
+            ctx.set_field(UserContextField::ReturnValue, -38isize as usize);
+        }
         let ip = ctx.get_field(UserContextField::InstrPointer);
         thread.put_context(ctx);
+        // Syscall User Dispatch first: a call it sends back is shown to
+        // nobody else, tracer and seccomp included.
+        if thread.linux_ext().is_some_and(LinuxThreadExt::sud_is_on)
+            && sud_gate::sud_dispatches(thread, num, ip)
+        {
+            return Ok(None);
+        }
         // The syscall-entry stop of a traced thread, where its tracer may
         // change the call or skip it. It comes before seccomp, which then
-        // judges the call the tracer left.
+        // judges the call the tracer left. Linux's own calls only: not a
+        // FreeBSD or a 32-bit process's.
         #[cfg(target_arch = "x86_64")]
-        let (num, args) = if linux_object::process::ptrace::any_traced()
-            && thread.proc().linux().abi() == Abi::Linux
-        {
+        let linux_abi = thread.proc().linux().abi() == Abi::Linux;
+        #[cfg(not(target_arch = "x86_64"))]
+        let linux_abi = true;
+        let (num, args) = if linux_object::process::ptrace::any_traced() && linux_abi {
             match ptrace_stops::syscall_entry(thread, num, args).await {
                 Some(call) => call,
                 None => return Ok(None),
@@ -2929,28 +2985,34 @@ async fn handle_user_trap(
         // Before anything else looks at the number -- the personality, the
         // gateway, the redirect, hunter -- because every one of them is a way
         // to have something done.
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
         let (mut num, mut args) = (num, args);
         if thread
             .linux_ext()
             .is_some_and(LinuxThreadExt::seccomp_is_on)
         {
-            #[cfg(target_arch = "x86_64")]
             match ptrace_stops::seccomp(thread, num, args, ip).await? {
                 Some(call) => (num, args) = call,
-                None => return Ok(None),
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            if seccomp_refuses(thread, num, &args, ip)? {
-                return Ok(None);
+                None => {
+                    let cut = Interrupted::seccomp_cut(thread, num, &args);
+                    // Not made, and over all the same: a tracer that saw the
+                    // entry sees the exit, with the answer seccomp gave
+                    // (`syscall_trace_enter` -1, then `syscall_exit_work`).
+                    // One cut short to be made again has no exit yet.
+                    if cut.is_none() && linux_object::process::ptrace::any_traced() {
+                        let ret = thread
+                            .with_context(|ctx| ctx.get_field(UserContextField::ReturnValue))?;
+                        ptrace_stops::syscall_exit(thread, num, ret, None).await;
+                    }
+                    return Ok(cut);
+                }
             }
         }
         // Skipped by its tracer (`orig_rax` -1): the answer is what the
-        // tracer left in `rax`, and the exit stop comes as for any call.
-        #[cfg(target_arch = "x86_64")]
+        // tracer left in `rax` (`x0`, `a0`), and the exit stop comes as for
+        // any call.
         if num == ptrace_stops::SKIPPED {
-            let rax = thread.with_context(|ctx| ctx.general().rax)?;
-            ptrace_stops::syscall_exit(thread, num, rax, None).await;
+            let ret = thread.with_context(|ctx| ctx.get_field(UserContextField::ReturnValue))?;
+            ptrace_stops::syscall_exit(thread, num, ret, None).await;
             return Ok(None);
         }
         let mut syscall = linux_syscall::Syscall {
@@ -3558,6 +3620,25 @@ impl Interrupted {
         })
     }
 
+    /// The call `num` the thread made with `args` was not made because a
+    /// signal cut short its wait for a seccomp supervisor
+    /// (`seccomp_do_user_notification`): made again like a `-ERESTARTSYS`,
+    /// or like a `-ERESTARTNOINTR` when the filter asked for it and the
+    /// supervisor had not read it. Whatever the call is.
+    fn seccomp_cut(thread: &CurrentThread, num: usize, args: &[usize; 6]) -> Option<Self> {
+        let always = thread.linux_ext()?.take_seccomp_cut()?;
+        Some(Self {
+            num,
+            arg0: args[0],
+            by_handler: if always {
+                ByHandler::Always
+            } else {
+                ByHandler::WithSaRestart
+            },
+            stopped: false,
+        })
+    }
+
     /// The code Linux leaves in `rax` for a syscall cut short like this one,
     /// where only a tracer sees it: `ERESTART_RESTARTBLOCK` for a sleep made
     /// again as `restart_syscall`, else `ERESTARTNOINTR`, `ERESTARTSYS` or
@@ -3709,9 +3790,12 @@ fn syscall_args(ctx: &UserContext) -> [usize; 6] {
 // LAYOUTS it uses stay compiled everywhere, in
 // `linux_object::signal::ucontext`, so their tests still run on any host.
 /// The stops of a traced thread (`ptrace(2)`).
+mod coredump;
 mod ptrace_stops;
 #[cfg(target_arch = "x86_64")]
 mod sigframe32;
+#[cfg(target_arch = "x86_64")]
+mod uprobe_trap;
 #[cfg(target_arch = "x86_64")]
 mod vsyscall;
 

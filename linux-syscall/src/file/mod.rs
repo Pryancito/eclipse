@@ -7,6 +7,7 @@ use linux_object::fs::*;
 
 mod aio;
 mod copy_checks;
+mod core_open;
 mod ctty;
 mod dir;
 mod drm_prime;
@@ -59,6 +60,7 @@ pub(crate) use file::{F_OFD_SETLKW, F_SETLKW};
 ))]
 mod kvm;
 mod mount;
+mod mount_api;
 #[cfg(target_arch = "x86_64")]
 mod nvidia;
 mod pidfd;

@@ -73,6 +73,9 @@ struct Inner {
     unsaid: usize,
     /// The bytes the stack still takes.
     credit: usize,
+    /// The bytes written to the stack that it has not given back as
+    /// credit yet: sent and not acknowledged, or not sent (`SIOCOUTQ`).
+    outq: usize,
     /// The peer will send no more.
     eof: bool,
     /// This end said that it sends no more before the peer did: the
@@ -111,6 +114,14 @@ struct Inner {
     write_closed: bool,
     /// The connections that arrived and nobody accepted yet.
     waiting: VecDeque<(u64, Arc<Stream>)>,
+    /// What `listen(2)` was told as it was told it: `sk_acceptq_is_full`
+    /// holds one more than that, so `listen(fd, 0)` takes one.
+    told_backlog: u16,
+    /// Connects of this machine that found the queue full
+    /// (`sk_acceptq_is_full`: the SYN is not answered): each the socket,
+    /// the address it went to, where from, and whether as IPv6. An
+    /// accept lets the first in.
+    held: VecDeque<(u64, IpAddress, IpEndpoint, bool)>,
     patience: Patience,
     /// The `CONNECT` the stack was sent, while it is `Connecting` through
     /// the stack: what the next stack is told when this one dies first.
@@ -140,7 +151,22 @@ struct Inner {
     lo6: bool,
 }
 
+/// What a listener had queued when it stopped: the connections nobody
+/// took, and the connects still waiting for room.
+type Queue = (
+    VecDeque<(u64, Arc<Stream>)>,
+    VecDeque<(u64, IpAddress, IpEndpoint, bool)>,
+);
+
 impl Inner {
+    /// Empty the listener's queues.
+    fn take_queue(&mut self) -> Queue {
+        (
+            core::mem::take(&mut self.waiting),
+            core::mem::take(&mut self.held),
+        )
+    }
+
     fn new(phase: Phase) -> Inner {
         Inner {
             phase,
@@ -153,6 +179,7 @@ impl Inner {
             backlog: LISTEN_BACKLOG,
             unsaid: 0,
             credit: 0,
+            outq: 0,
             eof: false,
             first: false,
             error: None,
@@ -169,6 +196,8 @@ impl Inner {
             read_closed: false,
             write_closed: false,
             waiting: VecDeque::new(),
+            told_backlog: LISTEN_BACKLOG,
+            held: VecDeque::new(),
             patience: Patience::default(),
             redial: None,
             stranded: false,
@@ -661,6 +690,7 @@ impl StackLink {
                 }
                 (EV_CREDIT, Phase::Open) => {
                     inner.credit = (inner.credit + number as usize).min(CREDIT_MAX);
+                    inner.outq = inner.outq.saturating_sub(number as usize);
                     stream.sync(&inner, Event::WRITABLE);
                 }
                 // A connection for a socket that does not listen (any
@@ -724,6 +754,7 @@ impl StackLink {
                 Some((listener, stream))
             })
         };
+        let mut held = false;
         let made = listener.is_some_and(|(listening, listener)| {
             let mut inner = listener.inner.lock();
             // One bound to an address takes what is for that address, and
@@ -731,8 +762,18 @@ impl StackLink {
             if inner.phase != Phase::Listening
                 || inner.here.is_some_and(|here| IpAddress::Ipv4(here) != to)
                 || (matches!(to, IpAddress::Ipv6(_)) && !listener.v6)
+            {
+                return false;
+            }
+            // `sk_acceptq_is_full`: a SYN to a full queue is dropped, and
+            // the connect stays under way until there is room.
+            if inner.waiting.len() > usize::from(inner.told_backlog)
                 || inner.waiting.len() >= WAITING_MAX
             {
+                if inner.held.len() < WAITING_MAX {
+                    inner.held.push_back((sock, to, from, six));
+                    held = true;
+                }
                 return false;
             }
             let mut child = Inner::new(Phase::Open);
@@ -767,8 +808,26 @@ impl StackLink {
         if made {
             // Each end takes what the other holds unread: a window.
             self.event(sock, EV_CONNECTED, JOINED_WINDOW as u32, &[]);
+        } else if held {
         } else {
             self.event(sock, EV_FAILED, WHY_REFUSED, &[]);
+        }
+    }
+
+    /// [`join`](Self::join) again for a connect that found the queue
+    /// full, when it is still under way.
+    fn join_held(&self, sock: u64, to: IpAddress, port_from: IpEndpoint, six: bool) {
+        let stream = self.table.lock().streams.get(&sock).and_then(Weak::upgrade);
+        let Some(stream) = stream else { return };
+        let (waits, port) = {
+            let inner = stream.inner.lock();
+            (
+                inner.phase == Phase::Connecting,
+                inner.remote.map(|r| r.port),
+            )
+        };
+        if let (true, Some(port)) = (waits, port) {
+            self.join(sock, to, port, port_from, six);
         }
     }
 
@@ -861,12 +920,20 @@ pub struct ServedTcpSocket {
     opts: Mutex<TcpOpts>,
 }
 
+/// `TCP_USER_TIMEOUT`: how long what was sent may go unacknowledged.
+const TCP_USER_TIMEOUT: usize = 18;
+
 /// What a TCP socket keeps of `SOL_SOCKET`, `IPPROTO_IP` and
 /// `IPPROTO_TCP` for `getsockopt`. A connection `accept` gives has the
 /// listener's (`sk_clone_lock` copies the whole socket).
 #[derive(Debug, Clone, Default)]
 struct TcpOpts {
     inet: StoredInetOpts,
+    /// Opened as `IPPROTO_MPTCP`: a TCP connection all the same (one
+    /// subflow, as `mptcp` falls back to with a peer that never offers more),
+    /// that says it is MPTCP to `SO_PROTOCOL` and to Landlock, which leaves
+    /// it alone (`sk_is_tcp` is false for it).
+    mptcp: bool,
     nodelay: bool,
     keepidle: Option<u32>,
     keepintvl: Option<u32>,
@@ -874,6 +941,9 @@ struct TcpOpts {
     /// `TCP_MAXSEG` and `TCP_NOTSENT_LOWAT` as set.
     maxseg: Option<u32>,
     notsent_lowat: Option<u32>,
+    /// `TCP_USER_TIMEOUT`, in milliseconds: 0 for the retransmissions'
+    /// own end.
+    user_timeout: u32,
     /// `SO_SNDBUF` and `SO_RCVBUF` as set, doubled as Linux keeps them:
     /// `None` for `tcp_wmem[1]` and `tcp_rmem[1]`.
     sndbuf: Option<usize>,
@@ -988,6 +1058,7 @@ impl TcpOpts {
                 | TCP_KEEPCNT
                 | TCP_MAXSEG
                 | TCP_NOTSENT_LOWAT
+                | TCP_USER_TIMEOUT
         ) {
             return None;
         }
@@ -1012,6 +1083,12 @@ impl TcpOpts {
             }
             TCP_NOTSENT_LOWAT => {
                 self.notsent_lowat = (val > 0).then_some(val as u32);
+                Ok(())
+            }
+            // `do_tcp_setsockopt`: any that is not negative.
+            TCP_USER_TIMEOUT if val < 0 => Err(LxError::EINVAL),
+            TCP_USER_TIMEOUT => {
+                self.user_timeout = val as u32;
                 Ok(())
             }
             TCP_NODELAY => {
@@ -1052,9 +1129,12 @@ enum Start {
 }
 
 /// What a connection to another program of this machine takes unread at
-/// each end: Linux grows a connection's buffers on `lo` to `tcp_rmem`'s
-/// and `tcp_wmem`'s most, which this is the second of.
-const JOINED_WINDOW: usize = 4 * 1024 * 1024;
+/// each end, the peer's buffer and its own together. A write of 1 MiB
+/// before the peer reads fits whole, and no more does: liburing's
+/// recvsend_bundle-inc fills a connection until `EAGAIN` and reads it
+/// all back into 1 MiB, as a Linux connection on `lo` that nobody
+/// reads, whose buffers do not grow, lets it.
+const JOINED_WINDOW: usize = 1024 * 1024;
 
 impl ServedTcpSocket {
     /// The first half of a connect: what is checked, and the `CONNECT`
@@ -1287,6 +1367,21 @@ impl ServedTcpSocket {
 }
 
 impl ServedTcpSocket {
+    /// `SIOCOUTQ` (`tcp_ioctl`: `write_seq - snd_una`): what was written
+    /// and the peer has not acknowledged. To a socket of this machine
+    /// it went onto the peer's queue at once, as `lo` acknowledges it
+    /// at once: none. A listener has none either.
+    pub(crate) fn unsent(&self) -> usize {
+        if self.link.joined(self.sock).is_some() {
+            return 0;
+        }
+        let inner = self.stream.inner.lock();
+        match inner.phase {
+            Phase::Open | Phase::Over => inner.outq,
+            _ => 0,
+        }
+    }
+
     /// Tell the stack the options its TCP follows ([`OP_SOCKOPT`]).
     fn tell_opts(&self, said: Vec<(u32, u32, i32)>) {
         for (level, opt, value) in said {
@@ -1314,6 +1409,13 @@ impl ServedTcpSocket {
             stream,
             opts: Mutex::new(TcpOpts::default()),
         })
+    }
+
+    /// An `IPPROTO_MPTCP` socket of `link`: see `TcpOpts::mptcp`.
+    pub fn new_mptcp(link: Arc<StackLink>, v6: bool) -> LxResult<Self> {
+        let this = Self::new(link, v6)?;
+        this.opts.lock().mptcp = true;
+        Ok(this)
     }
 
     /// The socket's port, taking any when it has none: what a connect or
@@ -1397,7 +1499,12 @@ impl ServedTcpSocket {
     /// Stop taking connections: the ones nobody accepted are closed. One
     /// that is over already, with the stack that carried it, is nobody's
     /// to close: its number may be another's by now.
-    fn unlisten(&self, waiting: VecDeque<(u64, Arc<Stream>)>) {
+    fn unlisten(&self, (waiting, held): Queue) {
+        // `inet_csk_listen_stop`: a SYN still unanswered is then answered
+        // with a reset.
+        for (sock, ..) in held {
+            self.link.event(sock, EV_FAILED, WHY_REFUSED, &[]);
+        }
         for (sock, stream) in waiting {
             let (open, port) = {
                 let inner = stream.inner.lock();
@@ -1454,7 +1561,7 @@ impl Drop for ServedTcpSocket {
             let first = inner.first || !(inner.write_closed || inner.eof);
             (
                 inner.port.filter(|_| inner.holds_port),
-                core::mem::take(&mut inner.waiting),
+                inner.take_queue(),
                 open && first,
                 // What the stack, or the other end, has a socket for. One
                 // whose connection failed it has let go of already, and
@@ -1532,6 +1639,7 @@ impl Socket for ServedTcpSocket {
             }
             let n = data.len().min(inner.credit).min(WRITE_MAX);
             inner.credit -= n;
+            inner.outq += n;
             self.stream.sync(&inner, Event::empty());
             n
         };
@@ -1567,7 +1675,8 @@ impl Socket for ServedTcpSocket {
             Start::Joined if nonblock => {
                 let phase = self.stream.inner.lock().phase;
                 match phase {
-                    Phase::Open => Err(LxError::EINPROGRESS),
+                    // Made, or left waiting for room on a full queue.
+                    Phase::Open | Phase::Connecting => Err(LxError::EINPROGRESS),
                     _ => self.connect_wait(true).await,
                 }
             }
@@ -1646,6 +1755,7 @@ impl Socket for ServedTcpSocket {
             let mut inner = self.stream.inner.lock();
             if inner.phase == Phase::Fresh {
                 inner.backlog = backlog.max(1);
+                inner.told_backlog = backlog;
             }
         }
         self.listen()
@@ -1697,7 +1807,7 @@ impl Socket for ServedTcpSocket {
             let waiting = {
                 let mut inner = self.stream.inner.lock();
                 inner.phase = Phase::Fresh;
-                let waiting = core::mem::take(&mut inner.waiting);
+                let waiting = inner.take_queue();
                 self.stream.sync(&inner, Event::empty());
                 waiting
             };
@@ -1729,7 +1839,7 @@ impl Socket for ServedTcpSocket {
             let port = inner.port.filter(|_| inner.holds_port);
             let freed = port.filter(|_| !inner.port_asked);
             let told = inner.here.is_none();
-            let waiting = core::mem::take(&mut inner.waiting);
+            let waiting = inner.take_queue();
             let mut fresh = Inner::new(Phase::Fresh);
             fresh.flags = inner.flags;
             fresh.reuse = inner.reuse;
@@ -1778,7 +1888,7 @@ impl Socket for ServedTcpSocket {
             Phase::Listening => {
                 if rd {
                     inner.phase = Phase::Fresh;
-                    let waiting = core::mem::take(&mut inner.waiting);
+                    let waiting = inner.take_queue();
                     let (port, told) = (inner.port, inner.here.is_none());
                     self.stream.sync(&inner, Event::READABLE);
                     drop(inner);
@@ -1824,7 +1934,13 @@ impl Socket for ServedTcpSocket {
                     self.stream.sync(&inner, Event::empty());
                     let patience = inner.patience;
                     let takes = self.stream.takes(&inner);
+                    let next = inner.held.pop_front();
                     drop(inner);
+                    // Room again: the first connect that found none
+                    // gets in, if it still waits.
+                    if let Some((them, to, from, six)) = next {
+                        self.link.join_held(them, to, from, six);
+                    }
                     // `sk_clone_lock`: the connection has the listener's
                     // timeouts.
                     let from = {
@@ -1905,7 +2021,7 @@ impl Socket for ServedTcpSocket {
     }
 
     fn so_protocol(&self) -> Option<u32> {
-        Some(6) // IPPROTO_TCP
+        Some(if self.opts.lock().mptcp { 262 } else { 6 }) // IPPROTO_MPTCP / IPPROTO_TCP
     }
 
     fn socket_type(&self) -> Option<SocketType> {
@@ -2018,6 +2134,7 @@ impl Socket for ServedTcpSocket {
             }
             // reno and cubic have nothing to say.
             TCP_CC_INFO => Vec::new(),
+            TCP_USER_TIMEOUT => opts.user_timeout.to_ne_bytes().to_vec(),
             _ => {
                 drop(opts);
                 return self.fastopen_getsockopt(opt);
@@ -2234,7 +2351,15 @@ impl FileLike for ServedTcpSocket {
     /// What `ifconfig` and `ip` ask of any socket: the interfaces are
     /// still the kernel's to list, whichever stack the socket is of.
     fn ioctl(&self, request: usize, arg1: usize, arg2: usize, arg3: usize) -> LxResult<usize> {
+        if request == super::SIOCOUTQ {
+            return super::say_outq(arg1, self.unsent());
+        }
         crate::net::handle_net_ioctl(request, arg1, arg2, arg3, false)
+    }
+
+    /// `SIOCOUTQ` for io_uring's `SOCKET_URING_OP_SIOCOUTQ`.
+    fn unsent_bytes(&self) -> Option<usize> {
+        Some(self.unsent())
     }
 
     /// `FIONREAD`: the bytes that arrived and were not read.

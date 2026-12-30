@@ -24,8 +24,9 @@
 //! thing wrong, and pick a wrong thing whose errno no other stage can
 //! answer:
 //!
-//!  * `CLONE_NEWNET` is a bit this kernel NAMES, so `clone3_to_clone`
-//!    hands it on, and REFUSES, in `sys_clone`'s namespace gate. A struct
+//!  * `CLONE_SIGHAND` is a bit this kernel NAMES, so `clone3_to_clone`
+//!    hands it on, and REFUSES without `CLONE_VM`, in `sys_clone`'s
+//!    flag checks. A struct
 //!    whose only fault is that bit separates "the flags word arrived" from
 //!    "the flags word was decoded".
 //!  * `CLONE_SETTLS` with a tls outside user space is **`EPERM`**, and
@@ -55,8 +56,10 @@ use linux_object::process::LinuxProcess;
 use rcore_fs_ramfs::RamFS;
 use zircon_object::task::ROOT_JOB;
 
-/// `CLONE_NEWNET`, a namespace this kernel has not got.
-const A_NAMESPACE: u64 = 1 << 30;
+/// `CLONE_SIGHAND` without `CLONE_VM`: what `sys_clone` refuses
+/// (`EINVAL`) once the word reaches it. (`CLONE_SYSVSEM` was the lever
+/// until a fork could share the undo list.)
+const A_NAMESPACE: u64 = 1 << 11;
 
 /// `CLONE_SETTLS`, without which `sys_clone` does not look at the tls
 /// argument at all.
@@ -108,7 +111,7 @@ fn a_process(pid: KoID, name: &str) -> Arc<Process> {
 #[repr(C)]
 struct Wide {
     args: [u64; 8],
-    tail: [u8; 24],
+    tail: [u8; 32],
 }
 
 impl Wide {
@@ -116,7 +119,7 @@ impl Wide {
     fn asking(flags: u64) -> Self {
         Wide {
             args: [flags, 0, 0, 0, 0, 0, 0, 0],
-            tail: [0; 24],
+            tail: [0; 32],
         }
     }
 
@@ -214,11 +217,11 @@ fn the_tail_past_version_zero_is_read_past_the_struct_and_has_to_be_empty() {
                 "an empty tail stopped the call, or the tail was read over the struct"
             );
 
-            // Past version 1 (`set_tid`, `set_tid_size`): `cgroup`.
+            // Past version 2 (`set_tid`, `set_tid_size`, `cgroup`).
             let mut filled = Wide::asking(A_NAMESPACE);
-            filled.tail[16 + 7] = A_TAIL_BYTE;
+            filled.tail[24 + 7] = A_TAIL_BYTE;
             assert_eq!(
-                sys.sys_clone3(filled.asked(), CLONE_ARGS_SIZE_VER0 + 24)
+                sys.sys_clone3(filled.asked(), CLONE_ARGS_SIZE_VER0 + 32)
                     .await,
                 Err(LxError::E2BIG),
                 "a field this kernel has never heard of was dropped silently"
@@ -257,12 +260,11 @@ fn the_tail_past_version_zero_is_read_past_the_struct_and_has_to_be_empty() {
 }
 
 #[test]
-fn the_flags_word_reaches_sys_clone_which_refuses_a_namespace_this_kernel_has_not_got() {
-    // The first of the eight words, followed to the end. `CLONE_NEWNET` is
-    // the one lever that tells the two halves apart: the decode NAMES the
-    // bit, so it passes it on, and `sys_clone` refuses it, because this
-    // kernel has no network namespace and answering success would be a lie about
-    // isolation the child does not have.
+fn the_flags_word_reaches_sys_clone_which_refuses_a_share_this_kernel_has_not_got() {
+    // The first of the eight words, followed to the end. `CLONE_SIGHAND`
+    // without `CLONE_VM` is the lever that tells the two halves apart:
+    // the decode NAMES the bit, so it passes it on, and `sys_clone` refuses
+    // it, because handlers are shared only with the memory they live in.
     //
     // So the premise below and the answer after it cannot both come from the
     // same place. With the word lost on the way -- a `0` where `args.flags`
@@ -278,7 +280,7 @@ fn the_flags_word_reaches_sys_clone_which_refuses_a_namespace_this_kernel_has_no
             tls: 0,
             child_tid: 0,
         }),
-        "the decode refuses CLONE_NEWNET itself, so this proves nothing"
+        "the decode refuses CLONE_SIGHAND itself, so this proves nothing"
     );
 
     // And the other direction, because the decode's own refusals have to
@@ -297,7 +299,7 @@ fn the_flags_word_reaches_sys_clone_which_refuses_a_namespace_this_kernel_has_no
             assert_eq!(
                 sys.sys_clone3(asking.asked(), CLONE_ARGS_SIZE_VER0).await,
                 Err(LxError::EINVAL),
-                "the flags word did not reach the namespace gate"
+                "the flags word did not reach the sharing gate"
             );
 
             let mut dirty = Wide::asking(A_SIGNAL_IN_THE_FLAGS);

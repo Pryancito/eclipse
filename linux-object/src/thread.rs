@@ -199,6 +199,25 @@ pub struct LinuxThreadExt {
     /// the same reason: every system call of every thread asks, and almost
     /// none has one.
     seccomp: AtomicBool,
+    /// Whether the thread is in a Landlock domain, published the same way:
+    /// every open, connect and signal of every thread asks.
+    landlock: AtomicBool,
+    /// A copy of the thread's Landlock subject, published with the flag:
+    /// the checks read it under this leaf lock, never the thread's own,
+    /// which the caller of a check may hold.
+    landlock_subject: Mutex<crate::landlock::Subject>,
+    /// Whether the thread has a Syscall User Dispatch
+    /// ([`LinuxThread::sud`]), published the same way and for the same
+    /// reason.
+    sud: AtomicBool,
+    /// A signal cut short the wait of this thread's last call for a
+    /// seccomp supervisor's answer: 0 no, 1 made again after an
+    /// `SA_RESTART` handler, 2 after any handler. Left by the seccomp gate
+    /// for the run loop, which takes it at once.
+    seccomp_cut: core::sync::atomic::AtomicU8,
+    /// The thread waits and only a kill ends the wait (`TASK_KILLABLE`):
+    /// `/proc` shows it `D`.
+    killable_wait: AtomicBool,
     /// Whether the thread has an `rseq` registration, published the same
     /// way: every return to user mode asks.
     rseq_on: AtomicBool,
@@ -439,10 +458,18 @@ impl LinuxThreadExt {
         let deliverable = AtomicU64::new(linux.deliverable_signals());
         // A forked child starts inside its parent's sandbox.
         let seccomp = AtomicBool::new(linux.seccomp.is_on());
+        let landlock = AtomicBool::new(linux.landlock.is_on());
+        let landlock_subject = Mutex::new(linux.landlock.clone());
         let rseq_on = AtomicBool::new(linux.rseq.is_some());
+        let sud = AtomicBool::new(linux.sud.is_some());
         Self {
             deliverable,
             seccomp,
+            landlock,
+            landlock_subject,
+            sud,
+            seccomp_cut: core::sync::atomic::AtomicU8::new(0),
+            killable_wait: AtomicBool::new(false),
             rseq_on,
             rseq_kick: AtomicBool::new(true),
             rseq_cpu: core::sync::atomic::AtomicU32::new(0),
@@ -583,6 +610,29 @@ impl LinuxThreadExt {
         self.seccomp.load(Ordering::Acquire)
     }
 
+    /// Whether the thread is in a Landlock domain. Takes no lock.
+    #[inline]
+    pub fn landlock_is_on(&self) -> bool {
+        self.landlock.load(Ordering::Acquire)
+    }
+
+    /// The thread's Landlock subject as last published, `None` when it is
+    /// in no domain. Takes only the leaf lock of the copy.
+    pub fn landlock_subject(&self) -> Option<crate::landlock::Subject> {
+        if !self.landlock_is_on() {
+            return None;
+        }
+        let sub = self.landlock_subject.lock().clone();
+        sub.is_on().then_some(sub)
+    }
+
+    /// Whether the thread has a Syscall User Dispatch, and so whether its
+    /// system calls ask [`LinuxThread::sud`]. Takes no lock.
+    #[inline]
+    pub fn sud_is_on(&self) -> bool {
+        self.sud.load(Ordering::Acquire)
+    }
+
     /// What seccomp says of the system call `data` describes.
     ///
     /// The filters run with no lock held: the chain is shared and never
@@ -590,6 +640,56 @@ impl LinuxThreadExt {
     pub fn seccomp_verdict(&self, data: &seccomp::Data) -> seccomp::Verdict {
         let mode = self.inner.lock().seccomp.clone();
         mode.verdict(data)
+    }
+
+    /// The supervisor to ask about the call `data` describes, which
+    /// [`Self::seccomp_verdict`] answered `UserNotif`: `None` is `ENOSYS`.
+    pub fn seccomp_listener(&self, data: &seccomp::Data) -> Option<Arc<seccomp::notify::Notifier>> {
+        let mode = self.inner.lock().seccomp.clone();
+        mode.listener_for(data)
+    }
+
+    /// The wait for a seccomp supervisor was cut short by a signal; `always`:
+    /// the call is made again after any handler, else after one with
+    /// `SA_RESTART`.
+    pub fn set_seccomp_cut(&self, always: bool) {
+        self.seccomp_cut.store(1 + always as u8, Ordering::Relaxed);
+    }
+
+    /// Whether the thread waits killably ([`Self::set_killable_wait`]).
+    pub fn in_killable_wait(&self) -> bool {
+        self.killable_wait.load(Ordering::Relaxed)
+    }
+
+    /// The thread starts (`true`) or ends a wait only a kill ends.
+    pub fn set_killable_wait(&self, on: bool) {
+        self.killable_wait.store(on, Ordering::Relaxed);
+    }
+
+    /// What [`Self::set_seccomp_cut`] left, taken.
+    pub fn take_seccomp_cut(&self) -> Option<bool> {
+        match self.seccomp_cut.swap(0, Ordering::Relaxed) {
+            0 => None,
+            n => Some(n == 2),
+        }
+    }
+
+    /// The thread is dead: it lets go of its filters, as Linux's
+    /// `seccomp_filter_release` in `do_exit`, so that a supervisor whose
+    /// filter nobody has any more hears `POLLHUP` now and not when the
+    /// zombie is reaped. Out of the lock: the last filter may go with it.
+    pub fn release_seccomp(&self) {
+        let old = {
+            let mut t = LinuxThreadGuard {
+                guard: self.inner.lock(),
+                ext: self,
+            };
+            match t.seccomp {
+                Seccomp::Filter(_) => core::mem::take(&mut t.seccomp),
+                _ => return,
+            }
+        };
+        drop(old);
     }
 }
 
@@ -626,9 +726,17 @@ impl Drop for LinuxThreadGuard<'_> {
         self.ext
             .seccomp
             .store(self.guard.seccomp.is_on(), Ordering::Release);
+        let on = self.guard.landlock.is_on();
+        if on || self.ext.landlock.load(Ordering::Relaxed) {
+            *self.ext.landlock_subject.lock() = self.guard.landlock.clone();
+        }
+        self.ext.landlock.store(on, Ordering::Release);
         self.ext
             .rseq_on
             .store(self.guard.rseq.is_some(), Ordering::Release);
+        self.ext
+            .sud
+            .store(self.guard.sud.is_some(), Ordering::Release);
         // Something became deliverable that was not: a wait parked on this
         // thread is told here, whoever queued it and whether or not they
         // remembered to (`wake_signal_sleeper`).
@@ -987,8 +1095,11 @@ impl CurrentThreadExt for CurrentThread {
         // the IRQ-off Linux lock BEFORE touching user memory: the page fault
         // below may read a page from a served disk and park, which must not
         // happen with the lock held (see `release_robust_locks_of`).
-        let mut clear_child_tid =
-            core::mem::replace(&mut self.lock_linux().clear_child_tid, 0.into());
+        let mut clear_child_tid = {
+            let mut me = self.lock_linux();
+            me.exiting = true;
+            core::mem::replace(&mut me.clear_child_tid, 0.into())
+        };
         // perform futex wake 1
         // ref: http://man7.org/linux/man-pages/man2/set_tid_address.2.html
         if !clear_child_tid.is_null() {
@@ -1046,6 +1157,11 @@ impl CurrentThreadExt for CurrentThread {
         // The children this thread forked are told now, if they asked for
         // it, and not only once the whole process has gone.
         crate::process::forget_forking_thread(self.proc(), self.id());
+        // `exit_creds`: the thread lets go of its Landlock domain as it
+        // dies, so the last one out frees the domain (and logs that) now,
+        // not whenever the thread object itself goes.
+        self.lock_linux()
+            .set_landlock(crate::landlock::Subject::default());
         // A group whose threads leave one by one with `exit(2)` ends with
         // the code of the LAST thread out. Linux has done so since 6.0:
         // `do_exit` -> `synchronize_group_exit` drops `quick_threads`, and
@@ -1312,6 +1428,9 @@ pub struct LinuxThread {
     /// Kernel performs futex wake when thread exits.
     /// Ref: <http://man7.org/linux/man-pages/man2/set_tid_address.2.html>
     clear_child_tid: UserOutPtr<i32>,
+    /// On its way out (`PF_EXITING`): set as its exit begins, before the
+    /// `clear_child_tid` wake a `pthread_join` waits for.
+    pub exiting: bool,
     /// Linux signals
     pub signals: Sigset,
     /// Signal mask.
@@ -1423,6 +1542,13 @@ pub struct LinuxThread {
     /// [`Self::set_seccomp`]'s callers, which hold the process's
     /// `seccomp_sync`, write it.
     seccomp: Seccomp,
+    /// Its Landlock domain ([`crate::landlock`]). Like `seccomp` it only
+    /// tightens, and only `landlock_restrict_self(2)` writes it.
+    landlock: crate::landlock::Subject,
+    /// Its Syscall User Dispatch ([`crate::sud`]): per thread, and gone in
+    /// a new task and at `execve`, as `clear_syscall_work_syscall_user_dispatch`
+    /// in `dup_task_struct` and `begin_new_exec` leave it.
+    sud: Option<crate::sud::Sud>,
 }
 
 /// A relative sleep a signal cut short, for `restart_syscall(2)` to finish:
@@ -1702,6 +1828,7 @@ impl LinuxThread {
     pub fn initial() -> LinuxThread {
         LinuxThread {
             clear_child_tid: 0.into(),
+            exiting: false,
             signals: Sigset::default(),
             signal_mask: Sigset::default(),
             saved_sigmask: None,
@@ -1722,6 +1849,8 @@ impl LinuxThread {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            landlock: Default::default(),
+            sud: None,
         }
     }
 
@@ -1800,6 +1929,12 @@ impl LinuxThread {
             // any child processes will be constrained to the same system
             // call filters as the parent", and a thread the same.
             seccomp: self.seccomp.clone(),
+            // `landlock_cred_prepare`: a child and a thread are in the
+            // domain of whoever made them.
+            landlock: self.landlock.clone(),
+            // `dup_task_struct`: a new task, thread or process, starts
+            // without its creator's dispatch.
+            sud: None,
             // sigaltstack(2): "A child created via fork(2) inherits a copy of
             // its parent's alternate signal stack settings" -- but a THREAD
             // must not, or two threads take their signal frames to the same
@@ -1830,6 +1965,7 @@ impl LinuxThread {
             // child_tidptr : NULL`. The clone path installs it afterwards
             // when the flag is there; a plain fork leaves it null.
             clear_child_tid: 0.into(),
+            exiting: false,
             // A `fork` from inside a handler does leave the child inside it,
             // but what keeps a second signal out of a running handler is the
             // MASK above -- sigaction(2) blocks the handler's own signal for
@@ -1862,6 +1998,8 @@ impl LinuxThread {
     pub fn reset_for_exec(&mut self) {
         let Self {
             clear_child_tid,
+            // A thread inside `execve` is not on its way out.
+            exiting: _,
             signals: _,
             signal_mask: _,
             saved_sigmask,
@@ -1892,8 +2030,16 @@ impl LinuxThread {
             // seccomp(2): "If execve(2) is allowed, the existing mode and
             // constraint filters are preserved across a call to execve(2)".
             seccomp: _,
+            // The domain survives `execve`; only which program put each
+            // layer on changes (`hook_bprm_creds_for_exec`).
+            landlock,
+            sud,
         } = self;
+        landlock.exec();
         *restart_sleep = None;
+        // `begin_new_exec`: the range and the selector were addresses in
+        // the image being replaced.
+        *sud = None;
         // `rseq_execve`: the structure was in the image being replaced.
         *rseq = None;
 
@@ -1937,6 +2083,16 @@ impl LinuxThread {
         //   never touches it.
     }
 
+    /// Its Syscall User Dispatch, if it has one.
+    pub fn sud(&self) -> Option<crate::sud::Sud> {
+        self.sud
+    }
+
+    /// Give it a Syscall User Dispatch, or (`None`) take it away.
+    pub fn set_sud(&mut self, to: Option<crate::sud::Sud>) {
+        self.sud = to;
+    }
+
     /// Its seccomp mode.
     pub fn seccomp(&self) -> &Seccomp {
         &self.seccomp
@@ -1951,6 +2107,17 @@ impl LinuxThread {
         self.seccomp = to;
     }
 
+    /// Its Landlock subject.
+    pub fn landlock(&self) -> &crate::landlock::Subject {
+        &self.landlock
+    }
+
+    /// Put it in another Landlock domain. The caller built `to` on top of
+    /// the one it had (or asked only for a logging change).
+    pub fn set_landlock(&mut self, to: crate::landlock::Subject) {
+        self.landlock = to;
+    }
+
     /// Make `signal` pending, with what the sender knows about it, counted
     /// against nobody: a fault the CPU raised, and the tests. Everything a
     /// process sends goes through [`Self::send_signal`].
@@ -1960,6 +2127,13 @@ impl LinuxThread {
     /// handler learns about the first. A real-time one is queued again.
     pub fn queue_signal(&mut self, signal: Signal, info: Option<SigInfo>) {
         let _ = self.queue.send(&mut self.signals, signal, info, None);
+    }
+
+    /// The information of the signals pending on this thread: those sent to
+    /// it alone, or (`shared`) those sent to the process that it was chosen
+    /// to take. See [`SigQueue::infos`].
+    pub fn pending_infos(&self, shared: bool) -> alloc::vec::Vec<SigInfo> {
+        self.queue.infos(Some(shared))
     }
 
     /// [`Self::queue_signal`], counted against the receiving user `to`:
@@ -2186,6 +2360,7 @@ mod signal_delivery_tests {
     fn thread() -> LinuxThread {
         LinuxThread {
             clear_child_tid: 0.into(),
+            exiting: false,
             signals: Sigset::default(),
             signal_mask: Sigset::default(),
             saved_sigmask: None,
@@ -2206,6 +2381,8 @@ mod signal_delivery_tests {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
+            landlock: Default::default(),
+            sud: None,
         }
     }
 
@@ -2894,6 +3071,7 @@ mod clone_inheritance_tests {
         saved.insert(Signal::SIGWINCH);
         LinuxThread {
             clear_child_tid: 0x7fff_0000.into(),
+            exiting: false,
             signals,
             signal_mask,
             saved_sigmask: Some(saved),
@@ -2919,6 +3097,8 @@ mod clone_inheritance_tests {
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Strict,
+            landlock: Default::default(),
+            sud: None,
         }
     }
 
@@ -2935,6 +3115,33 @@ mod clone_inheritance_tests {
             assert!(LinuxThreadExt::new(new).seccomp_is_on());
         }
         assert!(!LinuxThreadExt::new(LinuxThread::initial()).seccomp_is_on());
+    }
+
+    /// `dup_task_struct` and `begin_new_exec` both clear the dispatch: a
+    /// child, a thread and an exec'd image start without it, and the flag
+    /// every system call reads follows the state.
+    #[test]
+    fn syscall_user_dispatch_is_not_inherited_nor_kept_across_exec() {
+        let sud = crate::sud::Sud {
+            offset: 0,
+            len: 0,
+            selector: 0x1000,
+        };
+        let mut creator = the_creating_thread();
+        creator.set_sud(Some(sud));
+        assert!(creator.forked_child().sud().is_none());
+        assert!(creator.new_thread().sud().is_none());
+        assert!(!LinuxThreadExt::new(creator.forked_child()).sud_is_on());
+        let ext = LinuxThreadExt::new(LinuxThread::initial());
+        fn lock(ext: &LinuxThreadExt) -> LinuxThreadGuard<'_> {
+            let guard = ext.inner.lock();
+            LinuxThreadGuard { guard, ext }
+        }
+        assert!(!ext.sud_is_on());
+        lock(&ext).set_sud(Some(sud));
+        assert!(ext.sud_is_on());
+        lock(&ext).reset_for_exec();
+        assert!(!ext.sud_is_on());
     }
 
     #[test]
