@@ -278,6 +278,9 @@ pub struct BtrfsMountFs {
     /// `st_dev` of every file of this mount: an anonymous device of its
     /// own, as EclipseFS's (see there).
     dev: usize,
+    /// `st_dev` of each subvolume other than the top level: one anonymous
+    /// device each, as Linux gives them, made on first use.
+    subvol_devs: Mutex<BTreeMap<u64, usize>>,
     /// How many inode objects of each inode number are alive: an inode
     /// that loses its last name while one is (an open file) stays, as an
     /// orphan, until the last goes (`Btrfs::set_open_check`).
@@ -411,6 +414,7 @@ impl BtrfsMountFs {
             dir_cache: Mutex::new(BTreeMap::new()),
             write_buf: Mutex::new(None),
             dev: rcore_fs::vfs::anon_dev(),
+            subvol_devs: Mutex::new(BTreeMap::new()),
             live,
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),
@@ -441,7 +445,8 @@ impl BtrfsMountFs {
             for name in [super::acl::ACL_ACCESS, super::acl::ACL_DEFAULT] {
                 if let Ok(Some(v)) = fs.get_xattr(ino, name.as_bytes()) {
                     let acl = super::acl::Acl::parse(&v).ok().flatten();
-                    super::acl::remember(self.dev, ino as usize, name, acl);
+                    let (dev, obj) = self.ident(ino);
+                    super::acl::remember(dev, obj, name, acl);
                 }
             }
         }
@@ -743,6 +748,31 @@ fn btrfs_kind(type_: FileType) -> Result<FileKind> {
 
 /// `blk_size` is `st_blksize`, the sectorsize as `btrfs_getattr` gives it;
 /// `blocks` is `st_blocks`, in 512-byte units whatever the sectorsize.
+impl BtrfsMountFs {
+    /// `(st_dev, st_ino)` of inode handle `ino`: inode numbers start again
+    /// in every subvolume, which has a device number of its own.
+    fn ident(&self, ino: u64) -> (usize, usize) {
+        let root = btrfs::ino_root(ino);
+        let dev = if root == btrfs::structs::FS_TREE {
+            self.dev
+        } else {
+            *self
+                .subvol_devs
+                .lock()
+                .entry(root)
+                .or_insert_with(rcore_fs::vfs::anon_dev)
+        };
+        (dev, btrfs::ino_objectid(ino) as usize)
+    }
+
+    /// Metadata of `st` as the VFS sees it, with its device.
+    fn metadata_of(&self, st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
+        let mut m = stat_to_metadata(st, blk_size);
+        (m.dev, m.inode) = self.ident(st.ino);
+        m
+    }
+}
+
 fn stat_to_metadata(st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
     Metadata {
         dev: 0,
@@ -899,10 +929,12 @@ impl INode for BtrfsMountINode {
         if let Err(e) = self.fs.up() {
             return Some(Err(e));
         }
-        Some(match fs.stat(ino as u64) {
-            Ok(st) if st.nlink > 0 || fs.is_orphan(ino as u64) => {
+        // A number of the subvolume this inode is in.
+        let ino = btrfs::ino_handle(btrfs::ino_root(self.ino), ino as u64);
+        Some(match fs.stat(ino) {
+            Ok(st) if st.nlink > 0 || fs.is_orphan(ino) => {
                 drop(fs);
-                Ok(self.fs.inode(ino as u64) as Arc<dyn INode>)
+                Ok(self.fs.inode(ino) as Arc<dyn INode>)
             }
             _ => Err(FsError::EntryNotFound),
         })
@@ -1052,9 +1084,7 @@ impl INode for BtrfsMountINode {
             st.mtime = st.mtime.max(at);
             st.ctime = st.ctime.max(at);
         }
-        let mut metadata = stat_to_metadata(&st, fs.sectorsize());
-        metadata.dev = self.fs.dev;
-        Ok(metadata)
+        Ok(self.fs.metadata_of(&st, fs.sectorsize()))
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
@@ -1121,9 +1151,7 @@ impl INode for BtrfsMountINode {
                     self.fs.reap(&mut fs);
                     self.fs.up()?;
                     let st = fs.stat(entry.ino).map_err(map_err)?;
-                    let mut metadata = stat_to_metadata(&st, fs.sectorsize());
-                    metadata.dev = self.fs.dev;
-                    metadata
+                    self.fs.metadata_of(&st, fs.sectorsize())
                 };
                 Ok((metadata, entry.name.clone()))
             }

@@ -270,7 +270,7 @@ impl Btrfs {
         seed.extend_from_slice(&ns.to_le_bytes());
         let mut out = [0u8; 16];
         for (i, chunk) in out.chunks_mut(4).enumerate() {
-            let c = crate::crc::crc32c_update(i as u32 * 0x9e37_79b9, &seed);
+            let c = crate::crc::crc32c_update((i as u32).wrapping_mul(0x9e37_79b9), &seed);
             chunk.copy_from_slice(&c.to_le_bytes());
         }
         // RFC 4122 version 4, variant 1, like a random uuid.
@@ -460,7 +460,8 @@ impl Btrfs {
         let mut data = Vec::new();
         self.walk_tree_blocks(root, level, &mut blocks, &mut data)?;
         for (bytenr, len, obj, back) in data {
-            self.alloc.free_data(bytenr, len, id, obj, back)?;
+            // The last reference takes its checksums too, if it had any.
+            self.drop_data_ref(bytenr, len, ino_handle(id, obj), back, true)?;
         }
         for (bytenr, level) in blocks {
             self.alloc
@@ -519,6 +520,145 @@ impl Btrfs {
             }
         }
         Ok(())
+    }
+
+    /// `BTRFS_IOC_SNAP_CREATE`: subvolume `src` as it is now, as a new
+    /// subvolume `name` in `dir` (read-only with `read_only`). Returns its
+    /// id.
+    ///
+    /// This driver edits tree blocks where they are, so a snapshot cannot
+    /// share them with its source the way Linux's does: it gets a copy of
+    /// every block, and one more reference to every data extent, which is
+    /// what it shares.
+    pub fn subvol_snapshot(
+        &mut self,
+        src: u64,
+        dir: u64,
+        name: &(impl AsRef<[u8]> + ?Sized),
+        read_only: bool,
+    ) -> Result<u64> {
+        let name = super::check_name(name)?;
+        self.prepare_mutation()?;
+        self.check_subvol_writable(dir)?;
+        if self.read_inode(dir)?.kind() != FileKind::Dir {
+            return Err(Error::NotDir);
+        }
+        if self.lookup_raw(dir, name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        let (src_key, src_item) = self.root_item_key(src)?;
+        if src_item.len() < ROOT_ITEM_LEN {
+            return Err(Error::Unsupported("snapshot of an old root item"));
+        }
+        let id = self.next_subvol_id()?;
+        let generation = self.generation;
+        let (root, level) = self.tree().root(src)?;
+        let mut data = Vec::new();
+        let new_root = self.copy_tree_block(root, level, id, &mut data)?;
+        let mut item = src_item.clone();
+        put_u64(&mut item, 160, generation);
+        put_u64(&mut item, 176, new_root);
+        item[238] = level;
+        put_u64(&mut item, 239, generation);
+        put_u32(&mut item, 216, 1); // refs
+        put_u64(&mut item, 200, 0); // last_snapshot
+        let flags = get_u64(&src_item, 208) & !ROOT_SUBVOL_RDONLY;
+        put_u64(
+            &mut item,
+            208,
+            if read_only {
+                flags | ROOT_SUBVOL_RDONLY
+            } else {
+                flags
+            },
+        );
+        let uuid = self.new_subvol_uuid(id);
+        item[247..263].copy_from_slice(&uuid);
+        let src_uuid: [u8; 16] = src_item[247..263].try_into().unwrap();
+        item[263..279].copy_from_slice(&src_uuid); // parent_uuid
+        item[279..295].fill(0); // received_uuid
+        put_u64(&mut item, 295, generation); // ctransid
+        put_u64(&mut item, 303, generation); // otransid
+        put_u64(&mut item, 311, 0); // stransid
+        put_u64(&mut item, 319, 0); // rtransid
+        let now = self.now();
+        put_time(&mut item, 327, now); // ctime
+        put_time(&mut item, 339, now); // otime
+        item[351..375].fill(0); // stime, rtime
+        self.tree()
+            .insert(ROOT_TREE, Key::new(id, ROOT_ITEM_KEY, generation), &item)?;
+        // The source remembers it was snapshotted now (`last_snapshot`).
+        self.tree()
+            .update_in_place(ROOT_TREE, src_key, |d| put_u64(d, 200, generation))?;
+        self.apply_pending()?;
+        for (bytenr, len, obj, back) in data {
+            self.add_data_ref(bytenr, len, ino_handle(id, obj), back)?;
+        }
+        self.link_subvol(dir, name, id)?;
+        self.apply_pending()?;
+        self.on_subvol_create(id)?;
+        self.commit(true)?;
+        Ok(id)
+    }
+
+    /// Copy the block at `bytenr` (at `level`) and everything under it as
+    /// blocks of tree `owner`: the copy's bytenr. The data extents the
+    /// copied leaves map go into `data`, as [`Self::walk_tree_blocks`] lists
+    /// them.
+    fn copy_tree_block(
+        &mut self,
+        bytenr: u64,
+        level: u8,
+        owner: u64,
+        data: &mut Vec<(u64, u64, u64, u64)>,
+    ) -> Result<u64> {
+        let src = self.vol.read_block(bytenr)?;
+        if header::level(&src) != level {
+            return Err(Error::Corrupt("tree level mismatch"));
+        }
+        let mut b = (*src).clone();
+        drop(src);
+        let n = header::nritems(&b) as usize;
+        let generation = self.generation;
+        if level > 0 {
+            for slot in 0..n {
+                let child = node::blockptr(&b, slot);
+                let copy = self.copy_tree_block(child, level - 1, owner, data)?;
+                node::set_blockptr(&mut b, slot, copy);
+                node::set_generation(&mut b, slot, generation);
+            }
+        } else {
+            for slot in 0..n {
+                let k = leaf::key(&b, slot);
+                if k.item_type != EXTENT_DATA_KEY {
+                    continue;
+                }
+                if let Some(FileExtent::Regular {
+                    disk_bytenr,
+                    disk_num_bytes,
+                    offset,
+                    ..
+                }) = FileExtent::parse(leaf::data(&b, slot))
+                {
+                    if disk_bytenr != 0 {
+                        data.push((
+                            disk_bytenr,
+                            disk_num_bytes,
+                            k.objectid,
+                            k.offset.wrapping_sub(offset),
+                        ));
+                    }
+                }
+            }
+        }
+        let at = self
+            .alloc
+            .alloc_tree_block(owner, level, BLOCK_GROUP_METADATA)?;
+        header::set_bytenr(&mut b, at);
+        header::set_owner(&mut b, owner);
+        header::set_generation(&mut b, generation);
+        self.vol.write_block(at, b)?;
+        Ok(at)
     }
 
     /// The path of `ino` from the root of its subvolume, as

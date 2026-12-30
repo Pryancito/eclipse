@@ -36,7 +36,7 @@ pub mod volume;
 mod kani_proofs;
 
 pub use device::BlockDevice;
-pub use fs::{Btrfs, DirEntry, FsStat, InodeStat};
+pub use fs::{ino_handle, ino_objectid, ino_root, Btrfs, DirEntry, FsStat, InodeStat, SubvolInfo};
 pub use structs::FileKind;
 
 /// Crate-wide error type.
