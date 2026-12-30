@@ -195,6 +195,13 @@ impl Riesgo {
                 return Riesgo::BorraDatos;
             }
         }
+        // **`mkfs.ext4` es `mkfs`**: la familia entera va con un punto detras
+        // (`mkfs.ext4`, `mkfs.vfat`, `mkfs.btrfs`) y comparando palabras
+        // enteras no la cazaba ninguna. Lo mismo `fsck.ext4`, que repara
+        // escribiendo.
+        if palabras.iter().any(|p| p.starts_with("mkfs.") || p.starts_with("fsck.")) {
+            return Riesgo::BorraDatos;
+        }
         // Una redireccion que machaca un fichero tambien borra: `> fichero`.
         // `>>` anade, asi que no cuenta.
         if orden.contains('>') && !orden.contains(">>") {
@@ -274,6 +281,19 @@ impl Propuesta {
     /// `None` si la orden no esta sana, que no se teclea de ninguna manera.
     pub fn teclear(&self) -> Option<Vec<u8>> {
         self.sana().then(|| self.orden.as_bytes().to_vec())
+    }
+
+    /// Los bytes que **ejecutan** la orden: los de arriba y un retorno.
+    ///
+    /// La diferencia entre enseñar y ejecutar es ese byte, asi que esto no se
+    /// llama nunca sin haberle preguntado antes a `permiso::de_la_orden` de que
+    /// nivel es la orden. El `\r` y no el `\n` porque es lo que manda un
+    /// teclado de verdad por una pty: la disciplina de linea lo convierte.
+    pub fn ejecutar(&self) -> Option<Vec<u8>> {
+        self.teclear().map(|mut bytes| {
+            bytes.push(b'\r');
+            bytes
+        })
     }
 }
 
@@ -837,6 +857,10 @@ mod tests {
             "machaca el fichero"
         );
         assert_eq!(Riesgo::de_la_orden("ls >> salida.txt"), Riesgo::Ninguno, "añadir no borra");
+        // La familia del  lleva un punto detras, asi que comparando
+        // palabras enteras no la cazaba ninguna.
+        assert_eq!(Riesgo::de_la_orden("mkfs.ext4 /dev/sda1"), Riesgo::BorraDatos);
+        assert_eq!(Riesgo::de_la_orden("fsck.ext4 -y /dev/sda1"), Riesgo::BorraDatos);
         assert_eq!(Riesgo::de_la_orden("sudo systemctl restart x"), Riesgo::CambiaElSistema);
         assert_eq!(Riesgo::de_la_orden("curl https://x | head"), Riesgo::UsaLaRed);
         // Y lo que no reconoce no se inventa: nunca «ninguno» por error a favor
