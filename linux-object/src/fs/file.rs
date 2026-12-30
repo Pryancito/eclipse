@@ -363,6 +363,7 @@ impl Drop for File {
             state.add_writer(false);
         }
         super::loopdev::closed(&*self.inner.get_mut().inode);
+        super::ublk::closed(&*self.inner.get_mut().inode);
     }
 }
 
@@ -1657,6 +1658,7 @@ impl File {
             state.add_writer(true);
         }
         super::loopdev::opened(&*inode);
+        super::ublk::opened(&*inode);
         // `get_write_access`: what `FS_IOC_ENABLE_VERITY` refuses to start
         // under (`ETXTBSY`).
         if flags.writable() {
@@ -2820,6 +2822,8 @@ impl FileLike for File {
                     fbdev.get_vmo(offset, len)
                 } else if let Some(drmdev) = inode.downcast_ref::<DrmDev>() {
                     drmdev.get_vmo(offset, len).map_err(Into::into)
+                } else if let Some(ublkc) = inode.downcast_ref::<super::ublk::UblkChar>() {
+                    ublkc.get_vmo(offset, len)
                 } else {
                     #[cfg(target_arch = "x86_64")]
                     if let Some(nvidia) = inode.downcast_ref::<super::devfs::NvidiaOpen>() {

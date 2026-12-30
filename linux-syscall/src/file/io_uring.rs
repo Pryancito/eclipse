@@ -44,6 +44,7 @@ mod helpers;
 use helpers::*;
 mod nvme;
 mod register;
+mod ublk;
 mod waitid;
 mod worker;
 use bufs::*;
@@ -2416,10 +2417,15 @@ impl Syscall<'_> {
             op::URING_CMD | op::URING_CMD128 if nvme::claims(req) => {
                 self.nvme_uring_cmd(ring, req).await
             }
-            op::URING_CMD | op::URING_CMD128 => match block_cmd(req.file.as_ref(), &req.sqe) {
-                Some(r) => Issued::Done(r.map_or_else(neg, |v| v as i32), 0),
-                None => self.socket_cmd(req, fdu()),
-            },
+            op::URING_CMD | op::URING_CMD128 => {
+                if let Some(r) = self.ublk_cmd(ring, req, inline).await {
+                    return r;
+                }
+                match block_cmd(req.file.as_ref(), &req.sqe) {
+                    Some(r) => Issued::Done(r.map_or_else(neg, |v| v as i32), 0),
+                    None => self.socket_cmd(req, fdu()),
+                }
+            }
             op::CONNECT => {
                 // Started in the submitter: what is left is to wait for it.
                 let started = req.done_io.load(Ordering::Acquire) == 1;
