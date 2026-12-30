@@ -1194,7 +1194,12 @@ pub fn build_detached(
     let Some(base) = anon.root() else {
         return Ok(None);
     };
-    let entry = anon.table().lock().iter().find(|m| m.target == "/").cloned();
+    let entry = anon
+        .table()
+        .lock()
+        .iter()
+        .find(|m| m.target == "/")
+        .cloned();
     let Some(entry) = entry.filter(|m| m.backed) else {
         return Ok(None);
     };

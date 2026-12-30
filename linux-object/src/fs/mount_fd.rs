@@ -155,7 +155,9 @@ impl DetachedMount {
             }
         }
         match self.build(proc) {
-            Ok(Some(built)) => built.root().map(|root| (root, detached_root_name(built.id))),
+            Ok(Some(built)) => built
+                .root()
+                .map(|root| (root, detached_root_name(built.id))),
             _ => Err(LxError::ENOTDIR),
         }
     }
@@ -344,9 +346,7 @@ pub fn note_attached(id: u64, target: &str) {
 /// by from its detached mount ([`lookup_detached`]).
 pub fn kept_path(path: &str) -> String {
     match detached_id(path) {
-        Some(id) if KNOWN.lock().get(&id).is_some_and(|(_, at)| at.is_none()) => {
-            String::from(path)
-        }
+        Some(id) if KNOWN.lock().get(&id).is_some_and(|(_, at)| at.is_none()) => String::from(path),
         _ => path_now(path),
     }
 }

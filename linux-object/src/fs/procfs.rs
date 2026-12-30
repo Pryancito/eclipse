@@ -3246,13 +3246,8 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
         let p = if m.shared { 's' } else { 'p' };
         let name = layout::row_name(&m, mm.as_ref());
         let (major, minor, ino) = layout::row_device(proc, name, &mut last);
-        let now;
-        let name = if crate::fs::mount_fd::is_detached_path(name) {
-            now = crate::fs::path_now(name);
-            now.as_str()
-        } else {
-            name
-        };
+        let shown = layout::shown_name(name);
+        let name: &str = &shown;
         s.try_reserve(MAPS_ROW_FIXED + name.len() + SMAPS_ROW_FIXED)
             .map_err(|_| FsError::NoMemory)?;
         let row = s.len();
