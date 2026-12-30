@@ -276,6 +276,15 @@ pub fn mount_fs(
         if flags & MS_REC == 0 && super::has_locked_below(&ns.table().lock(), &source) {
             return Err(LxError::EINVAL);
         }
+        // An nsfs file (`/proc/<pid>/ns/net` on `/run/netns/NAME`, what `ip
+        // netns add` does) is reached only through `/proc`, which is not in
+        // the tree: bound as the file it opens to, it holds its namespace
+        // as long as it is mounted, and opening the target opens it.
+        if let Some(state) = bind_nsfs(proc, &root, ns.table(), &source, &target_norm)? {
+            state.unlock_mount();
+            super::dcache::invalidate();
+            return Ok(());
+        }
         let state = bind_from(&root, ns.table(), &source, &target_norm)?;
         state.unlock_mount();
         if flags & MS_REC != 0 {
@@ -851,6 +860,40 @@ fn bind_from(
     };
     super::record_mount(&mut table.lock(), entry);
     Ok(state)
+}
+
+/// [`bind_from`] for a source that is an nsfs file reached through `/proc`
+/// (`Ok(None)` for any other): the file itself is what is mounted on the
+/// target, a file too.
+fn bind_nsfs(
+    proc: &crate::process::LinuxProcess,
+    root: &Arc<MNode>,
+    table: &Table,
+    source: &str,
+    target: &str,
+) -> LxResult<Option<Arc<mount_state::MountState>>> {
+    if !source.starts_with("/proc/") {
+        return Ok(None);
+    }
+    let Ok(inode) = proc.lookup_inode(source) else {
+        return Ok(None);
+    };
+    if super::nsfs_target(&inode).is_none() {
+        return Ok(None);
+    }
+    let mount_node = resolve_from(root, target)?;
+    if mount_node.metadata()?.type_ == FileType::Dir {
+        return Err(LxError::ENOTDIR);
+    }
+    let state = Arc::new(mount_state::MountState::from_options(0, "rw"));
+    let fs = wrap_fs_at(inode.fs(), inode, state.clone());
+    mount_node.mount(fs).map_err(LxError::from)?;
+    let entry = MountEntry {
+        root: String::from(source),
+        ..super::new_mount_entry("nsfs", target, "nsfs", "rw", Some(state.clone()))
+    };
+    super::record_mount(&mut table.lock(), entry);
+    Ok(Some(state))
 }
 
 /// `mount --move source target`, on the tree under `root` and the table

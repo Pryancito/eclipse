@@ -2554,7 +2554,9 @@ impl Syscall<'_> {
         // errno normalisation and logging as every other ioctl below.
         // The `SIOC*` requests that change the network are the
         // administrator's (`dev_ioctl`, `ip_rt_ioctl`, `arp_ioctl`).
-        if linux_object::net::net_ioctl_changes(request)
+        if (linux_object::net::net_ioctl_changes(request)
+            || (request == linux_object::net::ethtool::SIOCETHTOOL
+                && linux_object::net::ethtool::changes(arg1)))
             && file_like.as_socket().is_ok()
             && !proc.capable(linux_object::process::CAP_NET_ADMIN)
         {

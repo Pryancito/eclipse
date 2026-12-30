@@ -280,6 +280,8 @@ pub mod packet;
 /// `/dev/net/tun`: TUN and TAP interfaces.
 pub mod sysctl;
 pub mod tun;
+pub mod veth;
+pub mod ethtool;
 pub use packet::*;
 
 /// missing documentation
@@ -763,7 +765,20 @@ numeric_enum! {
 
 // ============= Define =============
 
-use kernel_hal::net::get_net_device;
+/// The interfaces of the caller's network namespace, in the order that
+/// numbers them there (`ifindex` is the place plus one): `lo` and the
+/// cards that are in it ([`netns::sees`]). Every one of the machine's in
+/// its own namespace.
+pub fn get_net_device() -> alloc::vec::Vec<Arc<dyn zcore_drivers::scheme::NetScheme>> {
+    let all = kernel_hal::net::get_net_device();
+    let ns = netns::current().card_id();
+    if ns == 0 && !netns::any_card_moved() {
+        return all;
+    }
+    all.into_iter()
+        .filter(|iface| iface.is_loopback() || iface.netns() == ns)
+        .collect()
+}
 
 /// Deferred IRQ drain when epoll/poll is not waiting on sockets.
 const DEFERRED_IDLE_INTERVAL_US: u64 = 20_000;
@@ -1125,6 +1140,9 @@ pub fn handle_net_ioctl(
     arg3: usize,
     ipv6: bool,
 ) -> LxResult<usize> {
+    if request == ethtool::SIOCETHTOOL {
+        return ethtool::ioctl(arg1);
+    }
     let (len, answers) = net_ioctl_arg(request, ipv6).ok_or(LxError::ENOSYS)?;
     let said = UserInPtr::<u8>::from(arg1).read_array(len)?;
     let mut held = [0u64; NET_IOCTL_WORDS];
@@ -2552,14 +2570,14 @@ fn proc_net_hex_addr6(addr: zcore_drivers::wire::IpAddress, port: u16) -> alloc:
 /// stack that runs as a process, are not here: they are
 /// [`proc_net_tcp6_content`]'s.
 pub fn proc_net_tcp_content() -> alloc::string::String {
-    proc_net_tcp_of(ProcNetFamily::V4, &user_stack::machine().listed_streams())
+    proc_net_tcp_of(ProcNetFamily::V4, &netns::current().link().listed_streams())
 }
 
 /// `/proc/net/tcp6`: the same table for the sockets of the other family,
 /// with its wider addresses. `netstat` reads both, and said that this one
 /// was missing each time it ran.
 pub fn proc_net_tcp6_content() -> alloc::string::String {
-    proc_net_tcp_of(ProcNetFamily::V6, &user_stack::machine().listed_streams())
+    proc_net_tcp_of(ProcNetFamily::V6, &netns::current().link().listed_streams())
 }
 
 /// One of the two tables of TCP, with `served` the sockets of the stack
@@ -2607,12 +2625,12 @@ fn proc_net_peer(
 /// and state 01 when they are connected, and the bytes they hold unread.
 /// The sockets of the other family are [`proc_net_udp6_content`]'s.
 pub fn proc_net_udp_content() -> alloc::string::String {
-    proc_net_udp_of(ProcNetFamily::V4, &user_stack::machine().listed_datagrams())
+    proc_net_udp_of(ProcNetFamily::V4, &netns::current().link().listed_datagrams())
 }
 
 /// `/proc/net/udp6`: as [`proc_net_tcp6_content`].
 pub fn proc_net_udp6_content() -> alloc::string::String {
-    proc_net_udp_of(ProcNetFamily::V6, &user_stack::machine().listed_datagrams())
+    proc_net_udp_of(ProcNetFamily::V6, &netns::current().link().listed_datagrams())
 }
 
 /// One of the two tables of UDP, with `served` the sockets of the stack

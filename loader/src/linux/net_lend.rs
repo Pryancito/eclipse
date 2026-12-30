@@ -575,12 +575,13 @@ impl FrameTaker for Taker {
     }
 }
 
-/// The `index`th card the kernel drives, the loopback not counted.
-fn kernel_card(index: usize) -> Option<Arc<dyn NetScheme>> {
+/// The `index`th card the kernel drives in the network namespace `ns`
+/// (`NetScheme::netns`), the loopback not counted.
+fn kernel_card(index: usize, ns: u64) -> Option<Arc<dyn NetScheme>> {
     kernel_hal::drivers::all_net()
         .as_vec()
         .iter()
-        .filter(|card| !card.is_loopback())
+        .filter(|card| !card.is_loopback() && card.netns() == ns)
         .nth(index)
         .cloned()
 }
@@ -593,7 +594,12 @@ pub(super) fn net_borrow(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult<Str
     // Look before taking anything: a bad pointer must not cost the card.
     out.write_array(&[0; 2])
         .map_err(|_| ZxError::INVALID_ARGS)?;
-    let card = kernel_card(index).ok_or(ZxError::NOT_FOUND)?;
+    // The cards of the namespace whose stack it is: the one it was
+    // started for, or the caller's.
+    let ns = linux_object::net::netns::served_by(proc.id() as usize)
+        .unwrap_or_else(linux_object::net::netns::current)
+        .card_id();
+    let card = kernel_card(index, ns).ok_or(ZxError::NOT_FOUND)?;
     if !(1..=MAX_RX_SLOTS).contains(&rx_slots) || !(1..=MAX_TX_SLOTS).contains(&tx_slots) {
         return Err(ZxError::OUT_OF_RANGE);
     }

@@ -438,7 +438,7 @@ impl StackLink {
             let said = (kept.sixes.clone(), kept.more.clone());
             (name, kept.carried.clone(), said.0, said.1)
         });
-        let wire: Arc<dyn kernel_hal::drivers::net::stack_card::Wire> = super::machine();
+        let wire = self.wire();
         let shown = Arc::new(
             StackCard::new(
                 name.clone(),

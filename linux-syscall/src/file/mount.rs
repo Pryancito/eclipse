@@ -106,7 +106,17 @@ impl Syscall<'_> {
                 if name.is_empty() {
                     return Err(LxError::EINVAL);
                 }
-                path_source = mount_path(proc, name, true)?;
+                // An nsfs file (`/proc/self/ns/net`), whose link names no
+                // path to walk to: bound by the name it was reached by.
+                let nsfs = name.starts_with("/proc/")
+                    && proc
+                        .lookup_inode(name)
+                        .is_ok_and(|i| linux_object::fs::nsfs_target(&i).is_some());
+                path_source = if nsfs {
+                    String::from(name)
+                } else {
+                    mount_path(proc, name, true)?
+                };
                 // `check_mnt`: a cgroup mount taken off its tree (named
                 // through a descriptor still open on it) is nobody's to bind.
                 if proc

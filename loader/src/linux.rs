@@ -142,6 +142,10 @@ pub fn run_init_if_present(
     if args.is_empty() || args[0].is_empty() {
         return None;
     }
+    // A network namespace with a card of its own gets a stack, forked
+    // from init.
+    #[cfg(feature = "zircon-gateway")]
+    linux_object::net::netns::set_stack_starter(netns_stack::start);
     if !program_exists(&args[0], &shared_root, &rootfs) {
         warn!(
             "INIT {:?} not present on root or initramfs; booting WITHOUT a PID 1 init (only the per-terminal shells run). Expected /sbin/init (default INIT=/sbin/init -> eclipse-init, busybox init fallback); rebuild the rootfs or set INIT= in rboot.conf.",
@@ -705,9 +709,17 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         proc.get_object_with_rights::<Channel>(args[0] as u32, Rights::READ | Rights::WRITE)?;
     let _ = proc.remove_handle(args[0] as u32);
     let address = (args[2] as u32).to_be_bytes();
-    let serving = linux_object::net::user_stack::serve(channel, args[1], address)?;
+    // The sockets of the network namespace it was started for, or of the
+    // caller's: the machine's for the stack init starts.
+    let ns = linux_object::net::netns::served_by(proc.id() as usize)
+        .unwrap_or_else(linux_object::net::netns::current);
+    let serving = ns.link().attach(channel, args[1], address)?;
     let link = serving.link();
-    let card = show_stack_card(address, args, link.carried(), link.sixes(), link.more());
+    let card = if ns.is_initial() {
+        show_stack_card(address, args, link.carried(), link.sixes(), link.more())
+    } else {
+        show_ns_card(address, args, link)
+    };
     // What the stack says of its first card from here on is that one's.
     let mac = (args[5] as u64).to_be_bytes();
     let said = linux_object::net::user_stack::cards::Said::first(
@@ -891,6 +903,31 @@ fn show_stack_card(
         called
     );
     Some(card)
+}
+
+/// The first card of the stack of a network namespace that is not the
+/// machine's: one that is in it, a virtual one, which shows itself and is
+/// given the stack's word of its addresses. A card that is no such one is
+/// not shown: the machine's interfaces are not the namespace's.
+#[cfg(feature = "zircon-gateway")]
+fn show_ns_card(
+    address: [u8; 4],
+    args: &[usize; 6],
+    link: &Arc<linux_object::net::user_stack::StackLink>,
+) -> Option<Arc<kernel_hal::drivers::net::stack_card::StackCard>> {
+    use kernel_hal::drivers::net::stack_card::StackCard;
+    let mac = (args[5] as u64).to_be_bytes();
+    let mac = [mac[2], mac[3], mac[4], mac[5], mac[6], mac[7]];
+    let called = linux_object::net::user_stack::cards::name_for(mac)
+        .unwrap_or_else(kernel_hal::drivers::net::next_eth_ifname);
+    let said = StackCard::said(called, address, args[3], args[4], args[5])?;
+    let card = Arc::new(
+        said.counting(link.carried())
+            .with_sixes(link.sixes())
+            .with_more(link.more())
+            .through(link.wire()),
+    );
+    linux_object::net::user_stack::cards::adopt_virtual(mac, &card).then_some(card)
 }
 
 /// The largest message [`ECLIPSE_CHANNEL_REPLY_WAIT`] writes, Zircon's
@@ -3823,6 +3860,8 @@ mod gem_serve;
 mod mount_help;
 #[cfg(feature = "zircon-gateway")]
 mod net_lend;
+#[cfg(feature = "zircon-gateway")]
+mod netns_stack;
 #[cfg(feature = "zircon-gateway")]
 mod net_wire;
 #[cfg(feature = "zircon-gateway")]

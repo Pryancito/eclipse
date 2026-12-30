@@ -1057,6 +1057,7 @@ impl Syscall<'_> {
         );
         // An interface a program just brought up is the stack's first.
         linux_object::net::tun::settle().await;
+        linux_object::net::veth::settle().await;
         // `__sys_connect` in its order: the fd, the address copied in, then
         // whether the fd is a socket at all, then the family's own checks.
         let proc = self.linux_process();
@@ -2243,6 +2244,7 @@ impl Syscall<'_> {
         // An address on an interface a program just brought up is one
         // once the stack has the interface.
         linux_object::net::tun::settle().await;
+        linux_object::net::veth::settle().await;
         // `__sys_bind`: the socket before the address.
         let bind_file = self.linux_process().get_file_like(sockfd.into())?;
         let bind_socket = bind_file.as_socket()?;

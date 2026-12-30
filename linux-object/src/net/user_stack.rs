@@ -1934,6 +1934,8 @@ pub struct StackLink {
     alone: AtomicBool,
     /// The cards of the stack that are not its first: see [`cards`].
     others: cards::Others,
+    /// Itself, for the cards it shows, which reach their stack through it.
+    me: Weak<StackLink>,
 }
 
 /// A stack process's turn at serving: what the task that reads its
@@ -2026,7 +2028,7 @@ pub fn serves() -> bool {
 }
 
 pub fn cards_arrived() {
-    let _ = machine().tell(header(OP_CARDS, 0, 0), true);
+    machine().cards_arrived();
 }
 
 /// Wait (50 ms at most) until the stack that serves this machine has done
@@ -2154,7 +2156,7 @@ fn shown_lo6(takes: Takes, endpoint: IpEndpoint, lo6: bool) -> IpEndpoint {
 impl StackLink {
     /// Sockets that no stack serves yet.
     pub fn new() -> Arc<StackLink> {
-        Arc::new(StackLink {
+        Arc::new_cyclic(|me| StackLink {
             served: Mutex::new(None),
             up: AtomicBool::new(false),
             turns: AtomicU64::new(0),
@@ -2172,7 +2174,26 @@ impl StackLink {
             wishes: AtomicU32::new(0),
             alone: AtomicBool::new(false),
             others: cards::Others::default(),
+            me: me.clone(),
         })
+    }
+
+    /// Itself, as the way to its stack of a card it shows.
+    pub fn wire(&self) -> Arc<dyn zcore_drivers::net::stack_card::Wire> {
+        let me: Arc<StackLink> = self.me.upgrade().expect("a link is used while it lives");
+        me
+    }
+
+    /// Whether a stack process serves these sockets now.
+    pub fn serves_now(&self) -> bool {
+        self.current().is_some()
+    }
+
+    /// Tell the stack that serves these sockets there is a card to borrow
+    /// ([`OP_CARDS`]). Nothing happens where none serves: the card waits
+    /// for the next one, which borrows it at its start.
+    pub fn cards_arrived(&self) {
+        let _ = self.tell(header(OP_CARDS, 0, 0), true);
     }
 
     /// The datagram sockets as `/proc/net/udp` and `/proc/net/udp6` list
