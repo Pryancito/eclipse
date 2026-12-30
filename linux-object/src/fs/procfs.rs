@@ -96,6 +96,7 @@ mod status;
 mod syscall;
 #[cfg(test)]
 mod sys_tests;
+mod tunables;
 mod yama_sysctl;
 
 mod fixed_files;
@@ -2098,6 +2099,7 @@ impl INode for ProcSysKernelDirINode {
             }))),
             _ => ipc_sysctl::find(name)
                 .or_else(|| coredump_sysctl::find(name))
+                .or_else(|| tunables::kernel(name))
                 .ok_or(FsError::EntryNotFound),
         }
     }
@@ -2126,8 +2128,12 @@ impl INode for ProcSysKernelDirINode {
             20 => Ok("tainted".into()),
             _ => ipc_sysctl::FILES
                 .get(id - 21)
-                .map(|(n, _)| *n)
+                .map(|(n, _, _)| *n)
                 .or_else(|| coredump_sysctl::name(id - 21 - ipc_sysctl::FILES.len()))
+                .or_else(|| {
+                    let i = (id - 21 - ipc_sysctl::FILES.len()).checked_sub(coredump_sysctl::COUNT)?;
+                    tunables::KERNEL_FILES.get(i).copied()
+                })
                 .map(String::from)
                 .ok_or(FsError::EntryNotFound),
         }
@@ -2263,7 +2269,7 @@ impl INode for ProcSysVmDirINode {
             "max_map_count" => Ok(PROC_SYS_MAX_MAP_COUNT.clone()),
             "drop_caches" => Ok(PROC_SYS_DROP_CACHES.clone()),
             "mmap_min_addr" => Ok(PROC_SYS_MMAP_MIN_ADDR.clone()),
-            _ => Err(FsError::EntryNotFound),
+            _ => tunables::vm(name).ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2274,7 +2280,7 @@ impl INode for ProcSysVmDirINode {
             3 => Ok("max_map_count".into()),
             4 => Ok("drop_caches".into()),
             5 => Ok("mmap_min_addr".into()),
-            _ => Err(FsError::EntryNotFound),
+            _ => tunables::VM_FILES.get(id - 6).map(|n| String::from(*n)).ok_or(FsError::EntryNotFound),
         }
     }
 }
@@ -2316,7 +2322,7 @@ impl INode for ProcSysFsDirINode {
             "inotify" => Ok(PROC_SYS_FS_INOTIFY_DIR.clone()),
             "file-nr" => Ok(PROC_SYS_FILE_NR.clone()),
             "mqueue" => Ok(Arc::new(mqueue_sysctl::ProcSysFsMqueueDirINode)),
-            _ => Err(FsError::EntryNotFound),
+            _ => tunables::pipe_user_pages(name).ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2329,6 +2335,8 @@ impl INode for ProcSysFsDirINode {
             5 => Ok("inotify".into()),
             6 => Ok("file-nr".into()),
             7 => Ok("mqueue".into()),
+            8 => Ok("pipe-user-pages-hard".into()),
+            9 => Ok("pipe-user-pages-soft".into()),
             _ => Err(FsError::EntryNotFound),
         }
     }
@@ -2380,10 +2388,7 @@ impl INode for ProcSysFsInotifyDirINode {
         match name {
             "." => Ok(PROC_SYS_FS_INOTIFY_DIR.clone()),
             ".." => Ok(PROC_SYS_FS_DIR.clone()),
-            "max_user_watches" => Ok(PROC_SYS_INOTIFY_MAX_USER_WATCHES.clone()),
-            "max_user_instances" => Ok(PROC_SYS_INOTIFY_MAX_USER_INSTANCES.clone()),
-            "max_queued_events" => Ok(PROC_SYS_INOTIFY_MAX_QUEUED_EVENTS.clone()),
-            _ => Err(FsError::EntryNotFound),
+            _ => tunables::inotify(name).ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2396,21 +2401,6 @@ impl INode for ProcSysFsInotifyDirINode {
             _ => Err(FsError::EntryNotFound),
         }
     }
-}
-
-/// Linux's own default since 5.x (`inotify_user.c`: `watches_max`).
-fn proc_sys_inotify_max_user_watches_content() -> String {
-    alloc::format!("{}\n", crate::fs::inotify::MAX_USER_WATCHES)
-}
-
-/// `instances_max`.
-fn proc_sys_inotify_max_user_instances_content() -> String {
-    String::from("128\n")
-}
-
-/// `queued_events_max`.
-fn proc_sys_inotify_max_queued_events_content() -> String {
-    String::from("16384\n")
 }
 
 /// The metadata of a `/proc` directory that holds `subdirs` directories of its
@@ -2683,12 +2673,6 @@ fn proc_sys_version_content() -> String {
     alloc::format!("{}\n", crate::uname::os_version())
 }
 
-/// Highest pid value + 1; 64-bit Linux default ceiling. `ps`, container
-/// runtimes and some allocators size tables from it.
-fn proc_sys_pid_max_content() -> String {
-    String::from("4194304\n")
-}
-
 /// NGROUPS_MAX, constant on Linux since 2.6.4.
 fn proc_sys_ngroups_max_content() -> String {
     String::from("65536\n")
@@ -2757,12 +2741,6 @@ fn proc_sys_uuid_content() -> String {
     let mut bytes = [0u8; 16];
     kernel_hal::rand::fill_random(&mut bytes);
     alloc::format!("{}\n", format_uuid_v4(bytes))
-}
-
-/// 0 = heuristic overcommit, the Linux default. Anonymous mappings here are
-/// demand-paged and never charged up front, which is what 0 describes.
-fn proc_sys_overcommit_content() -> String {
-    String::from("0\n")
 }
 
 /// `/proc/sysvipc/msg`: the live System V message-queue table.
@@ -2850,11 +2828,6 @@ fn store_drop_caches(value: &str) -> Result<()> {
 
 fn proc_sys_file_max_content() -> String {
     format!("{}\n", FILE_MAX)
-}
-
-/// fs.pipe-max-size: upper bound for fcntl(F_SETPIPE_SZ), Linux default 1 MiB.
-fn proc_sys_pipe_max_size_content() -> String {
-    String::from("1048576\n")
 }
 
 /// Proc file that regenerates text on each read (no snapshot in `find()`),
@@ -5221,10 +5194,7 @@ lazy_static! {
         inode: 55,
         generate: proc_sys_version_content,
     }));
-    static ref PROC_SYS_PID_MAX: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 56,
-        generate: proc_sys_pid_max_content,
-    }));
+    static ref PROC_SYS_PID_MAX: Arc<dyn INode> = tunables::pid_max();
     static ref PROC_SYS_NGROUPS_MAX: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
         inode: 57,
         generate: proc_sys_ngroups_max_content,
@@ -5271,10 +5241,7 @@ lazy_static! {
         generate: proc_sysvipc_shm_content,
     });
     static ref PROC_SYS_VM_DIR: Arc<dyn INode> = Arc::new(ProcSysVmDirINode);
-    static ref PROC_SYS_OVERCOMMIT: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 63,
-        generate: proc_sys_overcommit_content,
-    }));
+    static ref PROC_SYS_OVERCOMMIT: Arc<dyn INode> = tunables::overcommit_memory();
     static ref PROC_SYS_CAP_LAST_CAP: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
         inode: 1001,
         generate: proc_sys_cap_last_cap_content,
@@ -5306,27 +5273,9 @@ lazy_static! {
         inode: 66,
         generate: proc_sys_file_max_content,
     }));
-    static ref PROC_SYS_NR_OPEN: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 67,
-        generate: proc_sys_nr_open_content,
-    }));
-    static ref PROC_SYS_PIPE_MAX_SIZE: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 68,
-        generate: proc_sys_pipe_max_size_content,
-    }));
+    static ref PROC_SYS_NR_OPEN: Arc<dyn INode> = tunables::nr_open();
+    static ref PROC_SYS_PIPE_MAX_SIZE: Arc<dyn INode> = tunables::pipe_max_size();
     static ref PROC_SYS_FS_INOTIFY_DIR: Arc<dyn INode> = Arc::new(ProcSysFsInotifyDirINode);
-    static ref PROC_SYS_INOTIFY_MAX_USER_WATCHES: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 25,
-        generate: proc_sys_inotify_max_user_watches_content,
-    }));
-    static ref PROC_SYS_INOTIFY_MAX_USER_INSTANCES: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 26,
-        generate: proc_sys_inotify_max_user_instances_content,
-    }));
-    static ref PROC_SYS_INOTIFY_MAX_QUEUED_EVENTS: Arc<dyn INode> = Arc::new(ProcSysValueINode(ProcSeqINode {
-        inode: 27,
-        generate: proc_sys_inotify_max_queued_events_content,
-    }));
     static ref PROC_NET_TCP: Arc<dyn INode> = Arc::new(ProcSeqINode {
         inode: 70,
         generate: proc_net_tcp_content,

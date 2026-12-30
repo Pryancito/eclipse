@@ -64,9 +64,9 @@ impl LinuxProcess {
     }
 
     /// `unshare(CLONE_FILES)`: a table shared with another process becomes
-    /// a copy of this one's own.
-    pub fn unshare_files(&self) {
-        fd_table::unshare(&mut self.inner.lock().fds);
+    /// a copy of this one's own (`EMFILE` past `fs.nr_open`).
+    pub fn unshare_files(&self) -> LxResult<()> {
+        fd_table::unshare(&mut self.inner.lock().fds)
     }
 
     /// `CLONE_CLEAR_SIGHAND`: every caught signal back to its default, as

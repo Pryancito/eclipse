@@ -344,12 +344,28 @@ pub(super) fn release(fds: &mut SharedFds) -> Option<HashMap<FileDesc, Arc<dyn F
 }
 
 /// `unshare_files()`: a table another process uses too is swapped for a
-/// copy of its own.
-pub(super) fn unshare(fds: &mut SharedFds) {
+/// copy of its own. `EMFILE` when the copy would need more slots than
+/// `fs.nr_open` allows (`alloc_fdtable`), which only happens once
+/// `nr_open` was lowered under a descriptor already open (LTP unshare03);
+/// the table is then left shared.
+pub(super) fn unshare(fds: &mut SharedFds) -> LxResult<()> {
+    unshare_within(fds, crate::sysctl::nr_open())
+}
+
+/// [`unshare`] against a table size of `nr_open`.
+pub(super) fn unshare_within(fds: &mut SharedFds, nr_open: u64) -> LxResult<()> {
     if Arc::strong_count(fds) > 1 {
-        let copy = fds.lock().forked();
+        let copy = {
+            let table = fds.lock();
+            let max_fd = table.files.keys().map(|fd| usize::from(*fd)).max();
+            if !crate::sysctl::fd_table_fits(max_fd, nr_open) {
+                return Err(LxError::EMFILE);
+            }
+            table.forked()
+        };
         *fds = Arc::new(spin::Mutex::new(copy));
     }
+    Ok(())
 }
 
 impl FdTable {

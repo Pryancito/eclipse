@@ -2139,7 +2139,7 @@ fn handle_signal(
         // Store "killed by this signal", so `WIFSIGNALED` can be true.
         thread
             .proc()
-            .exit(linux_object::process::exit_code_killed_by(signal as u8));
+            .exit_from(thread.id(), linux_object::process::exit_code_killed_by(signal as u8));
         return ctx;
     }
     // The set the handler runs under: what the thread already had blocked,
@@ -2259,7 +2259,7 @@ fn handle_signal(
             );
             thread
                 .proc()
-                .exit(linux_object::process::exit_code_killed_by(
+                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                     Signal::SIGSEGV as u8,
                 ));
             return ctx;
@@ -2283,7 +2283,7 @@ fn handle_signal(
         );
         thread
             .proc()
-            .exit(linux_object::process::exit_code_killed_by(
+            .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                 Signal::SIGSEGV as u8,
             ));
         return ctx;
@@ -2307,7 +2307,7 @@ fn handle_signal(
             );
             thread
                 .proc()
-                .exit(linux_object::process::exit_code_killed_by(
+                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                     Signal::SIGSEGV as u8,
                 ));
             return ctx;
@@ -2409,7 +2409,7 @@ fn setup_i386_frame(
             );
             thread
                 .proc()
-                .exit(linux_object::process::exit_code_killed_by(
+                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                     Signal::SIGSEGV as u8,
                 ));
             return ctx;
@@ -2493,7 +2493,7 @@ fn setup_old_i386_frame(
             );
             thread
                 .proc()
-                .exit(linux_object::process::exit_code_killed_by(
+                .exit_from(thread.id(), linux_object::process::exit_code_killed_by(
                     Signal::SIGSEGV as u8,
                 ));
             return ctx;
@@ -2763,7 +2763,7 @@ fn force_fault_signal(thread: &CurrentThread, signal: Signal, info: SigInfo) {
             fault_code_name(signal, info.code),
         );
         let exit_code = undeliverable_fault_exit_code(signal);
-        thread.proc().exit(exit_code);
+        thread.proc().exit_from(thread.id(), exit_code);
         thread.exit_linux(exit_code as i32);
     } else {
         // Deliverable custom handler: unblock so it cannot be deferred and queue

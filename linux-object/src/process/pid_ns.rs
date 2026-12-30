@@ -29,8 +29,11 @@ pub const INIT_INUM: u64 = 0xEFFF_FFFC;
 /// How deep namespaces may nest (`MAX_PID_NS_LEVEL`).
 pub const MAX_LEVEL: u32 = 32;
 
-/// The highest number a namespace gives (`pid_max`).
-pub const PID_MAX: u32 = 4_194_304;
+/// One past the highest number a namespace gives now: `kernel.pid_max`,
+/// which `/proc/sys/kernel/pid_max` sets.
+pub fn pid_max() -> u32 {
+    zircon_object::object::pid_max()
+}
 
 static NEXT_INUM: AtomicU64 = AtomicU64::new(0xF200_0000);
 
@@ -150,7 +153,7 @@ impl PidNamespace {
 
     /// Give `koid` a number here and in every namespace above this one but
     /// the machine's (`alloc_pid`). The first process is the init. `ENOMEM`
-    /// once its init is dead or past [`PID_MAX`], as Linux answers a fork
+    /// once its init is dead or past [`pid_max`], as Linux answers a fork
     /// there; nothing is kept from a refused one.
     pub fn attach(self: &Arc<Self>, koid: KoID, is_process: bool) -> LxResult<()> {
         self.attach_at(koid, is_process, &[])
@@ -209,10 +212,11 @@ impl PidNamespace {
             }
             return Ok(n);
         }
-        let start = t.next.clamp(1, PID_MAX);
+        let max = pid_max();
+        let start = if (1..max).contains(&t.next) { t.next } else { 2 };
         let mut n = start;
         while t.by_number.contains_key(&n) {
-            n = if n >= PID_MAX { 2 } else { n + 1 };
+            n = if n + 1 >= max { 2 } else { n + 1 };
             if n == start {
                 return Err(LxError::ENOMEM);
             }

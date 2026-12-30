@@ -50,6 +50,34 @@ pub struct Inotify {
     eventbus: Arc<Mutex<EventBus>>,
     /// Behind a lock so `fcntl(F_SETFL)` can change it after creation.
     flags: Mutex<OpenFlags>,
+    /// The user this instance counts against, one of its
+    /// `fs.inotify.max_user_instances` (`None`: uncounted, the tests').
+    counted_for: Option<u32>,
+}
+
+/// The inotify instances each user holds (`UCOUNT_INOTIFY_INSTANCES`).
+static INSTANCES: Mutex<BTreeMap<u32, usize>> = Mutex::new(BTreeMap::new());
+
+/// Take one of `uid`'s instances, `EMFILE` past `limit` (`inotify_new_group`).
+fn take_instance(uid: u32, limit: usize) -> LxResult<()> {
+    let mut all = INSTANCES.lock();
+    let n = all.entry(uid).or_insert(0);
+    if *n >= limit {
+        return Err(LxError::EMFILE);
+    }
+    *n += 1;
+    Ok(())
+}
+
+/// Give one of `uid`'s instances back.
+fn give_instance(uid: u32) {
+    let mut all = INSTANCES.lock();
+    if let Some(n) = all.get_mut(&uid) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            all.remove(&uid);
+        }
+    }
 }
 
 /// One watch.
@@ -137,6 +165,9 @@ impl Drop for InotifyInner {
 
 impl Drop for Inotify {
     fn drop(&mut self) {
+        if let Some(uid) = self.counted_for {
+            give_instance(uid);
+        }
         let keys: alloc::vec::Vec<WatchKey> =
             self.inner.lock().watches.values().map(|w| w.key).collect();
         registry::forget_instance(self as *const Inotify as usize, keys.into_iter());
@@ -226,6 +257,17 @@ impl Inotify {
     /// Create an inotify instance. `flags` carries `IN_NONBLOCK`/`IN_CLOEXEC`,
     /// which share the `O_NONBLOCK`/`O_CLOEXEC` bit values.
     pub fn new(flags: OpenFlags) -> Arc<Self> {
+        Self::make(flags, None)
+    }
+
+    /// `inotify_init1` by a process whose real user is `uid`: one of the
+    /// user's `fs.inotify.max_user_instances`, `EMFILE` past it.
+    pub fn new_for(flags: OpenFlags, uid: u32) -> LxResult<Arc<Self>> {
+        take_instance(uid, crate::sysctl::inotify_max_user_instances())?;
+        Ok(Self::make(flags, Some(uid)))
+    }
+
+    fn make(flags: OpenFlags, counted_for: Option<u32>) -> Arc<Self> {
         Arc::new_cyclic(|me| Inotify {
             base: KObjectBase::new(),
             me: me.clone(),
@@ -239,6 +281,7 @@ impl Inotify {
             })),
             eventbus: EventBus::new(),
             flags: Mutex::new(flags),
+            counted_for,
         })
     }
 
@@ -273,7 +316,7 @@ impl Inotify {
             return Ok(wd as usize);
         }
         if let Some(acct) = &inner.account {
-            acct.inotify_watches_get(MAX_USER_WATCHES)?;
+            acct.inotify_watches_get(crate::sysctl::inotify_max_user_watches())?;
             if let Err(why) = acct.try_charge(WATCH_COST) {
                 acct.inotify_watches_put(1);
                 return Err(why.into());
@@ -336,7 +379,7 @@ impl Inotify {
         if inner.queue.back() == Some(&ev) {
             return;
         }
-        if inner.queue.len() >= MAX_QUEUED_EVENTS {
+        if inner.queue.len() >= crate::sysctl::inotify_max_queued_events() {
             let overflow = Queued {
                 wd: -1,
                 mask: IN_Q_OVERFLOW,

@@ -1133,6 +1133,15 @@ impl Syscall<'_> {
             } else {
                 opened
             };
+            // `/dev/kmsg`: every open reads the records from a position of
+            // its own.
+            if !flags.is_path() {
+                if let Some(dev) = inode.downcast_ref::<linux_object::fs::kmsg::KmsgDev>() {
+                    let kmsg = linux_object::fs::kmsg::KmsgFile::new(flags, dev.inode_id());
+                    let fd = proc.add_file(kmsg)?;
+                    return Ok(fd.into());
+                }
+            }
             // `/dev/net/tun`: every open is a file of its own, attached to
             // no interface until `TUNSETIFF`.
             if !flags.is_path()
@@ -1372,6 +1381,14 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let (read, write) = Pipe::create_pair_for(proc.fsuid(), proc.fsgid());
         read.set_packet(base_flags.contains(OpenFlags::DIRECT));
+        // `alloc_pipe_info`: past `fs.pipe-max-size`, a user without
+        // `CAP_SYS_RESOURCE` gets a pipe of that size instead (LTP fcntl35).
+        let max = linux_object::sysctl::pipe_max_size();
+        if max < linux_object::fs::PIPE_DEFAULT_CAPACITY
+            && !proc.capable(linux_object::process::CAP_SYS_RESOURCE)
+        {
+            let _ = read.set_capacity(max);
+        }
         // What `/proc/<pid>/fd/N` says of both ends, `pipe:[ino]`. It said
         // `pipe_r:[]` and `pipe_w:[]`, with no number to tell one pipe from
         // another or to match against `fstat`.
@@ -1489,7 +1506,10 @@ impl Syscall<'_> {
     pub fn sys_inotify_init1(&self, flags: usize) -> SysResult {
         info!("inotify_init1: flags={:#x}", flags);
         let flags = anon_fd_flags(flags, ANON_CLOEXEC | ANON_NONBLOCK)?;
-        let inotify = linux_object::fs::Inotify::new(flags);
+        // One of the caller's `fs.inotify.max_user_instances`, by its
+        // effective user (`inotify_new_group`): `EMFILE` past it.
+        let euid = self.linux_process().euid();
+        let inotify = linux_object::fs::Inotify::new_for(flags, euid)?;
         let fd = self.linux_process().add_file(inotify)?;
         Ok(fd.into())
     }

@@ -992,6 +992,26 @@ impl Process {
     /// The process do not terminate immediately when exited.
     /// It will terminate after all its child threads are terminated.
     pub fn exit(&self, retcode: i64) {
+        self.exit_inner(retcode, None)
+    }
+
+    /// [`Self::exit`] by `caller`, one of this process's threads, on its way
+    /// out: `exit_group`, or a signal or fault that kills the process.
+    ///
+    /// When `caller` is the only thread left, a Linux process becomes
+    /// waitable when that thread is gone, as a Zircon one does, and not at
+    /// once: the waiter then finds the address space unmapped and its memory
+    /// back, as Linux's `do_exit` gives it (`exit_mm` before `exit_notify`).
+    /// A parent that reaped a child which filled memory and forked the next
+    /// one found the RAM still in use for the seconds the unmap took (LTP
+    /// `min_free_kbytes`). A thread that calls this is not one parked in a
+    /// blocking call, so it does finish dying, which is what the early
+    /// signal of [`Self::exit`] is there for.
+    pub fn exit_from(&self, caller: KoID, retcode: i64) {
+        self.exit_inner(retcode, Some(caller))
+    }
+
+    fn exit_inner(&self, retcode: i64, caller: Option<KoID>) {
         // The two things this does to the world -- killing the threads and
         // closing the handles -- both happen with `inner` let go.
         //
@@ -1064,7 +1084,12 @@ impl Process {
         // disagreed (1568900 then 4881500 ns, 2 boots of 12 here). A Zircon
         // thread's kill always lands, so nothing waits for ever on
         // `terminate()`.
-        if self.has_ext() {
+        let only_caller = caller.is_some_and(|c| {
+            threads
+                .iter()
+                .all(|t| t.id() == c || t.state() == ThreadState::Dead)
+        });
+        if self.has_ext() && !only_caller {
             self.base.signal_set(Signal::PROCESS_TERMINATED);
             self.run_termination_work();
         }

@@ -2,7 +2,7 @@
 #![deny(missing_docs)]
 mod mqueue;
 mod ns;
-pub use self::ns::IpcNamespace;
+pub use self::ns::{current as current_ns, pick_id, IpcKind, IpcLimits, IpcNamespace, LIMIT_NAMES};
 mod msgqueue;
 mod semary;
 #[cfg(test)]

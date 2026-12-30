@@ -42,13 +42,13 @@ pub fn shm_register(guard: &Arc<Mutex<ShmGuard>>) -> Result<ShmId, LxError> {
     // So the table is the only thing holding those alive, and without a bound
     // a loop of `shmget(IPC_PRIVATE, ...)` would pin memory for ever from an
     // ordinary process. Linux bounds it the same way and with the same error.
-    if table.len() >= SHMMNI {
+    if table.len() >= ipc_ns.limits.shmmni() {
         return Err(LxError::ENOSPC);
     }
     let ipc_ns = crate::ipc::ns::current();
+    let want = ipc_ns.limits.take_next_id(crate::ipc::ns::IpcKind::Shm);
     let mut next = ipc_ns.next_shmid.lock();
-    let id = *next;
-    *next += 1;
+    let id = crate::ipc::ns::pick_id(want, &mut next, |i| table.contains_key(&i))?;
     table.insert(id, guard.clone());
     Ok(id)
 }
@@ -389,6 +389,15 @@ impl ShmIdentifier {
             return Err(LxError::EINVAL);
         }
         let ipc_ns = crate::ipc::ns::current();
+        // The pages of the segments there are, for `shm_ctlall` below:
+        // counted before the key table is locked (they take each segment's
+        // lock), and only when `kernel.shmall` was lowered from its
+        // unreachable default.
+        let shm_tot = if ipc_ns.limits.shmall() < SHMMAX {
+            shm_totals().1
+        } else {
+            0
+        };
         let mut key2shm = ipc_ns.key2shm.write();
         let flag = IpcGetFlag::from_bits_truncate(flags);
 
@@ -422,7 +431,12 @@ impl ShmIdentifier {
                 return Err(LxError::ENOENT);
             }
         }
-        let npages = shm_segment_pages(memsize)?;
+        let npages = shm_segment_pages_under(memsize, ipc_ns.limits.shmmax())?;
+        // `shm_ctlall`: pages of segments in this namespace, `ENOSPC` past
+        // it (`newseg`'s `ns->shm_tot + numpages > ns->shm_ctlall`).
+        if shm_tot.saturating_add(npages) > ipc_ns.limits.shmall() {
+            return Err(LxError::ENOSPC);
+        }
         let shared_guard = Arc::new(Mutex::new(ShmGuard {
             shared_guard: {
                 let vmo = VmObject::new_paged(npages);
@@ -597,7 +611,13 @@ pub const SHM_HUGETLB: usize = 0o4000;
 /// SHMMIN || size > ns->shm_ctlmax` is `EINVAL`; what is left cannot
 /// overflow the page rounding, which is what `SHMMAX` is for.
 pub fn shm_segment_pages(size: usize) -> Result<usize, LxError> {
-    if !(SHMMIN..=SHMMAX).contains(&size) {
+    shm_segment_pages_under(size, SHMMAX)
+}
+
+/// [`shm_segment_pages`] against a `kernel.shmmax` of `shmmax` (`newseg`:
+/// `size < SHMMIN || size > ns->shm_ctlmax` is `EINVAL`; LTP shmget02).
+pub fn shm_segment_pages_under(size: usize, shmmax: usize) -> Result<usize, LxError> {
+    if size < SHMMIN || size > shmmax {
         return Err(LxError::EINVAL);
     }
     Ok(pages(size))
