@@ -208,16 +208,40 @@ fn same_fs(a: &Arc<dyn FileSystem>, b: &Arc<dyn FileSystem>) -> bool {
 }
 
 /// A mount of each of `fss` went: a disk whose last mount it was is closed.
+///
+/// A filesystem no mount shows any more is shut down: whatever still holds
+/// it (a cache, a process the unmount did not wait for) writes nothing to
+/// the disk from then on, so a `mkfs` of the disk after the unmount is not
+/// overwritten by the filesystem that was on it (generic/486, 643 after a
+/// test killed mid-run).
 fn forget_unmounted(fss: &[Arc<dyn FileSystem>]) {
+    let mut gone = Vec::new();
     let mut opened = OPENED_DISKS.lock();
     for o in opened.iter_mut() {
         if let Some(fs) = o.fs.upgrade() {
             if fss.iter().any(|f| same_fs(f, &fs)) {
                 o.mounts = o.mounts.saturating_sub(1);
+                if o.mounts == 0 {
+                    gone.push(fs);
+                }
             }
         }
     }
     opened.retain(|o| o.mounts > 0 && o.fs.strong_count() > 0);
+    drop(opened);
+    for fs in gone {
+        let _ = fs.shutdown(0);
+    }
+}
+
+/// `fs` is mounted once more, by a bind or in a copied namespace: its disk
+/// stays open until that mount goes too.
+pub(crate) fn note_mounted_again(fs: &Arc<dyn FileSystem>) {
+    for o in OPENED_DISKS.lock().iter_mut() {
+        if o.fs.upgrade().is_some_and(|f| same_fs(fs, &f)) {
+            o.mounts += 1;
+        }
+    }
 }
 
 fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {
@@ -1099,7 +1123,9 @@ fn bind_between(
         source_node.backing_inode(),
         state.clone(),
     );
+    let backing = source_node.backing_fs();
     mount_node.mount(fs).map_err(LxError::from)?;
+    note_mounted_again(&backing);
     let entry = MountEntry {
         root: fs_root,
         ..super::new_mount_entry(&origin, target, &fstype, &opts, Some(state.clone()))
@@ -1954,6 +1980,21 @@ mod tests {
     use crate::error::LxError;
     use alloc::string::String;
     use zcore_drivers::wire::{IpAddress, Ipv4Address};
+
+    #[test]
+    fn a_disk_stays_open_until_its_last_mount_and_bind_go() {
+        use alloc::sync::Arc;
+        use rcore_fs::vfs::FileSystem;
+        let fs: Arc<dyn FileSystem> = rcore_fs_ramfs::RamFS::new();
+        super::note_opened(String::from("test-disk-9"), "btrfs", false, &fs);
+        super::note_mounted_again(&fs);
+        super::forget_unmounted(&[fs.clone()]);
+        assert!(super::opened_on("test-disk-9", "btrfs", false).is_some());
+        // opened_on counted a mount too: two to go.
+        super::forget_unmounted(&[fs.clone()]);
+        super::forget_unmounted(&[fs.clone()]);
+        assert!(super::opened_on("test-disk-9", "btrfs", false).is_none());
+    }
 
     #[test]
     fn a_path_spelled_with_extra_slashes_is_one_path() {

@@ -1171,6 +1171,18 @@ pub fn path_is_read_only(path: &str) -> bool {
     mount_flag_at(path, |s| s.is_read_only())
 }
 
+/// The option string of the mount `path` is on, as `/proc/mounts` shows it.
+pub fn mount_options_at(path: &str) -> Option<String> {
+    let ns = mnt_ns::current();
+    let mounts = ns.table().lock();
+    mount_at(
+        path,
+        mounts
+            .iter()
+            .map(|m| (m.target.as_str(), m.options.clone())),
+    )
+}
+
 /// Whether `execve` must refuse an image at `path`: `path_noexec()`, which
 /// `do_open_execat()` answers `EACCES` for.
 pub fn path_is_noexec(path: &str) -> bool {

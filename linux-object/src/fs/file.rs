@@ -1510,10 +1510,22 @@ fn write_to_inode(
         inode.write_at_dense(offset as usize, buf)
     })
     .map_err(|e| fs_grow_error(inode, e));
-    match inode.downcast_ref::<super::devfs::BlockDev>() {
+    let written = match inode.downcast_ref::<super::devfs::BlockDev>() {
         Some(_) => deferred_disk_error(inode, flags, buf.len(), written),
         None => written,
+    }?;
+    // `O_DSYNC` / `O_SYNC` (`generic_write_sync`): the write returns once
+    // it is on the disk, the file's metadata too for `O_SYNC` (generic/737
+    // shuts the filesystem down right after one).
+    if flags.contains(OpenFlags::DSYNC) && written > 0 {
+        writeback::flush_inode(inode)?;
+        if flags.contains(OpenFlags::SYNC) {
+            inode.sync_all()?;
+        } else {
+            inode.sync_data()?;
+        }
     }
+    Ok(written)
 }
 
 /// A buffered write to a disk's node goes to the page cache on Linux and
