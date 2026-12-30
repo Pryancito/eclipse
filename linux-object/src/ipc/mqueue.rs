@@ -621,6 +621,12 @@ fn send_mesgq_signal(owner: u64, signo: usize, pid: u32, uid: u32, value: usize)
     let Ok(Some(signal)) = Signal::from_syscall_arg(signo) else {
         return;
     };
+    // `__do_notify`: the sender's pid as the registration's owner sees it,
+    // 0 from outside its PID namespace (LTP pidns30).
+    use crate::process::ProcessExt;
+    let pid = crate::process::find_process(owner as zircon_object::object::KoID)
+        .and_then(|p| p.try_linux().map(|l| l.pid_ns().clone()))
+        .map_or(pid, |ns| ns.number_of(pid as zircon_object::object::KoID).unwrap_or(0));
     let mut info = SigInfo::queued(signal, pid as i32, uid, value);
     info.code = SignalCode::MESGQ;
     // Nobody to tell is nothing to do: the queue is no longer registered

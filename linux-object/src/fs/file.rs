@@ -345,6 +345,7 @@ impl Drop for File {
         crate::fs::flock::release_owner(self as *const File as usize);
         crate::fs::record_lock::release_description(self as *const File as usize);
         super::served::closed(&*self.inner.get_mut().inode);
+        super::loopdev::closed(&*self.inner.get_mut().inode);
     }
 }
 
@@ -1596,6 +1597,7 @@ impl File {
     /// create a file struct
     pub fn new(inode: Arc<dyn INode>, flags: OpenFlags, path: String) -> Arc<Self> {
         super::served::opened(&*inode);
+        super::loopdev::opened(&*inode);
         Arc::new(File {
             base: KObjectBase::new(),
             path,

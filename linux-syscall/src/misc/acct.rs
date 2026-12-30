@@ -16,7 +16,14 @@ impl Syscall<'_> {
             return Ok(0);
         }
         let path = path.as_c_path()?;
-        let inode = lp.lookup_inode_at(FileDesc::CWD, &path, true)?;
+        let (inode, walked) = lp.lookup_inode_walked(FileDesc::CWD, &path, true)?;
+        // `acct_on` opens the file `O_WRONLY|O_APPEND`: on a read-only mount
+        // that is `EROFS` (LTP acct01), whatever the file's own mode says.
+        if inode.metadata()?.type_ == rcore_fs::vfs::FileType::File
+            && linux_object::fs::path_is_read_only(&walked.path())
+        {
+            return Err(LxError::EROFS);
+        }
         acct::set_file(self.zircon_process(), lp, Some(inode))?;
         Ok(0)
     }

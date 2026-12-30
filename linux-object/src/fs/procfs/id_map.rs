@@ -67,6 +67,9 @@ impl IdMapFile {
 fn fs_error(e: LxError) -> FsError {
     match e {
         LxError::EINVAL => FsError::InvalidParam,
+        // `map_write` and `proc_setgroups_write` refuse with `EPERM`, which
+        // LTP userns03 checks; it came out as `EACCES`.
+        LxError::EPERM => FsError::NotPermitted,
         _ => FsError::NoPermission,
     }
 }
@@ -79,6 +82,13 @@ impl INode for IdMapFile {
         let n = (bytes.len() - start).min(buf.len());
         buf[..n].copy_from_slice(&bytes[start..start + n]);
         Ok(n)
+    }
+
+    /// `fopen(path, "w")` opens with `O_TRUNC`, which `/proc` ignores; the
+    /// default `NotSupported` made it `ENOSYS` before any write (LTP userns02,
+    /// userns07).
+    fn resize(&self, _len: usize) -> Result<()> {
+        Ok(())
     }
 
     /// Only from the start, all of it in one `write` (`map_write` refuses a
@@ -97,7 +107,7 @@ impl INode for IdMapFile {
         let admin = creds.ns_capable(&ns, CAP_SYS_ADMIN);
         if self.which == 2 {
             if !admin {
-                return Err(FsError::NoPermission);
+                return Err(FsError::NotPermitted);
             }
             ns.write_setgroups(text).map_err(fs_error)?;
             return Ok(buf.len());

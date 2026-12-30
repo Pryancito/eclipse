@@ -64,8 +64,9 @@ pub(super) fn reaper_for(parent: &Arc<Process>) -> Option<Arc<Process>> {
 }
 
 /// The init of `proc`'s PID namespace, alive, to take its orphans
-/// (`find_new_reaper`); the machine's init in the machine's namespace, and
-/// for one whose init is gone, whose processes are being killed anyway.
+/// (`find_new_reaper`); the machine's init in the machine's namespace; and
+/// nobody in a namespace whose init has died, whose processes are being
+/// killed anyway.
 pub(super) fn ns_reaper(proc: &Arc<Process>) -> Option<Arc<Process>> {
     let Some(lp) = proc.try_linux() else {
         return live_init();
@@ -73,6 +74,15 @@ pub(super) fn ns_reaper(proc: &Arc<Process>) -> Option<Arc<Process>> {
     let ns = lp.pid_ns();
     if ns.is_initial() {
         return live_init();
+    }
+    // Once its init has died, nobody outside takes what is left: Linux's
+    // init reaps every one of them before its own death is reported
+    // (`zap_pid_ns_processes`), so none of them is ever seen from above. Here
+    // their exits are dropped, as for any process nobody can wait for. Handed
+    // to the machine's init, they stayed zombies a `getpgid` still found
+    // after the namespace's init was reaped (LTP pidns05).
+    if ns.is_dying() {
+        return None;
     }
     match ns.init().and_then(find_task) {
         Some(p) if !matches!(p.status(), Status::Exited(_)) => Some(p),
