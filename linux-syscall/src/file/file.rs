@@ -219,6 +219,7 @@ impl linux_object::fs::FsIoctlContext for FsIoctlCtx<'_> {
 
 mod fs_flags;
 mod landlock_ioctl;
+mod wb_err;
 use fs_flags::fs_flags_ioctl;
 #[cfg(test)]
 mod drm_ioctl_layout_tests;
@@ -1720,8 +1721,8 @@ impl Syscall<'_> {
         // The node of a disk served by a process: asleep until it has
         // flushed, which takes as long as the disk under it does.
         match file.sync_asleep().await {
-            Some(synced) => synced?,
-            None => file.sync_all()?,
+            Some(synced) => wb_err::note(&file, synced)?,
+            None => wb_err::note(&file, file.sync_all())?,
         }
         Ok(0)
     }
@@ -1732,14 +1733,13 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let file = fsync_target(proc, fd)?;
         match file.sync_asleep().await {
-            Some(synced) => synced?,
-            None => file.sync_data()?,
+            Some(synced) => wb_err::note(&file, synced)?,
+            None => wb_err::note(&file, file.sync_data())?,
         }
         Ok(0)
     }
 
-    /// Commit filesystem caches of the filesystem containing `fd` to disk
-    /// (see syncfs(2)). Unlike `sync`, only that one filesystem is flushed.
+    /// Commit the caches of the filesystem of `fd` to disk (see syncfs(2)).
     pub fn sys_syncfs(&self, fd: FileDesc) -> SysResult {
         info!("syncfs: fd={:?}", fd);
         let proc = self.linux_process();
@@ -1754,9 +1754,9 @@ impl Syscall<'_> {
         };
         let fs = file.inode().fs();
         // Its files' `MAP_SHARED` stores first, and their errors with them.
-        linux_object::fs::sync_page_cache(Some(&fs))?;
-        fs.sync()?;
-        Ok(0)
+        wb_err::note(&file, linux_object::fs::sync_page_cache(Some(&fs)))?;
+        wb_err::note(&file, fs.sync().map_err(LxError::from))?;
+        wb_err::check_and_advance(&file).map(|()| 0)
     }
 
     /// initiate file readahead into the page cache
