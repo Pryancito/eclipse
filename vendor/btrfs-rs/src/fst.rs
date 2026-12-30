@@ -1,0 +1,195 @@
+//! Free space tree (`space_cache=v2`) maintenance.
+//!
+//! `mkfs.btrfs` has built a free space tree by default since btrfs-progs
+//! 5.15. Linux trusts it (`FREE_SPACE_TREE_VALID`) to hand out extents, and
+//! `btrfs check` compares it with the extent tree, so a volume this driver
+//! changed must carry a tree that matches the allocator. The allocator's
+//! in-memory free map is the truth: every allocation and free also marks its
+//! range "touched", and at commit each touched range is rewritten in the tree
+//! from the free map, widened to the tree's own extents that overlap or
+//! touch it (the tree keeps free extents coalesced, as Linux does). Edits to
+//! the tree allocate and free blocks themselves, which touches more ranges:
+//! the commit loops until nothing is left.
+//!
+//! Block groups the tree records as bitmaps are rewritten whole as extents
+//! the first time they are touched; Linux reads either form and converts
+//! back when it sees fit.
+
+use alloc::vec::Vec;
+
+use crate::fs::Btrfs;
+use crate::structs::*;
+use crate::{Error, Result};
+
+pub const FREE_SPACE_TREE: u64 = 10;
+pub const FREE_SPACE_INFO_KEY: u8 = 198;
+pub const FREE_SPACE_EXTENT_KEY: u8 = 199;
+pub const FREE_SPACE_BITMAP_KEY: u8 = 200;
+const USING_BITMAPS: u32 = 1;
+/// `BTRFS_STRIPE_LEN`: the unit `exclude_super_stripes` keeps out of the
+/// free space around each superblock mirror.
+const STRIPE_LEN: u64 = 64 * 1024;
+
+impl Btrfs {
+    /// Whether this volume has a free space tree we keep in step.
+    pub(crate) fn has_free_space_tree(&mut self) -> bool {
+        self.vol.sb.compat_ro_flags() & COMPAT_RO_FREE_SPACE_TREE != 0
+            && self.tree().root(FREE_SPACE_TREE).is_ok()
+    }
+
+    /// Logical ranges of every block group that hold a superblock mirror
+    /// (64 KiB stripes, as `exclude_super_stripes` computes them): never
+    /// free space, never allocated, and left out of the free space tree.
+    pub(crate) fn super_stripes(&self) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        for c in self.vol.chunks() {
+            let end = c.logical + c.length;
+            if c.logical < SUPERBLOCK_OFFSETS[0] {
+                out.push((c.logical, (SUPERBLOCK_OFFSETS[0] - c.logical).min(c.length)));
+            }
+            // The stripe length: SINGLE and DUP map the whole chunk onto
+            // each stripe, so a mirror's offset into the stripe is its
+            // offset into the chunk.
+            for s in &c.stripes {
+                for &off in SUPERBLOCK_OFFSETS.iter() {
+                    if off < s.offset || off >= s.offset + c.length {
+                        continue;
+                    }
+                    let nr = (off - s.offset) / STRIPE_LEN;
+                    let logical = c.logical + nr * STRIPE_LEN;
+                    out.push((logical, STRIPE_LEN.min(end - logical)));
+                }
+            }
+        }
+        out
+    }
+
+    /// Bring the free space tree in line with the free map for every range
+    /// touched since the last call.
+    pub(crate) fn sync_free_space_tree(&mut self) -> Result<bool> {
+        if self.alloc.fst_touched.is_empty() {
+            return Ok(false);
+        }
+        if !self.fst_enabled {
+            self.alloc.fst_touched = Default::default();
+            return Ok(false);
+        }
+        let touched: Vec<(u64, u64)> = core::mem::take(&mut self.alloc.fst_touched)
+            .iter()
+            .collect();
+        for (start, len) in touched {
+            let end = start + len;
+            let groups: Vec<(u64, u64)> = self
+                .alloc
+                .bgs
+                .range(..end)
+                .map(|(_, bg)| (bg.start, bg.len))
+                .filter(|&(s, l)| s + l > start)
+                .collect();
+            for (bs, bl) in groups {
+                self.fst_fix(bs, bl, start.max(bs), end.min(bs + bl))?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn fst_fix(&mut self, bg: u64, bg_len: u64, a: u64, b: u64) -> Result<()> {
+        let bg_end = bg + bg_len;
+        let info_key = Key::new(bg, FREE_SPACE_INFO_KEY, bg_len);
+        let (mut count, flags, existed) = match self.tree().get(FREE_SPACE_TREE, info_key)? {
+            Some(d) if d.len() >= 8 => (get_u32(&d, 0) as i64, get_u32(&d, 4), true),
+            Some(_) => return Err(Error::Corrupt("free space info")),
+            None => (0, 0, false),
+        };
+        let (mut a, mut b) = (a, b);
+        if flags & USING_BITMAPS != 0 || !existed {
+            // Rewrite the whole group as extents.
+            a = bg;
+            b = bg_end;
+            let mut old = Vec::new();
+            self.tree().iter_from(
+                FREE_SPACE_TREE,
+                Key::new(bg, FREE_SPACE_EXTENT_KEY, 0),
+                |k, _| {
+                    if k.objectid >= bg_end {
+                        return Ok(false);
+                    }
+                    if k.item_type == FREE_SPACE_EXTENT_KEY || k.item_type == FREE_SPACE_BITMAP_KEY
+                    {
+                        old.push(*k);
+                    }
+                    Ok(true)
+                },
+            )?;
+            for k in old {
+                self.tree().delete(FREE_SPACE_TREE, k)?;
+            }
+            count = 0;
+        } else {
+            // Widen to the tree's extents that reach into or touch [a, b).
+            loop {
+                let prev = self
+                    .tree()
+                    .prev_item(FREE_SPACE_TREE, Key::new(a, FREE_SPACE_EXTENT_KEY, 0))?;
+                match prev {
+                    Some((k, _))
+                        if k.item_type == FREE_SPACE_EXTENT_KEY
+                            && k.objectid >= bg
+                            && k.objectid < a
+                            && k.objectid + k.offset >= a =>
+                    {
+                        a = k.objectid;
+                    }
+                    _ => break,
+                }
+            }
+            let mut old = Vec::new();
+            let mut hi = b;
+            self.tree().iter_from(
+                FREE_SPACE_TREE,
+                Key::new(a, FREE_SPACE_EXTENT_KEY, 0),
+                |k, _| {
+                    if k.objectid > hi || k.objectid >= bg_end {
+                        return Ok(false);
+                    }
+                    if k.item_type == FREE_SPACE_EXTENT_KEY {
+                        hi = hi.max(k.objectid + k.offset);
+                        old.push(*k);
+                    }
+                    Ok(true)
+                },
+            )?;
+            b = hi.min(bg_end);
+            count -= old.len() as i64;
+            for k in old {
+                self.tree().delete(FREE_SPACE_TREE, k)?;
+            }
+        }
+        // What the extent tree leaves free in [a, b): the allocator's free
+        // map plus the superblock stripes it keeps for itself (Linux's tree
+        // counts them free; its cache and `btrfs check` exclude them again).
+        let mut want = crate::alloc_ext::RangeMap::default();
+        for (s, l) in self.alloc.free.iter_overlapping(a, b) {
+            want.insert(s, l);
+        }
+        for (s, l) in self.super_stripes() {
+            want.insert(s, l);
+        }
+        let fresh: Vec<(u64, u64)> = want
+            .iter_overlapping(a, b)
+            .map(|(s, l)| (s.max(a), (s + l).min(b)))
+            .filter(|&(s, e)| e > s)
+            .map(|(s, e)| (s, e - s))
+            .collect();
+        for &(s, l) in &fresh {
+            self.tree()
+                .insert(FREE_SPACE_TREE, Key::new(s, FREE_SPACE_EXTENT_KEY, l), &[])?;
+        }
+        count += fresh.len() as i64;
+        let mut info = [0u8; 8];
+        put_u32(&mut info, 0, count.max(0) as u32);
+        put_u32(&mut info, 4, 0);
+        self.tree().set_item(FREE_SPACE_TREE, info_key, &info)?;
+        Ok(())
+    }
+}

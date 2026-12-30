@@ -165,6 +165,30 @@ impl RangeMap {
     pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.map.iter().map(|(&s, &l)| (s, l))
     }
+
+    /// The ranges that can overlap `[lo, hi)` (see `ranges_overlapping`).
+    pub fn iter_overlapping(&self, lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.ranges_overlapping(lo, hi)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Remove whatever part of `[start, start+len)` is free.
+    pub fn remove_overlap(&mut self, start: u64, len: u64) {
+        let end = start + len;
+        let hit: Vec<(u64, u64)> = self.ranges_overlapping(start, end).collect();
+        for (rs, rl) in hit {
+            self.map.remove(&rs);
+            if rs < start {
+                self.map.insert(rs, start - rs);
+            }
+            if rs + rl > end {
+                self.map.insert(end, rs + rl - end);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -178,6 +202,9 @@ pub struct FreeSpace {
     /// Physical free space on the single device.
     pub dev_free: RangeMap,
     pub pending: Vec<PendingOp>,
+    /// Ranges whose free space changed since the free space tree was last
+    /// brought in line (see `crate::fst`).
+    pub fst_touched: RangeMap,
     /// Net change to superblock `bytes_used` not yet flushed.
     pub bytes_used_delta: i64,
     /// Net change to dev_item `bytes_used` (chunk allocation) not yet flushed.
@@ -330,6 +357,7 @@ impl FreeSpace {
         }
         bg.dirty = true;
         self.bytes_used_delta += sign * len as i64;
+        self.fst_touched.insert(bytenr, len);
         Ok(())
     }
 

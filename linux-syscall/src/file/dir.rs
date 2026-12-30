@@ -776,6 +776,11 @@ impl Syscall<'_> {
         if target.is_empty() {
             return Err(LxError::ENOENT);
         }
+        // `getname` copies at most PATH_MAX bytes, NUL included: a longer
+        // target is `ENAMETOOLONG` (pjdfstest symlink/03).
+        if target.len() >= 4096 {
+            return Err(LxError::ENAMETOOLONG);
+        }
         let (dir_path, last) = last_component(linkpath)?;
         let file_name = last.to_create(has_trailing_slash(linkpath))?;
         let proc = self.linux_process();
