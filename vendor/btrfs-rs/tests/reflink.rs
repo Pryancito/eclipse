@@ -400,7 +400,7 @@ fn random_sharing_matches_a_model() {
             }
             eprintln!("model layout {layout} seed {seed}");
             let img = mkfs(&format!("model-{layout}-{seed}"), 512 << 20, args);
-            let mut rng = seed * 0x9e37_79b9_7f4a_7c15;
+            let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut next = |n: u64| {
                 rng ^= rng << 13;
                 rng ^= rng >> 7;

@@ -261,3 +261,44 @@ fn an_inline_file_keeps_its_bytes_through_fallocate() {
         assert_eq!(whole(fs, a), want);
     });
 }
+
+#[test]
+fn defrag_joins_a_fragmented_run_and_leaves_holes_alone() {
+    each_layout("defrag", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let bs = 65536u64;
+        // Backwards: each block in its own extent, out of order on disk.
+        for i in (0..10u64).rev() {
+            fs.write(a, i * bs, &pattern(i as u8, bs as usize)).unwrap();
+            fs.sync().unwrap();
+        }
+        let want = whole(fs, a);
+        // (Without no-holes the first write maps the whole range at once.)
+        let before = fs.file_extents(a, 0, u64::MAX).unwrap().len();
+        assert!(before == 1 || (5..=10).contains(&before), "{before}");
+        fs.defrag_range(a, 0, u64::MAX, 0).unwrap();
+        assert_eq!(fs.file_extents(a, 0, u64::MAX).unwrap().len(), 1);
+        assert_eq!(whole(fs, a), want);
+        // Every other block: holes between, nothing to join.
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        for i in (0..32u64).rev().step_by(2) {
+            fs.write(b, i * bs, &pattern(i as u8, bs as usize)).unwrap();
+        }
+        let wb = whole(fs, b);
+        let before = fs.file_extents(b, 0, u64::MAX).unwrap().len();
+        fs.defrag_range(b, 0, u64::MAX, 0).unwrap();
+        if before == 16 {
+            assert_eq!(fs.file_extents(b, 0, u64::MAX).unwrap().len(), 16);
+        }
+        assert_eq!(whole(fs, b), wb);
+        // A shared run is rewritten too, and the other file keeps its bytes.
+        let c = fs.create(root, "c", FileKind::Regular, 0o644, 0).unwrap();
+        fs.clone_range(a, 0, c, 0, 0).unwrap();
+        fs.write(a, bs, &pattern(77, 100)).unwrap();
+        let wa = whole(fs, a);
+        fs.defrag_range(a, 0, u64::MAX, 0).unwrap();
+        assert_eq!(whole(fs, a), wa);
+        assert_eq!(whole(fs, c), want);
+    });
+}

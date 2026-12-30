@@ -251,7 +251,15 @@ fn map_err(e: BtrfsError) -> FsError {
         BtrfsError::Busy => FsError::Busy,
         BtrfsError::QuotaExceeded => FsError::QuotaExceeded,
         BtrfsError::CrossDevice => FsError::NotSameFs,
+        BtrfsError::Interrupted => FsError::Interrupted,
     }
+}
+
+/// Whether the calling thread is being killed: a long clone stops then.
+fn fatal_signal_pending() -> bool {
+    kernel_hal::thread::get_current_thread()
+        .and_then(|t| t.downcast::<zircon_object::task::Thread>().ok())
+        .is_some_and(|t| crate::process::fatal_signal_pending(&t))
 }
 
 fn wall_clock() -> (u64, u32) {
@@ -394,6 +402,7 @@ impl BtrfsMountFs {
         );
         let mut fs = Btrfs::mount(adapter, read_only).map_err(map_err)?;
         fs.set_clock(wall_clock);
+        fs.set_interrupt(fatal_signal_pending);
         let live: Arc<Mutex<BTreeMap<u64, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
         let seen = live.clone();
         fs.set_open_check(alloc::boxed::Box::new(move |ino| {
@@ -600,6 +609,16 @@ impl BtrfsMountFs {
             fs.clone_range(src, src_off, dst, dst_off, len).map(Some)
         }
         .map_err(map_err)
+    }
+
+    /// `BTRFS_IOC_DEFRAG_RANGE` on file `ino` (see `Btrfs::defrag_range`),
+    /// its buffered writes down first.
+    pub(super) fn defrag(&self, ino: u64, start: u64, len: u64, thresh: u64) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        fs.defrag_range(ino, start, len, thresh).map_err(map_err)
     }
 }
 

@@ -77,6 +77,8 @@ pub enum Error {
     QuotaExceeded,
     /// A link or rename between two subvolumes: `EXDEV`.
     CrossDevice,
+    /// Stopped part way by the caller's interrupt check (`EINTR`).
+    Interrupted,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

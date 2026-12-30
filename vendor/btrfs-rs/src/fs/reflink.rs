@@ -702,7 +702,18 @@ impl Btrfs {
         let generation = self.generation;
         let mut copies: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut cursor = dst_off;
-        for (fo, ext, raw) in src_ext {
+        for (n, (fo, ext, raw)) in src_ext.into_iter().enumerate() {
+            if n % 32 == 31 && self.interrupted() {
+                // What was cloned stays; the rest of the range is a hole.
+                self.insert_hole(dst, cursor, dst_off + blen)?;
+                di.size = di.size.max(cursor.min(dst_off + len));
+                let now = self.now();
+                di.mtime = now;
+                di.ctime = now;
+                self.write_inode(dst, &di)?;
+                self.commit(false)?;
+                return Err(Error::Interrupted);
+            }
             match ext {
                 FileExtent::Inline { ram_bytes, .. } => {
                     // At most a sector, at offset 0: copied, not shared.
