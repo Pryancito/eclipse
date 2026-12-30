@@ -1331,6 +1331,11 @@ impl Syscall<'_> {
             linux_object::fs::grow_cached(&inode, end)
                 .map_err(|e| linux_object::fs::fs_grow_error(&inode, e))?;
         }
+        if mode & FALLOC_FL_ZERO_RANGE != 0 {
+            if let Some(res) = zero_on_fs(&file, offset, len) {
+                return res;
+            }
+        }
         // A punch gives the blocks back where the filesystem can (a tmpfs):
         // zeros written over the range kept them, so it was still data to
         // `SEEK_DATA` (xfstests generic/539).

@@ -14,6 +14,7 @@ use crate::{Error, Result};
 mod defrag;
 mod inline;
 mod shift;
+mod zero;
 mod prealloc;
 mod reflink;
 pub use reflink::hash_extent_data_ref;
@@ -1706,7 +1707,8 @@ impl Btrfs {
         }
         // The partial sectors at the edges: zeros, where there are bytes.
         for (lo, hi) in [(offset, a.min(end)), (b.max(offset).max(a), end)] {
-            if lo < hi && self.has_disk_bytes_at(ino, lo)? {
+            // (An inline extent holds bytes too.)
+            if lo < hi && self.holds_data(ino, lo, hi)? {
                 self.write(ino, lo, &alloc::vec![0u8; (hi - lo) as usize])?;
             }
         }
@@ -2336,7 +2338,13 @@ impl Btrfs {
         // it, so reads and `btrfs check` stay correct.
         const MAX_PREALLOC: u64 = 1024 * 1024;
         let prealloc = covered.min(MAX_PREALLOC);
-        let alloc_target = {
+        // Only room past the end of the file is speculative: a write into a
+        // hole inside it maps what it writes and no more, so the rest stays
+        // a hole (xfstests generic/012 "hole -> data").
+        let eof = inode.size.div_ceil(sector) * sector;
+        let alloc_target = if target < eof {
+            target
+        } else {
             let want = covered.saturating_add((target - covered).max(prealloc));
             (want.div_ceil(sector) * sector).max(target)
         };
@@ -2344,7 +2352,8 @@ impl Btrfs {
         // hole, as Linux does: a NO_HOLES volume needs no item for it, so
         // `SEEK_HOLE` finds it and it costs no space (generic/285). Older
         // layouts keep every byte up to the end mapped.
-        let from = if self.vol.sb.incompat_flags() & INCOMPAT_NO_HOLES != 0 {
+        // Inside the file, what lies between is a hole item there already.
+        let from = if self.vol.sb.incompat_flags() & INCOMPAT_NO_HOLES != 0 || target < eof {
             covered.max(write_start / sector * sector)
         } else {
             covered

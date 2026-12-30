@@ -1,8 +1,8 @@
 //! `FICLONE`, `FICLONERANGE`, `FIDEDUPERANGE` and `copy_file_range(2)`
 //! reflinks on the kernel's own btrfs mount (`btrfs_mount`): the files share
 //! extents (see `btrfs::fs::reflink`) instead of copying bytes. Also
-//! `BTRFS_IOC_DEFRAG(_RANGE)` and `fallocate`'s collapse and insert, which
-//! move the same extents around.
+//! `BTRFS_IOC_DEFRAG(_RANGE)` and `fallocate`'s collapse, insert and zero
+//! range, which move the same extents around.
 //!
 //! The checks are the VFS's (`ioctl_file_clone`, `vfs_clone_file_range`,
 //! `vfs_dedupe_file_range`, `generic_remap_file_range_prep`) in their order,
@@ -433,6 +433,19 @@ pub fn btrfs_shift(file: &File, collapse: bool, offset: u64, len: u64) -> Option
         let size = side.inode.metadata()?.size;
         cache_truncate(&side.inode, size);
         cache_reload(&side.inode, offset as usize, usize::MAX);
+        Ok(())
+    })())
+}
+
+/// `fallocate(FALLOC_FL_ZERO_RANGE)` of `[offset, offset + len)`:
+/// preallocated room rather than zeros written. `None` when `file` is not
+/// on the kernel's btrfs mount.
+pub fn btrfs_zero(file: &File, offset: u64, len: u64) -> Option<LxResult<()>> {
+    let side = Side::of(file)?;
+    Some((|| {
+        cache_flush(&side.inode, offset as usize, len as usize);
+        side.fs.zero(side.ino, offset, len)?;
+        cache_reload(&side.inode, offset as usize, len as usize);
         Ok(())
     })())
 }

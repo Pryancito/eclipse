@@ -548,6 +548,20 @@ fn random_sharing_matches_a_model() {
                         let size = model[f].as_ref().unwrap().len() as u64;
                         let off = next(size.div_ceil(4096) + 1) * 4096;
                         let len = (1 + next(8)) * 4096;
+                        if next(3) == 0 {
+                            // Punch or zero a range instead.
+                            let off = next(size + 4096);
+                            let len = 1 + next(5 * 4096);
+                            let punch = next(2) == 0;
+                            if std::env::var_os("TRACE").is_some() { eprintln!("zero f{f} {off:#x}+{len:#x} punch {punch} size {size:#x}"); }
+                            if punch { fs.punch_hole(inos[f], off, len).unwrap() } else { fs.zero_range(inos[f], off, len).unwrap() }
+                            let m = model[f].as_mut().unwrap();
+                            let hi = ((off + len) as usize).min(m.len());
+                            if (off as usize) < hi {
+                                m[off as usize..hi].fill(0);
+                            }
+                            continue;
+                        }
                         let collapse = next(2) == 0;
                         if std::env::var_os("TRACE").is_some() { eprintln!("{} f{f} {off:#x}+{len:#x} size {size:#x}", if collapse { "collapse" } else { "insert" }); }
                         let m = model[f].as_mut().unwrap();

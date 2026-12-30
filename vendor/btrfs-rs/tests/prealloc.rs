@@ -406,3 +406,104 @@ fn collapse_and_insert_move_shared_and_preallocated_extents() {
         assert!(whole(fs, c) == [5u8; 100]);
     });
 }
+
+
+#[test]
+fn punch_and_zero_range_leave_holes_and_preallocated_room() {
+    each_layout("zero", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let mut model = pattern(3, 80 << 10);
+        fs.write(a, 0, &model).unwrap();
+        // Punch: whole sectors become a hole, the edges zeros.
+        fs.punch_hole(a, 1000, 20 << 10).unwrap();
+        model[1000..1000 + (20 << 10)].fill(0);
+        assert!(whole(fs, a) == model, "after punch");
+        assert_eq!(fs.seek_data_hole(a, false, 0).unwrap(), Some(4096));
+        // Zero: preallocated room in the middle of data.
+        fs.zero_range(a, 40 << 10, 16 << 10).unwrap();
+        model[40 << 10..56 << 10].fill(0);
+        assert!(whole(fs, a) == model, "after zero");
+        let k = kinds(fs, a);
+        assert!(k.iter().any(|&(l, n, u)| u && l == 40 << 10 && n == 16 << 10), "{k:?}");
+        // Zero over room that is preallocated already keeps it whole.
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        fs.fallocate(b, 0, 64 << 10, false).unwrap();
+        fs.zero_range(b, 8 << 10, 16 << 10).unwrap();
+        assert!(kinds(fs, b).iter().all(|e| e.2), "{:?}", kinds(fs, b));
+        // Into a hole.
+        let c = fs.create(root, "c", FileKind::Regular, 0o644, 0).unwrap();
+        fs.truncate(c, 64 << 10).unwrap();
+        fs.zero_range(c, 16 << 10, 16 << 10).unwrap();
+        assert_eq!(kinds(fs, c), vec![(16 << 10, 16 << 10, true)]);
+        assert!(whole(fs, c) == vec![0u8; 64 << 10]);
+        // Past the end, a punch changes nothing.
+        let size = fs.stat(a).unwrap().size;
+        fs.punch_hole(a, size, 4096).unwrap();
+        assert_eq!(fs.stat(a).unwrap().size, size);
+        // A small inline file.
+        let d = fs.create(root, "d", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(d, 0, &[9u8; 300]).unwrap();
+        fs.punch_hole(d, 10, 20).unwrap();
+        let mut want = vec![9u8; 300];
+        want[10..30].fill(0);
+        assert!(whole(fs, d) == want);
+    });
+}
+
+#[test]
+fn a_write_into_a_hole_inside_the_file_maps_only_itself() {
+    each_layout("holewrite", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.truncate(a, 80 << 10).unwrap();
+        fs.write(a, 16 << 10, &pattern(1, 8 << 10)).unwrap();
+        fs.sync().unwrap();
+        let k = kinds(fs, a);
+        assert_eq!(k.iter().map(|e| e.1).sum::<u64>(), 8 << 10, "{k:?}");
+    });
+}
+
+#[test]
+fn a_full_mixed_volume_with_a_huge_insert_still_unlinks_and_checks() {
+    if !have_progs() { return; }
+    for (i, args) in LAYOUTS.iter().enumerate() {
+        let mut a: Vec<&str> = args.to_vec();
+        a.push("--mixed");
+        let img = mkfs(&format!("z735-{i}"), 80 << 20, &a);
+        {
+            let mut fs = mount(&img.0);
+            let root = fs.root_ino();
+            let tmp = fs.create(root, "tmp", FileKind::Regular, 0o644, 0).unwrap();
+            fs.fallocate(tmp, 0, 1 << 20, false).unwrap();
+            let f = fs.create(root, "file", FileKind::Regular, 0o644, 0).unwrap();
+            fs.fallocate(f, 0, 10 << 20, false).unwrap();
+            let max_pos = 0xffff_ffffu64 * 4096;
+            fs.insert_range(f, 1 << 20, max_pos - (12 << 20)).unwrap();
+            let dir = fs.create(root, "fill", FileKind::Dir, 0o755, 0).unwrap();
+            let st = fs.fsinfo();
+            let mut sz = (st.total_bytes - st.bytes_used) / 4096 * 4096;
+            let mut n = 1;
+            while sz >= 4096 {
+                let name = format!("{n}");
+                match fs.create(dir, &name, FileKind::Regular, 0o644, 0) {
+                    Ok(x) => {
+                        let r = fs.fallocate(x, 0, sz, false);
+                        if r.is_err() { sz /= 2; }
+                    }
+                    Err(e) => { eprintln!("create {e:?}"); sz /= 2; }
+                }
+                n += 1;
+            }
+            eprintln!("files {n}");
+            fs.sync().unwrap();
+            let r = fs.unlink(root, "tmp");
+            eprintln!("unlink {r:?}");
+            let size = fs.stat(f).unwrap().size;
+            let r = fs.write(f, size, &[0xffu8; 8192]);
+            eprintln!("append {r:?}");
+            fs.sync().unwrap();
+        }
+        check(&img.0);
+    }
+}
