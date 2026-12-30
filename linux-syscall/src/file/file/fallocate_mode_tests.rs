@@ -53,8 +53,13 @@ fn zero_range_is_the_one_of_the_two_that_may_grow_the_file() {
 #[test]
 fn collapse_and_insert_must_travel_alone() {
     for mode in [FALLOC_FL_COLLAPSE_RANGE, FALLOC_FL_INSERT_RANGE] {
-        // Alone they are understood, and refused for want of an extent map.
-        assert_eq!(fallocate_op(mode), Err(LxError::EOPNOTSUPP), "{mode:#x}");
+        // Alone they are understood: the filesystem says whether it can.
+        let collapse = mode == FALLOC_FL_COLLAPSE_RANGE;
+        assert_eq!(
+            fallocate_op(mode),
+            Ok(FallocateOp::Shift { collapse }),
+            "{mode:#x}"
+        );
         // With any company at all they are not even understood.
         assert_eq!(
             fallocate_op(mode | FALLOC_FL_KEEP_SIZE),

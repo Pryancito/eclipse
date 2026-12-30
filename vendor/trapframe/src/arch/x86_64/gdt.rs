@@ -44,10 +44,8 @@ pub const COMPAT_TLS_ENTRIES: usize = 3;
 /// Packed as `(u_cs_raw << 16) | k_cs_raw` into a single AtomicU32.
 static BSP_STAR: AtomicU32 = AtomicU32::new(0);
 
-#[cfg(not(feature = "ioport_bitmap"))]
-#[allow(clippy::upper_case_acronyms)]
-type TSS = x86_64::structures::tss::TaskStateSegment;
-#[cfg(feature = "ioport_bitmap")]
+/// Every CPU's TSS carries an I/O permission bitmap, switched off unless a
+/// thread with `ioperm(2)`/`iopl(2)` rights is out in ring 3: see `ioport`.
 #[allow(clippy::upper_case_acronyms)]
 type TSS = super::ioport::TSSWithPortBitmap;
 
@@ -60,8 +58,8 @@ type TSS = super::ioport::TSSWithPortBitmap;
 /// via `gs:[offset_of!(.., cpu_local)]`. Reads through GSBASE are not bounded by
 /// the TSS segment limit, so the extra word is always reachable.
 #[repr(C)]
-struct CpuLocalRegion {
-    tss: TSS,
+pub(super) struct CpuLocalRegion {
+    pub(super) tss: TSS,
     cpu_local: usize,
     /// Dense logical CPU id (0..NCPU), valid once [`write_logical_cpu_id`] runs.
     logical_cpu_id: u8,
@@ -71,7 +69,10 @@ struct CpuLocalRegion {
     /// entry stubs read it to decide whether the two base slots in the saved
     /// context still hold what `syscall_return` loaded. See `syscall.S`.
     user_fsgsbase: u8,
-    _pad: [u8; 5],
+    /// Non-zero when the next way out to ring 3 is to switch the TSS's I/O
+    /// bitmap on: see `ioport::enter`.
+    io_armed: u8,
+    _pad: [u8; 4],
     /// DEBUG: dirección base donde `trap_syscall_entry` guardó el último
     /// `GeneralRegs` en ESTA CPU (escrita por el asm vía `gs:`).
     dbg_save: usize,
@@ -86,7 +87,50 @@ struct CpuLocalRegion {
     /// [`set_fp_owner`].
     fp_loaded: u64,
     fp_next: u64,
+    /// The sequence number of the I/O bitmap the TSS holds (0: none yet),
+    /// and how many of its leading bytes may hold a zero: see `ioport`.
+    pub(super) io_loaded: u64,
+    pub(super) io_dirty: usize,
 }
+
+/// Offset of [`CpuLocalRegion::io_armed`], for `ioport`'s `gs:` accesses.
+pub(super) const IO_ARMED_GS_OFFSET: usize = core::mem::offset_of!(CpuLocalRegion, io_armed);
+
+/// This CPU's region, for the few fields `ioport` keeps there.
+///
+/// Only from the kernel side (`GSBASE` is the region there), and only while
+/// the caller stays on this CPU.
+#[inline]
+pub(super) fn region_mut() -> &'static mut CpuLocalRegion {
+    unsafe { &mut *(GsBase::MSR.read() as *mut CpuLocalRegion) }
+}
+
+macro_rules! gs_access {
+    ($read:ident, $write:ident, $ty:ty, $class:ident, $ptr:literal, $v:literal) => {
+        #[inline(always)]
+        pub(super) unsafe fn $read(off: usize) -> $ty {
+            let v: $ty;
+            asm!(
+                concat!("mov ", $v, ", ", $ptr, " ptr gs:[{off}]"),
+                v = out($class) v,
+                off = in(reg) off,
+                options(nostack, preserves_flags, readonly),
+            );
+            v
+        }
+        #[inline(always)]
+        pub(super) unsafe fn $write(off: usize, v: $ty) {
+            asm!(
+                concat!("mov ", $ptr, " ptr gs:[{off}], ", $v),
+                v = in($class) v,
+                off = in(reg) off,
+                options(nostack, preserves_flags),
+            );
+        }
+    };
+}
+gs_access!(gs_read_u8, gs_write_u8, u8, reg_byte, "byte", "{v}");
+gs_access!(gs_read_u16, gs_write_u16, u16, reg, "word", "{v:x}");
 
 /// How many CPUs have set up their [`CpuLocalRegion`]: each takes the next
 /// number for its [`FpOwner`], so that no two give the same stamp.
@@ -354,12 +398,15 @@ pub fn init() {
         logical_cpu_id: 0,
         logical_cpu_valid: 0,
         user_fsgsbase: 0,
-        _pad: [0; 5],
+        io_armed: 0,
+        _pad: [0; 4],
         dbg_save: 0,
         user_fsbase: UNKNOWN_BASE,
         user_gsbase: UNKNOWN_BASE,
         fp_loaded: 0,
         fp_next: 0,
+        io_loaded: 0,
+        io_dirty: super::ioport::BITMAP_BYTES,
     });
     (region.fp_loaded, region.fp_next) = new_fp_owner();
     // Trap/exception stack used on ring3->ring0 transitions (TSS sp0). 4 KiB was
@@ -396,9 +443,9 @@ pub fn init() {
         Descriptor::SystemSegment(tss0, tss1) => (tss0, tss1),
         _ => unreachable!(),
     };
-    // Extreme hack: the segment limit assumed by x86_64 does not include the port bitmap.
-    #[cfg(feature = "ioport_bitmap")]
-    let tss0 = (tss0 & !0xFFFF) | (size_of::<TSS>() as u64);
+    // The x86_64 crate's descriptor covers the 104-byte hardware TSS only:
+    // the limit is widened to take in the I/O bitmap and its extra byte.
+    let tss0 = (tss0 & !0xFFFF) | (super::ioport::TSS_LIMIT as u64);
 
     unsafe {
         // get current GDT
@@ -499,12 +546,15 @@ pub fn init_ap() {
         logical_cpu_id: 0,
         logical_cpu_valid: 0,
         user_fsgsbase: 0,
-        _pad: [0; 5],
+        io_armed: 0,
+        _pad: [0; 4],
         dbg_save: 0,
         user_fsbase: UNKNOWN_BASE,
         user_gsbase: UNKNOWN_BASE,
         fp_loaded: 0,
         fp_next: 0,
+        io_loaded: 0,
+        io_dirty: super::ioport::BITMAP_BYTES,
     });
     (region.fp_loaded, region.fp_next) = new_fp_owner();
     // Trap/exception stack used on ring3->ring0 transitions (TSS sp0). 4 KiB was
@@ -541,8 +591,9 @@ pub fn init_ap() {
         Descriptor::SystemSegment(tss0, tss1) => (tss0, tss1),
         _ => unreachable!(),
     };
-    #[cfg(feature = "ioport_bitmap")]
-    let tss0 = (tss0 & !0xFFFF) | (size_of::<TSS>() as u64);
+    // The x86_64 crate's descriptor covers the 104-byte hardware TSS only:
+    // the limit is widened to take in the I/O bitmap and its extra byte.
+    let tss0 = (tss0 & !0xFFFF) | (super::ioport::TSS_LIMIT as u64);
 
     static GDT_EXTEND_LOCK: AtomicBool = AtomicBool::new(false);
     while GDT_EXTEND_LOCK

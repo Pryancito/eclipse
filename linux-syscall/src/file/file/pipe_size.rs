@@ -25,15 +25,10 @@ pub(super) fn pipe_size_round(
     current: usize,
     privileged: bool,
 ) -> Result<usize, LxError> {
-    const PIPE_MIN_SIZE: usize = 4096;
-    const PIPE_MAX_SIZE: usize = 1024 * 1024;
-    let arg = arg as u32 as usize;
-    if arg > 1 << 31 {
-        return Err(LxError::EINVAL);
-    }
-    // At most 2^31 here, whose next power of two is itself: no overflow.
-    let size = arg.max(PIPE_MIN_SIZE).next_power_of_two();
-    if size > current && size > PIPE_MAX_SIZE && !privileged {
+    let arg = arg as u32 as u64;
+    let size = linux_object::sysctl::round_pipe_size(arg).ok_or(LxError::EINVAL)?;
+    // `fs.pipe-max-size`, which `/proc/sys/fs/pipe-max-size` sets.
+    if size > current && size > linux_object::sysctl::pipe_max_size() && !privileged {
         return Err(LxError::EPERM);
     }
     Ok(size)

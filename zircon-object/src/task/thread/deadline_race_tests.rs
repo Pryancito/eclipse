@@ -119,7 +119,49 @@ async fn a_wait_dropped_mid_way_puts_the_thread_back() {
         "the dropped wait left the thread blocked"
     );
     assert!(
-        thread.lock_inner().killer.is_none(),
+        thread.lock_inner().killers.is_empty(),
         "the dropped wait left its killer"
     );
+}
+
+/// Two waits at once on one thread -- what an io_uring worker does with two
+/// futex waits -- each keep their own killer: the second does not end the
+/// first with `STOP`, the first ending leaves the second waiting, and the
+/// thread stays blocked until the last of them is over.
+#[async_std::test]
+async fn two_waits_at_once_on_one_thread_do_not_kill_each_other() {
+    let proc = Process::create(&Job::root(), "proc").expect("a process");
+    let thread = CurrentThread(Thread::create(&proc, "thread").expect("a thread"));
+    let one = Futex::new(futex_word());
+    let two = Futex::new(futex_word());
+    let far = kernel_hal::timer::timer_now() + Duration::from_secs(3600);
+    let mut a = Box::pin(thread.blocking_run::<_, (), _>(
+        one.wait(0),
+        ThreadState::BlockedFutex,
+        far,
+        None,
+    ));
+    assert!(futures::poll!(a.as_mut()).is_pending());
+    let mut b = Box::pin(thread.blocking_run::<_, (), _>(
+        two.wait(0),
+        ThreadState::BlockedFutex,
+        far,
+        None,
+    ));
+    assert!(futures::poll!(b.as_mut()).is_pending());
+    assert!(
+        futures::poll!(a.as_mut()).is_pending(),
+        "the second wait killed the first"
+    );
+    assert_eq!(one.wake(1), 1);
+    assert_eq!(a.await, Ok(()));
+    assert_eq!(thread.state(), ThreadState::BlockedFutex);
+    assert!(
+        futures::poll!(b.as_mut()).is_pending(),
+        "the first wait ending killed the second"
+    );
+    assert_eq!(two.wake(1), 1);
+    assert_eq!(b.await, Ok(()));
+    assert_eq!(thread.state(), ThreadState::New);
+    assert!(thread.lock_inner().killers.is_empty());
 }

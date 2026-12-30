@@ -200,6 +200,9 @@ pub struct TimerFd {
     /// and a `CLOCK_REALTIME` timer was armed for roughly the age of the
     /// Unix epoch from now.
     clock: ClockBase,
+    /// Which of the clocks a time namespace moves `clockid` names, if one:
+    /// an absolute `timerfd_settime` on it is a time on the caller's clock.
+    timens: Option<crate::process::time_ns::TimensClock>,
     /// Behind a lock so `fcntl(F_SETFL)` can change it after creation.
     flags: Mutex<OpenFlags>,
 }
@@ -207,8 +210,23 @@ pub struct TimerFd {
 impl_kobject!(TimerFd);
 
 impl TimerFd {
+    /// Which clock of a time namespace its deadlines are on, if one.
+    pub fn timens_clock(&self) -> Option<crate::process::time_ns::TimensClock> {
+        self.timens
+    }
+
     /// Create a disarmed timerfd on `clock`.
     pub fn new(flags: OpenFlags, clock: ClockBase) -> Arc<Self> {
+        Self::new_on(flags, clock, None)
+    }
+
+    /// Create a disarmed timerfd on `clock`, for the clock id `timens` says
+    /// a time namespace moves.
+    pub fn new_on(
+        flags: OpenFlags,
+        clock: ClockBase,
+        timens: Option<crate::process::time_ns::TimensClock>,
+    ) -> Arc<Self> {
         Arc::new(TimerFd {
             base: KObjectBase::new(),
             inner: Arc::new(TimerInner {
@@ -220,6 +238,7 @@ impl TimerFd {
                 pending: Mutex::new(None),
             }),
             clock,
+            timens,
             flags: Mutex::new(flags),
         })
     }

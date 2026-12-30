@@ -7,7 +7,7 @@
 use super::*;
 use crate::tree::Ask;
 use eclipsefs::ioctl::{
-    arg_size, changes_volume, XattrReply, XattrRequest, BTRFS_IOC_SYNC, BTRFS_IOC_WAIT_SYNC,
+    arg_size, XattrReply, XattrRequest, BTRFS_IOC_SYNC, BTRFS_IOC_WAIT_SYNC,
 };
 use fatserve::wire::{
     CHANGED_ALL_DIRS, CHANGED_DIR, FACT_ADMIN, FACT_READ_ONLY, IOCTL_HEAD, NAMED_BASE,
@@ -31,7 +31,7 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
         data: &[u8],
         out: &mut [u8],
     ) -> Result<(usize, u64, usize), Errno> {
-        if !F::EXTRAS {
+        if !F::IOCTLS {
             return Err(libc::ENOTTY);
         }
         let word = |i: usize| {
@@ -78,7 +78,7 @@ impl<F: Tree, B: Blocks + Send + 'static> Volume<F, B> {
             let ask = Ask { euid, facts, named };
             v.fs.ioctl(ino, cmd, buf, &ask)
         };
-        let done = if changes_volume(cmd) {
+        let done = if F::ioctl_changes(cmd) {
             self.change(
                 (OP_IOCTL, names, 0, data.len() as u32, data),
                 &[path],

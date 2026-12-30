@@ -627,10 +627,8 @@ impl VmFd {
                             msgs.push((Some(p), m));
                         }
                     }
-                    (Route::HvSint(vp, sint), _) => {
-                        if level {
-                            sints.push((vp, sint));
-                        }
+                    (Route::HvSint(vp, sint), _) if level => {
+                        sints.push((vp, sint));
                     }
                     _ => {}
                 }
@@ -906,7 +904,7 @@ impl VmFd {
                         .routes
                         .lock()
                         .get(&gsi)
-                        .map_or(false, |r| r.iter().any(|r| matches!(r, Route::HvSint(..))));
+                        .is_some_and(|r| r.iter().any(|r| matches!(r, Route::HvSint(..))));
                     if !sint {
                         if let Some(r) = weak_resample.as_ref().and_then(|w| w.upgrade()) {
                             r.signal(1);

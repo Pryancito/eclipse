@@ -271,7 +271,14 @@ fn frame_alloc_quiet(frame_count: usize, align_log2: usize) -> Option<PhysAddr> 
 /// with the emergency reserve already spent -- the user had starved the
 /// kernel of the memory it needs to kill the user.
 pub fn frame_reserve() -> usize {
-    reserve_for(TOTAL_MEMORY.load(Ordering::Relaxed))
+    tuned_reserve_for(TOTAL_MEMORY.load(Ordering::Relaxed))
+}
+
+/// [`reserve_for`], unless `/proc/sys/vm/min_free_kbytes` was written: then
+/// what was written.
+#[allow(dead_code)]
+pub fn tuned_reserve_for(total: usize) -> usize {
+    kernel_hal::mem::min_free::bytes().unwrap_or_else(|| reserve_for(total))
 }
 
 /// [`frame_reserve`] for `total` bytes of RAM: reclaimd sizes its

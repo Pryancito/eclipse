@@ -226,6 +226,26 @@ fn what_a_process_holds_saturates_instead_of_wrapping() {
     assert_eq!(held_bytes(0, 0, 0, u64::MAX), u64::MAX);
 }
 
+/// [`job_of`] for any size of group: the tests of who is in a group take
+/// small ones, and [`a_small_group_loses_only_its_victim`] the threshold.
+fn group_of(victim: KoID, members: impl IntoIterator<Item = JobMember>) -> Vec<KoID> {
+    job_at_least(victim, members, 1)
+}
+
+/// A filler that forked a watcher and a few helpers is not a spread
+/// program: the victim goes alone. Eight others in its group are, and go
+/// with it.
+#[test]
+fn a_small_group_loses_only_its_victim() {
+    let mut members = vec![member(10, 0, 0), member(20, 0, 10)];
+    for pid in 21..21 + OOM_GROUP_MIN as KoID - 1 {
+        members.push(member(pid, 20, 10));
+    }
+    assert!(job_of(20, members.clone()).is_empty());
+    members.push(member(99, 20, 10));
+    assert_eq!(job_of(20, members).len(), OOM_GROUP_MIN);
+}
+
 fn member(pid: KoID, pgid: KoID, sid: KoID) -> JobMember {
     JobMember {
         pid,
@@ -245,7 +265,7 @@ fn the_victims_job_goes_with_it_but_not_its_session_leader() {
     let child_a = member(201, 100, 100);
     let child_b = member(202, 100, 100);
     let other_job = member(300, 300, 100);
-    let mut job = job_of(201, [shell, filler, child_a, child_b, other_job]);
+    let mut job = group_of(201, [shell, filler, child_a, child_b, other_job]);
     job.sort();
     assert_eq!(job, vec![200, 202]);
 }
@@ -257,14 +277,17 @@ fn a_job_never_takes_what_the_killer_may_not() {
         killable: false,
         ..member(401, 400, 1)
     };
-    let job = job_of(402, [member(400, 400, 1), protected, member(402, 400, 1)]);
+    let job = group_of(402, [member(400, 400, 1), protected, member(402, 400, 1)]);
     assert_eq!(
         job,
         vec![400],
         "only the killable member that leads no session"
     );
-    assert!(job_of(500, [member(500, 0, 1)]).is_empty());
-    assert!(job_of(999, [member(500, 0, 1)]).is_empty(), "a victim gone");
+    assert!(group_of(500, [member(500, 0, 1)]).is_empty());
+    assert!(
+        group_of(999, [member(500, 0, 1)]).is_empty(),
+        "a victim gone"
+    );
 }
 
 /// A victim that has taken its `SIGKILL` is marked exited at once, but its
@@ -330,7 +353,7 @@ fn killed_group() -> Vec<KoID> {
         member(21, 20, 10),
         member(22, 20, 10),
     ];
-    let job = job_of(20, members);
+    let job = group_of(20, members);
     assert_eq!(job, [21, 22]);
     signalled_by_kill(20, &job)
 }
@@ -415,7 +438,7 @@ fn protected_processes_and_session_leaders_are_not_in_the_killed_group() {
         init_starts,
         member(32, 20, 0), // a session leader that shares the group
     ];
-    let job = job_of(20, members);
+    let job = group_of(20, members);
     assert_eq!(signalled_by_kill(20, &job), [20, 21]);
 }
 

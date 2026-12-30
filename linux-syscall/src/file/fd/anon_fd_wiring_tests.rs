@@ -371,13 +371,13 @@ fn each_of_these_syscalls_is_held_to_its_own_list_of_flags() {
                 Err(LxError::EINVAL),
                 "memfd_create took a flag it does not have"
             );
-            // `MFD_HUGETLB` is a flag that exists and is refused: there is
-            // no hugepage pool, and handing back an ordinary memfd would
-            // tell a probe it got huge pages.
+            // `MFD_HUGETLB` with a page size the pool does not have (1 GiB,
+            // `MFD_HUGE_1GB`) is refused: handing back a file of 2 MiB
+            // pages would tell a probe it got the size it asked for.
             assert_eq!(
-                memfd_create(sys, &name, MFD_HUGETLB),
+                memfd_create(sys, &name, MFD_HUGETLB | (30 << 26)),
                 Err(LxError::EINVAL),
-                "memfd_create promised huge pages"
+                "memfd_create promised 1 GiB pages"
             );
 
             assert_eq!(

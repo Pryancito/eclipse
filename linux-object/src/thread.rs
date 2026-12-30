@@ -227,6 +227,10 @@ pub struct LinuxThreadExt {
     rseq_kick: AtomicBool,
     /// The CPU last written into the `struct rseq`, plus one; 0 for none.
     rseq_cpu: core::sync::atomic::AtomicU32,
+    /// [`ioperm::IoPerm::seq`] of the thread's port rights, published the
+    /// same way: every return to user mode asks, and almost no thread has
+    /// any.
+    io_seq: AtomicU64,
     /// The state itself.
     inner: Mutex<LinuxThread>,
     /// The waker of the wait this thread is parked in, when the wait asked
@@ -462,6 +466,7 @@ impl LinuxThreadExt {
         let landlock_subject = Mutex::new(linux.landlock.clone());
         let rseq_on = AtomicBool::new(linux.rseq.is_some());
         let sud = AtomicBool::new(linux.sud.is_some());
+        let io_seq = AtomicU64::new(linux.ioports.seq());
         Self {
             deliverable,
             seccomp,
@@ -473,6 +478,7 @@ impl LinuxThreadExt {
             rseq_on,
             rseq_kick: AtomicBool::new(true),
             rseq_cpu: core::sync::atomic::AtomicU32::new(0),
+            io_seq,
             inner: Mutex::new(linux),
             waiter: Mutex::new(None),
             _charge: crate::kmem::Charge::none(),
@@ -589,6 +595,12 @@ impl LinuxThreadExt {
     /// The CPU last written into the thread's `struct rseq`.
     pub fn rseq_last_cpu(&self) -> Option<u32> {
         self.rseq_cpu.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    /// What the thread's I/O port rights are to the CPU
+    /// ([`ioperm::IoPerm::seq`]): 0, the common answer, for none.
+    pub fn io_seq(&self) -> u64 {
+        self.io_seq.load(Ordering::Acquire)
     }
 
     /// Take the request [`Self::rseq_kick`] left.
@@ -737,6 +749,9 @@ impl Drop for LinuxThreadGuard<'_> {
         self.ext
             .sud
             .store(self.guard.sud.is_some(), Ordering::Release);
+        self.ext
+            .io_seq
+            .store(self.guard.ioports.seq(), Ordering::Release);
         // Something became deliverable that was not: a wait parked on this
         // thread is told here, whoever queued it and whether or not they
         // remembered to (`wake_signal_sleeper`).
@@ -1182,7 +1197,9 @@ impl CurrentThreadExt for CurrentThread {
         let leader = self.id() == self.proc().id();
         self.proc().hint_exit_code(exit_code as i64);
         if last_thread_of(self.proc().thread_count()) {
-            self.proc().exit(exit_code as i64);
+            // By this thread, the last: the process is a zombie once it is
+            // gone and its memory with it (`Process::exit_from`).
+            self.proc().exit_from(self.id(), exit_code as i64);
         } else if leader {
             // The leader, leaving before the rest of its group: it stays a
             // task, a zombie, until they have gone (`exited_leader`).
@@ -1516,10 +1533,11 @@ pub struct LinuxThread {
     /// thread starts in its creator's; a forked child's process is put in
     /// them.
     pub nsproxy: Option<crate::process::NsProxy>,
-    /// Its session keyring (`cred->session_keyring`): `None` until it
-    /// joins one, when its user's is used. A new thread and a forked child
-    /// start with their creator's (`crate::process::keys`).
-    pub session_keyring: Option<Arc<crate::process::keys::Key>>,
+    /// Its keyrings (`cred->session_keyring`, `thread_keyring`,
+    /// `process_keyring`, `jit_keyring`): see
+    /// [`crate::process::keys::ThreadKeys`] for what a new thread, a forked
+    /// child and `execve` keep.
+    pub keys: crate::process::keys::ThreadKeys,
     /// The entries of the pending signals in `signals`: who sent a `kill`,
     /// which child a `SIGCHLD` is about, each `sigqueue` value of a real-time
     /// signal sent more than once. Read by [`Self::take_siginfo`].
@@ -1549,6 +1567,9 @@ pub struct LinuxThread {
     /// a new task and at `execve`, as `clear_syscall_work_syscall_user_dispatch`
     /// in `dup_task_struct` and `begin_new_exec` leave it.
     sud: Option<crate::sud::Sud>,
+    /// Its x86 I/O port rights: see [`ioperm`]. Every new task gets its
+    /// creator's, and `execve` keeps them.
+    pub ioports: ioperm::IoPerm,
 }
 
 /// A relative sleep a signal cut short, for `restart_syscall(2)` to finish:
@@ -1844,13 +1865,14 @@ impl LinuxThread {
             mempolicy: Default::default(),
             rseq: None,
             nsproxy: None,
-            session_keyring: None,
+            keys: Default::default(),
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
             landlock: Default::default(),
             sud: None,
+            ioports: Default::default(),
         }
     }
 
@@ -1916,7 +1938,11 @@ impl LinuxThread {
             } else {
                 None
             },
-            session_keyring: self.session_keyring.clone(),
+            keys: if shares_address_space {
+                self.keys.for_new_thread()
+            } else {
+                self.keys.for_fork()
+            },
             // `dup_task_struct()` copies the whole task, name included, and
             // nothing in `copy_process` resets it: a thread, or a child, is
             // called what its creator is called until it renames itself or
@@ -1935,6 +1961,9 @@ impl LinuxThread {
             // `dup_task_struct`: a new task, thread or process, starts
             // without its creator's dispatch.
             sud: None,
+            // `copy_thread` -> `io_bitmap_share`, and `iopl_emul` copied:
+            // threads and children alike.
+            ioports: self.ioports.clone(),
             // sigaltstack(2): "A child created via fork(2) inherits a copy of
             // its parent's alternate signal stack settings" -- but a THREAD
             // must not, or two threads take their signal frames to the same
@@ -2021,7 +2050,7 @@ impl LinuxThread {
             rseq,
             // `execve` keeps the task's namespaces.
             nsproxy: _,
-            session_keyring: _,
+            keys,
             // Pending signals survive `execve`, and what went with them too.
             queue: _,
             handling_info: _,
@@ -2034,6 +2063,8 @@ impl LinuxThread {
             // layer on changes (`hook_bprm_creds_for_exec`).
             landlock,
             sud,
+            // ioperm(2): "Permissions are preserved across execve(2)".
+            ioports: _,
         } = self;
         landlock.exec();
         *restart_sleep = None;
@@ -2042,6 +2073,9 @@ impl LinuxThread {
         *sud = None;
         // `rseq_execve`: the structure was in the image being replaced.
         *rseq = None;
+        // `prepare_exec_creds`: the thread and process keyrings go, the
+        // session keyring stays.
+        keys.reset_for_exec();
 
         // `mm_release()`: the address the kernel writes a 0 into, and
         // futex-wakes, when this thread dies. It points into the image being
@@ -2319,6 +2353,7 @@ impl LinuxThread {
 mod child_fresh_tests;
 
 pub mod io_acct;
+pub mod ioperm;
 pub mod rseq;
 
 #[cfg(test)]
@@ -2376,13 +2411,14 @@ mod signal_delivery_tests {
             mempolicy: Default::default(),
             rseq: None,
             nsproxy: None,
-            session_keyring: None,
+            keys: Default::default(),
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Disabled,
             landlock: Default::default(),
             sud: None,
+            ioports: Default::default(),
         }
     }
 
@@ -3092,13 +3128,14 @@ mod clone_inheritance_tests {
             mempolicy: Default::default(),
             rseq: None,
             nsproxy: None,
-            session_keyring: None,
+            keys: Default::default(),
             queue: SigQueue::default(),
             handling_info: SigInfo::default(),
             restart_sleep: None,
             seccomp: Seccomp::Strict,
             landlock: Default::default(),
             sud: None,
+            ioports: Default::default(),
         }
     }
 

@@ -637,6 +637,37 @@ pub fn sync_page_cache(fs: Option<&Arc<dyn FileSystem>>) -> LxResult {
     }
 }
 
+/// After the filesystems `fss` were unmounted: the caches of their files
+/// that nothing maps go, those whose writeback failed too. Their pages were
+/// kept as the only copy of what could not be written; with the mount gone
+/// nothing can write them any more, and they held the filesystem, and the
+/// disk under it (a mapped device that could not be removed, generic/475).
+/// Linux drops them in `generic_shutdown_super` the same way.
+pub(in crate::fs) fn forget_unmounted(fss: &[Arc<dyn FileSystem>]) {
+    let ptrs: Vec<usize> = fss.iter().map(fs_ptr).collect();
+    let room = SHARED_FILE_VMOS.lock().len();
+    let mut keys: Vec<Key> = Vec::with_capacity(room);
+    let mut gone = Vec::with_capacity(room);
+    {
+        let mut registry = SHARED_FILE_VMOS.lock();
+        let ours = |key: &Key| key.1 != usize::MAX && ptrs.contains(&key.0);
+        for (key, (vmo, _, _)) in registry.iter().filter(|(k, _)| ours(k)).take(room) {
+            if Arc::strong_count(vmo) == 1 {
+                keys.push(*key);
+            }
+        }
+        for key in &keys {
+            if let Some(entry) = registry.take(key) {
+                gone.push(entry);
+            }
+        }
+    }
+    drop(gone);
+    for key in keys {
+        forget_backoff(key);
+    }
+}
+
 /// Before the filesystems `fss` (a mount, and the filesystem it wraps) are
 /// unmounted: their files' `MAP_SHARED` stores go to them, and the caches
 /// nothing maps and no open file holds go, which otherwise held their
@@ -656,8 +687,10 @@ pub(in crate::fs) fn before_umount(fss: &[Arc<dyn FileSystem>], force: bool) -> 
     // Nor does a full disk: Linux reserved the room at write(2) and its
     // writeback cannot fail ENOSPC, so its umount never does (generic/013 on
     // a btrfs fsstress filled). What does not fit is lost, as the write that
-    // Linux would have refused; an I/O error still keeps the mount.
-    let full = matches!(flushed, Err(LxError::ENOSPC));
+    // Linux would have refused. An I/O error is returned: `umount_from`
+    // then drops what could not be written, as Linux does. A qgroup at its
+    // limit is the same as a full disk (btrfs charges at write(2)).
+    let full = matches!(flushed, Err(LxError::ENOSPC) | Err(LxError::EDQUOT));
     // A filesystem shut down (`FS_IOC_SHUTDOWN`) takes no more writes:
     // they are lost, as on Linux, and its unmount goes on.
     let down = fss.iter().any(|fs| fs.is_shut_down());

@@ -18,6 +18,7 @@ pub mod nvidia;
 /// (`nvidia.uvm`). x86_64 only, for the same reason.
 #[cfg(target_arch = "x86_64")]
 pub mod nvidia_uvm;
+pub mod nvme;
 pub mod pty;
 mod random;
 /// `/dev` nodes that a process serves (`eclipse_dev_serve`).

@@ -1,7 +1,9 @@
 //! The ACL half of `generic_permission`, the mode a new file asks for under
-//! a default ACL, and two small accessors of [`LinuxProcess`].
+//! a default ACL (through the idmap of the mount a file was reached by), and
+//! two small accessors of [`LinuxProcess`].
 
-use rcore_fs::vfs::{FileType, Metadata};
+use alloc::sync::Arc;
+use rcore_fs::vfs::{FileType, INode, Metadata};
 
 use super::{Credentials, LinuxProcess};
 use crate::error::LxResult;
@@ -31,7 +33,54 @@ impl LinuxProcess {
             return Ok(());
         }
         let is_dir = metadata.type_ == FileType::Dir;
-        Self::dac_override(creds, metadata.mode, is_dir, requested, use_effective)
+        let owner = (metadata.uid as u32, metadata.gid as u32);
+        Self::dac_override(
+            creds,
+            owner,
+            metadata.mode,
+            is_dir,
+            requested,
+            use_effective,
+        )
+    }
+
+    /// [`Self::check_access`] of a file reached as `inode`: an idmapped
+    /// mount shows the ACL's ids the way it shows the owner's.
+    pub fn check_access_of(
+        &self,
+        inode: &Arc<dyn INode>,
+        metadata: &Metadata,
+        requested: u16,
+        use_effective: bool,
+    ) -> LxResult {
+        let map = crate::fs::idmap::idmap_of(inode);
+        self.check_access_through(metadata, map.as_deref(), requested, use_effective)
+    }
+
+    pub(super) fn check_access_through(
+        &self,
+        metadata: &Metadata,
+        map: Option<&crate::fs::idmap::MntIdmap>,
+        requested: u16,
+        use_effective: bool,
+    ) -> LxResult {
+        let creds = self.credentials();
+        if let Some(acl) = crate::fs::acl::access_acl(metadata.dev, metadata.inode) {
+            let acl = match map {
+                Some(m) => Arc::new(acl.through(m)),
+                None => acl,
+            };
+            return Self::acl_verdict(&creds, &acl, metadata, requested, use_effective);
+        }
+        Self::access_verdict(
+            &creds,
+            metadata.uid as u32,
+            metadata.gid as u32,
+            metadata.mode,
+            metadata.type_ == FileType::Dir,
+            requested,
+            use_effective,
+        )
     }
 
     /// Its native AIO contexts.

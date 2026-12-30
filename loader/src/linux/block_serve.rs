@@ -46,11 +46,13 @@ use alloc::vec::Vec;
 use core::convert::TryInto;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use kernel_hal::drivers::prelude::{Device, DeviceError, DeviceResult};
-use kernel_hal::drivers::scheme::{BlockReadFuture, BlockScheme, IoSnapshot, IoStats, Scheme};
+use kernel_hal::drivers::scheme::{
+    BlockReadFuture, BlockScheme, IoSnapshot, IoStats, NvmeAnswer, NvmeCommand, NvmeFuture, Scheme,
+};
 use kernel_hal::thread::{KickSlot, SyncWait};
 use zircon_object::ipc::Fifo;
 use zircon_object::object::{KernelObject, KickOn, Rights, Signal};
@@ -66,6 +68,17 @@ const OP_WRITE: u32 = 2;
 /// Have the device put what it was given on stable storage: no sectors, no
 /// data. (3 is the driver's own, for its tests.)
 const OP_FLUSH: u32 = 4;
+/// An NVMe command passed through ([`Link::nvme_async`]), for a driver that
+/// said it takes them: `sectors` is the length of its data in bytes,
+/// `buf_off` where its run of slots starts, `sector` bit 0 the admin queue.
+/// The run holds the 64-byte entry at its start and the data a page in;
+/// the driver puts the completion's dwords 0 and 1 where the entry was. The
+/// reply's status is 0, the completion's status (positive), or a negative
+/// `zx_status_t` for a command that never reached the controller.
+const OP_NVME: u32 = 5;
+/// Where an NVMe command's data starts in its run: a page in, so that the
+/// driver points the controller at whole pages.
+const NVME_DATA_AT: usize = 4096;
 const SECTOR: usize = 512;
 /// How long a request waits for its reply before it is an I/O error.
 pub(super) const REPLY_TIMEOUT_MS: u64 = 30_000;
@@ -128,9 +141,17 @@ struct Link {
     /// The slots whose request gave up before its answer came, one bit each:
     /// taken until that answer does, and then free ([`Link::release`]).
     abandoned: AtomicU32,
-    /// The `reqid` each slot waits for, and what came back for it.
+    /// The `reqid` each slot waits for, and what came back for it: its
+    /// state, and the status the driver sent.
     expect: [AtomicU32; SLOTS],
     answers: [AtomicU8; SLOTS],
+    statuses: [AtomicI64; SLOTS],
+    /// The other slots of an NVMe command's run, by its first slot: taken
+    /// and given back with it, a late answer included.
+    tails: [AtomicU32; SLOTS],
+    /// The NVMe namespace the driver passes commands through to, or 0 for
+    /// a driver that takes no [`OP_NVME`].
+    nsid: u32,
     /// The task asleep on each slot's answer, if any.
     wakers: [lock::Mutex<Option<Waker>>; SLOTS],
     /// And where the thread that waits for it without sleeping is parked
@@ -237,6 +258,18 @@ pub(super) fn pick_slots(free: u32, want: usize) -> u32 {
     take
 }
 
+/// `n` free slots in a row of the `slots` in `free`, the lowest such run:
+/// its bits.
+pub(super) fn pick_run(free: u32, slots: usize, n: usize) -> Option<u32> {
+    if n == 0 || n > slots {
+        return None;
+    }
+    let mask = ((1u64 << n) - 1) as u32;
+    (0..=slots - n)
+        .map(|at| mask << at)
+        .find(|&run| free & run == run)
+}
+
 /// The reply's `(reqid, status)`.
 pub(super) fn decode(m: &[u8; BLOCK_MSG]) -> (u32, i64) {
     let reqid = u32::from_ne_bytes(m[4..8].try_into().unwrap());
@@ -307,7 +340,7 @@ struct Part {
 }
 
 impl Link {
-    fn new(fifo: Arc<Fifo>, window: Arc<VmObject>, sectors: u64) -> ZxResult<Self> {
+    fn new(fifo: Arc<Fifo>, window: Arc<VmObject>, sectors: u64, nsid: u32) -> ZxResult<Self> {
         let (slots, slot_len) = cut_window(window.len()).ok_or(ZxError::INVALID_ARGS)?;
         if sectors == 0 {
             return Err(ZxError::INVALID_ARGS);
@@ -324,6 +357,9 @@ impl Link {
             abandoned: AtomicU32::new(0),
             expect: [const { AtomicU32::new(0) }; SLOTS],
             answers: [const { AtomicU8::new(PENDING) }; SLOTS],
+            statuses: [const { AtomicI64::new(0) }; SLOTS],
+            tails: [const { AtomicU32::new(0) }; SLOTS],
+            nsid,
             wakers: [const { lock::Mutex::new(None) }; SLOTS],
             parked: [const { KickSlot::new() }; SLOTS],
             dead: AtomicBool::new(false),
@@ -378,6 +414,7 @@ impl Link {
                 continue;
             }
             let answer = if status == 0 { ANSWERED } else { FAILED };
+            self.statuses[slot].store(status, Ordering::Release);
             // SeqCst, and then whoever is parked for it: the thread this
             // answers may not be the one that read it (see `KickSlot`).
             self.answers[slot].store(answer, Ordering::SeqCst);
@@ -389,7 +426,8 @@ impl Link {
             if self.abandoned.load(Ordering::SeqCst) & bit != 0
                 && self.abandoned.fetch_and(!bit, Ordering::SeqCst) & bit != 0
             {
-                self.free.fetch_or(bit, Ordering::AcqRel);
+                let tail = self.tails[slot].swap(0, Ordering::AcqRel);
+                self.free.fetch_or(bit | tail, Ordering::AcqRel);
                 continue;
             }
             self.parked[slot].kick();
@@ -542,7 +580,7 @@ impl Link {
         for p in parts {
             let bit = 1 << p.slot;
             if self.answers[p.slot].load(Ordering::Acquire) != PENDING {
-                back |= bit;
+                back |= bit | self.tails[p.slot].swap(0, Ordering::AcqRel);
                 continue;
             }
             // Say it is given up, then look again: an answer `pump` put down
@@ -551,7 +589,7 @@ impl Link {
             if self.answers[p.slot].load(Ordering::SeqCst) != PENDING
                 && self.abandoned.fetch_and(!bit, Ordering::SeqCst) & bit != 0
             {
-                back |= bit;
+                back |= bit | self.tails[p.slot].swap(0, Ordering::AcqRel);
             }
         }
         self.free.fetch_or(back, Ordering::AcqRel);
@@ -649,6 +687,131 @@ impl Link {
             return Err(DeviceError::IoError);
         }
         Ok((part, deadline))
+    }
+
+    /// `n` free slots in a row, waiting for them while there are none: an
+    /// NVMe command's run. The bits of the run.
+    ///
+    /// The wait gives the task's turn away and does not keep its thread:
+    /// the slots it waits for may be held by requests of the same thread --
+    /// an io_uring worker's, with a ring's worth of commands out at once --
+    /// which free them only when they run. A wait that kept the thread
+    /// waited for them until its deadline.
+    async fn claim_run(&self, n: usize, deadline: u64) -> Option<u32> {
+        let mut turns = 0u32;
+        loop {
+            let free = self.free.load(Ordering::Acquire);
+            if let Some(take) = pick_run(free, self.slots, n) {
+                if self
+                    .free
+                    .compare_exchange(free, free & !take, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    return Some(take);
+                }
+                continue;
+            }
+            if self.dead.load(Ordering::Acquire) || now_ms() > deadline {
+                return None;
+            }
+            if self.pump() == 0 {
+                turns = turns.saturating_add(1);
+                if turns < 64 {
+                    kernel_hal::thread::yield_now().await;
+                } else {
+                    let soon = kernel_hal::timer::timer_now() + Duration::from_micros(500);
+                    kernel_hal::thread::sleep_until(soon).await;
+                }
+            }
+        }
+    }
+
+    /// The most data an NVMe command carries on this link.
+    fn nvme_max_data(&self) -> usize {
+        (self.slots * self.slot_len).saturating_sub(NVME_DATA_AT)
+    }
+
+    /// Pass `cmd` through to the driver's controller, `data` going to it
+    /// and coming back as its opcode says, the task asleep meanwhile.
+    async fn nvme_async(&self, cmd: NvmeCommand, data: &mut [u8]) -> DeviceResult<NvmeAnswer> {
+        if self.nsid == 0 {
+            return Err(DeviceError::NotSupported);
+        }
+        if data.len() > self.nvme_max_data() {
+            return Err(DeviceError::InvalidParam);
+        }
+        let n = (NVME_DATA_AT + data.len()).div_ceil(self.slot_len);
+        let deadline = now_ms() + REPLY_TIMEOUT_MS;
+        let run = self
+            .claim_run(n, deadline)
+            .await
+            .ok_or(DeviceError::IoError)?;
+        let slot = run.trailing_zeros() as usize;
+        self.tails[slot].store(run & !(1 << slot), Ordering::Release);
+        let part = [Part {
+            slot,
+            at: 0,
+            len: 0,
+        }];
+        let off = slot * self.slot_len;
+        let mut entry = [0u8; 64];
+        for (i, w) in cmd.dw.iter().enumerate() {
+            entry[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut staged = self.window.write(off, &entry);
+        if staged.is_ok() && cmd.data_out() && !data.is_empty() {
+            staged = self.window.write(off + NVME_DATA_AT, data);
+        }
+        if let Err(e) = staged {
+            warn!("served disk: writing the window: {e:?}");
+            self.answers[slot].store(FAILED, Ordering::Release);
+            self.release(&part);
+            return Err(DeviceError::IoError);
+        }
+        let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = (seq << SLOT_BITS) | slot as u32;
+        self.expect[slot].store(id, Ordering::Release);
+        self.statuses[slot].store(0, Ordering::Release);
+        self.answers[slot].store(PENDING, Ordering::Release);
+        let m = encode(OP_NVME, id, data.len() as u32, off as u32, cmd.admin as u64);
+        if let Err(sent) = self.send(&m, 1, deadline) {
+            self.unsend(&part, sent);
+            return Err(DeviceError::IoError);
+        }
+        let answered = self.sleep_on(&part, deadline).await;
+        let status = self.statuses[slot].load(Ordering::Acquire);
+        let r = match answered {
+            Ok(()) => Ok(0u16),
+            Err(_) if self.answers[slot].load(Ordering::Acquire) != FAILED => {
+                Err(DeviceError::IoError)
+            }
+            Err(_) if status > 0 => Ok(status as u16),
+            Err(_) if status == ZxError::NOT_SUPPORTED as i64 => Err(DeviceError::NotSupported),
+            Err(_)
+                if status == ZxError::INVALID_ARGS as i64
+                    || status == ZxError::OUT_OF_RANGE as i64 =>
+            {
+                Err(DeviceError::InvalidParam)
+            }
+            Err(_) => Err(DeviceError::IoError),
+        };
+        let r = r.and_then(|status| {
+            let mut back = [0u8; 8];
+            self.window
+                .read(off, &mut back)
+                .map_err(|_| DeviceError::IoError)?;
+            if cmd.data_in() && !data.is_empty() {
+                self.window
+                    .read(off + NVME_DATA_AT, data)
+                    .map_err(|_| DeviceError::IoError)?;
+            }
+            Ok(NvmeAnswer {
+                status,
+                result: u64::from_le_bytes(back),
+            })
+        });
+        self.release(&part);
+        r
     }
 
     /// Ask the driver to flush the device, and wait until it has.
@@ -1415,6 +1578,25 @@ impl BlockScheme for ServedDisk {
         Some(link.slots * link.slot_len)
     }
 
+    fn nvme_nsid(&self) -> Option<u32> {
+        let nsid = self.link().nsid;
+        (nsid != 0).then_some(nsid)
+    }
+
+    fn nvme_max_data(&self) -> usize {
+        self.link().nvme_max_data()
+    }
+
+    /// Not made again with the next driver when this one dies under it, as
+    /// a read or a write is: a command may not be one to make twice.
+    fn nvme_passthru<'a>(&'a self, cmd: NvmeCommand, data: &'a mut [u8]) -> Option<NvmeFuture<'a>> {
+        self.nvme_nsid()?;
+        Some(Box::pin(async move {
+            let link = self.link();
+            link.nvme_async(cmd, data).await
+        }))
+    }
+
     fn flush(&self) -> DeviceResult {
         // The driver answers a write once the device has taken it, which
         // with a write cache is before it is on the disk: this is what puts
@@ -1570,7 +1752,11 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let _ = proc.remove_handle(args[0] as u32);
     let _ = proc.remove_handle(args[1] as u32);
     let (fifo, window) = (fifo?, window?);
-    let link = Arc::new(Link::new(fifo.clone(), window, args[2] as u64)?);
+    // `args[3]`: which of the device's disks this is in its low half, and in
+    // its high half the NVMe namespace the driver passes commands through
+    // to (0 for a driver that does not).
+    let nsid = (args[3] as u64 >> 32) as u32;
+    let link = Arc::new(Link::new(fifo.clone(), window, args[2] as u64, nsid)?);
     // Who serves it, to tell a disk pulled out from a driver that died: the
     // first leaves the driver running, and then nothing is coming back for
     // this disk.
@@ -1586,7 +1772,7 @@ pub(super) fn block_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     // does not say (every driver did until this existed), and the disk is
     // served all the same: it has a name, not an identity.
     let maker_model = read_maker_model(args[4], args[5])?;
-    let unit = args[3];
+    let unit = args[3] & 0xffff_ffff;
     let device = DISK_KINDS.iter().find_map(|(kind, _)| {
         super::device_claim::held_by(proc, kind).map(|index| (*kind, index, unit))
     });
@@ -1694,6 +1880,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn una_orden_nvme_toma_huecos_seguidos_y_los_mas_bajos() {
+        assert_eq!(pick_run(0b1111, 4, 2), Some(0b0011));
+        assert_eq!(pick_run(0b1101, 4, 2), Some(0b1100));
+        assert_eq!(pick_run(0b0101, 4, 2), None, "libres, pero no seguidos");
+        assert_eq!(pick_run(0b1111, 4, 4), Some(0b1111));
+        assert_eq!(pick_run(0xffff, 16, 16), Some(0xffff));
+        assert_eq!(pick_run(0b1111, 4, 5), None, "más que la ventana");
+        assert_eq!(pick_run(0b1111, 4, 0), None);
+        // Un hueco libre más allá de los que tiene la ventana no cuenta.
+        assert_eq!(pick_run(0b1_1000, 4, 2), None);
+    }
+
+    #[test]
     fn el_nombre_que_da_el_driver_son_dos_mitades_y_nada_mas() {
         let got = parse_maker_model("SanDisk\0Ultra").unwrap().unwrap();
         assert_eq!(got, ("SanDisk".into(), "Ultra".into()));
@@ -1750,7 +1949,10 @@ mod tests {
     fn link(sectors: u64) -> (Arc<Link>, Arc<Fifo>) {
         let (ours, drivers) = Fifo::create(SLOTS, BLOCK_MSG);
         let window = VmObject::new_paged(SLOTS);
-        (Arc::new(Link::new(ours, window, sectors).unwrap()), drivers)
+        (
+            Arc::new(Link::new(ours, window, sectors, 0).unwrap()),
+            drivers,
+        )
     }
 
     #[test]

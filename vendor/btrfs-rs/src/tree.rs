@@ -392,6 +392,16 @@ impl<'a> Tree<'a> {
         self.vol.write_block(bytenr, b)
     }
 
+    /// A new tree of one empty leaf, owned by `tree`: its root block. The
+    /// caller records it in the root tree.
+    pub fn new_empty_tree(&mut self, tree: u64, generation: u64) -> Result<u64> {
+        let bytenr = self
+            .alloc
+            .alloc_tree_block(tree, 0, self.meta_flags(tree))?;
+        self.write_leaf(tree, bytenr, generation, &[])?;
+        Ok(bytenr)
+    }
+
     fn write_node(
         &mut self,
         tree: u64,

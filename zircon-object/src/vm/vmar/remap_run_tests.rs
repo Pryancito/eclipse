@@ -304,7 +304,13 @@ fn shared_anonymous_memory_grown_past_its_object_faults_out_of_range() {
     let vmo = VmObject::new_paged(2);
     vmo.set_share_on_fork();
     let addr = vmar
-        .map(None, vmo.clone(), 0, 2 * PAGE_SIZE, MMUFlags::READ | MMUFlags::WRITE)
+        .map(
+            None,
+            vmo.clone(),
+            0,
+            2 * PAGE_SIZE,
+            MMUFlags::READ | MMUFlags::WRITE,
+        )
         .unwrap();
     vmo.write(PAGE_SIZE, b"b").unwrap();
     let moved = vmar
@@ -314,5 +320,7 @@ fn shared_anonymous_memory_grown_past_its_object_faults_out_of_range() {
         vmar.handle_page_fault(moved + 2 * PAGE_SIZE, MMUFlags::READ),
         Err(ZxError::OUT_OF_RANGE)
     );
-    assert!(vmar.handle_page_fault(moved + PAGE_SIZE, MMUFlags::READ).is_ok());
+    assert!(vmar
+        .handle_page_fault(moved + PAGE_SIZE, MMUFlags::READ)
+        .is_ok());
 }

@@ -13,6 +13,7 @@ use crate::error::{LxError, LxResult};
 use crate::process::{
     Credentials, LinuxProcess, ACCESS_EXEC, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH,
 };
+use alloc::string::String;
 use alloc::sync::Arc;
 use rcore_fs::vfs::{FileType, FsError, INode, Metadata, Search, Walked};
 use zircon_object::object::KernelObject;
@@ -83,6 +84,22 @@ impl LinuxProcess {
         self.get_file_like(fd)?
             .downcast_arc::<super::File>()
             .map_err(|_| not_a_file)
+    }
+
+    /// The directory a walk relative to `dirfd` starts in, and the path it
+    /// goes by: the file's, or the root of the mount an `fsmount(2)`
+    /// descriptor stands for (made then, if it is not yet). `ENOTDIR` for
+    /// any other descriptor (`path_init`).
+    pub fn dir_of_fd(&self, dirfd: FileDesc) -> LxResult<(Arc<dyn INode>, String)> {
+        let file = self.get_file_like(dirfd)?;
+        let file = match file.downcast_arc::<super::File>() {
+            Ok(file) => return Ok((file.inode(), file.path().clone())),
+            Err(other) => other,
+        };
+        match file.downcast_arc::<super::mount_fd::DetachedMount>() {
+            Ok(mount) => mount.dir(self),
+            Err(_) => Err(LxError::ENOTDIR),
+        }
     }
 
     /// The descriptor `fd` as `fdget` hands it out: an `O_PATH` descriptor

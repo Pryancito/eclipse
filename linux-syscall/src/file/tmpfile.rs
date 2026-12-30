@@ -67,8 +67,13 @@ impl Syscall<'_> {
         if linux_object::fs::path_is_read_only(&at) {
             return Err(LxError::EROFS);
         }
+        // tmpfs, btrfs, and an overlay, whose upper layer makes it
+        // (`ovl_tmpfile`).
         let ftype = dir.fs().info().ftype;
-        if ftype != rcore_fs::vfs::TMPFS_MAGIC && ftype != rcore_fs::vfs::BTRFS_SUPER_MAGIC {
+        if ftype != rcore_fs::vfs::TMPFS_MAGIC
+            && ftype != rcore_fs::vfs::BTRFS_SUPER_MAGIC
+            && ftype != linux_object::fs::overlayfs::OVERLAYFS_SUPER_MAGIC
+        {
             return Err(LxError::EOPNOTSUPP);
         }
         let name = alloc::format!(".#tmpfile.{}", NEXT.fetch_add(1, Ordering::Relaxed));

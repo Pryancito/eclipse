@@ -255,6 +255,27 @@ const BASE_TIMESLICE_NS: u64 = 20_000_000;
 /// Timeslice for `SCHED_RR` tasks: 100 ms, matching Linux's default RR quantum.
 const RR_TIMESLICE_NS: u64 = 100_000_000;
 
+/// The `SCHED_RR` quantum now, `kernel.sched_rr_timeslice_ms`.
+static RR_TIMESLICE: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(RR_TIMESLICE_NS);
+
+/// The `SCHED_RR` quantum in nanoseconds: what `sched_rr_get_interval`
+/// reports and what the tick gives a round-robin thread.
+pub fn rr_timeslice_ns() -> u64 {
+    RR_TIMESLICE.load(Ordering::Relaxed)
+}
+
+/// `sched_rr_handler`: a positive number of milliseconds is the new
+/// quantum; zero or less puts back the default (`RR_TIMESLICE`).
+pub fn set_rr_timeslice_ms(ms: i64) {
+    let ns = if ms <= 0 {
+        RR_TIMESLICE_NS
+    } else {
+        (ms as u64).saturating_mul(1_000_000)
+    };
+    RR_TIMESLICE.store(ns, Ordering::Relaxed);
+}
+
 /// The longest a `SCHED_FIFO` thread runs before the tick takes the CPU
 /// from it: Linux's real-time throttling, `sched_rt_runtime_us` (950 ms of
 /// every second). Never sliced at all, two FIFO busy loops on a two-CPU
@@ -735,8 +756,17 @@ struct ThreadInner {
     suspend_count: usize,
     /// The waker of task when suspending.
     waker: Option<Waker>,
-    /// A token used to kill blocking thread
-    killer: Option<Sender<()>>,
+    /// The tokens that kill the thread's blocking waits, one for each
+    /// [`Thread::blocking_run`] in progress. More than one runs at a time on
+    /// a thread that serves several waits at once (an io_uring worker): a
+    /// single slot let each new wait drop the one before's token, and a
+    /// dropped token is a kill (`STOP`, ESRCH) for the wait that held it.
+    killers: alloc::vec::Vec<(u64, Sender<()>)>,
+    /// Names the next wait's entry in `killers`.
+    kill_seq: u64,
+    /// The state the first of the waits in `killers` found the thread in,
+    /// put back when the last of them ends.
+    blocked_from: Option<ThreadState>,
     /// Thread state
     ///
     /// NOTE: This variable will never be `Suspended`. On suspended, the
@@ -1307,7 +1337,7 @@ impl Thread {
     fn timeslice_ns(&self) -> u64 {
         match self.sched_policy() {
             SCHED_FIFO => u64::MAX,
-            SCHED_RR => RR_TIMESLICE_NS,
+            SCHED_RR => rr_timeslice_ns(),
             SCHED_IDLE => MIN_TIMESLICE_NS,
             _ => {
                 let w = nice_to_weight(self.sched_nice()) as u64;
@@ -1421,7 +1451,11 @@ impl Thread {
                 // Already dying: only the killer, and only for a kill.
                 (
                     None,
-                    if killed { inner.killer.take() } else { None },
+                    if killed {
+                        core::mem::take(&mut inner.killers)
+                    } else {
+                        alloc::vec::Vec::new()
+                    },
                     false,
                     false,
                 )
@@ -1445,13 +1479,18 @@ impl Thread {
                 }
                 inner.change_state(ThreadState::Dying, &self.base);
                 // For a blocking thread, the killer is what gets it out.
-                (inner.waker.take(), inner.killer.take(), true, never_started)
+                (
+                    inner.waker.take(),
+                    core::mem::take(&mut inner.killers),
+                    true,
+                    never_started,
+                )
             }
         };
         if let Some(waker) = waker {
             waker.wake_by_ref();
         }
-        if let Some(killer) = killer {
+        for (_, killer) in killer {
             // It's ok to ignore the error since the other end could be closed
             killer.send(()).ok();
         }
@@ -1942,27 +1981,32 @@ impl CurrentThread {
         F: Future<Output = FT> + Unpin,
         FT: IntoResult<T>,
     {
-        let (old_state, killed) = {
+        let (id, killed) = {
             let mut inner = self.lock_inner();
             if inner.state() == ThreadState::Dying {
                 return Err(ZxError::STOP);
             }
+            // Kept between waits (`swap_remove` keeps the capacity): only a
+            // thread's first wait, or its first second-at-once, allocates.
+            if inner.killers.try_reserve(1).is_err() {
+                return Err(ZxError::NO_MEMORY);
+            }
             let (sender, receiver) = channel();
-            inner.killer = Some(sender);
-            let old_state = inner.state;
+            let id = inner.kill_seq;
+            inner.kill_seq = id.wrapping_add(1);
+            inner.killers.push((id, sender));
+            if inner.blocked_from.is_none() {
+                inner.blocked_from = Some(inner.state);
+            }
             inner.change_state(state, &self.base);
-            (old_state, receiver)
+            (id, receiver)
         };
         // Put back on every way out, a drop of this future in mid-wait
         // included: a caller that races the wait against something else
         // (`interruptible()` around a Zircon syscall made through the Linux
         // gateway) drops it when the other side wins, and the thread was
         // left in `state` for good, with a killer nobody would answer.
-        let _restore = BlockingRunRestore {
-            thread: self,
-            state,
-            old_state,
-        };
+        let _restore = BlockingRunRestore { thread: self, id };
         let mut future = future.fuse();
         let ret = if let Some(cancel_token) = cancel_token {
             select_biased! {
@@ -2111,38 +2155,48 @@ impl CurrentThread {
                 return Err(ZxError::STOP);
             }
             let (sender, receiver) = channel::<()>();
-            inner.killer = Some(sender);
-            receiver
+            let id = inner.kill_seq;
+            inner.kill_seq = id.wrapping_add(1);
+            inner.killers.push((id, sender));
+            (id, receiver)
         };
-        select_biased! {
+        let (id, killed) = killed;
+        let ret = select_biased! {
             ret = future.fuse() => ret.into_result(),
             _ = killed.fuse() => Err(ZxError::STOP),
+        };
+        let mut inner = self.lock_inner();
+        if let Some(i) = inner.killers.iter().position(|(k, _)| *k == id) {
+            inner.killers.swap_remove(i);
         }
+        ret
     }
 }
 
-/// What [`Thread::blocking_run`] undoes when it ends, however it ends: the
-/// killer goes, and the thread is back in the state it was in before the
-/// wait, unless it started dying meanwhile.
+/// What [`Thread::blocking_run`] undoes when it ends, however it ends: its
+/// killer goes, and once no other wait is left the thread is back in the
+/// state it was in before the first, unless it started dying meanwhile.
 struct BlockingRunRestore<'a> {
     thread: &'a Thread,
-    state: ThreadState,
-    old_state: ThreadState,
+    id: u64,
 }
 
 impl Drop for BlockingRunRestore<'_> {
     fn drop(&mut self) {
         let mut inner = self.thread.lock_inner();
-        inner.killer = None;
+        if let Some(i) = inner.killers.iter().position(|(id, _)| *id == self.id) {
+            inner.killers.swap_remove(i);
+        }
+        if !inner.killers.is_empty() {
+            return;
+        }
+        let Some(old_state) = inner.blocked_from.take() else {
+            return;
+        };
         if inner.state() == ThreadState::Dying {
             return;
         }
-        // Only the wait's own state is put back: a drop is no place to
-        // panic, and anything else is a change this wait did not make.
-        debug_assert_eq!(inner.state, self.state);
-        if inner.state == self.state {
-            inner.change_state(self.old_state, &self.thread.base);
-        }
+        inner.change_state(old_state, &self.thread.base);
     }
 }
 

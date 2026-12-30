@@ -105,7 +105,8 @@ impl Acl {
 
     /// `posix_acl_valid`: one owner, one group and one other entry, a mask
     /// when there is any named entry, tags in ascending order and the ids of
-    /// each named kind strictly ascending.
+    /// each named kind ascending. The same id twice is taken, as Linux takes
+    /// it (gVisor `SetACLNonUniqueID`).
     fn valid(&self) -> Result<(), AclError> {
         let mut state = USER_OBJ;
         let mut last_id: Option<u32> = None;
@@ -114,7 +115,7 @@ impl Acl {
             match e.tag {
                 USER_OBJ if state == USER_OBJ => state = USER,
                 USER if state == USER => {
-                    if last_id.is_some_and(|l| e.id <= l) {
+                    if last_id.is_some_and(|l| e.id < l) {
                         return Err(AclError::Invalid);
                     }
                     last_id = Some(e.id);
@@ -125,7 +126,7 @@ impl Acl {
                     last_id = None;
                 }
                 GROUP if state == GROUP => {
-                    if last_id.is_some_and(|l| e.id <= l) {
+                    if last_id.is_some_and(|l| e.id < l) {
                         return Err(AclError::Invalid);
                     }
                     last_id = Some(e.id);
@@ -222,6 +223,25 @@ impl Acl {
     /// directory's default ACL and the mode it asked for (no umask).
     pub fn create_mode(&self, asked: u16) -> u16 {
         self.mode_bits() & asked & 0o777
+    }
+
+    /// The ACL as an idmapped mount shows it (`make_vfsuid` of each named
+    /// entry); an id the mount does not map matches nobody.
+    pub fn through(&self, map: &super::idmap::MntIdmap) -> Acl {
+        use crate::process::IdKind;
+        Acl(self
+            .0
+            .iter()
+            .map(|e| {
+                let kind = match e.tag {
+                    USER => Some(IdKind::Uid),
+                    GROUP => Some(IdKind::Gid),
+                    _ => None,
+                };
+                let id = kind.map_or(e.id, |k| map.to_vfs(k, e.id).unwrap_or(u32::MAX));
+                Entry { id, ..*e }
+            })
+            .collect())
     }
 
     /// `posix_acl_permission`, after the owner (who gets the mode's owner

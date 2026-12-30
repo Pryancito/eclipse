@@ -15,7 +15,7 @@ fn a_process(pid: u64) -> Arc<Process> {
 }
 
 fn read(pid: u64, name: &str) -> String {
-    let file = ProcPidDirINode { pid }.find(name).unwrap();
+    let file = ProcPidDirINode::new(pid).find(name).unwrap();
     let mut buf = alloc::vec![0u8; 16384];
     let len = file.read_at(0, &mut buf).unwrap();
     String::from_utf8(buf[..len].to_vec()).unwrap()
@@ -24,7 +24,7 @@ fn read(pid: u64, name: &str) -> String {
 #[test]
 fn every_process_lists_both_files_for_anyone_to_read() {
     let proc = a_process(49_561);
-    let dir = ProcPidDirINode { pid: proc.id() };
+    let dir = ProcPidDirINode::new(proc.id());
     let names = ProcPidDirINode::entries();
     for name in ["mounts", "mountinfo"] {
         assert!(names.contains(&name), "{} is not listed", name);
@@ -49,11 +49,11 @@ fn a_zombie_and_a_leader_gone_first_cannot_open_them() {
     let child = Process::fork_from(&parent).unwrap();
     let pid = child.id();
     let _thread = Thread::create_linux(&child).unwrap();
-    assert!(ProcPidDirINode { pid }.find("mounts").is_ok());
+    assert!(ProcPidDirINode::new(pid).find("mounts").is_ok());
     child.exit(0);
     for name in ["mounts", "mountinfo"] {
         assert_eq!(
-            ProcPidDirINode { pid }.find(name).err(),
+            ProcPidDirINode::new(pid).find(name).err(),
             Some(FsError::InvalidParam),
             "a zombie's {name}"
         );
@@ -66,7 +66,7 @@ fn a_zombie_and_a_leader_gone_first_cannot_open_them() {
     leader.terminate_abandoned();
     for name in ["mounts", "mountinfo"] {
         assert_eq!(
-            ProcPidDirINode { pid: proc.id() }.find(name).err(),
+            ProcPidDirINode::new(proc.id()).find(name).err(),
             Some(FsError::InvalidParam),
             "{name} with its leader gone"
         );
@@ -83,7 +83,7 @@ fn the_mount_files_count_their_content_and_nothing_else_does() {
     // quiet the way Linux's `mounts_poll` keeps it, and be absent for every
     // other file so those keep the level-and-rearm rule.
     let proc = a_process(49_569);
-    let dir = ProcPidDirINode { pid: proc.id() };
+    let dir = ProcPidDirINode::new(proc.id());
     for name in ["mounts", "mountinfo"] {
         let file = dir.find(name).unwrap();
         assert!(mount_table_seq(&*file).is_some(), "{}", name);

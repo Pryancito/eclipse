@@ -67,6 +67,9 @@ impl IdMapFile {
 fn fs_error(e: LxError) -> FsError {
     match e {
         LxError::EINVAL => FsError::InvalidParam,
+        // `map_write` and `proc_setgroups_write` refuse with `EPERM`, which
+        // LTP userns03 checks; it came out as `EACCES`.
+        LxError::EPERM => FsError::NotPermitted,
         _ => FsError::NoPermission,
     }
 }
@@ -79,6 +82,14 @@ impl INode for IdMapFile {
         let n = (bytes.len() - start).min(buf.len());
         buf[..n].copy_from_slice(&bytes[start..start + n]);
         Ok(n)
+    }
+
+    /// `O_TRUNC` of `fopen(path, "w")`, which is how LTP's `SAFE_FILE_PRINTF`
+    /// and most programs write a map: in Linux `proc_setattr` takes the size
+    /// change and does nothing with it. The default (`ENOSYS`) failed the
+    /// open, and every test that maps ids in a new user namespace with it.
+    fn resize(&self, _len: usize) -> Result<()> {
+        Ok(())
     }
 
     /// Only from the start, all of it in one `write` (`map_write` refuses a
@@ -97,7 +108,7 @@ impl INode for IdMapFile {
         let admin = creds.ns_capable(&ns, CAP_SYS_ADMIN);
         if self.which == 2 {
             if !admin {
-                return Err(FsError::NoPermission);
+                return Err(FsError::NotPermitted);
             }
             ns.write_setgroups(text).map_err(fs_error)?;
             return Ok(buf.len());
@@ -118,13 +129,6 @@ impl INode for IdMapFile {
         )
         .map_err(fs_error)?;
         Ok(buf.len())
-    }
-
-    /// `O_TRUNC` does nothing to a proc file (`proc_notify_change` sets no
-    /// size): `fopen(path, "w")`, which LTP's `tst_setup_netns` uses, opens
-    /// these as it does any other.
-    fn resize(&self, _len: usize) -> Result<()> {
-        Ok(())
     }
 
     fn poll(&self) -> Result<PollStatus> {

@@ -19,6 +19,7 @@
 //! is not a `File` (a pipe) and one that is not open at all.
 
 use super::*;
+use crate::file::seek::seek_data_hole_generic;
 use crate::on_a_thread::on_a_thread;
 use alloc::boxed::Box;
 use alloc::string::String;

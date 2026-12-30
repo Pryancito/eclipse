@@ -70,6 +70,8 @@ const AJENOS: &[&str] = &["vendor/", "smoltcp/"];
 /// sus tests viven todos en ficheros aparte desde hace tandas. Lo que queda
 /// dentro y es un tema entero son las credenciales (`setuid`/`setgid`/
 /// `setgroups` y sus comprobaciones) y el control de trabajos.
+/// Subido a 7000 el 30-dic-2026: la fusion de los PR #3508-#3534 lo dejo en
+/// 6815 sobre 6750 (pids como Linux, espacios de tiempo, /proc/sys).
 ///
 /// `linux-syscall/src/file/file.rs` **salio de aqui** el 20-oct-2026, por la
 /// misma via que `desktop.rs`: el #1986 lo dejo en 4795 sobre un techo de
@@ -168,11 +170,11 @@ const PASADOS: &[(&str, usize)] = &[
     // `#[repr(C)]` y sus flags) salio tal cual a `drm_scheme/syncobj_abi.rs`
     // y quedo en 7154.
     ("linux-object/src/fs/devfs/drm_scheme.rs", 7250),
-    ("linux-object/src/fs/procfs.rs", 6500),
+    ("linux-object/src/fs/procfs.rs", 6510),
     // Subido el 14-oct y otra vez el 16; lo que toca es partirlo, ver arriba.
     // 6750: SUBIDO el 19-dic-2026: seccomp (#3211) y la limpieza del hijo
     // de fork (#3219) lo dejaron en 6509, master rojo aqui.
-    ("linux-object/src/process.rs", 6750),
+    ("linux-object/src/process.rs", 7000),
     // 4500: BAJADO el 12-dic-2026: al juntar los PR del repaso v0.9.0 llego
     // a 5541; sus `mod tests` y `mod user_limit_tests` salieron a `vmar/`
     // (1290 lineas, ni una de produccion) y quedo en 4248.

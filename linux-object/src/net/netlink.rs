@@ -2,6 +2,7 @@
 
 use super::socket_address::*;
 use crate::fs::{OpenFlags, PollEvents, PollStatus};
+use crate::net::get_net_device;
 use crate::{
     error::{LxError, LxResult},
     fs::FileLike,
@@ -14,7 +15,6 @@ use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core::{mem::size_of, slice};
-use kernel_hal::net::get_net_device;
 use kernel_hal::thread;
 use lock::Mutex;
 use zcore_drivers::scheme::RouteInfo;
@@ -367,6 +367,7 @@ impl Socket for NetlinkSocketState {
                     NetlinkMessageType::NewLink | NetlinkMessageType::SetLink
                 )
                 && !crate::net::netns::current().is_initial()
+                && ns_net_devices().iter().all(|iface| iface.is_loopback())
             {
                 push_ack(&mut buffer, header, reply_pid, 0);
                 continue;
@@ -374,6 +375,22 @@ impl Socket for NetlinkSocketState {
             match message_type {
                 NetlinkMessageType::GetLink => {
                     let ifaces = ns_net_devices();
+                    // A request for one (no `NLM_F_DUMP`) by `IFLA_IFNAME`
+                    // answers that one, or `ENODEV` (`rtnl_getlink`).
+                    let one_named = (!header.nlmsg_flags.contains(NetlinkMessageFlags::ROOT))
+                        .then(|| {
+                            link_name(
+                                data,
+                                size_of::<NetlinkMessageHeader>() + size_of::<IfaceInfoMsg>(),
+                            )
+                        })
+                        .flatten();
+                    if let Some(name) = &one_named {
+                        if !ifaces.iter().any(|iface| iface.get_ifname() == *name) {
+                            push_ack(&mut buffer, header, reply_pid, errno::ENODEV);
+                            continue;
+                        }
+                    }
                     info!("Netlink GetLink: found {} interfaces", ifaces.len());
                     for (i, iface) in ifaces.iter().enumerate() {
                         let mut msg = Vec::new();
@@ -406,6 +423,12 @@ impl Socket for NetlinkSocketState {
                                 .map_or(0, |m| m.ifi_index)
                         };
                         if wanted > 0 && wanted != (i as i32) + 1 {
+                            continue;
+                        }
+                        if one_named
+                            .as_ref()
+                            .is_some_and(|name| *name != iface.get_ifname())
+                        {
                             continue;
                         }
 
@@ -1523,21 +1546,23 @@ const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 
 /// The interface a link request names: by `ifi_index`, or by `IFLA_IFNAME`
-/// when that is 0. The errno when there is none.
+/// when that is 0, among the caller's namespace's. The errno when there is
+/// none.
 fn find_link(data: &[u8]) -> Result<alloc::sync::Arc<dyn zcore_drivers::scheme::NetScheme>, i32> {
     let off = size_of::<NetlinkMessageHeader>();
     let msg: IfaceInfoMsg = read_struct(data, off).ok_or(errno::EINVAL)?;
     if msg.ifi_index > 0 {
-        let iface =
-            crate::net::iface_by_linux_ifindex(msg.ifi_index as u32).map_err(|_| errno::ENODEV)?;
-        if !iface.is_loopback() && !crate::net::netns::current().is_initial() {
-            return Err(errno::ENODEV);
-        }
-        return Ok(iface);
+        return crate::net::iface_by_linux_ifindex(msg.ifi_index as u32).map_err(|_| errno::ENODEV);
     }
+    let name = link_name(data, off + size_of::<IfaceInfoMsg>()).ok_or(errno::ENODEV)?;
+    crate::net::iface_by_name(&name).map_err(|_| errno::ENODEV)
+}
+
+/// The `IFLA_IFNAME` of the attributes from `off` on, if they have one.
+fn link_name(data: &[u8], off: usize) -> Option<alloc::string::String> {
     let mut name: Option<alloc::string::String> = None;
-    for_each_rtattr(data, off + size_of::<IfaceInfoMsg>(), |t, payload| {
-        if t == IFLA_IFNAME {
+    for_each_rtattr(data, off, |t, payload| {
+        if t & NLA_TYPE_MASK == IFLA_IFNAME {
             let end = payload
                 .iter()
                 .position(|&b| b == 0)
@@ -1545,23 +1570,118 @@ fn find_link(data: &[u8]) -> Result<alloc::sync::Arc<dyn zcore_drivers::scheme::
             name = core::str::from_utf8(&payload[..end]).ok().map(Into::into);
         }
     });
-    let name = name.ok_or(errno::ENODEV)?;
-    let iface = crate::net::iface_by_name(&name).map_err(|_| errno::ENODEV)?;
-    if !iface.is_loopback() && !crate::net::netns::current().is_initial() {
-        return Err(errno::ENODEV);
-    }
-    Ok(iface)
+    name
 }
 
 /// The interfaces the caller's network namespace has: every one of the
-/// machine's in its own, only `lo` in another ([`crate::net::netns`]).
+/// machine's in its own; `lo` and the cards moved there in another
+/// ([`crate::net::netns`]).
 fn ns_net_devices() -> Vec<Arc<dyn zcore_drivers::scheme::NetScheme>> {
-    let all = get_net_device();
-    if crate::net::netns::current().is_initial() {
-        all
-    } else {
-        all.into_iter().filter(|i| i.is_loopback()).collect()
+    get_net_device()
+}
+
+/// `IFLA_LINK`, `IFLA_NET_NS_PID`, `IFLA_LINKINFO`, `IFLA_NET_NS_FD`.
+const IFLA_NET_NS_PID: u16 = 19;
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_NET_NS_FD: u16 = 28;
+/// `IFLA_INFO_KIND`, `IFLA_INFO_DATA`, and `VETH_INFO_PEER` in the data.
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const VETH_INFO_PEER: u16 = 1;
+/// The bits of an attribute's type that are its type (`NLA_TYPE_MASK`):
+/// a nested one may carry `NLA_F_NESTED`.
+const NLA_TYPE_MASK: u16 = 0x3fff;
+
+/// The namespace the attributes from `off` on move an interface to
+/// (`rtnl_link_get_net`): `Ok(None)` when they name none, `Err` when the
+/// one they name is not there.
+fn link_target_ns(
+    data: &[u8],
+    off: usize,
+) -> Result<Option<Arc<crate::net::netns::NetNamespace>>, i32> {
+    let mut asked: Option<Result<Arc<crate::net::netns::NetNamespace>, i32>> = None;
+    for_each_rtattr(data, off, |t, payload| {
+        let word = payload
+            .get(..4)
+            .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]));
+        match (t & NLA_TYPE_MASK, word) {
+            (IFLA_NET_NS_FD, Some(fd)) => {
+                asked = Some(crate::net::netns::from_fd(fd as i32).ok_or(errno::EINVAL))
+            }
+            (IFLA_NET_NS_PID, Some(pid)) => {
+                asked = Some(crate::net::netns::of_pid(pid).ok_or(errno::ESRCH))
+            }
+            _ => {}
+        }
+    });
+    asked.transpose()
+}
+
+/// `IFLA_LINKINFO`'s kind, and its data, when the attributes have one.
+fn link_info(data: &[u8], off: usize) -> Option<(alloc::string::String, Vec<u8>)> {
+    let mut info: Option<Vec<u8>> = None;
+    for_each_rtattr(data, off, |t, payload| {
+        if t & NLA_TYPE_MASK == IFLA_LINKINFO {
+            info = Some(payload.to_vec());
+        }
+    });
+    let info = info?;
+    let (mut kind, mut more) = (None, Vec::new());
+    for_each_rtattr(&info, 0, |t, payload| match t & NLA_TYPE_MASK {
+        IFLA_INFO_KIND => {
+            let end = payload
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(payload.len());
+            kind = core::str::from_utf8(&payload[..end]).ok().map(Into::into);
+        }
+        IFLA_INFO_DATA => more = payload.to_vec(),
+        _ => {}
+    });
+    Some((kind?, more))
+}
+
+/// `RTM_NEWLINK` with `NLM_F_CREATE` of a kind this kernel makes:
+/// `veth` (`veth_newlink`), its peer named by `VETH_INFO_PEER`, which is an
+/// `ifinfomsg` and attributes of its own. Both ends are made in the
+/// caller's namespace, and then each goes where its attributes say.
+fn new_link(data: &[u8], kind: &str, info: &[u8]) -> i32 {
+    if kind != "veth" {
+        return errno::EOPNOTSUPP;
     }
+    let off = size_of::<NetlinkMessageHeader>() + size_of::<IfaceInfoMsg>();
+    let mut peer: Option<Vec<u8>> = None;
+    for_each_rtattr(info, 0, |t, payload| {
+        if t & NLA_TYPE_MASK == VETH_INFO_PEER {
+            peer = Some(payload.to_vec());
+        }
+    });
+    let peer_attrs = size_of::<IfaceInfoMsg>();
+    let peer_name = peer.as_deref().and_then(|p| link_name(p, peer_attrs));
+    let (here, there) = match (
+        link_target_ns(data, off),
+        peer.as_deref()
+            .map_or(Ok(None), |p| link_target_ns(p, peer_attrs)),
+    ) {
+        (Ok(here), Ok(there)) => (here, there),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    let ns = crate::net::netns::current().card_id();
+    let to_here = here.as_ref().map_or(ns, |to| to.card_id());
+    let to_there = there.as_ref().map_or(ns, |to| to.card_id());
+    let name = link_name(data, off).unwrap_or_else(|| crate::net::veth::free_name(to_here, ""));
+    // Not the same as the first, which may have been free a moment ago.
+    let peer_name = peer_name.unwrap_or_else(|| crate::net::veth::free_name(to_there, &name));
+    let (a, b) = match crate::net::veth::make_pair(&name, &peer_name, ns, to_here, to_there) {
+        Ok(pair) => pair,
+        Err(e) => return e,
+    };
+    for (end, to) in [(a, to_here), (b, to_there)] {
+        if to != ns {
+            let _ = zcore_drivers::scheme::NetScheme::set_netns(&*end, to);
+        }
+    }
+    0
 }
 
 /// `RTM_NEWLINK` and `RTM_SETLINK` on an interface the machine has
@@ -1573,11 +1693,15 @@ fn change_link(data: &[u8], header: &NetlinkMessageHeader, new: bool) -> i32 {
     let Some(msg) = read_struct::<IfaceInfoMsg>(data, off) else {
         return errno::EINVAL;
     };
+    let attrs = off + size_of::<IfaceInfoMsg>();
     let iface = match find_link(data) {
         Ok(iface) => iface,
         Err(e) if new && header.nlmsg_flags.contains(NetlinkMessageFlags::CREATE) => {
             let _ = e;
-            return errno::EOPNOTSUPP;
+            return match link_info(data, attrs) {
+                Some((kind, info)) => new_link(data, &kind, &info),
+                None => errno::EOPNOTSUPP,
+            };
         }
         Err(e) => return e,
     };
@@ -1587,9 +1711,33 @@ fn change_link(data: &[u8], header: &NetlinkMessageHeader, new: bool) -> i32 {
     {
         return errno::EEXIST;
     }
+    // To another namespace (`do_setlink`'s `rtnl_link_get_net`): only a
+    // card that can move.
+    match link_target_ns(data, attrs) {
+        Ok(Some(to)) => {
+            if iface.is_loopback() {
+                return errno::EINVAL;
+            }
+            // `__dev_change_net_namespace`: a name the namespace has.
+            if iface.netns() != to.card_id()
+                && crate::net::veth::taken(&iface.get_ifname(), to.card_id())
+            {
+                return errno::EEXIST;
+            }
+            if let Err(e) = iface.set_netns(to.card_id()) {
+                return match e {
+                    zcore_drivers::DeviceError::NotSupported => errno::EINVAL,
+                    e => errno_del_driver(e),
+                };
+            }
+            return 0;
+        }
+        Ok(None) => {}
+        Err(e) => return e,
+    }
     // The `lo` of a namespace of its own is only its `IFF_UP`.
     let ns = crate::net::netns::current();
-    if !ns.is_initial() {
+    if !ns.is_initial() && iface.is_loopback() {
         if msg.ifi_flags != 0 || msg.ifi_change != 0 {
             let now = crate::net::iface_flags(&*iface, false);
             let wanted = if msg.ifi_change != 0 {

@@ -10,7 +10,7 @@ use rcore_fs_ramfs::RamFS;
 
 /// What the link `name` in `/proc/<pid>` points at.
 fn link(pid: u64, name: &str) -> Result<String> {
-    let inode = ProcPidDirINode { pid }.find(name)?;
+    let inode = ProcPidDirINode::new(pid).find(name)?;
     assert_eq!(inode.metadata()?.type_, FileType::SymLink);
     let mut buf = [0u8; 256];
     let len = inode.read_at(0, &mut buf)?;
@@ -42,7 +42,7 @@ fn cwd_and_root_are_the_process_s_and_cwd_says_when_it_has_gone() {
     assert_eq!(link(pid, "cwd").unwrap(), "/pcwd_a/d (deleted)");
 
     let listed: Vec<String> = (0..)
-        .map_while(|id| ProcPidDirINode { pid }.get_entry(id).ok())
+        .map_while(|id| ProcPidDirINode::new(pid).get_entry(id).ok())
         .collect();
     assert!(
         listed.iter().any(|n| n == "cwd") && listed.iter().any(|n| n == "root"),
@@ -68,7 +68,7 @@ fn a_zombie_has_neither() {
     drop(child);
 
     assert!(
-        ProcPidDirINode { pid }.find("stat").is_ok(),
+        ProcPidDirINode::new(pid).find("stat").is_ok(),
         "the zombie is there"
     );
     assert!(link(pid, "cwd").is_err());
@@ -104,7 +104,7 @@ fn cwd_follows_a_rename_and_leads_to_the_directory_even_once_it_has_gone() {
 
     top.unlink("e").unwrap();
     crate::fs::dcache_invalidate();
-    let held = ProcPidDirINode { pid }.find("cwd").unwrap();
+    let held = ProcPidDirINode::new(pid).find("cwd").unwrap();
     let (led_to, name) = held.jump().unwrap().unwrap();
     assert_eq!(
         led_to.metadata().unwrap().inode,

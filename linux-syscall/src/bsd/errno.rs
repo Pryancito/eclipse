@@ -99,6 +99,14 @@ pub fn lx_to_freebsd(err: LxError) -> i32 {
         LxError::ENOKEY => bsd::EACCES,
         LxError::ECANCELED => bsd::ECANCELED,
         LxError::EOWNERDEAD => bsd::EOWNERDEAD,
+        // Nor the key service's own (a key revoked, expired, refused):
+        // FreeBSD has no keyrings, and the answer is a refusal all the same.
+        LxError::EKEYEXPIRED | LxError::EKEYREVOKED | LxError::EKEYREJECTED => bsd::EACCES,
+        // Nor fs-verity's signature errors: a malformed signature is a bad
+        // message there too, a rejected one a file it may not use, and an
+        // algorithm with no code an operation it does not support.
+        LxError::EBADMSG => bsd::EBADMSG,
+        LxError::ENOPKG => bsd::EOPNOTSUPP,
         // The three NFS errors. Their FreeBSD numbers are 69, 70 and 71 --
         // and `nfsstat3`'s own NFS3ERR_DQUOT, _STALE and _REMOTE are 69, 70
         // and 71 as well, because the protocol took its status numbers from
@@ -136,6 +144,7 @@ pub fn lx_to_freebsd(err: LxError) -> i32 {
         LxError::ENETDOWN => bsd::ENETDOWN,
         LxError::ENETUNREACH => bsd::ENETUNREACH,
         LxError::ECONNRESET => bsd::ECONNRESET,
+        LxError::ECONNABORTED => bsd::ECONNABORTED,
         LxError::ENOBUFS => bsd::ENOBUFS,
         LxError::EISCONN => bsd::EISCONN,
         LxError::ENOTCONN => bsd::ENOTCONN,
@@ -237,6 +246,11 @@ mod tests {
         LxError::ENOKEY,
         LxError::ECANCELED,
         LxError::EOWNERDEAD,
+        LxError::EBADMSG,
+        LxError::EKEYEXPIRED,
+        LxError::EKEYREVOKED,
+        LxError::EKEYREJECTED,
+        LxError::ENOPKG,
     ];
 
     #[test]
@@ -330,6 +344,10 @@ mod tests {
                         | (LxError::EINVAL, LxError::EBADFD)
                         | (LxError::EUNDEF, LxError::EBADR)
                         | (LxError::EACCES, LxError::ENOKEY)
+                        | (LxError::EACCES, LxError::EKEYEXPIRED)
+                        | (LxError::EACCES, LxError::EKEYREVOKED)
+                        | (LxError::EACCES, LxError::EKEYREJECTED)
+                        | (LxError::EOPNOTSUPP, LxError::ENOPKG)
                         | (LxError::ENOEXEC, LxError::ELIBBAD)
                         | (LxError::ETIMEDOUT, LxError::ETIME)
                         | (LxError::ETIME, LxError::ETIMEDOUT)

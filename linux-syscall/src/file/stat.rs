@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::file::dir::AT_STATX_SYNC_TYPE;
-use linux_object::fs::vfs::{FileType, Metadata};
+use linux_object::fs::vfs::{FileType, INode, Metadata};
 
 /// `STATX__RESERVED`: the mask bit kept for a future `struct statx`
 /// extension, `EINVAL` to ask for.
@@ -52,7 +52,9 @@ impl Syscall<'_> {
         // `fstat` as `fstatat(fd, "", AT_EMPTY_PATH)`, so it failed for every
         // caller, Firefox's IPC channel checks among them.
         let proc = self.linux_process();
-        let mut meta = proc.get_file_like(fd)?.metadata()?;
+        let file_like = proc.get_file_like(fd)?;
+        linux_object::fs::fuse::refresh_file(&file_like)?;
+        let mut meta = file_like.metadata()?;
         proc.view_metadata(&mut meta);
         stat_ptr.write(meta.into())?;
         Ok(0)
@@ -107,13 +109,18 @@ impl Syscall<'_> {
         // it receives over its IPC channels.
         if flags.contains(AtFlags::EMPTY_PATH) && path.is_empty() {
             if dirfd == FileDesc::CWD {
-                Ok(proc.working_directory()?.0.metadata()?)
+                let inode = proc.working_directory()?.0;
+                linux_object::fs::fuse::refresh(&inode)?;
+                Ok(inode.metadata()?)
             } else {
-                proc.get_file_like(dirfd)?.metadata()
+                let file_like = proc.get_file_like(dirfd)?;
+                linux_object::fs::fuse::refresh_file(&file_like)?;
+                file_like.metadata()
             }
         } else {
             let inode = proc.lookup_inode_at(dirfd, path, follow)?;
             linux_object::fs::flush_before_stat(&inode);
+            linux_object::fs::fuse::refresh(&inode)?;
             Ok(inode.metadata()?)
         }
     }
@@ -142,12 +149,23 @@ impl Syscall<'_> {
         if mask & STATX__RESERVED != 0 || flags & AT_STATX_SYNC_TYPE == AT_STATX_SYNC_TYPE {
             return Err(LxError::EINVAL);
         }
+        // `AT_STATX_DONT_SYNC`: a FUSE file's attributes as the kernel has
+        // them, without asking the server again.
+        let dont_sync = flags & 0x4000 != 0;
+        let refresh = |inode: &Arc<dyn INode>| {
+            if dont_sync {
+                Ok(())
+            } else {
+                linux_object::fs::fuse::refresh(inode)
+            }
+        };
         let flags = at_flags(flags, STATX_FLAGS)?;
         let follow = !flags.contains(AtFlags::SYMLINK_NOFOLLOW);
         let proc = self.linux_process();
         let (meta, inode) = if flags.contains(AtFlags::EMPTY_PATH) && path.is_empty() {
             if dirfd == FileDesc::CWD {
                 let inode = proc.working_directory()?.0;
+                refresh(&inode)?;
                 (inode.metadata()?, Some(inode))
             } else {
                 // AT_EMPTY_PATH names the descriptor itself, whatever kind it
@@ -158,11 +176,15 @@ impl Syscall<'_> {
                     .downcast_arc::<linux_object::fs::File>()
                     .ok()
                     .map(|f| f.inode());
+                if let Some(inode) = &inode {
+                    refresh(inode)?;
+                }
                 (file_like.metadata()?, inode)
             }
         } else {
             let inode = proc.lookup_inode_at(dirfd, path, follow)?;
             linux_object::fs::flush_before_stat(&inode);
+            refresh(&inode)?;
             (inode.metadata()?, Some(inode))
         };
         let mut meta = meta;
@@ -183,9 +205,27 @@ impl Syscall<'_> {
             x.stx_btime.tv_nsec = t.nsec as u32;
             x.stx_mask |= 0x800; // STATX_BTIME
         }
+        // `STATX_ATTR_VERITY` too, on a filesystem that has verity.
         if let Some(fl) = inode.as_ref().and_then(|i| i.fs_flags()) {
-            x.stx_attributes |= (fl & 0x70) as u64;
+            let verity = linux_object::fs::FS_VERITY_FL;
+            x.stx_attributes |= (fl & (0x70 | verity)) as u64;
             x.stx_attributes_mask |= 0x70;
+            if inode
+                .as_ref()
+                .is_some_and(|i| linux_object::fs::btrfs_verity_target(i).is_some())
+            {
+                x.stx_attributes_mask |= verity as u64;
+            }
+        }
+        // `STATX_ATTR_MOUNT_ROOT`: whether this is the root of the mount
+        // the walk ended in.
+        x.stx_attributes_mask |= STATX_ATTR_MOUNT_ROOT;
+        let ino = x.stx_ino as usize;
+        if inode
+            .as_ref()
+            .is_some_and(|i| linux_object::fs::is_mount_root(i, ino))
+        {
+            x.stx_attributes |= STATX_ATTR_MOUNT_ROOT;
         }
         // `struct statx` is the same 256 bytes in both ABIs --- it was
         // designed that way --- but on i386 a `long long` is aligned to 4,
@@ -196,6 +236,9 @@ impl Syscall<'_> {
         Ok(0)
     }
 }
+
+/// `STATX_ATTR_MOUNT_ROOT`.
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 
 /// `struct timespec` as `struct stat` carries it.
 ///

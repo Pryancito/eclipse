@@ -23,6 +23,17 @@ pub const OP_READ: u32 = 1;
 pub const OP_WRITE: u32 = 2;
 /// What was written, onto the disk: no sectors, no data.
 pub const OP_FLUSH: u32 = 4;
+/// An NVMe command passed through to the controller, for a driver that
+/// told the kernel it takes them (`Backend::passthru`): `sectors` is the
+/// length of its data in bytes, `buf_off` where its run of the window
+/// starts, `sector` bit 0 the admin queue. The run holds the 64-byte
+/// submission entry at its start and the data [`NVME_DATA_AT`] in; the
+/// completion's dwords 0 and 1 go back where the entry was, and its status
+/// in the reply (positive), or a negative status for a command that never
+/// reached the controller (`loader/src/linux/block_serve.rs`).
+pub const OP_NVME: u32 = 5;
+/// Where an NVMe command's data starts in its run of the window.
+pub const NVME_DATA_AT: usize = PAGE;
 
 /// Messages the FIFO holds each way: one per request the kernel can have
 /// outstanding.
@@ -138,6 +149,13 @@ pub trait Backend {
     /// answered every one: `done[i]` says whether it did `ios[i]`. An error
     /// is the device gone, and ends the serving.
     fn run(&mut self, ios: &[Io], done: &mut [bool]) -> Result<(), Status>;
+    /// Answer an [`OP_NVME`] message, setting its status. An error is the
+    /// device gone, as for [`run`](Self::run). A disk that is no NVMe
+    /// namespace takes none.
+    fn passthru(&mut self, m: &mut Msg) -> Result<(), Status> {
+        m.status = Status::NOT_SUPPORTED.0 as i64;
+        Ok(())
+    }
 }
 
 impl Backend for Disk {
@@ -397,6 +415,36 @@ impl Disk {
     }
 }
 
+/// Answer every message of one read of the FIFO on `disk`, in the order
+/// they came: the requests between two NVMe commands as [`answer`] does,
+/// each command on its own. An error is the device gone.
+pub fn answer_all(disk: &mut impl Backend, msgs: &mut [Msg]) -> Result<(), Status> {
+    let (capacity, has_flush) = (disk.capacity(), disk.has_flush());
+    let mut failed = None;
+    let mut at = 0;
+    while at < msgs.len() && failed.is_none() {
+        if msgs[at].op == OP_NVME {
+            if let Err(status) = disk.passthru(&mut msgs[at]) {
+                failed = Some(status);
+            }
+            at += 1;
+            continue;
+        }
+        let end = (at..msgs.len())
+            .find(|&i| msgs[i].op == OP_NVME)
+            .unwrap_or(msgs.len());
+        answer(&mut msgs[at..end], capacity, has_flush, |ios, done| {
+            if failed.is_none() {
+                if let Err(status) = disk.run(ios, done) {
+                    failed = Some(status);
+                }
+            }
+        });
+        at = end;
+    }
+    failed.map_or(Ok(()), Err)
+}
+
 /// Wait for requests on `fifo` and read them: with `look`, a look that
 /// [`Hybrid::try_look`] has allowed, reading for a while first; then
 /// asleep.
@@ -470,16 +518,7 @@ pub fn serve(disk: &mut impl Backend, fifo: &Fifo<Msg>) -> Status {
             Ok(got) => got,
             Err(status) => return status,
         };
-        let (capacity, has_flush) = (disk.capacity(), disk.has_flush());
-        let mut failed = None;
-        answer(&mut msgs[..got], capacity, has_flush, |ios, done| {
-            if failed.is_none() {
-                if let Err(status) = disk.run(ios, done) {
-                    failed = Some(status);
-                }
-            }
-        });
-        if let Some(status) = failed {
+        if let Err(status) = answer_all(disk, &mut msgs[..got]) {
             return status;
         }
     }
@@ -515,6 +554,71 @@ mod tests {
             }
         });
         seen
+    }
+
+    /// A disk that says what it was asked, in order: `R`/`W` for the
+    /// requests of a batch, `N` for a command passed through.
+    struct Told(Vec<char>);
+
+    impl Backend for Told {
+        fn capacity(&self) -> u64 {
+            CAPACITY
+        }
+        fn has_flush(&self) -> bool {
+            true
+        }
+        fn run(&mut self, ios: &[Io], done: &mut [bool]) -> Result<(), Status> {
+            for (io, d) in ios.iter().zip(done.iter_mut()) {
+                self.0.push(if io.is_read() { 'R' } else { 'W' });
+                *d = true;
+            }
+            Ok(())
+        }
+        fn passthru(&mut self, m: &mut Msg) -> Result<(), Status> {
+            self.0.push('N');
+            m.status = 2;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_command_passed_through_keeps_its_place_among_the_requests() {
+        let mut disk = Told(Vec::new());
+        let mut msgs = [
+            msg(OP_READ, 0, 8, 0),
+            msg(OP_WRITE, 8, 8, 4096),
+            msg(OP_NVME, 0, 0, 8192),
+            msg(OP_READ, 16, 8, 0),
+            msg(OP_NVME, 0, 0, 0),
+        ];
+        answer_all(&mut disk, &mut msgs).unwrap();
+        assert_eq!(disk.0, ['R', 'W', 'N', 'R', 'N']);
+        let statuses: Vec<i64> = msgs.iter().map(|m| m.status).collect();
+        assert_eq!(statuses, [0, 0, 2, 0, 2]);
+    }
+
+    /// A disk with only the methods every one has.
+    struct Plain;
+
+    impl Backend for Plain {
+        fn capacity(&self) -> u64 {
+            CAPACITY
+        }
+        fn has_flush(&self) -> bool {
+            false
+        }
+        fn run(&mut self, _: &[Io], done: &mut [bool]) -> Result<(), Status> {
+            done.fill(true);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_disk_that_is_no_nvme_namespace_takes_no_command() {
+        let mut msgs = [msg(OP_NVME, 0, 0, 0), msg(OP_READ, 0, 8, 0)];
+        answer_all(&mut Plain, &mut msgs).unwrap();
+        assert_eq!(msgs[0].status, Status::NOT_SUPPORTED.0 as i64);
+        assert_eq!(msgs[1].status, 0);
     }
 
     #[test]

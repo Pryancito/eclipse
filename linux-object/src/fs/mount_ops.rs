@@ -27,6 +27,7 @@ use super::mount_state::{
     self, build_options_string, flags_read_only, MNT_DETACH, MNT_FORCE, MS_BIND, MS_MOVE,
     MS_PROPAGATION, MS_REC, MS_REMOUNT,
 };
+use super::propagation;
 use super::MountEntry;
 
 /// The mount table, the kernel's or one a test built.
@@ -183,9 +184,17 @@ fn opened_on(disk: &str, fstype: &str, read_only: bool) -> Option<Arc<dyn FileSy
         return None;
     }
     // One shut down (`FS_IOC_SHUTDOWN`) that something still holds takes
-    // nothing more: the new mount reads the disk afresh.
+    // nothing more: the new mount reads the disk afresh. Nor does one whose
+    // disk a mkfs or a btrfstune made another volume since.
     let fs = o.fs.upgrade().filter(|fs| !fs.is_shut_down())?;
-    o.mounts += 1;
+    drop(opened);
+    if !super::btrfs_mount::btrfs_still_on_disk(&fs) {
+        return None;
+    }
+    let mut opened = OPENED_DISKS.lock();
+    if let Some(o) = opened.iter_mut().find(|o| o.disk == disk) {
+        o.mounts += 1;
+    }
     Some(fs)
 }
 
@@ -278,10 +287,18 @@ pub(crate) fn open_filesystem(
     data: &str,
 ) -> LxResult<Arc<dyn FileSystem>> {
     match fstype {
+        // Linux's btrfs has no DAX: `dax` is an option it does not know
+        // (generic/470 then knows it cannot test MAP_SYNC on it).
+        "btrfs" if data.split(',').any(is_dax) => Err(LxError::EINVAL),
         "btrfs" => open_btrfs(&backend, read_only).map_err(LxError::from),
         "eclipsefs" => open_eclipsefs(&backend, read_only, data).map_err(LxError::from),
         _ => Err(LxError::ENODEV),
     }
+}
+
+/// `dax` or `dax=...`, a mount option.
+fn is_dax(option: &str) -> bool {
+    option.trim().split('=').next() == Some("dax")
 }
 
 /// Pseudo-filesystems the Eclipse kernel already provides (procfs at `/proc`,
@@ -304,6 +321,7 @@ const VIRTUAL_FSTYPES: &[&str] = &[
     "configfs",
     "tracefs",
     "fusectl",
+    "hugetlbfs",
 ];
 
 /// True for a [`VIRTUAL_FSTYPES`] pseudo-filesystem (case-insensitive).
@@ -316,7 +334,9 @@ pub(crate) fn is_virtual_fstype(fstype: &str) -> bool {
 /// Whether `fstype` is a filesystem type this kernel can mount
 /// (`get_fs_type`), for `fsopen(2)`.
 pub fn fstype_known(fstype: &str) -> bool {
-    is_virtual_fstype(fstype) || parse_fstype(fstype).is_ok()
+    is_virtual_fstype(fstype)
+        || parse_fstype(fstype).is_ok()
+        || fstype.eq_ignore_ascii_case("overlay")
 }
 
 /// The types a mount makes a new, empty filesystem of in the initial
@@ -352,6 +372,13 @@ pub(crate) fn prepare_fs(
     if !fs.updates_atime() {
         state.set_keeps_no_atime();
     }
+    // `sb->s_user_ns`: a filesystem made from inside a user namespace
+    // belongs to it.
+    if let Some(p) = crate::cgroup::current_process() {
+        if let Some(lp) = p.try_linux() {
+            super::idmap::note_owner(&fs, &lp.credentials().user_ns);
+        }
+    }
     let wrapped = wrap_fs(fs, state.clone());
     (wrapped, state)
 }
@@ -369,8 +396,20 @@ pub fn mount_fs(
     flags: usize,
     data: &str,
 ) -> LxResult<()> {
+    mount_fs_in(proc, mnt_ns::current(), source, target, fstype, flags, data)
+}
+
+/// [`mount_fs`] in the namespace `ns`.
+fn mount_fs_in(
+    proc: &LinuxProcess,
+    ns: Arc<MountNamespace>,
+    source: Option<&str>,
+    target: &str,
+    fstype: &str,
+    flags: usize,
+    data: &str,
+) -> LxResult<()> {
     let target_norm = normalize_target(target);
-    let ns = mnt_ns::current();
     // A process in a user namespace other than the machine's mounts only
     // what Linux marks `FS_USERNS_MOUNT` and this kernel can make: a tmpfs
     // and a devpts. procfs, sysfs and mqueue also need the pid, network or
@@ -392,19 +431,35 @@ pub fn mount_fs(
         if flags & MS_REC == 0 && super::has_locked_below(&ns.table().lock(), &source) {
             return Err(LxError::EINVAL);
         }
+        // `do_loopback`: `IS_MNT_UNBINDABLE(old)`.
+        if propagation::unbindable_at(&ns, &source) {
+            return Err(LxError::EINVAL);
+        }
+        // An nsfs file (`/proc/<pid>/ns/net` on `/run/netns/NAME`, what `ip
+        // netns add` does) is reached only through `/proc`, which is not in
+        // the tree: bound as the file it opens to, it holds its namespace
+        // as long as it is mounted, and opening the target opens it.
+        if let Some(state) = bind_nsfs(proc, &root, ns.table(), &source, &target_norm)? {
+            state.unlock_mount();
+            super::dcache::invalidate();
+            return Ok(());
+        }
+        let parent = propagation::shared_parent(&ns, &target_norm);
         let state = bind_from(&root, ns.table(), &source, &target_norm)?;
         state.unlock_mount();
         if flags & MS_REC != 0 {
             bind_submounts(&root, ns.table(), &source, &target_norm)?;
         }
+        if let Some(parent) = parent {
+            propagation::after_mount(&ns, &parent, &target_norm);
+        }
         super::dcache::invalidate();
         return Ok(());
     }
 
-    // `do_change_type`: a propagation type, which every mount here already
-    // has the only one of (see `mnt_ns`). The target has been looked up.
+    // `do_change_type`. The target has been looked up.
     if flags & MS_PROPAGATION != 0 {
-        return Ok(());
+        return propagation::change_type(&ns, &target_norm, flags);
     }
 
     // `do_move_mount_old`.
@@ -422,9 +477,25 @@ pub fn mount_fs(
         return Ok(());
     }
 
-    if let Some(done) =
-        cgroup_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data)
-    {
+    // What the new mount goes on, if that is shared: it is made on its
+    // peers and slaves too (`propagate_mnt`).
+    let parent = propagation::shared_parent(&ns, &target_norm);
+    let propagate = |done: LxResult<()>| {
+        if done.is_ok() {
+            if let Some(parent) = &parent {
+                propagation::after_mount(&ns, parent, &target_norm);
+            }
+        }
+        done
+    };
+
+    if let Some(done) = cgroup_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data) {
+        return done;
+    }
+    if let Some(done) = fuse_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data) {
+        return done;
+    }
+    if let Some(done) = fuse_mount::mount_ctl(&ns, source, &target_norm, fstype, flags, data) {
         return done;
     }
 
@@ -437,15 +508,21 @@ pub fn mount_fs(
             .ns_capable(proc.pid_ns().user_ns(), crate::process::CAP_SYS_ADMIN)
     };
     let userns_mountable = match fstype {
-        "tmpfs" | "ramfs" | "devpts" => true,
+        "tmpfs" | "ramfs" | "devpts" | "overlay" => true,
         "proc" => owns_pid_ns(),
         _ => false,
     };
     if in_user_ns && !userns_mountable {
         return Err(LxError::EPERM);
     }
+    if let Some(done) = overlay_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data) {
+        if done.is_ok() {
+            super::dcache::invalidate();
+        }
+        return done;
+    }
     if !ns.is_initial() && is_virtual_fstype(fstype) {
-        mount_pseudo_in(
+        propagate(mount_pseudo_in(
             &ns,
             proc,
             source.unwrap_or("none"),
@@ -453,7 +530,7 @@ pub fn mount_fs(
             fstype,
             flags,
             data,
-        )?;
+        ))?;
         super::dcache::invalidate();
         return Ok(());
     }
@@ -481,12 +558,20 @@ pub fn mount_fs(
     // `/proc` does not have, is a mount of its own too.
     let new_proc =
         fstype == "proc" && (target_norm != "/proc" || super::procfs::ViewOptions::wanted(data));
+    // A sysfs anywhere but `/sys` is a mount of its own over the same
+    // tree, so what is mounted inside it stays its own (gVisor's
+    // LockedMountStopsOverlayOfSysfs puts a tmpfs on `<it>/kernel`).
+    let new_sysfs = fstype == "sysfs" && target_norm != "/sys";
+    // A hugetlbfs is always one of its own (its files are huge pages).
+    let new_huge = fstype.eq_ignore_ascii_case("hugetlbfs");
     if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
         || new_devpts
-        || new_proc)
+        || new_proc
+        || new_sysfs
+        || new_huge)
         && resolve_in(&ns, &target_norm).is_ok()
     {
-        mount_pseudo_in(
+        propagate(mount_pseudo_in(
             &ns,
             proc,
             source.unwrap_or("none"),
@@ -494,7 +579,7 @@ pub fn mount_fs(
             fstype,
             flags,
             data,
-        )?;
+        ))?;
         super::dcache::invalidate();
         return Ok(());
     }
@@ -558,6 +643,13 @@ pub fn mount_fs(
     }
 
     let source_inode = proc.lookup_inode(source)?;
+    // A disk a device-mapper table sits on is held by it: `EBUSY`, as
+    // Linux's exclusive claim answers.
+    if let Ok(m) = source_inode.metadata() {
+        if m.type_ == FileType::BlockDevice && super::dm::claimed(m.rdev) {
+            return Err(LxError::EBUSY);
+        }
+    }
     // btrfs and EclipseFS are served by a process (`eclipse-btrfs`,
     // `eclipse-eclipsefs`) too. ENODEV is the helper saying the kernel's
     // own code is the volume's: no helper, a volume its server does not
@@ -596,6 +688,11 @@ pub fn mount_fs(
             fs
         }
     };
+    let fs = if fstype == "btrfs" {
+        super::btrfs_subvol_mount::subvol_view(fs, data)?
+    } else {
+        fs
+    };
     let (fs, state) = prepare_fs(fs, flags, data);
     mount_node.mount(fs).map_err(LxError::from)?;
     let opts = build_options_string(flags, data);
@@ -603,6 +700,7 @@ pub fn mount_fs(
         &mut ns.table().lock(),
         super::new_mount_entry(source, &target_norm, fstype, &opts, Some(state)),
     );
+    propagate(Ok(()))?;
     super::dcache::invalidate();
     // A filesystem on a device, mounted after boot: a USB stick, a card, an
     // external disk, a loop image. hunter queues it for an antivirus scan
@@ -933,8 +1031,22 @@ fn bind_from(
     source: &str,
     target: &str,
 ) -> LxResult<Arc<mount_state::MountState>> {
+    bind_between(root, table, source, root, table, target)
+}
+
+/// [`bind_from`] of `source` of the tree under `src_root`, whose lines are
+/// `src_table`, at `target` of the tree under `root` with the table `table`:
+/// `open_tree(OPEN_TREE_CLONE)` copies into a namespace of its own.
+fn bind_between(
+    src_root: &Arc<MNode>,
+    src_table: &Table,
+    source: &str,
+    root: &Arc<MNode>,
+    table: &Table,
+    target: &str,
+) -> LxResult<Arc<mount_state::MountState>> {
     let mount_node = resolve_from(root, target)?;
-    let source_node = resolve_from(root, source)?;
+    let source_node = resolve_from(src_root, source)?;
     // A directory on a directory, or a file that is not one on another
     // (`/dev/null` bound on a file of a sandbox's `/dev`): `mount` refuses a
     // mix with ENOTDIR, as `graft_tree` does.
@@ -949,7 +1061,7 @@ fn bind_from(
     // `mnt_devname`, keeps the superblock and roots the mount at the dentry.
     // Asked before anything is mounted, and with the table let go again: a
     // mount takes the tree first and the table after it.
-    let origin = super::origin_in(&table.lock(), source);
+    let origin = super::origin_in(&src_table.lock(), source);
     let (origin, fstype, fs_root, opts) = origin.unwrap_or_else(|| {
         (
             String::from(source),
@@ -966,13 +1078,16 @@ fn bind_from(
     // otherwise.
     if let Some(from) = super::mount_at(
         source,
-        table
+        src_table
             .lock()
             .iter()
             .map(|m| (m.target.as_str(), m.state.clone())),
     ) {
         state.take_atime_from(&from);
         state.take_locks_from(&from);
+        // `clone_mnt`: a bind of a shared mount is its peer, and one of a
+        // slave a slave of the same master.
+        state.set_propagation(from.shared(), from.master(), false);
     }
     let fs = wrap_fs_at(
         source_node.backing_fs(),
@@ -986,6 +1101,40 @@ fn bind_from(
     };
     super::record_mount(&mut table.lock(), entry);
     Ok(state)
+}
+
+/// [`bind_from`] for a source that is an nsfs file reached through `/proc`
+/// (`Ok(None)` for any other): the file itself is what is mounted on the
+/// target, a file too.
+fn bind_nsfs(
+    proc: &crate::process::LinuxProcess,
+    root: &Arc<MNode>,
+    table: &Table,
+    source: &str,
+    target: &str,
+) -> LxResult<Option<Arc<mount_state::MountState>>> {
+    if !source.starts_with("/proc/") {
+        return Ok(None);
+    }
+    let Ok(inode) = proc.lookup_inode(source) else {
+        return Ok(None);
+    };
+    if super::nsfs_target(&inode).is_none() {
+        return Ok(None);
+    }
+    let mount_node = resolve_from(root, target)?;
+    if mount_node.metadata()?.type_ == FileType::Dir {
+        return Err(LxError::ENOTDIR);
+    }
+    let state = Arc::new(mount_state::MountState::from_options(0, "rw"));
+    let fs = wrap_fs_at(inode.fs(), inode, state.clone());
+    mount_node.mount(fs).map_err(LxError::from)?;
+    let entry = MountEntry {
+        root: String::from(source),
+        ..super::new_mount_entry("nsfs", target, "nsfs", "rw", Some(state.clone()))
+    };
+    super::record_mount(&mut table.lock(), entry);
+    Ok(Some(state))
 }
 
 /// `mount --move source target`, on the tree under `root` and the table
@@ -1042,15 +1191,25 @@ pub fn umount_fs(target: &str, flags: usize) -> LxResult<()> {
     }
     let target_cg = normalize_target(target);
     let _detach = cgroup_mount::Detaching::at(&ns, &target_cg);
+    // What goes, and the shared mount it is on: it goes from that one's
+    // peers and slaves too (`propagate_umount`).
+    let shared = propagation::before_umount(&ns, &target_cg);
+    let propagate = || {
+        if let Some((gone, parent)) = &shared {
+            propagation::after_umount(gone, parent);
+        }
+    };
     if !ns.is_initial() {
         // The filesystems of a namespace's copies are still mounted where
         // they were copied from, and are synced there: a copy is taken off
         // its tree and nothing else (`umount_tree` drops a reference).
         detach_from(&root, ns.table(), target, flags)?;
+        propagate();
         super::dcache::invalidate();
         return Ok(());
     }
     umount_from(&root, ns.table(), target, flags)?;
+    propagate();
     // A path found through the filesystem that went is not one now.
     super::dcache::invalidate();
     super::served::unmounted(&normalize_target(target));
@@ -1173,6 +1332,312 @@ fn exe_busy(root: &Arc<MNode>, target: &str, flags: usize) -> LxResult<()> {
     Ok(())
 }
 
+/// The atime bits of a `mount(2)` flag word: one of them says the mode.
+const MS_ATIME: usize =
+    mount_state::MS_NOATIME | mount_state::MS_STRICTATIME | mount_state::MS_RELATIME;
+
+/// `mount_setattr(2)` of the mount at `target` (and with `recursive` of every
+/// mount under it): the flags in `clear` taken off and those in `set` put on,
+/// as `mount(2)` bits (`clear` with any atime bit clears the atime mode, and
+/// `set` then says the new one), and then the propagation type, if one is
+/// asked (`MS_SHARED` and the rest, 0 for none).
+///
+/// `target` must be where a mount is (`EINVAL`), as `do_mount_setattr` asks
+/// `path->dentry == path->mnt->mnt_root`. Nothing changes unless every mount
+/// may take it: a flag the namespace was handed locked stays (`EPERM`).
+pub fn mount_setattr(
+    target: &str,
+    set: usize,
+    clear: usize,
+    propagation: usize,
+    recursive: bool,
+) -> LxResult<()> {
+    mount_setattr_in(
+        &mnt_ns::current(),
+        target,
+        set,
+        clear,
+        propagation,
+        recursive,
+    )
+}
+
+/// [`mount_setattr`] of the mount at `target` of `ns`: a tree nowhere yet
+/// is changed in the namespace of its own it has until then.
+pub fn mount_setattr_in(
+    ns: &Arc<MountNamespace>,
+    target: &str,
+    set: usize,
+    clear: usize,
+    propagation: usize,
+    recursive: bool,
+) -> LxResult<()> {
+    let target = normalize_target(target);
+    {
+        let mut table = ns.table().lock();
+        let top = table
+            .iter()
+            .rposition(|m| m.target == target)
+            .ok_or(LxError::EINVAL)?;
+        let mut picked = alloc::vec![top];
+        if recursive {
+            picked.extend(table.iter().enumerate().filter_map(|(i, m)| {
+                (m.target != target && super::path_is_under(&m.target, &target)).then_some(i)
+            }));
+        }
+        let new_flags = |m: &MountEntry| {
+            let clear = match clear & MS_ATIME {
+                0 => clear,
+                _ => clear | MS_ATIME,
+            };
+            let mut flags = m.state.ms_flags() & !clear;
+            if set & MS_ATIME != 0 || clear & MS_ATIME != 0 {
+                flags &= !MS_ATIME;
+            }
+            flags | set
+        };
+        // `mount_setattr_prepare`: all or none.
+        for &i in &picked {
+            if !table[i].state.remount_permitted(new_flags(&table[i]), "") {
+                return Err(LxError::EPERM);
+            }
+            // `mnt_hold_writers`: a mount with a file open for writing is
+            // not made read-only.
+            let state = &table[i].state;
+            if new_flags(&table[i]) & mount_state::MS_RDONLY != 0
+                && !state.is_read_only()
+                && state.has_writers()
+            {
+                return Err(LxError::EBUSY);
+            }
+        }
+        if set != 0 || clear != 0 {
+            for &i in &picked {
+                let flags = new_flags(&table[i]);
+                let m = &mut table[i];
+                // The filesystem's own words stay: only the mount's change.
+                let own: Vec<&str> = m
+                    .options
+                    .split(',')
+                    .filter(|w| !is_mount_flag_word(w))
+                    .collect();
+                let data = own.join(",");
+                m.state.apply_options(flags, "");
+                m.options = m.state.line(&build_options_string(flags, &data));
+            }
+            super::mount_event();
+        }
+    }
+    if propagation != 0 {
+        let rec = if recursive { MS_REC } else { 0 };
+        propagation::change_type(ns, &target, propagation | rec)?;
+    }
+    super::dcache::invalidate();
+    Ok(())
+}
+
+/// Whether `word` of a mount's line is one of the mount's own flags, which
+/// `mount_setattr` rewrites, and not the filesystem's.
+fn is_mount_flag_word(word: &str) -> bool {
+    matches!(
+        word,
+        "rw" | "ro"
+            | "nosuid"
+            | "nodev"
+            | "noexec"
+            | "noatime"
+            | "relatime"
+            | "strictatime"
+            | "nodiratime"
+            | "nosymfollow"
+    ) || word.is_empty()
+}
+
+/// A new mount of `fstype` made nowhere yet: what `fsmount(2)` hands back
+/// once it is used as a directory (`openat(fsmfd, ...)`), before
+/// `move_mount` puts it anywhere. It is made in a namespace of its own
+/// that nobody else finds, as Linux makes it in an anonymous one, and taken
+/// off it again; `None` where the mount is not one this can hold (a
+/// filesystem served by a process, which only its helper mounts, or a line
+/// of the table with nothing under it).
+pub fn build_detached(
+    proc: &LinuxProcess,
+    source: Option<&str>,
+    fstype: &str,
+    flags: usize,
+    data: &str,
+) -> LxResult<Option<Arc<super::mount_fd::Built>>> {
+    let anon = {
+        let ns = mnt_ns::current();
+        MountNamespace::anonymous(ns.user_ns().clone(), &ns)
+    };
+    mount_fs_in(proc, anon.clone(), source, "/", fstype, flags, data)?;
+    let Some(base) = anon.root() else {
+        return Ok(None);
+    };
+    let backed = anon
+        .table()
+        .lock()
+        .iter()
+        .any(|m| m.target == "/" && m.backed);
+    if !backed {
+        return Ok(None);
+    }
+    let mount = match base.detach_mounted() {
+        Ok(mount) => mount,
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(super::mount_fd::Built::new(mount, anon)))
+}
+
+/// `open_tree(OPEN_TREE_CLONE)`: a copy of the mount at `path` (with
+/// `recursive`, of every mount under it too) made nowhere, in a namespace
+/// of its own, as `copy_tree` makes it in an anonymous one. `path` may be
+/// in another tree nowhere yet ([`super::mount_fd::kept_path`]), which only
+/// the namespace that made that one may copy from. The copy is private
+/// (`CL_PRIVATE`): what is mounted later where it came from is not seen in
+/// it.
+pub fn clone_tree(path: &str, recursive: bool) -> LxResult<Arc<super::mount_fd::Built>> {
+    let cur = mnt_ns::current();
+    let (src_root, src_ns, source) = match super::mount_fd::in_tree(path) {
+        Some((built, below)) => {
+            if !built.made_in(&cur) || built.is_attached() {
+                return Err(LxError::EINVAL);
+            }
+            (built.root_node(), built.ns.clone(), below)
+        }
+        // `__do_loopback`: `check_mnt(old)`, the mount is in the caller's
+        // namespace.
+        None if super::mount_fd::is_detached_path(path) => return Err(LxError::EINVAL),
+        None => (
+            cur.root().ok_or(LxError::EINVAL)?,
+            cur.clone(),
+            normalize_target(path),
+        ),
+    };
+    if propagation::unbindable_at(&src_ns, &source) {
+        return Err(LxError::EINVAL);
+    }
+    if !recursive && super::has_locked_below(&src_ns.table().lock(), &source) {
+        return Err(LxError::EINVAL);
+    }
+    let anon = MountNamespace::anonymous(cur.user_ns().clone(), &cur);
+    let root = anon.root().ok_or(LxError::EINVAL)?;
+    let state = bind_between(&src_root, src_ns.table(), &source, &root, anon.table(), "/")?;
+    state.unlock_mount();
+    if recursive {
+        // Under the copy, not under the empty root it is on.
+        let top = super::mount_fd::top_of(root.clone());
+        bind_submounts_between(&src_root, src_ns.table(), &source, &top, anon.table(), "/")?;
+    }
+    for m in anon.table().lock().iter() {
+        m.state.set_propagation(0, 0, false);
+    }
+    let mount = root.detach_mounted().map_err(LxError::from)?;
+    Ok(super::mount_fd::Built::new(mount, anon))
+}
+
+/// Put `built` ([`build_detached`], [`clone_tree`]) at `target`, as
+/// `move_mount` does with a mount that is nowhere: the files opened in it
+/// are in it still, and find their way up from where it now is. `target`
+/// is in the caller's namespace, or in another tree nowhere yet the caller
+/// made ([`super::mount_fd::kept_path`]), which then takes this one along
+/// when it goes somewhere.
+pub fn attach_detached(built: &super::mount_fd::Built, target: &str) -> LxResult<()> {
+    let cur = mnt_ns::current();
+    if !built.made_in(&cur) {
+        return Err(LxError::EINVAL);
+    }
+    let (ns, root, target_norm) = match super::mount_fd::in_tree(target) {
+        Some((onto, below)) => {
+            if core::ptr::eq(onto.as_ref(), built) || !onto.made_in(&cur) || onto.is_attached() {
+                return Err(LxError::EINVAL);
+            }
+            (onto.ns.clone(), onto.root_node(), normalize_target(&below))
+        }
+        None if super::mount_fd::is_detached_path(target) => return Err(LxError::EINVAL),
+        None => (
+            cur.clone(),
+            cur.root().ok_or(LxError::EINVAL)?,
+            normalize_target(target),
+        ),
+    };
+    let node = resolve_from(&root, &target_norm)?;
+    let parent = match ns.is_anonymous() {
+        true => None,
+        false => propagation::shared_parent(&ns, &target_norm),
+    };
+    let mount = built.take_mount().ok_or(LxError::EINVAL)?;
+    if let Err(e) = node.attach(mount.clone()) {
+        built.put_back(mount);
+        return Err(e.into());
+    }
+    // Its lines go along, named from where it is now.
+    let lines: Vec<MountEntry> = core::mem::take(&mut *built.ns.table().lock());
+    {
+        let mut table = ns.table().lock();
+        for m in lines {
+            let to = match (target_norm.as_str(), m.target.as_str()) {
+                (to, "/") => String::from(to),
+                ("/", below) => String::from(below),
+                (to, below) => alloc::format!("{}{}", to, below),
+            };
+            super::record_mount(&mut table, MountEntry { target: to, ..m });
+        }
+    }
+    if let Some(parent) = parent {
+        propagation::after_mount(&ns, &parent, &target_norm);
+    }
+    let named = match super::mount_fd::in_tree(target) {
+        Some(_) => String::from(target),
+        None => target_norm,
+    };
+    super::mount_fd::note_attached(built.id, &named);
+    super::mount_event();
+    super::dcache::invalidate();
+    Ok(())
+}
+
+/// A copy of the mount `new` of `from_ns` made at `at` in `to_ns` by
+/// propagation: the same filesystem from the same root, with flags of its
+/// own, in the peer group `shared` and a slave of `master`.
+pub(super) fn mount_copy_of(
+    from_ns: &MountNamespace,
+    new: &MountEntry,
+    to_ns: &MountNamespace,
+    at: &str,
+    shared: u32,
+    master: u32,
+) -> LxResult<()> {
+    let state = if new.backed {
+        let inner = resolve_in(from_ns, &new.target)?.vfs().inner_fs();
+        let (fs, state) = match super::flagged_fs::copy_with_own_state(&inner) {
+            Some((copy, _, state)) => (copy, state),
+            None => (inner, Arc::new(new.state.duplicate())),
+        };
+        resolve_in(to_ns, at)?.mount(fs).map_err(LxError::from)?;
+        state
+    } else {
+        Arc::new(new.state.duplicate())
+    };
+    state.set_propagation(shared, master, false);
+    let entry = MountEntry {
+        id: super::mountinfo::next_id(),
+        target: String::from(at),
+        state,
+        ..new.clone()
+    };
+    super::record_mount(&mut to_ns.table().lock(), entry);
+    Ok(())
+}
+
+/// The top mount at `at` in `ns` taken off, by propagation: its filesystem
+/// went down where the unmount was asked.
+pub(super) fn detach_in(ns: &MountNamespace, at: &str) -> LxResult<()> {
+    let root = ns.root().ok_or(LxError::EINVAL)?;
+    detach_from(&root, ns.table(), at, 0)
+}
+
 fn detach_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> LxResult<()> {
     let target = normalize_target(target);
     // `can_umount`: a locked mount goes only with its parent.
@@ -1246,6 +1711,10 @@ fn mount_pseudo_in(
             Some(Arc::new(super::procfs::ProcViewFS::new(inner, opts)))
         }
         "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
+        "hugetlbfs" => Some(super::hugetlbfs::HugeFs::new(
+            &super::hugetlbfs::Options::parse(data)?,
+            owner,
+        )),
         "devpts" => Some(super::dev_pts_fs(data, owner)?),
         _ => None,
     };
@@ -1325,7 +1794,20 @@ fn tmpfs_size(value: &str) -> Option<usize> {
 /// each goes on the copy of the one it was on (`copy_tree`). A mount the
 /// kernel only records (a line) is copied as a line.
 fn bind_submounts(root: &Arc<MNode>, table: &Table, source: &str, target: &str) -> LxResult<()> {
-    let mut below: Vec<String> = table
+    bind_submounts_between(root, table, source, root, table, target)
+}
+
+/// [`bind_submounts`] from one tree into another ([`bind_between`]).
+fn bind_submounts_between(
+    src_root: &Arc<MNode>,
+    src_table: &Table,
+    source: &str,
+    root: &Arc<MNode>,
+    table: &Table,
+    target: &str,
+) -> LxResult<()> {
+    let same = core::ptr::eq(src_table, table);
+    let mut below: Vec<String> = src_table
         .lock()
         .iter()
         .filter(|m| m.target != source && super::path_is_under(&m.target, source))
@@ -1341,23 +1823,28 @@ fn bind_submounts(root: &Arc<MNode>, table: &Table, source: &str, target: &str) 
         let to = normalize_target(&alloc::format!("{}{}", target.trim_end_matches('/'), rest));
         // A bind of `/` at `/newroot` has `/newroot` itself below `/`: what
         // is being made is not copied into itself.
-        if super::path_is_under(&at, target) {
+        if same && super::path_is_under(&at, target) {
             continue;
         }
         // Every line at the place: the tree has a mount there if any of them
         // is one (init's `mount -t devtmpfs dev /dev` is a line over the
         // kernel's devfs), and the lines over it are copied as lines.
-        let here: Vec<MountEntry> = table
+        let here: Vec<MountEntry> = src_table
             .lock()
             .iter()
             .filter(|m| m.target == at)
             .cloned()
             .collect();
+        // `copy_tree` with `CL_COPY_UNBINDABLE` unset: an unbindable mount
+        // and what is under it are left out.
+        if here.iter().any(|m| m.state.is_unbindable()) {
+            continue;
+        }
         if here.iter().any(|m| m.backed) {
             // A place the copy has nothing at (a mount on a directory the
             // filesystem under the bind does not have) is left out, where
             // Linux's copy hangs on a dentry no path reaches.
-            match bind_from(root, table, &at, &to) {
+            match bind_between(src_root, src_table, &at, root, table, &to) {
                 Ok(_) => {}
                 Err(LxError::ENOENT) | Err(LxError::ENOTDIR) => continue,
                 Err(e) => return Err(e),
@@ -1400,13 +1887,37 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
                 .into_iter()
                 .chain(holder.mounted_inner_fs())
                 .collect();
-            super::file::writeback::before_umount(&fss, flags & MNT_FORCE != 0)?;
-            if flags & MNT_FORCE != 0 {
-                holder.force_umount()
-            } else {
-                holder.umount()
+            // The path cache pins the inodes it found, and those are what
+            // keeps a file's cache from going with the mount: drop it now,
+            // not at its next use, or the filesystem (and the disk it
+            // holds: a mapped device could not be removed) outlives the
+            // umount until memory runs short.
+            super::dcache::forget_where(&|_| true);
+            // A write that the device refuses is lost, and the mount goes
+            // all the same: Linux's `generic_shutdown_super` cannot fail, and
+            // a disk that answers EIO (a dm-error or dm-flakey table, a disk
+            // that died) must not keep its filesystem mounted for good
+            // (generic/475, 484, 753).
+            if let Err(e) = super::file::writeback::before_umount(&fss, false) {
+                warn!("umount {}: writeback failed ({:?}), lost", target, e);
+                super::file::writeback::before_umount(&fss, true)?;
             }
-            .map_err(LxError::from)?;
+            let devs: Vec<usize> = fss
+                .iter()
+                .filter_map(|fs| fs.root_inode().metadata().ok().map(|m| m.dev))
+                .collect();
+            let gone = match flags & MNT_FORCE != 0 {
+                true => holder.force_umount(),
+                false => holder.umount(),
+            };
+            if let Err(e) = gone {
+                warn!("umount {}: sync failed ({:?}), lost", target, e);
+                holder.force_umount().map_err(LxError::from)?;
+            }
+            for dev in devs {
+                super::inotify::registry::unmounted(dev);
+            }
+            super::file::writeback::forget_unmounted(&fss);
             // A lazy unmount leaves the filesystem to what holds it, and a
             // mount of the disk meanwhile finds it, as `sget` finds a live
             // superblock.
@@ -1847,8 +2358,10 @@ mod move_tests {
 }
 
 mod cgroup_mount;
+mod fuse_mount;
 #[cfg(test)]
 mod mount_tree_tests;
+mod overlay_mount;
 
 #[cfg(test)]
 mod tmpfs_size_tests {

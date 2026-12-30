@@ -373,9 +373,9 @@ pub fn memfd_dump_live(max: usize) {
 /// `mmap`/`ftruncate`/`read`/`write` reuse the regular-file machinery. Wayland
 /// (`os_create_anonymous_file`), wlroots and Mesa use this to share xkb keymaps
 /// and shm pools.
-/// `memfd_create(2)` flags. `MFD_HUGETLB` is refused (`EINVAL`): there are
-/// no huge pages to back the file with — same answer as `MAP_HUGETLB` /
-/// `SHM_HUGETLB` here. `MFD_NOEXEC_SEAL` implies sealing is available
+/// `memfd_create(2)` flags. `MFD_HUGETLB` makes a file of the internal
+/// hugetlbfs mount (`hugetlbfs::internal_file`), 2 MiB pages from the pool;
+/// a size other than 2 MiB is `EINVAL`. `MFD_NOEXEC_SEAL` implies sealing is available
 /// (Linux 6.3) and is otherwise a no-op here, since a memfd is never executed.
 pub const MFD_CLOEXEC: usize = 0x0001;
 /// See [`MFD_CLOEXEC`].
@@ -407,17 +407,20 @@ pub const MFD_NAME_MAX_LEN: usize = 255 - "memfd:".len();
 /// `unsigned int`: the bits above it never reached `memfd_create` on Linux, so
 /// they cannot be rejected here either.
 pub fn memfd_args(name: &str, flags: usize) -> LxResult<usize> {
-    const MFD_ALL_FLAGS: usize = MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC;
+    const MFD_ALL_FLAGS: usize =
+        MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL | MFD_EXEC | MFD_HUGETLB;
 
     let flags = flags & u32::MAX as usize;
-    // No hugepage pool. Accepting `MFD_HUGETLB` used to hand back a normal
-    // ramfs memfd, so a probe thought it got huge pages (same trap as
-    // `MAP_HUGETLB` / `SHM_HUGETLB` before those were refused). The size
-    // encoding in bits 26..31 is only meaningful with that bit, so it falls
-    // out of the allowed mask with it.
-    if flags & MFD_HUGETLB != 0 {
-        return Err(LxError::EINVAL);
-    }
+    // The size encoding in bits 26..31 only goes with `MFD_HUGETLB`, and
+    // only 2 MiB pages are there.
+    let flags = if flags & MFD_HUGETLB != 0 {
+        if !crate::hugetlb::size_ok(flags) {
+            return Err(LxError::EINVAL);
+        }
+        flags & !(0x3f << 26)
+    } else {
+        flags
+    };
     if flags & !MFD_ALL_FLAGS != 0 {
         return Err(LxError::EINVAL);
     }
@@ -439,10 +442,15 @@ pub fn new_memfd(name: &str, flags: usize) -> LxResult<Arc<File>> {
     let root = MEMFD_FS.root_inode();
     let seq = MEMFD_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let backing = alloc::format!(".memfd.{}.{}", seq, name);
-    let inode = root.create(&backing, FileType::File, 0o600)?;
-    // Detach the directory entry: the open fd is the sole owner now, so a close
-    // frees the RAM and nothing can resolve the (hidden) name.
-    let _ = root.unlink(&backing);
+    let inode = if flags & MFD_HUGETLB != 0 {
+        super::hugetlbfs::internal_file()?
+    } else {
+        let inode = root.create(&backing, FileType::File, 0o600)?;
+        // Detach the directory entry: the open fd is the sole owner now, so a
+        // close frees the RAM and nothing can resolve the (hidden) name.
+        let _ = root.unlink(&backing);
+        inode
+    };
     {
         // Never allocate while holding the registry lock: a Vec growth OOMing
         // under it self-deadlocks the OOM reporter (which takes this lock).

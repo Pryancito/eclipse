@@ -51,8 +51,8 @@ pub use self::restart::{
     restart_number, restarts_after_handler, restarts_after_stop, restarts_whatever_the_handler,
 };
 pub use self::rseq::{rseq_before_user, RseqResume};
-pub use self::time::run_cpu_timers;
 pub use self::task::ExecArrays;
+pub use self::time::run_cpu_timers;
 
 mod consts {
     // generated from syscall.h.in
@@ -434,6 +434,7 @@ mod dispatch_tests;
 mod file;
 mod heap_room;
 mod intarg;
+mod ioport;
 mod ipc;
 mod misc;
 /// Structures whose 32-bit image is the native one with every word
@@ -591,8 +592,21 @@ impl Syscall<'_> {
         // syscall it records, so it overrides the sampler while it is armed.
         let perf_timed = linux_object::perf::should_time_syscall(self.linux_process().perf());
         let perf_start = perf_timed.then(kernel_hal::timer::timer_now);
+        // fanotify's `FAN_ACCESS_PERM` (`rw_verify_area`): a listener's
+        // refusal is the call's answer before it reads a byte.
+        let denied = if linux_object::fs::fanotify::marks::perm_active() {
+            // Boxed: its future is proved `Send` on its own, not as one more
+            // level of the dispatcher's.
+            let hook: core::pin::Pin<
+                alloc::boxed::Box<dyn core::future::Future<Output = LxResult<()>> + Send + '_>,
+            > = alloc::boxed::Box::pin(file::inotify_hooks::before(self, sys_type, &args));
+            hook.await.err()
+        } else {
+            None
+        };
         let ret = match sys_type {
-            Sys::READ => self.sys_read(a0.into(), a1.into(), a2).await,
+            _ if denied.is_some() => Err(denied.unwrap_or(LxError::EPERM)),
+            Sys::READ => self.sys_read_or_fanotify(a0.into(), a1.into(), a2).await,
             // A write that fails for want of heap waits for the killer
             // (`heap_room`): one that fails has written nothing.
             Sys::WRITE => {
@@ -751,6 +765,10 @@ impl Syscall<'_> {
             #[cfg(target_arch = "x86_64")]
             Sys::INOTIFY_INIT => self.sys_inotify_init1(0),
             Sys::INOTIFY_INIT1 => self.sys_inotify_init1(a0),
+            Sys::FANOTIFY_INIT => self.sys_fanotify_init(a0, a1),
+            Sys::FANOTIFY_MARK => {
+                self.sys_fanotify_mark(a0.into(), a1, a2 as u64, a3.into(), a4.into())
+            }
             Sys::INOTIFY_ADD_WATCH => self.sys_inotify_add_watch(a0, a1.into(), a2 as u32),
             Sys::INOTIFY_RM_WATCH => self.sys_inotify_rm_watch(a0, a1 as i32),
             Sys::MEMFD_CREATE => self.sys_memfd_create(a0.into(), a1),
@@ -789,7 +807,9 @@ impl Syscall<'_> {
             Sys::MLOCK => self.sys_mlock(a0, a1),
             Sys::MLOCK2 => self.sys_mlock2(a0, a1, a2),
             Sys::MSEAL => self.sys_mseal(a0, a1, a2),
-            Sys::KEYCTL => self.sys_keyctl(a0, a1, a2, a3),
+            Sys::KEYCTL => self.sys_keyctl(a0, a1, a2, a3, a4),
+            Sys::ADD_KEY => self.sys_add_key(a0, a1, a2, a3, a4 as i32),
+            Sys::REQUEST_KEY => self.sys_request_key(a0, a1, a2, a3 as i32),
             Sys::MUNLOCK => self.sys_munlock(a0, a1),
             Sys::MLOCKALL => self.sys_mlockall(a0),
             Sys::MUNLOCKALL => self.sys_munlockall(),
@@ -1027,6 +1047,8 @@ impl Syscall<'_> {
             Sys::FSCONFIG => self.sys_fsconfig(a0.into(), a1, a2.into(), a3.into(), a4),
             Sys::FSMOUNT => self.sys_fsmount(a0.into(), a1, a2),
             Sys::OPEN_TREE => self.sys_open_tree(a0.into(), a1.into(), a2),
+            Sys::OPEN_TREE_ATTR => self.sys_open_tree_attr(a0.into(), a1.into(), a2, a3.into(), a4),
+            Sys::MOUNT_SETATTR => self.sys_mount_setattr(a0.into(), a1.into(), a2, a3.into(), a4),
             Sys::MOVE_MOUNT => self.sys_move_mount(a0.into(), a1.into(), a2.into(), a3.into(), a4),
             Sys::LANDLOCK_ADD_RULE => self.sys_landlock_add_rule(a0, a1, a2, a3),
             Sys::LANDLOCK_RESTRICT_SELF => self.sys_landlock_restrict_self(a0, a1).await,
@@ -1207,6 +1229,9 @@ impl Syscall<'_> {
         if linux_object::fs::inotify::registry::active() {
             file::inotify_hooks::after(self, num, &args, &ret);
         }
+        if file::sigio_due() {
+            file::run_sigio_due();
+        }
         self.check_ext_intact("after", num);
         // Only the `RLIMIT_FSIZE` refusal sends the signal: with no limit
         // the `EFBIG` is the filesystem's largest file (`s_maxbytes`, a
@@ -1355,6 +1380,8 @@ impl Syscall<'_> {
             Sys::CREAT => self.sys_creat(a0.into(), a1).await,
             Sys::LCHOWN => self.sys_lchown(a0.into(), a1, a2),
             Sys::ARCH_PRCTL => self.sys_arch_prctl(a0 as _, a1),
+            Sys::IOPL => self.sys_iopl(a0),
+            Sys::IOPERM => self.sys_ioperm(a0, a1, a2),
             Sys::TIME => self.sys_time(a0.into()),
             Sys::CLONE => {
                 self.after_heap_oom(
@@ -1389,7 +1416,7 @@ impl Syscall<'_> {
     }
 
     /// A syscall the table names with nothing behind it (`io_uring_*`,
-    /// `bpf`, `keyctl`, `pkey_*`, `userfaultfd`, `fanotify_*`,
+    /// `bpf`, `keyctl`, `pkey_*`, `userfaultfd`,
     /// ...): `ENOSYS`, as a number outside the table gets. Reported once per
     /// number ([`first_report_of_unknown`]): the `error!` it printed on every
     /// call cost ~1.3 ms on the serial console, each time a libc or a

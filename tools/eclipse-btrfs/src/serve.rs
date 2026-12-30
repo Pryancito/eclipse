@@ -29,7 +29,7 @@ use crate::volume::{Memory, Volume, KEPT_LEN};
 use fatserve::wire::{
     Msg, DATA_AREA, NAME_AREA, OP_CREATE, OP_FALLOCATE, OP_IOCTL, OP_LIST, OP_READ, OP_REMOVE,
     OP_RENAME, OP_SEEK, OP_SETATTR, OP_SETTIME, OP_STAT, OP_STATFS, OP_SYNC, OP_TRUNCATE, OP_WRITE,
-    OP_XATTR, SERVE_EXTRAS, SERVE_POSIX, SERVE_READ_ONLY, SERVE_TAKE_OVER, SLOTS, SLOT_LEN,
+    OP_XATTR, SERVE_EXTRAS, SERVE_IOCTLS, SERVE_POSIX, SERVE_READ_ONLY, SERVE_TAKE_OVER, SLOTS, SLOT_LEN,
     STATFS_LEN,
 };
 use udrivers::fifo::Fifo;
@@ -252,6 +252,7 @@ fn serve<F: Tree>(
     let names = format!("{dir}\0{device}\0{}", F::NAME);
     let flags = SERVE_POSIX
         | if F::EXTRAS { SERVE_EXTRAS } else { 0 }
+        | if F::IOCTLS && !F::EXTRAS { SERVE_IOCTLS } else { 0 }
         | if read_only { SERVE_READ_ONLY } else { 0 }
         | if take_over { SERVE_TAKE_OVER } else { 0 };
     // SAFETY: three handles, which go to the kernel, and `names`, which it

@@ -37,6 +37,9 @@ const FL_MAP: [(u32, u64); 9] = [
 
 use super::block_mount::{backend_max_transfer, backend_size, device_from_backend, MountBackend};
 
+pub mod verity;
+use btrfs::structs::INODE_RO_VERITY;
+
 /// Adapter: rcore-fs `Device` (+ explicit size) → `btrfs::BlockDevice`, and
 /// `eclipsefs::BlockDevice` too (see `eclipsefs_mount`): both crates take the
 /// same byte-addressed contract, so they share the chunking and retry policy.
@@ -242,7 +245,7 @@ impl eclipsefs::BlockDevice for DevAdapter {
     }
 }
 
-fn map_err(e: BtrfsError) -> FsError {
+pub(super) fn map_err(e: BtrfsError) -> FsError {
     match e {
         BtrfsError::Io => FsError::DeviceError,
         BtrfsError::BadSuperblock => FsError::WrongFs,
@@ -263,7 +266,20 @@ fn map_err(e: BtrfsError) -> FsError {
         BtrfsError::Invalid => FsError::InvalidParam,
         // The VFS's `EROFS`.
         BtrfsError::ReadOnly => FsError::ReadOnly,
+        BtrfsError::NotConfigured => FsError::NotSupported,
+        BtrfsError::Busy => FsError::Busy,
+        BtrfsError::QuotaExceeded => FsError::QuotaExceeded,
+        BtrfsError::CrossDevice => FsError::NotSameFs,
+        BtrfsError::NotPermitted => FsError::NotPermitted,
+        BtrfsError::Interrupted => FsError::Interrupted,
     }
+}
+
+/// Whether the calling thread is being killed: a long clone stops then.
+fn fatal_signal_pending() -> bool {
+    kernel_hal::thread::get_current_thread()
+        .and_then(|t| t.downcast::<zircon_object::task::Thread>().ok())
+        .is_some_and(|t| crate::process::fatal_signal_pending(&t))
 }
 
 fn wall_clock() -> (u64, u32) {
@@ -290,6 +306,15 @@ pub struct BtrfsMountFs {
     /// `st_dev` of every file of this mount: an anonymous device of its
     /// own, as EclipseFS's (see there).
     dev: usize,
+    /// Its fs-verity files (see [`verity`]).
+    verity: verity::VerityFiles,
+    /// The inode flags the last `metadata` read, by inode number: what the
+    /// `fs_flags` an open or a `statx` asks right after costs, instead of a
+    /// second tree lookup. Every change of flags here writes it.
+    last_flags: Mutex<Option<(u64, u64)>>,
+    /// `st_dev` of each subvolume other than the top level: one anonymous
+    /// device each, as Linux gives them, made on first use.
+    subvol_devs: Mutex<BTreeMap<u64, usize>>,
     /// How many inode objects of each inode number are alive: an inode
     /// that loses its last name while one is (an open file) stays, as an
     /// orphan, until the last goes (`Btrfs::set_open_check`).
@@ -348,8 +373,13 @@ fn worth_buffering(len: usize) -> bool {
 
 /// Whether `len` buffered bytes are sure to fit when flushed: free data
 /// space with a margin for what the flush itself allocates.
-fn has_room_for(fs: &Btrfs, len: usize) -> bool {
-    fs.data_room() >= len as u64 + 2 * WRITE_BUF_FLUSH as u64
+fn has_room_for(fs: &Btrfs, ino: u64, len: usize) -> bool {
+    let need = len as u64 + 2 * WRITE_BUF_FLUSH as u64;
+    fs.data_room() >= need
+        // And within the subvolume's quota, with the same margin: a write
+        // past it is EDQUOT from write(2) itself, as on Linux, not from a
+        // later flush.
+        && !fs.qgroup_would_exceed(btrfs::ino_root(ino), need)
 }
 
 /// Serve `buf` from a fixed run of bytes starting at `offset`, the way
@@ -405,6 +435,14 @@ fn stable_dev(fsid: [u8; 16]) -> usize {
 }
 
 impl BtrfsMountFs {
+    /// `ino`'s flags changed: [`Self::last_flags`] no longer holds them.
+    pub(super) fn forget_flags(&self, ino: u64) {
+        let mut last = self.last_flags.lock();
+        if last.is_some_and(|(i, _)| i == ino) {
+            *last = None;
+        }
+    }
+
     pub fn open(backend: &MountBackend, read_only: bool) -> Result<Arc<Self>> {
         apply_sb_csum_option();
         let size = backend_size(backend)?;
@@ -419,6 +457,7 @@ impl BtrfsMountFs {
         );
         let mut fs = Btrfs::mount(adapter, read_only).map_err(map_err)?;
         fs.set_clock(wall_clock);
+        fs.set_interrupt(fatal_signal_pending);
         let live: Arc<Mutex<BTreeMap<u64, usize>>> = Arc::new(Mutex::new(BTreeMap::new()));
         let seen = live.clone();
         fs.set_open_check(alloc::boxed::Box::new(move |ino| {
@@ -444,6 +483,9 @@ impl BtrfsMountFs {
             dir_cache: Mutex::new(BTreeMap::new()),
             write_buf: Mutex::new(None),
             dev: stable_dev(fsid),
+            verity: verity::VerityFiles::default(),
+            last_flags: Mutex::new(None),
+            subvol_devs: Mutex::new(BTreeMap::new()),
             live,
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),
@@ -530,7 +572,8 @@ impl BtrfsMountFs {
             for name in [super::acl::ACL_ACCESS, super::acl::ACL_DEFAULT] {
                 if let Ok(Some(v)) = fs.get_xattr(ino, name.as_bytes()) {
                     let acl = super::acl::Acl::parse(&v).ok().flatten();
-                    super::acl::remember(self.dev, ino as usize, name, acl);
+                    let (dev, obj) = self.ident(ino);
+                    super::acl::remember(dev, obj, name, acl);
                 }
             }
         }
@@ -654,6 +697,114 @@ impl BtrfsMountFs {
     }
 }
 
+/// The kernel's btrfs mount and the inode number behind `inode`, if it is
+/// a file of one.
+impl BtrfsMountFs {
+    /// Forget what is cached of directory entries: a subvolume ioctl added
+    /// or removed one, in `dir` or (`SNAP_DESTROY_V2` by id) elsewhere.
+    pub(super) fn forget_dirs(&self) {
+        self.dir_cache.lock().clear();
+    }
+}
+
+impl BtrfsMountFs {
+    /// The volume, with what was let go reaped first.
+    pub(super) fn locked(&self) -> impl core::ops::DerefMut<Target = Btrfs> + '_ {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        fs
+    }
+
+    /// The node of handle `ino` (a subvolume mount's root).
+    pub(super) fn inode_of(&self, ino: u64) -> Arc<dyn INode> {
+        self.inode(ino)
+    }
+}
+
+/// Whether `fs`, a btrfs opened on a disk earlier, is still what the disk
+/// holds: a `mkfs` or a `btrfstune` since its last mount made the disk
+/// another volume, which a new mount must open afresh. Anything that is
+/// not a btrfs of this kernel is taken as it is.
+pub(crate) fn btrfs_still_on_disk(fs: &Arc<dyn FileSystem>) -> bool {
+    match btrfs_of(&fs.root_inode()) {
+        Some((b, _)) => b.locked().device_superblock_is_ours(),
+        None => true,
+    }
+}
+
+pub(super) fn btrfs_of(inode: &Arc<dyn INode>) -> Option<(Arc<BtrfsMountFs>, u64)> {
+    let b = inode.as_any_ref().downcast_ref::<BtrfsMountINode>()?;
+    Some((b.fs.clone(), b.ino))
+}
+
+impl BtrfsMountFs {
+    /// The volume's sector size: what reflink offsets are aligned to.
+    pub(super) fn sector_size(&self) -> u64 {
+        self.inner.lock().sectorsize() as u64
+    }
+
+    /// Share `[src_off, src_off + len)` of file `src` into `dst` at
+    /// `dst_off` (`FICLONE`, `FICLONERANGE`; `len` 0 runs to the end of
+    /// `src`), or with `dedupe` only if both ranges hold the same bytes
+    /// (`FIDEDUPERANGE`: `None` when they differ). Buffered writes of both
+    /// files go down first. Returns the bytes shared.
+    pub(super) fn remap(
+        &self,
+        src: u64,
+        src_off: u64,
+        dst: u64,
+        dst_off: u64,
+        len: u64,
+        dedupe: bool,
+    ) -> Result<Option<u64>> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.flush_inode(&mut fs, src)?;
+        self.flush_inode(&mut fs, dst)?;
+        if dedupe {
+            fs.dedupe_range(src, src_off, dst, dst_off, len)
+        } else {
+            fs.clone_range(src, src_off, dst, dst_off, len).map(Some)
+        }
+        .map_err(map_err)
+    }
+
+    /// `BTRFS_IOC_DEFRAG_RANGE` on file `ino` (see `Btrfs::defrag_range`),
+    /// its buffered writes down first.
+    pub(super) fn defrag(&self, ino: u64, start: u64, len: u64, thresh: u64) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        fs.defrag_range(ino, start, len, thresh).map_err(map_err)
+    }
+
+    /// `FALLOC_FL_ZERO_RANGE` on file `ino` (see `Btrfs::zero_range`), its
+    /// buffered writes down first.
+    pub(super) fn zero(&self, ino: u64, offset: u64, len: u64) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        fs.zero_range(ino, offset, len).map_err(map_err)
+    }
+
+    /// `FALLOC_FL_COLLAPSE_RANGE` (`collapse`) or `FALLOC_FL_INSERT_RANGE`
+    /// on file `ino`, its buffered writes down first.
+    pub(super) fn shift(&self, ino: u64, collapse: bool, offset: u64, len: u64) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        if collapse {
+            fs.collapse_range(ino, offset, len)
+        } else {
+            fs.insert_range(ino, offset, len)
+        }
+        .map_err(map_err)
+    }
+}
+
 impl FileSystem for BtrfsMountFs {
     fn shutdown(&self, flags: u32) -> Result<()> {
         // 2 (`NOLOGFLUSH`) drops what is not on the volume yet.
@@ -691,7 +842,16 @@ impl FileSystem for BtrfsMountFs {
         if self.is_shut_down() {
             return Ok(());
         }
-        self.flush_any(&mut fs)?;
+        match self.flush_any(&mut fs) {
+            // Linux charges a write to its qgroup at write(2), so its
+            // writeback never meets the limit; a buffered tail that does here
+            // is lost as the write Linux refused, and the volume still syncs
+            // (an umount refused with EDQUOT kept it mounted: btrfs/232).
+            Err(FsError::QuotaExceeded) => {
+                warn!("btrfs: buffered write past a qgroup limit dropped at sync")
+            }
+            r => r?,
+        }
         fs.sync().map_err(map_err)
     }
 
@@ -722,6 +882,7 @@ impl BtrfsMountINode {
     /// The extents of `[start, end)`, and the stretch that is written but
     /// still only in memory (`[from, to)`, delayed allocation), unless
     /// `sync` asks for it to go to the disk first (`FIEMAP_FLAG_SYNC`).
+    #[allow(clippy::type_complexity)]
     pub(super) fn mapped_extents(
         &self,
         start: u64,
@@ -807,9 +968,12 @@ impl BtrfsMountINode {
         if let Some(kind) = *cached {
             return Ok(kind);
         }
-        let kind = fs.stat(self.ino).map_err(map_err)?.kind;
-        *cached = Some(kind);
-        Ok(kind)
+        let st = fs.stat(self.ino).map_err(map_err)?;
+        // A verity file is loaded (its descriptor checked) the first time
+        // it is looked at, as `fsverity_file_open` does at open.
+        self.fs.verity.note_flags(fs, self.ino, st.size, st.flags)?;
+        *cached = Some(st.kind);
+        Ok(st.kind)
     }
 }
 
@@ -839,6 +1003,31 @@ fn btrfs_kind(type_: FileType) -> Result<FileKind> {
 
 /// `blk_size` is `st_blksize`, the sectorsize as `btrfs_getattr` gives it;
 /// `blocks` is `st_blocks`, in 512-byte units whatever the sectorsize.
+impl BtrfsMountFs {
+    /// `(st_dev, st_ino)` of inode handle `ino`: inode numbers start again
+    /// in every subvolume, which has a device number of its own.
+    fn ident(&self, ino: u64) -> (usize, usize) {
+        let root = btrfs::ino_root(ino);
+        let dev = if root == btrfs::structs::FS_TREE {
+            self.dev
+        } else {
+            *self
+                .subvol_devs
+                .lock()
+                .entry(root)
+                .or_insert_with(rcore_fs::vfs::anon_dev)
+        };
+        (dev, btrfs::ino_objectid(ino) as usize)
+    }
+
+    /// Metadata of `st` as the VFS sees it, with its device.
+    fn metadata_of(&self, st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
+        let mut m = stat_to_metadata(st, blk_size);
+        (m.dev, m.inode) = self.ident(st.ino);
+        m
+    }
+}
+
 fn stat_to_metadata(st: &btrfs::InodeStat, blk_size: usize) -> Metadata {
     Metadata {
         dev: 0,
@@ -881,19 +1070,27 @@ impl INode for BtrfsMountINode {
                 let target = fs.read_link(self.ino).map_err(map_err)?;
                 Ok(read_from(&target, offset, buf))
             }
-            _ => fs.read(self.ino, offset as u64, buf).map_err(|e| {
-                // Surface the exact failing operation in dmesg (klog bypasses the
-                // log-level filter), so an "I/O error" can be pinned to a btrfs
-                // reason + offset instead of guessing.
-                zcore_drivers::klog_err!(
-                    "btrfs: read ino={} off={:#x} len={} -> {:?}",
-                    self.ino,
-                    offset,
-                    buf.len(),
-                    e,
-                );
-                map_err(e)
-            }),
+            _ => {
+                if let Some(file) = self.fs.verity.get(self.ino) {
+                    return verity::read_verified(&mut fs, &file, self.ino, offset, buf);
+                }
+                if self.fs.verity.refused(self.ino).is_some() {
+                    return Err(FsError::DeviceError);
+                }
+                fs.read(self.ino, offset as u64, buf).map_err(|e| {
+                    // Surface the exact failing operation in dmesg (klog bypasses the
+                    // log-level filter), so an "I/O error" can be pinned to a btrfs
+                    // reason + offset instead of guessing.
+                    zcore_drivers::klog_err!(
+                        "btrfs: read ino={} off={:#x} len={} -> {:?}",
+                        self.ino,
+                        offset,
+                        buf.len(),
+                        e,
+                    );
+                    map_err(e)
+                })
+            }
         }
     }
 
@@ -954,6 +1151,24 @@ impl INode for BtrfsMountINode {
         }
     }
 
+    /// `fallocate` mode 0 / `KEEP_SIZE`: preallocated extents, which stay
+    /// holes to `SEEK_DATA` and are unwritten to `FS_IOC_FIEMAP` until
+    /// written (generic/009); the caller grows the length.
+    fn preallocate(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        if let Err(e) = self.fs.up() {
+            return Some(Err(e));
+        }
+        if let Err(e) = self.fs.flush_inode(&mut fs, self.ino) {
+            return Some(Err(e));
+        }
+        match fs.fallocate(self.ino, offset as u64, len as u64, true) {
+            Err(BtrfsError::Unsupported(_)) => None,
+            r => Some(r.map_err(map_err)),
+        }
+    }
+
     /// btrfs knows its holes: `SEEK_DATA`/`SEEK_HOLE` answer from the
     /// extents (generic/285).
     fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>> {
@@ -968,28 +1183,24 @@ impl INode for BtrfsMountINode {
         Some(found.map(|at| at as usize))
     }
 
-    /// `chattr` flags: the ones btrfs keeps (`btrfs_ioctl_getflags`).
+    /// `chattr` flags: the ones btrfs keeps (`btrfs_ioctl_getflags`), and
+    /// `FS_VERITY_FL` of a file with fs-verity.
     fn fs_flags(&self) -> Option<u32> {
+        if let Some((ino, flags)) = *self.fs.last_flags.lock() {
+            if ino == self.ino {
+                return Some(fs_flags_of(flags));
+            }
+        }
         let mut fs = self.fs.inner.lock();
         let f = fs.inode_flags(self.ino).ok()?;
-        Some(
-            FL_MAP
-                .iter()
-                .filter(|(_, b)| f & b != 0)
-                .fold(0, |a, (fl, _)| a | fl),
-        )
+        Some(fs_flags_of(f))
     }
 
     /// `FS_IOC_SETFLAGS`: `OpNotSupported` for a flag btrfs has not.
+    /// `FS_VERITY_FL` is only ever set by enabling verity, and may only
+    /// come back as it was.
     fn set_fs_flags(&self, flags: u32) -> Option<Result<()>> {
         let known = FL_MAP.iter().fold(0, |a, (fl, _)| a | fl);
-        if flags & !known != 0 {
-            return Some(Err(FsError::OpNotSupported));
-        }
-        let b = FL_MAP
-            .iter()
-            .filter(|(fl, _)| flags & fl != 0)
-            .fold(0, |a, (_, b)| a | b);
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         if let Err(e) = self.fs.up() {
@@ -998,14 +1209,31 @@ impl INode for BtrfsMountINode {
         if let Err(e) = self.fs.flush_inode(&mut fs, self.ino) {
             return Some(Err(e));
         }
-        Some(fs.set_inode_flags(self.ino, b).map_err(map_err).map(|_| {
+        let old = match fs.inode_flags(self.ino) {
+            Ok(f) => f,
+            Err(e) => return Some(Err(map_err(e))),
+        };
+        if (flags ^ fs_flags_of(old)) & fsverity::FS_VERITY_FL != 0 {
+            return Some(Err(FsError::OpNotSupported));
+        }
+        let flags = flags & !fsverity::FS_VERITY_FL;
+        if flags & !known != 0 {
+            return Some(Err(FsError::OpNotSupported));
+        }
+        let b = FL_MAP
+            .iter()
+            .filter(|(fl, _)| flags & fl != 0)
+            .fold(0, |a, (_, b)| a | b);
+        let res = fs.set_inode_flags(self.ino, b).map_err(map_err).map(|_| {
             let mut c = self.fs.chattr.lock();
             if b == 0 {
                 c.remove(&self.ino);
             } else {
                 c.insert(self.ino, b);
             }
-        }))
+        });
+        self.fs.forget_flags(self.ino);
+        Some(res)
     }
 
     /// The inode made at `otime` (`STATX_BTIME`).
@@ -1025,10 +1253,12 @@ impl INode for BtrfsMountINode {
         if let Err(e) = self.fs.up() {
             return Some(Err(e));
         }
-        Some(match fs.stat(ino as u64) {
-            Ok(st) if st.nlink > 0 || fs.is_orphan(ino as u64) => {
+        // A number of the subvolume this inode is in.
+        let ino = btrfs::ino_handle(btrfs::ino_root(self.ino), ino as u64);
+        Some(match fs.stat(ino) {
+            Ok(st) if st.nlink > 0 || fs.is_orphan(ino) => {
                 drop(fs);
-                Ok(self.fs.inode(ino as u64) as Arc<dyn INode>)
+                Ok(self.fs.inode(ino) as Arc<dyn INode>)
             }
             _ => Err(FsError::EntryNotFound),
         })
@@ -1087,7 +1317,7 @@ impl INode for BtrfsMountINode {
         {
             let mut wb = self.fs.write_buf.lock();
             let hit = matches!(&*wb, Some(pw) if appends_to(pw, self.ino, off));
-            if hit && has_room_for(&fs, wb.as_ref().unwrap().data.len() + buf.len()) {
+            if hit && has_room_for(&fs, self.ino, wb.as_ref().unwrap().data.len() + buf.len()) {
                 let pw = wb.as_mut().unwrap();
                 pw.data.extend_from_slice(buf);
                 pw.at = wall_clock();
@@ -1104,6 +1334,11 @@ impl INode for BtrfsMountINode {
         // Slow path: new file / non-contiguous offset. Determine the kind and
         // flush any other inode's pending buffer first.
         let st = fs.stat(self.ino).map_err(map_err)?;
+        // A verity file is never written (nor is one being made verity,
+        // whose bytes are being hashed).
+        if st.flags & INODE_RO_VERITY != 0 || self.fs.verity.enabling(self.ino) {
+            return Err(FsError::NotPermitted);
+        }
         match st.kind {
             FileKind::Dir => return Err(FsError::IsDir),
             FileKind::Symlink => {
@@ -1118,7 +1353,12 @@ impl INode for BtrfsMountINode {
         // once, and one that then finds no room fails at the next sync (an
         // umount refused with ENOSPC, generic/013), where Linux answers the
         // write(2) itself with ENOSPC.
-        if worth_buffering(buf.len()) && has_room_for(&fs, buf.len()) {
+        // A write past the end costs the whole run up to it: this driver
+        // fills the gap with zeroed extents.
+        let cost = (off + buf.len() as u64)
+            .saturating_sub(st.size)
+            .max(buf.len() as u64);
+        if worth_buffering(buf.len()) && has_room_for(&fs, self.ino, cost as usize) {
             *self.fs.write_buf.lock() = Some(PendingWrite {
                 ino: self.ino,
                 start: off,
@@ -1175,9 +1415,8 @@ impl INode for BtrfsMountINode {
             st.mtime = st.mtime.max(at);
             st.ctime = st.ctime.max(at);
         }
-        let mut metadata = stat_to_metadata(&st, fs.sectorsize());
-        metadata.dev = self.fs.dev;
-        Ok(metadata)
+        *self.fs.last_flags.lock() = Some((self.ino, st.flags));
+        Ok(self.fs.metadata_of(&st, fs.sectorsize()))
     }
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
@@ -1259,9 +1498,7 @@ impl INode for BtrfsMountINode {
                     self.fs.reap(&mut fs);
                     self.fs.up()?;
                     let st = fs.stat(entry.ino).map_err(map_err)?;
-                    let mut metadata = stat_to_metadata(&st, fs.sectorsize());
-                    metadata.dev = self.fs.dev;
-                    metadata
+                    self.fs.metadata_of(&st, fs.sectorsize())
                 };
                 Ok((metadata, entry.name.clone()))
             }
@@ -1298,7 +1535,18 @@ impl INode for BtrfsMountINode {
             self.fs.up()?;
             self.fs.guard_name(&mut fs, self.ino, name)?;
             self.fs.flush_any(&mut fs)?;
+            let child = self
+                .fs
+                .verity
+                .seen_any()
+                .then(|| fs.lookup(self.ino, &*on_disk(name)).ok())
+                .flatten();
             fs.unlink(self.ino, &*on_disk(name)).map_err(map_err)?;
+            if let Some(child) = child {
+                if fs.stat(child).is_err() {
+                    self.fs.verity.forget(child);
+                }
+            }
         }
         self.fs.invalidate_dir(self.ino);
         Ok(())
@@ -1388,6 +1636,9 @@ impl INode for BtrfsMountINode {
         // Pending writes must land before the truncate so the final size/extents
         // are correct.
         self.fs.flush_inode(&mut fs, self.ino)?;
+        if fs.is_verity(self.ino).map_err(map_err)? || self.fs.verity.enabling(self.ino) {
+            return Err(FsError::NotPermitted);
+        }
         fs.truncate(self.ino, len as u64).map_err(map_err)
     }
 
@@ -1412,11 +1663,34 @@ impl INode for BtrfsMountINode {
     }
 }
 
+/// The `FS_*_FL` chattr names `flags` (`btrfs_inode_flags_to_fsflags`)
+/// by, `FS_VERITY_FL` for a file with fs-verity.
+fn fs_flags_of(flags: u64) -> u32 {
+    let mut out = FL_MAP
+        .iter()
+        .filter(|(_, b)| flags & b != 0)
+        .fold(0, |a, (fl, _)| a | fl);
+    if flags & INODE_RO_VERITY != 0 {
+        out |= fsverity::FS_VERITY_FL;
+    }
+    out
+}
+
 /// Whether `inode` is one of a mounted btrfs. Its reads hold
 /// `BtrfsMountFs::inner`, an interrupts-off spinlock, across the device
 /// command, which is why `File` queues them first (`disk_read_gate`).
 pub(super) fn owns(inode: &dyn INode) -> bool {
     inode.downcast_ref::<BtrfsMountINode>().is_some()
+}
+
+/// Run `f` on the volume behind `inode` (a file of a btrfs mount), with
+/// the mount's buffered writes flushed first: `None` for any other inode or
+/// when that flush fails.
+pub(super) fn with_volume<R>(inode: &dyn INode, f: impl FnOnce(&mut Btrfs) -> R) -> Option<R> {
+    let node = inode.downcast_ref::<BtrfsMountINode>()?;
+    let mut fs = node.fs.inner.lock();
+    node.fs.flush_any(&mut fs).ok()?;
+    Some(f(&mut fs))
 }
 
 /// Open a mount backend as a btrfs filesystem.
@@ -2167,6 +2441,7 @@ mod mount_glue_tests {
             mtime: (22, 222),
             ctime: (33, 333),
             otime: (0, 0),
+            flags: 0,
         }
     }
 
@@ -2328,14 +2603,14 @@ mod mount_glue_tests {
 }
 
 #[cfg(test)]
-mod byte_name_tests {
+pub(super) mod byte_name_tests {
     //! A name that is not UTF-8, through the VFS onto a btrfs disk and back.
 
     use super::*;
     use crate::fs::eclipsefs_mount::testdisk::RamDisk;
     use kernel_hal::user_path::bytes_to_path;
 
-    struct Formatter(Arc<RamDisk>);
+    pub(crate) struct Formatter(pub(crate) Arc<RamDisk>);
 
     impl btrfs::device::BlockDevice for Formatter {
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> btrfs::Result<()> {

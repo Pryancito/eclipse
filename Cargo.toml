@@ -14,6 +14,9 @@ members = [
     # bpf(2): instructions, maps, the verifier and the interpreter, with no
     # kernel types in it so every rule is a host unit test.
     "ebpf",
+    # fs-verity: the Merkle tree, the descriptor and block verification of
+    # Linux's fs/verity, with no kernel types in it (host unit tests).
+    "fsverity",
     "linux-syscall",
     "linux-vdso",
     "loader",

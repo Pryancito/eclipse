@@ -14,7 +14,7 @@ fn a_process(pid: u64) -> Arc<Process> {
 }
 
 fn read(pid: u64, name: &str) -> String {
-    let file = ProcPidDirINode { pid }.find(name).unwrap();
+    let file = ProcPidDirINode::new(pid).find(name).unwrap();
     let mut buf = [0u8; 64];
     let len = file.read_at(0, &mut buf).unwrap();
     String::from_utf8(buf[..len].to_vec()).unwrap()
@@ -187,7 +187,7 @@ fn the_three_files_are_there_and_a_zombie_scores_nothing() {
 #[test]
 fn the_files_are_written_through_the_directory() {
     let proc = a_process(49_545);
-    let dir = ProcPidDirINode { pid: proc.id() };
+    let dir = ProcPidDirINode::new(proc.id());
     let file = dir.find("oom_score_adj").unwrap();
     file.resize(0).unwrap();
     assert_eq!(file.write_at(0, b"-250\n"), Ok(5));

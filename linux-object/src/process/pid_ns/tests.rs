@@ -84,11 +84,49 @@ fn the_last_number_handed_out_stays_after_its_task_is_reaped() {
     // `/proc/loadavg`'s last field, read inside the namespace: kselftest
     // proc-loadavg-001 forks, reaps, and expects the reaped child's pid.
     let ns = child();
-    assert_eq!(ns.last_number(), Some(0));
+    assert_eq!(ns.last_number(), 0);
     ns.attach(9101, true).unwrap();
-    assert_eq!(ns.last_number(), Some(1));
+    assert_eq!(ns.last_number(), 1);
     ns.attach(9102, true).unwrap();
     ns.detach(9102);
-    assert_eq!(ns.last_number(), Some(2));
-    assert_eq!(PidNamespace::initial().last_number(), None);
+    assert_eq!(ns.last_number(), 2);
+}
+
+#[test]
+fn a_write_of_ns_last_pid_makes_the_next_number_the_one_after_it() {
+    // LTP pidfd_send_signal03 (and CRIU): write `pid - 1`, fork, get `pid`.
+    let ns = child();
+    for koid in 9201..9206 {
+        ns.attach(koid, true).unwrap();
+    }
+    ns.detach(9203);
+    ns.set_last_number(2).unwrap();
+    assert_eq!(ns.last_number(), 2);
+    ns.attach(9210, true).unwrap();
+    assert_eq!(ns.number_of(9210), Some(3), "the freed number, asked for");
+    // One somebody has is passed over, as by the cursor of an idr.
+    ns.set_last_number(0).unwrap();
+    ns.attach(9211, true).unwrap();
+    assert_eq!(ns.number_of(9211), Some(6));
+    assert_eq!(ns.set_last_number(pid_max()), Err(LxError::EINVAL));
+}
+
+#[test]
+fn a_number_given_back_at_the_reap_is_not_taken_again_by_the_drop() {
+    let ns = child();
+    let first = PidNumber::new(ns.clone());
+    first.attach(9301, true).unwrap();
+    let n = ns.number_of(9301).unwrap();
+    first.release_now();
+    assert!(!ns.is_taken(n));
+    // The same KoID, given to a new task while the old object still lives
+    // (a pidfd keeps it): the old one's drop must not take the new one's.
+    let second = PidNumber::new(ns.clone());
+    ns.set_last_number(n - 1).unwrap();
+    second.attach(9301, true).unwrap();
+    assert_eq!(ns.number_of(9301), Some(n));
+    drop(first);
+    assert!(ns.is_taken(n), "the new task keeps its number");
+    drop(second);
+    assert!(!ns.is_taken(n));
 }

@@ -30,11 +30,13 @@ fn a_timer(owner: KoID, notify: TimerNotify) -> usize {
             owner,
             notify,
             clock: PosixTimerClock::Base(ClockBase::Monotonic),
+            timens: None,
             interval: ms(10),
             next: ms(1000),
             generation: 0,
             overrun: Overrun::default(),
             wheel: None,
+            shown: Default::default(),
         },
     );
     id

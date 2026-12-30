@@ -95,6 +95,9 @@ pub const SERVE_POSIX: usize = 8;
 /// Without it those are the kernel's, as for a file of no filesystem that
 /// has them.
 pub const SERVE_EXTRAS: usize = 16;
+/// `eclipse_fs_serve` flag: the server answers ioctls ([`wire::OP_IOCTL`])
+/// and nothing else of [`SERVE_EXTRAS`]: a btrfs's (`btrfs::ioctl`).
+pub const SERVE_IOCTLS: usize = 32;
 
 /// How long a mount whose server died waits for the next one before its
 /// requests fail. The same as a served disk's wait for its next driver,
@@ -415,6 +418,8 @@ pub struct ServedFs {
     posix: bool,
     /// [`SERVE_EXTRAS`].
     extras: bool,
+    /// [`SERVE_IOCTLS`] (or [`SERVE_EXTRAS`]).
+    ioctls: bool,
     /// The top's own owner and mode were asked for ([`OP_STAT`]): a listing
     /// only has what is below it.
     root_asked: AtomicBool,
@@ -521,6 +526,7 @@ impl ServedFs {
             mounted: AtomicBool::new(false),
             posix: flags & SERVE_POSIX != 0,
             extras: flags & SERVE_EXTRAS != 0,
+            ioctls: flags & (SERVE_EXTRAS | SERVE_IOCTLS) != 0,
             root_asked: AtomicBool::new(false),
             nonce: MOUNT_NONCE.fetch_add(1, Ordering::Relaxed)
                 ^ kernel_hal::timer::timer_now().as_nanos() as u64,
@@ -1887,7 +1893,13 @@ pub fn serve(
         return Err(LxError::EPERM);
     }
     let shown = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
-    if flags & !(SERVE_FOLD_CASE | SERVE_READ_ONLY | SERVE_TAKE_OVER | SERVE_POSIX | SERVE_EXTRAS)
+    if flags
+        & !(SERVE_FOLD_CASE
+            | SERVE_READ_ONLY
+            | SERVE_TAKE_OVER
+            | SERVE_POSIX
+            | SERVE_EXTRAS
+            | SERVE_IOCTLS)
         != 0
         || !target.starts_with('/')
         || !shown(source)

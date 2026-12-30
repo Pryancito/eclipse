@@ -61,6 +61,15 @@ impl LinuxProcess {
     /// The owner and group of `meta` as it sees them (`stat`, `statx`).
     pub fn view_metadata(&self, meta: &mut rcore_fs::vfs::Metadata) {
         if !self.in_own_user_ns() {
+            // An id an idmapped mount does not map shows as the overflow id.
+            let invalid = crate::fs::idmap::INVALID_VFS_ID as usize;
+            let overflow = super::OVERFLOW_ID as usize;
+            if meta.uid == invalid {
+                meta.uid = overflow;
+            }
+            if meta.gid == invalid {
+                meta.gid = overflow;
+            }
             return;
         }
         let ns = self.user_ns();

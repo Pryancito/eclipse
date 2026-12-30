@@ -465,5 +465,8 @@ fn a_faulted_read_lets_a_killable_wait_be_interrupted_again() {
     n.unrecv(id);
     assert!(t.wait_ready(), "not told to look again: stuck killable");
     assert_eq!(t.step(&mut no_install), Step::Wait { killable: false });
-    assert_eq!(t.interrupted(false), Some(Answer::Interrupted { always: false }));
+    assert_eq!(
+        t.interrupted(false),
+        Some(Answer::Interrupted { always: false })
+    );
 }

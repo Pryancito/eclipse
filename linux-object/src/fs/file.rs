@@ -327,6 +327,13 @@ pub struct File {
     landlock_denied: lock::Mutex<Option<Arc<crate::landlock::fs::OptionalDenied>>>,
     /// The file's write-back errors it has been told of (`f_wb_err`).
     wb_err: core::sync::atomic::AtomicU32,
+    /// The mount table changes this open file has been told about
+    /// (`seq_file::poll_event`), for `/proc/<pid>/mounts` and `mountinfo`:
+    /// a poll after a change says `POLLPRI` once (`mounts_poll`).
+    mount_seen: core::sync::atomic::AtomicU64,
+    /// The mount it was opened for writing through, which it is a writer
+    /// of until it is closed (`mnt_get_write_access` in `do_dentry_open`).
+    writer_of: Option<Arc<super::mount_state::MountState>>,
 }
 
 impl_kobject!(File);
@@ -347,7 +354,16 @@ impl Drop for File {
         self.watch_closed();
         crate::fs::flock::release_owner(self as *const File as usize);
         crate::fs::record_lock::release_description(self as *const File as usize);
-        super::served::closed(&*self.inner.get_mut().inode);
+        let inner = self.inner.get_mut();
+        super::served::closed(&*inner.inode);
+        if inner.flags.writable() {
+            super::note_btrfs_writer(&*inner.inode, false);
+        }
+        if let Some(state) = &self.writer_of {
+            state.add_writer(false);
+        }
+        super::loopdev::closed(&*self.inner.get_mut().inode);
+        super::ublk::closed(&*self.inner.get_mut().inode);
     }
 }
 
@@ -1371,17 +1387,27 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
     }
 
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {
-        self.fill_range(offset, buf);
+        self.fill_range_checked(offset, buf);
+    }
+
+    fn fill_range(&self, offset: usize, buf: &mut [u8]) {
+        self.fill_range_checked(offset, buf);
+    }
+
+    fn fill_page_checked(&self, offset: usize, buf: &mut [u8]) -> bool {
+        self.fill_range_checked(offset, buf)
     }
 
     /// One `read_at` for the whole range (the inode reads as much as it can
     /// per call; the loop only covers a short read). This is the read a page
     /// fault's 16-page window costs now: one filesystem walk and one block
-    /// cache lookup, instead of one per page.
-    fn fill_range(&self, offset: usize, buf: &mut [u8]) {
+    /// cache lookup, instead of one per page. A read error (`EIO`, a block
+    /// of an fs-verity file that fails its hash) is `false`: the fault is
+    /// `SIGBUS` and the page is not kept, as Linux's `filemap_fault`.
+    fn fill_range_checked(&self, offset: usize, buf: &mut [u8]) -> bool {
         let source_len = self.source_len();
         if offset >= source_len {
-            return;
+            return true;
         }
         let want = (source_len - offset).min(buf.len());
         let file_pos = self.file_offset + offset;
@@ -1390,11 +1416,10 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
             match self.inode.read_at(file_pos + done, &mut buf[done..want]) {
                 Ok(0) => break,
                 Ok(n) => done += n,
-                // A read error mid-mapping leaves the rest zero-filled; the
-                // faulting access proceeds rather than wedging the kernel.
-                Err(_) => break,
+                Err(_) => return false,
             }
         }
+        true
     }
 }
 
@@ -1622,6 +1647,23 @@ impl File {
     pub fn new(inode: Arc<dyn INode>, flags: OpenFlags, path: String) -> Arc<Self> {
         super::served::opened(&*inode);
         let wb_err = core::sync::atomic::AtomicU32::new(errseq::sample(&inode));
+        let writer_of = if flags.writable() && !flags.is_path() {
+            inode
+                .mount_token()
+                .and_then(|t| t.downcast::<super::mount_state::MountState>().ok())
+        } else {
+            None
+        };
+        if let Some(state) = &writer_of {
+            state.add_writer(true);
+        }
+        super::loopdev::opened(&*inode);
+        super::ublk::opened(&*inode);
+        // `get_write_access`: what `FS_IOC_ENABLE_VERITY` refuses to start
+        // under (`ETXTBSY`).
+        if flags.writable() {
+            super::note_btrfs_writer(&*inode, true);
+        }
         Arc::new(File {
             base: KObjectBase::new(),
             path,
@@ -1638,6 +1680,8 @@ impl File {
             landlock_allowed: core::sync::atomic::AtomicU32::new(u32::MAX),
             landlock_denied: lock::Mutex::new(None),
             wb_err,
+            mount_seen: core::sync::atomic::AtomicU64::new(super::mount_events()),
+            writer_of,
         })
     }
 
@@ -1690,6 +1734,14 @@ impl File {
     }
 
     /// seek from given type and offset
+    /// Whether a seek leaves this file's position to its device, which
+    /// answers any offset and whence (`null_lseek`, `noop_llseek`): then a
+    /// negative absolute offset is no `EINVAL` either.
+    pub fn seek_ignores_offset(&self) -> bool {
+        let inner = self.inner.read();
+        super::seeks_to_zero(&*inner.inode) || super::seeks_nowhere(&*inner.inode)
+    }
+
     pub fn seek(&self, pos: SeekFrom) -> LxResult<u64> {
         // Pipes and FIFOs are not seekable (`ESPIPE`); `fallocate` already
         // refuses them the same way. Without this, `lseek(pipe_fd, 0, SEEK_SET)`
@@ -1701,9 +1753,16 @@ impl File {
         if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
-        if super::seeks_to_zero(&*self.inner.read().inode) {
-            self.inner.write().offset = 0;
-            return Ok(0);
+        {
+            let inner = self.inner.read();
+            if super::seeks_nowhere(&*inner.inode) {
+                return Ok(inner.offset);
+            }
+            if super::seeks_to_zero(&*inner.inode) {
+                drop(inner);
+                self.inner.write().offset = 0;
+                return Ok(0);
+            }
         }
         // A file written out when it is read has no end to seek from
         // (`seq_lseek`). Asked with no lock held: writing out
@@ -2008,6 +2067,9 @@ impl File {
             (inner.flags, inner.inode.clone())
         };
         let dev = inode.downcast_ref::<super::devfs::BlockDev>()?;
+        if dev.read_only() && flags.writable() {
+            return Some(Err(LxError::EPERM));
+        }
         // Whole sectors in one transfer; anything else (a GPT header, an odd
         // `dd bs`) as the read-modify-write, asleep all the same: the
         // synchronous `write_at` waits with this file's lock held.
@@ -2090,6 +2152,12 @@ impl FileLike for File {
             || inode
                 .downcast_ref::<super::cgroupfs::CgFile>()
                 .is_some_and(|f| f.pending())
+            || super::procfs::mount_table_seq(&*inode).is_some_and(|now| {
+                // Told once per change, as `mounts_poll` moves `poll_event`.
+                self.mount_seen
+                    .swap(now, core::sync::atomic::Ordering::AcqRel)
+                    != now
+            })
     }
 
     /// A regular file or a directory has no `poll` operation on any disk
@@ -2107,7 +2175,12 @@ impl FileLike for File {
         }
         self.path.starts_with("/proc/")
             || self.path.starts_with("/sys/")
-            || self.inner.read().inode.downcast_ref::<super::cgroupfs::CgFile>().is_some()
+            || self
+                .inner
+                .read()
+                .inode
+                .downcast_ref::<super::cgroupfs::CgFile>()
+                .is_some()
     }
 
     fn set_flags(&self, f: OpenFlags) -> LxResult {
@@ -2127,9 +2200,11 @@ impl FileLike for File {
     /// open, and a memfd, which no directory holds.
     fn link_name(&self) -> String {
         let inode = self.inner.read().inode.clone();
+        // Named from where it is now, for a file of a mount `fsmount` made.
+        let path = super::mount_fd::path_now(&self.path);
         match inode.metadata() {
-            Ok(m) if m.nlinks == 0 => alloc::format!("{} (deleted)", self.path),
-            _ => self.path.clone(),
+            Ok(m) if m.nlinks == 0 => alloc::format!("{} (deleted)", path),
+            _ => path,
         }
     }
 
@@ -2747,6 +2822,8 @@ impl FileLike for File {
                     fbdev.get_vmo(offset, len)
                 } else if let Some(drmdev) = inode.downcast_ref::<DrmDev>() {
                     drmdev.get_vmo(offset, len).map_err(Into::into)
+                } else if let Some(ublkc) = inode.downcast_ref::<super::ublk::UblkChar>() {
+                    ublkc.get_vmo(offset, len)
                 } else {
                     #[cfg(target_arch = "x86_64")]
                     if let Some(nvidia) = inode.downcast_ref::<super::devfs::NvidiaOpen>() {

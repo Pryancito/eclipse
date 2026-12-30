@@ -497,8 +497,8 @@ impl INode for CgDir {
             .filter(|i| self.fs.shows(&self.cg, &files[*i]))
             .ok_or(FsError::EntryNotFound)?;
         self.fs.live.fetch_add(1, Ordering::AcqRel);
-        let creds = crate::cgroup::current_process()
-            .and_then(|p| Some(p.try_linux()?.credentials()));
+        let creds =
+            crate::cgroup::current_process().and_then(|p| Some(p.try_linux()?.credentials()));
         Ok(Arc::new(CgFile {
             fs: self.fs.clone(),
             cg: self.cg.clone(),
@@ -510,7 +510,10 @@ impl INode for CgDir {
     }
 
     fn get_entry(&self, id: usize) -> Result<String> {
-        self.names().into_iter().nth(id).ok_or(FsError::EntryNotFound)
+        self.names()
+            .into_iter()
+            .nth(id)
+            .ok_or(FsError::EntryNotFound)
     }
 
     fn xattr(&self, call: XattrCall<'_>) -> Option<Result<XattrOut>> {
@@ -666,7 +669,9 @@ impl CgFile {
                 cg.memory_current();
                 format!("{}\n", cg.st.lock().memory.peak)
             }
-            "memory.events" => String::from("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n"),
+            "memory.events" => {
+                String::from("low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n")
+            }
             "memory.oom.group" => format!("{}\n", cg.st.lock().memory.oom_group as u8),
             "memory.stat" => format!("anon {}\nfile 0\nkernel 0\nshmem 0\n", cg.memory_current()),
             "pids.max" => control::show_max(cg.st.lock().pids.max),

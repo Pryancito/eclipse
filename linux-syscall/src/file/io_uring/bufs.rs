@@ -330,6 +330,23 @@ impl Syscall<'_> {
             None
         };
         let want = if msg.is_some() { 0 } else { sqe.len() as usize };
+        // `optlen`: how many bytes the whole multishot receive takes at
+        // most; the shot that reaches it is the last (`mshot_total_len`).
+        // `MULTISHOT_MAX_RETRY`: after 32 shots in a row the receive lets the
+        // other requests on the worker have a turn; one capped by a `len` of
+        // its own (`IORING_RECV_MSHOT_CAP`) after every shot.
+        let turn = if want != 0 { 1 } else { 32 };
+        let mut shots = 0u32;
+        let mut left = if recv && sqe.file_index() != 0 {
+            Some(sqe.file_index() as usize)
+        } else {
+            None
+        };
+        let cap = |want: usize, left: Option<usize>| match (want, left) {
+            (w, None) => w,
+            (0, Some(l)) => l,
+            (w, Some(l)) => w.min(l),
+        };
         loop {
             {
                 let seen = inf.notify.gen();
@@ -343,7 +360,7 @@ impl Syscall<'_> {
                 }
             }
             if recv && sqe.ioprio() as u32 & IORING_RECVSEND_BUNDLE != 0 {
-                let picks = match pick_bundle(ring, sqe.buf_index(), want) {
+                let picks = match pick_bundle(ring, sqe.buf_index(), cap(want, left)) {
                     Ok(p) => p,
                     Err(e) => return Issued::Done(neg(e), 0),
                 };
@@ -355,9 +372,13 @@ impl Syscall<'_> {
                     }
                     Ok(n) => {
                         let (f, empty) = commit_bundle(ring, &picks, n);
+                        let done = left.map(|l| {
+                            left = Some(l.saturating_sub(n));
+                            l <= n
+                        });
                         // A bundle with no buffers left to go on with is
                         // the request's last (`REQ_F_BL_EMPTY`).
-                        if empty {
+                        if empty || done == Some(true) {
                             return Issued::Done(n as i32, f);
                         }
                         let more = ring.post_more(Cqe {
@@ -368,6 +389,10 @@ impl Syscall<'_> {
                         });
                         if !more {
                             return Issued::Done(n as i32, f);
+                        }
+                        shots += 1;
+                        if shots.is_multiple_of(turn) {
+                            kernel_hal::thread::yield_now().await;
                         }
                     }
                     Err(LxError::EAGAIN) => recycle_bundle(ring, picks),
@@ -381,11 +406,14 @@ impl Syscall<'_> {
             let min = msg
                 .as_ref()
                 .map_or(0, |h| 16 + h.msg_namelen as usize + h.msg_controllen);
-            let pick = match pick_buffer_min(ring, sqe.buf_index(), want, min) {
+            let pick = match pick_buffer_min(ring, sqe.buf_index(), cap(want, left), min) {
                 Ok(p) => p,
                 Err(e) => return Issued::Done(neg(e), 0),
             };
-            let (addr, len) = (pick.addr as usize, pick.len as usize);
+            let (addr, mut len) = (pick.addr as usize, pick.len as usize);
+            if let Some(l) = left {
+                len = len.min(l);
+            }
             let mut last = false;
             let r = if let Some(h) = msg.as_ref() {
                 let flags = sqe.op_flags() as usize | MSG_DONTWAIT;
@@ -411,6 +439,10 @@ impl Syscall<'_> {
                 }
                 Ok(n) => {
                     let f = commit_buffer(ring, &pick, n);
+                    if let Some(l) = left {
+                        left = Some(l.saturating_sub(n));
+                        last |= l <= n;
+                    }
                     // The last shot, or one the CQ has no room for, is the
                     // request's own completion (`io_recv_finish`).
                     if last {
@@ -424,6 +456,10 @@ impl Syscall<'_> {
                     });
                     if !more {
                         return Issued::Done(n as i32, f);
+                    }
+                    shots += 1;
+                    if shots.is_multiple_of(turn) {
+                        kernel_hal::thread::yield_now().await;
                     }
                 }
                 Err(LxError::EAGAIN) => recycle_buffer(ring, pick),
@@ -440,8 +476,8 @@ impl Syscall<'_> {
 #[derive(Clone, Copy)]
 pub(super) struct Pick {
     group: u16,
-    addr: u64,
-    len: u32,
+    pub(super) addr: u64,
+    pub(super) len: u32,
     bid: u16,
     /// Its place in a buffer ring; `None` for a classic buffer.
     at: Option<u16>,
