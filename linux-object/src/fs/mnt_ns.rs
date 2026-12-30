@@ -204,12 +204,15 @@ impl MountNamespace {
             .vfs()
             .top()
             .copy_tree_with(
-                &mut |fs: &Arc<dyn FileSystem>| match flagged_fs::copy_with_own_state(fs) {
-                    Some((copy, old, new)) => {
-                        states.push((old, new));
-                        copy
+                &mut |fs: &Arc<dyn FileSystem>| {
+                    super::mount_ops::note_mounted_again(fs);
+                    match flagged_fs::copy_with_own_state(fs) {
+                        Some((copy, old, new)) => {
+                            states.push((old, new));
+                            copy
+                        }
+                        None => fs.clone(),
                     }
-                    None => fs.clone(),
                 },
             );
         // The namespace's root in the copy; the copy's top where the
