@@ -982,8 +982,11 @@ impl CurrentThreadExt for CurrentThread {
         // the IRQ-off Linux lock BEFORE touching user memory: the page fault
         // below may read a page from a served disk and park, which must not
         // happen with the lock held (see `release_robust_locks_of`).
-        let mut clear_child_tid =
-            core::mem::replace(&mut self.lock_linux().clear_child_tid, 0.into());
+        let mut clear_child_tid = {
+            let mut me = self.lock_linux();
+            me.exiting = true;
+            core::mem::replace(&mut me.clear_child_tid, 0.into())
+        };
         // perform futex wake 1
         // ref: http://man7.org/linux/man-pages/man2/set_tid_address.2.html
         if !clear_child_tid.is_null() {
@@ -1307,6 +1310,9 @@ pub struct LinuxThread {
     /// Kernel performs futex wake when thread exits.
     /// Ref: <http://man7.org/linux/man-pages/man2/set_tid_address.2.html>
     clear_child_tid: UserOutPtr<i32>,
+    /// On its way out (`PF_EXITING`): set as its exit begins, before the
+    /// `clear_child_tid` wake a `pthread_join` waits for.
+    pub exiting: bool,
     /// Linux signals
     pub signals: Sigset,
     /// Signal mask.
@@ -1697,6 +1703,7 @@ impl LinuxThread {
     pub fn initial() -> LinuxThread {
         LinuxThread {
             clear_child_tid: 0.into(),
+            exiting: false,
             signals: Sigset::default(),
             signal_mask: Sigset::default(),
             saved_sigmask: None,
@@ -1825,6 +1832,7 @@ impl LinuxThread {
             // child_tidptr : NULL`. The clone path installs it afterwards
             // when the flag is there; a plain fork leaves it null.
             clear_child_tid: 0.into(),
+            exiting: false,
             // A `fork` from inside a handler does leave the child inside it,
             // but what keeps a second signal out of a running handler is the
             // MASK above -- sigaction(2) blocks the handler's own signal for
@@ -1857,6 +1865,8 @@ impl LinuxThread {
     pub fn reset_for_exec(&mut self) {
         let Self {
             clear_child_tid,
+            // A thread inside `execve` is not on its way out.
+            exiting: _,
             signals: _,
             signal_mask: _,
             saved_sigmask,
@@ -1955,6 +1965,13 @@ impl LinuxThread {
     /// handler learns about the first. A real-time one is queued again.
     pub fn queue_signal(&mut self, signal: Signal, info: Option<SigInfo>) {
         let _ = self.queue.send(&mut self.signals, signal, info, None);
+    }
+
+    /// The information of the signals pending on this thread: those sent to
+    /// it alone, or (`shared`) those sent to the process that it was chosen
+    /// to take. See [`SigQueue::infos`].
+    pub fn pending_infos(&self, shared: bool) -> alloc::vec::Vec<SigInfo> {
+        self.queue.infos(Some(shared))
     }
 
     /// [`Self::queue_signal`], counted against the receiving user `to`:
@@ -2181,6 +2198,7 @@ mod signal_delivery_tests {
     fn thread() -> LinuxThread {
         LinuxThread {
             clear_child_tid: 0.into(),
+            exiting: false,
             signals: Sigset::default(),
             signal_mask: Sigset::default(),
             saved_sigmask: None,
@@ -2889,6 +2907,7 @@ mod clone_inheritance_tests {
         saved.insert(Signal::SIGWINCH);
         LinuxThread {
             clear_child_tid: 0x7fff_0000.into(),
+            exiting: false,
             signals,
             signal_mask,
             saved_sigmask: Some(saved),

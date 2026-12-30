@@ -770,6 +770,8 @@ impl NewChild for Process {
                         fd_table::forget_released();
                         // Only now may a `wait*` take it (`exit_handover`).
                         lp.mark_exit_handed_over();
+                        // And a pidfd of it is readable from now on.
+                        child.signal_set(exit_handover::ZOMBIE_SIGNAL);
                     }
                     // The parent it has NOW, which after an adoption is the
                     // adopter. Working it out again from the parent it was
@@ -1749,6 +1751,13 @@ impl LinuxProcess {
         self.exec_claimed.store(false, Ordering::Release);
     }
 
+    /// A thread is in `execve`, waiting for the others to be gone: a
+    /// `PTRACE_ATTACH` then is `EAGAIN`, since the tracer may be the one
+    /// it waits for (a traced thread's death it has to collect).
+    pub fn exec_in_progress(&self) -> bool {
+        self.exec_claimed.load(Ordering::Acquire)
+    }
+
     /// Whether `pid` is a child of this process that has exited and has not
     /// been collected by `wait*` yet -- a zombie. Its `Process` has already
     /// left the job (`ROOT_JOB.find_process` misses it), but `kill(2)` must
@@ -1789,6 +1798,12 @@ impl LinuxProcess {
         }
         drop(inner);
         drop((live, zombie));
+    }
+
+    /// The information of the signals sent to the process that every thread
+    /// has blocked (`signal->shared_pending`): `PTRACE_PEEKSIGINFO`.
+    pub fn shared_pending_infos(&self) -> Vec<crate::signal::SigInfo> {
+        self.inner.lock().shared_queue.infos(None)
     }
 
     /// How many children this process is still carrying the "file no zombie
@@ -6330,7 +6345,7 @@ pub use pending_timer::{drop_pending_timer_signal, with_pending_timer_signal};
 mod exit_path;
 use exit_path::ExitPathSummary;
 
-mod exit_handover;
+pub(crate) mod exit_handover;
 
 mod child_event;
 mod exited_leader;

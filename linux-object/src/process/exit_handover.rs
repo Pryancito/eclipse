@@ -37,6 +37,29 @@ use core::sync::atomic::AtomicU8;
 pub(super) struct ExitStage(AtomicU8);
 
 const ZOMBIE: u8 = 1;
+
+/// Set on a process once a `wait*` may collect it: what a pidfd of it waits
+/// for, since `pidfd_poll` says readable only once the process is a zombie,
+/// not when its last thread is gone (that is before its teardown).
+pub const ZOMBIE_SIGNAL: Signal = Signal::USER_SIGNAL_7;
+
+/// The signal `proc` asserts once [`exit_waitable`] holds: a process with no
+/// Linux side has no teardown to wait for.
+pub fn waitable_signal(proc: &Process) -> Signal {
+    if proc.try_linux().is_some() {
+        ZOMBIE_SIGNAL
+    } else {
+        Signal::PROCESS_TERMINATED
+    }
+}
+
+/// Whether `proc` has exited and a `wait*` may collect it now (or has).
+pub fn exit_waitable(proc: &Process) -> bool {
+    matches!(proc.status(), Status::Exited(_))
+        && proc
+            .try_linux()
+            .is_none_or(|lp| lp.exit_stage.0.load(Ordering::Acquire) >= ZOMBIE)
+}
 const REAPED: u8 = 2;
 
 impl LinuxProcess {

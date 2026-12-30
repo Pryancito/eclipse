@@ -5,7 +5,7 @@ use crate::sync::{Event, EventBus};
 use alloc::sync::Arc;
 use lock::Mutex;
 use zircon_object::object::*;
-use zircon_object::task::{Process, Status, Thread, ThreadState};
+use zircon_object::task::{Process, Thread, ThreadState};
 
 /// Linux `PIDFD_THREAD`: a pidfd of one thread rather than of its process.
 ///
@@ -195,7 +195,10 @@ impl PidFd {
         }
         let (obj, signal): (Arc<dyn KernelObject>, Signal) = match &self.thread {
             Some(thread) => (thread.clone(), Signal::THREAD_TERMINATED),
-            None => (self.process.clone(), Signal::PROCESS_TERMINATED),
+            None => (
+                self.process.clone(),
+                crate::process::exit_handover::waitable_signal(&self.process),
+            ),
         };
         let bus = Arc::downgrade(&self.eventbus);
         obj.add_signal_callback(alloc::boxed::Box::new(move |now| {
@@ -214,7 +217,7 @@ impl PidFd {
     pub(crate) fn exited(&self) -> bool {
         match &self.thread {
             Some(thread) => thread.state() == ThreadState::Dead,
-            None => matches!(self.process.status(), Status::Exited(_)),
+            None => crate::process::exit_handover::exit_waitable(&self.process),
         }
     }
 
@@ -373,7 +376,11 @@ impl FileLike for PidFd {
             }
             None => {
                 let process: Arc<dyn KernelObject> = self.process.clone();
-                process.wait_signal(Signal::PROCESS_TERMINATED).await;
+                process
+                    .wait_signal(crate::process::exit_handover::waitable_signal(
+                        &self.process,
+                    ))
+                    .await;
             }
         }
         self.eventbus.lock().set(Event::READABLE);

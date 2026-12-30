@@ -150,6 +150,16 @@ impl Insn {
             k: u32::from_ne_bytes([b[4], b[5], b[6], b[7]]),
         }
     }
+
+    /// `struct sock_filter` as user memory holds it.
+    pub fn to_bytes(&self) -> [u8; 8] {
+        let mut b = [0u8; 8];
+        b[..2].copy_from_slice(&self.code.to_ne_bytes());
+        b[2] = self.jt;
+        b[3] = self.jf;
+        b[4..].copy_from_slice(&self.k.to_ne_bytes());
+        b
+    }
 }
 
 /// The instructions `seccomp_check_filter` lets through, by their code
@@ -478,6 +488,8 @@ pub struct Filter {
     insns: usize,
     /// How many filters the chain has.
     count: usize,
+    /// Installed with `SECCOMP_FILTER_FLAG_LOG` (`PTRACE_SECCOMP_GET_METADATA`).
+    log: bool,
     /// The program's bytes, charged to the process that installed it.
     _charge: Charge,
 }
@@ -486,6 +498,17 @@ impl Filter {
     /// `prog` in front of `prev`. `EINVAL` for a program [`check`] refuses,
     /// `ENOMEM` for a chain that would be too long.
     pub fn new(prog: Vec<Insn>, prev: Option<Arc<Filter>>, charge: Charge) -> LxResult<Arc<Self>> {
+        Self::new_logged(prog, prev, charge, false)
+    }
+
+    /// [`Self::new`], of a filter installed with `SECCOMP_FILTER_FLAG_LOG`
+    /// when `log`.
+    pub fn new_logged(
+        prog: Vec<Insn>,
+        prev: Option<Arc<Filter>>,
+        charge: Charge,
+        log: bool,
+    ) -> LxResult<Arc<Self>> {
         check(&prog)?;
         let (insns, count) = prev.as_ref().map_or((0, 0), |p| (p.insns, p.count));
         let insns = insns + prog.len() + if count == 0 { 0 } else { INSNS_PER_FILTER };
@@ -497,6 +520,7 @@ impl Filter {
             prev,
             insns,
             count: count + 1,
+            log,
             _charge: charge,
         }))
     }
@@ -523,6 +547,23 @@ impl Filter {
             }
         }
         Verdict::of(strictest)
+    }
+
+    /// The `off`-th filter of the chain, counted from the oldest
+    /// (`get_nth_filter`): `None` past the newest.
+    pub fn nth_from_oldest(&self, off: u64) -> Option<&Filter> {
+        let back = (self.count as u64).checked_sub(off)?.checked_sub(1)?;
+        self.chain().nth(back as usize)
+    }
+
+    /// Installed with `SECCOMP_FILTER_FLAG_LOG`.
+    pub fn logs(&self) -> bool {
+        self.log
+    }
+
+    /// The program, as it was installed (`PTRACE_SECCOMP_GET_FILTER`).
+    pub fn program(&self) -> &[Insn] {
+        &self.prog
     }
 
     /// Whether `older` is this filter or one of those it was put in front of.
@@ -566,6 +607,14 @@ impl Seccomp {
             Seccomp::Disabled => MODE_DISABLED,
             Seccomp::Strict => MODE_STRICT,
             Seccomp::Filter(_) => MODE_FILTER,
+        }
+    }
+
+    /// The filter chain of filter mode.
+    pub fn chain(&self) -> Option<&Arc<Filter>> {
+        match self {
+            Seccomp::Filter(f) => Some(f),
+            _ => None,
         }
     }
 

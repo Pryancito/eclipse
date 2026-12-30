@@ -104,12 +104,25 @@ impl Syscall<'_> {
         let mine = self.thread.lock_linux().seccomp().clone();
         let siblings = if flags & FLAG_TSYNC != 0 {
             let mut threads = self.zircon_process().threads();
-            threads.retain(|t| t.id() != self.thread.id());
+            // Not the caller, and not a thread on its way out (a leader
+            // that called `pthread_exit` stays listed): Linux's
+            // `seccomp_can_sync_threads` skips `PF_EXITING` threads.
+            threads.retain(|t| {
+                use zircon_object::task::ThreadState::{Dead, Dying};
+                t.id() != self.thread.id()
+                    && !matches!(t.state(), Dying | Dead)
+                    && !t.try_lock_linux().is_some_and(|l| l.exiting)
+            });
             threads
         } else {
             Default::default()
         };
-        let filter = Filter::new(prog, mine.filter_to_extend()?, charge)?;
+        let filter = Filter::new_logged(
+            prog,
+            mine.filter_to_extend()?,
+            charge,
+            flags & FLAG_LOG != 0,
+        )?;
         // All or none: one thread with a filter this one does not have, and
         // nobody changes.
         for t in &siblings {

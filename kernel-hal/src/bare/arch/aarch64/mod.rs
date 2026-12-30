@@ -75,8 +75,38 @@ fn init_percpu_control_regs() {
     unsafe { barrier::isb(barrier::SY) };
 }
 
+/// MDSCR_EL1.SS, software step.
+const MDSCR_SS: u64 = 1;
+
+/// Turn software step on or off for the trip to EL0 about to be made:
+/// see `UserContext::enter_uspace`. Written only when it changes.
+#[inline]
+pub fn set_user_step(on: bool) {
+    let mut mdscr: u64;
+    // SAFETY: MDSCR_EL1 is this CPU's debug control; SS only has an effect
+    // on exceptions from EL0, since KDE stays clear.
+    unsafe {
+        core::arch::asm!("mrs {0}, mdscr_el1", out(reg) mdscr);
+        if (mdscr & MDSCR_SS != 0) != on {
+            mdscr ^= MDSCR_SS;
+            core::arch::asm!("msr mdscr_el1, {0}", in(reg) mdscr);
+        }
+    }
+}
+
+/// Open the OS lock and the OS double lock, which hold back every debug
+/// exception -- the single step a tracer asks for among them -- and which
+/// a core may come out of reset with (`clear_os_lock` in Linux).
+fn clear_os_lock() {
+    // SAFETY: writes of this CPU's debug lock registers, nothing else.
+    unsafe {
+        core::arch::asm!("msr osdlr_el1, xzr", "msr oslar_el1, xzr", "isb");
+    }
+}
+
 pub fn primary_init_early() {
     init_percpu_control_regs();
+    clear_os_lock();
     CMDLINE.init_once_by(KCONFIG.cmdline.to_string());
     FIRMWARE.init_once_by(KCONFIG.firmware_type.to_string());
     drivers::init_early();
@@ -120,6 +150,7 @@ pub fn secondary_init() {
     // the "unknown" that makes a core a target of every TLB shootdown in the
     // system regardless of whose address space it is flushing.
     crate::vm::activate_kernel_paging();
+    clear_os_lock();
     //
     // Bring up this core's half of the GIC. This used to be two writes done
     // by hand here -- GICC_CTLR and GICC_PMR, the CPU interface -- and it

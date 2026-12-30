@@ -100,5 +100,17 @@ async fn kill_and_wait_for_siblings(caller: &Arc<Thread>, proc: &Arc<Process>) -
             lp.rehome_shared_signals(proc, &sibling);
         }
     }
+    // A traced thread is gone once its tracer has its death, and not
+    // before (`release_task`): the exec waits for that, killably, and
+    // a tracer that tries to attach meanwhile is told `EAGAIN`.
+    while linux_object::process::ptrace::death_uncollected(proc.id(), caller.id()) {
+        if linux_object::process::fatal_signal_pending(caller) {
+            return Err(LxError::EAGAIN);
+        }
+        kernel_hal::thread::sleep_until(
+            kernel_hal::timer::timer_now() + core::time::Duration::from_millis(5),
+        )
+        .await;
+    }
     Ok(())
 }

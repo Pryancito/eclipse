@@ -20,6 +20,10 @@ use core::sync::atomic::AtomicUsize;
 use zircon_object::vm::{MMUFlags, VmAddressRegion, PAGE_SIZE};
 
 pub mod regs;
+/// aarch64's register sets.
+pub mod regs_arm64;
+/// riscv64's register sets.
+pub mod regs_riscv;
 #[cfg(test)]
 mod tests;
 /// Yama's restrictions on who may attach.
@@ -130,7 +134,8 @@ pub fn stop_status(kind: StopKind, options: u32) -> i32 {
     (sig << 8) | 0x7f
 }
 
-/// What `PTRACE_GET_SYSCALL_INFO` describes: the stop the tracee is in.
+/// What `PTRACE_GET_SYSCALL_INFO` describes of the call a tracee stopped
+/// in, read off its registers at the time of asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SyscallInfo {
     /// The number of the call being made (entry and exit).
@@ -167,8 +172,10 @@ pub struct TraceeState {
     pub event_msg: u64,
     /// The system call the tracee is in, for `orig_rax`: -1 outside one.
     pub orig_syscall: i64,
-    /// The call of a syscall stop, for `PTRACE_GET_SYSCALL_INFO`.
-    pub syscall: SyscallInfo,
+    /// aarch64's `orig_x0`, riscv64's `orig_a0`: the first argument of that
+    /// call, which the answer's register may no longer hold (riscv64 has
+    /// `-ENOSYS` there at every stop, aarch64 once the call is skipped).
+    pub orig_arg0: u64,
     /// `PTRACE_INTERRUPT` (or the `SIGSTOP` of `PTRACE_ATTACH` for a new
     /// child) asked for a stop the tracee has not reached yet.
     pub interrupt: bool,
@@ -179,8 +186,8 @@ pub struct TraceeState {
     /// The debug registers as the tracer set them (`u_debugreg`): kept,
     /// not acted on.
     pub debugreg: [u64; 8],
-    /// TF was set by `PTRACE_SINGLESTEP`, not by the program: cleared when
-    /// the stepping ends.
+    /// TF (aarch64: PSTATE.SS) was set by `PTRACE_SINGLESTEP`, not by the
+    /// program: cleared when the stepping ends.
     pub forced_tf: bool,
     /// A `PTRACE_EVENT_FORK`/`VFORK`/`CLONE` stop owed at the end of the
     /// syscall that made the child.
@@ -217,7 +224,7 @@ impl Default for TraceeState {
             siginfo: None,
             event_msg: 0,
             orig_syscall: -1,
-            syscall: SyscallInfo::default(),
+            orig_arg0: 0,
             interrupt: false,
             dead: None,
             detached: false,
@@ -389,9 +396,6 @@ pub fn detach(t: &Arc<Tracee>, signal: u8) {
 
 /// [`detach`], or the tracer's death (`exit_ptrace`) when `!asked`.
 fn let_go(t: &Arc<Tracee>, signal: u8, asked: bool) {
-    // Only the x86_64 single step is told apart below.
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = asked;
     {
         let mut s = t.state.lock();
         // `PTRACE_DETACH` ends a single step (`ptrace_disable`). The
@@ -399,10 +403,9 @@ fn let_go(t: &Arc<Tracee>, signal: u8, asked: bool) {
         // dies of the `SIGTRAP` nobody takes, as on Linux, and a program
         // left stepping (`ssdd`'s spinning children) does not spin on
         // forever.
-        #[cfg(target_arch = "x86_64")]
         if asked && s.forced_tf {
             if let Some(thread) = t.thread() {
-                let _ = thread.with_context(|ctx| ctx.general_mut().rflags &= !(1 << 8));
+                let _ = thread.with_context(clear_step);
             }
             s.forced_tf = false;
         }
@@ -414,6 +417,22 @@ fn let_go(t: &Arc<Tracee>, signal: u8, asked: bool) {
     }
     forget(t);
     wake(t);
+}
+
+/// Take the single-step bit out of a tracee's flags: TF on x86_64,
+/// PSTATE.SS on aarch64. riscv64 has no single step.
+pub fn clear_step(ctx: &mut kernel_hal::context::UserContext) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        ctx.general_mut().rflags &= !(1 << 8);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let spsr = ctx.status_register() & !(regs_arm64::PSTATE_SS as usize);
+        ctx.set_status_register(spsr);
+    }
+    #[cfg(target_arch = "riscv64")]
+    let _ = ctx;
 }
 
 /// Wake the tracee to look at its state again (a resume, a detach).
@@ -446,6 +465,21 @@ pub fn tracees_of(tracer: KoID) -> Vec<Arc<Tracee>> {
             !gone
         })
         .collect()
+}
+
+/// Whether a thread of process `proc` other than `me` died traced and its
+/// tracer has not collected the death yet: until it has, an `execve` in
+/// `me` waits (`de_thread` waits for `release_task`), also for a thread that
+/// was already gone before the `execve` began.
+pub fn death_uncollected(proc: KoID, me: KoID) -> bool {
+    any_traced()
+        && TRACEES.lock().values().any(|t| {
+            if t.pid != proc || t.koid == me {
+                return false;
+            }
+            let s = t.state.lock();
+            s.dead.is_some() && !s.detached
+        })
 }
 
 /// The tracee of `tracer` that user space calls `tid`.
@@ -612,8 +646,12 @@ pub async fn stop(thread: &Arc<Thread>, t: &Arc<Tracee>, kind: StopKind) -> Opti
             kind,
             StopKind::SyscallEntry | StopKind::SyscallExit | StopKind::Event(_)
         ) {
+            // From the tracee itself: its pid and its uid (`ptrace_notify`).
             let code = crate::signal::SignalCode((status >> 8) & 0xffff);
-            let info = SigInfo::from_user(LinuxSignal::SIGTRAP, 0, 0, code);
+            let (pid, uid) = thread.proc().try_linux().map_or((0, 0), |lp| {
+                (lp.pid_vnr(t.tid) as i32, lp.credentials().ruid)
+            });
+            let info = SigInfo::from_user(LinuxSignal::SIGTRAP, pid, uid, code);
             s.siginfo = Some(info);
         }
         s.stop = Some(kind);
@@ -667,6 +705,16 @@ pub fn thread_exited(thread: &Thread, status: i32) {
         forget_and_tell(&t);
         return;
     }
+    // The tracer that is also the parent of a dying process hears of it as
+    // its child's exit: no second report of the same death.
+    // Asked of the thread's own process, not looked up by pid: by now the
+    // parent may have reaped it already, and a second report of the death
+    // of a pid it no longer knows is what crashed `strace -f`.
+    // Decided before the death is filed: a report filed first was there
+    // for the tracer's `wait*` to take until the record was forgotten, and
+    // the zombie came after it, a second time (`strace -f` again).
+    let parent = thread.proc().try_linux().and_then(|lp| lp.parent());
+    let parent_of_leader = t.tid == t.pid && parent.as_ref().is_some_and(|p| p.id() == t.tracer);
     {
         let mut s = t.state.lock();
         if s.detached {
@@ -674,15 +722,10 @@ pub fn thread_exited(thread: &Thread, status: i32) {
         }
         s.dead = Some(status);
         s.stop = None;
-        s.report = Some(status);
+        if !parent_of_leader {
+            s.report = Some(status);
+        }
     }
-    // The tracer that is also the parent of a dying process hears of it as
-    // its child's exit: no second report of the same death.
-    // Asked of the thread's own process, not looked up by pid: by now the
-    // parent may have reaped it already, and a second report of the death
-    // of a pid it no longer knows is what crashed `strace -f`.
-    let parent = thread.proc().try_linux().and_then(|lp| lp.parent());
-    let parent_of_leader = t.tid == t.pid && parent.as_ref().is_some_and(|p| p.id() == t.tracer);
     if parent_of_leader {
         if let Some(lp) = parent.as_ref().and_then(|p| p.try_linux()) {
             lp.note_traced_death(t.pid);
