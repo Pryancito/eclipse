@@ -1553,7 +1553,7 @@ impl File {
 
     /// True for a `pipe2` pipe or a FIFO node — not seekable / not
     /// `pread`/`pwrite`-able (`ESPIPE`).
-    fn is_pipe_or_fifo(&self) -> bool {
+    pub fn is_pipe_or_fifo(&self) -> bool {
         let inner = self.inner.read();
         inner.inode.downcast_ref::<super::pipe::Pipe>().is_some()
             || matches!(

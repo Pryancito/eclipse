@@ -242,6 +242,131 @@ struct Req {
     /// The tags of the registered file and buffer it uses: theirs are
     /// posted only once it is done with them.
     holds: Vec<Arc<linux_object::fs::io_uring::RsrcTag>>,
+    /// A `POLL_ADD` armed on its file's events since it was handed to the
+    /// worker ([`arm_poll`]).
+    arm: Mutex<Option<PollArm>>,
+    /// A `READV`/`WRITEV` handed to the worker: its vector, copied when it
+    /// was submitted (`IORING_FEAT_SUBMIT_STABLE`).
+    iovs: Mutex<Option<Vec<[u64; 2]>>>,
+}
+
+/// A poll armed on its file's events (`io_poll_add`, then `io_poll_wake`
+/// for each event): the completions are posted where the file publishes.
+struct PollArm {
+    /// The events it waits for (a `POLL_UPDATE` changes them).
+    events: Arc<core::sync::atomic::AtomicU32>,
+    _sub: linux_object::sync::ReadinessSub,
+}
+
+/// Whether `req`'s file is an O_NONBLOCK pipe or FIFO, which the ring
+/// still waits on (see `must_wait`).
+fn nb_pipe(req: &Req) -> bool {
+    req.file.as_ref().is_some_and(|f| {
+        f.flags().non_block()
+            && f.clone()
+                .downcast_arc::<linux_object::fs::File>()
+                .is_ok_and(|f| f.is_pipe_or_fifo())
+    })
+}
+
+/// What a bus publication says, as poll events.
+fn bus_events(e: linux_object::sync::Event) -> PollEvents {
+    use linux_object::sync::Event;
+    let mut p = PollEvents::empty();
+    if e.contains(Event::READABLE) {
+        p |= PollEvents::IN;
+    }
+    if e.contains(Event::WRITABLE) {
+        p |= PollEvents::OUT;
+    }
+    if e.contains(Event::ERROR) {
+        p |= PollEvents::ERR;
+    }
+    if e.contains(Event::CLOSED) {
+        p |= PollEvents::HUP;
+    }
+    p
+}
+
+/// Arm `req`, a `POLL_ADD` handed to the worker, on its file's events, if
+/// the file offers them ([`FileLike::listen_events`]): each event then
+/// completes it (or, multishot, posts one more completion) at once, from
+/// the publisher, with only the CQ touched; the worker does the rest.
+fn arm_poll(ring: &Arc<Ring>, req: &Req) -> Option<PollArm> {
+    if req.op() != op::POLL_ADD {
+        return None;
+    }
+    let file = req.file.as_ref()?;
+    let inf = req.inflight.clone()?;
+    let multi = req.sqe.len() & IORING_POLL_ADD_MULTI != 0;
+    let events = poll_events(req.sqe.op_flags());
+    let want = Arc::new(core::sync::atomic::AtomicU32::new(events.bits() as u32));
+    let w = want.clone();
+    let r = Arc::downgrade(ring);
+    // A poll of the ring's own eventfd does not signal it again
+    // (`eventfd_signal_allowed`), or each completion would make another.
+    let own_efd = ring.eventfd.lock().as_ref().is_some_and(|(e, _)| {
+        let e: Arc<dyn FileLike> = e.clone();
+        Arc::ptr_eq(&e, file)
+    });
+    let inf2 = inf.clone();
+    let l: linux_object::sync::Listener = Arc::new(move |published, _state| {
+        if inf.is_cancelled().is_some() {
+            return true;
+        }
+        let Some(ring) = r.upgrade() else {
+            return true;
+        };
+        let asked = PollEvents::from_bits_truncate(w.load(Ordering::Acquire) as u16)
+            | PollEvents::ERR
+            | PollEvents::HUP;
+        let mask = bus_events(published) & asked;
+        if mask.is_empty() {
+            return false;
+        }
+        let cqe = |flags| Cqe {
+            user_data: inf.user_data.load(Ordering::Acquire),
+            res: mask.bits() as i32,
+            flags,
+            big: [0; 2],
+        };
+        // A wakeup of the ring's own eventfd by the ring makes a multishot
+        // poll one-shot (`io_poll_wake` on `EPOLL_URING_WAKE`), which breaks
+        // the loop of a completion signalling the eventfd that completes
+        // the poll again; and that last completion does not signal again.
+        let from_ring = linux_object::fs::io_uring::uring_waking();
+        if multi && !from_ring && ring.post_quiet(cqe(IORING_CQE_F_MORE), false, true) {
+            inf.notify.notify();
+            return false;
+        }
+        // The one completion, or a multishot's last: the CQ is full.
+        if inf.cancel(POSTED) {
+            ring.post_quiet(cqe(0), true, !(own_efd && from_ring));
+        }
+        true
+    });
+    let sub = file.listen_events(events, l)?;
+    // A multishot poll of a file that is ready already completes once at
+    // once (`io_poll_add` → `__io_arm_poll_handler`).
+    if multi {
+        let now = ready_now(file, events);
+        if !now.is_empty() {
+            let cqe = Cqe {
+                user_data: req.user_data(),
+                res: now.bits() as i32,
+                flags: IORING_CQE_F_MORE,
+                big: [0; 2],
+            };
+            if !ring.post_more(cqe) && inf2.cancel(POSTED) {
+                let last = Cqe { flags: 0, ..cqe };
+                ring.post(last, false, false);
+            }
+        }
+    }
+    Some(PollArm {
+        events: want,
+        _sub: sub,
+    })
 }
 
 impl Req {
@@ -266,6 +391,10 @@ struct Link {
 /// a failure is cancelled, unless the failing one was `IOSQE_IO_HARDLINK`.
 struct Chain {
     links: VecDeque<Link>,
+    /// Waits for everything submitted before it (`REQ_F_IO_DRAIN` on the
+    /// head): a drain anywhere in the link puts it on the head, and on the
+    /// request after the link (`io_init_req_drain`, `drain_next`).
+    drain: bool,
 }
 
 impl Chain {
@@ -273,9 +402,7 @@ impl Chain {
         self.links.front().map_or(0, |l| l.req.seq)
     }
     fn drains(&self) -> bool {
-        self.links
-            .front()
-            .is_some_and(|l| l.req.sqe.flags() & IOSQE_IO_DRAIN != 0)
+        self.drain
     }
 }
 
@@ -503,7 +630,10 @@ async fn poll_multishot(
                 flags: IORING_CQE_F_MORE,
                 big: [0; 2],
             };
-            if !ring.post_more(cqe) {
+            let f = file.clone();
+            let refresh: linux_object::fs::io_uring::Refresh =
+                Arc::new(move || ready_now(&f, events).bits() as u32);
+            if !ring.post_poll_more(cqe, refresh) {
                 return Issued::Done(mask.bits() as i32, 0);
             }
         }
@@ -535,6 +665,35 @@ async fn poll_multishot(
                 let _ = select(wait, inf.notify.changed(seen)).await;
             }
         }
+    }
+}
+
+/// A multishot `POLL_ADD` armed on its file's events ([`arm_poll`]): the
+/// file's events post its completions; this posts the first if the file is
+/// ready already, follows updates and cancels, and tells the eventfd.
+async fn poll_multishot_armed(
+    ring: &Arc<Ring>,
+    req: &Req,
+    file: &Arc<dyn FileLike>,
+    events: PollEvents,
+    inf: &Arc<Inflight>,
+    arm: PollArm,
+) -> Issued {
+    let _ = (req, file, events);
+    loop {
+        let seen = inf.notify.gen();
+        ring.flush_quiet();
+        if let Some(r) = inf.is_cancelled() {
+            drop(arm);
+            ring.flush_quiet();
+            return Issued::Done(r, 0);
+        }
+        if let Some(u) = inf.update.lock().take() {
+            if u[2] & 1 != 0 {
+                arm.events.store(u[0] as u32 & 0xffff, Ordering::Release);
+            }
+        }
+        inf.notify.changed(seen).await;
     }
 }
 
@@ -787,6 +946,12 @@ impl Syscall<'_> {
                 kernel_hal::timer::timer_now() + d
             })
         };
+        // The min-wait is waited in full even past a shorter timeout
+        // (`io_cqring_min_timer_wakeup` arms the timeout after it).
+        let deadline = match (deadline, min_wait) {
+            (Some(d), Some(m)) => Some(d.max(m)),
+            (d, _) => d,
+        };
         Ok((deadline, min_wait, sigmask, sigsz))
     }
 
@@ -876,7 +1041,13 @@ impl Syscall<'_> {
                         last.timeout = Some(req);
                     }
                 }
-                Some(c) => c.links.push_back(Link { req, timeout: None }),
+                Some(c) => {
+                    if sqe.flags() & IOSQE_IO_DRAIN != 0 {
+                        c.drain = true;
+                        ring.drain_next.store(true, Ordering::Relaxed);
+                    }
+                    c.links.push_back(Link { req, timeout: None })
+                }
                 None => {
                     if sqe.opcode() == op::LINK_TIMEOUT {
                         // Not after a linked request (`io_link_timeout_prep`).
@@ -884,7 +1055,9 @@ impl Syscall<'_> {
                     }
                     let mut links = VecDeque::new();
                     links.push_back(Link { req, timeout: None });
-                    chain = Some(Chain { links });
+                    let drain = (sqe.flags() & IOSQE_IO_DRAIN != 0)
+                        | ring.drain_next.swap(false, Ordering::Relaxed);
+                    chain = Some(Chain { links, drain });
                 }
             }
             if failed {
@@ -940,6 +1113,8 @@ impl Syscall<'_> {
             watch: Mutex::new(None),
             lazy: None,
             holds: Vec::new(),
+            arm: Mutex::new(None),
+            iovs: Mutex::new(None),
         };
         if let Err(e) = self.prep_check(ring, &mut req) {
             req.fail = Some(neg(e));
@@ -1078,6 +1253,11 @@ impl Syscall<'_> {
                         *l.req.watch.lock() = Some(u);
                     }
                 }
+                if l.req.watch.lock().is_none() {
+                    if let Some(a) = arm_poll(ring, &l.req) {
+                        *l.req.arm.lock() = Some(a);
+                    }
+                }
                 if l.req.op() == op::FUTEX_WAIT {
                     arm = l.req.inflight.clone();
                 }
@@ -1122,10 +1302,11 @@ impl Syscall<'_> {
             let ok = link_ok(&link.req, res);
             complete(ring, &link.req, res, cflags, false);
             if let Some(t) = &link.timeout {
-                complete(ring, t, neg(LxError::ECANCELED), 0, false);
+                complete(ring, t, disarmed(t), 0, false);
             }
             if !ok && link.req.sqe.flags() & IOSQE_IO_HARDLINK == 0 {
-                cancel_rest(ring, chain, false);
+                let quiet = link.req.sqe.flags() & IOSQE_CQE_SKIP_SUCCESS != 0;
+                cancel_rest_quiet(ring, chain, false, quiet);
                 return None;
             }
         }
@@ -1151,7 +1332,8 @@ impl Syscall<'_> {
             let ok = link_ok(&link.req, res);
             complete(ring, &link.req, res, cflags, true);
             if !ok && link.req.sqe.flags() & IOSQE_IO_HARDLINK == 0 {
-                cancel_rest(ring, chain, true);
+                let quiet = link.req.sqe.flags() & IOSQE_CQE_SKIP_SUCCESS != 0;
+                cancel_rest_quiet(ring, chain, true, quiet);
                 return;
             }
         }
@@ -1212,11 +1394,18 @@ impl Syscall<'_> {
         };
         match select(work, expire).await {
             Either::Left((done, _)) => {
-                complete(ring, t, neg(LxError::ECANCELED), 0, true);
+                complete(ring, t, disarmed(t), 0, true);
                 finish(done)
             }
             Either::Right((None, _)) => {
-                complete(ring, t, neg(LxError::ETIME), 0, true);
+                // A linked timeout's `-ETIME` is its success
+                // (`IOSQE_CQE_SKIP_SUCCESS` drops it).
+                let fired = if t.sqe.flags() & IOSQE_CQE_SKIP_SUCCESS != 0 {
+                    SILENT
+                } else {
+                    neg(LxError::ETIME)
+                };
+                complete(ring, t, fired, 0, true);
                 (neg(LxError::ECANCELED), 0)
             }
             Either::Right((Some(r), work)) => {
@@ -1279,7 +1468,17 @@ impl Syscall<'_> {
             }
             _ => return false,
         };
-        if msg_dontwait || file.flags().non_block() || !can_wait(file) {
+        // A pipe or FIFO read or written through the ring waits for its
+        // data even when its descriptor is O_NONBLOCK: Linux arms a poll and
+        // retries (`io_rw_should_retry`, pipes having `FMODE_NOWAIT`).
+        let ring_waits = matches!(
+            opcode,
+            op::READ | op::READV | op::READ_FIXED | op::WRITE | op::WRITEV | op::WRITE_FIXED
+        ) && file
+            .clone()
+            .downcast_arc::<linux_object::fs::File>()
+            .is_ok_and(|f| f.is_pipe_or_fifo());
+        if msg_dontwait || (file.flags().non_block() && !ring_waits) || !can_wait(file) {
             return false;
         }
         // `MSG_WAITALL` can need more than is there now: such a read waits
@@ -1401,7 +1600,14 @@ impl Syscall<'_> {
                         return Issued::Done(neg(e), 0);
                     }
                 }
-                done(self.rw_read(fdn(), addr, len, off, opf as usize).await)
+                loop {
+                    let r = self.rw_read(fdn(), addr, len, off, opf as usize).await;
+                    if r == Err(LxError::EAGAIN) && !inline && nb_pipe(req) {
+                        let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::IN).await;
+                        continue;
+                    }
+                    return done(r);
+                }
             }
             op::WRITE | op::WRITE_FIXED => {
                 if sqe.opcode() == op::WRITE_FIXED {
@@ -1409,7 +1615,21 @@ impl Syscall<'_> {
                         return Issued::Done(neg(e), 0);
                     }
                 }
-                done(self.rw_write(fdn(), addr, len, off, opf as usize).await)
+                loop {
+                    let r = self.rw_write(fdn(), addr, len, off, opf as usize).await;
+                    if r == Err(LxError::EAGAIN) && !inline && nb_pipe(req) {
+                        let _ = Ready::new(req.file.as_ref().unwrap(), PollEvents::OUT).await;
+                        continue;
+                    }
+                    return done(r);
+                }
+            }
+            op::READV | op::WRITEV if req.iovs.lock().is_some() => {
+                let v = req.iovs.lock().clone().unwrap();
+                done(
+                    self.rw_iovs_kernel(fdn(), &v, off, opf as usize, sqe.opcode() == op::WRITEV)
+                        .await,
+                )
             }
             op::READV => {
                 let r = if off == u64::MAX || off as i64 == -1 {
@@ -1697,6 +1917,11 @@ impl Syscall<'_> {
             op::POLL_ADD => self.issue_poll(ring, req, inline).await,
             op::TIMEOUT => self.issue_timeout(ring, req).await,
             op::WAITID => {
+                // `io_waitid_prep`: no `waitid_flags` (nor the fields it
+                // does not use).
+                if opf != 0 || addr != 0 || sqe.buf_index() != 0 || sqe.addr3() != 0 {
+                    return Issued::Done(neg(LxError::EINVAL), 0);
+                }
                 let r = self
                     .sys_waitid(
                         sqe.len() as i32,
@@ -1794,6 +2019,40 @@ impl Syscall<'_> {
     /// applied around a plain read or write: `RWF_APPEND` writes at the end,
     /// `RWF_DSYNC`/`RWF_SYNC` sync after it, and the rest change nothing for
     /// one buffer.
+    /// A vector the ring copied, a segment at a time: what moved until a
+    /// short one, or the error of the first.
+    async fn rw_iovs_kernel(
+        &self,
+        fd: FileDesc,
+        iovs: &[[u64; 2]],
+        off: u64,
+        flags: usize,
+        write: bool,
+    ) -> SysResult {
+        let mut total = 0usize;
+        for iov in iovs {
+            if iov[1] == 0 {
+                continue;
+            }
+            let at = if off == u64::MAX || off as i64 == -1 {
+                u64::MAX
+            } else {
+                off + total as u64
+            };
+            match self.rw_iov_kernel(fd, *iov, at, flags, write).await {
+                Ok(n) => {
+                    total += n;
+                    if (n as u64) < iov[1] {
+                        break;
+                    }
+                }
+                Err(e) if total == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok(total)
+    }
+
     async fn rw_iov_kernel(
         &self,
         fd: FileDesc,
@@ -1995,10 +2254,12 @@ impl Syscall<'_> {
             let mut last = false;
             let r = if let Some(h) = msg.as_ref() {
                 let flags = sqe.op_flags() as usize | MSG_DONTWAIT;
-                self.recvmsg_out(fd, h, addr, len, flags).await.map(|(n, end)| {
-                    last = end;
-                    n
-                })
+                self.recvmsg_out(fd, h, addr, len, flags)
+                    .await
+                    .map(|(n, end)| {
+                        last = end;
+                        n
+                    })
             } else if recv {
                 let flags = sqe.op_flags() as usize | MSG_DONTWAIT;
                 self.sys_recvfrom(fd.into(), addr.into(), len, flags, 0.into(), 0.into())
@@ -2094,14 +2355,28 @@ impl Syscall<'_> {
         let multi = flags & IORING_POLL_ADD_MULTI != 0;
         let pre = req.watch.lock().take();
         let _watch = pre.or_else(|| watch_ring(ring, req));
+        let arm = req.arm.lock().take();
         if multi {
+            if let Some(a) = arm {
+                return poll_multishot_armed(ring, req, &file, events, &inf, a).await;
+            }
             return poll_multishot(ring, req, &file, events, &inf).await;
         }
         loop {
             let seen = inf.notify.gen();
+            if arm.is_some() {
+                if let Some(r) = inf.is_cancelled() {
+                    // The file's event posted it, or a cancel came.
+                    ring.flush_quiet();
+                    return Issued::Done(r, 0);
+                }
+            }
             if let Some(u) = inf.update.lock().take() {
                 if u[2] & 1 != 0 {
                     events = poll_events(u[0] as u32);
+                    if let Some(a) = arm.as_ref() {
+                        a.events.store(events.bits() as u32, Ordering::Release);
+                    }
                 }
             }
             let r = {
@@ -2112,8 +2387,9 @@ impl Syscall<'_> {
                     Either::Right(_) => continue,
                 }
             };
-            if _watch.is_some() && !inf.cancel(POSTED) {
+            if (_watch.is_some() || arm.is_some()) && !inf.cancel(POSTED) {
                 // The watcher posted it first, or a cancel came.
+                ring.flush_quiet();
                 return Issued::Done(inf.is_cancelled().unwrap_or(POSTED), 0);
             }
             return Issued::Done(r.bits() as i32, 0);
@@ -2236,8 +2512,18 @@ impl Syscall<'_> {
             let _ = proc.close_file((*fd).into());
         }
         let r0 = install_fixed(ring, slot, files[0].take().unwrap())?;
-        let second = if slot == IORING_FILE_INDEX_ALLOC { slot } else { slot + 1 };
+        let second = if slot == IORING_FILE_INDEX_ALLOC {
+            slot
+        } else {
+            slot + 1
+        };
         let r1 = install_fixed(ring, second, files[1].take().unwrap())?;
+        // `io_pipe_fixed` reports the indices, named or allocated.
+        let (r0, r1) = if slot == IORING_FILE_INDEX_ALLOC {
+            (r0, r1)
+        } else {
+            (slot - 1, slot)
+        };
         out.write([r0 as i32, r1 as i32])?;
         Ok(0)
     }
@@ -2263,7 +2549,7 @@ impl Syscall<'_> {
             let out = UserOutPtr::<i32>::from(sqe.addr() as usize);
             let mut done = 0;
             for fd in fds {
-                let file = self.linux_process().get_file_like(fd.into())?;
+                let file = self.registrable(fd)?;
                 let slot = install_fixed(ring, IORING_FILE_INDEX_ALLOC, file)?;
                 out.add(done).write(slot as i32)?;
                 done += 1;
@@ -2294,7 +2580,11 @@ impl Syscall<'_> {
             let slot = offset as usize + i;
             let tag = tags.map_or(0, |t| t[i]);
             if tag != 0 && fd == IORING_REGISTER_FILES_SKIP {
-                return if done > 0 { Ok(done) } else { Err(LxError::EINVAL) };
+                return if done > 0 {
+                    Ok(done)
+                } else {
+                    Err(LxError::EINVAL)
+                };
             }
             let file = match fd {
                 IORING_REGISTER_FILES_SKIP => {
@@ -3060,16 +3350,22 @@ impl Syscall<'_> {
         // Wait until nothing that matches is in flight.
         loop {
             let seen = ring.posted.gen();
-            let left = ring
+            let (left, left_async) = ring
                 .inflight
                 .lock()
                 .values()
-                .any(|i| key.matches(i) && i.is_cancelled().is_some());
+                .filter(|i| key.matches(i) && i.is_cancelled().is_some())
+                .fold((false, false), |(_, a), i| (true, a || i.forced_async));
             if !left {
                 break;
             }
             if let Some(d) = deadline {
+                // A request waiting on a poll is cancelled at once; one an
+                // io-wq worker runs takes the time it takes.
                 if kernel_hal::timer::timer_now() >= d {
+                    if !left_async {
+                        break;
+                    }
                     return Err(LxError::ETIME);
                 }
                 let sleep = kernel_hal::thread::sleep_until(d);
@@ -3850,13 +4146,40 @@ fn done_inflight(ring: &Arc<Ring>, req: &Req) {
 
 /// What follows a failed link completes with `-ECANCELED`.
 fn cancel_rest(ring: &Arc<Ring>, chain: Chain, async_: bool) {
+    cancel_rest_quiet(ring, chain, async_, false)
+}
+
+/// [`cancel_rest`]; with `quiet` (the failed request asked for
+/// `IOSQE_CQE_SKIP_SUCCESS`: `REQ_F_SKIP_LINK_CQES`), the cancelled ones
+/// post nothing.
+fn cancel_rest_quiet(ring: &Arc<Ring>, chain: Chain, async_: bool, quiet: bool) {
     for l in chain.links {
         // One that failed its own preparation reports that (`io_fail_links`).
-        let res = l.req.fail.unwrap_or(neg(LxError::ECANCELED));
+        let res = if quiet {
+            SILENT
+        } else {
+            l.req.fail.unwrap_or(neg(LxError::ECANCELED))
+        };
         complete(ring, &l.req, res, 0, async_);
         if let Some(t) = &l.timeout {
-            complete(ring, t, neg(LxError::ECANCELED), 0, async_);
+            let r = if quiet {
+                SILENT
+            } else {
+                neg(LxError::ECANCELED)
+            };
+            complete(ring, t, r, 0, async_);
         }
+    }
+}
+
+/// What a linked timeout completes with when its request finished first
+/// (`io_disarm_linked_timeout`): `-ECANCELED`, posted unless it asked for
+/// `IOSQE_CQE_SKIP_SUCCESS`.
+fn disarmed(t: &Req) -> i32 {
+    if t.sqe.flags() & IOSQE_CQE_SKIP_SUCCESS != 0 {
+        SILENT
+    } else {
+        neg(LxError::ECANCELED)
     }
 }
 
@@ -3878,9 +4201,21 @@ fn register_chain(ring: &Arc<Ring>, mut chain: Chain, owner: u64) -> Chain {
             if r.inflight.is_some() {
                 continue;
             }
+            let sqe = r.sqe;
+            // What a vectored request reads its buffers from is the
+            // caller's to reuse once it is submitted.
+            if matches!(sqe.opcode(), op::READV | op::WRITEV)
+                && sqe.flags() & IOSQE_BUFFER_SELECT == 0
+                && (1..=1024).contains(&sqe.len())
+            {
+                if let Ok(v) =
+                    UserInPtr::<[u64; 2]>::from(sqe.addr() as usize).read_array(sqe.len() as usize)
+                {
+                    *r.iovs.lock() = Some(v);
+                }
+            }
             // A plain TIMEOUT at the head of its chain is armed at its
             // submission: its deadline counts from then.
-            let sqe = r.sqe;
             let tflags = sqe.op_flags();
             let deadline = if at == 0
                 && sqe.opcode() == op::TIMEOUT
@@ -3910,6 +4245,7 @@ fn register_chain(ring: &Arc<Ring>, mut chain: Chain, owner: u64) -> Chain {
                 seq: r.seq,
                 armed: AtomicBool::new(false),
                 owner,
+                forced_async: sqe.flags() & IOSQE_ASYNC != 0,
                 deadline: AtomicU64::new(deadline),
             });
             ring.add_inflight(r.seq, i.clone());

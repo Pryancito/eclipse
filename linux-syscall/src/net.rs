@@ -1619,7 +1619,16 @@ impl Syscall<'_> {
             if raw < 0 {
                 return Err(LxError::EBADF);
             }
-            fds.push(proc.get_file_like(FileDesc::from(raw as usize))?);
+            let f = proc.get_file_like(FileDesc::from(raw as usize))?;
+            // An io_uring cannot travel (`scm_fp_copy`: `io_is_uring_fops`
+            // is EINVAL): one sent over a socket it holds would be a
+            // reference cycle nothing ever collects.
+            if f.downcast_ref::<linux_object::fs::io_uring::IoUring>()
+                .is_some()
+            {
+                return Err(LxError::EINVAL);
+            }
+            fds.push(f);
         }
         Ok(fds)
     }

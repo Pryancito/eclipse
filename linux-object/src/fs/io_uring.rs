@@ -524,6 +524,9 @@ pub struct Inflight {
     pub armed: AtomicBool,
     /// The process that submitted it.
     pub owner: u64,
+    /// It was sent to the workers by `IOSQE_ASYNC` (Linux's io-wq), and not
+    /// waiting on a poll: a cancel of it is not immediate.
+    pub forced_async: bool,
     /// A plain TIMEOUT's deadline (nanoseconds of the kernel clock), 0 for
     /// anything else: it still fires once its process is gone.
     pub deadline: AtomicU64,
@@ -539,6 +542,40 @@ pub const POSTED: i32 = i32::MIN + 1;
 /// descriptor, which completes in the poster's context, as Linux's
 /// `io_poll_wake` does. It answers whether it is done.
 pub type Watcher = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What a deferred multishot poll completion reports when it reaches the CQ:
+/// the file's readiness then (`io_poll_check_events` runs `vfs_poll` in the
+/// task work), 0 for nothing to report.
+pub type Refresh = Arc<dyn Fn() -> u32 + Send + Sync>;
+
+/// Per CPU: how deep it is in a ring's wakeup of what waits on it (its
+/// eventfd, its watchers). What that wakes, directly or through an epoll,
+/// knows the ring woke it (`EPOLL_URING_WAKE`). The wakeups run with no
+/// await in between, so nothing else runs on that CPU meanwhile.
+static URING_WAKING: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+
+struct Waking(usize);
+
+impl Waking {
+    fn enter() -> Self {
+        let cpu = kernel_hal::cpu::cpu_id() as usize % URING_WAKING.len();
+        URING_WAKING[cpu].fetch_add(1, Ordering::AcqRel);
+        Waking(cpu)
+    }
+}
+
+impl Drop for Waking {
+    fn drop(&mut self) {
+        URING_WAKING[self.0].fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Whether this CPU is inside a ring's wakeup (`EPOLL_URING_WAKE` in the
+/// key of the wakeup being handled).
+pub fn uring_waking() -> bool {
+    URING_WAKING[kernel_hal::cpu::cpu_id() as usize % URING_WAKING.len()].load(Ordering::Acquire)
+        != 0
+}
 
 impl Inflight {
     /// What a request that must be in place when its submission returns (a
@@ -732,7 +769,6 @@ impl Drop for RsrcTag {
 /// The tags of a table, by slot.
 pub type Tags = Mutex<Vec<Option<Arc<RsrcTag>>>>;
 
-
 pub struct Ring {
     pub layout: Layout,
     /// The setup flags.
@@ -767,7 +803,12 @@ pub struct Ring {
     /// from the submitter, which reach the CQ only when the submitter asks
     /// for completions (`io_run_local_work`), with whether each is a
     /// TIMEOUT's.
-    pub deferred: Mutex<VecDeque<(Cqe, bool)>>,
+    /// A poll's is [`Refresh`]ed when it reaches the CQ.
+    pub deferred: Mutex<VecDeque<(Cqe, bool, Option<Refresh>)>>,
+    /// A [`post_quiet`](Self::post_quiet) is owed its eventfd signal.
+    pub quiet_pending: AtomicBool,
+    pub quiet_signal: AtomicBool,
+    signaling: AtomicBool,
     pub buf_tags: Tags,
     pub provided: Mutex<BTreeMap<u16, VecDeque<ProvidedBuf>>>,
     /// The buffer rings, by group.
@@ -782,6 +823,8 @@ pub struct Ring {
     pub inflight: Mutex<BTreeMap<u64, Arc<Inflight>>>,
     /// Requests deferred behind an `IOSQE_IO_DRAIN` one, oldest first.
     pub drain: Mutex<VecDeque<Job>>,
+    /// A drain inside a link drains the request after that link too.
+    pub drain_next: AtomicBool,
     pub workers: Mutex<BTreeMap<u64, Arc<Worker>>>,
     pub iowq_max: Mutex<[u32; 2]>,
     /// The SQPOLL thread's: whether it is alive and the id of its process.
@@ -828,6 +871,9 @@ impl Ring {
             buffers: Mutex::new(Vec::new()),
             file_tags: Mutex::new(Vec::new()),
             deferred: Mutex::new(VecDeque::new()),
+            quiet_pending: AtomicBool::new(false),
+            quiet_signal: AtomicBool::new(false),
+            signaling: AtomicBool::new(false),
             buf_tags: Mutex::new(Vec::new()),
             provided: Mutex::new(BTreeMap::new()),
             buf_rings: Mutex::new(BTreeMap::new()),
@@ -838,6 +884,7 @@ impl Ring {
             next_seq: AtomicU64::new(1),
             inflight: Mutex::new(BTreeMap::new()),
             drain: Mutex::new(VecDeque::new()),
+            drain_next: AtomicBool::new(false),
             workers: Mutex::new(BTreeMap::new()),
             iowq_max: Mutex::new([0, 0]),
             sqpoll: Mutex::new(None),
@@ -988,7 +1035,10 @@ impl Ring {
     /// Tag slot `slot` of `tags` with `tag` (0: none).
     pub fn set_tag(self: &Arc<Self>, tags: &Tags, slot: usize, tag: u64) {
         let node = self.tag_node(tag);
-        let old = tags.lock().get_mut(slot).map(|t| core::mem::replace(t, node));
+        let old = tags
+            .lock()
+            .get_mut(slot)
+            .map(|t| core::mem::replace(t, node));
         drop(old);
     }
 
@@ -1027,11 +1077,37 @@ impl Ring {
         self.post_inner(cqe, false, true, false)
     }
 
+    /// A multishot poll's [`post_more`](Self::post_more). On a
+    /// `DEFER_TASKRUN` ring the wakeups until the submitter runs its work
+    /// are one task work (`poll_refs`): one completion, with what the file
+    /// is ready for then.
+    pub fn post_poll_more(&self, cqe: Cqe, refresh: Refresh) -> bool {
+        if self.flags & IORING_SETUP_DEFER_TASKRUN == 0 {
+            return self.post_more(cqe);
+        }
+        {
+            let mut d = self.deferred.lock();
+            if d.iter()
+                .any(|(c, _, r)| r.is_some() && c.user_data == cqe.user_data)
+            {
+                return true;
+            }
+            d.push_back((cqe, false, Some(refresh)));
+        }
+        if self.flags & IORING_SETUP_TASKRUN_FLAG != 0 {
+            self.sq_flags(IORING_SQ_TASKRUN, 0);
+        }
+        self.signal_eventfd(true);
+        self.posted.notify();
+        self.run_watchers();
+        true
+    }
+
     fn post_inner(&self, cqe: Cqe, timeout: bool, async_: bool, overflow: bool) -> bool {
         if async_ && self.flags & IORING_SETUP_DEFER_TASKRUN != 0 {
             // `io_req_local_work_add`: queued for the submitter, which the
             // eventfd and any waiter hear of now.
-            self.deferred.lock().push_back((cqe, timeout));
+            self.deferred.lock().push_back((cqe, timeout, None));
             if self.flags & IORING_SETUP_TASKRUN_FLAG != 0 {
                 self.sq_flags(IORING_SQ_TASKRUN, 0);
             }
@@ -1048,12 +1124,18 @@ impl Ring {
     pub fn run_deferred(&self) -> usize {
         let mut n = 0;
         loop {
-            let Some((cqe, timeout)) = self.deferred.lock().pop_front() else {
+            let Some((mut cqe, timeout, refresh)) = self.deferred.lock().pop_front() else {
                 if n > 0 && self.flags & IORING_SETUP_TASKRUN_FLAG != 0 {
                     self.sq_flags(0, IORING_SQ_TASKRUN);
                 }
                 return n;
             };
+            if let Some(f) = refresh {
+                match f() {
+                    0 => continue,
+                    m => cqe.res = m as i32,
+                }
+            }
             self.commit(cqe, timeout, true, true, false);
             n += 1;
         }
@@ -1069,12 +1151,36 @@ impl Ring {
             let disabled =
                 self.word(CQ_FLAGS).load(Ordering::Acquire) & IORING_CQ_EVENTFD_DISABLED != 0;
             if !disabled && (!only_async || async_) {
+                // What this signal wakes knows it came from the ring
+                // (`EPOLL_URING_WAKE`).
+                self.signaling.store(true, Ordering::Release);
+                let w = Waking::enter();
                 efd.signal(1);
+                drop(w);
+                self.signaling.store(false, Ordering::Release);
             }
         }
     }
 
+    /// The ring is signalling its eventfd right now: a wakeup of that
+    /// eventfd comes from the ring itself (`EPOLL_URING_WAKE`).
+    pub fn uring_wake(&self) -> bool {
+        self.signaling.load(Ordering::Acquire)
+    }
+
     fn commit(&self, cqe: Cqe, timeout: bool, async_: bool, overflow: bool, signal: bool) -> bool {
+        self.commit_inner(cqe, timeout, async_, overflow, signal, true)
+    }
+
+    fn commit_inner(
+        &self,
+        cqe: Cqe,
+        timeout: bool,
+        async_: bool,
+        overflow: bool,
+        signal: bool,
+        watchers: bool,
+    ) -> bool {
         {
             let mut cq = self.cq.lock();
             let fits = cq.overflow.is_empty() && self.write_cqe(&mut cq, &cqe);
@@ -1099,8 +1205,46 @@ impl Ring {
             self.signal_eventfd(async_);
         }
         self.posted.notify();
-        self.run_watchers();
+        if watchers {
+            self.run_watchers();
+        }
         true
+    }
+
+    /// Post a completion from inside another file's event (a poll's
+    /// [`FileLike::listen_events`] listener, run under that file's lock):
+    /// only the CQ is touched. The eventfd and the rings that watch this one
+    /// hear of it at [`flush_quiet`](Self::flush_quiet), which the request's
+    /// own task runs. Without `overflow`, `false` when the CQ is full.
+    /// `signal`: whether the eventfd is to hear of it.
+    pub fn post_quiet(&self, cqe: Cqe, overflow: bool, signal: bool) -> bool {
+        let ok = if self.flags & IORING_SETUP_DEFER_TASKRUN != 0 {
+            self.deferred.lock().push_back((cqe, false, None));
+            if self.flags & IORING_SETUP_TASKRUN_FLAG != 0 {
+                self.sq_flags(IORING_SQ_TASKRUN, 0);
+            }
+            self.posted.notify();
+            true
+        } else {
+            self.commit_inner(cqe, false, true, overflow, false, false)
+        };
+        if ok {
+            if signal {
+                self.quiet_signal.store(true, Ordering::Release);
+            }
+            self.quiet_pending.store(true, Ordering::Release);
+        }
+        ok
+    }
+
+    /// What [`post_quiet`](Self::post_quiet) left undone.
+    pub fn flush_quiet(&self) {
+        if self.quiet_pending.swap(false, Ordering::AcqRel) {
+            if self.quiet_signal.swap(false, Ordering::AcqRel) {
+                self.signal_eventfd(true);
+            }
+            self.run_watchers();
+        }
     }
 
     /// Run `w` after every completion this ring posts, until it answers
@@ -1123,6 +1267,7 @@ impl Ring {
         if self.watchers.lock().is_empty() {
             return;
         }
+        let _w = Waking::enter();
         loop {
             if self.watching.swap(true, Ordering::AcqRel) {
                 self.watch_again.store(true, Ordering::Release);
@@ -1306,6 +1451,36 @@ impl FileLike for IoUring {
             }
             crate::process::interruptible(self.ring.posted.changed(seen)).await?;
         }
+    }
+
+    /// A completion tells `l` the ring is readable, where it is posted (an
+    /// epoll of the ring forwards it so). Only readability: the SQ side has
+    /// no event to publish.
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        if !events.wants_read() {
+            return None;
+        }
+        let weak = Arc::downgrade(&self.ring);
+        let w: Watcher = Arc::new(move || {
+            let Some(r) = weak.upgrade() else {
+                return true;
+            };
+            if r.cq_ready() == 0 && !r.has_deferred() {
+                return false;
+            }
+            l(crate::sync::Event::READABLE, crate::sync::Event::READABLE)
+        });
+        let id = self.ring.watch(w);
+        let weak = Arc::downgrade(&self.ring);
+        crate::sync::ReadinessSub::try_new(move || {
+            if let Some(r) = weak.upgrade() {
+                r.unwatch(id);
+            }
+        })
     }
 
     fn subscribe_readiness(
