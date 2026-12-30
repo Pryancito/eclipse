@@ -42,6 +42,7 @@ mod bpf_filter;
 mod bufs;
 mod helpers;
 use helpers::*;
+mod nvme;
 mod register;
 mod waitid;
 mod worker;
@@ -905,6 +906,9 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         if flags & IORING_SETUP_SQ_AFF != 0 && flags & IORING_SETUP_SQPOLL == 0 {
+            return Err(LxError::EINVAL);
+        }
+        if flags & IORING_SETUP_HYBRID_IOPOLL != 0 && flags & IORING_SETUP_IOPOLL == 0 {
             return Err(LxError::EINVAL);
         }
         if flags & IORING_SETUP_TASKRUN_FLAG != 0
@@ -2408,6 +2412,9 @@ impl Syscall<'_> {
                     }
                     other => other,
                 }
+            }
+            op::URING_CMD | op::URING_CMD128 if nvme::claims(req) => {
+                self.nvme_uring_cmd(ring, req).await
             }
             op::URING_CMD | op::URING_CMD128 => match block_cmd(req.file.as_ref(), &req.sqe) {
                 Some(r) => Issued::Done(r.map_or_else(neg, |v| v as i32), 0),

@@ -273,6 +273,9 @@ fn add_nodes(block: Arc<dyn BlockScheme>) {
         return;
     }
     warn!("[hotplug] /dev/{} dado de alta ({})", name, block.name());
+    // Y su `ngXnY`, si es un espacio de nombres NVMe al que se le pueden
+    // pasar órdenes.
+    super::nvme::add_generic_node(&root, &name, &block, slot);
     // El mismo registro que apunta el recorrido del arranque. `volume_members`
     // busca los miembros de un volumen EclipseFS aquí y en ningún otro sitio,
     // así que un volumen de varios discos enchufados en caliente no se montaba
@@ -308,6 +311,9 @@ fn remove_nodes(block: &Arc<dyn BlockScheme>) {
             let part_name = partition_node_name(&name, part_num);
             let _ = root.remove(&part_name);
             crate::fs::eclipsefs_mount::forget_block_device(&part_name);
+        }
+        if let Some(ng) = super::nvme::ng_name(&name) {
+            let _ = root.remove(&ng);
         }
         match root.remove(&name) {
             Ok(()) => warn!("[hotplug] /dev/{} dado de baja", name),

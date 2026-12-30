@@ -2002,6 +2002,10 @@ impl Syscall<'_> {
             }
         };
         landlock_ioctl::check(&file_like, request as u32)?;
+        // NVMe commands and zones: they wait for the disk's driver.
+        if let Some(r) = self.nvme_ioctl(&file_like, request as u32, arg1).await {
+            return r;
+        }
         // `[x11-pace]`: the wall time of every DRM ioctl, sleeps included,
         // while an X11 client is flipping (one relaxed load otherwise).
         let _pace = drm_pace_span(&file_like, request as u32, self.zircon_process().id());

@@ -44,6 +44,10 @@ pub mod uapi {
     pub const IORING_SETUP_NO_MMAP: u32 = 1 << 14;
     pub const IORING_SETUP_REGISTERED_FD_ONLY: u32 = 1 << 15;
     pub const IORING_SETUP_NO_SQARRAY: u32 = 1 << 16;
+    /// With `IOPOLL`: a sleep before the polls of a request
+    /// (`IORING_SETUP_HYBRID_IOPOLL`). Completions here never need a poll,
+    /// so it changes nothing but what `io_uring_setup` takes.
+    pub const IORING_SETUP_HYBRID_IOPOLL: u32 = 1 << 17;
     /// 16-byte CQEs, with 32-byte ones (`IORING_CQE_F_32`) where a request
     /// has more to say.
     pub const IORING_SETUP_CQE_MIXED: u32 = 1 << 18;
@@ -53,9 +57,8 @@ pub mod uapi {
     /// Each submission takes its SQEs from slot 0, head and tail unused
     /// (`NO_SQARRAY` only, not with SQPOLL).
     pub const IORING_SETUP_SQ_REWIND: u32 = 1 << 20;
-    /// The setup flags this kernel takes. `NO_MMAP` (rings in the caller's
-    /// memory) and the hybrid/mixed-size ones are refused with `EINVAL`, as
-    /// a kernel older than them refuses them.
+    /// The setup flags this kernel takes: the others are refused with
+    /// `EINVAL`, as a kernel older than them refuses them.
     pub const SETUP_FLAGS: u32 = IORING_SETUP_IOPOLL
         | IORING_SETUP_SQPOLL
         | IORING_SETUP_SQ_AFF
@@ -72,6 +75,7 @@ pub mod uapi {
         | IORING_SETUP_DEFER_TASKRUN
         | IORING_SETUP_REGISTERED_FD_ONLY
         | IORING_SETUP_NO_SQARRAY
+        | IORING_SETUP_HYBRID_IOPOLL
         | IORING_SETUP_NO_MMAP
         | IORING_SETUP_CQE_MIXED
         | IORING_SETUP_SQE_MIXED
