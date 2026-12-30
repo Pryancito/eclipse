@@ -1624,6 +1624,12 @@ async fn run_user(thread: CurrentThread) {
         if linux_object::process::ptrace::any_traced() {
             ctx = ptrace_stops::owed_stop(&thread, ctx, &mut interrupted).await;
         }
+        // A frozen cgroup (`cgroup.freeze`): parked before any signal is taken.
+        if linux_object::cgroup::freezer::must_park(thread.proc()) {
+            thread.put_context(ctx);
+            linux_object::cgroup::freezer::park(&thread).await;
+            continue;
+        }
 
         // check the signal and handle
         //

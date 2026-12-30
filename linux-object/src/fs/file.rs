@@ -2049,6 +2049,9 @@ impl FileLike for File {
         inode
             .downcast_ref::<super::pty::PtyMaster>()
             .is_some_and(|m| m.packet_status_pending())
+            || inode
+                .downcast_ref::<super::cgroupfs::CgFile>()
+                .is_some_and(|f| f.pending())
     }
 
     /// A regular file or a directory has no `poll` operation on any disk
@@ -2064,7 +2067,9 @@ impl FileLike for File {
         if type_ != FileType::File && type_ != FileType::Dir {
             return true;
         }
-        self.path.starts_with("/proc/") || self.path.starts_with("/sys/")
+        self.path.starts_with("/proc/")
+            || self.path.starts_with("/sys/")
+            || self.inner.read().inode.downcast_ref::<super::cgroupfs::CgFile>().is_some()
     }
 
     fn set_flags(&self, f: OpenFlags) -> LxResult {

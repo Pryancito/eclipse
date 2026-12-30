@@ -1,9 +1,8 @@
 //! The UTS, IPC and cgroup namespaces a process is in (the rest of Linux's
 //! `nsproxy`: the mount, PID and user namespaces have places of their own).
 //!
-//! A cgroup namespace is only its number here: there is no cgroup
-//! hierarchy for it to put a root in. bubblewrap's `--unshare-all` asks for
-//! one wherever `/proc/self/ns/cgroup` exists.
+//! A cgroup namespace is its number here; its root and owner are kept by
+//! [`crate::cgroup::ns`].
 
 use super::*;
 use crate::ipc::IpcNamespace;
@@ -82,7 +81,9 @@ impl NsProxy {
                 self.net.clone()
             },
             cgroup: if new_cgroup {
-                NEXT_CGROUP_INUM.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+                let inum = NEXT_CGROUP_INUM.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::cgroup::ns::register(inum, user_ns);
+                inum
             } else {
                 self.cgroup
             },
@@ -106,6 +107,11 @@ impl LinuxProcess {
     /// Its UTS and IPC namespaces.
     pub fn nsproxy(&self) -> NsProxy {
         self.nsproxy.read().clone()
+    }
+
+    /// Where it is in the cgroup hierarchy.
+    pub fn cgroup_link(&self) -> &crate::cgroup::Link {
+        &self.cgroup
     }
 
     /// Move it into `ns` (`switch_task_namespaces`).

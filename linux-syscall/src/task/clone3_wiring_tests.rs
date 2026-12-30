@@ -110,7 +110,7 @@ fn a_process(pid: KoID, name: &str) -> Arc<Process> {
 #[repr(C)]
 struct Wide {
     args: [u64; 8],
-    tail: [u8; 24],
+    tail: [u8; 32],
 }
 
 impl Wide {
@@ -118,7 +118,7 @@ impl Wide {
     fn asking(flags: u64) -> Self {
         Wide {
             args: [flags, 0, 0, 0, 0, 0, 0, 0],
-            tail: [0; 24],
+            tail: [0; 32],
         }
     }
 
@@ -216,11 +216,11 @@ fn the_tail_past_version_zero_is_read_past_the_struct_and_has_to_be_empty() {
                 "an empty tail stopped the call, or the tail was read over the struct"
             );
 
-            // Past version 1 (`set_tid`, `set_tid_size`): `cgroup`.
+            // Past version 2 (`set_tid`, `set_tid_size`, `cgroup`).
             let mut filled = Wide::asking(A_NAMESPACE);
-            filled.tail[16 + 7] = A_TAIL_BYTE;
+            filled.tail[24 + 7] = A_TAIL_BYTE;
             assert_eq!(
-                sys.sys_clone3(filled.asked(), CLONE_ARGS_SIZE_VER0 + 24)
+                sys.sys_clone3(filled.asked(), CLONE_ARGS_SIZE_VER0 + 32)
                     .await,
                 Err(LxError::E2BIG),
                 "a field this kernel has never heard of was dropped silently"
