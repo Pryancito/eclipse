@@ -843,6 +843,24 @@ impl INode for BtrfsMountINode {
         }
     }
 
+    /// `fallocate` mode 0 / `KEEP_SIZE`: preallocated extents, which stay
+    /// holes to `SEEK_DATA` and are unwritten to `FS_IOC_FIEMAP` until
+    /// written (generic/009); the caller grows the length.
+    fn preallocate(&self, offset: usize, len: usize) -> Option<Result<()>> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        if let Err(e) = self.fs.up() {
+            return Some(Err(e));
+        }
+        if let Err(e) = self.fs.flush_inode(&mut fs, self.ino) {
+            return Some(Err(e));
+        }
+        match fs.fallocate(self.ino, offset as u64, len as u64, true) {
+            Err(BtrfsError::Unsupported(_)) => None,
+            r => Some(r.map_err(map_err)),
+        }
+    }
+
     /// btrfs knows its holes: `SEEK_DATA`/`SEEK_HOLE` answer from the
     /// extents (generic/285).
     fn seek_data_hole(&self, data: bool, offset: usize) -> Option<Option<usize>> {

@@ -1,0 +1,263 @@
+#![cfg(feature = "std")]
+//! Preallocated extents (`fallocate`): they read as zeros, stay holes to
+//! `SEEK_DATA`, are unwritten to `FIEMAP`, a write turns only the sectors
+//! it touches into data in place (no new space), and `btrfs check` passes
+//! after each scenario, with and without `no-holes`.
+//!
+//! Skipped when btrfs-progs is not installed.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use btrfs::device::{BlockDevice, FileDevice};
+use btrfs::{Btrfs, Error, FileKind};
+
+fn have_progs() -> bool {
+    Command::new("mkfs.btrfs")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+struct Img(PathBuf);
+impl Drop for Img {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn mkfs(name: &str, size: u64, args: &[&str]) -> Img {
+    let p = std::env::temp_dir().join(format!(
+        "btrfs-prealloc-{}-{}.img",
+        std::process::id(),
+        name
+    ));
+    let f = fs::File::create(&p).unwrap();
+    f.set_len(size).unwrap();
+    drop(f);
+    let out = Command::new("mkfs.btrfs")
+        .arg("-q")
+        .args(args)
+        .arg(&p)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "mkfs.btrfs: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Img(p)
+}
+
+fn mount(img: &Path) -> Btrfs {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)
+        .unwrap();
+    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(f).unwrap());
+    Btrfs::mount(dev, false).unwrap()
+}
+
+fn check(img: &Path) {
+    check_mode(img, "--mode=original");
+    check_mode(img, "--mode=lowmem");
+}
+
+fn check_mode(img: &Path, mode: &str) {
+    let out = Command::new("btrfs")
+        .args(["check", "--force", "--readonly", mode])
+        .arg(img)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        let low = Command::new("btrfs")
+            .args(["check", "--force", "--readonly", "--mode=lowmem"])
+            .arg(img)
+            .output()
+            .unwrap();
+        eprintln!(
+            "lowmem:\n{}\n{}",
+            String::from_utf8_lossy(&low.stdout),
+            String::from_utf8_lossy(&low.stderr)
+        );
+        if std::env::var_os("KEEP").is_some() {
+            let _ = fs::copy(img, "/tmp/kept.img");
+        }
+    }
+    assert!(
+        out.status.success(),
+        "btrfs check failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Both layouts: `no-holes` (mkfs's default) and explicit hole items.
+const LAYOUTS: [&[&str]; 2] = [&[], &["-O", "^no-holes"]];
+
+fn pattern(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| seed.wrapping_add((i / 7) as u8) ^ (i as u8))
+        .collect()
+}
+
+fn whole(fs: &mut Btrfs, ino: u64) -> Vec<u8> {
+    let size = fs.stat(ino).unwrap().size as usize;
+    let mut buf = vec![0u8; size];
+    let n = fs.read(ino, 0, &mut buf).unwrap();
+    assert_eq!(n, size);
+    buf
+}
+
+fn used(fs: &Btrfs) -> u64 {
+    fs.fsinfo().bytes_used
+}
+
+fn each_layout(name: &str, f: impl Fn(&mut Btrfs, &Path)) {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    for (i, args) in LAYOUTS.iter().enumerate() {
+        let img = mkfs(&format!("{name}-{i}"), 256 << 20, args);
+        {
+            let mut fs = mount(&img.0);
+            f(&mut fs, &img.0);
+            fs.sync().unwrap();
+        }
+        check(&img.0);
+        // What was written is still there, and still passes, after a mount.
+        {
+            let mut fs = mount(&img.0);
+            fs.sync().unwrap();
+        }
+        check(&img.0);
+    }
+}
+
+fn kinds(fs: &mut Btrfs, ino: u64) -> Vec<(u64, u64, bool)> {
+    fs.file_extents(ino, 0, u64::MAX)
+        .unwrap()
+        .iter()
+        .map(|e| (e.logical, e.length, e.unwritten))
+        .collect()
+}
+
+#[test]
+fn preallocated_space_reads_zero_and_a_write_converts_only_its_sectors() {
+    each_layout("convert", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let before = used(fs);
+        fs.fallocate(a, 0, 1 << 20, false).unwrap();
+        assert_eq!(fs.stat(a).unwrap().size, 1 << 20);
+        assert_eq!(used(fs) - before, 1 << 20);
+        assert_eq!(whole(fs, a), vec![0u8; 1 << 20]);
+        assert_eq!(kinds(fs, a), vec![(0, 1 << 20, true)]);
+        assert_eq!(fs.seek_data_hole(a, true, 0).unwrap(), None);
+        let after_falloc = used(fs);
+        let data = pattern(3, 50);
+        fs.write(a, 8192 + 100, &data).unwrap();
+        // In place: no more space.
+        assert_eq!(used(fs), after_falloc);
+        let mut want = vec![0u8; 1 << 20];
+        want[8292..8342].copy_from_slice(&data);
+        assert_eq!(whole(fs, a), want);
+        assert_eq!(
+            kinds(fs, a),
+            vec![
+                (0, 8192, true),
+                (8192, 4096, false),
+                (12288, (1 << 20) - 12288, true)
+            ]
+        );
+        assert_eq!(fs.seek_data_hole(a, true, 0).unwrap(), Some(8192));
+        assert_eq!(fs.seek_data_hole(a, false, 8192).unwrap(), Some(12288));
+        // The rest, sequentially, fills it in place too.
+        for i in 0..256u64 {
+            fs.write(a, i * 4096, &pattern(i as u8, 4096)).unwrap();
+        }
+        // (Tree blocks for the items it cut, not a copy of the data.)
+        assert!(
+            used(fs) - after_falloc < 256 << 10,
+            "{}",
+            used(fs) - after_falloc
+        );
+        assert!(kinds(fs, a).iter().all(|k| !k.2));
+    });
+}
+
+#[test]
+fn fallocate_keeps_data_and_keep_size_reaches_past_the_end() {
+    each_layout("keep", |fs, img| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let data = pattern(9, 10000);
+        fs.write(a, 0, &data).unwrap();
+        fs.fallocate(a, 0, 64 << 10, true).unwrap();
+        assert_eq!(fs.stat(a).unwrap().size, 10000);
+        assert_eq!(whole(fs, a), data);
+        // The sector past EOF and the room after it are unwritten.
+        fs.fallocate(a, 200 << 10, 8192, true).unwrap();
+        assert_eq!(fs.stat(a).unwrap().size, 10000);
+        fs.write(a, 201 << 10, b"xyz").unwrap();
+        let mut want = data.clone();
+        want.resize((201 << 10) + 3, 0);
+        want[201 << 10..].copy_from_slice(b"xyz");
+        assert_eq!(whole(fs, a), want);
+        fs.truncate(a, 5000).unwrap();
+        assert_eq!(whole(fs, a), data[..5000]);
+        let _ = img;
+    });
+}
+
+#[test]
+fn fallocate_that_does_not_fit_changes_nothing() {
+    each_layout("enospc", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let before = used(fs);
+        assert_eq!(fs.fallocate(a, 0, 4 << 30, false), Err(Error::NoSpace));
+        assert_eq!(fs.stat(a).unwrap().size, 0);
+        assert_eq!(used(fs), before);
+        assert_eq!(fs.fallocate(a, 0, 0, false), Err(Error::Invalid));
+    });
+}
+
+#[test]
+fn a_shared_preallocated_extent_is_copied_on_write() {
+    each_layout("shared", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        fs.fallocate(a, 0, 64 << 10, false).unwrap();
+        fs.clone_range(a, 0, b, 0, 0).unwrap();
+        fs.write(a, 4096, b"aaaa").unwrap();
+        fs.write(b, 4096, b"bbbb").unwrap();
+        let mut wa = vec![0u8; 64 << 10];
+        let mut wb = wa.clone();
+        wa[4096..4100].copy_from_slice(b"aaaa");
+        wb[4096..4100].copy_from_slice(b"bbbb");
+        assert_eq!(whole(fs, a), wa);
+        assert_eq!(whole(fs, b), wb);
+        fs.unlink(root, "a").unwrap();
+        assert_eq!(whole(fs, b), wb);
+    });
+}
+
+#[test]
+fn an_inline_file_keeps_its_bytes_through_fallocate() {
+    each_layout("inline", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(a, 0, b"small").unwrap();
+        fs.fallocate(a, 0, 1 << 16, false).unwrap();
+        let mut want = vec![0u8; 1 << 16];
+        want[..5].copy_from_slice(b"small");
+        assert_eq!(whole(fs, a), want);
+    });
+}

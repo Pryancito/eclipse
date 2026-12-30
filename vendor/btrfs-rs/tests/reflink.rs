@@ -42,12 +42,20 @@ fn mkfs(name: &str, size: u64, args: &[&str]) -> Img {
         .arg(&p)
         .output()
         .unwrap();
-    assert!(out.status.success(), "mkfs.btrfs: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "mkfs.btrfs: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Img(p)
 }
 
 fn mount(img: &Path) -> Btrfs {
-    let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(img)
+        .unwrap();
     let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(f).unwrap());
     Btrfs::mount(dev, false).unwrap()
 }
@@ -69,7 +77,11 @@ fn check_mode(img: &Path, mode: &str) {
             .arg(img)
             .output()
             .unwrap();
-        eprintln!("lowmem:\n{}\n{}", String::from_utf8_lossy(&low.stdout), String::from_utf8_lossy(&low.stderr));
+        eprintln!(
+            "lowmem:\n{}\n{}",
+            String::from_utf8_lossy(&low.stdout),
+            String::from_utf8_lossy(&low.stderr)
+        );
         if std::env::var_os("KEEP").is_some() {
             let _ = fs::copy(img, "/tmp/kept.img");
         }
@@ -86,7 +98,9 @@ fn check_mode(img: &Path, mode: &str) {
 const LAYOUTS: [&[&str]; 2] = [&[], &["-O", "^no-holes"]];
 
 fn pattern(seed: u8, len: usize) -> Vec<u8> {
-    (0..len).map(|i| seed.wrapping_add((i / 7) as u8) ^ (i as u8)).collect()
+    (0..len)
+        .map(|i| seed.wrapping_add((i / 7) as u8) ^ (i as u8))
+        .collect()
 }
 
 fn whole(fs: &mut Btrfs, ino: u64) -> Vec<u8> {
@@ -158,7 +172,12 @@ fn a_whole_file_clone_reads_back_and_a_write_to_it_stays_its_own() {
         check(img);
         fs.unlink(root, "b").unwrap();
         fs.sync().unwrap();
-        assert!(used(fs) <= before - 290_000, "space not given back: {} vs {}", used(fs), before);
+        assert!(
+            used(fs) <= before - 290_000,
+            "space not given back: {} vs {}",
+            used(fs),
+            before
+        );
     });
 }
 
@@ -219,7 +238,9 @@ fn many_clones_of_one_extent_use_keyed_backrefs() {
             fs.clone_range(a, 0x3000, b, i * 4096, 4096).unwrap();
         }
         for i in 0..50 {
-            let c = fs.create(root, &format!("c{i}"), FileKind::Regular, 0o644, 0).unwrap();
+            let c = fs
+                .create(root, &format!("c{i}"), FileKind::Regular, 0o644, 0)
+                .unwrap();
             fs.clone_range(a, 0, c, 0, 0).unwrap();
         }
         let got = whole(fs, b);
@@ -251,13 +272,19 @@ fn a_clone_inside_one_file_must_not_overlap() {
         let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
         let data = pattern(4, 0x20000);
         fs.write(a, 0, &data).unwrap();
-        assert_eq!(fs.clone_range(a, 0, a, 0x8000, 0x10000), Err(Error::Invalid));
+        assert_eq!(
+            fs.clone_range(a, 0, a, 0x8000, 0x10000),
+            Err(Error::Invalid)
+        );
         assert_eq!(fs.clone_range(a, 0, a, 0x10000, 0x10000).unwrap(), 0x10000);
         let mut want = data.clone();
         want.copy_within(0..0x10000, 0x10000);
         assert_eq!(whole(fs, a), want);
         // Past its own end.
-        assert_eq!(fs.clone_range(a, 0x4000, a, 0x40000, 0x4000).unwrap(), 0x4000);
+        assert_eq!(
+            fs.clone_range(a, 0x4000, a, 0x40000, 0x4000).unwrap(),
+            0x4000
+        );
         want.resize(0x44000, 0);
         want.copy_within(0x4000..0x8000, 0x40000);
         assert_eq!(whole(fs, a), want);
@@ -319,7 +346,12 @@ fn dedupe_shares_only_what_is_the_same() {
         assert_eq!(whole(fs, a), data);
         fs.unlink(root, "a").unwrap();
         fs.sync().unwrap();
-        assert!(used(fs) < before, "dedupe freed nothing: {} vs {}", used(fs), before);
+        assert!(
+            used(fs) < before,
+            "dedupe freed nothing: {} vs {}",
+            used(fs),
+            before
+        );
         check(img);
     });
 }
@@ -358,7 +390,11 @@ fn random_sharing_matches_a_model() {
         return;
     }
     for (layout, args) in LAYOUTS.iter().enumerate() {
-        for seed in 1..=std::env::var("SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(3u64) {
+        for seed in 1..=std::env::var("SEEDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3u64)
+        {
             if std::env::var("ONLY").map_or(false, |o| o != format!("{layout}-{seed}")) {
                 continue;
             }
@@ -376,10 +412,16 @@ fn random_sharing_matches_a_model() {
             let mut inos = [0u64; FILES];
             let mut fs = mount(&img.0);
             let root = fs.root_ino();
-            for step in 0..std::env::var("STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(600) {
+            for step in 0..std::env::var("STEPS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(600)
+            {
                 let f = next(FILES as u64) as usize;
                 if model[f].is_none() {
-                    inos[f] = fs.create(root, &format!("f{f}"), FileKind::Regular, 0o644, 0).unwrap();
+                    inos[f] = fs
+                        .create(root, &format!("f{f}"), FileKind::Regular, 0o644, 0)
+                        .unwrap();
                     model[f] = Some(Vec::new());
                 }
                 match next(10) {
@@ -388,7 +430,9 @@ fn random_sharing_matches_a_model() {
                         let off = next(size + 0x20000);
                         let len = 1 + next(0x12000) as usize;
                         let bytes = pattern(step as u8, len);
-                        if std::env::var_os("TRACE").is_some() { eprintln!("write f{f} {off:#x}+{len:#x} size {size:#x}"); }
+                        if std::env::var_os("TRACE").is_some() {
+                            eprintln!("write f{f} {off:#x}+{len:#x} size {size:#x}");
+                        }
                         fs.write(inos[f], off, &bytes).unwrap();
                         let m = model[f].as_mut().unwrap();
                         if m.len() < off as usize + len {
@@ -406,17 +450,28 @@ fn random_sharing_matches_a_model() {
                             continue;
                         }
                         let src_off = next(gsize.div_ceil(4096)) * 4096;
-                        let len = if next(3) == 0 { 0 } else { (1 + next(16)) * 4096 };
+                        let len = if next(3) == 0 {
+                            0
+                        } else {
+                            (1 + next(16)) * 4096
+                        };
                         let fsize = model[f].as_ref().unwrap().len() as u64;
                         let dst_off = next(fsize.div_ceil(4096) + 8) * 4096;
-                        if std::env::var_os("TRACE").is_some() { eprintln!("clone f{g} {src_off:#x} -> f{f} {dst_off:#x} len {len:#x} sizes {gsize:#x} {fsize:#x}"); }
+                        if std::env::var_os("TRACE").is_some() {
+                            eprintln!("clone f{g} {src_off:#x} -> f{f} {dst_off:#x} len {len:#x} sizes {gsize:#x} {fsize:#x}");
+                        }
                         let r = fs.clone_range(inos[g], src_off, inos[f], dst_off, len);
                         let src = model[g].as_ref().unwrap().clone();
                         let want_len = if len == 0 { gsize - src_off } else { len };
                         let ok_len = src_off + want_len <= gsize;
                         let tail = src_off + want_len == gsize && gsize % 4096 != 0;
-                        let blen = if tail { want_len.div_ceil(4096) * 4096 } else { want_len };
-                        let overlap = f == g && dst_off < src_off + blen && src_off < dst_off + blen;
+                        let blen = if tail {
+                            want_len.div_ceil(4096) * 4096
+                        } else {
+                            want_len
+                        };
+                        let overlap =
+                            f == g && dst_off < src_off + blen && src_off < dst_off + blen;
                         let into_middle = tail && dst_off + want_len < fsize;
                         if !ok_len || overlap || into_middle {
                             assert_eq!(r, Err(Error::Invalid), "step {step}");
@@ -436,12 +491,16 @@ fn random_sharing_matches_a_model() {
                         if g == f || model[g].is_none() {
                             continue;
                         }
-                        let (fl, gl) = (model[f].as_ref().unwrap().len(), model[g].as_ref().unwrap().len());
+                        let (fl, gl) = (
+                            model[f].as_ref().unwrap().len(),
+                            model[g].as_ref().unwrap().len(),
+                        );
                         let n = fl.min(gl) as u64 / 4096 * 4096;
                         if n == 0 {
                             continue;
                         }
-                        let same = model[f].as_ref().unwrap()[..n as usize] == model[g].as_ref().unwrap()[..n as usize];
+                        let same = model[f].as_ref().unwrap()[..n as usize]
+                            == model[g].as_ref().unwrap()[..n as usize];
                         let r = fs.dedupe_range(inos[g], 0, inos[f], 0, n).unwrap();
                         assert_eq!(r, same.then_some(n), "step {step}");
                     }
@@ -449,7 +508,9 @@ fn random_sharing_matches_a_model() {
                         let size = model[f].as_ref().unwrap().len() as u64;
                         let off = next(size + 1);
                         let len = 1 + next(0x20000);
-                        if std::env::var_os("TRACE").is_some() { eprintln!("punch f{f} {off:#x}+{len:#x} size {size:#x}"); }
+                        if std::env::var_os("TRACE").is_some() {
+                            eprintln!("punch f{f} {off:#x}+{len:#x} size {size:#x}");
+                        }
                         fs.punch_hole(inos[f], off, len).unwrap();
                         let m = model[f].as_mut().unwrap();
                         let e = ((off + len) as usize).min(m.len());
@@ -457,10 +518,28 @@ fn random_sharing_matches_a_model() {
                             m[off as usize..e].fill(0);
                         }
                     }
+                    8 if next(2) == 0 => {
+                        let size = model[f].as_ref().unwrap().len() as u64;
+                        let off = next(size + 0x20000);
+                        let len = 1 + next(0x30000);
+                        let keep = next(2) == 0;
+                        if std::env::var_os("TRACE").is_some() {
+                            eprintln!(
+                                "fallocate f{f} {off:#x}+{len:#x} keep {keep} size {size:#x}"
+                            );
+                        }
+                        fs.fallocate(inos[f], off, len, keep).unwrap();
+                        let m = model[f].as_mut().unwrap();
+                        if !keep && m.len() < (off + len) as usize {
+                            m.resize((off + len) as usize, 0);
+                        }
+                    }
                     7 | 8 => {
                         let size = model[f].as_ref().unwrap().len() as u64;
                         let to = next(size + 0x10000);
-                        if std::env::var_os("TRACE").is_some() { eprintln!("truncate f{f} {size:#x} -> {to:#x}"); }
+                        if std::env::var_os("TRACE").is_some() {
+                            eprintln!("truncate f{f} {size:#x} -> {to:#x}");
+                        }
                         fs.truncate(inos[f], to).unwrap();
                         model[f].as_mut().unwrap().resize(to as usize, 0);
                     }

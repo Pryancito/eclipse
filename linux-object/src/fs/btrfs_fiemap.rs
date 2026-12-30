@@ -20,6 +20,7 @@ const FIEMAP_EXTENT_LAST: u32 = 0x1;
 const FIEMAP_EXTENT_ENCODED: u32 = 0x8;
 const FIEMAP_EXTENT_NOT_ALIGNED: u32 = 0x100;
 const FIEMAP_EXTENT_DATA_INLINE: u32 = 0x200;
+const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x800;
 const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
 
 fn get64(b: &[u8], o: usize) -> u64 {
@@ -90,6 +91,9 @@ pub fn btrfs_fiemap_ioctl(file: &File, cmd: u32, arg: usize) -> Option<LxResult<
             }
             if e.shared {
                 f |= FIEMAP_EXTENT_SHARED;
+            }
+            if e.unwritten {
+                f |= FIEMAP_EXTENT_UNWRITTEN;
             }
             if last_of_file(e) || (i + 1 == extents.len() && end >= size) {
                 f |= FIEMAP_EXTENT_LAST;

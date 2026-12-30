@@ -68,16 +68,29 @@ fn find_inline_data_ref(item: &[u8], root: u64, owner: u64, offset: u64) -> Opti
     None
 }
 
-/// Whether extent item `item` is a data extent with more than one
-/// reference (read at mount into [`Btrfs::shared`]).
+/// Whether extent item `item` is a data extent that a write must not
+/// change in place (read at mount into [`Btrfs::shared`]): as Linux's
+/// `check_committed_ref`, anything but one inline backref holding every
+/// reference. Pieces of one mapping cut apart (a punched hole, a write into
+/// preallocated space) share a backref and stay writable.
 pub(super) fn shared_item(item: &[u8]) -> bool {
-    item.len() >= EXTENT_ITEM_LEN && get_u64(item, 16) & EXTENT_FLAG_DATA != 0 && get_u64(item, 0) > 1
+    if item.len() < EXTENT_ITEM_LEN || get_u64(item, 16) & EXTENT_FLAG_DATA == 0 {
+        return false;
+    }
+    let refs = get_u64(item, 0);
+    if refs <= 1 {
+        return false;
+    }
+    let p = EXTENT_ITEM_LEN;
+    !(item.len() == p + INLINE_DATA_REF_LEN
+        && item[p] == EXTENT_DATA_REF_KEY
+        && get_u32(item, p + 25) as u64 == refs)
 }
 
 /// A file extent item `raw` (regular or prealloc) mapping `num_bytes` from
 /// extent offset `offset`, generation `generation`: the rest (disk extent,
 /// compression, type, `ram_bytes`) stays as it was.
-fn remapped(raw: &[u8], generation: u64, offset: u64, num_bytes: u64) -> Vec<u8> {
+pub(super) fn remapped(raw: &[u8], generation: u64, offset: u64, num_bytes: u64) -> Vec<u8> {
     let mut d = raw[..FILE_EXTENT_REG_LEN].to_vec();
     put_u64(&mut d, 0, generation);
     // A plain extent's ram_bytes is its length on disk (older versions of
@@ -131,8 +144,22 @@ impl Btrfs {
         if inline.is_none() {
             self.bump_keyed_data_ref(bytenr, ino, off)?;
         }
-        self.shared.insert(bytenr);
+        self.refresh_shared(key)?;
         self.apply_pending()
+    }
+
+    /// Note again whether the data extent of item `key` is shared.
+    fn refresh_shared(&mut self, key: Key) -> Result<()> {
+        let item = {
+            let mut t = self.tree();
+            t.get(EXTENT_TREE, key)?
+        };
+        if item.as_deref().is_some_and(shared_item) {
+            self.shared.insert(key.objectid);
+        } else {
+            self.shared.remove(&key.objectid);
+        }
+        Ok(())
     }
 
     /// Count one more keyed backref `(FS_TREE, ino, off)` of extent
@@ -233,9 +260,7 @@ impl Btrfs {
                 t.update_in_place(EXTENT_TREE, key, |d| put_u64(d, 0, refs - 1))?;
             }
         }
-        if refs - 1 <= 1 {
-            self.shared.remove(&bytenr);
-        }
+        self.refresh_shared(key)?;
         self.apply_pending()
     }
 
@@ -322,9 +347,13 @@ impl Btrfs {
                     inode.nbytes = inode.nbytes.saturating_sub(gone);
                     let backref = fo.wrapping_sub(eo);
                     match (head, tail) {
-                        (false, false) => {
-                            self.drop_data_ref(disk_bytenr, disk_num_bytes, ino, backref, had_csums)?
-                        }
+                        (false, false) => self.drop_data_ref(
+                            disk_bytenr,
+                            disk_num_bytes,
+                            ino,
+                            backref,
+                            had_csums,
+                        )?,
                         (true, true) => {
                             self.add_data_ref(disk_bytenr, disk_num_bytes, ino, backref)?
                         }
@@ -346,7 +375,7 @@ impl Btrfs {
         end: u64,
     ) -> bool {
         let mut done = offset;
-        for (fo, ext, _) in extents {
+        for (fo, ext, raw) in extents {
             let FileExtent::Regular {
                 disk_bytenr,
                 num_bytes,
@@ -356,6 +385,9 @@ impl Btrfs {
             else {
                 return false;
             };
+            if prealloc::is_prealloc(raw) && fo + num_bytes > done {
+                return false;
+            }
             let fe = fo + num_bytes;
             if fe <= done {
                 continue;
@@ -422,7 +454,8 @@ impl Btrfs {
         let mut pos = s;
         for (bytenr, got) in got_all {
             let at = (pos - s) as usize;
-            self.vol.write_logical(bytenr, &buf[at..at + got as usize])?;
+            self.vol
+                .write_logical(bytenr, &buf[at..at + got as usize])?;
             self.alloc.note_data_extent(bytenr, got, FS_TREE, ino, pos);
             let ext = FileExtent::encode_regular(self.generation, bytenr, got, 0, got);
             {
@@ -444,7 +477,9 @@ impl Btrfs {
         Ok(match last {
             Some((key, data)) if key.objectid == ino && key.item_type == EXTENT_DATA_KEY => {
                 match FileExtent::parse(&data) {
-                    Some(FileExtent::Regular { num_bytes, .. }) => key.offset.saturating_add(num_bytes),
+                    Some(FileExtent::Regular { num_bytes, .. }) => {
+                        key.offset.saturating_add(num_bytes)
+                    }
                     Some(FileExtent::Inline { ram_bytes, .. }) => ram_bytes,
                     None => return Err(Error::Corrupt("file extent")),
                 }
@@ -714,4 +749,3 @@ fn regular(inode: &InodeItem) -> Result<()> {
         _ => Err(Error::Invalid),
     }
 }
-

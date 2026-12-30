@@ -11,6 +11,7 @@ use crate::tree::{RootCache, Tree};
 use crate::volume::Volume;
 use crate::{Error, Result};
 
+mod prealloc;
 mod reflink;
 pub use reflink::hash_extent_data_ref;
 mod xattr;
@@ -26,6 +27,8 @@ pub struct MappedExtent {
     pub compressed: bool,
     /// Another mapping also points at these bytes (`FIEMAP_EXTENT_SHARED`).
     pub shared: bool,
+    /// Preallocated, no data written yet (`FIEMAP_EXTENT_UNWRITTEN`).
+    pub unwritten: bool,
 }
 
 /// Reserved physical area at the start of the device (contains the primary
@@ -1708,7 +1711,8 @@ impl Btrfs {
     pub fn file_extents(&mut self, ino: u64, start: u64, end: u64) -> Result<Vec<MappedExtent>> {
         let size = self.read_inode(ino)?.size;
         let mut out = Vec::new();
-        for (file_off, ext, _) in self.extents_in_range(ino, start, end)? {
+        for (file_off, ext, raw) in self.extents_in_range(ino, start, end)? {
+            let unwritten = prealloc::is_prealloc(&raw);
             let (len, physical, inline, compressed, shared) = match ext {
                 FileExtent::Inline {
                     ram_bytes,
@@ -1745,9 +1749,11 @@ impl Btrfs {
                     inline: false,
                     compressed: false,
                     shared: s,
+                    unwritten: u,
                 }) if !inline
                     && !compressed
                     && *s == shared
+                    && *u == unwritten
                     && *logical + *length == file_off
                     && *p + *length == physical =>
                 {
@@ -1760,6 +1766,7 @@ impl Btrfs {
                     inline,
                     compressed,
                     shared,
+                    unwritten,
                 }),
             }
         }
@@ -1776,14 +1783,16 @@ impl Btrfs {
             return Ok(None);
         }
         let mut ranges: Vec<(u64, u64)> = Vec::new();
-        for (start, ext, _) in self.extents_in_range(ino, offset, size)? {
+        for (start, ext, raw) in self.extents_in_range(ino, offset, size)? {
             let end = match ext {
                 FileExtent::Inline { ram_bytes, .. } => start + ram_bytes,
+                // Preallocated space holds no data yet: a hole, as Linux
+                // reports it (with no dirty pages over it).
                 FileExtent::Regular {
                     disk_bytenr,
                     num_bytes,
                     ..
-                } if disk_bytenr != 0 => start + num_bytes,
+                } if disk_bytenr != 0 && !prealloc::is_prealloc(&raw) => start + num_bytes,
                 _ => continue,
             };
             let end = end.min(size);
@@ -1814,12 +1823,17 @@ impl Btrfs {
         Ok(self
             .extents_in_range(ino, off, off + 1)?
             .iter()
-            .any(|(start, ext, _)| match ext {
+            .any(|(start, ext, raw)| match ext {
                 FileExtent::Regular {
                     disk_bytenr,
                     num_bytes,
                     ..
-                } => *disk_bytenr != 0 && *start <= off && off < start + num_bytes,
+                } => {
+                    *disk_bytenr != 0
+                        && !prealloc::is_prealloc(raw)
+                        && *start <= off
+                        && off < start + num_bytes
+                }
                 _ => false,
             }))
     }
@@ -1996,8 +2010,8 @@ impl Btrfs {
                     num_bytes,
                     ..
                 } => {
-                    if *disk_bytenr == 0 {
-                        continue; // hole
+                    if *disk_bytenr == 0 || prealloc::is_prealloc(raw) {
+                        continue; // hole, or preallocated: zeros
                     }
                     // Extents past the requested range can be skipped (the list
                     // covers the whole file).
@@ -2471,6 +2485,11 @@ impl Btrfs {
             return Err(Error::NoSpace);
         }
         let part = &data[..(write_end - offset) as usize];
+        if let Err(e) = self.convert_prealloc(ino, &mut inode, offset, write_end) {
+            let _ = self.write_inode(ino, &inode);
+            let _ = self.commit(false);
+            return Err(e);
+        }
         let written = match self.write_extents(ino, offset, part) {
             Ok(true) => Ok(()),
             // A shared extent, a hole or a compressed extent under the

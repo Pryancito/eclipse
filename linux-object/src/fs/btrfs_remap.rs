@@ -177,7 +177,10 @@ fn dedupe(ctx: &dyn FsIoctlContext, src: &Side, arg: usize) -> LxResult<usize> {
     if meta.type_ != FileType::File {
         return Err(LxError::EINVAL);
     }
-    if src_off.checked_add(len).is_none_or(|e| e > meta.size as u64) {
+    if src_off
+        .checked_add(len)
+        .is_none_or(|e| e > meta.size as u64)
+    {
         return Err(LxError::EINVAL);
     }
     let len = len.min(MAX_DEDUPE);
@@ -246,7 +249,9 @@ fn dedupe_one(
     }
     dst.may_change()?;
     cache_flush(&dst.inode, dst_off as usize, len as usize);
-    let n = dst.fs.remap(src.ino, src_off, dst.ino, dst_off, len, true)?;
+    let n = dst
+        .fs
+        .remap(src.ino, src_off, dst.ino, dst_off, len, true)?;
     if let Some(n) = n {
         reload(&dst.inode, dst_off, n);
     }
@@ -287,7 +292,9 @@ pub fn btrfs_copy_reflink(
     }
     cache_flush(&s.inode, src_off as usize, n as usize);
     cache_flush(&d.inode, dst_off as usize, n as usize);
-    let done = d.fs.remap(s.ino, src_off, d.ino, dst_off, n, false).ok()??;
+    let done =
+        d.fs.remap(s.ino, src_off, d.ino, dst_off, n, false)
+            .ok()??;
     reload(&d.inode, dst_off, done);
     Some(Ok(done))
 }
@@ -303,5 +310,22 @@ fn len_or_all(len: u64) -> usize {
 /// Read the destination's cached pages of `[off, off + n)` again (to the
 /// end of the sector, which the clone also replaced).
 fn reload(inode: &Arc<dyn INode>, off: u64, n: u64) {
-    cache_reload(inode, off as usize, (n as usize).div_ceil(PAGE_SIZE) * PAGE_SIZE);
+    cache_reload(
+        inode,
+        off as usize,
+        (n as usize).div_ceil(PAGE_SIZE) * PAGE_SIZE,
+    );
+}
+
+/// `copy_file_range(2)` as a reflink on whichever filesystem holds both
+/// files (EclipseFS, a served one, the kernel's btrfs); `None` to copy.
+pub fn copy_reflink(
+    src: &File,
+    src_off: u64,
+    dst: &File,
+    dst_off: u64,
+    len: u64,
+) -> Option<LxResult<u64>> {
+    super::eclipsefs_copy_reflink(src, src_off, dst, dst_off, len)
+        .or_else(|| btrfs_copy_reflink(src, src_off, dst, dst_off, len))
 }
