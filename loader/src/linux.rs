@@ -718,7 +718,7 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     let card = if ns.is_initial() {
         show_stack_card(address, args, link.carried(), link.sixes(), link.more())
     } else {
-        show_ns_card(address, args, link)
+        ns_card(address, args, link)
     };
     // What the stack says of its first card from here on is that one's.
     let mac = (args[5] as u64).to_be_bytes();
@@ -729,6 +729,16 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
         args[4],
     );
     link.first_card(said, card.clone());
+    // A namespace's first card is one a program made, which shows itself:
+    // given the stack's word once the stack has its first card, so that
+    // the addresses it was given before reach the stack.
+    if !ns.is_initial() {
+        let mac = (args[5] as u64).to_be_bytes();
+        let mac = [mac[2], mac[3], mac[4], mac[5], mac[6], mac[7]];
+        if let Some(card) = &card {
+            linux_object::net::user_stack::cards::adopt_virtual(mac, card);
+        }
+    }
     // The stack's interrupt, in effect: sleep on the channel and put what
     // arrives on its sockets, which wake whoever reads them. Until this
     // process is gone: the next one's channel has its own task.
@@ -741,6 +751,7 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
     // sockets wait for it as when a stack dies. Not what is unread alone: a
     // stack frozen in its read takes the one message it was reading.
     let pid = proc.id() as usize;
+    let initial = ns.is_initial();
     kernel_hal::thread::spawn(async move {
         use core::future::Future;
         use core::task::Poll;
@@ -802,7 +813,8 @@ fn netstack_serve(proc: &Arc<Process>, args: &[usize; 6]) -> ZxResult {
             link.give_up_redials(turn);
         });
         // No stack, no card: the next one says its own.
-        if let Some(card) = card {
+        // A namespace's card is not among the machine's: it shows itself.
+        if let Some(card) = card.filter(|_| initial) {
             let gone = kernel_hal::drivers::prelude::Device::Net(card);
             if !kernel_hal::drivers::hotplug::remove(&gone) {
                 warn!("stack card: its interface was not registered any more");
@@ -907,10 +919,11 @@ fn show_stack_card(
 
 /// The first card of the stack of a network namespace that is not the
 /// machine's: one that is in it, a virtual one, which shows itself and is
-/// given the stack's word of its addresses. A card that is no such one is
-/// not shown: the machine's interfaces are not the namespace's.
+/// given the stack's word of its addresses (by the caller, once the link
+/// has it as its first). It is not put among the machine's interfaces:
+/// those are not the namespace's.
 #[cfg(feature = "zircon-gateway")]
-fn show_ns_card(
+fn ns_card(
     address: [u8; 4],
     args: &[usize; 6],
     link: &Arc<linux_object::net::user_stack::StackLink>,
@@ -927,7 +940,7 @@ fn show_ns_card(
             .with_more(link.more())
             .through(link.wire()),
     );
-    linux_object::net::user_stack::cards::adopt_virtual(mac, &card).then_some(card)
+    Some(card)
 }
 
 /// The largest message [`ECLIPSE_CHANNEL_REPLY_WAIT`] writes, Zircon's
