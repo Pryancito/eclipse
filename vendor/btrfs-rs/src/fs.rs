@@ -13,6 +13,7 @@ use crate::{Error, Result};
 
 mod defrag;
 mod inline;
+mod shift;
 mod prealloc;
 mod reflink;
 pub use reflink::hash_extent_data_ref;

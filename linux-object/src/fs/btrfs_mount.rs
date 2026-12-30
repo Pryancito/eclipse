@@ -608,6 +608,21 @@ impl BtrfsMountFs {
         self.flush_inode(&mut fs, ino)?;
         fs.defrag_range(ino, start, len, thresh).map_err(map_err)
     }
+
+    /// `FALLOC_FL_COLLAPSE_RANGE` (`collapse`) or `FALLOC_FL_INSERT_RANGE`
+    /// on file `ino`, its buffered writes down first.
+    pub(super) fn shift(&self, ino: u64, collapse: bool, offset: u64, len: u64) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        self.flush_inode(&mut fs, ino)?;
+        if collapse {
+            fs.collapse_range(ino, offset, len)
+        } else {
+            fs.insert_range(ino, offset, len)
+        }
+        .map_err(map_err)
+    }
 }
 
 impl FileSystem for BtrfsMountFs {

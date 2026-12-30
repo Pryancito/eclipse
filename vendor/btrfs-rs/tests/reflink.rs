@@ -424,7 +424,7 @@ fn random_sharing_matches_a_model() {
                         .unwrap();
                     model[f] = Some(Vec::new());
                 }
-                match next(10) {
+                match next(11) {
                     0..=2 => {
                         let size = model[f].as_ref().unwrap().len() as u64;
                         let off = next(size + 0x20000);
@@ -542,6 +542,33 @@ fn random_sharing_matches_a_model() {
                         }
                         fs.truncate(inos[f], to).unwrap();
                         model[f].as_mut().unwrap().resize(to as usize, 0);
+                    }
+                    10 => {
+                        // Collapse or insert a range, as XFS does them.
+                        let size = model[f].as_ref().unwrap().len() as u64;
+                        let off = next(size.div_ceil(4096) + 1) * 4096;
+                        let len = (1 + next(8)) * 4096;
+                        let collapse = next(2) == 0;
+                        if std::env::var_os("TRACE").is_some() { eprintln!("{} f{f} {off:#x}+{len:#x} size {size:#x}", if collapse { "collapse" } else { "insert" }); }
+                        let m = model[f].as_mut().unwrap();
+                        if collapse {
+                            let r = fs.collapse_range(inos[f], off, len);
+                            if off + len >= size {
+                                assert_eq!(r, Err(Error::Invalid), "step {step}");
+                                continue;
+                            }
+                            r.unwrap();
+                            m.drain(off as usize..(off + len) as usize);
+                        } else {
+                            let r = fs.insert_range(inos[f], off, len);
+                            if off >= size {
+                                assert_eq!(r, Err(Error::Invalid), "step {step}");
+                                continue;
+                            }
+                            r.unwrap();
+                            let at = off as usize;
+                            m.splice(at..at, std::iter::repeat(0u8).take(len as usize));
+                        }
                     }
                     _ => {
                         fs.unlink(root, &format!("f{f}")).unwrap();

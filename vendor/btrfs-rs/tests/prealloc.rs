@@ -354,3 +354,55 @@ fn a_write_that_skips_blocks_leaves_holes_not_speculative_room() {
         assert!(whole(fs, b)[16384..].iter().all(|&x| x == 0));
     });
 }
+
+#[test]
+fn collapse_and_insert_move_shared_and_preallocated_extents() {
+    each_layout("shift", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
+        let data = pattern(7, 64 << 10);
+        fs.write(a, 0, &data).unwrap();
+        fs.fallocate(a, 64 << 10, 32 << 10, false).unwrap();
+        fs.write(a, 96 << 10, &pattern(9, 32 << 10)).unwrap();
+        // b shares a's extents.
+        fs.clone_range(a, 0, b, 0, 128 << 10).unwrap();
+        let mut model = whole(fs, a);
+        assert_eq!(model.len(), 128 << 10);
+        // Out of the middle of the first extent, then across the prealloc.
+        fs.collapse_range(a, 8 << 10, 12 << 10).unwrap();
+        model.drain(8 << 10..20 << 10);
+        assert!(whole(fs, a) == model, "after collapse");
+        fs.collapse_range(a, 48 << 10, 40 << 10).unwrap();
+        model.drain(48 << 10..88 << 10);
+        assert!(whole(fs, a) == model, "after second collapse");
+        // A hole into an extent, and one at the start.
+        fs.insert_range(a, 20 << 10, 16 << 10).unwrap();
+        model.splice(20 << 10..20 << 10, std::iter::repeat(0u8).take(16 << 10));
+        fs.insert_range(a, 0, 4 << 10).unwrap();
+        model.splice(0..0, std::iter::repeat(0u8).take(4 << 10));
+        assert!(whole(fs, a) == model, "after inserts");
+        assert_eq!(fs.stat(a).unwrap().size, model.len() as u64);
+        // b never moved; a write to a does not reach it.
+        fs.write(a, 0, &[1u8; 4096]).unwrap();
+        let mut bwant = data.clone();
+        bwant.extend(vec![0u8; 32 << 10]);
+        bwant.extend(pattern(9, 32 << 10));
+        assert!(whole(fs, b) == bwant, "b changed");
+        // The range rules.
+        let size = fs.stat(a).unwrap().size;
+        assert_eq!(fs.collapse_range(a, 0, size), Err(Error::Invalid));
+        assert_eq!(fs.collapse_range(a, 1, 4096), Err(Error::Invalid));
+        assert_eq!(fs.insert_range(a, size, 4096), Err(Error::Invalid));
+        assert_eq!(fs.insert_range(a, 0, 100), Err(Error::Invalid));
+        // An inline file collapses too.
+        let c = fs.create(root, "c", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(c, 0, &[5u8; 100]).unwrap();
+        fs.insert_range(c, 0, 4096).unwrap();
+        let mut want = vec![0u8; 4096];
+        want.extend([5u8; 100]);
+        assert!(whole(fs, c) == want);
+        fs.collapse_range(c, 0, 4096).unwrap();
+        assert!(whole(fs, c) == [5u8; 100]);
+    });
+}
