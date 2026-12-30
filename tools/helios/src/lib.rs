@@ -103,6 +103,28 @@ pub mod revision;
 pub mod tarjeta;
 #[cfg(target_env = "gnu")]
 pub mod teclado;
+/// Sin glibc no hay `dlopen` de libxkbcommon: no hay mapa y las teclas se
+/// traducen a ciegas, como antes.
+#[cfg(not(target_env = "gnu"))]
+pub mod teclado {
+    /// Nunca se crea: [`Teclado::nuevo`] siempre dice que no.
+    pub struct Teclado(());
+
+    impl Teclado {
+        /// Sin libxkbcommon no hay mapa.
+        pub fn nuevo(_mapa: &str) -> Option<Teclado> {
+            None
+        }
+
+        /// Nada que llevar sin mapa.
+        pub fn modificadores(&mut self, _puestos: u32, _pegados: u32, _fijos: u32, _grupo: u32) {}
+
+        /// Sin mapa no sabe que escribe.
+        pub fn escribe(&mut self, _tecla: u32) -> Option<String> {
+            None
+        }
+    }
+}
 /// Cuadrar un teclado dibujado con coordenadas.
 pub mod teclas;
 /// Una escena anclada al escritorio en vez de abierta como ventana.

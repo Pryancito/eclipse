@@ -23,7 +23,10 @@ mod watch;
 pub use watch::FileWatch;
 pub(super) mod writeback;
 use crate::sync::{TurnGate, TurnGuard};
-pub use writeback::{punch_cached, resize_cached, sync_page_cache, sync_shared_file_vmo};
+pub use writeback::{
+    flush_before_stat, grow_cached, punch_cached, resize_cached, sync_page_cache,
+    sync_shared_file_vmo,
+};
 
 bitflags::bitflags! {
     /// File open flags
@@ -170,8 +173,8 @@ bitflags::bitflags! {
     pub struct PollEvents: u16 {
         /// There is data to read.
         const IN = 0x0001;
-        /// There is urgent data to read. Nothing here has out-of-band data,
-        /// so it is accepted and never reported.
+        /// There is urgent data to read: only a packet-mode pty master's
+        /// status ([`FileLike::urgent`](super::FileLike::urgent)).
         const PRI = 0x0002;
         /// Writing is now possible.
         const OUT = 0x0004;
@@ -781,6 +784,29 @@ fn cache_vmo_of_ref(inode: &dyn INode) -> Option<Arc<VmObject>> {
 /// `MAP_SHARED` mapping (`lld` does by default) leaves the program in the
 /// page cache, and the inode alone still held the zeros of the `ftruncate`,
 /// so the exec answered ENOEXEC and the shell ran the binary as a script.
+/// A read of `inode` that sees what a `read(2)` of it would: the inode, and
+/// over it the stores a `MAP_SHARED` mapping left in the page cache. What a
+/// loop device reads its backing file with (`fs::loopdev`).
+pub(crate) fn backing_read(
+    inode: &Arc<dyn INode>,
+    offset: usize,
+    buf: &mut [u8],
+) -> Result<usize, FsError> {
+    let n = inode.read_at(offset, buf)?;
+    cache_overlay_read(&**inode, offset, &mut buf[..n]);
+    Ok(n)
+}
+
+/// The write of a `pwrite(2)` to `inode`, page cache copy included, with no
+/// open file around it: what a loop device writes its backing file with.
+pub(crate) fn backing_write(
+    inode: &Arc<dyn INode>,
+    offset: usize,
+    buf: &[u8],
+) -> Result<usize, FsError> {
+    writeback::write_mirrored(inode, offset, buf, |buf| inode.write_at_dense(offset, buf))
+}
+
 pub(crate) fn cache_overlay_read(inode: &dyn INode, offset: usize, buf: &mut [u8]) {
     if buf.is_empty() {
         return;
@@ -1079,6 +1105,33 @@ pub(crate) fn cache_forget(inode: &Arc<dyn INode>) {
 /// pages back while they stay there, and only then takes them out.
 type EvictedVmos = alloc::vec::Vec<((usize, usize), Arc<VmObject>)>;
 
+/// The last name of `inode` is gone: if nothing maps its page cache or
+/// holds it open any more, the cache goes now, and the file's room with it, as Linux frees an unlinked file at its last
+/// close. It used to wait for the next `mmap` anywhere to prune it, so a
+/// 256 MiB file removed after its mapping still filled a 512 MiB tmpfs
+/// for the `posix_fallocate` that came next (xfstests generic/354).
+pub fn release_removed_cache(inode: Arc<dyn INode>) {
+    let key = cache_key(&inode);
+    drop(inode);
+    // Nothing maps the cache and no descriptor or name reaches the file:
+    // nobody can read either again, so the pages need no writeback, and a
+    // private cache (the last `mmap` was `MAP_PRIVATE`, so `take_prunable`
+    // never picks it) goes too.
+    let taken = {
+        let mut registry = SHARED_FILE_VMOS.lock();
+        match registry.get(&key) {
+            Some((vmo, inode_weak, _))
+                if Arc::strong_count(vmo) <= 1 && inode_weak.strong_count() <= 1 =>
+            {
+                registry.take(&key)
+            }
+            _ => None,
+        }
+    };
+    // Dropped with the lock down: the inode's own drop frees its blocks.
+    drop(taken);
+}
+
 /// Pick unreachable `MAP_SHARED` entries for eviction, without touching them
 /// further: each comes back as its key and a clone of its VMO, and stays in
 /// the registry until [`finish_eviction`] has written it back.
@@ -1125,6 +1178,7 @@ fn take_prunable(registry: &writeback::Registry) -> EvictedVmos {
             // Private caches fail the `ever_shared` test and stay.
             *ever_shared && Arc::strong_count(vmo) <= 1 && inode_weak.strong_count() <= 1
         })
+        .filter(|(key, _)| !writeback::backing_off(**key))
         .map(|(key, (vmo, _, _))| (*key, vmo.clone()))
         .collect()
 }
@@ -1217,15 +1271,15 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
             if let Some(inode) = inode_weak.upgrade() {
                 let nlinks = inode.metadata().map(|m| m.nlinks).unwrap_or(0);
                 if nlinks > 0 {
-                    *wrote = Some(
-                        writeback::writeback_shared_vmo(
-                            *key,
-                            vmo,
-                            &inode,
-                            writeback::WriteBack::Changed,
-                        )
-                        .is_ok(),
-                    );
+                    let ok = writeback::writeback_shared_vmo(
+                        *key,
+                        vmo,
+                        &inode,
+                        writeback::WriteBack::Changed,
+                    )
+                    .is_ok();
+                    writeback::note_eviction_writeback(*key, ok);
+                    *wrote = Some(ok);
                 }
             }
         }
@@ -1270,6 +1324,9 @@ fn finish_eviction(picked: EvictedVmos) -> alloc::vec::Vec<(usize, usize)> {
     // dropping it is what frees the frames -- lock-free.
     drop(work);
     drop(taken);
+    for key in &removed {
+        writeback::forget_backoff(*key);
+    }
     removed
 }
 
@@ -1944,6 +2001,13 @@ impl FileLike for File {
         self.inner.read().flags
     }
 
+    fn urgent(&self) -> bool {
+        let inode = self.inner.read().inode.clone();
+        inode
+            .downcast_ref::<super::pty::PtyMaster>()
+            .is_some_and(|m| m.packet_status_pending())
+    }
+
     /// A regular file or a directory has no `poll` operation on any disk
     /// filesystem, so `epoll_ctl` on one is `EPERM`. procfs and sysfs are
     /// the exception Linux itself makes: `sysfs_notify` and `mounts_poll`
@@ -1966,6 +2030,9 @@ impl FileLike for File {
     }
 
     fn metadata(&self) -> LxResult<Metadata> {
+        // `fstat`: see `flush_before_stat`.
+        let inode = self.inner.read().inode.clone();
+        writeback::flush_before_stat(&inode);
         File::metadata(self)
     }
 
@@ -2138,8 +2205,9 @@ impl FileLike for File {
 
     async fn read_at(&self, offset: u64, buf: &mut [u8]) -> LxResult<usize> {
         // `pread` on a pipe is `ESPIPE`, same as `lseek` (Linux `pipe_read`
-        // has no `FMODE_PREAD` path that succeeds).
-        if self.is_pipe_or_fifo() {
+        // has no `FMODE_PREAD` path that succeeds). Nor has a terminal
+        // (`tty_open` is `nonseekable_open`).
+        if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
         let (flags, inode, kept, not_seq) = {
@@ -2211,8 +2279,8 @@ impl FileLike for File {
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> LxResult<usize> {
-        // `pwrite` on a pipe is `ESPIPE`, same as `lseek`/`pread`.
-        if self.is_pipe_or_fifo() {
+        // `pwrite` on a pipe or a terminal is `ESPIPE`, same as `lseek`/`pread`.
+        if self.is_pipe_or_fifo() || self.is_terminal() {
             return Err(LxError::ESPIPE);
         }
         let mut inner = self.inner.write();

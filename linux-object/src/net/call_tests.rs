@@ -3,6 +3,7 @@
 //! one tick of a wait does.
 
 use super::*;
+extern crate std;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 /// The three bits of `recv*` that the read itself honours, each at its own
@@ -177,6 +178,15 @@ fn a_tick_with_little_waiting_runs_what_there_is() {
         }));
     }
     io_wait_tick(true, false);
+    // The queue is the machine's, and a test elsewhere in the binary that
+    // drains it (a sound or packet test) may have taken one of these three
+    // and still be running it when the tick returns: it is counted when
+    // that drainer is done, a moment later. A tick that left one queued
+    // leaves it uncounted for good.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while ran.load(AtomicOrdering::Relaxed) < 3 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
     assert_eq!(ran.load(AtomicOrdering::Relaxed), 3);
 }
 

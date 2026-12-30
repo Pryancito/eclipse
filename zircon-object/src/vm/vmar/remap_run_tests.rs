@@ -294,3 +294,25 @@ fn a_move_across_an_mprotect_boundary_is_not_found() {
         Ok(dst)
     );
 }
+
+/// Shared anonymous memory keeps its size through `mremap`: what a grown
+/// mapping shows past the object is no page (`SIGBUS`, gVisor
+/// `MremapDeathTest.SharedAnon`), and the pages it had keep their data.
+#[test]
+fn shared_anonymous_memory_grown_past_its_object_faults_out_of_range() {
+    let vmar = VmAddressRegion::new_root_zircon();
+    let vmo = VmObject::new_paged(2);
+    vmo.set_share_on_fork();
+    let addr = vmar
+        .map(None, vmo.clone(), 0, 2 * PAGE_SIZE, MMUFlags::READ | MMUFlags::WRITE)
+        .unwrap();
+    vmo.write(PAGE_SIZE, b"b").unwrap();
+    let moved = vmar
+        .remap(addr, 2 * PAGE_SIZE, 3 * PAGE_SIZE, true, None)
+        .unwrap();
+    assert_eq!(
+        vmar.handle_page_fault(moved + 2 * PAGE_SIZE, MMUFlags::READ),
+        Err(ZxError::OUT_OF_RANGE)
+    );
+    assert!(vmar.handle_page_fault(moved + PAGE_SIZE, MMUFlags::READ).is_ok());
+}

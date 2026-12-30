@@ -11,6 +11,9 @@ members = [
     "zircon-object",
     "zircon-syscall",
     "linux-object",
+    # bpf(2): instructions, maps, the verifier and the interpreter, with no
+    # kernel types in it so every rule is a host unit test.
+    "ebpf",
     "linux-syscall",
     "linux-vdso",
     "loader",

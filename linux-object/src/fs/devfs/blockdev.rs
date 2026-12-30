@@ -5,6 +5,8 @@ use rcore_fs::vfs::{make_rdev, FileType, FsError, INode, Metadata, PollStatus, R
 use rcore_fs_devfs::DevFS;
 use zcore_drivers::{scheme::BlockScheme, scheme::Scheme, DeviceError};
 
+use crate::fs::loopdev::{LoopBlock, LoopUser};
+
 /// Linux `BLKGETSIZE64` — total size in bytes (`linux/fs.h`).
 const BLKGETSIZE64: u32 = 0x8008_1272;
 /// Linux `BLKGETSIZE` — size in 512-byte sectors (`linux/fs.h`).
@@ -23,6 +25,8 @@ pub struct BlockDev {
     block: Arc<dyn BlockScheme>,
     inode_id: usize,
     name: alloc::string::String,
+    /// The loop device this node is, for `/dev/loopN` (`fs::loopdev`).
+    looped: Option<Arc<LoopBlock>>,
 }
 
 impl BlockDev {
@@ -32,11 +36,34 @@ impl BlockDev {
             block,
             inode_id: DevFS::new_inode_id(),
             name,
+            looped: None,
         }
     }
 
+    /// The node of a loop device: `/dev/loopN`, block major 7, minor `N`.
+    pub fn new_loop(dev: Arc<LoopBlock>) -> Self {
+        Self {
+            index: dev.index(),
+            name: alloc::string::String::from(dev.node_name()),
+            block: dev.clone(),
+            inode_id: DevFS::new_inode_id(),
+            looped: Some(dev),
+        }
+    }
+
+    /// The loop device behind this node, if it is one.
+    pub fn loop_device(&self) -> Option<Arc<LoopBlock>> {
+        self.looped.clone()
+    }
+
+    /// The disk, for whoever is going to keep using it -- a mount. For a
+    /// loop device that is a [`LoopUser`], which keeps `LOOP_CLR_FD` from
+    /// pulling the file out from under the mount (`fs::loopdev`).
     pub fn block_scheme(&self) -> Arc<dyn BlockScheme> {
-        self.block.clone()
+        match &self.looped {
+            Some(l) => Arc::new(LoopUser::new(l.clone())),
+            None => self.block.clone(),
+        }
     }
 
     /// How much of `len` bytes from `offset` is on the disk: a read stops at
@@ -45,6 +72,9 @@ impl BlockDev {
     /// as asked.
     fn readable(&self, offset: usize, len: usize) -> usize {
         match self.block.block_count().saturating_mul(512) {
+            // A loop device bound to nothing (or to an empty file) is a disk
+            // of size zero: a read of it is at its end, as on Linux.
+            0 if self.looped.is_some() => 0,
             0 => len,
             size => len.min(size.saturating_sub(offset)),
         }
@@ -219,6 +249,25 @@ impl INode for BlockDev {
         struct AlignedBuf([u8; 512]);
         let mut temp_buf = AlignedBuf([0u8; 512]);
         let mut done = 0usize;
+        // A read-only disk refuses a write with EPERM (`blkdev_write_iter`).
+        if self.looped.as_ref().is_some_and(|l| l.read_only()) {
+            return Err(FsError::NotPermitted);
+        }
+        // And one past its end is ENOSPC, not a short write.
+        if !buf.is_empty() && self.looped.is_some() {
+            let size = self.block.block_count().saturating_mul(BS);
+            if offset >= size {
+                return Err(FsError::NoDeviceSpace);
+            }
+        }
+        let buf = match self.looped {
+            Some(_) => {
+                &buf[..buf
+                    .len()
+                    .min((self.block.block_count() * BS).saturating_sub(offset))]
+            }
+            None => buf,
+        };
 
         // Partial leading sector: read-modify-write.
         let head_off = offset % BS;
@@ -310,6 +359,19 @@ impl INode for BlockDev {
                 let legacy = sectors as usize;
                 let mut out_ptr = kernel_hal::user::UserOutPtr::<usize>::from(data);
                 out_ptr.write(legacy).map_err(|_| FsError::InvalidParam)?;
+                Ok(0)
+            }
+            // A loop device without `LO_FLAGS_PARTSCAN` has no partitions
+            // to look for, and says so (`blkdev_reread_part`: EINVAL).
+            0x0000_125f if self.looped.is_some() => Err(FsError::InvalidParam),
+            // BLKROGET: an `int`, 1 for a read-only disk.
+            0x0000_125e => {
+                if data == 0 {
+                    return Err(FsError::InvalidParam);
+                }
+                let ro = self.looped.as_ref().is_some_and(|l| l.read_only()) as i32;
+                let mut out_ptr = kernel_hal::user::UserOutPtr::<i32>::from(data);
+                out_ptr.write(ro).map_err(|_| FsError::InvalidParam)?;
                 Ok(0)
             }
             0x0000_125f => {
@@ -1413,8 +1475,9 @@ mod tests {
     fn an_ioctl_this_device_does_not_know_is_refused() {
         let dev = BlockDev::new(0, RecordingDisk::new(8), String::from("rec"));
         assert_eq!(dev.io_control(0x0000_1299, 0), Err(FsError::NotSupported));
-        // The number one below the re-read-partition-table ioctl is not it.
-        assert_eq!(dev.io_control(0x0000_125e, 0), Err(FsError::NotSupported));
+        // The number one below the re-read-partition-table ioctl is not it:
+        // it is BLKROGET, which wants somewhere to put its answer.
+        assert_eq!(dev.io_control(0x0000_125e, 0), Err(FsError::InvalidParam));
     }
 
     /// The major is the one Linux gives the node's family
@@ -2254,7 +2317,9 @@ pub fn block_major(name: &str) -> usize {
     const NVME: usize = 259;
     /// The first dynamic block major (`register_blkdev(0, ..)`).
     const VIRTBLK: usize = 254;
-    if name.starts_with("nvme") {
+    if name.starts_with("loop") {
+        crate::fs::loopdev::LOOP_MAJOR
+    } else if name.starts_with("nvme") {
         NVME
     } else if name.starts_with("vd") {
         VIRTBLK

@@ -58,6 +58,7 @@ const STOPS_ONLY: WaitInterest = WaitInterest {
     stopped: true,
     continued: false,
     children: WaitChildren::Sigchld,
+    thread: None,
 };
 
 const CLONE_CHILDREN: WaitInterest = WaitInterest {
@@ -65,6 +66,7 @@ const CLONE_CHILDREN: WaitInterest = WaitInterest {
     stopped: false,
     continued: false,
     children: WaitChildren::Clone,
+    thread: None,
 };
 
 const EVERY_CHILD: WaitInterest = WaitInterest {
@@ -72,6 +74,7 @@ const EVERY_CHILD: WaitInterest = WaitInterest {
     stopped: false,
     continued: false,
     children: WaitChildren::All,
+    thread: None,
 };
 
 /// A wait for STOPS does not collect a death, even of the very pid it names.

@@ -452,8 +452,36 @@ impl WindowContext {
         // llegado se ve en este mismo fotograma, y lo que no, en el siguiente.
         self.cajetin.atender();
 
+        // **Lo de Eclipse**: si un programa se ha quedado la pantalla entera
+        // (`vim`, `htop`), el cajetin fijo se va y le devuelve su fila; al
+        // salir, vuelve.
+        //
+        // Va **aqui, en el pintado, y no en `handle_event`**: ahi solo se mira
+        // cuando hay eventos de la ventana en la cola, y la pantalla
+        // alternativa la enciende el programa de dentro, que no manda ninguno.
+        // Medido: con el terminal quieto, `handle_event` paso tres veces en
+        // doce segundos y ninguna detras del cambio. Y el tamaño se atiende
+        // **en este mismo fotograma**, sujetando ya la rejilla, porque dejarlo
+        // para el siguiente pintaria el cajetin encima de una fila que todavia
+        // es de la rejilla.
+        let mut terminal = self.terminal.lock();
+        let pantalla_tomada = terminal.mode().contains(TermMode::ALT_SCREEN);
+        if self.display.barra_ia.pantalla_tomada(pantalla_tomada) {
+            let buscando = self.search_state.history_index.is_some();
+            Self::submit_display_update(
+                &mut terminal,
+                &mut self.display,
+                &mut self.notifier,
+                &self.message_buffer,
+                &mut self.search_state,
+                buscando,
+                &self.config,
+            );
+            self.display.process_renderer_update();
+        }
+
         // Redraw the window.
-        let terminal = self.terminal.lock();
+        let terminal = terminal;
         self.display.draw(
             terminal,
             scheduler,

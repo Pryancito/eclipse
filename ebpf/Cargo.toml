@@ -1,0 +1,12 @@
+[package]
+name = "ebpf"
+version = "0.1.0"
+edition = "2021"
+description = "eBPF for bpf(2): instructions, maps, the verifier and the interpreter."
+
+# No kernel types in here: `linux-object` gives a program its maps, its
+# context and the few things a helper asks of the kernel (`Env`), and this
+# crate decides whether the program may run and runs it. That is what lets
+# every rule of the verifier be a host unit test (`cargo test -p ebpf`).
+[dependencies]
+spin = "0.9"

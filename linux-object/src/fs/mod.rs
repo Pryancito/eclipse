@@ -76,6 +76,8 @@ pub(crate) mod kvm_state;
 #[path = "kvm/tables.rs"]
 pub(crate) mod kvm_tables;
 mod late_root;
+/// `/dev/loop-control` and `/dev/loopN`.
+pub mod loopdev;
 mod memfd;
 mod mnt_ns;
 mod mount_ops;
@@ -87,6 +89,7 @@ mod pidfd;
 mod pipe;
 mod proc_self;
 mod procfs;
+pub(crate) use procfs::proc_comm;
 mod pseudo;
 pub mod pty;
 pub mod rcore_fs_wrapper;
@@ -318,14 +321,16 @@ pub use eclipsefs_mount::set_read_after_writers as set_eclipsefs_read_after_writ
 pub use eclipsefs_mount::set_stat_cache as set_eclipsefs_stat_cache;
 pub use eventfd::{wait_for_write_room, EventFd};
 pub(crate) use file::cache_overlay_read;
+pub use file::release_removed_cache;
 pub use file::setid;
 #[cfg(test)]
 pub(crate) use file::store_through_mapping;
 #[cfg(test)]
 pub(crate) use file::{cache_overlay_write, REGISTRY_TEST_LOCK};
 pub use file::{
-    cache_truncate, fs_grow_error, punch_cached, resize_cached, sync_page_cache,
-    sync_shared_file_vmo, File, FileWatch, OpenFlags, PollEvents, SeekFrom, WriteTurn,
+    cache_truncate, flush_before_stat, fs_grow_error, grow_cached, punch_cached, resize_cached,
+    sync_page_cache, sync_shared_file_vmo, File, FileWatch, OpenFlags, PollEvents, SeekFrom,
+    WriteTurn,
 };
 pub(crate) use file::{exec_cache_key, exec_cache_vmo, may_be_shared};
 pub use handle_fd::HandleFd;
@@ -868,7 +873,7 @@ fn unmount_in_stacked(mounts: &[MountEntry], target: &str, detach: bool) -> LxRe
 /// The machine's `/dev/pts` as a filesystem of its own, for a `devpts`
 /// mount in a mount namespace (bubblewrap's `--dev`). There is one set of
 /// pseudo-terminals here, so `newinstance` gets that one.
-fn dev_pts_fs() -> Option<Arc<dyn FileSystem>> {
+fn dev_pts_fs(data: &str, owner: (u32, u32)) -> LxResult<Arc<dyn FileSystem>> {
     struct DevPts(Arc<dyn INode>);
     impl FileSystem for DevPts {
         fn sync(&self) -> rcore_fs::vfs::Result<()> {
@@ -893,7 +898,11 @@ fn dev_pts_fs() -> Option<Arc<dyn FileSystem>> {
     }
     /// `DEVPTS_SUPER_MAGIC`, what `statfs` on a devpts says.
     const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
-    Some(Arc::new(DevPts(pty::devpts::root())))
+    if pty::devpts::wants_new_instance(data) {
+        let inst = pty::devpts::Instance::mount(data, owner).ok_or(LxError::EINVAL)?;
+        return Ok(Arc::new(DevPts(inst.root())));
+    }
+    Ok(Arc::new(DevPts(pty::devpts::root())))
 }
 
 /// Where `path`, named from the old root, is after a `pivot_root` that made
@@ -1489,6 +1498,11 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
     fn read_hangup(&self) -> bool {
         false
     }
+    /// Whether there is priority data to read (`POLLPRI`): a packet-mode
+    /// pty master's status byte. Nothing else here has any.
+    fn urgent(&self) -> bool {
+        false
+    }
     /// Returns the [`VmObject`] representing the file with given `offset` and `len`.
     fn get_vmo(&self, _offset: usize, _len: usize) -> LxResult<Arc<VmObject>> {
         Err(LxError::ENOSYS)
@@ -1731,6 +1745,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
         }
         Err(e) => warn!("failed to make /dev/net: {:?}", e),
     }
+    // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
+    loopdev::init_nodes(&devfs_root);
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:

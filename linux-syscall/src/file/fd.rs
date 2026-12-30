@@ -68,7 +68,7 @@ impl ITimerSpec {
 }
 
 /// `owner` is the fsuid of whoever opens: a new pty pair is theirs.
-fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32) -> LxResult<Arc<dyn INode>> {
+fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32, group: u32) -> LxResult<Arc<dyn INode>> {
     // A socket or an anonymous object reached through `/proc/<pid>/fd/N`
     // has no open to call again: `sock_no_open` and the anonymous inodes
     // answer `ENXIO`.
@@ -97,6 +97,10 @@ fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32) -> LxResult<Arc<dyn INo
             .is_some()
         {
             linux_object::fs::pty::alloc_ptmx(owner)
+        } else if let Some(ptmx) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtmxNode>()
+        {
+            // The `ptmx` of a `newinstance` devpts mount: a pair of its own.
+            ptmx.open_master(owner, group)
         } else if let Some(pts) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtsNode>() {
             // `/dev/pts/N`, by whatever name it was reached: its slave; or,
             // reached through a descriptor of the name once its master is
@@ -822,12 +826,29 @@ impl Syscall<'_> {
                                 proc.create_mode(&dir_metadata, super::dir::create_perm(mode));
                             // `lookup_open`: a directory with no `->create`
                             // (`/proc`, `/sys`) is `EACCES` to `O_CREAT`.
-                            let inode = dir_inode
-                                .create(file_name, FileType::File, create_mode as u32)
-                                .map_err(|e| match e {
-                                    rcore_fs::vfs::FsError::NotSupported => LxError::EACCES,
-                                    e => e.into(),
-                                })?;
+                            let inode = match dir_inode.create(
+                                file_name,
+                                FileType::File,
+                                create_mode as u32,
+                            ) {
+                                Ok(inode) => inode,
+                                // Another open made the name between the
+                                // `find` and here (two threads opening one
+                                // new path `O_CREAT`, generic/209): without
+                                // `O_EXCL` that is the file to open, as
+                                // `lookup_open` finds it under the
+                                // directory's lock. Looked up again, a
+                                // bounded number of times.
+                                Err(FsError::EntryExist)
+                                    if !flags.contains(OpenFlags::EXCLUSIVE)
+                                        && hops < FOLLOW_MAX_LINKS =>
+                                {
+                                    hops += 1;
+                                    continue;
+                                }
+                                Err(FsError::NotSupported) => return Err(LxError::EACCES),
+                                Err(e) => return Err(e.into()),
+                            };
                             linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
                             proc.initialize_created_metadata(
                                 &inode,
@@ -1045,7 +1066,7 @@ impl Syscall<'_> {
                 // take, told how it is opened (`O_ACCMODE`).
                 served.open_client(flags.bits() & 3)?
             } else {
-                prepare_open_inode(inode, proc.fsuid())?
+                prepare_open_inode(inode, proc.fsuid(), proc.fsgid())?
             };
             // A pipe reopened through `/proc/<pid>/fd/N` (or `/dev/stdin`) is
             // the same pipe, under the same name; so is the object an
@@ -1951,14 +1972,14 @@ mod open_inode_tests {
     #[test]
     fn pcm_inode_open_and_close_enforce_exclusivity() {
         let inode: Arc<dyn INode> = Arc::new(PcmDev::new(Arc::new(FakeAudio::new(4096)), 0));
-        let first = prepare_open_inode(inode.clone(), 0).unwrap();
+        let first = prepare_open_inode(inode.clone(), 0, 0).unwrap();
         let file = File::new(first, OpenFlags::RDONLY, String::from("/dev/snd/pcmC0D0p"));
         assert!(matches!(
-            prepare_open_inode(inode.clone(), 0),
+            prepare_open_inode(inode.clone(), 0, 0),
             Err(LxError::EBUSY)
         ));
         drop(file);
-        assert!(prepare_open_inode(inode, 0).is_ok());
+        assert!(prepare_open_inode(inode, 0, 0).is_ok());
     }
 }
 

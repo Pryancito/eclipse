@@ -71,6 +71,9 @@ mod maps;
 mod mqueue_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
+mod pagemap;
+mod view;
+pub use view::{ProcViewFS, ViewOptions};
 pub(crate) use mem::is_pid_mem;
 mod net_sysctl;
 mod oom;
@@ -104,7 +107,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 67] = [
+const PROC_ROOT_STATIC: [&str; 68] = [
     "net",
     "devices",
     "hung",
@@ -128,6 +131,7 @@ const PROC_ROOT_STATIC: [&str; 67] = [
     "loadavg",
     "locks",
     "diskstats",
+    "partitions",
     "interrupts",
     "sys",
     "version",
@@ -454,7 +458,7 @@ fn proc_pid_threads(proc: &Process) -> String {
     out
 }
 
-fn proc_comm(proc: &Process) -> String {
+pub(crate) fn proc_comm(proc: &Process) -> String {
     // A name set through `prctl(PR_SET_NAME)` on the leader thread wins — that
     // is what Linux reports in `/proc/<pid>/comm` — and threads that never set
     // one fall back to the executable's basename below.
@@ -973,6 +977,10 @@ impl INode for ProcRootINode {
                 generate: locks::content,
             })),
             "diskstats" => Ok(PROC_DISKSTATS.clone()),
+            "partitions" => Ok(Arc::new(ProcSeqINode {
+                inode: 187,
+                generate: diskstats::proc_partitions_content,
+            })),
             "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),
             "version" => Ok(PROC_VERSION.clone()),
@@ -1129,7 +1137,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 34] {
+    fn entries() -> [&'static str; 35] {
         [
             ".",
             "..",
@@ -1165,6 +1173,7 @@ impl ProcPidDirINode {
             "io",
             "coredump_filter",
             "smaps",
+            "pagemap",
         ]
     }
 }
@@ -1275,6 +1284,7 @@ impl INode for ProcPidDirINode {
                 kind: ProcPidFileKind::Environ,
             })),
             "mem" => Ok(Arc::new(mem::ProcPidMemINode { pid: self.pid })),
+            "pagemap" => Ok(Arc::new(pagemap::ProcPidPagemapINode { pid: self.pid })),
             "statm" => Ok(Arc::new(ProcPidFileINode {
                 pid: self.pid,
                 kind: ProcPidFileKind::Statm,
@@ -2021,6 +2031,19 @@ impl INode for ProcSysKernelDirINode {
             "cap_last_cap" => Ok(PROC_SYS_CAP_LAST_CAP.clone()),
             "randomize_va_space" => Ok(PROC_SYS_RANDOMIZE_VA_SPACE.clone()),
             "yama" => Ok(Arc::new(yama_sysctl::ProcSysKernelYamaDirINode)),
+            "unprivileged_bpf_disabled" => Ok(Arc::new(ProcSysWritableINode {
+                inode: 320,
+                generate: || format!("{}\n", crate::bpf::unprivileged_disabled()),
+                store: |t| {
+                    let v = t.trim().parse().map_err(|_| FsError::InvalidParam)?;
+                    crate::bpf::set_unprivileged_disabled(v).map_err(|_| FsError::InvalidParam)
+                },
+            })),
+            // No taint source exists here: LTP reads it to catch kernel warnings.
+            "tainted" => Ok(Arc::new(ProcSysValueINode(ProcSeqINode {
+                inode: 321,
+                generate: || "0\n".into(),
+            }))),
             _ => ipc_sysctl::find(name).ok_or(FsError::EntryNotFound),
         }
     }
@@ -2045,8 +2068,10 @@ impl INode for ProcSysKernelDirINode {
             16 => Ok("cap_last_cap".into()),
             17 => Ok("randomize_va_space".into()),
             18 => Ok("yama".into()),
+            19 => Ok("unprivileged_bpf_disabled".into()),
+            20 => Ok("tainted".into()),
             _ => ipc_sysctl::FILES
-                .get(id - 19)
+                .get(id - 21)
                 .map(|(n, _)| String::from(*n))
                 .ok_or(FsError::EntryNotFound),
         }
@@ -3142,6 +3167,10 @@ pub fn open_check(inode: &dyn INode) -> crate::error::LxResult {
 fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
     use zircon_object::vm::{MMUFlags, PAGE_SIZE};
     let mut s = String::new();
+    // A zombie has no `mm`, as in `maps`.
+    if let Status::Exited(_) = proc.status() {
+        return Ok(s);
+    }
     let mm = layout::Mm::of(proc);
     let mut last = None;
     let vmar = proc.vmar();
@@ -3170,14 +3199,31 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
         );
         maps::end_row(&mut s, row, name);
         let mapping = vmar.find_mapping(m.start);
-        let resident = (m.start..m.end)
-            .step_by(PAGE_SIZE)
-            .filter(|&a| mapping.as_ref().is_some_and(|x| x.query_vaddr(a).is_ok()))
-            .count();
+        // Resident pages, those of them another process holds too (a flat
+        // copy-on-write fork), and the proportional set in bytes.
+        let (mut resident, mut shared, mut pss) = (0, 0, 0);
+        for a in (m.start..m.end).step_by(PAGE_SIZE) {
+            let Some(x) = mapping.as_ref().filter(|x| x.query_vaddr(a).is_ok()) else {
+                continue;
+            };
+            resident += 1;
+            let holders = x
+                .vmo_and_offset(a)
+                .map_or(1, |(vmo, off)| vmo.frame_holders(off / PAGE_SIZE).max(1));
+            if holders > 1 {
+                shared += 1;
+            }
+            pss += PAGE_SIZE / holders;
+        }
         let kb = |pages: usize| pages * PAGE_SIZE / 1024;
         let file = ino != 0;
         let dirty = !file || m.flags.contains(MMUFlags::WRITE);
-        let (clean, dirty) = if dirty { (0, resident) } else { (resident, 0) };
+        let own = resident - shared;
+        let (clean, dirty, shared_clean, shared_dirty) = if dirty {
+            (0, own, 0, shared)
+        } else {
+            (own, 0, shared, 0)
+        };
         let anon = if !file && !m.shared { resident } else { 0 };
         let (locked, dontdump) = lp.map_or((false, false), |lp| {
             lp.with_mm_attrs(|a| {
@@ -3193,10 +3239,10 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
             ("KernelPageSize:", 4),
             ("MMUPageSize:", 4),
             ("Rss:", kb(resident)),
-            ("Pss:", kb(resident)),
-            ("Pss_Dirty:", kb(dirty)),
-            ("Shared_Clean:", 0),
-            ("Shared_Dirty:", 0),
+            ("Pss:", pss / 1024),
+            ("Pss_Dirty:", if dirty + shared_dirty > 0 { pss / 1024 } else { 0 }),
+            ("Shared_Clean:", kb(shared_clean)),
+            ("Shared_Dirty:", kb(shared_dirty)),
             ("Private_Clean:", kb(clean)),
             ("Private_Dirty:", kb(dirty)),
             ("Referenced:", kb(resident)),
@@ -3216,7 +3262,7 @@ fn proc_pid_smaps(proc: &Arc<Process>) -> Result<String> {
             s,
             "{:<16}{:>8} kB",
             "Locked:",
-            if locked { kb(resident) } else { 0 }
+            if locked { pss / 1024 } else { 0 }
         );
         let _ = writeln!(s, "THPeligible:    0");
         let may_write = m.ceiling.contains(MMUFlags::WRITE);
@@ -3602,7 +3648,7 @@ fn uptime_text(uptime_ns: u64, idle_ns: u64) -> String {
 fn proc_stat_content() -> String {
     let running = crate::loadavg::runnable_count();
     let btime = boot_time_secs(
-        kernel_hal::timer::timer_now_realtime(),
+        kernel_hal::timer::wall_clock_now(),
         kernel_hal::timer::timer_now(),
     );
     let intr = kernel_hal::kstats::snapshot().irq_total;
@@ -5526,12 +5572,12 @@ mod stat_file_tests {
         );
         // And the file carries it: what the two clocks say around the read.
         let before = boot_time_secs(
-            kernel_hal::timer::timer_now_realtime(),
+            kernel_hal::timer::wall_clock_now(),
             kernel_hal::timer::timer_now(),
         );
         let btime = line_value(&proc_stat_content(), "btime");
         let after = boot_time_secs(
-            kernel_hal::timer::timer_now_realtime(),
+            kernel_hal::timer::wall_clock_now(),
             kernel_hal::timer::timer_now(),
         );
         assert!(

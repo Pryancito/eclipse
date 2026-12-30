@@ -547,6 +547,8 @@ strings! {
     file_job_moving => { es: "Moviendo", en: "Moving" },
     file_job_copying => { es: "Copiando", en: "Copying" },
     file_job_esc => { es: "Esc cancela", en: "Esc cancels" },
+    /// Before the time a paste still needs: `quedan 24 s`.
+    file_job_left => { es: "quedan", en: "left" },
     file_job_wait => {
         es: "Espera a que termine la copia en curso (Esc la cancela)",
         en: "Wait for the copy in progress to finish (Esc cancels it)",

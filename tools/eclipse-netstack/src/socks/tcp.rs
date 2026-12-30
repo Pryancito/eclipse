@@ -113,12 +113,12 @@ const CONNECT_SLACK: Duration = Duration::from_millis(1_000);
 const LINGER: Duration = Duration::from_millis(30_000);
 /// The most connections a listener has ready to be made at once, whatever
 /// backlog it asks for: each is a socket with its buffers.
-const BACKLOG_MAX: usize = 16;
+pub(super) const BACKLOG_MAX: usize = 16;
 /// The most stream sockets of every kind.
 const STREAMS_MAX: usize = 1024;
 /// Handshakes one listener has in the middle at most: past this, who
 /// knocks is refused until one of them finishes or is given up on.
-const HALF_MADE_MAX: usize = 64;
+pub(super) const HALF_MADE_MAX: usize = 64;
 /// The most records that wait for the next `EVENTS` with no socket to
 /// wait in: what is heard past this is lost, as what it says of was.
 const OWED_MAX: usize = 256;
@@ -137,6 +137,9 @@ pub(super) struct Conn {
     /// The state the turn before left it in: a connection that is closed
     /// and was not on its way there was reset.
     seen: TcpState,
+    /// What a Fast Open said to send in the SYN: smoltcp sends it once
+    /// the connection is made.
+    early: Vec<u8>,
 }
 
 /// A socket that takes connections.
@@ -173,9 +176,19 @@ pub(super) struct Streams {
     /// What is left to say that no socket here holds: a connect that
     /// could not be started, a connect or a datagram that an ICMP message
     /// said was not delivered. A record's socket, what, number and bytes.
-    owed: Vec<(u64, u16, u32, Vec<u8>)>,
+    pub(super) owed: Vec<(u64, u16, u32, Vec<u8>)>,
     /// The number of the last connection that arrived.
     accepted: u64,
+    /// What the next `CONNECT` of a socket opens with (`FASTOPEN`).
+    pub(super) fastopen: Option<(u64, FastOpen)>,
+}
+
+/// A connect with Fast Open: the option its SYN says (a cookie, empty
+/// to ask for one, and whether in the old form; none for a SYN with data
+/// and no cookie), and the bytes the SYN carries.
+pub(super) struct FastOpen {
+    pub(super) option: Option<(Vec<u8>, bool)>,
+    pub(super) data: Vec<u8>,
 }
 
 impl Streams {
@@ -278,6 +291,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// ([`crate::cards`]), each has numbers of its own.
     pub fn number_from(&mut self, base: u64) {
         self.streams.accepted = base & !ACCEPTED_BIT;
+        self.own_number_from(base & !ACCEPTED_BIT);
     }
 
     /// `CONNECT`. A connect that cannot be started is answered `FAILED`
@@ -354,6 +368,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             self.streams.owe(sock, EV_FAILED, WHY_UNREACHABLE, &[]);
             return Ok(true);
         }
+        if self.own.is_some() {
+            return self.own_connect(sock, addr, port, (from, local), window);
+        }
         if self.streams.sockets() >= STREAMS_MAX {
             self.streams.owe(sock, EV_FAILED, WHY_NO_ROOM, &[]);
             return Ok(true);
@@ -367,6 +384,13 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         socket.set_timeout(Some(CONNECT_TIMEOUT));
         let seen = socket.state();
         let handle = self.set.add(socket);
+        let early = self
+            .streams
+            .fastopen
+            .take()
+            .filter(|(s, _)| *s == sock)
+            .map(|(_, fo)| fo.data)
+            .unwrap_or_default();
         self.streams.conns.insert(
             sock,
             Conn {
@@ -376,9 +400,26 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 connecting: Some(None),
                 eof: false,
                 seen,
+                early,
             },
         );
         Ok(true)
+    }
+
+    /// `FASTOPEN`: kept for the socket's `CONNECT`, which comes next.
+    pub(super) fn fastopen(&mut self, sock: u64, m: &[u8]) -> Result<bool, Refused> {
+        let head = m
+            .get(HEADER_LEN..HEADER_LEN + 4)
+            .ok_or(Refused::Malformed)?;
+        let (with, exp, len) = (head[0] != 0, head[1] != 0, head[2] as usize);
+        let at = HEADER_LEN + 4;
+        let cookie = m.get(at..at + len).ok_or(Refused::Malformed)?;
+        let fo = FastOpen {
+            option: with.then(|| (cookie.to_vec(), exp)),
+            data: m[at + len..].to_vec(),
+        };
+        self.streams.fastopen = Some((sock, fo));
+        Ok(false)
     }
 
     /// `LISTEN` (`only` IPv4), `LISTEN6` (both) or `LISTEN6ONLY`.
@@ -403,6 +444,17 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         if port == 0 || self.knows(sock) {
             return Err(Refused::Bind);
         }
+        if self.own.is_some() {
+            let backlog = u16_at(m, 18) as usize;
+            self.own_listen(
+                sock,
+                IpEndpoint::new(at, port),
+                only,
+                backlog,
+                u32_at(m, 20) as usize,
+            );
+            return Ok(false);
+        }
         let listener = Listener {
             at: IpEndpoint::new(at, port),
             only,
@@ -419,6 +471,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// counted them against what it was told there is room for.
     pub(super) fn write(&mut self, sock: u64, m: &[u8]) -> Result<bool, Refused> {
         let bytes = &m[HEADER_LEN..];
+        if self.own.is_some() {
+            return self.own_write(sock, bytes);
+        }
         let conn = self.streams.conns.get_mut(&sock).ok_or(Refused::NoSocket)?;
         if bytes.len() > conn.credit {
             return Err(Refused::Full);
@@ -433,6 +488,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// `SHUTDOWN`: no more will be written, which the peer is told once
     /// what was written is out.
     pub(super) fn shutdown(&mut self, sock: u64) -> Result<bool, Refused> {
+        if self.own.is_some() {
+            return self.own_shutdown(sock);
+        }
         let conn = self.streams.conns.get_mut(&sock).ok_or(Refused::NoSocket)?;
         let mut socket = self.set.get::<TcpSocket>(conn.handle);
         socket.close();
@@ -446,6 +504,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
         if m.len() != HEADER_LEN + 4 {
             return Err(Refused::Malformed);
         }
+        if self.own.is_some() {
+            return self.own_window(sock, u32_at(m, 16) as usize);
+        }
         let conn = self.streams.conns.get_mut(&sock).ok_or(Refused::NoSocket)?;
         conn.window = conn.window.saturating_add(u32_at(m, 16) as usize);
         Ok(self.set.get::<TcpSocket>(conn.handle).recv_queue() > 0)
@@ -453,6 +514,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
 
     /// `CLOSE` of a stream socket: `None` when `sock` is not one.
     pub(super) fn close_stream(&mut self, sock: u64) -> Option<bool> {
+        if self.own.is_some() {
+            return self.own_close(sock);
+        }
         if let Some(listener) = self.streams.listeners.remove(&sock) {
             // Whoever was in the middle of connecting, or had just
             // connected and was not told of yet, is reset.
@@ -530,6 +594,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// is one, with a `FAILED` that says `why` and the type and code of
     /// the message that said so.
     fn connect_unreachable(&mut self, local: u16, to: IpEndpoint, why: u32, bytes: [u8; 2]) {
+        if self.own.is_some() {
+            return self.own_unreachable(local, to, why, bytes);
+        }
         let set = &mut self.set;
         let found = self.streams.conns.iter().find(|(_, conn)| {
             let socket = set.get::<TcpSocket>(conn.handle);
@@ -574,6 +641,9 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// Make `m` the `EVENTS` of what the last turn made of the stream
     /// sockets: all of it, or as much as fits one message.
     pub(super) fn events(&mut self, m: &mut Vec<u8>) -> Arrived {
+        if self.own.is_some() {
+            return self.own_events(m);
+        }
         start_events(m);
         let now = self.now;
         let mut drained = false;
@@ -668,6 +738,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                                 connecting: None,
                                 eof: false,
                                 seen: state,
+                                early: Vec::new(),
                             },
                         );
                         continue;
@@ -709,7 +780,10 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                         // peer answers, as a connection does.
                         socket.set_timeout(None);
                         conn.connecting = None;
-                        conn.credit = TX_BYTES;
+                        // What the SYN would have carried goes now.
+                        let early = core::mem::take(&mut conn.early);
+                        let sent = socket.send_slice(&early).unwrap_or(0);
+                        conn.credit = TX_BYTES - sent;
                         // The kernel knows the one IPv4 address the card
                         // has, and is told which of the IPv6 ones it was.
                         let from = match socket.local_endpoint().addr {
@@ -720,7 +794,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                             IpAddress::Ipv6(_) => &from[..],
                             _ => &[],
                         };
-                        push_event(m, sock, EV_CONNECTED, TX_BYTES as u32, from);
+                        push_event(m, sock, EV_CONNECTED, conn.credit as u32, from);
                     }
                 }
             }
@@ -1562,9 +1636,10 @@ mod tests {
                 data: vec![],
             };
             let (sent, _) = wire.hears(&syn);
-            match sent[0].control {
-                TcpControl::Syn => taken += 1,
-                other => assert_eq!(other, TcpControl::Rst, "refused"),
+            // Refused, or dropped as Linux drops it.
+            match sent.first().map(|s| s.control) {
+                Some(TcpControl::Syn) => taken += 1,
+                other => assert!(matches!(other, Some(TcpControl::Rst) | None), "{other:?}"),
             }
         }
         assert!(taken > BACKLOG_MAX, "more than its backlog: {taken}");
@@ -1626,5 +1701,78 @@ mod tests {
         assert_eq!(first, MESSAGE_MAX);
         assert_eq!(first + m.len(), 100_000 + 2 * HEADER_LEN + 2 * RECORD_LEN);
         assert_eq!(wire.stack.arrived(&mut m), Arrived::Nothing);
+    }
+    // The same, on the own TCP. Not the two that look inside smoltcp's
+    // sockets or time a connect as it does (30 s; Linux tries for 127).
+    #[test]
+    fn own_a_listener_bound_to_an_address_takes_what_arrives_() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        a_listener_bound_to_an_address_takes_what_arrives_there_alone();
+    }
+
+    #[test]
+    fn own_the_stream_messages_are_these_bytes() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        the_stream_messages_are_these_bytes();
+    }
+
+    #[test]
+    fn own_a_connect_is_a_handshake_and_then_bytes_both_ways() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        a_connect_is_a_handshake_and_then_bytes_both_ways();
+    }
+
+    #[test]
+    fn own_nobody_can_tell_beforehand_where_a_connection_star() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        nobody_can_tell_beforehand_where_a_connection_starts();
+    }
+
+    #[test]
+    fn own_a_connect_to_a_neighbour_that_never_answers_ends_a() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        a_connect_to_a_neighbour_that_never_answers_ends_as_one_told_there_is_no_host();
+    }
+
+    #[test]
+    fn own_a_connect_told_there_is_no_way_ends_there_and_says() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        a_connect_told_there_is_no_way_ends_there_and_says_what_it_heard();
+    }
+
+    #[test]
+    fn own_the_kernel_is_sent_no_more_than_it_takes() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        the_kernel_is_sent_no_more_than_it_takes();
+    }
+
+    #[test]
+    fn own_the_kernel_writes_what_it_was_told_there_is_room_f() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        the_kernel_writes_what_it_was_told_there_is_room_for();
+    }
+
+    #[test]
+    fn own_a_reset_is_told_and_the_connection_forgotten() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        a_reset_is_told_and_the_connection_forgotten();
+    }
+
+    #[test]
+    fn own_each_side_closes_its_half_and_a_close_says_goodbye() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        each_side_closes_its_half_and_a_close_says_goodbye_by_itself();
+    }
+
+    #[test]
+    fn own_a_listener_for_both_takes_what_arrives_as_ipv4() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        a_listener_for_both_takes_what_arrives_as_ipv4();
+    }
+
+    #[test]
+    fn own_what_a_turn_brings_that_does_not_fit_one_message_i() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        what_a_turn_brings_that_does_not_fit_one_message_is_asked_for_again();
     }
 }

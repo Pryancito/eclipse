@@ -136,6 +136,10 @@ pub static KNOBS: &[Knob] = &[
     k("ipv4", "tcp_fack", "0", BOOL),
     k("ipv4", "tcp_fastopen", "1", INT),
     k("ipv4", "tcp_fastopen_blackhole_timeout_sec", "0", INT),
+    // The most servers whose Fast Open cookies are kept; writing it
+    // forgets them all, as `ip tcp_metrics flush` does (what packetdrill's
+    // scripts write to start afresh).
+    k("ipv4", "tcp_fastopen_cookies", "1024", Kind::Int(0, U32)),
     k(
         "ipv4",
         "tcp_fastopen_key",
@@ -323,10 +327,40 @@ pub fn set(at: usize, text: &str) -> Result<(), Refused> {
             }
             word.to_string()
         }
+        // `proc_tcp_fastopen_key`: four words of hex, and a backup.
+        Kind::Text if knob.name == "tcp_fastopen_key" => {
+            let key = crate::net::user_stack::fastopen_key_bytes(text).ok_or(Refused::Invalid)?;
+            crate::net::user_stack::fastopen_key_text(&key)
+        }
         Kind::Text => text.trim().to_string(),
     };
     SET.lock().insert(at, stored);
     Ok(())
+}
+
+/// Whether the stack process wants to hear of a write to knob `at`: its
+/// TCP's ([`stack_text`]).
+pub fn for_stack(at: usize) -> bool {
+    let knob = &KNOBS[at];
+    (knob.dir == "ipv4" && knob.name.starts_with("tcp_"))
+        || (knob.dir == "core" && matches!(knob.name, "rmem_max" | "wmem_max"))
+}
+
+/// What the stack process is told of the knobs its TCP reads: one
+/// `dir/name=value` line each.
+pub fn stack_text() -> String {
+    let mut text = String::new();
+    for (at, knob) in KNOBS.iter().enumerate() {
+        if for_stack(at) {
+            text.push_str(knob.dir);
+            text.push('/');
+            text.push_str(knob.name);
+            text.push('=');
+            text.push_str(&value(at));
+            text.push('\n');
+        }
+    }
+    text
 }
 
 #[cfg(test)]

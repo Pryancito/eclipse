@@ -53,6 +53,22 @@ impl LinuxProcess {
     /// umask, unless the directory has a default ACL, which takes the umask's
     /// place (`posix_acl_create`).
     pub fn create_mode(&self, dir: &Metadata, perm: u16) -> u16 {
+        // `vfs_prepare_mode`: `mode_strip_sgid` comes BEFORE the umask, so
+        // `S_ISGID | S_IXGRP` asked for in a set-group-ID directory by a
+        // caller outside its group loses `S_ISGID` even when the umask then
+        // takes `S_IXGRP` (xfstests generic/696). `initialize_created_metadata`
+        // only sees the mode after the mask.
+        let perm = if perm & 0o2010 == 0o2010 && dir.mode & 0o2000 != 0 {
+            let creds = self.credentials();
+            if Self::acts_as_group(&creds, dir.gid as u32, true) || creds.capable(super::CAP_FSETID)
+            {
+                perm
+            } else {
+                perm & !0o2000
+            }
+        } else {
+            perm
+        };
         if crate::fs::acl::default_acl(dir.dev, dir.inode).is_some() {
             perm
         } else {

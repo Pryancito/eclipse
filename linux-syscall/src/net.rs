@@ -46,6 +46,9 @@ use hunter::firewall::Direction as NetDirection;
 
 const MSG_DONTWAIT: usize = 0x40;
 const MSG_WAITALL: usize = 0x100;
+/// `MSG_FASTOPEN`: a TCP send that opens the connection, with its data in
+/// the SYN.
+const MSG_FASTOPEN: usize = 0x2000_0000;
 /// `MSG_OOB`: out-of-band data.
 const MSG_OOB: usize = 0x1;
 /// `MSG_WAITFORONE`: `recvmmsg` stops waiting once one datagram is in.
@@ -680,6 +683,8 @@ fn build_recv_cmsgs(cmsg: CmsgLayout, fds: &[i32], creds: Option<&[u8; 12]>) -> 
 
 /// `NETLINK_AUDIT` (`include/uapi/linux/netlink.h`).
 const NETLINK_AUDIT: usize = 9;
+/// `NETLINK_GENERIC`.
+const NETLINK_GENERIC: usize = 16;
 
 impl Syscall<'_> {
     /// creates an endpoint for communication and returns a file descriptor that refers to that endpoint.
@@ -826,6 +831,12 @@ impl Syscall<'_> {
                 if protocol_num == NETLINK_AUDIT =>
             {
                 return Err(LxError::EPROTONOSUPPORT);
+            }
+            // Generic netlink: the controller and `TASKSTATS`.
+            (Domain::AF_NETLINK, SocketType::SOCK_RAW | SocketType::SOCK_DGRAM, _)
+                if protocol_num == NETLINK_GENERIC =>
+            {
+                Arc::new(NetlinkSocketState::new_generic(socket_type))
             }
             // AF_NETLINK sockets for interface/address discovery (iproute-style)
             (Domain::AF_NETLINK, SocketType::SOCK_RAW, _)
@@ -1014,6 +1025,23 @@ impl Syscall<'_> {
         socket.setsockopt(level, optname, data)
     }
 
+    /// Before a `getsockopt` that says how a TCP connection is doing
+    /// (`TCP_INFO`, `TCP_MAXSEG`): have the socket ask where the
+    /// connection is, so the answer is of now.
+    pub async fn tcp_refresh(&self, sockfd: usize, level: usize, optname: usize) {
+        const TCP_MAXSEG: usize = 2;
+        const TCP_INFO: usize = 11;
+        if level != 6 || !matches!(optname, TCP_MAXSEG | TCP_INFO) {
+            return;
+        }
+        let Ok(file_like) = self.linux_process().get_file_like(sockfd.into()) else {
+            return;
+        };
+        if let Ok(sock) = file_like.as_socket() {
+            sock.tcp_refresh().await;
+        }
+    }
+
     /// get options for the socket referred to by the file descriptor sockfd.
     pub fn sys_getsockopt(
         &mut self,
@@ -1099,6 +1127,21 @@ impl Syscall<'_> {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
                     let on = u32::from(file_like.as_socket()?.passcred());
                     return write_sockopt_out(out, optval, optlen, &on.to_ne_bytes());
+                }
+                // SO_MEMINFO (55): `u32 [SK_MEMINFO_VARS]`, nine counters of
+                // the socket's memory. Ours are not counted that way; the
+                // answer is the shape, of zeros, and the buffer sizes.
+                if optname == 55 {
+                    let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                    let sock = file_like.as_socket()?;
+                    let mut v = [0u32; 9];
+                    if let Some((snd, rcv)) = sock.get_buffer_capacity() {
+                        v[1] = rcv as u32; // SK_MEMINFO_RCVBUF
+                        v[3] = snd as u32; // SK_MEMINFO_SNDBUF
+                    }
+                    let bytes: alloc::vec::Vec<u8> =
+                        v.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                    return write_sockopt_out(out, optval, optlen, &bytes);
                 }
                 if optname == SO_TYPE {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
@@ -1267,6 +1310,9 @@ impl Syscall<'_> {
                 if !sock.is_tcp() {
                     return Err(level_not_handled(sock, Level::IPPROTO_TCP as usize));
                 }
+                if let Some(said) = sock.tcp_getsockopt(optname) {
+                    return write_sockopt_out(out, optval, optlen, &said?);
+                }
                 let optname = match TcpOptname::try_from(optname) {
                     Ok(optname) => optname,
                     Err(_) => {
@@ -1419,6 +1465,43 @@ impl Syscall<'_> {
         }
     }
 
+    /// [`send_all`](Self::send_all), after what a send that opens a TCP
+    /// connection does first ([`Socket::fastopen_send`]): a blocking one
+    /// sends what its SYN did not carry as any send.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_opening(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        data: &[u8],
+        endpoint: Option<Endpoint>,
+        mode: SendMode,
+        flags: usize,
+        fds: &mut Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
+    ) -> SysResult {
+        let socket = file_like.as_socket()?;
+        let fastopen = flags & MSG_FASTOPEN != 0;
+        if let Some(first) = socket
+            .fastopen_send(data, endpoint.clone(), fastopen, !mode.wait)
+            .await
+        {
+            let n = first?;
+            if !mode.wait || n >= data.len() {
+                return Ok(n);
+            }
+            return match self
+                .send_all(file_like, &data[n..], endpoint, mode, fds, creds)
+                .await
+            {
+                Ok(m) => Ok(n + m),
+                Err(_) if n > 0 => Ok(n),
+                Err(e) => Err(e),
+            };
+        }
+        self.send_all(file_like, data, endpoint, mode, fds, creds)
+            .await
+    }
+
     /// Wait until `need` more bytes may go into `socket` without blocking:
     /// its own wait if it has one, `POLLOUT` otherwise.
     async fn wait_room(
@@ -1474,6 +1557,15 @@ impl Syscall<'_> {
         );
         // `__sys_sendto`: the fd before the address.
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
+        // `tcp_sendmsg_fastopen`: no Fast Open to nowhere in particular.
+        if flags & MSG_FASTOPEN != 0 && !dest_addr.is_null() && addrlen >= size_of::<u16>() {
+            let sa = read_sockaddr(dest_addr.as_addr(), addrlen)?;
+            #[allow(unsafe_code)]
+            let family = unsafe { sa.family };
+            if family == AF_UNSPEC && file_like.as_socket()?.is_tcp() {
+                return Err(LxError::EOPNOTSUPP);
+            }
+        }
         let endpoint = if dest_addr.is_null() {
             None
         } else {
@@ -1496,7 +1588,15 @@ impl Syscall<'_> {
         // it). Fallible: `len` is the caller's.
         let data = buf.read_array(len)?;
         let written = self
-            .send_all(&file_like, &data, endpoint, mode, &mut Vec::new(), None)
+            .send_opening(
+                &file_like,
+                &data,
+                endpoint,
+                mode,
+                flags,
+                &mut Vec::new(),
+                None,
+            )
             .await?;
         Ok(written)
     }
@@ -1769,11 +1869,12 @@ impl Syscall<'_> {
         // SCM_RIGHTS fails the whole `sendmsg` with `EINVAL`.
         let mode = self.send_mode_for(&file_like, flags);
         let mut sent = self
-            .send_all(
+            .send_opening(
                 &file_like,
                 &data,
                 endpoint.clone(),
                 mode,
+                flags,
                 &mut passed_fds,
                 creds,
             )
