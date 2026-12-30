@@ -585,10 +585,9 @@ pub const SHMMIN: usize = 1;
 /// `SHMMAX`: the largest, Linux's `ULONG_MAX - (1UL << 24)` default. The
 /// same number `shmctl(IPC_INFO)` reports.
 pub const SHMMAX: usize = usize::MAX - (1 << 24);
-/// `SHM_HUGETLB`: ask for a hugepage-backed segment. This kernel has no
-/// hugepage pool, so the bit is `EINVAL` — the same answer as
-/// `mmap(..., MAP_HUGETLB)` here and as a Linux build without
-/// `CONFIG_HUGETLBFS`. It shares the numeric value of `IPC_NOWAIT` (which
+/// `SHM_HUGETLB`: ask for a hugepage-backed segment. The hugetlb pool
+/// (`crate::hugetlb`) backs `mmap(MAP_HUGETLB)` only, so the bit is
+/// `EINVAL` — the answer of a Linux build without `CONFIG_HUGETLBFS`. It shares the numeric value of `IPC_NOWAIT` (which
 /// `shmget` does not take), and `from_bits_truncate` used to swallow it
 /// while creating a normal paged VMO.
 pub const SHM_HUGETLB: usize = 0o4000;
@@ -1036,8 +1035,8 @@ mod shm_tests {
     }
 
     /// `SHM_HUGETLB` shares the value of `IPC_NOWAIT`; truncating it used to
-    /// create a normal segment and answer success. No hugepages here →
-    /// `EINVAL`, same as `mmap(..., MAP_HUGETLB)`.
+    /// create a normal segment and answer success. No huge-page segments
+    /// here → `EINVAL`.
     #[test]
     fn hugetlb_is_einval_not_a_silent_normal_segment() {
         let _guard = test_lock();
