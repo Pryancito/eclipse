@@ -77,6 +77,7 @@ pub(crate) mod kvm_state;
 pub(crate) mod kvm_tables;
 mod late_root;
 /// `/dev/loop-control` and `/dev/loopN`.
+pub mod hugetlbfs;
 pub mod loopdev;
 mod memfd;
 mod mnt_ns;

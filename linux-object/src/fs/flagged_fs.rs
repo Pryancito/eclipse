@@ -107,6 +107,11 @@ pub(crate) fn copy_with_own_state(fs: &Arc<dyn FileSystem>) -> Option<OwnStateCo
     Some((copy, old, new))
 }
 
+/// The inode `inode` wraps, when it is one of a flagged mount.
+pub(super) fn inner_inode(inode: &Arc<dyn INode>) -> Option<Arc<dyn INode>> {
+    inode.downcast_ref::<FlaggedINode>().map(|f| f.inner.clone())
+}
+
 struct FlaggedINode {
     inner: Arc<dyn INode>,
     state: Arc<MountState>,

@@ -414,8 +414,10 @@ impl ShmProc {
     /// Record that this process is using the segment `id` names.
     ///
     /// The id comes from [`shared_mem::shm_register`] and is the same number
-    /// in every process; this map is only what THIS process knows, so
-    /// `shmctl` can still find a segment it created after the id was retired.
+    /// in every process; this map is only what THIS process knows. A segment
+    /// it no longer has attached is forgotten at its `IPC_RMID` or its last
+    /// `shmdt` here, so a removed segment is gone (`EINVAL`) and its memory
+    /// with it, as on Linux.
     pub fn add(&mut self, id: ShmId, shared_guard: Arc<Mutex<ShmGuard>>) {
         self.segments.entry(id).or_insert(shared_guard);
     }
@@ -469,7 +471,15 @@ impl ShmProc {
     pub fn detach(&mut self, addr: usize) -> Option<(ShmId, ShmIdentifier)> {
         let id = self.attached.remove(&addr)?;
         let guard = self.segments.get(&id)?.clone();
+        self.forget_if_unattached(id);
         Some((id, ShmIdentifier { addr, guard }))
+    }
+
+    /// Forget segment `id` unless it is still attached here.
+    pub fn forget_if_unattached(&mut self, id: ShmId) {
+        if !self.attached.values().any(|&i| i == id) {
+            self.segments.remove(&id);
+        }
     }
 
     /// Forget the segment `id` and every attachment of it, without

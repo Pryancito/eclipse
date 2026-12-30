@@ -1133,8 +1133,8 @@ impl INode for SysDevicesSystemNodeDirINode {
 struct SysDevicesSystemNode0DirINode;
 
 impl SysDevicesSystemNode0DirINode {
-    fn entries() -> [&'static str; 2] {
-        ["cpulist", "cpumap"]
+    fn entries() -> [&'static str; 3] {
+        ["cpulist", "cpumap", "hugepages"]
     }
 }
 
@@ -1174,6 +1174,7 @@ impl INode for SysDevicesSystemNode0DirINode {
                 let cpumap = cpumap_text(kernel_hal::cpu::cpu_count() as usize);
                 Ok(Arc::new(Pseudo::new(&cpumap, FileType::File)))
             }
+            "hugepages" => Ok(hugepages::node0()),
             _ => Err(FsError::EntryNotFound),
         }
     }

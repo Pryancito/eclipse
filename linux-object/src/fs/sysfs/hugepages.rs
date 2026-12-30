@@ -3,7 +3,10 @@
 //! (`mm/hugetlb_sysfs.c`): `nr_hugepages`, `nr_hugepages_mempolicy` and
 //! `nr_overcommit_hugepages` (writable by root), `free_hugepages`,
 //! `resv_hugepages` and `surplus_hugepages`. LTP looks for the directory to
-//! tell whether the kernel has huge pages at all.
+//! tell whether the kernel has huge pages at all. The one NUMA node's
+//! `/sys/devices/system/node/node0/hugepages/hugepages-2048kB/` has the
+//! node's three (`free_hugepages`, `nr_hugepages`, `surplus_hugepages`):
+//! the whole pool, as on a machine with one node.
 
 use alloc::format;
 use alloc::string::String;
@@ -38,6 +41,9 @@ const FILES: [Knob; 6] = [
     ("surplus_hugepages", || h::counters().surp, None),
 ];
 
+/// What a node's size directory has (`hugetlb_sysfs.c`'s per-node group).
+const NODE_FILES: [&str; 3] = ["free_hugepages", "nr_hugepages", "surplus_hugepages"];
+
 /// The directory name of the one size.
 fn size_dir() -> String {
     format!("hugepages-{}kB", h::HPAGE_SIZE / 1024)
@@ -49,11 +55,18 @@ enum Dir {
     Mm,
     Hugepages,
     Size,
+    NodeHugepages,
+    NodeSize,
 }
 
 /// `/sys/kernel/mm`.
 pub(super) fn mm() -> Arc<dyn INode> {
     Arc::new(HugeDir(Dir::Mm))
+}
+
+/// `/sys/devices/system/node/node0/hugepages`.
+pub(super) fn node0() -> Arc<dyn INode> {
+    Arc::new(HugeDir(Dir::NodeHugepages))
 }
 
 struct HugeDir(Dir);
@@ -65,8 +78,9 @@ impl HugeDir {
     fn names(&self) -> alloc::vec::Vec<String> {
         match self.0 {
             Dir::Mm => alloc::vec![String::from("hugepages")],
-            Dir::Hugepages => alloc::vec![size_dir()],
+            Dir::Hugepages | Dir::NodeHugepages => alloc::vec![size_dir()],
             Dir::Size => FILES.iter().map(|f| String::from(f.0)).collect(),
+            Dir::NodeSize => NODE_FILES.iter().map(|&f| String::from(f)).collect(),
         }
     }
 }
@@ -101,12 +115,25 @@ impl INode for HugeDir {
             (Dir::Mm, "..") => super::sys_fs().root_inode().find("kernel"),
             (Dir::Hugepages, "..") => Ok(Arc::new(HugeDir(Dir::Mm))),
             (Dir::Size, "..") => Ok(Arc::new(HugeDir(Dir::Hugepages))),
+            (Dir::NodeHugepages, "..") => super::sys_fs()
+                .root_inode()
+                .find("devices")?
+                .find("system")?
+                .find("node")?
+                .find("node0"),
+            (Dir::NodeSize, "..") => Ok(Arc::new(HugeDir(Dir::NodeHugepages))),
+            (Dir::NodeHugepages, n) if n == size_dir() => Ok(Arc::new(HugeDir(Dir::NodeSize))),
+            (Dir::NodeSize, n) if NODE_FILES.contains(&n) => FILES
+                .iter()
+                .position(|f| f.0 == n)
+                .map(|i| Arc::new(HugeFile(i, true)) as Arc<dyn INode>)
+                .ok_or(FsError::EntryNotFound),
             (Dir::Mm, "hugepages") => Ok(Arc::new(HugeDir(Dir::Hugepages))),
             (Dir::Hugepages, n) if n == size_dir() => Ok(Arc::new(HugeDir(Dir::Size))),
             (Dir::Size, n) => FILES
                 .iter()
                 .position(|f| f.0 == n)
-                .map(|i| Arc::new(HugeFile(i)) as Arc<dyn INode>)
+                .map(|i| Arc::new(HugeFile(i, false)) as Arc<dyn INode>)
                 .ok_or(FsError::EntryNotFound),
             _ => Err(FsError::EntryNotFound),
         }
@@ -116,8 +143,8 @@ impl INode for HugeDir {
     }
 }
 
-/// One of [`FILES`].
-struct HugeFile(usize);
+/// One of [`FILES`], and whether it is the node's.
+struct HugeFile(usize, bool);
 
 impl INode for HugeFile {
     fn read_at(&self, offset: usize, buf: &mut [u8]) -> Result<usize> {
@@ -151,7 +178,7 @@ impl INode for HugeFile {
         })
     }
     fn metadata(&self) -> Result<Metadata> {
-        let mut md = dir_metadata(FIRST + 3 + self.0);
+        let mut md = dir_metadata(FIRST + 8 + self.0 + if self.1 { 8 } else { 0 });
         md.dev = SYSFS_DEV;
         md.type_ = FileType::File;
         md.nlinks = 1;
@@ -174,6 +201,16 @@ impl INode for HugeFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_node_has_its_three() {
+        let size = node0().find("hugepages-2048kB").unwrap();
+        for id in 0..3 {
+            let name = size.get_entry(id).unwrap();
+            assert!(size.find(&name).is_ok(), "{}", name);
+        }
+        assert!(size.find("resv_hugepages").is_err());
+    }
 
     #[test]
     fn the_tree_is_there() {

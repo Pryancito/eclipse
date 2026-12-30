@@ -20,6 +20,7 @@ pub use paged::{
 };
 mod physical;
 mod runs;
+pub use runs::RunSource;
 mod slice;
 mod watched;
 
@@ -177,6 +178,26 @@ pub trait VMObjectTrait: Sync + Send {
     /// keep no list of their mappings answer `false`.
     fn any_mapping(&self, _pred: &dyn Fn(&VmMapping) -> bool) -> bool {
         false
+    }
+
+    /// Let go of the pages `[page_idx, page_idx + count)` (to the end for
+    /// a count past it) and take them from the page tables that map them,
+    /// so the next use asks again: what a truncation or a punched hole does
+    /// to the mappings of a hugetlbfs file (see `runs.rs`). Other objects
+    /// ignore it.
+    fn forget_range(&self, _page_idx: usize, _count: usize) {}
+
+    /// After an unmap: let go of what of pages `[first, end)` no mapping
+    /// shows any more, when the object may (see `runs.rs`). `true` when it
+    /// took the question; other objects answer `false`.
+    fn forget_unseen(&self, _first: usize, _end: usize) -> bool {
+        false
+    }
+
+    /// Have every page now, without counting it as used (see `runs.rs`):
+    /// what a mapping made with its pages to come takes once it is in.
+    fn fill_runs(&self) -> ZxResult {
+        Ok(())
     }
 
     /// Whether this object borrows clean pages from a file page cache (the
@@ -803,9 +824,20 @@ impl VmObject {
 
     /// One object over `runs` laid end to end, each `run_pages` pages long
     /// and committed (see `runs.rs`): what a mapping of several huge pages
-    /// maps. Each run stays held for as long as this object lives.
-    pub fn new_runs(runs: Vec<Arc<VmObject>>, run_pages: usize) -> ZxResult<Arc<Self>> {
-        if run_pages == 0 || runs.iter().any(|r| r.len() != run_pages * PAGE_SIZE) {
+    /// maps. Each run stays held for as long as this object lives; a missing
+    /// one is asked of `source` on its first use, and every first use is
+    /// reported to it.
+    pub fn new_runs(
+        runs: Vec<Option<Arc<VmObject>>>,
+        run_pages: usize,
+        source: Option<Arc<dyn RunSource>>,
+    ) -> ZxResult<Arc<Self>> {
+        if run_pages == 0
+            || runs
+                .iter()
+                .flatten()
+                .any(|r| r.len() != run_pages * PAGE_SIZE)
+        {
             return Err(ZxError::INVALID_ARGS);
         }
         let bytes = runs.len() * run_pages * PAGE_SIZE;
@@ -819,7 +851,7 @@ impl VmObject {
             share_on_fork: core::sync::atomic::AtomicBool::new(false),
             anon_private: core::sync::atomic::AtomicBool::new(false),
             file_offset: core::sync::atomic::AtomicUsize::new(0),
-            trait_: runs::VMObjectRuns::new(runs, run_pages),
+            trait_: runs::VMObjectRuns::new(runs, run_pages, source),
             inner: Mutex::new(VmObjectInner::default()),
         }))
     }
@@ -1140,6 +1172,16 @@ impl VmObject {
             .any_mapping(&|m| m.permissions().contains(MMUFlags::WRITE))
     }
 
+    /// See [`VMObjectTrait::fill_runs`].
+    pub fn fill_runs(&self) -> ZxResult {
+        self.trait_.fill_runs()
+    }
+
+    /// See [`VMObjectTrait::forget_range`].
+    pub fn forget_range(&self, page_idx: usize, count: usize) {
+        self.trait_.forget_range(page_idx, count)
+    }
+
     /// Remove a mapping from the VMO's mapping list.
     pub fn remove_mapping(&self, mapping: Weak<VmMapping>) {
         self.forget_mapping();
@@ -1182,6 +1224,11 @@ impl VmObject {
     /// its LAST mapping went, so a browser that decommits continuously
     /// (mozjemalloc, the JS GC, the JIT) only ever grew, until the OOM killer.
     pub fn discard_unseen(&self, except: Option<&VmMapping>, first: usize, end: usize) -> Discard {
+        // A huge-page object lets go of the huge pages an unmap left
+        // unshown (`MADV_DONTNEED`, with a mapping still there, is not that).
+        if except.is_none() && self.trait_.forget_unseen(first, end) {
+            return Discard::Done;
+        }
         let end = end.min(self.len() / PAGE_SIZE);
         if end <= first
             || self.is_shared_object()

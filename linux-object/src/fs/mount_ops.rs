@@ -188,6 +188,7 @@ const VIRTUAL_FSTYPES: &[&str] = &[
     "configfs",
     "tracefs",
     "fusectl",
+    "hugetlbfs",
 ];
 
 /// True for a [`VIRTUAL_FSTYPES`] pseudo-filesystem (case-insensitive).
@@ -365,9 +366,12 @@ pub fn mount_fs(
     // `/proc` does not have, is a mount of its own too.
     let new_proc =
         fstype == "proc" && (target_norm != "/proc" || super::procfs::ViewOptions::wanted(data));
+    // A hugetlbfs is always one of its own (its files are huge pages).
+    let new_huge = fstype.eq_ignore_ascii_case("hugetlbfs");
     if (is_fresh_tmpfs(fstype) && !tmpfs_already_at(&ns.table().lock(), &target_norm)
         || new_devpts
-        || new_proc)
+        || new_proc
+        || new_huge)
         && resolve_in(&ns, &target_norm).is_ok()
     {
         mount_pseudo_in(
@@ -1111,6 +1115,10 @@ fn mount_pseudo_in(
             Some(Arc::new(super::procfs::ProcViewFS::new(inner, opts)))
         }
         "sysfs" => Some(Arc::new(super::sysfs::SysFS::new())),
+        "hugetlbfs" => Some(super::hugetlbfs::HugeFs::new(
+            &super::hugetlbfs::Options::parse(data)?,
+            owner,
+        )),
         "devpts" => Some(super::dev_pts_fs(data, owner)?),
         _ => None,
     };

@@ -4766,7 +4766,7 @@ fn proc_filesystems_content() -> String {
      nodev\tproc\n\
      nodev\ttmpfs\n\
      nodev\tdevtmpfs\n\
-     nodev\tramfs\n\
+     nodev\tramfs\nnodev\thugetlbfs\n\
      nodev\tdevpts\n\
      \teclipsefs\n\
      \tbtrfs\n\

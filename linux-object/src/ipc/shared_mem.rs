@@ -432,7 +432,7 @@ impl ShmIdentifier {
                 // taken now (`hugetlb_file_setup`): `ENOMEM` when it is short.
                 let vmo = if huge {
                     let n = memsize.div_ceil(crate::hugetlb::HPAGE_SIZE);
-                    crate::hugetlb::new_object(n)?
+                    crate::hugetlb::new_object(n, flags & SHM_NORESERVE != 0, true)?
                 } else {
                     VmObject::new_paged(npages)
                 };
@@ -600,6 +600,9 @@ pub const SHMMAX: usize = usize::MAX - (1 << 24);
 /// `shmget` does not take), and `from_bits_truncate` used to swallow it
 /// while creating a normal paged VMO.
 pub const SHM_HUGETLB: usize = 0o4000;
+/// `SHM_NORESERVE`: a huge-page segment takes each page on its first use
+/// instead of at `shmget` (`SIGBUS` then when the pool has none).
+pub const SHM_NORESERVE: usize = 0o10000;
 
 /// `newseg`'s size check, and the page count the segment gets: `size <
 /// SHMMIN || size > ns->shm_ctlmax` is `EINVAL`; what is left cannot

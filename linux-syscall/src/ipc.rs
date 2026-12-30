@@ -979,7 +979,9 @@ impl Syscall<'_> {
             shmat_ceiling(shmflg),
             flags,
             false,
-            true,
+            // A huge-page segment is faulted in: its pages count as
+            // reserved until touched (`HugePages_Rsvd`).
+            !huge,
             false,
             crate::vm::MMAP_MIN_ADDR,
             self.task_max(),
@@ -1164,6 +1166,7 @@ impl Syscall<'_> {
                 if !linux_object::ipc::shm_unlink(id, &guard) {
                     return Err(LxError::EINVAL);
                 }
+                self.linux_process().shm_forget(id);
                 Ok(0)
             }
             ShmctlCmds::IPC_SET => {
