@@ -905,6 +905,16 @@ impl Btrfs {
         self.commit(false)
     }
 
+    /// A read moved `ino`'s access time to `t` (`touch_atime()`): unlike
+    /// [`Self::set_attr`] the change time stays.
+    pub fn touch_atime(&mut self, ino: u64, t: (u64, u32)) -> Result<()> {
+        self.begin_write()?;
+        let mut inode = self.read_inode(ino)?;
+        inode.atime = t;
+        self.write_inode(ino, &inode)?;
+        self.commit(false)
+    }
+
     // ------------------------------------------------------------------
     // Directories
     // ------------------------------------------------------------------

@@ -14,7 +14,7 @@ use lock::Mutex;
 
 use super::yielding::YieldingMutex;
 use rcore_fs::vfs::{
-    FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
+    AtimeMode, FileSystem, FileType, FsError, FsInfo, INode, Metadata, PollStatus, Result, Timespec,
 };
 use zcore_drivers::scheme::BlockScheme;
 
@@ -515,6 +515,11 @@ impl BtrfsMountFs {
 }
 
 impl FileSystem for BtrfsMountFs {
+    /// Reads move access times (relatime by default), as btrfs does.
+    fn updates_atime(&self) -> bool {
+        true
+    }
+
     fn sync(&self) -> Result<()> {
         let mut fs = self.inner.lock();
         self.reap(&mut fs);
@@ -668,6 +673,33 @@ impl INode for BtrfsMountINode {
                 map_err(e)
             }),
         }
+    }
+
+    fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize> {
+        let n = self.read_at(offset, buf)?;
+        if atime == AtimeMode::Never {
+            return Ok(n);
+        }
+        let mut fs = self.fs.inner.lock();
+        if let Ok(st) = fs.stat(self.ino) {
+            if st.kind == FileKind::Regular {
+                let now = wall_clock();
+                let moves = match atime {
+                    AtimeMode::Strict => st.atime != now,
+                    // `relatime_need_update()`
+                    _ => {
+                        st.atime <= st.mtime
+                            || st.atime <= st.ctime
+                            || now.0.saturating_sub(st.atime.0) >= 24 * 3600
+                    }
+                };
+                if moves {
+                    // A read-only volume keeps its times: not the reader's error.
+                    let _ = fs.touch_atime(self.ino, now);
+                }
+            }
+        }
+        Ok(n)
     }
 
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
