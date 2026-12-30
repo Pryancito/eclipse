@@ -1074,6 +1074,13 @@ pub trait FileSystem: Sync + Send {
         false
     }
 
+    /// `mount -o remount,rw` of a filesystem opened read-only: start taking
+    /// writes (`reconfigure_super` clearing `SB_RDONLY`). `NotSupported`
+    /// for one that cannot, which stays read-only (`EROFS`).
+    fn make_writable(&self) -> Result<()> {
+        Err(FsError::NotSupported)
+    }
+
     /// The filesystem as `Any`, for a wrapper that has to find itself among
     /// filesystems (a mount namespace's copy of a mount re-wraps the flags
     /// it carries). `None` for every filesystem that does not need it.

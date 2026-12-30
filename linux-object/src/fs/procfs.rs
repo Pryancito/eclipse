@@ -70,6 +70,7 @@ mod ipc_sysctl;
 mod locks;
 mod maps;
 mod mqueue_sysctl;
+mod vm_dirty_sysctl;
 use maps::{proc_pid_maps, MAPS_ROW_FIXED};
 mod mem;
 mod pagemap;
@@ -2263,7 +2264,7 @@ impl INode for ProcSysVmDirINode {
             "max_map_count" => Ok(PROC_SYS_MAX_MAP_COUNT.clone()),
             "drop_caches" => Ok(PROC_SYS_DROP_CACHES.clone()),
             "mmap_min_addr" => Ok(PROC_SYS_MMAP_MIN_ADDR.clone()),
-            _ => Err(FsError::EntryNotFound),
+            _ => vm_dirty_sysctl::find(name).ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2274,7 +2275,7 @@ impl INode for ProcSysVmDirINode {
             3 => Ok("max_map_count".into()),
             4 => Ok("drop_caches".into()),
             5 => Ok("mmap_min_addr".into()),
-            _ => Err(FsError::EntryNotFound),
+            _ => (vm_dirty_sysctl::name(id - 6).map(Into::into)).ok_or(FsError::EntryNotFound),
         }
     }
 }

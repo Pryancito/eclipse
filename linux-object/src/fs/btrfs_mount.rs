@@ -19,6 +19,22 @@ use rcore_fs::vfs::{
 };
 use zcore_drivers::scheme::BlockScheme;
 
+/// Immutable or append-only: no change but appends.
+const LOCKED: u64 = btrfs::fs::INODE_IMMUTABLE | btrfs::fs::INODE_APPEND;
+
+/// `FS_*_FL` (`chattr`) to `BTRFS_INODE_*`, as `btrfs_inode_flags_to_xflags`.
+const FL_MAP: [(u32, u64); 9] = [
+    (0x8, btrfs::fs::INODE_SYNC),
+    (0x10, btrfs::fs::INODE_IMMUTABLE),
+    (0x20, btrfs::fs::INODE_APPEND),
+    (0x40, btrfs::fs::INODE_NODUMP),
+    (0x80, btrfs::fs::INODE_NOATIME),
+    (0x1_0000, btrfs::fs::INODE_DIRSYNC),
+    (0x4, btrfs::fs::INODE_COMPRESS),
+    (0x400, btrfs::fs::INODE_NOCOMPRESS),
+    (0x80_0000, btrfs::structs::INODE_NODATACOW),
+];
+
 use super::block_mount::{backend_max_transfer, backend_size, device_from_backend, MountBackend};
 
 /// Adapter: rcore-fs `Device` (+ explicit size) → `btrfs::BlockDevice`, and
@@ -290,6 +306,10 @@ pub struct BtrfsMountFs {
     /// POSIX ACLs into the registry permission checks consult (a volume
     /// keeps them across mounts, a tmpfs never has to).
     acl_load: Mutex<Vec<u64>>,
+    /// The `chattr` flags (`BTRFS_INODE_*`) of the inodes seen that have
+    /// any, read with their ACLs: what immutable and append-only forbid
+    /// is checked here without a lookup.
+    chattr: Mutex<BTreeMap<u64, u64>>,
     /// `FS_IOC_SHUTDOWN` took it down: every operation is `EIO`.
     down: AtomicBool,
     /// Inode numbers whose last object went, for `reap` to tell the code:
@@ -399,8 +419,12 @@ impl BtrfsMountFs {
             seen.lock().contains_key(&ino)
         }));
         // Auto-expand to the partition size (the installer writes a small
-        // image onto a larger partition and relies on this).
-        if !read_only {
+        // image onto a larger partition and relies on this). Not on a loop
+        // device: its size is the backing file's, and a filesystem made
+        // smaller on it (`mkfs.btrfs -b`, xfstests' `_scratch_mkfs_sized`)
+        // is meant to stay that size (generic/427 must fill it).
+        let on_loop = matches!(backend, MountBackend::Block(b) if b.name().starts_with("loop"));
+        if !read_only && !on_loop {
             match fs.grow_to_device() {
                 Ok(true) => warn!("btrfs: filesystem expanded to device size"),
                 Ok(false) => warn!("btrfs: NOT expanded (FS dev size >= partition size)"),
@@ -416,6 +440,7 @@ impl BtrfsMountFs {
             live,
             acl_load: Mutex::new(Vec::new()),
             down: AtomicBool::new(false),
+            chattr: Mutex::new(BTreeMap::new()),
             let_go: Mutex::new(Vec::new()),
         });
         *arc.this.lock() = Arc::downgrade(&arc);
@@ -428,6 +453,56 @@ impl BtrfsMountFs {
 
     /// Tell the code of the inodes whose last object went: an orphan among
     /// them is purged now.
+    fn chattr_of(&self, ino: u64) -> u64 {
+        self.chattr.lock().get(&ino).copied().unwrap_or(0)
+    }
+
+    /// `EPERM` for a change to an immutable or append-only inode.
+    fn no_change(&self, ino: u64) -> Result<()> {
+        if self.chattr_of(ino) & (LOCKED) != 0 {
+            return Err(FsError::NotPermitted);
+        }
+        Ok(())
+    }
+
+    /// `EPERM` for a new name in an immutable directory.
+    fn guard_dir(&self, dir: u64) -> Result<()> {
+        if self.chattr_of(dir) & btrfs::fs::INODE_IMMUTABLE != 0 {
+            return Err(FsError::NotPermitted);
+        }
+        Ok(())
+    }
+
+    /// `EPERM` for taking `name` out of `dir`: the directory is immutable
+    /// or append-only, or the inode it names is either.
+    fn guard_name(&self, fs: &mut Btrfs, dir: u64, name: &str) -> Result<()> {
+        if self.chattr.lock().is_empty() {
+            return Ok(());
+        }
+        self.no_change(dir)?;
+        match fs.lookup(dir, &*on_disk(name)) {
+            Ok(ino) => self.no_change(ino),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// `EPERM` for a write to an immutable file, or an append-only one
+    /// anywhere but its end.
+    fn guard_write(&self, fs: &mut Btrfs, ino: u64, off: u64) -> Result<()> {
+        let f = self.chattr_of(ino);
+        if f & btrfs::fs::INODE_IMMUTABLE != 0 {
+            return Err(FsError::NotPermitted);
+        }
+        if f & btrfs::fs::INODE_APPEND != 0 {
+            let size = fs.stat(ino).map_err(map_err)?.size;
+            let size = self.buffered(ino).map_or(size, |(end, _)| end.max(size));
+            if off < size {
+                return Err(FsError::NotPermitted);
+            }
+        }
+        Ok(())
+    }
+
     /// `EIO` once the filesystem was shut down.
     fn up(&self) -> Result<()> {
         if self.down.load(Ordering::Acquire) {
@@ -440,6 +515,11 @@ impl BtrfsMountFs {
     fn reap(&self, fs: &mut Btrfs) {
         let fresh = core::mem::take(&mut *self.acl_load.lock());
         for ino in fresh {
+            if let Ok(f) = fs.inode_flags(ino) {
+                if f & btrfs::fs::CHATTR_FLAGS != 0 {
+                    self.chattr.lock().insert(ino, f & btrfs::fs::CHATTR_FLAGS);
+                }
+            }
             for name in [super::acl::ACL_ACCESS, super::acl::ACL_DEFAULT] {
                 if let Ok(Some(v)) = fs.get_xattr(ino, name.as_bytes()) {
                     let acl = super::acl::Acl::parse(&v).ok().flatten();
@@ -450,6 +530,11 @@ impl BtrfsMountFs {
         let gone = core::mem::take(&mut *self.let_go.lock());
         for ino in gone {
             if self.live.lock().contains_key(&ino) {
+                continue;
+            }
+            // A shut-down filesystem writes nothing more: the orphan item
+            // stays, and the next mount frees the inode.
+            if self.is_shut_down() {
                 continue;
             }
             if let Err(e) = fs.set_open(ino, false) {
@@ -521,7 +606,9 @@ impl BtrfsMountFs {
             off += n as u64;
             done += n;
         }
-        Ok(())
+        // The write happened when it went into the buffer, and `stat` has
+        // said so since (generic/392, 474 compare it across a shutdown).
+        fs.stamp_write_time(pw.ino, pw.at).map_err(map_err)
     }
 
     /// Flush the buffer iff it belongs to `ino`.
@@ -654,6 +741,13 @@ impl FileSystem for BtrfsMountFs {
         self.down.load(Ordering::Acquire)
     }
 
+    fn make_writable(&self) -> Result<()> {
+        let mut fs = self.inner.lock();
+        self.reap(&mut fs);
+        self.up()?;
+        fs.make_writable().map_err(map_err)
+    }
+
     /// Reads move access times (relatime by default), as btrfs does.
     fn updates_atime(&self) -> bool {
         true
@@ -693,16 +787,49 @@ impl FileSystem for BtrfsMountFs {
 
 impl BtrfsMountINode {
     /// The extents mapping `[start, end)` of this file (`FS_IOC_FIEMAP`).
+    /// The extents of `[start, end)`, and the stretch that is written but
+    /// still only in memory (`[from, to)`, delayed allocation), unless
+    /// `sync` asks for it to go to the disk first (`FIEMAP_FLAG_SYNC`).
     pub(super) fn mapped_extents(
         &self,
         start: u64,
         end: u64,
-    ) -> Result<Vec<btrfs::fs::MappedExtent>> {
+        sync: bool,
+    ) -> Result<(Vec<btrfs::fs::MappedExtent>, Option<(u64, u64)>)> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
-        self.fs.flush_inode(&mut fs, self.ino)?;
-        fs.file_extents(self.ino, start, end).map_err(map_err)
+        let pending = match &*self.fs.write_buf.lock() {
+            Some(pw) if pw.ino == self.ino && !sync => Some((pw.start, pw.end())),
+            _ => None,
+        };
+        let mut extents = fs.file_extents(self.ino, start, end).map_err(map_err)?;
+        // What is buffered over data already on the disk goes there first:
+        // the map has no way to show one stretch as both.
+        let over = |&(from, to): &(u64, u64)| {
+            extents
+                .iter()
+                .any(|e| e.logical < to && from < e.logical + e.length)
+        };
+        if pending.as_ref().is_none_or(over) {
+            self.fs.flush_inode(&mut fs, self.ino)?;
+            extents = fs.file_extents(self.ino, start, end).map_err(map_err)?;
+            return Ok((extents, None));
+        }
+        Ok((
+            extents,
+            pending.filter(|&(from, to)| from < end && start < to),
+        ))
+    }
+}
+
+impl BtrfsMountINode {
+    /// `FITRIM` on the filesystem of this inode: the bytes trimmed.
+    pub(super) fn trim(&self, start: u64, len: u64, minlen: u64) -> Result<u64> {
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        self.fs.up()?;
+        fs.trim(start, len, minlen).map_err(map_err)
     }
 }
 
@@ -845,8 +972,13 @@ impl INode for BtrfsMountINode {
         if let Err(e) = self.fs.up() {
             return Some(Err(e));
         }
+        if matches!(call, XattrCall::Set { .. } | XattrCall::Remove(_)) {
+            if let Err(e) = self.fs.no_change(self.ino) {
+                return Some(Err(e));
+            }
+        }
         Some(match call {
-            XattrCall::Get(name) => match fs.get_xattr(self.ino, name.as_bytes()) {
+            XattrCall::Get(name) => match fs.get_xattr(self.ino, &on_disk(name)) {
                 Ok(Some(v)) => Ok(XattrOut::Value(v)),
                 Ok(None) => Err(FsError::EntryNotFound),
                 Err(e) => Err(map_err(e)),
@@ -860,11 +992,11 @@ impl INode for BtrfsMountINode {
                 XattrOut::Names(out)
             }),
             XattrCall::Set { name, value, flags } => fs
-                .set_xattr(self.ino, name.as_bytes(), value, flags)
+                .set_xattr(self.ino, &on_disk(name), value, flags)
                 .map(|_| XattrOut::Done)
                 .map_err(map_err),
             XattrCall::Remove(name) => fs
-                .remove_xattr(self.ino, name.as_bytes())
+                .remove_xattr(self.ino, &on_disk(name))
                 .map(|_| XattrOut::Done)
                 .map_err(map_err),
         })
@@ -876,6 +1008,9 @@ impl INode for BtrfsMountINode {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         if let Err(e) = self.fs.up() {
+            return Some(Err(e));
+        }
+        if let Err(e) = self.fs.no_change(self.ino) {
             return Some(Err(e));
         }
         if let Err(e) = self.fs.flush_inode(&mut fs, self.ino) {
@@ -917,6 +1052,46 @@ impl INode for BtrfsMountINode {
         }
         let found = fs.seek_data_hole(self.ino, data, offset as u64).ok()?;
         Some(found.map(|at| at as usize))
+    }
+
+    /// `chattr` flags: the ones btrfs keeps (`btrfs_ioctl_getflags`).
+    fn fs_flags(&self) -> Option<u32> {
+        let mut fs = self.fs.inner.lock();
+        let f = fs.inode_flags(self.ino).ok()?;
+        Some(
+            FL_MAP
+                .iter()
+                .filter(|(_, b)| f & b != 0)
+                .fold(0, |a, (fl, _)| a | fl),
+        )
+    }
+
+    /// `FS_IOC_SETFLAGS`: `OpNotSupported` for a flag btrfs has not.
+    fn set_fs_flags(&self, flags: u32) -> Option<Result<()>> {
+        let known = FL_MAP.iter().fold(0, |a, (fl, _)| a | fl);
+        if flags & !known != 0 {
+            return Some(Err(FsError::OpNotSupported));
+        }
+        let b = FL_MAP
+            .iter()
+            .filter(|(fl, _)| flags & fl != 0)
+            .fold(0, |a, (_, b)| a | b);
+        let mut fs = self.fs.inner.lock();
+        self.fs.reap(&mut fs);
+        if let Err(e) = self.fs.up() {
+            return Some(Err(e));
+        }
+        if let Err(e) = self.fs.flush_inode(&mut fs, self.ino) {
+            return Some(Err(e));
+        }
+        Some(fs.set_inode_flags(self.ino, b).map_err(map_err).map(|_| {
+            let mut c = self.fs.chattr.lock();
+            if b == 0 {
+                c.remove(&self.ino);
+            } else {
+                c.insert(self.ino, b);
+            }
+        }))
     }
 
     /// The inode made at `otime` (`STATX_BTIME`).
@@ -989,6 +1164,7 @@ impl INode for BtrfsMountINode {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
+        self.fs.guard_write(&mut fs, self.ino, offset as u64)?;
         let off = offset as u64;
 
         // Fast path: a contiguous append to the already-buffered file. The file
@@ -1072,7 +1248,8 @@ impl INode for BtrfsMountINode {
     fn metadata(&self) -> Result<Metadata> {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
-        self.fs.up()?;
+        // Not refused on a shut-down filesystem: what is in memory still
+        // answers `stat`, and `umount` walks to the mount through it.
         let mut st = fs.stat(self.ino).map_err(map_err)?;
         // Reflect not-yet-flushed buffered writes in the reported size without
         // forcing a flush (keeps buffering effective when callers `fstat`).
@@ -1093,6 +1270,7 @@ impl INode for BtrfsMountINode {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
+        self.fs.no_change(self.ino)?;
         // Flush first: a later flush would otherwise overwrite mtime/ctime with
         // "now" and clobber the times being set here (apk sets archive mtimes
         // right after extracting a file).
@@ -1174,6 +1352,7 @@ impl INode for BtrfsMountINode {
             let mut fs = self.fs.inner.lock();
             self.fs.reap(&mut fs);
             self.fs.up()?;
+            self.fs.guard_dir(self.ino)?;
             // Flush any buffered file before mutating the namespace, so its data
             // is durable before another file/operation depends on it.
             self.fs.flush_any(&mut fs)?;
@@ -1189,6 +1368,7 @@ impl INode for BtrfsMountINode {
             let mut fs = self.fs.inner.lock();
             self.fs.reap(&mut fs);
             self.fs.up()?;
+            self.fs.guard_name(&mut fs, self.ino, name)?;
             self.fs.flush_any(&mut fs)?;
             fs.unlink(self.ino, &*on_disk(name)).map_err(map_err)?;
         }
@@ -1207,6 +1387,8 @@ impl INode for BtrfsMountINode {
             let mut fs = self.fs.inner.lock();
             self.fs.reap(&mut fs);
             self.fs.up()?;
+            self.fs.guard_dir(self.ino)?;
+            self.fs.no_change(other.ino)?;
             self.fs.flush_any(&mut fs)?;
             fs.link(self.ino, &*on_disk(name), other.ino)
                 .map_err(map_err)?;
@@ -1226,6 +1408,8 @@ impl INode for BtrfsMountINode {
             let mut fs = self.fs.inner.lock();
             self.fs.reap(&mut fs);
             self.fs.up()?;
+            self.fs.guard_name(&mut fs, self.ino, name)?;
+            self.fs.guard_name(&mut fs, target.ino, target_name)?;
             self.fs.flush_any(&mut fs)?;
             fs.exchange(
                 self.ino,
@@ -1251,6 +1435,9 @@ impl INode for BtrfsMountINode {
             let mut fs = self.fs.inner.lock();
             self.fs.reap(&mut fs);
             self.fs.up()?;
+            self.fs.guard_name(&mut fs, self.ino, old_name)?;
+            self.fs.guard_dir(target.ino)?;
+            self.fs.guard_name(&mut fs, target.ino, new_name)?;
             self.fs.flush_any(&mut fs)?;
             fs.rename(
                 self.ino,
@@ -1269,6 +1456,7 @@ impl INode for BtrfsMountINode {
         let mut fs = self.fs.inner.lock();
         self.fs.reap(&mut fs);
         self.fs.up()?;
+        self.fs.no_change(self.ino)?;
         // Pending writes must land before the truncate so the final size/extents
         // are correct.
         self.fs.flush_inode(&mut fs, self.ino)?;

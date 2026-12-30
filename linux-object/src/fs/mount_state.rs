@@ -288,6 +288,11 @@ impl MountState {
     }
 
     /// Whether a remount to read-write must be refused (`EROFS`).
+    /// The filesystem was made writable by a remount (`reopen_writable`).
+    pub fn clear_opened_read_only(&self) {
+        self.opened_read_only.store(false, Ordering::Relaxed);
+    }
+
     pub fn is_opened_read_only(&self) -> bool {
         self.opened_read_only.load(Ordering::Relaxed)
     }

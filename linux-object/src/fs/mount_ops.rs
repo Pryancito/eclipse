@@ -153,6 +153,95 @@ pub(crate) fn parse_fstype(fstype: &str) -> LxResult<&'static str> {
     }
 }
 
+/// A filesystem open on a disk: one per disk, as Linux keeps one superblock
+/// per device, so a second mount of the disk is the same filesystem seen
+/// from another place and a file made through one is there through the other.
+struct OpenedDisk {
+    disk: String,
+    fstype: String,
+    read_only: bool,
+    fs: alloc::sync::Weak<dyn FileSystem>,
+}
+
+lazy_static! {
+    static ref OPENED_DISKS: Mutex<Vec<OpenedDisk>> = Mutex::new(Vec::new());
+}
+
+/// The filesystem of type `fstype` already open on `disk`, while some mount
+/// still holds it. A read-only one is not handed to a read-write mount: that
+/// one opens the disk afresh.
+fn opened_on(disk: &str, fstype: &str, read_only: bool) -> Option<Arc<dyn FileSystem>> {
+    let mut opened = OPENED_DISKS.lock();
+    opened.retain(|o| o.fs.strong_count() > 0);
+    let o = opened.iter().find(|o| o.disk == disk)?;
+    if o.fstype != fstype || (o.read_only && !read_only) {
+        return None;
+    }
+    // One shut down (`FS_IOC_SHUTDOWN`) that something still holds takes
+    // nothing more: the new mount reads the disk afresh.
+    o.fs.upgrade().filter(|fs| !fs.is_shut_down())
+}
+
+fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {
+    let mut opened = OPENED_DISKS.lock();
+    opened.retain(|o| o.fs.strong_count() > 0 && o.disk != disk);
+    opened.push(OpenedDisk {
+        disk,
+        fstype: String::from(fstype),
+        read_only,
+        fs: Arc::downgrade(fs),
+    });
+}
+
+/// `mount -o remount,rw` of a mount whose filesystem was opened read-only:
+/// the filesystem is asked to take writes (`reconfigure_super`), and if it
+/// can, the mount no longer counts as opened read-only. One that cannot
+/// stays as it is, and the remount is then `EROFS`.
+pub(super) fn reopen_writable(
+    ns: &Arc<MountNamespace>,
+    target: &str,
+    flags: usize,
+    data: &str,
+) -> LxResult<()> {
+    if flags & super::mount_state::MS_BIND != 0 || flags_read_only(flags, data) {
+        return Ok(());
+    }
+    let target = normalize_target(target);
+    let Some(state) = (ns.table().lock().iter().rev())
+        .find(|m| m.target == target)
+        .map(|m| m.state.clone())
+    else {
+        return Ok(());
+    };
+    if !state.is_opened_read_only() {
+        return Ok(());
+    }
+    let root = ns.root().ok_or(LxError::EINVAL)?;
+    let Some(fs) = mount_holder_from(&root, &target)?
+        .and_then(|h| h.mounted_root())
+        .map(|r| r.fs())
+    else {
+        return Ok(());
+    };
+    match fs.make_writable() {
+        Ok(()) => {
+            state.clear_opened_read_only();
+            let inner = super::flagged_fs::inner_fs(&fs);
+            for o in OPENED_DISKS.lock().iter_mut() {
+                let same = o.fs.upgrade().is_some_and(|f| {
+                    inner.as_ref().is_some_and(|i| Arc::ptr_eq(i, &f)) || Arc::ptr_eq(&f, &fs)
+                });
+                if same {
+                    o.read_only = false;
+                }
+            }
+            Ok(())
+        }
+        Err(rcore_fs::vfs::FsError::NotSupported) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Open `backend` as a filesystem of type `fstype`. `data` is mount(2)'s
 /// option string; only EclipseFS reads options of its own from it.
 pub(crate) fn open_filesystem(
@@ -458,9 +547,28 @@ pub fn mount_fs(
             }
         }
     }
-    let backend = MountBackend::from_inode(source_inode).map_err(|_| LxError::ENOTBLK)?;
     let read_only = flags_read_only(flags, data);
-    let fs = open_filesystem(backend, fstype, read_only, data)?;
+    // A read-write mount of a write-protected disk is EACCES (the open of
+    // the disk for writing fails), and mount(8) answers it by mounting
+    // read-only: "device write-protected, mounting read-only".
+    if !read_only && super::block_mount::is_read_only_disk(&source_inode) {
+        return Err(LxError::EACCES);
+    }
+    let disk = super::block_mount::disk_name_of(&source_inode);
+    let fs = match disk
+        .as_deref()
+        .and_then(|d| opened_on(d, fstype, read_only))
+    {
+        Some(fs) => fs,
+        None => {
+            let backend = MountBackend::from_inode(source_inode).map_err(|_| LxError::ENOTBLK)?;
+            let fs = open_filesystem(backend, fstype, read_only, data)?;
+            if let Some(d) = disk {
+                note_opened(d, fstype, read_only, &fs);
+            }
+            fs
+        }
+    };
     let (fs, state) = prepare_fs(fs, flags, data);
     mount_node.mount(fs).map_err(LxError::from)?;
     let opts = build_options_string(flags, data);

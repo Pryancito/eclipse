@@ -12,13 +12,18 @@ use crate::volume::Volume;
 use crate::{Error, Result};
 
 mod defrag;
+mod flags;
 mod inline;
-mod shift;
-mod zero;
 mod prealloc;
 mod reflink;
+mod shift;
+mod times;
+mod trim;
+mod writable;
+mod zero;
 pub use reflink::hash_extent_data_ref;
 mod xattr;
+pub use flags::*;
 pub use xattr::{XATTR_CREATE, XATTR_REPLACE};
 
 /// One mapping of a file as [`Btrfs::file_extents`] reports it.
@@ -1414,6 +1419,17 @@ impl Btrfs {
             return Err(Error::Exists);
         }
         self.add_entry(dir, name, ino, inode.kind().dir_type())?;
+        // An open file with no name (an `O_TMPFILE`, or one unlinked while
+        // open) that gets one again is no longer an orphan.
+        if inode.nlink == 0 && self.orphans.remove(&ino) {
+            match self
+                .tree()
+                .delete(FS_TREE, Key::new(ORPHAN_OBJECTID, ORPHAN_ITEM_KEY, ino))
+            {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
         inode.nlink += 1;
         inode.ctime = self.now();
         self.write_inode(ino, &inode)?;
