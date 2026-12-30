@@ -3,6 +3,7 @@
 pub mod acl;
 mod block_mount;
 mod btrfs_mount;
+pub mod cgroupfs;
 pub mod ctty;
 pub(crate) mod dcache;
 pub mod devfs;

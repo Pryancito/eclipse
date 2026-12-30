@@ -63,12 +63,17 @@ impl Syscall<'_> {
         words: &mut ParentWords,
         reserved: &mut linux_object::thread::TaskReservation,
     ) -> LxResult<Arc<Process>> {
+        // `cgroup_can_fork`: counted where the child goes, `EAGAIN` past
+        // a `pids.max`.
+        let into = super::clone_into::take(self.thread.id());
+        let charge = linux_object::cgroup::charge_fork(self.zircon_process(), into)?;
         let new_proc = Process::fork_reserved(
             self.zircon_process(),
             shares_memory,
             words.pid_ns.take(),
             reserved,
         )?;
+        charge.commit(&new_proc);
         if let Some(ns) = words.user_ns.take() {
             new_proc.linux().enter_user_ns(ns);
         }

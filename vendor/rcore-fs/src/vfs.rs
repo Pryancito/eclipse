@@ -984,6 +984,9 @@ pub enum FsError {
     /// `NotSupported` (ENOSYS) and `OpNotSupported` (EOPNOTSUPP): a client
     /// that compares against the errno Linux gives is told the same thing.
     ProtocolNotAvailable,
+    /// E_SRCH (3): the process the request names is not there -- a pid
+    /// written to a cgroup's `cgroup.procs` that no live process has.
+    NoSuchProcess,
 }
 
 impl fmt::Display for FsError {

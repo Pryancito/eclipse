@@ -28,6 +28,7 @@ extern crate log;
 pub mod aio;
 pub mod boot_trace;
 pub mod bpf;
+pub mod cgroup;
 pub mod error;
 
 // layer 1

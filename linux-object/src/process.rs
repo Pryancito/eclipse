@@ -57,7 +57,7 @@ mod pid_ns;
 pub use pid_ns::{PidNamespace, PidNumber};
 mod nsproxy;
 mod pid_ns_reaper;
-pub use nsproxy::{current_nsproxy, thread_nsproxy, NsProxy};
+pub use nsproxy::{current_nsproxy, thread_nsproxy, NsProxy, CGROUP_INIT_INUM};
 use pid_ns_reaper::{live_init, nearest_live_subreaper, ns_reaper, reaper_for, zap_pid_ns_if_init};
 mod user_ns;
 pub use user_ns::{IdKind, UserNamespace, OVERFLOW_ID};
@@ -370,6 +370,7 @@ impl ProcessExt for Process {
                     crate::syscall_stats::forget(proc.id());
                     // And so does what the layers above keep by pid (the
                     // POSIX timers); see `register_process_exit_hook`.
+                    crate::cgroup::exited(&proc);
                     run_process_exit_hooks(proc.id());
                     // try_linux (not linux): this callback runs from the
                     // object layer on PROCESS_TERMINATED, concurrently with
@@ -568,6 +569,7 @@ impl NewChild for Process {
             seccomp_sync: Mutex::new(()),
             kmem: linux_parent.kmem.forked(),
             child_events: Default::default(),
+            cgroup: Default::default(),
             inner: Mutex::new(linux_parent_inner.forked_child(
                 parent_pgid,
                 parent_sid,
@@ -731,6 +733,7 @@ impl NewChild for Process {
                     crate::fs::record_lock::release_owner(child.id());
                     // And what the layers above keep by pid (the POSIX
                     // timers); see `register_process_exit_hook`.
+                    crate::cgroup::exited(&child);
                     run_process_exit_hooks(child.id());
                     // try_linux (not linux): this callback fires from the object
                     // layer on PROCESS_TERMINATED, concurrently with SMP teardown
@@ -1321,6 +1324,8 @@ pub struct LinuxProcess {
     kmem: Arc<crate::kmem::KmemAccount>,
     /// What a blocked `wait*` of this process sleeps on: see [`child_event`].
     child_events: child_event::ChildEvents,
+    /// Where it is in the cgroup hierarchy.
+    cgroup: crate::cgroup::Link,
 }
 
 /// Linux process mut inner data
@@ -1891,6 +1896,7 @@ impl LinuxProcess {
             seccomp_sync: Mutex::new(()),
             kmem: crate::kmem::KmemAccount::with_limit(0),
             child_events: Default::default(),
+            cgroup: Default::default(),
             inner: Mutex::new(LinuxProcessInner {
                 fds: Arc::new(spin::Mutex::new(fd_table::FdTable {
                     files,

@@ -300,6 +300,12 @@ pub fn mount_fs(
         return Ok(());
     }
 
+    if let Some(done) =
+        cgroup_mount::mount(&ns, proc, source, &target_norm, fstype, flags, data)
+    {
+        return done;
+    }
+
     // A namespace of its own makes the pseudo-filesystems it is asked for:
     // there is no kernel tree under its paths to stand in for them.
     // procfs too, for one whose PID namespace belongs to its user
@@ -884,6 +890,12 @@ pub fn umount_fs(target: &str, flags: usize) -> LxResult<()> {
     mount_state::check_umount_flags(flags)?;
     let ns = mnt_ns::current();
     let root = ns.root().ok_or(LxError::EINVAL)?;
+    // `propagate_mount_busy`: a cgroup mount with files open stays.
+    if flags & MNT_DETACH == 0 && cgroup_mount::busy_at(&ns, &normalize_target(target)) {
+        return Err(LxError::EBUSY);
+    }
+    let target_cg = normalize_target(target);
+    let _detach = cgroup_mount::Detaching::at(&ns, &target_cg);
     if !ns.is_initial() {
         // The filesystems of a namespace's copies are still mounted where
         // they were copied from, and are synced there: a copy is taken off
@@ -1648,6 +1660,7 @@ mod move_tests {
     }
 }
 
+mod cgroup_mount;
 #[cfg(test)]
 mod mount_tree_tests;
 

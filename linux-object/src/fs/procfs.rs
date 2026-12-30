@@ -1135,7 +1135,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 35] {
+    fn entries() -> [&'static str; 36] {
         [
             ".",
             "..",
@@ -1162,6 +1162,7 @@ impl ProcPidDirINode {
             "oom_score",
             "mounts",
             "mountinfo",
+            "cgroup",
             "kmem",
             "kmem_limit",
             "ns",
@@ -1339,6 +1340,10 @@ impl INode for ProcPidDirINode {
                     },
                 }))
             }
+            "cgroup" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Cgroup,
+            })),
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
             "ns" => Ok(Arc::new(ns::NsDir::new(self.pid))),
             "uid_map" | "gid_map" | "setgroups" => Ok(Arc::new(
@@ -3072,6 +3077,7 @@ enum ProcPidFileKind {
     KmemLimit,
     Io,
     CoredumpFilter,
+    Cgroup,
 }
 
 impl ProcPidFileKind {
@@ -3102,6 +3108,7 @@ impl ProcPidFileKind {
             Self::Io => io::PID_IO_SLOT,
             Self::CoredumpFilter => 41,
             Self::Smaps => 42,
+            Self::Cgroup => 43,
         }
     }
 
@@ -3339,6 +3346,7 @@ impl ProcPidFileINode {
                 .map(|lp| limits::proc_pid_limits(lp).into_bytes())
                 .unwrap_or_default(),
             ProcPidFileKind::Auxv => arg_area::auxv(&proc),
+            ProcPidFileKind::Cgroup => crate::cgroup::proc_cgroup_text(&proc).into_bytes(),
             ProcPidFileKind::OomScoreAdj => oom::adj_text(&proc).into_bytes(),
             ProcPidFileKind::OomAdj => oom::legacy_text(&proc).into_bytes(),
             ProcPidFileKind::OomScore => oom::score_text(&proc).into_bytes(),
