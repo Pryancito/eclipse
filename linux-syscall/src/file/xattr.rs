@@ -297,7 +297,16 @@ impl Syscall<'_> {
         if write && linux_object::fs::path_is_read_only(path) {
             return Err(LxError::EROFS);
         }
+        if name == FCAPS {
+            return self.stored_fcaps(inode, request, buf, size);
+        }
         let meta = inode.metadata()?;
+        // A symlink has no ACLs of its own (no `set_acl`/`get_acl` for it):
+        // `lsetxattr` and friends on one are `EOPNOTSUPP`, before any
+        // permission is asked.
+        if (name == ACL_ACCESS || name == ACL_DEFAULT) && meta.type_ == FileType::SymLink {
+            return Err(LxError::EOPNOTSUPP);
+        }
         let owner = proc.credentials().fsuid == meta.uid as u32 || proc.capable(CAP_FOWNER);
         let sticky_dir_not_owner = meta.type_ == FileType::Dir && meta.mode & 0o1000 != 0 && !owner;
         match stored_precheck(name, write, meta.type_, sticky_dir_not_owner, admin) {
@@ -332,6 +341,62 @@ impl Syscall<'_> {
             }
             XattrOut::Value(v) | XattrOut::Names(v) => xattr_copy_out(&v, buf, size),
             XattrOut::Done => Ok(0),
+        }
+    }
+
+    /// `security.capability` on a filesystem that keeps it: a change needs
+    /// `CAP_SETFCAP` over the file (`capable_wrt_inode_uidgid`), a value
+    /// set from a user namespace records that namespace's root
+    /// (`cap_convert_nscap`), and a reader in one sees the root id as its
+    /// namespace names it (`cap_inode_getsecurity`).
+    fn stored_fcaps(
+        &self,
+        inode: &Arc<dyn INode>,
+        request: XattrRequest<'_>,
+        buf: usize,
+        size: usize,
+    ) -> SysResult {
+        use linux_object::fs::vfs::{XattrCall, XattrOut};
+        let creds = self.linux_process().credentials();
+        let ns = &creds.user_ns;
+        let may_set = || -> LxResult<()> {
+            let meta = inode.metadata()?;
+            let mapped = ns.up(IdKind::Uid, meta.uid as u32).is_some()
+                && ns.up(IdKind::Gid, meta.gid as u32).is_some();
+            if mapped && creds.ns_capable(ns, CAP_SETFCAP) {
+                Ok(())
+            } else {
+                Err(LxError::EPERM)
+            }
+        };
+        let call = |c: XattrCall<'_>| {
+            inode
+                .xattr(c)
+                .unwrap_or(Err(FsError::NotSupported))
+                .map_err(absent)
+        };
+        match request {
+            XattrRequest::Set { name, value, flags } => {
+                may_set()?;
+                let stored = fcaps_to_store(value, ns)?;
+                call(XattrCall::Set {
+                    name,
+                    value: &stored,
+                    flags,
+                })?;
+                Ok(0)
+            }
+            XattrRequest::Remove(name) => {
+                may_set()?;
+                call(XattrCall::Remove(name))?;
+                Ok(0)
+            }
+            XattrRequest::Get(name) => match call(XattrCall::Get(name))? {
+                XattrOut::Value(v) => xattr_copy_out(&fcaps_for_reader(v, ns)?, buf, size),
+                XattrOut::Names(v) => xattr_copy_out(&v, buf, size),
+                XattrOut::Done => Ok(0),
+            },
+            XattrRequest::List => Ok(0),
         }
     }
 
@@ -378,22 +443,14 @@ impl Syscall<'_> {
             XattrRequest::Set { value, flags, .. } => {
                 // `XATTR_CREATE` and `XATTR_REPLACE` mean nothing to an ACL.
                 let _ = flags;
-                Some(value)
+                // An empty value clears the ACL, as `removexattr` does
+                // (`posix_acl_xattr_set`, Linux 6.2 on).
+                (!value.is_empty()).then_some(value)
             }
             _ => None,
         };
-        // `set_posix_acl`: only the owner (or `CAP_FOWNER`).
-        if !owner {
-            return Err(LxError::EPERM);
-        }
         let acl = match value {
-            None => {
-                let had = matches!(inode.xattr(XattrCall::Get(name)), Some(Ok(_)));
-                if !had {
-                    return Err(LxError::ENODATA);
-                }
-                None
-            }
+            None => None,
             Some(v) => {
                 let proc = self.linux_process();
                 let down = |tag, id| {
@@ -411,13 +468,23 @@ impl Syscall<'_> {
                 AclError::Version => LxError::EOPNOTSUPP,
             })?,
         };
+        // `set_posix_acl`: a default ACL only means something on a
+        // directory, and clearing one elsewhere is anybody's no-op; then
+        // only the owner (or `CAP_FOWNER`) changes an ACL.
         if !access && meta.type_ != FileType::Dir {
-            // A default ACL only means something on a directory.
             return if acl.is_some() {
                 Err(LxError::EACCES)
             } else {
                 Ok(0)
             };
+        }
+        if !owner {
+            return Err(LxError::EPERM);
+        }
+        // Removing an ACL that is not there does nothing (`simple_set_acl`),
+        // except on an overlay object still only in its lower layer.
+        if acl.is_none() && linux_object::fs::overlayfs::lower_only_lacks(inode, name) {
+            return Err(LxError::ENODATA);
         }
         if !access {
             acl::store(inode, meta, name, acl)?;
@@ -425,6 +492,18 @@ impl Syscall<'_> {
         }
         let Some(a) = acl else {
             acl::store(inode, meta, name, None)?;
+            // Clearing the access ACL drops the set-group-ID bit as a change
+            // of it does, for a caller outside the file's group without
+            // `CAP_FSETID` (gVisor `RemoveACLClearsSGID`).
+            let proc = self.linux_process();
+            if meta.mode & 0o2000 != 0
+                && !proc.in_group(meta.gid as u32)
+                && !proc.capable(linux_object::process::CAP_FSETID)
+            {
+                let mut meta = meta.clone();
+                meta.mode &= !0o2000;
+                inode.set_metadata(&meta)?;
+            }
             return Ok(0);
         };
         // `posix_acl_update_mode`: the mode follows the ACL, and an ACL a
@@ -459,6 +538,91 @@ fn absent(e: FsError) -> LxError {
 use linux_object::fs::acl::{ACL_ACCESS, ACL_DEFAULT};
 use linux_object::fs::vfs::Metadata;
 use linux_object::process::IdKind;
+
+/// The file capabilities attribute.
+const FCAPS: &str = "security.capability";
+
+/// `CAP_SETFCAP`, which a change of [`FCAPS`] needs.
+const CAP_SETFCAP: u32 = 31;
+
+const VFS_CAP_REVISION_MASK: u32 = 0xff00_0000;
+const VFS_CAP_REVISION_2: u32 = 0x0200_0000;
+const VFS_CAP_REVISION_3: u32 = 0x0300_0000;
+const VFS_CAP_SZ_2: usize = 20;
+const VFS_CAP_SZ_3: usize = 24;
+
+fn le32(v: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]])
+}
+
+/// `cap_convert_nscap`: what is stored for `value` set by a caller in
+/// `ns`. From the initial namespace a value is kept as given; from another
+/// one, its root (the namespace's uid 0, or the root id a v3 value names)
+/// is recorded in a v3 value as a kernel id.
+fn fcaps_to_store(
+    value: &[u8],
+    ns: &Arc<linux_object::process::UserNamespace>,
+) -> LxResult<Vec<u8>> {
+    let rev = match value.len() {
+        VFS_CAP_SZ_2 | VFS_CAP_SZ_3 => le32(value, 0) & VFS_CAP_REVISION_MASK,
+        _ => return Err(LxError::EINVAL),
+    };
+    let ok = (rev == VFS_CAP_REVISION_2 && value.len() == VFS_CAP_SZ_2)
+        || (rev == VFS_CAP_REVISION_3 && value.len() == VFS_CAP_SZ_3);
+    if !ok {
+        return Err(LxError::EINVAL);
+    }
+    if ns.is_initial() && rev == VFS_CAP_REVISION_2 {
+        return Ok(value.to_vec());
+    }
+    let root = if rev == VFS_CAP_REVISION_3 {
+        le32(value, VFS_CAP_SZ_2)
+    } else {
+        0
+    };
+    let kroot = ns.down(IdKind::Uid, root).ok_or(LxError::EINVAL)?;
+    let mut out = value[..VFS_CAP_SZ_2].to_vec();
+    let magic = (le32(value, 0) & !VFS_CAP_REVISION_MASK) | VFS_CAP_REVISION_3;
+    out[..4].copy_from_slice(&magic.to_le_bytes());
+    out.extend_from_slice(&kroot.to_le_bytes());
+    Ok(out)
+}
+
+/// `cap_inode_getsecurity`: `stored` as a reader in `ns` sees it. A root id
+/// that is the reader's own root reads as a v2 value, another one it maps
+/// as a v3 value naming it in its terms; one it cannot name is `EOVERFLOW`.
+fn fcaps_for_reader(
+    stored: Vec<u8>,
+    ns: &Arc<linux_object::process::UserNamespace>,
+) -> LxResult<Vec<u8>> {
+    if stored.len() < VFS_CAP_SZ_2 {
+        return Ok(stored);
+    }
+    let rev = le32(&stored, 0) & VFS_CAP_REVISION_MASK;
+    let kroot = match (rev, stored.len()) {
+        (VFS_CAP_REVISION_3, VFS_CAP_SZ_3) => le32(&stored, VFS_CAP_SZ_2),
+        (VFS_CAP_REVISION_2, VFS_CAP_SZ_2) => 0,
+        _ => return Ok(stored),
+    };
+    if ns.is_initial() && rev == VFS_CAP_REVISION_2 {
+        return Ok(stored);
+    }
+    let magic_bits = le32(&stored, 0) & !VFS_CAP_REVISION_MASK;
+    match ns.up(IdKind::Uid, kroot) {
+        Some(0) => {
+            let mut out = stored[..VFS_CAP_SZ_2].to_vec();
+            out[..4].copy_from_slice(&(magic_bits | VFS_CAP_REVISION_2).to_le_bytes());
+            Ok(out)
+        }
+        Some(root) => {
+            let mut out = stored[..VFS_CAP_SZ_2].to_vec();
+            out[..4].copy_from_slice(&(magic_bits | VFS_CAP_REVISION_3).to_le_bytes());
+            out.extend_from_slice(&root.to_le_bytes());
+            Ok(out)
+        }
+        None => Err(LxError::EOVERFLOW),
+    }
+}
 
 /// `CAP_FOWNER`, which lets a caller set `user.*` attributes on another's
 /// directory in a sticky one, and any file's ACL.
@@ -614,6 +778,68 @@ mod xattr_tests {
             xattr_precheck(set(65537), Some("user.a")).err(),
             Some(LxError::E2BIG)
         );
+    }
+}
+
+#[cfg(test)]
+mod fcaps_tests {
+    use super::*;
+    use linux_object::process::UserNamespace;
+
+    fn v2() -> Vec<u8> {
+        let mut v = (VFS_CAP_REVISION_2 | 1).to_le_bytes().to_vec();
+        v.extend_from_slice(&[0x80, 0, 0, 0]); // CAP_SETUID permitted
+        v.resize(VFS_CAP_SZ_2, 0);
+        v
+    }
+
+    /// A namespace whose uid `inner` is the machine's `outer`.
+    fn child(inner: u32, outer: u32) -> Arc<UserNamespace> {
+        let init = UserNamespace::initial();
+        let ns = UserNamespace::new_child(&init, 0, 0).unwrap();
+        let map = alloc::format!("{} {} 1", inner, outer);
+        ns.write_map(IdKind::Uid, &map, &init, (0, 0), true, true)
+            .unwrap();
+        ns
+    }
+
+    #[test]
+    fn the_initial_namespace_keeps_and_reads_a_v2_value_as_it_is() {
+        let init = UserNamespace::initial();
+        assert_eq!(fcaps_to_store(&v2(), &init).unwrap(), v2());
+        assert_eq!(fcaps_for_reader(v2(), &init).unwrap(), v2());
+    }
+
+    #[test]
+    fn a_reader_in_a_namespace_sees_the_root_in_its_own_terms() {
+        let got = fcaps_for_reader(v2(), &child(1000, 0)).unwrap();
+        assert_eq!(got.len(), VFS_CAP_SZ_3);
+        assert_eq!(le32(&got, 0) & VFS_CAP_REVISION_MASK, VFS_CAP_REVISION_3);
+        assert_eq!(le32(&got, VFS_CAP_SZ_2), 1000);
+        // Where the machine's root is the namespace's own, a v2 value.
+        assert_eq!(fcaps_for_reader(v2(), &child(0, 0)).unwrap(), v2());
+        // And one that cannot name it is refused.
+        assert_eq!(
+            fcaps_for_reader(v2(), &child(0, 5)),
+            Err(LxError::EOVERFLOW)
+        );
+    }
+
+    #[test]
+    fn a_value_set_in_a_namespace_records_its_root() {
+        let stored = fcaps_to_store(&v2(), &child(0, 4242)).unwrap();
+        assert_eq!(stored.len(), VFS_CAP_SZ_3);
+        assert_eq!(le32(&stored, VFS_CAP_SZ_2), 4242);
+        assert_eq!(fcaps_for_reader(stored, &child(0, 4242)).unwrap(), v2());
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_size_or_revision_is_einval() {
+        let init = UserNamespace::initial();
+        assert_eq!(fcaps_to_store(&[0; 8], &init), Err(LxError::EINVAL));
+        let mut bad = v2();
+        bad[3] = 0x03; // says v3 but is v2-sized
+        assert_eq!(fcaps_to_store(&bad, &init), Err(LxError::EINVAL));
     }
 }
 

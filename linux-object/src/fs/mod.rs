@@ -100,6 +100,7 @@ mod mount_ops;
 mod mount_state;
 mod mountinfo;
 pub mod nfs;
+pub mod overlayfs;
 mod perf;
 mod pidfd;
 mod pipe;
@@ -304,6 +305,20 @@ pub fn mount_id_of(inode: &Arc<dyn INode>) -> usize {
     (&**inode as &dyn core::any::Any)
         .downcast_ref::<MNode>()
         .map_or(0, MNode::mount_id)
+}
+
+/// Whether `inode`, whose metadata says `ino`, is the root of the mount the
+/// walk reached it through (`STATX_ATTR_MOUNT_ROOT`). A pseudo file the walk
+/// took a shortcut to (`/proc`, `/sys`) is the root of its own
+/// filesystem's mount when it is that filesystem's root.
+pub fn is_mount_root(inode: &Arc<dyn INode>, ino: usize) -> bool {
+    if let Some(m) = (&**inode as &dyn core::any::Any).downcast_ref::<MNode>() {
+        return m.is_mount_root_numbered(ino);
+    }
+    match (inode.node_identity(), inode.fs().root_inode().node_identity()) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Whether `inode` is one of procfs's magic links: `/proc/<pid>/fd/N`,
@@ -2448,22 +2463,24 @@ fn dress_root(
     // mount DevFS at /dev
     let dev = resolve_mount_dir(rootfs, &root, root_fstype, "dev", 0o666);
     warn!("[boot] create_root_fs: mount devfs on /dev");
-    if let Err(e) = dev.mount(devfs) {
-        warn!("[boot] create_root_fs: mount /dev failed: {:?}", e);
-    } else {
-        register_mount("devfs", "/dev", "devtmpfs", "rw,nosuid", None);
-        // `/dev/shm` is served by a RamFS inserted directly into devfs (see the
-        // `add("shm", ...)` above); it is not a MountFS mount, because `/dev/*`
-        // lookups bypass MountFS via the `lookup_virtual_fs` fast path. Register
-        // it in the mount table only so `/proc/mounts` reflects reality.
-        register_line("tmpfs", "/dev/shm", "tmpfs", &tmpfs_mount_opts());
-        // The same for `/dev/pts`, with the options it behaves as having.
-        register_line(
-            "devpts",
-            "/dev/pts",
-            "devpts",
-            "rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000",
-        );
+    match dev.mount(devfs) {
+        Err(e) => warn!("[boot] create_root_fs: mount /dev failed: {:?}", e),
+        Ok(mounted) => {
+            *DEV_MOUNTFS.write() = Some(mounted);
+            register_mount("devfs", "/dev", "devtmpfs", "rw,nosuid", None);
+            // `/dev/shm` is served by a RamFS inserted directly into devfs (see the
+            // `add("shm", ...)` above); it is not a MountFS mount, because `/dev/*`
+            // lookups bypass MountFS via the `lookup_virtual_fs` fast path. Register
+            // it in the mount table only so `/proc/mounts` reflects reality.
+            register_line("tmpfs", "/dev/shm", "tmpfs", &tmpfs_mount_opts());
+            // The same for `/dev/pts`, with the options it behaves as having.
+            register_line(
+                "devpts",
+                "/dev/pts",
+                "devpts",
+                "rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000",
+            );
+        }
     }
 
     // mount RamFS at /tmp — frame-backed pages, shared MemTotal/2 ceiling with
@@ -3568,6 +3585,16 @@ pub(crate) fn virtual_fs_top(path: &str) -> Option<&'static str> {
     })
 }
 
+/// The mount of the kernel's devfs on `/dev` of the machine's root.
+static DEV_MOUNTFS: spin::RwLock<Option<Arc<MountFS>>> = spin::RwLock::new(None);
+
+/// Whether something is mounted inside the kernel's `/dev` (an overlay or a
+/// tmpfs made under `/dev/shm`): the walk from the raw devfs root does not
+/// see it, so `/dev` paths then go the whole way through the mounts.
+fn dev_has_submounts() -> bool {
+    DEV_MOUNTFS.read().as_ref().is_some_and(|m| m.has_mounts())
+}
+
 fn lookup_virtual_fs(
     path: &str,
     follow_times: usize,
@@ -3575,6 +3602,9 @@ fn lookup_virtual_fs(
 ) -> Option<LxResult<Arc<dyn INode>>> {
     let path = path.trim_end_matches('/');
     let top = virtual_fs_top(path)?;
+    if top == "/dev" && dev_has_submounts() {
+        return None;
+    }
     // Until there is a devfs, `/dev` is a directory of the root.
     let dev = match top {
         "/dev" => Some(DEVFS_ROOT.lock().clone()?),
