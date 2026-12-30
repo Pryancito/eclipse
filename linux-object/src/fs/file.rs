@@ -358,6 +358,7 @@ impl Drop for File {
         if let Some(state) = &self.writer_of {
             state.add_writer(false);
         }
+        super::loopdev::closed(&*self.inner.get_mut().inode);
     }
 }
 
@@ -1642,6 +1643,7 @@ impl File {
         if let Some(state) = &writer_of {
             state.add_writer(true);
         }
+        super::loopdev::opened(&*inode);
         Arc::new(File {
             base: KObjectBase::new(),
             path,

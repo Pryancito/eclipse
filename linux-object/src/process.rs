@@ -1035,12 +1035,15 @@ pub async fn wait_child_reporting(
     let mut park = WaitPark::new(nonblock);
     loop {
         park.prepare();
-        check_signals()?;
+        // A signal ends the wait only when nothing is there to report, as
+        // `do_wait` checks `signal_pending` after its scan: a child that
+        // died with its exit signal pending is reported (LTP clone301).
         let seen = child_events_seen(proc);
         match ptrace::wait_for_pid(proc, pid, reap) {
             ptrace::PidWait::Report(status) => return Ok((status, ChildCpu::default(), 0)),
             ptrace::PidWait::Hold if nonblock => return Err(LxError::EAGAIN),
             ptrace::PidWait::Hold => {
+                check_signals()?;
                 park.sleep(proc, seen).await;
                 continue;
             }
@@ -1094,6 +1097,7 @@ pub async fn wait_child_reporting(
         }
         // Exit, stop and continue all count an event at the parent, and one
         // after `seen` ends the wait at once: see [`child_event`].
+        check_signals()?;
         park.sleep(proc, seen).await;
     }
 }
@@ -1131,7 +1135,7 @@ pub async fn wait_child_any_reporting(
     let mut park = WaitPark::new(nonblock);
     loop {
         park.prepare();
-        check_signals()?;
+        // As in `wait_child_reporting`, signals are looked at before a sleep.
         let seen = child_events_seen(proc);
         if pgid.is_none() {
             if let Some((tid, status)) = ptrace::take_report(proc.id(), None, reap) {
@@ -1145,6 +1149,7 @@ pub async fn wait_child_any_reporting(
             if nonblock {
                 return Err(LxError::EAGAIN);
             }
+            check_signals()?;
             park.sleep(proc, seen).await;
             continue;
         }
@@ -1171,6 +1176,7 @@ pub async fn wait_child_any_reporting(
         }
         // An event after `seen` ends the wait at once: see [`child_event`].
         trace!("wait_child_any: waiting for SIGCHLD");
+        check_signals()?;
         park.sleep(proc, seen).await;
         trace!("wait_child_any: woke up from SIGCHLD");
     }

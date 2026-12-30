@@ -561,7 +561,7 @@ impl Syscall<'_> {
     /// `sk_stream_error`), as opposed to a device reusing the errno.
     /// A socket of datagrams is not one: `udp_sendmsg` and
     /// `unix_dgram_sendmsg` answer `EPIPE` after `SHUT_WR` and send nothing.
-    fn is_stream(&self, file_like: &Arc<dyn FileLike>) -> bool {
+    pub(super) fn is_stream(&self, file_like: &Arc<dyn FileLike>) -> bool {
         self.is_pipe(file_like) || file_like.as_socket().is_ok_and(crate::net::signals_epipe)
     }
 

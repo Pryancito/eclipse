@@ -473,3 +473,36 @@ fn a_remount_does_not_look_its_source_up() {
         opts
     );
 }
+
+/// A sysfs mounted anywhere is the tree, a mount of its own, and a tmpfs
+/// goes on one of its directories (gVisor's LockedMountStopsOverlayOfSysfs
+/// mounts one on `<sysfs>/kernel`; a line in the table with the directory
+/// underneath unchanged answered that with ENOENT).
+#[test]
+fn a_sysfs_away_from_sys_is_the_tree_and_takes_a_tmpfs_on_kernel() {
+    let proc = a_process(45_690, "mp_sy");
+    let (got, kernel, on_kernel, made, gone, left) = on_a_thread(&proc, |sys| {
+        Box::pin(async move {
+            let lp = sys.linux_process();
+            let got = mount(sys, Some("sysfs"), "/mp_sy/run/b", Some("sysfs"), 0).await;
+            let kernel = lp.lookup_inode("/mp_sy/run/b/kernel").map(|_| ());
+            let on_kernel = mount(sys, Some("t"), "/mp_sy/run/b/kernel", Some("tmpfs"), 0).await;
+            let made = lp
+                .lookup_inode("/mp_sy/run/b/kernel")
+                .and_then(|d| Ok(d.create("mine", FileType::File, 0o644)?))
+                .map(|_| ());
+            let gone = (
+                umount(sys, "/mp_sy/run/b/kernel", 0),
+                umount(sys, "/mp_sy/run/b", 0),
+            );
+            let left = lp.lookup_inode("/mp_sy/run/b/kernel").map(|_| ());
+            (got, kernel, on_kernel, made, gone, left)
+        })
+    });
+    assert_eq!(got, Ok(0), "mount -t sysfs on run/b");
+    assert_eq!(kernel, Ok(()), "run/b/kernel");
+    assert_eq!(on_kernel, Ok(0), "mount -t tmpfs on run/b/kernel");
+    assert_eq!(made, Ok(()), "a file in that tmpfs");
+    assert_eq!(gone, (Ok(0), Ok(0)), "umount both");
+    assert_eq!(left, Err(LxError::ENOENT), "run/b is the plain directory again");
+}

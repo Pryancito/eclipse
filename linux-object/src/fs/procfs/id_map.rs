@@ -67,6 +67,9 @@ impl IdMapFile {
 fn fs_error(e: LxError) -> FsError {
     match e {
         LxError::EINVAL => FsError::InvalidParam,
+        // `map_write` and `proc_setgroups_write` refuse with `EPERM`, which
+        // LTP userns03 checks; it came out as `EACCES`.
+        LxError::EPERM => FsError::NotPermitted,
         _ => FsError::NoPermission,
     }
 }
@@ -105,7 +108,7 @@ impl INode for IdMapFile {
         let admin = creds.ns_capable(&ns, CAP_SYS_ADMIN);
         if self.which == 2 {
             if !admin {
-                return Err(FsError::NoPermission);
+                return Err(FsError::NotPermitted);
             }
             ns.write_setgroups(text).map_err(fs_error)?;
             return Ok(buf.len());
