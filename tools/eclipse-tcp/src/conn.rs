@@ -819,18 +819,23 @@ impl Conn {
                 | State::FinWait2
                 | State::CloseWait
         ) {
+            // `tcp_send_active_reset` goes through `tcp_transmit_skb`: with
+            // the connection's timestamps (`reset_tsval.pkt`).
+            let mut options = Options::default();
+            if self.ts_ok {
+                options.timestamp = Some((self.tsval(now), self.ts_recent));
+            }
             self.rst = Some(Out {
                 seq: self.snd_nxt,
                 ack: self.rcv_nxt,
                 flags: RST | ACK,
                 window: 0,
-                options: Options::default(),
+                options,
                 payload: Vec::new(),
                 data: None,
                 ecn: 0,
             });
         }
-        let _ = now;
         self.state = State::Closed;
         self.events.push(Event::Closed);
     }
@@ -976,6 +981,7 @@ impl Conn {
         if seg.has(ACK) {
             self.stats.last_ack_recv = now;
         }
+        let opening = self.state == State::SynSent;
         self.input_state(seg, now);
         if self.rcv_nxt.after(nxt) && self.state != State::SynReceived && nxt != Seq(0) {
             self.stats.bytes_received += (self.rcv_nxt - nxt) as u64;
@@ -983,7 +989,13 @@ impl Conn {
         if self.snd_una.after(una) {
             let acked = (self.snd_una - una) as u64;
             self.stats.bytes_acked += acked;
-            self.stats.delivered += acked.div_ceil(self.send_mss() as u64).max(1) as u32;
+            // The SYN is one, with its data or not: `tcp_rcv_fastopen_synack`
+            // takes back the second that SYN-data counts as.
+            self.stats.delivered += if opening {
+                1
+            } else {
+                acked.div_ceil(self.send_mss() as u64).max(1) as u32
+            };
         }
     }
 
@@ -1042,6 +1054,11 @@ impl Conn {
                 self.events.push(Event::Acked(took as u32));
             }
             self.snd_una = seg.ack;
+            // The data of a SYN sent again without it (`synack-data.pkt`)
+            // can be taken all the same: it was sent.
+            if self.snd_una.after(self.snd_nxt) {
+                self.snd_nxt = self.snd_una;
+            }
             self.rto_at = None;
             self.backoff = 0;
             self.retries = 0;
@@ -1061,7 +1078,8 @@ impl Conn {
             // started until data arrives, and nothing is an answer yet.
             let ever_sent = ((self.snd_max - self.iss) as usize).saturating_sub(1);
             let pending = core::mem::take(&mut self.fo.write_pending);
-            if pending || self.tx.len() > ever_sent.saturating_sub(took) {
+            let unsent = self.tx.len() > ever_sent.saturating_sub(took);
+            if pending || unsent {
                 self.lrcvtime = Some(now);
             }
             self.lsndtime = now;
@@ -1070,8 +1088,9 @@ impl Conn {
             // `tcp_rcv_synsent_state_process`: the third packet of the
             // handshake goes at once, but for a writer that waits: its
             // data takes the ACK, which waits for it as long as the
-            // longest delayed ACK.
-            if pending {
+            // longest delayed ACK. One whose data all went in the SYN has
+            // none to take it (`blocking-sendto.pkt`).
+            if pending && unsent {
                 self.delack_at = Some(now + DELACK_MAX);
             } else {
                 self.ack_now = true;

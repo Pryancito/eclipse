@@ -1801,8 +1801,32 @@ impl Syscall<'_> {
     /// [`send_all`](Self::send_all), after what a send that opens a TCP
     /// connection does first ([`Socket::fastopen_send`]): a blocking one
     /// sends what its SYN did not carry as any send.
+    /// `MSG_ZEROCOPY` on a socket that takes it: a send that queued
+    /// something is told of once the peer has it (`tcp_sendmsg_locked`
+    /// gives it its number only then).
     #[allow(clippy::too_many_arguments)]
     async fn send_opening(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        data: &[u8],
+        endpoint: Option<Endpoint>,
+        mode: SendMode,
+        flags: usize,
+        fds: &mut Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
+    ) -> SysResult {
+        const MSG_ZEROCOPY: usize = 0x400_0000;
+        let sent = self
+            .send_opening_now(file_like, data, endpoint, mode, flags, fds, creds)
+            .await;
+        if flags & MSG_ZEROCOPY != 0 && matches!(sent, Ok(n) if n > 0) {
+            file_like.as_socket()?.send_zerocopy();
+        }
+        sent
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_opening_now(
         &self,
         file_like: &Arc<dyn FileLike>,
         data: &[u8],
@@ -2387,6 +2411,26 @@ impl Syscall<'_> {
         let mut data = crate::RecvBuf::new(total_len)?;
 
         let socket = file_like.as_socket()?;
+        // `ip_recv_error`: the error queue's oldest, as a control message
+        // and no bytes; `EAGAIN` when it is empty.
+        const MSG_ERRQUEUE: usize = 0x2000;
+        if flags & MSG_ERRQUEUE != 0 && matches!(socket.so_domain(), Some(2) | Some(10)) {
+            let (level, typ, bytes) = socket.recv_err().ok_or(LxError::EAGAIN)?;
+            let room = if hdr.msg_control.is_null() {
+                0
+            } else {
+                hdr.msg_controllen
+            };
+            let mut ctl = RecvControl::new(cmsg, room);
+            ctl.put(level, typ, &bytes);
+            if !ctl.buf.is_empty() {
+                hdr.msg_control.write_array(&ctl.buf)?;
+            }
+            self.write_msg_controllen(msg_addr, ctl.used)?;
+            let ctrunc = if ctl.ctrunc { MSG_CTRUNC } else { 0 };
+            self.write_msg_flags(msg_addr, MSG_ERRQUEUE as i32 | ctrunc)?;
+            return Ok(0);
+        }
         // The descriptors come with the bytes, from the same lock hold of
         // the socket: taken afterwards, a second reader could get between
         // the two and take or drop them.

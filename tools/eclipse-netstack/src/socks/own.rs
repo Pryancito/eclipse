@@ -30,7 +30,11 @@ use super::tcp::{push_event, start_events};
 use super::tcp::{ACCEPTED6_LEN, ACCEPTED_BIT, ACCEPTED_LEN};
 use super::tcp::{EV_ACCEPTED, EV_ACCEPTED6, EV_BYTES, EV_CONNECTED, EV_CREDIT, EV_EOF, EV_FAILED};
 use super::tcp::{WHY_NO_ROOM, WHY_REFUSED, WHY_RESET, WHY_TIMED_OUT, WHY_UNREACHABLE};
-use super::{Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, HEADER_LEN, MESSAGE_MAX, RECORD_LEN};
+use super::{
+    Arrived, Refused, Stack, EV_FASTOPEN, EV_INFO, EV_ZEROCOPY, HEADER_LEN, MESSAGE_MAX,
+    RECORD_LEN, SOCKOPT_ZEROCOPY,
+};
+use std::collections::VecDeque;
 
 /// What a connection holds that the program wrote and the peer has not
 /// acknowledged: the credit the kernel starts with.
@@ -249,6 +253,11 @@ struct Link {
     /// Its close resets it (`SO_LINGER` of no time, or bytes the program
     /// left unread in the kernel).
     resets: bool,
+    /// Every byte the kernel wrote and every byte the peer took, and the
+    /// `MSG_ZEROCOPY` sends to tell of: where each ends, and its number.
+    written: u64,
+    taken: u64,
+    zerocopy: VecDeque<(u64, u32)>,
 }
 
 impl Link {
@@ -272,6 +281,9 @@ impl Link {
             until: None,
             fo_of: None,
             resets: false,
+            written: 0,
+            taken: 0,
+            zerocopy: VecDeque::new(),
         }
     }
 
@@ -290,7 +302,10 @@ impl Link {
                     })
                 }
                 Event::Readable => {}
-                Event::Acked(n) => self.acked += n as usize,
+                Event::Acked(n) => {
+                    self.acked += n as usize;
+                    self.taken += n as u64;
+                }
                 Event::Eof => self.fin = true,
                 Event::Closed => self.over = true,
             }
@@ -959,6 +974,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             None => Conn::connect(cfg, iss, now),
         };
         let mut link = Link::new(conn, local, remote, window);
+        link.written = link.conn.send_queue() as u64;
         early.apply(&mut link.conn);
         link.connecting = true;
         own.conns.insert(sock, link);
@@ -1025,6 +1041,12 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 _ => {}
             }
         }
+        if (level, opt) == (6, SOCKOPT_ZEROCOPY) {
+            if let Some(link) = own.conns.get_mut(&sock) {
+                link.zerocopy.push_back((link.written, value as u32));
+            }
+            return Ok(true);
+        }
         // `MSG_EOR`: the record written so far ends; `MSG_MORE` of the
         // sends that follow; `TCP_CORK`.
         if matches!((level, opt), (6, 0x7e01) | (6, 0x7e02) | (6, 3)) {
@@ -1087,6 +1109,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             return Err(Refused::Full);
         }
         link.credit -= bytes.len();
+        link.written += bytes.len() as u64;
         Ok(link.conn.send(bytes) > 0)
     }
 
@@ -1374,6 +1397,21 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
                 }
                 push_event(m, sock, EV_EOF, 0, &[]);
                 link.eof_said = true;
+            }
+            // The `MSG_ZEROCOPY` sends the peer has whole.
+            while let Some(&(end, id)) = link.zerocopy.front() {
+                if link.taken < end {
+                    break;
+                }
+                if !fits(m, 0) {
+                    more = true;
+                    break;
+                }
+                push_event(m, sock, EV_ZEROCOPY, id, &[]);
+                link.zerocopy.pop_front();
+            }
+            if more {
+                break;
             }
             if let Some(why) = link.failed.take() {
                 let info = link.conn.info(when(self.now)).bytes();

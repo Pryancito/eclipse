@@ -16,6 +16,8 @@ pub use fastopen::{forget_all as forget_fastopen_cookies, key_bytes as fastopen_
 /// that lets a port be taken again.
 const SOL_SOCKET: usize = 1;
 const SO_REUSEADDR: usize = 2;
+/// `SO_ZEROCOPY`.
+const SO_ZEROCOPY: usize = 60;
 
 /// The most credit a stack is believed to give: a stack that says more
 /// would have the kernel queue messages without end.
@@ -53,6 +55,10 @@ pub(super) struct Stream {
 
 struct Inner {
     phase: Phase,
+    /// `MSG_ZEROCOPY`: the number of the next send, and what the error
+    /// queue holds: ranges of sends the peer has, oldest first.
+    zckey: u32,
+    errq: VecDeque<(u32, u32)>,
     /// The last `struct tcp_info` the stack said, and how many it said.
     info: Option<Vec<u8>>,
     infos: u64,
@@ -179,6 +185,8 @@ impl Inner {
         Inner {
             phase,
             info: None,
+            zckey: 0,
+            errq: VecDeque::new(),
             infos: 0,
             chunks: VecDeque::new(),
             read_at: 0,
@@ -318,7 +326,7 @@ fn whose(inner: &Inner) -> Option<IpAddress> {
 }
 
 fn failed(inner: &Inner) -> bool {
-    inner.error.is_some()
+    inner.error.is_some() || !inner.errq.is_empty()
 }
 
 /// The address a socket has. A connection has the stack's (`stack` when
@@ -684,6 +692,15 @@ impl StackLink {
                         stream.sync(&inner, Event::READABLE);
                     }
                 }
+                // `__msg_zerocopy_callback`: one that follows the newest
+                // notice joins it; each wakes whoever waits for errors.
+                (EV_ZEROCOPY, _) => {
+                    match inner.errq.back_mut() {
+                        Some(last) if last.1.wrapping_add(1) == number => last.1 = number,
+                        _ => inner.errq.push_back((number, number)),
+                    }
+                    stream.sync(&inner, Event::ERROR);
+                }
                 (EV_INFO, _) => {
                     inner.info = Some(bytes.to_vec());
                     inner.infos += 1;
@@ -972,6 +989,8 @@ struct TcpOpts {
     syncnt: Option<u32>,
     /// `TCP_INQ`: a `recvmsg` says how much is left to read.
     inq: bool,
+    /// `SO_ZEROCOPY`.
+    zerocopy: bool,
 }
 
 impl TcpOpts {
@@ -1111,7 +1130,9 @@ impl TcpOpts {
                 Ok(())
             }
             TCP_NOTSENT_LOWAT => {
-                self.notsent_lowat = (val > 0).then_some(val as u32);
+                // An `int` kept as a `u32`: -1 is the most there is, and
+                // 0 is the machine's (`tcp_notsent_lowat`).
+                self.notsent_lowat = (val != 0).then_some(val as u32);
                 Ok(())
             }
             // `do_tcp_setsockopt`: any that is not negative.
@@ -2137,6 +2158,12 @@ impl Socket for ServedTcpSocket {
             inner.only6 = only6;
             return Ok(0);
         }
+        // `SO_ZEROCOPY` (`sock_setsockopt`: a stream of IP's may have it).
+        if level == SOL_SOCKET && opt == SO_ZEROCOPY {
+            let on = icmp6::flag(data)?;
+            self.opts.lock().zerocopy = on;
+            return Ok(0);
+        }
         // `SO_REUSEADDR`: what the socket takes its port with.
         if level == SOL_SOCKET && opt == SO_REUSEADDR {
             self.stream.inner.lock().reuse = icmp6::flag(data)?;
@@ -2254,13 +2281,9 @@ impl Socket for ServedTcpSocket {
                 .unwrap_or(536)
                 .to_ne_bytes()
                 .to_vec(),
-            TCP_NOTSENT_LOWAT => {
-                let sysctl = super::sysctl::int("ipv4", "tcp_notsent_lowat").unwrap_or(0) as u32;
-                let v = opts
-                    .notsent_lowat
-                    .unwrap_or(if sysctl == u32::MAX { 0 } else { sysctl });
-                v.to_ne_bytes().to_vec()
-            }
+            // The socket's own, apart from the sysctl: 0 when it has none
+            // (`notsent-lowat-sysctl.pkt`).
+            TCP_NOTSENT_LOWAT => opts.notsent_lowat.unwrap_or(0).to_ne_bytes().to_vec(),
             // reno and cubic have nothing to say.
             TCP_CC_INFO => Vec::new(),
             TCP_USER_TIMEOUT => opts.user_timeout.to_ne_bytes().to_vec(),
@@ -2345,6 +2368,46 @@ impl Socket for ServedTcpSocket {
             inq = 1;
         }
         alloc::vec![(SOL_TCP, TCP_CM_INQ, inq)]
+    }
+
+    fn send_zerocopy(&self) {
+        if !self.opts.lock().zerocopy || self.link.joined(self.sock).is_some() {
+            return;
+        }
+        let id = {
+            let mut inner = self.stream.inner.lock();
+            let id = inner.zckey;
+            inner.zckey = id.wrapping_add(1);
+            id
+        };
+        let m = sockopt_message(self.sock, SOL_TCP_LEVEL, SOCKOPT_ZEROCOPY, id as i32);
+        let _ = self.link.tell(m, true);
+    }
+
+    /// `ip_recv_error` of a `MSG_ZEROCOPY` notice: its range of sends,
+    /// copied (`SO_EE_CODE_ZEROCOPY_COPIED`: the stack copies), and no
+    /// offender.
+    fn recv_err(&self) -> Option<(i32, i32, Vec<u8>)> {
+        const SO_EE_ORIGIN_ZEROCOPY: u8 = 5;
+        const SO_EE_CODE_ZEROCOPY_COPIED: u8 = 1;
+        let (lo, hi) = {
+            let mut inner = self.stream.inner.lock();
+            let range = inner.errq.pop_front()?;
+            self.stream.sync(&inner, Event::empty());
+            range
+        };
+        let mut bytes = Vec::with_capacity(16 + 28);
+        bytes.extend_from_slice(&0u32.to_ne_bytes());
+        bytes.extend_from_slice(&[SO_EE_ORIGIN_ZEROCOPY, 0, SO_EE_CODE_ZEROCOPY_COPIED, 0]);
+        bytes.extend_from_slice(&lo.to_ne_bytes());
+        bytes.extend_from_slice(&hi.to_ne_bytes());
+        // `struct sockaddr_in` or `sockaddr_in6`, of nobody.
+        bytes.resize(16 + if self.v6 { 28 } else { 16 }, 0);
+        Some(if self.v6 {
+            (41, 25, bytes) // SOL_IPV6, IPV6_RECVERR
+        } else {
+            (0, 11, bytes) // SOL_IP, IP_RECVERR
+        })
     }
 
     fn send_eor(&self) {
@@ -2443,8 +2506,10 @@ impl FileLike for ServedTcpSocket {
             read: readable(&inner),
             write: writable(&inner),
             error: failed(&inner),
-            // `tcp_poll`: both directions are over.
-            hangup: inner.phase == Phase::Over
+            // `tcp_poll`: both directions are over, or the socket is in
+            // `TCP_CLOSE` (never connected, or its connect failed:
+            // `fastopen/client/poll.pkt`).
+            hangup: matches!(inner.phase, Phase::Over | Phase::Fresh)
                 || ((inner.eof || inner.read_closed) && inner.write_closed),
         })
     }

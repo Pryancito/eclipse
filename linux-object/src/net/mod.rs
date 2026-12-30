@@ -1998,6 +1998,15 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// `MSG_EOR` of the send that just queued all it was given: a stream
     /// adds nothing more to the segment that ends it (`tcp_eor_send`).
     fn send_eor(&self) {}
+    /// `MSG_ZEROCOPY` of a send that queued something, on a socket with
+    /// `SO_ZEROCOPY`: it is told of on the error queue once sent.
+    fn send_zerocopy(&self) {}
+    /// The oldest of the error queue, for `MSG_ERRQUEUE`: the level, the
+    /// type and the bytes of its control message (a `sock_extended_err`
+    /// and the offender's address). `None` when it is empty.
+    fn recv_err(&self) -> Option<(i32, i32, alloc::vec::Vec<u8>)> {
+        None
+    }
     /// Wait until a send of a `need`-byte message would not block, for a
     /// blocking `sendmsg` that got `EAGAIN`. `None`: the socket has no wait
     /// of its own, and `POLLOUT` is the answer.

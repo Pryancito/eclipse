@@ -1776,6 +1776,43 @@ mod tests {
     }
 
     #[test]
+    fn own_a_zerocopy_send_is_told_of_once_the_peer_has_it_all() {
+        super::super::own::testing::OWN.with(|own| own.set(true));
+        let mut wire = Wire::new();
+        let mut peer = connected(&mut wire, 5, 1000);
+        let zerocopy = |id: u32| {
+            let mut body = Vec::new();
+            for word in [6, crate::socks::SOCKOPT_ZEROCOPY, id] {
+                body.extend_from_slice(&word.to_le_bytes());
+            }
+            message(crate::socks::OP_SOCKOPT, 5, &body)
+        };
+        let (sent, _) = wire.asked(&write(5, &[1; 300]));
+        assert_eq!(wire.stack.request(&zerocopy(0)), Ok(true));
+        let (held, _) = wire.asked(&write(5, &[2; 200]));
+        assert_eq!(wire.stack.request(&zerocopy(1)), Ok(true));
+        let zc = |events: &[Told]| -> Vec<u32> {
+            let zc = crate::socks::EV_ZEROCOPY;
+            events.iter().filter(|e| e.1 == zc).map(|e| e.2).collect()
+        };
+        // Half of the first is not the first.
+        let mut half = sent[0].clone();
+        half.data.truncate(150);
+        peer.heard(&half);
+        let (more, events) = wire.hears(&peer.segment(TcpControl::None, &[]));
+        assert_eq!(zc(&events), []);
+        // All of it is; and then the second, sent after it (Nagle).
+        peer.ack = sent[0].end();
+        let (more2, events) = wire.hears(&peer.segment(TcpControl::None, &[]));
+        assert_eq!(zc(&events), [0]);
+        let second: Vec<_> = held.into_iter().chain(more).chain(more2).collect();
+        assert_eq!(second.iter().map(|s| s.data.len()).sum::<usize>(), 200);
+        peer.ack = second.last().unwrap().end();
+        let (_, events) = wire.hears(&peer.segment(TcpControl::None, &[]));
+        assert_eq!(zc(&events), [1]);
+    }
+
+    #[test]
     fn own_what_a_turn_brings_that_does_not_fit_one_message_i() {
         super::super::own::testing::OWN.with(|own| own.set(true));
         what_a_turn_brings_that_does_not_fit_one_message_is_asked_for_again();

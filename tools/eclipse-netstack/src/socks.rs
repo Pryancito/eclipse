@@ -153,6 +153,10 @@ pub const EV_INFO: u16 = 10;
 /// 1 the SYN with data was lost  1 u8 try_exp`, then the cookie.
 pub const OP_FASTOPEN: u32 = 46;
 pub const EV_FASTOPEN: u16 = 11;
+/// `MSG_ZEROCOPY`: the peer has every byte of the send `number`, which the
+/// kernel marked with a `SOCKOPT` of [`SOCKOPT_ZEROCOPY`] after it.
+pub const EV_ZEROCOPY: u16 = 12;
+pub const SOCKOPT_ZEROCOPY: u32 = 0x7e03;
 
 /// The socket of a `DATA` record that is an IPv4 packet of ICMP, or of a
 /// `DATA6` record that is an IPv6 packet of ICMPv6, for whichever sockets
@@ -790,6 +794,15 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
     /// Carry the card's frames through the stack, both ways. What arrived
     /// for a socket waits for [`arrived`](Self::arrived), which whoever
     /// polls calls next.
+    /// The time the requests that follow are done at, if later than the
+    /// last turn's: what a close resets with is stamped then
+    /// (`reset_tsval.pkt`), not at the turn before it.
+    pub fn clock(&mut self, now: Instant) {
+        if now > self.now {
+            self.now = now;
+        }
+    }
+
     pub fn poll(&mut self, now: Instant) {
         self.now = now;
         self.six_ask();
