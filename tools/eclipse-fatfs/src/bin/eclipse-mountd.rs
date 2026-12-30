@@ -79,6 +79,13 @@ const SERVERS: &[Server] = &[
         failed: libc::ENODEV,
     },
     Server {
+        fstype: "ext4",
+        program: "/bin/eclipse-ext4",
+        on_a_file: true,
+        takes_options: false,
+        failed: libc::ENODEV,
+    },
+    Server {
         fstype: "nfs",
         program: "/bin/eclipse-nfs",
         on_a_file: false,

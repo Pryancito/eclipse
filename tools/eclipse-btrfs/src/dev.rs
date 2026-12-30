@@ -106,3 +106,4 @@ macro_rules! device {
 
 device!(btrfs);
 device!(eclipsefs);
+device!(ext4);

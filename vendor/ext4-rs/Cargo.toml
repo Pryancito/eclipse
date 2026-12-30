@@ -1,0 +1,12 @@
+[package]
+name = "ext4"
+version = "0.1.0"
+edition = "2021"
+description = "ext4 on-disk filesystem (no_std): Linux's format, read and write, e2fsck-clean"
+
+[features]
+default = []
+std = []
+
+[dependencies]
+log = "0.4"
