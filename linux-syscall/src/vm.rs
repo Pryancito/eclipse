@@ -280,7 +280,11 @@ impl Syscall<'_> {
             self.mlock_future_ok(roundup_pages(len))?;
         }
         let at = self.mmap_map(addr, len, prot, flags, fd, offset).await?;
-        let end = at + roundup_pages(len);
+        let end = if flags & MAP_HUGETLB != 0 {
+            at + hugetlb::huge_len(len).unwrap_or(0)
+        } else {
+            at + roundup_pages(len)
+        };
         let lock = self.linux_process().with_mm_attrs(|a| {
             a.mapped(at, end, map_locked);
             if flags & (MAP_GROWSDOWN | MMAP_ANONYMOUS) == MAP_GROWSDOWN | MMAP_ANONYMOUS {
@@ -319,11 +323,13 @@ impl Syscall<'_> {
         }
         let shared = mmap_shared(flags, flags & MMAP_ANONYMOUS != 0)?;
         shared_validate_flags(flags)?;
-        // No hugepages here. `MAP_HUGETLB` is in `LEGACY_MAP_MASK` so
-        // `MAP_SHARED_VALIDATE` does not refuse it, and `from_bits_truncate`
-        // then dropped the bit and handed back a normal mapping — probes
-        // that asked for huge pages thought they got them.
-        mmap_no_hugetlb(flags)?;
+        // Huge pages come from their own pool (`vm/hugetlb.rs`).
+        // `MAP_HUGETLB` is in `LEGACY_MAP_MASK`, so `MAP_SHARED_VALIDATE`
+        // does not refuse it, and `from_bits_truncate` below would drop the
+        // bit and hand back a normal mapping.
+        if flags & MAP_HUGETLB != 0 {
+            return self.mmap_hugetlb(addr, len, prot, flags, shared).await;
+        }
         // An x86_64 flag: elsewhere `MAP_32BIT` is 0 and nothing asks for it.
         #[cfg(target_arch = "x86_64")]
         let map_32bit = flags & MAP_32BIT != 0;
@@ -499,6 +505,8 @@ impl Syscall<'_> {
             if !self.heap_reserve_is_ours() {
                 mmap_heap_admit(len)?;
             }
+            let vmar_offset = vmar_offset
+                .or_else(|| hugetlb::pmd_aligned_offset(&vmar, addr, len, map_32bit, task_max));
             let vmo = VmObject::new_paged(pages(len));
             // MAP_SHARED | MAP_ANONYMOUS: the region must be one object shared
             // with every future child, not a per-process copy. Without the
@@ -2142,16 +2150,6 @@ fn shared_validate_flags(flags: usize) -> LxResult<()> {
     Ok(())
 }
 
-/// This kernel has no hugepage pool. `MAP_HUGETLB` must be `EINVAL`, not a
-/// silently truncated anonymous/file mapping (`ksys_mmap_pgoff` fails the
-/// same way when no `hstate` exists for the request).
-fn mmap_no_hugetlb(flags: usize) -> LxResult<()> {
-    if flags & MAP_HUGETLB != 0 {
-        return Err(LxError::EINVAL);
-    }
-    Ok(())
-}
-
 /// `mmap` of an open of a device a process serves
 /// (`linux_object::fs::devfs::served`): the server's VMO, where the window
 /// starts in it, and whether it is read-only. `None` for any other file.
@@ -2780,6 +2778,7 @@ fn mincore_residency(vmar: &Arc<VmAddressRegion>, addr: usize, pages: usize) -> 
     Ok(residency)
 }
 
+mod hugetlb;
 mod mempolicy;
 mod mseal;
 
@@ -3648,25 +3647,6 @@ mod mmap_flag_tests {
                 kind
             );
         }
-    }
-
-    /// `MAP_HUGETLB` is a known legacy bit, but this kernel has no hugepages:
-    /// it must be refused, not truncated into a normal mapping.
-    #[test]
-    fn hugetlb_is_einval_not_a_silent_normal_mapping() {
-        assert_eq!(mmap_no_hugetlb(0), Ok(()));
-        assert_eq!(mmap_no_hugetlb(MAP_PRIVATE | MMAP_ANONYMOUS), Ok(()));
-        assert_eq!(
-            mmap_no_hugetlb(MAP_PRIVATE | MMAP_ANONYMOUS | MAP_HUGETLB),
-            Err(LxError::EINVAL)
-        );
-        assert_eq!(
-            mmap_no_hugetlb(MAP_SHARED_VALIDATE | MAP_HUGETLB | MAP_HUGE_2MB),
-            Err(LxError::EINVAL)
-        );
-        // Huge-size encodings alone are meaningless without MAP_HUGETLB;
-        // Linux ignores them on a normal mmap, and so do we.
-        assert_eq!(mmap_no_hugetlb(MAP_PRIVATE | MAP_HUGE_2MB), Ok(()));
     }
 }
 

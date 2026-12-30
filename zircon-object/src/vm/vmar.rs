@@ -838,6 +838,25 @@ impl VmAddressRegion {
     /// `max_offset` is an offset into this region, like `min_offset`, and is
     /// clamped to the region's own size, so passing `self.size` means "no
     /// ceiling" and is exactly what [`map_ext_min`](Self::map_ext_min) does.
+    /// A free range of `len` bytes for the caller to place a mapping in,
+    /// starting on a multiple of `align`, between `min_offset` and
+    /// `max_offset` (offsets into this region): where the region would put
+    /// one, as an offset. Huge-page mappings (`MAP_HUGETLB`) need their base
+    /// on a huge page and are mapped in several pieces, so they ask first.
+    /// The range is only still free for as long as nothing else maps; the
+    /// Linux mmap path holds its address-space lock across both calls.
+    pub fn free_offset_aligned(
+        &self,
+        len: usize,
+        align: usize,
+        min_offset: usize,
+        max_offset: usize,
+    ) -> ZxResult<usize> {
+        let guard = self.inner.lock();
+        let inner = guard.as_ref().ok_or(ZxError::BAD_STATE)?;
+        self.determine_offset(inner, None, len, align, min_offset, max_offset)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn map_ext_within(
         &self,

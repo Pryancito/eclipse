@@ -73,6 +73,7 @@ mod tid_top;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
 mod coredump_sysctl;
+mod hugetlb_sysctl;
 mod ipc_sysctl;
 mod locks;
 mod maps;
@@ -2210,7 +2211,10 @@ impl INode for ProcSysVmDirINode {
             "max_map_count" => Ok(PROC_SYS_MAX_MAP_COUNT.clone()),
             "drop_caches" => Ok(PROC_SYS_DROP_CACHES.clone()),
             "mmap_min_addr" => Ok(PROC_SYS_MMAP_MIN_ADDR.clone()),
-            _ => vm_dirty_sysctl::find(name).ok_or(FsError::EntryNotFound),
+            _ => match vm_dirty_sysctl::find(name) {
+                Some(f) => Ok(f),
+                None => hugetlb_sysctl::find(name),
+            },
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2221,7 +2225,10 @@ impl INode for ProcSysVmDirINode {
             3 => Ok("max_map_count".into()),
             4 => Ok("drop_caches".into()),
             5 => Ok("mmap_min_addr".into()),
-            _ => (vm_dirty_sysctl::name(id - 6).map(Into::into)).ok_or(FsError::EntryNotFound),
+            _ => match vm_dirty_sysctl::name(id - 6) {
+                Some(n) => Ok(n.into()),
+                None => hugetlb_sysctl::entry(id - 6 - vm_dirty_sysctl::COUNT),
+            },
         }
     }
 }
@@ -3807,6 +3814,7 @@ fn proc_meminfo_content() -> String {
         .saturating_add(kernel_hal::shrinker::deferred_reclaimable_recent());
     let reserve = kernel_hal::mem::memory_reserve();
     meminfo_text(used, total, kheap_used, kheap_total, cached, reserve)
+        + &hugetlb_sysctl::meminfo_text(crate::hugetlb::counters())
 }
 
 /// The text of `/proc/meminfo` for a given set of counters.

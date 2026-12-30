@@ -46,6 +46,9 @@ const FILES: [Knob; 3] = [
     ),
 ];
 
+/// How many files there are.
+pub(super) const COUNT: usize = FILES.len();
+
 /// The `i`th name.
 pub(super) fn name(i: usize) -> Option<&'static str> {
     FILES.get(i).map(|f| f.0)
