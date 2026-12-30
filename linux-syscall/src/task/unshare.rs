@@ -201,7 +201,7 @@ impl Syscall<'_> {
             let mut copy = now.copied((new_uts, new_ipc, new_cgroup, new_net), &lp.user_ns());
             // `unshare(CLONE_NEWTIME)` moves its children, not the caller.
             if new_time {
-                copy = copy.with_new_time_for_children();
+                copy = copy.with_new_time_for_children(&lp.user_ns());
             }
             if sharing.threads {
                 thread.lock_linux().nsproxy = Some(copy);

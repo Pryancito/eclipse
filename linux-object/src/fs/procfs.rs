@@ -45,6 +45,7 @@ mod hunter_proc;
 #[cfg(test)]
 mod hunter_proc_tests;
 mod id_map;
+mod timens_offsets;
 /// `/proc/interrupts`: each interrupt's count on each CPU.
 mod interrupts;
 mod io;
@@ -1179,7 +1180,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 37] {
+    fn entries() -> [&'static str; 38] {
         [
             ".",
             "..",
@@ -1214,6 +1215,7 @@ impl ProcPidDirINode {
             "uid_map",
             "gid_map",
             "setgroups",
+            "timens_offsets",
             "io",
             "coredump_filter",
             "smaps",
@@ -1395,6 +1397,10 @@ impl INode for ProcPidDirINode {
             })),
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
             "ns" => Ok(Arc::new(ns::NsDir::new(self.pid))),
+            "timens_offsets" => {
+                crate::process::find_task(self.pid as _).ok_or(FsError::EntryNotFound)?;
+                Ok(Arc::new(timens_offsets::TimensOffsetsFile::new(self.pid)))
+            }
             "uid_map" | "gid_map" | "setgroups" => Ok(Arc::new(
                 id_map::IdMapFile::new(self.pid, name).ok_or(FsError::EntryNotFound)?,
             )),
@@ -3678,8 +3684,12 @@ fn proc_uptime_content() -> String {
     // Format: "<uptime_seconds> <idle_seconds>\n". `idle_seconds` is the
     // idle column of `/proc/stat` summed over the CPUs, as Linux sums it
     // (`kstats::idle_ns_total`): the halts plus the time no task claimed.
-    let now = kernel_hal::timer::timer_now().as_nanos() as u64;
-    uptime_text(now, kernel_hal::kstats::idle_ns_total(now))
+    let host = kernel_hal::timer::timer_now();
+    let now = host.as_nanos() as u64;
+    // The uptime on the reader's boot clock, which a time namespace moves
+    // (`timens_add_boottime`); the idle time is the machine's.
+    let up = crate::process::time_ns::from_host(7, host).as_nanos() as u64;
+    uptime_text(up, kernel_hal::kstats::idle_ns_total(now))
 }
 
 /// `/proc/uptime` from its two inputs: nanoseconds up, and nanoseconds
@@ -5705,71 +5715,7 @@ mod stat_file_tests {
 /// `ipcs` walks `/proc/sysvipc/{msg,sem,shm}`; a table that is not there is
 /// a mechanism whose objects nobody can list or clean up.
 #[cfg(test)]
-mod sysvipc_dir_tests {
-    use super::*;
-
-    fn read_all(inode: &Arc<dyn INode>) -> String {
-        let mut buf = alloc::vec![0u8; 4096];
-        let n = inode.read_at(0, &mut buf).unwrap();
-        String::from_utf8(buf[..n].to_vec()).unwrap()
-    }
-
-    #[test]
-    fn the_directory_lists_and_resolves_all_three_tables() {
-        let dir = PROC_SYSVIPC_DIR.clone();
-        let mut names = alloc::vec::Vec::new();
-        let mut i = 0;
-        while let Ok(name) = dir.get_entry(i) {
-            names.push(name);
-            i += 1;
-        }
-        for table in ["msg", "sem", "shm"] {
-            assert!(names.iter().any(|n| n == table), "{} is listed", table);
-            let inode = dir
-                .find(table)
-                .unwrap_or_else(|_| panic!("{} resolves", table));
-            let text = read_all(&inode);
-            assert!(
-                text.starts_with("       key "),
-                "{} reads as a kernel table:\n{}",
-                table,
-                text
-            );
-        }
-        assert!(dir.find("nope").is_err());
-    }
-
-    #[test]
-    fn each_table_has_its_own_inode() {
-        let sem = PROC_SYSVIPC_DIR
-            .find("sem")
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .inode;
-        let shm = PROC_SYSVIPC_DIR
-            .find("shm")
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .inode;
-        let msg = PROC_SYSVIPC_DIR
-            .find("msg")
-            .unwrap()
-            .metadata()
-            .unwrap()
-            .inode;
-        assert!(sem != shm && shm != msg && sem != msg);
-        assert!(
-            read_all(&PROC_SYSVIPC_DIR.find("sem").unwrap()).contains("semid"),
-            "sem is the semaphore table"
-        );
-        assert!(
-            read_all(&PROC_SYSVIPC_DIR.find("shm").unwrap()).contains("shmid"),
-            "shm is the shared-memory table"
-        );
-    }
-}
+mod sysvipc_dir_tests;
 
 #[cfg(test)]
 mod dir_shape_tests {

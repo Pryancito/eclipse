@@ -5,8 +5,8 @@
 //! The UTS, IPC and cgroup namespaces are the calling thread's
 //! (`LinuxThread::nsproxy`), so any thread may join them; the user and
 //! mount namespaces need a process with one thread whose filesystem
-//! context is its own (`CLONE_FS`), as on Linux. The PID namespace sets where the next children go. There is
-//! one network and one time namespace: joining them changes nothing.
+//! context is its own (`CLONE_FS`), as on Linux. The PID namespace sets where the next children go. A time
+//! namespace needs a process of one thread too, and moves the process itself.
 
 use super::*;
 use linux_object::fs::NsRef;
@@ -139,15 +139,20 @@ impl Syscall<'_> {
             }
             NsRef::Time(n) => {
                 // `timens_install`: only a process of one thread, which
-                // then is in it and makes its children there too.
+                // then is in it and makes its children there too, with the
+                // right over the namespace's owner and its own.
                 if threads {
                     return Err(LxError::EUSERS);
                 }
-                if !admin_over(&lp.user_ns()) || !own_admin() {
+                if !admin_over(n.user_ns()) || !own_admin() {
                     return Err(LxError::EPERM);
                 }
                 let mut proxy = lp.nsproxy();
-                proxy.time = n;
+                // `timens_commit`: its clocks run from now on, and the vDSO
+                // follows them.
+                n.freeze();
+                linux_object::vdso::follow_time_ns(&self.zircon_process().vmar(), &n);
+                proxy.time = n.clone();
                 proxy.time_for_children = n;
                 self.thread.lock_linux().nsproxy = None;
                 lp.set_nsproxy(proxy);

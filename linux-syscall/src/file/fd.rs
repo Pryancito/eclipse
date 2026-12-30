@@ -402,7 +402,11 @@ impl Syscall<'_> {
         // `O_RDWR`, as `anon_inode_getfile` is given for every anonymous
         // object but inotify's: it is what `F_GETFL` reports and what the
         // mode of the `/proc/<pid>/fd` link says.
-        let tfd = TimerFd::new(open_flags | OpenFlags::RDWR, clock);
+        let tfd = TimerFd::new_on(
+            open_flags | OpenFlags::RDWR,
+            clock,
+            linux_object::process::time_ns::TimensClock::of(clockid),
+        );
         let fd = self.linux_process().add_file(tfd)?;
         Ok(fd.into())
     }
@@ -456,11 +460,18 @@ impl Syscall<'_> {
                     v.value_ns(),
                     v.interval_ns()
                 );
-                tfd.set_time(
-                    v.value_ns(),
-                    v.interval_ns(),
-                    flags & TFD_TIMER_ABSTIME != 0,
-                );
+                let abs = flags & TFD_TIMER_ABSTIME != 0;
+                let mut value_ns = v.value_ns();
+                // An absolute expiry on a clock a time namespace moves is on
+                // the caller's clock (`timens_ktime_to_host`), and never so
+                // far back that it reads as a disarm.
+                if abs && value_ns != 0 && tfd.timens_clock().is_some() {
+                    let own = core::time::Duration::from_nanos(value_ns);
+                    let host =
+                        linux_object::process::time_ns::current().to_host(tfd.timens_clock(), own);
+                    value_ns = (host.as_nanos() as u64).max(1);
+                }
+                tfd.set_time(value_ns, v.interval_ns(), abs);
                 Ok(())
             },
         )?;

@@ -69,8 +69,7 @@ pub enum NsRef {
     Pid(Arc<crate::process::PidNamespace>),
     User(Arc<crate::process::UserNamespace>),
     Uts(Arc<crate::uname::UtsNamespace>),
-    /// A time namespace, which is only its number here.
-    Time(u64),
+    Time(Arc<crate::process::time_ns::TimeNamespace>),
 }
 
 impl NsRef {
@@ -97,7 +96,7 @@ impl NsRef {
             NsRef::Pid(ns) => ns.inum(),
             NsRef::User(ns) => ns.inum(),
             NsRef::Uts(ns) => ns.inum(),
-            NsRef::Time(n) => *n,
+            NsRef::Time(ns) => ns.inum(),
         }
     }
 }
@@ -123,7 +122,7 @@ pub fn namespaces_of(pid: u64) -> Option<alloc::vec::Vec<NsRef>> {
         NsRef::Pid(lp.pid_ns().clone()),
         NsRef::User(lp.user_ns()),
         NsRef::Uts(proxy.uts),
-        NsRef::Time(proxy.time),
+        NsRef::Time(proxy.time.clone()),
         NsRef::Time(proxy.time_for_children),
     ])
 }

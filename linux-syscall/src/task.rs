@@ -1197,7 +1197,7 @@ impl Syscall<'_> {
                 // `copy_time_ns`: the child's own, as it is forked into
                 // the one for children (`timens_on_fork`).
                 Some(if clone_flags.contains(CloneFlags::NEWTIME) {
-                    copy.with_new_time_for_children()
+                    copy.with_new_time_for_children(&in_ns)
                 } else {
                     copy
                 })

@@ -222,6 +222,7 @@ fn a_cpu_timer(owner: KoID, clock: CpuClock, notify: TimerNotify) -> usize {
             owner,
             notify,
             clock: PosixTimerClock::Cpu(clock),
+            timens: None,
             interval: Duration::ZERO,
             next: Duration::ZERO,
             generation: 0,
