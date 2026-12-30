@@ -342,7 +342,7 @@ pub use handle_fd::HandleFd;
 pub use inotify::{inotify_mask_contradiction, inotify_watch_lookup, Inotify, WatchLookup};
 pub use memfd::*;
 pub use mnt_ns::{MountNamespace, NsCopy};
-pub use perf::{sample_user as perf_sample_user, PerfEvent};
+pub use perf::{sample_user as perf_sample_user, PerfEvent, UprobeFile};
 pub use pidfd::{PidFd, PIDFD_THREAD};
 pub use pipe::{FifoPartner, Pipe, PIPE_BUF, PIPE_DEFAULT_CAPACITY};
 pub use rcore_fs::vfs::{self, PollStatus};

@@ -1851,6 +1851,10 @@ async fn run_user(thread: CurrentThread) {
         ptrace_stops::exit_event(&thread).await;
     }
     ptrace_stops::exited(&thread);
+    // The returns its uretprobes were waiting for will not come.
+    if linux_object::uprobe::any() {
+        linux_object::uprobe::thread_exited(&thread.proc().vmar(), thread.id());
+    }
     // And the children it forked are told, as `exit_linux` tells them: a
     // thread killed by a sibling's `execve` (`de_thread`) never passes
     // through `exit_linux`, and its children's `PR_SET_PDEATHSIG` was lost.
@@ -2936,6 +2940,13 @@ async fn handle_user_trap(
             return vsyscall::emulate(thread, ctx, vaddr).await;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if let TrapReason::SoftwareBreakpoint = reason {
+        if uprobe_trap::hit(thread, &mut ctx) {
+            thread.put_context(ctx);
+            return Ok(None);
+        }
+    }
     if let TrapReason::Syscall = reason {
         let num = syscall_num(&ctx);
         let args = syscall_args(&ctx);
@@ -3783,6 +3794,8 @@ mod coredump;
 mod ptrace_stops;
 #[cfg(target_arch = "x86_64")]
 mod sigframe32;
+#[cfg(target_arch = "x86_64")]
+mod uprobe_trap;
 #[cfg(target_arch = "x86_64")]
 mod vsyscall;
 
