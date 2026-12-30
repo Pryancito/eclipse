@@ -11,8 +11,9 @@
 //! test that needs it runs, and fails if it is not true. So every line below
 //! names what backs it, and what Eclipse has in part only (keys without
 //! `add_key`, cgroup limits that are kept but not enforced, `swapon` with no
-//! swap) is left out, which is "not set" to whoever reads it. A feature that
-//! lands adds its line here with it.
+//! swap, time namespaces with no `timens_offsets`) is left out, which is
+//! "not set" to whoever reads it. A feature that lands adds its line here
+//! with it.
 //!
 //! Every option is built in (`=y`): Eclipse has no modules.
 
@@ -55,7 +56,6 @@ const COMMON: &[(&str, &str)] = &[
     ("CONFIG_USER_NS", "CLONE_NEWUSER"),
     ("CONFIG_PID_NS", "CLONE_NEWPID"),
     ("CONFIG_NET_NS", "CLONE_NEWNET (net/netns.rs)"),
-    ("CONFIG_TIME_NS", "CLONE_NEWTIME"),
     ("CONFIG_CGROUPS", "cgroup2 (linux-object cgroup)"),
     ("CONFIG_CGROUP_PIDS", "pids.max"),
     ("CONFIG_SECCOMP", "seccomp, PR_SET_SECCOMP"),
@@ -228,6 +228,8 @@ mod tests {
             "CONFIG_NUMA=",
             "CONFIG_MODULES=",
             "CONFIG_CHECKPOINT_RESTORE=",
+            // CLONE_NEWTIME without /proc/<pid>/timens_offsets.
+            "CONFIG_TIME_NS=",
         ] {
             assert!(!t.contains(absent), "{}", absent);
         }

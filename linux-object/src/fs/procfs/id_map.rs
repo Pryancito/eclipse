@@ -81,6 +81,14 @@ impl INode for IdMapFile {
         Ok(n)
     }
 
+    /// `O_TRUNC` of `fopen(path, "w")`, which is how LTP's `SAFE_FILE_PRINTF`
+    /// and most programs write a map: in Linux `proc_setattr` takes the size
+    /// change and does nothing with it. The default (`ENOSYS`) failed the
+    /// open, and every test that maps ids in a new user namespace with it.
+    fn resize(&self, _len: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Only from the start, all of it in one `write` (`map_write` refuses a
     /// write at an offset with `EINVAL`).
     fn write_at(&self, offset: usize, buf: &[u8]) -> Result<usize> {
