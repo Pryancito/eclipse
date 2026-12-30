@@ -483,7 +483,7 @@ impl Syscall<'_> {
                         Some(res) => res,
                         None => file_like.write(chunk),
                     },
-                    None => file_like.write(chunk),
+                    None => linux_object::net::tun::write(&file_like, chunk).await,
                 },
             };
             let res = res.inspect_err(|&e| {
@@ -827,7 +827,7 @@ impl Syscall<'_> {
                     Some(res) => res,
                     None => file_like.write(&buf[..n]),
                 },
-                None => file_like.write(&buf[..n]),
+                None => linux_object::net::tun::write(&file_like, &buf[..n]).await,
             };
             match res {
                 Ok(w) => {

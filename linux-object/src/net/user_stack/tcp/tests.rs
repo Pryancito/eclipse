@@ -660,8 +660,9 @@ fn a_listener_hands_out_the_connections_the_stack_numbers() {
     }
 
     // The connection goes on after the listener, and has its port
-    // for as long: the one nobody accepted is closed.
+    // for as long: the one nobody accepted is reset.
     drop(l);
+    assert_eq!(stack.told(), Some(sockopt_message(two, 1, 13, 0)));
     assert_eq!(stack.told(), Some(close_message(two)));
     assert_eq!(stack.told(), Some(close_message(sock)));
     assert_eq!(stack.told(), None);
@@ -1719,6 +1720,7 @@ fn shutdown_closes_a_side_and_stops_a_listener() {
     assert_eq!(stack.told(), None);
     assert_eq!(Socket::shutdown(&l, 0), Ok(0));
     assert!(!Socket::is_listening(&l));
+    assert_eq!(stack.told(), Some(sockopt_message(waiting, 1, 13, 0)));
     assert_eq!(stack.told(), Some(close_message(waiting)));
     assert_eq!(stack.told(), Some(close_message(sock)));
     assert_eq!(accept(&l).err(), Some(LxError::EINVAL));
@@ -2214,4 +2216,39 @@ fn a_large_piece_is_not_kept_once_read() {
     assert_eq!(inner.copy_out(&mut buf, true), big.len());
     assert_eq!(buf, big);
     assert!(inner.spare.is_none());
+}
+
+#[test]
+fn a_connect_to_af_unspec_resets_the_connection_and_leaves_a_new_socket() {
+    let _lock = LOCK.lock();
+    let stack = stack();
+    let (s, sock) = connected(&stack, 1000);
+    let port = ip(Socket::endpoint(&s).unwrap()).port;
+    assert_eq!(Socket::disconnect(&s), Ok(0));
+    assert_eq!(stack.told(), Some(sockopt_message(sock, 1, 13, 0)));
+    assert_eq!(stack.told(), Some(close_message(sock)));
+    assert_eq!(stack.told(), None);
+    assert!(Socket::remote_endpoint(&s).is_none());
+    // Its port was the connect's: free again.
+    let other = stream(&stack);
+    assert_eq!(Socket::bind(&other, any(port)), Ok(0));
+    drop(other);
+    while stack.told().is_some() {}
+    // And it connects again, as a new socket would.
+    assert_eq!(connect(&s, at(HOST, 80)), Err(LxError::EINPROGRESS));
+    let (op, again) = parse_header(&stack.told().unwrap()).unwrap();
+    assert_eq!((op, again), (OP_CONNECT, sock));
+    events(&stack, &[(sock, EV_CONNECTED, 1000, &[])]);
+    assert_eq!(connect(&s, at(HOST, 80)), Err(LxError::EISCONN));
+
+    // A port bind asked for by number stays.
+    let b = stream(&stack);
+    assert_eq!(Socket::bind(&b, any(40123)), Ok(0));
+    assert_eq!(connect(&b, at(HOST, 80)), Err(LxError::EINPROGRESS));
+    let (_, bs) = parse_header(&stack.told().unwrap()).unwrap();
+    events(&stack, &[(bs, EV_CONNECTED, 1000, &[])]);
+    assert_eq!(Socket::disconnect(&b), Ok(0));
+    assert_eq!(ip(Socket::endpoint(&b).unwrap()).port, 40123);
+    // A new socket has nothing to disconnect.
+    assert_eq!(Socket::disconnect(&stream(&stack)), Ok(0));
 }

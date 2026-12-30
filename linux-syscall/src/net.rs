@@ -45,6 +45,9 @@ mod unix_oob_tests;
 use hunter::firewall::Direction as NetDirection;
 
 const MSG_DONTWAIT: usize = 0x40;
+/// `MSG_FASTOPEN`: a TCP send that opens the connection, with its data in
+/// the SYN.
+const MSG_FASTOPEN: usize = 0x2000_0000;
 /// `MSG_OOB`: out-of-band data.
 const MSG_OOB: usize = 0x1;
 /// `MSG_WAITFORONE`: `recvmmsg` stops waiting once one datagram is in.
@@ -1453,6 +1456,43 @@ impl Syscall<'_> {
         }
     }
 
+    /// [`send_all`](Self::send_all), after what a send that opens a TCP
+    /// connection does first ([`Socket::fastopen_send`]): a blocking one
+    /// sends what its SYN did not carry as any send.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_opening(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        data: &[u8],
+        endpoint: Option<Endpoint>,
+        mode: SendMode,
+        flags: usize,
+        fds: &mut Vec<Arc<dyn FileLike>>,
+        creds: Option<[u8; 12]>,
+    ) -> SysResult {
+        let socket = file_like.as_socket()?;
+        let fastopen = flags & MSG_FASTOPEN != 0;
+        if let Some(first) = socket
+            .fastopen_send(data, endpoint.clone(), fastopen, !mode.wait)
+            .await
+        {
+            let n = first?;
+            if !mode.wait || n >= data.len() {
+                return Ok(n);
+            }
+            return match self
+                .send_all(file_like, &data[n..], endpoint, mode, fds, creds)
+                .await
+            {
+                Ok(m) => Ok(n + m),
+                Err(_) if n > 0 => Ok(n),
+                Err(e) => Err(e),
+            };
+        }
+        self.send_all(file_like, data, endpoint, mode, fds, creds)
+            .await
+    }
+
     /// Wait until `need` more bytes may go into `socket` without blocking:
     /// its own wait if it has one, `POLLOUT` otherwise.
     async fn wait_room(
@@ -1508,6 +1548,15 @@ impl Syscall<'_> {
         );
         // `__sys_sendto`: the fd before the address.
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
+        // `tcp_sendmsg_fastopen`: no Fast Open to nowhere in particular.
+        if flags & MSG_FASTOPEN != 0 && !dest_addr.is_null() && addrlen >= size_of::<u16>() {
+            let sa = read_sockaddr(dest_addr.as_addr(), addrlen)?;
+            #[allow(unsafe_code)]
+            let family = unsafe { sa.family };
+            if family == AF_UNSPEC && file_like.as_socket()?.is_tcp() {
+                return Err(LxError::EOPNOTSUPP);
+            }
+        }
         let endpoint = if dest_addr.is_null() {
             None
         } else {
@@ -1530,7 +1579,15 @@ impl Syscall<'_> {
         // it). Fallible: `len` is the caller's.
         let data = buf.read_array(len)?;
         let written = self
-            .send_all(&file_like, &data, endpoint, mode, &mut Vec::new(), None)
+            .send_opening(
+                &file_like,
+                &data,
+                endpoint,
+                mode,
+                flags,
+                &mut Vec::new(),
+                None,
+            )
             .await?;
         Ok(written)
     }
@@ -1767,11 +1824,12 @@ impl Syscall<'_> {
         // SCM_RIGHTS fails the whole `sendmsg` with `EINVAL`.
         let mode = self.send_mode_for(&file_like, flags);
         let mut sent = self
-            .send_all(
+            .send_opening(
                 &file_like,
                 &data,
                 endpoint.clone(),
                 mode,
+                flags,
                 &mut passed_fds,
                 creds,
             )

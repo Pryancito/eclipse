@@ -2030,6 +2030,22 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     /// connection be fresh: a socket whose connection is somewhere else
     /// asks for it, and waits a little for the answer.
     async fn tcp_refresh(&self) {}
+    /// A send of TCP that opens the connection (`tcp_sendmsg_fastopen`):
+    /// one with `MSG_FASTOPEN` (`fastopen`), or the first of a socket
+    /// whose `TCP_FASTOPEN_CONNECT` connect waits for it. `Some` with how
+    /// many of `data` the SYN carries, a blocking one once the connection
+    /// is made (the caller sends the rest as any send), or with the error;
+    /// `None` for a send that is no such thing, which the caller makes as
+    /// any. `nonblock` is `MSG_DONTWAIT` or `O_NONBLOCK`.
+    async fn fastopen_send(
+        &self,
+        _data: &[u8],
+        _to: Option<Endpoint>,
+        _fastopen: bool,
+        _nonblock: bool,
+    ) -> Option<SysResult> {
+        None
+    }
     /// `getsockopt(IP_HDRINCL)`: whether the caller supplies the IPv4 header.
     /// Default false; raw AF_INET overrides.
     fn ip_hdrincl(&self) -> bool {

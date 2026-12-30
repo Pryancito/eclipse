@@ -182,6 +182,11 @@ struct State {
     tx_busy: u32,
     /// Frames lost here: no room in the backlog.
     dropped: u64,
+    /// Frames handed to the borrower, and how many of them it was done
+    /// with when it last came for more (a borrower's turn carries what it
+    /// was given before it asks again).
+    handed: u64,
+    done_with: u64,
 }
 
 /// What a loan needs of the card that is lent.
@@ -302,6 +307,8 @@ impl LentCard {
                 tx_done: VecDeque::new(),
                 tx_busy: 0,
                 dropped: 0,
+                handed: 0,
+                done_with: 0,
             }),
             sending: AtomicBool::new(false),
             owed: AtomicBool::new(false),
@@ -465,6 +472,7 @@ impl LentCard {
             if let Some(slot) = state.rx_free.pop() {
                 state.rx_held[slot as usize] = true;
                 let frame = state.incoming.pop_front().expect("not empty");
+                state.handed += 1;
                 return Some(Answer::Frame(slot, frame));
             }
         }
@@ -557,6 +565,13 @@ impl FrameTaker for Taker {
         if let Some(lent) = self.lent() {
             lent.interrupted();
         }
+    }
+
+    fn idle(&self) -> bool {
+        self.lent().is_none_or(|lent| {
+            let state = lent.state.lock();
+            state.incoming.is_empty() && state.done_with == state.handed
+        })
     }
 }
 
@@ -817,6 +832,10 @@ impl Turn {
     /// there is once there is something.
     pub(super) async fn wait_then_answer(self) -> ZxResult {
         let frames = self.flags & LENT_FRAMES != 0;
+        {
+            let mut state = self.card.state.lock();
+            state.done_with = state.handed;
+        }
         // The borrower keeps what it has to send a moment, for a program's
         // answer to go with it: it sleeps no longer than that.
         let until = match (self.flags >> LENT_LIMIT_SHIFT) as u64 {

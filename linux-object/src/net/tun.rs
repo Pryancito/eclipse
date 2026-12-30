@@ -1348,3 +1348,35 @@ mod tests {
         assert!(tun.set_mtu(65536).is_err());
     }
 }
+
+/// `write(2)` on `file`: a frame written to a TUN or TAP card that a stack
+/// process borrows is done with, as it is when the stack is the kernel's,
+/// once the call returns. The stack has done first what was said to it
+/// before (a `listen`, a knob), and then the frame and what it made: the
+/// events it says of sockets are in when the next system call looks. A
+/// program that injects packets (packetdrill) sees what it would see on
+/// Linux, in order. Any other file is written as ever.
+pub async fn write(file: &Arc<dyn FileLike>, buf: &[u8]) -> LxResult<usize> {
+    let Some(tun) = file.downcast_ref::<TunFile>() else {
+        return file.write(buf);
+    };
+    let taker = tun.card().and_then(|card| card.lent.taker());
+    let Some(taker) = taker else {
+        return file.write(buf);
+    };
+    crate::net::user_stack::fence().await;
+    let wrote = file.write(buf)?;
+    for tries in 0..=500 {
+        if taker.idle() {
+            break;
+        }
+        if tries == 500 {
+            log::warn!("tun: the stack was not done with a frame after 50 ms");
+            break;
+        }
+        let at = kernel_hal::timer::timer_now() + core::time::Duration::from_micros(100);
+        kernel_hal::thread::sleep_until(at).await;
+    }
+    crate::net::user_stack::fence().await;
+    Ok(wrote)
+}
