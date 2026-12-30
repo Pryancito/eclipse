@@ -360,6 +360,27 @@ impl Lapic {
 
     /// `IA32_APIC_BASE` changed to `base` (already checked): entering
     /// x2APIC mode moves the ID to its 32-bit form and fixes the LDR.
+    /// A performance counter overflowed (the virtual PMU's PMI): deliver
+    /// LVTPC as fixed or NMI, unless masked. On delivery the mask bit is
+    /// set, as Intel's hardware does (KVM's `kvm_apic_local_deliver`): the
+    /// guest's handler unmasks it. `true`: something to inject.
+    pub fn perf_irq(&mut self) -> bool {
+        let lvt = self.regs[r(reg::LVT_PERF)];
+        if !self.hw_enabled() || lvt & (1 << 16) != 0 {
+            return false;
+        }
+        let raised = match ((lvt >> 8) & 7) as u8 {
+            mode::FIXED => self.set_irq(lvt as u8, false),
+            mode::NMI => {
+                self.queue_nmi();
+                true
+            }
+            _ => false,
+        };
+        self.regs[r(reg::LVT_PERF)] |= 1 << 16;
+        raised
+    }
+
     /// Another NMI arrived.
     pub fn queue_nmi(&mut self) {
         self.nmi = (self.nmi + 1).min(2);
@@ -903,6 +924,22 @@ mod tests {
             l.queue_nmi();
         }
         assert_eq!(l.nmi, 2);
+    }
+
+    #[test]
+    fn perf_irq_delivers_lvtpc_once_then_masks_it() {
+        let mut l = enabled(0);
+        // Masked at reset: nothing.
+        assert!(!l.perf_irq());
+        l.write(reg::LVT_PERF, 0x33, 0);
+        assert!(l.perf_irq());
+        assert_eq!(l.deliverable(), Some(0x33));
+        assert_ne!(l.read(reg::LVT_PERF, 0) & (1 << 16), 0, "masked after");
+        assert!(!l.perf_irq());
+        // NMI mode.
+        l.write(reg::LVT_PERF, (mode::NMI as u32) << 8, 0);
+        assert!(l.perf_irq());
+        assert_eq!(l.nmi, 1);
     }
 
     #[test]
