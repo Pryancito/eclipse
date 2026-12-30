@@ -1609,8 +1609,7 @@ impl Syscall<'_> {
         let msg_dontwait = matches!(
             opcode,
             op::SEND | op::RECV | op::SENDMSG | op::RECVMSG | op::SEND_ZC | op::SENDMSG_ZC
-        )
-            && sqe.op_flags() as usize & MSG_DONTWAIT != 0;
+        ) && sqe.op_flags() as usize & MSG_DONTWAIT != 0;
         let dir = match opcode {
             op::READ | op::READV | op::READ_FIXED | op::RECV | op::RECVMSG | op::ACCEPT => {
                 PollEvents::IN
@@ -1708,13 +1707,17 @@ impl Syscall<'_> {
             }
             break r;
         };
-        let stream = req.file.as_ref().and_then(|f| f.as_socket().ok()).is_some_and(|s| {
-            matches!(
-                s.socket_type(),
-                Some(linux_object::net::SocketType::SOCK_STREAM)
-                    | Some(linux_object::net::SocketType::SOCK_SEQPACKET)
-            )
-        });
+        let stream = req
+            .file
+            .as_ref()
+            .and_then(|f| f.as_socket().ok())
+            .is_some_and(|s| {
+                matches!(
+                    s.socket_type(),
+                    Some(linux_object::net::SocketType::SOCK_STREAM)
+                        | Some(linux_object::net::SocketType::SOCK_SEQPACKET)
+                )
+            });
         let waitall = flags & MSG_WAITALL != 0 && stream;
         match r {
             Err(LxError::EAGAIN) if inline && !user_dontwait => None,
@@ -2049,11 +2052,7 @@ impl Syscall<'_> {
                 if rflags & IORING_RECVSEND_FIXED_BUF == 0 && sqe.buf_index() != 0 {
                     return Issued::Done(neg(LxError::EINVAL), 0);
                 }
-                if !req
-                    .file
-                    .as_ref()
-                    .is_some_and(|f| f.as_socket().is_ok())
-                {
+                if !req.file.as_ref().is_some_and(|f| f.as_socket().is_ok()) {
                     return Issued::Done(neg(LxError::ENOTSOCK), 0);
                 }
                 if rflags & IORING_RECVSEND_FIXED_BUF != 0 {
@@ -2791,6 +2790,16 @@ impl Syscall<'_> {
         let h = linux_object::net::MsgHdr::from_parts(name, nl as u32, 0, 0, ctl, cl, 0);
         let iovs = kernel_hal::user::IoVecs::single(buf + hdr, len - hdr);
         let mut rec = [0usize; 3];
+        // `payloadlen` is a datagram's whole length, past what fits: the
+        // receive is asked with `MSG_TRUNC`, as `io_recvmsg_multishot` does.
+        // A stream's would throw its bytes away.
+        let dgram = self
+            .linux_process()
+            .get_file_like(fd)
+            .ok()
+            .and_then(|f| f.as_socket().ok().map(|s| s.socket_type()))
+            .is_some_and(|t| !matches!(t, Some(linux_object::net::SocketType::SOCK_STREAM)));
+        let flags = if dgram { flags | 0x20 } else { flags };
         let n = self
             .recvmsg_into(fd.into(), None, h, iovs, flags, &mut rec)
             .await?;
@@ -3926,8 +3935,18 @@ impl Syscall<'_> {
         if ring.buffers.lock().len() != 0 && flags & DST_REPLACE == 0 {
             return Err(LxError::EBUSY);
         }
-        let src = ring_of(self.linux_process(), src_fd as usize, flags & SRC_REGISTERED != 0)
-            .map_err(|e| if e == LxError::EINVAL && flags & SRC_REGISTERED == 0 { LxError::EBADF } else { e })?;
+        let src = ring_of(
+            self.linux_process(),
+            src_fd as usize,
+            flags & SRC_REGISTERED != 0,
+        )
+        .map_err(|e| {
+            if e == LxError::EINVAL && flags & SRC_REGISTERED == 0 {
+                LxError::EBADF
+            } else {
+                e
+            }
+        })?;
         let from: Vec<FixedBuf> = src.ring.buffers.lock().clone();
         if n == 0 && (dst_off != 0 || src_off != 0) {
             return Err(LxError::EINVAL);
@@ -3955,7 +3974,9 @@ impl Syscall<'_> {
         }
         let size = (end as usize).max(b.len());
         let mut table = b.clone();
-        table.try_reserve(size - table.len()).map_err(|_| LxError::ENOMEM)?;
+        table
+            .try_reserve(size - table.len())
+            .map_err(|_| LxError::ENOMEM)?;
         table.resize(size, FixedBuf::default());
         for i in 0..n as usize {
             table[dst_off as usize + i] = from[src_off as usize + i];
@@ -4341,6 +4362,9 @@ fn register_buf_ring(ring: &Arc<Ring>, arg: usize, nr: u32) -> SysResult {
         if addr % 4096 != 0 {
             return Err(LxError::EINVAL);
         }
+        // Linux pins the ring's pages here: memory that is not there is
+        // `EFAULT` now, not at the first use.
+        UserInPtr::<u8>::from(addr as usize).read_array(entries as usize * 16)?;
         BufMem::User(addr)
     };
     // A group of classic buffers with some left is in use; an empty one
@@ -4570,8 +4594,18 @@ fn commit_bundle(ring: &Ring, picks: &[Pick], used: usize) -> (u32, bool) {
             let Ok((addr, len, _)) = b.get(at) else {
                 break;
             };
-            if (take as u32) < len {
-                let _ = b.set(at, addr + take as u64, len - take as u32);
+            // What a use takes is rounded up to `inc_align`, and a rest
+            // under `min_left` is not kept, as in `commit_buffer`.
+            let mut take = take as u32;
+            if b.inc_align > 1 && take > 0 {
+                take = take
+                    .div_ceil(b.inc_align)
+                    .saturating_mul(b.inc_align)
+                    .min(len);
+            }
+            let rest = len - take;
+            if take == 0 || (rest > 0 && rest >= b.min_left) {
+                let _ = b.set(at, addr + take as u64, rest);
                 b.head = at;
                 f |= IORING_CQE_F_BUF_MORE;
                 break;

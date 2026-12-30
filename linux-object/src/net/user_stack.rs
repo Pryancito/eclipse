@@ -1338,7 +1338,7 @@ impl Shared {
     /// The next datagram, taken off the queue or only looked at, as a
     /// socket of that family says who sent it.
     async fn receive(&self, data: &mut [u8], take: bool) -> (SysResult, Endpoint) {
-        self.receive_now(data, take, false).await
+        self.receive_now(data, take, false, false).await
     }
 
     /// [`receive`](Self::receive), not waiting when `dontwait`
@@ -1348,6 +1348,7 @@ impl Shared {
         data: &mut [u8],
         take: bool,
         dontwait: bool,
+        trunc: bool,
     ) -> (SysResult, Endpoint) {
         let nobody = || Endpoint::Ip(IpEndpoint::UNSPECIFIED);
         let mut until = Until::default();
@@ -1384,6 +1385,8 @@ impl Shared {
                     if inner.queue.is_empty() && !inner.read_closed {
                         self.bus.lock().clear(Event::READABLE);
                     }
+                    // `MSG_TRUNC` asked: the datagram's whole length.
+                    let n = if trunc { len } else { n };
                     return (Ok(n), Endpoint::Ip(shown(self.takes(), from)));
                 }
                 // `__skb_recv_datagram`: one that does not wait is told to
@@ -3408,7 +3411,7 @@ impl Socket for ServedUdpSocket {
     ) -> (SysResult, Endpoint, Vec<Arc<dyn FileLike>>) {
         let (read, from) = self
             .shared
-            .receive_now(data, !flags.peek, flags.dontwait)
+            .receive_now(data, !flags.peek, flags.dontwait, flags.trunc)
             .await;
         (read, from, Vec::new())
     }
