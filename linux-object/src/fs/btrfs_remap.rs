@@ -18,7 +18,7 @@ use rcore_fs::vfs::{FileType, INode};
 
 use super::btrfs_mount::{btrfs_of, BtrfsMountFs};
 use super::eclipsefs_ioctl::FsIoctlContext;
-use super::file::{cache_flush, cache_reload, cache_truncate};
+use super::file::{cache_flush, cache_grew, cache_reload, cache_truncate};
 use super::{File, FileLike, FICLONE, FICLONERANGE, FIDEDUPERANGE};
 use crate::error::{LxError, LxResult};
 
@@ -211,13 +211,16 @@ fn clone(
         return Err(LxError::EINVAL);
     }
     dst.may_change()?;
+    // Not for a dedupe, which leaves the data as it was.
+    super::setid::remove_privs_by_current(&dst.inode);
     cache_flush(&src.inode, src_off as usize, len_or_all(len));
     cache_flush(&dst.inode, dst_off as usize, len_or_all(len));
+    let old = size_of(&dst.inode);
     let n = dst
         .fs
         .remap(src.ino, src_off, dst.ino, dst_off, len, false)?
         .unwrap_or(0);
-    reload(&dst.inode, dst_off, n);
+    reload(&dst.inode, dst_off, n, old);
     Ok(0)
 }
 
@@ -322,11 +325,12 @@ fn dedupe_one(
     }
     dst.may_change()?;
     cache_flush(&dst.inode, dst_off as usize, len as usize);
+    let old = size_of(&dst.inode);
     let n = dst
         .fs
         .remap(src.ino, src_off, dst.ino, dst_off, len, true)?;
     if let Some(n) = n {
-        reload(&dst.inode, dst_off, n);
+        reload(&dst.inode, dst_off, n, old);
     }
     Ok(n)
 }
@@ -363,12 +367,14 @@ pub fn btrfs_copy_reflink(
     if n == 0 || (s.ino == d.ino && src_off < dst_off + n && dst_off < src_off + n) {
         return None;
     }
+    super::setid::remove_privs_by_current(&d.inode);
     cache_flush(&s.inode, src_off as usize, n as usize);
     cache_flush(&d.inode, dst_off as usize, n as usize);
+    let old = size_of(&d.inode);
     let done =
         d.fs.remap(s.ino, src_off, d.ino, dst_off, n, false)
             .ok()??;
-    reload(&d.inode, dst_off, done);
+    reload(&d.inode, dst_off, done, old);
     Some(Ok(done))
 }
 
@@ -444,7 +450,9 @@ pub fn btrfs_zero(file: &File, offset: u64, len: u64) -> Option<LxResult<()>> {
     let side = Side::of(file)?;
     Some((|| {
         cache_flush(&side.inode, offset as usize, len as usize);
+        let old = size_of(&side.inode);
         side.fs.zero(side.ino, offset, len)?;
+        cache_grew(&side.inode, old);
         cache_reload(&side.inode, offset as usize, len as usize);
         Ok(())
     })())
@@ -458,9 +466,17 @@ fn len_or_all(len: u64) -> usize {
     }
 }
 
+/// The length of `inode` before a remap; past every size when unknown, so
+/// nothing reads as grown.
+fn size_of(inode: &Arc<dyn INode>) -> usize {
+    inode.metadata().map_or(usize::MAX, |m| m.size)
+}
+
 /// Read the destination's cached pages of `[off, off + n)` again (to the
-/// end of the sector, which the clone also replaced).
-fn reload(inode: &Arc<dyn INode>, off: u64, n: u64) {
+/// end of the sector, which the clone also replaced), and zero the cache
+/// past `old`, its length before, if the clone made it longer.
+fn reload(inode: &Arc<dyn INode>, off: u64, n: u64, old: usize) {
+    cache_grew(inode, old);
     cache_reload(
         inode,
         off as usize,

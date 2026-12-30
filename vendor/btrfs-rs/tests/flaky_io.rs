@@ -221,3 +221,69 @@ fn transient_write_failure_reproduces_eio() {
     );
     assert_eq!(flaky.injected(), 1);
 }
+
+/// dm-error: every write fails while `broken` is set, and nothing reaches
+/// the medium.
+struct Broken {
+    inner: Arc<dyn BlockDevice>,
+    broken: std::sync::atomic::AtomicBool,
+}
+
+impl BlockDevice for Broken {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<()> {
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(Error::Io);
+        }
+        self.inner.write_at(offset, buf)
+    }
+    fn sync(&self) -> Result<()> {
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(Error::Io);
+        }
+        self.inner.sync()
+    }
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+}
+
+/// xfstests generic/329: a write over a reflinked (shared) range that the
+/// device refuses leaves the file as it was, once the device works again
+/// and the volume is mounted afresh.
+#[test]
+fn a_refused_write_over_a_shared_range_leaves_the_file_as_it_was() {
+    let mem = MemDev::new(256 * 1024 * 1024);
+    mkfs::format(&*mem, &opts()).unwrap();
+    let dev = Arc::new(Broken {
+        inner: mem.clone(),
+        broken: false.into(),
+    });
+    let len = 4usize << 20;
+    let mut want = vec![0x61u8; len];
+    {
+        let mut fs = Btrfs::mount(dev.clone(), false).unwrap();
+        let root = fs.root_ino();
+        let a = fs.create(root, "file1", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(a, 0, &want).unwrap();
+        let b = fs.create(root, "file2", FileKind::Regular, 0o644, 0).unwrap();
+        fs.clone_range(a, 0, b, 0, 0).unwrap();
+        fs.write(b, 1 << 20, &[0x63]).unwrap();
+        fs.sync().unwrap();
+        dev.broken.store(true, Ordering::Relaxed);
+        for off in (0..len).step_by(1 << 20) {
+            assert!(fs.write(b, off as u64, &vec![0x62u8; 1 << 20]).is_err());
+        }
+        dev.broken.store(false, Ordering::Relaxed);
+        let _ = fs.sync();
+    }
+    want[1 << 20] = 0x63;
+    let mut fs = Btrfs::mount(dev.clone(), false).unwrap();
+    let root = fs.root_ino();
+    let b = fs.lookup(root, "file2").unwrap();
+    let mut got = vec![0u8; len];
+    assert_eq!(fs.read(b, 0, &mut got).unwrap(), len);
+    assert!(got == want, "file2 changed under a write the device refused");
+}

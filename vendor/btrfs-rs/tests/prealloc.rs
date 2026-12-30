@@ -547,3 +547,34 @@ fn fallocate_over_speculative_room_makes_it_preallocated() {
         }
     });
 }
+
+#[test]
+fn room_kept_past_the_end_survives_a_write_and_a_remount() {
+    // xfstests generic/677: two `falloc -k` past the end, a sync, a write of
+    // the first block and an fsync; both stretches are still unwritten room.
+    each_layout("keep677", |fs, img| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "foo", FileKind::Regular, 0o644, 0).unwrap();
+        let blk = vec![0xcdu8; 4096];
+        for i in 0..(16u64 << 20) / 4096 {
+            fs.write(a, i * 4096, &blk).unwrap();
+        }
+        fs.fallocate(a, 16 << 20, 1 << 20, true).unwrap();
+        fs.fallocate(a, 20 << 20, 1 << 20, true).unwrap();
+        fs.sync().unwrap();
+        fs.write(a, 0, &blk).unwrap();
+        fs.sync().unwrap();
+        let want = |fs: &mut Btrfs| {
+            let k = kinds(fs, a);
+            let pre: Vec<_> = k.iter().filter(|e| e.2).map(|e| (e.0, e.1)).collect();
+            assert_eq!(
+                pre.iter().map(|e| e.1).sum::<u64>(),
+                2 << 20,
+                "room past the end: {k:x?}"
+            );
+        };
+        want(fs);
+        drop(std::mem::replace(fs, mount(img)));
+        want(fs);
+    });
+}
