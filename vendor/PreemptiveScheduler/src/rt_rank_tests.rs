@@ -45,7 +45,11 @@ fn the_budget_is_950_ms_of_each_second() {
         now += 4_000_000;
         ran += 4_000_000;
     }
-    assert!(u >= RT_RUNTIME_NS && u < RT_RUNTIME_NS + 4_000_000, "used {}", u);
+    assert!(
+        u >= RT_RUNTIME_NS && u < RT_RUNTIME_NS + 4_000_000,
+        "used {}",
+        u
+    );
     assert!(ran >= RT_RUNTIME_NS && ran < RT_RUNTIME_NS + 8_000_000);
     // The next period starts afresh.
     let (_, u2, _, spent) = rt_account(w, u, l, w + RT_PERIOD_NS);
@@ -72,7 +76,10 @@ fn a_woken_rank_is_kept_until_the_request_is_taken() {
     clear_woken(cpu);
     assert!(!woken_rank_above(RANK_IDLE));
     note_woken(cpu, RANK_NORMAL);
-    assert!(!woken_rank_above(RANK_IDLE), "only real-time wakes are noted");
+    assert!(
+        !woken_rank_above(RANK_IDLE),
+        "only real-time wakes are noted"
+    );
     note_woken(cpu, rank_of(1, 50));
     note_woken(cpu, rank_of(1, 20));
     assert!(woken_rank_above(rank_of(1, 49)));

@@ -1170,9 +1170,9 @@ impl TaskCollection {
                 // The hand-off is a hint for speed and never a way past a
                 // higher rank: a supervisor waking a `SCHED_IDLE` tracee on
                 // its own CPU handed it the CPU ahead of a `SCHED_FIFO` task.
-                let handoff_rank = handoff.and_then(|slot| inner.slab.get(slot)).map(|task| {
-                    crate::rt_rank::effective(task.rank(), throttled)
-                });
+                let handoff_rank = handoff
+                    .and_then(|slot| inner.slab.get(slot))
+                    .map(|task| crate::rt_rank::effective(task.rank(), throttled));
                 if let (Some(h), Some(rank)) = (handoff, handoff_rank) {
                     if !have_top || rank >= top {
                         from_handoff = true;

@@ -13,13 +13,13 @@ mod published_state;
 #[cfg(test)]
 mod published_state_tests;
 mod sched_fork;
+/// What a cloned task starts with; see the module notes.
+#[cfg(test)]
+mod sched_fork_tests;
 mod sched_rank;
 /// The run-queue class; see the module notes.
 #[cfg(test)]
 mod sched_rank_tests;
-/// What a cloned task starts with; see the module notes.
-#[cfg(test)]
-mod sched_fork_tests;
 mod signal_frames;
 mod switches;
 /// What a poll that leaves the CPU counts; see the module notes.

@@ -181,8 +181,10 @@ pub fn rt_tick(now: u64) -> bool {
         if b.throttled_until.load(Ordering::Relaxed) == 0 {
             RT_THROTTLES.fetch_add(1, Ordering::Relaxed);
         }
-        b.throttled_until
-            .store(window.saturating_add(RT_PERIOD_NS).max(1), Ordering::Relaxed);
+        b.throttled_until.store(
+            window.saturating_add(RT_PERIOD_NS).max(1),
+            Ordering::Relaxed,
+        );
     } else if b.throttled_until.load(Ordering::Relaxed) != 0 {
         b.throttled_until.store(0, Ordering::Relaxed);
     }
