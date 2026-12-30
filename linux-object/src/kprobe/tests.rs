@@ -93,10 +93,7 @@ fn a_write_is_one_command_per_line_and_hashes_are_comments() {
 #[test]
 fn an_unknown_function_is_enoent_and_a_name_twice_is_eexist() {
     let _g = SERIAL.lock();
-    assert_eq!(
-        write_events("p:t1_nope do_not_exist"),
-        Err(LxError::ENOENT)
-    );
+    assert_eq!(write_events("p:t1_nope do_not_exist"), Err(LxError::ENOENT));
     write_events("p:t1_ev kernel_clone").unwrap();
     assert_eq!(write_events("p:t1_ev kernel_clone"), Err(LxError::EEXIST));
     // The same name in another group is another event.

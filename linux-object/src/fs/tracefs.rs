@@ -298,9 +298,7 @@ impl INode for TraceNode {
             }
             Kind::EventsEnable => kprobe::set_enabled(Scope::All, text).map_err(lx)?,
             Kind::GroupEnable(g) => kprobe::set_enabled(Scope::Group(g), text).map_err(lx)?,
-            Kind::EventEnable(g, e) => {
-                kprobe::set_enabled(Scope::Event(g, e), text).map_err(lx)?
-            }
+            Kind::EventEnable(g, e) => kprobe::set_enabled(Scope::Event(g, e), text).map_err(lx)?,
             _ if self.is_dir() => return Err(FsError::IsDir),
             _ => return Err(FsError::NotPermitted),
         }
@@ -464,7 +462,10 @@ mod tests {
         assert_eq!(read(&format!("{ev}/enable")), "0\n");
         write(&format!("{ev}/enable"), "1").unwrap();
         assert!(kprobe::OOM_KILL_PROCESS.is_armed());
-        assert_eq!(write("kprobe_events", "-:tfs_oom_kill_process_0").unwrap_err(), FsError::Busy);
+        assert_eq!(
+            write("kprobe_events", "-:tfs_oom_kill_process_0").unwrap_err(),
+            FsError::Busy
+        );
         write(&format!("{ev}/enable"), "0").unwrap();
         write("kprobe_events", "-:tfs_oom_kill_process_0").unwrap();
         assert!(walk(ev).is_err());
@@ -478,7 +479,10 @@ mod tests {
         let m = walk("events").unwrap().metadata().unwrap();
         assert_eq!((m.mode, m.type_), (0o750, FileType::Dir));
         assert!(is_tracefs_dev(m.dev));
-        assert_eq!(walk("kprobe_profile").unwrap().metadata().unwrap().mode, 0o440);
+        assert_eq!(
+            walk("kprobe_profile").unwrap().metadata().unwrap().mode,
+            0o440
+        );
     }
 
     #[test]
@@ -491,7 +495,10 @@ mod tests {
         let f = read("available_filter_functions");
         assert!(f.lines().any(|l| l == "oom_kill_process"));
         assert_eq!(read("current_tracer"), "nop\n");
-        assert_eq!(write("current_tracer", "function").unwrap_err(), FsError::InvalidParam);
+        assert_eq!(
+            write("current_tracer", "function").unwrap_err(),
+            FsError::InvalidParam
+        );
         assert!(read("trace").starts_with("# tracer: nop\n"));
     }
 }
