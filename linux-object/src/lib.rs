@@ -37,6 +37,7 @@ pub mod fs;
 
 // layer 2
 pub mod ipc;
+pub mod kconfig;
 pub mod kmem;
 mod kmem_zircon;
 pub mod landlock;

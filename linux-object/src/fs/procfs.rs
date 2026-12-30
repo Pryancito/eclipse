@@ -19,6 +19,11 @@ use crate::process::ProcessExt;
 
 /// `/proc/<pid>/cmdline` and `environ` out of the process's memory.
 mod arg_area;
+/// `/proc/config.gz`: the options of Linux's that Eclipse has.
+mod checkpoint;
+mod config_gz;
+mod sys_kernel_dirs;
+use sys_kernel_dirs::{ProcSysKernelRandomDirINode, ProcSysKernelSeccompDirINode};
 #[cfg(test)]
 mod comm_field_tests;
 #[cfg(test)]
@@ -61,6 +66,7 @@ mod mounts_tests;
 mod net_arp_tests;
 mod ns;
 pub use ns::{namespaces_of, nsfs_target, NsRef};
+pub use checkpoint::{register_timers_reporter, TimerShown};
 mod pid_ns_root;
 mod tid_top;
 pub use pid_ns_root::ProcNsFS;
@@ -94,9 +100,9 @@ mod seq_tests;
 mod stat_tests;
 /// `/proc/<pid>/status`, in its own file for the same reason.
 mod status;
-mod syscall;
 #[cfg(test)]
 mod sys_tests;
+mod syscall;
 mod yama_sysctl;
 
 mod fixed_files;
@@ -110,7 +116,7 @@ use present::proc_present_content;
 use status::{proc_pid_status, proc_task_status};
 use zcore_drivers::wire::{IpAddress, IpCidr};
 
-const PROC_ROOT_STATIC: [&str; 68] = [
+const PROC_ROOT_STATIC: [&str; 69] = [
     "net",
     "devices",
     "hung",
@@ -138,6 +144,7 @@ const PROC_ROOT_STATIC: [&str; 68] = [
     "interrupts",
     "sys",
     "version",
+    "config.gz",
     "perf",
     "hunter",
     "hunter_scan",
@@ -532,7 +539,10 @@ pub(crate) fn thread_comm_unlocked(proc: &Process, thread: &Arc<Thread>) -> Stri
         .filter(|c| !c.is_empty())
         .map(|c| set_comm(&c))
         .unwrap_or_else(|| {
-            let path = proc.try_linux().map(|l| l.exe_path_leaf()).unwrap_or_default();
+            let path = proc
+                .try_linux()
+                .map(|l| l.exe_path_leaf())
+                .unwrap_or_default();
             if path.is_empty() {
                 exec_comm(&proc.name())
             } else {
@@ -1027,6 +1037,7 @@ impl INode for ProcRootINode {
             "interrupts" => Ok(PROC_INTERRUPTS.clone()),
             "sys" => Ok(PROC_SYS_DIR.clone()),
             "version" => Ok(PROC_VERSION.clone()),
+            "config.gz" => Ok(Arc::new(config_gz::ProcConfigGzINode)),
             "perf" => Ok(PROC_PERF_DIR.clone()),
             "hunter" => Ok(PROC_HUNTER.clone()),
             "hunter_scan" => Ok(PROC_HUNTER_SCAN.clone()),
@@ -1180,7 +1191,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 37] {
+    fn entries() -> [&'static str; 39] {
         [
             ".",
             "..",
@@ -1219,6 +1230,8 @@ impl ProcPidDirINode {
             "coredump_filter",
             "smaps",
             "pagemap",
+            "timers",
+            "map_files",
         ]
     }
 }
@@ -1395,6 +1408,11 @@ impl INode for ProcPidDirINode {
                 kind: ProcPidFileKind::Cgroup,
             })),
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
+            "timers" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Timers,
+            })),
+            "map_files" => Ok(Arc::new(checkpoint::MapFilesDir::new(self.pid))),
             "ns" => Ok(Arc::new(ns::NsDir::new(self.pid))),
             "uid_map" | "gid_map" | "setgroups" => Ok(Arc::new(
                 id_map::IdMapFile::new(self.pid, name).ok_or(FsError::EntryNotFound)?,
@@ -1569,10 +1587,10 @@ struct ProcTidDirINode {
 }
 
 impl ProcTidDirINode {
-    fn entries() -> [&'static str; 14] {
+    fn entries() -> [&'static str; 15] {
         [
             ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-            "maps", "ns", "mem",
+            "maps", "ns", "mem", "children",
         ]
     }
 
@@ -1641,6 +1659,11 @@ impl INode for ProcTidDirINode {
                 tid: self.tid,
                 kind: ProcTidFileKind::Io,
             })),
+            "children" => Ok(Arc::new(ProcTidFileINode {
+                pid: self.pid,
+                tid: self.tid,
+                kind: ProcTidFileKind::Children,
+            })),
             // What the threads of a process share.
             "fd" | "fdinfo" | "cwd" | "root" | "exe" | "maps" | "ns" => {
                 pid_dir_inode(self.pid).find(name)
@@ -1664,6 +1687,7 @@ enum ProcTidFileKind {
     Stat,
     Status,
     Io,
+    Children,
 }
 
 impl ProcTidFileKind {
@@ -1674,6 +1698,7 @@ impl ProcTidFileKind {
             Self::Stat => 2,
             Self::Status => 3,
             Self::Io => io::TID_IO_SLOT,
+            Self::Children => checkpoint::TID_CHILDREN_SLOT,
         }
     }
 }
@@ -1691,6 +1716,7 @@ impl ProcTidFileINode {
             ProcTidFileKind::Stat => proc_task_stat(&proc, Some(&thread)).into_bytes(),
             ProcTidFileKind::Status => proc_task_status(&proc, Some(&thread)).into_bytes(),
             ProcTidFileKind::Io => io::thread_text(&thread).into_bytes(),
+            ProcTidFileKind::Children => checkpoint::children_text(&proc, &thread).into_bytes(),
         })
     }
 }
@@ -2092,10 +2118,10 @@ impl INode for ProcSysKernelDirINode {
                     crate::bpf::set_unprivileged_disabled(v).map_err(|_| FsError::InvalidParam)
                 },
             })),
-            // No taint source exists here: LTP reads it to catch kernel warnings.
+            // `D` per contained oops, `W` per warning (`kernel_hal::taint`).
             "tainted" => Ok(Arc::new(ProcSysValueINode(ProcSeqINode {
                 inode: 321,
-                generate: || "0\n".into(),
+                generate: || format!("{}\n", kernel_hal::taint::get()),
             }))),
             _ => ipc_sysctl::find(name)
                 .or_else(|| coredump_sysctl::find(name))
@@ -2131,100 +2157,6 @@ impl INode for ProcSysKernelDirINode {
                 .or_else(|| coredump_sysctl::name(id - 21 - ipc_sysctl::FILES.len()))
                 .map(String::from)
                 .ok_or(FsError::EntryNotFound),
-        }
-    }
-}
-
-/// `/proc/sys/kernel/random` — `boot_id` (stable for this boot; D-Bus and
-/// systemd-alikes use it to tell boots apart) and `uuid` (fresh per read).
-struct ProcSysKernelRandomDirINode;
-
-impl INode for ProcSysKernelRandomDirINode {
-    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
-        Ok(0)
-    }
-    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
-    }
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-            hangup: false,
-        })
-    }
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(59, 0))
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        crate::fs::procfs::proc_fs()
-    }
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
-        match name {
-            "." => Ok(PROC_SYS_KERNEL_RANDOM_DIR.clone()),
-            ".." => Ok(PROC_SYS_KERNEL_DIR.clone()),
-            "boot_id" => Ok(PROC_SYS_BOOT_ID.clone()),
-            "uuid" => Ok(PROC_SYS_UUID.clone()),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-    fn get_entry(&self, id: usize) -> Result<String> {
-        match id {
-            0 => Ok(".".into()),
-            1 => Ok("..".into()),
-            2 => Ok("boot_id".into()),
-            3 => Ok("uuid".into()),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-}
-
-/// `/proc/sys/kernel/seccomp` — `actions_avail`, what a filter may answer.
-/// No `actions_logged`: nothing chooses here what is written down.
-struct ProcSysKernelSeccompDirINode;
-
-impl INode for ProcSysKernelSeccompDirINode {
-    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize> {
-        Ok(0)
-    }
-    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize> {
-        Err(FsError::NotSupported)
-    }
-    fn poll(&self) -> Result<PollStatus> {
-        Ok(PollStatus {
-            read: true,
-            write: false,
-            error: false,
-            hangup: false,
-        })
-    }
-    fn metadata(&self) -> Result<Metadata> {
-        Ok(dir_metadata(114, 0))
-    }
-    fn as_any_ref(&self) -> &dyn Any {
-        self
-    }
-    fn fs(&self) -> Arc<dyn FileSystem> {
-        crate::fs::procfs::proc_fs()
-    }
-    fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
-        match name {
-            "." => Ok(PROC_SYS_KERNEL_SECCOMP_DIR.clone()),
-            ".." => Ok(PROC_SYS_KERNEL_DIR.clone()),
-            "actions_avail" => Ok(PROC_SYS_SECCOMP_ACTIONS.clone()),
-            _ => Err(FsError::EntryNotFound),
-        }
-    }
-    fn get_entry(&self, id: usize) -> Result<String> {
-        match id {
-            0 => Ok(".".into()),
-            1 => Ok("..".into()),
-            2 => Ok("actions_avail".into()),
-            _ => Err(FsError::EntryNotFound),
         }
     }
 }
@@ -3133,6 +3065,7 @@ enum ProcPidFileKind {
     Io,
     CoredumpFilter,
     Cgroup,
+    Timers,
 }
 
 impl ProcPidFileKind {
@@ -3164,6 +3097,7 @@ impl ProcPidFileKind {
             Self::CoredumpFilter => 41,
             Self::Smaps => 42,
             Self::Cgroup => 43,
+            Self::Timers => checkpoint::PID_TIMERS_SLOT,
             Self::Syscall => syscall::PID_SYSCALL_SLOT,
         }
     }
@@ -3417,6 +3351,7 @@ impl ProcPidFileINode {
                 .unwrap_or_default(),
             ProcPidFileKind::Auxv => arg_area::auxv(&proc),
             ProcPidFileKind::Cgroup => crate::cgroup::proc_cgroup_text(&proc).into_bytes(),
+            ProcPidFileKind::Timers => checkpoint::timers_text(&proc).into_bytes(),
             ProcPidFileKind::OomScoreAdj => oom::adj_text(&proc).into_bytes(),
             ProcPidFileKind::OomAdj => oom::legacy_text(&proc).into_bytes(),
             ProcPidFileKind::OomScore => oom::score_text(&proc).into_bytes(),
@@ -6139,7 +6074,7 @@ mod pid_task_dir_tests {
             names_of(&dir),
             alloc::vec![
                 ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-                "maps", "ns", "mem"
+                "maps", "ns", "mem", "children"
             ]
         );
         for name in ["comm", "stat", "status"] {

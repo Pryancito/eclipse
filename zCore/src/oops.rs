@@ -393,6 +393,11 @@ pub fn try_contain(what: &str, restore_kd: Option<u32>) {
             MAX_CONTAINED
         ));
     };
+    // `oops_end` -> `add_taint(TAINT_DIE)`: the kernel goes on, and says
+    // so in `/proc/sys/kernel/tainted`. A kernel OOM is no oops there.
+    if !is_oom {
+        kernel_hal::taint::add(kernel_hal::taint::DIE);
+    }
 
     match &victim {
         Some(thread) if !should_kill_interrupted_pid(in_timer) => {

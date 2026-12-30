@@ -227,6 +227,7 @@ fn a_cpu_timer(owner: KoID, clock: CpuClock, notify: TimerNotify) -> usize {
             generation: 0,
             overrun: Overrun::default(),
             wheel: None,
+            shown: Default::default(),
         },
     );
     id

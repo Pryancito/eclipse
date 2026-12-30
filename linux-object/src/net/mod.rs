@@ -290,6 +290,8 @@ pub use unix::*;
 
 /// `NETLINK_AUDIT`: the audit socket and its records.
 pub mod audit;
+/// `AF_RDS`: reliable datagram sockets between the sockets of the machine.
+pub mod rds;
 /// `NETLINK_KOBJECT_UEVENT`: device events (hotplug) for udev and libudev.
 pub mod uevent;
 
@@ -552,6 +554,8 @@ numeric_enum! {
         AF_NETLINK = 16,
     /// Low-level packet interface
     AF_PACKET = 17,
+        /// Reliable Datagram Sockets (`net::rds`)
+        AF_RDS = 21,
     }
 }
 
@@ -1948,6 +1952,20 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
             return Err(LxError::EINVAL);
         }
         self.write(data, to)
+    }
+    /// `sendmsg`'s `flags` and every control message (`level`, `type`,
+    /// data), before the bytes are gathered, for a family with flags or
+    /// control messages of its own to check (RDS: `MSG_ZEROCOPY`,
+    /// `RDS_CMSG_*`). Asked only of a socket whose [`Socket::so_domain`] is
+    /// one that has them; the default takes them all.
+    fn send_control(&self, _flags: usize, _cmsgs: &[(i32, i32, alloc::vec::Vec<u8>)]) -> SysResult {
+        Ok(0)
+    }
+    /// What a send that may not wait answers when the socket said `EAGAIN`:
+    /// `EAGAIN` itself, but `ENOBUFS` on RDS, where it means the receiver
+    /// is congested (`rds_cong_wait`).
+    fn send_full_errno(&self) -> LxError {
+        LxError::EAGAIN
     }
     /// `MSG_MORE` of the send that follows: a datagram socket keeps
     /// what it is given until a send without it (`UDP_CORK` for one
