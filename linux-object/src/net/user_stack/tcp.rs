@@ -867,6 +867,11 @@ pub struct ServedTcpSocket {
 #[derive(Debug, Clone, Default)]
 struct TcpOpts {
     inet: StoredInetOpts,
+    /// Opened as `IPPROTO_MPTCP`: a TCP connection all the same (one
+    /// subflow, as `mptcp` falls back to with a peer that never offers more),
+    /// that says it is MPTCP to `SO_PROTOCOL` and to Landlock, which leaves
+    /// it alone (`sk_is_tcp` is false for it).
+    mptcp: bool,
     nodelay: bool,
     keepidle: Option<u32>,
     keepintvl: Option<u32>,
@@ -1314,6 +1319,13 @@ impl ServedTcpSocket {
             stream,
             opts: Mutex::new(TcpOpts::default()),
         })
+    }
+
+    /// An `IPPROTO_MPTCP` socket of `link`: see `TcpOpts::mptcp`.
+    pub fn new_mptcp(link: Arc<StackLink>, v6: bool) -> LxResult<Self> {
+        let this = Self::new(link, v6)?;
+        this.opts.lock().mptcp = true;
+        Ok(this)
     }
 
     /// The socket's port, taking any when it has none: what a connect or
@@ -1905,7 +1917,7 @@ impl Socket for ServedTcpSocket {
     }
 
     fn so_protocol(&self) -> Option<u32> {
-        Some(6) // IPPROTO_TCP
+        Some(if self.opts.lock().mptcp { 262 } else { 6 }) // IPPROTO_MPTCP / IPPROTO_TCP
     }
 
     fn socket_type(&self) -> Option<SocketType> {

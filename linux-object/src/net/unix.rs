@@ -164,6 +164,10 @@ pub(crate) fn registry_snapshot() -> alloc::vec::Vec<(String, usize, bool)> {
 pub struct UnixSocketState {
     base: KObjectBase,
     inner: Arc<Mutex<UnixInner>>,
+    /// The Landlock domain of whoever made the socket (the `f_cred` of its
+    /// file, which `sock_is_scoped` reads): an abstract name in another
+    /// domain is out of reach of a client that scopes abstract sockets.
+    landlock: Option<Arc<crate::landlock::Domain>>,
 }
 
 /// One SCM_RIGHTS batch in flight: the stream offset it rides at, the fds,
@@ -268,6 +272,11 @@ struct UnixInner {
     /// setuid binary and be seen as root by a daemon that checks
     /// `SO_PEERCRED`.
     cred: Option<[u8; 12]>,
+    /// The thread that took `cred` (`sk_peer_pid[PIDTYPE_PID]` of the
+    /// peer): what `SO_PEERPIDFD_THREAD` names.
+    cred_tid: Option<u64>,
+    /// The peer's `cred_tid` as it was when the two were wired.
+    peer_tid: Option<u64>,
     /// The `(dev, inode)` of the filesystem node `bind` made for this
     /// socket's pathname, which a `connect` or `sendto` by that name must
     /// find there: an unlinked or replaced node no longer reaches it.
@@ -576,6 +585,7 @@ impl Default for UnixSocketState {
     fn default() -> Self {
         Self {
             base: KObjectBase::new(),
+            landlock: crate::landlock::current().and_then(|s| s.domain),
             inner: Arc::new(Mutex::new(UnixInner {
                 flags: OpenFlags::RDWR,
                 perm: 0o777,
@@ -604,6 +614,8 @@ impl Default for UnixSocketState {
                 cred: None,
                 fs_node: None,
                 peer_cred: None,
+                cred_tid: None,
+                peer_tid: None,
                 pending_fds: VecDeque::new(),
                 passcred: false,
                 reuse_addr: false,
@@ -643,8 +655,16 @@ impl UnixSocketState {
     /// is taken.
     pub fn snapshot_cred(&self) {
         if let Some(cred) = crate::process::current_ucred().map(ucred_bytes) {
-            self.inner.lock().cred = Some(cred);
+            let mut inner = self.inner.lock();
+            inner.cred = Some(cred);
+            inner.cred_tid = current_tid();
         }
+    }
+
+    /// The thread on the other end as it was when the two were wired
+    /// (`SO_PEERPIDFD_THREAD`).
+    pub fn peer_tid(&self) -> Option<u64> {
+        self.inner.lock().peer_tid
     }
 
     /// Record the `type` this socket was requested with (see `UnixInner::sock_type`).
@@ -662,13 +682,13 @@ impl UnixSocketState {
     /// Wire two sockets together bidirectionally.
     /// Must be called while neither inner lock is held.
     pub fn connect_pair(a: &Arc<Self>, b: &Arc<Self>) {
-        let (a_name, a_cred, a_sndbuf) = {
+        let (a_name, a_cred, a_sndbuf, a_tid) = {
             let ai = a.inner.lock();
-            (ai.path.clone(), ai.cred, ai.bufs.sndbuf)
+            (ai.path.clone(), ai.cred, ai.bufs.sndbuf, ai.cred_tid)
         };
-        let (b_name, b_cred, b_sndbuf) = {
+        let (b_name, b_cred, b_sndbuf, b_tid) = {
             let bi = b.inner.lock();
-            (bi.path.clone(), bi.cred, bi.bufs.sndbuf)
+            (bi.path.clone(), bi.cred, bi.bufs.sndbuf, bi.cred_tid)
         };
         {
             let mut ai = a.inner.lock();
@@ -676,6 +696,7 @@ impl UnixSocketState {
             ai.queue_cap = b_sndbuf;
             ai.peer_name = b_name;
             ai.peer_cred = b_cred;
+            ai.peer_tid = b_tid;
             ai.peer = Some(Arc::downgrade(&b.inner));
             ai.connected = true;
             // Do NOT latch WRITABLE on the eventbus. Stream sockets report
@@ -690,6 +711,7 @@ impl UnixSocketState {
             bi.queue_cap = a_sndbuf;
             bi.peer_name = a_name;
             bi.peer_cred = a_cred;
+            bi.peer_tid = a_tid;
             bi.peer = Some(Arc::downgrade(&a.inner));
             bi.connected = true;
         }
@@ -1159,7 +1181,39 @@ impl UnixSocketState {
         if !server.inner.lock().is_listening {
             return Err(LxError::ECONNREFUSED);
         }
+        server.landlock_reachable(path)?;
         Ok(server)
+    }
+
+    /// The Landlock domain of whoever made the socket.
+    pub fn landlock_domain(&self) -> Option<&Arc<crate::landlock::Domain>> {
+        self.landlock.as_ref()
+    }
+
+    /// `hook_unix_stream_connect` / `hook_unix_may_send`: an abstract name
+    /// whose socket was made outside the caller's scoped domain is `EPERM`.
+    fn landlock_reachable(&self, path: &str) -> LxResult<()> {
+        if !path.starts_with('\0') {
+            return Ok(());
+        }
+        let Some(sub) = crate::landlock::current() else {
+            return Ok(());
+        };
+        let scope = crate::landlock::scope::ABSTRACT_UNIX_SOCKET;
+        if crate::landlock::is_scoped(
+            sub.domain.as_ref().unwrap(),
+            self.landlock.as_deref(),
+            scope,
+        ) {
+            crate::landlock::log::denied_scope(
+                &sub,
+                crate::landlock::log::Request::AbstractUnix {
+                    name: path.as_bytes(),
+                },
+            );
+            return Err(LxError::EPERM);
+        }
+        Ok(())
     }
 
     /// The datagram socket a `connect()` or a `sendto()` by address from
@@ -1190,6 +1244,16 @@ impl UnixSocketState {
             if ti.peer.is_some() && !ti.peer_is(me) {
                 return Err(LxError::EPERM);
             }
+        }
+        // A send to the peer it is connected to is not asked again.
+        let connected_to_it = me
+            .lock()
+            .peer
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some_and(|p| Arc::ptr_eq(&p, &target.inner));
+        if !connected_to_it {
+            target.landlock_reachable(path)?;
         }
         Ok(target)
     }
@@ -1225,9 +1289,13 @@ impl UnixSocketState {
     /// (`unix_dgram_connect` has no `EISCONN`).
     pub fn connect_dgram(&self, path: &str) -> LxResult<()> {
         let target = Self::resolve_dgram(path, &self.inner)?;
-        let target_cred = target.inner.lock().cred;
+        let (target_cred, target_tid) = {
+            let t = target.inner.lock();
+            (t.cred, t.cred_tid)
+        };
         let mut inner = self.inner.lock();
         inner.peer_cred = target_cred;
+        inner.peer_tid = target_tid;
         inner.peer = Some(Arc::downgrade(&target.inner));
         inner.peer_closed = false;
         inner.connected = true;
@@ -1323,8 +1391,15 @@ impl UnixSocketState {
             server_side.set_owner_pid(server.owner_pid());
             // `copy_peercred(sk, other)`: the client sees the credentials
             // the listener took at `listen`.
-            let listener_cred = server.inner.lock().cred;
-            server_side.inner.lock().cred = listener_cred;
+            let (listener_cred, listener_tid) = {
+                let si = server.inner.lock();
+                (si.cred, si.cred_tid)
+            };
+            {
+                let mut ss = server_side.inner.lock();
+                ss.cred = listener_cred;
+                ss.cred_tid = listener_tid;
+            }
             {
                 let mut si = server.inner.lock();
                 // `unix_stream_connect`: not listening any more, or shut
@@ -2396,6 +2471,7 @@ impl Socket for UnixSocketState {
         }
         inner.peer = None;
         inner.peer_cred = None;
+        inner.peer_tid = None;
         inner.peer_closed = false;
         inner.connected = false;
         // As in `connect_dgram`: the EOF the old peer announced is gone.
@@ -2430,6 +2506,7 @@ impl Socket for UnixSocketState {
         // that connects from now on is shown. Taken before our lock, since
         // it reads the caller's credentials.
         let cred = crate::process::current_ucred().map(ucred_bytes);
+        let tid = current_tid();
         // `unix_listen`: only STREAM/SEQPACKET; DGRAM is `EOPNOTSUPP`.
         // Without the type check, `socket(AF_UNIX, SOCK_DGRAM); bind;
         // listen` succeeded and produced a "listener" nothing can accept
@@ -2456,6 +2533,8 @@ impl Socket for UnixSocketState {
             // `SO_PEERCRED` on a listening socket names its owner (gVisor
             // `PeerCredAfterListen`).
             inner.peer_cred = cred;
+            inner.cred_tid = tid;
+            inner.peer_tid = tid;
         }
         Ok(0)
     }
@@ -2634,6 +2713,10 @@ impl Socket for UnixSocketState {
     /// The peer's credentials as they were when the two were wired.
     fn peer_cred(&self) -> Option<[u8; 12]> {
         self.inner.lock().peer_cred
+    }
+
+    fn peer_tid(&self) -> Option<u64> {
+        UnixSocketState::peer_tid(self)
     }
 
     fn peer_pid(&self) -> Option<i32> {
@@ -3079,3 +3162,9 @@ mod backlog_tests;
 /// each message (LTP `bpf_prog01`-`07` send through one).
 #[cfg(test)]
 mod bpf_filter_tests;
+
+/// The calling thread's id, if a user thread is on this CPU.
+fn current_tid() -> Option<u64> {
+    let t = kernel_hal::thread::get_current_thread()?;
+    Some(t.downcast::<zircon_object::task::Thread>().ok()?.id())
+}

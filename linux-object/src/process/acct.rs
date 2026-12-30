@@ -19,6 +19,7 @@ pub const ACCT_V3_LEN: usize = 64;
 const ACCT_VERSION: u8 = 3;
 /// `ac_flag` bits.
 const AFORK: u8 = 0x01;
+const ACORE: u8 = 0x08;
 const AXSIG: u8 = 0x10;
 /// `AHZ`: the units of every time in a record.
 const AHZ: u64 = 100;
@@ -170,6 +171,9 @@ fn record_exit(proc: &Process, retcode: i64) {
     }
     if retcode < 0 {
         flag |= AXSIG;
+        if -retcode & 0x80 != 0 {
+            flag |= ACORE;
+        }
     }
     let record = Record {
         flag,

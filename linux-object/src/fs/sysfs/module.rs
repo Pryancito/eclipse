@@ -79,7 +79,7 @@ impl INode for UvmMigrateFile {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
 }
 
@@ -220,7 +220,7 @@ impl INode for ModuleDirINode {
         self
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(SysFS)
+        crate::fs::sysfs::sys_fs()
     }
     fn find(&self, name: &str) -> Result<Arc<dyn INode>> {
         match (self.0, name) {

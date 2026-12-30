@@ -56,16 +56,30 @@ fn is_pidfd_get_info(cmd: u32) -> bool {
 }
 
 /// The `mask` bits of `struct pidfd_info`, the groups of fields a reply
-/// fills. Linux 6.18 ignores the mask the caller passes in and sets this to
-/// what it provided. Two more bits exist and are deliberately never set
-/// here: `PIDFD_INFO_CGROUPID` (`1 << 2`), because Eclipse has no cgroups,
-/// and `PIDFD_INFO_EXIT` (`1 << 3`), because this kernel keeps no stash of a
-/// task's exit code (a reaped pid is `ESRCH`, as on Linux for a child reaped
-/// with `waitpid`, and a zombie's code is not yet available).
+/// fills. `PIDFD_INFO_CGROUPID` (`1 << 2`) is never set: Eclipse has no
+/// cgroups.
 const PIDFD_INFO_PID: u64 = 1 << 0;
 const PIDFD_INFO_CREDS: u64 = 1 << 1;
+const PIDFD_INFO_EXIT: u64 = 1 << 3;
+const PIDFD_INFO_COREDUMP: u64 = 1 << 4;
+const PIDFD_INFO_SUPPORTED_MASK: u64 = 1 << 5;
+const PIDFD_INFO_COREDUMP_SIGNAL: u64 = 1 << 6;
+const PIDFD_INFO_COREDUMP_CODE: u64 = 1 << 7;
+/// `PIDFD_INFO_SUPPORTED`, less the cgroup id.
+const PIDFD_INFO_SUPPORTED: u64 = PIDFD_INFO_PID
+    | PIDFD_INFO_CREDS
+    | PIDFD_INFO_EXIT
+    | PIDFD_INFO_COREDUMP
+    | PIDFD_INFO_SUPPORTED_MASK
+    | PIDFD_INFO_COREDUMP_SIGNAL
+    | PIDFD_INFO_COREDUMP_CODE;
+/// `offsetofend(coredump_signal)`, `offsetofend(coredump_pad)` and the
+/// whole struct.
+const PIDFD_INFO_SIZE_VER1: usize = 72;
+const PIDFD_INFO_SIZE_VER2: usize = 80;
+const PIDFD_INFO_SIZE_VER3: usize = 88;
 
-/// Linux's `struct pidfd_info` (72 bytes), the layout `PIDFD_GET_INFO`
+/// Linux's `struct pidfd_info` (88 bytes), the layout `PIDFD_GET_INFO`
 /// fills. `#[repr(C)]` so each field lands where userspace reads it.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -85,7 +99,10 @@ struct PidfdInfo {
     fsgid: u32,
     exit_code: i32,
     coredump_mask: u32,
-    spare1: u32,
+    coredump_signal: u32,
+    coredump_code: u32,
+    coredump_pad: u32,
+    supported_mask: u64,
 }
 
 /// Anonymous fd referring to a live or zombie process, or to one of its
@@ -214,7 +231,14 @@ impl PidFd {
     pub(crate) fn exited(&self) -> bool {
         match &self.thread {
             Some(thread) => thread.state() == ThreadState::Dead,
-            None => matches!(self.process.status(), Status::Exited(_)),
+            None => {
+                use crate::process::ProcessExt;
+                matches!(self.process.status(), Status::Exited(_))
+                    && self
+                        .process
+                        .try_linux()
+                        .is_none_or(|l| l.exit_handed_over())
+            }
         }
     }
 
@@ -231,52 +255,79 @@ impl PidFd {
         }
     }
 
-    /// `PIDFD_GET_INFO`: the pid/tgid/ppid the pidfd names and the target's
-    /// credentials, written into the `struct pidfd_info` at `arg`.
+    /// `PIDFD_GET_INFO` (`pidfd_info`): the pid/tgid/ppid the pidfd names,
+    /// the target's credentials, and on request how it exited and whether
+    /// it dumped core, written into the `struct pidfd_info` at `arg`.
     ///
-    /// Measured on Linux 6.18: the `mask` the caller passes in is ignored —
-    /// the kernel fills every field it can and sets the output `mask` to what
-    /// it provided — so nothing is read from the struct first and the whole of
-    /// it is written (a writable page is readable too, so an unreadable or
-    /// unwritable one is `EFAULT` either way). A pid that is gone — a
-    /// non-leader thread that has exited, a process that has been reaped — no
-    /// longer names a task, so the answer is `ESRCH`.
-    ///
-    /// The reply here sets `PIDFD_INFO_PID | PIDFD_INFO_CREDS` and leaves the
-    /// cgroup-id and exit-code fields zero, with their `mask` bits clear (see
-    /// [`PIDFD_INFO_PID`]). A zombie that has not been reaped is answered from
-    /// its process, which still exists: its pid and credentials, as on Linux.
-    ///
-    /// `usize` is the caller's struct size from the command, at least
-    /// [`PIDFD_INFO_SIZE_VER0`]. `copy_struct_to_user` writes the first
-    /// `min(usize, 72)` bytes of the reply and zeroes the rest of a larger
-    /// struct, so a caller with an older struct gets the fields it knows and
-    /// one with a newer struct gets zeroes, with their `mask` bits clear, for
-    /// the fields this kernel does not.
+    /// The caller's `mask` asks for the fields that are "only returned if
+    /// requested": `PIDFD_INFO_EXIT` (there once the process is reaped,
+    /// `pidfs_exit` running in `release_task`), `PIDFD_INFO_COREDUMP` (how
+    /// it was or would be dumped) and `PIDFD_INFO_SUPPORTED_MASK`. A pid
+    /// that is gone is `ESRCH`, unless the exit was asked for: then only
+    /// that is reported. Bits for fields the caller's struct cannot hold are
+    /// taken out of the reply's mask, and `copy_struct_to_user` writes the
+    /// first `min(usize, 88)` bytes and zeroes the rest of a larger struct.
     fn get_info(&self, arg: usize, usize: usize) -> LxResult<usize> {
         use crate::process::ProcessExt;
-        if self.gone() {
-            return Err(LxError::ESRCH);
-        }
+        let mask = kernel_hal::user::UserInPtr::<u64>::from(arg)
+            .read()
+            .map_err(|_| LxError::EFAULT)?;
         let linux = self.process.try_linux().ok_or(LxError::ESRCH)?;
-        let c = linux.credentials();
-        let info = PidfdInfo {
-            mask: PIDFD_INFO_PID | PIDFD_INFO_CREDS,
-            pid: self.task_id() as u32,
-            tgid: self.process.id() as u32,
-            ppid: linux.parent().map_or(0, |p| p.id()) as u32,
-            ruid: c.ruid,
-            rgid: c.rgid,
-            euid: c.euid,
-            egid: c.egid,
-            suid: c.suid,
-            sgid: c.sgid,
-            fsuid: c.fsuid,
-            fsgid: c.fsgid,
-            ..PidfdInfo::default()
-        };
+        let mut info = PidfdInfo::default();
+        if mask & PIDFD_INFO_EXIT != 0 && self.thread.is_none() && linux.is_reaped() {
+            if let Status::Exited(code) = self.process.status() {
+                info.mask |= PIDFD_INFO_EXIT;
+                info.exit_code = crate::process::wait_status_exited(code);
+            }
+        }
+        let dumped = linux.core.dumped();
+        if mask & PIDFD_INFO_COREDUMP != 0 {
+            if let Some(d) = dumped {
+                info.mask |=
+                    PIDFD_INFO_COREDUMP | PIDFD_INFO_COREDUMP_SIGNAL | PIDFD_INFO_COREDUMP_CODE;
+                info.coredump_mask = d.mask;
+                info.coredump_signal = d.signal;
+                info.coredump_code = d.code as u32;
+            }
+        }
+        if self.gone() {
+            if mask & PIDFD_INFO_EXIT == 0 {
+                return Err(LxError::ESRCH);
+            }
+        } else {
+            if mask & PIDFD_INFO_COREDUMP != 0 && info.coredump_mask == 0 {
+                info.coredump_mask = crate::coredump::coredump_mask_of(linux.dumpable());
+                info.mask |= PIDFD_INFO_COREDUMP;
+            }
+            let c = linux.credentials();
+            info.ruid = c.ruid;
+            info.rgid = c.rgid;
+            info.euid = c.euid;
+            info.egid = c.egid;
+            info.suid = c.suid;
+            info.sgid = c.sgid;
+            info.fsuid = c.fsuid;
+            info.fsgid = c.fsgid;
+            info.ppid = linux.parent().map_or(0, |p| p.id()) as u32;
+            info.tgid = self.process.id() as u32;
+            info.pid = self.task_id() as u32;
+            info.mask |= PIDFD_INFO_PID | PIDFD_INFO_CREDS;
+        }
+        if mask & PIDFD_INFO_SUPPORTED_MASK != 0 {
+            info.mask |= PIDFD_INFO_SUPPORTED_MASK;
+            info.supported_mask = PIDFD_INFO_SUPPORTED;
+        }
+        if usize < PIDFD_INFO_SIZE_VER1 {
+            info.mask &= !(PIDFD_INFO_COREDUMP | PIDFD_INFO_COREDUMP_SIGNAL);
+        }
+        if usize < PIDFD_INFO_SIZE_VER2 {
+            info.mask &= !PIDFD_INFO_COREDUMP_CODE;
+        }
+        if usize < PIDFD_INFO_SIZE_VER3 {
+            info.mask &= !PIDFD_INFO_SUPPORTED_MASK;
+        }
         // SAFETY: `PidfdInfo` is `#[repr(C)]`, all `u32`/`u64`/`i32` with no
-        // padding (72 bytes, 8-aligned), so its bytes are all initialised.
+        // padding (88 bytes, 8-aligned), so its bytes are all initialised.
         let known = unsafe {
             core::slice::from_raw_parts(
                 &info as *const PidfdInfo as *const u8,

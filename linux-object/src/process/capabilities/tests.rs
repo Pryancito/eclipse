@@ -849,19 +849,27 @@ fn leaving_root_clears_ambient_even_with_keep_caps() {
 #[test]
 fn securebits_follow_cap_task_prctl() {
     // Needs CAP_SETPCAP.
-    assert_eq!(securebits_verdict(0, 0, false), Err(LxError::EPERM));
-    assert_eq!(securebits_verdict(0, SECBIT_NOROOT as u64, true), Ok(()));
+    assert_eq!(securebits_verdict(0, 0, || false), Err(LxError::EPERM));
+    assert_eq!(securebits_verdict(0, SECBIT_NOROOT as u64, || true), Ok(()));
     // Unknown bits.
-    assert_eq!(securebits_verdict(0, 1 << 12, true), Err(LxError::EPERM));
+    assert_eq!(securebits_verdict(0, 1 << 12, || true), Err(LxError::EPERM));
     // A locked bit may not move, and a lock may not be released.
     let locked = SECBIT_NOROOT | (SECBIT_NOROOT << 1);
     assert_eq!(
-        securebits_verdict(locked, (SECBIT_NOROOT << 1) as u64, true),
+        securebits_verdict(locked, (SECBIT_NOROOT << 1) as u64, || true),
         Err(LxError::EPERM)
     );
     assert_eq!(
-        securebits_verdict(locked, SECBIT_NOROOT as u64, true),
+        securebits_verdict(locked, SECBIT_NOROOT as u64, || true),
         Err(LxError::EPERM)
     );
-    assert_eq!(securebits_verdict(locked, locked as u64, true), Ok(()));
+    assert_eq!(securebits_verdict(locked, locked as u64, || true), Ok(()));
+    // The bits a program restricts itself with need no privilege, and do
+    // not even ask for it; no change at all still does.
+    let exec_bits = (1u64 << 8) | (1 << 9);
+    assert_eq!(
+        securebits_verdict(0, exec_bits, || panic!("asked for CAP_SETPCAP")),
+        Ok(())
+    );
+    assert_eq!(securebits_verdict(0, 0, || false), Err(LxError::EPERM));
 }
