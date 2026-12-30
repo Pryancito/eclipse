@@ -1035,6 +1035,7 @@ impl Syscall<'_> {
             PosixTimerClock::Cpu(cpu) => PosixTimerClock::Cpu(self.cpu_timer_clock(cpu)?),
             base => base,
         };
+        let mut sigev = SIGEV_SIGNAL;
         let notify = if sevp == 0 {
             TimerNotify::SIGALRM_TO_PROCESS
         } else {
@@ -1043,6 +1044,7 @@ impl Syscall<'_> {
             // offsets live with the conversion in
             // [`crate::narrow::sigevent`] rather than here.
             let event = crate::narrow::sigevent::sigevent_get(self.narrow_abi(), sevp)?;
+            sigev = event.notify;
             let proc = self.zircon_process();
             timer_notify_from_sigevent(&event, |tid| proc.get_child(tid).is_ok())?
         };
@@ -1062,6 +1064,10 @@ impl Syscall<'_> {
             generation: 0,
             overrun: Overrun::default(),
             wheel: None,
+            shown: TimerShownAs {
+                clockid: clockid as i32,
+                sigev,
+            },
         };
         register_posix_timer(timer, |id| {
             let mut out: UserOutPtr<i32> = timerid.into();
@@ -1554,6 +1560,16 @@ struct PosixTimer {
     /// stayed queued on its CPU's timer heap until its old deadline, one
     /// event and boxed closure per `timer_settime`.
     wheel: Option<kernel_hal::deadline::TimerId>,
+    /// What `/proc/<pid>/timers` says it was made with.
+    shown: TimerShownAs,
+}
+
+/// The `clockid` and `sigev_notify` a timer was made with, as
+/// `/proc/<pid>/timers` prints them (`show_timer`).
+#[derive(Debug, Clone, Copy, Default)]
+struct TimerShownAs {
+    clockid: i32,
+    sigev: i32,
 }
 
 impl Drop for PosixTimer {
@@ -2057,6 +2073,23 @@ fn expire_itimer(owner: KoID, which: usize, gen: u64, now: Duration) -> Option<D
 ///
 /// Interval timers (`setitimer`) are deliberately NOT touched here:
 /// setitimer(2) says those ARE preserved across an `execve`.
+/// `owner`'s POSIX timers as `/proc/<pid>/timers` lists them, by id.
+fn posix_timers_shown(owner: KoID) -> Vec<linux_object::fs::TimerShown> {
+    let timers = POSIX_TIMERS.lock();
+    timers
+        .iter()
+        .filter(|(_, t)| t.owner == owner)
+        .map(|(&id, t)| linux_object::fs::TimerShown {
+            id,
+            signo: t.notify.signo,
+            value: t.notify.value,
+            notify: t.shown.sigev,
+            target: t.notify.thread.unwrap_or(owner),
+            clockid: t.shown.clockid,
+        })
+        .collect()
+}
+
 pub fn drop_posix_timers_of(owner: KoID) -> usize {
     let mut timers = POSIX_TIMERS.lock();
     let before = timers.len();
@@ -2084,6 +2117,7 @@ fn ensure_posix_timers_die_with_their_owner() {
         linux_object::process::register_process_exit_hook(|pid| {
             drop_posix_timers_of(pid);
         });
+        linux_object::fs::register_timers_reporter(posix_timers_shown);
     }
 }
 
@@ -3182,6 +3216,7 @@ mod exec_timer_tests {
                 generation: 0,
                 overrun: Overrun::default(),
                 wheel: None,
+                shown: Default::default(),
             },
         );
         id
@@ -3249,6 +3284,7 @@ mod exec_timer_tests {
             generation: 0,
             overrun: Overrun::default(),
             wheel: None,
+            shown: Default::default(),
         };
         assert_eq!(
             register_posix_timer(fresh(), |_| Err(LxError::EFAULT)),
@@ -3314,6 +3350,7 @@ mod exit_timer_tests {
                 generation: 0,
                 overrun: Overrun::default(),
                 wheel: None,
+                shown: Default::default(),
             },
         );
         id

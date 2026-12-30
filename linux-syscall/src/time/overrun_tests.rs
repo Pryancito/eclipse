@@ -126,6 +126,7 @@ fn a_periodic_timer(owner: KoID) -> usize {
             generation: 0,
             overrun: Overrun::default(),
             wheel: None,
+            shown: Default::default(),
         },
     );
     id

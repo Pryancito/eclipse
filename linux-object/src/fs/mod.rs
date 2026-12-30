@@ -265,6 +265,7 @@ use devfs::RandomINode;
 pub use procfs::open_check as proc_open_check;
 use procfs::ProcFS;
 pub use procfs::{namespaces_of, nsfs_target, NsRef};
+pub use procfs::{register_timers_reporter, TimerShown};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 

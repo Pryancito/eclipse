@@ -35,6 +35,7 @@ fn a_timer(owner: KoID, notify: TimerNotify) -> usize {
             generation: 0,
             overrun: Overrun::default(),
             wheel: None,
+            shown: Default::default(),
         },
     );
     id

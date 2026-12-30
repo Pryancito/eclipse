@@ -20,6 +20,7 @@ use crate::process::ProcessExt;
 /// `/proc/<pid>/cmdline` and `environ` out of the process's memory.
 mod arg_area;
 /// `/proc/config.gz`: the options of Linux's that Eclipse has.
+mod checkpoint;
 mod config_gz;
 mod sys_kernel_dirs;
 use sys_kernel_dirs::{ProcSysKernelRandomDirINode, ProcSysKernelSeccompDirINode};
@@ -65,6 +66,7 @@ mod mounts_tests;
 mod net_arp_tests;
 mod ns;
 pub use ns::{namespaces_of, nsfs_target, NsRef};
+pub use checkpoint::{register_timers_reporter, TimerShown};
 mod pid_ns_root;
 mod tid_top;
 pub use pid_ns_root::ProcNsFS;
@@ -1188,7 +1190,7 @@ impl ProcPidDirINode {
         }
     }
 
-    fn entries() -> [&'static str; 37] {
+    fn entries() -> [&'static str; 39] {
         [
             ".",
             "..",
@@ -1227,6 +1229,8 @@ impl ProcPidDirINode {
             "coredump_filter",
             "smaps",
             "pagemap",
+            "timers",
+            "map_files",
         ]
     }
 }
@@ -1403,6 +1407,11 @@ impl INode for ProcPidDirINode {
                 kind: ProcPidFileKind::Cgroup,
             })),
             "task" => Ok(Arc::new(ProcPidTaskDirINode { pid: self.pid })),
+            "timers" => Ok(Arc::new(ProcPidFileINode {
+                pid: self.pid,
+                kind: ProcPidFileKind::Timers,
+            })),
+            "map_files" => Ok(Arc::new(checkpoint::MapFilesDir::new(self.pid))),
             "ns" => Ok(Arc::new(ns::NsDir::new(self.pid))),
             "uid_map" | "gid_map" | "setgroups" => Ok(Arc::new(
                 id_map::IdMapFile::new(self.pid, name).ok_or(FsError::EntryNotFound)?,
@@ -1577,10 +1586,10 @@ struct ProcTidDirINode {
 }
 
 impl ProcTidDirINode {
-    fn entries() -> [&'static str; 14] {
+    fn entries() -> [&'static str; 15] {
         [
             ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-            "maps", "ns", "mem",
+            "maps", "ns", "mem", "children",
         ]
     }
 
@@ -1649,6 +1658,11 @@ impl INode for ProcTidDirINode {
                 tid: self.tid,
                 kind: ProcTidFileKind::Io,
             })),
+            "children" => Ok(Arc::new(ProcTidFileINode {
+                pid: self.pid,
+                tid: self.tid,
+                kind: ProcTidFileKind::Children,
+            })),
             // What the threads of a process share.
             "fd" | "fdinfo" | "cwd" | "root" | "exe" | "maps" | "ns" => {
                 pid_dir_inode(self.pid).find(name)
@@ -1672,6 +1686,7 @@ enum ProcTidFileKind {
     Stat,
     Status,
     Io,
+    Children,
 }
 
 impl ProcTidFileKind {
@@ -1682,6 +1697,7 @@ impl ProcTidFileKind {
             Self::Stat => 2,
             Self::Status => 3,
             Self::Io => io::TID_IO_SLOT,
+            Self::Children => checkpoint::TID_CHILDREN_SLOT,
         }
     }
 }
@@ -1699,6 +1715,7 @@ impl ProcTidFileINode {
             ProcTidFileKind::Stat => proc_task_stat(&proc, Some(&thread)).into_bytes(),
             ProcTidFileKind::Status => proc_task_status(&proc, Some(&thread)).into_bytes(),
             ProcTidFileKind::Io => io::thread_text(&thread).into_bytes(),
+            ProcTidFileKind::Children => checkpoint::children_text(&proc, &thread).into_bytes(),
         })
     }
 }
@@ -3047,6 +3064,7 @@ enum ProcPidFileKind {
     Io,
     CoredumpFilter,
     Cgroup,
+    Timers,
 }
 
 impl ProcPidFileKind {
@@ -3078,6 +3096,7 @@ impl ProcPidFileKind {
             Self::CoredumpFilter => 41,
             Self::Smaps => 42,
             Self::Cgroup => 43,
+            Self::Timers => checkpoint::PID_TIMERS_SLOT,
             Self::Syscall => syscall::PID_SYSCALL_SLOT,
         }
     }
@@ -3331,6 +3350,7 @@ impl ProcPidFileINode {
                 .unwrap_or_default(),
             ProcPidFileKind::Auxv => arg_area::auxv(&proc),
             ProcPidFileKind::Cgroup => crate::cgroup::proc_cgroup_text(&proc).into_bytes(),
+            ProcPidFileKind::Timers => checkpoint::timers_text(&proc).into_bytes(),
             ProcPidFileKind::OomScoreAdj => oom::adj_text(&proc).into_bytes(),
             ProcPidFileKind::OomAdj => oom::legacy_text(&proc).into_bytes(),
             ProcPidFileKind::OomScore => oom::score_text(&proc).into_bytes(),
@@ -6050,7 +6070,7 @@ mod pid_task_dir_tests {
             names_of(&dir),
             alloc::vec![
                 ".", "..", "comm", "stat", "status", "fd", "fdinfo", "cwd", "root", "exe", "io",
-                "maps", "ns", "mem"
+                "maps", "ns", "mem", "children"
             ]
         );
         for name in ["comm", "stat", "status"] {
