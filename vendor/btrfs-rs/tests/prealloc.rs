@@ -519,3 +519,23 @@ fn a_full_mixed_volume_with_a_huge_insert_still_unlinks_and_checks() {
         check(&img.0);
     }
 }
+
+#[test]
+fn fallocate_over_speculative_room_makes_it_preallocated() {
+    each_layout("specroom", |fs, _| {
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        // fiemap-tester's "DP": a write, then a block preallocated after it.
+        for i in 0..4u64 {
+            fs.write(a, 2 * i * 4096, &pattern(i as u8, 4096)).unwrap();
+            fs.fallocate(a, (2 * i + 1) * 4096, 4096, false).unwrap();
+        }
+        let k = kinds(fs, a);
+        for i in 0..4u64 {
+            let at = (2 * i + 1) * 4096;
+            assert!(k.iter().any(|&(l, n, u)| u && l <= at && at + 4096 <= l + n), "{i}: {k:?}");
+            let at = 2 * i * 4096;
+            assert!(k.iter().any(|&(l, n, u)| !u && l <= at && at + 4096 <= l + n), "{i}: {k:?}");
+        }
+    });
+}
