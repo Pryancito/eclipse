@@ -1139,6 +1139,9 @@ impl Superblock {
     pub fn incompat_flags(&self) -> u64 {
         get_u64(&self.raw, sb::OFF_INCOMPAT_FLAGS)
     }
+    pub fn set_incompat_flags(&mut self, v: u64) {
+        put_u64(&mut self.raw, sb::OFF_INCOMPAT_FLAGS, v)
+    }
     pub fn csum_type(&self) -> u16 {
         get_u16(&self.raw, sb::OFF_CSUM_TYPE)
     }

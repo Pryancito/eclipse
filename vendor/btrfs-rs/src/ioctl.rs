@@ -47,6 +47,7 @@ pub const BTRFS_IOC_GET_SUBVOL_INFO: u32 = ioc(R, 60, 504);
 pub const BTRFS_IOC_GET_SUBVOL_ROOTREF: u32 = ioc(W | R, 61, 4096);
 pub const BTRFS_IOC_INO_LOOKUP_USER: u32 = ioc(W | R, 62, 4096);
 pub const BTRFS_IOC_SNAP_DESTROY_V2: u32 = ioc(W, 63, 4096);
+pub const BTRFS_IOC_DEFAULT_SUBVOL: u32 = ioc(W, 19, 8);
 
 /// `btrfs_ioctl_vol_args_v2` flags.
 pub const BTRFS_SUBVOL_RDONLY: u64 = 1 << 1;
@@ -146,6 +147,7 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
             | BTRFS_IOC_GET_SUBVOL_ROOTREF
             | BTRFS_IOC_INO_LOOKUP_USER
             | BTRFS_IOC_SNAP_DESTROY_V2
+            | BTRFS_IOC_DEFAULT_SUBVOL
     )
 }
 
@@ -214,6 +216,7 @@ pub fn errno(e: Error) -> i32 {
         Error::Busy => EBUSY,
         Error::QuotaExceeded => EDQUOT,
         Error::CrossDevice => EXDEV,
+        Error::NotPermitted => EPERM,
         Error::Interrupted => EINTR,
         Error::NotEmpty => ENOTEMPTY,
         Error::NotDir => ENOTDIR,
@@ -263,6 +266,11 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Resul
             tree_search(fs, arg, who.root, true)
         }
         BTRFS_IOC_INO_LOOKUP => ino_lookup(fs, arg, who),
+        BTRFS_IOC_DEFAULT_SUBVOL => {
+            admin()?;
+            fs.set_default_subvol(get_u64(arg, 0)).map_err(e)?;
+            Ok(0)
+        }
         BTRFS_IOC_SUBVOL_CREATE | BTRFS_IOC_SUBVOL_CREATE_V2 => {
             let v2 = cmd == BTRFS_IOC_SUBVOL_CREATE_V2;
             let flags = if v2 { get_u64(arg, 16) } else { 0 };

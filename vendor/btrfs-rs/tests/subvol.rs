@@ -255,3 +255,37 @@ fn files_go_into_subvolumes_made_before_quotas() {
     }
     qgroup_report(&img.0);
 }
+
+/// `set-default` as btrfs-progs reads it back (`get-default`), and the
+/// default subvolume cannot be deleted.
+#[test]
+fn the_default_subvolume_is_what_progs_reads() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("default", 256 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        assert_eq!(fs.default_subvol().unwrap(), 5);
+        let id = fs.subvol_create(root, "sub").unwrap();
+        assert_eq!(fs.set_default_subvol(999), Err(Error::NotFound));
+        fs.set_default_subvol(id).unwrap();
+        assert_eq!(fs.default_subvol().unwrap(), id);
+        assert_eq!(fs.subvol_destroy(root, "sub"), Err(Error::NotPermitted));
+        fs.sync().unwrap();
+    }
+    let text = progs(&["check", "--force", "--readonly"], &img.0);
+    assert!(!text.contains("ERROR"), "{text}");
+    let text = progs(&["inspect-internal", "dump-tree", "-t", "root"], &img.0);
+    assert!(text.contains("location key (256 ROOT_ITEM"), "{text}");
+    {
+        let mut fs = mount(&img.0);
+        assert_eq!(fs.default_subvol().unwrap(), 256);
+        fs.set_default_subvol(0).unwrap();
+        fs.subvol_destroy(fs.root_ino(), "sub").unwrap();
+        fs.sync().unwrap();
+    }
+    let text = progs(&["check", "--force", "--readonly"], &img.0);
+    assert!(!text.contains("ERROR"), "{text}");
+}

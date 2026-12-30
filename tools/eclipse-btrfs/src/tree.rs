@@ -297,6 +297,7 @@ mod btrfs_tree {
             E::Busy => libc::EBUSY,
             E::QuotaExceeded => libc::EDQUOT,
             E::CrossDevice => libc::EXDEV,
+            E::NotPermitted => libc::EPERM,
             E::Interrupted => libc::EINTR,
         }
     }

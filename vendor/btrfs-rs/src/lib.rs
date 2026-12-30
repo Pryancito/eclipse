@@ -79,6 +79,8 @@ pub enum Error {
     CrossDevice,
     /// Stopped part way by the caller's interrupt check (`EINTR`).
     Interrupted,
+    /// Refused whoever asks, such as deleting the default subvolume: `EPERM`.
+    NotPermitted,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;

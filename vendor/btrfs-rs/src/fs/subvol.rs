@@ -341,6 +341,49 @@ impl Btrfs {
         self.write_inode(dir, &p)
     }
 
+    /// The subvolume a mount with no `subvol=` or `subvolid=` shows: what
+    /// the root tree's `default` entry names, the top level when it has none.
+    pub fn default_subvol(&mut self) -> Result<u64> {
+        let key = Key::new(ROOT_TREE_DIR, DIR_ITEM_KEY, crate::crc::name_hash(b"default"));
+        Ok(match self.tree().get(ROOT_TREE, key)? {
+            Some(d) => parse_dir_entries(&d)
+                .into_iter()
+                .find(|(_, e)| e.name == b"default")
+                .map_or(FS_TREE, |(_, e)| e.location.objectid),
+            None => FS_TREE,
+        })
+    }
+
+    /// `BTRFS_IOC_DEFAULT_SUBVOL`: make subvolume `id` (0 is the top level)
+    /// the default. One that is not there is `ENOENT`.
+    pub fn set_default_subvol(&mut self, id: u64) -> Result<()> {
+        let id = if id == 0 { FS_TREE } else { id };
+        if id != FS_TREE && !self.subvolume_ids()?.contains(&id) {
+            return Err(Error::NotFound);
+        }
+        self.prepare_mutation()?;
+        let key = Key::new(ROOT_TREE_DIR, DIR_ITEM_KEY, crate::crc::name_hash(b"default"));
+        let item = DirEntryRaw {
+            location: Key::new(id, ROOT_ITEM_KEY, u64::MAX),
+            transid: 0,
+            dir_type: FT_DIR,
+            name: b"default".to_vec(),
+            data: Vec::new(),
+        }
+        .encode();
+        {
+            let mut t = self.tree();
+            match t.delete(ROOT_TREE, key) {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+            t.insert(ROOT_TREE, key, &item)?;
+        }
+        let flags = self.vol.sb.incompat_flags();
+        self.vol.sb.set_incompat_flags(flags | INCOMPAT_DEFAULT_SUBVOL);
+        self.commit(false)
+    }
+
     /// `BTRFS_IOC_SUBVOL_CREATE`: a new empty subvolume `name` in `dir`.
     /// Returns its id.
     pub fn subvol_create(&mut self, dir: u64, name: &(impl AsRef<[u8]> + ?Sized)) -> Result<u64> {
@@ -422,6 +465,9 @@ impl Btrfs {
             })?;
         if has_children {
             return Err(Error::NotEmpty);
+        }
+        if self.default_subvol()? == id {
+            return Err(Error::NotPermitted);
         }
         self.remove_entry(dir, name)?;
         let parent = rt(dir);

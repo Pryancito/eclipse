@@ -267,6 +267,7 @@ pub(super) fn map_err(e: BtrfsError) -> FsError {
         BtrfsError::Busy => FsError::Busy,
         BtrfsError::QuotaExceeded => FsError::QuotaExceeded,
         BtrfsError::CrossDevice => FsError::NotSameFs,
+        BtrfsError::NotPermitted => FsError::NotPermitted,
         BtrfsError::Interrupted => FsError::Interrupted,
     }
 }

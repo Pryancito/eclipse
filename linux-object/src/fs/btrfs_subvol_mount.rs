@@ -61,15 +61,19 @@ fn wanted(data: &str) -> Result<(Option<&str>, Option<u64>)> {
 }
 
 /// `fs` (a btrfs just opened or shared) as `data`'s `subvol=` / `subvolid=`
-/// asks to see it: unchanged when neither is given or both name the top
-/// level. A path that is missing is `ENOENT`; one that is not a subvolume's
+/// asks to see it, the default subvolume when neither is given: unchanged
+/// when that is the top level. A path that is missing is `ENOENT`; one that is not a subvolume's
 /// root, or that is not the subvolume `subvolid=` names, is `EINVAL`.
 pub(crate) fn subvol_view(fs: Arc<dyn FileSystem>, data: &str) -> Result<Arc<dyn FileSystem>> {
-    let (path, id) = wanted(data)?;
-    if path.is_none() && id.is_none() {
-        return Ok(fs);
-    }
+    let (path, mut id) = wanted(data)?;
     let (btrfs, top) = btrfs_of(&fs.root_inode()).ok_or(FsError::NotSupported)?;
+    if path.is_none() && id.is_none() {
+        // The default subvolume (`btrfs subvolume set-default`).
+        match btrfs.locked().default_subvol() {
+            Ok(TOP_LEVEL) | Err(_) => return Ok(fs),
+            Ok(d) => id = Some(d),
+        }
+    }
     let root = btrfs.subvol_root(top, path, id)?;
     if root == top {
         return Ok(fs);
