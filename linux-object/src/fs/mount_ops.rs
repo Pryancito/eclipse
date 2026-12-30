@@ -177,7 +177,11 @@ fn opened_on(disk: &str, fstype: &str, read_only: bool) -> Option<Arc<dyn FileSy
     if o.fstype != fstype || (o.read_only && !read_only) {
         return None;
     }
-    o.fs.upgrade()
+    let fs = o.fs.upgrade()?;
+    // What still holds it after its last umount (a cached inode) does not
+    // make the disk its own: a mkfs since then made another volume there.
+    drop(opened);
+    super::btrfs_mount::btrfs_still_on_disk(&fs).then_some(fs)
 }
 
 fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {

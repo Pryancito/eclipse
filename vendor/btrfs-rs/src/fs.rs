@@ -327,6 +327,23 @@ impl Btrfs {
         FIRST_FREE_OBJECTID
     }
 
+    /// Whether the device's superblock is still the one this mount keeps:
+    /// the same volume (fsid), not written since by anyone else (the same
+    /// generation and features). A `mkfs` or a `btrfstune` between two
+    /// mounts of the device makes it another volume.
+    pub fn device_superblock_is_ours(&self) -> bool {
+        let mut raw = alloc::vec![0u8; SUPERBLOCK_SIZE];
+        if self.vol.dev.read_at(SUPERBLOCK_OFFSETS[0], &mut raw).is_err() {
+            return false;
+        }
+        let disk = Superblock { raw };
+        let sb = &self.vol.sb;
+        disk.fsid() == sb.fsid()
+            && disk.generation() == sb.generation()
+            && disk.incompat_flags() == sb.incompat_flags()
+            && disk.compat_ro_flags() == sb.compat_ro_flags()
+    }
+
     pub fn fsinfo(&self) -> FsStat {
         FsStat {
             block_size: self.vol.sectorsize as u64,

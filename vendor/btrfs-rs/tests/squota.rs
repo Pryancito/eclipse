@@ -248,6 +248,15 @@ fn btrfstune_simple_quotas_are_kept() {
         for i in 0..50 {
             file(&mut fs, d, &format!("n{i}"), 5000 + i * 100);
         }
+        // What fsstress does besides: clones, preallocation, cuts.
+        let big = file(&mut fs, d, "big", 300_000);
+        let c = fs.create(d, "clone", FileKind::Regular, 0o644, 0).unwrap();
+        fs.clone_range(big, 0, c, 0, 0).unwrap();
+        fs.write(c, 8192, &[9u8; 5000]).unwrap();
+        fs.fallocate(c, 409_600, 204_800, false).unwrap();
+        fs.truncate(big, 70_000).unwrap();
+        let s = fs.create(d, "sym", FileKind::Symlink, 0o777, 0).unwrap();
+        fs.write_symlink(s, 0, b"n3").unwrap();
         fs.unlink(root, "old").unwrap();
         fs.sync().unwrap();
     }

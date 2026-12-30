@@ -675,6 +675,17 @@ impl BtrfsMountFs {
     }
 }
 
+/// Whether `fs`, a btrfs opened on a disk earlier, is still what the disk
+/// holds: a `mkfs` or a `btrfstune` since its last mount made the disk
+/// another volume, which a new mount must open afresh. Anything that is
+/// not a btrfs of this kernel is taken as it is.
+pub(crate) fn btrfs_still_on_disk(fs: &Arc<dyn FileSystem>) -> bool {
+    match btrfs_of(&fs.root_inode()) {
+        Some((b, _)) => b.locked().device_superblock_is_ours(),
+        None => true,
+    }
+}
+
 pub(super) fn btrfs_of(inode: &Arc<dyn INode>) -> Option<(Arc<BtrfsMountFs>, u64)> {
     let b = inode.as_any_ref().downcast_ref::<BtrfsMountINode>()?;
     Some((b.fs.clone(), b.ino))
