@@ -32,6 +32,7 @@ impl Syscall<'_> {
         // the first chunk only was a short read of every larger request,
         // which fsx takes for a broken file (xfstests generic/091).
         let total = iovs.total_len();
+        linux_object::fs::user_rw_window(offset, total)?;
         let mut buf = crate::try_zeroed_buf(total.min(super::SYSCALL_IO_MAX))?;
         let mut done = 0usize;
         while done < total {
@@ -47,8 +48,13 @@ impl Syscall<'_> {
             if n == 0 {
                 break;
             }
-            iovs.write_from_buf_at(done, &buf[..n])?;
-            done += n;
+            // A segment that faults ends the read with what came before it,
+            // as `readv(2)` returns.
+            let (placed, r) = iovs.write_from_buf_at_partial(done, &buf[..n]);
+            done += placed;
+            if let Err(e) = r {
+                return if done > 0 { Ok(done) } else { Err(e.into()) };
+            }
             if n < want {
                 break;
             }

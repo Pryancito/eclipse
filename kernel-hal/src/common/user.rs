@@ -1237,6 +1237,13 @@ impl<P: Write> IoVecs<P> {
     /// so a scatter read fills an iovec list of any size through a bounded
     /// kernel buffer. Returns the number of bytes placed.
     pub fn write_from_buf_at(&mut self, offset: usize, buf: &[u8]) -> Result<usize> {
+        let (placed, r) = self.write_from_buf_at_partial(offset, buf);
+        r.map(|_| placed)
+    }
+
+    /// [`Self::write_from_buf_at`] that also says how many bytes went to
+    /// the segments before the one that faulted: `readv(2)` returns those.
+    pub fn write_from_buf_at_partial(&mut self, offset: usize, buf: &[u8]) -> (usize, Result<()>) {
         let mut skip = offset;
         let mut placed = 0usize;
         for vec in self.vec.iter_mut() {
@@ -1248,11 +1255,13 @@ impl<P: Write> IoVecs<P> {
                 continue;
             }
             let n = (vec.len - skip).min(buf.len() - placed);
-            vec.ptr.add(skip).write_array(&buf[placed..placed + n])?;
+            if let Err(e) = vec.ptr.add(skip).write_array(&buf[placed..placed + n]) {
+                return (placed, Err(e));
+            }
             placed += n;
             skip = 0;
         }
-        Ok(placed)
+        (placed, Ok(()))
     }
 
     pub fn write_from_buf(&mut self, mut buf: &[u8]) -> Result<usize> {
