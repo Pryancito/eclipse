@@ -318,7 +318,11 @@ impl Syscall<'_> {
         // then dropped the bit and handed back a normal mapping — probes
         // that asked for huge pages thought they got them.
         mmap_no_hugetlb(flags)?;
-        let map_32bit = MAP_32BIT != 0 && flags & MAP_32BIT != 0;
+        // An x86_64 flag: elsewhere `MAP_32BIT` is 0 and nothing asks for it.
+        #[cfg(target_arch = "x86_64")]
+        let map_32bit = flags & MAP_32BIT != 0;
+        #[cfg(not(target_arch = "x86_64"))]
+        let map_32bit = false;
         let flags = MmapFlags::from_bits_truncate(flags);
         info!(
             "mmap: addr={:#x}, size={:#x}, prot={:?}, flags={:?}, fd={:?}, offset={:#x}",
