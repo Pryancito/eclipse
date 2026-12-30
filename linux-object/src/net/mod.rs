@@ -1818,6 +1818,11 @@ pub trait Socket: Send + Sync + Debug + downcast_rs::DowncastSync {
     fn peer_pid(&self) -> Option<i32> {
         None
     }
+    /// The thread on the other end when the two were wired
+    /// (`SO_PEERPIDFD_THREAD`). Only AF_UNIX records it.
+    fn peer_tid(&self) -> Option<u64> {
+        None
+    }
     /// `SO_PEERCRED`'s `struct ucred` as this socket took it when it was
     /// wired to its peer (`sk_peer_cred`), if it took one. Only AF_UNIX does.
     /// A snapshot and not the peer's credentials now: a process that

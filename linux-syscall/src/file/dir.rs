@@ -414,6 +414,11 @@ impl Syscall<'_> {
     /// The unlinkat() system call operates in exactly the same way as either unlink or rmdir.
     pub fn sys_unlinkat(&self, dirfd: FileDesc, path: UserInPtr<u8>, flags: usize) -> SysResult {
         let path = &*path.as_c_path()?;
+        self.unlinkat_path(dirfd, path, flags)
+    }
+
+    /// [`sys_unlinkat`](Self::sys_unlinkat) of a path already in the kernel.
+    pub(crate) fn unlinkat_path(&self, dirfd: FileDesc, path: &str, flags: usize) -> SysResult {
         let remove_dir = unlinkat_removes_a_directory(flags)?;
         info!(
             "unlinkat: dirfd={:?}, path={:?}, remove_dir={}",

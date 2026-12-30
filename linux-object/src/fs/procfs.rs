@@ -65,6 +65,7 @@ mod pid_ns_root;
 mod tid_top;
 pub use pid_ns_root::ProcNsFS;
 /// `/proc/<pid>/oom_score_adj`, `oom_adj` and `oom_score`.
+mod coredump_sysctl;
 mod ipc_sysctl;
 mod locks;
 mod maps;
@@ -699,6 +700,12 @@ fn proc_task_stat(proc: &Process, thread: Option<&Arc<Thread>>) -> String {
     rest[40 - 5] = rt_priority;
     rest[41 - 5] = policy;
     layout::fill_stat(&mut rest, layout::Mm::of(proc), may_read_innards_of(proc));
+    // `kstkesp`/`kstkeip`, which Linux shows only for a task in a core dump.
+    let held = proc.try_linux().and_then(|l| l.core.stack_of(pid));
+    if let Some((sp, pc)) = held.filter(|_| may_read_innards_of(proc)) {
+        rest[29 - 5] = sp as i64;
+        rest[30 - 5] = pc as i64;
+    }
 
     // `do_task_stat` calls `proc_task_name(m, task, false)`: field 2 is the
     // name as it is, unescaped (only `status` escapes it). A reader splits
@@ -2042,7 +2049,9 @@ impl INode for ProcSysKernelDirINode {
                 inode: 321,
                 generate: || "0\n".into(),
             }))),
-            _ => ipc_sysctl::find(name).ok_or(FsError::EntryNotFound),
+            _ => ipc_sysctl::find(name)
+                .or_else(|| coredump_sysctl::find(name))
+                .ok_or(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
@@ -2070,7 +2079,9 @@ impl INode for ProcSysKernelDirINode {
             20 => Ok("tainted".into()),
             _ => ipc_sysctl::FILES
                 .get(id - 21)
-                .map(|(n, _)| String::from(*n))
+                .map(|(n, _)| *n)
+                .or_else(|| coredump_sysctl::name(id - 21 - ipc_sysctl::FILES.len()))
+                .map(String::from)
                 .ok_or(FsError::EntryNotFound),
         }
     }

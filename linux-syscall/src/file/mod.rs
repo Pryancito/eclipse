@@ -7,6 +7,7 @@ use linux_object::fs::*;
 
 mod aio;
 mod copy_checks;
+mod core_open;
 mod ctty;
 mod dir;
 mod drm_prime;

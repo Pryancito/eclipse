@@ -90,7 +90,7 @@ pub fn boot_options() -> BootOptions {
 fn exit_status(raw: Option<i64>) -> i32 {
     let code = match raw {
         None => -1,
-        Some(sig) if sig < 0 => 128i64.saturating_sub(sig),
+        Some(sig) if sig < 0 => 128 + ((-sig) & 0x7f),
         Some(code) => code,
     };
     code.clamp(i32::MIN as i64, i32::MAX as i64) as i32

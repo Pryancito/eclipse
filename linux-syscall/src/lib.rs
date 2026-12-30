@@ -52,6 +52,7 @@ pub use self::restart::{
 };
 pub use self::rseq::{rseq_before_user, RseqResume};
 pub use self::time::run_cpu_timers;
+pub use self::task::ExecArrays;
 
 mod consts {
     // generated from syscall.h.in

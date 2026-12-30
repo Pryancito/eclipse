@@ -78,6 +78,7 @@ pub use mm_share::AspaceLock;
 /// The per-process knobs of the address space: core dump filter, range
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
+pub mod core_state;
 mod grows_down;
 pub mod acct;
 pub mod keys;
@@ -539,6 +540,7 @@ impl NewChild for Process {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
             nsproxy: RwLock::new(linux_parent.nsproxy()),
+            core: Default::default(),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),
             pid: pid_ns::PidNumber::new(
@@ -912,6 +914,12 @@ pub const fn exit_code_killed_by(sig: u8) -> i64 {
     -(sig as i64)
 }
 
+/// [`exit_code_killed_by`] for a process that left a core behind: the
+/// status word's `WCOREDUMP` bit (`0x80`) rides along with the signal.
+pub const fn exit_code_killed_by_core(sig: u8) -> i64 {
+    -((sig as i64 & 0x7f) | 0x80)
+}
+
 /// The `wait(2)` status word for a child that has finished: `WIFEXITED` with
 /// `WEXITSTATUS`, or `WIFSIGNALED` with `WTERMSIG`.
 ///
@@ -923,8 +931,8 @@ pub const fn exit_code_killed_by(sig: u8) -> i64 {
 /// an interrupted one, and a shell never prints "Killed".
 pub fn wait_status_exited(raw: i64) -> i32 {
     if raw < 0 {
-        // Killed by `-raw`. No core-dump bit: this kernel dumps no cores.
-        (-raw as i32) & 0x7f
+        // Killed by `-raw`, with `WCOREDUMP` (0x80) when it left a core.
+        (-raw as i32) & 0xff
     } else {
         // exit(2) takes an int and the parent sees only its low byte, which
         // is why `exit(256)` is `exit(0)`.
@@ -1249,6 +1257,8 @@ pub struct LinuxProcess {
     mnt_ns: RwLock<Arc<crate::fs::MountNamespace>>,
     /// Its UTS and IPC namespaces.
     nsproxy: RwLock<NsProxy>,
+    /// Its core dump, while one is written, and what it left.
+    pub core: core_state::CoreState,
     /// Its credentials are in a user namespace other than the initial one,
     /// so the ids it is shown are translated ([`Self::view_metadata`]).
     /// Kept beside them so a `stat` outside one asks no lock.
@@ -1869,6 +1879,7 @@ impl LinuxProcess {
             root_inode: RwLock::new(root_inode),
             mnt_ns: RwLock::new(crate::fs::MountNamespace::initial()),
             nsproxy: RwLock::new(NsProxy::initial()),
+            core: Default::default(),
             own_user_ns: AtomicBool::new(false),
             exec_claimed: AtomicBool::new(false),
             pid: pid_ns::PidNumber::new(PidNamespace::initial()),

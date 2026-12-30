@@ -32,6 +32,7 @@ use zircon_object::vm::{USER_ASPACE_BASE, USER_ASPACE_SIZE, USER_STACK_PAGES};
 
 /// What an exec hands the new program, and when that is too much.
 mod exec_args;
+pub use exec_args::ExecArrays;
 /// `execveat(2)`, and how both execs find what they run.
 mod execveat;
 use execveat::exec_target;
@@ -1702,14 +1703,26 @@ impl Syscall<'_> {
         envp: UserInPtr<UserInPtr<u8>>,
         flags: usize,
     ) -> SysResult {
+        let path_str = path.as_c_path().inspect_err(|&e| {
+            error!("execve: path.as_c_path() failed: {:?}", e);
+        })?;
+        self.exec_path(dirfd, &path_str, ExecArrays::User(argv, envp), flags)
+            .await
+    }
+
+    /// [`Self::exec_at`] past reading the name: the arrays from the caller's
+    /// memory, or given by the kernel (the core dump helper).
+    pub async fn exec_path(
+        &mut self,
+        dirfd: FileDesc,
+        path_str: &str,
+        arrays: ExecArrays,
+        flags: usize,
+    ) -> SysResult {
         // Stage by stage, for `/proc/perf/kernel` (`exec_stats`).
         use linux_object::loader::exec_stats::{self, Lap, Stage};
         let started = exec_stats::now();
         let mut lap = Lap::start();
-        let path_str = path.as_c_path().inspect_err(|&e| {
-            error!("execve: path.as_c_path() failed: {:?}", e);
-        })?;
-        let path_str: &str = &path_str;
         // Normal program launch — keep at debug so shells / fork+exec loops
         // don't pay a synchronous serial write per exec at the default LOG=warn.
         debug!("EXECVE: path={:?}", path_str);
@@ -1794,16 +1807,23 @@ impl Syscall<'_> {
             self.read_cstring_array(array, &mut budget)
                 .inspect_err(|&e| error!("execve: reading {} failed: {:?}", what, e))
         };
-        let args = exec_args::argv_or_empty(if argv.is_null() {
-            Vec::new()
-        } else {
-            read(argv, "argv")?
-        });
-        let envs: Vec<String> = if envp.is_null() {
-            Vec::new()
-        } else {
-            read(envp, "envp")?
+        let (args, envs) = match arrays {
+            ExecArrays::User(argv, envp) => {
+                let a = if argv.is_null() {
+                    Vec::new()
+                } else {
+                    read(argv, "argv")?
+                };
+                let e = if envp.is_null() {
+                    Vec::new()
+                } else {
+                    read(envp, "envp")?
+                };
+                (a, e)
+            }
+            ExecArrays::Kernel(a, e) => (a, e),
         };
+        let args = exec_args::argv_or_empty(args);
         // Bound argv+envp so a huge argument list -- a glob like `rm dir/*`
         // expanding to thousands of paths -- fails with E2BIG instead of
         // overrunning the initial stack image the loader builds. Without this

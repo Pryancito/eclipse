@@ -268,6 +268,11 @@ struct UnixInner {
     /// setuid binary and be seen as root by a daemon that checks
     /// `SO_PEERCRED`.
     cred: Option<[u8; 12]>,
+    /// The thread that took `cred` (`sk_peer_pid[PIDTYPE_PID]` of the
+    /// peer): what `SO_PEERPIDFD_THREAD` names.
+    cred_tid: Option<u64>,
+    /// The peer's `cred_tid` as it was when the two were wired.
+    peer_tid: Option<u64>,
     /// The `(dev, inode)` of the filesystem node `bind` made for this
     /// socket's pathname, which a `connect` or `sendto` by that name must
     /// find there: an unlinked or replaced node no longer reaches it.
@@ -604,6 +609,8 @@ impl Default for UnixSocketState {
                 cred: None,
                 fs_node: None,
                 peer_cred: None,
+                cred_tid: None,
+                peer_tid: None,
                 pending_fds: VecDeque::new(),
                 passcred: false,
                 reuse_addr: false,
@@ -643,8 +650,16 @@ impl UnixSocketState {
     /// is taken.
     pub fn snapshot_cred(&self) {
         if let Some(cred) = crate::process::current_ucred().map(ucred_bytes) {
-            self.inner.lock().cred = Some(cred);
+            let mut inner = self.inner.lock();
+            inner.cred = Some(cred);
+            inner.cred_tid = current_tid();
         }
+    }
+
+    /// The thread on the other end as it was when the two were wired
+    /// (`SO_PEERPIDFD_THREAD`).
+    pub fn peer_tid(&self) -> Option<u64> {
+        self.inner.lock().peer_tid
     }
 
     /// Record the `type` this socket was requested with (see `UnixInner::sock_type`).
@@ -662,13 +677,13 @@ impl UnixSocketState {
     /// Wire two sockets together bidirectionally.
     /// Must be called while neither inner lock is held.
     pub fn connect_pair(a: &Arc<Self>, b: &Arc<Self>) {
-        let (a_name, a_cred, a_sndbuf) = {
+        let (a_name, a_cred, a_sndbuf, a_tid) = {
             let ai = a.inner.lock();
-            (ai.path.clone(), ai.cred, ai.bufs.sndbuf)
+            (ai.path.clone(), ai.cred, ai.bufs.sndbuf, ai.cred_tid)
         };
-        let (b_name, b_cred, b_sndbuf) = {
+        let (b_name, b_cred, b_sndbuf, b_tid) = {
             let bi = b.inner.lock();
-            (bi.path.clone(), bi.cred, bi.bufs.sndbuf)
+            (bi.path.clone(), bi.cred, bi.bufs.sndbuf, bi.cred_tid)
         };
         {
             let mut ai = a.inner.lock();
@@ -676,6 +691,7 @@ impl UnixSocketState {
             ai.queue_cap = b_sndbuf;
             ai.peer_name = b_name;
             ai.peer_cred = b_cred;
+            ai.peer_tid = b_tid;
             ai.peer = Some(Arc::downgrade(&b.inner));
             ai.connected = true;
             // Do NOT latch WRITABLE on the eventbus. Stream sockets report
@@ -690,6 +706,7 @@ impl UnixSocketState {
             bi.queue_cap = a_sndbuf;
             bi.peer_name = a_name;
             bi.peer_cred = a_cred;
+            bi.peer_tid = a_tid;
             bi.peer = Some(Arc::downgrade(&a.inner));
             bi.connected = true;
         }
@@ -1225,9 +1242,13 @@ impl UnixSocketState {
     /// (`unix_dgram_connect` has no `EISCONN`).
     pub fn connect_dgram(&self, path: &str) -> LxResult<()> {
         let target = Self::resolve_dgram(path, &self.inner)?;
-        let target_cred = target.inner.lock().cred;
+        let (target_cred, target_tid) = {
+            let t = target.inner.lock();
+            (t.cred, t.cred_tid)
+        };
         let mut inner = self.inner.lock();
         inner.peer_cred = target_cred;
+        inner.peer_tid = target_tid;
         inner.peer = Some(Arc::downgrade(&target.inner));
         inner.peer_closed = false;
         inner.connected = true;
@@ -1323,8 +1344,15 @@ impl UnixSocketState {
             server_side.set_owner_pid(server.owner_pid());
             // `copy_peercred(sk, other)`: the client sees the credentials
             // the listener took at `listen`.
-            let listener_cred = server.inner.lock().cred;
-            server_side.inner.lock().cred = listener_cred;
+            let (listener_cred, listener_tid) = {
+                let si = server.inner.lock();
+                (si.cred, si.cred_tid)
+            };
+            {
+                let mut ss = server_side.inner.lock();
+                ss.cred = listener_cred;
+                ss.cred_tid = listener_tid;
+            }
             {
                 let mut si = server.inner.lock();
                 // `unix_stream_connect`: not listening any more, or shut
@@ -2396,6 +2424,7 @@ impl Socket for UnixSocketState {
         }
         inner.peer = None;
         inner.peer_cred = None;
+        inner.peer_tid = None;
         inner.peer_closed = false;
         inner.connected = false;
         // As in `connect_dgram`: the EOF the old peer announced is gone.
@@ -2430,6 +2459,7 @@ impl Socket for UnixSocketState {
         // that connects from now on is shown. Taken before our lock, since
         // it reads the caller's credentials.
         let cred = crate::process::current_ucred().map(ucred_bytes);
+        let tid = current_tid();
         // `unix_listen`: only STREAM/SEQPACKET; DGRAM is `EOPNOTSUPP`.
         // Without the type check, `socket(AF_UNIX, SOCK_DGRAM); bind;
         // listen` succeeded and produced a "listener" nothing can accept
@@ -2456,6 +2486,8 @@ impl Socket for UnixSocketState {
             // `SO_PEERCRED` on a listening socket names its owner (gVisor
             // `PeerCredAfterListen`).
             inner.peer_cred = cred;
+            inner.cred_tid = tid;
+            inner.peer_tid = tid;
         }
         Ok(0)
     }
@@ -2634,6 +2666,10 @@ impl Socket for UnixSocketState {
     /// The peer's credentials as they were when the two were wired.
     fn peer_cred(&self) -> Option<[u8; 12]> {
         self.inner.lock().peer_cred
+    }
+
+    fn peer_tid(&self) -> Option<u64> {
+        UnixSocketState::peer_tid(self)
     }
 
     fn peer_pid(&self) -> Option<i32> {
@@ -3079,3 +3115,9 @@ mod backlog_tests;
 /// each message (LTP `bpf_prog01`-`07` send through one).
 #[cfg(test)]
 mod bpf_filter_tests;
+
+/// The calling thread's id, if a user thread is on this CPU.
+fn current_tid() -> Option<u64> {
+    let t = kernel_hal::thread::get_current_thread()?;
+    Some(t.downcast::<zircon_object::task::Thread>().ok()?.id())
+}

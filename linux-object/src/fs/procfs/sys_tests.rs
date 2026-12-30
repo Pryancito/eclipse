@@ -131,11 +131,13 @@ fn every_node_is_of_procfs_and_has_an_inode_of_its_own() {
     assert!(ProcFS.sync().is_ok());
 }
 
-/// Every value of `/proc/sys` is one line.
+/// Every value of `/proc/sys` is one line, but `kernel/core_modes`: Linux
+/// writes one mode a line there.
 #[test]
 fn every_value_of_proc_sys_is_a_line() {
     for (path, node) in sys_tree() {
-        if node.metadata().unwrap().type_ != FileType::File || path.starts_with("sysvipc") {
+        let many = path.starts_with("sysvipc") || path == "sys/kernel/core_modes";
+        if node.metadata().unwrap().type_ != FileType::File || many {
             continue;
         }
         let text = read_all(&node);
