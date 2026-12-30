@@ -5,8 +5,8 @@
 use super::*;
 use crate::on_a_thread::on_a_thread;
 use alloc::boxed::Box;
-use linux_object::process::LinuxProcess;
 use core::convert::TryInto;
+use linux_object::process::LinuxProcess;
 use linux_object::seccomp::{op, RET_ALLOW, RET_ERRNO, RET_USER_NOTIF};
 use rcore_fs_ramfs::RamFS;
 use zircon_object::task::ROOT_JOB;
@@ -141,7 +141,13 @@ fn what_is_refused_installs_nothing() {
                     ok.at(),
                     LxError::EINVAL,
                 ),
-                ("an unknown flag", SET_MODE_FILTER, 1 << 7, ok.at(), LxError::EINVAL),
+                (
+                    "an unknown flag",
+                    SET_MODE_FILTER,
+                    1 << 7,
+                    ok.at(),
+                    LxError::EINVAL,
+                ),
                 ("strict, flags", SET_MODE_STRICT, 1, 0, LxError::EINVAL),
                 ("strict, args", SET_MODE_STRICT, 0, ok.at(), LxError::EINVAL),
                 ("no such operation", 99, 0, 0, LxError::EINVAL),
@@ -243,12 +249,20 @@ fn every_flag_is_known() {
                 FLAG_TSYNC_ESRCH,
             ];
             for f in known {
-                assert_eq!(sys.sys_seccomp(SET_MODE_FILTER, f, 0), Err(LxError::EFAULT), "{f:#x}");
+                assert_eq!(
+                    sys.sys_seccomp(SET_MODE_FILTER, f, 0),
+                    Err(LxError::EFAULT),
+                    "{f:#x}"
+                );
             }
             let all = known.iter().fold(0, |a, f| a | f);
             for one in [FLAG_TSYNC, FLAG_NEW_LISTENER] {
                 let f = all & !(FLAG_TSYNC | FLAG_NEW_LISTENER) | one;
-                assert_eq!(sys.sys_seccomp(SET_MODE_FILTER, f, 0), Err(LxError::EFAULT), "{f:#x}");
+                assert_eq!(
+                    sys.sys_seccomp(SET_MODE_FILTER, f, 0),
+                    Err(LxError::EFAULT),
+                    "{f:#x}"
+                );
             }
         })
     });
@@ -262,7 +276,10 @@ fn the_sizes_of_the_notification_structs() {
             let at = sizes.as_mut_ptr() as usize;
             assert_eq!(sys.sys_seccomp(GET_NOTIF_SIZES, 0, at), Ok(0));
             assert_eq!(sizes, [80, 24, 64]);
-            assert_eq!(sys.sys_seccomp(GET_NOTIF_SIZES, 1, at), Err(LxError::EINVAL));
+            assert_eq!(
+                sys.sys_seccomp(GET_NOTIF_SIZES, 1, at),
+                Err(LxError::EINVAL)
+            );
         })
     });
 }
@@ -283,7 +300,9 @@ fn a_new_listener_is_a_close_on_exec_descriptor_and_the_only_one() {
         Box::pin(async move {
             assert_eq!(sys.sys_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), Ok(0));
             let p = Prog::answering(RET_USER_NOTIF);
-            let fd = sys.sys_seccomp(SET_MODE_FILTER, FLAG_NEW_LISTENER, p.at()).unwrap();
+            let fd = sys
+                .sys_seccomp(SET_MODE_FILTER, FLAG_NEW_LISTENER, p.at())
+                .unwrap();
             let l = listener(sys, fd);
             assert!(!l.notifier().is_orphaned(), "this thread has it");
             assert_eq!(sys.linux_process().fd_cloexec(fd.into()), Ok(true));
@@ -325,7 +344,10 @@ fn the_listener_ioctls_meet_user_memory() {
             // A buffer that is not all zeros, and none at all.
             let mut req = [0u8; 80];
             req[8] = 0xff;
-            assert_eq!(ioctl(NOTIF_RECV, req.as_mut_ptr() as usize).await, Err(LxError::EINVAL));
+            assert_eq!(
+                ioctl(NOTIF_RECV, req.as_mut_ptr() as usize).await,
+                Err(LxError::EINVAL)
+            );
             assert_eq!(ioctl(NOTIF_RECV, 0).await, Err(LxError::EFAULT));
             let mut req = [0u8; 80];
             assert_eq!(ioctl(NOTIF_RECV, req.as_mut_ptr() as usize).await, Ok(0));
@@ -335,9 +357,18 @@ fn the_listener_ioctls_meet_user_memory() {
             assert_eq!(pid as u64, sys.thread.id());
             assert_eq!(&req[16..80], &data.to_bytes());
 
-            assert_eq!(ioctl(NOTIF_ID_VALID, &id as *const u64 as usize).await, Ok(0));
-            assert_eq!(ioctl(NOTIF_ID_VALID_WRONG_DIR, &id as *const u64 as usize).await, Ok(0));
-            assert_eq!(ioctl(NOTIF_SET_FLAGS, 0xffff_ffff).await, Err(LxError::EINVAL));
+            assert_eq!(
+                ioctl(NOTIF_ID_VALID, &id as *const u64 as usize).await,
+                Ok(0)
+            );
+            assert_eq!(
+                ioctl(NOTIF_ID_VALID_WRONG_DIR, &id as *const u64 as usize).await,
+                Ok(0)
+            );
+            assert_eq!(
+                ioctl(NOTIF_SET_FLAGS, 0xffff_ffff).await,
+                Err(LxError::EINVAL)
+            );
             assert_eq!(ioctl(NOTIF_SET_FLAGS, 1).await, Ok(0));
             assert_eq!(ioctl(0x1234, 0).await, Err(LxError::EINVAL));
 
@@ -348,18 +379,30 @@ fn the_listener_ioctls_meet_user_memory() {
             addfd[12..16].copy_from_slice(&(fd as u32).to_ne_bytes());
             let at = addfd.as_mut_ptr() as usize;
             let sized = |n: u32| 0x4000_2103 | (n << 16);
-            assert_eq!(ioctl(sized(16), at).await, Err(LxError::EINVAL), "too small");
+            assert_eq!(
+                ioctl(sized(16), at).await,
+                Err(LxError::EINVAL),
+                "too small"
+            );
             addfd[30] = 0xaa;
             assert_eq!(ioctl(sized(40), at).await, Err(LxError::E2BIG));
             addfd[30] = 0;
             addfd[20..24].copy_from_slice(&(!0o2_000_000u32).to_ne_bytes());
-            assert_eq!(ioctl(sized(24), at).await, Err(LxError::EINVAL), "newfd_flags");
+            assert_eq!(
+                ioctl(sized(24), at).await,
+                Err(LxError::EINVAL),
+                "newfd_flags"
+            );
             addfd[20..24].copy_from_slice(&0u32.to_ne_bytes());
             addfd[8..12].copy_from_slice(&0xffu32.to_ne_bytes());
             assert_eq!(ioctl(sized(24), at).await, Err(LxError::EINVAL), "flags");
             addfd[8..12].copy_from_slice(&0u32.to_ne_bytes());
             addfd[16..20].copy_from_slice(&1u32.to_ne_bytes());
-            assert_eq!(ioctl(sized(24), at).await, Err(LxError::EINVAL), "newfd without SETFD");
+            assert_eq!(
+                ioctl(sized(24), at).await,
+                Err(LxError::EINVAL),
+                "newfd without SETFD"
+            );
             addfd[16..20].copy_from_slice(&0u32.to_ne_bytes());
             addfd[12..16].copy_from_slice(&999u32.to_ne_bytes());
             assert_eq!(ioctl(sized(24), at).await, Err(LxError::EBADF));
@@ -369,7 +412,10 @@ fn the_listener_ioctls_meet_user_memory() {
             resp[0..8].copy_from_slice(&id.to_ne_bytes());
             resp[8..16].copy_from_slice(&7i64.to_ne_bytes());
             resp[20..24].copy_from_slice(&1u32.to_ne_bytes());
-            assert_eq!(ioctl(NOTIF_SEND, resp.as_ptr() as usize).await, Err(LxError::EINVAL));
+            assert_eq!(
+                ioctl(NOTIF_SEND, resp.as_ptr() as usize).await,
+                Err(LxError::EINVAL)
+            );
             resp[20..24].copy_from_slice(&0u32.to_ne_bytes());
             assert_eq!(ioctl(NOTIF_SEND, resp.as_ptr() as usize).await, Ok(0));
             assert_eq!(

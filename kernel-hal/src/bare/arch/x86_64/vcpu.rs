@@ -429,6 +429,12 @@ pub struct Vcpu {
     nested_caps: Option<(crate::common::hwvirt::Cr4Features, u32, [u32; 2])>,
     /// VMCALL / VMMCALL are Hyper-V hypercalls ([`Exit::HvHypercall`]).
     hv_hypercalls: bool,
+    /// The guest's PMU, when the host has one and the guest's CPUID asks
+    /// for it ([`vpmu_caps`]).
+    pmu: Option<crate::common::vpmu::GuestPmu>,
+    /// A counter of the guest's overflowed with its interrupt bit: the
+    /// caller raises the guest's LVT performance-counter interrupt.
+    pmi: bool,
 }
 
 enum Hw {
@@ -476,6 +482,8 @@ impl Vcpu {
             want_window: false,
             kick: None,
             hv_hypercalls: false,
+            pmu: None,
+            pmi: false,
             dr: GuestDr::RESET,
             tsc_offset: 0,
             tsc_adjust: 0,
@@ -603,6 +611,19 @@ impl Vcpu {
     pub fn set_cpuid(&mut self, entries: &[CpuidEntry]) {
         self.cpuid = entries.to_vec();
         self.nested_caps = None;
+        // A PMU as the new CPUID gives it, cut to the host's: counters
+        // start from zero (QEMU sets CPUID before the first run).
+        self.pmu = vpmu_caps().and_then(|caps| {
+            let a = self.cpuid_answer(0xa, 0);
+            let core = self.cpuid_answer(0x8000_0001, 0).2 & (1 << 23) != 0;
+            crate::common::vpmu::GuestPmu::new(caps, [a.0, a.1, a.2, a.3], core)
+        });
+    }
+
+    /// A counter overflowed with its interrupt bit since the last call:
+    /// raise the guest's LVT performance-counter interrupt.
+    pub fn take_pmi(&mut self) -> bool {
+        core::mem::take(&mut self.pmi)
     }
 
     /// What `KVM_SET_CPUID2` last set.
@@ -626,6 +647,9 @@ impl Vcpu {
             }),
             MSR_TSC_RATIO => Some(TSC_RATIO_ONE),
             MSR_TSC_ADJUST => Some(self.tsc_adjust),
+            m if self.pmu.as_ref().is_some_and(|p| p.has_msr(m)) => {
+                return self.pmu.as_ref().and_then(|p| p.rdmsr(m));
+            }
             _ => self.msrs.get(&msr).copied(),
         })
         .or_else(|| match msr {
@@ -659,6 +683,17 @@ impl Vcpu {
     /// but IA32_TSC and IA32_TSC_ADJUST only set their value, as KVM does
     /// for host-initiated writes.
     pub fn set_msr_from_host(&mut self, msr: u32, value: u64) -> bool {
+        // User space (migration, reset) sets the overflow status, which a
+        // guest may only clear.
+        if msr == crate::common::vpmu::IA32_PERF_GLOBAL_STATUS {
+            if let Some(p) = self.pmu.as_mut().filter(|p| p.has_msr(msr)) {
+                if value & !(p.global_mask() | 3 << 62) != 0 {
+                    return false;
+                }
+                p.global_status = value;
+                return true;
+            }
+        }
         match msr {
             MSR_TSC => {
                 self.set_tsc_offset(value.wrapping_sub(unsafe { core::arch::x86_64::_rdtsc() }));
@@ -724,6 +759,9 @@ impl Vcpu {
                 self.set_tsc_offset(self.tsc_offset.wrapping_add(delta));
                 self.tsc_adjust = value;
                 true
+            }
+            m if self.pmu.as_ref().is_some_and(|p| p.has_msr(m)) => {
+                self.pmu.as_mut().is_some_and(|p| p.wrmsr(m, value))
             }
             0x1d9 if !crate::common::hwvirt::debugctl_ok(value) => false,
             // Bits 63:40 reserved.
@@ -1115,10 +1153,22 @@ impl Vcpu {
                 // VT-x keeps the guest's DR6 nowhere: it lives in the CPU.
                 let own_dr6 = matches!(self.hw, Hw::Vmx(_));
                 unsafe { dr_enter(&self.dr, own_dr6) };
+                // The guest's counters in the real ones while it runs, the
+                // host's put back after (KVM's mediated PMU).
+                let pmu_host = self
+                    .pmu
+                    .as_ref()
+                    .filter(|p| p.active())
+                    .map(|p| unsafe { pmu_enter(p) });
                 let r = match &mut self.hw {
                     Hw::Svm(s) => s.enter(&mut self.gprs, flush),
                     Hw::Vmx(v) => v.enter(&mut self.gprs, flush),
                 };
+                if let (Some(host), Some(p)) = (pmu_host, self.pmu.as_mut()) {
+                    if unsafe { pmu_exit(p, &host) } {
+                        self.pmi = true;
+                    }
+                }
                 unsafe { dr_exit(&mut self.dr, own_dr6) };
                 if let Some(host) = tsc_aux {
                     unsafe { x86_64::registers::model_specific::Msr::new(MSR_TSC_AUX).write(host) };
@@ -1156,6 +1206,29 @@ impl Vcpu {
                 self.gprs.rcx = c as u64;
                 self.gprs.rdx = d as u64;
                 self.skip(2);
+            }
+            Raw::Rdpmc => {
+                let ecx = self.gprs.rcx as u32;
+                // VMware's pseudo-counters are the backdoor's.
+                if super::virt::vmware_backdoor() && (0x10000..=0x10002).contains(&ecx) {
+                    return Some(Exit::Gp { error: 0 });
+                }
+                let cr4 = self.get_sregs().cr4;
+                // CPL 0, or CR4.PCE (KVM's `kvm_pmu_rdpmc` check).
+                let cpl = self.get_sregs().cs.selector & 3;
+                let v = if cpl != 0 && cr4 & (1 << 8) == 0 {
+                    None
+                } else {
+                    self.pmu.as_ref().and_then(|p| p.rdpmc(ecx))
+                };
+                match v {
+                    Some(v) => {
+                        self.set_reg(Reg::Rax, v & 0xffff_ffff);
+                        self.gprs.rdx = v >> 32;
+                        self.skip(2);
+                    }
+                    None => self.inject_gp(),
+                }
             }
             Raw::Tsc { aux } => {
                 let v = self.get_msr(MSR_TSC).unwrap_or(0);
@@ -1718,6 +1791,8 @@ enum Raw {
     Hypercall,
     /// The guest opened its interrupt window.
     Window,
+    /// RDPMC: the virtual PMU's counter, or #GP.
+    Rdpmc,
     /// Nothing to do: go back in (an exception injected, an NPF retried).
     Again,
 }
@@ -1892,6 +1967,178 @@ unsafe fn write_dr(i: usize, v: u64) {
 /// that already holds the guest's value is not written: a write to a debug
 /// register serialises the CPU, and in the common case (a guest that set
 /// nothing, a CPU that entered it last) none is needed.
+/// The PMU a guest may be given on this host ([`crate::common::vpmu`]):
+/// `None` without one (QEMU's TCG, a VM without a virtual PMU, Intel
+/// perfmon v1). Worked out once.
+pub fn vpmu_caps() -> Option<crate::common::vpmu::PmuCaps> {
+    static CAPS: spin::Once<Option<crate::common::vpmu::PmuCaps>> = spin::Once::new();
+    *CAPS.call_once(|| {
+        use core::arch::x86_64::__cpuid;
+        let v = __cpuid(0);
+        let intel = (v.ebx, v.edx, v.ecx) == (0x756e_6547, 0x4965_6e69, 0x6c65_746e);
+        let amd = (v.ebx, v.edx, v.ecx) == (0x6874_7541, 0x6974_6e65, 0x444d_4163);
+        if !intel && !amd {
+            return None;
+        }
+        let a = if intel && v.eax >= 0xa {
+            let r = __cpuid(0xa);
+            [r.eax, r.ebx, r.ecx, r.edx]
+        } else {
+            [0; 4]
+        };
+        let ext1 = __cpuid(0x8000_0001).ecx;
+        crate::common::vpmu::PmuCaps::from_host(intel, a, ext1)
+    })
+}
+
+/// Intel's full-width counter writes (IA32_PERF_CAPABILITIES.FW_WRITE,
+/// with PDCM): the IA32_A_PMCx aliases take all the counter's bits.
+fn pmc_full_width() -> bool {
+    static FW: spin::Once<bool> = spin::Once::new();
+    *FW.call_once(|| {
+        let pdcm = core::arch::x86_64::__cpuid(1).ecx & (1 << 15) != 0;
+        pdcm && unsafe { x86_64::registers::model_specific::Msr::new(0x345).read() } & (1 << 13)
+            != 0
+    })
+}
+
+/// AMD's PerfMonV2 global control (0xc000_0301), when the host has it.
+fn amd_perf_global() -> bool {
+    static V2: spin::Once<bool> = spin::Once::new();
+    *V2.call_once(|| {
+        let max = core::arch::x86_64::__cpuid(0x8000_0000).eax;
+        max >= 0x8000_0022 && core::arch::x86_64::__cpuid(0x8000_0022).eax & 1 != 0
+    })
+}
+
+/// The host's PMU state that [`pmu_enter`] set aside.
+struct HostPmu {
+    counting: u8,
+    sel: [u64; 8],
+    ctr: [u64; 8],
+    fixed_ctrl: u64,
+    fixed_ctr: [u64; 3],
+    global: u64,
+}
+
+/// Load the guest's counting counters into the real ones (interrupts
+/// off, right before the entry); the host's are kept to put back. Only
+/// what counts is switched: a guest counter that is off keeps its value
+/// in `p`, and the host's counter in that slot keeps going (Intel: paused
+/// by GLOBAL_CTRL while the guest runs).
+unsafe fn pmu_enter(p: &crate::common::vpmu::GuestPmu) -> HostPmu {
+    use crate::common::vpmu::*;
+    use x86_64::registers::model_specific::Msr;
+    let counting = p.counting();
+    let mut h = HostPmu {
+        counting,
+        sel: [0; 8],
+        ctr: [0; 8],
+        fixed_ctrl: 0,
+        fixed_ctr: [0; 3],
+        global: 0,
+    };
+    if p.intel() {
+        h.global = Msr::new(IA32_PERF_GLOBAL_CTRL).read();
+        Msr::new(IA32_PERF_GLOBAL_CTRL).write(0);
+    } else if amd_perf_global() {
+        h.global = Msr::new(0xc000_0301).read();
+    }
+    let ctr_alias = if p.intel() && pmc_full_width() {
+        0x4c1 - IA32_PMC0
+    } else {
+        0
+    };
+    for i in 0..p.gp {
+        if counting & (1 << i) == 0 {
+            continue;
+        }
+        let (sel, ctr) = p.hw_msrs(i);
+        h.sel[i] = Msr::new(sel).read();
+        h.ctr[i] = Msr::new(ctr).read();
+        Msr::new(sel).write(0);
+        Msr::new(ctr + ctr_alias).write(p.ctr[i]);
+        Msr::new(sel).write(p.hw_sel(i));
+    }
+    if p.intel() {
+        if p.fixed > 0 {
+            h.fixed_ctrl = Msr::new(IA32_FIXED_CTR_CTRL).read();
+            for i in 0..p.fixed {
+                h.fixed_ctr[i] = Msr::new(IA32_FIXED_CTR0 + i as u32).read();
+                Msr::new(IA32_FIXED_CTR0 + i as u32).write(p.fixed_ctr[i]);
+            }
+            Msr::new(IA32_FIXED_CTR_CTRL).write(p.hw_fixed_ctrl());
+        }
+        // Last: from here the guest's counters count (also the few
+        // instructions to the entry, which KVM's mediated PMU avoids with
+        // the VMCS's PERF_GLOBAL_CTRL load).
+        let fixed_bits = p.global_ctrl & (((1u64 << p.fixed) - 1) << 32);
+        // An overflow the host's counter left in these slots is not the
+        // guest's.
+        let stale = Msr::new(IA32_PERF_GLOBAL_STATUS).read() & (counting as u64 | fixed_bits);
+        if stale != 0 {
+            Msr::new(IA32_PERF_GLOBAL_OVF_CTRL).write(stale);
+        }
+        Msr::new(IA32_PERF_GLOBAL_CTRL).write(counting as u64 | fixed_bits);
+    } else if amd_perf_global() {
+        Msr::new(0xc000_0301).write(h.global | counting as u64);
+    }
+    h
+}
+
+/// After the run (interrupts still off): the guest's counts back into `p`,
+/// the host's PMU as it was. `true`: a PMI for the guest.
+unsafe fn pmu_exit(p: &mut crate::common::vpmu::GuestPmu, h: &HostPmu) -> bool {
+    use crate::common::vpmu::*;
+    use x86_64::registers::model_specific::Msr;
+    let mut ctr = p.ctr;
+    let mut fixed = p.fixed_ctr;
+    let mut status = 0;
+    if p.intel() {
+        Msr::new(IA32_PERF_GLOBAL_CTRL).write(0);
+        status = Msr::new(IA32_PERF_GLOBAL_STATUS).read();
+    }
+    let ctr_alias = if p.intel() && pmc_full_width() {
+        0x4c1 - IA32_PMC0
+    } else {
+        0
+    };
+    for i in 0..p.gp {
+        if h.counting & (1 << i) == 0 {
+            continue;
+        }
+        let (sel, c) = p.hw_msrs(i);
+        Msr::new(sel).write(0);
+        ctr[i] = Msr::new(c).read();
+        Msr::new(c + ctr_alias).write(h.ctr[i]);
+        Msr::new(sel).write(h.sel[i]);
+    }
+    if p.intel() {
+        if p.fixed > 0 {
+            Msr::new(IA32_FIXED_CTR_CTRL).write(0);
+            for i in 0..p.fixed {
+                fixed[i] = Msr::new(IA32_FIXED_CTR0 + i as u32).read();
+                Msr::new(IA32_FIXED_CTR0 + i as u32).write(h.fixed_ctr[i]);
+            }
+            Msr::new(IA32_FIXED_CTR_CTRL).write(h.fixed_ctrl);
+        }
+        // The guest's overflows are its own: cleared for the host.
+        let guest_bits = status & p.global_mask();
+        if guest_bits != 0 {
+            Msr::new(IA32_PERF_GLOBAL_OVF_CTRL).write(guest_bits);
+        }
+        Msr::new(IA32_PERF_GLOBAL_CTRL).write(h.global);
+        // Only the counters the guest ran can have overflowed for it.
+        let ran = h.counting as u64 | (p.global_ctrl & (((1u64 << p.fixed) - 1) << 32));
+        status &= ran;
+    } else if amd_perf_global() {
+        Msr::new(0xc000_0301).write(h.global);
+    }
+    // A counter that did not run keeps its value (`after_run` reads them
+    // all back).
+    p.after_run(&ctr, &fixed, status)
+}
+
 unsafe fn dr_enter(g: &GuestDr, own_dr6: bool) {
     let mut touched = false;
     if read_dr(7) & DR7_ENABLES != 0 {
@@ -2780,15 +3027,16 @@ mod svm {
             match code {
                 EXIT_VINTR => Raw::Window,
                 EXIT_WRITE_CR4 => Raw::Done(Exit::Cr4Write),
-                // No virtual PMU: no counter RDPMC may read (KVM's
-                // `kvm_emulate_rdpmc` without one is a #GP).
-                EXIT_RDPMC if super::super::virt::vmware_backdoor() => {
+                // VMware's pseudo-counters (0x10000-0x10002) are the
+                // backdoor's; the rest the virtual PMU's (a #GP without
+                // one, as KVM's `kvm_emulate_rdpmc`).
+                EXIT_RDPMC
+                    if super::super::virt::vmware_backdoor()
+                        && (0x10000..=0x10002).contains(&ecx) =>
+                {
                     Raw::Done(Exit::Gp { error: 0 })
                 }
-                EXIT_RDPMC => {
-                    self.inject_exception(13, Some(0));
-                    Raw::Again
-                }
+                EXIT_RDPMC => Raw::Rdpmc,
                 // L2's IRET ends the blocking of L1's virtual NMI for it.
                 EXIT_IRET if self.l2 && self.nested.as_ref().is_some_and(|n| n.vnmi) => {
                     let ic = self.r64(V_INTR) & !(VNMI_BLOCKING as u64);

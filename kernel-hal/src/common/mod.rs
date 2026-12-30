@@ -30,6 +30,7 @@ pub mod getcpu;
 pub mod guard_band;
 pub mod hart_walk;
 pub mod hwvirt;
+pub mod vpmu;
 pub mod iommu;
 pub mod ipi;
 pub mod irq_inflight;

@@ -127,6 +127,19 @@ pub fn mask_supported(leaf: u32, sub: u32, regs: &mut [u32; 4]) -> bool {
     true
 }
 
+/// With the virtual PMU (a host that has a PMU, `kernel_hal::vpmu`): its
+/// counters in leaf 0xA (Intel) or PERFCTR_CORE (AMD, 0x8000_0001.ECX
+/// bit 23), on top of [`mask_supported`]. No PerfMonV2 (0x8000_0022) and
+/// no PDCM / IA32_PERF_CAPABILITIES: version 2 counters, legacy writes.
+pub fn offer_pmu(leaf: u32, regs: &mut [u32; 4], caps: &kernel_hal::vpmu::PmuCaps) {
+    use kernel_hal::vpmu::PmuCaps;
+    match (leaf, caps) {
+        (0xa, PmuCaps::Intel { .. }) => *regs = caps.leaf_a(),
+        (0x8000_0001, PmuCaps::Amd { core: true }) => regs[2] |= 1 << 23,
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +233,39 @@ mod tests {
         assert_ne!(r[2] & (1 << 0), 0, "LAHF_LM stays");
         let mut r = [!0; 4];
         assert!(mask_supported(0x8000_0022, 0, &mut r));
+        assert_eq!(r, [0; 4]);
+    }
+
+    #[test]
+    fn the_pmu_is_offered_only_from_a_hosts_pmu() {
+        use kernel_hal::vpmu::PmuCaps;
+        // Intel perfmon v4, 8 counters of 48 bits, 3 fixed ones.
+        let host_a = [0x0830_0804 | 4, 0, 0, 0x0603 | (48 << 5)];
+        let intel = PmuCaps::from_host(true, host_a, 0).unwrap();
+        let mut r = [!0; 4];
+        assert!(mask_supported(0xa, 0, &mut r));
+        offer_pmu(0xa, &mut r, &intel);
+        assert_eq!(r[0] & 0xff, 2, "version 2");
+        assert_eq!((r[0] >> 8) & 0xff, 8, "8 counters");
+        assert_eq!((r[0] >> 16) & 0xff, 48, "48 bits");
+        assert_eq!(r[3] & 0x1f, 3, "3 fixed counters");
+        // Without a host PMU (TCG, perfmon v1): none.
+        assert!(PmuCaps::from_host(true, [0; 4], 0).is_none());
+        assert!(PmuCaps::from_host(true, [1 | 4 << 8 | 48 << 16, 0, 0, 0], 0).is_none());
+        // AMD: PERFCTR_CORE back only when the host has it.
+        let amd = PmuCaps::from_host(false, [0; 4], 1 << 23).unwrap();
+        let mut r = [0, 0, !0, 0];
+        assert!(mask_supported(0x8000_0001, 0, &mut r));
+        offer_pmu(0x8000_0001, &mut r, &amd);
+        assert_ne!(r[2] & (1 << 23), 0);
+        assert!(
+            PmuCaps::from_host(false, [0; 4], 0).is_none(),
+            "no PerfCtrExtCore"
+        );
+        // Leaf 0xA stays empty on AMD.
+        let mut r = [!0; 4];
+        assert!(mask_supported(0xa, 0, &mut r));
+        offer_pmu(0xa, &mut r, &amd);
         assert_eq!(r, [0; 4]);
     }
 }
