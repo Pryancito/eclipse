@@ -302,15 +302,19 @@ pub fn detached_id(path: &str) -> Option<u64> {
 }
 
 /// `options` with every path of a detached mount in it named from where
-/// that mount is now, for the table's line.
+/// that mount is now, and an overlay's kept `override_creds=<caps>` as the
+/// bare flag, for the table's line.
 pub fn shown(options: &str) -> alloc::borrow::Cow<'_, str> {
-    if !options.contains(MARK) {
+    if !options.contains(MARK) && !options.contains("override_creds=") {
         return alloc::borrow::Cow::Borrowed(options);
     }
     let words: Vec<String> = options
         .split(',')
         .map(|w| match w.find(MARK) {
             Some(i) => format!("{}{}", &w[..i], path_now(&w[i..])),
+            // The credentials `fsconfig` kept for an overlay are its own
+            // business: the line says the flag, as Linux's does.
+            None if w.starts_with("override_creds=") => String::from("override_creds"),
             None => String::from(w),
         })
         .collect();
