@@ -81,6 +81,7 @@ pub mod keys;
 /// The per-process knobs of the address space: core dump filter, range
 /// attributes, the futex tables' lookups.
 mod mm_knobs;
+pub mod core_state;
 pub use grows_down::grow_down_to;
 /// Locks and memory policies of address ranges.
 pub mod vm_attrs;
@@ -539,7 +540,7 @@ impl NewChild for Process {
         let new_linux_proc = LinuxProcess {
             root_inode: RwLock::new(linux_parent.root_inode()),
             mnt_ns: RwLock::new(linux_parent.mnt_ns()),
-            nsproxy: RwLock::new(linux_parent.nsproxy()),
+            nsproxy: RwLock::new(linux_parent.nsproxy().forked()),
             core: Default::default(),
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),
