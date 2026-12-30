@@ -860,16 +860,15 @@ impl Syscall<'_> {
             domain, socket_type, protocol
         );
         // `inet_create` and `packet_create`: a socket that writes its own
-        // packets, or hears everybody's, is for `CAP_NET_RAW`. The socket
-        // that only pings (`SOCK_DGRAM` of ICMP) is not one of them.
+        // packets, or hears everybody's, is for `CAP_NET_RAW` over the
+        // network namespace (`ns_capable(net->user_ns, ...)`: root of a
+        // user namespace that made its own, as LTP's `tst_setup_netns`
+        // does, has it). The socket that only pings (`SOCK_DGRAM` of
+        // ICMP) is not one of them.
         let raw = matches!(domain, Domain::AF_PACKET)
             || (matches!(domain, Domain::AF_INET | Domain::AF_INET6)
                 && matches!(socket_type, SocketType::SOCK_RAW));
-        if raw
-            && !self
-                .linux_process()
-                .capable(linux_object::process::CAP_NET_RAW)
-        {
+        if raw && !self.net_raw_capable() {
             return Err(LxError::EPERM);
         }
 
@@ -1575,6 +1574,15 @@ impl Syscall<'_> {
     /// `fds` (`SCM_RIGHTS`) go with the first part of `data` that is queued,
     /// in the same call (`Socket::send_msg`); an attempt that queued nothing
     /// leaves them here for the next one.
+    /// `ns_capable(net->user_ns, CAP_NET_RAW)` for the caller's network
+    /// namespace.
+    fn net_raw_capable(&self) -> bool {
+        let net = linux_object::net::netns::current();
+        self.linux_process()
+            .credentials()
+            .ns_capable(net.user_ns(), linux_object::process::CAP_NET_RAW)
+    }
+
     async fn send_all(
         &self,
         file_like: &Arc<dyn FileLike>,
@@ -2534,8 +2542,7 @@ impl Syscall<'_> {
                         matches!(family, Domain::AF_INET6),
                         _type & SOCKET_TYPE_MASK,
                         protocol,
-                        self.linux_process()
-                            .capable(linux_object::process::CAP_NET_RAW),
+                        self.net_raw_capable(),
                     )
                 }
                 Ok(Domain::AF_NETLINK | Domain::AF_PACKET) => LxError::EOPNOTSUPP,
