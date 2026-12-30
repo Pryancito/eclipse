@@ -93,6 +93,7 @@ pub(super) fn a_process() -> LinuxProcess {
         parent: Mutex::new(Weak::default()),
         vt: 0,
         exit_path: Default::default(),
+        io_uring_rings: Default::default(),
         exit_stage: Default::default(),
         exited_leader: Default::default(),
         aio: Default::default(),

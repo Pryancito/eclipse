@@ -33,6 +33,7 @@ mod handle_fd;
 pub mod hunter_config;
 pub mod hunter_feeds;
 pub mod inotify;
+pub mod io_uring;
 pub mod ioctl;
 mod kbd_layout;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
@@ -1419,6 +1420,19 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
         let _ = (events, waker, seen);
         None
     }
+    /// Run `l` at each event the file publishes for `events`, with what was
+    /// published and the flags after it, in the publisher's context: once
+    /// per event, as a callback on Linux's wait queue (`io_poll_wake`) is.
+    /// `l` runs under the file's own locks and must not touch the file.
+    /// `None`: the file has no such source.
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let _ = (events, l);
+        None
+    }
     /// manipulates the underlying device parameters of special files
     fn ioctl(&self, _request: usize, _arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {
         Err(LxError::ENOSYS)
@@ -1482,6 +1496,13 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
     /// socket reports its receive queue, a pipe its buffer -- rather than
     /// generically, so this is where each kind says what it has.
     fn readable_bytes(&self) -> Option<usize> {
+        None
+    }
+    /// Bytes sent and not yet out of this end's send queue, for an inet
+    /// socket's `SIOCOUTQ` (`sk_wmem_alloc`; unacknowledged for TCP).
+    /// `None`: no protocol `ioctl` answers it (what io_uring's
+    /// `SOCKET_URING_OP_SIOCINQ`/`SIOCOUTQ` take as `EOPNOTSUPP`).
+    fn unsent_bytes(&self) -> Option<usize> {
         None
     }
     /// Whether the peer will send no more: what `EPOLLRDHUP` / `POLLRDHUP`

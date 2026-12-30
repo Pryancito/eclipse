@@ -1158,6 +1158,24 @@ impl<P: Policy> UserInPtr<IoVec<P>> {
 }
 
 impl<P: Policy> IoVecs<P> {
+    /// One buffer the kernel picked, `len` bytes at `addr` of the current
+    /// address space (an io_uring provided buffer).
+    pub fn single(addr: usize, len: usize) -> Self {
+        Self::parts(&[(addr, len)])
+    }
+
+    /// Buffers the kernel picked, in order (an io_uring bundle).
+    pub fn parts(parts: &[(usize, usize)]) -> Self {
+        let vec = parts
+            .iter()
+            .map(|&(addr, len)| IoVec {
+                ptr: addr.into(),
+                len,
+            })
+            .collect();
+        Self { vec }
+    }
+
     pub fn total_len(&self) -> usize {
         self.vec.iter().map(|vec| vec.len).sum()
     }
@@ -1214,6 +1232,13 @@ impl<P: Write> IoVecs<P> {
     /// so a scatter read fills an iovec list of any size through a bounded
     /// kernel buffer. Returns the number of bytes placed.
     pub fn write_from_buf_at(&mut self, offset: usize, buf: &[u8]) -> Result<usize> {
+        let (placed, r) = self.write_from_buf_at_partial(offset, buf);
+        r.map(|_| placed)
+    }
+
+    /// [`Self::write_from_buf_at`] that also says how many bytes went to
+    /// the segments before the one that faulted: `readv(2)` returns those.
+    pub fn write_from_buf_at_partial(&mut self, offset: usize, buf: &[u8]) -> (usize, Result<()>) {
         let mut skip = offset;
         let mut placed = 0usize;
         for vec in self.vec.iter_mut() {
@@ -1225,11 +1250,13 @@ impl<P: Write> IoVecs<P> {
                 continue;
             }
             let n = (vec.len - skip).min(buf.len() - placed);
-            vec.ptr.add(skip).write_array(&buf[placed..placed + n])?;
+            if let Err(e) = vec.ptr.add(skip).write_array(&buf[placed..placed + n]) {
+                return (placed, Err(e));
+            }
             placed += n;
             skip = 0;
         }
-        Ok(placed)
+        (placed, Ok(()))
     }
 
     pub fn write_from_buf(&mut self, mut buf: &[u8]) -> Result<usize> {

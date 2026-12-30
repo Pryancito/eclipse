@@ -341,6 +341,27 @@ impl Pipe {
         }
     }
 
+    /// Run `l` at each event the pipe publishes for `events` (see
+    /// `FileLike::listen_events`).
+    pub fn listen_events(
+        &self,
+        events: crate::fs::PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let mask = crate::fs::poll_events_to_bus_mask(events);
+        let id = self.data.lock().eventbus.listen(mask, l)?;
+        let data = self.data.clone();
+        Some(
+            crate::sync::ReadinessSub::try_new(move || {
+                data.lock().eventbus.unsubscribe(id);
+            })
+            .unwrap_or_else(|| {
+                self.data.lock().eventbus.unsubscribe(id);
+                crate::sync::ReadinessSub::noop()
+            }),
+        )
+    }
+
     /// The pipe's publication counter for the directions `events` names (see
     /// `FileLike::readiness_seq`). One bus serves both ends, so it also moves
     /// for the other end's events -- but only in the directions asked for.

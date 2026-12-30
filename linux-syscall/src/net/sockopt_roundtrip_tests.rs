@@ -73,7 +73,7 @@ fn get(s: &mut Syscall, fd: usize, level: usize, name: usize) -> LxResult<Vec<u8
         level,
         name,
         (val.as_mut_ptr() as usize).into(),
-        (&mut len as *mut u32 as usize).into(),
+        UserInOutPtr::<u32>::from(&mut len as *mut u32 as usize),
     )?;
     Ok(val[..len as usize].to_vec())
 }

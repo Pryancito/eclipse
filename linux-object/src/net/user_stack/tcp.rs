@@ -2413,6 +2413,11 @@ impl FileLike for ServedTcpSocket {
         crate::net::handle_net_ioctl(request, arg1, arg2, arg3, false)
     }
 
+    /// `SIOCOUTQ` for io_uring's `SOCKET_URING_OP_SIOCOUTQ`.
+    fn unsent_bytes(&self) -> Option<usize> {
+        Some(self.unsent())
+    }
+
     /// `FIONREAD`: the bytes that arrived and were not read.
     fn readable_bytes(&self) -> Option<usize> {
         Some(self.stream.inner.lock().queued)

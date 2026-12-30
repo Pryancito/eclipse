@@ -322,3 +322,12 @@ fn every_address_in_the_table_is_eight_hex_digits() {
     assert_eq!(fields[2].len(), 8); // gateway
     assert_eq!(fields[7].len(), 8); // mask
 }
+
+/// The `cpu` lines with no `iowait`: what the tests above give.
+fn cpu_times_text(times: &[(usize, (u64, u64, u64))]) -> String {
+    let t: Vec<(usize, (u64, u64, u64, u64))> = times
+        .iter()
+        .map(|&(c, (u, s, i))| (c, (u, s, i, 0)))
+        .collect();
+    cpu_times_text_iowait(&t)
+}

@@ -1004,6 +1004,48 @@ impl FileLike for Epoll {
         crate::sync::ReadinessSub::try_new(move || drop(subs))
     }
 
+    /// What a watched file publishes, while its entry asks for it, tells `l`
+    /// the epoll is readable, in the publisher's context: an io_uring poll of
+    /// an epoll then completes where the event happens (`ep_poll_callback`
+    /// waking the epoll's own waiters). `None` when an entry cannot be
+    /// covered so (edge-triggered, or a file with no listeners): the caller
+    /// waits the ordinary way instead.
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        if !events.intersects(EPOLL_READABLE) {
+            return None;
+        }
+        let entries: Vec<(EpollEvent, Arc<dyn FileLike>)> =
+            self.inner.lock().interest_list.values().cloned().collect();
+        let mut subs: Vec<crate::sync::ReadinessSub> = Vec::new();
+        subs.try_reserve_exact(entries.len()).ok()?;
+        for (event, file) in entries {
+            if event.events & EPOLLET != 0 {
+                return None;
+            }
+            let interest = PollEvents::from_bits_truncate(event.events as u16);
+            if interest.is_empty() {
+                continue;
+            }
+            let mask = super::poll_events_to_bus_mask(interest)
+                | crate::sync::Event::ERROR
+                | crate::sync::Event::CLOSED;
+            let l = l.clone();
+            let fwd: crate::sync::Listener = Arc::new(move |set, _new| {
+                if set.intersects(mask) {
+                    l(crate::sync::Event::READABLE, crate::sync::Event::READABLE)
+                } else {
+                    false
+                }
+            });
+            subs.push(file.listen_events(interest, fwd)?);
+        }
+        crate::sync::ReadinessSub::try_new(move || drop(subs))
+    }
+
     /// An epoll fd counts as an input device when anything it watches is one.
     ///
     /// `libinput_get_fd` returns libinput's own epoll fd, and that is what a

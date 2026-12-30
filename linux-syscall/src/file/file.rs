@@ -3668,8 +3668,8 @@ pub(super) struct DrmModeCreateLease {
 
 /// The two syncobj-fd ioctls, the `sync_file` merge, and their UABI structs.
 mod syncobj_fd;
-pub(crate) use syncobj_fd::{is_sync_ioc_merge, SyncMergeData};
 use syncobj_fd::*;
+pub(crate) use syncobj_fd::{is_sync_ioc_merge, SyncMergeData};
 
 #[cfg(test)]
 mod sync_file_ioctl_tests;

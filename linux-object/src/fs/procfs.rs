@@ -3748,11 +3748,11 @@ fn proc_stat_content() -> String {
     // permanently idle, which is precisely the picture of a machine "running on
     // fewer cores than it has".
     let online = kernel_hal::cpu_online_mask();
-    let times: Vec<(usize, (u64, u64, u64))> = (0..64)
+    let times: Vec<(usize, (u64, u64, u64, u64))> = (0..64)
         .filter(|cpu| online & (1u64 << cpu) != 0)
-        .map(|cpu| (cpu, kernel_hal::kstats::cpu_times_jiffies(cpu)))
+        .map(|cpu| (cpu, kernel_hal::kstats::cpu_times_jiffies_iowait(cpu)))
         .collect();
-    let cpu_lines = cpu_times_text(&times);
+    let cpu_lines = cpu_times_text_iowait(&times);
 
     format!(
         "{cpu_lines}\
@@ -3777,17 +3777,20 @@ fn proc_stat_content() -> String {
 /// scheduler this build does not run: on the host every column is 0, and two
 /// columns can be swapped, or the sum taken over the wrong one, without a
 /// single test changing its answer.
-fn cpu_times_text(times: &[(usize, (u64, u64, u64))]) -> String {
-    let (mut total_user, mut total_sys, mut total_idle) = (0u64, 0u64, 0u64);
+/// Each CPU's columns are `user`, `system`, `idle` and `iowait`.
+#[allow(clippy::type_complexity)]
+fn cpu_times_text_iowait(times: &[(usize, (u64, u64, u64, u64))]) -> String {
+    let (mut total_user, mut total_sys, mut total_idle, mut total_io) = (0u64, 0u64, 0u64, 0u64);
     let mut per_cpu = String::new();
-    for &(cpu, (user, sys, idle)) in times.iter() {
+    for &(cpu, (user, sys, idle, io)) in times.iter() {
         total_user += user;
         total_sys += sys;
         total_idle += idle;
+        total_io += io;
         // "cpuN user nice system idle iowait irq softirq steal guest guest_nice"
-        let _ = writeln!(per_cpu, "cpu{cpu} {user} 0 {sys} {idle} 0 0 0 0 0 0");
+        let _ = writeln!(per_cpu, "cpu{cpu} {user} 0 {sys} {idle} {io} 0 0 0 0 0");
     }
-    format!("cpu  {total_user} 0 {total_sys} {total_idle} 0 0 0 0 0 0\n{per_cpu}")
+    format!("cpu  {total_user} 0 {total_sys} {total_idle} {total_io} 0 0 0 0 0\n{per_cpu}")
 }
 
 /// The `btime` of `/proc/stat`: when the machine booted, in seconds since
@@ -6027,7 +6030,7 @@ mod sysctl_tests {
 /// division by 1024, printing system time in the idle column and the run queue
 /// upside down all passed. Taking the counters as arguments is what makes the
 /// difference visible at all -- see [`meminfo_text`], [`uptime_text`],
-/// [`loadavg_text`], [`cpu_times_text`] and [`route_row`].
+/// [`loadavg_text`], [`cpu_times_text_iowait`] and [`route_row`].
 #[cfg(test)]
 mod proc_numbers_tests;
 
