@@ -8,7 +8,8 @@
 //! length is rounded up to whole huge pages, a fixed address must be on a
 //! huge page (`EINVAL`), and a pool without enough free pages is `ENOMEM`.
 //! The base of the mapping is on a huge page and each 2 MiB of it is one
-//! physically contiguous page, mapped at once.
+//! physically contiguous page; the mapping is one object over all of them
+//! (`VmObject::new_runs`), mapped at once.
 
 use super::*;
 use linux_object::hugetlb::{self, HPAGE_SIZE};
@@ -117,7 +118,10 @@ impl Syscall<'_> {
         if !self.heap_reserve_is_ours() {
             mmap_heap_admit(len)?;
         }
-        let pages = hugetlb::take(len / HPAGE_SIZE, shared)?;
+        let vmo = hugetlb::new_object(len / HPAGE_SIZE)?;
+        if shared {
+            vmo.set_share_on_fork();
+        }
         // A hint is taken when it is on a huge page and free; otherwise the
         // region places it, on a huge page.
         let base = match placement {
@@ -129,31 +133,25 @@ impl Syscall<'_> {
                 })?,
             _ => addr - vmar.addr(),
         };
-        for (i, page) in pages.iter().enumerate() {
-            let at = vmar.map_ext_within(
-                Some(base + i * HPAGE_SIZE),
-                page.clone(),
-                0,
-                HPAGE_SIZE,
-                MMUFlags::RXW | MMUFlags::USER,
-                prot.to_flags(),
-                overwrite,
-                true,
-                false,
-                MMAP_MIN_ADDR,
-                task_max,
+        vmar.map_ext_within(
+            Some(base),
+            vmo,
+            0,
+            len,
+            MMUFlags::RXW | MMUFlags::USER,
+            prot.to_flags(),
+            overwrite,
+            true,
+            false,
+            MMAP_MIN_ADDR,
+            task_max,
+        )
+        .inspect_err(|e| {
+            error!(
+                "mmap(hugetlb) FAILED: {:?} addr={:#x} len={:#x}",
+                e, addr, len
             );
-            if let Err(e) = at {
-                error!(
-                    "mmap(hugetlb) FAILED: {:?} addr={:#x} len={:#x} piece {}",
-                    e, addr, len, i
-                );
-                if i > 0 && !overwrite {
-                    let _ = vmar.unmap(vmar.addr() + base, i * HPAGE_SIZE);
-                }
-                return Err(e.into());
-            }
-        }
+        })?;
         let at = vmar.addr() + base;
         hunter::record_mapping(pid, at, len, prot.contains(MmapProt::WRITE));
         Ok(at)

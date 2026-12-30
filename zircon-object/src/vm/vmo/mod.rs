@@ -19,6 +19,7 @@ pub use paged::{
     cow_tree_stats, family_lock_held_here, file_read_stats, mapping_list_stats, unlocked_fill_stats,
 };
 mod physical;
+mod runs;
 mod slice;
 mod watched;
 
@@ -798,6 +799,29 @@ impl VmObject {
             inner: Mutex::new(VmObjectInner::default()),
         });
         (object, watched)
+    }
+
+    /// One object over `runs` laid end to end, each `run_pages` pages long
+    /// and committed (see `runs.rs`): what a mapping of several huge pages
+    /// maps. Each run stays held for as long as this object lives.
+    pub fn new_runs(runs: Vec<Arc<VmObject>>, run_pages: usize) -> ZxResult<Arc<Self>> {
+        if run_pages == 0 || runs.iter().any(|r| r.len() != run_pages * PAGE_SIZE) {
+            return Err(ZxError::INVALID_ARGS);
+        }
+        let bytes = runs.len() * run_pages * PAGE_SIZE;
+        Ok(Arc::new(VmObject {
+            base: KObjectBase::with_signal(Signal::VMO_ZERO_CHILDREN),
+            resizable: false,
+            unbounded: false,
+            _counter: CountHelper::new(),
+            kind: account_new(VmoKind::Child, bytes),
+            accounted_bytes: bytes,
+            share_on_fork: core::sync::atomic::AtomicBool::new(false),
+            anon_private: core::sync::atomic::AtomicBool::new(false),
+            file_offset: core::sync::atomic::AtomicUsize::new(0),
+            trait_: runs::VMObjectRuns::new(runs, run_pages),
+            inner: Mutex::new(VmObjectInner::default()),
+        }))
     }
 
     /// Create a child slice as an VMO

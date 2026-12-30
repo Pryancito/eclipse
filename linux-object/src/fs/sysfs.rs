@@ -195,6 +195,8 @@ mod ino {
     pub const DEV_BLOCK: usize = 29;
 }
 
+/// `/sys/kernel/mm/hugepages`.
+mod hugepages;
 /// `/sys/block/loopN`.
 mod loopdev;
 
@@ -464,11 +466,12 @@ impl INode for SysKernelDirINode {
             "notes" => Ok(Arc::new(
                 Pseudo::new_bytes(Vec::new(), FileType::File).numbered(ino::KERNEL_NOTES),
             )),
+            "mm" => Ok(hugepages::mm()),
             _ => Err(FsError::EntryNotFound),
         }
     }
     fn get_entry(&self, id: usize) -> Result<String> {
-        nth_entry(id, &["notes"])
+        nth_entry(id, &["mm", "notes"])
     }
 }
 

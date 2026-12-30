@@ -80,8 +80,7 @@ impl Pool {
 /// One fresh huge page, zeroed.
 fn new_page() -> Option<Arc<VmObject>> {
     let vmo = VmObject::new_contiguous(HPAGE_PAGES, HPAGE_SHIFT).ok()?;
-    // What `/proc/<pid>/maps` names an anonymous huge-page mapping on Linux.
-    vmo.set_name("/anon_hugepage (deleted)");
+    vmo.set_name("[hugetlb page]");
     Some(vmo)
 }
 
@@ -176,43 +175,23 @@ pub fn set_nr_hugepages(n: usize) {
 /// `n` huge pages for a new mapping, each zeroed and held by the caller
 /// until its mapping is gone. `ENOMEM` when the pool (and what
 /// `nr_overcommit_hugepages` still lets it make) has fewer than `n` free.
-///
-/// `shared` is a `MAP_SHARED` mapping: its pages are marked to be shared
-/// with a fork's child ([`VmObject::set_share_on_fork`]), a mark nothing
-/// takes off. A private mapping takes unmarked pages, and a free marked one
-/// it would have to take is swapped for a fresh page first, so a child never
-/// shares a private mapping because an earlier user of its page was shared.
-pub fn take(n: usize, shared: bool) -> LxResult<Vec<Arc<VmObject>>> {
+pub fn take(n: usize) -> LxResult<Vec<Arc<VmObject>>> {
     if n == 0 {
         return Ok(Vec::new());
     }
-    let (mut got, need, swap) = {
+    let (mut got, need) = {
         let pool = POOL.lock();
         let mut got = Vec::new();
         got.try_reserve_exact(n).map_err(|_| LxError::ENOMEM)?;
-        let mut swap = Vec::new();
-        // Pages whose mark matches first, then the others.
-        for want_marked in [shared, !shared] {
-            for p in pool.pages.iter().filter(|p| is_free(p)) {
-                if got.len() + swap.len() == n {
-                    break;
-                }
-                if p.is_share_on_fork() != want_marked {
-                    continue;
-                }
-                if p.is_share_on_fork() && !shared {
-                    swap.push(p.clone());
-                } else {
-                    got.push(p.clone());
-                }
-            }
+        for p in pool.pages.iter().filter(|p| is_free(p)).take(n) {
+            got.push(p.clone());
         }
-        let need = n - got.len() - swap.len();
+        let need = n - got.len();
         let room = (pool.persistent + pool.overcommit).saturating_sub(pool.pages.len());
         if need > room {
             return Err(LxError::ENOMEM);
         }
-        (got, need, swap)
+        (got, need)
     };
     // A page that was mapped before holds what its last user left.
     for p in got.iter() {
@@ -221,36 +200,46 @@ pub fn take(n: usize, shared: bool) -> LxResult<Vec<Arc<VmObject>>> {
         }
     }
     let mut made = Vec::new();
-    for _ in 0..need + swap.len() {
+    for _ in 0..need {
         match new_page() {
             Some(p) => made.push(p),
             None => return Err(LxError::ENOMEM),
         }
     }
-    {
+    if !made.is_empty() {
         let mut pool = POOL.lock();
-        // The marked pages being swapped leave the pool (still held here, so
-        // nobody else took them), their fresh replacements take their place.
-        pool.pages
-            .retain(|p| !swap.iter().any(|s| Arc::ptr_eq(p, s)));
         // Another taker may have used the room in the meantime.
         let room = (pool.persistent + pool.overcommit).saturating_sub(pool.pages.len());
         if made.len() > room {
-            pool.pages.extend(swap.iter().cloned());
             return Err(LxError::ENOMEM);
         }
-        for p in made.iter() {
-            pool.pages.push(p.clone());
-        }
-    }
-    drop(swap);
-    if shared {
-        for p in made.iter().chain(got.iter()) {
-            p.set_share_on_fork();
-        }
+        pool.pages.extend(made.iter().cloned());
     }
     got.extend(made);
     Ok(got)
+}
+
+/// One object over `pages` (from [`take`]), what a mapping or a segment
+/// of them maps: its pages hold the huge pages for as long as it lives.
+pub fn object_of(pages: Vec<Arc<VmObject>>) -> LxResult<Arc<VmObject>> {
+    let vmo = VmObject::new_runs(pages, HPAGE_PAGES).map_err(|_| LxError::ENOMEM)?;
+    vmo.set_name(HUGE_NAME);
+    Ok(vmo)
+}
+
+/// What `/proc/<pid>/maps` names an anonymous huge-page mapping on Linux,
+/// and how [`is_huge`] knows one.
+const HUGE_NAME: &str = "/anon_hugepage (deleted)";
+
+/// Whether `vmo` is one [`object_of`] made: a mapping of it goes on a huge
+/// page.
+pub fn is_huge(vmo: &VmObject) -> bool {
+    vmo.name() == HUGE_NAME
+}
+
+/// [`take`] `n` pages as one object.
+pub fn new_object(n: usize) -> LxResult<Arc<VmObject>> {
+    object_of(take(n)?)
 }
 
 /// Whether `flags`' `MAP_HUGE_*` size field (bits 26..32) names a size this
@@ -280,20 +269,19 @@ mod tests {
         let c = counters();
         assert_eq!((c.total, c.free, c.surp), (2, 2, 0));
         // A page taken is not free; written, the next taker sees zeros.
-        let one = take(1, false).unwrap();
+        let one = new_object(1).unwrap();
+        assert_eq!(one.len(), HPAGE_SIZE);
         assert_eq!(counters().free, 1);
-        one[0].write(100, &[7u8; 8]).unwrap();
+        one.write(HPAGE_SIZE - 8, &[7u8; 8]).unwrap();
         // More than the pool holds, with no overcommit: nothing is taken.
-        assert_eq!(take(2, false).err(), Some(LxError::ENOMEM));
+        assert_eq!(take(2).err(), Some(LxError::ENOMEM));
         assert_eq!(counters().free, 1);
         drop(one);
         assert_eq!(counters().free, 2);
-        let both = take(2, false).unwrap();
-        for p in both.iter() {
-            let mut b = [1u8; 8];
-            p.read(100, &mut b).unwrap();
-            assert_eq!(b, [0u8; 8]);
-        }
+        let both = new_object(2).unwrap();
+        let mut b = [1u8; 16];
+        both.read(HPAGE_SIZE - 8, &mut b).unwrap();
+        assert_eq!(b, [0u8; 16]);
         // Lowered while in use: the pages stay, as surplus, until let go.
         set_nr_hugepages(0);
         let c = counters();
@@ -302,19 +290,10 @@ mod tests {
         assert_eq!(counters().total, 0);
         // Overcommit makes pages on demand and gives them back after.
         set_nr_overcommit_hugepages(1);
-        let made = take(1, true).unwrap();
-        assert!(made[0].is_share_on_fork());
+        let made = new_object(1).unwrap();
         assert_eq!(counters().surp, 1);
         drop(made);
         assert_eq!(counters().total, 0);
         set_nr_overcommit_hugepages(0);
-        // A private mapping does not get a page a shared one marked.
-        set_nr_hugepages(1);
-        drop(take(1, true).unwrap());
-        let private = take(1, false).unwrap();
-        assert!(!private[0].is_share_on_fork());
-        assert_eq!(counters().total, 1);
-        drop(private);
-        set_nr_hugepages(0);
     }
 }
