@@ -61,10 +61,13 @@ impl Btrfs {
 
     /// Whether `[lo, hi)` of file `ino` maps any written data.
     pub(crate) fn holds_data(&mut self, ino: u64, lo: u64, hi: u64) -> Result<bool> {
-        Ok(self.extents_in_range(ino, lo, hi)?.iter().any(|(_, ext, raw)| match ext {
-            FileExtent::Regular { disk_bytenr, .. } => *disk_bytenr != 0 && !is_prealloc(raw),
-            FileExtent::Inline { .. } => true,
-        }))
+        Ok(self
+            .extents_in_range(ino, lo, hi)?
+            .iter()
+            .any(|(_, ext, raw)| match ext {
+                FileExtent::Regular { disk_bytenr, .. } => *disk_bytenr != 0 && !is_prealloc(raw),
+                FileExtent::Inline { .. } => true,
+            }))
     }
 
     fn touch_times(&mut self, ino: u64) -> Result<()> {

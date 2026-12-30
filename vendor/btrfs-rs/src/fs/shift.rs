@@ -54,7 +54,12 @@ impl Btrfs {
             } = ext
             {
                 if fo < offset && offset < fo + num_bytes {
-                    let tail = remapped(&raw, generation, eo + (offset - fo), fo + num_bytes - offset);
+                    let tail = remapped(
+                        &raw,
+                        generation,
+                        eo + (offset - fo),
+                        fo + num_bytes - offset,
+                    );
                     {
                         let mut t = self.tree();
                         t.update_in_place(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, fo), |d| {
@@ -112,7 +117,14 @@ impl Btrfs {
     }
 
     /// The mapping at file offset `from` (item `raw`) to file offset `to`.
-    fn move_mapping(&mut self, ino: u64, from: u64, to: u64, ext: &FileExtent, raw: &[u8]) -> Result<()> {
+    fn move_mapping(
+        &mut self,
+        ino: u64,
+        from: u64,
+        to: u64,
+        ext: &FileExtent,
+        raw: &[u8],
+    ) -> Result<()> {
         {
             let mut t = self.tree();
             t.delete(FS_TREE, Key::new(ino, EXTENT_DATA_KEY, from))?;
@@ -128,7 +140,13 @@ impl Btrfs {
             if disk_bytenr != 0 {
                 // The new reference first, so the extent is never let go.
                 self.add_data_ref(disk_bytenr, disk_num_bytes, ino, to.wrapping_sub(eo))?;
-                self.drop_data_ref(disk_bytenr, disk_num_bytes, ino, from.wrapping_sub(eo), false)?;
+                self.drop_data_ref(
+                    disk_bytenr,
+                    disk_num_bytes,
+                    ino,
+                    from.wrapping_sub(eo),
+                    false,
+                )?;
             }
         }
         self.apply_pending()

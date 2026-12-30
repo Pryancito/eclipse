@@ -407,7 +407,6 @@ fn collapse_and_insert_move_shared_and_preallocated_extents() {
     });
 }
 
-
 #[test]
 fn punch_and_zero_range_leave_holes_and_preallocated_room() {
     each_layout("zero", |fs, _| {
@@ -425,7 +424,11 @@ fn punch_and_zero_range_leave_holes_and_preallocated_room() {
         model[40 << 10..56 << 10].fill(0);
         assert!(whole(fs, a) == model, "after zero");
         let k = kinds(fs, a);
-        assert!(k.iter().any(|&(l, n, u)| u && l == 40 << 10 && n == 16 << 10), "{k:?}");
+        assert!(
+            k.iter()
+                .any(|&(l, n, u)| u && l == 40 << 10 && n == 16 << 10),
+            "{k:?}"
+        );
         // Zero over room that is preallocated already keeps it whole.
         let b = fs.create(root, "b", FileKind::Regular, 0o644, 0).unwrap();
         fs.fallocate(b, 0, 64 << 10, false).unwrap();
@@ -466,7 +469,9 @@ fn a_write_into_a_hole_inside_the_file_maps_only_itself() {
 
 #[test]
 fn a_full_mixed_volume_with_a_huge_insert_still_unlinks_and_checks() {
-    if !have_progs() { return; }
+    if !have_progs() {
+        return;
+    }
     for (i, args) in LAYOUTS.iter().enumerate() {
         let mut a: Vec<&str> = args.to_vec();
         a.push("--mixed");
@@ -476,7 +481,9 @@ fn a_full_mixed_volume_with_a_huge_insert_still_unlinks_and_checks() {
             let root = fs.root_ino();
             let tmp = fs.create(root, "tmp", FileKind::Regular, 0o644, 0).unwrap();
             fs.fallocate(tmp, 0, 1 << 20, false).unwrap();
-            let f = fs.create(root, "file", FileKind::Regular, 0o644, 0).unwrap();
+            let f = fs
+                .create(root, "file", FileKind::Regular, 0o644, 0)
+                .unwrap();
             fs.fallocate(f, 0, 10 << 20, false).unwrap();
             let max_pos = 0xffff_ffffu64 * 4096;
             fs.insert_range(f, 1 << 20, max_pos - (12 << 20)).unwrap();
@@ -489,9 +496,14 @@ fn a_full_mixed_volume_with_a_huge_insert_still_unlinks_and_checks() {
                 match fs.create(dir, &name, FileKind::Regular, 0o644, 0) {
                     Ok(x) => {
                         let r = fs.fallocate(x, 0, sz, false);
-                        if r.is_err() { sz /= 2; }
+                        if r.is_err() {
+                            sz /= 2;
+                        }
                     }
-                    Err(e) => { eprintln!("create {e:?}"); sz /= 2; }
+                    Err(e) => {
+                        eprintln!("create {e:?}");
+                        sz /= 2;
+                    }
                 }
                 n += 1;
             }

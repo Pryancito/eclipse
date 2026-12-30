@@ -553,8 +553,16 @@ fn random_sharing_matches_a_model() {
                             let off = next(size + 4096);
                             let len = 1 + next(5 * 4096);
                             let punch = next(2) == 0;
-                            if std::env::var_os("TRACE").is_some() { eprintln!("zero f{f} {off:#x}+{len:#x} punch {punch} size {size:#x}"); }
-                            if punch { fs.punch_hole(inos[f], off, len).unwrap() } else { fs.zero_range(inos[f], off, len).unwrap() }
+                            if std::env::var_os("TRACE").is_some() {
+                                eprintln!(
+                                    "zero f{f} {off:#x}+{len:#x} punch {punch} size {size:#x}"
+                                );
+                            }
+                            if punch {
+                                fs.punch_hole(inos[f], off, len).unwrap()
+                            } else {
+                                fs.zero_range(inos[f], off, len).unwrap()
+                            }
                             let m = model[f].as_mut().unwrap();
                             let hi = ((off + len) as usize).min(m.len());
                             if (off as usize) < hi {
@@ -563,7 +571,12 @@ fn random_sharing_matches_a_model() {
                             continue;
                         }
                         let collapse = next(2) == 0;
-                        if std::env::var_os("TRACE").is_some() { eprintln!("{} f{f} {off:#x}+{len:#x} size {size:#x}", if collapse { "collapse" } else { "insert" }); }
+                        if std::env::var_os("TRACE").is_some() {
+                            eprintln!(
+                                "{} f{f} {off:#x}+{len:#x} size {size:#x}",
+                                if collapse { "collapse" } else { "insert" }
+                            );
+                        }
                         let m = model[f].as_mut().unwrap();
                         if collapse {
                             let r = fs.collapse_range(inos[f], off, len);
