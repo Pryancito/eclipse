@@ -544,6 +544,7 @@ impl NewChild for Process {
             own_user_ns: AtomicBool::new(linux_parent.own_user_ns.load(Ordering::Relaxed)),
             exec_claimed: AtomicBool::new(false),
             exe_leaf: Mutex::new(linux_parent.exe_leaf.lock().clone()),
+            exe_node: Mutex::new(linux_parent.exe_node.lock().clone()),
             vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(
                 pid_ns.unwrap_or_else(|| linux_parent.pid_ns_for_children()),
@@ -1305,6 +1306,10 @@ pub struct LinuxProcess {
     /// hold the process's own lock (a capability check inside
     /// [`Self::lock_creds`]).
     exe_leaf: Mutex<String>,
+    /// The executable itself (`mm->exe_file`): `umount` of the mount a
+    /// running program came from is `EBUSY`. Held, not a mount id, so that
+    /// an id cannot be reused by a later mount while this names it.
+    exe_node: Mutex<Option<Arc<dyn INode>>>,
     /// The threads of this process asleep in `vfork` (`wait_for_vfork_done`),
     /// each with what wakes it: the child it waits for, and the signals that
     /// end the wait. A `LANDLOCK_RESTRICT_SELF_TSYNC` waits for them, as the
@@ -1927,6 +1932,7 @@ impl LinuxProcess {
             own_user_ns: AtomicBool::new(false),
             exec_claimed: AtomicBool::new(false),
             exe_leaf: Mutex::new(String::new()),
+            exe_node: Mutex::new(None),
             vfork_waits: Mutex::new(Vec::new()),
             pid: pid_ns::PidNumber::new(PidNamespace::initial()),
             pid_ns_for_children: RwLock::new(None),
@@ -4100,6 +4106,18 @@ impl LinuxProcess {
     /// records, which can be written under the process's own lock.
     pub fn exe_path_leaf(&self) -> String {
         self.exe_leaf.lock().clone()
+    }
+
+    /// Record the file the new image was read from (`execve`).
+    pub fn set_exe_node(&self, node: Option<Arc<dyn INode>>) {
+        *self.exe_node.lock() = node;
+    }
+
+    /// Whether the running image was read through mount `mount`
+    /// ([`crate::fs::mount_id_of`]).
+    pub fn exe_on_mount(&self, mount: usize) -> bool {
+        let node = self.exe_node.lock();
+        node.as_ref().is_some_and(|n| crate::fs::mount_id_of(n) == mount)
     }
 
     /// Note that thread `tid` sleeps in `vfork` until `child` raises one of
