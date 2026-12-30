@@ -15,8 +15,6 @@
 //! en `tools/lunarterm`: ir sobre la placa del tema es lo que hace que una
 //! pantalla de salida se lea como una lista de ordenes y no como un chorro.
 
-use lunacolor::tecno;
-
 use crate::bloques::Bloque;
 use crate::display::color::Rgb;
 use crate::eclipse::de;
@@ -25,7 +23,9 @@ use crate::eclipse::de;
 ///
 /// La PLACA del tema, la misma sobre la que van los paneles del escritorio: se
 /// despega del fondo de la ventana sin tapar el texto.
-pub const FONDO: Rgb = de(tecno::PLACA);
+pub fn fondo() -> Rgb {
+    de(crate::eclipse::paleta().placa)
+}
 
 /// La barra de la izquierda de un bloque que fallo.
 ///
@@ -33,7 +33,9 @@ pub const FONDO: Rgb = de(tecno::PLACA);
 /// una orden que fallo la vuelve lo mas llamativo de la pantalla, cuando lo que
 /// hay que leer es la salida. Un bloque que fallo se busca con el rabillo del
 /// ojo, y para eso basta una marca en el margen.
-pub const BARRA_DE_FALLO: Rgb = de(tecno::PELIGRO);
+pub fn barra_de_fallo() -> Rgb {
+    de(crate::eclipse::paleta().peligro)
+}
 
 /// Lo que hay que pintar en una fila de la pantalla.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +70,8 @@ pub fn franjas(bloques: &[Bloque], primera: usize, filas: usize) -> Vec<Option<F
         if en_pantalla >= filas {
             continue;
         }
-        let barra = bloque.fallo().then_some(BARRA_DE_FALLO);
-        franjas[en_pantalla] = Some(Franja { fondo: FONDO, barra });
+        let barra = bloque.fallo().then_some(barra_de_fallo());
+        franjas[en_pantalla] = Some(Franja { fondo: fondo(), barra });
     }
     franjas
 }
@@ -103,7 +105,7 @@ mod tests {
     #[test]
     fn la_cabecera_cae_en_la_fila_del_indicador() {
         let franjas = franjas(&[bloque_en(3, 0)], 0, 10);
-        assert_eq!(franjas[3], Some(Franja { fondo: FONDO, barra: None }));
+        assert_eq!(franjas[3], Some(Franja { fondo: fondo(), barra: None }));
         assert!(franjas.iter().filter(|f| f.is_some()).count() == 1, "solo una fila");
     }
 
@@ -113,9 +115,9 @@ mod tests {
         // donde cae en la pantalla, no donde esta el bloque.
         let bloque = bloque_en(100, 0);
         let arriba = franjas(std::slice::from_ref(&bloque), 98, 10);
-        assert_eq!(arriba[2].map(|f| f.fondo), Some(FONDO));
+        assert_eq!(arriba[2].map(|f| f.fondo), Some(fondo()));
         let abajo = franjas(std::slice::from_ref(&bloque), 95, 10);
-        assert_eq!(abajo[5].map(|f| f.fondo), Some(FONDO));
+        assert_eq!(abajo[5].map(|f| f.fondo), Some(fondo()));
     }
 
     #[test]
@@ -132,7 +134,7 @@ mod tests {
     #[test]
     fn el_que_fallo_lleva_barra_y_el_que_no_no() {
         let con_fallo = franjas(&[bloque_en(1, 2)], 0, 5);
-        assert_eq!(con_fallo[1].and_then(|f| f.barra), Some(BARRA_DE_FALLO));
+        assert_eq!(con_fallo[1].and_then(|f| f.barra), Some(barra_de_fallo()));
         let sin_fallo = franjas(&[bloque_en(1, 0)], 0, 5);
         assert_eq!(sin_fallo[1].and_then(|f| f.barra), None);
     }
@@ -149,7 +151,7 @@ mod tests {
         let unos = [bloque_en(0, 0), bloque_en(4, 1), bloque_en(7, 0)];
         let franjas = franjas(&unos, 0, 10);
         assert_eq!(franjas.iter().filter(|f| f.is_some()).count(), 3);
-        assert_eq!(franjas[4].and_then(|f| f.barra), Some(BARRA_DE_FALLO));
+        assert_eq!(franjas[4].and_then(|f| f.barra), Some(barra_de_fallo()));
     }
 
     #[test]

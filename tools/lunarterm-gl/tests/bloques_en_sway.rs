@@ -75,14 +75,17 @@ fn la_cabecera_del_bloque_se_pinta_y_el_fallo_lleva_su_barra() {
         .args(["-e", "/bin/sh", "-c", guion])
         .env("XDG_RUNTIME_DIR", sway.directorio())
         .env("WAYLAND_DISPLAY", sway.pantalla())
+        // Corona por nombre: los colores que busca el test son los suyos, y asi no
+        // depende del /etc/eclipse/look de la maquina que lo corre.
+        .env("ECLIPSE_LOOK", "corona")
         .env_remove("DISPLAY")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("el binario arranca");
 
-    let placa = lunacolor::tecno::PLACA.tupla();
-    let peligro = lunacolor::tecno::PELIGRO.tupla();
+    let placa = lunacolor::corona::PLACA.tupla();
+    let peligro = lunacolor::corona::PELIGRO.tupla();
     let empezo = Instant::now();
     loop {
         if let Some(estado) = hijo.try_wait().expect("se le puede preguntar al hijo") {

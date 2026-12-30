@@ -329,6 +329,31 @@ pub fn set(at: usize, text: &str) -> Result<(), Refused> {
     Ok(())
 }
 
+/// Whether the stack process wants to hear of a write to knob `at`: its
+/// TCP's ([`stack_text`]).
+pub fn for_stack(at: usize) -> bool {
+    let knob = &KNOBS[at];
+    (knob.dir == "ipv4" && knob.name.starts_with("tcp_"))
+        || (knob.dir == "core" && matches!(knob.name, "rmem_max" | "wmem_max"))
+}
+
+/// What the stack process is told of the knobs its TCP reads: one
+/// `dir/name=value` line each.
+pub fn stack_text() -> String {
+    let mut text = String::new();
+    for (at, knob) in KNOBS.iter().enumerate() {
+        if for_stack(at) {
+            text.push_str(knob.dir);
+            text.push('/');
+            text.push_str(knob.name);
+            text.push('=');
+            text.push_str(&value(at));
+            text.push('\n');
+        }
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

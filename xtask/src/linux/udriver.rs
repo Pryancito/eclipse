@@ -120,7 +120,11 @@ const NETSTACK: [&str; 4] = [
     "eclipse-tcp-echo",
     "eclipse-tcp-bench",
 ];
-const NETSTACK_USES: [&str; 2] = ["tools/eclipse-udrivers/src", "smoltcp/src"];
+const NETSTACK_USES: [&str; 3] = [
+    "tools/eclipse-udrivers/src",
+    "smoltcp/src",
+    "tools/eclipse-tcp/src",
+];
 
 /// A filesystem that runs as a process: its package, under `tools/`, its
 /// binaries -- `eclipse-fatfs DEVICE DIR` mounts a FAT volume it serves,

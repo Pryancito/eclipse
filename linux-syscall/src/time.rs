@@ -809,9 +809,8 @@ impl Syscall<'_> {
                 tms_cstime: cstime_ns / NSEC_PER_TICK,
             };
             self.put_narrow(&mut buf, new_buf)?;
-        } else {
-            warn!("sys_times: Invalid buf {:x?}", buf);
         }
+        // A null `buf` is allowed: only the ticks are asked for.
 
         info!("tick: {:?}", tick);
         Ok(tick)
