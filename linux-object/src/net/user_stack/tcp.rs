@@ -76,6 +76,14 @@ struct Inner {
     /// The bytes written to the stack that it has not given back as
     /// credit yet: sent and not acknowledged, or not sent (`SIOCOUTQ`).
     outq: usize,
+    /// The most credit it holds at once: to another program of this
+    /// machine, what its `SO_SNDBUF` and the peer's receive window let
+    /// wait unread.
+    limit: usize,
+    /// How much read is said back at once at most: half of what the
+    /// writer of this machine holds, when its `SO_SNDBUF` made that
+    /// less than this end's window.
+    say_at: usize,
     /// The peer will send no more.
     eof: bool,
     /// This end said that it sends no more before the peer did: the
@@ -180,6 +188,8 @@ impl Inner {
             unsaid: 0,
             credit: 0,
             outq: 0,
+            limit: CREDIT_MAX,
+            say_at: usize::MAX,
             eof: false,
             first: false,
             error: None,
@@ -214,7 +224,7 @@ impl Inner {
     /// a little at a time does not send a message for each.
     fn consumed(&mut self, n: usize) -> Option<u32> {
         self.unsaid += n;
-        if self.unsaid >= self.window / 2 {
+        if self.unsaid >= (self.window / 2).min(self.say_at) {
             Some(core::mem::take(&mut self.unsaid) as u32)
         } else {
             None
@@ -570,7 +580,7 @@ impl StackLink {
                 (EV_CONNECTED, Phase::Connecting) => {
                     inner.phase = Phase::Open;
                     inner.redial = None;
-                    inner.credit = (number as usize).min(CREDIT_MAX);
+                    inner.credit = (number as usize).min(inner.limit);
                     inner.error = None;
                     // Of IPv6, from which of the card's addresses.
                     let at: Option<[u8; 16]> = bytes.try_into().ok();
@@ -689,7 +699,7 @@ impl StackLink {
                     stream.sync(&inner, Event::READABLE);
                 }
                 (EV_CREDIT, Phase::Open) => {
-                    inner.credit = (inner.credit + number as usize).min(CREDIT_MAX);
+                    inner.credit = (inner.credit + number as usize).min(inner.limit);
                     inner.outq = inner.outq.saturating_sub(number as usize);
                     stream.sync(&inner, Event::WRITABLE);
                 }
@@ -1205,6 +1215,7 @@ impl ServedTcpSocket {
                     inner.lo6 |= lo6;
                     if here {
                         inner.window = JOINED_WINDOW;
+                        inner.limit = self.joined_limit();
                         inner.local = Some(match peer.addr {
                             IpAddress::Ipv4(addr) => inner
                                 .here
@@ -1241,6 +1252,9 @@ impl ServedTcpSocket {
             // to be in progress, and the wait below does not wait.
             let from = IpEndpoint::new(from, local);
             self.link.join(self.sock, peer.addr, peer.port, from, six);
+            if self.opts.lock().sndbuf.is_some() {
+                self.limit_joined();
+            }
             return Ok(Start::Joined);
         } else if let Some((local, _, bound)) = started {
             let window = STREAM_WINDOW as u32;
@@ -1367,6 +1381,45 @@ impl ServedTcpSocket {
 }
 
 impl ServedTcpSocket {
+    /// What a connection to another program of this machine lets wait
+    /// unread, once `SO_SNDBUF` was set: that, doubled as it is kept,
+    /// and the receive window of a peer whose buffers did not grow
+    /// (`tcp_rmem[1]`). Otherwise [`JOINED_WINDOW`].
+    fn joined_limit(&self) -> usize {
+        const RMEM_DEFAULT: usize = 131_072;
+        let sndbuf = self.opts.lock().sndbuf;
+        sndbuf.map_or(JOINED_WINDOW, |s| (s + RMEM_DEFAULT).min(JOINED_WINDOW))
+    }
+
+    /// `SO_SNDBUF` on a connection within this machine: what it can
+    /// write before `EAGAIN` is that much less, counting what waits
+    /// unread already.
+    fn limit_joined(&self) {
+        let Some(peer) = self.link.joined(self.sock) else {
+            return;
+        };
+        let limit = self.joined_limit();
+        let peer = self
+            .link
+            .table
+            .lock()
+            .streams
+            .get(&peer)
+            .and_then(Weak::upgrade);
+        if let Some(peer) = peer {
+            peer.inner.lock().say_at = (limit / 2).max(1);
+        }
+        let mut inner = self.stream.inner.lock();
+        if inner.phase != Phase::Open {
+            inner.limit = limit;
+            return;
+        }
+        let unread = inner.limit.min(JOINED_WINDOW).saturating_sub(inner.credit);
+        inner.limit = limit;
+        inner.credit = limit.saturating_sub(unread);
+        self.stream.sync(&inner, Event::empty());
+    }
+
     /// `SIOCOUTQ` (`tcp_ioctl`: `write_seq - snd_una`): what was written
     /// and the peer has not acknowledged. To a socket of this machine
     /// it went onto the peer's queue at once, as `lo` acknowledges it
@@ -2064,6 +2117,9 @@ impl Socket for ServedTcpSocket {
         let said = opts.for_stack();
         drop(opts);
         let answer = kept.unwrap_or_else(|| setsockopt_unstored(self, level, opt, data));
+        if answer.is_ok() && level == SOL_SOCKET && matches!(opt, 7 | 32) {
+            self.limit_joined();
+        }
         // What the stack follows, for a socket the stack has.
         let has = matches!(
             self.stream.inner.lock().phase,
