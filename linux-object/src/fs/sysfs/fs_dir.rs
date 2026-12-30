@@ -1,4 +1,4 @@
-//! `/sys/fs`: `fuse/connections`, the `fusectl` tree
+//! `/sys/fs`: `btrfs` ([`super::SysFsDirINode`]) and `fuse/connections`, the `fusectl` tree
 //! ([`crate::fs::fuse::ctl`]), served here because the kernel's `/sys`
 //! is reached without walking mounts.
 
@@ -47,6 +47,7 @@ impl INode for SysFsDir {
         match (self, name) {
             (SysFsDir::Fs, "." | "") => Ok(Arc::new(SysFsDir::Fs)),
             (SysFsDir::Fs, "..") => Ok(SYS_ROOT.clone()),
+            (SysFsDir::Fs, "btrfs") => Ok(Arc::new(super::SysFsDirINode::Btrfs)),
             (SysFsDir::Fs, "fuse") | (SysFsDir::Fuse, "." | "") => Ok(Arc::new(SysFsDir::Fuse)),
             (SysFsDir::Fuse, "..") => Ok(Arc::new(SysFsDir::Fs)),
             (SysFsDir::Fuse, "connections") => Ok(crate::fs::fuse::ctl::root()),
@@ -56,7 +57,7 @@ impl INode for SysFsDir {
 
     fn get_entry(&self, id: usize) -> Result<String> {
         match self {
-            SysFsDir::Fs => nth_entry(id, &["fuse"]),
+            SysFsDir::Fs => nth_entry(id, &["btrfs", "fuse"]),
             SysFsDir::Fuse => nth_entry(id, &["connections"]),
         }
     }

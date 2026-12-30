@@ -1,0 +1,23 @@
+[package]
+name = "fsverity"
+version = "0.1.0"
+edition = "2021"
+description = "fs-verity (Linux fs/verity): Merkle tree, descriptor, file digest and block verification."
+
+# No kernel types in here: the kernel gives it the bytes of a file and of its
+# Merkle tree, and this crate builds the tree, measures the file and checks
+# its blocks, exactly as Linux's fs/verity does, so that every rule is a host
+# unit test (`cargo test -p fsverity`) against fsverity-utils' own digests.
+[dependencies]
+# The same SHA-2 the kernel's EclipseFS encryption already uses (software:
+# the kernel saves no SIMD state around a hash).
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+# Built-in signatures (`fs/verity/signature.c`): PKCS#7 over the formatted
+# digest, checked against X.509 certificates in the `.fs-verity` keyring.
+# RustCrypto's parsers and RSA, no allocator-free tricks of our own.
+rsa = { version = "0.10.0", default-features = false, features = ["encoding", "pkcs1v15"] }
+cms = { version = "0.3.0-rc.2", default-features = false }
+x509-cert = { version = "0.3.2", default-features = false }
+der = { version = "0.8", default-features = false, features = ["alloc", "oid"] }
+# rsa's PKCS#1 v1.5 names its digest by the digest-0.11 traits.
+sha2-oid = { package = "sha2", version = "0.11", default-features = false, features = ["oid"] }

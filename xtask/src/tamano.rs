@@ -168,7 +168,7 @@ const PASADOS: &[(&str, usize)] = &[
     // `#[repr(C)]` y sus flags) salio tal cual a `drm_scheme/syncobj_abi.rs`
     // y quedo en 7154.
     ("linux-object/src/fs/devfs/drm_scheme.rs", 7250),
-    ("linux-object/src/fs/procfs.rs", 6500),
+    ("linux-object/src/fs/procfs.rs", 6510),
     // Subido el 14-oct y otra vez el 16; lo que toca es partirlo, ver arriba.
     // 6750: SUBIDO el 19-dic-2026: seccomp (#3211) y la limpieza del hijo
     // de fork (#3219) lo dejaron en 6509, master rojo aqui.

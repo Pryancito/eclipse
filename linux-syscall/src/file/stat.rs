@@ -205,9 +205,17 @@ impl Syscall<'_> {
             x.stx_btime.tv_nsec = t.nsec as u32;
             x.stx_mask |= 0x800; // STATX_BTIME
         }
+        // `STATX_ATTR_VERITY` too, on a filesystem that has verity.
         if let Some(fl) = inode.as_ref().and_then(|i| i.fs_flags()) {
-            x.stx_attributes |= (fl & 0x70) as u64;
+            let verity = linux_object::fs::FS_VERITY_FL;
+            x.stx_attributes |= (fl & (0x70 | verity)) as u64;
             x.stx_attributes_mask |= 0x70;
+            if inode
+                .as_ref()
+                .is_some_and(|i| linux_object::fs::btrfs_verity_target(i).is_some())
+            {
+                x.stx_attributes_mask |= verity as u64;
+            }
         }
         // `struct statx` is the same 256 bytes in both ABIs --- it was
         // designed that way --- but on i386 a `long long` is aligned to 4,

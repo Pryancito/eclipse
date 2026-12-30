@@ -2647,11 +2647,12 @@ fn undeliverable_fault_exit_code(signal: Signal) -> i64 {
 /// the address, `SEGV_ACCERR` when something is but not for this access, and
 /// `si_addr` in both cases. A page the mapping covers but its object no
 /// longer has (`OUT_OF_RANGE`: the file was truncated, the VMO shrunk under
-/// the mapping) is `SIGBUS`/`BUS_ADRERR`, as Linux's `VM_FAULT_SIGBUS`.
+/// the mapping), or could not read (`IO`), is `SIGBUS`/`BUS_ADRERR`, as
+/// Linux's `VM_FAULT_SIGBUS`.
 fn page_fault_info(vaddr: usize, err: ZxError) -> SigInfo {
     let (signal, code) = match err {
         ZxError::NOT_FOUND => (Signal::SIGSEGV, SignalCode::SEGV_MAPERR),
-        ZxError::OUT_OF_RANGE => (Signal::SIGBUS, SignalCode::BUS_ADRERR),
+        ZxError::OUT_OF_RANGE | ZxError::IO => (Signal::SIGBUS, SignalCode::BUS_ADRERR),
         _ => (Signal::SIGSEGV, SignalCode::SEGV_ACCERR),
     };
     SigInfo::fault(signal, code, vaddr)
@@ -2660,7 +2661,7 @@ fn page_fault_info(vaddr: usize, err: ZxError) -> SigInfo {
 /// The signal [`page_fault_info`] reports.
 fn page_fault_signal(err: ZxError) -> Signal {
     match err {
-        ZxError::OUT_OF_RANGE => Signal::SIGBUS,
+        ZxError::OUT_OF_RANGE | ZxError::IO => Signal::SIGBUS,
         _ => Signal::SIGSEGV,
     }
 }

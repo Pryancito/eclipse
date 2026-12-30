@@ -354,7 +354,11 @@ impl Drop for File {
         self.watch_closed();
         crate::fs::flock::release_owner(self as *const File as usize);
         crate::fs::record_lock::release_description(self as *const File as usize);
-        super::served::closed(&*self.inner.get_mut().inode);
+        let inner = self.inner.get_mut();
+        super::served::closed(&*inner.inode);
+        if inner.flags.writable() {
+            super::note_btrfs_writer(&*inner.inode, false);
+        }
         if let Some(state) = &self.writer_of {
             state.add_writer(false);
         }
@@ -1382,17 +1386,27 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
     }
 
     fn fill_page(&self, offset: usize, buf: &mut [u8]) {
-        self.fill_range(offset, buf);
+        self.fill_range_checked(offset, buf);
+    }
+
+    fn fill_range(&self, offset: usize, buf: &mut [u8]) {
+        self.fill_range_checked(offset, buf);
+    }
+
+    fn fill_page_checked(&self, offset: usize, buf: &mut [u8]) -> bool {
+        self.fill_range_checked(offset, buf)
     }
 
     /// One `read_at` for the whole range (the inode reads as much as it can
     /// per call; the loop only covers a short read). This is the read a page
     /// fault's 16-page window costs now: one filesystem walk and one block
-    /// cache lookup, instead of one per page.
-    fn fill_range(&self, offset: usize, buf: &mut [u8]) {
+    /// cache lookup, instead of one per page. A read error (`EIO`, a block
+    /// of an fs-verity file that fails its hash) is `false`: the fault is
+    /// `SIGBUS` and the page is not kept, as Linux's `filemap_fault`.
+    fn fill_range_checked(&self, offset: usize, buf: &mut [u8]) -> bool {
         let source_len = self.source_len();
         if offset >= source_len {
-            return;
+            return true;
         }
         let want = (source_len - offset).min(buf.len());
         let file_pos = self.file_offset + offset;
@@ -1401,11 +1415,10 @@ impl zircon_object::vm::FrameFiller for FileFrameFiller {
             match self.inode.read_at(file_pos + done, &mut buf[done..want]) {
                 Ok(0) => break,
                 Ok(n) => done += n,
-                // A read error mid-mapping leaves the rest zero-filled; the
-                // faulting access proceeds rather than wedging the kernel.
-                Err(_) => break,
+                Err(_) => return false,
             }
         }
+        true
     }
 }
 
@@ -1644,6 +1657,11 @@ impl File {
             state.add_writer(true);
         }
         super::loopdev::opened(&*inode);
+        // `get_write_access`: what `FS_IOC_ENABLE_VERITY` refuses to start
+        // under (`ETXTBSY`).
+        if flags.writable() {
+            super::note_btrfs_writer(&*inode, true);
+        }
         Arc::new(File {
             base: KObjectBase::new(),
             path,
