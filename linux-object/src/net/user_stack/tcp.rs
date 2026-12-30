@@ -968,6 +968,8 @@ struct TcpOpts {
     cork: bool,
     /// The `MSG_MORE` the stack was last told of.
     more_said: bool,
+    /// `TCP_SYNCNT`.
+    syncnt: Option<u32>,
 }
 
 impl TcpOpts {
@@ -1009,6 +1011,9 @@ impl TcpOpts {
         }
         if self.cork {
             said.push((6, 3, 1));
+        }
+        if let Some(n) = self.syncnt {
+            said.push((6, 7, n as i32));
         }
         if let Some(rcv) = self.rcvbuf {
             said.push((1, 8, rcv.min(i32::MAX as usize) as i32));
@@ -1067,10 +1072,12 @@ impl TcpOpts {
         const TCP_MAXSEG: usize = 2;
         const TCP_NOTSENT_LOWAT: usize = 25;
         const TCP_CORK: usize = 3;
+        const TCP_SYNCNT: usize = 7;
         if !matches!(
             opt,
             TCP_NODELAY
                 | TCP_CORK
+                | TCP_SYNCNT
                 | TCP_KEEPIDLE
                 | TCP_KEEPINTVL
                 | TCP_KEEPCNT
@@ -1117,6 +1124,8 @@ impl TcpOpts {
                 self.cork = val != 0;
                 Ok(())
             }
+            // `MAX_TCP_SYNCNT`.
+            TCP_SYNCNT => within(127).map(|v| self.syncnt = Some(v)),
             TCP_KEEPIDLE => within(MAX_TCP_KEEPIDLE).map(|v| self.keepidle = Some(v)),
             TCP_KEEPINTVL => within(MAX_TCP_KEEPINTVL).map(|v| self.keepintvl = Some(v)),
             _ => within(MAX_TCP_KEEPCNT).map(|v| self.keepcnt = Some(v)),
@@ -2156,7 +2165,7 @@ impl Socket for ServedTcpSocket {
         }
         let followed = matches!(
             (level, opt),
-            (6, 1) | (6, 3) | (1, 7) | (1, 8) | (1, 32) | (1, 33)
+            (6, 1) | (6, 3) | (6, 7) | (1, 7) | (1, 8) | (1, 32) | (1, 33)
         );
         if answer.is_ok() && has && followed {
             // Turned off is said too: it is no default then. Each of the
@@ -2186,8 +2195,16 @@ impl Socket for ServedTcpSocket {
         const TCP_NOTSENT_LOWAT: usize = 25;
         const TCP_CC_INFO: usize = 26;
         const TCP_CORK: usize = 3;
+        const TCP_SYNCNT: usize = 7;
         if opt == TCP_CORK {
             return Some(Ok((self.opts.lock().cork as i32).to_ne_bytes().to_vec()));
+        }
+        if opt == TCP_SYNCNT {
+            let n = self.opts.lock().syncnt.map_or_else(
+                || super::sysctl::int("ipv4", "tcp_syn_retries").unwrap_or(6) as u32,
+                |n| n,
+            );
+            return Some(Ok(n.to_ne_bytes().to_vec()));
         }
         let (phase, info) = {
             let inner = self.stream.inner.lock();

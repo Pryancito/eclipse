@@ -756,6 +756,11 @@ impl Conn {
         }
     }
 
+    /// `TCP_SYNCNT`: how often the SYN goes again.
+    pub fn set_syn_retries(&mut self, n: u32) {
+        self.cfg.syn_retries = n;
+    }
+
     /// `TCP_CORK`: on, a segment shorter than the MSS waits for more;
     /// off, what waited goes (`tcp_push_pending_frames`).
     pub fn set_cork(&mut self, on: bool) {

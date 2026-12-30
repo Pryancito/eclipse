@@ -182,6 +182,8 @@ struct Opts {
     /// `TCP_MAXSEG` (`user_mss`): what the SYN offers and what is sent,
     /// at most.
     maxseg: Option<u16>,
+    /// `TCP_SYNCNT`: how often the SYN goes again.
+    syn_retries: Option<u32>,
 }
 
 impl Opts {
@@ -190,12 +192,16 @@ impl Opts {
         into.nodelay = self.nodelay.or(into.nodelay);
         into.rcvbuf = self.rcvbuf.or(into.rcvbuf);
         into.maxseg = self.maxseg.or(into.maxseg);
+        into.syn_retries = self.syn_retries.or(into.syn_retries);
     }
 
     /// `cfg` with the MSS `TCP_MAXSEG` leaves (`tcp_connect_init`).
     fn config(&self, mut cfg: Config) -> Config {
         if let Some(mss) = self.maxseg {
             cfg.mss = cfg.mss.min(mss.max(88));
+        }
+        if let Some(n) = self.syn_retries {
+            cfg.syn_retries = n;
         }
         cfg
     }
@@ -207,6 +213,9 @@ impl Opts {
         if let Some(buf) = self.rcvbuf {
             // `tcp_full_space`: half of it is the window (adv_win_scale 1).
             conn.set_rcv_space(buf / 2);
+        }
+        if let Some(n) = self.syn_retries {
+            conn.set_syn_retries(n);
         }
     }
 }
@@ -1040,6 +1049,7 @@ impl<D: for<'d> Device<'d> + crate::port::Listened> Stack<D> {
             (6, 1) => opts.nodelay = Some(value != 0),
             (1, 8) => opts.rcvbuf = Some(value.max(0) as u32),
             (6, 2) => opts.maxseg = (value > 0).then(|| value.min(u16::MAX as i32) as u16),
+            (6, 7) => opts.syn_retries = Some(value.clamp(1, 127) as u32),
             // What it does not follow yet.
             _ => return Ok(false),
         }

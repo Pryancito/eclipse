@@ -159,7 +159,8 @@ pub(super) fn plan(server: IpAddress, len: usize, no_cookie: bool, user_mss: Opt
         IpAddress::Ipv6(_) => 1440,
         _ => 1460,
     };
-    let mut clamp = mss.map_or(ours, |m| m as u32);
+    // `tcp_send_syn_data`: the cached MSS, but no more than the path's.
+    let mut clamp = mss.map_or(ours, |m| (m as u32).min(ours));
     if let Some(user) = user_mss {
         clamp = clamp.min(user);
     }
