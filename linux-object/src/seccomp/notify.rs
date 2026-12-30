@@ -246,16 +246,17 @@ impl Slot {
     /// to take its notification back, and Linux has taken it back before a
     /// `waitpid` can report the death: to the supervisor it is gone now.
     fn alive(&self) -> bool {
-        self.thread
-            .as_ref()
-            .map_or(true, |doomed| !doomed())
+        self.thread.as_ref().is_none_or(|doomed| !doomed())
     }
 }
 
 impl State {
     /// The notification `id`, while its thread waits for it.
     fn slot(&mut self, id: u64) -> Option<&mut Slot> {
-        self.slots.iter_mut().find(|s| s.id == id).filter(|s| s.alive())
+        self.slots
+            .iter_mut()
+            .find(|s| s.id == id)
+            .filter(|s| s.alive())
     }
 }
 
@@ -352,21 +353,20 @@ impl Notifier {
 
     /// [`Self::post`] by `thread`, which the supervisor stops seeing the
     /// moment it is killed.
-    pub fn post_by(self: &Arc<Self>, thread: &Arc<zircon_object::task::Thread>, data: Data) -> Option<Ticket> {
+    pub fn post_by(
+        self: &Arc<Self>,
+        thread: &Arc<zircon_object::task::Thread>,
+        data: Data,
+    ) -> Option<Ticket> {
         let weak = Arc::downgrade(thread);
         let doomed: Doomed = Box::new(move || {
             weak.upgrade()
-                .map_or(true, |t| crate::process::fatal_signal_pending(&t))
+                .is_none_or(|t| crate::process::fatal_signal_pending(&t))
         });
         self.post_from(thread.id(), Some(doomed), data)
     }
 
-    fn post_from(
-        self: &Arc<Self>,
-        tid: u64,
-        thread: Option<Doomed>,
-        data: Data,
-    ) -> Option<Ticket> {
+    fn post_from(self: &Arc<Self>, tid: u64, thread: Option<Doomed>, data: Data) -> Option<Ticket> {
         let mut st = self.state.lock();
         if !st.attached {
             return None;
@@ -402,17 +402,21 @@ impl Notifier {
     /// there is none and nobody can post one.
     pub fn try_recv(&self) -> LxResult<Option<Notif>> {
         let mut st = self.state.lock();
-        let found = st.slots.iter_mut().find(|s| s.stage == Stage::Init && s.alive()).map(|s| {
-            s.stage = Stage::Sent;
-            // A thread that waits killably once read waits so from here:
-            // it is told to look again.
-            s.bell.ring();
-            Notif {
-                id: s.id,
-                tid: s.tid,
-                data: s.data,
-            }
-        });
+        let found = st
+            .slots
+            .iter_mut()
+            .find(|s| s.stage == Stage::Init && s.alive())
+            .map(|s| {
+                s.stage = Stage::Sent;
+                // A thread that waits killably once read waits so from here:
+                // it is told to look again.
+                s.bell.ring();
+                Notif {
+                    id: s.id,
+                    tid: s.tid,
+                    data: s.data,
+                }
+            });
         if found.is_some() {
             self.publish(&st);
             return Ok(found);
@@ -440,6 +444,9 @@ impl Notifier {
         let mut st = self.state.lock();
         if let Some(s) = st.slot(id).filter(|s| s.stage == Stage::Sent) {
             s.stage = Stage::Init;
+            // A thread that went killable when it was read goes back to an
+            // interruptible wait ("make sure it's not stuck").
+            s.bell.ring();
             self.publish(&st);
         }
     }
