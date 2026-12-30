@@ -386,8 +386,13 @@ impl Credentials {
     /// user namespace that maps both, the capabilities it holds there
     /// count (`capable_wrt_inode_uidgid`).
     pub fn dac_caps_over(&self, use_effective: bool, owner: Option<(u32, u32)>) -> Capabilities {
-        let mapped = owner.map_or(false, |(uid, gid)| self.maps_inode(uid, gid));
-        if !self.user_ns.is_initial() && !mapped {
+        // An owner an idmapped mount does not map is mapped nowhere, not
+        // even in the machine's namespace.
+        let refused = match owner {
+            Some((uid, gid)) => !self.maps_inode(uid, gid),
+            None => !self.user_ns.is_initial(),
+        };
+        if refused {
             return Capabilities {
                 effective: 0,
                 ..self.caps
@@ -403,7 +408,11 @@ impl Credentials {
     /// `privileged_wrt_inode_uidgid`: their user namespace maps both the
     /// owner and the group of the inode.
     pub fn maps_inode(&self, uid: u32, gid: u32) -> bool {
-        self.user_ns.up(IdKind::Uid, uid).is_some() && self.user_ns.up(IdKind::Gid, gid).is_some()
+        let invalid = crate::fs::idmap::INVALID_VFS_ID;
+        uid != invalid
+            && gid != invalid
+            && self.user_ns.up(IdKind::Uid, uid).is_some()
+            && self.user_ns.up(IdKind::Gid, gid).is_some()
     }
 
     /// `capable_wrt_inode_uidgid`: `cap` in their own user namespace, over

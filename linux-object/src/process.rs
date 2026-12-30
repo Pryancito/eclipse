@@ -2574,9 +2574,13 @@ impl LinuxProcess {
         if same_thread_group {
             return true;
         }
-        let ok = caller.capable(CAP_SYS_PTRACE)
-            || (holds_every_id_of(caller.fsuid, caller.fsgid, target)
-                && target_dumpable == SUID_DUMP_USER);
+        // `ptrace_has_cap(tcred->user_ns)`: a parent namespace's root over
+        // the target's ids; past it a target that is not dumpable still
+        // needs the capability where its memory was made (the machine's).
+        let dumpable = target_dumpable == SUID_DUMP_USER;
+        let ok = (caller.ns_capable(&target.user_ns, CAP_SYS_PTRACE)
+            && (dumpable || caller.capable(CAP_SYS_PTRACE)))
+            || (holds_every_id_of(caller.fsuid, caller.fsgid, target) && dumpable);
         ok && commoncap_ptrace_ok(caller, target, true)
     }
 
