@@ -1266,12 +1266,19 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
                 .chain(holder.mounted_inner_fs())
                 .collect();
             super::file::writeback::before_umount(&fss, flags & MNT_FORCE != 0)?;
+            let devs: Vec<usize> = fss
+                .iter()
+                .filter_map(|fs| fs.root_inode().metadata().ok().map(|m| m.dev))
+                .collect();
             if flags & MNT_FORCE != 0 {
                 holder.force_umount()
             } else {
                 holder.umount()
             }
             .map_err(LxError::from)?;
+            for dev in devs {
+                super::inotify::registry::unmounted(dev);
+            }
         }
     }
     super::mount_event();

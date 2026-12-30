@@ -228,6 +228,32 @@ pub fn inode_removed(key: WatchKey, dir: bool) {
     }
 }
 
+/// The filesystem of device `dev` was unmounted: every watch on one of
+/// its inodes hears `IN_UNMOUNT` and goes with `IN_IGNORED`
+/// (`fsnotify_unmount_inodes`).
+pub fn unmounted(dev: usize) {
+    if !inotify_active() {
+        return;
+    }
+    let keys: Vec<WatchKey> = WATCHES
+        .lock()
+        .range((dev, 0)..=(dev, usize::MAX))
+        .map(|(k, _)| *k)
+        .collect();
+    for key in keys {
+        for (inst, wd) in targets(key) {
+            inst.deliver(
+                wd,
+                &What {
+                    mask: super::IN_UNMOUNT,
+                    ..Default::default()
+                },
+            );
+            inst.drop_watch(wd);
+        }
+    }
+}
+
 /// How many open files each inode has, in shards: an inode that lost its
 /// last name says `IN_DELETE_SELF` only once the last of them closes, as
 /// Linux's does when it is finally evicted (gVisor `ExcludeUnlink`,
