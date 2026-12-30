@@ -2638,10 +2638,10 @@ impl Btrfs {
                             t.update_in_place(
                                 FS_TREE,
                                 Key::new(ino, EXTENT_DATA_KEY, file_off),
-                                |d| {
-                                    put_u64(d, 8, new_len); // ram_bytes
-                                    put_u64(d, 45, new_len); // num_bytes
-                                },
+                                // ram_bytes stays the whole extent's: a
+                                // mapping that starts inside it (a punch's
+                                // tail) must still end within it.
+                                |d| put_u64(d, 45, new_len), // num_bytes
                             )?;
                             inode.nbytes = inode.nbytes.saturating_sub(num_bytes - new_len);
                         }

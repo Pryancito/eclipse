@@ -274,6 +274,12 @@ fn a_punched_hole_reads_zeros_and_is_a_hole() {
         fs.write(b, 0, &vec![1u8; 8192]).unwrap();
         fs.punch_hole(b, 0, 8192).unwrap();
         assert_eq!(fs.seek_data_hole(b, true, 0).unwrap(), None);
+        // A cut inside the tail a punch left: it must still end inside
+        // its extent.
+        let c = fs.create(root, "c", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(c, 0, &vec![2u8; 5 * 4096]).unwrap();
+        fs.punch_hole(c, 4096, 4096).unwrap();
+        fs.truncate(c, 3 * 4096 + 100).unwrap();
         fs.sync().unwrap();
     }
     check(&img.0);
@@ -282,6 +288,7 @@ fn a_punched_hole_reads_zeros_and_is_a_hole() {
         let root = fs.root_ino();
         fs.unlink(root, "a").unwrap();
         fs.unlink(root, "b").unwrap();
+        fs.unlink(root, "c").unwrap();
         fs.sync().unwrap();
     }
     check(&img.0);
