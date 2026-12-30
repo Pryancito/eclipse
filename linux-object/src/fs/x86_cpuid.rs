@@ -205,7 +205,11 @@ mod tests {
         assert_ne!(r[2] & 4, 0, "SVM, nested");
         let mut r = [!0; 4];
         assert!(mask_supported(0x8000_000a, 0, &mut r));
-        assert_eq!(r, [1, 8, 0, 0x201_1419], "NPT, NRIPS, TSC_RATIO, PAUSE filter, vGIF, vNMI");
+        assert_eq!(
+            r,
+            [1, 8, 0, 0x201_1419],
+            "NPT, NRIPS, TSC_RATIO, PAUSE filter, vGIF, vNMI"
+        );
         let mut r = [!0; 4];
         assert!(mask_supported(0xa, 0, &mut r));
         assert_eq!(r, [0; 4]);

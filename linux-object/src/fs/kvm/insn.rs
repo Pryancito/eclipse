@@ -42,7 +42,12 @@ pub(super) struct NestedBus<'a> {
 }
 
 impl NestedBus<'_> {
-    fn each(&self, gpa: u64, len: usize, mut f: impl FnMut(u64, core::ops::Range<usize>) -> bool) -> bool {
+    fn each(
+        &self,
+        gpa: u64,
+        len: usize,
+        mut f: impl FnMut(u64, core::ops::Range<usize>) -> bool,
+    ) -> bool {
         let mut done = 0;
         while done < len {
             let at = gpa + done as u64;

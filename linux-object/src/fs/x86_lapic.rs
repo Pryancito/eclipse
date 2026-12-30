@@ -523,7 +523,11 @@ impl Lapic {
             // interrupt where it expects one (kvm-unit-tests svm
             // reg_corruption counts them up to exactly 10000).
             let ns = count * self.divide();
-            let floor = if self.timer_mode() == 1 { MIN_PERIODIC_NS } else { 1000 };
+            let floor = if self.timer_mode() == 1 {
+                MIN_PERIODIC_NS
+            } else {
+                1000
+            };
             Some((now, ns.max(floor)))
         };
     }

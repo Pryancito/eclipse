@@ -2513,7 +2513,12 @@ impl E<'_> {
                 self.sys_check()?;
                 let size = if self.long { 8 } else { 4 };
                 let n = reg;
-                self.eff.ctl = Some((op & 1 != 0, n, op & 2 != 0, kernel_hal::hwvirt::CtlKind::Mov));
+                self.eff.ctl = Some((
+                    op & 1 != 0,
+                    n,
+                    op & 2 != 0,
+                    kernel_hal::hwvirt::CtlKind::Mov,
+                ));
                 match op {
                     0x20 => {
                         let v = match n {

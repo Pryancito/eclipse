@@ -1917,7 +1917,11 @@ impl VcpuFd {
             let gen = guest.tlb().generation();
             if ncr3 >> maxphy != 0 {
                 npt_ok = false;
-            } else if !st.npt02.as_ref().is_some_and(|n| n.valid(ncr3, nxe, smep, gen)) {
+            } else if !st
+                .npt02
+                .as_ref()
+                .is_some_and(|n| n.valid(ncr3, nxe, smep, gen))
+            {
                 st.npt02 = Npt02::new(ncr3, nxe, smep, gbpages, maxphy, gen);
             }
             match &st.npt02 {
@@ -1931,7 +1935,10 @@ impl VcpuFd {
             None
         };
         let pdptes = (npt_root.is_none()
-            && cr0 & (1 << 31) != 0 && cr4 & (1 << 5) != 0 && efer & (1 << 10) == 0).then(|| {
+            && cr0 & (1 << 31) != 0
+            && cr4 & (1 << 5) != 0
+            && efer & (1 << 10) == 0)
+            .then(|| {
                 let mut b = [0u8; 32];
                 let _ = mem.read_memory((cr3 & 0xffff_ffe0) as usize, &mut b);
                 let mut p = [0u64; 4];
@@ -1956,7 +1963,13 @@ impl VcpuFd {
 
     /// L2 faulted on the shadow of L1's nested page table: walk L1's
     /// table, then map the page into the shadow, or give L1 the #NPF.
-    fn nested_npf(&self, st: &mut VcpuState, guest: &Guest, gpa: u64, info1: u64) -> LxResult<Step> {
+    fn nested_npf(
+        &self,
+        st: &mut VcpuState,
+        guest: &Guest,
+        gpa: u64,
+        info1: u64,
+    ) -> LxResult<Step> {
         use kernel_hal::hwvirt::{npt_walk, NptAccess};
         use kernel_hal::vm::{GenericPageTable, Page, PageSize};
         let Some(n) = st.npt02.as_mut() else {
@@ -2071,7 +2084,11 @@ impl VcpuFd {
         };
         let mut b = [0u8; 4];
         let n = emulate::read_linear(guest, &s, lin, &mut b);
-        let (opsize16, at) = if n > 0 && b[0] == 0x66 { (true, 1) } else { (false, 0) };
+        let (opsize16, at) = if n > 0 && b[0] == 0x66 {
+            (true, 1)
+        } else {
+            (false, 0)
+        };
         // 16-bit code: 0x66 means 32-bit operands.
         let big = if s.cs.db != 0 || emulate::long_code(&s) {
             !opsize16
@@ -2108,7 +2125,16 @@ impl VcpuFd {
         }
         st.hw.skip_insn(len + at as u64);
         let value = (r.rax & 0xffff_ffff) as u32;
-        self.step(st, guest, Exit::Io { port, size, out, value })
+        self.step(
+            st,
+            guest,
+            Exit::Io {
+                port,
+                size,
+                out,
+                value,
+            },
+        )
     }
 
     /// VMLOAD / VMSAVE of the VMCB at RAX.
@@ -2468,7 +2494,8 @@ impl VcpuFd {
                             None => {
                                 warn!("[kvm] L2's MMIO at L1's {:#x} for user space: not done", p);
                                 st.emul_log.clear();
-                                return self.emulation_failure(st.hw.get_regs().rip, MMUFlags::READ);
+                                return self
+                                    .emulation_failure(st.hw.get_regs().rip, MMUFlags::READ);
                             }
                         }
                     }
@@ -2484,7 +2511,9 @@ impl VcpuFd {
                     // L2's access to a register L1 intercepts: L1's exit,
                     // the instruction not done.
                     if let Some((dr, n, write, kind)) = eff.ctl {
-                        if let Some(code) = st.hw.nested_ctl_exit(dr, n, write, kind, cpu.cr0, c.cr0) {
+                        if let Some(code) =
+                            st.hw.nested_ctl_exit(dr, n, write, kind, cpu.cr0, c.cr0)
+                        {
                             st.emul_log.clear();
                             st.hw.nested_exit_with(code, 0, 0);
                             self.nested_vmexit(st, guest);

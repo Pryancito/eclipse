@@ -464,9 +464,7 @@ pub fn mce_msr_ok(msr: u32, write: Option<u64>, mcg_cap: u64, hwcr: u64, amd: bo
     match msr {
         0x179 => write.is_none(),
         0x17a => true,
-        0x17b => {
-            mcg_cap & (1 << 8) != 0 && write.map_or(true, |v| v == 0 || v == u64::MAX)
-        }
+        0x17b => mcg_cap & (1 << 8) != 0 && write.map_or(true, |v| v == 0 || v == u64::MAX),
         0x400..=0x47f => {
             let off = msr - 0x400;
             if off / 4 >= (mcg_cap & 0xff) as u32 {
@@ -754,7 +752,11 @@ pub fn npt_walk(
     let addr_mask = ((1u64 << 52) - 1) & !0xfff;
     let high = ((1u64 << 52) - 1) & !((1u64 << a.maxphyaddr.min(52)) - 1);
     let nx_rsvd = if a.nxe { 0 } else { NX };
-    let fetch_bit = if a.fetch && (a.nxe || a.smep) { 0x10 } else { 0 };
+    let fetch_bit = if a.fetch && (a.nxe || a.smep) {
+        0x10
+    } else {
+        0
+    };
     let base_err = US | if a.write { RW } else { 0 } | fetch_bit;
     let mut w = NptWalk {
         page: 0,
@@ -887,7 +889,13 @@ mod tests {
         // CTL: 0 or all ones, bits 10 and 0 may be clear.
         assert!(mce_msr_ok(0x400, Some(0), cap, 0, false));
         assert!(mce_msr_ok(0x400, Some(!(1 << 10)), cap, 0, false));
-        assert!(!mce_msr_ok(0x400, Some(0xaaaa_aaaa_aaaa_aaaa), cap, 0, false));
+        assert!(!mce_msr_ok(
+            0x400,
+            Some(0xaaaa_aaaa_aaaa_aaaa),
+            cap,
+            0,
+            false
+        ));
         // STATUS: 0 only, unless AMD with HWCR bit 18.
         assert!(!mce_msr_ok(0x401, Some(1), cap, 0, false));
         assert!(!mce_msr_ok(0x401, Some(1), cap, 1 << 18, false));
@@ -963,19 +971,45 @@ mod tests {
 
     #[test]
     fn svm_ctl_exits() {
-        let mut l1 = SvmIntercepts { cr: 0, dr: 0, exc: 0, misc: [1 << 5, 0, 0] };
+        let mut l1 = SvmIntercepts {
+            cr: 0,
+            dr: 0,
+            exc: 0,
+            misc: [1 << 5, 0, 0],
+        };
         // Selective: CD by MOV, MP only by LMSW.
-        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Mov, 0x11, 0x4000_0011), Some(0x65));
-        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Mov, 0x11, 0x13), None);
-        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Lmsw, 0x11, 0x13), Some(0x65));
-        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Clts, 0x19, 0x11), None);
+        assert_eq!(
+            svm_ctl_exit(&l1, false, 0, true, CtlKind::Mov, 0x11, 0x4000_0011),
+            Some(0x65)
+        );
+        assert_eq!(
+            svm_ctl_exit(&l1, false, 0, true, CtlKind::Mov, 0x11, 0x13),
+            None
+        );
+        assert_eq!(
+            svm_ctl_exit(&l1, false, 0, true, CtlKind::Lmsw, 0x11, 0x13),
+            Some(0x65)
+        );
+        assert_eq!(
+            svm_ctl_exit(&l1, false, 0, true, CtlKind::Clts, 0x19, 0x11),
+            None
+        );
         // The CR0 write intercept comes first; reads, CR3, DR7.
         l1.cr = (1 << 16) | (1 << 3);
-        assert_eq!(svm_ctl_exit(&l1, false, 0, true, CtlKind::Mov, 0x11, 0x4000_0011), Some(0x10));
-        assert_eq!(svm_ctl_exit(&l1, false, 3, false, CtlKind::Mov, 0, 0), Some(3));
+        assert_eq!(
+            svm_ctl_exit(&l1, false, 0, true, CtlKind::Mov, 0x11, 0x4000_0011),
+            Some(0x10)
+        );
+        assert_eq!(
+            svm_ctl_exit(&l1, false, 3, false, CtlKind::Mov, 0, 0),
+            Some(3)
+        );
         assert_eq!(svm_ctl_exit(&l1, false, 4, true, CtlKind::Mov, 0, 0), None);
         l1.dr = 1 << 23;
-        assert_eq!(svm_ctl_exit(&l1, true, 7, true, CtlKind::Mov, 0, 0), Some(0x37));
+        assert_eq!(
+            svm_ctl_exit(&l1, true, 7, true, CtlKind::Mov, 0, 0),
+            Some(0x37)
+        );
     }
 
     fn npt_mem() -> alloc::collections::BTreeMap<u64, u64> {
@@ -1012,7 +1046,10 @@ mod tests {
         let w = npt_walk(0x1000, 0x23_4567, npt_acc(), |a| m.get(&a).copied()).unwrap();
         assert_eq!(w.page, 0x43_4000);
         assert_eq!(w.levels, 3);
-        let wr = NptAccess { write: true, ..npt_acc() };
+        let wr = NptAccess {
+            write: true,
+            ..npt_acc()
+        };
         let w = npt_walk(0x1000, 0x5000, wr, |a| m.get(&a).copied()).unwrap();
         assert!(w.dirty);
         assert_eq!(w.entries[3].1, 0x9067);
@@ -1022,41 +1059,76 @@ mod tests {
     fn npt_walk_faults_as_kvm_unit_tests_expect() {
         let mut m = npt_mem();
         // Not present: U only (npt_np 0x100000004).
-        assert_eq!(npt_walk(0x1000, 0x6000, npt_acc(), |a| m.get(&a).copied()), Err(4));
+        assert_eq!(
+            npt_walk(0x1000, 0x6000, npt_acc(), |a| m.get(&a).copied()),
+            Err(4)
+        );
         // User bit clear: P|U (npt_us 0x100000005).
         m.insert(0x4028, 0x9003);
-        assert_eq!(npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()), Err(5));
+        assert_eq!(
+            npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()),
+            Err(5)
+        );
         // Read-only, written: P|W|U (npt_rw 0x100000007).
         m.insert(0x4028, 0x9005);
-        let wr = NptAccess { write: true, ..npt_acc() };
+        let wr = NptAccess {
+            write: true,
+            ..npt_acc()
+        };
         assert_eq!(npt_walk(0x1000, 0x5000, wr, |a| m.get(&a).copied()), Err(7));
         // NX, fetched: P|U|ID (npt_nx 0x100000015).
         m.insert(0x4028, 0x9007 | 1 << 63);
-        let fx = NptAccess { fetch: true, ..npt_acc() };
-        assert_eq!(npt_walk(0x1000, 0x5000, fx, |a| m.get(&a).copied()), Err(0x15));
+        let fx = NptAccess {
+            fetch: true,
+            ..npt_acc()
+        };
+        assert_eq!(
+            npt_walk(0x1000, 0x5000, fx, |a| m.get(&a).copied()),
+            Err(0x15)
+        );
         // NX without EFER.NXE is reserved; no ID without NXE or SMEP.
         let fx0 = NptAccess { nxe: false, ..fx };
-        assert_eq!(npt_walk(0x1000, 0x5000, fx0, |a| m.get(&a).copied()), Err(0xd));
+        assert_eq!(
+            npt_walk(0x1000, 0x5000, fx0, |a| m.get(&a).copied()),
+            Err(0xd)
+        );
         let fx1 = NptAccess { smep: true, ..fx0 };
-        assert_eq!(npt_walk(0x1000, 0x5000, fx1, |a| m.get(&a).copied()), Err(0x1d));
+        assert_eq!(
+            npt_walk(0x1000, 0x5000, fx1, |a| m.get(&a).copied()),
+            Err(0x1d)
+        );
         // Bits above MAXPHYADDR, PML4E bit 8, 2 MiB bits 20:13, 1 GiB
         // without PDPE1GB.
         m.insert(0x4028, 0x9007 | 1 << 45);
-        assert_eq!(npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()), Err(0xd));
+        assert_eq!(
+            npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()),
+            Err(0xd)
+        );
         m.insert(0x1000, 0x2107);
-        assert_eq!(npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()), Err(0xd));
+        assert_eq!(
+            npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()),
+            Err(0xd)
+        );
         m.insert(0x1000, 0x2007);
         m.insert(0x3008, 0x40_2087);
-        assert_eq!(npt_walk(0x1000, 0x20_0000, npt_acc(), |a| m.get(&a).copied()), Err(0xd));
+        assert_eq!(
+            npt_walk(0x1000, 0x20_0000, npt_acc(), |a| m.get(&a).copied()),
+            Err(0xd)
+        );
         m.insert(0x2000, 0x87);
-        let nogb = NptAccess { gbpages: false, ..npt_acc() };
-        assert_eq!(npt_walk(0x1000, 0x5000, nogb, |a| m.get(&a).copied()), Err(0xd));
+        let nogb = NptAccess {
+            gbpages: false,
+            ..npt_acc()
+        };
+        assert_eq!(
+            npt_walk(0x1000, 0x5000, nogb, |a| m.get(&a).copied()),
+            Err(0xd)
+        );
         assert_eq!(
             npt_walk(0x1000, 0x5000, npt_acc(), |a| m.get(&a).copied()).map(|w| w.page),
             Ok(0x5000)
         );
     }
-
 
     #[test]
     fn svm_maps_and_intercepts_decide_what_l1_takes() {
@@ -1460,5 +1532,4 @@ pub struct TestGuest {
     /// Another page the guest needs, and its first bytes (x86: the guest's
     /// own page directory).
     pub aux: Option<(usize, &'static [u8])>,
-
 }

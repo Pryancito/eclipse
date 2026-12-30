@@ -214,9 +214,7 @@ pub enum Exit {
     /// `kvm.enable_vmware_backdoor`; RDPMC on AMD-V too. The caller looks
     /// for a backdoor access at RIP (still at the instruction), or gives
     /// the guest its #GP.
-    Gp {
-        error: u32,
-    },
+    Gp { error: u32 },
     /// A #UD, intercepted only with `kvm.force_emulation_prefix`: the
     /// caller looks for the prefix at RIP (still at the instruction) and
     /// emulates, or gives the guest its #UD ([`Vcpu::queue_exception`]).
@@ -246,10 +244,7 @@ pub enum Exit {
     /// hardware's #NPF error code, `gpa` L2's address): the caller walks
     /// L1's table, then fills the shadow ([`Vcpu::nested_set_ncr3`] for a
     /// new one) or reflects the #NPF ([`Vcpu::nested_npf_exit`]).
-    NestedNpf {
-        gpa: u64,
-        info1: u64,
-    },
+    NestedNpf { gpa: u64, info1: u64 },
     /// L2's port (`io`) or MSR access exited, and L1 intercepts some: the
     /// caller reads L1's map at guest-physical `map` and does the #VMEXIT
     /// when it says so, or else [`Vcpu::nested_pass`].
@@ -838,7 +833,11 @@ impl Vcpu {
         let cr4 = u64::from_le_bytes(v12[0x548..0x550].try_into().unwrap());
         let cr4_ok = cr4_write_ok(cr4, cr4, f, false, 0);
         let next = self.get_regs().rip + 3;
-        let ratio = self.msrs.get(&MSR_TSC_RATIO).copied().unwrap_or(TSC_RATIO_ONE);
+        let ratio = self
+            .msrs
+            .get(&MSR_TSC_RATIO)
+            .copied()
+            .unwrap_or(TSC_RATIO_ONE);
         match &mut self.hw {
             // L2's vGIF is ours, with or without the host's.
             Hw::Svm(s) => s.nested_enter(
@@ -1167,7 +1166,11 @@ impl Vcpu {
                 if hv_msr(msr) {
                     return Some(Exit::HvMsr { msr, write: None });
                 }
-                let v = if self.mce_ok(msr, None) { self.get_msr(msr) } else { None };
+                let v = if self.mce_ok(msr, None) {
+                    self.get_msr(msr)
+                } else {
+                    None
+                };
                 match v {
                     Some(v) => {
                         self.set_reg(Reg::Rax, v & 0xffff_ffff);
@@ -2782,9 +2785,14 @@ mod svm {
                 EXIT_IRET if self.l2 && self.nested.as_ref().is_some_and(|n| n.vnmi) => {
                     let ic = self.r64(V_INTR) & !(VNMI_BLOCKING as u64);
                     self.w64(V_INTR, ic);
-                    let wants = self.nested.as_ref().is_some_and(|n| n.l1.misc[0] & MISC1_IRET != 0);
+                    let wants = self
+                        .nested
+                        .as_ref()
+                        .is_some_and(|n| n.l1.misc[0] & MISC1_IRET != 0);
                     if !wants && !self.nmi.wants_iret() {
-                        let misc = unsafe { ((self.base() + INTERCEPT_MISC1) as *const u32).read_volatile() };
+                        let misc = unsafe {
+                            ((self.base() + INTERCEPT_MISC1) as *const u32).read_volatile()
+                        };
                         self.w32(INTERCEPT_MISC1, misc & !MISC1_IRET);
                     }
                     Raw::Again
@@ -2902,7 +2910,9 @@ mod svm {
                     }
                 }
                 // L2's own, with L1's vGIF for it: its V_GIF.
-                EXIT_STGI | EXIT_CLGI if self.l2 && self.nested.as_ref().is_some_and(|n| n.vgif) => {
+                EXIT_STGI | EXIT_CLGI
+                    if self.l2 && self.nested.as_ref().is_some_and(|n| n.vgif) =>
+                {
                     let ic = self.r64(V_INTR);
                     let ic = if code == EXIT_STGI {
                         ic | VGIF as u64
@@ -3197,7 +3207,15 @@ mod svm {
             }
             d[CPL] = v12[CPL];
             put64(d, EFER, rd64(v12, EFER) | EFER_SVME);
-            put64(d, G_PAT, if npt.is_some() { rd64(v12, G_PAT) } else { rd64(s, G_PAT) });
+            put64(
+                d,
+                G_PAT,
+                if npt.is_some() {
+                    rd64(v12, G_PAT)
+                } else {
+                    rd64(s, G_PAT)
+                },
+            );
             put64(d, 0x670, rd64(s, 0x670));
             // L1 goes on after its VMRUN when L2 exits.
             put64(s, RIP, next_rip);
