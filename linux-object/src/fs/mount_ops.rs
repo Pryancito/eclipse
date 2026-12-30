@@ -161,6 +161,11 @@ struct OpenedDisk {
     fstype: String,
     read_only: bool,
     fs: alloc::sync::Weak<dyn FileSystem>,
+    /// The mounts made of it by `mount(2)`. At the last one's unmount the
+    /// disk counts as closed, even if something still holds the
+    /// filesystem: a disk made afresh (`mkfs`) and mounted again is read
+    /// anew, not shown as the one that was unmounted.
+    mounts: usize,
 }
 
 lazy_static! {
@@ -173,13 +178,37 @@ lazy_static! {
 fn opened_on(disk: &str, fstype: &str, read_only: bool) -> Option<Arc<dyn FileSystem>> {
     let mut opened = OPENED_DISKS.lock();
     opened.retain(|o| o.fs.strong_count() > 0);
-    let o = opened.iter().find(|o| o.disk == disk)?;
+    let o = opened.iter_mut().find(|o| o.disk == disk)?;
     if o.fstype != fstype || (o.read_only && !read_only) {
         return None;
     }
     // One shut down (`FS_IOC_SHUTDOWN`) that something still holds takes
     // nothing more: the new mount reads the disk afresh.
-    o.fs.upgrade().filter(|fs| !fs.is_shut_down())
+    let fs = o.fs.upgrade().filter(|fs| !fs.is_shut_down())?;
+    o.mounts += 1;
+    Some(fs)
+}
+
+/// Whether `a` and `b` are one filesystem, either wrapped for a mount.
+fn same_fs(a: &Arc<dyn FileSystem>, b: &Arc<dyn FileSystem>) -> bool {
+    let bare = |f: &Arc<dyn FileSystem>| {
+        let inner = super::flagged_fs::inner_fs(f).unwrap_or_else(|| f.clone());
+        Arc::as_ptr(&inner) as *const u8
+    };
+    bare(a) == bare(b)
+}
+
+/// A mount of each of `fss` went: a disk whose last mount it was is closed.
+fn forget_unmounted(fss: &[Arc<dyn FileSystem>]) {
+    let mut opened = OPENED_DISKS.lock();
+    for o in opened.iter_mut() {
+        if let Some(fs) = o.fs.upgrade() {
+            if fss.iter().any(|f| same_fs(f, &fs)) {
+                o.mounts = o.mounts.saturating_sub(1);
+            }
+        }
+    }
+    opened.retain(|o| o.mounts > 0 && o.fs.strong_count() > 0);
 }
 
 fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {
@@ -190,6 +219,7 @@ fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSys
         fstype: String::from(fstype),
         read_only,
         fs: Arc::downgrade(fs),
+        mounts: 1,
     });
 }
 
@@ -226,11 +256,8 @@ pub(super) fn reopen_writable(
     match fs.make_writable() {
         Ok(()) => {
             state.clear_opened_read_only();
-            let inner = super::flagged_fs::inner_fs(&fs);
             for o in OPENED_DISKS.lock().iter_mut() {
-                let same = o.fs.upgrade().is_some_and(|f| {
-                    inner.as_ref().is_some_and(|i| Arc::ptr_eq(i, &f)) || Arc::ptr_eq(&f, &fs)
-                });
+                let same = o.fs.upgrade().is_some_and(|f| same_fs(&f, &fs));
                 if same {
                     o.read_only = false;
                 }
@@ -1380,6 +1407,7 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
                 holder.umount()
             }
             .map_err(LxError::from)?;
+            forget_unmounted(&fss);
         }
     }
     super::mount_event();
