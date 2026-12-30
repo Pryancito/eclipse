@@ -104,6 +104,14 @@ pub trait KernelHandler: Send + Sync + 'static {
         alloc::string::String::new()
     }
 
+    /// The kernel heap in a few lines a photograph of the screen can hold:
+    /// its size, what it can reach, RAM in use and in the caches, why its
+    /// growth was last refused, and its biggest holders. Printed beside the
+    /// refusals of a heap into its reserve, which said only that it was.
+    fn kernel_heap_brief(&self) -> alloc::string::String {
+        alloc::string::String::new()
+    }
+
     /// Whether `[vaddr, vaddr + len)` is covered by a mapping in the CURRENT
     /// process's address space.
     ///

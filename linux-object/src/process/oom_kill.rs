@@ -373,10 +373,11 @@ fn heap_kills_futile(now_ms: u64) -> bool {
     HEAP_FUTILE_UNTIL_MS.store(now_ms + HEAP_FUTILE_MS, Ordering::Relaxed);
     zcore_drivers::klog_warn!(
         "[oom] kernel heap: the last kill gave it {} KiB of room ({} KiB now): what \
-         fills it is not a process; no more kills for it for {} s, mmap/fork get ENOMEM",
+         fills it is not a process; no more kills for it for {} s, mmap/fork get ENOMEM\n{}",
         after.saturating_sub(before) / 1024,
         after / 1024,
         HEAP_FUTILE_MS / 1000,
+        kernel_hal::mem::kernel_heap_brief(),
     );
     true
 }
@@ -465,6 +466,39 @@ fn fault_oom_after(outcome: Kill) -> FaultOom {
         Kill::Killed(_) | Kill::StillDying => FaultOom::Retry,
         Kill::Nobody => FaultOom::GiveUp,
     }
+}
+
+/// One line for the screen: the process holding the most kernel heap by
+/// what it is charged (`crate::kmem`) and the one with the most mappings,
+/// which cost heap no charge shows ([`MAPPING_HEAP_BYTES`] each). Printed
+/// beside the refusals of a heap into its reserve.
+pub fn heap_holders_brief() -> alloc::string::String {
+    let mut by_kmem: Option<(usize, KoID, alloc::string::String)> = None;
+    let mut by_maps: Option<(usize, KoID, alloc::string::String)> = None;
+    for proc in census() {
+        let Some(lp) = proc.try_linux() else { continue };
+        let kmem = lp.kmem().charged();
+        let maps = proc.vmar().map_count();
+        if by_kmem.as_ref().is_none_or(|b| kmem > b.0) {
+            by_kmem = Some((kmem, proc.id(), proc.name()));
+        }
+        if by_maps.as_ref().is_none_or(|b| maps > b.0) {
+            by_maps = Some((maps, proc.id(), proc.name()));
+        }
+    }
+    let mut s = alloc::string::String::new();
+    if let (Some(k), Some(m)) = (by_kmem, by_maps) {
+        s = alloc::format!(
+            "  most kernel memory charged: pid {} ({}) {} KiB; most mappings: pid {} ({}) {}\n",
+            k.1,
+            k.2,
+            k.0 / 1024,
+            m.1,
+            m.2,
+            m.0,
+        );
+    }
+    s
 }
 
 /// What a process holds for its badness, in bytes: its pages, its page
