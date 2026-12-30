@@ -344,7 +344,11 @@ impl Drop for File {
         self.watch_closed();
         crate::fs::flock::release_owner(self as *const File as usize);
         crate::fs::record_lock::release_description(self as *const File as usize);
-        super::served::closed(&*self.inner.get_mut().inode);
+        let inner = self.inner.get_mut();
+        super::served::closed(&*inner.inode);
+        if inner.flags.writable() {
+            super::note_btrfs_writer(&*inner.inode, false);
+        }
     }
 }
 
@@ -1596,6 +1600,11 @@ impl File {
     /// create a file struct
     pub fn new(inode: Arc<dyn INode>, flags: OpenFlags, path: String) -> Arc<Self> {
         super::served::opened(&*inode);
+        // `get_write_access`: what `FS_IOC_ENABLE_VERITY` refuses to start
+        // under (`ETXTBSY`).
+        if flags.writable() {
+            super::note_btrfs_writer(&*inode, true);
+        }
         Arc::new(File {
             base: KObjectBase::new(),
             path,

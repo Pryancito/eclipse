@@ -35,6 +35,8 @@ rcore-fs-sfs = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b" }
 rcore-fs-ramfs = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b" }
 rcore-fs-mountfs = { git = "https://github.com/rcore-os/rcore-fs", rev = "1a3246b" }
 btrfs = { path = "../vendor/btrfs-rs" }
+# fs-verity: the Merkle tree, the descriptor and the check of each block.
+fsverity = { path = "../fsverity" }
 eclipsefs = { path = "../vendor/eclipsefs-rs" }
 # The NFSv3 client below the VFS, shared with the NFS server process.
 nfs3 = { path = "../vendor/nfs3-rs" }

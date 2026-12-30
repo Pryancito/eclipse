@@ -219,6 +219,7 @@ impl linux_object::fs::FsIoctlContext for FsIoctlCtx<'_> {
 
 mod fs_flags;
 mod landlock_ioctl;
+mod verity;
 use fs_flags::fs_flags_ioctl;
 #[cfg(test)]
 mod drm_ioctl_layout_tests;
@@ -1113,7 +1114,11 @@ impl Syscall<'_> {
             )?;
         }
         self.check_fsize_growth(metadata.size as u64, len as u64)?;
-        if inode.fs_flags().is_some_and(|f| f & 0x30 != 0) {
+        // Immutable, append-only, or verity (`fsverity_prepare_setattr`).
+        if inode
+            .fs_flags()
+            .is_some_and(|f| f & (0x30 | linux_object::fs::FS_VERITY_FL) != 0)
+        {
             return Err(LxError::EPERM);
         }
         linux_object::fs::setid::remove_privs_of(proc, &inode, &metadata)?;
@@ -2216,6 +2221,18 @@ impl Syscall<'_> {
         // The filesystem ioctls of an EclipseFS mount (chattr, reflink,
         // snapshots, quotas, scrub, devices): some carry another descriptor
         // or a device path, which only the process can resolve.
+        // fs-verity and FIEMAP on a btrfs file: an enable hashes the whole
+        // file, so it is awaited here, where it can give the CPU away.
+        if verity::is_btrfs_file_ioctl(request as u32) {
+            if let Some(file) = file_like.downcast_ref::<File>() {
+                let thread = self.thread.inner();
+                if let Some(res) =
+                    verity::btrfs_ioctl(proc, &thread, file, request as u32, arg1).await
+                {
+                    return res;
+                }
+            }
+        }
         if let Some(file) = file_like.downcast_ref::<File>() {
             let ctx = FsIoctlCtx { proc };
             if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, request as u32, arg1, &ctx) {

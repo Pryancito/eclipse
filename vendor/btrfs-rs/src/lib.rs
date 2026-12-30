@@ -27,6 +27,7 @@ pub mod fst;
 pub mod mkfs;
 pub mod structs;
 pub mod tree;
+pub mod verity;
 pub mod volume;
 
 // `cargo kani` from this directory: see `kani_proofs.rs`.
@@ -35,6 +36,7 @@ mod kani_proofs;
 
 pub use device::BlockDevice;
 pub use fs::{Btrfs, DirEntry, FsStat, InodeStat};
+pub use verity::{MappedExtent, VerityItems};
 pub use structs::FileKind;
 
 /// Crate-wide error type.

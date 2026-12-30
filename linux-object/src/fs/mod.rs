@@ -3,6 +3,13 @@
 pub mod acl;
 mod block_mount;
 mod btrfs_mount;
+pub use fsverity::FS_VERITY_FL;
+
+/// Write down what of `inode` is only in the page cache.
+pub fn flush_cached_pages(inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>) {
+    file::cache_flush(inode, 0, usize::MAX);
+}
+pub use btrfs_mount::verity::{btrfs_verity_target, note_writer as note_btrfs_writer, BtrfsVerity, VerityFile};
 pub mod cgroupfs;
 pub mod ctty;
 pub(crate) mod dcache;

@@ -54,6 +54,9 @@ pub struct InodeStat {
     pub atime: (u64, u32),
     pub mtime: (u64, u32),
     pub ctime: (u64, u32),
+    /// `btrfs_inode_item::flags`, `ro_flags` in the top half
+    /// (`INODE_RO_VERITY`).
+    pub flags: u64,
 }
 
 /// statfs-style numbers.
@@ -77,7 +80,7 @@ pub struct Btrfs {
     next_ino: u64,
     generation: u64,
     read_only: bool,
-    sb_dirty: bool,
+    pub(crate) sb_dirty: bool,
     deferred_sb_commits: u32,
     /// The changes a superblock commit is put off for:
     /// [`SUPERBLOCK_COMMIT_INTERVAL`] unless [`Btrfs::set_commit_interval`]
@@ -241,7 +244,7 @@ impl Btrfs {
         self.clock = Some(clock);
     }
 
-    fn now(&self) -> (u64, u32) {
+    pub(crate) fn now(&self) -> (u64, u32) {
         self.clock.map(|f| f()).unwrap_or((0, 0))
     }
 
@@ -280,7 +283,7 @@ impl Btrfs {
             return Err(Error::ReadOnly);
         }
         let unknown_ro = self.vol.sb.compat_ro_flags()
-            & !(COMPAT_RO_FREE_SPACE_TREE | COMPAT_RO_FREE_SPACE_TREE_VALID);
+            & !(COMPAT_RO_FREE_SPACE_TREE | COMPAT_RO_FREE_SPACE_TREE_VALID | COMPAT_RO_VERITY);
         if unknown_ro != 0 {
             return Err(Error::Unsupported("compat_ro flags"));
         }
@@ -289,7 +292,7 @@ impl Btrfs {
 
     /// Gate for every mutation: check writability, then make sure a free space
     /// tree we are about to invalidate is marked for rebuild.
-    fn begin_write(&mut self) -> Result<()> {
+    pub(crate) fn begin_write(&mut self) -> Result<()> {
         self.writable()?;
         self.invalidate_free_space_tree()
     }
@@ -584,7 +587,7 @@ impl Btrfs {
     }
 
     /// Flush dirty block-group items and (when needed) the superblock.
-    fn commit(&mut self, force_sb: bool) -> Result<()> {
+    pub(crate) fn commit(&mut self, force_sb: bool) -> Result<()> {
         self.apply_pending()?;
         let mut rounds = 0u32;
         loop {
@@ -815,7 +818,7 @@ impl Btrfs {
     }
 
     /// Reserve space ahead of a mutating operation.
-    fn prepare_mutation(&mut self) -> Result<()> {
+    pub(crate) fn prepare_mutation(&mut self) -> Result<()> {
         self.begin_write()?;
         self.ensure_system_space()?;
         self.ensure_metadata_space()?;
@@ -834,7 +837,7 @@ impl Btrfs {
         InodeItem::parse(&data).ok_or(Error::Corrupt("inode item"))
     }
 
-    fn write_inode(&mut self, ino: u64, inode: &InodeItem) -> Result<()> {
+    pub(crate) fn write_inode(&mut self, ino: u64, inode: &InodeItem) -> Result<()> {
         let enc = inode.encode();
         let mut t = self.tree();
         t.update_in_place(FS_TREE, Key::new(ino, INODE_ITEM_KEY, 0), |d| {
@@ -857,6 +860,7 @@ impl Btrfs {
             atime: i.atime,
             mtime: i.mtime,
             ctime: i.ctime,
+            flags: i.flags,
         })
     }
 
@@ -1459,7 +1463,7 @@ impl Btrfs {
 
     /// All file extents of `ino` overlapping `[start, end)` as
     /// (file_offset, extent).
-    fn extents_in_range(
+    pub(crate) fn extents_in_range(
         &mut self,
         ino: u64,
         start: u64,

@@ -39,6 +39,10 @@ pub const LAST_FREE_OBJECTID: u64 = 0xFFFF_FFFF_FFFF_FEFF; // -256
 pub const INODE_ITEM_KEY: u8 = 1;
 pub const INODE_REF_KEY: u8 = 12;
 pub const XATTR_ITEM_KEY: u8 = 24;
+/// fs-verity descriptor items (`BTRFS_VERITY_DESC_ITEM_KEY`).
+pub const VERITY_DESC_ITEM_KEY: u8 = 36;
+/// fs-verity Merkle tree items (`BTRFS_VERITY_MERKLE_ITEM_KEY`).
+pub const VERITY_MERKLE_ITEM_KEY: u8 = 37;
 pub const DIR_ITEM_KEY: u8 = 84;
 pub const DIR_INDEX_KEY: u8 = 96;
 pub const EXTENT_DATA_KEY: u8 = 108;
@@ -98,10 +102,26 @@ pub const INCOMPAT_SUPPORTED: u64 = INCOMPAT_MIXED_BACKREF
 // Compat-RO flags (must not write if unknown ones are set).
 pub const COMPAT_RO_FREE_SPACE_TREE: u64 = 1 << 0;
 pub const COMPAT_RO_FREE_SPACE_TREE_VALID: u64 = 1 << 1;
+/// Some file of the volume has fs-verity (`BTRFS_FEATURE_COMPAT_RO_VERITY`).
+pub const COMPAT_RO_VERITY: u64 = 1 << 2;
 
 // Inode flags.
 pub const INODE_NODATASUM: u64 = 1 << 0;
 pub const INODE_NODATACOW: u64 = 1 << 1;
+pub const INODE_READONLY: u64 = 1 << 2;
+pub const INODE_NOCOMPRESS: u64 = 1 << 3;
+pub const INODE_PREALLOC: u64 = 1 << 4;
+pub const INODE_SYNC: u64 = 1 << 5;
+pub const INODE_IMMUTABLE: u64 = 1 << 6;
+pub const INODE_APPEND: u64 = 1 << 7;
+pub const INODE_NODUMP: u64 = 1 << 8;
+pub const INODE_NOATIME: u64 = 1 << 9;
+pub const INODE_DIRSYNC: u64 = 1 << 10;
+pub const INODE_COMPRESS: u64 = 1 << 11;
+/// The read-only flags live in the top half of `btrfs_inode_item::flags`
+/// (Linux splits the u64 into `flags` and `ro_flags`): bit 0 of `ro_flags`
+/// is `BTRFS_INODE_RO_VERITY`.
+pub const INODE_RO_VERITY: u64 = 1 << 32;
 
 // inode mode bits (subset, standard POSIX values).
 pub const S_IFMT: u32 = 0o170000;

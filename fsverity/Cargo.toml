@@ -1,0 +1,14 @@
+[package]
+name = "fsverity"
+version = "0.1.0"
+edition = "2021"
+description = "fs-verity (Linux fs/verity): Merkle tree, descriptor, file digest and block verification."
+
+# No kernel types in here: the kernel gives it the bytes of a file and of its
+# Merkle tree, and this crate builds the tree, measures the file and checks
+# its blocks, exactly as Linux's fs/verity does, so that every rule is a host
+# unit test (`cargo test -p fsverity`) against fsverity-utils' own digests.
+[dependencies]
+# The same SHA-2 the kernel's EclipseFS encryption already uses (software:
+# the kernel saves no SIMD state around a hash).
+sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }

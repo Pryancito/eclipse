@@ -996,6 +996,12 @@ impl Syscall<'_> {
                     if fl & 0x20 != 0 && ((writes && !flags.contains(OpenFlags::APPEND)) || trunc) {
                         return Err(LxError::EPERM);
                     }
+                    // `fsverity_file_open`: a verity file opens for
+                    // reading only (and `O_TRUNC` is a size change,
+                    // `fsverity_prepare_setattr`).
+                    if fl & linux_object::fs::FS_VERITY_FL != 0 && (writes || trunc) {
+                        return Err(LxError::EPERM);
+                    }
                 }
             }
             // `may_open`: "O_NOATIME can only be set by the owner or
