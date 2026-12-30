@@ -177,7 +177,9 @@ fn opened_on(disk: &str, fstype: &str, read_only: bool) -> Option<Arc<dyn FileSy
     if o.fstype != fstype || (o.read_only && !read_only) {
         return None;
     }
-    o.fs.upgrade()
+    // One shut down (`FS_IOC_SHUTDOWN`) that something still holds takes
+    // nothing more: the new mount reads the disk afresh.
+    o.fs.upgrade().filter(|fs| !fs.is_shut_down())
 }
 
 fn note_opened(disk: String, fstype: &str, read_only: bool, fs: &Arc<dyn FileSystem>) {
