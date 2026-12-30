@@ -254,7 +254,13 @@ impl Syscall<'_> {
             14 => self.sys_setsockopt(a[0], a[1], a[2], a[3].into(), a[4]),
             15 => {
                 self.tcp_refresh(a[0], a[1], a[2]).await;
-                self.sys_getsockopt(a[0], a[1], a[2], a[3].into(), a[4].into())
+                self.sys_getsockopt(
+                    a[0],
+                    a[1],
+                    a[2],
+                    a[3].into(),
+                    UserInOutPtr::<u32>::from(a[4]),
+                )
             }
             // The envelope and the control messages inside it are converted
             // by asking the process its width ([`crate::narrow::msghdr`]), so these

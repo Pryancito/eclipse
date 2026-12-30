@@ -18,6 +18,7 @@ mod handle;
 mod hunter_gate;
 pub(crate) mod inotify_hooks;
 pub(crate) mod io_count;
+pub(crate) mod io_uring;
 mod lease;
 mod loopdev;
 mod openat2;

@@ -636,6 +636,11 @@ impl FileLike for ServedIcmpSocket {
         handle_net_ioctl(request, arg1, arg2, arg3, false)
     }
 
+    /// `SIOCOUTQ` for io_uring's `SOCKET_URING_OP_SIOCOUTQ`.
+    fn unsent_bytes(&self) -> Option<usize> {
+        Some(0)
+    }
+
     /// `FIONREAD`: the size of what is read next, 0 when there is nothing.
     fn readable_bytes(&self) -> Option<usize> {
         let inner = self.shared.inner.lock();

@@ -1680,7 +1680,7 @@ impl File {
 
     /// True for a `pipe2` pipe or a FIFO node — not seekable / not
     /// `pread`/`pwrite`-able (`ESPIPE`).
-    fn is_pipe_or_fifo(&self) -> bool {
+    pub fn is_pipe_or_fifo(&self) -> bool {
         let inner = self.inner.read();
         inner.inode.downcast_ref::<super::pipe::Pipe>().is_some()
             || matches!(
@@ -2559,6 +2559,17 @@ impl FileLike for File {
         inode
             .downcast_ref::<super::pipe::Pipe>()
             .map(|pipe| pipe.subscribe_edge(events, waker, seen))
+    }
+
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let inode = self.inner.read().inode.clone();
+        inode
+            .downcast_ref::<super::pipe::Pipe>()
+            .and_then(|pipe| pipe.listen_events(events, l))
     }
 
     fn ioctl(&self, request: usize, arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {

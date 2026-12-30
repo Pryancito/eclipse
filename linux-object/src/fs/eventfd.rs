@@ -354,6 +354,16 @@ impl FileLike for EventFd {
         Some(self.eventbus.lock().seq_for(mask))
     }
 
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let mask = super::poll_events_to_bus_mask(events);
+        let id = self.eventbus.lock().listen(mask, l)?;
+        Some(crate::sync::ReadinessSub::on_bus(self.eventbus.clone(), id))
+    }
+
     fn subscribe_edge(
         &self,
         events: PollEvents,

@@ -97,8 +97,7 @@ fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32, group: u32) -> LxResult
             .is_some()
         {
             linux_object::fs::pty::alloc_ptmx(owner)
-        } else if let Some(ptmx) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtmxNode>()
-        {
+        } else if let Some(ptmx) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtmxNode>() {
             // The `ptmx` of a `newinstance` devpts mount: a pair of its own.
             ptmx.open_master(owner, group)
         } else if let Some(pts) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtsNode>() {

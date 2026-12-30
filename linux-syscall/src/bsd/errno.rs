@@ -97,6 +97,8 @@ pub fn lx_to_freebsd(err: LxError) -> i32 {
         // there) and no fscrypt; what the program meets is a file it may
         // not read.
         LxError::ENOKEY => bsd::EACCES,
+        LxError::ECANCELED => bsd::ECANCELED,
+        LxError::EOWNERDEAD => bsd::EOWNERDEAD,
         // The three NFS errors. Their FreeBSD numbers are 69, 70 and 71 --
         // and `nfsstat3`'s own NFS3ERR_DQUOT, _STALE and _REMOTE are 69, 70
         // and 71 as well, because the protocol took its status numbers from
@@ -233,6 +235,8 @@ mod tests {
         LxError::EMSGSIZE,
         LxError::EALREADY,
         LxError::ENOKEY,
+        LxError::ECANCELED,
+        LxError::EOWNERDEAD,
     ];
 
     #[test]
