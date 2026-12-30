@@ -187,6 +187,16 @@ impl Syscall<'_> {
             x.stx_attributes |= (fl & 0x70) as u64;
             x.stx_attributes_mask |= 0x70;
         }
+        // `STATX_ATTR_MOUNT_ROOT`: whether this is the root of the mount
+        // the walk ended in.
+        x.stx_attributes_mask |= STATX_ATTR_MOUNT_ROOT;
+        let ino = x.stx_ino as usize;
+        if inode
+            .as_ref()
+            .is_some_and(|i| linux_object::fs::is_mount_root(i, ino))
+        {
+            x.stx_attributes |= STATX_ATTR_MOUNT_ROOT;
+        }
         // `struct statx` is the same 256 bytes in both ABIs --- it was
         // designed that way --- but on i386 a `long long` is aligned to 4,
         // so a 32-bit program's `struct statx *` is 4-aligned and the typed
@@ -196,6 +206,9 @@ impl Syscall<'_> {
         Ok(0)
     }
 }
+
+/// `STATX_ATTR_MOUNT_ROOT`.
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
 
 /// `struct timespec` as `struct stat` carries it.
 ///

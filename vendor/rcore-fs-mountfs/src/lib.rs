@@ -27,6 +27,8 @@ pub struct MountFS {
     self_mountpoint: RwLock<Option<Arc<MNode>>>,
     /// Weak reference to self
     self_ref: Weak<MountFS>,
+    /// The inode number of the inner root, once asked.
+    root_ino: spin::Once<usize>,
 }
 
 type INodeId = usize;
@@ -179,6 +181,11 @@ impl MountFS {
         true
     }
 
+    /// Whether anything is mounted on a directory of this filesystem.
+    pub fn has_mounts(&self) -> bool {
+        !self.mountpoints.read().is_empty()
+    }
+
     /// The filesystem mounted at this mount point (not nested children).
     pub fn inner_fs(&self) -> Arc<dyn FileSystem> {
         self.inner.clone()
@@ -191,6 +198,7 @@ impl MountFS {
             mountpoints: RwLock::new(BTreeMap::new()),
             self_mountpoint: RwLock::new(None),
             self_ref: Weak::default(),
+            root_ino: spin::Once::new(),
         }
         .wrap()
     }
@@ -308,6 +316,7 @@ impl MountFS {
             mountpoints: RwLock::new(BTreeMap::new()),
             self_mountpoint: RwLock::new(mountpoint),
             self_ref: Weak::default(),
+            root_ino: spin::Once::new(),
         }
         .wrap();
         copy.copies
@@ -380,6 +389,7 @@ impl MNode {
             mountpoints: RwLock::new(BTreeMap::new()),
             self_mountpoint: RwLock::new(Some(self.self_ref.upgrade().unwrap())),
             self_ref: Weak::default(),
+            root_ino: spin::Once::new(),
         }
         .wrap();
         self.vfs
@@ -580,6 +590,20 @@ impl MNode {
     /// Whether this node is the root of the mount it was reached through:
     /// where a walk up the tree leaves this mount for the one it is mounted
     /// on (`dentry == mnt->mnt_root`).
+    /// [`Self::is_mount_root`] for a node whose metadata says `ino`: a node
+    /// whose number is not the root's is not it, which is all most nodes
+    /// need to be asked.
+    pub fn is_mount_root_numbered(&self, ino: usize) -> bool {
+        let root = match self.vfs.root_ino.get() {
+            Some(n) => *n,
+            None => match self.vfs.inner.root_inode().metadata() {
+                Ok(m) => *self.vfs.root_ino.call_once(|| m.inode),
+                Err(_) => return self.is_mount_root(),
+            },
+        };
+        root == ino && self.is_mount_root()
+    }
+
     pub fn is_mount_root(&self) -> bool {
         let root = self.vfs.inner_fs().root_inode();
         match (root.node_identity(), self.inode.node_identity()) {
@@ -972,6 +996,22 @@ mod tests {
 
     fn as_dyn(n: &Arc<MNode>) -> Arc<dyn INode> {
         n.clone() as Arc<dyn INode>
+    }
+
+    #[test]
+    fn only_the_root_of_a_mount_is_its_mount_root() {
+        let (_top, root) = tree();
+        let mnt = dir_at(&root, "mnt");
+        let f = file_at(&root, "f");
+        mnt.mount(RamFS::new()).unwrap();
+        let inside = root.find(false, "mnt").unwrap();
+        let below = dir_at(&inside, "d");
+        for (n, want) in [(&root, true), (&inside, true), (&f, false), (&below, false)] {
+            assert_eq!(n.is_mount_root(), want);
+            assert_eq!(n.is_mount_root_numbered(ino(n)), want);
+        }
+        // A number that is not the node's own says no, whatever it is.
+        assert!(!inside.is_mount_root_numbered(ino(&inside) + 1));
     }
 
     /// The names a directory lists, without `.` and `..`.

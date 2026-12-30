@@ -925,7 +925,22 @@ impl Syscall<'_> {
                     linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
                 }
                 if write {
-                    proc.check_access(&metadata, 0o2, true)?;
+                    // `sb_permission` before the mode bits: a file on a
+                    // read-only mount is `EROFS` to any writer. Asked only
+                    // once the mode has refused.
+                    proc.check_access(&metadata, 0o2, true).map_err(|e| {
+                        let mount_refuses = e == LxError::EACCES
+                            && matches!(
+                                metadata.type_,
+                                FileType::File | FileType::Dir | FileType::SymLink
+                            )
+                            && linux_object::fs::path_is_read_only(&walked.path());
+                        if mount_refuses {
+                            LxError::EROFS
+                        } else {
+                            e
+                        }
+                    })?;
                 }
                 (inode, false, walked)
             };
@@ -997,6 +1012,14 @@ impl Syscall<'_> {
                         return Err(LxError::EPERM);
                     }
                 }
+            }
+            // `ovl_open`: an overlay's file opened to be changed is
+            // copied up first.
+            if !flags.is_path()
+                && (open_needs(flags).1 || flags.contains(OpenFlags::TRUNCATE))
+                && metadata.type_ == FileType::File
+            {
+                linux_object::fs::overlayfs::copy_up_for_write(&inode)?;
             }
             // `may_open`: "O_NOATIME can only be set by the owner or
             // superuser", after the permission checks.

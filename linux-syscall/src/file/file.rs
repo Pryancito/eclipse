@@ -1102,7 +1102,7 @@ impl Syscall<'_> {
         let (inode, walked) = proc.lookup_inode_walked(FileDesc::CWD, path, true)?;
         let metadata = inode.metadata()?;
         Self::truncate_type(metadata.type_)?;
-        proc.check_access(&metadata, 0o2, true)?;
+        super::dir::may_write_file(proc, &metadata, &walked)?;
         // `security_path_truncate`.
         if linux_object::landlock::current().is_some() {
             linux_object::landlock::fs::path_check(
