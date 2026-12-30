@@ -80,6 +80,8 @@ mod late_root;
 pub mod loopdev;
 /// Device-mapper: `/dev/mapper/control` and `/dev/dm-N`.
 pub mod dm;
+/// `/dev/btrfs-control`.
+pub mod btrfs_control;
 mod memfd;
 mod mnt_ns;
 pub mod mount_fd;
@@ -1743,6 +1745,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     loopdev::init_nodes(&devfs_root);
     // `/dev/mapper/control`.
     dm::init_nodes(&devfs_root);
+    btrfs_control::init_node(&devfs_root);
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:

@@ -1303,6 +1303,7 @@ fn umount_from(root: &Arc<MNode>, table: &Table, target: &str, flags: usize) -> 
                 warn!("umount {}: sync failed ({:?}), lost", target, e);
                 holder.force_umount().map_err(LxError::from)?;
             }
+            super::file::writeback::forget_unmounted(&fss);
         }
     }
     super::mount_event();

@@ -52,7 +52,7 @@ pub(super) fn proc_devices_content() -> String {
 /// `/proc/misc`: the minors of the misc char major (10) this kernel's
 /// nodes carry. `libdevmapper` finds `/dev/mapper/control`'s here.
 fn proc_misc_content() -> String {
-    String::from("236 device-mapper\n237 loop-control\n")
+    String::from("234 btrfs-control\n236 device-mapper\n237 loop-control\n")
 }
 
 /// The `/proc/misc` node.
