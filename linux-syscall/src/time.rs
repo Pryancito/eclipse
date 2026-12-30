@@ -1107,6 +1107,11 @@ impl Syscall<'_> {
         abi32: bool,
     ) -> SysResult {
         let owner = self.zircon_process().id();
+        // `SYSCALL_DEFINE4(timer_settime)`: no new value at all is `EINVAL`,
+        // before anything is read (`EFAULT` is for one that cannot be).
+        if new_value.is_null() {
+            return Err(LxError::EINVAL);
+        }
         let spec = crate::narrow::narrow_get(abi32, &new_value)?;
         // Linux validates both timespecs of the itimerspec before arming.
         if !spec.interval.valid() || !spec.value.valid() {
