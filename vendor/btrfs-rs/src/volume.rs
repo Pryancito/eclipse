@@ -373,11 +373,13 @@ impl Volume {
         Ok(data)
     }
 
-    /// Write a tree block: recompute its checksum, update the cache and the
-    /// device (all stripes).
-    pub fn write_block(&mut self, logical: u64, mut data: Vec<u8>) -> Result<()> {
+    /// Write a tree block: into the cache, dirty, for `flush_dirty` to sum
+    /// and send to the device (all stripes).
+    pub fn write_block(&mut self, logical: u64, data: Vec<u8>) -> Result<()> {
         debug_assert_eq!(data.len(), self.nodesize);
-        header::update_csum(&mut data);
+        // The checksum is computed once, by `flush_dirty`, when the block
+        // goes to the device: a leaf edited a hundred times between commits
+        // was summed a hundred times (half of a write's cost in fsx).
         // Write-back: keep the block in the cache marked dirty instead of
         // writing it to the device now. CoW means a tree block modified many
         // times between syncs is re-allocated (old one `forget_block`-ed), so
@@ -411,8 +413,11 @@ impl Volume {
             .map(|(&l, b)| (l, b.data.clone()))
             .collect();
         for (logical, data) in dirty {
+            let mut data = Arc::unwrap_or_clone(data);
+            header::update_csum(&mut data);
             self.write_logical(logical, &data)?;
             if let Some(b) = self.cache.get_mut(&logical) {
+                b.data = Arc::new(data);
                 b.dirty = false;
             }
         }
