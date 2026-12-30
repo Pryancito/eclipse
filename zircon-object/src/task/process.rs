@@ -789,7 +789,9 @@ impl Process {
         id: Option<KoID>,
     ) -> ZxResult<Arc<Self>> {
         let base = match id {
-            Some(id) => KObjectBase::with_name_pooled_at(name, id).ok_or(ZxError::ALREADY_EXISTS)?,
+            Some(id) => {
+                KObjectBase::with_name_pooled_at(name, id).ok_or(ZxError::ALREADY_EXISTS)?
+            }
             None => KObjectBase::with_name_pooled(name),
         };
         let proc = Arc::new(Process {
@@ -1951,6 +1953,16 @@ impl Process {
     /// would otherwise allocate once per spin.
     pub fn has_thread(&self, id: KoID) -> bool {
         self.inner.lock().threads.iter().any(|t| t.id() == id)
+    }
+
+    /// The process's thread when it has exactly one, without
+    /// [`threads`](Self::threads)'s `Vec`: what a signal sent to a
+    /// single-threaded process (an interval timer's, every period) needs.
+    pub fn sole_thread(&self) -> Option<Arc<Thread>> {
+        match self.inner.lock().threads.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
     }
 
     /// Get KoIDs of Threads.
