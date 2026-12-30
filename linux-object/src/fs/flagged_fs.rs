@@ -188,6 +188,11 @@ impl INode for FlaggedINode {
         }
     }
 
+    /// The node it wraps: a bind of a directory is that directory.
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        self.inner.node_identity()
+    }
+
     // `async_poll` ties the returned future's lifetime to `&self`; kept explicit
     // rather than delegated so the borrow plumbing stays obvious.
     fn async_poll<'a>(

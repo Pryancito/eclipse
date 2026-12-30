@@ -760,7 +760,18 @@ impl Syscall<'_> {
             process.id() == cx.caller.id(),
             linux_object::process::effective_sid(process) == cx.sid,
             cx.signal,
-        )
+        )?;
+        // `hook_task_kill`, after the credentials as `security_task_kill`
+        // comes last: a domain that scopes signals reaches only processes in
+        // it or nested in it, and its own thread group always.
+        if process.id() != cx.caller.id() {
+            if let Some(sub) = linux_object::landlock::current() {
+                if !linux_object::landlock::may_signal(&sub, process) {
+                    return Err(LxError::EPERM);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The gate, then the delivery, for one process: `kill(2)`, whose

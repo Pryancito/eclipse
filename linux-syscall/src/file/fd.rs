@@ -812,6 +812,13 @@ impl Syscall<'_> {
                         }
                         Err(FsError::EntryNotFound) => {
                             super::dir::missing_in_proc(&dir_inode)?;
+                            // `lookup_open`: `security_path_mknod` of a
+                            // regular file, before `may_o_create`.
+                            super::dir::landlock_in_dir(
+                                proc,
+                                &walked,
+                                linux_object::landlock::access_fs::MAKE_REG,
+                            )?;
                             proc.check_access(&dir_metadata, 0o3, true)?;
                             // `build_open_flags`: `op->mode = mode & S_IALLUGO`.
                             // Without the mask, `open(..., O_CREAT, 0o100644)`
@@ -974,7 +981,33 @@ impl Syscall<'_> {
             if flags.contains(OpenFlags::NOATIME) {
                 proc.check_owner_or_capable(&metadata)?;
             }
+            // `hook_file_open`, after the permission checks, and the
+            // `TRUNCATE` of `O_TRUNC` it remembers (`hook_file_truncate`).
+            let landlock_allowed = if flags.is_path() {
+                None
+            } else {
+                let (read, write) = open_needs(flags);
+                let mut request = 0;
+                if read {
+                    request |= if metadata.type_ == FileType::Dir {
+                        linux_object::landlock::access_fs::READ_DIR
+                    } else {
+                        linux_object::landlock::access_fs::READ_FILE
+                    };
+                }
+                if write && !(read && metadata.type_ == FileType::Dir) {
+                    request |= linux_object::landlock::access_fs::WRITE_FILE;
+                }
+                let device = matches!(metadata.type_, FileType::CharDevice | FileType::BlockDevice);
+                linux_object::landlock::fs::open_check(&proc.root_inode(), &opened, &inode, request, device)?
+            };
             let truncated = truncates_on_open(flags, metadata.type_, created);
+            if truncated
+                && landlock_allowed
+                    .is_some_and(|a| a & linux_object::landlock::access_fs::TRUNCATE == 0)
+            {
+                return Err(LxError::EACCES);
+            }
             if truncated {
                 proc.check_access(&metadata, 0o2, true)?;
                 // `do_truncate` goes through `shmem_setattr`, which asks the
@@ -997,6 +1030,9 @@ impl Syscall<'_> {
             if let Some(node) = fifo.filter(|_| !flags.is_path()) {
                 let (end, partner) = Pipe::open_fifo(node, flags)?;
                 let file = File::new(Arc::new(end), flags, opened);
+                if let Some(a) = landlock_allowed {
+                    file.set_landlock_allowed(a);
+                }
                 if let (Some(partner), Some(waits)) = (partner, waits.as_deref_mut()) {
                     *waits = Some((file, partner));
                     return Ok(0);
@@ -1069,6 +1105,9 @@ impl Syscall<'_> {
                 return Ok(fd.into());
             }
             let file = File::new(inode, flags, abs_path.clone());
+            if let Some(a) = landlock_allowed {
+                file.set_landlock_allowed(a);
+            }
             // A served file being removed while this opened it: the open
             // waited for the removal (`served::holds`), and comes after it.
             if linux_object::fs::served::removed(&*file.inode()) {

@@ -105,6 +105,66 @@ pub(crate) fn signals_epipe(socket: &dyn Socket) -> bool {
     )
 }
 
+/// What Landlock's network hooks see of `socket`: TCP or UDP, and its
+/// family (`sk_is_tcp`, `sk_is_udp`). Any other socket is not theirs.
+fn landlock_proto(socket: &dyn Socket) -> Option<(linux_object::landlock::net::Proto, u16)> {
+    use linux_object::landlock::net::Proto;
+    let family = socket.so_domain()?;
+    if family != 2 && family != 10 {
+        return None;
+    }
+    if socket.is_tcp() {
+        return Some((Proto::Tcp, family as u16));
+    }
+    let protocol = socket.so_protocol().unwrap_or(0);
+    match socket.socket_type()? {
+        SocketType::SOCK_STREAM if matches!(protocol, 0 | 6) => Some((Proto::Tcp, family as u16)),
+        SocketType::SOCK_DGRAM if matches!(protocol, 0 | 17 | 136) => Some((Proto::Udp, family as u16)),
+        _ => None,
+    }
+}
+
+/// What Landlock's hooks see of `socket` itself: its family and addresses.
+fn landlock_sock(socket: &dyn Socket, family: u16) -> linux_object::landlock::net::Sock {
+    let ip = |e: Option<Endpoint>| match e {
+        Some(Endpoint::Ip(ip)) => Some((ip.addr, ip.port)),
+        _ => None,
+    };
+    linux_object::landlock::net::Sock {
+        family,
+        local: ip(socket.endpoint()),
+        remote: ip(socket.remote_endpoint()),
+    }
+}
+
+/// The bytes of an address read by [`read_sockaddr`].
+fn sockaddr_bytes(sa: &SockAddr) -> &[u8] {
+    #[allow(unsafe_code)]
+    unsafe {
+        core::slice::from_raw_parts(sa as *const SockAddr as *const u8, size_of::<SockAddr>())
+    }
+}
+
+/// `hook_socket_sendmsg` for a send to `name` (`None`: no name given).
+fn landlock_send(
+    file_like: &Arc<dyn FileLike>,
+    name: Option<(&SockAddr, usize)>,
+    flags: usize,
+) -> LxResult<()> {
+    let Ok(socket) = file_like.as_socket() else { return Ok(()) };
+    let Some((proto, family)) = landlock_proto(socket) else { return Ok(()) };
+    if !linux_object::landlock::current().is_some() {
+        return Ok(());
+    }
+    const MSG_FASTOPEN: usize = 0x2000_0000;
+    linux_object::landlock::net::sendmsg(
+        proto,
+        &landlock_sock(socket, family),
+        name.map(|(sa, len)| (sockaddr_bytes(sa), len)),
+        flags & MSG_FASTOPEN != 0,
+    )
+}
+
 /// Read a `sockaddr` from user space, honoring the user-supplied `addrlen`.
 ///
 /// `SockAddr` is a union whose alignment (4, coming from the `u32` fields of
@@ -741,7 +801,7 @@ impl Syscall<'_> {
                 Some(Protocol::IPPROTO_IP | Protocol::IPPROTO_TCP),
             ) => {
                 use linux_object::net::user_stack;
-                let link = user_stack::machine();
+                let link = linux_object::net::netns::current().link();
                 let v6 = matches!(domain, Domain::AF_INET6);
                 Arc::new(user_stack::ServedTcpSocket::new(link, v6)?)
             }
@@ -752,7 +812,7 @@ impl Syscall<'_> {
                 Some(Protocol::IPPROTO_IP | Protocol::IPPROTO_UDP),
             ) => {
                 use linux_object::net::user_stack;
-                let link = user_stack::machine();
+                let link = linux_object::net::netns::current().link();
                 let v6 = matches!(domain, Domain::AF_INET6);
                 Arc::new(user_stack::ServedUdpSocket::new(link, v6)?)
             }
@@ -764,7 +824,7 @@ impl Syscall<'_> {
                 Some(Protocol::IPPROTO_ICMP),
             ) => {
                 use linux_object::net::user_stack;
-                let link = user_stack::machine();
+                let link = linux_object::net::netns::current().link();
                 let raw = matches!(socket_type, SocketType::SOCK_RAW);
                 Arc::new(user_stack::ServedIcmpSocket::new(link, raw)?)
             }
@@ -775,7 +835,7 @@ impl Syscall<'_> {
                 Some(Protocol::IPPROTO_ICMPV6),
             ) => {
                 use linux_object::net::user_stack;
-                let link = user_stack::machine();
+                let link = linux_object::net::netns::current().link();
                 let raw = matches!(socket_type, SocketType::SOCK_RAW);
                 Arc::new(user_stack::ServedIcmpSocket::new6(link, raw)?)
             }
@@ -790,7 +850,7 @@ impl Syscall<'_> {
                     protocol => protocol,
                 };
                 Arc::new(user_stack::ServedRawSocket::new(
-                    user_stack::machine(),
+                    linux_object::net::netns::current().link(),
                     protocol,
                 )?)
             }
@@ -805,7 +865,7 @@ impl Syscall<'_> {
                     protocol => protocol,
                 };
                 Arc::new(user_stack::ServedRawSocket::new6(
-                    user_stack::machine(),
+                    linux_object::net::netns::current().link(),
                     protocol,
                 )?)
             }
@@ -815,16 +875,12 @@ impl Syscall<'_> {
             {
                 Arc::new(linux_object::net::uevent::UeventSocket::new(socket_type))
             }
-            // `NETLINK_AUDIT`: there is no audit subsystem, and a kernel built
-            // without one answers `EPROTONOSUPPORT` (`netlink_create` finds no
-            // such protocol). libaudit takes exactly that as "no audit here";
-            // the route socket this used to fall into answered its first
-            // message `EOPNOTSUPP`, which libpam took for a failure and every
-            // `su` was "System error".
+            // `NETLINK_AUDIT`: the audit socket (libaudit, libpam's `su`, an
+            // audit daemon), answered by `linux_object::net::audit`.
             (Domain::AF_NETLINK, SocketType::SOCK_RAW | SocketType::SOCK_DGRAM, _)
                 if protocol_num == NETLINK_AUDIT =>
             {
-                return Err(LxError::EPROTONOSUPPORT);
+                Arc::new(linux_object::net::audit::AuditSocket::new(socket_type))
             }
             // AF_NETLINK sockets for interface/address discovery (iproute-style)
             (Domain::AF_NETLINK, SocketType::SOCK_RAW, _)
@@ -909,6 +965,15 @@ impl Syscall<'_> {
         let file_like = proc.get_file_like(sockfd.into())?;
         let sa = read_sockaddr(addr.as_addr(), addrlen)?;
         let socket = file_like.as_socket()?;
+        // `security_socket_connect`, before the family looks at anything.
+        if let Some((proto, fam)) = landlock_proto(socket) {
+            linux_object::landlock::net::connect(
+                proto,
+                &landlock_sock(socket, fam),
+                sockaddr_bytes(&sa),
+                addrlen,
+            )?;
+        }
         #[allow(unsafe_code)]
         let family = unsafe { sa.family };
         // `AF_UNSPEC` takes a datagram socket's destination away
@@ -1474,10 +1539,12 @@ impl Syscall<'_> {
         // `__sys_sendto`: the fd before the address.
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         let endpoint = if dest_addr.is_null() {
+            landlock_send(&file_like, None, flags)?;
             None
         } else {
-            let endpoint =
-                sockaddr_to_endpoint(read_sockaddr(dest_addr.as_addr(), addrlen)?, addrlen)?;
+            let sa = read_sockaddr(dest_addr.as_addr(), addrlen)?;
+            landlock_send(&file_like, Some((&sa, addrlen)), flags)?;
+            let endpoint = sockaddr_to_endpoint(sa, addrlen)?;
             info!("sys_sendto: sockfd:{:?}, endpoint:{:?}", sockfd, endpoint);
             self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
             Some(self.unix_reach_endpoint(endpoint)?)
@@ -1701,11 +1768,13 @@ impl Syscall<'_> {
 
         let endpoint = if !hdr.msg_name.is_null() {
             let namelen = hdr.msg_namelen as usize;
-            let endpoint =
-                sockaddr_to_endpoint(read_sockaddr(hdr.msg_name.as_addr(), namelen)?, namelen)?;
+            let sa = read_sockaddr(hdr.msg_name.as_addr(), namelen)?;
+            landlock_send(&file_like, Some((&sa, namelen)), flags)?;
+            let endpoint = sockaddr_to_endpoint(sa, namelen)?;
             self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
             Some(self.unix_reach_endpoint(endpoint)?)
         } else {
+            landlock_send(&file_like, None, flags)?;
             None
         };
 
@@ -1960,10 +2029,19 @@ impl Syscall<'_> {
         // once the stack has the interface.
         linux_object::net::tun::settle().await;
         // `__sys_bind`: the socket before the address.
-        self.linux_process()
-            .get_file_like(sockfd.into())?
-            .as_socket()?;
-        let endpoint = sockaddr_to_endpoint(read_sockaddr(addr.as_addr(), addrlen)?, addrlen)?;
+        let bind_file = self.linux_process().get_file_like(sockfd.into())?;
+        let bind_socket = bind_file.as_socket()?;
+        let sa = read_sockaddr(addr.as_addr(), addrlen)?;
+        // `security_socket_bind`, before the family looks at the address.
+        if let Some((proto, fam)) = landlock_proto(bind_socket) {
+            linux_object::landlock::net::bind(
+                proto,
+                &landlock_sock(bind_socket, fam),
+                sockaddr_bytes(&sa),
+                addrlen,
+            )?;
+        }
+        let endpoint = sockaddr_to_endpoint(sa, addrlen)?;
         debug!("sys_bind: fd:{} bind to {:?}", sockfd, endpoint);
         self.hunter_net_gate(NetDirection::In, &endpoint).await?;
         // `inet_bind`: a port below 1024 is for `CAP_NET_BIND_SERVICE`.

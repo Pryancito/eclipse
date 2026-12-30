@@ -148,20 +148,10 @@ impl NetlinkSocketState {
     }
 }
 
-/// `nlmsg_pid` echoed in dump replies must match what userland put in the request
-/// (fastfetch/musl filter on this field; falls back to process pid if getsockname fails).
-fn reply_nl_pid(req: &NetlinkMessageHeader, local_port: u32) -> u32 {
-    if req.nlmsg_pid != 0 {
-        req.nlmsg_pid
-    } else {
-        local_port
-    }
-}
-
-#[async_trait]
-impl Socket for NetlinkSocketState {
-    /// missing documentation
-    async fn read(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
+impl NetlinkSocketState {
+    /// One message off the queue (`consume`) or a look at it, answering
+    /// what was copied, or the whole message's length (`full`).
+    async fn receive(&self, data: &mut [u8], consume: bool, full: bool) -> (LxResult<usize>, Endpoint) {
         let endpoint = Endpoint::Netlink(NetlinkEndpoint::new(0, 0));
         let non_block = self.flags.lock().contains(OpenFlags::NON_BLOCK);
 
@@ -171,7 +161,7 @@ impl Socket for NetlinkSocketState {
                 if buffer.is_empty() {
                     None
                 } else {
-                    let msg = buffer.remove(0);
+                    let msg = if consume { buffer.remove(0) } else { buffer[0].clone() };
                     // Guard the header index: a short/partial buffer would panic
                     // on `msg[4]`/`msg[5]`.
                     let msg_type = if msg.len() >= 6 {
@@ -197,7 +187,7 @@ impl Socket for NetlinkSocketState {
                     // Report MSG_TRUNC (0x20) so recvmsg callers see the cut.
                     *self.last_msg_flags.lock() = if msg.len() > data.len() { 0x20 } else { 0 };
                     info!("[netlink] read hex: {:?}", &msg[..n]);
-                    return (Ok(n), endpoint);
+                    return (Ok(if full { msg.len() } else { n }), endpoint);
                 }
                 None if non_block => return (Err(LxError::EAGAIN), endpoint),
                 None => {
@@ -214,6 +204,46 @@ impl Socket for NetlinkSocketState {
                 }
             }
         }
+    }
+
+}
+
+/// `nlmsg_pid` echoed in dump replies must match what userland put in the request
+/// (fastfetch/musl filter on this field; falls back to process pid if getsockname fails).
+fn reply_nl_pid(req: &NetlinkMessageHeader, local_port: u32) -> u32 {
+    if req.nlmsg_pid != 0 {
+        req.nlmsg_pid
+    } else {
+        local_port
+    }
+}
+
+#[async_trait]
+impl Socket for NetlinkSocketState {
+    /// missing documentation
+    async fn read(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
+        self.receive(data, true, false).await
+    }
+
+    async fn peek(&self, data: &mut [u8]) -> (LxResult<usize>, Endpoint) {
+        self.receive(data, false, false).await
+    }
+
+    /// `netlink_recvmsg`: `MSG_PEEK` leaves the message queued, and
+    /// `MSG_TRUNC` answers its whole length however short the buffer. That
+    /// is how iproute2 sizes a reply (`rtnl_recvmsg` peeks with no buffer
+    /// at all), and the 0 it got here was "EOF on netlink".
+    async fn recv_msg(
+        &self,
+        data: &mut [u8],
+        flags: crate::net::RecvFlags,
+    ) -> (SysResult, Endpoint, Vec<Arc<dyn FileLike>>) {
+        if flags.dontwait && self.data.lock().is_empty() {
+            let none = Endpoint::Netlink(NetlinkEndpoint::new(0, 0));
+            return (Err(LxError::EAGAIN), none, Vec::new());
+        }
+        let (r, from) = self.receive(data, !flags.peek, flags.trunc).await;
+        (r, from, Vec::new())
     }
 
     /// One `write` can carry SEVERAL netlink messages back to back — that is how
@@ -304,9 +334,22 @@ impl Socket for NetlinkSocketState {
                 push_ack(&mut buffer, header, reply_pid, errno::EPERM);
                 continue;
             }
+            // A network namespace of its own has only its `lo`, whose
+            // addresses and routes are fixed: what is asked of them there is
+            // taken as done and changes nothing of the machine's.
+            if changes
+                && !matches!(
+                    message_type,
+                    NetlinkMessageType::NewLink | NetlinkMessageType::SetLink
+                )
+                && !crate::net::netns::current().is_initial()
+            {
+                push_ack(&mut buffer, header, reply_pid, 0);
+                continue;
+            }
             match message_type {
                 NetlinkMessageType::GetLink => {
-                    let ifaces = get_net_device();
+                    let ifaces = ns_net_devices();
                     info!("Netlink GetLink: found {} interfaces", ifaces.len());
                     for (i, iface) in ifaces.iter().enumerate() {
                         let mut msg = Vec::new();
@@ -423,7 +466,7 @@ impl Socket for NetlinkSocketState {
                     push_ack(&mut buffer, header, reply_pid, errno);
                 }
                 NetlinkMessageType::GetAddr => {
-                    let ifaces = get_net_device();
+                    let ifaces = ns_net_devices();
                     for iface in &ifaces {
                         crate::net::ensure_ipv6_link_local(iface.as_ref());
                     }
@@ -747,7 +790,7 @@ impl Socket for NetlinkSocketState {
                     push_ack(&mut buffer, header, reply_pid, errno);
                 }
                 NetlinkMessageType::GetRoute => {
-                    let ifaces = get_net_device();
+                    let ifaces = ns_net_devices();
                     for (i, iface) in ifaces.iter().enumerate() {
                         let ifindex = (i + 1) as u32;
                         for route in iface.get_routes() {
@@ -793,7 +836,7 @@ impl Socket for NetlinkSocketState {
                     // behind the header.
                     let family = data.get(size_of::<NetlinkMessageHeader>()).copied();
                     let now = kernel_hal::timer::timer_now().as_millis() as u64;
-                    let ifaces = get_net_device();
+                    let ifaces = ns_net_devices();
                     for (i, iface) in ifaces.iter().enumerate() {
                         for neighbour in iface.get_neighbours() {
                             let msg = neigh_dump_entry(
@@ -887,7 +930,7 @@ impl Socket for NetlinkSocketState {
                             errno::EINVAL
                         }
                         Some((_rtm, dst_cidr, gw_ip, oif)) => {
-                            let ifaces = get_net_device();
+                            let ifaces = ns_net_devices();
                             let iface = if oif != 0 {
                                 crate::net::iface_by_linux_ifindex(oif).ok()
                             } else {
@@ -1462,7 +1505,11 @@ fn find_link(data: &[u8]) -> Result<alloc::sync::Arc<dyn zcore_drivers::scheme::
     let off = size_of::<NetlinkMessageHeader>();
     let msg: IfaceInfoMsg = read_struct(data, off).ok_or(errno::EINVAL)?;
     if msg.ifi_index > 0 {
-        return crate::net::iface_by_linux_ifindex(msg.ifi_index as u32).map_err(|_| errno::ENODEV);
+        let iface = crate::net::iface_by_linux_ifindex(msg.ifi_index as u32).map_err(|_| errno::ENODEV)?;
+        if !iface.is_loopback() && !crate::net::netns::current().is_initial() {
+            return Err(errno::ENODEV);
+        }
+        return Ok(iface);
     }
     let mut name: Option<alloc::string::String> = None;
     for_each_rtattr(data, off + size_of::<IfaceInfoMsg>(), |t, payload| {
@@ -1475,7 +1522,22 @@ fn find_link(data: &[u8]) -> Result<alloc::sync::Arc<dyn zcore_drivers::scheme::
         }
     });
     let name = name.ok_or(errno::ENODEV)?;
-    crate::net::iface_by_name(&name).map_err(|_| errno::ENODEV)
+    let iface = crate::net::iface_by_name(&name).map_err(|_| errno::ENODEV)?;
+    if !iface.is_loopback() && !crate::net::netns::current().is_initial() {
+        return Err(errno::ENODEV);
+    }
+    Ok(iface)
+}
+
+/// The interfaces the caller's network namespace has: every one of the
+/// machine's in its own, only `lo` in another ([`crate::net::netns`]).
+fn ns_net_devices() -> Vec<Arc<dyn zcore_drivers::scheme::NetScheme>> {
+    let all = get_net_device();
+    if crate::net::netns::current().is_initial() {
+        all
+    } else {
+        all.into_iter().filter(|i| i.is_loopback()).collect()
+    }
 }
 
 /// `RTM_NEWLINK` and `RTM_SETLINK` on an interface the machine has
@@ -1500,6 +1562,20 @@ fn change_link(data: &[u8], header: &NetlinkMessageHeader, new: bool) -> i32 {
         && header.nlmsg_flags.contains(NetlinkMessageFlags::EXCL)
     {
         return errno::EEXIST;
+    }
+    // The `lo` of a namespace of its own is only its `IFF_UP`.
+    let ns = crate::net::netns::current();
+    if !ns.is_initial() {
+        if msg.ifi_flags != 0 || msg.ifi_change != 0 {
+            let now = crate::net::iface_flags(&*iface, false);
+            let wanted = if msg.ifi_change != 0 {
+                (msg.ifi_flags & msg.ifi_change) | (now & !msg.ifi_change)
+            } else {
+                msg.ifi_flags
+            };
+            ns.set_lo_up(wanted & IFF_UP != 0);
+        }
+        return 0;
     }
     let mut mtu = None;
     let mut mac = None;
@@ -1903,7 +1979,7 @@ fn neigh_dump_entry(
 /// no `RTA_OIF`: la primera que tenga una direccion de la familia de la
 /// pasarela.
 fn iface_de_la_pasarela(gw: &IpAddress) -> Option<Arc<dyn zcore_drivers::scheme::NetScheme>> {
-    get_net_device().into_iter().find(|i| {
+    ns_net_devices().into_iter().find(|i| {
         i.get_ip_address().iter().any(|a| {
             matches!((a, gw), (IpCidr::Ipv4(_), IpAddress::Ipv4(_)))
                 || matches!((a, gw), (IpCidr::Ipv6(_), IpAddress::Ipv6(_)))

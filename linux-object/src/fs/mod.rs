@@ -78,6 +78,7 @@ mod late_root;
 mod memfd;
 mod mnt_ns;
 mod mount_ops;
+pub mod mount_fd;
 mod mount_state;
 mod mountinfo;
 pub mod nfs;
@@ -86,6 +87,7 @@ mod pidfd;
 mod pipe;
 mod proc_self;
 mod procfs;
+pub(crate) use procfs::{thread_comm, thread_comm_unlocked};
 mod pseudo;
 pub mod pty;
 pub mod rcore_fs_wrapper;
@@ -2868,7 +2870,7 @@ async fn mount_fstab(root: &Arc<MNode>) {
 }
 
 pub use mount_ops::{
-    mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option, with_resolved_addr,
+    fstype_known, mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option, with_resolved_addr,
 };
 pub use mount_state::{
     check_umount_flags, MS_BIND, MS_MOVE, MS_PROPAGATION, MS_REMOUNT, ST_VALID, UMOUNT_NOFOLLOW,

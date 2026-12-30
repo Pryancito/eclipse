@@ -24,8 +24,9 @@
 //! thing wrong, and pick a wrong thing whose errno no other stage can
 //! answer:
 //!
-//!  * `CLONE_NEWNET` is a bit this kernel NAMES, so `clone3_to_clone`
-//!    hands it on, and REFUSES, in `sys_clone`'s namespace gate. A struct
+//!  * `CLONE_SYSVSEM` is a bit this kernel NAMES, so `clone3_to_clone`
+//!    hands it on, and REFUSES without `CLONE_THREAD`, in `sys_clone`'s
+//!    sharing gate. A struct
 //!    whose only fault is that bit separates "the flags word arrived" from
 //!    "the flags word was decoded".
 //!  * `CLONE_SETTLS` with a tls outside user space is **`EPERM`**, and
@@ -55,8 +56,9 @@ use linux_object::process::LinuxProcess;
 use rcore_fs_ramfs::RamFS;
 use zircon_object::task::ROOT_JOB;
 
-/// `CLONE_NEWNET`, a namespace this kernel has not got.
-const A_NAMESPACE: u64 = 1 << 30;
+/// `CLONE_SYSVSEM`, a share this kernel has only for threads: what
+/// `sys_clone` refuses (`EINVAL`) once the word reaches it.
+const A_NAMESPACE: u64 = 1 << 18;
 
 /// `CLONE_SETTLS`, without which `sys_clone` does not look at the tls
 /// argument at all.
@@ -247,12 +249,11 @@ fn the_tail_past_version_zero_is_read_past_the_struct_and_has_to_be_empty() {
 }
 
 #[test]
-fn the_flags_word_reaches_sys_clone_which_refuses_a_namespace_this_kernel_has_not_got() {
-    // The first of the eight words, followed to the end. `CLONE_NEWNET` is
-    // the one lever that tells the two halves apart: the decode NAMES the
-    // bit, so it passes it on, and `sys_clone` refuses it, because this
-    // kernel has no network namespace and answering success would be a lie about
-    // isolation the child does not have.
+fn the_flags_word_reaches_sys_clone_which_refuses_a_share_this_kernel_has_not_got() {
+    // The first of the eight words, followed to the end. `CLONE_SYSVSEM`
+    // without `CLONE_THREAD` is the lever that tells the two halves apart:
+    // the decode NAMES the bit, so it passes it on, and `sys_clone` refuses
+    // it, because the undo list is shared here only by threads.
     //
     // So the premise below and the answer after it cannot both come from the
     // same place. With the word lost on the way -- a `0` where `args.flags`
@@ -268,7 +269,7 @@ fn the_flags_word_reaches_sys_clone_which_refuses_a_namespace_this_kernel_has_no
             tls: 0,
             child_tid: 0,
         }),
-        "the decode refuses CLONE_NEWNET itself, so this proves nothing"
+        "the decode refuses CLONE_SYSVSEM itself, so this proves nothing"
     );
 
     // And the other direction, because the decode's own refusals have to
@@ -287,7 +288,7 @@ fn the_flags_word_reaches_sys_clone_which_refuses_a_namespace_this_kernel_has_no
             assert_eq!(
                 sys.sys_clone3(asking.asked(), CLONE_ARGS_SIZE_VER0).await,
                 Err(LxError::EINVAL),
-                "the flags word did not reach the namespace gate"
+                "the flags word did not reach the sharing gate"
             );
 
             let mut dirty = Wide::asking(A_SIGNAL_IN_THE_FLAGS);

@@ -335,19 +335,19 @@ impl Credentials {
     /// `cap` over the machine, which is `cap` in their effective set in the
     /// initial user namespace. A process in another one never does.
     pub fn capable(&self, cap: u32) -> bool {
-        self.user_ns.is_initial() && self.caps.has(cap)
+        self.user_ns.is_initial() && self.caps.has(cap) && crate::landlock::cap_allowed(cap)
     }
 
     /// `ns_capable(ns, cap)`: whether they hold `cap` over what the user
     /// namespace `ns` owns ([`UserNamespace::grants`]).
     pub fn ns_capable(&self, ns: &Arc<UserNamespace>, cap: u32) -> bool {
-        ns.grants(&self.user_ns, self.euid, self.caps.has(cap))
+        ns.grants(&self.user_ns, self.euid, self.caps.has(cap)) && crate::landlock::cap_allowed(cap)
     }
 
     /// `cap` in their own user namespace: what moving between the ids it
     /// maps (`setuid`, `setgroups`) and dropping capabilities ask for.
     pub fn own_capable(&self, cap: u32) -> bool {
-        self.caps.has(cap)
+        self.caps.has(cap) && crate::landlock::cap_allowed(cap)
     }
 
     /// The sets a permission check on an inode may override with

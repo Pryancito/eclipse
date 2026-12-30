@@ -272,6 +272,8 @@ pub fn prefix_len_from_netmask(addr: Ipv4Address) -> LxResult<u8> {
 
 /// Sockets served by a network stack that runs as a process.
 pub mod user_stack;
+/// Network namespaces.
+pub mod netns;
 
 /// missing documentation
 pub mod packet;
@@ -288,6 +290,8 @@ pub use unix::*;
 
 /// `NETLINK_KOBJECT_UEVENT`: device events (hotplug) for udev and libudev.
 pub mod uevent;
+/// `NETLINK_AUDIT`: the audit socket and its records.
+pub mod audit;
 
 pub mod dns;
 
@@ -421,6 +425,10 @@ pub const IFF_CHANGE_ALL: u32 = 0xFFFF_FFFF;
 /// `running` false, `dev->flags` alone, as sysfs prints it.
 pub fn iface_flags(iface: &dyn zcore_drivers::scheme::NetScheme, running: bool) -> u32 {
     if iface.is_loopback() {
+        // The `lo` of a network namespace of its own starts down.
+        if !crate::net::netns::current().lo_up() {
+            return IFF_LOOPBACK;
+        }
         let lo = IFF_UP | IFF_LOOPBACK;
         return if running {
             lo | IFF_RUNNING | IFF_LOWER_UP

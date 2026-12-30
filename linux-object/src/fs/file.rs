@@ -312,6 +312,11 @@ pub struct File {
     served_write: TurnGate,
     /// Where its `inotify` events go (see [`FileWatch`]).
     watch: lock::Mutex<Option<FileWatch>>,
+    /// The Landlock accesses it was opened with: what `ftruncate` and a
+    /// device `ioctl` are judged by, whoever makes them
+    /// (`landlock_file_security::allowed_access`). All of them for a file
+    /// opened outside any domain.
+    landlock_allowed: core::sync::atomic::AtomicU32,
 }
 
 impl_kobject!(File);
@@ -1543,7 +1548,19 @@ impl File {
             }),
             served_write: TurnGate::new(),
             watch: lock::Mutex::new(None),
+            landlock_allowed: core::sync::atomic::AtomicU32::new(u32::MAX),
         })
+    }
+
+    /// The Landlock accesses it was opened with.
+    pub fn landlock_allowed(&self) -> u32 {
+        self.landlock_allowed.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Record the Landlock accesses it was opened with.
+    pub fn set_landlock_allowed(&self, allowed: u32) {
+        self.landlock_allowed
+            .store(allowed, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Returns the file path.

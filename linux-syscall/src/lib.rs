@@ -1006,6 +1006,15 @@ impl Syscall<'_> {
             Sys::GETPRIORITY => self.sys_getpriority(a0, a1),
             Sys::PRCTL => self.sys_prctl(a0 as i32, a1, a2, a3, a4),
             Sys::SECCOMP => self.sys_seccomp(a0, a1, a2),
+            Sys::LANDLOCK_CREATE_RULESET => self.sys_landlock_create_ruleset(a0, a1, a2),
+            Sys::KEYCTL => self.sys_keyctl(a0, a1, a2, a3, a4),
+            Sys::FSOPEN => self.sys_fsopen(a0.into(), a1),
+            Sys::FSCONFIG => self.sys_fsconfig(a0.into(), a1, a2.into(), a3.into(), a4),
+            Sys::FSMOUNT => self.sys_fsmount(a0.into(), a1, a2),
+            Sys::OPEN_TREE => self.sys_open_tree(a0.into(), a1.into(), a2),
+            Sys::MOVE_MOUNT => self.sys_move_mount(a0.into(), a1.into(), a2.into(), a3.into(), a4),
+            Sys::LANDLOCK_ADD_RULE => self.sys_landlock_add_rule(a0, a1, a2, a3),
+            Sys::LANDLOCK_RESTRICT_SELF => self.sys_landlock_restrict_self(a0, a1).await,
             Sys::PERSONALITY => self.sys_personality(a0),
             // Restartable sequences: see `rseq.rs`. Native callers only; the
             // 32-bit table leaves `rseq` out and answers `ENOSYS`.

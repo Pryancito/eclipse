@@ -53,6 +53,7 @@ const UNSHARE_KNOWN: usize = CloneFlags::THREAD.bits()
     | CloneFlags::NEWUTS.bits()
     | CloneFlags::NEWIPC.bits()
     | CloneFlags::NEWCGROUP.bits()
+    | CloneFlags::NEWNET.bits()
     | UNSUPPORTED_CLONE_NS.bits()
     | NEWTIME;
 
@@ -77,6 +78,7 @@ pub(super) fn unshare_plan(flags: usize, sharing: Sharing) -> LxResult<bool> {
         return Err(LxError::EINVAL);
     }
     if flags & (UNSUPPORTED_CLONE_NS.bits() | NEWTIME) != 0 {
+        // Only `CLONE_NEWTIME` is left here.
         return Err(LxError::ENOSYS);
     }
     let mut f = CloneFlags::from_bits_truncate(flags);
@@ -134,6 +136,8 @@ impl Syscall<'_> {
             sighand: self.linux_process().shares_signal_actions(),
         };
         let undo = unshare_plan(flags, sharing)?;
+        // `hook_namespace_init`, for each namespace made.
+        linux_object::landlock::check_ns_flags(flags as u64)?;
         let lp = self.linux_process();
         // `unshare_userns` first: any process may make one, and holds every
         // capability in it from then on.
@@ -149,7 +153,8 @@ impl Syscall<'_> {
         let new_uts = flags & CloneFlags::NEWUTS.bits() != 0;
         let new_ipc = flags & CloneFlags::NEWIPC.bits() != 0;
         let new_cgroup = flags & CloneFlags::NEWCGROUP.bits() != 0;
-        if (new_ns || new_pid || new_uts || new_ipc || new_cgroup)
+        let new_net = flags & CloneFlags::NEWNET.bits() != 0;
+        if (new_ns || new_pid || new_uts || new_ipc || new_cgroup || new_net)
             && user_ns.is_none()
             && !lp
                 .credentials()
@@ -180,11 +185,11 @@ impl Syscall<'_> {
             // Out of the old namespace's sets, before leaving it.
             self.linux_process().semaphores_unshare();
         }
-        if new_uts || new_ipc || new_cgroup {
+        if new_uts || new_ipc || new_cgroup || new_net {
             let thread: &Thread = self.thread;
             let now = linux_object::process::thread_nsproxy(thread)
                 .unwrap_or_else(|| lp.nsproxy());
-            let copy = now.copied((new_uts, new_ipc, new_cgroup), &lp.user_ns());
+            let copy = now.copied((new_uts, new_ipc, new_cgroup, new_net), &lp.user_ns());
             if sharing.threads {
                 thread.lock_linux().nsproxy = Some(copy);
             } else {

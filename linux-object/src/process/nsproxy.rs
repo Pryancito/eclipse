@@ -16,6 +16,8 @@ pub struct NsProxy {
     pub ipc: Arc<IpcNamespace>,
     /// `/proc/<pid>/ns/cgroup`.
     pub cgroup: u64,
+    /// `/proc/<pid>/ns/net`: where its sockets are.
+    pub net: Arc<crate::net::netns::NetNamespace>,
 }
 
 /// `/proc/<pid>/ns/cgroup` of the machine's (`CGROUP_NS_INIT_INO`).
@@ -31,6 +33,7 @@ impl NsProxy {
             uts: UtsNamespace::initial(),
             ipc: IpcNamespace::initial(),
             cgroup: CGROUP_INIT_INUM,
+            net: crate::net::netns::NetNamespace::initial(),
         }
     }
 
@@ -39,10 +42,15 @@ impl NsProxy {
     /// where asked, belonging to `user_ns` (`create_new_namespaces`).
     pub fn copied(
         &self,
-        (new_uts, new_ipc, new_cgroup): (bool, bool, bool),
+        (new_uts, new_ipc, new_cgroup, new_net): (bool, bool, bool, bool),
         user_ns: &Arc<UserNamespace>,
     ) -> Self {
         Self {
+            net: if new_net {
+                crate::net::netns::NetNamespace::new(user_ns.clone())
+            } else {
+                self.net.clone()
+            },
             cgroup: if new_cgroup {
                 NEXT_CGROUP_INUM.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
             } else {

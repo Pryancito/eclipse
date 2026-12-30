@@ -84,6 +84,7 @@ impl Syscall<'_> {
         // unprivileged `mount` of a target that is not there is `ENOENT`.
         let target = mount_path(proc, target, true)?;
         may_mount(self)?;
+        linux_object::landlock::fs::topology_check()?;
         // `do_new_mount`: `if (!fstype) return -EINVAL;`. A NULL type is no
         // type, which only a request that is not a new mount may leave out;
         // an EMPTY one is a type nobody has, and `parse_fstype` answers it
@@ -130,6 +131,7 @@ impl Syscall<'_> {
     pub fn sys_pivot_root(&self, new_root: UserInPtr<u8>, put_old: UserInPtr<u8>) -> SysResult {
         // `may_mount` first, then the two lookups (`SYSCALL_DEFINE2(pivot_root)`).
         may_mount(self)?;
+        linux_object::landlock::fs::topology_check()?;
         let new_root = &*new_root.as_c_path()?;
         let put_old = &*put_old.as_c_path()?;
         info!("pivot_root: new_root={:?}, put_old={:?}", new_root, put_old);
@@ -151,6 +153,7 @@ impl Syscall<'_> {
         let follow = flags & UMOUNT_NOFOLLOW == 0;
         let target = mount_path(self.linux_process(), target, follow)?;
         may_mount(self)?;
+        linux_object::landlock::fs::topology_check()?;
         umount_fs(&target, flags)?;
         linux_object::fs::dcache_invalidate();
         Ok(0)

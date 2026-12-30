@@ -17,7 +17,7 @@ use core::any::Any;
 
 use rcore_fs::vfs::{FileSystem, FileType, FsError, INode, Metadata, PollStatus, Result};
 
-use super::{dev, link_metadata, owner, pid_inode, ProcFS, PID_NS_DIR_SLOT};
+use super::{dev, link_metadata, owner, pid_inode, PID_NS_DIR_SLOT};
 use crate::process::ProcessExt;
 
 /// The links, in the order Linux lists them, with the number of the
@@ -52,8 +52,7 @@ pub enum NsRef {
     Cgroup(u64),
     Ipc(Arc<crate::ipc::IpcNamespace>),
     Mnt(Arc<crate::fs::MountNamespace>),
-    /// The machine's one network namespace.
-    Net,
+    Net(Arc<crate::net::netns::NetNamespace>),
     Pid(Arc<crate::process::PidNamespace>),
     User(Arc<crate::process::UserNamespace>),
     Uts(Arc<crate::uname::UtsNamespace>),
@@ -66,19 +65,19 @@ impl NsRef {
             NsRef::Cgroup(_) => 0x0200_0000,
             NsRef::Ipc(_) => 0x0800_0000,
             NsRef::Mnt(_) => 0x0002_0000,
-            NsRef::Net => 0x4000_0000,
+            NsRef::Net(_) => 0x4000_0000,
             NsRef::Pid(_) => 0x2000_0000,
             NsRef::User(_) => 0x1000_0000,
             NsRef::Uts(_) => 0x0400_0000,
         }
     }
 
-    fn inum(&self) -> u64 {
+    pub fn inum(&self) -> u64 {
         match self {
             NsRef::Cgroup(n) => *n,
             NsRef::Ipc(ns) => ns.inum(),
             NsRef::Mnt(ns) => ns.inum(),
-            NsRef::Net => KINDS[3].1,
+            NsRef::Net(ns) => ns.inum(),
             NsRef::Pid(ns) => ns.inum(),
             NsRef::User(ns) => ns.inum(),
             NsRef::Uts(ns) => ns.inum(),
@@ -103,7 +102,7 @@ pub fn namespaces_of(pid: u64) -> Option<alloc::vec::Vec<NsRef>> {
         NsRef::Cgroup(proxy.cgroup),
         NsRef::Ipc(proxy.ipc),
         NsRef::Mnt(lp.mnt_ns()),
-        NsRef::Net,
+        NsRef::Net(proxy.net),
         NsRef::Pid(lp.pid_ns().clone()),
         NsRef::User(lp.user_ns()),
         NsRef::Uts(proxy.uts),
@@ -189,7 +188,7 @@ impl INode for NsDir {
         }
     }
     fn fs(&self) -> Arc<dyn FileSystem> {
-        Arc::new(ProcFS)
+        crate::fs::procfs::proc_fs()
     }
     fn as_any_ref(&self) -> &dyn Any {
         self

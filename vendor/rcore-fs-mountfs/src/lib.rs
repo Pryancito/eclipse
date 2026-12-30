@@ -536,6 +536,17 @@ impl MNode {
         }
     }
 
+    /// Whether this node is the root of the mount it was reached through:
+    /// where a walk up the tree leaves this mount for the one it is mounted
+    /// on (`dentry == mnt->mnt_root`).
+    pub fn is_mount_root(&self) -> bool {
+        let root = self.vfs.inner_fs().root_inode();
+        match (root.node_identity(), self.inode.node_identity()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// Look up a direct child on the backing inode (no mount-overlay walk).
     pub fn backing_find(&self, name: &str) -> Result<Arc<Self>> {
         Ok(MNode::from_backing(
@@ -870,6 +881,11 @@ impl INode for MNode {
 
     fn fs(&self) -> Arc<dyn FileSystem> {
         self.vfs.clone()
+    }
+
+    /// What the node really is, not the mount it was reached through.
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        self.inode.node_identity()
     }
 
     fn as_any_ref(&self) -> &dyn Any {

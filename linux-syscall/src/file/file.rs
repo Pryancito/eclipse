@@ -1097,10 +1097,19 @@ impl Syscall<'_> {
         info!("truncate: path={:?}, len={}", path, len);
         let len = linux_object::fs::user_len(len)?;
         let proc = self.linux_process();
-        let inode = proc.lookup_inode(path)?;
+        let (inode, walked) = proc.lookup_inode_walked(FileDesc::CWD, path, true)?;
         let metadata = inode.metadata()?;
         Self::truncate_type(metadata.type_)?;
         proc.check_access(&metadata, 0o2, true)?;
+        // `security_path_truncate`.
+        if linux_object::landlock::current().is_some() {
+            linux_object::landlock::fs::path_check(
+                &proc.root_inode(),
+                &walked.path(),
+                Some(&inode),
+                linux_object::landlock::access_fs::TRUNCATE,
+            )?;
+        }
         self.check_fsize_growth(metadata.size as u64, len as u64)?;
         if inode.fs_flags().map_or(false, |f| f & 0x30 != 0) {
             return Err(LxError::EPERM);
@@ -1128,6 +1137,10 @@ impl Syscall<'_> {
         // `EBADF` is `fallocate`'s errno, and `ftruncate` does not share it.
         if !file.flags().writable() {
             return Err(LxError::EINVAL);
+        }
+        // `hook_file_truncate`: what the file was opened with decides.
+        if file.landlock_allowed() & linux_object::landlock::access_fs::TRUNCATE == 0 {
+            return Err(LxError::EACCES);
         }
         self.check_fsize_growth(metadata.size as u64, len as u64)?;
         // The desktop OOM was a single ftruncate growing one RAM-backed file

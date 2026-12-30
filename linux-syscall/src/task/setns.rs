@@ -88,6 +88,8 @@ impl Syscall<'_> {
 
     /// Join one namespace, with the checks of its kind's `install`.
     fn join_ns(&self, ns: NsRef) -> LxResult<()> {
+        // `hook_namespace_install`.
+        linux_object::landlock::check_ns_as(ns.clone_flag() as u64, Some(ns.inum()))?;
         let lp = self.linux_process();
         let threads = self.zircon_process().thread_count() > 1;
         let own_admin = || lp.credentials().ns_capable(&lp.user_ns(), CAP_SYS_ADMIN);
@@ -126,18 +128,14 @@ impl Syscall<'_> {
                 }
                 lp.set_pid_ns_for_children(ns)?;
             }
-            NsRef::Net => {
-                if !own_admin() {
-                    return Err(LxError::EPERM);
-                }
-            }
-            ns @ (NsRef::Uts(_) | NsRef::Ipc(_) | NsRef::Cgroup(_)) => {
+            ns @ (NsRef::Uts(_) | NsRef::Ipc(_) | NsRef::Cgroup(_) | NsRef::Net(_)) => {
                 let thread: &Thread = self.thread;
                 let mut proxy =
                     linux_object::process::thread_nsproxy(thread).unwrap_or_else(|| lp.nsproxy());
                 let owner = match &ns {
                     NsRef::Uts(n) => n.user_ns().clone(),
                     NsRef::Ipc(n) => n.user_ns().clone(),
+                    NsRef::Net(n) => n.user_ns().clone(),
                     _ => lp.user_ns(),
                 };
                 if !admin_over(&owner) || !own_admin() {
@@ -158,6 +156,7 @@ impl Syscall<'_> {
                         proxy.ipc = n
                     }
                     NsRef::Cgroup(n) => proxy.cgroup = n,
+                    NsRef::Net(n) => proxy.net = n,
                     _ => unreachable!(),
                 }
                 if threads {
@@ -178,7 +177,7 @@ mod tests {
 
     #[test]
     fn a_pidfd_needs_namespace_flags_and_joins_the_user_one_first() {
-        let all = || alloc::vec![NsRef::Net, NsRef::Cgroup(7), NsRef::User(
+        let all = || alloc::vec![NsRef::Net(linux_object::net::netns::NetNamespace::initial()), NsRef::Cgroup(7), NsRef::User(
             linux_object::process::UserNamespace::initial(),
         )];
         assert_eq!(pidfd_selection(0, all()).err(), Some(LxError::EINVAL));

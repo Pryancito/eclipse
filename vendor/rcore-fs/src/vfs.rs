@@ -250,6 +250,23 @@ pub trait INode: Any + Sync + Send {
         no_fs()
     }
 
+    /// What names this node whatever way it was reached: the filesystem it
+    /// really is in and its number there. A bind mount, a mount wrapper and
+    /// a flags wrapper answer what they wrap, so the same directory seen
+    /// through two mounts is one node (Landlock ties its rules to inodes, not
+    /// to the path they were reached by). A node of no filesystem is named by
+    /// the object itself. `None` when the node cannot say its number.
+    fn node_identity(&self) -> Option<(usize, usize)> {
+        let ino = self.metadata().ok()?.inode;
+        let fs = self.fs();
+        let at = if is_no_fs(&fs) {
+            self.as_any_ref() as *const dyn Any as *const () as usize
+        } else {
+            Arc::as_ptr(&fs) as *const () as usize
+        };
+        Some((at, ino))
+    }
+
     /// This is used to implement dynamics cast.
     /// Simply return self in the implement of the function.
     fn as_any_ref(&self) -> &dyn Any;

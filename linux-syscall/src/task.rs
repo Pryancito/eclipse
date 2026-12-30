@@ -56,6 +56,7 @@ mod fork_start;
 /// The keep-caps, securebits and ambient `prctl` options.
 mod prctl_caps;
 /// `seccomp(2)`.
+mod landlock;
 mod seccomp;
 mod thread_start;
 /// `unshare(2)` without namespaces.
@@ -867,11 +868,15 @@ impl Syscall<'_> {
         // The child goes on by itself, in an address space it keeps mapped
         // for as long as it runs there, and the pid comes back as in Linux;
         // the run loop carries the death out.
-        let _ = killable_on(
-            &self.thread.inner(),
-            new_proc_obj.wait_signal(Signal::USER_SIGNAL_0 | Signal::PROCESS_TERMINATED),
-        )
-        .await;
+        let ends = Signal::USER_SIGNAL_0 | Signal::PROCESS_TERMINATED;
+        let on_file = LinuxProcess::vfork_wait(
+            self.zircon_process(),
+            self.thread.id(),
+            new_proc_obj.clone(),
+            ends,
+        );
+        let _ = killable_on(&self.thread.inner(), new_proc_obj.wait_signal(ends)).await;
+        drop(on_file);
         if traced {
             let vpid = self.linux_process().pid_vnr(new_proc.id());
             linux_object::process::ptrace::vfork_done_stop(&self.thread.inner(), vpid as KoID)
@@ -1110,6 +1115,8 @@ impl Syscall<'_> {
             // `copy_creds`: a user namespace of its own first, which any
             // process may make; the child holds every capability in it.
             let proc = self.linux_process();
+            // `hook_namespace_init`, for each namespace the child gets.
+            linux_object::landlock::check_ns_flags(clone_flags.bits() as u64)?;
             let user_ns = if clone_flags.contains(CloneFlags::NEWUSER) {
                 Some(proc.new_user_ns()?)
             } else {
@@ -1166,6 +1173,7 @@ impl Syscall<'_> {
                         clone_flags.contains(CloneFlags::NEWUTS),
                         clone_flags.contains(CloneFlags::NEWIPC),
                         clone_flags.contains(CloneFlags::NEWCGROUP),
+                        clone_flags.contains(CloneFlags::NEWNET),
                     ),
                     &in_ns,
                 ))
@@ -1254,11 +1262,18 @@ impl Syscall<'_> {
                 // new thread ends (or its `execve` ends every other thread),
                 // killably, as `wait_for_vfork_done()` does for a process.
                 let obj: Arc<dyn KernelObject> = new_thread.clone();
+                let on_file = LinuxProcess::vfork_wait(
+                    self.zircon_process(),
+                    self.thread.id(),
+                    obj.clone(),
+                    Signal::THREAD_TERMINATED,
+                );
                 let _ = killable_on(
                     &self.thread.inner(),
                     obj.wait_signal(Signal::THREAD_TERMINATED),
                 )
                 .await;
+                drop(on_file);
                 Ok(tid)
             }
             Ok(tid) => Ok(tid),
@@ -1766,6 +1781,15 @@ impl Syscall<'_> {
         if linux_object::fs::path_is_noexec(&target.mount_at) {
             return Err(LxError::EACCES);
         }
+        // `do_open_execat` opens the program for reading and to execute:
+        // Landlock's `hook_file_open` sees `READ_FILE | EXECUTE`.
+        linux_object::landlock::fs::open_check(
+            &proc.root_inode(),
+            &target.mount_at,
+            inode,
+            linux_object::landlock::access_fs::EXECUTE | linux_object::landlock::access_fs::READ_FILE,
+            false,
+        )?;
         // `mnt_may_suid(bprm->file->f_path.mnt)`: a set-user-ID bit on a file
         // that lives on a `nosuid` mount grants nothing.
         let may_suid = !linux_object::fs::path_is_nosuid(&target.mount_at);
@@ -2873,7 +2897,9 @@ impl Syscall<'_> {
             &target.credentials(),
             task.proc().id() == self.zircon_process().id(),
             target.dumpable(),
-        ) {
+        ) || (task.proc().id() != self.zircon_process().id()
+            && !linux_object::landlock::may_ptrace_process(task.proc()))
+        {
             return Err(LxError::EPERM);
         }
         Ok(task)
@@ -3844,11 +3870,16 @@ mod sched_attr_layout_tests;
 /// and run its image loaders directly. It also matches the `ENOSYS` this
 /// kernel answers from `unshare` -- the two entry points to the same feature
 /// must not disagree.
-const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::NEWNET;
+///
+/// Empty since network namespaces exist (`linux_object::net::netns`).
+const UNSUPPORTED_CLONE_NS: CloneFlags = CloneFlags::empty();
 
 /// The namespaces kept in a process's [`linux_object::process::NsProxy`].
 pub(super) const NSPROXY_FLAGS: CloneFlags = CloneFlags::from_bits_truncate(
-    CloneFlags::NEWUTS.bits() | CloneFlags::NEWIPC.bits() | CloneFlags::NEWCGROUP.bits(),
+    CloneFlags::NEWUTS.bits()
+        | CloneFlags::NEWIPC.bits()
+        | CloneFlags::NEWCGROUP.bits()
+        | CloneFlags::NEWNET.bits(),
 );
 
 /// The sharing flags that are only implemented together with `CLONE_THREAD`.

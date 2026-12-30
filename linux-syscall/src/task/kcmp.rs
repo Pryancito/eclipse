@@ -113,7 +113,9 @@ impl Syscall<'_> {
             &target.credentials(),
             task.process.id() == self.zircon_process().id(),
             target.dumpable(),
-        ) {
+        ) && (task.process.id() == self.zircon_process().id()
+            || linux_object::landlock::may_ptrace_process(&task.process))
+        {
             Ok(())
         } else {
             Err(LxError::EPERM)
