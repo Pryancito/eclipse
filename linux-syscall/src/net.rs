@@ -46,6 +46,7 @@ mod unix_oob_tests;
 use hunter::firewall::Direction as NetDirection;
 
 const MSG_DONTWAIT: usize = 0x40;
+const MSG_WAITALL: usize = 0x100;
 /// `MSG_FASTOPEN`: a TCP send that opens the connection, with its data in
 /// the SYN.
 const MSG_FASTOPEN: usize = 0x2000_0000;
@@ -261,7 +262,7 @@ fn send_name(
 /// 1-byte alignment, into a zeroed buffer instead, matching Linux
 /// `move_addr_to_kernel` semantics.
 #[allow(unsafe_code)]
-fn read_sockaddr(addr: usize, addrlen: usize) -> Result<SockAddr, LxError> {
+pub(crate) fn read_sockaddr(addr: usize, addrlen: usize) -> Result<SockAddr, LxError> {
     // `move_addr_to_kernel`: a length that is negative as an `int` or longer
     // than a `sockaddr_storage` is `EINVAL`, and none at all copies nothing
     // -- the family's own check then refuses it (`sockaddr_to_endpoint`).
@@ -359,10 +360,42 @@ fn peer_cred_of(socket: &dyn Socket) -> Option<[u8; 12]> {
         .or_else(|| socket.peer_pid().map(ucred_of))
 }
 
+/// Where `getsockopt` reads the caller's buffer size and writes back how
+/// much it wrote: the caller's `optlen` in user memory, or, for an io_uring
+/// `SOCKET_URING_OP_GETSOCKOPT`, a value the kernel holds
+/// (`KERNEL_SOCKPTR(&optlen)`).
+pub trait OptLen {
+    fn read(&self) -> LxResult<u32>;
+    fn write(&mut self, v: u32) -> LxResult<()>;
+}
+
+impl OptLen for UserInOutPtr<u32> {
+    fn read(&self) -> LxResult<u32> {
+        Ok(UserInOutPtr::read(self)?)
+    }
+    fn write(&mut self, v: u32) -> LxResult<()> {
+        Ok(UserInOutPtr::write(self, v)?)
+    }
+}
+
+/// An `optlen` the kernel holds.
+#[derive(Clone, Copy)]
+pub struct KernelOptLen<'a>(pub &'a core::sync::atomic::AtomicU32);
+
+impl OptLen for KernelOptLen<'_> {
+    fn read(&self) -> LxResult<u32> {
+        Ok(self.0.load(core::sync::atomic::Ordering::Relaxed))
+    }
+    fn write(&mut self, v: u32) -> LxResult<()> {
+        self.0.store(v, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 fn write_sockopt_out(
     out: OptOut,
     optval: UserOutPtr<u32>,
-    mut optlen: UserInOutPtr<u32>,
+    mut optlen: impl OptLen,
     value: &[u8],
 ) -> SysResult {
     // The caller's width first, the caller's buffer second, and in that
@@ -438,6 +471,10 @@ const SOL_IPV6: usize = 41;
 const SOL_ICMPV6: usize = 58;
 /// And the one of a raw socket's own (`IPV6_CHECKSUM`).
 const SOL_RAW: usize = 255;
+/// `SOL_RDS`: the options of an `AF_RDS` socket.
+const SOL_RDS: usize = linux_object::net::rds::SOL_RDS;
+/// `AF_RDS`, as [`Socket::so_domain`] says it.
+const RDS_DOMAIN: u32 = linux_object::net::rds::AF_RDS as u32;
 /// UDP's own level, which `udp_getsockopt` keeps for itself.
 const SOL_UDP: usize = 17;
 
@@ -568,6 +605,24 @@ pub(crate) fn message_io_cap_for(file_like: &Arc<dyn FileLike>, writing: bool) -
     {
         return super::SYSCALL_IO_MAX.max(1 << 17);
     }
+    // A FUSE request is one read and an answer one write, whole: up to the
+    // largest `max_write` and `max_read` (1 MiB) with their headers.
+    if file_like
+        .downcast_ref::<linux_object::fs::fuse::dev::FuseDevFile>()
+        .is_some()
+    {
+        return (1 << 20) + 4096;
+    }
+    // An RDS message is one call, up to `RDS_MAX_MSG_SIZE`, and no more
+    // than half the writer's `SO_SNDBUF` (`EMSGSIZE` past either).
+    if let Some(rds) = file_like.downcast_ref::<linux_object::net::rds::RdsSocket>() {
+        let max = linux_object::net::rds::MAX_MSG;
+        if !writing {
+            return max;
+        }
+        let snd = Socket::get_buffer_capacity(rds).map_or(MEM_DEFAULT, |(_, snd)| snd);
+        return (snd / 2).min(max);
+    }
     let Some(unix) = file_like.downcast_ref::<UnixSocketState>() else {
         return super::SYSCALL_IO_MAX;
     };
@@ -693,6 +748,33 @@ fn parse_scm_credentials(cmsg: CmsgLayout, ctrl: &[u8]) -> LxResult<Option<[u8; 
         };
     }
     Ok(found)
+}
+
+/// Every control message of `ctrl`, as `(level, type, data)`: the walk of
+/// [`parse_scm_credentials`], for a family that reads messages of its own
+/// level (`for_each_cmsghdr` with `CMSG_OK`: one that runs past the buffer
+/// is `EINVAL`).
+fn control_messages(cmsg: CmsgLayout, ctrl: &[u8]) -> LxResult<Vec<(i32, i32, Vec<u8>)>> {
+    let mut off = 0usize;
+    let mut out = Vec::new();
+    while off + cmsg.hdr_len <= ctrl.len() {
+        let Some(cmsg_len) = cmsg.read_len(&ctrl[off..]) else {
+            break;
+        };
+        let ints = off + cmsg.len_width;
+        let level = i32::from_ne_bytes(ctrl[ints..ints + 4].try_into().unwrap());
+        let typ = i32::from_ne_bytes(ctrl[ints + 4..ints + 8].try_into().unwrap());
+        let end = match off.checked_add(cmsg_len) {
+            Some(end) if cmsg_len >= cmsg.hdr_len && end <= ctrl.len() => end,
+            _ => return Err(LxError::EINVAL),
+        };
+        out.push((level, typ, ctrl[off + cmsg.hdr_len..end].to_vec()));
+        match cmsg.align_up_checked(cmsg_len).filter(|&s| s > 0) {
+            Some(step) => off = off.saturating_add(step),
+            None => break,
+        }
+    }
+    Ok(out)
 }
 
 /// Build the single `SCM_RIGHTS` control message `recvmsg` hands back for
@@ -860,16 +942,15 @@ impl Syscall<'_> {
             domain, socket_type, protocol
         );
         // `inet_create` and `packet_create`: a socket that writes its own
-        // packets, or hears everybody's, is for `CAP_NET_RAW`. The socket
-        // that only pings (`SOCK_DGRAM` of ICMP) is not one of them.
+        // packets, or hears everybody's, is for `CAP_NET_RAW` over the
+        // network namespace (`ns_capable(net->user_ns, ...)`: root of a
+        // user namespace that made its own, as LTP's `tst_setup_netns`
+        // does, has it). The socket that only pings (`SOCK_DGRAM` of
+        // ICMP) is not one of them.
         let raw = matches!(domain, Domain::AF_PACKET)
             || (matches!(domain, Domain::AF_INET | Domain::AF_INET6)
                 && matches!(socket_type, SocketType::SOCK_RAW));
-        if raw
-            && !self
-                .linux_process()
-                .capable(linux_object::process::CAP_NET_RAW)
-        {
+        if raw && !self.net_raw_capable() {
             return Err(LxError::EPERM);
         }
 
@@ -985,9 +1066,7 @@ impl Syscall<'_> {
             | (Domain::AF_NETLINK, SocketType::SOCK_DGRAM, _) => {
                 // What it may change is decided by who opens it, as
                 // `netlink_ns_capable` asks of the socket's opener.
-                let admin = self
-                    .linux_process()
-                    .capable(linux_object::process::CAP_NET_ADMIN);
+                let admin = self.net_capable(linux_object::process::CAP_NET_ADMIN);
                 Arc::new(NetlinkSocketState::new_of(socket_type, admin))
             }
             // AF_PACKET sockets (used by udhcpc for raw ethernet operations)
@@ -995,6 +1074,8 @@ impl Syscall<'_> {
             | (Domain::AF_PACKET, SocketType::SOCK_DGRAM, _) => {
                 PacketSocketState::new(socket_type, u16::from_be(protocol_num as u16))?
             }
+            // `AF_RDS`: between the sockets of this machine.
+            (Domain::AF_RDS, _, _) => linux_object::net::rds::create(socket_type, protocol_num)?,
             // AF_UNIX sockets
             (Domain::AF_UNIX, _, _) => {
                 // Same gate as `socketpair`: only STREAM/DGRAM/SEQPACKET.
@@ -1057,6 +1138,7 @@ impl Syscall<'_> {
         );
         // An interface a program just brought up is the stack's first.
         linux_object::net::tun::settle().await;
+        linux_object::net::veth::settle().await;
         // `__sys_connect` in its order: the fd, the address copied in, then
         // whether the fd is a socket at all, then the family's own checks.
         let proc = self.linux_process();
@@ -1207,11 +1289,11 @@ impl Syscall<'_> {
         level: usize,
         optname: usize,
         optval: UserOutPtr<u32>,
-        optlen: UserInOutPtr<u32>,
+        optlen: impl OptLen,
     ) -> SysResult {
         info!(
-            "sys_getsockopt: sockfd:{}, level:{}, optname:{}, optval:{:?} , optlen:{:?}",
-            sockfd, level, optname, optval, optlen
+            "sys_getsockopt: sockfd:{}, level:{}, optname:{}, optval:{:?}",
+            sockfd, level, optname, optval
         );
         // Before `level` is shadowed by the enum, and before any early
         // return: what this option owes the caller's width, asked of the
@@ -1233,7 +1315,23 @@ impl Syscall<'_> {
                 // A level only sockets of some family have (IPv6's,
                 // ICMPv6's, a raw socket's): the socket says what its option is, when it
                 // has it.
-                if matches!(level, SOL_IPV6 | SOL_ICMPV6 | SOL_RAW) {
+                // `packet_getsockopt`: of a packet socket, with what the
+                // caller's buffer holds (`PACKET_HDRLEN` reads a version).
+                if level == linux_object::net::packet::SOL_PACKET {
+                    let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                    let sock = file_like.as_socket()?;
+                    if sock.so_domain() == Some(Domain::AF_PACKET as u32) {
+                        let len = (optlen.read()? as usize).min(4);
+                        let input = if len == 0 {
+                            alloc::vec::Vec::new()
+                        } else {
+                            UserInPtr::<u8>::from(optval.as_addr()).read_array(len)?
+                        };
+                        let value = sock.getsockopt_packet(optname, &input)?;
+                        return write_sockopt_out(out, optval, optlen, &value);
+                    }
+                }
+                if matches!(level, SOL_IPV6 | SOL_ICMPV6 | SOL_RAW | SOL_RDS) {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
                     let said = file_like.as_socket()?.getsockopt_own(level, optname);
                     if let Some(value) = said {
@@ -1306,6 +1404,20 @@ impl Syscall<'_> {
                     let bytes: alloc::vec::Vec<u8> =
                         v.iter().flat_map(|w| w.to_ne_bytes()).collect();
                     return write_sockopt_out(out, optval, optlen, &bytes);
+                }
+                // SO_PEERNAME (28): the peer's address, as `getpeername`
+                // gives it; a buffer longer than the name is EINVAL, and
+                // no peer is ENOTCONN (`sk_getsockopt`).
+                if optname == 28 {
+                    let file_like = self.linux_process().get_file_like(sockfd.into())?;
+                    let ep = peer_endpoint(file_like.as_socket()?.remote_endpoint())
+                        .map_err(|_| LxError::ENOTCONN)?;
+                    let name = SockName::of(ep)?.to_bytes();
+                    let len = optlen.read()? as usize;
+                    if name.len() < len {
+                        return Err(LxError::EINVAL);
+                    }
+                    return write_sockopt_out(out, optval, optlen, &name[..len]);
                 }
                 if optname == SO_TYPE {
                     let file_like = self.linux_process().get_file_like(sockfd.into())?;
@@ -1575,6 +1687,21 @@ impl Syscall<'_> {
     /// `fds` (`SCM_RIGHTS`) go with the first part of `data` that is queued,
     /// in the same call (`Socket::send_msg`); an attempt that queued nothing
     /// leaves them here for the next one.
+    /// `ns_capable(net->user_ns, CAP_NET_RAW)` for the caller's network
+    /// namespace.
+    fn net_raw_capable(&self) -> bool {
+        self.net_capable(linux_object::process::CAP_NET_RAW)
+    }
+
+    /// `ns_capable(net->user_ns, cap)`: `cap` over the caller's network
+    /// namespace, which root of a user namespace that made its own holds.
+    pub(crate) fn net_capable(&self, cap: u32) -> bool {
+        let net = linux_object::net::netns::current();
+        self.linux_process()
+            .credentials()
+            .ns_capable(net.user_ns(), cap)
+    }
+
     async fn send_all(
         &self,
         file_like: &Arc<dyn FileLike>,
@@ -1617,6 +1744,11 @@ impl Syscall<'_> {
                     }
                     AfterWriteError::Partial => return Ok(sent),
                     AfterWriteError::Fail => {
+                        let e = if e == LxError::EAGAIN {
+                            socket.send_full_errno()
+                        } else {
+                            e
+                        };
                         if sigpipe_due(e, mode.sigpipe) {
                             self.thread
                                 .lock_linux()
@@ -1706,6 +1838,32 @@ impl Syscall<'_> {
         Ok(())
     }
 
+    /// The flags and control messages of a `sendmsg` to a family that
+    /// takes some of its own ([`Socket::send_control`]: RDS), before the
+    /// bytes are gathered, as `rds_sendmsg` checks them.
+    fn family_send_control(
+        &self,
+        file_like: &Arc<dyn FileLike>,
+        hdr: &MsgHdr,
+        flags: usize,
+    ) -> LxResult<()> {
+        let socket = file_like.as_socket()?;
+        if socket.so_domain() != Some(RDS_DOMAIN) {
+            return Ok(());
+        }
+        let cmsgs = if scm_control_action(
+            self.cmsg_layout(),
+            hdr.msg_control.is_null(),
+            hdr.msg_controllen,
+        )? {
+            let ctrl = hdr.msg_control.read_array(hdr.msg_controllen)?;
+            control_messages(self.cmsg_layout(), &ctrl)?
+        } else {
+            Vec::new()
+        };
+        socket.send_control(flags, &cmsgs).map(|_| ())
+    }
+
     /// transmit a message to another socket
     pub async fn sys_sendto(
         &mut self,
@@ -1721,30 +1879,52 @@ impl Syscall<'_> {
             sockfd, buf, len, flags, dest_addr, addrlen
         );
         // `__sys_sendto`: the fd before the address.
-        let file_like = self.linux_process().get_file_like(sockfd.into())?;
-        // `tcp_sendmsg_fastopen`: no Fast Open to nowhere in particular.
-        if flags & MSG_FASTOPEN != 0 && !dest_addr.is_null() && addrlen >= size_of::<u16>() {
-            let sa = read_sockaddr(dest_addr.as_addr(), addrlen)?;
-            #[allow(unsafe_code)]
-            let family = unsafe { sa.family };
-            if family == AF_UNSPEC && file_like.as_socket()?.is_tcp() {
-                return Err(LxError::EOPNOTSUPP);
-            }
-        }
-        let endpoint = if dest_addr.is_null() {
-            landlock_send(&file_like, None, flags)?;
+        self.linux_process().get_file_like(sockfd.into())?;
+        let dest = if dest_addr.is_null() {
             None
         } else {
-            let sa = read_sockaddr(dest_addr.as_addr(), addrlen)?;
-            landlock_send(&file_like, Some((&sa, addrlen)), flags)?;
-            match send_name(&file_like, sa, addrlen, flags)? {
-                Some(sa) => {
-                    let endpoint = sockaddr_to_endpoint(sa, addrlen)?;
-                    info!("sys_sendto: sockfd:{:?}, endpoint:{:?}", sockfd, endpoint);
-                    self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
-                    Some(self.unix_reach_endpoint(endpoint)?)
+            Some((read_sockaddr(dest_addr.as_addr(), addrlen)?, addrlen))
+        };
+        self.sendto_addr(sockfd, buf, len, flags, dest).await
+    }
+
+    /// [`sys_sendto`](Self::sys_sendto) with the destination already
+    /// copied in: io_uring copies it when the request is submitted.
+    pub(crate) async fn sendto_addr(
+        &mut self,
+        sockfd: usize,
+        buf: UserInPtr<u8>,
+        len: usize,
+        flags: usize,
+        dest: Option<(SockAddr, usize)>,
+    ) -> SysResult {
+        let file_like = self.linux_process().get_file_like(sockfd.into())?;
+        // `tcp_sendmsg_fastopen`: no Fast Open to nowhere in particular.
+        if let Some((sa, addrlen)) = dest {
+            if flags & MSG_FASTOPEN != 0 && addrlen >= size_of::<u16>() {
+                #[allow(unsafe_code)]
+                let family = unsafe { sa.family };
+                if family == AF_UNSPEC && file_like.as_socket()?.is_tcp() {
+                    return Err(LxError::EOPNOTSUPP);
                 }
-                None => None,
+            }
+        }
+        let endpoint = match dest {
+            None => {
+                landlock_send(&file_like, None, flags)?;
+                None
+            }
+            Some((sa, addrlen)) => {
+                landlock_send(&file_like, Some((&sa, addrlen)), flags)?;
+                match send_name(&file_like, sa, addrlen, flags)? {
+                    Some(sa) => {
+                        let endpoint = sockaddr_to_endpoint(sa, addrlen)?;
+                        info!("sys_sendto: sockfd:{:?}, endpoint:{:?}", sockfd, endpoint);
+                        self.hunter_net_gate(NetDirection::Out, &endpoint).await?;
+                        Some(self.unix_reach_endpoint(endpoint)?)
+                    }
+                    None => None,
+                }
             }
         };
         // Return the socket's ACTUAL queued byte count, not the full requested
@@ -1752,6 +1932,12 @@ impl Syscall<'_> {
         // space)); reporting `len` regardless makes the caller believe bytes it
         // never sent were delivered, silently truncating the stream.
         Self::refuse_unix_oob(&file_like, flags)?;
+        if file_like.as_socket()?.so_domain() == Some(RDS_DOMAIN) {
+            file_like.as_socket()?.send_control(flags, &[])?;
+            if len > linux_object::net::rds::MAX_MSG {
+                return Err(LxError::EMSGSIZE);
+            }
+        }
         let mode = self.send_mode_for(&file_like, flags);
         // Copied into the kernel first, as `sendmsg` copies its iovecs: the
         // socket used to be handed a `'static` slice of the caller's memory,
@@ -1811,13 +1997,35 @@ impl Syscall<'_> {
             ..RecvFlags::from_msg_flags(flags)
         };
         let (result, endpoint, _fds) = socket.recv_msg(data.buf(), want).await;
-        if let Ok(received) = result {
+        if let Ok(mut received) = result {
             if !src_addr.is_null() {
                 SockName::of_sender(endpoint)?.write_to(src_addr, addrlen)?;
             }
             // `received` can be the size of a datagram that did not fit
             // (`MSG_TRUNC`): what was written is at most the buffer.
             buf.write_array(data.wrote(received))?;
+            // `MSG_WAITALL` on a stream: keep reading until the buffer is
+            // full, the peer is done, or an error or signal comes, which
+            // then leave what was read (`tcp_recvmsg`'s target is `len`).
+            if flags & MSG_WAITALL != 0
+                && !want.peek
+                && !want.dontwait
+                && !file_like.flags().non_block()
+                && received > 0
+                && matches!(socket.socket_type(), Some(SocketType::SOCK_STREAM))
+            {
+                while received < len {
+                    let rest = (len - received).min(cap_len);
+                    let mut more = crate::RecvBuf::new(rest)?;
+                    match socket.recv_msg(more.buf(), want).await.0 {
+                        Ok(n) if n > 0 => {
+                            buf.add(received).write_array(more.wrote(n))?;
+                            received += n;
+                        }
+                        _ => break,
+                    }
+                }
+            }
             Ok(received)
         } else {
             result
@@ -1869,7 +2077,16 @@ impl Syscall<'_> {
             if raw < 0 {
                 return Err(LxError::EBADF);
             }
-            fds.push(proc.get_file_like(FileDesc::from(raw as usize))?);
+            let f = proc.get_file_like(FileDesc::from(raw as usize))?;
+            // An io_uring cannot travel (`scm_fp_copy`: `io_is_uring_fops`
+            // is EINVAL): one sent over a socket it holds would be a
+            // reference cycle nothing ever collects.
+            if f.downcast_ref::<linux_object::fs::io_uring::IoUring>()
+                .is_some()
+            {
+                return Err(LxError::EINVAL);
+            }
+            fds.push(f);
         }
         Ok(fds)
     }
@@ -1898,11 +2115,31 @@ impl Syscall<'_> {
     }
 
     /// Core of `sendmsg` for an already-read header (shared with `sendmmsg`).
-    async fn sendmsg_hdr(&mut self, sockfd: usize, hdr: &MsgHdr, flags: usize) -> SysResult {
+    pub(crate) async fn sendmsg_hdr(
+        &mut self,
+        sockfd: usize,
+        hdr: &MsgHdr,
+        flags: usize,
+    ) -> SysResult {
+        self.sendmsg_hdr_from(sockfd, hdr, flags, 0, &mut 0).await
+    }
+
+    /// [`sendmsg_hdr`](Self::sendmsg_hdr) without the first `skip` bytes of
+    /// the message (what an io_uring send already sent), saying in `whole`
+    /// how many bytes that leaves to send.
+    pub(crate) async fn sendmsg_hdr_from(
+        &mut self,
+        sockfd: usize,
+        hdr: &MsgHdr,
+        flags: usize,
+        skip: usize,
+        whole: &mut usize,
+    ) -> SysResult {
         let iov_ptr: UserInPtr<IoVecIn> = hdr.msg_iov.as_addr().into();
         let iovlen = hdr.msg_iovlen;
         let iovs = self.read_iovecs(iov_ptr, iovlen)?;
-        let total = iovs.total_len();
+        let total = iovs.total_len().saturating_sub(skip);
+        *whole = total;
 
         // Resolve the fd before gathering, so the socket's type can decide what
         // an oversized message means (and so EBADF/ENOTSOCK wins over a size
@@ -1910,6 +2147,7 @@ impl Syscall<'_> {
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         Self::refuse_unix_oob(&file_like, flags)?;
         let sock_type = file_like.as_socket()?.socket_type();
+        self.family_send_control(&file_like, hdr, flags)?;
 
         // A message longer than the bounded kernel buffer is NOT an error on a
         // stream socket. `sendmsg` may return a short count exactly like
@@ -1947,7 +2185,7 @@ impl Syscall<'_> {
                 total
             };
             let mut buf = crate::try_zeroed_buf(want)?;
-            let n = iovs.read_bytes_at(0, &mut buf)?;
+            let n = iovs.read_bytes_at(skip, &mut buf)?;
             buf.truncate(n);
             buf
         };
@@ -2038,7 +2276,7 @@ impl Syscall<'_> {
         while sent == taken && sent < total {
             let want = (total - sent).min(io_cap);
             chunk.resize(want, 0);
-            match iovs.read_bytes_at(sent, &mut chunk) {
+            match iovs.read_bytes_at(skip + sent, &mut chunk) {
                 Ok(n) if n > 0 => chunk.truncate(n),
                 _ => break,
             }
@@ -2084,12 +2322,27 @@ impl Syscall<'_> {
             .get_file_like(sockfd.into())?
             .as_socket()?;
         // At the CALLER's width, as `sendmsg` does.
-        let mut hdr = self.read_msghdr(msg_addr)?;
-        let cmsg = self.cmsg_layout();
+        let hdr = self.read_msghdr(msg_addr)?;
+        let iovs = self.read_iovecs(hdr.msg_iov.as_addr().into(), hdr.msg_iovlen)?;
+        self.recvmsg_into(sockfd, Some(msg_addr), hdr, iovs, flags, &mut [0; 3])
+            .await
+    }
 
-        let iov_ptr = hdr.msg_iov;
-        let iovlen = hdr.msg_iovlen;
-        let mut iovs = self.read_iovecs(iov_ptr, iovlen)?;
+    /// The rest of `recvmsg`, for a header already read and the buffers its
+    /// bytes go to (the header's own, or a buffer io_uring picked).
+    /// `recvmsg` into `hdr`'s buffers and `iovs`. What it reports (the full
+    /// name length, the control bytes used, `msg_flags`) goes to `rec`, and
+    /// to the caller's `msghdr` at `msg_addr` if there is one.
+    pub(crate) async fn recvmsg_into(
+        &mut self,
+        sockfd: usize,
+        msg_addr: Option<usize>,
+        mut hdr: MsgHdr,
+        mut iovs: kernel_hal::user::IoVecs<kernel_hal::user::Out>,
+        flags: usize,
+        rec: &mut [usize; 3],
+    ) -> SysResult {
+        let cmsg = self.cmsg_layout();
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         Self::refuse_unix_oob(&file_like, flags)?;
         let total_len = iovs.total_len().min(message_io_cap_for(&file_like, false));
@@ -2104,7 +2357,25 @@ impl Syscall<'_> {
             nameless: hdr.msg_name.is_null(),
             ..RecvFlags::from_msg_flags(flags)
         };
-        let (result, endpoint, fds) = socket.recv_msg(data.buf(), want).await;
+        let (mut result, endpoint, fds) = socket.recv_msg(data.buf(), want).await;
+        // `MSG_WAITALL` on a stream, as in `sys_recvfrom`.
+        if let Ok(mut got) = result {
+            if flags & MSG_WAITALL != 0
+                && !want.peek
+                && !want.dontwait
+                && !file_like.flags().non_block()
+                && got > 0
+                && matches!(socket.socket_type(), Some(SocketType::SOCK_STREAM))
+            {
+                while got < total_len {
+                    match socket.recv_msg(&mut data.buf()[got..], want).await.0 {
+                        Ok(n) if n > 0 => got += n,
+                        _ => break,
+                    }
+                }
+                result = Ok(got);
+            }
+        }
 
         let addr = hdr.msg_name;
         if let Ok(len) = result {
@@ -2116,7 +2387,10 @@ impl Syscall<'_> {
                 // caller is 4 and not 8, and which the old whole-structure
                 // write-back could not have got right.
                 let full = sockaddr_in.write_name_to(addr, hdr.msg_namelen as usize)?;
-                self.write_msg_namelen(msg_addr, full)?;
+                rec[0] = full as usize;
+                if let Some(m) = msg_addr {
+                    self.write_msg_namelen(m, full)?;
+                }
             }
             // SCM_RIGHTS: install any fds the peer attached, and SCM_CREDENTIALS
             // when this end asked for credentials, and emit the cmsgs.
@@ -2214,7 +2488,10 @@ impl Syscall<'_> {
             // and writing eight there carried half the answer into
             // `msg_flags`. What it reports is the room each message took
             // ([`RecvControl::put`]).
-            self.write_msg_controllen(msg_addr, ctl.used)?;
+            rec[1] = ctl.used;
+            if let Some(m) = msg_addr {
+                self.write_msg_controllen(m, ctl.used)?;
+            }
             if fds.len() > 0 {
                 ctrunc = true;
                 drop(fds);
@@ -2223,7 +2500,10 @@ impl Syscall<'_> {
             // at offset 24 for a 32-bit caller, where the native 48 is twenty
             // bytes past the end of its structure.
             let msg_flags = socket.take_msg_flags() | if ctrunc { MSG_CTRUNC } else { 0 };
-            self.write_msg_flags(msg_addr, msg_flags)?;
+            rec[2] = msg_flags as usize;
+            if let Some(m) = msg_addr {
+                self.write_msg_flags(m, msg_flags)?;
+            }
         }
 
         result
@@ -2243,6 +2523,7 @@ impl Syscall<'_> {
         // An address on an interface a program just brought up is one
         // once the stack has the interface.
         linux_object::net::tun::settle().await;
+        linux_object::net::veth::settle().await;
         // `__sys_bind`: the socket before the address.
         let bind_file = self.linux_process().get_file_like(sockfd.into())?;
         let bind_socket = bind_file.as_socket()?;
@@ -2291,8 +2572,10 @@ impl Syscall<'_> {
         debug!("sys_bind: fd:{} bind to {:?}", sockfd, endpoint);
         self.hunter_net_gate(NetDirection::In, &endpoint).await?;
         // `inet_bind`: a port below 1024 is for `CAP_NET_BIND_SERVICE`.
+        // Not `rds_bind`'s: an RDS port is no inet one.
         if let Endpoint::Ip(ip) = &endpoint {
             if (1..1024).contains(&ip.port)
+                && bind_socket.so_domain() != Some(RDS_DOMAIN)
                 && !self
                     .linux_process()
                     .capable(linux_object::process::CAP_NET_BIND_SERVICE)
@@ -2534,8 +2817,7 @@ impl Syscall<'_> {
                         matches!(family, Domain::AF_INET6),
                         _type & SOCKET_TYPE_MASK,
                         protocol,
-                        self.linux_process()
-                            .capable(linux_object::process::CAP_NET_RAW),
+                        self.net_raw_capable(),
                     )
                 }
                 Ok(Domain::AF_NETLINK | Domain::AF_PACKET) => LxError::EOPNOTSUPP,
@@ -2815,40 +3097,7 @@ fn peer_endpoint(ep: Option<Endpoint>) -> Result<Endpoint, LxError> {
 mod scm_rights_tests;
 
 #[cfg(test)]
-mod send_mode_tests {
-    //! `sock_sendmsg` flag handling for `sendto`/`sendmsg`/`sendmmsg`, which
-    //! ignored `flags` altogether: `MSG_DONTWAIT` and `MSG_NOSIGNAL` are the
-    //! two a stream client leans on (libwayland sends with both).
-
-    use super::{send_mode, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_PEEK};
-
-    #[test]
-    fn a_blocking_unix_socket_waits_and_gets_sigpipe_by_default() {
-        let mode = send_mode(0, false, true);
-        assert!(mode.wait);
-        assert!(mode.sigpipe);
-        // Unrelated flags change nothing.
-        assert_eq!(send_mode(MSG_PEEK, false, true), mode);
-    }
-
-    #[test]
-    fn dontwait_or_o_nonblock_or_another_family_means_no_waiting() {
-        assert!(!send_mode(MSG_DONTWAIT, false, true).wait);
-        assert!(!send_mode(0, true, true).wait);
-        // TCP's `write` waits for window itself.
-        assert!(!send_mode(0, false, false).wait);
-        // None of that touches the signal.
-        assert!(send_mode(MSG_DONTWAIT, true, false).sigpipe);
-    }
-
-    #[test]
-    fn nosignal_is_the_one_way_out_of_sigpipe() {
-        let mode = send_mode(MSG_NOSIGNAL, false, true);
-        assert!(!mode.sigpipe);
-        assert!(mode.wait, "MSG_NOSIGNAL says nothing about waiting");
-        assert!(!send_mode(MSG_NOSIGNAL | MSG_DONTWAIT, false, true).wait);
-    }
-}
+mod send_mode_tests;
 
 #[cfg(test)]
 mod peercred_tests {
@@ -3133,116 +3382,7 @@ mod bounded_queue_tests {
 }
 
 #[cfg(test)]
-mod sockopt_out_tests {
-    //! `optlen` is a value-result argument: `sock_getsockopt()` clamps
-    //! (`if (len > lv) len = lv;`) before its `put_user(len, optlen)`. Telling
-    //! a caller the option's full size instead says the kernel filled bytes it
-    //! never touched, and the caller reads its own uninitialised stack as part
-    //! of the answer. `SO_PEERCRED` (a 12-byte `struct ucred`) into an `int`
-    //! is the case that turns up.
-
-    use super::*;
-
-    /// `SO_TYPE` is optname 3; it used to fall through as `ENOPROTOOPT`.
-    /// `SO_BROADCAST` is 6; without the enum arm, getsockopt was ENOPROTOOPT
-    /// after setsockopt accepted it.
-    #[test]
-    fn so_type_is_a_known_sol_socket_optname() {
-        assert_eq!(SolOptname::try_from(3usize), Ok(SolOptname::TYPE));
-        assert_eq!(SolOptname::TYPE as usize, 3);
-        assert_eq!(SolOptname::try_from(6usize), Ok(SolOptname::BROADCAST));
-        assert_eq!(SolOptname::try_from(9usize), Ok(SolOptname::KEEPALIVE));
-        assert_eq!(SolOptname::try_from(15usize), Ok(SolOptname::REUSEPORT));
-        assert_eq!(SolOptname::try_from(20usize), Ok(SolOptname::RCVTIMEO));
-        assert_eq!(SolOptname::try_from(21usize), Ok(SolOptname::SNDTIMEO));
-        assert_eq!(SolOptname::try_from(30usize), Ok(SolOptname::ACCEPTCONN));
-        assert_eq!(SolOptname::try_from(38usize), Ok(SolOptname::PROTOCOL));
-        assert_eq!(SolOptname::try_from(39usize), Ok(SolOptname::DOMAIN));
-        assert_eq!(TcpOptname::try_from(1usize), Ok(TcpOptname::NODELAY));
-        assert_eq!(TcpOptname::try_from(4usize), Ok(TcpOptname::KEEPIDLE));
-        assert_eq!(TcpOptname::try_from(5usize), Ok(TcpOptname::KEEPINTVL));
-        assert_eq!(TcpOptname::try_from(6usize), Ok(TcpOptname::KEEPCNT));
-        assert_eq!(TcpOptname::try_from(13usize), Ok(TcpOptname::CONGESTION));
-        assert_eq!(IpOptname::try_from(1usize), Ok(IpOptname::TOS));
-        assert_eq!(IpOptname::try_from(2usize), Ok(IpOptname::TTL));
-        assert_eq!(IpOptname::try_from(3usize), Ok(IpOptname::HDRINCL));
-        assert_eq!(IpOptname::try_from(32usize), Ok(IpOptname::MulticastIf));
-        assert_eq!(IpOptname::try_from(33usize), Ok(IpOptname::MulticastTtl));
-        assert_eq!(IpOptname::try_from(34usize), Ok(IpOptname::MulticastLoop));
-        assert!(IpOptname::try_from(35usize).is_err()); // ADD_MEMBERSHIP, set-only
-    }
-
-    /// A level this kernel does not wire up is `ENOPROTOOPT`, not a fake 0.
-    #[test]
-    fn unknown_getsockopt_levels_are_not_sol_socket_or_ip() {
-        // The three `Level` knows; anything else used to succeed with 0.
-        assert!(Level::try_from(1usize).is_ok()); // SOL_SOCKET
-        assert!(Level::try_from(0usize).is_ok()); // IPPROTO_IP
-        assert!(Level::try_from(6usize).is_ok()); // IPPROTO_TCP
-        assert!(Level::try_from(263usize).is_err()); // SOL_PACKET
-        assert!(Level::try_from(41usize).is_err()); // SOL_IPV6
-        assert!(Level::try_from(99usize).is_err());
-    }
-
-    // `libos` addresses are ordinary host addresses, so a local buffer is a
-    // valid stand-in for the caller's and the copy below runs for real.
-    fn out(buf: &mut [u8]) -> UserOutPtr<u32> {
-        UserOutPtr::from(buf.as_mut_ptr() as usize)
-    }
-    fn in_out(slot: &mut u32) -> UserInOutPtr<u32> {
-        UserInOutPtr::from(slot as *mut u32 as usize)
-    }
-
-    #[test]
-    fn a_buffer_smaller_than_the_option_is_told_what_was_written() {
-        let value = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let mut buf = [0xEEu8; 16];
-        let mut len = 4u32;
-        let optlen = in_out(&mut len);
-        assert_eq!(
-            write_sockopt_out(OptOut::SAME_WIDTH, out(&mut buf), optlen, &value),
-            Ok(0)
-        );
-        assert_eq!(len, 4, "the caller was told more than the kernel wrote");
-        assert_eq!(buf[..4], value[..4]);
-        assert_eq!(
-            buf[4..],
-            [0xEEu8; 12],
-            "the kernel wrote past the buffer the caller supplied"
-        );
-    }
-
-    #[test]
-    fn a_buffer_larger_than_the_option_is_told_the_option_s_size() {
-        let value = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let mut buf = [0xEEu8; 32];
-        let mut len = 32u32;
-        let optlen = in_out(&mut len);
-        assert_eq!(
-            write_sockopt_out(OptOut::SAME_WIDTH, out(&mut buf), optlen, &value),
-            Ok(0)
-        );
-        assert_eq!(len, 12, "a roomy buffer is told the option's real size");
-        assert_eq!(buf[..12], value[..]);
-        assert_eq!(buf[12..], [0xEEu8; 20], "wrote past the option's value");
-    }
-
-    #[test]
-    fn a_buffer_of_no_length_is_not_written_at_all() {
-        // `getsockopt(fd, ..., &val, &zero)` is how a caller asks only for the
-        // size, and it must not take a single byte of `val`.
-        let value = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
-        let mut buf = [0xEEu8; 16];
-        let mut len = 0u32;
-        let optlen = in_out(&mut len);
-        assert_eq!(
-            write_sockopt_out(OptOut::SAME_WIDTH, out(&mut buf), optlen, &value),
-            Ok(0)
-        );
-        assert_eq!(len, 0);
-        assert_eq!(buf, [0xEEu8; 16], "a zero-length buffer was written");
-    }
-}
+mod sockopt_out_tests;
 
 #[cfg(test)]
 #[allow(unsafe_code)]

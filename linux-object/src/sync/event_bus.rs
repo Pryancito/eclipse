@@ -54,6 +54,13 @@ const CALLBACKS_KEPT_ROOM: usize = 16;
 /// handler of event in the event bus
 pub type EventHandler = Box<dyn Fn(Event) -> bool + Send>;
 
+/// Called at every publication on a bus that touches its mask, with what
+/// was published (within the mask) and the flags after it, in the
+/// publisher's context and under the bus owner's lock: it must not take
+/// that lock again. It answers whether it is done. See
+/// [`EventBus::listen`].
+pub type Listener = Arc<dyn Fn(Event, Event) -> bool + Send + Sync>;
+
 /// event bus struct
 #[derive(Default)]
 pub struct EventBus {
@@ -80,6 +87,8 @@ pub struct EventBus {
     seq_bits: [u64; 4],
     /// Waiters parked by [`EventBus::subscribe_edge`]: `(id, mask, waker)`.
     edges: Vec<(u64, Event, core::task::Waker)>,
+    /// [`EventBus::listen`]ers: `(id, mask, listener)`.
+    listeners: Vec<(u64, Event, Listener)>,
 }
 impl core::fmt::Debug for EventBus {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -139,6 +148,13 @@ impl EventBus {
         new.remove(reset);
         new.insert(set);
         self.event = new;
+        if !set.is_empty() && !self.listeners.is_empty() {
+            let mut kept = core::mem::take(&mut self.listeners);
+            kept.retain(|(_, mask, l)| !(mask.intersects(set) && l(set & *mask, new)));
+            let mut late = core::mem::take(&mut self.listeners);
+            kept.append(&mut late);
+            self.listeners = kept;
+        }
         if new != orig {
             // The table that is fired is the table that is kept: the ones
             // that are done leave it in place. It used to be poured into a
@@ -229,6 +245,19 @@ impl EventBus {
     pub fn unsubscribe(&mut self, id: u64) {
         self.callbacks.retain(|(item_id, _)| *item_id != id);
         self.edges.retain(|(item_id, _, _)| *item_id != id);
+        self.listeners.retain(|(item_id, _, _)| *item_id != id);
+    }
+
+    /// Run `l` at every publication that touches `mask`, until it answers
+    /// that it is done or [`unsubscribe`](Self::unsubscribe) takes it away:
+    /// unlike a waker, one per event, as Linux's wait-queue callbacks
+    /// (`io_poll_wake`) are.
+    pub fn listen(&mut self, mask: Event, l: Listener) -> Option<u64> {
+        self.listeners.try_reserve(1).ok()?;
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.listeners.push((id, mask, l));
+        Some(id)
     }
 
     /// The file-readiness bits [`seq_for`](Self::seq_for) counts separately,

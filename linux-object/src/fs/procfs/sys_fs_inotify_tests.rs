@@ -25,9 +25,9 @@ fn sys_fs_lists_and_resolves_inotify() {
     let dir = fs.find("inotify").unwrap();
     assert_eq!(dir.metadata().unwrap().type_, FileType::Dir);
     // A directory that holds one subdirectory more than `fs` reported
-    // stops `find`/`du` descending into it (`2 + subdirs`): `inotify` and
-    // `mqueue`.
-    assert_eq!(fs.metadata().unwrap().nlinks, 4);
+    // stops `find`/`du` descending into it (`2 + subdirs`): `inotify`,
+    // `mqueue` and `fanotify`.
+    assert_eq!(fs.metadata().unwrap().nlinks, 5);
 }
 
 #[test]

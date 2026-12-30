@@ -334,7 +334,36 @@ pub struct LoopBlock {
     /// Live [`LoopUser`]s: the mounts and the rest of the kernel holding
     /// the disk.
     users: AtomicUsize,
+    /// Open descriptions of the node (`disk_openers`): the last close of an
+    /// autoclear device detaches it, as `lo_release` does.
+    openers: AtomicUsize,
     stats: IoStats,
+}
+
+/// The loop device `inode` is the node of, if it is one.
+fn loop_of(inode: &dyn INode) -> Option<Arc<LoopBlock>> {
+    inode
+        .as_any_ref()
+        .downcast_ref::<BlockDev>()
+        .and_then(|d| d.loop_device())
+}
+
+/// An open of a loop node ([`File::new`](super::File::new)).
+pub fn opened(inode: &dyn INode) {
+    if let Some(dev) = loop_of(inode) {
+        dev.openers.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The last close of an open of a loop node: `lo_release`, which detaches
+/// an autoclear device nobody else has open or mounted (LTP
+/// sys_block_loop01).
+pub fn closed(inode: &dyn INode) {
+    if let Some(dev) = loop_of(inode) {
+        if dev.openers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            dev.last_user_gone();
+        }
+    }
 }
 
 fn to_device_error(e: FsError) -> DeviceError {
@@ -371,6 +400,7 @@ impl LoopBlock {
             state: Mutex::new(None),
             block_size: AtomicUsize::new(SECTOR),
             users: AtomicUsize::new(0),
+            openers: AtomicUsize::new(0),
             stats: IoStats::new(),
         }
     }
@@ -392,6 +422,18 @@ impl LoopBlock {
             .lock()
             .as_ref()
             .is_some_and(|b| b.flags & LO_FLAGS_READ_ONLY != 0)
+    }
+
+    /// Discard `len` bytes from byte `start` of the device, a range its
+    /// node has checked: a hole punched in the backing file
+    /// (`lo_fallocate` with `FALLOC_FL_PUNCH_HOLE`), its cached pages
+    /// with it. A backing file that cannot punch has no discard
+    /// (EOPNOTSUPP).
+    pub fn discard(&self, start: u64, len: u64) -> LxResult {
+        let b = self.snapshot().ok_or(LxError::ENXIO)?;
+        let at = b.offset.checked_add(start).ok_or(LxError::EINVAL)?;
+        super::file::writeback::punch_cached(&b.file.inode, at as usize, len as usize)
+            .unwrap_or(Err(LxError::EOPNOTSUPP))
     }
 
     /// The backing file's path, for `/sys/block/loopN/loop/backing_file`.
@@ -466,7 +508,29 @@ impl LoopBlock {
             init: info.init,
         });
         self.block_size.store(block_size, Ordering::Release);
+        drop(st);
+        self.changed();
         Ok(())
+    }
+
+    /// The `change` uevent of the disk, which `loop_configure` and
+    /// `__loop_clr_fd` send (`kobject_uevent(.., KOBJ_CHANGE)`): udev, and
+    /// LTP uevent01, learn the device got or lost its file from it.
+    fn changed(&self) {
+        let devpath = alloc::format!("/devices/virtual/block/loop{}", self.index);
+        let minor = alloc::format!("{}", self.index);
+        let devname = alloc::format!("/dev/loop{}", self.index);
+        crate::net::uevent::broadcast(&crate::net::uevent::Uevent {
+            action: "change",
+            devpath: &devpath,
+            props: &[
+                ("SUBSYSTEM", "block"),
+                ("MAJOR", "7"),
+                ("MINOR", &minor),
+                ("DEVNAME", &devname),
+                ("DEVTYPE", "disk"),
+            ],
+        });
     }
 
     /// Whether the backing `inode` is this device, directly or through
@@ -511,6 +575,7 @@ impl LoopBlock {
         if let Some(f) = file {
             let _ = f.inode.sync_all();
         }
+        self.changed();
         Ok(())
     }
 
@@ -690,7 +755,10 @@ impl LoopBlock {
             .lock()
             .as_ref()
             .is_some_and(|b| b.flags & LO_FLAGS_AUTOCLEAR != 0);
-        if autoclear && self.users.load(Ordering::Acquire) == 0 {
+        if autoclear
+            && self.users.load(Ordering::Acquire) == 0
+            && self.openers.load(Ordering::Acquire) == 0
+        {
             let _ = self.clear();
         }
     }

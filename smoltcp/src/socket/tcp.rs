@@ -1892,6 +1892,27 @@ impl<'a> TcpSocket<'a> {
             }
         }
 
+        // What was sent and is not acknowledged yet keeps a retransmit
+        // timer. The state changes above put the timer to idle on any ACK
+        // that moved, as if everything had been acknowledged: after an ACK
+        // of the data but not of the FIN (a FIN the peer disregarded,
+        // having lost a segment before it), or of only part of the data,
+        // nothing was ever sent again, and the peer never saw the end.
+        if self.remote_last_seq != self.local_seq_no
+            && !self.timer.is_retransmit()
+            && matches!(
+                self.state,
+                State::Established
+                    | State::FinWait1
+                    | State::Closing
+                    | State::CloseWait
+                    | State::LastAck
+            )
+        {
+            self.timer
+                .set_for_retransmit(cx.now, self.rtte.retransmission_timeout());
+        }
+
         let payload_len = repr.payload.len();
         if payload_len == 0 {
             return Ok(None);
@@ -4483,7 +4504,11 @@ mod test {
             }
         );
         assert_eq!(s.state, State::Closing);
-        sanity!(s, socket_closing());
+        // Our FIN is not acknowledged yet: it may have to go again.
+        assert!(s.timer.is_retransmit());
+        let mut closing = socket_closing();
+        closing.timer = s.timer;
+        sanity!(s, closing);
     }
 
     #[test]
@@ -5514,6 +5539,69 @@ mod test {
             seq_number: LOCAL_SEQ + 1 + 6 + 6,
             ack_number: Some(REMOTE_SEQ + 1),
             payload:    &b"ABCDEF"[..],
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
+    fn test_fin_wait_1_retransmit_fin_after_ack_of_data_only() {
+        // The peer lost a segment before the one with the FIN, so it
+        // disregarded the FIN; the segment, sent again, is acknowledged,
+        // and the FIN must still go again.
+        let mut s = socket_established();
+        s.send_slice(b"abcdef").unwrap();
+        s.close();
+        recv!(s, time 1000, Ok(TcpRepr {
+            control:    TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 1005, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        assert_eq!(s.state, State::FinWait1);
+        recv!(s, time 1010, Err(Error::Exhausted));
+        recv!(s, time 3000, Ok(TcpRepr {
+            control:    TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        }));
+    }
+
+    #[test]
+    fn test_established_retransmit_after_partial_ack() {
+        // Two segments out, the first acknowledged and the second lost:
+        // nothing more to send, and the second still goes again.
+        let mut s = socket_established();
+        s.remote_mss = 6;
+        s.send_slice(b"abcdef123456").unwrap();
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"abcdef"[..],
+            ..RECV_TEMPL
+        }));
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"123456"[..],
+            ..RECV_TEMPL
+        }));
+        send!(s, time 1005, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1 + 6),
+            ..SEND_TEMPL
+        });
+        recv!(s, time 1010, Err(Error::Exhausted));
+        recv!(s, time 3000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + 6,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload:    &b"123456"[..],
             ..RECV_TEMPL
         }));
     }

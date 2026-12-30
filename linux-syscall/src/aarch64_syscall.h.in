@@ -304,3 +304,4 @@
 #define __NR_landlock_restrict_self	446
 #define __NR_fchmodat2		452
 #define __NR_mseal		462
+#define __NR_open_tree_attr	467

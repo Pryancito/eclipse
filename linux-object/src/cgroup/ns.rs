@@ -39,7 +39,11 @@ pub fn root_of(inum: u64) -> Arc<Cgroup> {
     if inum == CGROUP_INIT_INUM {
         return root();
     }
-    TABLE.lock().get(&inum).map(|n| n.root.clone()).unwrap_or_else(root)
+    TABLE
+        .lock()
+        .get(&inum)
+        .map(|n| n.root.clone())
+        .unwrap_or_else(root)
 }
 
 /// The user namespace owning namespace `inum`.

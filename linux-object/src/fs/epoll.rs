@@ -235,6 +235,25 @@ fn edge_step_rearm(
     now: core::time::Duration,
     rearm: bool,
 ) -> (bool, EdgeState) {
+    // A file whose counter sees every edge it has (`rearm` off) has had
+    // none while the counter stands, whatever its level does now: a bit
+    // that rose without a publication rose on no wait queue the entry is
+    // on (a `/dev/fuse` file attached to its connection after the entry
+    // was taken, which Linux's entry never hears of).
+    if !rearm {
+        if let Some(p) = prev {
+            if p.seq == seq {
+                return (
+                    false,
+                    EdgeState {
+                        seq,
+                        quiet: p.quiet & ready,
+                        since: p.since,
+                    },
+                );
+            }
+        }
+    }
     let quiet = match prev {
         Some(p) if p.seq == seq && (!rearm || now.saturating_sub(p.since) < EDGE_REARM) => {
             p.quiet & ready
@@ -1004,6 +1023,48 @@ impl FileLike for Epoll {
         crate::sync::ReadinessSub::try_new(move || drop(subs))
     }
 
+    /// What a watched file publishes, while its entry asks for it, tells `l`
+    /// the epoll is readable, in the publisher's context: an io_uring poll of
+    /// an epoll then completes where the event happens (`ep_poll_callback`
+    /// waking the epoll's own waiters). `None` when an entry cannot be
+    /// covered so (edge-triggered, or a file with no listeners): the caller
+    /// waits the ordinary way instead.
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        if !events.intersects(EPOLL_READABLE) {
+            return None;
+        }
+        let entries: Vec<(EpollEvent, Arc<dyn FileLike>)> =
+            self.inner.lock().interest_list.values().cloned().collect();
+        let mut subs: Vec<crate::sync::ReadinessSub> = Vec::new();
+        subs.try_reserve_exact(entries.len()).ok()?;
+        for (event, file) in entries {
+            if event.events & EPOLLET != 0 {
+                return None;
+            }
+            let interest = PollEvents::from_bits_truncate(event.events as u16);
+            if interest.is_empty() {
+                continue;
+            }
+            let mask = super::poll_events_to_bus_mask(interest)
+                | crate::sync::Event::ERROR
+                | crate::sync::Event::CLOSED;
+            let l = l.clone();
+            let fwd: crate::sync::Listener = Arc::new(move |set, _new| {
+                if set.intersects(mask) {
+                    l(crate::sync::Event::READABLE, crate::sync::Event::READABLE)
+                } else {
+                    false
+                }
+            });
+            subs.push(file.listen_events(interest, fwd)?);
+        }
+        crate::sync::ReadinessSub::try_new(move || drop(subs))
+    }
+
     /// An epoll fd counts as an input device when anything it watches is one.
     ///
     /// `libinput_get_fd` returns libinput's own epoll fd, and that is what a
@@ -1267,6 +1328,11 @@ impl Epoll {
                 let mut ready = ready_events(event.events, &status);
                 if event.events & PollEvents::RDHUP.bits() as u32 != 0 && file.read_hangup() {
                     ready |= PollEvents::RDHUP.bits() as u32;
+                }
+                // Urgent data, a pty packet's status, a changed cgroup file
+                // or mount table (`mounts_poll`): asked for by name only.
+                if event.events & PollEvents::PRI.bits() as u32 != 0 && file.urgent() {
+                    ready |= PollEvents::PRI.bits() as u32;
                 }
                 if !edge_triggered {
                     // Armed only when the poll found nothing, since only a
@@ -2982,6 +3048,13 @@ mod edge_trigger_tests {
         let (report, st) = edge_step_rearm(Some(st), 4, IN, T0 + EDGE_REARM * 40, false);
         assert!(!report, "a counter that sees every edge needs no insurance");
         let (report, _) = edge_step_rearm(Some(st), 5, IN, T0 + EDGE_REARM * 40, false);
+        assert!(report);
+        // With the counter standing, a bit that rises is no edge either.
+        let err = PollEvents::ERR.bits() as u32;
+        let (_, st) = edge_step_rearm(None, 4, err, T0, false);
+        let (report, _) = edge_step_rearm(Some(st), 4, err | IN, T0, false);
+        assert!(!report);
+        let (report, _) = edge_step_rearm(Some(st), 5, IN, T0, false);
         assert!(report);
     }
 

@@ -96,6 +96,19 @@ pub fn klog_emit(priority: u8, msg: &str) {
     };
     let f: fn(u8, &str) = unsafe { core::mem::transmute(p) };
     f(priority, msg);
+    if let Some(t) = klog_slot(KLOG_TAP_FN.load(Ordering::SeqCst)) {
+        let t: fn(u8, &str) = unsafe { core::mem::transmute(t) };
+        t(priority, msg);
+    }
+}
+
+static KLOG_TAP_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// A second reader of every [`klog_emit`] line: the record log of
+/// `/dev/kmsg`. It may be called in an interrupt, so it must not allocate
+/// or sleep.
+pub fn klog_set_tap(tap: fn(u8, &str)) {
+    KLOG_TAP_FN.store(tap as usize, Ordering::SeqCst);
 }
 
 struct SerialWriter;

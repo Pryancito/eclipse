@@ -318,7 +318,7 @@ fn a_listener_s_peer_credentials_are_its_own() {
                 SOL_SOCKET,
                 SO_PEERCRED,
                 (cred.as_mut_ptr() as usize).into(),
-                (&mut len as *mut u32 as usize).into(),
+                UserInOutPtr::<u32>::from(&mut len as *mut u32 as usize),
             )
             .unwrap();
             cred

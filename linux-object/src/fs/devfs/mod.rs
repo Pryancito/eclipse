@@ -1,5 +1,6 @@
 pub mod blockdev;
 pub mod blockhotplug;
+pub mod btrfs_control;
 pub mod drm;
 pub mod drm_scheme;
 pub mod drm_trail;
@@ -17,6 +18,7 @@ pub mod nvidia;
 /// (`nvidia.uvm`). x86_64 only, for the same reason.
 #[cfg(target_arch = "x86_64")]
 pub mod nvidia_uvm;
+pub mod nvme;
 pub mod pty;
 mod random;
 /// `/dev` nodes that a process serves (`eclipse_dev_serve`).

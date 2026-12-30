@@ -87,6 +87,42 @@ fn deliver(
 /// to it, an input pipe is only peeked and then `consume`d by the delivered
 /// count, and an input file's position -- `*off_in` or the fd's own -- ends at
 /// the byte after the last one delivered.
+/// `splice` between two files an io_uring request holds, with the offsets
+/// as values (`-1` is none): what `IORING_OP_SPLICE` carries out.
+pub(super) async fn splice_files(
+    file_in: &Arc<dyn FileLike>,
+    off_in: Option<i64>,
+    file_out: &Arc<dyn FileLike>,
+    off_out: Option<i64>,
+    len: usize,
+    flags: usize,
+) -> SysResult {
+    if flags & !SPLICE_FLAGS_ALL != 0 {
+        return Err(LxError::EINVAL);
+    }
+    let in_is_pipe = pipe_inode(file_in).is_some();
+    let out_is_pipe = pipe_inode(file_out).is_some();
+    if !in_is_pipe && !out_is_pipe {
+        return Err(LxError::EINVAL);
+    }
+    if (in_is_pipe && off_in.is_some()) || (out_is_pipe && off_out.is_some()) {
+        return Err(LxError::ESPIPE);
+    }
+    if off_in.is_some_and(|o| o < 0) || off_out.is_some_and(|o| o < 0) {
+        return Err(LxError::EINVAL);
+    }
+    let s = splice_bytes(
+        file_in,
+        off_in,
+        file_out,
+        off_out,
+        len,
+        flags & SPLICE_F_NONBLOCK != 0,
+    )
+    .await?;
+    Ok(s.moved)
+}
+
 pub(super) async fn splice_bytes(
     file_in: &Arc<dyn FileLike>,
     off_in: Option<i64>,

@@ -127,14 +127,14 @@ fn watermark(total: usize) -> usize {
 /// userspace may not take ([`crate::memory::frame_reserve`]). A machine
 /// sitting on its reserve is short, even though that RAM reads as free.
 fn low_line(total: usize) -> usize {
-    watermark(total) + crate::memory::reserve_for(total)
+    watermark(total) + crate::memory::tuned_reserve_for(total)
 }
 
 /// Free bytes under which a pass that freed nothing kills: a fifth of the
 /// watermark, above the reserve. User allocations stop at the reserve, so the
 /// victim has to be picked while the kernel still has it.
 fn oom_line(total: usize) -> usize {
-    watermark(total) / OOM_WATERMARK_DIV + crate::memory::reserve_for(total)
+    watermark(total) / OOM_WATERMARK_DIV + crate::memory::tuned_reserve_for(total)
 }
 
 /// Bytes the worker should ask for, given what the allocator reports.

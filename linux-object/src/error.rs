@@ -150,6 +150,9 @@ pub enum LxError {
     ENETDOWN = 100,
     /// Network is unreachable
     ENETUNREACH = 101,
+    /// Software caused connection abort -- a FUSE request whose server
+    /// went away while it was out.
+    ECONNABORTED = 103,
     /// Connection reset by peer
     ECONNRESET = 104,
     /// No buffer space available
@@ -181,6 +184,18 @@ pub enum LxError {
     /// Required key not available -- an encrypted file or directory whose
     /// key has not been added (fscrypt).
     ENOKEY = 126,
+    /// Operation canceled -- an io_uring request that was cancelled, or
+    /// whose link failed before it.
+    ECANCELED = 125,
+    /// Owner died -- an io_uring with `IORING_SETUP_SQPOLL` whose SQ thread
+    /// is gone.
+    EOWNERDEAD = 130,
+    /// Key has expired
+    EKEYEXPIRED = 127,
+    /// Key has been revoked
+    EKEYREVOKED = 128,
+    /// Key was rejected by service
+    EKEYREJECTED = 129,
     /// Operation already in progress
     EALREADY = 114,
     /// Stale file handle -- the handle was valid and the object it named is
@@ -191,6 +206,10 @@ pub enum LxError {
     /// Quota exceeded -- the server's limit for this user, not the
     /// filesystem's for everyone, which is `ENOSPC`.
     EDQUOT = 122,
+    /// Bad message -- a signature or certificate that does not parse.
+    EBADMSG = 74,
+    /// Package not installed -- an algorithm the kernel has no code for.
+    ENOPKG = 65,
 }
 
 impl LxError {
@@ -260,6 +279,7 @@ impl LxError {
             97 => EAFNOSUPPORT,
             100 => ENETDOWN,
             101 => ENETUNREACH,
+            103 => ECONNABORTED,
             104 => ECONNRESET,
             105 => ENOBUFS,
             106 => EISCONN,
@@ -274,9 +294,16 @@ impl LxError {
             89 => EDESTADDRREQ,
             90 => EMSGSIZE,
             126 => ENOKEY,
+            125 => ECANCELED,
+            130 => EOWNERDEAD,
+            127 => EKEYEXPIRED,
+            128 => EKEYREVOKED,
+            129 => EKEYREJECTED,
             114 => EALREADY,
             116 => ESTALE,
             122 => EDQUOT,
+            74 => EBADMSG,
+            65 => ENOPKG,
             _ => EIO,
         }
     }
@@ -347,6 +374,7 @@ impl fmt::Display for LxError {
             EAFNOSUPPORT => "Address family not supported by protocol",
             ENETDOWN => "Network is down",
             ENETUNREACH => "Network is unreachable",
+            ECONNABORTED => "Software caused connection abort",
             ECONNRESET => "Connection reset by peer",
             ENOBUFS => "No buffer space available",
             EISCONN => "Transport endpoint is already connected",
@@ -362,9 +390,16 @@ impl fmt::Display for LxError {
             EMSGSIZE => "Message too long",
             EALREADY => "Operation already in progress",
             ENOKEY => "Required key not available",
+            ECANCELED => "Operation canceled",
+            EOWNERDEAD => "Owner died",
+            EKEYEXPIRED => "Key has expired",
+            EKEYREVOKED => "Key has been revoked",
+            EKEYREJECTED => "Key was rejected by service",
             EREMOTE => "Object is remote",
             ESTALE => "Stale file handle",
             EDQUOT => "Quota exceeded",
+            EBADMSG => "Bad message",
+            ENOPKG => "Package not installed",
             _ => "Unknown error",
         };
         write!(f, "{}", explain)
@@ -472,6 +507,9 @@ impl From<&FsError> for LxError {
             FsError::StaleHandle => LxError::ESTALE,
             FsError::ProtocolNotAvailable => LxError::ENOPROTOOPT,
             FsError::NoSuchProcess => LxError::ESRCH,
+            FsError::ValueOverflow => LxError::EOVERFLOW,
+            FsError::Errno(n) => LxError::from_errno(*n),
+            FsError::QuotaExceeded => LxError::EDQUOT,
         }
     }
 }
@@ -510,7 +548,7 @@ mod errno_tests {
     /// difference between a socket that is connected and one that is not --
     /// passed every test of `linux-object` and of `linux-syscall`. So did
     /// swapping `EADDRINUSE` with `EADDRNOTAVAIL`.
-    const EVERY_ERRNO: [(LxError, isize); 78] = [
+    const EVERY_ERRNO: [(LxError, isize); 86] = [
         (LxError::EUNDEF, 0),
         (LxError::EPERM, 1),
         (LxError::ENOENT, 2),
@@ -576,6 +614,7 @@ mod errno_tests {
         (LxError::EADDRNOTAVAIL, 99),
         (LxError::ENETDOWN, 100),
         (LxError::ENETUNREACH, 101),
+        (LxError::ECONNABORTED, 103),
         (LxError::ECONNRESET, 104),
         (LxError::ENOBUFS, 105),
         (LxError::EISCONN, 106),
@@ -589,6 +628,13 @@ mod errno_tests {
         (LxError::ESTALE, 116),
         (LxError::EDQUOT, 122),
         (LxError::ENOKEY, 126),
+        (LxError::ECANCELED, 125),
+        (LxError::EOWNERDEAD, 130),
+        (LxError::EKEYEXPIRED, 127),
+        (LxError::EKEYREVOKED, 128),
+        (LxError::EBADMSG, 74),
+        (LxError::ENOPKG, 65),
+        (LxError::EKEYREJECTED, 129),
     ];
 
     #[test]
@@ -673,6 +719,7 @@ mod errno_tests {
                 | LxError::EADDRNOTAVAIL
                 | LxError::ENETDOWN
                 | LxError::ENETUNREACH
+                | LxError::ECONNABORTED
                 | LxError::ECONNRESET
                 | LxError::ENOBUFS
                 | LxError::EISCONN
@@ -685,13 +732,20 @@ mod errno_tests {
                 | LxError::EINPROGRESS
                 | LxError::ESTALE
                 | LxError::EDQUOT
-                | LxError::ENOKEY => true,
+                | LxError::ENOKEY
+                | LxError::ECANCELED
+                | LxError::EOWNERDEAD
+                | LxError::EKEYEXPIRED
+                | LxError::EKEYREVOKED
+                | LxError::EBADMSG
+                | LxError::ENOPKG
+                | LxError::EKEYREJECTED => true,
             };
             assert!(named, "{:?}", err);
         }
         assert_eq!(
             EVERY_ERRNO.len(),
-            78,
+            86,
             "an error was added to EVERY_ERRNO without a number of its own"
         );
     }
@@ -746,6 +800,7 @@ mod errno_tests {
             (FsError::OutOfRange, LxError::ERANGE),
             (FsError::ProtocolNotAvailable, LxError::ENOPROTOOPT),
             (FsError::NoSuchProcess, LxError::ESRCH),
+            (FsError::QuotaExceeded, LxError::EDQUOT),
         ] {
             let name = alloc::format!("{:?}", fs);
             // Both impls, on the same value: the borrowing one is what an

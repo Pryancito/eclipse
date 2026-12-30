@@ -186,6 +186,17 @@ pub fn map_unrecorded(payload: &mut [u8], caller: &Caller, why: NV_STATUS) {
     }
 }
 
+/// Bytes of the kernel heap the RM in the kernel holds
+/// (`nvidia_rm_sys::os_interface::rm_heap_bytes`): what no process is
+/// charged for. 0 while a process serves the RM, whose bookkeeping is in
+/// that process's memory.
+pub fn rm_heap_bytes() -> usize {
+    if remote::served().is_some() {
+        return 0;
+    }
+    nvidia_rm_sys::os_interface::rm_heap_bytes()
+}
+
 /// `nvidia_rm_sys::frontend::release`. With no RM core no client was ever
 /// filed under anything, and no OS event registered (the kernel refuses
 /// ALLOC_OS_EVENT then), and the RM must not be entered to find that out.

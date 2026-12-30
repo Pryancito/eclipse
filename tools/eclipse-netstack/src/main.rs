@@ -1,5 +1,5 @@
 //! `eclipse-netstack N ADDR/PREFIX[,GATEWAY] [driver=process|card=kernel|card=e1000e]`
-//! or `eclipse-netstack N dhcp [driver=process|card=kernel|card=e1000e]`: a network
+//! or `eclipse-netstack N dhcp|none [driver=process|card=kernel|card=e1000e]`: a network
 //! stack for virtio network card `N`, in this process, with the address
 //! `ADDR` or the one a DHCP server leases it. What is not for the card's network goes to the
 //! gateway, the one written or the lease's. When the machine's network
@@ -120,7 +120,7 @@ use udrivers::{e1000e, genet, macb, pcnet, sunxi};
 
 const NAME: &str = "eclipse-netstack";
 const USAGE: &str =
-    "usage: eclipse-netstack N ADDR/PREFIX[,GATEWAY]|dhcp [driver=process|card=kernel|card=e1000e|card=pcnet|card=genet|card=macb|card=sunxi-gmac]";
+    "usage: eclipse-netstack N ADDR/PREFIX[,GATEWAY]|dhcp|none [driver=process|card=kernel|card=e1000e|card=pcnet|card=genet|card=macb|card=sunxi-gmac]";
 /// The word that asks for the card's driver in a process of its own.
 const APART: &str = "driver=process";
 /// The word for a card the kernel drives and lends, in place of a virtio
@@ -2349,7 +2349,12 @@ fn publish(host: &Host) {
         fields.push(("driver_starts", starts.to_string()));
     }
     let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    status::publish(&format!("stack.{device}"), &fields);
+    // The stack of a network namespace the kernel started has a file of
+    // its own, beside the machine's.
+    match std::env::var("ECLIPSE_NETNS") {
+        Ok(ns) => status::publish(&format!("stack.{device}.netns-{ns}"), &fields),
+        Err(_) => status::publish(&format!("stack.{device}"), &fields),
+    }
 }
 
 #[cfg(test)]

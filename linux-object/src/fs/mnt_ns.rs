@@ -13,17 +13,14 @@
 //!
 //! What is not here yet, and what it means:
 //!
-//! * Propagation. Every namespace's mounts are private: a mount made in the
-//!   initial namespace after a copy is not seen in the copy, as if every
-//!   mount were `MS_PRIVATE`. `MS_SHARED`, `MS_SLAVE` and `MS_PRIVATE` are
-//!   accepted and change nothing (bubblewrap marks `/` slave and its old root
-//!   private, and asks for nothing that needs a peer).
+//! * Propagation is in [`super::propagation`]: every mount is private until
+//!   it is made shared, and a copy of a shared one is its peer.
 //! * Filesystems served by a process (FAT, NFS, served btrfs and EclipseFS)
 //!   are mounted in the initial namespace only: their mount helper is a
 //!   process of its own, in its own namespace. In another one they are
 //!   `EPERM`.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,6 +53,10 @@ pub struct MountNamespace {
     /// `None` for the initial namespace, whose tree and table are the
     /// kernel's ([`mount_ops::vfs_root`], [`MOUNT_TABLE`]).
     own: Option<Own>,
+    /// For an anonymous one ([`Self::anonymous`]): the namespace of whoever
+    /// made it, the only one that may copy from it or put it somewhere
+    /// (`is_mounted`, `check_mnt` of its `mnt_ns->seq_origin`).
+    origin: Option<Weak<MountNamespace>>,
 }
 
 /// The tree and table of a namespace that is not the initial one.
@@ -70,7 +71,26 @@ lazy_static! {
         inum: INIT_INUM,
         user_ns: UserNamespace::initial(),
         own: None,
+        origin: None,
     });
+    /// Every namespace but the initial one that may still be alive: where a
+    /// mount propagates to (see [`super::propagation`]).
+    static ref OTHERS: Mutex<Vec<Weak<MountNamespace>>> = Mutex::new(Vec::new());
+}
+
+/// Every mount namespace alive, the initial one first.
+pub(crate) fn all() -> Vec<Arc<MountNamespace>> {
+    let mut out = Vec::new();
+    out.push(MountNamespace::initial());
+    let mut others = OTHERS.lock();
+    others.retain(|w| match w.upgrade() {
+        Some(ns) => {
+            out.push(ns);
+            true
+        }
+        None => false,
+    });
+    out
 }
 
 impl MountNamespace {
@@ -133,6 +153,38 @@ impl MountNamespace {
         }
     }
 
+    /// An empty namespace of `user_ns` that no process is in and nobody
+    /// finds: a directory of nothing for a mount to be made on, and taken
+    /// away from again ([`mount_ops::build_detached`]). What `fsmount(2)`
+    /// makes lives in one like it (Linux's anonymous namespace) until
+    /// `move_mount` puts it somewhere.
+    pub(crate) fn anonymous(
+        user_ns: Arc<UserNamespace>,
+        origin: &Arc<MountNamespace>,
+    ) -> Arc<Self> {
+        let base = rcore_fs_mountfs::MountFS::new(rcore_fs_ramfs::RamFS::new());
+        Arc::new(MountNamespace {
+            inum: NEXT_INUM.fetch_add(1, Ordering::Relaxed),
+            user_ns,
+            own: Some(Own {
+                root: RwLock::new(base.mountpoint_root_inode()),
+                table: Mutex::new(Vec::new()),
+            }),
+            origin: Some(Arc::downgrade(origin)),
+        })
+    }
+
+    /// Whether it is an anonymous one: a tree nobody is in, of a mount
+    /// made or copied and not put anywhere yet.
+    pub fn is_anonymous(&self) -> bool {
+        self.origin.is_some()
+    }
+
+    /// The namespace an anonymous one was made from, while it lives.
+    pub(crate) fn origin(&self) -> Option<Arc<MountNamespace>> {
+        self.origin.as_ref()?.upgrade()
+    }
+
     /// A namespace of its own with a copy of this one's mounts, as
     /// `copy_mnt_ns` makes it, and how a node of this one's tree is found in
     /// the copy ([`TreeCopy::translate`]): the root and working directory of
@@ -178,8 +230,22 @@ impl MountNamespace {
                 root: RwLock::new(new_root),
                 table: Mutex::new(table),
             }),
+            origin: None,
         });
+        OTHERS.lock().push(Arc::downgrade(&ns));
         Ok(NsCopy { ns, map })
+    }
+}
+
+impl Drop for MountNamespace {
+    /// The last process in it is gone (`put_mnt_ns`): its mounts go, and
+    /// with them what they held, such as a network namespace bound to a
+    /// file in it (`ip netns exec` copies `/run/netns`).
+    fn drop(&mut self) {
+        if let Some(own) = &self.own {
+            own.table.lock().clear();
+            own.root.read().vfs().top().dismantle();
+        }
     }
 }
 
@@ -190,6 +256,14 @@ impl MountNamespace {
 pub struct NsCopy {
     pub(crate) ns: Arc<MountNamespace>,
     pub(crate) map: TreeCopy,
+}
+
+impl NsCopy {
+    /// The copy itself, for a process to join whole
+    /// ([`crate::process::LinuxProcess::join_mnt_ns`]).
+    pub fn into_namespace(self) -> Arc<MountNamespace> {
+        self.ns
+    }
 }
 
 /// The table of a copied namespace: every line again, with a number of its

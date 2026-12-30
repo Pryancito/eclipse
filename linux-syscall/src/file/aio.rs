@@ -37,6 +37,18 @@ const CMD_PREADV: u16 = 7;
 const CMD_PWRITEV: u16 = 8;
 /// `IOCB_FLAG_RESFD`, `IOCB_FLAG_IOPRIO`.
 const FLAG_RESFD: u32 = 1;
+/// `RWF_NOWAIT`.
+const RWF_NOWAIT: u32 = 0x8;
+/// Where `aio_key` sits in a `struct iocb`: after `aio_data`.
+const IOCB_KEY_OFFSET: usize = 8;
+
+/// What a stream must be ready for so an `opcode` does not wait.
+fn stream_events(opcode: u16) -> PollEvents {
+    match opcode {
+        CMD_PREAD | CMD_PREADV => PollEvents::IN,
+        _ => PollEvents::OUT,
+    }
+}
 const FLAG_IOPRIO: u32 = 2;
 
 /// `struct iocb`, as the x86_64/aarch64/riscv64 ABI lays it out (little
@@ -97,6 +109,11 @@ impl Syscall<'_> {
         if old != 0 || nr_events == 0 {
             return Err(LxError::EINVAL);
         }
+        // `ioctx_alloc`: more events than a ring of 256 MiB holds is a bad
+        // argument, not a limit reached (LTP io_setup02 asks with -1).
+        if nr_events > 0x1000_0000 / 32 {
+            return Err(LxError::EINVAL);
+        }
         let nr = nr_events as usize;
         if nr > AIO_MAX_NR {
             return Err(LxError::EAGAIN);
@@ -123,8 +140,24 @@ impl Syscall<'_> {
         let vmar = proc.vmar();
         let vmo = zircon_object::vm::VmObject::new_paged(pages(len));
         let flags = zircon_object::vm::MMUFlags::READ | zircon_object::vm::MMUFlags::USER;
+        // Where `mmap` would put it: never below `mmap_min_addr`. Placed by
+        // the VMAR's own first fit from 0, a static binary's ring landed at
+        // address 0, and `io_setup` handed back the context id 0, which is
+        // the one every program uses for "no context" (LTP io_submit03).
         let addr = vmar
-            .map(None, vmo, 0, len, flags)
+            .map_ext_within(
+                None,
+                vmo,
+                0,
+                len,
+                flags,
+                flags,
+                false,
+                false,
+                false,
+                crate::vm::MMAP_MIN_ADDR,
+                self.task_max(),
+            )
             .map_err(|_| LxError::ENOMEM)?;
         Ok(addr)
     }
@@ -141,11 +174,15 @@ impl Syscall<'_> {
 
     /// `io_cancel(ctx, iocb, result)`: every request here is finished when
     /// `io_submit` returns, so none is ever there to cancel.
+    ///
+    /// The request's key is read first, as `io_cancel` does with `get_user`
+    /// before it looks the context up: a bad `iocb` is `EFAULT` whatever the
+    /// context (LTP io_cancel01).
     pub fn sys_io_cancel(&self, ctx: usize, iocb: usize, _result: usize) -> SysResult {
+        let _ = UserInPtr::<u32>::from(iocb.wrapping_add(IOCB_KEY_OFFSET)).read()?;
         if self.linux_process().aio().get(ctx).is_none() {
             return Err(LxError::EINVAL);
         }
-        let _ = UserInPtr::<u64>::from(iocb).read()?;
         Err(LxError::EINVAL)
     }
 
@@ -188,8 +225,42 @@ impl Syscall<'_> {
             None
         };
         let fd: FileDesc = (cb.fildes as usize).into();
-        proc.get_file_like(fd)?;
+        let file = proc.get_file_like(fd)?;
+        // A pipe or a socket has no offset: `aio_read`/`aio_write` go to its
+        // `read_iter`/`write_iter` at the stream's head, and `RWF_NOWAIT`
+        // completes with `EAGAIN` what would wait (LTP io_submit04).
+        let stream = self.is_stream(&file);
+        let nowait = cb.rw_flags & RWF_NOWAIT != 0;
+        let would_wait = |opcode| {
+            !file
+                .poll(stream_events(opcode))
+                .is_ok_and(|s| match opcode {
+                    CMD_PREAD | CMD_PREADV => s.read || s.hangup || s.error,
+                    _ => s.write || s.error,
+                })
+        };
         let res = match cb.opcode {
+            CMD_PREAD | CMD_PREADV | CMD_PWRITE | CMD_PWRITEV
+                if stream && nowait && would_wait(cb.opcode) =>
+            {
+                Err(LxError::EAGAIN)
+            }
+            CMD_PREAD if stream => {
+                self.sys_read(fd, (cb.buf as usize).into(), cb.nbytes as usize)
+                    .await
+            }
+            CMD_PWRITE if stream => {
+                self.sys_write(fd, (cb.buf as usize).into(), cb.nbytes as usize)
+                    .await
+            }
+            CMD_PREADV if stream => {
+                self.sys_readv(fd, (cb.buf as usize).into(), cb.nbytes as usize)
+                    .await
+            }
+            CMD_PWRITEV if stream => {
+                self.sys_writev(fd, (cb.buf as usize).into(), cb.nbytes as usize)
+                    .await
+            }
             CMD_PREAD => {
                 self.sys_pread(
                     fd,

@@ -72,6 +72,9 @@ impl FileSystem for FlaggedFs {
             fn sync(&self) -> Result<()>;
             fn info(&self) -> FsInfo;
             fn updates_atime(&self) -> bool;
+            fn shutdown(&self, flags: u32) -> Result<()>;
+            fn is_shut_down(&self) -> bool;
+            fn make_writable(&self) -> Result<()>;
         }
     }
 
@@ -107,6 +110,42 @@ pub(crate) fn copy_with_own_state(fs: &Arc<dyn FileSystem>) -> Option<OwnStateCo
     Some((copy, old, new))
 }
 
+/// The state of the mount `fs` is, if it is a flagged one.
+pub(crate) fn state_of(fs: &Arc<dyn FileSystem>) -> Option<Arc<MountState>> {
+    let flagged = fs.as_any_ref()?.downcast_ref::<FlaggedFs>()?;
+    Some(flagged.root.state.clone())
+}
+
+/// The inode a flagged inode wraps (`None` for any other inode).
+pub(crate) fn inner_of(inode: &Arc<dyn INode>) -> Option<Arc<dyn INode>> {
+    let flagged = (&**inode as &dyn Any).downcast_ref::<FlaggedINode>()?;
+    Some(flagged.inner.clone())
+}
+
+/// The filesystem under every flagged wrapper of `fs` (a bind wraps the
+/// mount it binds), and whether one of them is idmapped.
+pub(crate) fn unwrap_chain(fs: &Arc<dyn FileSystem>) -> (Arc<dyn FileSystem>, bool) {
+    let mut fs = fs.clone();
+    let mut idmapped = false;
+    loop {
+        let inner = match fs.as_any_ref().and_then(|a| a.downcast_ref::<FlaggedFs>()) {
+            Some(flagged) => {
+                idmapped |= flagged.root.state.is_idmapped();
+                flagged.inner.clone()
+            }
+            None => return (fs, idmapped),
+        };
+        fs = inner;
+    }
+}
+
+/// The inode `inode` wraps, when it is one of a flagged mount.
+pub(super) fn inner_inode(inode: &Arc<dyn INode>) -> Option<Arc<dyn INode>> {
+    inode
+        .downcast_ref::<FlaggedINode>()
+        .map(|f| f.inner.clone())
+}
+
 struct FlaggedINode {
     inner: Arc<dyn INode>,
     state: Arc<MountState>,
@@ -116,12 +155,31 @@ struct FlaggedINode {
     fs: Weak<FlaggedFs>,
 }
 
+/// The filesystem under a mount's wrapper, for one that is wrapped.
+pub(crate) fn inner_fs(fs: &Arc<dyn FileSystem>) -> Option<Arc<dyn FileSystem>> {
+    let flagged = fs.as_any_ref()?.downcast_ref::<FlaggedFs>()?;
+    Some(flagged.inner.clone())
+}
+
 impl FlaggedINode {
     fn check_write(&self) -> Result<()> {
         if self.state.is_read_only() {
             return Err(ro_err());
         }
+        // A frozen filesystem holds the change (`sb_start_write`).
+        if let Some(fs) = self.fs.upgrade() {
+            super::freeze::may_change(Arc::as_ptr(&fs.inner) as *const () as usize)?;
+        }
         Ok(())
+    }
+
+    /// `may_create`'s `fsuidgid_has_mapping`: on an idmapped mount a new
+    /// file needs an owner the mount can store.
+    fn check_caller_mapped(&self) -> Result<()> {
+        match self.state.idmap() {
+            Some(map) if !map.maps_caller() => Err(FsError::ValueOverflow),
+            _ => Ok(()),
+        }
     }
 
     fn wrap(&self, inode: Arc<dyn INode>) -> Arc<dyn INode> {
@@ -152,14 +210,9 @@ impl INode for FlaggedINode {
             // the descriptor (`File::read`): forwarded so it reaches the
             // filesystem through a bind.
             fn read_at_atime(&self, offset: usize, buf: &mut [u8], atime: AtimeMode) -> Result<usize>;
-            fn metadata(&self) -> Result<Metadata>;
             fn sync_all(&self) -> Result<()>;
             fn sync_data(&self) -> Result<()>;
             fn get_entry(&self, id: usize) -> Result<alloc::string::String>;
-            fn get_entry_with_metadata(
-                &self,
-                id: usize,
-            ) -> Result<(Metadata, alloc::string::String)>;
             fn entries(&self) -> Option<Result<alloc::sync::Arc<dyn rcore_fs::vfs::ListedEntries>>>;
             fn io_control(&self, cmd: u32, data: usize) -> Result<usize>;
             fn mmap(&self, area: MMapArea) -> Result<()>;
@@ -168,6 +221,23 @@ impl INode for FlaggedINode {
             fn punch_hole(&self, offset: usize, len: usize) -> Option<Result<()>>;
             fn xattr(&self, call: rcore_fs::vfs::XattrCall<'_>) -> Option<Result<rcore_fs::vfs::XattrOut>>;
         }
+    }
+
+    /// The ids as the mount shows them (see `idmap`).
+    fn metadata(&self) -> Result<Metadata> {
+        let md = self.inner.metadata()?;
+        Ok(match self.state.idmap() {
+            Some(map) => map.show(md),
+            None => md,
+        })
+    }
+
+    fn get_entry_with_metadata(&self, id: usize) -> Result<(Metadata, alloc::string::String)> {
+        let (md, name) = self.inner.get_entry_with_metadata(id)?;
+        Ok(match self.state.idmap() {
+            Some(map) => (map.show(md), name),
+            None => (md, name),
+        })
     }
 
     /// The filesystem this inode belongs to -- **the wrapper**, not what it
@@ -191,6 +261,20 @@ impl INode for FlaggedINode {
     /// The node it wraps: a bind of a directory is that directory.
     fn node_identity(&self) -> Option<(usize, usize)> {
         self.inner.node_identity()
+    }
+
+    /// `nosymfollow`: no symlink of this mount is followed by a walk.
+    fn follow_denied(&self) -> bool {
+        self.state.is_nosymfollow() || self.inner.follow_denied()
+    }
+
+    /// The mount's state: a file opened for writing is one of its writers.
+    fn mount_token(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        Some(self.state.clone())
+    }
+
+    fn notify_backing(&self) -> Option<Arc<dyn INode>> {
+        self.inner.notify_backing()
     }
 
     // `async_poll` ties the returned future's lifetime to `&self`; kept explicit
@@ -217,7 +301,17 @@ impl INode for FlaggedINode {
 
     fn set_metadata(&self, metadata: &Metadata) -> Result<()> {
         self.check_write()?;
-        self.inner.set_metadata(metadata)
+        match self.state.idmap() {
+            Some(map) => {
+                let now = self.inner.metadata()?;
+                let (uid, gid) = map.store(metadata, &now)?;
+                let mut md = metadata.clone();
+                md.uid = uid;
+                md.gid = gid;
+                self.inner.set_metadata(&md)
+            }
+            None => self.inner.set_metadata(metadata),
+        }
     }
 
     fn resize(&self, len: usize) -> Result<()> {
@@ -227,6 +321,7 @@ impl INode for FlaggedINode {
 
     fn create(&self, name: &str, type_: FileType, mode: u32) -> Result<Arc<dyn INode>> {
         self.check_write()?;
+        self.check_caller_mapped()?;
         Ok(self.wrap(self.inner.create(name, type_, mode)?))
     }
 
@@ -238,11 +333,13 @@ impl INode for FlaggedINode {
         data: usize,
     ) -> Result<Arc<dyn INode>> {
         self.check_write()?;
+        self.check_caller_mapped()?;
         Ok(self.wrap(self.inner.create2(name, type_, mode, data)?))
     }
 
     fn link(&self, name: &str, other: &Arc<dyn INode>) -> Result<()> {
         self.check_write()?;
+        self.check_caller_mapped()?;
         self.inner.link(name, other)
     }
 
@@ -253,11 +350,13 @@ impl INode for FlaggedINode {
 
     fn move_(&self, old_name: &str, target: &Arc<dyn INode>, new_name: &str) -> Result<()> {
         self.check_write()?;
+        self.check_caller_mapped()?;
         self.inner.move_(old_name, target, new_name)
     }
 
     fn exchange(&self, name: &str, target: &Arc<dyn INode>, target_name: &str) -> Result<()> {
         self.check_write()?;
+        self.check_caller_mapped()?;
         self.inner.exchange(name, target, target_name)
     }
 

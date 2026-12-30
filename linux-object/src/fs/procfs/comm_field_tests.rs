@@ -92,10 +92,7 @@ fn the_name_of_proc_pid_comm_is_not_escaped() {
     )
     .unwrap();
     assert_eq!(proc_comm(&proc), "mal\nnombre");
-    let inode = ProcPidFileINode {
-        pid: proc.id(),
-        kind: ProcPidFileKind::Comm,
-    };
+    let inode = ProcPidFileINode::new(proc.id(), ProcPidFileKind::Comm);
     let mut buf = [0u8; 64];
     let read = inode.read_at(0, &mut buf).unwrap();
     assert_eq!(&buf[..read], b"mal\nnombre\n");
@@ -306,7 +303,7 @@ fn every_name_the_pid_directory_lists_can_be_opened() {
         LinuxProcess::new(RamFS::new(), 0),
     )
     .unwrap();
-    let dir = ProcPidDirINode { pid: proc.id() };
+    let dir = ProcPidDirINode::new(proc.id());
     for (id, name) in ProcPidDirINode::entries().iter().enumerate() {
         assert_eq!(&dir.get_entry(id).unwrap(), name);
         assert!(

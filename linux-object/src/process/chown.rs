@@ -23,20 +23,52 @@ impl LinuxProcess {
     /// may be `-1` for "leave it as it is", or refuse with `EPERM` having
     /// changed nothing.
     pub fn chown_metadata(&self, metadata: &mut Metadata, uid: u32, gid: u32) -> LxResult {
+        self.chown_through(None, metadata, uid, gid)
+    }
+
+    /// [`Self::chown_metadata`] of the file reached as `inode`: through an
+    /// idmapped mount an owner it cannot store is `EOVERFLOW`, before the
+    /// permission check (`setattr_vfsuid_valid` / `vfsuid_has_fsmapping`).
+    pub fn chown_of(
+        &self,
+        inode: &Arc<dyn rcore_fs::vfs::INode>,
+        metadata: &mut Metadata,
+        uid: u32,
+        gid: u32,
+    ) -> LxResult {
+        let map = crate::fs::idmap::idmap_of(inode);
+        self.chown_through(map.as_deref(), metadata, uid, gid)
+    }
+
+    fn chown_through(
+        &self,
+        map: Option<&crate::fs::idmap::MntIdmap>,
+        metadata: &mut Metadata,
+        uid: u32,
+        gid: u32,
+    ) -> LxResult {
+        if let Some(m) = map {
+            let unmapped = |kind, id| id != NO_ID && m.from_vfs(kind, id).is_none();
+            if unmapped(IdKind::Uid, uid) || unmapped(IdKind::Gid, gid) {
+                return Err(LxError::EOVERFLOW);
+            }
+        }
         let creds = self.credentials();
         let (owner, group, mode) = (metadata.uid as u32, metadata.gid as u32, metadata.mode);
-        let in_group_or_capable =
-            |gid| Self::acts_as_group(&creds, gid, true) || creds.capable(CAP_FSETID);
+        // `capable_wrt_inode_uidgid`: a capability in the caller's user
+        // namespace counts over a file whose ids it maps.
+        let cap = |c| creds.capable_wrt_inode(c, owner, group);
+        let in_group_or_capable = |gid| Self::acts_as_group(&creds, gid, true) || cap(CAP_FSETID);
         // `chown_ok`: the owner, by its filesystem uid, handing the file to
         // itself; or `CAP_CHOWN`.
-        if uid != NO_ID && !(creds.fsuid == owner && uid == owner) && !creds.capable(CAP_CHOWN) {
+        if uid != NO_ID && !(creds.fsuid == owner && uid == owner) && !cap(CAP_CHOWN) {
             return Err(LxError::EPERM);
         }
         // `chgrp_ok`: the owner, to the group the file has or to one it is
         // in (`in_group_p`); or `CAP_CHOWN`.
         let owner_may =
             creds.fsuid == owner && (gid == group || Self::acts_as_group(&creds, gid, true));
-        if gid != NO_ID && !owner_may && !creds.capable(CAP_CHOWN) {
+        if gid != NO_ID && !owner_may && !cap(CAP_CHOWN) {
             return Err(LxError::EPERM);
         }
         // `chown_common` kills the set-user-ID bit of anything but a
@@ -53,7 +85,7 @@ impl LinuxProcess {
             // `notify_change` makes either a mode change, which
             // `setattr_prepare` lets only the owner or `CAP_FOWNER` make, and
             // which loses the set-group-ID bit outside the NEW group.
-            if !Self::owner_or_capable(&creds, owner) {
+            if !Self::owner_or_capable_over(&creds, owner, group) {
                 return Err(LxError::EPERM);
             }
             let new_group = if gid == NO_ID { group } else { gid };

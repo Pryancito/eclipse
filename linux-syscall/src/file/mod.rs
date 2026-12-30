@@ -11,15 +11,20 @@ mod core_open;
 mod ctty;
 mod dir;
 mod drm_prime;
+mod fanotify;
 mod fd;
 mod fills_read;
 mod fown;
+pub(crate) use fown::{run_sigio_due, sigio_due};
+mod dm;
 mod handle;
 mod hunter_gate;
 pub(crate) mod inotify_hooks;
 pub(crate) mod io_count;
+pub(crate) mod io_uring;
 mod lease;
 mod loopdev;
+mod nvme;
 mod openat2;
 mod tmpfile;
 /// The `struct itimerspec` of the `timerfd` calls, shared with the i386
@@ -60,6 +65,7 @@ pub(crate) use file::{F_OFD_SETLKW, F_SETLKW};
 mod kvm;
 mod mount;
 mod mount_api;
+mod mount_idmap;
 #[cfg(target_arch = "x86_64")]
 mod nvidia;
 mod pidfd;

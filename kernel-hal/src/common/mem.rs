@@ -169,6 +169,31 @@ lazy_static! {
     pub static ref ZERO_FRAME: PhysFrame = PhysFrame::new_zero().expect("failed to alloc zero frame");
 }
 
+/// `vm.min_free_kbytes` as written to `/proc/sys/vm/min_free_kbytes`: the
+/// free RAM userspace may not take (the frame allocator's reserve, see
+/// [`super::memory_reserve`]). Until something is written the allocator
+/// sizes the reserve from the RAM it manages; a write replaces that size,
+/// and the allocator's user path and the reclaim worker read it from here.
+pub mod min_free {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Bytes, `0` for "the allocator's own size".
+    static SET: AtomicUsize = AtomicUsize::new(0);
+
+    /// The reserve a write asked for, if one did.
+    pub fn bytes() -> Option<usize> {
+        match SET.load(Ordering::Relaxed) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+
+    /// The reserve is `bytes` from now on.
+    pub fn set(bytes: usize) {
+        SET.store(bytes.max(1), Ordering::Relaxed);
+    }
+}
+
 /// Frame-allocation fault injection for tests, like Linux's `fail_page_alloc`.
 ///
 /// Off unless the kernel command line asks; off, it costs one relaxed load per

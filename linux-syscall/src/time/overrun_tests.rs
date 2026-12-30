@@ -121,11 +121,13 @@ fn a_periodic_timer(owner: KoID) -> usize {
             owner,
             notify: TimerNotify::SIGALRM_TO_PROCESS,
             clock: PosixTimerClock::Base(ClockBase::Monotonic),
+            timens: None,
             interval: ms(10),
             next: ms(1000),
             generation: 0,
             overrun: Overrun::default(),
             wheel: None,
+            shown: Default::default(),
         },
     );
     id

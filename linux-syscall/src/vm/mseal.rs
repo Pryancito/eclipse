@@ -32,7 +32,10 @@ impl Syscall<'_> {
     /// `can_modify_mm` asks before a change of layout or protection.
     pub(crate) fn refuse_sealed(&self, addr: usize, len: usize) -> LxResult<()> {
         let end = addr.saturating_add(len);
-        if self.linux_process().with_mm_attrs(|a| a.sealed.any_in(addr, end)) {
+        if self
+            .linux_process()
+            .with_mm_attrs(|a| a.sealed.any_in(addr, end))
+        {
             return Err(LxError::EPERM);
         }
         Ok(())
@@ -41,7 +44,12 @@ impl Syscall<'_> {
     /// `EPERM` for a discarding `madvise` over sealed read-only anonymous
     /// memory: throwing its pages away is a write the protection forbids
     /// (`can_madvise_modify`, `is_ro_anon`).
-    pub(crate) fn refuse_sealed_discard(&self, addr: usize, len: usize, advice: usize) -> LxResult<()> {
+    pub(crate) fn refuse_sealed_discard(
+        &self,
+        addr: usize,
+        len: usize,
+        advice: usize,
+    ) -> LxResult<()> {
         if !MSEAL_DISCARDS.contains(&advice) {
             return Ok(());
         }
@@ -62,9 +70,7 @@ impl Syscall<'_> {
                     continue;
                 };
                 let anon = !vmo.is_file_backed_or_borrower() && !vmo.is_share_on_fork();
-                let writable = m
-                    .get_flags(at)
-                    .is_ok_and(|f| f.contains(MMUFlags::WRITE));
+                let writable = m.get_flags(at).is_ok_and(|f| f.contains(MMUFlags::WRITE));
                 if anon && !writable {
                     return Err(LxError::EPERM);
                 }
@@ -104,7 +110,13 @@ mod tests {
         assert_eq!(mseal_args(0x1001, 0x1000, 0).err(), Some(LxError::EINVAL));
         assert_eq!(mseal_args(0x1000, 0, 0), Ok(None));
         assert_eq!(mseal_args(0x1000, 1, 0), Ok(Some((0x1000, 0x2000))));
-        assert_eq!(mseal_args(usize::MAX & !0xfff, 0x2000, 0).err(), Some(LxError::EINVAL));
-        assert_eq!(mseal_args(0x1000, usize::MAX, 0).err(), Some(LxError::EINVAL));
+        assert_eq!(
+            mseal_args(usize::MAX & !0xfff, 0x2000, 0).err(),
+            Some(LxError::EINVAL)
+        );
+        assert_eq!(
+            mseal_args(0x1000, usize::MAX, 0).err(),
+            Some(LxError::EINVAL)
+        );
     }
 }

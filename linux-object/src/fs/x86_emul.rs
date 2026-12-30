@@ -406,6 +406,7 @@ impl E<'_> {
     /// An enabled execute breakpoint (DR0-3, R/W 00) on the instruction
     /// about to run, RF clear: a fault-like #DB before it (KVM's
     /// `kvm_vcpu_check_code_breakpoint`).
+    #[allow(clippy::needless_range_loop)]
     fn code_breakpoint(&mut self) -> R<()> {
         if self.c.rflags & FL_RF != 0 {
             return Ok(());
@@ -640,9 +641,8 @@ impl E<'_> {
             return Ok((reg, Opnd::Reg(rm | self.rex_b())));
         }
         let mut seg = DS;
-        let off;
         let mut riprel = false;
-        if self.asz == 2 {
+        let off = if self.asz == 2 {
             let g = |n: usize, e: &Self| e.c.gpr[n] & 0xffff;
             let (b, bp) = match rm {
                 0 => (g(3, self) + g(6, self), false),
@@ -657,8 +657,7 @@ impl E<'_> {
             let disp = match (md, rm) {
                 (0, 6) => {
                     let d = self.imm(2)?;
-                    off = d & 0xffff;
-                    return Ok((reg, Opnd::Mem(self.segov.unwrap_or(DS), off, false)));
+                    return Ok((reg, Opnd::Mem(self.segov.unwrap_or(DS), d & 0xffff, false)));
                 }
                 (0, _) => 0,
                 (1, _) => self.imm8s()?,
@@ -667,7 +666,7 @@ impl E<'_> {
             if bp {
                 seg = SS;
             }
-            off = b.wrapping_add(disp) & 0xffff;
+            b.wrapping_add(disp) & 0xffff
         } else {
             let mut base: Option<u8> = Some(rm | self.rex_b());
             let mut index: Option<(u8, u8)> = None;
@@ -701,8 +700,8 @@ impl E<'_> {
             if let Some((ix, sc)) = index {
                 a = a.wrapping_add(self.c.gpr[ix as usize] << sc);
             }
-            off = a & mask(self.asz);
-        }
+            a & mask(self.asz)
+        };
         Ok((reg, Opnd::Mem(self.segov.unwrap_or(seg), off, riprel)))
     }
 
@@ -751,6 +750,7 @@ impl E<'_> {
         Ok(s.base.wrapping_add(off) & 0xffff_ffff)
     }
 
+    #[allow(clippy::needless_range_loop)]
     fn translate(&mut self, lin: u64, acc: Acc) -> R<u64> {
         let user = self.c.cpl() == 3 && !self.implicit_sup;
         if self.c.cr0 & CR0_PG == 0 {
@@ -1200,7 +1200,7 @@ impl E<'_> {
         let m = mask(size);
         let sign = 1u64 << (8 * size as u32 - 1);
         let (a, b) = (a & m, b & m);
-        let cin = (self.c.rflags & FL_CF) as u64;
+        let cin = self.c.rflags & FL_CF;
         let (r, cf, of, af) = match op {
             0 | 2 => {
                 let c = if op == 2 { cin } else { 0 };

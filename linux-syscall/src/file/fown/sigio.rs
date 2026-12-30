@@ -37,6 +37,7 @@ use alloc::vec::Vec;
 use core::convert::TryFrom;
 use core::future::Future;
 use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use linux_object::fs::{sigio_edge, FileLike, PollEvents};
@@ -69,6 +70,11 @@ const BAND_ERR: isize = 0x008;
 /// syscalls that start, move and stop it.
 struct Watch {
     state: Mutex<State>,
+    /// Held by a look from its counters to its last signal sent: a look
+    /// that finds nothing moved because another took the move first waits
+    /// for that one's signal to be queued. The `write` that made the edge
+    /// thus returns with the signal pending, whichever of the two sent it.
+    sending: Mutex<()>,
 }
 
 struct State {
@@ -92,13 +98,16 @@ struct State {
 impl Watch {
     /// Sets `seen` from the file's counters now (or clears it), and wakes
     /// the watcher to act on it.
-    fn arm(&self, file: &dyn FileLike, owned: bool) {
-        let seen = if owned { counters(file) } else { None };
+    fn arm(self: &Arc<Self>, file: &Arc<dyn FileLike>, owned: bool) {
+        let seen = if owned { counters(&**file) } else { None };
         let kick = {
             let mut state = self.state.lock();
             state.seen = seen;
             state.kick.take()
         };
+        if seen.is_some() {
+            armed(Arc::downgrade(file), self.clone());
+        }
         if let Some(kick) = kick {
             kick.wake();
         }
@@ -160,10 +169,11 @@ pub(super) fn fasync(file: &Arc<dyn FileLike>, fd: i32, on: bool) {
                     kick: None,
                     ended: false,
                 }),
+                sending: Mutex::new(()),
             });
             table.push((Arc::downgrade(file), watch.clone()));
             drop(table);
-            watch.arm(&**file, get(file).id != 0);
+            watch.arm(file, get(file).id != 0);
             kernel_hal::thread::spawn(watcher(Arc::downgrade(file), watch));
         }
         (Some(at), false) => {
@@ -184,7 +194,7 @@ pub(super) fn owner_changed(file: &Arc<dyn FileLike>, owned: bool) {
         // A move from one owner to another keeps the count: the next edge
         // goes to the new one.
         if had != owned {
-            watch.arm(&**file, owned);
+            watch.arm(file, owned);
         }
     }
 }
@@ -228,6 +238,7 @@ enum Look {
 /// Compares the counters with what was last seen, signals the owner for
 /// each direction that moved and is ready, and says what to wait for next.
 fn look(file: &Arc<dyn FileLike>, watch: &Watch) -> Look {
+    let _sending = watch.sending.lock();
     // The whole-file counter first: a publication between it and the two
     // below is counted now, and the subscription made from it fires at once,
     // so nothing is lost and nothing is sent twice.
@@ -410,7 +421,7 @@ struct Wait<'a> {
     seen: Option<u64>,
     sub: Option<linux_object::sync::ReadinessSub>,
     tick: Option<Pin<alloc::boxed::Box<dyn Future<Output = ()> + Send>>>,
-    watch: &'a Watch,
+    watch: &'a Arc<Watch>,
     polled: bool,
 }
 
@@ -445,6 +456,51 @@ impl Future for Wait<'_> {
         }
         self.tick = Some(tick);
         Poll::Pending
+    }
+}
+
+/// The watches with an owner, for [`run_due`]: Linux sends `SIGIO` from
+/// inside the `write` that made the edge (`kill_fasync`), so the writer
+/// finds the signal pending on its way back to user mode. The watcher alone
+/// sends it whenever it gets to run, and the bus wakes it after the counter
+/// moved: often after the `write` has returned (gVisor
+/// `FIOASYNCSelfTarget`: `io_received` was 0). So every syscall's end, while
+/// there is a watch with an owner anywhere, looks at their counters too;
+/// whichever look comes first sends, and [`Watch::sending`] makes the other
+/// wait for its signal.
+#[allow(clippy::type_complexity)]
+static ARMED: Mutex<Vec<(Weak<dyn FileLike>, Arc<Watch>)>> = Mutex::new(Vec::new());
+static ANY_ARMED: AtomicBool = AtomicBool::new(false);
+
+fn armed(file: Weak<dyn FileLike>, watch: Arc<Watch>) {
+    let mut armed = ARMED.lock();
+    if !armed.iter().any(|(_, w)| Arc::ptr_eq(w, &watch)) {
+        armed.push((file, watch));
+    }
+    ANY_ARMED.store(true, Ordering::Release);
+}
+
+/// Whether a watch has an owner: one load, for every syscall's end.
+pub(crate) fn any_due() -> bool {
+    ANY_ARMED.load(Ordering::Acquire)
+}
+
+/// Sends the signals of the edges published since the last look, with no
+/// lock held, and forgets the watches done or without an owner.
+pub(crate) fn run_due() {
+    let all: Vec<_> = {
+        let mut armed = ARMED.lock();
+        armed.retain(|(file, watch)| {
+            let state = watch.state.lock();
+            file.strong_count() > 0 && !state.done && state.seen.is_some()
+        });
+        ANY_ARMED.store(!armed.is_empty(), Ordering::Release);
+        armed.clone()
+    };
+    for (file, watch) in all {
+        if let Some(file) = file.upgrade() {
+            look(&file, &watch);
+        }
     }
 }
 

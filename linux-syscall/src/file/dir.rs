@@ -61,6 +61,33 @@ pub(crate) fn missing_in_proc(dir: &Arc<dyn INode>) -> LxResult<()> {
     }
 }
 
+/// `truncate(2)`'s write permission: `do_sys_truncate` asks
+/// `mnt_want_write` before the mode bits, so a file on a read-only mount is
+/// `EROFS` even to a caller its mode refuses.
+pub(super) fn may_write_file(
+    proc: &linux_object::process::LinuxProcess,
+    meta: &rcore_fs::vfs::Metadata,
+    walked: &rcore_fs::vfs::Walked,
+) -> LxResult<()> {
+    proc.check_access(meta, 0o2, true)
+        .map_err(|e| read_only_first(e, || walked.path()))
+}
+
+/// `mnt_want_write`, which the calls that change a directory ask right after
+/// the walk to its parent: on a read-only mount they are `EROFS` before
+/// the lookup of the name (`ENOENT`) and before the permission checks
+/// (`EACCES`, `EPERM`). Asked only once one of those has failed, so a call
+/// that succeeds pays nothing for it.
+pub(super) fn read_only_first(e: LxError, dir_path: impl FnOnce() -> String) -> LxError {
+    if matches!(e, LxError::ENOENT | LxError::EACCES | LxError::EPERM)
+        && linux_object::fs::path_is_read_only(&dir_path())
+    {
+        LxError::EROFS
+    } else {
+        e
+    }
+}
+
 #[cfg(test)]
 mod wiring_tests;
 
@@ -103,7 +130,7 @@ impl Syscall<'_> {
         if info.type_ != FileType::Dir {
             return Err(LxError::ENOTDIR);
         }
-        let verdict = proc.check_access(&info, 0o1, true);
+        let verdict = proc.check_access_of(&inode, &info, 0o1, true);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
         proc.enter_directory_shared(inode, &cwd::physical_dir(proc, path));
         Ok(0)
@@ -125,7 +152,7 @@ impl Syscall<'_> {
         if info.type_ != FileType::Dir {
             return Err(LxError::ENOTDIR);
         }
-        let verdict = proc.check_access(&info, 0o1, true);
+        let verdict = proc.check_access_of(&inode, &info, 0o1, true);
         linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
 
         proc.set_root_inode_shared(inode, path);
@@ -174,7 +201,8 @@ impl Syscall<'_> {
             &inode,
             linux_object::landlock::access_fs::MAKE_DIR,
         )?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
+        proc.check_access(&dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || walked.path()))?;
         let create_mode = proc.create_mode(&dir_metadata, mkdir_perm(mode));
         let created = inode
             .create(file_name, FileType::Dir, create_mode as u32)
@@ -230,7 +258,12 @@ impl Syscall<'_> {
                 linux_object::landlock::fs::make_access(file_type)
             },
         )?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
+        proc.check_access_of(&inode, &dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || walked.path()))?;
+        // `may_create`'s `fsuidgid_has_mapping`, before `CAP_MKNOD`.
+        if linux_object::fs::idmap::idmap_of(&inode).is_some_and(|m| !m.maps_caller()) {
+            return Err(LxError::EOVERFLOW);
+        }
         // `vfs_mknod`: a character or block device node needs `CAP_MKNOD`,
         // asked after `may_create`. A character node of device 0 is a
         // whiteout (overlayfs), which anybody may make.
@@ -393,6 +426,7 @@ impl Syscall<'_> {
         if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
             return Err(LxError::EXDEV);
         }
+        super::mount_api::across_clones(proc, (olddirfd, oldpath), (newdirfd, newpath))?;
         let metadata = inode.metadata()?;
         // `may_linkat` (protected hard links, `EPERM`) runs before
         // `vfs_link`'s `may_create` (`EACCES` on the new parent), and
@@ -486,7 +520,9 @@ impl Syscall<'_> {
         // directory the caller may not write said "Permission denied" where it
         // has to say "No such file or directory", so every script with the
         // usual "already gone, fine" branch on `ENOENT` took the error branch.
-        let file_inode = dir_inode.find(file_name)?;
+        let file_inode = dir_inode
+            .find(file_name)
+            .map_err(|e| read_only_first(e.into(), || dir_walked.path()))?;
         let file_metadata = file_inode.metadata()?;
         let is_dir = file_metadata.type_ == FileType::Dir;
         // `unlink("f/")` is `do_unlinkat`'s `slashes:`, before `vfs_unlink`.
@@ -507,8 +543,10 @@ impl Syscall<'_> {
                 linux_object::landlock::access_fs::REMOVE_FILE
             },
         )?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
-        proc.check_sticky(&dir_metadata, &file_metadata)?;
+        proc.check_access(&dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || dir_walked.path()))?;
+        proc.check_sticky(&dir_metadata, &file_metadata)
+            .map_err(|e| read_only_first(e, || dir_walked.path()))?;
         unlinkat_type_check(remove_dir, is_dir, has_trailing_slash(path))?;
         if !remove_dir {
             self.hunter_allows_unlink(&dir_walked, file_name)?;
@@ -586,6 +624,7 @@ impl Syscall<'_> {
         if from_mnt != 0 && to_mnt != 0 && from_mnt != to_mnt {
             return Err(LxError::EXDEV);
         }
+        super::mount_api::across_clones(proc, (olddirfd, oldpath), (newdirfd, newpath))?;
         let old_dir_metadata = old_dir_inode.metadata()?;
         let new_dir_metadata = new_dir_inode.metadata()?;
         // The source name first: `do_renameat2` resolves both sides before
@@ -596,7 +635,14 @@ impl Syscall<'_> {
         // `ENOENT` from that lookup, and RENAME_NOREPLACE's `EEXIST`, the
         // slash rules and the ancestor trap all come before `vfs_rename`
         // asks about either parent's mode (`may_delete`, `may_create`).
-        let new_inode = new_dir_inode.find(new_file_name).ok();
+        // An error a FUSE server answers that lookup with is the rename's,
+        // before Landlock or the modes are asked about (`lookup_one_qstr_excl`).
+        let new_inode = match new_dir_inode.find(new_file_name) {
+            Ok(inode) => Some(inode),
+            Err(FsError::EntryNotFound) => None,
+            Err(e) if linux_object::fs::fuse::is_fuse_inode(&new_dir_inode) => return Err(e.into()),
+            Err(_) => None,
+        };
         if new_inode.is_none() {
             missing_in_proc(&new_dir_inode)?;
             // The filesystem's lookup refuses a name past `NAME_MAX`
@@ -632,7 +678,10 @@ impl Syscall<'_> {
             );
         }
         if flags & RENAME_WHITEOUT != 0
-            && old_dir_inode.fs().info().ftype != rcore_fs::vfs::TMPFS_MAGIC
+            && !matches!(
+                old_dir_inode.fs().info().ftype,
+                rcore_fs::vfs::TMPFS_MAGIC | rcore_fs::vfs::BTRFS_SUPER_MAGIC
+            )
         {
             // Only a filesystem that can hold a whiteout takes one.
             return Err(LxError::EINVAL);
@@ -646,6 +695,14 @@ impl Syscall<'_> {
         // EINVAL before any permission is asked (`lock_rename`'s trap).
         if old_metadata.type_ == FileType::Dir && is_same_or_below(&new_dir_inode, &old_metadata)? {
             return Err(LxError::EINVAL);
+        }
+        // And "target should not be an ancestor of source": `ENOTEMPTY`,
+        // the other half of the same trap, also before Landlock asks.
+        if let Some(new_inode) = new_inode.as_ref() {
+            let new_meta = new_inode.metadata()?;
+            if new_meta.type_ == FileType::Dir && is_same_or_below(&old_dir_inode, &new_meta)? {
+                return Err(LxError::ENOTEMPTY);
+            }
         }
         // `security_path_rename`: Landlock's refer rules, before
         // `vfs_rename` looks at whether anything moves at all.
@@ -671,8 +728,10 @@ impl Syscall<'_> {
         {
             return Ok(0);
         }
-        proc.check_access(&old_dir_metadata, 0o3, true)?;
-        proc.check_access(&new_dir_metadata, 0o3, true)?;
+        proc.check_access(&old_dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || old_dir_walked.path()))?;
+        proc.check_access(&new_dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || new_dir_walked.path()))?;
         proc.check_rename(
             &old_dir_metadata,
             &old_metadata,
@@ -892,7 +951,18 @@ impl Syscall<'_> {
             &inode,
             linux_object::landlock::access_fs::MAKE_SYM,
         )?;
-        proc.check_access(&dir_metadata, 0o3, true)?;
+        proc.check_access(&dir_metadata, 0o3, true)
+            .map_err(|e| read_only_first(e, || walked.path()))?;
+        // A FUSE server makes a link with its target in one request.
+        if let Some(r) = linux_object::fs::fuse::symlink(
+            &inode,
+            file_name,
+            &alloc::string::String::from_utf8_lossy(&kernel_hal::user_path::path_to_bytes(target)),
+        ) {
+            r?;
+            linux_object::fs::dcache_invalidate_name(&inode, file_name);
+            return Ok(0);
+        }
         let mode = proc.apply_umask(0o777);
         let symlink_inode = inode
             .create(file_name, FileType::SymLink, mode as u32)

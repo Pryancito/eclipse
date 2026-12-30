@@ -153,11 +153,13 @@ fn timer_delete_of_another_process_s_timer_is_einval_and_leaves_it() {
             owner: 46_727,
             notify: TimerNotify::SIGALRM_TO_PROCESS,
             clock: PosixTimerClock::Base(ClockBase::Monotonic),
+            timens: None,
             interval: Duration::ZERO,
             next: Duration::ZERO,
             generation: 0,
             overrun: Overrun::default(),
             wheel: None,
+            shown: Default::default(),
         },
     );
     let deleted = on_a_thread(&proc, move |sys| {

@@ -29,8 +29,8 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lock::Mutex;
-use zircon_object::task::Process;
 use zircon_object::object::{KernelObject, KoID};
+use zircon_object::task::Process;
 
 bitflags::bitflags! {
     /// The controllers, as `cgroup.controllers` and `cgroup.subtree_control`
@@ -119,7 +119,6 @@ pub struct Memory {
     pub oom_group: bool,
     pub peak: u64,
 }
-
 
 /// What the `cpu` controller keeps of one cgroup.
 #[derive(Clone)]
@@ -414,7 +413,12 @@ impl Cgroup {
     /// `mkdir`: a child called `name`, owned by `owner` with mode `mode`.
     /// `EAGAIN` past a `cgroup.max.descendants` or `cgroup.max.depth` of an
     /// ancestor (`cgroup_check_hierarchy_limits`).
-    pub fn mkdir(self: &Arc<Self>, name: &str, mode: u16, owner: (u32, u32)) -> LxResult<Arc<Cgroup>> {
+    pub fn mkdir(
+        self: &Arc<Self>,
+        name: &str,
+        mode: u16,
+        owner: (u32, u32),
+    ) -> LxResult<Arc<Cgroup>> {
         if name.contains('\n') {
             return Err(LxError::EINVAL);
         }
@@ -467,7 +471,13 @@ impl Cgroup {
     /// stays counted in this one.
     pub fn rmdir(self: &Arc<Self>, name: &str) -> LxResult<()> {
         let _tree = TREE.lock();
-        let child = self.st.lock().children.get(name).cloned().ok_or(LxError::ENOENT)?;
+        let child = self
+            .st
+            .lock()
+            .children
+            .get(name)
+            .cloned()
+            .ok_or(LxError::ENOENT)?;
         {
             let cs = child.st.lock();
             if !cs.children.is_empty() || cs.nr_procs != 0 {
@@ -911,7 +921,11 @@ fn lp_exited(proc: &Process) -> bool {
 /// `ENOENT` for a controller its parent does not hand down, `EBUSY` to take
 /// one away from a child that hands it further down, or to give one while
 /// processes are in it (the root aside).
-pub fn set_subtree_control(cg: &Arc<Cgroup>, enable: Controllers, disable: Controllers) -> LxResult<()> {
+pub fn set_subtree_control(
+    cg: &Arc<Cgroup>,
+    enable: Controllers,
+    disable: Controllers,
+) -> LxResult<()> {
     let _tree = TREE.lock();
     if cg.is_removed() {
         return Err(LxError::ENODEV);
@@ -950,7 +964,8 @@ pub fn set_subtree_control(cg: &Arc<Cgroup>, enable: Controllers, disable: Contr
             for (i, (c, _)) in CONTROLLER_NAMES.iter().enumerate() {
                 if enabling.contains(*c) {
                     cs.owners[i + 1] = creds;
-                    cs.file_attrs.retain(|name, _| !name.starts_with(CONTROLLER_NAMES[i].1));
+                    cs.file_attrs
+                        .retain(|name, _| !name.starts_with(CONTROLLER_NAMES[i].1));
                 }
             }
             if enabling.contains(Controllers::PIDS) {
@@ -982,10 +997,8 @@ pub fn current_process() -> Option<Arc<Process>> {
 /// `cgroup.kill`: `SIGKILL` to every process in `cg` and below.
 pub fn kill(cg: &Arc<Cgroup>) {
     for p in cg.subtree_procs() {
-        let _ = crate::process::send_signal_to_process(
-            p.id() as usize,
-            crate::signal::Signal::SIGKILL,
-        );
+        let _ =
+            crate::process::send_signal_to_process(p.id() as usize, crate::signal::Signal::SIGKILL);
     }
 }
 
@@ -998,11 +1011,15 @@ pub fn set_freeze(cg: &Arc<Cgroup>, on: bool) {
         cg.st.lock().freeze = on;
         let all = cg.subtree();
         for c in &all {
-            let parent_effective = c.parent.as_ref().is_some_and(|p| p.st.lock().effective_freeze);
+            let parent_effective = c
+                .parent
+                .as_ref()
+                .is_some_and(|p| p.st.lock().effective_freeze);
             let mut st = c.st.lock();
             st.effective_freeze = st.freeze || parent_effective;
             let effective = st.effective_freeze;
-            let members: Vec<Arc<Process>> = st.procs.values().filter_map(|w| w.upgrade()).collect();
+            let members: Vec<Arc<Process>> =
+                st.procs.values().filter_map(|w| w.upgrade()).collect();
             drop(st);
             for p in members {
                 if let Some(lp) = p.try_linux() {

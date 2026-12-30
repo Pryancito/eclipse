@@ -15,12 +15,18 @@ const TASK_SIZE: u64 = 0x0000_8000_0000_0000;
 /// (`rseq_update_cpu_node_id`): `cpu_id_start` and `cpu_id` the CPU,
 /// `node_id` 0 (there is one memory node), and `mm_cid` the CPU too, which
 /// is below the number of CPUs as a concurrency id must be.
+///
+/// Two stores of two words each, the pairs the layout puts side by side
+/// (`rseq_cs` and `flags` sit between them and are the program's): each
+/// store asks the address space once, and on the way back to user mode
+/// after every interrupt and signal four questions were a third of what
+/// the delivery of a `SIGALRM` cost.
 fn write_cpu(area: &RseqArea, cpu: u32) -> LxResult<()> {
+    const _: () = assert!(offset::CPU_ID == offset::CPU_ID_START + 4);
+    const _: () = assert!(offset::MM_CID == offset::NODE_ID + 4);
     let at = |off: usize| UserOutPtr::<u32>::from(area.addr + off);
-    at(offset::CPU_ID_START).write(cpu)?;
-    at(offset::CPU_ID).write(cpu)?;
-    at(offset::NODE_ID).write(0)?;
-    at(offset::MM_CID).write(cpu)?;
+    at(offset::CPU_ID_START).write_array(&[cpu, cpu])?;
+    at(offset::NODE_ID).write_array(&[0, cpu])?;
     Ok(())
 }
 
@@ -45,11 +51,18 @@ pub enum RseqResume {
 /// that happened or the thread is on another CPU than the one last
 /// written, the CPU numbers are written.
 ///
+/// It also arms this CPU's I/O bitmap for the thread
+/// ([`kernel_hal::ioport`]): the caller goes to user mode right after, or,
+/// on [`RseqResume::Segv`], calls [`kernel_hal::ioport::disarm`].
+///
 /// [`LinuxThreadExt::rseq_kick`]: linux_object::thread::LinuxThreadExt::rseq_kick
 pub fn rseq_before_user(thread: &Arc<Thread>, ip: usize) -> RseqResume {
     let Some(ext) = thread.linux_ext() else {
         return RseqResume::Continue;
     };
+    // The thread's `ioperm`/`iopl` ports, for this one trip out: here
+    // because this is the last stop before it and already holds `ext`.
+    crate::ioport::arm_for(thread, ext);
     if !ext.rseq_is_on() {
         return RseqResume::Continue;
     }

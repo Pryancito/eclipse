@@ -228,6 +228,43 @@ impl TunCard {
             .map_or(0, |at| at as u32 + 1)
     }
 
+    /// The uevents of the interface and its two queues (`register_netdevice`
+    /// and `unregister_netdevice`: the device first and its queues after
+    /// it on the way in, the other way round on the way out).
+    fn uevents(&self, action: &str) {
+        use crate::net::uevent::{broadcast, Uevent};
+        let dev = alloc::format!("/devices/virtual/net/{}", self.name);
+        let index = alloc::format!("{}", self.ifindex());
+        let net = |action| {
+            let props = [
+                ("INTERFACE", self.name.as_str()),
+                ("IFINDEX", index.as_str()),
+            ];
+            broadcast(&Uevent {
+                action,
+                devpath: &dev,
+                props: &[("SUBSYSTEM", "net"), props[0], props[1]],
+            });
+        };
+        let queues = |action| {
+            for q in ["rx-0", "tx-0"] {
+                let path = alloc::format!("{}/queues/{}", dev, q);
+                broadcast(&Uevent {
+                    action,
+                    devpath: &path,
+                    props: &[("SUBSYSTEM", "queues")],
+                });
+            }
+        };
+        if action == "add" {
+            net(action);
+            queues(action);
+        } else {
+            queues(action);
+            net(action);
+        }
+    }
+
     fn said(&self) -> Option<Arc<dyn NetScheme>> {
         self.said.lock().clone()
     }
@@ -239,6 +276,7 @@ impl TunCard {
             return;
         }
         TUNS.lock().retain(|tun| !Arc::ptr_eq(tun, self));
+        self.uevents("remove");
         let me: Arc<dyn NetScheme> = self.clone();
         let _ = kernel_hal::drivers::hotplug::remove(&zcore_drivers::Device::Net(me));
         // The stack's loan ends: its turns on the card say so, the one
@@ -860,6 +898,7 @@ impl TunFile {
                     return Err(LxError::ENOMEM);
                 }
                 TUNS.lock().push(card.clone());
+                card.uevents("add");
                 info!(
                     "tun: {} is made ({})",
                     card.name,

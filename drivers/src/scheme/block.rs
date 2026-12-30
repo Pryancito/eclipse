@@ -70,6 +70,49 @@ impl IoStats {
 pub type BlockReadFuture<'a> =
     core::pin::Pin<alloc::boxed::Box<dyn core::future::Future<Output = DeviceResult> + Send + 'a>>;
 
+/// An NVMe command a program passes through to the controller of an NVMe
+/// namespace (`NVME_IOCTL_ADMIN_CMD`, `NVME_URING_CMD_IO`...): the 64 bytes
+/// of a submission queue entry, as the program filled them. The driver
+/// keeps the opcode, the namespace and command dwords 2, 3 and 10 to 15, and
+/// puts its own command id, data pointers and flags in place of the rest: the
+/// controller only ever sees memory the driver gave it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvmeCommand {
+    /// For the admin queue, not the namespace's I/O queue.
+    pub admin: bool,
+    pub dw: [u32; 16],
+}
+
+impl NvmeCommand {
+    pub fn opcode(&self) -> u8 {
+        self.dw[0] as u8
+    }
+
+    /// The data goes to the controller (NVMe 2.0 §3.3.1.1: opcode bit 0).
+    pub fn data_out(&self) -> bool {
+        self.opcode() & 1 != 0
+    }
+
+    /// The data comes back from the controller (opcode bit 1).
+    pub fn data_in(&self) -> bool {
+        self.opcode() & 2 != 0
+    }
+}
+
+/// The controller's answer to an [`NvmeCommand`]: `status` is the status
+/// field of the completion without its phase bit (status code, type, `More`
+/// and `DNR`; 0 is success), `result` its dwords 0 and 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvmeAnswer {
+    pub status: u16,
+    pub result: u64,
+}
+
+/// An [`NvmeCommand`] in flight: see [`BlockScheme::nvme_passthru`].
+pub type NvmeFuture<'a> = core::pin::Pin<
+    alloc::boxed::Box<dyn core::future::Future<Output = DeviceResult<NvmeAnswer>> + Send + 'a>,
+>;
+
 /// Block device interface.
 ///
 /// Convention shared by all implementations (AHCI, NVMe, partitions):
@@ -168,6 +211,30 @@ pub trait BlockScheme: Scheme {
     /// slots, and the rest waited for the round trip. `None`, the default,
     /// leaves the caller's own cap.
     fn max_transfer(&self) -> Option<usize> {
+        None
+    }
+    /// The namespace this disk is, when it is an NVMe namespace whose
+    /// driver passes commands through ([`nvme_passthru`](Self::nvme_passthru)):
+    /// what makes `/dev/ngXnY` and answers `NVME_IOCTL_ID`. `None`, the
+    /// default, for every other disk.
+    fn nvme_nsid(&self) -> Option<u32> {
+        None
+    }
+    /// The longest data an [`NvmeCommand`] can carry here, in bytes.
+    fn nvme_max_data(&self) -> usize {
+        0
+    }
+    /// Pass `cmd` through to the controller, with `data` (at most
+    /// [`nvme_max_data`](Self::nvme_max_data) bytes) going to it, coming
+    /// back from it, or both, as the opcode says. The task sleeps until
+    /// the answer. `Err` when the command never reached the controller or
+    /// no answer came; an answer with a status is `Ok`. `None`, the
+    /// default, where [`nvme_nsid`](Self::nvme_nsid) is.
+    fn nvme_passthru<'a>(
+        &'a self,
+        _cmd: NvmeCommand,
+        _data: &'a mut [u8],
+    ) -> Option<NvmeFuture<'a>> {
         None
     }
 }

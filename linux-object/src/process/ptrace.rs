@@ -371,9 +371,17 @@ pub fn attach(
     Ok(t)
 }
 
-/// Take `t` out of the registry.
+/// Take `t` out of the registry: `t` itself, not whatever is under its
+/// KoID now. A reaped task's number goes back to the pool while its tracer
+/// may still be letting go of it, and a new task traced under the same
+/// number must keep its own entry.
 fn forget(t: &Tracee) {
-    if TRACEES.lock().remove(&t.koid).is_some() {
+    let mut all = TRACEES.lock();
+    if all
+        .get(&t.koid)
+        .is_some_and(|kept| core::ptr::eq(Arc::as_ptr(kept), t))
+    {
+        all.remove(&t.koid);
         TRACED.fetch_sub(1, Ordering::Relaxed);
     }
 }

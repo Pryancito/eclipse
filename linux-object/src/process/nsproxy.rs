@@ -17,17 +17,16 @@ pub struct NsProxy {
     pub cgroup: u64,
     /// `/proc/<pid>/ns/net`: where its sockets are.
     pub net: Arc<crate::net::netns::NetNamespace>,
-    /// `/proc/<pid>/ns/time`: only its number, as every clock offset of a
-    /// time namespace made here is zero (none is set through
-    /// `/proc/<pid>/timens_offsets`).
-    pub time: u64,
+    /// `/proc/<pid>/ns/time`: where its monotonic and boot clocks are read
+    /// ([`TimeNamespace`]).
+    pub time: Arc<TimeNamespace>,
     /// `/proc/<pid>/ns/time_for_children`: the one its children are made
-    /// in, which `unshare(CLONE_NEWTIME)` changes and not its own.
-    pub time_for_children: u64,
+    /// in, which `unshare(CLONE_NEWTIME)` changes and not its own, and whose
+    /// offsets `/proc/<pid>/timens_offsets` sets.
+    pub time_for_children: Arc<TimeNamespace>,
 }
 
-/// `/proc/<pid>/ns/time` of the machine's (`PROC_TIME_INIT_INO`).
-pub const TIME_INIT_INUM: u64 = 0xEFFF_FFFA;
+use super::time_ns::TimeNamespace;
 
 /// `/proc/<pid>/ns/cgroup` of the machine's (`CGROUP_NS_INIT_INO`).
 pub const CGROUP_INIT_INUM: u64 = 0xEFFF_FFFB;
@@ -43,27 +42,40 @@ impl NsProxy {
             ipc: IpcNamespace::initial(),
             cgroup: CGROUP_INIT_INUM,
             net: crate::net::netns::NetNamespace::initial(),
-            time: TIME_INIT_INUM,
-            time_for_children: TIME_INIT_INUM,
+            time: TimeNamespace::initial(),
+            time_for_children: TimeNamespace::initial(),
         }
     }
 
-    /// This set with a new time namespace for its children
-    /// (`copy_time_ns`): `unshare` and `clone3` with `CLONE_NEWTIME`.
-    pub fn with_new_time_for_children(&self) -> Self {
+    /// This set with a new time namespace for its children, owned by
+    /// `user_ns` and starting from the offsets of the one for its children
+    /// now (`copy_time_ns`): `unshare` and `clone3` with `CLONE_NEWTIME`.
+    pub fn with_new_time_for_children(&self, user_ns: &Arc<UserNamespace>) -> Self {
         Self {
-            time_for_children: NEXT_CGROUP_INUM.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            time_for_children: TimeNamespace::new_from(&self.time_for_children, user_ns.clone()),
             ..self.clone()
         }
     }
 
-    /// What a child made from this set is in (`timens_on_fork`): the time
-    /// namespace for children becomes its own.
-    pub fn forked(&self) -> Self {
+    /// What a child made from this set is in (`copy_namespaces`,
+    /// `timens_on_fork`): the time namespace for children becomes its own,
+    /// whose offsets are then set for good. Not for a child that shares
+    /// the parent's memory (`CLONE_VM`): its vDSO is the parent's, so it
+    /// stays where the parent is.
+    pub fn forked(&self, shares_memory: bool) -> Self {
+        if shares_memory || Arc::ptr_eq(&self.time, &self.time_for_children) {
+            return self.clone();
+        }
+        self.time_for_children.freeze();
         Self {
-            time: self.time_for_children,
+            time: self.time_for_children.clone(),
             ..self.clone()
         }
+    }
+
+    /// Whether this set reads the machine's monotonic and boot clocks.
+    pub fn time_is_initial(&self) -> bool {
+        self.time.is_initial()
     }
 
     /// This set, with a copy of its UTS namespace (`new_uts`), an empty
@@ -97,8 +109,8 @@ impl NsProxy {
             } else {
                 self.ipc.clone()
             },
-            time: self.time,
-            time_for_children: self.time_for_children,
+            time: self.time.clone(),
+            time_for_children: self.time_for_children.clone(),
         }
     }
 }

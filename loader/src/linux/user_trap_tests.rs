@@ -127,8 +127,17 @@ fn take_pending(ct: &CurrentThread, signal: Signal) -> SigInfo {
 fn next_pass_dies(ct: &CurrentThread) {
     let taken = ct.inner().lock_linux().handle_signal();
     let (signal, _, info) = taken.expect("the fault left its signal for the run loop");
-    assert!(coredump::takes(ct, signal), "{:?} dumps core by default", signal);
-    answered(coredump::dump(ct, Box::new(UserContext::new()), signal, info));
+    assert!(
+        coredump::takes(ct, signal),
+        "{:?} dumps core by default",
+        signal
+    );
+    answered(coredump::dump(
+        ct,
+        Box::new(UserContext::new()),
+        signal,
+        info,
+    ));
 }
 
 fn answered<T>(fut: impl Future<Output = T>) -> T {

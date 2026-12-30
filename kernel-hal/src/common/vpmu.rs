@@ -210,7 +210,7 @@ impl GuestPmu {
         }
         if n == 6 && (AMD_PERF_CTL0..AMD_PERF_CTL0 + 12).contains(&msr) {
             let o = msr - AMD_PERF_CTL0;
-            return Some(((o / 2) as usize, o % 2 == 0));
+            return Some(((o / 2) as usize, o.is_multiple_of(2)));
         }
         None
     }

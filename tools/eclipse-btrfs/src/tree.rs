@@ -116,6 +116,14 @@ pub trait Tree: Sized {
     /// Whether it answers ioctls, extended attributes, `fallocate` and
     /// `lseek(SEEK_DATA/SEEK_HOLE)` ([`fatserve::wire::SERVE_EXTRAS`]).
     const EXTRAS: bool = false;
+    /// Whether it answers ioctls ([`Tree::ioctl`]), with or without the
+    /// rest of [`Tree::EXTRAS`] ([`fatserve::wire::SERVE_IOCTLS`]).
+    const IOCTLS: bool = Self::EXTRAS;
+    /// Whether ioctl `cmd` changes the volume (it is written down, to be
+    /// made again after a takeover).
+    fn ioctl_changes(cmd: u32) -> bool {
+        eclipsefs::ioctl::changes_volume(cmd)
+    }
     /// Ioctl `cmd` on `ino`, its argument in `buf`, which gets what goes
     /// back: what it returns, and the `CHANGED_*` bits of what the kernel
     /// keeps that it made untrue.
@@ -293,6 +301,12 @@ mod btrfs_tree {
             E::NotEmpty => libc::ENOTEMPTY,
             E::NoSpace => libc::ENOSPC,
             E::ReadOnly => libc::EROFS,
+            E::NotConfigured => libc::ENOTCONN,
+            E::Busy => libc::EBUSY,
+            E::QuotaExceeded => libc::EDQUOT,
+            E::CrossDevice => libc::EXDEV,
+            E::NotPermitted => libc::EPERM,
+            E::Interrupted => libc::EINTR,
         }
     }
 
@@ -324,6 +338,62 @@ mod btrfs_tree {
         }
 
         common!(btrfs);
+
+        const IOCTLS: bool = true;
+
+        fn ioctl_changes(cmd: u32) -> bool {
+            btrfs::ioctl::changes_volume(cmd)
+        }
+
+        /// `btrfs::ioctl`, as the kernel's own btrfs mount answers it. The
+        /// qgroups a `*_CREATE_V2` inherits are behind a pointer the server
+        /// cannot follow: such a call is refused.
+        fn ioctl(
+            &mut self,
+            ino: u64,
+            cmd: u32,
+            buf: &mut [u8],
+            ask: &Ask,
+        ) -> Result<(usize, u64), Errno> {
+            use btrfs::ioctl as b;
+            use fatserve::wire::{CHANGED_ALL_DIRS, CHANGED_DIR, FACT_ADMIN, FACT_READ_ONLY};
+            if !b::is_btrfs_ioctl(cmd) {
+                return Err(libc::ENOTTY);
+            }
+            if b::changes_volume(cmd) && ask.facts & FACT_READ_ONLY != 0 {
+                return Err(libc::EROFS);
+            }
+            let v2 = matches!(cmd, b::BTRFS_IOC_SNAP_CREATE_V2 | b::BTRFS_IOC_SUBVOL_CREATE_V2);
+            if v2 && buf.len() >= 24 {
+                let flags = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+                if flags & b::BTRFS_SUBVOL_QGROUP_INHERIT != 0 {
+                    return Err(libc::EOPNOTSUPP);
+                }
+            }
+            // `SNAP_CREATE`'s source: the kernel put the index of the open
+            // file it named where the descriptor was.
+            let src = matches!(cmd, b::BTRFS_IOC_SNAP_CREATE | b::BTRFS_IOC_SNAP_CREATE_V2)
+                .then(|| buf.get(..8).map(|w| u64::from_le_bytes(w.try_into().unwrap())))
+                .flatten()
+                .and_then(|i| ask.named.get(usize::try_from(i).ok()?))
+                .and_then(|n| n.ok())
+                .and_then(|(ino, _)| ino);
+            let who = b::Caller {
+                admin: ask.facts & FACT_ADMIN != 0,
+                root: btrfs::ino_root(ino),
+                dev_path: b"",
+                ino,
+                src,
+                inherit: &[],
+            };
+            let ret = b::ioctl(self, cmd, buf, who)?;
+            let changed = if b::changes_dir(cmd) {
+                CHANGED_DIR | CHANGED_ALL_DIRS
+            } else {
+                0
+            };
+            Ok((ret, changed))
+        }
     }
 }
 

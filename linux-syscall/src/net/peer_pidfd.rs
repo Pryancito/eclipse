@@ -20,7 +20,7 @@ impl Syscall<'_> {
         sockfd: usize,
         optname: usize,
         mut optval: UserOutPtr<u32>,
-        mut optlen: UserInOutPtr<u32>,
+        mut optlen: impl super::OptLen,
     ) -> SysResult {
         let file_like = self.linux_process().get_file_like(sockfd.into())?;
         let socket = file_like.as_socket()?;

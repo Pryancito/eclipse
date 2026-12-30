@@ -329,7 +329,7 @@ pub(crate) enum IpPacket<'a> {
     #[cfg(feature = "proto-ipv6")]
     Icmpv6((Ipv6Repr, Icmpv6Repr<'a>)),
     #[cfg(feature = "socket-raw")]
-    Raw((IpRepr, &'a [u8])),
+    Raw((IpRepr, &'a [u8], u8)),
     #[cfg(feature = "socket-udp")]
     Udp((IpRepr, UdpRepr, &'a [u8])),
     #[cfg(feature = "socket-tcp")]
@@ -348,13 +348,42 @@ impl<'a> IpPacket<'a> {
             #[cfg(feature = "proto-ipv6")]
             IpPacket::Icmpv6((ipv6_repr, _)) => IpRepr::Ipv6(*ipv6_repr),
             #[cfg(feature = "socket-raw")]
-            IpPacket::Raw((ip_repr, _)) => ip_repr.clone(),
+            IpPacket::Raw((ip_repr, _, _)) => ip_repr.clone(),
             #[cfg(feature = "socket-udp")]
             IpPacket::Udp((ip_repr, _, _)) => ip_repr.clone(),
             #[cfg(feature = "socket-tcp")]
             IpPacket::Tcp((ip_repr, _)) => ip_repr.clone(),
             #[cfg(feature = "socket-dhcpv4")]
             IpPacket::Dhcpv4((ipv4_repr, _, _)) => IpRepr::Ipv4(*ipv4_repr),
+        }
+    }
+
+    /// Eclipse: the type of service (IPv4) or traffic class (IPv6) a raw
+    /// socket's writer gave its packet, into the header `buffer` begins
+    /// with, which the representation wrote with none.
+    pub(crate) fn emit_tos(&self, _buffer: &mut [u8], _checksum: &crate::phy::ChecksumCapabilities) {
+        #[cfg(feature = "socket-raw")]
+        if let IpPacket::Raw((ip_repr, _, tos)) = self {
+            if *tos == 0 {
+                return;
+            }
+            match ip_repr {
+                #[cfg(feature = "proto-ipv4")]
+                IpRepr::Ipv4(_) => {
+                    let mut packet = Ipv4Packet::new_unchecked(&mut *_buffer);
+                    packet.set_dscp(tos >> 2);
+                    packet.set_ecn(tos & 3);
+                    if _checksum.ipv4.tx() {
+                        packet.fill_checksum();
+                    }
+                }
+                #[cfg(feature = "proto-ipv6")]
+                IpRepr::Ipv6(_) => {
+                    Ipv6Packet::new_unchecked(&mut *_buffer).set_traffic_class(*tos);
+                }
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
         }
     }
 
@@ -381,7 +410,7 @@ impl<'a> IpPacket<'a> {
                 &caps.checksum,
             ),
             #[cfg(feature = "socket-raw")]
-            IpPacket::Raw((_, raw_packet)) => payload.copy_from_slice(raw_packet),
+            IpPacket::Raw((_, raw_packet, _)) => payload.copy_from_slice(raw_packet),
             #[cfg(feature = "socket-udp")]
             IpPacket::Udp((_, udp_repr, inner_payload)) => udp_repr.emit(
                 &mut UdpPacket::new_unchecked(payload),
@@ -2329,7 +2358,7 @@ impl<'a> InterfaceInner<'a> {
     fn quote_behind(packet: &IpPacket, behind: &mut [u8; 8]) -> bool {
         match packet {
             #[cfg(feature = "socket-raw")]
-            IpPacket::Raw((_, payload)) => {
+            IpPacket::Raw((_, payload, _)) => {
                 let len = payload.len().min(behind.len());
                 behind[..len].copy_from_slice(&payload[..len]);
             }
@@ -2384,6 +2413,7 @@ impl<'a> InterfaceInner<'a> {
                     }
 
                     ip_repr.emit(frame.payload_mut(), &cx.caps.checksum);
+                    packet.emit_tos(frame.payload_mut(), &cx.caps.checksum);
 
                     let payload = &mut frame.payload_mut()[ip_repr.buffer_len()..];
                     packet.emit_payload(ip_repr, payload, &cx.caps);
@@ -2424,6 +2454,7 @@ impl<'a> InterfaceInner<'a> {
                     debug_assert!(tx_buffer.as_ref().len() == tx_len);
 
                     ip_repr.emit(&mut tx_buffer, &cx.caps.checksum);
+                    packet.emit_tos(&mut tx_buffer, &cx.caps.checksum);
 
                     let payload = &mut tx_buffer[ip_repr.buffer_len()..];
                     packet.emit_payload(ip_repr, payload, &cx.caps);

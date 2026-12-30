@@ -325,6 +325,11 @@ impl Syscall<'_> {
                 if addr != 8 {
                     return Err(LxError::EINVAL);
                 }
+                // An io thread's mask is the kernel's: all blocked but
+                // `SIGKILL` and `SIGSTOP`.
+                if crate::file::io_uring::is_io_thread(thread.id()) {
+                    return Err(LxError::EPERM);
+                }
                 let v = UserInPtr::<u64>::from(data).read()?;
                 let mut mask = linux_object::signal::Sigset::new(v as _);
                 mask.remove(LinuxSignal::SIGKILL);

@@ -1293,6 +1293,12 @@ impl UserContext {
                 crate::fault_bridge::publish_context(&mut self.0);
                 self.0.run_fncall()
             } else {
+                // The TSS's I/O bitmap: on for this trip if and only if the
+                // caller armed it for this thread (`crate::ioport`), off
+                // otherwise. First, before any way back without going out,
+                // so an arming never outlives the trip it was made for.
+                #[cfg(target_arch = "x86_64")]
+                trapframe::ioport::enter();
                 #[cfg(target_arch = "x86_64")]
                 if self.refuse_noncanonical_entry() {
                     return;

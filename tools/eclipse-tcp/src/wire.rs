@@ -218,11 +218,22 @@ fn add_words(bytes: &[u8]) -> u64 {
     // in a word, so long as all are summed the same way (RFC 1071): eight
     // bytes a step in the machine's order, with the carry folded back,
     // and the 16 bits swapped once at the end.
-    let mut sum = 0u64;
-    let mut eights = bytes.chunks_exact(8);
+    // Thirty-two bytes a step into 128 bits, whose top holds the carries
+    // (an add and an add-with-carry each eight bytes).
+    let word = |c: &[u8]| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+    let mut wide = 0u128;
+    let mut runs = bytes.chunks_exact(32);
+    for c in &mut runs {
+        wide += word(&c[..8]) as u128;
+        wide += word(&c[8..16]) as u128;
+        wide += word(&c[16..24]) as u128;
+        wide += word(&c[24..]) as u128;
+    }
+    let (s, carry) = (wide as u64).overflowing_add((wide >> 64) as u64);
+    let mut sum = s + carry as u64;
+    let mut eights = runs.remainder().chunks_exact(8);
     for c in &mut eights {
-        let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-        let (s, carry) = sum.overflowing_add(w);
+        let (s, carry) = sum.overflowing_add(word(c));
         sum = s + carry as u64;
     }
     let rest = eights.remainder();
@@ -492,6 +503,35 @@ mod tests {
         let back = parse_options(&b, true).unwrap();
         assert!(back.fastopen_exp);
         assert_eq!(back.fastopen, o.fastopen);
+    }
+
+    #[test]
+    fn words_add_up_as_rfc_1071_says_at_every_length() {
+        // The plain sum: sixteen bits a step, big-endian.
+        fn plain(bytes: &[u8]) -> u64 {
+            let mut sum = 0u64;
+            for c in bytes.chunks(2) {
+                sum += ((c[0] as u64) << 8) | c.get(1).map_or(0, |&b| b as u64);
+            }
+            fold(sum) as u64
+        }
+        let mut x = 0x9e37_79b9u32;
+        let bytes: Vec<u8> = (0..300)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                if i % 7 == 0 {
+                    0xff
+                } else {
+                    x as u8
+                }
+            })
+            .collect();
+        for len in 0..bytes.len() {
+            assert_eq!(add_words(&bytes[..len]), plain(&bytes[..len]), "{len}");
+        }
+        assert_eq!(add_words(&[0xff; 1000]), plain(&[0xff; 1000]));
     }
 
     #[test]

@@ -29,8 +29,11 @@ pub const INIT_INUM: u64 = 0xEFFF_FFFC;
 /// How deep namespaces may nest (`MAX_PID_NS_LEVEL`).
 pub const MAX_LEVEL: u32 = 32;
 
-/// The highest number a namespace gives (`pid_max`).
-pub const PID_MAX: u32 = 4_194_304;
+/// One past the highest number a namespace gives now: `kernel.pid_max`,
+/// which `/proc/sys/kernel/pid_max` sets.
+pub fn pid_max() -> u32 {
+    zircon_object::object::pid_max()
+}
 
 static NEXT_INUM: AtomicU64 = AtomicU64::new(0xF200_0000);
 
@@ -55,8 +58,10 @@ struct Table {
     next: u32,
     /// The last numbers given back, still answered for the KoID that had
     /// them: a `wait` reports the pid of the child it has just reaped, and
-    /// the reap is what gave the number back. A KoID is never used again, so
-    /// an old entry can only ever answer for its own task.
+    /// the reap is what gave the number back. A KoID comes back from the pid
+    /// pool only once the count has gone round it (or `ns_last_pid` is
+    /// written), so an old entry answers for its own task the moment after
+    /// the reap, which is when it is asked.
     retired: VecDeque<(KoID, u32)>,
 }
 
@@ -150,7 +155,7 @@ impl PidNamespace {
 
     /// Give `koid` a number here and in every namespace above this one but
     /// the machine's (`alloc_pid`). The first process is the init. `ENOMEM`
-    /// once its init is dead or past [`PID_MAX`], as Linux answers a fork
+    /// once its init is dead or past [`pid_max`], as Linux answers a fork
     /// there; nothing is kept from a refused one.
     pub fn attach(self: &Arc<Self>, koid: KoID, is_process: bool) -> LxResult<()> {
         self.attach_at(koid, is_process, &[])
@@ -209,10 +214,15 @@ impl PidNamespace {
             }
             return Ok(n);
         }
-        let start = t.next.clamp(1, PID_MAX);
+        let max = pid_max();
+        let start = if (1..max).contains(&t.next) {
+            t.next
+        } else {
+            2
+        };
         let mut n = start;
         while t.by_number.contains_key(&n) {
-            n = if n >= PID_MAX { 2 } else { n + 1 };
+            n = if n + 1 >= max { 2 } else { n + 1 };
             if n == start {
                 return Err(LxError::ENOMEM);
             }
@@ -227,14 +237,30 @@ impl PidNamespace {
         Ok(n)
     }
 
-    /// The last number handed out here (`idr_get_cursor() - 1`), whether its
-    /// task is still alive or not; 0 before the first. `None` for the
-    /// machine's namespace, whose numbers are KoIDs.
-    pub fn last_number(&self) -> Option<u32> {
+    /// The last number handed out here (`idr_get_cursor() - 1`, what
+    /// `ns_last_pid` and the fifth field of `/proc/loadavg` say), whether
+    /// its task is still alive or not; 0 before the first. In the machine's
+    /// namespace, whose numbers are KoIDs, the pid pool's.
+    pub fn last_number(&self) -> u32 {
         if self.is_initial() {
-            return None;
+            return zircon_object::object::pid_numbers::last() as u32;
         }
-        Some(self.table.lock().next.saturating_sub(1))
+        self.table.lock().next.saturating_sub(1)
+    }
+
+    /// A write of `ns_last_pid` (`idr_set_cursor(&ns->idr, last + 1)`): the
+    /// next number handed out here is the first free one after `last`.
+    /// `EINVAL` past `pid_max`, as `proc_dointvec_minmax` answers.
+    pub fn set_last_number(&self, last: u32) -> LxResult<()> {
+        if last >= pid_max() {
+            return Err(LxError::EINVAL);
+        }
+        if self.is_initial() {
+            zircon_object::object::pid_numbers::set_last(KoID::from(last));
+        } else {
+            self.table.lock().next = last + 1;
+        }
+        Ok(())
     }
 
     /// Take `koid`'s numbers back, here and above (`free_pid`).
@@ -345,12 +371,22 @@ impl PidNumber {
     }
 }
 
-impl Drop for PidNumber {
-    fn drop(&mut self) {
-        let koid = *self.koid.get_mut();
+impl PidNumber {
+    /// Give the numbers back now (`free_pid` at `release_task()`), not when
+    /// the object that holds them drops: a pidfd or an open `/proc/<pid>`
+    /// keeps the dead task, not its numbers. Once; the drop then does
+    /// nothing, so a KoID given to somebody else in between keeps its own.
+    pub fn release_now(&self) {
+        let koid = self.koid.swap(0, Ordering::AcqRel);
         if koid != 0 {
             self.ns.detach(koid);
         }
+    }
+}
+
+impl Drop for PidNumber {
+    fn drop(&mut self) {
+        self.release_now();
     }
 }
 

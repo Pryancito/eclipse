@@ -94,6 +94,9 @@ pub const CAP_SYSLOG: u32 = 34;
 /// `CAP_LAST_CAP` (`CAP_CHECKPOINT_RESTORE`); `capget`, `prctl`'s bounding
 /// set and [`Capabilities::has`] all measure against this one number.
 pub const CAP_LAST_CAP: u32 = 40;
+/// `CAP_CHECKPOINT_RESTORE` (5.9): what a write of `ns_last_pid` and
+/// `clone3`'s `set_tid` take, besides `CAP_SYS_ADMIN`.
+pub const CAP_CHECKPOINT_RESTORE: u32 = 40;
 
 /// Every capability there is, `CAP_VALID_MASK`: root's permitted set, and
 /// the bounding set of a process nothing has narrowed. `capset(2)` keeps
@@ -377,9 +380,22 @@ impl Credentials {
     /// (`CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`), by the effective ids or
     /// as `access(2)` asks, by the real ones. Empty outside the initial user
     /// namespace: a capability over an inode by its owner
-    /// (`capable_wrt_inode_uidgid`) is not here.
+    /// (`capable_wrt_inode_uidgid`) is [`dac_caps_over`](Self::dac_caps_over).
     pub fn dac_caps(&self, use_effective: bool) -> Capabilities {
-        if !self.user_ns.is_initial() {
+        self.dac_caps_over(use_effective, None)
+    }
+
+    /// [`Self::dac_caps`] over an inode owned by `owner` (uid, gid): in a
+    /// user namespace that maps both, the capabilities it holds there
+    /// count (`capable_wrt_inode_uidgid`).
+    pub fn dac_caps_over(&self, use_effective: bool, owner: Option<(u32, u32)>) -> Capabilities {
+        // An owner an idmapped mount does not map is mapped nowhere, not
+        // even in the machine's namespace.
+        let refused = match owner {
+            Some((uid, gid)) => !self.maps_inode(uid, gid),
+            None => !self.user_ns.is_initial(),
+        };
+        if refused {
             return Capabilities {
                 effective: 0,
                 ..self.caps
@@ -390,6 +406,23 @@ impl Credentials {
         } else {
             self.caps.for_access(self.ruid)
         }
+    }
+
+    /// `privileged_wrt_inode_uidgid`: their user namespace maps both the
+    /// owner and the group of the inode.
+    pub fn maps_inode(&self, uid: u32, gid: u32) -> bool {
+        let invalid = crate::fs::idmap::INVALID_VFS_ID;
+        uid != invalid
+            && gid != invalid
+            && self.user_ns.up(IdKind::Uid, uid).is_some()
+            && self.user_ns.up(IdKind::Gid, gid).is_some()
+    }
+
+    /// `capable_wrt_inode_uidgid`: `cap` in their own user namespace, over
+    /// an inode owned by ids that namespace maps. In the machine's
+    /// namespace that is [`Self::capable`].
+    pub fn capable_wrt_inode(&self, cap: u32, uid: u32, gid: u32) -> bool {
+        self.caps.has(cap) && self.maps_inode(uid, gid) && crate::landlock::cap_allowed(cap)
     }
 
     /// The uid the kernel uid `kid` is to them.

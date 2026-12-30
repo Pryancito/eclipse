@@ -152,7 +152,13 @@ fn getsockopt_checks_the_fd_then_optlen_and_null_optval_is_a_copy_fault() {
             let val_at = val.as_mut_ptr() as usize;
             // An unknown level on a closed fd is about the fd.
             assert_eq!(
-                s.sys_getsockopt(999, SOL_PACKET, 1, val_at.into(), len_at.into()),
+                s.sys_getsockopt(
+                    999,
+                    SOL_PACKET,
+                    1,
+                    val_at.into(),
+                    UserInOutPtr::<u32>::from(len_at)
+                ),
                 Err(LxError::EBADF)
             );
             // An AF_UNIX socket has no `ops->getsockopt`, so every level but
@@ -162,7 +168,13 @@ fn getsockopt_checks_the_fd_then_optlen_and_null_optval_is_a_copy_fault() {
             // `level != SOL_IP`. Only AF_INET6 (`ipv6_getsockopt`) and
             // netlink/AF_PACKET say `ENOPROTOOPT` for a foreign level.
             assert_eq!(
-                s.sys_getsockopt(fd, SOL_PACKET, 1, val_at.into(), len_at.into()),
+                s.sys_getsockopt(
+                    fd,
+                    SOL_PACKET,
+                    1,
+                    val_at.into(),
+                    UserInOutPtr::<u32>::from(len_at)
+                ),
                 Err(LxError::EOPNOTSUPP)
             );
             for (domain, want) in [
@@ -171,27 +183,51 @@ fn getsockopt_checks_the_fd_then_optlen_and_null_optval_is_a_copy_fault() {
             ] {
                 let inet = s.sys_socket(domain, SOCK_STREAM, 0).unwrap();
                 assert_eq!(
-                    s.sys_getsockopt(inet, SOL_PACKET, 1, val_at.into(), len_at.into()),
+                    s.sys_getsockopt(
+                        inet,
+                        SOL_PACKET,
+                        1,
+                        val_at.into(),
+                        UserInOutPtr::<u32>::from(len_at)
+                    ),
                     Err(want),
                     "{domain}"
                 );
             }
             // NULL with room to copy into is EFAULT; with none it is fine.
             assert_eq!(
-                s.sys_getsockopt(fd, SOL_SOCKET, SO_TYPE, 0.into(), len_at.into()),
+                s.sys_getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_TYPE,
+                    0.into(),
+                    UserInOutPtr::<u32>::from(len_at)
+                ),
                 Err(LxError::EFAULT)
             );
             let mut zero = [0u32];
             let zero_at = zero.as_mut_ptr() as usize;
             assert_eq!(
-                s.sys_getsockopt(fd, SOL_SOCKET, SO_TYPE, 0.into(), zero_at.into()),
+                s.sys_getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_TYPE,
+                    0.into(),
+                    UserInOutPtr::<u32>::from(zero_at)
+                ),
                 Ok(0)
             );
             // A negative optlen is EINVAL.
             let mut neg = [u32::MAX];
             let neg_at = neg.as_mut_ptr() as usize;
             assert_eq!(
-                s.sys_getsockopt(fd, SOL_SOCKET, SO_TYPE, val_at.into(), neg_at.into()),
+                s.sys_getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_TYPE,
+                    val_at.into(),
+                    UserInOutPtr::<u32>::from(neg_at)
+                ),
                 Err(LxError::EINVAL)
             );
         })

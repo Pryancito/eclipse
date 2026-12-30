@@ -282,10 +282,28 @@ impl PidFd {
     /// first `min(usize, 88)` bytes and zeroes the rest of a larger struct.
     fn get_info(&self, arg: usize, usize: usize) -> LxResult<usize> {
         use crate::process::ProcessExt;
+        // `pidfd_info`: no struct at all is a bad argument (LTP
+        // ioctl_pidfd05), not a fault.
+        if arg == 0 {
+            return Err(LxError::EINVAL);
+        }
         let mask = kernel_hal::user::UserInPtr::<u64>::from(arg)
             .read()
             .map_err(|_| LxError::EFAULT)?;
         let linux = self.process.try_linux().ok_or(LxError::ESRCH)?;
+        // The caller's PID namespace: a process with no number there is not
+        // one it can be told about, live or reaped (`pid_in_current_pidns`,
+        // `ESRCH` before 6.19; LTP ioctl_pidfd06). The numbers it gets are
+        // the ones it would see (`task_pid_vnr`).
+        let ns = crate::cgroup::current_process()
+            .and_then(|p| p.try_linux().map(|l| l.pid_ns().clone()));
+        let vnr = |koid: KoID| match &ns {
+            Some(ns) => ns.number_of(koid),
+            None => u32::try_from(koid).ok(),
+        };
+        if vnr(self.process.id()).is_none() {
+            return Err(LxError::ESRCH);
+        }
         let mut info = PidfdInfo::default();
         if mask & PIDFD_INFO_EXIT != 0 && self.thread.is_none() && linux.is_reaped() {
             if let Status::Exited(code) = self.process.status() {
@@ -321,9 +339,9 @@ impl PidFd {
             info.sgid = c.sgid;
             info.fsuid = c.fsuid;
             info.fsgid = c.fsgid;
-            info.ppid = linux.parent().map_or(0, |p| p.id()) as u32;
-            info.tgid = self.process.id() as u32;
-            info.pid = self.task_id() as u32;
+            info.ppid = linux.parent().and_then(|p| vnr(p.id())).unwrap_or(0);
+            info.tgid = vnr(self.process.id()).unwrap_or(0);
+            info.pid = vnr(self.task_id()).unwrap_or(0);
             info.mask |= PIDFD_INFO_PID | PIDFD_INFO_CREDS;
         }
         if mask & PIDFD_INFO_SUPPORTED_MASK != 0 {

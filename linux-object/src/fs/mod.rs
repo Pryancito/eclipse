@@ -2,7 +2,22 @@
 
 pub mod acl;
 mod block_mount;
+mod btrfs_fiemap;
+mod btrfs_ioctl;
 mod btrfs_mount;
+mod btrfs_remap;
+mod btrfs_subvol_mount;
+pub use btrfs_fiemap::{btrfs_fiemap_ioctl, btrfs_trim};
+pub use fsverity::FS_VERITY_FL;
+pub mod verity_sig;
+
+/// Write down what of `inode` is only in the page cache.
+pub fn flush_cached_pages(inode: &alloc::sync::Arc<dyn rcore_fs::vfs::INode>) {
+    file::cache_flush(inode, 0, usize::MAX);
+}
+pub use btrfs_mount::verity::{
+    btrfs_verity_target, note_writer as note_btrfs_writer, BtrfsVerity, VerityFile,
+};
 pub mod cgroupfs;
 pub mod ctty;
 pub(crate) mod dcache;
@@ -19,19 +34,30 @@ mod eclipsefs_pending;
 pub(crate) mod epoll;
 /// System-wide `epoll_wait(2)` usage counters, for `/proc/perf/kernel`.
 pub use epoll::stats as epoll_stats;
+/// Device-mapper: `/dev/mapper/control` and `/dev/dm-N`.
+pub mod dm;
+pub mod dnotify;
 mod drm_bring_up;
 mod eventfd;
 pub mod exec_content;
+pub mod fanotify;
 mod file;
 mod flagged_fs;
 pub mod flock;
+pub mod freeze;
 mod fstab_line;
+pub mod fuse;
 mod handle_fd;
+/// hugetlbfs: files whose pages are 2 MiB pages of the huge page pool.
+pub mod hugetlbfs;
 pub mod hunter_config;
 pub mod hunter_feeds;
+pub mod idmap;
 pub mod inotify;
+pub mod io_uring;
 pub mod ioctl;
 mod kbd_layout;
+pub mod kmsg;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub mod kvm;
 /// `/dev/kvm` on aarch64 (EL2) and riscv64 (H extension).
@@ -85,11 +111,13 @@ mod mount_ops;
 mod mount_state;
 mod mountinfo;
 pub mod nfs;
+pub mod overlayfs;
 mod perf;
 mod pidfd;
 mod pipe;
 mod proc_self;
 mod procfs;
+mod propagation;
 pub(crate) use procfs::{proc_comm, thread_comm, thread_comm_unlocked};
 mod pseudo;
 pub mod pty;
@@ -102,6 +130,7 @@ pub mod served;
 pub mod sigio_edge;
 mod signalfd;
 pub mod stdio;
+pub mod ublk;
 /// `/sys/bus/usb/devices`: the USB devices a controller found, which is
 /// where `lsusb` looks. Published by whoever drives the controller, which by
 /// default is a userspace driver (`loader/src/linux/usb_announce.rs`).
@@ -264,11 +293,17 @@ use crate::process::LinuxProcess;
 use devfs::RandomINode;
 /// What opening a `/proc/<pid>` file asks beyond its mode.
 pub use procfs::open_check as proc_open_check;
+pub use procfs::pid_dir_target;
 use procfs::ProcFS;
 pub use procfs::{namespaces_of, nsfs_target, NsRef};
+pub use procfs::{register_timers_reporter, TimerShown};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
+pub use btrfs_ioctl::btrfs_ioctl;
+pub use btrfs_remap::{
+    btrfs_copy_reflink, btrfs_remap_ioctl, btrfs_shift, btrfs_zero, copy_reflink,
+};
 pub use dmabuf::{
     sync_begins_access, sync_file_usage, DmaBuf, DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
     DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_IOCTL_SYNC,
@@ -288,6 +323,23 @@ pub fn mount_id_of(inode: &Arc<dyn INode>) -> usize {
     (&**inode as &dyn core::any::Any)
         .downcast_ref::<MNode>()
         .map_or(0, MNode::mount_id)
+}
+
+/// Whether `inode`, whose metadata says `ino`, is the root of the mount the
+/// walk reached it through (`STATX_ATTR_MOUNT_ROOT`). A pseudo file the walk
+/// took a shortcut to (`/proc`, `/sys`) is the root of its own
+/// filesystem's mount when it is that filesystem's root.
+pub fn is_mount_root(inode: &Arc<dyn INode>, ino: usize) -> bool {
+    if let Some(m) = (&**inode as &dyn core::any::Any).downcast_ref::<MNode>() {
+        return m.is_mount_root_numbered(ino);
+    }
+    match (
+        inode.node_identity(),
+        inode.fs().root_inode().node_identity(),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Whether `inode` is one of procfs's magic links: `/proc/<pid>/fd/N`,
@@ -392,7 +444,7 @@ lazy_static! {
 }
 
 /// The mounts [`dress_root`] makes on every root it dresses.
-const DRESSED_TARGETS: [&str; 11] = [
+const DRESSED_TARGETS: [&str; 12] = [
     "/",
     "/dev",
     "/dev/shm",
@@ -404,6 +456,7 @@ const DRESSED_TARGETS: [&str; 11] = [
     "/var/cache/apk",
     "/proc",
     "/sys",
+    "/sys/fs/fuse/connections",
 ];
 
 /// Whether [`create_root_fs`] has dressed a root already.
@@ -769,7 +822,7 @@ fn new_mount_entry(
         // are written `rw,nosuid,nodev,...` and Linux prints `relatime` on
         // every one of them; one whose filesystem keeps no access times says
         // `noatime` (`MountState::line`).
-        options: state.line(options),
+        options: state.line(&mount_fd::shown(options)),
         state,
         backed: true,
     }
@@ -1004,7 +1057,11 @@ fn has_locked_below(mounts: &[MountEntry], path: &str) -> bool {
 }
 
 pub(crate) fn remount_flags(target: &str, flags: usize, data: &str) -> LxResult<()> {
-    remount_entry(&mut mnt_ns::current().table().lock(), target, flags, data)
+    let ns = mnt_ns::current();
+    mount_ops::reopen_writable(&ns, target, flags, data)?;
+    let table = ns.table();
+    let mut mounts = table.lock();
+    remount_entry(&mut mounts, target, flags, data)
 }
 
 /// `mount -o remount`, over the table it is given.
@@ -1413,6 +1470,19 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
         let _ = (events, waker, seen);
         None
     }
+    /// Run `l` at each event the file publishes for `events`, with what was
+    /// published and the flags after it, in the publisher's context: once
+    /// per event, as a callback on Linux's wait queue (`io_poll_wake`) is.
+    /// `l` runs under the file's own locks and must not touch the file.
+    /// `None`: the file has no such source.
+    fn listen_events(
+        &self,
+        events: PollEvents,
+        l: crate::sync::Listener,
+    ) -> Option<crate::sync::ReadinessSub> {
+        let _ = (events, l);
+        None
+    }
     /// manipulates the underlying device parameters of special files
     fn ioctl(&self, _request: usize, _arg1: usize, _arg2: usize, _arg3: usize) -> LxResult<usize> {
         Err(LxError::ENOSYS)
@@ -1476,6 +1546,13 @@ pub trait FileLike: KernelObject + downcast_rs::DowncastSync {
     /// socket reports its receive queue, a pipe its buffer -- rather than
     /// generically, so this is where each kind says what it has.
     fn readable_bytes(&self) -> Option<usize> {
+        None
+    }
+    /// Bytes sent and not yet out of this end's send queue, for an inet
+    /// socket's `SIOCOUTQ` (`sk_wmem_alloc`; unacknowledged for TCP).
+    /// `None`: no protocol `ioctl` answers it (what io_uring's
+    /// `SOCKET_URING_OP_SIOCINQ`/`SIOCOUTQ` take as `EOPNOTSUPP`).
+    fn unsent_bytes(&self) -> Option<usize> {
         None
     }
     /// Whether the peer will send no more: what `EPOLLRDHUP` / `POLLRDHUP`
@@ -1716,6 +1793,10 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     devfs_mknod(&devfs_root, "null", Arc::new(NullINode::new()));
     devfs_mknod(&devfs_root, "zero", Arc::new(ZeroINode::new()));
     devfs_mknod(&devfs_root, "full", Arc::new(FullINode::new()));
+    // `/dev/kmsg`: the kernel log as records (`kmsg`); kernel lines reach it
+    // from here on.
+    devfs_mknod(&devfs_root, "kmsg", Arc::new(kmsg::KmsgDev::new()));
+    kmsg::install_tap();
     // `/dev/kvm` only where guests can run, as on Linux without kvm-intel /
     // kvm-amd loaded.
     #[cfg(all(
@@ -1729,6 +1810,8 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     if kvm::KvmDev::available() {
         devfs_mknod(&devfs_root, "kvm", Arc::new(kvm::KvmDev::new()));
     }
+    // `/dev/fuse`: filesystems served by a program (`fuse`).
+    devfs_mknod(&devfs_root, "fuse", Arc::new(fuse::dev::FuseDev::new()));
     // `/dev/net/tun`: TUN and TAP interfaces (`crate::net::tun`).
     match devfs_root.add_dir("net") {
         Ok(net_dir) => {
@@ -1740,6 +1823,15 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
+    devfs_mknod(
+        &devfs_root,
+        "btrfs-control",
+        devfs::btrfs_control::BtrfsControl::new(),
+    );
+    // `/dev/mapper/control`.
+    dm::init_nodes(&devfs_root);
+    // `/dev/ublk-control` (`fs::ublk`).
+    ublk::init_nodes(&devfs_root);
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:
@@ -2134,6 +2226,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
             warn!("failed to mknod /dev/{}: {:?}", &fname, e);
         } else {
             eclipsefs_mount::register_block_device(&fname, block.clone());
+            devfs::nvme::add_generic_node(&devfs_root, &fname, block, i);
             if devfs::blockdev::is_removable_disk(name) {
                 removable_nodes.push(fname.clone());
             }
@@ -2404,22 +2497,24 @@ fn dress_root(
     // mount DevFS at /dev
     let dev = resolve_mount_dir(rootfs, &root, root_fstype, "dev", 0o666);
     warn!("[boot] create_root_fs: mount devfs on /dev");
-    if let Err(e) = dev.mount(devfs) {
-        warn!("[boot] create_root_fs: mount /dev failed: {:?}", e);
-    } else {
-        register_mount("devfs", "/dev", "devtmpfs", "rw,nosuid", None);
-        // `/dev/shm` is served by a RamFS inserted directly into devfs (see the
-        // `add("shm", ...)` above); it is not a MountFS mount, because `/dev/*`
-        // lookups bypass MountFS via the `lookup_virtual_fs` fast path. Register
-        // it in the mount table only so `/proc/mounts` reflects reality.
-        register_line("tmpfs", "/dev/shm", "tmpfs", &tmpfs_mount_opts());
-        // The same for `/dev/pts`, with the options it behaves as having.
-        register_line(
-            "devpts",
-            "/dev/pts",
-            "devpts",
-            "rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000",
-        );
+    match dev.mount(devfs) {
+        Err(e) => warn!("[boot] create_root_fs: mount /dev failed: {:?}", e),
+        Ok(mounted) => {
+            *DEV_MOUNTFS.write() = Some(mounted);
+            register_mount("devfs", "/dev", "devtmpfs", "rw,nosuid", None);
+            // `/dev/shm` is served by a RamFS inserted directly into devfs (see the
+            // `add("shm", ...)` above); it is not a MountFS mount, because `/dev/*`
+            // lookups bypass MountFS via the `lookup_virtual_fs` fast path. Register
+            // it in the mount table only so `/proc/mounts` reflects reality.
+            register_line("tmpfs", "/dev/shm", "tmpfs", &tmpfs_mount_opts());
+            // The same for `/dev/pts`, with the options it behaves as having.
+            register_line(
+                "devpts",
+                "/dev/pts",
+                "devpts",
+                "rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=000",
+            );
+        }
     }
 
     // mount RamFS at /tmp — frame-backed pages, shared MemTotal/2 ceiling with
@@ -2507,6 +2602,15 @@ fn dress_root(
             "sysfs",
             "/sys",
             "sysfs",
+            "rw,nosuid,nodev,noexec,relatime",
+            None,
+        );
+        // `/sys/fs/fuse/connections` is the `fusectl` tree, where
+        // systemd mounts it on Linux.
+        register_mount(
+            "fusectl",
+            "/sys/fs/fuse/connections",
+            "fusectl",
             "rw,nosuid,nodev,noexec,relatime",
             None,
         );
@@ -2890,9 +2994,10 @@ async fn mount_fstab(root: &Arc<MNode>) {
     }
 }
 
+pub use mount_fd::path_now;
 pub use mount_ops::{
-    fstype_known, mount_fs, nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option,
-    with_resolved_addr,
+    attach_detached, clone_tree, fstype_known, mount_fs, mount_setattr, mount_setattr_in,
+    nfs_host_to_resolve, pivot_root, umount_fs, with_addr_option, with_resolved_addr,
 };
 pub use mount_state::{
     check_umount_flags, MS_BIND, MS_MOVE, MS_PROPAGATION, MS_REMOUNT, ST_VALID, UMOUNT_NOFOLLOW,
@@ -3330,6 +3435,13 @@ impl LinuxProcess {
         }
 
         let follow_max_depth = if follow { FOLLOW_MAX_DEPTH } else { 0 };
+        // A path the kernel keeps of a file of a detached mount (an overlay
+        // layer given by its descriptor): no walk from a root reaches it,
+        // so it is found from the mount. No path from a user has a NUL in it.
+        if mount_fd::is_detached_path(path) {
+            walked.set(path);
+            return mount_fd::lookup_detached(path).ok_or(LxError::ENOENT);
+        }
         if path.starts_with('/') {
             // The fast path leads to the kernel's own `/proc`, `/sys` and
             // `/dev`, which are what the initial mount namespace has there.
@@ -3411,8 +3523,7 @@ impl LinuxProcess {
         } else {
             // `path_init`: a `dirfd` open on a socket or an eventfd is
             // `ENOTDIR`, as one open on a regular file is.
-            let file = self.get_file_or(dirfd, LxError::ENOTDIR)?;
-            (file.inode(), file.path().clone())
+            self.dir_of_fd(dirfd)?
         };
         walked.set_owned(from);
         Ok(start.lookup_walked(path, follow_max_depth, Some(walked))?)
@@ -3508,6 +3619,16 @@ pub(crate) fn virtual_fs_top(path: &str) -> Option<&'static str> {
     })
 }
 
+/// The mount of the kernel's devfs on `/dev` of the machine's root.
+static DEV_MOUNTFS: spin::RwLock<Option<Arc<MountFS>>> = spin::RwLock::new(None);
+
+/// Whether something is mounted inside the kernel's `/dev` (an overlay or a
+/// tmpfs made under `/dev/shm`): the walk from the raw devfs root does not
+/// see it, so `/dev` paths then go the whole way through the mounts.
+fn dev_has_submounts() -> bool {
+    DEV_MOUNTFS.read().as_ref().is_some_and(|m| m.has_mounts())
+}
+
 fn lookup_virtual_fs(
     path: &str,
     follow_times: usize,
@@ -3515,6 +3636,9 @@ fn lookup_virtual_fs(
 ) -> Option<LxResult<Arc<dyn INode>>> {
     let path = path.trim_end_matches('/');
     let top = virtual_fs_top(path)?;
+    if top == "/dev" && dev_has_submounts() {
+        return None;
+    }
     // Until there is a devfs, `/dev` is a directory of the root.
     let dev = match top {
         "/dev" => Some(DEVFS_ROOT.lock().clone()?),
@@ -3622,6 +3746,13 @@ mod auto_root_tests;
 /// `drivers/char/mem.c` puts the position back to 0 and answers 0, whatever
 /// the offset and whence. They checked it as on a file, and a seek to a
 /// negative offset was `EINVAL` (stress-ng `full` failed).
+/// `/dev/random` and `/dev/urandom`: `noop_llseek` answers the position the
+/// file is at and moves nothing, whatever the offset and whence (gVisor
+/// `LseekDevUrandom`: a seek to -10 succeeds).
+pub(crate) fn seeks_nowhere(inode: &dyn INode) -> bool {
+    inode.downcast_ref::<RandomINode>().is_some()
+}
+
 pub(crate) fn seeks_to_zero(inode: &dyn INode) -> bool {
     inode.downcast_ref::<NullINode>().is_some()
         || inode.downcast_ref::<ZeroINode>().is_some()

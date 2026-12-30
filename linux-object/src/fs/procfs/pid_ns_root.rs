@@ -101,7 +101,7 @@ impl INode for ProcNsRoot {
                 Some(nr) => {
                     let koid = self.ns.koid_of(nr).ok_or(FsError::EntryNotFound)?;
                     crate::process::find_task(koid).ok_or(FsError::EntryNotFound)?;
-                    Ok(Arc::new(ProcPidDirINode { pid: koid }))
+                    Ok(Arc::new(ProcPidDirINode::new(koid)))
                 }
                 None => PROC_ROOT.find(name),
             },

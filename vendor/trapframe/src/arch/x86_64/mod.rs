@@ -5,7 +5,6 @@ mod fpown;
 mod gdt;
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 mod idt;
-#[cfg(feature = "ioport_bitmap")]
 #[cfg(any(target_os = "none", target_os = "uefi"))]
 pub mod ioport;
 #[cfg(any(target_os = "none", target_os = "uefi"))]

@@ -97,8 +97,7 @@ fn prepare_open_inode(inode: Arc<dyn INode>, owner: u32, group: u32) -> LxResult
             .is_some()
         {
             linux_object::fs::pty::alloc_ptmx(owner)
-        } else if let Some(ptmx) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtmxNode>()
-        {
+        } else if let Some(ptmx) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtmxNode>() {
             // The `ptmx` of a `newinstance` devpts mount: a pair of its own.
             ptmx.open_master(owner, group)
         } else if let Some(pts) = inode.downcast_ref::<linux_object::fs::pty::devpts::PtsNode>() {
@@ -402,7 +401,11 @@ impl Syscall<'_> {
         // `O_RDWR`, as `anon_inode_getfile` is given for every anonymous
         // object but inotify's: it is what `F_GETFL` reports and what the
         // mode of the `/proc/<pid>/fd` link says.
-        let tfd = TimerFd::new(open_flags | OpenFlags::RDWR, clock);
+        let tfd = TimerFd::new_on(
+            open_flags | OpenFlags::RDWR,
+            clock,
+            linux_object::process::time_ns::TimensClock::of(clockid),
+        );
         let fd = self.linux_process().add_file(tfd)?;
         Ok(fd.into())
     }
@@ -456,11 +459,18 @@ impl Syscall<'_> {
                     v.value_ns(),
                     v.interval_ns()
                 );
-                tfd.set_time(
-                    v.value_ns(),
-                    v.interval_ns(),
-                    flags & TFD_TIMER_ABSTIME != 0,
-                );
+                let abs = flags & TFD_TIMER_ABSTIME != 0;
+                let mut value_ns = v.value_ns();
+                // An absolute expiry on a clock a time namespace moves is on
+                // the caller's clock (`timens_ktime_to_host`), and never so
+                // far back that it reads as a disarm.
+                if abs && value_ns != 0 && tfd.timens_clock().is_some() {
+                    let own = core::time::Duration::from_nanos(value_ns);
+                    let host =
+                        linux_object::process::time_ns::current().to_host(tfd.timens_clock(), own);
+                    value_ns = (host.as_nanos() as u64).max(1);
+                }
+                tfd.set_time(value_ns, v.interval_ns(), abs);
                 Ok(())
             },
         )?;
@@ -578,6 +588,11 @@ impl Syscall<'_> {
         let ret = self.openat_path(dir_fd, path, flags, mode, Some(&mut waits));
         let Some((file, partner)) = waits else {
             if let Ok(fd) = ret {
+                // `do_dentry_open`: the permission listeners, then the leases.
+                // An open defers its `IN_OPEN` only while one listens.
+                if super::inotify_hooks::defers_open() {
+                    self.open_permission_of(FileDesc::from(fd)).await?;
+                }
                 self.break_leases_of_open(FileDesc::from(fd), flags).await?;
             }
             return ret;
@@ -588,6 +603,23 @@ impl Syscall<'_> {
         linux_object::process::interruptible(end.partner(partner)).await?;
         let fd = self.linux_process().add_file(file)?;
         Ok(fd.into())
+    }
+
+    /// fanotify's `FAN_OPEN_PERM` for the file just opened as `fd`, and its
+    /// `FAN_OPEN`: on a refusal the descriptor is closed again.
+    async fn open_permission_of(&self, fd: FileDesc) -> LxResult<()> {
+        let proc = self.linux_process();
+        let Ok(file) = proc.get_file_like(fd)?.downcast_arc::<File>() else {
+            return Ok(());
+        };
+        let hook: core::pin::Pin<
+            alloc::boxed::Box<dyn core::future::Future<Output = LxResult<()>> + Send + '_>,
+        > = alloc::boxed::Box::pin(super::inotify_hooks::open_permission(&file));
+        let res = hook.await;
+        if res.is_err() {
+            let _ = proc.close_file(fd);
+        }
+        res
     }
 
     /// `break_lease` of `do_dentry_open`, for the file just opened as `fd`:
@@ -741,6 +773,9 @@ impl Syscall<'_> {
             }
 
             // `walked` is where the walk ended: what the file is named.
+            // A creation in a FUSE directory is its server's `CREATE`,
+            // which opens the file too: kept until the open takes it.
+            let mut fuse_create = None;
             let (inode, created, walked) = if flags.contains(OpenFlags::CREATE) {
                 // A dangling link names the file to create: the name the walk
                 // goes on with, once one was followed, and how many were.
@@ -760,6 +795,10 @@ impl Syscall<'_> {
                     // Only a name to make needs `w` on the directory: `lookup_open`
                     // keeps `may_o_create`'s error for a name that is not there,
                     // so `O_CREAT` opens one that is, and `O_EXCL` is EEXIST.
+                    // `O_EXCL`: what the server says now, not what was kept.
+                    if flags.contains(OpenFlags::EXCLUSIVE) {
+                        linux_object::fs::fuse::forget_name(&dir_inode, file_name);
+                    }
                     break match dir_inode.find(file_name) {
                         Ok(file_inode) => {
                             if flags.contains(OpenFlags::EXCLUSIVE) {
@@ -807,10 +846,10 @@ impl Syscall<'_> {
                             open_resolved_type(flags, metadata.type_)?;
                             let (read, write) = open_needs(flags);
                             if write || flags.contains(OpenFlags::TRUNCATE) {
-                                proc.check_access(&metadata, 0o2, true)?;
+                                proc.check_access_of(&file_inode, &metadata, 0o2, true)?;
                             }
                             if read {
-                                proc.check_access(&metadata, 0o4, true)?;
+                                proc.check_access_of(&file_inode, &metadata, 0o4, true)?;
                             }
                             (file_inode, false, walked)
                         }
@@ -834,6 +873,11 @@ impl Syscall<'_> {
                                 proc.create_mode(&dir_metadata, super::dir::create_perm(mode));
                             // `lookup_open`: a directory with no `->create`
                             // (`/proc`, `/sys`) is `EACCES` to `O_CREAT`.
+                            fuse_create = Some(linux_object::fs::fuse::creating(
+                                &dir_inode,
+                                flags.bits() as u32,
+                                proc.umask() as u32,
+                            ));
                             let inode = match dir_inode.create(
                                 file_name,
                                 FileType::File,
@@ -858,12 +902,17 @@ impl Syscall<'_> {
                                 Err(e) => return Err(e.into()),
                             };
                             linux_object::fs::dcache_invalidate_name(&dir_inode, file_name);
-                            proc.initialize_created_metadata(
-                                &inode,
-                                Some(&dir_metadata),
-                                create_mode,
-                                false,
-                            )?;
+                            // A FUSE server makes the file as it was asked
+                            // (`CREATE` carries the mode and the caller's
+                            // ids): nothing to set after.
+                            if !linux_object::fs::fuse::is_fuse_inode(&inode) {
+                                proc.initialize_created_metadata(
+                                    &inode,
+                                    Some(&dir_metadata),
+                                    create_mode,
+                                    false,
+                                )?;
+                            }
                             walked.enter(String::from(file_name));
                             (inode, true, walked)
                         }
@@ -921,11 +970,27 @@ impl Syscall<'_> {
                 open_resolved_type(flags, metadata.type_)?;
                 let (read, write) = open_needs(flags);
                 if read {
-                    let verdict = proc.check_access(&metadata, 0o4, true);
+                    let verdict = proc.check_access_of(&inode, &metadata, 0o4, true);
                     linux_object::fs::fd_permission(verdict, &inode, self.zircon_process())?;
                 }
                 if write {
-                    proc.check_access(&metadata, 0o2, true)?;
+                    // `sb_permission` before the mode bits: a file on a
+                    // read-only mount is `EROFS` to any writer. Asked only
+                    // once the mode has refused.
+                    proc.check_access_of(&inode, &metadata, 0o2, true)
+                        .map_err(|e| {
+                            let mount_refuses = e == LxError::EACCES
+                                && matches!(
+                                    metadata.type_,
+                                    FileType::File | FileType::Dir | FileType::SymLink
+                                )
+                                && linux_object::fs::path_is_read_only(&walked.path());
+                            if mount_refuses {
+                                LxError::EROFS
+                            } else {
+                                e
+                            }
+                        })?;
                 }
                 (inode, false, walked)
             };
@@ -996,7 +1061,30 @@ impl Syscall<'_> {
                     if fl & 0x20 != 0 && ((writes && !flags.contains(OpenFlags::APPEND)) || trunc) {
                         return Err(LxError::EPERM);
                     }
+                    // `fsverity_file_open`: a verity file opens for
+                    // reading only (and `O_TRUNC` is a size change,
+                    // `fsverity_prepare_setattr`).
+                    if fl & linux_object::fs::FS_VERITY_FL != 0 {
+                        if writes || trunc {
+                            return Err(LxError::EPERM);
+                        }
+                        // `ensure_verity_info`: its signature, as checked
+                        // when it was loaded.
+                        if let Some(t) = linux_object::fs::btrfs_verity_target(&inode) {
+                            if let Some(file) = t.info()? {
+                                file.signature?;
+                            }
+                        }
+                    }
                 }
+            }
+            // `ovl_open`: an overlay's file opened to be changed is
+            // copied up first.
+            if !flags.is_path()
+                && (open_needs(flags).1 || flags.contains(OpenFlags::TRUNCATE))
+                && metadata.type_ == FileType::File
+            {
+                linux_object::fs::overlayfs::copy_up_for_write(&inode)?;
             }
             // `may_open`: "O_NOATIME can only be set by the owner or
             // superuser", after the permission checks.
@@ -1025,7 +1113,10 @@ impl Syscall<'_> {
                 // to go by parents (its name no longer leads to it).
                 let parent = (linux_object::landlock::current().is_some()
                     && metadata.type_ != FileType::Dir)
-                    .then(|| proc.lookup_inode_at(dir_fd, linux_object::fs::split_path(path).0, true).ok())
+                    .then(|| {
+                        proc.lookup_inode_at(dir_fd, linux_object::fs::split_path(path).0, true)
+                            .ok()
+                    })
                     .flatten();
                 linux_object::landlock::fs::open_check(
                     &proc.root_inode(),
@@ -1133,6 +1224,15 @@ impl Syscall<'_> {
             } else {
                 opened
             };
+            // `/dev/kmsg`: every open reads the records from a position of
+            // its own.
+            if !flags.is_path() {
+                if let Some(dev) = inode.downcast_ref::<linux_object::fs::kmsg::KmsgDev>() {
+                    let kmsg = linux_object::fs::kmsg::KmsgFile::new(flags, dev.inode_id());
+                    let fd = proc.add_file(kmsg)?;
+                    return Ok(fd.into());
+                }
+            }
             // `/dev/net/tun`: every open is a file of its own, attached to
             // no interface until `TUNSETIFF`.
             if !flags.is_path()
@@ -1144,6 +1244,23 @@ impl Syscall<'_> {
                 let fd = proc.add_file(tun)?;
                 return Ok(fd.into());
             }
+            // `/dev/fuse`: every open is a file of its own, attached to no
+            // connection until a mount or `FUSE_DEV_IOC_CLONE`.
+            if !flags.is_path() {
+                if let Some(dev) = inode.downcast_ref::<linux_object::fs::fuse::dev::FuseDev>() {
+                    let f = linux_object::fs::fuse::dev::FuseDevFile::new(flags, dev);
+                    let fd = proc.add_file(f)?;
+                    return Ok(fd.into());
+                }
+            }
+            // A FUSE file is opened on its server (`OPEN`), or was by the
+            // `CREATE` that made it.
+            let inode = if flags.is_path() {
+                inode
+            } else {
+                linux_object::fs::fuse::opened(inode, flags.bits() as u32)?
+            };
+            drop(fuse_create);
             let file = File::new(inode, flags, abs_path.clone());
             if let Some(g) = &landlock_allowed {
                 file.set_landlock_grant(g);
@@ -1155,7 +1272,8 @@ impl Syscall<'_> {
             }
             let fd = proc.add_file(file.clone())?;
             if !flags.is_path() {
-                super::inotify_hooks::opened(&file, &metadata, created, truncated);
+                let defer = waits.is_some() && super::inotify_hooks::defers_open();
+                super::inotify_hooks::opened(&file, &metadata, created, truncated, defer);
             }
             // A session leader with no terminal takes the first one it opens
             // (`tty_open_proc_set_tty`); `O_NOCTTY` and `O_PATH` take none.
@@ -1202,7 +1320,15 @@ impl Syscall<'_> {
         // stale-fd DRM ioctl can be traced to whoever closed it. debug level:
         // closing card0 is normal application behavior (X and every DRM client
         // probe-and-close at startup); available under LOG=debug when hunting.
+        let mut flushed = Ok(());
         if let Ok(f) = proc.get_file_like(fd) {
+            // `filp_close`: a FUSE file's server hears of every close
+            // (`FLUSH`), and its error is the close's.
+            if linux_object::fs::fuse::any_mounted() {
+                if let Some(file) = f.downcast_ref::<File>() {
+                    flushed = linux_object::fs::fuse::flush(&file.inode());
+                }
+            }
             if linux_object::fs::record_lock::posix_ever_taken() {
                 for owner in proc.fd_table_sharers(self.zircon_process().id()) {
                     linux_object::fs::record_lock::release_on_close(&*f, owner);
@@ -1220,6 +1346,7 @@ impl Syscall<'_> {
         }
 
         proc.close_file(fd)?;
+        flushed?;
         Ok(0)
     }
 
@@ -1372,6 +1499,14 @@ impl Syscall<'_> {
         let proc = self.linux_process();
         let (read, write) = Pipe::create_pair_for(proc.fsuid(), proc.fsgid());
         read.set_packet(base_flags.contains(OpenFlags::DIRECT));
+        // `alloc_pipe_info`: past `fs.pipe-max-size`, a user without
+        // `CAP_SYS_RESOURCE` gets a pipe of that size instead (LTP fcntl35).
+        let max = linux_object::sysctl::pipe_max_size();
+        if max < linux_object::fs::PIPE_DEFAULT_CAPACITY
+            && !proc.capable(linux_object::process::CAP_SYS_RESOURCE)
+        {
+            let _ = read.set_capacity(max);
+        }
         // What `/proc/<pid>/fd/N` says of both ends, `pipe:[ino]`. It said
         // `pipe_r:[]` and `pipe_w:[]`, with no number to tell one pipe from
         // another or to match against `fstat`.
@@ -1489,7 +1624,10 @@ impl Syscall<'_> {
     pub fn sys_inotify_init1(&self, flags: usize) -> SysResult {
         info!("inotify_init1: flags={:#x}", flags);
         let flags = anon_fd_flags(flags, ANON_CLOEXEC | ANON_NONBLOCK)?;
-        let inotify = linux_object::fs::Inotify::new(flags);
+        // One of the caller's `fs.inotify.max_user_instances`, by its
+        // effective user (`inotify_new_group`): `EMFILE` past it.
+        let euid = self.linux_process().euid();
+        let inotify = linux_object::fs::Inotify::new_for(flags, euid)?;
         let fd = self.linux_process().add_file(inotify)?;
         Ok(fd.into())
     }

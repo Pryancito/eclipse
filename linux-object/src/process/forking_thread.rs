@@ -20,6 +20,34 @@ impl LinuxProcess {
     pub fn forking_thread(&self) -> KoID {
         self.inner.lock().forking_thread
     }
+
+    /// The children thread `tid` forked, zombies included, oldest first:
+    /// `/proc/<pid>/task/<tid>/children` (`get_children_pid` walks the
+    /// thread's own `children` list, where a child stays until it is
+    /// reaped).
+    pub fn children_forked_by(&self, tid: KoID) -> Vec<KoID> {
+        let live: Vec<Arc<Process>> = {
+            let inner = self.inner.lock();
+            inner.children.values().cloned().collect()
+        };
+        let mut out: Vec<KoID> = live
+            .iter()
+            .filter(|c| c.try_linux().is_some_and(|lp| lp.forking_thread() == tid))
+            .map(|c| c.id())
+            .collect();
+        let inner = self.inner.lock();
+        out.extend(
+            inner
+                .reaped_children
+                .iter()
+                .filter(|(_, z)| z.forker == tid)
+                .map(|(pid, _)| *pid),
+        );
+        drop(inner);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 /// Thread `tid` of `proc` is leaving while others live on: every live child

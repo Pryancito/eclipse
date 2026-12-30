@@ -642,14 +642,56 @@ fn a_served_eclipsefs_answers_its_ioctls_and_attributes_and_a_takeover_keeps_the
     assert_eq!(v.ioctl(&names, &data, &mut out), Err(libc::EXDEV));
 }
 
+/// btrfs answers its own ioctls (quotas, subvolumes) and nothing else of
+/// the extras; what they change is made again after a takeover.
 #[test]
-fn a_served_btrfs_answers_no_ioctl_and_keeps_no_attribute() {
+fn a_served_btrfs_answers_its_ioctls_and_a_takeover_keeps_them() {
+    use btrfs::ioctl::{
+        BTRFS_IOC_GET_FSLABEL, BTRFS_IOC_QGROUP_LIMIT, BTRFS_IOC_QUOTA_CTL,
+        BTRFS_IOC_SUBVOL_CREATE, BTRFS_IOC_SUBVOL_GETFLAGS,
+    };
+    use fatserve::wire::{CHANGED_DIR, FACT_ADMIN, FACT_READABLE, FACT_READ_ONLY};
     let (platter, mut held) = (Btrfs::platter(), Held::new());
-    let mut v = open::<Btrfs>(&platter, &mut held);
+    let facts = FACT_READABLE | FACT_ADMIN;
     let mut out = vec![0u8; 4096];
-    let data = ioctl_data(eclipsefs::ioctl::FS_IOC_GETFLAGS, 0, 0, &[0; 4]);
-    assert_eq!(v.ioctl("", &data, &mut out), Err(libc::ENOTTY));
-    assert_eq!(v.xattr("\0user.a", 0, &[], &mut out), Err(libc::EOPNOTSUPP));
+    {
+        let mut v = open::<Btrfs>(&platter, &mut held);
+        let data = ioctl_data(eclipsefs::ioctl::FS_IOC_GETFLAGS, 0, facts, &[0; 4]);
+        assert_eq!(v.ioctl("", &data, &mut out), Err(libc::ENOTTY));
+        assert_eq!(v.xattr("\0user.a", 0, &[], &mut out), Err(libc::EOPNOTSUPP));
+        let data = ioctl_data(BTRFS_IOC_GET_FSLABEL, 0, facts, &[0; 256]);
+        assert_eq!(v.ioctl("", &data, &mut out).map(|r| r.2), Ok(256));
+        // Quotas on, a limit, a subvolume.
+        let mut ctl = [0u8; 16];
+        ctl[0] = 1;
+        let data = ioctl_data(BTRFS_IOC_QUOTA_CTL, 0, facts, &ctl);
+        assert_eq!(v.ioctl("", &data, &mut out).map(|r| r.0), Ok(0));
+        let mut arg = vec![0u8; 4096];
+        arg[8..11].copy_from_slice(b"sub");
+        let data = ioctl_data(BTRFS_IOC_SUBVOL_CREATE, 0, facts, &arg);
+        let (_, changed, _) = v.ioctl("", &data, &mut out).unwrap();
+        assert_ne!(changed & CHANGED_DIR, 0, "the kernel is told to list again");
+        assert!(listing(&mut v, "").iter().any(|e| e.0 == "sub"));
+        let mut lim = [0u8; 48];
+        lim[0..8].copy_from_slice(&5u64.to_le_bytes());
+        lim[8..16].copy_from_slice(&1u64.to_le_bytes()); // MAX_RFER
+        lim[16..24].copy_from_slice(&(1u64 << 30).to_le_bytes());
+        let data = ioctl_data(BTRFS_IOC_QGROUP_LIMIT, 0, facts, &lim);
+        v.ioctl("", &data, &mut out).unwrap();
+        // Not without CAP_SYS_ADMIN, and not on a read-only mount.
+        let data = ioctl_data(BTRFS_IOC_QUOTA_CTL, 0, FACT_READABLE, &ctl);
+        assert_eq!(v.ioctl("", &data, &mut out), Err(libc::EPERM));
+        let data = ioctl_data(BTRFS_IOC_SUBVOL_CREATE, 0, facts | FACT_READ_ONLY, &arg);
+        assert_eq!(v.ioctl("", &data, &mut out), Err(libc::EROFS));
+        // Dies.
+    }
+    let mut v = open::<Btrfs>(&platter, &mut held);
+    assert!(listing(&mut v, "").iter().any(|e| e.0 == "sub"));
+    let data = ioctl_data(BTRFS_IOC_SUBVOL_GETFLAGS, 0, facts, &[0; 8]);
+    assert_eq!(v.ioctl("sub", &data, &mut out).map(|r| r.0), Ok(0));
+    assert!(v.fs.quota_enabled());
+    let five = v.fs.qgroups().into_iter().find(|g| g.id == 5).unwrap();
+    assert_eq!(five.limit.max_rfer, 1 << 30);
 }
 
 /// A name that is not UTF-8 comes from the kernel as its bytes, which

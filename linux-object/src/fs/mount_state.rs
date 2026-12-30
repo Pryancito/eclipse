@@ -1,6 +1,6 @@
 //! Per-mount flags shared between the mount table and mounted filesystems.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use lock::Mutex;
 
 /// Linux mount(2) flag bits used by Eclipse.
@@ -13,8 +13,7 @@ pub const MS_BIND: usize = 4096;
 pub const MS_MOVE: usize = 8192;
 #[allow(dead_code)]
 pub const MS_REC: usize = 16384;
-/// The propagation types (`do_change_type`). Every mount here is private (no
-/// peer groups), so asking for any of them changes nothing: see `mnt_ns`.
+/// The propagation types (`do_change_type`): see `propagation`.
 pub const MS_UNBINDABLE: usize = 1 << 17;
 pub const MS_PRIVATE: usize = 1 << 18;
 pub const MS_SLAVE: usize = 1 << 19;
@@ -26,6 +25,8 @@ pub const MS_PROPAGATION: usize = MS_UNBINDABLE | MS_PRIVATE | MS_SLAVE | MS_SHA
 /// for `MS_NOATIME` or `MS_STRICTATIME`, so the bit itself changes nothing.
 pub const MS_NOATIME: usize = 1024;
 pub const MS_NODIRATIME: usize = 2048;
+/// `MS_NOSYMFOLLOW`: a walk follows no symlink of the mount.
+pub const MS_NOSYMFOLLOW: usize = 256;
 #[allow(dead_code)]
 pub const MS_RELATIME: usize = 1 << 21;
 pub const MS_STRICTATIME: usize = 1 << 24;
@@ -51,6 +52,8 @@ pub const ST_NOEXEC: usize = 0x0008;
 pub const ST_NOATIME: usize = 0x0400;
 pub const ST_NODIRATIME: usize = 0x0800;
 pub const ST_RELATIME: usize = 0x1000;
+/// And `ST_NOSYMFOLLOW`.
+pub const ST_NOSYMFOLLOW: usize = 0x2000;
 /// `f_flags` is filled in. Without it glibc's `statvfs` does not believe the
 /// word and looks for the mount's line in `/proc/mounts` instead.
 pub const ST_VALID: usize = 0x0020;
@@ -123,6 +126,12 @@ pub struct MountState {
     /// `MS_NODIRATIME`. Nothing here moves a directory's access time (ramfs
     /// does not on a listing), so it is only reported.
     nodiratime: Mutex<bool>,
+    /// `MS_NOSYMFOLLOW`: a path walk does not follow a symlink on this
+    /// mount (`ELOOP`); `readlink` still reads it.
+    nosymfollow: AtomicBool,
+    /// Files open for writing through this mount (`mnt_writers`): while
+    /// there are any it is not made read-only.
+    writers: core::sync::atomic::AtomicUsize,
     /// The filesystem under this mount never writes an access time back
     /// (`FileSystem::updates_atime`), so the mount is `noatime` whatever
     /// it is asked: that is what it does, and what it says.
@@ -130,6 +139,16 @@ pub struct MountState {
     /// What a less privileged mount namespace may not undo
     /// ([`MountState::lock`]): the `LOCK_*` bits.
     locks: AtomicU8,
+    /// The peer group it is in (`mnt_group_id`), 0 for none: a shared mount.
+    /// See `propagation`.
+    shared: AtomicU32,
+    /// The peer group it receives from (`mnt_master`), 0 for none: a slave.
+    master: AtomicU32,
+    /// `MS_UNBINDABLE`: it cannot be bound anywhere.
+    unbindable: AtomicBool,
+    /// `mnt_idmap`: the ids of its files as this mount shows them
+    /// (`MOUNT_ATTR_IDMAP`). Set once, on a mount nobody sees yet.
+    idmap: super::idmap::Slot,
 }
 
 /// `MNT_LOCK_READONLY` and friends: the flag was set when the mount was
@@ -161,8 +180,14 @@ impl MountState {
             opened_read_only: AtomicBool::new(false),
             atime: Mutex::new(flags_atime(flags, data)),
             nodiratime: Mutex::new(flags_nodiratime(flags, data)),
+            nosymfollow: AtomicBool::new(flags_nosymfollow(flags, data)),
+            writers: core::sync::atomic::AtomicUsize::new(0),
             keeps_no_atime: AtomicBool::new(false),
             locks: AtomicU8::new(0),
+            shared: AtomicU32::new(0),
+            master: AtomicU32::new(0),
+            unbindable: AtomicBool::new(false),
+            idmap: super::idmap::Slot::default(),
         }
     }
 
@@ -178,9 +203,73 @@ impl MountState {
             opened_read_only: AtomicBool::new(self.is_opened_read_only()),
             atime: Mutex::new(*self.atime.lock()),
             nodiratime: Mutex::new(self.is_nodiratime()),
+            nosymfollow: AtomicBool::new(self.is_nosymfollow()),
+            writers: core::sync::atomic::AtomicUsize::new(0),
             keeps_no_atime: AtomicBool::new(self.keeps_no_atime()),
             locks: AtomicU8::new(self.locks()),
+            // A copy into a new namespace is a peer of a shared mount and a
+            // slave of what it is a slave of (`clone_mnt` with `CL_COPY_ALL`
+            // keeps both); an unbindable one stays unbindable.
+            shared: AtomicU32::new(self.shared()),
+            master: AtomicU32::new(self.master()),
+            unbindable: AtomicBool::new(self.is_unbindable()),
+            // `clone_mnt`: a copy shows the ids the same way.
+            idmap: self.idmap.duplicate(),
         }
+    }
+
+    /// Its idmapping, `None` for a mount that shows the ids as they are.
+    pub fn idmap(&self) -> Option<alloc::sync::Arc<super::idmap::MntIdmap>> {
+        self.idmap.get()
+    }
+
+    /// Whether it is idmapped (`is_idmapped_mnt`).
+    pub fn is_idmapped(&self) -> bool {
+        self.idmap.is_set()
+    }
+
+    /// Give it `map` (`mnt_idmap` of `mount_setattr`).
+    pub fn set_idmap(&self, map: alloc::sync::Arc<super::idmap::MntIdmap>) {
+        self.idmap.set(map)
+    }
+
+    /// Its peer group, 0 when it is not shared.
+    pub fn shared(&self) -> u32 {
+        self.shared.load(Ordering::Acquire)
+    }
+
+    /// The peer group it is a slave of, 0 when it is none's.
+    pub fn master(&self) -> u32 {
+        self.master.load(Ordering::Acquire)
+    }
+
+    /// Whether it may not be bound (`MS_UNBINDABLE`).
+    pub fn is_unbindable(&self) -> bool {
+        self.unbindable.load(Ordering::Acquire)
+    }
+
+    /// Put it in the peer group `group` (0: none) as a slave of `master`
+    /// (0: none's).
+    pub fn set_propagation(&self, group: u32, master: u32, unbindable: bool) {
+        self.shared.store(group, Ordering::Release);
+        self.master.store(master, Ordering::Release);
+        self.unbindable.store(unbindable, Ordering::Release);
+    }
+
+    /// What `show_mountinfo` prints between the mount's options and the
+    /// `-`: `shared:N`, `master:N`, `unbindable`, each with a space before.
+    pub fn propagation_fields(&self) -> alloc::string::String {
+        let mut out = alloc::string::String::new();
+        if self.shared() != 0 {
+            out.push_str(&alloc::format!(" shared:{}", self.shared()));
+        }
+        if self.master() != 0 {
+            out.push_str(&alloc::format!(" master:{}", self.master()));
+        }
+        if self.is_unbindable() {
+            out.push_str(" unbindable");
+        }
+        out
     }
 
     /// The `LOCK_*` bits.
@@ -279,7 +368,8 @@ impl MountState {
     /// remount built, says what the mount does, which a filesystem that
     /// keeps no access times can decide over the caller.
     pub fn line(&self, options: &str) -> alloc::string::String {
-        with_atime_words(options, self.atime(), self.is_nodiratime())
+        let line = with_atime_words(options, self.atime(), self.is_nodiratime());
+        super::idmap::with_idmapped_word(line, self.is_idmapped())
     }
 
     /// Records that the filesystem under this mount was opened read-only.
@@ -288,6 +378,11 @@ impl MountState {
     }
 
     /// Whether a remount to read-write must be refused (`EROFS`).
+    /// The filesystem was made writable by a remount (`reopen_writable`).
+    pub fn clear_opened_read_only(&self) {
+        self.opened_read_only.store(false, Ordering::Relaxed);
+    }
+
     pub fn is_opened_read_only(&self) -> bool {
         self.opened_read_only.load(Ordering::Relaxed)
     }
@@ -335,6 +430,7 @@ impl MountState {
             | bit(self.is_nodev(), ST_NODEV)
             | bit(self.is_noexec(), ST_NOEXEC)
             | bit(self.is_nodiratime(), ST_NODIRATIME)
+            | bit(self.is_nosymfollow(), ST_NOSYMFOLLOW)
             | match self.atime() {
                 AtimeMode::Never => ST_NOATIME,
                 AtimeMode::Relatime => ST_RELATIME,
@@ -355,7 +451,51 @@ impl MountState {
         self.set_nodev(flags_nodev(flags, data));
         *self.atime.lock() = flags_atime(flags, data);
         *self.nodiratime.lock() = flags_nodiratime(flags, data);
+        self.nosymfollow
+            .store(flags_nosymfollow(flags, data), Ordering::Release);
     }
+
+    /// Whether a walk may not follow a symlink on this mount.
+    /// A file was opened for writing through it, or one such closed.
+    pub fn add_writer(&self, up: bool) {
+        use core::sync::atomic::Ordering::AcqRel;
+        if up {
+            self.writers.fetch_add(1, AcqRel);
+        } else {
+            self.writers.fetch_sub(1, AcqRel);
+        }
+    }
+
+    /// Whether a file is open for writing through it.
+    pub fn has_writers(&self) -> bool {
+        self.writers.load(core::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    pub fn is_nosymfollow(&self) -> bool {
+        self.nosymfollow.load(Ordering::Acquire)
+    }
+
+    /// The flags this mount has now, as `mount(2)` bits: what a
+    /// `mount_setattr` starts from.
+    pub fn ms_flags(&self) -> usize {
+        let bit = |set: bool, bit: usize| if set { bit } else { 0 };
+        bit(self.is_read_only(), MS_RDONLY)
+            | bit(self.is_nosuid(), MS_NOSUID)
+            | bit(self.is_nodev(), MS_NODEV)
+            | bit(self.is_noexec(), MS_NOEXEC)
+            | bit(self.is_nodiratime(), MS_NODIRATIME)
+            | bit(self.is_nosymfollow(), MS_NOSYMFOLLOW)
+            | match *self.atime.lock() {
+                AtimeMode::Never => MS_NOATIME,
+                AtimeMode::Strict => MS_STRICTATIME,
+                AtimeMode::Relatime => MS_RELATIME,
+            }
+    }
+}
+
+/// `MS_NOSYMFOLLOW`, from the flag word or the data string.
+pub fn flags_nosymfollow(flags: usize, data: &str) -> bool {
+    flags & MS_NOSYMFOLLOW != 0 || parse_option_flag(data, "nosymfollow")
 }
 
 /// The access-time mode a `mount(2)` asks for, from the bits or the words,
@@ -496,6 +636,9 @@ pub fn build_options_string(flags: usize, data: &str) -> alloc::string::String {
     }
     if flags_noexec(flags, data) {
         opts.push_str(",noexec");
+    }
+    if flags_nosymfollow(flags, data) {
+        opts.push_str(",nosymfollow");
     }
     // `MS_BIND` is what a call does, not what a mount is: Linux keeps no
     // word for it, and the line of a bind is the line of what it took.

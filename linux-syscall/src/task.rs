@@ -51,16 +51,18 @@ mod ptrace;
 /// `struct sched_attr` in and out.
 mod sched_attr;
 mod sched_task;
+/// The child a `waitid` reports, for the syscall and for io_uring.
+mod waitid_find;
 use sched_task::SchedTask;
 /// The thread a forked child starts with, and the undo when it cannot have one.
 mod clone_into;
 mod fork_start;
-mod set_tid;
-/// The keep-caps, securebits and ambient `prctl` options.
-mod prctl_caps;
 /// `seccomp(2)`.
 mod landlock;
+/// The keep-caps, securebits and ambient `prctl` options.
+mod prctl_caps;
 mod seccomp;
+mod set_tid;
 /// `PR_SET_SYSCALL_USER_DISPATCH` and its `ptrace` requests.
 mod sud;
 use sud::PR_SET_SYSCALL_USER_DISPATCH;
@@ -949,8 +951,16 @@ impl Syscall<'_> {
             return Err(LxError::EINVAL);
         }
         let pidfd_slot = UserOutPtr::from(parent_tid.as_addr());
-        self.clone_with(flags, newsp, parent_tid, pidfd_slot, newtls, child_tid, Vec::new())
-            .await
+        self.clone_with(
+            flags,
+            newsp,
+            parent_tid,
+            pidfd_slot,
+            newtls,
+            child_tid,
+            Vec::new(),
+        )
+        .await
     }
 
     /// [`Self::sys_clone`] with the pidfd's word apart from `parent_tid`, as
@@ -1134,7 +1144,11 @@ impl Syscall<'_> {
             let proc = self.linux_process();
             // `hook_namespace_init`, for each namespace the child gets.
             let ns_bits = (clone_flags - CloneFlags::NEWTIME - CloneFlags::CSIGNAL).bits() as u64
-                | if clone_flags.contains(CloneFlags::NEWTIME) { 0x80 } else { 0 };
+                | if clone_flags.contains(CloneFlags::NEWTIME) {
+                    0x80
+                } else {
+                    0
+                };
             linux_object::landlock::check_ns_flags(ns_bits)?;
             let user_ns = if clone_flags.contains(CloneFlags::NEWUSER) {
                 Some(proc.new_user_ns()?)
@@ -1200,7 +1214,7 @@ impl Syscall<'_> {
                 // `copy_time_ns`: the child's own, as it is forked into
                 // the one for children (`timens_on_fork`).
                 Some(if clone_flags.contains(CloneFlags::NEWTIME) {
-                    copy.with_new_time_for_children()
+                    copy.with_new_time_for_children(&in_ns)
                 } else {
                     copy
                 })
@@ -1433,7 +1447,8 @@ impl Syscall<'_> {
         let set_tid = match v1 > CLONE_ARGS_SIZE_VER0 {
             true => {
                 let n = (v1 - CLONE_ARGS_SIZE_VER0) / 8;
-                let mut w = UserInPtr::<u64>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER0).read_array(n)?;
+                let mut w =
+                    UserInPtr::<u64>::from(uargs.as_addr() + CLONE_ARGS_SIZE_VER0).read_array(n)?;
                 w.resize(2, 0);
                 set_tid::read_set_tid(w[0], w[1])?
             }
@@ -1594,80 +1609,7 @@ impl Syscall<'_> {
         options: u32,
         mut rusage: UserOutPtr<RUsage>,
     ) -> SysResult {
-        let WaitOptions {
-            nohang,
-            reap,
-            interest: (exited, stopped, continued),
-            children,
-            nothread,
-        } = waitid_options(options)?;
-        let interest = WaitInterest {
-            exited,
-            stopped,
-            continued,
-            children,
-            thread: nothread.then(|| self.thread.id()),
-        };
-        let caller = self.zircon_process();
-
-        let res = match idtype {
-            P_PID => {
-                // `kernel_waitid`: an `id_t` read as a `pid_t`, positive.
-                let id = crate::intarg::waitid_id(id, false)?;
-                let koid = self.vpid(id as KoID);
-                match wait_child_reporting(caller, koid, nohang, reap, interest).await {
-                    Ok((code, cpu, uid)) => Ok(Some((koid, code, cpu, uid))),
-                    Err(LxError::EAGAIN) if nohang => Ok(None),
-                    Err(e) => Err(e),
-                }
-            }
-            P_PIDFD => {
-                // `if (upid < 0) return -EINVAL;`, before the descriptor is
-                // looked up: -1, and `PIDFD_SELF_THREAD` (-10000), which no
-                // `waitid` takes, were `EBADF`.
-                let fd = crate::intarg::waitid_id(id, true)?;
-                let pidfd = PidFd::from_file_like(self.linux_process().get_file_like(fd.into())?)?;
-                let target = pidfd.target();
-                // A thread that is not a leader is nobody's child.
-                if pidfd.thread().is_some() || !is_child_process(caller, target) {
-                    return Err(LxError::ECHILD);
-                }
-                // `kernel_waitid`: `O_NONBLOCK` on the pidfd forces `WNOHANG`
-                // for the wait; an empty result becomes `EAGAIN` only when the
-                // caller did not already ask for `WNOHANG`. An early return of
-                // `EAGAIN` whenever the child was still running skipped
-                // `WSTOPPED`/`WCONTINUED` that were already waitable.
-                let wait_nohang = nohang || FileLike::flags(pidfd.as_ref()).non_block();
-                match wait_child_reporting(caller, target.id(), wait_nohang, reap, interest).await {
-                    Ok((code, cpu, uid)) => Ok(Some((target.id(), code, cpu, uid))),
-                    Err(LxError::EAGAIN) => {
-                        pidfd_waitid_empty(nohang)?;
-                        Ok(None)
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            P_ALL => match wait_child_any_reporting(caller, nohang, reap, interest, None).await {
-                Ok(found) => Ok(Some(found)),
-                Err(LxError::EAGAIN) if nohang => Ok(None),
-                Err(e) => Err(e),
-            },
-            P_PGID => {
-                // Zero is the caller's own group; a negative id is EINVAL.
-                let id = crate::intarg::waitid_id(id, true)?;
-                let pgid = if id == 0 {
-                    linux_object::process::get_process_pgid(caller.id()).unwrap_or(caller.id())
-                } else {
-                    self.vpid(id as KoID)
-                };
-                match wait_child_any_reporting(caller, nohang, reap, interest, Some(pgid)).await {
-                    Ok(found) => Ok(Some(found)),
-                    Err(LxError::EAGAIN) if nohang => Ok(None),
-                    Err(e) => Err(e),
-                }
-            }
-            _ => return Err(LxError::EINVAL),
-        };
+        let res = self.waitid_find(idtype, id, options, None).await;
 
         // The WHOLE status word goes into the report: `si_code` and
         // `si_status` are taken out of it together
@@ -1845,9 +1787,16 @@ impl Syscall<'_> {
             &target.mount_at,
             inode,
             None,
-            linux_object::landlock::access_fs::EXECUTE | linux_object::landlock::access_fs::READ_FILE,
+            linux_object::landlock::access_fs::EXECUTE
+                | linux_object::landlock::access_fs::READ_FILE,
             false,
         )?;
+        // The file is open from here on (`do_open_execat`): fanotify's
+        // `FAN_OPEN_EXEC_PERM` and `FAN_OPEN_PERM`, then `FAN_OPEN_EXEC`.
+        let hook: core::pin::Pin<
+            alloc::boxed::Box<dyn core::future::Future<Output = LxResult<()>> + Send + '_>,
+        > = alloc::boxed::Box::pin(crate::file::inotify_hooks::exec_opened(inode, absolute));
+        hook.await?;
         // `mnt_may_suid(bprm->file->f_path.mnt)`: a set-user-ID bit on a file
         // that lives on a `nosuid` mount grants nothing.
         let may_suid = !linux_object::fs::path_is_nosuid(&target.mount_at);
@@ -2294,7 +2243,7 @@ impl Syscall<'_> {
         // hunter state is released centrally in zircon Process::terminate so it
         // covers every teardown path (signal-kill, exception, _exit), not just
         // exit_group — see zircon-object/src/task/process.rs.
-        proc.exit(exit_code_of(exit_code));
+        proc.exit_from(self.thread.id(), exit_code_of(exit_code));
         self.thread.exit_linux(exit_code_of(exit_code) as i32);
         Ok(0)
     }
@@ -2696,9 +2645,11 @@ impl Syscall<'_> {
     ) -> SysResult {
         let thread = self.sched_target(crate::intarg::sched_pid(pid)?)?;
         let ts = if thread.sched_policy() == SCHED_RR {
+            // `kernel.sched_rr_timeslice_ms`.
+            let ns = zircon_object::task::rr_timeslice_ns();
             TimeSpec {
-                sec: 0,
-                nsec: 100_000_000,
+                sec: (ns / 1_000_000_000) as _,
+                nsec: (ns % 1_000_000_000) as _,
             }
         } else {
             TimeSpec { sec: 0, nsec: 0 }

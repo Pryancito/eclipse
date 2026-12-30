@@ -93,6 +93,7 @@ pub(super) fn a_process() -> LinuxProcess {
         parent: Mutex::new(Weak::default()),
         vt: 0,
         exit_path: Default::default(),
+        io_uring_rings: Default::default(),
         exit_stage: Default::default(),
         exited_leader: Default::default(),
         aio: Default::default(),
@@ -109,6 +110,7 @@ pub(super) fn a_process() -> LinuxProcess {
         kmem: crate::kmem::KmemAccount::with_limit(0),
         child_events: Default::default(),
         cgroup: Default::default(),
+        groups: Default::default(),
         inner: Mutex::new(LinuxProcessInner::default()),
     }
 }
