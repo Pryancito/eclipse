@@ -1203,7 +1203,11 @@ impl Syscall<'_> {
         // closing card0 is normal application behavior (X and every DRM client
         // probe-and-close at startup); available under LOG=debug when hunting.
         if let Ok(f) = proc.get_file_like(fd) {
-            linux_object::fs::record_lock::release_on_close(&*f, self.zircon_process().id());
+            if linux_object::fs::record_lock::posix_ever_taken() {
+                for owner in proc.fd_table_sharers(self.zircon_process().id()) {
+                    linux_object::fs::record_lock::release_on_close(&*f, owner);
+                }
+            }
             self.mq_flush(&f);
             if let Some(desc) = linux_object::fs::drm_fd_desc(&f) {
                 debug!(

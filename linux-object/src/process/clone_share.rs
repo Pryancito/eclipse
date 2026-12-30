@@ -38,6 +38,31 @@ impl LinuxProcess {
         Arc::strong_count(&self.inner.lock().fds) > 1
     }
 
+    /// The ids of the processes using this process's descriptor table,
+    /// `me` (this one's id) first: who a `close` closes for. A POSIX lock
+    /// belongs to the table on Linux (`fl_owner` is `current->files`), so
+    /// a close in any of them drops the locks each of them holds on that
+    /// file (generic/478 with `CLONE_FILES`).
+    pub fn fd_table_sharers(&self, me: KoID) -> Vec<KoID> {
+        let fds = self.inner.lock().fds.clone();
+        let mut out = alloc::vec![me];
+        // Ours and the clone just taken: nobody else.
+        if Arc::strong_count(&fds) <= 2 {
+            return out;
+        }
+        for p in super::oom_kill::live_processes() {
+            if p.id() == me {
+                continue;
+            }
+            if let Some(lp) = p.try_linux() {
+                if Arc::ptr_eq(&lp.inner.lock().fds, &fds) {
+                    out.push(p.id());
+                }
+            }
+        }
+        out
+    }
+
     /// `unshare(CLONE_FILES)`: a table shared with another process becomes
     /// a copy of this one's own.
     pub fn unshare_files(&self) {
