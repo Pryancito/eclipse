@@ -178,3 +178,31 @@ fn an_open_file_outlives_its_last_name() {
     }
     check(&img.0);
 }
+
+#[test]
+fn a_cut_inside_a_sector_does_not_bring_back_old_bytes() {
+    if !have_progs() {
+        eprintln!("btrfs-progs not available; skipping");
+        return;
+    }
+    let img = mkfs("cut", 256 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        let root = fs.root_ino();
+        let a = fs.create(root, "a", FileKind::Regular, 0o644, 0).unwrap();
+        fs.write(a, 0, &vec![0x4du8; 0x20000]).unwrap();
+        fs.truncate(a, 0x11200).unwrap();
+        fs.truncate(a, 0x20000).unwrap();
+        let mut buf = vec![0xffu8; 0xe00];
+        fs.read(a, 0x11200, &mut buf).unwrap();
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "old bytes past the cut came back"
+        );
+        let mut head = vec![0u8; 0x200];
+        fs.read(a, 0x11000, &mut head).unwrap();
+        assert!(head.iter().all(|&b| b == 0x4d));
+        fs.sync().unwrap();
+    }
+    check(&img.0);
+}

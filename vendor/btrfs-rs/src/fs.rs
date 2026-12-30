@@ -1562,6 +1562,22 @@ impl Btrfs {
 
     /// All file extents of `ino` overlapping `[start, end)` as
     /// (file_offset, extent).
+    /// Whether a regular extent with bytes on disk maps file offset `off`
+    /// (a hole or an inline extent does not).
+    fn has_disk_bytes_at(&mut self, ino: u64, off: u64) -> Result<bool> {
+        Ok(self
+            .extents_in_range(ino, off, off + 1)?
+            .iter()
+            .any(|(start, ext, _)| match ext {
+                FileExtent::Regular {
+                    disk_bytenr,
+                    num_bytes,
+                    ..
+                } => *disk_bytenr != 0 && *start <= off && off < start + num_bytes,
+                _ => false,
+            }))
+    }
+
     fn extents_in_range(
         &mut self,
         ino: u64,
@@ -2247,6 +2263,24 @@ impl Btrfs {
         }
         if new_size == inode.size {
             return Ok(());
+        }
+        // A cut inside a sector keeps that sector's extent, and with it the
+        // old bytes past the new end: a later grow would show them again
+        // (fsx "READ BAD DATA", xfstests generic/091). Zero them first.
+        let sector = self.vol.sectorsize as u64;
+        if new_size < inode.size
+            && new_size % sector != 0
+            && self.has_disk_bytes_at(ino, new_size)?
+        {
+            let tail_end = (new_size.div_ceil(sector) * sector).min(inode.size);
+            let zeros = alloc::vec![0u8; (tail_end - new_size) as usize];
+            self.write(ino, new_size, &zeros).map_err(|e| match e {
+                Error::Unsupported("write to a compressed extent") => {
+                    Error::Unsupported("truncate inside a compressed extent")
+                }
+                e => e,
+            })?;
+            inode = self.read_inode(ino)?;
         }
         if new_size > inode.size {
             // NO_HOLES filesystems read missing ranges as zeros; for older
