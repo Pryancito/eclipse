@@ -49,6 +49,10 @@ pub const BTRFS_IOC_INO_LOOKUP_USER: u32 = ioc(W | R, 62, 4096);
 pub const BTRFS_IOC_SNAP_DESTROY_V2: u32 = ioc(W, 63, 4096);
 pub const BTRFS_IOC_DEFAULT_SUBVOL: u32 = ioc(W, 19, 8);
 pub const BTRFS_IOC_BALANCE: u32 = ioc(W, 12, 4096);
+pub const BTRFS_IOC_SET_RECEIVED_SUBVOL: u32 = ioc(W | R, 37, 200);
+/// Answered by the mount itself (the stream goes to a descriptor of the
+/// caller's): see [`crate::Btrfs::send_begin`].
+pub const BTRFS_IOC_SEND: u32 = ioc(W, 38, 72);
 pub const BTRFS_IOC_BALANCE_V2: u32 = ioc(W | R, 32, 1024);
 pub const BTRFS_IOC_BALANCE_CTL: u32 = ioc(W, 33, 4);
 pub const BTRFS_IOC_BALANCE_PROGRESS: u32 = ioc(R, 34, 1024);
@@ -152,6 +156,7 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
             | BTRFS_IOC_INO_LOOKUP_USER
             | BTRFS_IOC_SNAP_DESTROY_V2
             | BTRFS_IOC_DEFAULT_SUBVOL
+            | BTRFS_IOC_SET_RECEIVED_SUBVOL
             | BTRFS_IOC_BALANCE
             | BTRFS_IOC_BALANCE_V2
             | BTRFS_IOC_BALANCE_CTL
@@ -360,6 +365,25 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Resul
                 .subvol_snapshot(ino_root(src), who.ino, &name[..], ro)
                 .map_err(e)?;
             inherit(fs, id, flags, who)?;
+            Ok(0)
+        }
+        BTRFS_IOC_SET_RECEIVED_SUBVOL => {
+            admin()?;
+            if ino_objectid(who.ino) != FIRST_FREE_OBJECTID {
+                return Err(EINVAL);
+            }
+            if get_u64(arg, 64) != 0 {
+                return Err(EINVAL);
+            }
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&arg[..16]);
+            let stime = (get_u64(arg, 32), get_u32(arg, 40));
+            let (rtransid, rtime) = fs
+                .set_received_subvol(ino_root(who.ino), uuid, get_u64(arg, 16), stime)
+                .map_err(e)?;
+            put_u64(arg, 24, rtransid);
+            put_u64(arg, 48, rtime.0);
+            put_u32(arg, 56, rtime.1);
             Ok(0)
         }
         BTRFS_IOC_BALANCE | BTRFS_IOC_BALANCE_V2 => {

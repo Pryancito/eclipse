@@ -176,6 +176,7 @@ fn sync_file_range_flags(register: usize) -> u32 {
 
 mod fs_ioctl_ctx;
 use fs_ioctl_ctx::FsIoctlCtx;
+mod btrfs_send;
 mod fs_flags;
 mod landlock_ioctl;
 mod verity;
@@ -2127,6 +2128,11 @@ impl Syscall<'_> {
         // another descriptor or a device path, which only the process resolves.
         if let Some(file) = file_like.downcast_ref::<File>() {
             let (ctx, cmd) = (FsIoctlCtx { proc }, request as u32);
+            if cmd == btrfs_send::BTRFS_IOC_SEND {
+                if let Some(job) = linux_object::fs::btrfs_send_begin(file, arg1, &ctx) {
+                    return btrfs_send::write_out(proc, job?).await;
+                }
+            }
             if let Some(res) = linux_object::fs::eclipsefs_ioctl(file, cmd, arg1, &ctx)
                 .or_else(|| linux_object::fs::btrfs_remap_ioctl(file, cmd, arg1, &ctx))
                 .or_else(|| linux_object::fs::btrfs_ioctl(file, cmd, arg1, &ctx))

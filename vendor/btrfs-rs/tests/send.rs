@@ -1,0 +1,317 @@
+#![cfg(feature = "std")]
+//! Send streams (`Btrfs::send_begin` / `send_next`): `btrfs receive --dump`
+//! reads them (format, checksums), and a small receiver here applies them
+//! to a directory, which must then match the snapshot, a whole send and an
+//! incremental one on top of it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use btrfs::device::{BlockDevice, FileDevice};
+use btrfs::{Btrfs, FileKind};
+
+fn have_progs() -> bool {
+    Command::new("mkfs.btrfs")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+struct Tmp(PathBuf);
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tmp(name: &str) -> Tmp {
+    Tmp(std::env::temp_dir().join(format!("btrfs-send-{}-{}", std::process::id(), name)))
+}
+
+fn mkfs(name: &str) -> Tmp {
+    let p = tmp(name);
+    let f = fs::File::create(&p.0).unwrap();
+    f.set_len(512 << 20).unwrap();
+    drop(f);
+    let out = Command::new("mkfs.btrfs").arg("-q").arg(&p.0).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    p
+}
+
+fn mount(img: &Path) -> Btrfs {
+    let f = fs::OpenOptions::new().read(true).write(true).open(img).unwrap();
+    let dev: Arc<dyn BlockDevice> = Arc::new(FileDevice::open(f).unwrap());
+    Btrfs::mount(dev, false).unwrap()
+}
+
+fn send(fs: &mut Btrfs, root: u64, parent: Option<u64>) -> Vec<u8> {
+    let mut s = fs.send_begin(root, parent, 0).unwrap();
+    let mut out = Vec::new();
+    loop {
+        let piece = fs.send_next(&mut s, 64 << 10).unwrap();
+        if piece.is_empty() {
+            break;
+        }
+        out.extend_from_slice(&piece);
+    }
+    out
+}
+
+/// `btrfs receive --dump` takes the stream: its commands, one per line.
+fn dump(stream: &[u8], name: &str) -> String {
+    let f = tmp(name);
+    fs::write(&f.0, stream).unwrap();
+    let out = Command::new("btrfs")
+        .args(["receive", "--dump", "-f"])
+        .arg(&f.0)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "receive --dump:\n{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text
+}
+
+/// A receiver: the stream's commands done on a host directory, `base`.
+fn receive(stream: &[u8], base: &Path) -> PathBuf {
+    assert_eq!(&stream[..13], b"btrfs-stream\0");
+    assert_eq!(u32::from_le_bytes(stream[13..17].try_into().unwrap()), 1);
+    let mut off = 17;
+    let mut root = base.to_path_buf();
+    while off < stream.len() {
+        let len = u32::from_le_bytes(stream[off..off + 4].try_into().unwrap()) as usize;
+        let cmd = u16::from_le_bytes(stream[off + 4..off + 6].try_into().unwrap());
+        let crc = u32::from_le_bytes(stream[off + 6..off + 10].try_into().unwrap());
+        let mut whole = stream[off..off + 10 + len].to_vec();
+        whole[6..10].fill(0);
+        assert_eq!(crc32c(&whole), crc, "command {cmd} checksum");
+        let mut attrs: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+        let mut p = off + 10;
+        while p < off + 10 + len {
+            let ty = u16::from_le_bytes(stream[p..p + 2].try_into().unwrap());
+            let l = u16::from_le_bytes(stream[p + 2..p + 4].try_into().unwrap()) as usize;
+            attrs.insert(ty, stream[p + 4..p + 4 + l].to_vec());
+            p += 4 + l;
+        }
+        off += 10 + len;
+        let path = |ty: u16| root.join(String::from_utf8(attrs[&ty].clone()).unwrap());
+        let u64a = |ty: u16| u64::from_le_bytes(attrs[&ty][..8].try_into().unwrap());
+        match cmd {
+            1 => {
+                root = base.join(String::from_utf8(attrs[&15].clone()).unwrap());
+                fs::create_dir(&root).unwrap();
+            }
+            2 => {
+                let name = String::from_utf8(attrs[&15].clone()).unwrap();
+                // The parent is the one directory received before.
+                let parent = fs::read_dir(base).unwrap().next().unwrap().unwrap().path();
+                root = base.join(name);
+                let ok = Command::new("cp").arg("-a").arg(&parent).arg(&root).status().unwrap();
+                assert!(ok.success());
+            }
+            3 => {
+                fs::File::create(path(15)).unwrap();
+            }
+            4 => fs::create_dir(path(15)).unwrap(),
+            5..=7 => {
+                let ok = Command::new("mkfifo").arg(path(15)).status().unwrap();
+                assert!(ok.success());
+            }
+            8 => std::os::unix::fs::symlink(
+                String::from_utf8(attrs[&17].clone()).unwrap(),
+                path(15),
+            )
+            .unwrap(),
+            9 => fs::rename(path(15), path(16)).unwrap(),
+            10 => fs::hard_link(path(17), path(15)).unwrap(),
+            11 => fs::remove_file(path(15)).unwrap(),
+            12 => fs::remove_dir(path(15)).unwrap(),
+            13 | 14 | 19 | 20 => {}
+            15 => {
+                use std::os::unix::fs::FileExt;
+                let f = fs::OpenOptions::new().write(true).open(path(15)).unwrap();
+                f.write_all_at(&attrs[&19], u64a(18)).unwrap();
+            }
+            17 => {
+                let f = fs::OpenOptions::new().write(true).open(path(15)).unwrap();
+                f.set_len(u64a(4)).unwrap();
+            }
+            18 => {
+                let p = path(15);
+                fs::set_permissions(&p, fs::Permissions::from_mode(u64a(5) as u32)).unwrap();
+            }
+            21 => break,
+            other => panic!("command {other}"),
+        }
+    }
+    root
+}
+
+fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
+        }
+    }
+    crc
+}
+
+/// What a tree holds: path → (kind, mode bits, content or target, links).
+type Shape = BTreeMap<String, (char, u32, Vec<u8>, u64)>;
+
+fn shape_of_btrfs(fs: &mut Btrfs, dir: u64, prefix: &str, out: &mut Shape) {
+    for e in fs.readdir(dir).unwrap() {
+        if e.name == "." || e.name == ".." {
+            continue;
+        }
+        let path = format!("{prefix}{}", e.name);
+        let st = fs.stat(e.ino).unwrap();
+        let (kind, content) = match st.kind {
+            FileKind::Dir => ('d', Vec::new()),
+            FileKind::Symlink => ('l', fs.read_link(e.ino).unwrap()),
+            FileKind::Regular => {
+                let mut b = vec![0u8; st.size as usize];
+                let n = fs.read(e.ino, 0, &mut b).unwrap();
+                b.truncate(n);
+                ('f', b)
+            }
+            _ => ('p', Vec::new()),
+        };
+        let links = if kind == 'd' { 0 } else { st.nlink as u64 };
+        out.insert(path.clone(), (kind, st.mode & 0o7777, content, links));
+        if kind == 'd' {
+            shape_of_btrfs(fs, e.ino, &format!("{path}/"), out);
+        }
+    }
+}
+
+fn shape_of_dir(dir: &Path, prefix: &str, out: &mut Shape) {
+    for e in fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        let name = e.file_name().into_string().unwrap();
+        let path = format!("{prefix}{name}");
+        let md = fs::symlink_metadata(e.path()).unwrap();
+        let ft = md.file_type();
+        let (kind, content) = if ft.is_dir() {
+            ('d', Vec::new())
+        } else if ft.is_symlink() {
+            ('l', fs::read_link(e.path()).unwrap().into_os_string().into_vec())
+        } else if ft.is_file() {
+            ('f', fs::read(e.path()).unwrap())
+        } else {
+            ('p', Vec::new())
+        };
+        let links = if kind == 'd' { 0 } else { md.nlink() };
+        let mode = if kind == 'l' { 0o777 } else { md.mode() & 0o7777 };
+        out.insert(path.clone(), (kind, mode, content, links));
+        if kind == 'd' {
+            shape_of_dir(&e.path(), &format!("{path}/"), out);
+        }
+    }
+}
+
+use std::os::unix::ffi::OsStringExt;
+
+fn same_shape(fs: &mut Btrfs, subvol: u64, dir: &Path) {
+    let mut a = Shape::new();
+    let root = fs.subvol_root_ino(subvol);
+    shape_of_btrfs(fs, root, "", &mut a);
+    let mut b = Shape::new();
+    shape_of_dir(dir, "", &mut b);
+    for m in a.values_mut().chain(b.values_mut()) {
+        if m.0 == 'l' {
+            m.1 = 0o777;
+        }
+    }
+    assert_eq!(
+        a.keys().collect::<Vec<_>>(),
+        b.keys().collect::<Vec<_>>(),
+        "names differ"
+    );
+    for (k, v) in &a {
+        let w = &b[k];
+        assert_eq!((v.0, v.1, v.3), (w.0, w.1, w.3), "{k}");
+        assert!(v.2 == w.2, "{k}: contents differ ({} vs {} bytes)", v.2.len(), w.2.len());
+    }
+}
+
+fn file(fs: &mut Btrfs, dir: u64, name: &str, data: &[u8]) -> u64 {
+    let ino = fs.create(dir, name, FileKind::Regular, 0o644, 0).unwrap();
+    fs.write(ino, 0, data).unwrap();
+    ino
+}
+
+#[test]
+fn whole_and_incremental_streams_rebuild_the_snapshots() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("img");
+    let mut fs = mount(&img.0);
+    let top = fs.root_ino();
+    let sv = fs.subvol_create(top, "sv").unwrap();
+    let r = fs.subvol_root_ino(sv);
+    let a = fs.create(r, "a", FileKind::Dir, 0o755, 0).unwrap();
+    let b = fs.create(a, "b", FileKind::Dir, 0o750, 0).unwrap();
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let f1 = file(&mut fs, r, "f1", &big);
+    let f2 = fs.create(a, "f2", FileKind::Regular, 0o600, 0).unwrap();
+    fs.write(f2, 1 << 20, b"tail after a hole").unwrap();
+    fs.link(b, "h", f1).unwrap();
+    fs.symlink(a, "l", b"../f1").unwrap();
+    file(&mut fs, r, "e", b"");
+    file(&mut fs, r, "p", b"PPPP");
+    file(&mut fs, r, "q", b"QQQQQQQQ");
+    fs.create(b, "inner", FileKind::Dir, 0o755, 0).unwrap();
+    fs.set_xattr(f1, b"user.x", b"1", 0).unwrap();
+    let s1 = fs.subvol_snapshot(sv, top, "s1", true).unwrap();
+
+    // Renames, a swap, a deleted file, a directory moved into a new one, a
+    // changed file, a symlink pointing elsewhere, a mode change.
+    fs.rename(a, "f2", r, "f2moved").unwrap();
+    fs.unlink(r, "e").unwrap();
+    fs.write(f1, 4096, b"changed in the middle").unwrap();
+    let n = fs.create(r, "n", FileKind::Dir, 0o755, 0).unwrap();
+    file(&mut fs, n, "x", b"new file");
+    fs.rename(a, "b", n, "b").unwrap();
+    fs.rename(r, "p", r, "tmp").unwrap();
+    fs.rename(r, "q", r, "p").unwrap();
+    fs.rename(r, "tmp", r, "q").unwrap();
+    fs.unlink(a, "l").unwrap();
+    fs.symlink(a, "l", b"elsewhere").unwrap();
+    fs.link(n, "h2", f1).unwrap();
+    let st = fs.stat(f1).unwrap();
+    let _ = st;
+    fs.set_attr(f1, Some(0o100600), None, None, None, None).unwrap();
+    fs.unlink(b, "h").unwrap();
+    let s2 = fs.subvol_snapshot(sv, top, "s2", true).unwrap();
+    fs.sync().unwrap();
+
+    let full = send(&mut fs, s1, None);
+    let inc = send(&mut fs, s2, Some(s1));
+    let d1 = dump(&full, "full");
+    assert!(d1.contains("subvol") && d1.contains("write"), "{d1}");
+    let d2 = dump(&inc, "inc");
+    if std::env::var("SEND_SHOW").is_ok() {
+        eprintln!("{d1}\n----\n{d2}");
+    }
+    assert!(d2.contains("snapshot"), "{d2}");
+
+    let out = tmp("recv");
+    fs::create_dir_all(&out.0).unwrap();
+    let got1 = receive(&full, &out.0);
+    same_shape(&mut fs, s1, &got1);
+    let got2 = receive(&inc, &out.0);
+    same_shape(&mut fs, s2, &got2);
+}

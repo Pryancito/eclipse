@@ -170,7 +170,7 @@ impl Btrfs {
         Ok(out)
     }
 
-    fn root_item_key(&mut self, id: u64) -> Result<(Key, Vec<u8>)> {
+    pub(super) fn root_item_key(&mut self, id: u64) -> Result<(Key, Vec<u8>)> {
         self.tree()
             .find_first_in_range(
                 ROOT_TREE,
@@ -445,6 +445,8 @@ impl Btrfs {
         };
         self.tree()
             .insert(ROOT_TREE, Key::new(id, ROOT_ITEM_KEY, 0), &item)?;
+        let uuid: [u8; 16] = item[247..263].try_into().unwrap();
+        self.uuid_tree_add(&uuid, super::uuid::UUID_KEY_SUBVOL, id)?;
         {
             let mut t = self.tree();
             t.insert(
@@ -527,6 +529,9 @@ impl Btrfs {
                 .free_tree_block(bytenr, id, level, BLOCK_GROUP_METADATA)?;
             self.vol.forget_block(bytenr);
         }
+        let (uuid, received) = self.subvol_uuids(id)?;
+        self.uuid_tree_remove(&uuid, super::uuid::UUID_KEY_SUBVOL, id)?;
+        self.uuid_tree_remove(&received, super::uuid::UUID_KEY_RECEIVED_SUBVOL, id)?;
         let (key, _) = self.root_item_key(id)?;
         self.tree().delete(ROOT_TREE, key)?;
         self.roots.remove(&id);
@@ -646,6 +651,7 @@ impl Btrfs {
         item[351..375].fill(0); // stime, rtime
         self.tree()
             .insert(ROOT_TREE, Key::new(id, ROOT_ITEM_KEY, generation), &item)?;
+        self.uuid_tree_add(&uuid, super::uuid::UUID_KEY_SUBVOL, id)?;
         // The source remembers it was snapshotted now (`last_snapshot`).
         self.tree()
             .update_in_place(ROOT_TREE, src_key, |d| put_u64(d, 200, generation))?;

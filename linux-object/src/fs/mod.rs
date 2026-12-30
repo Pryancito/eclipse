@@ -299,7 +299,7 @@ pub use procfs::{register_timers_reporter, TimerShown};
 use pseudo::Pseudo;
 use sysfs::SysFS;
 
-pub use btrfs_ioctl::btrfs_ioctl;
+pub use btrfs_ioctl::{btrfs_ioctl, btrfs_send_begin, BtrfsSend, BTRFS_IOC_SEND};
 pub use btrfs_remap::{
     btrfs_copy_reflink, btrfs_remap_ioctl, btrfs_shift, btrfs_zero, copy_reflink,
 };
