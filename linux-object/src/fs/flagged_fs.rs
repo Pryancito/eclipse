@@ -72,6 +72,8 @@ impl FileSystem for FlaggedFs {
             fn sync(&self) -> Result<()>;
             fn info(&self) -> FsInfo;
             fn updates_atime(&self) -> bool;
+            fn shutdown(&self, flags: u32) -> Result<()>;
+            fn is_shut_down(&self) -> bool;
         }
     }
 

@@ -34,6 +34,10 @@ pub(super) fn fs_flags_ioctl(
         (0x40, FS_NOATIME_FL),
         (0x80, FS_NODUMP_FL),
     ];
+    // `FS_IOC_SHUTDOWN` (`XFS_IOC_GOINGDOWN`, xfstests `godown`).
+    if cmd == 0x8004_587d {
+        return Some(shutdown(proc, file, arg));
+    }
     if ![
         FS_IOC_GETFLAGS,
         FS_IOC_SETFLAGS,
@@ -129,5 +133,21 @@ pub(super) fn utimes_allowed(inode: &Arc<dyn INode>, explicit: bool) -> LxResult
     match inode.fs_flags() {
         Some(fl) if fl & 0x10 != 0 || (fl & 0x20 != 0 && explicit) => Err(LxError::EPERM),
         _ => Ok(()),
+    }
+}
+
+/// `FS_IOC_SHUTDOWN`: take the file's filesystem down (`CAP_SYS_ADMIN`).
+fn shutdown(proc: &LinuxProcess, file: &File, arg: usize) -> LxResult<usize> {
+    if !proc.capable(linux_object::process::CAP_SYS_ADMIN) {
+        return Err(LxError::EPERM);
+    }
+    let flags = UserInPtr::<u32>::from(arg).read()?;
+    if flags > 2 {
+        return Err(LxError::EINVAL);
+    }
+    match file.inode().fs().shutdown(flags) {
+        Ok(()) => Ok(0),
+        Err(rcore_fs::vfs::FsError::NotSupported) => Err(LxError::ENOTTY),
+        Err(e) => Err(e.into()),
     }
 }
