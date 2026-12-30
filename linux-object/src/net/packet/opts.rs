@@ -241,7 +241,7 @@ impl PacketOpts {
         if slot.is_some() {
             return Err(LxError::EBUSY);
         }
-        if ring.block_size as i32 <= 0 || ring.block_size % PAGE_SIZE != 0 {
+        if ring.block_size as i32 <= 0 || !ring.block_size.is_multiple_of(PAGE_SIZE) {
             return Err(LxError::EINVAL);
         }
         let min_frame = u64::from(hdrlen(self.version)) + u64::from(self.reserve);
@@ -251,7 +251,9 @@ impl PacketOpts {
                 return Err(LxError::EINVAL);
             }
         }
-        if u64::from(ring.frame_size) < min_frame || ring.frame_size % TPACKET_ALIGNMENT != 0 {
+        if u64::from(ring.frame_size) < min_frame
+            || !ring.frame_size.is_multiple_of(TPACKET_ALIGNMENT)
+        {
             return Err(LxError::EINVAL);
         }
         let per_block = ring.block_size / ring.frame_size;
