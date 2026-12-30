@@ -682,6 +682,8 @@ fn build_recv_cmsgs(cmsg: CmsgLayout, fds: &[i32], creds: Option<&[u8; 12]>) -> 
 
 /// `NETLINK_AUDIT` (`include/uapi/linux/netlink.h`).
 const NETLINK_AUDIT: usize = 9;
+/// `NETLINK_GENERIC`.
+const NETLINK_GENERIC: usize = 16;
 
 impl Syscall<'_> {
     /// creates an endpoint for communication and returns a file descriptor that refers to that endpoint.
@@ -828,6 +830,12 @@ impl Syscall<'_> {
                 if protocol_num == NETLINK_AUDIT =>
             {
                 return Err(LxError::EPROTONOSUPPORT);
+            }
+            // Generic netlink: the controller and `TASKSTATS`.
+            (Domain::AF_NETLINK, SocketType::SOCK_RAW | SocketType::SOCK_DGRAM, _)
+                if protocol_num == NETLINK_GENERIC =>
+            {
+                Arc::new(NetlinkSocketState::new_generic(socket_type))
             }
             // AF_NETLINK sockets for interface/address discovery (iproute-style)
             (Domain::AF_NETLINK, SocketType::SOCK_RAW, _)

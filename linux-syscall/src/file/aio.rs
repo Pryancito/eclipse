@@ -295,7 +295,7 @@ impl Syscall<'_> {
                 break;
             }
             let now = kernel_hal::timer::timer_now();
-            if deadline.map_or(false, |d| now >= d) {
+            if deadline.is_some_and(|d| now >= d) {
                 break;
             }
             // Nothing here completes later than its submission, so what is

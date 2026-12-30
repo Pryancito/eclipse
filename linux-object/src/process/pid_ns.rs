@@ -153,14 +153,28 @@ impl PidNamespace {
     /// once its init is dead or past [`PID_MAX`], as Linux answers a fork
     /// there; nothing is kept from a refused one.
     pub fn attach(self: &Arc<Self>, koid: KoID, is_process: bool) -> LxResult<()> {
+        self.attach_at(koid, is_process, &[])
+    }
+
+    /// [`Self::attach`] with the numbers `clone3`'s `set_tid` asks for:
+    /// `wanted[0]` here, `wanted[1]` in the parent, and so on; a level past
+    /// the end gets the next free one. `EEXIST` for a number taken.
+    pub fn attach_at(self: &Arc<Self>, koid: KoID, is_process: bool, wanted: &[u32]) -> LxResult<()> {
         let mut done: alloc::vec::Vec<&Arc<PidNamespace>> = alloc::vec::Vec::new();
         let mut ns = self;
+        let mut level = 0;
         while !ns.is_initial() {
-            if ns.is_dying() || ns.attach_one(koid, is_process).is_err() {
+            let got = if ns.is_dying() {
+                Err(LxError::ENOMEM)
+            } else {
+                ns.attach_one(koid, is_process, wanted.get(level).copied())
+            };
+            level += 1;
+            if let Err(e) = got {
                 for d in done {
                     d.detach_one(koid, false);
                 }
-                return Err(LxError::ENOMEM);
+                return Err(e);
             }
             done.push(ns);
             ns = ns.parent.as_ref().expect("not initial");
@@ -168,9 +182,26 @@ impl PidNamespace {
         Ok(())
     }
 
-    fn attach_one(&self, koid: KoID, is_process: bool) -> LxResult<u32> {
+    /// Whether `nr` is somebody's here.
+    pub fn is_taken(&self, nr: u32) -> bool {
+        self.table.lock().by_number.contains_key(&nr)
+    }
+
+    fn attach_one(&self, koid: KoID, is_process: bool, wanted: Option<u32>) -> LxResult<u32> {
         let mut t = self.table.lock();
         if let Some(&n) = t.by_koid.get(&koid) {
+            return Ok(n);
+        }
+        if let Some(n) = wanted {
+            if t.by_number.contains_key(&n) {
+                return Err(LxError::EEXIST);
+            }
+            t.by_number.insert(n, koid);
+            t.by_koid.insert(koid, n);
+            drop(t);
+            if n == 1 && is_process {
+                self.init.store(koid, Ordering::Relaxed);
+            }
             return Ok(n);
         }
         let start = t.next.clamp(1, PID_MAX);
@@ -298,7 +329,12 @@ impl PidNumber {
 
     /// Number `koid` in its namespace and the ones above ([`PidNamespace::attach`]).
     pub fn attach(&self, koid: KoID, is_process: bool) -> LxResult<()> {
-        self.ns.attach(koid, is_process)?;
+        self.attach_at(koid, is_process, &[])
+    }
+
+    /// [`Self::attach`] with `set_tid`'s numbers ([`PidNamespace::attach_at`]).
+    pub fn attach_at(&self, koid: KoID, is_process: bool, wanted: &[u32]) -> LxResult<()> {
+        self.ns.attach_at(koid, is_process, wanted)?;
         self.koid.store(koid, Ordering::Relaxed);
         Ok(())
     }

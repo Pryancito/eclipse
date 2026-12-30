@@ -212,6 +212,7 @@ fn a_read_the_thread_does_not_take_keeps_its_tick() {
 fn pty() -> Pty {
     Pty {
         id: 0,
+        feed: Mutex::new(()),
         inner: Mutex::new(PtyInner {
             input: VecDeque::new(),
             canon: VecDeque::new(),
@@ -221,6 +222,7 @@ fn pty() -> Pty {
             eof_pending: false,
             input_consumed: 0,
             eof_marks: VecDeque::new(),
+            pending: VecDeque::new(),
             output: VecDeque::new(),
             out_column: 0,
             termios: Termios::default_tty(),
@@ -1725,34 +1727,40 @@ fn output_already_queued_survives_the_slave_hanging_up() {
 //
 // A terminal is the one file where the reader is a person, so the writer
 // can outrun it by any factor and for any length of time. Linux answers
-// that with a bound at each end -- `N_TTY_BUF_SIZE` on the way in,
+// that with a bound at each end -- `N_TTY_HELD` on the way in,
 // `TTYB_DEFAULT_MEM_LIMIT` on the way out -- and a short write to say so.
 // Without one, `yes > /dev/pts/N` with nobody reading the master is an
 // unprivileged program asking the kernel for every page it has.
 
 #[test]
-fn a_raw_write_longer_than_the_input_queue_comes_back_short() {
+fn a_raw_write_longer_than_the_input_queue_waits_in_the_flip_buffer() {
+    // Linux takes a master write into the tty's flip buffer, and the line
+    // discipline takes from there what its 4096 bytes hold (gVisor
+    // `PtyTest.NoncanonBigWrite`). Only a full flip buffer is a short write.
     let p = pty();
     raw(&p, 1, 0);
-    let big = vec![b'x'; N_TTY_BUF_SIZE + 512];
-    assert_eq!(p.master_write(&big), N_TTY_BUF_SIZE);
-    assert_eq!(p.inner.lock().input.len(), N_TTY_BUF_SIZE);
-    // And it stays there: the second write is refused outright, which is
-    // what stops the caller's loop from being a way to keep allocating.
+    let big = vec![b'x'; N_TTY_HELD + 512];
+    assert_eq!(p.master_write(&big), N_TTY_HELD + 512);
+    assert_eq!(p.inner.lock().input.len(), N_TTY_HELD);
+    assert_eq!(p.inner.lock().pending.len(), 512);
+    // Bounded all the same: the loop of a caller is no way to keep
+    // allocating.
+    assert_eq!(p.master_write(&vec![b'x'; PTY_FLIP_CAP]), PTY_FLIP_CAP - 512);
     assert_eq!(p.master_write(b"x"), 0);
-    assert_eq!(p.inner.lock().input.len(), N_TTY_BUF_SIZE);
+    assert_eq!(p.inner.lock().input.len(), N_TTY_HELD);
 }
 
 #[test]
 fn what_did_not_fit_goes_in_once_the_program_has_read() {
     let p = pty();
     raw(&p, 1, 0);
-    assert_eq!(p.master_write(&vec![b'x'; N_TTY_BUF_SIZE]), N_TTY_BUF_SIZE);
+    assert_eq!(p.master_write(&vec![b'x'; N_TTY_HELD + 500]), N_TTY_HELD + 500);
     let mut buf = [0u8; 100];
     assert_eq!(p.slave_read(&mut buf), Ok(100));
-    // Exactly the room that was freed, and not a byte more.
-    assert_eq!(p.master_write(&vec![b'y'; 500]), 100);
-    assert_eq!(p.inner.lock().input.len(), N_TTY_BUF_SIZE);
+    // Exactly the room that was freed, and in the order written.
+    let inner = p.inner.lock();
+    assert_eq!(inner.input.len(), N_TTY_HELD);
+    assert_eq!(inner.pending.len(), 400);
 }
 
 #[test]
@@ -1764,10 +1772,11 @@ fn the_committed_input_and_the_line_being_edited_share_one_budget() {
     let p = pty();
     p.master_write(b"hecho\n"); // 6 bytes committed to `input`
     assert_eq!(p.inner.lock().input.len(), 6);
-    let rest = N_TTY_BUF_SIZE - 6;
-    assert_eq!(p.master_write(&vec![b'x'; rest + 100]), rest);
+    let rest = N_TTY_HELD - 6;
+    assert_eq!(p.master_write(&vec![b'x'; rest + 100]), rest + 100);
     let inner = p.inner.lock();
-    assert_eq!(inner.input.len() + inner.canon.len(), N_TTY_BUF_SIZE);
+    assert_eq!(inner.input.len() + inner.canon.len(), N_TTY_HELD);
+    assert_eq!(inner.pending.len(), 100);
 }
 
 #[test]
@@ -1779,13 +1788,13 @@ fn a_line_that_fills_the_queue_can_still_be_erased() {
     // no way out but closing it.
     let p = pty();
     set_flags(&p, |t| t.c_lflag &= !ECHO);
-    assert_eq!(p.master_write(&vec![b'x'; N_TTY_BUF_SIZE]), N_TTY_BUF_SIZE);
-    assert_eq!(p.inner.lock().canon.len(), N_TTY_BUF_SIZE);
+    assert_eq!(p.master_write(&vec![b'x'; N_TTY_HELD]), N_TTY_HELD);
+    assert_eq!(p.inner.lock().canon.len(), N_TTY_HELD);
     assert_eq!(p.master_write(&[DEL]), 1);
-    assert_eq!(p.inner.lock().canon.len(), N_TTY_BUF_SIZE - 1);
+    assert_eq!(p.inner.lock().canon.len(), N_TTY_HELD - 1);
     // One column free, and the line takes one more character.
     p.master_write(b"z");
-    assert_eq!(p.inner.lock().canon.len(), N_TTY_BUF_SIZE);
+    assert_eq!(p.inner.lock().canon.len(), N_TTY_HELD);
     p.master_write(&[CTRL_U]);
     assert!(p.inner.lock().canon.is_empty());
 }
@@ -1829,7 +1838,7 @@ fn a_line_that_fills_the_queue_stops_growing_and_still_commits() {
 fn a_line_that_fills_the_queue_still_answers_ctrl_c() {
     let p = pty();
     set_flags(&p, |t| t.c_lflag &= !ECHO);
-    p.master_write(&vec![b'x'; N_TTY_BUF_SIZE]);
+    p.master_write(&vec![b'x'; N_TTY_HELD]);
     p.master_write(&[CTRL_C]);
     assert!(p.inner.lock().canon.is_empty());
 }
@@ -1918,10 +1927,8 @@ fn a_full_queue_is_eagain_and_never_a_zero_byte_write() {
         Ok(TTY_OUTPUT_CAP)
     );
     assert_eq!(slave.write_at(0, b"x"), Err(FsError::Again));
-    assert_eq!(
-        master.write_at(0, &vec![b'y'; N_TTY_BUF_SIZE]),
-        Ok(N_TTY_BUF_SIZE)
-    );
+    let all = N_TTY_HELD + PTY_FLIP_CAP;
+    assert_eq!(master.write_at(0, &vec![b'y'; all]), Ok(all));
     assert_eq!(master.write_at(0, b"y"), Err(FsError::Again));
     // An empty write is still a no-op and not an error.
     assert_eq!(slave.write_at(0, b""), Ok(0));
@@ -1932,7 +1939,7 @@ fn a_full_queue_is_eagain_and_never_a_zero_byte_write() {
 fn poll_stops_promising_writable_once_the_queue_is_full() {
     let p = Arc::new(pty());
     set_flags(&p, |t| {
-        t.c_lflag &= !ICANON;
+        t.c_lflag &= !(ICANON | ECHO);
         t.c_oflag = 0;
     });
     let (master, slave) = ends(p.clone());
@@ -1945,7 +1952,9 @@ fn poll_stops_promising_writable_once_the_queue_is_full() {
     assert!(!slave.poll().unwrap().write);
     assert!(master.poll().unwrap().write);
 
-    p.master_write(&vec![b'y'; N_TTY_BUF_SIZE]);
+    p.master_write(&vec![b'y'; N_TTY_HELD]);
+    assert!(master.poll().unwrap().write, "the flip buffer still has room");
+    p.master_write(&vec![b'y'; PTY_FLIP_CAP]);
     assert!(!master.poll().unwrap().write);
 
     let mut buf = [0u8; 8];
@@ -1957,21 +1966,23 @@ fn poll_stops_promising_writable_once_the_queue_is_full() {
 
 #[test]
 fn writable_measures_the_same_queue_the_write_does() {
-    // The budget is shared, so the answer has to be worked out from both
-    // halves of it. Measuring only the committed input says "room" while a
-    // line long enough to fill the queue sits in front of it.
+    // The line discipline full, what is written waits; the flip buffer
+    // full, nothing more is taken and poll says so.
     let p = Arc::new(pty());
     set_flags(&p, |t| t.c_lflag &= !ECHO);
     let (master, _slave) = ends(p.clone());
     p.master_write(b"hecho\n");
-    p.master_write(&vec![b'x'; N_TTY_BUF_SIZE - 6]);
+    p.master_write(&vec![b'x'; N_TTY_HELD - 6]);
     {
         let inner = p.inner.lock();
         assert_eq!(inner.input.len(), 6);
-        assert_eq!(inner.canon.len(), N_TTY_BUF_SIZE - 6);
+        assert_eq!(inner.canon.len(), N_TTY_HELD - 6);
     }
+    assert!(master.poll().unwrap().write);
+    assert_eq!(p.master_write(b"z"), 1);
+    assert_eq!(p.inner.lock().pending.len(), 1);
+    p.master_write(&vec![b'z'; PTY_FLIP_CAP]);
     assert!(!master.poll().unwrap().write);
-    assert_eq!(p.master_write(b"z"), 0);
 
     // The program takes the committed line and the room comes back.
     let mut buf = [0u8; 16];
@@ -1984,25 +1995,24 @@ fn the_two_bounds_are_the_numbers_linux_uses() {
     // Not arbitrary, and not ours to round off: a program that has been
     // sized against a Linux terminal -- a shell reading a line, a pager
     // filling a screen -- is sized against these.
-    assert_eq!(N_TTY_BUF_SIZE, 4096); // N_TTY_BUF_SIZE, drivers/tty/n_tty.c
+    assert_eq!(N_TTY_BUF_SIZE, 4096); // N_TTY_HELD, drivers/tty/n_tty.c
     assert_eq!(TTY_OUTPUT_CAP, 640 * 1024); // TTYB_DEFAULT_MEM_LIMIT
 }
 
 #[test]
-fn a_line_being_edited_polls_writable_even_with_the_queue_full() {
-    // `poll` has to answer the same question the write does, and the write
-    // still takes bytes in this one case. Reporting it unwritable would
-    // park a terminal emulator that polls before it writes, holding back
-    // the very Backspace that would free the queue.
+fn a_line_being_edited_keeps_taking_bytes_with_the_queue_full() {
+    // The line fills the queue on its own: the discipline still takes
+    // bytes (a Backspace has to reach it), so nothing waits behind it.
     let p = Arc::new(pty());
     set_flags(&p, |t| t.c_lflag &= !ECHO);
     let (master, _slave) = ends(p.clone());
-    p.master_write(&vec![b'x'; N_TTY_BUF_SIZE]);
+    p.master_write(&vec![b'x'; N_TTY_HELD]);
     assert!(master.poll().unwrap().write);
-    // Commit the line (its newline takes the last byte's place) and the
-    // same full queue is no longer writable.
     p.master_write(b"\n");
-    assert!(!master.poll().unwrap().write);
+    assert_eq!(p.inner.lock().pending.len(), 0);
+    // Committed and full: the next byte waits for the reader.
+    p.master_write(b"y");
+    assert_eq!(p.inner.lock().pending.len(), 1);
 }
 
 // ---- what nothing else measured --------------------------------------

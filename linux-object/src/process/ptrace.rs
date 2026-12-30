@@ -389,6 +389,9 @@ pub fn detach(t: &Arc<Tracee>, signal: u8) {
 
 /// [`detach`], or the tracer's death (`exit_ptrace`) when `!asked`.
 fn let_go(t: &Arc<Tracee>, signal: u8, asked: bool) {
+    // Only the x86_64 single step is told apart below.
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = asked;
     {
         let mut s = t.state.lock();
         // `PTRACE_DETACH` ends a single step (`ptrace_disable`). The
@@ -500,7 +503,7 @@ pub async fn vfork_done_stop(thread: &Arc<Thread>, child: KoID) {
     if t.state.lock().options & opt::TRACEVFORKDONE == 0 {
         return;
     }
-    t.state.lock().event_msg = child as u64;
+    t.state.lock().event_msg = child;
     stop(thread, &t, StopKind::Event(event::VFORK_DONE)).await;
 }
 
@@ -748,7 +751,7 @@ pub fn on_clone(parent: &Thread, child: &Arc<Thread>, flags: u64) -> Option<u8> 
     if let Ok(c) = attach(child, t.tracer, seized, options) {
         c.state.lock().interrupt = true;
         let mut s = t.state.lock();
-        s.event_msg = c.tid as u64;
+        s.event_msg = c.tid;
         if wanted {
             s.pending_event = Some(ev);
         }
@@ -775,7 +778,7 @@ pub fn exec_successor(caller: &Thread, leader: &Arc<Thread>) {
         forget(&old);
     }
     if let Ok(n) = attach(leader, c.tracer, seized, options) {
-        n.state.lock().pending_exec = Some(c.tid as u64);
+        n.state.lock().pending_exec = Some(c.tid);
     }
 }
 
@@ -920,6 +923,6 @@ impl LinuxProcess {
     /// stopped.
     pub fn job_stop_signal(&self) -> Option<u8> {
         let inner = self.inner.lock();
-        inner.job_stopped.then_some(inner.job_stop_sig as u8)
+        inner.job_stopped.then_some(inner.job_stop_sig)
     }
 }

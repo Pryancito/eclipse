@@ -2129,6 +2129,11 @@ impl VMObjectTrait for VMObjectPaged {
         true
     }
 
+    fn frame_holders(&self, page_idx: usize) -> usize {
+        let inner = self.get_inner();
+        inner.frames.get(&page_idx).map_or(0, |s| s.frame.holders())
+    }
+
     fn committed_paddr(&self, page_idx: usize) -> Option<PhysAddr> {
         let inner = self.get_inner();
         inner

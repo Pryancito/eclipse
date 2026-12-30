@@ -50,6 +50,14 @@ impl PageFrame {
 
     /// Whether another object holds this frame too, so that a write must
     /// copy it. A frame left shared by nobody else is this object's alone.
+    /// How many objects hold this frame: 1 for one of its own.
+    pub(super) fn holders(&self) -> usize {
+        match self {
+            PageFrame::Own(_) => 1,
+            PageFrame::Cow(frame) => frame.count(),
+        }
+    }
+
     pub(super) fn is_shared(&self) -> bool {
         matches!(self, PageFrame::Cow(frame) if frame.count() > 1)
     }

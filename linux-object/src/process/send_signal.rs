@@ -138,7 +138,21 @@ pub fn send_signal_to_process_with_info(
     signal: LinuxSignal,
     info: Option<SigInfo>,
 ) -> LxResult<()> {
-    send_to_process(pid, signal, SharedSend::Counted(info))
+    send_to_process(pid, signal, SharedSend::Counted(info), None)
+}
+
+/// [`send_signal_to_process_with_info`] from inside thread `tid` of the
+/// process, which takes it if it can (`complete_signal` tries the task it
+/// was sent from first): what a CPU timer that expired on a running thread
+/// does, so the profiling signal lands on the threads that use the CPU,
+/// in proportion.
+pub fn send_signal_to_process_from_thread(
+    pid: usize,
+    tid: KoID,
+    signal: LinuxSignal,
+    info: Option<SigInfo>,
+) -> LxResult<()> {
+    send_to_process(pid, signal, SharedSend::Counted(info), Some(tid))
 }
 
 /// The expiry of a POSIX timer aimed at process `pid`, in the timer's own
@@ -149,10 +163,15 @@ pub fn send_timer_signal_to_process(
     signal: LinuxSignal,
     info: SigInfo,
 ) -> LxResult<()> {
-    send_to_process(pid, signal, SharedSend::Timer(info))
+    send_to_process(pid, signal, SharedSend::Timer(info), None)
 }
 
-fn send_to_process(pid: usize, signal: LinuxSignal, how: SharedSend) -> LxResult<()> {
+fn send_to_process(
+    pid: usize,
+    signal: LinuxSignal,
+    how: SharedSend,
+    prefer: Option<KoID>,
+) -> LxResult<()> {
     use crate::thread::ThreadExt;
     if let Some(process) = ROOT_JOB.find_process(pid as KoID) {
         if signal_trace_worthy(signal) {
@@ -170,7 +189,13 @@ fn send_to_process(pid: usize, signal: LinuxSignal, how: SharedSend) -> LxResult
                 sname
             );
         }
-        let threads = process.threads();
+        let mut threads = process.threads();
+        if let Some(tid) = prefer {
+            if let Some(at) = threads.iter().position(|t| t.id() == tid) {
+                let t = threads.remove(at);
+                threads.insert(0, t);
+            }
+        }
         prepare_signal(&process, signal);
         let to = process.try_linux().map(LinuxProcess::signal_receiver);
         // Prefer a thread that has the signal *unblocked* — it can act on it

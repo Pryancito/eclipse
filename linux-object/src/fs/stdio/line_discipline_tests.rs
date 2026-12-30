@@ -896,10 +896,10 @@ fn push_bytes_bypasses_the_line_discipline_entirely() {
 fn the_queue_stops_at_the_bound() {
     let _g = SERIAL.lock();
     let s = tty(ECHO, 0); // raw: every character becomes readable at once
-    for _ in 0..(N_TTY_BUF_SIZE + 500) {
+    for _ in 0..(N_TTY_HELD + 500) {
         s.push('x');
     }
-    assert_eq!(s.buf.lock().len(), N_TTY_BUF_SIZE);
+    assert_eq!(s.buf.lock().len(), N_TTY_HELD);
 }
 
 #[test]
@@ -912,14 +912,14 @@ fn a_query_a_program_asks_for_cannot_grow_the_queue_without_end() {
     let _g = SERIAL.lock();
     let s = vt_stdin(VT);
     drain_bytes(&s);
-    for _ in 0..N_TTY_BUF_SIZE {
+    for _ in 0..N_TTY_HELD {
         tty_handle_outgoing(VT, b"\x1b[5n");
     }
-    assert_eq!(s.buf.lock().len(), N_TTY_BUF_SIZE);
+    assert_eq!(s.buf.lock().len(), N_TTY_HELD);
     // And the answer is still a whole answer, not a bound cutting through
     // the middle of one.
     let got = drain_bytes(&s);
-    assert_eq!(got.len(), N_TTY_BUF_SIZE);
+    assert_eq!(got.len(), N_TTY_HELD);
     assert_eq!(&got[..4], b"\x1b[0n");
 }
 
@@ -927,16 +927,16 @@ fn a_query_a_program_asks_for_cannot_grow_the_queue_without_end() {
 fn a_line_that_fills_the_queue_can_still_be_erased() {
     let _g = SERIAL.lock();
     let s = cooked();
-    for _ in 0..N_TTY_BUF_SIZE {
+    for _ in 0..N_TTY_HELD {
         s.push('x');
     }
-    assert_eq!(s.canon_buf.lock().len(), N_TTY_BUF_SIZE);
+    assert_eq!(s.canon_buf.lock().len(), N_TTY_HELD);
     // Full, and the erase still gets through -- otherwise the terminal is
     // wedged with no way out but killing whatever holds it.
     s.push(DEL);
-    assert_eq!(s.canon_buf.lock().len(), N_TTY_BUF_SIZE - 1);
+    assert_eq!(s.canon_buf.lock().len(), N_TTY_HELD - 1);
     s.push('z');
-    assert_eq!(s.canon_buf.lock().len(), N_TTY_BUF_SIZE);
+    assert_eq!(s.canon_buf.lock().len(), N_TTY_HELD);
     s.push(CTRL_U);
     assert!(s.canon_buf.lock().is_empty());
 }
@@ -974,7 +974,7 @@ fn a_full_queue_still_answers_ctrl_c() {
     let s = cooked();
     let fg = foreground();
     feed(&s, "hecho\n");
-    for _ in 0..N_TTY_BUF_SIZE {
+    for _ in 0..N_TTY_HELD {
         s.push('x');
     }
     assert_eq!(
@@ -1007,17 +1007,17 @@ fn the_line_being_edited_is_measured_in_bytes_and_not_in_keystrokes() {
 fn room_comes_back_when_the_program_reads() {
     let _g = SERIAL.lock();
     let s = tty(ECHO, 0);
-    for _ in 0..N_TTY_BUF_SIZE {
+    for _ in 0..N_TTY_HELD {
         s.push('x');
     }
-    assert_eq!(s.buf.lock().len(), N_TTY_BUF_SIZE);
+    assert_eq!(s.buf.lock().len(), N_TTY_HELD);
     for _ in 0..10 {
         s.pop();
     }
     for _ in 0..50 {
         s.push('y');
     }
-    assert_eq!(s.buf.lock().len(), N_TTY_BUF_SIZE);
+    assert_eq!(s.buf.lock().len(), N_TTY_HELD);
     // Exactly the room that was freed, and nothing the queue had before.
     let tail: Vec<u8> = s.buf.lock().iter().rev().take(10).copied().collect();
     assert_eq!(tail, vec![b'y'; 10]);
@@ -1273,7 +1273,7 @@ fn a_line_whose_terminator_did_not_fit_is_not_delivered() {
     feed(&s, "hecho\n");
     let committed = s.buf.lock().len();
     assert_eq!(committed, 6);
-    for _ in 0..(N_TTY_BUF_SIZE - committed) {
+    for _ in 0..(N_TTY_HELD - committed) {
         s.push('x');
     }
     assert_eq!(
@@ -1299,11 +1299,11 @@ fn a_line_whose_terminator_did_not_fit_is_not_delivered() {
 fn a_query_answered_over_a_full_line_cannot_grow_the_queue() {
     let _g = SERIAL.lock();
     let s = cooked();
-    for _ in 0..N_TTY_BUF_SIZE {
+    for _ in 0..N_TTY_HELD {
         s.push('x');
     }
     assert!(s.buf.lock().is_empty(), "the line is still being edited");
-    assert_eq!(editing_bytes(&s.canon_buf.lock()), N_TTY_BUF_SIZE);
+    assert_eq!(editing_bytes(&s.canon_buf.lock()), N_TTY_HELD);
     s.push_bytes(b"\x1b[0n");
     assert!(
         s.buf.lock().is_empty(),

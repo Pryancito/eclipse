@@ -191,6 +191,11 @@ pub struct MmAttrs {
     /// `VM_DONTDUMP`: the ranges `MADV_DONTDUMP` keeps out of a core dump,
     /// the `dd` of `/proc/<pid>/smaps`. A forked child keeps them.
     pub dontdump: RangeMap<()>,
+    /// `VM_SEALED`: the ranges `mseal(2)` sealed. A forked child keeps them.
+    pub sealed: RangeMap<()>,
+    /// `VM_GROWSDOWN`: the `MAP_GROWSDOWN` ranges, which a fault below
+    /// grows (`super::grows_down`). A forked child keeps them.
+    pub grows_down: RangeMap<()>,
 }
 
 impl MmAttrs {
@@ -205,6 +210,8 @@ impl MmAttrs {
             policy: self.policy.clone(),
             dontfork: RangeMap::default(),
             dontdump: self.dontdump.clone(),
+            sealed: self.sealed.clone(),
+            grows_down: self.grows_down.clone(),
         }
     }
 
@@ -215,6 +222,7 @@ impl MmAttrs {
         self.policy.set(start, end, None);
         self.dontfork.set(start, end, None);
         self.dontdump.set(start, end, None);
+        self.grows_down.set(start, end, None);
         let lock = if map_locked {
             Some(self.lock_future.unwrap_or(LockKind::Locked))
         } else {
@@ -228,6 +236,7 @@ impl MmAttrs {
         self.policy.set(start, end, None);
         self.dontfork.set(start, end, None);
         self.dontdump.set(start, end, None);
+        self.grows_down.set(start, end, None);
         self.locked.set(start, end, None);
     }
 
@@ -236,6 +245,7 @@ impl MmAttrs {
         self.policy.moved(from, old_len, to, new_len);
         self.dontfork.moved(from, old_len, to, new_len);
         self.dontdump.moved(from, old_len, to, new_len);
+        self.grows_down.moved(from, old_len, to, new_len);
         self.locked.moved(from, old_len, to, new_len);
     }
 }

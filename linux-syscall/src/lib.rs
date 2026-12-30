@@ -758,6 +758,7 @@ impl Syscall<'_> {
             Sys::FSTATFS => self.sys_fstatfs(a0.into(), a1.into()),
             Sys::SYNC => self.sys_sync(),
             Sys::SWAPON => self.sys_swapon(a0.into(), a1),
+            Sys::ACCT => self.sys_acct(a0.into()),
             Sys::SWAPOFF => self.sys_swapoff(a0.into()),
             Sys::SYNCFS => self.sys_syncfs(a0.into()),
             Sys::MOUNT => {
@@ -777,6 +778,8 @@ impl Syscall<'_> {
             Sys::MINCORE => self.sys_mincore(a0, a1, a2.into()),
             Sys::MLOCK => self.sys_mlock(a0, a1),
             Sys::MLOCK2 => self.sys_mlock2(a0, a1, a2),
+            Sys::MSEAL => self.sys_mseal(a0, a1, a2),
+            Sys::KEYCTL => self.sys_keyctl(a0, a1, a2, a3),
             Sys::MUNLOCK => self.sys_munlock(a0, a1),
             Sys::MLOCKALL => self.sys_mlockall(a0),
             Sys::MUNLOCKALL => self.sys_munlockall(),
@@ -1177,8 +1180,15 @@ impl Syscall<'_> {
             file::inotify_hooks::after(self, num, &args, &ret);
         }
         self.check_ext_intact("after", num);
+        // Only the `RLIMIT_FSIZE` refusal sends the signal: with no limit
+        // the `EFBIG` is the filesystem's largest file (`s_maxbytes`, a
+        // `copy_file_range` towards 8 EiB), which comes without one.
         if matches!(ret, Err(LxError::EFBIG))
             && Sys::try_from(num).is_ok_and(|sys| file::writes_a_file(&sys))
+            && self
+                .linux_process()
+                .rlimit(linux_object::process::RLIMIT_FSIZE, None, false)
+                .is_ok_and(|l| l.cur != linux_object::process::RLIM_INFINITY)
         {
             self.raise_sigxfsz();
         }
