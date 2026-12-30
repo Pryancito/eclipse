@@ -34,6 +34,11 @@ const SEEK_CUR: usize = 1;
 /// this kernel does not, which is what makes it the one to ask with.
 const RWF_HIPRI: usize = 0x1;
 
+/// A bit no `RWF_*` flag has: refused by Linux too. `preadv2` takes
+/// `RWF_HIPRI` (it changes nothing on a file in memory), so the read is
+/// asked with this one.
+const RWF_UNKNOWN: usize = 0x1000;
+
 /// What ten bytes of content look like, so an offset can be read off the
 /// answer: the byte at offset N is the digit N.
 const TEN_DIGITS: &[u8; 10] = b"0123456789";
@@ -428,8 +433,14 @@ fn a_flag_this_kernel_does_not_implement_is_refused_and_not_silently_ignored() {
 
             let set = [an_iovec(&mut three)];
             assert_eq!(
-                sys.sys_preadv2(fd, UserInPtr::from(set.as_ptr() as usize), 1, 0, RWF_HIPRI)
-                    .await,
+                sys.sys_preadv2(
+                    fd,
+                    UserInPtr::from(set.as_ptr() as usize),
+                    1,
+                    0,
+                    RWF_UNKNOWN
+                )
+                .await,
                 Err(LxError::EOPNOTSUPP),
                 "preadv2 took a flag it does not implement"
             );

@@ -698,7 +698,15 @@ impl Syscall<'_> {
                 linux_object::process::interruptible(ring.posted.changed(seen)).await?;
             }
         }
-        Ok(if key.all() { n } else { 0 })
+        Ok(if n == usize::MAX {
+            1
+        } else if n == usize::MAX - 1 {
+            0
+        } else if key.all() {
+            n
+        } else {
+            0
+        })
     }
 }
 

@@ -602,6 +602,9 @@ pub struct Inflight {
     pub seq: u64,
     /// The worker has started it, or it is over: see [`Inflight::arm`].
     pub armed: AtomicBool,
+    /// It is being carried out on a worker and cannot be taken off a queue
+    /// (a copy under way): a cancel asks it to stop and answers `-EALREADY`.
+    pub running: AtomicBool,
     /// The process that submitted it.
     pub owner: u64,
     /// It was sent to the workers by `IOSQE_ASYNC` (Linux's io-wq), and not
@@ -696,6 +699,11 @@ pub struct Worker {
     pub alive: AtomicBool,
     /// The id of its thread, for tests and `/proc`.
     pub tid: AtomicU64,
+    /// Submissions of several requests in progress: the worker takes what
+    /// they hand over only once each is done, so that the requests of one
+    /// `io_uring_enter` start together and in order, as Linux's task work
+    /// runs them.
+    pub hold: AtomicU32,
 }
 
 /// A registered buffer (`IORING_REGISTER_BUFFERS`): a range of the process's
@@ -939,6 +947,11 @@ pub struct Ring {
     pub inflight: Mutex<BTreeMap<u64, Arc<Inflight>>>,
     /// Requests deferred behind an `IOSQE_IO_DRAIN` one, oldest first.
     pub drain: Mutex<VecDeque<Job>>,
+    /// The files a hashed request (`io_wq_hash_work`: a copy into a regular
+    /// file) is running on: one at a time for each, the rest queued, and
+    /// `hash_free` told when one ends.
+    pub hashed: Mutex<alloc::collections::BTreeSet<usize>>,
+    pub hash_free: Notify,
     /// A drain inside a link drains the request after that link too.
     pub drain_next: AtomicBool,
     pub workers: Mutex<BTreeMap<u64, Arc<Worker>>>,
@@ -1017,6 +1030,8 @@ impl Ring {
             next_seq: AtomicU64::new(1),
             inflight: Mutex::new(BTreeMap::new()),
             drain: Mutex::new(VecDeque::new()),
+            hashed: Mutex::new(alloc::collections::BTreeSet::new()),
+            hash_free: Notify::default(),
             drain_next: AtomicBool::new(false),
             workers: Mutex::new(BTreeMap::new()),
             iowq_max: Mutex::new([0, 0]),

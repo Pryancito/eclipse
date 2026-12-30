@@ -186,7 +186,11 @@ pub(super) async fn worker_loop(thread: &CurrentThread, s: Start) {
     let mut stopping = false;
     loop {
         let seen = w.notify.gen();
-        let jobs: Vec<Job> = w.queue.lock().drain(..).collect();
+        let jobs: Vec<Job> = if w.hold.load(Ordering::Acquire) == 0 {
+            w.queue.lock().drain(..).collect()
+        } else {
+            Vec::new()
+        };
         for job in jobs {
             let Ok(work) = job.downcast::<Work>() else {
                 continue;
@@ -220,7 +224,10 @@ pub(super) async fn worker_loop(thread: &CurrentThread, s: Start) {
                     drop(q);
                     break;
                 }
-                continue;
+                // Work held by a submission in progress: wait for it below.
+                if w.hold.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
             }
         } else {
             idle_since = now;
