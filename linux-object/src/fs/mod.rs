@@ -1741,6 +1741,7 @@ pub fn create_root_fs(rootfs: Arc<dyn FileSystem>) -> Arc<dyn INode> {
     }
     // `/dev/loop-control` and `/dev/loop0`..`/dev/loop7`.
     loopdev::init_nodes(&devfs_root);
+    btrfs_ioctl::init_control_node(&devfs_root);
     devfs_mknod(&devfs_root, "random", Arc::new(RandomINode::new(false)));
     devfs_mknod(&devfs_root, "urandom", Arc::new(RandomINode::new(true)));
     // `/dev/shm` is a POSIX shared-memory tmpfs *directory*, not a device node:

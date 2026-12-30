@@ -25,6 +25,9 @@ pub const BTRFS_IOC_SYNC: u32 = ioc(0, 8, 0);
 pub const BTRFS_IOC_TREE_SEARCH: u32 = ioc(W | R, 17, 4096);
 pub const BTRFS_IOC_INO_LOOKUP: u32 = ioc(W | R, 18, 4096);
 pub const BTRFS_IOC_FS_INFO: u32 = ioc(R, 31, 1024);
+pub const BTRFS_IOC_DEV_INFO: u32 = ioc(W | R, 30, 4096);
+pub const BTRFS_IOC_SPACE_INFO: u32 = ioc(W | R, 20, 16);
+pub const BTRFS_IOC_GET_FSLABEL: u32 = ioc(R, 49, 256);
 pub const BTRFS_IOC_QUOTA_CTL: u32 = ioc(W | R, 40, 16);
 pub const BTRFS_IOC_QGROUP_ASSIGN: u32 = ioc(W, 41, 24);
 pub const BTRFS_IOC_QGROUP_CREATE: u32 = ioc(W, 42, 16);
@@ -55,6 +58,7 @@ pub const EPERM: i32 = 1;
 pub const ENOENT: i32 = 2;
 pub const EIO: i32 = 5;
 pub const EFAULT: i32 = 14;
+pub const ENODEV: i32 = 19;
 pub const EBUSY: i32 = 16;
 pub const EEXIST: i32 = 17;
 pub const EINVAL: i32 = 22;
@@ -68,11 +72,13 @@ pub const EUCLEAN: i32 = 117;
 
 /// Who calls, as the mount knows it.
 #[derive(Debug, Clone, Copy)]
-pub struct Caller {
+pub struct Caller<'a> {
     /// `CAP_SYS_ADMIN` in the volume's user namespace.
     pub admin: bool,
     /// The subvolume of the file the ioctl came on.
     pub root: u64,
+    /// The path of the volume's device, as it was mounted (`DEV_INFO`).
+    pub dev_path: &'a [u8],
 }
 
 /// Whether `cmd` is one of the ioctls [`ioctl`] answers.
@@ -84,6 +90,9 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
             | BTRFS_IOC_TREE_SEARCH_V2
             | BTRFS_IOC_INO_LOOKUP
             | BTRFS_IOC_FS_INFO
+            | BTRFS_IOC_DEV_INFO
+            | BTRFS_IOC_SPACE_INFO
+            | BTRFS_IOC_GET_FSLABEL
             | BTRFS_IOC_QUOTA_CTL
             | BTRFS_IOC_QGROUP_ASSIGN
             | BTRFS_IOC_QGROUP_CREATE
@@ -98,6 +107,15 @@ pub fn is_btrfs_ioctl(cmd: u32) -> bool {
 /// more: its header's `buf_size` ([`search_v2_len`]).
 pub const fn arg_size(cmd: u32) -> usize {
     ((cmd >> 16) & 0x3fff) as usize
+}
+
+/// Linux's `SZ_64K / sizeof(struct btrfs_ioctl_space_info)` cap on slots.
+const SPACE_INFO_MAX_SLOTS: usize = 65536 / 24;
+const SPACE_INFO_GLOBAL_RSV: u64 = 1 << 49;
+
+/// The whole argument of a `SPACE_INFO` whose 16-byte header is `head`.
+pub fn space_info_len(head: &[u8]) -> usize {
+    16 + 24 * (get_u64(head, 0) as usize).min(SPACE_INFO_MAX_SLOTS)
 }
 
 /// The whole argument of a `TREE_SEARCH_V2` whose 112-byte header is `head`.
@@ -130,7 +148,7 @@ pub fn errno(e: Error) -> i32 {
 /// Answer `cmd` with `arg` (as many bytes as [`arg_size`] says, the whole
 /// `TREE_SEARCH_V2` buffer for that one), rewritten in place for the ioctls
 /// that return something. `Ok` is the ioctl's return value.
-pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller) -> Result<usize, i32> {
+pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller<'_>) -> Result<usize, i32> {
     let need = if cmd == BTRFS_IOC_TREE_SEARCH_V2 {
         SEARCH_KEY_LEN + 8
     } else {
@@ -145,6 +163,19 @@ pub fn ioctl(fs: &mut Btrfs, cmd: u32, arg: &mut [u8], who: Caller) -> Result<us
         BTRFS_IOC_SYNC => fs.sync().map(|_| 0).map_err(e),
         BTRFS_IOC_FS_INFO => {
             fs_info(fs, arg);
+            Ok(0)
+        }
+        BTRFS_IOC_DEV_INFO => dev_info(fs, arg, who),
+        BTRFS_IOC_SPACE_INFO => {
+            space_info(fs, arg);
+            Ok(0)
+        }
+        BTRFS_IOC_GET_FSLABEL => {
+            let label = fs.label();
+            let b = label.as_bytes();
+            let n = b.len().min(255);
+            arg[..256].fill(0);
+            arg[..n].copy_from_slice(&b[..n]);
             Ok(0)
         }
         BTRFS_IOC_TREE_SEARCH => {
@@ -339,7 +370,59 @@ fn tree_search(fs: &mut Btrfs, arg: &mut [u8], fd_root: u64, v2: bool) -> Result
 
 /// `INO_LOOKUP`: the subvolume of the file, and the path from that
 /// subvolume's top to directory `objectid` (with a trailing `/`).
-fn ino_lookup(fs: &mut Btrfs, arg: &mut [u8], who: Caller) -> Result<usize, i32> {
+/// `SPACE_INFO`: space per kind of block group (data, metadata, system),
+/// and the global reserve. With no slots, only how many there are.
+fn space_info(fs: &mut Btrfs, arg: &mut [u8]) {
+    let slots = (get_u64(arg, 0) as usize).min(SPACE_INFO_MAX_SLOTS);
+    let mut kinds: Vec<(u64, u64, u64)> = Vec::new();
+    for bg in fs.alloc.bgs.values() {
+        match kinds.iter_mut().find(|k| k.0 == bg.flags) {
+            Some(k) => {
+                k.1 += bg.len;
+                k.2 += bg.used;
+            }
+            None => kinds.push((bg.flags, bg.len, bg.used)),
+        }
+    }
+    // Linux reports the reserve from the metadata space it is carved of;
+    // this driver keeps none: a fixed small one, all free.
+    let rsv = (fs.vol.nodesize as u64) * 64;
+    kinds.push((SPACE_INFO_GLOBAL_RSV, rsv, 0));
+    put_u64(arg, 8, kinds.len() as u64);
+    if slots == 0 {
+        return;
+    }
+    let n = kinds.len().min(slots).min((arg.len() - 16) / 24);
+    for (i, &(flags, total, used)) in kinds.iter().take(n).enumerate() {
+        let o = 16 + 24 * i;
+        put_u64(arg, o, flags);
+        put_u64(arg, o + 8, total);
+        put_u64(arg, o + 16, used);
+    }
+    put_u64(arg, 8, n as u64);
+}
+
+/// `DEV_INFO`: the one device of the volume (devid 0 is a replace target,
+/// which there never is).
+fn dev_info(fs: &mut Btrfs, arg: &mut [u8], who: Caller<'_>) -> Result<usize, i32> {
+    let want = get_u64(arg, 0);
+    let dev = fs.vol.sb.dev_item().ok_or(EIO)?;
+    if want != dev.devid {
+        return Err(ENODEV);
+    }
+    let fsid = fs.vol.sb.fsid();
+    arg[..4096].fill(0);
+    put_u64(arg, 0, dev.devid);
+    arg[8..24].copy_from_slice(&dev.uuid);
+    put_u64(arg, 24, dev.bytes_used);
+    put_u64(arg, 32, dev.total_bytes);
+    arg[40..56].copy_from_slice(&fsid);
+    let path = &who.dev_path[..who.dev_path.len().min(1023)];
+    arg[3072..3072 + path.len()].copy_from_slice(path);
+    Ok(0)
+}
+
+fn ino_lookup(fs: &mut Btrfs, arg: &mut [u8], who: Caller<'_>) -> Result<usize, i32> {
     let mut tree = get_u64(arg, 0);
     let objectid = get_u64(arg, 8);
     if tree == 0 {

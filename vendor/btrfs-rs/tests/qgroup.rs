@@ -326,6 +326,33 @@ fn a_write_past_the_limit_is_edquot() {
     qgroup_report(&img.0);
 }
 
+/// A write far past the end needs the whole gap filled first (this driver has
+/// no sparse files): past the limit that is `EDQUOT` too, never `ENOSPC`, and
+/// the file can still be removed.
+#[test]
+fn a_write_past_the_end_beyond_the_limit_is_edquot() {
+    if !have_progs() {
+        return;
+    }
+    let img = mkfs("edquot-gap", 256 << 20, &[]);
+    {
+        let mut fs = mount(&img.0);
+        fs.quota_enable().unwrap();
+        limit(&mut fs, 1 << 20);
+        let ino = fs
+            .create(fs.root_ino(), "file", FileKind::Regular, 0o644, 0)
+            .unwrap();
+        assert_eq!(fs.write(ino, 0, &[1; 4096]), Ok(4096));
+        assert_eq!(
+            fs.write(ino, 8 << 20, &[1; 4096]),
+            Err(Error::QuotaExceeded)
+        );
+        fs.unlink(fs.root_ino(), "file").unwrap();
+        fs.sync().unwrap();
+    }
+    qgroup_report(&img.0);
+}
+
 /// btrfs/099: rewriting the same range never grows the count, and what a
 /// removed file held is free for the next one.
 #[test]

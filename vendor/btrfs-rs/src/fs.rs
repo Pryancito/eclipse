@@ -2129,6 +2129,11 @@ impl Btrfs {
         if write_end <= offset {
             self.write_inode(ino, &inode)?;
             self.commit(false)?;
+            // Short because of a qgroup limit, not the disk: `EDQUOT`.
+            let sector = self.vol.sectorsize as u64;
+            if self.qgroup_room(FS_TREE).is_some_and(|room| room < sector) {
+                return Err(Error::QuotaExceeded);
+            }
             return Err(Error::NoSpace);
         }
         if let Err(e) = self.write_extents(ino, offset, &data[..(write_end - offset) as usize]) {

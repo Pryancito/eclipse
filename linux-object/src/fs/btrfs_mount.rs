@@ -660,7 +660,12 @@ impl INode for BtrfsMountINode {
         // once, and one that then finds no room fails at the next sync (an
         // umount refused with ENOSPC, generic/013), where Linux answers the
         // write(2) itself with ENOSPC.
-        if worth_buffering(buf.len()) && has_room_for(&fs, buf.len()) {
+        // A write past the end costs the whole run up to it: this driver
+        // fills the gap with zeroed extents.
+        let cost = (off + buf.len() as u64)
+            .saturating_sub(st.size)
+            .max(buf.len() as u64);
+        if worth_buffering(buf.len()) && has_room_for(&fs, cost as usize) {
             *self.fs.write_buf.lock() = Some(PendingWrite {
                 ino: self.ino,
                 start: off,
